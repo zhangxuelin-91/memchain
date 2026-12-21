@@ -1,0 +1,6 @@
+{
+  "version": "0.3.1",
+  "packageUrl": "package-0.3.1.json",
+  "sha256": "2790bfc963e9a8cccc0717be75c2bc259b87a6bfc96fc75f5bdc35e68436b076",
+  "notes": "检索改进+Rust核心接入+发信配置入口"
+}

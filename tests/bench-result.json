@@ -1,0 +1,1217 @@
+{
+  "dataset": {
+    "topics": 20,
+    "messages": 280,
+    "nodes": 280,
+    "sessions": "父/子/孙+共享组2+干扰1",
+    "queries": 100
+  },
+  "hybrid": {
+    "mode": "hybrid",
+    "queries": 100,
+    "top1Rate": 1,
+    "top5Rate": 1,
+    "precision": 0.82,
+    "recallAt8": 0.82,
+    "avgMs": 15.54,
+    "p95Ms": 23.67
+  },
+  "bm25": {
+    "mode": "bm25",
+    "queries": 100,
+    "top1Rate": 0.99,
+    "top5Rate": 1,
+    "precision": 0.822,
+    "recallAt8": 0.818,
+    "avgMs": 13.65,
+    "p95Ms": 17.66
+  },
+  "scopedGrand": {
+    "mode": "hybrid",
+    "queries": 100,
+    "top1Rate": 1,
+    "top5Rate": 1,
+    "precision": 0.743,
+    "recallAt8": 0.743,
+    "avgMs": 11.79,
+    "p95Ms": 18.19
+  },
+  "slc": {
+    "ok": true,
+    "layers": [
+      {
+        "layer": "L1",
+        "c": 24,
+        "bytes": 722
+      },
+      {
+        "layer": "L2",
+        "c": 48,
+        "bytes": 1398
+      },
+      {
+        "layer": "L3",
+        "c": 208,
+        "bytes": 6204
+      }
+    ],
+    "prefetchSize": 280,
+    "stats": {
+      "queries": 300,
+      "prefetchHitQueries": 299,
+      "layerHits": {
+        "L1": 211,
+        "L2": 399,
+        "L3": 1786
+      }
+    },
+    "budgetTokens": 1000000
+  },
+  "rebalance": {
+    "ok": true,
+    "total": 280,
+    "moved": {
+      "toL2": 56,
+      "toL3": 0,
+      "ragCleared": 0
+    }
+  },
+  "slcAfter": {
+    "ok": true,
+    "layers": [
+      {
+        "layer": "L1",
+        "c": 24,
+        "bytes": 910
+      },
+      {
+        "layer": "L2",
+        "c": 96,
+        "bytes": 2825
+      },
+      {
+        "layer": "L3",
+        "c": 160,
+        "bytes": 4589
+      }
+    ],
+    "prefetchSize": 280,
+    "stats": {
+      "queries": 300,
+      "prefetchHitQueries": 299,
+      "layerHits": {
+        "L1": 211,
+        "L2": 399,
+        "L3": 1786
+      }
+    },
+    "budgetTokens": 1000000
+  },
+  "tokenSaving": {
+    "corpusChars": 8324,
+    "avgInjectChars": 320,
+    "savingPct": 96.2
+  },
+  "rows": [
+    {
+      "q": "打包安装包",
+      "topic": "打包安装包",
+      "kind": "精确",
+      "mode": "hybrid",
+      "ms": 39.02,
+      "hits": 8,
+      "relevant": 8,
+      "top1": 1,
+      "layers": "L3/L3/L3/L3/L3/L3/L2/L3"
+    },
+    {
+      "q": "NSIS 安装程序",
+      "topic": "打包安装包",
+      "kind": "关键词",
+      "mode": "hybrid",
+      "ms": 35.91,
+      "hits": 8,
+      "relevant": 6,
+      "top1": 1,
+      "layers": "L3/L3/L3/L3/L3/L3/L3/L3"
+    },
+    {
+      "q": "双击安装",
+      "topic": "打包安装包",
+      "kind": "近义",
+      "mode": "hybrid",
+      "ms": 28.68,
+      "hits": 8,
+      "relevant": 8,
+      "top1": 1,
+      "layers": "L3/L3/L3/L3/L3/L3/L3/L3"
+    },
+    {
+      "q": "因为要交付所以决定用 NSI",
+      "topic": "打包安装包",
+      "kind": "因果",
+      "mode": "hybrid",
+      "ms": 15.93,
+      "hits": 8,
+      "relevant": 3,
+      "top1": 1,
+      "layers": "L3/L3/L3/L3/L3/L3/L3/L3"
+    },
+    {
+      "q": "打包安装包顺序先做什么",
+      "topic": "打包安装包",
+      "kind": "时序",
+      "mode": "hybrid",
+      "ms": 16.59,
+      "hits": 8,
+      "relevant": 8,
+      "top1": 1,
+      "layers": "L3/L3/L3/L3/L3/L3/L3/L3"
+    },
+    {
+      "q": "记忆缓存",
+      "topic": "记忆缓存",
+      "kind": "精确",
+      "mode": "hybrid",
+      "ms": 13.72,
+      "hits": 8,
+      "relevant": 8,
+      "top1": 1,
+      "layers": "L3/L3/L3/L3/L2/L3/L3/L3"
+    },
+    {
+      "q": "SLC 三级缓存",
+      "topic": "记忆缓存",
+      "kind": "关键词",
+      "mode": "hybrid",
+      "ms": 13.96,
+      "hits": 8,
+      "relevant": 6,
+      "top1": 1,
+      "layers": "L3/L3/L3/L3/L3/L3/L3/L3"
+    },
+    {
+      "q": "热数据放内存",
+      "topic": "记忆缓存",
+      "kind": "近义",
+      "mode": "hybrid",
+      "ms": 13.45,
+      "hits": 8,
+      "relevant": 3,
+      "top1": 1,
+      "layers": "L3/L3/L3/L2/L2/L2/L3/L3"
+    },
+    {
+      "q": "决定 SLC 分三级因为热数",
+      "topic": "记忆缓存",
+      "kind": "因果",
+      "mode": "hybrid",
+      "ms": 13.68,
+      "hits": 8,
+      "relevant": 3,
+      "top1": 1,
+      "layers": "L3/L3/L3/L3/L3/L3/L3/L3"
+    },
+    {
+      "q": "记忆缓存顺序先做什么",
+      "topic": "记忆缓存",
+      "kind": "时序",
+      "mode": "hybrid",
+      "ms": 13.93,
+      "hits": 8,
+      "relevant": 8,
+      "top1": 1,
+      "layers": "L3/L3/L3/L3/L3/L3/L3/L3"
+    },
+    {
+      "q": "向量检索",
+      "topic": "向量检索",
+      "kind": "精确",
+      "mode": "hybrid",
+      "ms": 17.53,
+      "hits": 8,
+      "relevant": 8,
+      "top1": 1,
+      "layers": "L3/L3/L3/L3/L2/L3/L3/L3"
+    },
+    {
+      "q": "语义召回",
+      "topic": "向量检索",
+      "kind": "关键词",
+      "mode": "hybrid",
+      "ms": 21.18,
+      "hits": 8,
+      "relevant": 6,
+      "top1": 1,
+      "layers": "L3/L3/L3/L3/L3/L3/L3/L3"
+    },
+    {
+      "q": "近义表达也能找到",
+      "topic": "向量检索",
+      "kind": "近义",
+      "mode": "hybrid",
+      "ms": 21.66,
+      "hits": 8,
+      "relevant": 4,
+      "top1": 1,
+      "layers": "L3/L3/L3/L2/L2/L2/L3/L3"
+    },
+    {
+      "q": "结论是语义召回补关键词的漏",
+      "topic": "向量检索",
+      "kind": "因果",
+      "mode": "hybrid",
+      "ms": 21.97,
+      "hits": 8,
+      "relevant": 6,
+      "top1": 1,
+      "layers": "L3/L3/L3/L3/L3/L3/L3/L3"
+    },
+    {
+      "q": "向量检索顺序先做什么",
+      "topic": "向量检索",
+      "kind": "时序",
+      "mode": "hybrid",
+      "ms": 18.69,
+      "hits": 8,
+      "relevant": 8,
+      "top1": 1,
+      "layers": "L3/L3/L3/L3/L3/L3/L3/L3"
+    },
+    {
+      "q": "团队同步",
+      "topic": "团队同步",
+      "kind": "精确",
+      "mode": "hybrid",
+      "ms": 13.49,
+      "hits": 8,
+      "relevant": 8,
+      "top1": 1,
+      "layers": "L3/L3/L3/L3/L1/L3/L3/L3"
+    },
+    {
+      "q": "局域网组队",
+      "topic": "团队同步",
+      "kind": "关键词",
+      "mode": "hybrid",
+      "ms": 13.67,
+      "hits": 8,
+      "relevant": 6,
+      "top1": 1,
+      "layers": "L3/L3/L3/L3/L3/L3/L3/L3"
+    },
+    {
+      "q": "队长权威镜像",
+      "topic": "团队同步",
+      "kind": "近义",
+      "mode": "hybrid",
+      "ms": 13.12,
+      "hits": 8,
+      "relevant": 6,
+      "top1": 1,
+      "layers": "L3/L3/L3/L3/L3/L3/L3/L3"
+    },
+    {
+      "q": "计划局域网组队队长权威成员镜",
+      "topic": "团队同步",
+      "kind": "因果",
+      "mode": "hybrid",
+      "ms": 13.52,
+      "hits": 8,
+      "relevant": 6,
+      "top1": 1,
+      "layers": "L3/L3/L3/L3/L3/L3/L3/L3"
+    },
+    {
+      "q": "团队同步顺序先做什么",
+      "topic": "团队同步",
+      "kind": "时序",
+      "mode": "hybrid",
+      "ms": 13.05,
+      "hits": 8,
+      "relevant": 8,
+      "top1": 1,
+      "layers": "L3/L3/L3/L3/L3/L3/L3/L3"
+    },
+    {
+      "q": "插件加载",
+      "topic": "插件加载",
+      "kind": "精确",
+      "mode": "hybrid",
+      "ms": 13.18,
+      "hits": 8,
+      "relevant": 8,
+      "top1": 1,
+      "layers": "L3/L3/L3/L3/L3/L3/L3/L1"
+    },
+    {
+      "q": "DSH 插件",
+      "topic": "插件加载",
+      "kind": "关键词",
+      "mode": "hybrid",
+      "ms": 13.01,
+      "hits": 8,
+      "relevant": 6,
+      "top1": 1,
+      "layers": "L3/L3/L3/L3/L3/L3/L3/L3"
+    },
+    {
+      "q": "bundle 校验",
+      "topic": "插件加载",
+      "kind": "近义",
+      "mode": "hybrid",
+      "ms": 13.03,
+      "hits": 8,
+      "relevant": 3,
+      "top1": 1,
+      "layers": "L3/L3/L3/L3/L3/L3/L3/L3"
+    },
+    {
+      "q": "重要插件必须校验 bundl",
+      "topic": "插件加载",
+      "kind": "因果",
+      "mode": "hybrid",
+      "ms": 13.2,
+      "hits": 8,
+      "relevant": 5,
+      "top1": 1,
+      "layers": "L3/L3/L3/L3/L3/L3/L3/L3"
+    },
+    {
+      "q": "插件加载顺序先做什么",
+      "topic": "插件加载",
+      "kind": "时序",
+      "mode": "hybrid",
+      "ms": 14.42,
+      "hits": 8,
+      "relevant": 8,
+      "top1": 1,
+      "layers": "L3/L3/L3/L3/L3/L3/L3/L3"
+    },
+    {
+      "q": "邮箱验证码",
+      "topic": "邮箱验证码",
+      "kind": "精确",
+      "mode": "hybrid",
+      "ms": 13.84,
+      "hits": 8,
+      "relevant": 8,
+      "top1": 1,
+      "layers": "L3/L3/L3/L3/L3/L3/L1/L3"
+    },
+    {
+      "q": "SMTP 发信",
+      "topic": "邮箱验证码",
+      "kind": "关键词",
+      "mode": "hybrid",
+      "ms": 13.06,
+      "hits": 8,
+      "relevant": 6,
+      "top1": 1,
+      "layers": "L3/L3/L3/L3/L3/L3/L3/L3"
+    },
+    {
+      "q": "注册验证",
+      "topic": "邮箱验证码",
+      "kind": "近义",
+      "mode": "hybrid",
+      "ms": 13.12,
+      "hits": 8,
+      "relevant": 8,
+      "top1": 1,
+      "layers": "L3/L3/L3/L3/L3/L3/L1/L3"
+    },
+    {
+      "q": "决定注册用邮箱验证码 SMT",
+      "topic": "邮箱验证码",
+      "kind": "因果",
+      "mode": "hybrid",
+      "ms": 15.33,
+      "hits": 8,
+      "relevant": 8,
+      "top1": 1,
+      "layers": "L3/L3/L3/L3/L3/L3/L1/L3"
+    },
+    {
+      "q": "邮箱验证码顺序先做什么",
+      "topic": "邮箱验证码",
+      "kind": "时序",
+      "mode": "hybrid",
+      "ms": 13.82,
+      "hits": 8,
+      "relevant": 8,
+      "top1": 1,
+      "layers": "L3/L3/L3/L3/L3/L3/L3/L3"
+    },
+    {
+      "q": "多智能体",
+      "topic": "多智能体",
+      "kind": "精确",
+      "mode": "hybrid",
+      "ms": 16.14,
+      "hits": 8,
+      "relevant": 8,
+      "top1": 1,
+      "layers": "L3/L3/L3/L1/L3/L3/L3/L3"
+    },
+    {
+      "q": "商讨裁决",
+      "topic": "多智能体",
+      "kind": "关键词",
+      "mode": "hybrid",
+      "ms": 14.9,
+      "hits": 8,
+      "relevant": 6,
+      "top1": 1,
+      "layers": "L3/L3/L3/L3/L3/L3/L3/L3"
+    },
+    {
+      "q": "主副分工",
+      "topic": "多智能体",
+      "kind": "近义",
+      "mode": "hybrid",
+      "ms": 17.21,
+      "hits": 8,
+      "relevant": 3,
+      "top1": 1,
+      "layers": "L3/L3/L3/L3/L3/L3/L3/L1"
+    },
+    {
+      "q": "方案是主智能体裁决副智能体商",
+      "topic": "多智能体",
+      "kind": "因果",
+      "mode": "hybrid",
+      "ms": 13.99,
+      "hits": 8,
+      "relevant": 8,
+      "top1": 1,
+      "layers": "L3/L3/L3/L3/L3/L3/L3/L3"
+    },
+    {
+      "q": "多智能体顺序先做什么",
+      "topic": "多智能体",
+      "kind": "时序",
+      "mode": "hybrid",
+      "ms": 13.65,
+      "hits": 8,
+      "relevant": 8,
+      "top1": 1,
+      "layers": "L3/L3/L3/L3/L3/L3/L3/L3"
+    },
+    {
+      "q": "权限沙箱",
+      "topic": "权限沙箱",
+      "kind": "精确",
+      "mode": "hybrid",
+      "ms": 13.14,
+      "hits": 8,
+      "relevant": 8,
+      "top1": 1,
+      "layers": "L3/L3/L3/L3/L3/L3/L3/L3"
+    },
+    {
+      "q": "完全权限",
+      "topic": "权限沙箱",
+      "kind": "关键词",
+      "mode": "hybrid",
+      "ms": 13.28,
+      "hits": 8,
+      "relevant": 6,
+      "top1": 1,
+      "layers": "L3/L3/L3/L3/L3/L3/L3/L3"
+    },
+    {
+      "q": "风险确认",
+      "topic": "权限沙箱",
+      "kind": "近义",
+      "mode": "hybrid",
+      "ms": 13.62,
+      "hits": 8,
+      "relevant": 3,
+      "top1": 1,
+      "layers": "L3/L3/L3/L2/L2/L2/L2/L3"
+    },
+    {
+      "q": "重要完全权限必须风险确认",
+      "topic": "权限沙箱",
+      "kind": "因果",
+      "mode": "hybrid",
+      "ms": 13.77,
+      "hits": 8,
+      "relevant": 6,
+      "top1": 1,
+      "layers": "L3/L3/L3/L3/L3/L3/L3/L3"
+    },
+    {
+      "q": "权限沙箱顺序先做什么",
+      "topic": "权限沙箱",
+      "kind": "时序",
+      "mode": "hybrid",
+      "ms": 13.97,
+      "hits": 8,
+      "relevant": 8,
+      "top1": 1,
+      "layers": "L3/L3/L3/L3/L3/L3/L3/L3"
+    },
+    {
+      "q": "热更新",
+      "topic": "热更新",
+      "kind": "精确",
+      "mode": "hybrid",
+      "ms": 14.1,
+      "hits": 8,
+      "relevant": 8,
+      "top1": 1,
+      "layers": "L3/L3/L3/L3/L3/L3/L3/L3"
+    },
+    {
+      "q": "自动更新",
+      "topic": "热更新",
+      "kind": "关键词",
+      "mode": "hybrid",
+      "ms": 14.55,
+      "hits": 8,
+      "relevant": 6,
+      "top1": 1,
+      "layers": "L3/L3/L3/L2/L3/L3/L3/L3"
+    },
+    {
+      "q": "不用重新打包",
+      "topic": "热更新",
+      "kind": "近义",
+      "mode": "hybrid",
+      "ms": 14.16,
+      "hits": 8,
+      "relevant": 3,
+      "top1": 1,
+      "layers": "L3/L3/L3/L3/L3/L3/L3/L3"
+    },
+    {
+      "q": "结论热更新免去重新打包",
+      "topic": "热更新",
+      "kind": "因果",
+      "mode": "hybrid",
+      "ms": 13.49,
+      "hits": 8,
+      "relevant": 8,
+      "top1": 1,
+      "layers": "L3/L3/L3/L3/L3/L3/L3/L3"
+    },
+    {
+      "q": "热更新顺序先做什么",
+      "topic": "热更新",
+      "kind": "时序",
+      "mode": "hybrid",
+      "ms": 13.62,
+      "hits": 8,
+      "relevant": 8,
+      "top1": 1,
+      "layers": "L3/L3/L3/L3/L3/L3/L3/L3"
+    },
+    {
+      "q": "文件预览",
+      "topic": "文件预览",
+      "kind": "精确",
+      "mode": "hybrid",
+      "ms": 13.77,
+      "hits": 8,
+      "relevant": 8,
+      "top1": 1,
+      "layers": "L3/L3/L3/L3/L3/L3/L3/L3"
+    },
+    {
+      "q": "选文件查看",
+      "topic": "文件预览",
+      "kind": "关键词",
+      "mode": "hybrid",
+      "ms": 14.1,
+      "hits": 8,
+      "relevant": 6,
+      "top1": 1,
+      "layers": "L3/L3/L3/L2/L3/L3/L3/L3"
+    },
+    {
+      "q": "返回按钮",
+      "topic": "文件预览",
+      "kind": "近义",
+      "mode": "hybrid",
+      "ms": 13.09,
+      "hits": 8,
+      "relevant": 3,
+      "top1": 1,
+      "layers": "L3/L3/L3/L3/L3/L3/L3/L3"
+    },
+    {
+      "q": "决定预览选文件直接查看可返回",
+      "topic": "文件预览",
+      "kind": "因果",
+      "mode": "hybrid",
+      "ms": 13.46,
+      "hits": 8,
+      "relevant": 8,
+      "top1": 1,
+      "layers": "L3/L3/L3/L3/L3/L3/L3/L3"
+    },
+    {
+      "q": "文件预览顺序先做什么",
+      "topic": "文件预览",
+      "kind": "时序",
+      "mode": "hybrid",
+      "ms": 13.57,
+      "hits": 8,
+      "relevant": 8,
+      "top1": 1,
+      "layers": "L3/L3/L3/L3/L3/L3/L3/L3"
+    },
+    {
+      "q": "技能导入",
+      "topic": "技能导入",
+      "kind": "精确",
+      "mode": "hybrid",
+      "ms": 13.37,
+      "hits": 8,
+      "relevant": 8,
+      "top1": 1,
+      "layers": "L3/L3/L3/L3/L3/L3/L3/L3"
+    },
+    {
+      "q": "Skill 检测",
+      "topic": "技能导入",
+      "kind": "关键词",
+      "mode": "hybrid",
+      "ms": 13.31,
+      "hits": 8,
+      "relevant": 6,
+      "top1": 1,
+      "layers": "L3/L3/L3/L2/L3/L3/L3/L3"
+    },
+    {
+      "q": "最多二十五",
+      "topic": "技能导入",
+      "kind": "近义",
+      "mode": "hybrid",
+      "ms": 13.16,
+      "hits": 8,
+      "relevant": 3,
+      "top1": 1,
+      "layers": "L3/L3/L3/L3/L3/L3/L1/L1"
+    },
+    {
+      "q": "计划 Skill 自动检测最",
+      "topic": "技能导入",
+      "kind": "因果",
+      "mode": "hybrid",
+      "ms": 13.25,
+      "hits": 8,
+      "relevant": 6,
+      "top1": 1,
+      "layers": "L3/L3/L3/L3/L3/L3/L2/L3"
+    },
+    {
+      "q": "技能导入顺序先做什么",
+      "topic": "技能导入",
+      "kind": "时序",
+      "mode": "hybrid",
+      "ms": 13.3,
+      "hits": 8,
+      "relevant": 8,
+      "top1": 1,
+      "layers": "L3/L3/L3/L3/L3/L3/L3/L3"
+    },
+    {
+      "q": "模型接入",
+      "topic": "模型接入",
+      "kind": "精确",
+      "mode": "hybrid",
+      "ms": 13.55,
+      "hits": 8,
+      "relevant": 8,
+      "top1": 1,
+      "layers": "L3/L3/L3/L3/L3/L3/L3/L3"
+    },
+    {
+      "q": "第三方模型",
+      "topic": "模型接入",
+      "kind": "关键词",
+      "mode": "hybrid",
+      "ms": 13.58,
+      "hits": 8,
+      "relevant": 6,
+      "top1": 1,
+      "layers": "L3/L3/L3/L3/L3/L2/L3/L3"
+    },
+    {
+      "q": "换模型不换记忆",
+      "topic": "模型接入",
+      "kind": "近义",
+      "mode": "hybrid",
+      "ms": 14.6,
+      "hits": 8,
+      "relevant": 7,
+      "top1": 1,
+      "layers": "L3/L3/L3/L3/L3/L3/L3/L2"
+    },
+    {
+      "q": "目标第三方模型接入换模型不换",
+      "topic": "模型接入",
+      "kind": "因果",
+      "mode": "hybrid",
+      "ms": 17.35,
+      "hits": 8,
+      "relevant": 8,
+      "top1": 1,
+      "layers": "L3/L3/L3/L3/L3/L3/L3/L3"
+    },
+    {
+      "q": "模型接入顺序先做什么",
+      "topic": "模型接入",
+      "kind": "时序",
+      "mode": "hybrid",
+      "ms": 13.96,
+      "hits": 8,
+      "relevant": 8,
+      "top1": 1,
+      "layers": "L3/L3/L3/L3/L3/L3/L3/L3"
+    },
+    {
+      "q": "上下文压缩",
+      "topic": "上下文压缩",
+      "kind": "精确",
+      "mode": "hybrid",
+      "ms": 13.23,
+      "hits": 8,
+      "relevant": 8,
+      "top1": 1,
+      "layers": "L3/L3/L3/L3/L3/L3/L3/L3"
+    },
+    {
+      "q": "降级回收",
+      "topic": "上下文压缩",
+      "kind": "关键词",
+      "mode": "hybrid",
+      "ms": 13.18,
+      "hits": 8,
+      "relevant": 6,
+      "top1": 1,
+      "layers": "L3/L3/L3/L2/L3/L3/L3/L3"
+    },
+    {
+      "q": "先清语义片段",
+      "topic": "上下文压缩",
+      "kind": "近义",
+      "mode": "hybrid",
+      "ms": 14.91,
+      "hits": 8,
+      "relevant": 3,
+      "top1": 1,
+      "layers": "L3/L3/L3/L3/L3/L3/L3/L3"
+    },
+    {
+      "q": "决定降级先清语义片段再压摘要",
+      "topic": "上下文压缩",
+      "kind": "因果",
+      "mode": "hybrid",
+      "ms": 15.92,
+      "hits": 8,
+      "relevant": 6,
+      "top1": 1,
+      "layers": "L3/L3/L3/L3/L3/L3/L3/L3"
+    },
+    {
+      "q": "上下文压缩顺序先做什么",
+      "topic": "上下文压缩",
+      "kind": "时序",
+      "mode": "hybrid",
+      "ms": 16.53,
+      "hits": 8,
+      "relevant": 8,
+      "top1": 1,
+      "layers": "L3/L3/L3/L3/L3/L3/L3/L3"
+    },
+    {
+      "q": "因果链",
+      "topic": "因果链",
+      "kind": "精确",
+      "mode": "hybrid",
+      "ms": 15.75,
+      "hits": 8,
+      "relevant": 8,
+      "top1": 1,
+      "layers": "L3/L3/L3/L3/L3/L3/L3/L3"
+    },
+    {
+      "q": "TAG 标签",
+      "topic": "因果链",
+      "kind": "关键词",
+      "mode": "hybrid",
+      "ms": 23.67,
+      "hits": 8,
+      "relevant": 6,
+      "top1": 1,
+      "layers": "L3/L3/L3/L2/L3/L3/L3/L3"
+    },
+    {
+      "q": "父子孙共享",
+      "topic": "因果链",
+      "kind": "近义",
+      "mode": "hybrid",
+      "ms": 16.47,
+      "hits": 8,
+      "relevant": 4,
+      "top1": 1,
+      "layers": "L3/L3/L3/L1/L2/L1/L2/L3"
+    },
+    {
+      "q": "重要 TAG 因果链父子孙共",
+      "topic": "因果链",
+      "kind": "因果",
+      "mode": "hybrid",
+      "ms": 15.06,
+      "hits": 8,
+      "relevant": 8,
+      "top1": 1,
+      "layers": "L3/L3/L3/L3/L3/L3/L3/L3"
+    },
+    {
+      "q": "因果链顺序先做什么",
+      "topic": "因果链",
+      "kind": "时序",
+      "mode": "hybrid",
+      "ms": 15.54,
+      "hits": 8,
+      "relevant": 8,
+      "top1": 1,
+      "layers": "L3/L3/L3/L3/L3/L3/L3/L3"
+    },
+    {
+      "q": "流式输出",
+      "topic": "流式输出",
+      "kind": "精确",
+      "mode": "hybrid",
+      "ms": 16.22,
+      "hits": 8,
+      "relevant": 8,
+      "top1": 1,
+      "layers": "L3/L3/L3/L3/L3/L3/L3/L3"
+    },
+    {
+      "q": "逐字显示",
+      "topic": "流式输出",
+      "kind": "关键词",
+      "mode": "hybrid",
+      "ms": 17.13,
+      "hits": 8,
+      "relevant": 6,
+      "top1": 1,
+      "layers": "L3/L3/L3/L3/L3/L3/L2/L3"
+    },
+    {
+      "q": "首字要快",
+      "topic": "流式输出",
+      "kind": "近义",
+      "mode": "hybrid",
+      "ms": 15.38,
+      "hits": 8,
+      "relevant": 3,
+      "top1": 1,
+      "layers": "L3/L3/L3/L2/L1/L3/L3/L3"
+    },
+    {
+      "q": "方案流式输出逐字显示首字快",
+      "topic": "流式输出",
+      "kind": "因果",
+      "mode": "hybrid",
+      "ms": 15.62,
+      "hits": 8,
+      "relevant": 8,
+      "top1": 1,
+      "layers": "L3/L3/L3/L3/L3/L3/L3/L3"
+    },
+    {
+      "q": "流式输出顺序先做什么",
+      "topic": "流式输出",
+      "kind": "时序",
+      "mode": "hybrid",
+      "ms": 14.92,
+      "hits": 8,
+      "relevant": 8,
+      "top1": 1,
+      "layers": "L3/L3/L3/L3/L3/L3/L3/L3"
+    },
+    {
+      "q": "离线运行",
+      "topic": "离线运行",
+      "kind": "精确",
+      "mode": "hybrid",
+      "ms": 13.85,
+      "hits": 8,
+      "relevant": 8,
+      "top1": 1,
+      "layers": "L2/L2/L2/L2/L2/L3/L2/L2"
+    },
+    {
+      "q": "本地模型",
+      "topic": "离线运行",
+      "kind": "关键词",
+      "mode": "hybrid",
+      "ms": 13.86,
+      "hits": 8,
+      "relevant": 6,
+      "top1": 1,
+      "layers": "L2/L2/L2/L2/L3/L2/L2/L2"
+    },
+    {
+      "q": "断网兜底",
+      "topic": "离线运行",
+      "kind": "近义",
+      "mode": "hybrid",
+      "ms": 13.51,
+      "hits": 8,
+      "relevant": 3,
+      "top1": 1,
+      "layers": "L2/L2/L2/L3/L3/L3/L1/L1"
+    },
+    {
+      "q": "计划本地模型离线运行断网兜底",
+      "topic": "离线运行",
+      "kind": "因果",
+      "mode": "hybrid",
+      "ms": 13.65,
+      "hits": 8,
+      "relevant": 8,
+      "top1": 1,
+      "layers": "L2/L2/L2/L2/L2/L2/L2/L2"
+    },
+    {
+      "q": "离线运行顺序先做什么",
+      "topic": "离线运行",
+      "kind": "时序",
+      "mode": "hybrid",
+      "ms": 13.92,
+      "hits": 8,
+      "relevant": 8,
+      "top1": 1,
+      "layers": "L2/L2/L2/L2/L2/L2/L2/L2"
+    },
+    {
+      "q": "答辩演示",
+      "topic": "答辩演示",
+      "kind": "精确",
+      "mode": "hybrid",
+      "ms": 13.71,
+      "hits": 8,
+      "relevant": 8,
+      "top1": 1,
+      "layers": "L2/L2/L2/L2/L2/L2/L2/L3"
+    },
+    {
+      "q": "创新点",
+      "topic": "答辩演示",
+      "kind": "关键词",
+      "mode": "hybrid",
+      "ms": 13.75,
+      "hits": 8,
+      "relevant": 6,
+      "top1": 1,
+      "layers": "L2/L2/L2/L1/L3/L2/L2/L2"
+    },
+    {
+      "q": "数据表格",
+      "topic": "答辩演示",
+      "kind": "近义",
+      "mode": "hybrid",
+      "ms": 13.82,
+      "hits": 8,
+      "relevant": 3,
+      "top1": 1,
+      "layers": "L2/L2/L2/L3/L3/L3/L2/L2"
+    },
+    {
+      "q": "目标答辩演示创新点用数据表格",
+      "topic": "答辩演示",
+      "kind": "因果",
+      "mode": "hybrid",
+      "ms": 14.54,
+      "hits": 8,
+      "relevant": 8,
+      "top1": 1,
+      "layers": "L2/L2/L2/L2/L2/L2/L2/L2"
+    },
+    {
+      "q": "答辩演示顺序先做什么",
+      "topic": "答辩演示",
+      "kind": "时序",
+      "mode": "hybrid",
+      "ms": 21.12,
+      "hits": 8,
+      "relevant": 8,
+      "top1": 1,
+      "layers": "L2/L2/L2/L2/L2/L2/L2/L2"
+    },
+    {
+      "q": "界面风格",
+      "topic": "界面风格",
+      "kind": "精确",
+      "mode": "hybrid",
+      "ms": 17.82,
+      "hits": 8,
+      "relevant": 8,
+      "top1": 1,
+      "layers": "L2/L2/L2/L2/L2/L2/L3/L2"
+    },
+    {
+      "q": "黑白三栏",
+      "topic": "界面风格",
+      "kind": "关键词",
+      "mode": "hybrid",
+      "ms": 16.16,
+      "hits": 8,
+      "relevant": 6,
+      "top1": 1,
+      "layers": "L2/L2/L2/L1/L2/L2/L3/L2"
+    },
+    {
+      "q": "左中右布局",
+      "topic": "界面风格",
+      "kind": "近义",
+      "mode": "hybrid",
+      "ms": 33.38,
+      "hits": 8,
+      "relevant": 3,
+      "top1": 1,
+      "layers": "L2/L2/L2/L3/L3/L3/L3/L3"
+    },
+    {
+      "q": "决定界面黑白三栏左中右布局",
+      "topic": "界面风格",
+      "kind": "因果",
+      "mode": "hybrid",
+      "ms": 15.8,
+      "hits": 8,
+      "relevant": 8,
+      "top1": 1,
+      "layers": "L2/L2/L2/L2/L2/L2/L2/L2"
+    },
+    {
+      "q": "界面风格顺序先做什么",
+      "topic": "界面风格",
+      "kind": "时序",
+      "mode": "hybrid",
+      "ms": 14.41,
+      "hits": 8,
+      "relevant": 8,
+      "top1": 1,
+      "layers": "L2/L2/L2/L2/L2/L2/L3/L2"
+    },
+    {
+      "q": "快捷键",
+      "topic": "快捷键",
+      "kind": "精确",
+      "mode": "hybrid",
+      "ms": 13.86,
+      "hits": 8,
+      "relevant": 8,
+      "top1": 1,
+      "layers": "L1/L2/L1/L1/L1/L2/L1/L2"
+    },
+    {
+      "q": "多选对话",
+      "topic": "快捷键",
+      "kind": "关键词",
+      "mode": "hybrid",
+      "ms": 13.78,
+      "hits": 8,
+      "relevant": 6,
+      "top1": 1,
+      "layers": "L1/L1/L2/L1/L1/L2/L1/L3"
+    },
+    {
+      "q": "Ctrl 加 G",
+      "topic": "快捷键",
+      "kind": "近义",
+      "mode": "hybrid",
+      "ms": 13.54,
+      "hits": 8,
+      "relevant": 3,
+      "top1": 1,
+      "layers": "L1/L1/L2/L3/L3/L3/L3/L3"
+    },
+    {
+      "q": "重要快捷键多选对话 Ctrl",
+      "topic": "快捷键",
+      "kind": "因果",
+      "mode": "hybrid",
+      "ms": 14.2,
+      "hits": 8,
+      "relevant": 8,
+      "top1": 1,
+      "layers": "L1/L1/L2/L1/L1/L2/L1/L1"
+    },
+    {
+      "q": "快捷键顺序先做什么",
+      "topic": "快捷键",
+      "kind": "时序",
+      "mode": "hybrid",
+      "ms": 14.51,
+      "hits": 8,
+      "relevant": 8,
+      "top1": 1,
+      "layers": "L1/L1/L1/L2/L1/L1/L1/L1"
+    },
+    {
+      "q": "成本控制",
+      "topic": "成本控制",
+      "kind": "精确",
+      "mode": "hybrid",
+      "ms": 14.87,
+      "hits": 8,
+      "relevant": 8,
+      "top1": 1,
+      "layers": "L1/L1/L1/L1/L2/L3/L1/L1"
+    },
+    {
+      "q": "预算熔断",
+      "topic": "成本控制",
+      "kind": "关键词",
+      "mode": "hybrid",
+      "ms": 13.91,
+      "hits": 8,
+      "relevant": 6,
+      "top1": 1,
+      "layers": "L1/L1/L1/L1/L1/L1/L3/L1"
+    },
+    {
+      "q": "token 上限",
+      "topic": "成本控制",
+      "kind": "近义",
+      "mode": "hybrid",
+      "ms": 14.21,
+      "hits": 8,
+      "relevant": 3,
+      "top1": 1,
+      "layers": "L1/L1/L1/L3/L3/L3/L3/L3"
+    },
+    {
+      "q": "结论成本控制预算熔断设 to",
+      "topic": "成本控制",
+      "kind": "因果",
+      "mode": "hybrid",
+      "ms": 14.57,
+      "hits": 8,
+      "relevant": 8,
+      "top1": 1,
+      "layers": "L1/L1/L1/L1/L1/L1/L1/L1"
+    },
+    {
+      "q": "成本控制顺序先做什么",
+      "topic": "成本控制",
+      "kind": "时序",
+      "mode": "hybrid",
+      "ms": 13.86,
+      "hits": 8,
+      "relevant": 8,
+      "top1": 1,
+      "layers": "L1/L1/L1/L1/L1/L1/L1/L1"
+    }
+  ]
+}

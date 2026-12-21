@@ -1,0 +1,12 @@
+data/
+**/data/
+credentials.json
+*.db
+node_modules/
+target/
+src-tauri/target/
+src-tauri/node/node.exe
+.env
+*.log
+dist-starter/workspace/*
+!dist-starter/workspace/.gitkeep
