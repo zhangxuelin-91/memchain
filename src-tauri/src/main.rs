@@ -1,5 +1,5 @@
 // 忆链 MemChain 桌面壳：窗口 + 托盘 + sidecar 监管。界面在软件窗口内运行，不经浏览器。
-// 启动流程（0.3.5 修复白屏）：窗口先开本地启动页，sidecar 在后台线程异步启动，
+// 启动流程（0.3.6 修复 \\?\ 扩展路径致 Node EISDIR；0.3.5 修复白屏）：窗口先开本地启动页，sidecar 在后台线程异步启动，
 // 主线程绝不等待；health 带超时轮询，成功后导航到本地服务，失败在窗口内平实报错+重试。
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -21,12 +21,41 @@ const MAX_ATTEMPTS: u32 = 3;
 
 struct Sidecar(Mutex<Option<Child>>);
 static SUPERVISING: AtomicBool = AtomicBool::new(false);
+/// 本次壳实例令牌：health 必须回显它，防止把旧残留进程/别的服务误认成自己的 sidecar。
+fn instance_token() -> &'static str {
+    static TOKEN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    TOKEN.get_or_init(|| {
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        format!("mc-{}-{ts}", std::process::id())
+    })
+}
+
+/// 剥离 Windows 扩展路径前缀（dunce 化）。
+/// Tauri resource_dir() 在 Windows 可能返回 `\\?\F:\...`，Node 24 对该形式
+/// 入口脚本做 realpathSync 时会误解析盘符报 EISDIR lstat 'F:' 并退出。
+/// 传给子进程（node/server/core/data/workspace）与写日志的路径一律先剥离：
+/// `\\?\C:\...` -> `C:\...`，`\\?\UNC\server\share\...` -> `\\server\share\...`。
+fn dunce_path(path: PathBuf) -> PathBuf {
+    let s = path.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{rest}"))
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        PathBuf::from(rest.to_string())
+    } else {
+        path
+    }
+}
 
 fn log_path(app: &tauri::AppHandle) -> PathBuf {
-    app.path()
-        .app_data_dir()
-        .map(|d| d.join("logs").join("startup.log"))
-        .unwrap_or_else(|_| PathBuf::from("memchain-startup.log"))
+    dunce_path(
+        app.path()
+            .app_data_dir()
+            .map(|d| d.join("logs").join("startup.log"))
+            .unwrap_or_else(|_| PathBuf::from("memchain-startup.log")),
+    )
 }
 
 fn log_line(app: &tauri::AppHandle, msg: &str) {
@@ -68,11 +97,19 @@ fn health_ok() -> bool {
         {
             let mut buf = String::new();
             if s.read_to_string(&mut buf).is_ok() {
-                return buf.contains(" 200") && buf.contains("memchain");
+                return buf.contains(" 200")
+                    && buf.contains("memchain")
+                    && buf.contains(instance_token());
             }
         }
     }
     false
+}
+
+/// 端口上是否有任何 HTTP 服务在应答（用于诊断旧进程残留占端口）。
+fn port_occupied() -> bool {
+    let addr = SocketAddr::from(([127, 0, 0, 1], PORT));
+    TcpStream::connect_timeout(&addr, Duration::from_millis(300)).is_ok()
 }
 
 fn child_exited(app: &tauri::AppHandle) -> Option<String> {
@@ -86,14 +123,18 @@ fn child_exited(app: &tauri::AppHandle) -> Option<String> {
 }
 
 fn spawn_sidecar(app: &tauri::AppHandle) -> Result<Child, String> {
-    let res: PathBuf = app
-        .path()
-        .resource_dir()
-        .map_err(|e| format!("找不到软件资源目录：{e}"))?;
-    let data_root = app
-        .path()
-        .app_data_dir()
-        .map_err(|e| format!("找不到数据目录：{e}"))?;
+    // resource_dir/app_data_dir 可能带 \\?\ 前缀，派生路径前先 dunce 化，
+    // 保证 node/server/core/data/workspace 全部是普通路径。
+    let res: PathBuf = dunce_path(
+        app.path()
+            .resource_dir()
+            .map_err(|e| format!("找不到软件资源目录：{e}"))?,
+    );
+    let data_root = dunce_path(
+        app.path()
+            .app_data_dir()
+            .map_err(|e| format!("找不到数据目录：{e}"))?,
+    );
     // 数据目录预创建，避免 sidecar 因目录不存在起不来
     for sub in ["data", "workspace", "logs"] {
         std::fs::create_dir_all(data_root.join(sub))
@@ -153,6 +194,8 @@ fn spawn_sidecar(app: &tauri::AppHandle) -> Result<Child, String> {
         .env("MEMCHAIN_DATA_DIR", data_root.join("data"))
         .env("MEMCHAIN_WORKSPACE", data_root.join("workspace"))
         .env("MEMCHAIN_CORE_BIN", &core)
+        .env("MEMCHAIN_INSTANCE", instance_token())
+        .env("MEMCHAIN_SUPERVISED", "1")
         .stdout(Stdio::from(log_file))
         .stderr(Stdio::from(log_err));
     #[cfg(windows)]
@@ -160,6 +203,12 @@ fn spawn_sidecar(app: &tauri::AppHandle) -> Result<Child, String> {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    if server.to_string_lossy().len() > 240 {
+        log_line(
+            app,
+            "警告：安装路径很长（>240 字符），可能触发 Windows 长路径限制，建议装到较短路径。",
+        );
     }
     log_line(
         app,
@@ -170,8 +219,7 @@ fn spawn_sidecar(app: &tauri::AppHandle) -> Result<Child, String> {
             data_root.display()
         ),
     );
-    cmd.spawn()
-        .map_err(|e| format!("本地服务启动失败：{e}。请看启动日志，或重新安装忆链。"))
+    cmd.spawn().map_err(|e| format!("本地服务启动失败：{e}。内置运行时可能被杀毒软件拦截，请把忆链加入信任后重试，或重新安装忆链。"))
 }
 
 fn kill_sidecar(app: &tauri::AppHandle) {
@@ -221,7 +269,11 @@ fn supervise(app: tauri::AppHandle) {
                     break;
                 }
                 if let Some(exited) = child_exited(&app) {
-                    last_err = format!("{exited}。请看启动日志里本地服务的报错。");
+                    last_err = if port_occupied() {
+                        format!("{exited}，且端口 {PORT} 被占用：可能有旧的忆链进程残留，请关掉所有忆链窗口后重新打开。")
+                    } else {
+                        format!("{exited}。请看启动日志里本地服务的报错。")
+                    };
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(250));
@@ -241,7 +293,6 @@ fn supervise(app: tauri::AppHandle) {
                 std::thread::sleep(Duration::from_millis(800));
             }
         }
-        SUPERVISING.store(false, Ordering::SeqCst);
         if health_ok() {
             show_status(&app, "本地服务已就绪，正在打开忆链…", false);
             if let Some(w) = app.get_webview_window("main") {
@@ -249,7 +300,63 @@ fn supervise(app: tauri::AppHandle) {
                     let _ = w.navigate(url);
                 }
             }
+            // 看门狗：运行中 sidecar 崩溃/热更新退出（exit 75）自动拉起，恢复后刷新页面
+            let mut fails = 0u32;
+            loop {
+                std::thread::sleep(Duration::from_secs(3));
+                if health_ok() {
+                    fails = 0;
+                    continue;
+                }
+                fails += 1;
+                if fails < 2 {
+                    continue;
+                }
+                log_line(&app, "看门狗：本地服务无响应，尝试自动重启…");
+                kill_sidecar(&app);
+                let mut recovered = false;
+                for _ in 0..MAX_ATTEMPTS {
+                    match spawn_sidecar(&app) {
+                        Ok(child) => {
+                            if let Ok(mut guard) = app.state::<Sidecar>().0.lock() {
+                                *guard = Some(child);
+                            }
+                        }
+                        Err(e) => {
+                            log_line(&app, &format!("看门狗重启失败：{e}"));
+                            break;
+                        }
+                    }
+                    let deadline = Instant::now() + HEALTH_WAIT;
+                    while Instant::now() < deadline {
+                        if health_ok() {
+                            recovered = true;
+                            break;
+                        }
+                        if child_exited(&app).is_some() {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(250));
+                    }
+                    if recovered {
+                        break;
+                    }
+                    kill_sidecar(&app);
+                    std::thread::sleep(Duration::from_millis(800));
+                }
+                if recovered {
+                    log_line(&app, "看门狗：本地服务已自动恢复，刷新界面");
+                    if let Some(w) = app.get_webview_window("main") {
+                        let _ = w.eval("location.reload()");
+                    }
+                    fails = 0;
+                } else {
+                    log_line(&app, "看门狗：自动重启未成功，15 秒后继续尝试");
+                    std::thread::sleep(Duration::from_secs(15));
+                }
+            }
         } else {
+            SUPERVISING.store(false, Ordering::SeqCst);
             show_status(
                 &app,
                 &format!("忆链没能启动起来：{last_err} 点下面「重试启动」再试一次，还不行把这个画面截图发给维护者。"),
@@ -312,4 +419,40 @@ fn main() {
         })
         .run(tauri::generate_context!())
         .expect("忆链 MemChain 启动失败");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::dunce_path;
+    use std::path::PathBuf;
+
+    #[test]
+    fn strips_extended_drive_prefix() {
+        assert_eq!(
+            dunce_path(PathBuf::from(
+                r"\\?\F:\Users\Administrator\AppData\Local\忆链 MemChain\sidecar\server.mjs"
+            )),
+            PathBuf::from(r"F:\Users\Administrator\AppData\Local\忆链 MemChain\sidecar\server.mjs")
+        );
+    }
+
+    #[test]
+    fn strips_extended_unc_prefix() {
+        assert_eq!(
+            dunce_path(PathBuf::from(r"\\?\UNC\server\share\memchain\node.exe")),
+            PathBuf::from(r"\\server\share\memchain\node.exe")
+        );
+    }
+
+    #[test]
+    fn leaves_plain_paths_unchanged() {
+        assert_eq!(
+            dunce_path(PathBuf::from(r"C:\Users\A\AppData\Roaming\cn.memchain.app")),
+            PathBuf::from(r"C:\Users\A\AppData\Roaming\cn.memchain.app")
+        );
+        assert_eq!(
+            dunce_path(PathBuf::from("/home/user/memchain")),
+            PathBuf::from("/home/user/memchain")
+        );
+    }
 }

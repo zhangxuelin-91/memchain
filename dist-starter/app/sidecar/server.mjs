@@ -8,7 +8,7 @@
 // 或环境变量 MEMCHAIN_KEY_<PROVIDER_ID 大写>。SMTP 授权码只走环境变量。
 import { createServer} from 'node:http';
 import { readFile, writeFile, mkdir, chmod, readdir, stat, rename, copyFile, rm} from 'node:fs/promises';
-import { existsSync} from 'node:fs';
+import { existsSync, renameSync} from 'node:fs';
 import { fileURLToPath} from 'node:url';
 import { dirname, join, resolve, relative, isAbsolute} from 'node:path';
 import { createHash, randomInt, randomBytes, scryptSync, timingSafeEqual} from 'node:crypto';
@@ -17,20 +17,44 @@ import tls from 'node:tls';
 import { homedir} from 'node:os';
 import { spawn} from 'node:child_process';
 
-const here = dirname(fileURLToPath(import.meta.url));
+// 剥离 Windows 扩展路径前缀 \\?\（Node realpath 对该形式入口报 EISDIR，壳已剥离，这里再防一层）
+const dunce = p => typeof p === 'string'
+  ? p.replace(/^\\\\\?\\UNC\\/i, '\\\\').replace(/^\\\\\?\\/, '')
+  : p;
+const here = dunce(dirname(fileURLToPath(import.meta.url)));
 const root = join(here, '..', 'frontend');
-const dataDir = process.env.MEMCHAIN_DATA_DIR || join(here, '..', 'data');
+const dataDir = dunce(process.env.MEMCHAIN_DATA_DIR) || join(here, '..', 'data');
 const port = +(process.env.MEMCHAIN_PORT || 17890);
-const VERSION = '0.3.5';
-const workspaceRoot = resolve(process.env.MEMCHAIN_WORKSPACE || join(here, '..', 'workspace'));
+const VERSION = '0.3.7';
+const workspaceRoot = resolve(dunce(process.env.MEMCHAIN_WORKSPACE) || join(here, '..', 'workspace'));
 const DEFAULT_GITHUB_REPO = 'zhangxuelin-91/memchain';
 const updateUrl = process.env.MEMCHAIN_UPDATE_URL
   || 'https://raw.githubusercontent.com/'+(process.env.MEMCHAIN_GITHUB_REPO || DEFAULT_GITHUB_REPO)+'/main/update/manifest.json';
-await mkdir(workspaceRoot, { recursive: true});
-await mkdir(dataDir, { recursive: true});
+try { await mkdir(workspaceRoot, { recursive: true}); await mkdir(dataDir, { recursive: true}); }
+catch (e) { console.error('数据/工作目录无法创建（权限或磁盘问题）：', e.message); process.exit(2); }
+process.on('uncaughtException', e => { console.error('本地服务未捕获异常，退出待壳重启：', e); process.exit(3); });
+process.on('unhandledRejection', e => { console.error('本地服务未处理拒绝（继续运行）：', e); });
 
 // ---------- SQLite ----------
-const db = new DatabaseSync(join(dataDir, 'memchain.db'));
+// 数据库损坏自恢复：打不开/完整性失败时把坏库改名保留、建新库，不让软件永久起不来
+function openDb() {
+  const p = join(dataDir, 'memchain.db');
+  try {
+    const d = new DatabaseSync(p);
+    const ok = d.prepare('PRAGMA integrity_check').get();
+    if (ok && Object.values(ok)[0] !== 'ok') throw new Error('integrity_check: ' + JSON.stringify(ok));
+    d.exec('PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;');
+    return d;
+  } catch (e) {
+    console.error('数据库打开失败，改名保留坏库并重建：', e.message);
+    const ts = Date.now();
+    for (const suf of ['', '-wal', '-shm']) { try { renameSync(p + suf, p + '.corrupt-' + ts + suf); } catch {} }
+    const d = new DatabaseSync(p);
+    d.exec('PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;');
+    return d;
+  }
+}
+const db = openDb();
 db.exec(`
 CREATE TABLE IF NOT EXISTS accounts(email TEXT PRIMARY KEY, pass_hash TEXT, salt TEXT, created INTEGER);
 CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY, title TEXT, parent TEXT, pinned INTEGER DEFAULT 0,
@@ -1236,8 +1260,9 @@ async function applyUpdate(pkg){
     needRestart: staged.some(x=>x.rel==='sidecar/server.mjs')};
 }
 function restartSelf(){
-  // 延迟拉起新进程，等旧进程释放端口（Windows/Linux 通用）
-  const target=fileURLToPath(import.meta.url);
+  // 壳监管模式：直接退出，由壳看门狗拉起新版（避免自重启进程与壳监管冲突/双进程占端口）
+  if (process.env.MEMCHAIN_SUPERVISED === '1') { setTimeout(()=>process.exit(75), 300); return; }
+  const target=dunce(fileURLToPath(import.meta.url));
   const wrapper="setTimeout(()=>{require('child_process').spawn(process.execPath,"
     +"[process.argv[1]],{detached:true,stdio:'ignore',env:process.env}).unref()},900)";
   const child=spawn(process.execPath,['-e',wrapper,target],
@@ -1250,7 +1275,7 @@ const permMode=()=>kvGet('perm-mode')||'workspace';
 // 文件/执行/沙箱优先由 Rust 核心把关（符号链接逃逸拦截）；二进制不存在时 JS 降级，health.core 如实标注。
 function coreBin() {
 const exe = process.platform === 'win32' ? 'memchain-core.exe' : 'memchain-core';
-const cands = [process.env.MEMCHAIN_CORE_BIN,
+const cands = [dunce(process.env.MEMCHAIN_CORE_BIN),
   join(here, '..', 'memchain-core', 'target', 'release', exe),
   join(here, '..', 'core', exe), join(here, exe)].filter(Boolean);
 return cands.find(c => existsSync(c)) || null;
@@ -1298,7 +1323,7 @@ const url = new URL(req.url, 'http://localhost');
 const path = url.pathname;
 try {
 if (path === '/api/health')
-return json(res, 200, { ok: true, app: 'memchain', version: VERSION, workspace: workspaceRoot, updateSource: !!updateSourceUrl(), channel: updateChannel(), mail: mailConfigured(), core: !!coreBin()});
+return json(res, 200, { ok: true, app: 'memchain', version: VERSION, pid: process.pid, instance: process.env.MEMCHAIN_INSTANCE || '', workspace: workspaceRoot, updateSource: !!updateSourceUrl(), channel: updateChannel(), mail: mailConfigured(), core: !!coreBin()});
 
 
 // --- 发信通道配置（SMTP；授权码存本地凭据文件 0600，不回显、不进 DB） ---
@@ -2139,5 +2164,10 @@ return json(res, e.status || 500, { ok: false, hint: e.message});
 });
 startUpdateLoop();
 await loadMailCfg().catch(() => {});
+server.on('error', e => {
+  if (e.code === 'EADDRINUSE') console.error(`端口 ${port} 已被占用：可能有旧的忆链进程残留，请关掉旧窗口/结束旧进程后重试。`);
+  else console.error('本地服务监听失败：', e.message);
+  process.exit(4);
+});
 server.listen(port, '127.0.0.1', () =>
 console.log(`memchain sidecar http://127.0.0.1:${port} data=${dataDir}`));

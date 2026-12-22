@@ -1,6 +1,6 @@
 {
-  "version": "0.3.5",
-  "packageUrl": "package-0.3.5.json",
-  "sha256": "65c514491e42d19a1c0d201791a4cd3b2799c7f7545662d74766bd5399592b23",
-  "notes": "修复软件白屏未响应：启动页先开+后台异步启动+失败报错重试"
+  "version": "0.3.7",
+  "packageUrl": "package-0.3.7.json",
+  "sha256": "9ab935a3eba72f475f2b36be4a7519888c6511fb41957d3ea1bcc4adaaf83fc5",
+  "notes": "启动链路全面排查：看门狗自恢复/端口占用诊断/数据库损坏重建/实例令牌防误认"
 }
