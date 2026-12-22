@@ -2502,7 +2502,7 @@ function setPageRender(){
       '<div style="text-align:center;padding:26px 0">'+
       '<img src="'+document.querySelector('.logo img').src+'" style="width:72px;height:72px;border-radius:18px">'+
       '<h3 style="margin-top:16px">忆链 MemChain</h3>'+
-      '<p class="desc">换模型，不换记忆<br>基于 DeepSeek Harness 底座 · TAG+RAG+SLC 分层记忆<br>版本 <span id=\"appVer\">0.3.14</span></p></div>'+
+      '<p class="desc">换模型，不换记忆<br>基于 DeepSeek Harness 底座 · TAG+RAG+SLC 分层记忆<br>版本 <span id=\"appVer\">0.3.15</span></p></div>'+
       row('检查更新','发现新版自动下载更新，数据保留', '<button class="chip-btn" id="checkUpdate">检查</button>')+
       row('更新通道','调试：10 秒轮询实时更新；正式：30 分钟轮询',
         '<select id="updateChannel" class="model-sel"><option value="stable">正式通道</option><option value="debug">调试通道</option></select>')+
@@ -5647,7 +5647,29 @@ css.textContent=`
 #optNote{display:none;margin-top:8px;font-size:12px;color:var(--muted);align-items:center;gap:8px}
 #optNote.show{display:flex}
 #optNote button{font-size:12px;padding:4px 10px;border:1px solid var(--line);border-radius:999px;background:var(--panel);cursor:pointer}
-@media(max-width:720px){#optBtn .opt-t{display:none}}`;
+/* v49 composer 按截图：回退/模型/语音/发送一行，蓝色圆钮白上箭头，优化开关 */
+.composer .bar{flex-wrap:wrap}
+#rollbackBtn{order:1;border:none;background:transparent;font-size:14px;font-weight:600;color:var(--ink2);
+ display:flex;align-items:center;gap:6px;padding:7px 6px;cursor:pointer;white-space:nowrap}
+#rollbackBtn:hover{color:var(--ink)}
+#attachBtn{order:2}#permMenuBtn{order:3}
+#optBtn{order:4;display:flex;align-items:center;gap:7px}
+#optBtn .sw{width:40px;height:23px;border-radius:99px;background:var(--chip);position:relative;flex:none;transition:.2s}
+#optBtn .sw::after{content:'';position:absolute;top:2.5px;left:3px;width:18px;height:18px;border-radius:50%;
+ background:#fff;box-shadow:0 1px 4px rgba(0,0,0,.25);transition:.2s}
+#optBtn.on .sw{background:#3b82f6}
+#optBtn.on .sw::after{left:19px}
+#modelBtn{order:10;margin-left:auto;font-size:15px;font-weight:550;color:var(--ink);padding:7px 4px;white-space:nowrap;min-width:0;flex:0 1 auto;overflow:hidden;text-overflow:ellipsis}
+#voiceBtn{order:11;width:40px;height:40px;border-radius:50%;border:none;background:transparent;
+ display:grid;place-items:center;color:var(--ink2);cursor:pointer;flex:none;padding:0}
+#voiceBtn:hover{background:var(--hover);color:var(--ink)}
+#voiceBtn svg{width:23px;height:23px}
+#sendBtn{order:12;margin-left:0;width:42px;height:42px;border-radius:50%;background:#5b9cf5;color:#fff;
+ display:grid;place-items:center;flex:none;border:none;cursor:pointer;box-shadow:0 2px 8px rgba(59,130,246,.35)}
+#sendBtn:hover{background:#3b82f6;transform:scale(1.05)}
+#sendBtn svg{width:20px;height:20px}
+#sendBtn.busy{opacity:.55;pointer-events:none}
+@media(max-width:720px){#optBtn{padding:7px 8px}#optBtn .opt-t{display:none}#modelBtn{font-size:13.5px;max-width:36vw}}`;
 document.head.appendChild(css);
 
 /* 1. 语义修改框：控制台底部 → 右栏「记忆」页签底部 */
@@ -5664,12 +5686,33 @@ const send=$q('#sendBtn'),input=$q('#input');
 if(send&&input&&!$q('#voiceBtn')){
   const opt=document.createElement('button');
   opt.className='chip-btn';opt.id='optBtn';opt.type='button';
-  opt.innerHTML='✨ <span class="opt-t">优化</span>';
-  opt.title='把简单一句话提炼成明确需求（目标/背景/约束/输出格式），可编辑后再发送';
+  opt.innerHTML='<span class="opt-t">✨ 优化</span><span class="sw"></span>';
+  opt.title='提示词优化开关：开时发送前自动把简单一句话提炼成明确需求，关时原样发送';
+  const MIC='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="2.5" width="6" height="11" rx="3"/><path d="M5.5 11a6.5 6.5 0 0 0 13 0"/><path d="M12 17.5V21"/><path d="M8.5 21h7"/></svg>';
   const voice=document.createElement('button');
-  voice.className='chip-btn';voice.id='voiceBtn';voice.type='button';
-  voice.textContent='🎤 语音';
+  voice.id='voiceBtn';voice.type='button';voice.setAttribute('aria-label','语音输入');
+  voice.innerHTML=MIC;
   voice.title='语音输入：点击开始说话，再点停止，识别文字填入输入框';
+  send.innerHTML='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5"/><path d="M5 12l7-7 7 7"/></svg>';
+  send.setAttribute('aria-label','发送');
+  const rollback=document.createElement('button');
+  rollback.id='rollbackBtn';rollback.type='button';
+  rollback.innerHTML='<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 14 4 9l5-5"/><path d="M4 9h10a6 6 0 0 1 0 12h-3"/></svg>回退';
+  rollback.title='回退上一轮：撤下上一条发送并把原文放回输入框';
+  rollback.onclick=()=>{
+    const sess=(typeof cur==='function')?cur():null;
+    if(!sess||!sess.messages||!sess.messages.length){toast('没有可回退的对话');return}
+    let idx=-1;
+    for(let i=sess.messages.length-1;i>=0;i--)if(sess.messages[i].role==='user'){idx=i;break}
+    if(idx<0){toast('没有可回退的发送');return}
+    const text=sess.messages[idx].text;
+    sess.messages.splice(idx);
+    input.value=text;input.dispatchEvent(new Event('input',{bubbles:true}));
+    if(typeof save==='function')save();
+    if(typeof renderAll==='function')renderAll();
+    input.focus();toast('已回退上一轮，原文已放回输入框');
+  };
+  send.parentElement.insertBefore(rollback,send.parentElement.firstChild);
   send.parentElement.insertBefore(opt,send);
   send.parentElement.insertBefore(voice,send);
   const note=document.createElement('div');note.id='optNote';
@@ -5689,7 +5732,7 @@ if(send&&input&&!$q('#voiceBtn')){
     rec=new SR();
     rec.lang='zh-CN';rec.interimResults=true;rec.continuous=true;
     baseText=input.value?input.value.replace(/\s+$/,'')+' ':'';
-    rec.onstart=()=>{recOn=true;voice.classList.add('rec');voice.textContent='● 识别中…点停';
+    rec.onstart=()=>{recOn=true;voice.classList.add('rec');voice.title='识别中…点按停止';
       toast('正在听，说完点「识别中」停止')};
     rec.onresult=e=>{
       let fin='',mid='';
@@ -5709,7 +5752,7 @@ if(send&&input&&!$q('#voiceBtn')){
         ||('语音识别失败：'+e.error);
       toast(msg);
     };
-    rec.onend=()=>{recOn=false;voice.classList.remove('rec');voice.textContent='🎤 语音';input.focus()};
+    rec.onend=()=>{recOn=false;voice.classList.remove('rec');voice.innerHTML=MIC;voice.title='语音输入：点击开始说话，再点停止，识别文字填入输入框';input.focus()};
     try{rec.start()}catch(e){toast('语音识别启动失败，再点一次试试')}
   };
 
@@ -5746,33 +5789,58 @@ if(send&&input&&!$q('#voiceBtn')){
     if(undoText!=null){input.value=undoText;undoText=null;
       note.classList.remove('show');input.focus();toast('已还原原文')}
   };
-  opt.onclick=async()=>{
+  async function optimizeText(text){
+    if(window.__mcSidecar){
+      const r=await fetch('/api/prompt/optimize',{method:'POST',
+        headers:{'content-type':'application/json'},
+        body:JSON.stringify({text,slot:(typeof DB!=='undefined'&&DB.model)||undefined})});
+      const d=await r.json();
+      if(!d.ok)throw new Error(d.hint||'优化失败');
+      return {optimized:d.optimized,noteText:d.note};
+    }
+    return {optimized:localOptimize(text),
+      noteText:'本地规则结构化（预览版无本地服务，不是大模型优化的）'};
+  }
+  /* 优化开关：开=发送前自动优化，关=原样发送，状态持久化 */
+  if(typeof DB!=='undefined'&&DB.promptOpt===undefined)DB.promptOpt=false;
+  const renderOpt=()=>{
+    const on=!!(typeof DB!=='undefined'&&DB.promptOpt);
+    opt.classList.toggle('on',on);
+    opt.setAttribute('aria-pressed',on?'true':'false');
+    opt.title='提示词优化：'+(on?'已开启，发送前自动提炼成明确需求':'已关闭，原样发送')+'（点按切换）';
+  };
+  renderOpt();
+  opt.onclick=()=>{
+    DB.promptOpt=!DB.promptOpt;save();renderOpt();
+    toast(DB.promptOpt?'提示词优化已开启：发送前自动优化':'提示词优化已关闭：原样发送');
+  };
+  let bypass=false,optimizing=false;
+  async function interceptSend(e){
+    if(bypass||optimizing||!(typeof DB!=='undefined'&&DB.promptOpt))return;
     const text=input.value.trim();
-    if(!text){toast('先写一句需求，再点优化，如「帮我写个请假条」');input.focus();return}
-    opt.disabled=true;const old=opt.innerHTML;opt.textContent='优化中…';
+    if(!text||text.startsWith('/'))return;
+    e.preventDefault();e.stopImmediatePropagation();e.stopPropagation();
+    optimizing=true;send.classList.add('busy');
     try{
-      let optimized,noteText;
-      if(window.__mcSidecar){
-        const r=await fetch('/api/prompt/optimize',{method:'POST',
-          headers:{'content-type':'application/json'},
-          body:JSON.stringify({text,slot:(typeof DB!=='undefined'&&DB.model)||undefined})});
-        const d=await r.json();
-        if(!d.ok){toast(d.hint||'优化失败');return}
-        optimized=d.optimized;noteText=d.note;
-      }else{
-        optimized=localOptimize(text);
-        noteText='本地规则结构化（预览版无本地服务，不是大模型优化的），可编辑后再发送';
-      }
+      const {optimized,noteText}=await optimizeText(text);
       undoText=input.value;
       input.value=optimized;
       input.dispatchEvent(new Event('input',{bubbles:true}));
-      $q('#optNoteText').textContent=noteText;
+      $q('#optNoteText').textContent='已自动优化发送 · '+noteText;
       note.classList.add('show');
-      input.focus();
-      toast('已优化，检查修改后再点发送');
-    }catch(e){toast('优化失败：本地服务没响应，确认软件已启动')}
-    finally{opt.disabled=false;opt.innerHTML=old}
-  };
+    }catch(err){
+      toast('优化失败，按原文发送：'+(err.message||err));
+    }finally{
+      optimizing=false;send.classList.remove('busy');
+      bypass=true;send.click();bypass=false;
+    }
+  }
+  document.addEventListener('click',e=>{
+    if(e.target.closest&&e.target.closest('#sendBtn'))interceptSend(e);
+  },true);
+  document.addEventListener('keydown',e=>{
+    if(e.target===input&&e.key==='Enter'&&!e.shiftKey&&!e.isComposing)interceptSend(e);
+  },true);
 }
 })();
 </script>
