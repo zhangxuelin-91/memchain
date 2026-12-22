@@ -1,0 +1,488 @@
+// 全局状态（zustand）+ sidecar 真数据主链路：
+// 启动探活 → 会话列表/提供商/权限/SLC → 选中会话懒加载消息与记忆节点 →
+// 发送：落库用户消息 → /api/chat 流式（无模型走诚实降级提示）→ 落库回复 →
+// 记忆提炼 extract → 刷新右栏节点。sidecar 不通时界面保持脱敏空状态并明说，
+// 不假装回复、不丢输入（sendMessage 返回 false 时 Composer 不清空）。
+import { create } from 'zustand';
+import * as api from '../lib/api';
+import type {
+  EffortLevel, Health, ModelOption, PermissionMode, Provider,
+  RightTab, Session, SettingsSection, SlcStatus,
+} from '../lib/types';
+
+const LS = {
+  theme: 'memchain-theme',
+  model: 'memchain-model-slot',
+  promptOpt: 'memchain-prompt-opt',
+  effort: 'memchain-effort',
+};
+const lsGet = (k: string): string | null => {
+  try { return localStorage.getItem(k); } catch { return null; }
+};
+const lsSet = (k: string, v: string | null) => {
+  try {
+    if (v == null) localStorage.removeItem(k);
+    else localStorage.setItem(k, v);
+  } catch { /* 隐私模式等存不了就算了，不挡主链路 */ }
+};
+const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
+
+export type ConnState = 'checking' | 'online' | 'offline';
+
+export interface AppState {
+  // 真数据
+  conn: ConnState;
+  health: Health | null;
+  sessions: Session[];
+  activeId: string | null;
+  providers: Provider[];
+  models: ModelOption[];
+  slc: SlcStatus | null;
+  loading: boolean;
+  /** 正在生成回复（流式中或降级处理中） */
+  busy: boolean;
+  /** toast 文案（自绘 .toast，不用浏览器原生弹窗） */
+  notice: string | null;
+  // UI 状态
+  theme: 'light' | 'dark';
+  rightTab: RightTab;
+  consoleOpen: boolean;
+  selectedNodeId: string | null;
+  settingsOpen: boolean;
+  settingsSection: SettingsSection;
+  permission: PermissionMode;
+  /** 提示词优化开关（单文件 v46/v49：开=发送前自动优化） */
+  promptOpt: boolean;
+  /** 已选模型 slot「providerId / model」，null=未接入 */
+  modelId: string | null;
+  effort: EffortLevel;
+  // 动作
+  init: () => Promise<void>;
+  refreshSessions: () => Promise<void>;
+  selectSession: (id: string) => Promise<void>;
+  newSession: () => Promise<void>;
+  /** 返回 false = 未受理（离线/忙），Composer 保留输入不清空 */
+  sendMessage: (text: string) => boolean;
+  semanticEdit: (instruction: string, slot: string | null) => Promise<boolean>;
+  setGoal: (goal: string) => Promise<void>;
+  renameSession: (id: string, title: string) => Promise<void>;
+  togglePin: (id: string) => Promise<void>;
+  toggleArchive: (id: string) => Promise<void>;
+  removeSession: (id: string) => Promise<void>;
+  showNotice: (text: string) => void;
+  setActive: (id: string | null) => void;
+  toggleTheme: () => void;
+  setRightTab: (tab: RightTab) => void;
+  setConsoleOpen: (open: boolean) => void;
+  selectNode: (id: string | null) => void;
+  setSettingsOpen: (open: boolean) => void;
+  setSettingsSection: (section: SettingsSection) => void;
+  setPermission: (mode: PermissionMode) => void;
+  setPromptOpt: (on: boolean) => void;
+  setModel: (id: string | null) => void;
+  setEffort: (effort: EffortLevel) => void;
+}
+
+let initPromise: Promise<void> | null = null;
+let noticeTimer: ReturnType<typeof setTimeout> | null = null;
+
+export const useAppStore = create<AppState>()((set, get) => {
+  const patchLocal = (id: string, fn: (s: Session) => Session) =>
+    set((st) => ({
+      sessions: st.sessions.map((s) => (s.id === id ? fn(s) : s)),
+    }));
+
+  const showNotice = (text: string) => {
+    set({ notice: text });
+    if (noticeTimer) clearTimeout(noticeTimer);
+    noticeTimer = setTimeout(() => set({ notice: null }), 4200);
+  };
+
+  /** 拉某会话消息+节点（懒加载）；已加载且非强制时跳过 */
+  const loadSessionData = async (id: string, force = false) => {
+    const cur = get().sessions.find((s) => s.id === id);
+    if (!cur || (cur.loaded && !force)) return;
+    const [messages, nodes] = await Promise.all([
+      api.listMessages(id), api.listNodes(id),
+    ]);
+    patchLocal(id, (s) => ({ ...s, messages, nodes, loaded: true }));
+  };
+
+  const refreshSlc = () => {
+    api.getSlc().then((slc) => set({ slc })).catch(() => { /* 条形图降级为空 */ });
+  };
+
+  return {
+    conn: 'checking',
+    health: null,
+    sessions: [],
+    activeId: null,
+    providers: [],
+    models: [],
+    slc: null,
+    loading: false,
+    busy: false,
+    notice: null,
+    theme: lsGet(LS.theme) === 'dark' ? 'dark' : 'light',
+    rightTab: 'memory',
+    consoleOpen: false,
+    selectedNodeId: null,
+    settingsOpen: false,
+    settingsSection: 'general',
+    permission: 'workspace',
+    promptOpt: lsGet(LS.promptOpt) === '1',
+    modelId: lsGet(LS.model),
+    effort: (['low', 'medium', 'high'].includes(lsGet(LS.effort) ?? '')
+      ? lsGet(LS.effort) : 'medium') as EffortLevel,
+
+    showNotice,
+
+    init: () => {
+      if (initPromise) return initPromise;
+      initPromise = (async () => {
+        document.documentElement.dataset.theme = get().theme;
+        set({ loading: true });
+        let health: Health;
+        try {
+          health = await api.health();
+        } catch {
+          set({ conn: 'offline', loading: false });
+          showNotice('本地服务未连接：会话与记忆暂时读不到。确认忆链本地服务（sidecar）已启动后刷新页面。');
+          return;
+        }
+        set({ conn: 'online', health });
+        try {
+          const [sessions, providers, permission] = await Promise.all([
+            api.listSessions(),
+            api.listProviders().catch(() => [] as Provider[]),
+            api.getPerm().catch(() => get().permission),
+          ]);
+          // 首次启动没存过选择时，恢复单文件镜像里选过的模型（只读）
+          let modelId = get().modelId;
+          if (!modelId) {
+            modelId = await api.mirroredModelSlot().catch(() => null);
+            if (modelId) lsSet(LS.model, modelId);
+          }
+          const first = sessions.find((s) => !s.archived) ?? sessions[0] ?? null;
+          set({
+            sessions, providers, models: api.modelsOf(providers),
+            permission, modelId, activeId: first?.id ?? null, loading: false,
+          });
+          refreshSlc();
+          if (first) await loadSessionData(first.id);
+        } catch (e) {
+          set({ loading: false });
+          showNotice(`读取本地数据失败：${errText(e)}`);
+        }
+      })();
+      return initPromise;
+    },
+
+    refreshSessions: async () => {
+      if (get().conn !== 'online') return;
+      const rows = await api.listSessions();
+      // 保留已加载会话的消息/节点，只更新元信息与顺序
+      const prev = new Map(get().sessions.map((s) => [s.id, s]));
+      set({
+        sessions: rows.map((r) => {
+          const old = prev.get(r.id);
+          return old?.loaded
+            ? { ...r, messages: old.messages, nodes: old.nodes, loaded: true }
+            : r;
+        }),
+      });
+    },
+
+    selectSession: async (id) => {
+      set({ activeId: id, selectedNodeId: null });
+      if (get().conn !== 'online') return;
+      try {
+        await loadSessionData(id);
+      } catch (e) {
+        showNotice(`这个对话没读出来：${errText(e)}`);
+      }
+    },
+
+    newSession: async () => {
+      if (get().conn !== 'online') {
+        showNotice('本地服务未连接，新建对话需要先连上 sidecar。');
+        return;
+      }
+      const active = get().sessions.find((s) => s.id === get().activeId);
+      if (active?.loaded && active.messages.length === 0 && active.title === '新对话') {
+        showNotice('已经在一条空的新对话里，直接发消息就行。');
+        return;
+      }
+      try {
+        const s = await api.createSession();
+        set((st) => ({
+          sessions: [s, ...st.sessions], activeId: s.id, selectedNodeId: null,
+        }));
+      } catch (e) {
+        showNotice(`新建对话失败：${errText(e)}`);
+      }
+    },
+
+    sendMessage: (raw) => {
+      const text = raw.trim();
+      if (!text) return false;
+      const st = get();
+      if (st.busy) { showNotice('上一条还在生成，等它回完再发。'); return false; }
+      if (st.conn !== 'online') {
+        showNotice('本地服务未连接，消息还没发出去（输入已保留）。连上 sidecar 后再发送。');
+        return false;
+      }
+      set({ busy: true });
+      void (async () => {
+        try {
+          // 1) 确保会话存在并已加载历史
+          let sess = get().sessions.find((s) => s.id === get().activeId) ?? null;
+          if (!sess) {
+            sess = await api.createSession();
+            set((s2) => ({
+              sessions: [sess as Session, ...s2.sessions], activeId: sess?.id,
+            }));
+          } else if (!sess.loaded) {
+            await loadSessionData(sess.id);
+            sess = get().sessions.find((s) => s.id === sess?.id) ?? sess;
+          }
+          const sid = sess.id;
+          const slot = get().modelId;
+
+          // 2) 优化开关：发送前自动优化，失败按原文发（单文件同口径）
+          let sendText = text;
+          let userMeta = '刚刚';
+          if (get().promptOpt && !text.startsWith('/')) {
+            try {
+              const r = await api.optimizePrompt(text, slot);
+              if (r.optimized.trim()) {
+                sendText = r.optimized.trim();
+                userMeta = '已优化发送';
+                showNotice(`已自动优化发送 · ${r.note}`);
+              }
+            } catch (e) {
+              showNotice(`优化失败，按原文发送：${errText(e)}`);
+            }
+          }
+
+          // 3) 用户消息上屏 + 落库（extract 读 messages 表，必须先落）
+          patchLocal(sid, (s) => ({
+            ...s, updated: Date.now(),
+            title: s.title === '新对话' ? sendText.slice(0, 22) : s.title,
+            messages: [...s.messages,
+              { role: 'user', text: sendText, meta: userMeta, created: Date.now() }],
+          }));
+          await api.postMessage(sid, 'user', sendText, userMeta);
+          const titled = get().sessions.find((s) => s.id === sid);
+          if (titled && titled.title !== '新对话') {
+            api.patchSession(sid, { title: titled.title }).catch(() => {});
+          }
+
+          // 4) 回复：无模型诚实降级；有模型真流式，错误原因写进回复
+          let reply: string;
+          let replyMeta: string;
+          if (!slot) {
+            reply = '消息已保存在本机对话中。还没接入模型：到设置 → 模型添加提供商，'
+              + '再在输入框下方选一个模型，就能真回复；记忆提炼照常进行。';
+            replyMeta = '未接入模型';
+            patchLocal(sid, (s) => ({
+              ...s, messages: [...s.messages,
+                { role: 'assistant', text: reply, meta: replyMeta, created: Date.now() }],
+            }));
+          } else {
+            replyMeta = slot;
+            patchLocal(sid, (s) => ({
+              ...s, messages: [...s.messages,
+                { role: 'assistant', text: '', meta: slot, created: Date.now() }],
+            }));
+            const history = (get().sessions.find((s) => s.id === sid)?.messages ?? [])
+              .slice(0, -1)
+              .filter((m) => m.text.trim() && m.meta !== '未接入模型'
+                && !m.text.startsWith('调用失败：'))
+              .slice(-20)
+              .map((m) => ({ role: m.role, content: m.text }));
+            let lastFlush = 0;
+            const flush = (full: string) => patchLocal(sid, (s) => ({
+              ...s,
+              messages: s.messages.map((m, i) =>
+                i === s.messages.length - 1 ? { ...m, text: full } : m),
+            }));
+            try {
+              reply = await api.chatStream({
+                slot, sessionId: sid, messages: history,
+                onDelta: (_d, full) => {
+                  const now = Date.now();
+                  if (now - lastFlush > 60) { lastFlush = now; flush(full); }
+                },
+              });
+              if (!reply.trim()) {
+                reply = '（模型没有返回内容，检查模型配置后重试）';
+              }
+            } catch (e) {
+              reply = `调用失败：${errText(e)}\n消息已保存在本机对话中，修好配置后重新发送即可。`;
+              showNotice('调用失败，原因已写在回复里');
+            }
+            flush(reply);
+          }
+          await api.postMessage(sid, 'assistant', reply, replyMeta)
+            .catch((e) => showNotice(`回复没能落库：${errText(e)}`));
+
+          // 5) 记忆沉淀：提炼落库后刷新右栏节点与 SLC 条
+          try {
+            await api.extractMemory(sid);
+            const nodes = await api.listNodes(sid);
+            patchLocal(sid, (s) => ({ ...s, nodes }));
+            refreshSlc();
+          } catch (e) {
+            showNotice(`记忆提炼失败：${errText(e)}`);
+          }
+        } catch (e) {
+          showNotice(`发送失败：${errText(e)}`);
+        } finally {
+          set({ busy: false });
+        }
+      })();
+      return true;
+    },
+
+    semanticEdit: async (instruction, slot) => {
+      const st = get();
+      const sid = st.activeId;
+      if (!sid || st.conn !== 'online') {
+        showNotice('先选中一个对话并连上本地服务，再修改记忆。');
+        return false;
+      }
+      try {
+        const r = await api.semanticEdit({
+          instruction, nodeId: st.selectedNodeId, sessionId: sid,
+          slot: slot ?? st.modelId,
+        });
+        const nodes = await api.listNodes(sid).catch(() => null);
+        patchLocal(sid, (s) => ({
+          ...s,
+          nodes: nodes ?? s.nodes.map((n) => (n.id === r.node.id ? r.node : n)),
+        }));
+        showNotice(r.note || '记忆已修改');
+        return true;
+      } catch (e) {
+        showNotice(errText(e));
+        return false;
+      }
+    },
+
+    setGoal: async (goal) => {
+      const sid = get().activeId;
+      if (!sid) { showNotice('先新建或选中一个对话，再设定目标。'); return; }
+      patchLocal(sid, (s) => ({ ...s, goal }));
+      try {
+        await api.patchSession(sid, { goal });
+        showNotice(goal ? '目标已设定' : '目标已清除');
+      } catch (e) {
+        showNotice(`目标没保存：${errText(e)}`);
+      }
+    },
+
+    renameSession: async (id, title) => {
+      const t = title.trim();
+      if (!t) return;
+      patchLocal(id, (s) => ({ ...s, title: t }));
+      try { await api.patchSession(id, { title: t }); }
+      catch (e) { showNotice(`重命名没保存：${errText(e)}`); void get().refreshSessions(); }
+    },
+
+    togglePin: async (id) => {
+      const cur = get().sessions.find((s) => s.id === id);
+      if (!cur) return;
+      const pinned = !cur.pinned;
+      patchLocal(id, (s) => ({ ...s, pinned }));
+      try {
+        await api.patchSession(id, { pinned });
+        await get().refreshSessions();
+      } catch (e) {
+        patchLocal(id, (s) => ({ ...s, pinned: cur.pinned }));
+        showNotice(`置顶没保存：${errText(e)}`);
+      }
+    },
+
+    toggleArchive: async (id) => {
+      const cur = get().sessions.find((s) => s.id === id);
+      if (!cur) return;
+      const archived = !cur.archived;
+      patchLocal(id, (s) => ({ ...s, archived }));
+      try {
+        await api.patchSession(id, { archived });
+        showNotice(archived ? '已归档，在左栏「归档」里能找回来' : '已取消归档');
+        if (archived && get().activeId === id) {
+          const next = get().sessions.find((s) => !s.archived && s.id !== id);
+          if (next) await get().selectSession(next.id);
+          else set({ activeId: null });
+        }
+      } catch (e) {
+        patchLocal(id, (s) => ({ ...s, archived: cur.archived }));
+        showNotice(`归档没保存：${errText(e)}`);
+      }
+    },
+
+    removeSession: async (id) => {
+      try {
+        await api.deleteSession(id);
+      } catch (e) {
+        showNotice(`删除失败：${errText(e)}`);
+        return;
+      }
+      const rest = get().sessions.filter((s) => s.id !== id);
+      set({ sessions: rest });
+      showNotice('对话已删除');
+      if (get().activeId === id) {
+        const next = rest.find((s) => !s.archived) ?? rest[0] ?? null;
+        if (next) await get().selectSession(next.id);
+        else set({ activeId: null, selectedNodeId: null });
+      }
+    },
+
+    setActive: (id) => { if (id) void get().selectSession(id); else set({ activeId: null }); },
+    toggleTheme: () =>
+      set((s) => {
+        const theme = s.theme === 'light' ? 'dark' : 'light';
+        document.documentElement.dataset.theme = theme;
+        lsSet(LS.theme, theme);
+        return { theme };
+      }),
+    setRightTab: (rightTab) => set({ rightTab }),
+    setConsoleOpen: (consoleOpen) => set({ consoleOpen }),
+    selectNode: (selectedNodeId) => set({ selectedNodeId }),
+    setSettingsOpen: (settingsOpen) => set({ settingsOpen }),
+    setSettingsSection: (settingsSection) => set({ settingsSection }),
+    setPermission: (mode) => {
+      const prev = get().permission;
+      if (mode === prev) return;
+      set({ permission: mode });
+      // 权限档由 sidecar 执行，必须真落库；失败回滚，不假装已切换
+      api.setPerm(mode)
+        .then(() => showNotice(`权限：${mode === 'view' ? '仅可查看'
+          : mode === 'full' ? '完全权限' : '工作区内修改'}`))
+        .catch((e) => {
+          set({ permission: prev });
+          showNotice(`权限没保存，已保持原档：${errText(e)}`);
+        });
+    },
+    setPromptOpt: (on) => {
+      lsSet(LS.promptOpt, on ? '1' : '0');
+      set({ promptOpt: on });
+      showNotice(on ? '提示词优化已开启：发送前自动优化' : '提示词优化已关闭：原样发送');
+    },
+    setModel: (modelId) => {
+      lsSet(LS.model, modelId);
+      set({ modelId });
+    },
+    // 推理强度目前只存本地：sidecar /api/chat 尚无 effort 参数，不假装已传给模型
+    setEffort: (effort) => {
+      lsSet(LS.effort, effort);
+      set({ effort });
+    },
+  };
+});
+
+/** 当前会话（无则 null，界面走脱敏空状态） */
+export const useActiveSession = (): Session | null =>
+  useAppStore((s) => s.sessions.find((x) => x.id === s.activeId) ?? null);

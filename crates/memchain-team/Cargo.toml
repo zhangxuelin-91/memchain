@@ -1,0 +1,8 @@
+[package]
+name = "memchain-team"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "忆链 MemChain 团队层纯逻辑：局域网同步邀请码生成/校验（6 位数字，与 sidecar 现行口径一致）"
+
+[dependencies]

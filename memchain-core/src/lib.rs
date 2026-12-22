@@ -6,6 +6,8 @@
 //! - [`sandbox`]：权限沙箱三档（仅可查看 / 工作区内修改 / 完全权限）+ 文件读写、列目录
 //! - [`exec`]：命令执行（权限把关、cwd confinement、超时、输出上限）
 //! - [`slc`]：SLC 缓存调度纯逻辑（L1/L2/L3 分层判定、降级回收顺序）
+//! - 记忆引擎在 workspace 的 `memchain-memory` crate，CLI 以
+//!   `memory.search` / `prompt.optimize` op 暴露给 sidecar
 //!
 //! 语义对齐 `sidecar/server.mjs` 现行实现（权限档名、默认档、2MB 直读上限、
 //! exec 30s/120s 超时与 200KB 输出上限、SLC `from_end<=4/<=12` 分层），

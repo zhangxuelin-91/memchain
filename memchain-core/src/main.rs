@@ -16,6 +16,15 @@
 //! - `{"op":"exec","command":"printf hi","cwd":"子目录(可选)","timeoutMs":30000,"perm":..,"workspace":..}`
 //!   → `{"ok":true,"code":0,"stdout":"hi","stderr":"","timedOut":false,"truncated":false}`
 //!   （命令非零退出仍是 ok:true，看 code；超时 code 为 null 且 timedOut:true）
+//! - `{"op":"memory.search","query":"青岚计划的经费额度","limit":8,"mode":"hybrid|bm25",`
+//!   `"nodes":[节点行...],"mistakes":[记错行...],"sessionIds":["s1"]|null,`
+//!   `"boosts":{"nodeId":1.12},"prefetchIds":["nodeId"]}`
+//!   → `{"ok":true,"engine":"rust","results":[{节点字段...,rank,bm25,vec,vecSrc,...}]}`
+//!   （节点/记错字段与 sidecar DB 行一致；boosts/prefetchIds 为 SLC 状态传入，可省略；
+//!   不需要 workspace/perm，纯计算不碰文件）
+//! - `{"op":"prompt.optimize","text":"帮我写个排序函数"}`
+//!   → `{"ok":true,"engine":"rust-local-rules","optimized":"【目标】...",`
+//!   `"intent":"写代码","goal":..,"constraints":[..],"format":..,"defaultOut":..}`
 //! - 任何失败 → `{"ok":false,"error":"平实中文原因"}`
 //!
 //! 权限三档语义完全复用库内 [`memchain_core::Sandbox`]：view 拒写/拒执行，
@@ -27,7 +36,12 @@ use std::io::{self, BufRead, BufWriter, Write};
 use std::path::Path;
 use std::time::Duration;
 
+use std::collections::{HashMap, HashSet};
+
 use memchain_core::{PermissionMode, Sandbox};
+use memchain_memory::{
+    local_optimize_prompt, search_memory, Mistake, Node, SearchHit, SearchMode, SearchOptions,
+};
 
 // ---------- 最小 JSON 值 ----------
 
@@ -52,6 +66,19 @@ impl Json {
     fn as_str(&self) -> Option<&str> {
         match self {
             Json::Str(s) => Some(s),
+            _ => None,
+        }
+    }
+    fn as_arr(&self) -> Option<&[Json]> {
+        match self {
+            Json::Arr(items) => Some(items),
+            _ => None,
+        }
+    }
+    fn as_f64(&self) -> Option<f64> {
+        match self {
+            Json::Num(n) => n.parse::<f64>().ok(),
+            Json::Str(s) => s.parse::<f64>().ok(),
             _ => None,
         }
     }
@@ -129,7 +156,10 @@ impl Parser {
         let v = p.value(0)?;
         p.skip_ws();
         if p.pos != p.chars.len() {
-            return Err(format!("JSON 解析失败：第 {} 个字符后有多余内容", p.pos + 1));
+            return Err(format!(
+                "JSON 解析失败：第 {} 个字符后有多余内容",
+                p.pos + 1
+            ));
         }
         Ok(v)
     }
@@ -149,7 +179,10 @@ impl Parser {
             self.pos += 1;
             Ok(())
         } else {
-            Err(format!("JSON 解析失败：期望 '{c}'，在第 {} 个字符处", self.pos + 1))
+            Err(format!(
+                "JSON 解析失败：期望 '{c}'，在第 {} 个字符处",
+                self.pos + 1
+            ))
         }
     }
 
@@ -318,14 +351,13 @@ impl Parser {
                                     self.expect('u')?;
                                     let lo = self.hex4()?;
                                     if !(0xDC00..0xE000).contains(&lo) {
-                                        return Err(
-                                            "JSON 解析失败：\\u 代理对不合法".to_string()
-                                        );
+                                        return Err("JSON 解析失败：\\u 代理对不合法".to_string());
                                     }
                                     let cp = 0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00);
                                     out.push(
-                                        char::from_u32(cp)
-                                            .ok_or_else(|| "JSON 解析失败：码点不合法".to_string())?,
+                                        char::from_u32(cp).ok_or_else(|| {
+                                            "JSON 解析失败：码点不合法".to_string()
+                                        })?,
                                     );
                                 } else {
                                     return Err("JSON 解析失败：\\u 高代理缺少低代理".to_string());
@@ -368,9 +400,7 @@ fn err(msg: impl Into<String>) -> Json {
 
 fn req_str<'a>(req: &'a Json, key: &str) -> Result<&'a str, Json> {
     match req.get(key) {
-        Some(v) => v
-            .as_str()
-            .ok_or_else(|| err(format!("{key} 必须是字符串"))),
+        Some(v) => v.as_str().ok_or_else(|| err(format!("{key} 必须是字符串"))),
         None => Err(err(format!("缺 {key}"))),
     }
 }
@@ -395,6 +425,225 @@ fn sandbox_from(req: &Json) -> Result<Sandbox, Json> {
     Sandbox::new(mode, workspace).map_err(|e| err(e.to_string()))
 }
 
+// ---------- 记忆引擎 op（memchain-memory） ----------
+
+/// 数字输出：整数值不带小数点（与 JS JSON.stringify 口径一致）。
+fn json_num(x: f64) -> Json {
+    if x.is_finite() && x.fract() == 0.0 && x.abs() < 9e15 {
+        Json::Num(format!("{}", x as i64))
+    } else {
+        Json::Num(format!("{x}"))
+    }
+}
+
+fn field_str(obj: &Json, key: &str) -> String {
+    obj.get(key)
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string()
+}
+
+fn field_opt_str(obj: &Json, key: &str) -> Option<String> {
+    obj.get(key).and_then(|v| v.as_str()).map(|s| s.to_string())
+}
+
+fn field_f64(obj: &Json, key: &str) -> f64 {
+    obj.get(key).and_then(|v| v.as_f64()).unwrap_or(0.0)
+}
+
+/// tags/sem_keys：DB 行是 JSON 数组字符串，原样保留；传数组时序列化为
+/// 同形态字符串；缺失/其他类型按空数组。
+fn field_tags(obj: &Json, key: &str) -> String {
+    match obj.get(key) {
+        Some(Json::Str(s)) => s.clone(),
+        Some(v @ Json::Arr(_)) => v.to_line(),
+        _ => "[]".to_string(),
+    }
+}
+
+fn node_from_json(v: &Json) -> Node {
+    Node {
+        id: field_str(v, "id"),
+        session_id: field_str(v, "session_id"),
+        title: field_str(v, "title"),
+        body: field_str(v, "body"),
+        kind: field_str(v, "kind"),
+        tags: field_tags(v, "tags"),
+        sem_keys: field_tags(v, "sem_keys"),
+        score: field_f64(v, "score"),
+        layer: field_str(v, "layer"),
+        parent: field_opt_str(v, "parent"),
+        created: field_f64(v, "created") as i64,
+    }
+}
+
+fn mistake_from_json(v: &Json) -> Mistake {
+    Mistake {
+        id: field_str(v, "id"),
+        node_id: field_opt_str(v, "node_id"),
+        session_id: field_opt_str(v, "session_id"),
+        wrong: field_str(v, "wrong"),
+        correct: field_str(v, "correct"),
+        source: field_str(v, "source"),
+        created: field_f64(v, "created") as i64,
+    }
+}
+
+/// 命中序列化：节点字段展开 + rank/bm25/vec/vecSrc + 可选标注，
+/// 与 sidecar searchMemory 返回对象逐字段一致。
+fn hit_to_json(h: &SearchHit) -> Json {
+    let n = &h.node;
+    let mut pairs: Vec<(String, Json)> = vec![
+        ("id".into(), Json::Str(n.id.clone())),
+        ("session_id".into(), Json::Str(n.session_id.clone())),
+        ("title".into(), Json::Str(n.title.clone())),
+        ("body".into(), Json::Str(n.body.clone())),
+        ("kind".into(), Json::Str(n.kind.clone())),
+        ("tags".into(), Json::Str(n.tags.clone())),
+        ("sem_keys".into(), Json::Str(n.sem_keys.clone())),
+        ("score".into(), json_num(n.score)),
+        ("layer".into(), Json::Str(n.layer.clone())),
+        (
+            "parent".into(),
+            n.parent.clone().map_or(Json::Null, Json::Str),
+        ),
+        ("created".into(), Json::Num(n.created.to_string())),
+        ("rank".into(), json_num(h.rank)),
+        ("bm25".into(), json_num(h.bm25)),
+        ("vec".into(), json_num(h.vec)),
+        ("vecSrc".into(), Json::Str(h.vec_src.clone())),
+    ];
+    if let Some(t) = &h.temporal {
+        pairs.push(("temporal".into(), Json::Str(t.clone())));
+    }
+    if let Some(hop) = h.chain_hop {
+        pairs.push(("chainHop".into(), Json::Num(hop.to_string())));
+    }
+    if let Some(c) = &h.correction {
+        pairs.push((
+            "correction".into(),
+            Json::Obj(vec![
+                ("wrong".into(), Json::Str(c.wrong.clone())),
+                ("correct".into(), Json::Str(c.correct.clone())),
+                (
+                    "source".into(),
+                    Json::Str(c.source.clone().unwrap_or_default()),
+                ),
+            ]),
+        ));
+    }
+    if let Some(c) = &h.mistake_blocked {
+        pairs.push((
+            "mistakeBlocked".into(),
+            Json::Obj(vec![
+                ("wrong".into(), Json::Str(c.wrong.clone())),
+                ("correct".into(), Json::Str(c.correct.clone())),
+            ]),
+        ));
+    }
+    Json::Obj(pairs)
+}
+
+fn handle_memory_search(req: &Json) -> Json {
+    let query = match opt_str(req, "query") {
+        Ok(Some(q)) => q.to_string(),
+        Ok(None) => match opt_str(req, "q") {
+            Ok(q) => q.unwrap_or("").to_string(),
+            Err(e) => return e,
+        },
+        Err(e) => return e,
+    };
+    // limit 口径与 JS 一致：缺省 8，非数字按 NaN 在引擎内钳制为 8
+    let limit = match req.get("limit") {
+        None | Some(Json::Null) => 8.0,
+        Some(v) => v.as_f64().unwrap_or(f64::NAN),
+    };
+    let mode = match opt_str(req, "mode") {
+        Ok(m) => SearchMode::parse(m.unwrap_or("hybrid")),
+        Err(e) => return e,
+    };
+    let nodes: Vec<Node> = match req.get("nodes") {
+        None | Some(Json::Null) => Vec::new(),
+        Some(v) => match v.as_arr() {
+            Some(items) => items.iter().map(node_from_json).collect(),
+            None => return err("nodes 必须是数组"),
+        },
+    };
+    let mistakes: Vec<Mistake> = match req.get("mistakes") {
+        None | Some(Json::Null) => Vec::new(),
+        Some(v) => match v.as_arr() {
+            Some(items) => items.iter().map(mistake_from_json).collect(),
+            None => return err("mistakes 必须是数组"),
+        },
+    };
+    let session_ids: Option<HashSet<String>> = match req.get("sessionIds") {
+        None | Some(Json::Null) => None,
+        Some(v) => match v.as_arr() {
+            Some(items) => Some(
+                items
+                    .iter()
+                    .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                    .collect(),
+            ),
+            None => return err("sessionIds 必须是数组或 null"),
+        },
+    };
+    let mut boosts: HashMap<String, f64> = HashMap::new();
+    if let Some(Json::Obj(pairs)) = req.get("boosts") {
+        for (k, v) in pairs {
+            if let Some(w) = v.as_f64() {
+                boosts.insert(k.clone(), w);
+            }
+        }
+    }
+    let prefetch_ids: HashSet<String> = match req.get("prefetchIds") {
+        Some(v) => v
+            .as_arr()
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                    .collect()
+            })
+            .unwrap_or_default(),
+        None => HashSet::new(),
+    };
+    let opts = SearchOptions {
+        mode,
+        session_ids,
+        boosts,
+        prefetch_ids,
+    };
+    let hits = search_memory(&query, limit, &nodes, &mistakes, &opts);
+    ok(vec![
+        ("engine".into(), Json::Str("rust".into())),
+        (
+            "results".into(),
+            Json::Arr(hits.iter().map(hit_to_json).collect()),
+        ),
+    ])
+}
+
+fn handle_prompt_optimize(req: &Json) -> Json {
+    let text = match req_str(req, "text") {
+        Ok(t) => t,
+        Err(e) => return e,
+    };
+    let r = local_optimize_prompt(text);
+    ok(vec![
+        ("engine".into(), Json::Str("rust-local-rules".into())),
+        ("optimized".into(), Json::Str(r.optimized)),
+        ("intent".into(), Json::Str(r.intent)),
+        ("goal".into(), Json::Str(r.goal)),
+        (
+            "constraints".into(),
+            Json::Arr(r.constraints.into_iter().map(Json::Str).collect()),
+        ),
+        ("format".into(), Json::Str(r.format)),
+        ("defaultOut".into(), Json::Str(r.default_out)),
+    ])
+}
+
 fn handle(req: &Json) -> Json {
     let op = match req_str(req, "op") {
         Ok(op) => op,
@@ -404,7 +653,10 @@ fn handle(req: &Json) -> Json {
         "health" => ok(vec![
             ("op".into(), Json::Str("health".into())),
             ("name".into(), Json::Str("memchain-core".into())),
-            ("version".into(), Json::Str(env!("CARGO_PKG_VERSION").into())),
+            (
+                "version".into(),
+                Json::Str(env!("CARGO_PKG_VERSION").into()),
+            ),
             (
                 "perms".into(),
                 Json::Arr(vec![
@@ -413,7 +665,26 @@ fn handle(req: &Json) -> Json {
                     Json::Str("full".into()),
                 ]),
             ),
+            (
+                "ops".into(),
+                Json::Arr(
+                    [
+                        "health",
+                        "list",
+                        "read",
+                        "write",
+                        "exec",
+                        "memory.search",
+                        "prompt.optimize",
+                    ]
+                    .iter()
+                    .map(|s| Json::Str(s.to_string()))
+                    .collect(),
+                ),
+            ),
         ]),
+        "memory.search" => handle_memory_search(req),
+        "prompt.optimize" => handle_prompt_optimize(req),
         "list" => {
             let sb = match sandbox_from(req) {
                 Ok(sb) => sb,
@@ -514,7 +785,7 @@ fn handle(req: &Json) -> Json {
             }
         }
         other => err(format!(
-            "未知 op：{other}（支持 health/list/read/write/exec）"
+            "未知 op：{other}（支持 health/list/read/write/exec/memory.search/prompt.optimize）"
         )),
     }
 }
@@ -538,7 +809,7 @@ fn main() {
         Some("--help" | "-h") => {
             println!(
                 "memchain-core {} — stdin 一行 JSON 请求，stdout 一行 JSON 响应（读到 EOF 退出）\n\
-                 op: health | list | read | write | exec\n\
+                 op: health | list | read | write | exec | memory.search | prompt.optimize\n\
                  例: {{\"op\":\"health\"}}\n\
                      {{\"op\":\"write\",\"path\":\"a.txt\",\"content\":\"你好\",\"perm\":\"workspace\",\"workspace\":\"/abs/ws\"}}",
                 env!("CARGO_PKG_VERSION")
@@ -613,8 +884,8 @@ mod tests {
 
     #[test]
     fn json_parse_and_escape_chinese_and_controls() {
-        let v = Parser::parse(r#"{"a":"你好\n\"x\"\\","b":[1,-2.5e2,true,null],"c":"😀"}"#)
-            .unwrap();
+        let v =
+            Parser::parse(r#"{"a":"你好\n\"x\"\\","b":[1,-2.5e2,true,null],"c":"😀"}"#).unwrap();
         assert_eq!(v.get("a").unwrap().as_str().unwrap(), "你好\n\"x\"\\");
         assert_eq!(v.get("c").unwrap().as_str().unwrap(), "😀");
         let line = v.to_line();
@@ -634,7 +905,10 @@ mod tests {
         assert!(!is_ok(&req(r#"{"op":"nope"}"#)));
         assert!(!is_ok(&req("not json")));
         assert!(!is_ok(&req("[1]")));
-        assert!(!is_ok(&req(r#"{"op":"read","path":"a.txt"}"#)), "缺 workspace");
+        assert!(
+            !is_ok(&req(r#"{"op":"read","path":"a.txt"}"#)),
+            "缺 workspace"
+        );
         assert!(!is_ok(&req(
             r#"{"op":"read","path":"a.txt","perm":"admin","workspace":"/tmp"}"#
         )));
@@ -666,7 +940,12 @@ mod tests {
             r#"{{"op":"write","path":"b.txt","content":"x","perm":"view","workspace":{ws}}}"#
         ));
         assert!(!is_ok(&v));
-        assert!(v.get("error").unwrap().as_str().unwrap().contains("仅可查看"));
+        assert!(v
+            .get("error")
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .contains("仅可查看"));
         // workspace 外写 + 路径穿越被拒
         for path in ["../outside.txt", "sub/../../outside.txt"] {
             let v = req(&format!(
@@ -696,11 +975,8 @@ mod tests {
         assert!(is_ok(&req(&format!(
             r#"{{"op":"list","perm":"workspace","workspace":{ws}}}"#
         ))));
-        std::os::unix::fs::symlink(
-            root.0.join("secret.txt"),
-            root.0.join("workspace/link.txt"),
-        )
-        .unwrap();
+        std::os::unix::fs::symlink(root.0.join("secret.txt"), root.0.join("workspace/link.txt"))
+            .unwrap();
         let v = req(&format!(
             r#"{{"op":"read","path":"link.txt","perm":"workspace","workspace":{ws}}}"#
         ));
@@ -725,11 +1001,55 @@ mod tests {
             r#"{{"op":"exec","command":"{cmd}","perm":"view","workspace":{ws}}}"#
         ));
         assert!(!is_ok(&v));
-        assert!(v.get("error").unwrap().as_str().unwrap().contains("仅可查看"));
+        assert!(v
+            .get("error")
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .contains("仅可查看"));
         // workspace 档 cwd 穿越被拒
         let v = req(&format!(
             r#"{{"op":"exec","command":"{cmd}","cwd":"..","perm":"workspace","workspace":{ws}}}"#
         ));
         assert!(!is_ok(&v), "{v:?}");
+    }
+
+    #[test]
+    fn memory_search_op_roundtrip() {
+        let v = req(
+            r#"{"op":"memory.search","query":"之前定的经费额度是三千开头的那个项目叫什么","limit":5,
+            "nodes":[
+              {"id":"fact","session_id":"s1","title":"青岚计划的预算是三千五百元","body":"青岚计划的预算是三千五百元。团队在周会上确认了这项安排并记录在案。","kind":"TAG 关键点","tags":"[]","sem_keys":"[]","score":80,"layer":"L1","parent":null,"created":1000},
+              {"id":"dist","session_id":"s1","title":"雾桥方案备选0的预算是八千二百元","body":"雾桥方案备选0的预算是八千二百元。团队在周会上确认了这项安排并记录在案。","kind":"RAG 语义点","tags":[],"sem_keys":[],"score":40,"layer":"L2","parent":null,"created":2000}
+            ],"mistakes":[],"sessionIds":null}"#,
+        );
+        assert!(is_ok(&v), "{v:?}");
+        assert_eq!(v.get("engine").unwrap().as_str().unwrap(), "rust");
+        let results = v.get("results").unwrap().as_arr().unwrap();
+        assert_eq!(results[0].get("id").unwrap().as_str().unwrap(), "fact");
+        assert!(results[0].get("rank").is_some());
+        assert_eq!(results[0].get("vecSrc").unwrap().as_str().unwrap(), "local");
+        // nodes 非数组报错，不崩
+        assert!(!is_ok(&req(
+            r#"{"op":"memory.search","query":"x","nodes":{}}"#
+        )));
+        // 空节点空结果
+        let v = req(r#"{"op":"memory.search","query":"青岚","nodes":[]}"#);
+        assert!(is_ok(&v));
+        assert_eq!(v.get("results").unwrap().as_arr().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn prompt_optimize_op() {
+        let v = req(r#"{"op":"prompt.optimize","text":"帮我写一个排序函数，不要用递归"}"#);
+        assert!(is_ok(&v), "{v:?}");
+        assert_eq!(v.get("intent").unwrap().as_str().unwrap(), "写代码");
+        assert!(v
+            .get("optimized")
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .contains("【目标】"));
+        assert!(!is_ok(&req(r#"{"op":"prompt.optimize"}"#)));
     }
 }

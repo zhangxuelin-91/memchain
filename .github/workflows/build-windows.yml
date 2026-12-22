@@ -23,7 +23,7 @@ jobs:
         with:
           workspaces: |
             src-tauri -> target
-            memchain-core -> target
+            . -> target
       - name: 构建 Rust 核心（文件/执行/沙箱，随软件打包）
         run: cargo build --release --manifest-path memchain-core/Cargo.toml
       - run: npm install

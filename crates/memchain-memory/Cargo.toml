@@ -1,0 +1,8 @@
+[package]
+name = "memchain-memory"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "忆链 MemChain 记忆引擎：TAG+RAG 混合检索（BM25+本地向量）、查询理解、记错本、因果链扩张、提示词优化（零依赖纯 std，自 sidecar 真迁移）"
+
+[dependencies]

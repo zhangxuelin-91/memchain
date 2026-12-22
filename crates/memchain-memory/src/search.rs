@@ -1,0 +1,1128 @@
+//! 混合检索 + 记错本：对应 sidecar 的 corpusOf / searchMemory /
+//! applyMistakes / mistakeSignals。打分分量与权重逐项对齐 JS：
+//! BM25（字段加权）+ 精确子串 + 值约束 + 实体-属性结构 + 本地向量 +
+//! TAG 温和加成 + 草案/子主体/期次让位 + 时序取代 + 因果链扩张，
+//! 最后记错本拦截/纠正优先。
+
+use std::collections::{HashMap, HashSet, VecDeque};
+
+use crate::doc::{doc_entry, DocEntry};
+use crate::query::{
+    canon_attr, has_draft_marker, has_phase_suffix, has_subunit_suffix, in_syn_table, parse_query,
+};
+use crate::text::{cosine, embed_local, norm_text, tokenize};
+use crate::{contains_any, is_js_space, js_len, round3};
+
+/// 记忆节点（与 sidecar DB `nodes` 行 / JS 对象契约一致：
+/// tags/sem_keys 是 JSON 数组字符串，parent 可空，created 为毫秒时间戳）。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Node {
+    pub id: String,
+    pub session_id: String,
+    pub title: String,
+    pub body: String,
+    pub kind: String,
+    pub tags: String,
+    pub sem_keys: String,
+    pub score: f64,
+    pub layer: String,
+    pub parent: Option<String>,
+    pub created: i64,
+}
+
+impl Node {
+    pub fn new(id: &str, body: &str) -> Self {
+        Node {
+            id: id.to_string(),
+            body: body.to_string(),
+            kind: "RAG 语义点".to_string(),
+            tags: "[]".to_string(),
+            sem_keys: "[]".to_string(),
+            layer: "L1".to_string(),
+            ..Node::default()
+        }
+    }
+}
+
+/// 记错本条目（与 DB `mistakes` 行一致）。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Mistake {
+    pub id: String,
+    pub node_id: Option<String>,
+    pub session_id: Option<String>,
+    pub wrong: String,
+    pub correct: String,
+    pub source: String,
+    pub created: i64,
+}
+
+/// 纠正/拦截标注（JS `correction` / `mistakeBlocked`；
+/// mistakeBlocked 无 source，序列化时省略）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct Correction {
+    pub wrong: String,
+    pub correct: String,
+    pub source: Option<String>,
+}
+
+/// 检索命中（JS 返回对象 = 节点字段展开 + rank/bm25/vec/vecSrc
+/// 及可选 temporal/chainHop/correction/mistakeBlocked）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct SearchHit {
+    pub node: Node,
+    pub rank: f64,
+    pub bm25: f64,
+    pub vec: f64,
+    pub vec_src: String,
+    pub temporal: Option<String>,
+    pub chain_hop: Option<i64>,
+    pub correction: Option<Correction>,
+    pub mistake_blocked: Option<Correction>,
+}
+
+impl SearchHit {
+    fn bare(node: Node, rank: f64, bm25: f64, vec: f64, vec_src: &str) -> Self {
+        SearchHit {
+            node,
+            rank,
+            bm25,
+            vec,
+            vec_src: vec_src.to_string(),
+            temporal: None,
+            chain_hop: None,
+            correction: None,
+            mistake_blocked: None,
+        }
+    }
+}
+
+/// 检索模式：hybrid 混合打分；bm25 纯 BM25 基线（旧版分词与打分对照）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SearchMode {
+    Hybrid,
+    Bm25,
+}
+
+impl SearchMode {
+    /// JS 口径：只有字面 "bm25" 是基线模式，其余一律 hybrid。
+    pub fn parse(s: &str) -> Self {
+        if s == "bm25" {
+            SearchMode::Bm25
+        } else {
+            SearchMode::Hybrid
+        }
+    }
+}
+
+/// 检索选项。boosts/prefetch_ids 是 JS 进程内 SLC 状态的显式传入：
+/// boosts 为 nodeId → 当前加成乘子（hybrid 打分末尾乘入，bm25 模式只看
+/// 是否在 boosts/prefetch 中，命中乘 1.15，与 JS 一致）。
+#[derive(Debug, Clone, Default)]
+pub struct SearchOptions {
+    pub mode: SearchMode,
+    /// 记错本作用域过滤（None = 全局；节点本身应由调用方先按作用域筛好）。
+    pub session_ids: Option<HashSet<String>>,
+    pub boosts: HashMap<String, f64>,
+    pub prefetch_ids: HashSet<String>,
+}
+
+impl Default for SearchMode {
+    fn default() -> Self {
+        SearchMode::Hybrid
+    }
+}
+
+/// JS limit 口径：非有限数 → 8，否则钳制 0..=200 并向下取整。
+pub fn clamp_limit(limit: f64) -> usize {
+    if limit.is_finite() {
+        limit.floor().clamp(0.0, 200.0) as usize
+    } else {
+        8
+    }
+}
+
+struct CohortItem {
+    id: String,
+    value: String,
+    created: i64,
+}
+
+struct Corpus {
+    entries: Vec<DocEntry>,
+    df: HashMap<String, usize>,
+    df_legacy: HashMap<String, usize>,
+    avg_len: f64,
+    avg_len_legacy: f64,
+    /// 时序冲突分组：subject|attr -> 同一事实的新旧版本列表。
+    cohorts: HashMap<String, Vec<CohortItem>>,
+    by_id: HashMap<String, usize>,
+    children_of: HashMap<String, Vec<String>>,
+}
+
+fn build_corpus(nodes: &[Node]) -> Corpus {
+    let entries: Vec<DocEntry> = nodes.iter().map(doc_entry).collect();
+    let mut df: HashMap<String, usize> = HashMap::new();
+    let mut df_legacy: HashMap<String, usize> = HashMap::new();
+    let (mut len_sum, mut len_legacy_sum) = (0.0, 0.0);
+    for e in &entries {
+        for t in e.tf.keys() {
+            *df.entry(t.clone()).or_insert(0) += 1;
+        }
+        for t in e.tf_legacy.keys() {
+            *df_legacy.entry(t.clone()).or_insert(0) += 1;
+        }
+        len_sum += e.len;
+        len_legacy_sum += e.len_legacy;
+    }
+    let mut cohorts: HashMap<String, Vec<CohortItem>> = HashMap::new();
+    for (n, e) in nodes.iter().zip(entries.iter()) {
+        for p in &e.pairs {
+            if p.subject.is_empty() || js_len(&p.subject) < 2 {
+                continue;
+            }
+            cohorts
+                .entry(format!("{}|{}", p.subject, p.attr))
+                .or_default()
+                .push(CohortItem {
+                    id: n.id.clone(),
+                    value: p.value.clone(),
+                    created: n.created,
+                });
+        }
+    }
+    cohorts.retain(|_, list| {
+        let values: HashSet<&str> = list.iter().map(|x| x.value.as_str()).collect();
+        let times: Vec<i64> = list.iter().map(|x| x.created).collect();
+        values.len() >= 2 && times.iter().max() != times.iter().min()
+    });
+    let by_id: HashMap<String, usize> = nodes
+        .iter()
+        .enumerate()
+        .map(|(i, n)| (n.id.clone(), i))
+        .collect();
+    let mut children_of: HashMap<String, Vec<String>> = HashMap::new();
+    for n in nodes {
+        if let Some(parent) = &n.parent {
+            if by_id.contains_key(parent) {
+                children_of
+                    .entry(parent.clone())
+                    .or_default()
+                    .push(n.id.clone());
+            }
+        }
+    }
+    for kids in children_of.values_mut() {
+        kids.sort_by_key(|id| nodes[by_id[id]].created);
+    }
+    Corpus {
+        avg_len: if entries.is_empty() {
+            1.0
+        } else {
+            len_sum / entries.len() as f64
+        },
+        avg_len_legacy: if entries.is_empty() {
+            1.0
+        } else {
+            len_legacy_sum / entries.len() as f64
+        },
+        entries,
+        df,
+        df_legacy,
+        cohorts,
+        by_id,
+        children_of,
+    }
+}
+
+/// 错误说法独有信号：错误句里有、纠正句里没有的值
+/// （数字/英文词为强信号，中文二元组为弱信号）。
+fn mistake_signals(m: &Mistake) -> (Vec<String>, Vec<String>) {
+    fn vals(t: &str) -> Vec<String> {
+        // /\d+(?:\.\d+)?|[a-zA-Z][a-zA-Z0-9_+-]{1,}/g，小写
+        let chars: Vec<char> = t.chars().collect();
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < chars.len() {
+            let c = chars[i];
+            if c.is_ascii_digit() {
+                let start = i;
+                while i < chars.len() && chars[i].is_ascii_digit() {
+                    i += 1;
+                }
+                if i + 1 < chars.len() && chars[i] == '.' && chars[i + 1].is_ascii_digit() {
+                    i += 1;
+                    while i < chars.len() && chars[i].is_ascii_digit() {
+                        i += 1;
+                    }
+                }
+                out.push(chars[start..i].iter().collect::<String>().to_lowercase());
+            } else if c.is_ascii_alphabetic() {
+                let start = i;
+                i += 1;
+                while i < chars.len()
+                    && (chars[i].is_ascii_alphanumeric() || matches!(chars[i], '_' | '+' | '-'))
+                {
+                    i += 1;
+                }
+                if i - start >= 2 {
+                    out.push(chars[start..i].iter().collect::<String>().to_lowercase());
+                }
+                // 单字母不匹配 {1,}，JS 正则在此位置失败后前进一格；
+                // 上面已吞掉后续字符类，但单字母后必是非该类字符，等价。
+            } else {
+                i += 1;
+            }
+        }
+        out
+    }
+    let wv: HashSet<String> = vals(&m.wrong).into_iter().collect();
+    let cv: HashSet<String> = vals(&m.correct).into_iter().collect();
+    let strong: Vec<String> = wv.difference(&cv).cloned().collect();
+    let wt: HashSet<String> = tokenize(&m.wrong)
+        .into_iter()
+        .filter(|t| js_len(t) > 1)
+        .collect();
+    let ct: HashSet<String> = tokenize(&m.correct)
+        .into_iter()
+        .filter(|t| js_len(t) > 1)
+        .collect();
+    let weak: Vec<String> = wt.difference(&ct).cloned().collect();
+    (strong, weak)
+}
+
+/// 检索时应用记错本：scored 已排序未截断；返回调整后的列表。
+/// 查询命中错误说法时纠正节点优先并带 correction 标注；含错误内容的
+/// 节点降权拦截并带 mistakeBlocked 标注。
+pub fn apply_mistakes(
+    q: &str,
+    mut scored: Vec<SearchHit>,
+    nodes: &[Node],
+    mistakes: &[Mistake],
+    session_ids: Option<&HashSet<String>>,
+) -> Vec<SearchHit> {
+    let all: Vec<&Mistake> = mistakes
+        .iter()
+        .filter(|m| match session_ids {
+            None => true,
+            Some(scope) => match &m.session_id {
+                None => true,
+                Some(sid) => scope.contains(sid),
+            },
+        })
+        .collect();
+    if all.is_empty() {
+        return scored;
+    }
+    let q_norm = norm_text(q);
+    let node_by_id: HashMap<&str, &Node> = nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+    let mut inject: Vec<SearchHit> = Vec::new();
+    for m in all {
+        let (strong, weak) = mistake_signals(m);
+        // 查询是否在问错误说法：独有值逐字出现，或错误句二元组高覆盖
+        let strong_hit = strong.iter().any(|v| q_norm.contains(v.as_str()));
+        let weak_hit = weak.len() >= 3
+            && weak.iter().filter(|t| q.contains(t.as_str())).count() as f64 / weak.len() as f64
+                >= 0.6;
+        let query_hits_wrong = strong_hit || weak_hit;
+        // 含错误内容的节点：正文逐字含错误独有值且不是纠正节点本身 → 拦截降权
+        let wrong_toks: Vec<String> = tokenize(&m.wrong)
+            .into_iter()
+            .filter(|t| js_len(t) > 1)
+            .collect();
+        for x in scored.iter_mut() {
+            if Some(&x.node.id) == m.node_id.as_ref() {
+                continue;
+            }
+            let body_norm = norm_text(&x.node.body);
+            // 错误句与纠正句常只差一个值：独有值在正文 + 错误句词面高重合即含错误
+            let overlap = if wrong_toks.is_empty() {
+                0.0
+            } else {
+                wrong_toks
+                    .iter()
+                    .filter(|t| x.node.body.contains(t.as_str()))
+                    .count() as f64
+                    / wrong_toks.len() as f64
+            };
+            let contains_wrong = if !strong.is_empty() {
+                strong
+                    .iter()
+                    .any(|v| js_len(v) >= 3 && body_norm.contains(v.as_str()))
+                    && overlap >= 0.15
+            } else {
+                let wn = norm_text(&m.wrong);
+                js_len(&wn) >= 6 && body_norm.contains(&wn.chars().take(24).collect::<String>())
+            };
+            if contains_wrong && (query_hits_wrong || !strong.is_empty()) {
+                x.rank = round3(x.rank * 0.12);
+                x.mistake_blocked = Some(Correction {
+                    wrong: m.wrong.clone(),
+                    correct: m.correct.clone(),
+                    source: None,
+                });
+            }
+        }
+        if !query_hits_wrong {
+            continue;
+        }
+        // 纠正后节点优先：已在结果中则加权标注；不在则从语料注入
+        let corr_idx = m
+            .node_id
+            .as_ref()
+            .and_then(|nid| scored.iter().rposition(|x| &x.node.id == nid));
+        if let Some(idx) = corr_idx {
+            let corr = &mut scored[idx];
+            corr.rank = round3(corr.rank * 1.8 + 2.0);
+            corr.correction = Some(Correction {
+                wrong: m.wrong.clone(),
+                correct: m.correct.clone(),
+                source: Some(m.source.clone()),
+            });
+        } else if let Some(n) = m
+            .node_id
+            .as_ref()
+            .and_then(|nid| node_by_id.get(nid.as_str()))
+        {
+            let mut hit = SearchHit::bare(
+                (*n).clone(),
+                scored.first().map(|x| x.rank).unwrap_or(1.0) + 2.0,
+                0.0,
+                0.0,
+                "mistake-book",
+            );
+            hit.correction = Some(Correction {
+                wrong: m.wrong.clone(),
+                correct: m.correct.clone(),
+                source: Some(m.source.clone()),
+            });
+            inject.push(hit);
+        }
+    }
+    if !inject.is_empty() {
+        inject.extend(scored);
+        scored = inject;
+    }
+    scored.sort_by(|a, b| {
+        b.rank
+            .partial_cmp(&a.rank)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    scored
+}
+
+/// 混合检索主入口（JS `searchMemory`）。nodes 应已按作用域筛好；
+/// limit 为 JS 口径原始值（内部 clamp）。查询截断 8000 字防无界分词。
+pub fn search_memory(
+    q: &str,
+    limit: f64,
+    nodes: &[Node],
+    mistakes: &[Mistake],
+    opts: &SearchOptions,
+) -> Vec<SearchHit> {
+    let q: String = q.chars().take(8000).collect();
+    let limit = clamp_limit(limit);
+    if nodes.is_empty() || q.is_empty() || limit == 0 {
+        return Vec::new();
+    }
+    let corpus = build_corpus(nodes);
+    let n_docs = nodes.len() as f64;
+    let (k1, b) = (1.5f64, 0.75f64);
+    let idf_of = |df: &HashMap<String, usize>, t: &str| -> f64 {
+        let d = df.get(t).copied().unwrap_or(0) as f64;
+        (1.0 + (n_docs - d + 0.5) / (d + 0.5)).ln()
+    };
+
+    let mut scored: Vec<SearchHit> = if opts.mode == SearchMode::Bm25 {
+        // 纯 BM25 基线：保持旧版分词与打分（含 TAG/预取乘子），作对照
+        let q_toks = tokenize(&q);
+        nodes
+            .iter()
+            .zip(corpus.entries.iter())
+            .map(|(n, e)| {
+                let mut s = 0.0;
+                for t in &q_toks {
+                    if let Some(&f) = e.tf_legacy.get(t) {
+                        s += idf_of(&corpus.df_legacy, t) * (f * (k1 + 1.0))
+                            / (f + k1 * (1.0 - b + b * e.len_legacy / corpus.avg_len_legacy));
+                    }
+                }
+                let mut rank = s;
+                if n.kind.starts_with("TAG") {
+                    rank *= 1.3;
+                }
+                if (opts.prefetch_ids.contains(&n.id) || opts.boosts.contains_key(&n.id))
+                    && rank > 0.0
+                {
+                    rank *= 1.15;
+                }
+                SearchHit::bare(n.clone(), round3(rank), round3(s), 0.0, "bm25")
+            })
+            .collect()
+    } else {
+        let pq = parse_query(&q);
+        if pq.clean.is_empty() {
+            return Vec::new(); // 纯套话查询无内容词，不靠向量噪声乱召回
+        }
+        // 时序冲突：查当前事实默认最新版胜出，明说原来/最初/旧版时反过来
+        let historical = contains_any(
+            &q,
+            &[
+                "原来", "最初", "旧版", "旧的", "历史", "曾经", "以前", "原先",
+            ],
+        );
+        // 精确子串的稀有度：内容块在多少节点里逐字出现
+        let chunk_idf: Vec<f64> = pq
+            .chunks
+            .iter()
+            .map(|c| {
+                let cdf = nodes
+                    .iter()
+                    .filter(|n| n.body.contains(c.as_str()) || n.title.contains(c.as_str()))
+                    .count();
+                if cdf > 0 {
+                    (1.0 + n_docs / (1.0 + cdf as f64)).ln()
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+        let q_vec_local = embed_local(&pq.clean, 256);
+        let query_canon: HashSet<&str> = pq.phrases.iter().map(|p| canon_attr(p)).collect();
+        let (prefix, suffix, contains) = (
+            pq.cons.prefix.as_deref(),
+            pq.cons.suffix.as_deref(),
+            pq.cons.contains.as_deref(),
+        );
+        nodes
+            .iter()
+            .zip(corpus.entries.iter())
+            .map(|(n, e)| {
+                let mut s = 0.0;
+                for (t, w) in &pq.weighted {
+                    if let Some(&f) = e.tf.get(t) {
+                        s += w * idf_of(&corpus.df, t) * (f * (k1 + 1.0))
+                            / (f + k1 * (1.0 - b + b * e.len / corpus.avg_len));
+                    }
+                }
+                // 精确子串加权：查询内容块逐字出现，越稀有越值钱；边界感知
+                // （嵌在更长的名字里只算半分，那是另一个主体）
+                let mut exact = 0.0;
+                for (ci, c) in pq.chunks.iter().enumerate() {
+                    if chunk_idf[ci] == 0.0 {
+                        continue;
+                    }
+                    let mut best = 0.0f64;
+                    for text in [&n.body, &n.title] {
+                        // JS indexOf 逐位推进（at+1），只在命中处判边界
+                        let mut from = 0usize;
+                        while best < 1.0 {
+                            let at = match text[from..].find(c.as_str()) {
+                                Some(rel) => from + rel,
+                                None => break,
+                            };
+                            let boundary = |ch: Option<char>| match ch {
+                                None => true,
+                                Some(ch) => {
+                                    is_js_space(ch)
+                                        || matches!(
+                                            ch,
+                                            '，' | '。'
+                                                | '；'
+                                                | '、'
+                                                | '！'
+                                                | '？'
+                                                | '：'
+                                                | ':'
+                                                | '的'
+                                                | '了'
+                                                | '是'
+                                                | '为'
+                                                | '和'
+                                                | '与'
+                                                | '或'
+                                                | '在'
+                                                | '有'
+                                                | '把'
+                                                | '被'
+                                                | '让'
+                                                | '给'
+                                                | '对'
+                                                | '从'
+                                                | '到'
+                                                | '·'
+                                                | '-'
+                                                | '—'
+                                                | '('
+                                                | ')'
+                                                | '（'
+                                                | '）'
+                                                | '「'
+                                                | '」'
+                                                | '“'
+                                                | '”'
+                                        )
+                                }
+                            };
+                            let before = text[..at].chars().last();
+                            let after = text[at + c.len()..].chars().next();
+                            best = best.max(if boundary(before) && boundary(after) {
+                                1.0
+                            } else {
+                                0.45
+                            });
+                            // 推进一个字符（JS at+1 个码元；中文一字一码元等价）
+                            from = at + text[at..].chars().next().map_or(1, |ch| ch.len_utf8());
+                        }
+                        if best >= 1.0 {
+                            break;
+                        }
+                    }
+                    exact += chunk_idf[ci] * (js_len(c).min(6) as f64) * 0.3 * best;
+                }
+                let exact = exact.min(6.0);
+                // 值约束加权/惩罚：「X开头」须落在值的位置
+                let mut cons_boost = 0.0;
+                let mut penalty = 1.0;
+                if let Some(prefix) = prefix {
+                    let at_value = e.pairs.iter().any(|p| p.value.starts_with(prefix))
+                        || n.body.contains(&format!("是{prefix}"))
+                        || n.body.contains(&format!("为{prefix}"))
+                        || n.body.contains(&format!("：{prefix}"))
+                        || n.body.starts_with(prefix);
+                    if at_value {
+                        cons_boost += 4.0 + js_len(prefix).min(6) as f64;
+                    } else if n.body.contains(prefix) || n.title.contains(prefix) {
+                        cons_boost += 2.0;
+                    } else {
+                        penalty *= 0.3;
+                    }
+                }
+                if let Some(suffix) = suffix {
+                    if e.pairs.iter().any(|p| p.value.ends_with(suffix)) || n.body.contains(suffix)
+                    {
+                        cons_boost += 4.0;
+                    } else {
+                        penalty *= 0.3;
+                    }
+                }
+                if let Some(contains) = contains {
+                    if n.body.contains(contains) || n.title.contains(contains) {
+                        cons_boost += 3.0;
+                    } else {
+                        penalty *= 0.4;
+                    }
+                }
+                // 实体-属性结构加权：查询问的属性与节点属性-值对对上，
+                // 且值满足约束时联合加权——反查问法靠这一条区分同属性干扰
+                let mut joint = 0.0f64;
+                let (mut draft_subject, mut phase_subject) = (false, false);
+                let (mut subject_exact, mut subject_mismatch) = (false, false);
+                for p in &e.pairs {
+                    if !p.subject.is_empty()
+                        && has_draft_marker(&p.subject)
+                        && !has_draft_marker(&q)
+                    {
+                        draft_subject = true;
+                    }
+                    if !p.subject.is_empty()
+                        && has_subunit_suffix(&p.subject)
+                        && !has_subunit_suffix(&q)
+                    {
+                        draft_subject = true;
+                    }
+                    if !p.subject.is_empty()
+                        && has_phase_suffix(&p.subject)
+                        && !has_phase_suffix(&q)
+                    {
+                        phase_subject = true;
+                    }
+                    if js_len(&p.subject) >= 2 {
+                        if pq.clean.contains(&p.subject) {
+                            subject_exact = true;
+                        } else {
+                            // 查询提到的只是主体前缀：那是另一个（子）主体
+                            let schars: Vec<char> = p.subject.chars().collect();
+                            for k in (2..schars.len()).rev() {
+                                let pre: String = schars[..k].iter().collect();
+                                if pq.clean.contains(&pre) {
+                                    subject_mismatch = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    let attr_hit = query_canon.contains(canon_attr(&p.attr))
+                        || (!in_syn_table(&p.attr)
+                            && pq
+                                .phrases
+                                .iter()
+                                .any(|ph| p.attr.contains(ph.as_str()) || ph.contains(&p.attr)));
+                    if !attr_hit {
+                        continue;
+                    }
+                    if let Some(prefix) = prefix {
+                        if p.value.starts_with(prefix) {
+                            joint = joint.max(8.0);
+                        }
+                    } else if suffix.is_none() {
+                        joint = joint.max(4.0);
+                    } else if let Some(suffix) = suffix {
+                        if p.value.ends_with(suffix) {
+                            joint = joint.max(8.0);
+                        }
+                    }
+                }
+                // 向量融合：本地哈希向量只作弱语义补充
+                let vec = cosine(&q_vec_local, &e.vec_local).max(0.0);
+                let mut rank =
+                    (s + exact + cons_boost + joint + if subject_exact { 5.0 } else { 0.0 })
+                        * penalty
+                        + vec * 1.6;
+                if subject_mismatch && !subject_exact {
+                    rank *= 0.9;
+                }
+                if n.kind.starts_with("TAG") {
+                    rank *= 1.05; // TAG 因果链优先（温和，不压过相关性）
+                }
+                if draft_subject {
+                    rank *= 0.92; // 备选/草案/下级单位主体让位于正式记录
+                } else if phase_subject {
+                    rank *= 0.98; // 二期等正式期次只轻微让位
+                }
+                if rank > 0.0 {
+                    if let Some(w) = opts.boosts.get(&n.id) {
+                        rank *= w; // SLC 预取加成（调用方传入当前乘子）
+                    }
+                }
+                // 相关性门槛：无词面/结构证据时不许靠向量噪声单独召回
+                if exact == 0.0 && joint == 0.0 && cons_boost == 0.0 && s < 1.0 {
+                    rank = 0.0;
+                }
+                // 时序取代：本节点属于查询所问冲突组时胜出版放大、落败版压低
+                let mut temporal: Option<&str> = None;
+                for p in &e.pairs {
+                    if js_len(&p.subject) < 2 || !pq.clean.contains(&p.subject) {
+                        continue;
+                    }
+                    let attr_hit = pq.phrases.iter().any(|ph| ph == &p.attr)
+                        || pq.clean.contains(&p.attr)
+                        || pq
+                            .phrases
+                            .iter()
+                            .any(|ph| p.attr.contains(ph.as_str()) || ph.contains(&p.attr));
+                    if !attr_hit {
+                        continue;
+                    }
+                    let key = format!("{}|{}", p.subject, p.attr);
+                    let list = match corpus.cohorts.get(&key) {
+                        Some(l) => l,
+                        None => continue,
+                    };
+                    let winner = list.iter().reduce(|a, x| {
+                        if (historical && x.created < a.created)
+                            || (!historical && x.created > a.created)
+                        {
+                            x
+                        } else {
+                            a
+                        }
+                    });
+                    if let Some(winner) = winner {
+                        temporal = Some(if winner.id == n.id {
+                            if historical {
+                                "oldest"
+                            } else {
+                                "latest"
+                            }
+                        } else {
+                            "superseded"
+                        });
+                    }
+                    break;
+                }
+                match temporal {
+                    Some("latest") | Some("oldest") => rank *= 1.9,
+                    Some("superseded") => rank *= 0.32,
+                    _ => {}
+                }
+                let mut hit =
+                    SearchHit::bare(n.clone(), round3(rank), round3(s), round3(vec), "local");
+                hit.temporal = temporal.map(|t| t.to_string());
+                hit
+            })
+            .collect()
+    };
+
+    scored.retain(|x| x.rank > 0.0);
+    scored.sort_by(|a, b| {
+        b.rank
+            .partial_cmp(&a.rank)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+
+    if opts.mode != SearchMode::Bm25 {
+        // 同正文重复节点只保留最高分一份，不挤占 TopK 名额
+        let mut seen_body: HashSet<String> = HashSet::new();
+        scored.retain(|x| {
+            let key = x
+                .node
+                .body
+                .split(|c: char| is_js_space(c))
+                .filter(|p| !p.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ");
+            seen_body.insert(key)
+        });
+        // 长链因果扩张：沿 parent 因果指针把锚点的祖先/后代整链带回。
+        // 方向由意图词判定；锚点只取 Top1（无链时依次试下一名，最多 5 名）。
+        let anc_intent = contains_any(&q, &["根本原因", "源头", "起因", "上游", "为什么", "原因"]);
+        let desc_intent = contains_any(&q, &["最终", "后果", "导致", "下游", "结果", "影响"]);
+        let chain_intent = contains_any(&q, &["因果", "链条", "全链", "链路"]);
+        if (anc_intent || desc_intent || chain_intent) && !scored.is_empty() {
+            let want_anc = anc_intent || (chain_intent && !desc_intent);
+            let want_desc = desc_intent || (chain_intent && !anc_intent);
+            let full_order = want_anc && want_desc;
+            let direct_by_id: HashMap<String, SearchHit> = scored
+                .iter()
+                .map(|x| (x.node.id.clone(), x.clone()))
+                .collect();
+            let mut ordered: Option<Vec<SearchHit>> = None;
+            let mut anchor_used: Option<SearchHit> = None;
+            for anchor in scored.iter().take(5) {
+                let mut ancestors: Vec<String> = Vec::new(); // 近→远
+                if want_anc {
+                    let mut guard: HashSet<String> = HashSet::from([anchor.node.id.clone()]);
+                    let mut cur: &Node = &anchor.node;
+                    while ancestors.len() < 64 {
+                        let parent = match &cur.parent {
+                            Some(p) if corpus.by_id.contains_key(p) && !guard.contains(p) => {
+                                p.clone()
+                            }
+                            _ => break,
+                        };
+                        guard.insert(parent.clone());
+                        ancestors.push(parent.clone());
+                        cur = &nodes[corpus.by_id[&parent]];
+                    }
+                }
+                let mut descendants: Vec<String> = Vec::new(); // BFS 近→远
+                if want_desc {
+                    let mut queue: VecDeque<(String, usize)> =
+                        VecDeque::from([(anchor.node.id.clone(), 0)]);
+                    let mut guard: HashSet<String> = HashSet::from([anchor.node.id.clone()]);
+                    while let Some((id, hop)) = queue.pop_front() {
+                        if descendants.len() >= 256 {
+                            break;
+                        }
+                        if hop >= 64 {
+                            continue;
+                        }
+                        if let Some(kids) = corpus.children_of.get(&id) {
+                            for kid in kids {
+                                if guard.insert(kid.clone()) {
+                                    descendants.push(kid.clone());
+                                    queue.push_back((kid.clone(), hop + 1));
+                                }
+                            }
+                        }
+                    }
+                }
+                if ancestors.is_empty() && descendants.is_empty() {
+                    continue; // 无链，试下一名
+                }
+                let mut hop_of: HashMap<String, i64> = HashMap::from([(anchor.node.id.clone(), 0)]);
+                for (i, id) in ancestors.iter().enumerate() {
+                    hop_of.insert(id.clone(), -(i as i64 + 1));
+                }
+                for (i, id) in descendants.iter().enumerate() {
+                    hop_of.entry(id.clone()).or_insert(i as i64 + 1);
+                }
+                let seq: Vec<String> = if full_order {
+                    let mut s: Vec<String> = ancestors.iter().rev().cloned().collect();
+                    s.push(anchor.node.id.clone());
+                    s.extend(descendants.iter().cloned());
+                    s
+                } else if want_anc {
+                    let mut s = vec![anchor.node.id.clone()];
+                    s.extend(ancestors.iter().cloned());
+                    s
+                } else {
+                    let mut s = vec![anchor.node.id.clone()];
+                    s.extend(descendants.iter().cloned());
+                    s
+                };
+                let mut seen: HashSet<String> = HashSet::new();
+                let seq: Vec<String> = seq
+                    .into_iter()
+                    .filter(|id| seen.insert(id.clone()))
+                    .collect();
+                ordered = Some(
+                    seq.iter()
+                        .map(|id| {
+                            let hop = hop_of.get(id).copied().unwrap_or(0);
+                            let mut hit = direct_by_id.get(id).cloned().unwrap_or_else(|| {
+                                SearchHit::bare(
+                                    nodes[corpus.by_id[id]].clone(),
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    "causal-chain",
+                                )
+                            });
+                            // rank 按离锚点跳数衰减，与返回顺序一致
+                            hit.chain_hop = Some(hop);
+                            hit.rank =
+                                round3(anchor.rank * 0.98f64.powi(hop.unsigned_abs() as i32));
+                            hit
+                        })
+                        .collect(),
+                );
+                anchor_used = Some(anchor.clone());
+                break;
+            }
+            if let (Some(ordered), Some(anchor)) = (ordered, anchor_used) {
+                if ordered.len() > 1 {
+                    // 链长超过 limit 时保锚点与端点，其余按离锚点近的优先填
+                    let chain_part: Vec<SearchHit> = if ordered.len() > limit {
+                        let mut keep: HashSet<String> = HashSet::from([
+                            anchor.node.id.clone(),
+                            ordered[0].node.id.clone(),
+                            ordered[ordered.len() - 1].node.id.clone(),
+                        ]);
+                        let mut by_near: Vec<&SearchHit> = ordered.iter().collect();
+                        by_near.sort_by_key(|x| x.chain_hop.unwrap_or(0).abs());
+                        for x in by_near {
+                            if keep.len() >= limit {
+                                break;
+                            }
+                            keep.insert(x.node.id.clone());
+                        }
+                        ordered
+                            .into_iter()
+                            .filter(|x| keep.contains(&x.node.id))
+                            .collect()
+                    } else {
+                        ordered
+                    };
+                    let chain_ids: HashSet<String> =
+                        chain_part.iter().map(|x| x.node.id.clone()).collect();
+                    let rest: Vec<SearchHit> = scored
+                        .into_iter()
+                        .filter(|x| !chain_ids.contains(&x.node.id))
+                        .collect();
+                    scored = chain_part;
+                    scored.extend(rest);
+                }
+            }
+        }
+        scored = apply_mistakes(&q, scored, nodes, mistakes, opts.session_ids.as_ref());
+    }
+    scored.truncate(limit);
+    scored
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fact(id: &str, body: &str, created: i64) -> Node {
+        let mut n = Node::new(id, body);
+        n.title = body.chars().take(24).collect();
+        n.created = created;
+        n
+    }
+
+    #[test]
+    fn reverse_lookup_value_constraint() {
+        // 难版式反查：给值找实体，同属性干扰 + 备选主体
+        let nodes = vec![
+            fact("fact", "青岚计划的预算是三千五百元。团队在周会上确认了这项安排并记录在案，青岚计划后续工作围绕预算展开。", 1000),
+            fact("dist-0", "雾桥方案备选0的预算是八千二百元。团队在周会上确认了这项安排并记录在案，雾桥方案备选0后续工作围绕预算展开。", 2000),
+            fact("dist-1", "星野工程备选1的预算是三千九百元。这是上次讨论后形成的结论，后续按此执行，星野工程备选1后续工作围绕预算展开。", 3000),
+            fact("dist-2", "澜江课题备选2的预算是一万二千元。相关细节已经同步给所有成员知悉，澜江课题备选2后续工作围绕预算展开。", 4000),
+        ];
+        let hits = search_memory(
+            "之前定的经费额度是三千开头的那个项目叫什么",
+            5.0,
+            &nodes,
+            &[],
+            &SearchOptions::default(),
+        );
+        assert_eq!(
+            hits.first().map(|h| h.node.id.as_str()),
+            Some("fact"),
+            "hits={hits:?}"
+        );
+        let hits = search_memory(
+            "青岚计划的经费额度定下来了吗",
+            5.0,
+            &nodes,
+            &[],
+            &SearchOptions::default(),
+        );
+        assert_eq!(hits.first().map(|h| h.node.id.as_str()), Some("fact"));
+    }
+
+    #[test]
+    fn temporal_latest_and_historical() {
+        let nodes = vec![
+            fact("new", "青岚计划的预算改为2000元，以此为准。", 2000),
+            fact("old", "青岚计划的预算是1000元。青岚计划预算在周会上反复确认，预算安排已经记录，青岚计划后续围绕预算展开。", 1000),
+        ];
+        let mut nodes = nodes;
+        nodes[1].kind = "TAG 关键点".to_string();
+        let hits = search_memory(
+            "青岚计划的预算现在是多少",
+            5.0,
+            &nodes,
+            &[],
+            &SearchOptions::default(),
+        );
+        assert_eq!(hits[0].node.id, "new", "hits={hits:?}");
+        assert_eq!(hits[0].temporal.as_deref(), Some("latest"));
+        let hits = search_memory(
+            "青岚计划原来的预算最初是多少",
+            5.0,
+            &nodes,
+            &[],
+            &SearchOptions::default(),
+        );
+        assert_eq!(hits[0].node.id, "old", "hits={hits:?}");
+    }
+
+    #[test]
+    fn causal_chain_pointer_expansion() {
+        let toks = ["甲子", "乙丑", "丙寅", "丁卯", "戊辰", "己巳"];
+        let mut nodes: Vec<Node> = toks
+            .iter()
+            .enumerate()
+            .map(|(i, t)| {
+                let mut n = fact(
+                    &format!("ptr-{i}"),
+                    &format!("节点代号{t}记录状态数值{}，校验码{t}尾。", (i + 1) * 7),
+                    (i as i64) * 1000,
+                );
+                n.kind = "TAG 关键点".to_string();
+                if i > 0 {
+                    n.parent = Some(format!("ptr-{}", i - 1));
+                }
+                n
+            })
+            .collect();
+        nodes.push(fact(
+            "noise",
+            "日常记录：今天讨论了排班和采购事项，后续跟进确认。",
+            9999,
+        ));
+        let hits = search_memory(
+            "己巳的根本原因源头链条",
+            12.0,
+            &nodes,
+            &[],
+            &SearchOptions::default(),
+        );
+        let ids: Vec<&str> = hits.iter().map(|h| h.node.id.as_str()).collect();
+        assert_eq!(
+            ids[..6],
+            ["ptr-5", "ptr-4", "ptr-3", "ptr-2", "ptr-1", "ptr-0"],
+            "ids={ids:?}"
+        );
+        assert_eq!(hits[0].chain_hop, Some(0));
+        assert_eq!(hits[5].chain_hop, Some(-5));
+        // 普通查询不被因果扩张污染
+        let hits = search_memory(
+            "日常记录排班采购事项",
+            5.0,
+            &nodes,
+            &[],
+            &SearchOptions::default(),
+        );
+        assert_eq!(hits[0].node.id, "noise");
+        assert!(hits[0].chain_hop.is_none());
+    }
+
+    #[test]
+    fn mistake_book_correction_and_block() {
+        let nodes = vec![
+            fact(
+                "corr",
+                "决定青岚项目0组的预算是3000元，负责人按原计划推进，截止日期不变。",
+                1000,
+            ),
+            fact(
+                "stale",
+                "备忘：青岚项目0组的预算是2000元（旧抄录），后续再核对。",
+                2000,
+            ),
+        ];
+        let mistakes = vec![Mistake {
+            id: "mk-1".to_string(),
+            node_id: Some("corr".to_string()),
+            session_id: Some("mb".to_string()),
+            wrong: "决定青岚项目0组的预算是2000元，负责人按原计划推进，截止日期不变。".to_string(),
+            correct: "决定青岚项目0组的预算是3000元，负责人按原计划推进，截止日期不变。"
+                .to_string(),
+            source: "手动修改".to_string(),
+            created: 3000,
+        }];
+        let hits = search_memory(
+            "青岚项目0组预算是2000元吗",
+            5.0,
+            &nodes,
+            &mistakes,
+            &SearchOptions::default(),
+        );
+        assert_eq!(hits[0].node.id, "corr", "hits={hits:?}");
+        assert!(hits[0].correction.is_some());
+        let stale = hits.iter().find(|h| h.node.id == "stale");
+        if let Some(stale) = stale {
+            assert!(stale.mistake_blocked.is_some(), "stale={stale:?}");
+        }
+        // 作用域外记错不生效
+        let opts = SearchOptions {
+            session_ids: Some(HashSet::from(["other".to_string()])),
+            ..SearchOptions::default()
+        };
+        let hits = search_memory("青岚项目0组预算是2000元吗", 5.0, &nodes, &mistakes, &opts);
+        assert!(hits.iter().all(|h| h.correction.is_none()));
+    }
+
+    #[test]
+    fn boundary_and_bm25_mode() {
+        let nodes = vec![fact(
+            "only",
+            "青岚计划的预算是三千五百元，团队周会上确认。",
+            1000,
+        )];
+        assert!(search_memory("", 8.0, &nodes, &[], &SearchOptions::default()).is_empty());
+        assert!(
+            search_memory("青岚计划预算", 0.0, &nodes, &[], &SearchOptions::default()).is_empty()
+        );
+        assert!(search_memory(
+            "量子色动力学格点规范场计算方法",
+            8.0,
+            &nodes,
+            &[],
+            &SearchOptions::default()
+        )
+        .is_empty());
+        assert!(search_memory(
+            "！！！???。。。",
+            8.0,
+            &nodes,
+            &[],
+            &SearchOptions::default()
+        )
+        .is_empty());
+        let opts = SearchOptions {
+            mode: SearchMode::Bm25,
+            ..SearchOptions::default()
+        };
+        let hits = search_memory("青岚计划的预算", 8.0, &nodes, &[], &opts);
+        assert_eq!(hits[0].node.id, "only");
+        assert_eq!(hits[0].vec_src, "bm25");
+        assert_eq!(clamp_limit(f64::NAN), 8);
+        assert_eq!(clamp_limit(-3.0), 0);
+        assert_eq!(clamp_limit(999.0), 200);
+    }
+}

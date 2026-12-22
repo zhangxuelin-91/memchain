@@ -1,0 +1,558 @@
+//! 文档索引项：对应 sidecar 的 docEntry（字段加权 tf + 属性-值对抽取）。
+//! JS 版带内容签名缓存；Rust 版无状态，每次检索按传入节点现建。
+
+use std::collections::HashMap;
+
+use crate::search::Node;
+use crate::text::{embed_local, tokenize};
+use crate::{is_js_space, js_len};
+
+/// 属性-值对：「X的预算是三千五百元」→ {attr:"预算", value:"三千五百元",
+/// subject:"青岚计划"}。subject 是「的<属性>」前的主体（时序冲突分组用，
+/// 同主体同属性不同值 = 同一事实的新旧版本）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct AttrValue {
+    pub attr: String,
+    pub value: String,
+    pub subject: String,
+}
+
+/// 文档索引项。
+#[derive(Debug, Clone)]
+pub struct DocEntry {
+    /// 混合模式字段加权 tf（正文 1.0，标签/语义键 2.0，标题 1.5）。
+    pub tf: HashMap<String, f64>,
+    pub len: f64,
+    /// 旧版字段拼法（bm25 基线模式保持原样对照）。
+    pub tf_legacy: HashMap<String, f64>,
+    pub len_legacy: f64,
+    pub pairs: Vec<AttrValue>,
+    pub vec_local: Vec<f64>,
+}
+
+/// 解析 tags/sem_keys 的 JSON 数组字符串为字符串列表。
+/// JS 口径：`[...JSON.parse(tags), ...JSON.parse(sem_keys)]`，任一解析
+/// 失败或不可展开则整体为空；元素 join(' ') 时非字符串按 String() 转换。
+/// 这里只支持数组形态（DB 落盘口径），元素支持字符串/数字/布尔/null。
+fn parse_tag_text(tags: &str, sem_keys: &str) -> String {
+    match (parse_json_array(tags), parse_json_array(sem_keys)) {
+        (Some(mut a), Some(b)) => {
+            a.extend(b);
+            a.join(" ")
+        }
+        _ => String::new(),
+    }
+}
+
+fn parse_json_array(s: &str) -> Option<Vec<String>> {
+    let chars: Vec<char> = s.chars().collect();
+    let mut i = 0usize;
+    let skip_ws = |i: &mut usize| {
+        while *i < chars.len() && is_js_space(chars[*i]) {
+            *i += 1;
+        }
+    };
+    skip_ws(&mut i);
+    if i >= chars.len() || chars[i] != '[' {
+        // JS: JSON.parse('') 抛错；空串在调用方已以 '[]' 兜底，这里同理失败
+        return None;
+    }
+    i += 1;
+    let mut out = Vec::new();
+    skip_ws(&mut i);
+    if i < chars.len() && chars[i] == ']' {
+        i += 1;
+        skip_ws(&mut i);
+        return if i == chars.len() { Some(out) } else { None };
+    }
+    loop {
+        skip_ws(&mut i);
+        if i >= chars.len() {
+            return None;
+        }
+        match chars[i] {
+            '"' => {
+                i += 1;
+                let mut s = String::new();
+                loop {
+                    if i >= chars.len() {
+                        return None;
+                    }
+                    let c = chars[i];
+                    i += 1;
+                    match c {
+                        '"' => break,
+                        '\\' => {
+                            if i >= chars.len() {
+                                return None;
+                            }
+                            let e = chars[i];
+                            i += 1;
+                            match e {
+                                '"' => s.push('"'),
+                                '\\' => s.push('\\'),
+                                '/' => s.push('/'),
+                                'b' => s.push('\u{0008}'),
+                                'f' => s.push('\u{000C}'),
+                                'n' => s.push('\n'),
+                                'r' => s.push('\r'),
+                                't' => s.push('\t'),
+                                'u' => {
+                                    let hex = |i: &mut usize| -> Option<u32> {
+                                        let mut v = 0u32;
+                                        for _ in 0..4 {
+                                            let d = chars.get(*i)?.to_digit(16)?;
+                                            v = v * 16 + d;
+                                            *i += 1;
+                                        }
+                                        Some(v)
+                                    };
+                                    let hi = hex(&mut i)?;
+                                    if (0xD800..0xDC00).contains(&hi) {
+                                        if chars.get(i) == Some(&'\\')
+                                            && chars.get(i + 1) == Some(&'u')
+                                        {
+                                            i += 2;
+                                            let lo = hex(&mut i)?;
+                                            if !(0xDC00..0xE000).contains(&lo) {
+                                                return None;
+                                            }
+                                            let cp =
+                                                0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00);
+                                            s.push(char::from_u32(cp)?);
+                                        } else {
+                                            return None;
+                                        }
+                                    } else {
+                                        s.push(char::from_u32(hi)?);
+                                    }
+                                }
+                                _ => return None,
+                            }
+                        }
+                        c => s.push(c),
+                    }
+                }
+                out.push(s);
+            }
+            't' if starts_with(&chars, i, "true") => {
+                out.push("true".to_string());
+                i += 4;
+            }
+            'f' if starts_with(&chars, i, "false") => {
+                out.push("false".to_string());
+                i += 5;
+            }
+            'n' if starts_with(&chars, i, "null") => {
+                out.push(String::new()); // JS [null].join(' ') === ''
+                i += 4;
+            }
+            c if c == '-' || c.is_ascii_digit() => {
+                let start = i;
+                while i < chars.len()
+                    && (chars[i].is_ascii_digit()
+                        || matches!(chars[i], '.' | 'e' | 'E' | '+' | '-'))
+                {
+                    i += 1;
+                }
+                out.push(chars[start..i].iter().collect());
+            }
+            _ => return None,
+        }
+        skip_ws(&mut i);
+        if i < chars.len() && chars[i] == ',' {
+            i += 1;
+        } else if i < chars.len() && chars[i] == ']' {
+            i += 1;
+            break;
+        } else {
+            return None;
+        }
+    }
+    skip_ws(&mut i);
+    if i == chars.len() {
+        Some(out)
+    } else {
+        None
+    }
+}
+
+fn starts_with(chars: &[char], pos: usize, word: &str) -> bool {
+    let w: Vec<char> = word.chars().collect();
+    pos + w.len() <= chars.len() && chars[pos..pos + w.len()] == w[..]
+}
+
+fn clean_subject(seg: &str) -> String {
+    // split(/确认了|决定把|记录了/).pop()
+    let chars: Vec<char> = seg.chars().collect();
+    let mut seg_start = 0usize;
+    let mut i = 0usize;
+    while i < chars.len() {
+        let mut hit = None;
+        for sep in ["确认了", "决定把", "记录了"] {
+            if starts_with(&chars, i, sep) {
+                hit = Some(sep.chars().count());
+                break;
+            }
+        }
+        match hit {
+            Some(n) => {
+                i += n;
+                seg_start = i;
+            }
+            None => i += 1,
+        }
+    }
+    let mut s: String = chars[seg_start..].iter().collect();
+    // replace(/^(更新决定|决定|更新|最新|记录|确认|关于|把)+/, '')
+    loop {
+        let mut stripped = false;
+        for p in [
+            "更新决定",
+            "决定",
+            "更新",
+            "最新",
+            "记录",
+            "确认",
+            "关于",
+            "把",
+        ] {
+            if let Some(rest) = s.strip_prefix(p) {
+                s = rest.to_string();
+                stripped = true;
+                break;
+            }
+        }
+        if !stripped {
+            break;
+        }
+    }
+    if let Some(rest) = s.strip_suffix("这边") {
+        s = rest.to_string();
+    }
+    if js_len(&s) > 12 {
+        let all: Vec<char> = s.chars().collect();
+        s = all[all.len().saturating_sub(12)..].iter().collect();
+    }
+    s
+}
+
+fn subject_of(body: &str, attr: &str) -> String {
+    let needle = format!("的{attr}");
+    if let Some(byte_idx) = body.find(&needle) {
+        let before = &body[..byte_idx];
+        let last = before
+            .split(|c: char| {
+                is_js_space(c) || matches!(c, '，' | '。' | '；' | '、' | '！' | '？' | '：' | ':')
+            })
+            .last()
+            .unwrap_or("");
+        return clean_subject(last);
+    }
+    // 无「X的<属性>」句式时的主体句式：「关于X，…」「记录：X，…」「X这边，…」
+    let chars: Vec<char> = body.chars().collect();
+    let not_delim = |c: char| !is_js_space(c) && !matches!(c, '，' | '。' | '；' | '、');
+    // /关于([^\s，。；、]{2,12})[，,]/
+    let mut i = 0;
+    while i < chars.len() {
+        if starts_with(&chars, i, "关于") {
+            let cap_start = i + 2;
+            for cap_len in (2..=12usize).rev() {
+                let cap_end = cap_start + cap_len;
+                if cap_end >= chars.len() {
+                    continue;
+                }
+                if chars[cap_start..cap_end].iter().all(|&c| not_delim(c))
+                    && matches!(chars[cap_end], '，' | ',')
+                {
+                    return clean_subject(&chars[cap_start..cap_end].iter().collect::<String>());
+                }
+            }
+        }
+        i += 1;
+    }
+    // /^记录[：:]([^\s，。；、]{2,12})[，,]/
+    if starts_with(&chars, 0, "记录") && chars.get(2).map_or(false, |c| matches!(c, '：' | ':'))
+    {
+        for cap_len in (2..=12usize).rev() {
+            let cap_end = 3 + cap_len;
+            if cap_end < chars.len()
+                && chars[3..cap_end].iter().all(|&c| not_delim(c))
+                && matches!(chars[cap_end], '，' | ',')
+            {
+                return clean_subject(&chars[3..cap_end].iter().collect::<String>());
+            }
+        }
+    }
+    // /^([^\s，。；、]{2,12})这边[，,]/
+    for cap_len in (2..=12usize).rev() {
+        let cap_end = cap_len;
+        if cap_end + 2 < chars.len()
+            && chars[..cap_end].iter().all(|&c| not_delim(c))
+            && starts_with(&chars, cap_end, "这边")
+            && matches!(chars[cap_end + 2], '，' | ',')
+        {
+            return clean_subject(&chars[..cap_end].iter().collect::<String>());
+        }
+    }
+    String::new()
+}
+
+fn clean_attr(a: &str) -> String {
+    let last = a.split('的').last().unwrap_or(a);
+    for suf in ["方面", "最终", "明确", "定"] {
+        if let Some(rest) = last.strip_suffix(suf) {
+            return rest.to_string();
+        }
+    }
+    last.to_string()
+}
+
+/// 赋值表述归一（只用于结构抽取，不改正文）：核定为/敲定/定的是/明确
+/// 下来就是…与「是」等价，否则这类句式没有属性-值对。
+fn normalize_assign(body: &str) -> String {
+    const ALTS: &[&str] = &[
+        "明确下来，就是",
+        "明确下来就是",
+        "核定为",
+        "敲定为",
+        "确定为",
+        "明确为",
+        "定为",
+        "定的是",
+        "最终敲定",
+        "敲定",
+        "核定",
+    ];
+    // JS: /明确下来[，,]?就是|核定为|敲定为|确定为|明确为|定为|定的是|最终敲定|敲定|核定/g
+    // 「明确下来，就是」与「明确下来就是」是同一分支的两种形态，顺序在最前。
+    let chars: Vec<char> = body.chars().collect();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let mut hit = None;
+        for alt in ALTS {
+            if starts_with(&chars, i, alt) {
+                hit = Some(alt.chars().count());
+                break;
+            }
+        }
+        // 明确下来, 就是（ASCII 逗号形态）
+        if hit.is_none() && starts_with(&chars, i, "明确下来,就是") {
+            hit = Some(7);
+        }
+        match hit {
+            Some(n) => {
+                out.push('是');
+                i += n;
+            }
+            None => {
+                out.push(chars[i]);
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+fn is_value_char(c: char) -> bool {
+    // [^\s，。；、！？]（注意 ASCII ? 不在排除集内，JS 口径）
+    !is_js_space(c) && !matches!(c, '，' | '。' | '；' | '、' | '！' | '？')
+}
+
+/// 抽取属性-值对：两条 JS 正则的等价扫描。
+fn extract_pairs(body: &str) -> Vec<AttrValue> {
+    let mut pairs = Vec::new();
+    // 1) /([\u4e00-\u9fffA-Za-z0-9]{2,14}?)(?:改为|改成|更新为|调整为|是)([^\s，。；、！？]{1,24})/g
+    //    改为/改成是更新表述，必须认，否则新版节点没有属性-值对，
+    //    检索时旧版靠词面重复永远压过新版（实测 0/20）。
+    let norm = normalize_assign(body);
+    let chars: Vec<char> = norm.chars().collect();
+    let attr_char = |c: char| ('\u{4e00}'..='\u{9fff}').contains(&c) || c.is_ascii_alphanumeric();
+    let mut i = 0;
+    while i < chars.len() {
+        let mut matched_end = None;
+        // 属性字符连续段长度（更长的属性必含非属性字符时提前止）
+        let mut run = 0;
+        while i + run < chars.len() && attr_char(chars[i + run]) {
+            run += 1;
+        }
+        for attr_len in 2..=14usize.min(run) {
+            let verb_at = i + attr_len;
+            let verb_len = ["改为", "改成", "更新为", "调整为", "是"]
+                .iter()
+                .find(|v| starts_with(&chars, verb_at, v))
+                .map(|v| v.chars().count());
+            if let Some(vl) = verb_len {
+                let val_start = verb_at + vl;
+                let mut val_end = val_start;
+                while val_end < chars.len()
+                    && val_end - val_start < 24
+                    && is_value_char(chars[val_end])
+                {
+                    val_end += 1;
+                }
+                if val_end > val_start {
+                    let attr = clean_attr(&chars[i..verb_at].iter().collect::<String>());
+                    pairs.push(AttrValue {
+                        subject: subject_of(body, &attr),
+                        attr,
+                        value: chars[val_start..val_end].iter().collect(),
+                    });
+                    matched_end = Some(val_end);
+                    break;
+                }
+                // 值为空：JS 回溯试更长属性，继续循环
+            }
+        }
+        i = matched_end.unwrap_or(i + 1);
+    }
+    // 2) /([\u4e00-\u9fff]{2,10})[：:]([^\s，。；、！？]{1,24})/g（属性贪婪）
+    let chars: Vec<char> = body.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let mut matched_end = None;
+        let mut run = 0;
+        while i + run < chars.len() && ('\u{4e00}'..='\u{9fff}').contains(&chars[i + run]) {
+            run += 1;
+        }
+        for attr_len in (2..=10usize.min(run)).rev() {
+            let colon_at = i + attr_len;
+            if colon_at < chars.len() && matches!(chars[colon_at], '：' | ':') {
+                let val_start = colon_at + 1;
+                let mut val_end = val_start;
+                while val_end < chars.len()
+                    && val_end - val_start < 24
+                    && is_value_char(chars[val_end])
+                {
+                    val_end += 1;
+                }
+                if val_end > val_start {
+                    let attr = clean_attr(&chars[i..colon_at].iter().collect::<String>());
+                    pairs.push(AttrValue {
+                        subject: subject_of(body, &attr),
+                        attr,
+                        value: chars[val_start..val_end].iter().collect(),
+                    });
+                    matched_end = Some(val_end);
+                    break;
+                }
+            }
+        }
+        i = matched_end.unwrap_or(i + 1);
+    }
+    pairs
+}
+
+/// 建文档索引项（JS `docEntry`，无缓存版）。
+pub fn doc_entry(n: &Node) -> DocEntry {
+    let legacy_text = format!("{} {} {} {}", n.title, n.body, n.tags, n.sem_keys);
+    let legacy_toks = tokenize(&legacy_text);
+    let mut tf_legacy: HashMap<String, f64> = HashMap::new();
+    for t in &legacy_toks {
+        *tf_legacy.entry(t.clone()).or_insert(0.0) += 1.0;
+    }
+    // 混合模式字段权重：正文 1.0，人工标签/语义键 2.0，标题非正文前缀时 1.5
+    let mut tf: HashMap<String, f64> = HashMap::new();
+    let mut len = 0.0f64;
+    let add_field = |text: &str, w: f64, tf: &mut HashMap<String, f64>, len: &mut f64| {
+        for t in tokenize(text) {
+            *tf.entry(t).or_insert(0.0) += w;
+            *len += w;
+        }
+    };
+    add_field(&n.body, 1.0, &mut tf, &mut len);
+    let tags = if n.tags.is_empty() { "[]" } else { &n.tags };
+    let sem_keys = if n.sem_keys.is_empty() {
+        "[]"
+    } else {
+        &n.sem_keys
+    };
+    let tag_text = parse_tag_text(tags, sem_keys);
+    if !tag_text.is_empty() {
+        add_field(&tag_text, 2.0, &mut tf, &mut len);
+    }
+    if !n.title.is_empty() && !n.body.starts_with(&n.title) {
+        add_field(&n.title, 1.5, &mut tf, &mut len);
+    }
+    DocEntry {
+        tf,
+        len: if len == 0.0 { 1.0 } else { len },
+        tf_legacy,
+        len_legacy: if legacy_toks.is_empty() {
+            1.0
+        } else {
+            legacy_toks.len() as f64
+        },
+        pairs: extract_pairs(&n.body),
+        vec_local: embed_local(&format!("{}{}", n.title, n.body), 256),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn node(body: &str) -> Node {
+        Node {
+            body: body.to_string(),
+            ..Node::default()
+        }
+    }
+
+    #[test]
+    fn pairs_subject_attr_value() {
+        let e = doc_entry(&node("青岚计划的预算是三千五百元，团队周会上确认。"));
+        assert!(
+            e.pairs
+                .iter()
+                .any(|p| p.attr == "预算" && p.value == "三千五百元" && p.subject == "青岚计划"),
+            "pairs={:?}",
+            e.pairs
+        );
+    }
+
+    #[test]
+    fn pairs_update_and_assign_variants() {
+        // 改为/核定为/定的是都必须认出属性-值对（时序新版靠它）
+        for body in [
+            "青岚计划的预算改为二千元，以此为准。",
+            "青岚计划的预算核定为二千元。",
+            "青岚计划的预算定的是二千元。",
+            "青岚计划的预算明确下来就是二千元。",
+        ] {
+            let e = doc_entry(&node(body));
+            assert!(
+                e.pairs
+                    .iter()
+                    .any(|p| p.attr == "预算" && p.value.starts_with("二千")),
+                "body={body} pairs={:?}",
+                e.pairs
+            );
+        }
+        let e = doc_entry(&node("负责人：陈晓峰，已经确认。"));
+        assert!(
+            e.pairs
+                .iter()
+                .any(|p| p.attr == "负责人" && p.value == "陈晓峰"),
+            "pairs={:?}",
+            e.pairs
+        );
+    }
+
+    #[test]
+    fn field_weights_and_tag_parse() {
+        let mut n = node("青岚计划预算确认");
+        n.title = "标题词".to_string();
+        n.tags = "[\"预算\"]".to_string();
+        n.sem_keys = "[\"青岚\"]".to_string();
+        let e = doc_entry(&n);
+        // 标签/语义键权重 2.0 叠加在正文之上
+        assert!(e.tf.get("预算").copied().unwrap_or(0.0) >= 3.0);
+        assert!(e.tf.get("标题").copied().unwrap_or(0.0) >= 1.5);
+        // 坏 JSON 标签不崩、按空处理
+        n.tags = "not-json".to_string();
+        let e2 = doc_entry(&n);
+        assert!(e2.len > 0.0);
+    }
+}

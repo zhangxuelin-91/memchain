@@ -57,7 +57,7 @@ async function start(extraEnv = {}) {
 async function stop() { if (srv) { srv.kill(); await new Promise(r => setTimeout(r, 350)); srv = null; } }
 
 const h0 = await start();
-check('health 版本 0.3.8', h0.version === '0.3.8', JSON.stringify({ v: h0.version, core: h0.core }));
+check('health 版本与 package.json 一致', h0.version === JSON.parse(readFileSync(join(ROOT,'package.json'),'utf8')).version, JSON.stringify({ v: h0.version, core: h0.core }));
 
 // CSRF：无客户端头 / 跨站 Origin 写操作拒绝
 const noHdr = await fetch(BASE + '/api/sessions', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
@@ -170,9 +170,9 @@ await stop();
 const backupDir = join(DATA, 'backup-test'); mkdirSync(join(backupDir, 'frontend'), { recursive: true });
 writeFileSync(join(backupDir, 'frontend/index.html'), readFileSync(join(ROOT, 'frontend/index.html')));
 writeFileSync(join(DATA, 'update-journal.json'), JSON.stringify(
-  { version: '9.9.9', prevVersion: '0.3.8', backupDir, files: ['frontend/index.html'], at: Date.now() }));
+  { version: '9.9.9', prevVersion: h0.version, backupDir, files: ['frontend/index.html'], at: Date.now() }));
 const h1 = await start();
-check('journal 恢复后版本不谎报', h1.version === '0.3.8' && !existsSync(join(DATA, 'update-journal.json')),
+check('journal 恢复后版本不谎报', h1.version === h0.version && !existsSync(join(DATA, 'update-journal.json')),
   'version=' + h1.version);
 const sessAfter = await api('/api/sessions');
 check('重启后数据保留', (sessAfter.sessions || []).length >= 3, 'sessions=' + (sessAfter.sessions || []).length);

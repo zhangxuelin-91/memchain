@@ -1,0 +1,86 @@
+/* sidebar.css — 左栏：新建对话、团队协作/插件/多智能体入口、对话列表、用户栏
+ * 来源：frontend/index.html 的 21 个 <style> 块 + 3 处 JS 注入样式（L4775/L5091/L5637），
+ * 按选择器归类提取；同选择器多处定义已合并（后定义属性覆盖先定义，!important 优先保留），
+ * 规则顺序保持单文件中的相对次序。模块间导入顺序见 main.tsx。 */
+
+#left{border-right:1px solid var(--line);padding:16px 12px 0;display:flex;flex-direction:column}
+#left .scroll{flex:1;overflow-y:auto;padding-bottom:16px}
+.userbar .avatar{width:36px;height:36px;font-size:14px;background:var(--chip);color:var(--ink);border:1px solid var(--line)}
+.userbar .who{min-width:0;flex:1}
+.userbar .who b{display:block;font-size:13.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.userbar .who span{font-size:11.5px;color:var(--muted)}
+.userbar .ub-btn{width:36px;height:36px;border-radius:11px;display:grid;place-items:center;border:1px solid var(--line);background:var(--panel2);font-size:15px;transition:.2s;flex:none}
+.userbar .ub-btn:hover{background:var(--hover)}
+/* ---------- 左栏：会话树 ---------- */
+.new-btn{width:100%;padding:12px;border-radius:14px;background:var(--accent);color:var(--on-accent);font-weight:700;font-size:14px;display:flex;align-items:center;justify-content:center;gap:8px;transition:.2s}
+.new-btn:hover{opacity:.88}
+.domain{display:flex;align-items:center;gap:9px;padding:9px 10px;border-radius:12px;cursor:pointer;transition:.15s}
+.domain:hover{background:var(--hover)}
+.domain.active{background:var(--chip)}
+.domain .ring{width:15px;height:15px;border:2.5px solid var(--ink);border-radius:50%;flex:none}
+.domain .ring.half{background:linear-gradient(90deg,var(--ink) 50%,transparent 50%)}
+.domain .ring.empty{border-color:var(--line2)}
+.domain b{font-size:13.5px;font-weight:650}
+.domain span{margin-left:auto;font-size:11px;color:var(--muted)}
+.tree{margin:4px 0 2px 17px;border-left:1.5px solid var(--line);padding-left:12px}
+.sess{position:relative;padding:8px 10px;border-radius:11px;cursor:pointer;transition:.15s;margin:2px 0}
+.sess::before{content:"";position:absolute;left:-17px;top:50%;width:12px;height:1.5px;background:var(--line)}
+.sess:hover{background:var(--hover)}
+.sess.active{background:var(--chip)}
+.sess b{display:block;font-size:13.5px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.sess small{font-size:11.5px;color:var(--muted);display:flex;gap:6px;margin-top:2px}
+.badge{font-size:10px;font-weight:700;padding:1px 6px;border-radius:99px;background:var(--accent);color:var(--on-accent)}
+.badge.ghost{background:var(--chip);color:var(--ink2);border:1px solid var(--line)}
+.child{margin-left:16px}
+.lan{margin-top:6px;padding:13px;border:1px dashed var(--line2);border-radius:14px}
+.lan b{font-size:13px}
+.lan p{font-size:12px;color:var(--ink2);line-height:1.6;margin:5px 0 10px}
+.lan button{width:100%;padding:9px;border-radius:10px;border:1px solid var(--line);background:var(--panel2);font-weight:650;font-size:13px;transition:.2s}
+.lan button:hover{background:var(--hover)}
+.members{display:flex;margin-top:10px}
+.members i{width:28px;height:28px;border-radius:50%;background:var(--chip);border:2px solid var(--panel);display:grid;place-items:center;font-style:normal;font-size:11px;font-weight:700;margin-left:-7px}
+.members i:first-child{margin-left:0;background:var(--accent);color:var(--on-accent)}
+.navrow{display:flex;align-items:center;gap:11px;padding:10px 11px;border-radius:12px;cursor:pointer;font-size:13.5px;font-weight:600;transition:.15s}
+.navrow:hover{background:var(--hover)}
+.navrow .ic{width:26px;height:26px;border-radius:8px;background:var(--chip);border:1px solid var(--line);display:grid;place-items:center;font-size:13px;flex:none}
+.navrow kbd{margin-left:auto;font-family:inherit;font-size:10.5px;color:var(--muted);border:1px solid var(--line);border-radius:6px;padding:2px 6px;background:var(--panel2)}
+/* 会话列表 + 右键菜单 + 图谱 */
+.sessrow{position:relative;padding:9px 11px;border-radius:11px;cursor:pointer;margin:2px 0;transition:.15s}
+.sessrow:hover{background:var(--hover)}
+.sessrow.active{background:var(--chip)}
+.sessrow b{display:block;font-size:13.5px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;padding-right:18px}
+.sessrow small{font-size:11.5px;color:var(--muted)}
+.sessrow .pin{position:absolute;right:9px;top:9px;font-size:11px;color:var(--muted)}
+.sessrow.child{margin-left:18px}
+.sessrow.child::before{content:"";position:absolute;left:-13px;top:0;bottom:50%;width:10px;border-left:1.5px solid var(--line2);border-bottom:1.5px solid var(--line2);border-bottom-left-radius:7px}
+/* 团队协作 deco */
+.team-dot{margin-left:auto;width:8px;height:8px;border-radius:50%;background:var(--line2)}
+.team-dot.on{background:var(--ink);box-shadow:0 0 0 4px var(--chip)}
+.role-badge{font-size:11px;font-weight:800;padding:3px 9px;border-radius:99px;background:var(--chip)}
+.lan-card{border:1px solid var(--line);border-radius:16px;padding:15px;margin-top:16px;background:var(--panel2)}
+.src-badge{font-size:11px;font-weight:800;padding:3px 9px;border-radius:99px;background:var(--chip)}
+/* DSH 原生逻辑补全 */
+#left.rail{width:56px!important;min-width:56px!important}
+#left.rail .navrow,#left.rail .sec-title,#left.rail #sessList,#left.rail .logo .name,
+#left.rail .logo .sub,#left.rail .userbar .who,#left.rail #newBtn span{display:none}
+#collapseBtn{margin-left:auto;width:30px;height:30px;border-radius:9px;flex:none}
+#collapseBtn:hover{background:var(--hover)}
+@media (max-width:720px){
+  #left{display:none}
+  #left.open{display:block;position:fixed;left:0;top:60px;bottom:0;width:min(300px,86vw);z-index:40;box-shadow:var(--shadow)}
+}
+#left .resize-h{right:-4px}
+.userbar{border-top:1px solid var(--line);padding:12px 4px 14px;display:flex;align-items:center;gap:10px;cursor:pointer}
+.userbar:hover{background:var(--hover)}
+.ava-menu .head{padding:12px;border-bottom:1px solid var(--line);margin-bottom:6px}
+.ava-menu .head b{font-size:14px}
+.ava-menu .head div{font-size:12px;color:var(--muted);margin-top:3px}
+/* v39: 记忆协同——多选/共享组/MCP·Skill 面板 */
+.sessrow.multi-sel{outline:2px solid var(--ink);outline-offset:-2px;background:var(--chip)}
+.sessrow .share-badge{font-size:10.5px;border:1px solid var(--line);border-radius:999px;padding:1px 7px;margin-left:6px;color:var(--muted);vertical-align:1px}
+#multiBar{display:none;align-items:center;gap:8px;margin:6px 2px;padding:9px 11px;border:1.5px solid var(--ink);border-radius:12px;font-size:12.5px;font-weight:650}
+#multiBar.show{display:flex}
+#multiBar button{font-size:12px;padding:5px 10px;border:1px solid var(--line);border-radius:999px;background:var(--panel)}
+#multiBar button.primary{background:var(--ink);color:var(--on-accent);border-color:var(--ink)}
+/* 头像小菜单低于弹窗层，弹窗打开时菜单必已关闭 */
+.ava-menu{position:fixed;z-index:250!important;width:240px;background:var(--panel);border:1px solid var(--line);border-radius:16px;box-shadow:0 18px 50px rgba(0,0,0,.22);padding:8px}

@@ -1,6 +1,6 @@
 {
-  "version": "0.3.17",
-  "packageUrl": "package-0.3.17.json",
-  "sha256": "c15e00c80f97f1f4d0794ebad7dd552d0ded07ac98f9393c310d878e3d33a9ed",
-  "notes": "残留进程自清理/安装前自动关闭旧忆链"
+  "version": "0.3.19",
+  "packageUrl": "package-0.3.19.json",
+  "sha256": "91c3ddf2a352d8dc9f0ac68c4040f51c87f36194b53396e32a183940743f9c45",
+  "notes": "架构重构第二阶段 存储/模型/agent迁Rust 长驻core 前端接真数据"
 }

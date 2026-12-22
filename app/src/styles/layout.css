@@ -1,0 +1,65 @@
+/* layout.css — 布局：顶栏、三栏网格、窗口圆点/缩放边、响应式骨架
+ * 来源：frontend/index.html 的 21 个 <style> 块 + 3 处 JS 注入样式（L4775/L5091/L5637），
+ * 按选择器归类提取；同选择器多处定义已合并（后定义属性覆盖先定义，!important 优先保留），
+ * 规则顺序保持单文件中的相对次序。模块间导入顺序见 main.tsx。 */
+
+/* ---------- 顶栏 ---------- */
+header{height:60px;display:flex;align-items:center;gap:14px;padding:0 18px;background:var(--panel);border-bottom:1px solid var(--line);position:relative;z-index:30}
+.logo{display:flex;align-items:center;gap:11px;min-width:0}
+.logo img{width:38px;height:38px;border-radius:10px;box-shadow:0 2px 10px rgba(0,0,0,.14)}
+.logo .name{font-size:20px;font-weight:900;letter-spacing:-.4px;white-space:nowrap}
+.logo .name .gray{color:var(--ink2)}
+.logo .sub{font-size:11px;color:var(--muted);letter-spacing:2px;white-space:nowrap}
+.spacer{flex:1}
+.pill{display:flex;align-items:center;gap:8px;padding:8px 14px;border:1px solid var(--line);border-radius:999px;background:var(--panel2);font-size:13px;font-weight:600;transition:.2s;white-space:nowrap}
+.pill:hover{border-color:var(--line2);background:var(--hover)}
+.pill .dot{width:8px;height:8px;border-radius:50%;background:var(--ink)}
+.pill .chev{color:var(--muted);font-size:11px}
+.icon-btn{width:38px;height:38px;border-radius:12px;display:grid;place-items:center;border:1px solid var(--line);background:var(--panel2);transition:.2s;font-size:16px}
+.icon-btn:hover{background:var(--hover)}
+.avatar{width:38px;height:38px;border-radius:50%;background:var(--accent);color:var(--on-accent);display:grid;place-items:center;font-weight:800;font-size:15px}
+aside{background:var(--panel);overflow-y:auto;overscroll-behavior:contain}
+#center{display:flex;flex-direction:column;min-width:0;background:var(--bg)}
+/* 移动端 */
+#menuBtn,#memBtn{display:none}
+@media (max-width:1080px){
+  #memBtn{display:grid}
+}
+@media (max-width:720px){
+  #menuBtn{display:grid}
+  .logo .sub{display:none}
+  .pill .pname{display:none}
+}
+/* v20: 三栏可调宽 + 对话框内模型/权限下拉 */
+main{display:grid;grid-template-columns:var(--lw,292px) 1fr var(--rw,330px);height:calc(100dvh - 60px)}
+.resize-h{position:absolute;top:0;bottom:0;width:8px;cursor:col-resize;z-index:30}
+.resize-h:hover,.resize-h.drag{background:var(--chip)}
+#modelPill{padding:7px 12px;border-radius:99px;font-size:12.5px}
+@media (max-width:1080px){
+  main{grid-template-columns:var(--lw,260px) 1fr}
+  .resize-h{display:none}
+}
+@media (max-width:720px){
+  main{grid-template-columns:1fr}
+}
+/* v44: 苹果式红黄绿窗口按钮（右上角） */
+#mcTraffic{position:fixed;top:8px;right:10px;z-index:10000;display:none;gap:8px;align-items:center;-webkit-app-region:no-drag}
+body.mc-tauri #mcTraffic{display:flex}
+body.mc-tauri header{padding-right:88px}
+.mc-dot{-webkit-app-region:no-drag;width:14px;height:14px;border-radius:50%;border:none;padding:0;display:grid;place-items:center;font-size:10px;line-height:1;color:rgba(0,0,0,.55);cursor:pointer;box-shadow:inset 0 0 0 .5px rgba(0,0,0,.18)}
+.mc-dot span{opacity:0;transition:opacity .12s;pointer-events:none;font-weight:800}
+#mcTraffic:hover .mc-dot span{opacity:1}
+.mc-dot.red{background:#ff5f57}
+.mc-dot.yellow{background:#febc2e}
+.mc-dot.green{background:#28c840}
+.mc-dot:active{filter:brightness(.88)}
+.mc-rsz{position:fixed;z-index:9999;display:none}
+body.mc-tauri .mc-rsz{display:block}
+.mc-rsz.n{top:0;left:8px;right:8px;height:6px;cursor:ns-resize}
+.mc-rsz.s{bottom:0;left:8px;right:8px;height:6px;cursor:ns-resize}
+.mc-rsz.w{left:0;top:8px;bottom:8px;width:6px;cursor:ew-resize}
+.mc-rsz.e{right:0;top:8px;bottom:8px;width:6px;cursor:ew-resize}
+.mc-rsz.nw{left:0;top:0;width:10px;height:10px;cursor:nwse-resize}
+.mc-rsz.ne{right:0;top:0;width:10px;height:10px;cursor:nesw-resize}
+.mc-rsz.sw{left:0;bottom:0;width:10px;height:10px;cursor:nesw-resize}
+.mc-rsz.se{right:0;bottom:0;width:10px;height:10px;cursor:nwse-resize}

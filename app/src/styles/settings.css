@@ -1,0 +1,129 @@
+/* settings.css — 设置弹窗：左竖排六项（通用/模型/账号/权限/连接器/关于）、模型配置页
+ * 来源：frontend/index.html 的 21 个 <style> 块 + 3 处 JS 注入样式（L4775/L5091/L5637），
+ * 按选择器归类提取；同选择器多处定义已合并（后定义属性覆盖先定义，!important 优先保留），
+ * 规则顺序保持单文件中的相对次序。模块间导入顺序见 main.tsx。 */
+
+.set-row:last-child{border-bottom:none}
+.set-row small{display:block;color:var(--muted);font-size:12px;margin-top:2px}
+.prov{display:grid;grid-template-columns:1fr 1fr;gap:11px}
+.prov button{text-align:left;border:1.5px solid var(--line);border-radius:16px;padding:15px;transition:.2s;background:var(--panel2)}
+.prov button:hover{border-color:var(--ink)}
+.prov button.sel{border-color:var(--ink);background:var(--panel);box-shadow:var(--shadow)}
+.prov b{font-size:14.5px;display:flex;justify-content:space-between}
+.prov b i{font-style:normal;font-size:10.5px;background:var(--accent);color:var(--on-accent);padding:2px 8px;border-radius:99px;font-weight:800}
+.prov p{font-size:12px;color:var(--muted);margin-top:5px;line-height:1.6}
+.setnav{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px}
+.setnav button{padding:8px 14px;border-radius:99px;border:1px solid var(--line);background:var(--panel2);font-size:13px;font-weight:650;transition:.2s}
+.setnav button.sel{background:var(--accent);color:var(--on-accent);border-color:var(--accent)}
+.set-main h3{font-size:16px;font-weight:850;margin-bottom:4px}
+.set-main .desc{font-size:12.5px;color:var(--muted);line-height:1.7;margin-bottom:18px}
+.set-group{font-size:11px;font-weight:850;letter-spacing:1.5px;color:var(--muted);margin:22px 0 8px}
+.set-row{display:flex;align-items:center;gap:16px;padding:14px 2px;border-bottom:1px solid var(--line);font-size:14px}
+.set-row .info{flex:1;min-width:0}
+.set-row b{font-weight:650;font-size:13.5px}
+.set-row p{font-size:12px;color:var(--muted);margin-top:3px;line-height:1.6}
+.set-row select,.set-row input[type=number],.set-row input[type=text],.set-row input[type=password]{padding:10px 12px;border:1.5px solid var(--line);border-radius:11px;background:var(--panel2);color:var(--ink);font:inherit;font-size:13px;outline:none;max-width:220px}
+.provider-card{border:1px solid var(--line);border-radius:16px;padding:16px;margin-bottom:12px;background:var(--panel)}
+.preset-grid{display:grid;grid-template-columns:1fr 1fr;gap:11px}
+.preset-card{border:1.5px solid var(--line);border-radius:16px;padding:16px;cursor:pointer;transition:.15s}
+.preset-card.on{border-color:var(--ink);box-shadow:0 4px 16px rgba(0,0,0,.08)}
+.preset-card b{font-size:14px}
+.preset-card p{font-size:12px;color:var(--muted);margin-top:6px;line-height:1.65}
+@media (max-width:720px){
+  .preset-grid{grid-template-columns:1fr}
+}
+.set-topbar .sp{flex:1}
+.cfg-btn:hover{border-color:var(--ink)}
+.set-close:hover{background:var(--hover)}
+.balance-card{border:1px solid var(--line);border-radius:18px;padding:20px;background:var(--panel)}
+.balance-row{display:flex;align-items:center;justify-content:space-between;padding-bottom:16px;border-bottom:1px solid var(--line)}
+.balance-row b{font-size:14px}
+.balance-foot{display:flex;align-items:center;gap:11px;padding-top:16px}
+.balance-foot .more{flex:1;color:var(--muted);font-size:13px}
+/* 设置弹窗严格按 DSH 原生截图 */
+#setMask{padding:14px}
+.set-topbar{display:flex;align-items:center;gap:8px;margin-bottom:14px;justify-content:flex-end}
+.cfg-btn{padding:7px 13px;border:1px solid var(--line);border-radius:8px;font-size:12.5px;font-weight:500;background:var(--panel);color:var(--ink2)}
+.set-close{width:30px;height:30px;border-radius:8px;font-size:15px;color:var(--muted)}
+.acct-card,.balance-card{border:1px solid var(--line);border-radius:14px;padding:18px 20px;background:var(--panel)}
+.acct-card{border:1px solid var(--line);border-radius:18px;padding:20px;display:flex;align-items:center;gap:15px;margin-bottom:14px;background:var(--panel)}
+.acct-ava{width:42px;height:42px;border-radius:50%;background:var(--ink);color:var(--on-accent);display:flex;align-items:center;justify-content:center;font-weight:850;font-size:15px;flex:none}
+.balance-num{font-size:19px;font-weight:700}
+.provider-card,.preset-card{border-radius:14px}
+@media (max-width:720px){
+  #setMask .modal{height:94dvh}
+  .set-shell{flex-direction:column}
+  #setNav{display:flex;gap:6px;overflow-x:auto;padding-bottom:6px}
+  .set-nav button span.lbl{display:inline}
+  .acct-card,.balance-card{padding:16px}
+  .prov{grid-template-columns:1fr}
+  .set-nav h2{display:none;padding:0 10px 16px}
+}
+.set-nav button:hover{background:var(--hover)}
+.set-nav button.on{background:var(--chip);color:var(--ink);font-weight:600}
+.set-nav button svg{width:17px;height:17px;flex:none}
+#setMain>h3,#setMain>.desc{display:none}
+/* 设置布局锁死：左切换栏 + 右内容，固定长宽，任何宽度不变上下 */
+#setMask .modal{width:min(920px,96vw)!important;padding:0;overflow:hidden;height:min(640px,94dvh)!important;border-radius:18px;background:var(--panel);box-shadow:0 24px 70px rgba(0,0,0,.28)}
+.set-shell{display:flex!important;min-height:0;height:100%!important;flex-direction:row!important}
+.set-nav{width:212px!important;flex:none!important;border-right:none;padding:24px 16px!important;background:var(--panel)}
+#setNav{display:block!important;overflow:visible!important}
+.set-nav button{display:flex;width:100%!important;gap:11px;align-items:center;padding:10px 12px;border-radius:9px;font-size:13.5px;font-weight:500;color:var(--ink2);text-align:left;margin-bottom:2px}
+.set-main{flex:1!important;overflow-y:auto;padding:20px 24px 28px;min-width:0!important;display:block!important;height:auto!important}
+.set-nav h2{font-size:15px;font-weight:700;padding:0 12px 20px;display:block!important}
+@media (max-width:720px){
+  .set-nav{width:122px!important;padding:18px 8px!important}
+  .set-nav button{justify-content:center;width:auto;flex:none;padding:9px 8px!important;font-size:12.5px!important;gap:7px!important}
+  .set-main{padding:14px 12px 20px!important}
+  .acct-card{flex-wrap:wrap}
+  .balance-foot{flex-wrap:wrap}
+}
+.mp-intro{color:var(--muted);font-size:13px;margin-bottom:16px}
+.mp-card{border:1px solid var(--line);border-radius:14px;padding:16px 18px;margin-bottom:12px;display:flex;align-items:center;gap:12px;background:var(--panel)}
+.mp-card b{font-size:14.5px}
+.mp-state{font-size:12.5px;color:var(--muted);margin-top:3px}
+.mp-state.ok{color:#1a7f4b}
+.mp-add{width:100%;padding:14px;border:1.5px dashed var(--line2);border-radius:14px;font-size:13.5px;font-weight:650;color:var(--ink2);background:transparent}
+.mp-add:hover{border-color:var(--ink);color:var(--ink)}
+.mp-mode{border:1px solid var(--line);border-radius:14px;padding:16px 18px;margin-bottom:12px;cursor:pointer;background:var(--panel)}
+.mp-mode:hover{border-color:var(--ink)}
+.mp-mode b{font-size:14px}
+.mp-mode p{font-size:12.5px;color:var(--muted);margin-top:5px;line-height:1.6}
+.mp-field{margin-bottom:14px}
+.mp-field label{display:block;font-size:12.5px;font-weight:650;margin-bottom:7px}
+.mp-field input,.mp-field select{width:100%;padding:11px 13px;border:1.5px solid var(--line);border-radius:10px;background:var(--panel);color:var(--ink);font:inherit;font-size:13.5px;outline:none}
+.mp-field input:focus{border-color:var(--ink)}
+.mp-fold{border:1px solid var(--line);border-radius:12px;margin-bottom:14px;overflow:hidden}
+.mp-fold>button{width:100%;display:flex;justify-content:space-between;padding:13px 16px;font-size:13px;font-weight:650;background:var(--panel2)}
+.mp-fold .body{padding:16px;display:none}
+.mp-fold.open .body{display:block}
+.mp-modelrow{display:flex;gap:8px;margin-bottom:8px}
+.mp-modelrow input{flex:1;padding:9px 11px;border:1.5px solid var(--line);border-radius:9px;background:var(--panel);color:var(--ink);font:inherit;font-size:13px;min-width:0}
+.mp-foot{display:flex;gap:10px;justify-content:flex-end;margin-top:18px}
+/* v22: DSH 官方模型页（截图版） */
+.mp-seg{display:flex;background:var(--chip);border-radius:11px;padding:4px;margin:18px 0 14px;max-width:460px}
+.mp-seg button{flex:1;padding:9px 6px;border-radius:8px;font-size:13px;font-weight:600;color:var(--muted)}
+.mp-seg button.on{background:var(--panel);color:var(--ink);box-shadow:0 1px 4px rgba(0,0,0,.12)}
+.mp-dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:#22c55e;margin-left:8px;vertical-align:2px}
+.mp-tag{font-size:11px;border:1px solid var(--line);border-radius:6px;padding:2px 7px;color:var(--muted);margin-left:9px;vertical-align:2px}
+.mp-card .mp-del{color:#c62f3b}
+.mp-list{width:230px;max-height:340px;overflow-y:auto;padding:8px}
+.mp-group{font-size:11px;color:var(--muted);font-weight:700;padding:9px 10px 4px}
+.mp-item{display:flex;justify-content:space-between;align-items:center;width:100%;text-align:left;padding:9px 10px;border-radius:9px;font-size:13px}
+.mp-item:hover,.mp-item.sel{background:var(--chip)}
+.mp-effort{width:170px;border-left:1px solid var(--line);padding:8px;background:var(--panel2)}
+.mp-effort h5{font-size:11px;color:var(--muted);margin:6px 10px 8px}
+.mp-effort button{display:flex;justify-content:space-between;width:100%;text-align:left;padding:9px 10px;border-radius:9px;font-size:13px}
+.mp-effort button:hover,.mp-effort button.sel{background:var(--chip);font-weight:650}
+.fetch-row{display:flex;gap:8px;margin-bottom:10px}
+.model-check{display:flex;align-items:center;gap:9px;padding:10px 12px;border:1px solid var(--line);border-radius:11px;margin-bottom:8px;font-size:13px}
+.model-check .cfg{margin-left:auto;font-size:12px;color:var(--muted)}
+.model-cfg{display:none;gap:8px;margin:-2px 0 10px;padding:12px;border:1px dashed var(--line);border-radius:11px}
+.model-cfg.open{display:grid;grid-template-columns:1fr 1fr}
+.model-cfg label{font-size:11.5px;color:var(--muted);display:block;margin-bottom:5px}
+.model-cfg input,.model-cfg select{width:100%;padding:8px 10px;border:1.5px solid var(--line);border-radius:8px;background:var(--panel);color:var(--ink);font:inherit;font-size:12.5px}
+/* v31: 左下角头像菜单融合登录/设置/反馈，去版本号 */
+#verBadge{display:none!important}
+.ui-ver{display:none!important}
+#loginBtn,#settingsBtn{display:none!important}
+button,nav,header,.navrow,.sec-title,.set-nav,.tabs,.chip,.pill,.dsh-row{-webkit-user-select:none!important;user-select:none!important}

@@ -1,0 +1,93 @@
+/* composer.css — 输入区：目标条、附件/权限上弹/优化开关/模型选择/语音/发送蓝圆钮
+ * 来源：frontend/index.html 的 21 个 <style> 块 + 3 处 JS 注入样式（L4775/L5091/L5637），
+ * 按选择器归类提取；同选择器多处定义已合并（后定义属性覆盖先定义，!important 优先保留），
+ * 规则顺序保持单文件中的相对次序。模块间导入顺序见 main.tsx。 */
+
+/* 输入区 */
+.composer{padding:10px 22px 20px}
+.composer .box{max-width:780px;margin:0 auto;background:var(--panel);border:1.5px solid var(--line2);border-radius:20px;box-shadow:var(--shadow);padding:14px 16px 10px;transition:border-color .2s}
+.composer .box:focus-within{border-color:var(--ink)}
+.composer textarea{width:100%;border:none;outline:none;resize:none;background:none;color:var(--ink);font:inherit;font-size:15px;line-height:1.6;max-height:140px}
+.send{margin-left:auto;width:40px;height:40px;border-radius:50%;background:var(--accent);color:var(--on-accent);display:grid;place-items:center;font-size:17px;transition:.2s;flex:none}
+.send:hover{transform:scale(1.07)}
+.hint{max-width:780px;margin:9px auto 0;text-align:center;font-size:11.5px;color:var(--muted)}
+.goalbar{max-width:780px;margin:0 auto 10px;display:flex;align-items:center;gap:10px;padding:10px 14px;border:1px dashed var(--line2);border-radius:14px;font-size:13px;color:var(--ink2);background:var(--panel)}
+.goalbar b{color:var(--ink)}
+.goalbar button{margin-left:auto;font-size:12.5px;font-weight:700;padding:6px 12px;border:1px solid var(--line);border-radius:99px;background:var(--panel2)}
+.slash{max-width:780px;margin:0 auto 8px;background:var(--panel);border:1.5px solid var(--line2);border-radius:16px;box-shadow:var(--shadow);overflow:hidden;display:none}
+.slash.show{display:block}
+.slash button{display:flex;width:100%;align-items:center;gap:12px;padding:12px 16px;text-align:left;font-size:13.5px;transition:.15s}
+.slash button:hover,.slash button.sel{background:var(--hover)}
+.slash code{font-family:ui-monospace,Consolas,monospace;font-weight:700;font-size:13px;min-width:96px}
+.slash span{color:var(--muted);font-size:12.5px}
+.hint-item,.log-item{border:1px solid var(--line);border-radius:13px;background:var(--panel);padding:12px 14px;margin-bottom:10px;font-size:13px}
+.ws-tools input{flex:1;min-width:0;padding:9px 12px;border:1.5px solid var(--line);border-radius:11px;background:var(--panel2);color:var(--ink);font:inherit;font-size:12.5px;outline:none}
+.ws-tools button{padding:0 11px;border:1.5px solid var(--line);border-radius:11px;font-size:12px;font-weight:650}
+#approvalBar{display:none;border:1.5px solid var(--ink);border-radius:18px;padding:16px;margin:0 auto 12px;max-width:860px;background:var(--panel);box-shadow:var(--shadow)}
+#approvalBar.show{display:block;animation:rise .25s}
+#approvalBar h4{font-size:14px;font-weight:850}
+#approvalBar p{font-size:13px;color:var(--muted);margin:7px 0 13px;line-height:1.7}
+.appr-btns{display:flex;gap:9px;flex-wrap:wrap}
+.appr-btns button{padding:10px 17px;border-radius:11px;font-weight:750;font-size:13px;border:1.5px solid var(--line)}
+.appr-btns .allow{background:var(--ink);color:var(--on-accent);border-color:var(--ink)}
+@media (max-width:720px){
+  #stream,.composer,.ctxbar{padding-left:14px;padding-right:14px}
+}
+.ws-tools{display:none!important;gap:7px;margin:4px 0 10px}
+#planBtn,#skillBtn,#goalBtn{display:none!important}
+#goalBar{display:none}
+#goalBar.has-goal{display:flex}
+.perm-sel{padding:7px 10px;border:1.5px solid var(--line);border-radius:99px;background:var(--panel);color:var(--ink);font:inherit;font-size:12.5px;font-weight:650;cursor:pointer}
+/* v21: 对话框只留附件/权限/模型下拉；DSH 式模型配置页 */
+#memToggle,#mcpBtn,#modelPill{display:none!important}
+.model-sel{padding:7px 10px;border:1.5px solid var(--line);border-radius:99px;background:var(--panel);color:var(--ink);font:inherit;font-size:12.5px;font-weight:650;cursor:pointer;max-width:190px}
+/* v23: 模型选择弹层（左模型 右推理强度）+ 拉取模型 */
+#modelSel,#effortSel{display:none!important}
+.model-pop{position:fixed;z-index:120;background:var(--panel);border:1px solid var(--line);border-radius:16px;box-shadow:0 18px 50px rgba(0,0,0,.22);display:flex;overflow:hidden}
+/* v24: DSH 式模型菜单 */
+.dsh-menu{position:fixed;z-index:120;width:340px;max-width:92vw;background:var(--panel);border:1px solid var(--line);border-radius:16px;box-shadow:0 18px 50px rgba(0,0,0,.22);padding:8px}
+.dsh-row{display:flex;align-items:center;gap:10px;width:100%;text-align:left;padding:13px 12px;border-radius:11px;font-size:14px}
+.dsh-row:hover{background:var(--hover)}
+.dsh-row .k{font-weight:600}
+.dsh-row .v{margin-left:auto;color:var(--muted);font-size:13.5px;display:flex;align-items:center;gap:7px}
+.dsh-sub{max-height:320px;overflow-y:auto}
+.dsh-switch{margin-left:auto;width:46px;height:27px;border-radius:99px;background:var(--chip);position:relative;flex:none;transition:.2s}
+.dsh-switch::after{content:'';position:absolute;top:3px;left:3px;width:21px;height:21px;border-radius:50%;background:#fff;box-shadow:0 1px 4px rgba(0,0,0,.25);transition:.2s}
+.dsh-switch.on{background:var(--ink)}
+.dsh-switch.on::after{left:22px}
+.model-btn{padding:7px 12px;border:none;border-radius:99px;background:transparent;font-size:13.5px;font-weight:600;cursor:pointer;max-width:210px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.model-btn:hover{background:var(--hover)}
+/* v37: 权限菜单往上弹 */
+.perm-menu{position:fixed;z-index:140;width:260px;background:var(--panel);border:1px solid var(--line);border-radius:16px;box-shadow:0 18px 50px rgba(0,0,0,.22);padding:8px}
+.perm-menu .dsh-row{width:100%;text-align:left}
+.perm-menu .dsh-row.sel{background:var(--hover)}
+.perm-menu small{display:block;color:var(--muted);font-size:11.5px;margin-top:2px}
+.ctxmenu,.model-pop,.dsh-menu,.ava-menu,.perm-menu{z-index:500!important}
+#voiceBtn.rec{background:#c62f3b;color:#fff;border-color:#c62f3b;animation:mcPulse 1.2s infinite}
+#optNote{display:none;margin-top:8px;font-size:12px;color:var(--muted);align-items:center;gap:8px}
+#optNote.show{display:flex}
+#optNote button{font-size:12px;padding:4px 10px;border:1px solid var(--line);border-radius:999px;background:var(--panel);cursor:pointer}
+/* v49 composer 按截图：回退/模型/语音/发送一行，蓝色圆钮白上箭头，优化开关 */
+.composer .bar{display:flex;align-items:center;gap:8px;margin-top:8px;flex-wrap:wrap}
+#rollbackBtn{order:1;border:none;background:transparent;font-size:14px;font-weight:600;color:var(--ink2);display:flex;align-items:center;gap:6px;padding:7px 6px;cursor:pointer;white-space:nowrap}
+#rollbackBtn:hover{color:var(--ink)}
+#attachBtn{order:2}
+#permMenuBtn{order:3}
+#optBtn{order:4;display:flex;align-items:center;gap:7px}
+#optBtn .sw{width:40px;height:23px;border-radius:99px;background:var(--chip);position:relative;flex:none;transition:.2s}
+#optBtn .sw::after{content:'';position:absolute;top:2.5px;left:3px;width:18px;height:18px;border-radius:50%;background:#fff;box-shadow:0 1px 4px rgba(0,0,0,.25);transition:.2s}
+#optBtn.on .sw{background:#3b82f6}
+#optBtn.on .sw::after{left:19px}
+#modelBtn{order:10;margin-left:auto;font-size:15px;font-weight:550;color:var(--ink);padding:7px 4px;white-space:nowrap;min-width:0;flex:0 1 auto;overflow:hidden;text-overflow:ellipsis}
+#voiceBtn{order:11;width:40px;height:40px;border-radius:50%;border:none;background:transparent;display:grid;place-items:center;color:var(--ink2);cursor:pointer;flex:none;padding:0}
+#voiceBtn:hover{background:var(--hover);color:var(--ink)}
+#voiceBtn svg{width:23px;height:23px}
+#sendBtn{order:12;margin-left:0;width:42px;height:42px;border-radius:50%;background:#5b9cf5;color:#fff;display:grid;place-items:center;flex:none;border:none;cursor:pointer;box-shadow:0 2px 8px rgba(59,130,246,.35)}
+#sendBtn:hover{background:#3b82f6;transform:scale(1.05)}
+#sendBtn svg{width:20px;height:20px}
+#sendBtn.busy{opacity:.55;pointer-events:none}
+@media(max-width:720px){
+  #optBtn{padding:7px 8px}
+  #optBtn .opt-t{display:none}
+  #modelBtn{font-size:13.5px;max-width:36vw}
+}

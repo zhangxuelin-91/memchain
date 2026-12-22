@@ -25,7 +25,7 @@ const here = dunce(dirname(fileURLToPath(import.meta.url)));
 const root = join(here, '..', 'frontend');
 const dataDir = dunce(process.env.MEMCHAIN_DATA_DIR) || join(here, '..', 'data');
 const port = +(process.env.MEMCHAIN_PORT || 17890);
-const VERSION = '0.3.17';
+const VERSION = '0.3.19';
 const workspaceRoot = resolve(dunce(process.env.MEMCHAIN_WORKSPACE) || join(here, '..', 'workspace'));
 const DEFAULT_GITHUB_REPO = 'zhangxuelin-91/memchain';
 const updateUrlEnv = process.env.MEMCHAIN_UPDATE_URL || '';
@@ -518,10 +518,10 @@ const slcPrefetch = new Map(); // nodeId -> { born: 预取时的查询序号 }�
 // 弱加成），旧版「Top5 邻居永久 1.05」用久了人人有加成等于没有——连续追问
 // 实测（显式问一步→模糊问下一步，同值多链）旧版命中 27.8%。
 const slcBoost = new Map(); // nodeId -> { born: 查询序号, w: 初始乘子 }
-const boostOf = id => {
+const boostOf = (id, queries = slcStats.queries) => {
   const e = slcBoost.get(id);
   if (!e) return 1;
-  const age = Math.max(0, slcStats.queries - e.born);
+  const age = Math.max(0, queries - e.born);
   return 1 + ((e.w || 1.05) - 1) * Math.pow(0.82, age);
 };
 const slcStats = { queries: 0, prefetchAdded: 0, prefetchHits: 0, prefetchHitQueries: 0,
@@ -985,6 +985,23 @@ if (mode !== 'bm25') {
 }
 if (mode !== 'bm25') scored = applyMistakes(q, scored, corpus, sessionIds, limit);
 scored = scored.slice(0, limit);
+recordSearchOutcome(scored, corpus);
+return scored;
+}
+// 异步版：先等真向量填充（配置了 embedding 提供商时），再检索；
+// 未配置/填充失败时与同步版一致走本地。HTTP 层接上 await 后首查即用真向量。
+async function searchMemoryAsync(q, limit = 8, sessionIds = null, mode = 'hybrid') {
+  if (mode !== 'bm25' && embeddingConfig()) {
+    const all = db.prepare('SELECT * FROM nodes ORDER BY created DESC LIMIT 4000').all();
+    const nodes = sessionIds ? all.filter(n => sessionIds.has(n.session_id)) : all;
+    await fillRemoteEmbeddings(q, nodes);
+  }
+  return searchMemory(q, limit, sessionIds, mode);
+}
+
+// SLC 记账尾段（层命中/预取真实命中/因果预取与加成计划）：JS 检索与
+// Rust 引擎检索共用同一口径，统计不因引擎切换而漂移。
+function recordSearchOutcome(scored, corpus) {
 for (const h of scored) if (slcStats.layerHits[h.layer] != null) slcStats.layerHits[h.layer]++;
 // 预取真实命中：此前预取的节点本次被实际返回，记一次并消费（防重复查询刷计数）
 const prefetchHitIds = scored.filter(h => slcPrefetch.has(h.id)).map(h => h.id);
@@ -1023,17 +1040,47 @@ while (slcPrefetch.size > PREFETCH_MAX) { // 超限逐出最旧，不整表清�
   slcStats.prefetchExpired++;
 }
 while (slcBoost.size > PREFETCH_MAX) slcBoost.delete(slcBoost.keys().next().value);
-return scored;
 }
-// 异步版：先等真向量填充（配置了 embedding 提供商时），再检索；
-// 未配置/填充失败时与同步版一致走本地。HTTP 层接上 await 后首查即用真向量。
-async function searchMemoryAsync(q, limit = 8, sessionIds = null, mode = 'hybrid') {
-  if (mode !== 'bm25' && embeddingConfig()) {
-    const all = db.prepare('SELECT * FROM nodes ORDER BY created DESC LIMIT 4000').all();
-    const nodes = sessionIds ? all.filter(n => sessionIds.has(n.session_id)) : all;
-    await fillRemoteEmbeddings(q, nodes);
+
+// Rust 记忆引擎接线：/api/memory/search 优先调 memchain-core 的
+// memory.search（传作用域内 nodes + 记错本 + query + SLC 加成/预取状态），
+// 失败/无核心/配置了远程 embedding 时降级 JS 并由路由标注 engine。
+// MEMCHAIN_MEMORY_ENGINE=js 可强制走 JS（排障/回滚开关）。
+// 返回 { results } 表示 Rust 成功；返回 { fallback: 原因 } 表示走 JS。
+async function searchMemoryViaRust(q, limit, sessionIds, mode) {
+  if (process.env.MEMCHAIN_MEMORY_ENGINE === 'js')
+    return { fallback: '已设置 MEMCHAIN_MEMORY_ENGINE=js，强制 JS 引擎' };
+  if (!coreBin()) return { fallback: '未找到 Rust 核心二进制，走 JS 引擎' };
+  if (mode !== 'bm25' && embeddingConfig())
+    return { fallback: '已配置远程 embedding，真向量路径走 JS 引擎' };
+  const corpus = corpusOf(sessionIds);
+  const qStr = String(q || '').slice(0, 8000);
+  const limitNum = Number.isFinite(+limit) ? Math.max(0, Math.min(200, Math.floor(+limit))) : 8;
+  // 与 JS searchMemory 相同的记账时机：空查询/空库/limit=0 不计数；
+  // 其余 queries+1 后打分（加成按 +1 后的序号算，失败降级时不重复计数）
+  const counted = !!(corpus.nodes.length && qStr && limitNum);
+  const boosts = {};
+  if (counted) for (const id of slcBoost.keys()) boosts[id] = boostOf(id, slcStats.queries + 1);
+  let r;
+  try {
+    r = await callCore({ op: 'memory.search', query: qStr, limit: limitNum, mode,
+      nodes: corpus.nodes, mistakes: listMistakes(),
+      sessionIds: sessionIds ? [...sessionIds] : null,
+      boosts, // 预取集按 JS 头部过期口径过滤（queries+1 时已超 TTL 的不算）
+      prefetchIds: [...slcPrefetch].filter(([, e]) =>
+        slcStats.queries + 1 - e.born <= PREFETCH_TTL_QUERIES).map(([id]) => id) }, 15000);
+  } catch (e) {
+    return { fallback: 'Rust 核心调用失败（' + e.message + '），已降级 JS 引擎' };
   }
-  return searchMemory(q, limit, sessionIds, mode);
+  if (!r || !r.ok || !Array.isArray(r.results))
+    return { fallback: 'Rust 核心返回异常（' + ((r && r.error) || '无 results') + '），已降级 JS 引擎' };
+  if (counted) {
+    slcStats.queries++;
+    for (const [id, e] of slcPrefetch)
+      if (slcStats.queries - e.born > PREFETCH_TTL_QUERIES) { slcPrefetch.delete(id); slcStats.prefetchExpired++; }
+    recordSearchOutcome(r.results, corpus);
+  }
+  return { results: r.results };
 }
 
 // ---------- 模型调用 ----------
@@ -1406,29 +1453,64 @@ function restartSelf(){
 }
 const permMode=()=>kvGet('perm-mode')||'workspace';
 // ---------- Rust 核心（memchain-core）接入 ----------
-// 文件/执行/沙箱优先由 Rust 核心把关（符号链接逃逸拦截）；二进制不存在时 JS 降级，health.core 如实标注。
+// 文件/执行/沙箱与记忆检索优先由 Rust 核心把关；二进制不存在时 JS 降级，health.core 如实标注。
 function coreBin() {
 const exe = process.platform === 'win32' ? 'memchain-core.exe' : 'memchain-core';
+// workspace 化后开发构建产物在根 target/release，排在旧 memchain-core/target
+// 之前，避免陈旧二进制遮蔽新核心；打包形态仍认 core/ 与 sidecar 同目录。
 const cands = [dunce(process.env.MEMCHAIN_CORE_BIN),
+  join(here, '..', 'target', 'release', exe),
   join(here, '..', 'memchain-core', 'target', 'release', exe),
   join(here, '..', 'core', exe), join(here, exe)].filter(Boolean);
 return cands.find(c => existsSync(c)) || null;
 }
-function callCore(reqObj) {
-return new Promise((resolve2, reject) => {
-const bin = coreBin(); if (!bin) return reject(new Error('no core'));
-const c = spawn(bin, [], { env: process.env });
-let out = '', err = '';
-const timer = setTimeout(() => { c.kill(); reject(new Error('Rust 核心响应超时')); },
-  Math.min(130000, (reqObj.timeoutMs || 30000) + 10000));
-c.stdout.on('data', d => out += d);
-c.stderr.on('data', d => err += d);
-c.on('error', e => { clearTimeout(timer); reject(e); });
-c.on('close', () => { clearTimeout(timer);
-  try { resolve2(JSON.parse(out.trim().split('\n').pop())); }
-  catch { reject(new Error('Rust 核心返回异常：' + (err || out).slice(0, 200))); } });
-c.stdin.end(JSON.stringify(reqObj) + '\n');
-});
+// 长驻 core：单子进程逐行 JSON 请求/响应，串行队列避免响应错位；
+// 崩溃/超时自动杀掉，下次调用重拉。消除每次 spawn+语料重建的进程开销。
+let coreProc = null, coreBuf = '', coreWaiters = [], coreChain = Promise.resolve();
+function ensureCore() {
+  if (coreProc && !coreProc.killed) return coreProc;
+  const bin = coreBin(); if (!bin) return null;
+  const c = spawn(bin, [], { env: process.env });
+  coreProc = c; coreBuf = '';
+  c.stdout.setEncoding('utf8');
+  c.stdout.on('data', d => {
+    coreBuf += d;
+    let i;
+    while ((i = coreBuf.indexOf('\n')) >= 0) {
+      const line = coreBuf.slice(0, i); coreBuf = coreBuf.slice(i + 1);
+      const w = coreWaiters.shift(); if (!w) continue;
+      clearTimeout(w.timer);
+      try { w.resolve(JSON.parse(line)); }
+      catch { w.reject(new Error('Rust 核心返回异常：' + line.slice(0, 200))); }
+    }
+  });
+  const die = e => {
+    if (coreProc === c) coreProc = null;
+    const ws = coreWaiters; coreWaiters = [];
+    for (const w of ws) { clearTimeout(w.timer); w.reject(e || new Error('Rust 核心进程已退出')); }
+  };
+  c.on('error', die);
+  c.on('close', () => die(new Error('Rust 核心进程已退出')));
+  c.stderr.on('data', () => {});
+  return c;
+}
+function callCore(reqObj, timeoutMs) {
+  const run = () => new Promise((resolve2, reject) => {
+    const c = ensureCore(); if (!c) return reject(new Error('no core'));
+    const timer = setTimeout(() => {
+      coreWaiters = coreWaiters.filter(w => w.timer !== timer);
+      try { c.kill(); } catch {}
+      if (coreProc === c) coreProc = null;
+      reject(new Error('Rust 核心响应超时'));
+    }, timeoutMs ?? Math.min(130000, (reqObj.timeoutMs || 30000) + 10000));
+    coreWaiters.push({ resolve: resolve2, reject, timer });
+    c.stdin.write(JSON.stringify(reqObj) + '\n', e => {
+      if (e) { clearTimeout(timer); coreWaiters = coreWaiters.filter(w => w.timer !== timer); reject(e); }
+    });
+  });
+  const p = coreChain.then(run, run);
+  coreChain = p.catch(() => {});
+  return p;
 }
 // 返回 null 表示无核心（走 JS 降级）；核心拒绝时抛 403 平实错误
 async function coreOp(reqObj) {
@@ -1785,9 +1867,16 @@ return json(res, 200, { ok: true, deleted: Number(gone.changes || 0) });
 }
 if (path === '/api/memory/search' && req.method === 'GET') {
 const sid = url.searchParams.get('sessionId');
-return json(res, 200, { ok: true, results: await searchMemoryAsync(url.searchParams.get('q') || '',
-url.searchParams.get('limit') ?? 8, sid ? memoryScopeOf(sid) : null,
-url.searchParams.get('mode') || 'hybrid')});
+const q = url.searchParams.get('q') || '';
+const limit = url.searchParams.get('limit') ?? 8;
+const scope = sid ? memoryScopeOf(sid) : null;
+const mode = url.searchParams.get('mode') || 'hybrid';
+// 优先 Rust 记忆引擎（memchain-memory），失败降级 JS；engine 如实标注，
+// results 契约不变（节点字段 + rank/bm25/vec/vecSrc 及可选标注）。
+const rust = await searchMemoryViaRust(q, limit, scope, mode);
+if (rust.results) return json(res, 200, { ok: true, engine: 'rust', results: rust.results });
+return json(res, 200, { ok: true, engine: 'js', engineNote: rust.fallback,
+  results: await searchMemoryAsync(q, limit, scope, mode)});
 }
 // SLC 状态与降级回收：L1 近期原文 / L2 摘要 / L3 索引；预算超限时先清 RAG、再压 L1 远端、最后压 L2
 if (path === '/api/memory/slc' && req.method === 'GET') {
@@ -1903,7 +1992,12 @@ return json(res, 400, { ok: false, hint: '消息不能为空'});
 let messages = b.messages;
 if (b.useMemory!== false) {
 const lastUser = [...b.messages].reverse().find(m => m.role === 'user');
-const hits = lastUser? await searchMemoryAsync(lastUser.content, 5, memoryScopeOf(b.sessionId)): [];
+let hits = [];
+if (lastUser) {
+  const scope = memoryScopeOf(b.sessionId);
+  const rust = await searchMemoryViaRust(lastUser.content, 5, scope, 'hybrid');
+  hits = rust.results || await searchMemoryAsync(lastUser.content, 5, scope);
+}
 if (hits.length) {
 const capOf = layer => layer === 'L1' ? 800 : layer === 'L2' ? 240 : 80;
 let used = 0; const lines = [];

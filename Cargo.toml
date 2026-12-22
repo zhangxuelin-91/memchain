@@ -1,0 +1,35 @@
+# 忆链 MemChain Rust workspace（第一阶段重构）
+#
+# 成员：记忆/存储/模型/多智能体/插件/更新/团队七个纯逻辑 crate
+# （第二阶段起 storage/model/agent 引入 rusqlite/reqwest 等成熟 crate，首次构建需联网拉依赖，之后缓存可离线）
+# + memchain-core（沙箱/执行/SLC + CLI，依赖 memchain-memory）。
+#
+# src-tauri 刻意排除：它是 Tauri 壳，依赖 tauri/tauri-build（需网络拉
+# crates.io、Windows 上还要 WebView2/NSIS 工具链），加入 workspace 会让
+# 根目录 `cargo test` 被壳的构建拖住甚至在本机（无 GTK）直接失败。
+# 壳继续以自己的 Cargo.toml/Cargo.lock 独立构建（CI 现行方式不变），
+# 后续阶段再以 path 依赖引入本 workspace 的 crate。
+[workspace]
+resolver = "2"
+members = [
+    "crates/memchain-memory",
+    "crates/memchain-storage",
+    "crates/memchain-model",
+    "crates/memchain-agent",
+    "crates/memchain-plugin",
+    "crates/memchain-update",
+    "crates/memchain-team",
+    "memchain-core",
+]
+exclude = ["src-tauri"]
+
+# 全 workspace 统一的包元数据（各 crate 以 workspace = true 引用，
+# 版本号仍各自声明，不与软件版本号 0.3.x 混用）
+[workspace.package]
+edition = "2021"
+license = "MIT"
+
+# 记忆引擎难版数据集测试（350 节点 × 100 查询）在纯 debug 下过慢，
+# 测试构建开二级优化（断言仍开），cargo test 全量保持在秒级。
+[profile.test]
+opt-level = 2

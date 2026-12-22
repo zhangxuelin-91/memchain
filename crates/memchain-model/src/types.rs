@@ -1,0 +1,409 @@
+//! OpenAI 兼容接口的请求构建与响应解析（纯函数，可离线测）。
+//! 口径对齐 sidecar：`chatComplete` / `/api/models/fetch` / `embedRemote`。
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use crate::error::{excerpt, ModelError};
+
+/// 一条对话消息。只带 role/content 两字段，与 sidecar messages 口径一致。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatMessage {
+    pub role: String,
+    pub content: String,
+}
+
+impl ChatMessage {
+    pub fn new(role: impl Into<String>, content: impl Into<String>) -> Self {
+        Self {
+            role: role.into(),
+            content: content.into(),
+        }
+    }
+    pub fn system(content: impl Into<String>) -> Self {
+        Self::new("system", content)
+    }
+    pub fn user(content: impl Into<String>) -> Self {
+        Self::new("user", content)
+    }
+    pub fn assistant(content: impl Into<String>) -> Self {
+        Self::new("assistant", content)
+    }
+}
+
+/// 对话可选参数。None 的字段不进请求体（sidecar 只在有值时带 temperature，
+/// 避免某些兼容接口对未知/空字段报错）。
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ChatOptions {
+    pub temperature: Option<f64>,
+    pub max_tokens: Option<u32>,
+    /// 流式时请求上游在末尾带 usage（`stream_options.include_usage`）。
+    /// 部分兼容接口不支持该字段，默认关。
+    pub include_usage: bool,
+}
+
+impl ChatOptions {
+    pub fn with_temperature(temperature: f64) -> Self {
+        Self {
+            temperature: Some(temperature),
+            ..Self::default()
+        }
+    }
+}
+
+/// token 用量（上游可能不返回，字段也可能缺一二，全部可选）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Usage {
+    #[serde(default)]
+    pub prompt_tokens: Option<u64>,
+    #[serde(default)]
+    pub completion_tokens: Option<u64>,
+    #[serde(default)]
+    pub total_tokens: Option<u64>,
+}
+
+impl Usage {
+    pub(crate) fn from_value(v: &Value) -> Option<Usage> {
+        serde_json::from_value(v.clone()).ok()
+    }
+}
+
+/// 非流式对话结果（sidecar chatComplete 的 {text, usage} + finish/model）。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ChatCompletion {
+    pub text: String,
+    /// 推理模型单独给的思考内容（reasoning_content），没有则空。
+    pub reasoning_content: String,
+    pub finish_reason: Option<String>,
+    pub model: Option<String>,
+    pub usage: Option<Usage>,
+}
+
+/// 流式增量一块（一个 SSE data 帧解析结果）。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ChatChunk {
+    pub content: String,
+    pub reasoning_content: String,
+    pub finish_reason: Option<String>,
+    pub usage: Option<Usage>,
+}
+
+impl ChatChunk {
+    pub fn is_empty(&self) -> bool {
+        self.content.is_empty()
+            && self.reasoning_content.is_empty()
+            && self.finish_reason.is_none()
+            && self.usage.is_none()
+    }
+}
+
+/// 构建 `/chat/completions` 请求体。
+pub fn build_chat_body(
+    model: &str,
+    messages: &[ChatMessage],
+    stream: bool,
+    opts: &ChatOptions,
+) -> Value {
+    let mut body = json!({
+        "model": model,
+        "messages": messages,
+        "stream": stream,
+    });
+    if let Some(t) = opts.temperature {
+        body["temperature"] = json!(t);
+    }
+    if let Some(m) = opts.max_tokens {
+        body["max_tokens"] = json!(m);
+    }
+    if stream && opts.include_usage {
+        body["stream_options"] = json!({ "include_usage": true });
+    }
+    body
+}
+
+/// content 字段两种形态都收：纯字符串，或多模态分片数组
+/// `[{"type":"text","text":…}]`（只拼 text 分片）。
+fn content_text(v: Option<&Value>) -> String {
+    match v {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Array(parts)) => parts
+            .iter()
+            .filter_map(|p| p.get("text").and_then(|t| t.as_str()))
+            .collect::<Vec<_>>()
+            .join(""),
+        _ => String::new(),
+    }
+}
+
+/// 流式帧/非流式响应里若带 `{"error":…}`（HTTP 200 里塞错误，
+/// 部分厂商如此），映射成 Http 类错误（无真实状态码，记 502）。
+fn embedded_error(v: &Value) -> Option<ModelError> {
+    let err = v.get("error")?;
+    if err.is_null() {
+        return None;
+    }
+    let msg = err
+        .get("message")
+        .and_then(|m| m.as_str())
+        .or_else(|| err.as_str())
+        .unwrap_or("上游返回错误");
+    Some(ModelError::Http {
+        status: 502,
+        message: format!("模型接口报错：{}", excerpt(msg, 300)),
+    })
+}
+
+/// 解析非流式 `/chat/completions` 响应正文。
+pub fn parse_chat_completion(body: &str) -> Result<ChatCompletion, ModelError> {
+    let v: Value = serde_json::from_str(body)
+        .map_err(|_| ModelError::Parse("模型接口返回不是 JSON".to_string()))?;
+    if let Some(e) = embedded_error(&v) {
+        return Err(e);
+    }
+    let choice = v
+        .get("choices")
+        .and_then(|c| c.get(0))
+        .ok_or_else(|| ModelError::Parse("模型接口返回没有 choices".to_string()))?;
+    let message = choice.get("message");
+    Ok(ChatCompletion {
+        text: content_text(message.and_then(|m| m.get("content"))),
+        reasoning_content: content_text(message.and_then(|m| m.get("reasoning_content"))),
+        finish_reason: choice
+            .get("finish_reason")
+            .and_then(|f| f.as_str())
+            .map(|s| s.to_string()),
+        model: v
+            .get("model")
+            .and_then(|m| m.as_str())
+            .map(|s| s.to_string()),
+        usage: v.get("usage").and_then(Usage::from_value),
+    })
+}
+
+/// 解析一个流式 SSE `data:` 载荷。`[DONE]` 与空载荷返回 Ok(None)；
+/// 正常增量返回 Ok(Some(chunk))（可能 content 为空但带 finish/usage）。
+pub fn parse_chat_chunk(data: &str) -> Result<Option<ChatChunk>, ModelError> {
+    let data = data.trim();
+    if data.is_empty() || data == "[DONE]" {
+        return Ok(None);
+    }
+    let v: Value = serde_json::from_str(data)
+        .map_err(|_| ModelError::Parse(format!("模型流式返回不是 JSON：{}", excerpt(data, 200))))?;
+    if let Some(e) = embedded_error(&v) {
+        return Err(e);
+    }
+    let mut chunk = ChatChunk {
+        usage: v.get("usage").and_then(Usage::from_value),
+        ..ChatChunk::default()
+    };
+    if let Some(choice) = v.get("choices").and_then(|c| c.get(0)) {
+        // delta 是流式口径；个别接口首帧给 message，一并兼容
+        let delta = choice.get("delta").or_else(|| choice.get("message"));
+        chunk.content = content_text(delta.and_then(|d| d.get("content")));
+        chunk.reasoning_content = content_text(delta.and_then(|d| d.get("reasoning_content")));
+        chunk.finish_reason = choice
+            .get("finish_reason")
+            .and_then(|f| f.as_str())
+            .map(|s| s.to_string());
+    }
+    Ok(Some(chunk))
+}
+
+/// 解析 `/models` 响应：`data` 或 `models` 数组，取每项 id（缺则 name），
+/// 过滤空值。口径与 sidecar 一致，顺序保留上游顺序。
+pub fn parse_model_list(body: &str) -> Result<Vec<String>, ModelError> {
+    let v: Value = serde_json::from_str(body)
+        .map_err(|_| ModelError::Parse("拉取模型列表返回不是 JSON".to_string()))?;
+    if let Some(e) = embedded_error(&v) {
+        return Err(e);
+    }
+    let rows = v
+        .get("data")
+        .or_else(|| v.get("models"))
+        .and_then(|d| d.as_array())
+        .cloned()
+        .unwrap_or_default();
+    Ok(rows
+        .iter()
+        .filter_map(|m| {
+            m.get("id")
+                .and_then(|i| i.as_str())
+                .or_else(|| m.get("name").and_then(|n| n.as_str()))
+        })
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .collect())
+}
+
+/// 构建 `/embeddings` 请求体（input 为文本数组，sidecar 口径）。
+pub fn build_embedding_body(model: &str, texts: &[&str]) -> Value {
+    json!({ "model": model, "input": texts })
+}
+
+/// 解析 `/embeddings` 响应：按 index 排序、校验数量与向量形态、
+/// L2 归一化（与 sidecar embedRemote 一致，余弦检索可直接点积）。
+/// `expected` 为请求文本数。
+pub fn parse_embedding_response(body: &str, expected: usize) -> Result<Vec<Vec<f32>>, ModelError> {
+    let v: Value = serde_json::from_str(body).map_err(|_| {
+        ModelError::Parse("embedding 接口返回不是 JSON，已降级本地哈希向量".to_string())
+    })?;
+    if let Some(e) = embedded_error(&v) {
+        return Err(e);
+    }
+    let mut rows: Vec<(usize, &Value)> = v
+        .get("data")
+        .and_then(|d| d.as_array())
+        .map(|arr| {
+            arr.iter()
+                .enumerate()
+                .map(|(i, row)| {
+                    (
+                        row.get("index")
+                            .and_then(|x| x.as_u64())
+                            .unwrap_or(i as u64) as usize,
+                        row,
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    rows.sort_by_key(|(index, _)| *index);
+    let bad =
+        || ModelError::Parse("embedding 接口返回向量数量不对，已降级本地哈希向量".to_string());
+    if rows.len() != expected {
+        return Err(bad());
+    }
+    let mut out = Vec::with_capacity(rows.len());
+    for (_, row) in rows {
+        let emb = row
+            .get("embedding")
+            .and_then(|e| e.as_array())
+            .ok_or_else(bad)?;
+        let mut vec: Vec<f32> = Vec::with_capacity(emb.len());
+        for x in emb {
+            vec.push(x.as_f64().ok_or_else(bad)? as f32);
+        }
+        if vec.is_empty() {
+            return Err(bad());
+        }
+        let norm = vec.iter().map(|x| x * x).sum::<f32>().sqrt();
+        let norm = if norm == 0.0 { 1.0 } else { norm };
+        out.push(vec.iter().map(|x| x / norm).collect());
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chat_body_omits_unset_options() {
+        let msgs = vec![ChatMessage::system("s"), ChatMessage::user("hi")];
+        let body = build_chat_body("deepseek-chat", &msgs, true, &ChatOptions::default());
+        assert_eq!(body["model"], "deepseek-chat");
+        assert_eq!(body["stream"], true);
+        assert_eq!(body["messages"][1]["content"], "hi");
+        assert!(
+            body.get("temperature").is_none(),
+            "未设 temperature 不进请求体"
+        );
+        assert!(body.get("stream_options").is_none());
+
+        let opts = ChatOptions {
+            temperature: Some(0.7),
+            max_tokens: Some(512),
+            include_usage: true,
+        };
+        let body = build_chat_body("m", &msgs, true, &opts);
+        assert_eq!(body["temperature"], 0.7);
+        assert_eq!(body["max_tokens"], 512);
+        assert_eq!(body["stream_options"]["include_usage"], true);
+        // 非流式不带 stream_options
+        let body = build_chat_body("m", &msgs, false, &opts);
+        assert!(body.get("stream_options").is_none());
+    }
+
+    #[test]
+    fn parse_completion_string_and_parts_content() {
+        let body = r#"{"model":"deepseek-chat","choices":[{"message":{"role":"assistant","content":"你好","reasoning_content":"想了想"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":3,"total_tokens":13}}"#;
+        let c = parse_chat_completion(body).unwrap();
+        assert_eq!(c.text, "你好");
+        assert_eq!(c.reasoning_content, "想了想");
+        assert_eq!(c.finish_reason.as_deref(), Some("stop"));
+        assert_eq!(c.usage.unwrap().total_tokens, Some(13));
+
+        let body = r#"{"choices":[{"message":{"content":[{"type":"text","text":"甲"},{"type":"text","text":"乙"}]}}]}"#;
+        assert_eq!(parse_chat_completion(body).unwrap().text, "甲乙");
+
+        assert!(matches!(
+            parse_chat_completion("not json"),
+            Err(ModelError::Parse(_))
+        ));
+        assert!(matches!(
+            parse_chat_completion(r#"{"error":{"message":"quota exceeded"}}"#),
+            Err(ModelError::Http { status: 502, .. })
+        ));
+        assert!(parse_chat_completion(r#"{"choices":[]}"#).is_err());
+    }
+
+    #[test]
+    fn parse_chunk_delta_done_and_usage_only_frame() {
+        let chunk = parse_chat_chunk(
+            r#"{"choices":[{"delta":{"role":"assistant","content":"你"},"finish_reason":null}]}"#,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(chunk.content, "你");
+        assert_eq!(chunk.finish_reason, None);
+
+        let chunk = parse_chat_chunk(
+            r#"{"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"total_tokens":42}}"#,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(chunk.finish_reason.as_deref(), Some("stop"));
+        assert_eq!(chunk.usage.unwrap().total_tokens, Some(42));
+
+        assert!(parse_chat_chunk("[DONE]").unwrap().is_none());
+        assert!(parse_chat_chunk("  ").unwrap().is_none());
+        assert!(parse_chat_chunk("{oops").is_err());
+        assert!(matches!(
+            parse_chat_chunk(r#"{"error":{"message":"rate limited"}}"#),
+            Err(ModelError::Http { .. })
+        ));
+    }
+
+    #[test]
+    fn parse_models_data_or_models_field() {
+        let body = r#"{"data":[{"id":"deepseek-chat"},{"id":"deepseek-reasoner"},{"name":"fallback"},{"id":""},{}]}"#;
+        assert_eq!(
+            parse_model_list(body).unwrap(),
+            vec!["deepseek-chat", "deepseek-reasoner", "fallback"]
+        );
+        let body = r#"{"models":[{"name":"llama3.1"}]}"#;
+        assert_eq!(parse_model_list(body).unwrap(), vec!["llama3.1"]);
+        assert!(parse_model_list("nope").is_err());
+        assert_eq!(parse_model_list(r#"{"data":[]}"#).unwrap().len(), 0);
+    }
+
+    #[test]
+    fn embedding_body_and_response_normalized_sorted() {
+        let body = build_embedding_body("text-embedding-3-small", &["甲", "乙"]);
+        assert_eq!(body["model"], "text-embedding-3-small");
+        assert_eq!(body["input"][1], "乙");
+
+        // index 乱序也要按 index 还原；向量 L2 归一化
+        let resp = r#"{"data":[{"index":1,"embedding":[0,2]},{"index":0,"embedding":[3,4]}]}"#;
+        let vecs = parse_embedding_response(resp, 2).unwrap();
+        assert!((vecs[0][0] - 0.6).abs() < 1e-6);
+        assert!((vecs[0][1] - 0.8).abs() < 1e-6);
+        assert_eq!(vecs[1], vec![0.0, 1.0]);
+
+        // 数量不对 / 非 JSON → Parse（文案含降级提示，sidecar 口径）
+        let e = parse_embedding_response(resp, 3).unwrap_err();
+        assert!(e.to_string().contains("降级本地哈希向量"));
+        assert!(parse_embedding_response("nope", 1).is_err());
+        assert!(parse_embedding_response(r#"{"data":[{"embedding":"x"}]}"#, 1).is_err());
+    }
+}

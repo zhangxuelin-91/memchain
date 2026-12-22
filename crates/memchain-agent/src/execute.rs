@@ -1,0 +1,599 @@
+//! 多智能体编排执行（第二阶段）：基于 [`plan_multi`] 的决策口径，
+//! 真正驱动模型调用。商讨/分方向/单智能体的提示词与步骤口径
+//! 与 sidecar `/api/multi` 逐项一致。
+//!
+//! 调用层注入式：执行器只依赖 [`AgentCaller`] trait，
+//! 生产用 [`ModelCaller`]（memchain-model 客户端），测试用 mock。
+
+use std::fmt;
+
+use memchain_model::{ChatMessage, ChatOptions, ModelError, OpenAiClient};
+
+use crate::{plan_multi, MultiMode, Slot};
+
+/// 一步的执行结果（sidecar steps 的 agent/phase/text 口径）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StepResult {
+    pub agent: String,
+    pub phase: String,
+    pub text: String,
+}
+
+/// 编排结果（sidecar `{mode, steps, final}` 口径）。
+/// 注意 single 模式 steps 为空、只有 final（与 sidecar 一致；
+/// plan_multi 的单步计划只是决策口径，不进结果）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MultiOutcome {
+    pub mode: MultiMode,
+    pub steps: Vec<StepResult>,
+    pub final_text: String,
+}
+
+/// 编排失败。文案可直接作 UI hint（sidecar 口径）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AgentError {
+    /// 主槽位未选（sidecar 400）。
+    NoMainSlot,
+    /// 任务为空（sidecar 400）。
+    EmptyTask,
+    /// 某一步模型调用失败；带 agent/phase 定位，message 为底层原因。
+    Call {
+        agent: String,
+        phase: String,
+        message: String,
+    },
+}
+
+impl AgentError {
+    /// 对外 HTTP 状态码口径：参数问题 400，调用失败 502。
+    pub fn status_code(&self) -> u16 {
+        match self {
+            AgentError::NoMainSlot | AgentError::EmptyTask => 400,
+            AgentError::Call { .. } => 502,
+        }
+    }
+}
+
+impl fmt::Display for AgentError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            AgentError::NoMainSlot => f.write_str("主智能体还没选模型：左侧「多智能体协同」里先选"),
+            AgentError::EmptyTask => f.write_str("任务不能为空"),
+            AgentError::Call {
+                agent,
+                phase,
+                message,
+            } => {
+                write!(f, "{agent}（{phase}）调用失败：{message}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for AgentError {}
+
+/// 注入式模型调用：给槽位 + system/user 提示词，返回模型文本。
+/// 须 `Sync`：分方向模式会多线程并行调用副智能体。
+pub trait AgentCaller: Sync {
+    fn call(&self, slot: &Slot, system: &str, user: &str) -> Result<String, String>;
+}
+
+/// 闭包直接当 caller（简单场景/测试）。
+impl<F> AgentCaller for F
+where
+    F: Fn(&Slot, &str, &str) -> Result<String, String> + Sync,
+{
+    fn call(&self, slot: &Slot, system: &str, user: &str) -> Result<String, String> {
+        self(slot, system, user)
+    }
+}
+
+/// 生产 caller：按槽位的 provider 解析出客户端（配置/密钥来源由
+/// 调用方注入，如读 DB + 凭据文件），走非流式对话（sidecar call 口径）。
+pub struct ModelCaller<F>
+where
+    F: Fn(&Slot) -> Result<OpenAiClient, ModelError> + Sync,
+{
+    resolve: F,
+    options: ChatOptions,
+}
+
+impl<F> ModelCaller<F>
+where
+    F: Fn(&Slot) -> Result<OpenAiClient, ModelError> + Sync,
+{
+    pub fn new(resolve: F) -> Self {
+        Self {
+            resolve,
+            options: ChatOptions::default(),
+        }
+    }
+
+    pub fn with_options(resolve: F, options: ChatOptions) -> Self {
+        Self { resolve, options }
+    }
+}
+
+impl<F> AgentCaller for ModelCaller<F>
+where
+    F: Fn(&Slot) -> Result<OpenAiClient, ModelError> + Sync,
+{
+    fn call(&self, slot: &Slot, system: &str, user: &str) -> Result<String, String> {
+        let client = (self.resolve)(slot).map_err(|e| e.to_string())?;
+        let messages = vec![ChatMessage::system(system), ChatMessage::user(user)];
+        client
+            .chat_complete(&slot.model, &messages, &self.options)
+            .map(|c| c.text)
+            .map_err(|e| e.to_string())
+    }
+}
+
+/// 执行编排。`slots` 首个为主、其余为副（None 忽略）；
+/// `mode` 为 auto/discuss/split/single（auto 默认商讨）；
+/// `rounds` 商讨轮次钳制 1..=5。
+pub fn execute_multi(
+    caller: &dyn AgentCaller,
+    slots: &[Option<Slot>],
+    mode: &str,
+    rounds: i64,
+    task: &str,
+) -> Result<MultiOutcome, AgentError> {
+    execute_multi_with_progress(caller, slots, mode, rounds, task, &mut |_| {})
+}
+
+/// 同 [`execute_multi`]，每完成一步回调 `on_step`（UI 实时展示用）。
+/// 分方向的副智能体并行执行，回调在全部完成后按副序号顺序触发。
+pub fn execute_multi_with_progress(
+    caller: &dyn AgentCaller,
+    slots: &[Option<Slot>],
+    mode: &str,
+    rounds: i64,
+    task: &str,
+    on_step: &mut dyn FnMut(&StepResult),
+) -> Result<MultiOutcome, AgentError> {
+    let main = slots
+        .first()
+        .and_then(|s| s.as_ref())
+        .ok_or(AgentError::NoMainSlot)?;
+    if task.is_empty() {
+        return Err(AgentError::EmptyTask);
+    }
+    let subs: Vec<&Slot> = slots.iter().skip(1).filter_map(|s| s.as_ref()).collect();
+    let (mode, _plan) = plan_multi(slots, mode, rounds);
+
+    let call = |slot: &Slot, agent: &str, phase: &str, system: &str, user: &str| {
+        caller
+            .call(slot, system, user)
+            .map_err(|message| AgentError::Call {
+                agent: agent.to_string(),
+                phase: phase.to_string(),
+                message,
+            })
+    };
+
+    match mode {
+        MultiMode::Single => {
+            let text = call(
+                main,
+                "主智能体",
+                "直接完成",
+                "你是主智能体，直接完成任务。",
+                task,
+            )?;
+            Ok(MultiOutcome {
+                mode,
+                steps: Vec::new(),
+                final_text: text,
+            })
+        }
+        MultiMode::Split => {
+            // 主拆解 → 副并行 → 主汇总（sidecar split 口径）
+            let plan_text = call(
+                main,
+                "主智能体",
+                "拆解",
+                "你是主智能体，把任务拆成互不重叠的子方向，每行一个，只输出子任务列表。",
+                task,
+            )?;
+            let mut steps = vec![StepResult {
+                agent: "主智能体".to_string(),
+                phase: "拆解".to_string(),
+                text: plan_text.clone(),
+            }];
+            on_step(&steps[0]);
+            let parts = split_plan_parts(&plan_text);
+
+            // scoped 线程真并行；结果按副序号回收，顺序稳定。
+            // 任一副失败：等全部结束，报序号最靠前的失败（确定性优先于竞速）。
+            let results: Vec<Result<StepResult, AgentError>> = std::thread::scope(|scope| {
+                let handles: Vec<_> = subs
+                    .iter()
+                    .enumerate()
+                    .map(|(i, slot)| {
+                        let part = parts
+                            .get(i)
+                            .or_else(|| parts.first())
+                            .map(|s| s.as_str())
+                            .unwrap_or(task);
+                        let user = format!("总任务：{task}\n你的子方向：{part}");
+                        scope.spawn(move || {
+                            let agent = format!("副智能体 {}", i + 1);
+                            call(
+                                slot,
+                                &agent,
+                                "分方向推理",
+                                "你是副智能体，只完成分给你的子方向，给出具体结果。",
+                                &user,
+                            )
+                            .map(|text| StepResult {
+                                agent,
+                                phase: "分方向推理".to_string(),
+                                text,
+                            })
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| {
+                        h.join().unwrap_or_else(|_| {
+                            Err(AgentError::Call {
+                                agent: "副智能体".to_string(),
+                                phase: "分方向推理".to_string(),
+                                message: "执行线程异常退出".to_string(),
+                            })
+                        })
+                    })
+                    .collect()
+            });
+            let mut done = Vec::with_capacity(results.len());
+            for r in results {
+                done.push(r?);
+            }
+            for step in &done {
+                on_step(step);
+            }
+            steps.extend(done.iter().cloned());
+
+            let joined = done
+                .iter()
+                .map(|d| format!("\n{}", d.text))
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            let final_text = call(
+                main,
+                "主智能体",
+                "汇总",
+                "你是主智能体，汇总各子方向结果，给出最终交付，说明取舍理由。",
+                &format!("任务：{task}\n\n{joined}"),
+            )?;
+            Ok(MultiOutcome {
+                mode,
+                steps,
+                final_text,
+            })
+        }
+        MultiMode::Discuss => {
+            // 商讨/共同推理：副轮流发言（后发言者看得到已有商讨），主裁决
+            let rounds = rounds.clamp(1, 5);
+            let mut steps = Vec::new();
+            let mut transcript = String::new();
+            for r in 1..=rounds {
+                for (i, slot) in subs.iter().enumerate() {
+                    let role = if i == 0 {
+                        "提出方案，尽量具体可执行"
+                    } else {
+                        "挑刺反驳，指出漏洞并给修正"
+                    };
+                    let agent = format!("副智能体 {}", i + 1);
+                    let phase = format!("商讨第 {r} 轮");
+                    let shown = if transcript.is_empty() {
+                        "（无）"
+                    } else {
+                        &transcript
+                    };
+                    let text = call(
+                        slot,
+                        &agent,
+                        &phase,
+                        &format!(
+                            "你是副智能体 {}，与同伴商讨。你的职责：{role}。结论要有依据，不要空话。",
+                            i + 1
+                        ),
+                        &format!("任务：{task}\n\n已有商讨：\n{shown}\n\n第 {r} 轮，请发言。"),
+                    )?;
+                    transcript.push_str(&format!("\n{text}\n"));
+                    let step = StepResult { agent, phase, text };
+                    on_step(&step);
+                    steps.push(step);
+                }
+            }
+            let final_text = call(
+                main,
+                "主智能体",
+                "裁决",
+                "你是主智能体，综合商讨给出最终结论，说明采纳与否决的理由。",
+                &format!("任务：{task}\n\n商讨记录：{transcript}"),
+            )?;
+            Ok(MultiOutcome {
+                mode,
+                steps,
+                final_text,
+            })
+        }
+    }
+}
+
+/// 拆解结果切子方向：逐行剥掉列表前缀（`-`/`*`/数字/`.`/`、`/空白），
+/// 去空行。与 sidecar 正则 `/^[-*\d.、\s]+/` 口径一致。
+pub fn split_plan_parts(plan: &str) -> Vec<String> {
+    plan.lines()
+        .map(|line| {
+            line.trim_start_matches(|c: char| {
+                c == '-'
+                    || c == '*'
+                    || c == '.'
+                    || c == '、'
+                    || c.is_ascii_digit()
+                    || c.is_whitespace()
+            })
+            .trim()
+            .to_string()
+        })
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parse_slot;
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    fn slots(list: &[&str]) -> Vec<Option<Slot>> {
+        list.iter().map(|s| parse_slot(s)).collect()
+    }
+
+    /// 记录每次调用 (provider, system, user) 的 mock；
+    /// 回复由 responder 按 (provider, system) 决定。
+    struct MockCaller {
+        calls: Mutex<Vec<(String, String, String)>>,
+        responder: Box<dyn Fn(&Slot, &str, &str) -> Result<String, String> + Sync>,
+    }
+
+    impl MockCaller {
+        fn new<F>(responder: F) -> Self
+        where
+            F: Fn(&Slot, &str, &str) -> Result<String, String> + Sync + 'static,
+        {
+            Self {
+                calls: Mutex::new(Vec::new()),
+                responder: Box::new(responder),
+            }
+        }
+    }
+
+    impl AgentCaller for MockCaller {
+        fn call(&self, slot: &Slot, system: &str, user: &str) -> Result<String, String> {
+            self.calls.lock().unwrap().push((
+                slot.provider_id.clone(),
+                system.to_string(),
+                user.to_string(),
+            ));
+            (self.responder)(slot, system, user)
+        }
+    }
+
+    #[test]
+    fn single_mode_calls_main_only_steps_empty() {
+        let mock = MockCaller::new(|_, _, user| Ok(format!("完成：{user}")));
+        let out = execute_multi(&mock, &slots(&["a / m1"]), "auto", 2, "写首诗").unwrap();
+        assert_eq!(out.mode, MultiMode::Single);
+        assert!(out.steps.is_empty(), "single 口径 steps 为空");
+        assert_eq!(out.final_text, "完成：写首诗");
+        assert_eq!(mock.calls.lock().unwrap().len(), 1);
+        // 有副但显式 single 也只跑主
+        let out = execute_multi(&mock, &slots(&["a / m1", "b / m2"]), "single", 2, "t").unwrap();
+        assert_eq!(out.mode, MultiMode::Single);
+    }
+
+    #[test]
+    fn discuss_rounds_transcript_and_roles() {
+        let mock = MockCaller::new(|slot, system, _| {
+            if system.contains("综合商讨") {
+                Ok("裁决结论".into())
+            } else {
+                Ok(format!("{}的发言", slot.provider_id))
+            }
+        });
+        let mut seen = Vec::new();
+        let out = execute_multi_with_progress(
+            &mock,
+            &slots(&["main / m0", "sub1 / m1", "sub2 / m2"]),
+            "auto",
+            2,
+            "做方案",
+            &mut |s| seen.push(format!("{}:{}", s.agent, s.phase)),
+        )
+        .unwrap();
+        assert_eq!(out.mode, MultiMode::Discuss);
+        assert_eq!(out.steps.len(), 4);
+        assert_eq!(out.final_text, "裁决结论");
+        assert_eq!(
+            seen,
+            vec![
+                "副智能体 1:商讨第 1 轮",
+                "副智能体 2:商讨第 1 轮",
+                "副智能体 1:商讨第 2 轮",
+                "副智能体 2:商讨第 2 轮"
+            ]
+        );
+        let calls = mock.calls.lock().unwrap();
+        // 角色分工：副1 提方案、副2 挑刺
+        assert!(calls[0].1.contains("提出方案"));
+        assert!(calls[1].1.contains("挑刺反驳"));
+        // 第 2 个发言者看得到第 1 个的发言；首轮显示（无）
+        assert!(calls[0].2.contains("（无）"));
+        assert!(calls[1].2.contains("sub1的发言"));
+        // 主裁决拿到完整商讨记录
+        assert!(calls[4].2.contains("商讨记录"));
+        assert!(calls[4].2.contains("sub2的发言"));
+    }
+
+    #[test]
+    fn split_parallel_parts_and_summary() {
+        let mock = MockCaller::new(|slot, system, user| {
+            if system.contains("拆成") {
+                Ok("1. 方向甲\n2. 方向乙".into())
+            } else if system.contains("汇总") {
+                Ok(format!("汇总结果[{user}]"))
+            } else {
+                // 副各睡 300ms：并行总耗时应明显小于串行 600ms
+                std::thread::sleep(Duration::from_millis(300));
+                Ok(format!("{}完成", slot.provider_id))
+            }
+        });
+        let start = Instant::now();
+        let out = execute_multi(
+            &mock,
+            &slots(&["main / m0", "sub1 / m1", "sub2 / m2"]),
+            "split",
+            2,
+            "大任务",
+        )
+        .unwrap();
+        let elapsed = start.elapsed();
+        assert_eq!(out.mode, MultiMode::Split);
+        assert_eq!(out.steps.len(), 3);
+        assert_eq!(out.steps[0].phase, "拆解");
+        assert_eq!(out.steps[1].text, "sub1完成");
+        assert_eq!(out.steps[2].text, "sub2完成");
+        assert!(out.final_text.contains("sub1完成") && out.final_text.contains("sub2完成"));
+        assert!(
+            elapsed < Duration::from_millis(550),
+            "副应并行执行，实际 {elapsed:?}"
+        );
+        // 子方向按序号分配
+        let calls = mock.calls.lock().unwrap();
+        let sub_users: Vec<&str> = calls
+            .iter()
+            .filter(|(_, s, _)| s.contains("只完成分给你的子方向"))
+            .map(|(_, _, u)| u.as_str())
+            .collect();
+        assert!(sub_users.iter().any(|u| u.contains("方向甲")));
+        assert!(sub_users.iter().any(|u| u.contains("方向乙")));
+    }
+
+    #[test]
+    fn split_parts_parsing_and_fallback() {
+        assert_eq!(
+            split_plan_parts("- 甲\n* 乙\n3、丙\n  丁  \n\n"),
+            vec!["甲", "乙", "丙", "丁"]
+        );
+        assert!(split_plan_parts("").is_empty());
+        // 拆解只给一个方向、两个副：第二个副回落第一个方向（sidecar 口径）
+        let mock = MockCaller::new(|_, system, _| {
+            if system.contains("拆成") {
+                Ok("唯一方向".into())
+            } else if system.contains("汇总") {
+                Ok("done".into())
+            } else {
+                Ok("ok".into())
+            }
+        });
+        execute_multi(
+            &mock,
+            &slots(&["m / m0", "s1 / m1", "s2 / m2"]),
+            "split",
+            1,
+            "t",
+        )
+        .unwrap();
+        let calls = mock.calls.lock().unwrap();
+        let sub_users: Vec<&str> = calls
+            .iter()
+            .filter(|(_, s, _)| s.contains("只完成分给你的子方向"))
+            .map(|(_, _, u)| u.as_str())
+            .collect();
+        assert_eq!(sub_users.len(), 2);
+        assert!(sub_users.iter().all(|u| u.contains("唯一方向")));
+    }
+
+    #[test]
+    fn validation_and_call_error_mapping() {
+        let mock = MockCaller::new(|_, _, _| Ok("x".into()));
+        let e = execute_multi(&mock, &[None, parse_slot("b / m2")], "auto", 2, "t").unwrap_err();
+        assert_eq!(e, AgentError::NoMainSlot);
+        assert_eq!(e.status_code(), 400);
+        assert!(e.to_string().contains("主智能体还没选模型"));
+        let e = execute_multi(&mock, &slots(&["a / m1"]), "auto", 2, "").unwrap_err();
+        assert_eq!(e, AgentError::EmptyTask);
+
+        // 商讨中副失败：错误带 agent/phase 定位，不继续裁决
+        let mock = MockCaller::new(|slot, _, _| {
+            if slot.provider_id == "bad" {
+                Err("模型接口 401：key 无效".into())
+            } else {
+                Ok("ok".into())
+            }
+        });
+        let e = execute_multi(
+            &mock,
+            &slots(&["main / m0", "bad / m1", "sub2 / m2"]),
+            "discuss",
+            2,
+            "t",
+        )
+        .unwrap_err();
+        assert_eq!(e.status_code(), 502);
+        assert!(e.to_string().contains("副智能体 1（商讨第 1 轮）"), "{e}");
+        assert!(e.to_string().contains("401"));
+    }
+
+    #[test]
+    fn model_caller_wiring_against_loopback() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+        // 一次性回环服务器，验证 ModelCaller 真走 memchain-model 客户端
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut len = 0usize;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" || line.is_empty() {
+                    break;
+                }
+                if let Some(v) = line.to_lowercase().strip_prefix("content-length:") {
+                    len = v.trim().parse().unwrap_or(0);
+                }
+            }
+            let mut buf = vec![0u8; len];
+            reader.read_exact(&mut buf).unwrap();
+            let body = r#"{"choices":[{"message":{"content":"主智能体答复"}}]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+            String::from_utf8_lossy(&buf).into_owned()
+        });
+        let caller = ModelCaller::new(move |slot: &Slot| {
+            OpenAiClient::new(&memchain_model::ProviderConfig::new(
+                &slot.provider_id,
+                &base,
+                None,
+            ))
+        });
+        let out = execute_multi(&caller, &slots(&["custom / m1"]), "auto", 1, "任务X").unwrap();
+        assert_eq!(out.final_text, "主智能体答复");
+        let request_body = server.join().unwrap();
+        assert!(request_body.contains("任务X"), "{request_body}");
+        assert!(request_body.contains("\"model\":\"m1\""), "{request_body}");
+    }
+}

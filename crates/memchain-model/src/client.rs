@@ -1,0 +1,570 @@
+//! OpenAI 兼容阻塞式客户端（reqwest + rustls）。
+//!
+//! 超时口径与 sidecar 一致：非流式对话 120s、流式 180s、拉模型/embedding 20s。
+//! 阻塞 API：调用方须在阻塞线程里用（Tauri 侧 `spawn_blocking`），
+//! 不要在 async 运行时的工作线程上直接调用。
+
+use std::collections::VecDeque;
+use std::fmt;
+use std::io::Read;
+use std::time::Duration;
+
+use crate::error::{http_error, transport_error, ModelError};
+use crate::sse::SseParser;
+use crate::types::{
+    build_chat_body, build_embedding_body, parse_chat_chunk, parse_chat_completion,
+    parse_embedding_response, parse_model_list, ChatChunk, ChatCompletion, ChatMessage,
+    ChatOptions,
+};
+use crate::{base_url_of, is_local_base};
+
+pub const CHAT_TIMEOUT: Duration = Duration::from_secs(120);
+pub const STREAM_TIMEOUT: Duration = Duration::from_secs(180);
+pub const MODELS_TIMEOUT: Duration = Duration::from_secs(20);
+pub const EMBEDDING_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// 提供商连接配置。`custom_base_url` 为空时回落内置目录地址；
+/// 密钥只进 Authorization 头，Debug 输出脱敏。
+#[derive(Clone)]
+pub struct ProviderConfig {
+    pub provider_id: String,
+    pub custom_base_url: String,
+    pub api_key: Option<String>,
+}
+
+impl ProviderConfig {
+    pub fn new(
+        provider_id: impl Into<String>,
+        custom_base_url: impl Into<String>,
+        api_key: Option<String>,
+    ) -> Self {
+        Self {
+            provider_id: provider_id.into(),
+            custom_base_url: custom_base_url.into(),
+            api_key: api_key.filter(|k| !k.is_empty()),
+        }
+    }
+
+    /// 解析并校验（sidecar resolveProvider 口径）：无地址、无密钥
+    /// （本地地址除外）都是 Config 错误，文案可直接给用户看。
+    pub fn resolve(&self) -> Result<ResolvedProvider, ModelError> {
+        let base = base_url_of(&self.provider_id, &self.custom_base_url);
+        if base.is_empty() {
+            return Err(ModelError::Config(format!(
+                "提供商 {} 没有 API 地址：自定义提供商需填写 API 地址",
+                self.provider_id
+            )));
+        }
+        if self.api_key.is_none() && !is_local_base(&base) {
+            return Err(ModelError::Config(format!(
+                "提供商 {} 没有可用密钥：在设置 → 模型重新保存一次密钥（密钥存本地凭据文件，不进数据库）",
+                self.provider_id
+            )));
+        }
+        Ok(ResolvedProvider {
+            base_url: base,
+            api_key: self.api_key.clone(),
+        })
+    }
+}
+
+impl fmt::Debug for ProviderConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProviderConfig")
+            .field("provider_id", &self.provider_id)
+            .field("custom_base_url", &self.custom_base_url)
+            .field("api_key", &self.api_key.as_ref().map(|_| "…（已设置）"))
+            .finish()
+    }
+}
+
+/// 校验通过的连接参数（地址已解析、密钥按需存在）。
+#[derive(Clone)]
+pub struct ResolvedProvider {
+    pub base_url: String,
+    pub api_key: Option<String>,
+}
+
+impl fmt::Debug for ResolvedProvider {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ResolvedProvider")
+            .field("base_url", &self.base_url)
+            .field("api_key", &self.api_key.as_ref().map(|_| "…（已设置）"))
+            .finish()
+    }
+}
+
+/// 一次 HTTP 请求的完整规格（请求构建的纯产物，便于测试与审计）。
+/// Debug 对 Authorization 脱敏。
+#[derive(Clone, PartialEq, Eq)]
+pub struct HttpRequestSpec {
+    pub method: &'static str,
+    pub url: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Option<String>,
+}
+
+impl fmt::Debug for HttpRequestSpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let headers: Vec<(&str, &str)> = self
+            .headers
+            .iter()
+            .map(|(k, v)| {
+                if k.eq_ignore_ascii_case("authorization") {
+                    (k.as_str(), "Bearer …（脱敏）")
+                } else {
+                    (k.as_str(), v.as_str())
+                }
+            })
+            .collect();
+        f.debug_struct("HttpRequestSpec")
+            .field("method", &self.method)
+            .field("url", &self.url)
+            .field("headers", &headers)
+            .field("body", &self.body)
+            .finish()
+    }
+}
+
+impl ResolvedProvider {
+    fn spec(&self, method: &'static str, path: &str, body: Option<String>) -> HttpRequestSpec {
+        let mut headers = Vec::new();
+        if body.is_some() {
+            headers.push(("content-type".to_string(), "application/json".to_string()));
+        }
+        if let Some(key) = &self.api_key {
+            headers.push(("authorization".to_string(), format!("Bearer {key}")));
+        }
+        HttpRequestSpec {
+            method,
+            url: format!("{}{}", self.base_url, path),
+            headers,
+            body,
+        }
+    }
+
+    pub fn chat_request(
+        &self,
+        model: &str,
+        messages: &[ChatMessage],
+        stream: bool,
+        opts: &ChatOptions,
+    ) -> HttpRequestSpec {
+        let body = build_chat_body(model, messages, stream, opts).to_string();
+        self.spec("POST", "/chat/completions", Some(body))
+    }
+
+    pub fn models_request(&self) -> HttpRequestSpec {
+        self.spec("GET", "/models", None)
+    }
+
+    pub fn embedding_request(&self, model: &str, texts: &[&str]) -> HttpRequestSpec {
+        let body = build_embedding_body(model, texts).to_string();
+        self.spec("POST", "/embeddings", Some(body))
+    }
+}
+
+/// OpenAI 兼容客户端。一个提供商一个实例；内部连接池可复用，
+/// `Clone` 便宜（reqwest Client 本身是 Arc）。
+#[derive(Clone)]
+pub struct OpenAiClient {
+    http: reqwest::blocking::Client,
+    provider: ResolvedProvider,
+}
+
+impl OpenAiClient {
+    pub fn new(config: &ProviderConfig) -> Result<Self, ModelError> {
+        let provider = config.resolve()?;
+        let http = reqwest::blocking::Client::builder()
+            .connect_timeout(Duration::from_secs(15))
+            .build()
+            .map_err(|e| ModelError::Transport(format!("HTTP 客户端初始化失败：{e}")))?;
+        Ok(Self { http, provider })
+    }
+
+    /// 注入现成 reqwest 客户端（自定义代理/连接池，或测试）。
+    pub fn with_http(http: reqwest::blocking::Client, provider: ResolvedProvider) -> Self {
+        Self { http, provider }
+    }
+
+    pub fn base_url(&self) -> &str {
+        &self.provider.base_url
+    }
+
+    fn send(
+        &self,
+        spec: &HttpRequestSpec,
+        timeout: Duration,
+        context: &str,
+    ) -> Result<reqwest::blocking::Response, ModelError> {
+        let method = if spec.method == "GET" {
+            reqwest::Method::GET
+        } else {
+            reqwest::Method::POST
+        };
+        let mut req = self.http.request(method, &spec.url).timeout(timeout);
+        for (k, v) in &spec.headers {
+            req = req.header(k, v);
+        }
+        if let Some(body) = &spec.body {
+            req = req.body(body.clone());
+        }
+        req.send().map_err(|e| transport_error(context, &e))
+    }
+
+    /// 发请求并读完整正文；非 2xx 按上下文映射错误
+    /// （`err_context`/`err_excerpt` 对齐 sidecar 各处前缀与截断长度）。
+    fn send_text(
+        &self,
+        spec: &HttpRequestSpec,
+        timeout: Duration,
+        conn_context: &str,
+        err_context: &str,
+        err_excerpt: usize,
+    ) -> Result<String, ModelError> {
+        let mut resp = self.send(spec, timeout, conn_context)?;
+        let status = resp.status().as_u16();
+        let mut bytes = Vec::new();
+        resp.read_to_end(&mut bytes)
+            .map_err(|e| ModelError::Transport(format!("{conn_context}：读取响应失败（{e}）")))?;
+        let text = String::from_utf8_lossy(&bytes).into_owned();
+        if !(200..300).contains(&status) {
+            return Err(http_error(err_context, status, &text, err_excerpt));
+        }
+        Ok(text)
+    }
+
+    /// 非流式对话（sidecar chatComplete）。
+    pub fn chat_complete(
+        &self,
+        model: &str,
+        messages: &[ChatMessage],
+        opts: &ChatOptions,
+    ) -> Result<ChatCompletion, ModelError> {
+        let spec = self.provider.chat_request(model, messages, false, opts);
+        let text = self.send_text(&spec, CHAT_TIMEOUT, "模型接口连接失败", "模型接口", 300)?;
+        parse_chat_completion(&text)
+    }
+
+    /// 流式对话：返回增量迭代器，逐块产出 [`ChatChunk`]；
+    /// `[DONE]` 后结束。连接/上游非 2xx 在此处就报错，
+    /// 中途断流以迭代器里的 Err 产出一次后结束。
+    pub fn chat_stream(
+        &self,
+        model: &str,
+        messages: &[ChatMessage],
+        opts: &ChatOptions,
+    ) -> Result<ChatStream, ModelError> {
+        let spec = self.provider.chat_request(model, messages, true, opts);
+        let mut resp = self.send(&spec, STREAM_TIMEOUT, "模型接口连接失败")?;
+        let status = resp.status().as_u16();
+        if !(200..300).contains(&status) {
+            let mut bytes = Vec::new();
+            let _ = resp.read_to_end(&mut bytes);
+            let text = String::from_utf8_lossy(&bytes);
+            return Err(http_error("模型接口", status, &text, 300));
+        }
+        Ok(ChatStream {
+            resp,
+            parser: SseParser::new(),
+            pending: VecDeque::new(),
+            done: false,
+        })
+    }
+
+    /// 拉模型列表（sidecar /api/models/fetch）。
+    pub fn list_models(&self) -> Result<Vec<String>, ModelError> {
+        let spec = self.provider.models_request();
+        let text = self.send_text(
+            &spec,
+            MODELS_TIMEOUT,
+            "拉取模型列表连接失败",
+            "拉取失败",
+            200,
+        )?;
+        parse_model_list(&text)
+    }
+
+    /// embedding（sidecar embedRemote）：返回 L2 归一化向量，顺序与输入一致。
+    /// 空输入直接返回空，不打接口。
+    pub fn embed(&self, model: &str, texts: &[&str]) -> Result<Vec<Vec<f32>>, ModelError> {
+        if texts.is_empty() {
+            return Ok(Vec::new());
+        }
+        let spec = self.provider.embedding_request(model, texts);
+        let text = self.send_text(
+            &spec,
+            EMBEDDING_TIMEOUT,
+            "embedding 接口连接失败",
+            "embedding 接口",
+            200,
+        )?;
+        parse_embedding_response(&text, texts.len())
+    }
+}
+
+/// 流式对话增量迭代器。drop 即断开连接（上游停止生成）。
+pub struct ChatStream {
+    resp: reqwest::blocking::Response,
+    parser: SseParser,
+    pending: VecDeque<Result<ChatChunk, ModelError>>,
+    done: bool,
+}
+
+impl ChatStream {
+    /// 把已解析的 SSE 事件转成待产出的 chunk（跳过 [DONE]/空帧，
+    /// 解析错误作为 Err 入队并标记结束）。
+    fn enqueue(&mut self, events: Vec<crate::sse::SseEvent>) {
+        for ev in events {
+            match parse_chat_chunk(&ev.data) {
+                Ok(Some(chunk)) => {
+                    if !chunk.is_empty() {
+                        self.pending.push_back(Ok(chunk));
+                    }
+                }
+                Ok(None) => {
+                    if ev.data.trim() == "[DONE]" {
+                        self.done = true;
+                    }
+                }
+                Err(e) => {
+                    self.pending.push_back(Err(e));
+                    self.done = true;
+                }
+            }
+        }
+    }
+}
+
+impl Iterator for ChatStream {
+    type Item = Result<ChatChunk, ModelError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            if let Some(item) = self.pending.pop_front() {
+                return Some(item);
+            }
+            if self.done {
+                return None;
+            }
+            let mut buf = [0u8; 8192];
+            match self.resp.read(&mut buf) {
+                Ok(0) => {
+                    // EOF：冲刷最后一帧后结束
+                    let events = self.parser.finish();
+                    self.enqueue(events);
+                    self.done = true;
+                }
+                Ok(n) => {
+                    let events = self.parser.feed(&buf[..n]);
+                    self.enqueue(events);
+                }
+                Err(e) => {
+                    self.done = true;
+                    return Some(Err(ModelError::Transport(format!(
+                        "模型接口连接失败：流式读取中断（{e}）"
+                    ))));
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    use std::thread;
+
+    /// 一次性回环 mock 服务器：收一个请求（记录请求行/头/体），
+    /// 按给定状态与正文回复。返回 (base_url, 接收请求文本的句柄)。
+    fn mock_server(
+        status: u16,
+        content_type: &str,
+        body: String,
+    ) -> (String, thread::JoinHandle<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let content_type = content_type.to_string();
+        let handle = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut request = String::new();
+            let mut content_length = 0usize;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" || line.is_empty() {
+                    break;
+                }
+                if let Some(v) = line.to_lowercase().strip_prefix("content-length:") {
+                    content_length = v.trim().parse().unwrap_or(0);
+                }
+                request.push_str(&line);
+            }
+            if content_length > 0 {
+                let mut buf = vec![0u8; content_length];
+                reader.read_exact(&mut buf).unwrap();
+                request.push_str(&String::from_utf8_lossy(&buf));
+            }
+            let reason = if status == 200 { "OK" } else { "Error" };
+            let resp = format!(
+                "HTTP/1.1 {status} {reason}\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+            request
+        });
+        (format!("http://{addr}/v1"), handle)
+    }
+
+    fn client_for(base: &str) -> OpenAiClient {
+        // 本地地址无密钥也可调用（ollama 口径）
+        OpenAiClient::new(&ProviderConfig::new("custom", base, None)).unwrap()
+    }
+
+    #[test]
+    fn config_resolution_and_key_rules() {
+        // 目录地址回落 + 无密钥报错（非本地）
+        let cfg = ProviderConfig::new("deepseek", "", None);
+        let e = cfg.resolve().unwrap_err();
+        assert!(e.is_config());
+        assert!(e.to_string().contains("没有可用密钥"));
+        // 有密钥通过，地址为目录默认
+        let cfg = ProviderConfig::new("deepseek", "", Some("sk-test".into()));
+        assert_eq!(
+            cfg.resolve().unwrap().base_url,
+            "https://api.deepseek.com/v1"
+        );
+        // 未知提供商无地址
+        let cfg = ProviderConfig::new("nope", "", Some("k".into()));
+        assert!(cfg
+            .resolve()
+            .unwrap_err()
+            .to_string()
+            .contains("没有 API 地址"));
+        // 本地地址无密钥放行
+        let cfg = ProviderConfig::new("ollama", "", None);
+        assert!(cfg.resolve().is_ok());
+        // Debug 不漏密钥
+        let cfg = ProviderConfig::new("deepseek", "", Some("sk-secret-value".into()));
+        assert!(!format!("{cfg:?}").contains("sk-secret-value"));
+    }
+
+    #[test]
+    fn request_spec_shape_and_redaction() {
+        let provider = ResolvedProvider {
+            base_url: "https://api.deepseek.com/v1".into(),
+            api_key: Some("sk-secret-value".into()),
+        };
+        let spec = provider.chat_request(
+            "deepseek-chat",
+            &[ChatMessage::user("hi")],
+            true,
+            &ChatOptions::default(),
+        );
+        assert_eq!(spec.method, "POST");
+        assert_eq!(spec.url, "https://api.deepseek.com/v1/chat/completions");
+        assert!(spec
+            .headers
+            .iter()
+            .any(|(k, v)| k == "authorization" && v == "Bearer sk-secret-value"));
+        assert!(
+            !format!("{spec:?}").contains("sk-secret-value"),
+            "Debug 必须脱敏"
+        );
+        assert_eq!(
+            provider.models_request().url,
+            "https://api.deepseek.com/v1/models"
+        );
+        assert_eq!(
+            provider.embedding_request("m", &["x"]).url,
+            "https://api.deepseek.com/v1/embeddings"
+        );
+    }
+
+    #[test]
+    fn chat_complete_against_mock_server() {
+        let (base, handle) = mock_server(
+            200,
+            "application/json",
+            r#"{"choices":[{"message":{"content":"你好，忆链"},"finish_reason":"stop"}],"usage":{"total_tokens":9}}"#.into(),
+        );
+        let out = client_for(&base)
+            .chat_complete("m1", &[ChatMessage::user("hi")], &ChatOptions::default())
+            .unwrap();
+        assert_eq!(out.text, "你好，忆链");
+        let request = handle.join().unwrap();
+        assert!(
+            request.starts_with("POST /v1/chat/completions"),
+            "{request}"
+        );
+        assert!(request.contains("\"stream\":false"), "{request}");
+    }
+
+    #[test]
+    fn chat_stream_against_mock_server() {
+        let sse = concat!(
+            ": heartbeat\n\n",
+            "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"忆\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"链\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let (base, handle) = mock_server(200, "text/event-stream", sse.into());
+        let stream = client_for(&base)
+            .chat_stream("m1", &[ChatMessage::user("hi")], &ChatOptions::default())
+            .unwrap();
+        let chunks: Vec<ChatChunk> = stream.map(|r| r.unwrap()).collect();
+        let text: String = chunks.iter().map(|c| c.content.as_str()).collect();
+        assert_eq!(text, "忆链");
+        assert_eq!(
+            chunks.last().unwrap().finish_reason.as_deref(),
+            Some("stop")
+        );
+        let request = handle.join().unwrap();
+        assert!(request.contains("\"stream\":true"), "{request}");
+    }
+
+    #[test]
+    fn upstream_error_mapped_with_provider_message() {
+        let (base, _h) = mock_server(
+            401,
+            "application/json",
+            r#"{"error":{"message":"Incorrect API key"}}"#.into(),
+        );
+        let e = client_for(&base)
+            .chat_complete("m1", &[ChatMessage::user("hi")], &ChatOptions::default())
+            .unwrap_err();
+        assert_eq!(e.to_string(), "模型接口 401：Incorrect API key");
+        assert_eq!(e.status_code(), 502);
+    }
+
+    #[test]
+    fn list_models_and_embed_against_mock_server() {
+        let (base, _h) = mock_server(
+            200,
+            "application/json",
+            r#"{"data":[{"id":"a-model"},{"id":"b-model"}]}"#.into(),
+        );
+        assert_eq!(
+            client_for(&base).list_models().unwrap(),
+            vec!["a-model", "b-model"]
+        );
+
+        let (base, handle) = mock_server(
+            200,
+            "application/json",
+            r#"{"data":[{"index":0,"embedding":[1,0]},{"index":1,"embedding":[0,5]}]}"#.into(),
+        );
+        let vecs = client_for(&base).embed("emb", &["甲", "乙"]).unwrap();
+        assert_eq!(vecs, vec![vec![1.0, 0.0], vec![0.0, 1.0]]);
+        assert!(handle.join().unwrap().starts_with("POST /v1/embeddings"));
+        // 空输入不打接口（此处无服务器也不会失败）
+        assert!(client_for("http://127.0.0.1:1/v1")
+            .embed("emb", &[])
+            .unwrap()
+            .is_empty());
+    }
+}

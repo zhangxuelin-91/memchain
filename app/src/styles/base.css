@@ -1,0 +1,20 @@
+/* base.css — 基础：重置、字体、滚动条、文字选中规则、动画
+ * 来源：frontend/index.html 的 21 个 <style> 块 + 3 处 JS 注入样式（L4775/L5091/L5637），
+ * 按选择器归类提取；同选择器多处定义已合并（后定义属性覆盖先定义，!important 优先保留），
+ * 规则顺序保持单文件中的相对次序。模块间导入顺序见 main.tsx。 */
+
+*{margin:0;padding:0;box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+html,body{height:100%}
+button{font:inherit;color:inherit;background:none;border:none;cursor:pointer}
+::-webkit-scrollbar{width:8px;height:8px}
+::-webkit-scrollbar-thumb{background:var(--line2);border-radius:4px}
+::-webkit-scrollbar-track{background:transparent}
+@keyframes rise{from{opacity:0;transform:translateY(10px)}to{opacity:1;transform:none}}
+@keyframes blink{0%,100%{opacity:.25;transform:translateY(0)}50%{opacity:1;transform:translateY(-3px)}}
+/* v44: 文字选中规则——界面不可选，对话/记忆/代码/输入可选中 */
+body{font-family:-apple-system,"PingFang SC","Microsoft YaHei","Noto Sans SC",sans-serif;background:var(--bg);color:var(--ink);overflow:hidden;transition:background .35s,color .35s;-webkit-user-select:none;user-select:none}
+/* v45: 文字选中收紧——只有对话正文与输入框可选中，其余界面一律不可选 */
+/* 特异性压过旧 v44 的 .node .card p / #memBody 等可选规则 */
+:root:root body,:root:root body *{-webkit-user-select:none!important;user-select:none!important}
+img{-webkit-user-drag:none;user-select:none}
+@keyframes mcPulse{50%{opacity:.55}}

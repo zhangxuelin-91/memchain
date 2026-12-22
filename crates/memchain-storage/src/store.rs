@@ -1,0 +1,1928 @@
+//! SQLite 存储实现（迁移第二阶段）：rusqlite（bundled）读写与 sidecar
+//! `node:sqlite` 现库完全兼容的数据文件（同一份 [`SCHEMA_SQL`] /
+//! [`PRAGMA_SQL`]，表名、列名、默认值、索引逐字一致，旧库直接打开）。
+//!
+//! 语义对齐 sidecar/server.mjs 的实际用法，而不是另起一套：
+//! - 打开：先 `PRAGMA integrity_check`，再 WAL + busy_timeout，再建表；
+//!   坏库（完整性失败 / 不是数据库 / 页损坏）改名保留为
+//!   `<db>.corrupt-<毫秒时间戳>`（含 `-wal`/`-shm` 后缀件）后重建新库，
+//!   并通过 [`Store::recovered`] 把恢复信息报给上层（对应 sidecar 的
+//!   `dbRecovered`）。权限类错误（目录不可写、路径是目录等）不改名、
+//!   直接报错，避免把好库挪走。
+//! - 各表 upsert 的冲突更新字段与 sidecar 对应路由逐条一致（见各方法
+//!   文档），例如会话 POST 只更新 title/parent/updated，前端状态同步
+//!   则更新 pinned/archived/goal 等；插件重装只更新 version/manifest，
+//!   保留 enabled/installed_at。
+//! - 时间戳一律由调用方传入（毫秒，对应 JS `Date.now()`），存储层不
+//!   自作主张取时钟，保证可测、与上层同一时刻口径；[`now_ms`] 是给
+//!   调用方的便利函数。
+//! - `tags`/`sem_keys`/`models`/`manifest` 在库里是 JSON 文本，本层
+//!   原样存取不解析（与 sidecar 一致），解析归上层。
+//! - 读旧库时可空列用 COALESCE 兜底默认值（title ''、tags '[]'、
+//!   layer 'L1' 等），历史 NULL 行不会让读取失败。
+//!
+//! 并发：内部 `Mutex<Connection>`，`Store` 可跨线程共享（Sync），
+//! 写操作串行化；多步写（删会话级联、状态同步、删节点断链修复等）
+//! 在单个事务内完成。
+
+use std::ffi::OsString;
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use rusqlite::{params, Connection, OptionalExtension, Params, Row};
+
+use crate::{Layer, PRAGMA_SQL, SCHEMA_SQL, TABLES};
+
+/// 存储层错误。
+#[derive(Debug)]
+pub enum Error {
+    /// rusqlite / SQLite 错误（约束冲突、只读、无法打开等）。
+    Sqlite(rusqlite::Error),
+    /// 文件系统错误（建目录、坏库改名等）。
+    Io(std::io::Error),
+    /// 完整性检查未通过（`PRAGMA integrity_check` 返回非 ok）。
+    /// `Store::open` 遇到它会走改名重建，不会把这个错误抛给调用方；
+    /// 只有重建后的新库仍不完整时才会以此形式返回。
+    Corrupt { detail: String },
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::Sqlite(e) => write!(f, "SQLite 错误：{e}"),
+            Error::Io(e) => write!(f, "文件错误：{e}"),
+            Error::Corrupt { detail } => write!(f, "数据库完整性检查失败：{detail}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Error::Sqlite(e) => Some(e),
+            Error::Io(e) => Some(e),
+            Error::Corrupt { .. } => None,
+        }
+    }
+}
+
+impl From<rusqlite::Error> for Error {
+    fn from(e: rusqlite::Error) -> Self {
+        Error::Sqlite(e)
+    }
+}
+
+impl From<std::io::Error> for Error {
+    fn from(e: std::io::Error) -> Self {
+        Error::Io(e)
+    }
+}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+/// 当前毫秒时间戳（对应 JS `Date.now()`），给调用方填 created/updated。
+pub fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// 坏库改名重建的恢复信息（对应 sidecar `dbRecovered`，上层据此提示用户）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecoveryInfo {
+    /// 恢复发生的毫秒时间戳。
+    pub at_ms: i64,
+    /// 坏库改名后的路径（`<原路径>.corrupt-<时间戳>`）。
+    pub corrupt_path: PathBuf,
+    /// 给用户看的提示（与 sidecar 原文一致）。
+    pub hint: String,
+}
+
+// ---------- 行类型（字段与表列一一对应） ----------
+
+/// sessions 行。`parent` 是父会话 id（会话树），无父为 None。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Session {
+    pub id: String,
+    pub title: String,
+    pub parent: Option<String>,
+    pub pinned: bool,
+    pub archived: bool,
+    pub goal: String,
+    pub work_path: String,
+    pub created: i64,
+    pub updated: i64,
+}
+
+/// 会话 PATCH 字段（对应 sidecar `PATCH /api/sessions/:id` 的可改字段；
+/// None 表示不改，全部 None 时不触碰 updated，与 sidecar 一致）。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SessionPatch {
+    pub title: Option<String>,
+    pub pinned: Option<bool>,
+    pub archived: Option<bool>,
+    pub goal: Option<String>,
+    pub work_path: Option<String>,
+}
+
+/// messages 行。`id` 自增，插入时传 0 即可（由库分配）。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Message {
+    pub id: i64,
+    pub session_id: String,
+    pub role: String,
+    pub text: String,
+    pub meta: String,
+    pub created: i64,
+}
+
+/// nodes 行（记忆节点）。`tags`/`sem_keys` 为 JSON 数组文本，`layer`
+/// 为 "L1"/"L2"/"L3"，`parent` 为链式父节点 id。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Node {
+    pub id: String,
+    pub session_id: String,
+    pub title: String,
+    pub body: String,
+    pub kind: String,
+    pub tags: String,
+    pub sem_keys: String,
+    pub score: i64,
+    pub layer: String,
+    pub parent: Option<String>,
+    pub created: i64,
+}
+
+impl Default for Node {
+    fn default() -> Self {
+        Node {
+            id: String::new(),
+            session_id: String::new(),
+            title: String::new(),
+            body: String::new(),
+            kind: String::new(),
+            tags: "[]".to_string(),
+            sem_keys: "[]".to_string(),
+            score: 0,
+            layer: Layer::L1.as_str().to_string(),
+            parent: None,
+            created: 0,
+        }
+    }
+}
+
+/// providers 行。密钥纪律不变：库里只有 `key_tail` 尾号，真实密钥
+/// 在凭据文件/环境变量，存储层不接触。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Provider {
+    pub id: String,
+    pub name: String,
+    pub base_url: String,
+    /// JSON 数组文本（模型 id 列表）。
+    pub models: String,
+    pub key_tail: String,
+    pub custom: bool,
+    pub updated: i64,
+}
+
+impl Default for Provider {
+    fn default() -> Self {
+        Provider {
+            id: String::new(),
+            name: String::new(),
+            base_url: String::new(),
+            models: "[]".to_string(),
+            key_tail: String::new(),
+            custom: false,
+            updated: 0,
+        }
+    }
+}
+
+/// plugins 行。`manifest` 为 JSON 文本。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Plugin {
+    pub name: String,
+    pub version: String,
+    pub manifest: String,
+    pub enabled: bool,
+    pub installed_at: i64,
+}
+
+impl Default for Plugin {
+    fn default() -> Self {
+        Plugin {
+            name: String::new(),
+            version: String::new(),
+            manifest: "{}".to_string(),
+            enabled: true,
+            installed_at: 0,
+        }
+    }
+}
+
+/// mistakes 行（记错本）：错误说法与纠正说法成对记录。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Mistake {
+    pub id: String,
+    pub node_id: Option<String>,
+    pub session_id: Option<String>,
+    pub wrong: String,
+    pub correct: String,
+    pub source: String,
+    pub created: i64,
+}
+
+/// accounts 行。邮箱小写归一、密码哈希（scrypt）归账号层，本层原样存取。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Account {
+    pub email: String,
+    pub pass_hash: String,
+    pub salt: String,
+    pub created: i64,
+}
+
+/// SLC 分层统计一行（对应 sidecar `/api/memory/slc` 的 layers）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LayerStat {
+    pub layer: String,
+    pub count: i64,
+    /// 该层节点正文总长度（SQLite LENGTH，文本按字符计，与 sidecar 一致）。
+    pub bytes: i64,
+}
+
+/// 前端状态同步的一个会话包（对应 sidecar `PUT /api/state` 拆表同步）。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SessionState {
+    pub session: Session,
+    pub messages: Vec<Message>,
+    pub nodes: Vec<Node>,
+}
+
+/// 删会话级联删除计数。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SessionDeleteCounts {
+    pub messages: usize,
+    pub nodes: usize,
+    pub session: bool,
+}
+
+// ---------- 列清单（COALESCE 兜底历史 NULL 行） ----------
+
+const SESSION_COLS: &str = "id, COALESCE(title,''), parent, COALESCE(pinned,0), \
+COALESCE(archived,0), COALESCE(goal,''), COALESCE(work_path,''), \
+COALESCE(created,0), COALESCE(updated,0)";
+const MESSAGE_COLS: &str =
+    "id, COALESCE(session_id,''), COALESCE(role,''), COALESCE(text,''), COALESCE(meta,''), COALESCE(created,0)";
+const NODE_COLS: &str = "id, COALESCE(session_id,''), COALESCE(title,''), COALESCE(body,''), \
+COALESCE(kind,''), COALESCE(tags,'[]'), COALESCE(sem_keys,'[]'), COALESCE(score,0), \
+COALESCE(layer,'L1'), parent, COALESCE(created,0)";
+const PROVIDER_COLS: &str = "id, COALESCE(name,''), COALESCE(base_url,''), COALESCE(models,'[]'), \
+COALESCE(key_tail,''), COALESCE(custom,0), COALESCE(updated,0)";
+const PLUGIN_COLS: &str =
+    "name, COALESCE(version,''), COALESCE(manifest,'{}'), COALESCE(enabled,1), COALESCE(installed_at,0)";
+const MISTAKE_COLS: &str = "id, node_id, session_id, COALESCE(wrong,''), COALESCE(correct,''), \
+COALESCE(source,''), COALESCE(created,0)";
+const ACCOUNT_COLS: &str = "email, COALESCE(pass_hash,''), COALESCE(salt,''), COALESCE(created,0)";
+
+fn session_from_row(row: &Row<'_>) -> rusqlite::Result<Session> {
+    Ok(Session {
+        id: row.get(0)?,
+        title: row.get(1)?,
+        parent: row.get(2)?,
+        pinned: row.get::<_, i64>(3)? != 0,
+        archived: row.get::<_, i64>(4)? != 0,
+        goal: row.get(5)?,
+        work_path: row.get(6)?,
+        created: row.get(7)?,
+        updated: row.get(8)?,
+    })
+}
+
+fn message_from_row(row: &Row<'_>) -> rusqlite::Result<Message> {
+    Ok(Message {
+        id: row.get(0)?,
+        session_id: row.get(1)?,
+        role: row.get(2)?,
+        text: row.get(3)?,
+        meta: row.get(4)?,
+        created: row.get(5)?,
+    })
+}
+
+fn node_from_row(row: &Row<'_>) -> rusqlite::Result<Node> {
+    Ok(Node {
+        id: row.get(0)?,
+        session_id: row.get(1)?,
+        title: row.get(2)?,
+        body: row.get(3)?,
+        kind: row.get(4)?,
+        tags: row.get(5)?,
+        sem_keys: row.get(6)?,
+        score: row.get(7)?,
+        layer: row.get(8)?,
+        parent: row.get(9)?,
+        created: row.get(10)?,
+    })
+}
+
+fn provider_from_row(row: &Row<'_>) -> rusqlite::Result<Provider> {
+    Ok(Provider {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        base_url: row.get(2)?,
+        models: row.get(3)?,
+        key_tail: row.get(4)?,
+        custom: row.get::<_, i64>(5)? != 0,
+        updated: row.get(6)?,
+    })
+}
+
+fn plugin_from_row(row: &Row<'_>) -> rusqlite::Result<Plugin> {
+    Ok(Plugin {
+        name: row.get(0)?,
+        version: row.get(1)?,
+        manifest: row.get(2)?,
+        enabled: row.get::<_, i64>(3)? != 0,
+        installed_at: row.get(4)?,
+    })
+}
+
+fn mistake_from_row(row: &Row<'_>) -> rusqlite::Result<Mistake> {
+    Ok(Mistake {
+        id: row.get(0)?,
+        node_id: row.get(1)?,
+        session_id: row.get(2)?,
+        wrong: row.get(3)?,
+        correct: row.get(4)?,
+        source: row.get(5)?,
+        created: row.get(6)?,
+    })
+}
+
+fn account_from_row(row: &Row<'_>) -> rusqlite::Result<Account> {
+    Ok(Account {
+        email: row.get(0)?,
+        pass_hash: row.get(1)?,
+        salt: row.get(2)?,
+        created: row.get(3)?,
+    })
+}
+
+fn query_all<T, P: Params>(
+    conn: &Connection,
+    sql: &str,
+    params: P,
+    map: fn(&Row<'_>) -> rusqlite::Result<T>,
+) -> Result<Vec<T>> {
+    let mut stmt = conn.prepare(sql)?;
+    let rows = stmt.query_map(params, map)?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
+fn query_one<T, P: Params>(
+    conn: &Connection,
+    sql: &str,
+    params: P,
+    map: fn(&Row<'_>) -> rusqlite::Result<T>,
+) -> Result<Option<T>> {
+    let mut stmt = conn.prepare(sql)?;
+    Ok(stmt.query_row(params, map).optional()?)
+}
+
+fn bool_int(b: bool) -> i64 {
+    if b {
+        1
+    } else {
+        0
+    }
+}
+
+// ---------- Store ----------
+
+/// SQLite 存储句柄。文件库用 [`Store::open`]，内存库（测试/临时）用
+/// [`Store::open_in_memory`]。
+pub struct Store {
+    conn: Mutex<Connection>,
+    path: Option<PathBuf>,
+    recovered: Option<RecoveryInfo>,
+}
+
+impl Store {
+    /// 打开（不存在则创建）文件数据库，兼容 sidecar 现库文件。
+    ///
+    /// 流程与 sidecar `openDb()` 一致：完整性检查 → WAL/busy_timeout →
+    /// 建表（IF NOT EXISTS，旧库缺的表自动补齐、已有数据不动）。
+    /// 坏库改名保留为 `<path>.corrupt-<毫秒>`（含 `-wal`/`-shm`）后
+    /// 重建，恢复信息见 [`Store::recovered`]；非损坏类错误（权限、
+    /// 路径是目录等）直接返回错误，不动原文件。父目录不存在时自动创建
+    /// （对应 sidecar 启动时 mkdir dataDir）。
+    pub fn open(path: impl AsRef<Path>) -> Result<Store> {
+        let path = path.as_ref().to_path_buf();
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        match Self::try_open(&path) {
+            Ok(conn) => Ok(Store {
+                conn: Mutex::new(conn),
+                path: Some(path),
+                recovered: None,
+            }),
+            Err(e) if is_corruption(&e) => {
+                let (conn, info) = Self::recover(&path)?;
+                Ok(Store {
+                    conn: Mutex::new(conn),
+                    path: Some(path),
+                    recovered: Some(info),
+                })
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// 打开内存数据库（同样的 PRAGMA 与建表；journal_mode 在内存库上
+    /// 实际为 memory，WAL 仅对文件库生效）。
+    pub fn open_in_memory() -> Result<Store> {
+        let conn = Connection::open_in_memory()?;
+        conn.execute_batch(PRAGMA_SQL)?;
+        conn.execute_batch(SCHEMA_SQL)?;
+        Ok(Store {
+            conn: Mutex::new(conn),
+            path: None,
+            recovered: None,
+        })
+    }
+
+    fn try_open(path: &Path) -> Result<Connection> {
+        let conn = Connection::open(path)?;
+        check_integrity(&conn)?;
+        conn.execute_batch(PRAGMA_SQL)?;
+        conn.execute_batch(SCHEMA_SQL)?;
+        Ok(conn)
+    }
+
+    /// 坏库改名保留并重建新库（sidecar openDb 的 catch 分支）。
+    fn recover(path: &Path) -> Result<(Connection, RecoveryInfo)> {
+        let ts = now_ms();
+        // 同一毫秒内已有同名坏库时加序号，避免覆盖已保留的坏库。
+        let mut corrupt_path = append_suffix(path, &format!(".corrupt-{ts}"));
+        let mut n = 1;
+        while corrupt_path.exists() {
+            corrupt_path = append_suffix(path, &format!(".corrupt-{ts}-{n}"));
+            n += 1;
+        }
+        for suf in ["", "-wal", "-shm"] {
+            let src = append_suffix(path, suf);
+            let dst = append_suffix(&corrupt_path, suf);
+            match std::fs::rename(&src, &dst) {
+                Ok(()) => {}
+                // -wal/-shm 不存在是常态；主文件不存在则说明无库可保留，
+                // 把错误抛出去而不是凭空建库掩盖问题。
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound && !suf.is_empty() => {}
+                Err(e) => return Err(Error::Io(e)),
+            }
+        }
+        let conn = Self::try_open(path)?;
+        Ok((
+            conn,
+            RecoveryInfo {
+                at_ms: ts,
+                corrupt_path,
+                hint: "数据库损坏已重建，坏库已改名保留在数据目录（memchain.db.corrupt-*），旧对话可能不在了"
+                    .to_string(),
+            },
+        ))
+    }
+
+    /// 本次打开是否发生了坏库改名重建（对应 sidecar `dbRecovered`）。
+    pub fn recovered(&self) -> Option<&RecoveryInfo> {
+        self.recovered.as_ref()
+    }
+
+    /// 数据库文件路径（内存库为 None）。
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Connection> {
+        // 某次调用 panic 不应让存储永久不可用：SQLite 连接本身仍可继续用，
+        // 取回被毒化的 guard 而不是连环报错。
+        self.conn.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// 逃生口：在锁内直接用 rusqlite 连接（上层临时查询/迁移脚本）。
+    /// 常规读写请用本层方法，保证语义与 sidecar 一致。
+    pub fn with_connection<R>(&self, f: impl FnOnce(&Connection) -> Result<R>) -> Result<R> {
+        f(&self.lock())
+    }
+
+    /// 逃生口（可变）：需要自开事务时用。注意不要在闭包里再调用
+    /// `Store` 的方法，会死锁在同一把 Mutex 上。
+    pub fn with_connection_mut<R>(
+        &self,
+        f: impl FnOnce(&mut Connection) -> Result<R>,
+    ) -> Result<R> {
+        f(&mut self.lock())
+    }
+
+    /// 完整性检查：全部行均为 "ok" 才算通过。
+    pub fn integrity_ok(&self) -> Result<bool> {
+        match check_integrity(&self.lock()) {
+            Ok(()) => Ok(true),
+            Err(Error::Corrupt { .. }) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// 缺失的业务表（正常打开后应为空；旧库补表后的自检用）。
+    pub fn missing_tables(&self) -> Result<Vec<&'static str>> {
+        let conn = self.lock();
+        let present: Vec<String> = query_all(
+            &conn,
+            "SELECT name FROM sqlite_master WHERE type='table'",
+            params![],
+            |row| row.get(0),
+        )?;
+        Ok(TABLES
+            .iter()
+            .filter(|t| !present.iter().any(|p| p == *t))
+            .copied()
+            .collect())
+    }
+
+    /// 各业务表行数（健康检查/状态上报用）。
+    pub fn table_counts(&self) -> Result<Vec<(&'static str, i64)>> {
+        let conn = self.lock();
+        let mut out = Vec::with_capacity(TABLES.len());
+        for t in TABLES {
+            // 表名来自常量白名单，非外部输入拼接。
+            let count: i64 =
+                conn.query_row(&format!("SELECT COUNT(*) FROM {t}"), params![], |row| {
+                    row.get(0)
+                })?;
+            out.push((*t, count));
+        }
+        Ok(out)
+    }
+}
+
+/// `PRAGMA integrity_check`：任一行非 "ok" 即判定损坏（sidecar 只看
+/// 第一行；多行报错时第一行同样非 ok，结论一致，这里更严格）。
+fn check_integrity(conn: &Connection) -> Result<()> {
+    let mut stmt = conn.prepare("PRAGMA integrity_check")?;
+    let rows = stmt.query_map(params![], |row| row.get::<_, String>(0))?;
+    let mut problems = Vec::new();
+    for row in rows {
+        let value = row?;
+        if value != "ok" {
+            problems.push(value);
+        }
+    }
+    if problems.is_empty() {
+        Ok(())
+    } else {
+        Err(Error::Corrupt {
+            detail: problems.join("; "),
+        })
+    }
+}
+
+/// 是否属于「坏库」类错误（触发改名重建）。权限/路径类错误不算，
+/// 不挪动用户文件。
+fn is_corruption(e: &Error) -> bool {
+    match e {
+        Error::Corrupt { .. } => true,
+        Error::Sqlite(rusqlite::Error::SqliteFailure(ffi, _)) => matches!(
+            ffi.code,
+            rusqlite::ffi::ErrorCode::DatabaseCorrupt | rusqlite::ffi::ErrorCode::NotADatabase
+        ),
+        _ => false,
+    }
+}
+
+fn append_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut s: OsString = path.as_os_str().to_os_string();
+    s.push(suffix);
+    PathBuf::from(s)
+}
+
+// ---------- sessions ----------
+
+impl Store {
+    /// 新建/更新会话（sidecar `POST /api/sessions` 语义）：冲突时只更新
+    /// title、parent（新 parent 为 None 时保留旧值）、updated；
+    /// pinned/archived/goal/work_path/created 不被覆盖。
+    pub fn upsert_session(&self, s: &Session) -> Result<()> {
+        self.lock().execute(
+            "INSERT INTO sessions(id,title,parent,pinned,archived,goal,work_path,created,updated)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)
+             ON CONFLICT(id) DO UPDATE SET title=excluded.title,
+             parent=COALESCE(excluded.parent,parent),updated=excluded.updated",
+            params![
+                s.id,
+                s.title,
+                s.parent,
+                bool_int(s.pinned),
+                bool_int(s.archived),
+                s.goal,
+                s.work_path,
+                s.created,
+                s.updated
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_session(&self, id: &str) -> Result<Option<Session>> {
+        query_one(
+            &self.lock(),
+            &format!("SELECT {SESSION_COLS} FROM sessions WHERE id=?1"),
+            params![id],
+            session_from_row,
+        )
+    }
+
+    pub fn session_exists(&self, id: &str) -> Result<bool> {
+        let conn = self.lock();
+        Ok(query_one(
+            &conn,
+            "SELECT 1 FROM sessions WHERE id=?1",
+            params![id],
+            |row| row.get::<_, i64>(0),
+        )?
+        .is_some())
+    }
+
+    /// 会话标题（sidecar sessionTitle 的取数部分；不存在返回 None，
+    /// 回退到 id 的展示逻辑归上层）。
+    pub fn session_title(&self, id: &str) -> Result<Option<String>> {
+        let conn = self.lock();
+        query_one(
+            &conn,
+            "SELECT COALESCE(title,'') FROM sessions WHERE id=?1",
+            params![id],
+            |row| row.get(0),
+        )
+    }
+
+    /// 全部会话，置顶优先、最近更新优先（sidecar `GET /api/sessions`）。
+    pub fn list_sessions(&self) -> Result<Vec<Session>> {
+        query_all(
+            &self.lock(),
+            &format!("SELECT {SESSION_COLS} FROM sessions ORDER BY pinned DESC, updated DESC"),
+            params![],
+            session_from_row,
+        )
+    }
+
+    /// PATCH 会话字段并刷新 updated（sidecar `PATCH /api/sessions/:id`）。
+    /// patch 全 None 时不写库（updated 不动），仅报告会话是否存在。
+    pub fn patch_session(&self, id: &str, patch: &SessionPatch, updated_ms: i64) -> Result<bool> {
+        if patch.title.is_none()
+            && patch.pinned.is_none()
+            && patch.archived.is_none()
+            && patch.goal.is_none()
+            && patch.work_path.is_none()
+        {
+            return self.session_exists(id);
+        }
+        let n = self.lock().execute(
+            "UPDATE sessions SET title=COALESCE(?1,title), pinned=COALESCE(?2,pinned),
+             archived=COALESCE(?3,archived), goal=COALESCE(?4,goal),
+             work_path=COALESCE(?5,work_path), updated=?6 WHERE id=?7",
+            params![
+                patch.title,
+                patch.pinned.map(bool_int),
+                patch.archived.map(bool_int),
+                patch.goal,
+                patch.work_path,
+                updated_ms,
+                id
+            ],
+        )?;
+        Ok(n > 0)
+    }
+
+    /// 只刷新 updated（发消息时 sidecar 的连带更新）。
+    pub fn touch_session(&self, id: &str, updated_ms: i64) -> Result<bool> {
+        let n = self.lock().execute(
+            "UPDATE sessions SET updated=?1 WHERE id=?2",
+            params![updated_ms, id],
+        )?;
+        Ok(n > 0)
+    }
+
+    /// 删除会话并级联删其消息与记忆节点（sidecar
+    /// `DELETE /api/sessions/:id`，单事务；子会话的 parent 不处理，
+    /// 与 sidecar 一致）。
+    pub fn delete_session(&self, id: &str) -> Result<SessionDeleteCounts> {
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        let messages = tx.execute("DELETE FROM messages WHERE session_id=?1", params![id])?;
+        let nodes = tx.execute("DELETE FROM nodes WHERE session_id=?1", params![id])?;
+        let session = tx.execute("DELETE FROM sessions WHERE id=?1", params![id])? > 0;
+        tx.commit()?;
+        Ok(SessionDeleteCounts {
+            messages,
+            nodes,
+            session,
+        })
+    }
+}
+
+// ---------- messages ----------
+
+impl Store {
+    /// 插入一条消息，返回自增 id（不连带刷新会话 updated；
+    /// 状态同步/批量导入用，created 由调用方给）。
+    pub fn insert_message(&self, m: &Message) -> Result<i64> {
+        let conn = self.lock();
+        conn.execute(
+            "INSERT INTO messages(session_id,role,text,meta,created) VALUES(?1,?2,?3,?4,?5)",
+            params![m.session_id, m.role, m.text, m.meta, m.created],
+        )?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    /// 追加消息并刷新会话 updated（sidecar
+    /// `POST /api/sessions/:id/messages`，单事务，同一时间戳）。
+    pub fn append_message(
+        &self,
+        session_id: &str,
+        role: &str,
+        text: &str,
+        meta: &str,
+        now_ms: i64,
+    ) -> Result<i64> {
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT INTO messages(session_id,role,text,meta,created) VALUES(?1,?2,?3,?4,?5)",
+            params![session_id, role, text, meta, now_ms],
+        )?;
+        let id = tx.last_insert_rowid();
+        tx.execute(
+            "UPDATE sessions SET updated=?1 WHERE id=?2",
+            params![now_ms, session_id],
+        )?;
+        tx.commit()?;
+        Ok(id)
+    }
+
+    /// 会话消息按插入序（sidecar `GET /api/sessions/:id/messages`；
+    /// 这里多带 id/session_id 两列，上层按需取用）。
+    pub fn list_messages(&self, session_id: &str) -> Result<Vec<Message>> {
+        query_all(
+            &self.lock(),
+            &format!("SELECT {MESSAGE_COLS} FROM messages WHERE session_id=?1 ORDER BY id"),
+            params![session_id],
+            message_from_row,
+        )
+    }
+
+    /// 删除会话全部消息，返回删除条数（状态同步重灌前清理）。
+    pub fn delete_messages_of_session(&self, session_id: &str) -> Result<usize> {
+        Ok(self.lock().execute(
+            "DELETE FROM messages WHERE session_id=?1",
+            params![session_id],
+        )?)
+    }
+}
+
+// ---------- nodes ----------
+
+/// 状态同步的节点 upsert（冲突时全字段更新，含 created），
+/// 事务内复用。
+fn upsert_node_conn(conn: &Connection, n: &Node) -> Result<()> {
+    conn.execute(
+        "INSERT INTO nodes(id,session_id,title,body,kind,tags,sem_keys,score,layer,parent,created)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)
+         ON CONFLICT(id) DO UPDATE SET session_id=excluded.session_id,
+         title=excluded.title,body=excluded.body,kind=excluded.kind,tags=excluded.tags,
+         sem_keys=excluded.sem_keys,score=excluded.score,layer=excluded.layer,
+         parent=excluded.parent,created=excluded.created",
+        params![
+            n.id,
+            n.session_id,
+            n.title,
+            n.body,
+            n.kind,
+            n.tags,
+            n.sem_keys,
+            n.score,
+            n.layer,
+            n.parent,
+            n.created
+        ],
+    )?;
+    Ok(())
+}
+
+impl Store {
+    /// 插入新节点（记忆提炼 extractNodes 用；id 冲突报错，不静默覆盖）。
+    pub fn insert_node(&self, n: &Node) -> Result<()> {
+        self.lock().execute(
+            "INSERT INTO nodes(id,session_id,title,body,kind,tags,sem_keys,score,layer,parent,created)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+            params![
+                n.id,
+                n.session_id,
+                n.title,
+                n.body,
+                n.kind,
+                n.tags,
+                n.sem_keys,
+                n.score,
+                n.layer,
+                n.parent,
+                n.created
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// upsert 节点（前端状态同步语义：冲突时全字段更新，含 created）。
+    pub fn upsert_node(&self, n: &Node) -> Result<()> {
+        upsert_node_conn(&self.lock(), n)
+    }
+
+    pub fn get_node(&self, id: &str) -> Result<Option<Node>> {
+        query_one(
+            &self.lock(),
+            &format!("SELECT {NODE_COLS} FROM nodes WHERE id=?1"),
+            params![id],
+            node_from_row,
+        )
+    }
+
+    /// 某会话节点按创建时间升序（sidecar `GET /api/memory/nodes?sessionId=`）。
+    pub fn list_nodes_by_session(&self, session_id: &str) -> Result<Vec<Node>> {
+        query_all(
+            &self.lock(),
+            &format!("SELECT {NODE_COLS} FROM nodes WHERE session_id=?1 ORDER BY created"),
+            params![session_id],
+            node_from_row,
+        )
+    }
+
+    /// 全库最近节点（sidecar 节点列表默认 LIMIT 500、语料索引 LIMIT 4000；
+    /// limit 负数表示不限，与 SQLite 语义一致）。
+    pub fn list_nodes_recent(&self, limit: i64) -> Result<Vec<Node>> {
+        query_all(
+            &self.lock(),
+            &format!("SELECT {NODE_COLS} FROM nodes ORDER BY created DESC LIMIT ?1"),
+            params![limit],
+            node_from_row,
+        )
+    }
+
+    /// 全库节点旧→新（SLC 降级回收 rebalance 的取数序）。
+    pub fn list_nodes_oldest_first(&self) -> Result<Vec<Node>> {
+        query_all(
+            &self.lock(),
+            &format!("SELECT {NODE_COLS} FROM nodes ORDER BY created ASC, rowid ASC"),
+            params![],
+            node_from_row,
+        )
+    }
+
+    /// 会话最新节点（提炼时挂链式 parent、语义修改默认目标）。
+    pub fn latest_node(&self, session_id: &str) -> Result<Option<Node>> {
+        query_one(
+            &self.lock(),
+            &format!(
+                "SELECT {NODE_COLS} FROM nodes WHERE session_id=?1
+                 ORDER BY created DESC, rowid DESC LIMIT 1"
+            ),
+            params![session_id],
+            node_from_row,
+        )
+    }
+
+    /// 会话节点按新近排名的 (id, layer)（提炼后 SLC 重新分层用，
+    /// 排名口径与 [`crate::layer_for_rank`] 配套）。
+    pub fn ranked_node_layers(&self, session_id: &str) -> Result<Vec<(String, String)>> {
+        query_all(
+            &self.lock(),
+            "SELECT id, COALESCE(layer,'L1') FROM nodes WHERE session_id=?1
+             ORDER BY created DESC, rowid DESC",
+            params![session_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+    }
+
+    /// 更新节点可编辑字段（sidecar `PATCH /api/memory/nodes/:id` 的落库
+    /// 部分：title/body/kind/tags/sem_keys/score/layer/parent；
+    /// session_id/created 不动）。记错本记录归上层在改前做。
+    pub fn update_node(&self, n: &Node) -> Result<bool> {
+        let count = self.lock().execute(
+            "UPDATE nodes SET title=?1,body=?2,kind=?3,tags=?4,sem_keys=?5,score=?6,layer=?7,parent=?8
+             WHERE id=?9",
+            params![
+                n.title, n.body, n.kind, n.tags, n.sem_keys, n.score, n.layer, n.parent, n.id
+            ],
+        )?;
+        Ok(count > 0)
+    }
+
+    /// 语义修改落库（title/body/kind/tags/score，sidecar semantic-edit）。
+    pub fn update_node_content(
+        &self,
+        id: &str,
+        title: &str,
+        body: &str,
+        kind: &str,
+        tags: &str,
+        score: i64,
+    ) -> Result<bool> {
+        let count = self.lock().execute(
+            "UPDATE nodes SET title=?1,body=?2,kind=?3,tags=?4,score=?5 WHERE id=?6",
+            params![title, body, kind, tags, score, id],
+        )?;
+        Ok(count > 0)
+    }
+
+    /// 只改正文（记错本纠正同步节点时用）。
+    pub fn update_node_body(&self, id: &str, body: &str) -> Result<bool> {
+        let count = self
+            .lock()
+            .execute("UPDATE nodes SET body=?1 WHERE id=?2", params![body, id])?;
+        Ok(count > 0)
+    }
+
+    /// 只改层级（SLC 分层/降级回收用）。
+    pub fn update_node_layer(&self, id: &str, layer: Layer) -> Result<bool> {
+        let count = self.lock().execute(
+            "UPDATE nodes SET layer=?1 WHERE id=?2",
+            params![layer.as_str(), id],
+        )?;
+        Ok(count > 0)
+    }
+
+    /// 批量改层级（单事务；提炼后重分层、SLC rebalance 批量落库）。
+    /// 返回实际更新行数。
+    pub fn set_node_layers(&self, layers: &[(String, Layer)]) -> Result<usize> {
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        let mut total = 0;
+        {
+            let mut stmt = tx.prepare("UPDATE nodes SET layer=?1 WHERE id=?2")?;
+            for (id, layer) in layers {
+                total += stmt.execute(params![layer.as_str(), id])?;
+            }
+        }
+        tx.commit()?;
+        Ok(total)
+    }
+
+    /// 删除节点，子节点 parent 置空不断链（sidecar
+    /// `DELETE /api/memory/nodes/:id`，单事务）。
+    pub fn delete_node(&self, id: &str) -> Result<bool> {
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        let gone = tx.execute("DELETE FROM nodes WHERE id=?1", params![id])? > 0;
+        tx.execute("UPDATE nodes SET parent=NULL WHERE parent=?1", params![id])?;
+        tx.commit()?;
+        Ok(gone)
+    }
+
+    /// SLC 分层统计（sidecar `/api/memory/slc` 的 layers 取数；
+    /// 历史 NULL layer 按 L1 计，与节点读取口径一致）。
+    pub fn layer_stats(&self) -> Result<Vec<LayerStat>> {
+        query_all(
+            &self.lock(),
+            "SELECT COALESCE(layer,'L1'), COUNT(*), COALESCE(SUM(LENGTH(body)),0)
+             FROM nodes GROUP BY COALESCE(layer,'L1')",
+            params![],
+            |row| {
+                Ok(LayerStat {
+                    layer: row.get(0)?,
+                    count: row.get(1)?,
+                    bytes: row.get(2)?,
+                })
+            },
+        )
+    }
+}
+
+// ---------- providers / plugins / kv ----------
+
+impl Store {
+    /// upsert 提供商（sidecar `POST /api/providers`：冲突时全字段更新）。
+    /// name/base_url/key_tail 的回退逻辑（旧值保留、尾号生成）归上层，
+    /// 本层按传入行原样落库。
+    pub fn upsert_provider(&self, p: &Provider) -> Result<()> {
+        self.lock().execute(
+            "INSERT INTO providers(id,name,base_url,models,key_tail,custom,updated)
+             VALUES(?1,?2,?3,?4,?5,?6,?7)
+             ON CONFLICT(id) DO UPDATE SET name=excluded.name,base_url=excluded.base_url,
+             models=excluded.models,key_tail=excluded.key_tail,custom=excluded.custom,
+             updated=excluded.updated",
+            params![
+                p.id,
+                p.name,
+                p.base_url,
+                p.models,
+                p.key_tail,
+                bool_int(p.custom),
+                p.updated
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_provider(&self, id: &str) -> Result<Option<Provider>> {
+        query_one(
+            &self.lock(),
+            &format!("SELECT {PROVIDER_COLS} FROM providers WHERE id=?1"),
+            params![id],
+            provider_from_row,
+        )
+    }
+
+    /// 全部提供商（sidecar `GET /api/providers`；这里多带 updated）。
+    pub fn list_providers(&self) -> Result<Vec<Provider>> {
+        query_all(
+            &self.lock(),
+            &format!("SELECT {PROVIDER_COLS} FROM providers"),
+            params![],
+            provider_from_row,
+        )
+    }
+
+    /// 删除提供商行（凭据文件里的密钥删除归上层，与 sidecar 一致）。
+    pub fn delete_provider(&self, id: &str) -> Result<bool> {
+        let n = self
+            .lock()
+            .execute("DELETE FROM providers WHERE id=?1", params![id])?;
+        Ok(n > 0)
+    }
+
+    /// 安装/更新插件（sidecar `POST /api/plugins`：冲突时只更新
+    /// version/manifest，enabled 与 installed_at 保留原值——重装
+    /// 不会把用户禁用的插件悄悄启用）。
+    pub fn upsert_plugin(&self, p: &Plugin) -> Result<()> {
+        self.lock().execute(
+            "INSERT INTO plugins(name,version,manifest,enabled,installed_at)
+             VALUES(?1,?2,?3,?4,?5)
+             ON CONFLICT(name) DO UPDATE SET version=excluded.version,manifest=excluded.manifest",
+            params![
+                p.name,
+                p.version,
+                p.manifest,
+                bool_int(p.enabled),
+                p.installed_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_plugin(&self, name: &str) -> Result<Option<Plugin>> {
+        query_one(
+            &self.lock(),
+            &format!("SELECT {PLUGIN_COLS} FROM plugins WHERE name=?1"),
+            params![name],
+            plugin_from_row,
+        )
+    }
+
+    /// 全部插件（sidecar `GET /api/plugins`；这里多带 manifest）。
+    pub fn list_plugins(&self) -> Result<Vec<Plugin>> {
+        query_all(
+            &self.lock(),
+            &format!("SELECT {PLUGIN_COLS} FROM plugins"),
+            params![],
+            plugin_from_row,
+        )
+    }
+
+    pub fn set_plugin_enabled(&self, name: &str, enabled: bool) -> Result<bool> {
+        let n = self.lock().execute(
+            "UPDATE plugins SET enabled=?1 WHERE name=?2",
+            params![bool_int(enabled), name],
+        )?;
+        Ok(n > 0)
+    }
+
+    pub fn delete_plugin(&self, name: &str) -> Result<bool> {
+        let n = self
+            .lock()
+            .execute("DELETE FROM plugins WHERE name=?1", params![name])?;
+        Ok(n > 0)
+    }
+
+    /// kv 读取（sidecar kvGet；不存在或值为 NULL 都返回 None）。
+    pub fn kv_get(&self, key: &str) -> Result<Option<String>> {
+        let conn = self.lock();
+        let value: Option<Option<String>> =
+            query_one(&conn, "SELECT v FROM kv WHERE k=?1", params![key], |row| {
+                row.get(0)
+            })?;
+        Ok(value.flatten())
+    }
+
+    /// kv 写入（sidecar kvSet，upsert）。
+    pub fn kv_set(&self, key: &str, value: &str) -> Result<()> {
+        self.lock().execute(
+            "INSERT INTO kv(k,v) VALUES(?1,?2) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
+    pub fn kv_delete(&self, key: &str) -> Result<bool> {
+        let n = self
+            .lock()
+            .execute("DELETE FROM kv WHERE k=?1", params![key])?;
+        Ok(n > 0)
+    }
+}
+
+// ---------- mistakes / accounts ----------
+
+impl Store {
+    /// 直接插入记错（id 冲突报错）。常规写入请用
+    /// [`Store::record_mistake`]，带 sidecar 的去重语义。
+    pub fn insert_mistake(&self, m: &Mistake) -> Result<()> {
+        self.lock().execute(
+            "INSERT INTO mistakes(id,node_id,session_id,wrong,correct,source,created)
+             VALUES(?1,?2,?3,?4,?5,?6,?7)",
+            params![
+                m.id,
+                m.node_id,
+                m.session_id,
+                m.wrong,
+                m.correct,
+                m.source,
+                m.created
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// 记录记错并去重（sidecar recordMistake 的落库部分：同 node_id
+    /// （含 NULL）+ wrong + correct 已存在则不重复记，返回 false）。
+    /// wrong 为空/与 correct 等价的拦截、id 生成归上层。
+    pub fn record_mistake(&self, m: &Mistake) -> Result<bool> {
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        let dup: Option<String> = query_one(
+            &tx,
+            "SELECT id FROM mistakes WHERE node_id IS ?1 AND wrong=?2 AND correct=?3",
+            params![m.node_id, m.wrong, m.correct],
+            |row| row.get(0),
+        )?;
+        if dup.is_some() {
+            return Ok(false);
+        }
+        tx.execute(
+            "INSERT INTO mistakes(id,node_id,session_id,wrong,correct,source,created)
+             VALUES(?1,?2,?3,?4,?5,?6,?7)",
+            params![
+                m.id,
+                m.node_id,
+                m.session_id,
+                m.wrong,
+                m.correct,
+                m.source,
+                m.created
+            ],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    pub fn get_mistake(&self, id: &str) -> Result<Option<Mistake>> {
+        query_one(
+            &self.lock(),
+            &format!("SELECT {MISTAKE_COLS} FROM mistakes WHERE id=?1"),
+            params![id],
+            mistake_from_row,
+        )
+    }
+
+    /// 记错本最近条目（sidecar listMistakes 默认 LIMIT 2000，
+    /// 检索拦截与列表共用这份取数）。
+    pub fn list_mistakes(&self, limit: i64) -> Result<Vec<Mistake>> {
+        query_all(
+            &self.lock(),
+            &format!("SELECT {MISTAKE_COLS} FROM mistakes ORDER BY created DESC LIMIT ?1"),
+            params![limit],
+            mistake_from_row,
+        )
+    }
+
+    /// 某会话可见的记错（本会话的 + 无会话归属的，sidecar
+    /// `GET /api/memory/mistakes?sessionId=` 的过滤口径）。
+    pub fn list_mistakes_for_session(&self, session_id: &str, limit: i64) -> Result<Vec<Mistake>> {
+        query_all(
+            &self.lock(),
+            &format!(
+                "SELECT {MISTAKE_COLS} FROM mistakes
+                 WHERE session_id IS NULL OR session_id=?1
+                 ORDER BY created DESC LIMIT ?2"
+            ),
+            params![session_id, limit],
+            mistake_from_row,
+        )
+    }
+
+    /// 某节点的记错（idx_mistake_node 索引路径）。
+    pub fn list_mistakes_by_node(&self, node_id: &str) -> Result<Vec<Mistake>> {
+        query_all(
+            &self.lock(),
+            &format!("SELECT {MISTAKE_COLS} FROM mistakes WHERE node_id=?1 ORDER BY created DESC"),
+            params![node_id],
+            mistake_from_row,
+        )
+    }
+
+    pub fn delete_mistake(&self, id: &str) -> Result<bool> {
+        let n = self
+            .lock()
+            .execute("DELETE FROM mistakes WHERE id=?1", params![id])?;
+        Ok(n > 0)
+    }
+
+    /// 新建账号（注册落库；邮箱已存在时约束冲突报错，上层据此回 409）。
+    pub fn insert_account(&self, a: &Account) -> Result<()> {
+        self.lock().execute(
+            "INSERT INTO accounts(email,pass_hash,salt,created) VALUES(?1,?2,?3,?4)",
+            params![a.email, a.pass_hash, a.salt, a.created],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_account(&self, email: &str) -> Result<Option<Account>> {
+        query_one(
+            &self.lock(),
+            &format!("SELECT {ACCOUNT_COLS} FROM accounts WHERE email=?1"),
+            params![email],
+            account_from_row,
+        )
+    }
+
+    pub fn account_exists(&self, email: &str) -> Result<bool> {
+        let conn = self.lock();
+        Ok(query_one(
+            &conn,
+            "SELECT 1 FROM accounts WHERE email=?1",
+            params![email],
+            |row| row.get::<_, i64>(0),
+        )?
+        .is_some())
+    }
+
+    /// 更新密码哈希与盐（改密/重置用；sidecar 暂无此路由，存储层先备齐）。
+    pub fn update_account_password(
+        &self,
+        email: &str,
+        pass_hash: &str,
+        salt: &str,
+    ) -> Result<bool> {
+        let n = self.lock().execute(
+            "UPDATE accounts SET pass_hash=?1, salt=?2 WHERE email=?3",
+            params![pass_hash, salt, email],
+        )?;
+        Ok(n > 0)
+    }
+
+    pub fn delete_account(&self, email: &str) -> Result<bool> {
+        let n = self
+            .lock()
+            .execute("DELETE FROM accounts WHERE email=?1", params![email])?;
+        Ok(n > 0)
+    }
+}
+
+// ---------- 前端状态同步 ----------
+
+impl Store {
+    /// 前端状态拆表同步（sidecar `PUT /api/state` 的结构化落库部分，
+    /// 单事务）：逐会话 upsert（冲突更新 title/parent/pinned/archived/
+    /// goal/updated，work_path 只在新建时写入——与 sidecar SQL 一致）、
+    /// 消息整表替换、节点 upsert 且 session_id 以会话为准。
+    /// kv 里的 frontend-state 原文由上层另行 kv_set。
+    /// 消息 created 由调用方按 sidecar 口径给（会话 created + 序号）。
+    pub fn sync_frontend_state(&self, states: &[SessionState]) -> Result<()> {
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        for state in states {
+            let s = &state.session;
+            tx.execute(
+                "INSERT INTO sessions(id,title,parent,pinned,archived,goal,work_path,created,updated)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)
+                 ON CONFLICT(id) DO UPDATE SET title=excluded.title,
+                 parent=excluded.parent,pinned=excluded.pinned,archived=excluded.archived,
+                 goal=excluded.goal,updated=excluded.updated",
+                params![
+                    s.id,
+                    s.title,
+                    s.parent,
+                    bool_int(s.pinned),
+                    bool_int(s.archived),
+                    s.goal,
+                    s.work_path,
+                    s.created,
+                    s.updated
+                ],
+            )?;
+            tx.execute("DELETE FROM messages WHERE session_id=?1", params![s.id])?;
+            for m in &state.messages {
+                tx.execute(
+                    "INSERT INTO messages(session_id,role,text,meta,created) VALUES(?1,?2,?3,?4,?5)",
+                    params![s.id, m.role, m.text, m.meta, m.created],
+                )?;
+            }
+            for n in &state.nodes {
+                let mut node = n.clone();
+                node.session_id = s.id.clone();
+                upsert_node_conn(&tx, &node)?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    /// 临时目录（Drop 时清理，含 -wal/-shm 与坏库改名件）。
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new(tag: &str) -> TempDir {
+            let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+            let dir = std::env::temp_dir().join(format!(
+                "memchain-storage-test-{}-{tag}-{n}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            TempDir(dir)
+        }
+        fn db(&self) -> PathBuf {
+            self.0.join("memchain.db")
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn session(id: &str, title: &str, created: i64, updated: i64) -> Session {
+        Session {
+            id: id.to_string(),
+            title: title.to_string(),
+            created,
+            updated,
+            ..Default::default()
+        }
+    }
+
+    fn node(id: &str, session_id: &str, body: &str, created: i64) -> Node {
+        Node {
+            id: id.to_string(),
+            session_id: session_id.to_string(),
+            title: body.chars().take(10).collect(),
+            body: body.to_string(),
+            kind: "RAG 语义点".to_string(),
+            created,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn open_file_db_creates_schema_pragmas_and_persists() {
+        let dir = TempDir::new("open");
+        let path = dir.0.join("nested/data/memchain.db"); // 父目录自动创建
+        {
+            let store = Store::open(&path).unwrap();
+            assert!(store.recovered().is_none());
+            assert_eq!(store.path(), Some(path.as_path()));
+            assert!(store.missing_tables().unwrap().is_empty());
+            assert!(store.integrity_ok().unwrap());
+            let (journal, busy): (String, i64) = store
+                .with_connection(|conn| {
+                    Ok((
+                        conn.query_row("PRAGMA journal_mode", params![], |r| r.get(0))?,
+                        conn.query_row("PRAGMA busy_timeout", params![], |r| r.get(0))?,
+                    ))
+                })
+                .unwrap();
+            assert_eq!(journal, "wal");
+            assert_eq!(busy, 5000);
+            store.kv_set("app-version", "0.3.18").unwrap();
+        }
+        // 重开：数据还在，不触发恢复，建表幂等
+        let store = Store::open(&path).unwrap();
+        assert!(store.recovered().is_none());
+        assert_eq!(
+            store.kv_get("app-version").unwrap().as_deref(),
+            Some("0.3.18")
+        );
+        assert_eq!(store.kv_get("不存在").unwrap(), None);
+        assert!(store.kv_delete("app-version").unwrap());
+        assert!(!store.kv_delete("app-version").unwrap());
+    }
+
+    #[test]
+    fn sessions_messages_crud_and_sidecar_upsert_semantics() {
+        let store = Store::open_in_memory().unwrap();
+        let mut s1 = session("s1", "第一对话", 100, 100);
+        s1.pinned = true;
+        s1.goal = "目标A".to_string();
+        store.upsert_session(&s1).unwrap();
+        store
+            .upsert_session(&session("s2", "第二对话", 200, 300))
+            .unwrap();
+        // 置顶优先，其次 updated 降序
+        let listed = store.list_sessions().unwrap();
+        assert_eq!(listed[0].id, "s1");
+        assert_eq!(listed[1].id, "s2");
+
+        // POST 语义：冲突只更新 title/parent/updated，pinned/goal 不被覆盖；
+        // parent 传 None 保留旧值
+        let mut s1b = session("s1", "改名", 999, 400);
+        s1b.parent = Some("s2".to_string());
+        store.upsert_session(&s1b).unwrap();
+        let got = store.get_session("s1").unwrap().unwrap();
+        assert_eq!(got.title, "改名");
+        assert_eq!(got.parent.as_deref(), Some("s2"));
+        assert!(got.pinned);
+        assert_eq!(got.goal, "目标A");
+        assert_eq!(got.created, 100);
+        assert_eq!(got.updated, 400);
+        let s1c = session("s1", "再改名", 100, 500);
+        store.upsert_session(&s1c).unwrap();
+        assert_eq!(
+            store.get_session("s1").unwrap().unwrap().parent.as_deref(),
+            Some("s2")
+        );
+        assert_eq!(
+            store.session_title("s1").unwrap().as_deref(),
+            Some("再改名")
+        );
+        assert_eq!(store.session_title("nope").unwrap(), None);
+        assert!(store.session_exists("s2").unwrap());
+        assert!(!store.session_exists("nope").unwrap());
+
+        // PATCH：只改给定字段并刷新 updated；空 patch 不动 updated
+        let patch = SessionPatch {
+            pinned: Some(false),
+            work_path: Some("D:/work".to_string()),
+            ..Default::default()
+        };
+        assert!(store.patch_session("s1", &patch, 600).unwrap());
+        let got = store.get_session("s1").unwrap().unwrap();
+        assert!(!got.pinned);
+        assert_eq!(got.work_path, "D:/work");
+        assert_eq!(got.updated, 600);
+        assert!(store
+            .patch_session("s1", &SessionPatch::default(), 700)
+            .unwrap());
+        assert_eq!(store.get_session("s1").unwrap().unwrap().updated, 600);
+        assert!(!store.patch_session("nope", &patch, 700).unwrap());
+
+        // 消息：append 连带刷新会话 updated，list 按插入序
+        let id1 = store
+            .append_message("s1", "user", "你好世界这是一条消息", "", 1000)
+            .unwrap();
+        let id2 = store
+            .append_message("s1", "assistant", "回复内容", "{\"x\":1}", 1001)
+            .unwrap();
+        assert!(id2 > id1);
+        assert_eq!(store.get_session("s1").unwrap().unwrap().updated, 1001);
+        let msgs = store.list_messages("s1").unwrap();
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[0].text, "你好世界这是一条消息");
+        assert_eq!(msgs[1].meta, "{\"x\":1}");
+        // insert_message 不连带 touch
+        store
+            .insert_message(&Message {
+                session_id: "s1".to_string(),
+                role: "user".to_string(),
+                text: "导入消息".to_string(),
+                created: 900,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(store.get_session("s1").unwrap().unwrap().updated, 1001);
+        assert_eq!(store.delete_messages_of_session("s1").unwrap(), 3);
+        assert!(store.list_messages("s1").unwrap().is_empty());
+    }
+
+    #[test]
+    fn nodes_crud_layers_and_delete_unlinks_children() {
+        let store = Store::open_in_memory().unwrap();
+        store.upsert_session(&session("s1", "对话", 1, 1)).unwrap();
+        for i in 0..5 {
+            let mut n = node(&format!("n{i}"), "s1", &format!("节点正文{i}"), 100 + i);
+            if i > 0 {
+                n.parent = Some(format!("n{}", i - 1));
+            }
+            store.insert_node(&n).unwrap();
+        }
+        // id 冲突插入报错，不静默覆盖
+        assert!(store.insert_node(&node("n0", "s1", "重复", 200)).is_err());
+
+        assert_eq!(store.list_nodes_by_session("s1").unwrap().len(), 5);
+        assert_eq!(store.latest_node("s1").unwrap().unwrap().id, "n4");
+        assert_eq!(store.list_nodes_recent(2).unwrap()[0].id, "n4");
+        assert_eq!(store.list_nodes_oldest_first().unwrap()[0].id, "n0");
+        let ranked = store.ranked_node_layers("s1").unwrap();
+        assert_eq!(ranked[0].0, "n4");
+
+        // 批量分层 + 统计
+        let layers: Vec<(String, Layer)> = ranked
+            .iter()
+            .enumerate()
+            .map(|(rank, (id, _))| (id.clone(), crate::layer_for_rank(rank)))
+            .collect();
+        assert_eq!(store.set_node_layers(&layers).unwrap(), 5);
+        let stats = store.layer_stats().unwrap();
+        let l1 = stats.iter().find(|s| s.layer == "L1").unwrap();
+        assert_eq!(l1.count, 4);
+        assert!(l1.bytes > 0);
+        assert!(store.update_node_layer("n0", Layer::L3).unwrap());
+        assert_eq!(store.get_node("n0").unwrap().unwrap().layer, "L3");
+        assert!(!store.update_node_layer("nope", Layer::L1).unwrap());
+
+        // 全字段编辑 / 内容编辑 / 正文编辑
+        let mut edited = store.get_node("n1").unwrap().unwrap();
+        edited.title = "新标题".to_string();
+        edited.tags = "[\"决定\"]".to_string();
+        edited.score = 88;
+        assert!(store.update_node(&edited).unwrap());
+        let got = store.get_node("n1").unwrap().unwrap();
+        assert_eq!(got.title, "新标题");
+        assert_eq!(got.score, 88);
+        assert_eq!(got.created, 101); // created 不被编辑覆盖
+        assert!(store
+            .update_node_content("n1", "语义标题", "语义正文", "TAG 关键点", "[\"突破\"]", 90)
+            .unwrap());
+        assert!(store.update_node_body("n1", "纠正后正文").unwrap());
+        assert_eq!(store.get_node("n1").unwrap().unwrap().body, "纠正后正文");
+
+        // upsert 全字段更新（含 created）
+        let mut up = node("n1", "s1", "同步正文", 555);
+        up.layer = "L2".to_string();
+        store.upsert_node(&up).unwrap();
+        let got = store.get_node("n1").unwrap().unwrap();
+        assert_eq!(got.body, "同步正文");
+        assert_eq!(got.created, 555);
+        assert_eq!(got.layer, "L2");
+
+        // 删节点：子节点 parent 置空不断链
+        assert!(store.delete_node("n2").unwrap());
+        assert!(store.get_node("n2").unwrap().is_none());
+        assert_eq!(store.get_node("n3").unwrap().unwrap().parent, None);
+        assert!(!store.delete_node("n2").unwrap());
+    }
+
+    #[test]
+    fn providers_plugins_kv_mistakes_accounts() {
+        let store = Store::open_in_memory().unwrap();
+        // providers
+        let p = Provider {
+            id: "deepseek".to_string(),
+            name: "DeepSeek".to_string(),
+            base_url: "https://api.deepseek.com/v1".to_string(),
+            models: "[\"deepseek-chat\"]".to_string(),
+            key_tail: "…abcd".to_string(),
+            custom: false,
+            updated: 10,
+        };
+        store.upsert_provider(&p).unwrap();
+        let mut p2 = p.clone();
+        p2.models = "[\"deepseek-chat\",\"deepseek-reasoner\"]".to_string();
+        p2.updated = 20;
+        store.upsert_provider(&p2).unwrap();
+        assert_eq!(store.list_providers().unwrap().len(), 1);
+        assert_eq!(store.get_provider("deepseek").unwrap().unwrap().updated, 20);
+        assert!(store.delete_provider("deepseek").unwrap());
+        assert!(!store.delete_provider("deepseek").unwrap());
+
+        // plugins：重装只更新 version/manifest，保留 enabled/installed_at
+        let plug = Plugin {
+            name: "demo".to_string(),
+            version: "1.0.0".to_string(),
+            manifest: "{\"name\":\"demo\"}".to_string(),
+            enabled: true,
+            installed_at: 100,
+        };
+        store.upsert_plugin(&plug).unwrap();
+        assert!(store.set_plugin_enabled("demo", false).unwrap());
+        let mut plug2 = plug.clone();
+        plug2.version = "1.1.0".to_string();
+        plug2.enabled = true;
+        plug2.installed_at = 200;
+        store.upsert_plugin(&plug2).unwrap();
+        let got = store.get_plugin("demo").unwrap().unwrap();
+        assert_eq!(got.version, "1.1.0");
+        assert!(!got.enabled);
+        assert_eq!(got.installed_at, 100);
+        assert_eq!(store.list_plugins().unwrap().len(), 1);
+        assert!(store.delete_plugin("demo").unwrap());
+
+        // mistakes：去重（含 node_id 为 NULL）、按会话/节点查询、删除
+        let m = Mistake {
+            id: "mk-1".to_string(),
+            node_id: None,
+            session_id: Some("s1".to_string()),
+            wrong: "预算 2000 元".to_string(),
+            correct: "预算 3000 元".to_string(),
+            source: "用户否定".to_string(),
+            created: 1000,
+        };
+        assert!(store.record_mistake(&m).unwrap());
+        let mut dup = m.clone();
+        dup.id = "mk-2".to_string();
+        assert!(!store.record_mistake(&dup).unwrap()); // 同错同纠不重复记
+        let mut m2 = m.clone();
+        m2.id = "mk-3".to_string();
+        m2.node_id = Some("n1".to_string());
+        m2.session_id = None;
+        m2.created = 2000;
+        assert!(store.record_mistake(&m2).unwrap()); // node_id 不同是另一条
+        assert_eq!(store.list_mistakes(2000).unwrap().len(), 2);
+        assert_eq!(store.list_mistakes(2000).unwrap()[0].id, "mk-3"); // created 降序
+                                                                      // 会话可见：本会话 + 无归属
+        assert_eq!(
+            store.list_mistakes_for_session("s1", 2000).unwrap().len(),
+            2
+        );
+        assert_eq!(
+            store.list_mistakes_for_session("sX", 2000).unwrap().len(),
+            1
+        );
+        assert_eq!(store.list_mistakes_by_node("n1").unwrap().len(), 1);
+        assert!(store.delete_mistake("mk-1").unwrap());
+        assert!(store.get_mistake("mk-1").unwrap().is_none());
+
+        // accounts
+        let acc = Account {
+            email: "a@example.com".to_string(),
+            pass_hash: "hash1".to_string(),
+            salt: "salt1".to_string(),
+            created: 123,
+        };
+        store.insert_account(&acc).unwrap();
+        assert!(store.insert_account(&acc).is_err()); // 重复注册冲突
+        assert!(store.account_exists("a@example.com").unwrap());
+        assert_eq!(store.get_account("a@example.com").unwrap().unwrap(), acc);
+        assert!(store
+            .update_account_password("a@example.com", "hash2", "salt2")
+            .unwrap());
+        assert_eq!(
+            store
+                .get_account("a@example.com")
+                .unwrap()
+                .unwrap()
+                .pass_hash,
+            "hash2"
+        );
+        assert!(store.delete_account("a@example.com").unwrap());
+        assert!(!store.account_exists("a@example.com").unwrap());
+    }
+
+    #[test]
+    fn delete_session_cascades_and_state_sync_replaces() {
+        let store = Store::open_in_memory().unwrap();
+        store
+            .upsert_session(&session("s1", "对话一", 100, 100))
+            .unwrap();
+        store
+            .append_message("s1", "user", "消息一二三四五六七八", "", 110)
+            .unwrap();
+        store
+            .insert_node(&node("n1", "s1", "节点正文", 120))
+            .unwrap();
+        store
+            .upsert_session(&session("s2", "对话二", 200, 200))
+            .unwrap();
+        store
+            .insert_node(&node("n2", "s2", "另一节点", 210))
+            .unwrap();
+
+        let counts = store.delete_session("s1").unwrap();
+        assert_eq!(
+            counts,
+            SessionDeleteCounts {
+                messages: 1,
+                nodes: 1,
+                session: true
+            }
+        );
+        assert!(store.get_session("s1").unwrap().is_none());
+        assert!(store.list_messages("s1").unwrap().is_empty());
+        assert!(store.get_node("n2").unwrap().is_some()); // 别的会话不受影响
+
+        // 状态同步：会话 upsert + 消息整表替换 + 节点 upsert（session 以会话为准）
+        let mut s2 = session("s2", "同步标题", 200, 300);
+        s2.pinned = true;
+        s2.work_path = "不应覆盖".to_string();
+        let state = SessionState {
+            session: s2,
+            messages: vec![
+                Message {
+                    role: "user".to_string(),
+                    text: "同步消息一".to_string(),
+                    created: 200,
+                    ..Default::default()
+                },
+                Message {
+                    role: "assistant".to_string(),
+                    text: "同步消息二".to_string(),
+                    created: 201,
+                    ..Default::default()
+                },
+            ],
+            nodes: vec![node("n2", "写错的会话", "同步后节点", 220)],
+        };
+        store.sync_frontend_state(&[state]).unwrap();
+        let got = store.get_session("s2").unwrap().unwrap();
+        assert_eq!(got.title, "同步标题");
+        assert!(got.pinned);
+        assert_eq!(got.work_path, ""); // 同步冲突不更新 work_path（与 sidecar 一致）
+        assert_eq!(store.list_messages("s2").unwrap().len(), 2);
+        let n2 = store.get_node("n2").unwrap().unwrap();
+        assert_eq!(n2.session_id, "s2");
+        assert_eq!(n2.body, "同步后节点");
+        // 再次同步消息是替换不是追加
+        let state2 = SessionState {
+            session: session("s2", "同步标题", 200, 400),
+            messages: vec![Message {
+                role: "user".to_string(),
+                text: "只剩一条".to_string(),
+                created: 200,
+                ..Default::default()
+            }],
+            nodes: vec![],
+        };
+        store.sync_frontend_state(&[state2]).unwrap();
+        assert_eq!(store.list_messages("s2").unwrap().len(), 1);
+        // 行数自检
+        let counts = store.table_counts().unwrap();
+        assert_eq!(counts.iter().find(|(t, _)| *t == "sessions").unwrap().1, 1);
+    }
+
+    #[test]
+    fn compat_old_schema_db_opens_and_nulls_coalesce() {
+        // 模拟 sidecar 现库：用与 server.mjs 逐字相同的 DDL 建子集表
+        // （缺 accounts/providers/plugins/kv/mistakes），塞历史 NULL 行。
+        let dir = TempDir::new("old");
+        let path = dir.db();
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE sessions(id TEXT PRIMARY KEY, title TEXT, parent TEXT, pinned INTEGER DEFAULT 0,
+                 archived INTEGER DEFAULT 0, goal TEXT DEFAULT '', work_path TEXT DEFAULT '', created INTEGER, updated INTEGER);
+                 CREATE TABLE messages(id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, role TEXT,
+                 text TEXT, meta TEXT DEFAULT '', created INTEGER);
+                 CREATE TABLE nodes(id TEXT PRIMARY KEY, session_id TEXT, title TEXT, body TEXT, kind TEXT,
+                 tags TEXT DEFAULT '[]', sem_keys TEXT DEFAULT '[]', score INTEGER DEFAULT 0, layer TEXT DEFAULT 'L1',
+                 parent TEXT, created INTEGER);
+                 INSERT INTO sessions(id,title,parent,pinned,archived,goal,work_path,created,updated)
+                 VALUES('old1',NULL,NULL,NULL,NULL,NULL,NULL,111,222);
+                 INSERT INTO messages(session_id,role,text,meta,created) VALUES('old1','user','旧消息内容',NULL,115);
+                 INSERT INTO nodes(id,session_id,title,body,kind,tags,sem_keys,score,layer,parent,created)
+                 VALUES('oldn1','old1',NULL,'旧节点正文',NULL,NULL,NULL,NULL,NULL,NULL,120);",
+            )
+            .unwrap();
+        }
+        let store = Store::open(&path).unwrap();
+        assert!(store.recovered().is_none());
+        assert!(store.missing_tables().unwrap().is_empty()); // 缺表已补齐
+        let s = store.get_session("old1").unwrap().unwrap();
+        assert_eq!(s.title, "");
+        assert!(!s.pinned);
+        assert_eq!(s.created, 111);
+        assert_eq!(store.list_messages("old1").unwrap()[0].meta, "");
+        let n = store.get_node("oldn1").unwrap().unwrap();
+        assert_eq!(n.body, "旧节点正文");
+        assert_eq!(n.tags, "[]");
+        assert_eq!(n.layer, "L1");
+        assert_eq!(n.score, 0);
+        // 补齐的新表可直接用
+        store.kv_set("k", "v").unwrap();
+        assert_eq!(store.kv_get("k").unwrap().as_deref(), Some("v"));
+    }
+
+    #[test]
+    fn corrupt_db_renamed_and_rebuilt() {
+        let dir = TempDir::new("corrupt");
+        let path = dir.db();
+        std::fs::write(
+            &path,
+            b"this is not a sqlite database at all, garbage bytes",
+        )
+        .unwrap();
+        std::fs::write(append_suffix(&path, "-wal"), b"fake wal").unwrap();
+        std::fs::write(append_suffix(&path, "-shm"), b"fake shm").unwrap();
+
+        let store = Store::open(&path).unwrap();
+        let info = store.recovered().expect("应报告坏库恢复");
+        assert!(info.hint.contains("损坏已重建"));
+        let corrupt_name = info
+            .corrupt_path
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        assert!(
+            corrupt_name.starts_with("memchain.db.corrupt-"),
+            "{corrupt_name}"
+        );
+        // 坏库主文件原样保留。假 -wal/-shm 在 SQLite 打开尝试时会被
+        // 当作无效 WAL 清掉（node:sqlite 同样），不强求保留；后缀件
+        // 改名逻辑由 recover_renames_wal_and_shm 单独覆盖。
+        assert_eq!(
+            std::fs::read(&info.corrupt_path).unwrap(),
+            b"this is not a sqlite database at all, garbage bytes"
+        );
+        // 新库可用
+        assert!(store.missing_tables().unwrap().is_empty());
+        assert!(store.integrity_ok().unwrap());
+        store.kv_set("after", "recovery").unwrap();
+        drop(store);
+        // 重开新库不再恢复，数据在
+        let store = Store::open(&path).unwrap();
+        assert!(store.recovered().is_none());
+        assert_eq!(store.kv_get("after").unwrap().as_deref(), Some("recovery"));
+    }
+
+    #[test]
+    fn recover_renames_wal_and_shm() {
+        // 直接测改名逻辑：主文件与 -wal/-shm 一并改名为 .corrupt-<ts>{后缀}
+        let dir = TempDir::new("recover");
+        let path = dir.db();
+        std::fs::write(&path, b"garbage main").unwrap();
+        std::fs::write(append_suffix(&path, "-wal"), b"wal bytes").unwrap();
+        std::fs::write(append_suffix(&path, "-shm"), b"shm bytes").unwrap();
+        let (conn, info) = Store::recover(&path).unwrap();
+        assert_eq!(std::fs::read(&info.corrupt_path).unwrap(), b"garbage main");
+        assert_eq!(
+            std::fs::read(append_suffix(&info.corrupt_path, "-wal")).unwrap(),
+            b"wal bytes"
+        );
+        assert_eq!(
+            std::fs::read(append_suffix(&info.corrupt_path, "-shm")).unwrap(),
+            b"shm bytes"
+        );
+        // 重建的新库已建表
+        let tables: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table'",
+                params![],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(tables >= TABLES.len() as i64);
+    }
+
+    #[test]
+    fn directory_path_errors_without_renaming() {
+        let dir = TempDir::new("dirpath");
+        let result = Store::open(&dir.0);
+        assert!(result.is_err());
+        assert!(dir.0.is_dir()); // 目录没被改名挪走
+    }
+
+    /// 与 sidecar node:sqlite 的真实互通验证（默认忽略，手动跑）：
+    /// 先用 node 建库写入 session 'from-node'，设 MEMCHAIN_TEST_DB 指向
+    /// 该文件跑本测试（断言能读到并写入 'from-rust'），再用 node 读回。
+    #[test]
+    #[ignore = "需要 MEMCHAIN_TEST_DB 指向 node:sqlite 建的库，手动互通验证"]
+    fn cross_compat_node_sqlite_db() {
+        let path = std::env::var("MEMCHAIN_TEST_DB").expect("设 MEMCHAIN_TEST_DB");
+        let store = Store::open(&path).unwrap();
+        assert!(store.recovered().is_none());
+        let s = store
+            .get_session("from-node")
+            .unwrap()
+            .expect("应读到 node 写的会话");
+        assert_eq!(s.title, "node 写的会话");
+        assert_eq!(store.list_messages("from-node").unwrap().len(), 1);
+        store
+            .upsert_session(&session("from-rust", "rust 写的会话", 3000, 3000))
+            .unwrap();
+        store
+            .append_message("from-rust", "user", "rust 写的消息", "", 3001)
+            .unwrap();
+    }
+}

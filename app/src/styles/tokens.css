@@ -1,0 +1,20 @@
+/* tokens.css — 设计变量：黑白主题（:root / dark）+ 节点 9 色变量
+ * 来源：frontend/index.html 的 21 个 <style> 块 + 3 处 JS 注入样式（L4775/L5091/L5637），
+ * 按选择器归类提取；同选择器多处定义已合并（后定义属性覆盖先定义，!important 优先保留），
+ * 规则顺序保持单文件中的相对次序。模块间导入顺序见 main.tsx。 */
+
+/* 节点 9 色变量：源自单文件 JS KIND_COLOR（L5067），供图例/节点共用 */
+:root{
+  --kind-origin:#0e9f8a; /* 起点 */
+  --kind-goal:#7c5cd6; /* 目标 */
+  --kind-tag:#2f6fed; /* TAG 关键点 */
+  --kind-break:#e8a100; /* ★ 突破点 */
+  --kind-rag:#8a94a6; /* RAG 语义点 */
+  --kind-intent:#c24fd0; /* Intent 方向 */
+  --kind-hint:#2ea44f; /* Hint 提示 */
+  --kind-mistake:#d64545; /* 记错（已纠正） */
+  --kind-manual:#6b7280; /* 手动/其他 */
+}
+
+:root{--bg:#f4f4f6;--panel:#ffffff;--panel2:#fafafa;--ink:#101013;--ink2:#55565e;--muted:#9a9ba3;--line:#e6e6ea;--line2:#d8d8de;--chip:#f0f0f3;--accent:#101013;--on-accent:#ffffff;--hover:#f2f2f5;--shadow:0 12px 40px rgba(16,16,19,.10),0 2px 8px rgba(16,16,19,.06);--radius:16px}
+html[data-theme="dark"]{--bg:#0b0b0d;--panel:#141417;--panel2:#19191d;--ink:#f5f5f7;--ink2:#b9bac2;--muted:#74757f;--line:#26262c;--line2:#33333b;--chip:#1e1e23;--accent:#f5f5f7;--on-accent:#101013;--hover:#1d1d22;--shadow:0 12px 40px rgba(0,0,0,.5),0 2px 8px rgba(0,0,0,.4)}

@@ -1,0 +1,13 @@
+[package]
+name = "memchain-model"
+version = "0.2.0"
+edition.workspace = true
+license.workspace = true
+description = "忆链 MemChain 模型层：内置提供商目录、base URL 解析、默认上下文窗口、OpenAI 兼容流式调用（SSE）/拉模型列表/embedding"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# 阻塞式客户端 + rustls（纯 Rust TLS，Windows/Linux 同一实现，不依赖系统 OpenSSL）。
+# 调用方须在阻塞线程里用（Tauri 侧 spawn_blocking），不要在 async 运行时线程上直接调用。
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }

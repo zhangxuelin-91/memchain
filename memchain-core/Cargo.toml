@@ -2,14 +2,16 @@
 name = "memchain-core"
 version = "0.1.0"
 edition = "2021"
-description = "忆链 MemChain Rust 核心层：文件读写、命令执行、权限沙箱三档、SLC 缓存调度纯逻辑（零依赖，不依赖 Tauri/GTK）"
+description = "忆链 MemChain Rust 核心层：文件读写、命令执行、权限沙箱三档、SLC 缓存调度、记忆检索 CLI（零外部依赖，不依赖 Tauri/GTK）"
 license = "MIT"
 
-# 刻意零外部依赖：纯 std，本机/CI/Windows 均可离线 `cargo test`，
-# 后续由 src-tauri 壳以 path 依赖引入，不反向依赖 Tauri。
+# 刻意零外部依赖：纯 std + workspace 内 memchain-memory（同为纯 std），
+# 本机/CI/Windows 均可离线 `cargo test`，后续由 src-tauri 壳以 path
+# 依赖引入，不反向依赖 Tauri。
 
 [[bin]]
 name = "memchain-core"
 path = "src/main.rs"
 
 [dependencies]
+memchain-memory = { path = "../crates/memchain-memory" }

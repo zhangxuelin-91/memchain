@@ -1,0 +1,109 @@
+// 左栏：新建对话 + 团队协作/插件/多智能体协同入口 + 对话列表 + 用户栏。
+// 对应单文件 <aside id="left">（L626）及 JS 注入的多智能体入口（L3265）。
+import { useState } from 'react';
+import type { Session } from '../lib/types';
+
+export interface SidebarProps {
+  sessions: Session[];
+  activeId: string | null;
+  /** 首次加载中 / 本地服务未连接：空状态文案如实区分，不冒充「暂无对话」 */
+  loading?: boolean;
+  offline?: boolean;
+  /** 脱敏默认：未登录 / 本地模式 */
+  userName?: string;
+  userSub?: string;
+  teamActive?: boolean;
+  onNew?: () => void;
+  onSelect?: (id: string) => void;
+  onOpenPanel?: (panel: 'team' | 'plugins' | 'multi') => void;
+  onOpenSettings?: () => void;
+  onContextMenu?: (id: string, e: React.MouseEvent) => void;
+}
+
+const fmtDay = (ts: number) => {
+  if (!ts) return '';
+  const d = new Date(ts);
+  const today = new Date();
+  const sameDay = d.toDateString() === today.toDateString();
+  return sameDay
+    ? d.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })
+    : d.toLocaleDateString('zh-CN', { month: 'numeric', day: 'numeric' });
+};
+
+export default function Sidebar({
+  sessions, activeId, loading = false, offline = false,
+  userName = '未登录', userSub = '本地模式 · 数据在本机',
+  teamActive = false, onNew, onSelect, onOpenPanel, onOpenSettings, onContextMenu,
+}: SidebarProps) {
+  const [query, setQuery] = useState('');
+  const [showArchived, setShowArchived] = useState(false);
+  const visible = sessions.filter(
+    (s) => s.archived === showArchived && s.title.includes(query.trim()),
+  );
+  return (
+    <aside id="left">
+      <div className="scroll">
+        <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+          <button className="new-btn" style={{ flex: 1 }} onClick={onNew}>
+            ＋ <span>新建对话</span>
+          </button>
+          <button title="折叠侧栏" aria-label="折叠侧栏">⇤</button>
+        </div>
+        <div style={{ marginTop: 14 }}>
+          <div className="navrow" data-panel="team" onClick={() => onOpenPanel?.('team')}>
+            <span className="ic">👥</span>团队协作
+            {teamActive && <span className="team-dot" />}
+          </div>
+          <div className="navrow" data-panel="plugins" onClick={() => onOpenPanel?.('plugins')}>
+            <span className="ic">🧩</span>插件
+          </div>
+          <div className="navrow" data-panel="multi" onClick={() => onOpenPanel?.('multi')}>
+            <span className="ic">🤖</span>多智能体协同
+          </div>
+        </div>
+        <div className="sec-title">对话 <span>{visible.length || ''}</span></div>
+        <div className="ws-tools">
+          <input
+            placeholder="搜索会话…" value={query}
+            onChange={(e) => setQuery(e.target.value)}
+          />
+          <button
+            title="已归档" className={showArchived ? 'on' : ''}
+            onClick={() => setShowArchived((v) => !v)}
+          >归档</button>
+        </div>
+        <div id="sessList">
+          {visible.length === 0 && (
+            <div className="empty"><div className="ring-lg" />
+              {offline ? <>本地服务未连接<br />对话暂时读不到</>
+                : loading ? <>正在读取对话…</>
+                : query.trim() ? <>没有匹配的对话</>
+                : showArchived ? <>暂无已归档对话</>
+                : <>暂无对话<br />新建一条开始</>}
+            </div>
+          )}
+          {visible.map((s) => (
+            <div
+              key={s.id}
+              className={`sessrow${s.parent ? ' child' : ''}${s.id === activeId ? ' active' : ''}`}
+              onClick={() => onSelect?.(s.id)}
+              onContextMenu={(e) => onContextMenu?.(s.id, e)}
+            >
+              <b>{s.title || '未命名对话'}</b>
+              {/* 列表接口不带内容：加载过的显示真计数，没加载的显示更新时间，不编数字 */}
+              <small>{s.loaded
+                ? `${s.messages.length} 条消息 · ${s.nodes.length} 个记忆点`
+                : fmtDay(s.updated)}</small>
+              {s.pinned && <span className="pin">📌</span>}
+            </div>
+          ))}
+        </div>
+      </div>
+      <div className="userbar" onClick={onOpenSettings}>
+        <div className="avatar">{userName.slice(0, 1) || '访'}</div>
+        <div className="who"><b>{userName}</b><span>{userSub}</span></div>
+        <button className="ub-btn" title="设置" aria-label="设置">⚙</button>
+      </div>
+    </aside>
+  );
+}

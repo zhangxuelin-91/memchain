@@ -1,0 +1,9 @@
+[package]
+name = "memchain-agent"
+version = "0.2.0"
+edition.workspace = true
+license.workspace = true
+description = "忆链 MemChain 多智能体：模型槽位解析（provider / model）、商讨/分方向/单智能体编排计划与执行（注入式 caller）"
+
+[dependencies]
+memchain-model = { path = "../memchain-model" }

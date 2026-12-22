@@ -1,0 +1,11 @@
+[package]
+name = "memchain-storage"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "忆链 MemChain 存储层：rusqlite（bundled SQLite）读写现库（会话/消息/节点/提供商/插件/kv/记错本/账号）、坏库完整性检查与改名重建、SLC 层级分配与形态 token 估算"
+
+[dependencies]
+# bundled：SQLite C 源码随 crate 编译，不依赖系统 libsqlite3，
+# Windows 打包与本机/CI 行为一致；数据文件格式与 sidecar node:sqlite 现库兼容。
+rusqlite = { version = "0.32", features = ["bundled"] }

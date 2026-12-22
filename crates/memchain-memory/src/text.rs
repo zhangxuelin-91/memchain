@@ -1,0 +1,415 @@
+//! 分词 / 本地向量 / 节点总结：对应 sidecar 的 tokenize、embedLocal、
+//! cosine、splitSentences、sentenceScore、summarizeNode、normText、nearDup。
+
+use std::collections::HashSet;
+
+use crate::{contains_any, is_js_space, js_len, js_trim};
+
+/// 停用词单字集（与 JS `STOP` 逐字一致）。
+const STOP: &str =
+    "的了是在和与或就都也把被让给对从到为以于而之其这那我你他她它们个们吗呢吧啊呀哦嗯";
+
+fn is_cjk(c: char) -> bool {
+    ('\u{4e00}'..='\u{9fff}').contains(&c)
+}
+
+/// 分词：小写后 `[a-z0-9_]+` 词与单个汉字（去停用词），再补汉字二元组
+/// 提高召回（二元组取自原文全部汉字拼接，跨标点，含停用字）。
+pub fn tokenize(t: &str) -> Vec<String> {
+    let lower = t.to_lowercase();
+    let chars: Vec<char> = lower.chars().collect();
+    let mut out: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' {
+            let start = i;
+            while i < chars.len()
+                && (chars[i].is_ascii_lowercase() || chars[i].is_ascii_digit() || chars[i] == '_')
+            {
+                i += 1;
+            }
+            out.push(chars[start..i].iter().collect());
+        } else if is_cjk(c) {
+            if !STOP.contains(c) {
+                out.push(c.to_string());
+            }
+            i += 1;
+        } else {
+            i += 1;
+        }
+    }
+    let zh: Vec<char> = t.chars().filter(|&c| is_cjk(c)).collect();
+    for w in zh.windows(2) {
+        out.push(w.iter().collect());
+    }
+    out
+}
+
+/// 本地哈希向量 embedding（字符 2/3-gram → dim 维，FNV-1a 哈希带符号
+/// 累加后归一化）。按 UTF-16 码元切 gram，与 JS `charCodeAt` 口径逐位
+/// 一致（含增补平面字符）。
+pub fn embed_local(text: &str, dim: usize) -> Vec<f64> {
+    if dim == 0 {
+        return Vec::new();
+    }
+    let mut v = vec![0f64; dim];
+    let t: String = text
+        .to_lowercase()
+        .chars()
+        .filter(|&c| !is_js_space(c))
+        .collect();
+    let units: Vec<u16> = t.encode_utf16().collect();
+    for n in 2..=3usize {
+        if units.len() < n {
+            continue;
+        }
+        for g in units.windows(n) {
+            let mut h: u32 = 2166136261;
+            for &u in g {
+                h ^= u as u32;
+                h = h.wrapping_mul(16777619);
+            }
+            v[(h as usize) % dim] += if (h >> 8) & 1 == 1 { 1.0 } else { -1.0 };
+        }
+    }
+    let norm = v.iter().map(|x| x * x).sum::<f64>().sqrt();
+    let norm = if norm == 0.0 { 1.0 } else { norm };
+    v.iter().map(|x| x / norm).collect()
+}
+
+/// 余弦相似（向量已归一化时即点积；长度不一致取较短）。
+pub fn cosine(a: &[f64], b: &[f64]) -> f64 {
+    a.iter().zip(b.iter()).map(|(x, y)| x * y).sum()
+}
+
+/// 突破信号词（JS `BREAK_SIGNALS`）。
+const BREAK_SIGNALS: &[&str] = &[
+    "突破",
+    "首次",
+    "终于",
+    "根因",
+    "关键结论",
+    "验证通过",
+    "已解决",
+    "解决了",
+    "打通",
+    "跑通",
+    "定版",
+    "拍板",
+    "决定改为",
+    "推翻",
+    "纠正",
+    "发现原来",
+    "原来是",
+    "瓶颈",
+    "上限突破",
+];
+
+pub(crate) fn has_break_signal(text: &str) -> bool {
+    contains_any(text, BREAK_SIGNALS)
+}
+
+/// 闲聊短句（JS `CHATTER`）：整句只是应答词时不建记忆节点。
+pub fn is_chatter(text: &str) -> bool {
+    let t = text
+        .trim_end_matches(|c: char| matches!(c, '。' | '！' | '!' | '~' | '～') || is_js_space(c));
+    matches!(
+        t,
+        "好的"
+            | "好"
+            | "嗯"
+            | "哦"
+            | "知道了"
+            | "收到"
+            | "谢谢"
+            | "哈哈"
+            | "是的"
+            | "对"
+            | "行"
+            | "可以"
+            | "没问题"
+    )
+}
+
+/// 切句：句末标点（。！？!?；;）后断开并吞掉其后空白，或换行断开；
+/// 每句 trim 后长度（JS length）>= 4 才保留。
+pub fn split_sentences(text: &str) -> Vec<String> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut pieces: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if matches!(c, '。' | '！' | '？' | '!' | '?' | '；' | ';') {
+            cur.push(c);
+            pieces.push(std::mem::take(&mut cur));
+            i += 1;
+            // JS 分隔符 `(?<=[。！？!?；;])\s*`：标点后空白全吞
+            while i < chars.len() && is_js_space(chars[i]) {
+                i += 1;
+            }
+        } else if c == '\n' {
+            pieces.push(std::mem::take(&mut cur));
+            while i < chars.len() && chars[i] == '\n' {
+                i += 1;
+            }
+        } else {
+            cur.push(c);
+            i += 1;
+        }
+    }
+    if !cur.is_empty() {
+        pieces.push(cur);
+    }
+    pieces
+        .iter()
+        .map(|p| js_trim(p).to_string())
+        .filter(|p| js_len(p) >= 4)
+        .collect()
+}
+
+const SENTENCE_KEYWORDS: &[&str] = &[
+    "决定", "确定", "目标", "重要", "关键", "必须", "不要", "方案", "结论", "问题", "修复", "完成",
+    "失败", "成功", "记住", "规则", "阈值", "上限", "选择", "放弃", "改为", "新增", "删除", "因为",
+    "所以", "导致",
+];
+
+/// `[A-Za-z][A-Za-z0-9_+-]{2,}` 是否出现。
+fn has_latin_word(p: &str) -> bool {
+    let chars: Vec<char> = p.chars().collect();
+    for i in 0..chars.len() {
+        if chars[i].is_ascii_alphabetic() {
+            let mut j = i + 1;
+            while j < chars.len()
+                && (chars[j].is_ascii_alphanumeric() || matches!(chars[j], '_' | '+' | '-'))
+            {
+                j += 1;
+            }
+            if j - i - 1 >= 2 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn sentence_score(p: &str, role: &str) -> i64 {
+    let mut sc = 0;
+    if contains_any(p, SENTENCE_KEYWORDS) {
+        sc += 4;
+    }
+    if has_break_signal(p) {
+        sc += 7;
+    }
+    if p.chars().any(|c| c.is_ascii_digit()) {
+        sc += 2;
+    }
+    if has_latin_word(p) {
+        sc += 1;
+    }
+    let len = js_len(p);
+    if (10..=60).contains(&len) {
+        sc += 2;
+    }
+    if role == "user" {
+        sc += 1;
+    }
+    sc
+}
+
+/// 节点总结结果（JS `summarizeNode` 返回值）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct Summary {
+    pub title: String,
+    pub body: String,
+    pub breakthrough: bool,
+    pub score: i64,
+}
+
+/// 总结：保留得分最高的至多 3 句（按原文顺序），突破句必留信号；
+/// 无完整句子时整段作正文。
+pub fn summarize_node(text: &str, role: &str) -> Summary {
+    let parts = split_sentences(text);
+    if parts.is_empty() {
+        return Summary {
+            title: text.chars().take(24).collect(),
+            body: text.to_string(),
+            breakthrough: has_break_signal(text),
+            score: 20,
+        };
+    }
+    let mut ranked: Vec<(usize, i64)> = parts
+        .iter()
+        .enumerate()
+        .map(|(i, p)| (i, sentence_score(p, role)))
+        .collect();
+    ranked.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    let keep: Vec<(usize, i64)> = ranked.iter().take(3).filter(|x| x.1 > 0).copied().collect();
+    let mut chosen = if keep.is_empty() {
+        vec![ranked[0]]
+    } else {
+        keep
+    };
+    chosen.sort_by_key(|x| x.0);
+    let best = ranked[0];
+    let breakthrough = has_break_signal(text);
+    let score = 20.0
+        + (js_len(text) as f64 / 5.0).min(25.0)
+        + (best.1 * 3) as f64
+        + if breakthrough { 18.0 } else { 0.0 }
+        + if role == "user" { 5.0 } else { 0.0 };
+    Summary {
+        title: parts[best.0].chars().take(30).collect(),
+        body: chosen.iter().map(|x| parts[x.0].as_str()).collect(),
+        breakthrough,
+        score: score.min(100.0).round() as i64,
+    }
+}
+
+/// 归一化文本：小写并去掉空白与常见标点（去重/记错比对用）。
+pub fn norm_text(t: &str) -> String {
+    t.to_lowercase()
+        .chars()
+        .filter(|&c| {
+            !is_js_space(c)
+                && !matches!(
+                    c,
+                    '，' | '。'
+                        | '！'
+                        | '？'
+                        | '；'
+                        | '：'
+                        | '、'
+                        | ','
+                        | '.'
+                        | '!'
+                        | '?'
+                        | ';'
+                        | ':'
+                        | '\''
+                        | '"'
+                        | '“'
+                        | '”'
+                        | '‘'
+                        | '’'
+                        | '「'
+                        | '」'
+                        | '『'
+                        | '』'
+                        | '('
+                        | ')'
+                        | '（'
+                        | '）'
+                )
+        })
+        .collect()
+}
+
+/// 文中数字串（`\d+(?:\.\d+)?`）排序后拼接，近重复判定用。
+pub(crate) fn numbers_key(t: &str) -> String {
+    let chars: Vec<char> = t.chars().collect();
+    let mut nums: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i].is_ascii_digit() {
+            let start = i;
+            while i < chars.len() && chars[i].is_ascii_digit() {
+                i += 1;
+            }
+            if i + 1 < chars.len() && chars[i] == '.' && chars[i + 1].is_ascii_digit() {
+                i += 1;
+                while i < chars.len() && chars[i].is_ascii_digit() {
+                    i += 1;
+                }
+            }
+            nums.push(chars[start..i].iter().collect());
+        } else {
+            i += 1;
+        }
+    }
+    nums.sort();
+    nums.join(",")
+}
+
+/// 近重复判定：数字/金额不同 = 不同事实，绝不去重；否则分词集合
+/// （长度 > 1）重合率 >= 0.9 视为近重复。
+pub fn near_dup(a: &str, b: &str) -> bool {
+    if numbers_key(a) != numbers_key(b) {
+        return false;
+    }
+    let set_a: HashSet<String> = tokenize(a).into_iter().filter(|t| js_len(t) > 1).collect();
+    let set_b: HashSet<String> = tokenize(b).into_iter().filter(|t| js_len(t) > 1).collect();
+    if set_a.is_empty() || set_b.is_empty() {
+        return norm_text(a) == norm_text(b);
+    }
+    let inter = set_a.iter().filter(|t| set_b.contains(*t)).count();
+    inter as f64 / set_a.len().min(set_b.len()) as f64 >= 0.9
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tokenize_zh_bigrams_and_stopwords() {
+        let toks = tokenize("青岚计划的预算是3500元");
+        assert!(toks.contains(&"青岚".to_string()));
+        assert!(toks.contains(&"预算".to_string()));
+        assert!(toks.contains(&"3500".to_string()));
+        // 停用单字不入单字词，但二元组跨标点/停用字照常生成（JS 口径）
+        assert!(!toks.contains(&"的".to_string()));
+        assert!(toks.contains(&"划的".to_string()));
+        assert_eq!(tokenize("Hello World_1"), vec!["hello", "world_1"]);
+    }
+
+    #[test]
+    fn embed_local_normalized_and_deterministic() {
+        let a = embed_local("青岚计划的预算是三千五百元", 256);
+        let b = embed_local("青岚计划的预算是三千五百元", 256);
+        assert_eq!(a.len(), 256);
+        assert_eq!(a, b);
+        let norm: f64 = a.iter().map(|x| x * x).sum::<f64>().sqrt();
+        assert!((norm - 1.0).abs() < 1e-9);
+        let same = cosine(&a, &embed_local("青岚计划预算三千五百", 256));
+        let diff = cosine(&a, &embed_local("量子色动力学格点计算", 256));
+        assert!(same > diff, "same={same} diff={diff}");
+        assert!(embed_local("x", 0).is_empty());
+    }
+
+    #[test]
+    fn summarize_keeps_key_sentences_and_breakthrough() {
+        let s = summarize_node(
+            "今天天气不错大家聊聊。决定把青岚计划的预算定为三千五百元，负责人是陈晓峰。根因终于找到，验证通过已解决。随便说说而已啦。",
+            "user",
+        );
+        assert!(s.body.contains("预算定为三千五百元"), "body={}", s.body);
+        assert!(s.breakthrough);
+        assert!(s.score > 50, "score={}", s.score);
+        let empty = summarize_node("短", "user");
+        assert_eq!(empty.score, 20);
+        assert_eq!(empty.body, "短");
+    }
+
+    #[test]
+    fn near_dup_numbers_must_match() {
+        assert!(near_dup(
+            "青岚计划的预算是三千五百元已经确认",
+            "青岚计划的预算是三千五百元已经确认"
+        ));
+        // 数字不同绝不去重（模板相近的预算节点不能误杀）
+        assert!(!near_dup(
+            "青岚计划的预算是3500元已经确认记录在案",
+            "青岚计划的预算是8200元已经确认记录在案"
+        ));
+        assert!(!near_dup("青岚计划预算确认", "雾桥项目地点报告厅"));
+    }
+
+    #[test]
+    fn chatter_and_norm() {
+        assert!(is_chatter("好的。"));
+        assert!(is_chatter("谢谢！"));
+        assert!(!is_chatter("好的，预算是三千"));
+        assert_eq!(norm_text("青岚 计划，预算：3500元。"), "青岚计划预算3500元");
+    }
+}
