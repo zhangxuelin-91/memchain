@@ -1617,6 +1617,9 @@ $('#hintInput').addEventListener('keydown',async e=>{if(e.key==='Enter')injectHi
 const _openGraph=openGraph;
 openGraph=function(){
   const sess=cur();if(!sess){toast('先创建一个对话');return}
+  // 先提炼再加起点：起点先入会让原 openGraph 的「无节点才索引」失效，
+  // 无模型会话打开控制台只剩一个起点、记忆点不生成。
+  if(!sess.nodes.length&&sess.messages.length)indexSession(sess);
   if(!sess.nodes.find(n=>n.kind.includes('起点'))){
     sess.nodes.unshift({id:uid(),title:sess.title,body:'对话起点',kind:'起点',parent:null,x:0,y:0});
     const first=sess.nodes[1];if(first&&!first.parent)first.parent=sess.nodes[0].id;
@@ -1650,9 +1653,9 @@ function semanticKeys(text){
     if([...w].some(c=>stop.has(c)))return;freq[w]=(freq[w]||0)+1});
   return Object.entries(freq).sort((a,b)=>b[1]-a[1]).slice(0,5).map(x=>x[0]);
 }
-function keyPointOf(text){
+function keySentenceOf(text){
   const parts=text.split(/[。！？；\n]/).map(x=>x.trim()).filter(x=>x.length>=4);
-  if(!parts.length)return text.slice(0,24);
+  if(!parts.length)return text.trim();
   let best=parts[0],bestScore=-1;
   parts.forEach(p=>{
     let sc=0;
@@ -1661,8 +1664,9 @@ function keyPointOf(text){
     if(p.length>=10&&p.length<=42)sc+=2;
     if(sc>bestScore){bestScore=sc;best=p}
   });
-  return best.slice(0,30);
+  return best;
 }
+function keyPointOf(text){return keySentenceOf(text).slice(0,30)}
 function importanceOf(text){
   let sc=30;
   KEY_SIGNALS.forEach(k=>{if(text.includes(k))sc+=9});
@@ -1676,11 +1680,13 @@ function slcLayer(index,total){
   if(fromEnd<12)return 'L2';
   return 'L3';
 }
-/* 从对话生成记忆点：不是搬运原文，而是提炼关键点+标签+语义键 */
-function memoryPoint(text,role,index,total,parentId){
+/* 从对话生成记忆点：标题=关键句截断，正文=关键句全文（不是模板说明，
+   否则同步到 sidecar 后检索只能命中标题、控制台编辑的也是空话）。
+   id 按会话+消息序号确定：重建时同 id 覆盖，不在库里累积孤儿节点。 */
+function memoryPoint(text,role,index,total,parentId,sessId){
   const imp=importanceOf(text);
-  return {id:uid(),title:keyPointOf(text),
-    body:role==='user'?'用户关键输入的提炼，原文保留在事件流中，SLC 按层供给。':'模型输出的关键结论提炼，原文保留在事件流中。',
+  return {id:'mp-'+sessId+'-'+index,title:keyPointOf(text),
+    body:keySentenceOf(text),
     kind:imp>=55?'TAG 关键点':'RAG 语义点',
     tags:extractTags(text),keys:semanticKeys(text),
     layer:slcLayer(index,total),score:imp,
@@ -1689,10 +1695,13 @@ function memoryPoint(text,role,index,total,parentId){
 }
 function rebuildMemory(sess){
   const manual=sess.nodes.filter(n=>n.kind.includes('Hint')||n.kind.includes('起点')||n.kind==='手动节点');
+  const editedById={};sess.nodes.forEach(n=>{if(n.edited)editedById[n.id]=n});
   const pts=[];let parent=null;
   sess.messages.forEach((m,i)=>{
     if(m.text.length<4)return;
-    const p=memoryPoint(m.text,m.role,i,sess.messages.length,parent);
+    const p=memoryPoint(m.text,m.role,i,sess.messages.length,parent,sess.id);
+    const old=editedById[p.id];
+    if(old){p.title=old.title;p.body=old.body;p.tags=old.tags;p.kind=old.kind;p.layer=old.layer;p.edited=true}
     pts.push(p);parent=p.id;
   });
   sess.nodes=[...manual.filter(n=>n.kind.includes('起点')),...pts,
@@ -3718,6 +3727,62 @@ main{grid-template-columns:var(--lw,292px) 1fr var(--rw,330px)}
   const _save=save;
   save=function(){_save();pushState()};
 
+  /* 链式控制台与 sidecar 节点同步：extract 落库的节点要进图谱/右栏，
+     控制台编辑/删除要立即打 nodes API（不等 600ms 防抖的 state 同步），
+     否则图谱与检索各看一份、删掉的节点检索里还在。 */
+  async function mcSyncNodes(sess){
+    if(!sidecar||!sess)return;
+    const r=await api('/api/memory/nodes?sessionId='+encodeURIComponent(sess.id));
+    const d=await r.json();if(!d.ok)return;
+    const byId={};sess.nodes.forEach(n=>byId[n.id]=n);
+    for(const bn of d.nodes||[]){
+      let tags=[],keys=[];
+      try{tags=JSON.parse(bn.tags||'[]')}catch(e){}
+      try{keys=JSON.parse(bn.sem_keys||'[]')}catch(e){}
+      const shape={id:bn.id,title:bn.title,body:bn.body,kind:bn.kind,tags,keys,
+        score:bn.score,layer:bn.layer,parent:bn.parent,created:bn.created,
+        source:String(bn.kind).includes('RAG')?'RAG 语义召回':'TAG 因果链'};
+      if(byId[bn.id])Object.assign(byId[bn.id],shape);
+      else{sess.nodes.push(Object.assign({x:0,y:0},shape));byId[bn.id]=sess.nodes[sess.nodes.length-1]}
+    }
+    sess.nodes.sort((a,b)=>(a.kind.includes('起点')?-1:b.kind.includes('起点')?1:(a.created||0)-(b.created||0)));
+  }
+  window.mcSyncNodes=mcSyncNodes;
+  const _openGraphV38=openGraph;
+  openGraph=function(){
+    const sess=cur();
+    // 先同步后端 extract 节点再打开：前端节点为空时若先提炼，会与后端
+    // extract 节点同消息重复两份；同步后仍无节点才走前端提炼。
+    if(sidecar&&sess)mcSyncNodes(sess).catch(()=>{}).then(()=>_openGraphV38());
+    else _openGraphV38();
+  };
+  function wrapNodeSave(btnId){
+    const btn=document.querySelector(btnId);if(!btn)return;
+    const prev=btn.onclick;
+    btn.onclick=async e=>{
+      const id=selNode;
+      if(prev)await prev(e);
+      const sess=cur(),n=sess&&sess.nodes.find(x=>x.id===id);
+      if(!n)return;
+      n.edited=true;save();
+      if(sidecar)try{await api('/api/memory/nodes/'+encodeURIComponent(id),
+        {method:'PATCH',body:JSON.stringify({title:n.title,body:n.body,tags:n.tags||[],
+          keys:n.keys||[],kind:n.kind,layer:n.layer||'L1'})})}catch(err){}
+    };
+  }
+  function wrapNodeDelete(btnId){
+    const btn=document.querySelector(btnId);if(!btn)return;
+    const prev=btn.onclick;
+    btn.onclick=async e=>{
+      const id=selNode;
+      if(prev)await prev(e);
+      if(sidecar&&id)try{await api('/api/memory/nodes/'+encodeURIComponent(id),
+        {method:'DELETE'})}catch(err){}
+    };
+  }
+  wrapNodeSave('#gsSave');wrapNodeSave('#neSave');
+  wrapNodeDelete('#gsDel');wrapNodeDelete('#neDel');
+
   /* 提供商保存时把密钥送 sidecar 凭据文件（前端只留尾号） */
   document.addEventListener('click',e=>{
     if(e.target.id!=='mpSave'||!sidecar)return;
@@ -3804,9 +3869,10 @@ main{grid-template-columns:var(--lw,292px) 1fr var(--rw,330px)}
       asst.text='调用失败：'+e.message+'\n消息已保存在本机对话中，修好配置后重新发送即可。';
       toast('调用失败，原因已写在回复里');
     }
-    /* 记忆沉淀：sidecar 提炼落库 */
+    /* 记忆沉淀：sidecar 提炼落库，并把节点同步回控制台图谱/右栏 */
     try{await api('/api/memory/extract',{method:'POST',
-      body:JSON.stringify({sessionId:sess.id})})}catch(e){}
+      body:JSON.stringify({sessionId:sess.id})});
+      await mcSyncNodes(sess);}catch(e){}
     save();renderAll();
   }
   const sendBtn=$('#sendBtn');

@@ -1,6 +1,6 @@
 {
-  "version": "0.3.1",
-  "packageUrl": "package-0.3.1.json",
-  "sha256": "2790bfc963e9a8cccc0717be75c2bc259b87a6bfc96fc75f5bdc35e68436b076",
-  "notes": "检索改进+Rust核心接入+发信配置入口"
+  "version": "0.3.2",
+  "packageUrl": "package-0.3.2.json",
+  "sha256": "3de231f39ca1139f1da86d6dbe29b4afa1033c61650550399ef10e83c8238244",
+  "notes": "核查修复+检索优化:难版命中100%/链式顺序100%/SLC预取真实计数/插件沙箱加固/控制台同步"
 }
