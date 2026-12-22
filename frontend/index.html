@@ -1815,8 +1815,12 @@ function renderSidePages(){
     $('#hintList').appendChild(d);
   });
   const log=$('#logList');log.innerHTML='';
+  const byIdL={};sess.nodes.forEach(x=>byIdL[x.id]=x);
+  const depthL=n=>{let d=0,p=n;const seen=new Set();
+    while(p&&p.parent&&byIdL[p.parent]&&!seen.has(p.id)){seen.add(p.id);d++;p=byIdL[p.parent]}return d};
   sess.nodes.forEach((n,i)=>{
     const d=document.createElement('div');d.className='log-item';
+    d.style.marginLeft=Math.min(depthL(n),6)*18+'px';d.dataset.depth=depthL(n);
     d.innerHTML=`<span class="log-dot ${n.kind.includes('RAG')?'rag':''}"></span>
       <div style="min-width:0"><b style="font-size:12px"></b>
       <div style="font-size:13px;margin-top:2px"></div>
@@ -2498,7 +2502,7 @@ function setPageRender(){
       '<div style="text-align:center;padding:26px 0">'+
       '<img src="'+document.querySelector('.logo img').src+'" style="width:72px;height:72px;border-radius:18px">'+
       '<h3 style="margin-top:16px">忆链 MemChain</h3>'+
-      '<p class="desc">换模型，不换记忆<br>基于 DeepSeek Harness 底座 · TAG+RAG+SLC 分层记忆<br>版本 <span id=\"appVer\">0.3.9</span></p></div>'+
+      '<p class="desc">换模型，不换记忆<br>基于 DeepSeek Harness 底座 · TAG+RAG+SLC 分层记忆<br>版本 <span id=\"appVer\">0.3.10</span></p></div>'+
       row('检查更新','发现新版自动下载更新，数据保留', '<button class="chip-btn" id="checkUpdate">检查</button>')+
       row('更新通道','调试：10 秒轮询实时更新；正式：30 分钟轮询',
         '<select id="updateChannel" class="model-sel"><option value="stable">正式通道</option><option value="debug">调试通道</option></select>')+
@@ -3036,9 +3040,18 @@ main{grid-template-columns:var(--lw,292px) 1fr var(--rw,330px)}
         else id=area.querySelector('#mpPick').value;
         const key=area.querySelector('#mpKey').value.trim();
         const models=area.querySelector('#mpModels').value.split(/[,，\n]/).map(x=>x.trim()).filter(Boolean);
+        const modelCtx={...(cfg.modelCtx||{})};
+        area.querySelectorAll('.model-cfg').forEach(pane=>{
+          const inp=pane.querySelector('[data-ctx]');
+          const raw=inp?inp.value.trim():'';
+          if(!raw)return;
+          const m=raw.match(/^(\d+(?:\.\d+)?)\s*([kKmM])?$/);
+          if(m)modelCtx[pane.dataset.cfgpane]=Math.round(parseFloat(m[1])*
+            (m[2]?(m[2].toLowerCase()==='m'?1000000:1000):1));
+        });
         DB.providers[id]={custom:!!isCustom,
           baseUrl:isCustom?area.querySelector('#mpUrl').value.trim():'',
-          models:models.length?models:[id],
+          models:models.length?models:[id],modelCtx,
           keyRef:key?'…'+key.slice(-4):(cfg.keyRef||'')};
         save();refreshModelSel();setPageRender();toast('已保存 '+id);
       };
@@ -3143,7 +3156,7 @@ main{grid-template-columns:var(--lw,292px) 1fr var(--rw,330px)}
           '<input type="checkbox" data-fetched="'+id+'" checked><span>'+id+'</span>'+
           '<button type="button" class="cfg" data-cfg="'+id+'">设置 ▾</button></label>'+
           '<div class="model-cfg" data-cfgpane="'+id+'">'+
-          '<div><label>上下文窗口</label><input placeholder="提供商默认"></div>'+
+          '<div><label>上下文窗口</label><input data-ctx placeholder="提供商默认，如 128000 或 128k"></div>'+
           '<div><label>最大输出 token</label><input placeholder="提供商默认"></div>'+
           '<div><label>输入类型</label><select><option>文本</option><option>文本+图片</option></select></div>'+
           '<div><label>推理等级</label><select><option>支持</option><option>不支持</option></select></div>'+
@@ -4086,15 +4099,26 @@ main{grid-template-columns:var(--lw,292px) 1fr var(--rw,330px)}
           anc.length?'继承自 '+anc.map(a=>'「'+esc(a.title)+'」').join(' ← '):''}${
           anc.length&&g?' · ':''}${g?'共享组「'+esc(g.name)+'」'+g.members.length+' 个对话':''}</div>`
       :'';
-    chain.innerHTML=head+nodes.map((n,i)=>`<div class="node" data-i="${i}">
+    // 树形排布（石堆式）：父在上、子缩进挂在父下，DFS 顺序
+    const byIdT={};nodes.forEach(n=>byIdT[n.id]=n);
+    const kidsT={};nodes.forEach(n=>{const par=n.parent&&byIdT[n.parent]?n.parent:'__root';
+      (kidsT[par]=kidsT[par]||[]).push(n)});
+    const orderedT=[],seenT=new Set();
+    const walkT=(list,depth)=>{(list||[]).forEach(n=>{
+      if(seenT.has(n.id))return;seenT.add(n.id);
+      orderedT.push({n,depth});walkT(kidsT[n.id],depth+1)})};
+    walkT(kidsT.__root,0);
+    nodes.forEach(n=>{if(!seenT.has(n.id))orderedT.push({n,depth:0})});
+    chain.innerHTML=head+orderedT.map(({n,depth},i)=>`<div class="node${depth?' tree-kid':''}" data-i="${i}" data-depth="${depth}" style="margin-left:${Math.min(depth,6)*20}px">
       <span class="pt"></span><div class="card"><b><em>TAG#${i+1}</em><span></span></b>
-      <p></p><div class="meta"><span>${esc(n.kind||'')}</span>${
+      <p></p><div class="meta"><span>${esc(n.kind||'')}</span><span class="src">${depth?'第 '+(depth+1)+' 层':'链首'}</span>${
         n.inherited?'<span class="src">来源「'+esc(n.sourceTitle)+'」</span>':''}
       </div></div></div>`).join('');
     chain.querySelectorAll('.node').forEach((el,i)=>{
-      el.querySelector('b span').textContent=nodes[i].title;
-      el.querySelector('p').textContent=nodes[i].body;
-      el.onclick=()=>selectGraphNode(nodes[i].id,true);
+      const n=orderedT[i].n;
+      el.querySelector('b span').textContent=n.title;
+      el.querySelector('p').textContent=n.body;
+      el.onclick=()=>selectGraphNode(n.id,true);
     });
     $('#nodeEdit').style.display='none';
   };
@@ -5380,6 +5404,207 @@ body.mc-tauri header{padding-right:118px}
   document.addEventListener('click',e=>{
     if(e.target.id==='checkUpdate'||e.target.id==='updateRepoSave')
       setTimeout(refreshUpdateStatus,1200)},true);
+})();
+</script>
+
+<style>
+/* v45: 对话气泡 用户右/Agent 左，深浅色区分 */
+.msg{display:flex;flex-direction:column;align-items:flex-start;margin:0 0 22px}
+.msg.user{align-items:flex-end}
+.msg .who{margin-bottom:6px;padding:0 4px}
+.msg.user .who{flex-direction:row-reverse}
+.msg .body{padding:12px 16px;border-radius:18px;border-bottom-left-radius:6px;
+  background:var(--panel);border:1px solid var(--line);max-width:min(78%,640px);
+  width:fit-content;padding-left:16px}
+.msg.user .body{background:var(--ink);color:var(--on-accent);border-color:var(--ink);
+  border-bottom-left-radius:18px;border-bottom-right-radius:6px}
+.msg .body p{margin:0;white-space:pre-wrap;word-break:break-word}
+.msg.user .body code{background:color-mix(in srgb,var(--on-accent) 18%,transparent);
+  color:inherit;border-color:transparent}
+.msg .msg-actions{padding:0 4px}
+.msg.user .msg-actions{flex-direction:row-reverse}
+.msg .memref,.msg .tool,.msg .typing{padding-left:4px;margin-left:0;max-width:min(88%,640px)}
+@media (max-width:720px){.msg .body{max-width:88%}.msg .body{padding-left:14px}}
+
+/* v45: 文字选中收紧——只有对话正文与输入框可选中，其余界面一律不可选 */
+/* 特异性压过旧 v44 的 .node .card p / #memBody 等可选规则 */
+:root:root body,:root:root body *{
+  -webkit-user-select:none!important;user-select:none!important}
+:root:root body #thread .msg .body,:root:root body #thread .msg .body *,
+:root:root body input,:root:root body textarea,
+:root:root body [contenteditable="true"]{
+  -webkit-user-select:text!important;user-select:text!important}
+
+/* v45: 节点颜色图例横排进控制台上方标题栏 */
+#graphLegend{position:static!important;transform:none!important;display:flex!important;
+  flex-wrap:wrap;align-items:center;gap:5px 14px;flex-basis:100%;order:20;
+  background:none;border:none;box-shadow:none;padding:2px 2px 0;
+  font-size:12px;line-height:1.5}
+#graphLegend .lg-item{display:inline-flex;align-items:center;gap:6px;white-space:nowrap}
+#graphLegend i{width:12px;height:12px;margin:0;flex:none}
+#graphLegend .lg-title{font-weight:850;letter-spacing:1px}
+@media (max-width:820px){#graphLegend{display:flex!important;flex-wrap:nowrap;
+  overflow-x:auto;padding-bottom:4px;-webkit-overflow-scrolling:touch}}
+
+/* v45: 右栏记忆树形缩进连接线 */
+#chain .node{position:relative}
+#chain .node.tree-kid::before{content:'';position:absolute;left:-13px;top:0;
+  width:11px;height:22px;border-left:1.5px solid var(--line2);
+  border-bottom:1.5px solid var(--line2);border-bottom-left-radius:8px}
+.gedge{marker-end:url(#mcArrow)}
+</style>
+<script>
+/* v45: SLC 按模型窗口 / 图例进标题栏 / 石堆式整洁树布局 */
+(function(){
+const $q=s=>document.querySelector(s);
+
+/* ---------- SLC 上下文条：按当前模型最大上下文窗口 ---------- */
+const VENDOR_WINDOW={deepseek:128000,kimi:128000,moonshot:128000,zhipu:128000,
+  glm:128000,qwen:128000,openai:128000,anthropic:200000,google:1000000,
+  'google-vertex':1000000,gemini:1000000,xai:128000,mistral:128000,
+  minimax:1000000,siliconflow:128000,openrouter:128000,fireworks:128000,
+  together:128000,groq:128000,huggingface:128000,azure:128000,
+  'amazon-bedrock':200000,bedrock:200000,volcengine:128000,ollama:128000,
+  'cloudflare-ai-gateway':128000,'cloudflare-workers-ai':128000,
+  cerebras:128000,baseten:128000,'github-copilot':128000,'ant-ling':128000};
+function modelWindow(){
+  if(!DB.model)return null;
+  const parts=DB.model.split(' / ');
+  const provider=(parts[0]||'').trim(),model=(parts.slice(1).join(' / ')||'').trim();
+  const cfg=(DB.providers||{})[provider]||{};
+  const configured=(cfg.modelCtx&&cfg.modelCtx[model])||cfg.contextWindow;
+  if(configured>0)return{window:configured,provider,model,src:'模型配置'};
+  const m=model.toLowerCase();
+  let win=null;
+  if(/gemini/.test(m))win=1000000;
+  else if(/claude/.test(m))win=200000;
+  else if(/gpt-5/.test(m))win=400000;
+  else if(/\bo[13]\b/.test(m))win=200000;
+  else if(/qwen.*(1m|long)/.test(m))win=1000000;
+  else if(/kimi.*(256|k2)/.test(m))win=256000;
+  if(!win)win=VENDOR_WINDOW[provider.toLowerCase()]||128000;
+  return{window:win,provider,model,src:'厂商默认'};
+}
+window.mcModelWindow=modelWindow;
+const fmtTok=n=>n>=1000000?(Math.round(n/100000)/10)+'M'
+  :n>=1000?Math.round(n/1000)+'k':String(n);
+function updateCtxBar(){
+  const num=$q('#ctxNum');if(!num)return;
+  const sess=cur();
+  const msgs=sess?sess.messages:[];
+  const tok=list=>Math.ceil(list.reduce((a,m)=>a+(m.text||'').length,0)*0.6);
+  const used=tok(msgs);
+  const mw=modelWindow();
+  const l1=tok(msgs.slice(-4)),l2=tok(msgs.slice(-12,-4)),
+        l3=Math.max(0,used-l1-l2);
+  const track=document.querySelector('.ctxbar .track');
+  if(!mw){
+    num.textContent='未接入模型 · 已用约 '+fmtTok(used)+' token';
+    if(track)track.querySelectorAll('i').forEach(i=>i.style.width='0%');
+  }else{
+    const pct=Math.min(100,Math.round(used/mw.window*1000)/10);
+    num.textContent=mw.model+' · 已用约 '+fmtTok(used)+' / '+fmtTok(mw.window)+
+      '（'+pct+'%）';
+    num.title='上下文窗口 '+mw.window.toLocaleString()+' token（'+mw.src+
+      '）· SLC 一级近期原文 / 二级摘要 / 三级全量索引';
+    if(track){
+      const w=v=>Math.min(100,v/mw.window*100)+'%';
+      track.querySelector('.l1').style.width=w(l1);
+      track.querySelector('.l2').style.width=w(l2);
+      track.querySelector('.l3').style.width=w(l3);
+    }
+  }
+  const legendSpans=document.querySelectorAll('.ctxbar .legend span');
+  const last=legendSpans[legendSpans.length-1];
+  if(last&&sess)last.textContent=sess.nodes&&sess.nodes.length?
+    '记忆 '+sess.nodes.length+' 节点':'暂无记忆';
+}
+window.mcUpdateCtxBar=updateCtxBar;
+const _renderThread=renderThread;
+renderThread=function(){_renderThread();updateCtxBar()};
+let ctxSig='';
+setInterval(()=>{
+  const sess=cur();
+  const sig=(DB.model||'')+'|'+(sess?sess.id+':'+sess.messages.length+':'+
+    sess.messages.reduce((a,m)=>a+(m.text||'').length,0):'');
+  if(sig!==ctxSig){ctxSig=sig;updateCtxBar()}
+},700);
+updateCtxBar();
+
+/* ---------- 图例：9 类颜色横排进标题栏 ---------- */
+const legend=$q('#graphLegend'),bar=$q('#graphBar');
+if(legend&&bar){
+  const KC=window.mcKindColor||{};
+  legend.innerHTML='<span class="lg-title">节点颜色</span>'+
+    Object.entries(KC).map(([k,v])=>
+      '<span class="lg-item"><i style="border:2.6px '+
+      (k==='rag'||k==='intent'?'dashed':'solid')+' '+v.c+
+      ';background:color-mix(in srgb,'+v.c+' 22%,var(--panel))"></i>'+
+      v.label+'</span>').join('')+
+    '<span class="lg-item" style="color:var(--muted)">红点 ! = 曾记错已纠正</span>'+
+    '<span class="lg-item" style="color:var(--muted)">SLC：L1 原文 · L2 摘要 · L3 向量索引</span>';
+  bar.appendChild(legend);
+}
+
+/* ---------- 石堆式整洁树布局：origin→goal，父居中于子，层级排布 ---------- */
+layoutGraph=function(){
+  const sess=cur();if(!sess)return;
+  const nodes=sess.nodes,byId={};nodes.forEach(n=>byId[n.id]=n);
+  const kids={};nodes.forEach(n=>{
+    const par=n.parent&&byId[n.parent]&&n.parent!==n.id?n.parent:'__root';
+    (kids[par]=kids[par]||[]).push(n)});
+  const kindRank=n=>String(n.kind).includes('起点')?0:
+    String(n.kind).includes('目标')?2:1;
+  Object.values(kids).forEach(list=>list.sort((a,b)=>kindRank(a)-kindRank(b)));
+  const tb=($q('#layoutMode')||{}).value==='tb';
+  let slot=0;const seen=new Set();
+  const place=(n,depth)=>{
+    if(seen.has(n.id))return n._slot??slot;
+    seen.add(n.id);
+    const cs=(kids[n.id]||[]).filter(c=>!seen.has(c.id));
+    let s;
+    if(!cs.length)s=slot++;
+    else{const ss=cs.map(c=>place(c,depth+1));s=(ss[0]+ss[ss.length-1])/2}
+    n._slot=s;
+    if(tb){n.x=150+s*235;n.y=115+depth*180}
+    else{n.x=150+depth*255;n.y=95+s*122}
+    return s;
+  };
+  (kids.__root||[]).forEach(n=>place(n,0));
+  nodes.forEach(n=>{if(!seen.has(n.id))place(n,0)});
+};
+function fitGraphView(){
+  const sess=cur(),canvas=$q('#graphCanvas');
+  if(!sess||!sess.nodes.length||!canvas)return;
+  const xs=sess.nodes.map(n=>n.x),ys=sess.nodes.map(n=>n.y);
+  const minX=Math.min(...xs)-90,maxX=Math.max(...xs)+90;
+  const minY=Math.min(...ys)-80,maxY=Math.max(...ys)+80;
+  const W=canvas.clientWidth||900,H=canvas.clientHeight||600;
+  const k=Math.max(.18,Math.min(1,(W-30)/(maxX-minX),(H-30)/(maxY-minY)));
+  view={k,x:(W-(maxX-minX)*k)/2-minX*k,y:(H-(maxY-minY)*k)/2-minY*k};
+}
+/* 边箭头（因果方向 origin→goal） */
+const svg=$q('#graphSvg');
+if(svg&&!$q('#mcArrow')){
+  const defs=document.createElementNS('http://www.w3.org/2000/svg','defs');
+  defs.innerHTML='<marker id="mcArrow" viewBox="0 0 10 10" refX="9" refY="5" '+
+    'markerWidth="7" markerHeight="7" orient="auto-start-reverse">'+
+    '<path d="M0,0 L10,5 L0,10 z" fill="context-stroke"></path></marker>';
+  svg.insertBefore(defs,svg.firstChild);
+}
+/* 打开控制台 / 点适配：清掉旧钉住坐标，按树重排并适配画布 */
+const _openGraph45=openGraph;
+openGraph=function(){
+  _openGraph45();
+  const sess=cur();if(!sess)return;
+  sess.nodes.forEach(n=>n.pinnedPos=false);
+  layoutGraph();fitGraphView();drawGraph();
+};
+const fitBtn=$q('#graphFit');
+if(fitBtn)fitBtn.addEventListener('click',()=>{
+  const sess=cur();if(sess)sess.nodes.forEach(n=>n.pinnedPos=false);
+  setTimeout(()=>{layoutGraph();fitGraphView();drawGraph()},0);
+},true);
 })();
 </script>
 </body>
