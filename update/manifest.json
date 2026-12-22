@@ -1,6 +1,6 @@
 {
-  "version": "0.3.3",
-  "packageUrl": "package-0.3.3.json",
-  "sha256": "0769fb4b2a02dac649f6cb6a4276afbbdedf4947c93413db646aa7667c3e34db",
-  "notes": "链式控制台石堆重做:记忆页签/突破节点/底部模型语义修改/节点总结可靠性"
+  "version": "0.3.4",
+  "packageUrl": "package-0.3.4.json",
+  "sha256": "c53625a3015635d2ebbddb61beeb1452ded29cb1022a218697731e637c841bae",
+  "notes": "节点分颜色+图例+记错本检索拦截纠正优先"
 }

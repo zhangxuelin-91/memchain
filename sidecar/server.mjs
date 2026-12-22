@@ -21,7 +21,7 @@ const here = dirname(fileURLToPath(import.meta.url));
 const root = join(here, '..', 'frontend');
 const dataDir = process.env.MEMCHAIN_DATA_DIR || join(here, '..', 'data');
 const port = +(process.env.MEMCHAIN_PORT || 17890);
-const VERSION = '0.3.3';
+const VERSION = '0.3.4';
 const workspaceRoot = resolve(process.env.MEMCHAIN_WORKSPACE || join(here, '..', 'workspace'));
 const DEFAULT_GITHUB_REPO = 'zhangxuelin-91/memchain';
 const updateUrl = process.env.MEMCHAIN_UPDATE_URL
@@ -45,6 +45,9 @@ key_tail TEXT DEFAULT '', custom INTEGER DEFAULT 0, updated INTEGER);
 CREATE TABLE IF NOT EXISTS plugins(name TEXT PRIMARY KEY, version TEXT DEFAULT '', manifest TEXT DEFAULT '{}',
 enabled INTEGER DEFAULT 1, installed_at INTEGER);
 CREATE TABLE IF NOT EXISTS kv(k TEXT PRIMARY KEY, v TEXT);
+CREATE TABLE IF NOT EXISTS mistakes(id TEXT PRIMARY KEY, node_id TEXT, session_id TEXT,
+wrong TEXT, correct TEXT DEFAULT '', source TEXT DEFAULT '', created INTEGER);
+CREATE INDEX IF NOT EXISTS idx_mistake_node ON mistakes(node_id, created);
 CREATE INDEX IF NOT EXISTS idx_msg_sess ON messages(session_id, id);
 CREATE INDEX IF NOT EXISTS idx_node_sess ON nodes(session_id, created);
 `);
@@ -605,6 +608,101 @@ function corpusOf(sessionIds) {
   return c;
 }
 
+// ---------- 记错本：纠正过的错误不再重犯 ----------
+// 写入：节点被手动修改/语义修改推翻旧内容、或用户明确否定时，
+// 旧错误句与纠正句成对入本（错在哪/正确是什么/来源对话/时间）。
+// 检索：查询命中错误说法时，含错误内容的节点降权拦截，纠正后节点
+// 优先返回并带 correction 标注，注入对话时提示「曾记错已纠正」。
+let mistakesCache = null;
+function listMistakes() {
+  if (!mistakesCache)
+    mistakesCache = db.prepare('SELECT * FROM mistakes ORDER BY created DESC LIMIT 2000').all();
+  return mistakesCache;
+}
+function recordMistake({ nodeId = null, sessionId = null, wrong, correct = '', source = '' }) {
+  wrong = String(wrong || '').trim(); correct = String(correct || '').trim();
+  if (!wrong || normText(wrong) === normText(correct)) return null;
+  const dup = db.prepare('SELECT id FROM mistakes WHERE node_id IS ? AND wrong=? AND correct=?')
+    .get(nodeId, wrong, correct);
+  if (dup) return null;
+  const row = { id: 'mk-' + Date.now().toString(36) + randomBytes(3).toString('hex'),
+    node_id: nodeId, session_id: sessionId, wrong, correct, source, created: Date.now() };
+  db.prepare('INSERT INTO mistakes(id,node_id,session_id,wrong,correct,source,created) VALUES(?,?,?,?,?,?,?)')
+    .run(row.id, row.node_id, row.session_id, row.wrong, row.correct, row.source, row.created);
+  mistakesCache = null;
+  return row;
+}
+// 修改前后句级 diff：被删/被改的旧句=错误，新增句=纠正；纯补充不记错
+function recordEditMistake(node, newBody, source) {
+  const oldBody = String(node.body || ''), next = String(newBody || '');
+  if (normText(oldBody) === normText(next)) return null;
+  const oldS = splitSentences(oldBody), newS = splitSentences(next);
+  const newNorm = new Set(newS.map(normText)), oldNorm = new Set(oldS.map(normText));
+  const wrongS = oldS.filter(x => !newNorm.has(normText(x)));
+  const correctS = newS.filter(x => !oldNorm.has(normText(x)));
+  if (!wrongS.length) return null; // 纯补充/追加不是记错
+  return recordMistake({ nodeId: node.id, sessionId: node.session_id,
+    wrong: wrongS.join(''), correct: correctS.join(''), source });
+}
+// 错误说法独有信号：错误句里有、纠正句里没有的值（数字/英文词/中文二元组）
+function mistakeSignals(m) {
+  const vals = t => new Set([...String(t).matchAll(/\d+(?:\.\d+)?|[a-zA-Z][a-zA-Z0-9_+-]{1,}/g)]
+    .map(x => x[0].toLowerCase()));
+  const wv = vals(m.wrong), cv = vals(m.correct);
+  const strong = [...wv].filter(v => !cv.has(v));
+  const wt = new Set(tokenize(m.wrong).filter(t => t.length > 1));
+  const ct = new Set(tokenize(m.correct).filter(t => t.length > 1));
+  const weak = [...wt].filter(t => !ct.has(t));
+  return { strong, weak };
+}
+// 检索时应用记错本：scored 已排序未截断；返回调整后的列表
+function applyMistakes(q, scored, corpus, sessionIds, limit) {
+  const all = listMistakes().filter(m =>
+    !sessionIds || !m.session_id || sessionIds.has(m.session_id));
+  if (!all.length) return scored;
+  const qNorm = normText(q);
+  const byId = new Map(scored.map(x => [x.id, x]));
+  const inject = [];
+  for (const m of all) {
+    const { strong, weak } = mistakeSignals(m);
+    // 查询是否在问错误说法：独有值逐字出现，或错误句二元组高覆盖
+    const strongHit = strong.some(v => qNorm.includes(v));
+    const weakHit = weak.length >= 3 &&
+      weak.filter(t => q.includes(t)).length / weak.length >= 0.6;
+    const queryHitsWrong = strongHit || weakHit;
+    // 含错误内容的节点：正文逐字含错误独有值且不是纠正节点本身 → 拦截降权
+    for (const x of scored) {
+      if (x.id === m.node_id) continue;
+      const bodyNorm = normText(x.body);
+      // 错误句与纠正句常只差一个值：独有值在正文 + 错误句词面高重合即含错误
+      const wrongToks = tokenize(m.wrong).filter(t => t.length > 1);
+      const overlap = wrongToks.length
+        ? wrongToks.filter(t => x.body.includes(t)).length / wrongToks.length : 0;
+      const containsWrong = strong.length
+        ? strong.some(v => v.length >= 3 && bodyNorm.includes(v)) && overlap >= 0.15
+        : normText(m.wrong).length >= 6 && bodyNorm.includes(normText(m.wrong).slice(0, 24));
+      if (containsWrong && (queryHitsWrong || strong.length)) {
+        x.rank = +(x.rank * 0.12).toFixed(3);
+        x.mistakeBlocked = { wrong: m.wrong, correct: m.correct };
+      }
+    }
+    if (!queryHitsWrong) continue;
+    // 纠正后节点优先：已在结果中则加权标注；不在则从语料注入
+    const corr = m.node_id ? byId.get(m.node_id) : null;
+    if (corr) {
+      corr.rank = +(corr.rank * 1.8 + 2).toFixed(3);
+      corr.correction = { wrong: m.wrong, correct: m.correct, source: m.source };
+    } else if (m.node_id && corpus.byId.has(m.node_id)) {
+      const n = corpus.byId.get(m.node_id);
+      inject.push({ ...n, rank: (scored[0]?.rank || 1) + 2, bm25: 0, vec: 0,
+        vecSrc: 'mistake-book',
+        correction: { wrong: m.wrong, correct: m.correct, source: m.source } });
+    }
+  }
+  if (inject.length) scored = [...inject, ...scored];
+  return scored.sort((a, b) => b.rank - a.rank);
+}
+
 function searchMemory(q, limit = 8, sessionIds = null, mode = 'hybrid') {
 q = String(q || '').slice(0, 8000); // 超长查询截断打分，避免无界分词
 limit = Number.isFinite(+limit) ? Math.max(0, Math.min(200, Math.floor(+limit))) : 8;
@@ -857,6 +955,7 @@ if (mode !== 'bm25') {
     }
   }
 }
+if (mode !== 'bm25') scored = applyMistakes(q, scored, corpus, sessionIds, limit);
 scored = scored.slice(0, limit);
 for (const h of scored) if (slcStats.layerHits[h.layer] != null) slcStats.layerHits[h.layer]++;
 // 预取真实命中：此前预取的节点本次被实际返回，记一次并消费（防重复查询刷计数）
@@ -1356,10 +1455,12 @@ if (Number.isFinite(+b.score) && b.score != null) next.score = Math.round(+b.sco
 if ('parent' in b) next.parent = b.parent || null;
 const tags = toArr(b.tags); if (tags) next.tags = JSON.stringify(tags);
 const keys = toArr(b.keys ?? b.semKeys ?? b.sem_keys); if (keys) next.sem_keys = JSON.stringify(keys);
+const mistake = recordEditMistake(curNode, next.body, '手动修改');
 db.prepare(`UPDATE nodes SET title=?,body=?,kind=?,tags=?,sem_keys=?,score=?,layer=?,parent=? WHERE id=?`)
   .run(next.title, next.body, next.kind, next.tags, next.sem_keys, next.score, next.layer, next.parent, id);
 bumpNodes(); // 编辑立即失效语料缓存，下一次检索同步新内容
-return json(res, 200, { ok: true, node: db.prepare('SELECT * FROM nodes WHERE id=?').get(id)});
+return json(res, 200, { ok: true, mistake,
+  node: db.prepare('SELECT * FROM nodes WHERE id=?').get(id)});
 }
 if (path === '/api/memory/extract' && req.method === 'POST') {
 const { sessionId} = await bodyJson(req);
@@ -1415,12 +1516,56 @@ if (engine === 'local-rules') {
   next.body = body;
   next.title = summarizeNode(body, 'user').title;
 }
+const mistake = recordEditMistake(node, next.body,
+  engine === 'model' ? '语义修改（大模型）' : '语义修改（本地规则）');
 db.prepare('UPDATE nodes SET title=?,body=?,kind=?,tags=?,score=? WHERE id=?')
   .run(next.title, next.body, next.kind, JSON.stringify(tags),
     Math.max(node.score || 0, next.kind.includes('突破') ? 85 : 0), node.id);
 bumpNodes(); // 修改后检索立即同步新内容
-return json(res, 200, { ok: true, engine, note,
+return json(res, 200, { ok: true, engine, note, mistake,
   node: db.prepare('SELECT * FROM nodes WHERE id=?').get(node.id) });
+}
+
+// --- 记错本：查看/搜索/否定记入/删除 ---
+if (path === '/api/memory/mistakes' && req.method === 'GET') {
+const q = (url.searchParams.get('q') || '').trim();
+const sid = url.searchParams.get('sessionId');
+let rows = listMistakes();
+if (sid) rows = rows.filter(m => !m.session_id || m.session_id === sid);
+if (q) {
+  const toks = tokenize(q).filter(t => t.length > 1);
+  rows = rows.filter(m => m.wrong.includes(q) || m.correct.includes(q)
+    || toks.some(t => m.wrong.includes(t) || m.correct.includes(t)));
+}
+const titles = {};
+for (const m of rows) if (m.session_id && !(m.session_id in titles))
+  titles[m.session_id] = sessionTitle(m.session_id);
+return json(res, 200, { ok: true, total: rows.length,
+  mistakes: rows.map(m => ({ ...m, sessionTitle: titles[m.session_id] || '' })) });
+}
+if (path === '/api/memory/mistakes' && req.method === 'POST') {
+const b = await bodyJson(req);
+const node = b.nodeId ? db.prepare('SELECT * FROM nodes WHERE id=?').get(b.nodeId) : null;
+const wrong = String(b.wrong || node?.body || '').trim();
+const correct = String(b.correct || '').trim();
+if (!wrong) return json(res, 400, { ok: false, hint: '记错本要写清错在哪：给 wrong，或选中节点否定它' });
+const row = recordMistake({ nodeId: node?.id || b.nodeId || null,
+  sessionId: b.sessionId || node?.session_id || null,
+  wrong, correct, source: b.source || '用户否定' });
+if (!row) return json(res, 200, { ok: true, duplicate: true, hint: '这条记错已在本子里' });
+// 否定且给了纠正内容：同步改节点，检索立即用纠正版
+if (node && correct && normText(node.body) !== normText(correct)) {
+  db.prepare('UPDATE nodes SET body=? WHERE id=?').run(correct, node.id);
+  bumpNodes();
+}
+return json(res, 200, { ok: true, mistake: row });
+}
+const mistakeMatch = path.match(/^\/api\/memory\/mistakes\/([^/]+)$/);
+if (mistakeMatch && req.method === 'DELETE') {
+const gone = db.prepare('DELETE FROM mistakes WHERE id=?')
+  .run(decodeURIComponent(mistakeMatch[1]));
+mistakesCache = null;
+return json(res, 200, { ok: true, deleted: Number(gone.changes || 0) });
 }
 if (path === '/api/memory/search' && req.method === 'GET') {
 const sid = url.searchParams.get('sessionId');
@@ -1550,7 +1695,9 @@ for (const h of hits) {
   const body = String(h.body || '');
   const text = body.length > capOf(h.layer) ? body.slice(0, capOf(h.layer)) + '…' : body;
   const tTag = h.temporal === 'latest' ? '·最新版' : h.temporal === 'superseded' ? '·旧版已被更新取代' : '';
-  const line = `- [${h.layer}·来源:${sessionTitle(h.session_id)}${tTag}] ${text}`;
+  const corr = h.correction
+    ? `（记错本：曾记错「${h.correction.wrong}」，已纠正为下行内容，不要再用旧说法）` : '';
+  const line = `- [${h.layer}·来源:${sessionTitle(h.session_id)}${tTag}] ${text}${corr}`;
   if (used + line.length > 4000) break;
   lines.push(line); used += line.length;
 }

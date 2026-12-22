@@ -2484,7 +2484,7 @@ function setPageRender(){
       '<div style="text-align:center;padding:26px 0">'+
       '<img src="'+document.querySelector('.logo img').src+'" style="width:72px;height:72px;border-radius:18px">'+
       '<h3 style="margin-top:16px">忆链 MemChain</h3>'+
-      '<p class="desc">换模型，不换记忆<br>基于 DeepSeek Harness 底座 · TAG+RAG+SLC 分层记忆<br>版本 <span id=\"appVer\">0.3.3</span></p></div>'+
+      '<p class="desc">换模型，不换记忆<br>基于 DeepSeek Harness 底座 · TAG+RAG+SLC 分层记忆<br>版本 <span id=\"appVer\">0.3.4</span></p></div>'+
       row('检查更新','发现新版自动下载更新，数据保留', '<button class="chip-btn" id="checkUpdate">检查</button>')+
       row('更新通道','调试：10 秒轮询实时更新；正式：30 分钟轮询',
         '<select id="updateChannel" class="model-sel"><option value="stable">正式通道</option><option value="debug">调试通道</option></select>')+
@@ -4997,5 +4997,247 @@ rebuildMemory=function(sess){
 })();
 </script>
 
+
+<script>
+/* ===== v44 节点分颜色 + 记错本：图谱按类型分色/图例，纠正过的错误入本，
+   检索拦截旧错误、纠正优先（后端 sidecar 同口径，预览版本地记错本） ===== */
+(function(){
+const $q=s=>document.querySelector(s);
+const KIND_COLOR={
+  origin:{c:'#0e9f8a',label:'起点'},
+  goal:{c:'#7c5cd6',label:'目标'},
+  tag:{c:'#2f6fed',label:'TAG 关键点'},
+  break:{c:'#e8a100',label:'★ 突破点'},
+  rag:{c:'#8a94a6',label:'RAG 语义点'},
+  intent:{c:'#c24fd0',label:'Intent 方向'},
+  hint:{c:'#2ea44f',label:'Hint 提示'},
+  mistake:{c:'#d64545',label:'记错（已纠正）'},
+  manual:{c:'#6b7280',label:'手动/其他'}};
+function kindClass(n){
+  const k=String(n.kind||'');
+  if(k.includes('突破'))return 'break';
+  if(k.includes('起点'))return 'origin';
+  if(k.includes('目标'))return 'goal';
+  if(k.includes('Intent'))return 'intent';
+  if(k.includes('Hint'))return 'hint';
+  if(k.includes('记错'))return 'mistake';
+  if(k.includes('RAG'))return 'rag';
+  if(k.includes('TAG'))return 'tag';
+  return 'manual';
+}
+window.mcKindClass=kindClass;window.mcKindColor=KIND_COLOR;
+const css=document.createElement('style');
+css.textContent=Object.entries(KIND_COLOR).map(([k,v])=>`
+.gnode.c-${k}{color:${v.c}}
+.gnode.c-${k} circle{fill:color-mix(in srgb,${v.c} 16%,var(--panel));stroke:${v.c};stroke-width:2.6}
+.gnode.c-${k}:hover circle{fill:color-mix(in srgb,${v.c} 34%,var(--panel))}
+.gnode.c-${k} .kind{fill:${v.c}}
+.gnode.c-${k}.sel circle{stroke-width:5.5;fill:color-mix(in srgb,${v.c} 42%,var(--panel));
+ filter:drop-shadow(0 0 7px ${v.c})}`).join('')+`
+.gnode.c-break circle{fill:#e8a100;stroke:#b57d00}
+.gnode.c-break .star{fill:#241a00}
+.gnode.c-rag circle,.gnode.c-intent circle{stroke-dasharray:6 5}
+.gnode .mk-badge{fill:#d64545;stroke:var(--panel);stroke-width:2}
+.gnode .mk-bang{fill:#fff;font-size:13px;font-weight:900;pointer-events:none}
+#graphLegend .lg-title{font-weight:850;letter-spacing:1px;margin-bottom:2px}
+.mem-badge{border-color:var(--ink)}
+#page-mistakes .mk-search{width:100%;box-sizing:border-box;padding:10px 12px;border:1.5px solid var(--line);
+ border-radius:11px;background:var(--panel2);color:var(--ink);font:inherit;margin-bottom:10px}
+.mk-item{border:1.5px solid color-mix(in srgb,#d64545 45%,var(--line));border-radius:13px;
+ padding:10px 12px;margin-bottom:9px;background:var(--panel)}
+.mk-item .mk-wrong{color:#d64545;text-decoration:line-through;font-size:13.5px;line-height:1.6;word-break:break-word}
+.mk-item .mk-right{color:#2ea44f;font-size:13.5px;line-height:1.6;word-break:break-word;margin-top:4px}
+.mk-item .mk-meta{font-size:11.5px;color:var(--muted);margin-top:6px;display:flex;gap:8px;align-items:center}
+.mk-item .mk-del{margin-left:auto;border:1px solid var(--line);background:none;color:var(--muted);
+ border-radius:8px;padding:3px 9px;cursor:pointer;font:inherit;font-size:11.5px}
+.mk-item .mk-del:hover{color:#d64545;border-color:#d64545}
+@media(max-width:720px){#graphLegend{display:block;transform:scale(.82);transform-origin:bottom left;
+ bottom:150px;left:8px;line-height:1.9}}`;
+document.head.appendChild(css);
+
+/* 图例：与节点颜色一一对应 */
+const legend=$q('#graphLegend');
+if(legend){
+  legend.innerHTML='<div class="lg-title">节点颜色</div>'+Object.entries(KIND_COLOR).map(([k,v])=>
+    `<div><i style="border:2.6px ${k==='rag'||k==='intent'?'dashed':'solid'} ${v.c};`+
+    `background:color-mix(in srgb,${v.c} 22%,var(--panel))"></i>${v.label}</div>`).join('')+
+    '<div style="color:var(--muted)">红点 ! = 该节点曾记错已纠正<br>SLC：L1 原文 · L2 摘要 · L3 向量索引</div>';
+}
+
+/* 本地记错本（预览版）+ sidecar 记错本徽标集合 */
+if(!Array.isArray(DB.mistakes))DB.mistakes=[];
+window.__mcMistakeNodes=new Set(DB.mistakes.map(m=>m.nodeId).filter(Boolean));
+async function refreshMistakes(q){
+  if(window.__mcSidecar){
+    try{
+      const r=await fetch('/api/memory/mistakes'+(q?'?q='+encodeURIComponent(q):''));
+      const d=await r.json();
+      if(d.ok){
+        if(!q)window.__mcMistakeNodes=new Set(d.mistakes.map(m=>m.node_id).filter(Boolean));
+        return d.mistakes.map(m=>({id:m.id,nodeId:m.node_id,wrong:m.wrong,correct:m.correct,
+          source:m.source,sessionTitle:m.sessionTitle,created:m.created}));
+      }
+    }catch(e){}
+  }
+  const rows=DB.mistakes.slice().reverse();
+  if(!q)return rows;
+  return rows.filter(m=>m.wrong.includes(q)||(m.correct||'').includes(q));
+}
+function recordLocalMistake(node,oldBody,newBody,source){
+  const split=t=>String(t).split(/(?<=[。！？!?；;])\s*|\n+/).map(x=>x.trim()).filter(x=>x.length>=4);
+  const norm=t=>String(t).replace(/[\s，。！？；：、]/g,'');
+  const newSet=new Set(split(newBody).map(norm)),oldSet=new Set(split(oldBody).map(norm));
+  const wrong=split(oldBody).filter(x=>!newSet.has(norm(x))).join('');
+  const correct=split(newBody).filter(x=>!oldSet.has(norm(x))).join('');
+  if(!wrong||norm(wrong)===norm(correct))return null; // 纯补充不记错
+  if(DB.mistakes.some(m=>m.nodeId===node.id&&m.wrong===wrong&&m.correct===correct))return null;
+  const row={id:'mk-'+Date.now().toString(36),nodeId:node.id,wrong,correct,source,
+    sessionTitle:(cur()||{}).title||'',created:Date.now()};
+  DB.mistakes.push(row);window.__mcMistakeNodes.add(node.id);save();
+  return row;
+}
+
+/* 记错本页签（控制台右侧，记忆页签之后） */
+const tabs=$q('#sideTabs'),side=$q('#graphSide');
+if(tabs&&side&&!$q('#page-mistakes')){
+  const btn=document.createElement('button');
+  btn.dataset.tab='mistakes';btn.textContent='记错本';
+  const memBtn=tabs.querySelector('[data-tab="memory"]');
+  tabs.insertBefore(btn,memBtn?memBtn.nextSibling:null);
+  const page=document.createElement('div');
+  page.className='side-page';page.id='page-mistakes';
+  page.innerHTML=`<input class="mk-search" id="mkSearch" placeholder="搜索记错本：错误说法或纠正内容">
+    <div id="mkList"></div>
+    <div style="font-size:12px;color:var(--muted);line-height:1.7">记忆被修改纠正、语义修改推翻旧内容或被否定时，
+    旧错误自动记入这里。检索命中错误说法时拦截旧内容、优先返回纠正版，避免重犯。</div>`;
+  side.appendChild(page);
+  btn.onclick=()=>{
+    document.querySelectorAll('#sideTabs button').forEach(x=>x.classList.toggle('on',x===btn));
+    document.querySelectorAll('.side-page').forEach(x=>x.classList.toggle('on',x===page));
+    renderMistakes();
+  };
+  let timer=null;
+  page.querySelector('#mkSearch').addEventListener('input',e=>{
+    clearTimeout(timer);timer=setTimeout(()=>renderMistakes(e.target.value.trim()),180)});
+}
+async function renderMistakes(q){
+  const box=$q('#mkList');if(!box)return;
+  const rows=await refreshMistakes(q||'');
+  if(!rows.length){
+    box.innerHTML='<div class="empty" style="border:1.5px dashed var(--line2);border-radius:16px;background:var(--panel)">'+
+      (q?'记错本里没搜到「'+q+'」':'记错本是空的<br><span style="font-size:12px">纠正过的记忆会出现在这里</span>')+'</div>';
+    return;
+  }
+  box.innerHTML='';
+  rows.forEach(m=>{
+    const d=document.createElement('div');d.className='mk-item';
+    d.innerHTML='<div class="mk-wrong"></div><div class="mk-right"></div>'+
+      '<div class="mk-meta"><span></span><button class="mk-del">删除</button></div>';
+    d.querySelector('.mk-wrong').textContent='✕ 错：'+m.wrong;
+    d.querySelector('.mk-right').textContent='✓ 正：'+(m.correct||'（已删除该错误内容）');
+    d.querySelector('.mk-meta span').textContent=
+      [m.source,m.sessionTitle,m.created?new Date(m.created).toLocaleString('zh-CN'):''].filter(Boolean).join(' · ');
+    d.querySelector('.mk-del').onclick=async ()=>{
+      if(window.__mcSidecar){
+        try{await fetch('/api/memory/mistakes/'+encodeURIComponent(m.id),{method:'DELETE'})}catch(e){}
+      }
+      DB.mistakes=DB.mistakes.filter(x=>x.id!==m.id);save();
+      await refreshMistakes('');
+      renderMistakes($q('#mkSearch')?$q('#mkSearch').value.trim():'');
+      drawGraph();toast('已从记错本删除');
+    };
+    box.appendChild(d);
+  });
+}
+window.renderMistakes=renderMistakes;
+
+/* 节点分色 + 记错红点徽标（包住 v43 drawGraph） */
+const _draw=drawGraph;
+drawGraph=function(){
+  _draw();
+  const s=cur();if(!s)return;
+  const byId={};s.nodes.forEach(n=>byId[n.id]=n);
+  document.querySelectorAll('#graphG .gnode').forEach(el=>{
+    const n=byId[el.dataset.id];if(!n)return;
+    el.classList.add('c-'+kindClass(n));
+    if(window.__mcMistakeNodes.has(n.id)&&!el.querySelector('.mk-badge')){
+      const c=el.querySelector('circle'),r=c?+c.getAttribute('r'):26;
+      const badge=document.createElementNS('http://www.w3.org/2000/svg','circle');
+      badge.setAttribute('class','mk-badge');
+      badge.setAttribute('cx',r*0.78);badge.setAttribute('cy',-r*0.78);badge.setAttribute('r',10);
+      el.appendChild(badge);
+      const bang=document.createElementNS('http://www.w3.org/2000/svg','text');
+      bang.setAttribute('class','mk-bang');
+      bang.setAttribute('x',r*0.78);bang.setAttribute('y',-r*0.78+4.5);
+      bang.setAttribute('text-anchor','middle');bang.textContent='!';
+      el.appendChild(bang);
+    }
+  });
+};
+
+/* 右栏记忆徽标颜色与图谱一致 */
+const _renderMem=window.renderMemPage;
+if(_renderMem)window.renderMemPage=function(){
+  _renderMem();
+  const s=cur(),n=s&&s.nodes.find(x=>x.id===selNode),badge=$q('#memKind');
+  if(n&&badge){
+    const col=KIND_COLOR[kindClass(n)].c;
+    badge.style.borderColor=col;badge.style.color=col;
+    badge.style.background='color-mix(in srgb,'+col+' 14%,var(--panel))';
+    if(window.__mcMistakeNodes.has(n.id)&&!badge.textContent.includes('记错'))
+      badge.textContent+=' · 曾记错';
+  }
+};
+
+/* 修改纠正时记入本地记错本（sidecar 版后端同步记入，防重复只记本地预览） */
+document.addEventListener('click',e=>{
+  const s=cur(),n=s&&s.nodes.find(x=>x.id===selNode);
+  if(!n)return;
+  if(e.target.id==='memEditSave'){
+    const old=n.body,next=$q('#memEditText').value.trim();
+    setTimeout(()=>{if(recordLocalMistake(n,old,next,'手动修改'))drawGraph()},50);
+  }
+  if(e.target.id==='gcSend'){
+    const old=n.body;
+    setTimeout(()=>{if(recordLocalMistake(n,old,n.body,'语义修改'))drawGraph()},900);
+  }
+},true);
+
+/* 记忆页加「否定并纠正」入口 */
+const memCard=$q('#memCard');
+if(memCard&&!$q('#memDeny')){
+  const deny=document.createElement('button');
+  deny.id='memDeny';deny.className='btn ghost';
+  deny.style.cssText='padding:9px 13px;margin-top:10px;color:#d64545;border-color:#d64545';
+  deny.textContent='这条记错了，否定并纠正';
+  deny.onclick=()=>{
+    const ed=$q('#memEdit'),s=cur(),n=s&&s.nodes.find(x=>x.id===selNode);
+    if(ed&&n){ed.style.display='block';$q('#memEditText').value=n.body||'';
+      $q('#memEditText').focus();
+      const note=$q('#memNote');
+      if(note)note.textContent='改成正确内容后保存，旧错误自动记入记错本，检索不再重犯。';}
+  };
+  const note=$q('#memNote');
+  if(note)note.parentNode.insertBefore(deny,note);
+}
+/* 徽标上色挂到节点选择与记忆页签（v43 内部调用不走 window.renderMemPage） */
+function colorizeBadge(){
+  const s=cur(),n=s&&s.nodes.find(x=>x.id===selNode),badge=$q('#memKind');
+  if(n&&badge){
+    const col=KIND_COLOR[kindClass(n)].c;
+    badge.style.borderColor=col;badge.style.color=col;
+    badge.style.background='color-mix(in srgb,'+col+' 14%,var(--panel))';
+    if(window.__mcMistakeNodes.has(n.id)&&!badge.textContent.includes('记错'))
+      badge.textContent+=' · 曾记错';
+  }
+}
+const _selN=selectGraphNode;
+selectGraphNode=function(id,openPanel){_selN(id,openPanel);setTimeout(colorizeBadge,30)};
+const memTabBtn=tabs&&tabs.querySelector('[data-tab="memory"]');
+if(memTabBtn)memTabBtn.addEventListener('click',()=>setTimeout(colorizeBadge,30));
+const _open=openGraph;
+openGraph=function(){_open();refreshMistakes('').then(()=>drawGraph())};
+})();
+</script>
 </body>
 </html>
