@@ -2502,7 +2502,7 @@ function setPageRender(){
       '<div style="text-align:center;padding:26px 0">'+
       '<img src="'+document.querySelector('.logo img').src+'" style="width:72px;height:72px;border-radius:18px">'+
       '<h3 style="margin-top:16px">忆链 MemChain</h3>'+
-      '<p class="desc">换模型，不换记忆<br>基于 DeepSeek Harness 底座 · TAG+RAG+SLC 分层记忆<br>版本 <span id=\"appVer\">0.3.13</span></p></div>'+
+      '<p class="desc">换模型，不换记忆<br>基于 DeepSeek Harness 底座 · TAG+RAG+SLC 分层记忆<br>版本 <span id=\"appVer\">0.3.14</span></p></div>'+
       row('检查更新','发现新版自动下载更新，数据保留', '<button class="chip-btn" id="checkUpdate">检查</button>')+
       row('更新通道','调试：10 秒轮询实时更新；正式：30 分钟轮询',
         '<select id="updateChannel" class="model-sel"><option value="stable">正式通道</option><option value="debug">调试通道</option></select>')+
@@ -4686,7 +4686,10 @@ main{grid-template-columns:var(--lw,292px) 1fr var(--rw,330px)}
           toast('忆链已自动更新到 '+ev.version+(ev.notes?'：'+ev.notes:'')+'，正在刷新…');
           setTimeout(()=>location.reload(),1600);
         }else if(ev.type==='error'){
-          toast('自动更新失败，已保持旧版：'+(ev.hint||''));
+          if(localStorage.getItem('memchain-update-err-hint')!==ev.hint){
+            localStorage.setItem('memchain-update-err-hint',ev.hint||'');
+            toast('自动更新失败，已保持旧版：'+(ev.hint||''));
+          }
         }
       }
     }catch(e){}
@@ -5773,5 +5776,25 @@ if(send&&input&&!$q('#voiceBtn')){
 }
 })();
 </script>
+<script>
+/* 软件感：禁网页右键菜单/拖图/F5 刷新等浏览器行为；软件自有右键菜单保留，
+   输入框内保留原生菜单方便粘贴 */
+(function(){
+  document.addEventListener('contextmenu',e=>{
+    if(e.defaultPrevented) return; // 对话列表等自有菜单已处理
+    if(e.target.closest&&e.target.closest('input,textarea,[contenteditable="true"]')) return;
+    e.preventDefault();
+  });
+  document.addEventListener('dragstart',e=>{
+    if(e.target.closest&&e.target.closest('img,a')) e.preventDefault();
+  });
+  document.addEventListener('keydown',e=>{
+    const k=(e.key||'').toLowerCase();
+    if(k==='f5'||k==='f12') { e.preventDefault(); return; }
+    if((e.ctrlKey||e.metaKey)&&['r','p','s','u'].includes(k)) e.preventDefault();
+  },true);
+})();
+</script>
+<style>img{-webkit-user-drag:none;user-select:none}</style>
 </body>
 </html>

@@ -25,7 +25,7 @@ const here = dunce(dirname(fileURLToPath(import.meta.url)));
 const root = join(here, '..', 'frontend');
 const dataDir = dunce(process.env.MEMCHAIN_DATA_DIR) || join(here, '..', 'data');
 const port = +(process.env.MEMCHAIN_PORT || 17890);
-const VERSION = '0.3.13';
+const VERSION = '0.3.14';
 const workspaceRoot = resolve(dunce(process.env.MEMCHAIN_WORKSPACE) || join(here, '..', 'workspace'));
 const DEFAULT_GITHUB_REPO = 'zhangxuelin-91/memchain';
 const updateUrlEnv = process.env.MEMCHAIN_UPDATE_URL || '';
@@ -1208,15 +1208,56 @@ function updateSourceUrl(){
   // 优先级：环境变量直填 > 设置里保存的仓库/地址 > 默认 GitHub 仓库
   return updateUrlEnv || kvGet('update-url') || updateUrlDefault;
 }
+// 更新源多路兜底：raw.githubusercontent.com 在部分网络（移动热点/校园网）
+// 常连不上或超时，是自动更新失败主因；同一仓库再走 jsDelivr 等 CDN 镜像，
+// 逐个试，任一成功即可。包文件 sha256 校验兜底，镜像给旧/坏文件会被拒并换下一路。
+function updateSources(){
+  // 自定义多源（逗号分隔 manifest 地址）：测试/自建镜像用
+  if(process.env.MEMCHAIN_UPDATE_SOURCES)
+    return process.env.MEMCHAIN_UPDATE_SOURCES.split(',').map(x=>x.trim()).filter(Boolean);
+  const primary=updateSourceUrl();
+  if(!primary) return [];
+  const list=[primary];
+  const m=primary.match(/raw\.githubusercontent\.com\/([^/]+)\/([^/]+)\/([^/]+)\/(.+)$/);
+  if(m){
+    const [,owner,repo,branch,path]=m;
+    list.push('https://cdn.jsdelivr.net/gh/'+owner+'/'+repo+'@'+branch+'/'+path);
+    list.push('https://gcore.jsdelivr.net/gh/'+owner+'/'+repo+'@'+branch+'/'+path);
+    list.push('https://fastly.jsdelivr.net/gh/'+owner+'/'+repo+'@'+branch+'/'+path);
+    list.push('https://cdn.statically.io/gh/'+owner+'/'+repo+'/'+branch+'/'+path);
+  }
+  return [...new Set(list)];
+}
+function plainUpdateError(e){
+  const code=e?.cause?.code||e?.code||'';
+  const msg=String(e?.message||e||'');
+  if(/timeout|aborted/i.test(msg)||code==='UND_ERR_CONNECT_TIMEOUT')
+    return '连更新源超时（网络慢或更新源被拦），已自动换镜像重试；还不行检查网络后到设置→关于点「检查」重试';
+  if(/fetch failed/i.test(msg)||['ENOTFOUND','ECONNRESET','ECONNREFUSED','EAI_AGAIN','UND_ERR_SOCKET'].includes(code))
+    return '连不上更新源（'+(code||'网络错误')+'，raw.githubusercontent.com 在当前网络可能被拦），已自动换镜像重试；还不行换个网络或到设置→关于点「检查」重试';
+  if(/校验失败/.test(msg)) return msg+'；多半是镜像缓存还没同步，稍后自动重试';
+  if(/返回 404|失败 404/.test(msg)) return '更新源上还没有这个版本文件（404，刚推送时镜像同步有延迟），稍后自动重试';
+  if(/EPERM|EACCES|EBUSY/.test(msg+code))
+    return '更新文件被占用或没写入权限（杀毒软件可能在拦截），已保持旧版；关掉杀毒拦截或重启软件后到设置→关于点「检查」重试。原始错误：'+msg;
+  return msg;
+}
 async function fetchUpdateManifest(){
-  const src=updateSourceUrl();
-  if(!src) return null;
-  const r=await fetch(src,{signal:AbortSignal.timeout(15000),
-    headers:{'cache-control':'no-cache'}});
-  if(!r.ok) throw new Error('更新源返回 '+r.status);
-  const m=await r.json();
-  m._src=src;
-  return m;
+  const sources=updateSources();
+  if(!sources.length) return null;
+  let lastErr=null;
+  for(const src of sources){
+    try{
+      const bust=src+(src.includes('?')?'&':'?')+'t='+Date.now();
+      const r=await fetch(bust,{signal:AbortSignal.timeout(20000),
+        headers:{'cache-control':'no-cache'}});
+      if(!r.ok) throw new Error('更新源返回 '+r.status);
+      const m=await r.json();
+      if(!m||!m.version) throw new Error('更新源返回内容不对');
+      m._src=src; m._sources=sources;
+      return m;
+    }catch(e){ lastErr=e; }
+  }
+  throw new Error(plainUpdateError(lastErr));
 }
 // manifest: {version, packageUrl, sha256, notes}（packageUrl 相对 manifest 解析，
 // 指向代码包 JSON：{version, files:{path:{content,encoding,sha256}}}）
@@ -1224,7 +1265,7 @@ async function downloadUpdatePackage(m){
   if(m.files){ // 兼容旧格式
     const pkg={version:m.version,files:{}};
     for(const [rel,f] of Object.entries(m.files)){
-      const r=await fetch(new URL(f.url,m._src),{signal:AbortSignal.timeout(30000)});
+      const r=await fetch(new URL(f.url,m._src),{signal:AbortSignal.timeout(60000)});
       if(!r.ok) throw new Error('下载 '+rel+' 失败 '+r.status);
       pkg.files[rel]={content:Buffer.from(await r.arrayBuffer()).toString('base64'),
         encoding:'base64',sha256:f.sha256};
@@ -1232,18 +1273,34 @@ async function downloadUpdatePackage(m){
     return pkg;
   }
   if(!m.packageUrl) throw new Error('manifest 缺 packageUrl');
-  const r=await fetch(new URL(m.packageUrl,m._src),{signal:AbortSignal.timeout(60000)});
-  if(!r.ok) throw new Error('下载更新包失败 '+r.status);
-  const buf=Buffer.from(await r.arrayBuffer());
-  const digest=createHash('sha256').update(buf).digest('hex');
-  if(!m.sha256 || digest!==m.sha256)
-    throw new Error('更新包校验失败（manifest 缺 sha256 或不一致），已拒绝更新');
-  const pkg=JSON.parse(buf.toString('utf8'));
-  pkg.version=pkg.version||m.version;
-  return pkg;
+  // 逐个镜像下载，sha 不对（镜像旧缓存）换下一路，全失败才报错
+  const bases=[m._src,...(m._sources||updateSources()).filter(x=>x!==m._src)];
+  let lastErr=null;
+  for(const base of bases){
+    try{
+      const r=await fetch(new URL(m.packageUrl,base),
+        {signal:AbortSignal.timeout(120000),headers:{'cache-control':'no-cache'}});
+      if(!r.ok) throw new Error('下载更新包失败 '+r.status);
+      const buf=Buffer.from(await r.arrayBuffer());
+      const digest=createHash('sha256').update(buf).digest('hex');
+      if(!m.sha256 || digest!==m.sha256)
+        throw new Error('更新包校验失败（manifest 缺 sha256 或不一致），已拒绝更新');
+      const pkg=JSON.parse(buf.toString('utf8'));
+      pkg.version=pkg.version||m.version;
+      return pkg;
+    }catch(e){ lastErr=e; }
+  }
+  throw new Error(plainUpdateError(lastErr));
 }
 const updateChannel=()=>kvGet('update-channel')||'debug'; // 默认调试通道：实时同步
-let updateBusy=false;
+let updateBusy=false, updateFailCount=0;
+function recordUpdateError(hint){
+  // 同一失败只记一次事件（界面只弹一次），状态里仍保留最近失败信息
+  kvSet('update-last-error',JSON.stringify({hint,at:Date.now(),fails:updateFailCount}));
+  const prev=JSON.parse(kvGet('update-event')||'null');
+  if(prev&&prev.type==='error'&&prev.hint===hint&&Date.now()-prev.at<10*60e3) return;
+  kvSet('update-event',JSON.stringify({type:'error',hint,at:Date.now()}));
+}
 async function autoUpdateTick(){
   if(updateBusy||!updateSourceUrl()) return;
   updateBusy=true;
@@ -1253,23 +1310,28 @@ async function autoUpdateTick(){
     if(!m||!m.version) return;
     kvSet('update-latest',JSON.stringify({version:m.version,notes:m.notes||'',at:Date.now()}));
     const cur=kvGet('app-version')||VERSION;
-    if(cmpVer(m.version,cur)<=0) return;
+    if(cmpVer(m.version,cur)<=0){ updateFailCount=0; return; }
     const ignore=kvGet('update-ignore-version');
     if(ignore && cmpVer(m.version,ignore)<=0) return; // 回滚后钉住该版，不自动装回
     const pkg=await downloadUpdatePackage(m);
     const r=await applyUpdate(pkg);
+    updateFailCount=0; kvSet('update-last-error','');
     kvSet('update-event',JSON.stringify({type:'updated',version:r.version,
       notes:m.notes||'',at:Date.now()}));
     console.log('memchain auto-updated to',r.version);
     if(r.needRestart) restartSelf();
   }catch(e){
-    kvSet('update-event',JSON.stringify({type:'error',hint:e.message,at:Date.now()}));
+    updateFailCount++;
+    recordUpdateError(plainUpdateError(e));
     console.log('memchain auto-update failed:',e.message);
   }finally{ updateBusy=false; }
 }
 function startUpdateLoop(){
   const tick=async()=>{ await autoUpdateTick();
-    setTimeout(tick, updateChannel()==='debug'?10e3:30*60e3); };
+    // 连续失败退避：10 秒→20→40…最长 5 分钟，不刷屏不打爆更新源
+    const base=updateChannel()==='debug'?10e3:30*60e3;
+    const delay=Math.min(base*Math.pow(2,Math.min(updateFailCount,5)),5*60e3);
+    setTimeout(tick, delay); };
   setTimeout(tick, 3000);
 }
 function cmpVer(a,b){const x=String(a).split('.').map(Number),y=String(b).split('.').map(Number);
@@ -1308,7 +1370,17 @@ async function applyUpdate(pkg){
       await mkdir(join(backupDir,dirname(st.rel)),{recursive:true});
       await copyFile(st.dest,join(backupDir,st.rel)).catch(()=>{});
       const tmp=st.dest+'.tmp-'+Date.now();
-      await writeFile(tmp,st.buf); await rename(tmp,st.dest); // 原子替换
+      await writeFile(tmp,st.buf);
+      let replaced=false,lastErr=null;
+      for(let i=0;i<5&&!replaced;i++){ // Windows 文件占用/杀软扫描时 rename 会 EPERM/EBUSY
+        try{ await rename(tmp,st.dest); replaced=true; }
+        catch(e){ lastErr=e; await new Promise(r=>setTimeout(r,400*(i+1))); }
+      }
+      if(!replaced){ // 兜底直接覆盖写
+        try{ await copyFile(tmp,st.dest); await rm(tmp,{force:true}); replaced=true; }
+        catch(e){ lastErr=e; }
+      }
+      if(!replaced) throw lastErr||new Error('替换 '+st.rel+' 失败');
     }
   }catch(e){ // 回滚
     for(const st of staged) await copyFile(join(backupDir,st.rel),st.dest).catch(()=>{});
@@ -2071,8 +2143,8 @@ if (path === '/api/update/check' && req.method === 'GET') {
   let manifest=null, err=null;
   try{ manifest=await fetchUpdateManifest(); kvSet('update-last-check',String(Date.now()));
     if(manifest?.version)kvSet('update-latest',JSON.stringify({version:manifest.version,notes:manifest.notes||'',at:Date.now()}));
-  }catch(e){ err=e.message; kvSet('update-last-check',String(Date.now()));
-    kvSet('update-event',JSON.stringify({type:'error',hint:err,at:Date.now()})); }
+  }catch(e){ err=plainUpdateError(e); kvSet('update-last-check',String(Date.now()));
+    recordUpdateError(err); }
   return json(res,200,{ok:true,current:kvGet('app-version')||VERSION,
     latest:manifest?.version||null,lastCheckAt:Number(kvGet('update-last-check')||0)||null,
     hasUpdate:!!manifest&&cmpVer(manifest.version,kvGet('app-version')||VERSION)>0&&!(kvGet('update-ignore-version')&&cmpVer(manifest.version,kvGet('update-ignore-version'))<=0),
@@ -2124,6 +2196,7 @@ if (path === '/api/update/status' && req.method === 'GET')
     channel:updateChannel(),source:updateSourceUrl(),
     latest:JSON.parse(kvGet('update-latest')||'null'),
     lastCheckAt:Number(kvGet('update-last-check')||0)||null,
+    lastError:JSON.parse(kvGet('update-last-error')||'null'),
     event:JSON.parse(kvGet('update-event')||'null')});
 // --- 权限档 ---
 if (path === '/api/perm' && req.method === 'GET')

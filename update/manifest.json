@@ -1,6 +1,6 @@
 {
-  "version": "0.3.13",
-  "packageUrl": "package-0.3.13.json",
-  "sha256": "a688de0621e80984e409277a1b2962f3c20626352e447336639476be7f5b45bd",
-  "notes": "窗口圆点贴最外缘黄绿红顺序"
+  "version": "0.3.14",
+  "packageUrl": "package-0.3.14.json",
+  "sha256": "233348d46fff1c3949c3332b8e647596390ec028eaf6b7774d48faed4ed873b5",
+  "notes": "禁网页右键菜单/自动更新多镜像兜底与失败去重"
 }

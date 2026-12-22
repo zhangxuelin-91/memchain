@@ -84,5 +84,11 @@
     });
   });
 </script>
+<script>
+document.addEventListener('contextmenu',e=>e.preventDefault());
+document.addEventListener('dragstart',e=>e.preventDefault());
+document.addEventListener('keydown',e=>{const k=(e.key||'').toLowerCase();
+  if(k==='f5'||k==='f12'||((e.ctrlKey||e.metaKey)&&['r','p','s','u'].includes(k)))e.preventDefault();},true);
+</script>
 </body>
 </html>
