@@ -23,9 +23,19 @@
   #retry { display: none; margin-top: 20px; background: #111; color: #fff; border: 0; border-radius: 10px;
            padding: 12px 34px; font-size: 15px; cursor: pointer; }
   #retry:hover { background: #333; }
+  body{user-select:none;-webkit-user-select:none}
+  #mcTraffic{position:fixed;top:14px;right:16px;display:flex;gap:8px;z-index:9}
+  .mc-dot{width:14px;height:14px;border-radius:50%;border:none;padding:0;display:grid;place-items:center;font-size:10px;color:rgba(0,0,0,.55);cursor:pointer}
+  .mc-dot span{opacity:0;font-weight:800}#mcTraffic:hover .mc-dot span{opacity:1}
+  .red{background:#ff5f57}.yellow{background:#febc2e}.green{background:#28c840}
 </style>
 </head>
-<body>
+<body data-tauri-drag-region>
+  <div id="mcTraffic">
+    <button class="mc-dot red" data-win="close" title="关闭"><span>×</span></button>
+    <button class="mc-dot yellow" data-win="minimize" title="最小化"><span>−</span></button>
+    <button class="mc-dot green" data-win="toggle_maximize" title="最大化/还原"><span>+</span></button>
+  </div>
   <div class="card">
     <div class="logo">M</div>
     <h1>忆链 MemChain</h1>
@@ -68,6 +78,11 @@
   });
   // 只由壳在 health 带实例令牌确认后导航，避免旧残留进程占端口被误认
   function pollHealth() {}
+  document.querySelectorAll('[data-win]').forEach(function(b){
+    b.addEventListener('click',function(){
+      try{window.__TAURI_INTERNALS__.invoke('plugin:window|'+b.dataset.win,{label:'main'})}catch(e){}
+    });
+  });
 </script>
 </body>
 </html>

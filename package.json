@@ -1,1 +1,1 @@
-{"name": "memchain", "version": "0.3.8", "private": true, "scripts": {"tauri": "tauri", "build": "tauri build"}, "devDependencies": {"@tauri-apps/cli": "^2"}}
+{"name": "memchain", "version": "0.3.9", "private": true, "scripts": {"tauri": "tauri", "build": "tauri build"}, "devDependencies": {"@tauri-apps/cli": "^2"}}

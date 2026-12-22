@@ -1,6 +1,6 @@
 {
-  "version": "0.3.8",
-  "packageUrl": "package-0.3.8.json",
-  "sha256": "231fd3bc6c5f3770646a93feb7a580621698577f80630f1dff1d733e9d82aea3",
-  "notes": "全面检查修复：更新源切换生效/回滚钉版/更新事务journal/CSRF防护/右栏残留/头像菜单冒泡"
+  "version": "0.3.9",
+  "packageUrl": "package-0.3.9.json",
+  "sha256": "9c21392603e7e8d0f494e5277018604e1024a2e4e39c3ed4474c24210768e076",
+  "notes": "文字选中规则/头像菜单点后消失/自动更新状态反馈/苹果红黄绿窗口按钮"
 }

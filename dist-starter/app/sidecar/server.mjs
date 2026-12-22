@@ -25,7 +25,7 @@ const here = dunce(dirname(fileURLToPath(import.meta.url)));
 const root = join(here, '..', 'frontend');
 const dataDir = dunce(process.env.MEMCHAIN_DATA_DIR) || join(here, '..', 'data');
 const port = +(process.env.MEMCHAIN_PORT || 17890);
-const VERSION = '0.3.8';
+const VERSION = '0.3.9';
 const workspaceRoot = resolve(dunce(process.env.MEMCHAIN_WORKSPACE) || join(here, '..', 'workspace'));
 const DEFAULT_GITHUB_REPO = 'zhangxuelin-91/memchain';
 const updateUrlEnv = process.env.MEMCHAIN_UPDATE_URL || '';
@@ -1192,13 +1192,14 @@ async function downloadUpdatePackage(m){
   pkg.version=pkg.version||m.version;
   return pkg;
 }
-const updateChannel=()=>kvGet('update-channel')||'stable';
+const updateChannel=()=>kvGet('update-channel')||'debug'; // 默认调试通道：实时同步
 let updateBusy=false;
 async function autoUpdateTick(){
   if(updateBusy||!updateSourceUrl()) return;
   updateBusy=true;
   try{
     const m=await fetchUpdateManifest();
+    kvSet('update-last-check',String(Date.now()));
     if(!m||!m.version) return;
     kvSet('update-latest',JSON.stringify({version:m.version,notes:m.notes||'',at:Date.now()}));
     const cur=kvGet('app-version')||VERSION;
@@ -1970,9 +1971,12 @@ return json(res, r.ok? 200: 400, r);
 // --- 热更新 ---
 if (path === '/api/update/check' && req.method === 'GET') {
   let manifest=null, err=null;
-  try{ manifest=await fetchUpdateManifest(); }catch(e){ err=e.message; }
+  try{ manifest=await fetchUpdateManifest(); kvSet('update-last-check',String(Date.now()));
+    if(manifest?.version)kvSet('update-latest',JSON.stringify({version:manifest.version,notes:manifest.notes||'',at:Date.now()}));
+  }catch(e){ err=e.message; kvSet('update-last-check',String(Date.now()));
+    kvSet('update-event',JSON.stringify({type:'error',hint:err,at:Date.now()})); }
   return json(res,200,{ok:true,current:kvGet('app-version')||VERSION,
-    latest:manifest?.version||null,
+    latest:manifest?.version||null,lastCheckAt:Number(kvGet('update-last-check')||0)||null,
     hasUpdate:!!manifest&&cmpVer(manifest.version,kvGet('app-version')||VERSION)>0&&!(kvGet('update-ignore-version')&&cmpVer(manifest.version,kvGet('update-ignore-version'))<=0),
     channel:updateChannel(), notes:manifest?.notes||'',
     source:updateSourceUrl()||'未配置更新源（设置 MEMCHAIN_GITHUB_REPO=用户名/memchain）',
@@ -2021,6 +2025,7 @@ if (path === '/api/update/status' && req.method === 'GET')
   return json(res,200,{ok:true,current:kvGet('app-version')||VERSION,
     channel:updateChannel(),source:updateSourceUrl(),
     latest:JSON.parse(kvGet('update-latest')||'null'),
+    lastCheckAt:Number(kvGet('update-last-check')||0)||null,
     event:JSON.parse(kvGet('update-event')||'null')});
 // --- 权限档 ---
 if (path === '/api/perm' && req.method === 'GET')
