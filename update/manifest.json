@@ -1,6 +1,6 @@
 {
-  "version": "0.3.16",
-  "packageUrl": "package-0.3.16.json",
-  "sha256": "93cad770fa7df5a56999684bbb2fa6e19d7a42e2fa03f37bf18083bf61d95bed",
-  "notes": "窗口圆点/边缘缩放修复与性能优化"
+  "version": "0.3.17",
+  "packageUrl": "package-0.3.17.json",
+  "sha256": "c15e00c80f97f1f4d0794ebad7dd552d0ded07ac98f9393c310d878e3d33a9ed",
+  "notes": "残留进程自清理/安装前自动关闭旧忆链"
 }

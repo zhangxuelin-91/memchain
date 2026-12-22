@@ -9,3 +9,5 @@
 4. 样式：21 个 style 块合并去重 -> src/styles/*.css
 5. 切换：sidecar 优先托管 frontend-dist，旧 index.html 保留一版兜底；Tauri resources 改打包 dist
 6. 删除单文件，热更新链切多文件包
+
+> 2026-12-22 定版：Rust 为主 ≥70%，不用 Electron。见 docs/rust-architecture.md。

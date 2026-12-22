@@ -88,23 +88,107 @@ fn show_status(app: &tauri::AppHandle, msg: &str, is_error: bool) {
     }
 }
 
-fn health_ok() -> bool {
+fn health_body() -> Option<String> {
     let addr = SocketAddr::from(([127, 0, 0, 1], PORT));
-    if let Ok(mut s) = TcpStream::connect_timeout(&addr, Duration::from_millis(300)) {
-        let _ = s.set_read_timeout(Some(Duration::from_millis(600)));
-        let _ = s.set_write_timeout(Some(Duration::from_millis(600)));
-        if s.write_all(b"GET /api/health HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n")
-            .is_ok()
-        {
-            let mut buf = String::new();
-            if s.read_to_string(&mut buf).is_ok() {
-                return buf.contains(" 200")
-                    && buf.contains("memchain")
-                    && buf.contains(instance_token());
-            }
-        }
+    let mut s = TcpStream::connect_timeout(&addr, Duration::from_millis(300)).ok()?;
+    let _ = s.set_read_timeout(Some(Duration::from_millis(600)));
+    let _ = s.set_write_timeout(Some(Duration::from_millis(600)));
+    s.write_all(b"GET /api/health HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n")
+        .ok()?;
+    let mut buf = String::new();
+    s.read_to_string(&mut buf).ok()?;
+    Some(buf)
+}
+
+fn health_ok() -> bool {
+    health_body()
+        .map(|b| b.contains(" 200") && b.contains("memchain") && b.contains(instance_token()))
+        .unwrap_or(false)
+}
+
+/// 从 health 响应解析 pid（sidecar 自报 process.pid）。
+fn parse_health_pid(body: &str) -> Option<u32> {
+    let idx = body.find("\"pid\"")?;
+    let rest = &body[idx + 5..];
+    let digits: String = rest
+        .chars()
+        .skip_while(|c| !c.is_ascii_digit())
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    digits.parse().ok().filter(|&pid| pid > 0)
+}
+
+/// 端口上是旧忆链 sidecar 残留时返回其 pid：health 自报 app=memchain、
+/// 实例令牌不是本次壳的、pid 不是壳自身。别的服务占端口绝不误杀。
+fn stale_sidecar_pid(body: &str, own_token: &str, own_pid: u32) -> Option<u32> {
+    if !body.contains(" 200") || !body.contains("\"app\":\"memchain\"") {
+        return None;
     }
-    false
+    if body.contains(own_token) {
+        return None;
+    }
+    parse_health_pid(body).filter(|&pid| pid != own_pid)
+}
+
+fn kill_pid(pid: u32) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let _ = Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = Command::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+/// 启动前自清理：端口被旧忆链 sidecar 残留占用时自动结束它，等端口释放。
+/// 2026-12-22 实机：装新版后旧 node 残留占 17890，新 sidecar exit 4 起不来。
+fn cleanup_stale_sidecar(app: &tauri::AppHandle) {
+    if !port_occupied() || health_ok() {
+        return;
+    }
+    let Some(body) = health_body() else { return };
+    let Some(pid) = stale_sidecar_pid(&body, instance_token(), std::process::id()) else {
+        log_line(
+            app,
+            &format!("端口 {PORT} 被占用但不是忆链残留，不自动结束"),
+        );
+        return;
+    };
+    show_status(
+        app,
+        &format!("发现旧的忆链进程残留（pid {pid}）占用端口，正在自动清理…"),
+        false,
+    );
+    kill_pid(pid);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && port_occupied() {
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    if port_occupied() {
+        // TERM/taskkill 没清掉再强杀一次（unix）
+        #[cfg(not(windows))]
+        {
+            let _ = Command::new("kill")
+                .args(["-KILL", &pid.to_string()])
+                .status();
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        log_line(app, &format!("旧残留 pid {pid} 清理后端口仍被占用"));
+    } else {
+        log_line(app, &format!("旧残留 pid {pid} 已清理，端口 {PORT} 已释放"));
+    }
 }
 
 /// 端口上是否有任何 HTTP 服务在应答（用于诊断旧进程残留占端口）。
@@ -251,6 +335,7 @@ fn supervise(app: tauri::AppHandle) {
                 false,
             );
             kill_sidecar(&app);
+            cleanup_stale_sidecar(&app);
             match spawn_sidecar(&app) {
                 Ok(child) => {
                     if let Ok(mut guard) = app.state::<Sidecar>().0.lock() {
@@ -271,7 +356,7 @@ fn supervise(app: tauri::AppHandle) {
                 }
                 if let Some(exited) = child_exited(&app) {
                     last_err = if port_occupied() {
-                        format!("{exited}，且端口 {PORT} 被占用：可能有旧的忆链进程残留，请关掉所有忆链窗口后重新打开。")
+                        format!("{exited}，且端口 {PORT} 被占用：旧残留自动清理未成功，请关掉所有忆链窗口后重新打开。")
                     } else {
                         format!("{exited}。请看启动日志里本地服务的报错。")
                     };
@@ -318,6 +403,7 @@ fn supervise(app: tauri::AppHandle) {
                 }
                 log_line(&app, "看门狗：本地服务无响应，尝试自动重启…");
                 kill_sidecar(&app);
+                cleanup_stale_sidecar(&app);
                 let mut recovered = false;
                 for _ in 0..MAX_ATTEMPTS {
                     match spawn_sidecar(&app) {
@@ -429,7 +515,7 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::dunce_path;
+    use super::{dunce_path, parse_health_pid, stale_sidecar_pid};
     use std::path::PathBuf;
 
     #[test]
@@ -448,6 +534,20 @@ mod tests {
             dunce_path(PathBuf::from(r"\\?\UNC\server\share\memchain\node.exe")),
             PathBuf::from(r"\\server\share\memchain\node.exe")
         );
+    }
+
+    #[test]
+    fn detects_stale_sidecar_pid() {
+        let body = "HTTP/1.1 200 OK\r\n\r\n{\"ok\":true,\"app\":\"memchain\",\"pid\":12345,\"instance\":\"mc-old\"}";
+        assert_eq!(parse_health_pid(body), Some(12345));
+        assert_eq!(stale_sidecar_pid(body, "mc-new", 999), Some(12345));
+        // 本次实例不杀
+        assert_eq!(stale_sidecar_pid(body, "mc-old", 999), None);
+        // 壳自身 pid 不杀
+        assert_eq!(stale_sidecar_pid(body, "mc-new", 12345), None);
+        // 别的服务占端口不误杀
+        let other = "HTTP/1.1 200 OK\r\n\r\n{\"app\":\"other\",\"pid\":777}";
+        assert_eq!(stale_sidecar_pid(other, "mc-new", 999), None);
     }
 
     #[test]
