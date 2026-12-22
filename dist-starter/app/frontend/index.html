@@ -2502,7 +2502,7 @@ function setPageRender(){
       '<div style="text-align:center;padding:26px 0">'+
       '<img src="'+document.querySelector('.logo img').src+'" style="width:72px;height:72px;border-radius:18px">'+
       '<h3 style="margin-top:16px">忆链 MemChain</h3>'+
-      '<p class="desc">换模型，不换记忆<br>基于 DeepSeek Harness 底座 · TAG+RAG+SLC 分层记忆<br>版本 <span id=\"appVer\">0.3.11</span></p></div>'+
+      '<p class="desc">换模型，不换记忆<br>基于 DeepSeek Harness 底座 · TAG+RAG+SLC 分层记忆<br>版本 <span id=\"appVer\">0.3.13</span></p></div>'+
       row('检查更新','发现新版自动下载更新，数据保留', '<button class="chip-btn" id="checkUpdate">检查</button>')+
       row('更新通道','调试：10 秒轮询实时更新；正式：30 分钟轮询',
         '<select id="updateChannel" class="model-sel"><option value="stable">正式通道</option><option value="debug">调试通道</option></select>')+
@@ -3592,6 +3592,25 @@ main{grid-template-columns:var(--lw,292px) 1fr var(--rw,330px)}
         :'预览版暂不校验验证码，软件版邮箱验证。直接填邮箱和密码即可注册。')+'</div>';
     pass2.closest('.mp-field').before(field);
     const btn=field.querySelector('#authSend');
+    const note=field.querySelector('#authCodeNote');
+    const guideMail=()=>{
+      note.innerHTML='发信通道还没配：服务器已预填，只需填一次发信邮箱和授权码。'+
+        '<button class="chip-btn" id="authGoMail" style="margin-left:6px">去配置</button>';
+      note.querySelector('#authGoMail').onclick=()=>{
+        const dlg=field.closest('.mc-dlg');if(dlg)dlg.remove();
+        try{setSection='account';setNavRender();setPageRender();
+          document.querySelector('#setMask').classList.add('show');
+          setTimeout(()=>{const c=document.querySelector('#mailCard');
+            if(c){c.scrollIntoView({block:'center'});
+              const u=c.querySelector('#mailUser');if(u)u.focus()}},80);
+        }catch(e){toast('到设置 → 账号 → 发信通道填发信邮箱和授权码')}
+      };
+    };
+    if(window.__mcSidecar){
+      fetch('/api/mail/config').then(r=>r.json()).then(d=>{
+        if(d&&!d.configured)guideMail();
+      }).catch(()=>{});
+    }
     btn.onclick=async()=>{
       const email=document.querySelector('#authEmail').value.trim().toLowerCase();
       if(!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)){toast('先填对邮箱');return}
@@ -3603,8 +3622,11 @@ main{grid-template-columns:var(--lw,292px) 1fr var(--rw,330px)}
         const r=await fetch('/api/auth/send-code',{method:'POST',
           headers:{'content-type':'application/json'},body:JSON.stringify({email})});
         const d=await r.json();
-        toast(d.ok?'验证码已发到邮箱':(d.reason==='mail_not_configured'
-          ?'发信通道未配置，配好邮箱接口即可发送':'发送失败，稍后再试'));
+        if(d.ok)toast('验证码已发到邮箱');
+        else if(d.reason==='mail_not_configured'){
+          clearInterval(timer);btn.disabled=false;btn.textContent='获取验证码';
+          guideMail();toast('发信通道未配置，点「去配置」填一次邮箱和授权码');
+        }else toast(d.hint||'发送失败，稍后再试');
       }catch(e){toast('当前是界面预览，发信接口在软件本地服务里')}
     };
   });
@@ -4688,11 +4710,10 @@ main{grid-template-columns:var(--lw,292px) 1fr var(--rw,330px)}
       '<div class="balance-row"><b>发信通道（注册验证码）</b>' +
       '<span id="mailState" style="color:var(--muted);font-size:13px">读取中…</span></div>' +
       '<div style="display:grid;gap:8px;margin-top:12px">' +
-      '<input id="mailHost" placeholder="SMTP 服务器，如 smtp.qq.com" value="smtp.qq.com">' +
       '<input id="mailUser" placeholder="发信邮箱" autocomplete="off">' +
-      '<input id="mailPass" type="password" placeholder="SMTP 授权码（不是邮箱登录密码）" autocomplete="off">' +
+      '<input id="mailPass" type="password" placeholder="授权码（不是邮箱登录密码）" autocomplete="off">' +
       '<div id="mailHint" style="color:var(--muted);font-size:12.5px;line-height:1.6">' +
-      'QQ 邮箱：设置 → 账号与安全 → POP3/SMTP 开启后生成授权码，填到这里保存。授权码只存在本机凭据文件里，不上传、不回显。</div>' +
+      '服务器已预填（QQ 邮箱 smtp.qq.com:465 SSL），只填发信邮箱和授权码保存一次，重启不用再填。</div>' +
       '<div style="display:flex;gap:8px;flex-wrap:wrap">' +
       '<button class="btn-black" id="mailSave">保存发信配置</button>' +
       '<button class="btn-line" id="mailTest">发送测试邮件</button></div></div>';
@@ -4707,7 +4728,6 @@ main{grid-template-columns:var(--lw,292px) 1fr var(--rw,330px)}
       try {
         const d = await (await fetch('/api/mail/config')).json();
         $q('#mailState').textContent = d.configured ? '已配置 · ' + d.user : '未配置';
-        if (d.host) $q('#mailHost').value = d.host;
         if (d.user) $q('#mailUser').value = d.user;
         if (d.configured) $q('#mailPass').placeholder = '已保存（重新填写可更换）';
       } catch(e) { $q('#mailState').textContent = '本地服务未响应'; }
@@ -4715,10 +4735,9 @@ main{grid-template-columns:var(--lw,292px) 1fr var(--rw,330px)}
     refresh();
     $q('#mailSave').onclick = async () => {
       if (!window.__mcSidecar) { toast('预览版不能保存发信配置，软件版里填'); return; }
-      const body = { host: $q('#mailHost').value.trim(), user: $q('#mailUser').value.trim(),
-        pass: $q('#mailPass').value };
-      if (!body.host || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(body.user) || !body.pass) {
-        toast('请填 SMTP 服务器、发信邮箱和授权码'); return;
+      const body = { user: $q('#mailUser').value.trim(), pass: $q('#mailPass').value };
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(body.user) || !body.pass) {
+        toast('只填发信邮箱和授权码保存即可'); return;
       }
       $q('#mailSave').disabled = true;
       try {
@@ -5287,10 +5306,10 @@ body{-webkit-user-select:none;user-select:none}
 .mc-card h3,.toast,#updateStatus{ -webkit-user-select:text!important;user-select:text!important }
 button,nav,header,.navrow,.sec-title,.set-nav,.tabs,.chip,.pill,.dsh-row{ -webkit-user-select:none!important;user-select:none!important }
 /* v44: 苹果式红黄绿窗口按钮（右上角） */
-#mcTraffic{position:fixed;top:14px;right:16px;z-index:900;display:none;gap:8px;align-items:center}
+#mcTraffic{position:fixed;top:8px;right:10px;z-index:10000;display:none;gap:8px;align-items:center;-webkit-app-region:no-drag}
 body.mc-tauri #mcTraffic{display:flex}
-body.mc-tauri header{padding-right:118px}
-.mc-dot{width:14px;height:14px;border-radius:50%;border:none;padding:0;display:grid;place-items:center;
+body.mc-tauri header{padding-right:88px}
+.mc-dot{-webkit-app-region:no-drag;width:14px;height:14px;border-radius:50%;border:none;padding:0;display:grid;place-items:center;
   font-size:10px;line-height:1;color:rgba(0,0,0,.55);cursor:pointer;box-shadow:inset 0 0 0 .5px rgba(0,0,0,.18)}
 .mc-dot span{opacity:0;transition:opacity .12s;pointer-events:none;font-weight:800}
 #mcTraffic:hover .mc-dot span{opacity:1}
@@ -5309,9 +5328,9 @@ body.mc-tauri header{padding-right:118px}
   const header=document.querySelector('header');
   if(header&&isTauri)header.setAttribute('data-tauri-drag-region','');
   const bar=document.createElement('div');bar.id='mcTraffic';
-  bar.innerHTML='<button class="mc-dot red" id="mcWinClose" title="关闭" aria-label="关闭"><span>×</span></button>'+
-    '<button class="mc-dot yellow" id="mcWinMin" title="最小化" aria-label="最小化"><span>−</span></button>'+
-    '<button class="mc-dot green" id="mcWinMax" title="最大化/还原" aria-label="最大化或还原"><span>+</span></button>';
+  bar.innerHTML='<button class="mc-dot yellow" id="mcWinMin" title="最小化" aria-label="最小化"><span>−</span></button>'+
+    '<button class="mc-dot green" id="mcWinMax" title="最大化/还原" aria-label="最大化或还原"><span>+</span></button>'+
+    '<button class="mc-dot red" id="mcWinClose" title="关闭" aria-label="关闭"><span>×</span></button>';
   document.body.appendChild(bar);
   async function winAct(act){
     try{

@@ -25,7 +25,7 @@ const here = dunce(dirname(fileURLToPath(import.meta.url)));
 const root = join(here, '..', 'frontend');
 const dataDir = dunce(process.env.MEMCHAIN_DATA_DIR) || join(here, '..', 'data');
 const port = +(process.env.MEMCHAIN_PORT || 17890);
-const VERSION = '0.3.11';
+const VERSION = '0.3.13';
 const workspaceRoot = resolve(dunce(process.env.MEMCHAIN_WORKSPACE) || join(here, '..', 'workspace'));
 const DEFAULT_GITHUB_REPO = 'zhangxuelin-91/memchain';
 const updateUrlEnv = process.env.MEMCHAIN_UPDATE_URL || '';
@@ -167,7 +167,9 @@ if (e.MEMCHAIN_SMTP_HOST && e.MEMCHAIN_SMTP_USER && e.MEMCHAIN_SMTP_PASS)
     user: e.MEMCHAIN_SMTP_USER, pass: e.MEMCHAIN_SMTP_PASS, from: e.MEMCHAIN_MAIL_FROM || e.MEMCHAIN_SMTP_USER };
 else {
   try { const m = JSON.parse((await loadCreds())['__mail'] || 'null');
-    mailCfgCache = (m && m.host && m.user && m.pass) ? m : null;
+    mailCfgCache = (m && m.user && m.pass)
+      ? { host: m.host || 'smtp.qq.com', port: +(m.port || 465), ssl: true,
+          user: m.user, pass: m.pass, from: m.from || m.user } : null;
   } catch { mailCfgCache = null; }
 }
 return mailCfgCache;
@@ -177,7 +179,7 @@ async function sendMailRaw(to, subject, text) {
 const cfg = mailCfgCache || await loadMailCfg();
 if (!cfg)
 return { ok: false, reason: 'mail_not_configured',
-  hint: '发信通道未配置：到设置 → 账号 → 发信通道，填发信邮箱和 SMTP 授权码保存（QQ 邮箱在设置 → 账号与安全 → POP3/SMTP 里开启并生成授权码）' };
+  hint: '发信通道未配置：服务器已预填，只需到设置 → 账号填发信邮箱和授权码保存一次' };
 await smtpSend({ ...cfg, to, subject, text });
 return { ok: true };
 }
@@ -1399,21 +1401,25 @@ return json(res, 200, { ok: true, app: 'memchain', version: kvGet('app-version')
 if (path === '/api/mail/config' && req.method === 'GET') {
   const cfg = mailCfgCache || await loadMailCfg();
   return json(res, 200, { ok: true, configured: !!cfg,
-    host: cfg?.host || 'smtp.qq.com', port: cfg?.port || 465,
+    host: cfg?.host || 'smtp.qq.com', port: cfg?.port || 465, ssl: true,
     user: cfg?.user || '', from: cfg?.from || '',
     hint: cfg ? '发信通道已配置，注册验证码会真发到邮箱'
-      : '未配置：填发信邮箱与 SMTP 授权码后保存。QQ 邮箱在 设置 → 账号与安全 → POP3/SMTP 开启并生成授权码' });
+      : '未配置：服务器已预填（smtp.qq.com:465 SSL），只填发信邮箱和授权码保存一次即可' });
 }
 if (path === '/api/mail/config' && req.method === 'POST') {
   const b = await bodyJson(req);
-  if (!b.host || !EMAIL_RE.test(b.user || '') || !b.pass)
-    return json(res, 400, { ok: false, hint: '请填 SMTP 服务器、发信邮箱和授权码（授权码不是邮箱登录密码）' });
-  const cfg = { host: String(b.host).trim(), port: +(b.port || 465),
-    user: String(b.user).trim(), pass: String(b.pass), from: String(b.from || b.user).trim() };
+  // 服务器预填：前端只送发信邮箱+授权码；host/port 仅高级覆盖时才传
+  const prev = mailCfgCache || await loadMailCfg();
+  const pass = String(b.pass || (prev && prev.user === String(b.user || '').trim() ? prev.pass : ''));
+  if (!EMAIL_RE.test(b.user || '') || !pass)
+    return json(res, 400, { ok: false, hint: '只填发信邮箱和授权码保存即可（授权码不是邮箱登录密码）' });
+  const cfg = { host: String(b.host || 'smtp.qq.com').trim(), port: +(b.port || 465), ssl: true,
+    user: String(b.user).trim(), pass, from: String(b.from || b.user).trim() };
   await saveCred('__mail', JSON.stringify(cfg));
   mailCfgCache = cfg;
   return json(res, 200, { ok: true, configured: true, user: cfg.user,
-    hint: '已保存。点「发送测试邮件」确认能发出去' });
+    host: cfg.host, port: cfg.port, ssl: true,
+    hint: '已保存，重启软件也不用再填。点「发送测试邮件」确认能发出去' });
 }
 if (path === '/api/mail/test' && req.method === 'POST') {
   const b = await bodyJson(req);
@@ -1424,7 +1430,9 @@ if (path === '/api/mail/test' && req.method === 'POST') {
       '这是一封测试邮件：收到说明发信通道已通，注册验证码可以真发。');
     return json(res, r.ok ? 200 : 503, r.ok ? { ok: true, hint: '测试邮件已发到 ' + to + '，去邮箱看看（包括垃圾箱）' } : r);
   } catch (e) { return json(res, 502, { ok: false, reason: 'smtp_error',
-    hint: '发信失败：' + e.message + '。检查授权码是否正确、SMTP 是否已开启' }); }
+    hint: /535|auth/i.test(e.message)
+      ? '发信失败：授权码不对或已失效，去 QQ 邮箱重新生成授权码再填'
+      : '发信失败：' + e.message + '。检查授权码是否正确、SMTP 是否已开启' }); }
 }
 // --- 验证码 ---
 if (path === '/api/auth/send-code' && req.method === 'POST') {

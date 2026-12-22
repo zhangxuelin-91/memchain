@@ -1,6 +1,6 @@
 {
-  "version": "0.3.11",
-  "packageUrl": "package-0.3.11.json",
-  "sha256": "f0a484bf23aa21780c4cd564eb627e320fca81c0acc896c9494dc9e49f6f91a1",
-  "notes": "语义框挪记忆页底部/语音输入/提示词优化"
+  "version": "0.3.13",
+  "packageUrl": "package-0.3.13.json",
+  "sha256": "a688de0621e80984e409277a1b2962f3c20626352e447336639476be7f5b45bd",
+  "notes": "窗口圆点贴最外缘黄绿红顺序"
 }
