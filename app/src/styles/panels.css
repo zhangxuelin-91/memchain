@@ -1,0 +1,17 @@
+/* panels.css — 提供商/账号/插件/团队/多智能体面板补充样式
+ * 复用 settings.css/components.css 的 mp-*、plug-*、team-* 类，
+ * 这里只补表单错误/成功提示、代码输入框与面板弹窗宽度。 */
+
+.form-err{margin:12px 0;padding:11px 13px;border-radius:12px;background:var(--chip);
+  border:1px solid #c62f3b;color:#c62f3b;font-size:13px;line-height:1.6}
+.form-ok{margin:12px 0;padding:11px 13px;border-radius:12px;background:var(--chip);
+  border:1px solid var(--line);font-size:13px;line-height:1.6}
+.code-input{width:100%;padding:11px 13px;border:1.5px solid var(--line);border-radius:10px;
+  background:var(--panel);color:var(--ink);font:inherit;font-size:13px;line-height:1.6;
+  outline:none;resize:vertical;box-sizing:border-box}
+.code-input:focus{border-color:var(--ink)}
+.mp-field textarea{width:100%}
+.panel-modal{width:min(560px,96vw)}
+.panel-modal h2{margin-bottom:14px}
+.mp-seg button{flex:1}
+button:disabled{opacity:.55;cursor:not-allowed}

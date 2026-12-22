@@ -6,8 +6,8 @@
 import { create } from 'zustand';
 import * as api from '../lib/api';
 import type {
-  EffortLevel, Health, ModelOption, PermissionMode, Provider,
-  RightTab, Session, SettingsSection, SlcStatus,
+  EffortLevel, Health, ModelOption, MultiConfig, PermissionMode, Provider,
+  RightTab, Session, SettingsSection, SidePanel, SlcStatus, TeamState,
 } from '../lib/types';
 
 const LS = {
@@ -15,6 +15,9 @@ const LS = {
   model: 'memchain-model-slot',
   promptOpt: 'memchain-prompt-opt',
   effort: 'memchain-effort',
+  account: 'memchain-account-email',
+  multi: 'memchain-multi',
+  team: 'memchain-team',
 };
 const lsGet = (k: string): string | null => {
   try { return localStorage.getItem(k); } catch { return null; }
@@ -26,6 +29,23 @@ const lsSet = (k: string, v: string | null) => {
   } catch { /* 隐私模式等存不了就算了，不挡主链路 */ }
 };
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
+
+const lsJson = <T,>(k: string): T | null => {
+  try {
+    const v = localStorage.getItem(k);
+    return v ? (JSON.parse(v) as T) : null;
+  } catch { return null; }
+};
+
+function loadMulti(): MultiConfig {
+  const m = lsJson<Partial<MultiConfig>>(LS.multi);
+  const slots = Array.isArray(m?.slots) ? m.slots.map((x) => String(x || '')) : [];
+  return {
+    enabled: !!m?.enabled,
+    slots: [slots[0] ?? '', slots[1] ?? '', slots[2] ?? ''],
+    rounds: [1, 2, 3, 5].includes(Number(m?.rounds)) ? Number(m?.rounds) : 2,
+  };
+}
 
 export type ConnState = 'checking' | 'online' | 'offline';
 
@@ -56,9 +76,21 @@ export interface AppState {
   /** 已选模型 slot「providerId / model」，null=未接入 */
   modelId: string | null;
   effort: EffortLevel;
+  /** 已登录账号邮箱（账号在 sidecar SQLite；登录标记记在本机，null=未登录） */
+  accountEmail: string | null;
+  /** 左栏入口面板（团队/插件/多智能体），null=未打开 */
+  panel: SidePanel | null;
+  multi: MultiConfig;
+  team: TeamState | null;
   // 动作
   init: () => Promise<void>;
   refreshSessions: () => Promise<void>;
+  /** 提供商增删改后重拉列表并重建模型选项（已选模型被删时如实清掉） */
+  refreshProviders: () => Promise<void>;
+  setAccount: (email: string | null) => void;
+  setPanel: (panel: SidePanel | null) => void;
+  setMulti: (multi: MultiConfig) => void;
+  setTeam: (team: TeamState | null) => void;
   selectSession: (id: string) => Promise<void>;
   newSession: () => Promise<void>;
   /** 返回 false = 未受理（离线/忙），Composer 保留输入不清空 */
@@ -134,6 +166,10 @@ export const useAppStore = create<AppState>()((set, get) => {
     modelId: lsGet(LS.model),
     effort: (['low', 'medium', 'high'].includes(lsGet(LS.effort) ?? '')
       ? lsGet(LS.effort) : 'medium') as EffortLevel,
+    accountEmail: lsGet(LS.account),
+    panel: null,
+    multi: loadMulti(),
+    team: lsJson<TeamState>(LS.team),
 
     showNotice,
 
@@ -193,6 +229,29 @@ export const useAppStore = create<AppState>()((set, get) => {
       });
     },
 
+    refreshProviders: async () => {
+      const providers = await api.listProviders();
+      const models = api.modelsOf(providers);
+      const cur = get().modelId;
+      const modelId = cur && models.some((m) => m.id === cur) ? cur : null;
+      if (modelId !== cur) lsSet(LS.model, modelId);
+      set({ providers, models, modelId });
+    },
+
+    setAccount: (email) => {
+      lsSet(LS.account, email);
+      set({ accountEmail: email });
+    },
+    setPanel: (panel) => set({ panel }),
+    setMulti: (multi) => {
+      lsSet(LS.multi, JSON.stringify(multi));
+      set({ multi });
+    },
+    setTeam: (team) => {
+      lsSet(LS.team, team ? JSON.stringify(team) : null);
+      set({ team });
+    },
+
     selectSession: async (id) => {
       set({ activeId: id, selectedNodeId: null });
       if (get().conn !== 'online') return;
@@ -232,6 +291,10 @@ export const useAppStore = create<AppState>()((set, get) => {
         showNotice('本地服务未连接，消息还没发出去（输入已保留）。连上 sidecar 后再发送。');
         return false;
       }
+      if (st.multi.enabled && !st.multi.slots[0]) {
+        showNotice('多智能体已开启但主智能体还没选模型：左侧「多智能体协同」里先选（输入已保留）。');
+        return false;
+      }
       set({ busy: true });
       void (async () => {
         try {
@@ -247,7 +310,7 @@ export const useAppStore = create<AppState>()((set, get) => {
             sess = get().sessions.find((s) => s.id === sess?.id) ?? sess;
           }
           const sid = sess.id;
-          const slot = get().modelId;
+          const slot = get().multi.enabled ? get().multi.slots[0] : get().modelId;
 
           // 2) 优化开关：发送前自动优化，失败按原文发（单文件同口径）
           let sendText = text;
@@ -278,10 +341,36 @@ export const useAppStore = create<AppState>()((set, get) => {
             api.patchSession(sid, { title: titled.title }).catch(() => {});
           }
 
-          // 4) 回复：无模型诚实降级；有模型真流式，错误原因写进回复
+          // 4) 回复：多智能体走 sidecar 编排；无模型诚实降级；
+          //    有模型真流式，错误原因写进回复
           let reply: string;
           let replyMeta: string;
-          if (!slot) {
+          if (get().multi.enabled) {
+            replyMeta = '多智能体协同';
+            patchLocal(sid, (s) => ({
+              ...s, messages: [...s.messages,
+                { role: 'assistant', text: '多智能体商讨中…', meta: replyMeta, created: Date.now() }],
+            }));
+            try {
+              const m = get().multi;
+              const r = await api.runMulti({
+                slots: m.slots.filter(Boolean), task: sendText, rounds: m.rounds,
+              });
+              reply = [
+                ...r.steps.map((x) => `【${x.agent} · ${x.phase}】\n${x.text}`),
+                `【主智能体结论】\n${r.final}`,
+              ].join('\n\n');
+              if (!r.final.trim()) reply = '（多智能体没有返回结论，检查各智能体模型配置后重试）';
+            } catch (e) {
+              reply = `调用失败：${errText(e)}\n消息已保存在本机对话中，修好配置后重新发送即可。`;
+              showNotice('多智能体调用失败，原因已写在回复里');
+            }
+            patchLocal(sid, (s) => ({
+              ...s,
+              messages: s.messages.map((msg, i) =>
+                i === s.messages.length - 1 ? { ...msg, text: reply } : msg),
+            }));
+          } else if (!slot) {
             reply = '消息已保存在本机对话中。还没接入模型：到设置 → 模型添加提供商，'
               + '再在输入框下方选一个模型，就能真回复；记忆提炼照常进行。';
             replyMeta = '未接入模型';

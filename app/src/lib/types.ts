@@ -129,3 +129,82 @@ export function slotModelName(slot: string | null | undefined): string {
   const i = slot.indexOf(' / ');
   return i < 0 ? slot : slot.slice(i + 3);
 }
+
+/** 内置目录提供商（单文件 CATALOG_IDS，v22）：只显示已添加的，添加时从目录选 */
+export const CATALOG_IDS = [
+  'amazon-bedrock', 'ant-ling', 'anthropic', 'azure', 'baseten', 'cerebras',
+  'cloudflare-ai-gateway', 'cloudflare-workers-ai', 'deepseek', 'fireworks',
+  'github-copilot', 'google', 'google-vertex', 'groq', 'huggingface', 'kimi',
+  'minimax', 'mistral', 'moonshot', 'openai', 'openrouter', 'qwen',
+  'siliconflow', 'together', 'volcengine', 'xai', 'zhipu',
+] as const;
+
+/**
+ * sidecar 内置默认 API 地址（CATALOG_BASE 同口径，只读镜像）：
+ * 不在此表里的目录提供商没有内置地址，保存时必须手填 API 地址，
+ * 否则对话时 sidecar 会明确报「没有 API 地址」。
+ */
+export const CATALOG_BASE: Record<string, string> = {
+  deepseek: 'https://api.deepseek.com/v1',
+  openai: 'https://api.openai.com/v1',
+  moonshot: 'https://api.moonshot.cn/v1',
+  kimi: 'https://api.moonshot.cn/v1',
+  zhipu: 'https://open.bigmodel.cn/api/paas/v4',
+  glm: 'https://open.bigmodel.cn/api/paas/v4',
+  qwen: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
+  dashscope: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
+  anthropic: 'https://api.anthropic.com/v1',
+  ollama: 'http://127.0.0.1:11434/v1',
+  siliconflow: 'https://api.siliconflow.cn/v1',
+  openrouter: 'https://openrouter.ai/api/v1',
+  groq: 'https://api.groq.com/openai/v1',
+  xai: 'https://api.x.ai/v1',
+  google: 'https://generativelanguage.googleapis.com/v1beta/openai',
+  gemini: 'https://generativelanguage.googleapis.com/v1beta/openai',
+};
+
+/** GET /api/mail/config：发信通道状态（授权码永不回显） */
+export interface MailConfig {
+  configured: boolean; host: string; port: number;
+  user: string; from: string; hint: string;
+}
+
+/** GET /api/plugins 行（manifest 不回传，只有已安装登记信息） */
+export interface PluginInfo {
+  name: string; version: string; enabled: boolean; installedAt: number;
+}
+
+/** /api/skills/detect|import 的 Skill（本机目录扫描结果） */
+export interface SkillInfo {
+  name: string; desc: string; path: string; source: string;
+}
+
+/** MCP 服务器配置（env 值回传时已打码 ••••尾号，保存时打码值不能回写） */
+export interface McpServer {
+  name: string; command: string; args: string[];
+  env: Record<string, string>;
+}
+
+/** 多智能体配置：最多 3 个模型（主 + 两副），协作方式按任务自动（单文件 v32） */
+export interface MultiConfig {
+  enabled: boolean;
+  /** slot「providerId / model」，空串 = 未选；[0] 是主智能体 */
+  slots: [string, string, string];
+  rounds: number;
+}
+
+/** 团队协作状态（本机保存；房间本身在队长机 sidecar 内存里，重启即失效） */
+export interface TeamState {
+  role: 'captain' | 'member';
+  code: string;
+  /** 成员侧：队长机地址，如 http://192.168.1.5:17890 */
+  captainUrl?: string;
+  memberId?: string;
+  members: string[];
+  /** 上次同步到的事件序号（成员拉取增量用） */
+  seq: number;
+  updatedAt: number;
+}
+
+/** 左栏三个入口面板 */
+export type SidePanel = 'team' | 'plugins' | 'multi';

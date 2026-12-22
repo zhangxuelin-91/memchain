@@ -1,0 +1,281 @@
+// 设置 → 账号：邮箱注册/登录（账号落 sidecar SQLite）+ 发信通道配置。
+// 发信通道已配置时注册强制邮箱验证码；未配置时 sidecar 降级放行，
+// 界面明说「未校验」并引导先配发信（服务器已预填，只填邮箱+授权码）。
+import { useEffect, useRef, useState } from 'react';
+import * as api from '../lib/api';
+import type { MailConfig } from '../lib/types';
+import { useAppStore } from '../store/useAppStore';
+
+const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+export default function AccountSettings() {
+  const s = useAppStore();
+  const offline = s.conn !== 'online';
+  const [mode, setMode] = useState<'login' | 'register'>('login');
+  const [email, setEmail] = useState('');
+  const [password, setPassword] = useState('');
+  const [password2, setPassword2] = useState('');
+  const [code, setCode] = useState('');
+  const [countdown, setCountdown] = useState(0);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [mail, setMail] = useState<MailConfig | null>(null);
+  const [mailUser, setMailUser] = useState('');
+  const [mailPass, setMailPass] = useState('');
+  const [mailBusy, setMailBusy] = useState<'save' | 'test' | null>(null);
+  const [mailError, setMailError] = useState<string | null>(null);
+  const timer = useRef<ReturnType<typeof setInterval> | null>(null);
+
+  useEffect(() => {
+    if (offline) return;
+    api.getMailConfig()
+      .then((cfg) => { setMail(cfg); setMailUser(cfg.user); })
+      .catch(() => setMail(null));
+  }, [offline]);
+
+  useEffect(() => () => { if (timer.current) clearInterval(timer.current); }, []);
+
+  const startCountdown = () => {
+    setCountdown(60);
+    if (timer.current) clearInterval(timer.current);
+    timer.current = setInterval(() => {
+      setCountdown((n) => {
+        if (n <= 1) {
+          if (timer.current) clearInterval(timer.current);
+          return 0;
+        }
+        return n - 1;
+      });
+    }, 1000);
+  };
+
+  const sendCode = async () => {
+    const em = email.trim().toLowerCase();
+    if (!EMAIL_RE.test(em)) { setError('先填对邮箱，再获取验证码。'); return; }
+    setError(null);
+    startCountdown();
+    try {
+      await api.sendAuthCode(em);
+      s.showNotice('验证码已发到邮箱，5 分钟内有效');
+    } catch (e) {
+      setCountdown(0);
+      if (timer.current) clearInterval(timer.current);
+      if (e instanceof api.ApiError && e.reason === 'mail_not_configured') {
+        setError('发信通道还没配：下方「发信通道」服务器已预填，填一次发信邮箱和授权码保存，'
+          + '之后验证码就能真发。在此之前注册不会校验验证码。');
+      } else {
+        setError(`验证码没发出去：${errText(e)}`);
+      }
+    }
+  };
+
+  const submit = async () => {
+    const em = email.trim().toLowerCase();
+    if (!EMAIL_RE.test(em)) { setError('邮箱格式不对，再检查一下。'); return; }
+    if (password.length < 6) { setError('密码至少 6 位。'); return; }
+    if (mode === 'register' && password !== password2) {
+      setError('两次密码不一致。');
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    try {
+      if (mode === 'register') {
+        const r = await api.registerAccount({ email: em, password, code });
+        s.setAccount(r.email);
+        s.showNotice(r.codeVerified
+          ? '注册成功，邮箱已验证'
+          : '注册成功（发信通道未配置，本次未校验邮箱验证码）');
+      } else {
+        const r = await api.loginAccount({ email: em, password });
+        s.setAccount(r.email);
+        s.showNotice('登录成功');
+      }
+      setPassword('');
+      setPassword2('');
+      setCode('');
+    } catch (e) {
+      setError(errText(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const saveMail = async () => {
+    if (!EMAIL_RE.test(mailUser.trim())) {
+      setMailError('发信邮箱格式不对。');
+      return;
+    }
+    if (!mailPass && !(mail?.configured && mail.user === mailUser.trim())) {
+      setMailError('填授权码（不是邮箱登录密码，在 QQ 邮箱设置里生成）。');
+      return;
+    }
+    setMailBusy('save');
+    setMailError(null);
+    try {
+      const hint = await api.saveMailConfig({ user: mailUser, pass: mailPass });
+      setMailPass('');
+      const cfg = await api.getMailConfig().catch(() => null);
+      if (cfg) setMail(cfg);
+      s.showNotice(hint);
+    } catch (e) {
+      setMailError(errText(e));
+    } finally {
+      setMailBusy(null);
+    }
+  };
+
+  const testMail = async () => {
+    setMailBusy('test');
+    setMailError(null);
+    try {
+      s.showNotice(await api.testMail(mailUser.trim() || undefined));
+    } catch (e) {
+      setMailError(errText(e));
+    } finally {
+      setMailBusy(null);
+    }
+  };
+
+  return (
+    <>
+      <h3>账号</h3>
+      {s.accountEmail ? (
+        <div className="acct-card">
+          <div className="acct-ava">{s.accountEmail.slice(0, 1).toUpperCase()}</div>
+          <div style={{ flex: 1, minWidth: 0 }}>
+            <b>{s.accountEmail}</b>
+            <div className="mp-state">
+              本机账号 · 对话与记忆保存在本机{offline ? '（本地服务未连接，登录标记保留在本机）' : ''}
+            </div>
+          </div>
+          <button
+            className="btn-line"
+            onClick={() => { s.setAccount(null); s.showNotice('已退出登录，对话与记忆仍在本机'); }}
+          >退出登录</button>
+        </div>
+      ) : offline ? (
+        <div className="empty"><div className="ring-lg" />
+          本地服务未连接<br />账号保存在本地服务里，连上 sidecar 后再注册或登录；
+          现在是本地模式，对话与记忆都保存在本机
+        </div>
+      ) : (
+        <div>
+          <div className="mp-seg">
+            <button
+              className={mode === 'login' ? 'on' : ''}
+              onClick={() => { setMode('login'); setError(null); }}
+            >登录</button>
+            <button
+              className={mode === 'register' ? 'on' : ''}
+              onClick={() => { setMode('register'); setError(null); }}
+            >注册</button>
+          </div>
+          <div className="mp-field">
+            <label>邮箱</label>
+            <input
+              type="email" value={email} autoComplete="email"
+              placeholder="you@example.com"
+              onChange={(e) => setEmail(e.target.value)}
+            />
+          </div>
+          <div className="mp-field">
+            <label>密码（至少 6 位）</label>
+            <input
+              type="password" value={password}
+              autoComplete={mode === 'register' ? 'new-password' : 'current-password'}
+              placeholder="输入密码"
+              onChange={(e) => setPassword(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && mode === 'login') void submit();
+              }}
+            />
+          </div>
+          {mode === 'register' && (
+            <>
+              <div className="mp-field">
+                <label>确认密码</label>
+                <input
+                  type="password" value={password2} autoComplete="new-password"
+                  placeholder="再输一次密码"
+                  onChange={(e) => setPassword2(e.target.value)}
+                />
+              </div>
+              <div className="mp-field">
+                <label>邮箱验证码</label>
+                <div style={{ display: 'flex', gap: 8 }}>
+                  <input
+                    value={code} inputMode="numeric" style={{ flex: 1 }}
+                    placeholder="6 位验证码"
+                    onChange={(e) => setCode(e.target.value)}
+                  />
+                  <button
+                    className="btn-line" style={{ whiteSpace: 'nowrap' }}
+                    disabled={countdown > 0}
+                    onClick={() => void sendCode()}
+                  >{countdown > 0 ? `${countdown}s 后重发` : '获取验证码'}</button>
+                </div>
+                <div className="mp-state" style={{ marginTop: 6, lineHeight: 1.6 }}>
+                  {mail?.configured
+                    ? '验证码会发到你的邮箱，5 分钟内有效。'
+                    : '发信通道还没配（见下方）：配好后验证码真发到邮箱；未配时注册不校验验证码，会如实标注。'}
+                </div>
+              </div>
+            </>
+          )}
+          {error && <div className="form-err" role="alert">{error}</div>}
+          <div className="mp-foot">
+            <button
+              className="btn-black" disabled={busy}
+              onClick={() => void submit()}
+            >{busy ? '处理中…' : mode === 'register' ? '注册并登录' : '登录'}</button>
+          </div>
+        </div>
+      )}
+
+      <div className="set-group">发信通道</div>
+      {offline ? (
+        <p className="mp-intro">本地服务未连接，读不到发信配置。</p>
+      ) : (
+        <div className="provider-card">
+          <b>{mail?.configured ? '已配置' : '未配置'}</b>
+          <p className="mp-state" style={{ lineHeight: 1.7 }}>
+            {mail
+              ? `${mail.hint}（${mail.host}:${mail.port} SSL，服务器已预填）`
+              : '正在读取发信配置…'}
+          </p>
+          <div className="mp-field" style={{ marginTop: 12 }}>
+            <label>发信邮箱</label>
+            <input
+              type="email" value={mailUser} placeholder="发验证码用的邮箱"
+              onChange={(e) => setMailUser(e.target.value)}
+            />
+          </div>
+          <div className="mp-field">
+            <label>
+              授权码（不是邮箱登录密码）
+              {mail?.configured ? '，已保存过则留空不改' : ''}
+            </label>
+            <input
+              type="password" value={mailPass} autoComplete="off"
+              placeholder="邮箱 SMTP 授权码"
+              onChange={(e) => setMailPass(e.target.value)}
+            />
+          </div>
+          {mailError && <div className="form-err" role="alert">{mailError}</div>}
+          <div className="mp-foot">
+            <button
+              className="btn-line" disabled={mailBusy !== null}
+              onClick={() => void testMail()}
+            >{mailBusy === 'test' ? '发送中…' : '发送测试邮件'}</button>
+            <button
+              className="btn-black" disabled={mailBusy !== null}
+              onClick={() => void saveMail()}
+            >{mailBusy === 'save' ? '保存中…' : '保存发信配置'}</button>
+          </div>
+        </div>
+      )}
+    </>
+  );
+}

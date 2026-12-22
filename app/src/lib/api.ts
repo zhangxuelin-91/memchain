@@ -4,15 +4,18 @@
 // - 会话/消息/节点走结构化接口；不 PUT /api/state（那是单文件前端镜像，
 //   拆表会按传入 sessions 删改消息，组件版数据不全时写它会丢数据）
 import type {
-  Health, MemoryNode, Message, ModelOption, PermissionMode,
-  Provider, Session, SlcStatus,
+  Health, MailConfig, McpServer, MemoryNode, Message, ModelOption,
+  PermissionMode, PluginInfo, Provider, Session, SkillInfo, SlcStatus,
 } from './types';
 
 export class ApiError extends Error {
   status: number;
-  constructor(message: string, status: number) {
+  /** sidecar 错误体 reason（如 mail_not_configured），界面据此给下一步引导 */
+  reason?: string;
+  constructor(message: string, status: number, reason?: string) {
     super(message);
     this.status = status;
+    this.reason = reason;
   }
 }
 
@@ -38,10 +41,10 @@ export async function api<T>(path: string, init?: RequestInit): Promise<T> {
     );
   }
   const data = (await r.json().catch(() => null)) as
-    | (T & { ok?: boolean; hint?: string })
+    | (T & { ok?: boolean; hint?: string; reason?: string })
     | null;
   if (!r.ok || (data && data.ok === false)) {
-    throw new ApiError(data?.hint || `请求失败 ${r.status}`, r.status);
+    throw new ApiError(data?.hint || `请求失败 ${r.status}`, r.status, data?.reason);
   }
   if (data == null) throw new ApiError(`请求失败 ${r.status}：响应不是 JSON`, r.status);
   return data;
@@ -334,4 +337,235 @@ export async function chatStream(args: {
     }
   }
   return full;
+}
+
+// ---------- 提供商添加/编辑/删除 + 拉取模型 ----------
+
+/**
+ * 保存提供商（添加与编辑同一接口，id 冲突即更新）。
+ * sidecar 口径：apiKey 留空保留旧密钥尾号；baseUrl 留空保留旧地址；
+ * models 全量覆盖，调用方必须传完整列表。密钥只进本地凭据文件。
+ */
+export async function saveProvider(args: {
+  id: string; name?: string; baseUrl?: string; models: string[];
+  apiKey?: string; custom?: boolean;
+}): Promise<{ keyStored: boolean }> {
+  return post('/api/providers', {
+    id: args.id,
+    name: args.name || args.id,
+    baseUrl: args.baseUrl?.trim() || '',
+    models: args.models,
+    apiKey: args.apiKey?.trim() || '',
+    custom: !!args.custom,
+  });
+}
+
+export async function deleteProvider(id: string): Promise<void> {
+  await api(`/api/providers/${encodeURIComponent(id)}`, { method: 'DELETE' });
+}
+
+/**
+ * 拉取模型列表（sidecar 代理 /models，解决 CORS）。
+ * 传 providerId 时用已存地址+密钥；传 baseUrl/apiKey 时用表单当前值试拉。
+ */
+export async function fetchModels(args: {
+  providerId?: string; baseUrl?: string; apiKey?: string;
+}): Promise<string[]> {
+  const d = await post<{ models: string[] }>('/api/models/fetch', {
+    providerId: args.providerId || undefined,
+    baseUrl: args.baseUrl?.trim() || undefined,
+    apiKey: args.apiKey?.trim() || undefined,
+  });
+  return (d.models ?? []).map(str).filter(Boolean);
+}
+
+// ---------- 账号（邮箱注册/登录，账号落 sidecar SQLite） ----------
+
+/** 发注册验证码；发信通道未配置时抛 ApiError(reason=mail_not_configured) */
+export async function sendAuthCode(email: string): Promise<void> {
+  await post('/api/auth/send-code', { email: email.trim().toLowerCase() });
+}
+
+/**
+ * 注册。发信通道已配置时验证码强制校验；未配置时 sidecar 降级放行并
+ * 返回 codeVerified=false，界面必须明说未校验，不假装邮箱已验证。
+ */
+export async function registerAccount(args: {
+  email: string; password: string; code?: string;
+}): Promise<{ email: string; codeVerified: boolean }> {
+  const d = await post<{ email: string; codeVerified?: boolean }>(
+    '/api/auth/register',
+    { email: args.email.trim().toLowerCase(), password: args.password, code: args.code?.trim() || '' },
+  );
+  return { email: d.email, codeVerified: !!d.codeVerified };
+}
+
+export async function loginAccount(args: {
+  email: string; password: string;
+}): Promise<{ email: string }> {
+  const d = await post<{ email: string }>('/api/auth/login', {
+    email: args.email.trim().toLowerCase(), password: args.password,
+  });
+  return { email: d.email };
+}
+
+// ---------- 发信通道（SMTP；服务器预填，只填邮箱+授权码） ----------
+
+export async function getMailConfig(): Promise<MailConfig> {
+  const d = await api<Partial<MailConfig>>('/api/mail/config');
+  return {
+    configured: !!d.configured,
+    host: str(d.host) || 'smtp.qq.com',
+    port: num(d.port) || 465,
+    user: str(d.user), from: str(d.from), hint: str(d.hint),
+  };
+}
+
+/** 保存发信配置；授权码留空且邮箱未变时 sidecar 保留旧授权码 */
+export async function saveMailConfig(args: {
+  user: string; pass?: string;
+}): Promise<string> {
+  const d = await post<{ hint?: string }>('/api/mail/config', {
+    user: args.user.trim(), pass: args.pass || '',
+  });
+  return str(d.hint) || '发信配置已保存';
+}
+
+export async function testMail(to?: string): Promise<string> {
+  const d = await post<{ hint?: string }>('/api/mail/test', { to: to?.trim() || undefined });
+  return str(d.hint) || '测试邮件已发送';
+}
+
+// ---------- 插件 / Skill / MCP（连接器） ----------
+
+export async function listPlugins(): Promise<PluginInfo[]> {
+  const d = await api<{ plugins: Row[] }>('/api/plugins');
+  return (d.plugins ?? []).map((r) => ({
+    name: str(r.name), version: str(r.version),
+    enabled: !!num(r.enabled), installedAt: num(r.installed_at),
+  }));
+}
+
+/** 登记插件（manifest 须含 dsh.bundle，否则 sidecar 拒绝并说明） */
+export async function installPlugin(manifest: Record<string, unknown>): Promise<string> {
+  const d = await post<{ name: string }>('/api/plugins', { manifest });
+  return d.name;
+}
+
+export async function deletePlugin(name: string): Promise<void> {
+  await api(`/api/plugins/${encodeURIComponent(name)}`, { method: 'DELETE' });
+}
+
+/** 在 vm 沙箱里真加载插件代码，返回它注册的工具（验证插件能不能跑） */
+export async function loadPluginCode(
+  code: string,
+): Promise<{ tools: { name: string; desc: string }[]; hint: string }> {
+  const d = await post<{ tools?: { name: string; desc: string }[]; hint?: string }>(
+    '/api/plugins/load', { code },
+  );
+  return { tools: d.tools ?? [], hint: str(d.hint) };
+}
+
+export async function detectSkills(): Promise<{
+  skills: SkillInfo[];
+  scanned: { dir: string; source: string; found: number }[];
+}> {
+  const d = await api<{ skills: Row[]; scanned: Row[] }>('/api/skills/detect');
+  return {
+    skills: (d.skills ?? []).map(toSkill),
+    scanned: (d.scanned ?? []).map((r) => ({
+      dir: str(r.dir), source: str(r.source), found: num(r.found),
+    })),
+  };
+}
+
+export async function importSkills(path: string): Promise<SkillInfo[]> {
+  const d = await post<{ skills: Row[] }>('/api/skills/import', { path: path.trim() });
+  return (d.skills ?? []).map(toSkill);
+}
+
+function toSkill(r: Row): SkillInfo {
+  return { name: str(r.name), desc: str(r.desc), path: str(r.path), source: str(r.source) };
+}
+
+export async function listMcpServers(): Promise<McpServer[]> {
+  const d = await api<{ servers: Row[] }>('/api/mcp/servers');
+  return (d.servers ?? []).map((r) => ({
+    name: str(r.name), command: str(r.command),
+    args: parseArr(r.args),
+    env: (r.env && typeof r.env === 'object' && !Array.isArray(r.env))
+      ? Object.fromEntries(Object.entries(r.env as Row).map(([k, v]) => [k, str(v)]))
+      : {},
+  }));
+}
+
+/**
+ * 全量保存 MCP 配置。注意：GET 回传的 env 是打码值（••••尾号），
+ * 调用方保存前必须把未改动的打码值剔除/还原，否则会把真值覆盖成打码串。
+ */
+export async function saveMcpServers(servers: McpServer[]): Promise<number> {
+  const d = await api<{ count: number }>('/api/mcp/servers', {
+    method: 'PUT', body: JSON.stringify({ servers }),
+  });
+  return num(d.count);
+}
+
+/** 真启动 MCP 服务器做 initialize 握手，成功返回 sidecar 的连接信息 */
+export async function testMcpServer(sv: McpServer): Promise<string> {
+  const d = await post<{ hint?: string }>('/api/mcp/test', sv);
+  return str(d.hint) || '连接成功';
+}
+
+// ---------- 团队协作（局域网：队长建房，成员凭邀请码同步） ----------
+
+export async function teamCreate(): Promise<{ code: string; hint: string }> {
+  const d = await post<{ code: string; hint?: string }>('/api/team/create', {});
+  return { code: str(d.code), hint: str(d.hint) };
+}
+
+export interface TeamPull {
+  seq: number; members: string[];
+  events: { seq: number; type: string; memberId?: string; at?: number }[];
+}
+
+/** 队长侧：看本机房间成员与事件（房间在 sidecar 内存，重启即失效） */
+export async function teamPull(code: string, since = 0): Promise<TeamPull> {
+  const d = await api<TeamPull>(
+    `/api/team/pull?code=${encodeURIComponent(code)}&since=${since}`,
+  );
+  return { seq: num(d.seq), members: (d.members ?? []).map(str), events: d.events ?? [] };
+}
+
+/**
+ * 成员侧：经本机 sidecar 连队长机同步。
+ * 注意 sidecar 会把队长的前端状态镜像写入本机 kv（frontend-state），
+ * 组件版不读该镜像做会话数据（会话走结构化接口），同步结果只用于
+ * 确认连通、成员名单与事件序号，不冒充「工作区已镜像到本界面」。
+ */
+export async function teamSyncFrom(args: {
+  captainUrl: string; code: string; since?: number;
+}): Promise<TeamPull> {
+  const d = await post<TeamPull>('/api/team/sync-from', {
+    captainUrl: args.captainUrl.trim().replace(/\/+$/, ''),
+    code: args.code.trim(), since: args.since ?? 0,
+  });
+  return { seq: num(d.seq), members: (d.members ?? []).map(str), events: d.events ?? [] };
+}
+
+// ---------- 多智能体协同 ----------
+
+export interface MultiResult {
+  mode: string;
+  steps: { agent: string; phase: string; text: string }[];
+  final: string;
+}
+
+/** 主+副商讨/分方向（sidecar 编排，mode=auto 按有无副智能体决定） */
+export async function runMulti(args: {
+  slots: string[]; task: string; rounds: number;
+}): Promise<MultiResult> {
+  const d = await post<MultiResult>('/api/multi', {
+    slots: args.slots, task: args.task, rounds: args.rounds, mode: 'auto',
+  });
+  return { mode: str(d.mode), steps: d.steps ?? [], final: str(d.final) };
 }

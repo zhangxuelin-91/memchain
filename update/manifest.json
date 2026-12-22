@@ -1,6 +1,6 @@
 {
-  "version": "0.3.21",
-  "packageUrl": "package-0.3.21.json",
-  "sha256": "430080e748d585a78daddfdceb8858b96e74d53be529663fb03c5997aa9bba42",
-  "notes": "修复mime依赖版本构建失败"
+  "version": "0.3.22",
+  "packageUrl": "package-0.3.22.json",
+  "sha256": "a54ea8ba2403595f97646fbdeffbb649c6dd54a61b38289a3700bc4918ce6cbb",
+  "notes": "壳全查/热更新链加固/前端功能补全"
 }

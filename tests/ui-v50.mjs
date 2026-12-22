@@ -16,7 +16,7 @@ const side=spawn('node',[ROOT+'/sidecar/server.mjs'],{env:{...process.env,MEMCHA
 const base='http://127.0.0.1:17933';
 for(let i=0;i<50;i++){try{const r=await fetch(base+'/api/health');if(r.ok)break}catch{}await sleep(200)}
 const health=await(await fetch(base+'/api/health')).json();
-check('sidecar health 0.3.16',health.version==='0.3.16',health.version);
+check('sidecar health 与 package.json 一致',health.version===JSON.parse(readFileSync(ROOT+'/package.json','utf8')).version,health.version);
 const chrome=spawn(process.env.HOME+'/.cache/ms-playwright/chromium_headless_shell-1259/chrome-headless-shell-linux64/chrome-headless-shell',
  ['--headless','--disable-gpu','--no-sandbox','--remote-debugging-port=19252','--user-data-dir=/tmp/mc-v50-profile','about:blank'],{stdio:'ignore'});
 let wsUrl=null;

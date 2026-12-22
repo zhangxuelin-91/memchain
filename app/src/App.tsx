@@ -9,6 +9,11 @@ import Composer from './components/Composer';
 import RightPanel from './components/RightPanel';
 import ChainConsole from './components/ChainConsole';
 import SettingsModal from './components/SettingsModal';
+import ProviderSettings from './components/ProviderSettings';
+import AccountSettings from './components/AccountSettings';
+import PluginsPanel from './components/PluginsPanel';
+import TeamPanel from './components/TeamPanel';
+import MultiPanel from './components/MultiPanel';
 import { useActiveSession, useAppStore } from './store/useAppStore';
 import { isTauri, startResize } from './lib/window';
 import {
@@ -99,51 +104,8 @@ export default function App() {
         </div>
       </>
     ),
-    models: (
-      <>
-        <h3>模型</h3>
-        <p style={{ color: 'var(--muted)', fontSize: 13, lineHeight: 1.7 }}>
-          当前：<b style={{ color: 'var(--ink)' }}>{slotModelName(s.modelId)}</b>
-          {s.modelId ? `（${s.modelId}）` : '，在下方或输入框下方选择'}
-        </p>
-        {s.providers.length === 0 && (
-          <div className="empty"><div className="ring-lg" />
-            还没有已保存的提供商<br />
-            添加提供商的表单本阶段还没接进来，先在现行版本设置 → 模型里添加，
-            添加后这里会列出来并可直接选用
-          </div>
-        )}
-        {s.providers.map((p) => (
-          <div className="provider-card" key={p.id}>
-            <b>{p.name}</b>
-            <p style={{ color: 'var(--muted)', fontSize: 12, margin: '4px 0 10px' }}>
-              {p.baseUrl || '内置地址'}{p.keyTail ? ` · 密钥 ${p.keyTail}` : ' · 未存密钥'}
-            </p>
-            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
-              {p.models.length === 0 && <span style={{ color: 'var(--muted)', fontSize: 12 }}>未保存模型列表</span>}
-              {p.models.map((m) => {
-                const slot = `${p.id} / ${m}`;
-                return (
-                  <button
-                    key={slot}
-                    className={`chip-btn${s.modelId === slot ? ' on' : ''}`}
-                    onClick={() => { s.setModel(slot); s.showNotice(`已切换模型：${slot}`); }}
-                  >{m}{s.modelId === slot ? ' ✓' : ''}</button>
-                );
-              })}
-            </div>
-          </div>
-        ))}
-      </>
-    ),
-    account: (
-      <>
-        <h3>账号</h3>
-        <div className="empty"><div className="ring-lg" />
-          注册 / 登录本阶段还没接进来<br />现在是本地模式，对话与记忆都保存在本机
-        </div>
-      </>
-    ),
+    models: <ProviderSettings />,
+    account: <AccountSettings />,
     permissions: (
       <>
         <h3>权限</h3>
@@ -170,9 +132,7 @@ export default function App() {
     plugins: (
       <>
         <h3>连接器</h3>
-        <div className="empty"><div className="ring-lg" />
-          插件 / MCP / Skill 管理本阶段还没接进来
-        </div>
+        <PluginsPanel />
       </>
     ),
     about: (
@@ -209,11 +169,17 @@ export default function App() {
         <div className="spacer" />
         <button
           className="pill" id="modelPill"
-          title={s.conn === 'online' ? '选择模型' : '本地服务未连接'}
-          onClick={() => { s.setSettingsSection('models'); s.setSettingsOpen(true); }}
+          title={s.multi.enabled ? '多智能体协同已开启，点开调整'
+            : s.conn === 'online' ? '选择模型' : '本地服务未连接'}
+          onClick={() => {
+            if (s.multi.enabled) s.setPanel('multi');
+            else { s.setSettingsSection('models'); s.setSettingsOpen(true); }
+          }}
         >
           <span className="dot" style={s.conn === 'online' ? undefined : { opacity: 0.3 }} />
-          <span className="pname">{slotModelName(s.modelId)}</span>
+          <span className="pname">
+            {s.multi.enabled ? '多智能体协同' : slotModelName(s.modelId)}
+          </span>
           <span className="chev">▾</span>
         </button>
         <button
@@ -231,13 +197,16 @@ export default function App() {
           activeId={s.activeId}
           loading={s.loading || s.conn === 'checking'}
           offline={s.conn === 'offline'}
-          userSub={s.conn === 'online'
-            ? `本地模式 · v${s.health?.version ?? ''}`
-            : s.conn === 'checking' ? '正在连接本地服务…' : '本地服务未连接'}
+          userName={s.accountEmail ?? '未登录'}
+          userSub={s.accountEmail
+            ? '本机账号 · 数据在本机'
+            : s.conn === 'online'
+              ? `本地模式 · v${s.health?.version ?? ''}`
+              : s.conn === 'checking' ? '正在连接本地服务…' : '本地服务未连接'}
+          teamActive={!!s.team}
           onNew={() => void s.newSession()}
           onSelect={(id) => void s.selectSession(id)}
-          onOpenPanel={(panel) => s.showNotice(
-            `「${panel === 'team' ? '团队协作' : panel === 'plugins' ? '插件' : '多智能体协同'}」本阶段还没接进来，主链路先行。`)}
+          onOpenPanel={(panel) => s.setPanel(panel)}
           onOpenSettings={() => s.setSettingsOpen(true)}
           onContextMenu={(id, e) => {
             e.preventDefault();
@@ -277,7 +246,7 @@ export default function App() {
             onSend={s.sendMessage}
             onRollback={() => s.showNotice('回退本阶段还没接进来。')}
             onAttach={() => s.showNotice('附件本阶段还没接进来，先发文字消息。')}
-            onVoice={() => s.showNotice('语音输入本阶段还没接进来，可用输入法自带语音输入。')}
+            onNotice={s.showNotice}
             onSetGoal={() => {
               if (!session) { s.showNotice('先新建或选中一个对话，再设定目标。'); return; }
               openTextDlg({ kind: 'goal', initial: session.goal ?? '' });
@@ -319,6 +288,26 @@ export default function App() {
       >
         {settingsChildren}
       </SettingsModal>
+
+      {s.panel && (
+        <div className="mask show" onClick={() => s.setPanel(null)}>
+          <div className="modal panel-modal" onClick={(e) => e.stopPropagation()}>
+            <div style={{ display: 'flex', alignItems: 'center' }}>
+              <h2 style={{ flex: 1 }}>
+                {s.panel === 'team' ? '团队协作'
+                  : s.panel === 'plugins' ? '插件' : '多智能体协同'}
+              </h2>
+              <button
+                className="set-close" aria-label="关闭"
+                onClick={() => s.setPanel(null)}
+              >✕</button>
+            </div>
+            {s.panel === 'team' && <TeamPanel />}
+            {s.panel === 'plugins' && <PluginsPanel />}
+            {s.panel === 'multi' && <MultiPanel />}
+          </div>
+        </div>
+      )}
 
       {ctxMenu && menuSession && (
         <>

@@ -1,0 +1,338 @@
+// 设置 → 模型：已添加提供商卡片（只显示已添加）+ 添加/编辑表单。
+// 目录提供商从内置目录选、自定义填 ID+API 地址；密钥只送 sidecar
+// 凭据文件（界面只见尾号）；拉取模型走 sidecar 代理，勾选后保存。
+// 保存/删除后重拉列表，失败原样报 sidecar 的 hint，不假装成功。
+import { useState } from 'react';
+import * as api from '../lib/api';
+import { CATALOG_BASE, CATALOG_IDS, slotModelName, type Provider } from '../lib/types';
+import { useAppStore } from '../store/useAppStore';
+
+const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
+const splitModels = (v: string) =>
+  [...new Set(v.split(/[,，\n]/).map((x) => x.trim()).filter(Boolean))];
+
+interface FormState {
+  mode: 'catalog' | 'custom';
+  /** 编辑已有提供商的 id；null = 新增 */
+  editingId: string | null;
+  pick: string;
+  customId: string;
+  name: string;
+  baseUrl: string;
+  apiKey: string;
+  modelsText: string;
+  fetched: string[] | null;
+}
+
+const blankForm = (mode: 'catalog' | 'custom'): FormState => ({
+  mode, editingId: null, pick: 'deepseek', customId: '', name: '',
+  baseUrl: '', apiKey: '', modelsText: '', fetched: null,
+});
+
+export default function ProviderSettings() {
+  const s = useAppStore();
+  const [form, setForm] = useState<FormState | null>(null);
+  const [showKey, setShowKey] = useState(false);
+  const [busy, setBusy] = useState<'save' | 'fetch' | 'delete' | null>(null);
+  const [deleteId, setDeleteId] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  const offline = s.conn !== 'online';
+  const set = (patch: Partial<FormState>) =>
+    setForm((f) => (f ? { ...f, ...patch } : f));
+
+  const openEdit = (p: Provider) => {
+    setError(null);
+    setShowKey(false);
+    setForm({
+      mode: p.custom ? 'custom' : 'catalog',
+      editingId: p.id,
+      pick: (CATALOG_IDS as readonly string[]).includes(p.id) ? p.id : 'deepseek',
+      customId: p.id,
+      name: p.name === p.id ? '' : p.name,
+      baseUrl: p.baseUrl,
+      apiKey: '',
+      modelsText: p.models.join(', '),
+      fetched: null,
+    });
+  };
+
+  const formId = form
+    ? form.editingId ?? (form.mode === 'custom' ? form.customId.trim() : form.pick)
+    : '';
+  const knownBase = CATALOG_BASE[formId.toLowerCase()];
+  const editing = form?.editingId
+    ? s.providers.find((p) => p.id === form.editingId) : undefined;
+
+  const doFetch = async () => {
+    if (!form) return;
+    setBusy('fetch');
+    setError(null);
+    try {
+      const models = await api.fetchModels({
+        // 表单填了地址/密钥就按表单试拉；都没填且在编辑已有提供商，
+        // 用已存配置拉（密钥在 sidecar 凭据文件里，界面拿不到也不需要）
+        baseUrl: form.baseUrl || undefined,
+        apiKey: form.apiKey || undefined,
+        providerId: !form.baseUrl && !form.apiKey
+          ? form.editingId ?? formId : undefined,
+      });
+      if (!models.length) {
+        setError('拉取成功但对方没返回任何模型，检查 API 地址是不是 OpenAI 兼容接口。');
+        return;
+      }
+      const cur = new Set(splitModels(form.modelsText));
+      set({ fetched: models, modelsText: [...new Set([...cur, ...models])].join(', ') });
+      s.showNotice(`已拉取 ${models.length} 个模型，取消勾选不需要的再保存`);
+    } catch (e) {
+      setError(`拉取模型失败：${errText(e)}`);
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const toggleFetched = (m: string) => {
+    if (!form) return;
+    const cur = splitModels(form.modelsText);
+    set({
+      modelsText: (cur.includes(m) ? cur.filter((x) => x !== m) : [...cur, m]).join(', '),
+    });
+  };
+
+  const doSave = async () => {
+    if (!form) return;
+    const id = formId;
+    if (form.mode === 'custom' && !form.editingId
+      && !/^[a-z0-9][a-z0-9-]*$/.test(id)) {
+      setError('提供商 ID 只能小写字母、数字、连字符，且以字母或数字开头。');
+      return;
+    }
+    const models = splitModels(form.modelsText);
+    if (!models.length) {
+      setError('至少填一个模型 ID，或点「拉取模型列表」勾选。');
+      return;
+    }
+    if (!form.baseUrl.trim() && !knownBase && !editing?.baseUrl) {
+      setError(`提供商 ${id} 没有内置 API 地址，必须填 API 地址才能对话。`);
+      return;
+    }
+    setBusy('save');
+    setError(null);
+    try {
+      const r = await api.saveProvider({
+        id,
+        name: form.name.trim() || id,
+        baseUrl: form.baseUrl,
+        models,
+        apiKey: form.apiKey,
+        custom: form.mode === 'custom',
+      });
+      await s.refreshProviders();
+      setForm(null);
+      s.showNotice(r.keyStored
+        ? `已保存 ${id}，密钥存本地凭据文件（不进数据库）`
+        : `已保存 ${id}${editing?.keyTail ? '，密钥未改动' : '（还没存密钥，对话前记得补）'}`);
+    } catch (e) {
+      setError(`保存失败：${errText(e)}`);
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const doDelete = async (id: string) => {
+    setBusy('delete');
+    try {
+      await api.deleteProvider(id);
+      await s.refreshProviders();
+      if (form?.editingId === id) setForm(null);
+      s.showNotice(`已删除 ${id}，其配置和存储的 API 密钥已移除`);
+    } catch (e) {
+      s.showNotice(`删除失败：${errText(e)}`);
+    } finally {
+      setBusy(null);
+      setDeleteId(null);
+    }
+  };
+
+  return (
+    <>
+      <h3>模型</h3>
+      <p className="mp-intro">
+        填入各提供商的 API 密钥即可使用其模型。当前：
+        <b style={{ color: 'var(--ink)' }}>{slotModelName(s.modelId)}</b>
+        {s.modelId ? `（${s.modelId}）` : '，点下方模型或在输入框下方选择'}
+      </p>
+      {offline && (
+        <div className="empty"><div className="ring-lg" />
+          本地服务未连接<br />提供商配置保存在本地服务里，连上 sidecar 后再添加或编辑
+        </div>
+      )}
+      {!offline && s.providers.length === 0 && !form && (
+        <div className="empty"><div className="ring-lg" />
+          还没有已保存的提供商<br />从下方添加一个，填密钥和模型就能对话
+        </div>
+      )}
+      {s.providers.map((p) => (
+        <div className="mp-card" key={p.id}>
+          <div style={{ flex: 1, minWidth: 0 }}>
+            <b>{p.name}</b>
+            {p.custom && <span className="mp-tag">自定义</span>}
+            {p.keyTail && <span className="mp-dot" title="API 密钥已配置" />}
+            <div className="mp-state">
+              {p.baseUrl || CATALOG_BASE[p.id.toLowerCase()] || '未填 API 地址'}
+              {p.keyTail ? ` · 密钥 ${p.keyTail}` : ' · 未存密钥'}
+            </div>
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginTop: 10 }}>
+              {p.models.length === 0 && (
+                <span style={{ color: 'var(--muted)', fontSize: 12 }}>未保存模型列表，点编辑补充</span>
+              )}
+              {p.models.map((m) => {
+                const slot = `${p.id} / ${m}`;
+                return (
+                  <button
+                    key={slot}
+                    className={`chip-btn${s.modelId === slot ? ' on' : ''}`}
+                    onClick={() => { s.setModel(slot); s.showNotice(`已切换模型：${slot}`); }}
+                  >{m}{s.modelId === slot ? ' ✓' : ''}</button>
+                );
+              })}
+            </div>
+          </div>
+          <button className="btn-line" disabled={offline} onClick={() => openEdit(p)}>编辑</button>
+          <button
+            className="btn-line mp-del" disabled={offline}
+            onClick={() => setDeleteId(p.id)}
+          >删除</button>
+        </div>
+      ))}
+
+      {!form && !offline && (
+        <div className="mp-seg">
+          <button onClick={() => { setError(null); setForm(blankForm('catalog')); }}>
+            ＋ 第三方模型提供商
+          </button>
+          <button onClick={() => { setError(null); setForm(blankForm('custom')); }}>
+            ＋ 自定义模型 API
+          </button>
+        </div>
+      )}
+
+      {form && (
+        <div>
+          <p className="mp-intro">
+            {form.editingId
+              ? `编辑 ${form.editingId}`
+              : form.mode === 'custom'
+                ? '连接中转站、自部署服务或其他 OpenAI 兼容接口，需填写 API 地址和模型。'
+                : '从内置目录中选择 OpenAI、Anthropic、Kimi 等提供商，填入其 API 密钥即可使用。'}
+          </p>
+          {form.mode === 'custom' ? (
+            <>
+              <div className="mp-field">
+                <label>提供商 ID（小写字母、数字、连字符，创建后不可改）</label>
+                <input
+                  value={form.customId} disabled={!!form.editingId}
+                  placeholder="my-relay"
+                  onChange={(e) => set({ customId: e.target.value })}
+                />
+              </div>
+              <div className="mp-field">
+                <label>显示名称（留空用 ID）</label>
+                <input
+                  value={form.name} placeholder="如：我的中转站"
+                  onChange={(e) => set({ name: e.target.value })}
+                />
+              </div>
+            </>
+          ) : (
+            <div className="mp-field">
+              <label>提供商</label>
+              <select
+                value={form.pick} disabled={!!form.editingId}
+                onChange={(e) => set({ pick: e.target.value, fetched: null })}
+              >
+                {CATALOG_IDS.map((id) => <option key={id} value={id}>{id}</option>)}
+              </select>
+            </div>
+          )}
+          <div className="mp-field">
+            <label>API 地址{knownBase ? `（留空用内置地址 ${knownBase}）` : '（必填，该提供商无内置地址）'}</label>
+            <input
+              value={form.baseUrl}
+              placeholder={knownBase || 'https://…/v1'}
+              onChange={(e) => set({ baseUrl: e.target.value })}
+            />
+          </div>
+          <div className="mp-field">
+            <label>
+              API 密钥{editing?.keyTail ? `（已存 ${editing.keyTail}，留空不改）` : ''}
+            </label>
+            <div style={{ display: 'flex', gap: 8 }}>
+              <input
+                type={showKey ? 'text' : 'password'} style={{ flex: 1 }}
+                value={form.apiKey} autoComplete="off"
+                placeholder={editing?.keyTail ? '输入新的 API 密钥' : '输入 API 密钥'}
+                onChange={(e) => set({ apiKey: e.target.value })}
+              />
+              <button className="btn-line" onClick={() => setShowKey((v) => !v)}>
+                {showKey ? '隐藏' : '显示'}
+              </button>
+            </div>
+          </div>
+          <div className="fetch-row">
+            <button
+              className="btn-line" style={{ flex: 1 }} disabled={busy !== null}
+              onClick={() => void doFetch()}
+            >{busy === 'fetch' ? '正在拉取…' : '拉取模型列表'}</button>
+          </div>
+          {form.fetched && (
+            <div style={{ marginBottom: 12 }}>
+              {form.fetched.map((m) => {
+                const on = splitModels(form.modelsText).includes(m);
+                return (
+                  <label className="model-check" key={m}>
+                    <input type="checkbox" checked={on} onChange={() => toggleFetched(m)} />
+                    {m}
+                  </label>
+                );
+              })}
+            </div>
+          )}
+          <div className="mp-field">
+            <label>模型（模型 ID，逗号或换行分隔）</label>
+            <input
+              value={form.modelsText}
+              placeholder="如 deepseek-chat, deepseek-reasoner"
+              onChange={(e) => set({ modelsText: e.target.value })}
+            />
+          </div>
+          {error && <div className="form-err" role="alert">{error}</div>}
+          <div className="mp-foot">
+            <button className="btn-line" disabled={busy !== null} onClick={() => setForm(null)}>
+              取消
+            </button>
+            <button
+              className="btn-black" disabled={busy !== null}
+              onClick={() => void doSave()}
+            >{busy === 'save' ? '保存中…' : '保存'}</button>
+          </div>
+        </div>
+      )}
+
+      {deleteId && (
+        <div className="mc-dlg" onClick={() => setDeleteId(null)}>
+          <div className="mc-card" onClick={(e) => e.stopPropagation()}>
+            <h3>删除 {deleteId}？会移除其配置和存储的 API 密钥。</h3>
+            <div className="mc-btns">
+              <button className="mc-cancel" onClick={() => setDeleteId(null)}>取消</button>
+              <button
+                className="mc-danger" disabled={busy !== null}
+                onClick={() => void doDelete(deleteId)}
+              >{busy === 'delete' ? '删除中…' : '删除'}</button>
+            </div>
+          </div>
+        </div>
+      )}
+    </>
+  );
+}

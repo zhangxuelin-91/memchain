@@ -1,0 +1,101 @@
+// 多智能体协同：最多 3 个模型（主 + 两副），只选模型与商讨轮数，
+// 协作方式按任务自动（sidecar /api/multi 编排）。开启后输入框发送
+// 走多智能体：副智能体商讨/分方向，主智能体汇总结论。
+import { useAppStore } from '../store/useAppStore';
+
+const ROLES = ['主智能体', '副智能体 1', '副智能体 2'];
+const ROLE_DESC = [
+  '拆解任务、裁决分歧、汇总最终结论',
+  '提出方案，尽量具体可执行',
+  '挑刺反驳，指出漏洞并给修正',
+];
+
+export default function MultiPanel() {
+  const s = useAppStore();
+  const multi = s.multi;
+  const setSlot = (i: number, slot: string) => {
+    const slots = [...multi.slots] as typeof multi.slots;
+    slots[i] = slot;
+    s.setMulti({ ...multi, slots });
+  };
+  const toggle = () => {
+    if (!multi.enabled && !multi.slots[0]) {
+      s.showNotice('先给主智能体选一个模型，再开启多智能体协同');
+      return;
+    }
+    s.setMulti({ ...multi, enabled: !multi.enabled });
+    s.showNotice(!multi.enabled
+      ? '多智能体协同已启用：发送消息将走主+副商讨'
+      : '多智能体协同已关闭：恢复单模型对话');
+  };
+
+  return (
+    <div>
+      <p className="mp-intro">
+        最多 3 个模型协同：副智能体商讨或分方向推理，主智能体汇总结论，
+        协作方式按任务自动。开启后从输入框发送即走多智能体。
+      </p>
+      <div className="set-row">
+        <div className="info">
+          <b>多智能体协同</b>
+          <p>{multi.enabled ? '已开启，发送走多智能体编排' : '已关闭，单模型对话'}</p>
+        </div>
+        <button
+          className={`switch${multi.enabled ? ' on' : ''}`}
+          aria-label="多智能体协同开关" onClick={toggle}
+        />
+      </div>
+      {s.models.length === 0 && (
+        <div className="empty"><div className="ring-lg" />
+          还没有已添加的模型<br />
+          先到设置 → 模型添加提供商，这里才能给各智能体选模型
+          <div style={{ marginTop: 12 }}>
+            <button
+              className="btn-line"
+              onClick={() => {
+                s.setPanel(null);
+                s.setSettingsSection('models');
+                s.setSettingsOpen(true);
+              }}
+            >去添加模型</button>
+          </div>
+        </div>
+      )}
+      {ROLES.map((role, i) => (
+        <div className="mp-field" key={role} style={{ marginTop: 14 }}>
+          <label>{role} · {ROLE_DESC[i]}</label>
+          <select
+            value={multi.slots[i]} disabled={s.models.length === 0}
+            onChange={(e) => setSlot(i, e.target.value)}
+          >
+            <option value="">{i === 0 ? '未选（必填）' : '未选（可不配）'}</option>
+            {s.models.map((m) => (
+              <option key={m.id} value={m.id}>
+                {m.provider ? `${m.provider} · ` : ''}{m.name}
+              </option>
+            ))}
+            {multi.slots[i] && !s.models.some((m) => m.id === multi.slots[i]) && (
+              <option value={multi.slots[i]}>
+                {multi.slots[i]}（提供商已删除，重新选）
+              </option>
+            )}
+          </select>
+        </div>
+      ))}
+      <div className="mp-field">
+        <label>商讨轮数</label>
+        <select
+          value={multi.rounds}
+          onChange={(e) => s.setMulti({ ...multi, rounds: Number(e.target.value) })}
+        >
+          {[1, 2, 3, 5].map((n) => <option key={n} value={n}>{n} 轮</option>)}
+        </select>
+      </div>
+      <p className="mp-intro">
+        只配主智能体时直接完成任务；配了副智能体才商讨。
+        防幻觉、收敛等机制后台默认开启，不用手动管。
+        配置保存在本机，改完即时生效。
+      </p>
+    </div>
+  );
+}

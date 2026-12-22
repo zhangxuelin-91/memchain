@@ -5,6 +5,7 @@ import {
   PERMISSION_DESC, PERMISSION_LABELS, slotModelName,
   type EffortLevel, type ModelOption, type PermissionMode,
 } from '../lib/types';
+import { useVoiceInput } from '../lib/voice';
 
 export interface ComposerProps {
   goal?: string;
@@ -14,7 +15,6 @@ export interface ComposerProps {
   modelId: string | null;
   effort: EffortLevel;
   busy?: boolean;
-  recording?: boolean;
   /** 返回 false = 未受理（离线/忙），输入框保留原文不清空 */
   onSend?: (text: string) => boolean | void;
   onRollback?: () => void;
@@ -23,7 +23,8 @@ export interface ComposerProps {
   onPromptOptChange?: (on: boolean) => void;
   onModelChange?: (id: string) => void;
   onEffortChange?: (effort: EffortLevel) => void;
-  onVoice?: () => void;
+  /** 语音识别状态/失败提示（识别本身在 Composer 内走 Web Speech） */
+  onNotice?: (text: string) => void;
   onSetGoal?: () => void;
 }
 
@@ -45,6 +46,10 @@ export default function Composer(p: ComposerProps) {
   const permRef = useRef<HTMLButtonElement>(null);
   const modelName = p.models.find((m) => m.id === p.modelId)?.name
     ?? slotModelName(p.modelId);
+  const voice = useVoiceInput({
+    onText: (t) => setText((prev) => (prev.trim() ? `${prev.trim()}${t}` : t)),
+    onNotice: (t) => p.onNotice?.(t),
+  });
 
   const send = () => {
     const v = text.trim();
@@ -98,9 +103,11 @@ export default function Composer(p: ComposerProps) {
           >{modelName} ▾</button>
           <button
             id="voiceBtn" type="button" aria-label="语音输入"
-            className={p.recording ? 'rec' : ''}
-            title="语音输入：点击开始说话，再点停止，识别文字填入输入框"
-            onClick={p.onVoice}
+            className={voice.recording ? 'rec' : ''}
+            title={voice.recording
+              ? '识别中…点按停止'
+              : '语音输入：点击开始说话，再点停止，识别文字填入输入框'}
+            onClick={voice.toggle}
           >{MIC}</button>
           <button
             id="sendBtn" aria-label="发送" className={p.busy ? 'busy' : ''} onClick={send}

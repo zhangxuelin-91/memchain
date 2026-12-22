@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "忆链 MemChain 主窗口权限",
+  "description": "忆链 MemChain 主窗口权限（本地启动页 + 远程源 http://127.0.0.1:17890 同权）。deny-internal-toggle-maximize：顶栏双击前端已有 toggle_maximize 处理，Tauri 拖拽区脚本的 internal_toggle_maximize 若同时放行会双重 toggle 抵消，故壳侧单点禁用；前端若去掉自有双击处理须同步移除此 deny。",
   "windows": [
     "main"
   ],
@@ -14,7 +14,8 @@
     "core:window:allow-start-resize-dragging",
     "core:window:allow-is-maximized",
     "core:window:allow-maximize",
-    "core:window:allow-unmaximize"
+    "core:window:allow-unmaximize",
+    "core:window:deny-internal-toggle-maximize"
   ],
   "remote": {
     "urls": [
