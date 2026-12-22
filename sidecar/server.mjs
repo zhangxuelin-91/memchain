@@ -21,7 +21,7 @@ const here = dirname(fileURLToPath(import.meta.url));
 const root = join(here, '..', 'frontend');
 const dataDir = process.env.MEMCHAIN_DATA_DIR || join(here, '..', 'data');
 const port = +(process.env.MEMCHAIN_PORT || 17890);
-const VERSION = '0.3.1';
+const VERSION = '0.3.3';
 const workspaceRoot = resolve(process.env.MEMCHAIN_WORKSPACE || join(here, '..', 'workspace'));
 const DEFAULT_GITHUB_REPO = 'zhangxuelin-91/memchain';
 const updateUrl = process.env.MEMCHAIN_UPDATE_URL
@@ -181,25 +181,62 @@ const zh = String(t).replace(/[^\u4e00-\u9fff]/g, '');
 for (let i = 0; i + 1 < zh.length; i++) out.push(zh.slice(i, i + 2));
 return out;
 }
+const BREAK_SIGNALS=/突破|首次|终于|根因|关键结论|验证通过|已解决|解决了|打通|跑通|定版|拍板|决定改为|推翻|纠正|发现原来|原来是|瓶颈|上限突破/;
+const CHATTER=/^(好的|好|嗯|哦|知道了|收到|谢谢|哈哈|是的|对|行|可以|没问题)[。！!~～\s]*$/;
+function splitSentences(text){
+  return String(text).split(/(?<=[。！？!?；;])\s*|\n+/).map(x=>x.trim()).filter(x=>x.length>=4);
+}
+function sentenceScore(p,role){
+  let sc=0;
+  if(/决定|确定|目标|重要|关键|必须|不要|方案|结论|问题|修复|完成|失败|成功|记住|规则|阈值|上限|选择|放弃|改为|新增|删除|因为|所以|导致/.test(p))sc+=4;
+  if(BREAK_SIGNALS.test(p))sc+=7;
+  if(/\d/.test(p))sc+=2;
+  if(/[A-Za-z][A-Za-z0-9_+-]{2,}/.test(p))sc+=1;
+  if(p.length>=10&&p.length<=60)sc+=2;
+  if(role==='user')sc+=1;
+  return sc;
+}
+// 总结：保留得分最高的至多 3 句（按原文顺序），关键信息不丢、突破句必留
+function summarizeNode(text,role){
+  const parts=splitSentences(text);
+  if(!parts.length)return {title:String(text).slice(0,24),body:String(text),breakthrough:BREAK_SIGNALS.test(text),score:20};
+  const ranked=parts.map((p,i)=>({p,i,sc:sentenceScore(p,role)}))
+    .sort((a,b)=>b.sc-a.sc||a.i-b.i);
+  const keep=ranked.slice(0,3).filter(x=>x.sc>0);
+  const chosen=(keep.length?keep:ranked.slice(0,1)).sort((a,b)=>a.i-b.i);
+  const best=ranked[0];
+  const breakthrough=BREAK_SIGNALS.test(text);
+  let score=20+Math.min(25,text.length/5)+best.sc*3+(breakthrough?18:0)+(role==='user'?5:0);
+  return {title:best.p.slice(0,30),body:chosen.map(x=>x.p).join(''),
+    breakthrough,score:Math.round(Math.min(100,score))};
+}
+function normText(t){return String(t).toLowerCase().replace(/[\s，。！？；：、,.!?;:'"“”‘’「」『』()（）]/g,'')}
+function nearDup(a,b){
+  // 数字/金额不同 = 不同事实，绝不去重（模板相近的预算节点不能误杀）
+  const nums=t=>[...String(t).matchAll(/\d+(?:\.\d+)?/g)].map(m=>m[0]).sort().join(',');
+  if(nums(a)!==nums(b))return false;
+  const A=new Set(tokenize(a).filter(t=>t.length>1)),B=new Set(tokenize(b).filter(t=>t.length>1));
+  if(!A.size||!B.size)return normText(a)===normText(b);
+  let inter=0;for(const t of A)if(B.has(t))inter++;
+  return inter/Math.min(A.size,B.size)>=0.9;
+}
 function extractNodes(sessionId) {
 const msgs = db.prepare('SELECT role,text,created FROM messages WHERE session_id=? ORDER BY id').all(sessionId);
-const existing = new Set(db.prepare('SELECT body FROM nodes WHERE session_id=?').all(sessionId).map(r => r.body));
+const existingRows = db.prepare('SELECT body FROM nodes WHERE session_id=?').all(sessionId);
+const existing = new Set(existingRows.map(r => normText(r.body)));
+const existingBodies = existingRows.map(r => r.body);
 const made = [];
 let parent = db.prepare('SELECT id FROM nodes WHERE session_id=? ORDER BY created DESC, rowid DESC LIMIT 1').get(sessionId)?.id || null;
 msgs.forEach((m) => {
 const text = (m.text || '').trim();
-if (text.length < 8 || existing.has(text)) return;
-// 关键句打分：长度、数字/专名、决策词
-let score = 20 + Math.min(25, text.length / 5);
-if (/\d/.test(text)) score += 10;
-if (/决定|目标|重要|记住|方案|结论|问题|修复|完成|TODO|计划/.test(text)) score += 30;
-if (m.role === 'user') score += 10;
-score = Math.round(Math.min(100, score));
+if (text.length < 8 || CHATTER.test(text) || existing.has(normText(text))) return;
+const sum = summarizeNode(text, m.role);
+// 近重复去重：与已有节点总结高度重合则不新建（重复率优化），但突破节点不去重
+if (!sum.breakthrough && existingBodies.some(b => nearDup(b, sum.body))) return;
+const score = sum.score;
 const toks = tokenize(text);
 const freq = {};
 toks.forEach(t => { if (t.length > 1) freq[t] = (freq[t] || 0) + 1;});
-// 语义键质量：已知属性/概念词优先，其次不含虚词的二元组（「定青」「的青」
-// 这类跨词边界碎片不进标签）；同频按在原文出现顺序，保证稳定可读。
 const known = [...new Set(SYN_GROUPS.flat().filter(w => w.length >= 2 && text.includes(w)))]
   .sort((a, b) => b.length - a.length || text.indexOf(a) - text.indexOf(b));
 const grams = Object.entries(freq)
@@ -209,20 +246,18 @@ const grams = Object.entries(freq)
 const keys = [...known, ...grams].slice(0, 5);
 const decision = ['决定', '目标', '重要', '记住', '方案', '结论', '问题', '修复', '完成', '计划']
   .filter(w => text.includes(w));
-const tags = [...new Set([...decision, ...keys])].slice(0, 3);
+const tags = [...new Set([...(sum.breakthrough?['突破']:[]), ...decision, ...keys])].slice(0, 4);
 const node = {
-id: uid(), session_id: sessionId, title: text.slice(0, 24), body: text,
-kind: score >= 55? 'TAG 关键点': 'RAG 语义点',
+id: uid(), session_id: sessionId, title: sum.title, body: sum.body,
+kind: sum.breakthrough ? 'TAG 突破点' : score >= 55? 'TAG 关键点': 'RAG 语义点',
 tags: JSON.stringify(tags), sem_keys: JSON.stringify(keys),
 score, layer: 'L1', parent, created: m.created || Date.now(),
 };
 db.prepare(`INSERT INTO nodes(id,session_id,title,body,kind,tags,sem_keys,score,layer,parent,created)
 VALUES(@id,@session_id,@title,@body,@kind,@tags,@sem_keys,@score,@layer,@parent,@created)`).run(node);
 parent = node.id; made.push(node);
-existing.add(text); // 同批重复消息只建一个节点（此前只查库中已有，同文两条会建两份）
+existing.add(normText(text)); existingBodies.push(sum.body);
 });
-// SLC 分层按节点新近度重排（最新 4 个 L1、次新 8 个 L2、其余 L3）：
-// 历史增长后旧节点随之降级，不能停留在初次提炼时的层级。
 const ranked = db.prepare(
 'SELECT id, layer FROM nodes WHERE session_id=? ORDER BY created DESC, rowid DESC').all(sessionId);
 const layerOf = new Map();
@@ -1331,6 +1366,61 @@ const { sessionId} = await bodyJson(req);
 if (!sessionId) return json(res, 400, { ok: false, hint: '缺 sessionId'});
 const made = extractNodes(sessionId);
 return json(res, 200, { ok: true, created: made.length, nodes: made});
+}
+// 语义修改记忆：有模型走大模型按指令改写；无模型本地规则降级并如实标注 engine
+if (path === '/api/memory/semantic-edit' && req.method === 'POST') {
+const b = await bodyJson(req);
+const instruction = String(b.instruction || '').trim();
+if (!instruction) return json(res, 400, { ok: false, hint: '先输入修改指令，如「把预算改成 3000 元」' });
+let node = b.nodeId ? db.prepare('SELECT * FROM nodes WHERE id=?').get(b.nodeId) : null;
+if (!node && b.sessionId) node = db.prepare(
+  'SELECT * FROM nodes WHERE session_id=? ORDER BY created DESC, rowid DESC LIMIT 1').get(b.sessionId);
+if (!node) return json(res, 404, { ok: false, hint: '先在控制台单击选中一个节点再修改' });
+let next = { title: node.title, body: node.body, kind: node.kind, score: node.score };
+let tags; try { tags = JSON.parse(node.tags || '[]'); } catch { tags = []; }
+let engine = 'local-rules', note = '未选模型，本地规则修改（不是大模型改的）';
+const slot = b.providerId && b.model ? { providerId: b.providerId, model: b.model } : parseSlot(b.slot);
+if (slot?.providerId && slot?.model) {
+  try {
+    const r = await chatComplete(slot.providerId, slot.model, [
+      { role: 'system', content: '你是记忆编辑器。按用户指令语义修改一条记忆节点，只输出 JSON：{"title":"...","body":"...","tags":["..."],"breakthrough":false}。保留未被指令触及的关键信息（数字、名称、结论），不要编造。' },
+      { role: 'user', content: `当前节点标题：${node.title}\n当前节点内容：${node.body}\n当前标签：${tags.join(',')}\n修改指令：${instruction}` }]);
+    const m = String(r.text || '').match(/\{[\s\S]*\}/);
+    const d = m ? JSON.parse(m[0]) : null;
+    if (!d || typeof d.body !== 'string' || !d.body.trim()) throw new Error('模型返回格式不对');
+    next.title = String(d.title || node.title).slice(0, 60);
+    next.body = d.body.trim();
+    if (Array.isArray(d.tags) && d.tags.length) tags = d.tags.map(String).slice(0, 6);
+    if (d.breakthrough) { next.kind = 'TAG 突破点'; if (!tags.includes('突破')) tags.unshift('突破'); }
+    engine = 'model'; note = `大模型 ${slot.model} 按语义修改`;
+  } catch (e) {
+    note = `模型修改失败（${e.message}），已降级本地规则（不是大模型改的）`;
+  }
+}
+if (engine === 'local-rules') {
+  let body = next.body, changed = false;
+  const rep = instruction.match(/把(.+?)改成(.+?)(?:。|$)/) || instruction.match(/将(.+?)改为(.+?)(?:。|$)/);
+  if (rep && body.includes(rep[1].trim())) { body = body.split(rep[1].trim()).join(rep[2].trim()); changed = true; }
+  const setVal = instruction.match(/(.+?)(?:改成|改为|设为|更新为)\s*([0-9]+(?:\.[0-9]+)?\s*(?:元|%|个|条|次|天|秒|分钟|M|K)?)/);
+  if (!changed && setVal) {
+    const re = new RegExp('(' + setVal[1].replace(/[.*+?^${}()|[\]\\]/g, '\\$&').slice(-8) + '[^0-9]{0,6})[0-9]+(?:\\.[0-9]+)?\\s*(?:元|%|个|条|次|天|秒|分钟|M|K)?');
+    if (re.test(body)) { body = body.replace(re, '$1' + setVal[2].trim()); changed = true; }
+  }
+  const add = instruction.match(/(?:补充|加上|追加|记住)[:：]?\s*(.+)/);
+  if (add) { body = body.replace(/。?$/, '。') + add[1].trim().replace(/。?$/, '。'); changed = true; }
+  const del = instruction.match(/(?:删除|去掉|移除)(.+?)(?:。|$)/);
+  if (del && body.includes(del[1].trim())) { body = body.split(del[1].trim()).join(''); changed = true; }
+  if (/突破/.test(instruction)) { next.kind = 'TAG 突破点'; if (!tags.includes('突破')) tags.unshift('突破'); changed = true; }
+  if (!changed) return json(res, 422, { ok: false, engine, hint: '本地规则没听懂这条指令。试试「把X改成Y」「补充：…」，或在下方选一个模型做语义修改' });
+  next.body = body;
+  next.title = summarizeNode(body, 'user').title;
+}
+db.prepare('UPDATE nodes SET title=?,body=?,kind=?,tags=?,score=? WHERE id=?')
+  .run(next.title, next.body, next.kind, JSON.stringify(tags),
+    Math.max(node.score || 0, next.kind.includes('突破') ? 85 : 0), node.id);
+bumpNodes(); // 修改后检索立即同步新内容
+return json(res, 200, { ok: true, engine, note,
+  node: db.prepare('SELECT * FROM nodes WHERE id=?').get(node.id) });
 }
 if (path === '/api/memory/search' && req.method === 'GET') {
 const sid = url.searchParams.get('sessionId');

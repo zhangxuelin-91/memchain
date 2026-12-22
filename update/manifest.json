@@ -1,6 +1,6 @@
 {
-  "version": "0.3.2",
-  "packageUrl": "package-0.3.2.json",
-  "sha256": "3de231f39ca1139f1da86d6dbe29b4afa1033c61650550399ef10e83c8238244",
-  "notes": "核查修复+检索优化:难版命中100%/链式顺序100%/SLC预取真实计数/插件沙箱加固/控制台同步"
+  "version": "0.3.3",
+  "packageUrl": "package-0.3.3.json",
+  "sha256": "0769fb4b2a02dac649f6cb6a4276afbbdedf4947c93413db646aa7667c3e34db",
+  "notes": "链式控制台石堆重做:记忆页签/突破节点/底部模型语义修改/节点总结可靠性"
 }

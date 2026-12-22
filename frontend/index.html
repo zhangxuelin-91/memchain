@@ -2484,7 +2484,7 @@ function setPageRender(){
       '<div style="text-align:center;padding:26px 0">'+
       '<img src="'+document.querySelector('.logo img').src+'" style="width:72px;height:72px;border-radius:18px">'+
       '<h3 style="margin-top:16px">忆链 MemChain</h3>'+
-      '<p class="desc">换模型，不换记忆<br>基于 DeepSeek Harness 底座 · TAG+RAG+SLC 分层记忆<br>版本 <span id=\"appVer\">0.3.0</span></p></div>'+
+      '<p class="desc">换模型，不换记忆<br>基于 DeepSeek Harness 底座 · TAG+RAG+SLC 分层记忆<br>版本 <span id=\"appVer\">0.3.3</span></p></div>'+
       row('检查更新','发现新版自动下载更新，数据保留', '<button class="chip-btn" id="checkUpdate">检查</button>')+
       row('更新通道','调试：10 秒轮询实时更新；正式：30 分钟轮询',
         '<select id="updateChannel" class="model-sel"><option value="stable">正式通道</option><option value="debug">调试通道</option></select>')+
@@ -4704,5 +4704,298 @@ main{grid-template-columns:var(--lw,292px) 1fr var(--rw,330px)}
   };
 })();
 </script>
+<script>
+/* ===== v43 链式控制台按石堆重做：右侧 Detail/Hints/Log + 记忆页签，
+   突破节点突出、单击节点记忆随变、单击对话改记忆、底部模型语义修改 ===== */
+(function(){
+const $q=s=>document.querySelector(s);
+const BREAK_RE=/突破|首次|终于|根因|关键结论|验证通过|已解决|解决了|打通|跑通|定版|拍板|决定改为|推翻|纠正|发现原来|原来是|瓶颈/;
+const css=document.createElement('style');
+css.textContent=`
+#graphBody{padding-bottom:64px}
+#graphComposer{position:absolute;left:14px;right:14px;bottom:12px;z-index:8;display:flex;gap:8px;align-items:center;
+ background:var(--panel);border:1.5px solid var(--line);border-radius:16px;padding:8px;box-shadow:0 10px 30px rgba(0,0,0,.10)}
+#graphComposer select{max-width:190px;padding:10px;border:1.5px solid var(--line);border-radius:11px;background:var(--panel2);color:var(--ink);font:inherit;font-size:13px}
+#graphComposer input{flex:1;min-width:0;padding:11px 13px;border:1.5px solid var(--line);border-radius:11px;background:var(--panel2);color:var(--ink);font:inherit}
+#graphComposer button{padding:11px 16px;border-radius:11px;border:none;background:var(--ink);color:var(--bg);font-weight:750;cursor:pointer;white-space:nowrap}
+#graphComposer button:disabled{opacity:.5}
+.gnode.break circle{fill:var(--ink);stroke:var(--ink);stroke-width:3.5}
+.gnode.break text{font-weight:850}
+.gnode .star{fill:var(--bg);font-size:17px;font-weight:900}
+.mem-node-head{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:8px}
+.mem-badge{font-size:11px;font-weight:850;letter-spacing:1px;border:1.5px solid var(--ink);border-radius:999px;padding:3px 9px}
+.mem-badge.break{background:var(--ink);color:var(--bg)}
+#memBody{font-size:14.5px;line-height:1.75;white-space:pre-wrap;word-break:break-word}
+.mem-conv{margin-top:14px;border-top:1px solid var(--line);padding-top:10px}
+.mem-conv h4{font-size:12px;letter-spacing:1.5px;color:var(--muted);margin:0 0 8px}
+.mem-msg{border:1.5px solid var(--line);border-radius:13px;padding:10px 12px;margin-bottom:8px;cursor:pointer;background:var(--panel)}
+.mem-msg:hover,.mem-msg.on{border-color:var(--ink)}
+.mem-msg b{font-size:11.5px;color:var(--muted);display:block;margin-bottom:3px}
+.mem-msg p{margin:0;font-size:13.5px;line-height:1.6;word-break:break-word}
+#memEdit{display:none;margin-top:10px}
+#memEdit textarea{width:100%;box-sizing:border-box;padding:11px 13px;border:1.5px solid var(--line);border-radius:12px;background:var(--panel2);color:var(--ink);font:inherit;line-height:1.6}
+#memEdit .row{display:flex;gap:8px;margin-top:8px}
+#memNote{font-size:12px;color:var(--muted);margin-top:8px;line-height:1.6}
+@media(max-width:720px){#graphComposer{left:8px;right:8px;bottom:8px}#graphComposer select{max-width:118px}
+ #graphBody{padding-bottom:60px}}`;
+document.head.appendChild(css);
+
+/* 右侧加「记忆」页签（Detail/Hints/Log 保持石堆一致） */
+const tabs=$q('#sideTabs'), side=$q('#graphSide');
+if(tabs&&side&&!$q('#page-memory')){
+  const btn=document.createElement('button');
+  btn.dataset.tab='memory';btn.textContent='记忆';
+  tabs.insertBefore(btn,tabs.children[1]||null);
+  const page=document.createElement('div');
+  page.className='side-page';page.id='page-memory';
+  page.innerHTML=`<div id="memEmpty" class="empty" style="border:1.5px dashed var(--line2);border-radius:16px;background:var(--panel)">
+    单击图谱中的节点<br><span style="font-size:12px">这里显示该节点的记忆内容</span></div>
+  <div id="memCard" style="display:none">
+    <div class="detail-card"><div class="detail-body">
+      <div class="mem-node-head"><span class="mem-badge" id="memKind">TAG</span>
+      <span id="memMeta" style="font-size:12px;color:var(--muted)"></span></div>
+      <p id="memTitle" style="font-size:15px;font-weight:800;line-height:1.55;margin:0 0 6px"></p>
+      <div id="memBody"></div>
+      <div class="tagrow" id="memTags" style="margin-top:9px"></div>
+      <div class="mem-conv"><h4>关联对话（单击一条即可修改这条记忆）</h4><div id="memMsgs"></div></div>
+      <div id="memEdit">
+        <label style="font-size:12px;font-weight:750;color:var(--muted)">修改记忆内容</label>
+        <textarea id="memEditText" rows="4"></textarea>
+        <div class="row"><button class="btn primary" id="memEditSave" style="padding:10px">保存记忆</button>
+        <button class="btn ghost" id="memEditCancel" style="padding:10px">取消</button></div>
+      </div>
+      <div id="memNote"></div>
+    </div></div>
+  </div>`;
+  side.appendChild(page);
+  btn.onclick=()=>{
+    document.querySelectorAll('#sideTabs button').forEach(x=>x.classList.toggle('on',x===btn));
+    document.querySelectorAll('.side-page').forEach(x=>x.classList.toggle('on',x===page));
+    renderMemPage();
+  };
+}
+/* 底部模型选择 + 对话框 */
+const wrap=$q('#graphWrap');
+if(wrap&&!$q('#graphComposer')){
+  const bar=document.createElement('div');bar.id='graphComposer';
+  bar.innerHTML=`<select id="gcModel" title="选择模型做语义修改"></select>
+    <input id="gcInput" placeholder="选中节点后输入指令，如：把预算改成 3000 元 / 补充：已验证通过">
+    <button id="gcSend">语义修改</button>`;
+  wrap.appendChild(bar);
+}
+function gcModels(){
+  const sel=$q('#gcModel');if(!sel)return;
+  const cur=sel.value;
+  const opts=['<option value="">本地规则（无模型）</option>'];
+  Object.entries(DB.providers||{}).forEach(([p,cfg])=>{
+    (cfg.models||[]).forEach(m=>{
+      const name=typeof m==='string'?m:(m.id||m.name||'');
+      if(name)opts.push(`<option value="${p} / ${name}"></option>`);
+    });
+  });
+  sel.innerHTML=opts.join('');
+  [...sel.options].forEach(o=>{if(o.value)o.textContent=o.value});
+  if([...sel.options].some(o=>o.value===cur))sel.value=cur;
+  else if(DB.model&&[...sel.options].some(o=>o.value===DB.model))sel.value=DB.model;
+}
+function selN(){const s=cur();return s?s.nodes.find(x=>x.id===selNode):null}
+function nodeMsgs(n){
+  const s=cur();if(!s||!n)return[];
+  const idx=String(n.id).match(/^mp-.+-(\d+)$/);
+  if(idx&&s.messages[+idx[1]])return[{m:s.messages[+idx[1]],i:+idx[1]}];
+  const body=String(n.body||'').slice(0,24);
+  const hits=s.messages.map((m,i)=>({m,i})).filter(x=>body&&x.m.text.includes(body.slice(0,12)));
+  return hits.length?hits.slice(0,3):s.messages.slice(-3).map((m,i)=>({m,i:s.messages.length-3+i}));
+}
+function renderMemPage(){
+  const n=selN(),empty=$q('#memEmpty'),card=$q('#memCard');
+  if(!empty||!card)return;
+  if(!n){empty.style.display='';card.style.display='none';return}
+  empty.style.display='none';card.style.display='';
+  const isBreak=String(n.kind).includes('突破');
+  const badge=$q('#memKind');
+  badge.textContent=isBreak?'★ 突破点':String(n.kind||'记忆点');
+  badge.className='mem-badge'+(isBreak?' break':'');
+  $q('#memMeta').textContent='SLC '+(n.layer||'L1')+' · 重要度 '+(n.score||50)+
+    (n.parent?' · 已串联因果链':' · 链首');
+  $q('#memTitle').textContent=n.title||'';
+  $q('#memBody').textContent=n.body||'（空）';
+  $q('#memTags').innerHTML=(n.tags||[]).map(()=>'<span class="tagchip"></span>').join('');
+  $q('#memTags').querySelectorAll('.tagchip').forEach((c,j)=>c.textContent='#'+n.tags[j]);
+  const box=$q('#memMsgs');box.innerHTML='';
+  nodeMsgs(n).forEach(({m})=>{
+    const d=document.createElement('div');d.className='mem-msg';
+    d.innerHTML='<b></b><p></p>';
+    d.querySelector('b').textContent=(m.role==='user'?'用户':'助手')+' · 单击修改记忆';
+    d.querySelector('p').textContent=m.text;
+    d.onclick=()=>{
+      box.querySelectorAll('.mem-msg').forEach(x=>x.classList.toggle('on',x===d));
+      $q('#memEdit').style.display='block';
+      $q('#memEditText').value=n.body||'';
+      $q('#memEditText').focus();
+    };
+    box.appendChild(d);
+  });
+  gcModels();
+}
+window.renderMemPage=renderMemPage;
+async function syncNode(n){
+  n.edited=true;save();
+  if(window.__mcSidecar)try{
+    await fetch('/api/memory/nodes/'+encodeURIComponent(n.id),{method:'PATCH',
+      headers:{'content-type':'application/json'},
+      body:JSON.stringify({title:n.title,body:n.body,tags:n.tags||[],keys:n.keys||[],
+        kind:n.kind,layer:n.layer||'L1',score:n.score||50})});
+  }catch(e){}
+}
+const saveBtn=$q('#memEditSave');
+if(saveBtn)saveBtn.onclick=async ()=>{
+  const n=selN();if(!n)return;
+  n.body=$q('#memEditText').value.trim();
+  if(BREAK_RE.test(n.body)&&!String(n.kind).includes('突破')){
+    n.kind='TAG 突破点';n.tags=[...new Set(['突破',...(n.tags||[])])];n.score=Math.max(n.score||50,85);
+  }
+  await syncNode(n);
+  $q('#memEdit').style.display='none';
+  drawGraph();renderMemory();renderMemPage();
+  const gs=$q('#gsBody');if(gs)gs.value=n.body;
+  toast('记忆已修改，图谱与检索已同步');
+};
+const cancelBtn=$q('#memEditCancel');
+if(cancelBtn)cancelBtn.onclick=()=>{$q('#memEdit').style.display='none'};
+
+/* 单击节点：记忆页内容随变 + 突破节点 ★ 突出 */
+const _sel=selectGraphNode;
+selectGraphNode=function(id,openPanel){_sel(id,openPanel);renderMemPage();gcModels()};
+const _draw=drawGraph;
+drawGraph=function(){
+  _draw();
+  const s=cur();if(!s)return;
+  const byId={};s.nodes.forEach(n=>byId[n.id]=n);
+  document.querySelectorAll('#graphG .gnode').forEach(el=>{
+    const n=byId[el.dataset.id];if(!n)return;
+    if(String(n.kind).includes('突破')){
+      el.classList.add('break');
+      if(!el.querySelector('.star')){
+        const t=document.createElementNS('http://www.w3.org/2000/svg','text');
+        t.setAttribute('class','star');t.setAttribute('y','6');t.setAttribute('text-anchor','middle');
+        t.textContent='★';el.appendChild(t);
+      }
+    }
+  });
+  const st=$q('#graphStats');
+  if(st){const br=s.nodes.filter(n=>String(n.kind).includes('突破')).length;
+    st.textContent=s.nodes.length+' 节点 · '+br+' 突破 · 因果链串联'}
+};
+
+/* 底部语义修改：sidecar 大模型 / 本地规则如实标注 */
+function localSemantic(n,instruction){
+  let body=n.body,changed=false;
+  const rep=instruction.match(/把(.+?)改成(.+?)(?:。|$)/)||instruction.match(/将(.+?)改为(.+?)(?:。|$)/);
+  if(rep&&body.includes(rep[1].trim())){body=body.split(rep[1].trim()).join(rep[2].trim());changed=true}
+  const add=instruction.match(/(?:补充|加上|追加|记住)[:：]?\s*(.+)/);
+  if(add){body=body.replace(/。?$/,'。')+add[1].trim().replace(/。?$/,'。');changed=true}
+  const del=instruction.match(/(?:删除|去掉|移除)(.+?)(?:。|$)/);
+  if(del&&body.includes(del[1].trim())){body=body.split(del[1].trim()).join('');changed=true}
+  if(/突破/.test(instruction)){n.kind='TAG 突破点';n.tags=[...new Set(['突破',...(n.tags||[])])];changed=true}
+  if(!changed)return false;
+  n.body=body;return true;
+}
+async function gcSubmit(){
+  const inp=$q('#gcInput'),btn=$q('#gcSend'),n=selN();
+  const instruction=inp.value.trim();
+  if(!n){toast('先单击选中一个节点，再输入修改指令');return}
+  if(!instruction){toast('先输入修改指令，如「把预算改成 3000 元」');inp.focus();return}
+  const slot=$q('#gcModel').value;
+  btn.disabled=true;btn.textContent='修改中…';
+  try{
+    if(window.__mcSidecar){
+      const r=await fetch('/api/memory/semantic-edit',{method:'POST',
+        headers:{'content-type':'application/json'},
+        body:JSON.stringify({nodeId:n.id,sessionId:cur().id,instruction,slot:slot||undefined})});
+      const d=await r.json();
+      if(!d.ok){toast(d.hint||'修改失败');return}
+      n.title=d.node.title;n.body=d.node.body;n.kind=d.node.kind;n.score=d.node.score;
+      try{n.tags=JSON.parse(d.node.tags||'[]')}catch(e){}
+      n.edited=true;save();
+      $q('#memNote').textContent=d.note+' · 修改后检索已同步';
+      toast(d.engine==='model'?'大模型已按语义修改记忆':'本地规则已修改（无模型）');
+    }else{
+      if(slot)toast('预览版无本地服务，模型语义修改需在软件版；已用本地规则');
+      if(!localSemantic(n,instruction)){
+        toast('本地规则没听懂。试试「把X改成Y」「补充：…」，或在软件版选模型语义修改');return}
+      await syncNode(n);
+      $q('#memNote').textContent='本地规则修改（不是大模型改的）· 图谱已同步';
+      toast('本地规则已修改记忆');
+    }
+    inp.value='';
+    drawGraph();renderMemory();renderMemPage();
+    const gs=$q('#gsBody');if(gs)gs.value=n.body;
+    const gt=$q('#gsTitle');if(gt)gt.value=n.title;
+  }catch(e){toast('修改失败：本地服务没响应，确认软件已启动')}
+  finally{btn.disabled=false;btn.textContent='语义修改'}
+}
+const gcBtn=$q('#gcSend');
+if(gcBtn)gcBtn.onclick=gcSubmit;
+const gcInp=$q('#gcInput');
+if(gcInp)gcInp.addEventListener('keydown',e=>{
+  if(e.key==='Enter'&&!e.isComposing){e.preventDefault();gcSubmit()}});
+const _open=openGraph;
+openGraph=function(){_open();gcModels();renderMemPage()};
+
+/* 节点总结优化（前端提炼与 sidecar 同口径）：多句保留关键信息、
+   突破识别、近重复去重、闲聊不建节点 */
+const CHATTER=/^(好的|好|嗯|哦|知道了|收到|谢谢|哈哈|是的|对|行|可以|没问题)[。！!~～\s]*$/;
+function sentScore(p,role){
+  let sc=0;
+  if(/决定|确定|目标|重要|关键|必须|不要|方案|结论|问题|修复|完成|失败|成功|记住|规则|阈值|上限|选择|放弃|改为|新增|删除|因为|所以|导致/.test(p))sc+=4;
+  if(BREAK_RE.test(p))sc+=7;
+  if(/\d/.test(p))sc+=2;
+  if(/[A-Za-z][A-Za-z0-9_+-]{2,}/.test(p))sc+=1;
+  if(p.length>=10&&p.length<=60)sc+=2;
+  if(role==='user')sc+=1;
+  return sc;
+}
+window.summarizeMemory=function(text,role){
+  const parts=String(text).split(/(?<=[。！？!?；;])\s*|\n+/).map(x=>x.trim()).filter(x=>x.length>=4);
+  if(!parts.length)return{title:String(text).slice(0,24),body:String(text),breakthrough:BREAK_RE.test(text),score:20};
+  const ranked=parts.map((p,i)=>({p,i,sc:sentScore(p,role)})).sort((a,b)=>b.sc-a.sc||a.i-b.i);
+  const keep=ranked.slice(0,3).filter(x=>x.sc>0);
+  const chosen=(keep.length?keep:ranked.slice(0,1)).sort((a,b)=>a.i-b.i);
+  const br=BREAK_RE.test(text);
+  return{title:ranked[0].p.slice(0,30),body:chosen.map(x=>x.p).join(''),breakthrough:br,
+    score:Math.min(99,Math.round(20+Math.min(25,text.length/5)+ranked[0].sc*3+(br?18:0)+(role==='user'?5:0)))};
+};
+const _mp=memoryPoint;
+memoryPoint=function(text,role,index,total,parentId,sessId){
+  const sum=summarizeMemory(text,role);
+  const n=_mp(text,role,index,total,parentId,sessId);
+  n.title=sum.title;n.body=sum.body;n.score=sum.score;
+  if(sum.breakthrough){n.kind='TAG 突破点';n.source='TAG 因果链 · 突破';
+    n.tags=[...new Set(['突破',...(n.tags||[])])].slice(0,6)}
+  else n.kind=sum.score>=55?'TAG 关键点':'RAG 语义点';
+  return n;
+};
+const _rebuild=rebuildMemory;
+rebuildMemory=function(sess){
+  const n=_rebuild(sess);
+  /* 近重复去重：同总结只留首个，子节点改挂被删节点的父级不断链 */
+  const seen=new Map(),drop=new Set();
+  sess.nodes.forEach(nd=>{
+    if(String(nd.kind).includes('起点')||String(nd.kind).includes('突破'))return;
+    const key=String(nd.body||'').replace(/[\s，。！？；：、]/g,'');
+    if(CHATTER.test(String(nd.body||'').trim()))drop.add(nd.id);
+    else if(key&&seen.has(key))drop.add(nd.id);else if(key)seen.set(key,nd.id);
+  });
+  if(drop.size){
+    const byId={};sess.nodes.forEach(nd=>byId[nd.id]=nd);
+    sess.nodes.forEach(nd=>{while(nd.parent&&drop.has(nd.parent))nd.parent=byId[nd.parent].parent});
+    sess.nodes=sess.nodes.filter(nd=>!drop.has(nd.id));
+  }
+  return sess.nodes.filter(nd=>!String(nd.kind).includes('起点')).length;
+};
+})();
+</script>
+
 </body>
 </html>
