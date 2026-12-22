@@ -1,6 +1,6 @@
 {
-  "version": "0.3.19",
-  "packageUrl": "package-0.3.19.json",
-  "sha256": "91c3ddf2a352d8dc9f0ac68c4040f51c87f36194b53396e32a183940743f9c45",
-  "notes": "架构重构第二阶段 存储/模型/agent迁Rust 长驻core 前端接真数据"
+  "version": "0.3.20",
+  "packageUrl": "package-0.3.20.json",
+  "sha256": "69acd8939cfb5002deaa0a06b18b683fc817eb4793d09ad1fdfe9352b061c8f8",
+  "notes": "圆点ACL远程源授权修复"
 }

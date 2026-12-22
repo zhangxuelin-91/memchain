@@ -15,5 +15,10 @@
     "core:window:allow-is-maximized",
     "core:window:allow-maximize",
     "core:window:allow-unmaximize"
-  ]
+  ],
+  "remote": {
+    "urls": [
+      "http://127.0.0.1:17890/*"
+    ]
+  }
 }
