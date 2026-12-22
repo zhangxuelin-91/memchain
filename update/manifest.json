@@ -1,6 +1,6 @@
 {
-  "version": "0.3.7",
-  "packageUrl": "package-0.3.7.json",
-  "sha256": "9ab935a3eba72f475f2b36be4a7519888c6511fb41957d3ea1bcc4adaaf83fc5",
-  "notes": "启动链路全面排查：看门狗自恢复/端口占用诊断/数据库损坏重建/实例令牌防误认"
+  "version": "0.3.8",
+  "packageUrl": "package-0.3.8.json",
+  "sha256": "231fd3bc6c5f3770646a93feb7a580621698577f80630f1dff1d733e9d82aea3",
+  "notes": "全面检查修复：更新源切换生效/回滚钉版/更新事务journal/CSRF防护/右栏残留/头像菜单冒泡"
 }

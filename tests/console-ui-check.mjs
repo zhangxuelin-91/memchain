@@ -7,11 +7,11 @@ const srv = spawn('node', ['sidecar/server.mjs'], {
   cwd: process.env.HOME + '/workspace/agent-memory-app/memchain',
   env: { ...process.env, MEMCHAIN_PORT: '17895', MEMCHAIN_DATA_DIR: dir }, stdio: 'ignore' });
 const api = async (p, o) => { const r = await fetch(BASE + p, o); return r.json(); };
-const post = (p, d) => api(p, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(d) });
+const post = (p, d) => api(p, { method: 'POST', headers: { 'content-type': 'application/json', 'x-memchain-client': '1' }, body: JSON.stringify(d) });
 for (let i = 0; i < 50; i++) { try { const h = await api('/api/health'); if (h.ok) break; } catch {} await new Promise(r => setTimeout(r, 100)); }
 // seed: session + messages + extract nodes; frontend state has empty nodes (graph must sync from backend)
 await post('/api/sessions', { id: 'ui1', title: '控制台核查会话' });
-await api('/api/state', { method: 'PUT', headers: { 'content-type': 'application/json' },
+await api('/api/state', { method: 'PUT', headers: { 'content-type': 'application/json', 'x-memchain-client': '1' },
   body: JSON.stringify({ state: { sessions: [{ id: 'ui1', title: '控制台核查会话', parent: null,
     created: Date.now(), updated: Date.now(), messages: [
       { role: 'user', text: '决定青岚计划的预算是三千五百元，目标是下周完成联调，计划已经确认' },

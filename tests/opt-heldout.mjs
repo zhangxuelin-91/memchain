@@ -46,7 +46,7 @@ for(let s=0;s<5;s++){const slice=nodes.slice(s*40,s*40+40);
   sessions.push({id:'h-s'+s,title:'heldout'+s,parent:null,created:Date.now()-86400000,updated:Date.now(),messages:[],
    nodes:slice.map((n,j)=>({id:n.id,title:n.body.slice(0,24),body:n.body,kind:n.kind,tags:[],keys:[],
      score:n.score,layer:j<4?'L1':j<12?'L2':'L3',parent:j?slice[j-1].id:null,created:Date.now()-(40-j)*3600000}))});}
-await api('/api/state',{method:'PUT',headers:{'content-type':'application/json'},body:JSON.stringify({state:{sessions,shareGroups:[]}})});
+await api('/api/state',{method:'PUT',headers:{'content-type':'application/json','x-memchain-client':'1'},body:JSON.stringify({state:{sessions,shareGroups:[]}})});
 const rows=[];
 for(const qq of queries){
   const t0=performance.now();

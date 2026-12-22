@@ -6,8 +6,8 @@ const srv = spawn('node', [process.env.MC_SERVER_FILE || 'sidecar/server.mjs'], 
   cwd: process.env.HOME + '/workspace/agent-memory-app/memchain',
   env: { ...process.env, MEMCHAIN_PORT: '17895', MEMCHAIN_DATA_DIR: dir }, stdio: 'ignore' });
 const api = async (p, o) => { const r = await fetch(BASE + p, o); let j; try { j = await r.json(); } catch { j = {}; } return { status: r.status, ...j }; };
-const post = (p, d) => api(p, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(d) });
-const putState = sessions => api('/api/state', { method: 'PUT', headers: { 'content-type': 'application/json' },
+const post = (p, d) => api(p, { method: 'POST', headers: { 'content-type': 'application/json', 'x-memchain-client': '1' }, body: JSON.stringify(d) });
+const putState = sessions => api('/api/state', { method: 'PUT', headers: { 'content-type': 'application/json', 'x-memchain-client': '1' },
   body: JSON.stringify({ state: { sessions, shareGroups: [] } }) });
 const search = async (q, sid) => (await api(`/api/memory/search?q=${encodeURIComponent(q)}&limit=8` +
   (sid ? `&sessionId=${sid}` : ''))).results || [];
@@ -67,7 +67,7 @@ check('编辑后按新标签可检索', r.some(x => x.id === target.id), `ids=${
 
 // 3) nodes API 直接编辑(PATCH)与删除(DELETE)
 const patch = await api('/api/memory/nodes/' + encodeURIComponent(target.id),
-  { method: 'PATCH', headers: { 'content-type': 'application/json' },
+  { method: 'PATCH', headers: { 'content-type': 'application/json', 'x-memchain-client': '1' },
     body: JSON.stringify({ title: '海棠工程预算', body: '决定海棠工程的预算是七千七百元，计划确认记录', tags: ['海棠工程'] }) });
 check('PATCH /api/memory/nodes/:id 可用', patch.status === 200 && patch.ok, `status=${patch.status}`);
 r = await search('海棠工程的经费额度', 'c1');
@@ -79,7 +79,7 @@ const sess2 = st2.sessions.find(s => s.id === 'c1');
 sess2.nodes = sess2.nodes.filter(n => n.id !== target.id);
 sess2.nodes.forEach(n => { if (n.parent === target.id) n.parent = null; });
 await putState(st2.sessions);
-const del = await api('/api/memory/nodes/' + encodeURIComponent(target.id), { method: 'DELETE' });
+const del = await api('/api/memory/nodes/' + encodeURIComponent(target.id), {method:'DELETE',headers:{'x-memchain-client':'1'}});
 check('DELETE /api/memory/nodes/:id 可用', del.status === 200 && del.ok, `status=${del.status}`);
 r = await search('海棠工程的经费额度', 'c1');
 check('删除后检索不再返回该节点', !r.some(x => x.id === target.id), `ids=${r.map(x => x.id)}`);

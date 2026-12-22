@@ -25,11 +25,11 @@ const here = dunce(dirname(fileURLToPath(import.meta.url)));
 const root = join(here, '..', 'frontend');
 const dataDir = dunce(process.env.MEMCHAIN_DATA_DIR) || join(here, '..', 'data');
 const port = +(process.env.MEMCHAIN_PORT || 17890);
-const VERSION = '0.3.7';
+const VERSION = '0.3.8';
 const workspaceRoot = resolve(dunce(process.env.MEMCHAIN_WORKSPACE) || join(here, '..', 'workspace'));
 const DEFAULT_GITHUB_REPO = 'zhangxuelin-91/memchain';
-const updateUrl = process.env.MEMCHAIN_UPDATE_URL
-  || 'https://raw.githubusercontent.com/'+(process.env.MEMCHAIN_GITHUB_REPO || DEFAULT_GITHUB_REPO)+'/main/update/manifest.json';
+const updateUrlEnv = process.env.MEMCHAIN_UPDATE_URL || '';
+const updateUrlDefault = 'https://raw.githubusercontent.com/'+(process.env.MEMCHAIN_GITHUB_REPO || DEFAULT_GITHUB_REPO)+'/main/update/manifest.json';
 try { await mkdir(workspaceRoot, { recursive: true}); await mkdir(dataDir, { recursive: true}); }
 catch (e) { console.error('数据/工作目录无法创建（权限或磁盘问题）：', e.message); process.exit(2); }
 process.on('uncaughtException', e => { console.error('本地服务未捕获异常，退出待壳重启：', e); process.exit(3); });
@@ -37,6 +37,7 @@ process.on('unhandledRejection', e => { console.error('本地服务未处理拒�
 
 // ---------- SQLite ----------
 // 数据库损坏自恢复：打不开/完整性失败时把坏库改名保留、建新库，不让软件永久起不来
+let dbRecovered = null;
 function openDb() {
   const p = join(dataDir, 'memchain.db');
   try {
@@ -47,6 +48,7 @@ function openDb() {
     return d;
   } catch (e) {
     console.error('数据库打开失败，改名保留坏库并重建：', e.message);
+    dbRecovered = { at: Date.now(), hint: '数据库损坏已重建，坏库已改名保留在数据目录（memchain.db.corrupt-*），旧对话可能不在了' };
     const ts = Date.now();
     for (const suf of ['', '-wal', '-shm']) { try { renameSync(p + suf, p + '.corrupt-' + ts + suf); } catch {} }
     const d = new DatabaseSync(p);
@@ -1153,7 +1155,8 @@ clientInfo: { name: 'memchain', version: VERSION}}}) + '\n');
 // ---------- 热更新 + 本地文件/命令（权限档控制） ----------
 const UPDATE_FILES = { 'frontend/index.html': join(root,'index.html'), 'sidecar/server.mjs': join(here,'server.mjs') };
 function updateSourceUrl(){
-  return updateUrl || kvGet('update-url') || '';
+  // 优先级：环境变量直填 > 设置里保存的仓库/地址 > 默认 GitHub 仓库
+  return updateUrlEnv || kvGet('update-url') || updateUrlDefault;
 }
 async function fetchUpdateManifest(){
   const src=updateSourceUrl();
@@ -1183,8 +1186,8 @@ async function downloadUpdatePackage(m){
   if(!r.ok) throw new Error('下载更新包失败 '+r.status);
   const buf=Buffer.from(await r.arrayBuffer());
   const digest=createHash('sha256').update(buf).digest('hex');
-  if(m.sha256 && digest!==m.sha256)
-    throw new Error('更新包校验失败（sha256 不一致），已拒绝更新');
+  if(!m.sha256 || digest!==m.sha256)
+    throw new Error('更新包校验失败（manifest 缺 sha256 或不一致），已拒绝更新');
   const pkg=JSON.parse(buf.toString('utf8'));
   pkg.version=pkg.version||m.version;
   return pkg;
@@ -1200,6 +1203,8 @@ async function autoUpdateTick(){
     kvSet('update-latest',JSON.stringify({version:m.version,notes:m.notes||'',at:Date.now()}));
     const cur=kvGet('app-version')||VERSION;
     if(cmpVer(m.version,cur)<=0) return;
+    const ignore=kvGet('update-ignore-version');
+    if(ignore && cmpVer(m.version,ignore)<=0) return; // 回滚后钉住该版，不自动装回
     const pkg=await downloadUpdatePackage(m);
     const r=await applyUpdate(pkg);
     kvSet('update-event',JSON.stringify({type:'updated',version:r.version,
@@ -1228,8 +1233,8 @@ async function applyUpdate(pkg){
     if(!dest) throw Object.assign(new Error('更新包含不允许的文件：'+rel),{status:400});
     const buf=Buffer.from(f.content||'', f.encoding==='base64'?'base64':'utf8');
     const digest=createHash('sha256').update(buf).digest('hex');
-    if(f.sha256 && digest!==f.sha256)
-      throw Object.assign(new Error(rel+' 校验失败（sha256 不一致），已拒绝更新'),{status:400});
+    if(!f.sha256 || digest!==f.sha256)
+      throw Object.assign(new Error(rel+' 校验失败（缺 sha256 或不一致），已拒绝更新'),{status:400});
     staged.push({rel,dest,buf,digest});
   }
   // sidecar 语法预检，坏包不落地
@@ -1242,6 +1247,11 @@ async function applyUpdate(pkg){
   }
   const backupDir=join(dataDir,'backup-'+Date.now());
   await mkdir(backupDir,{recursive:true});
+  // 更新事务 journal：崩溃在替换中途时下次启动按 journal 回滚，避免新旧混合
+  const journalPath=join(dataDir,'update-journal.json');
+  await writeFile(journalPath,JSON.stringify({version:pkg.version||VERSION,
+    prevVersion:kvGet('app-version')||VERSION,backupDir,
+    files:staged.map(x=>x.rel),at:Date.now()}));
   try{
     for(const st of staged){
       await mkdir(join(backupDir,dirname(st.rel)),{recursive:true});
@@ -1256,6 +1266,7 @@ async function applyUpdate(pkg){
   kvSet('prev-app-version', kvGet('app-version')||VERSION);
   kvSet('app-version', pkg.version||VERSION);
   kvSet('last-backup', backupDir);
+  await rm(join(dataDir,'update-journal.json'),{force:true}).catch(()=>{});
   return {version:pkg.version||VERSION, files:staged.map(x=>x.rel), backupDir,
     needRestart: staged.some(x=>x.rel==='sidecar/server.mjs')};
 }
@@ -1322,8 +1333,17 @@ const server = createServer({ maxHeaderSize: 65536 }, async (req, res) => {
 const url = new URL(req.url, 'http://localhost');
 const path = url.pathname;
 try {
+// 防跨站请求：写操作必须带同源界面加的自定义头；跨站 Origin 直接拒
+if (path.startsWith('/api/') && req.method !== 'GET') {
+  const origin = req.headers.origin;
+  if (origin) { try { if (new URL(origin).host !== req.headers.host)
+    return json(res, 403, { ok: false, hint: '跨站请求已拒绝' }); } catch {
+    return json(res, 403, { ok: false, hint: '跨站请求已拒绝' }); } }
+  if (req.headers['x-memchain-client'] !== '1')
+    return json(res, 403, { ok: false, hint: '请求缺少忆链客户端标记，已拒绝（请从忆链界面操作）' });
+}
 if (path === '/api/health')
-return json(res, 200, { ok: true, app: 'memchain', version: VERSION, pid: process.pid, instance: process.env.MEMCHAIN_INSTANCE || '', workspace: workspaceRoot, updateSource: !!updateSourceUrl(), channel: updateChannel(), mail: mailConfigured(), core: !!coreBin()});
+return json(res, 200, { ok: true, app: 'memchain', version: kvGet('app-version')||VERSION, codeVersion: VERSION, dbRecovered, pid: process.pid, instance: process.env.MEMCHAIN_INSTANCE || '', workspace: workspaceRoot, updateSource: !!updateSourceUrl(), channel: updateChannel(), mail: mailConfigured(), core: !!coreBin()});
 
 
 // --- 发信通道配置（SMTP；授权码存本地凭据文件 0600，不回显、不进 DB） ---
@@ -1953,7 +1973,7 @@ if (path === '/api/update/check' && req.method === 'GET') {
   try{ manifest=await fetchUpdateManifest(); }catch(e){ err=e.message; }
   return json(res,200,{ok:true,current:kvGet('app-version')||VERSION,
     latest:manifest?.version||null,
-    hasUpdate:!!manifest&&cmpVer(manifest.version,kvGet('app-version')||VERSION)>0,
+    hasUpdate:!!manifest&&cmpVer(manifest.version,kvGet('app-version')||VERSION)>0&&!(kvGet('update-ignore-version')&&cmpVer(manifest.version,kvGet('update-ignore-version'))<=0),
     channel:updateChannel(), notes:manifest?.notes||'',
     source:updateSourceUrl()||'未配置更新源（设置 MEMCHAIN_GITHUB_REPO=用户名/memchain）',
     ...(err?{hint:'检查更新失败：'+err}:{})});
@@ -1966,6 +1986,7 @@ if (path === '/api/update/apply' && req.method === 'POST') {
     if(!m) return json(res,400,{ok:false,hint:'未配置更新源（MEMCHAIN_UPDATE_URL 或 MEMCHAIN_GITHUB_REPO）'});
     pkg=await downloadUpdatePackage(m);
   }
+  kvSet('update-ignore-version','');
   const r=await applyUpdate(pkg);
   json(res,200,{ok:true,...r,hint:r.needRestart?'已更新，服务自动重启，刷新页面即新版，数据保留':'已更新，刷新页面即新版'});
   if(r.needRestart) restartSelf();
@@ -1977,8 +1998,9 @@ if (path === '/api/update/rollback' && req.method === 'POST') {
   for(const [rel,dest] of Object.entries(UPDATE_FILES))
     await copyFile(join(dir,rel),dest).catch(()=>{});
   // 版本号一并回滚，否则状态谎报新版、自动更新也不会再装这一版
+  kvSet('update-ignore-version', kvGet('app-version')||VERSION); // 钉住被回滚的版本，不自动装回
   kvSet('app-version', kvGet('prev-app-version')||VERSION);
-  json(res,200,{ok:true,version:kvGet('app-version'),hint:'已回滚，服务自动重启'});
+  json(res,200,{ok:true,version:kvGet('app-version'),hint:'已回滚并钉住该版本（不会自动装回），服务自动重启'});
   restartSelf(); return;
 }
 if (path === '/api/update/channel' && req.method === 'GET')
@@ -2162,6 +2184,22 @@ return json(res, 404, { ok: false, hint: '接口不存在：' + path});
 return json(res, e.status || 500, { ok: false, hint: e.message});
 }
 });
+// 更新事务恢复：上次更新中途崩溃（journal 还在）→ 按备份回滚到更新前，避免新旧混合
+try {
+  const jp = join(dataDir, 'update-journal.json');
+  if (existsSync(jp)) {
+    const j = JSON.parse(await readFile(jp, 'utf8'));
+    for (const rel of j.files || []) {
+      const dest = UPDATE_FILES[rel];
+      if (dest && j.backupDir) await copyFile(join(j.backupDir, rel), dest).catch(() => {});
+    }
+    if (j.prevVersion) kvSet('app-version', j.prevVersion);
+    kvSet('update-event', JSON.stringify({ type: 'error',
+      hint: '上次更新中途中断，已自动回滚到 ' + (j.prevVersion || '旧版'), at: Date.now() }));
+    await rm(jp, { force: true });
+    console.error('检测到未完成更新，已按 journal 回滚到', j.prevVersion);
+  }
+} catch (e) { console.error('更新 journal 恢复失败：', e.message); }
 startUpdateLoop();
 await loadMailCfg().catch(() => {});
 server.on('error', e => {

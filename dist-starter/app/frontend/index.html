@@ -594,6 +594,17 @@ table.grid th{background:var(--chip);font-weight:750}
 </style>
 </head>
 <body>
+<script>/* 本地 API 防跨站请求：同源请求带自定义头，sidecar 校验 */
+(function(){const _f=window.fetch;window.fetch=function(input,init){
+  try{const url=typeof input==='string'?input:(input&&input.url)||'';
+    const method=((init&&init.method)||(input&&input.method)||'GET').toUpperCase();
+    if(url.includes('/api/')&&method!=='GET'){
+      init=init||{};const h=new Headers(init.headers||(input&&input.headers)||{});
+      h.set('x-memchain-client','1');init.headers=h;
+      if(typeof input!=='string'&&!init.method)init.method=method;
+    }}catch(e){}
+  return _f(input,init);};})();
+</script>
 
 <header>
   <button class="icon-btn" id="menuBtn" aria-label="会话">☰</button>
@@ -2221,6 +2232,9 @@ function switchRightTab(name){
     b.classList.toggle('sel',b.dataset.tab===name));
   document.querySelectorAll('[data-pane]').forEach(p=>
     p.style.display=p.dataset.pane===name?'':'none');
+  ['memory','files','terminal','trajectory'].forEach(t=>{
+    const el=document.getElementById('tab'+t[0].toUpperCase()+t.slice(1));
+    if(el)el.style.display=t===name?'':'none';});
 }
 (function(){
   const tabs=$('#rightTabs');if(!tabs)return;
@@ -2237,7 +2251,7 @@ function switchRightTab(name){
     <div id="browserView" class="empty">浏览器页签：Agent 查阅的页面会出现在这里</div>`;
   bp.querySelector('#browserGo').onclick=async ()=>{
     let u=bp.querySelector('#browserUrl').value.trim();if(!u)return;
-    if(!/^https?:\/\//.test(u))u='https://'+u;
+    if(!/^[a-z][a-z0-9+.-]*:/i.test(u))u='https://'+u;
     bp.querySelector('#browserView').innerHTML=
       '<iframe src="'+u+'" style="width:100%;height:52vh;border:1px solid var(--line);border-radius:14px;background:#fff"></iframe>';
   };
@@ -2484,7 +2498,7 @@ function setPageRender(){
       '<div style="text-align:center;padding:26px 0">'+
       '<img src="'+document.querySelector('.logo img').src+'" style="width:72px;height:72px;border-radius:18px">'+
       '<h3 style="margin-top:16px">忆链 MemChain</h3>'+
-      '<p class="desc">换模型，不换记忆<br>基于 DeepSeek Harness 底座 · TAG+RAG+SLC 分层记忆<br>版本 <span id=\"appVer\">0.3.4</span></p></div>'+
+      '<p class="desc">换模型，不换记忆<br>基于 DeepSeek Harness 底座 · TAG+RAG+SLC 分层记忆<br>版本 <span id=\"appVer\">0.3.8</span></p></div>'+
       row('检查更新','发现新版自动下载更新，数据保留', '<button class="chip-btn" id="checkUpdate">检查</button>')+
       row('更新通道','调试：10 秒轮询实时更新；正式：30 分钟轮询',
         '<select id="updateChannel" class="model-sel"><option value="stable">正式通道</option><option value="debug">调试通道</option></select>')+
@@ -3364,6 +3378,7 @@ main{grid-template-columns:var(--lw,292px) 1fr var(--rw,330px)}
   const bar=document.querySelector('.userbar');if(!bar)return;
   bar.title='账号';
   bar.onclick=e=>{
+    if(e.target.closest('button'))return; // 设置/登录按钮不冒泡开头像菜单
     document.querySelectorAll('.ava-menu').forEach(x=>x.remove());
     const menu=document.createElement('div');menu.className='ava-menu';
     const r=bar.getBoundingClientRect();
@@ -3392,7 +3407,7 @@ main{grid-template-columns:var(--lw,292px) 1fr var(--rw,330px)}
     menu.querySelector('#amFeedback').onclick=async()=>{close();
       const fb=await mcPrompt('意见反馈：','');
       if(fb&&fb.trim()){DB.feedback=DB.feedback||[];DB.feedback.push({t:Date.now(),text:fb.trim()});
-        save();toast('反馈已记录，谢谢雪梨')}};
+        save();toast('反馈已记录，谢谢你的反馈')}};
     setTimeout(()=>document.addEventListener('pointerdown',function h(ev){
       if(!menu.contains(ev.target)){close();document.removeEventListener('pointerdown',h)}}),0);
   };
@@ -3521,7 +3536,7 @@ main{grid-template-columns:var(--lw,292px) 1fr var(--rw,330px)}
       '<div class="empty" style="margin-top:14px">图片、文本、HTML、PDF 选完直接预览<br>网页输入网址打开</div>';
     pp.querySelector('#pvGo').onclick=()=>{
       let u=pp.querySelector('#pvUrl').value.trim();if(!u)return;
-      if(!/^https?:\/\//.test(u))u='https://'+u;
+      if(!/^[a-z][a-z0-9+.-]*:/i.test(u))u='https://'+u;
       show(u,'<iframe src="'+u+'" style="width:100%;height:56vh;border:1px solid var(--line);border-radius:14px;background:#fff"></iframe>');
     };
     pp.querySelector('#pvPick').onclick=()=>pp.querySelector('#pvFile').click();

@@ -5,11 +5,11 @@ rmSync(dir,{recursive:true,force:true}); rmSync('/tmp/mc-colors-profile',{recurs
 const srv=spawn('node',['sidecar/server.mjs'],{cwd:process.env.HOME+'/workspace/agent-memory-app/memchain',
   env:{...process.env,MEMCHAIN_PORT:'17898',MEMCHAIN_DATA_DIR:dir},stdio:'ignore'});
 const api=async(p,o)=>{const r=await fetch(BASE+p,o);return r.json()};
-const post=(p,d)=>api(p,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(d)});
+const post=(p,d)=>api(p,{method:'POST',headers:{'content-type':'application/json','x-memchain-client':'1'},body:JSON.stringify(d)});
 for(let i=0;i<60;i++){try{const h=await api('/api/health');if(h.ok)break}catch{}await new Promise(r=>setTimeout(r,100))}
 await post('/api/sessions',{id:'c1',title:'分色控制台'});
 const msgs=[{role:'user',text:'决定青岚计划的预算是3500元，目标是下周完成联调。'}];
-await api('/api/state',{method:'PUT',headers:{'content-type':'application/json'},
+await api('/api/state',{method:'PUT',headers:{'content-type':'application/json','x-memchain-client':'1'},
   body:JSON.stringify({state:{sessions:[{id:'c1',title:'分色控制台',parent:null,created:Date.now(),
     updated:Date.now(),messages:msgs,nodes:[]}],active:'c1',shareGroups:[],providers:{},model:''}})});
 for(const m of msgs)await post('/api/sessions/c1/messages',m);

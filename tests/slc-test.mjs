@@ -37,7 +37,7 @@ async function start(dataDir) {
 }
 async function stop() { if (srv) { srv.kill(); await new Promise(r => setTimeout(r, 300)); srv = null; } }
 const api = async (p, o) => (await fetch(BASE + p, o)).json();
-const post = (p, d) => api(p, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(d) });
+const post = (p, d) => api(p, { method: 'POST', headers: { 'content-type': 'application/json', 'x-memchain-client': '1' }, body: JSON.stringify(d) });
 const cnt = a => a.reduce((m, n) => (m[n.layer] = (m[n.layer] || 0) + 1, m), {});
 
 // ---------- 主实例：1) 分层 2) 预取 4) 注入 5) 延迟 6) 重建 ----------
@@ -47,7 +47,7 @@ const stateSessions = [];
 async function putState(sess) {
   const i = stateSessions.findIndex(s => s.id === sess.id);
   if (i >= 0) stateSessions[i] = sess; else stateSessions.push(sess);
-  return api('/api/state', { method: 'PUT', headers: { 'content-type': 'application/json' },
+  return api('/api/state', { method: 'PUT', headers: { 'content-type': 'application/json', 'x-memchain-client': '1' },
     body: JSON.stringify({ state: { sessions: stateSessions, shareGroups: [] } }) });
 }
 
@@ -104,7 +104,7 @@ await post('/api/providers', { id: 'mock', baseUrl: 'http://127.0.0.1:17894/v1',
 async function injectedChars(sessionId, q) {
   mockPayloads = [];
   const cr = await fetch(BASE + '/api/chat', { method: 'POST',
-    headers: { 'content-type': 'application/json' },
+    headers: { 'content-type': 'application/json', 'x-memchain-client': '1' },
     body: JSON.stringify({ providerId: 'mock', model: 'm', sessionId,
       messages: [{ role: 'user', content: q }] }) });
   await cr.text();
@@ -165,7 +165,7 @@ for (let i = 0; i < 10; i++) rebNodes.push({ id: 'tagl1-' + i, title: 'u' + i, b
 for (let i = 0; i < 10; i++) rebNodes.push({ id: 'tagl2-' + i, title: 't' + i, body: '关键摘要'.repeat(25), kind: 'TAG 关键点', tags: [], keys: [], score: 90, layer: 'L2', parent: null, created: 6000 + i });
 for (let i = 0; i < 5; i++) rebNodes.push({ id: 'tagl3-' + i, title: 'v' + i, body: '关键索引'.repeat(25), kind: 'TAG 关键点', tags: [], keys: [], score: 90, layer: 'L3', parent: null, created: 3000 + i });
 const rebState = { id: 's-reb', title: 'reb', messages: [], nodes: rebNodes };
-await api('/api/state', { method: 'PUT', headers: { 'content-type': 'application/json' },
+await api('/api/state', { method: 'PUT', headers: { 'content-type': 'application/json', 'x-memchain-client': '1' },
   body: JSON.stringify({ state: { sessions: [rebState], shareGroups: [] } }) });
 const phases = reb => reb.actions.map(a => a.phase).join(',');
 let reb = await post('/api/memory/slc/rebalance', { budgetTokens: 1400 });
@@ -190,7 +190,7 @@ check('3d →10 三相位耗尽如实satisfied=false，节点不删（35个全�
   reb.satisfied === false && rn.length === 35 && rn.every(n => n.layer === 'L3'),
   `after=${reb.tokensAfter} satisfied=${reb.satisfied} nodes=${rn.length} layers=${JSON.stringify(cnt(rn))}`);
 // 状态同步恢复层级后单次大收紧：相位单调
-await api('/api/state', { method: 'PUT', headers: { 'content-type': 'application/json' },
+await api('/api/state', { method: 'PUT', headers: { 'content-type': 'application/json', 'x-memchain-client': '1' },
   body: JSON.stringify({ state: { sessions: [rebState], shareGroups: [] } }) });
 reb = await post('/api/memory/slc/rebalance', { budgetTokens: 500 });
 const ph = reb.actions.map(a => a.phase);

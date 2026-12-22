@@ -11,7 +11,7 @@ const srv = spawn('node', [join(here, '../sidecar/server.mjs')],
   { env: { ...process.env, MEMCHAIN_PORT: port, MEMCHAIN_DATA_DIR: dataDir }, stdio: 'ignore' });
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 async function api(p, opt) { const r = await fetch(base + p, opt); return r.json(); }
-const post = (p, d) => api(p, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(d) });
+const post = (p, d) => api(p, { method: 'POST', headers: { 'content-type': 'application/json', 'x-memchain-client': '1' }, body: JSON.stringify(d) });
 for (let i = 0; i < 50; i++) { try { if ((await api('/api/health')).ok) break; } catch {} await sleep(100); }
 
 const TOPICS = [
@@ -46,7 +46,7 @@ const sessions = [
 ];
 for (const s of sessions) await post('/api/sessions', s);
 // 前端状态镜像（父子关系+共享组供 memoryScopeOf 使用）
-await api('/api/state', { method: 'PUT', headers: { 'content-type': 'application/json' },
+await api('/api/state', { method: 'PUT', headers: { 'content-type': 'application/json', 'x-memchain-client': '1' },
   body: JSON.stringify({ state: { sessions, shareGroups: [{ id: 'g1', members: ['s-share1', 's-share2'] }] } }) });
 let msgCount = 0;
 for (let ti = 0; ti < TOPICS.length; ti++) {

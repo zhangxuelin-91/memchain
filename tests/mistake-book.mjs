@@ -6,8 +6,8 @@ rmSync(dir,{recursive:true,force:true});
 const srv=spawn('node',['sidecar/server.mjs'],{cwd:process.env.HOME+'/workspace/agent-memory-app/memchain',
   env:{...process.env,MEMCHAIN_PORT:'17897',MEMCHAIN_DATA_DIR:dir},stdio:'ignore'});
 const api=async(p,o)=>{const r=await fetch(BASE+p,o);let j;try{j=await r.json()}catch{j={}}return{status:r.status,...j}};
-const post=(p,d)=>api(p,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(d)});
-const patch=(p,d)=>api(p,{method:'PATCH',headers:{'content-type':'application/json'},body:JSON.stringify(d)});
+const post=(p,d)=>api(p,{method:'POST',headers:{'content-type':'application/json','x-memchain-client':'1'},body:JSON.stringify(d)});
+const patch=(p,d)=>api(p,{method:'PATCH',headers:{'content-type':'application/json','x-memchain-client':'1'},body:JSON.stringify(d)});
 for(let i=0;i<60;i++){try{const h=await api('/api/health');if(h.ok)break}catch{}await new Promise(r=>setTimeout(r,100))}
 let pass=0,fail=0;const check=(n,ok,d='')=>{console.log(`${ok?'PASS':'FAIL'}  ${n}${d?'  :: '+d:''}`);ok?pass++:fail++};
 
@@ -85,7 +85,7 @@ check('搜索记错本查到错误与纠正',found.total>=1&&
   found.mistakes[0].wrong.includes(String(facts[7].wrong))&&
   found.mistakes[0].correct.includes(String(facts[7].right)),`total=${found.total}`);
 const delId=found.mistakes[0].id;
-const del=await api('/api/memory/mistakes/'+delId,{method:'DELETE'});
+const del=await api('/api/memory/mistakes/'+delId,{method:'DELETE',headers:{'x-memchain-client':'1'}});
 const afterDel=await api('/api/memory/mistakes');
 check('删除记错条目',del.deleted===1&&afterDel.total===19,`total=${afterDel.total}`);
 

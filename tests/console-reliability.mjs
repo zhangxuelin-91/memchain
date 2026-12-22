@@ -13,7 +13,7 @@ const mock=createServer((req,res)=>{
     if(rep)out=body.split(rep[1].trim()).join(rep[2].trim());
     const add=ins.match(/(?:补充|加上)[:：]?\s*(.+)/);
     if(add)out=out.replace(/。?$/,'。')+add[1].trim()+'。';
-    res.writeHead(200,{'content-type':'application/json'});
+    res.writeHead(200,{'content-type':'application/json','x-memchain-client':'1'});
     res.end(JSON.stringify({choices:[{message:{content:JSON.stringify(
       {title:out.slice(0,24),body:out,tags:['语义修改'],breakthrough:/突破/.test(ins)})}}]}));
   });
@@ -22,7 +22,7 @@ await new Promise(r=>mock.listen(17901,r));
 const srv=spawn('node',['sidecar/server.mjs'],{cwd:process.env.HOME+'/workspace/agent-memory-app/memchain',
   env:{...process.env,MEMCHAIN_PORT:'17896',MEMCHAIN_DATA_DIR:dir},stdio:'ignore'});
 const api=async(p,o)=>{const r=await fetch(BASE+p,o);let j;try{j=await r.json()}catch{j={}}return{status:r.status,...j}};
-const post=(p,d)=>api(p,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(d)});
+const post=(p,d)=>api(p,{method:'POST',headers:{'content-type':'application/json','x-memchain-client':'1'},body:JSON.stringify(d)});
 for(let i=0;i<60;i++){try{const h=await api('/api/health');if(h.ok)break}catch{}await new Promise(r=>setTimeout(r,100))}
 let pass=0,fail=0;const check=(n,ok,d='')=>{console.log(`${ok?'PASS':'FAIL'}  ${n}${d?'  :: '+d:''}`);ok?pass++:fail++};
 

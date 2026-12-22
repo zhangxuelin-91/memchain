@@ -66,17 +66,8 @@
     } catch (e) { /* 下面轮询兜底 */ }
     pollHealth();
   });
-  // 兜底：服务起来了就自己跳过去（壳正常时由壳导航）
-  function pollHealth() {
-    var n = 0;
-    var t = setInterval(function () {
-      n++;
-      fetch('http://127.0.0.1:17890/api/health', { mode: 'no-cors', cache: 'no-store' })
-        .then(function () { clearInterval(t); location.href = 'http://127.0.0.1:17890/'; })
-        .catch(function () { if (n > 120) clearInterval(t); });
-    }, 500);
-  }
-  pollHealth();
+  // 只由壳在 health 带实例令牌确认后导航，避免旧残留进程占端口被误认
+  function pollHealth() {}
 </script>
 </body>
 </html>

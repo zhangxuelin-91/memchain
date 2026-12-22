@@ -5,11 +5,11 @@ import { spawn } from 'node:child_process';
 const BASE = 'http://127.0.0.1:17895';
 const label = process.argv[2] || 'run';
 async function api(p, opts) { const r = await fetch(BASE + p, opts); return r.json(); }
-const putState = sessions => api('/api/state', { method: 'PUT', headers: { 'content-type': 'application/json' },
+const putState = sessions => api('/api/state', { method: 'PUT', headers: { 'content-type': 'application/json', 'x-memchain-client': '1' },
   body: JSON.stringify({ state: { sessions, shareGroups: [] } }) });
 async function cleanup() {
   const s = await api('/api/sessions');
-  for (const x of s.sessions || []) await fetch(BASE + '/api/sessions/' + encodeURIComponent(x.id), { method: 'DELETE' });
+  for (const x of s.sessions || []) await fetch(BASE + '/api/sessions/' + encodeURIComponent(x.id), {method:'DELETE',headers:{'x-memchain-client':'1'}});
   await putState([]);
 }
 async function search(q, { sessionId, limit = 5 } = {}) {

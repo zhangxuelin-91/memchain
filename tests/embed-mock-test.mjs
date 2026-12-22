@@ -30,7 +30,7 @@ const mock = createServer((req, res) => {
       for (const ch of String(text)) v[ch.charCodeAt(0) % 32] += 1;
       return { index, embedding: v };
     });
-    res.writeHead(200, { 'content-type': 'application/json' });
+    res.writeHead(200, { 'content-type': 'application/json', 'x-memchain-client': '1' });
     res.end(JSON.stringify({ data }));
   });
 });
@@ -50,13 +50,13 @@ async function startSidecar(env) {
   return srv;
 }
 const api = async (p, opt) => (await fetch(base + p, opt)).json();
-const post = (p, d) => api(p, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(d) });
+const post = (p, d) => api(p, { method: 'POST', headers: { 'content-type': 'application/json', 'x-memchain-client': '1' }, body: JSON.stringify(d) });
 async function seed() {
   const nodes = [
     { id: 'n1', title: '青岚计划预算', body: '青岚计划的预算是三千五百元。团队确认后记录在案。', kind: 'TAG 关键点', tags: [], keys: [], layer: 'L1', parent: null, created: Date.now() },
     { id: 'n2', title: '雾桥项目负责人', body: '雾桥项目的负责人是陈晓峰。后续工作围绕负责人展开。', kind: 'RAG 语义点', tags: [], keys: [], layer: 'L1', parent: null, created: Date.now() },
   ];
-  await api('/api/state', { method: 'PUT', headers: { 'content-type': 'application/json' },
+  await api('/api/state', { method: 'PUT', headers: { 'content-type': 'application/json', 'x-memchain-client': '1' },
     body: JSON.stringify({ state: { sessions: [{ id: 's1', title: '测试', created: Date.now(), updated: Date.now(), messages: [], nodes }] } }) });
 }
 const search = async q => (await api(`/api/memory/search?q=${encodeURIComponent(q)}&limit=5`)).results || [];

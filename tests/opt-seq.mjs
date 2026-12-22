@@ -13,7 +13,7 @@ const VALS=['三千','四千','五千','六千','七千','八千','九千','一�
 const sessions=CHAINS.map((c,ci)=>({id:'seq-'+ci,title:c,parent:null,created:Date.now()-86400000,updated:Date.now(),messages:[],
  nodes:VALS.map((v,i)=>({id:`seq${ci}-${i}`,title:`${c}第${i}步`,body:`${c}第${i}步的预算是${v}元整，记录在案。`,
   kind:'TAG 关键点',tags:[],keys:[],score:70,layer:'L1',parent:i?`seq${ci}-${i-1}`:null,created:Date.now()-(10-i)*3600000}))}));
-await api('/api/state',{method:'PUT',headers:{'content-type':'application/json'},body:JSON.stringify({state:{sessions,shareGroups:[]}})});
+await api('/api/state',{method:'PUT',headers:{'content-type':'application/json','x-memchain-client':'1'},body:JSON.stringify({state:{sessions,shareGroups:[]}})});
 let explicitOk=0,followOk=0,n=0;const fails=[];
 for(let ci=0;ci<4;ci++)for(let i=0;i<9;i++){
   let r=await api(`/api/memory/search?q=${encodeURIComponent(CHAINS[ci]+'第'+i+'步的预算')}&limit=5`);

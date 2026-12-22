@@ -6,14 +6,14 @@ rmSync(dir,{recursive:true,force:true}); rmSync('/tmp/mc-cairn-profile',{recursi
 const srv=spawn('node',['sidecar/server.mjs'],{cwd:process.env.HOME+'/workspace/agent-memory-app/memchain',
   env:{...process.env,MEMCHAIN_PORT:'17897',MEMCHAIN_DATA_DIR:dir},stdio:'ignore'});
 const api=async(p,o)=>{const r=await fetch(BASE+p,o);return r.json()};
-const post=(p,d)=>api(p,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(d)});
+const post=(p,d)=>api(p,{method:'POST',headers:{'content-type':'application/json','x-memchain-client':'1'},body:JSON.stringify(d)});
 for(let i=0;i<60;i++){try{const h=await api('/api/health');if(h.ok)break}catch{}await new Promise(r=>setTimeout(r,100))}
 const msgs=[
  {role:'user',text:'决定青岚计划的预算是3500元，目标是下周完成联调，计划已经确认。'},
  {role:'assistant',text:'排查很久没有头绪。终于找到根因，瓶颈是缓存未失效，修复后验证通过。'},
  {role:'user',text:'另外负责人定为陈晓峰，会议地点在三号楼报告厅，记得同步全员。'}];
 await post('/api/sessions',{id:'c1',title:'石堆控制台'});
-await api('/api/state',{method:'PUT',headers:{'content-type':'application/json'},
+await api('/api/state',{method:'PUT',headers:{'content-type':'application/json','x-memchain-client':'1'},
   body:JSON.stringify({state:{sessions:[{id:'c1',title:'石堆控制台',parent:null,created:Date.now(),
     updated:Date.now(),messages:msgs,nodes:[]}],active:'c1',shareGroups:[],
     providers:{mock:{models:['mock-1']}},model:'mock / mock-1'}})});

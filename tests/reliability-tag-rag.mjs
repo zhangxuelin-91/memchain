@@ -17,9 +17,9 @@ async function api(path, opts) {
   let j; try { j = JSON.parse(t); } catch { j = { raw: t }; }
   return { status: r.status, ...j };
 }
-const post = (p, d) => api(p, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(d) });
+const post = (p, d) => api(p, { method: 'POST', headers: { 'content-type': 'application/json', 'x-memchain-client': '1' }, body: JSON.stringify(d) });
 const putState = (sessions, shareGroups = []) => api('/api/state', {
-  method: 'PUT', headers: { 'content-type': 'application/json' },
+  method: 'PUT', headers: { 'content-type': 'application/json', 'x-memchain-client': '1' },
   body: JSON.stringify({ state: { sessions, shareGroups } }) });
 async function search(q, { sessionId, limit = 8, mode } = {}) {
   const u = `/api/memory/search?q=${encodeURIComponent(q)}&limit=${limit}` +
@@ -29,9 +29,9 @@ async function search(q, { sessionId, limit = 8, mode } = {}) {
 }
 async function cleanup() {
   const s = await api('/api/sessions');
-  for (const x of s.sessions || []) await api('/api/sessions/' + encodeURIComponent(x.id), { method: 'DELETE' });
+  for (const x of s.sessions || []) await api('/api/sessions/' + encodeURIComponent(x.id), {method:'DELETE',headers:{'x-memchain-client':'1'}});
   const g = await api('/api/share/groups');
-  for (const x of g.groups || []) await api('/api/share/' + encodeURIComponent(x.id), { method: 'DELETE' });
+  for (const x of g.groups || []) await api('/api/share/' + encodeURIComponent(x.id), {method:'DELETE',headers:{'x-memchain-client':'1'}});
   await putState([], []);
 }
 const node = (id, body, extra = {}) => ({ id, title: body.slice(0, 24), body,
@@ -350,7 +350,7 @@ async function scope() {
   check('共享:组外不见组内', /组外专属/.test(bodies(r)) && !/共享甲专属/.test(bodies(r)) && !/共享乙专属/.test(bodies(r)), bodies(r));
   // 解散共享组后互不可见
   const groups = (await api('/api/share/groups')).groups || [];
-  for (const g of groups) await api('/api/share/' + encodeURIComponent(g.id), { method: 'DELETE' });
+  for (const g of groups) await api('/api/share/' + encodeURIComponent(g.id), {method:'DELETE',headers:{'x-memchain-client':'1'}});
   r = await search('梧桐联盟的地点', { sessionId: 'sh-1', limit: 8 });
   check('共享:解散后组内互不可见', !/共享乙专属/.test(bodies(r)), bodies(r));
   // 前端状态 shareGroups 路径（既有流程）仍应工作

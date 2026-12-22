@@ -21,6 +21,7 @@ const MAX_ATTEMPTS: u32 = 3;
 
 struct Sidecar(Mutex<Option<Child>>);
 static SUPERVISING: AtomicBool = AtomicBool::new(false);
+static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
 /// 本次壳实例令牌：health 必须回显它，防止把旧残留进程/别的服务误认成自己的 sidecar。
 fn instance_token() -> &'static str {
     static TOKEN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
@@ -304,6 +305,9 @@ fn supervise(app: tauri::AppHandle) {
             let mut fails = 0u32;
             loop {
                 std::thread::sleep(Duration::from_secs(3));
+                if SHUTTING_DOWN.load(Ordering::SeqCst) {
+                    break; // 关窗/退出后看门狗不再复活 sidecar
+                }
                 if health_ok() {
                     fails = 0;
                     continue;
@@ -404,6 +408,7 @@ fn main() {
                         }
                     }
                     "quit" => {
+                        SHUTTING_DOWN.store(true, Ordering::SeqCst);
                         kill_sidecar(app);
                         app.exit(0);
                     }
@@ -414,6 +419,7 @@ fn main() {
         })
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { .. } = event {
+                SHUTTING_DOWN.store(true, Ordering::SeqCst);
                 kill_sidecar(window.app_handle());
             }
         })

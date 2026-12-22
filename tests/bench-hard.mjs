@@ -46,13 +46,13 @@ for (let s = 0; s < 10; s++) {
 }
 async function call(path, opts) { const r = await fetch(BASE + path, opts); return r.json(); }
 const health = await call('/api/health');
-const put = await call('/api/state', {method: 'PUT', headers: {'content-type': 'application/json'},
+const put = await call('/api/state', {method: 'PUT', headers: {'content-type': 'application/json', 'x-memchain-client': '1'},
   body: JSON.stringify({state: {sessions}})});
 // 提炼功能单独验：新会话消息 -> extract
-await call('/api/state', {method: 'PUT', headers: {'content-type': 'application/json'},
+await call('/api/state', {method: 'PUT', headers: {'content-type': 'application/json', 'x-memchain-client': '1'},
   body: JSON.stringify({state: {sessions: [...sessions, {id: 'bench-extract', title: '提炼测试', created: Date.now(), updated: Date.now(),
     messages: [{role: 'user', text: '决定把发布日期定在下周三，目标是完成全部联调，计划已经确认'}, {role: 'assistant', text: '好的，已记录发布计划和联调目标，后续跟进'}], nodes: []}]}})});
-const extract = await call('/api/memory/extract', {method: 'POST', headers: {'content-type': 'application/json'},
+const extract = await call('/api/memory/extract', {method: 'POST', headers: {'content-type': 'application/json', 'x-memchain-client': '1'},
   body: JSON.stringify({sessionId: 'bench-extract'})});
 
 async function run(mode) {
@@ -75,7 +75,7 @@ const slcAfterHybrid = await call('/api/memory/slc');
 const bm25 = await run('bm25');
 const hybridRepeat = await run('hybrid'); // 第二遍看 SLC 预取命中
 const slcFinal = await call('/api/memory/slc');
-const rebalance = await call('/api/memory/slc/rebalance', {method: 'POST', headers: {'content-type': 'application/json'}, body: JSON.stringify({budgetNodes: 100})});
+const rebalance = await call('/api/memory/slc/rebalance', {method: 'POST', headers: {'content-type': 'application/json', 'x-memchain-client': '1'}, body: JSON.stringify({budgetNodes: 100})});
 const slcAfterRebalance = await call('/api/memory/slc');
 
 function agg(rows) {
