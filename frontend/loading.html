@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>忆链 MemChain</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { font-family: "Microsoft YaHei", "PingFang SC", system-ui, sans-serif; background: #fff; color: #111;
+         min-height: 100vh; display: flex; align-items: center; justify-content: center; }
+  .card { text-align: center; padding: 40px 32px; max-width: 560px; width: 92vw; }
+  .logo { width: 72px; height: 72px; margin: 0 auto 18px; border-radius: 16px; background: #111; color: #fff;
+          display: flex; align-items: center; justify-content: center; font-size: 38px; font-weight: 800; }
+  h1 { font-size: 26px; letter-spacing: 1px; }
+  .sub { color: #666; margin-top: 6px; font-size: 14px; }
+  .spin { width: 34px; height: 34px; margin: 28px auto 14px; border-radius: 50%;
+          border: 4px solid #e5e5e5; border-top-color: #111; animation: r 0.9s linear infinite; }
+  @keyframes r { to { transform: rotate(360deg); } }
+  #status { font-size: 15px; color: #333; min-height: 22px; }
+  #errbox { display: none; margin-top: 22px; text-align: left; background: #fdf2f2; border: 1px solid #f0c9c9;
+            border-radius: 12px; padding: 16px 18px; font-size: 14px; line-height: 1.7; color: #7a1f1f; }
+  #errbox .log { word-break: break-all; color: #555; font-size: 13px; margin-top: 8px; }
+  #retry { display: none; margin-top: 20px; background: #111; color: #fff; border: 0; border-radius: 10px;
+           padding: 12px 34px; font-size: 15px; cursor: pointer; }
+  #retry:hover { background: #333; }
+</style>
+</head>
+<body>
+  <div class="card">
+    <div class="logo">M</div>
+    <h1>忆链 MemChain</h1>
+    <div class="sub">换模型，不换记忆</div>
+    <div class="spin" id="spin"></div>
+    <div id="status">正在启动本地服务…</div>
+    <div id="errbox"><div id="errmsg"></div><div class="log" id="logpath"></div></div>
+    <button id="retry" type="button">重试启动</button>
+  </div>
+<script>
+  var statusEl = document.getElementById('status');
+  var errbox = document.getElementById('errbox');
+  var errmsg = document.getElementById('errmsg');
+  var logpath = document.getElementById('logpath');
+  var retry = document.getElementById('retry');
+  var spin = document.getElementById('spin');
+  // Rust 壳通过 eval 调用：__mcStatus(状态文字, 是否错误, 日志路径)
+  window.__mcStatus = function (msg, isError, log) {
+    statusEl.textContent = msg;
+    if (isError) {
+      spin.style.display = 'none';
+      errmsg.textContent = msg;
+      logpath.textContent = log ? ('启动日志：' + log + '（截图时把这个路径发给维护者）') : '';
+      errbox.style.display = 'block';
+      retry.style.display = 'inline-block';
+    } else {
+      spin.style.display = 'block';
+      errbox.style.display = 'none';
+      retry.style.display = 'none';
+    }
+  };
+  retry.addEventListener('click', function () {
+    window.__mcStatus('正在重新启动本地服务…', false, '');
+    try {
+      if (window.__TAURI_INTERNALS__ && window.__TAURI_INTERNALS__.invoke) {
+        window.__TAURI_INTERNALS__.invoke('retry_start');
+      }
+    } catch (e) { /* 下面轮询兜底 */ }
+    pollHealth();
+  });
+  // 兜底：服务起来了就自己跳过去（壳正常时由壳导航）
+  function pollHealth() {
+    var n = 0;
+    var t = setInterval(function () {
+      n++;
+      fetch('http://127.0.0.1:17890/api/health', { mode: 'no-cors', cache: 'no-store' })
+        .then(function () { clearInterval(t); location.href = 'http://127.0.0.1:17890/'; })
+        .catch(function () { if (n > 120) clearInterval(t); });
+    }, 500);
+  }
+  pollHealth();
+</script>
+</body>
+</html>

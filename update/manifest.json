@@ -1,6 +1,6 @@
 {
-  "version": "0.3.4",
-  "packageUrl": "package-0.3.4.json",
-  "sha256": "c53625a3015635d2ebbddb61beeb1452ded29cb1022a218697731e637c841bae",
-  "notes": "节点分颜色+图例+记错本检索拦截纠正优先"
+  "version": "0.3.5",
+  "packageUrl": "package-0.3.5.json",
+  "sha256": "65c514491e42d19a1c0d201791a4cd3b2799c7f7545662d74766bd5399592b23",
+  "notes": "修复软件白屏未响应：启动页先开+后台异步启动+失败报错重试"
 }

@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "忆链 MemChain",
-  "version": "0.3.0",
+  "version": "0.3.5",
   "identifier": "cn.memchain.app",
   "build": {
     "frontendDist": "../frontend"
@@ -15,7 +15,7 @@
         "height": 900,
         "minWidth": 960,
         "minHeight": 640,
-        "url": "http://127.0.0.1:17890/"
+        "url": "loading.html"
       }
     ],
     "security": {
@@ -38,7 +38,8 @@
       "../sidecar/server.mjs": "sidecar/server.mjs",
       "../sidecar/package.json": "sidecar/package.json",
       "node/node.exe": "node/node.exe",
-      "../memchain-core/target/release/memchain-core.exe": "core/memchain-core.exe"
+      "../memchain-core/target/release/memchain-core.exe": "core/memchain-core.exe",
+      "../frontend/loading.html": "frontend/loading.html"
     },
     "windows": {
       "webviewInstallMode": {
