@@ -1,6 +1,6 @@
 {
-  "version": "0.3.20",
-  "packageUrl": "package-0.3.20.json",
-  "sha256": "69acd8939cfb5002deaa0a06b18b683fc817eb4793d09ad1fdfe9352b061c8f8",
-  "notes": "圆点ACL远程源授权修复"
+  "version": "0.3.21",
+  "packageUrl": "package-0.3.21.json",
+  "sha256": "430080e748d585a78daddfdceb8858b96e74d53be529663fb03c5997aa9bba42",
+  "notes": "修复mime依赖版本构建失败"
 }
