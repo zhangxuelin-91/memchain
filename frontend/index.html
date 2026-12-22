@@ -2768,7 +2768,7 @@ main{grid-template-columns:var(--lw,292px) 1fr var(--rw,330px)}
   function syncGoal(){const sess=cur();
     if(sess&&sess.goal){goalText.textContent='目标：'+sess.goal;goalBar.classList.add('has-goal')}
     else goalBar.classList.remove('has-goal');}
-  setInterval(syncGoal,800);syncGoal();
+  setInterval(syncGoal,2500);syncGoal();
   const _send=sendReal;
   sendReal=function(){
     const v=$('#input').value.trim();
@@ -3270,7 +3270,7 @@ main{grid-template-columns:var(--lw,292px) 1fr var(--rw,330px)}
   row.innerHTML='<span class="ic">🤖</span>多智能体协同';
   pluginsRow.after(row);
   const sync=()=>{row.style.display=''};
-  sync();setInterval(sync,600);
+  sync();
   row.onclick=async ()=>{
     const mask=document.createElement('div');mask.className='mask show';mask.style.zIndex=90;
     const render=()=>{
@@ -5345,7 +5345,7 @@ body.mc-tauri header{padding-right:88px}
         else if(act==='max')await w.toggleMaximize();
         return;
       }
-      const inv=T&&T.core&&T.core.invoke;
+      const inv=(T&&T.core&&T.core.invoke)||(window.__TAURI_INTERNALS__&&window.__TAURI_INTERNALS__.invoke);
       if(inv)await inv('plugin:window|'+({close:'close',min:'minimize',max:'toggle_maximize'}[act]),{label:'main'});
     }catch(e){ if(window.toast)toast('窗口操作失败：'+e); }
   }
@@ -5547,10 +5547,10 @@ renderThread=function(){_renderThread();updateCtxBar()};
 let ctxSig='';
 setInterval(()=>{
   const sess=cur();
-  const sig=(DB.model||'')+'|'+(sess?sess.id+':'+sess.messages.length+':'+
-    sess.messages.reduce((a,m)=>a+(m.text||'').length,0):'');
+  const lm=sess&&sess.messages[sess.messages.length-1];
+  const sig=(DB.model||'')+'|'+(sess?sess.id+':'+sess.messages.length+':'+(lm?(lm.text||'').length:0):'');
   if(sig!==ctxSig){ctxSig=sig;updateCtxBar()}
-},700);
+},2000);
 updateCtxBar();
 
 /* ---------- 图例：9 类颜色横排进标题栏 ---------- */
@@ -5864,5 +5864,34 @@ if(send&&input&&!$q('#voiceBtn')){
 })();
 </script>
 <style>img{-webkit-user-drag:none;user-select:none}</style>
+
+<style>
+.mc-rsz{position:fixed;z-index:9999;display:none}
+body.mc-tauri .mc-rsz{display:block}
+.mc-rsz.n{top:0;left:8px;right:8px;height:6px;cursor:ns-resize}
+.mc-rsz.s{bottom:0;left:8px;right:8px;height:6px;cursor:ns-resize}
+.mc-rsz.w{left:0;top:8px;bottom:8px;width:6px;cursor:ew-resize}
+.mc-rsz.e{right:0;top:8px;bottom:8px;width:6px;cursor:ew-resize}
+.mc-rsz.nw{left:0;top:0;width:10px;height:10px;cursor:nwse-resize}
+.mc-rsz.ne{right:0;top:0;width:10px;height:10px;cursor:nesw-resize}
+.mc-rsz.sw{left:0;bottom:0;width:10px;height:10px;cursor:nesw-resize}
+.mc-rsz.se{right:0;bottom:0;width:10px;height:10px;cursor:nwse-resize}
+</style>
+<script>
+/* v50: 窗口边缘缩放 + 性能（去高频轮询） */
+(function(){
+  const inv=(window.__TAURI__&&window.__TAURI__.core&&window.__TAURI__.core.invoke)||
+    (window.__TAURI_INTERNALS__&&window.__TAURI_INTERNALS__.invoke);
+  if(!inv)return;
+  document.body.classList.add('mc-tauri');
+  const dirs={n:'North',s:'South',w:'West',e:'East',nw:'NorthWest',ne:'NorthEast',sw:'SouthWest',se:'SouthEast'};
+  for(const k in dirs){
+    const d=document.createElement('div');d.className='mc-rsz '+k;d.dataset.dir=dirs[k];
+    d.addEventListener('mousedown',e=>{e.preventDefault();
+      inv('plugin:window|start_resize_dragging',{label:'main',value:dirs[k]}).catch(()=>{})});
+    document.body.appendChild(d);
+  }
+})();
+</script>
 </body>
 </html>

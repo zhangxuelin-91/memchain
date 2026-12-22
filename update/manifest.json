@@ -1,6 +1,6 @@
 {
-  "version": "0.3.15",
-  "packageUrl": "package-0.3.15.json",
-  "sha256": "3d5c9602b0e73a70a2d5774f28c148a4d9da30722091584da9cea26be512fab4",
-  "notes": "优化开关/语音SVG图标/蓝色发送/回退一行排布"
+  "version": "0.3.16",
+  "packageUrl": "package-0.3.16.json",
+  "sha256": "93cad770fa7df5a56999684bbb2fa6e19d7a42e2fa03f37bf18083bf61d95bed",
+  "notes": "窗口圆点/边缘缩放修复与性能优化"
 }

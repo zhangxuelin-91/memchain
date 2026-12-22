@@ -10,3 +10,5 @@ src-tauri/node/node.exe
 *.log
 dist-starter/workspace/*
 !dist-starter/workspace/.gitkeep
+app/node_modules/
+frontend-dist/
