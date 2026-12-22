@@ -1,6 +1,6 @@
 {
-  "version": "0.3.10",
-  "packageUrl": "package-0.3.10.json",
-  "sha256": "bb4770f26435d191650b7cc10aee121627aa0b37f92b74b8cc14465ce35a5b74",
-  "notes": "气泡左右分色/SLC按模型窗口/选中收紧/图例标题栏横排/石堆树形布局"
+  "version": "0.3.11",
+  "packageUrl": "package-0.3.11.json",
+  "sha256": "f0a484bf23aa21780c4cd564eb627e320fca81c0acc896c9494dc9e49f6f91a1",
+  "notes": "语义框挪记忆页底部/语音输入/提示词优化"
 }

@@ -2502,7 +2502,7 @@ function setPageRender(){
       '<div style="text-align:center;padding:26px 0">'+
       '<img src="'+document.querySelector('.logo img').src+'" style="width:72px;height:72px;border-radius:18px">'+
       '<h3 style="margin-top:16px">忆链 MemChain</h3>'+
-      '<p class="desc">换模型，不换记忆<br>基于 DeepSeek Harness 底座 · TAG+RAG+SLC 分层记忆<br>版本 <span id=\"appVer\">0.3.10</span></p></div>'+
+      '<p class="desc">换模型，不换记忆<br>基于 DeepSeek Harness 底座 · TAG+RAG+SLC 分层记忆<br>版本 <span id=\"appVer\">0.3.11</span></p></div>'+
       row('检查更新','发现新版自动下载更新，数据保留', '<button class="chip-btn" id="checkUpdate">检查</button>')+
       row('更新通道','调试：10 秒轮询实时更新；正式：30 分钟轮询',
         '<select id="updateChannel" class="model-sel"><option value="stable">正式通道</option><option value="debug">调试通道</option></select>')+
@@ -5605,6 +5605,153 @@ if(fitBtn)fitBtn.addEventListener('click',()=>{
   const sess=cur();if(sess)sess.nodes.forEach(n=>n.pinnedPos=false);
   setTimeout(()=>{layoutGraph();fitGraphView();drawGraph()},0);
 },true);
+})();
+</script>
+<script>
+/* ===== v46：语义修改框挪入记忆页底部 + 语音输入 + 提示词优化 ===== */
+(function(){
+const $q=s=>document.querySelector(s);
+const css=document.createElement('style');
+css.textContent=`
+#graphBody{padding-bottom:0!important}
+#page-memory{padding-bottom:14px}
+#graphComposer{position:sticky!important;left:auto!important;right:auto!important;bottom:0!important;
+ margin-top:14px;flex-wrap:wrap;box-shadow:0 -6px 18px rgba(0,0,0,.06)}
+#graphComposer #gcLabel{width:100%;font-size:12px;font-weight:800;letter-spacing:1px;color:var(--muted)}
+#graphComposer select{flex:1 1 130px;max-width:none}
+#graphComposer input{flex:2 1 160px}
+#voiceBtn.rec{background:#c62f3b;color:#fff;border-color:#c62f3b;animation:mcPulse 1.2s infinite}
+@keyframes mcPulse{50%{opacity:.55}}
+#optNote{display:none;margin-top:8px;font-size:12px;color:var(--muted);align-items:center;gap:8px}
+#optNote.show{display:flex}
+#optNote button{font-size:12px;padding:4px 10px;border:1px solid var(--line);border-radius:999px;background:var(--panel);cursor:pointer}
+@media(max-width:720px){#optBtn .opt-t{display:none}}`;
+document.head.appendChild(css);
+
+/* 1. 语义修改框：控制台底部 → 右栏「记忆」页签底部 */
+const page=$q('#page-memory'),bar=$q('#graphComposer');
+if(page&&bar&&bar.parentElement!==page){
+  const label=document.createElement('div');label.id='gcLabel';
+  label.textContent='语义修改这条记忆（选模型或本地规则）';
+  bar.insertBefore(label,bar.firstChild);
+  page.appendChild(bar);
+}
+
+/* 2+3. 发送旁：优化 + 语音按钮 */
+const send=$q('#sendBtn'),input=$q('#input');
+if(send&&input&&!$q('#voiceBtn')){
+  const opt=document.createElement('button');
+  opt.className='chip-btn';opt.id='optBtn';opt.type='button';
+  opt.innerHTML='✨ <span class="opt-t">优化</span>';
+  opt.title='把简单一句话提炼成明确需求（目标/背景/约束/输出格式），可编辑后再发送';
+  const voice=document.createElement('button');
+  voice.className='chip-btn';voice.id='voiceBtn';voice.type='button';
+  voice.textContent='🎤 语音';
+  voice.title='语音输入：点击开始说话，再点停止，识别文字填入输入框';
+  send.parentElement.insertBefore(opt,send);
+  send.parentElement.insertBefore(voice,send);
+  const note=document.createElement('div');note.id='optNote';
+  note.innerHTML='<span id="optNoteText"></span><button type="button" id="optUndo">还原原文</button>';
+  const box=input.closest('.box')||input.parentElement;
+  box.appendChild(note);
+
+  /* 语音输入：Web Speech API 中文识别 */
+  const SR=window.SpeechRecognition||window.webkitSpeechRecognition;
+  let rec=null,recOn=false,baseText='';
+  voice.onclick=()=>{
+    if(!SR){
+      toast('当前环境不支持语音识别。软件版 WebView2 的语音识别依赖系统组件、可能不可用，可先用输入法自带语音输入');
+      return;
+    }
+    if(recOn){try{rec.stop()}catch(e){}return}
+    rec=new SR();
+    rec.lang='zh-CN';rec.interimResults=true;rec.continuous=true;
+    baseText=input.value?input.value.replace(/\s+$/,'')+' ':'';
+    rec.onstart=()=>{recOn=true;voice.classList.add('rec');voice.textContent='● 识别中…点停';
+      toast('正在听，说完点「识别中」停止')};
+    rec.onresult=e=>{
+      let fin='',mid='';
+      for(let i=0;i<e.results.length;i++){
+        if(e.results[i].isFinal)fin+=e.results[i][0].transcript;
+        else mid+=e.results[i][0].transcript;
+      }
+      input.value=baseText+fin+mid;
+      input.dispatchEvent(new Event('input',{bubbles:true}));
+    };
+    rec.onerror=e=>{
+      const msg={ 'not-allowed':'麦克风没授权，在系统设置里允许忆链使用麦克风',
+        'no-speech':'没听到声音，靠近麦克风再试一次',
+        'audio-capture':'没找到麦克风设备',
+        'network':'语音识别服务连不上（识别需要联网），检查网络或改打字',
+        'service-not-allowed':'当前环境不允许语音识别服务，可用输入法自带语音输入'}[e.error]
+        ||('语音识别失败：'+e.error);
+      toast(msg);
+    };
+    rec.onend=()=>{recOn=false;voice.classList.remove('rec');voice.textContent='🎤 语音';input.focus()};
+    try{rec.start()}catch(e){toast('语音识别启动失败，再点一次试试')}
+  };
+
+  /* 提示词优化：有模型走 sidecar 大模型，无模型本地规则结构化并标注 */
+  function localOptimize(t){
+    const intents=[
+      [/报错|bug|修复|调试|崩溃/i,'先定位根因，再给可直接替换的修改，并说明验证方法'],
+      [/写.*(代码|函数|脚本|程序|页面|接口)|实现|开发/i,'给出完整可运行代码，并说明用法与关键逻辑'],
+      [/翻译|译成/,'只输出译文，术语准确'],
+      [/总结|概括|提炼|摘要|归纳/,'先一句话结论，再分条列要点，不加原文没有的信息'],
+      [/计划|安排|规划|步骤|怎么做|方案/,'按步骤列出，每步写清做什么、产出什么'],
+      [/为什么|是什么|解释|区别|原理/,'先给结论，再用例子解释'],
+    ];
+    let out='直接给出结果，条理分明；不确定的地方明确标注';
+    for(const[re,o]of intents)if(re.test(t)){out=o;break}
+    const cons=[];
+    for(const m of t.matchAll(/(?:不要|别|不能|禁止|避免)([^，。；;]{1,30})/g))cons.push('不要'+m[1].trim());
+    for(const m of t.matchAll(/(?:必须|一定要|务必|只能)([^，。；;]{1,30})/g))cons.push('必须'+m[1].trim());
+    const nums=[...t.matchAll(/\d+(?:\.\d+)?\s*(?:字|条|个|页|分钟|小时|秒|天|%|元|行|段)/g)]
+      .map(m=>m[0].replace(/\s+/g,''));
+    if(nums.length)cons.push('数量/规格：'+[...new Set(nums)].join('、'));
+    let fmt='';
+    if(/表格/.test(t))fmt='用表格呈现；';else if(/列表|分条/.test(t))fmt='分条列出；';
+    else if(/json/i.test(t))fmt='输出 JSON；';
+    const goal=t.replace(/^(帮我|麻烦|请你?|能不能|可以帮我|我想|我要|给我)\s*/,'')
+      .replace(/[。！!？?~～]+$/,'').trim()||t;
+    return ['【目标】'+goal,
+      '【背景】（原始需求：'+t+'）如与本对话上下文有关，请结合上文；没有的信息不要编造。',
+      '【约束】'+(cons.length?[...new Set(cons)].join('；'):'无额外约束；如有未说明的取舍，先给推荐方案并说明理由'),
+      '【输出格式】'+fmt+out].join('\n');
+  }
+  let undoText=null;
+  $q('#optUndo').onclick=()=>{
+    if(undoText!=null){input.value=undoText;undoText=null;
+      note.classList.remove('show');input.focus();toast('已还原原文')}
+  };
+  opt.onclick=async()=>{
+    const text=input.value.trim();
+    if(!text){toast('先写一句需求，再点优化，如「帮我写个请假条」');input.focus();return}
+    opt.disabled=true;const old=opt.innerHTML;opt.textContent='优化中…';
+    try{
+      let optimized,noteText;
+      if(window.__mcSidecar){
+        const r=await fetch('/api/prompt/optimize',{method:'POST',
+          headers:{'content-type':'application/json'},
+          body:JSON.stringify({text,slot:(typeof DB!=='undefined'&&DB.model)||undefined})});
+        const d=await r.json();
+        if(!d.ok){toast(d.hint||'优化失败');return}
+        optimized=d.optimized;noteText=d.note;
+      }else{
+        optimized=localOptimize(text);
+        noteText='本地规则结构化（预览版无本地服务，不是大模型优化的），可编辑后再发送';
+      }
+      undoText=input.value;
+      input.value=optimized;
+      input.dispatchEvent(new Event('input',{bubbles:true}));
+      $q('#optNoteText').textContent=noteText;
+      note.classList.add('show');
+      input.focus();
+      toast('已优化，检查修改后再点发送');
+    }catch(e){toast('优化失败：本地服务没响应，确认软件已启动')}
+    finally{opt.disabled=false;opt.innerHTML=old}
+  };
+}
 })();
 </script>
 </body>

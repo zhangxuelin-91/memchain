@@ -25,7 +25,7 @@ const here = dunce(dirname(fileURLToPath(import.meta.url)));
 const root = join(here, '..', 'frontend');
 const dataDir = dunce(process.env.MEMCHAIN_DATA_DIR) || join(here, '..', 'data');
 const port = +(process.env.MEMCHAIN_PORT || 17890);
-const VERSION = '0.3.10';
+const VERSION = '0.3.11';
 const workspaceRoot = resolve(dunce(process.env.MEMCHAIN_WORKSPACE) || join(here, '..', 'workspace'));
 const DEFAULT_GITHUB_REPO = 'zhangxuelin-91/memchain';
 const updateUrlEnv = process.env.MEMCHAIN_UPDATE_URL || '';
@@ -1063,6 +1063,54 @@ const i = String(s || '').indexOf(' / ');
 return i < 0? null: { providerId: s.slice(0, i), model: s.slice(i + 3)};
 }
 
+// ---------- 提示词优化：意图识别 + 槽位填充 + 结构化模板 ----------
+// 依据：任务型对话的意图/槽位框架（intent & slot filling）先把一句话拆成
+// 目标/背景/约束/输出四槽；结构化提示模板让模型少猜；有模型时再走一轮
+// Self-Refine（Madaan et al., NeurIPS 2023）：生成草稿→按清单自检→修订，
+// 只修一轮控成本。无模型时本地规则填槽，如实标注，不编造用户没说的信息。
+const PROMPT_INTENTS = [
+  ['改代码修错', /报错|bug|修复|改一下.*代码|调试|不运行|崩溃|异常/i, '先定位根因，再给可直接替换的修改，并说明验证方法'],
+  ['写代码', /写.*(代码|函数|脚本|程序|页面|接口)|实现|开发/i, '给出完整可运行代码，并说明用法与关键逻辑'],
+  ['翻译', /翻译|译成|translate/i, '只输出译文，术语准确，语气与原文一致'],
+  ['总结提炼', /总结|概括|提炼|摘要|归纳/, '先一句话结论，再分条列要点，不加原文没有的信息'],
+  ['写文档文案', /写.*(文章|文案|报告|方案|总结|通知|邮件|PPT|ppt|文档|简历)/, '结构完整、条理分明，可直接使用'],
+  ['做计划', /计划|安排|规划|步骤|怎么做|方案/, '按步骤列出，每步写清做什么、产出什么'],
+  ['解释答疑', /为什么|是什么|怎么理解|解释|区别|原理/, '先给结论，再用例子解释，避免空话'],
+  ['创作', /故事|诗|歌词|小说|创意|起名|名字/, '给出成品，并附一句创作思路'],
+];
+function analyzePrompt(text) {
+  const t = String(text || '').trim();
+  let intent = '完成任务', defaultOut = '直接给出结果，条理分明；不确定的地方明确标注';
+  for (const [name, re, out] of PROMPT_INTENTS) if (re.test(t)) { intent = name; defaultOut = out; break; }
+  const constraints = [];
+  for (const m of t.matchAll(/(?:不要|别|不能|禁止|避免)([^，。；;]{1,30})/g)) constraints.push('不要' + m[1].trim());
+  for (const m of t.matchAll(/(?:必须|一定要|务必|只能)([^，。；;]{1,30})/g)) constraints.push('必须' + m[1].trim());
+  const nums = [...t.matchAll(/\d+(?:\.\d+)?\s*(?:字|条|个|页|分钟|小时|秒|天|%|元|M|K|行|段|点)/g)].map(m => m[0].replace(/\s+/g, ''));
+  if (nums.length) constraints.push('数量/规格：' + [...new Set(nums)].join('、'));
+  if (/中文|汉语/.test(t)) constraints.push('用中文回答');
+  if (/英文|英语/.test(t) && intent !== '翻译') constraints.push('用英文回答');
+  let format = '';
+  if (/表格/.test(t)) format = '用表格呈现';
+  else if (/列表|分条|条目/.test(t)) format = '分条列出';
+  else if (/代码/.test(t) && intent.includes('代码')) format = '代码块给出完整代码';
+  else if (/json/i.test(t)) format = '输出 JSON';
+  else if (/markdown|md格式/i.test(t)) format = '用 Markdown 排版';
+  // 目标槽：去掉口语填充词，保留原意
+  const goal = t.replace(/^(帮我|麻烦|请你?|能不能|可以帮我|我想|我要|给我)\s*/, '')
+    .replace(/[。！!？?~～]+$/, '').trim() || t;
+  return { intent, goal, constraints: [...new Set(constraints)], format, defaultOut };
+}
+function localOptimizePrompt(text) {
+  const a = analyzePrompt(text);
+  const lines = [
+    `【目标】${a.goal}`,
+    `【背景】（原始需求：${String(text).trim()}）如与本对话上下文有关，请结合上文；没有的信息不要编造。`,
+    `【约束】${a.constraints.length ? a.constraints.join('；') : '无额外约束；如有未说明的取舍，先给推荐方案并说明理由'}`,
+    `【输出格式】${a.format ? a.format + '；' : ''}${a.defaultOut}`,
+  ];
+  return { optimized: lines.join('\n'), ...a };
+}
+
 
 // ---------- 记忆协同：父子孙 + 多对话共享组 ----------
 function frontendState() { try { return JSON.parse(kvGet('frontend-state') || 'null');} catch { return null;} }
@@ -1515,6 +1563,48 @@ const made = extractNodes(sessionId);
 return json(res, 200, { ok: true, created: made.length, nodes: made});
 }
 // 语义修改记忆：有模型走大模型按指令改写；无模型本地规则降级并如实标注 engine
+
+if (path === '/api/prompt/optimize' && req.method === 'POST') {
+const b = await bodyJson(req);
+const text = String(b.text || '').trim();
+if (!text) return json(res, 400, { ok: false, hint: '先在输入框写一句需求，再点优化' });
+if (text.length > 4000) return json(res, 400, { ok: false, hint: '内容太长，先缩短到 4000 字以内再优化' });
+const local = localOptimizePrompt(text);
+let engine = 'local-rules', note = '本地规则结构化（无模型），优化结果可编辑后再发送';
+let optimized = local.optimized;
+const slot = b.providerId && b.model ? { providerId: b.providerId, model: b.model } : parseSlot(b.slot);
+if (slot?.providerId && slot?.model) {
+  try {
+    const sys = '你是提示词优化器。把用户一句简单需求提炼成明确可执行的需求，只输出优化后的提示词本身，不要解释。' +
+      '固定结构：【目标】一句话说清要什么；【背景】已知信息与上下文，没有就写结合对话上下文、不要编造；' +
+      '【约束】用户提到的限制、数量、语言、禁止项，没提到的不要编造，可写无额外约束；' +
+      '【输出格式】期望的呈现方式。保留用户原意和所有数字/名称，不添加用户没说的事实。';
+    const draft = await chatComplete(slot.providerId, slot.model, [
+      { role: 'system', content: sys },
+      { role: 'user', content: `意图初判：${local.intent}\n已抽取约束：${local.constraints.join('；') || '无'}\n用户原话：${text}` },
+    ], { temperature: 0.3 });
+    let out = String(draft.text || '').trim();
+    if (!out) throw new Error('模型返回为空');
+    // Self-Refine 一轮：按清单自检修订（目标明确/约束不丢/不编造/格式齐全）
+    try {
+      const refined = await chatComplete(slot.providerId, slot.model, [
+        { role: 'system', content: sys + ' 现在按清单自检并修订下面这版：目标是否一句话明确、用户约束和数字是否全保留、是否编造了用户没说的信息、输出格式是否写清。只输出修订后的提示词。' },
+        { role: 'user', content: `用户原话：${text}\n待修订版：\n${out}` },
+      ], { temperature: 0.2 });
+      const r2 = String(refined.text || '').trim();
+      if (r2) out = r2;
+    } catch { /* 自检失败保留草稿 */ }
+    optimized = out;
+    engine = 'model';
+    note = `大模型 ${slot.model} 优化（意图识别+槽位填充+Self-Refine 自检一轮），可编辑后再发送`;
+  } catch (e) {
+    note = `模型优化失败（${e.message}），已降级本地规则结构化（不是大模型优化的）`;
+  }
+}
+return json(res, 200, { ok: true, engine, note, intent: local.intent,
+  slots: { goal: local.goal, constraints: local.constraints, format: local.format }, optimized });
+}
+
 if (path === '/api/memory/semantic-edit' && req.method === 'POST') {
 const b = await bodyJson(req);
 const instruction = String(b.instruction || '').trim();
