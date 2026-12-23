@@ -30,6 +30,8 @@ use crate::{CodeRng, MAX_EVENTS};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TeamEvent {
     pub seq: u64,
+    /// 幂等去重键（push 时由调用方给；join 事件为 None）。
+    pub dedup_key: Option<String>,
     pub kind_json: String,
     pub member_id_json: Option<String>,
     pub payload_json: Option<String>,
@@ -52,6 +54,8 @@ pub struct TeamRoom {
 pub struct TeamJoinOutcome {
     pub members: Vec<String>,
     pub seq: u64,
+    /// 已在房内重复 join（不重复入表、不再记 join 事件）。
+    pub reconnected: bool,
 }
 
 /// pull 结果（sidecar `{seq,members,events}`；state 镜像归调用方）。
@@ -60,6 +64,10 @@ pub struct TeamPullOutcome {
     pub seq: u64,
     pub members: Vec<String>,
     pub events: Vec<TeamEvent>,
+    /// since 早于保留窗口（事件已被裁剪补不全）或 since 超过
+    /// 房间 seq（队长重启/房间重建，序号已重置）：客户端须
+    /// 以 since=0 全量重同步，不能把空增量当已最新。
+    pub truncated: bool,
 }
 
 /// 房间注册表：邀请码 → 房间，进程内状态（core 重启即清，
@@ -111,13 +119,22 @@ impl TeamRooms {
     /// join 事件照记且不裁剪事件流（sidecar 口径）。
     pub fn join(&mut self, code: &str, member_id: &str, now: i64) -> Option<TeamJoinOutcome> {
         let room = self.rooms.get_mut(code)?;
-        if !room.members.iter().any(|m| m == member_id) {
-            room.members.push(member_id.to_string());
+        // 重复 join（mirror 每次同步都会先 join）幂等：不重复
+        // 入表、不再刷 join 事件、不抬 seq——否则事件流被 join
+        // 灌满、真快照被裁剪掉，成员永远拉不到镜像。
+        if room.members.iter().any(|m| m == member_id) {
+            return Some(TeamJoinOutcome {
+                members: room.members.clone(),
+                seq: room.seq,
+                reconnected: true,
+            });
         }
+        room.members.push(member_id.to_string());
         room.seq += 1;
         let seq = room.seq;
         room.events.push(TeamEvent {
             seq,
+            dedup_key: None,
             kind_json: "\"join\"".to_string(),
             member_id_json: Some(json_string(member_id)),
             payload_json: None,
@@ -126,6 +143,7 @@ impl TeamRooms {
         Some(TeamJoinOutcome {
             members: room.members.clone(),
             seq,
+            reconnected: false,
         })
     }
 
@@ -140,11 +158,46 @@ impl TeamRooms {
         payload_json: Option<String>,
         now: i64,
     ) -> Option<u64> {
+        self.push_dedup(
+            code,
+            kind_json,
+            member_id_json,
+            payload_json,
+            now,
+            None,
+            None,
+        )
+        .map(|(seq, _)| seq)
+    }
+
+    /// 带幂等键的 push：同键事件已在保留窗口内时直接回原 seq
+    /// （deduped=true），不重复记事件。`window_ms` 给定时只在
+    /// 窗口内去重（任务双击防重、过后同名任务可再发）；None
+    /// 为窗口内永久去重（显式幂等键/相同快照重发）。
+    pub fn push_dedup(
+        &mut self,
+        code: &str,
+        kind_json: String,
+        member_id_json: Option<String>,
+        payload_json: Option<String>,
+        now: i64,
+        dedup_key: Option<String>,
+        window_ms: Option<i64>,
+    ) -> Option<(u64, bool)> {
         let room = self.rooms.get_mut(code)?;
+        if let Some(key) = &dedup_key {
+            if let Some(ev) = room.events.iter().rev().find(|e| {
+                e.dedup_key.as_deref() == Some(key.as_str())
+                    && window_ms.map_or(true, |w| now - e.at <= w)
+            }) {
+                return Some((ev.seq, true));
+            }
+        }
         room.seq += 1;
         let seq = room.seq;
         room.events.push(TeamEvent {
             seq,
+            dedup_key,
             kind_json,
             member_id_json,
             payload_json,
@@ -154,7 +207,7 @@ impl TeamRooms {
             let drop = room.events.len() - MAX_EVENTS;
             room.events.drain(..drop);
         }
-        Some(seq)
+        Some((seq, false))
     }
 
     /// 拉取增量：房不存在返回 None（sidecar 404「房间不存在」）。
@@ -162,6 +215,12 @@ impl TeamRooms {
     /// 负数/小数原样生效。
     pub fn pull(&self, code: &str, since: f64) -> Option<TeamPullOutcome> {
         let room = self.rooms.get(code)?;
+        let earliest = room.events.first().map(|e| e.seq);
+        let truncated = since.is_finite()
+            && (since > room.seq as f64
+                || earliest.map_or(room.seq > 0 && since < room.seq as f64, |first| {
+                    since + 1.0 < first as f64
+                }));
         Some(TeamPullOutcome {
             seq: room.seq,
             members: room.members.clone(),
@@ -171,6 +230,7 @@ impl TeamRooms {
                 .filter(|e| (e.seq as f64) > since)
                 .cloned()
                 .collect(),
+            truncated,
         })
     }
 }
@@ -226,12 +286,13 @@ mod tests {
         assert_eq!(out.seq, 1);
         let out = rooms.join(&code, "m2", 1_200).unwrap();
         assert_eq!(out.members, vec!["m1".to_string(), "m2".to_string()]);
-        // 重复 join：成员不重复，事件照记 seq 递增
+        // 重复 join 幂等：成员不重复、不刷事件、seq 不抬
         let out = rooms.join(&code, "m1", 1_300).unwrap();
         assert_eq!(out.members.len(), 2);
-        assert_eq!(out.seq, 3);
+        assert_eq!(out.seq, 2);
+        assert!(out.reconnected);
         let pulled = rooms.pull(&code, 0.0).unwrap();
-        assert_eq!(pulled.events.len(), 3);
+        assert_eq!(pulled.events.len(), 2);
         let ev = &pulled.events[0];
         assert_eq!(ev.kind_json, "\"join\"");
         assert_eq!(ev.member_id_json.as_deref(), Some("\"m1\""));
@@ -290,5 +351,44 @@ mod tests {
         rooms.join(&code, "m2", 9_999).unwrap();
         let out = rooms.pull(&code, 0.0).unwrap();
         assert_eq!(out.events.len(), MAX_EVENTS + 1, "join 后不裁剪");
+        // since 早于保留窗口 / 超过房间 seq（重置）都标 truncated
+        assert!(rooms.pull(&code, 0.0).unwrap().truncated);
+        assert!(rooms.pull(&code, 999_999.0).unwrap().truncated);
+        // push 幂等键：同键回原 seq 不重复记；窗口外同键可再发
+        let (seq1, dup1) = rooms
+            .push_dedup(
+                &code,
+                "\"task\"".into(),
+                None,
+                None,
+                20_000,
+                Some("task:captain:整理".into()),
+                Some(10_000),
+            )
+            .unwrap();
+        let (seq2, dup2) = rooms
+            .push_dedup(
+                &code,
+                "\"task\"".into(),
+                None,
+                None,
+                25_000,
+                Some("task:captain:整理".into()),
+                Some(10_000),
+            )
+            .unwrap();
+        assert!(!dup1 && dup2 && seq1 == seq2);
+        let (seq3, dup3) = rooms
+            .push_dedup(
+                &code,
+                "\"task\"".into(),
+                None,
+                None,
+                40_000,
+                Some("task:captain:整理".into()),
+                Some(10_000),
+            )
+            .unwrap();
+        assert!(!dup3 && seq3 > seq1);
     }
 }

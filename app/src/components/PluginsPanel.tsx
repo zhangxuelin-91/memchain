@@ -1,14 +1,16 @@
 // 插件 / Skill / MCP 管理（设置 → 连接器 与左栏「插件」共用同一组件）。
 // 插件市场：已安装（启停/卸载/作用域/双面插件打开界面 + profile 区）/
 // 发现（社区目录一键安装）/ 添加（npm/GitHub 由后端真下载落盘校验，
-// 本地目录/离线包 .tgz 浏览器侧真解包校验，须含 dsh.bundle +
-// cordis.patch.yml）+ 沙箱真加载验证工具。
+// 本地目录/离线包 .tgz 先浏览器侧真校验（错误人话），再把
+// 文件字节真上传后端解包落盘登记）+ 沙箱真加载验证工具。
 // 分类/来源/作用域走落库字段（PluginInfo），不靠硬编码目录猜。
 // Skill：扫描本机目录 + 按路径导入，实时搜索；只读检测，不假装已启用。
 // MCP：可视化配置持久化 + 真启动握手测试；env 打码值保存时不回写。
 import { useCallback, useEffect, useRef, useState } from 'react';
 import * as api from '../lib/api';
-import { extractTgzTextFiles, inspectBundleFiles } from '../lib/pluginBundle';
+import {
+  extractTgzTextFiles, inspectBundleFiles, packFilesToTgz,
+} from '../lib/pluginBundle';
 import type { McpServer, PluginInfo, SkillInfo } from '../lib/types';
 import { useAppStore } from '../store/useAppStore';
 import PluginClientView from './PluginClientView';
@@ -88,6 +90,16 @@ function PluginsTab() {
   const [clientKnown, setClientKnown] = useState<Record<string, boolean>>({});
   const [openClient, setOpenClient] = useState<string | null>(null);
   const probedRef = useRef<Set<string>>(new Set());
+  // 同步防重复：busy state 异步，双击安装/导入在重渲染前能进两次
+  const busyRef = useRef(false);
+  const runBusy = async (fn: () => Promise<void>) => {
+    if (busyRef.current) return;
+    busyRef.current = true;
+    try { await fn(); } finally {
+      busyRef.current = false;
+      setBusy(false);
+    }
+  };
   const dirRef = useRef<HTMLInputElement>(null);
   const tgzRef = useRef<HTMLInputElement>(null);
 
@@ -115,25 +127,13 @@ function PluginsTab() {
   }, [plugins, clientKnown]);
   const hasClientOf = (p: PluginInfo) => p.hasClient ?? clientKnown[p.name];
 
-  const installManifest = async (
-    manifest: Record<string, unknown>,
-    meta?: { category?: string; source?: string },
-    notice?: string,
-  ) => {
-    const name = await api.installPlugin(manifest, meta);
-    await refresh();
-    showNotice(notice ?? `插件 ${name} 已登记安装并启用`);
-    setSub('installed');
-  };
   // npm/GitHub/发现页安装：后端真下载落盘校验（不再浏览器拉
   // package.json 登记级安装）；失败 hint 原样显示，成功报工具数/
   // 是否带界面/npm 完整性校验结果。
-  const installFrom = async (
-    kind: 'npm' | 'git', value: string, category?: string,
-  ) => {
+  const installFrom = (kind: 'npm' | 'git', value: string, category?: string) =>
+    runBusy(async () => {
     const v = value.trim();
     if (!v) { setError(kind === 'npm' ? '先填 npm 包名' : '先填 GitHub 仓库 owner/repo'); return; }
-    setBusy(true);
     setInstalling(v);
     setError(null);
     try {
@@ -154,57 +154,74 @@ function PluginsTab() {
       setSub('installed');
     } catch (e) {
       setError(`安装失败：${errText(e)}`);
-    } finally { setBusy(false); setInstalling(null); }
-  };
-  // 本地目录 / 离线包：真校验（manifest+patch+bundle 入口）+
-  // 沙箱真加载注册工具，全过才登记；任一步失败如实报错不登记。
-  const importBundleFiles = async (
-    files: Map<string, string>, source: string,
+    } finally { setInstalling(null); }
+    });
+  // 本地目录 / 离线包：先浏览器侧真校验（manifest+patch+bundle
+  // 入口，错误人话早失败），再把文件字节真上传后端解包落盘
+  // 登记（import-tarball）。旧路径只登记 manifest、文件不落盘，
+  // install_dir 为空导致插件界面/profile 加载全坏，已废弃。
+  const reportImported = async (
+    r: api.PluginImportResult, how: string,
   ) => {
-    const insp = inspectBundleFiles(files);
-    const loaded = await api.loadPluginCode(insp.bundleCode);
-    const tools = loaded.tools.map((t) => t.name).join('、') || '无工具';
-    await installManifest(
-      insp.manifest,
-      { category: insp.category || undefined, source },
-      `插件 ${String(insp.manifest.name)} 已校验安装并启用`
-      + `（patch ${insp.patchEntries.length} 条，沙箱注册工具：${tools}）`,
-    );
+    probedRef.current.add(r.name);
+    setClientKnown((prev) => ({ ...prev, [r.name]: r.hasClient }));
+    await refresh();
+    showNotice(
+      `插件 ${r.name}${r.version ? ` v${r.version}` : ''} 已${how}并启用`
+      + `（工具 ${r.toolCount} 个${r.hasClient ? '，带界面，可在已安装里打开' : ''}）`);
+    setSub('installed');
   };
-  const importLocalDir = async (picked: FileList) => {
-    setBusy(true);
+  const importLocalDir = (picked: FileList) => runBusy(async () => {
     setError(null);
     try {
-      const files = new Map<string, string>();
+      const files: { path: string; data: Uint8Array }[] = [];
+      const textFiles = new Map<string, string>();
+      let total = 0;
       for (const f of [...picked]) {
         // webkitRelativePath 形如 文件夹/dist/index.js，剥掉顶层文件夹名
         const rel = (f.webkitRelativePath || f.name).split('/').slice(1).join('/');
         if (!rel || rel.includes('node_modules/')) continue;
-        files.set(rel, /\.(json|ya?ml|m?js|cjs|ts|md|txt)$/i.test(rel)
-          ? await f.text() : '');
+        total += f.size;
+        if (total > api.PLUGIN_TGZ_MAX_BYTES) {
+          throw new Error(
+            `文件夹太大（上限 ${api.PLUGIN_TGZ_MAX_BYTES >> 20}MB），`
+            + '去掉 node_modules 等大文件再导入');
+        }
+        const data = new Uint8Array(await f.arrayBuffer());
+        files.push({ path: rel, data });
+        textFiles.set(rel, /\.(json|ya?ml|m?js|cjs|ts|md|txt)$/i.test(rel)
+          ? new TextDecoder().decode(data) : '');
       }
-      if (!files.size) throw new Error('这个文件夹是空的');
-      await importBundleFiles(files, 'local');
+      if (!files.length) throw new Error('这个文件夹是空的');
+      const insp = inspectBundleFiles(textFiles);
+      const tgz = await packFilesToTgz(files);
+      const r = await api.importPluginTarballBytes(
+        tgz, 'local', insp.category || undefined);
+      await reportImported(r, '打包上传安装');
     } catch (e) {
       setError(`导入失败：${errText(e)}`);
-    } finally { setBusy(false); }
-  };
-  const importTarball = async (file: File) => {
-    setBusy(true);
+    }
+  });
+  const importTarball = (file: File) => runBusy(async () => {
     setError(null);
     try {
+      api.validatePluginTarballFile(file);
+      // 先本地真解包校验给人话错误，再真上传后端落盘登记
       const files = await extractTgzTextFiles(file);
-      await importBundleFiles(files, `tarball:${file.name}`);
+      const insp = inspectBundleFiles(files);
+      const r = await api.importPluginTarball(
+        file, insp.category || undefined);
+      await reportImported(r, '上传安装');
     } catch (e) {
       setError(`离线包导入失败：${errText(e)}`);
-    } finally { setBusy(false); }
-  };
-  const saveScope = async (p: PluginInfo) => {
+    }
+  });
+  const saveScope = (p: PluginInfo) => runBusy(() => saveScopeImpl(p));
+  const saveScopeImpl = async (p: PluginInfo) => {
     const draft = (scopeDraft[p.name] ?? '').trim();
     const scope = draft
       ? draft.split(/[,，\s]+/).map((x) => x.trim()).filter(Boolean)
       : null;
-    setBusy(true);
     setError(null);
     try {
       await api.setPluginScope(p.name, scope);
@@ -214,10 +231,10 @@ function PluginsTab() {
         : `${p.name} 作用域已设为全部对话`);
     } catch (e) {
       setError(`作用域保存失败：${errText(e)}`);
-    } finally { setBusy(false); }
+    }
   };
-  const remove = async (name: string) => {
-    setBusy(true);
+  const remove = (name: string) => runBusy(() => removeImpl(name));
+  const removeImpl = async (name: string) => {
     try {
       await api.deletePlugin(name);
       if (openClient === name) setOpenClient(null);
@@ -226,10 +243,10 @@ function PluginsTab() {
       showNotice(`已移除插件 ${name}`);
     } catch (e) {
       setError(`移除失败：${errText(e)}`);
-    } finally { setBusy(false); }
+    }
   };
-  const toggle = async (p: PluginInfo) => {
-    setBusy(true);
+  const toggle = (p: PluginInfo) => runBusy(() => toggleImpl(p));
+  const toggleImpl = async (p: PluginInfo) => {
     try {
       await api.setPluginEnabled(p.name, !p.enabled);
       if (p.enabled && openClient === p.name) setOpenClient(null);
@@ -237,11 +254,11 @@ function PluginsTab() {
       showNotice(`${p.name} ${p.enabled ? '已停用' : '已启用'}`);
     } catch (e) {
       setError(`启停失败：${errText(e)}`);
-    } finally { setBusy(false); }
+    }
   };
-  const verifyCode = async () => {
+  const verifyCode = () => runBusy(verifyCodeImpl);
+  const verifyCodeImpl = async () => {
     if (!code.trim()) { setError('先粘贴插件代码（导出 apply(ctx) 的 JS）。'); return; }
-    setBusy(true);
     setError(null);
     setLoadResult(null);
     try {
@@ -251,7 +268,7 @@ function PluginsTab() {
         : `${r.hint}，但没有注册任何工具`);
     } catch (e) {
       setError(errText(e));
-    } finally { setBusy(false); }
+    }
   };
 
   const installedNames = new Set((plugins ?? []).map((x) => x.name));
@@ -486,9 +503,9 @@ function PluginsTab() {
                   onClick={() => tgzRef.current?.click()}
                 >选择 .tgz 离线包解包校验安装</button>
                 <p className="mp-intro" style={{ marginTop: 10 }}>
-                  真解包校验（拒绝路径穿越/符号链接条目），再按
-                  manifest + cordis.patch.yml + bundle 入口全量校验、
-                  沙箱真加载后登记。
+                  先真解包校验（拒绝路径穿越/符号链接条目，含
+                  manifest + cordis.patch.yml + bundle 入口全量校验），
+                  再把文件真上传本地服务解包落盘登记。
                 </p>
               </>
             )}
@@ -532,7 +549,7 @@ function PluginsTab() {
         }}
       />
       <input
-        ref={tgzRef} type="file" accept=".tgz" hidden
+        ref={tgzRef} type="file" accept=".tgz,.tar.gz,application/gzip" hidden
         onChange={(e) => {
           const f = e.target.files?.[0];
           e.target.value = '';
@@ -611,8 +628,17 @@ function PluginProfileSection({ plugins }: { plugins: PluginInfo[] | null }) {
     setSavedJson(JSON.stringify(saved));
     return true;
   };
-  const onSave = async () => {
+  const profileBusyRef = useRef(false);
+  const runProfile = async (fn: () => Promise<void>) => {
+    if (profileBusyRef.current) return;
+    profileBusyRef.current = true;
     setBusy(true);
+    try { await fn(); } finally {
+      profileBusyRef.current = false;
+      setBusy(false);
+    }
+  };
+  const onSave = () => runProfile(async () => {
     setError(null);
     try {
       if (await save() && draft) {
@@ -620,10 +646,9 @@ function PluginProfileSection({ plugins }: { plugins: PluginInfo[] | null }) {
       }
     } catch (e) {
       setError(`profile 保存失败：${errText(e)}`);
-    } finally { setBusy(false); }
-  };
-  const onLoadProfile = async () => {
-    setBusy(true);
+    }
+  });
+  const onLoadProfile = () => runProfile(async () => {
     setError(null);
     setResult(null);
     try {
@@ -637,8 +662,8 @@ function PluginProfileSection({ plugins }: { plugins: PluginInfo[] | null }) {
         + (r.skipped.length ? `，跳过 ${r.skipped.length} 个` : ''));
     } catch (e) {
       setError(`按 profile 加载失败：${errText(e)}`);
-    } finally { setBusy(false); }
-  };
+    }
+  });
 
   const summary = draft
     ? `${draft.name} · ${draft.bundles.length} 个 bundle${dirty ? ' · 有未保存改动' : ''}`

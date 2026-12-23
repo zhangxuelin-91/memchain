@@ -13,8 +13,8 @@ use crate::error::{http_error, transport_error, ModelError};
 use crate::sse::SseParser;
 use crate::types::{
     build_chat_body, build_embedding_body, parse_chat_chunk, parse_chat_completion,
-    parse_embedding_response, parse_model_list, ChatChunk, ChatCompletion, ChatMessage,
-    ChatOptions,
+    parse_embedding_response, parse_model_list, sse_error_event, ChatChunk, ChatCompletion,
+    ChatMessage, ChatOptions,
 };
 use crate::voice::{
     build_transcription_multipart, parse_transcription_response, pick_stt_model,
@@ -274,6 +274,8 @@ impl OpenAiClient {
             parser: SseParser::new(),
             pending: VecDeque::new(),
             done: false,
+            saw_terminal: false,
+            saw_content: false,
         })
     }
 
@@ -417,6 +419,10 @@ pub struct ChatStream {
     parser: SseParser,
     pending: VecDeque<Result<ChatChunk, ModelError>>,
     done: bool,
+    /// 已收到正常终局标记（[DONE] 或 finish_reason）。EOF 时
+    /// 没有它 = 中途断流，不能当完整回复假成功。
+    saw_terminal: bool,
+    saw_content: bool,
 }
 
 impl ChatStream {
@@ -424,14 +430,38 @@ impl ChatStream {
     /// 解析错误作为 Err 入队并标记结束）。
     fn enqueue(&mut self, events: Vec<crate::sse::SseEvent>) {
         for ev in events {
+            if self.done {
+                // 已终局（[DONE]/错误）后的帧一律丢弃：错误后
+                // 再产出内容会让调用方先报错又收到正文。
+                break;
+            }
+            // 厂商以 SSE event: error 中断：事件名即错误信号，
+            // data 形态各异（JSON/纯文本/空）都如实透传。
+            if ev
+                .event
+                .as_deref()
+                .map(|e| e.trim().eq_ignore_ascii_case("error"))
+                .unwrap_or(false)
+            {
+                self.pending.push_back(Err(sse_error_event(&ev.data)));
+                self.done = true;
+                break;
+            }
             match parse_chat_chunk(&ev.data) {
                 Ok(Some(chunk)) => {
+                    if chunk.finish_reason.is_some() {
+                        self.saw_terminal = true;
+                    }
+                    if !chunk.content.is_empty() || !chunk.reasoning_content.is_empty() {
+                        self.saw_content = true;
+                    }
                     if !chunk.is_empty() {
                         self.pending.push_back(Ok(chunk));
                     }
                 }
                 Ok(None) => {
                     if ev.data.trim() == "[DONE]" {
+                        self.saw_terminal = true;
                         self.done = true;
                     }
                 }
@@ -458,9 +488,22 @@ impl Iterator for ChatStream {
             let mut buf = [0u8; 8192];
             match self.resp.read(&mut buf) {
                 Ok(0) => {
-                    // EOF：冲刷最后一帧后结束
+                    // EOF：冲刷最后一帧；没有 [DONE]/finish_reason
+                    // 终局标记就是中途断流（或空流），如实报错，
+                    // 不把半截/空回复当完整成功。
                     let events = self.parser.finish();
                     self.enqueue(events);
+                    if !self.done && !self.saw_terminal {
+                        self.pending.push_back(Err(ModelError::Transport(
+                            if self.saw_content {
+                                "模型接口连接失败：流式回复中途中断（未收到结束标记），已收到的内容不完整，请重试"
+                                    .to_string()
+                            } else {
+                                "模型接口连接失败：流式回复没有返回内容就中断了，请重试"
+                                    .to_string()
+                            },
+                        )));
+                    }
                     self.done = true;
                 }
                 Ok(n) => {
@@ -633,6 +676,70 @@ mod tests {
         );
         let request = handle.join().unwrap();
         assert!(request.contains("\"stream\":true"), "{request}");
+    }
+
+    #[test]
+    fn chat_stream_error_event_and_truncation_not_swallowed() {
+        let collect = |sse: &str| -> Vec<Result<ChatChunk, ModelError>> {
+            let (base, _h) = mock_server(200, "text/event-stream", sse.into());
+            client_for(&base)
+                .chat_stream("m1", &[ChatMessage::user("hi")], &ChatOptions::default())
+                .unwrap()
+                .collect()
+        };
+        // event: error（data 无 error 字段）如实透传，错误后内容不再产出
+        let out = collect(concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"半\"}}]}\n\n",
+            "event: error\ndata: {\"message\":\"upstream overloaded\"}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"截\"}}]}\n\n",
+            "data: [DONE]\n\n",
+        ));
+        assert_eq!(out.len(), 2, "{out:?}");
+        assert!(out[1]
+            .as_ref()
+            .unwrap_err()
+            .to_string()
+            .contains("overloaded"));
+        // data 内嵌 error 帧
+        let out = collect("data: {\"error\":{\"message\":\"rate limited\"}}\n\n");
+        assert_eq!(out.len(), 1);
+        assert!(out[0]
+            .as_ref()
+            .unwrap_err()
+            .to_string()
+            .contains("rate limited"));
+        // 中途断流：有内容无终局标记 -> Err，不是假成功
+        let out = collect("data: {\"choices\":[{\"delta\":{\"content\":\"半截\"}}]}\n\n");
+        assert_eq!(out.len(), 2, "{out:?}");
+        assert!(out[1]
+            .as_ref()
+            .unwrap_err()
+            .to_string()
+            .contains("中途中断"));
+        // 空流 EOF -> Err
+        let out = collect("");
+        assert_eq!(out.len(), 1);
+        assert!(out[0].is_err());
+        // 无 [DONE] 但有 finish_reason = 正常终局
+        let out = collect(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"好\"},\"finish_reason\":\"stop\"}]}\n\n",
+        );
+        assert_eq!(out.len(), 1);
+        assert!(out[0].is_ok());
+    }
+
+    #[test]
+    fn chat_stream_non_2xx_surfaces_provider_message() {
+        let (base, _h) = mock_server(
+            429,
+            "application/json",
+            r#"{"error":{"message":"too many requests"}}"#.into(),
+        );
+        let e = client_for(&base)
+            .chat_stream("m1", &[ChatMessage::user("hi")], &ChatOptions::default())
+            .err()
+            .unwrap();
+        assert_eq!(e.to_string(), "模型接口 429：too many requests");
     }
 
     #[test]

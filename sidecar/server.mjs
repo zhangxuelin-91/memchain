@@ -10,27 +10,104 @@
 // 与环境变量里，core 按需读取，sidecar 不接触、不回显。
 import { createServer } from 'node:http';
 import { readFile, mkdir } from 'node:fs/promises';
-import { existsSync } from 'node:fs';
+import { existsSync, statSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join, resolve, relative, isAbsolute } from 'node:path';
 import { homedir } from 'node:os';
 import { spawn } from 'node:child_process';
 
+// [winpath:start] Windows 路径纯字符串规范化（自包含，单测从源码提取这段直测）
+// 根因：旧 core 在 Windows 上 canonicalize workspace 得到扩展路径
+// \\?\C:\...\workspace，前端/sidecar 传普通 C:\...\workspace\文件 时
+// core 的 starts_with 组件比较必失败，连默认 path/cwd（=workspace 本身）
+// 都被「工作区内修改」档拒绝。热更新换不了 core，sidecar 在转发前把
+// workspace 内的绝对路径转成相对路径（core 拼到其规范 workspace 后
+// 必然在内），响应再把 \\?\ 前缀剥掉，旧 core 即可用。
 // 剥离 Windows 扩展路径前缀 \\?\（Node realpath 对该形式入口报 EISDIR，壳已剥离，这里再防一层）
-const dunce = p => typeof p === 'string'
+const stripVerbatim = p => typeof p === 'string'
   ? p.replace(/^\\\\\?\\UNC\\/i, '\\\\').replace(/^\\\\\?\\/, '')
+    .replace(/^\/\/\?\/UNC\//i, '//').replace(/^\/\/\?\//, '')
   : p;
+const dunce = stripVerbatim;
+// 文本中任意位置的扩展前缀（错误 hint 里嵌的路径）一并剥掉，不露给用户
+const scrubVerbatimText = s => typeof s === 'string'
+  ? s.replace(/\\\\\?\\UNC\\/gi, '\\\\').replace(/\\\\\?\\/g, '')
+    .replace(/\/\/\?\/UNC\//gi, '//').replace(/\/\/\?\//g, '')
+  : s;
+// 词法分段：统一斜杠、消解 ./.. 与重复分隔符；root 区分盘符/UNC/POSIX/相对。
+// 纯字符串实现，不依赖宿主平台的 path 语义（Linux 上也能判 Windows 路径）。
+function pathSegments(p) {
+  const s = stripVerbatim(String(p)).replace(/\\/g, '/');
+  let root = ''; let rest = s; let win = false;
+  const drive = /^([a-zA-Z]):(\/|$)/.exec(s);
+  if (drive) { root = drive[1].toLowerCase() + ':'; rest = s.slice(2); win = true; }
+  else if (s.startsWith('//')) { root = '//'; rest = s.slice(2); win = true; }
+  else if (s.startsWith('/')) { root = '/'; rest = s.slice(1); }
+  const segs = [];
+  for (const seg of rest.split('/')) {
+    if (!seg || seg === '.') continue;
+    if (seg === '..') {
+      // UNC 的 server/share 两段不可被 .. 吃掉；相对路径的 .. 保留原样交 core 判定
+      const floor = root === '//' ? Math.min(2, segs.length) : 0;
+      if (segs.length > floor) segs.pop();
+      else if (!root) segs.push('..');
+      continue;
+    }
+    segs.push(seg);
+  }
+  return { root, segs, win };
+}
+// p 在 workspace 内（大小写/斜杠/verbatim 形式等价）→ 相对路径，根目录本身 → '.'
+// （不能用空串：旧 core 把空 path/cwd 当缺失、回退成绝对 workspace 又被拒）。
+// 相对路径与 workspace 外的绝对路径只剥 verbatim 前缀原样交 core 按权限档判定，
+// sidecar 不越权放行也不误拦完全权限档。
+function relativizeToWorkspace(p, workspace) {
+  if (typeof p !== 'string' || !p) return p;
+  const a = pathSegments(p); const b = pathSegments(workspace);
+  if (!a.root || a.root !== b.root || a.segs.length < b.segs.length)
+    return stripVerbatim(p);
+  const fold = a.win || b.win || process.platform === 'win32';
+  for (let i = 0; i < b.segs.length; i++) {
+    const x = fold ? a.segs[i].toLowerCase() : a.segs[i];
+    const y = fold ? b.segs[i].toLowerCase() : b.segs[i];
+    if (x !== y) return stripVerbatim(p);
+  }
+  return a.segs.slice(b.segs.length).join('/') || '.';
+}
+// [winpath:end]
 const here = dunce(dirname(fileURLToPath(import.meta.url)));
 const appRoot = join(here, '..'); // 应用根：sidecar/ 与 frontend-dist/ 的父目录
 const frontendDistRoot = join(appRoot, 'frontend-dist');
-const dataDir = dunce(process.env.MEMCHAIN_DATA_DIR) || join(here, '..', 'data');
+const dataDir = resolve(dunce(process.env.MEMCHAIN_DATA_DIR) || join(here, '..', 'data'));
 const dbPath = join(dataDir, 'memchain.db');
 const credPath = join(dataDir, 'credentials.json');
 const port = +(process.env.MEMCHAIN_PORT || 17890);
-const VERSION = '0.3.34';
-const workspaceRoot = resolve(dunce(process.env.MEMCHAIN_WORKSPACE) || join(here, '..', 'workspace'));
-try { await mkdir(workspaceRoot, { recursive: true }); await mkdir(dataDir, { recursive: true }); }
-catch (e) { console.error('数据/工作目录无法创建（权限或磁盘问题）：', e.message); process.exit(2); }
+const VERSION = '0.3.35';
+// 默认工作区：壳传 MEMCHAIN_WORKSPACE=AppData/workspace 并预创建；
+// 无壳直跑时回退应用根 workspace。目录建不出来（被同名文件占、权限、
+// 只读安装目录）时退到数据目录下 workspace 再退用户目录，宁可换个
+// 真能用的工作区并在 health/perm 如实回报，也不整机起不来。
+let workspaceRoot = resolve(dunce(process.env.MEMCHAIN_WORKSPACE) || join(here, '..', 'workspace'));
+try { await mkdir(dataDir, { recursive: true }); }
+catch (e) { console.error('数据目录无法创建（权限或磁盘问题）：', e.message); process.exit(2); }
+{
+  const candidates = [workspaceRoot, join(dataDir, 'workspace'),
+    join(homedir(), '.memchain', 'workspace')];
+  let lastErr = null; let ready = false;
+  for (const cand of candidates) {
+    try {
+      await mkdir(cand, { recursive: true });
+      if (!statSync(cand).isDirectory()) throw new Error('不是目录');
+      if (cand !== workspaceRoot)
+        console.error(`工作区 ${workspaceRoot} 不可用（${lastErr?.message}），改用 ${cand}`);
+      workspaceRoot = cand; ready = true; break;
+    } catch (e) { lastErr = e; }
+  }
+  if (!ready) {
+    console.error('工作目录无法创建（权限或磁盘问题）：', lastErr?.message);
+    process.exit(2);
+  }
+}
 process.on('uncaughtException', e => { console.error('本地服务未捕获异常，退出待壳重启：', e); process.exit(3); });
 process.on('unhandledRejection', e => { console.error('本地服务未处理拒绝（继续运行）：', e); });
 
@@ -38,8 +115,16 @@ function json(res, code, obj) {
   res.writeHead(code, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
   res.end(JSON.stringify(obj));
 }
-async function bodyJson(req) {
-  let b = ''; for await (const c of req) { b += c; if (b.length > 3e7) throw new Error('body too large'); }
+async function bodyJson(req, maxChars = 3e7) {
+  let b = '';
+  for await (const c of req) {
+    b += c;
+    if (b.length > maxChars) {
+      const e = new Error('请求内容过大，已拒绝（插件离线包上限 64MB）');
+      e.status = 413;
+      throw e;
+    }
+  }
   return b ? JSON.parse(b) : {};
 }
 
@@ -110,6 +195,47 @@ function callCore(reqObj, timeoutMs, onEvent, channel = 'main') {
   ch.chain = p.catch(() => {});
   return p;
 }
+// 响应顶层（及路由包装 body 层）的 workspace/path/cwd/hint/error
+// 不露 \\?\ 前缀；文件 content、命令输出等用户内容原样不动。
+function scrubBodyPaths(body) {
+  for (const o of [body, body && body.body]) {
+    if (!o || typeof o !== 'object' || Array.isArray(o)) continue;
+    for (const k of ['workspace', 'path', 'cwd', 'hint', 'error'])
+      if (typeof o[k] === 'string') o[k] = scrubVerbatimText(o[k]);
+  }
+  return body;
+}
+// 转发前规范化请求路径：files/exec 的 path/cwd 在 workspace 内转相对
+// （旧 core 的 verbatim 比较问题，见 winpath 段）；其余 op 的
+// path/cwd/workPath 只剥 verbatim 前缀。返回展示用原路径（剥前缀后），
+// 响应 path/cwd 回显它而不是相对形式，前端导航/上级目录逻辑不变。
+const REL_OPS = { 'files.list': 'path', 'files.read': 'path',
+  'files.write': 'path', 'exec.run': 'cwd' };
+function normalizeCorePayload(op, payload) {
+  const display = {};
+  const relKey = REL_OPS[op];
+  const holders = [payload, payload && payload.body]
+    .filter(o => o && typeof o === 'object' && !Array.isArray(o));
+  for (const h of holders) {
+    for (const k of ['path', 'cwd', 'workPath']) {
+      if (typeof h[k] !== 'string' || !h[k]) continue;
+      if (k === relKey) {
+        display[k] = stripVerbatim(h[k]);
+        h[k] = relativizeToWorkspace(h[k], workspaceRoot);
+      } else h[k] = stripVerbatim(h[k]);
+    }
+  }
+  // 缺省 path/cwd 不能留给旧 core 回退绝对 workspace（必被拒）：
+  // 显式传 '.'（workspace 根），展示回显 workspaceRoot。
+  if (op === 'files.list' && !holders.some(h => typeof h.path === 'string' && h.path)) {
+    payload.path = '.'; display.path = workspaceRoot;
+  }
+  if (op === 'exec.run' && !holders.some(h => typeof h.cwd === 'string' && h.cwd)) {
+    if (!payload.body || typeof payload.body !== 'object') payload.body = {};
+    payload.body.cwd = '.'; display.cwd = workspaceRoot;
+  }
+  return display;
+}
 // core op 统一入口：附运行上下文；失败按 status/hint/reason 回，
 // core 缺失/太旧明确 503 人话提示重装，绝不降级假装成功。
 async function coreData(op, payload = {}, opts = {}) {
@@ -129,26 +255,32 @@ async function coreData(op, payload = {}, opts = {}) {
       ...payload }, opts.timeout, opts.onEvent, opts.channel);
   } catch (e) {
     return { status: 502, body: { ok: false, reason: 'core_error',
-      hint: 'Rust 核心响应异常：' + e.message } };
+      hint: scrubVerbatimText('Rust 核心响应异常：' + e.message) } };
   }
   if (!r.ok) {
     if (/未知 op/.test(r.error || '')) return { status: 503, body: { ok: false, reason: 'core_outdated',
       hint: 'Rust 核心版本太旧，不支持这批功能：请安装最新版忆链安装包（热更新换不了核心组件）' } };
     return { status: r.status || 500,
-      body: { ok: false, hint: r.hint || r.error || '操作失败', ...(r.reason ? { reason: r.reason } : {}) } };
+      body: { ok: false, hint: scrubVerbatimText(r.hint || r.error || '操作失败'),
+        ...(r.reason ? { reason: r.reason } : {}) } };
   }
-  return { status: 200, body: r };
+  return { status: 200, body: scrubBodyPaths(r) };
 }
 // 路由转发：core 路由 op 回 {httpStatus, body} 包装，剥壳原样回
 // HTTP；数据 op 直接回响应体。返回最终响应体供调用方看 needRestart 等。
 async function coreRoute(res, op, payload = {}, opts = {}) {
+  const display = normalizeCorePayload(op, payload);
   const { status, body } = await coreData(op, payload, opts);
-  if (status === 200 && body && typeof body.httpStatus === 'number' && body.body) {
-    json(res, body.httpStatus, body.body);
-    return body.body;
+  const out = status === 200 && body && typeof body.httpStatus === 'number' && body.body
+    ? body.body : body;
+  if (out && typeof out === 'object' && !Array.isArray(out)) {
+    // path/cwd 回显展示路径（普通绝对形式），workspace 以 sidecar 真值为准
+    if (display.path !== undefined && 'path' in out) out.path = display.path;
+    if (display.cwd !== undefined && 'cwd' in out) out.cwd = display.cwd;
+    if ('workspace' in out) out.workspace = workspaceRoot;
   }
-  json(res, status, body);
-  return body;
+  json(res, status === 200 && out !== body ? body.httpStatus : status, out);
+  return out;
 }
 
 function restartSelf() {
@@ -259,7 +391,10 @@ const ROUTES = [
   ['GET', '/api/plugins', 'plugins.list'], ['POST', '/api/plugins', 'plugins.create', 'body'],
   // DSH bundle 真导入（本地目录/tgz 解包校验落盘，core 沙箱真加载后登记）
   ['POST', '/api/plugins/import-local', 'plugins.importLocal', 'body', { timeout: 120000 }],
-  ['POST', '/api/plugins/import-tarball', 'plugins.importTarball', 'body', { timeout: 180000 }],
+  // tgz 以 base64 进 body：core 上限 64MB 包 -> base64 约 86M 字符，
+  // 通用 30M 上限会把 22MB 以上的合法离线包挡在门外，这里单独放宽
+  ['POST', '/api/plugins/import-tarball', 'plugins.importTarball',
+    async c => ({ body: await bodyJson(c.req, 9e7) }), { timeout: 180000 }],
   // npm/GitHub 真下载安装（registry/codeload 拉包+校验+落盘，下载耗时给足）
   ['POST', '/api/plugins/import-npm', 'plugins.importNpm', 'body', { timeout: 300000 }],
   ['POST', '/api/plugins/import-github', 'plugins.importGithub', 'body', { timeout: 300000 }],
@@ -300,6 +435,19 @@ const ROUTES = [
     : seg.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('/') + '$');
   return { method, op, payload, opts, re, names };
 });
+// 多智能体在途去重：同一 slots+task+mode+rounds 还在跑时
+// 重复提交（双击/重试）直接 409，不排队再跑一遍烧调用费；
+// 跑完后同任务可正常再跑，不同任务不受影响。
+const multiInflight = new Set();
+function multiFingerprint(body) {
+  const b = body && typeof body === 'object' ? body : {};
+  return JSON.stringify({
+    slots: Array.isArray(b.slots) ? b.slots.map(x => String(x).trim()) : [],
+    task: String(b.task || '').trim(),
+    mode: String(b.mode || 'auto'),
+    rounds: b.rounds ?? 2,
+  });
+}
 // 命中返回 true（响应已回）；payload 构建抛错（坏 JSON/坏编码）原样上抛外层 catch。
 async function dispatchRoute(req, res, path, method, url) {
   for (const r of ROUTES) {
@@ -315,6 +463,18 @@ async function dispatchRoute(req, res, path, method, url) {
       payload = { [key]: spec.includes('!') ? decodeURIComponent(p[key]) : p[key] };
       if (spec.endsWith('+body')) payload.body = await bodyJson(req);
     } else payload = {};
+    if (r.op === 'multi.send') {
+      const fp = multiFingerprint(payload.body);
+      if (multiInflight.has(fp)) {
+        json(res, 409, { ok: false, reason: 'multi_duplicate',
+          hint: '相同的多智能体任务还在运行中，不要重复提交，等它跑完再试' });
+        return true;
+      }
+      multiInflight.add(fp);
+      try { await coreRoute(res, r.op, payload, r.opts); }
+      finally { multiInflight.delete(fp); }
+      return true;
+    }
     await coreRoute(res, r.op, payload, r.opts);
     return true;
   }
@@ -342,7 +502,8 @@ const server = createServer({ maxHeaderSize: 65536 }, async (req, res) => {
       const { status, body } = await coreData('app.health',
         { instance: process.env.MEMCHAIN_INSTANCE || '' }, { timeout: 10000 });
       if (status === 200 && body.body)
-        return json(res, 200, { ...body.body, pid: process.pid, core: true });
+        return json(res, 200, { ...body.body, workspace: workspaceRoot,
+          pid: process.pid, core: true });
       // core 缺失/太旧时健康检查仍如实回报（界面据此提示重装）
       return json(res, 200, { ok: true, app: 'memchain', version: VERSION, codeVersion: VERSION,
         dbRecovered: null, pid: process.pid, instance: process.env.MEMCHAIN_INSTANCE || '',
@@ -355,9 +516,11 @@ const server = createServer({ maxHeaderSize: 65536 }, async (req, res) => {
     // --- 模型对话（流式 SSE 转发） ---
     if (path === '/api/chat' && method === 'POST') {
       const b = await bodyJson(req);
+      normalizeCorePayload('chat.send', { body: b }); // path/cwd/workPath 剥 verbatim 前缀
       if (!coreBin()) return json(res, 503, { ok: false, reason: 'core_outdated',
         hint: 'Rust 核心组件版本太旧或未就绪，不支持记忆检索：请安装最新版忆链安装包后重试（热更新换不了核心组件，本版需重装一次）' });
       let headersSent = false;
+      let streamFailed = false;
       const ensureSse = () => {
         if (headersSent) return;
         headersSent = true;
@@ -368,25 +531,32 @@ const server = createServer({ maxHeaderSize: 65536 }, async (req, res) => {
       try {
         const r = await callCore({ op: 'chat.send', dbPath, credPath, dataDir, appRoot,
           workspace: workspaceRoot, codeVersion: VERSION, nodePath: process.execPath, body: b },
-          190000, ev => { if (ev.event === 'delta' && ev.content)
-            sse({ choices: [{ delta: { content: ev.content } }] }); });
+          190000, ev => { if (ev.event === 'delta' && (ev.content || ev.reasoningContent))
+            sse({ choices: [{ delta: { content: ev.content || '',
+              ...(ev.reasoningContent ? { reasoning_content: ev.reasoningContent } : {}) } }] }); });
         const out = r && r.body ? r.body : r;
         if (!r.ok || (out && out.ok === false)) {
-          const hint = (out && out.hint) || r.hint || r.error || '模型调用失败';
+          const hint = scrubVerbatimText((out && out.hint) || r.hint || r.error || '模型调用失败');
           if (!headersSent && out && out.phase === 'pre')
             return json(res, r.httpStatus || r.status || 400, { ok: false, hint });
           if (!headersSent && /未知 op/.test(r.error || ''))
             return json(res, 503, { ok: false, reason: 'core_outdated',
               hint: 'Rust 核心版本太旧，不支持模型对话：请安装最新版忆链安装包（热更新换不了核心组件）' });
+          streamFailed = true;
           sse({ error: { message: hint } });
         }
       } catch (e) {
         if (!headersSent)
-          return json(res, 502, { ok: false, reason: 'core_error', hint: 'Rust 核心响应异常：' + e.message });
-        sse({ error: { message: e.message } });
+          return json(res, 502, { ok: false, reason: 'core_error',
+            hint: scrubVerbatimText('Rust 核心响应异常：' + e.message) });
+        streamFailed = true;
+        sse({ error: { message: scrubVerbatimText(e.message) } });
       }
       ensureSse();
-      res.write('data: [DONE]\n\n');
+      // 出错后不再补 [DONE]：[DONE] 是正常终局标记，补了会让
+      // 只看终局的客户端把失败当完整回复。错误事件已如实发出，
+      // 前端须以 error 事件为准抛错（见报告契约）。
+      if (!streamFailed) res.write('data: [DONE]\n\n');
       return res.end();
     }
     // --- 特殊：插件加载（先校验 code） ---
@@ -448,7 +618,8 @@ const server = createServer({ maxHeaderSize: 65536 }, async (req, res) => {
       return await serveDist(res, path.replace(/^\/+/, ''));
     return json(res, 404, { ok: false, hint: '接口不存在：' + path });
   } catch (e) {
-    return json(res, e.status || 500, { ok: false, hint: e.message, ...(e.reason ? { reason: e.reason } : {}) });
+    return json(res, e.status || 500, { ok: false, hint: scrubVerbatimText(e.message),
+      ...(e.reason ? { reason: e.reason } : {}) });
   }
 });
 

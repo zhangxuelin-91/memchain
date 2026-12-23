@@ -1,7 +1,7 @@
 // 左栏：新建对话 + 团队协作/插件/多智能体协同入口 + 对话列表 + 用户栏。
 // 对应单文件 <aside id="left">：侧栏可折叠为 56px 轨道（ui-sidebar），
 // 父子对话像文件夹折叠（v54，状态存 localStorage memchain-collapsed）。
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import type { Session } from '../lib/types';
 import {
   IconBot, IconChevronD, IconChevronL, IconChevronR, IconGear, IconPlugin,
@@ -32,6 +32,8 @@ export interface SidebarProps {
   /** 会话所在共享组名（行内徽标），无则 undefined */
   shareNameOf?: (id: string) => string | undefined;
   /** 头像菜单（单文件 v32）：登录/设置/反馈/退出 */
+  /** 小屏抽屉打开态（≤720px 由 App 顶栏按钮/遮罩控制） */
+  drawerOpen?: boolean;
   accountEmail?: string | null;
   onAvatarAction?: (action: 'login' | 'settings' | 'feedback' | 'logout') => void;
 }
@@ -47,6 +49,12 @@ const fmtDay = (ts: number) => {
 };
 
 const COLLAPSED_KEY = 'memchain-collapsed';
+/** store 改折叠（新建子对话展开父链/删除清理）后广播，Sidebar 同步状态 */
+export const COLLAPSED_EVENT = 'memchain:collapsed-changed';
+const saveCollapsed = (set: Set<string>) => {
+  try { localStorage.setItem(COLLAPSED_KEY, JSON.stringify([...set])); }
+  catch { /* 存不了只影响下次打开的折叠状态 */ }
+};
 const loadCollapsed = (): Set<string> => {
   try {
     const v: unknown = JSON.parse(localStorage.getItem(COLLAPSED_KEY) ?? '[]');
@@ -61,7 +69,7 @@ export default function Sidebar({
   userName = '未登录', userSub = '本地模式 · 数据在本机',
   teamActive = false, onNew, onSelect, onOpenPanel, onOpenSettings, onContextMenu, onAltSelect,
   selectedIds = [], onSelectionChange, onShareSelected, shareNameOf,
-  accountEmail = null, onAvatarAction,
+  drawerOpen = false, accountEmail = null, onAvatarAction,
 }: SidebarProps) {
   const [query, setQuery] = useState('');
   const [showArchived, setShowArchived] = useState(false);
@@ -72,31 +80,66 @@ export default function Sidebar({
   const selected = new Set(selectedIds);
 
   const toggleRail = () => {
-    setRail((v) => {
-      const next = !v;
-      // 网格列宽跟轨道走，否则 56px 轨道旁留一列空白（单文件同修）
-      document.documentElement.style.setProperty(
-        '--lw', next ? '56px' : (localStorage.getItem('memchain-lw') ?? '292px'));
-      return next;
-    });
+    const next = !rail;
+    setRail(next);
+    // 网格列宽跟轨道走，否则 56px 轨道旁留一列空白（单文件同修）
+    document.documentElement.style.setProperty(
+      '--lw', next ? '56px' : (localStorage.getItem('memchain-lw') ?? '292px'));
+  };
+  const applyCollapsed = (next: Set<string>) => {
+    saveCollapsed(next);
+    setCollapsed(next);
   };
   const toggleFold = (id: string) => {
-    setCollapsed((prev) => {
-      const next = new Set(prev);
-      if (next.has(id)) next.delete(id); else next.add(id);
-      try { localStorage.setItem(COLLAPSED_KEY, JSON.stringify([...next])); }
-      catch { /* 存不了只影响下次打开的折叠状态 */ }
-      return next;
-    });
+    const next = new Set(collapsed);
+    if (next.has(id)) next.delete(id); else next.add(id);
+    applyCollapsed(next);
   };
+  // 折叠同步：store/其它标签页改了 localStorage 时跟上（新建子对话展开父链等），
+  // 否则新子对话会被旧折叠状态藏住
+  useEffect(() => {
+    const sync = () => setCollapsed(loadCollapsed());
+    const onStorage = (e: StorageEvent) => {
+      if (e.key === COLLAPSED_KEY) sync();
+    };
+    window.addEventListener(COLLAPSED_EVENT, sync);
+    window.addEventListener('storage', onStorage);
+    return () => {
+      window.removeEventListener(COLLAPSED_EVENT, sync);
+      window.removeEventListener('storage', onStorage);
+    };
+  }, []);
+  // 清理已删会话的折叠记录；当前会话的祖先链自动展开（搜索选中后清搜索不消失）
+  useEffect(() => {
+    if (!sessions.length) return;
+    const ids = new Set(sessions.map((s) => s.id));
+    const next = new Set([...collapsed].filter((id) => ids.has(id)));
+    if (activeId) {
+      const byId = new Map(sessions.map((s) => [s.id, s]));
+      let cur = byId.get(activeId)?.parent ?? null;
+      const seen = new Set<string>();
+      while (cur && !seen.has(cur)) {
+        seen.add(cur);
+        next.delete(cur);
+        cur = byId.get(cur)?.parent ?? null;
+      }
+    }
+    if (next.size !== collapsed.size
+      || [...next].some((id) => !collapsed.has(id))) applyCollapsed(next);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sessions, activeId]);
 
   // 树序：父在前、子孙跟随缩进；折叠隐藏子孙（搜索时不折叠，匹配优先）
   const rows = useMemo<Row[]>(() => {
     const q = query.trim();
     const pool = sessions.filter((s) => s.archived === showArchived);
     if (q) {
+      const kidCount = new Map<string, number>();
+      for (const s of pool) {
+        if (s.parent) kidCount.set(s.parent, (kidCount.get(s.parent) ?? 0) + 1);
+      }
       return pool.filter((s) => s.title.includes(q))
-        .map((s) => ({ s, depth: s.parent ? 1 : 0, kids: 0 }));
+        .map((s) => ({ s, depth: s.parent ? 1 : 0, kids: kidCount.get(s.id) ?? 0 }));
     }
     const byId = new Map(pool.map((s) => [s.id, s]));
     const kidsOf = new Map<string, Session[]>();
@@ -131,7 +174,7 @@ export default function Sidebar({
   const total = sessions.filter((s) => s.archived === showArchived).length;
 
   return (
-    <aside id="left" className={rail ? 'rail' : ''}>
+    <aside id="left" className={`${rail ? 'rail' : ''}${drawerOpen ? ' open' : ''}`}>
       <div className="scroll">
         <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
           <button className="new-btn" id="newBtn" style={{ flex: 1 }} onClick={onNew}>
@@ -209,7 +252,7 @@ export default function Sidebar({
                 }}
                 onContextMenu={(e) => onContextMenu?.(s.id, e)}
               >
-                {kids > 0 && (
+                {kids > 0 && !query.trim() && (
                   <button
                     className="fold-btn" aria-label={folded ? '展开子对话' : '折叠子对话'}
                     title={folded ? '展开子对话' : '折叠子对话'}

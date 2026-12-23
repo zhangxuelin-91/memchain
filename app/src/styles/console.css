@@ -201,7 +201,7 @@
 #page-mistakes .mk-search{width:100%;box-sizing:border-box;padding:10px 12px;border:1.5px solid var(--line);border-radius:11px;background:var(--panel2);color:var(--ink);font:inherit;margin-bottom:10px}
 .mk-item{border:1.5px solid color-mix(in srgb,#d64545 45%,var(--line));border-radius:13px;padding:10px 12px;margin-bottom:9px;background:var(--panel)}
 .mk-item .mk-wrong{color:#d64545;text-decoration:line-through;font-size:13.5px;line-height:1.6;word-break:break-word}
-.mk-item .mk-right{color:#2ea44f;font-size:13.5px;line-height:1.6;word-break:break-word;margin-top:4px}
+.mk-item .mk-right{color:var(--ink);font-weight:650;font-size:13.5px;line-height:1.6;word-break:break-word;margin-top:4px}
 .mk-item .mk-meta{font-size:11.5px;color:var(--muted);margin-top:6px;display:flex;gap:8px;align-items:center}
 .mk-item .mk-del{margin-left:auto;border:1px solid var(--line);background:none;color:var(--muted);border-radius:8px;padding:3px 9px;cursor:pointer;font:inherit;font-size:11.5px}
 .mk-item .mk-del:hover{color:#d64545;border-color:#d64545}

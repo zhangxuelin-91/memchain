@@ -1,8 +1,8 @@
 {
-  "version": "0.3.34",
-  "packageUrl": "package-0.3.34.json",
-  "sha256": "ee98774813ce01122885b9f6fedd716fa6454522af0943c1862d439513e1b583",
-  "notes": "插件npm/GitHub真下载、双面UI插件、Cordis ctx/profile",
+  "version": "0.3.35",
+  "packageUrl": "package-0.3.35.json",
+  "sha256": "92fbd5dde2fa9b3b6e8c7602a7e4ae6464e22aefa657dfd639914ed66aa34816",
+  "notes": "实机bug修复：工作区路径/标题栏双击/优化按钮/模型设置重排/小屏抽屉/离线重连/SSE透传/作用域/插件tgz真导入",
   "installer": {
     "version": "0.3.34",
     "url": "https://github.com/zhangxuelin-91/memchain/releases/download/v0.3.34/MemChain_0.3.34_x64-setup.exe",

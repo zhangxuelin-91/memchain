@@ -10,7 +10,7 @@ import RightPanel from './components/RightPanel';
 import ChainConsole, { NodeTableModal } from './components/ChainConsole';
 import {
   IconArchive, IconChain, IconChild, IconCopy, IconEdit, IconExternal,
-  IconFolder, IconScope, IconSearch, IconShare, IconSort, IconStar,
+  IconFolder, IconLayout, IconScope, IconSearch, IconShare, IconSort, IconStar,
   IconTable, IconTheme, IconTrash,
 } from './components/icons';
 import * as api from './lib/api';
@@ -25,8 +25,8 @@ import AccountSettings from './components/AccountSettings';
 import PluginsPanel from './components/PluginsPanel';
 import TeamPanel from './components/TeamPanel';
 import MultiPanel from './components/MultiPanel';
-import { useActiveSession, useAppStore } from './store/useAppStore';
-import { isTauri, startResize } from './lib/window';
+import { scopeCap, useActiveSession, useAppStore } from './store/useAppStore';
+import { isTauri, startResize, winAct } from './lib/window';
 import {
   PERMISSION_DESC, PERMISSION_LABELS, slotModelName,
   type PermissionMode, type SettingsSection, type SlcStatus,
@@ -102,7 +102,12 @@ function ScopePanel({ kind, sessionId, title, onClose }: {
   const matched = rows.filter((r) => !q
     || `${r.name} ${r.desc}`.toLowerCase().includes(q));
   const shown = kind === 'skills' ? matched.slice(0, 25) : matched;
+  const cap = scopeCap(s.sessions, s.scopes, sessionId, kind);
   const toggle = (name: string) => {
+    if (!current.includes(name) && cap && !cap.includes(name)) {
+      s.showNotice(`子对话作用域只能缩小：「${name}」不在父对话范围内，不能启用`);
+      return;
+    }
     s.setScope(sessionId, kind, current.includes(name)
       ? current.filter((n) => n !== name) : [...current, name]);
   };
@@ -113,6 +118,7 @@ function ScopePanel({ kind, sessionId, title, onClose }: {
         <h3>{label} 作用域 · {title}</h3>
         <p style={{ color: 'var(--muted)', fontSize: 12.5, lineHeight: 1.7 }}>
           开关决定这个对话能用哪些 {label}（子对话只能缩小）。
+          {cap ? `父对话上限：${cap.join('、') || '未启用任何项'}，超出范围的不能开。` : ''}
           {kind === 'skills' ? '列表最多显示 25 个，搜索缩小范围。' : ''}
         </p>
         <input
@@ -130,6 +136,11 @@ function ScopePanel({ kind, sessionId, title, onClose }: {
                 <button
                   className={`switch${current.includes(r.name) ? ' on' : ''}`}
                   aria-label={`${r.name} 作用域开关`}
+                  aria-checked={current.includes(r.name)}
+                  disabled={!!cap && !cap.includes(r.name)
+                    && !current.includes(r.name)}
+                  title={cap && !cap.includes(r.name)
+                    ? '不在父对话作用域内，子对话不能扩大' : undefined}
                   onClick={() => toggle(r.name)}
                 />
               </div>
@@ -285,6 +296,24 @@ export default function App() {
     { installer: InstallerInfo; current?: string } | null>(null);
   const [installerDismissed, setInstallerDismissed] = useState<string | null>(
     () => readDismissedInstaller());
+  // 小屏抽屉：左栏 ≤720px、右栏 ≤1080px，顶栏按钮开、遮罩/Esc 关
+  const [drawer, setDrawer] = useState<'left' | 'right' | null>(null);
+  useEffect(() => {
+    if (!drawer) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setDrawer(null);
+    };
+    const onResize = () => {
+      if (drawer === 'left' && innerWidth > 720) setDrawer(null);
+      if (drawer === 'right' && innerWidth > 1080) setDrawer(null);
+    };
+    document.addEventListener('keydown', onKey);
+    addEventListener('resize', onResize);
+    return () => {
+      document.removeEventListener('keydown', onKey);
+      removeEventListener('resize', onResize);
+    };
+  }, [drawer]);
 
   useEffect(() => { void s.init(); }, []); // eslint-disable-line react-hooks/exhaustive-deps
   // Tauri 壳内才显示红黄绿圆点与边缘缩放（CSS 以 body.mc-tauri 为开关）
@@ -458,11 +487,7 @@ export default function App() {
           </button>
         </div>
         <div className="set-row">
-          <div className="info"><b>提示词优化</b><p>单击输入框的「优化」在框内提炼成明确需求，可改可还原（有模型走大模型，无模型本地规则并标注）</p></div>
-          <button
-            className={`switch${s.promptOpt ? ' on' : ''}`} aria-label="提示词优化开关"
-            onClick={() => s.setPromptOpt(!s.promptOpt)}
-          />
+          <div className="info"><b>提示词优化</b><p>输入完单击输入框下方的「优化」按钮，在框内提炼成明确需求，可改可还原（有模型走大模型，无模型本地规则并标注）；手动触发，不会自动优化</p></div>
         </div>
         <div className="set-group">常规</div>
         <div className="set-row">
@@ -653,21 +678,40 @@ export default function App() {
 
   return (
     <>
-      <TrafficLights />
+      <TrafficLights onNotice={s.showNotice} />
       {RESIZE_DIRS.map((d) => (
         <div
           key={d} className={`mc-rsz ${d}`}
           onMouseDown={(e) => { e.preventDefault(); startResize(RESIZE_NAME[d]); }}
         />
       ))}
-      <header>
-        <div className="logo">
-          <div>
-            <div className="name">Mem<span className="gray">Cha<span className="idot">ı</span>n</span></div>
-            <div className="sub">忆链 · 换模型，不换记忆</div>
+      <header
+        data-tauri-drag-region=""
+        title={isTauri() ? '拖动移动窗口，双击最大化/还原' : undefined}
+        onDoubleClick={(e) => {
+          // 顶栏非按钮区双击最大化/还原（与系统标题栏同手感）：
+          // 按钮/输入/菜单/圆点上双击不触发；有文本选区时不触发，
+          // 防拖拽选字冲突；浏览器预览无窗口不打扰；失败人话提示
+          if (!isTauri()) return;
+          const el = e.target as HTMLElement;
+          if (el.closest('button,input,textarea,select,a,[role="menu"],#mcTraffic')) return;
+          if (window.getSelection()?.toString()) return;
+          e.preventDefault();
+          void winAct('toggle_maximize', s.showNotice);
+        }}
+      >
+        <button
+          className="icon-btn" id="menuBtn" aria-label="打开对话列表"
+          aria-expanded={drawer === 'left'}
+          onClick={() => setDrawer(drawer === 'left' ? null : 'left')}
+        >☰</button>
+        <div className="logo" data-tauri-drag-region="">
+          <div data-tauri-drag-region="">
+            <div className="name" data-tauri-drag-region="">Mem<span className="gray">Cha<span className="idot">ı</span>n</span></div>
+            <div className="sub" data-tauri-drag-region="">忆链 · 换模型，不换记忆</div>
           </div>
         </div>
-        <div className="spacer" />
+        <div className="spacer" data-tauri-drag-region="" />
         <button
           className="pill" id="modelPill"
           title={s.multi.enabled ? '多智能体协同已开启，点开调整'
@@ -684,15 +728,27 @@ export default function App() {
           <span className="chev">▾</span>
         </button>
         <button
-          className="icon-btn" aria-label="记忆"
+          className="icon-btn" id="memBtn" aria-label="打开记忆栏"
+          aria-expanded={drawer === 'right'}
+          onClick={() => setDrawer(drawer === 'right' ? null : 'right')}
+        >{IconLayout}</button>
+        <button
+          className="icon-btn" aria-label="链式记忆控制台"
           onClick={() => {
+            setDrawer(null);
             if (s.activeId) void s.selectSession(s.activeId);
             s.setConsoleOpen(true);
           }}
         >{IconChain}</button>
         <button className="icon-btn" aria-label="昼夜" onClick={s.toggleTheme}>{IconTheme}</button>
       </header>
-      <main style={{ position: 'relative' }}>
+      <main style={{ position: 'relative' }} data-drawer={drawer ?? undefined}>
+        {drawer && (
+          <div
+            className="drawer-mask" aria-hidden="true"
+            onClick={() => setDrawer(null)}
+          />
+        )}
         <div className="resize-h" style={{ left: 'calc(var(--lw, 292px) - 4px)' }}
           onMouseDown={startColResize('l')} title="拖动调整左栏宽度" />
         <div className="resize-h" style={{ right: 'calc(var(--rw, 330px) - 4px)' }}
@@ -709,10 +765,11 @@ export default function App() {
               ? `本地模式 · v${s.health?.version ?? ''}`
               : s.conn === 'checking' ? '正在连接本地服务…' : '本地服务未连接'}
           teamActive={!!s.team}
-          onNew={() => void s.newSession()}
-          onSelect={(id) => void s.selectSession(id)}
-          onOpenPanel={(panel) => s.setPanel(panel)}
-          onOpenSettings={() => s.setSettingsOpen(true)}
+          drawerOpen={drawer === 'left'}
+          onNew={() => { setDrawer(null); void s.newSession(); }}
+          onSelect={(id) => { setDrawer(null); void s.selectSession(id); }}
+          onOpenPanel={(panel) => { setDrawer(null); s.setPanel(panel); }}
+          onOpenSettings={() => { setDrawer(null); s.setSettingsOpen(true); }}
           selectedIds={selectedIds}
           onSelectionChange={setSelectedIds}
           onShareSelected={() => void shareSelected(selectedIds)}
@@ -720,6 +777,7 @@ export default function App() {
             .find((g) => g.members.includes(id))?.name}
           accountEmail={s.accountEmail}
           onAvatarAction={(action) => {
+            setDrawer(null);
             if (action === 'login') {
               s.setSettingsSection('account'); s.setSettingsOpen(true);
             } else if (action === 'settings') s.setSettingsOpen(true);
@@ -734,18 +792,19 @@ export default function App() {
             e.preventDefault();
             if (selectedIds.length >= 2 && selectedIds.includes(id)) {
               setBulkMenu({
-                x: Math.min(e.clientX, innerWidth - 284),
-                y: Math.min(e.clientY, innerHeight - 320),
+                x: Math.max(8, Math.min(e.clientX, innerWidth - 284)),
+                y: Math.max(8, Math.min(e.clientY, innerHeight - 320)),
               });
               return;
             }
             setCtxMenu({
               id,
-              x: Math.min(e.clientX, innerWidth - 284),
-              y: Math.min(e.clientY, innerHeight - 520),
+              x: Math.max(8, Math.min(e.clientX, innerWidth - 284)),
+              y: Math.max(8, Math.min(e.clientY, innerHeight - 520)),
             });
           }}
           onAltSelect={(id) => {
+            setDrawer(null);
             void s.selectSession(id);
             s.setConsoleOpen(true);
           }}
@@ -782,7 +841,7 @@ export default function App() {
                 const lastUser = [...msgs.slice(0, i)].reverse()
                   .find((m) => m.role === 'user');
                 if (lastUser) {
-                  s.sendMessage(lastUser.text
+                  void s.sendMessage(lastUser.text
                     .split(/\n\n(?=【(?:附件|引用|图片附件)：)/)[0]);
                 }
                 else s.showNotice('这条回复前面没有可重试的用户消息');
@@ -792,7 +851,6 @@ export default function App() {
           <Composer
             goal={session?.goal}
             permission={s.permission}
-            promptOpt={s.promptOpt}
             models={s.models}
             modelId={s.modelId}
             effort={s.effort}
@@ -822,7 +880,6 @@ export default function App() {
               openTextDlg({ kind: 'goal', initial: session.goal ?? '' });
             }}
             onPermissionChange={s.setPermission}
-            onPromptOptChange={s.setPromptOpt}
             onModelChange={(id) => { s.setModel(id); s.showNotice(`已切换模型：${id}`); }}
             onEffortChange={s.setEffort}
             sendKey={s.prefs.sendKey}
@@ -848,15 +905,31 @@ export default function App() {
           selectedNodeId={s.selectedNodeId}
           slcLabel={s.slc ? fmtTok(slcUsed(s.slc)) : undefined}
           scope={s.activeId && s.scopes[s.activeId]
-            ? [
-              ...s.scopes[s.activeId].mcp.map((name) => ({
-                name, desc: 'MCP 作用域（本会话）', on: true,
-              })),
-              ...s.scopes[s.activeId].skills.map((name) => ({
-                name, desc: 'Skill 作用域（本会话）', on: true,
-              })),
-            ]
+            ? [...new Set([
+              ...s.scopes[s.activeId].mcp, ...s.scopes[s.activeId].skills,
+            ])].map((name) => {
+              const inMcp = s.scopes[s.activeId as string].mcp.includes(name);
+              const inSkill = s.scopes[s.activeId as string].skills.includes(name);
+              return {
+                name, on: true,
+                desc: inMcp && inSkill ? 'MCP + Skill 作用域（本会话）'
+                  : inMcp ? 'MCP 作用域（本会话）' : 'Skill 作用域（本会话）',
+              };
+            })
             : undefined}
+          onScopeToggle={(name, on) => {
+            // 右栏只列已启用项：关 = 从本会话 MCP/Skill 两表都摘掉并持久化
+            if (!s.activeId || on) return;
+            const cur = s.scopes[s.activeId];
+            if (!cur) return;
+            if (cur.mcp.includes(name)) {
+              s.setScope(s.activeId, 'mcp', cur.mcp.filter((n) => n !== name));
+            }
+            if (cur.skills.includes(name)) {
+              s.setScope(s.activeId, 'skills',
+                cur.skills.filter((n) => n !== name));
+            }
+          }}
           onTabChange={s.setRightTab}
           onSelectNode={s.selectNode}
           onSemanticEdit={s.semanticEdit}

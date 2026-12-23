@@ -82,7 +82,7 @@
 .mp-card{border:1px solid var(--line);border-radius:14px;padding:16px 18px;margin-bottom:12px;display:flex;align-items:center;gap:12px;background:var(--panel)}
 .mp-card b{font-size:14.5px}
 .mp-state{font-size:12.5px;color:var(--muted);margin-top:3px}
-.mp-state.ok{color:#1a7f4b}
+.mp-state.ok{color:var(--ink);font-weight:700}
 .mp-add{width:100%;padding:14px;border:1.5px dashed var(--line2);border-radius:14px;font-size:13.5px;font-weight:650;color:var(--ink2);background:transparent}
 .mp-add:hover{border-color:var(--ink);color:var(--ink)}
 .mp-mode{border:1px solid var(--line);border-radius:14px;padding:16px 18px;margin-bottom:12px;cursor:pointer;background:var(--panel)}
@@ -104,7 +104,7 @@
 .mp-seg{display:flex;background:var(--chip);border-radius:11px;padding:4px;margin:18px 0 14px;max-width:460px}
 .mp-seg button{flex:1;padding:9px 6px;border-radius:8px;font-size:13px;font-weight:600;color:var(--muted)}
 .mp-seg button.on{background:var(--panel);color:var(--ink);box-shadow:0 1px 4px rgba(0,0,0,.12)}
-.mp-dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:#22c55e;margin-left:8px;vertical-align:2px}
+.mp-dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--ink);margin-left:8px;vertical-align:2px}
 .mp-tag{font-size:11px;border:1px solid var(--line);border-radius:6px;padding:2px 7px;color:var(--muted);margin-left:9px;vertical-align:2px}
 .mp-card .mp-del{color:#c62f3b}
 .mp-list{width:230px;max-height:340px;overflow-y:auto;padding:8px}
@@ -127,3 +127,65 @@
 .ui-ver{display:none!important}
 #loginBtn,#settingsBtn{display:none!important}
 button,nav,header,.navrow,.sec-title,.set-nav,.tabs,.chip,.pill,.dsh-row{-webkit-user-select:none!important;user-select:none!important}
+/* 设置→模型紧凑重排（DSH 口径：只显示已添加卡、添加区第三方|自定义、
+ * 表单成卡；全部 scope 在 .mp-page，不动账号/插件等共用 mp-* 的页面） */
+.mp-page{max-width:680px}
+.mp-page .mp-head h3{font-size:16px;font-weight:850;margin-bottom:3px}
+.mp-page .mp-intro{font-size:12.5px;line-height:1.6;margin-bottom:12px}
+.mp-page .mp-intro b{color:var(--ink)}
+.mp-page .mp-sec{font-size:11px;font-weight:850;letter-spacing:1.2px;color:var(--muted);margin:2px 0 8px}
+.mp-page .mp-empty{border:1px dashed var(--line2);border-radius:12px;padding:14px 16px;text-align:center;color:var(--muted);font-size:12.5px;line-height:1.7;margin-bottom:10px}
+.mp-page .mp-card{padding:12px 14px;margin-bottom:8px;align-items:flex-start;flex-wrap:wrap}
+.mp-page .mp-card-main{flex:1;min-width:min(260px,100%)}
+.mp-page .mp-card-name{display:flex;align-items:center;gap:2px;flex-wrap:wrap}
+.mp-page .mp-state{word-break:break-all;line-height:1.55}
+.mp-page .mp-chips{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
+.mp-page .mp-chips .chip-btn{padding:5px 10px;font-size:12px;max-width:100%;overflow:hidden;text-overflow:ellipsis}
+.mp-page .mp-nomodel{color:var(--muted);font-size:12px}
+.mp-page .mp-actions{display:flex;gap:6px;flex:none;margin-left:auto}
+.mp-page .mp-addbar{display:flex;gap:8px;margin-top:2px}
+.mp-page .mp-addbar button{flex:1;padding:10px 8px;border:1.5px dashed var(--line2);border-radius:12px;font-size:13px;font-weight:650;color:var(--ink2);background:transparent;white-space:nowrap}
+.mp-page .mp-addbar button:hover{border-color:var(--ink);color:var(--ink)}
+.mp-page .mp-form{border:1px solid var(--line);border-radius:14px;padding:14px 16px 16px;background:var(--panel);margin-top:2px}
+.mp-page .mp-form-head{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:6px}
+.mp-page .mp-form-head>b{font-size:14px}
+.mp-page .mp-modeseg{display:flex;background:var(--chip);border-radius:9px;padding:3px;margin-left:auto}
+.mp-page .mp-modeseg button{padding:6px 12px;border-radius:7px;font-size:12.5px;font-weight:600;color:var(--muted);white-space:nowrap}
+.mp-page .mp-modeseg button.on{background:var(--panel);color:var(--ink);box-shadow:0 1px 4px rgba(0,0,0,.12)}
+.mp-page .mp-form .mp-intro{margin-bottom:12px}
+.mp-page .mp-grid2{display:grid;grid-template-columns:1fr 1fr;gap:0 12px}
+.mp-page .mp-field{margin-bottom:10px;min-width:0}
+.mp-page .mp-field label{font-size:12px;margin-bottom:5px}
+.mp-page .mp-field input,.mp-page .mp-field select{padding:9px 11px;font-size:13px;border-radius:9px;min-width:0}
+.mp-page .mp-field input:focus,.mp-page .mp-field select:focus{border-color:var(--ink)}
+.mp-page .mp-keyrow{display:flex;gap:8px}
+.mp-page .mp-keyrow input{flex:1}
+.mp-page .mp-warn{display:flex;align-items:center;gap:10px;flex-wrap:wrap;border:1px solid var(--line2);border-radius:10px;padding:9px 12px;margin-bottom:10px;font-size:12.5px;color:var(--ink2)}
+.mp-page .mp-warn .btn-line{margin-left:auto}
+.mp-page .fetch-row{margin:2px 0 6px}
+.mp-page .fetch-row .btn-line{flex:1;padding:8px 10px}
+.mp-page .mp-conn{font-size:12.5px;line-height:1.55;min-height:19px;margin-bottom:10px;color:var(--muted)}
+.mp-page .mp-conn.bad{color:#c62f3b}
+.mp-page .mp-fetched{margin-bottom:10px}
+.mp-page .mp-fetched-head{display:flex;align-items:center;gap:8px;font-size:12px;color:var(--muted);margin-bottom:6px}
+.mp-page .mp-fetched-ops{margin-left:auto;display:flex;gap:4px}
+.mp-page .mp-fetched-ops button{font-size:12px;font-weight:650;color:var(--ink2);padding:3px 8px;border-radius:7px}
+.mp-page .mp-fetched-ops button:hover{background:var(--chip);color:var(--ink)}
+.mp-page .mp-checks{display:grid;grid-template-columns:1fr 1fr;gap:6px;max-height:176px;overflow-y:auto;padding-right:2px}
+.mp-page .model-check{padding:7px 10px;margin-bottom:0;border-radius:9px;font-size:12.5px;min-width:0;cursor:pointer}
+.mp-page .model-check span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.mp-page .model-check input{flex:none}
+.mp-page .form-err{margin:10px 0 0}
+.mp-page .mp-foot{margin-top:14px}
+.mp-page .mp-foot .btn-line,.mp-page .mp-foot .btn-black{min-width:88px}
+@media (max-width:720px){
+  .mp-page .mp-grid2{grid-template-columns:1fr}
+  .mp-page .mp-checks{grid-template-columns:1fr}
+  .mp-page .mp-form{padding:12px}
+  .mp-page .mp-modeseg{margin-left:0}
+}
+@media (max-width:560px){
+  .mp-page .mp-addbar{flex-direction:column}
+  .mp-page .mp-actions{width:100%;justify-content:flex-end}
+  .mp-page .fetch-row .btn-line{padding:8px 4px;font-size:12.5px}
+}

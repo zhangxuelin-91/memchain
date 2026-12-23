@@ -153,3 +153,64 @@ main>.resize-h{z-index:31}
 .scope-search{width:100%;padding:10px 12px;border:1.5px solid var(--line);
   border-radius:11px;background:var(--panel2);color:var(--ink);font:inherit;
   font-size:13px;outline:none;margin:10px 0}
+
+/* ---------- 小屏抽屉（左 ≤720 / 右 ≤1080）：遮罩 + 关闭 ---------- */
+.drawer-mask{position:fixed;left:0;right:0;top:60px;bottom:0;z-index:35;
+  background:rgba(10,10,12,.45);backdrop-filter:blur(3px)}
+@media (max-width:720px){
+  #left.open{display:flex!important;z-index:40}
+  /* 抽屉里不吃桌面轨道折叠态，否则列表被藏住关不掉也选不了 */
+  #left.open.rail{width:min(300px,86vw)!important;min-width:0!important}
+  #left.open.rail .navrow,#left.open.rail .sec-title,#left.open.rail #sessList,
+  #left.open.rail .userbar .who,#left.open.rail #newBtn span{display:revert}
+  #left.open.rail .navrow{display:flex}
+  #left.open.rail .ws-tools{display:flex!important}
+  #left.open.rail .userbar .ub-btn{display:grid!important}
+  header{gap:8px;padding:0 10px}
+  .logo .name{font-size:17px}
+}
+@media (max-width:1080px){
+  main[data-drawer="right"] #right{display:block;position:fixed;right:0;top:60px;
+    bottom:0;width:min(340px,88vw);z-index:40;box-shadow:var(--shadow);
+    background:var(--panel);overflow-y:auto}
+}
+@media (min-width:1081px){#memBtn{display:none!important}}
+@media (min-width:721px){#menuBtn{display:none!important}}
+
+/* ---------- 模型/权限弹层视口钳制 ---------- */
+.model-pop{max-width:calc(100vw - 16px)}
+.model-pop .mp-list{flex:1 1 auto;min-width:0;width:auto}
+.model-pop .mp-effort{flex:none;width:min(170px,38vw);overflow-y:auto}
+.model-pop .mp-list{overflow-y:auto}
+.perm-menu{max-width:calc(100vw - 16px);overflow-y:auto}
+.ctxmenu{max-width:calc(100vw - 16px);max-height:calc(100dvh - 16px);overflow-y:auto}
+.ava-menu{max-width:calc(100vw - 24px)}
+.switch:disabled{opacity:.35;cursor:not-allowed}
+
+/* ---------- 设置小屏：左竖排保留，行内控件换行不溢出 ---------- */
+@media (max-width:720px){
+  #setMask{padding:8px}
+  #setMask .modal{width:calc(100vw - 16px)!important;height:calc(100dvh - 16px)!important}
+  .set-nav{width:104px!important;padding:14px 6px!important}
+  .set-nav button{justify-content:flex-start!important}
+  .set-row{flex-wrap:wrap;gap:8px 12px}
+  .set-row .info{flex:1 1 160px}
+  .set-row select,.set-row input[type=number],.set-row input[type=text],
+  .set-row input[type=password]{max-width:100%}
+  .mp-card{flex-wrap:wrap}
+  .modal{padding:18px 14px}
+  .mask{padding:10px}
+}
+
+/* ---------- 控制台小屏：顶栏紧凑、图区与侧栏都可滚 ---------- */
+#graphBody>*{min-height:0;min-width:0}
+#graphSide .side-page{min-height:0}
+@media (max-width:820px){
+  #graphCanvas{flex:1 1 42%;min-height:170px}
+  #graphSide{flex:1 1 58%}
+}
+@media (max-width:720px){
+  #graphBar{padding:10px;gap:6px}
+  #graphBar .gt{font-size:12.5px;padding:6px 10px}
+  #graphBar .chip-btn{padding:6px 9px;font-size:12px}
+}

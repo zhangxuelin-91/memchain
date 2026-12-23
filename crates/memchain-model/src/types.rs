@@ -40,6 +40,9 @@ pub struct ChatOptions {
     /// 流式时请求上游在末尾带 usage（`stream_options.include_usage`）。
     /// 部分兼容接口不支持该字段，默认关。
     pub include_usage: bool,
+    /// 推理强度（`reasoning_effort`，low/high）：界面选低/高才带，
+    /// 默认中不带，兼容不认该字段的提供商。
+    pub reasoning_effort: Option<&'static str>,
 }
 
 impl ChatOptions {
@@ -115,6 +118,9 @@ pub fn build_chat_body(
     if let Some(m) = opts.max_tokens {
         body["max_tokens"] = json!(m);
     }
+    if let Some(e) = opts.reasoning_effort {
+        body["reasoning_effort"] = json!(e);
+    }
     if stream && opts.include_usage {
         body["stream_options"] = json!({ "include_usage": true });
     }
@@ -135,22 +141,79 @@ fn content_text(v: Option<&Value>) -> String {
     }
 }
 
-/// 流式帧/非流式响应里若带 `{"error":…}`（HTTP 200 里塞错误，
-/// 部分厂商如此），映射成 Http 类错误（无真实状态码，记 502）。
+/// 流式帧/非流式响应里若带错误（HTTP 200 里塞错误，部分厂商
+/// 如此），映射成 Http 类错误（无真实状态码，记 502）。覆盖
+/// 常见厂商形态：`{"error":{"message":…}}`、`{"error":"…"}`、
+/// Anthropic 式 `{"type":"error","error":{…}}`、只有顶层
+/// `{"message":…,"code"/"type":…}` 的错误帧（无 choices 时）。
+/// 正常增量帧带 choices，不会被顶层 message 误伤。
 fn embedded_error(v: &Value) -> Option<ModelError> {
-    let err = v.get("error")?;
-    if err.is_null() {
-        return None;
+    let msg_of = |err: &Value| -> Option<String> {
+        err.get("message")
+            .and_then(|m| m.as_str())
+            .or_else(|| err.get("detail").and_then(|m| m.as_str()))
+            .or_else(|| err.as_str())
+            .map(|m| m.to_string())
+    };
+    if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
+        let msg = msg_of(err).unwrap_or_else(|| "上游返回错误".to_string());
+        return Some(ModelError::Http {
+            status: 502,
+            message: format!("模型接口报错：{}", excerpt(&msg, 300)),
+        });
     }
-    let msg = err
-        .get("message")
-        .and_then(|m| m.as_str())
-        .or_else(|| err.as_str())
-        .unwrap_or("上游返回错误");
-    Some(ModelError::Http {
+    let is_error_frame = v.get("type").and_then(|t| t.as_str()) == Some("error")
+        || v.get("event").and_then(|t| t.as_str()) == Some("error");
+    if is_error_frame {
+        let msg = msg_of(v).unwrap_or_else(|| "上游返回错误".to_string());
+        return Some(ModelError::Http {
+            status: 502,
+            message: format!("模型接口报错：{}", excerpt(&msg, 300)),
+        });
+    }
+    // 无 choices、只有 message+code 的帧是厂商错误帧，不是增量；
+    // 吞掉它会把失败当空回复假成功。
+    if v.get("choices").is_none() && v.get("code").is_some() {
+        if let Some(msg) = v.get("message").and_then(|m| m.as_str()) {
+            if !msg.trim().is_empty() {
+                return Some(ModelError::Http {
+                    status: 502,
+                    message: format!("模型接口报错：{}", excerpt(msg, 300)),
+                });
+            }
+        }
+    }
+    None
+}
+
+/// SSE `event: error` 帧的错误（data 可能是 JSON、纯文本或空）。
+/// 与 data 内嵌 error 分开：事件名本身就是错误信号，不能因为
+/// data 里没有 `error` 字段就吞掉。
+pub fn sse_error_event(data: &str) -> ModelError {
+    let data = data.trim();
+    if !data.is_empty() {
+        if let Ok(v) = serde_json::from_str::<Value>(data) {
+            if let Some(e) = embedded_error(&v) {
+                return e;
+            }
+            if let Some(msg) = v.get("message").and_then(|m| m.as_str()) {
+                if !msg.trim().is_empty() {
+                    return ModelError::Http {
+                        status: 502,
+                        message: format!("模型接口报错：{}", excerpt(msg, 300)),
+                    };
+                }
+            }
+        }
+        return ModelError::Http {
+            status: 502,
+            message: format!("模型接口报错：{}", excerpt(data, 300)),
+        };
+    }
+    ModelError::Http {
         status: 502,
-        message: format!("模型接口报错：{}", excerpt(msg, 300)),
-    })
+        message: "模型接口报错：上游以 error 事件中断了流式回复".to_string(),
+    }
 }
 
 /// 解析非流式 `/chat/completions` 响应正文。
@@ -165,9 +228,16 @@ pub fn parse_chat_completion(body: &str) -> Result<ChatCompletion, ModelError> {
         .and_then(|c| c.get(0))
         .ok_or_else(|| ModelError::Parse("模型接口返回没有 choices".to_string()))?;
     let message = choice.get("message");
+    let text = content_text(message.and_then(|m| m.get("content")));
+    let reasoning = content_text(message.and_then(|m| m.get("reasoning_content")));
+    if text.trim().is_empty() && reasoning.trim().is_empty() {
+        return Err(ModelError::Parse(
+            "模型接口返回了空回复（没有正文），检查模型或稍后重试".to_string(),
+        ));
+    }
     Ok(ChatCompletion {
-        text: content_text(message.and_then(|m| m.get("content"))),
-        reasoning_content: content_text(message.and_then(|m| m.get("reasoning_content"))),
+        text,
+        reasoning_content: reasoning,
         finish_reason: choice
             .get("finish_reason")
             .and_then(|f| f.as_str())
@@ -314,11 +384,13 @@ mod tests {
             temperature: Some(0.7),
             max_tokens: Some(512),
             include_usage: true,
+            reasoning_effort: Some("high"),
         };
         let body = build_chat_body("m", &msgs, true, &opts);
         assert_eq!(body["temperature"], 0.7);
         assert_eq!(body["max_tokens"], 512);
         assert_eq!(body["stream_options"]["include_usage"], true);
+        assert_eq!(body["reasoning_effort"], "high");
         // 非流式不带 stream_options
         let body = build_chat_body("m", &msgs, false, &opts);
         assert!(body.get("stream_options").is_none());
@@ -372,6 +444,27 @@ mod tests {
             parse_chat_chunk(r#"{"error":{"message":"rate limited"}}"#),
             Err(ModelError::Http { .. })
         ));
+        // Anthropic 式 type:error / 只有 message+code 的错误帧不吞
+        for frame in [
+            r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#,
+            r#"{"type":"error","message":"stream broke"}"#,
+            r#"{"message":"quota exceeded","code":"insufficient_quota"}"#,
+        ] {
+            let e = parse_chat_chunk(frame).unwrap_err();
+            assert!(e.to_string().contains("模型接口报错"), "{frame} -> {e}");
+        }
+        assert!(sse_error_event(r#"{"message":"boom"}"#)
+            .to_string()
+            .contains("boom"));
+        assert!(sse_error_event("plain failure")
+            .to_string()
+            .contains("plain failure"));
+        assert!(sse_error_event("").to_string().contains("error 事件"));
+        // 空回复不是成功
+        assert!(parse_chat_completion(
+            r#"{"choices":[{"message":{"content":""},"finish_reason":"stop"}]}"#
+        )
+        .is_err());
     }
 
     #[test]

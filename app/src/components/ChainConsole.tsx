@@ -55,6 +55,14 @@ function flattenTree(nodes: MemoryNode[]): TreeRow[] {
   return rows;
 }
 
+/** TAG 编号唯一口径：传入（已筛选）节点集的树序、1 基。
+ * 记忆树/纵横表/Detail/Log/Hints/记错本共用，筛选后仍是原编号不重排。 */
+export function tagIndexMap(nodes: MemoryNode[]): Map<string, number> {
+  return new Map(flattenTree(nodes).map((r) => [r.node.id, r.index + 1]));
+}
+export const tagLabel = (map: Map<string, number>, id: string) =>
+  `TAG#${map.get(id) ?? '?'}`;
+
 export interface MemoryTreeProps {
   nodes: MemoryNode[];
   selectedId?: string | null;
@@ -170,7 +178,8 @@ export function SemanticEditBox({ models, disabled = false, onSubmit }: Semantic
 /** 纵横表：节点表格视图（单文件 openTable，右键菜单/控制台共用） */
 export function NodeTableModal({ nodes, title, onClose }: {
   nodes: MemoryNode[]; title?: string; onClose: () => void;
-}) {
+}){
+  const tagOf = tagIndexMap(nodes);
   return (
     <div className="mask show" id="tableMask" onClick={onClose}>
       <div className="modal panel-modal" onClick={(e) => e.stopPropagation()}>
@@ -185,9 +194,9 @@ export function NodeTableModal({ nodes, title, onClose }: {
                 <th>节点</th><th>标题</th><th>类型</th><th>层级</th><th>内容</th>
               </tr></thead>
               <tbody>
-                {nodes.map((n, i) => (
+                {nodes.map((n) => (
                   <tr key={n.id}>
-                    <td>TAG#{i + 1}</td><td>{n.title}</td><td>{n.kind}</td>
+                    <td>{tagLabel(tagOf, n.id)}</td><td>{n.title}</td><td>{n.kind}</td>
                     <td>SLC {n.layer || 'L1'}</td>
                     <td>{(n.keys.length ? n.keys.join(' · ') : n.body).slice(0, 80)}</td>
                   </tr>
@@ -401,11 +410,16 @@ export interface ChainConsoleProps {
 
 export default function ChainConsole(p: ChainConsoleProps) {
   const [tableOpen, setTableOpen] = useState(false);
-  const [sideTab, setSideTab] = useState<'detail' | 'hints' | 'log'>('detail');
+  const [sideTab, setSideTab] = useState<
+    'detail' | 'hints' | 'mistakes' | 'log'>('detail');
   const [hintText, setHintText] = useState('');
   const [edit, setEdit] = useState<{ id: string; title: string; body: string; kind: string } | null>(null);
   const sel = p.nodes.find((n) => n.id === p.selectedId) ?? null;
   const hints = p.nodes.filter((n) => n.kind.includes('Hint'));
+  const mistakes = p.nodes.filter((n) => n.mistake || n.kind.includes('记错'));
+  const tagOf = tagIndexMap(p.nodes);
+  /** 点任意节点（图谱/树/Hints/记错本/Log）都同步切到 Detail 页签看该节点 */
+  const selectNode = (id: string) => { p.onSelectNode?.(id); setSideTab('detail'); };
   const tagCount = p.nodes.filter((n) => n.kind.includes('TAG')).length;
   const ragCount = p.nodes.filter((n) => n.kind.includes('RAG')).length;
   const last = p.nodes[p.nodes.length - 1];
@@ -454,10 +468,11 @@ export default function ChainConsole(p: ChainConsoleProps) {
         <KindLegend />
       </div>
       <div id="graphBody">
-        <GraphCanvas nodes={p.nodes} selectedId={p.selectedId} onSelect={p.onSelectNode} />
+        <GraphCanvas nodes={p.nodes} selectedId={p.selectedId} onSelect={selectNode} />
         <div id="graphSide">
           <div id="sideTabs">
             {([['detail', 'Detail'], ['hints', `Hints${hints.length ? ` ${hints.length}` : ''}`],
+              ['mistakes', `记错本${mistakes.length ? ` ${mistakes.length}` : ''}`],
               ['log', 'Log']] as const).map(([id, label]) => (
               <button
                 key={id} className={sideTab === id ? 'on' : ''}
@@ -470,10 +485,7 @@ export default function ChainConsole(p: ChainConsoleProps) {
               {sel && editState ? (
                 <div className="detail-card">
                   <div className="detail-head">
-                    <span className="id-badge">
-                      {sel.kind.includes('起点') ? 'origin'
-                        : `TAG#${p.nodes.indexOf(sel)}`}
-                    </span>
+                    <span className="id-badge">{tagLabel(tagOf, sel.id)}</span>
                     <b>{sel.kind.toUpperCase()}</b>
                     {sel.mistake && <span className="mem-badge" title="曾记错已纠正">!</span>}
                     <span style={{ marginLeft: 'auto', fontSize: 12, color: 'var(--muted)' }}>
@@ -546,7 +558,7 @@ export default function ChainConsole(p: ChainConsoleProps) {
               )}
               <div className="sec-title">TAG 因果链</div>
               <MemoryTree
-                nodes={p.nodes} selectedId={p.selectedId} onSelect={p.onSelectNode}
+                nodes={p.nodes} selectedId={p.selectedId} onSelect={selectNode}
               />
               <SemanticEditBox models={p.models} onSubmit={p.onSemanticEdit} />
             </div>
@@ -559,9 +571,9 @@ export default function ChainConsole(p: ChainConsoleProps) {
               {hints.map((h) => (
                 <div
                   className="hint-item" key={h.id}
-                  onClick={() => { p.onSelectNode?.(h.id); setSideTab('detail'); }}
+                  onClick={() => selectNode(h.id)}
                 >
-                  <b className="ic-inline">{IconScope} {h.title}</b>
+                  <b className="ic-inline">{IconScope} {tagLabel(tagOf, h.id)} · {h.title}</b>
                   <p style={{ color: 'var(--muted)', marginTop: 5 }}>{h.body}</p>
                 </div>
               ))}
@@ -577,18 +589,37 @@ export default function ChainConsole(p: ChainConsoleProps) {
               </div>
             </div>
           )}
+          {sideTab === 'mistakes' && (
+            <div className="side-page on">
+              {mistakes.length === 0 && (
+                <div className="empty">暂无记错节点<br />
+                  <span style={{ fontSize: 12 }}>曾记错已纠正的节点会收在这里</span></div>
+              )}
+              {mistakes.map((n) => (
+                <div
+                  className="hint-item" key={n.id}
+                  onClick={() => selectNode(n.id)}
+                >
+                  <b>{tagLabel(tagOf, n.id)} · {n.title}
+                    <span className="mem-badge" title="曾记错已纠正">!</span></b>
+                  <p style={{ color: 'var(--muted)', marginTop: 5 }}>
+                    {n.keys.length ? n.keys.join(' · ') : n.body}</p>
+                </div>
+              ))}
+            </div>
+          )}
           {sideTab === 'log' && (
             <div className="side-page on">
               {p.nodes.length === 0 && <div className="empty">暂无节点日志</div>}
-              {p.nodes.map((n, i) => (
+              {p.nodes.map((n) => (
                 <div
                   className="log-item" key={n.id}
-                  onClick={() => { p.onSelectNode?.(n.id); setSideTab('detail'); }}
+                  onClick={() => selectNode(n.id)}
                 >
                   <span className={`log-dot${n.kind.includes('RAG') ? ' rag' : ''}`} />
                   <div style={{ minWidth: 0 }}>
                     <b style={{ fontSize: 12 }}>
-                      {n.kind.includes('起点') ? 'origin' : `TAG#${i}`} · {n.kind}
+                      {tagLabel(tagOf, n.id)} · {n.kind}
                     </b>
                     <div style={{ fontSize: 13, marginTop: 2 }}>{n.title}</div>
                     <div style={{ fontSize: 11.5, color: 'var(--muted)', marginTop: 3 }}>

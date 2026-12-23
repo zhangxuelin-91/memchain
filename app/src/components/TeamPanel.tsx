@@ -2,7 +2,7 @@
 // 把本机对话/记忆快照发布到房间；成员填队长机地址+邀请码，经本机
 // sidecar 代理登记加入并拉取镜像（只读展示，导入才落本机，不冒充
 // 本机数据）。房间在队长机 sidecar 内存里，重启即失效——界面明说。
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import * as api from '../lib/api';
 import type { TeamEvent, TeamSnapshot, TeamSnapshotSession } from '../lib/types';
 import { useAppStore } from '../store/useAppStore';
@@ -27,7 +27,39 @@ export default function TeamPanel() {
   const [events, setEvents] = useState<TeamEvent[]>([]);
   const [taskTitle, setTaskTitle] = useState('');
   const [openMirrorId, setOpenMirrorId] = useState<string | null>(null);
-  const [imported, setImported] = useState<Set<string>>(new Set());
+  // 已导入标记持久化：组件重挂/刷新后不重复导入同一镜像对话
+  const [imported, setImported] = useState<Set<string>>(() => {
+    try {
+      const raw = localStorage.getItem('memchain-team-imported');
+      return new Set(raw ? JSON.parse(raw) as string[] : []);
+    } catch { return new Set(); }
+  });
+  const markImported = (key: string) => setImported((prev) => {
+    const next = new Set(prev).add(key);
+    try {
+      localStorage.setItem(
+        'memchain-team-imported', JSON.stringify([...next].slice(-200)));
+    } catch { /* 存不下只影响跨刷新防重 */ }
+    return next;
+  });
+  // 同步防重复点击：busy state 是异步的，双击/连按回车在
+  // 重渲染前能进来两次（建两间房/分派两条任务），ref 先拦
+  const busyRef = useRef(false);
+  const run = async (fn: () => Promise<void>) => {
+    if (busyRef.current) return;
+    busyRef.current = true;
+    setBusy(true);
+    try { await fn(); } finally {
+      busyRef.current = false;
+      setBusy(false);
+    }
+  };
+  // 导入中断续传进度（按镜像对话 id）：失败重试从断点续，
+  // 不新建第二个半截对话、不重复写已导入消息
+  const importProgress = useRef(new Map<string, {
+    sessionId: string; msgIndex: number; nodeIndex: number;
+    idMap: Map<string, string>;
+  }>());
 
   /** 队长发布镜像：本机全部对话（消息+记忆节点）打包推到房间 */
   const publish = async (code: string) => {
@@ -66,8 +98,7 @@ export default function TeamPanel() {
     return snapSessions.length;
   };
 
-  const create = async () => {
-    setBusy(true);
+  const createImpl = async () => {
     setError(null);
     try {
       const r = await api.teamCreate();
@@ -85,10 +116,11 @@ export default function TeamPanel() {
         : r.hint || '团队已创建，把邀请码发给成员');
     } catch (e) {
       setError(`建房失败：${errText(e)}`);
-    } finally { setBusy(false); }
+    }
   };
+  const create = () => run(createImpl);
 
-  const join = async () => {
+  const joinImpl = async () => {
     const url = captainUrl.trim().replace(/\/+$/, '');
     const code = joinCode.trim();
     if (!/^https?:\/\/.+/.test(url)) {
@@ -99,11 +131,20 @@ export default function TeamPanel() {
       setError('邀请码是队长给的 6 位数字。');
       return;
     }
-    setBusy(true);
     setError(null);
     try {
-      const memberId = s.team?.memberId
-        || `member-${Math.random().toString(36).slice(2, 8)}`;
+      // memberId 先落本地再加入：加入失败重试沿用同一 id，
+      // 不在队长成员名单里多出一个重复的我
+      let memberId = s.team?.memberId ?? '';
+      if (!memberId) {
+        try { memberId = localStorage.getItem('memchain-team-member') ?? ''; }
+        catch { memberId = ''; }
+      }
+      if (!memberId) {
+        memberId = `member-${Math.random().toString(36).slice(2, 8)}`;
+        try { localStorage.setItem('memchain-team-member', memberId); }
+        catch { /* 存不下时本次会话内仍由 team 状态保存 */ }
+      }
       const r = await api.teamMirror({ captainUrl: url, code, since: 0, memberId });
       s.setTeam({
         role: 'member', code, captainUrl: url, memberId,
@@ -113,14 +154,14 @@ export default function TeamPanel() {
       s.showNotice('已加入团队并拉取队长镜像');
     } catch (e) {
       setError(`没连上队长机：${errText(e)}。确认同一 WiFi、队长已建房且地址端口对。`);
-    } finally { setBusy(false); }
+    }
   };
+  const join = () => run(joinImpl);
 
   /** 刷新：队长查本机房间成员/事件；成员增量拉镜像与任务 */
-  const refresh = async () => {
+  const refreshImpl = async () => {
     const team = s.team;
     if (!team) return;
-    setBusy(true);
     setError(null);
     try {
       if (team.role === 'captain') {
@@ -141,25 +182,25 @@ export default function TeamPanel() {
       setError(team.role === 'captain'
         ? `房间读不到了：${errText(e)}。本地服务重启后房间会失效，重新建房生成新邀请码。`
         : `同步失败：${errText(e)}。队长机可能已关软件或房间失效，让队长重新建房。`);
-    } finally { setBusy(false); }
+    }
   };
+  const refresh = () => run(refreshImpl);
 
-  const republish = async () => {
+  const republishImpl = async () => {
     if (!s.team) return;
-    setBusy(true);
     setError(null);
     try {
       const n = await publish(s.team.code);
       s.showNotice(`镜像已更新发布（${n} 个对话），成员同步后可见`);
-      await refresh();
+      await refreshImpl();
     } catch (e) {
       setError(`镜像没发出去：${errText(e)}`);
-    } finally { setBusy(false); }
+    }
   };
+  const republish = () => run(republishImpl);
 
-  const assignTask = async () => {
+  const assignTaskImpl = async () => {
     if (!s.team || !taskTitle.trim()) return;
-    setBusy(true);
     setError(null);
     try {
       await api.teamPush({
@@ -168,43 +209,59 @@ export default function TeamPanel() {
       });
       setTaskTitle('');
       s.showNotice('任务已分派，成员同步后在团队页可见');
-      await refresh();
+      await refreshImpl();
     } catch (e) {
       setError(`分派失败：${errText(e)}`);
-    } finally { setBusy(false); }
+    }
   };
+  const assignTask = () => run(assignTaskImpl);
 
   /** 成员把镜像对话导入本机：新会话 + 消息 + 记忆节点（父链重映射） */
-  const importMirror = async (snap: TeamSnapshotSession) => {
-    setBusy(true);
+  const importMirrorImpl = async (snap: TeamSnapshotSession) => {
+    const importKey = `${s.team?.captainUrl ?? ''}|${s.team?.code ?? ''}`
+      + `|${snap.id}|${snap.updated}`;
+    if (imported.has(importKey)) return;
     setError(null);
     try {
-      const created = await api.createSession(`${snap.title}（团队镜像）`);
-      for (const m of snap.messages) {
-        await api.postMessage(created.id, m.role, m.text, m.meta ?? '团队镜像');
+      let prog = importProgress.current.get(importKey);
+      if (!prog) {
+        const created = await api.createSession(`${snap.title}（团队镜像）`);
+        prog = {
+          sessionId: created.id, msgIndex: 0, nodeIndex: 0,
+          idMap: new Map(),
+        };
+        importProgress.current.set(importKey, prog);
+        if (snap.goal) await api.patchSession(created.id, { goal: snap.goal });
       }
-      if (snap.goal) await api.patchSession(created.id, { goal: snap.goal });
-      const idMap = new Map<string, string>();
-      for (const n of snap.nodes) {
+      for (; prog.msgIndex < snap.messages.length; prog.msgIndex++) {
+        const m = snap.messages[prog.msgIndex];
+        await api.postMessage(prog.sessionId, m.role, m.text, m.meta ?? '团队镜像');
+      }
+      for (; prog.nodeIndex < snap.nodes.length; prog.nodeIndex++) {
+        const n = snap.nodes[prog.nodeIndex];
         const node = await api.createNode({
-          sessionId: created.id, title: n.title, body: n.body, kind: n.kind,
-          tags: n.tags, keys: n.keys, layer: n.layer, score: n.score,
-          parent: n.parent ? idMap.get(n.parent) ?? null : null,
+          sessionId: prog.sessionId, title: n.title, body: n.body,
+          kind: n.kind, tags: n.tags, keys: n.keys, layer: n.layer,
+          score: n.score,
+          parent: n.parent ? prog.idMap.get(n.parent) ?? null : null,
         });
-        idMap.set(n.id, node.id);
+        prog.idMap.set(n.id, node.id);
       }
+      importProgress.current.delete(importKey);
       await s.refreshSessions();
-      setImported((prev) => new Set(prev).add(snap.id));
+      markImported(importKey);
       s.showNotice(`「${snap.title}」已导入本机（${snap.messages.length} 条消息、${snap.nodes.length} 个记忆节点）`);
     } catch (e) {
-      setError(`导入失败：${errText(e)}`);
-    } finally { setBusy(false); }
+      // 进度保留：再点导入从断点续，不新建半截对话
+      setError(`导入中断：${errText(e)}。再点「导入到本机」会从断点续上，不会重复。`);
+    }
   };
+  const importMirror = (snap: TeamSnapshotSession) =>
+    run(() => importMirrorImpl(snap));
 
   const leave = () => {
     s.setTeam(null);
     setEvents([]);
-    setImported(new Set());
     s.showNotice('已退出团队协作（本机记录已清除，已导入的对话保留）');
   };
 
@@ -319,9 +376,10 @@ export default function TeamPanel() {
                       openMirrorId === snap.id ? null : snap.id)}
                   >{openMirrorId === snap.id ? '收起' : '查看'}</button>
                   <button
-                    className="chip-btn" disabled={busy || imported.has(snap.id)}
+                    className="chip-btn" disabled={busy || imported.has(`${team.captainUrl ?? ''}|${team.code}|${snap.id}|${snap.updated}`)}
                     onClick={() => void importMirror(snap)}
-                  >{imported.has(snap.id) ? '已导入本机' : '导入到本机'}</button>
+                  >{imported.has(`${team.captainUrl ?? ''}|${team.code}|${snap.id}|${snap.updated}`)
+                    ? '已导入本机' : '导入到本机'}</button>
                 </div>
                 {openMirrorId === snap.id && (
                   <div className="mirror-msgs">

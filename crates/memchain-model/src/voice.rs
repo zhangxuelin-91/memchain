@@ -3,13 +3,27 @@
 //! 同音词表纠错，转写模型挑选。sidecar 退役后由 Rust 直接服务。
 
 pub const VOICE_FIXED_TERMS: &[&str] = &[
-    "忆链", "MemChain", "链式记忆控制台", "TAG", "RAG", "SLC", "记错本",
-    "提示词优化", "多智能体协同", "DeepSeek", "DSH", "凌盾研习社", "济南职业学院",
+    "忆链",
+    "MemChain",
+    "链式记忆控制台",
+    "TAG",
+    "RAG",
+    "SLC",
+    "记错本",
+    "提示词优化",
+    "多智能体协同",
+    "DeepSeek",
+    "DSH",
+    "凌盾研习社",
+    "济南职业学院",
 ];
 
 const VOICE_VARIANTS: &[(&str, &[&str])] = &[
     ("忆链", &["记忆链", "一链", "意链", "亿链", "易链", "忆练"]),
-    ("MemChain", &["mem chain", "memory chain", "梦chain", "memchain"]),
+    (
+        "MemChain",
+        &["mem chain", "memory chain", "梦chain", "memchain"],
+    ),
     ("链式记忆控制台", &["链式控制台", "链式记忆控制太"]),
     ("记错本", &["记错版", "记错表"]),
     ("提示词优化", &["提示词优话", "提示词油画"]),
@@ -20,7 +34,7 @@ const VOICE_VARIANTS: &[(&str, &[&str])] = &[
 /// 组热词表：固定词 + 调用方 extra + 上下文里《》引号词与英文专名，去重封顶 40。
 pub fn voice_hotwords(context: &str, extra: &[String]) -> Vec<String> {
     let mut terms: Vec<String> = VOICE_FIXED_TERMS.iter().map(|s| s.to_string()).collect();
-    let mut push = |t: &str, terms: &mut Vec<String>| {
+    let push = |t: &str, terms: &mut Vec<String>| {
         let t = t.trim();
         if t.chars().count() >= 2 && t.chars().count() <= 24 && !terms.iter().any(|x| x == t) {
             terms.push(t.to_string());
@@ -88,9 +102,16 @@ pub fn correct_voice_text(text: &str) -> (String, Vec<String>) {
 pub fn pick_stt_model(models: &[String], base_url: &str) -> Option<String> {
     let hit = models.iter().find(|id| {
         let l = id.to_lowercase();
-        ["whisper", "transcribe", "asr", "paraformer", "sensevoice", "funasr"]
-            .iter()
-            .any(|k| l.contains(k))
+        [
+            "whisper",
+            "transcribe",
+            "asr",
+            "paraformer",
+            "sensevoice",
+            "funasr",
+        ]
+        .iter()
+        .any(|k| l.contains(k))
     });
     if let Some(m) = hit {
         return Some(m.clone());
@@ -136,7 +157,10 @@ mod tests {
             pick_stt_model(&["chat".into()], "https://api.openai.com/v1"),
             Some("whisper-1".into())
         );
-        assert_eq!(pick_stt_model(&["chat".into()], "https://api.deepseek.com/v1"), None);
+        assert_eq!(
+            pick_stt_model(&["chat".into()], "https://api.deepseek.com/v1"),
+            None
+        );
     }
 
     #[test]

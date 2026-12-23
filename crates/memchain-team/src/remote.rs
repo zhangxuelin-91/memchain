@@ -63,11 +63,35 @@ fn hint_of(v: &Value, fallback: &str) -> String {
 /// 成功回队长机响应原文（调用方取 state 落 kv、回 seq/events/members）。
 pub fn sync_from(captain_url: &str, code: &str, since: &str) -> Result<Value, RemoteError> {
     let base = captain_url.strip_suffix('/').unwrap_or(captain_url);
-    let d = get_json(&format!("{base}/api/team/pull?code={code}&since={since}"))?;
+    let encoded = percent_encode(code);
+    let d = get_json(&format!(
+        "{base}/api/team/pull?code={encoded}&since={since}"
+    ))?;
     if !ok_flag(&d) {
         return Err(RemoteError::new(502, hint_of(&d, "队长机同步失败")));
     }
+    // 队长重启/房间重建后 seq 从头计：since 比房间 seq 还大时
+    // 增量为空但并不代表已最新，自动以 since=0 全量重拉。
+    if seq_reset(&d, since) {
+        let d0 = get_json(&format!("{base}/api/team/pull?code={encoded}&since=0"))?;
+        if ok_flag(&d0) {
+            return Ok(d0);
+        }
+    }
     Ok(d)
+}
+
+/// 响应 seq 小于请求 since = 房间序号已重置（或事件被裁到
+/// since 之前由 truncated 标记，调用方同样应全量重拉）。
+fn seq_reset(d: &Value, since: &str) -> bool {
+    let since_n: f64 = since.parse().unwrap_or(0.0);
+    if since_n <= 0.0 {
+        return false;
+    }
+    match d.get("seq").and_then(Value::as_f64) {
+        Some(seq) => seq < since_n,
+        None => false,
+    }
 }
 
 /// mirror：先在队长机登记加入（成员名单才有我），再拉事件含
@@ -104,13 +128,23 @@ pub fn mirror(
         ));
     }
     let encoded = percent_encode(code);
-    let d = get_json(&format!("{base}/api/team/pull?code={encoded}&since={since}"))
-        .map_err(|e| RemoteError::new(500, e.hint))?;
+    let mut d = get_json(&format!(
+        "{base}/api/team/pull?code={encoded}&since={since}"
+    ))
+    .map_err(|e| RemoteError::new(500, e.hint))?;
     if !ok_flag(&d) {
         return Err(RemoteError::new(502, hint_of(&d, "队长机同步失败")));
     }
+    if seq_reset(&d, since) || d.get("truncated").and_then(Value::as_bool).unwrap_or(false) {
+        // 序号重置/事件裁剪：全量重拉，别把空增量当已最新
+        if let Ok(d0) = get_json(&format!("{base}/api/team/pull?code={encoded}&since=0")) {
+            if ok_flag(&d0) {
+                d = d0;
+            }
+        }
+    }
     let mut out = serde_json::Map::new();
-    for k in ["seq", "events", "members"] {
+    for k in ["seq", "events", "members", "truncated"] {
         if let Some(v) = d.get(k) {
             out.insert(k.to_string(), v.clone());
         }
@@ -126,8 +160,18 @@ fn percent_encode(s: &str) -> String {
     let mut out = String::new();
     for b in s.bytes() {
         match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'!' | b'~'
-            | b'*' | b'\'' | b'(' | b')' => out.push(b as char),
+            b'A'..=b'Z'
+            | b'a'..=b'z'
+            | b'0'..=b'9'
+            | b'-'
+            | b'_'
+            | b'.'
+            | b'!'
+            | b'~'
+            | b'*'
+            | b'\''
+            | b'('
+            | b')' => out.push(b as char),
             _ => out.push_str(&format!("%{b:02X}")),
         }
     }

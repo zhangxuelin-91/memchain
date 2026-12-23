@@ -43,8 +43,14 @@ export async function readAttachment(file: File): Promise<Attachment> {
     });
     return { id, name: file.name, size: file.size, kind, dataUrl };
   }
-  const raw = await file.text();
-  const truncated = raw.length > ATTACH_TEXT_MAX;
+  // 只读上限附近字节：几百 MB 文本文件不全量进内存再截断。
+  // 按字节多读 4 倍给多字节字符留量，字符口径仍卡 ATTACH_TEXT_MAX
+  const raw = await file.slice(0, ATTACH_TEXT_MAX * 4).text();
+  if (raw.includes('\0')) {
+    throw new Error(`「${file.name}」像是二进制文件，附件只支持文本类文件与图片`);
+  }
+  const truncated = raw.length > ATTACH_TEXT_MAX
+    || file.size > ATTACH_TEXT_MAX * 4;
   return {
     id, name: file.name, size: file.size, kind, truncated,
     content: truncated ? raw.slice(0, ATTACH_TEXT_MAX) : raw,
@@ -102,8 +108,10 @@ export function composeStoredText(
     if (a.kind === 'image') {
       parts.push(`【图片附件：${a.name}（${fmtSize(a.size)}）】`);
     } else {
-      // 正文含 ``` 时加长围栏，避免提前闭合
-      const fence = (a.content ?? '').includes('```') ? '````' : '```';
+      // 围栏比正文里最长反引号串再长一截，避免提前闭合
+      const longest = Math.max(0, ...[...(a.content ?? '')
+        .matchAll(/`+/g)].map((m) => m[0].length));
+      const fence = '`'.repeat(Math.max(3, longest + 1));
       parts.push(
         `【附件：${a.name}（${fmtSize(a.size)}${a.truncated ? '，已截断到 200K 字符' : ''}）】\n`
         + `${fence}\n${a.content ?? ''}\n${fence}`,
@@ -122,7 +130,10 @@ export interface MessageFold { title: string; body: string }
 export function splitMessageBlocks(
   text: string,
 ): { head: string; folds: MessageFold[] } {
-  const chunks = text.split(/\n\n(?=【(?:附件|引用)：)/);
+  // 只认生成块形态（附件块带（大小）】），用户正文里手写的
+  // 【附件：xxx】不误折叠
+  const chunks = text.split(
+    /\n\n(?=【附件：[^\n]*（[^\n]*）】|【引用：[^\n]*】)/);
   const folds: MessageFold[] = [];
   for (const chunk of chunks.slice(1)) {
     const nl = chunk.indexOf('\n');

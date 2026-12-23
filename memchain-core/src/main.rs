@@ -2089,6 +2089,14 @@ fn handle_plugins_import_local(req: &Json) -> Json {
 }
 
 fn decode_base64(text: &str) -> Result<Vec<u8>, String> {
+    // 前端 FileReader 常见形态 data:...;base64,xxxx 一并认
+    let text = match text.trim().strip_prefix("data:") {
+        Some(rest) => match rest.split_once(";base64,") {
+            Some((_, data)) => data,
+            None => return Err("tarball base64 数据损坏（data URL 缺 ;base64,）".to_string()),
+        },
+        None => text,
+    };
     fn val(c: u8) -> Option<u32> {
         match c {
             b'A'..=b'Z' => Some((c - b'A') as u32),
@@ -2100,8 +2108,17 @@ fn decode_base64(text: &str) -> Result<Vec<u8>, String> {
         }
     }
     let clean: Vec<u8> = text.bytes().filter(|c| !c.is_ascii_whitespace()).collect();
+    if clean.is_empty() {
+        return Err("tarball base64 数据为空，先选择 .tgz 离线包".to_string());
+    }
     if clean.len() % 4 != 0 {
         return Err("tarball base64 数据损坏（长度不对）".to_string());
+    }
+    // 填充符只能出现在最末尾 1-2 个（AB==CD==、AB=C 这类
+    // 中途填充是损坏数据，不能解出垃圾字节再报 gzip 错）
+    let pad_total = clean.iter().filter(|&&c| c == b'=').count();
+    if pad_total > 2 || clean[..clean.len() - pad_total].iter().any(|&c| c == b'=') {
+        return Err("tarball base64 数据损坏（填充符位置不对）".to_string());
     }
     let mut out = Vec::with_capacity(clean.len() / 4 * 3);
     for chunk in clean.chunks(4) {
@@ -2125,6 +2142,76 @@ fn decode_base64(text: &str) -> Result<Vec<u8>, String> {
         }
     }
     Ok(out)
+}
+
+/// 插件名 → plugins/ 下的安装目录名。普通安全名原样用；
+/// 含 `/`、`@` 等需清洗的名字（@scope/pkg）清洗后带名字
+/// sha256 前 8 位后缀，防 a/b 与 a_b、@scope/pkg 与
+/// _scope_pkg 撞同一目录互覆；"."/".."、Windows 保留名
+/// （CON/PRN/AUX/NUL/COM1..）、尾随点/空格一律走清洗+后缀，
+/// 绝不让目录名逃出 plugins/。
+fn plugin_install_dir_name(name: &str) -> String {
+    let plain = !name.is_empty()
+        && name.len() <= 100
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        && name != "."
+        && name != ".."
+        && !name.ends_with('.')
+        && !matches!(
+            name.split('.')
+                .next()
+                .unwrap_or("")
+                .to_ascii_uppercase()
+                .as_str(),
+            "CON"
+                | "PRN"
+                | "AUX"
+                | "NUL"
+                | "COM1"
+                | "COM2"
+                | "COM3"
+                | "COM4"
+                | "COM5"
+                | "COM6"
+                | "COM7"
+                | "COM8"
+                | "COM9"
+                | "LPT1"
+                | "LPT2"
+                | "LPT3"
+                | "LPT4"
+                | "LPT5"
+                | "LPT6"
+                | "LPT7"
+                | "LPT8"
+                | "LPT9"
+        );
+    if plain {
+        return name.to_string();
+    }
+    let mut cleaned: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    while cleaned.ends_with('.') || cleaned.ends_with(' ') {
+        cleaned.pop();
+    }
+    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
+        cleaned = "plugin".to_string();
+    }
+    if cleaned.len() > 80 {
+        cleaned.truncate(80);
+    }
+    let hash = memchain_update::sha256_hex(name.as_bytes());
+    format!("{cleaned}-{}", &hash[..8])
 }
 
 /// 归档字节落盘归位公共逻辑（tarball 离线包 / npm 下载 /
@@ -2172,31 +2259,47 @@ fn import_archive_bytes(
         Ok(i) => i,
         Err(e) => return err_status(400, e),
     };
-    let safe_name: String = insp
-        .validated
-        .name
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    let dest = base.join(&safe_name);
-    if dest.exists() {
-        if let Err(e) = std::fs::remove_dir_all(&dest) {
+    let dest = base.join(plugin_install_dir_name(&insp.validated.name));
+    // 落点必须是 plugins/ 的直接子目录：包名 ".."/"." 曾可让
+    // dest 指向数据目录本身、随后 remove_dir_all 删库（P0）。
+    if dest.parent() != Some(base.as_path()) {
+        let _ = std::fs::remove_dir_all(&tmp);
+        return err_status(400, "插件包名不合法，无法确定安装目录");
+    }
+    // 换装原子性：旧目录先挪备份，新目录归位+登记都成功才删
+    // 备份；登记失败回滚旧目录，不留「库里旧版、盘上新版」。
+    let backup = base.join(format!(
+        ".backup-{}-{}",
+        std::process::id(),
+        memchain_storage::now_ms()
+    ));
+    let had_old = dest.exists();
+    if had_old {
+        if let Err(e) = std::fs::rename(&dest, &backup) {
             let _ = std::fs::remove_dir_all(&tmp);
-            return err_status(500, format!("旧解包目录清理失败：{e}"));
+            return err_status(500, format!("旧解包目录备份失败：{e}"));
         }
     }
     if let Err(e) = std::fs::rename(&tmp, &dest) {
+        if had_old {
+            let _ = std::fs::rename(&backup, &dest);
+        }
         let _ = std::fs::remove_dir_all(&tmp);
         return err_status(500, format!("解包目录归位失败：{e}"));
     }
     let install_dir = dest.to_string_lossy().to_string();
-    register_inspection(req, &insp, source, &install_dir, category, extra)
+    let out = register_inspection(req, &insp, source, &install_dir, category, extra);
+    if matches!(out.get("ok"), Some(Json::Bool(true))) {
+        if had_old {
+            let _ = std::fs::remove_dir_all(&backup);
+        }
+    } else {
+        let _ = std::fs::remove_dir_all(&dest);
+        if had_old {
+            let _ = std::fs::rename(&backup, &dest);
+        }
+    }
+    out
 }
 
 /// `.tgz` 字节真导入（离线包与 npm 下载共用同一落盘归位口径）。
@@ -2246,9 +2349,23 @@ fn handle_plugins_import_tarball(req: &Json) -> Json {
     } else {
         return err_status(400, "先选择 .tgz 离线包");
     };
-    let source = pick_str(req, &b, &["source"]).unwrap_or_else(|| "tarball".to_string());
+    let source = pick_str(req, &b, &["source"]).unwrap_or_else(|| {
+        // 前端契约：带 fileName 时来源记 tarball:<文件名>
+        match pick_str(req, &b, &["fileName", "filename"]) {
+            Some(f) if !f.trim().is_empty() => format!("tarball:{}", f.trim()),
+            _ => "tarball".to_string(),
+        }
+    });
     let category = pick_str(req, &b, &["category"]);
-    import_tarball_bytes(req, &bytes, &source, category, &[])
+    // downloaded:false 明示本地包（前端 PluginImportResult 口径，
+    // 缺字段时前端默认 true 会误报「已下载」）
+    import_tarball_bytes(
+        req,
+        &bytes,
+        &source,
+        category,
+        &[("downloaded".into(), Json::Bool(false))],
+    )
 }
 
 /// npm 真安装：registry 解析 spec → 下载 tarball（integrity
@@ -3560,8 +3677,40 @@ fn team_rooms() -> &'static Mutex<TeamRooms> {
 }
 
 fn handle_team_create(req: &Json) -> Json {
+    let b = body_of(req);
+    let force = matches!(pick(req, &b, "force"), Some(Json::Bool(true)))
+        || matches!(pick(req, &b, "new"), Some(Json::Bool(true)));
     with_store(req, |store| {
         let now = memchain_storage::now_ms();
+        // 重复提交（双击/重试）防重：10 秒内刚建的房直接回原
+        // 邀请码，不再建新房把成员已加入的旧房孤儿化；明确
+        // force/new 或过了窗口才建新房。
+        if !force {
+            if let Ok(Some(raw)) = store.kv_get("team-room") {
+                if let Ok(prev) = Parser::parse(&raw) {
+                    let prev_code = prev.get("code").and_then(|v| v.as_str()).unwrap_or("");
+                    let prev_created =
+                        prev.get("created").and_then(|v| v.as_f64()).unwrap_or(0.0) as i64;
+                    if !prev_code.is_empty()
+                        && now - prev_created >= 0
+                        && now - prev_created < 10_000
+                        && team_rooms()
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .contains(prev_code)
+                    {
+                        return ok(vec![
+                            ("code".into(), Json::Str(prev_code.to_string())),
+                            ("reused".into(), Json::Bool(true)),
+                            (
+                                "hint".into(),
+                                Json::Str("成员在同一 WiFi 下填队长电脑 IP 与此邀请码加入".into()),
+                            ),
+                        ]);
+                    }
+                }
+            }
+        }
         let code = team_rooms()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -3608,6 +3757,7 @@ fn handle_team_join(req: &Json) -> Json {
                 Json::Arr(out.members.into_iter().map(Json::Str).collect()),
             ),
             ("seq".into(), Json::Num(out.seq.to_string())),
+            ("reconnected".into(), Json::Bool(out.reconnected)),
         ]),
         None => err_status(404, "邀请码不对或队长未建房"),
     }
@@ -3624,15 +3774,58 @@ fn handle_team_push(req: &Json) -> Json {
     };
     let member_id_json = pick(req, &b, "memberId").map(|v| v.to_line());
     let payload_json = pick(req, &b, "payload").map(|v| v.to_line());
-    let pushed = team_rooms().lock().unwrap_or_else(|e| e.into_inner()).push(
-        &code,
-        kind_json,
-        member_id_json,
-        payload_json,
-        memchain_storage::now_ms(),
-    );
+    // 幂等去重键：显式 clientEventId/idempotencyKey 优先；
+    // snapshot 按内容（除 at 外）去重，相同镜像重发不刷事件；
+    // task 按成员+标题 10 秒窗口去重（双击防重，过后可再发）。
+    let member = pick_str_or_empty(req, &b, "memberId");
+    let kind = pick_str_or_empty(req, &b, "type");
+    let (dedup_key, window_ms) = match pick_str(req, &b, &["clientEventId", "idempotencyKey"])
+        .filter(|k| !k.trim().is_empty())
+    {
+        Some(k) => (Some(format!("explicit:{member}:{}", k.trim())), None),
+        None if kind == "snapshot" => {
+            let key = match pick(req, &b, "payload") {
+                Some(Json::Obj(pairs)) => {
+                    let body: Vec<(String, Json)> =
+                        pairs.iter().filter(|(k, _)| k != "at").cloned().collect();
+                    Some(format!("snapshot:{member}:{}", Json::Obj(body).to_line()))
+                }
+                _ => None,
+            };
+            (key, None)
+        }
+        None if kind == "task" => {
+            let title = pick(req, &b, "payload")
+                .and_then(|p| p.get("title"))
+                .and_then(|t| t.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if title.is_empty() {
+                (None, None)
+            } else {
+                (Some(format!("task:{member}:{title}")), Some(10_000))
+            }
+        }
+        None => (None, None),
+    };
+    let pushed = team_rooms()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push_dedup(
+            &code,
+            kind_json,
+            member_id_json,
+            payload_json,
+            memchain_storage::now_ms(),
+            dedup_key,
+            window_ms,
+        );
     match pushed {
-        Some(seq) => ok(vec![("seq".into(), Json::Num(seq.to_string()))]),
+        Some((seq, deduped)) => ok(vec![
+            ("seq".into(), Json::Num(seq.to_string())),
+            ("deduped".into(), Json::Bool(deduped)),
+        ]),
         None => err_status(404, "房间不存在"),
     }
 }
@@ -3691,6 +3884,7 @@ fn handle_team_pull(req: &Json) -> Json {
             ),
             ("events".into(), Json::Arr(events)),
             ("state".into(), state),
+            ("truncated".into(), Json::Bool(out.truncated)),
         ])
     })
 }
@@ -4577,6 +4771,7 @@ fn handle_chat_complete(req: &Json, emit: &mut dyn FnMut(Json)) -> Json {
             .filter(|n| *n > 0.0)
             .map(|n| n as u32),
         include_usage: pick_bool(req, &body, "includeUsage").unwrap_or(false),
+        reasoning_effort: None,
     };
     let client = match client_for(req, &body, &provider_id) {
         Ok(c) => c,
@@ -6938,6 +7133,44 @@ mod tests {
         let v = req(r#"{"op":"memory.summarize","role":"user"}"#);
         assert_eq!(v.get("status"), Some(&Json::Num("400".into())));
     }
+    #[test]
+    fn plugin_install_dir_name_never_escapes_or_collides() {
+        // 普通名原样；危险名清洗+哈希后缀，绝不等于 ./..
+        assert_eq!(plugin_install_dir_name("demo-plugin"), "demo-plugin");
+        for evil in ["..", ".", "", "CON", "con.txt", "a.", "../evil", "/abs"] {
+            let d = plugin_install_dir_name(evil);
+            assert!(
+                d != "." && d != ".." && !d.contains('/') && !d.contains('\\'),
+                "{evil} -> {d}"
+            );
+        }
+        // 清洗撞名靠哈希后缀区分
+        assert_ne!(
+            plugin_install_dir_name("@scope/pkg"),
+            plugin_install_dir_name("_scope_pkg")
+        );
+        assert_ne!(
+            plugin_install_dir_name("a/b"),
+            plugin_install_dir_name("a_b")
+        );
+        assert_eq!(
+            plugin_install_dir_name("@scope/pkg"),
+            plugin_install_dir_name("@scope/pkg")
+        );
+    }
+
+    #[test]
+    fn decode_base64_strict_padding_and_data_url() {
+        assert_eq!(decode_base64("aGk=").unwrap(), b"hi");
+        assert_eq!(
+            decode_base64("data:application/gzip;base64,aGk=").unwrap(),
+            b"hi"
+        );
+        for bad in ["", "AB==CD==", "AB=C", "A===", "aGk", "####"] {
+            assert!(decode_base64(bad).is_err(), "{bad} 应拒绝");
+        }
+    }
+
     #[test]
     fn plugins_download_client_profile_load_ops() {
         let _guard = DATA_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());

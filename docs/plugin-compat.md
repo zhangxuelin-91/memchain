@@ -41,3 +41,14 @@ bundle 入口文件真实存在于包内、沙箱 `apply(ctx)` 真加载成功�
 npm/GitHub 已真下载落盘（见上表），与本地/.tgz 同一登记口径；
 旧登记级插件（install_dir 空）双面界面取不到代码，界面会提示
 重新真安装。
+
+## 本地 .tgz 真导入契约（后端）
+
+`POST /api/plugins/import-tarball {dataBase64, source?, category?, fileName?}`
+（或 core op `plugins.importTarball {path|dataBase64}`）：core 真解包
+（防穿越/链接/炸弹/重复与大小写撞名/文件目录冲突）→ 全量校验 →
+落盘 `plugins/<包名>`（清洗名带哈希后缀防撞目录，包名 `..` 等
+绝不逃出 plugins/）→ 登记；登记失败回滚旧目录，坏包不登记、
+不留解包目录。响应含 `name/version/source/installDir/hasClient/
+tools/downloaded:false`。sidecar 该路由请求体上限单独放宽到
+约 90M 字符（对应 core 64MB 包上限），超限回 413 人话。

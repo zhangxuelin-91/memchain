@@ -13,7 +13,14 @@ const ROLE_DESC = [
 export default function MultiPanel() {
   const s = useAppStore();
   const multi = s.multi;
+  const dupSlot = multi.slots.find(
+    (x, i) => x && multi.slots.indexOf(x) !== i);
   const setSlot = (i: number, slot: string) => {
+    // 重复模型拦截：同一模型配多个智能体只会重复花钱商讨
+    if (slot && multi.slots.some((x, j) => j !== i && x === slot)) {
+      s.showNotice('这个模型已经配给另一个智能体了，换一个不同的模型');
+      return;
+    }
     const slots = [...multi.slots] as typeof multi.slots;
     slots[i] = slot;
     s.setMulti({ ...multi, slots });
@@ -21,6 +28,10 @@ export default function MultiPanel() {
   const toggle = () => {
     if (!multi.enabled && !multi.slots[0]) {
       s.showNotice('先给主智能体选一个模型，再开启多智能体协同');
+      return;
+    }
+    if (!multi.enabled && dupSlot) {
+      s.showNotice('有智能体配了重复模型，先改成不同的模型再开启');
       return;
     }
     s.setMulti({ ...multi, enabled: !multi.enabled });
@@ -70,8 +81,13 @@ export default function MultiPanel() {
           >
             <option value="">{i === 0 ? '未选（必填）' : '未选（可不配）'}</option>
             {s.models.map((m) => (
-              <option key={m.id} value={m.id}>
+              <option
+                key={m.id} value={m.id}
+                disabled={multi.slots.some((x, j) => j !== i && x === m.id)}
+              >
                 {m.provider ? `${m.provider} · ` : ''}{m.name}
+                {multi.slots.some((x, j) => j !== i && x === m.id)
+                  ? '（已配给其他智能体）' : ''}
               </option>
             ))}
             {multi.slots[i] && !s.models.some((m) => m.id === multi.slots[i]) && (
@@ -91,6 +107,11 @@ export default function MultiPanel() {
           {[1, 2, 3, 5].map((n) => <option key={n} value={n}>{n} 轮</option>)}
         </select>
       </div>
+      {dupSlot && (
+        <div className="form-err" role="alert">
+          有智能体配了重复模型（{dupSlot}），改成不同的模型后才能开启协同。
+        </div>
+      )}
       <p className="mp-intro">
         只配主智能体时直接完成任务；配了副智能体才商讨。
         防幻觉、收敛等机制后台默认开启，不用手动管。

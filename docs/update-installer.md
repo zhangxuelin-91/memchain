@@ -83,8 +83,15 @@ node scripts/publish-update.mjs 0.4.0 "大改说明" \
   --installer-sha256 <安装包 sha256>
 ```
 
-之后的小更新默认沿用上一份 manifest 的 `installer`（旧壳用户
-没重装完弹窗不能消失）；确认不再需要时加 `--no-installer` 清掉。
+之后的小更新默认沿用旧 `installer`（旧壳用户没重装完弹窗
+不能消失）：publish 脚本同时查本地上一份与远端 manifest
+（远端回填过 installer 而本地没有时以远端为准，取版本高者、
+同版取远端），沿用前按同一口径校验 version/url/sha256，
+写坏中止发布不传播。远端查不到且本地也没有 installer 时
+默认中止（防覆盖远端回填），确属离线加 `--offline`；确认
+不再需要时加 `--no-installer` 清掉。新版本号必须高于本地
+与远端 manifest，否则中止。脚本测试：
+`node tests/publish-update.mjs`。
 
 ## sidecar 待接（薄层转发）
 

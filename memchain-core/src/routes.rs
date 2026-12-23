@@ -361,6 +361,7 @@ fn chat_complete(
         temperature,
         max_tokens: None,
         include_usage: false,
+        reasoning_effort: None,
     };
     client
         .chat_complete(model, &messages, &opts)
@@ -860,6 +861,9 @@ pub(crate) fn handle_app_health(req: &Json) -> Json {
                 "mail".into(),
                 Json::Bool(load_mail_cfg(&ctx.cred_path).is_some()),
             ),
+            // 能力位：本 core 消费 chat 的 MCP/Skill scope；
+            // 旧 core 无此字段，界面据此明说作用域未生效
+            ("chatScope".into(), Json::Bool(true)),
         ])
     })
 }
@@ -2240,9 +2244,141 @@ fn parse_chat_messages(b: &Json) -> Vec<ChatMessage> {
     }
 }
 
-/// chat 路由全链：校验 → 记忆注入（SLC 裁剪）→ 解析提供商 →
-/// 流式 delta 事件。校验/注入/解析失败 phase=pre（sidecar 回
-/// JSON 错误），上游失败 phase=stream（sidecar 回 SSE error）。
+/// 解析 chat 请求的 MCP/Skill 作用域 `scope:{mcp:[],skills:[]}`
+/// （界面开关真消费契约）。缺失/null = 旧客户端，不注入；
+/// 形状不对人话报错，不静默忽略让开关假生效。
+fn parse_chat_scope(b: &Json) -> Result<Option<(Vec<String>, Vec<String>)>, String> {
+    let scope = match b.get("scope") {
+        None | Some(Json::Null) => return Ok(None),
+        Some(v @ Json::Obj(_)) => v,
+        Some(_) => {
+            return Err(
+                "作用域 scope 形状不对：应为 {mcp:[名称], skills:[名称]}".to_string(),
+            )
+        }
+    };
+    let names = |key: &str| -> Result<Vec<String>, String> {
+        match scope.get(key) {
+            None | Some(Json::Null) => Ok(Vec::new()),
+            Some(Json::Arr(items)) => {
+                let mut out: Vec<String> = Vec::new();
+                for item in items {
+                    let name = item.as_str().map(|x| x.trim()).unwrap_or("");
+                    if name.is_empty() || name.chars().count() > 128 {
+                        return Err(format!(
+                            "作用域 scope.{key} 里有无效名称（空或过长），在对话作用域里检查后重试"
+                        ));
+                    }
+                    if !out.iter().any(|x| x == name) {
+                        out.push(name.to_string());
+                    }
+                }
+                if out.len() > 50 {
+                    return Err(format!(
+                        "作用域 scope.{key} 启用项太多（上限 50 个），关掉一些再发送"
+                    ));
+                }
+                Ok(out)
+            }
+            Some(_) => Err(format!(
+                "作用域 scope.{key} 应为名称数组，在对话作用域里检查后重试"
+            )),
+        }
+    };
+    Ok(Some((names("mcp")?, names("skills")?)))
+}
+
+/// 作用域注入文本：已启用 Skill 的 SKILL.md 正文（截断）+
+/// 已启用 MCP 服务器名单。名单对不上真实配置（服务器没添加/
+/// Skill 没检测到）直接报错明说，不让开关假生效、模型瞎编。
+/// 聊天通道尚无 MCP 工具调用环：注入里明说不可调用，
+/// 模型不得声称已使用 MCP 工具。
+fn chat_scope_system(
+    store: &Store,
+    ctx: &Ctx,
+    mcp: &[String],
+    skills: &[String],
+) -> Result<Option<String>, String> {
+    if mcp.is_empty() && skills.is_empty() {
+        return Ok(None);
+    }
+    let mut parts: Vec<String> = vec![
+        "以下是本会话作用域内启用的能力（未启用的 MCP/Skill 不在此列，不要声称能用）："
+            .to_string(),
+    ];
+    if !skills.is_empty() {
+        let home = std::env::var("HOME")
+            .or_else(|_| std::env::var("USERPROFILE"))
+            .unwrap_or_default();
+        let mut extra: Vec<PathBuf> = Vec::new();
+        if !ctx.workspace.is_empty() {
+            extra.push(Path::new(&ctx.workspace).join("custom-skills"));
+        }
+        if !ctx.data_dir.is_empty() {
+            extra.push(Path::new(&ctx.data_dir).join("skills"));
+        }
+        let (found, _) = memchain_skills::detect_skills(Path::new(&home), &extra);
+        let mut total = 0usize;
+        for name in skills {
+            let Some(sk) = found.iter().find(|x| &x.name == name) else {
+                return Err(format!(
+                    "本会话作用域启用了没检测到的 Skill「{name}」：到插件 → Skill 检测导入确认它在本机，或在对话右键 Skill 作用域里关掉它再发送"
+                ));
+            };
+            let text = std::fs::read_to_string(sk.path.join("SKILL.md"))
+                .map_err(|e| format!("Skill「{name}」的 SKILL.md 读不了（{e}），检查该目录后重试"))?;
+            // 单个 ≤6000 字、总计 ≤16000 字，防作用域把上下文撑爆
+            let budget = 6000usize.min(16000usize.saturating_sub(total));
+            if budget == 0 {
+                parts.push(format!("（Skill「{name}」因作用域注入总量上限未展开正文）"));
+                continue;
+            }
+            let body: String = text.chars().take(budget).collect();
+            total += body.chars().count();
+            let truncated = if text.chars().count() > budget {
+                "\n…（SKILL.md 已截断）"
+            } else {
+                ""
+            };
+            parts.push(format!(
+                "【Skill：{name}】按以下说明执行：\n{body}{truncated}"
+            ));
+        }
+    }
+    if !mcp.is_empty() {
+        let configured: Vec<String> = store
+            .kv_get("mcp-servers")
+            .ok()
+            .flatten()
+            .and_then(|raw| Parser::parse(&raw).ok())
+            .and_then(|v| v.as_arr().map(|a| a.to_vec()))
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|sv| {
+                sv.get("name")
+                    .and_then(|v| v.as_str())
+                    .map(|x| x.to_string())
+            })
+            .collect();
+        for name in mcp {
+            if !configured.iter().any(|x| x == name) {
+                return Err(format!(
+                    "本会话作用域启用了没添加的 MCP 服务器「{name}」：到设置 → 连接器添加它，或在对话右键 MCP 作用域里关掉它再发送"
+                ));
+            }
+        }
+        parts.push(format!(
+            "【MCP 作用域】本会话启用的 MCP 服务器：{}。注意：当前聊天通道还没有 MCP 工具调用能力，你不能真正调用这些服务器的工具，也不要声称已经调用；需要工具时如实说明，并给出不用工具也能做的部分。",
+            mcp.join("、")
+        ));
+    }
+    Ok(Some(parts.join("\n\n")))
+}
+
+/// chat 路由全链：校验 → 作用域注入 → 记忆注入（SLC 裁剪）→
+/// 解析提供商 → 流式 delta 事件。校验/注入/解析失败
+/// phase=pre（sidecar 回 JSON 错误），上游失败 phase=stream
+/// （sidecar 回 SSE error）。
 pub(crate) fn handle_chat_send(req: &Json, emit: &mut dyn FnMut(Json)) -> Json {
     let ctx = ctx_of(req);
     let b = body_of(req);
@@ -2271,8 +2407,40 @@ pub(crate) fn handle_chat_send(req: &Json, emit: &mut dyn FnMut(Json)) -> Json {
         _ => return pre_err(400, "消息不能为空".to_string()),
     };
     let mut messages = parse_chat_messages(&b);
+    // MCP/Skill 作用域：形状先校验，名单与注入在 with_store 内
+    let chat_scope = match parse_chat_scope(&b) {
+        Ok(v) => v,
+        Err(hint) => return pre_err(400, hint),
+    };
+    // 推理强度：low/high 转 reasoning_effort，medium/缺失不带
+    let reasoning_effort: Option<&'static str> = match b.get("effort") {
+        None | Some(Json::Null) => None,
+        Some(v) => match v.as_str() {
+            Some("low") => Some("low"),
+            Some("high") => Some("high"),
+            Some("medium") => None,
+            _ => {
+                return pre_err(
+                    400,
+                    "推理强度 effort 应为 low/medium/high，在模型菜单里重新选择".to_string(),
+                )
+            }
+        },
+    };
     let mut resolved_client: Option<OpenAiClient> = None;
     let prepared = with_store(req, |store| {
+        // 作用域注入排在记忆注入之前（开关决定本会话能用什么）
+        if let Some((mcp, skills)) = &chat_scope {
+            match chat_scope_system(store, &ctx, mcp, skills) {
+                Ok(Some(system)) => {
+                    let mut injected = vec![ChatMessage::new("system", system)];
+                    injected.extend(messages.clone());
+                    messages = injected;
+                }
+                Ok(None) => {}
+                Err(hint) => return http_err(400, hint),
+            }
+        }
         // 注入相关记忆（SLC 裁剪：最相关 5 条，按层截断，总量 ≤4000 字）
         if !matches!(b.get("useMemory"), Some(Json::Bool(false))) {
             let last_user = raw_messages
@@ -2376,6 +2544,7 @@ pub(crate) fn handle_chat_send(req: &Json, emit: &mut dyn FnMut(Json)) -> Json {
         temperature: None,
         max_tokens: None,
         include_usage: false,
+        reasoning_effort,
     };
     let stream_err = |hint: String| {
         http_body(
@@ -2391,19 +2560,37 @@ pub(crate) fn handle_chat_send(req: &Json, emit: &mut dyn FnMut(Json)) -> Json {
         Ok(c) => c,
         Err(e) => return stream_err(e.to_string()),
     };
+    let mut saw_content = false;
+    let mut saw_reasoning = false;
     for chunk in chunks {
         match chunk {
             Ok(c) => {
                 if !c.content.is_empty() {
+                    saw_content = true;
+                }
+                if !c.reasoning_content.is_empty() {
+                    saw_reasoning = true;
+                }
+                if !c.content.is_empty() || !c.reasoning_content.is_empty() {
                     emit(Json::Obj(vec![
                         ("ok".into(), Json::Bool(true)),
                         ("event".into(), s("delta")),
                         ("content".into(), s(c.content)),
+                        ("reasoningContent".into(), s(c.reasoning_content)),
                     ]));
                 }
             }
             Err(e) => return stream_err(e.to_string()),
         }
+    }
+    // 流正常结束却没有正文（只有思考或全空）不是成功：
+    // 如实报错，界面不能把空回复当已回答落库。
+    if !saw_content {
+        return stream_err(if saw_reasoning {
+            "模型只返回了思考内容、没有正文（可能被截断），换个模型或重试".to_string()
+        } else {
+            "模型返回了空回复（没有正文），检查模型或稍后重试".to_string()
+        });
     }
     http_ok(vec![("phase".into(), s("stream"))])
 }
@@ -2705,17 +2892,46 @@ pub(crate) fn handle_team_sync_from(req: &Json) -> Json {
     let since = js_number_text(b.get("since"));
     match memchain_team::remote::sync_from(&captain_url, &code, &since) {
         Ok(d) => with_store(req, |store| {
-            if let Some(state) = d.get("state").filter(|v| !v.is_null()) {
-                if let Err(e) = store.kv_set("frontend-state", &state.to_string()) {
-                    return store_err(e);
+            // 防旧覆盖新：同一队长+邀请码已同步到更高 seq 时，
+            // 迟到/重放的旧响应不再覆盖本机镜像状态。
+            let seq = d.get("seq").and_then(|v| v.as_f64());
+            let mut stale = false;
+            if let Some(seq) = seq {
+                if let Ok(Some(raw)) = store.kv_get("team-sync-meta") {
+                    if let Ok(meta) = Parser::parse(&raw) {
+                        let same = meta.get("captainUrl").and_then(|v| v.as_str())
+                            == Some(captain_url.as_str())
+                            && meta.get("code").and_then(|v| v.as_str()) == Some(code.as_str());
+                        let prev_seq = meta.get("seq").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                        stale = same && seq < prev_seq;
+                    }
+                }
+            }
+            let mut state_applied = false;
+            if !stale {
+                if let Some(state) = d.get("state").filter(|v| !v.is_null()) {
+                    if let Err(e) = store.kv_set("frontend-state", &state.to_string()) {
+                        return store_err(e);
+                    }
+                    state_applied = true;
+                }
+                if let Some(seq) = seq {
+                    let meta = Json::Obj(vec![
+                        ("captainUrl".into(), s(captain_url.clone())),
+                        ("code".into(), s(code.clone())),
+                        ("seq".into(), Json::Num(format!("{}", seq as i64))),
+                    ]);
+                    let _ = store.kv_set("team-sync-meta", &meta.to_line());
                 }
             }
             let mut pairs = vec![];
-            for k in ["seq", "events", "members"] {
+            for k in ["seq", "events", "members", "truncated"] {
                 if let Some(v) = d.get(k) {
                     pairs.push((k.to_string(), value_to_json(v)));
                 }
             }
+            pairs.push(("stale".into(), Json::Bool(stale)));
+            pairs.push(("stateApplied".into(), Json::Bool(state_applied)));
             http_ok(pairs)
         }),
         Err(e) => http_err(e.status as i64, e.hint),
@@ -2753,7 +2969,7 @@ pub(crate) fn handle_team_mirror(req: &Json) -> Json {
     match memchain_team::remote::mirror(&base, &code, member_id.as_deref(), &since) {
         Ok(d) => {
             let mut pairs = vec![];
-            for k in ["seq", "events", "members", "memberId"] {
+            for k in ["seq", "events", "members", "memberId", "truncated"] {
                 if let Some(v) = d.get(k) {
                     pairs.push((k.to_string(), value_to_json(v)));
                 }
@@ -4297,5 +4513,60 @@ mod tests {
             Some(400.0),
             "{v:?}"
         );
+    }
+
+    #[test]
+    fn chat_scope_parse_and_inject() {
+        // 缺失 = 旧客户端不注入；形状不对人话报错不静默
+        assert_eq!(parse_chat_scope(&Json::Obj(vec![])).unwrap(), None);
+        let bad = Parser::parse(r#"{"scope":{"mcp":"alpha"}}"#).unwrap();
+        assert!(parse_chat_scope(&bad).unwrap_err().contains("名称数组"));
+        let ok = Parser::parse(
+            r#"{"scope":{"mcp":["alpha","alpha"],"skills":["demo"]}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            parse_chat_scope(&ok).unwrap(),
+            Some((vec!["alpha".to_string()], vec!["demo".to_string()]))
+        );
+        // 注入：Skill 正文真进 system，MCP 名单校验对不上报错
+        let root = TempDir::new("chat-scope");
+        let skill_dir = root.0.join("ws/custom-skills/demo");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: demo\ndescription: 演示\n---\n先列提纲再回答。",
+        )
+        .unwrap();
+        let store = Store::open(&root.0.join("memchain.db")).unwrap();
+        store
+            .kv_set("mcp-servers", r#"[{"name":"alpha","command":"a"}]"#)
+            .unwrap();
+        let ctx = Ctx {
+            cred_path: String::new(),
+            data_dir: String::new(),
+            app_root: String::new(),
+            workspace: root.0.join("ws").to_string_lossy().to_string(),
+            code_version: String::new(),
+            shell_version: String::new(),
+            node_path: String::new(),
+        };
+        let sys = chat_scope_system(
+            &store,
+            &ctx,
+            &["alpha".to_string()],
+            &["demo".to_string()],
+        )
+        .unwrap()
+        .unwrap();
+        assert!(sys.contains("先列提纲再回答"), "{sys}");
+        assert!(sys.contains("alpha") && sys.contains("不能真正调用"), "{sys}");
+        let err = chat_scope_system(&store, &ctx, &["ghost".to_string()], &[])
+            .unwrap_err();
+        assert!(err.contains("没添加的 MCP"), "{err}");
+        let err = chat_scope_system(&store, &ctx, &[], &["ghost".to_string()])
+            .unwrap_err();
+        assert!(err.contains("没检测到的 Skill"), "{err}");
+        assert_eq!(chat_scope_system(&store, &ctx, &[], &[]).unwrap(), None);
     }
 }

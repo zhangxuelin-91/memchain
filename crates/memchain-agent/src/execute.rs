@@ -38,6 +38,10 @@ pub enum AgentError {
     NoMainSlot,
     /// 任务为空（sidecar 400）。
     EmptyTask,
+    /// 槽位配置不合法（重复模型/超过主+两副/空 provider 或
+    /// model，sidecar 400）：调用前拦下，不花冤枉调用费，
+    /// 也不拿同一模型冒充多智能体商讨。
+    BadSlots(String),
     /// 某一步模型调用失败；带 agent/phase 定位，message 为底层原因。
     Call {
         agent: String,
@@ -50,7 +54,7 @@ impl AgentError {
     /// 对外 HTTP 状态码口径：参数问题 400，调用失败 502。
     pub fn status_code(&self) -> u16 {
         match self {
-            AgentError::NoMainSlot | AgentError::EmptyTask => 400,
+            AgentError::NoMainSlot | AgentError::EmptyTask | AgentError::BadSlots(_) => 400,
             AgentError::Call { .. } => 502,
         }
     }
@@ -61,6 +65,7 @@ impl fmt::Display for AgentError {
         match self {
             AgentError::NoMainSlot => f.write_str("主智能体还没选模型：左侧「多智能体协同」里先选"),
             AgentError::EmptyTask => f.write_str("任务不能为空"),
+            AgentError::BadSlots(m) => f.write_str(m),
             AgentError::Call {
                 agent,
                 phase,
@@ -211,8 +216,35 @@ pub fn execute_multi_with_progress(
         .first()
         .and_then(|s| s.as_ref())
         .ok_or(AgentError::NoMainSlot)?;
-    if task.is_empty() {
+    if task.trim().is_empty() {
         return Err(AgentError::EmptyTask);
+    }
+    // 重复模型/超额槽位/空槽位在任何模型调用前拦截
+    {
+        let selected: Vec<&Slot> = slots.iter().filter_map(|s| s.as_ref()).collect();
+        if selected.len() > 3 {
+            return Err(AgentError::BadSlots(format!(
+                "多智能体最多主+两副共 3 个模型，收到 {} 个：去掉多余的再试",
+                selected.len()
+            )));
+        }
+        for (i, slot) in selected.iter().enumerate() {
+            if slot.provider_id.trim().is_empty() || slot.model.trim().is_empty() {
+                return Err(AgentError::BadSlots(
+                    "有智能体槽位没选完整模型：每个槽位都要选提供商和模型".to_string(),
+                ));
+            }
+            if selected[..i].iter().any(|prev| {
+                prev.provider_id.trim() == slot.provider_id.trim()
+                    && prev.model.trim() == slot.model.trim()
+            }) {
+                return Err(AgentError::BadSlots(format!(
+                    "多智能体不能重复选同一模型（{} / {}）：副智能体换一个不同模型再商讨",
+                    slot.provider_id.trim(),
+                    slot.model.trim()
+                )));
+            }
+        }
     }
     let subs: Vec<&Slot> = slots.iter().skip(1).filter_map(|s| s.as_ref()).collect();
     let (mode, _plan) = plan_multi(slots, mode, rounds);
@@ -220,6 +252,13 @@ pub fn execute_multi_with_progress(
     let call = |slot: &Slot, agent: &str, phase: &str, system: &str, user: &str| {
         caller
             .call(slot, system, user)
+            .and_then(|text| {
+                if text.trim().is_empty() {
+                    Err("模型返回了空回复（没有正文）".to_string())
+                } else {
+                    Ok(text)
+                }
+            })
             .map_err(|message| AgentError::Call {
                 agent: agent.to_string(),
                 phase: phase.to_string(),
@@ -605,6 +644,24 @@ mod tests {
         assert_eq!(e.status_code(), 502);
         assert!(e.to_string().contains("副智能体 1（商讨第 1 轮）"), "{e}");
         assert!(e.to_string().contains("401"));
+
+        // 重复模型/超 3 槽/空槽位调用前拦截（mock 一次都不该被调）
+        let counting = MockCaller::new(|_, _, _| Ok("x".into()));
+        for bad in [
+            slots(&["a / m1", "a / m1"]),
+            slots(&["a / m1", "b / m2", "a / m1"]),
+            slots(&["a / m1", "b / m2", "c / m3", "d / m4"]),
+            slots(&["a / m1", " / m2"]),
+            slots(&["a / m1", "b / "]),
+        ] {
+            let e = execute_multi(&counting, &bad, "discuss", 2, "t").unwrap_err();
+            assert_eq!(e.status_code(), 400, "{bad:?} -> {e}");
+            assert!(matches!(e, AgentError::BadSlots(_)), "{e}");
+        }
+        // 同提供商不同模型放行；空回复是失败不是假成功
+        let mock = MockCaller::new(|_, _, _| Ok("  ".into()));
+        let e = execute_multi(&mock, &slots(&["a / m1"]), "single", 1, "t").unwrap_err();
+        assert!(e.to_string().contains("空回复"), "{e}");
     }
 
     #[test]

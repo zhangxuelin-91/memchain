@@ -12,13 +12,165 @@ import type {
 
 export class ApiError extends Error {
   status: number;
-  /** sidecar 错误体 reason（如 mail_not_configured），界面据此给下一步引导 */
+  /** sidecar 错误体 reason（如 mail_not_configured），界面据此给下一步引导；
+   *  网络层失败为 'network'，主动中止/超时为 'aborted' */
   reason?: string;
-  constructor(message: string, status: number, reason?: string) {
+  /** 流式对话断流/报错前已收到的部分回复（界面可保留展示，不整段丢） */
+  partial?: string;
+  constructor(message: string, status: number, reason?: string, partial?: string) {
     super(message);
     this.status = status;
     this.reason = reason;
+    if (partial) this.partial = partial;
   }
+}
+
+// ---------- 离线重连监控（单例，退避探活，恢复后广播） ----------
+// 背景：启动时 health 失败一次界面就永久 offline，只能刷新页面。
+// 这里做 api 层单例监控：任一请求网络层失败（或 health 失败）即
+// 启动退避探活（1s→2s→…→30s 封顶，带抖动）；单 timer + 单在途
+// 探活，重复调用/重复失败不叠加轮询；浏览器 online 事件立即探
+// 一次（不等退避）；探活成功（或任一请求成功证明 sidecar 已回）
+// 广播 memchain:reconnected + 通知订阅者，界面据此把 conn 置
+// online 并重拉数据。探活走 health 本身，不经 note 逻辑防递归。
+export const RECONNECTED_EVENT = 'memchain:reconnected';
+export const DISCONNECTED_EVENT = 'memchain:disconnected';
+export type ConnState = 'unknown' | 'online' | 'offline';
+export interface ConnEvent { state: ConnState; health?: Health }
+
+/** 退避间隔（纯函数可测）：attempt 从 0 起，指数增长封顶 */
+export function reconnectDelayMs(
+  attempt: number, initialMs = 1000, maxMs = 30_000,
+): number {
+  const base = Math.min(maxMs, initialMs * 2 ** Math.max(0, attempt));
+  return Math.round(base * (0.8 + Math.random() * 0.4));
+}
+
+const connListeners = new Set<(e: ConnEvent) => void>();
+let connState: ConnState = 'unknown';
+let connTimer: ReturnType<typeof setTimeout> | null = null;
+let connProbing = false;
+let connAttempt = 0;
+let connListenersWired = false;
+let connProbe: (() => Promise<Health>) | null = null;
+let connInitialMs = 1000;
+let connMaxMs = 30_000;
+
+export function connectionState(): ConnState { return connState; }
+
+/** 订阅连接状态变化（恢复/断开）；返回取消订阅函数 */
+export function subscribeConnection(cb: (e: ConnEvent) => void): () => void {
+  connListeners.add(cb);
+  return () => { connListeners.delete(cb); };
+}
+
+function emitConn(state: ConnState, health?: Health): void {
+  const changed = connState !== state;
+  connState = state;
+  if (!changed) return; // 只在状态真变化时通知，防重复刷新
+  const ev: ConnEvent = { state, health };
+  for (const cb of [...connListeners]) {
+    try { cb(ev); } catch { /* 订阅者异常不挡监控 */ }
+  }
+  if (typeof window !== 'undefined' && changed) {
+    window.dispatchEvent(new CustomEvent(
+      state === 'online' ? RECONNECTED_EVENT : DISCONNECTED_EVENT,
+      { detail: ev },
+    ));
+  }
+}
+
+function scheduleProbe(delayMs?: number): void {
+  if (connTimer !== null || connProbing) return; // 已有轮询，不叠加
+  connTimer = setTimeout(() => {
+    connTimer = null;
+    void probeConnection();
+  }, delayMs ?? reconnectDelayMs(connAttempt, connInitialMs, connMaxMs));
+  // Node 测试环境别让探活 timer 吊住进程
+  (connTimer as { unref?: () => void }).unref?.();
+}
+
+async function probeConnection(): Promise<void> {
+  if (connProbing) return;
+  connProbing = true;
+  try {
+    const h = await (connProbe ?? (() => health(2500)))();
+    connAttempt = 0;
+    emitConn('online', h);
+  } catch {
+    connAttempt += 1;
+    emitConn('offline');
+    connProbing = false;
+    scheduleProbe();
+    return;
+  }
+  connProbing = false;
+}
+
+function wireBrowserEvents(): void {
+  if (connListenersWired || typeof window === 'undefined') return;
+  connListenersWired = true;
+  // 网络恢复：不等退避，立即探活（sidecar 是本机服务，online
+  // 只作加速信号，状态仍以探活结果为准）
+  window.addEventListener('online', () => {
+    if (connState !== 'offline') return;
+    connAttempt = 0;
+    if (connTimer !== null) { clearTimeout(connTimer); connTimer = null; }
+    void probeConnection();
+  });
+  window.addEventListener('offline', () => {
+    // 本机 sidecar 不依赖外网：不直接判离线，探一次确认
+    if (connState === 'online') void probeConnection();
+  });
+}
+
+/**
+ * 启动重连监控（幂等：重复调用不叠加轮询/监听）。
+ * opts 供测试注入探活与间隔；界面一般无参调用一次即可，
+ * 之后任何网络层失败也会自动启动。
+ */
+export function startConnectionMonitor(opts?: {
+  probe?: () => Promise<Health>;
+  initialDelayMs?: number;
+  maxDelayMs?: number;
+}): void {
+  if (opts?.probe) connProbe = opts.probe;
+  if (opts?.initialDelayMs) connInitialMs = opts.initialDelayMs;
+  if (opts?.maxDelayMs) connMaxMs = opts.maxDelayMs;
+  wireBrowserEvents();
+  if (connState === 'offline') scheduleProbe();
+}
+
+/** 网络层失败时内部调用：判离线 + 启动退避探活 */
+function noteNetworkFailure(): void {
+  wireBrowserEvents();
+  emitConn('offline');
+  scheduleProbe();
+}
+
+/** 任一请求成功证明 sidecar 已回：离线态下即恢复并广播 */
+function noteReachable(healthInfo?: Health): void {
+  if (connState !== 'offline') {
+    if (connState === 'unknown') connState = 'online';
+    return;
+  }
+  connAttempt = 0;
+  if (connTimer !== null) { clearTimeout(connTimer); connTimer = null; }
+  emitConn('online', healthInfo);
+}
+
+// ---------- 在途请求去重（幂等前端防重复点击） ----------
+// 同 key 请求在途时重复调用直接返回同一 Promise，不再发第二份
+// （建房/分派任务/多智能体/插件安装双击或连按回车只生效一次）。
+const inflight = new Map<string, Promise<unknown>>();
+export function dedupeInflight<T>(key: string, fn: () => Promise<T>): Promise<T> {
+  const cur = inflight.get(key);
+  if (cur) return cur as Promise<T>;
+  const p = fn().finally(() => {
+    if (inflight.get(key) === p) inflight.delete(key);
+  });
+  inflight.set(key, p);
+  return p;
 }
 
 function headers(init?: RequestInit): Headers {
@@ -29,26 +181,60 @@ function headers(init?: RequestInit): Headers {
   return h;
 }
 
+/** 错误体人话提取：hint > error > message（字符串或 {message}） */
+function hintOf(data: unknown): string {
+  if (!data || typeof data !== 'object') return '';
+  const d = data as Record<string, unknown>;
+  for (const k of ['hint', 'error', 'message']) {
+    const v = d[k];
+    if (typeof v === 'string' && v.trim()) return v.trim();
+    if (v && typeof v === 'object') {
+      const m = (v as Record<string, unknown>).message;
+      if (typeof m === 'string' && m.trim()) return m.trim();
+    }
+  }
+  return '';
+}
+
 export async function api<T>(path: string, init?: RequestInit): Promise<T> {
   let r: Response;
   try {
     r = await fetch(path, { ...init, headers: headers(init) });
   } catch (e) {
-    // 网络层失败（sidecar 没起/端口不通）与 HTTP 错误分开，界面据此降级
+    // 网络层失败（sidecar 没起/端口不通）与 HTTP 错误分开，界面据此降级；
+    // 真断连（非主动中止）启动重连监控，恢复后广播自动刷新
+    const aborted = e instanceof Error && e.name === 'AbortError';
+    if (!aborted) noteNetworkFailure();
     throw new ApiError(
-      e instanceof Error && e.name === 'AbortError'
+      aborted
         ? '请求超时：本地服务没有响应'
-        : '连不上本地服务（sidecar 未启动或端口不通）',
+        : '连不上本地服务（sidecar 未启动或端口不通），正在自动重连…',
       0,
+      aborted ? 'aborted' : 'network',
     );
   }
-  const data = (await r.json().catch(() => null)) as
-    | (T & { ok?: boolean; hint?: string; reason?: string })
-    | null;
-  if (!r.ok || (data && data.ok === false)) {
-    throw new ApiError(data?.hint || `请求失败 ${r.status}`, r.status, data?.reason);
+  // 先读文本再解析：非 JSON 错误体（代理 HTML/纯文本）也要把
+  // 原文片段带给用户，而不是只剩一个状态码
+  const text = await r.text().catch(() => '');
+  type ApiBody = T & { ok?: boolean; hint?: string; reason?: string };
+  let data: ApiBody | null = null;
+  if (text.trim()) {
+    try { data = JSON.parse(text) as ApiBody; } catch { data = null; }
   }
-  if (data == null) throw new ApiError(`请求失败 ${r.status}：响应不是 JSON`, r.status);
+  if (!r.ok || (data && data.ok === false)) {
+    const snippet = !data && text.trim()
+      ? `：${text.trim().replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').slice(0, 120)}`
+      : '';
+    throw new ApiError(
+      hintOf(data) || `请求失败 ${r.status}${snippet}`,
+      r.status, data?.reason,
+    );
+  }
+  noteReachable();
+  if (data == null) {
+    if (!text.trim()) return {} as T; // 204/空体成功不当错误
+    throw new ApiError(`请求失败 ${r.status}：响应不是 JSON`, r.status);
+  }
   return data;
 }
 
@@ -146,7 +332,14 @@ export async function health(timeoutMs = 3000): Promise<Health> {
   const c = new AbortController();
   const t = setTimeout(() => c.abort(), timeoutMs);
   try {
-    return await api<Health>('/api/health', { signal: c.signal });
+    const h = await api<Health>('/api/health', { signal: c.signal });
+    noteReachable(h);
+    return h;
+  } catch (e) {
+    // health 超时中止也算断连证据：启动退避重连（探活内部调用
+    // 时 scheduleProbe 因在途探活自动去重，不会叠加轮询）
+    noteNetworkFailure();
+    throw e;
   } finally {
     clearTimeout(t);
   }
@@ -288,12 +481,128 @@ export interface ChatTurn {
 }
 
 /**
- * /api/chat 流式对话：sidecar 转发上游 OpenAI 兼容 SSE（data: {...delta}）。
- * sessionId 传给 sidecar 做记忆作用域召回；无模型/无密钥等错误以 hint 抛出。
- * 返回完整回复文本；onDelta 收到增量（界面逐字上屏）。
+ * /api/chat SSE 解析器（纯逻辑可测）。
+ * sidecar 口径：data: {"choices":[{"delta":{"content":..}}]} 逐段，
+ * 出错时（哪怕已发过 delta）发 data: {"error":{"message":hint}}，
+ * 最后 data: [DONE]。旧解析把 error 事件当普通行吞掉，用户只看到
+ * 「模型没有返回内容」，真原因（密钥错/限流/上游断）全丢——这里
+ * error 事件、ok:false、非 JSON data 行都抛 ApiError 透传 hint，
+ * 并把已收到的部分回复挂在 error.partial 上供界面保留。
  */
+export interface ChatSseParser {
+  /** 喂一段文本（可任意切分，半行内部拼接）；出错抛 ApiError */
+  push: (chunk: string) => void;
+  /** 流结束时调用：处理无换行尾行；没收到 [DONE] 视为断流抛错 */
+  finish: () => string;
+  readonly full: string;
+  readonly done: boolean;
+}
+
+function deltaText(v: unknown): string {
+  if (typeof v === 'string') return v;
+  if (Array.isArray(v)) {
+    // 部分厂商 delta.content 是 part 数组 [{type:'text',text}]
+    return v.map((x) => {
+      if (typeof x === 'string') return x;
+      const o = x as Record<string, unknown> | null;
+      return typeof o?.text === 'string' ? o.text : '';
+    }).join('');
+  }
+  return '';
+}
+
+export function createChatSseParser(
+  onDelta: (delta: string, full: string) => void,
+): ChatSseParser {
+  let buf = '';
+  let full = '';
+  let done = false;
+  let eventName = '';
+  const emit = (delta: string) => {
+    if (!delta) return;
+    full += delta;
+    onDelta(delta, full);
+  };
+  const fail = (message: string, status = 502): never => {
+    throw new ApiError(message, status, undefined, full || undefined);
+  };
+  const handleData = (data: string) => {
+    if (!data || data === '[DONE]') {
+      if (data === '[DONE]') done = true;
+      return;
+    }
+    let j: Record<string, unknown>;
+    try {
+      j = JSON.parse(data) as Record<string, unknown>;
+    } catch {
+      return fail(`模型流返回了无法解析的内容：${data.slice(0, 120)}`);
+    }
+    if (eventName === 'error' || j.error != null || j.ok === false) {
+      fail(hintOf(j) || '模型调用失败（上游返回错误）',
+        typeof j.status === 'number' ? j.status : 502);
+    }
+    const choices = j.choices as
+      | { delta?: { content?: unknown }; message?: { content?: unknown } }[]
+      | undefined;
+    emit(deltaText(choices?.[0]?.delta?.content)
+      || deltaText(choices?.[0]?.message?.content));
+  };
+  const handleLine = (line: string) => {
+    const s = line.replace(/\r$/, '');
+    if (!s.trim()) { eventName = ''; return; }
+    if (s.startsWith(':')) return; // 心跳注释行
+    if (s.startsWith('event:')) { eventName = s.slice(6).trim(); return; }
+    if (s.startsWith('data:')) {
+      handleData(s.slice(5).trim());
+      return;
+    }
+    // 非 SSE 行（上游直出纯文本错误等）：不静默吞，透传原文
+    fail(`模型流返回了无法解析的内容：${s.trim().slice(0, 120)}`);
+  };
+  return {
+    get full() { return full; },
+    get done() { return done; },
+    push(chunk: string) {
+      if (done) return;
+      buf += chunk;
+      const lines = buf.split('\n');
+      buf = lines.pop() ?? '';
+      for (const line of lines) {
+        handleLine(line);
+        if (done) { buf = ''; return; }
+      }
+    },
+    finish() {
+      // 尾行可能没有换行符，旧解析直接丢掉最后一截回复
+      if (buf.trim()) handleLine(buf);
+      buf = '';
+      if (!done) {
+        fail(full
+          ? '模型回复中途断开（连接提前结束），已收到的部分在上方，重新发送可续问'
+          : '模型没有返回内容（连接提前结束），检查模型配置后重试');
+      }
+      return full;
+    },
+  };
+}
+
+/**
+ * /api/chat 流式对话：sidecar 转发上游 OpenAI 兼容 SSE。
+ * sessionId 传给 sidecar 做记忆作用域召回；无模型/无密钥等错误
+ * （含流中途 error 事件）以 ApiError 抛出，hint 原样透传，
+ * 已收到的部分回复在 error.partial。返回完整回复文本。
+ */
+/** 当前会话 MCP/Skill 作用域（开关真消费的契约：随 chat 发后端，
+ * core 校验名单、注入已启用 Skill 正文与 MCP 名单；未启用的不注入。
+ * 旧 core 不认此字段会忽略——界面靠 health.chatScope 明说降级） */
+export interface ChatScope { mcp: string[]; skills: string[] }
+
 export async function chatStream(args: {
   slot: string; sessionId: string; messages: ChatTurn[];
+  scope?: ChatScope;
+  /** 推理强度：low/high 随请求发后端转 reasoning_effort；
+   * medium 为默认不附加参数（兼容不认该字段的提供商） */
+  effort?: 'low' | 'medium' | 'high';
   onDelta: (delta: string, full: string) => void;
   signal?: AbortSignal;
 }): Promise<string> {
@@ -304,54 +613,79 @@ export async function chatStream(args: {
       headers: headers({ method: 'POST' }),
       body: JSON.stringify({
         slot: args.slot, sessionId: args.sessionId, messages: args.messages,
+        ...(args.scope ? { scope: args.scope } : {}),
+        ...(args.effort && args.effort !== 'medium'
+          ? { effort: args.effort } : {}),
       }),
       signal: args.signal,
     });
   } catch (e) {
+    const aborted = e instanceof Error && e.name === 'AbortError';
+    if (!aborted) noteNetworkFailure();
     throw new ApiError(
-      e instanceof Error && e.name === 'AbortError'
+      aborted
         ? '已停止生成'
-        : '连不上本地服务（sidecar 未启动或端口不通）',
+        : '连不上本地服务（sidecar 未启动或端口不通），正在自动重连…',
       0,
+      aborted ? 'aborted' : 'network',
     );
   }
   if (!r.ok) {
-    const d = (await r.json().catch(() => null)) as { hint?: string } | null;
-    throw new ApiError(d?.hint || `模型调用失败 ${r.status}`, r.status);
+    const text = await r.text().catch(() => '');
+    let d: unknown = null;
+    try { d = JSON.parse(text); } catch { /* 非 JSON 错误体走原文片段 */ }
+    throw new ApiError(
+      hintOf(d) || `模型调用失败 ${r.status}`
+        + (text.trim() ? `：${text.trim().slice(0, 120)}` : ''),
+      r.status,
+      (d as { reason?: string } | null)?.reason,
+    );
+  }
+  noteReachable();
+  // 200 但回 JSON（非流式错误/聚合响应）：别当 SSE 空流吞掉
+  if ((r.headers.get('content-type') ?? '').includes('application/json')) {
+    const d = (await r.json().catch(() => null)) as Record<string, unknown> | null;
+    if (!d || d.ok === false || d.error != null) {
+      throw new ApiError(hintOf(d) || '模型调用失败', 502);
+    }
+    const choices = d.choices as
+      | { message?: { content?: unknown } }[] | undefined;
+    const text = deltaText(choices?.[0]?.message?.content)
+      || (typeof d.content === 'string' ? d.content : '');
+    if (text) args.onDelta(text, text);
+    return text;
   }
   if (!r.body) throw new ApiError('模型没有返回内容流，检查模型配置后重试', 502);
 
   const reader = r.body.getReader();
   const dec = new TextDecoder();
-  let buf = '';
-  let full = '';
-  const emit = (delta: string) => {
-    if (!delta) return;
-    full += delta;
-    args.onDelta(delta, full);
-  };
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    buf += dec.decode(value, { stream: true });
-    const lines = buf.split('\n');
-    buf = lines.pop() ?? '';
-    for (const line of lines) {
-      const s = line.trim();
-      if (!s.startsWith('data:')) continue;
-      const data = s.slice(5).trim();
-      if (!data || data === '[DONE]') continue;
-      try {
-        const j = JSON.parse(data) as {
-          choices?: { delta?: { content?: string };
-                      message?: { content?: string } }[];
-        };
-        emit(j.choices?.[0]?.delta?.content
-          ?? j.choices?.[0]?.message?.content ?? '');
-      } catch { /* 半行/心跳行忽略，完整行下轮拼齐 */ }
+  const parser = createChatSseParser(args.onDelta);
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      parser.push(dec.decode(value, { stream: true }));
+      if (parser.done) {
+        await reader.cancel().catch(() => {});
+        break;
+      }
     }
+    parser.push(dec.decode());
+  } catch (e) {
+    if (e instanceof ApiError) throw e;
+    // 读流中途断开/被中止：人话 + 保留已收到部分，不抛裸 TypeError
+    const aborted = e instanceof Error && e.name === 'AbortError';
+    if (!aborted) noteNetworkFailure();
+    throw new ApiError(
+      aborted
+        ? '已停止生成'
+        : '模型回复中途断开（连接中断），已收到的部分在上方，重新发送可续问',
+      0,
+      aborted ? 'aborted' : 'network',
+      parser.full || undefined,
+    );
   }
-  return full;
+  return parser.finish();
 }
 
 // ---------- 提供商添加/编辑/删除 + 拉取模型 ----------
@@ -604,10 +938,12 @@ function toImportResult(d: Row): PluginImportResult {
 export async function importPluginNpm(
   spec: string, category?: string,
 ): Promise<PluginImportResult> {
-  const d = await post<Row>('/api/plugins/import-npm', {
-    spec: spec.trim(), category: category || undefined,
+  return dedupeInflight(`plugin-npm:${spec.trim()}`, async () => {
+    const d = await post<Row>('/api/plugins/import-npm', {
+      spec: spec.trim(), category: category || undefined,
+    });
+    return toImportResult(d);
   });
-  return toImportResult(d);
 }
 
 /**
@@ -617,10 +953,84 @@ export async function importPluginNpm(
 export async function importPluginGithub(
   spec: string, category?: string,
 ): Promise<PluginImportResult> {
-  const d = await post<Row>('/api/plugins/import-github', {
-    spec: spec.trim(), category: category || undefined,
+  return dedupeInflight(`plugin-github:${spec.trim()}`, async () => {
+    const d = await post<Row>('/api/plugins/import-github', {
+      spec: spec.trim(), category: category || undefined,
+    });
+    return toImportResult(d);
   });
-  return toImportResult(d);
+}
+
+/**
+ * 本地 .tgz 离线包真导入：文件字节真上传后端
+ * （POST /api/plugins/import-tarball {dataBase64}，core
+ * plugins.importTarball 真解包落盘登记），不再只在浏览器
+ * 校验后登记 manifest（旧路径 install_dir 为空，插件界面/
+ * 按 profile 加载全是坏的）。
+ * 大小上限 60MB：sidecar import-tarball 请求体上限 90M 字符，
+ * base64 膨胀 4/3，60MB 包编码后约 80M 字符仍在限内；
+ * core 解包上限 64MB。超了先在前端人话拦下，不等后端报错。
+ */
+export const PLUGIN_TGZ_MAX_BYTES = 60 << 20;
+
+export function validatePluginTarballFile(
+  file: { name: string; size: number },
+): void {
+  if (!/\.(tgz|tar\.gz)$/i.test(file.name)) {
+    throw new ApiError(
+      `「${file.name}」不是离线包：请选择 .tgz / .tar.gz 文件`, 400);
+  }
+  if (file.size === 0) {
+    throw new ApiError(`「${file.name}」是空文件，重新打包后再导入`, 400);
+  }
+  if (file.size > PLUGIN_TGZ_MAX_BYTES) {
+    throw new ApiError(
+      `离线包 ${(file.size / 1048576).toFixed(1)}MB 太大`
+      + `（上限 ${PLUGIN_TGZ_MAX_BYTES >> 20}MB），`
+      + '先精简包内文件（去掉 node_modules 等）再导入', 400);
+  }
+}
+
+function bytesToBase64(bytes: Uint8Array): string {
+  let bin = '';
+  for (let i = 0; i < bytes.length; i += 32768) {
+    bin += String.fromCharCode(...bytes.subarray(i, i + 32768));
+  }
+  return btoa(bin);
+}
+
+/** 上传 tarball 字节真导入（本地目录打包后也走这条） */
+export async function importPluginTarballBytes(
+  bytes: Uint8Array, source: string, category?: string,
+): Promise<PluginImportResult> {
+  if (bytes.length === 0) throw new ApiError('离线包是空的', 400);
+  if (bytes.length > PLUGIN_TGZ_MAX_BYTES) {
+    throw new ApiError(
+      `离线包过大（上限 ${PLUGIN_TGZ_MAX_BYTES >> 20}MB），`
+      + '先精简包内文件（去掉 node_modules 等）再导入', 400);
+  }
+  // gzip 魔数先验：选错文件（zip/普通 tar）给人话，不等后端报错
+  if (bytes[0] !== 0x1f || bytes[1] !== 0x8b) {
+    throw new ApiError(
+      '这个文件不是 gzip 压缩的 .tgz（魔数不对），'
+      + 'zip 包请先解压后用「本地插件文件夹」导入', 400);
+  }
+  return dedupeInflight(`plugin-tarball:${source}:${bytes.length}`, async () => {
+    const d = await post<Row>('/api/plugins/import-tarball', {
+      dataBase64: bytesToBase64(bytes),
+      source,
+      category: category || undefined,
+    });
+    return toImportResult(d);
+  });
+}
+
+export async function importPluginTarball(
+  file: File, category?: string,
+): Promise<PluginImportResult> {
+  validatePluginTarballFile(file);
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  return importPluginTarballBytes(bytes, `tarball:${file.name}`, category);
 }
 
 export interface PluginClientInfo {
@@ -781,8 +1191,11 @@ export async function testMcpServer(sv: McpServer): Promise<string> {
 // ---------- 团队协作（局域网：队长建房，成员凭邀请码同步） ----------
 
 export async function teamCreate(): Promise<{ code: string; hint: string }> {
-  const d = await post<{ code: string; hint?: string }>('/api/team/create', {});
-  return { code: str(d.code), hint: str(d.hint) };
+  // 双击建房只建一间：在途重复调用返回同一结果
+  return dedupeInflight('team-create', async () => {
+    const d = await post<{ code: string; hint?: string }>('/api/team/create', {});
+    return { code: str(d.code), hint: str(d.hint) };
+  });
 }
 
 export interface TeamPull {
@@ -826,10 +1239,22 @@ export interface MultiResult {
 export async function runMulti(args: {
   slots: string[]; task: string; rounds: number;
 }): Promise<MultiResult> {
-  const d = await post<MultiResult>('/api/multi', {
-    slots: args.slots, task: args.task, rounds: args.rounds, mode: 'auto',
-  });
-  return { mode: str(d.mode), steps: d.steps ?? [], final: str(d.final) };
+  // 重复模型拦截：同一 slot 配多个智能体只会重复花钱商讨，
+  // 按顺序去重；轮数夹到 1..5；同任务在途重复提交只跑一次
+  const slots = [...new Set(args.slots.map((x) => x.trim()).filter(Boolean))];
+  if (!slots.length) {
+    throw new ApiError('多智能体还没选模型：先给主智能体选一个', 400);
+  }
+  const rounds = Math.min(5, Math.max(1, Math.trunc(args.rounds) || 1));
+  return dedupeInflight(
+    `multi:${slots.join('|')}:${rounds}:${args.task}`,
+    async () => {
+      const d = await post<MultiResult>('/api/multi', {
+        slots, task: args.task, rounds, mode: 'auto',
+      });
+      return { mode: str(d.mode), steps: d.steps ?? [], final: str(d.final) };
+    },
+  );
 }
 
 // ---------- 更新（关于页：检查/应用/通道/更新源，sidecar 已有接口） ----------
@@ -1005,11 +1430,19 @@ export async function setPluginEnabled(
 export async function teamPush(args: {
   code: string; type: string; payload: unknown; memberId?: string;
 }): Promise<number> {
-  const d = await post<{ seq: number }>('/api/team/push', {
-    code: args.code, type: args.type, payload: args.payload,
-    memberId: args.memberId || 'captain',
-  });
-  return num(d.seq);
+  // 同内容在途去重：分派任务连按回车/双击只推一条事件
+  let payloadKey = '';
+  try { payloadKey = JSON.stringify(args.payload) ?? ''; } catch { payloadKey = ''; }
+  return dedupeInflight(
+    `team-push:${args.code}:${args.type}:${payloadKey}`,
+    async () => {
+      const d = await post<{ seq: number }>('/api/team/push', {
+        code: args.code, type: args.type, payload: args.payload,
+        memberId: args.memberId || 'captain',
+      });
+      return num(d.seq);
+    },
+  );
 }
 
 /**

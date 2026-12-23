@@ -16,13 +16,14 @@ import { IconChain, IconFile, IconWand } from './icons';
 export interface ComposerProps {
   goal?: string;
   permission: PermissionMode;
-  promptOpt: boolean;
   models: ModelOption[];
   modelId: string | null;
   effort: EffortLevel;
   busy?: boolean;
-  /** 返回 false = 未受理（离线/忙），输入框保留原文与附件不清空 */
-  onSend?: (text: string, attachments: Attachment[]) => boolean | void;
+  /** 返回/Promise 解析 false = 未受理或落库失败，输入框保留原文与附件不清空；
+   * 只有确认受理（用户消息已落库）才清输入 */
+  onSend?: (text: string, attachments: Attachment[]) =>
+    boolean | void | Promise<boolean | void>;
   /** 回退上一轮，返回原文放回输入框（null=无可回退） */
   onRollback?: () => Promise<string | null>;
   /** @ 引用候选（会话/记忆节点由上层给，文件懒加载） */
@@ -31,7 +32,6 @@ export interface ComposerProps {
   /** 外部插入文本（如右栏文件页「引用」），nonce 变化时插入光标处 */
   insertRequest?: { text: string; nonce: number } | null;
   onPermissionChange?: (mode: PermissionMode) => void;
-  onPromptOptChange?: (on: boolean) => void;
   onModelChange?: (id: string) => void;
   onEffortChange?: (effort: EffortLevel) => void;
   /** 语音识别状态/失败提示 */
@@ -82,6 +82,59 @@ export default function Composer(p: ComposerProps) {
   const [menu, setMenu] = useState<'perm' | 'model' | null>(null);
   const [confirmFull, setConfirmFull] = useState(false);
   const permRef = useRef<HTMLButtonElement>(null);
+  const modelRef = useRef<HTMLButtonElement>(null);
+  const menuRef = useRef<HTMLDivElement>(null);
+  // 弹层定位：锚点上方/下方按剩余空间翻转，左右钳制在视口内
+  const [menuPos, setMenuPos] = useState<React.CSSProperties>({});
+  const placeMenu = (kind: 'perm' | 'model') => {
+    const anchor = kind === 'perm' ? permRef.current : modelRef.current;
+    if (!anchor) return;
+    const r = anchor.getBoundingClientRect();
+    const width = Math.min(kind === 'perm' ? 260 : 400, innerWidth - 16);
+    const estH = kind === 'perm' ? 240 : 360;
+    const below = innerHeight - r.bottom - 16;
+    const above = r.top - 16;
+    const left = Math.max(8, Math.min(r.left, innerWidth - width - 8));
+    setMenuPos(below >= Math.min(estH, 220) || below >= above
+      ? { left, top: r.bottom + 8, width, maxHeight: Math.max(120, below) }
+      : { left, bottom: innerHeight - r.top + 8, width, maxHeight: Math.max(120, above) });
+  };
+  const openMenu = (kind: 'perm' | 'model') => {
+    if (menu === kind) { setMenu(null); return; }
+    placeMenu(kind);
+    setMenu(kind);
+  };
+  // 滚动/resize 重定位（锚点移出视口则关闭）；点外部/Esc 关闭
+  useEffect(() => {
+    if (!menu) return;
+    const reposition = () => {
+      const anchor = menu === 'perm' ? permRef.current : modelRef.current;
+      if (!anchor) { setMenu(null); return; }
+      const r = anchor.getBoundingClientRect();
+      if (r.bottom < 0 || r.top > innerHeight) { setMenu(null); return; }
+      placeMenu(menu);
+    };
+    const onDown = (e: PointerEvent) => {
+      const el = e.target as Node;
+      if (menuRef.current?.contains(el)
+        || permRef.current?.contains(el) || modelRef.current?.contains(el)) return;
+      setMenu(null);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setMenu(null);
+    };
+    addEventListener('resize', reposition);
+    addEventListener('scroll', reposition, true);
+    document.addEventListener('pointerdown', onDown);
+    document.addEventListener('keydown', onKey);
+    return () => {
+      removeEventListener('resize', reposition);
+      removeEventListener('scroll', reposition, true);
+      document.removeEventListener('pointerdown', onDown);
+      document.removeEventListener('keydown', onKey);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [menu]);
   const modelName = p.models.find((m) => m.id === p.modelId)?.name
     ?? slotModelName(p.modelId);
   const voiceBaseRef = useRef('');
@@ -93,6 +146,11 @@ export default function Composer(p: ComposerProps) {
     context: p.voiceContext, online: p.voiceOnline,
   });
   const toggleVoice = () => {
+    // 转写中点麦克风不重置拼接基线：基线是录音开始时的原文，
+    // 重置成当前框内文字（已含实时识别）会让转写/重试结果
+    // 拼出重复段。只交给 voice 给「等出字」提示，基线不动，
+    // 之后点「重新转写」仍按原基线 + 转写结果拼接。
+    if (voice.transcribing) { voice.toggle(); return; }
     if (!voice.recording) {
       voiceBaseRef.current = text.trim() ? `${text.replace(/\s+$/, '')} ` : '';
     }
@@ -104,14 +162,20 @@ export default function Composer(p: ComposerProps) {
   const undoRef = useRef('');
   const lastOptimizedRef = useRef('');
   const optimizingRef = useRef(false);
+  const [optimizing, setOptimizing] = useState(false);
   const textRef = useRef('');
   textRef.current = text;
   // Avery 2026-12-23：不再停顿自动优化，单击优化按钮才在输入框内优化
   const runOptimize = () => {
     const v = text.trim();
     if (!v) { p.onNotice?.('先输入内容，再点优化'); return; }
-    if (v.startsWith('/') || v.includes('【目标】') || optimizingRef.current) return;
+    if (optimizingRef.current) return;
+    if (v.startsWith('/') || v.includes('【目标】')) {
+      p.onNotice?.('斜杠命令/目标条内容不做优化，先改成普通需求再点优化');
+      return;
+    }
     optimizingRef.current = true;
+    setOptimizing(true);
     optimizePrompt(v, p.modelId)
       .then((r) => {
         if (textRef.current.trim() !== v) return;
@@ -122,15 +186,15 @@ export default function Composer(p: ComposerProps) {
       })
       .catch((e: unknown) => p.onNotice?.(
         `优化失败，原文保留在输入框：${e instanceof Error ? e.message : String(e)}`))
-      .finally(() => { optimizingRef.current = false; });
+      .finally(() => { optimizingRef.current = false; setOptimizing(false); });
   };
 
   const slashList = text.startsWith('/') && !text.includes(' ')
     ? SLASH_CMDS.filter(([c]) => c.startsWith(text)) : [];
   const runSlash = (cmd: string) => {
     setText('');
-    if (cmd === '/model') setMenu('model');
-    else if (cmd === '/permission') setMenu('perm');
+    if (cmd === '/model') openMenu('model');
+    else if (cmd === '/permission') openMenu('perm');
     else if (cmd === '/goal') p.onSetGoal?.();
     else if (cmd === '/fork') p.onFork?.();
     else if (cmd === '/compact') p.onCompact?.();
@@ -257,30 +321,48 @@ export default function Composer(p: ComposerProps) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [insertNonce]);
 
-  const doSend = () => {
-    const v = text.trim();
-    if (p.onSend?.(v, attachments) !== false) {
-      setText(''); setAttachments([]); setOptNote(null); setAtQuery(null);
-    }
-    setGate(null);
+  const [sending, setSending] = useState(false);
+  const doSend = async () => {
+    if (sending) return;
+    if (p.busy) { p.onNotice?.('上一条还在生成，等它回完再发（输入已保留）。'); return; }
+    const snapshotText = text;
+    const snapshotAtt = attachments;
+    setSending(true);
+    try {
+      const accepted = await p.onSend?.(snapshotText.trim(), snapshotAtt);
+      if (accepted !== false) {
+        // 只清已发送的那份：落库期间新打的字/新加的附件不误删
+        if (textRef.current === snapshotText) {
+          setText(''); setOptNote(null); setAtQuery(null);
+        }
+        const sentIds = new Set(snapshotAtt.map((a) => a.id));
+        setAttachments((prev) => prev.filter((a) => !sentIds.has(a.id)));
+        setGate(null);
+      }
+      // false = 未受理/落库失败：原文与附件原样保留，门控关掉可改了重发
+      else setGate(null);
+    } catch (e) {
+      setGate(null);
+      p.onNotice?.(`发送失败，输入已保留：${e instanceof Error ? e.message : String(e)}`);
+    } finally { setSending(false); }
   };
   const send = () => {
     const v = text.trim();
-    if ((!v && attachments.length === 0) || p.busy || gate) return;
+    if ((!v && attachments.length === 0) || p.busy || gate || sending) return;
     if (planOn && v) { setGate('plan'); return; }
     if (needsApproval(v)) { setGate('approval'); return; }
-    doSend();
+    void doSend();
   };
   /** Plan 批准后仍要过审批门；审批批准直接真发送 */
   const approveGate = (always = false) => {
     if (gate === 'plan') {
       if (needsApproval(text.trim())) { setGate('approval'); return; }
-      doSend();
+      void doSend();
     } else if (gate === 'approval') {
       if (always) {
         try { localStorage.setItem(apprAlwaysKey, '1'); } catch { /* 存不了就只批一次 */ }
       }
-      doSend();
+      void doSend();
     }
   };
   const rollback = async () => {
@@ -457,16 +539,20 @@ export default function Composer(p: ComposerProps) {
           >＋ 附件{attachments.length ? ` ${attachments.length}` : ''}</button>
           <button
             ref={permRef} className="chip-btn" id="permMenuBtn"
-            onClick={() => setMenu(menu === 'perm' ? null : 'perm')}
+            aria-haspopup="menu" aria-expanded={menu === 'perm'}
+            onClick={() => openMenu('perm')}
           >{PERMISSION_LABELS[p.permission]} ▾</button>
           <button
-            className={`chip-btn${p.promptOpt ? ' on' : ''}`} id="optBtn" type="button"
-            title="提示词优化：输入完或语音输入完后单击，在输入框内优化，可改可还原"
-            onClick={() => { p.onPromptOptChange?.(true); runOptimize(); }}
-          ><span className="opt-t" style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>{IconWand}优化</span><span className="sw" /></button>
+            className="chip-btn" id="optBtn" type="button"
+            disabled={optimizing}
+            aria-busy={optimizing}
+            title="提示词优化：输入完或语音输入完后单击，在输入框内优化，可改可还原（手动触发，不自动优化）"
+            onClick={runOptimize}
+          ><span className="opt-t" style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>{IconWand}{optimizing ? '优化中…' : '优化'}</span></button>
           <button
-            className="model-btn" id="modelBtn"
-            onClick={() => setMenu(menu === 'model' ? null : 'model')}
+            ref={modelRef} className="model-btn" id="modelBtn"
+            aria-haspopup="menu" aria-expanded={menu === 'model'}
+            onClick={() => openMenu('model')}
           >{modelName} ▾</button>
           {voice.recording && (
             <div id="voiceWave" aria-live="polite">
@@ -491,7 +577,7 @@ export default function Composer(p: ComposerProps) {
               </svg>)
             : MIC}</button>
           <button
-            id="sendBtn" aria-label="发送" className={p.busy ? 'busy' : ''} onClick={send}
+            id="sendBtn" aria-label="发送" className={p.busy || sending ? 'busy' : ''} onClick={send}
           >
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4"
               strokeLinecap="round" strokeLinejoin="round">
@@ -524,13 +610,7 @@ export default function Composer(p: ComposerProps) {
       <div className="hint">模型由你导入，忆链只负责记忆结构与协同</div>
 
       {menu === 'perm' && (
-        <div
-          className="perm-menu"
-          style={{
-            left: Math.max(8, permRef.current?.getBoundingClientRect().left ?? 8),
-            bottom: innerHeight - (permRef.current?.getBoundingClientRect().top ?? 0) + 8,
-          }}
-        >
+        <div className="perm-menu" role="menu" ref={menuRef} style={menuPos}>
           {(Object.keys(PERMISSION_LABELS) as PermissionMode[]).map((mode) => (
             <button
               key={mode} className={`dsh-row${p.permission === mode ? ' sel' : ''}`}
@@ -547,7 +627,7 @@ export default function Composer(p: ComposerProps) {
       )}
 
       {menu === 'model' && (
-        <div className="model-pop">
+        <div className="model-pop" role="menu" ref={menuRef} style={menuPos}>
           <div className="mp-list">
             {p.models.length === 0 && <div className="empty">未接入模型<br />在设置 → 模型中导入</div>}
             {p.models.map((m) => (

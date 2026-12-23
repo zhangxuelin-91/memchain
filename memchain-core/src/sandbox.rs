@@ -9,9 +9,16 @@
 //! | [`PermissionMode::Workspace`] 工作区内修改 | 仅 workspace 内 | 仅 workspace 内 | cwd 仅 workspace 内 |
 //! | [`PermissionMode::Full`] 完全权限 | 放行 | 放行 | 放行 |
 //!
-//! 「workspace 内」判定是组件级 `starts_with`（`ws-evil` 不是 `ws` 的子目录），
+//! 「workspace 内」判定是组件级前缀比较（`ws-evil` 不是 `ws` 的子目录），
 //! 且先词法归一化 `.`/`..`，再把最深的已存在祖先 `canonicalize` 后复查，
 //! 因此 `a/../../outside`、绝对路径、指向外部的符号链接都会被拦。
+//!
+//! Windows 等价形式一律视为同一路径：`canonicalize` 返回扩展路径
+//! `\\?\C:\...\workspace`（UNC 为 `\\?\UNC\server\share\...`），而前端/
+//! sidecar 传普通 `C:\...\workspace\文件`，裸 `Path::starts_with` 组件
+//! 比较必失败、连 workspace 本身都被拒。判定前先剥 verbatim 前缀，
+//! 盘符/UNC 与大小写、斜杠方向按 Windows 语义折叠比较；存入错误与
+//! 返回给调用方的路径也剥前缀，不把 `\\?\` 露给用户。
 
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -93,7 +100,9 @@ impl Sandbox {
     pub fn new(mode: PermissionMode, workspace: impl AsRef<Path>) -> CoreResult<Self> {
         let workspace = workspace.as_ref();
         fs::create_dir_all(workspace)?;
-        let workspace = fs::canonicalize(workspace)?;
+        // canonicalize 在 Windows 给 \\?\ 扩展路径，剥成普通形式存：
+        // 后续拼接/回显/错误信息都是用户看得懂的路径，判定另走等价比较。
+        let workspace = dunce_path(&fs::canonicalize(workspace)?);
         Ok(Self { mode, workspace })
     }
 
@@ -128,27 +137,30 @@ impl Sandbox {
         } else {
             self.workspace.join(path)
         };
-        let normalized = normalize_lexically(&joined);
+        let normalized = normalize_lexically(&dunce_path(&joined));
         if self.mode == PermissionMode::Workspace {
             // 先查词法结果（挡 .. 穿越与绝对路径），
             // 再查符号链接解析后的真实落点（挡链接逃逸）。
-            if !normalized.starts_with(&self.workspace) {
+            // 两查都走 verbatim/大小写/斜杠等价比较：canonicalize 的
+            // \\?\ 形式与普通绝对路径是同一目录，不能误拒。
+            if !starts_with_equivalent(&normalized, &self.workspace) {
                 return Err(self.outside(&normalized));
             }
             let real = resolve_existing_ancestor(&normalized);
-            if !real.starts_with(&self.workspace) {
+            if !starts_with_equivalent(&real, &self.workspace) {
                 return Err(self.outside(&real));
             }
-            // 返回真实落点：写文件时父目录创建/落盘都以它为准，避免链接绕行。
-            return Ok(real);
+            // 返回真实落点（剥 verbatim 前缀）：写文件时父目录创建/落盘
+            // 都以它为准，避免链接绕行，也不把 \\?\ 露给上层回显。
+            return Ok(dunce_path(&real));
         }
         Ok(normalized)
     }
 
     fn outside(&self, path: &Path) -> CoreError {
         CoreError::PathOutsideWorkspace {
-            path: path.to_path_buf(),
-            workspace: self.workspace.clone(),
+            path: dunce_path(path),
+            workspace: dunce_path(&self.workspace),
         }
     }
 
@@ -173,17 +185,17 @@ impl Sandbox {
     pub fn read_bytes(&self, path: &Path) -> CoreResult<Vec<u8>> {
         let p = self.resolve(path, false)?;
         let meta = fs::metadata(&p).map_err(|_| {
-            CoreError::InvalidInput(format!("文件不存在或不是文件：{}", p.display()))
+            CoreError::InvalidInput(format!("文件不存在或不是文件：{}", display_path(&p)))
         })?;
         if meta.is_dir() {
             return Err(CoreError::InvalidInput(format!(
                 "文件不存在或不是文件：{}",
-                p.display()
+                display_path(&p)
             )));
         }
         if meta.len() > MAX_READ_BYTES {
             return Err(CoreError::TooLarge {
-                path: p,
+                path: dunce_path(&p),
                 size: meta.len(),
                 limit: MAX_READ_BYTES,
             });
@@ -215,11 +227,107 @@ impl Sandbox {
     }
 }
 
+/// 剥 Windows 扩展路径前缀：`\\?\C:\x` → `C:\x`，
+/// `\\?\UNC\server\share\x` → `\\server\share\x`（正斜杠形式同理）。
+/// 只认盘符/UNC 两种可安全还原的形式，`\\?\Volume{...}` 原样保留。
+pub(crate) fn strip_verbatim_str(s: &str) -> String {
+    let has = |pre: &str| {
+        s.get(..pre.len())
+            .is_some_and(|p| p.eq_ignore_ascii_case(pre))
+    };
+    if has(r"\\?\UNC\") {
+        return format!(r"\\{}", &s[8..]);
+    }
+    if has("//?/UNC/") {
+        return format!("//{}", &s[8..]);
+    }
+    for pre in [r"\\?\", "//?/"] {
+        if s.starts_with(pre) {
+            let rest = &s[pre.len()..];
+            let mut ch = rest.chars();
+            if matches!(ch.next(), Some(c) if c.is_ascii_alphabetic())
+                && ch.next() == Some(':')
+            {
+                return rest.to_string();
+            }
+        }
+    }
+    s.to_string()
+}
+
+/// 路径的普通形式（剥 verbatim 前缀）。非 UTF-8 路径原样返回，
+/// 不做 lossy 转换以免破坏真实落盘路径。
+pub(crate) fn dunce_path(path: &Path) -> PathBuf {
+    match path.to_str() {
+        Some(s) => PathBuf::from(strip_verbatim_str(s)),
+        None => path.to_path_buf(),
+    }
+}
+
+/// 给用户看的路径文本：永不带 `\\?\` 前缀。
+pub(crate) fn display_path(path: &Path) -> String {
+    strip_verbatim_str(&path.to_string_lossy())
+}
+
+/// 等价比较键：剥 verbatim、统一斜杠、词法消解 `.`/`..` 后分段；
+/// 首段是根标记（盘符 `c:` / UNC `//` / POSIX `/` / 相对 ``），
+/// Windows 形式（或 Windows 宿主）全段大小写折叠。纯字符串实现，
+/// Linux 上也能测 Windows 路径字符串。
+fn comparable_key(path: &Path) -> Vec<String> {
+    let s = strip_verbatim_str(&path.to_string_lossy()).replace('\\', "/");
+    let bytes = s.as_bytes();
+    let (root, rest, win) = if bytes.len() >= 2
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes.len() == 2 || bytes[2] == b'/')
+    {
+        (format!("{}:", (bytes[0] as char).to_ascii_lowercase()), &s[2..], true)
+    } else if let Some(rest) = s.strip_prefix("//") {
+        ("//".to_string(), rest, true)
+    } else if let Some(rest) = s.strip_prefix('/') {
+        ("/".to_string(), rest, false)
+    } else {
+        (String::new(), s.as_str(), false)
+    };
+    let fold = win || cfg!(windows);
+    let mut segs: Vec<String> = vec![root.clone()];
+    for seg in rest.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                // UNC 的 server/share 两段不可被 .. 吃掉；
+                // 相对路径的 .. 保留（与绝对 base 比较自然不等）
+                let floor = if root == "//" { 3.min(segs.len()) } else { 1 };
+                if segs.len() > floor {
+                    segs.pop();
+                } else if root.is_empty() {
+                    segs.push("..".to_string());
+                }
+            }
+            _ => segs.push(if fold {
+                seg.to_lowercase()
+            } else {
+                seg.to_string()
+            }),
+        }
+    }
+    segs
+}
+
+/// 组件级前缀判定，verbatim/普通、大小写、斜杠方向等价
+/// （`C:\ws-evil` 仍不是 `C:\ws` 的子目录）。
+pub(crate) fn starts_with_equivalent(path: &Path, base: &Path) -> bool {
+    let (p, b) = (comparable_key(path), comparable_key(base));
+    p.len() >= b.len() && p[..b.len()] == b[..]
+}
+
 /// 词法归一化：消解 `.` 与 `..`，不访问文件系统（目标可尚不存在）。
 /// 根目录之上的 `..` 直接丢弃（与 `Path::canonicalize` 的落点一致）。
+/// verbatim 前缀先剥掉再分段，避免 Prefix 组件拼回怪异形式。
 pub(crate) fn normalize_lexically(path: &Path) -> PathBuf {
+    let dunced = dunce_path(path);
     let mut out = PathBuf::new();
-    for comp in path.components() {
+    for comp in dunced.components() {
         match comp {
             Component::CurDir => {}
             Component::ParentDir => {
@@ -462,5 +570,118 @@ mod tests {
         ws.write_bytes(Path::new("big.bin"), &big).unwrap();
         let err = ws.read_bytes(Path::new("big.bin")).unwrap_err();
         assert!(matches!(err, CoreError::TooLarge { .. }), "{err}");
+    }
+
+    #[test]
+    fn strip_verbatim_drive_unc_and_plain() {
+        assert_eq!(strip_verbatim_str(r"\\?\C:\Users\a\workspace"), r"C:\Users\a\workspace");
+        assert_eq!(
+            strip_verbatim_str(r"\\?\UNC\server\share\workspace"),
+            r"\\server\share\workspace"
+        );
+        assert_eq!(strip_verbatim_str("//?/C:/Users/a"), "C:/Users/a");
+        assert_eq!(strip_verbatim_str("//?/unc/server/share"), "//server/share");
+        // 普通路径与不可安全还原的 Volume 形式原样
+        assert_eq!(strip_verbatim_str(r"C:\Users\a"), r"C:\Users\a");
+        assert_eq!(strip_verbatim_str("/tmp/ws"), "/tmp/ws");
+        assert_eq!(strip_verbatim_str(r"\\?\Volume{abc}\x"), r"\\?\Volume{abc}\x");
+        assert_eq!(strip_verbatim_str("中文路径/文件.txt"), "中文路径/文件.txt");
+    }
+
+    #[test]
+    fn equivalent_prefix_verbatim_case_slash_unc() {
+        let ws = Path::new(r"\\?\C:\Users\Test\AppData\Roaming\MemChain\workspace");
+        // 普通绝对路径、大小写不同、正斜杠、workspace 本身都应在内
+        for p in [
+            r"C:\Users\Test\AppData\Roaming\MemChain\workspace",
+            r"C:\Users\Test\AppData\Roaming\MemChain\workspace\a.txt",
+            r"c:\users\test\appdata\roaming\memchain\workspace\sub\a.txt",
+            "C:/Users/Test/AppData/Roaming/MemChain/workspace/a.txt",
+            r"\\?\C:\Users\Test\AppData\Roaming\MemChain\workspace\a.txt",
+            r"C:\Users\Test\AppData\Roaming\MemChain\workspace\sub\..\a.txt",
+            r"C:\Users\Test\AppData\Roaming\MemChain\workspace\\.\a.txt",
+        ] {
+            assert!(starts_with_equivalent(Path::new(p), ws), "{p} 应在 workspace 内");
+        }
+        // 反过来 base 普通、path verbatim 同样成立
+        assert!(starts_with_equivalent(
+            Path::new(r"\\?\C:\ws\a.txt"),
+            Path::new(r"C:\ws")
+        ));
+        // UNC verbatim 与普通形式等价
+        assert!(starts_with_equivalent(
+            Path::new(r"\\server\share\ws\a.txt"),
+            Path::new(r"\\?\UNC\server\share\ws")
+        ));
+        assert!(starts_with_equivalent(
+            Path::new("//SERVER/SHARE/ws/a.txt"),
+            Path::new(r"\\server\share\ws")
+        ));
+    }
+
+    #[test]
+    fn equivalent_prefix_rejects_outside_sibling_and_escape() {
+        let ws = Path::new(r"C:\Users\Test\AppData\workspace");
+        for p in [
+            r"C:\Users\Test\AppData\workspace-evil\a.txt", // 同前缀兄弟目录
+            r"C:\Users\Test\AppData\other\a.txt",
+            r"C:\Users\Test\AppData\workspace\..\secret.txt", // .. 逃逸
+            r"D:\Users\Test\AppData\workspace\a.txt",          // 不同盘符
+            r"\\?\C:\Users\Test\AppData\workspace2\a.txt",
+            r"C:\Users\Test\AppData", // 父目录不是子目录
+        ] {
+            assert!(!starts_with_equivalent(Path::new(p), ws), "{p} 应在 workspace 外");
+        }
+        assert!(!starts_with_equivalent(
+            Path::new(r"\\server\share\ws-evil\a.txt"),
+            Path::new(r"\\server\share\ws")
+        ));
+        assert!(!starts_with_equivalent(
+            Path::new(r"\\other\share\ws\a.txt"),
+            Path::new(r"\\server\share\ws")
+        ));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn equivalent_prefix_posix_case_sensitive() {
+        assert!(starts_with_equivalent(
+            Path::new("/tmp/ws/a.txt"),
+            Path::new("/tmp/ws")
+        ));
+        assert!(!starts_with_equivalent(
+            Path::new("/tmp/WS/a.txt"),
+            Path::new("/tmp/ws")
+        ));
+        assert!(!starts_with_equivalent(
+            Path::new("/tmp/ws-evil/a.txt"),
+            Path::new("/tmp/ws")
+        ));
+    }
+
+    #[test]
+    fn outside_error_never_shows_verbatim_prefix() {
+        let root = TempDir::new("verbatim-err");
+        let ws = sandbox(PermissionMode::Workspace, &root);
+        let err = ws.outside(Path::new(r"\\?\C:\Users\Test\secret.txt"));
+        let text = err.to_string();
+        assert!(!text.contains(r"\\?\"), "错误信息不露 verbatim 前缀：{text}");
+        assert!(text.contains(r"C:\Users\Test\secret.txt"), "{text}");
+        assert_eq!(display_path(Path::new(r"\\?\UNC\s\share\a")), r"\\s\share\a");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn workspace_accepts_plain_and_verbatim_absolute_inside() {
+        let root = TempDir::new("win-abs");
+        let ws = sandbox(PermissionMode::Workspace, &root);
+        // workspace() 已是普通形式；普通绝对与 verbatim 绝对都放行
+        let plain = ws.workspace().join("plain.txt");
+        assert!(!plain.to_string_lossy().starts_with(r"\\?\"));
+        ws.write_file(&plain, "ok").unwrap();
+        let verbatim = PathBuf::from(format!(r"\\?\{}", plain.display()));
+        assert_eq!(ws.read_file(&verbatim).unwrap(), "ok");
+        // workspace 本身（默认 cwd/path 形式）放行
+        assert!(ws.resolve(ws.workspace(), true).is_ok());
     }
 }

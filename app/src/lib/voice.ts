@@ -40,6 +40,11 @@ function correctLocal(t: string): string {
   return out;
 }
 
+/** 单次录音上限（秒）：到点自动停止转写，防忘关录音把音频撑爆 */
+export const VOICE_MAX_SECONDS = 120;
+/** 录音字节上限：超了自动停止（转写请求体/内存保护） */
+export const VOICE_MAX_BYTES = 15 << 20;
+
 export interface VoiceInput {
   recording: boolean;
   /** 停止后转写接口处理中（波形区显示「转写中…」） */
@@ -80,11 +85,20 @@ export function useVoiceInput(args: {
   const browserFinalRef = useRef('');
   const srFailedRef = useRef('');
   const lastBlobRef = useRef<Blob | null>(null);
+  const mountedRef = useRef(true);
+  const cancelStartRef = useRef(false);
+  const transcribingRef = useRef(false);
+  const chunksBytesRef = useRef(0);
+  const srRestartsRef = useRef(0);
+  const srBaseRef = useRef('');
+  const srEndResolveRef = useRef<(() => void) | null>(null);
   const cbRef = useRef(args);
   cbRef.current = args;
 
   const cleanup = useCallback(() => {
     window.clearInterval(timerRef.current);
+    srEndResolveRef.current?.();
+    srEndResolveRef.current = null;
     streamRef.current?.getTracks().forEach((t) => t.stop());
     streamRef.current = null;
     ctxRef.current?.close().catch(() => {});
@@ -98,23 +112,48 @@ export function useVoiceInput(args: {
     setElapsed(0);
   }, []);
 
-  useEffect(() => () => {
-    try { recRef.current?.stop(); } catch { /* 已停 */ }
-    cleanup();
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      cancelStartRef.current = true;
+      try { recRef.current?.stop(); } catch { /* 已停 */ }
+      try {
+        if (mediaRef.current && mediaRef.current.state !== 'inactive') {
+          mediaRef.current.onstop = null;
+          mediaRef.current.stop();
+        }
+      } catch { /* 已停 */ }
+      cleanup();
+    };
   }, [cleanup]);
 
   /** 录音结束：转写接口优先，失败回退浏览器识别+纠错，录音保留可重试 */
   const finishWithBlob = useCallback(async (blob: Blob) => {
+    // 等浏览器识别把最后一句 final 送到再读（rec.stop 是异步的，
+    // 立刻读 browserFinal 会丢尾句）；最多等 600ms 不吊死
+    if (srEndResolveRef.current) {
+      await Promise.race([
+        new Promise<void>((r) => {
+          const prev = srEndResolveRef.current;
+          srEndResolveRef.current = () => { prev?.(); r(); };
+        }),
+        new Promise<void>((r) => setTimeout(r, 600)),
+      ]);
+    }
     lastBlobRef.current = blob.size > 0 ? blob : null;
     const hadBrowser = browserFinalRef.current.trim();
     const a = cbRef.current;
     cleanup();
+    if (!mountedRef.current) return;
     if (a.online && blob.size > 0) {
+      transcribingRef.current = true;
       setTranscribing(true);
       setLiveText('转写中…');
       try {
         const d = await transcribeAudio(
           blob, a.slot ?? '', a.sessionId ?? '', a.context ?? '');
+        if (!d.text.trim()) throw new Error('转写没识别出文字');
         a.onLiveText(d.text);
         a.onNotice(`转写完成（${d.model}，已带上下文热词${
           d.fixes?.length ? `，纠正 ${d.fixes.join('、')}` : ''}）`);
@@ -138,16 +177,21 @@ export function useVoiceInput(args: {
         setRetryText(`${msg} 录音还在，可重试。`);
         return;
       } finally {
-        setTranscribing(false);
-        setLiveText('');
+        transcribingRef.current = false;
+        if (mountedRef.current) {
+          setTranscribing(false);
+          setLiveText('');
+        }
       }
     }
     if (hadBrowser) a.onLiveText(correctLocal(hadBrowser));
     else {
       a.onNotice(
-        srFailedRef.current === 'network' || srFailedRef.current === 'service-not-allowed'
-          ? '语音识别服务连不上（浏览器识别走厂商服务器、需要联网）。在设置→模型添加带转写（whisper）的提供商后，录音可走转写接口'
-          : '没识别到文字，靠近麦克风再试一次');
+        blob.size > 0 && blob.size < 1024
+          ? '录音太短没录到声音，按住说完再停一次'
+          : srFailedRef.current === 'network' || srFailedRef.current === 'service-not-allowed'
+            ? '语音识别服务连不上（浏览器识别走厂商服务器、需要联网）。在设置→模型添加带转写（whisper）的提供商后，录音可走转写接口'
+            : '没识别到文字，靠近麦克风再试一次');
     }
   }, [cleanup]);
 
@@ -155,7 +199,11 @@ export function useVoiceInput(args: {
     if (stateRef.current !== 'recording') return;
     stateRef.current = 'stopping';
     setLiveText('识别中…');
-    try { recRef.current?.stop(); } catch { /* 已停 */ }
+    // 浏览器识别尾句等待句柄：onend 时 resolve（finishWithBlob 等它）
+    if (recRef.current) {
+      srEndResolveRef.current = () => {};
+      try { recRef.current.stop(); } catch { srEndResolveRef.current = null; }
+    }
     const media = mediaRef.current;
     if (media && media.state !== 'inactive') {
       media.onstop = () => void finishWithBlob(
@@ -169,34 +217,60 @@ export function useVoiceInput(args: {
   }, [finishWithBlob]);
 
   const start = useCallback(async () => {
+    if (transcribingRef.current) {
+      cbRef.current.onNotice('上一段还在转写，等它出字再录下一段');
+      return;
+    }
     if (!navigator.mediaDevices?.getUserMedia) {
       cbRef.current.onNotice('当前环境拿不到麦克风，可先用输入法自带语音输入');
       return;
     }
     stateRef.current = 'starting';
+    cancelStartRef.current = false;
     let stream: MediaStream;
     try {
       stream = await navigator.mediaDevices.getUserMedia({ audio: true });
     } catch (e) {
       stateRef.current = 'idle';
+      if (!mountedRef.current) return;
       const name = (e as { name?: string })?.name;
       cbRef.current.onNotice(
         name === 'NotAllowedError' || name === 'SecurityError'
           ? '麦克风没授权，在系统设置里允许忆链使用麦克风'
-          : name === 'NotFoundError' ? '没找到麦克风设备'
-            : `麦克风打开失败：${(e as Error)?.message ?? e}`);
+          : name === 'NotFoundError' || name === 'OverconstrainedError'
+            ? '没找到麦克风设备，插上耳机/麦克风再试'
+            : name === 'NotReadableError' || name === 'AbortError'
+              ? '麦克风被其他软件占着，关掉占用它的软件再试'
+              : `麦克风打开失败：${(e as Error)?.message ?? e}`);
+      return;
+    }
+    // 等授权期间用户又点了停止/组件已卸载：立刻关流，不偷偷开录
+    if (cancelStartRef.current || !mountedRef.current) {
+      stream.getTracks().forEach((t) => t.stop());
+      stateRef.current = 'idle';
+      if (mountedRef.current) cbRef.current.onNotice('已取消录音');
       return;
     }
     streamRef.current = stream;
     browserFinalRef.current = '';
     srFailedRef.current = '';
+    srRestartsRef.current = 0;
+    srBaseRef.current = '';
     chunksRef.current = [];
+    chunksBytesRef.current = 0;
     setRetryText(null);
     setLiveText('');
     setElapsed(0);
     const t0 = Date.now();
-    timerRef.current = window.setInterval(
-      () => setElapsed(Math.floor((Date.now() - t0) / 1000)), 250);
+    timerRef.current = window.setInterval(() => {
+      const sec = Math.floor((Date.now() - t0) / 1000);
+      setElapsed(sec);
+      if (sec >= VOICE_MAX_SECONDS && stateRef.current === 'recording') {
+        cbRef.current.onNotice(
+          `录音到 ${VOICE_MAX_SECONDS} 秒上限，已自动停止转写`);
+        stop();
+      }
+    }, 250);
     try {
       const ctx = new AudioContext();
       ctxRef.current = ctx;
@@ -207,9 +281,20 @@ export function useVoiceInput(args: {
     } catch { analyserRef.current = null; }
     // 并行存音频：停止后送转写接口（浏览器识别只是实时预览+回退）
     try {
-      const media = new MediaRecorder(stream);
+      const mime = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4']
+        .find((m) => typeof MediaRecorder !== 'undefined'
+          && MediaRecorder.isTypeSupported?.(m));
+      const media = new MediaRecorder(stream, mime ? { mimeType: mime } : undefined);
       media.ondataavailable = (e) => {
-        if (e.data && e.data.size) chunksRef.current.push(e.data);
+        if (e.data && e.data.size) {
+          chunksRef.current.push(e.data);
+          chunksBytesRef.current += e.data.size;
+          if (chunksBytesRef.current > VOICE_MAX_BYTES
+            && stateRef.current === 'recording') {
+            cbRef.current.onNotice('录音文件太大了，已自动停止转写');
+            stop();
+          }
+        }
       };
       media.start(250);
       mediaRef.current = media;
@@ -226,17 +311,41 @@ export function useVoiceInput(args: {
           if (e.results[i].isFinal) fin += e.results[i][0].transcript;
           else mid += e.results[i][0].transcript;
         }
-        browserFinalRef.current = fin;
-        const show = (fin + mid).trim();
+        // 识别重启后 results 从零计：拼上重启前已确认的文本
+        browserFinalRef.current = srBaseRef.current + fin;
+        const show = (browserFinalRef.current + mid).trim();
         if (show) setLiveText(show);
-        cbRef.current.onLiveText(fin + mid);
+        cbRef.current.onLiveText(browserFinalRef.current + mid);
       };
       rec.onerror = (e) => {
         // 连不上不中断录音，停止后走转写接口/重试（单文件 v53）
         srFailedRef.current = e.error;
-        if (e.error === 'not-allowed' || e.error === 'audio-capture') stop();
+        if (e.error === 'not-allowed' || e.error === 'audio-capture') {
+          cbRef.current.onNotice(
+            e.error === 'not-allowed'
+              ? '浏览器语音识别没授权，已停止录音'
+              : '麦克风采集不到声音，已停止录音，检查麦克风再试');
+          stop();
+        }
       };
-      rec.onend = () => { /* 录音以 MediaRecorder 为准，识别结束不收尾 */ };
+      rec.onend = () => {
+        srEndResolveRef.current?.();
+        srEndResolveRef.current = null;
+        // Chrome 静默一段时间会自己结束识别：还在录就重启，
+        // 否则实时预览和浏览器回退文本冻在半句。致命错误不重启
+        // 防死循环，重启次数有上限。
+        if (stateRef.current === 'recording'
+          && !['network', 'service-not-allowed', 'not-allowed',
+            'audio-capture'].includes(srFailedRef.current)
+          && srRestartsRef.current < 20) {
+          srRestartsRef.current += 1;
+          srBaseRef.current = browserFinalRef.current;
+          setTimeout(() => {
+            if (stateRef.current !== 'recording') return;
+            try { rec.start(); } catch { srFailedRef.current = 'start-failed'; }
+          }, 300);
+        }
+      };
       recRef.current = rec;
       try { rec.start(); } catch { srFailedRef.current = 'start-failed'; }
     } else {
@@ -248,6 +357,15 @@ export function useVoiceInput(args: {
 
   const toggle = useCallback(() => {
     if (stateRef.current === 'idle') { void start(); return; }
+    if (stateRef.current === 'starting') {
+      // 授权等待中再点 = 取消，授权回来立刻关流（start 里处理）
+      cancelStartRef.current = true;
+      return;
+    }
+    if (stateRef.current === 'stopping' || transcribingRef.current) {
+      cbRef.current.onNotice('正在转写，等出字后再录');
+      return;
+    }
     stop();
   }, [start, stop]);
 
@@ -262,12 +380,15 @@ export function useVoiceInput(args: {
 
   const retry = useCallback(() => {
     const blob = lastBlobRef.current;
-    if (!blob) return;
+    if (!blob || transcribingRef.current
+      || stateRef.current !== 'idle') return;
     setRetryText(null);
     const a = cbRef.current;
+    transcribingRef.current = true;
     setTranscribing(true);
     transcribeAudio(blob, a.slot ?? '', a.sessionId ?? '', a.context ?? '')
       .then((d) => {
+        if (!d.text.trim()) throw new Error('转写没识别出文字');
         a.onLiveText(d.text);
         a.onNotice(`转写完成（${d.model}，已带上下文热词）`);
         lastBlobRef.current = null;
@@ -275,7 +396,10 @@ export function useVoiceInput(args: {
       .catch((e: unknown) => {
         setRetryText(`${e instanceof Error ? e.message : String(e)} 录音还在，可重试。`);
       })
-      .finally(() => setTranscribing(false));
+      .finally(() => {
+        transcribingRef.current = false;
+        if (mountedRef.current) setTranscribing(false);
+      });
   }, []);
 
   return {
@@ -293,18 +417,38 @@ export interface TranscribeResult {
 export async function transcribeAudio(
   blob: Blob, slot: string, sessionId: string, context: string,
 ): Promise<TranscribeResult> {
+  if (blob.size === 0) throw new Error('没有录音数据，再录一次');
   const buf = new Uint8Array(await blob.arrayBuffer());
   let bin = '';
   for (let i = 0; i < buf.length; i += 32768)
     bin += String.fromCharCode(...buf.subarray(i, i + 32768));
-  const r = await fetch('/api/voice/transcribe', {
-    method: 'POST',
-    headers: { 'content-type': 'application/json', 'x-memchain-client': '1' },
-    body: JSON.stringify({
-      audioBase64: btoa(bin), mime: blob.type, slot, sessionId, context,
-    }),
-  });
-  const d = await r.json().catch(() => ({}));
-  if (!d.ok) throw new Error(d.hint || '转写失败');
-  return d as TranscribeResult;
+  let r: Response;
+  try {
+    r = await fetch('/api/voice/transcribe', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-memchain-client': '1' },
+      body: JSON.stringify({
+        audioBase64: btoa(bin), mime: blob.type, slot, sessionId, context,
+      }),
+    });
+  } catch {
+    // 不把裸 "Failed to fetch" 甩给用户
+    throw new Error('连不上本地服务，转写没送出去');
+  }
+  const text = await r.text().catch(() => '');
+  let d: Record<string, unknown> | null = null;
+  try { d = JSON.parse(text) as Record<string, unknown>; } catch { d = null; }
+  if (!r.ok || !d || d.ok === false) {
+    const err = d?.error;
+    const hint = (typeof d?.hint === 'string' && d.hint)
+      || (typeof err === 'string' && err)
+      || (err && typeof err === 'object'
+        && typeof (err as Record<string, unknown>).message === 'string'
+        ? (err as Record<string, unknown>).message as string : '')
+      || (text.trim() && !d ? text.trim().slice(0, 120) : '');
+    throw new Error(hint || `转写失败（${r.status}）`);
+  }
+  const out = d as unknown as TranscribeResult;
+  if (!out.text?.trim()) throw new Error('转写没识别出文字，靠近麦克风再试');
+  return out;
 }

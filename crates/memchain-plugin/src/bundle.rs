@@ -804,6 +804,33 @@ fn unpack_tgz(
     if entries.is_empty() {
         return Err("tarball 解包后是空的".to_string());
     }
+    // 前缀剥离/子目录选取后可能撞路径（package/a 与 a 归一后同名），
+    // 大小写不敏感文件系统（Windows/macOS）上 A.js/a.js 也会互覆；
+    // 文件与目录同名祖先冲突（a 是文件、a/b 又要建目录）同样拒。
+    // 全部在落盘前查，不留半成品。
+    {
+        let mut seen: BTreeSet<String> = BTreeSet::new();
+        let mut file_paths: BTreeSet<String> = BTreeSet::new();
+        for e in &entries {
+            if !seen.insert(e.path.to_ascii_lowercase()) {
+                return Err(format!("tarball 含重复路径，已拒绝解包：{}", e.path));
+            }
+            if !e.is_dir {
+                file_paths.insert(e.path.to_ascii_lowercase());
+            }
+        }
+        for e in &entries {
+            let mut anc = e.path.as_str();
+            while let Some(i) = anc.rfind('/') {
+                anc = &anc[..i];
+                if file_paths.contains(&anc.to_ascii_lowercase()) {
+                    return Err(format!(
+                        "tarball 条目路径冲突（{anc} 既是文件又是目录），已拒绝解包"
+                    ));
+                }
+            }
+        }
+    }
     if dest.exists() {
         let non_empty = std::fs::read_dir(dest)
             .map(|mut rd| rd.next().is_some())
@@ -816,27 +843,38 @@ fn unpack_tgz(
     let base = dest
         .canonicalize()
         .map_err(|e| format!("解包目录不可用：{e}"))?;
-    let mut files = Vec::new();
-    for entry in &entries {
-        let target = base.join(&entry.path);
-        if !target.starts_with(&base) {
-            return Err(format!("tarball 条目路径不安全：{}", entry.path));
-        }
-        if entry.is_dir {
-            std::fs::create_dir_all(&target)
-                .map_err(|e| format!("解包建目录失败 {}：{e}", entry.path))?;
-        } else {
-            if let Some(parent) = target.parent() {
-                std::fs::create_dir_all(parent)
-                    .map_err(|e| format!("解包建目录失败 {}：{e}", entry.path))?;
+    // 落盘中途失败清掉整个解包目录（dest 进来时不存在或为空，
+    // 里面只可能是本次半成品），不留残缺插件目录冒充已安装。
+    let write_all = |base: &Path| -> Result<Vec<String>, String> {
+        let mut files = Vec::new();
+        for entry in &entries {
+            let target = base.join(&entry.path);
+            if !target.starts_with(&base) {
+                return Err(format!("tarball 条目路径不安全：{}", entry.path));
             }
-            std::fs::write(&target, &entry.data)
-                .map_err(|e| format!("解包写文件失败 {}：{e}", entry.path))?;
-            files.push(entry.path.clone());
+            if entry.is_dir {
+                std::fs::create_dir_all(&target)
+                    .map_err(|e| format!("解包建目录失败 {}：{e}", entry.path))?;
+            } else {
+                if let Some(parent) = target.parent() {
+                    std::fs::create_dir_all(parent)
+                        .map_err(|e| format!("解包建目录失败 {}：{e}", entry.path))?;
+                }
+                std::fs::write(&target, &entry.data)
+                    .map_err(|e| format!("解包写文件失败 {}：{e}", entry.path))?;
+                files.push(entry.path.clone());
+            }
+        }
+        files.sort();
+        Ok(files)
+    };
+    match write_all(&base) {
+        Ok(files) => Ok(files),
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(dest);
+            Err(e)
         }
     }
-    files.sort();
-    Ok(files)
 }
 
 /// 解包 `.tgz` 并按 bundle 口径全量校验（manifest/dsh.bundle/
@@ -1186,6 +1224,16 @@ mod tests {
         // 重复路径
         let tgz = make_tgz(&[("package/a.js", b'0', b"1"), ("package/a.js", b'0', b"2")]);
         assert!(extract_tgz(&tgz, &temp_dest("dup")).is_err());
+        // 大小写撞名（Windows/macOS 互覆）与文件/目录祖先冲突拒，
+        // 且不留半成品目录
+        let dest = temp_dest("case-dup");
+        let tgz = make_tgz(&[("package/A.js", b'0', b"1"), ("package/a.js", b'0', b"2")]);
+        assert!(extract_tgz(&tgz, &dest).is_err());
+        assert!(!dest.exists());
+        let dest = temp_dest("file-dir-conflict");
+        let tgz = make_tgz(&[("package/a", b'0', b"1"), ("package/a/b.js", b'0', b"2")]);
+        assert!(extract_tgz(&tgz, &dest).is_err());
+        assert!(!dest.exists());
         // 非 gzip
         assert!(extract_tgz(b"not gzip at all", &temp_dest("gz")).is_err());
         // 缺 cordis.patch.yml：校验拒且清掉解包目录

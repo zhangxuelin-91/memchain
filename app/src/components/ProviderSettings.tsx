@@ -1,7 +1,7 @@
-// 设置 → 模型：已添加提供商卡片（只显示已添加）+ 添加/编辑表单。
-// 目录提供商从内置目录选、自定义填 ID+API 地址；密钥只送 sidecar
-// 凭据文件（界面只见尾号）；拉取模型走 sidecar 代理，勾选后保存。
-// 保存/删除后重拉列表，失败原样报 sidecar 的 hint，不假装成功。
+// 设置 → 模型：只显示已添加提供商卡片 + 紧凑添加条（第三方|自定义）
+// + 添加/编辑表单卡。目录提供商从内置目录选、自定义填 ID+API 地址；
+// 密钥只送 sidecar 凭据文件（界面只见尾号）；填密钥自动拉取模型、
+// 也可手动测试连接/拉取，勾选后保存。失败原样报 sidecar 的 hint。
 import { useEffect, useRef, useState } from 'react';
 import * as api from '../lib/api';
 import { CATALOG_BASE, CATALOG_IDS, slotModelName, type Provider } from '../lib/types';
@@ -36,6 +36,24 @@ export default function ProviderSettings() {
   const [busy, setBusy] = useState<'save' | 'fetch' | 'test' | 'delete' | null>(null);
   const [conn, setConn] = useState<{ text: string; bad?: boolean } | null>(null);
   const lastSig = useRef('');
+  // 同步防重复 + 请求序号：busy state 异步双击能进两次；
+  // 拉取/测试在途时切换表单，旧结果不能套到新表单上。
+  // claim 带令牌：取消表单可立即释放占用（不等请求回来），
+  // 旧请求 finally 拿旧令牌释放不会误放新请求的占用。
+  const busyRef = useRef(false);
+  const busySeq = useRef(0);
+  const reqSeq = useRef(0);
+  const formKeyRef = useRef('');
+  const claimBusy = () => {
+    if (busyRef.current) return 0;
+    busyRef.current = true;
+    return ++busySeq.current;
+  };
+  const releaseBusy = (tok?: number) => {
+    if (tok !== undefined && tok !== busySeq.current) return;
+    busyRef.current = false;
+    setBusy(null);
+  };
   const [deleteId, setDeleteId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -43,8 +61,16 @@ export default function ProviderSettings() {
   const set = (patch: Partial<FormState>) =>
     setForm((f) => (f ? { ...f, ...patch } : f));
 
+  const openForm = (mode: 'catalog' | 'custom') => {
+    setError(null);
+    setConn(null);
+    setShowKey(false);
+    setForm(blankForm(mode));
+  };
+
   const openEdit = (p: Provider) => {
     setError(null);
+    setConn(null);
     setShowKey(false);
     setForm({
       mode: p.custom ? 'custom' : 'catalog',
@@ -59,19 +85,50 @@ export default function ProviderSettings() {
     });
   };
 
+  // 取消永远可点：请求在途也不把用户锁在表单里。在途结果靠序号作废，
+  // 保存若已发出仍会落库并以通知如实告知，不会关掉之后新开的表单。
+  const closeForm = () => {
+    reqSeq.current++;
+    releaseBusy();
+    setForm(null);
+    setConn(null);
+    setError(null);
+    setShowKey(false);
+  };
+
   const formId = form
     ? form.editingId ?? (form.mode === 'custom' ? form.customId.trim() : form.pick)
     : '';
+  formKeyRef.current = form
+    ? `${form.editingId ?? ''}|${form.mode}|${formId}` : '';
   const knownBase = CATALOG_BASE[formId.toLowerCase()];
   const editing = form?.editingId
     ? s.providers.find((p) => p.id === form.editingId) : undefined;
+  const duplicate = form && !form.editingId && formId
+    ? s.providers.find((p) => p.id === formId) : undefined;
+
+  // 自定义缺 ID/地址时请求根本组不出来，本地即时提示，不发注定失败的请求；
+  // 自动拉取时用户可能还没填完，静默跳过不刷红字。
+  const formGap = (): string | null => {
+    if (!form || form.mode !== 'custom') return null;
+    if (!formId) return '先填提供商 ID，再测试连接或拉取模型。';
+    if (!form.baseUrl.trim() && !editing?.baseUrl)
+      return '先填 API 地址，再测试连接或拉取模型。';
+    return null;
+  };
 
   const doFetch = async (auto = false) => {
-    if (!form || busy) return;
+    if (!form) return;
+    const gap = formGap();
+    if (gap) { if (!auto) setConn({ text: gap, bad: true }); return; }
+    const tok = claimBusy();
+    if (!tok) return;
     const sig = `${formId}|${form.baseUrl}|${form.apiKey}`;
-    if (auto && sig === lastSig.current) return;
+    if (auto && sig === lastSig.current) { releaseBusy(tok); return; }
+    const seq = ++reqSeq.current;
+    const key = formKeyRef.current;
+    const stale = () => seq !== reqSeq.current || key !== formKeyRef.current;
     setBusy('fetch');
-    setError(null);
     setConn({ text: auto ? '检测到密钥，正在自动拉取模型…' : '正在拉取模型…' });
     try {
       const models = await api.fetchModels({
@@ -83,6 +140,7 @@ export default function ProviderSettings() {
         // 表单填了地址/密钥则优先用表单值试
         providerId: formId || undefined,
       });
+      if (stale()) return;
       if (!models.length) {
         setConn({ text: '连通了但对方没返回任何模型，检查 API 地址是不是 OpenAI 兼容接口。', bad: true });
         return;
@@ -92,18 +150,25 @@ export default function ProviderSettings() {
       set({ fetched: models, modelsText: [...new Set([...cur, ...models])].join(', ') });
       setConn({ text: `${auto ? '已自动拉取' : '已拉取'} ${models.length} 个模型，取消勾选不需要的再保存` });
     } catch (e) {
+      if (stale()) return;
       lastSig.current = '';
-      setConn({ text: errText(e), bad: true });
-      if (!auto) setError(`拉取模型失败：${errText(e)}`);
+      // 只在状态行报一次，不再叠一份表单错误框
+      setConn({ text: `拉取模型失败：${errText(e)}`, bad: true });
     } finally {
-      setBusy(null);
+      releaseBusy(tok);
     }
   };
 
   const doTest = async () => {
-    if (!form || busy) return;
+    if (!form) return;
+    const gap = formGap();
+    if (gap) { setConn({ text: gap, bad: true }); return; }
+    const tok = claimBusy();
+    if (!tok) return;
+    const seq = ++reqSeq.current;
+    const key = formKeyRef.current;
+    const stale = () => seq !== reqSeq.current || key !== formKeyRef.current;
     setBusy('test');
-    setError(null);
     setConn({ text: '正在测试连接（真发请求验密钥和地址）…' });
     try {
       const r = await api.testProvider({
@@ -111,15 +176,16 @@ export default function ProviderSettings() {
         apiKey: form.apiKey || undefined,
         providerId: formId || undefined,
       });
+      if (stale()) return;
       lastSig.current = `${formId}|${form.baseUrl}|${form.apiKey}`;
       const cur = new Set(splitModels(form.modelsText));
       set({ fetched: r.models, modelsText: [...new Set([...cur, ...r.models])].join(', ') });
       setConn({ text: r.hint });
       s.showNotice(r.hint);
     } catch (e) {
-      setConn({ text: errText(e), bad: true });
+      if (!stale()) setConn({ text: errText(e), bad: true });
     } finally {
-      setBusy(null);
+      releaseBusy(tok);
     }
   };
 
@@ -146,12 +212,26 @@ export default function ProviderSettings() {
     });
   };
 
+  const setAllFetched = (on: boolean) => {
+    if (!form?.fetched) return;
+    const cur = splitModels(form.modelsText);
+    set({
+      modelsText: (on
+        ? [...new Set([...cur, ...form.fetched])]
+        : cur.filter((x) => !form.fetched!.includes(x))).join(', '),
+    });
+  };
+
   const doSave = async () => {
     if (!form) return;
     const id = formId;
     if (form.mode === 'custom' && !form.editingId
       && !/^[a-z0-9][a-z0-9-]*$/.test(id)) {
       setError('提供商 ID 只能小写字母、数字、连字符，且以字母或数字开头。');
+      return;
+    }
+    if (duplicate) {
+      setError(`提供商 ${id} 已经添加过了，点上方卡片「编辑」修改，不要重复添加覆盖。`);
       return;
     }
     const models = splitModels(form.modelsText);
@@ -163,6 +243,9 @@ export default function ProviderSettings() {
       setError(`提供商 ${id} 没有内置 API 地址，必须填 API 地址才能对话。`);
       return;
     }
+    const tok = claimBusy();
+    if (!tok) return;
+    const key = formKeyRef.current;
     setBusy('save');
     setError(null);
     try {
@@ -175,18 +258,21 @@ export default function ProviderSettings() {
         custom: form.mode === 'custom',
       });
       await s.refreshProviders();
-      setForm(null);
+      if (formKeyRef.current === key) setForm(null);
       s.showNotice(r.keyStored
         ? `已保存 ${id}，密钥存本地凭据文件（不进数据库）`
         : `已保存 ${id}${editing?.keyTail ? '，密钥未改动' : '（还没存密钥，对话前记得补）'}`);
     } catch (e) {
-      setError(`保存失败：${errText(e)}`);
+      if (formKeyRef.current === key) setError(`保存失败：${errText(e)}`);
+      else s.showNotice(`保存失败：${errText(e)}`);
     } finally {
-      setBusy(null);
+      releaseBusy(tok);
     }
   };
 
   const doDelete = async (id: string) => {
+    const tok = claimBusy();
+    if (!tok) { s.showNotice('正在处理上一项操作，稍候再删除'); return; }
     setBusy('delete');
     try {
       await api.deleteProvider(id);
@@ -196,48 +282,58 @@ export default function ProviderSettings() {
     } catch (e) {
       s.showNotice(`删除失败：${errText(e)}`);
     } finally {
-      setBusy(null);
+      releaseBusy(tok);
       setDeleteId(null);
     }
   };
 
+  const switchMode = (mode: 'catalog' | 'custom') => {
+    if (!form || form.editingId || form.mode === mode) return;
+    setConn(null);
+    setError(null);
+    set({ mode, fetched: null });
+  };
+
   return (
-    <>
-      <h3>模型</h3>
-      <p className="mp-intro">
-        填入各提供商的 API 密钥即可使用其模型。当前：
-        <b style={{ color: 'var(--ink)' }}>{slotModelName(s.modelId)}</b>
-        {s.modelId ? `（${s.modelId}）` : '，点下方模型或在输入框下方选择'}
-      </p>
+    <div className="mp-page">
+      <div className="mp-head">
+        <h3>模型</h3>
+        <p className="mp-intro">
+          填入各提供商的 API 密钥即可使用其模型。当前：
+          <b>{slotModelName(s.modelId)}</b>
+          {s.modelId ? `（${s.modelId}）` : '，点下方模型或在输入框下方选择'}
+        </p>
+      </div>
       {offline && (
-        <div className="empty"><div className="ring-lg" />
-          本地服务未连接<br />提供商配置保存在本地服务里，连上 sidecar 后再添加或编辑
+        <div className="mp-empty">
+          本地服务未连接，提供商配置保存在本地服务里，连上后再添加或编辑
+          {s.providers.length > 0 && '；下方是上次读到的已添加提供商，仍可先选模型'}
         </div>
       )}
-      {!offline && s.providers.length === 0 && !form && (
-        <div className="empty"><div className="ring-lg" />
-          还没有已保存的提供商<br />从下方添加一个，填密钥和模型就能对话
-        </div>
+      {!offline && s.providers.length > 0 && (
+        <div className="mp-sec">已添加的提供商（{s.providers.length}）</div>
       )}
       {s.providers.map((p) => (
         <div className="mp-card" key={p.id}>
-          <div style={{ flex: 1, minWidth: 0 }}>
-            <b>{p.name}</b>
-            {p.custom && <span className="mp-tag">自定义</span>}
-            {p.keyTail && <span className="mp-dot" title="API 密钥已配置" />}
+          <div className="mp-card-main">
+            <div className="mp-card-name">
+              <b>{p.name}</b>
+              {p.custom && <span className="mp-tag">自定义</span>}
+              {p.keyTail && <span className="mp-dot" title="API 密钥已配置" />}
+            </div>
             <div className="mp-state">
               {p.baseUrl || CATALOG_BASE[p.id.toLowerCase()] || '未填 API 地址'}
               {p.keyTail ? ` · 密钥 ${p.keyTail}` : ' · 未存密钥'}
             </div>
-            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginTop: 10 }}>
+            <div className="mp-chips">
               {p.models.length === 0 && (
-                <span style={{ color: 'var(--muted)', fontSize: 12 }}>未保存模型列表，点编辑补充</span>
+                <span className="mp-nomodel">未保存模型列表，点编辑补充</span>
               )}
               {p.models.map((m) => {
                 const slot = `${p.id} / ${m}`;
                 return (
                   <button
-                    key={slot}
+                    key={slot} title={slot}
                     className={`chip-btn${s.modelId === slot ? ' on' : ''}`}
                     onClick={() => { s.setModel(slot); s.showNotice(`已切换模型：${slot}`); }}
                   >{m}{s.modelId === slot ? ' ✓' : ''}</button>
@@ -245,36 +341,57 @@ export default function ProviderSettings() {
               })}
             </div>
           </div>
-          <button className="btn-line" disabled={offline} onClick={() => openEdit(p)}>编辑</button>
-          <button
-            className="btn-line mp-del" disabled={offline}
-            onClick={() => setDeleteId(p.id)}
-          >删除</button>
+          <div className="mp-actions">
+            <button
+              className="btn-line sm" disabled={offline || busy !== null || !!form}
+              title={form ? '先保存或取消当前编辑' : undefined}
+              onClick={() => openEdit(p)}
+            >编辑</button>
+            <button
+              className="btn-line sm mp-del" disabled={offline || busy !== null || !!form}
+              title={form ? '先保存或取消当前编辑' : undefined}
+              onClick={() => setDeleteId(p.id)}
+            >删除</button>
+          </div>
         </div>
       ))}
 
+      {!form && !offline && s.providers.length === 0 && (
+        <div className="mp-empty">还没有已保存的提供商，从下方添加一个，填密钥和模型就能对话</div>
+      )}
       {!form && !offline && (
-        <div className="mp-seg">
-          <button onClick={() => { setError(null); setForm(blankForm('catalog')); }}>
-            ＋ 第三方模型提供商
-          </button>
-          <button onClick={() => { setError(null); setForm(blankForm('custom')); }}>
-            ＋ 自定义模型 API
-          </button>
+        <div className="mp-addbar">
+          <button onClick={() => openForm('catalog')}>＋ 第三方模型提供商</button>
+          <button onClick={() => openForm('custom')}>＋ 自定义模型 API</button>
         </div>
       )}
 
       {form && (
-        <div>
+        <div className="mp-form">
+          <div className="mp-form-head">
+            <b>{form.editingId ? `编辑 ${form.editingId}` : '添加提供商'}</b>
+            {!form.editingId && (
+              <div className="mp-modeseg">
+                <button
+                  className={form.mode === 'catalog' ? 'on' : ''}
+                  onClick={() => switchMode('catalog')}
+                >第三方提供商</button>
+                <button
+                  className={form.mode === 'custom' ? 'on' : ''}
+                  onClick={() => switchMode('custom')}
+                >自定义 API</button>
+              </div>
+            )}
+          </div>
           <p className="mp-intro">
             {form.editingId
-              ? `编辑 ${form.editingId}`
+              ? '改完点保存生效；密钥留空表示不改已存的密钥。'
               : form.mode === 'custom'
                 ? '连接中转站、自部署服务或其他 OpenAI 兼容接口，需填写 API 地址和模型。'
                 : '从内置目录中选择 OpenAI、Anthropic、Kimi 等提供商，填入其 API 密钥即可使用。'}
           </p>
           {form.mode === 'custom' ? (
-            <>
+            <div className="mp-grid2">
               <div className="mp-field">
                 <label>提供商 ID（小写字母、数字、连字符，创建后不可改）</label>
                 <input
@@ -290,16 +407,41 @@ export default function ProviderSettings() {
                   onChange={(e) => set({ name: e.target.value })}
                 />
               </div>
-            </>
+            </div>
           ) : (
-            <div className="mp-field">
-              <label>提供商</label>
-              <select
-                value={form.pick} disabled={!!form.editingId}
-                onChange={(e) => set({ pick: e.target.value, fetched: null })}
-              >
-                {CATALOG_IDS.map((id) => <option key={id} value={id}>{id}</option>)}
-              </select>
+            <div className="mp-grid2">
+              <div className="mp-field">
+                <label>提供商{form.editingId ? '（创建后不可改）' : ''}</label>
+                <select
+                  value={form.pick} disabled={!!form.editingId}
+                  onChange={(e) => {
+                    setConn(null); setError(null);
+                    set({ pick: e.target.value, fetched: null });
+                  }}
+                >
+                  {CATALOG_IDS.map((id) => (
+                    <option key={id} value={id}>
+                      {id}{!form.editingId && s.providers.some((p) => p.id === id)
+                        ? '（已添加）' : ''}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div className="mp-field">
+                <label>显示名称（留空用 ID）</label>
+                <input
+                  value={form.name} placeholder={form.pick}
+                  onChange={(e) => set({ name: e.target.value })}
+                />
+              </div>
+            </div>
+          )}
+          {duplicate && (
+            <div className="mp-warn">
+              <span>提供商 {duplicate.id} 已经添加过了，重复保存会覆盖原配置。</span>
+              <button className="btn-line sm" onClick={() => openEdit(duplicate)}>
+                改为编辑已有的
+              </button>
             </div>
           )}
           <div className="mp-field">
@@ -314,43 +456,52 @@ export default function ProviderSettings() {
             <label>
               API 密钥{editing?.keyTail ? `（已存 ${editing.keyTail}，留空不改）` : ''}
             </label>
-            <div style={{ display: 'flex', gap: 8 }}>
+            <div className="mp-keyrow">
               <input
-                type={showKey ? 'text' : 'password'} style={{ flex: 1 }}
+                type={showKey ? 'text' : 'password'}
                 value={form.apiKey} autoComplete="off"
                 placeholder={editing?.keyTail ? '输入新的 API 密钥' : '输入 API 密钥'}
                 onChange={(e) => set({ apiKey: e.target.value })}
               />
-              <button className="btn-line" onClick={() => setShowKey((v) => !v)}>
-                {showKey ? '隐藏' : '显示'}
-              </button>
+              <button
+                className="btn-line sm" type="button"
+                onClick={() => setShowKey((v) => !v)}
+              >{showKey ? '隐藏' : '显示'}</button>
             </div>
           </div>
           <div className="fetch-row">
             <button
-              className="btn-line" style={{ flex: 1 }} disabled={busy !== null}
+              className="btn-line" disabled={busy !== null}
               onClick={() => void doTest()}
             >{busy === 'test' ? '正在测试…' : '测试连接'}</button>
             <button
-              className="btn-line" style={{ flex: 1 }} disabled={busy !== null}
+              className="btn-line" disabled={busy !== null}
               onClick={() => void doFetch()}
             >{busy === 'fetch' ? '正在拉取…' : '拉取模型列表'}</button>
           </div>
-          <div style={{
-            fontSize: 12.5, margin: '-2px 0 10px', minHeight: 16,
-            color: conn?.bad ? '#c62f3b' : 'var(--muted)',
-          }}>{conn?.text ?? '填入 API 密钥后会自动拉取模型，也可以点「测试连接」先验密钥'}</div>
+          <div className={`mp-conn${conn?.bad ? ' bad' : ''}`}>
+            {conn?.text ?? '填入 API 密钥后会自动拉取模型，也可以点「测试连接」先验密钥'}
+          </div>
           {form.fetched && (
-            <div style={{ marginBottom: 12 }}>
-              {form.fetched.map((m) => {
-                const on = splitModels(form.modelsText).includes(m);
-                return (
-                  <label className="model-check" key={m}>
-                    <input type="checkbox" checked={on} onChange={() => toggleFetched(m)} />
-                    {m}
-                  </label>
-                );
-              })}
+            <div className="mp-fetched">
+              <div className="mp-fetched-head">
+                <span>已拉取 {form.fetched.length} 个模型，勾选要保存的</span>
+                <span className="mp-fetched-ops">
+                  <button onClick={() => setAllFetched(true)}>全选</button>
+                  <button onClick={() => setAllFetched(false)}>全不选</button>
+                </span>
+              </div>
+              <div className="mp-checks">
+                {form.fetched.map((m) => {
+                  const on = splitModels(form.modelsText).includes(m);
+                  return (
+                    <label className="model-check" key={m} title={m}>
+                      <input type="checkbox" checked={on} onChange={() => toggleFetched(m)} />
+                      <span>{m}</span>
+                    </label>
+                  );
+                })}
+              </div>
             </div>
           )}
           <div className="mp-field">
@@ -363,9 +514,7 @@ export default function ProviderSettings() {
           </div>
           {error && <div className="form-err" role="alert">{error}</div>}
           <div className="mp-foot">
-            <button className="btn-line" disabled={busy !== null} onClick={() => setForm(null)}>
-              取消
-            </button>
+            <button className="btn-line" onClick={closeForm}>取消</button>
             <button
               className="btn-black" disabled={busy !== null}
               onClick={() => void doSave()}
@@ -375,11 +524,14 @@ export default function ProviderSettings() {
       )}
 
       {deleteId && (
-        <div className="mc-dlg" onClick={() => setDeleteId(null)}>
+        <div className="mc-dlg" onClick={() => busy === null && setDeleteId(null)}>
           <div className="mc-card" onClick={(e) => e.stopPropagation()}>
             <h3>删除 {deleteId}？会移除其配置和存储的 API 密钥。</h3>
             <div className="mc-btns">
-              <button className="mc-cancel" onClick={() => setDeleteId(null)}>取消</button>
+              <button
+                className="mc-cancel" disabled={busy !== null}
+                onClick={() => setDeleteId(null)}
+              >取消</button>
               <button
                 className="mc-danger" disabled={busy !== null}
                 onClick={() => void doDelete(deleteId)}
@@ -388,6 +540,6 @@ export default function ProviderSettings() {
           </div>
         </div>
       )}
-    </>
+    </div>
   );
 }

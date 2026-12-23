@@ -46,6 +46,59 @@ const lsJson = <T,>(k: string): T | null => {
   } catch { return null; }
 };
 
+export type ScopeMap = Record<string, { mcp: string[]; skills: string[] }>;
+
+/** 作用域持久化清洗：坏形状不进状态，免得开关面板/右栏崩 */
+function loadScopes(): ScopeMap {
+  const raw = lsJson<Record<string, unknown>>(LS.scopes);
+  const out: ScopeMap = {};
+  if (!raw || typeof raw !== 'object') return out;
+  for (const [id, v] of Object.entries(raw)) {
+    if (!v || typeof v !== 'object') continue;
+    const o = v as Record<string, unknown>;
+    const names = (x: unknown) => Array.isArray(x)
+      ? [...new Set(x.map(String).filter(Boolean))] : [];
+    out[id] = { mcp: names(o.mcp), skills: names(o.skills) };
+  }
+  return out;
+}
+
+/**
+ * 子对话作用域上限：最近的、显式设过作用域的祖先的名单（只缩不扩）。
+ * 祖先都没设过 = null（不设限）；祖先设成空 = 上限为空，子对话一个都不能开。
+ */
+export function scopeCap(
+  sessions: Session[], scopes: ScopeMap, id: string, kind: 'mcp' | 'skills',
+): string[] | null {
+  const byId = new Map(sessions.map((s) => [s.id, s]));
+  let cur = byId.get(id)?.parent ?? null;
+  const seen = new Set<string>();
+  while (cur && !seen.has(cur)) {
+    seen.add(cur);
+    if (scopes[cur]) return scopes[cur][kind];
+    cur = byId.get(cur)?.parent ?? null;
+  }
+  return null;
+}
+
+/**
+ * 当前会话实际生效作用域（发送时传后端消费）：本会话显式名单
+ * 再与祖先上限取交集（防旧存档越界）；没设过 = 两表皆空
+ * （开关默认关，不注入任何 MCP/Skill）。
+ */
+export function effectiveScope(
+  sessions: Session[], scopes: ScopeMap, id: string,
+): { mcp: string[]; skills: string[] } {
+  const own = scopes[id] ?? { mcp: [], skills: [] };
+  const capMcp = scopeCap(sessions, scopes, id, 'mcp');
+  const capSkills = scopeCap(sessions, scopes, id, 'skills');
+  return {
+    mcp: capMcp ? own.mcp.filter((n) => capMcp.includes(n)) : [...own.mcp],
+    skills: capSkills
+      ? own.skills.filter((n) => capSkills.includes(n)) : [...own.skills],
+  };
+}
+
 function loadMulti(): MultiConfig {
   const m = lsJson<Partial<MultiConfig>>(LS.multi);
   const slots = Array.isArray(m?.slots) ? m.slots.map((x) => String(x || '')) : [];
@@ -92,7 +145,7 @@ export interface AppState {
   multi: MultiConfig;
   team: TeamState | null;
   /** 每对话 MCP/Skill 作用域（本机保存，右键菜单设置、右栏展示） */
-  scopes: Record<string, { mcp: string[]; skills: string[] }>;
+  scopes: ScopeMap;
   /** 多对话记忆共享组（sidecar kv 为真源，启动拉取） */
   shareGroups: ShareGroup[];
   /** 本机偏好（设置六页对应行，sendKey 真生效） */
@@ -108,8 +161,9 @@ export interface AppState {
   setTeam: (team: TeamState | null) => void;
   selectSession: (id: string) => Promise<void>;
   newSession: () => Promise<void>;
-  /** 返回 false = 未受理（离线/忙），Composer 保留输入不清空 */
-  sendMessage: (text: string, attachments?: Attachment[]) => boolean;
+  /** Promise 解析 false = 未受理/用户消息落库失败，Composer 保留输入不清空；
+   * 解析 true = 用户消息已落库（回复仍在生成中，busy 另管） */
+  sendMessage: (text: string, attachments?: Attachment[]) => Promise<boolean>;
   /**
    * 回退上一轮：删掉最后一条用户消息及其后回复（sidecar 真删），
    * 返回原文供 Composer 放回输入框；无可回退返回 null。
@@ -160,6 +214,10 @@ export interface AppState {
 
 let initPromise: Promise<void> | null = null;
 let noticeTimer: ReturnType<typeof setTimeout> | null = null;
+/** 连接监听只接一次（init 可被 StrictMode/重复调用，防叠加监听） */
+let connWired = false;
+/** 恢复重拉在途去重：订阅回调与窗口事件同发只跑一轮 */
+let reloadPromise: Promise<void> | null = null;
 
 export const useAppStore = create<AppState>()((set, get) => {
   const patchLocal = (id: string, fn: (s: Session) => Session) =>
@@ -185,6 +243,101 @@ export const useAppStore = create<AppState>()((set, get) => {
 
   const refreshSlc = () => {
     api.getSlc().then((slc) => set({ slc })).catch(() => { /* 条形图降级为空 */ });
+  };
+
+  /**
+   * 连上后重拉全量：sessions/providers/权限/共享组/SLC +
+   * 当前会话消息与节点（force，断连期间的数据变化要看见）。
+   * 保留当前 activeId（还在列表里就不跳走）与已加载会话内容；
+   * 正在生成回复时不强刷当前会话消息，免得盖掉流式中的回复。
+   */
+  const reloadOnline = (health?: Health): Promise<void> => {
+    if (reloadPromise) return reloadPromise;
+    reloadPromise = (async () => {
+      try {
+        const h = health ?? await api.health();
+        set({ conn: 'online', health: h });
+        const [sessions, providers, permission] = await Promise.all([
+          api.listSessions(),
+          api.listProviders().catch(() => get().providers),
+          api.getPerm().catch(() => get().permission),
+        ]);
+        let modelId = get().modelId;
+        if (!modelId) {
+          modelId = await api.mirroredModelSlot().catch(() => null);
+          if (modelId) lsSet(LS.model, modelId);
+        }
+        const prev = new Map(get().sessions.map((s) => [s.id, s]));
+        const merged = sessions.map((r) => {
+          const old = prev.get(r.id);
+          return old?.loaded
+            ? { ...r, messages: old.messages, nodes: old.nodes, loaded: true }
+            : r;
+        });
+        const curActive = get().activeId;
+        const active = merged.find((s) => s.id === curActive)
+          ?? merged.find((s) => !s.archived) ?? merged[0] ?? null;
+        set({
+          sessions: merged, providers, models: api.modelsOf(providers),
+          permission, modelId, activeId: active?.id ?? null, loading: false,
+        });
+        refreshSlc();
+        api.listShareGroups().then((shareGroups) => set({ shareGroups }))
+          .catch(() => { /* 共享组读不到不挡主链路 */ });
+        if (active && !get().busy) await loadSessionData(active.id, true);
+      } catch (e) {
+        set({ loading: false });
+        // 断连已由连接监听明说并在重连，这里不叠第二条提示
+        if (get().conn !== 'offline') {
+          showNotice(`读取本地数据失败：${errText(e)}`);
+        }
+      } finally {
+        reloadPromise = null;
+      }
+    })();
+    return reloadPromise;
+  };
+
+  /**
+   * 连接监控接线（只接一次）：api 退避探活 + 订阅回调 +
+   * memchain:reconnected/disconnected 窗口事件双路都接，
+   * 同一状态变化双发时靠 conn 状态与 reloadPromise 去重，
+   * 不重复重拉、不重复提示。断开置 offline 明说正在重连；
+   * 恢复自动重拉，不再需要刷新页面。
+   */
+  const wireConnection = () => {
+    if (connWired) return;
+    connWired = true;
+    const onState = (state: 'online' | 'offline', health?: Health) => {
+      if (state === 'offline') {
+        if (get().conn === 'offline') return;
+        set({ conn: 'offline', loading: false });
+        showNotice('本地服务连接断开，正在自动重连…已打开的对话内容保留，恢复后自动刷新。');
+        return;
+      }
+      const wasOffline = get().conn === 'offline';
+      if (!wasOffline && !reloadPromise && get().conn === 'online') return;
+      void reloadOnline(health).then(() => {
+        if (wasOffline && get().conn === 'online') {
+          showNotice('本地服务已恢复连接，对话与模型已刷新。');
+        }
+      });
+    };
+    api.subscribeConnection((e) => {
+      if (e.state === 'online' || e.state === 'offline') {
+        onState(e.state, e.health);
+      }
+    });
+    if (typeof window !== 'undefined') {
+      window.addEventListener(api.RECONNECTED_EVENT, (e) => {
+        const detail = (e as CustomEvent<api.ConnEvent>).detail;
+        onState('online', detail?.health);
+      });
+      window.addEventListener(api.DISCONNECTED_EVENT, () => {
+        onState('offline');
+      });
+    }
+    api.startConnectionMonitor();
   };
 
   /**
@@ -273,7 +426,7 @@ export const useAppStore = create<AppState>()((set, get) => {
     panel: null,
     multi: loadMulti(),
     team: lsJson<TeamState>(LS.team),
-    scopes: lsJson<Record<string, { mcp: string[]; skills: string[] }>>(LS.scopes) ?? {},
+    scopes: loadScopes(),
     shareGroups: [],
     prefs: { ...DEFAULT_PREFS, ...(lsJson<Partial<AppPrefs>>(LS.prefs) ?? {}) },
 
@@ -283,41 +436,19 @@ export const useAppStore = create<AppState>()((set, get) => {
       if (initPromise) return initPromise;
       initPromise = (async () => {
         document.documentElement.dataset.theme = get().theme;
+        // 先接连接监控：启动时连不上也退避探活，恢复后自动
+        // 重拉（reloadOnline），不再永久 offline 等刷新页面
+        wireConnection();
         set({ loading: true });
         let health: Health;
         try {
           health = await api.health();
         } catch {
           set({ conn: 'offline', loading: false });
-          showNotice('本地服务未连接：会话与记忆暂时读不到。确认忆链本地服务（sidecar）已启动后刷新页面。');
+          showNotice('本地服务未连接：会话与记忆暂时读不到。正在自动重连，确认忆链本地服务（sidecar）已启动，恢复后会自动刷新，不用手动刷页面。');
           return;
         }
-        set({ conn: 'online', health });
-        try {
-          const [sessions, providers, permission] = await Promise.all([
-            api.listSessions(),
-            api.listProviders().catch(() => [] as Provider[]),
-            api.getPerm().catch(() => get().permission),
-          ]);
-          // 首次启动没存过选择时，恢复单文件镜像里选过的模型（只读）
-          let modelId = get().modelId;
-          if (!modelId) {
-            modelId = await api.mirroredModelSlot().catch(() => null);
-            if (modelId) lsSet(LS.model, modelId);
-          }
-          const first = sessions.find((s) => !s.archived) ?? sessions[0] ?? null;
-          set({
-            sessions, providers, models: api.modelsOf(providers),
-            permission, modelId, activeId: first?.id ?? null, loading: false,
-          });
-          refreshSlc();
-          api.listShareGroups().then((shareGroups) => set({ shareGroups }))
-            .catch(() => { /* 共享组读不到不挡主链路 */ });
-          if (first) await loadSessionData(first.id);
-        } catch (e) {
-          set({ loading: false });
-          showNotice(`读取本地数据失败：${errText(e)}`);
-        }
+        await reloadOnline(health);
       })();
       return initPromise;
     },
@@ -392,18 +523,21 @@ export const useAppStore = create<AppState>()((set, get) => {
 
     sendMessage: (raw, attachments = []) => {
       const text = raw.trim();
-      if (!text && attachments.length === 0) return false;
+      if (!text && attachments.length === 0) return Promise.resolve(false);
       const st = get();
-      if (st.busy) { showNotice('上一条还在生成，等它回完再发。'); return false; }
+      if (st.busy) { showNotice('上一条还在生成，等它回完再发。'); return Promise.resolve(false); }
       if (st.conn !== 'online') {
         showNotice('本地服务未连接，消息还没发出去（输入已保留）。连上 sidecar 后再发送。');
-        return false;
+        return Promise.resolve(false);
       }
       if (st.multi.enabled && !st.multi.slots[0]) {
         showNotice('多智能体已开启但主智能体还没选模型：左侧「多智能体协同」里先选（输入已保留）。');
-        return false;
+        return Promise.resolve(false);
       }
       set({ busy: true });
+      // 受理确认与整轮生成解耦：用户消息落库即 true，落库前失败即 false
+      let accept!: (ok: boolean) => void;
+      const accepted = new Promise<boolean>((r) => { accept = r; });
       void (async () => {
         try {
           // 1) 确保会话存在并已加载历史
@@ -443,14 +577,26 @@ export const useAppStore = create<AppState>()((set, get) => {
           }
 
           // 3) 用户消息上屏 + 落库（extract 读 messages 表，必须先落）
+          const userMsg = {
+            role: 'user' as const, text: sendText,
+            meta: userMeta, created: Date.now(),
+          };
           patchLocal(sid, (s) => ({
             ...s, updated: Date.now(),
             title: s.title === '新对话'
               ? (text || attachments[0]?.name || '新对话').slice(0, 22) : s.title,
-            messages: [...s.messages,
-              { role: 'user', text: sendText, meta: userMeta, created: Date.now() }],
+            messages: [...s.messages, userMsg],
           }));
-          await api.postMessage(sid, 'user', sendText, userMeta);
+          try {
+            await api.postMessage(sid, 'user', sendText, userMeta);
+          } catch (e) {
+            // 没落库就撤下乐观消息，输入保留在 Composer，改了重发不重复
+            patchLocal(sid, (s) => ({
+              ...s, messages: s.messages.filter((m) => m !== userMsg),
+            }));
+            throw e;
+          }
+          accept(true);
           const titled = get().sessions.find((s) => s.id === sid);
           if (titled && titled.title !== '新对话') {
             api.patchSession(sid, { title: titled.title }).catch(() => {});
@@ -524,9 +670,17 @@ export const useAppStore = create<AppState>()((set, get) => {
               messages: s.messages.map((m, i) =>
                 i === s.messages.length - 1 ? { ...m, text: full } : m),
             }));
+            // 作用域开关真消费：当前会话生效名单随 chat 发后端
+            // （core 校验+注入）；旧 core 不消费时明说降级不假装
+            const scope = effectiveScope(get().sessions, get().scopes, sid);
+            if ((scope.mcp.length || scope.skills.length)
+              && get().health?.chatScope !== true) {
+              showNotice('当前核心版本太旧，本会话 MCP/Skill 作用域这次未生效（消息照常发送）；安装最新版忆链后开关才真正生效。');
+            }
             try {
               reply = await api.chatStream({
-                slot, sessionId: sid, messages: history,
+                slot, sessionId: sid, messages: history, scope,
+                effort: get().effort,
                 onDelta: (_d, full) => {
                   const now = Date.now();
                   if (now - lastFlush > 60) { lastFlush = now; flush(full); }
@@ -536,8 +690,16 @@ export const useAppStore = create<AppState>()((set, get) => {
                 reply = '（模型没有返回内容，检查模型配置后重试）';
               }
             } catch (e) {
-              reply = `调用失败：${errText(e)}\n消息已保存在本机对话中，修好配置后重新发送即可。`;
-              showNotice('调用失败，原因已写在回复里');
+              // 断流/流中途报错：已收到的部分回复保留展示，
+              // 错误原因附在部分回复下方，不整段覆盖成失败文案
+              const partial = e instanceof api.ApiError ? e.partial : undefined;
+              if (partial?.trim()) {
+                reply = `${partial.replace(/\s+$/, '')}\n\n（回复中断：${errText(e)}）`;
+                showNotice('回复中途中断，已收到的部分已保留，原因附在回复下方');
+              } else {
+                reply = `调用失败：${errText(e)}\n消息已保存在本机对话中，修好配置后重新发送即可。`;
+                showNotice('调用失败，原因已写在回复里');
+              }
             }
             flush(reply);
           }
@@ -556,12 +718,13 @@ export const useAppStore = create<AppState>()((set, get) => {
             showNotice(`记忆提炼失败：${errText(e)}`);
           }
         } catch (e) {
-          showNotice(`发送失败：${errText(e)}`);
+          accept(false);
+          showNotice(`发送失败，输入已保留：${errText(e)}`);
         } finally {
           set({ busy: false });
         }
       })();
-      return true;
+      return accepted;
     },
 
     semanticEdit: async (instruction, slot) => {
@@ -734,8 +897,23 @@ export const useAppStore = create<AppState>()((set, get) => {
         showNotice(`删除失败：${errText(e)}`);
         return;
       }
-      const rest = get().sessions.filter((s) => s.id !== id);
+      const rest = get().sessions.filter((s) => s.id !== id)
+        .map((s) => (s.parent === id ? { ...s, parent: null } : s));
       set({ sessions: rest });
+      // 同步清理本机残留：作用域/折叠记录不留已删会话
+      if (get().scopes[id]) {
+        const scopes = { ...get().scopes };
+        delete scopes[id];
+        lsSet(LS.scopes, JSON.stringify(scopes));
+        set({ scopes });
+      }
+      try {
+        const collapsed = lsJson<string[]>(LS.collapsed) ?? [];
+        if (collapsed.includes(id)) {
+          lsSet(LS.collapsed, JSON.stringify(collapsed.filter((x) => x !== id)));
+          window.dispatchEvent(new Event('memchain:collapsed-changed'));
+        }
+      } catch { /* 清理失败不挡删除 */ }
       showNotice('对话已删除');
       if (get().activeId === id) {
         const next = rest.find((s) => !s.archived) ?? rest[0] ?? null;
@@ -759,7 +937,18 @@ export const useAppStore = create<AppState>()((set, get) => {
           const drop = new Set<string>();
           while (cur) { drop.add(cur); cur = byId.get(cur)?.parent ?? null; }
           lsSet(LS.collapsed, JSON.stringify(collapsed.filter((id) => !drop.has(id))));
+          window.dispatchEvent(new Event('memchain:collapsed-changed'));
         } catch { /* 折叠状态存不了不挡主链路 */ }
+        // 子对话继承父级显式作用域（之后只能缩小，见 setScope 上限）
+        const parentScope = get().scopes[parentId];
+        if (parentScope) {
+          const scopes = {
+            ...get().scopes,
+            [s.id]: { mcp: [...parentScope.mcp], skills: [...parentScope.skills] },
+          };
+          lsSet(LS.scopes, JSON.stringify(scopes));
+          set({ scopes });
+        }
         set((st) => ({
           sessions: [s, ...st.sessions], activeId: s.id, selectedNodeId: null,
         }));
@@ -781,14 +970,41 @@ export const useAppStore = create<AppState>()((set, get) => {
     },
 
     setScope: (id, kind, names) => {
-      const prev = get().scopes[id] ?? { mcp: [], skills: [] };
-      const scopes = {
-        ...get().scopes,
-        [id]: { ...prev, [kind]: names },
+      const st = get();
+      // 父子只缩不扩：超出祖先上限的直接剔除并明说
+      const cap = scopeCap(st.sessions, st.scopes, id, kind);
+      const uniq = [...new Set(names.filter(Boolean))];
+      const kept = cap ? uniq.filter((n) => cap.includes(n)) : uniq;
+      const dropped = uniq.filter((n) => !kept.includes(n));
+      const prev = st.scopes[id] ?? { mcp: [], skills: [] };
+      const scopes: ScopeMap = {
+        ...st.scopes,
+        [id]: { ...prev, [kind]: kept },
       };
+      // 父级缩小同步收窄已设作用域的子孙（不留越界启用项）
+      const kidsOf = new Map<string, string[]>();
+      for (const s of st.sessions) {
+        if (s.parent) kidsOf.set(s.parent, [...(kidsOf.get(s.parent) ?? []), s.id]);
+      }
+      const queue = [...(kidsOf.get(id) ?? [])];
+      const seen = new Set<string>();
+      while (queue.length) {
+        const cid = queue.shift() as string;
+        if (seen.has(cid)) continue;
+        seen.add(cid);
+        queue.push(...(kidsOf.get(cid) ?? []));
+        if (scopes[cid]) {
+          scopes[cid] = {
+            ...scopes[cid],
+            [kind]: scopes[cid][kind].filter((n) => kept.includes(n)),
+          };
+        }
+      }
       lsSet(LS.scopes, JSON.stringify(scopes));
       set({ scopes });
-      showNotice(`${kind === 'mcp' ? 'MCP' : 'Skill'} 作用域已更新：${names.join('、') || '未启用'}`);
+      showNotice(dropped.length
+        ? `子对话作用域只能缩小：${dropped.join('、')} 不在父对话范围内，未启用`
+        : `${kind === 'mcp' ? 'MCP' : 'Skill'} 作用域已更新：${kept.join('、') || '未启用'}`);
     },
     setPref: (key, value) => {
       const prefs = { ...get().prefs, [key]: value };
@@ -901,10 +1117,14 @@ export const useAppStore = create<AppState>()((set, get) => {
       lsSet(LS.model, modelId);
       set({ modelId });
     },
-    // 推理强度目前只存本地：sidecar /api/chat 尚无 effort 参数，不假装已传给模型
+    // 推理强度随 chat 发送（low/high 转 reasoning_effort，
+    // medium 默认不附加参数，见 api.chatStream）
     setEffort: (effort) => {
       lsSet(LS.effort, effort);
       set({ effort });
+      showNotice(effort !== 'medium' && get().health?.chatScope !== true
+        ? '推理强度已保存，但当前核心版本太旧、这次不会传给模型；安装最新版忆链后生效。'
+        : `推理强度：${effort === 'low' ? '低' : effort === 'high' ? '高' : '中（默认）'}，下一次发送生效`);
     },
   };
 });
