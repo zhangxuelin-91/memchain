@@ -1,6 +1,26 @@
-//! 更新层纯逻辑（第一阶段）：版本号比较与更新源多镜像列表。
-//! 热更新执行（下载/sha256 校验/journal 回滚）仍在 sidecar；
-//! 本 crate 把 cmpVer 与 updateSources 口径抽成纯函数，迁移时共用。
+//! 更新层纯逻辑：版本号比较、更新源多镜像列表、manifest
+//! 解析校验与 sha256 校验、更新计划决策（渠道/退避/回滚钉版）。
+//! 热更新执行（下载/journal 原子替换/冒烟/回滚落盘）仍在 sidecar；
+//! 本 crate 把 cmpVer、updateSources、validateManifest 与
+//! autoUpdateTick 的决策口径抽成纯函数，迁移时共用，行为不变。
+//!
+//! - 本模块：`cmpVer`、`hasUpdate`（含回滚钉版）、多镜像源列表；
+//! - [`manifest`]：manifest 双格式解析校验、sha256 校验；
+//! - [`plan`]：渠道（debug/stable）、轮询与坏版本退避、
+//!   坏版本 memo、候选择新排序、单候选安装决策、回滚钉版。
+
+pub mod manifest;
+pub mod plan;
+
+pub use manifest::{
+    check_package_version, is_valid_semver, is_valid_sha256_hex, parse_manifest, sha256_hex,
+    validate_manifest, verify_sha256, Manifest, ManifestError, ManifestFile, ALLOWED_UPDATE_FILES,
+};
+pub use plan::{
+    candidate_threshold, check_manual_apply, decide, is_backing_off, note_failure,
+    parse_custom_sources, rank_candidates, rollback_pin, should_stop_after_source, Channel,
+    FailedMemo, UpdateDecision,
+};
 
 use std::cmp::Ordering;
 
@@ -74,6 +94,25 @@ pub fn update_sources(primary: &str) -> Vec<String> {
     list
 }
 
+/// 更新源列表（含自定义多源覆盖，sidecar `updateSources` 完整口径）：
+/// `custom_env` 对应 `MEMCHAIN_UPDATE_SOURCES`，非空解析结果直接
+/// 用作源列表（不再追加 CDN 镜像）；否则走 [`update_sources`]。
+pub fn update_sources_with_custom(primary: &str, custom_env: Option<&str>) -> Vec<String> {
+    if let Some(custom) = custom_env {
+        let parsed = plan::parse_custom_sources(custom);
+        if !parsed.is_empty() {
+            return parsed;
+        }
+        // sidecar：env 设了但全是空项时 split 后 filter 为空列表，
+        // fetchUpdateCandidates 对空源直接返回 []（不回落默认源）。
+        // 这里保持同一结果：显式传 Some 即尊重其解析结果。
+        if !custom.is_empty() {
+            return parsed;
+        }
+    }
+    update_sources(primary)
+}
+
 /// 解析 `raw.githubusercontent.com/<owner>/<repo>/<branch>/<path...>`
 /// （JS 正则 `raw\.githubusercontent\.com\/([^/]+)\/([^/]+)\/([^/]+)\/(.+)$`）。
 fn parse_raw_github(url: &str) -> Option<(String, String, String, String)> {
@@ -135,5 +174,28 @@ mod tests {
         // 非 GitHub 主源不加镜像；空主源空列表
         assert_eq!(update_sources("https://example.com/m.json").len(), 1);
         assert!(update_sources("").is_empty());
+    }
+
+    #[test]
+    fn update_sources_custom_override() {
+        // 自定义多源直接用，不追加镜像
+        assert_eq!(
+            update_sources_with_custom(
+                "https://raw.githubusercontent.com/o/r/main/update/manifest.json",
+                Some("https://a/m.json, https://b/m.json")
+            ),
+            vec!["https://a/m.json", "https://b/m.json"]
+        );
+        // 未设 env / 空 env 走默认多镜像
+        assert_eq!(
+            update_sources_with_custom("https://example.com/m.json", None),
+            vec!["https://example.com/m.json"]
+        );
+        assert_eq!(
+            update_sources_with_custom("https://example.com/m.json", Some("")),
+            vec!["https://example.com/m.json"]
+        );
+        // env 设了但全空项：空列表，不回落（sidecar 同口径）
+        assert!(update_sources_with_custom("https://example.com/m.json", Some(" , ,")).is_empty());
     }
 }

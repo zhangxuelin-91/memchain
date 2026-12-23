@@ -7,7 +7,9 @@ import Sidebar from './components/Sidebar';
 import ChatView from './components/ChatView';
 import Composer from './components/Composer';
 import RightPanel from './components/RightPanel';
-import ChainConsole from './components/ChainConsole';
+import ChainConsole, { NodeTableModal } from './components/ChainConsole';
+import { IconChain } from './components/icons';
+import * as api from './lib/api';
 import SettingsModal from './components/SettingsModal';
 import ProviderSettings from './components/ProviderSettings';
 import AccountSettings from './components/AccountSettings';
@@ -42,7 +44,98 @@ const RESIZE_NAME: Record<string, string> = {
 
 type TextDlg =
   | { kind: 'goal'; initial: string }
-  | { kind: 'rename'; sessionId: string; initial: string };
+  | { kind: 'rename'; sessionId: string; initial: string }
+  | { kind: 'workpath'; sessionId: string; initial: string }
+  | { kind: 'scope-mcp' | 'scope-skills'; sessionId: string; initial: string };
+
+const DLG_TITLE: Record<TextDlg['kind'], string> = {
+  goal: '设定本对话目标', rename: '重命名对话', workpath: '工作路径',
+  'scope-mcp': 'MCP 作用域（逗号分隔，留空为不启用）',
+  'scope-skills': 'Skill 作用域（逗号分隔，留空为不启用）',
+};
+
+/** 关于页：检查更新/通道/更新源（sidecar /api/update/*，单文件同口径） */
+function UpdateRows() {
+  const s = useAppStore();
+  const [busy, setBusy] = useState(false);
+  const [channel, setChannel] = useState(s.health?.channel ?? 'stable');
+  const [repo, setRepo] = useState('');
+  const [confirm, setConfirm] = useState<string | null>(null);
+  const check = async () => {
+    setBusy(true);
+    try {
+      const d = await api.checkUpdate();
+      if (d.channel) setChannel(d.channel);
+      if (d.hasUpdate) setConfirm(d.latest ?? '');
+      else s.showNotice(d.hint || `已是最新版 ${d.current}`);
+    } catch {
+      s.showNotice('预览版没有本地服务，软件版里可检查更新');
+    } finally { setBusy(false); }
+  };
+  return (
+    <>
+      <div className="set-row">
+        <div className="info"><b>检查更新</b><p>发现新版自动下载更新，数据保留</p></div>
+        <button className="btn btn-line" disabled={busy} onClick={() => void check()}>
+          {busy ? '检查中…' : '检查'}
+        </button>
+      </div>
+      <div className="set-row">
+        <div className="info"><b>更新通道</b><p>调试：10 秒轮询实时更新；正式：30 分钟轮询</p></div>
+        <select
+          className="model-sel" value={channel}
+          onChange={(e) => {
+            setChannel(e.target.value);
+            api.setUpdateChannel({ channel: e.target.value })
+              .then((hint) => s.showNotice(hint || '通道已切换'))
+              .catch(() => s.showNotice('预览版没有本地服务，软件版里可切换通道'));
+          }}
+        >
+          <option value="stable">正式通道</option>
+          <option value="debug">调试通道</option>
+        </select>
+      </div>
+      <div className="set-row">
+        <div className="info"><b>GitHub 更新源</b><p>默认 zhangxuelin-91/memchain，可改</p></div>
+        <span style={{ display: 'flex', gap: 6 }}>
+          <input
+            placeholder="用户名/memchain" value={repo} style={{ width: 150 }}
+            onChange={(e) => setRepo(e.target.value)}
+          />
+          <button
+            className="btn btn-line"
+            onClick={() => {
+              if (!repo.trim()) { s.showNotice('先填仓库名，如 用户名/memchain'); return; }
+              api.setUpdateChannel({ repo: repo.trim() })
+                .then(() => s.showNotice('更新源已保存，正在检查新版'))
+                .catch(() => s.showNotice('预览版没有本地服务，软件版里可设置更新源'));
+            }}
+          >保存</button>
+        </span>
+      </div>
+      {confirm !== null && (
+        <div className="mc-dlg">
+          <div className="mc-card">
+            <h3>发现新版本 {confirm}（当前 {s.health?.version ?? ''}），现在更新？数据保留，更新后刷新即新版。</h3>
+            <div className="mc-btns">
+              <button className="mc-cancel" onClick={() => setConfirm(null)}>暂不更新</button>
+              <button
+                className="mc-ok"
+                onClick={() => {
+                  setConfirm(null);
+                  api.applyUpdate()
+                    .then((hint) => s.showNotice(hint))
+                    .catch((e: unknown) => s.showNotice(
+                      `更新失败：${e instanceof Error ? e.message : String(e)}`));
+                }}
+              >现在更新</button>
+            </div>
+          </div>
+        </div>
+      )}
+    </>
+  );
+}
 
 export default function App() {
   const s = useAppStore();
@@ -53,11 +146,37 @@ export default function App() {
   const [dlgText, setDlgText] = useState('');
   const [deleteId, setDeleteId] = useState<string | null>(null);
   const [confirmFull, setConfirmFull] = useState(false);
+  const [tableId, setTableId] = useState<string | null>(null);
 
   useEffect(() => { void s.init(); }, []); // eslint-disable-line react-hooks/exhaustive-deps
   // Tauri 壳内才显示红黄绿圆点与边缘缩放（CSS 以 body.mc-tauri 为开关）
   useEffect(() => {
     if (isTauri()) document.body.classList.add('mc-tauri');
+  }, []);
+  // 软件感：禁网页右键菜单/拖图/F5 刷新；自有右键菜单保留，输入框内保留原生菜单
+  useEffect(() => {
+    const onCtx = (e: MouseEvent) => {
+      if (e.defaultPrevented) return;
+      const el = e.target as HTMLElement;
+      if (el.closest('input,textarea,[contenteditable="true"]')) return;
+      e.preventDefault();
+    };
+    const onDrag = (e: DragEvent) => {
+      if ((e.target as HTMLElement).closest('img,a')) e.preventDefault();
+    };
+    const onKey = (e: KeyboardEvent) => {
+      const k = e.key.toLowerCase();
+      if (k === 'f5' || k === 'f12') { e.preventDefault(); return; }
+      if ((e.ctrlKey || e.metaKey) && ['r', 'p', 's', 'u'].includes(k)) e.preventDefault();
+    };
+    document.addEventListener('contextmenu', onCtx);
+    document.addEventListener('dragstart', onDrag);
+    document.addEventListener('keydown', onKey, true);
+    return () => {
+      document.removeEventListener('contextmenu', onCtx);
+      document.removeEventListener('dragstart', onDrag);
+      document.removeEventListener('keydown', onKey, true);
+    };
   }, []);
 
   const budget = s.slc?.budgetTokens ?? 1_000_000;
@@ -74,7 +193,13 @@ export default function App() {
   const submitTextDlg = () => {
     if (!textDlg) return;
     if (textDlg.kind === 'goal') void s.setGoal(dlgText.trim());
-    else void s.renameSession(textDlg.sessionId, dlgText);
+    else if (textDlg.kind === 'rename') void s.renameSession(textDlg.sessionId, dlgText);
+    else if (textDlg.kind === 'workpath') void s.setWorkPath(textDlg.sessionId, dlgText.trim());
+    else {
+      s.setScope(textDlg.sessionId,
+        textDlg.kind === 'scope-mcp' ? 'mcp' : 'skills',
+        dlgText.split(/[,，]/).map((x) => x.trim()).filter(Boolean));
+    }
     setTextDlg(null);
   };
 
@@ -146,6 +271,7 @@ export default function App() {
         <div className="set-row"><div className="info"><b>记忆引擎</b>
           <p>{s.conn !== 'online' ? '未连接'
             : s.health?.core ? 'Rust 核心可用' : 'JS 引擎（Rust 核心未就绪时自动降级）'}</p></div></div>
+        <UpdateRows />
       </>
     ),
   };
@@ -188,7 +314,7 @@ export default function App() {
             if (s.activeId) void s.selectSession(s.activeId);
             s.setConsoleOpen(true);
           }}
-        >⛓</button>
+        >{IconChain}</button>
         <button className="icon-btn" aria-label="昼夜" onClick={s.toggleTheme}>◐</button>
       </header>
       <main>
@@ -213,8 +339,12 @@ export default function App() {
             setCtxMenu({
               id,
               x: Math.min(e.clientX, innerWidth - 284),
-              y: Math.min(e.clientY, innerHeight - 240),
+              y: Math.min(e.clientY, innerHeight - 520),
             });
+          }}
+          onAltSelect={(id) => {
+            void s.selectSession(id);
+            s.setConsoleOpen(true);
           }}
         />
         <section id="center">
@@ -255,6 +385,18 @@ export default function App() {
             onPromptOptChange={s.setPromptOpt}
             onModelChange={(id) => { s.setModel(id); s.showNotice(`已切换模型：${id}`); }}
             onEffortChange={s.setEffort}
+            voiceSessionId={s.activeId}
+            voiceOnline={s.conn === 'online'}
+            voiceContext={session
+              ? `${session.title}\n${session.messages.slice(-8)
+                .map((m) => m.text).join('\n').slice(-1500)}`
+              : ''}
+            onFork={() => {
+              if (s.activeId) void s.newChildSession(s.activeId);
+              else s.showNotice('暂无对话可分支，先新建一个对话。');
+            }}
+            onCompact={() => void s.compactMemory()}
+            onClear={() => void s.newSession()}
           />
         </section>
         <RightPanel
@@ -263,6 +405,16 @@ export default function App() {
           models={s.models}
           selectedNodeId={s.selectedNodeId}
           slcLabel={s.slc ? fmtTok(slcUsed(s.slc)) : undefined}
+          scope={s.activeId && s.scopes[s.activeId]
+            ? [
+              ...s.scopes[s.activeId].mcp.map((name) => ({
+                name, desc: 'MCP 作用域（本会话）', on: true,
+              })),
+              ...s.scopes[s.activeId].skills.map((name) => ({
+                name, desc: 'Skill 作用域（本会话）', on: true,
+              })),
+            ]
+            : undefined}
           onTabChange={s.setRightTab}
           onSelectNode={s.selectNode}
           onSemanticEdit={s.semanticEdit}
@@ -276,7 +428,21 @@ export default function App() {
           onBack={() => s.setConsoleOpen(false)}
           onSelectNode={s.selectNode}
           onSemanticEdit={s.semanticEdit}
-          onExportSnapshot={() => s.showNotice('Snapshot 导出本阶段还没接进来。')}
+          onExportSnapshot={() => {
+            const blob = new Blob([JSON.stringify({
+              app: '忆链 MemChain', exportedAt: new Date().toISOString(),
+              session: session
+                ? { id: session.id, title: session.title, goal: session.goal }
+                : null,
+              nodes,
+            }, null, 2)], { type: 'application/json' });
+            const a = document.createElement('a');
+            a.href = URL.createObjectURL(blob);
+            a.download = 'memchain-snapshot.json';
+            a.click();
+            URL.revokeObjectURL(a.href);
+            s.showNotice(`Snapshot 已导出（${nodes.length} 个记忆节点）`);
+          }}
         />
       )}
       <SettingsModal
@@ -317,19 +483,77 @@ export default function App() {
             onContextMenu={(e) => { e.preventDefault(); setCtxMenu(null); }}
           />
           <div className="ctxmenu show" style={{ left: ctxMenu.x, top: ctxMenu.y }}>
+            <button onClick={() => { setCtxMenu(null); void s.togglePin(menuSession.id); }}>
+              <span className="ic">☆</span>{menuSession.pinned ? '取消置顶' : '置顶会话'}
+            </button>
             <button onClick={() => {
               setCtxMenu(null);
               openTextDlg({ kind: 'rename', sessionId: menuSession.id, initial: menuSession.title });
-            }}><span className="ic">✎</span>重命名</button>
-            <button onClick={() => { setCtxMenu(null); void s.togglePin(menuSession.id); }}>
-              <span className="ic">📌</span>{menuSession.pinned ? '取消置顶' : '置顶'}
-            </button>
-            <button onClick={() => { setCtxMenu(null); void s.toggleArchive(menuSession.id); }}>
-              <span className="ic">🗄</span>{menuSession.archived ? '取消归档' : '归档'}
+            }}><span className="ic">✎</span>重命名<kbd>Ctrl + Alt + G</kbd></button>
+            <hr />
+            <button onClick={() => {
+              setCtxMenu(null);
+              navigator.clipboard?.writeText(menuSession.id)
+                .then(() => s.showNotice(`Session ID 已复制：${menuSession.id}`))
+                .catch(() => s.showNotice(`Session ID：${menuSession.id}`));
+            }}><span className="ic">⧉</span>复制 Session ID</button>
+            <button onClick={() => {
+              setCtxMenu(null);
+              void s.selectSession(menuSession.id);
+              s.setConsoleOpen(false);
+            }}><span className="ic">↗</span>在应用中打开<kbd>›</kbd></button>
+            <button onClick={() => {
+              setCtxMenu(null);
+              void s.selectSession(menuSession.id);
+              s.setConsoleOpen(true);
+            }}><span className="ic">⛓</span>记忆图谱（链式）...</button>
+            <button onClick={() => {
+              setCtxMenu(null);
+              void s.newChildSession(menuSession.id);
+            }}><span className="ic">＋</span>新建子对话</button>
+            <button onClick={() => {
+              setCtxMenu(null);
+              void s.selectSession(menuSession.id);
+              setTableId(menuSession.id);
+            }}><span className="ic">▦</span>纵横表</button>
+            <button onClick={() => {
+              setCtxMenu(null);
+              openTextDlg({
+                kind: 'scope-mcp', sessionId: menuSession.id,
+                initial: (s.scopes[menuSession.id]?.mcp ?? []).join(','),
+              });
+            }}><span className="ic">◆</span>MCP 作用域...</button>
+            <button onClick={() => {
+              setCtxMenu(null);
+              openTextDlg({
+                kind: 'scope-skills', sessionId: menuSession.id,
+                initial: (s.scopes[menuSession.id]?.skills ?? []).join(','),
+              });
+            }}><span className="ic">◆</span>Skill 作用域...</button>
+            <button onClick={() => {
+              setCtxMenu(null);
+              openTextDlg({
+                kind: 'workpath', sessionId: menuSession.id,
+                initial: menuSession.workPath ?? '',
+              });
+            }}><span className="ic">▸</span>工作路径...</button>
+            <button onClick={() => {
+              setCtxMenu(null);
+              void s.selectSession(menuSession.id).then(() => s.compactMemory());
+              s.setConsoleOpen(true);
+            }}><span className="ic">⌕</span>索引本对话并打开图谱</button>
+            <button onClick={() => {
+              setCtxMenu(null);
+              void s.refreshSessions();
+              s.showNotice('已按最近更新排序');
+            }}><span className="ic">⇅</span>自动排序（实验）</button>
+            <button className="danger" onClick={() => { setCtxMenu(null); setDeleteId(menuSession.id); }}>
+              <span className="ic">✕</span>彻底删除对话（删除所有产物）
             </button>
             <hr />
-            <button className="danger" onClick={() => { setCtxMenu(null); setDeleteId(menuSession.id); }}>
-              <span className="ic">🗑</span>删除对话
+            <button onClick={() => { setCtxMenu(null); void s.toggleArchive(menuSession.id); }}>
+              <span className="ic">◆</span>{menuSession.archived ? '取消归档' : '归档会话'}
+              <kbd>Ctrl + Shift + A</kbd>
             </button>
           </div>
         </>
@@ -338,10 +562,13 @@ export default function App() {
       {textDlg && (
         <div className="mc-dlg" onClick={() => setTextDlg(null)}>
           <div className="mc-card" onClick={(e) => e.stopPropagation()}>
-            <h3>{textDlg.kind === 'goal' ? '设定本对话目标' : '重命名对话'}</h3>
+            <h3>{DLG_TITLE[textDlg.kind]}</h3>
             <input
               autoFocus value={dlgText}
-              placeholder={textDlg.kind === 'goal' ? '如：把记忆检索做到可验收' : '对话标题'}
+              placeholder={textDlg.kind === 'goal' ? '如：把记忆检索做到可验收'
+                : textDlg.kind === 'rename' ? '对话标题'
+                : textDlg.kind === 'workpath' ? '如：D:\\projects\\memchain（留空清除）'
+                : '名称，逗号分隔'}
               onChange={(e) => setDlgText(e.target.value)}
               onKeyDown={(e) => {
                 if (e.key === 'Enter' && !e.nativeEvent.isComposing) submitTextDlg();
@@ -384,6 +611,14 @@ export default function App() {
             </div>
           </div>
         </div>
+      )}
+
+      {tableId && (
+        <NodeTableModal
+          nodes={nodes}
+          title={s.sessions.find((x) => x.id === tableId)?.title}
+          onClose={() => setTableId(null)}
+        />
       )}
 
       <div className={`toast${s.notice ? ' show' : ''}`} role="status">{s.notice ?? ''}</div>

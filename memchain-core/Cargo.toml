@@ -15,3 +15,7 @@ path = "src/main.rs"
 
 [dependencies]
 memchain-memory = { path = "../crates/memchain-memory" }
+memchain-account = { path = "../crates/memchain-account" }
+memchain-update = { path = "../crates/memchain-update" }
+memchain-team = { path = "../crates/memchain-team" }
+memchain-plugin = { path = "../crates/memchain-plugin" }

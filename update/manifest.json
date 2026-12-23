@@ -1,6 +1,6 @@
 {
-  "version": "0.3.26",
-  "packageUrl": "package-0.3.26.json",
-  "sha256": "9443bad0257ab910d07209029cf53c4777dfb491797f7ffda552a64e4c6dbcb8",
-  "notes": "语音上下文热词转写/输入框内提示词优化/父子折叠/图标黑白/架构定版"
+  "version": "0.3.27",
+  "packageUrl": "package-0.3.27.json",
+  "sha256": "3ceab677681d8bd322332fc894212a97bba3e23fc8bce88b96075da86e6307cf",
+  "notes": "账号更新团队插件迁Rust/React前端接入"
 }

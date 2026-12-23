@@ -3,6 +3,6 @@ name = "memchain-plugin"
 version = "0.1.0"
 edition.workspace = true
 license.workspace = true
-description = "忆链 MemChain 插件层纯逻辑：DSH 插件包 manifest（dsh.bundle）校验"
+description = "忆链 MemChain 插件层纯逻辑：DSH 插件包 manifest/bundle/权限声明校验 + 注册表启停 + 作用域白名单（父子只缩不扩）"
 
 [dependencies]

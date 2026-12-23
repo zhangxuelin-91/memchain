@@ -26,7 +26,7 @@ const here = dunce(dirname(fileURLToPath(import.meta.url)));
 const root = join(here, '..', 'frontend');
 const dataDir = dunce(process.env.MEMCHAIN_DATA_DIR) || join(here, '..', 'data');
 const port = +(process.env.MEMCHAIN_PORT || 17890);
-const VERSION = '0.3.26';
+const VERSION = '0.3.27';
 const workspaceRoot = resolve(dunce(process.env.MEMCHAIN_WORKSPACE) || join(here, '..', 'workspace'));
 const DEFAULT_GITHUB_REPO = 'zhangxuelin-91/memchain';
 const updateUrlEnv = process.env.MEMCHAIN_UPDATE_URL || '';
@@ -1935,6 +1935,8 @@ if (!r.ok) throw Object.assign(new Error(r.error || 'Rust 核心拒绝了这个�
 return r;
 }
 
+// 纯逻辑 op 走 Rust crate（账号/更新/团队/插件），无核心或旧核心不支持时返回 null 走 JS 口径
+async function coreLogic(reqObj){ try{ if(!coreBin()) return null; const r=await callCore(reqObj,3000); return r&&r.ok?r:null; }catch{ return null; } }
 function insideWorkspace(p){const r=relative(workspaceRoot,resolve(p));
   return r===''||(!r.startsWith('..')&&!isAbsolute(r))}
 function guardPath(p,write){
@@ -2612,6 +2614,9 @@ const name = b.name || manifest.name;
 if (!name) return json(res, 400, { ok: false, hint: '插件缺 name'});
 if (!manifest.dsh?.bundle &&!b.allowPlain)
 return json(res, 400, { ok: false, hint: 'package.json 里没有 dsh.bundle，不是 DSH 插件包'});
+if (manifest.dsh?.bundle){ const pv=await coreLogic({op:'plugin.validate',name,bundle:String(manifest.dsh.bundle)});
+  if(!pv){ /* 旧核心无此 op 时再直查一次区分拒绝与不支持 */ try{ const r=coreBin()?await callCore({op:'plugin.validate',name,bundle:String(manifest.dsh.bundle)},3000):null;
+    if(r&&!r.ok&&!/未知|unknown/i.test(r.error||'')) return json(res,400,{ok:false,hint:r.error}); }catch{} } }
 db.prepare(`INSERT INTO plugins(name,version,manifest,enabled,installed_at) VALUES(?,?,?,?,?)
 ON CONFLICT(name) DO UPDATE SET version=excluded.version,manifest=excluded.manifest`)
 .run(name, manifest.version || b.version || '', JSON.stringify(manifest), 1, Date.now());
@@ -2896,7 +2901,8 @@ function teamRoom(code) {
   return teamRooms.get(code);
 }
 if (path === '/api/team/create' && req.method === 'POST') {
-  const code = String(randomInt(100000, 1000000));
+  const rustCode = await coreLogic({op:'team.code',seed:Date.now()^randomInt(0,1e9)});
+  const code = rustCode?.code || String(randomInt(100000, 1000000));
   teamRoom(code);
   kvSet('team-room', JSON.stringify({ code, role: 'captain', created: Date.now() }));
   return json(res, 200, { ok: true, code, hint: '成员在同一 WiFi 下填队长电脑 IP 与此邀请码加入' });
@@ -2972,6 +2978,17 @@ if (path === '/api/plugins/load' && req.method === 'POST') {
 }
 
 // --- 静态前端 ---
+// React TS 新前端（逐步替代单文件）：/react/ 提供 frontend-dist 构建产物
+if (path === '/react' || path.startsWith('/react/')) {
+  const rel = path === '/react' ? 'index.html' : path.slice('/react/'.length) || 'index.html';
+  const distRoot = join(here, '..', 'frontend-dist');
+  const fp = join(distRoot, rel);
+  if (!fp.startsWith(distRoot)) return json(res, 403, { ok:false, hint:'路径不允许' });
+  try { const buf = await readFile(fp);
+    const ct = fp.endsWith('.html')?'text/html; charset=utf-8':fp.endsWith('.js')?'text/javascript':fp.endsWith('.css')?'text/css':'application/octet-stream';
+    res.writeHead(200, {'content-type':ct,'cache-control':'no-store'}); return res.end(buf);
+  } catch { return json(res, 404, { ok:false, hint:'React 前端未构建（frontend-dist 缺失），单文件界面仍在 /' }); }
+}
 if (path === '/' || path === '/index.html') {
 const html = await readFile(join(root, 'index.html'));
 res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store'});

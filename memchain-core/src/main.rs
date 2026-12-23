@@ -676,6 +676,10 @@ fn handle(req: &Json) -> Json {
                         "exec",
                         "memory.search",
                         "prompt.optimize",
+                        "account.check",
+                        "update.validate",
+                        "team.code",
+                        "plugin.validate",
                     ]
                     .iter()
                     .map(|s| Json::Str(s.to_string()))
@@ -685,6 +689,36 @@ fn handle(req: &Json) -> Json {
         ]),
         "memory.search" => handle_memory_search(req),
         "prompt.optimize" => handle_prompt_optimize(req),
+        "account.check" => {
+            let email = opt_str(req, "email").ok().flatten().unwrap_or("");
+            let password = opt_str(req, "password").ok().flatten().unwrap_or("");
+            ok(vec![
+                ("engine".into(), Json::Str("rust".into())),
+                ("emailOk".into(), Json::Bool(memchain_account::email::is_valid_email(email))),
+                ("email".into(), Json::Str(memchain_account::email::normalize_email(email))),
+                ("passwordOk".into(), Json::Bool(memchain_account::email::validate_password(password))),
+            ])
+        }
+        "update.validate" => {
+            let text = opt_str(req, "manifest").ok().flatten().unwrap_or("");
+            match memchain_update::manifest::parse_manifest(text) {
+                Ok(m) => ok(vec![("engine".into(), Json::Str("rust".into())), ("version".into(), Json::Str(m.version))]),
+                Err(e) => err(e.to_string()),
+            }
+        }
+        "team.code" => {
+            let seed = req.get("seed").and_then(|v| if let Json::Num(n)=v { n.parse::<u64>().ok() } else { None }).unwrap_or(0);
+            ok(vec![("engine".into(), Json::Str("rust".into())), ("code".into(), Json::Str(memchain_team::generate_code(seed)))])
+        }
+        "plugin.validate" => {
+            let name = opt_str(req, "name").ok().flatten().unwrap_or("");
+            let bundle = opt_str(req, "bundle").ok().flatten().filter(|b| !b.is_empty());
+            let manifest = memchain_plugin::Manifest { name: name.to_string(), version: String::new(), dsh_bundle: bundle.map(|b| b.to_string()), permissions: Vec::new() };
+            match memchain_plugin::validate_manifest(None, &manifest, false) {
+                Ok(v) => ok(vec![("engine".into(), Json::Str("rust".into())), ("name".into(), Json::Str(v.name))]),
+                Err(e) => err(e),
+            }
+        }
         "list" => {
             let sb = match sandbox_from(req) {
                 Ok(sb) => sb,

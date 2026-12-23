@@ -165,6 +165,43 @@ export function SemanticEditBox({ models, disabled = false, onSubmit }: Semantic
   );
 }
 
+/** 纵横表：节点表格视图（单文件 openTable，右键菜单/控制台共用） */
+export function NodeTableModal({ nodes, title, onClose }: {
+  nodes: MemoryNode[]; title?: string; onClose: () => void;
+}) {
+  return (
+    <div className="mask show" id="tableMask" onClick={onClose}>
+      <div className="modal panel-modal" onClick={(e) => e.stopPropagation()}>
+        <div style={{ display: 'flex', alignItems: 'center' }}>
+          <h2 style={{ flex: 1 }}>纵横表{title ? ` · ${title}` : ''}</h2>
+          <button className="set-close" aria-label="关闭" onClick={onClose}>✕</button>
+        </div>
+        <div id="tableBody" style={{ overflowX: 'auto' }}>
+          {nodes.length ? (
+            <table className="grid">
+              <thead><tr>
+                <th>节点</th><th>标题</th><th>类型</th><th>层级</th><th>内容</th>
+              </tr></thead>
+              <tbody>
+                {nodes.map((n, i) => (
+                  <tr key={n.id}>
+                    <td>TAG#{i + 1}</td><td>{n.title}</td><td>{n.kind}</td>
+                    <td>SLC {n.layer || 'L1'}</td>
+                    <td>{(n.keys.length ? n.keys.join(' · ') : n.body).slice(0, 80)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          ) : (
+            <div className="empty"><div className="ring-lg" />
+              暂无记忆节点，先对话产生记忆点</div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
 export interface ChainConsoleProps {
   nodes: MemoryNode[];
   models: ModelOption[];
@@ -176,20 +213,41 @@ export interface ChainConsoleProps {
 }
 
 export default function ChainConsole(p: ChainConsoleProps) {
+  const [tableOpen, setTableOpen] = useState(false);
+  const sel = p.nodes.find((n) => n.id === p.selectedId) ?? null;
   return (
+    <>
     <div id="graphWrap" className="show">
       <div id="graphBar">
         <button className="chip-btn" onClick={p.onBack}>← 返回对话</button>
         <span className="gt">⛓ 链式记忆控制台</span>
         <span style={{ fontSize: 12, color: 'var(--muted)' }}>{p.nodes.length} 个节点</span>
         <span style={{ flex: 1 }} />
+        <button className="chip-btn" onClick={() => setTableOpen(true)}>纵横表</button>
         <button className="chip-btn" onClick={p.onExportSnapshot}>Snapshot 导出</button>
         <KindLegend />
       </div>
       <div id="graphBody">
         <MemoryTree nodes={p.nodes} selectedId={p.selectedId} onSelect={p.onSelectNode} />
+        {sel && (
+          <div className="node-detail" id="detailCard">
+            <b>{sel.title}{sel.mistake && <span className="mem-badge" title="曾记错已纠正">!</span>}</b>
+            <p>{sel.body || '（无正文）'}</p>
+            <div className="meta">
+              <span className="layer">SLC {sel.layer || 'L1'}</span>
+              <span className="src">{sel.source || sel.kind}</span>
+              <span>重要度 {sel.score || 50}</span>
+              {sel.keys.length > 0 && <span>语义键：{sel.keys.join(' · ')}</span>}
+              {sel.tags.length > 0 && <span>{sel.tags.map((x) => `#${x}`).join(' ')}</span>}
+            </div>
+          </div>
+        )}
         <SemanticEditBox models={p.models} onSubmit={p.onSemanticEdit} />
       </div>
     </div>
+    {tableOpen && (
+      <NodeTableModal nodes={p.nodes} onClose={() => setTableOpen(false)} />
+    )}
+    </>
   );
 }

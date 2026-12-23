@@ -6,6 +6,8 @@ import {
   type EffortLevel, type ModelOption, type PermissionMode,
 } from '../lib/types';
 import { useVoiceInput } from '../lib/voice';
+import { optimizePrompt } from '../lib/api';
+import { IconWand } from './icons';
 
 export interface ComposerProps {
   goal?: string;
@@ -23,10 +25,25 @@ export interface ComposerProps {
   onPromptOptChange?: (on: boolean) => void;
   onModelChange?: (id: string) => void;
   onEffortChange?: (effort: EffortLevel) => void;
-  /** 语音识别状态/失败提示（识别本身在 Composer 内走 Web Speech） */
+  /** 语音识别状态/失败提示 */
   onNotice?: (text: string) => void;
   onSetGoal?: () => void;
+  /** 语音转写参数（上下文热词）：会话 id + 标题/最近消息拼的上下文 */
+  voiceSessionId?: string | null;
+  voiceContext?: string;
+  voiceOnline?: boolean;
+  /** 斜杠命令：/fork 开子对话、/compact 压缩进记忆、/clear 新对话 */
+  onFork?: () => void;
+  onCompact?: () => void;
+  onClear?: () => void;
 }
+
+const SLASH_CMDS: [string, string][] = [
+  ['/model', '切换模型'], ['/permission', '权限预设'], ['/plan', 'Plan 模式'],
+  ['/goal', '设定会话目标'], ['/skill', '引用 Skill'],
+  ['/compact', '压缩上下文到记忆'], ['/fork', '从此处开子对话'],
+  ['/clear', '清空当前对话'],
+];
 
 const MIC = (
   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8"
@@ -51,6 +68,8 @@ export default function Composer(p: ComposerProps) {
   const voice = useVoiceInput({
     onLiveText: (t) => setText(voiceBaseRef.current + t),
     onNotice: (t) => p.onNotice?.(t),
+    slot: p.modelId, sessionId: p.voiceSessionId,
+    context: p.voiceContext, online: p.voiceOnline,
   });
   const toggleVoice = () => {
     if (!voice.recording) {
@@ -58,6 +77,52 @@ export default function Composer(p: ComposerProps) {
     }
     voice.toggle();
   };
+  // 输入框内优化（单文件 v53）：停顿 1.2 秒自动优化并替换输入框内容，
+  // 用户可编辑、可还原；发送只发框内当前内容，不在发送时偷偷改。
+  const [optNote, setOptNote] = useState<string | null>(null);
+  const undoRef = useRef('');
+  const lastOptimizedRef = useRef('');
+  const optimizingRef = useRef(false);
+  const textRef = useRef('');
+  textRef.current = text;
+  useEffect(() => {
+    if (!p.promptOpt || voice.recording) return;
+    const v = text.trim();
+    if (!v || v.startsWith('/') || v.includes('【目标】') || v.length < 4) return;
+    if (text === lastOptimizedRef.current) return;
+    const timer = window.setTimeout(() => {
+      if (optimizingRef.current) return;
+      optimizingRef.current = true;
+      optimizePrompt(v, p.modelId)
+        .then((r) => {
+          if (textRef.current.trim() !== v) return; // 优化期间用户又改了，不覆盖
+          undoRef.current = textRef.current;
+          lastOptimizedRef.current = r.optimized;
+          setText(r.optimized);
+          setOptNote(`已在输入框内优化，可编辑后发送 · ${r.note}`);
+        })
+        .catch((e: unknown) => p.onNotice?.(
+          `优化失败，原文保留在输入框：${e instanceof Error ? e.message : String(e)}`))
+        .finally(() => { optimizingRef.current = false; });
+    }, 1200);
+    return () => window.clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [text, p.promptOpt, voice.recording]);
+
+  const slashList = text.startsWith('/') && !text.includes(' ')
+    ? SLASH_CMDS.filter(([c]) => c.startsWith(text)) : [];
+  const runSlash = (cmd: string) => {
+    setText('');
+    if (cmd === '/model') setMenu('model');
+    else if (cmd === '/permission') setMenu('perm');
+    else if (cmd === '/goal') p.onSetGoal?.();
+    else if (cmd === '/fork') p.onFork?.();
+    else if (cmd === '/compact') p.onCompact?.();
+    else if (cmd === '/clear') p.onClear?.();
+    else if (cmd === '/skill') p.onNotice?.('引用 Skill 在左栏「插件 → Skill」里检测导入，作用域在对话右键菜单里设。');
+    else if (cmd === '/plan') p.onNotice?.('Plan 模式还没接进来，先用目标条设定本对话目标。');
+  };
+
   // 录音波形：Analyser 时域数据实时绘制
   useEffect(() => {
     if (!voice.recording) return;
@@ -98,7 +163,7 @@ export default function Composer(p: ComposerProps) {
   const send = () => {
     const v = text.trim();
     if (!v || p.busy) return;
-    if (p.onSend?.(v) !== false) setText('');
+    if (p.onSend?.(v) !== false) { setText(''); setOptNote(null); }
   };
   const pickPerm = (mode: PermissionMode) => {
     setMenu(null);
@@ -109,10 +174,19 @@ export default function Composer(p: ComposerProps) {
 
   return (
     <div className={`composer${voice.recording ? ' recording' : ''}`}>
-      <div className="goalbar" id="goalBar">
+      <div className={`goalbar${p.goal ? ' has-goal' : ''}`} id="goalBar">
         <span>◎</span><span>{p.goal || '未设置目标'}</span>
         <button onClick={p.onSetGoal}>设定目标</button>
       </div>
+      {slashList.length > 0 && (
+        <div className="slash show" id="slashMenu">
+          {slashList.map(([cmd, desc]) => (
+            <button key={cmd} onClick={() => runSlash(cmd)}>
+              <code>{cmd}</code><span>{desc}</span>
+            </button>
+          ))}
+        </div>
+      )}
       <div className="box">
         <textarea
           id="input" rows={2} value={text}
@@ -140,7 +214,7 @@ export default function Composer(p: ComposerProps) {
             className={`chip-btn${p.promptOpt ? ' on' : ''}`} id="optBtn" type="button"
             title={`提示词优化：${p.promptOpt ? '已开启，输入停顿后在输入框内优化，可改可还原' : '已关闭，原样发送'}（点按切换）`}
             onClick={() => p.onPromptOptChange?.(!p.promptOpt)}
-          ><span className="opt-t">✨ 优化</span><span className="sw" /></button>
+          ><span className="opt-t" style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>{IconWand}优化</span><span className="sw" /></button>
           <button
             className="model-btn" id="modelBtn"
             onClick={() => setMenu(menu === 'model' ? null : 'model')}
@@ -177,6 +251,27 @@ export default function Composer(p: ComposerProps) {
           </button>
         </div>
       </div>
+      {optNote && (
+        <div id="optNote" className="show">
+          <span id="optNoteText">{optNote}</span>
+          <button
+            type="button" id="optUndo"
+            onClick={() => {
+              setText(undoRef.current);
+              lastOptimizedRef.current = undoRef.current;
+              setOptNote(null);
+            }}
+          >还原原文</button>
+        </div>
+      )}
+      {voice.retryText && (
+        <div id="voiceRetry" className="show">
+          <span id="voiceRetryText">{voice.retryText}</span>
+          <button type="button" id="voiceRetryBtn" onClick={voice.retry}>
+            {voice.transcribing ? '转写中…' : '重新转写'}
+          </button>
+        </div>
+      )}
       <div className="hint">模型由你导入，忆链只负责记忆结构与协同</div>
 
       {menu === 'perm' && (

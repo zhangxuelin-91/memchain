@@ -18,6 +18,8 @@ const LS = {
   account: 'memchain-account-email',
   multi: 'memchain-multi',
   team: 'memchain-team',
+  scopes: 'memchain-scopes',
+  collapsed: 'memchain-collapsed',
 };
 const lsGet = (k: string): string | null => {
   try { return localStorage.getItem(k); } catch { return null; }
@@ -71,7 +73,7 @@ export interface AppState {
   settingsOpen: boolean;
   settingsSection: SettingsSection;
   permission: PermissionMode;
-  /** 提示词优化开关（单文件 v46/v49：开=发送前自动优化） */
+  /** 提示词优化开关（单文件 v53：开=输入框内停顿优化，可改可还原） */
   promptOpt: boolean;
   /** 已选模型 slot「providerId / model」，null=未接入 */
   modelId: string | null;
@@ -82,6 +84,8 @@ export interface AppState {
   panel: SidePanel | null;
   multi: MultiConfig;
   team: TeamState | null;
+  /** 每对话 MCP/Skill 作用域（本机保存，右键菜单设置、右栏展示） */
+  scopes: Record<string, { mcp: string[]; skills: string[] }>;
   // 动作
   init: () => Promise<void>;
   refreshSessions: () => Promise<void>;
@@ -101,6 +105,12 @@ export interface AppState {
   togglePin: (id: string) => Promise<void>;
   toggleArchive: (id: string) => Promise<void>;
   removeSession: (id: string) => Promise<void>;
+  /** 新建子对话（继承父会话记忆语义，parent 落库） */
+  newChildSession: (parentId: string) => Promise<void>;
+  setWorkPath: (id: string, workPath: string) => Promise<void>;
+  setScope: (id: string, kind: 'mcp' | 'skills', names: string[]) => void;
+  /** /compact：把当前对话提炼进记忆节点并刷新右栏 */
+  compactMemory: () => Promise<void>;
   showNotice: (text: string) => void;
   setActive: (id: string | null) => void;
   toggleTheme: () => void;
@@ -170,6 +180,7 @@ export const useAppStore = create<AppState>()((set, get) => {
     panel: null,
     multi: loadMulti(),
     team: lsJson<TeamState>(LS.team),
+    scopes: lsJson<Record<string, { mcp: string[]; skills: string[] }>>(LS.scopes) ?? {},
 
     showNotice,
 
@@ -312,21 +323,10 @@ export const useAppStore = create<AppState>()((set, get) => {
           const sid = sess.id;
           const slot = get().multi.enabled ? get().multi.slots[0] : get().modelId;
 
-          // 2) 优化开关：发送前自动优化，失败按原文发（单文件同口径）
-          let sendText = text;
-          let userMeta = '刚刚';
-          if (get().promptOpt && !text.startsWith('/')) {
-            try {
-              const r = await api.optimizePrompt(text, slot);
-              if (r.optimized.trim()) {
-                sendText = r.optimized.trim();
-                userMeta = '已优化发送';
-                showNotice(`已自动优化发送 · ${r.note}`);
-              }
-            } catch (e) {
-              showNotice(`优化失败，按原文发送：${errText(e)}`);
-            }
-          }
+          // 2) 优化在输入框内完成（停顿自动优化、可改可还原，Composer 负责）；
+          //    发送只发输入框当前内容，不在发送时/发送后偷偷改（单文件 v53 口径）
+          const sendText = text;
+          const userMeta = '刚刚';
 
           // 3) 用户消息上屏 + 落库（extract 读 messages 表，必须先落）
           patchLocal(sid, (s) => ({
@@ -529,6 +529,72 @@ export const useAppStore = create<AppState>()((set, get) => {
       }
     },
 
+    newChildSession: async (parentId) => {
+      if (get().conn !== 'online') {
+        showNotice('本地服务未连接，新建子对话需要先连上 sidecar。');
+        return;
+      }
+      try {
+        const s = await api.createSession('新对话', parentId);
+        // 新建子对话自动展开父级（折叠状态清掉父链）
+        try {
+          const collapsed = lsJson<string[]>(LS.collapsed) ?? [];
+          const byId = new Map(get().sessions.map((x) => [x.id, x]));
+          let cur: string | null = parentId;
+          const drop = new Set<string>();
+          while (cur) { drop.add(cur); cur = byId.get(cur)?.parent ?? null; }
+          lsSet(LS.collapsed, JSON.stringify(collapsed.filter((id) => !drop.has(id))));
+        } catch { /* 折叠状态存不了不挡主链路 */ }
+        set((st) => ({
+          sessions: [s, ...st.sessions], activeId: s.id, selectedNodeId: null,
+        }));
+        showNotice('子对话已创建，继承父会话记忆');
+      } catch (e) {
+        showNotice(`新建子对话失败：${errText(e)}`);
+      }
+    },
+
+    setWorkPath: async (id, workPath) => {
+      patchLocal(id, (s) => ({ ...s, workPath }));
+      try {
+        await api.patchSession(id, { workPath });
+        showNotice(workPath ? `工作路径已设为 ${workPath}` : '工作路径已清除');
+      } catch (e) {
+        showNotice(`工作路径没保存：${errText(e)}`);
+        void get().refreshSessions();
+      }
+    },
+
+    setScope: (id, kind, names) => {
+      const prev = get().scopes[id] ?? { mcp: [], skills: [] };
+      const scopes = {
+        ...get().scopes,
+        [id]: { ...prev, [kind]: names },
+      };
+      lsSet(LS.scopes, JSON.stringify(scopes));
+      set({ scopes });
+      showNotice(`${kind === 'mcp' ? 'MCP' : 'Skill'} 作用域已更新：${names.join('、') || '未启用'}`);
+    },
+
+    compactMemory: async () => {
+      const sid = get().activeId;
+      if (!sid || get().conn !== 'online') {
+        showNotice('先选中一个对话并连上本地服务，再压缩上下文。');
+        return;
+      }
+      try {
+        const created = await api.extractMemory(sid);
+        const nodes = await api.listNodes(sid);
+        patchLocal(sid, (s) => ({ ...s, nodes }));
+        refreshSlc();
+        showNotice(created > 0
+          ? `已压缩进记忆：新增 ${created} 个记忆节点`
+          : '已提炼过，没有新的内容可压缩');
+      } catch (e) {
+        showNotice(`压缩失败：${errText(e)}`);
+      }
+    },
+
     setActive: (id) => { if (id) void get().selectSession(id); else set({ activeId: null }); },
     toggleTheme: () =>
       set((s) => {
@@ -558,7 +624,7 @@ export const useAppStore = create<AppState>()((set, get) => {
     setPromptOpt: (on) => {
       lsSet(LS.promptOpt, on ? '1' : '0');
       set({ promptOpt: on });
-      showNotice(on ? '提示词优化已开启：发送前自动优化' : '提示词优化已关闭：原样发送');
+      showNotice(on ? '提示词优化已开启：输入停顿后在输入框内优化，可改可还原' : '提示词优化已关闭：原样发送');
     },
     setModel: (modelId) => {
       lsSet(LS.model, modelId);

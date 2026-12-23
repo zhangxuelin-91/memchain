@@ -1,5 +1,6 @@
 // 右栏：只留 记忆/文件/预览/轨迹/任务 五页签（单文件 v34）。
 // 记忆页 = 链式记忆控制台摘要（统计 + 树形节点 + 本会话作用域 + 底部语义修改框 v46）。
+import { useState } from 'react';
 import { RIGHT_TABS, type MemoryNode, type ModelOption, type RightTab } from '../lib/types';
 import { MemoryTree, SemanticEditBox } from './ChainConsole';
 
@@ -27,6 +28,34 @@ const EMPTY: Record<Exclude<RightTab, 'memory'>, [string, string]> = {
   trajectory: ['暂无执行轨迹', '工具调用与子对话会出现在这里'],
   tasks: ['暂无任务', '分派的子对话任务会出现在这里'],
 };
+
+function PreviewPane() {
+  const [url, setUrl] = useState('');
+  const [src, setSrc] = useState('');
+  const go = () => {
+    const v = url.trim();
+    if (!v) return;
+    setSrc(/^https?:\/\//.test(v) ? v : `https://${v}`);
+  };
+  return (
+    <div className="preview-pane">
+      <div className="preview-bar">
+        <input
+          placeholder="输入网址直接看，如 example.com" value={url}
+          onChange={(e) => setUrl(e.target.value)}
+          onKeyDown={(e) => { if (e.key === 'Enter') go(); }}
+        />
+        <button className="btn-line" onClick={go}>打开</button>
+      </div>
+      {src
+        ? <iframe title="预览" src={src} sandbox="allow-scripts allow-same-origin allow-forms" />
+        : (
+          <div className="empty"><div className="ring-lg" />
+            暂无预览<br />输入网址直接看（部分站点禁止内嵌，会显示空白）</div>
+        )}
+    </div>
+  );
+}
 
 export default function RightPanel(p: RightPanelProps) {
   const count = (layer: string) => p.nodes.filter((n) => n.layer === layer).length;
@@ -73,7 +102,9 @@ export default function RightPanel(p: RightPanelProps) {
         </div>
       ) : (
         <div>
-          {p.paneContent?.[p.tab] ?? (
+          {p.tab === 'preview' && !p.paneContent?.preview
+            ? <PreviewPane />
+            : p.paneContent?.[p.tab] ?? (
             <div className="empty">
               <div className="ring-lg" />{EMPTY[p.tab][0]}<br />{EMPTY[p.tab][1]}
             </div>

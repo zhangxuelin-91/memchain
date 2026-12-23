@@ -101,3 +101,12 @@
 @media(max-width:720px){#voiceWave .vw-text{display:none}}
 #voiceBtn.rec{background:var(--ink);color:var(--bg);border-radius:12px;animation:none}
 #voiceBtn.rec svg{width:20px;height:20px}
+/* 组件版修正：顶栏模型 pill 在单文件被隐藏（靠 JS），React 版常显；
+   目标条只在已设目标时显示（has-goal），未设时靠斜杠 /goal 与右键设定 */
+#modelPill{display:flex!important}
+#goalBar.has-goal{display:flex}
+#voiceRetry{display:none;margin-top:8px;font-size:12.5px;color:var(--muted);
+  align-items:center;gap:8px;max-width:780px;margin-left:auto;margin-right:auto}
+#voiceRetry.show{display:flex}
+#voiceRetry button{font-size:12px;padding:4px 10px;border:1px solid var(--line);
+  border-radius:999px;background:var(--panel);cursor:pointer;color:var(--ink)}

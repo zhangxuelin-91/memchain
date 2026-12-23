@@ -236,6 +236,26 @@ export default function AccountSettings() {
         </div>
       )}
 
+      <div className="set-row">
+        <div className="info"><b>本地数据</b>
+          <p>导出已加载的对话、消息与记忆节点（不含 API Key；未打开过的对话只有元信息）</p></div>
+        <button
+          className="btn btn-line"
+          onClick={() => {
+            const blob = new Blob([JSON.stringify({
+              app: '忆链 MemChain', exportedAt: new Date().toISOString(),
+              sessions: s.sessions, scopes: s.scopes,
+            }, null, 2)], { type: 'application/json' });
+            const a = document.createElement('a');
+            a.href = URL.createObjectURL(blob);
+            a.download = 'memchain-data.json';
+            a.click();
+            URL.revokeObjectURL(a.href);
+            s.showNotice(`已导出 ${s.sessions.length} 个对话`);
+          }}
+        >导出</button>
+      </div>
+
       <div className="set-group">发信通道</div>
       {offline ? (
         <p className="mp-intro">本地服务未连接，读不到发信配置。</p>

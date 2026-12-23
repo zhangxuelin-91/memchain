@@ -155,14 +155,20 @@ export async function listSessions(): Promise<Session[]> {
   return (d.sessions ?? []).map(toSession);
 }
 
-export async function createSession(title = '新对话'): Promise<Session> {
-  const d = await post<{ session: Row }>('/api/sessions', { title });
+export async function createSession(
+  title = '新对话', parent?: string | null,
+): Promise<Session> {
+  const d = await post<{ session: Row }>('/api/sessions',
+    { title, parent: parent || undefined });
   return { ...toSession(d.session), loaded: true };
 }
 
 export async function patchSession(
   id: string,
-  patch: Partial<{ title: string; pinned: boolean; archived: boolean; goal: string }>,
+  patch: Partial<{
+    title: string; pinned: boolean; archived: boolean; goal: string;
+    workPath: string;
+  }>,
 ): Promise<void> {
   await api(`/api/sessions/${encodeURIComponent(id)}`, {
     method: 'PATCH', body: JSON.stringify(patch),
@@ -592,4 +598,39 @@ export async function runMulti(args: {
     slots: args.slots, task: args.task, rounds: args.rounds, mode: 'auto',
   });
   return { mode: str(d.mode), steps: d.steps ?? [], final: str(d.final) };
+}
+
+// ---------- 更新（关于页：检查/应用/通道/更新源，sidecar 已有接口） ----------
+
+export interface UpdateCheck {
+  current: string; latest?: string; hasUpdate: boolean;
+  channel?: string; hint?: string;
+}
+export async function checkUpdate(): Promise<UpdateCheck> {
+  const d = await api<UpdateCheck>('/api/update/check');
+  return { ...d, current: str(d.current), hasUpdate: !!d.hasUpdate };
+}
+export async function applyUpdate(): Promise<string> {
+  const d = await post<{ hint?: string }>('/api/update/apply', { fromUrl: true });
+  return str(d.hint) || '已更新，刷新页面即新版';
+}
+export async function setUpdateChannel(
+  patch: { channel?: string; repo?: string },
+): Promise<string> {
+  const d = await api<{ hint?: string }>('/api/update/channel', {
+    method: 'PUT', body: JSON.stringify(patch),
+  });
+  return str(d.hint);
+}
+
+/** 语音纠错：浏览器识别结果按上下文词表纠正（转写接口没通时回退路径） */
+export async function correctVoiceText(args: {
+  text: string; sessionId?: string | null; context?: string;
+}): Promise<string> {
+  const d = await post<{ text: string }>('/api/voice/correct', {
+    text: args.text,
+    sessionId: args.sessionId || undefined,
+    context: args.context || undefined,
+  });
+  return str(d.text) || args.text;
 }

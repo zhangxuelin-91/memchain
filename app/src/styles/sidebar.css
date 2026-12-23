@@ -84,3 +84,16 @@
 #multiBar button.primary{background:var(--ink);color:var(--on-accent);border-color:var(--ink)}
 /* 头像小菜单低于弹窗层，弹窗打开时菜单必已关闭 */
 .ava-menu{position:fixed;z-index:250!important;width:240px;background:var(--panel);border:1px solid var(--line);border-radius:16px;box-shadow:0 18px 50px rgba(0,0,0,.22);padding:8px}
+/* 组件版修正：单文件提取 CSS 里 .ws-tools 被 display:none!important 误杀
+   （单文件靠 JS 注入显示），React 版搜索/归档栏常显 */
+#left .ws-tools{display:flex!important}
+#left .ws-tools button.on{background:var(--ink);color:var(--bg);border-color:var(--ink)}
+/* 父子折叠（v54）：父行左侧 ▶/▼，折叠显示子对话数 */
+.sessrow .fold-btn{position:absolute;left:2px;top:8px;width:20px;height:20px;border:none;
+  background:none;color:var(--muted);cursor:pointer;font-size:10px;border-radius:6px;
+  display:grid;place-items:center;padding:0}
+.sessrow .fold-btn:hover{background:var(--hover);color:var(--ink)}
+.sessrow .fold-count{margin-left:7px;font-size:10.5px;font-weight:650;color:var(--muted);
+  border:1px solid var(--line);border-radius:99px;padding:1px 7px;vertical-align:1px}
+#left.rail .ws-tools,#left.rail .userbar .ub-btn{display:none!important}
+#left.rail .userbar{justify-content:center}

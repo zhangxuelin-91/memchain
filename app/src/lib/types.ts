@@ -80,8 +80,8 @@ export function kindClass(node: Pick<MemoryNode, 'kind'>): NodeKind {
 /** 权限三档：单文件 v37 权限菜单往上弹，完全权限需风险确认 */
 export type PermissionMode = 'view' | 'workspace' | 'full';
 export const PERMISSION_LABELS: Record<PermissionMode, string> = {
-  view: '👁 仅可查看 ∧',
-  workspace: '🛡 工作区内修改 ∧',
+  view: '◆ 仅可查看 ∧',
+  workspace: '◆ 工作区内修改 ∧',
   full: 'ⓘ 完全权限 ∧',
 };
 export const PERMISSION_DESC: Record<PermissionMode, string> = {

@@ -15,3 +15,16 @@
 .panel-modal h2{margin-bottom:14px}
 .mp-seg button{flex:1}
 button:disabled{opacity:.55;cursor:not-allowed}
+/* 右栏预览页：网址栏 + 内嵌 iframe（单文件 browserView 口径） */
+.preview-pane{display:flex;flex-direction:column;gap:10px;height:100%}
+.preview-bar{display:flex;gap:8px}
+.preview-bar input{flex:1;min-width:0;padding:9px 12px;border:1.5px solid var(--line);
+  border-radius:11px;background:var(--panel2);color:var(--ink);font:inherit;font-size:12.5px;outline:none}
+.preview-pane iframe{flex:1;width:100%;min-height:420px;border:1px solid var(--line);
+  border-radius:14px;background:#fff}
+/* 控制台节点详情卡 */
+.node-detail{border:1px solid var(--line);border-radius:14px;background:var(--panel);
+  padding:14px 16px;margin:12px 0}
+.node-detail b{font-size:14px}
+.node-detail p{color:var(--ink2);font-size:13px;line-height:1.7;margin:8px 0;white-space:pre-wrap}
+.node-detail .meta{display:flex;flex-wrap:wrap;gap:10px;font-size:11.5px;color:var(--muted)}
