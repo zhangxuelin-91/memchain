@@ -1,6 +1,6 @@
 {
-  "version": "0.3.24",
-  "packageUrl": "package-0.3.24.json",
-  "sha256": "50597f77c1ba08df3b28e4ee80c4343ca27ba3258fc7d2f4ece86b534d810df3",
-  "notes": "语音录音波形态+新建对话右键菜单修复"
+  "version": "0.3.25",
+  "packageUrl": "package-0.3.25.json",
+  "sha256": "5f41bba8f25526daaa69cfb20eaecf3fe49d3dd252ca66a98db7c9ade5cbfe5d",
+  "notes": "模型配置测试连接与填密钥自动拉取模型"
 }

@@ -2,7 +2,7 @@
 // 目录提供商从内置目录选、自定义填 ID+API 地址；密钥只送 sidecar
 // 凭据文件（界面只见尾号）；拉取模型走 sidecar 代理，勾选后保存。
 // 保存/删除后重拉列表，失败原样报 sidecar 的 hint，不假装成功。
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import * as api from '../lib/api';
 import { CATALOG_BASE, CATALOG_IDS, slotModelName, type Provider } from '../lib/types';
 import { useAppStore } from '../store/useAppStore';
@@ -33,7 +33,9 @@ export default function ProviderSettings() {
   const s = useAppStore();
   const [form, setForm] = useState<FormState | null>(null);
   const [showKey, setShowKey] = useState(false);
-  const [busy, setBusy] = useState<'save' | 'fetch' | 'delete' | null>(null);
+  const [busy, setBusy] = useState<'save' | 'fetch' | 'test' | 'delete' | null>(null);
+  const [conn, setConn] = useState<{ text: string; bad?: boolean } | null>(null);
+  const lastSig = useRef('');
   const [deleteId, setDeleteId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -64,32 +66,77 @@ export default function ProviderSettings() {
   const editing = form?.editingId
     ? s.providers.find((p) => p.id === form.editingId) : undefined;
 
-  const doFetch = async () => {
-    if (!form) return;
+  const doFetch = async (auto = false) => {
+    if (!form || busy) return;
+    const sig = `${formId}|${form.baseUrl}|${form.apiKey}`;
+    if (auto && sig === lastSig.current) return;
     setBusy('fetch');
     setError(null);
+    setConn({ text: auto ? '检测到密钥，正在自动拉取模型…' : '正在拉取模型…' });
     try {
       const models = await api.fetchModels({
         // 表单填了地址/密钥就按表单试拉；都没填且在编辑已有提供商，
         // 用已存配置拉（密钥在 sidecar 凭据文件里，界面拿不到也不需要）
         baseUrl: form.baseUrl || undefined,
         apiKey: form.apiKey || undefined,
-        providerId: !form.baseUrl && !form.apiKey
-          ? form.editingId ?? formId : undefined,
+        // 始终带 providerId：目录地址/已存密钥由 sidecar 解析，
+        // 表单填了地址/密钥则优先用表单值试
+        providerId: formId || undefined,
       });
       if (!models.length) {
-        setError('拉取成功但对方没返回任何模型，检查 API 地址是不是 OpenAI 兼容接口。');
+        setConn({ text: '连通了但对方没返回任何模型，检查 API 地址是不是 OpenAI 兼容接口。', bad: true });
         return;
       }
+      lastSig.current = sig;
       const cur = new Set(splitModels(form.modelsText));
       set({ fetched: models, modelsText: [...new Set([...cur, ...models])].join(', ') });
-      s.showNotice(`已拉取 ${models.length} 个模型，取消勾选不需要的再保存`);
+      setConn({ text: `${auto ? '已自动拉取' : '已拉取'} ${models.length} 个模型，取消勾选不需要的再保存` });
     } catch (e) {
-      setError(`拉取模型失败：${errText(e)}`);
+      lastSig.current = '';
+      setConn({ text: errText(e), bad: true });
+      if (!auto) setError(`拉取模型失败：${errText(e)}`);
     } finally {
       setBusy(null);
     }
   };
+
+  const doTest = async () => {
+    if (!form || busy) return;
+    setBusy('test');
+    setError(null);
+    setConn({ text: '正在测试连接（真发请求验密钥和地址）…' });
+    try {
+      const r = await api.testProvider({
+        baseUrl: form.baseUrl || undefined,
+        apiKey: form.apiKey || undefined,
+        providerId: formId || undefined,
+      });
+      lastSig.current = `${formId}|${form.baseUrl}|${form.apiKey}`;
+      const cur = new Set(splitModels(form.modelsText));
+      set({ fetched: r.models, modelsText: [...new Set([...cur, ...r.models])].join(', ') });
+      setConn({ text: r.hint });
+      s.showNotice(r.hint);
+    } catch (e) {
+      setConn({ text: errText(e), bad: true });
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  // 填密钥/地址停顿 0.9 秒自动拉取（第三方目录地址由 sidecar 内置解析，
+  // 自定义需地址已填）；签名防重复，失败不记签名可改完再拉
+  const fetchRef = useRef(doFetch);
+  fetchRef.current = doFetch;
+  const autoKey = form?.apiKey ?? '';
+  const autoBase = form?.baseUrl ?? '';
+  const autoPick = form ? formId : '';
+  useEffect(() => {
+    if (!form || autoKey.trim().length < 8) return;
+    if (form.mode === 'custom' && !autoBase.trim()) return;
+    const t = setTimeout(() => void fetchRef.current(true), 900);
+    return () => clearTimeout(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [autoKey, autoBase, autoPick]);
 
   const toggleFetched = (m: string) => {
     if (!form) return;
@@ -282,9 +329,17 @@ export default function ProviderSettings() {
           <div className="fetch-row">
             <button
               className="btn-line" style={{ flex: 1 }} disabled={busy !== null}
+              onClick={() => void doTest()}
+            >{busy === 'test' ? '正在测试…' : '测试连接'}</button>
+            <button
+              className="btn-line" style={{ flex: 1 }} disabled={busy !== null}
               onClick={() => void doFetch()}
             >{busy === 'fetch' ? '正在拉取…' : '拉取模型列表'}</button>
           </div>
+          <div style={{
+            fontSize: 12.5, margin: '-2px 0 10px', minHeight: 16,
+            color: conn?.bad ? '#c62f3b' : 'var(--muted)',
+          }}>{conn?.text ?? '填入 API 密钥后会自动拉取模型，也可以点「测试连接」先验密钥'}</div>
           {form.fetched && (
             <div style={{ marginBottom: 12 }}>
               {form.fetched.map((m) => {

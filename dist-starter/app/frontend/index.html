@@ -2502,7 +2502,7 @@ function setPageRender(){
       '<div style="text-align:center;padding:26px 0">'+
       '<img src="'+document.querySelector('.logo img').src+'" style="width:72px;height:72px;border-radius:18px">'+
       '<h3 style="margin-top:16px">忆链 MemChain</h3>'+
-      '<p class="desc">换模型，不换记忆<br>基于 DeepSeek Harness 底座 · TAG+RAG+SLC 分层记忆<br>版本 <span id=\"appVer\">0.3.24</span></p></div>'+
+      '<p class="desc">换模型，不换记忆<br>基于 DeepSeek Harness 底座 · TAG+RAG+SLC 分层记忆<br>版本 <span id=\"appVer\">0.3.25</span></p></div>'+
       row('检查更新','发现新版自动下载更新，数据保留', '<button class="chip-btn" id="checkUpdate">检查</button>')+
       row('更新通道','调试：10 秒轮询实时更新；正式：30 分钟轮询',
         '<select id="updateChannel" class="model-sel"><option value="stable">正式通道</option><option value="debug">调试通道</option></select>')+
@@ -6048,6 +6048,149 @@ document.addEventListener('contextmenu',e=>{
 document.addEventListener('keydown',e=>{
   if(e.key==='Escape'&&state==='recording')stop();
 });
+})();
+</script>
+<script>
+/* v52: 模型配置测试连接 + 第三方/自定义填密钥自动拉取模型
+   此前拉取按钮只注入自定义区且直连厂商（跨域易失败），第三方目录
+   提供商没有拉取入口。现在两者都有「测试连接 / 拉取模型列表」，
+   走 sidecar 代理真发请求；填密钥停顿 0.9 秒自动拉取并勾选填入。 */
+(function(){
+  const CATALOG_BASE={deepseek:'https://api.deepseek.com/v1',openai:'https://api.openai.com/v1',
+    moonshot:'https://api.moonshot.cn/v1',kimi:'https://api.moonshot.cn/v1',
+    zhipu:'https://open.bigmodel.cn/api/paas/v4',glm:'https://open.bigmodel.cn/api/paas/v4',
+    qwen:'https://dashscope.aliyuncs.com/compatible-mode/v1',
+    anthropic:'https://api.anthropic.com/v1',ollama:'http://127.0.0.1:11434/v1',
+    siliconflow:'https://api.siliconflow.cn/v1',openrouter:'https://openrouter.ai/api/v1',
+    groq:'https://api.groq.com/openai/v1',xai:'https://api.x.ai/v1',
+    google:'https://generativelanguage.googleapis.com/v1beta/openai'};
+  const esc=t=>String(t??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+  function wire(area){
+    if(!area||area.querySelector('#mpTest'))return;
+    const modelsField=area.querySelector('#mpModels');
+    const keyEl=area.querySelector('#mpKey');
+    if(!modelsField||!keyEl)return;
+    /* 旧自定义直连拉取行隐藏，避免两个拉取按钮口径不一 */
+    const oldFetch=area.querySelector('#mpFetch');
+    if(oldFetch&&oldFetch.parentNode)oldFetch.parentNode.style.display='none';
+    const row=document.createElement('div');row.className='fetch-row';
+    row.innerHTML='<button type="button" class="btn-line" id="mpTest" style="flex:1">测试连接</button>'+
+      '<button type="button" class="btn-line" id="mpFetchModels" style="flex:1">拉取模型列表</button>';
+    const status=document.createElement('div');
+    status.id='mpConnStatus';
+    status.style.cssText='font-size:12.5px;margin:-2px 0 10px;color:var(--muted);min-height:16px';
+    status.textContent='填入 API 密钥后会自动拉取模型，也可以点「测试连接」先验密钥';
+    modelsField.parentNode.insertBefore(row,modelsField);
+    modelsField.parentNode.insertBefore(status,modelsField);
+    let list=area.querySelector('#mpFetched');
+    if(!list){list=document.createElement('div');list.id='mpFetched';
+      modelsField.parentNode.insertBefore(list,modelsField.nextSibling);}
+    const testBtn=row.querySelector('#mpTest'),fetchBtn=row.querySelector('#mpFetchModels');
+    const formVals=()=>{
+      const pick=area.querySelector('#mpPick'),idEl=area.querySelector('#mpId'),
+        urlEl=area.querySelector('#mpUrl');
+      const providerId=(pick?pick.value:(idEl?idEl.value.trim():'')).trim();
+      const baseUrl=urlEl?urlEl.value.trim():'';
+      return {providerId,baseUrl,apiKey:keyEl.value.trim()};
+    };
+    const resolvable=v=>!!(v.baseUrl||CATALOG_BASE[(v.providerId||'').toLowerCase()]||
+      (DB.providers[v.providerId]&&DB.providers[v.providerId].keyRef));
+    let busy=false,lastSig='';
+    const setStatus=(t,bad)=>{status.textContent=t;
+      status.style.color=bad?'#c62f3b':'var(--muted)'};
+    function renderFetched(ids){
+      const cur=modelsField.value.split(/[,，\n]/).map(x=>x.trim()).filter(Boolean);
+      list.innerHTML=ids.map(id=>'<div><label class="model-check">'+
+        '<input type="checkbox" data-fetched="'+esc(id)+'"'+
+        (!cur.length||cur.includes(id)?' checked':'')+'><span>'+esc(id)+'</span>'+
+        '<button type="button" class="cfg" data-cfg="'+esc(id)+'">设置 ▾</button></label>'+
+        '<div class="model-cfg" data-cfgpane="'+esc(id)+'">'+
+        '<div><label>上下文窗口</label><input data-ctx placeholder="提供商默认，如 128000 或 128k"></div>'+
+        '<div><label>最大输出 token</label><input placeholder="提供商默认"></div>'+
+        '<div><label>输入类型</label><select><option>文本</option><option>文本+图片</option></select></div>'+
+        '<div><label>推理等级</label><select><option>支持</option><option>不支持</option></select></div>'+
+        '</div></div>').join('');
+      const sync=()=>{modelsField.value=[...list.querySelectorAll('[data-fetched]:checked')]
+        .map(c=>c.dataset.fetched).join(', ')};
+      list.querySelectorAll('[data-fetched]').forEach(c=>c.onchange=sync);sync();
+      list.querySelectorAll('[data-cfg]').forEach(b=>b.onclick=e=>{e.preventDefault();
+        const pane=[...list.querySelectorAll('[data-cfgpane]')]
+          .find(p=>p.dataset.cfgpane===b.dataset.cfg);
+        if(pane)pane.classList.toggle('open')});
+    }
+    async function probe(kind,auto){
+      const v=formVals();
+      if(!v.providerId&&!v.baseUrl){setStatus('先选提供商（自定义的先填 ID 和 API 地址）',1);return}
+      if(!resolvable(v)){setStatus('先填 API 地址，再测试/拉取',1);return}
+      const sig=v.providerId+'|'+v.baseUrl+'|'+v.apiKey;
+      if(auto&&sig===lastSig)return;
+      if(busy)return;
+      busy=true;testBtn.disabled=fetchBtn.disabled=true;
+      testBtn.textContent=kind==='test'?'正在测试…':'测试连接';
+      fetchBtn.textContent=kind==='fetch'?'正在拉取…':'拉取模型列表';
+      setStatus(auto?'检测到密钥，正在自动拉取模型…'
+        :kind==='test'?'正在测试连接（真发请求验密钥和地址）…':'正在拉取模型…');
+      try{
+        let d;
+        if(window.__mcSidecar){
+          const r=await fetch(kind==='test'?'/api/providers/test':'/api/models/fetch',{
+            method:'POST',headers:{'content-type':'application/json'},
+            body:JSON.stringify(v)});
+          d=await r.json().catch(()=>({ok:false,hint:'本地服务返回异常'}));
+          if(!d.ok)throw new Error(d.hint||('失败 '+r.status));
+        }else{
+          const base=(v.baseUrl||CATALOG_BASE[v.providerId.toLowerCase()]||'').replace(/\/+$/,'');
+          if(!base)throw new Error('预览版没有本地代理，这个厂商需在软件版里拉取');
+          const r=await fetch(base+'/models',
+            {headers:v.apiKey?{authorization:'Bearer '+v.apiKey}:{}});
+          if(!r.ok)throw new Error(r.status===401||r.status===403
+            ?'密钥不对或没权限，检查 API 密钥':'拉取失败 '+r.status+'（预览环境可能被跨域拦截，软件版走本地服务代理）');
+          const j=await r.json();
+          d={ok:true,models:(j.data||j.models||[]).map(m=>m.id||m.name||m).filter(Boolean)};
+          if(!d.models.length)throw new Error('连通了但对方没返回任何模型');
+          d.modelCount=d.models.length;
+        }
+        lastSig=sig;
+        renderFetched(d.models);
+        const msg=kind==='test'
+          ?(d.hint||('连接成功：拉到 '+d.modelCount+' 个模型'))
+          :((auto?'已自动拉取 ':'已拉取 ')+d.modelCount+' 个模型，勾选要用的再保存');
+        setStatus(msg);toast(msg);
+      }catch(err){
+        lastSig=''; /* 失败不记签名，改完密钥可再自动拉 */
+        setStatus(err.message,1);if(!auto)toast(err.message);
+      }finally{
+        busy=false;testBtn.disabled=fetchBtn.disabled=false;
+        testBtn.textContent='测试连接';fetchBtn.textContent='拉取模型列表';
+      }
+    }
+    testBtn.onclick=()=>probe('test',false);
+    fetchBtn.onclick=()=>probe('fetch',false);
+    /* 填密钥/地址停顿后自动拉取（防抖）；换厂商且已有密钥也自动拉 */
+    let timer=null;
+    const schedule=()=>{clearTimeout(timer);timer=setTimeout(()=>{
+      const v=formVals();
+      if(v.apiKey.length>=8&&resolvable(v))probe('fetch',true);
+    },900)};
+    keyEl.addEventListener('input',schedule);
+    const urlEl=area.querySelector('#mpUrl');
+    if(urlEl)urlEl.addEventListener('input',schedule);
+    const pick=area.querySelector('#mpPick');
+    if(pick)pick.addEventListener('change',()=>{
+      lastSig='';
+      const v=formVals();
+      if(v.apiKey.length>=8||(DB.providers[v.providerId]&&DB.providers[v.providerId].keyRef))
+        probe('fetch',true);
+      else setStatus('填入 API 密钥后会自动拉取模型，也可以点「测试连接」先验密钥');
+    });
+    /* 编辑已有提供商（已存密钥）打开即自动拉一次，模型列表立即可见 */
+    const v0=formVals();
+    if(!v0.apiKey&&DB.providers[v0.providerId]&&DB.providers[v0.providerId].keyRef)
+      setTimeout(()=>probe('fetch',true),60);
+  }
+  const obs=new MutationObserver(()=>wire(document.querySelector('#mpAddArea')));
+  obs.observe(document.body,{childList:true,subtree:true});
+  wire(document.querySelector('#mpAddArea'));
 })();
 </script>
 </body>

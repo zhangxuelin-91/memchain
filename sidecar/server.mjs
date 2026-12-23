@@ -26,7 +26,7 @@ const here = dunce(dirname(fileURLToPath(import.meta.url)));
 const root = join(here, '..', 'frontend');
 const dataDir = dunce(process.env.MEMCHAIN_DATA_DIR) || join(here, '..', 'data');
 const port = +(process.env.MEMCHAIN_PORT || 17890);
-const VERSION = '0.3.24';
+const VERSION = '0.3.25';
 const workspaceRoot = resolve(dunce(process.env.MEMCHAIN_WORKSPACE) || join(here, '..', 'workspace'));
 const DEFAULT_GITHUB_REPO = 'zhangxuelin-91/memchain';
 const updateUrlEnv = process.env.MEMCHAIN_UPDATE_URL || '';
@@ -2269,25 +2269,76 @@ const c = await loadCreds(); delete c[provMatch[1]];
 await writeFile(credPath, JSON.stringify(c), { mode: 0o600});
 return json(res, 200, { ok: true});
 }
-// 拉取模型列表（代理解决 CORS）
-if (path === '/api/models/fetch' && req.method === 'POST') {
-const b = await bodyJson(req);
-let base = (b.baseUrl || '').trim().replace(/\/+$/, ''), key = b.apiKey || '';
+// 拉取模型列表 / 测试连接（代理解决 CORS；真发请求验证密钥与地址）
+// 表单填了地址/密钥按表单试；没填则用已存配置（编辑已有提供商时密钥
+// 在凭据文件里，界面拿不到也不需要）；第三方目录提供商地址走内置目录。
+async function probeModels(b) {
+let base = (b.baseUrl || '').trim().replace(/\/+$/, ''), key = (b.apiKey || '').trim();
 if (b.providerId) {
 const p = db.prepare('SELECT * FROM providers WHERE id=?').get(b.providerId);
 if (p) { base = base || baseUrlOf(p); key = key || await providerKey(b.providerId);}
-if (!base) base = CATALOG_BASE[b.providerId.toLowerCase()] || '';
+if (!base) base = CATALOG_BASE[String(b.providerId).toLowerCase()] || '';
 }
-if (!base) return json(res, 400, { ok: false, hint: '没有 API 地址，填上再拉取'});
-const r = await fetch(base + '/models', {
-headers: key? { authorization: 'Bearer ' + key}: {},
+if (!base) return { ok: false, status: 400, reason: 'no_base_url',
+hint: '没有 API 地址：第三方提供商选好厂商自动带内置地址，自定义的先填 API 地址' };
+if (!/^https?:\/\//i.test(base)) return { ok: false, status: 400, reason: 'bad_base_url',
+hint: 'API 地址不对，要以 http:// 或 https:// 开头，如 https://api.deepseek.com/v1' };
+const t0 = Date.now();
+let r;
+try {
+r = await fetch(base + '/models', {
+headers: key ? { authorization: 'Bearer ' + key } : {},
 signal: AbortSignal.timeout(20000),
 });
+} catch (e) {
+const timeout = /timeout|abort/i.test(e.name + ' ' + e.message);
+return { ok: false, status: 502, reason: timeout ? 'timeout' : 'network', baseUrl: base,
+latencyMs: Date.now() - t0,
+hint: timeout
+? `连接超时（20 秒没回应）：地址 ${base} 可能不对，或网络到不了这个厂商，换个网络再试`
+: `连不上 ${base}：检查 API 地址有没有写错、网络/代理是否能到这个厂商（${e.cause?.code || e.message}）` };
+}
+const latencyMs = Date.now() - t0;
 const text = await r.text();
-if (!r.ok) return json(res, 502, { ok: false, hint: `拉取失败 ${r.status}：${text.slice(0, 200)}`});
-const d = JSON.parse(text);
-const models = (d.data || d.models || []).map(m => m.id || m.name).filter(Boolean);
-return json(res, 200, { ok: true, models});
+if (!r.ok) {
+const why = r.status === 401 || r.status === 403
+? '密钥不对或没权限：检查 API 密钥有没有复制完整、是不是这个厂商的密钥'
+: r.status === 404
+? '地址不对：这个地址下没有 /models 接口，检查 API 地址（通常以 /v1 结尾）'
+: r.status === 429
+? '被厂商限流了（请求太频繁或额度用完），等一会儿再试，或检查账号额度'
+: r.status >= 500
+? '厂商服务器出错，稍后再试'
+: '厂商拒绝了请求';
+return { ok: false, status: 502, reason: 'upstream_' + r.status, baseUrl: base, latencyMs,
+hint: `连接失败（${r.status}）：${why}` };
+}
+let d;
+try { d = JSON.parse(text); } catch {
+return { ok: false, status: 502, reason: 'bad_response', baseUrl: base, latencyMs,
+hint: '对方返回的不是模型列表：API 地址可能填成了网页地址，要填 OpenAI 兼容接口地址（通常以 /v1 结尾）' };
+}
+const models = [...new Set((d.data || d.models || [])
+.map(m => (typeof m === 'string' ? m : m.id || m.name)).filter(Boolean))];
+if (!models.length) return { ok: false, status: 502, reason: 'no_models', baseUrl: base, latencyMs,
+hint: '连通了但对方没返回任何模型：检查这个密钥的账号下有没有开通模型，或 API 地址是不是 OpenAI 兼容接口' };
+return { ok: true, models, modelCount: models.length, baseUrl: base, latencyMs };
+}
+if (path === '/api/models/fetch' && req.method === 'POST') {
+const r = await probeModels(await bodyJson(req));
+return json(res, r.ok ? 200 : r.status, r);
+}
+// 测试连接：同拉取，但可带 model 校验该模型是否存在；成功报模型数+延迟
+if (path === '/api/providers/test' && req.method === 'POST') {
+const b = await bodyJson(req);
+const r = await probeModels(b);
+if (!r.ok) return json(res, r.status, r);
+const want = (b.model || '').trim();
+if (want && !r.models.includes(want))
+return json(res, 200, { ...r, ok: false, reason: 'model_not_found',
+hint: `连接和密钥都正常（拉到 ${r.modelCount} 个模型），但没有模型「${want}」：从拉取列表里勾选，或核对模型 ID` });
+return json(res, 200, { ...r,
+hint: `连接成功：拉到 ${r.modelCount} 个模型，延迟 ${r.latencyMs}ms` });
 }
 
 // --- 模型对话（流式 SSE 转发） ---

@@ -379,6 +379,30 @@ export async function fetchModels(args: {
   return (d.models ?? []).map(str).filter(Boolean);
 }
 
+/**
+ * 测试连接：sidecar 真发请求验密钥/地址（拉 /models），成功报模型数
+ * 与延迟并带回模型列表供勾选；失败抛 ApiError，hint 是人话原因
+ * （密钥错/地址错/网络/限流）。传 model 时额外校验该模型是否存在。
+ */
+export async function testProvider(args: {
+  providerId?: string; baseUrl?: string; apiKey?: string; model?: string;
+}): Promise<{ models: string[]; modelCount: number; latencyMs: number; hint: string }> {
+  const d = await post<{
+    models: string[]; modelCount: number; latencyMs: number; hint: string;
+  }>('/api/providers/test', {
+    providerId: args.providerId || undefined,
+    baseUrl: args.baseUrl?.trim() || undefined,
+    apiKey: args.apiKey?.trim() || undefined,
+    model: args.model?.trim() || undefined,
+  });
+  return {
+    models: (d.models ?? []).map(str).filter(Boolean),
+    modelCount: d.modelCount ?? (d.models ?? []).length,
+    latencyMs: d.latencyMs ?? 0,
+    hint: d.hint || '连接成功',
+  };
+}
+
 // ---------- 账号（邮箱注册/登录，账号落 sidecar SQLite） ----------
 
 /** 发注册验证码；发信通道未配置时抛 ApiError(reason=mail_not_configured) */
