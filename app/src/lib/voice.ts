@@ -56,6 +56,8 @@ export interface VoiceInput {
   retryText: string | null;
   retry: () => void;
   toggle: () => void;
+  /** 取消录音并丢弃（切对话用，结果不串话） */
+  cancel: () => void;
 }
 
 export function useVoiceInput(args: {
@@ -88,6 +90,7 @@ export function useVoiceInput(args: {
   const mountedRef = useRef(true);
   const cancelStartRef = useRef(false);
   const transcribingRef = useRef(false);
+  const discardRef = useRef(false);
   const chunksBytesRef = useRef(0);
   const srRestartsRef = useRef(0);
   const srBaseRef = useRef('');
@@ -130,6 +133,7 @@ export function useVoiceInput(args: {
 
   /** 录音结束：转写接口优先，失败回退浏览器识别+纠错，录音保留可重试 */
   const finishWithBlob = useCallback(async (blob: Blob) => {
+    if (discardRef.current) { discardRef.current = false; cleanup(); return; }
     // 等浏览器识别把最后一句 final 送到再读（rec.stop 是异步的，
     // 立刻读 browserFinal 会丢尾句）；最多等 600ms 不吊死
     if (srEndResolveRef.current) {
@@ -402,9 +406,25 @@ export function useVoiceInput(args: {
       });
   }, []);
 
+  // 切对话/关面板时取消：丢弃录音不转写，结果绝不串到别的对话
+  const cancel = useCallback(() => {
+    discardRef.current = true;
+    cancelStartRef.current = true;
+    lastBlobRef.current = null;
+    setRetryText(null);
+    try { recRef.current?.stop(); } catch { /* 已停 */ }
+    try {
+      if (mediaRef.current && mediaRef.current.state !== 'inactive') {
+        mediaRef.current.onstop = null;
+        mediaRef.current.stop();
+      }
+    } catch { /* 已停 */ }
+    cleanup();
+  }, [cleanup]);
+
   return {
     recording, transcribing, liveText, elapsed, analyserRef,
-    retryText, retry, toggle,
+    retryText, retry, toggle, cancel,
   };
 }
 

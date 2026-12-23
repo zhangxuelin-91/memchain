@@ -214,8 +214,14 @@ export default function ProviderSettings() {
       }
       lastSig.current = sig;
       const cur = new Set(splitModels(form.modelsText));
-      set({ fetched: models, modelsText: [...new Set([...cur, ...models])].join(', ') });
-      setConn({ text: `${auto ? '已自动拉取' : '已拉取'} ${models.length} 个模型，取消勾选不需要的再保存` });
+      // 拉回几十上百个时不全勾选（逐个取消太反人类）：保留已选，
+      // 用户勾需要的或点全选；少量时全勾选省一步
+      const merged = models.length <= 10
+        ? [...new Set([...cur, ...models])] : [...cur];
+      set({ fetched: models, modelsText: merged.join(', ') });
+      setConn({ text: models.length <= 10
+        ? `${auto ? '已自动拉取' : '已拉取'} ${models.length} 个模型，取消勾选不需要的再保存`
+        : `已拉取 ${models.length} 个模型，勾选要用的再保存（也可点全选）` });
     } catch (e) {
       if (stale()) return;
       lastSig.current = '';
@@ -246,7 +252,8 @@ export default function ProviderSettings() {
       if (stale()) return;
       lastSig.current = `${formId}|${form.baseUrl}|${form.apiKey}`;
       const cur = new Set(splitModels(form.modelsText));
-      set({ fetched: r.models, modelsText: [...new Set([...cur, ...r.models])].join(', ') });
+      set({ fetched: r.models, modelsText: (r.models.length <= 10
+        ? [...new Set([...cur, ...r.models])] : [...cur]).join(', ') });
       setConn({ text: r.hint });
       s.showNotice(r.hint);
     } catch (e) {
@@ -362,7 +369,7 @@ export default function ProviderSettings() {
     if (!form || form.editingId || form.mode === mode) return;
     setConn(null);
     setError(null);
-    set({ mode, fetched: null });
+    set({ mode, fetched: null, apiKey: '', modelsText: '' });
   };
 
   return (
@@ -501,12 +508,13 @@ export default function ProviderSettings() {
                     setError(null);
                     // 密钥属于某个提供商：换提供商时清掉已填密钥，
                     // 免得拿 A 的密钥去自动拉 B 的模型还报错看不懂
-                    if (form.apiKey) {
-                      setConn({ text: '已切换提供商，之前填的密钥已清空，填这个提供商的密钥后会自动拉取模型' });
-                      set({ pick: e.target.value, fetched: null, apiKey: '' });
+                    // 模型 ID 也属于上一家，一并清空免得存到新提供商名下
+                    if (form.apiKey || form.modelsText) {
+                      setConn({ text: '已切换提供商，之前填的密钥和模型已清空，填这个提供商的密钥后会自动拉取模型' });
+                      set({ pick: e.target.value, fetched: null, apiKey: '', modelsText: '' });
                     } else {
                       setConn(null);
-                      set({ pick: e.target.value, fetched: null });
+                      set({ pick: e.target.value, fetched: null, modelsText: '' });
                     }
                   }}
                 >

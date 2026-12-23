@@ -405,7 +405,7 @@ export default function TeamPanel() {
   if (offline) {
     return (
       <div className="empty"><div className="ring-lg" />
-        本地服务未连接<br />团队房间由本地服务托管，连上 sidecar 后再组队
+        本地服务未连接<br />团队房间由本地服务托管，连上本地服务后再组队
       </div>
     );
   }

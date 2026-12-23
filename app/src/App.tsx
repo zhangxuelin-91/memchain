@@ -667,7 +667,7 @@ export default function App() {
           <div className="info"><b>提示词优化</b><p>输入完单击输入框下方的「优化」按钮，在框内提炼成明确需求，可改可还原（有模型走大模型，无模型本地规则并标注）；手动触发，不会自动优化</p></div>
         </div>
         <div className="set-group">常规</div>
-        <div className="set-row">
+        <details className="set-soon"><summary>尚未开放（界面语言）</summary><div className="set-row">
           <div className="info"><b>界面语言</b><p>偏好保存在本机；界面文案当前为简体中文，选 English 暂不切换界面语言</p></div>
           <select className="model-sel" aria-label="界面语言" disabled title="暂未接入执行，接入后才能改" value={s.prefs.language}
             onChange={(e) => s.setPref('language', e.target.value as 'zh-CN' | 'en')}>
@@ -675,6 +675,7 @@ export default function App() {
             <option value="en">English（界面暂为简体中文）</option>
           </select>
         </div>
+        </details>
         <div className="set-row">
           <div className="info"><b>发送快捷键</b><p>输入框内立即生效</p></div>
           <select className="model-sel" aria-label="发送快捷键" value={s.prefs.sendKey}
@@ -683,7 +684,7 @@ export default function App() {
             <option value="ctrl-enter">Ctrl+Enter 发送</option>
           </select>
         </div>
-        <div className="set-group">会话</div>
+        <details className="set-soon"><summary>尚未开放（日志上传 / 遥测）</summary><div className="set-group">会话</div>
         <div className="set-row">
           <div className="info"><b>会话日志上传</b><p>当前版本反馈只存本机、不上传；暂未接入执行，控件已禁用</p></div>
           <button role="switch" aria-checked={s.prefs.sessionLogUpload}
@@ -699,12 +700,13 @@ export default function App() {
             <option value="disabled">完全关闭</option>
           </select>
         </div>
+        </details>
         <div className="set-row">
           <div className="info"><b>本地服务</b>
             <p>{s.conn === 'online'
               ? `已连接 · 版本 ${s.health?.version ?? ''} · 记忆引擎 ${s.health?.core ? 'Rust 核心' : 'JS（Rust 核心未就绪）'}`
               : s.conn === 'checking' ? '正在连接…'
-              : '未连接：确认忆链本地服务（sidecar）已启动后刷新页面'}</p></div>
+              : '未连接：确认忆链本地服务已启动，或点下方重新检测'}</p></div>
         </div>
       </>
     ),
@@ -764,7 +766,7 @@ export default function App() {
       <>
         <h3>连接器</h3>
         <PluginsPanel />
-        <div className="set-group">Agent Loop</div>
+        <details className="set-soon"><summary>尚未开放（并行上限 / 最大步数 / 命令超时 / 联网搜索）</summary><div className="set-group">Agent Loop</div>
         <div className="set-row">
           <div className="info"><b>并行工具调用上限</b><p>一轮内最多同时执行的工具数（1–16）；暂未接入执行，控件已禁用</p></div>
           <NumberField value={s.prefs.parallelCap} min={1} max={16} label="并行工具调用上限"
@@ -798,6 +800,7 @@ export default function App() {
             <option value="perplexity">Perplexity</option>
           </select>
         </div>
+        </details>
         <div className="set-group">记忆引擎（内置）</div>
         <div className="set-row">
           <div className="info"><b>自动沉淀记忆点</b><p>对话后自动提炼关键点并打 TAG；关闭后不再自动提炼（手动压缩仍可用）</p></div>
@@ -806,7 +809,7 @@ export default function App() {
             aria-label="自动沉淀开关"
             onClick={() => s.setPref('memoryWrite', !s.prefs.memoryWrite)} />
         </div>
-        <div className="set-row">
+        <details className="set-soon"><summary>尚未开放（SLC 阈值 / 因果预取 / 回收顺序）</summary><div className="set-row">
           <div className="info"><b>SLC 压缩阈值（%）</b><p>上下文占用超过阈值触发降级压缩（50–95）；暂未接入执行，控件已禁用</p></div>
           <NumberField value={s.prefs.slcThreshold} min={50} max={95} label="SLC 压缩阈值"
             onCommit={(v) => s.setPref('slcThreshold', v)} disabled />
@@ -827,7 +830,8 @@ export default function App() {
             <option value="oldest-first">先清最旧节点</option>
           </select>
         </div>
-      </>
+</details>
+              </>
     ),
     about: (
       <>

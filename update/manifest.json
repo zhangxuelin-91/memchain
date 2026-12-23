@@ -1,8 +1,8 @@
 {
-  "version": "0.3.43",
-  "packageUrl": "package-0.3.43.json",
-  "sha256": "51be2c477715844114d17c706a3de0e9df5ee6d3f97a59f5ef4bc3c502043987",
-  "notes": "tests迁Rust+反人类排查：草稿不丢/折叠入口保留/菜单点外关闭/二次确认",
+  "version": "0.3.44",
+  "packageUrl": "package-0.3.44.json",
+  "sha256": "7cad984c2733df943657c141a572bd8fdad0638c9d5d5eb2fced830943abe680",
+  "notes": "CDP tests迁Rust+反人类修复：语音不串话/拉取不全勾/设置收起未开放项",
   "installer": {
     "version": "0.3.34",
     "url": "https://github.com/zhangxuelin-91/memchain/releases/download/v0.3.34/MemChain_0.3.34_x64-setup.exe",

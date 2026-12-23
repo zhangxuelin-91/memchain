@@ -253,7 +253,7 @@ export default function AccountSettings() {
         </div>
       ) : offline ? (
         <div className="empty"><div className="ring-lg" />
-          本地服务未连接<br />账号保存在本地服务里，连上 sidecar 后再注册或登录；
+          本地服务未连接<br />账号保存在本地服务里，连上本地服务后再注册或登录；
           现在是本地模式，对话与记忆都保存在本机
         </div>
       ) : (

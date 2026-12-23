@@ -71,7 +71,7 @@ export function FilesPane({ onMentionFile }: {
   if (s.conn !== 'online') {
     return (
       <div className="empty"><div className="ring-lg" />
-        本地服务未连接<br />文件在本地工作区，连上 sidecar 后浏览
+        本地服务未连接<br />文件在本地工作区，连上本地服务后浏览
       </div>
     );
   }
@@ -341,7 +341,7 @@ export function TasksPane() {
   if (s.conn !== 'online') {
     return (
       <div className="empty"><div className="ring-lg" />
-        本地服务未连接<br />任务保存在本地服务里，连上 sidecar 后管理
+        本地服务未连接<br />任务保存在本地服务里，连上本地服务后管理
       </div>
     );
   }

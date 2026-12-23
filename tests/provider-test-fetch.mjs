@@ -133,7 +133,7 @@ const waitFor = async (expr, timeout = 9000) => {
 await waitFor(`document.readyState==='complete'`);
 await evalJs(`window.__mc={
   status:()=>document.querySelector('#setMain .fetch-row')?.nextElementSibling?.textContent||'',
-  models:()=>[...document.querySelectorAll('#setMain input')]
+  models:()=>[...document.querySelectorAll('#setMain input,#setMain textarea')]
     .find(x=>x.placeholder.startsWith('如 deepseek-chat'))?.value||'',
   hasBtn:t=>[...document.querySelectorAll('#setMain button')].some(b=>b.textContent.trim()===t),
 };'ok'`);
@@ -151,7 +151,7 @@ await clickBtnText('＋ 第三方模型提供商');
 await waitFor(`!!document.querySelector('#setMain .fetch-row')`);
 let ui = JSON.parse(await evalJs(`JSON.stringify({
   test:window.__mc.hasBtn('测试连接'),fetch:window.__mc.hasBtn('拉取模型列表'),
-  pick:document.querySelector('#setMain select')?.value||'',status:window.__mc.status()})`));
+  pick:[...document.querySelectorAll('#setMain select')].find(s=>[...s.options].some(o=>o.value==='deepseek'))?.value||'',status:window.__mc.status()})`));
 check('第三方区有测试连接+拉取按钮', ui.test && ui.fetch && ui.pick === 'deepseek', JSON.stringify(ui));
 check('状态行提示填密钥自动拉取', /填入 API 密钥后会自动拉取模型/.test(ui.status), ui.status);
 

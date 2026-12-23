@@ -32,7 +32,7 @@ export default function PluginsPanel() {
   if (offline) {
     return (
       <div className="empty"><div className="ring-lg" />
-        本地服务未连接<br />插件 / Skill / MCP 配置保存在本地服务里，连上 sidecar 后再管理
+        本地服务未连接<br />插件 / Skill / MCP 配置保存在本地服务里，连上本地服务后再管理
       </div>
     );
   }

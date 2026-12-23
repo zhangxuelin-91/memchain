@@ -163,12 +163,26 @@ export default function Composer(p: ComposerProps) {
     ?? slotModelName(p.modelId);
   const voiceBaseRef = useRef('');
   const waveRef = useRef<HTMLCanvasElement>(null);
+  const voiceRef = useRef<{ recording: boolean; transcribing: boolean;
+    cancel: () => void } | null>(null);
   const voice = useVoiceInput({
     onLiveText: (t) => setText(voiceBaseRef.current + t),
     onNotice: (t) => p.onNotice?.(t),
     slot: p.modelId, sessionId: p.voiceSessionId,
     context: p.voiceContext, online: p.voiceOnline,
   });
+  voiceRef.current = voice;
+  const prevVoiceSessionRef = useRef(p.voiceSessionId);
+  useEffect(() => {
+    if (prevVoiceSessionRef.current === p.voiceSessionId) return;
+    prevVoiceSessionRef.current = p.voiceSessionId;
+    const v = voiceRef.current;
+    if (v && (v.recording || v.transcribing)) {
+      v.cancel();
+      p.onNotice?.('已切换对话，刚才的录音已取消，不会串到这个对话');
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [p.voiceSessionId]);
   const toggleVoice = () => {
     // 转写中点麦克风不重置拼接基线：基线是录音开始时的原文，
     // 重置成当前框内文字（已含实时识别）会让转写/重试结果
@@ -752,7 +766,9 @@ export default function Composer(p: ComposerProps) {
               // 完整命令 Enter 落到下方 send() 执行
             }
             if (atQuery !== null && atItems.length === 0
-              && !e.nativeEvent.isComposing && e.key === 'Escape') {
+              && !e.nativeEvent.isComposing
+              && (e.key === 'Escape' || e.key === 'Enter')) {
+              // @ 无匹配时 Enter 不误发半截 @xxx：先关菜单，再按一次才发送
               e.preventDefault(); e.stopPropagation(); setAtQuery(null); return;
             }
             if (atQuery !== null && atItems.length > 0
@@ -779,6 +795,11 @@ export default function Composer(p: ComposerProps) {
             if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
               const want = p.sendKey === 'ctrl-enter'
                 ? (e.ctrlKey || e.metaKey) : !e.shiftKey;
+              if (want && (voice.recording || voice.transcribing)) {
+                e.preventDefault();
+                p.onNotice?.('还在录音/转写，先点方形停止钮等文字落框再发送');
+                return;
+              }
               if (want) { e.preventDefault(); send(); }
             }
           }}
