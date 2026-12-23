@@ -230,7 +230,7 @@ fn ui_v46_prompt_optimize_and_semantic_box() {
         );
         assert_eq!(gc_vis, json!(true), "{name} 控制台记忆页语义框可见");
         // 语义修改在新位置仍可用（本地规则，真落库）
-        cdp.click_el("document.querySelector('#graphSvg .gnode')");
+        cdp.click_el("document.querySelector('#graphWrap .tnode')");
         sleep_ms(400);
         cdp.eval(&format!(
             "const box=document.querySelector('#graphWrap .graph-composer');\

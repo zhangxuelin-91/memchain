@@ -3,7 +3,7 @@
 // 会话/消息/记忆/SLC、模型对话与多智能体、语音、插件/技能/MCP、
 // 团队同步、文件/执行/权限、热更新全链。sidecar 只做：
 // - HTTP 路由转发（/api/* → core op，响应体由 core 组装原样回）
-// - 局域网团队入口（监听 0.0.0.0，非本机只放行 team join/pull；
+// - 局域网团队入口（监听 0.0.0.0，非本机只放行 team join/pull/push；
 //   队长地址读本机网卡喂 core 分类，门禁见 [lan] 段）
 // - 静态前端托管（frontend-dist）
 // - core 子进程监管（主/更新/速答三长驻进程）与更新定时器
@@ -86,7 +86,8 @@ function relativizeToWorkspace(p, workspace) {
 // （真值 memchain-team lan::rank_lan_addresses），sidecar 只读
 // 本机网卡拍平喂给 core，不再留同规则 JS 镜像双份维护。
 // 门禁必须留 sidecar：它在请求进 core 之前把关（非本机只放行
-// team join/pull，邀请码在 core 把关；会话/文件/执行/模型等
+// team join/pull/push，邀请码与远程 push 权限在 core 把关；
+// 会话/文件/执行/模型等
 // 其余接口一律只限本机），且不能为每请求往返串行 core 通道。
 function parseIpv4(s) {
   if (typeof s !== 'string') return null;
@@ -111,7 +112,8 @@ function isLoopbackRemote(addr) {
 }
 function isLanAllowedRequest(method, path) {
   return (method === 'GET' && path === '/api/team/pull')
-    || (method === 'POST' && path === '/api/team/join');
+    || (method === 'POST' && path === '/api/team/join')
+    || (method === 'POST' && path === '/api/team/push');
 }
 // [lan:end]
 const here = dunce(dirname(fileURLToPath(import.meta.url)));
@@ -121,7 +123,7 @@ const dataDir = resolve(dunce(process.env.MEMCHAIN_DATA_DIR) || join(here, '..',
 const dbPath = join(dataDir, 'memchain.db');
 const credPath = join(dataDir, 'credentials.json');
 const port = +(process.env.MEMCHAIN_PORT || 17890);
-const VERSION = '0.3.52';
+const VERSION = '0.3.53';
 // 默认工作区：壳传 MEMCHAIN_WORKSPACE=AppData/workspace 并预创建；
 // 无壳直跑时回退应用根 workspace。目录建不出来（被同名文件占、权限、
 // 只读安装目录）时退到数据目录下 workspace 再退用户目录，宁可换个
@@ -194,6 +196,10 @@ const channels = {
   main: { proc: null, buf: '', waiters: [], chain: Promise.resolve() },
   update: { proc: null, buf: '', waiters: [], chain: Promise.resolve() },
   aux: { proc: null, buf: '', waiters: [], chain: Promise.resolve() },
+  // team：成员侧长轮询 mirror/pushRemote 专道，挂起等队长机
+  // 事件时不堵本机业务主通道（mirror/pushRemote 无房间状态，
+  // 独立 core 进程安全；房间真值只在队长机 main 通道进程）。
+  team: { proc: null, buf: '', waiters: [], chain: Promise.resolve() },
 };
 function ensureCore(ch) {
   if (ch.proc && !ch.proc.killed) return ch.proc;
@@ -562,6 +568,7 @@ const ROUTES = [
   ['POST', '/api/share/organize', 'share.organize', 'body', { timeout: 120000 }],
   ['DELETE', '/api/share/:id', 'share.delete', 'param!'],
   ['GET', '/api/share/groups', 'share.groups'],
+  ['POST', '/api/share/descendant-summary', 'share.descendantSummary', 'body'],
   ['GET', '/api/tasks', 'tasks.get'], ['PUT', '/api/tasks', 'tasks.put', 'body'],
   ['GET', '/api/tasks/fires', 'tasks.fires', c => ({ since: Math.max(0, Math.trunc(+c.q.get('since')) || 0) })],
   ['GET', '/api/update/check', 'update.check', undefined, { timeout: 90000 }],
@@ -576,9 +583,10 @@ const ROUTES = [
   ['POST', '/api/team/create', 'team.create', 'body?'],
   ['POST', '/api/team/join', 'team.join', 'body'],
   ['POST', '/api/team/push', 'team.push', 'body'],
-  ['GET', '/api/team/pull', 'team.pull', c => ({ code: c.q.get('code') || '', since: Math.max(0, Math.trunc(+c.q.get('since')) || 0) })],
+  ['GET', '/api/team/pull', 'team.pull', c => ({ code: c.q.get('code') || '', since: Math.max(0, Math.trunc(+c.q.get('since')) || 0), wait: Math.min(25000, Math.max(0, Math.trunc(+c.q.get('wait')) || 0)), light: c.q.get('light') || undefined })],
   ['POST', '/api/team/sync-from', 'team.syncFrom', 'body', { timeout: 30000 }],
-  ['POST', '/api/team/mirror', 'team.mirror', 'body', { timeout: 30000 }],
+  ['POST', '/api/team/mirror', 'team.mirror', 'body', { timeout: 45000, channel: 'team' }],
+  ['POST', '/api/team/push-remote', 'team.pushRemote', 'body', { timeout: 30000, channel: 'team' }],
   // Skill / MCP / 更新渠道读（渠道写在特殊路由：切换后补跑一轮）
   ['GET', '/api/skills/detect', 'skills.detect', c => ({ home: homedir(),
     dirs: (c.q.get('dirs') || '').split(',').map(x => x.trim()).filter(Boolean) })],
@@ -611,6 +619,48 @@ function multiFingerprint(body) {
     rounds: b.rounds ?? 2,
   });
 }
+// 团队长轮询 waiter：pull?wait=ms 在 sidecar 挂起（不占 core
+// 串行通道），房间 join/push 成功即唤醒全部 waiter 立刻回增量，
+// 毫秒级到达；超时回空增量由客户端立刻再挂。waiter 只在本
+// 进程内存，队长机重启后客户端带 seq 游标重拉补齐。
+const teamWaiters = new Map(); // code -> Set<resolve>
+function notifyTeam(code) {
+  const set = teamWaiters.get(code);
+  if (!set) return;
+  teamWaiters.delete(code);
+  for (const resolve of set) resolve();
+}
+function waitTeam(code, ms, req) {
+  return new Promise(resolve => {
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      const set = teamWaiters.get(code);
+      if (set) { set.delete(finish); if (!set.size) teamWaiters.delete(code); }
+      resolve();
+    };
+    const timer = setTimeout(finish, ms);
+    if (!teamWaiters.has(code)) teamWaiters.set(code, new Set());
+    teamWaiters.get(code).add(finish);
+    req.once('close', finish); // 客户端断开即释放，不留挂起
+  });
+}
+async function teamLongPull(req, res, payload) {
+  const deadline = Date.now() + payload.wait;
+  for (;;) {
+    const { status, body } = await coreData('team.pull', payload);
+    const out = status === 200 && body && typeof body.httpStatus === 'number' && body.body
+      ? body.body : body;
+    const hasEvents = out && Array.isArray(out.events) && out.events.length > 0;
+    const remain = deadline - Date.now();
+    if (status !== 200 || hasEvents || remain <= 0 || res.destroyed)
+      return json(res, status === 200 && out !== body ? body.httpStatus : status, out);
+    await waitTeam(String(payload.code || ''), remain, req);
+    if (res.destroyed) return;
+  }
+}
 // 命中返回 true（响应已回）；payload 构建抛错（坏 JSON/坏编码）原样上抛外层 catch。
 async function dispatchRoute(req, res, path, method, url) {
   for (const r of ROUTES) {
@@ -636,6 +686,27 @@ async function dispatchRoute(req, res, path, method, url) {
       payload = { [key]: p[key] };
       if (spec.endsWith('+body')) payload.body = await bodyJson(req);
     } else payload = {};
+    if (r.op === 'team.pull' && payload.wait > 0) {
+      await teamLongPull(req, res, payload);
+      return true;
+    }
+    if (r.op === 'team.push' || r.op === 'team.join') {
+      // teamRemote 真值由来源 IP 定，覆盖客户端同名字段：
+      // 远程 push 的成员/白名单权限在 core 按此标记把关
+      if (r.op === 'team.push' && isPlainObj(payload.body))
+        payload.body.teamRemote = !isLoopbackRemote(req.socket.remoteAddress);
+      const out = await coreRoute(res, r.op, payload, r.opts);
+      if (out && out.ok !== false)
+        notifyTeam(String(payload.body?.code || ''));
+      return true;
+    }
+    if (r.op === 'team.mirror') {
+      // 长轮询 mirror：超时随 wait 放宽（wait 上限 25s + 往返余量）
+      const wait = Math.min(25000, Math.max(0, Math.trunc(+payload.body?.wait) || 0));
+      await coreRoute(res, r.op, payload,
+        { timeout: wait + 20000, channel: 'team' });
+      return true;
+    }
     if (r.op === 'multi.send') {
       const fp = multiFingerprint(payload.body);
       if (multiInflight.has(fp)) {
@@ -663,7 +734,7 @@ const server = createServer({ maxHeaderSize: 65536 }, async (req, res) => {
   const method = req.method;
   try {
     // 局域网门禁（监听 0.0.0.0 的前提，见 [lan] 段）：非本机
-    // 请求只放行团队 join/pull，其余接口与静态界面只限本机
+    // 请求只放行团队 join/pull/push，其余接口与静态界面只限本机
     if (!isLoopbackRemote(req.socket.remoteAddress)
         && !isLanAllowedRequest(method, path))
       return json(res, 403, { ok: false, reason: 'lan_forbidden',
@@ -887,7 +958,7 @@ server.on('error', e => {
   else console.error('本地服务监听失败：', e.message);
   process.exit(4);
 });
-// 监听 0.0.0.0：团队成员要从局域网连队长机的 join/pull（只绑
+// 监听 0.0.0.0：团队成员要从局域网连队长机的 join/pull/push（只绑
 // 127.0.0.1 时队长地址发出去也连不上）；非本机请求在 handler
 // 入口被门禁只放行那两条，其余接口仍只限本机（见 [lan] 段）。
 server.listen(port, '0.0.0.0', () => {

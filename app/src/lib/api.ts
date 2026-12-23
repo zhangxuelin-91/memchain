@@ -1382,14 +1382,24 @@ export async function teamCreate(): Promise<{ code: string; hint: string }> {
 export interface TeamPull {
   seq: number; members: string[];
   events: TeamEvent[];
+  /** since 之前的事件已被裁剪/序号重置：须全量重同步 */
+  truncated?: boolean;
 }
 
-/** 队长侧：看本机房间成员与事件（房间在 sidecar 内存，重启即失效） */
-export async function teamPull(code: string, since = 0): Promise<TeamPull> {
+/** 队长侧：看本机房间增量事件。wait>0 长轮询挂起（sidecar
+ * 有新事件立刻唤醒，毫秒级）；light 不带状态镜像大字段。 */
+export async function teamPull(
+  code: string, since = 0, wait = 0,
+): Promise<TeamPull> {
   const d = await api<TeamPull>(
-    `/api/team/pull?code=${encodeURIComponent(code)}&since=${since}`,
+    `/api/team/pull?code=${encodeURIComponent(code)}&since=${since}`
+      + `&wait=${Math.max(0, Math.trunc(wait))}&light=1`,
+    { timeoutMs: Math.max(0, Math.trunc(wait)) + 15_000 },
   );
-  return { seq: num(d.seq), members: (d.members ?? []).map(str), events: d.events ?? [] };
+  return {
+    seq: num(d.seq), members: (d.members ?? []).map(str),
+    events: d.events ?? [], truncated: !!d.truncated,
+  };
 }
 
 /**
@@ -1699,6 +1709,7 @@ export async function setPluginEnabled(
 /** 队长侧：向本机房间推事件（快照/任务分派），成员拉取时带 payload */
 export async function teamPush(args: {
   code: string; type: string; payload: unknown; memberId?: string;
+  clientEventId?: string;
 }): Promise<number> {
   // 同内容在途去重：分派任务连按回车/双击只推一条事件
   let payloadKey = '';
@@ -1709,6 +1720,7 @@ export async function teamPush(args: {
       const d = await post<{ seq: number }>('/api/team/push', {
         code: args.code, type: args.type, payload: args.payload,
         memberId: args.memberId || 'captain',
+        clientEventId: args.clientEventId || undefined,
       });
       return num(d.seq);
     },
@@ -1722,26 +1734,62 @@ export async function teamPush(args: {
  */
 export async function teamMirror(args: {
   captainUrl: string; code: string; since?: number; memberId: string;
+  /** 长轮询挂起毫秒（增量同步用，队长机有新事件立刻返回） */
+  wait?: number;
 }): Promise<TeamPull> {
+  const wait = Math.min(25_000, Math.max(0, Math.trunc(args.wait ?? 0)));
   const d = await post<TeamPull>('/api/team/mirror', {
     captainUrl: mustCaptainUrl(args.captainUrl),
     code: args.code.trim(), since: args.since ?? 0, memberId: args.memberId,
-  });
+    wait,
+  }, wait + 20_000);
   return {
     seq: num(d.seq), members: (d.members ?? []).map(str),
-    events: d.events ?? [],
+    events: d.events ?? [], truncated: !!d.truncated,
   };
+}
+
+/** 成员侧回推队长机：聊天/资料/任务状态/子任务/队员快照/
+ * 转让接任。经本机 sidecar 代理，队长机按成员白名单把关。 */
+export async function teamPushRemote(args: {
+  captainUrl: string; code: string; memberId: string;
+  type: string; payload: unknown; clientEventId?: string;
+}): Promise<number> {
+  const d = await post<{ seq: number }>('/api/team/push-remote', {
+    captainUrl: mustCaptainUrl(args.captainUrl),
+    code: args.code.trim(), memberId: args.memberId,
+    type: args.type, payload: args.payload,
+    clientEventId: args.clientEventId || undefined,
+  });
+  return num(d.seq);
 }
 
 // ---------- 多对话记忆共享（单文件 v39：Ctrl+G 规整，sidecar kv 落组） ----------
 
+const mapShareGroup = (g: Row): ShareGroup => ({
+  id: str(g.id), name: str(g.name) || '共享记忆域',
+  members: Array.isArray(g.members) ? g.members.map(str) : [],
+  created: num(g.created),
+  kind: g.kind === 'tree' ? 'tree' : undefined,
+  rootId: g.rootId ? str(g.rootId) : null,
+});
+
+/** 共享组 + 「子孙关键记忆汇总」关掉的对话名单（默认开，只记关的） */
+export async function listShareState(): Promise<{
+  groups: ShareGroup[]; descendantSummaryOff: string[];
+}> {
+  const d = await api<{ groups: Row[]; descendantSummaryOff?: unknown[] }>(
+    '/api/share/groups');
+  return {
+    groups: (d.groups ?? []).map(mapShareGroup)
+      .filter((g) => g.id && g.members.length > 1),
+    descendantSummaryOff: Array.isArray(d.descendantSummaryOff)
+      ? d.descendantSummaryOff.map(str).filter(Boolean) : [],
+  };
+}
+
 export async function listShareGroups(): Promise<ShareGroup[]> {
-  const d = await api<{ groups: Row[] }>('/api/share/groups');
-  return (d.groups ?? []).map((g) => ({
-    id: str(g.id), name: str(g.name) || '共享记忆域',
-    members: Array.isArray(g.members) ? g.members.map(str) : [],
-    created: num(g.created),
-  })).filter((g) => g.id && g.members.length > 1);
+  return (await listShareState()).groups;
 }
 
 export interface ShareOrganizeResult {
@@ -1751,16 +1799,13 @@ export interface ShareOrganizeResult {
 }
 export async function organizeShare(args: {
   sessionIds: string[]; groupId?: string; name?: string;
+  /** 整棵树共享：只给根 id，成员由 core 按 parent 链算子树 */
+  treeRootId?: string;
 }): Promise<ShareOrganizeResult> {
   const d = await post<{ group: Row; sharedNodes: Row[]; extracted?: number; deduped?: number }>(
     '/api/share/organize', args, 130_000);
-  const g = d.group ?? {};
   return {
-    group: {
-      id: str(g.id), name: str(g.name) || '共享记忆域',
-      members: Array.isArray(g.members) ? g.members.map(str) : args.sessionIds,
-      created: num(g.created),
-    },
+    group: mapShareGroup(d.group ?? {}),
     sharedNodes: (d.sharedNodes ?? []).map((n) => ({
       id: str(n.id), title: str(n.title), kind: str(n.kind),
       sessionId: str(n.sessionId), sourceTitle: str(n.sourceTitle),
@@ -1771,6 +1816,16 @@ export async function organizeShare(args: {
 
 export async function deleteShareGroup(id: string): Promise<void> {
   await api(`/api/share/${encodeURIComponent(id)}`, { method: 'DELETE' });
+}
+
+/** 子孙关键记忆汇总开关（默认开）：落 core kv，检索时真生效 */
+export async function setDescendantSummary(
+  sessionId: string, enabled: boolean,
+): Promise<string[]> {
+  const d = await post<{ descendantSummaryOff?: unknown[] }>(
+    '/api/share/descendant-summary', { sessionId, enabled });
+  return Array.isArray(d.descendantSummaryOff)
+    ? d.descendantSummaryOff.map(str).filter(Boolean) : [];
 }
 
 /**

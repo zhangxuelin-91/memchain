@@ -29,6 +29,7 @@ mod prompt;
 mod query;
 mod search;
 mod text;
+mod tree_scope;
 
 pub use doc::{doc_entry, AttrValue, DocEntry};
 pub use extract::{extract_nodes, ExtractMessage, ExtractedNode};
@@ -37,6 +38,10 @@ pub use query::{canon_attr, parse_query, Constraints, ParsedQuery, SYN_GROUPS};
 pub use search::{
     apply_mistakes, clamp_limit, search_memory, Correction, Mistake, Node, RemoteVectors,
     SearchHit, SearchMode, SearchOptions,
+};
+pub use tree_scope::{
+    ancestors_of, descendants_of, is_key_node, resolve_scope, subtree_of, MemoryScope,
+    ShareGroupRef,
 };
 pub use text::{
     cosine, embed_local, is_chatter, near_dup, norm_text, split_sentences, summarize_node,

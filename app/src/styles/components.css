@@ -121,3 +121,10 @@ table.grid th{background:var(--chip);font-weight:750}
 .installer-notes{margin-top:12px;padding:11px 13px;border-radius:12px;background:var(--chip);border:1px solid var(--line);font-size:13px;line-height:1.7;white-space:pre-wrap;word-break:break-word}
 .installer-failed{margin-top:12px;font-size:13px;line-height:1.7;color:#c62f3b}
 .installer-card .mc-btns button:disabled{opacity:.55}
+/* 队伍聊天流：本地回显待确认/失败保留，自己的消息靠右 */
+.team-chat{max-height:320px;overflow-y:auto;border:1px solid var(--line);border-radius:13px;padding:10px 12px;background:var(--panel)}
+.team-chat-msg{margin-bottom:10px;font-size:13px;line-height:1.65;max-width:88%}
+.team-chat-msg.mine{margin-left:auto;text-align:right}
+.team-chat-msg b{font-size:11.5px;color:var(--muted);display:block;margin-bottom:2px;font-weight:700}
+.team-chat-msg p{margin:0;white-space:pre-wrap;word-break:break-word;background:var(--chip);border-radius:12px;padding:8px 11px;display:inline-block;text-align:left}
+.team-chat-msg.mine p{background:var(--ink);color:var(--on-accent)}

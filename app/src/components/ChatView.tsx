@@ -85,6 +85,10 @@ export default function ChatView({ messages, ctx, typing = false, onMessageActio
   const [showCount, setShowCount] = useState(120);
   const streamRef = useRef<HTMLDivElement>(null);
   const stickRef = useRef(true);
+  // 滚动中短暂显示滚动条（.is-scrolling，base.css）：停滚 0.9s 后摘掉，
+  // 触屏/键盘滚动没有 hover 也能看见自己滚到哪了
+  const scrollHideRef = useRef<number | undefined>(undefined);
+  useEffect(() => () => window.clearTimeout(scrollHideRef.current), []);
   const lastText = messages[messages.length - 1]?.text ?? '';
 
   // 新消息/流式增量：仅当用户贴在底部附近时跟随滚动
@@ -117,6 +121,10 @@ export default function ChatView({ messages, ctx, typing = false, onMessageActio
         onScroll={(e) => {
           const el = e.currentTarget;
           stickRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 120;
+          el.classList.add('is-scrolling');
+          window.clearTimeout(scrollHideRef.current);
+          scrollHideRef.current = window.setTimeout(
+            () => el.classList.remove('is-scrolling'), 900);
         }}
       >
         <div className="thread" id="thread">

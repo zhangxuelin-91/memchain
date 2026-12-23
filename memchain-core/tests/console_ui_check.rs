@@ -98,7 +98,7 @@ fn console_ui_check() {
     assert!(
         cdp.wait_for(
             &format!(
-                "document.querySelectorAll('#graphSvg .gnode').length>={}",
+                "document.querySelectorAll('#graphWrap .tnode').length>={}",
                 backend.len()
             ),
             6_000
@@ -108,9 +108,9 @@ fn console_ui_check() {
     sleep_ms(400);
     let graph = cdp.eval_json(
         r#"JSON.stringify({
-          svgNodes:document.querySelectorAll('#graphSvg .gnode').length,
-          svgEdges:document.querySelectorAll('#graphSvg .gedge').length,
-          titles:[...document.querySelectorAll('#graphSvg .gnode title')].map(t=>t.textContent)})"#,
+          svgNodes:document.querySelectorAll('#graphWrap .tnode').length,
+          svgEdges:document.querySelectorAll('#graphWrap .gedge').length,
+          titles:[...document.querySelectorAll('#graphWrap .tnode')].map(t=>t.title)})"#,
     );
     let svg_titles: HashSet<&str> = graph["titles"]
         .as_array()
@@ -147,7 +147,7 @@ fn console_ui_check() {
     );
 
     // 选中预算节点（图谱序与后端序一致取首个），Detail 回填核查
-    cdp.click_el("document.querySelectorAll('#graphSvg .gnode')[0]");
+    cdp.click_el("[...document.querySelectorAll('#graphWrap .tnode')].find(el=>el.title.includes('三千五百'))");
     sleep_ms(400);
     let form = cdp.eval_json(
         r#"JSON.stringify({
@@ -218,7 +218,7 @@ fn console_ui_check() {
     );
     let after_backend = nodes_of(&side, "ui1").len();
     let svg_after = cdp
-        .eval("document.querySelectorAll('#graphSvg .gnode').length")
+        .eval("document.querySelectorAll('#graphWrap .tnode').length")
         .as_u64()
         .unwrap_or(999) as usize;
     assert_eq!(
@@ -291,7 +291,7 @@ fn console_ui_check() {
     assert!(
         cdp.wait_for(
             &format!(
-                "document.querySelectorAll('#graphSvg .gnode').length>={}",
+                "document.querySelectorAll('#graphWrap .tnode').length>={}",
                 ui2_nodes.len()
             ),
             6_000

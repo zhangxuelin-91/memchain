@@ -80,7 +80,7 @@ fn console_cairn_ui() {
     cdp.eval("document.querySelector('button[aria-label=\"链式记忆控制台\"]').click();'open'");
     assert!(
         cdp.wait_for(
-            "document.querySelector('#graphWrap')&&document.querySelectorAll('#graphSvg .gnode').length>=3",
+            "document.querySelector('#graphWrap')&&document.querySelectorAll('#graphWrap .tnode').length>=3",
             10_000
         ),
         "等待出现：控制台图谱"
@@ -89,9 +89,9 @@ fn console_cairn_ui() {
     let info = cdp.eval_json(
         r#"JSON.stringify({
           tabs:[...document.querySelectorAll('#sideTabs button')].map(b=>b.textContent.trim()),
-          breakNodes:document.querySelectorAll('#graphSvg .gnode.c-break').length,
-          stars:document.querySelectorAll('#graphSvg .star').length,
-          gnodes:document.querySelectorAll('#graphSvg .gnode').length,
+          breakNodes:document.querySelectorAll('#graphWrap .tnode.c-break').length,
+          stars:document.querySelectorAll('#graphWrap .tnode-star').length,
+          gnodes:document.querySelectorAll('#graphWrap .tnode').length,
           composer:!!document.querySelector('#graphWrap .graph-composer'),
           modelOpts:[...document.querySelectorAll('#graphWrap .graph-composer select option')].map(o=>o.value),
           actions:[...document.querySelectorAll('#graphBar button')].map(b=>b.textContent.trim())})"#,
@@ -137,10 +137,11 @@ fn console_cairn_ui() {
         "底部模型选择+语义修改框: {model_opts:?}"
     );
 
-    // 单击图谱节点 -> Detail 随变（节点序与后端一致）
+    // 单击图谱节点 -> Detail 随变（树形 DOM 序≠后端序，按标题定位）
     let click_node = |cdp: &mut Cdp, i: usize| {
+        let kw = ["3500", "缓存", "陈晓峰"][i];
         cdp.click_el(&format!(
-            "document.querySelectorAll('#graphSvg .gnode')[{i}]"
+            "[...document.querySelectorAll('#graphWrap .tnode')].find(el=>el.title.includes('{kw}'))"
         ));
         sleep_ms(400);
     };

@@ -30,8 +30,9 @@ export interface SidebarProps {
   selectedIds?: string[];
   onSelectionChange?: (ids: string[]) => void;
   onShareSelected?: () => void;
-  /** 会话所在共享组名（行内徽标），无则 undefined */
-  shareNameOf?: (id: string) => string | undefined;
+  /** 会话共享状态徽标（整棵树共享/普通共享组），无则 undefined */
+  shareBadgeOf?: (id: string) =>
+    { label: string; title: string } | undefined;
   /** 头像菜单（单文件 v32）：登录/设置/反馈/退出 */
   /** 小屏抽屉打开态（≤720px 由 App 顶栏按钮/遮罩控制） */
   drawerOpen?: boolean;
@@ -72,7 +73,7 @@ export default function Sidebar({
   sessions, activeId, loading = false, offline = false,
   userName = '未登录', userSub = '本地模式 · 数据在本机',
   teamActive = false, onNew, onSelect, onOpenPanel, onOpenSettings, onContextMenu, onAltSelect,
-  selectedIds = [], onSelectionChange, onShareSelected, shareNameOf,
+  selectedIds = [], onSelectionChange, onShareSelected, shareBadgeOf,
   drawerOpen = false, generatingId = null, accountEmail = null, onAvatarAction,
 }: SidebarProps) {
   const [query, setQuery] = useState('');
@@ -207,10 +208,22 @@ export default function Sidebar({
   }, [sessions, showArchived, query, collapsed]);
 
   const total = sessions.filter((s) => s.archived === showArchived).length;
+  // 滚动中短暂显示滚动条（.is-scrolling，base.css），停滚 0.9s 后摘掉
+  const scrollHideRef = useRef<number | undefined>(undefined);
+  useEffect(() => () => window.clearTimeout(scrollHideRef.current), []);
 
   return (
     <aside id="left" className={`${rail ? 'rail' : ''}${drawerOpen ? ' open' : ''}`}>
-      <div className="scroll">
+      <div
+        className="scroll"
+        onScroll={(e) => {
+          const el = e.currentTarget;
+          el.classList.add('is-scrolling');
+          window.clearTimeout(scrollHideRef.current);
+          scrollHideRef.current = window.setTimeout(
+            () => el.classList.remove('is-scrolling'), 900);
+        }}
+      >
         <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
           <button className="new-btn" id="newBtn" style={{ flex: 1 }} title="新建对话" aria-label="新建对话" onClick={onNew}>
             ＋ <span>新建对话</span>
@@ -334,9 +347,9 @@ export default function Sidebar({
                     : s.title || '未命名对话'}
                   {generatingId === s.id && <span className="fold-count" title="正在生成回复">生成中…</span>}
                   {folded && <span className="fold-count">{kids} 个子对话</span>}
-                  {shareNameOf?.(s.id) && (
-                    <span className="share-badge" title={`记忆共享：${shareNameOf(s.id)}`}>
-                      {IconShare} 共享
+                  {shareBadgeOf?.(s.id) && (
+                    <span className="share-badge" title={shareBadgeOf(s.id)?.title}>
+                      {IconShare} {shareBadgeOf(s.id)?.label}
                     </span>
                   )}
                 </b>

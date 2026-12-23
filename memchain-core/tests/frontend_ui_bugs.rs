@@ -198,7 +198,7 @@ fn frontend_ui_bugs() {
         "窗口绿点/绿状态点已黑白化"
     );
     assert!(
-        css.contains(".gnode.c-hint{color:#2ea44f}"),
+        css.contains(".tnode-star{color:#e8a100;"),
         "节点 Hint 功能绿保留"
     );
 

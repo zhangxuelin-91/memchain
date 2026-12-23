@@ -371,10 +371,50 @@ fn chat_complete(
 
 // ---------- 记忆协同范围 + SLC 记账检索 ----------
 
-/// 某对话可见记忆范围：自己 + 祖先链 + 共享组成员（前端镜像
-/// shareGroups 与 kv share-groups 两处都认）。指定了 sessionId
-/// 却查无此会话时范围为空，绝不退回全局（隔离不击穿）。
-fn memory_scope_of(store: &Store, session_id: Option<&str>) -> Option<HashSet<String>> {
+/// 「子孙关键记忆汇总」开关落 kv（只记关掉的对话，默认开）：
+/// {"descendantSummaryOff":[sessionId..]}。右键菜单切换走
+/// share.descendantSummary op，检索在此读，重启不丢。
+pub(crate) const TREE_SETTINGS_KV: &str = "tree-memory-settings";
+
+pub(crate) fn descendant_summary_off(store: &Store) -> Vec<String> {
+    let Ok(Some(raw)) = store.kv_get(TREE_SETTINGS_KV) else {
+        return Vec::new();
+    };
+    let Ok(state) = Parser::parse(&raw) else {
+        return Vec::new();
+    };
+    match state.get("descendantSummaryOff").and_then(|v| v.as_arr()) {
+        Some(items) => items
+            .iter()
+            .filter_map(|m| m.as_str().map(|x| x.to_string()))
+            .collect(),
+        None => Vec::new(),
+    }
+}
+
+pub(crate) fn save_descendant_summary_off(
+    store: &Store,
+    off: &[String],
+) -> Result<(), Json> {
+    let state = Json::Obj(vec![(
+        "descendantSummaryOff".into(),
+        Json::Arr(off.iter().cloned().map(Json::Str).collect()),
+    )]);
+    store
+        .kv_set(TREE_SETTINGS_KV, &state.to_line())
+        .map_err(store_err)
+}
+
+/// 某对话可见记忆范围（纯逻辑在 memchain_memory::resolve_scope）：
+/// 自己 + 祖先链全量（子孙向上继承）+ 共享组全量（整棵树组按
+/// 当前子树动态展开，后建子孙自动加入；前端镜像 shareGroups 与
+/// kv share-groups 两处都认）+ 子孙关键记忆下行汇总（默认开，
+/// 可按对话关）。指定了 sessionId 却查无此会话时范围为空，
+/// 绝不退回全局（隔离不击穿）。
+fn memory_scope_of(
+    store: &Store,
+    session_id: Option<&str>,
+) -> Option<memchain_memory::MemoryScope> {
     let session_id = session_id.filter(|x| !x.is_empty())?;
     let mut by_id: HashMap<String, Option<String>> = HashMap::new();
     if let Ok(rows) = store.list_sessions() {
@@ -392,7 +432,10 @@ fn memory_scope_of(store: &Store, session_id: Option<&str>) -> Option<HashSet<St
                             .get("parent")
                             .filter(|v| truthy(v))
                             .map(|v| js_string(v));
-                        by_id.insert(id.to_string(), parent);
+                        // DB 是 parent 链真源，镜像只补 DB 里没有的
+                        // 会话（团队镜像/单文件遗留），不许旧镜像把
+                        // 已落库的父链改掉
+                        by_id.entry(id.to_string()).or_insert(parent);
                     }
                 }
             }
@@ -401,38 +444,44 @@ fn memory_scope_of(store: &Store, session_id: Option<&str>) -> Option<HashSet<St
             }
         }
     }
-    if !by_id.contains_key(session_id) {
-        return Some(HashSet::new());
-    }
-    let mut scope: HashSet<String> = HashSet::new();
-    let mut cur: Option<String> = Some(session_id.to_string());
-    let mut guard = 0;
-    while let Some(id) = cur {
-        if guard >= 50 {
-            break;
-        }
-        guard += 1;
-        scope.insert(id.clone());
-        cur = by_id.get(&id).cloned().flatten();
-    }
     let mut kv_groups: Vec<Json> = Vec::new();
     if let Ok(Some(raw)) = store.kv_get("share-groups") {
         if let Ok(Json::Arr(items)) = Parser::parse(&raw) {
             kv_groups = items;
         }
     }
-    for g in mirror_groups.iter().chain(kv_groups.iter()) {
-        if let Some(members) = g.get("members").and_then(|v| v.as_arr()) {
-            let ids: Vec<String> = members
-                .iter()
-                .filter_map(|m| m.as_str().map(|x| x.to_string()))
-                .collect();
-            if ids.iter().any(|id| id == session_id) {
-                scope.extend(ids);
-            }
-        }
-    }
-    Some(scope)
+    let groups: Vec<memchain_memory::ShareGroupRef> = mirror_groups
+        .iter()
+        .chain(kv_groups.iter())
+        .map(|g| memchain_memory::ShareGroupRef {
+            members: g
+                .get("members")
+                .and_then(|v| v.as_arr())
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|m| m.as_str().map(|x| x.to_string()))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            tree_root: if g.get("kind").and_then(|v| v.as_str()) == Some("tree") {
+                g.get("rootId")
+                    .filter(|v| truthy(v))
+                    .map(|v| js_string(v))
+            } else {
+                None
+            },
+        })
+        .collect();
+    let summary_on = !descendant_summary_off(store)
+        .iter()
+        .any(|id| id == session_id);
+    Some(memchain_memory::resolve_scope(
+        &by_id,
+        &groups,
+        session_id,
+        summary_on,
+    ))
 }
 
 /// SLC 预取/加成记账状态（原 sidecar 进程内 Map，迁 core 长驻
@@ -599,14 +648,15 @@ fn search_memory_db(
     cred_path: &str,
     query: &str,
     limit: f64,
-    scope: Option<HashSet<String>>,
+    scope: Option<memchain_memory::MemoryScope>,
     mode: &str,
 ) -> Result<SearchOutcome, Json> {
     let all = store.list_nodes_recent(4000).map_err(store_err)?;
+    // full 会话全量、key_only 会话（子孙下行汇总）只放关键记忆
     let nodes: Vec<StoreNode> = match &scope {
         Some(scope) => all
             .into_iter()
-            .filter(|nd| scope.contains(&nd.session_id))
+            .filter(|nd| scope.contains_node(&nd.session_id, &nd.kind, nd.score))
             .collect(),
         None => all,
     };
@@ -704,7 +754,7 @@ fn search_memory_db(
         &mistakes,
         &SearchOptions {
             mode: SearchMode::parse(mode),
-            session_ids: scope.clone(),
+            session_ids: scope.as_ref().map(|sc| sc.session_ids()),
             boosts,
             prefetch_ids,
             remote,
@@ -1907,7 +1957,9 @@ fn voice_hotwords_db(store: &Store, b: &Json) -> Vec<String> {
                 .filter(|nd| {
                     scope
                         .as_ref()
-                        .map(|sc| sc.contains(&nd.session_id))
+                        .map(|sc| {
+                            sc.contains_node(&nd.session_id, &nd.kind, nd.score)
+                        })
                         .unwrap_or(true)
                 })
                 .take(40)
@@ -3093,10 +3145,67 @@ pub(crate) fn handle_team_mirror(req: &Json) -> Json {
             format!("{num}")
         }
     };
-    match memchain_team::remote::mirror(&base, &code, member_id.as_deref(), &since) {
+    // 长轮询等待毫秒（前端增量同步挂起用，上限 25s 同 sidecar）
+    let wait_ms = match b.get("wait") {
+        Some(v) => {
+            let n = js_number(v);
+            if n.is_finite() && n > 0.0 {
+                (n as u64).min(25_000)
+            } else {
+                0
+            }
+        }
+        None => 0,
+    };
+    match memchain_team::remote::mirror_wait(&base, &code, member_id.as_deref(), &since, wait_ms) {
         Ok(d) => {
             let mut pairs = vec![];
             for k in ["seq", "events", "members", "memberId", "truncated"] {
+                if let Some(v) = d.get(k) {
+                    pairs.push((k.to_string(), value_to_json(v)));
+                }
+            }
+            http_ok(pairs)
+        }
+        Err(e) => http_err(e.status as i64, e.hint),
+    }
+}
+
+/// 成员回推队长机（聊天/资料/任务状态/子任务/队员快照/转让
+/// 接任）：本机 sidecar 代理到队长机 /api/team/push，权限由
+/// 队长机按 collab 矩阵把关，这里只做形状校验与转发。
+pub(crate) fn handle_team_push_remote(req: &Json) -> Json {
+    let b = body_of(req);
+    let base = pick_str_or_empty(req, &b, "captainUrl")
+        .trim_end_matches('/')
+        .to_string();
+    let code = pick_str_or_empty(req, &b, "code");
+    let member_id = pick_str_or_empty(req, &b, "memberId");
+    let kind = pick_str_or_empty(req, &b, "type");
+    let lower = base.to_lowercase();
+    if !(lower.starts_with("http://") || lower.starts_with("https://"))
+        || code.is_empty()
+        || member_id.is_empty()
+        || kind.is_empty()
+    {
+        return http_err(400, "缺队长机地址、邀请码、成员标识或事件类型");
+    }
+    let payload_json = match pick(req, &b, "payload") {
+        Some(v) => v.to_line(),
+        None => "null".to_string(),
+    };
+    let client_event_id = pick_str(req, &b, &["clientEventId", "idempotencyKey"]);
+    match memchain_team::remote::push_remote(
+        &base,
+        &code,
+        &member_id,
+        &kind,
+        &payload_json,
+        client_event_id.as_deref(),
+    ) {
+        Ok(d) => {
+            let mut pairs = vec![];
+            for k in ["seq", "deduped"] {
                 if let Some(v) = d.get(k) {
                     pairs.push((k.to_string(), value_to_json(v)));
                 }

@@ -5,7 +5,7 @@
 
 .logo .name .node{display:inline-block;width:.34em;height:.34em;border:.11em solid var(--ink);border-radius:50%;margin:0 .02em;vertical-align:.62em}
 .hero h1 .node{display:inline-block;width:.32em;height:.32em;border:.1em solid var(--ink);border-radius:50%;vertical-align:.6em;margin:0 .02em}
-#right{border-left:1px solid var(--line);padding:16px 16px 24px}
+#right{border-left:1px solid var(--line);padding:16px 16px 24px;min-height:0;overflow-y:auto;overflow-x:hidden;overscroll-behavior:contain}
 /* ---------- 右栏：链式记忆控制台 ---------- */
 #right h3{font-size:15px;font-weight:800;display:flex;align-items:center;gap:9px}
 #right h3 .live{margin-left:auto;font-size:11px;color:var(--muted);font-weight:650;display:flex;gap:6px;align-items:center}
@@ -213,3 +213,47 @@
 @media(max-width:720px){
   #graphLegend{display:block;transform:scale(.82);transform-origin:bottom left;bottom:150px;left:8px;line-height:1.9}
 }
+
+/* ---------- 规整树图谱（卡片节点 + 子树跨度布局） ---------- */
+#graphCanvas{cursor:grab;touch-action:none;user-select:none;-webkit-user-select:none}
+#graphCanvas:active{cursor:grabbing}
+#graphTools{flex-wrap:wrap;align-items:center;max-width:calc(100% - 24px)}
+#graphTools .chip-btn:disabled{opacity:.45;cursor:default}
+.graph-zoom{font-size:12px;font-weight:700;color:var(--muted);min-width:42px;text-align:center;font-variant-numeric:tabular-nums}
+.tree-world{position:absolute;left:0;top:0;transform-origin:0 0;will-change:transform}
+.tree-edges{position:absolute;left:0;top:0;overflow:visible;pointer-events:none}
+.tree-guide line{stroke:var(--line);stroke-width:1;stroke-dasharray:3 6}
+.tree-guide text{font-size:11px;font-weight:700;fill:var(--muted);text-anchor:middle;letter-spacing:1px}
+.tree-guide text.guide-side{text-anchor:end;dominant-baseline:middle}
+.gedge{stroke:var(--line2);stroke-width:1.6;fill:none;stroke-linecap:round;transition:opacity .18s}
+.gedge.on-path{stroke:var(--ink);stroke-width:2.6}
+.gedge.dim{opacity:.22}
+.tnode{position:absolute;left:0;top:0;display:flex;align-items:center;gap:10px;padding:0 14px 0 13px;box-sizing:border-box;background:var(--panel);border:1.5px solid var(--line);border-radius:14px;cursor:pointer;transition:border-color .15s,box-shadow .15s,opacity .18s;contain:layout style}
+.tnode:hover{border-color:var(--line2);box-shadow:0 3px 12px rgba(0,0,0,.08)}
+.tnode:focus-visible{outline:2px solid var(--ink);outline-offset:2px}
+.tnode.path{border-color:var(--ink)}
+.tnode.sel{border-color:var(--ink);border-width:2px;box-shadow:0 4px 16px rgba(0,0,0,.14)}
+.tnode.dim{opacity:.42}
+.tnode-dot{flex:none;width:13px;height:13px;border-radius:50%;border:2.6px solid var(--ink);box-sizing:border-box}
+.tnode-dot.dashed{border-style:dashed}
+.tnode-main{flex:1;min-width:0;display:flex;flex-direction:column;gap:3px}
+.tnode-title{font-size:13.5px;font-weight:700;color:var(--ink);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;line-height:1.3}
+.tnode-star{color:#e8a100;margin-right:4px}
+.tnode-mk{display:inline-flex;align-items:center;justify-content:center;width:15px;height:15px;margin-left:6px;border-radius:50%;background:#d64545;color:#fff;font-size:10.5px;font-weight:900;vertical-align:-2px}
+.tnode-meta{font-size:11px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;line-height:1.3}
+.tnode-toggle{position:absolute;z-index:2;display:flex;align-items:center;justify-content:center;min-width:22px;height:22px;padding:0 6px;border-radius:99px;border:1.5px solid var(--line2);background:var(--panel);color:var(--ink2);font:inherit;font-size:11.5px;font-weight:800;cursor:pointer;transition:.15s}
+.tnode-toggle:hover{border-color:var(--ink);color:var(--ink)}
+.tnode-toggle.lr{right:-11px;top:50%;transform:translateY(-50%)}
+.tnode-toggle.tb{bottom:-11px;left:50%;transform:translateX(-50%)}
+.tnode-toggle.collapsed{background:var(--ink);border-color:var(--ink);color:var(--bg)}
+/* 列表树：折叠按钮 + 祖先链高亮 */
+.node .node-title{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.tree-toggle{flex:none;border:1px solid var(--line);background:var(--panel);color:var(--ink2);border-radius:99px;padding:2px 9px;font:inherit;font-size:11.5px;font-weight:800;cursor:pointer;transition:.15s}
+.tree-toggle:hover{border-color:var(--ink);color:var(--ink)}
+#chain .node.on-path .card{border-color:var(--ink)}
+#chain .node.on-path .pt{background:var(--ink)}
+@media (prefers-reduced-motion:reduce){
+  .tnode,.gedge{transition:none}
+}
+
+#graphCanvas #graphTools .chip-btn.on{background:var(--accent);color:var(--on-accent);border-color:var(--accent)}

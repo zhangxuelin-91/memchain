@@ -95,11 +95,11 @@ fn node_colors_mistakes_ui() {
     sleep_ms(800);
     cdp.eval("document.querySelector('button[aria-label=\"链式记忆控制台\"]').click();'open'");
     if !cdp.wait_for(
-        "document.querySelectorAll('#graphSvg .gnode').length>=7",
+        "document.querySelectorAll('#graphWrap .tnode').length>=7",
         8_000,
     ) {
         let dump = cdp.eval(
-            "JSON.stringify({gnodes:document.querySelectorAll('#graphSvg .gnode').length,\
+            "JSON.stringify({gnodes:document.querySelectorAll('#graphWrap .tnode').length,\
              wrap:document.querySelector('#graphWrap')?.className,\
              bar:document.querySelector('#graphBar')?.textContent,\
              toast:document.querySelector('.toast')?.textContent})",
@@ -112,14 +112,14 @@ fn node_colors_mistakes_ui() {
     sleep_ms(500);
     let info = cdp.eval_json(
         r#"JSON.stringify({
-          classes:[...document.querySelectorAll('#graphSvg .gnode')].map(el=>
+          classes:[...document.querySelectorAll('#graphWrap .tnode')].map(el=>
             [...el.classList].filter(c=>c.startsWith('c-')).join(',')),
-          strokes:[...document.querySelectorAll('#graphSvg .gnode circle:not(.mk-badge)')].slice(0,8)
-            .map(c=>getComputedStyle(c).stroke),
+          strokes:[...document.querySelectorAll('#graphWrap .tnode .tnode-dot')].slice(0,8)
+            .map(c=>getComputedStyle(c).borderTopColor),
           legend:document.querySelector('#graphLegend')?.textContent||'',
           legendVisible:document.querySelector('#graphLegend')
             ?getComputedStyle(document.querySelector('#graphLegend')).display:'missing',
-          badges:document.querySelectorAll('#graphSvg .mk-badge').length,
+          badges:document.querySelectorAll('#graphWrap .tnode-mk').length,
           tabs:[...document.querySelectorAll('#sideTabs button')].map(b=>b.textContent.trim())})"#,
     );
     let classes: HashSet<&str> = info["classes"]
@@ -167,12 +167,12 @@ fn node_colors_mistakes_ui() {
     );
 
     // 选中突破节点：粗描边 + 描边色=突破色 + Detail 标注
-    cdp.click_el("document.querySelector('#graphSvg .gnode.c-break')");
+    cdp.click_el("document.querySelector('#graphWrap .tnode.c-break')");
     sleep_ms(500);
     let sel = cdp.eval_json(
         r#"JSON.stringify({
-          selWidth:getComputedStyle(document.querySelector('#graphSvg .gnode.sel circle')).strokeWidth,
-          selStroke:getComputedStyle(document.querySelector('#graphSvg .gnode.sel circle')).stroke,
+          selWidth:getComputedStyle(document.querySelector('#graphWrap .tnode.sel')).borderTopWidth,
+          selStroke:getComputedStyle(document.querySelector('#graphWrap .tnode.sel .tnode-star')).color,
           head:document.querySelector('.detail-head')?.textContent||''})"#,
     );
     let sel_width: f64 = sel["selWidth"]
@@ -181,7 +181,7 @@ fn node_colors_mistakes_ui() {
         .trim_end_matches("px")
         .parse()
         .unwrap_or(0.0);
-    assert!(sel_width >= 5.0, "选中态粗描边: {sel}");
+    assert!(sel_width >= 2.0, "选中态粗描边: {sel}");
     // 突破色 #e8a100 经 color-mix 压暗，断言琥珀色系（r>g>b）
     let rgb: Vec<f64> = sel["selStroke"]
         .as_str()

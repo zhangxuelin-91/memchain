@@ -18,6 +18,7 @@
 //! 成员表、push/pull 不验成员）；上方更严的 [`Room`] 状态机
 //! 保留给后续收紧权限时切换。
 
+pub mod collab;
 pub mod lan;
 pub mod remote;
 pub mod rooms;

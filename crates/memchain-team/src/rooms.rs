@@ -90,6 +90,15 @@ impl TeamRooms {
         self.rooms.contains_key(code)
     }
 
+    /// 某成员是否已加入该房间（远程 push 权限判定用，
+    /// 见 collab::authorize_push）。
+    pub fn is_member(&self, code: &str, member_id: &str) -> bool {
+        self.rooms
+            .get(code)
+            .map(|r| r.members.iter().any(|m| m == member_id))
+            .unwrap_or(false)
+    }
+
     /// 全部房间快照（队长重启持久化：调用方序列化落 kv）。
     pub fn snapshot(&self) -> Vec<(String, TeamRoom)> {
         self.rooms

@@ -4,11 +4,47 @@
  * 规则顺序保持单文件中的相对次序。模块间导入顺序见 main.tsx。 */
 
 *{margin:0;padding:0;box-sizing:border-box;-webkit-tap-highlight-color:transparent}
-html,body{height:100%}
+html,body,#root{height:100%}
 button{font:inherit;color:inherit;background:none;border:none;cursor:pointer}
-::-webkit-scrollbar{width:8px;height:8px}
-::-webkit-scrollbar-thumb{background:var(--line2);border-radius:4px}
+/* 滚动条（黑白，随主题反转）：平时极细淡线，鼠标移到滚动区域时
+ * 加宽变深，压到滑块本身纯黑/纯白；滚动中（.is-scrolling，停滚
+ * 约 0.9s 后由 ChatView/Sidebar 摘掉）与键盘聚焦时同样短暂显示。
+ * 槽宽恒定 12px、靠滑块透明边框控制可见粗细（4px→7px→8px），
+ * 悬停加宽不挤压内容、不抖动。横竖同口径（代码块/表格横滚亦然）。 */
+::-webkit-scrollbar{width:12px;height:12px}
 ::-webkit-scrollbar-track{background:transparent}
+::-webkit-scrollbar-corner{background:transparent}
+::-webkit-scrollbar-thumb{background:color-mix(in srgb,var(--ink) 16%,transparent);
+  border:4px solid transparent;background-clip:padding-box;border-radius:99px;
+  transition:background .18s ease,border-width .18s ease}
+*:hover::-webkit-scrollbar-thumb{background:color-mix(in srgb,var(--ink) 38%,transparent);border-width:3px}
+/* 三栏主滚动区：悬停/聚焦/滚动中更明显（粗黑圆角） */
+#stream:hover::-webkit-scrollbar-thumb,#left .scroll:hover::-webkit-scrollbar-thumb,
+#right:hover::-webkit-scrollbar-thumb,
+#stream:focus-within::-webkit-scrollbar-thumb,#left .scroll:focus-within::-webkit-scrollbar-thumb,
+#right:focus-within::-webkit-scrollbar-thumb,
+#stream.is-scrolling::-webkit-scrollbar-thumb,#left .scroll.is-scrolling::-webkit-scrollbar-thumb,
+#right.is-scrolling::-webkit-scrollbar-thumb{
+  background:color-mix(in srgb,var(--ink) 58%,transparent);border-width:2.5px}
+::-webkit-scrollbar-thumb:hover{background:var(--ink);border-width:2px}
+::-webkit-scrollbar-thumb:active{background:var(--ink);border-width:1.5px}
+/* 三栏预留槽位：内容从不可滚变可滚时不横向跳动 */
+#stream,#left .scroll,#right{scrollbar-gutter:stable}
+/* 触屏没有 hover：保留一条看得见的细线作可滚提示 */
+@media (hover:none){
+  ::-webkit-scrollbar-thumb{background:color-mix(in srgb,var(--ink) 30%,transparent);border-width:3.5px}
+}
+/* Firefox：标准属性。必须隔离在不支持 ::-webkit-scrollbar 的引擎里，
+ * 否则 Chromium 一旦见到 scrollbar-width/color 就忽略上面的伪元素样式。
+ * 平时 thin + 淡色，悬停/聚焦/滚动中 auto 加宽 + 深色。 */
+@supports not selector(::-webkit-scrollbar){
+  *{scrollbar-width:thin;scrollbar-color:color-mix(in srgb,var(--ink) 22%,transparent) transparent}
+  #stream,#left .scroll,#right{scrollbar-color:color-mix(in srgb,var(--ink) 16%,transparent) transparent}
+  #stream:hover,#left .scroll:hover,#right:hover,
+  #stream:focus-within,#left .scroll:focus-within,#right:focus-within,
+  #stream.is-scrolling,#left .scroll.is-scrolling,#right.is-scrolling{
+    scrollbar-width:auto;scrollbar-color:var(--ink2) transparent}
+}
 @keyframes rise{from{opacity:0;transform:translateY(10px)}to{opacity:1;transform:none}}
 @keyframes blink{0%,100%{opacity:.25;transform:translateY(0)}50%{opacity:1;transform:translateY(-3px)}}
 /* v44: 文字选中规则——界面不可选，对话/记忆/代码/输入可选中 */

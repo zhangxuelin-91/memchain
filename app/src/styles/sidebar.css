@@ -3,8 +3,11 @@
  * 按选择器归类提取；同选择器多处定义已合并（后定义属性覆盖先定义，!important 优先保留），
  * 规则顺序保持单文件中的相对次序。模块间导入顺序见 main.tsx。 */
 
-#left{border-right:1px solid var(--line);padding:16px 12px 0;display:flex;flex-direction:column}
-#left .scroll{flex:1;overflow-y:auto;padding-bottom:16px}
+/* overflow:hidden：左栏只有 .scroll 一个滚动区，用户栏钉在底部；
+ * 若 aside 也 overflow:auto 会双层滚动、用户栏被列表顶走。 */
+#left{border-right:1px solid var(--line);padding:16px 12px 0;display:flex;flex-direction:column;overflow:hidden}
+#left .scroll{flex:1 1 auto;min-height:0;overflow-y:auto;overflow-x:hidden;overscroll-behavior:contain;padding-bottom:16px}
+#left .userbar{flex:none}
 .userbar .avatar{width:36px;height:36px;font-size:14px;background:var(--chip);color:var(--ink);border:1px solid var(--line)}
 .userbar .who{min-width:0;flex:1}
 .userbar .who b{display:block;font-size:13.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
@@ -67,7 +70,7 @@
 #collapseBtn:hover{background:var(--hover)}
 @media (max-width:720px){
   #left{display:none}
-  #left.open{display:block;position:fixed;left:0;top:60px;bottom:0;width:min(300px,86vw);z-index:40;box-shadow:var(--shadow)}
+  #left.open{display:flex;position:fixed;left:0;top:60px;bottom:0;width:min(300px,86vw);z-index:40;box-shadow:var(--shadow)}
 }
 #left .resize-h{right:-4px}
 .userbar{border-top:1px solid var(--line);padding:12px 4px 14px;display:flex;align-items:center;gap:10px;cursor:pointer}

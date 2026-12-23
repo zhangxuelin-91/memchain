@@ -35,9 +35,13 @@ fn client() -> Result<reqwest::blocking::Client, RemoteError> {
 /// GET 队长机 JSON；网络错误/非 JSON 按 sidecar fetch+`r.json()`
 /// 抛错口径回 500（sync-from）或由调用方改写状态码。
 fn get_json(url: &str) -> Result<Value, RemoteError> {
+    get_json_timeout(url, Duration::from_secs(10))
+}
+
+fn get_json_timeout(url: &str, timeout: Duration) -> Result<Value, RemoteError> {
     let mut resp = client()?
         .get(url)
-        .timeout(Duration::from_secs(10))
+        .timeout(timeout)
         .send()
         .map_err(|e| RemoteError::new(500, e.to_string()))?;
     let mut bytes = Vec::new();
@@ -103,6 +107,21 @@ pub fn mirror(
     member_id: Option<&str>,
     since: &str,
 ) -> Result<Value, RemoteError> {
+    mirror_wait(captain_url, code, member_id, since, 0)
+}
+
+/// mirror 长轮询版：`wait_ms>0` 时队长机 sidecar 挂起 pull 请求，
+/// 房间有新事件（join/push）立刻唤醒返回增量，无事件等满
+/// wait_ms 回空增量。`light=1` 不带前端状态镜像大字段，
+/// 只传 since 之后的变化。wait 上限 25s（sidecar 同口径钳制）。
+pub fn mirror_wait(
+    captain_url: &str,
+    code: &str,
+    member_id: Option<&str>,
+    since: &str,
+    wait_ms: u64,
+) -> Result<Value, RemoteError> {
+    let wait_ms = wait_ms.min(25_000);
     let base = captain_url.trim_end_matches('/');
     let mut join_body = json!({ "code": code });
     if let Some(mid) = member_id.filter(|s| !s.is_empty()) {
@@ -128,16 +147,20 @@ pub fn mirror(
         ));
     }
     let encoded = percent_encode(code);
-    let mut d = get_json(&format!(
-        "{base}/api/team/pull?code={encoded}&since={since}"
-    ))
+    let pull_timeout = Duration::from_millis(wait_ms + 10_000);
+    let mut d = get_json_timeout(
+        &format!("{base}/api/team/pull?code={encoded}&since={since}&wait={wait_ms}&light=1"),
+        pull_timeout,
+    )
     .map_err(|e| RemoteError::new(500, e.hint))?;
     if !ok_flag(&d) {
         return Err(RemoteError::new(502, hint_of(&d, "队长机同步失败")));
     }
     if seq_reset(&d, since) || d.get("truncated").and_then(Value::as_bool).unwrap_or(false) {
         // 序号重置/事件裁剪：全量重拉，别把空增量当已最新
-        if let Ok(d0) = get_json(&format!("{base}/api/team/pull?code={encoded}&since=0")) {
+        if let Ok(d0) = get_json(&format!(
+            "{base}/api/team/pull?code={encoded}&since=0&light=1"
+        )) {
             if ok_flag(&d0) {
                 d = d0;
             }
@@ -153,6 +176,51 @@ pub fn mirror(
         out.insert("memberId".to_string(), v.clone());
     }
     Ok(Value::Object(out))
+}
+
+/// 成员回推队长机房间事件（聊天/资料/任务状态/子任务/队员
+/// 快照/转让接任）：POST 队长机 `/api/team/push`，队长机
+/// sidecar 按来源 IP 标 remote、core 按 collab 权限矩阵把关
+/// （已加入成员 + 类型白名单）。成功回 `{seq,deduped}` 原文。
+pub fn push_remote(
+    captain_url: &str,
+    code: &str,
+    member_id: &str,
+    kind: &str,
+    payload_json: &str,
+    client_event_id: Option<&str>,
+) -> Result<Value, RemoteError> {
+    let base = captain_url.trim_end_matches('/');
+    let payload: Value =
+        serde_json::from_str(payload_json).unwrap_or(Value::Null);
+    let mut body = json!({
+        "code": code,
+        "type": kind,
+        "memberId": member_id,
+        "payload": payload,
+    });
+    if let Some(id) = client_event_id.filter(|s| !s.trim().is_empty()) {
+        body["clientEventId"] = json!(id);
+    }
+    let resp = client()?
+        .post(format!("{base}/api/team/push"))
+        .timeout(Duration::from_secs(15))
+        .header("content-type", "application/json")
+        .header("x-memchain-client", "1")
+        .body(body.to_string())
+        .send()
+        .map_err(|e| RemoteError::new(502, format!("连不上队长机：{e}")))?;
+    let mut bytes = Vec::new();
+    let mut resp = resp;
+    let _ = resp.read_to_end(&mut bytes);
+    let d: Value = serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({}));
+    if !ok_flag(&d) {
+        return Err(RemoteError::new(
+            502,
+            hint_of(&d, "发送到队长机失败，确认同一 WiFi 且队长已建房"),
+        ));
+    }
+    Ok(d)
 }
 
 /// JS `encodeURIComponent` 等价（邀请码一般是纯数字，这里保底）。

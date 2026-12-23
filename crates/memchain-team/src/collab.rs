@@ -1,0 +1,534 @@
+//! 局域网协同事件层：队长权威星型 + 单调 seq 事件日志。
+//!
+//! 设计见 docs/team-collab-design.md。要点：并发对象是聊天/任务/
+//! 状态这类追加或字段级更新，不是多人同改一段文本，故不用
+//! CRDT/OT——队长机中心定序（seq 全序）+ 纯函数 reducer 即可
+//! 收敛：同一事件集合任意到达顺序、重复到达，视图逐字一致。
+//! 本模块是真值口径：push 权限矩阵（远程成员白名单/队长专属
+//! 类型）与事件归约；前端 `app/src/lib/teamCollab.ts` 同口径镜像。
+
+use std::collections::BTreeMap;
+
+use serde_json::Value;
+
+/// 队长在事件流里的固定 memberId（前端 teamPush 缺省口径）。
+pub const CAPTAIN_ID: &str = "captain";
+/// 聊天单条上限（字符）：防成员机误发/恶意灌爆房间日志。
+pub const CHAT_MAX_CHARS: usize = 2_000;
+/// 队员快照上限（序列化字节）：队长只读看队员对话用，
+/// 比队长快照（8MB 前端上限）小一档，局域网传输不堵聊天。
+pub const MEMBER_SNAPSHOT_MAX_BYTES: usize = 2_000_000;
+/// 远程（局域网成员机）可推的事件类型白名单。
+pub const REMOTE_KINDS: [&str; 6] = [
+    "chat",
+    "profile",
+    "task-status",
+    "subtask",
+    "member-snapshot",
+    "transfer-accept",
+];
+/// 队长专属类型：远程一律拒绝（防成员伪造分派/镜像/转让）。
+pub const CAPTAIN_KINDS: [&str; 3] = ["snapshot", "task", "transfer"];
+
+/// push 权限判定。`remote` 由队长机 sidecar 按来源 IP 注入
+/// （客户端改不了）；本地 push 即队长机本机操作。
+/// 返回 Err(人话原因) 时 core 以 403 回，事件不进日志。
+pub fn authorize_push(
+    kind: &str,
+    remote: bool,
+    is_member: bool,
+    member_id: &str,
+    payload_bytes: usize,
+    chat_text_chars: Option<usize>,
+) -> Result<(), String> {
+    if !remote {
+        return Ok(()); // 队长机本机：既有口径全放行
+    }
+    if member_id.trim().is_empty() || member_id == CAPTAIN_ID {
+        return Err("局域网推送必须带自己的成员标识".into());
+    }
+    if !is_member {
+        return Err("你还不在这个团队里，先凭邀请码加入再发送".into());
+    }
+    if CAPTAIN_KINDS.contains(&kind) {
+        return Err(format!("{kind} 只有队长能发"));
+    }
+    if !REMOTE_KINDS.contains(&kind) {
+        return Err(format!("局域网不接受 {kind} 类型事件"));
+    }
+    if kind == "chat" {
+        match chat_text_chars {
+            Some(n) if n > 0 && n <= CHAT_MAX_CHARS => {}
+            Some(0) | None => return Err("聊天内容不能为空".into()),
+            Some(_) => return Err(format!("单条聊天最长 {CHAT_MAX_CHARS} 字")),
+        }
+    }
+    if kind == "member-snapshot" && payload_bytes > MEMBER_SNAPSHOT_MAX_BYTES {
+        return Err("工作区快照太大（超过 2MB），先归档一些旧对话再发布".into());
+    }
+    Ok(())
+}
+
+/// 一条协同事件（房间日志条目，payload 已解析）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct CollabEvent {
+    pub seq: u64,
+    pub kind: String,
+    pub member_id: String,
+    pub payload: Value,
+    pub at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Profile {
+    pub name: String,
+    /// 当前所用模型 slot「providerId / model」，空=未选。
+    pub model: String,
+    /// 多智能体各槽位模型（主+两副，空串=未配）。
+    pub multi_models: Vec<String>,
+    pub at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatMsg {
+    pub seq: u64,
+    /// 发送方生成的 clientEventId，本地回显对账/去重键。
+    pub id: String,
+    pub from: String,
+    pub text: String,
+    pub at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CollabTask {
+    pub id: String,
+    pub title: String,
+    /// 指派人 memberId，空=未指派（谁都能认领改状态）。
+    pub assignee: String,
+    /// todo / doing / done
+    pub status: String,
+    /// 子任务的父任务 id；顶层分派为空。
+    pub parent_task_id: String,
+    /// 队长拆分的主对话标题（顶层分派带，子任务可空）。
+    pub parent_session_title: String,
+    pub created_by: String,
+    pub seq: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransferAccept {
+    pub from_member_id: String,
+    pub captain_url: String,
+    pub code: String,
+    pub seq: u64,
+}
+
+/// 事件日志归约出的协同视图（成员资料/聊天/任务/镜像/转让）。
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct CollabState {
+    pub members: Vec<String>,
+    pub profiles: BTreeMap<String, Profile>,
+    pub chat: Vec<ChatMsg>,
+    pub tasks: BTreeMap<String, CollabTask>,
+    /// 队长镜像：(seq, 发布时间, 对话数)。
+    pub captain_snapshot: Option<(u64, i64, usize)>,
+    /// 队员镜像：memberId -> (seq, 发布时间, 对话数)。
+    pub member_snapshots: BTreeMap<String, (u64, i64, usize)>,
+    /// 待接任的转让：(目标 memberId, seq)。
+    pub pending_transfer: Option<(String, u64)>,
+    pub transfer_accept: Option<TransferAccept>,
+    pub last_seq: u64,
+}
+
+fn pstr(p: &Value, key: &str) -> String {
+    p.get(key)
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string()
+}
+
+fn snapshot_sessions(p: &Value) -> usize {
+    // member-snapshot payload 形如 {snapshot:{sessions:[...]}}
+    // 或直接快照本体；两种都认，与前端镜像口径一致。
+    let snap = p.get("snapshot").unwrap_or(p);
+    snap.get("sessions")
+        .and_then(Value::as_array)
+        .map(|a| a.len())
+        .unwrap_or(0)
+}
+
+/// 归约事件集合：先按 seq 去重排序再逐条应用，乱序/重复到达
+/// 结果不变。未知类型忽略（向前兼容新事件）。
+pub fn reduce_events(events: &[CollabEvent]) -> CollabState {
+    let mut sorted: Vec<&CollabEvent> = events.iter().collect();
+    sorted.sort_by_key(|e| e.seq);
+    sorted.dedup_by_key(|e| e.seq);
+    let mut st = CollabState::default();
+    for ev in sorted {
+        st.last_seq = st.last_seq.max(ev.seq);
+        let p = &ev.payload;
+        match ev.kind.as_str() {
+            "join" => {
+                if !ev.member_id.is_empty() && !st.members.contains(&ev.member_id) {
+                    st.members.push(ev.member_id.clone());
+                }
+            }
+            "profile" => {
+                if ev.member_id.is_empty() {
+                    continue;
+                }
+                let multi = p
+                    .get("multiModels")
+                    .and_then(Value::as_array)
+                    .map(|a| {
+                        a.iter()
+                            .map(|v| v.as_str().unwrap_or("").trim().to_string())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                st.profiles.insert(
+                    ev.member_id.clone(),
+                    Profile {
+                        name: pstr(p, "name"),
+                        model: pstr(p, "model"),
+                        multi_models: multi,
+                        at: ev.at,
+                    },
+                );
+            }
+            "chat" => {
+                let text = p
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                if text.is_empty() || ev.member_id.is_empty() {
+                    continue;
+                }
+                let id = {
+                    let raw = pstr(p, "id");
+                    if raw.is_empty() {
+                        format!("seq-{}", ev.seq)
+                    } else {
+                        raw
+                    }
+                };
+                if st.chat.iter().any(|m| m.id == id) {
+                    continue; // 重发对账：同 clientEventId 只入列一次
+                }
+                st.chat.push(ChatMsg {
+                    seq: ev.seq,
+                    id,
+                    from: ev.member_id.clone(),
+                    text,
+                    at: ev.at,
+                });
+            }
+            "task" | "subtask" => {
+                // 只有队长能分派顶层任务；子任务队员自建（权限已在
+                // push 层把关，归约层再挡伪造的队长分派）。
+                if ev.kind == "task" && ev.member_id != CAPTAIN_ID {
+                    continue;
+                }
+                let title = pstr(p, "title");
+                if title.is_empty() {
+                    continue;
+                }
+                let id = {
+                    let raw = if ev.kind == "task" {
+                        pstr(p, "taskId")
+                    } else {
+                        pstr(p, "subId")
+                    };
+                    if raw.is_empty() {
+                        format!("seq-{}", ev.seq)
+                    } else {
+                        raw
+                    }
+                };
+                if st.tasks.contains_key(&id) {
+                    continue; // 同 id 重发不覆盖已有状态
+                }
+                let assignee = {
+                    let a = pstr(p, "assignee");
+                    if a.is_empty() && ev.kind == "subtask" {
+                        ev.member_id.clone()
+                    } else {
+                        a
+                    }
+                };
+                st.tasks.insert(
+                    id.clone(),
+                    CollabTask {
+                        id,
+                        title,
+                        assignee,
+                        status: "todo".into(),
+                        parent_task_id: pstr(p, "parentTaskId"),
+                        parent_session_title: pstr(p, "parentSessionTitle"),
+                        created_by: ev.member_id.clone(),
+                        seq: ev.seq,
+                    },
+                );
+            }
+            "task-status" => {
+                let status = pstr(p, "status");
+                if !["todo", "doing", "done"].contains(&status.as_str()) {
+                    continue;
+                }
+                let task_id = pstr(p, "taskId");
+                if let Some(t) = st.tasks.get_mut(&task_id) {
+                    // 指派人本人或队长可改；未指派谁都能认领推进
+                    if ev.member_id == CAPTAIN_ID
+                        || t.assignee.is_empty()
+                        || t.assignee == ev.member_id
+                    {
+                        t.status = status;
+                    }
+                }
+            }
+            "snapshot" => {
+                if ev.member_id == CAPTAIN_ID {
+                    st.captain_snapshot = Some((ev.seq, ev.at, snapshot_sessions(p)));
+                }
+            }
+            "member-snapshot" => {
+                if !ev.member_id.is_empty() && ev.member_id != CAPTAIN_ID {
+                    st.member_snapshots
+                        .insert(ev.member_id.clone(), (ev.seq, ev.at, snapshot_sessions(p)));
+                }
+            }
+            "transfer" => {
+                if ev.member_id == CAPTAIN_ID {
+                    let to = pstr(p, "toMemberId");
+                    if !to.is_empty() {
+                        st.pending_transfer = Some((to, ev.seq));
+                    }
+                }
+            }
+            "transfer-accept" => {
+                let from = pstr(p, "fromMemberId");
+                let url = pstr(p, "captainUrl");
+                let code = pstr(p, "code");
+                // 必须是被指名接任者本人广播新房间地址，防冒名迁移全队
+                let designated = st
+                    .pending_transfer
+                    .as_ref()
+                    .map(|(to, _)| to == &ev.member_id)
+                    .unwrap_or(false);
+                if designated && from == ev.member_id && !url.is_empty() && !code.is_empty() {
+                    st.transfer_accept = Some(TransferAccept {
+                        from_member_id: from,
+                        captain_url: url,
+                        code,
+                        seq: ev.seq,
+                    });
+                    st.pending_transfer = None;
+                }
+            }
+            _ => {}
+        }
+    }
+    st
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::time::Instant;
+
+    fn ev(seq: u64, kind: &str, member: &str, payload: Value) -> CollabEvent {
+        CollabEvent {
+            seq,
+            kind: kind.into(),
+            member_id: member.into(),
+            payload,
+            at: seq as i64 * 10,
+        }
+    }
+
+    #[test]
+    fn authorize_matrix() {
+        // 本地（队长机）全放行，既有口径不变
+        assert!(authorize_push("snapshot", false, false, "captain", 9_000_000, None).is_ok());
+        // 远程成员白名单
+        assert!(authorize_push("chat", true, true, "m1", 30, Some(5)).is_ok());
+        assert!(authorize_push("subtask", true, true, "m1", 30, None).is_ok());
+        assert!(authorize_push("transfer-accept", true, true, "m1", 30, None).is_ok());
+        // 远程伪造队长专属/冒充队长/非成员/未知类型全拒
+        assert!(authorize_push("snapshot", true, true, "m1", 30, None).is_err());
+        assert!(authorize_push("task", true, true, "m1", 30, None).is_err());
+        assert!(authorize_push("transfer", true, true, "m1", 30, None).is_err());
+        assert!(authorize_push("chat", true, true, "captain", 30, Some(5)).is_err());
+        assert!(authorize_push("chat", true, false, "ghost", 30, Some(5)).is_err());
+        assert!(authorize_push("join", true, true, "m1", 30, None).is_err());
+        // 大小上限
+        assert!(authorize_push("chat", true, true, "m1", 30, Some(0)).is_err());
+        assert!(authorize_push("chat", true, true, "m1", 30, Some(CHAT_MAX_CHARS + 1)).is_err());
+        assert!(authorize_push(
+            "member-snapshot",
+            true,
+            true,
+            "m1",
+            MEMBER_SNAPSHOT_MAX_BYTES + 1,
+            None
+        )
+        .is_err());
+    }
+
+    fn sample_log() -> Vec<CollabEvent> {
+        vec![
+            ev(1, "join", "m1", json!(null)),
+            ev(2, "join", "m2", json!(null)),
+            ev(3, "profile", "captain", json!({"name":"队长","model":"ds / deepseek-chat","multiModels":["ds / deepseek-chat","",""]})),
+            ev(4, "profile", "m1", json!({"name":"小明","model":"kimi / k2","multiModels":["kimi / k2","ds / deepseek-chat",""]})),
+            ev(5, "task", "captain", json!({"taskId":"t1","title":"查资料","assignee":"m1","parentSessionTitle":"主对话"})),
+            ev(6, "task", "captain", json!({"taskId":"t2","title":"写汇总","assignee":"m2","parentSessionTitle":"主对话"})),
+            ev(7, "subtask", "m1", json!({"subId":"s1","parentTaskId":"t1","title":"先查三篇"})),
+            ev(8, "chat", "m1", json!({"id":"c1","text":"我开始了"})),
+            ev(9, "task-status", "m1", json!({"taskId":"t1","status":"doing"})),
+            // m2 改 m1 的任务状态：归约层忽略（只有指派人/队长能改）
+            ev(10, "task-status", "m2", json!({"taskId":"t1","status":"done"})),
+            ev(11, "task-status", "captain", json!({"taskId":"t2","status":"doing"})),
+            ev(12, "member-snapshot", "m1", json!({"snapshot":{"kind":"snapshot","sessions":[{"id":"a"},{"id":"b"}]}})),
+            ev(13, "snapshot", "captain", json!({"kind":"snapshot","sessions":[{"id":"x"}]})),
+            ev(14, "transfer", "captain", json!({"toMemberId":"m2"})),
+            // 非指名者冒名接任：忽略
+            ev(15, "transfer-accept", "m1", json!({"fromMemberId":"m1","captainUrl":"http://10.0.0.9:17890","code":"111111"})),
+            ev(16, "transfer-accept", "m2", json!({"fromMemberId":"m2","captainUrl":"http://192.168.1.8:17890","code":"654321"})),
+        ]
+    }
+
+    #[test]
+    fn reduce_full_flow() {
+        let st = reduce_events(&sample_log());
+        assert_eq!(st.members, vec!["m1", "m2"]);
+        assert_eq!(st.profiles["m1"].model, "kimi / k2");
+        assert_eq!(st.profiles["captain"].name, "队长");
+        assert_eq!(st.tasks["t1"].status, "doing"); // m2 的 done 被忽略
+        assert_eq!(st.tasks["t1"].assignee, "m1");
+        assert_eq!(st.tasks["s1"].parent_task_id, "t1");
+        assert_eq!(st.tasks["s1"].assignee, "m1"); // 子任务默认指派自己
+        assert_eq!(st.tasks["t2"].status, "doing");
+        assert_eq!(st.chat.len(), 1);
+        assert_eq!(st.member_snapshots["m1"].2, 2);
+        assert_eq!(st.captain_snapshot.unwrap().2, 1);
+        assert!(st.pending_transfer.is_none());
+        let acc = st.transfer_accept.unwrap();
+        assert_eq!(acc.from_member_id, "m2");
+        assert_eq!(acc.code, "654321");
+        assert_eq!(st.last_seq, 16);
+    }
+
+    #[test]
+    fn convergence_under_shuffle_and_duplicates() {
+        let log = sample_log();
+        let want = reduce_events(&log);
+        // 确定性洗牌（SplitMix 步进）+ 每条重复一份：视图不变
+        let mut shuffled = log.clone();
+        let mut seed = 0x9E37_79B9u64;
+        for i in (1..shuffled.len()).rev() {
+            seed = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let j = (seed >> 33) as usize % (i + 1);
+            shuffled.swap(i, j);
+        }
+        let mut doubled = shuffled.clone();
+        doubled.extend(log.iter().cloned());
+        assert_eq!(reduce_events(&shuffled), want);
+        assert_eq!(reduce_events(&doubled), want);
+    }
+
+    /// 多成员同步模拟：5 名成员各带 seq 游标增量拉取，
+    /// 虚拟 LAN 单程延迟按成员不同（1..9ms）；断言最终一致、
+    /// 增量传输字节远小于全量重拉、归约耗时毫秒级。
+    #[test]
+    fn multi_member_incremental_sync_simulation() {
+        // 队长日志：200 条混合事件（聊天为主，夹任务/状态/资料）
+        let mut log: Vec<CollabEvent> = Vec::new();
+        let mut seq = 0u64;
+        let mut push = |kind: &str, member: &str, payload: Value, log: &mut Vec<CollabEvent>| {
+            seq += 1;
+            log.push(ev(seq, kind, member, payload));
+        };
+        for m in 1..=5 {
+            push("join", &format!("m{m}"), json!(null), &mut log);
+        }
+        push("task", "captain", json!({"taskId":"t1","title":"总任务","assignee":"m1"}), &mut log);
+        for i in 0..194 {
+            let m = format!("m{}", i % 5 + 1);
+            if i % 50 == 49 {
+                push("profile", &m, json!({"name":m,"model":format!("p / model-{i}")}), &mut log);
+            } else {
+                push("chat", &m, json!({"id":format!("c{i}"),"text":format!("消息 {i} 同步测试文本")}), &mut log);
+            }
+        }
+        let total = log.len() as u64;
+        let full_bytes: usize = log
+            .iter()
+            .map(|e| e.payload.to_string().len() + e.kind.len() + 24)
+            .sum();
+
+        // 每名成员分 10 轮增量拉（游标推进），记录传输字节与
+        // 虚拟到达时刻（拉取时刻 + 单程延迟）；最后一轮后视图一致。
+        let delays_ms = [1u64, 3, 5, 7, 9];
+        let mut views = Vec::new();
+        for (idx, delay) in delays_ms.iter().enumerate() {
+            let mut cursor = 0u64;
+            let mut got: Vec<CollabEvent> = Vec::new();
+            let mut bytes = 0usize;
+            let mut virtual_now = 0u64;
+            for round in 0..10 {
+                // 事件随时间产生：第 round 轮时日志只长到对应比例
+                let available = total * (round as u64 + 1) / 10;
+                let batch: Vec<CollabEvent> = log
+                    .iter()
+                    .filter(|e| e.seq > cursor && e.seq <= available)
+                    .cloned()
+                    .collect();
+                bytes += batch
+                    .iter()
+                    .map(|e| e.payload.to_string().len() + e.kind.len() + 24)
+                    .sum::<usize>();
+                if let Some(last) = batch.last() {
+                    cursor = last.seq;
+                }
+                got.extend(batch);
+                virtual_now += 100 + delay; // 轮间隔 100ms + 单程延迟
+            }
+            assert_eq!(cursor, total, "成员 m{} 游标应追平", idx + 1);
+            // 增量总字节 ≈ 全量一份（每条只传一次），而每轮全量
+            // 重拉是约 5.5 倍；这里断言增量 < 全量重拉的 1/4。
+            let naive_full_reread = full_bytes * 11 / 2;
+            assert!(
+                bytes * 4 < naive_full_reread,
+                "增量 {bytes}B 应远小于全量重拉 {naive_full_reread}B"
+            );
+            eprintln!(
+                "sim member m{} delay={}ms incremental={}B full-reread≈{}B virtual_done={}ms",
+                idx + 1,
+                delay,
+                bytes,
+                naive_full_reread,
+                virtual_now
+            );
+            views.push(reduce_events(&got));
+        }
+        for v in &views[1..] {
+            assert_eq!(*v, views[0], "多成员最终视图必须一致");
+        }
+        assert_eq!(views[0].chat.len(), 191); // 194 条里 3 条是 profile
+        assert_eq!(views[0].members.len(), 5);
+
+        // 归约耗时：200 条事件全量归约应远低于一帧（16ms）
+        let t0 = Instant::now();
+        for _ in 0..100 {
+            std::hint::black_box(reduce_events(&log));
+        }
+        let per = t0.elapsed() / 100;
+        eprintln!("sim reduce 200 events avg {:?}", per);
+        assert!(per.as_millis() < 16, "归约太慢: {:?}", per);
+    }
+}

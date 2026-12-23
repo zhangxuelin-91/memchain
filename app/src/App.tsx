@@ -28,7 +28,8 @@ import PluginsPanel from './components/PluginsPanel';
 import TeamPanel from './components/TeamPanel';
 import MultiPanel from './components/MultiPanel';
 import {
-  isGoalManual, scopeCap, useActiveSession, useAppStore,
+  isGoalManual, scopeCap, shareGroupOf, subtreeIds, useActiveSession,
+  useAppStore,
 } from './store/useAppStore';
 import { isTauri, startResize, winAct } from './lib/window';
 import {
@@ -571,6 +572,24 @@ export default function App() {
       });
     }
   };
+  // 右键菜单父子孙共享状态：整棵树组（本对话为根/在别人树里）、
+  // 子孙数、子孙关键记忆汇总开关（默认开）
+  const menuTreeIds = menuSession ? subtreeIds(s.sessions, menuSession.id) : [];
+  const menuShareGroup = menuSession
+    ? shareGroupOf(s.shareGroups, s.sessions, menuSession.id) : undefined;
+  const menuTreeGroup = menuShareGroup?.kind === 'tree'
+    ? menuShareGroup : undefined;
+  const menuSummaryOn = menuSession
+    ? !s.descendantSummaryOff.includes(menuSession.id) : true;
+  const toggleTreeShareFromMenu = async (rootId: string) => {
+    const r = await s.toggleTreeShare(rootId);
+    if (r?.action === 'shared') {
+      setSharePanel({
+        groupId: r.group.id, extracted: r.extracted,
+        deduped: r.deduped, sharedNodes: r.sharedNodes,
+      });
+    }
+  };
   // 三栏拖宽（单文件 v20）：宽度存本机，刷新保留；轨道折叠时左宽由 Sidebar 接管
   useEffect(() => {
     const lw = localStorage.getItem('memchain-lw');
@@ -951,23 +970,38 @@ export default function App() {
         />
       ))}
       <header
-        data-tauri-drag-region=""
         title={isTauri() ? '拖动移动窗口，双击最大化/还原' : undefined}
         onMouseDown={(e) => {
-          // 顶栏非按钮区双击最大化/还原（与系统标题栏同手感）。
-          // 必须在第二次 mousedown（detail===2）处理，不能等
-          // dblclick：data-tauri-drag-region 第一次按下就启动原生
-          // 窗口拖拽，WebView2 里 dblclick 经常被拖拽吞掉，
-          // 这正是「双击标题栏不最大化」的根因。壳侧已 deny
-          // internal_toggle_maximize，这里是唯一处理点，不会双重
-          // toggle 抵消。按钮/输入/菜单/圆点上双击不触发；
-          // 浏览器预览无窗口不打扰；失败人话提示。
-          if (e.detail !== 2 || e.button !== 0 || !isTauri()) return;
+          // 顶栏拖动窗口 + 双击最大化/还原（与系统标题栏同手感），
+          // 统一在这里走 Tauri start_dragging，不再用
+          // data-tauri-drag-region：那个属性只认元素本身，logo 里的
+          // span、spacer 等子元素没挂属性就漏拖（「顶栏拖不动」根因），
+          // 且与 JS 调用叠加会双触发。壳侧 capability 已放行
+          // allow-start-dragging；internal_toggle_maximize 已 deny，
+          // 双击只走下面 detail===2 这一处，不会双重 toggle 抵消。
+          // 必须在第二次 mousedown 处理双击，不能等 dblclick：
+          // 第一次按下已启动原生拖拽，WebView2 里 dblclick 常被吞。
+          // 按钮/输入/链接/菜单/窗口圆点不触发（小屏抽屉开关按钮
+          // 照常点）；右键与带修饰键的点击不拖；浏览器预览无窗口
+          // 不打扰。invoke 取法与 lib/window.ts 同口径。
+          if (e.button !== 0 || e.altKey || e.ctrlKey || e.metaKey || !isTauri()) return;
           const el = e.target as HTMLElement;
-          if (el.closest('button,input,textarea,select,a,[role="menu"],#mcTraffic')) return;
+          if (el.closest('button,input,textarea,select,a,[contenteditable="true"],[role="menu"],[role="button"],#mcTraffic')) return;
+          if (e.detail === 2) {
+            e.preventDefault();
+            e.stopPropagation();
+            void winAct('toggle_maximize', s.showNotice);
+            return;
+          }
+          if (e.detail !== 1) return;
           e.preventDefault();
-          e.stopPropagation();
-          void winAct('toggle_maximize', s.showNotice);
+          const w = window as unknown as Record<string, any>;
+          const inv = w.__TAURI__?.core?.invoke ?? w.__TAURI_INTERNALS__?.invoke;
+          inv?.('plugin:window|start_dragging', { label: 'main' })
+            .catch((err: unknown) => {
+              console.error('[memchain] 顶栏拖动窗口失败：', err);
+              s.showNotice('拖动窗口失败：窗口控制没响应，可先用系统窗口按钮操作；若一直如此，重启忆链后再试。');
+            });
         }}
       >
         <button
@@ -975,13 +1009,13 @@ export default function App() {
           aria-expanded={drawer === 'left'}
           onClick={() => setDrawer(drawer === 'left' ? null : 'left')}
         >{IconMenu}</button>
-        <div className="logo" data-tauri-drag-region="">
-          <div data-tauri-drag-region="">
-            <div className="name" data-tauri-drag-region="">Mem<span className="gray">Cha<span className="idot">ı</span>n</span></div>
-            <div className="sub" data-tauri-drag-region="">忆链 · 换模型，不换记忆</div>
+        <div className="logo">
+          <div>
+            <div className="name">Mem<span className="gray">Cha<span className="idot">ı</span>n</span></div>
+            <div className="sub">忆链 · 换模型，不换记忆</div>
           </div>
         </div>
-        <div className="spacer" data-tauri-drag-region="" />
+        <div className="spacer" />
         <button
           className="pill" id="modelPill"
           aria-label={s.multi.enabled ? '多智能体协同设置' : '选择模型'}
@@ -1046,8 +1080,14 @@ export default function App() {
           selectedIds={selectedIds}
           onSelectionChange={setSelectedIds}
           onShareSelected={() => void shareSelected(selectedIds)}
-          shareNameOf={(id) => s.shareGroups
-            .find((g) => g.members.includes(id))?.name}
+          shareBadgeOf={(id) => {
+            const g = shareGroupOf(s.shareGroups, s.sessions, id);
+            if (!g) return undefined;
+            return g.kind === 'tree'
+              ? { label: '树共享',
+                  title: `整棵树共享：${g.name}（整棵子树全量互见，新建子对话自动加入）` }
+              : { label: '共享', title: `记忆共享：${g.name}` };
+          }}
           accountEmail={s.accountEmail}
           onAvatarAction={(action) => {
             setDrawer(null);
@@ -1074,7 +1114,7 @@ export default function App() {
             setCtxMenu({
               id,
               x: Math.max(8, Math.min(e.clientX, innerWidth - 284)),
-              y: Math.max(8, Math.min(e.clientY, innerHeight - 520)),
+              y: Math.max(8, Math.min(e.clientY, innerHeight - 600)),
             });
           }}
           onAltSelect={(id) => {
@@ -1342,6 +1382,29 @@ export default function App() {
               closeCtxMenu();
               void s.newChildSession(menuSession.id);
             }}><span className="ic">{IconChild}</span>新建子对话</button>
+            {(menuTreeIds.length > 1 || menuTreeGroup) && (
+              <button onClick={() => {
+                closeCtxMenu();
+                void toggleTreeShareFromMenu(
+                  menuTreeGroup?.rootId ?? menuSession.id);
+              }}>
+                <span className="ic">{IconShare}</span>
+                {menuTreeGroup
+                  ? (menuTreeGroup.rootId === menuSession.id
+                    ? '取消与子对话共享（整棵树）'
+                    : '取消整棵树共享（根对话）')
+                  : `与子对话共享（整棵树 ${menuTreeIds.length} 个）`}
+              </button>
+            )}
+            {menuTreeIds.length > 1 && (
+              <button onClick={() => {
+                closeCtxMenu();
+                void s.setDescendantSummary(menuSession.id, !menuSummaryOn);
+              }}>
+                <span className="ic">{IconChain}</span>
+                子孙关键记忆汇总：{menuSummaryOn ? '开' : '关'}
+              </button>
+            )}
             <button onClick={() => {
               closeCtxMenu();
               void s.selectSession(menuSession.id);
@@ -1565,14 +1628,19 @@ export default function App() {
 
       {sharePanel && (() => {
         const group = s.shareGroups.find((g) => g.id === sharePanel.groupId);
-        const members = (group?.members ?? [])
+        const memberIds = group?.kind === 'tree' && group.rootId
+          ? subtreeIds(s.sessions, group.rootId)
+          : group?.members ?? [];
+        const members = memberIds
           .map((id) => s.sessions.find((x) => x.id === id)).filter(Boolean);
         return (
           <div className="mc-dlg" onClick={() => { setShareDissolveArmed(false); setSharePanel(null); }}>
             <div className="mc-card v39-modal" onClick={(e) => e.stopPropagation()}>
               <h3>共享 · {group?.name ?? '共享记忆域'}</h3>
               <p style={{ color: 'var(--muted)', fontSize: 12.5, lineHeight: 1.7 }}>
-                成员对话互相共享记忆，发送时自动召回共享域节点。
+                {group?.kind === 'tree'
+                  ? '整棵树共享：根对话与全部子孙全量互见，之后新建的子对话自动加入；取消在根对话右键菜单。'
+                  : '成员对话互相共享记忆，发送时自动召回共享域节点。'}
                 本次规整：新增提炼 {sharePanel.extracted} 个、
                 去重 {sharePanel.deduped} 个、
                 共享节点共 {sharePanel.sharedNodes.length} 个。

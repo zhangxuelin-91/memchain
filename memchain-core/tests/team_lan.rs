@@ -2,7 +2,7 @@
 //! tests/team-lan-address.mjs 的 C 段等价迁移，3 项 + 局域网
 //! 门禁 5 项条件断言，逐项一致不弱化）：lan-address 形状/
 //! 实际端口/查不到 ipconfig 指引，非本机请求门禁（只放行
-//! team join/pull，其余 403；非回环 TCP 不可达时如实 SKIP
+//! team join/pull/push，其余 403；非回环 TCP 不可达时如实 SKIP
 //! 打印，同原 JS 分支）。
 //!
 //! 无法等价迁移、保留 JS 的部分（如实说明，不弱化不断言）：

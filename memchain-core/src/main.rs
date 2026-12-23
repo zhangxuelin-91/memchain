@@ -3971,7 +3971,38 @@ fn handle_team_push(req: &Json) -> Json {
         }
         None => (None, None),
     };
+    let remote = matches!(pick(req, &b, "teamRemote"), Some(Json::Bool(true)));
     team_with_store(req, |store| {
+        // 局域网远程 push 权限：teamRemote 由队长机 sidecar 按来源
+        // IP 注入并覆盖客户端同名字段（本地前端改不了远程标记的
+        // 真值在 sidecar）；远程必须是已加入成员且类型在白名单内，
+        // 队长专属 snapshot/task/transfer 远程一律拒绝
+        // （真值 memchain-team collab::authorize_push）。
+        if remote {
+            let is_member = team_rooms()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_member(&code, &member);
+            let payload_bytes = payload_json.as_deref().map(|s| s.len()).unwrap_or(0);
+            let chat_chars = if kind == "chat" {
+                pick(req, &b, "payload")
+                    .and_then(|p| p.get("text"))
+                    .and_then(|t| t.as_str())
+                    .map(|t| t.trim().chars().count())
+            } else {
+                None
+            };
+            if let Err(hint) = memchain_team::collab::authorize_push(
+                &kind,
+                true,
+                is_member,
+                &member,
+                payload_bytes,
+                chat_chars,
+            ) {
+                return err_status(403, hint);
+            }
+        }
         let pushed = team_rooms()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -4019,13 +4050,22 @@ fn handle_team_pull(req: &Json) -> Json {
             Some(out) => out,
             None => return err_status(404, "房间不存在"),
         };
-        let state = match store.kv_get("frontend-state") {
-            Ok(Some(raw)) => match Parser::parse(&raw) {
-                Ok(state) => state,
-                Err(e) => return err_status(500, format!("前端状态镜像解析失败：{e}")),
-            },
-            Ok(None) => Json::Null,
-            Err(e) => return store_err(e),
+        // light=1（长轮询增量拉取）：不带前端状态镜像大字段，
+        // 只传 since 之后的变化；sync-from 全量口径不变。
+        let light = matches!(pick(req, &b, "light"), Some(Json::Bool(true)))
+            || matches!(pick(req, &b, "light"), Some(Json::Str(s)) if s == "1" || s == "true")
+            || matches!(pick(req, &b, "light"), Some(Json::Num(n)) if n != "0");
+        let state = if light {
+            Json::Null
+        } else {
+            match store.kv_get("frontend-state") {
+                Ok(Some(raw)) => match Parser::parse(&raw) {
+                    Ok(state) => state,
+                    Err(e) => return err_status(500, format!("前端状态镜像解析失败：{e}")),
+                },
+                Ok(None) => Json::Null,
+                Err(e) => return store_err(e),
+            }
         };
         let events = out
             .events
@@ -4242,20 +4282,41 @@ fn handle_share_organize(req: &Json) -> Json {
     }
     let group_id = pick_str_or_empty(req, &b, "groupId");
     let group_name = pick_str_or_empty(req, &b, "name");
+    // 整棵树共享：只给根 id，成员由 core 按 parent 链算整棵子树
+    // （不信前端名单）；组上记 kind=tree+rootId，检索时动态展开，
+    // 之后新建的子/孙对话自动加入。取消走 share.delete 删组。
+    let tree_root = pick_str_or_empty(req, &b, "treeRootId");
     with_store(req, |store| {
         let mut ids: Vec<String> = Vec::new();
-        for id in &wanted {
-            match store.session_exists(id) {
-                Ok(true) => ids.push(id.clone()),
-                Ok(false) => {}
+        if !tree_root.is_empty() {
+            let parents: HashMap<String, Option<String>> = match store.list_sessions() {
+                Ok(rows) => rows.into_iter().map(|r| (r.id, r.parent)).collect(),
                 Err(e) => return store_err(e),
+            };
+            if !parents.contains_key(&tree_root) {
+                return err_status(400, "这个对话不存在，刷新列表后再试整棵树共享");
             }
-        }
-        if ids.len() < 2 {
-            return err_status(
-                400,
-                "至少选 2 个对话才能开启记忆共享（Ctrl/Shift 多选后按 Ctrl+G）",
-            );
+            ids = memchain_memory::subtree_of(&parents, &tree_root);
+            if ids.len() < 2 {
+                return err_status(
+                    400,
+                    "这个对话还没有子对话，先新建子对话再整棵树共享",
+                );
+            }
+        } else {
+            for id in &wanted {
+                match store.session_exists(id) {
+                    Ok(true) => ids.push(id.clone()),
+                    Ok(false) => {}
+                    Err(e) => return store_err(e),
+                }
+            }
+            if ids.len() < 2 {
+                return err_status(
+                    400,
+                    "至少选 2 个对话才能开启记忆共享（Ctrl/Shift 多选后按 Ctrl+G）",
+                );
+            }
         }
         let mut extracted = 0usize;
         for id in &ids {
@@ -4296,8 +4357,26 @@ fn handle_share_organize(req: &Json) -> Json {
                 }
             }
         }
+        let mut groups = match kv_json_array(store, "share-groups") {
+            Ok(g) => g,
+            Err(e) => return e,
+        };
+        // Ctrl+G 并入已有整棵树组时保留 tree 标记（动态展开不丢）
+        let effective_tree_root = if !tree_root.is_empty() {
+            Some(tree_root.clone())
+        } else {
+            groups
+                .iter()
+                .find(|g| {
+                    g.get("id").and_then(|v| v.as_str()) == Some(group_id.as_str())
+                        && g.get("kind").and_then(|v| v.as_str()) == Some("tree")
+                })
+                .and_then(|g| g.get("rootId"))
+                .filter(|v| truthy(v))
+                .map(|v| js_string(v))
+        };
         let now = memchain_storage::now_ms();
-        let group = Json::Obj(vec![
+        let mut group_pairs = vec![
             (
                 "id".into(),
                 Json::Str(if group_id.is_empty() {
@@ -4319,11 +4398,12 @@ fn handle_share_organize(req: &Json) -> Json {
                 Json::Arr(ids.iter().cloned().map(Json::Str).collect()),
             ),
             ("created".into(), Json::Num(now.to_string())),
-        ]);
-        let mut groups = match kv_json_array(store, "share-groups") {
-            Ok(g) => g,
-            Err(e) => return e,
-        };
+        ];
+        if let Some(root) = &effective_tree_root {
+            group_pairs.push(("kind".into(), Json::Str("tree".into())));
+            group_pairs.push(("rootId".into(), Json::Str(root.clone())));
+        }
+        let group = Json::Obj(group_pairs);
         // 与新组有成员重叠的旧组先剔除（一个对话只属一个共享域）
         groups.retain(|g| {
             let members = match g.get("members") {
@@ -4348,13 +4428,64 @@ fn handle_share_organize(req: &Json) -> Json {
 }
 
 fn handle_share_groups(req: &Json) -> Json {
-    with_store(req, |store| match store.kv_get("share-groups") {
-        Ok(Some(raw)) => match Parser::parse(&raw) {
-            Ok(groups) => ok(vec![("groups".into(), groups)]),
-            Err(e) => err_status(500, format!("share-groups 数据损坏：{e}")),
-        },
-        Ok(None) => ok(vec![("groups".into(), Json::Arr(Vec::new()))]),
-        Err(e) => store_err(e),
+    with_store(req, |store| {
+        let off = Json::Arr(
+            routes::descendant_summary_off(store)
+                .into_iter()
+                .map(Json::Str)
+                .collect(),
+        );
+        match store.kv_get("share-groups") {
+            Ok(Some(raw)) => match Parser::parse(&raw) {
+                Ok(groups) => ok(vec![
+                    ("groups".into(), groups),
+                    ("descendantSummaryOff".into(), off),
+                ]),
+                Err(e) => err_status(500, format!("share-groups 数据损坏：{e}")),
+            },
+            Ok(None) => ok(vec![
+                ("groups".into(), Json::Arr(Vec::new())),
+                ("descendantSummaryOff".into(), off),
+            ]),
+            Err(e) => store_err(e),
+        }
+    })
+}
+
+/// 「子孙关键记忆汇总」开关（默认开）：body {sessionId, enabled}，
+/// 只记关掉的对话 id，检索 memory_scope_of 读同一份 kv。
+fn handle_share_descendant_summary(req: &Json) -> Json {
+    let b = body_of(req);
+    let session_id = pick_str_or_empty(req, &b, "sessionId");
+    let enabled = match pick(req, &b, "enabled") {
+        Some(Json::Bool(v)) => *v,
+        _ => return err_status(400, "缺 enabled（true 开 / false 关）"),
+    };
+    if session_id.is_empty() {
+        return err_status(400, "缺 sessionId");
+    }
+    with_store(req, |store| {
+        match store.session_exists(&session_id) {
+            Ok(true) => {}
+            Ok(false) => return err_status(400, "这个对话不存在，刷新列表后再试"),
+            Err(e) => return store_err(e),
+        }
+        let mut off = routes::descendant_summary_off(store);
+        off.retain(|id| id != &session_id);
+        if !enabled {
+            off.push(session_id.clone());
+        }
+        if let Err(e) = routes::save_descendant_summary_off(store, &off) {
+            return e;
+        }
+        ok(vec![
+            ("sessionId".into(), Json::Str(session_id.clone())),
+            ("enabled".into(), Json::Bool(enabled)),
+            (
+                "descendantSummaryOff".into(),
+                Json::Arr(off.into_iter().map(Json::Str).collect()),
+            ),
+        ])
     })
 }
 
@@ -5639,6 +5770,7 @@ fn handle_with_events(req: &Json, emit: &mut dyn FnMut(Json)) -> Json {
                         "team.lanAddress",
                         "team.syncFrom",
                         "team.mirror",
+                        "team.pushRemote",
                         "messages.truncate",
                         "nodes.create",
                         "plugins.patch",
@@ -5700,6 +5832,7 @@ fn handle_with_events(req: &Json, emit: &mut dyn FnMut(Json)) -> Json {
         "share.organize" => handle_share_organize(req),
         "share.groups" => handle_share_groups(req),
         "share.delete" => handle_share_delete(req),
+        "share.descendantSummary" => handle_share_descendant_summary(req),
         "tasks.get" => handle_tasks_get(req),
         "tasks.put" => handle_tasks_put(req),
         "tasks.tick" => handle_tasks_tick(req),
@@ -5742,6 +5875,7 @@ fn handle_with_events(req: &Json, emit: &mut dyn FnMut(Json)) -> Json {
         "team.lanAddress" => routes::handle_team_lan_address(req),
         "team.syncFrom" => routes::handle_team_sync_from(req),
         "team.mirror" => routes::handle_team_mirror(req),
+        "team.pushRemote" => routes::handle_team_push_remote(req),
         "messages.truncate" => routes::handle_messages_truncate(req),
         "nodes.create" => routes::handle_nodes_create(req),
         "plugins.patch" => routes::handle_plugins_patch(req),

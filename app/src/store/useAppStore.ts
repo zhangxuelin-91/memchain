@@ -129,6 +129,41 @@ export function effectiveScope(
   };
 }
 
+/** 整棵子树 id（自己+全部子孙，成环截断）；根不存在返回空 */
+export function subtreeIds(sessions: Session[], rootId: string): string[] {
+  if (!sessions.some((s) => s.id === rootId)) return [];
+  const kidsOf = new Map<string, string[]>();
+  for (const s of sessions) {
+    if (s.parent && s.parent !== s.id) {
+      kidsOf.set(s.parent, [...(kidsOf.get(s.parent) ?? []), s.id]);
+    }
+  }
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const queue = [rootId];
+  while (queue.length) {
+    const id = queue.shift() as string;
+    if (seen.has(id)) continue;
+    seen.add(id);
+    out.push(id);
+    queue.push(...(kidsOf.get(id) ?? []));
+  }
+  return out;
+}
+
+/**
+ * 对话所在的共享组：普通组按 members 快照，整棵树组按当前
+ * parent 链动态判定（后建子孙不在快照里也算在组内，左栏
+ * 徽标/右键菜单与 core 检索同口径）。
+ */
+export function shareGroupOf(
+  groups: ShareGroup[], sessions: Session[], id: string,
+): ShareGroup | undefined {
+  return groups.find((g) => g.members.includes(id)
+    || (g.kind === 'tree' && !!g.rootId
+      && subtreeIds(sessions, g.rootId).includes(id)));
+}
+
 function loadMulti(): MultiConfig {
   const m = lsJson<Partial<MultiConfig>>(LS.multi);
   const slots = Array.isArray(m?.slots) ? m.slots.map((x) => String(x || '')) : [];
@@ -180,6 +215,8 @@ export interface AppState {
   scopes: ScopeMap;
   /** 多对话记忆共享组（sidecar kv 为真源，启动拉取） */
   shareGroups: ShareGroup[];
+  /** 「子孙关键记忆汇总」关掉的对话 id（默认开，只记关的，core kv 真源） */
+  descendantSummaryOff: string[];
   /** 本机偏好（设置六页对应行，sendKey 真生效） */
   prefs: AppPrefs;
   // 动作
@@ -230,6 +267,18 @@ export interface AppState {
       sharedNodes: { id: string; title: string; kind: string;
         sessionId: string; sourceTitle: string }[] } | null>;
   dissolveShare: (groupId: string) => Promise<void>;
+  /**
+   * 右键一键整棵树共享/取消：以 rootId 为根、整棵子树全量互见
+   * （后建子孙自动加入）；已整棵树共享则取消。shared 时回规整
+   * 结果供共享面板展示，cancelled/失败回对应标记/null。
+   */
+  toggleTreeShare: (rootId: string) => Promise<
+    | { action: 'shared'; group: ShareGroup; extracted: number;
+        deduped: number; sharedNodes: { id: string; title: string;
+          kind: string; sessionId: string; sourceTitle: string }[] }
+    | { action: 'cancelled' } | null>;
+  /** 子孙关键记忆汇总开关（默认开）：父对话检索时带子孙关键点 */
+  setDescendantSummary: (id: string, enabled: boolean) => Promise<void>;
   /** 头像菜单意见反馈：存本机列表（单文件同口径，不假装已上传） */
   addFeedback: (text: string) => void;
   /** /compact：把当前对话提炼进记忆节点并刷新右栏 */
@@ -383,7 +432,9 @@ export const useAppStore = create<AppState>()((set, get) => {
           permission, modelId, activeId: active?.id ?? null, loading: false,
         });
         refreshSlc();
-        api.listShareGroups().then((shareGroups) => set({ shareGroups }))
+        api.listShareState()
+          .then(({ groups, descendantSummaryOff }) =>
+            set({ shareGroups: groups, descendantSummaryOff }))
           .catch(() => { /* 共享组读不到不挡主链路 */ });
         if (active && !get().busy) await loadSessionData(active.id, true);
       } catch (e) {
@@ -530,6 +581,7 @@ export const useAppStore = create<AppState>()((set, get) => {
     team: lsJson<TeamState>(LS.team),
     scopes: loadScopes(),
     shareGroups: [],
+    descendantSummaryOff: [],
     prefs: { ...DEFAULT_PREFS, ...(lsJson<Partial<AppPrefs>>(LS.prefs) ?? {}) },
 
     showNotice,
@@ -890,7 +942,9 @@ export const useAppStore = create<AppState>()((set, get) => {
             const nodes = await api.listNodes(sid);
             patchLocal(sid, (s) => ({ ...s, nodes }));
             refreshSlc();
-          api.listShareGroups().then((shareGroups) => set({ shareGroups }))
+          api.listShareState()
+            .then(({ groups, descendantSummaryOff }) =>
+              set({ shareGroups: groups, descendantSummaryOff }))
             .catch(() => { /* 共享组读不到不挡主链路 */ });
           } catch (e) {
             showNotice(`记忆提炼失败：${errText(e)}`);
@@ -1232,11 +1286,16 @@ export const useAppStore = create<AppState>()((set, get) => {
         showNotice('本地服务未连接，共享组落不了本地服务，连上 sidecar 再试');
         return null;
       }
-      // 并入已有组：组 id/名沿用，成员取并集（单文件同口径，sidecar 负责去重落组）
-      const existing = get().shareGroups.find((g) =>
-        g.members.some((id) => uniq.includes(id)));
+      // 并入已有组：组 id/名沿用，成员取并集（单文件同口径，sidecar 负责去重落组）；
+      // 整棵树组按当前子树判定，后建子孙参与 Ctrl+G 也不把树组冲掉
+      const existing = uniq
+        .map((id) => shareGroupOf(get().shareGroups, get().sessions, id))
+        .find((g) => !!g);
       const members = existing
-        ? [...new Set([...existing.members, ...uniq])] : uniq;
+        ? [...new Set([...existing.members,
+          ...(existing.kind === 'tree' && existing.rootId
+            ? subtreeIds(get().sessions, existing.rootId) : []),
+          ...uniq])] : uniq;
       inflight.add('share');
       try {
         const r = await api.organizeShare({
@@ -1245,8 +1304,11 @@ export const useAppStore = create<AppState>()((set, get) => {
           name: existing?.name
             ?? `共享记忆域 ${get().shareGroups.length + 1}`,
         });
-        const groups = await api.listShareGroups().catch(() => null);
-        if (groups) set({ shareGroups: groups });
+        const state = await api.listShareState().catch(() => null);
+        if (state) {
+          set({ shareGroups: state.groups,
+            descendantSummaryOff: state.descendantSummaryOff });
+        }
         showNotice(`已开启多对话记忆共享：「${r.group.name}」${r.group.members.length} 个对话，`
           + `规整节点 ${r.sharedNodes.length} 个`
           + (r.deduped ? `，去重 ${r.deduped} 个` : ''));
@@ -1265,6 +1327,75 @@ export const useAppStore = create<AppState>()((set, get) => {
         showNotice('已解除记忆共享，各对话自己的记忆节点保留');
       } catch (e) {
         showNotice(`解除共享失败：${errText(e)}`);
+      }
+    },
+    toggleTreeShare: async (rootId) => {
+      if (inflight.has('share')) {
+        showNotice('共享规整还在处理，等它完成再试');
+        return null;
+      }
+      if (get().conn !== 'online') {
+        showNotice('本地服务未连接，整棵树共享落不了本地服务，连上 sidecar 再试');
+        return null;
+      }
+      const tree = subtreeIds(get().sessions, rootId);
+      if (tree.length < 2) {
+        showNotice('这个对话还没有子对话，先新建子对话再整棵树共享');
+        return null;
+      }
+      const existingTree = get().shareGroups.find(
+        (g) => g.kind === 'tree' && g.rootId === rootId);
+      inflight.add('share');
+      try {
+        if (existingTree) {
+          await api.deleteShareGroup(existingTree.id);
+          set((st) => ({
+            shareGroups: st.shareGroups.filter((g) => g.id !== existingTree.id),
+          }));
+          showNotice('已取消整棵树共享：子对话仍继承祖先记忆，'
+            + '父对话仍汇总子孙关键点（右键可关）');
+          return { action: 'cancelled' as const };
+        }
+        const prevGroup = shareGroupOf(get().shareGroups, get().sessions, rootId);
+        const title = get().sessions.find((s) => s.id === rootId)?.title;
+        const r = await api.organizeShare({
+          sessionIds: tree,
+          treeRootId: rootId,
+          name: `整棵树共享${title ? ` · ${title}` : ''}`,
+        });
+        const state = await api.listShareState().catch(() => null);
+        if (state) {
+          set({ shareGroups: state.groups,
+            descendantSummaryOff: state.descendantSummaryOff });
+        } else {
+          set((st) => ({
+            shareGroups: [...st.shareGroups.filter(
+              (g) => !g.members.some((m) => tree.includes(m))), r.group],
+          }));
+        }
+        showNotice(`已开启整棵树共享：${r.group.members.length} 个对话全量互见，`
+          + '之后新建的子对话自动加入'
+          + (prevGroup ? '（原共享组已解除）' : ''));
+        return { action: 'shared' as const, ...r };
+      } catch (e) {
+        showNotice(`整棵树共享失败：${errText(e)}`);
+        return null;
+      } finally { inflight.delete('share'); }
+    },
+    setDescendantSummary: async (id, enabled) => {
+      if (get().conn !== 'online') {
+        showNotice('本地服务未连接，子孙汇总开关落不了本地服务，连上 sidecar 再试');
+        return;
+      }
+      try {
+        const off = await api.setDescendantSummary(id, enabled);
+        set({ descendantSummaryOff: off });
+        showNotice(enabled
+          ? '子孙关键记忆汇总已开：这个对话检索时会带上子孙的关键点'
+          : '子孙关键记忆汇总已关：这个对话不再召回子孙记忆'
+            + '（子对话继承祖先记忆不受影响）');
+      } catch (e) {
+        showNotice(`子孙汇总开关没保存：${errText(e)}`);
       }
     },
     addFeedback: (text) => {

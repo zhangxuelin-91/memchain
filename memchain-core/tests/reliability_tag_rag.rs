@@ -833,17 +833,20 @@ fn scope() {
         b.contains("父级专属") && b.contains("子级专属") && b.contains("孙级专属"),
         "继承:孙见父+子+孙: {b}"
     );
+    // 这三条提炼节点是普通 RAG 片段（非 TAG/高分关键点）：
+    // 子孙关键记忆下行汇总只带关键点，普通片段不下行
+    // （关键点汇总+开关+整棵树共享见 tree_memory_share 契约测试）
     let r = h.search("海棠工程的预算地点负责人", Some("c1"), 8);
     let b = bodies(&r);
     assert!(
         b.contains("父级专属") && b.contains("子级专属") && !b.contains("孙级专属"),
-        "继承:子见父+子不见孙: {b}"
+        "继承:子见父+子，孙的普通片段不下行: {b}"
     );
     let r = h.search("海棠工程的预算地点负责人", Some("p1"), 8);
     let b = bodies(&r);
     assert!(
         b.contains("父级专属") && !b.contains("子级专属") && !b.contains("孙级专属"),
-        "继承:父不见子孙: {b}"
+        "汇总:父不见子孙普通片段: {b}"
     );
     // DB 里有、前端状态镜像里没有的会话（状态被别的会话覆盖后）
     h.create_session(json!({ "id": "db-only", "title": "仅DB会话" }));

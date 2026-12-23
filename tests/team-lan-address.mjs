@@ -37,12 +37,14 @@ const lan = new Function(
       && !lan.isLoopbackRemote('192.168.1.6')
       && !lan.isLoopbackRemote('::ffff:192.168.1.6')
       && !lan.isLoopbackRemote(undefined));
-  check('局域网只放行 team join/pull',
+  check('局域网只放行 team join/pull/push（push 权限在 core 把关）',
     lan.isLanAllowedRequest('GET', '/api/team/pull')
       && lan.isLanAllowedRequest('POST', '/api/team/join')
+      && lan.isLanAllowedRequest('POST', '/api/team/push')
       && !lan.isLanAllowedRequest('GET', '/api/team/lan-address')
       && !lan.isLanAllowedRequest('POST', '/api/team/create')
-      && !lan.isLanAllowedRequest('POST', '/api/team/push')
+      && !lan.isLanAllowedRequest('POST', '/api/team/push-remote')
+      && !lan.isLanAllowedRequest('POST', '/api/team/mirror')
       && !lan.isLanAllowedRequest('GET', '/api/sessions')
       && !lan.isLanAllowedRequest('POST', '/api/exec'));
 

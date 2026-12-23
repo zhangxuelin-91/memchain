@@ -210,6 +210,8 @@ export interface TeamState {
   /** 成员侧：队长机地址，如 http://192.168.1.5:17890 */
   captainUrl?: string;
   memberId?: string;
+  /** 本人在团队里显示的昵称（资料事件同步给队友） */
+  name?: string;
   members: string[];
   /** 上次同步到的事件序号（成员拉取增量用） */
   seq: number;
@@ -295,9 +297,15 @@ export interface TeamEvent {
   payload?: unknown;
 }
 
-/** 多对话记忆共享组（单文件 v39 shareGroups；sidecar kv share-groups 为真源） */
+/**
+ * 多对话记忆共享组（单文件 v39 shareGroups；sidecar kv share-groups 为真源）。
+ * kind='tree' 为整棵树共享：rootId 是根对话，成员按 parent 链动态
+ * 展开（members 只是建组时快照），之后新建的子/孙对话自动加入；
+ * 普通 Ctrl+G 组无 kind，按 members 快照。
+ */
 export interface ShareGroup {
   id: string; name: string; members: string[]; created: number;
+  kind?: 'tree'; rootId?: string | null;
 }
 
 /**

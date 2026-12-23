@@ -1,12 +1,12 @@
 {
-  "version": "0.3.52",
-  "packageUrl": "package-0.3.52.json",
-  "sha256": "ba65167980289b36e71025922281b12a793689e26e769803391cbdb814922b74",
-  "notes": "远程更新修复：镜像重排加gh-proxy兜底/并行抓源/安装包镜像下载",
+  "version": "0.3.53",
+  "packageUrl": "package-0.3.53.json",
+  "sha256": "0b41b8382544a8231ed299b92a465d25e9e9815993f152102b5cb2523687321b",
+  "notes": "滚动条悬停/窗口拖动/父子孙共享/控制台树形/局域网协同大改",
   "installer": {
-    "version": "0.3.52",
-    "url": "https://github.com/zhangxuelin-91/memchain/releases/download/v0.3.52/MemChain_0.3.52_x64-setup.exe",
-    "notes": "0.3.52 更新多镜像，需重装",
-    "sha256": "456cae0437ae18b9c33140ca39253a19ea22de63acc94b9ab9167e88ef131d08"
+    "version": "0.3.51",
+    "url": "https://github.com/zhangxuelin-91/memchain/releases/download/v0.3.51/MemChain_0.3.51_x64-setup.exe",
+    "notes": "0.3.51 竞态修复，需重装",
+    "sha256": "a830777cd1e49851b890c086f6a8f4ed4662064017f697e347574abff8931bde"
   }
 }

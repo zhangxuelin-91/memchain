@@ -1,6 +1,7 @@
 // 链式记忆控制台：标题栏图例横排（9 类节点颜色，单文件 v45）+ 树形节点
 // （父子缩进连接线）+ 记忆页语义修改框（v46 挪入记忆页底部）。
-import { useEffect, useMemo, useRef, useState } from 'react';
+// 图谱为规整树布局：子树跨度居中、同层对齐、卡片节点、祖先链高亮、可折叠。
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   KIND_COLOR, kindClass, type MemoryNode, type ModelOption, type NodeKind,
 } from '../lib/types';
@@ -70,9 +71,79 @@ export interface MemoryTreeProps {
   onSelect?: (id: string) => void;
 }
 
-/** 树形记忆节点卡：关键点 + 语义键 + TAG 标签 + SLC 层级（不是对话原文） */
+/** 子节点表 + 后代数（折叠徽标/图谱布局共用）。
+ * 孤儿按根处理；父链成环时切断环上一点成根，保证是森林，
+ * 否则子树跨度与实际占位不一致、节点会重叠。 */
+function buildTree(nodes: MemoryNode[]) {
+  const byId = new Map(nodes.map((n) => [n.id, n]));
+  const parentOf = new Map<string, string | null>(nodes.map((n) => [
+    n.id,
+    n.parent && byId.has(n.parent) && n.parent !== n.id ? n.parent : null,
+  ]));
+  const done = new Set<string>();
+  for (const n of nodes) {
+    if (done.has(n.id)) continue;
+    const path: string[] = [];
+    let cur: string | null = n.id;
+    while (cur && !done.has(cur)) {
+      const at = path.indexOf(cur);
+      if (at >= 0) { parentOf.set(cur, null); break; }
+      path.push(cur);
+      cur = parentOf.get(cur) ?? null;
+    }
+    for (const id of path) done.add(id);
+  }
+  const kids = new Map<string, MemoryNode[]>();
+  const roots: MemoryNode[] = [];
+  for (const n of nodes) {
+    const p = parentOf.get(n.id);
+    if (p) kids.set(p, [...(kids.get(p) ?? []), n]);
+    else roots.push(n);
+  }
+  const descCount = new Map<string, number>();
+  const count = (n: MemoryNode): number => {
+    const hit = descCount.get(n.id);
+    if (hit !== undefined) return hit;
+    let c = 0;
+    for (const k of kids.get(n.id) ?? []) c += 1 + count(k);
+    descCount.set(n.id, c);
+    return c;
+  };
+  for (const n of nodes) count(n);
+  return { byId, kids, roots, descCount, parentOf };
+}
+
+/** 选中节点的祖先链（含自身），图谱与列表共用高亮口径 */
+function ancestorSet(nodes: MemoryNode[], id?: string | null): Set<string> {
+  const out = new Set<string>();
+  if (!id) return out;
+  const { parentOf } = buildTree(nodes);
+  let cur: string | null = id;
+  while (cur && !out.has(cur)) {
+    out.add(cur);
+    cur = parentOf.get(cur) ?? null;
+  }
+  return out;
+}
+
+/** 树形记忆节点卡：关键点 + 语义键 + TAG 标签 + SLC 层级（不是对话原文）。
+ * 可折叠子树，祖先链高亮，选中项的祖先自动展开。 */
 export function MemoryTree({ nodes, selectedId, onSelect }: MemoryTreeProps) {
   const rows = useMemo(() => flattenTree(nodes), [nodes]);
+  const { kids, descCount } = useMemo(() => buildTree(nodes), [nodes]);
+  const [collapsed, setCollapsed] = useState<ReadonlySet<string>>(new Set());
+  const path = useMemo(() => ancestorSet(nodes, selectedId), [nodes, selectedId]);
+  const wrapRef = useRef<HTMLDivElement>(null);
+  // 选中项在折叠子树里时自动展开祖先，否则列表里找不到它
+  useEffect(() => {
+    if (!selectedId) return;
+    setCollapsed((prev) => {
+      if (![...path].some((id) => id !== selectedId && prev.has(id))) return prev;
+      const next = new Set(prev);
+      for (const id of path) if (id !== selectedId) next.delete(id);
+      return next;
+    });
+  }, [selectedId, path]);
   if (rows.length === 0) {
     return (
       <div className="chain" id="chain">
@@ -84,16 +155,34 @@ export function MemoryTree({ nodes, selectedId, onSelect }: MemoryTreeProps) {
       </div>
     );
   }
+  const byId = new Map(nodes.map((n) => [n.id, n]));
+  const hidden = (n: MemoryNode) => {
+    let cur = n.parent ? byId.get(n.parent) : undefined;
+    const seen = new Set<string>();
+    while (cur && !seen.has(cur.id)) {
+      if (collapsed.has(cur.id)) return true;
+      seen.add(cur.id);
+      cur = cur.parent ? byId.get(cur.parent) : undefined;
+    }
+    return false;
+  };
+  const toggle = (id: string) => setCollapsed((prev) => {
+    const next = new Set(prev);
+    if (next.has(id)) next.delete(id); else next.add(id);
+    return next;
+  });
   return (
-    <div className="chain" id="chain">
-      {rows.map(({ node: n, depth, index }) => {
+    <div className="chain" id="chain" ref={wrapRef}>
+      {rows.filter(({ node }) => !hidden(node)).map(({ node: n, depth, index }) => {
         const kind = kindClass(n);
+        const hasKids = (kids.get(n.id)?.length ?? 0) > 0;
+        const isCollapsed = collapsed.has(n.id);
         return (
           <div
-            key={n.id} role="button" tabIndex={0}
+            key={n.id} role="button" tabIndex={0} data-node-id={n.id}
             aria-label={`记忆节点 ${n.title}`}
-            className={`node${depth > 0 ? ' tree-kid' : ''}${n.id === selectedId ? ' sel' : ''}`}
-            style={{ marginLeft: Math.min(depth, 6) * 18 }}
+            className={`node${depth > 0 ? ' tree-kid' : ''}${n.id === selectedId ? ' sel' : ''}${path.has(n.id) && n.id !== selectedId ? ' on-path' : ''}`}
+            style={{ marginLeft: Math.min(depth, 8) * 20 }}
             onClick={() => onSelect?.(n.id)}
             onKeyDown={(e) => {
               if (e.key === 'Enter' || e.key === ' ') {
@@ -109,8 +198,17 @@ export function MemoryTree({ nodes, selectedId, onSelect }: MemoryTreeProps) {
             <div className="card">
               <b>
                 <em>TAG#{index + 1}</em>
-                <span>{n.title}</span>
+                <span className="node-title">{n.title}</span>
                 {n.mistake && <span className="mem-badge" title="曾记错已纠正">!</span>}
+                {hasKids && (
+                  <button
+                    type="button" className="tree-toggle"
+                    aria-expanded={!isCollapsed}
+                    title={isCollapsed
+                      ? `展开子树（${descCount.get(n.id) ?? 0} 个节点）` : '折叠子树'}
+                    onClick={(e) => { e.stopPropagation(); toggle(n.id); }}
+                  >{isCollapsed ? `▸ +${descCount.get(n.id) ?? 0}` : '▾'}</button>
+                )}
               </b>
               {n.tags.length > 0 && (
                 <div className="tagrow">
@@ -248,7 +346,12 @@ export function NodeTableModal({ nodes, title, loading = false, onClose }: {
 }
 
 
-// ---------------- 图谱画布（石堆式：分层布局 + 平移/缩放/拖节点） ----------------
+// ---------------- 图谱画布（规整树：子树跨度布局 + 卡片节点） ----------------
+// 布局口径：叶子各占一个等距槽位，父节点居中于其子节点跨度，
+// 同层严格对齐、兄弟等距、子树互不重叠；多根纵向（横向布局时）
+// 依次排开。节点为统一尺寸卡片（黑白 + 分类色点），连线为圆角
+// 贝塞尔。平移/缩放只改 world 层 transform；节点多时只渲染
+// 视口内（+边距）的卡片与连线。
 
 const KIND_OPTIONS = [
   'TAG 关键点', 'RAG 语义点', 'Intent 方向', 'Hint 提示',
@@ -257,37 +360,240 @@ const KIND_OPTIONS = [
 
 interface XY { x: number; y: number }
 
-/** 按父链深度分层布局（lr 横向 origin→goal / tb 纵向），与单文件 layoutGraph 同口径 */
+const CARD_W = 208;
+const CARD_H = 58;
+/** 主轴层距（卡片 + 连线区）/ 交叉轴槽距（卡片 + 等距间隔） */
+const PITCH = {
+  lr: { main: CARD_W + 68, cross: CARD_H + 20 },
+  tb: { main: CARD_H + 74, cross: CARD_W + 22 },
+} as const;
+
+interface Placed { id: string; x: number; y: number; cx: number; cy: number; depth: number }
+
+interface TreeLayout {
+  placed: Map<string, Placed>;
+  visible: MemoryNode[];
+  kids: Map<string, MemoryNode[]>;
+  treeParent: Map<string, string>;
+  descCount: Map<string, number>;
+  bounds: { w: number; h: number };
+  maxDepth: number;
+}
+
+function layoutTree(
+  nodes: MemoryNode[], dir: 'lr' | 'tb', collapsed: ReadonlySet<string>,
+): TreeLayout {
+  const { kids, roots, descCount } = buildTree(nodes);
+  const pitch = PITCH[dir];
+  const visibleKids = (n: MemoryNode) =>
+    (collapsed.has(n.id) ? [] : kids.get(n.id) ?? []);
+  // 子树跨度（槽位数）：叶子 1，父 = 子跨度之和
+  const spanMemo = new Map<string, number>();
+  const span = (n: MemoryNode, seen: Set<string>): number => {
+    const hit = spanMemo.get(n.id);
+    if (hit !== undefined) return hit;
+    if (seen.has(n.id)) return 1;
+    seen.add(n.id);
+    const ks = visibleKids(n);
+    const s = ks.length
+      ? ks.reduce((sum, k) => sum + span(k, seen), 0) : 1;
+    seen.delete(n.id);
+    spanMemo.set(n.id, s);
+    return s;
+  };
+  const placed = new Map<string, Placed>();
+  const treeParent = new Map<string, string>();
+  const visible: MemoryNode[] = [];
+  let maxDepth = 0;
+  const assign = (
+    n: MemoryNode, start: number, depth: number,
+    parentId: string | null, seen: Set<string>,
+  ): number => {
+    // 返回本节点交叉轴中心（槽位坐标），父节点据此居中
+    if (seen.has(n.id)) return start + 0.5;
+    seen.add(n.id);
+    maxDepth = Math.max(maxDepth, depth);
+    const ks = visibleKids(n);
+    let center: number;
+    if (!ks.length) {
+      center = start + 0.5;
+    } else {
+      let cursor = start;
+      let first = 0;
+      let last = 0;
+      ks.forEach((k, i) => {
+        const c = assign(k, cursor, depth + 1, n.id, seen);
+        if (i === 0) first = c;
+        last = c;
+        cursor += span(k, new Set());
+      });
+      center = (first + last) / 2;
+    }
+    const main = depth * pitch.main;
+    const cross = center * pitch.cross;
+    const cx = dir === 'lr' ? main + CARD_W / 2 : cross;
+    const cy = dir === 'lr' ? cross : main + CARD_H / 2;
+    placed.set(n.id, {
+      id: n.id, cx, cy, depth,
+      x: cx - CARD_W / 2, y: cy - CARD_H / 2,
+    });
+    if (parentId) treeParent.set(n.id, parentId);
+    visible.push(n);
+    return center;
+  };
+  const seen = new Set<string>();
+  let cursor = 0;
+  const placeRoot = (n: MemoryNode) => {
+    if (seen.has(n.id)) return;
+    assign(n, cursor, 0, null, seen);
+    cursor += span(n, new Set()) + 0.7; // 根与根之间多留一截
+  };
+  roots.forEach(placeRoot);
+  nodes.forEach(placeRoot); // 环上节点兜底成根，不丢节点
+  // 归一化到左上角 (0,0)，bounds 即整棵树尺寸
+  let minX = Infinity; let minY = Infinity;
+  let maxX = -Infinity; let maxY = -Infinity;
+  for (const q of placed.values()) {
+    minX = Math.min(minX, q.x); minY = Math.min(minY, q.y);
+    maxX = Math.max(maxX, q.x + CARD_W); maxY = Math.max(maxY, q.y + CARD_H);
+  }
+  if (!placed.size) { minX = 0; minY = 0; maxX = 0; maxY = 0; }
+  for (const q of placed.values()) {
+    q.x -= minX; q.y -= minY; q.cx -= minX; q.cy -= minY;
+  }
+  return {
+    placed, visible, kids, treeParent, descCount,
+    bounds: { w: maxX - minX, h: maxY - minY }, maxDepth,
+  };
+}
+
+/** 兼容旧口径：节点中心坐标（无折叠） */
 export function layoutNodes(
   nodes: MemoryNode[], dir: 'lr' | 'tb',
 ): Map<string, XY> {
-  const byId = new Map(nodes.map((n) => [n.id, n]));
-  const depthOf = (n: MemoryNode): number => {
-    let d = 0;
-    let cur: MemoryNode | undefined = n;
-    const seen = new Set<string>();
-    while (cur?.parent && byId.has(cur.parent) && !seen.has(cur.id)) {
-      seen.add(cur.id);
-      d++;
-      cur = byId.get(cur.parent);
-    }
-    return d;
-  };
-  const layers = new Map<number, MemoryNode[]>();
-  for (const n of nodes) {
-    const d = depthOf(n);
-    layers.set(d, [...(layers.get(d) ?? []), n]);
-  }
-  const pos = new Map<string, XY>();
-  for (const [d, list] of layers) {
-    list.forEach((n, i) => {
-      pos.set(n.id, dir === 'tb'
-        ? { x: 420 + (i - (list.length - 1) / 2) * 230, y: 110 + d * 170 }
-        : { x: 140 + d * 240, y: 320 + (i - (list.length - 1) / 2) * 150 });
-    });
-  }
-  return pos;
+  const { placed } = layoutTree(nodes, dir, new Set());
+  return new Map([...placed.values()].map((q) => [q.id, { x: q.cx, y: q.cy }]));
 }
+
+interface EdgeSpec { id: string; d: string; onPath: boolean; dim: boolean }
+
+/** 连线层 + 层级参考线：与卡片同坐标系，memo 后平移缩放不重绘 */
+const EdgeLayer = memo(function EdgeLayer({ edges, bounds, dir, maxDepth }: {
+  edges: EdgeSpec[]; bounds: { w: number; h: number };
+  dir: 'lr' | 'tb'; maxDepth: number;
+}) {
+  const pitch = PITCH[dir];
+  const guides = Array.from({ length: maxDepth + 1 }, (_, depth) => {
+    const main = depth * pitch.main + (dir === 'lr' ? CARD_W / 2 : CARD_H / 2);
+    return { depth, main };
+  });
+  return (
+    <svg
+      className="tree-edges" width={bounds.w} height={bounds.h}
+      viewBox={`0 0 ${bounds.w} ${bounds.h}`} aria-hidden="true"
+    >
+      {guides.map(({ depth, main }) => (
+        <g key={depth} className="tree-guide">
+          {dir === 'lr' ? (
+            <>
+              <line x1={main} y1={-26} x2={main} y2={bounds.h + 10} />
+              <text x={main} y={-34}>第{depth + 1}层</text>
+            </>
+          ) : (
+            <>
+              <line x1={-26} y1={main} x2={bounds.w + 10} y2={main} />
+              <text x={-34} y={main} className="guide-side">第{depth + 1}层</text>
+            </>
+          )}
+        </g>
+      ))}
+      {edges.map((e) => (
+        <path
+          key={e.id}
+          className={`gedge${e.onPath ? ' on-path' : ''}${e.dim ? ' dim' : ''}`}
+          d={e.d}
+        />
+      ))}
+    </svg>
+  );
+});
+
+const KIND_SHORT: Record<NodeKind, string> = {
+  origin: '起点', goal: '目标', tag: 'TAG', break: '突破点', rag: 'RAG',
+  intent: 'Intent', hint: 'Hint', mistake: '记错', manual: '手动',
+};
+
+/** 统一尺寸节点卡：黑白底 + 分类色点 + TAG/类型/SLC 一行 */
+const NodeCard = memo(function NodeCard(props: {
+  node: MemoryNode; tag: number; x: number; y: number; dir: 'lr' | 'tb';
+  state: 'sel' | 'path' | 'dim' | 'plain';
+  hasKids: boolean; isCollapsed: boolean; hiddenCount: number;
+  onToggle: (id: string) => void;
+  onSelect: (id: string) => void;
+}) {
+  const { node: n, dir } = props;
+  const kind = kindClass(n);
+  const color = KIND_COLOR[kind].c;
+  return (
+    <div
+      className={`tnode c-${kind} ${props.state}`}
+      data-node-id={n.id} role="button" tabIndex={0}
+      aria-label={`记忆节点 ${n.title}`}
+      title={n.title}
+      style={{
+        width: CARD_W, height: CARD_H,
+        transform: `translate(${props.x}px, ${props.y}px)`,
+      }}
+      onDoubleClick={() => { if (props.hasKids) props.onToggle(n.id); }}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          props.onSelect(n.id);
+        } else if (props.hasKids && (
+          (dir === 'lr' && e.key === 'ArrowLeft')
+          || (dir === 'tb' && e.key === 'ArrowUp'))) {
+          e.preventDefault();
+          if (!props.isCollapsed) props.onToggle(n.id);
+        } else if (props.hasKids && (
+          (dir === 'lr' && e.key === 'ArrowRight')
+          || (dir === 'tb' && e.key === 'ArrowDown'))) {
+          e.preventDefault();
+          if (props.isCollapsed) props.onToggle(n.id);
+        }
+      }}
+    >
+      <span
+        className={`tnode-dot${kind === 'rag' || kind === 'intent' ? ' dashed' : ''}`}
+        style={{
+          borderColor: color,
+          background: `color-mix(in srgb, ${color} 24%, var(--panel))`,
+        }}
+      />
+      <span className="tnode-main">
+        <span className="tnode-title">
+          {kind === 'break' && <span className="tnode-star">★</span>}
+          {n.title}
+          {n.mistake && <span className="tnode-mk" title="曾记错已纠正">!</span>}
+        </span>
+        <span className="tnode-meta">
+          TAG#{props.tag} · {KIND_SHORT[kind]} · SLC {n.layer || 'L1'}
+        </span>
+      </span>
+      {props.hasKids && (
+        <button
+          type="button"
+          className={`tnode-toggle ${dir}${props.isCollapsed ? ' collapsed' : ''}`}
+          aria-expanded={!props.isCollapsed}
+          title={props.isCollapsed
+            ? `展开子树（${props.hiddenCount} 个节点）` : '折叠子树'}
+          onPointerDown={(e) => e.stopPropagation()}
+          onClick={(e) => { e.stopPropagation(); props.onToggle(n.id); }}
+          onDoubleClick={(e) => e.stopPropagation()}
+        >{props.isCollapsed ? `+${props.hiddenCount}` : '−'}</button>
+      )}
+    </div>
+  );
+});
 
 export function GraphCanvas({ nodes, selectedId, onSelect }: {
   nodes: MemoryNode[];
@@ -296,36 +602,61 @@ export function GraphCanvas({ nodes, selectedId, onSelect }: {
 }) {
   const [dir, setDir] = useState<'lr' | 'tb'>('lr');
   const [view, setView] = useState({ x: 0, y: 0, k: 1 });
-  const [overrides, setOverrides] = useState<Record<string, XY>>({});
-  const dragRef = useRef<
-    | { kind: 'pan'; sx: number; sy: number; vx: number; vy: number }
-    | { kind: 'node'; id: string; sx: number; sy: number; ox: number; oy: number }
-    | null>(null);
+  const viewRef = useRef(view);
+  viewRef.current = view;
+  const [collapsed, setCollapsed] = useState<ReadonlySet<string>>(new Set());
+  const [size, setSize] = useState({ w: 0, h: 0 });
   const wrapRef = useRef<HTMLDivElement>(null);
-  const base = useMemo(() => layoutNodes(nodes, dir), [nodes, dir]);
-  const fitView = () => {
-    const el = wrapRef.current;
-    const pts = nodes.map((n) => overrides[n.id] ?? base.get(n.id))
-      .filter(Boolean) as XY[];
-    if (!el || !pts.length) { setView({ x: 0, y: 0, k: 1 }); return; }
-    const xs = pts.map((q) => q.x); const ys = pts.map((q) => q.y);
-    const minX = Math.min(...xs) - 90; const maxX = Math.max(...xs) + 90;
-    const minY = Math.min(...ys) - 90; const maxY = Math.max(...ys) + 90;
-    const k = Math.max(0.2, Math.min(1.4,
-      el.clientWidth / (maxX - minX), el.clientHeight / (maxY - minY)));
-    setView({
-      k,
-      x: (el.clientWidth - (maxX - minX) * k) / 2 - minX * k,
-      y: (el.clientHeight - (maxY - minY) * k) / 2 - minY * k,
-    });
+  const layout = useMemo(
+    () => layoutTree(nodes, dir, collapsed), [nodes, dir, collapsed]);
+  const tagOf = useMemo(() => tagIndexMap(nodes), [nodes]);
+  const path = useMemo(() => ancestorSet(nodes, selectedId), [nodes, selectedId]);
+
+  // ---- 视图动画（Fit/按钮缩放/定位选中项共用，手动操作即取消） ----
+  const animRef = useRef(0);
+  const cancelAnim = () => cancelAnimationFrame(animRef.current);
+  const animateTo = (target: { x: number; y: number; k: number }) => {
+    cancelAnim();
+    const from = viewRef.current;
+    if (Math.abs(from.x - target.x) < 0.5 && Math.abs(from.y - target.y) < 0.5
+      && Math.abs(from.k - target.k) < 0.001) { setView(target); return; }
+    const t0 = performance.now();
+    const step = (t: number) => {
+      const p = Math.max(0, Math.min(1, (t - t0) / 280));
+      const e = 1 - (1 - p) ** 3;
+      setView({
+        x: from.x + (target.x - from.x) * e,
+        y: from.y + (target.y - from.y) * e,
+        k: from.k + (target.k - from.k) * e,
+      });
+      if (p < 1) animRef.current = requestAnimationFrame(step);
+    };
+    animRef.current = requestAnimationFrame(step);
   };
-  // 自动 Fit 状态机：首次打开/布局方向变化/节点数变化/窗口 resize
-  // 时自动适配；用户手动平移或缩放后转手动，不再抢视图；
-  // 点 Fit 恢复自动（并立即适配一次）。
+  useEffect(() => cancelAnim, []);
+
+  const fitTarget = () => {
+    const el = wrapRef.current;
+    const w = size.w || el?.clientWidth || 0;
+    const h = size.h || el?.clientHeight || 0;
+    const { bounds } = layout;
+    if (!w || !h || !bounds.w) return { x: 0, y: 0, k: 1 };
+    const padX = 64; const padTop = 76; const padBottom = 44;
+    const k = Math.max(0.12, Math.min(1.05,
+      (w - padX * 2) / bounds.w, (h - padTop - padBottom) / bounds.h));
+    return {
+      k,
+      x: (w - bounds.w * k) / 2,
+      y: padTop + (h - padTop - padBottom - bounds.h * k) / 2,
+    };
+  };
+  const fitRef = useRef(fitTarget);
+  fitRef.current = fitTarget;
+
+  // 自动 Fit：首次/方向/节点数/折叠/窗口变化时适配；
+  // 手动平移缩放后转手动，点 Fit 恢复自动。
   const [autoFit, setAutoFit] = useState(true);
   const autoFitRef = useRef(true);
-  const fitRef = useRef(fitView);
-  fitRef.current = fitView;
   const markManual = () => {
     if (!autoFitRef.current) return;
     autoFitRef.current = false;
@@ -334,38 +665,217 @@ export function GraphCanvas({ nodes, selectedId, onSelect }: {
   const restoreAutoFit = () => {
     autoFitRef.current = true;
     setAutoFit(true);
-    fitView();
+    animateTo(fitRef.current());
+  };
+  const firstFitRef = useRef(true);
+  useEffect(() => {
+    if (!autoFitRef.current || !size.w) return;
+    if (firstFitRef.current) {
+      firstFitRef.current = false;
+      setView(fitRef.current()); // 首帧直接就位，不从左上角飞入
+    } else animateTo(fitRef.current());
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [dir, nodes.length, collapsed, size]);
+  useEffect(() => {
+    const el = wrapRef.current;
+    if (!el) return;
+    const ro = new ResizeObserver(() => {
+      setSize({ w: el.clientWidth, h: el.clientHeight });
+    });
+    ro.observe(el);
+    setSize({ w: el.clientWidth, h: el.clientHeight });
+    return () => ro.disconnect();
+  }, []);
+
+  const toggle = useCallback((id: string) => {
+    setCollapsed((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id); else next.add(id);
+      return next;
+    });
+  }, []);
+
+  const onSelectRef = useRef(onSelect);
+  onSelectRef.current = onSelect;
+  const select = useCallback((id: string) => onSelectRef.current?.(id), []);
+
+  // 选中项被折叠藏住时展开祖先；从侧栏选中且不在视口内时平移定位
+  const prevSelectedRef = useRef(selectedId ?? null);
+  useEffect(() => {
+    const prev = prevSelectedRef.current;
+    prevSelectedRef.current = selectedId ?? null;
+    if (!selectedId || prev === selectedId) return;
+    const hiddenBy = [...path].filter(
+      (id) => id !== selectedId && collapsed.has(id));
+    if (hiddenBy.length) {
+      setCollapsed((cur) => {
+        const next = new Set(cur);
+        for (const id of hiddenBy) next.delete(id);
+        return next;
+      });
+      return; // 展开后布局变化，自动 Fit 或手动 Fit 再定位
+    }
+    const q = layout.placed.get(selectedId);
+    if (!q || !size.w || autoFitRef.current) return;
+    const v = viewRef.current;
+    const sx = q.cx * v.k + v.x;
+    const sy = q.cy * v.k + v.y;
+    if (sx < 40 || sy < 70 || sx > size.w - 40 || sy > size.h - 40) {
+      animateTo({
+        k: Math.max(v.k, 0.55),
+        x: size.w / 2 - q.cx * Math.max(v.k, 0.55),
+        y: size.h / 2 - q.cy * Math.max(v.k, 0.55),
+      });
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedId]);
+
+  // ---- 平移 / 缩放 / 点选 / 双指 ----
+  const pointersRef = useRef(new Map<number, XY>());
+  const dragRef = useRef<{
+    sx: number; sy: number; vx: number; vy: number;
+    nodeId: string | null; moved: boolean;
+    pinch?: { dist: number; cx: number; cy: number; view: typeof view };
+  } | null>(null);
+  const zoomAt = (cx: number, cy: number, factor: number) => {
+    const v = viewRef.current;
+    const k = Math.min(2.2, Math.max(0.12, v.k * factor));
+    setView({ k, x: cx - (cx - v.x) * (k / v.k), y: cy - (cy - v.y) * (k / v.k) });
   };
   useEffect(() => {
-    if (!autoFitRef.current) return;
-    const raf = requestAnimationFrame(() => {
-      if (autoFitRef.current) fitRef.current();
-    });
-    return () => cancelAnimationFrame(raf);
-  }, [dir, nodes.length]);
-  useEffect(() => {
-    const refit = () => {
-      if (autoFitRef.current) fitRef.current();
-    };
-    addEventListener('resize', refit);
     const el = wrapRef.current;
-    const ro = el && typeof ResizeObserver !== 'undefined'
-      ? new ResizeObserver(refit) : null;
-    if (el && ro) ro.observe(el);
-    return () => {
-      removeEventListener('resize', refit);
-      ro?.disconnect();
+    if (!el) return;
+    const onWheel = (e: WheelEvent) => {
+      if ((e.target as HTMLElement).closest('#graphTools')) return;
+      e.preventDefault();
+      cancelAnim();
+      markManual();
+      const rect = el.getBoundingClientRect();
+      zoomAt(e.clientX - rect.left, e.clientY - rect.top,
+        Math.exp(-e.deltaY * 0.0016));
     };
+    el.addEventListener('wheel', onWheel, { passive: false });
+    return () => el.removeEventListener('wheel', onWheel);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
-  const zoomBy = (f: number) => { markManual(); setView((v) => {
-    const el = wrapRef.current;
-    const cx = (el?.clientWidth ?? 600) / 2;
-    const cy = (el?.clientHeight ?? 400) / 2;
-    const k = Math.min(2.4, Math.max(0.2, v.k * f));
-    return { k, x: cx - (cx - v.x) * (k / v.k), y: cy - (cy - v.y) * (k / v.k) };
-  }); };
-  const posOf = (n: MemoryNode): XY => overrides[n.id] ?? base.get(n.id) ?? { x: 140, y: 320 };
-  const byId = new Map(nodes.map((n) => [n.id, n]));
+
+  const onPointerDown = (e: React.PointerEvent) => {
+    if ((e.target as HTMLElement).closest('#graphTools')) return;
+    cancelAnim();
+    (e.currentTarget as HTMLDivElement).setPointerCapture(e.pointerId);
+    pointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    const card = (e.target as HTMLElement).closest<HTMLElement>('[data-node-id]');
+    if (pointersRef.current.size === 2) {
+      const [a, b] = [...pointersRef.current.values()];
+      const rect = wrapRef.current!.getBoundingClientRect();
+      dragRef.current = {
+        sx: e.clientX, sy: e.clientY, vx: view.x, vy: view.y,
+        nodeId: null, moved: true,
+        pinch: {
+          dist: Math.hypot(a.x - b.x, a.y - b.y),
+          cx: (a.x + b.x) / 2 - rect.left, cy: (a.y + b.y) / 2 - rect.top,
+          view: viewRef.current,
+        },
+      };
+    } else {
+      dragRef.current = {
+        sx: e.clientX, sy: e.clientY, vx: view.x, vy: view.y,
+        nodeId: card?.dataset.nodeId ?? null, moved: false,
+      };
+    }
+  };
+  const onPointerMove = (e: React.PointerEvent) => {
+    const d = dragRef.current;
+    if (!d || !pointersRef.current.has(e.pointerId)) return;
+    pointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (d.pinch && pointersRef.current.size >= 2) {
+      const [a, b] = [...pointersRef.current.values()];
+      const rect = wrapRef.current!.getBoundingClientRect();
+      const dist = Math.hypot(a.x - b.x, a.y - b.y);
+      const cx = (a.x + b.x) / 2 - rect.left;
+      const cy = (a.y + b.y) / 2 - rect.top;
+      const v0 = d.pinch.view;
+      const k = Math.min(2.2, Math.max(0.12, v0.k * (dist / d.pinch.dist)));
+      markManual();
+      setView({
+        k,
+        x: cx - (d.pinch.cx - v0.x) * (k / v0.k),
+        y: cy - (d.pinch.cy - v0.y) * (k / v0.k),
+      });
+      return;
+    }
+    const dx = e.clientX - d.sx;
+    const dy = e.clientY - d.sy;
+    if (!d.moved && Math.hypot(dx, dy) < 4) return;
+    d.moved = true;
+    markManual();
+    setView((v) => ({ ...v, x: d.vx + dx, y: d.vy + dy }));
+  };
+  const onPointerUp = (e: React.PointerEvent) => {
+    const d = dragRef.current;
+    pointersRef.current.delete(e.pointerId);
+    if (!d) return;
+    if (pointersRef.current.size === 0) {
+      if (!d.moved && d.nodeId) onSelect?.(d.nodeId);
+      dragRef.current = null;
+    } else if (d.pinch) {
+      // 双指松一指：以剩余手指为新起点继续平移，不跳
+      const [rest] = [...pointersRef.current.values()];
+      dragRef.current = {
+        sx: rest.x, sy: rest.y, vx: viewRef.current.x, vy: viewRef.current.y,
+        nodeId: null, moved: true,
+      };
+    }
+  };
+
+  const zoomBy = (f: number) => {
+    markManual();
+    const v = viewRef.current;
+    const cx = (size.w || 600) / 2;
+    const cy = (size.h || 400) / 2;
+    const k = Math.min(2.2, Math.max(0.12, v.k * f));
+    animateTo({ k, x: cx - (cx - v.x) * (k / v.k), y: cy - (cy - v.y) * (k / v.k) });
+  };
+
+  // ---- 可见集裁剪（节点多时只渲染视口内 + 边距） ----
+  const cull = layout.visible.length > 140 && size.w > 0;
+  const viewRect = cull ? {
+    x0: (-view.x) / view.k - 340, y0: (-view.y) / view.k - 340,
+    x1: (size.w - view.x) / view.k + 340, y1: (size.h - view.y) / view.k + 340,
+  } : null;
+  const inView = (q: Placed) => !viewRect
+    || (q.x + CARD_W >= viewRect.x0 && q.x <= viewRect.x1
+      && q.y + CARD_H >= viewRect.y0 && q.y <= viewRect.y1);
+  const rendered = layout.visible.filter((n) => inView(layout.placed.get(n.id)!));
+  const renderedIds = useMemo(
+    () => new Set(rendered.map((n) => n.id)),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [layout, viewRect?.x0, viewRect?.y0, viewRect?.x1, viewRect?.y1]);
+  const edges = useMemo<EdgeSpec[]>(() => {
+    const out: EdgeSpec[] = [];
+    for (const n of layout.visible) {
+      const parentId = layout.treeParent.get(n.id);
+      if (!parentId) continue;
+      if (cull && !renderedIds.has(n.id) && !renderedIds.has(parentId)) continue;
+      const a = layout.placed.get(parentId)!;
+      const b = layout.placed.get(n.id)!;
+      const onPath = path.has(n.id) && path.has(parentId);
+      let d: string;
+      if (dir === 'lr') {
+        const x0 = a.x + CARD_W; const y0 = a.cy;
+        const x1 = b.x; const y1 = b.cy;
+        const c = Math.max(30, (x1 - x0) / 2);
+        d = `M${x0},${y0} C${x0 + c},${y0} ${x1 - c},${y1} ${x1},${y1}`;
+      } else {
+        const x0 = a.cx; const y0 = a.y + CARD_H;
+        const x1 = b.cx; const y1 = b.y;
+        const c = Math.max(30, (y1 - y0) / 2);
+        d = `M${x0},${y0} C${x0},${y0 + c} ${x1},${y1 - c} ${x1},${y1}`;
+      }
+      out.push({ id: n.id, d, onPath, dim: !!selectedId && !onPath });
+    }
+    return out;
+  }, [layout, dir, path, selectedId, cull, renderedIds]);
 
   if (!nodes.length) {
     return (
@@ -377,144 +887,81 @@ export function GraphCanvas({ nodes, selectedId, onSelect }: {
       </div>
     );
   }
+  const deepIds = layout.visible
+    .filter((n) => (layout.placed.get(n.id)?.depth ?? 0) >= 1
+      && (layout.kids.get(n.id)?.length ?? 0) > 0 && !collapsed.has(n.id))
+    .map((n) => n.id);
   return (
-    <div id="graphCanvas" ref={wrapRef}>
+    <div
+      id="graphCanvas" ref={wrapRef}
+      onPointerDown={onPointerDown} onPointerMove={onPointerMove}
+      onPointerUp={onPointerUp} onPointerCancel={onPointerUp}
+    >
       <div id="graphTools">
         <select
           value={dir} aria-label="布局方向"
-          onChange={(e) => { setDir(e.target.value as 'lr' | 'tb'); setOverrides({}); }}
+          onChange={(e) => setDir(e.target.value as 'lr' | 'tb')}
         >
-          <option value="lr">横向布局</option>
-          <option value="tb">纵向布局</option>
+          <option value="lr">横向树</option>
+          <option value="tb">纵向树</option>
         </select>
         <button
           className={`chip-btn${autoFit ? ' on' : ''}`} aria-pressed={autoFit}
           title={autoFit
-            ? '自动适配已开启：节点数/布局/窗口变化时自动 Fit，手动平移缩放后暂停'
-            : '适配视图：把全部节点缩放进画布并恢复自动适配（不改手动挪过的位置）'}
+            ? '自动适配已开启：节点/折叠/窗口变化时自动 Fit，手动平移缩放后暂停'
+            : '适配视图：整棵树缩放进画布并恢复自动适配'}
           onClick={restoreAutoFit}
         >Fit</button>
         <button
-          className="chip-btn" title="重置布局：恢复自动位置与缩放（之后不再自动 Fit，点 Fit 恢复）"
-          onClick={() => {
-            markManual();
-            setView({ x: 0, y: 0, k: 1 });
-            setOverrides({});
-          }}
-        >重置</button>
+          className="chip-btn" disabled={!collapsed.size}
+          title="展开全部折叠的子树"
+          onClick={() => setCollapsed(new Set())}
+        >展开全部</button>
+        <button
+          className="chip-btn" disabled={!deepIds.length}
+          title="只看前两层，深层子树折叠（点节点旁 +N 逐个展开）"
+          onClick={() => setCollapsed((prev) => new Set([...prev, ...deepIds]))}
+        >只看两层</button>
         <button className="chip-btn" aria-label="放大图谱" title="放大"
           onClick={() => zoomBy(1.25)}>＋</button>
         <button className="chip-btn" aria-label="缩小图谱" title="缩小"
           onClick={() => zoomBy(0.8)}>－</button>
-        <span className="graph-hint">拖空白平移 · 滚轮/按钮缩放 · 拖节点挪位</span>
+        <span className="graph-zoom">{Math.round(view.k * 100)}%</span>
+        <span className="graph-hint">
+          拖动平移 · 滚轮缩放 · 点节点看祖先链 · 双击折叠/展开
+        </span>
       </div>
-      <svg
-        id="graphSvg"
-        onPointerDown={(e) => {
-          dragRef.current = {
-            kind: 'pan', sx: e.clientX, sy: e.clientY, vx: view.x, vy: view.y,
-          };
-          (e.currentTarget as SVGSVGElement).setPointerCapture(e.pointerId);
-        }}
-        onPointerMove={(e) => {
-          const d = dragRef.current;
-          if (!d) return;
-          if (d.kind === 'pan') {
-            if (e.clientX !== d.sx || e.clientY !== d.sy) markManual();
-            setView((v) => ({ ...v, x: d.vx + e.clientX - d.sx, y: d.vy + e.clientY - d.sy }));
-          } else {
-            setOverrides((prev) => ({
-              ...prev,
-              [d.id]: {
-                x: d.ox + (e.clientX - d.sx) / view.k,
-                y: d.oy + (e.clientY - d.sy) / view.k,
-              },
-            }));
-          }
-        }}
-        onPointerUp={() => { dragRef.current = null; }}
-        onPointerCancel={() => { dragRef.current = null; }}
-        onWheel={(e) => {
-          markManual();
-          // 以光标为中心缩放，鼠标指着的节点不跑走
-          const rect = e.currentTarget.getBoundingClientRect();
-          const cx = e.clientX - rect.left;
-          const cy = e.clientY - rect.top;
-          setView((v) => {
-            const k = Math.min(2.4, Math.max(0.2,
-              v.k * (e.deltaY < 0 ? 1.1 : 0.9)));
-            return {
-              k,
-              x: cx - (cx - v.x) * (k / v.k),
-              y: cy - (cy - v.y) * (k / v.k),
-            };
-          });
+      <div
+        className="tree-world"
+        style={{
+          width: layout.bounds.w, height: layout.bounds.h,
+          transform: `translate(${view.x}px, ${view.y}px) scale(${view.k})`,
         }}
       >
-        <defs>
-          <marker id="mcArrow" viewBox="0 0 10 10" refX="9" refY="5"
-            markerWidth="7" markerHeight="7" orient="auto-start-reverse">
-            <path d="M0,0 L10,5 L0,10 z" fill="var(--line2)" />
-          </marker>
-        </defs>
-        <g transform={`translate(${view.x},${view.y}) scale(${view.k})`}>
-          {nodes.map((n) => {
-            const parent = n.parent ? byId.get(n.parent) : undefined;
-            if (!parent) return null;
-            const a = posOf(parent);
-            const b = posOf(n);
-            return (
-              <path
-                key={`e-${n.id}`} className="gedge"
-                d={dir === 'tb'
-                  ? `M${a.x},${a.y} C${a.x},${a.y + 70} ${b.x},${b.y - 70} ${b.x},${b.y}`
-                  : `M${a.x},${a.y} C${a.x + 90},${a.y} ${b.x - 90},${b.y} ${b.x},${b.y}`}
-              />
-            );
-          })}
-          {nodes.map((n) => {
-            const kind = kindClass(n);
-            const { x, y } = posOf(n);
-            const r = kind === 'origin' || kind === 'goal' ? 34 : 26;
-            return (
-              <g
-                key={n.id}
-                className={`gnode c-${kind}${n.id === selectedId ? ' sel' : ''}`}
-                transform={`translate(${x},${y})`}
-                onPointerDown={(e) => {
-                  e.stopPropagation();
-                  // 捕获指针：拖出画布再松手也不会让拖拽状态卡住，
-                  // 下次移动鼠标节点还跟着跑
-                  (e.currentTarget as SVGGElement).setPointerCapture(e.pointerId);
-                  onSelect?.(n.id);
-                  dragRef.current = {
-                    kind: 'node', id: n.id, sx: e.clientX, sy: e.clientY, ox: x, oy: y,
-                  };
-                }}
-              >
-                <title>{n.title}</title>
-                <circle r={r} />
-                {kind === 'break' && <text className="star" y={6}>★</text>}
-                <text className="kind" y={-(r + 22)}>
-                  {n.kind.split(' ')[0].toUpperCase()}
-                </text>
-                <text y={r + 20}>
-                  {n.title.length > 16 ? `${n.title.slice(0, 16)}…` : n.title}
-                </text>
-                {n.mistake && (
-                  <>
-                    <circle className="mk-badge" cx={r - 4} cy={-(r - 4)} r={9} />
-                    <text className="mk-bang" x={r - 4} y={-(r - 4) + 4.5}>!</text>
-                  </>
-                )}
-              </g>
-            );
-          })}
-        </g>
-      </svg>
+        <EdgeLayer
+          edges={edges} bounds={layout.bounds}
+          dir={dir} maxDepth={layout.maxDepth}
+        />
+        {rendered.map((n) => {
+          const q = layout.placed.get(n.id)!;
+          return (
+            <NodeCard
+              key={n.id} node={n} tag={tagOf.get(n.id) ?? 0}
+              x={q.x} y={q.y} dir={dir}
+              state={n.id === selectedId ? 'sel'
+                : path.has(n.id) ? 'path' : selectedId ? 'dim' : 'plain'}
+              hasKids={(layout.kids.get(n.id)?.length ?? 0) > 0}
+              isCollapsed={collapsed.has(n.id)}
+              hiddenCount={layout.descCount.get(n.id) ?? 0}
+              onToggle={toggle} onSelect={select}
+            />
+          );
+        })}
+      </div>
     </div>
   );
 }
+
 
 export interface ChainConsoleProps {
   /** 当前会话 id：切换时清跨会话残留（删除确认/Hint/语义草稿等） */
