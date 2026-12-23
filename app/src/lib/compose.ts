@@ -41,7 +41,7 @@ export async function readAttachment(file: File): Promise<Attachment> {
       r.onerror = () => reject(new Error(`图片「${file.name}」没读出来`));
       r.readAsDataURL(file);
     });
-    return { id, name: file.name, size: file.size, kind, dataUrl };
+    return { id, name: file.name, size: file.size, mtime: file.lastModified, kind, dataUrl };
   }
   // 只读上限附近字节：几百 MB 文本文件不全量进内存再截断。
   // 按字节多读 4 倍给多字节字符留量，字符口径仍卡 ATTACH_TEXT_MAX
@@ -52,7 +52,7 @@ export async function readAttachment(file: File): Promise<Attachment> {
   const truncated = raw.length > ATTACH_TEXT_MAX
     || file.size > ATTACH_TEXT_MAX * 4;
   return {
-    id, name: file.name, size: file.size, kind, truncated,
+    id, name: file.name, size: file.size, mtime: file.lastModified, kind, truncated,
     content: truncated ? raw.slice(0, ATTACH_TEXT_MAX) : raw,
   };
 }

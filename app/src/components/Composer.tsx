@@ -141,10 +141,23 @@ function persistDrafts() {
     } catch { /* 存不了只影响重启恢复，本次会话内 Map 仍在 */ }
   }
 }
+let persistTimer: ReturnType<typeof setTimeout> | null = null;
+function flushDrafts() {
+  if (persistTimer) { clearTimeout(persistTimer); persistTimer = null; }
+  persistDrafts();
+}
+if (typeof window !== 'undefined') {
+  window.addEventListener('beforeunload', flushDrafts);
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') flushDrafts();
+  });
+}
 function setDraft(key: string, d: Draft) {
   if (d.text || d.attachments.length) drafts.set(key, d);
   else drafts.delete(key);
-  persistDrafts();
+  // 打字每字全量序列化会卡：300ms 防抖落盘，关窗/切后台 flush
+  if (persistTimer) clearTimeout(persistTimer);
+  persistTimer = setTimeout(flushDrafts, 300);
 }
 
 export default function Composer(p: ComposerProps) {
@@ -178,7 +191,7 @@ export default function Composer(p: ComposerProps) {
   const [fileMentions, setFileMentions] = useState<MentionItem[]>([]);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
-  const fileMentionsLoaded = useRef(false);
+  const fileMentionsLoaded = useRef(0);
   const [menu, setMenu] = useState<'perm' | 'model' | null>(null);
   // 模型菜单二级行（DSH 式）：模型 › / 推理等级 › 点开才展开子列表
   const [menuSub, setMenuSub] = useState<'model' | 'effort' | null>(null);
@@ -508,13 +521,16 @@ export default function Composer(p: ComposerProps) {
       return;
     }
     const added: Attachment[] = [];
-    const seen = new Set(attachments.map((a) => `${a.name}|${a.size}`));
+    const seen = new Set<string>();
     for (const f of list.slice(0, room)) {
-      if (seen.has(`${f.name}|${f.size}`)) {
+      const batchKey = `${f.name}|${f.size}|${f.lastModified}`;
+      const dupExisting = attachments.some((a) => a.name === f.name && a.size === f.size
+        && a.mtime === f.lastModified);
+      if (seen.has(batchKey) || dupExisting) {
         p.onNotice?.(`「${f.name}」已经附加过了，不重复添加`);
         continue;
       }
-      seen.add(`${f.name}|${f.size}`);
+      seen.add(batchKey);
       try { added.push(await readAttachment(f)); }
       catch (e) { p.onNotice?.(e instanceof Error ? e.message : String(e)); }
     }
@@ -538,14 +554,14 @@ export default function Composer(p: ComposerProps) {
     .filter((m) => !atQuery || m.label.toLowerCase().includes(atQuery.toLowerCase()))
     .slice(0, 9);
   const updateAtMenu = (value: string, caret: number) => {
-    const m = value.slice(0, caret).match(/@([^\s@]*)$/);
+    const m = value.slice(0, caret).match(/(?:^|[\s，。；：、（【])@([^\s@]*)$/);
     if (!m) { setAtQuery(null); return; }
     setAtQuery(m[1]);
     setAtIndex(0);
-    if (!fileMentionsLoaded.current && p.onLoadFileMentions) {
-      fileMentionsLoaded.current = true;
+    if (Date.now() - fileMentionsLoaded.current > 15000 && p.onLoadFileMentions) {
+      fileMentionsLoaded.current = Date.now();
       p.onLoadFileMentions().then(setFileMentions).catch(() => {
-        fileMentionsLoaded.current = false;
+        fileMentionsLoaded.current = 0;
         p.onNotice?.('工作区文件列表没读出来，@ 引用暂时只有会话和记忆');
       });
     }
@@ -663,19 +679,26 @@ export default function Composer(p: ComposerProps) {
     { enabled: confirmFull, capture: true });
   useEscape(() => closeGate(), { enabled: !!gate && !confirmFull, capture: true });
   const [rollingBack, setRollingBack] = useState(false);
+  const [confirmRollback, setConfirmRollback] = useState(false);
   const rollback = async () => {
     if (rollingBack) return;
     if (text.trim() || attachments.length) {
       p.onNotice?.('输入框里有草稿，先发送或清空再回退，草稿不会被覆盖');
       return;
     }
+    const startKey = draftKeyRef.current;
     setRollingBack(true);
     try {
       const original = await p.onRollback?.();
       if (original != null) {
-        setText(original);
-        setOptNote(null);
-        inputRef.current?.focus();
+        if (draftKeyRef.current === startKey) {
+          setText(original);
+          setOptNote(null);
+          inputRef.current?.focus();
+        } else {
+          setDraft(startKey, { text: original, attachments: [] });
+          p.onNotice?.('已回退，原文放回了刚才那个对话的草稿里');
+        }
       }
     } finally { setRollingBack(false); }
   };
@@ -934,7 +957,7 @@ export default function Composer(p: ComposerProps) {
           <button
             id="rollbackBtn" type="button" disabled={rollingBack}
             title="回退上一轮：撤下上一条发送并把原文放回输入框"
-            onClick={() => void rollback()}
+            onClick={() => { if (text.trim() || attachments.length) { p.onNotice?.('输入框里有草稿，先发送或清空再回退，草稿不会被覆盖'); return; } setConfirmRollback(true); }}
           >
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor"
               strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
@@ -1140,6 +1163,17 @@ export default function Composer(p: ComposerProps) {
         </div>
       )}
 
+      {confirmRollback && (
+        <div className="mc-dlg" onPointerDown={(e) => { if (e.target === e.currentTarget) { setConfirmRollback(false); focusInput(); } }}>
+          <div className="mc-card">
+            <h3>回退上一轮？上一条发送会撤下、原文放回输入框；助手回复和当时带的附件不会恢复。</h3>
+            <div className="mc-btns">
+              <button className="mc-cancel" autoFocus onClick={() => { setConfirmRollback(false); focusInput(); }}>取消</button>
+              <button className="mc-danger" onClick={() => { setConfirmRollback(false); void rollback(); }}>确认回退</button>
+            </div>
+          </div>
+        </div>
+      )}
       {confirmFull && (
         <div className="mc-dlg" onClick={() => { setConfirmFull(false); focusInput(); }}>
           <div className="mc-card" onClick={(e) => e.stopPropagation()}>

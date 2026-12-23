@@ -117,6 +117,7 @@ export default function ProviderSettings() {
   // 关闭设置前由守卫注册表拦下确认；保存成功表单关闭即清 dirty
   const formBaseline = useRef('');
   const openForm = (mode: 'catalog' | 'custom') => {
+    lastSig.current = '';
     setCancelArmed(false);
     setError(null);
     setConn(null);
@@ -127,6 +128,7 @@ export default function ProviderSettings() {
   };
 
   const openEdit = (p: Provider, keep?: Partial<FormState>) => {
+    lastSig.current = '';
     setCancelArmed(false);
     setError(null);
     setConn(null);
@@ -156,6 +158,7 @@ export default function ProviderSettings() {
   // 取消永远可点：请求在途也不把用户锁在表单里。在途结果靠序号作废，
   // 保存若已发出仍会落库并以通知如实告知，不会关掉之后新开的表单。
   const closeForm = () => {
+    lastSig.current = '';
     setCancelArmed(false);
     reqSeq.current++;
     releaseBusy();
@@ -398,11 +401,25 @@ export default function ProviderSettings() {
     }
     // 写已成功：刷新列表失败不许报「保存失败」，分开如实提示
     let refreshErr = '';
+    const prevModel = s.modelId;
     try { await s.refreshProviders(); } catch (e) { refreshErr = errText(e); }
+    // 保存后自动选好模型，免得关设置发消息才发现未接入；
+    // 编辑把当前模型取消勾选时明确提示，不静默变未选
+    let modelNote = '';
+    if (!refreshErr) {
+      const now = useAppStore.getState();
+      if (!now.modelId && models.length) {
+        now.setModel(`${id} / ${models[0]}`);
+        modelNote = prevModel
+          ? `；之前选的模型不在列表里了，已自动改选 ${models[0]}`
+          : `；已自动选好模型 ${models[0]}，可以直接对话`;
+      }
+    }
     if (formKeyRef.current === key) setForm(null);
     s.showNotice((saved.keyStored
       ? `已保存 ${id}，密钥存本地凭据文件（不进数据库）`
       : `已保存 ${id}${editing?.keyTail ? '，密钥未改动' : '（还没存密钥，对话前记得补）'}`)
+      + modelNote
       + (refreshErr
         ? `；但提供商列表没刷新出来（${refreshErr}），重新打开设置再看，别重复保存`
         : ''));
@@ -440,7 +457,8 @@ export default function ProviderSettings() {
     setShowKey(false);
     setConn(null);
     setError(null);
-    set({ mode, fetched: null, apiKey: '', modelsText: '' });
+    set({ mode, fetched: null, apiKey: '', modelsText: '', baseUrl: '', name: '', customId: '' });
+    lastSig.current = '';
   };
 
   return (
@@ -583,10 +601,12 @@ export default function ProviderSettings() {
                     // 模型 ID 也属于上一家，一并清空免得存到新提供商名下
                     if (form.apiKey || form.modelsText) {
                       setConn({ text: '已切换提供商，之前填的密钥和模型已清空，填这个提供商的密钥后会自动拉取模型' });
-                      set({ pick: e.target.value, fetched: null, apiKey: '', modelsText: '' });
+                      lastSig.current = '';
+                      set({ pick: e.target.value, fetched: null, apiKey: '', modelsText: '', baseUrl: '', name: '' });
                     } else {
                       setConn(null);
-                      set({ pick: e.target.value, fetched: null, modelsText: '' });
+                      lastSig.current = '';
+                      set({ pick: e.target.value, fetched: null, modelsText: '', baseUrl: '', name: '' });
                     }
                   }}
                 >

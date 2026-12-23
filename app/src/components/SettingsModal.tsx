@@ -84,6 +84,22 @@ export default function SettingsModal(p: SettingsModalProps) {
   useEffect(() => {
     if (!p.open) return;
     const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Tab') {
+        // 焦点陷阱：Tab 只在设置弹窗内循环，不落到后面输入框误发
+        const root = document.getElementById('setMask');
+        if (!root) return;
+        const els = [...root.querySelectorAll<HTMLElement>(
+          'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])')]
+          .filter((el) => el.offsetParent !== null);
+        if (!els.length) return;
+        const idx = els.indexOf(document.activeElement as HTMLElement);
+        const next = e.shiftKey
+          ? els[idx <= 0 ? els.length - 1 : idx - 1]
+          : els[idx === els.length - 1 || idx < 0 ? 0 : idx + 1];
+        e.preventDefault();
+        next.focus();
+        return;
+      }
       if (e.key !== 'Escape') return;
       if (confirmRef.current) {
         e.preventDefault();
@@ -130,7 +146,7 @@ export default function SettingsModal(p: SettingsModalProps) {
   if (!p.open) return null;
   return (
     <>
-    <div className="mask show" id="setMask" onClick={requestClose}>
+    <div className="mask show" id="setMask" onPointerDown={(e) => { if (e.target === e.currentTarget) requestClose(); }}>
       <div className="modal" onClick={(e) => e.stopPropagation()}>
         <div className="set-shell">
           <nav className="set-nav">

@@ -404,7 +404,7 @@ export default function AccountSettings() {
           <div className="mc-card" onClick={(e) => e.stopPropagation()}>
             <h3>清除本机偏好？主题、设置偏好、MCP/Skill 作用域、意见反馈
               与登录标记会被清掉并刷新界面；对话、记忆、账号与模型配置
-              在本地服务里，不受影响。</h3>
+              在本地服务里，不受影响；未发送草稿也会保留。</h3>
             <div className="mc-btns">
               <button className="mc-cancel" autoFocus onClick={() => setConfirmClear(false)}>
                 取消
@@ -414,7 +414,7 @@ export default function AccountSettings() {
                 onClick={() => {
                   try {
                     Object.keys(localStorage)
-                      .filter((k) => k.startsWith('memchain-'))
+                      .filter((k) => k.startsWith('memchain-') && k !== 'memchain-drafts-v1')
                       .forEach((k) => localStorage.removeItem(k));
                   } catch { /* 存取不了也照样刷新 */ }
                   location.reload();

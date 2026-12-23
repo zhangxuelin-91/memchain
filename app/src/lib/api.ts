@@ -102,7 +102,7 @@ async function probeConnection(): Promise<void> {
   if (connProbing) return;
   connProbing = true;
   try {
-    const h = await (connProbe ?? (() => health(2500)))();
+    const h = await (connProbe ?? (() => health(4500)))();
     connAttempt = 0;
     emitConn('online', h);
   } catch {
@@ -284,6 +284,7 @@ export async function api<T>(path: string, init?: ApiInit): Promise<T> {
     if (text.trim()) {
       try { data = JSON.parse(text) as ApiBody; } catch { data = null; }
     }
+    noteReachable(); // 收到 HTTP 响应即证明 sidecar 在，错误不等于断连
     if (!r.ok || (data && data.ok === false)) {
       const snippet = !data && text.trim()
         ? `：${text.trim().replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').slice(0, 120)}`
@@ -395,7 +396,7 @@ export function modelsOf(providers: Provider[]): ModelOption[] {
 
 // ---------- 接口 ----------
 
-export async function health(timeoutMs = 3000): Promise<Health> {
+export async function health(timeoutMs = 4500): Promise<Health> {
   const c = new AbortController();
   const t = setTimeout(() => c.abort(), timeoutMs);
   try {
@@ -475,7 +476,7 @@ export async function listNodes(sessionId: string): Promise<MemoryNode[]> {
 
 /** 从已落库消息提炼记忆节点（extract 读 messages 表，调用前消息须先落库） */
 export async function extractMemory(sessionId: string): Promise<number> {
-  const d = await post<{ created: number }>('/api/memory/extract', { sessionId });
+  const d = await post<{ created: number }>('/api/memory/extract', { sessionId }, 130_000);
   return d.created ?? 0;
 }
 
@@ -1090,12 +1091,14 @@ export async function importPluginTarballBytes(
       '这个文件不是 gzip 压缩的 .tgz（魔数不对），'
       + 'zip 包请先解压后用「本地插件文件夹」导入', 400);
   }
-  return dedupeInflight(`plugin-tarball:${source}:${bytes.length}`, async () => {
+  const sample = [...bytes.subarray(0, 64), ...bytes.subarray(-64)]
+    .reduce((h, b) => ((h * 31 + b) >>> 0), 7);
+  return dedupeInflight(`plugin-tarball:${source}:${bytes.length}:${sample}`, async () => {
     const d = await post<Row>('/api/plugins/import-tarball', {
       dataBase64: bytesToBase64(bytes),
       source,
       category: category || undefined,
-    });
+    }, 190_000);
     return toImportResult(d);
   });
 }
@@ -1271,7 +1274,7 @@ export async function saveMcpServers(servers: McpServer[]): Promise<number> {
 
 /** 真启动 MCP 服务器做 initialize 握手，成功返回 sidecar 的连接信息 */
 export async function testMcpServer(sv: McpServer): Promise<string> {
-  const d = await post<{ hint?: string }>('/api/mcp/test', sv);
+  const d = await post<{ hint?: string }>('/api/mcp/test', sv, 70_000);
   return str(d.hint) || '连接成功';
 }
 
@@ -1750,7 +1753,7 @@ export async function organizeShare(args: {
   sessionIds: string[]; groupId?: string; name?: string;
 }): Promise<ShareOrganizeResult> {
   const d = await post<{ group: Row; sharedNodes: Row[]; extracted?: number; deduped?: number }>(
-    '/api/share/organize', args);
+    '/api/share/organize', args, 130_000);
   const g = d.group ?? {};
   return {
     group: {

@@ -35,6 +35,7 @@ export interface SidebarProps {
   /** 头像菜单（单文件 v32）：登录/设置/反馈/退出 */
   /** 小屏抽屉打开态（≤720px 由 App 顶栏按钮/遮罩控制） */
   drawerOpen?: boolean;
+  generatingId?: string | null;
   accountEmail?: string | null;
   onAvatarAction?: (action: 'login' | 'settings' | 'feedback' | 'logout') => void;
 }
@@ -72,7 +73,7 @@ export default function Sidebar({
   userName = '未登录', userSub = '本地模式 · 数据在本机',
   teamActive = false, onNew, onSelect, onOpenPanel, onOpenSettings, onContextMenu, onAltSelect,
   selectedIds = [], onSelectionChange, onShareSelected, shareNameOf,
-  drawerOpen = false, accountEmail = null, onAvatarAction,
+  drawerOpen = false, generatingId = null, accountEmail = null, onAvatarAction,
 }: SidebarProps) {
   const [query, setQuery] = useState('');
   const [showArchived, setShowArchived] = useState(false);
@@ -331,6 +332,7 @@ export default function Sidebar({
                 <b style={kids > 0 ? { paddingLeft: 18 } : undefined}>
                   {s.parent && depth === 0 ? `子对话 · ${s.title || '未命名对话'}`
                     : s.title || '未命名对话'}
+                  {generatingId === s.id && <span className="fold-count" title="正在生成回复">生成中…</span>}
                   {folded && <span className="fold-count">{kids} 个子对话</span>}
                   {shareNameOf?.(s.id) && (
                     <span className="share-badge" title={`记忆共享：${shareNameOf(s.id)}`}>

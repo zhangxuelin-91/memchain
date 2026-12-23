@@ -1,8 +1,8 @@
 {
-  "version": "0.3.49",
-  "packageUrl": "package-0.3.49.json",
-  "sha256": "db1433241bbd8822f702d963b3496fd8de18cce212084284e128e5e0b348ffec",
-  "notes": "热更新：更新通道同步真值/重新检测不丢草稿/草稿持久化/目标条自动设定/推理等级两级菜单",
+  "version": "0.3.50",
+  "packageUrl": "package-0.3.50.json",
+  "sha256": "733a0ea01de41d5f442a14cfcfe0316d50c0958f4cb592afdc112988e8dd8426",
+  "notes": "热更新：密钥防发错家/回退确认/生成中标识/草稿防抖/设置焦点陷阱/sidecar分帧与超时对齐/版本真值",
   "installer": {
     "version": "0.3.34",
     "url": "https://github.com/zhangxuelin-91/memchain/releases/download/v0.3.34/MemChain_0.3.34_x64-setup.exe",

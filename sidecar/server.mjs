@@ -121,7 +121,7 @@ const dataDir = resolve(dunce(process.env.MEMCHAIN_DATA_DIR) || join(here, '..',
 const dbPath = join(dataDir, 'memchain.db');
 const credPath = join(dataDir, 'credentials.json');
 const port = +(process.env.MEMCHAIN_PORT || 17890);
-const VERSION = '0.3.48';
+const VERSION = '0.3.50';
 // 默认工作区：壳传 MEMCHAIN_WORKSPACE=AppData/workspace 并预创建；
 // 无壳直跑时回退应用根 workspace。目录建不出来（被同名文件占、权限、
 // 只读安装目录）时退到数据目录下 workspace 再退用户目录，宁可换个
@@ -151,8 +151,12 @@ process.on('uncaughtException', e => { console.error('本地服务未捕获异�
 process.on('unhandledRejection', e => { console.error('本地服务未处理拒绝（继续运行）：', e); });
 
 function json(res, code, obj) {
-  res.writeHead(code, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
-  res.end(JSON.stringify(obj));
+  if (res.destroyed || res.writableEnded) return;
+  const safe = Number.isInteger(code) && code >= 100 && code <= 599 ? code : 500;
+  try {
+    res.writeHead(safe, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
+    res.end(JSON.stringify(obj ?? { ok: false, hint: '操作失败' }));
+  } catch { /* 前端已断连，响应无处可送 */ }
 }
 async function bodyJson(req, maxChars = 3e7) {
   const chunks = []; let bytes = 0;
@@ -204,9 +208,12 @@ function ensureCore(ch) {
     while ((i = ch.buf.indexOf('\n')) >= 0) {
       const line = ch.buf.slice(0, i); ch.buf = ch.buf.slice(i + 1);
       const w = ch.waiters[0]; if (!w) continue;
-      let parsed; try { parsed = JSON.parse(line); }
-      catch { ch.waiters.shift(); clearTimeout(w.timer); w.reject(new Error('Rust 核心返回异常：' + line.slice(0, 200))); continue; }
-      if (w.onEvent && parsed.event && parsed.event !== 'done' && parsed.event !== 'error') { w.onEvent(parsed); continue; }
+      let parsed; try { parsed = JSON.parse(line); } catch { continue; }
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue;
+      if (parsed.event && parsed.event !== 'done' && parsed.event !== 'error') {
+        if (w.onEvent) w.onEvent(parsed);
+        continue; // 事件行不消费 waiter，真终局还在后面
+      }
       ch.waiters.shift(); clearTimeout(w.timer); w.resolve(parsed);
     }
   });
@@ -219,6 +226,8 @@ function ensureCore(ch) {
     for (const w of ws) { clearTimeout(w.timer); w.reject(e || new Error('Rust 核心进程已退出')); }
   };
   c.on('error', die);
+  c.stdin.on('error', die);
+  c.stdout.on('error', die);
   c.on('close', () => die(new Error('Rust 核心进程已退出')));
   c.stderr.on('data', () => {});
   return c;
@@ -385,7 +394,9 @@ async function coreData(op, payload = {}, opts = {}) {
   try {
     r = await callCore({ ...clean, ...ctx }, opts.timeout, opts.onEvent, opts.channel);
   } catch (e) {
-    return { status: 502, body: { ok: false, reason: 'core_error',
+    const reason = /排队等待超时/.test(e.message) ? 'core_queue_timeout'
+      : /响应超时/.test(e.message) ? 'core_timeout' : 'core_exited';
+    return { status: 502, body: { ok: false, reason,
       hint: scrubVerbatimText('Rust 核心响应异常：' + e.message) } };
   }
   if (!r.ok) {
@@ -504,7 +515,7 @@ const ROUTES = [
   ['GET', '/api/memory/nodes', 'nodes.list', c => ({ sessionId: c.q.get('sessionId') })], ['POST', '/api/memory/nodes', 'nodes.create', 'body'],
   ['PATCH', '/api/memory/nodes/:id', 'nodes.patch', 'param!+body'],
   ['DELETE', '/api/memory/nodes/:id', 'nodes.delete', 'param!'],
-  ['POST', '/api/memory/extract', 'memory.extractSession', 'body', { outdatedWhat: '记忆提炼' }],
+  ['POST', '/api/memory/extract', 'memory.extractSession', 'body', { timeout: 120000, outdatedWhat: '记忆提炼' }],
   ['POST', '/api/memory/semantic-edit', 'memory.semanticEdit', 'body', { timeout: 180000, outdatedWhat: '记忆总结' }],
   ['GET', '/api/memory/mistakes', 'mistakes.list', c => ({ q: c.q.get('q') || '', sessionId: c.q.get('sessionId') })],
   ['POST', '/api/memory/mistakes', 'mistakes.create', 'body'],
@@ -542,16 +553,17 @@ const ROUTES = [
   ['PUT', '/api/plugins/profile', 'plugins.profile.put', 'body'],
   ['POST', '/api/plugins/load-profile', 'plugins.loadProfile', 'body?', { timeout: 300000 }],
   ['POST', '/api/plugins/load', 'plugin.load',
-    async c => { const b = await bodyJson(c.req); return { code: b.code, config: b.config || {} }; }],
+    async c => { const b = await bodyJson(c.req); return { code: b.code, config: b.config || {} }; },
+    { timeout: 60000 }],
   ['GET', '/api/plugins/:name/client', 'plugins.client', 'param!'],
   ['DELETE', '/api/plugins/:name', 'plugins.delete', 'param!'],
   ['PATCH', '/api/plugins/:name', 'plugins.patch', 'param!+body'],
   ['GET', '/api/state', 'state.get'], ['PUT', '/api/state', 'state.put', 'body'],
-  ['POST', '/api/share/organize', 'share.organize', 'body'],
+  ['POST', '/api/share/organize', 'share.organize', 'body', { timeout: 120000 }],
   ['DELETE', '/api/share/:id', 'share.delete', 'param!'],
   ['GET', '/api/share/groups', 'share.groups'],
   ['GET', '/api/tasks', 'tasks.get'], ['PUT', '/api/tasks', 'tasks.put', 'body'],
-  ['GET', '/api/tasks/fires', 'tasks.fires', c => ({ since: +(c.q.get('since') || 0) })],
+  ['GET', '/api/tasks/fires', 'tasks.fires', c => ({ since: Math.max(0, Math.trunc(+c.q.get('since')) || 0) })],
   ['GET', '/api/update/check', 'update.check', undefined, { timeout: 90000 }],
   ['GET', '/api/update/status', 'update.status'],
   // 大改安装包下载+启动（core 只认 manifest 同步信息；长下载走 update 通道不堵业务）
@@ -564,7 +576,7 @@ const ROUTES = [
   ['POST', '/api/team/create', 'team.create', 'body?'],
   ['POST', '/api/team/join', 'team.join', 'body'],
   ['POST', '/api/team/push', 'team.push', 'body'],
-  ['GET', '/api/team/pull', 'team.pull', c => ({ code: c.q.get('code') || '', since: +(c.q.get('since') || 0) })],
+  ['GET', '/api/team/pull', 'team.pull', c => ({ code: c.q.get('code') || '', since: Math.max(0, Math.trunc(+c.q.get('since')) || 0) })],
   ['POST', '/api/team/sync-from', 'team.syncFrom', 'body', { timeout: 30000 }],
   ['POST', '/api/team/mirror', 'team.mirror', 'body', { timeout: 30000 }],
   // Skill / MCP / 更新渠道读（渠道写在特殊路由：切换后补跑一轮）
@@ -575,7 +587,7 @@ const ROUTES = [
   ['GET', '/api/mcp/servers', 'mcp.servers.get'],
   ['PUT', '/api/mcp/servers', 'mcp.servers.put', 'body'],
   ['POST', '/api/mcp/test', 'mcp.test',
-    async c => ({ ...await bodyJson(c.req), clientVersion: VERSION })],
+    async c => ({ ...await bodyJson(c.req), clientVersion: VERSION }), { timeout: 60000 }],
   ['GET', '/api/update/channel', 'update.channel.get'],
 ].map(([method, pattern, op, payload, opts]) => {
   const names = [];
@@ -618,7 +630,7 @@ async function dispatchRoute(req, res, path, method, url) {
     const spec = r.payload; let payload;
     if (typeof spec === 'function') payload = await spec({ req, url, q: url.searchParams, p });
     else if (spec === 'body') payload = { body: await bodyJson(req) };
-    else if (spec === 'body?') payload = { body: await bodyJson(req).catch(() => ({})) };
+    else if (spec === 'body?') payload = { body: await bodyJson(req) };
     else if (typeof spec === 'string' && spec.startsWith('param')) {
       const key = r.names[0];
       payload = { [key]: p[key] };
@@ -675,15 +687,15 @@ const server = createServer({ maxHeaderSize: 65536 }, async (req, res) => {
     // （与既有方法不匹配口径一致），不拿写方法探活/触发 core
     if (path === '/api/health' && method === 'GET') {
       const { status, body } = await coreData('app.health',
-        { instance: process.env.MEMCHAIN_INSTANCE || '' }, { timeout: 2500, channel: 'aux' });
+        { instance: process.env.MEMCHAIN_INSTANCE || '' }, { timeout: 1500, channel: 'aux' });
       if (status === 200 && body.body)
         return json(res, 200, { ...body.body, workspace: workspaceRoot,
           pid: process.pid, core: true });
       // core 缺失/太旧时健康检查仍如实回报（界面据此提示重装）
       return json(res, 200, { ok: true, app: 'memchain', version: VERSION, codeVersion: VERSION,
         dbRecovered: null, pid: process.pid, instance: process.env.MEMCHAIN_INSTANCE || '',
-        workspace: workspaceRoot, updateSource: true, channel: 'debug', mail: false,
-        core: !!coreBin() });
+        workspace: workspaceRoot, updateSource: null, channel: null, mail: null,
+        degraded: true, core: !!coreBin() });
     }
 
     // 队长机局域网地址：网卡枚举只有 sidecar 进程看得见，拍平
@@ -782,7 +794,7 @@ const server = createServer({ maxHeaderSize: 65536 }, async (req, res) => {
     }
     if (path === '/api/update/rollback' && method === 'POST') {
       const out = await manualUpdateRoute(res, 'update.rollbackRoute',
-        { body: await bodyJson(req).catch(() => ({})) },
+        { body: await bodyJson(req) },
         { timeout: 180000, channel: 'update', outdatedWhat: '更新回滚' });
       if (out && out.needRestart) restartSelf();
       return;

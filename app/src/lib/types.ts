@@ -224,6 +224,8 @@ export interface Attachment {
   id: string;
   name: string;
   size: number;
+  /** 文件修改时间，附件判重用（同名同大小不同文件不误判） */
+  mtime?: number;
   kind: 'text' | 'image';
   /** 文本附件正文（截断后），发送时拼进消息并存入工作区 attachments/ */
   content?: string;

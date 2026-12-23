@@ -152,6 +152,8 @@ export interface AppState {
   loading: boolean;
   /** 正在生成回复（流式中或降级处理中） */
   busy: boolean;
+  /** 正在生成的对话 id（左栏标识/切对话提示用） */
+  generatingId: string | null;
   /** 当前 toast 文案（自绘 .toast，不用浏览器原生弹窗）；null=无提示 */
   notice: string | null;
   /** 排队等着显示的 toast（不含当前条），按先后顺序逐条显示 */
@@ -508,6 +510,7 @@ export const useAppStore = create<AppState>()((set, get) => {
     slc: null,
     loading: false,
     busy: false,
+    generatingId: null,
     notice: null,
     noticeQueue: [],
     theme: lsGet(LS.theme) === 'dark' ? 'dark' : 'light',
@@ -650,7 +653,13 @@ export const useAppStore = create<AppState>()((set, get) => {
       const text = raw.trim();
       if (!text && attachments.length === 0) return Promise.resolve(false);
       const st = get();
-      if (st.busy) { showNotice('上一条还在生成，等它回完再发。'); return Promise.resolve(false); }
+      if (st.busy) {
+        const gt = st.sessions.find((x) => x.id === st.generatingId)?.title;
+        showNotice(gt && st.generatingId !== st.activeId
+          ? `「${gt}」还在生成，点左栏那个对话可跳回去看；等它回完再发。`
+          : '上一条还在生成，等它回完再发。');
+        return Promise.resolve(false);
+      }
       if (st.conn !== 'online') {
         showNotice('本地服务未连接，消息还没发出去（输入已保留）。连上 sidecar 后再发送。');
         return Promise.resolve(false);
@@ -680,6 +689,7 @@ export const useAppStore = create<AppState>()((set, get) => {
           }
           const sid = sess.id;
           generatingSid = sid;
+          set({ generatingId: sid });
           const slot = get().multi.enabled ? get().multi.slots[0] : get().modelId;
 
           // 2) 优化在输入框内完成（停顿自动优化、可改可还原，Composer 负责）；
@@ -884,7 +894,7 @@ export const useAppStore = create<AppState>()((set, get) => {
         } finally {
           if (chatAbort === abort) chatAbort = null;
           generatingSid = null;
-          set({ busy: false });
+          set({ busy: false, generatingId: null });
         }
       })();
       return accepted;

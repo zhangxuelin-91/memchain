@@ -1038,6 +1038,7 @@ export default function App() {
               : s.conn === 'checking' ? '正在连接本地服务…' : '本地服务未连接'}
           teamActive={!!s.team}
           drawerOpen={drawer === 'left'}
+          generatingId={s.generatingId}
           onNew={() => { setDrawer(null); void s.newSession(); }}
           onSelect={(id) => { setDrawer(null); void s.selectSession(id); }}
           onOpenPanel={(panel) => { setDrawer(null); s.setPanel(panel); }}
