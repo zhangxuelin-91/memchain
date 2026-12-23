@@ -2,7 +2,7 @@
 // 把本机对话/记忆快照发布到房间；成员填队长机地址+邀请码，经本机
 // sidecar 代理登记加入并拉取镜像（只读展示，导入才落本机，不冒充
 // 本机数据）。房间状态落队长机本地库，队长重启软件后自动恢复，邀请码不变。
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import * as api from '../lib/api';
 import type { TeamEvent, TeamSnapshot, TeamSnapshotSession } from '../lib/types';
 import { useAppStore } from '../store/useAppStore';
@@ -17,6 +17,100 @@ function isSnapshot(payload: unknown): payload is TeamSnapshot {
   return !!p && p.kind === 'snapshot' && Array.isArray(p.sessions);
 }
 
+type LanState =
+  | { status: 'loading' }
+  | { status: 'ok'; info: api.TeamLanInfo }
+  | { status: 'error'; message: string };
+
+/** 队长机局域网地址块：可复制地址 + 同一 WiFi 提示；查不到
+ * 如实给 ipconfig 手查指引，不编地址。code 有值时（已建房）
+ * 多一个「复制地址+邀请码」整段发给成员。 */
+function LanAddressBlock({ lan, code, onRefresh, showNotice }: {
+  lan: LanState;
+  code?: string;
+  onRefresh: () => void;
+  showNotice: (msg: string) => void;
+}) {
+  const copy = (text: string, okMsg: string) => {
+    void copyText(text).then((ok) => showNotice(
+      ok ? okMsg : `复制失败，手动记下：${text}`));
+  };
+  if (lan.status === 'loading') {
+    return <p className="mp-intro" role="status">正在检测本机局域网地址…</p>;
+  }
+  if (lan.status === 'error') {
+    return (
+      <div>
+        <div className="form-err" role="alert">
+          局域网地址没检测出来：{lan.message}。也可以按 Win+R 输入 cmd
+          回车，运行 ipconfig，看 WLAN/以太网下的 IPv4 地址，
+          拼成 http://该地址:17890 发给成员。
+        </div>
+        <button className="btn-line" onClick={onRefresh}>重新检测</button>
+      </div>
+    );
+  }
+  const { addresses, hint } = lan.info;
+  if (addresses.length === 0) {
+    return (
+      <div>
+        <div className="form-err" role="alert">
+          {hint || '没查到局域网地址：确认已连 WiFi 或网线后重新检测。'}
+        </div>
+        <button className="btn-line" onClick={onRefresh}>重新检测</button>
+      </div>
+    );
+  }
+  const [main, ...alternates] = addresses;
+  return (
+    <div>
+      <div className="set-group">队长机地址（发给成员）</div>
+      <div className="invite-code">
+        <span style={{ color: 'var(--muted)', fontSize: 12, fontWeight: 700 }}>
+          地址
+        </span>
+        <b style={{ fontSize: 14, wordBreak: 'break-all' }}>{main.url}</b>
+        <button
+          className="btn-line"
+          onClick={() => copy(main.url, '队长机地址已复制')}
+        >复制</button>
+        {code && (
+          <button
+            className="btn-line"
+            onClick={() => copy(
+              `队长机地址：${main.url}\n邀请码：${code}\n`
+                + '（连同一个 WiFi，在忆链团队页「加入团队」填这两项）',
+              '地址+邀请码已复制，整段发给成员即可')}
+          >复制地址+邀请码</button>
+        )}
+      </div>
+      {main.virtual && (
+        <p className="mp-intro">
+          注意：只查到虚拟网卡（{main.name}）的地址，成员多半连不上。
+          先连上 WiFi 或网线，再点下方重新检测。
+        </p>
+      )}
+      {alternates.map((a) => (
+        <p className="mp-intro" key={a.url}>
+          备选 {a.url}（{a.name}{a.virtual ? '，虚拟网卡' : ''}）
+          {' '}
+          <button
+            className="chip-btn"
+            onClick={() => copy(a.url, '备选地址已复制')}
+          >复制</button>
+        </p>
+      ))}
+      <p className="mp-intro">
+        成员要和你连同一个 WiFi（同一局域网），在团队页「加入团队」
+        填上面地址和邀请码。成员第一次连不上时，你电脑可能弹 Windows
+        防火墙提示，选「允许访问」并勾选专用网络；校园网/访客 WiFi
+        可能隔离设备互访，连不上就改用手机热点，大家连同一个热点。
+      </p>
+      <button className="btn-line" onClick={onRefresh}>重新检测地址</button>
+    </div>
+  );
+}
+
 export default function TeamPanel() {
   const s = useAppStore();
   const offline = s.conn !== 'online';
@@ -27,6 +121,27 @@ export default function TeamPanel() {
   const [busyLabel, setBusyLabel] = useState('');
   const [confirmLeave, setConfirmLeave] = useState(false);
   const [importingId, setImportingId] = useState<string | null>(null);
+  const [lan, setLan] = useState<LanState>({ status: 'loading' });
+  const lanBusyRef = useRef(false);
+  const loadLan = async () => {
+    if (lanBusyRef.current) return;
+    lanBusyRef.current = true;
+    setLan({ status: 'loading' });
+    try {
+      setLan({ status: 'ok', info: await api.teamLanAddress() });
+    } catch (e) {
+      setLan({ status: 'error', message: errText(e) });
+    } finally {
+      lanBusyRef.current = false;
+    }
+  };
+  // 队长（含建房前预览）才需要本机地址；成员填的是队长的，不检测
+  const needLan = !s.team || s.team.role === 'captain';
+  useEffect(() => {
+    if (needLan && !offline) void loadLan();
+    // 只在挂载/身份变化时检测，手动刷新走按钮
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [needLan, offline]);
   useEscape(() => setConfirmLeave(false),
     { enabled: confirmLeave, capture: true });
   const [error, setError] = useState<string | null>(null);
@@ -133,18 +248,12 @@ export default function TeamPanel() {
   const create = () => run(createImpl, '建房中…');
 
   const joinImpl = async () => {
-    const rawUrl = captainUrl.trim().replace(/\/+$/, '');
-    // 只填 IP:端口也认，自动补 http://（局域网队长机没配证书）
-    const url = /^https?:\/\//i.test(rawUrl) ? rawUrl : `http://${rawUrl}`;
+    // 只填 IP 或 IP:端口也认（规范化规则见 api.normalizeCaptainUrl，
+    // 真值在 Rust lan::normalize_captain_url）
+    const url = api.normalizeCaptainUrl(captainUrl);
     const code = joinCode.trim();
-    let urlOk = false;
-    try {
-      const u = new URL(url);
-      urlOk = (u.protocol === 'http:' || u.protocol === 'https:')
-        && !!u.hostname && !/\s/.test(url);
-    } catch { urlOk = false; }
-    if (!urlOk) {
-      setError('填队长机地址，如 http://192.168.1.5:17890（队长电脑的局域网 IP + 端口）。');
+    if (!url) {
+      setError('填队长机地址，如 http://192.168.1.5:17890（队长电脑的局域网 IP + 端口，只填 IP 也行）。');
       return;
     }
     if (!/^\d{6}$/.test(code)) {
@@ -324,6 +433,12 @@ export default function TeamPanel() {
             }}
           >复制</button>
         </div>
+        {team.role === 'captain' && (
+          <LanAddressBlock
+            lan={lan} code={team.code}
+            onRefresh={() => void loadLan()} showNotice={s.showNotice}
+          />
+        )}
         <div className="set-group">成员（{team.members.length}）</div>
         {team.members.length === 0 && (
           <p className="mp-intro">
@@ -485,8 +600,12 @@ export default function TeamPanel() {
         <>
           <p className="mp-intro">
             在本机建房、生成 6 位邀请码并发布工作区镜像。成员需要你的局域网地址
-            （如 http://192.168.1.5:17890）和邀请码。
+            （下面检测到的这个）和邀请码，且要和你连同一个 WiFi。
           </p>
+          <LanAddressBlock
+            lan={lan}
+            onRefresh={() => void loadLan()} showNotice={s.showNotice}
+          />
           {error && <div className="form-err" role="alert">{error}</div>}
           <button
             className="btn primary" style={{ width: '100%' }} disabled={busy}

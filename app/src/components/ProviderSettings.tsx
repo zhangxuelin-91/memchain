@@ -6,7 +6,7 @@ import { useEffect, useRef, useState } from 'react';
 import * as api from '../lib/api';
 import { CATALOG_BASE, CATALOG_IDS, slotModelName, type Provider } from '../lib/types';
 import { useAppStore } from '../store/useAppStore';
-import { useEscape } from '../lib/ui';
+import { useDirtyGuard, useEscape } from '../lib/ui';
 
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 const splitModels = (v: string) =>
@@ -29,6 +29,15 @@ const blankForm = (mode: 'catalog' | 'custom'): FormState => ({
   mode, editingId: null, pick: 'deepseek', customId: '', name: '',
   baseUrl: '', apiKey: '', modelsText: '', fetched: null,
 });
+
+/**
+ * 草稿签名：只算用户真输入的字段。mode/pick 只是切换选择、
+ * 没打字，单独改了不算未保存输入，免得点一下页签关设置就被拦。
+ * 自动拉取填进 modelsText 算未保存（勾选结果还没落库）。
+ */
+const formSig = (f: FormState) => JSON.stringify([
+  f.editingId, f.customId, f.name, f.baseUrl, f.apiKey, f.modelsText,
+]);
 
 export default function ProviderSettings() {
   const s = useAppStore();
@@ -64,18 +73,23 @@ export default function ProviderSettings() {
   const set = (patch: Partial<FormState>) =>
     setForm((f) => (f ? { ...f, ...patch } : f));
 
+  // 打开表单时的输入基线：与当前签名不同 = 有未保存输入，
+  // 关闭设置前由守卫注册表拦下确认；保存成功表单关闭即清 dirty
+  const formBaseline = useRef('');
   const openForm = (mode: 'catalog' | 'custom') => {
     setError(null);
     setConn(null);
     setShowKey(false);
-    setForm(blankForm(mode));
+    const f = blankForm(mode);
+    formBaseline.current = formSig(f);
+    setForm(f);
   };
 
   const openEdit = (p: Provider, keep?: Partial<FormState>) => {
     setError(null);
     setConn(null);
     setShowKey(false);
-    setForm({
+    const f: FormState = {
       mode: p.custom ? 'custom' : 'catalog',
       editingId: p.id,
       pick: (CATALOG_IDS as readonly string[]).includes(p.id) ? p.id : 'deepseek',
@@ -86,7 +100,15 @@ export default function ProviderSettings() {
       apiKey: keep?.apiKey ?? '',
       modelsText: keep?.modelsText?.trim() ? keep.modelsText : p.models.join(', '),
       fetched: keep?.fetched ?? null,
+    };
+    // 转编辑带过来的已填内容仍是未保存输入：基线按已存配置算，
+    // 带过来的地址/密钥/模型与已存不同就照样算 dirty
+    formBaseline.current = formSig({
+      ...f,
+      name: p.name === p.id ? '' : p.name,
+      baseUrl: p.baseUrl, apiKey: '', modelsText: p.models.join(', '),
     });
+    setForm(f);
   };
 
   // 取消永远可点：请求在途也不把用户锁在表单里。在途结果靠序号作废，
@@ -99,6 +121,15 @@ export default function ProviderSettings() {
     setError(null);
     setShowKey(false);
   };
+
+  // 未保存输入守卫：表单开着且输入偏离打开时基线 = dirty，
+  // 关闭设置先确认；放弃关闭 = 关表单清草稿。保存成功后
+  // form 置空，dirty 自动清掉。
+  useDirtyGuard(
+    'provider-form', '模型提供商表单',
+    () => !!form && formSig(form) !== formBaseline.current,
+    closeForm,
+  );
 
   const formId = form
     ? form.editingId ?? (form.mode === 'custom' ? form.customId.trim() : form.pick)

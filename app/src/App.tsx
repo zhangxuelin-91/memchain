@@ -1,8 +1,8 @@
 // 三栏组装：顶栏 + Sidebar / ChatView+Composer / RightPanel，
 // ChainConsole 全屏覆盖，SettingsModal 弹窗。数据走 zustand 真数据主链路
 // （store/useAppStore → lib/api → sidecar），黑白 UI 与窗口圆点保持原样。
-import { useEffect, useState } from 'react';
-import { copyText, downloadBlob, useEscape } from './lib/ui';
+import { useEffect, useRef, useState } from 'react';
+import { copyText, downloadBlob, hasDirtyDrafts, useEscape } from './lib/ui';
 import TrafficLights from './components/TrafficLights';
 import Sidebar from './components/Sidebar';
 import ChatView from './components/ChatView';
@@ -361,6 +361,22 @@ export default function App() {
   const [tableId, setTableId] = useState<string | null>(null);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [bulkMenu, setBulkMenu] = useState<{ x: number; y: number } | null>(null);
+  // 右键菜单焦点：打开时焦点进首项，Esc/点外部关闭时
+  // 焦点回触发的那一行（行已不在 DOM 就静默跳过，不报错）
+  const menuTriggerRef = useRef<HTMLElement | null>(null);
+  const restoreMenuFocus = () => {
+    const el = menuTriggerRef.current;
+    menuTriggerRef.current = null;
+    try {
+      if (el?.isConnected) el.focus();
+    } catch { /* 触发行已消失就算了 */ }
+  };
+  const closeCtxMenu = () => { setCtxMenu(null); restoreMenuFocus(); };
+  const closeBulkMenu = () => { setBulkMenu(null); restoreMenuFocus(); };
+  useEffect(() => {
+    if (!ctxMenu && !bulkMenu) return;
+    document.querySelector<HTMLElement>('.ctxmenu.show button')?.focus();
+  }, [ctxMenu, bulkMenu]);
   const [sharePanel, setSharePanel] = useState<{
     groupId: string; extracted: number; deduped: number;
     sharedNodes: { id: string; title: string; kind: string;
@@ -578,15 +594,21 @@ export default function App() {
     if (scopeDlg) { setScopeDlg(null); return; }
     if (sharePanel) { setSharePanel(null); return; }
     if (tableId) { setTableId(null); return; }
-    if (ctxMenu) { setCtxMenu(null); return; }
-    if (bulkMenu) { setBulkMenu(null); return; }
+    if (ctxMenu) { closeCtxMenu(); return; }
+    if (bulkMenu) { closeBulkMenu(); return; }
     // 正在面板/设置/控制台的输入框里打字：Esc 不关整层丢草稿
     // （设置与控制台有各自的 Esc 失焦处理，这里只拦面板层）
     const ae = document.activeElement as HTMLElement | null;
     if (ae && (ae.tagName === 'INPUT' || ae.tagName === 'TEXTAREA'
       || ae.tagName === 'SELECT' || ae.isContentEditable)) return;
     if (s.panel) { s.setPanel(null); return; }
-    if (s.settingsOpen) { s.setSettingsOpen(false); return; }
+    if (s.settingsOpen) {
+      // 有未保存草稿时不直接关：转 SettingsModal 弹确认，绕不过
+      if (hasDirtyDrafts()) {
+        window.dispatchEvent(new Event('memchain:request-settings-close'));
+      } else s.setSettingsOpen(false);
+      return;
+    }
     if (s.consoleOpen) { s.setConsoleOpen(false); return; }
     if (drawer) { setDrawer(null); return; }
     if (selectedIds.length) { setSelectedIds([]); }
@@ -916,6 +938,7 @@ export default function App() {
           }}
           onContextMenu={(id, e) => {
             e.preventDefault();
+            menuTriggerRef.current = e.currentTarget as HTMLElement;
             if (selectedIds.length >= 2 && selectedIds.includes(id)) {
               setBulkMenu({
                 x: Math.max(8, Math.min(e.clientX, innerWidth - 284)),
@@ -1136,10 +1159,13 @@ export default function App() {
         <>
           <div
             style={{ position: 'fixed', inset: 0, zIndex: 89 }}
-            onClick={() => setCtxMenu(null)}
-            onContextMenu={(e) => { e.preventDefault(); setCtxMenu(null); }}
+            onClick={closeCtxMenu}
+            onContextMenu={(e) => { e.preventDefault(); closeCtxMenu(); }}
           />
-          <div className="ctxmenu show" style={{ left: ctxMenu.x, top: ctxMenu.y }}>
+          <div
+            className="ctxmenu show" role="menu" aria-label="对话操作"
+            style={{ left: ctxMenu.x, top: ctxMenu.y }}
+          >
             <button onClick={() => { setCtxMenu(null); void s.togglePin(menuSession.id); }}>
               <span className="ic">{IconStar}</span>{menuSession.pinned ? '取消置顶' : '置顶会话'}
             </button>
@@ -1301,9 +1327,12 @@ export default function App() {
       {bulkMenu && selectedIds.length >= 2 && (
         <>
           <div style={{ position: 'fixed', inset: 0, zIndex: 89 }}
-            onClick={() => setBulkMenu(null)}
-            onContextMenu={(e) => { e.preventDefault(); setBulkMenu(null); }} />
-          <div className="ctxmenu show" style={{ left: bulkMenu.x, top: bulkMenu.y }}>
+            onClick={closeBulkMenu}
+            onContextMenu={(e) => { e.preventDefault(); closeBulkMenu(); }} />
+          <div
+            className="ctxmenu show" role="menu" aria-label="多选对话操作"
+            style={{ left: bulkMenu.x, top: bulkMenu.y }}
+          >
             <div style={{ padding: '8px 12px', fontSize: 12, color: 'var(--muted)' }}>
               已选 {selectedIds.length} 个对话
             </div>
@@ -1445,7 +1474,23 @@ export default function App() {
           onNotice={s.showNotice}
         />
       )}
-      <div className={`toast${s.notice ? ' show' : ''}`} role="status">{s.notice ?? ''}</div>
+      <div
+        className={`toast${s.notice ? ' show' : ''}`} role="status"
+        aria-live="polite"
+        title={s.notice
+          ? (s.noticeQueue.length ? '点击看下一条提示' : '点击关闭这条提示')
+          : undefined}
+        style={s.notice
+          ? { pointerEvents: 'auto', cursor: 'pointer' } : undefined}
+        onClick={s.notice ? s.dismissNotice : undefined}
+      >
+        {s.notice ?? ''}
+        {s.notice && s.noticeQueue.length > 0 && (
+          <span style={{ opacity: 0.65, marginLeft: 8, fontSize: 12 }}>
+            +{s.noticeQueue.length} 条待看 · 点击看下一条
+          </span>
+        )}
+      </div>
     </>
   );
 }

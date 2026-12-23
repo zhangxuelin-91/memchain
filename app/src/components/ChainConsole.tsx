@@ -1,6 +1,6 @@
 // 链式记忆控制台：标题栏图例横排（9 类节点颜色，单文件 v45）+ 树形节点
 // （父子缩进连接线）+ 记忆页语义修改框（v46 挪入记忆页底部）。
-import { useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   KIND_COLOR, kindClass, type MemoryNode, type ModelOption, type NodeKind,
 } from '../lib/types';
@@ -319,19 +319,57 @@ export function GraphCanvas({ nodes, selectedId, onSelect }: {
       y: (el.clientHeight - (maxY - minY) * k) / 2 - minY * k,
     });
   };
-  const zoomBy = (f: number) => setView((v) => {
+  // 自动 Fit 状态机：首次打开/布局方向变化/节点数变化/窗口 resize
+  // 时自动适配；用户手动平移或缩放后转手动，不再抢视图；
+  // 点 Fit 恢复自动（并立即适配一次）。
+  const [autoFit, setAutoFit] = useState(true);
+  const autoFitRef = useRef(true);
+  const fitRef = useRef(fitView);
+  fitRef.current = fitView;
+  const markManual = () => {
+    if (!autoFitRef.current) return;
+    autoFitRef.current = false;
+    setAutoFit(false);
+  };
+  const restoreAutoFit = () => {
+    autoFitRef.current = true;
+    setAutoFit(true);
+    fitView();
+  };
+  useEffect(() => {
+    if (!autoFitRef.current) return;
+    const raf = requestAnimationFrame(() => {
+      if (autoFitRef.current) fitRef.current();
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [dir, nodes.length]);
+  useEffect(() => {
+    const refit = () => {
+      if (autoFitRef.current) fitRef.current();
+    };
+    addEventListener('resize', refit);
+    const el = wrapRef.current;
+    const ro = el && typeof ResizeObserver !== 'undefined'
+      ? new ResizeObserver(refit) : null;
+    if (el && ro) ro.observe(el);
+    return () => {
+      removeEventListener('resize', refit);
+      ro?.disconnect();
+    };
+  }, []);
+  const zoomBy = (f: number) => { markManual(); setView((v) => {
     const el = wrapRef.current;
     const cx = (el?.clientWidth ?? 600) / 2;
     const cy = (el?.clientHeight ?? 400) / 2;
     const k = Math.min(2.4, Math.max(0.2, v.k * f));
     return { k, x: cx - (cx - v.x) * (k / v.k), y: cy - (cy - v.y) * (k / v.k) };
-  });
+  }); };
   const posOf = (n: MemoryNode): XY => overrides[n.id] ?? base.get(n.id) ?? { x: 140, y: 320 };
   const byId = new Map(nodes.map((n) => [n.id, n]));
 
   if (!nodes.length) {
     return (
-      <div id="graphCanvas">
+      <div id="graphCanvas" ref={wrapRef}>
         <div className="empty" style={{ marginTop: 80 }}>
           <div className="ring-lg" />暂无记忆节点<br />
           对话后自动沉淀为 TAG 链，图谱在这里展开
@@ -350,12 +388,19 @@ export function GraphCanvas({ nodes, selectedId, onSelect }: {
           <option value="tb">纵向布局</option>
         </select>
         <button
-          className="chip-btn" title="适配视图：把全部节点缩放进画布（不改手动挪过的位置）"
-          onClick={fitView}
+          className={`chip-btn${autoFit ? ' on' : ''}`} aria-pressed={autoFit}
+          title={autoFit
+            ? '自动适配已开启：节点数/布局/窗口变化时自动 Fit，手动平移缩放后暂停'
+            : '适配视图：把全部节点缩放进画布并恢复自动适配（不改手动挪过的位置）'}
+          onClick={restoreAutoFit}
         >Fit</button>
         <button
-          className="chip-btn" title="重置布局：恢复自动位置与缩放"
-          onClick={() => { setView({ x: 0, y: 0, k: 1 }); setOverrides({}); }}
+          className="chip-btn" title="重置布局：恢复自动位置与缩放（之后不再自动 Fit，点 Fit 恢复）"
+          onClick={() => {
+            markManual();
+            setView({ x: 0, y: 0, k: 1 });
+            setOverrides({});
+          }}
         >重置</button>
         <button className="chip-btn" aria-label="放大图谱" title="放大"
           onClick={() => zoomBy(1.25)}>＋</button>
@@ -375,6 +420,7 @@ export function GraphCanvas({ nodes, selectedId, onSelect }: {
           const d = dragRef.current;
           if (!d) return;
           if (d.kind === 'pan') {
+            if (e.clientX !== d.sx || e.clientY !== d.sy) markManual();
             setView((v) => ({ ...v, x: d.vx + e.clientX - d.sx, y: d.vy + e.clientY - d.sy }));
           } else {
             setOverrides((prev) => ({
@@ -389,6 +435,7 @@ export function GraphCanvas({ nodes, selectedId, onSelect }: {
         onPointerUp={() => { dragRef.current = null; }}
         onPointerCancel={() => { dragRef.current = null; }}
         onWheel={(e) => {
+          markManual();
           // 以光标为中心缩放，鼠标指着的节点不跑走
           const rect = e.currentTarget.getBoundingClientRect();
           const cx = e.clientX - rect.left;

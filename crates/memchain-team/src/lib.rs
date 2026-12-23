@@ -18,9 +18,14 @@
 //! 成员表、push/pull 不验成员）；上方更严的 [`Room`] 状态机
 //! 保留给后续收紧权限时切换。
 
+pub mod lan;
 pub mod remote;
 pub mod rooms;
 
+pub use lan::{
+    is_private_ipv4, is_virtual_adapter_name, normalize_captain_url, rank_lan_addresses,
+    LanAddress, LanInterfaceAddr, DEFAULT_CAPTAIN_PORT,
+};
 pub use remote::RemoteError;
 pub use rooms::{TeamEvent, TeamJoinOutcome, TeamPullOutcome, TeamRoom, TeamRooms};
 

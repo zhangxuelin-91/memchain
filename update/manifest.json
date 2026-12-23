@@ -1,8 +1,8 @@
 {
-  "version": "0.3.40",
-  "packageUrl": "package-0.3.40.json",
-  "sha256": "b0cdcbd336a39c0a5f93760b1339d09f8141891a0e458a7df8e4d73677f99894",
-  "notes": "停止生成+草稿按对话隔离+假开关禁用",
+  "version": "0.3.41",
+  "packageUrl": "package-0.3.41.json",
+  "sha256": "49a0825971d51093c8c6be15ed59b561fe82e5d1c9fbc2b0f4658083c6369ff7",
+  "notes": "草稿确认+Plan隔离+菜单焦点+toast队列+图谱自动Fit+团队局域网地址",
   "installer": {
     "version": "0.3.34",
     "url": "https://github.com/zhangxuelin-91/memchain/releases/download/v0.3.34/MemChain_0.3.34_x64-setup.exe",

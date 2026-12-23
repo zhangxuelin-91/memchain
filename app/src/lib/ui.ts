@@ -1,4 +1,4 @@
-// 界面小工具：剪贴板兜底 + Esc 关闭弹层。
+// 界面小工具：剪贴板兜底 + Esc 关闭弹层 + 未保存草稿守卫注册表。
 // 剪贴板 API 在非安全上下文/旧 WebView 里可能不存在，
 // navigator.clipboard?.writeText(...) 会静默什么都不做——
 // 这里统一走「API → 隐藏 textarea 兜底」，成败如实返回。
@@ -61,4 +61,62 @@ export function useEscape(
     document.addEventListener('keydown', onKey, capture);
     return () => document.removeEventListener('keydown', onKey, capture);
   }, [enabled, capture]);
+}
+
+/**
+ * 未保存草稿守卫注册表：设置里的表单（提供商/账号发信与注册）
+ * 把「有没有未保存输入」登记在这里，SettingsModal 关闭前统一查，
+ * 有草稿先弹自绘确认（继续编辑/放弃关闭），不直接卸载丢输入。
+ * App 层 Esc 关设置时也查同一注册表，绕不过确认。
+ */
+export interface DirtyGuard {
+  id: string;
+  /** 给用户看的草稿名，如「模型提供商表单」 */
+  label: string;
+  isDirty: () => boolean;
+  /** 用户选「放弃关闭」时清掉草稿（不清也行，弹窗卸载即丢） */
+  discard?: () => void;
+}
+
+const dirtyGuards = new Map<string, DirtyGuard>();
+
+export function registerDirtyGuard(guard: DirtyGuard): () => void {
+  dirtyGuards.set(guard.id, guard);
+  return () => {
+    if (dirtyGuards.get(guard.id) === guard) dirtyGuards.delete(guard.id);
+  };
+}
+
+/** 当前真有未保存输入的守卫（isDirty 抛错按无草稿算，不挡关闭） */
+export function activeDirtyGuards(): DirtyGuard[] {
+  return [...dirtyGuards.values()].filter((g) => {
+    try { return g.isDirty(); } catch { return false; }
+  });
+}
+
+export function hasDirtyDrafts(): boolean {
+  return activeDirtyGuards().length > 0;
+}
+
+/** 放弃关闭：逐个清草稿，单个失败不挡其余与关闭本身 */
+export function discardDirtyDrafts(): void {
+  for (const g of activeDirtyGuards()) {
+    try { g.discard?.(); } catch { /* 清不掉也照常关闭 */ }
+  }
+}
+
+/**
+ * 组件侧登记：isDirty/discard 每次渲染刷新到 ref，注册表里
+ * 存的是读 ref 的稳定闭包，查的时候永远是最新表单状态。
+ */
+export function useDirtyGuard(
+  id: string, label: string, isDirty: () => boolean, discard?: () => void,
+): void {
+  const ref = useRef({ isDirty, discard });
+  ref.current = { isDirty, discard };
+  useEffect(() => registerDirtyGuard({
+    id, label,
+    isDirty: () => ref.current.isDirty(),
+    discard: () => ref.current.discard?.(),
+  }), [id, label]);
 }

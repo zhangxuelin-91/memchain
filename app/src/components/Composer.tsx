@@ -143,6 +143,8 @@ export default function Composer(p: ComposerProps) {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.preventDefault(); e.stopPropagation(); setMenu(null);
+        // Esc 关闭后焦点回锚点按钮，键盘用户不丢位置
+        (menu === 'perm' ? permRef : modelRef).current?.focus();
       }
     };
     addEventListener('resize', reposition);
@@ -219,6 +221,59 @@ export default function Composer(p: ComposerProps) {
       .finally(() => { optimizingRef.current = false; setOptimizing(false); });
   };
 
+  // Plan 模式按对话隔离持久化：localStorage 按 voiceSessionId 存，
+  // 切对话读目标对话自己的开关，重启后仍在；无会话（新对话）用 'new'。
+  const planKey = `memchain-plan-${p.voiceSessionId ?? 'new'}`;
+  const loadPlan = (key: string) => {
+    try { return localStorage.getItem(key) === '1'; } catch { return false; }
+  };
+  const [planOn, setPlanOnState] = useState(() => loadPlan(planKey));
+  const planKeyRef = useRef(planKey);
+  // 审阅门快照：开卡时记下文字+附件指纹，批准时比对——
+  // 开卡后改字/增删附件（含语音、优化、粘贴等任何路径）都算变化，
+  // 第一次点批准只刷新审阅卡重新确认，绝不按旧批准直接发送。
+  const [gate, setGate] = useState<'plan' | 'approval' | null>(null);
+  const [gateSnap, setGateSnap] = useState<string | null>(null);
+  const gateFingerprint = JSON.stringify([
+    text,
+    attachments.map((a) => [a.id, a.name, a.size, a.kind, !!a.truncated]),
+  ]);
+  const gateStale = !!gate && gateSnap !== gateFingerprint;
+  const focusInput = () => requestAnimationFrame(() => inputRef.current?.focus());
+  const openGate = (kind: 'plan' | 'approval') => {
+    setGateSnap(gateFingerprint);
+    setGate(kind);
+  };
+  const closeGate = (focus = true) => {
+    setGate(null);
+    setGateSnap(null);
+    if (focus) focusInput();
+  };
+  useEffect(() => {
+    if (planKeyRef.current === planKey) return;
+    planKeyRef.current = planKey;
+    setPlanOnState(loadPlan(planKey));
+    // 切对话时旧对话的审阅卡不能带到新对话批准
+    setGate(null);
+    setGateSnap(null);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [planKey]);
+  useEffect(() => {
+    const onStorage = (e: StorageEvent) => {
+      if (e.key === planKey) setPlanOnState(loadPlan(planKey));
+    };
+    addEventListener('storage', onStorage);
+    return () => removeEventListener('storage', onStorage);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [planKey]);
+  const setPlanOn = (next: boolean) => {
+    setPlanOnState(next);
+    try {
+      if (next) localStorage.setItem(planKey, '1');
+      else localStorage.removeItem(planKey);
+    } catch { /* 存不了只影响重启后恢复，本次会话内仍生效 */ }
+  };
+
   const [slashIndex, setSlashIndex] = useState(0);
   const [slashDismissed, setSlashDismissed] = useState('');
   const slashList = text.startsWith('/') && !text.includes(' ')
@@ -234,12 +289,12 @@ export default function Composer(p: ComposerProps) {
     else if (cmd === '/clear') p.onClear?.();
     else if (cmd === '/skill') p.onNotice?.('引用 Skill 在左栏「插件 → Skill」里检测导入，作用域在对话右键菜单里设。');
     else if (cmd === '/plan') {
-      setPlanOn((on) => {
-        p.onNotice?.(on
-          ? 'Plan 模式已关闭，发送不再先审计划'
-          : 'Plan 模式已开启：发送前先出计划，批准后才真正发送');
-        return !on;
-      });
+      const next = !planOn;
+      setPlanOn(next);
+      if (!next) closeGate();
+      p.onNotice?.(next
+        ? 'Plan 模式已开启（本对话）：发送前先出计划，批准后才真正发送'
+        : 'Plan 模式已关闭，发送不再先审计划');
     }
   };
 
@@ -247,8 +302,6 @@ export default function Composer(p: ComposerProps) {
   // 单文件是先发送再弹卡、批准不执行；这里批准前不调用 onSend，
   // 拒绝保留输入原文与附件。审批仅工作区档 + 策略 ask 时触发
   // （仅可查看不执行写操作、完全权限不再逐项询问，与权限文案一致）。
-  const [planOn, setPlanOn] = useState(false);
-  const [gate, setGate] = useState<'plan' | 'approval' | null>(null);
   const apprAlwaysKey = `memchain-appr-always-${p.voiceSessionId ?? 'default'}`;
   const needsApproval = (v: string) =>
     p.permission === 'workspace' && p.approval !== 'never'
@@ -391,12 +444,12 @@ export default function Composer(p: ComposerProps) {
         }
         const sentIds = new Set(snapshotAtt.map((a) => a.id));
         setAttachments((prev) => prev.filter((a) => !sentIds.has(a.id)));
-        setGate(null);
+        setGate(null); setGateSnap(null);
       }
       // false = 未受理/落库失败：原文与附件原样保留，门控关掉可改了重发
-      else setGate(null);
+      else { setGate(null); setGateSnap(null); }
     } catch (e) {
-      setGate(null);
+      setGate(null); setGateSnap(null);
       p.onNotice?.(`发送失败，输入已保留：${e instanceof Error ? e.message : String(e)}`);
     } finally { setSending(false); }
   };
@@ -422,25 +475,33 @@ export default function Composer(p: ComposerProps) {
       p.onNotice?.(`没有 ${v} 这个命令，输入 / 看可用命令；想发给模型就在后面加空格和内容`);
       return;
     }
-    if (planOn && v) { setGate('plan'); return; }
-    if (needsApproval(v)) { setGate('approval'); return; }
+    if (planOn && (v || attachments.length > 0)) { openGate('plan'); return; }
+    if (needsApproval(v)) { openGate('approval'); return; }
     void doSend();
   };
   /** Plan 批准后仍要过审批门；审批批准直接真发送 */
   const approveGate = (always = false) => {
-    if (gate === 'plan') {
-      if (needsApproval(text.trim())) { setGate('approval'); return; }
-      void doSend();
-    } else if (gate === 'approval') {
-      if (always) {
-        try { localStorage.setItem(apprAlwaysKey, '1'); } catch { /* 存不了就只批一次 */ }
-      }
-      void doSend();
+    if (!gate || sending) return;
+    if (gateStale) {
+      // 开卡后内容变了：这次点击只把审阅卡刷新到当前内容，
+      // 必须再看一遍、再点批准才发送，不按旧批准放行
+      setGateSnap(gateFingerprint);
+      p.onNotice?.('审阅后内容已变化，审阅卡已刷新为当前内容，请重新确认后再批准（刚才没有发送）');
+      return;
     }
+    if (gate === 'plan' && needsApproval(text.trim())) {
+      openGate('approval');
+      return;
+    }
+    if (gate === 'approval' && always) {
+      try { localStorage.setItem(apprAlwaysKey, '1'); } catch { /* 存不了就只批一次 */ }
+    }
+    closeGate(); // 批准后焦点回输入框
+    void doSend();
   };
-  useEscape(() => setConfirmFull(false),
+  useEscape(() => { setConfirmFull(false); focusInput(); },
     { enabled: confirmFull, capture: true });
-  useEscape(() => setGate(null), { enabled: !!gate && !confirmFull, capture: true });
+  useEscape(() => closeGate(), { enabled: !!gate && !confirmFull, capture: true });
   const [rollingBack, setRollingBack] = useState(false);
   const rollback = async () => {
     if (rollingBack) return;
@@ -460,9 +521,10 @@ export default function Composer(p: ComposerProps) {
   };
   const pickPerm = (mode: PermissionMode) => {
     setMenu(null);
-    // 完全权限先弹风险确认（自绘弹窗，不用浏览器原生 alert）
+    // 完全权限先弹风险确认（自绘弹窗，不用浏览器原生 alert），
+    // 焦点进确认卡；其余选中后焦点回输入框
     if (mode === 'full' && p.permission !== 'full') setConfirmFull(true);
-    else p.onPermissionChange?.(mode);
+    else { p.onPermissionChange?.(mode); focusInput(); }
   };
 
   return (
@@ -472,7 +534,7 @@ export default function Composer(p: ComposerProps) {
         {planOn && (
           <button
             type="button" title="Plan 模式已开启：发送前先审计划，点此关闭"
-            onClick={() => { setPlanOn(false); setGate(null); }}
+            onClick={() => { setPlanOn(false); closeGate(); }}
           >Plan 已开启 {IconClose}</button>
         )}
         <button type="button" onClick={p.onSetGoal}>设定目标</button>
@@ -481,15 +543,27 @@ export default function Composer(p: ComposerProps) {
         <div className="plan-card" role="dialog" aria-label="Plan 审阅">
           <b>Plan 审阅</b>
           <p>实施前请审阅计划，批准后才真正发送执行；拒绝则保留输入，不发送。</p>
+          {gateStale && (
+            <p role="alert">审阅后内容已变化：点「重新审阅」先刷新到当前内容，
+              再确认批准，不会按旧内容直接发送。</p>
+          )}
           <ol>
-            <li>理解需求：{text.trim().slice(0, 40)}</li>
+            <li>理解需求：{text.trim()
+              ? text.trim().slice(0, 40)
+              : `（无文字，纯附件 ${attachments.length} 个）`}</li>
+            {attachments.length > 0 && (
+              <li>附件 {attachments.length} 个：
+                {attachments.map((a) => a.name).join('、').slice(0, 80)}</li>
+            )}
             <li>检索相关记忆节点（TAG 因果链优先）</li>
             <li>分步执行并逐步沉淀记忆点</li>
             <li>交付前自检与汇报</li>
           </ol>
           <div className="appr-btns">
-            <button className="allow" onClick={() => approveGate()}>批准执行</button>
-            <button onClick={() => setGate(null)}>拒绝（保留输入）</button>
+            <button className="allow" onClick={() => approveGate()}>
+              {gateStale ? '重新审阅' : '批准执行'}
+            </button>
+            <button onClick={() => closeGate()}>拒绝（保留输入）</button>
           </div>
         </div>
       )}
@@ -498,10 +572,18 @@ export default function Composer(p: ComposerProps) {
           <b>需要你的批准</b>
           <p>Agent 请求执行：{text.trim().slice(0, 60)}。批准后将继续发送，
             拒绝则不发送、输入保留。</p>
+          {gateStale && (
+            <p role="alert">审阅后内容已变化：点「重新审阅」先刷新到当前内容，
+              再确认批准，不会按旧内容直接发送。</p>
+          )}
           <div className="appr-btns">
-            <button className="allow" onClick={() => approveGate()}>允许一次</button>
-            <button onClick={() => approveGate(true)}>本会话总是允许</button>
-            <button onClick={() => setGate(null)}>拒绝</button>
+            <button className="allow" onClick={() => approveGate()}>
+              {gateStale ? '重新审阅' : '允许一次'}
+            </button>
+            {!gateStale && (
+              <button onClick={() => approveGate(true)}>本会话总是允许</button>
+            )}
+            <button onClick={() => closeGate()}>拒绝</button>
           </div>
         </div>
       )}
@@ -584,7 +666,8 @@ export default function Composer(p: ComposerProps) {
           onChange={(e) => {
             setText(e.target.value);
             setSlashIndex(0);
-            if (gate) setGate(null);
+            // 审阅卡打开后改字不关卡：快照比对会标为已变化，
+            // 批准时先重新审阅（见 approveGate），不会按旧批准发送
             updateAtMenu(e.target.value, e.target.selectionStart ?? 0);
           }}
           onPaste={(e) => {
@@ -811,7 +894,7 @@ export default function Composer(p: ComposerProps) {
             {p.models.map((m) => (
               <button
                 key={m.id} className={`mp-item${m.id === p.modelId ? ' sel' : ''}`}
-                onClick={() => { p.onModelChange?.(m.id); setMenu(null); }}
+                onClick={() => { p.onModelChange?.(m.id); setMenu(null); focusInput(); }}
               >{m.provider ? `${m.provider} · ` : ''}{m.name}</button>
             ))}
           </div>
@@ -828,14 +911,21 @@ export default function Composer(p: ComposerProps) {
       )}
 
       {confirmFull && (
-        <div className="mc-dlg" onClick={() => setConfirmFull(false)}>
+        <div className="mc-dlg" onClick={() => { setConfirmFull(false); focusInput(); }}>
           <div className="mc-card" onClick={(e) => e.stopPropagation()}>
             <h3>开启完全权限？Agent 将可读写任意文件、执行命令且不再逐项询问，误操作可能损坏或泄露数据。请确认你了解风险。</h3>
             <div className="mc-btns">
-              <button className="mc-cancel" onClick={() => setConfirmFull(false)}>已取消，权限不变</button>
+              <button
+                className="mc-cancel" autoFocus
+                onClick={() => { setConfirmFull(false); focusInput(); }}
+              >已取消，权限不变</button>
               <button
                 className="mc-danger"
-                onClick={() => { setConfirmFull(false); p.onPermissionChange?.('full'); }}
+                onClick={() => {
+                  setConfirmFull(false);
+                  p.onPermissionChange?.('full');
+                  focusInput();
+                }}
               >我了解风险，开启</button>
             </div>
           </div>

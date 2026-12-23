@@ -1223,6 +1223,97 @@ export async function testMcpServer(sv: McpServer): Promise<string> {
 
 // ---------- 团队协作（局域网：队长建房，成员凭邀请码同步） ----------
 
+/**
+ * 成员填写的队长机地址规范化。纯逻辑真值与单测在 Rust
+ * memchain-team lan::normalize_captain_url，本函数同规则镜像
+ * （前端够不到 Rust），改规则两处同步：
+ * 只填 IP:端口补 http://、只填 IP 补默认端口 17890（https
+ * 不补）、尾斜杠与路径剥到 origin、非 http(s)/带账号密码/
+ * 含空白/端口越界回 null 由界面人话提示。
+ */
+export function normalizeCaptainUrl(input: string): string | null {
+  const s = input.trim();
+  if (!s || /\s/.test(s)) return null;
+  let scheme = 'http';
+  let rest = s;
+  const schemeAt = s.indexOf('://');
+  if (schemeAt >= 0) {
+    scheme = s.slice(0, schemeAt).toLowerCase();
+    if (scheme !== 'http' && scheme !== 'https') return null;
+    rest = s.slice(schemeAt + 3);
+  }
+  const authority = rest.split(/[/?#]/)[0];
+  if (!authority || authority.includes('@')) return null;
+  let host: string;
+  let portStr: string | undefined;
+  if (authority.startsWith('[')) {
+    const close = authority.indexOf(']');
+    if (close < 0) return null;
+    const inside = authority.slice(1, close);
+    if (!inside || !/^[0-9a-fA-F:.]+$/.test(inside)) return null;
+    const tail = authority.slice(close + 1);
+    if (tail === '') portStr = undefined;
+    else if (tail.startsWith(':')) portStr = tail.slice(1);
+    else return null;
+    host = `[${inside.toLowerCase()}]`;
+  } else {
+    const colon = authority.indexOf(':');
+    const rawHost = colon >= 0 ? authority.slice(0, colon) : authority;
+    portStr = colon >= 0 ? authority.slice(colon + 1) : undefined;
+    if (portStr !== undefined && portStr.includes(':')) return null;
+    if (!rawHost || !/^[A-Za-z0-9._-]+$/.test(rawHost)) return null;
+    host = rawHost.toLowerCase();
+  }
+  let port: number | null = null;
+  if (portStr !== undefined && portStr !== '') {
+    if (!/^\d+$/.test(portStr)) return null;
+    port = Number(portStr);
+    if (port < 1 || port > 65535) return null;
+  }
+  if (port === null && scheme === 'http') port = 17890;
+  return port === null ? `${scheme}://${host}` : `${scheme}://${host}:${port}`;
+}
+
+/** 同步/镜像前先规范化队长地址，填错在本机就拦下人话提示，
+ * 不拿坏地址去连队长机等超时 */
+function mustCaptainUrl(raw: string): string {
+  const url = normalizeCaptainUrl(raw);
+  if (!url) {
+    throw new ApiError(
+      '队长机地址不对：填队长给的地址，如 http://192.168.1.5:17890', 400);
+  }
+  return url;
+}
+
+export interface TeamLanAddress {
+  name: string; address: string; url: string;
+  /** 虚拟网卡地址（成员多半连不上，界面标注备选） */
+  virtual: boolean;
+}
+export interface TeamLanInfo {
+  port: number; urls: string[]; addresses: TeamLanAddress[];
+  /** 查不到地址时 sidecar 给的 ipconfig 手查指引；有地址时为空串 */
+  hint: string;
+}
+
+/** 队长侧：本机局域网地址（sidecar 读网卡，urls 带实际端口） */
+export async function teamLanAddress(): Promise<TeamLanInfo> {
+  const d = await api<{
+    port?: number; urls?: string[];
+    addresses?: TeamLanAddress[]; hint?: string;
+  }>('/api/team/lan-address');
+  const addresses = (d.addresses ?? []).map((a) => ({
+    name: str(a.name), address: str(a.address), url: str(a.url),
+    virtual: !!a.virtual,
+  })).filter((a) => a.url);
+  return {
+    port: num(d.port),
+    urls: (d.urls ?? []).map(str).filter(Boolean),
+    addresses,
+    hint: str(d.hint),
+  };
+}
+
 export async function teamCreate(): Promise<{ code: string; hint: string }> {
   // 双击建房只建一间：在途重复调用返回同一结果
   return dedupeInflight('team-create', async () => {
@@ -1254,7 +1345,7 @@ export async function teamSyncFrom(args: {
   captainUrl: string; code: string; since?: number;
 }): Promise<TeamPull> {
   const d = await post<TeamPull>('/api/team/sync-from', {
-    captainUrl: args.captainUrl.trim().replace(/\/+$/, ''),
+    captainUrl: mustCaptainUrl(args.captainUrl),
     code: args.code.trim(), since: args.since ?? 0,
   });
   return { seq: num(d.seq), members: (d.members ?? []).map(str), events: d.events ?? [] };
@@ -1527,7 +1618,7 @@ export async function teamMirror(args: {
   captainUrl: string; code: string; since?: number; memberId: string;
 }): Promise<TeamPull> {
   const d = await post<TeamPull>('/api/team/mirror', {
-    captainUrl: args.captainUrl.trim().replace(/\/+$/, ''),
+    captainUrl: mustCaptainUrl(args.captainUrl),
     code: args.code.trim(), since: args.since ?? 0, memberId: args.memberId,
   });
   return {

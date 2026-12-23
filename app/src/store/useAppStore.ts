@@ -123,8 +123,10 @@ export interface AppState {
   loading: boolean;
   /** 正在生成回复（流式中或降级处理中） */
   busy: boolean;
-  /** toast 文案（自绘 .toast，不用浏览器原生弹窗） */
+  /** 当前 toast 文案（自绘 .toast，不用浏览器原生弹窗）；null=无提示 */
   notice: string | null;
+  /** 排队等着显示的 toast（不含当前条），按先后顺序逐条显示 */
+  noticeQueue: string[];
   // UI 状态
   theme: 'light' | 'dark';
   rightTab: RightTab;
@@ -201,6 +203,8 @@ export interface AppState {
   /** /compact：把当前对话提炼进记忆节点并刷新右栏 */
   compactMemory: () => Promise<void>;
   showNotice: (text: string) => void;
+  /** 关掉当前 toast（点击或到时），队列里下一条顶上 */
+  dismissNotice: () => void;
   setActive: (id: string | null) => void;
   toggleTheme: () => void;
   setRightTab: (tab: RightTab) => void;
@@ -231,12 +235,37 @@ export const useAppStore = create<AppState>()((set, get) => {
       sessions: st.sessions.map((s) => (s.id === id ? fn(s) : s)),
     }));
 
-  const showNotice = (text: string) => {
-    set({ notice: text });
+  // toast 队列：新提示不再覆盖还没读完的当前条，排队逐条显示；
+  // 当前+排队上限 5 条，超了丢最旧的排队条（当前条不丢）；
+  // 与上一条（当前或队尾）完全相同的连续重复直接忽略。
+  const NOTICE_MAX = 5;
+  // 长提示多停一会儿，4 秒读不完的报错等于没说；每条按自己长度计时
+  const noticeDuration = (text: string) =>
+    Math.min(12000, 4200 + Math.max(0, text.length - 40) * 60);
+  const armNoticeTimer = () => {
     if (noticeTimer) clearTimeout(noticeTimer);
-    // 长提示多停一会儿，4 秒读不完的报错等于没说
-    noticeTimer = setTimeout(() => set({ notice: null }),
-      Math.min(12000, 4200 + Math.max(0, text.length - 40) * 60));
+    noticeTimer = null;
+    const cur = get().notice;
+    if (cur) noticeTimer = setTimeout(dismissNotice, noticeDuration(cur));
+  };
+  const dismissNotice = () => {
+    const [next, ...rest] = get().noticeQueue;
+    set({ notice: next ?? null, noticeQueue: rest });
+    armNoticeTimer();
+  };
+  const showNotice = (text: string) => {
+    if (!text) return;
+    const { notice, noticeQueue } = get();
+    if (text === noticeQueue[noticeQueue.length - 1]) return;
+    if (!notice) {
+      set({ notice: text });
+      armNoticeTimer();
+      return;
+    }
+    if (!noticeQueue.length && text === notice) return;
+    const waiting = noticeQueue.length >= NOTICE_MAX - 1
+      ? noticeQueue.slice(-(NOTICE_MAX - 2)) : noticeQueue;
+    set({ noticeQueue: [...waiting, text] });
   };
 
   /** 拉某会话消息+节点（懒加载）；已加载且非强制时跳过 */
@@ -419,6 +448,7 @@ export const useAppStore = create<AppState>()((set, get) => {
     loading: false,
     busy: false,
     notice: null,
+    noticeQueue: [],
     theme: lsGet(LS.theme) === 'dark' ? 'dark' : 'light',
     rightTab: 'memory',
     consoleOpen: false,
@@ -439,6 +469,7 @@ export const useAppStore = create<AppState>()((set, get) => {
     prefs: { ...DEFAULT_PREFS, ...(lsJson<Partial<AppPrefs>>(LS.prefs) ?? {}) },
 
     showNotice,
+    dismissNotice,
 
     init: () => {
       if (initPromise) return initPromise;

@@ -1,7 +1,7 @@
 // 左栏：新建对话 + 团队协作/插件/多智能体协同入口 + 对话列表 + 用户栏。
 // 对应单文件 <aside id="left">：侧栏可折叠为 56px 轨道（ui-sidebar），
 // 父子对话像文件夹折叠（v54，状态存 localStorage memchain-collapsed）。
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import type { Session } from '../lib/types';
 import { useEscape } from '../lib/ui';
 import {
@@ -78,7 +78,19 @@ export default function Sidebar({
   const [collapsed, setCollapsed] = useState<Set<string>>(loadCollapsed);
   const [avaMenu, setAvaMenu] = useState(false);
   const [anchorId, setAnchorId] = useState<string | null>(null);
-  useEscape(() => setAvaMenu(false), { enabled: avaMenu, capture: true });
+  const avaTriggerRef = useRef<HTMLDivElement>(null);
+  const avaMenuRef = useRef<HTMLDivElement>(null);
+  // 键盘打开头像菜单时焦点进首项；鼠标打开不抢焦点
+  const avaFocusFirstRef = useRef(false);
+  useEscape(() => {
+    setAvaMenu(false);
+    avaTriggerRef.current?.focus();
+  }, { enabled: avaMenu, capture: true });
+  useEffect(() => {
+    if (!avaMenu || !avaFocusFirstRef.current) return;
+    avaFocusFirstRef.current = false;
+    avaMenuRef.current?.querySelector<HTMLElement>('button')?.focus();
+  }, [avaMenu]);
   const keyActivate = (fn: () => void) => (e: React.KeyboardEvent) => {
     if (e.key === 'Enter' || e.key === ' ') {
       e.preventDefault();
@@ -324,11 +336,24 @@ export default function Sidebar({
       </div>
       <div className="userbar" style={{ position: 'relative' }}>
         <div
+          ref={avaTriggerRef}
           style={{ display: 'flex', alignItems: 'center', gap: 10, flex: 1, minWidth: 0 }}
           role="button" tabIndex={0} aria-haspopup="menu" aria-expanded={avaMenu}
           aria-label="账号菜单"
           onClick={() => setAvaMenu((v) => !v)}
-          onKeyDown={keyActivate(() => setAvaMenu((v) => !v))}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' || e.key === ' ' || e.key === 'ArrowDown') {
+              e.preventDefault();
+              if (avaMenu && e.key !== 'ArrowDown') {
+                setAvaMenu(false);
+              } else if (avaMenu) {
+                avaMenuRef.current?.querySelector<HTMLElement>('button')?.focus();
+              } else {
+                avaFocusFirstRef.current = true;
+                setAvaMenu(true);
+              }
+            }
+          }}
         >
           <div className="avatar">{userName.slice(0, 1) || '访'}</div>
           <div className="who"><b>{userName}</b><span>{userSub}</span></div>
@@ -344,7 +369,8 @@ export default function Sidebar({
               onClick={() => setAvaMenu(false)}
               onContextMenu={(e) => { e.preventDefault(); setAvaMenu(false); }}
             />
-            <div className="ava-menu" style={{ left: 12, bottom: 76 }}>
+            <div className="ava-menu" role="menu" ref={avaMenuRef}
+              style={{ left: 12, bottom: 76 }}>
               <div className="head">
                 <b>{accountEmail ?? '未登录'}</b>
                 <div>{accountEmail ? '本机账号 · 数据在本机' : '本地模式 · 数据只存在本机'}</div>

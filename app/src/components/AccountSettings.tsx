@@ -5,7 +5,7 @@ import { useEffect, useRef, useState } from 'react';
 import * as api from '../lib/api';
 import type { MailConfig } from '../lib/types';
 import { useAppStore } from '../store/useAppStore';
-import { downloadBlob, useEscape } from '../lib/ui';
+import { downloadBlob, useDirtyGuard, useEscape } from '../lib/ui';
 
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -35,6 +35,9 @@ export default function AccountSettings() {
   const [codeEmail, setCodeEmail] = useState('');
   const [mailLoading, setMailLoading] = useState(false);
   const mailBusyRef = useRef(false);
+  // 已保存的发信邮箱基线（读取/保存成功时更新）：输入偏离它
+  // 或授权码非空 = 发信草稿未保存，关闭设置前先确认
+  const mailSavedUser = useRef('');
   useEscape(() => setConfirmClear(false),
     { enabled: confirmClear, capture: true });
   const timer = useRef<ReturnType<typeof setInterval> | null>(null);
@@ -45,6 +48,7 @@ export default function AccountSettings() {
     api.getMailConfig()
       .then((cfg) => {
         setMail(cfg); setMailUser(cfg.user); setMailLoadError(null);
+        mailSavedUser.current = cfg.user;
       })
       .catch((e) => setMailLoadError(
         `发信配置没读出来：${errText(e)}，点「重新读取」再试`))
@@ -57,6 +61,24 @@ export default function AccountSettings() {
   }, [offline]);
 
   useEffect(() => () => { if (timer.current) clearInterval(timer.current); }, []);
+
+  // 未保存输入守卫：注册表单填了任何一项（未登录时）或发信
+  // 邮箱偏离已保存基线/授权码非空，关闭设置先确认；
+  // 注册/保存发信成功后字段清空、基线更新，dirty 自动清掉
+  useDirtyGuard(
+    'account-drafts', '账号注册/发信配置',
+    () => (mode === 'register' && !s.accountEmail
+        && !!(email || password || password2 || code))
+      || !!mailPass
+      || mailUser.trim().toLowerCase()
+        !== mailSavedUser.current.trim().toLowerCase(),
+    () => {
+      setEmail(''); setPassword(''); setPassword2(''); setCode('');
+      setError(null);
+      setMailPass(''); setMailUser(mailSavedUser.current);
+      setMailError(null);
+    },
+  );
 
   const startCountdown = () => {
     setCountdown(60);
@@ -129,6 +151,8 @@ export default function AccountSettings() {
       setPassword('');
       setPassword2('');
       setCode('');
+      // 注册成功清邮箱，免得退出登录后残留邮箱被误判成注册草稿
+      if (mode === 'register') setEmail('');
     } catch (e) {
       setError(errText(e));
     } finally {
@@ -155,8 +179,11 @@ export default function AccountSettings() {
         user: mailUser.trim().toLowerCase(), pass: mailPass.trim(),
       });
       setMailPass('');
+      // 保存成功即清 dirty：基线更新到刚保存的邮箱
+      // （重读配置失败也不把已保存的输入误判成草稿）
+      mailSavedUser.current = mailUser.trim().toLowerCase();
       const cfg = await api.getMailConfig().catch(() => null);
-      if (cfg) setMail(cfg);
+      if (cfg) { setMail(cfg); mailSavedUser.current = cfg.user; }
       s.showNotice(hint);
     } catch (e) {
       setMailError(errText(e));

@@ -1,8 +1,9 @@
 // 设置弹窗：左竖排六项（通用/模型/账号/权限/连接器/关于），固定长宽，
 // 对应单文件 #setMask（L1024）+ SET_SECTIONS（L2336）。各页内容由上层注入。
+import { useEffect, useRef, useState } from 'react';
 import { SETTINGS_SECTIONS, type SettingsSection } from '../lib/types';
 import { IconClose } from './icons';
-import { useEscape } from '../lib/ui';
+import { activeDirtyGuards, discardDirtyDrafts } from '../lib/ui';
 
 const ICONS: Record<SettingsSection, React.ReactNode> = {
   general: (
@@ -51,21 +52,66 @@ export interface SettingsModalProps {
 }
 
 export default function SettingsModal(p: SettingsModalProps) {
-  // Esc 关闭（内层删除确认等 capture 先行，不连带关设置）；
-  // 正在输入框里打字时 Esc 不关设置——关掉会卸载整页，
-  // 未保存的提供商表单/密钥就没了，先点关闭按钮或点遮罩才关
-  useEscape(() => {
-    const el = document.activeElement as HTMLElement | null;
-    if (el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA'
-      || el.tagName === 'SELECT' || el.isContentEditable)) {
-      el.blur();
-      return;
-    }
-    p.onClose?.();
-  }, { enabled: p.open });
+  // 未保存草稿确认：遮罩/X/Esc 关闭前先查守卫注册表，
+  // 有草稿弹自绘确认（继续编辑/放弃关闭），不直接卸载丢输入。
+  const [confirmDiscard, setConfirmDiscard] = useState<string[] | null>(null);
+  const confirmRef = useRef<string[] | null>(null);
+  confirmRef.current = confirmDiscard;
+  const onCloseRef = useRef(p.onClose);
+  onCloseRef.current = p.onClose;
+  const requestClose = () => {
+    if (confirmRef.current) return; // 确认已在弹，不重复弹
+    const dirty = activeDirtyGuards();
+    if (dirty.length) setConfirmDiscard(dirty.map((g) => g.label));
+    else onCloseRef.current?.();
+  };
+  const requestCloseRef = useRef(requestClose);
+  requestCloseRef.current = requestClose;
+  // App 层 Esc 发现有草稿时发这个事件转到这里弹确认，
+  // 保证任何关闭路径都绕不过确认
+  useEffect(() => {
+    if (!p.open) return;
+    const onRequest = () => requestCloseRef.current();
+    window.addEventListener('memchain:request-settings-close', onRequest);
+    return () => window.removeEventListener(
+      'memchain:request-settings-close', onRequest);
+  }, [p.open]);
+  // Esc（捕获阶段，抢在 App 层 Esc 前处理并拦下）：
+  // 确认框开着 → 只关确认框（继续编辑）；内层小弹窗
+  // （删除/清除确认等 .mc-dlg）开着 → 让它自己的 capture 先关，
+  // 这里不抢；正在输入框打字 → 只失焦不关设置（同旧口径，
+  // 关掉会卸载整页丢草稿）；其余 → 走 requestClose 查草稿。
+  useEffect(() => {
+    if (!p.open) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      if (confirmRef.current) {
+        e.preventDefault();
+        e.stopPropagation();
+        setConfirmDiscard(null);
+        return;
+      }
+      if (document.querySelector('#setMask .mc-dlg')) return;
+      const el = document.activeElement as HTMLElement | null;
+      if (el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA'
+        || el.tagName === 'SELECT' || el.isContentEditable)) {
+        e.stopPropagation();
+        el.blur();
+        return;
+      }
+      e.preventDefault();
+      e.stopPropagation();
+      requestCloseRef.current();
+    };
+    document.addEventListener('keydown', onKey, true);
+    return () => document.removeEventListener('keydown', onKey, true);
+  }, [p.open]);
+  // 弹窗关掉后清掉残留确认状态，下次打开不带旧确认
+  useEffect(() => { if (!p.open) setConfirmDiscard(null); }, [p.open]);
   if (!p.open) return null;
   return (
-    <div className="mask show" id="setMask" onClick={p.onClose}>
+    <>
+    <div className="mask show" id="setMask" onClick={requestClose}>
       <div className="modal" onClick={(e) => e.stopPropagation()}>
         <div className="set-shell">
           <nav className="set-nav">
@@ -88,7 +134,7 @@ export default function SettingsModal(p: SettingsModalProps) {
               <button className="cfg-btn" onClick={p.onOpenConfig}>下载配置文件</button>
               <button
                 className="set-close" aria-label="关闭设置" title="关闭（Esc）"
-                onClick={p.onClose}
+                onClick={requestClose}
               >{IconClose}</button>
             </div>
             <div id="setMain">
@@ -110,5 +156,32 @@ export default function SettingsModal(p: SettingsModalProps) {
         </div>
       </div>
     </div>
+    {confirmDiscard && (
+      <div className="mc-dlg" onClick={() => setConfirmDiscard(null)}>
+        <div
+          className="mc-card" role="alertdialog" aria-modal="true"
+          aria-label="未保存的输入"
+          onClick={(e) => e.stopPropagation()}
+        >
+          <h3>有未保存的输入（{confirmDiscard.join('、')}），
+            现在关闭设置会丢掉这些草稿。</h3>
+          <div className="mc-btns">
+            <button
+              className="mc-cancel" autoFocus
+              onClick={() => setConfirmDiscard(null)}
+            >继续编辑</button>
+            <button
+              className="mc-danger"
+              onClick={() => {
+                setConfirmDiscard(null);
+                discardDirtyDrafts();
+                p.onClose?.();
+              }}
+            >放弃关闭</button>
+          </div>
+        </div>
+      </div>
+    )}
+    </>
   );
 }
