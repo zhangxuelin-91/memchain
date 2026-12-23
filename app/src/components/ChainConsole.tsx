@@ -556,7 +556,12 @@ export default function ChainConsole(p: ChainConsoleProps) {
     }
     p.onBack?.();
   }, { enabled: !tableOpen, capture: true });
-  const [edit, setEdit] = useState<{ id: string; title: string; body: string; kind: string } | null>(null);
+  // 节点编辑草稿按节点存：改到一半点别的节点再回来，
+  // 未保存改动还在，不无声丢弃（保存成功后清该节点草稿）
+  type NodeDraft = { id: string; title: string; body: string; kind: string };
+  const [editDrafts, setEditDrafts] = useState<Record<string, NodeDraft>>({});
+  const setEdit = (d: NodeDraft) =>
+    setEditDrafts((prev) => ({ ...prev, [d.id]: d }));
   const sel = p.nodes.find((n) => n.id === p.selectedId) ?? null;
   const hints = p.nodes.filter((n) => n.kind.includes('Hint'));
   const mistakes = p.nodes.filter((n) => n.mistake || n.kind.includes('记错'));
@@ -572,8 +577,8 @@ export default function ChainConsole(p: ChainConsoleProps) {
   const ragCount = p.nodes.filter((n) => n.kind.includes('RAG')).length;
   const last = p.nodes[p.nodes.length - 1];
   const editState = sel
-    ? (edit?.id === sel.id ? edit
-      : { id: sel.id, title: sel.title, body: sel.body, kind: sel.kind })
+    ? (editDrafts[sel.id]
+      ?? { id: sel.id, title: sel.title, body: sel.body, kind: sel.kind })
     : null;
   const editDirty = !!(sel && editState
     && (editState.title !== sel.title || editState.body !== sel.body
@@ -586,10 +591,20 @@ export default function ChainConsole(p: ChainConsoleProps) {
       return;
     }
     setEditError(null);
-    await runBusy(() => p.onUpdateNode?.(sel.id, {
-      title: editState.title.trim(),
-      body: editState.body, kind: editState.kind,
-    }) ?? Promise.resolve());
+    const id = sel.id;
+    await runBusy(async () => {
+      const ok = await (p.onUpdateNode?.(id, {
+        title: editState.title.trim(),
+        body: editState.body, kind: editState.kind,
+      }) ?? Promise.resolve(true));
+      if (ok !== false) {
+        setEditDrafts((prev) => {
+          const next = { ...prev };
+          delete next[id];
+          return next;
+        });
+      }
+    });
   };
   const runBusy = async (fn: () => Promise<unknown>) => {
     if (busy) return;
@@ -735,7 +750,7 @@ export default function ChainConsole(p: ChainConsoleProps) {
                         disabled={busy || !editDirty}
                         title={editDirty ? undefined : '没有改动，不用保存'}
                         onClick={() => void saveEdit()}
-                      >{busy ? '处理中…' : editDirty ? '保存改动' : '已保存'}</button>
+                      >{busy ? '处理中…' : editDirty ? '保存改动（未保存）' : '已保存'}</button>
                       <button
                         className="btn ghost" style={{ padding: 11 }}
                         disabled={busy}

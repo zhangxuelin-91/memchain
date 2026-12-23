@@ -76,7 +76,7 @@ fromUrl）都**拦住热更新**，新前端不会先装上掩盖弹窗；用户
 ## 发布大改
 
 ```bash
-node scripts/publish-update.mjs 0.4.0 "大改说明" \
+cargo run -p memchain-update --bin publish-update -- 0.4.0 "大改说明" \
   --installer-version 0.4.0 \
   --installer-url https://github.com/<用户名>/memchain/releases/download/v0.4.0/MemChain-0.4.0-setup.exe \
   --installer-notes "弹窗更新说明" \
@@ -91,7 +91,7 @@ node scripts/publish-update.mjs 0.4.0 "大改说明" \
 默认中止（防覆盖远端回填），确属离线加 `--offline`；确认
 不再需要时加 `--no-installer` 清掉。新版本号必须高于本地
 与远端 manifest，否则中止。脚本测试：
-`node tests/publish-update.mjs`。
+`cargo test -p memchain-update --bin publish-update`。
 
 ## sidecar 待接（薄层转发）
 

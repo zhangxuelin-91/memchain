@@ -1,4 +1,4 @@
-/* composer.css — 输入区：目标条、附件/权限上弹/优化开关/模型选择/语音/发送蓝圆钮
+/* composer.css — 输入区：目标条、附件/权限上弹/优化按钮/模型选择/语音/发送蓝圆钮
  * 来源：frontend/index.html 的 21 个 <style> 块 + 3 处 JS 注入样式（L4775/L5091/L5637），
  * 按选择器归类提取；同选择器多处定义已合并（后定义属性覆盖先定义，!important 优先保留），
  * 规则顺序保持单文件中的相对次序。模块间导入顺序见 main.tsx。 */
@@ -67,17 +67,13 @@
 #optNote{display:none;margin-top:8px;font-size:12px;color:var(--muted);align-items:center;gap:8px}
 #optNote.show{display:flex}
 #optNote button{font-size:12px;padding:4px 10px;border:1px solid var(--line);border-radius:999px;background:var(--panel);cursor:pointer}
-/* v49 composer 按截图：回退/模型/语音/发送一行，蓝色圆钮白上箭头，优化开关 */
+/* v49 composer 按截图：回退/模型/语音/发送一行，圆钮上箭头，优化单击按钮 */
 .composer .bar{display:flex;align-items:center;gap:8px;margin-top:8px;flex-wrap:wrap}
 #rollbackBtn{order:1;border:none;background:transparent;font-size:14px;font-weight:600;color:var(--ink2);display:flex;align-items:center;gap:6px;padding:7px 6px;cursor:pointer;white-space:nowrap}
 #rollbackBtn:hover{color:var(--ink)}
 #attachBtn{order:2}
 #permMenuBtn{order:3}
 #optBtn{order:4;display:flex;align-items:center;gap:7px}
-#optBtn .sw{width:40px;height:23px;border-radius:99px;background:var(--chip);position:relative;flex:none;transition:.2s}
-#optBtn .sw::after{content:'';position:absolute;top:2.5px;left:3px;width:18px;height:18px;border-radius:50%;background:#fff;box-shadow:0 1px 4px rgba(0,0,0,.25);transition:.2s}
-#optBtn.on .sw{background:var(--ink)}
-#optBtn.on .sw::after{left:19px}
 #modelBtn{order:10;margin-left:auto;font-size:15px;font-weight:550;color:var(--ink);padding:7px 4px;white-space:nowrap;min-width:0;flex:0 1 auto;overflow:hidden;text-overflow:ellipsis}
 #voiceBtn{order:11;width:40px;height:40px;border-radius:50%;border:none;background:transparent;display:grid;place-items:center;color:var(--ink2);cursor:pointer;flex:none;padding:0}
 #voiceBtn:hover{background:var(--hover);color:var(--ink)}

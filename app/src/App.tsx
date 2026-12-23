@@ -3,6 +3,7 @@
 // （store/useAppStore → lib/api → sidecar），黑白 UI 与窗口圆点保持原样。
 import { useEffect, useRef, useState } from 'react';
 import { copyText, downloadBlob, hasDirtyDrafts, useEscape } from './lib/ui';
+import { scrubVerbatimText } from './lib/paths';
 import TrafficLights from './components/TrafficLights';
 import Sidebar from './components/Sidebar';
 import ChatView from './components/ChatView';
@@ -84,7 +85,7 @@ function ScopePanel({ kind, sessionId, title, onClose }: {
         name: sv.name, desc: `${sv.command} ${sv.args.join(' ')}`.trim(),
       })))
       : api.detectSkills().then((d) => d.skills.map((sk) => ({
-        name: sk.name, desc: sk.desc || sk.source || sk.path,
+        name: sk.name, desc: scrubVerbatimText(sk.desc || sk.source || sk.path),
       })));
     load.then(setItems).catch((e: unknown) => {
       setItems([]);
@@ -600,7 +601,12 @@ export default function App() {
     // （设置与控制台有各自的 Esc 失焦处理，这里只拦面板层）
     const ae = document.activeElement as HTMLElement | null;
     if (ae && (ae.tagName === 'INPUT' || ae.tagName === 'TEXTAREA'
-      || ae.tagName === 'SELECT' || ae.isContentEditable)) return;
+      || ae.tagName === 'SELECT' || ae.isContentEditable)) {
+      // 面板里打字时 Esc 先失焦（同设置/控制台口径），
+      // 不关整层丢草稿，也不是按了没反应；再按一次关面板
+      if (s.panel) ae.blur();
+      return;
+    }
     if (s.panel) { s.setPanel(null); return; }
     if (s.settingsOpen) {
       // 有未保存草稿时不直接关：转 SettingsModal 弹确认，绕不过
@@ -767,7 +773,7 @@ export default function App() {
             onClick={() => s.setPref('webSearchEnabled', !s.prefs.webSearchEnabled)} />
         </div>
         <div className="set-row">
-          <div className="info"><b>搜索提供方</b></div>
+          <div className="info"><b>搜索提供方</b><p>联网搜索未接入前不可选，控件已禁用</p></div>
           <select className="model-sel" aria-label="搜索提供方" disabled title="暂未接入执行，接入后才能改" value={s.prefs.webSearchProvider}
             onChange={(e) => s.setPref('webSearchProvider', e.target.value)}>
             <option value="deepseek">DeepSeek</option>
@@ -834,15 +840,20 @@ export default function App() {
       <header
         data-tauri-drag-region=""
         title={isTauri() ? '拖动移动窗口，双击最大化/还原' : undefined}
-        onDoubleClick={(e) => {
-          // 顶栏非按钮区双击最大化/还原（与系统标题栏同手感）：
-          // 按钮/输入/菜单/圆点上双击不触发；有文本选区时不触发，
-          // 防拖拽选字冲突；浏览器预览无窗口不打扰；失败人话提示
-          if (!isTauri()) return;
+        onMouseDown={(e) => {
+          // 顶栏非按钮区双击最大化/还原（与系统标题栏同手感）。
+          // 必须在第二次 mousedown（detail===2）处理，不能等
+          // dblclick：data-tauri-drag-region 第一次按下就启动原生
+          // 窗口拖拽，WebView2 里 dblclick 经常被拖拽吞掉，
+          // 这正是「双击标题栏不最大化」的根因。壳侧已 deny
+          // internal_toggle_maximize，这里是唯一处理点，不会双重
+          // toggle 抵消。按钮/输入/菜单/圆点上双击不触发；
+          // 浏览器预览无窗口不打扰；失败人话提示。
+          if (e.detail !== 2 || e.button !== 0 || !isTauri()) return;
           const el = e.target as HTMLElement;
           if (el.closest('button,input,textarea,select,a,[role="menu"],#mcTraffic')) return;
-          if (window.getSelection()?.toString()) return;
           e.preventDefault();
+          e.stopPropagation();
           void winAct('toggle_maximize', s.showNotice);
         }}
       >
@@ -1123,7 +1134,7 @@ export default function App() {
         onOpenConfig={() => {
           const cfg = {
             profile: 'memchain', theme: s.theme, permission: s.permission,
-            promptOpt: s.promptOpt, model: s.modelId, effort: s.effort,
+            promptOpt: 'manual-button', model: s.modelId, effort: s.effort,
             prefs: s.prefs, scopes: s.scopes,
             note: '忆链配置文件：命名空间分区，API Key 不在此文件内（凭据库只写）',
           };
@@ -1166,61 +1177,61 @@ export default function App() {
             className="ctxmenu show" role="menu" aria-label="对话操作"
             style={{ left: ctxMenu.x, top: ctxMenu.y }}
           >
-            <button onClick={() => { setCtxMenu(null); void s.togglePin(menuSession.id); }}>
+            <button onClick={() => { closeCtxMenu(); void s.togglePin(menuSession.id); }}>
               <span className="ic">{IconStar}</span>{menuSession.pinned ? '取消置顶' : '置顶会话'}
             </button>
             <button onClick={() => {
-              setCtxMenu(null);
+              closeCtxMenu();
               openTextDlg({ kind: 'rename', sessionId: menuSession.id, initial: menuSession.title });
             }}><span className="ic">{IconEdit}</span>重命名<kbd>Ctrl + Alt + G</kbd></button>
             <hr />
             <button onClick={() => {
-              setCtxMenu(null);
+              closeCtxMenu();
               void copyText(menuSession.id).then((ok) => s.showNotice(
                 ok ? `Session ID 已复制：${menuSession.id}`
                   : `复制失败，Session ID：${menuSession.id}`));
             }}><span className="ic">{IconCopy}</span>复制 Session ID</button>
             <button onClick={() => {
-              setCtxMenu(null);
+              closeCtxMenu();
               void s.selectSession(menuSession.id);
               s.setConsoleOpen(false);
             }}><span className="ic">{IconExternal}</span>在应用中打开<kbd>›</kbd></button>
             <button onClick={() => {
-              setCtxMenu(null);
+              closeCtxMenu();
               void s.selectSession(menuSession.id);
               s.setConsoleOpen(true);
             }}><span className="ic">{IconChain}</span>记忆图谱（链式）...</button>
             <button onClick={() => {
-              setCtxMenu(null);
+              closeCtxMenu();
               void s.newChildSession(menuSession.id);
             }}><span className="ic">{IconChild}</span>新建子对话</button>
             <button onClick={() => {
-              setCtxMenu(null);
+              closeCtxMenu();
               void s.selectSession(menuSession.id);
               setTableId(menuSession.id);
             }}><span className="ic">{IconTable}</span>纵横表</button>
             <button onClick={() => {
-              setCtxMenu(null);
+              closeCtxMenu();
               setScopeDlg({ kind: 'mcp', sessionId: menuSession.id });
             }}><span className="ic">{IconScope}</span>MCP 作用域...</button>
             <button onClick={() => {
-              setCtxMenu(null);
+              closeCtxMenu();
               setScopeDlg({ kind: 'skills', sessionId: menuSession.id });
             }}><span className="ic">{IconScope}</span>Skill 作用域...</button>
             <button onClick={() => {
-              setCtxMenu(null);
+              closeCtxMenu();
               openTextDlg({
                 kind: 'workpath', sessionId: menuSession.id,
                 initial: menuSession.workPath ?? '',
               });
             }}><span className="ic">{IconFolder}</span>工作路径...</button>
             <button onClick={() => {
-              setCtxMenu(null);
+              closeCtxMenu();
               void s.selectSession(menuSession.id).then(() => s.compactMemory());
               s.setConsoleOpen(true);
             }}><span className="ic">{IconSearch}</span>索引本对话并打开图谱</button>
             <button onClick={() => {
-              setCtxMenu(null);
+              closeCtxMenu();
               if (s.conn !== 'online') {
                 s.showNotice('本地服务未连接，暂时没法重新排序，连上后再试');
                 return;
@@ -1230,11 +1241,11 @@ export default function App() {
                 .catch((e: unknown) => s.showNotice(
                   `排序刷新失败：${e instanceof Error ? e.message : String(e)}`));
             }}><span className="ic">{IconSort}</span>自动排序（实验）</button>
-            <button className="danger" onClick={() => { setCtxMenu(null); setDeleteId(menuSession.id); }}>
+            <button className="danger" onClick={() => { closeCtxMenu(); setDeleteId(menuSession.id); }}>
               <span className="ic">{IconTrash}</span>彻底删除对话（删除所有产物）
             </button>
             <hr />
-            <button onClick={() => { setCtxMenu(null); void s.toggleArchive(menuSession.id); }}>
+            <button onClick={() => { closeCtxMenu(); void s.toggleArchive(menuSession.id); }}>
               <span className="ic">{IconArchive}</span>{menuSession.archived ? '取消归档' : '归档会话'}
               <kbd>Ctrl + Shift + A</kbd>
             </button>
@@ -1290,7 +1301,7 @@ export default function App() {
           <div className="mc-card" onClick={(e) => e.stopPropagation()}>
             <h3>删除这个对话？它的消息与记忆节点会一并删除，不能恢复。</h3>
             <div className="mc-btns">
-              <button className="mc-cancel" onClick={() => setDeleteId(null)}>取消</button>
+              <button className="mc-cancel" autoFocus onClick={() => setDeleteId(null)}>取消</button>
               <button
                 className="mc-danger"
                 onClick={() => { const id = deleteId; setDeleteId(null); void s.removeSession(id); }}
@@ -1305,7 +1316,7 @@ export default function App() {
           <div className="mc-card" onClick={(e) => e.stopPropagation()}>
             <h3>开启完全权限？Agent 将可读写任意文件、执行命令且不再逐项询问，误操作可能损坏或泄露数据。请确认你了解风险。</h3>
             <div className="mc-btns">
-              <button className="mc-cancel" onClick={() => setConfirmFull(false)}>已取消，权限不变</button>
+              <button className="mc-cancel" autoFocus onClick={() => setConfirmFull(false)}>已取消，权限不变</button>
               <button
                 className="mc-danger"
                 onClick={() => { setConfirmFull(false); s.setPermission('full'); }}
@@ -1337,14 +1348,14 @@ export default function App() {
               已选 {selectedIds.length} 个对话
             </div>
             <button onClick={() => {
-              setBulkMenu(null); void shareSelected(selectedIds);
+              closeBulkMenu(); void shareSelected(selectedIds);
             }}>
               <span className="ic">{IconShare}</span>链接多对话记忆共享<kbd>Ctrl + G</kbd>
             </button>
             {s.shareGroups.some((g) =>
               g.members.some((id) => selectedIds.includes(id))) && (
               <button onClick={() => {
-                setBulkMenu(null);
+                closeBulkMenu();
                 const groups = s.shareGroups.filter((g) =>
                   g.members.some((id) => selectedIds.includes(id)));
                 void (async () => {
@@ -1357,7 +1368,7 @@ export default function App() {
             )}
             <hr />
             <button onClick={() => {
-              setBulkMenu(null);
+              closeBulkMenu();
               const ids = selectedIds.filter((id) =>
                 !s.sessions.find((x) => x.id === id)?.archived);
               if (!ids.length) {
@@ -1373,12 +1384,12 @@ export default function App() {
               <span className="ic">{IconArchive}</span>批量归档
             </button>
             <button className="danger" onClick={() => {
-              setBulkMenu(null); setBulkDelete(true);
+              closeBulkMenu(); setBulkDelete(true);
             }}>
               <span className="ic">{IconTrash}</span>批量删除（{selectedIds.length} 个）
             </button>
             <hr />
-            <button onClick={() => { setBulkMenu(null); setSelectedIds([]); }}>
+            <button onClick={() => { closeBulkMenu(); setSelectedIds([]); }}>
               <span className="ic">{IconArchive}</span>取消多选<kbd>Esc</kbd>
             </button>
           </div>
@@ -1390,7 +1401,7 @@ export default function App() {
           <div className="mc-card" onClick={(e) => e.stopPropagation()}>
             <h3>彻底删除已选的 {selectedIds.length} 个对话及其记忆节点？不能恢复。</h3>
             <div className="mc-btns">
-              <button className="mc-cancel" onClick={() => setBulkDelete(false)}>取消</button>
+              <button className="mc-cancel" autoFocus onClick={() => setBulkDelete(false)}>取消</button>
               <button className="mc-danger" onClick={() => {
                 const ids = [...selectedIds];
                 setBulkDelete(false); setSelectedIds([]);

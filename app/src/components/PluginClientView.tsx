@@ -11,12 +11,14 @@
 // 该插件的 config（读不到时为空对象）。关闭按钮卸载整个 iframe。
 import { useEffect, useMemo, useRef, useState } from 'react';
 import * as api from '../lib/api';
+import { scrubVerbatimText } from '../lib/paths';
 import { IconClose, IconLayout, IconRefresh } from './icons';
 
 interface SlotInfo { slot: string; title: string }
 type Phase = 'code' | 'run' | 'ready' | 'error' | 'timeout';
 
-const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
+const errText = (e: unknown) =>
+  scrubVerbatimText(e instanceof Error ? e.message : String(e));
 /** JSON 注入 <script> 前转义 <，防 client 代码里的 </script> 截断文档 */
 const jsonForScript = (v: unknown) =>
   JSON.stringify(v ?? null).replace(/</g, '\\u003c');

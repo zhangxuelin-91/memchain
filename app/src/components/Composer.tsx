@@ -1,5 +1,5 @@
-// 输入区：目标条 + 回退/附件/权限上弹/优化开关/模型选择/语音/发送蓝圆钮。
-// 对应单文件 .composer（L772）+ v37 权限往上弹 + v46/v49 优化开关·语音·蓝色圆钮。
+// 输入区：目标条 + 回退/附件/权限上弹/优化按钮/模型选择/语音/发送蓝圆钮。
+// 对应单文件 .composer（L772）+ v37 权限往上弹 + 优化单击按钮·语音·蓝色圆钮。
 import { useEffect, useRef, useState } from 'react';
 import {
   PERMISSION_DESC, PERMISSION_LABELS, slotModelName,
@@ -180,8 +180,9 @@ export default function Composer(p: ComposerProps) {
     }
     voice.toggle();
   };
-  // 输入框内优化（单文件 v53）：停顿 1.2 秒自动优化并替换输入框内容，
-  // 用户可编辑、可还原；发送只发框内当前内容，不在发送时偷偷改。
+  // 输入框内优化：单击「优化」按钮才优化并替换输入框内容
+  // （不是开关、不停顿自动优化），用户可编辑、可还原；
+  // 发送只发框内当前内容，不在发送时偷偷改。
   const [optNote, setOptNote] = useState<string | null>(null);
   const [optUndoArmed, setOptUndoArmed] = useState(false);
   const undoRef = useRef('');
@@ -192,11 +193,20 @@ export default function Composer(p: ComposerProps) {
   textRef.current = text;
   // Avery 2026-12-23：不再停顿自动优化，单击优化按钮才在输入框内优化
   const runOptimize = () => {
+    // 点完按钮焦点必须回输入框：留在按钮上打字没反应，
+    // 按空格/回车还会重复触发优化
+    const refocus = () =>
+      requestAnimationFrame(() => inputRef.current?.focus());
     const v = text.trim();
-    if (!v) { p.onNotice?.('先输入内容，再点优化'); return; }
+    if (!v) { p.onNotice?.('先输入内容，再点优化'); refocus(); return; }
     if (optimizingRef.current) return;
+    if (voice.recording || voice.transcribing) {
+      p.onNotice?.('语音还在识别，等文字填入输入框后再点优化');
+      return;
+    }
     if (v.startsWith('/') || v.includes('【目标】')) {
       p.onNotice?.('斜杠命令/目标条内容不做优化，先改成普通需求再点优化');
+      refocus();
       return;
     }
     optimizingRef.current = true;
@@ -208,6 +218,7 @@ export default function Composer(p: ComposerProps) {
           if (textRef.current.trim()) {
             p.onNotice?.('优化期间输入已改动，优化结果已丢弃，保留你现在的文字；想优化再点一次「优化」');
           }
+          refocus();
           return;
         }
         setOptUndoArmed(false);
@@ -215,11 +226,27 @@ export default function Composer(p: ComposerProps) {
         lastOptimizedRef.current = r.optimized;
         setText(r.optimized);
         setOptNote(`已在输入框内优化，可编辑后发送 · ${r.note}`);
+        refocus();
       })
-      .catch((e: unknown) => p.onNotice?.(
-        `优化失败，原文保留在输入框：${e instanceof Error ? e.message : String(e)}`))
+      .catch((e: unknown) => {
+        p.onNotice?.(
+          `优化失败，原文保留在输入框：${e instanceof Error ? e.message : String(e)}`);
+        refocus();
+      })
       .finally(() => { optimizingRef.current = false; setOptimizing(false); });
   };
+
+  // 切对话清优化残留：optNote/还原原文是上一对话的，
+  // 带到新对话点「还原原文」会把别对话的文字塞进来
+  const optSessionRef = useRef(p.voiceSessionId);
+  useEffect(() => {
+    if (optSessionRef.current === p.voiceSessionId) return;
+    optSessionRef.current = p.voiceSessionId;
+    setOptNote(null);
+    setOptUndoArmed(false);
+    undoRef.current = '';
+    lastOptimizedRef.current = '';
+  }, [p.voiceSessionId]);
 
   // Plan 模式按对话隔离持久化：localStorage 按 voiceSessionId 存，
   // 切对话读目标对话自己的开关，重启后仍在；无会话（新对话）用 'new'。
@@ -773,10 +800,13 @@ export default function Composer(p: ComposerProps) {
             onClick={() => openMenu('perm')}
           >{PERMISSION_LABELS[p.permission]} {IconChevronD}</button>
           <button
-            className="chip-btn" id="optBtn" type="button" aria-label="提示词优化"
-            disabled={optimizing}
+            className={`chip-btn${optimizing ? ' busy' : ''}`} id="optBtn"
+            type="button" aria-label="提示词优化"
+            disabled={optimizing || voice.transcribing}
             aria-busy={optimizing}
-            title="提示词优化：输入完或语音输入完后单击，在输入框内优化，可改可还原（手动触发，不自动优化）"
+            title={voice.transcribing
+              ? '语音识别中，文字填入输入框后再点优化'
+              : '提示词优化：输入完或语音输入完后单击，在输入框内优化，可改可还原（手动触发，不自动优化）'}
             onClick={runOptimize}
           ><span className="opt-t" style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>{IconWand}{optimizing ? '优化中…' : '优化'}</span></button>
           <button
@@ -829,7 +859,7 @@ export default function Composer(p: ComposerProps) {
         </div>
       </div>
       {optNote && (
-        <div id="optNote" className="show">
+        <div id="optNote" className="show" role="status">
           <span id="optNoteText">{optNote}</span>
           <button
             type="button" id="optUndo"

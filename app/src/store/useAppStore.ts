@@ -14,11 +14,11 @@ import type {
   ShareGroup, SidePanel, SlcStatus, TeamState,
 } from '../lib/types';
 import { DEFAULT_PREFS } from '../lib/types';
+import { scrubVerbatimText } from '../lib/paths';
 
 const LS = {
   theme: 'memchain-theme',
   model: 'memchain-model-slot',
-  promptOpt: 'memchain-prompt-opt',
   effort: 'memchain-effort',
   account: 'memchain-account-email',
   multi: 'memchain-multi',
@@ -37,7 +37,8 @@ const lsSet = (k: string, v: string | null) => {
     else localStorage.setItem(k, v);
   } catch { /* 隐私模式等存不了就算了，不挡主链路 */ }
 };
-const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
+const errText = (e: unknown) =>
+  scrubVerbatimText(e instanceof Error ? e.message : String(e));
 
 const lsJson = <T,>(k: string): T | null => {
   try {
@@ -135,8 +136,6 @@ export interface AppState {
   settingsOpen: boolean;
   settingsSection: SettingsSection;
   permission: PermissionMode;
-  /** 提示词优化开关（单文件 v53：开=输入框内停顿优化，可改可还原） */
-  promptOpt: boolean;
   /** 已选模型 slot「providerId / model」，null=未接入 */
   modelId: string | null;
   effort: EffortLevel;
@@ -213,7 +212,6 @@ export interface AppState {
   setSettingsOpen: (open: boolean) => void;
   setSettingsSection: (section: SettingsSection) => void;
   setPermission: (mode: PermissionMode) => void;
-  setPromptOpt: (on: boolean) => void;
   setModel: (id: string | null) => void;
   setEffort: (effort: EffortLevel) => void;
 }
@@ -253,7 +251,9 @@ export const useAppStore = create<AppState>()((set, get) => {
     set({ notice: next ?? null, noticeQueue: rest });
     armNoticeTimer();
   };
-  const showNotice = (text: string) => {
+  const showNotice = (rawText: string) => {
+    // 所有 toast 统一剥 verbatim 路径前缀，报错不露 \\?\
+    const text = scrubVerbatimText(rawText);
     if (!text) return;
     const { notice, noticeQueue } = get();
     if (text === noticeQueue[noticeQueue.length - 1]) return;
@@ -456,7 +456,6 @@ export const useAppStore = create<AppState>()((set, get) => {
     settingsOpen: false,
     settingsSection: 'general',
     permission: 'workspace',
-    promptOpt: lsGet(LS.promptOpt) === '1',
     modelId: lsGet(LS.model),
     effort: (['low', 'medium', 'high'].includes(lsGet(LS.effort) ?? '')
       ? lsGet(LS.effort) : 'medium') as EffortLevel,
@@ -1044,7 +1043,8 @@ export const useAppStore = create<AppState>()((set, get) => {
       } finally { inflight.delete('newChild'); }
     },
 
-    setWorkPath: async (id, workPath) => {
+    setWorkPath: async (id, rawWorkPath) => {
+      const workPath = scrubVerbatimText(rawWorkPath.trim());
       const prev = get().sessions.find((x) => x.id === id)?.workPath ?? '';
       patchLocal(id, (s) => ({ ...s, workPath }));
       try {
@@ -1204,11 +1204,6 @@ export const useAppStore = create<AppState>()((set, get) => {
           set({ permission: prev });
           showNotice(`权限没保存，已保持原档：${errText(e)}`);
         });
-    },
-    setPromptOpt: (on) => {
-      lsSet(LS.promptOpt, on ? '1' : '0');
-      set({ promptOpt: on });
-      showNotice(on ? '提示词优化已开启：单击「优化」在输入框内优化，可改可还原' : '提示词优化已关闭：原样发送');
     },
     setModel: (modelId) => {
       lsSet(LS.model, modelId);

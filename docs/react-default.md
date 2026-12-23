@@ -71,7 +71,7 @@
    `../frontend-dist/**`（或构建时拷入 `frontend/` 目录结构二选一，保持
    sidecar 相对路径 `../frontend-dist` 在安装目录成立）；`loading.html` 保留。
    壳改动必须攒批、只让 Avery 装一次（既有约定）。
-3. **热更新多文件**（`scripts/publish-update.mjs` + sidecar `UPDATE_FILES`）：
+3. **热更新多文件**（`crates/memchain-update/src/bin/publish-update.rs` + sidecar `UPDATE_FILES`）：
    现只打包 `frontend/index.html` + `sidecar/server.mjs` 两文件。
    切默认后热更新包须含 `frontend-dist/index.html` 与 `frontend-dist/assets/*`
    全部文件（文件名带 hash，旧资产清理策略要定：保留上一版资产供回滚，

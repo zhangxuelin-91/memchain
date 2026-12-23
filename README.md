@@ -87,7 +87,7 @@ cd sidecar && node server.mjs        # http://127.0.0.1:17890
   校验失败/坏包拒绝更新保持旧版，替换失败自动回滚备份。数据目录不动。
 - 更新源配置三选一：环境变量 `MEMCHAIN_UPDATE_URL=<manifest 地址>`、
   `MEMCHAIN_GITHUB_REPO=<用户名>/memchain`、或界面 设置→关于→GitHub 更新源 填仓库名保存。
-- 发布新版（团子侧）：`node scripts/publish-update.mjs <版本号> "<说明>"` 生成
+- 发布新版（团子侧）：`cargo run -p memchain-update --bin publish-update -- <版本号> "<说明>"` 生成
   `update/package-<版本>.json` + `update/manifest.json`，然后 `git add -A && git commit && git push`。
   推送后调试通道软件 10 秒内自动更新，正式通道 30 分钟内自动更新，不用重新打包安装。
 - 接口：`GET /api/update/check|status|channel`、`PUT /api/update/channel`（{channel,repo,url}）、

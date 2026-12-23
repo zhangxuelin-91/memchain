@@ -189,3 +189,18 @@ button,nav,header,.navrow,.sec-title,.set-nav,.tabs,.chip,.pill,.dsh-row{-webkit
   .mp-page .mp-actions{width:100%;justify-content:flex-end}
   .mp-page .fetch-row .btn-line{padding:8px 4px;font-size:12.5px}
 }
+
+/* 模型页协调补齐：两列字段标签等高对齐（长标签换行不再
+ * 把左右输入框顶得一高一低）；添加条小屏允许换行不裁字；
+ * 密钥行显示按钮与输入框等高；表单打开滚动定位留边距 */
+.mp-page .mp-grid2 .mp-field label{min-height:30px;display:flex;align-items:flex-end}
+.mp-page .mp-addbar button{white-space:normal;line-height:1.45}
+.mp-page .mp-keyrow{align-items:stretch}
+.mp-page .mp-keyrow .btn-line{display:flex;align-items:center}
+.mp-page .mp-form{scroll-margin-top:12px}
+.mp-page .mp-card-name b{word-break:break-all}
+@media (max-width:720px){
+  .mp-page .mp-grid2 .mp-field label{min-height:0;display:block}
+  .mp-page .mp-modeseg{width:100%}
+  .mp-page .mp-modeseg button{flex:1}
+}

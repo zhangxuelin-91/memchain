@@ -1,4 +1,6 @@
-// 界面小工具：剪贴板兜底 + Esc 关闭弹层 + 未保存草稿守卫注册表。
+// 界面小工具：路径文本清洗 + 剪贴板兜底 + Esc 关闭弹层 + 未保存草稿守卫注册表。
+
+export { scrubVerbatimText } from './paths';
 // 剪贴板 API 在非安全上下文/旧 WebView 里可能不存在，
 // navigator.clipboard?.writeText(...) 会静默什么都不做——
 // 这里统一走「API → 隐藏 textarea 兜底」，成败如实返回。

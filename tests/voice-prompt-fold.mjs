@@ -56,7 +56,7 @@ console.log('  短句优化示例: 帮我做个计划 ->\n'+r.optimized.split('\
 r=await post('/api/prompt/optimize',{text:'帮我做个计划',slot:'mock-stt / mock-chat'});
 check('模型优化结构齐全',r.ok&&r.engine==='model'&&r.optimized.includes('【验收标准】'));
 
-// UI 段为单文件时代测试，React 切默认后删除（React UI 由 react-gaps-contract/react-default-route 覆盖）
+// UI 段为单文件时代测试，React 切默认后删除（React UI 由 react-gaps-contract 覆盖，路由段见 memchain-core/tests/sidecar_http.rs）
 console.log(`\n${pass} PASS / ${fail} FAIL`);
 side.kill();vendor.close();
 process.exit(fail?1:0);

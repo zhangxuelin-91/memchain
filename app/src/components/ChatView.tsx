@@ -9,6 +9,7 @@ import {
   type ImageAttachmentRef,
 } from '../lib/compose';
 import * as api from '../lib/api';
+import { scrubVerbatimText } from '../lib/paths';
 
 // 图片附件回读缓存：同一路径只读一次（刷新/切会话不重复拉）
 const imageCache = new Map<string, Promise<string>>();
@@ -33,7 +34,7 @@ function MessageImage({ image }: { image: ImageAttachmentRef }) {
   if (failed) {
     return (
       <div className="msg-img-missing">
-        【图片附件：{image.name}】文件没读出来（可能已被移走：{image.path}）
+        【图片附件：{image.name}】文件没读出来（可能已被移走：{scrubVerbatimText(image.path)}）
         <button
           type="button" className="chip-btn" style={{ marginLeft: 8 }}
           onClick={() => {

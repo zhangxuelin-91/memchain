@@ -9,8 +9,10 @@ import { fmtSize } from '../lib/compose';
 import type { FileEntry, TaskItem } from '../lib/types';
 import { useActiveSession, useAppStore } from '../store/useAppStore';
 import { IconChain, IconChevronR, IconClock, IconFile } from './icons';
+import { scrubVerbatimText } from '../lib/paths';
 
-const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
+const errText = (e: unknown) =>
+  scrubVerbatimText(e instanceof Error ? e.message : String(e));
 const joinPath = (dir: string, name: string) =>
   `${dir.replace(/[\\/]+$/, '')}/${name}`;
 const parentPath = (p: string) => {
@@ -94,8 +96,24 @@ export function FilesPane({ onMentionFile }: {
       </div>
     );
   }
-  const relOf = (abs: string) => (workspace && abs.startsWith(workspace)
-    ? abs.slice(workspace.length).replace(/^[\\/]+/, '') : abs);
+  // 相对化走 verbatim/斜杠/盘符大小写等价比较：后端给的
+  // workspace 与 path 形式不一致时也不能把 \\?\ 绝对路径露出来
+  const relOf = (rawAbs: string) => {
+    const abs = scrubVerbatimText(rawAbs);
+    const ws = scrubVerbatimText(workspace).replace(/[\\/]+$/, '');
+    if (!ws) return abs;
+    const norm = (x: string) => x.replace(/\\/g, '/');
+    const a = norm(abs); const w = norm(ws);
+    const win = /^[A-Za-z]:/.test(w) || w.startsWith('//');
+    const eq = win
+      ? a.toLowerCase().startsWith(w.toLowerCase()) : a.startsWith(w);
+    // 前缀后必须是分隔符或结尾，C:\ws2 不能算在 C:\ws 里
+    const rest = eq ? a.slice(w.length) : '';
+    return eq && (rest === '' || rest.startsWith('/'))
+      ? rest.replace(/^\/+/, '') : abs;
+  };
+  const atWorkspaceRoot = !!path && !!workspace
+    && relOf(path) === '' ;
   const openFile = async (f: FileEntry) => {
     if (!path) return;
     const abs = joinPath(path, f.name);
@@ -136,18 +154,18 @@ export function FilesPane({ onMentionFile }: {
     <div className="file-pane">
       <div className="file-bar">
         <button
-          className="chip-btn" disabled={busy || !path || path === workspace}
-          title={path === workspace ? '已经在工作区根目录' : '回到上级目录'}
+          className="chip-btn" disabled={busy || !path || atWorkspaceRoot}
+          title={atWorkspaceRoot ? '已经在工作区根目录' : '回到上级目录'}
           onClick={() => path && void load(parentPath(path))}
         >↑ 上级</button>
-        <b title={path ?? ''}>{path ? (relOf(path) || '工作区根目录') : '工作区'}</b>
+        <b title={path ? scrubVerbatimText(path) : ''}>{path ? (relOf(path) || '工作区根目录') : '工作区'}</b>
         <button className="chip-btn" disabled={busy}
           onClick={() => void load(path ?? undefined)}>
           {busy ? '读取中…' : '刷新'}
         </button>
       </div>
       {session?.workPath && (
-        <p className="mp-intro">本对话工作路径：{session.workPath}</p>
+        <p className="mp-intro">本对话工作路径：{scrubVerbatimText(session.workPath)}</p>
       )}
       {error && <div className="form-err" role="alert">{error}</div>}
       {files === null && !error && <p className="mp-intro">正在读取工作区文件…</p>}

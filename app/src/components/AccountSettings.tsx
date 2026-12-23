@@ -3,11 +3,13 @@
 // 发信（服务器已预填 smtp.qq.com:465，只填邮箱+授权码，测试邮件确认）。
 import { useEffect, useRef, useState } from 'react';
 import * as api from '../lib/api';
+import { scrubVerbatimText } from '../lib/paths';
 import type { MailConfig } from '../lib/types';
 import { useAppStore } from '../store/useAppStore';
 import { downloadBlob, useDirtyGuard, useEscape } from '../lib/ui';
 
-const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
+const errText = (e: unknown) =>
+  scrubVerbatimText(e instanceof Error ? e.message : String(e));
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 export default function AccountSettings() {
@@ -38,6 +40,8 @@ export default function AccountSettings() {
   // 已保存的发信邮箱基线（读取/保存成功时更新）：输入偏离它
   // 或授权码非空 = 发信草稿未保存，关闭设置前先确认
   const mailSavedUser = useRef('');
+  const mailUserRef = useRef('');
+  mailUserRef.current = mailUser;
   useEscape(() => setConfirmClear(false),
     { enabled: confirmClear, capture: true });
   const timer = useRef<ReturnType<typeof setInterval> | null>(null);
@@ -47,7 +51,13 @@ export default function AccountSettings() {
     setMailLoading(true);
     api.getMailConfig()
       .then((cfg) => {
-        setMail(cfg); setMailUser(cfg.user); setMailLoadError(null);
+        setMail(cfg); setMailLoadError(null);
+        // 配置慢加载/重连重读不能覆盖用户已打的发信邮箱：
+        // 框里是未保存改动时保留输入，基线仍按已保存值算
+        const cur = mailUserRef.current.trim().toLowerCase();
+        if (!cur || cur === mailSavedUser.current.trim().toLowerCase()) {
+          setMailUser(cfg.user);
+        }
         mailSavedUser.current = cfg.user;
       })
       .catch((e) => setMailLoadError(

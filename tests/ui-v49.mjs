@@ -1,6 +1,7 @@
 // v49: 优化开关（开=发送前自动优化/关=原样，持久化）+ 回退/模型/语音SVG/蓝色发送一行
 import { spawn } from 'node:child_process';
-import { mkdtempSync } from 'node:fs';
+import { mkdtempSync, readFileSync } from 'node:fs';
+const PKG_VER = JSON.parse(readFileSync(process.env.HOME + '/workspace/agent-memory-app/memchain/package.json','utf8')).version;
 const ROOT = process.env.HOME + '/workspace/agent-memory-app/memchain';
 let pass = 0, fail = 0;
 const check = (n, ok, d = '') => { console.log(`${ok ? 'PASS' : 'FAIL'}  ${n}${d ? '  :: ' + d : ''}`); ok ? pass++ : fail++ };
@@ -13,7 +14,7 @@ const base = 'http://127.0.0.1:17932';
 for (let i = 0; i < 50; i++) { try { const r = await fetch(base + '/api/health');
   if (r.ok) break } catch {} await sleep(200) }
 const health = await (await fetch(base + '/api/health')).json();
-check('sidecar health 0.3.15', health.version === '0.3.15', JSON.stringify(health.version));
+check('sidecar health 当前版', health.version === PKG_VER, JSON.stringify(health.version));
 
 const seed = { sessions: [{ id: 's1', title: '测试对话', parent: null, pinned: false, archived: false,
   created: 1, updated: 2, goal: '', workPath: '', mcp: [], skills: [],

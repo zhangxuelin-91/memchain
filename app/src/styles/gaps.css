@@ -261,3 +261,21 @@ div.traj-row:hover{border-color:var(--line)}
   .invite-code{flex-wrap:wrap}
   .invite-code b{font-size:20px}
 }
+
+/* ---------- 反人类排查（0.3.41 后） ---------- */
+/* toast/表单错误可选中复制：报错要能抄下来排查，
+ * 不被全局 user-select:none 锁死 */
+:root:root body .toast,:root:root body .form-err{
+  -webkit-user-select:text!important;user-select:text!important}
+/* 窗口圆点视觉 14px 不变，点击面扩到约 26px 不易误点 */
+.mc-dot{position:relative}
+.mc-dot::after{content:'';position:absolute;inset:-6px -4px;border-radius:50%}
+/* 小屏优化按钮只剩图标时，优化中文字必须可见（忙碌反馈） */
+@media (max-width:720px){
+  #optBtn.busy .opt-t{font-size:12.5px;gap:4px!important}
+  /* Tauri 小窗顶栏：圆点占右上角，按钮收紧不挤爆 logo */
+  body.mc-tauri header{padding-right:76px;gap:6px}
+  header .icon-btn{width:34px;height:34px;flex:none}
+  .logo .name{font-size:16px}
+  #modelPill{padding:7px 9px}
+}

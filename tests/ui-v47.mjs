@@ -1,6 +1,7 @@
 // v47: 发信通道预填（只填邮箱+授权码）/ 保存重启持久化 / 注册页未配置引导
 import { spawn } from 'node:child_process';
-import { mkdtempSync } from 'node:fs';
+import { mkdtempSync, readFileSync } from 'node:fs';
+const PKG_VER = JSON.parse(readFileSync(process.env.HOME + '/workspace/agent-memory-app/memchain/package.json','utf8')).version;
 const ROOT = process.env.HOME + '/workspace/agent-memory-app/memchain';
 let pass = 0, fail = 0;
 const check = (n, ok, d = '') => { console.log(`${ok ? 'PASS' : 'FAIL'}  ${n}${d ? '  :: ' + d : ''}`); ok ? pass++ : fail++ };
@@ -20,7 +21,7 @@ async function waitHealth() {
 }
 let side = startSide();
 const health = await waitHealth();
-check('sidecar health 0.3.12', health?.version === '0.3.12', JSON.stringify(health?.version));
+check('sidecar health 当前版', health?.version === PKG_VER, JSON.stringify(health?.version));
 check('未配置 mail=false', health?.mail === false);
 let d = await (await fetch(base + '/api/mail/config')).json();
 check('GET 预填 smtp.qq.com:465 SSL', d.host === 'smtp.qq.com' && d.port === 465 && d.ssl === true && !d.configured, JSON.stringify(d));

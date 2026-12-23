@@ -4,12 +4,14 @@
 // 本机数据）。房间状态落队长机本地库，队长重启软件后自动恢复，邀请码不变。
 import { useEffect, useRef, useState } from 'react';
 import * as api from '../lib/api';
+import { scrubVerbatimText } from '../lib/paths';
 import type { TeamEvent, TeamSnapshot, TeamSnapshotSession } from '../lib/types';
 import { useAppStore } from '../store/useAppStore';
 import { IconScope } from './icons';
 import { copyText, useEscape } from '../lib/ui';
 
-const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
+const errText = (e: unknown) =>
+  scrubVerbatimText(e instanceof Error ? e.message : String(e));
 const SNAPSHOT_MAX_BYTES = 8_000_000;
 
 function isSnapshot(payload: unknown): payload is TeamSnapshot {

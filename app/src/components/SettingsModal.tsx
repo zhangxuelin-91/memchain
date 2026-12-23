@@ -108,6 +108,25 @@ export default function SettingsModal(p: SettingsModalProps) {
   }, [p.open]);
   // 弹窗关掉后清掉残留确认状态，下次打开不带旧确认
   useEffect(() => { if (!p.open) setConfirmDiscard(null); }, [p.open]);
+  // 焦点管理：打开时焦点进当前页签（键盘 Tab 不再落到
+  // 弹窗后面的主界面），关闭时还给打开前的元素
+  const returnFocusRef = useRef<HTMLElement | null>(null);
+  const sectionRef = useRef(p.section);
+  sectionRef.current = p.section;
+  useEffect(() => {
+    if (!p.open) return;
+    returnFocusRef.current = document.activeElement as HTMLElement | null;
+    const t = requestAnimationFrame(() => {
+      document.querySelector<HTMLElement>(
+        `#setNav button[data-sec="${sectionRef.current}"]`)?.focus();
+    });
+    return () => {
+      cancelAnimationFrame(t);
+      const el = returnFocusRef.current;
+      returnFocusRef.current = null;
+      try { if (el?.isConnected) el.focus(); } catch { /* 已消失就算了 */ }
+    };
+  }, [p.open]);
   if (!p.open) return null;
   return (
     <>

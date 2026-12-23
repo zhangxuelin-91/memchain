@@ -8,6 +8,7 @@
 // MCP：可视化配置持久化 + 真启动握手测试；env 打码值保存时不回写。
 import { useCallback, useEffect, useRef, useState } from 'react';
 import * as api from '../lib/api';
+import { scrubVerbatimText } from '../lib/paths';
 import {
   extractTgzTextFiles, inspectBundleFiles, packFilesToTgz,
 } from '../lib/pluginBundle';
@@ -18,7 +19,8 @@ import {
   IconChevronD, IconChevronU, IconClose, IconLayers, IconLayout,
 } from './icons';
 
-const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
+const errText = (e: unknown) =>
+  scrubVerbatimText(e instanceof Error ? e.message : String(e));
 const MASKED = /^••••/;
 
 type Tab = 'plugins' | 'skills' | 'mcp';

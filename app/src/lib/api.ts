@@ -9,6 +9,7 @@ import type {
   PermissionMode, PluginInfo, Provider, Session, SkillInfo, SlcStatus,
   TaskFire, TaskItem, TeamEvent,
 } from './types';
+import { scrubVerbatimText } from './paths';
 
 export class ApiError extends Error {
   status: number;
@@ -201,7 +202,8 @@ function hintOf(data: unknown): string {
  * 先给中文原因与下一步，原文保留在括号里供排查；已是中文的 hint 原样。
  */
 export function humanizeError(raw: string, status?: number): string {
-  const msg = (raw || '').trim();
+  // 报错里嵌的工作区路径先剥 verbatim 前缀，中文 hint 也不能露 \\?\
+  const msg = scrubVerbatimText((raw || '').trim());
   if (!msg) return status ? `请求失败（${status}），稍后再试` : '请求失败，稍后再试';
   if (/[\u4e00-\u9fff]/.test(msg)) return msg;
   const low = msg.toLowerCase();
@@ -300,7 +302,7 @@ export function toSession(row: Row): Session {
     pinned: !!num(row.pinned),
     archived: !!num(row.archived),
     goal: str(row.goal),
-    workPath: str(row.work_path ?? row.workPath),
+    workPath: scrubVerbatimText(str(row.work_path ?? row.workPath)),
     created: num(row.created),
     updated: num(row.updated),
     messages: [],
@@ -364,6 +366,7 @@ export async function health(timeoutMs = 3000): Promise<Health> {
   const t = setTimeout(() => c.abort(), timeoutMs);
   try {
     const h = await api<Health>('/api/health', { signal: c.signal });
+    if (h.workspace) h.workspace = scrubVerbatimText(h.workspace);
     noteReachable(h);
     return h;
   } catch (e) {
@@ -396,8 +399,10 @@ export async function patchSession(
     workPath: string;
   }>,
 ): Promise<void> {
+  const body = patch.workPath
+    ? { ...patch, workPath: scrubVerbatimText(patch.workPath) } : patch;
   await api(`/api/sessions/${encodeURIComponent(id)}`, {
-    method: 'PATCH', body: JSON.stringify(patch),
+    method: 'PATCH', body: JSON.stringify(body),
   });
 }
 
@@ -1494,7 +1499,8 @@ export async function listFiles(path?: string): Promise<FileList> {
     path: string; workspace: string; mode: string; files: Row[];
   }>(`/api/files/list${path ? `?path=${encodeURIComponent(path)}` : ''}`);
   return {
-    path: str(d.path), workspace: str(d.workspace), mode: str(d.mode),
+    path: scrubVerbatimText(str(d.path)),
+    workspace: scrubVerbatimText(str(d.workspace)), mode: str(d.mode),
     files: (d.files ?? []).map((f) => ({
       name: str(f.name), dir: !!f.dir, size: num(f.size), mtime: num(f.mtime),
     })).sort((a, b) => Number(b.dir) - Number(a.dir)
@@ -1506,7 +1512,7 @@ export async function readFile(path: string): Promise<{ path: string; size: numb
   const d = await api<{ path: string; size: number; content: string }>(
     `/api/files/read?path=${encodeURIComponent(path)}`,
   );
-  return { path: str(d.path), size: num(d.size), content: str(d.content) };
+  return { path: scrubVerbatimText(str(d.path)), size: num(d.size), content: str(d.content) };
 }
 
 export async function writeFile(
@@ -1515,7 +1521,7 @@ export async function writeFile(
   const d = await post<{ path: string; bytes: number }>(
     '/api/files/write', { path, content },
   );
-  return { path: str(d.path), bytes: num(d.bytes) };
+  return { path: scrubVerbatimText(str(d.path)), bytes: num(d.bytes) };
 }
 
 /** 二进制落盘（图片附件存工作区 attachments/，刷新后回读重显） */
@@ -1525,7 +1531,7 @@ export async function writeFileBase64(
   const d = await post<{ path: string; bytes: number }>(
     '/api/files/write', { path, dataBase64 },
   );
-  return { path: str(d.path), bytes: num(d.bytes) };
+  return { path: scrubVerbatimText(str(d.path)), bytes: num(d.bytes) };
 }
 
 /** 二进制回读为 data URL（图片附件重显；mime 按扩展名） */

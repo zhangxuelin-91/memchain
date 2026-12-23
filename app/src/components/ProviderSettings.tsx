@@ -4,11 +4,13 @@
 // 也可手动测试连接/拉取，勾选后保存。失败原样报 sidecar 的 hint。
 import { useEffect, useRef, useState } from 'react';
 import * as api from '../lib/api';
+import { scrubVerbatimText } from '../lib/paths';
 import { CATALOG_BASE, CATALOG_IDS, slotModelName, type Provider } from '../lib/types';
 import { useAppStore } from '../store/useAppStore';
 import { useDirtyGuard, useEscape } from '../lib/ui';
 
-const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
+const errText = (e: unknown) =>
+  scrubVerbatimText(e instanceof Error ? e.message : String(e));
 const splitModels = (v: string) =>
   [...new Set(v.split(/[,，\n]/).map((x) => x.trim()).filter(Boolean))];
 
@@ -65,6 +67,24 @@ export default function ProviderSettings() {
     setBusy(null);
   };
   const [deleteId, setDeleteId] = useState<string | null>(null);
+  const formRef = useRef<HTMLDivElement>(null);
+  const formOpenRef = useRef(false);
+  // 表单开在已添加卡片列表下方：提供商多时点「编辑/添加」
+  // 表单在可视区外，看起来像点了没反应。打开时滚到表单
+  // 并聚焦第一个可填字段（只在 null→表单 时，不抢编辑中焦点）
+  useEffect(() => {
+    const open = !!form;
+    if (open && !formOpenRef.current) {
+      requestAnimationFrame(() => {
+        const el = formRef.current;
+        if (!el) return;
+        el.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+        el.querySelector<HTMLElement>(
+          'input:not([disabled]), select:not([disabled])')?.focus();
+      });
+    }
+    formOpenRef.current = open;
+  }, [form]);
   useEscape(() => setDeleteId(null),
     { enabled: !!deleteId && busy === null, capture: true });
   const [error, setError] = useState<string | null>(null);
@@ -412,6 +432,7 @@ export default function ProviderSettings() {
 
       {form && (
         <div
+          ref={formRef}
           className="mp-form"
           onKeyDown={(e) => {
             const tag = (e.target as HTMLElement).tagName;
@@ -597,7 +618,7 @@ export default function ProviderSettings() {
                 ? '它正是当前模型，删后需重新选模型。' : ''}</h3>
             <div className="mc-btns">
               <button
-                className="mc-cancel" disabled={busy !== null}
+                className="mc-cancel" autoFocus disabled={busy !== null}
                 onClick={() => setDeleteId(null)}
               >取消</button>
               <button
