@@ -117,6 +117,16 @@ impl SearchMode {
 /// 检索选项。boosts/prefetch_ids 是 JS 进程内 SLC 状态的显式传入：
 /// boosts 为 nodeId → 当前加成乘子（hybrid 打分末尾乘入，bm25 模式只看
 /// 是否在 boosts/prefetch 中，命中乘 1.15，与 JS 一致）。
+/// 远程 embedding 向量（调用方调厂商 /embeddings 后注入；
+/// 向量须已 L2 归一化，cosine 按点积算）。有远程向量时
+/// hybrid 向量融合改用它、命中 vec_src="remote"，缺失的
+/// 节点逐个回落本地哈希向量。
+#[derive(Debug, Clone, Default)]
+pub struct RemoteVectors {
+    pub query: Vec<f64>,
+    pub nodes: HashMap<String, Vec<f64>>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct SearchOptions {
     pub mode: SearchMode,
@@ -124,6 +134,8 @@ pub struct SearchOptions {
     pub session_ids: Option<HashSet<String>>,
     pub boosts: HashMap<String, f64>,
     pub prefetch_ids: HashSet<String>,
+    /// 远程 embedding 向量（None = 纯本地哈希向量）。
+    pub remote: Option<RemoteVectors>,
 }
 
 impl Default for SearchMode {
@@ -672,8 +684,17 @@ pub fn search_memory(
                         }
                     }
                 }
-                // 向量融合：本地哈希向量只作弱语义补充
-                let vec = cosine(&q_vec_local, &e.vec_local).max(0.0);
+                // 向量融合：远程 embedding 优先，本地哈希向量作弱语义补充/回落
+                let (vec, vec_src) = match opts
+                    .remote
+                    .as_ref()
+                    .and_then(|r| r.nodes.get(&n.id).map(|nv| (r, nv)))
+                {
+                    Some((remote, node_vec)) => {
+                        (cosine(&remote.query, node_vec).max(0.0), "remote")
+                    }
+                    None => (cosine(&q_vec_local, &e.vec_local).max(0.0), "local"),
+                };
                 let mut rank =
                     (s + exact + cons_boost + joint + if subject_exact { 5.0 } else { 0.0 })
                         * penalty
@@ -746,7 +767,7 @@ pub fn search_memory(
                     _ => {}
                 }
                 let mut hit =
-                    SearchHit::bare(n.clone(), round3(rank), round3(s), round3(vec), "local");
+                    SearchHit::bare(n.clone(), round3(rank), round3(s), round3(vec), vec_src);
                 hit.temporal = temporal.map(|t| t.to_string());
                 hit
             })

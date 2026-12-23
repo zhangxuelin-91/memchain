@@ -35,8 +35,8 @@ pub use extract::{extract_nodes, ExtractMessage, ExtractedNode};
 pub use prompt::{analyze_prompt, local_optimize_prompt, OptimizedPrompt, PromptAnalysis};
 pub use query::{canon_attr, parse_query, Constraints, ParsedQuery, SYN_GROUPS};
 pub use search::{
-    apply_mistakes, clamp_limit, search_memory, Correction, Mistake, Node, SearchHit, SearchMode,
-    SearchOptions,
+    apply_mistakes, clamp_limit, search_memory, Correction, Mistake, Node, RemoteVectors,
+    SearchHit, SearchMode, SearchOptions,
 };
 pub use text::{
     cosine, embed_local, is_chatter, near_dup, norm_text, split_sentences, summarize_node,

@@ -1,0 +1,146 @@
+//! 成员侧连队长机同步（sidecar `/api/team/sync-from` 与
+//! `/api/team/mirror` 的 HTTP 代理部分）：局域网直连队长机
+//! sidecar 的 team join/pull 接口。响应 JSON 原样以
+//! [`serde_json::Value`] 返回，落库/镜像口径归调用方。
+
+use std::io::Read;
+use std::time::Duration;
+
+use serde_json::{json, Value};
+
+/// 远程同步失败：`status` 为 sidecar 原路由 HTTP 状态口径，
+/// `hint` 为人话原因。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteError {
+    pub status: u16,
+    pub hint: String,
+}
+
+impl RemoteError {
+    fn new(status: u16, hint: impl Into<String>) -> Self {
+        RemoteError {
+            status,
+            hint: hint.into(),
+        }
+    }
+}
+
+fn client() -> Result<reqwest::blocking::Client, RemoteError> {
+    reqwest::blocking::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .build()
+        .map_err(|e| RemoteError::new(500, e.to_string()))
+}
+
+/// GET 队长机 JSON；网络错误/非 JSON 按 sidecar fetch+`r.json()`
+/// 抛错口径回 500（sync-from）或由调用方改写状态码。
+fn get_json(url: &str) -> Result<Value, RemoteError> {
+    let mut resp = client()?
+        .get(url)
+        .timeout(Duration::from_secs(10))
+        .send()
+        .map_err(|e| RemoteError::new(500, e.to_string()))?;
+    let mut bytes = Vec::new();
+    resp.read_to_end(&mut bytes)
+        .map_err(|e| RemoteError::new(500, e.to_string()))?;
+    serde_json::from_slice(&bytes).map_err(|e| RemoteError::new(500, e.to_string()))
+}
+
+fn ok_flag(v: &Value) -> bool {
+    v.get("ok").and_then(Value::as_bool).unwrap_or(false)
+}
+
+fn hint_of(v: &Value, fallback: &str) -> String {
+    v.get("hint")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(fallback)
+        .to_string()
+}
+
+/// sync-from：直接拉队长机 pull（不登记加入）。`since` 为已
+/// 格式化好的 query 值（sidecar `b.since || 0` 口径由调用方算）。
+/// 成功回队长机响应原文（调用方取 state 落 kv、回 seq/events/members）。
+pub fn sync_from(captain_url: &str, code: &str, since: &str) -> Result<Value, RemoteError> {
+    let base = captain_url.strip_suffix('/').unwrap_or(captain_url);
+    let d = get_json(&format!("{base}/api/team/pull?code={code}&since={since}"))?;
+    if !ok_flag(&d) {
+        return Err(RemoteError::new(502, hint_of(&d, "队长机同步失败")));
+    }
+    Ok(d)
+}
+
+/// mirror：先在队长机登记加入（成员名单才有我），再拉事件含
+/// 快照 payload。成功回 `{seq, events, members, memberId}`
+/// （缺失字段不补，与 sidecar 响应口径一致）。
+pub fn mirror(
+    captain_url: &str,
+    code: &str,
+    member_id: Option<&str>,
+    since: &str,
+) -> Result<Value, RemoteError> {
+    let base = captain_url.trim_end_matches('/');
+    let mut join_body = json!({ "code": code });
+    if let Some(mid) = member_id.filter(|s| !s.is_empty()) {
+        join_body["memberId"] = json!(mid);
+    }
+    let join_resp = client()?
+        .post(format!("{base}/api/team/join"))
+        .timeout(Duration::from_secs(10))
+        .header("content-type", "application/json")
+        .header("x-memchain-client", "1")
+        .body(join_body.to_string())
+        .send()
+        .map_err(|e| RemoteError::new(502, format!("连不上队长机：{e}")))?;
+    let mut bytes = Vec::new();
+    let mut join_resp = join_resp;
+    let _ = join_resp.read_to_end(&mut bytes);
+    // sidecar joinD 解析失败按 {} 处理（落到 !ok 分支）
+    let join_d: Value = serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({}));
+    if !ok_flag(&join_d) {
+        return Err(RemoteError::new(
+            502,
+            hint_of(&join_d, "加入团队失败，邀请码不对或队长未建房"),
+        ));
+    }
+    let encoded = percent_encode(code);
+    let d = get_json(&format!("{base}/api/team/pull?code={encoded}&since={since}"))
+        .map_err(|e| RemoteError::new(500, e.hint))?;
+    if !ok_flag(&d) {
+        return Err(RemoteError::new(502, hint_of(&d, "队长机同步失败")));
+    }
+    let mut out = serde_json::Map::new();
+    for k in ["seq", "events", "members"] {
+        if let Some(v) = d.get(k) {
+            out.insert(k.to_string(), v.clone());
+        }
+    }
+    if let Some(v) = join_d.get("memberId") {
+        out.insert("memberId".to_string(), v.clone());
+    }
+    Ok(Value::Object(out))
+}
+
+/// JS `encodeURIComponent` 等价（邀请码一般是纯数字，这里保底）。
+fn percent_encode(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'!' | b'~'
+            | b'*' | b'\'' | b'(' | b')' => out.push(b as char),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn percent_encode_matches_encode_uri_component() {
+        assert_eq!(percent_encode("123456"), "123456");
+        assert_eq!(percent_encode("a b&c"), "a%20b%26c");
+    }
+}

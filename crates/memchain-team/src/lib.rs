@@ -18,8 +18,10 @@
 //! 成员表、push/pull 不验成员）；上方更严的 [`Room`] 状态机
 //! 保留给后续收紧权限时切换。
 
+pub mod remote;
 pub mod rooms;
 
+pub use remote::RemoteError;
 pub use rooms::{TeamEvent, TeamJoinOutcome, TeamPullOutcome, TeamRoom, TeamRooms};
 
 /// 邀请码数值范围（sidecar `randomInt(100000, 1000000)`）。

@@ -11,6 +11,7 @@ pub mod b64;
 pub mod client;
 pub mod error;
 pub mod mail;
+pub mod probe;
 pub mod sse;
 pub mod types;
 pub mod voice;
@@ -18,6 +19,7 @@ pub mod voice;
 pub use client::{HttpRequestSpec, OpenAiClient, ProviderConfig, ResolvedProvider};
 pub use error::ModelError;
 pub use mail::{send_mail, smtp_dialogue, MailError, MailMessage, SmtpConfig};
+pub use probe::{probe_models, ProbeOutcome};
 pub use sse::{parse_sse, SseEvent, SseParser};
 pub use types::{
     build_chat_body, build_embedding_body, parse_chat_chunk, parse_chat_completion,

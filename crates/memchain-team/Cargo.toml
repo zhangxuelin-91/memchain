@@ -6,3 +6,7 @@ license.workspace = true
 description = "忆链 MemChain 团队层纯逻辑：邀请码（6 位数字）+ 房间状态机（建房/加入/成员/队长权威状态推拉/版本向量/断线重连判定），与 sidecar 现行口径一致"
 
 [dependencies]
+# 成员侧连队长机同步（remote 模块）：阻塞式客户端 + rustls，
+# 与 memchain-model/update 同口径；响应 JSON 原样透传。
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
+serde_json = "1"

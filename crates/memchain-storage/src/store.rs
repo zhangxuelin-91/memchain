@@ -789,6 +789,34 @@ impl Store {
         )
     }
 
+    /// 回退会话消息：只保留按插入序的前 `keep` 条，其余删除，
+    /// 并刷新会话 updated（sidecar DELETE messages?keep= 口径）。
+    /// 返回 (删除条数, 剩余条数)。
+    pub fn truncate_messages(
+        &self,
+        session_id: &str,
+        keep: usize,
+        updated_ms: i64,
+    ) -> Result<(usize, usize)> {
+        let conn = self.lock();
+        let ids: Vec<i64> = query_all(
+            &conn,
+            "SELECT id FROM messages WHERE session_id=?1 ORDER BY id",
+            params![session_id],
+            |row| row.get(0),
+        )?;
+        let total = ids.len();
+        let mut removed = 0usize;
+        for id in ids.iter().skip(keep) {
+            removed += conn.execute("DELETE FROM messages WHERE id=?1", params![id])?;
+        }
+        conn.execute(
+            "UPDATE sessions SET updated=?1 WHERE id=?2",
+            params![updated_ms, session_id],
+        )?;
+        Ok((removed, total - removed))
+    }
+
     /// 删除会话全部消息，返回删除条数（状态同步重灌前清理）。
     pub fn delete_messages_of_session(&self, session_id: &str) -> Result<usize> {
         Ok(self.lock().execute(

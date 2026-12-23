@@ -98,6 +98,9 @@ use memchain_memory::{
     local_optimize_prompt, search_memory, Mistake, Node, SearchHit, SearchMode, SearchOptions,
 };
 
+/// HTTP 路由编排 op（sidecar 薄层化后业务全在此长驻服务）。
+mod routes;
+
 // ---------- 最小 JSON 值 ----------
 
 #[derive(Debug, Clone, PartialEq)]
@@ -668,6 +671,7 @@ fn handle_memory_search(req: &Json) -> Json {
         session_ids,
         boosts,
         prefetch_ids,
+        remote: None,
     };
     let hits = search_memory(&query, limit, &nodes, &mistakes, &opts);
     ok(vec![
@@ -1744,19 +1748,42 @@ fn handle_providers_upsert(req: &Json) -> Json {
                 Some(v) if truthy(v) => v.to_line(),
                 _ => "[]".to_string(),
             },
-            // keyTail 由 sidecar 按真实密钥算好传入；没传保留旧尾号
-            key_tail: match b.get("keyTail") {
-                Some(Json::Str(s)) => s.clone(),
-                _ => old.as_ref().map(|o| o.key_tail.clone()).unwrap_or_default(),
+            // 真实密钥随 body.apiKey 传入时尾号在此算、密钥落凭据
+            // 文件（见下）；旧调用方传 keyTail 亦认；都没传保留旧尾号
+            key_tail: match b.get("apiKey") {
+                Some(Json::Str(k)) if !k.is_empty() => {
+                    format!("…{}", js_slice_last(k, 4))
+                }
+                _ => match b.get("keyTail") {
+                    Some(Json::Str(s)) => s.clone(),
+                    _ => old.as_ref().map(|o| o.key_tail.clone()).unwrap_or_default(),
+                },
             },
             custom: b.get("custom").map(truthy).unwrap_or(false),
             updated: memchain_storage::now_ms(),
             id: id.clone(),
         };
-        match store.upsert_provider(&p) {
-            Ok(()) => ok(vec![]),
-            Err(e) => store_err(e),
+        if let Err(e) = store.upsert_provider(&p) {
+            return store_err(e);
         }
+        // 真实密钥只进凭据文件（0600），不进 DB；顺序与原路由
+        // 一致（先落库后存密钥，存失败报 500、库行已在）
+        let api_key = match b.get("apiKey") {
+            Some(Json::Str(k)) if !k.is_empty() => Some(k.clone()),
+            _ => None,
+        };
+        let cred_path = pick_str(req, &b, &["credPath"]).unwrap_or_default();
+        if let Some(key) = &api_key {
+            if !cred_path.is_empty() {
+                if let Err(e) = routes::save_cred(&cred_path, &id, Json::Str(key.clone())) {
+                    return err_status(500, format!("密钥保存失败：{e}"));
+                }
+            }
+        }
+        ok(vec![(
+            "keyStored".into(),
+            Json::Bool(api_key.is_some() && !cred_path.is_empty()),
+        )])
     })
 }
 
@@ -1765,9 +1792,19 @@ fn handle_providers_delete(req: &Json) -> Json {
         Ok(id) => id.to_string(),
         Err(e) => return e,
     };
-    with_store(req, |store| match store.delete_provider(&id) {
-        Ok(_) => ok(vec![]),
-        Err(e) => store_err(e),
+    let body = body_of(req);
+    let cred_path = pick_str(req, &body, &["credPath"]).unwrap_or_default();
+    with_store(req, |store| {
+        if let Err(e) = store.delete_provider(&id) {
+            return store_err(e);
+        }
+        // 凭据文件里的真实密钥一并删（原路由口径）
+        if !cred_path.is_empty() {
+            if let Err(e) = routes::delete_cred(&cred_path, &id) {
+                return err_status(500, format!("密钥删除失败：{e}"));
+            }
+        }
+        ok(vec![])
     })
 }
 
@@ -2176,7 +2213,7 @@ fn pick_str_or_empty(req: &Json, body: &Json, key: &str) -> String {
 /// 明确 false 才按原路由回 503（不发码/不验码、不烧冷却），
 /// 缺省按已配置处理（发信成败仍归 sidecar，失败调 revoke 回滚）。
 fn mail_configured(req: &Json, body: &Json) -> bool {
-    !matches!(pick(req, body, "mailConfigured"), Some(Json::Bool(false)))
+    routes::mail_configured_now(req, body)
 }
 
 /// JS `Number(x)` 标量口径（since/createdAt 等字段）。
@@ -2632,8 +2669,9 @@ const EXTRACT_STOP: &str = "的了是在和与或就都也把被让给对从到�
 
 /// 会话消息提炼为记忆节点（sidecar extractNodes 口径）：闲聊/短句/
 /// 已有正文/近重复不建（突破节点不去重），总结/打分/同义词键复用
-/// memchain-memory，建后按新近排名重分 SLC 层级。返回新建数。
-fn extract_nodes(store: &Store, session_id: &str) -> Result<usize, Json> {
+/// memchain-memory，建后按新近排名重分 SLC 层级。返回新建节点
+/// （layer 已按重分层结果回填，与原路由响应口径一致）。
+fn extract_nodes(store: &Store, session_id: &str) -> Result<Vec<StoreNode>, Json> {
     let msgs = store.list_messages(session_id).map_err(store_err)?;
     let existing = store
         .list_nodes_by_session(session_id)
@@ -2645,7 +2683,7 @@ fn extract_nodes(store: &Store, session_id: &str) -> Result<usize, Json> {
         .latest_node(session_id)
         .map_err(store_err)?
         .map(|n| n.id);
-    let mut made = 0usize;
+    let mut made: Vec<StoreNode> = Vec::new();
     for m in &msgs {
         let text = js_trim(&m.text);
         if text.encode_utf16().count() < 8
@@ -2738,7 +2776,7 @@ fn extract_nodes(store: &Store, session_id: &str) -> Result<usize, Json> {
         };
         parent = Some(node.id.clone());
         store.insert_node(&node).map_err(store_err)?;
-        made += 1;
+        made.push(node);
         existing_norm.insert(norm_text(text));
         existing_bodies.push(sum.body);
     }
@@ -2758,6 +2796,17 @@ fn extract_nodes(store: &Store, session_id: &str) -> Result<usize, Json> {
         .collect();
     if !changes.is_empty() {
         store.set_node_layers(&changes).map_err(store_err)?;
+    }
+    // 新建节点 layer 回填重分层结果（原路由 made[i].layer 同步）
+    let layer_of: HashMap<&str, &str> = ranked
+        .iter()
+        .enumerate()
+        .map(|(rank, (id, _))| (id.as_str(), memchain_storage::layer_for_rank(rank).as_str()))
+        .collect();
+    for n in &mut made {
+        if let Some(l) = layer_of.get(n.id.as_str()) {
+            n.layer = l.to_string();
+        }
     }
     Ok(made)
 }
@@ -2799,7 +2848,7 @@ fn handle_share_organize(req: &Json) -> Json {
         let mut extracted = 0usize;
         for id in &ids {
             match extract_nodes(store, id) {
-                Ok(n) => extracted += n,
+                Ok(n) => extracted += n.len(),
                 Err(e) => return e,
             }
         }
@@ -3295,6 +3344,7 @@ fn handle_skills_import(req: &Json) -> Json {
     let body = body_of(req);
     let path = pick(req, &body, "path").and_then(|v| v.as_str()).unwrap_or("");
     if path.is_empty() { return err_status(400, "先选择或填写 Skill 路径"); }
+    if !Path::new(path).exists() { return err_status(400, format!("路径不存在：{path}")); }
     match memchain_skills::import_skills(Path::new(path)) {
         Ok(skills) if !skills.is_empty() => ok(vec![
             ("engine".into(), Json::Str("rust".into())),
@@ -3843,6 +3893,43 @@ fn handle_with_events(req: &Json, emit: &mut dyn FnMut(Json)) -> Json {
                         "skills.import",
                         "mcp.test",
                         "plugin.load",
+                        "app.health",
+                        "app.startup",
+                        "app.confirmPending",
+                        "mail.config.get",
+                        "mail.config.post",
+                        "mail.test",
+                        "auth.sendCode",
+                        "memory.extractSession",
+                        "memory.searchSession",
+                        "memory.slc",
+                        "memory.semanticEdit",
+                        "prompt.optimizeRoute",
+                        "voice.hotwords",
+                        "voice.correct",
+                        "voice.transcribeRoute",
+                        "models.fetch",
+                        "providers.test",
+                        "chat.send",
+                        "multi.send",
+                        "perm.get",
+                        "perm.put",
+                        "files.list",
+                        "files.read",
+                        "files.write",
+                        "exec.run",
+                        "team.syncFrom",
+                        "team.mirror",
+                        "messages.truncate",
+                        "nodes.create",
+                        "plugins.patch",
+                        "update.check",
+                        "update.applyRoute",
+                        "update.rollbackRoute",
+                        "update.channel.get",
+                        "update.channel.put",
+                        "update.status",
+                        "update.tick",
                     ]
                     .iter()
                     .map(|s| Json::Str(s.to_string()))
@@ -3895,6 +3982,43 @@ fn handle_with_events(req: &Json, emit: &mut dyn FnMut(Json)) -> Json {
         "skills.import" => handle_skills_import(req),
         "mcp.test" => handle_mcp_test(req),
         "plugin.load" => handle_plugin_load(req),
+        "app.health" => routes::handle_app_health(req),
+        "app.startup" => routes::handle_app_startup(req),
+        "app.confirmPending" => routes::handle_app_confirm_pending(req),
+        "mail.config.get" => routes::handle_mail_config_get(req),
+        "mail.config.post" => routes::handle_mail_config_post(req),
+        "mail.test" => routes::handle_mail_test(req),
+        "auth.sendCode" => routes::handle_auth_send_code(req),
+        "memory.extractSession" => routes::handle_memory_extract_session(req),
+        "memory.searchSession" => routes::handle_memory_search_session(req),
+        "memory.slc" => routes::handle_memory_slc(req),
+        "memory.semanticEdit" => routes::handle_memory_semantic_edit(req),
+        "prompt.optimizeRoute" => routes::handle_prompt_optimize_route(req),
+        "voice.hotwords" => routes::handle_voice_hotwords(req),
+        "voice.correct" => routes::handle_voice_correct(req),
+        "voice.transcribeRoute" => routes::handle_voice_transcribe_route(req),
+        "models.fetch" => routes::handle_models_fetch(req),
+        "providers.test" => routes::handle_providers_test(req),
+        "chat.send" => routes::handle_chat_send(req, emit),
+        "multi.send" => routes::handle_multi_send(req),
+        "perm.get" => routes::handle_perm_get(req),
+        "perm.put" => routes::handle_perm_put(req),
+        "files.list" => routes::handle_files_list(req),
+        "files.read" => routes::handle_files_read(req),
+        "files.write" => routes::handle_files_write(req),
+        "exec.run" => routes::handle_exec_run(req),
+        "team.syncFrom" => routes::handle_team_sync_from(req),
+        "team.mirror" => routes::handle_team_mirror(req),
+        "messages.truncate" => routes::handle_messages_truncate(req),
+        "nodes.create" => routes::handle_nodes_create(req),
+        "plugins.patch" => routes::handle_plugins_patch(req),
+        "update.check" => routes::handle_update_check(req),
+        "update.applyRoute" => routes::handle_update_apply_route(req),
+        "update.rollbackRoute" => routes::handle_update_rollback_route(req),
+        "update.channel.get" => routes::handle_update_channel_get(req),
+        "update.channel.put" => routes::handle_update_channel_put(req),
+        "update.status" => routes::handle_update_status(req),
+        "update.tick" => routes::handle_update_tick(req),
         "memory.search" => handle_memory_search(req),
         "memory.extract" => handle_memory_extract(req),
         "memory.summarize" => handle_memory_summarize(req),

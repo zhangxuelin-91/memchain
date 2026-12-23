@@ -1,6 +1,6 @@
 {
-  "version": "0.3.31",
-  "packageUrl": "package-0.3.31.json",
-  "sha256": "33a13fe19c1089fa66eb76b2b760c53f3b70fb837aa84baa99f91ea4724b1dd9",
-  "notes": "React切默认删单文件/update与记忆迁Rust"
+  "version": "0.3.32",
+  "packageUrl": "package-0.3.32.json",
+  "sha256": "59822a4583d2fd8aab2e6c0af362985f881852c57e1ce980113070d81aa49f0d",
+  "notes": "sidecar业务全迁Rust/远程embedding/测试迁Rust"
 }
