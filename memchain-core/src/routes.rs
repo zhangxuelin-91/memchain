@@ -2934,6 +2934,81 @@ fn value_to_json(v: &impl std::fmt::Display) -> Json {
     Parser::parse(&v.to_string()).unwrap_or(Json::Null)
 }
 
+/// 队长机局域网地址（GET /api/team/lan-address）：网卡枚举只有
+/// sidecar 进程看得见（Node os.networkInterfaces），sidecar 把
+/// 条目拍平喂进来，分类排序/去重/空结果指引在此组装（真值
+/// memchain-team lan::rank_lan_addresses，原 sidecar [lan] 段的
+/// 同规则镜像已删，不再双份维护）。响应体与原 sidecar 直回逐
+/// 字段一致：{ok, port, urls, addresses:[{name,address,url,
+/// virtual}], hint}，查不到如实回空 urls + ipconfig 手查指引。
+pub(crate) fn handle_team_lan_address(req: &Json) -> Json {
+    let port: u16 = match req.get("port") {
+        Some(v) => {
+            let p = js_number(v);
+            if p.is_finite() && (0.0..=65535.0).contains(&p) {
+                p as u16
+            } else {
+                memchain_team::DEFAULT_CAPTAIN_PORT
+            }
+        }
+        None => memchain_team::DEFAULT_CAPTAIN_PORT,
+    };
+    // 字段口径同原 JS：name 缺失/假值按空串、family 数字 4 与
+    // 字符串 "IPv4" 都认（js_string 归一）、internal 真值即内网卡
+    let field_str = |e: &Json, k: &str| match e.get(k) {
+        Some(v) if truthy(v) => js_string(v),
+        _ => String::new(),
+    };
+    let entries: Vec<memchain_team::LanInterfaceAddr> = req
+        .get("entries")
+        .and_then(|v| v.as_arr())
+        .unwrap_or(&[])
+        .iter()
+        .filter(|e| matches!(e, Json::Obj(_)))
+        .map(|e| memchain_team::LanInterfaceAddr {
+            name: field_str(e, "name"),
+            address: field_str(e, "address"),
+            family: field_str(e, "family"),
+            internal: e.get("internal").map(truthy).unwrap_or(false),
+        })
+        .collect();
+    let addresses = memchain_team::rank_lan_addresses(&entries, port);
+    let hint = if addresses.is_empty() {
+        format!(
+            "没查到局域网地址：确认队长电脑已连 WiFi 或网线；也可以按 \
+             Win+R 输入 cmd 回车，运行 ipconfig，看「无线局域网适配器 \
+             WLAN」或「以太网」下的 IPv4 地址，拼成 \
+             http://该地址:{port} 发给成员"
+        )
+    } else {
+        String::new()
+    };
+    http_ok(vec![
+        ("port".into(), n(i64::from(port))),
+        (
+            "urls".into(),
+            Json::Arr(addresses.iter().map(|a| s(a.url.clone())).collect()),
+        ),
+        (
+            "addresses".into(),
+            Json::Arr(
+                addresses
+                    .iter()
+                    .map(|a| {
+                        Json::Obj(vec![
+                            ("name".into(), s(a.name.clone())),
+                            ("address".into(), s(a.address.clone())),
+                            ("url".into(), s(a.url.clone())),
+                            ("virtual".into(), Json::Bool(a.virtual_adapter)),
+                        ])
+                    })
+                    .collect(),
+            ),
+        ),
+        ("hint".into(), s(hint)),
+    ])
+}
+
 pub(crate) fn handle_team_sync_from(req: &Json) -> Json {
     let b = body_of(req);
     let captain_url = pick_str_or_empty(req, &b, "captainUrl");

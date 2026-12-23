@@ -85,10 +85,9 @@ fn http_get(port: u16, path: &str) -> Option<String> {
 
 pub fn chrome_bin() -> Option<PathBuf> {
     if let Ok(p) = std::env::var("MEMCHAIN_CHROME") {
+        // 显式指定即权威：指错就如实无 chrome（测试跳过），不悄悄换别的
         let p = PathBuf::from(p);
-        if p.exists() {
-            return Some(p);
-        }
+        return p.exists().then_some(p);
     }
     let cache = PathBuf::from(std::env::var("HOME").ok()?).join(".cache/ms-playwright");
     let mut found = Vec::new();
@@ -113,15 +112,75 @@ pub struct Sidecar {
     pub port: u16,
 }
 
+/// 最小 HTTP 客户端（JSON 进出）：写请求带 x-memchain-client
+/// 头（sidecar 本机写门禁），与原 mjs 的 post() 同口径。
+pub fn http_req(port: u16, method: &str, path: &str, body: Option<&Value>) -> Option<(u16, Value)> {
+    let mut s = TcpStream::connect(("127.0.0.1", port)).ok()?;
+    s.set_read_timeout(Some(Duration::from_secs(30))).ok()?;
+    let payload = body.map(|b| b.to_string()).unwrap_or_default();
+    write!(
+        s,
+        "{method} {path} HTTP/1.1\r\nhost: 127.0.0.1:{port}\r\nconnection: close\r\n\
+         content-type: application/json\r\nx-memchain-client: 1\r\ncontent-length: {}\r\n\r\n{payload}",
+        payload.len()
+    )
+    .ok()?;
+    let mut raw = Vec::new();
+    s.read_to_end(&mut raw).ok()?;
+    let text = String::from_utf8_lossy(&raw).to_string();
+    let (head, body_text) = text.split_once("\r\n\r\n")?;
+    let status: u16 = head
+        .lines()
+        .next()?
+        .split_whitespace()
+        .nth(1)?
+        .parse()
+        .ok()?;
+    let body_text = if head.to_lowercase().contains("transfer-encoding: chunked") {
+        let mut out = String::new();
+        let mut rest = body_text;
+        while let Some((size, tail)) = rest.split_once("\r\n") {
+            let n = usize::from_str_radix(size.trim(), 16).unwrap_or(0);
+            if n == 0 || tail.len() < n {
+                break;
+            }
+            out.push_str(&tail[..n]);
+            rest = tail[n..].strip_prefix("\r\n").unwrap_or(&tail[n..]);
+        }
+        out
+    } else {
+        body_text.to_string()
+    };
+    Some((
+        status,
+        serde_json::from_str(&body_text).unwrap_or(Value::Null),
+    ))
+}
+
 impl Sidecar {
     pub fn start(root: &Path, data: &Path) -> Option<Sidecar> {
-        let port = free_port();
-        let child = Command::new("node")
-            .arg(root.join("sidecar/server.mjs"))
+        Self::start_on(root, data, free_port())
+    }
+
+    /// 指定端口起 sidecar（重启持久化用例：同端口同数据目录重起）。
+    /// core 钉本次 cargo 构建的二进制、关更新定时器，hermetic；
+    /// 宿主 MEMCHAIN_* 不继承（免串台），只留 MEMCHAIN_CHROME。
+    pub fn start_on(root: &Path, data: &Path, port: u16) -> Option<Sidecar> {
+        let mut cmd = Command::new("node");
+        cmd.arg(root.join("sidecar/server.mjs"));
+        for (k, _) in std::env::vars_os() {
+            let k = k.to_string_lossy().to_string();
+            if k.starts_with("MEMCHAIN_") && k != "MEMCHAIN_CHROME" {
+                cmd.env_remove(&k);
+            }
+        }
+        let child = cmd
             .env("MEMCHAIN_PORT", port.to_string())
             .env("MEMCHAIN_DATA_DIR", data)
             .env("MEMCHAIN_WORKSPACE", data)
             .env("MEMCHAIN_UPDATE_CHANNEL", "formal")
+            .env("MEMCHAIN_DISABLE_UPDATE", "1")
+            .env("MEMCHAIN_CORE_BIN", env!("CARGO_BIN_EXE_memchain-core"))
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
@@ -135,10 +194,30 @@ impl Sidecar {
             }
             std::thread::sleep(Duration::from_millis(200));
         }
+        eprintln!("sidecar 起不来（无 node 或端口被占）port={port}");
         None
     }
     pub fn base(&self) -> String {
         format!("http://127.0.0.1:{}", self.port)
+    }
+    pub fn kill(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+    pub fn get(&self, path: &str) -> Value {
+        http_req(self.port, "GET", path, None)
+            .unwrap_or_else(|| panic!("GET {path} 无响应"))
+            .1
+    }
+    pub fn post(&self, path: &str, body: Value) -> Value {
+        http_req(self.port, "POST", path, Some(&body))
+            .unwrap_or_else(|| panic!("POST {path} 无响应"))
+            .1
+    }
+    pub fn put(&self, path: &str, body: Value) -> Value {
+        http_req(self.port, "PUT", path, Some(&body))
+            .unwrap_or_else(|| panic!("PUT {path} 无响应"))
+            .1
     }
 }
 
@@ -301,7 +380,10 @@ pub struct Cdp {
 
 impl Cdp {
     pub fn start(profile: &Path) -> Option<Cdp> {
-        let bin = chrome_bin().or_else(|| { eprintln!("cdp: 无 chrome"); None })?;
+        let bin = chrome_bin().or_else(|| {
+            eprintln!("cdp: 无 chrome");
+            None
+        })?;
         let port = free_port();
         let chrome = Command::new(bin)
             .args([
@@ -328,8 +410,14 @@ impl Cdp {
             }
             std::thread::sleep(Duration::from_millis(200));
         }
-        let ws_url = ws_url.or_else(|| { eprintln!("cdp: 无 ws url"); None })?;
-        let ws = Ws::connect(&ws_url).or_else(|| { eprintln!("cdp: ws 连接失败 {ws_url}"); None })?;
+        let ws_url = ws_url.or_else(|| {
+            eprintln!("cdp: 无 ws url");
+            None
+        })?;
+        let ws = Ws::connect(&ws_url).or_else(|| {
+            eprintln!("cdp: ws 连接失败 {ws_url}");
+            None
+        })?;
         let mut cdp = Cdp {
             ws,
             chrome,
@@ -360,6 +448,11 @@ impl Cdp {
                 );
                 continue;
             }
+            if msg["method"] == "Runtime.consoleAPICalled" && msg["params"]["type"] == "error" {
+                self.errors
+                    .push(format!("console.error: {}", msg["params"]["args"]));
+                continue;
+            }
             if msg["id"].as_u64() == Some(id) {
                 return msg["result"].clone();
             }
@@ -388,12 +481,87 @@ impl Cdp {
     }
 
     pub fn emulate(&mut self, w: u32, h: u32, mobile: bool) {
+        self.emulate_dsf(w, h, mobile, 1);
+    }
+
+    pub fn emulate_dsf(&mut self, w: u32, h: u32, mobile: bool, dsf: u32) {
         self.call(
             "Emulation.setDeviceMetricsOverride",
-            json!({ "width": w, "height": h, "deviceScaleFactor": 1, "mobile": mobile }),
+            json!({ "width": w, "height": h, "deviceScaleFactor": dsf, "mobile": mobile }),
+        );
+    }
+
+    /// eval 返回 JSON 字符串的表达式并解析（原 mjs 的
+    /// JSON.parse(await evalJs('JSON.stringify(...)')) 同口径）。
+    pub fn eval_json(&mut self, expr: &str) -> Value {
+        let v = self.eval(expr);
+        serde_json::from_str(v.as_str().unwrap_or("null"))
+            .unwrap_or_else(|e| panic!("eval_json 解析失败 {e}: {v}"))
+    }
+
+    /// 轮询等表达式为真（原 mjs waitFor），超时返回 false 不 panic，
+    /// 由调用方断言（断言数与原 check 对应）。
+    pub fn wait_for(&mut self, expr: &str, timeout_ms: u64) -> bool {
+        let mut waited = 0;
+        loop {
+            if self.eval(&format!(
+                "(()=>{{try{{return !!({expr})}}catch(e){{return false}}}})()"
+            )) == json!(true)
+            {
+                return true;
+            }
+            if waited >= timeout_ms {
+                return false;
+            }
+            sleep_ms(200);
+            waited += 200;
+        }
+    }
+
+    /// 真鼠标点击坐标（Input 域）：图谱节点 onPointerDown 里有
+    /// setPointerCapture，合成 PointerEvent 无活动指针会抛错
+    /// 吞掉选中，必须真点。
+    pub fn click_at(&mut self, x: f64, y: f64) {
+        for ty in ["mouseMoved", "mousePressed", "mouseReleased"] {
+            self.call(
+                "Input.dispatchMouseEvent",
+                json!({ "type": ty, "x": x, "y": y,
+                        "button": "left", "clickCount": 1 }),
+            );
+        }
+    }
+
+    /// 真鼠标点表达式求得的元素中心（expr 须返回 Element）。
+    pub fn click_el(&mut self, expr: &str) {
+        let r = self.eval(&format!(
+            "(()=>{{const e=({expr});if(!e)return null;\
+             const b=e.getBoundingClientRect();\
+             return [b.left+b.width/2,b.top+b.height/2]}})()"
+        ));
+        let (x, y) = (
+            r[0].as_f64()
+                .unwrap_or_else(|| panic!("click_el 元素不存在: {expr}")),
+            r[1].as_f64().unwrap(),
+        );
+        self.click_at(x, y);
+    }
+
+    pub fn add_script(&mut self, source: &str) {
+        self.call(
+            "Page.addScriptToEvaluateOnNewDocument",
+            json!({ "source": source }),
         );
     }
 }
+
+/// React 受控控件赋值片段：原生 setter + input/change 事件
+/// （直接 el.value= 不触发 onChange）。用法：format!("({SET_VAL})(el, v)")。
+pub const SET_VAL: &str =
+    "(el,v)=>{const proto=el.tagName==='TEXTAREA'?HTMLTextAreaElement.prototype\
+:el.tagName==='SELECT'?HTMLSelectElement.prototype:HTMLInputElement.prototype;\
+Object.getOwnPropertyDescriptor(proto,'value').set.call(el,v);\
+el.dispatchEvent(new Event('input',{bubbles:true}));\
+el.dispatchEvent(new Event('change',{bubbles:true}))}";
 
 impl Drop for Cdp {
     fn drop(&mut self) {

@@ -219,7 +219,7 @@ function NumberField({ value, min, max, label, onCommit, disabled }: {
   return (
     <input
       type="number" min={min} max={max} aria-label={label} disabled={disabled}
-      title={disabled ? '暂未接入执行，接入后才能改' : undefined}
+      title={disabled ? '这个功能还没开放，现在改了也不会生效' : undefined}
       value={draft ?? String(value)}
       onChange={(e) => setDraft(e.target.value)}
       onBlur={commit}
@@ -446,7 +446,14 @@ export default function App() {
     const onKey = (e: KeyboardEvent) => {
       const k = e.key.toLowerCase();
       if (k === 'f5' || k === 'f12') { e.preventDefault(); return; }
-      if ((e.ctrlKey || e.metaKey) && ['r', 'p', 's', 'u'].includes(k)) e.preventDefault();
+      if ((e.ctrlKey || e.metaKey) && ['r', 'p', 's', 'u'].includes(k)) {
+        e.preventDefault();
+        // Ctrl+S 被拦下要说话：在输入框里按是想存草稿，
+        // 明说草稿切对话自动保留，不用手动保存
+        if (k === 's' && (e.target as HTMLElement)?.id === 'input') {
+          s.showNotice('草稿不用手动保存：切到别的对话再回来，输入框内容还在');
+        }
+      }
     };
     document.addEventListener('contextmenu', onCtx);
     document.addEventListener('dragstart', onDrag);
@@ -668,8 +675,8 @@ export default function App() {
         </div>
         <div className="set-group">常规</div>
         <details className="set-soon"><summary>尚未开放（界面语言）</summary><div className="set-row">
-          <div className="info"><b>界面语言</b><p>偏好保存在本机；界面文案当前为简体中文，选 English 暂不切换界面语言</p></div>
-          <select className="model-sel" aria-label="界面语言" disabled title="暂未接入执行，接入后才能改" value={s.prefs.language}
+          <div className="info"><b>界面语言</b><p>界面目前只有简体中文，英文版还没做，所以这里先不能选；做出来后会在这里开放</p></div>
+          <select className="model-sel" aria-label="界面语言" disabled title="这个功能还没开放，现在改了也不会生效" value={s.prefs.language}
             onChange={(e) => s.setPref('language', e.target.value as 'zh-CN' | 'en')}>
             <option value="zh-CN">简体中文</option>
             <option value="en">English（界面暂为简体中文）</option>
@@ -686,15 +693,15 @@ export default function App() {
         </div>
         <details className="set-soon"><summary>尚未开放（日志上传 / 遥测）</summary><div className="set-group">会话</div>
         <div className="set-row">
-          <div className="info"><b>会话日志上传</b><p>当前版本反馈只存本机、不上传；暂未接入执行，控件已禁用</p></div>
+          <div className="info"><b>会话日志上传</b><p>现在反馈和日志只存在你电脑上、不会上传；上传功能还没做，这个开关先不能动</p></div>
           <button role="switch" aria-checked={s.prefs.sessionLogUpload}
             className={`switch${s.prefs.sessionLogUpload ? ' on' : ''}`}
-            aria-label="会话日志上传开关" disabled title="暂未接入执行，接入后才能改"
+            aria-label="会话日志上传开关" disabled title="这个功能还没开放，现在改了也不会生效"
             onClick={() => s.setPref('sessionLogUpload', !s.prefs.sessionLogUpload)} />
         </div>
         <div className="set-row">
-          <div className="info"><b>遥测</b><p>当前版本不上传遥测；暂未接入执行，控件已禁用</p></div>
-          <select className="model-sel" aria-label="遥测" disabled title="暂未接入执行，接入后才能改" value={s.prefs.telemetry}
+          <div className="info"><b>遥测</b><p>现在不会上传任何使用数据；以后真要加遥测，会先在这里让你选，所以目前不能改</p></div>
+          <select className="model-sel" aria-label="遥测" disabled title="这个功能还没开放，现在改了也不会生效" value={s.prefs.telemetry}
             onChange={(e) => s.setPref('telemetry', e.target.value as 'feedback' | 'disabled')}>
             <option value="feedback">仅反馈时</option>
             <option value="disabled">完全关闭</option>
@@ -768,32 +775,32 @@ export default function App() {
         <PluginsPanel />
         <details className="set-soon"><summary>尚未开放（并行上限 / 最大步数 / 命令超时 / 联网搜索）</summary><div className="set-group">Agent Loop</div>
         <div className="set-row">
-          <div className="info"><b>并行工具调用上限</b><p>一轮内最多同时执行的工具数（1–16）；暂未接入执行，控件已禁用</p></div>
+          <div className="info"><b>并行工具调用上限</b><p>一轮里同时跑几个工具由本地服务自己决定，还没开放手调，改了也不会生效，所以先禁用</p></div>
           <NumberField value={s.prefs.parallelCap} min={1} max={16} label="并行工具调用上限"
             onCommit={(v) => s.setPref('parallelCap', v)} disabled />
         </div>
         <div className="set-row">
-          <div className="info"><b>单轮最大步数</b><p>超过后暂停并汇报（5–500）；暂未接入执行，控件已禁用</p></div>
+          <div className="info"><b>单轮最大步数</b><p>单轮步数上限由本地服务固定，还没开放手调，改了也不会生效，所以先禁用</p></div>
           <NumberField value={s.prefs.maxSteps} min={5} max={500} label="单轮最大步数"
             onCommit={(v) => s.setPref('maxSteps', v)} disabled />
         </div>
         <div className="set-group">Shell</div>
         <div className="set-row">
-          <div className="info"><b>命令超时（秒）</b><p>超时自动终止（10–3600）；暂未接入执行，控件已禁用</p></div>
+          <div className="info"><b>命令超时（秒）</b><p>命令超时由本地服务固定处理，还没开放手调，改了也不会生效，所以先禁用</p></div>
           <NumberField value={s.prefs.shellTimeoutSec} min={10} max={3600} label="命令超时"
             onCommit={(v) => s.setPref('shellTimeoutSec', v)} disabled />
         </div>
         <div className="set-group">Web Search</div>
         <div className="set-row">
-          <div className="info"><b>启用联网搜索</b><p>联网搜索暂未接入执行，控件已禁用，不会联网</p></div>
+          <div className="info"><b>启用联网搜索</b><p>联网搜索还没做：现在对话不会自己上网查资料，这个开关先不能开</p></div>
           <button role="switch" aria-checked={s.prefs.webSearchEnabled}
             className={`switch${s.prefs.webSearchEnabled ? ' on' : ''}`}
-            aria-label="联网搜索开关" disabled title="暂未接入执行，接入后才能改"
+            aria-label="联网搜索开关" disabled title="这个功能还没开放，现在改了也不会生效"
             onClick={() => s.setPref('webSearchEnabled', !s.prefs.webSearchEnabled)} />
         </div>
         <div className="set-row">
-          <div className="info"><b>搜索提供方</b><p>联网搜索未接入前不可选，控件已禁用</p></div>
-          <select className="model-sel" aria-label="搜索提供方" disabled title="暂未接入执行，接入后才能改" value={s.prefs.webSearchProvider}
+          <div className="info"><b>搜索提供方</b><p>联网搜索做出来之前没得选，先禁用</p></div>
+          <select className="model-sel" aria-label="搜索提供方" disabled title="这个功能还没开放，现在改了也不会生效" value={s.prefs.webSearchProvider}
             onChange={(e) => s.setPref('webSearchProvider', e.target.value)}>
             <option value="deepseek">DeepSeek</option>
             <option value="exa">Exa</option>
@@ -810,20 +817,20 @@ export default function App() {
             onClick={() => s.setPref('memoryWrite', !s.prefs.memoryWrite)} />
         </div>
         <details className="set-soon"><summary>尚未开放（SLC 阈值 / 因果预取 / 回收顺序）</summary><div className="set-row">
-          <div className="info"><b>SLC 压缩阈值（%）</b><p>上下文占用超过阈值触发降级压缩（50–95）；暂未接入执行，控件已禁用</p></div>
+          <div className="info"><b>SLC 压缩阈值（%）</b><p>记忆分层现在由本地服务按预算自动整理（提炼后重分层），阈值还没开放手调，改了也不会生效，所以先禁用</p></div>
           <NumberField value={s.prefs.slcThreshold} min={50} max={95} label="SLC 压缩阈值"
             onCommit={(v) => s.setPref('slcThreshold', v)} disabled />
         </div>
         <div className="set-row">
-          <div className="info"><b>因果预取</b><p>命中节点后沿因果指针预加载相邻节点；暂未接入执行，控件已禁用</p></div>
+          <div className="info"><b>因果预取</b><p>因果预取现在由记忆引擎自动做，还没开放手动开关，关掉也不会真的停，所以先禁用</p></div>
           <button role="switch" aria-checked={s.prefs.memoryPrefetch}
             className={`switch${s.prefs.memoryPrefetch ? ' on' : ''}`}
-            aria-label="因果预取开关" disabled title="暂未接入执行，接入后才能改"
+            aria-label="因果预取开关" disabled title="这个功能还没开放，现在改了也不会生效"
             onClick={() => s.setPref('memoryPrefetch', !s.prefs.memoryPrefetch)} />
         </div>
         <div className="set-row">
-          <div className="info"><b>回收顺序</b><p>空间不足时先舍弃谁；暂未接入执行，控件已禁用</p></div>
-          <select className="model-sel" aria-label="回收顺序" disabled title="暂未接入执行，接入后才能改" value={s.prefs.memoryRecycle}
+          <div className="info"><b>回收顺序</b><p>空间不足时先清 RAG 片段是引擎固定策略，还没开放改顺序，所以先禁用</p></div>
+          <select className="model-sel" aria-label="回收顺序" disabled title="这个功能还没开放，现在改了也不会生效" value={s.prefs.memoryRecycle}
             onChange={(e) => s.setPref('memoryRecycle',
               e.target.value as 'rag-first' | 'oldest-first')}>
             <option value="rag-first">先清 RAG 片段（推荐）</option>

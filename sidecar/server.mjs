@@ -3,10 +3,10 @@
 // 会话/消息/记忆/SLC、模型对话与多智能体、语音、插件/技能/MCP、
 // 团队同步、文件/执行/权限、热更新全链。sidecar 只做：
 // - HTTP 路由转发（/api/* → core op，响应体由 core 组装原样回）
-// - 局域网团队入口（监听 0.0.0.0，非本机只放行 team join/pull，
-//   队长地址 /api/team/lan-address 读本机网卡，见 [lan] 段）
+// - 局域网团队入口（监听 0.0.0.0，非本机只放行 team join/pull；
+//   队长地址读本机网卡喂 core 分类，门禁见 [lan] 段）
 // - 静态前端托管（frontend-dist）
-// - core 子进程监管（主通道 + 更新通道双长驻进程）与更新定时器
+// - core 子进程监管（主/更新/速答三长驻进程）与更新定时器
 // - 更新落地后重启自身（壳监管模式下退出待看门狗拉起）
 // 密钥纪律：API key/SMTP 授权码只在 data/credentials.json（0600）
 // 与环境变量里，core 按需读取，sidecar 不接触、不回显。
@@ -81,15 +81,13 @@ function relativizeToWorkspace(p, workspace) {
 }
 // [winpath:end]
 
-// [lan:start] 局域网队长地址分类排序（纯逻辑镜像）
-// 逻辑真值与单测在 Rust memchain-team lan::rank_lan_addresses；
-// 本段是同规则镜像（sidecar 要读本机网卡、够不到 Rust 纯函数），
-// 改规则两处同步，tests/team-lan-address.mjs 用同一用例表验镜像。
-// 只认 RFC1918 私有 IPv4（192.168/16、172.16/12、10/8）：回环、
-// 链路本地 169.254、CGNAT 100.64（Tailscale）、公网与 IPv6 都
-// 不算——成员连同一 WiFi 的队长机，混进去只会填错连不上。
-// 虚拟网卡（VMware/WSL/Hyper-V/Docker/VPN）成员路由不到，
-// 降权排物理网卡之后但不删，界面标注备选。
+// [lan:start] 局域网门禁（分类排序已下沉 Rust core）
+// 队长地址分类排序/去重/空结果指引在 Rust op team.lanAddress
+// （真值 memchain-team lan::rank_lan_addresses），sidecar 只读
+// 本机网卡拍平喂给 core，不再留同规则 JS 镜像双份维护。
+// 门禁必须留 sidecar：它在请求进 core 之前把关（非本机只放行
+// team join/pull，邀请码在 core 把关；会话/文件/执行/模型等
+// 其余接口一律只限本机），且不能为每请求往返串行 core 通道。
 function parseIpv4(s) {
   if (typeof s !== 'string') return null;
   const parts = s.split('.');
@@ -104,66 +102,6 @@ function parseIpv4(s) {
   }
   return out;
 }
-function lanRangeRank(o) {
-  if (o[0] === 192 && o[1] === 168) return 0;
-  if (o[0] === 172 && o[1] >= 16 && o[1] <= 31) return 1;
-  if (o[0] === 10) return 2;
-  return -1;
-}
-const VIRTUAL_NAME_CONTAINS = ['vmware', 'virtualbox', 'vbox', 'hyper-v',
-  'vethernet', 'veth', 'docker', 'wsl', 'virtual', 'loopback', 'tailscale',
-  'zerotier', 'hamachi', 'parallels', 'qemu', 'kvm', 'vmnet', 'bluetooth',
-  '蓝牙', '虚拟', 'clash', 'mihomo', 'sing-box', 'wireguard', 'openvpn',
-  'anyconnect', 'globalprotect', 'forticlient', 'host-only', 'host only',
-  '网桥'];
-const VIRTUAL_NAME_TOKENS = ['tun', 'tap', 'vpn', 'meta', 'utun', 'ppp', 'wg'];
-function isVirtualAdapterName(name) {
-  const lower = String(name || '').toLowerCase();
-  if (VIRTUAL_NAME_CONTAINS.some(k => lower.includes(k))) return true;
-  return lower.split(/[^a-z0-9]+/).some(t => VIRTUAL_NAME_TOKENS.includes(t));
-}
-function physicalNameRank(name) {
-  const lower = String(name || '').toLowerCase();
-  return ['wlan', 'wi-fi', 'wifi', 'ethernet', '以太网', '本地连接', '无线']
-    .some(k => lower.includes(k)) ? 0 : 1;
-}
-// entries: [{name, address, family, internal}]（networkInterfaces 拍平）
-// → [{name, address, url, virtual}]，排序键与 Rust 版逐项一致：
-// 物理在前 → 网段档位 → 真网卡名 → 网卡名 → IP 数值；同 IP 去重
-// 留排序最靠前（名字最可信）那条；url 带实际监听端口。
-function rankLanAddresses(entries, actualPort) {
-  const ranked = [];
-  for (const e of entries || []) {
-    if (!e || e.internal || !(e.family === 'IPv4' || e.family === 4 || e.family === '4'))
-      continue;
-    const o = parseIpv4(e.address);
-    if (!o) continue;
-    const rank = lanRangeRank(o);
-    if (rank < 0) continue;
-    const virtual = isVirtualAdapterName(e.name);
-    ranked.push({
-      key: [virtual ? 1 : 0, rank, physicalNameRank(e.name),
-        String(e.name || '').toLowerCase(),
-        o[0] * 16777216 + o[1] * 65536 + o[2] * 256 + o[3]],
-      addr: { name: String(e.name || ''), address: e.address,
-        url: `http://${e.address}:${actualPort}`, virtual },
-    });
-  }
-  ranked.sort((a, b) => {
-    for (let i = 0; i < a.key.length; i++) {
-      if (a.key[i] < b.key[i]) return -1;
-      if (a.key[i] > b.key[i]) return 1;
-    }
-    return 0;
-  });
-  const out = [];
-  for (const { addr } of ranked)
-    if (!out.some(a => a.address === addr.address)) out.push(addr);
-  return out;
-}
-// 局域网门禁：sidecar 监听 0.0.0.0 让成员能连队长机，但非本机
-// 请求只放行团队加入/同步两条（邀请码在 core 把关）；会话/文件/
-// 执行/模型等其余接口一律只限本机，局域网里的人摸不到。
 function isLoopbackRemote(addr) {
   if (typeof addr !== 'string' || !addr) return false;
   const a = addr.toLowerCase().replace(/^::ffff:/, '');
@@ -183,7 +121,7 @@ const dataDir = resolve(dunce(process.env.MEMCHAIN_DATA_DIR) || join(here, '..',
 const dbPath = join(dataDir, 'memchain.db');
 const credPath = join(dataDir, 'credentials.json');
 const port = +(process.env.MEMCHAIN_PORT || 17890);
-const VERSION = '0.3.44';
+const VERSION = '0.3.45';
 // 默认工作区：壳传 MEMCHAIN_WORKSPACE=AppData/workspace 并预创建；
 // 无壳直跑时回退应用根 workspace。目录建不出来（被同名文件占、权限、
 // 只读安装目录）时退到数据目录下 workspace 再退用户目录，宁可换个
@@ -230,8 +168,10 @@ async function bodyJson(req, maxChars = 3e7) {
 }
 
 // ---------- Rust 核心（memchain-core）长驻通道 ----------
-// 双通道：main 跑全部业务 op；update 专跑更新落地/回滚/自动轮/
-// 启动恢复（下载与冒烟耗时不堵业务请求，更新并发门在同一进程内）。
+// 三通道：main 跑业务 op；update 专跑更新落地/回滚/自动轮/
+// 启动恢复（下载与冒烟耗时不堵业务请求，更新并发门在同一进程
+// 内）；aux 跑无状态速答（队长地址分类），不排 chat/multi
+// 长 op 的串行队列后面，原 JS 镜像的即时性不回退。
 function coreBin() {
   const exe = process.platform === 'win32' ? 'memchain-core.exe' : 'memchain-core';
   // 显式指定 MEMCHAIN_CORE_BIN 即权威：指错就如实无核心，不悄悄换别的二进制
@@ -248,6 +188,7 @@ function coreBin() {
 const channels = {
   main: { proc: null, buf: '', waiters: [], chain: Promise.resolve() },
   update: { proc: null, buf: '', waiters: [], chain: Promise.resolve() },
+  aux: { proc: null, buf: '', waiters: [], chain: Promise.resolve() },
 };
 function ensureCore(ch) {
   if (ch.proc && !ch.proc.killed) return ch.proc;
@@ -637,25 +578,39 @@ const server = createServer({ maxHeaderSize: 65536 }, async (req, res) => {
         core: !!coreBin() });
     }
 
-    // 队长机局域网地址：读本机网卡列私有 IPv4（分类排序见 [lan]
-    // 段），url 带实际监听端口，队长复制发给同一 WiFi 的成员。
-    // 不走 core op：网卡信息只有 sidecar 进程看得见；查不到如实
-    // 回空 urls + ipconfig 手查指引，不编地址。
+    // 队长机局域网地址：网卡枚举只有 sidecar 进程看得见，拍平
+    // 喂 core op team.lanAddress 分类排序组装响应（url 带实际
+    // 监听端口）；枚举抛错按空清单喂，core 回 ipconfig 指引。
     if (path === '/api/team/lan-address' && method === 'GET') {
-      const actualPort = server.address()?.port ?? port;
-      let addresses = [];
+      let entries = [];
       try {
-        const entries = Object.entries(networkInterfaces())
+        entries = Object.entries(networkInterfaces())
           .flatMap(([name, list]) => (list || []).map(a => ({ name, ...a })));
-        addresses = rankLanAddresses(entries, actualPort);
-      } catch { addresses = []; }
-      return json(res, 200, { ok: true, port: actualPort,
+      } catch { entries = []; }
+      const listenPort = server.address()?.port ?? port;
+      const { status, body } = await coreData('team.lanAddress',
+        { entries, port: listenPort },
+        { timeout: 10000, channel: 'aux', outdatedWhat: '局域网队长地址' });
+      if (status === 200) return json(res, 200, body.body ?? body);
+      // 旧 core 没有此 op（热更新换不了 core）：本地最小兜底只筛
+      // RFC1918 私有 IPv4 去重列出，不排序不标虚拟网卡，功能不断；
+      // 装新版安装包后恢复 Rust 分类排序。
+      const seen = new Set(); const addresses = [];
+      for (const e of entries) {
+        const o = parseIpv4(e.address);
+        if (!o || e.internal || (e.family !== 'IPv4' && e.family !== 4)) continue;
+        const priv = o[0] === 10 || (o[0] === 172 && o[1] >= 16 && o[1] <= 31)
+          || (o[0] === 192 && o[1] === 168);
+        if (!priv || seen.has(e.address)) continue;
+        seen.add(e.address);
+        addresses.push({ name: e.name, address: e.address,
+          url: `http://${e.address}:${listenPort}`, virtual: false });
+      }
+      return json(res, 200, { ok: true, port: listenPort,
         urls: addresses.map(a => a.url), addresses,
-        hint: addresses.length ? ''
-          : '没查到局域网地址：确认队长电脑已连 WiFi 或网线；也可以按 '
-            + 'Win+R 输入 cmd 回车，运行 ipconfig，看「无线局域网适配器 '
-            + 'WLAN」或「以太网」下的 IPv4 地址，拼成 '
-            + `http://该地址:${actualPort} 发给成员` });
+        hint: addresses.length
+          ? '核心组件较旧，地址未按物理/虚拟网卡排序：优先选 WLAN/以太网那个；装最新版安装包后自动排序。'
+          : '没找到局域网地址：确认队长机已连 WiFi/网线，或在队长机运行 ipconfig 看 IPv4 地址手动填写。' });
     }
 
     if (await dispatchRoute(req, res, path, method, url)) return;

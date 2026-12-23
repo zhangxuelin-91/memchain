@@ -477,6 +477,8 @@ export default function TeamPanel() {
               />
               <button
                 className="btn primary" disabled={busy || !taskTitle.trim()}
+                title={busy ? '正在处理，等一下'
+                  : !taskTitle.trim() ? '先填要分派的任务内容' : undefined}
                 onClick={() => void assignTask()}
               >分派</button>
             </div>

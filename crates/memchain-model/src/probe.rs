@@ -205,10 +205,10 @@ mod tests {
         assert!(!r.ok && r.status == 400 && r.reason.as_deref() == Some("bad_base_url"));
     }
 
-    // 以下断言迁自 tests/provider-test-fetch.mjs 的 API 段（mock 厂商口径
+    // 以下断言原迁自 provider-test-fetch 的 API 段（mock 厂商口径
     // 一致：Bearer good-key-123456 才给模型列表、错密钥 401、未知路径 404）。
-    // JS 版保留：它还覆盖 sidecar 路由接线（目录地址解析/已存密钥/
-    // model_not_found）与 React UI，Rust 单测不等价、不删。
+    // sidecar 路由接线与 React UI 段已迁 memchain-core/tests/
+    // provider_test_fetch.rs（真起 sidecar + CDP）。
     fn mock_vendor() -> String {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();

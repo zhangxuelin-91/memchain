@@ -853,6 +853,8 @@ export default function ChainConsole(p: ChainConsoleProps) {
                 />
                 <button
                   disabled={busy || !hintText.trim()}
+                  title={busy ? '正在注入，等一下'
+                    : !hintText.trim() ? '先在左边填 Hint 内容' : undefined}
                   onClick={() => void injectHint()}
                 >{busy ? '注入中…' : '注入'}</button>
               </div>

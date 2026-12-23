@@ -33,6 +33,8 @@ export default function MultiPanel() {
       s.showNotice(multi.enabled
         ? `${ROLES[i]}已换模型，下一次发送按新配置商讨`
         : `${ROLES[i]}模型已选好，开启协同后生效`);
+    } else {
+      s.showNotice(`${ROLES[i]}模型已清空，这个智能体不再参与商讨`);
     }
   };
   const toggle = () => {
@@ -118,7 +120,9 @@ export default function MultiPanel() {
           onChange={(e) => {
             const n = Number(e.target.value);
             s.setMulti({ ...multi, rounds: n });
-            s.showNotice(`商讨轮数已设为 ${n} 轮，下一次发送生效`);
+            s.showNotice(multi.enabled
+              ? `商讨轮数已设为 ${n} 轮，下一次发送生效`
+              : `商讨轮数已设为 ${n} 轮，开启协同后按这个轮数商讨`);
           }}
         >
           {[1, 2, 3, 5].map((n) => <option key={n} value={n}>{n} 轮</option>)}
