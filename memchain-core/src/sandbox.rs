@@ -230,7 +230,7 @@ impl Sandbox {
 /// 剥 Windows 扩展路径前缀：`\\?\C:\x` → `C:\x`，
 /// `\\?\UNC\server\share\x` → `\\server\share\x`（正斜杠形式同理）。
 /// 只认盘符/UNC 两种可安全还原的形式，`\\?\Volume{...}` 原样保留。
-pub(crate) fn strip_verbatim_str(s: &str) -> String {
+pub fn strip_verbatim_str(s: &str) -> String {
     let has = |pre: &str| {
         s.get(..pre.len())
             .is_some_and(|p| p.eq_ignore_ascii_case(pre))
@@ -269,12 +269,13 @@ pub(crate) fn display_path(path: &Path) -> String {
     strip_verbatim_str(&path.to_string_lossy())
 }
 
-/// 等价比较键：剥 verbatim、统一斜杠、词法消解 `.`/`..` 后分段；
-/// 首段是根标记（盘符 `c:` / UNC `//` / POSIX `/` / 相对 ``），
-/// Windows 形式（或 Windows 宿主）全段大小写折叠。纯字符串实现，
-/// Linux 上也能测 Windows 路径字符串。
-fn comparable_key(path: &Path) -> Vec<String> {
-    let s = strip_verbatim_str(&path.to_string_lossy()).replace('\\', "/");
+/// 词法分段：剥 verbatim、统一斜杠、消解 `.`/`..` 与重复分隔符；
+/// root 区分盘符（小写 `c:`）/UNC（`//`）/POSIX（`/`）/相对（空），
+/// 段保留原大小写。纯字符串实现，不依赖宿主平台的 path 语义
+/// （Linux 上也能判 Windows 路径）。与 sidecar winpath 垫片同语义：
+/// 垫片为旧 core（热更新换不了）保留在 sidecar，逻辑真值在此。
+fn path_segments(p: &str) -> (String, Vec<String>, bool) {
+    let s = strip_verbatim_str(p).replace('\\', "/");
     let bytes = s.as_bytes();
     let (root, rest, win) = if bytes.len() >= 2
         && bytes[0].is_ascii_alphabetic()
@@ -289,29 +290,114 @@ fn comparable_key(path: &Path) -> Vec<String> {
     } else {
         (String::new(), s.as_str(), false)
     };
-    let fold = win || cfg!(windows);
-    let mut segs: Vec<String> = vec![root.clone()];
+    let mut segs: Vec<String> = Vec::new();
     for seg in rest.split('/') {
         match seg {
             "" | "." => {}
             ".." => {
                 // UNC 的 server/share 两段不可被 .. 吃掉；
-                // 相对路径的 .. 保留（与绝对 base 比较自然不等）
-                let floor = if root == "//" { 3.min(segs.len()) } else { 1 };
+                // 相对路径的 .. 保留原样交上层判定
+                let floor = if root == "//" { 2.min(segs.len()) } else { 0 };
                 if segs.len() > floor {
                     segs.pop();
                 } else if root.is_empty() {
                     segs.push("..".to_string());
                 }
             }
-            _ => segs.push(if fold {
-                seg.to_lowercase()
-            } else {
-                seg.to_string()
-            }),
+            _ => segs.push(seg.to_string()),
         }
     }
-    segs
+    (root, segs, win)
+}
+
+/// 等价比较键：首段是根标记，其余段在 Windows 形式（或 Windows
+/// 宿主）下大小写折叠。
+fn comparable_key(path: &Path) -> Vec<String> {
+    let (root, segs, win) = path_segments(&path.to_string_lossy());
+    let fold = win || cfg!(windows);
+    let mut key = vec![root];
+    key.extend(segs.into_iter().map(|seg| {
+        if fold {
+            seg.to_lowercase()
+        } else {
+            seg
+        }
+    }));
+    key
+}
+
+/// `p` 在 workspace 内（大小写/斜杠/verbatim 形式等价）→ 相对路径
+/// （保留原大小写、正斜杠分隔），根目录本身 → `.`（不能用空串：
+/// 旧调用方把空 path/cwd 当缺失回退）。相对路径与 workspace 外的
+/// 绝对路径只剥 verbatim 前缀原样返回，交权限档判定，不越权放行。
+pub fn relativize_to_workspace(p: &str, workspace: &str) -> String {
+    if p.is_empty() {
+        return p.to_string();
+    }
+    let (a_root, a_segs, a_win) = path_segments(p);
+    let (b_root, b_segs, b_win) = path_segments(workspace);
+    if a_root.is_empty() || a_root != b_root || a_segs.len() < b_segs.len() {
+        return strip_verbatim_str(p);
+    }
+    let fold = a_win || b_win || cfg!(windows);
+    for i in 0..b_segs.len() {
+        let (x, y) = if fold {
+            (a_segs[i].to_lowercase(), b_segs[i].to_lowercase())
+        } else {
+            (a_segs[i].clone(), b_segs[i].clone())
+        };
+        if x != y {
+            return strip_verbatim_str(p);
+        }
+    }
+    let rel = a_segs[b_segs.len()..].join("/");
+    if rel.is_empty() {
+        ".".to_string()
+    } else {
+        rel
+    }
+}
+
+/// 文本中任意位置的 verbatim 前缀（错误 hint 里嵌的路径）一并剥掉，
+/// 不露给用户；只认盘符/UNC 可安全还原的形式（与
+/// [`strip_verbatim_str`] 同口径，UNC 标记大小写不敏感）。
+pub fn scrub_verbatim_text(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while !rest.is_empty() {
+        let mut replaced = false;
+        for (pre, emit) in [
+            (r"\\?\UNC\", r"\\"),
+            ("//?/UNC/", "//"),
+            (r"\\?\", ""),
+            ("//?/", ""),
+        ] {
+            let Some(head) = rest.get(..pre.len()) else { continue };
+            if !head.eq_ignore_ascii_case(pre) {
+                continue;
+            }
+            // 盘符形式才剥：\\?\Volume{...} 等不可还原形式原样保留
+            if emit.is_empty() {
+                let after = &rest[pre.len()..];
+                let mut ch = after.chars();
+                if !(matches!(ch.next(), Some(c) if c.is_ascii_alphabetic())
+                    && ch.next() == Some(':'))
+                {
+                    continue;
+                }
+            }
+            out.push_str(emit);
+            rest = &rest[pre.len()..];
+            replaced = true;
+            break;
+        }
+        if !replaced {
+            let ch = rest.chars().next().unwrap();
+            out.push(ch);
+            rest = &rest[ch.len_utf8()..];
+        }
+    }
+    out
 }
 
 /// 组件级前缀判定，verbatim/普通、大小写、斜杠方向等价
@@ -668,6 +754,56 @@ mod tests {
         assert!(!text.contains(r"\\?\"), "错误信息不露 verbatim 前缀：{text}");
         assert!(text.contains(r"C:\Users\Test\secret.txt"), "{text}");
         assert_eq!(display_path(Path::new(r"\\?\UNC\s\share\a")), r"\\s\share\a");
+    }
+
+    // 以下两测自 tests/windows-workspace-paths.mjs 纯字符串段迁入
+    // （该段已删，JS 只留假旧 core 集成 + UI 静态口径）。
+    #[test]
+    fn relativize_to_workspace_windows_unc_posix() {
+        const WS: &str = r"C:\Users\Test\AppData\Roaming\MemChain\workspace";
+        let rel = |p: &str| relativize_to_workspace(p, WS);
+        assert_eq!(rel(r"C:\Users\Test\AppData\Roaming\MemChain\workspace\attachments\a.txt"), "attachments/a.txt");
+        assert_eq!(rel("C:/Users/Test/AppData/Roaming/MemChain/workspace/a.txt"), "a.txt");
+        assert_eq!(rel(r"\\?\C:\Users\Test\AppData\Roaming\MemChain\workspace\a.txt"), "a.txt");
+        // 大小写不同转相对且保留原大小写
+        assert_eq!(rel(r"c:\users\test\appdata\roaming\memchain\workspace\Sub\A.txt"), "Sub/A.txt");
+        // workspace 本身转 .（不能空串，旧 core 会回退绝对路径）
+        assert_eq!(rel(WS), ".");
+        assert_eq!(rel(&format!(r"{WS}\")), ".");
+        assert_eq!(rel("c:/users/test/appdata/roaming/memchain/workspace"), ".");
+        assert_eq!(rel(&format!(r"{WS}\sub\..\a.txt")), "a.txt");
+        // 同前缀兄弟目录 / workspace 外 / .. 逃逸不转相对，原样交权限判定
+        assert!(rel(r"C:\Users\Test\AppData\Roaming\MemChain\workspace-evil\a.txt").starts_with("C:"));
+        assert_eq!(rel(r"C:\Users\Test\Documents\a.txt"), r"C:\Users\Test\Documents\a.txt");
+        assert!(rel(&format!(r"{WS}\..\secret.txt")).starts_with("C:"));
+        // 相对路径原样
+        assert_eq!(rel("sub/a.txt"), "sub/a.txt");
+        assert_eq!(rel(r"..\secret.txt"), r"..\secret.txt");
+        const UNC: &str = r"\\server\share\ws";
+        assert_eq!(relativize_to_workspace(r"\\?\UNC\server\share\ws\a.txt", UNC), "a.txt");
+        assert_eq!(relativize_to_workspace("//server/share/ws/a.txt", UNC), "a.txt");
+        assert_eq!(relativize_to_workspace(r"\\SERVER\SHARE\ws\a.txt", UNC), "a.txt");
+        assert!(relativize_to_workspace(r"\\server\other\ws\a.txt", UNC).starts_with(r"\\"));
+        // POSIX 在内转相对、大小写敏感（非 Windows 宿主）
+        assert_eq!(relativize_to_workspace("/tmp/ws/a.txt", "/tmp/ws"), "a.txt");
+        assert_eq!(relativize_to_workspace("/tmp/ws", "/tmp/ws"), ".");
+        #[cfg(not(windows))]
+        assert_eq!(relativize_to_workspace("/tmp/WS/a.txt", "/tmp/ws"), "/tmp/WS/a.txt");
+        // 盘符根 workspace
+        assert_eq!(relativize_to_workspace(r"C:\a.txt", r"C:\"), "a.txt");
+        assert_eq!(relativize_to_workspace("", WS), "");
+    }
+
+    #[test]
+    fn scrub_verbatim_text_strips_embedded_prefixes() {
+        assert_eq!(
+            scrub_verbatim_text(r"只能访问工作区：\\?\C:\Users\Test\workspace（拒绝：\\?\UNC\s\share\a）"),
+            r"只能访问工作区：C:\Users\Test\workspace（拒绝：\\s\share\a）"
+        );
+        assert_eq!(scrub_verbatim_text("//?/C:/x 与 //?/unc/s/share/y"), "C:/x 与 //s/share/y");
+        // 不可安全还原的 Volume 形式与普通文本原样
+        assert_eq!(scrub_verbatim_text(r"\\?\Volume{abc}\x"), r"\\?\Volume{abc}\x");
+        assert_eq!(scrub_verbatim_text("中文路径/文件.txt"), "中文路径/文件.txt");
     }
 
     #[cfg(windows)]

@@ -6,6 +6,7 @@ import { useEffect, useRef, useState } from 'react';
 import * as api from '../lib/api';
 import { CATALOG_BASE, CATALOG_IDS, slotModelName, type Provider } from '../lib/types';
 import { useAppStore } from '../store/useAppStore';
+import { useEscape } from '../lib/ui';
 
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 const splitModels = (v: string) =>
@@ -55,6 +56,8 @@ export default function ProviderSettings() {
     setBusy(null);
   };
   const [deleteId, setDeleteId] = useState<string | null>(null);
+  useEscape(() => setDeleteId(null),
+    { enabled: !!deleteId && busy === null, capture: true });
   const [error, setError] = useState<string | null>(null);
 
   const offline = s.conn !== 'online';
@@ -110,9 +113,14 @@ export default function ProviderSettings() {
   // 自定义缺 ID/地址时请求根本组不出来，本地即时提示，不发注定失败的请求；
   // 自动拉取时用户可能还没填完，静默跳过不刷红字。
   const formGap = (): string | null => {
-    if (!form || form.mode !== 'custom') return null;
+    if (!form) return null;
+    const base = form.baseUrl.trim();
+    if (base && !/^https?:\/\/[^\s/]+/.test(base)) {
+      return 'API 地址格式不对：填完整的 http(s) 地址，如 https://api.example.com/v1';
+    }
+    if (form.mode !== 'custom') return null;
     if (!formId) return '先填提供商 ID，再测试连接或拉取模型。';
-    if (!form.baseUrl.trim() && !editing?.baseUrl)
+    if (!base && !editing?.baseUrl)
       return '先填 API 地址，再测试连接或拉取模型。';
     return null;
   };
@@ -239,6 +247,8 @@ export default function ProviderSettings() {
       setError('至少填一个模型 ID，或点「拉取模型列表」勾选。');
       return;
     }
+    const gap = formGap();
+    if (gap) { setError(gap); return; }
     if (!form.baseUrl.trim() && !knownBase && !editing?.baseUrl) {
       setError(`提供商 ${id} 没有内置 API 地址，必须填 API 地址才能对话。`);
       return;
@@ -367,7 +377,18 @@ export default function ProviderSettings() {
       )}
 
       {form && (
-        <div className="mp-form">
+        <div
+          className="mp-form"
+          onKeyDown={(e) => {
+            const tag = (e.target as HTMLElement).tagName;
+            if (e.key === 'Enter' && !e.nativeEvent.isComposing
+              && tag === 'INPUT'
+              && (e.target as HTMLInputElement).type !== 'checkbox') {
+              e.preventDefault();
+              void doSave();
+            }
+          }}
+        >
           <div className="mp-form-head">
             <b>{form.editingId ? `编辑 ${form.editingId}` : '添加提供商'}</b>
             {!form.editingId && (
@@ -438,7 +459,7 @@ export default function ProviderSettings() {
           )}
           {duplicate && (
             <div className="mp-warn">
-              <span>提供商 {duplicate.id} 已经添加过了，重复保存会覆盖原配置。</span>
+              <span>提供商 {duplicate.id} 已经添加过了，这里保存会被拦下，点右边改已有的。</span>
               <button className="btn-line sm" onClick={() => openEdit(duplicate)}>
                 改为编辑已有的
               </button>
@@ -464,7 +485,7 @@ export default function ProviderSettings() {
                 onChange={(e) => set({ apiKey: e.target.value })}
               />
               <button
-                className="btn-line sm" type="button"
+                className="btn-line sm" type="button" aria-pressed={showKey}
                 onClick={() => setShowKey((v) => !v)}
               >{showKey ? '隐藏' : '显示'}</button>
             </div>
@@ -506,8 +527,8 @@ export default function ProviderSettings() {
           )}
           <div className="mp-field">
             <label>模型（模型 ID，逗号或换行分隔）</label>
-            <input
-              value={form.modelsText}
+            <textarea
+              rows={2} value={form.modelsText}
               placeholder="如 deepseek-chat, deepseek-reasoner"
               onChange={(e) => set({ modelsText: e.target.value })}
             />

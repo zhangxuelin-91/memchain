@@ -1,8 +1,8 @@
 {
-  "version": "0.3.35",
-  "packageUrl": "package-0.3.35.json",
-  "sha256": "92fbd5dde2fa9b3b6e8c7602a7e4ae6464e22aefa657dfd639914ed66aa34816",
-  "notes": "实机bug修复：工作区路径/标题栏双击/优化按钮/模型设置重排/小屏抽屉/离线重连/SSE透传/作用域/插件tgz真导入",
+  "version": "0.3.36",
+  "packageUrl": "package-0.3.36.json",
+  "sha256": "04942a2b33849c411b2c6f748d5de0193335eb379960cc35e3267fef5b504e2f",
+  "notes": "反人类排查修复/自动化任务调度/图片附件重显/团队重启恢复/JS清零推进",
   "installer": {
     "version": "0.3.34",
     "url": "https://github.com/zhangxuelin-91/memchain/releases/download/v0.3.34/MemChain_0.3.34_x64-setup.exe",

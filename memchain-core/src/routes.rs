@@ -25,7 +25,7 @@ use crate::{
     pick_str_or_empty, record_edit_mistake, resolve_slot, session_title, store_err,
     store_node_to_json, to_arr, truthy, update_gate, with_store, Json, Parser,
 };
-use memchain_core::{PermissionMode, Sandbox};
+use memchain_core::{strip_verbatim_str, PermissionMode, Sandbox};
 use memchain_memory::{
     local_optimize_prompt, search_memory, Mistake, Node, SearchMode, SearchOptions,
 };
@@ -851,7 +851,7 @@ pub(crate) fn handle_app_health(req: &Json) -> Json {
             ("codeVersion".into(), s(ctx.code_version.clone())),
             ("dbRecovered".into(), db_recovered),
             ("instance".into(), s(instance)),
-            ("workspace".into(), s(ctx.workspace.clone())),
+            ("workspace".into(), s(strip_verbatim_str(&ctx.workspace))),
             (
                 "updateSource".into(),
                 Json::Bool(!update_source_url(store).is_empty()),
@@ -2696,7 +2696,7 @@ pub(crate) fn handle_perm_get(req: &Json) -> Json {
     with_store(req, |store| {
         http_ok(vec![
             ("mode".into(), s(perm_mode(store))),
-            ("workspace".into(), s(ctx.workspace.clone())),
+            ("workspace".into(), s(strip_verbatim_str(&ctx.workspace))),
         ])
     })
 }
@@ -2738,7 +2738,7 @@ pub(crate) fn handle_files_list(req: &Json) -> Json {
         match sb.list_dir(Some(Path::new(&path))) {
             Ok(entries) => http_ok(vec![
                 ("path".into(), s(path.clone())),
-                ("workspace".into(), s(ctx.workspace.clone())),
+                ("workspace".into(), s(strip_verbatim_str(&ctx.workspace))),
                 ("mode".into(), s(mode)),
                 ("engine".into(), s("rust-core")),
                 (
@@ -2770,11 +2770,35 @@ pub(crate) fn handle_files_read(req: &Json) -> Json {
         Some(p) => p,
         None => return http_err(403, "缺 path"),
     };
+    // encoding=base64：二进制回读（图片附件刷新后重显）。
+    // 图片附件上限 4MB，高于文本直读 2MB 上限，这里单独放宽到
+    // 8MB；路径仍走沙箱 resolve 权限判定，不绕档。
+    let base64 = pick_str(req, &b, &["encoding"]).as_deref() == Some("base64");
     with_store(req, |store| {
         let (sb, _) = match sandbox_for(store, &ctx.workspace) {
             Ok(v) => v,
             Err(e) => return e,
         };
+        if base64 {
+            let resolved = match sb.resolve(Path::new(&path), false) {
+                Ok(p) => p,
+                Err(e) => return http_err(403, e.to_string()),
+            };
+            return match std::fs::read(&resolved) {
+                Ok(bytes) if bytes.len() <= 8_000_000 => http_ok(vec![
+                    ("path".into(), s(path.clone())),
+                    ("engine".into(), s("rust-core")),
+                    ("size".into(), n(bytes.len() as i64)),
+                    ("encoding".into(), s("base64")),
+                    ("contentBase64".into(), s(memchain_model::b64::encode(&bytes))),
+                ]),
+                Ok(bytes) => http_err(
+                    403,
+                    format!("文件太大（{} 字节），base64 回读上限 8MB", bytes.len()),
+                ),
+                Err(e) => http_err(403, format!("文件读不了：{e}")),
+            };
+        }
         match sb.read_file(Path::new(&path)) {
             Ok(content) => http_ok(vec![
                 ("path".into(), s(path.clone())),
@@ -2799,11 +2823,39 @@ pub(crate) fn handle_files_write(req: &Json) -> Json {
         Some(Json::Str(text)) => text.clone(),
         Some(_) => return http_err(403, "content 必须是字符串"),
     };
+    // dataBase64：二进制落盘（图片附件存工作区 attachments/，
+    // 刷新后按标记里的路径回读重显）。上限 8MB 与回读一致。
+    let data_base64 = match b.get("dataBase64") {
+        None | Some(Json::Null) => None,
+        Some(Json::Str(text)) => Some(text.clone()),
+        Some(_) => return http_err(403, "dataBase64 必须是字符串"),
+    };
     with_store(req, |store| {
         let (sb, _) = match sandbox_for(store, &ctx.workspace) {
             Ok(v) => v,
             Err(e) => return e,
         };
+        if let Some(data) = &data_base64 {
+            let raw = data
+                .split_once(";base64,")
+                .map(|(_, rest)| rest)
+                .unwrap_or(data.as_str());
+            let bytes = match memchain_model::b64::decode(raw) {
+                Ok(bytes) => bytes,
+                Err(e) => return http_err(403, format!("图片数据损坏：{e}")),
+            };
+            if bytes.len() > 8_000_000 {
+                return http_err(403, "文件太大，base64 写入上限 8MB");
+            }
+            return match sb.write_bytes(Path::new(&path), &bytes) {
+                Ok(written) => http_ok(vec![
+                    ("path".into(), s(path.clone())),
+                    ("bytes".into(), n(written as i64)),
+                    ("engine".into(), s("rust-core")),
+                ]),
+                Err(e) => http_err(403, e.to_string()),
+            };
+        }
         match sb.write_file(Path::new(&path), &content) {
             Ok(bytes) => http_ok(vec![
                 ("path".into(), s(path.clone())),

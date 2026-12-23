@@ -11,7 +11,8 @@ import {
   ATTACH_COUNT_MAX, fmtSize, readAttachment,
 } from '../lib/compose';
 import { MENTION_PREFIX, type Attachment, type MentionItem } from '../lib/types';
-import { IconChain, IconFile, IconWand } from './icons';
+import { IconChain, IconChevronD, IconClose, IconFile, IconScope, IconWand } from './icons';
+import { useEscape } from '../lib/ui';
 
 export interface ComposerProps {
   goal?: string;
@@ -46,6 +47,7 @@ export interface ComposerProps {
   sendKey?: 'enter' | 'ctrl-enter';
   /** 审批策略（设置→权限）：ask 时工作区档敏感操作发送前弹审批卡 */
   approval?: 'ask' | 'never';
+  onOpenModelSettings?: () => void;
   onFork?: () => void;
   onCompact?: () => void;
   onClear?: () => void;
@@ -55,7 +57,7 @@ const SLASH_CMDS: [string, string][] = [
   ['/model', '切换模型'], ['/permission', '权限预设'], ['/plan', 'Plan 模式'],
   ['/goal', '设定会话目标'], ['/skill', '引用 Skill'],
   ['/compact', '压缩上下文到记忆'], ['/fork', '从此处开子对话'],
-  ['/clear', '清空当前对话'],
+  ['/clear', '开新对话（当前对话保留）'],
 ];
 
 const MIC = (
@@ -189,7 +191,10 @@ export default function Composer(p: ComposerProps) {
       .finally(() => { optimizingRef.current = false; setOptimizing(false); });
   };
 
+  const [slashIndex, setSlashIndex] = useState(0);
+  const [slashDismissed, setSlashDismissed] = useState('');
   const slashList = text.startsWith('/') && !text.includes(' ')
+    && slashDismissed !== text
     ? SLASH_CMDS.filter(([c]) => c.startsWith(text)) : [];
   const runSlash = (cmd: string) => {
     setText('');
@@ -293,6 +298,7 @@ export default function Composer(p: ComposerProps) {
       fileMentionsLoaded.current = true;
       p.onLoadFileMentions().then(setFileMentions).catch(() => {
         fileMentionsLoaded.current = false;
+        p.onNotice?.('工作区文件列表没读出来，@ 引用暂时只有会话和记忆');
       });
     }
   };
@@ -348,7 +354,26 @@ export default function Composer(p: ComposerProps) {
   };
   const send = () => {
     const v = text.trim();
-    if ((!v && attachments.length === 0) || p.busy || gate || sending) return;
+    if (sending) return;
+    if (gate) {
+      p.onNotice?.('先批准或拒绝上方卡片，再发送');
+      return;
+    }
+    if (p.busy) {
+      p.onNotice?.('上一条还在生成，等它回完再发（输入已保留）');
+      return;
+    }
+    if (!v && attachments.length === 0) {
+      p.onNotice?.('先输入内容或加附件，再发送');
+      inputRef.current?.focus();
+      return;
+    }
+    // 完整斜杠命令回车 = 执行命令，不当普通消息发给模型
+    if (SLASH_CMDS.some(([c]) => c === v)) { runSlash(v); return; }
+    if (/^\/[a-z]+$/.test(v)) {
+      p.onNotice?.(`没有 ${v} 这个命令，输入 / 看可用命令；想发给模型就在后面加空格和内容`);
+      return;
+    }
     if (planOn && v) { setGate('plan'); return; }
     if (needsApproval(v)) { setGate('approval'); return; }
     void doSend();
@@ -365,7 +390,14 @@ export default function Composer(p: ComposerProps) {
       void doSend();
     }
   };
+  useEscape(() => setConfirmFull(false),
+    { enabled: confirmFull, capture: true });
+  useEscape(() => setGate(null), { enabled: !!gate && !confirmFull, capture: true });
   const rollback = async () => {
+    if (text.trim() || attachments.length) {
+      p.onNotice?.('输入框里有草稿，先发送或清空再回退，草稿不会被覆盖');
+      return;
+    }
     const original = await p.onRollback?.();
     if (original != null) {
       setText(original);
@@ -382,12 +414,12 @@ export default function Composer(p: ComposerProps) {
   return (
     <div className={`composer${voice.recording ? ' recording' : ''}`}>
       <div className={`goalbar${p.goal || planOn ? ' has-goal' : ''}`} id="goalBar">
-        <span>◎</span><span>{p.goal || '未设置目标'}</span>
+        <span className="ic-inline">{IconScope}</span><span>{p.goal || '未设置目标'}</span>
         {planOn && (
           <button
             type="button" title="Plan 模式已开启：发送前先审计划，点此关闭"
             onClick={() => { setPlanOn(false); setGate(null); }}
-          >Plan 已开启 ✕</button>
+          >Plan 已开启 {IconClose}</button>
         )}
         <button onClick={p.onSetGoal}>设定目标</button>
       </div>
@@ -421,11 +453,22 @@ export default function Composer(p: ComposerProps) {
       )}
       {slashList.length > 0 && (
         <div className="slash show" id="slashMenu">
-          {slashList.map(([cmd, desc]) => (
-            <button key={cmd} onClick={() => runSlash(cmd)}>
+          {slashList.map(([cmd, desc], i) => (
+            <button
+              key={cmd} className={i === slashIndex ? 'sel' : ''}
+              onMouseEnter={() => setSlashIndex(i)}
+              onMouseDown={(e) => { e.preventDefault(); runSlash(cmd); }}
+            >
               <code>{cmd}</code><span>{desc}</span>
             </button>
           ))}
+        </div>
+      )}
+      {atQuery !== null && atItems.length === 0 && (
+        <div className="slash show at-menu">
+          <div className="empty" style={{ padding: '12px 14px' }}>
+            没有匹配的会话/记忆/文件，换个关键词或按 Esc 关闭
+          </div>
         </div>
       )}
       {atQuery !== null && atItems.length > 0 && (
@@ -469,7 +512,7 @@ export default function Composer(p: ComposerProps) {
                   type="button" aria-label={`移除附件 ${a.name}`}
                   onClick={() => setAttachments(
                     (prev) => prev.filter((x) => x.id !== a.id))}
-                >✕</button>
+                >{IconClose}</button>
               </span>
             ))}
           </div>
@@ -479,6 +522,8 @@ export default function Composer(p: ComposerProps) {
           placeholder="发消息给忆链… 输入 / 查看命令，@ 引用会话/记忆/文件，可粘贴或拖入附件"
           onChange={(e) => {
             setText(e.target.value);
+            setSlashIndex(0);
+            if (gate) setGate(null);
             updateAtMenu(e.target.value, e.target.selectionStart ?? 0);
           }}
           onPaste={(e) => {
@@ -488,6 +533,25 @@ export default function Composer(p: ComposerProps) {
             }
           }}
           onKeyDown={(e) => {
+            if (slashList.length > 0 && !e.nativeEvent.isComposing) {
+              if (e.key === 'ArrowDown') {
+                e.preventDefault();
+                setSlashIndex((i) => (i + 1) % slashList.length);
+                return;
+              }
+              if (e.key === 'ArrowUp') {
+                e.preventDefault();
+                setSlashIndex((i) => (i - 1 + slashList.length) % slashList.length);
+                return;
+              }
+              if (e.key === 'Tab') {
+                e.preventDefault();
+                runSlash(slashList[Math.min(slashIndex, slashList.length - 1)][0]);
+                return;
+              }
+              if (e.key === 'Escape') { setSlashDismissed(text); return; }
+              // Enter 落到下方 send()：完整命令执行、半截命令明说
+            }
             if (atQuery !== null && atItems.length > 0
               && !e.nativeEvent.isComposing) {
               if (e.key === 'ArrowDown') {
@@ -541,7 +605,7 @@ export default function Composer(p: ComposerProps) {
             ref={permRef} className="chip-btn" id="permMenuBtn"
             aria-haspopup="menu" aria-expanded={menu === 'perm'}
             onClick={() => openMenu('perm')}
-          >{PERMISSION_LABELS[p.permission]} ▾</button>
+          >{PERMISSION_LABELS[p.permission]} {IconChevronD}</button>
           <button
             className="chip-btn" id="optBtn" type="button"
             disabled={optimizing}
@@ -553,7 +617,7 @@ export default function Composer(p: ComposerProps) {
             ref={modelRef} className="model-btn" id="modelBtn"
             aria-haspopup="menu" aria-expanded={menu === 'model'}
             onClick={() => openMenu('model')}
-          >{modelName} ▾</button>
+          >{modelName} {IconChevronD}</button>
           {voice.recording && (
             <div id="voiceWave" aria-live="polite">
               <span className="vw-dot" />
@@ -577,7 +641,10 @@ export default function Composer(p: ComposerProps) {
               </svg>)
             : MIC}</button>
           <button
-            id="sendBtn" aria-label="发送" className={p.busy || sending ? 'busy' : ''} onClick={send}
+            id="sendBtn" aria-label="发送" title={p.busy || sending
+              ? '正在生成，等回复完再发'
+              : p.sendKey === 'ctrl-enter' ? '发送（Ctrl+Enter）' : '发送（Enter）'}
+            className={p.busy || sending ? 'busy' : ''} onClick={send}
           >
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4"
               strokeLinecap="round" strokeLinejoin="round">
@@ -602,7 +669,10 @@ export default function Composer(p: ComposerProps) {
       {voice.retryText && (
         <div id="voiceRetry" className="show">
           <span id="voiceRetryText">{voice.retryText}</span>
-          <button type="button" id="voiceRetryBtn" onClick={voice.retry}>
+          <button
+            type="button" id="voiceRetryBtn" disabled={voice.transcribing}
+            onClick={voice.retry}
+          >
             {voice.transcribing ? '转写中…' : '重新转写'}
           </button>
         </div>
@@ -629,7 +699,14 @@ export default function Composer(p: ComposerProps) {
       {menu === 'model' && (
         <div className="model-pop" role="menu" ref={menuRef} style={menuPos}>
           <div className="mp-list">
-            {p.models.length === 0 && <div className="empty">未接入模型<br />在设置 → 模型中导入</div>}
+            {p.models.length === 0 && (
+              <div className="empty">未接入模型<br />
+                <button
+                  className="btn-line" style={{ marginTop: 10 }}
+                  onClick={() => { setMenu(null); p.onOpenModelSettings?.(); }}
+                >去设置 → 模型添加</button>
+              </div>
+            )}
             {p.models.map((m) => (
               <button
                 key={m.id} className={`mp-item${m.id === p.modelId ? ' sel' : ''}`}
@@ -650,8 +727,8 @@ export default function Composer(p: ComposerProps) {
       )}
 
       {confirmFull && (
-        <div className="mc-dlg">
-          <div className="mc-card">
+        <div className="mc-dlg" onClick={() => setConfirmFull(false)}>
+          <div className="mc-card" onClick={(e) => e.stopPropagation()}>
             <h3>开启完全权限？Agent 将可读写任意文件、执行命令且不再逐项询问，误操作可能损坏或泄露数据。请确认你了解风险。</h3>
             <div className="mc-btns">
               <button className="mc-cancel" onClick={() => setConfirmFull(false)}>已取消，权限不变</button>

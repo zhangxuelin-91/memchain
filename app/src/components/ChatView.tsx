@@ -1,17 +1,57 @@
 // 中栏对话流：SLC 上下文条 + 消息气泡（用户右 / Agent 左，单文件 v45 L5432）。
 // 无消息时脱敏空状态 hero（无演示内容）。流式回复逐字上屏并跟随滚动；
 // 用户上翻看历史时不强拉到底部。
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { slotModelName, type Message } from '../lib/types';
 import { Markdown } from '../lib/markdown';
-import { splitMessageBlocks } from '../lib/compose';
+import {
+  extractImageAttachments, splitMessageBlocks,
+  type ImageAttachmentRef,
+} from '../lib/compose';
+import * as api from '../lib/api';
+
+// 图片附件回读缓存：同一路径只读一次（刷新/切会话不重复拉）
+const imageCache = new Map<string, Promise<string>>();
+
+/** 图片附件：按落库标记的相对路径从工作区回读重显（刷新不丢） */
+function MessageImage({ image }: { image: ImageAttachmentRef }) {
+  const [src, setSrc] = useState<string | null>(null);
+  const [failed, setFailed] = useState(false);
+  useEffect(() => {
+    let alive = true;
+    let pending = imageCache.get(image.path);
+    if (!pending) {
+      pending = api.readFileDataUrl(image.path);
+      imageCache.set(image.path, pending);
+      pending.catch(() => imageCache.delete(image.path));
+    }
+    pending.then((url) => { if (alive) setSrc(url); })
+      .catch(() => { if (alive) setFailed(true); });
+    return () => { alive = false; };
+  }, [image.path]);
+  if (failed) {
+    return (
+      <div className="msg-img-missing">
+        【图片附件：{image.name}】文件没读出来（可能已被移走：{image.path}）
+      </div>
+    );
+  }
+  if (!src) return <div className="msg-img-missing">图片「{image.name}」读取中…</div>;
+  return (
+    <img
+      className="msg-img" src={src} alt={image.name} title={image.name}
+    />
+  );
+}
 
 /** 消息正文：Markdown 渲染，【附件/引用】块折叠收起（点开看全文） */
 function MessageBody({ text }: { text: string }) {
   const { head, folds } = splitMessageBlocks(text);
+  const { text: headText, images } = extractImageAttachments(head);
   return (
     <div className="body">
-      <Markdown text={head} />
+      {headText && <Markdown text={headText} />}
+      {images.map((im) => <MessageImage key={im.path} image={im} />)}
       {folds.map((f, i) => (
         <details className="msg-fold" key={i}>
           <summary>{f.title}</summary>

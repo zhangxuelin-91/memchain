@@ -45,9 +45,9 @@ export default function PluginsPanel() {
             >{label}</button>
           ))}
       </div>
-      {tab === 'plugins' && <PluginsTab />}
-      {tab === 'skills' && <SkillsTab />}
-      {tab === 'mcp' && <McpTab />}
+      <div className="plug-page" hidden={tab !== 'plugins'}><PluginsTab /></div>
+      <div className="plug-page" hidden={tab !== 'skills'}><SkillsTab /></div>
+      <div className="plug-page" hidden={tab !== 'mcp'}><McpTab /></div>
     </div>
   );
 }
@@ -89,12 +89,17 @@ function PluginsTab() {
   // 双面插件界面：hasClient 探测结果缓存 + 当前打开界面的插件
   const [clientKnown, setClientKnown] = useState<Record<string, boolean>>({});
   const [openClient, setOpenClient] = useState<string | null>(null);
+  const [confirmRemove, setConfirmRemove] = useState<string | null>(null);
   const probedRef = useRef<Set<string>>(new Set());
   // 同步防重复：busy state 异步，双击安装/导入在重渲染前能进两次
   const busyRef = useRef(false);
   const runBusy = async (fn: () => Promise<void>) => {
-    if (busyRef.current) return;
+    if (busyRef.current) {
+      showNotice('正在处理上一项操作，等它完成再点');
+      return;
+    }
     busyRef.current = true;
+    setBusy(true);
     try { await fn(); } finally {
       busyRef.current = false;
       setBusy(false);
@@ -134,6 +139,15 @@ function PluginsTab() {
     runBusy(async () => {
     const v = value.trim();
     if (!v) { setError(kind === 'npm' ? '先填 npm 包名' : '先填 GitHub 仓库 owner/repo'); return; }
+    if (kind === 'npm' && /\s/.test(v)) {
+      setError('npm 包名不能带空格，如 @scope/dsh-plugin-xxx');
+      return;
+    }
+    if (kind === 'git'
+      && !/^(github:)?[\w.-]+\/[\w.-]+(#.+)?$/.test(v)) {
+      setError('GitHub 仓库格式不对：填 owner/repo，如 dsh-plugins/my-plugin');
+      return;
+    }
     setInstalling(v);
     setError(null);
     try {
@@ -218,13 +232,19 @@ function PluginsTab() {
   });
   const saveScope = (p: PluginInfo) => runBusy(() => saveScopeImpl(p));
   const saveScopeImpl = async (p: PluginInfo) => {
-    const draft = (scopeDraft[p.name] ?? '').trim();
+    if (!(p.name in scopeDraft)) return;
+    const draft = scopeDraft[p.name].trim();
     const scope = draft
       ? draft.split(/[,，\s]+/).map((x) => x.trim()).filter(Boolean)
       : null;
     setError(null);
     try {
       await api.setPluginScope(p.name, scope);
+      setScopeDraft((prev) => {
+        const next = { ...prev };
+        delete next[p.name];
+        return next;
+      });
       await refresh();
       showNotice(scope
         ? `${p.name} 作用域已收窄到 ${scope.length} 个对话`
@@ -306,7 +326,9 @@ function PluginsTab() {
             >{label}</button>
           ))}
       </div>
-      {sub === 'installed' && <PluginProfileSection plugins={plugins} />}
+      <div className="plug-page" hidden={sub !== 'installed'}>
+        <PluginProfileSection plugins={plugins} />
+      </div>
       {sub !== 'add' && (
         <>
           <div className="mp-field">
@@ -352,6 +374,7 @@ function PluginsTab() {
                     </p>
                   </div>
                   <button
+                    role="switch" aria-checked={p.enabled}
                     className={`switch${p.enabled ? ' on' : ''}`}
                     aria-label={`${p.enabled ? '停用' : '启用'} ${p.name}`}
                     disabled={busy} onClick={() => void toggle(p)}
@@ -374,10 +397,26 @@ function PluginsTab() {
                         openClient === p.name ? null : p.name)}
                     >{IconLayout}{openClient === p.name ? '关闭界面' : '打开界面'}</button>
                   )}
-                  <button
-                    className="btn-line mp-del" disabled={busy}
-                    onClick={() => void remove(p.name)}
-                  >卸载</button>
+                  {confirmRemove === p.name ? (
+                    <>
+                      <button
+                        className="btn-line" disabled={busy}
+                        onClick={() => setConfirmRemove(null)}
+                      >取消</button>
+                      <button
+                        className="btn-line mp-del" disabled={busy}
+                        onClick={() => {
+                          setConfirmRemove(null);
+                          void remove(p.name);
+                        }}
+                      >确认卸载</button>
+                    </>
+                  ) : (
+                    <button
+                      className="btn-line mp-del" disabled={busy}
+                      onClick={() => setConfirmRemove(p.name)}
+                    >卸载</button>
+                  )}
                 </div>
                 {openClient === p.name && (
                   <PluginClientView
@@ -388,20 +427,35 @@ function PluginsTab() {
                 <div style={{ display: 'flex', gap: 8, marginTop: 8 }}>
                   <input
                     style={{ flex: 1 }} disabled={busy}
-                    placeholder={p.scope === null
-                      ? '收窄作用域：填对话 id（逗号分隔），留空保存 = 全部对话'
-                      : `当前：${p.scope.join(', ')}（改后保存，留空 = 全部对话）`}
-                    value={scopeDraft[p.name] ?? ''}
+                    aria-label={`${p.name} 作用域`}
+                    placeholder="收窄作用域：填对话 id（逗号分隔），留空保存 = 全部对话"
+                    value={scopeDraft[p.name] ?? (p.scope?.join(', ') ?? '')}
                     onChange={(e) => setScopeDraft(
                       (prev) => ({ ...prev, [p.name]: e.target.value }))}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                        void saveScope(p);
+                      }
+                    }}
                   />
                   <button
-                    className="btn-line" disabled={busy}
+                    className="btn-line"
+                    disabled={busy || !(p.name in scopeDraft)
+                      || scopeDraft[p.name].trim()
+                        === (p.scope?.join(', ') ?? '')}
+                    title={p.name in scopeDraft ? undefined : '先改作用域再保存'}
                     onClick={() => void saveScope(p)}
                   >保存作用域</button>
                 </div>
               </div>
             ))}
+          {plugins !== null && plugins.length > 0
+            && !plugins.some((p) => (cat === '全部'
+              || (p.category || catOf(p.name)) === cat) && matchQ(p.name, p.category))
+            && !BUILTIN_PLUGINS.some((b) => (cat === '全部' || b.cat === cat)
+              && matchQ(b.name, b.desc)) && (
+            <div className="empty">该分类/搜索下暂无已安装插件</div>
+          )}
           {plugins?.length === 0 && cat === '全部' && !q && (
             <p className="mp-intro">
               除内置外还没有已安装插件：到「发现」一键安装，或「添加」从 npm/GitHub/本地导入。
@@ -466,7 +520,9 @@ function PluginsTab() {
                   placeholder={ADD_META[addMode][1]}
                   onChange={(e) => setSpec(e.target.value)}
                   onKeyDown={(e) => {
-                    if (e.key === 'Enter') void installFrom(addMode, spec);
+                    if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                      void installFrom(addMode, spec);
+                    }
                   }}
                 />
                 <button
@@ -575,6 +631,7 @@ function PluginProfileSection({ plugins }: { plugins: PluginInfo[] | null }) {
   const [busy, setBusy] = useState(false);
   const [pick, setPick] = useState('');
   const [result, setResult] = useState<api.PluginProfileLoadResult | null>(null);
+  const [confirmReload, setConfirmReload] = useState(false);
 
   const load = useCallback(async () => {
     try {
@@ -639,6 +696,10 @@ function PluginProfileSection({ plugins }: { plugins: PluginInfo[] | null }) {
     }
   };
   const onSave = () => runProfile(async () => {
+    if (!draft?.name.trim()) {
+      setError('Profile 名不能为空，填一个名字再保存。');
+      return;
+    }
     setError(null);
     try {
       if (await save() && draft) {
@@ -799,8 +860,18 @@ function PluginProfileSection({ plugins }: { plugins: PluginInfo[] | null }) {
               <div className="mp-foot">
                 <button
                   className="btn-line" disabled={busy}
-                  onClick={() => { setResult(null); void load(); }}
-                >重新读取</button>
+                  onClick={() => {
+                    if (dirty && !confirmReload) {
+                      setConfirmReload(true);
+                      setError('有未保存改动，再点一次「放弃改动并重新读取」才会丢弃。');
+                      return;
+                    }
+                    setConfirmReload(false);
+                    setResult(null);
+                    void load();
+                  }}
+                >{confirmReload && dirty
+                  ? '放弃改动并重新读取' : '重新读取'}</button>
                 <button
                   className="btn-line" disabled={busy || !dirty}
                   onClick={() => void onSave()}
@@ -819,6 +890,7 @@ function PluginProfileSection({ plugins }: { plugins: PluginInfo[] | null }) {
 }
 
 function SkillsTab() {
+  const showNotice = useAppStore((st) => st.showNotice);
   const [skills, setSkills] = useState<SkillInfo[] | null>(null);
   const [scanned, setScanned] = useState<{ dir: string; source: string; found: number }[]>([]);
   const [query, setQuery] = useState('');
@@ -842,11 +914,17 @@ function SkillsTab() {
   useEffect(() => { void detect(); }, [detect]);
 
   const importPath = async () => {
+    if (busy) return;
     if (!path.trim()) { setError('先填 Skill 路径（单个 Skill 文件夹或装有多个 Skill 的目录）。'); return; }
     setBusy(true);
     setError(null);
     try {
-      const found = await api.importSkills(path);
+      const found = await api.importSkills(path.trim());
+      if (!found.length) {
+        setError(`这个路径下没找到 Skill：${path.trim()}，确认文件夹里有 SKILL.md 再导入`);
+        return;
+      }
+      showNotice(`已导入 ${found.length} 个 Skill，作用域在对话右键菜单里设`);
       setSkills((prev) => {
         const byPath = new Map((prev ?? []).map((x) => [x.path, x]));
         for (const x of found) byPath.set(x.path, x);
@@ -903,7 +981,7 @@ function SkillsTab() {
             style={{ flex: 1 }} value={path}
             placeholder="如 D:\skills\my-skill 或 /home/you/skills"
             onChange={(e) => setPath(e.target.value)}
-            onKeyDown={(e) => { if (e.key === 'Enter') void importPath(); }}
+            onKeyDown={(e) => { if (e.key === 'Enter' && !e.nativeEvent.isComposing) void importPath(); }}
           />
           <button className="btn-line" disabled={busy} onClick={() => void importPath()}>
             导入
@@ -978,6 +1056,20 @@ function McpTab() {
       setError('每个 MCP 服务器都要填名称和启动命令，空行请删掉。');
       return;
     }
+    const names = servers.map((sv) => sv.name);
+    const dup = names.find((n, i) => names.indexOf(n) !== i);
+    if (dup) {
+      setError(`MCP 服务器名称「${dup}」重复了，改成不同的名字再保存。`);
+      return;
+    }
+    for (const d of drafts) {
+      const badLine = d.envText.split('\n').map((l) => l.trim()).filter(Boolean)
+        .find((l) => !/^[A-Za-z_][A-Za-z0-9_]*=/.test(l));
+      if (badLine) {
+        setError(`环境变量格式不对：「${badLine}」，每行填 KEY=value。`);
+        return;
+      }
+    }
     // 打码值不能回写（会覆盖真值），也不能悄悄删掉：拦下保存，
     // 让用户重填真值，或删掉那一行明确表示不要这个变量。
     const masked: string[] = [];
@@ -1038,7 +1130,16 @@ function McpTab() {
         <div className="empty"><div className="ring-lg" />还没有 MCP 服务器</div>
       )}
       {drafts?.map((d, i) => (
-        <div className="provider-card" key={i}>
+        <div
+          className="provider-card" key={i}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' && !e.nativeEvent.isComposing
+              && (e.target as HTMLElement).tagName === 'INPUT') {
+              e.preventDefault();
+              void save();
+            }
+          }}
+        >
           <div className="mp-field">
             <label>名称</label>
             <input value={d.name} placeholder="如 filesystem"
@@ -1066,7 +1167,13 @@ function McpTab() {
           <div className="mp-foot">
             <button
               className="btn-line mp-del" disabled={busy}
-              onClick={() => setDrafts((prev) => prev?.filter((_, j) => j !== i) ?? prev)}
+              onClick={() => {
+                setDrafts((prev) => prev?.filter((_, j) => j !== i) ?? prev);
+                setTestResult((prev) => Object.fromEntries(
+                  Object.entries(prev)
+                    .filter(([k]) => Number(k) !== i)
+                    .map(([k, v]) => [Number(k) > i ? Number(k) - 1 : k, v])));
+              }}
             >删除</button>
             <button
               className="btn-line" disabled={busy}

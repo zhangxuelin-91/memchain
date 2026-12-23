@@ -5,6 +5,7 @@ import { useEffect, useRef, useState } from 'react';
 import * as api from '../lib/api';
 import type { MailConfig } from '../lib/types';
 import { useAppStore } from '../store/useAppStore';
+import { useEscape } from '../lib/ui';
 
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -26,13 +27,24 @@ export default function AccountSettings() {
   const [mailBusy, setMailBusy] = useState<'save' | 'test' | null>(null);
   const [mailError, setMailError] = useState<string | null>(null);
   const [confirmClear, setConfirmClear] = useState(false);
+  const [mailLoadError, setMailLoadError] = useState<string | null>(null);
+  const [sendingCode, setSendingCode] = useState(false);
+  useEscape(() => setConfirmClear(false),
+    { enabled: confirmClear, capture: true });
   const timer = useRef<ReturnType<typeof setInterval> | null>(null);
 
+  const loadMail = () => {
+    api.getMailConfig()
+      .then((cfg) => {
+        setMail(cfg); setMailUser(cfg.user); setMailLoadError(null);
+      })
+      .catch((e) => setMailLoadError(
+        `发信配置没读出来：${errText(e)}，点「重新读取」再试`));
+  };
   useEffect(() => {
     if (offline) return;
-    api.getMailConfig()
-      .then((cfg) => { setMail(cfg); setMailUser(cfg.user); })
-      .catch(() => setMail(null));
+    loadMail();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [offline]);
 
   useEffect(() => () => { if (timer.current) clearInterval(timer.current); }, []);
@@ -52,9 +64,11 @@ export default function AccountSettings() {
   };
 
   const sendCode = async () => {
+    if (sendingCode || countdown > 0) return;
     const em = email.trim().toLowerCase();
     if (!EMAIL_RE.test(em)) { setError('先填对邮箱，再获取验证码。'); return; }
     setError(null);
+    setSendingCode(true);
     startCountdown();
     try {
       await api.sendAuthCode(em);
@@ -68,10 +82,13 @@ export default function AccountSettings() {
       } else {
         setError(`验证码没发出去：${errText(e)}`);
       }
+    } finally {
+      setSendingCode(false);
     }
   };
 
   const submit = async () => {
+    if (busy) return;
     const em = email.trim().toLowerCase();
     if (!EMAIL_RE.test(em)) { setError('邮箱格式不对，再检查一下。'); return; }
     if (password.length < 6) { setError('密码至少 6 位。'); return; }
@@ -87,7 +104,7 @@ export default function AccountSettings() {
     setError(null);
     try {
       if (mode === 'register') {
-        const r = await api.registerAccount({ email: em, password, code });
+        const r = await api.registerAccount({ email: em, password, code: code.trim() });
         s.setAccount(r.email);
         s.showNotice('注册成功，邮箱已验证');
       } else {
@@ -117,7 +134,9 @@ export default function AccountSettings() {
     setMailBusy('save');
     setMailError(null);
     try {
-      const hint = await api.saveMailConfig({ user: mailUser, pass: mailPass });
+      const hint = await api.saveMailConfig({
+        user: mailUser.trim().toLowerCase(), pass: mailPass.trim(),
+      });
       setMailPass('');
       const cfg = await api.getMailConfig().catch(() => null);
       if (cfg) setMail(cfg);
@@ -130,6 +149,20 @@ export default function AccountSettings() {
   };
 
   const testMail = async () => {
+    const user = mailUser.trim().toLowerCase();
+    if (user && !EMAIL_RE.test(user)) {
+      setMailError('发信邮箱格式不对，先改对再发测试邮件。');
+      return;
+    }
+    if (mailPass.trim() || (mail && user !== mail.user)) {
+      setMailError('发信配置有未保存的改动：先点「保存发信配置」，再发测试邮件，'
+        + '不然测的是旧配置。');
+      return;
+    }
+    if (!mail?.configured) {
+      setMailError('还没保存过发信配置：填发信邮箱和授权码，先保存再发测试邮件。');
+      return;
+    }
     setMailBusy('test');
     setMailError(null);
     try {
@@ -181,6 +214,9 @@ export default function AccountSettings() {
               type="email" value={email} autoComplete="email"
               placeholder="you@example.com"
               onChange={(e) => setEmail(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && !e.nativeEvent.isComposing) void submit();
+              }}
             />
           </div>
           <div className="mp-field">
@@ -191,7 +227,7 @@ export default function AccountSettings() {
               placeholder="输入密码"
               onChange={(e) => setPassword(e.target.value)}
               onKeyDown={(e) => {
-                if (e.key === 'Enter' && mode === 'login') void submit();
+                if (e.key === 'Enter' && !e.nativeEvent.isComposing) void submit();
               }}
             />
           </div>
@@ -203,6 +239,9 @@ export default function AccountSettings() {
                   type="password" value={password2} autoComplete="new-password"
                   placeholder="再输一次密码"
                   onChange={(e) => setPassword2(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && !e.nativeEvent.isComposing) void submit();
+                  }}
                 />
               </div>
               <div className="mp-field">
@@ -210,14 +249,18 @@ export default function AccountSettings() {
                 <div style={{ display: 'flex', gap: 8 }}>
                   <input
                     value={code} inputMode="numeric" style={{ flex: 1 }}
-                    placeholder="6 位验证码"
-                    onChange={(e) => setCode(e.target.value)}
+                    placeholder="6 位验证码" maxLength={6} autoComplete="one-time-code"
+                    onChange={(e) => setCode(e.target.value.replace(/\D/g, ''))}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' && !e.nativeEvent.isComposing) void submit();
+                    }}
                   />
                   <button
                     className="btn-line" style={{ whiteSpace: 'nowrap' }}
-                    disabled={countdown > 0}
+                    disabled={countdown > 0 || sendingCode}
                     onClick={() => void sendCode()}
-                  >{countdown > 0 ? `${countdown}s 后重发` : '获取验证码'}</button>
+                  >{sendingCode ? '发送中…'
+                    : countdown > 0 ? `${countdown}s 后重发` : '获取验证码'}</button>
                 </div>
                 <div className="mp-state" style={{ marginTop: 6, lineHeight: 1.6 }}>
                   {mail?.configured
@@ -311,13 +354,19 @@ export default function AccountSettings() {
           <p className="mp-state" style={{ lineHeight: 1.7 }}>
             {mail
               ? `${mail.hint}（${mail.host}:${mail.port} SSL，服务器已预填）`
-              : '正在读取发信配置…'}
+              : mailLoadError ?? '正在读取发信配置…'}
           </p>
+          {mailLoadError && !mail && (
+            <button className="btn-line" onClick={loadMail}>重新读取</button>
+          )}
           <div className="mp-field" style={{ marginTop: 12 }}>
             <label>发信邮箱</label>
             <input
               type="email" value={mailUser} placeholder="发验证码用的邮箱"
               onChange={(e) => setMailUser(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && !e.nativeEvent.isComposing) void saveMail();
+              }}
             />
           </div>
           <div className="mp-field">
@@ -329,6 +378,9 @@ export default function AccountSettings() {
               type="password" value={mailPass} autoComplete="off"
               placeholder="邮箱 SMTP 授权码"
               onChange={(e) => setMailPass(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && !e.nativeEvent.isComposing) void saveMail();
+              }}
             />
           </div>
           {mailError && <div className="form-err" role="alert">{mailError}</div>}

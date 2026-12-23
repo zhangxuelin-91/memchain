@@ -24,7 +24,7 @@ const put = (p, d) => api(p, { method: 'PUT', headers: H, body: JSON.stringify(d
 const mock = http.createServer((req, res) => {
   let b = ''; req.on('data', c => b += c); req.on('end', () => {
     if (req.url.endsWith('/models')) { res.writeHead(200, { 'content-type': 'application/json' });
-      return res.end(JSON.stringify({ data: [{ id: 'mock-1' }, { id: 'mock-2' }] })); }
+      return res.end(JSON.stringify({ data: [{ id: 'mock-1' }, { id: 'mock-2' }, { id: 'mock-3' }] })); }
     if (req.url.endsWith('/chat/completions')) {
       const j = JSON.parse(b || '{}');
       const sys = (j.messages || []).map(m => m.content).join('\n');
@@ -90,7 +90,7 @@ check('Ctrl+G 共享规整', share.ok, JSON.stringify(share).slice(0, 140));
 
 // 模型配置 + 拉取 + 流式聊天
 const prov = await post('/api/providers', { id: 'mockp', name: 'Mock', baseUrl: 'http://127.0.0.1:17895/v1',
-  apiKey: 'sk-test-12345678', models: ['mock-1', 'mock-2'] });
+  apiKey: 'sk-test-12345678', models: ['mock-1', 'mock-2', 'mock-3'] });
 check('模型配置保存', prov.ok, JSON.stringify(prov).slice(0, 120));
 const provs = await api('/api/providers');
 const mp = (provs.providers || []).find(p => p.id === 'mockp');
@@ -106,7 +106,7 @@ check('流式聊天 SSE', chatRes.status === 200 && chatText.includes('mock 回�
 
 // 多智能体
 const multi = await post('/api/multi', { task: '商讨青岚项目推进方案', mode: 'discuss', rounds: 1,
-  slots: ['mockp / mock-1', 'mockp / mock-2', 'mockp / mock-1'] });
+  slots: ['mockp / mock-1', 'mockp / mock-2', 'mockp / mock-3'] });
 check('多智能体商讨', multi.ok && !!(multi.final || multi.conclusion || (multi.steps || []).length),
   JSON.stringify(multi).slice(0, 160));
 

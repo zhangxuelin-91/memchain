@@ -16,7 +16,10 @@ import { dirname, join, resolve, relative, isAbsolute } from 'node:path';
 import { homedir } from 'node:os';
 import { spawn } from 'node:child_process';
 
-// [winpath:start] Windows 路径纯字符串规范化（自包含，单测从源码提取这段直测）
+// [winpath:start] Windows 路径纯字符串规范化（旧 core 兼容垫片）
+// 逻辑真值与单测在 Rust memchain-core sandbox::relativize_to_workspace
+// / scrub_verbatim_text；本段不能删：热更新换不了已装旧 core，
+// 垫片须在转发前完成（见下）。新 core 自身已等价判定，垫片对它无害。
 // 根因：旧 core 在 Windows 上 canonicalize workspace 得到扩展路径
 // \\?\C:\...\workspace，前端/sidecar 传普通 C:\...\workspace\文件 时
 // core 的 starts_with 组件比较必失败，连默认 path/cwd（=workspace 本身）
@@ -82,7 +85,7 @@ const dataDir = resolve(dunce(process.env.MEMCHAIN_DATA_DIR) || join(here, '..',
 const dbPath = join(dataDir, 'memchain.db');
 const credPath = join(dataDir, 'credentials.json');
 const port = +(process.env.MEMCHAIN_PORT || 17890);
-const VERSION = '0.3.35';
+const VERSION = '0.3.36';
 // 默认工作区：壳传 MEMCHAIN_WORKSPACE=AppData/workspace 并预创建；
 // 无壳直跑时回退应用根 workspace。目录建不出来（被同名文件占、权限、
 // 只读安装目录）时退到数据目录下 workspace 再退用户目录，宁可换个
@@ -252,6 +255,7 @@ async function coreData(op, payload = {}, opts = {}) {
   try {
     r = await callCore({ op, dbPath, credPath, dataDir, appRoot,
       workspace: workspaceRoot, codeVersion: VERSION, nodePath: process.execPath,
+      tzOffsetMin: -new Date().getTimezoneOffset(),
       ...payload }, opts.timeout, opts.onEvent, opts.channel);
   } catch (e) {
     return { status: 502, body: { ok: false, reason: 'core_error',
@@ -348,8 +352,11 @@ function startUpdateLoop(initialDelayMs, disabled) {
 // 'param!'=decodeURIComponent，'+body' 后缀同理再带 body（decode 先于
 // body 解析，与原手写求值序一致）；函数 (ctx)=>payload 自定义（query）。
 // opts 原样透传 coreData：{timeout, outdatedWhat, channel}。表序即原
-// if 链顺序、首个命中者胜；health/chat SSE/plugins-load/skills/mcp/
-// update 落地·回滚·channel/静态为特殊路由手写，与表内 pattern 无重叠。
+// if 链顺序、首个命中者胜；health/chat SSE/update 落地·回滚·
+// channel PUT（落地后重启/补跑副作用）/静态为特殊路由手写，
+// 与表内 pattern 无重叠。plugins/load、skills/import 的入参校验
+// 在 Rust core（plugin.load/skills.import 同 status/同 hint），
+// sidecar 不再重复校验。
 const ROUTES = [
   ['GET', '/api/mail/config', 'mail.config.get'], ['POST', '/api/mail/config', 'mail.config.post', 'body'],
   ['POST', '/api/mail/test', 'mail.test', 'body', { timeout: 60000 }],
@@ -405,6 +412,8 @@ const ROUTES = [
   ['GET', '/api/plugins/profile', 'plugins.profile.get'],
   ['PUT', '/api/plugins/profile', 'plugins.profile.put', 'body'],
   ['POST', '/api/plugins/load-profile', 'plugins.loadProfile', 'body?', { timeout: 300000 }],
+  ['POST', '/api/plugins/load', 'plugin.load',
+    async c => { const b = await bodyJson(c.req); return { code: b.code, config: b.config || {} }; }],
   ['GET', '/api/plugins/:name/client', 'plugins.client', 'param!'],
   ['DELETE', '/api/plugins/:name', 'plugins.delete', 'param!'],
   ['PATCH', '/api/plugins/:name', 'plugins.patch', 'param!+body'],
@@ -413,13 +422,14 @@ const ROUTES = [
   ['DELETE', '/api/share/:id', 'share.delete', 'param!'],
   ['GET', '/api/share/groups', 'share.groups'],
   ['GET', '/api/tasks', 'tasks.get'], ['PUT', '/api/tasks', 'tasks.put', 'body'],
+  ['GET', '/api/tasks/fires', 'tasks.fires', c => ({ since: +(c.q.get('since') || 0) })],
   ['GET', '/api/update/check', 'update.check', undefined, { timeout: 90000 }],
   ['GET', '/api/update/status', 'update.status'],
   // 大改安装包下载+启动（core 只认 manifest 同步信息；长下载走 update 通道不堵业务）
   ['POST', '/api/update/installer', 'update.installer', 'body', { timeout: 600000, channel: 'update' }],
   ['GET', '/api/perm', 'perm.get'], ['PUT', '/api/perm', 'perm.put', 'body'],
   ['GET', '/api/files/list', 'files.list', c => ({ path: c.q.get('path') || undefined })],
-  ['GET', '/api/files/read', 'files.read', c => ({ path: c.q.get('path') || undefined })],
+  ['GET', '/api/files/read', 'files.read', c => ({ path: c.q.get('path') || undefined, encoding: c.q.get('encoding') || undefined })],
   ['POST', '/api/files/write', 'files.write', 'body'],
   ['POST', '/api/exec', 'exec.run', 'body', { timeout: 180000 }],
   ['POST', '/api/team/create', 'team.create', 'body?'],
@@ -428,6 +438,16 @@ const ROUTES = [
   ['GET', '/api/team/pull', 'team.pull', c => ({ code: c.q.get('code') || '', since: +(c.q.get('since') || 0) })],
   ['POST', '/api/team/sync-from', 'team.syncFrom', 'body', { timeout: 30000 }],
   ['POST', '/api/team/mirror', 'team.mirror', 'body', { timeout: 30000 }],
+  // Skill / MCP / 更新渠道读（渠道写在特殊路由：切换后补跑一轮）
+  ['GET', '/api/skills/detect', 'skills.detect', c => ({ home: homedir(),
+    dirs: (c.q.get('dirs') || '').split(',').map(x => x.trim()).filter(Boolean) })],
+  ['POST', '/api/skills/import', 'skills.import',
+    async c => ({ path: (await bodyJson(c.req)).path })],
+  ['GET', '/api/mcp/servers', 'mcp.servers.get'],
+  ['PUT', '/api/mcp/servers', 'mcp.servers.put', 'body'],
+  ['POST', '/api/mcp/test', 'mcp.test',
+    async c => ({ ...await bodyJson(c.req), clientVersion: VERSION })],
+  ['GET', '/api/update/channel', 'update.channel.get'],
 ].map(([method, pattern, op, payload, opts]) => {
   const names = [];
   const re = new RegExp('^' + pattern.split('/').map(seg => seg.startsWith(':')
@@ -437,7 +457,9 @@ const ROUTES = [
 });
 // 多智能体在途去重：同一 slots+task+mode+rounds 还在跑时
 // 重复提交（双击/重试）直接 409，不排队再跑一遍烧调用费；
-// 跑完后同任务可正常再跑，不同任务不受影响。
+// 跑完后同任务可正常再跑，不同任务不受影响。准入控制必须在
+// sidecar：core 主通道串行排队，迁进 core 时第二请求被看到
+// 已是第一跑完之后，去重失效。
 const multiInflight = new Set();
 function multiFingerprint(body) {
   const b = body && typeof body === 'object' ? body : {};
@@ -518,7 +540,7 @@ const server = createServer({ maxHeaderSize: 65536 }, async (req, res) => {
       const b = await bodyJson(req);
       normalizeCorePayload('chat.send', { body: b }); // path/cwd/workPath 剥 verbatim 前缀
       if (!coreBin()) return json(res, 503, { ok: false, reason: 'core_outdated',
-        hint: 'Rust 核心组件版本太旧或未就绪，不支持记忆检索：请安装最新版忆链安装包后重试（热更新换不了核心组件，本版需重装一次）' });
+        hint: 'Rust 核心组件版本太旧或未就绪，不支持模型对话：请安装最新版忆链安装包后重试（热更新换不了核心组件，本版需重装一次）' });
       let headersSent = false;
       let streamFailed = false;
       const ensureSse = () => {
@@ -559,33 +581,7 @@ const server = createServer({ maxHeaderSize: 65536 }, async (req, res) => {
       if (!streamFailed) res.write('data: [DONE]\n\n');
       return res.end();
     }
-    // --- 特殊：插件加载（先校验 code） ---
-    if (path === '/api/plugins/load' && method === 'POST') {
-      const b = await bodyJson(req);
-      if (!b.code) return json(res, 400, { ok: false, hint: '缺插件代码 code' });
-      return await coreRoute(res, 'plugin.load', { code: b.code, config: b.config || {} });
-    }
-
-    // --- Skill / MCP ---
-    if (path === '/api/skills/detect' && method === 'GET') {
-      const extra = (url.searchParams.get('dirs') || '').split(',').map(x => x.trim()).filter(Boolean);
-      return await coreRoute(res, 'skills.detect', { home: homedir(), dirs: extra });
-    }
-    if (path === '/api/skills/import' && method === 'POST') {
-      const b = await bodyJson(req);
-      if (!b.path) return json(res, 400, { ok: false, hint: '先选择或填写 Skill 路径' });
-      return await coreRoute(res, 'skills.import', { path: b.path });
-    }
-    if (path === '/api/mcp/servers' && method === 'GET')
-      return await coreRoute(res, 'mcp.servers.get');
-    if (path === '/api/mcp/servers' && method === 'PUT')
-      return await coreRoute(res, 'mcp.servers.put', { body: await bodyJson(req) });
-    if (path === '/api/mcp/test' && method === 'POST') {
-      const b = await bodyJson(req);
-      return await coreRoute(res, 'mcp.test', { ...b, clientVersion: VERSION });
-    }
-
-    // --- 特殊：热更新落地/回滚/channel（并发门、重启、切换后补跑） ---
+    // --- 特殊：热更新落地/回滚/channel 写（并发门、重启、切换后补跑） ---
     if (path === '/api/update/apply' && method === 'POST') {
       const out = await manualUpdateRoute(res, 'update.applyRoute',
         { body: await bodyJson(req) },
@@ -600,8 +596,6 @@ const server = createServer({ maxHeaderSize: 65536 }, async (req, res) => {
       if (out && out.needRestart) restartSelf();
       return;
     }
-    if (path === '/api/update/channel' && method === 'GET')
-      return await coreRoute(res, 'update.channel.get');
     if (path === '/api/update/channel' && method === 'PUT') {
       const out = await coreRoute(res, 'update.channel.put', { body: await bodyJson(req) });
       if (out && out.ok) runUpdateTick(); // 切换后立刻补跑一轮
@@ -681,6 +675,9 @@ if (coreBin()) {
   }
 }
 startUpdateLoop(Math.min(3000, pollBaseMs), updateDisabled);
+setInterval(() => {
+  coreData('tasks.tick', {}, { timeout: 30000 }).catch(() => {});
+}, 30_000);
 server.on('error', e => {
   if (e.code === 'EADDRINUSE') console.error(`端口 ${port} 已被占用：可能有旧的忆链进程残留，请关掉旧窗口/结束旧进程后重试。`);
   else console.error('本地服务监听失败：', e.message);

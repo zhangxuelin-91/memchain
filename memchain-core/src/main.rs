@@ -32,9 +32,12 @@
 //!   状态存 core 进程内；issue 响应带明文 `code` 仅供 sidecar 本地通道
 //!   发信，sidecar 必须剥掉再回 HTTP；`body.mailConfigured:false` 时
 //!   issue/register 按原路由回 503 不发码/不验码）、
-//!   `team.create|join|push|pull`（房间状态 core 进程内；create/pull 需
-//!   dbPath 落 kv/读状态镜像）、`share.organize|groups|delete`、
-//!   `tasks.get|put`、`mcp.servers.get|put`（后三组 kv 存储，get 的
+//!   `team.create|join|push|pull`（房间状态落 kv `team-rooms-state`，
+//!   队长重启后自动恢复成员/事件/seq；create/pull 需 dbPath）、
+//!   `share.organize|groups|delete`、`tasks.get|put|tick|fires`
+//!   （自动化任务调度：tick 按规则触发到期任务并记 `automation-fires`，
+//!   fires 先 tick 再回 since 之后的触发记录；请求带 `tzOffsetMin`
+//!   本机时区偏移分钟）、`mcp.servers.get|put`（kv 存储，get 的
 //!   MCP env 值脱敏口径与原路由一致）。
 //! - 模型/多智能体/语音/发信（密钥随请求传入，不落盘不回显；
 //!   字段可放顶层或 `body`，`id` 原样回显）：
@@ -93,6 +96,7 @@ use std::time::Duration;
 
 use std::collections::{HashMap, HashSet};
 
+use memchain_core::schedule::{latest_at_or_before, next_after, parse_rule};
 use memchain_core::{PermissionMode, Sandbox};
 use memchain_memory::{
     local_optimize_prompt, search_memory, Mistake, Node, SearchHit, SearchMode, SearchOptions,
@@ -3676,11 +3680,161 @@ fn team_rooms() -> &'static Mutex<TeamRooms> {
     ROOMS.get_or_init(|| Mutex::new(TeamRooms::new()))
 }
 
+// 队长重启持久化：房间全状态（成员/事件/seq/去重键）落 kv
+// `team-rooms-state`，每次建房/加入/推送后写；进程重启后首个
+// team op 从 kv 恢复（同码内存已有则不覆盖，内存更新）。
+// 旧版只有 `team-room` {code,role,created} 时无状态可恢复，
+// 照旧建新房——不假装旧房间还在。
+fn team_persist(store: &Store) -> bool {
+    let rooms = team_rooms()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .snapshot();
+    let obj: Vec<(String, Json)> = rooms
+        .into_iter()
+        .map(|(code, room)| {
+            let events: Vec<Json> = room
+                .events
+                .iter()
+                .map(|ev| {
+                    let mut pairs: Vec<(String, Json)> = vec![
+                        ("seq".into(), Json::Num(ev.seq.to_string())),
+                        (
+                            "type".into(),
+                            Parser::parse(&ev.kind_json).unwrap_or(Json::Null),
+                        ),
+                    ];
+                    if let Some(m) = &ev.member_id_json {
+                        pairs.push(("memberId".into(), Parser::parse(m).unwrap_or(Json::Null)));
+                    }
+                    if let Some(pl) = &ev.payload_json {
+                        pairs.push(("payload".into(), Parser::parse(pl).unwrap_or(Json::Null)));
+                    }
+                    if let Some(k) = &ev.dedup_key {
+                        pairs.push(("dedupKey".into(), Json::Str(k.clone())));
+                    }
+                    pairs.push(("at".into(), Json::Num(ev.at.to_string())));
+                    Json::Obj(pairs)
+                })
+                .collect();
+            (
+                code,
+                Json::Obj(vec![
+                    ("created".into(), Json::Num(room.created.to_string())),
+                    (
+                        "members".into(),
+                        Json::Arr(room.members.into_iter().map(Json::Str).collect()),
+                    ),
+                    ("seq".into(), Json::Num(room.seq.to_string())),
+                    ("events".into(), Json::Arr(events)),
+                ]),
+            )
+        })
+        .collect();
+    let state = Json::Obj(vec![("rooms".into(), Json::Obj(obj))]);
+    store.kv_set("team-rooms-state", &state.to_line()).is_ok()
+}
+
+fn team_restored_for() -> &'static Mutex<Option<String>> {
+    static RESTORED_FOR: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+    RESTORED_FOR.get_or_init(|| Mutex::new(None))
+}
+
+fn team_restore(store: &Store, db_path: &str) {
+    let cell = team_restored_for();
+    {
+        let mut guard = cell.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.as_deref() == Some(db_path) {
+            return;
+        }
+        *guard = Some(db_path.to_string());
+    }
+    let Ok(Some(raw)) = store.kv_get("team-rooms-state") else {
+        return;
+    };
+    let Ok(parsed) = Parser::parse(&raw) else {
+        return; // 状态损坏不挡建房/加入，按无恢复处理
+    };
+    let Some(Json::Obj(rooms)) = parsed.get("rooms").cloned() else {
+        return;
+    };
+    let mut reg = team_rooms().lock().unwrap_or_else(|e| e.into_inner());
+    for (code, room) in rooms {
+        let members: Vec<String> = room
+            .get("members")
+            .and_then(|v| v.as_arr())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|m| m.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let events: Vec<memchain_team::TeamEvent> = room
+            .get("events")
+            .and_then(|v| v.as_arr())
+            .map(|a| {
+                a.iter()
+                    .map(|ev| {
+                        let has = |k: &str| match ev {
+                            Json::Obj(pairs) => pairs.iter().any(|(key, _)| key == k),
+                            _ => false,
+                        };
+                        memchain_team::TeamEvent {
+                            seq: ev.get("seq").and_then(|v| v.as_f64()).unwrap_or(0.0) as u64,
+                            dedup_key: ev
+                                .get("dedupKey")
+                                .and_then(|v| v.as_str())
+                                .map(str::to_string),
+                            kind_json: ev
+                                .get("type")
+                                .map(|v| v.to_line())
+                                .unwrap_or_else(|| "\"message\"".to_string()),
+                            member_id_json: has("memberId")
+                                .then(|| ev.get("memberId").unwrap().to_line()),
+                            payload_json: has("payload")
+                                .then(|| ev.get("payload").unwrap().to_line()),
+                            at: ev.get("at").and_then(|v| v.as_f64()).unwrap_or(0.0) as i64,
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        reg.restore(
+            code,
+            memchain_team::TeamRoom {
+                created: room.get("created").and_then(|v| v.as_f64()).unwrap_or(0.0) as i64,
+                members,
+                seq: room.get("seq").and_then(|v| v.as_f64()).unwrap_or(0.0) as u64,
+                events,
+            },
+        );
+    }
+}
+
+/// team op 统一入口：有 dbPath 时先恢复持久化房间、变更后落盘；
+/// 无 dbPath（直连 CLI 调试）退回纯内存口径，不报错。
+fn team_with_store(req: &Json, f: impl FnOnce(Option<&Store>) -> Json) -> Json {
+    match opt_str(req, "dbPath") {
+        Ok(Some(p)) if !p.is_empty() => {
+            let db_path = p.to_string();
+            with_store(req, |store| {
+                team_restore(store, &db_path);
+                f(Some(store))
+            })
+        }
+        _ => f(None),
+    }
+}
+
 fn handle_team_create(req: &Json) -> Json {
     let b = body_of(req);
     let force = matches!(pick(req, &b, "force"), Some(Json::Bool(true)))
         || matches!(pick(req, &b, "new"), Some(Json::Bool(true)));
-    with_store(req, |store| {
+    team_with_store(req, |store| {
+        let store = match store {
+            Some(s) => s,
+            None => return err("缺 dbPath（数据路由需要 sidecar 传数据库路径）"),
+        };
         let now = memchain_storage::now_ms();
         // 重复提交（双击/重试）防重：10 秒内刚建的房直接回原
         // 邀请码，不再建新房把成员已加入的旧房孤儿化；明确
@@ -3723,6 +3877,7 @@ fn handle_team_create(req: &Json) -> Json {
         if let Err(e) = store.kv_set("team-room", &room_kv.to_line()) {
             return store_err(e);
         }
+        team_persist(store);
         ok(vec![
             ("code".into(), Json::Str(code)),
             (
@@ -3744,23 +3899,30 @@ fn handle_team_join(req: &Json) -> Json {
             m
         }
     };
-    let joined = team_rooms().lock().unwrap_or_else(|e| e.into_inner()).join(
-        &code,
-        &member_id,
-        memchain_storage::now_ms(),
-    );
-    match joined {
-        Some(out) => ok(vec![
-            ("memberId".into(), Json::Str(member_id)),
-            (
-                "members".into(),
-                Json::Arr(out.members.into_iter().map(Json::Str).collect()),
-            ),
-            ("seq".into(), Json::Num(out.seq.to_string())),
-            ("reconnected".into(), Json::Bool(out.reconnected)),
-        ]),
-        None => err_status(404, "邀请码不对或队长未建房"),
-    }
+    team_with_store(req, |store| {
+        let joined = team_rooms().lock().unwrap_or_else(|e| e.into_inner()).join(
+            &code,
+            &member_id,
+            memchain_storage::now_ms(),
+        );
+        match joined {
+            Some(out) => {
+                if let Some(store) = store {
+                    team_persist(store);
+                }
+                ok(vec![
+                    ("memberId".into(), Json::Str(member_id.clone())),
+                    (
+                        "members".into(),
+                        Json::Arr(out.members.into_iter().map(Json::Str).collect()),
+                    ),
+                    ("seq".into(), Json::Num(out.seq.to_string())),
+                    ("reconnected".into(), Json::Bool(out.reconnected)),
+                ])
+            }
+            None => err_status(404, "邀请码不对或队长未建房"),
+        }
+    })
 }
 
 fn handle_team_push(req: &Json) -> Json {
@@ -3809,25 +3971,31 @@ fn handle_team_push(req: &Json) -> Json {
         }
         None => (None, None),
     };
-    let pushed = team_rooms()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push_dedup(
-            &code,
-            kind_json,
-            member_id_json,
-            payload_json,
-            memchain_storage::now_ms(),
-            dedup_key,
-            window_ms,
-        );
-    match pushed {
-        Some((seq, deduped)) => ok(vec![
-            ("seq".into(), Json::Num(seq.to_string())),
-            ("deduped".into(), Json::Bool(deduped)),
-        ]),
-        None => err_status(404, "房间不存在"),
-    }
+    team_with_store(req, |store| {
+        let pushed = team_rooms()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push_dedup(
+                &code,
+                kind_json.clone(),
+                member_id_json.clone(),
+                payload_json.clone(),
+                memchain_storage::now_ms(),
+                dedup_key.clone(),
+                window_ms,
+            );
+        match pushed {
+            Some((seq, deduped)) => {
+                let persisted = store.map(|s| team_persist(s)).unwrap_or(false);
+                ok(vec![
+                    ("seq".into(), Json::Num(seq.to_string())),
+                    ("deduped".into(), Json::Bool(deduped)),
+                    ("persisted".into(), Json::Bool(persisted)),
+                ])
+            }
+            None => err_status(404, "房间不存在"),
+        }
+    })
 }
 
 fn handle_team_pull(req: &Json) -> Json {
@@ -3838,7 +4006,11 @@ fn handle_team_pull(req: &Json) -> Json {
         Some(v) if truthy(v) => js_number(v),
         _ => 0.0,
     };
-    with_store(req, |store| {
+    team_with_store(req, |store| {
+        let store = match store {
+            Some(s) => s,
+            None => return err("缺 dbPath（数据路由需要 sidecar 传数据库路径）"),
+        };
         let pulled = team_rooms()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -4203,20 +4375,154 @@ fn handle_share_delete(req: &Json) -> Json {
     })
 }
 
-// ----- 自动化任务（kv automation-tasks） -----
+// ----- 自动化任务（kv automation-tasks + 调度器） -----
+//
+// 调度真接：sidecar 每 30 秒调 tasks.tick（界面轮询 fires 也先
+// tick），core 按规则（schedule::parse_rule）算最近计划时刻，
+// 到期且未触发过就记一条 automation-fires 并更新任务
+// lastRunAt/lastFiredAt；前端轮询 tasks.fires 弹提醒。错过
+// 超过宽限（6 小时，如关机过夜）的那一格跳过不补弹，避免
+// 开机刷屏；下一格照常。规则认不出时 ruleOk=false、永不触发，
+// 界面明说，不假装。时区偏移由 sidecar 按本机注入 tzOffsetMin。
+
+/// 错过触发的补弹宽限：计划时刻距今超过它就跳过这一格。
+const TASK_FIRE_GRACE_MS: i64 = 6 * 3_600_000;
+
+fn tz_offset_min(req: &Json) -> i64 {
+    let b = body_of(req);
+    pick(req, &b, "tzOffsetMin")
+        .and_then(|v| v.as_f64())
+        .map(|v| (v as i64).clamp(-720, 840))
+        .unwrap_or(0)
+}
+
+fn load_tasks(store: &Store) -> Result<Vec<Json>, Json> {
+    match store.kv_get("automation-tasks") {
+        Ok(Some(raw)) => match Parser::parse(&raw) {
+            Ok(Json::Arr(items)) => Ok(items),
+            _ => Ok(Vec::new()),
+        },
+        Ok(None) => Ok(Vec::new()),
+        Err(e) => Err(store_err(e)),
+    }
+}
+
+fn task_num(t: &Json, key: &str) -> i64 {
+    t.get(key).and_then(|v| v.as_f64()).unwrap_or(0.0) as i64
+}
+
+/// 给任务补调度展示字段：ruleOk / nextRunAt（停用或认不出为 null）。
+fn decorate_task(t: &Json, now: i64, offset_min: i64) -> Json {
+    let mut pairs: Vec<(String, Json)> = match t {
+        Json::Obj(p) => p.clone(),
+        _ => Vec::new(),
+    };
+    let rule_text = t.get("rule").and_then(|v| v.as_str()).unwrap_or("");
+    let parsed = parse_rule(rule_text);
+    let enabled = !matches!(t.get("enabled"), Some(Json::Bool(false)));
+    let anchor = {
+        let last = task_num(t, "lastRunAt");
+        if last > 0 { last } else { task_num(t, "createdAt") }
+    };
+    let next = if enabled {
+        parsed
+            .as_ref()
+            .and_then(|r| next_after(r, now, offset_min, anchor))
+    } else {
+        None
+    };
+    let set = |pairs: &mut Vec<(String, Json)>, key: &str, val: Json| {
+        match pairs.iter_mut().find(|(k, _)| k == key) {
+            Some(slot) => slot.1 = val,
+            None => pairs.push((key.into(), val)),
+        }
+    };
+    set(&mut pairs, "ruleOk", Json::Bool(parsed.is_some()));
+    set(
+        &mut pairs,
+        "nextRunAt",
+        next.map(|v| Json::Num(v.to_string())).unwrap_or(Json::Null),
+    );
+    Json::Obj(pairs)
+}
+
+/// 跑一轮调度：到期任务记 fires 并更新 lastRunAt。回本轮触发记录。
+fn run_tasks_tick(store: &Store, now: i64, offset_min: i64) -> Result<Vec<Json>, Json> {
+    let mut tasks = load_tasks(store)?;
+    let mut fired: Vec<Json> = Vec::new();
+    for t in tasks.iter_mut() {
+        if matches!(t.get("enabled"), Some(Json::Bool(false))) {
+            continue;
+        }
+        let rule_text = t.get("rule").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let Some(rule) = parse_rule(&rule_text) else {
+            continue;
+        };
+        let created = task_num(t, "createdAt");
+        let last_run = task_num(t, "lastRunAt");
+        let anchor = if last_run > 0 { last_run } else { created };
+        let Some(slot) = latest_at_or_before(&rule, now, offset_min, anchor) else {
+            continue;
+        };
+        // 已触发过这一格 / 任务建于这一格之后 / 错过太久：都不弹
+        if slot <= last_run || slot <= created || now - slot > TASK_FIRE_GRACE_MS {
+            continue;
+        }
+        let id = t.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let title = t.get("title").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        if let Json::Obj(pairs) = t {
+            let set = |pairs: &mut Vec<(String, Json)>, key: &str, val: i64| {
+                match pairs.iter_mut().find(|(k, _)| k == key) {
+                    Some(slot) => slot.1 = Json::Num(val.to_string()),
+                    None => pairs.push((key.into(), Json::Num(val.to_string()))),
+                }
+            };
+            set(pairs, "lastRunAt", slot);
+            set(pairs, "lastFiredAt", now);
+        }
+        fired.push(Json::Obj(vec![
+            ("id".into(), Json::Str(format!("fire-{slot}-{id}"))),
+            ("taskId".into(), Json::Str(id)),
+            ("title".into(), Json::Str(title)),
+            ("rule".into(), Json::Str(rule_text)),
+            ("slotAt".into(), Json::Num(slot.to_string())),
+            ("firedAt".into(), Json::Num(now.to_string())),
+        ]));
+    }
+    if !fired.is_empty() {
+        store
+            .kv_set("automation-tasks", &Json::Arr(tasks).to_line())
+            .map_err(store_err)?;
+        let mut fires = match store.kv_get("automation-fires") {
+            Ok(Some(raw)) => match Parser::parse(&raw) {
+                Ok(Json::Arr(items)) => items,
+                _ => Vec::new(),
+            },
+            Ok(None) => Vec::new(),
+            Err(e) => return Err(store_err(e)),
+        };
+        fires.extend(fired.iter().cloned());
+        if fires.len() > 100 {
+            fires.drain(..fires.len() - 100);
+        }
+        store
+            .kv_set("automation-fires", &Json::Arr(fires).to_line())
+            .map_err(store_err)?;
+    }
+    Ok(fired)
+}
 
 fn handle_tasks_get(req: &Json) -> Json {
+    let offset = tz_offset_min(req);
     with_store(req, |store| {
-        // 原路由解析失败/非数组都回空数组，不报错
-        let tasks = match store.kv_get("automation-tasks") {
-            Ok(Some(raw)) => match Parser::parse(&raw) {
-                Ok(v @ Json::Arr(_)) => v,
-                _ => Json::Arr(Vec::new()),
-            },
-            Ok(None) => Json::Arr(Vec::new()),
-            Err(e) => return store_err(e),
-        };
-        ok(vec![("tasks".into(), tasks)])
+        let now = memchain_storage::now_ms();
+        match load_tasks(store) {
+            Ok(tasks) => ok(vec![(
+                "tasks".into(),
+                Json::Arr(tasks.iter().map(|t| decorate_task(t, now, offset)).collect()),
+            )]),
+            Err(e) => e,
+        }
     })
 }
 
@@ -4226,8 +4532,12 @@ fn handle_tasks_put(req: &Json) -> Json {
         Some(Json::Arr(items)) => items.clone(),
         _ => return err_status(400, "缺 tasks 数组"),
     };
+    let offset = tz_offset_min(req);
     with_store(req, |store| {
         let now = memchain_storage::now_ms();
+        // 已存任务的触发记录按 id 保留：前端整表回写（启停/删除）
+        // 不带 lastRunAt 时不能把调度状态清掉，否则同格重复弹。
+        let existing = load_tasks(store).unwrap_or_default();
         let field = |t: &Json, key: &str| -> String {
             match t.get(key) {
                 Some(v) if truthy(v) => js_string(v),
@@ -4241,6 +4551,11 @@ fn handle_tasks_put(req: &Json) -> Json {
                 continue;
             }
             let id = field(t, "id");
+            let id = if id.is_empty() {
+                format!("task-{}", base36(now.max(0) as u64))
+            } else {
+                id
+            };
             let created_at = match t.get("createdAt") {
                 Some(v) => {
                     let n = js_number(v);
@@ -4252,15 +4567,19 @@ fn handle_tasks_put(req: &Json) -> Json {
                 }
                 None => now as f64,
             };
-            tasks.push(Json::Obj(vec![
-                (
-                    "id".into(),
-                    Json::Str(if id.is_empty() {
-                        format!("task-{}", base36(now.max(0) as u64))
-                    } else {
-                        id
-                    }),
-                ),
+            let prev = existing
+                .iter()
+                .find(|x| x.get("id").and_then(|v| v.as_str()) == Some(id.as_str()));
+            let keep_num = |key: &str| -> i64 {
+                let incoming = task_num(t, key);
+                if incoming > 0 {
+                    incoming
+                } else {
+                    prev.map(|p| task_num(p, key)).unwrap_or(0)
+                }
+            };
+            let mut pairs: Vec<(String, Json)> = vec![
+                ("id".into(), Json::Str(id)),
                 ("title".into(), Json::Str(title)),
                 ("rule".into(), Json::Str(js_slice(&field(t, "rule"), 100))),
                 (
@@ -4268,12 +4587,68 @@ fn handle_tasks_put(req: &Json) -> Json {
                     Json::Bool(!matches!(t.get("enabled"), Some(Json::Bool(false)))),
                 ),
                 ("createdAt".into(), json_num(created_at)),
-            ]));
+            ];
+            for key in ["lastRunAt", "lastFiredAt"] {
+                let v = keep_num(key);
+                if v > 0 {
+                    pairs.push((key.into(), Json::Num(v.to_string())));
+                }
+            }
+            tasks.push(Json::Obj(pairs));
         }
         match store.kv_set("automation-tasks", &Json::Arr(tasks.clone()).to_line()) {
-            Ok(()) => ok(vec![("tasks".into(), Json::Arr(tasks))]),
+            Ok(()) => ok(vec![(
+                "tasks".into(),
+                Json::Arr(tasks.iter().map(|t| decorate_task(t, now, offset)).collect()),
+            )]),
             Err(e) => store_err(e),
         }
+    })
+}
+
+/// sidecar 定时器调用：触发到期任务（界面不在也记账，回来补弹）。
+fn handle_tasks_tick(req: &Json) -> Json {
+    let offset = tz_offset_min(req);
+    with_store(req, |store| {
+        let now = memchain_storage::now_ms();
+        match run_tasks_tick(store, now, offset) {
+            Ok(fired) => ok(vec![
+                ("fired".into(), Json::Arr(fired)),
+                ("checkedAt".into(), Json::Num(now.to_string())),
+            ]),
+            Err(e) => e,
+        }
+    })
+}
+
+/// 界面轮询：先 tick 再回 since（毫秒）之后的新触发记录。
+fn handle_tasks_fires(req: &Json) -> Json {
+    let b = body_of(req);
+    let since = pick(req, &b, "since")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0) as i64;
+    let offset = tz_offset_min(req);
+    with_store(req, |store| {
+        let now = memchain_storage::now_ms();
+        if let Err(e) = run_tasks_tick(store, now, offset) {
+            return e;
+        }
+        let fires = match store.kv_get("automation-fires") {
+            Ok(Some(raw)) => match Parser::parse(&raw) {
+                Ok(Json::Arr(items)) => items,
+                _ => Vec::new(),
+            },
+            Ok(None) => Vec::new(),
+            Err(e) => return store_err(e),
+        };
+        let fresh: Vec<Json> = fires
+            .into_iter()
+            .filter(|f| task_num(f, "firedAt") > since)
+            .collect();
+        ok(vec![
+            ("fires".into(), Json::Arr(fresh)),
+            ("checkedAt".into(), Json::Num(now.to_string())),
+        ])
     })
 }
 
@@ -5217,6 +5592,8 @@ fn handle_with_events(req: &Json, emit: &mut dyn FnMut(Json)) -> Json {
                         "share.delete",
                         "tasks.get",
                         "tasks.put",
+                        "tasks.tick",
+                        "tasks.fires",
                         "mcp.servers.get",
                         "mcp.servers.put",
                         "account.check",
@@ -5324,6 +5701,8 @@ fn handle_with_events(req: &Json, emit: &mut dyn FnMut(Json)) -> Json {
         "share.delete" => handle_share_delete(req),
         "tasks.get" => handle_tasks_get(req),
         "tasks.put" => handle_tasks_put(req),
+        "tasks.tick" => handle_tasks_tick(req),
+        "tasks.fires" => handle_tasks_fires(req),
         "mcp.servers.get" => handle_mcp_servers_get(req),
         "mcp.servers.put" => handle_mcp_servers_put(req),
         "chat.complete" => handle_chat_complete(req, emit),
@@ -7464,5 +7843,126 @@ mod tests {
         let v = call(r#""op":"plugins.loadProfile""#.into());
         assert_eq!(v.get("status"), Some(&Json::Num("400".into())));
         assert!(v.get("hint").unwrap().as_str().unwrap().contains("未安装"));
+    }
+
+    #[test]
+    fn tasks_scheduler_team_persist_and_image_base64() {
+        let _guard = DATA_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let root = TempDir::new("sched-team-img");
+        let db = root.0.join("memchain.db");
+        let mut db_json = String::new();
+        write_json_string(&db.to_string_lossy(), &mut db_json);
+        let ws = ws_json(&root);
+        let call = |body: String| -> Json {
+            Parser::parse(&handle_line(&format!(
+                r#"{{"dbPath":{db_json},"workspace":{ws},"tzOffsetMin":0,{body}}}"#
+            )))
+            .unwrap()
+        };
+        let now = memchain_storage::now_ms();
+
+        // --- 调度器：间隔任务到期触发、去重、fires 轮询、put 不清状态 ---
+        let v = call(format!(
+            r#""op":"tasks.put","body":{{"tasks":[
+              {{"id":"t1","title":"复习","rule":"每30分钟","enabled":true,"createdAt":{}}},
+              {{"id":"t2","title":"坏规则","rule":"有空的时候","enabled":true,"createdAt":{}}},
+              {{"id":"t3","title":"停用","rule":"每30分钟","enabled":false,"createdAt":{}}}
+            ]}}"#,
+            now - 2 * 3_600_000,
+            now - 2 * 3_600_000,
+            now - 2 * 3_600_000
+        ));
+        assert!(is_ok(&v), "{v:?}");
+        let tasks = v.get("tasks").unwrap().as_arr().unwrap();
+        assert_eq!(tasks[0].get("ruleOk"), Some(&Json::Bool(true)));
+        assert!(tasks[0].get("nextRunAt").unwrap().as_f64().is_some());
+        assert_eq!(tasks[1].get("ruleOk"), Some(&Json::Bool(false)));
+        assert_eq!(tasks[1].get("nextRunAt"), Some(&Json::Null));
+
+        let v = call(r#""op":"tasks.tick""#.into());
+        assert!(is_ok(&v), "{v:?}");
+        let fired = v.get("fired").unwrap().as_arr().unwrap();
+        assert_eq!(fired.len(), 1, "只有 t1 到期触发：{v:?}");
+        assert_eq!(fired[0].get("title").unwrap().as_str().unwrap(), "复习");
+        // 再 tick 不重复弹同一格
+        let v = call(r#""op":"tasks.tick""#.into());
+        assert_eq!(v.get("fired").unwrap().as_arr().unwrap().len(), 0);
+        // fires 轮询拿到记录；since 之后为空
+        let v = call(r#""op":"tasks.fires","since":0"#.into());
+        assert_eq!(v.get("fires").unwrap().as_arr().unwrap().len(), 1);
+        let v = call(format!(r#""op":"tasks.fires","since":{}"#, now + 60_000));
+        assert_eq!(v.get("fires").unwrap().as_arr().unwrap().len(), 0);
+        // 前端整表回写（不带 lastRunAt）不清调度状态
+        let v = call(format!(
+            r#""op":"tasks.put","body":{{"tasks":[
+              {{"id":"t1","title":"复习","rule":"每30分钟","enabled":true,"createdAt":{}}}
+            ]}}"#,
+            now - 2 * 3_600_000
+        ));
+        assert!(is_ok(&v), "{v:?}");
+        assert!(
+            v.get("tasks").unwrap().as_arr().unwrap()[0]
+                .get("lastRunAt")
+                .unwrap()
+                .as_f64()
+                .unwrap()
+                > 0.0,
+            "lastRunAt 应保留：{v:?}"
+        );
+        let v = call(r#""op":"tasks.tick""#.into());
+        assert_eq!(v.get("fired").unwrap().as_arr().unwrap().len(), 0);
+
+        // --- 团队房间队长重启持久化：清内存后 pull/join 原码恢复 ---
+        let v = call(r#""op":"team.create","body":{"force":true}"#.into());
+        assert!(is_ok(&v), "{v:?}");
+        let code = v.get("code").unwrap().as_str().unwrap().to_string();
+        let v = call(format!(
+            r#""op":"team.join","body":{{"code":"{code}","memberId":"m1"}}"#
+        ));
+        assert_eq!(v.get("seq"), Some(&Json::Num("1".into())));
+        let v = call(format!(
+            r#""op":"team.push","body":{{"code":"{code}","type":"task","memberId":"captain","payload":{{"title":"整理记忆"}}}}"#
+        ));
+        assert_eq!(v.get("seq"), Some(&Json::Num("2".into())));
+        assert_eq!(v.get("persisted"), Some(&Json::Bool(true)));
+        // 模拟队长重启：房间注册表与恢复标记全清
+        *team_rooms().lock().unwrap_or_else(|e| e.into_inner()) = TeamRooms::new();
+        *team_restored_for().lock().unwrap_or_else(|e| e.into_inner()) = None;
+        let v = call(format!(
+            r#""op":"team.pull","body":{{"code":"{code}","since":0}}"#
+        ));
+        assert!(is_ok(&v), "重启后原邀请码应可拉：{v:?}");
+        assert_eq!(v.get("seq"), Some(&Json::Num("2".into())));
+        assert_eq!(v.get("members").unwrap().as_arr().unwrap().len(), 1);
+        let events = v.get("events").unwrap().as_arr().unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(
+            events[1].get("payload").unwrap().get("title").unwrap().as_str().unwrap(),
+            "整理记忆"
+        );
+        // 重启后成员重连 join 幂等、seq 不重置
+        let v = call(format!(
+            r#""op":"team.join","body":{{"code":"{code}","memberId":"m1"}}"#
+        ));
+        assert_eq!(v.get("seq"), Some(&Json::Num("2".into())));
+        assert_eq!(v.get("reconnected"), Some(&Json::Bool(true)));
+
+        // --- 图片附件 base64 落盘/回读往返 ---
+        let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8Xw8AAwMCAO+ip1sAAAAASUVORK5CYII=";
+        let v = call(format!(
+            r#""op":"files.write","body":{{"path":"attachments/1-test.png","dataBase64":"data:image/png;base64,{png}"}}"#
+        ));
+        let body = v.get("body").unwrap();
+        assert_eq!(body.get("ok"), Some(&Json::Bool(true)), "{v:?}");
+        assert!(body.get("bytes").unwrap().as_f64().unwrap() > 0.0);
+        let v = call(
+            r#""op":"files.read","path":"attachments/1-test.png","encoding":"base64""#.into(),
+        );
+        let body = v.get("body").unwrap();
+        assert_eq!(
+            body.get("contentBase64").unwrap().as_str().unwrap(),
+            png,
+            "回读应与原图一致：{v:?}"
+        );
     }
 }

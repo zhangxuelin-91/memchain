@@ -70,8 +70,8 @@ pub struct TeamPullOutcome {
     pub truncated: bool,
 }
 
-/// 房间注册表：邀请码 → 房间，进程内状态（core 重启即清，
-/// 与 sidecar 模块级 Map 一致）。
+/// 房间注册表：邀请码 → 房间。进程内状态，队长侧由 core 把
+/// snapshot 落 kv、重启后 restore 回来（成员/事件/seq 不丢）。
 #[derive(Debug, Default)]
 pub struct TeamRooms {
     rooms: BTreeMap<String, TeamRoom>,
@@ -88,6 +88,24 @@ impl TeamRooms {
 
     pub fn contains(&self, code: &str) -> bool {
         self.rooms.contains_key(code)
+    }
+
+    /// 全部房间快照（队长重启持久化：调用方序列化落 kv）。
+    pub fn snapshot(&self) -> Vec<(String, TeamRoom)> {
+        self.rooms
+            .iter()
+            .map(|(code, room)| (code.clone(), room.clone()))
+            .collect()
+    }
+
+    /// 恢复一个持久化房间；同码已在内存时不覆盖（内存更新）。
+    /// 回 true 表示真的恢复了。
+    pub fn restore(&mut self, code: String, room: TeamRoom) -> bool {
+        if self.rooms.contains_key(&code) {
+            return false;
+        }
+        self.rooms.insert(code, room);
+        true
     }
 
     /// 建房并生成不撞码的邀请码（种子由调用方以系统随机注入）。

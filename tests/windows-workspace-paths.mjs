@@ -1,5 +1,4 @@
-// Windows 工作区路径：sidecar 规范化单测（纯字符串，Linux 可测）
-// + 假「旧 core」集成测（canonicalize workspace 为 \\?\ 形式、普通
+// Windows 工作区路径：假「旧 core」集成测（纯字符串单测已迁 Rust，见 A 段）（canonicalize workspace 为 \\?\ 形式、普通
 // 绝对路径 starts_with 必拒，模拟热更新换不了 core 的已装版本）。
 // 断言：workspace 内绝对路径转相对、默认 path/cwd 传 '.'、响应
 // workspace/path/cwd/hint 不露 \\?\、文件 content 原样不 scrub、
@@ -24,57 +23,13 @@ const freePort = () => new Promise((res, rej) => {
   s.listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => res(p)); });
 });
 
-// ---------- A. 纯字符串单测：从 server.mjs 提取 winpath 段 ----------
-const src = readFileSync(ROOT + '/sidecar/server.mjs', 'utf8');
-const seg = src.slice(src.indexOf('// [winpath:start]'), src.indexOf('// [winpath:end]'));
-check('winpath 段可提取', seg.includes('relativizeToWorkspace'));
-const { stripVerbatim, scrubVerbatimText, relativizeToWorkspace } =
-  new Function(seg + '; return { stripVerbatim, scrubVerbatimText, relativizeToWorkspace };')();
-
-const WS = String.raw`C:\Users\Test\AppData\Roaming\MemChain\workspace`;
-const rel = (p, ws = WS) => relativizeToWorkspace(p, ws);
-check('普通绝对路径在内转相对',
-  rel(String.raw`C:\Users\Test\AppData\Roaming\MemChain\workspace\attachments\a.txt`)
-    === 'attachments/a.txt');
-check('正斜杠形式转相对',
-  rel('C:/Users/Test/AppData/Roaming/MemChain/workspace/a.txt') === 'a.txt');
-check('verbatim 形式转相对',
-  rel(String.raw`\\?\C:\Users\Test\AppData\Roaming\MemChain\workspace\a.txt`) === 'a.txt');
-check('大小写不同转相对且保留原大小写',
-  rel(String.raw`c:\users\test\appdata\roaming\memchain\workspace\Sub\A.txt`)
-    === 'Sub/A.txt');
-check('workspace 本身转 .（不能空串，旧 core 会回退绝对路径）',
-  rel(WS) === '.' && rel(WS + '\\') === '.'
-  && rel('c:/users/test/appdata/roaming/memchain/workspace') === '.');
-check('内部 .. 消解后在内转相对',
-  rel(WS + String.raw`\sub\..\a.txt`) === 'a.txt');
-check('同前缀兄弟目录不转相对',
-  rel(String.raw`C:\Users\Test\AppData\Roaming\MemChain\workspace-evil\a.txt`)
-    .startsWith('C:'));
-check('workspace 外绝对路径原样交 core 判定',
-  rel(String.raw`C:\Users\Test\Documents\a.txt`) === String.raw`C:\Users\Test\Documents\a.txt`);
-check('.. 逃逸不转相对',
-  rel(WS + String.raw`\..\secret.txt`).startsWith('C:'));
-check('相对路径原样', rel('sub/a.txt') === 'sub/a.txt' && rel(String.raw`..\secret.txt`) === String.raw`..\secret.txt`);
-const UNC = String.raw`\\server\share\ws`;
-check('UNC verbatim/正斜杠转相对',
-  rel(String.raw`\\?\UNC\server\share\ws\a.txt`, UNC) === 'a.txt'
-  && rel('//server/share/ws/a.txt', UNC) === 'a.txt'
-  && rel(String.raw`\\SERVER\SHARE\ws\a.txt`, UNC) === 'a.txt');
-check('UNC 其它 share 不转相对',
-  rel(String.raw`\\server\other\ws\a.txt`, UNC).startsWith('\\\\'));
-check('POSIX 在内转相对、大小写敏感',
-  rel('/tmp/ws/a.txt', '/tmp/ws') === 'a.txt'
-  && rel('/tmp/ws', '/tmp/ws') === '.'
-  && rel('/tmp/WS/a.txt', '/tmp/ws') === '/tmp/WS/a.txt');
-check('盘符根 workspace', rel(String.raw`C:\a.txt`, 'C:\\') === 'a.txt');
-check('stripVerbatim 盘符/UNC/正斜杠',
-  stripVerbatim(String.raw`\\?\C:\x`) === String.raw`C:\x`
-  && stripVerbatim(String.raw`\\?\UNC\s\share\x`) === String.raw`\\s\share\x`
-  && stripVerbatim('//?/C:/x') === 'C:/x');
-check('hint 文本中 verbatim 前缀全剥',
-  scrubVerbatimText(String.raw`只能访问工作区：\\?\C:\Users\Test\workspace（拒绝：\\?\UNC\s\share\a）`)
-    === String.raw`只能访问工作区：C:\Users\Test\workspace（拒绝：\\s\share\a）`);
+// ---------- A. 纯字符串单测已迁 Rust ----------
+// relativize/strip/scrub 等价断言在 memchain-core sandbox 的
+// relativize_to_workspace_windows_unc_posix 与
+// scrub_verbatim_text_strips_embedded_prefixes（cargo test）。
+// 本文件只留不等价部分：B 假旧 core 经 sidecar 垫片的集成行为
+// （转发形态/回显/scrub 范围/工作区回退，Rust 单测替代不了）、
+// C 前端模型设置静态口径（浏览器界面契约）。
 
 // ---------- B. 假旧 core 集成 ----------
 const tmp = mkdtempSync('/tmp/mc-winpath-');

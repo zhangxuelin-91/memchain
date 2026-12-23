@@ -23,6 +23,11 @@ export default function MultiPanel() {
     }
     const slots = [...multi.slots] as typeof multi.slots;
     slots[i] = slot;
+    if (i === 0 && !slot && multi.enabled) {
+      s.setMulti({ ...multi, slots, enabled: false });
+      s.showNotice('主智能体模型已清空，多智能体协同已自动关闭');
+      return;
+    }
     s.setMulti({ ...multi, slots });
   };
   const toggle = () => {
@@ -52,6 +57,7 @@ export default function MultiPanel() {
           <p>{multi.enabled ? '已开启，发送走多智能体编排' : '已关闭，单模型对话'}</p>
         </div>
         <button
+          role="switch" aria-checked={multi.enabled}
           className={`switch${multi.enabled ? ' on' : ''}`}
           aria-label="多智能体协同开关" onClick={toggle}
         />

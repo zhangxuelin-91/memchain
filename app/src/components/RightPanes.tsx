@@ -1,14 +1,14 @@
 // 右栏 文件/轨迹/任务/预览 页签（真数据）：
 // 文件 = sidecar /api/files/list|read 浏览工作区（权限档由 sidecar 控，
 // 读不到明说原因）；轨迹 = 本会话消息/记忆沉淀/子对话的真实时间线；
-// 任务 = 自动化任务存 sidecar kv（调度执行未接，界面明说）+ 子对话任务；
+// 任务 = 自动化任务（core 调度器到点触发提醒）+ 子对话任务；
 // 预览 = 网址 iframe 或本地选文件（图片/PDF/HTML/文本）直接看。
 import { useCallback, useEffect, useRef, useState } from 'react';
 import * as api from '../lib/api';
 import { fmtSize } from '../lib/compose';
 import type { FileEntry, TaskItem } from '../lib/types';
 import { useActiveSession, useAppStore } from '../store/useAppStore';
-import { IconChain, IconChevronR, IconFile } from './icons';
+import { IconChain, IconChevronR, IconClock, IconFile } from './icons';
 
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 const joinPath = (dir: string, name: string) =>
@@ -191,6 +191,7 @@ export function TrajectoryPane() {
         本对话真实轨迹：消息、记忆沉淀、子对话（最新在上，共 {events.length} 条）。
       </p>
       {events.map((ev, i) => (
+        ev.nodeId || ev.sessionId ? (
         <button
           key={`${ev.at}-${i}`} className="traj-row"
           onClick={() => {
@@ -205,7 +206,17 @@ export function TrajectoryPane() {
           </span>
           <time>{fmtTime(ev.at)}</time>
         </button>
-      ))}
+        ) : (
+        <div key={`${ev.at}-${i}`} className="traj-row">
+          <span className={`traj-ic ${ev.kind}`}>{ICON[ev.kind]}</span>
+          <span className="traj-main">
+            <b>{ev.title}</b>
+            <small>{ev.sub}</small>
+          </span>
+          <time>{fmtTime(ev.at)}</time>
+        </div>
+        ))
+      )}
     </div>
   );
 }
@@ -220,11 +231,16 @@ export function TasksPane() {
   const [title, setTitle] = useState('');
   const [rule, setRule] = useState('每天 9:00');
   const [busy, setBusy] = useState(false);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
   useEffect(() => {
     if (s.conn !== 'online') return;
-    api.listTasks().then(setTasks)
+    const load = () => api.listTasks().then(setTasks)
       .catch((e) => setError(`任务没读出来：${errText(e)}`));
+    void load();
+    // 调度器触发后 lastRunAt/nextRunAt 会变，停留本页时自动刷新
+    const iv = setInterval(() => { void load(); }, 30_000);
+    return () => clearInterval(iv);
   }, [s.conn]);
 
   const persist = async (next: TaskItem[]) => {
@@ -239,8 +255,20 @@ export function TasksPane() {
     } finally { setBusy(false); }
   };
   const add = async () => {
+    if (busy) return;
+    if (tasks === null) {
+      setError('任务还没读出来，等读完再创建，免得覆盖已有任务');
+      return;
+    }
     if (!title.trim()) { setError('先填任务内容'); return; }
-    if (!rule.trim()) { setError('先填触发规则，如「每天 9:00」'); return; }
+    // 与 core 调度器同一套规则形态（最终以保存后 ruleOk 为准）
+    if (!/^(每天|每日|天天|每晚|每早|每周[一二三四五六日天、，,和及]+|每周末|工作日|周末|每月\d{1,2}[号日]?|(每年)?\d{1,2}月\d{1,2}[号日]|\d{4}[-/]\d{1,2}[-/]\d{1,2})\s*(上午|早上|凌晨|中午|下午|晚上)?\s*([01]?\d|2[0-3])[:：][0-5]\d$/.test(rule.trim())
+      && !/^每\d*(分钟|小时|天)$/.test(rule.trim())
+      && !/^(每天|每日|天天)?\s*(上午|早上|凌晨|中午|下午|晚上)?\s*[一二两三四五六七八九十\d]{1,2}点(半|\d{1,2}分?)?$/.test(rule.trim())
+      && !/^(每晚|每早)$/.test(rule.trim())) {
+      setError('触发规则没识别：如「每天 9:00」「每周一 9:00」「工作日 8:30」「每月1号 9:00」「每30分钟」');
+      return;
+    }
     const ok = await persist([...(tasks ?? []), {
       id: `task-${Date.now().toString(36)}`, title: title.trim(),
       rule: rule.trim(), enabled: true, createdAt: Date.now(),
@@ -265,7 +293,7 @@ export function TasksPane() {
         <input
           value={title} placeholder="任务内容，如：提醒我复习记忆链"
           onChange={(e) => setTitle(e.target.value)}
-          onKeyDown={(e) => { if (e.key === 'Enter') void add(); }}
+          onKeyDown={(e) => { if (e.key === 'Enter' && !e.nativeEvent.isComposing) void add(); }}
         />
       </div>
       <div className="mp-field">
@@ -274,16 +302,21 @@ export function TasksPane() {
           <input
             style={{ flex: 1 }} value={rule} placeholder="每天 9:00 / 每周一 9:00"
             onChange={(e) => setRule(e.target.value)}
-            onKeyDown={(e) => { if (e.key === 'Enter') void add(); }}
+            onKeyDown={(e) => { if (e.key === 'Enter' && !e.nativeEvent.isComposing) void add(); }}
           />
-          <button className="btn primary" disabled={busy} onClick={() => void add()}>
+          <button
+            className="btn primary" disabled={busy || tasks === null}
+            title={tasks === null ? '任务读取中' : undefined}
+            onClick={() => void add()}
+          >
             ＋ 创建
           </button>
         </div>
       </div>
       <p className="mp-intro">
-        任务保存在本地服务、重启不丢；到点自动执行的调度器还没接，
-        现在不会自动触发——接上后这里的任务直接生效。
+        任务保存在本地服务、重启不丢；本地服务运行中到点会自动
+        弹出提醒（关机错过超过 6 小时的那一次不补弹，下一周期照常）。
+        支持每天/每周几/工作日/每月几号/每 N 分钟等规则。
       </p>
       {error && <div className="form-err" role="alert">{error}</div>}
       {tasks === null && !error && <p className="mp-intro">正在读取任务…</p>}
@@ -292,9 +325,19 @@ export function TasksPane() {
       )}
       {tasks?.map((t) => (
         <div className="task-item" key={t.id}>
-          <b>⏰ {t.title}</b>
+          <b className="ic-inline">{IconClock} {t.title}</b>
           <div style={{ color: 'var(--muted)', fontSize: 12, marginTop: 4 }}>
             {t.rule} · {t.enabled ? '已启用' : '已停用'} · 建于 {fmtTime(t.createdAt)}
+            {t.ruleOk === false && (
+              <><br />⚠ 这条规则调度器没识别，不会触发——删掉按上面的格式重建</>
+            )}
+            {t.enabled && t.ruleOk !== false && t.nextRunAt != null && (
+              <><br />下次触发 {fmtTime(t.nextRunAt)}
+                {t.lastFiredAt ? ` · 上次提醒 ${fmtTime(t.lastFiredAt)}` : ''}</>
+            )}
+            {t.enabled && t.ruleOk !== false && t.nextRunAt == null && (
+              <><br />已无下一次触发（一次性任务已过）</>
+            )}
           </div>
           <div style={{ display: 'flex', gap: 8, marginTop: 9 }}>
             <button
@@ -302,11 +345,26 @@ export function TasksPane() {
               onClick={() => void persist((tasks ?? []).map(
                 (x) => (x.id === t.id ? { ...x, enabled: !x.enabled } : x)))}
             >{t.enabled ? '停用' : '启用'}</button>
-            <button
-              className="chip-btn" style={{ color: '#c62f3b' }} disabled={busy}
-              onClick={() => void persist(
-                (tasks ?? []).filter((x) => x.id !== t.id))}
-            >删除</button>
+            {confirmDeleteId === t.id ? (
+              <>
+                <button
+                  className="chip-btn" disabled={busy}
+                  onClick={() => setConfirmDeleteId(null)}
+                >取消</button>
+                <button
+                  className="chip-btn" style={{ color: '#c62f3b' }} disabled={busy}
+                  onClick={() => {
+                    setConfirmDeleteId(null);
+                    void persist((tasks ?? []).filter((x) => x.id !== t.id));
+                  }}
+                >确认删除</button>
+              </>
+            ) : (
+              <button
+                className="chip-btn" style={{ color: '#c62f3b' }} disabled={busy}
+                onClick={() => setConfirmDeleteId(t.id)}
+              >删除</button>
+            )}
           </div>
         </div>
       ))}
@@ -335,6 +393,7 @@ export function TasksPane() {
 
 export function PreviewPane() {
   const [url, setUrl] = useState('');
+  const [error, setError] = useState<string | null>(null);
   const [view, setView] = useState<
     { name: string; kind: 'url' | 'image' | 'frame' | 'text'; src: string } | null>(null);
   const fileRef = useRef<HTMLInputElement>(null);
@@ -344,21 +403,48 @@ export function PreviewPane() {
     if (objectUrl.current) URL.revokeObjectURL(objectUrl.current);
     objectUrl.current = null;
   };
+  useEffect(() => clearObjectUrl, []);
   const go = () => {
     const v = url.trim();
-    if (!v) return;
+    if (!v) { setError('先输入网址，如 example.com'); return; }
+    let parsed: URL;
+    try {
+      parsed = new URL(/^https?:\/\//i.test(v) ? v : `https://${v}`);
+    } catch {
+      setError(`「${v}」不是有效网址，检查一下再打开`);
+      return;
+    }
+    if (!parsed.hostname.includes('.') && parsed.hostname !== 'localhost') {
+      setError(`「${v}」看起来不是完整网址，如 example.com 或 http://192.168.1.5:8080`);
+      return;
+    }
+    setError(null);
     clearObjectUrl();
-    setView({
-      name: v, kind: 'url',
-      src: /^https?:\/\//.test(v) ? v : `https://${v}`,
-    });
+    setView({ name: parsed.href, kind: 'url', src: parsed.href });
   };
   const pick = async (f: File) => {
+    setError(null);
+    const ext = f.name.split('.').pop()?.toLowerCase() ?? '';
+    const textExts = ['txt', 'md', 'markdown', 'json', 'csv', 'log', 'xml',
+      'yaml', 'yml', 'toml', 'ini', 'css', 'js', 'mjs', 'ts', 'tsx', 'jsx',
+      'py', 'rs', 'go', 'java', 'c', 'h', 'cpp', 'sh', 'sql', 'vue', 'php', 'rb'];
+    if (!f.type.startsWith('image/') && f.type !== 'application/pdf'
+      && f.type !== 'text/html' && ext !== 'pdf' && ext !== 'html'
+      && ext !== 'htm' && !textExts.includes(ext)
+      && !f.type.startsWith('text/')) {
+      setError(`「${f.name}」暂不支持预览：只支持图片、PDF、HTML 和文本类文件`);
+      return;
+    }
+    if (f.size > 20 * 1024 * 1024) {
+      setError(`「${f.name}」超过 20MB，预览会卡，先压缩或换小文件`);
+      return;
+    }
     clearObjectUrl();
     if (f.type.startsWith('image/')) {
       objectUrl.current = URL.createObjectURL(f);
       setView({ name: f.name, kind: 'image', src: objectUrl.current });
-    } else if (f.type === 'application/pdf' || f.type === 'text/html') {
+    } else if (f.type === 'application/pdf' || f.type === 'text/html'
+      || ext === 'pdf' || ext === 'html' || ext === 'htm') {
       objectUrl.current = URL.createObjectURL(f);
       setView({ name: f.name, kind: 'frame', src: objectUrl.current });
     } else {
@@ -382,12 +468,17 @@ export function PreviewPane() {
         {(view.kind === 'url' || view.kind === 'frame') && (
           <iframe
             title="预览" src={view.src}
-            sandbox="allow-scripts allow-same-origin allow-forms"
+            sandbox="allow-scripts allow-forms"
           />
         )}
         {view.kind === 'text' && <pre className="file-preview">{view.src}</pre>}
         {view.kind === 'url' && (
-          <p className="mp-intro">部分站点禁止内嵌，空白时在浏览器打开该网址。</p>
+          <p className="mp-intro">
+            部分站点禁止内嵌，空白时
+            <a href={view.src} target="_blank" rel="noreferrer noopener">
+              在浏览器打开该网址
+            </a>。
+          </p>
         )}
       </div>
     );
@@ -398,10 +489,13 @@ export function PreviewPane() {
         <input
           placeholder="输入网址直接看，如 example.com" value={url}
           onChange={(e) => setUrl(e.target.value)}
-          onKeyDown={(e) => { if (e.key === 'Enter') go(); }}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' && !e.nativeEvent.isComposing) go();
+          }}
         />
         <button className="btn-line" onClick={go}>打开</button>
       </div>
+      {error && <div className="form-err" role="alert">{error}</div>}
       <button
         className="btn primary" style={{ width: '100%' }}
         onClick={() => fileRef.current?.click()}

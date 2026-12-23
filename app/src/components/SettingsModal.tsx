@@ -1,6 +1,8 @@
 // 设置弹窗：左竖排六项（通用/模型/账号/权限/连接器/关于），固定长宽，
 // 对应单文件 #setMask（L1024）+ SET_SECTIONS（L2336）。各页内容由上层注入。
 import { SETTINGS_SECTIONS, type SettingsSection } from '../lib/types';
+import { IconClose } from './icons';
+import { useEscape } from '../lib/ui';
 
 const ICONS: Record<SettingsSection, React.ReactNode> = {
   general: (
@@ -49,8 +51,9 @@ export interface SettingsModalProps {
 }
 
 export default function SettingsModal(p: SettingsModalProps) {
+  // Esc 关闭（内层删除确认等 capture 先行，不连带关设置）
+  useEscape(() => p.onClose?.(), { enabled: p.open });
   if (!p.open) return null;
-  const label = SETTINGS_SECTIONS.find((s) => s.id === p.section)?.label;
   return (
     <div className="mask show" id="setMask" onClick={p.onClose}>
       <div className="modal" onClick={(e) => e.stopPropagation()}>
@@ -73,15 +76,25 @@ export default function SettingsModal(p: SettingsModalProps) {
             <div className="set-topbar">
               <span className="sp" />
               <button className="cfg-btn" onClick={p.onOpenConfig}>打开配置文件</button>
-              <button className="set-close" onClick={p.onClose}>✕</button>
+              <button
+                className="set-close" aria-label="关闭设置" title="关闭（Esc）"
+                onClick={p.onClose}
+              >{IconClose}</button>
             </div>
             <div id="setMain">
-              {p.children?.[p.section] ?? (
-                <>
-                  <h3>{label}</h3>
-                  <div className="empty"><div className="ring-lg" />暂无内容</div>
-                </>
-              )}
+              {SETTINGS_SECTIONS.map((sec) => (
+                <div
+                  key={sec.id} className="set-page"
+                  hidden={sec.id !== p.section}
+                >
+                  {p.children?.[sec.id] ?? (
+                    <>
+                      <h3>{sec.label}</h3>
+                      <div className="empty"><div className="ring-lg" />暂无内容</div>
+                    </>
+                  )}
+                </div>
+              ))}
             </div>
           </main>
         </div>

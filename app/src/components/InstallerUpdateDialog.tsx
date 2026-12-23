@@ -4,6 +4,7 @@
 // （按版本记，见 lib/installerUpdate）。黑白风格复用 mc-dlg/mc-card。
 import { useState } from 'react';
 import * as api from '../lib/api';
+import { useEscape } from '../lib/ui';
 import type { InstallerInfo } from '../lib/installerUpdate';
 
 export default function InstallerUpdateDialog({ installer, current, onLater, onNotice }: {
@@ -14,6 +15,9 @@ export default function InstallerUpdateDialog({ installer, current, onLater, onN
   onNotice: (text: string) => void;
 }) {
   const [busy, setBusy] = useState(false);
+  // Esc / 点遮罩 = 稍后（下载中不许关，免得以为取消了其实还在装）
+  useEscape(() => onLater(installer.version),
+    { enabled: !busy, capture: true });
   const [failed, setFailed] = useState<string | null>(null);
 
   const updateNow = async () => {
@@ -28,16 +32,24 @@ export default function InstallerUpdateDialog({ installer, current, onLater, onN
     } catch (e) {
       // 后端下载失败/路由未接通：兜底打开下载页，弹窗保留可重试
       const msg = e instanceof Error ? e.message : String(e);
-      setFailed(`自动下载没成功（${msg}），已为你打开下载页，下载后双击安装即可，数据保留。`);
-      window.open(installer.url, '_blank', 'noopener');
+      const opened = window.open(installer.url, '_blank', 'noopener');
+      setFailed(opened
+        ? `自动下载没成功（${msg}），已为你打开下载页，下载后双击安装即可，数据保留。`
+        : `自动下载没成功（${msg}），下载页也被浏览器拦下了，点下方「打开下载页」手动下载，数据保留。`);
     } finally {
       setBusy(false);
     }
   };
 
   return (
-    <div className="mc-dlg" role="dialog" aria-modal="true" aria-label="发现大版本更新">
-      <div className="mc-card installer-card">
+    <div
+      className="mc-dlg" role="dialog" aria-modal="true" aria-label="发现大版本更新"
+      onClick={() => { if (!busy) onLater(installer.version); }}
+    >
+      <div
+        className="mc-card installer-card"
+        onClick={(e) => e.stopPropagation()}
+      >
         <h3>
           发现新版本 {installer.version}
           {current ? `（当前 ${current}）` : ''}
@@ -47,7 +59,14 @@ export default function InstallerUpdateDialog({ installer, current, onLater, onN
           覆盖安装即可，对话和记忆数据都保留。
         </p>
         {installer.notes && <p className="installer-notes">{installer.notes}</p>}
-        {failed && <p className="installer-failed">{failed}</p>}
+        {failed && <p className="installer-failed" role="alert">{failed}</p>}
+        {failed && (
+          <p style={{ marginTop: 10 }}>
+            <a href={installer.url} target="_blank" rel="noreferrer noopener">
+              打开下载页
+            </a>
+          </p>
+        )}
         <div className="mc-btns">
           <button
             className="mc-cancel" disabled={busy}

@@ -104,7 +104,7 @@ table.grid th{background:var(--chip);font-weight:750}
 .v39-search{width:100%;padding:11px 13px;border:1.5px solid var(--line);border-radius:11px;background:var(--panel);color:var(--ink);font:inherit;font-size:14px;outline:none}
 .v39-search:focus{border-color:var(--ink)}
 .v39-star{font-size:17px;padding:4px 8px;border-radius:9px}
-.v39-star.on{color:#c9930a}
+.v39-star.on{color:var(--ink)}
 /* v41: 弹层层级统一——toast 永远最上，顶部安全区，完整可读 */
 .mask{position:fixed;inset:0;background:rgba(10,10,12,.45);backdrop-filter:blur(6px);display:none;place-items:center;z-index:300!important;padding:18px}
 /* v30: 自绘弹窗，告别浏览器原生 alert/prompt/confirm */
@@ -118,6 +118,6 @@ table.grid th{background:var(--chip);font-weight:750}
 
 /* 大改重装弹窗（黑白风格，复用 mc-dlg/mc-card/mc-btns） */
 .installer-desc{font-size:13.5px;line-height:1.7;color:var(--muted)}
-.installer-notes{margin-top:12px;padding:11px 13px;border-radius:12px;background:var(--chip);border:1px solid var(--line);font-size:13px;line-height:1.7;white-space:pre-wrap;word-break:break-word;-webkit-user-select:text;user-select:text}
+.installer-notes{margin-top:12px;padding:11px 13px;border-radius:12px;background:var(--chip);border:1px solid var(--line);font-size:13px;line-height:1.7;white-space:pre-wrap;word-break:break-word}
 .installer-failed{margin-top:12px;font-size:13px;line-height:1.7;color:#c62f3b}
 .installer-card .mc-btns button:disabled{opacity:.55}

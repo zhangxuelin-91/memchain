@@ -85,7 +85,7 @@
 #sendBtn{order:12;margin-left:0;width:42px;height:42px;border-radius:50%;background:var(--ink);color:var(--bg);display:grid;place-items:center;flex:none;border:none;cursor:pointer;box-shadow:none}
 #sendBtn:hover{background:var(--ink);opacity:.85;transform:scale(1.05)}
 #sendBtn svg{width:20px;height:20px}
-#sendBtn.busy{opacity:.55;pointer-events:none}
+#sendBtn.busy{opacity:.55}
 @media(max-width:720px){
   #optBtn{padding:7px 8px}
   #optBtn .opt-t{display:none}

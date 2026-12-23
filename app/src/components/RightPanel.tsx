@@ -30,7 +30,8 @@ export default function RightPanel(p: RightPanelProps) {
       <div className="tabs" id="rightTabs">
         {RIGHT_TABS.map((t) => (
           <button
-            key={t.id} data-tab={t.id} className={p.tab === t.id ? 'sel' : ''}
+            key={t.id} data-tab={t.id} aria-pressed={p.tab === t.id}
+            className={p.tab === t.id ? 'sel' : ''}
             onClick={() => p.onTabChange?.(t.id)}
           >{t.label}</button>
         ))}
@@ -56,7 +57,9 @@ export default function RightPanel(p: RightPanelProps) {
                   <div className="row" key={s.name}>
                     <div><b>{s.name}</b><small>{s.desc}</small></div>
                     <button
-                      className={`switch${s.on ? ' on' : ''}`} aria-label="开关"
+                      role="switch" aria-checked={s.on}
+                      className={`switch${s.on ? ' on' : ''}`}
+                      aria-label={`${s.name} 作用域开关（关闭后本会话不再启用）`}
                       onClick={() => p.onScopeToggle?.(s.name, !s.on)}
                     />
                   </div>

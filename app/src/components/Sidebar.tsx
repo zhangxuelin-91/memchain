@@ -3,6 +3,7 @@
 // 父子对话像文件夹折叠（v54，状态存 localStorage memchain-collapsed）。
 import { useEffect, useMemo, useState } from 'react';
 import type { Session } from '../lib/types';
+import { useEscape } from '../lib/ui';
 import {
   IconBot, IconChevronD, IconChevronL, IconChevronR, IconGear, IconPlugin,
   IconShare, IconStar, IconTeam,
@@ -77,6 +78,13 @@ export default function Sidebar({
   const [collapsed, setCollapsed] = useState<Set<string>>(loadCollapsed);
   const [avaMenu, setAvaMenu] = useState(false);
   const [anchorId, setAnchorId] = useState<string | null>(null);
+  useEscape(() => setAvaMenu(false), { enabled: avaMenu, capture: true });
+  const keyActivate = (fn: () => void) => (e: React.KeyboardEvent) => {
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      fn();
+    }
+  };
   const selected = new Set(selectedIds);
 
   const toggleRail = () => {
@@ -187,25 +195,49 @@ export default function Sidebar({
           >{rail ? IconChevronR : IconChevronL}</button>
         </div>
         <div style={{ marginTop: 14 }}>
-          <div className="navrow" data-panel="team" onClick={() => onOpenPanel?.('team')}>
+          <div
+            className="navrow" data-panel="team" role="button" tabIndex={0}
+            aria-label="团队协作"
+            onClick={() => onOpenPanel?.('team')}
+            onKeyDown={keyActivate(() => onOpenPanel?.('team'))}
+          >
             <span className="ic">{IconTeam}</span>团队协作
             {teamActive && <span className="team-dot on" />}
           </div>
-          <div className="navrow" data-panel="plugins" onClick={() => onOpenPanel?.('plugins')}>
+          <div
+            className="navrow" data-panel="plugins" role="button" tabIndex={0}
+            aria-label="插件"
+            onClick={() => onOpenPanel?.('plugins')}
+            onKeyDown={keyActivate(() => onOpenPanel?.('plugins'))}
+          >
             <span className="ic">{IconPlugin}</span>插件
           </div>
-          <div className="navrow" data-panel="multi" onClick={() => onOpenPanel?.('multi')}>
+          <div
+            className="navrow" data-panel="multi" role="button" tabIndex={0}
+            aria-label="多智能体协同"
+            onClick={() => onOpenPanel?.('multi')}
+            onKeyDown={keyActivate(() => onOpenPanel?.('multi'))}
+          >
             <span className="ic">{IconBot}</span>多智能体协同
           </div>
         </div>
         <div className="sec-title">对话 <span>{total || ''}</span></div>
         <div className="ws-tools">
           <input
-            placeholder="搜索会话…" value={query}
+            placeholder="搜索会话…" value={query} aria-label="搜索会话"
             onChange={(e) => setQuery(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Escape') { setQuery(''); return; }
+              if (e.key === 'Enter' && !e.nativeEvent.isComposing
+                && rows.length) {
+                onSelect?.(rows[0].s.id);
+              }
+            }}
           />
           <button
-            title="已归档" className={showArchived ? 'on' : ''}
+            title={showArchived ? '返回对话列表' : '查看已归档对话'}
+            aria-pressed={showArchived}
+            className={showArchived ? 'on' : ''}
             onClick={() => setShowArchived((v) => !v)}
           >归档</button>
         </div>
@@ -215,7 +247,7 @@ export default function Sidebar({
             <div className="empty"><div className="ring-lg" />
               {offline ? <>本地服务未连接<br />对话暂时读不到</>
                 : loading ? <>正在读取对话…</>
-                : query.trim() ? <>没有匹配的对话</>
+                : query.trim() ? <>没有匹配的对话<br />换个关键词，或按 Esc 清空搜索</>
                 : showArchived ? <>暂无已归档对话</>
                 : <>暂无对话<br />新建一条开始</>}
             </div>
@@ -251,6 +283,16 @@ export default function Sidebar({
                   else onSelect?.(s.id);
                 }}
                 onContextMenu={(e) => onContextMenu?.(s.id, e)}
+                role="button" tabIndex={0}
+                aria-label={`对话 ${s.title || '未命名对话'}`}
+                onKeyDown={(e) => {
+                  if (e.target !== e.currentTarget) return;
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    if (selectedIds.length) onSelectionChange?.([]);
+                    onSelect?.(s.id);
+                  }
+                }}
               >
                 {kids > 0 && !query.trim() && (
                   <button
@@ -282,7 +324,10 @@ export default function Sidebar({
       <div className="userbar" style={{ position: 'relative' }}>
         <div
           style={{ display: 'flex', alignItems: 'center', gap: 10, flex: 1, minWidth: 0 }}
+          role="button" tabIndex={0} aria-haspopup="menu" aria-expanded={avaMenu}
+          aria-label="账号菜单"
           onClick={() => setAvaMenu((v) => !v)}
+          onKeyDown={keyActivate(() => setAvaMenu((v) => !v))}
         >
           <div className="avatar">{userName.slice(0, 1) || '访'}</div>
           <div className="who"><b>{userName}</b><span>{userSub}</span></div>

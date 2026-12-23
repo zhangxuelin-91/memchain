@@ -1,12 +1,13 @@
 // 团队协作（局域网组队 + 工作区镜像）：队长在本机建房生成邀请码，
 // 把本机对话/记忆快照发布到房间；成员填队长机地址+邀请码，经本机
 // sidecar 代理登记加入并拉取镜像（只读展示，导入才落本机，不冒充
-// 本机数据）。房间在队长机 sidecar 内存里，重启即失效——界面明说。
+// 本机数据）。房间状态落队长机本地库，队长重启软件后自动恢复，邀请码不变。
 import { useRef, useState } from 'react';
 import * as api from '../lib/api';
 import type { TeamEvent, TeamSnapshot, TeamSnapshotSession } from '../lib/types';
 import { useAppStore } from '../store/useAppStore';
 import { IconScope } from './icons';
+import { copyText } from '../lib/ui';
 
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 const SNAPSHOT_MAX_BYTES = 8_000_000;
@@ -23,6 +24,8 @@ export default function TeamPanel() {
   const [captainUrl, setCaptainUrl] = useState('');
   const [joinCode, setJoinCode] = useState('');
   const [busy, setBusy] = useState(false);
+  const [busyLabel, setBusyLabel] = useState('');
+  const [confirmLeave, setConfirmLeave] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [events, setEvents] = useState<TeamEvent[]>([]);
   const [taskTitle, setTaskTitle] = useState('');
@@ -45,13 +48,15 @@ export default function TeamPanel() {
   // 同步防重复点击：busy state 是异步的，双击/连按回车在
   // 重渲染前能进来两次（建两间房/分派两条任务），ref 先拦
   const busyRef = useRef(false);
-  const run = async (fn: () => Promise<void>) => {
+  const run = async (fn: () => Promise<void>, label = '处理中…') => {
     if (busyRef.current) return;
     busyRef.current = true;
     setBusy(true);
+    setBusyLabel(label);
     try { await fn(); } finally {
       busyRef.current = false;
       setBusy(false);
+      setBusyLabel('');
     }
   };
   // 导入中断续传进度（按镜像对话 id）：失败重试从断点续，
@@ -118,12 +123,18 @@ export default function TeamPanel() {
       setError(`建房失败：${errText(e)}`);
     }
   };
-  const create = () => run(createImpl);
+  const create = () => run(createImpl, '建房中…');
 
   const joinImpl = async () => {
     const url = captainUrl.trim().replace(/\/+$/, '');
     const code = joinCode.trim();
-    if (!/^https?:\/\/.+/.test(url)) {
+    let urlOk = false;
+    try {
+      const u = new URL(url);
+      urlOk = (u.protocol === 'http:' || u.protocol === 'https:')
+        && !!u.hostname && !/\s/.test(url);
+    } catch { urlOk = false; }
+    if (!urlOk) {
       setError('填队长机地址，如 http://192.168.1.5:17890（队长电脑的局域网 IP + 端口）。');
       return;
     }
@@ -156,7 +167,7 @@ export default function TeamPanel() {
       setError(`没连上队长机：${errText(e)}。确认同一 WiFi、队长已建房且地址端口对。`);
     }
   };
-  const join = () => run(joinImpl);
+  const join = () => run(joinImpl, '连接中…');
 
   /** 刷新：队长查本机房间成员/事件；成员增量拉镜像与任务 */
   const refreshImpl = async () => {
@@ -180,11 +191,11 @@ export default function TeamPanel() {
       }
     } catch (e) {
       setError(team.role === 'captain'
-        ? `房间读不到了：${errText(e)}。本地服务重启后房间会失效，重新建房生成新邀请码。`
-        : `同步失败：${errText(e)}。队长机可能已关软件或房间失效，让队长重新建房。`);
+        ? `房间读不到了：${errText(e)}。确认本地服务已启动后再刷新；房间与邀请码重启后仍保留。`
+        : `同步失败：${errText(e)}。队长机可能已关软件，等队长打开软件后用原邀请码再同步。`);
     }
   };
-  const refresh = () => run(refreshImpl);
+  const refresh = () => run(refreshImpl, '同步中…');
 
   const republishImpl = async () => {
     if (!s.team) return;
@@ -197,7 +208,7 @@ export default function TeamPanel() {
       setError(`镜像没发出去：${errText(e)}`);
     }
   };
-  const republish = () => run(republishImpl);
+  const republish = () => run(republishImpl, '发布中…');
 
   const assignTaskImpl = async () => {
     if (!s.team || !taskTitle.trim()) return;
@@ -214,7 +225,7 @@ export default function TeamPanel() {
       setError(`分派失败：${errText(e)}`);
     }
   };
-  const assignTask = () => run(assignTaskImpl);
+  const assignTask = () => run(assignTaskImpl, '分派中…');
 
   /** 成员把镜像对话导入本机：新会话 + 消息 + 记忆节点（父链重映射） */
   const importMirrorImpl = async (snap: TeamSnapshotSession) => {
@@ -257,7 +268,7 @@ export default function TeamPanel() {
     }
   };
   const importMirror = (snap: TeamSnapshotSession) =>
-    run(() => importMirrorImpl(snap));
+    run(() => importMirrorImpl(snap), '导入中…');
 
   const leave = () => {
     s.setTeam(null);
@@ -293,9 +304,8 @@ export default function TeamPanel() {
           <button
             className="btn-line"
             onClick={() => {
-              navigator.clipboard?.writeText(team.code)
-                .then(() => s.showNotice('邀请码已复制'))
-                .catch(() => s.showNotice('复制失败，手动记下邀请码吧'));
+              void copyText(team.code).then((ok) => s.showNotice(
+                ok ? '邀请码已复制' : `复制失败，手动记下邀请码 ${team.code}`));
             }}
           >复制</button>
         </div>
@@ -331,7 +341,7 @@ export default function TeamPanel() {
                 className="team-input" style={{ marginTop: 0, flex: 1 }}
                 value={taskTitle} placeholder="分派给成员的子对话任务"
                 onChange={(e) => setTaskTitle(e.target.value)}
-                onKeyDown={(e) => { if (e.key === 'Enter') void assignTask(); }}
+                onKeyDown={(e) => { if (e.key === 'Enter' && !e.nativeEvent.isComposing) void assignTask(); }}
               />
               <button
                 className="btn primary" disabled={busy || !taskTitle.trim()}
@@ -359,8 +369,11 @@ export default function TeamPanel() {
             </div>
             {!snapshot && (
               <p className="mp-intro">
-                队长还没发布镜像，或镜像已随房间失效。让队长在团队页点「发布镜像」后，再点下方同步。
+                队长还没发布镜像。让队长在团队页点「发布镜像」后，再点下方同步。
               </p>
+            )}
+            {snapshot && snapshot.sessions.length === 0 && (
+              <p className="mp-intro">队长镜像里还没有对话，让队长先聊几句再重新发布。</p>
             )}
             {snapshot?.sessions.map((snap) => (
               <div className="plug-card" key={snap.id}>
@@ -399,23 +412,36 @@ export default function TeamPanel() {
 
         <p className="mp-intro" style={{ marginTop: 12 }}>
           上次同步 {new Date(team.updatedAt).toLocaleTimeString('zh-CN')} ·
-          房间在队长机本地服务内存里，队长重启软件后需重新建房并发布镜像。
+          房间保存在队长机本地，队长重启软件后自动恢复、邀请码不变，成员用原码继续同步。
         </p>
         {error && <div className="form-err" role="alert">{error}</div>}
         <div className="mp-foot">
-          <button className="btn-line mp-del" disabled={busy} onClick={leave}>
-            退出团队
-          </button>
+          {confirmLeave ? (
+            <>
+              <button
+                className="btn-line" disabled={busy}
+                onClick={() => setConfirmLeave(false)}
+              >取消</button>
+              <button className="btn-line mp-del" disabled={busy} onClick={leave}>
+                确认退出{team.role === 'captain' ? '（成员将连不上）' : ''}
+              </button>
+            </>
+          ) : (
+            <button
+              className="btn-line mp-del" disabled={busy}
+              onClick={() => setConfirmLeave(true)}
+            >退出团队</button>
+          )}
           {team.role === 'captain' && (
             <button
               className="btn-line" disabled={busy}
               onClick={() => void republish()}
-            >{busy ? '发布中…' : '发布镜像'}</button>
+            >{busy && busyLabel === '发布中…' ? busyLabel : '发布镜像'}</button>
           )}
           <button
             className="btn-black" disabled={busy}
             onClick={() => void refresh()}
-          >{busy ? '同步中…' : team.role === 'captain' ? '刷新成员' : '同步队长镜像'}</button>
+          >{busy && busyLabel === '同步中…' ? busyLabel : team.role === 'captain' ? '刷新成员' : '同步队长镜像'}</button>
         </div>
       </div>
     );
@@ -446,7 +472,7 @@ export default function TeamPanel() {
           <button
             className="btn primary" style={{ width: '100%' }} disabled={busy}
             onClick={() => void create()}
-          >{busy ? '建房中…' : '创建并生成邀请码'}</button>
+          >{busy ? busyLabel : '创建并生成邀请码'}</button>
         </>
       ) : (
         <>
@@ -455,6 +481,9 @@ export default function TeamPanel() {
             <input
               value={captainUrl} placeholder="http://192.168.1.5:17890"
               onChange={(e) => setCaptainUrl(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && !e.nativeEvent.isComposing) void join();
+              }}
             />
           </div>
           <div className="mp-field">
@@ -464,13 +493,16 @@ export default function TeamPanel() {
               placeholder="队长给的 6 位邀请码"
               style={{ letterSpacing: 3 }}
               onChange={(e) => setJoinCode(e.target.value.replace(/\D/g, ''))}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && !e.nativeEvent.isComposing) void join();
+              }}
             />
           </div>
           {error && <div className="form-err" role="alert">{error}</div>}
           <button
             className="btn primary" style={{ width: '100%' }} disabled={busy}
             onClick={() => void join()}
-          >{busy ? '连接中…' : '加入并拉取镜像'}</button>
+          >{busy ? busyLabel : '加入并拉取镜像'}</button>
         </>
       )}
     </div>

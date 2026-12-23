@@ -7,7 +7,7 @@ import type {
   ShareGroup,
   FileList, Health, MailConfig, McpServer, MemoryNode, Message, ModelOption,
   PermissionMode, PluginInfo, Provider, Session, SkillInfo, SlcStatus,
-  TaskItem, TeamEvent,
+  TaskFire, TaskItem, TeamEvent,
 } from './types';
 
 export class ApiError extends Error {
@@ -196,6 +196,37 @@ function hintOf(data: unknown): string {
   return '';
 }
 
+/**
+ * 上游英文报错人话化：常见失败（密钥错/限流/模型不存在/超时/连不上）
+ * 先给中文原因与下一步，原文保留在括号里供排查；已是中文的 hint 原样。
+ */
+export function humanizeError(raw: string, status?: number): string {
+  const msg = (raw || '').trim();
+  if (!msg) return status ? `请求失败（${status}），稍后再试` : '请求失败，稍后再试';
+  if (/[\u4e00-\u9fff]/.test(msg)) return msg;
+  const low = msg.toLowerCase();
+  const wrap = (zh: string) => `${zh}（原文：${msg.slice(0, 160)}）`;
+  if (status === 401 || status === 403
+    || /invalid api key|incorrect api key|unauthorized|authentication|invalid_api_key/.test(low)) {
+    return wrap('密钥不对或没权限：到设置 → 模型检查这个提供商的 API 密钥');
+  }
+  if (status === 429 || /rate limit|too many requests|quota|insufficient.*balance|billing/.test(low)) {
+    return wrap('被限流或额度不足：等一会儿再试，或检查提供商账户额度');
+  }
+  if (/model.*(not found|does not exist|not exist)|no such model|unknown model/.test(low)) {
+    return wrap('这个模型不存在或账号无权用：到设置 → 模型重新拉取模型列表再选');
+  }
+  if (/timeout|timed out|deadline/.test(low)) {
+    return wrap('请求超时：网络或上游太慢，稍后再试');
+  }
+  if (/econnrefused|enotfound|fetch failed|network|socket|connection (reset|closed|refused)/.test(low)) {
+    return wrap('连不上对方服务：检查网络和 API 地址是否填对');
+  }
+  if (status === 404) return wrap('地址不对（404）：检查 API 地址是不是 OpenAI 兼容接口');
+  if (status && status >= 500) return wrap(`对方服务出错（${status}）：稍后再试`);
+  return wrap('请求失败');
+}
+
 export async function api<T>(path: string, init?: RequestInit): Promise<T> {
   let r: Response;
   try {
@@ -226,14 +257,14 @@ export async function api<T>(path: string, init?: RequestInit): Promise<T> {
       ? `：${text.trim().replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').slice(0, 120)}`
       : '';
     throw new ApiError(
-      hintOf(data) || `请求失败 ${r.status}${snippet}`,
+      humanizeError(hintOf(data) || `请求失败 ${r.status}${snippet}`, r.status),
       r.status, data?.reason,
     );
   }
   noteReachable();
   if (data == null) {
     if (!text.trim()) return {} as T; // 204/空体成功不当错误
-    throw new ApiError(`请求失败 ${r.status}：响应不是 JSON`, r.status);
+    throw new ApiError(`本地服务返回了看不懂的内容（${r.status}），重启忆链后再试`, r.status);
   }
   return data;
 }
@@ -524,7 +555,7 @@ export function createChatSseParser(
     onDelta(delta, full);
   };
   const fail = (message: string, status = 502): never => {
-    throw new ApiError(message, status, undefined, full || undefined);
+    throw new ApiError(humanizeError(message, status), status, undefined, full || undefined);
   };
   const handleData = (data: string) => {
     if (!data || data === '[DONE]') {
@@ -635,7 +666,7 @@ export async function chatStream(args: {
     let d: unknown = null;
     try { d = JSON.parse(text); } catch { /* 非 JSON 错误体走原文片段 */ }
     throw new ApiError(
-      hintOf(d) || `模型调用失败 ${r.status}`
+      humanizeError(hintOf(d) || `模型调用失败 ${r.status}`, r.status)
         + (text.trim() ? `：${text.trim().slice(0, 120)}` : ''),
       r.status,
       (d as { reason?: string } | null)?.reason,
@@ -646,7 +677,7 @@ export async function chatStream(args: {
   if ((r.headers.get('content-type') ?? '').includes('application/json')) {
     const d = (await r.json().catch(() => null)) as Record<string, unknown> | null;
     if (!d || d.ok === false || d.error != null) {
-      throw new ApiError(hintOf(d) || '模型调用失败', 502);
+      throw new ApiError(humanizeError(hintOf(d) || '模型调用失败', 502), 502);
     }
     const choices = d.choices as
       | { message?: { content?: unknown } }[] | undefined;
@@ -1394,23 +1425,63 @@ export async function writeFile(
   return { path: str(d.path), bytes: num(d.bytes) };
 }
 
-// ---------- 自动化任务（右栏任务页；存 sidecar，调度执行未接） ----------
+/** 二进制落盘（图片附件存工作区 attachments/，刷新后回读重显） */
+export async function writeFileBase64(
+  path: string, dataBase64: string,
+): Promise<{ path: string; bytes: number }> {
+  const d = await post<{ path: string; bytes: number }>(
+    '/api/files/write', { path, dataBase64 },
+  );
+  return { path: str(d.path), bytes: num(d.bytes) };
+}
+
+/** 二进制回读为 data URL（图片附件重显；mime 按扩展名） */
+export async function readFileDataUrl(path: string): Promise<string> {
+  const d = await api<{ contentBase64: string }>(
+    `/api/files/read?path=${encodeURIComponent(path)}&encoding=base64`,
+  );
+  if (!str(d.contentBase64)) throw new Error('图片数据为空');
+  const ext = path.split('.').pop()?.toLowerCase() ?? '';
+  const mime = ext === 'jpg' || ext === 'jpeg' ? 'image/jpeg'
+    : ext === 'gif' ? 'image/gif'
+    : ext === 'webp' ? 'image/webp'
+    : ext === 'svg' ? 'image/svg+xml'
+    : ext === 'bmp' ? 'image/bmp'
+    : 'image/png';
+  return `data:${mime};base64,${str(d.contentBase64)}`;
+}
+
+// ---------- 自动化任务（右栏任务页；core 调度器到点触发） ----------
+
+function taskOf(t: Row): TaskItem {
+  return {
+    id: str(t.id), title: str(t.title), rule: str(t.rule),
+    enabled: t.enabled !== false, createdAt: num(t.createdAt),
+    ruleOk: t.ruleOk !== false,
+    nextRunAt: t.nextRunAt == null ? null : num(t.nextRunAt),
+    lastRunAt: num(t.lastRunAt) || undefined,
+    lastFiredAt: num(t.lastFiredAt) || undefined,
+  };
+}
 
 export async function listTasks(): Promise<TaskItem[]> {
   const d = await api<{ tasks: Row[] }>('/api/tasks');
-  return (d.tasks ?? []).map((t) => ({
-    id: str(t.id), title: str(t.title), rule: str(t.rule),
-    enabled: t.enabled !== false, createdAt: num(t.createdAt),
-  }));
+  return (d.tasks ?? []).map(taskOf);
 }
 
 export async function saveTasks(tasks: TaskItem[]): Promise<TaskItem[]> {
   const d = await api<{ tasks: Row[] }>('/api/tasks', {
     method: 'PUT', body: JSON.stringify({ tasks }),
   });
-  return (d.tasks ?? []).map((t) => ({
-    id: str(t.id), title: str(t.title), rule: str(t.rule),
-    enabled: t.enabled !== false, createdAt: num(t.createdAt),
+  return (d.tasks ?? []).map(taskOf);
+}
+
+/** 轮询新触发记录（core 先 tick 再回 since 之后的 fires） */
+export async function listTaskFires(since: number): Promise<TaskFire[]> {
+  const d = await api<{ fires: Row[] }>(`/api/tasks/fires?since=${since}`);
+  return (d.fires ?? []).map((f) => ({
+    id: str(f.id), taskId: str(f.taskId), title: str(f.title),
+    rule: str(f.rule), slotAt: num(f.slotAt), firedAt: num(f.firedAt),
   }));
 }
 

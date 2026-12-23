@@ -2,6 +2,7 @@
 // ChainConsole 全屏覆盖，SettingsModal 弹窗。数据走 zustand 真数据主链路
 // （store/useAppStore → lib/api → sidecar），黑白 UI 与窗口圆点保持原样。
 import { useEffect, useState } from 'react';
+import { copyText, useEscape } from './lib/ui';
 import TrafficLights from './components/TrafficLights';
 import Sidebar from './components/Sidebar';
 import ChatView from './components/ChatView';
@@ -9,9 +10,9 @@ import Composer from './components/Composer';
 import RightPanel from './components/RightPanel';
 import ChainConsole, { NodeTableModal } from './components/ChainConsole';
 import {
-  IconArchive, IconChain, IconChild, IconCopy, IconEdit, IconExternal,
-  IconFolder, IconLayout, IconScope, IconSearch, IconShare, IconSort, IconStar,
-  IconTable, IconTheme, IconTrash,
+  IconArchive, IconChain, IconChevronD, IconChild, IconClose, IconCopy,
+  IconEdit, IconExternal, IconFolder, IconLayout, IconMenu, IconScope,
+  IconSearch, IconShare, IconSort, IconStar, IconTable, IconTheme, IconTrash,
 } from './components/icons';
 import * as api from './lib/api';
 import SettingsModal from './components/SettingsModal';
@@ -103,14 +104,25 @@ function ScopePanel({ kind, sessionId, title, onClose }: {
     || `${r.name} ${r.desc}`.toLowerCase().includes(q));
   const shown = kind === 'skills' ? matched.slice(0, 25) : matched;
   const cap = scopeCap(s.sessions, s.scopes, sessionId, kind);
-  const toggle = (name: string) => {
+  const toggle = (name: string): boolean => {
     if (!current.includes(name) && cap && !cap.includes(name)) {
       s.showNotice(`子对话作用域只能缩小：「${name}」不在父对话范围内，不能启用`);
-      return;
+      return false;
     }
     s.setScope(sessionId, kind, current.includes(name)
       ? current.filter((n) => n !== name) : [...current, name]);
+    return true;
   };
+  const addManual = () => {
+    const name = manual.trim();
+    if (!name) return;
+    if (current.includes(name)) {
+      s.showNotice(`「${name}」已经启用了，不用重复添加`);
+      return;
+    }
+    if (toggle(name)) setManual('');
+  };
+  useEscape(onClose, { capture: true });
   const label = kind === 'mcp' ? 'MCP' : 'Skill';
   return (
     <div className="mc-dlg" onClick={onClose}>
@@ -134,6 +146,7 @@ function ScopePanel({ kind, sessionId, title, onClose }: {
               <div className="v39-row" key={r.name}>
                 <div className="grow"><b>{r.name}</b><small>{r.desc}</small></div>
                 <button
+                  role="switch"
                   className={`switch${current.includes(r.name) ? ' on' : ''}`}
                   aria-label={`${r.name} 作用域开关`}
                   aria-checked={current.includes(r.name)}
@@ -157,18 +170,12 @@ function ScopePanel({ kind, sessionId, title, onClose }: {
             style={{ flex: 1 }}
             onChange={(e) => setManual(e.target.value)}
             onKeyDown={(e) => {
-              if (e.key === 'Enter' && !e.nativeEvent.isComposing
-                && manual.trim() && !current.includes(manual.trim())) {
-                toggle(manual.trim()); setManual('');
-              }
+              if (e.key === 'Enter' && !e.nativeEvent.isComposing) addManual();
             }}
           />
           <button
             className="btn btn-line" disabled={!manual.trim()}
-            onClick={() => {
-              if (!current.includes(manual.trim())) toggle(manual.trim());
-              setManual('');
-            }}
+            onClick={addManual}
           >添加并启用</button>
         </div>
         <div className="mc-btns">
@@ -179,6 +186,45 @@ function ScopePanel({ kind, sessionId, title, onClose }: {
   );
 }
 
+/**
+ * 数字偏好输入：草稿态可清空重打（旧版受控值非法即忽略，
+ * 如 80 删成 8 不在 50–95 内就永远删不掉）。
+ * Enter/失焦提交并钳制到范围，Esc 还原，非法明说。
+ */
+function NumberField({ value, min, max, label, onCommit }: {
+  value: number; min: number; max: number; label: string;
+  onCommit: (v: number) => void;
+}) {
+  const [draft, setDraft] = useState<string | null>(null);
+  const s = useAppStore();
+  const commit = () => {
+    if (draft === null) return;
+    const v = Number(draft);
+    setDraft(null);
+    if (!draft.trim() || !Number.isFinite(v)) {
+      s.showNotice(`${label}没改：填 ${min}–${max} 之间的数字`);
+      return;
+    }
+    const clamped = Math.max(min, Math.min(max, Math.round(v)));
+    if (clamped !== v) s.showNotice(`${label}已调整到 ${clamped}（范围 ${min}–${max}）`);
+    if (clamped !== value) onCommit(clamped);
+  };
+  return (
+    <input
+      type="number" min={min} max={max} aria-label={label}
+      value={draft ?? String(value)}
+      onChange={(e) => setDraft(e.target.value)}
+      onBlur={commit}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+          e.preventDefault(); commit();
+        }
+        if (e.key === 'Escape') { e.stopPropagation(); setDraft(null); }
+      }}
+    />
+  );
+}
+
 /** 关于页：检查更新/通道/更新源（sidecar /api/update/*，单文件同口径） */
 function UpdateRows() {
   const s = useAppStore();
@@ -186,6 +232,18 @@ function UpdateRows() {
   const [channel, setChannel] = useState(s.health?.channel ?? 'stable');
   const [repo, setRepo] = useState('');
   const [confirm, setConfirm] = useState<string | null>(null);
+  const saveRepo = () => {
+    const v = repo.trim();
+    if (!/^[\w.-]+\/[\w.-]+$/.test(v)) {
+      s.showNotice('更新源格式不对：填「用户名/仓库名」，如 zhangxuelin-91/memchain');
+      return;
+    }
+    api.setUpdateChannel({ repo: v })
+      .then(() => s.showNotice('更新源已保存，正在检查新版'))
+      .catch((e: unknown) => s.showNotice(
+        `更新源没保存：${e instanceof Error ? e.message : String(e)}`));
+  };
+  useEscape(() => setConfirm(null), { enabled: confirm !== null, capture: true });
   const check = async () => {
     setBusy(true);
     try {
@@ -200,8 +258,10 @@ function UpdateRows() {
         }));
       } else if (d.hasUpdate) setConfirm(d.latest ?? '');
       else s.showNotice(d.hint || `已是最新版 ${d.current}`);
-    } catch {
-      s.showNotice('预览版没有本地服务，软件版里可检查更新');
+    } catch (e) {
+      s.showNotice(s.conn === 'online'
+        ? `检查更新失败：${e instanceof Error ? e.message : String(e)}`
+        : '本地服务未连接，连上后再检查更新');
     } finally { setBusy(false); }
   };
   return (
@@ -217,10 +277,16 @@ function UpdateRows() {
         <select
           className="model-sel" value={channel}
           onChange={(e) => {
-            setChannel(e.target.value);
-            api.setUpdateChannel({ channel: e.target.value })
+            const prev = channel;
+            const next = e.target.value;
+            setChannel(next);
+            api.setUpdateChannel({ channel: next })
               .then((hint) => s.showNotice(hint || '通道已切换'))
-              .catch(() => s.showNotice('预览版没有本地服务，软件版里可切换通道'));
+              .catch((err: unknown) => {
+                setChannel(prev);
+                s.showNotice(`通道没切换成功，已保持原通道：${
+                  err instanceof Error ? err.message : String(err)}`);
+              });
           }}
         >
           <option value="stable">正式通道</option>
@@ -233,21 +299,16 @@ function UpdateRows() {
           <input
             placeholder="用户名/memchain" value={repo} style={{ width: 150 }}
             onChange={(e) => setRepo(e.target.value)}
-          />
-          <button
-            className="btn btn-line"
-            onClick={() => {
-              if (!repo.trim()) { s.showNotice('先填仓库名，如 用户名/memchain'); return; }
-              api.setUpdateChannel({ repo: repo.trim() })
-                .then(() => s.showNotice('更新源已保存，正在检查新版'))
-                .catch(() => s.showNotice('预览版没有本地服务，软件版里可设置更新源'));
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && !e.nativeEvent.isComposing) saveRepo();
             }}
-          >保存</button>
+          />
+          <button className="btn btn-line" onClick={saveRepo}>保存</button>
         </span>
       </div>
       {confirm !== null && (
-        <div className="mc-dlg">
-          <div className="mc-card">
+        <div className="mc-dlg" onClick={() => setConfirm(null)}>
+          <div className="mc-card" onClick={(e) => e.stopPropagation()}>
             <h3>发现新版本 {confirm}（当前 {s.health?.version ?? ''}），现在更新？数据保留，更新后刷新即新版。</h3>
             <div className="mc-btns">
               <button className="mc-cancel" onClick={() => setConfirm(null)}>暂不更新</button>
@@ -427,6 +488,30 @@ export default function App() {
     return () => clearInterval(iv);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [s.conn, installerDismissed]);
+  // 自动化任务触发提醒：每 30 秒轮询 core fires（轮询本身也
+  // 触发 tick），新触发弹通知；已看位置存 localStorage，界面
+  // 关着期间触发的（6 小时内）回来补弹一次，不重复弹。
+  useEffect(() => {
+    if (s.conn !== 'online') return;
+    const KEY = 'memchain-task-fires-seen';
+    let since = 0;
+    try { since = Number(localStorage.getItem(KEY)) || 0; } catch { /* 存不了就只看本会话 */ }
+    since = Math.max(since, Date.now() - 6 * 3_600_000);
+    const tick = () => {
+      api.listTaskFires(since).then((fires) => {
+        if (!fires.length) return;
+        since = Math.max(since, ...fires.map((f) => f.firedAt));
+        try { localStorage.setItem(KEY, String(since)); } catch { /* 同上 */ }
+        s.showNotice(fires.length === 1
+          ? `自动化任务到点：${fires[0].title}`
+          : `自动化任务到点 ${fires.length} 条：${fires.map((f) => f.title).join('、')}`);
+      }).catch(() => { /* 轮询失败静默，下轮再试 */ });
+    };
+    tick();
+    const iv = setInterval(tick, 30_000);
+    return () => clearInterval(iv);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [s.conn]);
   // 设置→关于手动检查发现大改：强制弹窗（不看「稍后」记录）
   useEffect(() => {
     const onInstaller = (e: Event) => {
@@ -466,10 +551,34 @@ export default function App() {
     return () => document.removeEventListener('keydown', onKey);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedIds, session?.id, session?.title]);
+  useEscape(() => {
+    if (installerDlg) return; // 更新弹窗自己的 Esc（稍后）处理
+    if (confirmFull) { setConfirmFull(false); return; }
+    if (bulkDelete) { setBulkDelete(false); return; }
+    if (deleteId) { setDeleteId(null); return; }
+    if (textDlg) { setTextDlg(null); return; }
+    if (scopeDlg) { setScopeDlg(null); return; }
+    if (sharePanel) { setSharePanel(null); return; }
+    if (tableId) { setTableId(null); return; }
+    if (ctxMenu) { setCtxMenu(null); return; }
+    if (bulkMenu) { setBulkMenu(null); return; }
+    if (s.panel) { s.setPanel(null); return; }
+    if (s.settingsOpen) { s.setSettingsOpen(false); return; }
+    if (s.consoleOpen) { s.setConsoleOpen(false); return; }
+    if (drawer) { setDrawer(null); return; }
+    if (selectedIds.length) { setSelectedIds([]); }
+  });
   const submitTextDlg = () => {
     if (!textDlg) return;
+    if ((textDlg.kind === 'feedback' || textDlg.kind === 'rename')
+      && !dlgText.trim()) {
+      s.showNotice(textDlg.kind === 'feedback'
+        ? '先写一句反馈再保存，或点取消'
+        : '对话标题不能为空，填一个标题或点取消');
+      return;
+    }
     if (textDlg.kind === 'feedback') {
-      if (dlgText.trim()) s.addFeedback(dlgText.trim());
+      s.addFeedback(dlgText.trim());
     } else if (textDlg.kind === 'goal') void s.setGoal(dlgText.trim());
     else if (textDlg.kind === 'rename') void s.renameSession(textDlg.sessionId, dlgText);
     else if (textDlg.kind === 'workpath') void s.setWorkPath(textDlg.sessionId, dlgText.trim());
@@ -491,11 +600,11 @@ export default function App() {
         </div>
         <div className="set-group">常规</div>
         <div className="set-row">
-          <div className="info"><b>界面语言</b><p>偏好保存在本机；界面文案当前为简体中文</p></div>
+          <div className="info"><b>界面语言</b><p>偏好保存在本机；界面文案当前为简体中文，选 English 暂不切换界面语言</p></div>
           <select className="model-sel" value={s.prefs.language}
             onChange={(e) => s.setPref('language', e.target.value as 'zh-CN' | 'en')}>
             <option value="zh-CN">简体中文</option>
-            <option value="en">English</option>
+            <option value="en">English（界面暂为简体中文）</option>
           </select>
         </div>
         <div className="set-row">
@@ -508,13 +617,14 @@ export default function App() {
         </div>
         <div className="set-group">会话</div>
         <div className="set-row">
-          <div className="info"><b>会话日志上传</b><p>随反馈上传会话日志用于改进；关闭后仅本地保存</p></div>
-          <button className={`switch${s.prefs.sessionLogUpload ? ' on' : ''}`}
+          <div className="info"><b>会话日志上传</b><p>偏好先保存；当前版本反馈只存本机、不上传，此开关暂未接入执行</p></div>
+          <button role="switch" aria-checked={s.prefs.sessionLogUpload}
+            className={`switch${s.prefs.sessionLogUpload ? ' on' : ''}`}
             aria-label="会话日志上传开关"
             onClick={() => s.setPref('sessionLogUpload', !s.prefs.sessionLogUpload)} />
         </div>
         <div className="set-row">
-          <div className="info"><b>遥测</b><p>仅反馈时上传，或完全关闭</p></div>
+          <div className="info"><b>遥测</b><p>偏好先保存；当前版本不上传遥测，此项暂未接入执行</p></div>
           <select className="model-sel" value={s.prefs.telemetry}
             onChange={(e) => s.setPref('telemetry', e.target.value as 'feedback' | 'disabled')}>
             <option value="feedback">仅反馈时</option>
@@ -588,34 +698,26 @@ export default function App() {
         <PluginsPanel />
         <div className="set-group">Agent Loop</div>
         <div className="set-row">
-          <div className="info"><b>并行工具调用上限</b><p>一轮内最多同时执行的工具数（1–16）</p></div>
-          <input type="number" min={1} max={16} value={s.prefs.parallelCap}
-            onChange={(e) => {
-              const v = Number(e.target.value);
-              if (v >= 1 && v <= 16) s.setPref('parallelCap', v);
-            }} />
+          <div className="info"><b>并行工具调用上限</b><p>一轮内最多同时执行的工具数（1–16）；偏好先保存，暂未接入执行</p></div>
+          <NumberField value={s.prefs.parallelCap} min={1} max={16} label="并行工具调用上限"
+            onCommit={(v) => s.setPref('parallelCap', v)} />
         </div>
         <div className="set-row">
-          <div className="info"><b>单轮最大步数</b><p>超过后暂停并汇报（5–500）</p></div>
-          <input type="number" min={5} max={500} value={s.prefs.maxSteps}
-            onChange={(e) => {
-              const v = Number(e.target.value);
-              if (v >= 5 && v <= 500) s.setPref('maxSteps', v);
-            }} />
+          <div className="info"><b>单轮最大步数</b><p>超过后暂停并汇报（5–500）；偏好先保存，暂未接入执行</p></div>
+          <NumberField value={s.prefs.maxSteps} min={5} max={500} label="单轮最大步数"
+            onCommit={(v) => s.setPref('maxSteps', v)} />
         </div>
         <div className="set-group">Shell</div>
         <div className="set-row">
-          <div className="info"><b>命令超时（秒）</b><p>超时自动终止（10–3600）</p></div>
-          <input type="number" min={10} max={3600} value={s.prefs.shellTimeoutSec}
-            onChange={(e) => {
-              const v = Number(e.target.value);
-              if (v >= 10 && v <= 3600) s.setPref('shellTimeoutSec', v);
-            }} />
+          <div className="info"><b>命令超时（秒）</b><p>超时自动终止（10–3600）；偏好先保存，暂未接入执行</p></div>
+          <NumberField value={s.prefs.shellTimeoutSec} min={10} max={3600} label="命令超时"
+            onCommit={(v) => s.setPref('shellTimeoutSec', v)} />
         </div>
         <div className="set-group">Web Search</div>
         <div className="set-row">
-          <div className="info"><b>启用联网搜索</b><p>偏好存本机</p></div>
-          <button className={`switch${s.prefs.webSearchEnabled ? ' on' : ''}`}
+          <div className="info"><b>启用联网搜索</b><p>偏好先保存；联网搜索暂未接入执行，开启也不会联网</p></div>
+          <button role="switch" aria-checked={s.prefs.webSearchEnabled}
+            className={`switch${s.prefs.webSearchEnabled ? ' on' : ''}`}
             aria-label="联网搜索开关"
             onClick={() => s.setPref('webSearchEnabled', !s.prefs.webSearchEnabled)} />
         </div>
@@ -630,27 +732,26 @@ export default function App() {
         </div>
         <div className="set-group">记忆引擎（内置）</div>
         <div className="set-row">
-          <div className="info"><b>自动沉淀记忆点</b><p>对话后自动提炼关键点并打 TAG</p></div>
-          <button className={`switch${s.prefs.memoryWrite ? ' on' : ''}`}
+          <div className="info"><b>自动沉淀记忆点</b><p>对话后自动提炼关键点并打 TAG；关闭后不再自动提炼（手动压缩仍可用）</p></div>
+          <button role="switch" aria-checked={s.prefs.memoryWrite}
+            className={`switch${s.prefs.memoryWrite ? ' on' : ''}`}
             aria-label="自动沉淀开关"
             onClick={() => s.setPref('memoryWrite', !s.prefs.memoryWrite)} />
         </div>
         <div className="set-row">
-          <div className="info"><b>SLC 压缩阈值（%）</b><p>上下文占用超过阈值触发降级压缩（50–95）</p></div>
-          <input type="number" min={50} max={95} value={s.prefs.slcThreshold}
-            onChange={(e) => {
-              const v = Number(e.target.value);
-              if (v >= 50 && v <= 95) s.setPref('slcThreshold', v);
-            }} />
+          <div className="info"><b>SLC 压缩阈值（%）</b><p>上下文占用超过阈值触发降级压缩（50–95）；偏好先保存，暂未接入执行</p></div>
+          <NumberField value={s.prefs.slcThreshold} min={50} max={95} label="SLC 压缩阈值"
+            onCommit={(v) => s.setPref('slcThreshold', v)} />
         </div>
         <div className="set-row">
-          <div className="info"><b>因果预取</b><p>命中节点后沿因果指针预加载相邻节点</p></div>
-          <button className={`switch${s.prefs.memoryPrefetch ? ' on' : ''}`}
+          <div className="info"><b>因果预取</b><p>命中节点后沿因果指针预加载相邻节点；偏好先保存，暂未接入执行</p></div>
+          <button role="switch" aria-checked={s.prefs.memoryPrefetch}
+            className={`switch${s.prefs.memoryPrefetch ? ' on' : ''}`}
             aria-label="因果预取开关"
             onClick={() => s.setPref('memoryPrefetch', !s.prefs.memoryPrefetch)} />
         </div>
         <div className="set-row">
-          <div className="info"><b>回收顺序</b><p>空间不足时先舍弃谁</p></div>
+          <div className="info"><b>回收顺序</b><p>空间不足时先舍弃谁；偏好先保存，暂未接入执行</p></div>
           <select className="model-sel" value={s.prefs.memoryRecycle}
             onChange={(e) => s.setPref('memoryRecycle',
               e.target.value as 'rag-first' | 'oldest-first')}>
@@ -704,7 +805,7 @@ export default function App() {
           className="icon-btn" id="menuBtn" aria-label="打开对话列表"
           aria-expanded={drawer === 'left'}
           onClick={() => setDrawer(drawer === 'left' ? null : 'left')}
-        >☰</button>
+        >{IconMenu}</button>
         <div className="logo" data-tauri-drag-region="">
           <div data-tauri-drag-region="">
             <div className="name" data-tauri-drag-region="">Mem<span className="gray">Cha<span className="idot">ı</span>n</span></div>
@@ -725,7 +826,7 @@ export default function App() {
           <span className="pname">
             {s.multi.enabled ? '多智能体协同' : slotModelName(s.modelId)}
           </span>
-          <span className="chev">▾</span>
+          <span className="chev">{IconChevronD}</span>
         </button>
         <button
           className="icon-btn" id="memBtn" aria-label="打开记忆栏"
@@ -834,9 +935,8 @@ export default function App() {
                 URL.revokeObjectURL(a.href);
                 s.showNotice(`对话已导出（${msgs.length} 条）`);
               } else if (action === 'copy') {
-                navigator.clipboard?.writeText(msgs[i]?.text ?? '')
-                  .then(() => s.showNotice('已复制'))
-                  .catch(() => s.showNotice('复制失败，手动选中文字复制吧'));
+                void copyText(msgs[i]?.text ?? '').then((ok) => s.showNotice(
+                  ok ? '已复制' : '复制失败，手动选中文字复制吧'));
               } else {
                 const lastUser = [...msgs.slice(0, i)].reverse()
                   .find((m) => m.role === 'user');
@@ -890,6 +990,9 @@ export default function App() {
               ? `${session.title}\n${session.messages.slice(-8)
                 .map((m) => m.text).join('\n').slice(-1500)}`
               : ''}
+            onOpenModelSettings={() => {
+              s.setSettingsSection('models'); s.setSettingsOpen(true);
+            }}
             onFork={() => {
               if (s.activeId) void s.newChildSession(s.activeId);
               else s.showNotice('暂无对话可分支，先新建一个对话。');
@@ -949,6 +1052,7 @@ export default function App() {
           onBack={() => s.setConsoleOpen(false)}
           onSelectNode={s.selectNode}
           onSemanticEdit={s.semanticEdit}
+          onNotice={s.showNotice}
           onCreateNode={s.createNode}
           onUpdateNode={s.updateNode}
           onDeleteNode={s.deleteNode}
@@ -1005,7 +1109,7 @@ export default function App() {
               <button
                 className="set-close" aria-label="关闭"
                 onClick={() => s.setPanel(null)}
-              >✕</button>
+              >{IconClose}</button>
             </div>
             {s.panel === 'team' && <TeamPanel />}
             {s.panel === 'plugins' && <PluginsPanel />}
@@ -1032,9 +1136,9 @@ export default function App() {
             <hr />
             <button onClick={() => {
               setCtxMenu(null);
-              navigator.clipboard?.writeText(menuSession.id)
-                .then(() => s.showNotice(`Session ID 已复制：${menuSession.id}`))
-                .catch(() => s.showNotice(`Session ID：${menuSession.id}`));
+              void copyText(menuSession.id).then((ok) => s.showNotice(
+                ok ? `Session ID 已复制：${menuSession.id}`
+                  : `复制失败，Session ID：${menuSession.id}`));
             }}><span className="ic">{IconCopy}</span>复制 Session ID</button>
             <button onClick={() => {
               setCtxMenu(null);
@@ -1110,7 +1214,12 @@ export default function App() {
             />
             <div className="mc-btns">
               <button className="mc-cancel" onClick={() => setTextDlg(null)}>取消</button>
-              <button className="mc-ok" onClick={submitTextDlg}>保存</button>
+              <button
+                className="mc-ok" onClick={submitTextDlg}
+                disabled={(textDlg.kind === 'feedback'
+                  || textDlg.kind === 'rename') && !dlgText.trim()}
+              >{(textDlg.kind === 'goal' || textDlg.kind === 'workpath')
+                && !dlgText.trim() ? '清除' : '保存'}</button>
             </div>
           </div>
         </div>
@@ -1141,8 +1250,8 @@ export default function App() {
       )}
 
       {confirmFull && (
-        <div className="mc-dlg">
-          <div className="mc-card">
+        <div className="mc-dlg" onClick={() => setConfirmFull(false)}>
+          <div className="mc-card" onClick={(e) => e.stopPropagation()}>
             <h3>开启完全权限？Agent 将可读写任意文件、执行命令且不再逐项询问，误操作可能损坏或泄露数据。请确认你了解风险。</h3>
             <div className="mc-btns">
               <button className="mc-cancel" onClick={() => setConfirmFull(false)}>已取消，权限不变</button>
@@ -1196,13 +1305,17 @@ export default function App() {
               setBulkMenu(null);
               const ids = selectedIds.filter((id) =>
                 !s.sessions.find((x) => x.id === id)?.archived);
+              if (!ids.length) {
+                s.showNotice('已选对话都已归档，不用重复归档');
+                return;
+              }
               void (async () => {
                 for (const id of ids) await s.toggleArchive(id);
                 setSelectedIds([]);
                 s.showNotice(`已批量归档 ${ids.length} 个对话`);
               })();
             }}>
-              <span className="ic">{IconArchive}</span>批量归档（{selectedIds.length} 个）
+              <span className="ic">{IconArchive}</span>批量归档
             </button>
             <button className="danger" onClick={() => {
               setBulkMenu(null); setBulkDelete(true);
@@ -1227,8 +1340,13 @@ export default function App() {
                 const ids = [...selectedIds];
                 setBulkDelete(false); setSelectedIds([]);
                 void (async () => {
-                  for (const id of ids) await s.removeSession(id);
-                  s.showNotice(`已批量删除 ${ids.length} 个对话`);
+                  let done = 0;
+                  for (const id of ids) {
+                    if (await s.removeSession(id)) done++;
+                  }
+                  s.showNotice(done === ids.length
+                    ? `已批量删除 ${done} 个对话`
+                    : `已删除 ${done} 个，${ids.length - done} 个没删掉（原因见上方提示）`);
                 })();
               }}>删除</button>
             </div>

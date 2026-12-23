@@ -3,6 +3,7 @@
 // 行内代码/粗斜体/删除线/链接/图片；链接与图片只放行 http(s)（图片另放
 // data:image），javascript: 等协议降级为纯文字。
 import { Fragment, type ReactNode } from 'react';
+import { copyText } from './ui';
 
 const SAFE_LINK = /^(https?:\/\/|mailto:)/i;
 const SAFE_IMG = /^(https?:\/\/|data:image\/)/i;
@@ -136,9 +137,8 @@ export function Markdown({ text }: { text: string }): ReactNode {
               type="button"
               onClick={(e) => {
                 const btn = e.currentTarget;
-                navigator.clipboard?.writeText(code)
-                  .then(() => { btn.textContent = '已复制'; })
-                  .catch(() => { btn.textContent = '复制失败'; })
+                void copyText(code)
+                  .then((ok) => { btn.textContent = ok ? '已复制' : '复制失败'; })
                   .finally(() => setTimeout(() => { btn.textContent = '复制'; }, 1500));
               }}
             >复制</button>

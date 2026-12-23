@@ -16,11 +16,16 @@
 pub mod error;
 pub mod exec;
 pub mod sandbox;
+pub mod schedule;
 pub mod slc;
 
 pub use error::{CoreError, CoreResult};
 pub use exec::{ExecOutput, DEFAULT_TIMEOUT, MAX_OUTPUT_BYTES, MAX_TIMEOUT};
-pub use sandbox::{FileEntry, PermissionMode, Sandbox, MAX_READ_BYTES};
+pub use sandbox::{
+    relativize_to_workspace, scrub_verbatim_text, strip_verbatim_str, FileEntry, PermissionMode,
+    Sandbox, MAX_READ_BYTES,
+};
+pub use schedule::{latest_at_or_before, next_after, parse_rule, Rule};
 pub use slc::{
     classify, classify_index, plan_reclaim, ItemKind, Layer, MemoryItem, ReclaimAction,
     ReclaimPlan, SlcConfig,

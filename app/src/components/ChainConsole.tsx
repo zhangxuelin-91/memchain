@@ -4,7 +4,8 @@ import { useMemo, useRef, useState } from 'react';
 import {
   KIND_COLOR, kindClass, type MemoryNode, type ModelOption, type NodeKind,
 } from '../lib/types';
-import { IconChain, IconScope } from './icons';
+import { IconChain, IconClose, IconScope } from './icons';
+import { useEscape } from '../lib/ui';
 
 /** 图例横排：与节点 9 色一一对应 */
 export function KindLegend() {
@@ -89,10 +90,17 @@ export function MemoryTree({ nodes, selectedId, onSelect }: MemoryTreeProps) {
         const kind = kindClass(n);
         return (
           <div
-            key={n.id}
+            key={n.id} role="button" tabIndex={0}
+            aria-label={`记忆节点 ${n.title}`}
             className={`node${depth > 0 ? ' tree-kid' : ''}${n.id === selectedId ? ' sel' : ''}`}
             style={{ marginLeft: depth * 18 }}
             onClick={() => onSelect?.(n.id)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault();
+                onSelect?.(n.id);
+              }
+            }}
           >
             <span
               className="pt"
@@ -115,7 +123,7 @@ export function MemoryTree({ nodes, selectedId, onSelect }: MemoryTreeProps) {
                 <span className="src">{n.source || n.kind}</span>
                 <span>重要度 {n.score || 50}</span>
               </div>
-              <div className="impbar"><i style={{ width: `${n.score || 50}%` }} /></div>
+              <div className="impbar"><i style={{ width: `${Math.max(0, Math.min(100, n.score || 50))}%` }} /></div>
             </div>
           </div>
         );
@@ -150,7 +158,7 @@ export function SemanticEditBox({ models, disabled = false, onSubmit }: Semantic
     <div className="graph-composer">
       <div className="gc-label">语义修改这条记忆（选模型或本地规则）</div>
       <select
-        title="选择模型做语义修改" value={modelId}
+        title="选择模型做语义修改" value={modelId} disabled={disabled || busy}
         onChange={(e) => setModelId(e.target.value)}
       >
         <option value="">本地规则</option>
@@ -162,7 +170,8 @@ export function SemanticEditBox({ models, disabled = false, onSubmit }: Semantic
       </select>
       <input
         placeholder="选中节点后输入指令，如：把预算改成 3000 元 / 补充：已验证通过"
-        value={text} onChange={(e) => setText(e.target.value)}
+        value={text} disabled={disabled || busy}
+        onChange={(e) => setText(e.target.value)}
         onKeyDown={(e) => {
           if (e.key === 'Enter' && !e.nativeEvent.isComposing) void submit();
         }}
@@ -179,13 +188,14 @@ export function SemanticEditBox({ models, disabled = false, onSubmit }: Semantic
 export function NodeTableModal({ nodes, title, onClose }: {
   nodes: MemoryNode[]; title?: string; onClose: () => void;
 }){
+  useEscape(onClose, { capture: true });
   const tagOf = tagIndexMap(nodes);
   return (
     <div className="mask show" id="tableMask" onClick={onClose}>
       <div className="modal panel-modal" onClick={(e) => e.stopPropagation()}>
         <div style={{ display: 'flex', alignItems: 'center' }}>
           <h2 style={{ flex: 1 }}>纵横表{title ? ` · ${title}` : ''}</h2>
-          <button className="set-close" aria-label="关闭" onClick={onClose}>✕</button>
+          <button className="set-close" aria-label="关闭" onClick={onClose}>{IconClose}</button>
         </div>
         <div id="tableBody" style={{ overflowX: 'auto' }}>
           {nodes.length ? (
@@ -396,6 +406,7 @@ export interface ChainConsoleProps {
   sessionTitle?: string;
   goal?: string;
   onBack?: () => void;
+  onNotice?: (text: string) => void;
   onSelectNode?: (id: string) => void;
   onSemanticEdit?: SemanticEditBoxProps['onSubmit'];
   onExportSnapshot?: () => void;
@@ -413,13 +424,23 @@ export default function ChainConsole(p: ChainConsoleProps) {
   const [sideTab, setSideTab] = useState<
     'detail' | 'hints' | 'mistakes' | 'log'>('detail');
   const [hintText, setHintText] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const [editError, setEditError] = useState<string | null>(null);
+  // Esc 返回对话（纵横表打开时其 capture 先关表）
+  useEscape(() => p.onBack?.(), { enabled: !tableOpen, capture: true });
   const [edit, setEdit] = useState<{ id: string; title: string; body: string; kind: string } | null>(null);
   const sel = p.nodes.find((n) => n.id === p.selectedId) ?? null;
   const hints = p.nodes.filter((n) => n.kind.includes('Hint'));
   const mistakes = p.nodes.filter((n) => n.mistake || n.kind.includes('记错'));
   const tagOf = tagIndexMap(p.nodes);
   /** 点任意节点（图谱/树/Hints/记错本/Log）都同步切到 Detail 页签看该节点 */
-  const selectNode = (id: string) => { p.onSelectNode?.(id); setSideTab('detail'); };
+  const selectNode = (id: string) => {
+    p.onSelectNode?.(id);
+    setSideTab('detail');
+    setConfirmDelete(false);
+    setEditError(null);
+  };
   const tagCount = p.nodes.filter((n) => n.kind.includes('TAG')).length;
   const ragCount = p.nodes.filter((n) => n.kind.includes('RAG')).length;
   const last = p.nodes[p.nodes.length - 1];
@@ -428,12 +449,32 @@ export default function ChainConsole(p: ChainConsoleProps) {
       : { id: sel.id, title: sel.title, body: sel.body, kind: sel.kind })
     : null;
 
+  const saveEdit = async () => {
+    if (!sel || !editState || busy) return;
+    if (!editState.title.trim()) {
+      setEditError('节点标题不能为空，填一个标题再保存（不会用旧标题冒充已保存）。');
+      return;
+    }
+    setEditError(null);
+    await runBusy(() => p.onUpdateNode?.(sel.id, {
+      title: editState.title.trim(),
+      body: editState.body, kind: editState.kind,
+    }) ?? Promise.resolve());
+  };
+  const runBusy = async (fn: () => Promise<unknown>) => {
+    if (busy) return;
+    setBusy(true);
+    try { await fn(); } finally { setBusy(false); }
+  };
   const injectHint = async () => {
     const v = hintText.trim();
-    if (!v) return;
-    if (await p.onCreateNode?.({
-      title: v.slice(0, 18), body: v, kind: 'Hint 提示', parent: p.selectedId ?? null,
-    })) setHintText('');
+    if (!v || busy) return;
+    await runBusy(async () => {
+      if (await p.onCreateNode?.({
+        title: v.slice(0, 18), body: v, kind: 'Hint 提示',
+        parent: p.selectedId ?? null,
+      })) setHintText('');
+    });
   };
 
   return (
@@ -447,20 +488,27 @@ export default function ChainConsole(p: ChainConsoleProps) {
         </span>
         <span style={{ flex: 1 }} />
         <button
-          className="chip-btn"
-          onClick={() => void p.onCreateNode?.({
-            title: '新探索方向', kind: 'Intent 方向', parent: sel?.id ?? last?.id ?? null,
-          })}
+          className="chip-btn" disabled={busy}
+          onClick={() => void runBusy(() => p.onCreateNode?.({
+            title: '新探索方向', kind: 'Intent 方向',
+            parent: sel?.id ?? last?.id ?? null,
+          }) ?? Promise.resolve())}
         >＋ Intent</button>
         <button className="chip-btn" onClick={() => setSideTab('hints')}>Hint</button>
         <button
-          className="chip-btn"
+          className="chip-btn" disabled={busy}
+          title="添加目标节点（已有目标时选中它）"
           onClick={() => {
-            if (p.nodes.some((n) => n.kind.includes('目标'))) return;
-            void p.onCreateNode?.({
+            const goalNode = p.nodes.find((n) => n.kind.includes('目标'));
+            if (goalNode) {
+              selectNode(goalNode.id);
+              p.onNotice?.(`已有目标节点「${goalNode.title}」，已为你选中，可在右侧编辑`);
+              return;
+            }
+            void runBusy(() => p.onCreateNode?.({
               title: p.goal || '完成目标', body: '会话目标达成点',
               kind: '目标', parent: last?.id ?? null,
-            });
+            }) ?? Promise.resolve());
           }}
         >Complete</button>
         <button className="chip-btn" onClick={() => setTableOpen(true)}>纵横表</button>
@@ -497,7 +545,16 @@ export default function ChainConsole(p: ChainConsoleProps) {
                       <label>标题</label>
                       <input
                         value={editState.title}
-                        onChange={(e) => setEdit({ ...editState, title: e.target.value })}
+                        onChange={(e) => {
+                          setEdit({ ...editState, title: e.target.value });
+                          setEditError(null);
+                        }}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                            e.preventDefault();
+                            void saveEdit();
+                          }
+                        }}
                       />
                       <label>内容</label>
                       <textarea
@@ -529,24 +586,46 @@ export default function ChainConsole(p: ChainConsoleProps) {
                       <b>{p.nodes.find((n) => n.id === sel.parent)?.title.slice(0, 20)
                         ?? '—（链首）'}</b>
                     </div>
+                    {editError && (
+                      <div className="form-err" role="alert">{editError}</div>
+                    )}
                     <div style={{ display: 'flex', gap: 9, marginTop: 16, flexWrap: 'wrap' }}>
                       <button
                         className="btn primary" style={{ padding: 11 }}
-                        onClick={() => void p.onUpdateNode?.(sel.id, {
-                          title: editState.title.trim() || sel.title,
-                          body: editState.body, kind: editState.kind,
-                        })}
-                      >保存</button>
+                        disabled={busy}
+                        onClick={() => void saveEdit()}
+                      >{busy ? '处理中…' : '保存'}</button>
                       <button
                         className="btn ghost" style={{ padding: 11 }}
-                        onClick={() => void p.onCreateNode?.({
+                        disabled={busy}
+                        onClick={() => void runBusy(() => p.onCreateNode?.({
                           title: '新方向', kind: 'Intent 方向', parent: sel.id,
-                        })}
+                        }) ?? Promise.resolve())}
                       >加子节点</button>
-                      <button
-                        className="btn ghost" style={{ padding: 11, color: '#c62f3b' }}
-                        onClick={() => void p.onDeleteNode?.(sel.id)}
-                      >删除</button>
+                      {confirmDelete ? (
+                        <>
+                          <button
+                            className="btn ghost" style={{ padding: 11 }}
+                            disabled={busy}
+                            onClick={() => setConfirmDelete(false)}
+                          >取消删除</button>
+                          <button
+                            className="mc-danger" style={{ padding: 11 }}
+                            disabled={busy}
+                            onClick={() => void runBusy(async () => {
+                              if (await p.onDeleteNode?.(sel.id)) {
+                                setConfirmDelete(false);
+                              }
+                            })}
+                          >确认删除（不能恢复）</button>
+                        </>
+                      ) : (
+                        <button
+                          className="btn ghost" style={{ padding: 11, color: '#c62f3b' }}
+                          disabled={busy}
+                          onClick={() => setConfirmDelete(true)}
+                        >删除</button>
+                      )}
                     </div>
                   </div>
                 </div>
@@ -570,8 +649,13 @@ export default function ChainConsole(p: ChainConsoleProps) {
               )}
               {hints.map((h) => (
                 <div
-                  className="hint-item" key={h.id}
+                  className="hint-item" key={h.id} role="button" tabIndex={0}
                   onClick={() => selectNode(h.id)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault(); selectNode(h.id);
+                    }
+                  }}
                 >
                   <b className="ic-inline">{IconScope} {tagLabel(tagOf, h.id)} · {h.title}</b>
                   <p style={{ color: 'var(--muted)', marginTop: 5 }}>{h.body}</p>
@@ -585,7 +669,10 @@ export default function ChainConsole(p: ChainConsoleProps) {
                     if (e.key === 'Enter' && !e.nativeEvent.isComposing) void injectHint();
                   }}
                 />
-                <button onClick={() => void injectHint()}>注入</button>
+                <button
+                  disabled={busy || !hintText.trim()}
+                  onClick={() => void injectHint()}
+                >{busy ? '注入中…' : '注入'}</button>
               </div>
             </div>
           )}
@@ -597,8 +684,13 @@ export default function ChainConsole(p: ChainConsoleProps) {
               )}
               {mistakes.map((n) => (
                 <div
-                  className="hint-item" key={n.id}
+                  className="hint-item" key={n.id} role="button" tabIndex={0}
                   onClick={() => selectNode(n.id)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault(); selectNode(n.id);
+                    }
+                  }}
                 >
                   <b>{tagLabel(tagOf, n.id)} · {n.title}
                     <span className="mem-badge" title="曾记错已纠正">!</span></b>
@@ -613,8 +705,13 @@ export default function ChainConsole(p: ChainConsoleProps) {
               {p.nodes.length === 0 && <div className="empty">暂无节点日志</div>}
               {p.nodes.map((n) => (
                 <div
-                  className="log-item" key={n.id}
+                  className="log-item" key={n.id} role="button" tabIndex={0}
                   onClick={() => selectNode(n.id)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault(); selectNode(n.id);
+                    }
+                  }}
                 >
                   <span className={`log-dot${n.kind.includes('RAG') ? ' rag' : ''}`} />
                   <div style={{ minWidth: 0 }}>

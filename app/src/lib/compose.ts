@@ -106,7 +106,11 @@ export function composeStoredText(
   const parts = [text.trim()];
   for (const a of attachments) {
     if (a.kind === 'image') {
-      parts.push(`【图片附件：${a.name}（${fmtSize(a.size)}）】`);
+      // 存进工作区时标记带相对路径，刷新后展示层按路径回读重显；
+      // 没存下（权限/失败）只留名字标记，界面如实只显示文字
+      parts.push(a.savedPath
+        ? `【图片附件：${a.name}（${fmtSize(a.size)}）· ${a.savedPath}】`
+        : `【图片附件：${a.name}（${fmtSize(a.size)}）】`);
     } else {
       // 围栏比正文里最长反引号串再长一截，避免提前闭合
       const longest = Math.max(0, ...[...(a.content ?? '')
@@ -142,4 +146,24 @@ export function splitMessageBlocks(
       : { title: chunk.slice(0, nl), body: chunk.slice(nl + 1) });
   }
   return { head: chunks[0] ?? '', folds };
+}
+
+export interface ImageAttachmentRef { name: string; path: string }
+
+/**
+ * 从消息文本提取带路径的图片附件标记（展示层回读重显），
+ * 并把标记从正文摘掉；无路径的旧标记原样保留文字。
+ */
+export function extractImageAttachments(
+  text: string,
+): { text: string; images: ImageAttachmentRef[] } {
+  const images: ImageAttachmentRef[] = [];
+  const stripped = text.replace(
+    /【图片附件：([^\n】]*?)（[\d.]+ ?(?:B|KB|MB)）· ([^\n】]+)】/g,
+    (_m, name: string, path: string) => {
+      images.push({ name, path: path.trim() });
+      return '';
+    },
+  );
+  return { text: stripped.replace(/\n{3,}/g, '\n\n').trim(), images };
 }

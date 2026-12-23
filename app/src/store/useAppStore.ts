@@ -182,7 +182,7 @@ export interface AppState {
   renameSession: (id: string, title: string) => Promise<void>;
   togglePin: (id: string) => Promise<void>;
   toggleArchive: (id: string) => Promise<void>;
-  removeSession: (id: string) => Promise<void>;
+  removeSession: (id: string) => Promise<boolean>;
   /** 新建子对话（继承父会话记忆语义，parent 落库） */
   newChildSession: (parentId: string) => Promise<void>;
   setWorkPath: (id: string, workPath: string) => Promise<void>;
@@ -561,11 +561,30 @@ export const useAppStore = create<AppState>()((set, get) => {
             showNotice(`引用展开失败，按原文发送：${errText(e)}`);
             return [] as MentionBlock[];
           });
+          // 图片附件先存工作区 attachments/（标记带相对路径，
+          // 刷新后回读重显）；存不下不挡发送，标记退回纯文字并明说
+          const ws = get().health?.workspace;
+          if (ws) {
+            for (const a of attachments) {
+              if (a.kind !== 'image' || !a.dataUrl) continue;
+              const safe = a.name.replace(/[\\/:*?"<>|]/g, '_');
+              const rel = `attachments/${Date.now()}-${safe}`;
+              try {
+                const saved = await api.writeFileBase64(`${ws}/${rel}`, a.dataUrl);
+                // 旧 core 不认 dataBase64 会写出空文件回 bytes=0，
+                // 不能把假路径写进标记（刷新后是张坏图）
+                if (!saved.bytes) throw new Error('核心版本太旧，不支持图片落盘');
+                a.savedPath = rel;
+              } catch (e) {
+                showNotice(
+                  `图片「${a.name}」没存进工作区（${errText(e)}），本轮照常发给模型，刷新后只剩文字标记`);
+              }
+            }
+          }
           const sendText = composeStoredText(
             text || '（见附件）', attachments, mentionBlocks);
           const userMeta = '刚刚';
           // 文本附件另存工作区 attachments/（右栏文件页可见）；存不下不挡发送
-          const ws = get().health?.workspace;
           if (ws) {
             for (const a of attachments) {
               if (a.kind !== 'text' || a.content == null) continue;
@@ -707,8 +726,9 @@ export const useAppStore = create<AppState>()((set, get) => {
             .catch((e) => showNotice(`回复没能落库：${errText(e)}`));
 
           // 5) 记忆沉淀：提炼落库后刷新右栏节点与 SLC 条
+          // 设置→连接器「自动沉淀记忆点」关闭时不自动提炼（手动压缩仍可用）
           try {
-            await api.extractMemory(sid);
+            if (get().prefs.memoryWrite) await api.extractMemory(sid);
             const nodes = await api.listNodes(sid);
             patchLocal(sid, (s) => ({ ...s, nodes }));
             refreshSlc();
@@ -840,18 +860,20 @@ export const useAppStore = create<AppState>()((set, get) => {
     setGoal: async (goal) => {
       const sid = get().activeId;
       if (!sid) { showNotice('先新建或选中一个对话，再设定目标。'); return; }
+      const prev = get().sessions.find((x) => x.id === sid)?.goal ?? '';
       patchLocal(sid, (s) => ({ ...s, goal }));
       try {
         await api.patchSession(sid, { goal });
         showNotice(goal ? '目标已设定' : '目标已清除');
       } catch (e) {
-        showNotice(`目标没保存：${errText(e)}`);
+        patchLocal(sid, (s) => ({ ...s, goal: prev }));
+        showNotice(`目标没保存，已恢复原目标：${errText(e)}`);
       }
     },
 
     renameSession: async (id, title) => {
       const t = title.trim();
-      if (!t) return;
+      if (!t) { showNotice('对话标题不能为空'); return; }
       patchLocal(id, (s) => ({ ...s, title: t }));
       try { await api.patchSession(id, { title: t }); }
       catch (e) { showNotice(`重命名没保存：${errText(e)}`); void get().refreshSessions(); }
@@ -895,7 +917,7 @@ export const useAppStore = create<AppState>()((set, get) => {
         await api.deleteSession(id);
       } catch (e) {
         showNotice(`删除失败：${errText(e)}`);
-        return;
+        return false;
       }
       const rest = get().sessions.filter((s) => s.id !== id)
         .map((s) => (s.parent === id ? { ...s, parent: null } : s));
@@ -920,6 +942,7 @@ export const useAppStore = create<AppState>()((set, get) => {
         if (next) await get().selectSession(next.id);
         else set({ activeId: null, selectedNodeId: null });
       }
+      return true;
     },
 
     newChildSession: async (parentId) => {
@@ -959,13 +982,14 @@ export const useAppStore = create<AppState>()((set, get) => {
     },
 
     setWorkPath: async (id, workPath) => {
+      const prev = get().sessions.find((x) => x.id === id)?.workPath ?? '';
       patchLocal(id, (s) => ({ ...s, workPath }));
       try {
         await api.patchSession(id, { workPath });
         showNotice(workPath ? `工作路径已设为 ${workPath}` : '工作路径已清除');
       } catch (e) {
-        showNotice(`工作路径没保存：${errText(e)}`);
-        void get().refreshSessions();
+        patchLocal(id, (s) => ({ ...s, workPath: prev }));
+        showNotice(`工作路径没保存，已恢复原路径：${errText(e)}`);
       }
     },
 
@@ -1010,7 +1034,7 @@ export const useAppStore = create<AppState>()((set, get) => {
       const prefs = { ...get().prefs, [key]: value };
       lsSet(LS.prefs, JSON.stringify(prefs));
       set({ prefs });
-      showNotice('设置已保存，下一次请求生效');
+      showNotice('设置已保存');
     },
     organizeShare: async (ids) => {
       const uniq = [...new Set(ids)];

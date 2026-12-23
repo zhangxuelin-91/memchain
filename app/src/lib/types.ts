@@ -228,8 +228,11 @@ export interface Attachment {
   /** 文本附件正文（截断后），发送时拼进消息并存入工作区 attachments/ */
   content?: string;
   truncated?: boolean;
-  /** 图片 data URL，仅本轮随消息发给模型（落库消息只留【图片附件：名】标记） */
+  /** 图片 data URL，本轮随消息发给模型；发送时另存工作区
+   *  attachments/，落库标记带 savedPath，刷新后按路径回读重显 */
   dataUrl?: string;
+  /** 图片已存入工作区的相对路径（attachments/…），发送时填 */
+  savedPath?: string;
 }
 
 /** @ 引用候选：会话 / 记忆节点 / 工作区文件，插入文本形如 @会话：标题 */
@@ -254,9 +257,21 @@ export interface FileList {
   path: string; workspace: string; mode: string; files: FileEntry[];
 }
 
-/** 自动化任务（右栏任务页，存 sidecar kv；调度执行尚未接，界面明说） */
+/** 自动化任务（右栏任务页；core 调度器按 rule 到点触发提醒） */
 export interface TaskItem {
   id: string; title: string; rule: string; enabled: boolean; createdAt: number;
+  /** 规则是否被调度器识别（认不出永不触发，界面明说） */
+  ruleOk?: boolean;
+  /** 下次触发时刻（停用/认不出/一次性已过为 null） */
+  nextRunAt?: number | null;
+  /** 上次计划触发时刻 / 实际弹出时刻 */
+  lastRunAt?: number; lastFiredAt?: number;
+}
+
+/** 自动化任务一次触发记录（core automation-fires） */
+export interface TaskFire {
+  id: string; taskId: string; title: string; rule: string;
+  slotAt: number; firedAt: number;
 }
 
 /** 团队镜像快照：队长经 /api/team/push 发布的只读工作区镜像 */

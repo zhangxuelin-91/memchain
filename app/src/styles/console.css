@@ -106,7 +106,6 @@
 .node .src{font-size:11px;color:var(--muted)}
 .msg .body,.msg .body *,#thread .msg p,.node .card p,.node .card b span,
 #memBody,#memTitle,.mem-body,pre,code,.code,textarea,input,[contenteditable="true"],
-.mc-card h3,.toast,#updateStatus{-webkit-user-select:text!important;user-select:text!important}
 /* v45: 节点颜色图例横排进控制台上方标题栏 */
 #graphLegend{position:static!important;left:16px;bottom:86px;background:none;border:none;border-radius:16px;box-shadow:none;padding:2px 2px 0;z-index:6;font-size:12px;line-height:1.5;transform:none!important;display:flex!important;flex-wrap:wrap;align-items:center;gap:5px 14px;flex-basis:100%;order:20}
 #graphLegend .lg-item{display:inline-flex;align-items:center;gap:6px;white-space:nowrap}
