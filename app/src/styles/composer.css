@@ -88,7 +88,8 @@
 #sendBtn.busy{opacity:.55}
 @media(max-width:720px){
   #optBtn{padding:7px 8px}
-  #optBtn .opt-t{display:none}
+  /* 只藏文字不藏图标：整段 display:none 会让优化按钮变空按钮看不见 */
+  #optBtn .opt-t{font-size:0;gap:0!important}
   #modelBtn{font-size:13.5px;max-width:36vw}
 }
 /* v51 语音录音态：波形+计时+方形停止钮，其它控件消失 */

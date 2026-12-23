@@ -2,7 +2,7 @@
 // ChainConsole 全屏覆盖，SettingsModal 弹窗。数据走 zustand 真数据主链路
 // （store/useAppStore → lib/api → sidecar），黑白 UI 与窗口圆点保持原样。
 import { useEffect, useState } from 'react';
-import { copyText, useEscape } from './lib/ui';
+import { copyText, downloadBlob, useEscape } from './lib/ui';
 import TrafficLights from './components/TrafficLights';
 import Sidebar from './components/Sidebar';
 import ChatView from './components/ChatView';
@@ -122,7 +122,10 @@ function ScopePanel({ kind, sessionId, title, onClose }: {
     }
     if (toggle(name)) setManual('');
   };
-  useEscape(onClose, { capture: true });
+  useEscape(() => {
+    if (query) { setQuery(''); return; }
+    onClose();
+  }, { capture: true });
   const label = kind === 'mcp' ? 'MCP' : 'Skill';
   return (
     <div className="mc-dlg" onClick={onClose}>
@@ -232,16 +235,21 @@ function UpdateRows() {
   const [channel, setChannel] = useState(s.health?.channel ?? 'stable');
   const [repo, setRepo] = useState('');
   const [confirm, setConfirm] = useState<string | null>(null);
+  const [repoBusy, setRepoBusy] = useState(false);
+  const [channelBusy, setChannelBusy] = useState(false);
   const saveRepo = () => {
+    if (repoBusy) return;
     const v = repo.trim();
     if (!/^[\w.-]+\/[\w.-]+$/.test(v)) {
       s.showNotice('更新源格式不对：填「用户名/仓库名」，如 zhangxuelin-91/memchain');
       return;
     }
+    setRepoBusy(true);
     api.setUpdateChannel({ repo: v })
       .then(() => s.showNotice('更新源已保存，正在检查新版'))
       .catch((e: unknown) => s.showNotice(
-        `更新源没保存：${e instanceof Error ? e.message : String(e)}`));
+        `更新源没保存：${e instanceof Error ? e.message : String(e)}`))
+      .finally(() => setRepoBusy(false));
   };
   useEscape(() => setConfirm(null), { enabled: confirm !== null, capture: true });
   const check = async () => {
@@ -275,18 +283,20 @@ function UpdateRows() {
       <div className="set-row">
         <div className="info"><b>更新通道</b><p>调试：10 秒轮询实时更新；正式：30 分钟轮询</p></div>
         <select
-          className="model-sel" value={channel}
+          className="model-sel" value={channel} disabled={channelBusy}
           onChange={(e) => {
             const prev = channel;
             const next = e.target.value;
             setChannel(next);
+            setChannelBusy(true);
             api.setUpdateChannel({ channel: next })
               .then((hint) => s.showNotice(hint || '通道已切换'))
               .catch((err: unknown) => {
                 setChannel(prev);
                 s.showNotice(`通道没切换成功，已保持原通道：${
                   err instanceof Error ? err.message : String(err)}`);
-              });
+              })
+              .finally(() => setChannelBusy(false));
           }}
         >
           <option value="stable">正式通道</option>
@@ -303,7 +313,9 @@ function UpdateRows() {
               if (e.key === 'Enter' && !e.nativeEvent.isComposing) saveRepo();
             }}
           />
-          <button className="btn btn-line" onClick={saveRepo}>保存</button>
+          <button className="btn btn-line" disabled={repoBusy} onClick={saveRepo}>
+            {repoBusy ? '保存中…' : '保存'}
+          </button>
         </span>
       </div>
       {confirm !== null && (
@@ -527,6 +539,7 @@ export default function App() {
   // Ctrl+Shift+A 归档（标注了就必须真能用）
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if (e.repeat) return; // 按住不放不连发共享/归档
       const tag = (document.activeElement as HTMLElement)?.tagName;
       const typing = tag === 'INPUT' || tag === 'TEXTAREA';
       if (e.key === 'Escape' && selectedIds.length) {
@@ -562,6 +575,11 @@ export default function App() {
     if (tableId) { setTableId(null); return; }
     if (ctxMenu) { setCtxMenu(null); return; }
     if (bulkMenu) { setBulkMenu(null); return; }
+    // 正在面板/设置/控制台的输入框里打字：Esc 不关整层丢草稿
+    // （设置与控制台有各自的 Esc 失焦处理，这里只拦面板层）
+    const ae = document.activeElement as HTMLElement | null;
+    if (ae && (ae.tagName === 'INPUT' || ae.tagName === 'TEXTAREA'
+      || ae.tagName === 'SELECT' || ae.isContentEditable)) return;
     if (s.panel) { s.setPanel(null); return; }
     if (s.settingsOpen) { s.setSettingsOpen(false); return; }
     if (s.consoleOpen) { s.setConsoleOpen(false); return; }
@@ -922,17 +940,13 @@ export default function App() {
                     .split(/\n\n(?=【(?:附件|引用|图片附件)：)/)[0] ?? '',
                   nonce: Date.now(),
                 });
-                s.showNotice('原文已放回输入框，改完重新发送');
+                s.showNotice('原文已放回输入框（已有草稿时会接在草稿后面），检查后重新发送');
               } else if (action === 'export') {
                 const md = `# ${session?.title ?? '对话'}\n\n`
                   + msgs.map((m) => `## ${m.role === 'user' ? '我' : '忆链'}\n\n${m.text}`)
                     .join('\n\n');
-                const blob = new Blob([md], { type: 'text/markdown' });
-                const a = document.createElement('a');
-                a.href = URL.createObjectURL(blob);
-                a.download = 'memchain-conversation.md';
-                a.click();
-                URL.revokeObjectURL(a.href);
+                downloadBlob(new Blob([md], { type: 'text/markdown' }),
+                  'memchain-conversation.md');
                 s.showNotice(`对话已导出（${msgs.length} 条）`);
               } else if (action === 'copy') {
                 void copyText(msgs[i]?.text ?? '').then((ok) => s.showNotice(
@@ -1057,18 +1071,14 @@ export default function App() {
           onUpdateNode={s.updateNode}
           onDeleteNode={s.deleteNode}
           onExportSnapshot={() => {
-            const blob = new Blob([JSON.stringify({
+            downloadBlob(new Blob([JSON.stringify({
               app: '忆链 MemChain', exportedAt: new Date().toISOString(),
               session: session
                 ? { id: session.id, title: session.title, goal: session.goal }
                 : null,
               nodes,
-            }, null, 2)], { type: 'application/json' });
-            const a = document.createElement('a');
-            a.href = URL.createObjectURL(blob);
-            a.download = 'memchain-snapshot.json';
-            a.click();
-            URL.revokeObjectURL(a.href);
+            }, null, 2)], { type: 'application/json' }),
+              'memchain-snapshot.json');
             s.showNotice(`Snapshot 已导出（${nodes.length} 个记忆节点）`);
           }}
         />
@@ -1085,14 +1095,9 @@ export default function App() {
             prefs: s.prefs, scopes: s.scopes,
             note: '忆链配置文件：命名空间分区，API Key 不在此文件内（凭据库只写）',
           };
-          const blob = new Blob([JSON.stringify(cfg, null, 2)],
-            { type: 'application/json' });
-          const a = document.createElement('a');
-          a.href = URL.createObjectURL(blob);
-          a.download = 'memchain.config.json';
-          a.click();
-          URL.revokeObjectURL(a.href);
-          s.showNotice('配置文件已打开（下载）');
+          downloadBlob(new Blob([JSON.stringify(cfg, null, 2)],
+            { type: 'application/json' }), 'memchain.config.json');
+          s.showNotice('配置文件已下载（memchain.config.json）');
         }}
       >
         {settingsChildren}
@@ -1181,8 +1186,14 @@ export default function App() {
             }}><span className="ic">{IconSearch}</span>索引本对话并打开图谱</button>
             <button onClick={() => {
               setCtxMenu(null);
-              void s.refreshSessions();
-              s.showNotice('已按最近更新排序');
+              if (s.conn !== 'online') {
+                s.showNotice('本地服务未连接，暂时没法重新排序，连上后再试');
+                return;
+              }
+              void s.refreshSessions()
+                .then(() => s.showNotice('已按最近更新排序'))
+                .catch((e: unknown) => s.showNotice(
+                  `排序刷新失败：${e instanceof Error ? e.message : String(e)}`));
             }}><span className="ic">{IconSort}</span>自动排序（实验）</button>
             <button className="danger" onClick={() => { setCtxMenu(null); setDeleteId(menuSession.id); }}>
               <span className="ic">{IconTrash}</span>彻底删除对话（删除所有产物）
@@ -1216,8 +1227,13 @@ export default function App() {
               <button className="mc-cancel" onClick={() => setTextDlg(null)}>取消</button>
               <button
                 className="mc-ok" onClick={submitTextDlg}
-                disabled={(textDlg.kind === 'feedback'
-                  || textDlg.kind === 'rename') && !dlgText.trim()}
+                disabled={((textDlg.kind === 'feedback'
+                  || textDlg.kind === 'rename') && !dlgText.trim())
+                  || ((textDlg.kind === 'goal' || textDlg.kind === 'workpath')
+                    && !dlgText.trim() && !textDlg.initial.trim())}
+                title={(textDlg.kind === 'goal' || textDlg.kind === 'workpath')
+                  && !dlgText.trim() && !textDlg.initial.trim()
+                  ? '本来就是空的，没有可清除的' : undefined}
               >{(textDlg.kind === 'goal' || textDlg.kind === 'workpath')
                 && !dlgText.trim() ? '清除' : '保存'}</button>
             </div>

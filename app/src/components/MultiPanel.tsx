@@ -29,6 +29,11 @@ export default function MultiPanel() {
       return;
     }
     s.setMulti({ ...multi, slots });
+    if (slot) {
+      s.showNotice(multi.enabled
+        ? `${ROLES[i]}已换模型，下一次发送按新配置商讨`
+        : `${ROLES[i]}模型已选好，开启协同后生效`);
+    }
   };
   const toggle = () => {
     if (!multi.enabled && !multi.slots[0]) {
@@ -108,7 +113,11 @@ export default function MultiPanel() {
         <label>商讨轮数</label>
         <select
           value={multi.rounds}
-          onChange={(e) => s.setMulti({ ...multi, rounds: Number(e.target.value) })}
+          onChange={(e) => {
+            const n = Number(e.target.value);
+            s.setMulti({ ...multi, rounds: n });
+            s.showNotice(`商讨轮数已设为 ${n} 轮，下一次发送生效`);
+          }}
         >
           {[1, 2, 3, 5].map((n) => <option key={n} value={n}>{n} 轮</option>)}
         </select>

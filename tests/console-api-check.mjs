@@ -100,6 +100,13 @@ check('链式检索全链召回且顺序逆序', JSON.stringify(r.map(x => x.id)
 check('检索结果 parent 与图谱数据一致', r.every(x => (gById.get(x.id)?.parent || null) === (x.parent || null)));
 check('图谱 parent 链完整无断链', gNodes.every(n => !n.parent || gById.has(n.parent)));
 
+// 6) semantic-edit 路由冒烟（业务全链在 Rust 集成测试
+// memchain-core/tests/{mistake_book,console_reliability}.rs，
+// 这里只守 sidecar 路由表映射不断）
+const sem = await post('/api/memory/semantic-edit', { nodeId: 'g-0', instruction: '补充：路由冒烟标记' });
+check('POST /api/memory/semantic-edit 路由可用', sem.status === 200 && sem.ok && sem.engine === 'local-rules',
+  `status=${sem.status} engine=${sem.engine}`);
+
 console.log(`\nSUMMARY console-api pass=${pass}/${pass + fail}`);
 srv.kill();
 process.exit(fail ? 1 : 0);

@@ -331,9 +331,8 @@ mod tests {
 
     #[test]
     fn layer_distribution_matches_slc_test_js_counts() {
-        // 迁自 tests/slc-test.mjs 1a/1b/1c 的分层计数断言。
-        // JS 版保留：它还覆盖因果预取计数/注入量/重启重建/延迟等
-        // sidecar 集成面，纯分层计数不等价、不删。
+        // 分层计数断言与集成测试 memchain-core/tests/slc_cache.rs
+        // 的 1a/1b/1c 同口径（原 tests/slc-test.mjs 已等价迁 Rust）。
         let cfg = SlcConfig::default();
         let counts = |total: usize| {
             let (mut l1, mut l2, mut l3) = (0, 0, 0);

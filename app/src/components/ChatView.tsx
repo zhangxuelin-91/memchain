@@ -17,6 +17,7 @@ const imageCache = new Map<string, Promise<string>>();
 function MessageImage({ image }: { image: ImageAttachmentRef }) {
   const [src, setSrc] = useState<string | null>(null);
   const [failed, setFailed] = useState(false);
+  const [attempt, setAttempt] = useState(0);
   useEffect(() => {
     let alive = true;
     let pending = imageCache.get(image.path);
@@ -28,11 +29,19 @@ function MessageImage({ image }: { image: ImageAttachmentRef }) {
     pending.then((url) => { if (alive) setSrc(url); })
       .catch(() => { if (alive) setFailed(true); });
     return () => { alive = false; };
-  }, [image.path]);
+  }, [image.path, attempt]);
   if (failed) {
     return (
       <div className="msg-img-missing">
         【图片附件：{image.name}】文件没读出来（可能已被移走：{image.path}）
+        <button
+          type="button" className="chip-btn" style={{ marginLeft: 8 }}
+          onClick={() => {
+            imageCache.delete(image.path);
+            setFailed(false);
+            setAttempt((n) => n + 1);
+          }}
+        >重新读取</button>
       </div>
     );
   }

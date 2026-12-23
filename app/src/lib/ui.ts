@@ -26,6 +26,15 @@ export async function copyText(text: string): Promise<boolean> {
   }
 }
 
+/** 下载 Blob 文件：revoke 延迟，立即 revoke 在部分 WebView 会取消下载 */
+export function downloadBlob(blob: Blob, filename: string): void {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = filename;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+
 /**
  * Esc 关闭弹层。capture=true 时在捕获阶段拦截并 stopPropagation，
  * 内层小弹窗（删除确认等）先关，不连带关掉外层设置/面板。

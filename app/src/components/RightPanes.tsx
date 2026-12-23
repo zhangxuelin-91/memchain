@@ -39,19 +39,23 @@ export function FilesPane({ onMentionFile }: {
   const [preview, setPreview] = useState<
     { name: string; rel: string; content: string; size: number } | null>(null);
   const [busy, setBusy] = useState(false);
+  const loadSeq = useRef(0);
 
   const load = useCallback(async (dir?: string) => {
+    const seq = ++loadSeq.current;
     setBusy(true);
     try {
       const d = await api.listFiles(dir || undefined);
+      if (seq !== loadSeq.current) return; // 旧请求不覆盖新目录
       setPath(d.path);
       setWorkspace(d.workspace);
       setFiles(d.files);
       setError(null);
     } catch (e) {
+      if (seq !== loadSeq.current) return;
       setError(errText(e));
       setFiles(null);
-    } finally { setBusy(false); }
+    } finally { if (seq === loadSeq.current) setBusy(false); }
   }, []);
 
   useEffect(() => {
@@ -109,7 +113,8 @@ export function FilesPane({ onMentionFile }: {
     <div className="file-pane">
       <div className="file-bar">
         <button
-          className="chip-btn" disabled={!path || path === workspace}
+          className="chip-btn" disabled={busy || !path || path === workspace}
+          title={path === workspace ? '已经在工作区根目录' : '回到上级目录'}
           onClick={() => path && void load(parentPath(path))}
         >↑ 上级</button>
         <b title={path ?? ''}>{path ? (relOf(path) || '工作区根目录') : '工作区'}</b>
@@ -232,11 +237,15 @@ export function TasksPane() {
   const [rule, setRule] = useState('每天 9:00');
   const [busy, setBusy] = useState(false);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const busyRef = useRef(false);
 
   useEffect(() => {
     if (s.conn !== 'online') return;
-    const load = () => api.listTasks().then(setTasks)
-      .catch((e) => setError(`任务没读出来：${errText(e)}`));
+    const load = () => {
+      if (busyRef.current) return; // 保存中不被轮询旧数据盖回去
+      void api.listTasks().then(setTasks)
+        .catch((e) => setError(`任务没读出来：${errText(e)}`));
+    };
     void load();
     // 调度器触发后 lastRunAt/nextRunAt 会变，停留本页时自动刷新
     const iv = setInterval(() => { void load(); }, 30_000);
@@ -244,6 +253,8 @@ export function TasksPane() {
   }, [s.conn]);
 
   const persist = async (next: TaskItem[]) => {
+    if (busyRef.current) return false;
+    busyRef.current = true;
     setBusy(true);
     try {
       setTasks(await api.saveTasks(next));
@@ -252,7 +263,7 @@ export function TasksPane() {
     } catch (e) {
       setError(`任务没保存：${errText(e)}`);
       return false;
-    } finally { setBusy(false); }
+    } finally { busyRef.current = false; setBusy(false); }
   };
   const add = async () => {
     if (busy) return;
@@ -269,11 +280,15 @@ export function TasksPane() {
       setError('触发规则没识别：如「每天 9:00」「每周一 9:00」「工作日 8:30」「每月1号 9:00」「每30分钟」');
       return;
     }
+    const sentTitle = title;
     const ok = await persist([...(tasks ?? []), {
-      id: `task-${Date.now().toString(36)}`, title: title.trim(),
+      id: `task-${Date.now().toString(36)}`, title: sentTitle.trim(),
       rule: rule.trim(), enabled: true, createdAt: Date.now(),
     }]);
-    if (ok) { setTitle(''); s.showNotice('自动化任务已保存'); }
+    if (ok) {
+      setTitle((cur) => (cur === sentTitle ? '' : cur));
+      s.showNotice('自动化任务已保存');
+    }
   };
 
   const children = session
@@ -422,7 +437,9 @@ export function PreviewPane() {
     clearObjectUrl();
     setView({ name: parsed.href, kind: 'url', src: parsed.href });
   };
+  const [picking, setPicking] = useState(false);
   const pick = async (f: File) => {
+    if (picking) return;
     setError(null);
     const ext = f.name.split('.').pop()?.toLowerCase() ?? '';
     const textExts = ['txt', 'md', 'markdown', 'json', 'csv', 'log', 'xml',
@@ -439,17 +456,22 @@ export function PreviewPane() {
       setError(`「${f.name}」超过 20MB，预览会卡，先压缩或换小文件`);
       return;
     }
-    clearObjectUrl();
-    if (f.type.startsWith('image/')) {
-      objectUrl.current = URL.createObjectURL(f);
-      setView({ name: f.name, kind: 'image', src: objectUrl.current });
-    } else if (f.type === 'application/pdf' || f.type === 'text/html'
-      || ext === 'pdf' || ext === 'html' || ext === 'htm') {
-      objectUrl.current = URL.createObjectURL(f);
-      setView({ name: f.name, kind: 'frame', src: objectUrl.current });
-    } else {
-      setView({ name: f.name, kind: 'text', src: (await f.text()).slice(0, 200_000) });
-    }
+    setPicking(true);
+    try {
+      clearObjectUrl();
+      if (f.type.startsWith('image/')) {
+        objectUrl.current = URL.createObjectURL(f);
+        setView({ name: f.name, kind: 'image', src: objectUrl.current });
+      } else if (f.type === 'application/pdf' || f.type === 'text/html'
+        || ext === 'pdf' || ext === 'html' || ext === 'htm') {
+        objectUrl.current = URL.createObjectURL(f);
+        setView({ name: f.name, kind: 'frame', src: objectUrl.current });
+      } else {
+        setView({ name: f.name, kind: 'text', src: (await f.text()).slice(0, 200_000) });
+      }
+    } catch (e) {
+      setError(`「${f.name}」没读出来：${errText(e)}，换个文件再试`);
+    } finally { setPicking(false); }
   };
 
   if (view) {
@@ -488,18 +510,20 @@ export function PreviewPane() {
       <div className="preview-bar">
         <input
           placeholder="输入网址直接看，如 example.com" value={url}
+          aria-label="预览网址"
           onChange={(e) => setUrl(e.target.value)}
           onKeyDown={(e) => {
             if (e.key === 'Enter' && !e.nativeEvent.isComposing) go();
+            if (e.key === 'Escape') setUrl('');
           }}
         />
         <button className="btn-line" onClick={go}>打开</button>
       </div>
       {error && <div className="form-err" role="alert">{error}</div>}
       <button
-        className="btn primary" style={{ width: '100%' }}
+        className="btn primary" style={{ width: '100%' }} disabled={picking}
         onClick={() => fileRef.current?.click()}
-      >选择文件预览</button>
+      >{picking ? '读取文件中…' : '选择文件预览'}</button>
       <input
         ref={fileRef} type="file" hidden
         onChange={(e) => {

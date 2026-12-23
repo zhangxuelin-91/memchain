@@ -165,6 +165,7 @@ function PluginsTab() {
       showNotice(
         `插件 ${r.name}${r.version ? ` v${r.version}` : ''} 已下载安装并启用`
         + `（${bits.join('，')}）`);
+      setSpec((cur) => (cur.trim() === v ? '' : cur));
       setSub('installed');
     } catch (e) {
       setError(`安装失败：${errText(e)}`);
@@ -233,6 +234,10 @@ function PluginsTab() {
   const saveScope = (p: PluginInfo) => runBusy(() => saveScopeImpl(p));
   const saveScopeImpl = async (p: PluginInfo) => {
     if (!(p.name in scopeDraft)) return;
+    if (scopeDraft[p.name].trim() === (p.scope?.join(', ') ?? '')) {
+      showNotice(`${p.name} 作用域没有变化，不用保存`);
+      return;
+    }
     const draft = scopeDraft[p.name].trim();
     const scope = draft
       ? draft.split(/[,，\s]+/).map((x) => x.trim()).filter(Boolean)
@@ -333,8 +338,9 @@ function PluginsTab() {
         <>
           <div className="mp-field">
             <input
-              className="v39-search" placeholder="搜索插件…"
+              className="v39-search" placeholder="搜索插件…" aria-label="搜索插件"
               value={query} onChange={(e) => setQuery(e.target.value)}
+              onKeyDown={(e) => { if (e.key === 'Escape') setQuery(''); }}
             />
           </div>
           {catRow}
@@ -578,7 +584,7 @@ function PluginsTab() {
             <textarea
               className="code-input" rows={5} value={code}
               placeholder="module.exports = { apply(ctx) { ctx.tools.register({ name: 'hello', desc: '示例' }) } }"
-              onChange={(e) => setCode(e.target.value)}
+              onChange={(e) => { setCode(e.target.value); setLoadResult(null); }}
             />
           </div>
           {loadResult && <div className="form-ok" role="status">{loadResult}</div>}
@@ -651,8 +657,10 @@ function PluginProfileSection({ plugins }: { plugins: PluginInfo[] | null }) {
     (p) => draft !== null && !draft.bundles.includes(p.name));
   const patchOf = (name: string) => draft?.patch.find((x) => x.name === name);
 
-  const mutate = (fn: (p: api.PluginProfile) => api.PluginProfile) =>
+  const mutate = (fn: (p: api.PluginProfile) => api.PluginProfile) => {
+    setConfirmReload(false);
     setDraft((prev) => (prev ? fn(prev) : prev));
+  };
   const move = (i: number, dir: -1 | 1) => mutate((p) => {
     const bundles = [...p.bundles];
     const j = i + dir;
@@ -745,9 +753,10 @@ function PluginProfileSection({ plugins }: { plugins: PluginInfo[] | null }) {
           {!draft && loadError && (
             <>
               <div className="form-err" role="alert">{loadError}</div>
-              <button className="btn-line" disabled={busy} onClick={() => void load()}>
-                重新读取
-              </button>
+              <button
+                className="btn-line" disabled={busy}
+                onClick={() => void runProfile(load)}
+              >重新读取</button>
             </>
           )}
           {!draft && !loadError && <p className="mp-intro">正在读取 profile…</p>}
@@ -897,8 +906,11 @@ function SkillsTab() {
   const [path, setPath] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const busyRef = useRef(false);
 
   const detect = useCallback(async () => {
+    if (busyRef.current) return;
+    busyRef.current = true;
     setBusy(true);
     try {
       const r = await api.detectSkills();
@@ -908,14 +920,16 @@ function SkillsTab() {
     } catch (e) {
       setError(`Skill 检测失败：${errText(e)}`);
     } finally {
+      busyRef.current = false;
       setBusy(false);
     }
   }, []);
   useEffect(() => { void detect(); }, [detect]);
 
   const importPath = async () => {
-    if (busy) return;
+    if (busyRef.current) return;
     if (!path.trim()) { setError('先填 Skill 路径（单个 Skill 文件夹或装有多个 Skill 的目录）。'); return; }
+    busyRef.current = true;
     setBusy(true);
     setError(null);
     try {
@@ -934,6 +948,7 @@ function SkillsTab() {
     } catch (e) {
       setError(errText(e));
     } finally {
+      busyRef.current = false;
       setBusy(false);
     }
   };
@@ -952,8 +967,9 @@ function SkillsTab() {
       </p>
       <div className="mp-field">
         <input
-          className="v39-search" placeholder="搜索 Skill…"
+          className="v39-search" placeholder="搜索 Skill…" aria-label="搜索 Skill"
           value={query} onChange={(e) => setQuery(e.target.value)}
+          onKeyDown={(e) => { if (e.key === 'Escape') setQuery(''); }}
         />
       </div>
       {skills === null && !error && <p className="mp-intro">正在检测本机 Skill…</p>}
@@ -984,7 +1000,7 @@ function SkillsTab() {
             onKeyDown={(e) => { if (e.key === 'Enter' && !e.nativeEvent.isComposing) void importPath(); }}
           />
           <button className="btn-line" disabled={busy} onClick={() => void importPath()}>
-            导入
+            {busy ? '处理中…' : '导入'}
           </button>
           <button className="btn-line" disabled={busy} onClick={() => void detect()}>
             重新检测
@@ -1030,6 +1046,8 @@ function McpTab() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [testResult, setTestResult] = useState<Record<number, string>>({});
+  const [confirmDelete, setConfirmDelete] = useState<number | null>(null);
+  const busyRef = useRef(false);
 
   const refresh = useCallback(async () => {
     try {
@@ -1050,7 +1068,7 @@ function McpTab() {
     setDrafts((prev) => (prev ? prev.map((d, j) => (j === i ? { ...d, ...p } : d)) : prev));
 
   const save = async () => {
-    if (!drafts) return;
+    if (!drafts || busyRef.current) return;
     const servers = drafts.map(fromDraft).filter((sv) => sv.name || sv.command);
     if (servers.some((sv) => !sv.name || !sv.command)) {
       setError('每个 MCP 服务器都要填名称和启动命令，空行请删掉。');
@@ -1083,6 +1101,7 @@ function McpTab() {
         + '直接保存会把它覆盖掉。保存前请重填这些变量的真值，或删掉对应行。');
       return;
     }
+    busyRef.current = true;
     setBusy(true);
     setError(null);
     try {
@@ -1092,17 +1111,19 @@ function McpTab() {
     } catch (e) {
       setError(`保存失败：${errText(e)}`);
     } finally {
+      busyRef.current = false;
       setBusy(false);
     }
   };
 
   const test = async (i: number) => {
-    if (!drafts) return;
+    if (!drafts || busyRef.current) return;
     const sv = fromDraft(drafts[i]);
     if (!sv.command) { setError('先填启动命令再测试。'); return; }
     // 打码 env 测不出真连接：剔除并明说
     const masked = Object.entries(sv.env).filter(([, v]) => MASKED.test(v)).map(([k]) => k);
     for (const k of masked) delete sv.env[k];
+    busyRef.current = true;
     setBusy(true);
     setError(null);
     try {
@@ -1115,6 +1136,7 @@ function McpTab() {
     } catch (e) {
       setTestResult((prev) => ({ ...prev, [i]: `连接失败：${errText(e)}` }));
     } finally {
+      busyRef.current = false;
       setBusy(false);
     }
   };
@@ -1165,16 +1187,30 @@ function McpTab() {
           </div>
           {testResult[i] && <div className="form-ok" role="status">{testResult[i]}</div>}
           <div className="mp-foot">
-            <button
-              className="btn-line mp-del" disabled={busy}
-              onClick={() => {
-                setDrafts((prev) => prev?.filter((_, j) => j !== i) ?? prev);
-                setTestResult((prev) => Object.fromEntries(
-                  Object.entries(prev)
-                    .filter(([k]) => Number(k) !== i)
-                    .map(([k, v]) => [Number(k) > i ? Number(k) - 1 : k, v])));
-              }}
-            >删除</button>
+            {confirmDelete === i ? (
+              <>
+                <button
+                  className="btn-line" disabled={busy}
+                  onClick={() => setConfirmDelete(null)}
+                >取消</button>
+                <button
+                  className="btn-line mp-del" disabled={busy}
+                  onClick={() => {
+                    setConfirmDelete(null);
+                    setDrafts((prev) => prev?.filter((_, j) => j !== i) ?? prev);
+                    setTestResult((prev) => Object.fromEntries(
+                      Object.entries(prev)
+                        .filter(([k]) => Number(k) !== i)
+                        .map(([k, v]) => [Number(k) > i ? Number(k) - 1 : k, v])));
+                  }}
+                >确认删除（保存后生效）</button>
+              </>
+            ) : (
+              <button
+                className="btn-line mp-del" disabled={busy}
+                onClick={() => setConfirmDelete(i)}
+              >删除</button>
+            )}
             <button
               className="btn-line" disabled={busy}
               onClick={() => void test(i)}

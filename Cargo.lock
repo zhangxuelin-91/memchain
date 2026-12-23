@@ -574,6 +574,8 @@ dependencies = [
 name = "memchain-core"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
+ "flate2",
  "memchain-account",
  "memchain-agent",
  "memchain-memory",
@@ -583,6 +585,9 @@ dependencies = [
  "memchain-storage",
  "memchain-team",
  "memchain-update",
+ "rusqlite",
+ "serde_json",
+ "sha2",
 ]
 
 [[package]]

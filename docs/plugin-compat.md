@@ -6,8 +6,9 @@
 界面在 `app/src/components/PluginsPanel.tsx` +
 `app/src/lib/pluginBundle.ts`（浏览器侧同口径校验）。
 
-实测：`node tests/plugin-dsh-compat.mjs`（构造官方风格 bundle，
-本地目录 + .tgz 全流程，47 项）+ `node tests/plugin-download-profile.mjs`
+实测：`cargo test -p memchain-core --test plugin_dsh_compat`
+（构造官方风格 bundle，本地目录 + .tgz 全流程，47 项）+
+`cargo test -p memchain-core --test plugin_download_profile`
 （mock npm registry/GitHub codeload 真下载+双面+profile，10 项）+
 `cargo test -p memchain-plugin`（38 项）。
 

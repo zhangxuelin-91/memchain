@@ -218,6 +218,8 @@ let noticeTimer: ReturnType<typeof setTimeout> | null = null;
 let connWired = false;
 /** 恢复重拉在途去重：订阅回调与窗口事件同发只跑一轮 */
 let reloadPromise: Promise<void> | null = null;
+/** 新建/子对话/压缩/共享/语义修改防重复提交（双击、连按快捷键） */
+const inflight = new Set<string>();
 
 export const useAppStore = create<AppState>()((set, get) => {
   const patchLocal = (id: string, fn: (s: Session) => Session) =>
@@ -228,7 +230,9 @@ export const useAppStore = create<AppState>()((set, get) => {
   const showNotice = (text: string) => {
     set({ notice: text });
     if (noticeTimer) clearTimeout(noticeTimer);
-    noticeTimer = setTimeout(() => set({ notice: null }), 4200);
+    // 长提示多停一会儿，4 秒读不完的报错等于没说
+    noticeTimer = setTimeout(() => set({ notice: null }),
+      Math.min(12000, 4200 + Math.max(0, text.length - 40) * 60));
   };
 
   /** 拉某会话消息+节点（懒加载）；已加载且非强制时跳过 */
@@ -502,6 +506,7 @@ export const useAppStore = create<AppState>()((set, get) => {
     },
 
     newSession: async () => {
+      if (inflight.has('newSession')) return;
       if (get().conn !== 'online') {
         showNotice('本地服务未连接，新建对话需要先连上 sidecar。');
         return;
@@ -511,6 +516,7 @@ export const useAppStore = create<AppState>()((set, get) => {
         showNotice('已经在一条空的新对话里，直接发消息就行。');
         return;
       }
+      inflight.add('newSession');
       try {
         const s = await api.createSession();
         set((st) => ({
@@ -518,7 +524,7 @@ export const useAppStore = create<AppState>()((set, get) => {
         }));
       } catch (e) {
         showNotice(`新建对话失败：${errText(e)}`);
-      }
+      } finally { inflight.delete('newSession'); }
     },
 
     sendMessage: (raw, attachments = []) => {
@@ -748,12 +754,17 @@ export const useAppStore = create<AppState>()((set, get) => {
     },
 
     semanticEdit: async (instruction, slot) => {
+      if (inflight.has('semanticEdit')) {
+        showNotice('上一条语义修改还在处理，等它完成再改');
+        return false;
+      }
       const st = get();
       const sid = st.activeId;
       if (!sid || st.conn !== 'online') {
         showNotice('先选中一个对话并连上本地服务，再修改记忆。');
         return false;
       }
+      inflight.add('semanticEdit');
       try {
         const r = await api.semanticEdit({
           instruction, nodeId: st.selectedNodeId, sessionId: sid,
@@ -769,7 +780,7 @@ export const useAppStore = create<AppState>()((set, get) => {
       } catch (e) {
         showNotice(errText(e));
         return false;
-      }
+      } finally { inflight.delete('semanticEdit'); }
     },
 
     rollbackLast: async () => {
@@ -946,10 +957,12 @@ export const useAppStore = create<AppState>()((set, get) => {
     },
 
     newChildSession: async (parentId) => {
+      if (inflight.has('newChild')) return;
       if (get().conn !== 'online') {
         showNotice('本地服务未连接，新建子对话需要先连上 sidecar。');
         return;
       }
+      inflight.add('newChild');
       try {
         const s = await api.createSession('新对话', parentId);
         // 新建子对话自动展开父级（折叠状态清掉父链）
@@ -978,7 +991,7 @@ export const useAppStore = create<AppState>()((set, get) => {
         showNotice('子对话已创建，继承父会话记忆');
       } catch (e) {
         showNotice(`新建子对话失败：${errText(e)}`);
-      }
+      } finally { inflight.delete('newChild'); }
     },
 
     setWorkPath: async (id, workPath) => {
@@ -1037,6 +1050,10 @@ export const useAppStore = create<AppState>()((set, get) => {
       showNotice('设置已保存');
     },
     organizeShare: async (ids) => {
+      if (inflight.has('share')) {
+        showNotice('共享规整还在处理，等它完成再按 Ctrl+G');
+        return null;
+      }
       const uniq = [...new Set(ids)];
       if (uniq.length < 2) {
         showNotice('至少选 2 个对话才能开启记忆共享（Ctrl/Shift 多选后按 Ctrl+G）');
@@ -1051,6 +1068,7 @@ export const useAppStore = create<AppState>()((set, get) => {
         g.members.some((id) => uniq.includes(id)));
       const members = existing
         ? [...new Set([...existing.members, ...uniq])] : uniq;
+      inflight.add('share');
       try {
         const r = await api.organizeShare({
           sessionIds: members,
@@ -1067,7 +1085,7 @@ export const useAppStore = create<AppState>()((set, get) => {
       } catch (e) {
         showNotice(`共享规整失败：${errText(e)}`);
         return null;
-      }
+      } finally { inflight.delete('share'); }
     },
     dissolveShare: async (groupId) => {
       try {
@@ -1088,11 +1106,16 @@ export const useAppStore = create<AppState>()((set, get) => {
     },
 
     compactMemory: async () => {
+      if (inflight.has('compact')) {
+        showNotice('正在压缩上下文，等它完成再试');
+        return;
+      }
       const sid = get().activeId;
       if (!sid || get().conn !== 'online') {
         showNotice('先选中一个对话并连上本地服务，再压缩上下文。');
         return;
       }
+      inflight.add('compact');
       try {
         const created = await api.extractMemory(sid);
         const nodes = await api.listNodes(sid);
@@ -1103,7 +1126,7 @@ export const useAppStore = create<AppState>()((set, get) => {
           : '已提炼过，没有新的内容可压缩');
       } catch (e) {
         showNotice(`压缩失败：${errText(e)}`);
-      }
+      } finally { inflight.delete('compact'); }
     },
 
     setActive: (id) => { if (id) void get().selectSession(id); else set({ activeId: null }); },

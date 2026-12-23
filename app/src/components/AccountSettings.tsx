@@ -5,7 +5,7 @@ import { useEffect, useRef, useState } from 'react';
 import * as api from '../lib/api';
 import type { MailConfig } from '../lib/types';
 import { useAppStore } from '../store/useAppStore';
-import { useEscape } from '../lib/ui';
+import { downloadBlob, useEscape } from '../lib/ui';
 
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -29,17 +29,23 @@ export default function AccountSettings() {
   const [confirmClear, setConfirmClear] = useState(false);
   const [mailLoadError, setMailLoadError] = useState<string | null>(null);
   const [sendingCode, setSendingCode] = useState(false);
+  const [codeEmail, setCodeEmail] = useState('');
+  const [mailLoading, setMailLoading] = useState(false);
+  const mailBusyRef = useRef(false);
   useEscape(() => setConfirmClear(false),
     { enabled: confirmClear, capture: true });
   const timer = useRef<ReturnType<typeof setInterval> | null>(null);
 
   const loadMail = () => {
+    if (mailLoading) return;
+    setMailLoading(true);
     api.getMailConfig()
       .then((cfg) => {
         setMail(cfg); setMailUser(cfg.user); setMailLoadError(null);
       })
       .catch((e) => setMailLoadError(
-        `发信配置没读出来：${errText(e)}，点「重新读取」再试`));
+        `发信配置没读出来：${errText(e)}，点「重新读取」再试`))
+      .finally(() => setMailLoading(false));
   };
   useEffect(() => {
     if (offline) return;
@@ -72,6 +78,7 @@ export default function AccountSettings() {
     startCountdown();
     try {
       await api.sendAuthCode(em);
+      setCodeEmail(em);
       s.showNotice('验证码已发到邮箱，5 分钟内有效');
     } catch (e) {
       setCountdown(0);
@@ -100,6 +107,10 @@ export default function AccountSettings() {
       setError('注册必须填邮箱验证码：先点「获取验证码」，把邮箱里的 6 位验证码填上。');
       return;
     }
+    if (mode === 'register' && codeEmail && codeEmail !== em) {
+      setError(`验证码是发到 ${codeEmail} 的，你把邮箱改成了 ${em}，对不上。改回原邮箱，或对新邮箱重新获取验证码。`);
+      return;
+    }
     setBusy(true);
     setError(null);
     try {
@@ -123,6 +134,7 @@ export default function AccountSettings() {
   };
 
   const saveMail = async () => {
+    if (mailBusyRef.current) return;
     if (!EMAIL_RE.test(mailUser.trim())) {
       setMailError('发信邮箱格式不对。');
       return;
@@ -131,6 +143,7 @@ export default function AccountSettings() {
       setMailError('填授权码（不是邮箱登录密码，在 QQ 邮箱设置里生成）。');
       return;
     }
+    mailBusyRef.current = true;
     setMailBusy('save');
     setMailError(null);
     try {
@@ -144,11 +157,13 @@ export default function AccountSettings() {
     } catch (e) {
       setMailError(errText(e));
     } finally {
+      mailBusyRef.current = false;
       setMailBusy(null);
     }
   };
 
   const testMail = async () => {
+    if (mailBusyRef.current) return;
     const user = mailUser.trim().toLowerCase();
     if (user && !EMAIL_RE.test(user)) {
       setMailError('发信邮箱格式不对，先改对再发测试邮件。');
@@ -163,6 +178,7 @@ export default function AccountSettings() {
       setMailError('还没保存过发信配置：填发信邮箱和授权码，先保存再发测试邮件。');
       return;
     }
+    mailBusyRef.current = true;
     setMailBusy('test');
     setMailError(null);
     try {
@@ -170,6 +186,7 @@ export default function AccountSettings() {
     } catch (e) {
       setMailError(errText(e));
     } finally {
+      mailBusyRef.current = false;
       setMailBusy(null);
     }
   };
@@ -200,11 +217,11 @@ export default function AccountSettings() {
         <div>
           <div className="mp-seg">
             <button
-              className={mode === 'login' ? 'on' : ''}
+              className={mode === 'login' ? 'on' : ''} disabled={busy}
               onClick={() => { setMode('login'); setError(null); }}
             >登录</button>
             <button
-              className={mode === 'register' ? 'on' : ''}
+              className={mode === 'register' ? 'on' : ''} disabled={busy}
               onClick={() => { setMode('register'); setError(null); }}
             >注册</button>
           </div>
@@ -286,15 +303,10 @@ export default function AccountSettings() {
         <button
           className="btn btn-line"
           onClick={() => {
-            const blob = new Blob([JSON.stringify({
+            downloadBlob(new Blob([JSON.stringify({
               app: '忆链 MemChain', exportedAt: new Date().toISOString(),
               sessions: s.sessions, scopes: s.scopes,
-            }, null, 2)], { type: 'application/json' });
-            const a = document.createElement('a');
-            a.href = URL.createObjectURL(blob);
-            a.download = 'memchain-data.json';
-            a.click();
-            URL.revokeObjectURL(a.href);
+            }, null, 2)], { type: 'application/json' }), 'memchain-data.json');
             s.showNotice(`已导出 ${s.sessions.length} 个对话`);
           }}
         >导出</button>
@@ -357,7 +369,9 @@ export default function AccountSettings() {
               : mailLoadError ?? '正在读取发信配置…'}
           </p>
           {mailLoadError && !mail && (
-            <button className="btn-line" onClick={loadMail}>重新读取</button>
+            <button className="btn-line" disabled={mailLoading} onClick={loadMail}>
+              {mailLoading ? '读取中…' : '重新读取'}
+            </button>
           )}
           <div className="mp-field" style={{ marginTop: 12 }}>
             <label>发信邮箱</label>

@@ -161,6 +161,7 @@ export default function Composer(p: ComposerProps) {
   // 输入框内优化（单文件 v53）：停顿 1.2 秒自动优化并替换输入框内容，
   // 用户可编辑、可还原；发送只发框内当前内容，不在发送时偷偷改。
   const [optNote, setOptNote] = useState<string | null>(null);
+  const [optUndoArmed, setOptUndoArmed] = useState(false);
   const undoRef = useRef('');
   const lastOptimizedRef = useRef('');
   const optimizingRef = useRef(false);
@@ -180,7 +181,14 @@ export default function Composer(p: ComposerProps) {
     setOptimizing(true);
     optimizePrompt(v, p.modelId)
       .then((r) => {
-        if (textRef.current.trim() !== v) return;
+        if (textRef.current.trim() !== v) {
+          // 优化期间改过/已发送：结果丢弃要明说，不能点了没反应
+          if (textRef.current.trim()) {
+            p.onNotice?.('优化期间输入已改动，优化结果已丢弃，保留你现在的文字；想优化再点一次「优化」');
+          }
+          return;
+        }
+        setOptUndoArmed(false);
         undoRef.current = textRef.current;
         lastOptimizedRef.current = r.optimized;
         setText(r.optimized);
@@ -265,16 +273,36 @@ export default function Composer(p: ComposerProps) {
     return () => cancelAnimationFrame(raf);
   }, [voice.recording, voice.analyserRef]);
 
+  const [attaching, setAttaching] = useState(false);
+  const attachingRef = useRef(false);
   const addFiles = async (files: FileList | File[]) => {
     const list = [...files];
     if (!list.length) return;
+    if (attachingRef.current) {
+      p.onNotice?.('上一批附件还在读取，等读完再加这一批');
+      return;
+    }
+    attachingRef.current = true;
+    setAttaching(true);
+    try { await addFilesImpl(list); } finally {
+      attachingRef.current = false;
+      setAttaching(false);
+    }
+  };
+  const addFilesImpl = async (list: File[]) => {
     const room = ATTACH_COUNT_MAX - attachments.length;
     if (room <= 0) {
       p.onNotice?.(`附件最多 ${ATTACH_COUNT_MAX} 个，先移除一些再加。`);
       return;
     }
     const added: Attachment[] = [];
+    const seen = new Set(attachments.map((a) => `${a.name}|${a.size}`));
     for (const f of list.slice(0, room)) {
+      if (seen.has(`${f.name}|${f.size}`)) {
+        p.onNotice?.(`「${f.name}」已经附加过了，不重复添加`);
+        continue;
+      }
+      seen.add(`${f.name}|${f.size}`);
       try { added.push(await readAttachment(f)); }
       catch (e) { p.onNotice?.(e instanceof Error ? e.message : String(e)); }
     }
@@ -393,16 +421,22 @@ export default function Composer(p: ComposerProps) {
   useEscape(() => setConfirmFull(false),
     { enabled: confirmFull, capture: true });
   useEscape(() => setGate(null), { enabled: !!gate && !confirmFull, capture: true });
+  const [rollingBack, setRollingBack] = useState(false);
   const rollback = async () => {
+    if (rollingBack) return;
     if (text.trim() || attachments.length) {
       p.onNotice?.('输入框里有草稿，先发送或清空再回退，草稿不会被覆盖');
       return;
     }
-    const original = await p.onRollback?.();
-    if (original != null) {
-      setText(original);
-      inputRef.current?.focus();
-    }
+    setRollingBack(true);
+    try {
+      const original = await p.onRollback?.();
+      if (original != null) {
+        setText(original);
+        setOptNote(null);
+        inputRef.current?.focus();
+      }
+    } finally { setRollingBack(false); }
   };
   const pickPerm = (mode: PermissionMode) => {
     setMenu(null);
@@ -421,7 +455,7 @@ export default function Composer(p: ComposerProps) {
             onClick={() => { setPlanOn(false); setGate(null); }}
           >Plan 已开启 {IconClose}</button>
         )}
-        <button onClick={p.onSetGoal}>设定目标</button>
+        <button type="button" onClick={p.onSetGoal}>设定目标</button>
       </div>
       {gate === 'plan' && (
         <div className="plan-card" role="dialog" aria-label="Plan 审阅">
@@ -552,6 +586,8 @@ export default function Composer(p: ComposerProps) {
               if (e.key === 'Escape') { setSlashDismissed(text); return; }
               // Enter 落到下方 send()：完整命令执行、半截命令明说
             }
+            if (atQuery !== null && atItems.length === 0
+              && e.key === 'Escape') { setAtQuery(null); return; }
             if (atQuery !== null && atItems.length > 0
               && !e.nativeEvent.isComposing) {
               if (e.key === 'ArrowDown') {
@@ -588,26 +624,28 @@ export default function Composer(p: ComposerProps) {
         />
         <div className="bar">
           <button
-            id="rollbackBtn" type="button" title="回退上一轮：撤下上一条发送并把原文放回输入框"
+            id="rollbackBtn" type="button" disabled={rollingBack}
+            title="回退上一轮：撤下上一条发送并把原文放回输入框"
             onClick={() => void rollback()}
           >
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor"
               strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
               <path d="M9 14 4 9l5-5" /><path d="M4 9h10a6 6 0 0 1 0 12h-3" />
-            </svg>回退
+            </svg>{rollingBack ? '回退中…' : '回退'}
           </button>
           <button
-            className="chip-btn" id="attachBtn" type="button"
+            className="chip-btn" id="attachBtn" type="button" disabled={attaching}
             title="附加文本文件或图片（也可粘贴/拖入）"
             onClick={() => fileInputRef.current?.click()}
-          >＋ 附件{attachments.length ? ` ${attachments.length}` : ''}</button>
+          >{attaching ? '读取附件中…'
+            : `＋ 附件${attachments.length ? ` ${attachments.length}` : ''}`}</button>
           <button
             ref={permRef} className="chip-btn" id="permMenuBtn"
             aria-haspopup="menu" aria-expanded={menu === 'perm'}
             onClick={() => openMenu('perm')}
           >{PERMISSION_LABELS[p.permission]} {IconChevronD}</button>
           <button
-            className="chip-btn" id="optBtn" type="button"
+            className="chip-btn" id="optBtn" type="button" aria-label="提示词优化"
             disabled={optimizing}
             aria-busy={optimizing}
             title="提示词优化：输入完或语音输入完后单击，在输入框内优化，可改可还原（手动触发，不自动优化）"
@@ -659,11 +697,20 @@ export default function Composer(p: ComposerProps) {
           <button
             type="button" id="optUndo"
             onClick={() => {
+              // 优化后又改过：直接还原会覆盖新改动，先警告再确认
+              if (text !== lastOptimizedRef.current && !optUndoArmed) {
+                setOptUndoArmed(true);
+                p.onNotice?.('优化后你又改过输入框，再点一次「确认还原」才会覆盖这些改动');
+                return;
+              }
               setText(undoRef.current);
               lastOptimizedRef.current = undoRef.current;
               setOptNote(null);
+              setOptUndoArmed(false);
+              inputRef.current?.focus();
             }}
-          >还原原文</button>
+          >{optUndoArmed && text !== lastOptimizedRef.current
+            ? '确认还原（覆盖改动）' : '还原原文'}</button>
         </div>
       )}
       {voice.retryText && (

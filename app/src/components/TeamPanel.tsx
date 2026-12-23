@@ -7,7 +7,7 @@ import * as api from '../lib/api';
 import type { TeamEvent, TeamSnapshot, TeamSnapshotSession } from '../lib/types';
 import { useAppStore } from '../store/useAppStore';
 import { IconScope } from './icons';
-import { copyText } from '../lib/ui';
+import { copyText, useEscape } from '../lib/ui';
 
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 const SNAPSHOT_MAX_BYTES = 8_000_000;
@@ -26,6 +26,9 @@ export default function TeamPanel() {
   const [busy, setBusy] = useState(false);
   const [busyLabel, setBusyLabel] = useState('');
   const [confirmLeave, setConfirmLeave] = useState(false);
+  const [importingId, setImportingId] = useState<string | null>(null);
+  useEscape(() => setConfirmLeave(false),
+    { enabled: confirmLeave, capture: true });
   const [error, setError] = useState<string | null>(null);
   const [events, setEvents] = useState<TeamEvent[]>([]);
   const [taskTitle, setTaskTitle] = useState('');
@@ -212,13 +215,15 @@ export default function TeamPanel() {
 
   const assignTaskImpl = async () => {
     if (!s.team || !taskTitle.trim()) return;
+    const sentTitle = taskTitle;
     setError(null);
     try {
       await api.teamPush({
         code: s.team.code, type: 'task',
-        payload: { title: taskTitle.trim(), at: Date.now() },
+        payload: { title: sentTitle.trim(), at: Date.now() },
       });
-      setTaskTitle('');
+      // 分派期间新打的下一条任务不被清空
+      setTaskTitle((cur) => (cur === sentTitle ? '' : cur));
       s.showNotice('任务已分派，成员同步后在团队页可见');
       await refreshImpl();
     } catch (e) {
@@ -268,7 +273,10 @@ export default function TeamPanel() {
     }
   };
   const importMirror = (snap: TeamSnapshotSession) =>
-    run(() => importMirrorImpl(snap), '导入中…');
+    run(async () => {
+      setImportingId(snap.id);
+      try { await importMirrorImpl(snap); } finally { setImportingId(null); }
+    }, '导入中…');
 
   const leave = () => {
     s.setTeam(null);
@@ -392,7 +400,8 @@ export default function TeamPanel() {
                     className="chip-btn" disabled={busy || imported.has(`${team.captainUrl ?? ''}|${team.code}|${snap.id}|${snap.updated}`)}
                     onClick={() => void importMirror(snap)}
                   >{imported.has(`${team.captainUrl ?? ''}|${team.code}|${snap.id}|${snap.updated}`)
-                    ? '已导入本机' : '导入到本机'}</button>
+                    ? '已导入本机'
+                    : importingId === snap.id ? '导入中…' : '导入到本机'}</button>
                 </div>
                 {openMirrorId === snap.id && (
                   <div className="mirror-msgs">
@@ -454,11 +463,11 @@ export default function TeamPanel() {
       </p>
       <div className="team-tabs">
         <button
-          className={tab === 'create' ? 'on' : ''}
+          className={tab === 'create' ? 'on' : ''} disabled={busy}
           onClick={() => { setTab('create'); setError(null); }}
         >创建团队（我是队长）</button>
         <button
-          className={tab === 'join' ? 'on' : ''}
+          className={tab === 'join' ? 'on' : ''} disabled={busy}
           onClick={() => { setTab('join'); setError(null); }}
         >加入团队</button>
       </div>

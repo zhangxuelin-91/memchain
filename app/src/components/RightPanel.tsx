@@ -67,7 +67,10 @@ export default function RightPanel(p: RightPanelProps) {
               </div>
             </>
           )}
-          <SemanticEditBox models={p.models} onSubmit={p.onSemanticEdit} />
+          <SemanticEditBox
+            models={p.models} onSubmit={p.onSemanticEdit}
+            selectedTitle={p.nodes.find((n) => n.id === p.selectedNodeId)?.title ?? null}
+          />
         </div>
       ) : (
         <div>

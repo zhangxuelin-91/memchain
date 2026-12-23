@@ -1,5 +1,6 @@
-//! 纯逻辑集成测试（原 tests/mistake-book.mjs / console-reliability.mjs /
-//! opt-*.mjs 的算法断言迁 Rust；HTTP 全链冒烟仍保留 mjs 版）。
+//! 纯逻辑集成测试（原 mistake-book / console-reliability /
+//! opt-*.mjs 的算法断言迁 Rust；全链版在
+//! memchain-core/tests/{mistake_book,console_reliability}.rs）。
 
 use memchain_memory::{
     extract_nodes, local_optimize_prompt, search_memory, ExtractMessage, Mistake,

@@ -71,7 +71,7 @@ export default function ProviderSettings() {
     setForm(blankForm(mode));
   };
 
-  const openEdit = (p: Provider) => {
+  const openEdit = (p: Provider, keep?: Partial<FormState>) => {
     setError(null);
     setConn(null);
     setShowKey(false);
@@ -80,11 +80,12 @@ export default function ProviderSettings() {
       editingId: p.id,
       pick: (CATALOG_IDS as readonly string[]).includes(p.id) ? p.id : 'deepseek',
       customId: p.id,
-      name: p.name === p.id ? '' : p.name,
-      baseUrl: p.baseUrl,
-      apiKey: '',
-      modelsText: p.models.join(', '),
-      fetched: null,
+      name: keep?.name || (p.name === p.id ? '' : p.name),
+      // 从「重复添加」转编辑时保留已填的地址/密钥/模型，不白填一遍
+      baseUrl: keep?.baseUrl || p.baseUrl,
+      apiKey: keep?.apiKey ?? '',
+      modelsText: keep?.modelsText?.trim() ? keep.modelsText : p.models.join(', '),
+      fetched: keep?.fetched ?? null,
     });
   };
 
@@ -436,8 +437,16 @@ export default function ProviderSettings() {
                 <select
                   value={form.pick} disabled={!!form.editingId}
                   onChange={(e) => {
-                    setConn(null); setError(null);
-                    set({ pick: e.target.value, fetched: null });
+                    setError(null);
+                    // 密钥属于某个提供商：换提供商时清掉已填密钥，
+                    // 免得拿 A 的密钥去自动拉 B 的模型还报错看不懂
+                    if (form.apiKey) {
+                      setConn({ text: '已切换提供商，之前填的密钥已清空，填这个提供商的密钥后会自动拉取模型' });
+                      set({ pick: e.target.value, fetched: null, apiKey: '' });
+                    } else {
+                      setConn(null);
+                      set({ pick: e.target.value, fetched: null });
+                    }
                   }}
                 >
                   {CATALOG_IDS.map((id) => (
@@ -460,7 +469,10 @@ export default function ProviderSettings() {
           {duplicate && (
             <div className="mp-warn">
               <span>提供商 {duplicate.id} 已经添加过了，这里保存会被拦下，点右边改已有的。</span>
-              <button className="btn-line sm" onClick={() => openEdit(duplicate)}>
+              <button
+                className="btn-line sm"
+                onClick={() => openEdit(duplicate, form)}
+              >
                 改为编辑已有的
               </button>
             </div>

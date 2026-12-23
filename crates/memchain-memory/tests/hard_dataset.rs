@@ -1,4 +1,4 @@
-//! 难版式数据集集成测试：与 tests/reliability-tag-rag.mjs 的 doubled
+//! 难版式数据集集成测试：与 memchain-core/tests/reliability_tag_rag.rs 的 doubled
 //! 阶段同生成器（50 事实 × 6 干扰 = 350 节点，关键词问法 + 反查改写
 //! 问法各 50 题），断言 Rust 引擎 Acc@1 / Recall@5 不低于 JS 现行门槛
 //! （Acc@1 >= 85%，Recall@5 >= 95%）。

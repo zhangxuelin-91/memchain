@@ -51,8 +51,18 @@ export interface SettingsModalProps {
 }
 
 export default function SettingsModal(p: SettingsModalProps) {
-  // Esc 关闭（内层删除确认等 capture 先行，不连带关设置）
-  useEscape(() => p.onClose?.(), { enabled: p.open });
+  // Esc 关闭（内层删除确认等 capture 先行，不连带关设置）；
+  // 正在输入框里打字时 Esc 不关设置——关掉会卸载整页，
+  // 未保存的提供商表单/密钥就没了，先点关闭按钮或点遮罩才关
+  useEscape(() => {
+    const el = document.activeElement as HTMLElement | null;
+    if (el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA'
+      || el.tagName === 'SELECT' || el.isContentEditable)) {
+      el.blur();
+      return;
+    }
+    p.onClose?.();
+  }, { enabled: p.open });
   if (!p.open) return null;
   return (
     <div className="mask show" id="setMask" onClick={p.onClose}>
@@ -75,7 +85,7 @@ export default function SettingsModal(p: SettingsModalProps) {
           <main className="set-main">
             <div className="set-topbar">
               <span className="sp" />
-              <button className="cfg-btn" onClick={p.onOpenConfig}>打开配置文件</button>
+              <button className="cfg-btn" onClick={p.onOpenConfig}>下载配置文件</button>
               <button
                 className="set-close" aria-label="关闭设置" title="关闭（Esc）"
                 onClick={p.onClose}

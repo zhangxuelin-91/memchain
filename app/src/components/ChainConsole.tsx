@@ -135,6 +135,8 @@ export function MemoryTree({ nodes, selectedId, onSelect }: MemoryTreeProps) {
 export interface SemanticEditBoxProps {
   models: ModelOption[];
   disabled?: boolean;
+  /** 当前选中节点标题（让用户知道改的是哪条；null=未选中） */
+  selectedTitle?: string | null;
   /** 返回 false/Promise<false> = 修改失败，指令保留在框里可改了重发 */
   onSubmit?: (instruction: string, modelId: string | null) =>
     boolean | void | Promise<boolean>;
@@ -142,7 +144,9 @@ export interface SemanticEditBoxProps {
 
 /** 语义修改框：选模型或本地规则（v46 在记忆页底部）。
  * 右栏与全屏控制台各一份，用 class 不用 id，免重复 ID。 */
-export function SemanticEditBox({ models, disabled = false, onSubmit }: SemanticEditBoxProps) {
+export function SemanticEditBox({
+  models, disabled = false, selectedTitle, onSubmit,
+}: SemanticEditBoxProps) {
   const [text, setText] = useState('');
   const [modelId, setModelId] = useState<string>('');
   const [busy, setBusy] = useState(false);
@@ -156,7 +160,12 @@ export function SemanticEditBox({ models, disabled = false, onSubmit }: Semantic
   };
   return (
     <div className="graph-composer">
-      <div className="gc-label">语义修改这条记忆（选模型或本地规则）</div>
+      <div className="gc-label">
+        语义修改这条记忆（选模型或本地规则）
+        {selectedTitle
+          ? <> · 当前选中「{selectedTitle}」</>
+          : <> · 未选中节点，先点一个节点更准</>}
+      </div>
       <select
         title="选择模型做语义修改" value={modelId} disabled={disabled || busy}
         onChange={(e) => setModelId(e.target.value)}
@@ -302,7 +311,7 @@ export function GraphCanvas({ nodes, selectedId, onSelect }: {
           <option value="tb">纵向布局</option>
         </select>
         <button
-          className="chip-btn"
+          className="chip-btn" title="适配视图：重置平移、缩放和手动挪过的节点位置"
           onClick={() => { setView({ x: 0, y: 0, k: 1 }); setOverrides({}); }}
         >Fit</button>
         <span className="graph-hint">拖空白平移 · 滚轮缩放 · 拖节点挪位</span>
@@ -331,6 +340,7 @@ export function GraphCanvas({ nodes, selectedId, onSelect }: {
           }
         }}
         onPointerUp={() => { dragRef.current = null; }}
+        onPointerCancel={() => { dragRef.current = null; }}
         onWheel={(e) => {
           setView((v) => ({
             ...v,
@@ -370,6 +380,9 @@ export function GraphCanvas({ nodes, selectedId, onSelect }: {
                 transform={`translate(${x},${y})`}
                 onPointerDown={(e) => {
                   e.stopPropagation();
+                  // 捕获指针：拖出画布再松手也不会让拖拽状态卡住，
+                  // 下次移动鼠标节点还跟着跑
+                  (e.currentTarget as SVGGElement).setPointerCapture(e.pointerId);
                   onSelect?.(n.id);
                   dragRef.current = {
                     kind: 'node', id: n.id, sx: e.clientX, sy: e.clientY, ox: x, oy: y,
@@ -427,8 +440,17 @@ export default function ChainConsole(p: ChainConsoleProps) {
   const [busy, setBusy] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [editError, setEditError] = useState<string | null>(null);
-  // Esc 返回对话（纵横表打开时其 capture 先关表）
-  useEscape(() => p.onBack?.(), { enabled: !tableOpen, capture: true });
+  // Esc 返回对话（纵横表打开时其 capture 先关表）；
+  // 正在输入 Hint/语义指令/节点编辑时 Esc 只失焦，不退出控制台丢草稿
+  useEscape(() => {
+    const el = document.activeElement as HTMLElement | null;
+    if (el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA'
+      || el.tagName === 'SELECT' || el.isContentEditable)) {
+      el.blur();
+      return;
+    }
+    p.onBack?.();
+  }, { enabled: !tableOpen, capture: true });
   const [edit, setEdit] = useState<{ id: string; title: string; body: string; kind: string } | null>(null);
   const sel = p.nodes.find((n) => n.id === p.selectedId) ?? null;
   const hints = p.nodes.filter((n) => n.kind.includes('Hint'));
@@ -467,13 +489,14 @@ export default function ChainConsole(p: ChainConsoleProps) {
     try { await fn(); } finally { setBusy(false); }
   };
   const injectHint = async () => {
-    const v = hintText.trim();
+    const raw = hintText;
+    const v = raw.trim();
     if (!v || busy) return;
     await runBusy(async () => {
       if (await p.onCreateNode?.({
         title: v.slice(0, 18), body: v, kind: 'Hint 提示',
         parent: p.selectedId ?? null,
-      })) setHintText('');
+      })) setHintText((cur) => (cur === raw ? '' : cur));
     });
   };
 
@@ -488,7 +511,7 @@ export default function ChainConsole(p: ChainConsoleProps) {
         </span>
         <span style={{ flex: 1 }} />
         <button
-          className="chip-btn" disabled={busy}
+          className="chip-btn" disabled={busy} title="添加一个探索方向（Intent）节点"
           onClick={() => void runBusy(() => p.onCreateNode?.({
             title: '新探索方向', kind: 'Intent 方向',
             parent: sel?.id ?? last?.id ?? null,
@@ -512,7 +535,10 @@ export default function ChainConsole(p: ChainConsoleProps) {
           }}
         >Complete</button>
         <button className="chip-btn" onClick={() => setTableOpen(true)}>纵横表</button>
-        <button className="chip-btn" onClick={p.onExportSnapshot}>Snapshot 导出</button>
+        <button
+          className="chip-btn" title="导出本会话记忆节点快照（JSON 文件）"
+          onClick={p.onExportSnapshot}
+        >Snapshot 导出</button>
         <KindLegend />
       </div>
       <div id="graphBody">
@@ -639,7 +665,10 @@ export default function ChainConsole(p: ChainConsoleProps) {
               <MemoryTree
                 nodes={p.nodes} selectedId={p.selectedId} onSelect={selectNode}
               />
-              <SemanticEditBox models={p.models} onSubmit={p.onSemanticEdit} />
+              <SemanticEditBox
+                models={p.models} onSubmit={p.onSemanticEdit}
+                selectedTitle={sel?.title ?? null}
+              />
             </div>
           )}
           {sideTab === 'hints' && (
