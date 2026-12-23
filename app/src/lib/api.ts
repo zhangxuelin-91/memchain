@@ -387,8 +387,8 @@ export async function sendAuthCode(email: string): Promise<void> {
 }
 
 /**
- * 注册。发信通道已配置时验证码强制校验；未配置时 sidecar 降级放行并
- * 返回 codeVerified=false，界面必须明说未校验，不假装邮箱已验证。
+ * 注册。邮箱验证码强制校验，不降级绕过；未配发信时 sidecar 拒绝
+ * （reason=mail_not_configured），界面引导去设置 → 账号配发信。
  */
 export async function registerAccount(args: {
   email: string; password: string; code?: string;

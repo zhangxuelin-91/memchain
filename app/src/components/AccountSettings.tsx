@@ -1,6 +1,6 @@
 // 设置 → 账号：邮箱注册/登录（账号落 sidecar SQLite）+ 发信通道配置。
-// 发信通道已配置时注册强制邮箱验证码；未配置时 sidecar 降级放行，
-// 界面明说「未校验」并引导先配发信（服务器已预填，只填邮箱+授权码）。
+// 注册强制邮箱验证码，不降级绕过；未配发信时拒绝注册并引导先配
+// 发信（服务器已预填 smtp.qq.com:465，只填邮箱+授权码，测试邮件确认）。
 import { useEffect, useRef, useState } from 'react';
 import * as api from '../lib/api';
 import type { MailConfig } from '../lib/types';
@@ -62,8 +62,8 @@ export default function AccountSettings() {
       setCountdown(0);
       if (timer.current) clearInterval(timer.current);
       if (e instanceof api.ApiError && e.reason === 'mail_not_configured') {
-        setError('发信通道还没配：下方「发信通道」服务器已预填，填一次发信邮箱和授权码保存，'
-          + '之后验证码就能真发。在此之前注册不会校验验证码。');
+        setError('发信通道还没配，验证码发不出去：下方「发信通道」服务器已预填'
+          + '（smtp.qq.com:465），填一次发信邮箱和授权码保存，发测试邮件确认后回来注册。');
       } else {
         setError(`验证码没发出去：${errText(e)}`);
       }
@@ -78,15 +78,17 @@ export default function AccountSettings() {
       setError('两次密码不一致。');
       return;
     }
+    if (mode === 'register' && !/^\d{6}$/.test(code.trim())) {
+      setError('注册必须填邮箱验证码：先点「获取验证码」，把邮箱里的 6 位验证码填上。');
+      return;
+    }
     setBusy(true);
     setError(null);
     try {
       if (mode === 'register') {
         const r = await api.registerAccount({ email: em, password, code });
         s.setAccount(r.email);
-        s.showNotice(r.codeVerified
-          ? '注册成功，邮箱已验证'
-          : '注册成功（发信通道未配置，本次未校验邮箱验证码）');
+        s.showNotice('注册成功，邮箱已验证');
       } else {
         const r = await api.loginAccount({ email: em, password });
         s.setAccount(r.email);
@@ -219,7 +221,7 @@ export default function AccountSettings() {
                 <div className="mp-state" style={{ marginTop: 6, lineHeight: 1.6 }}>
                   {mail?.configured
                     ? '验证码会发到你的邮箱，5 分钟内有效。'
-                    : '发信通道还没配（见下方）：配好后验证码真发到邮箱；未配时注册不校验验证码，会如实标注。'}
+                    : '发信通道还没配（见下方）：注册必须验证码，先配好发信、发测试邮件确认，验证码才能发到邮箱。'}
                 </div>
               </div>
             </>

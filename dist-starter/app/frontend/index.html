@@ -2502,7 +2502,7 @@ function setPageRender(){
       '<div style="text-align:center;padding:26px 0">'+
       '<img src="'+document.querySelector('.logo img').src+'" style="width:72px;height:72px;border-radius:18px">'+
       '<h3 style="margin-top:16px">忆链 MemChain</h3>'+
-      '<p class="desc">换模型，不换记忆<br>基于 DeepSeek Harness 底座 · TAG+RAG+SLC 分层记忆<br>版本 <span id=\"appVer\">0.3.22</span></p></div>'+
+      '<p class="desc">换模型，不换记忆<br>基于 DeepSeek Harness 底座 · TAG+RAG+SLC 分层记忆<br>版本 <span id=\"appVer\">0.3.23</span></p></div>'+
       row('检查更新','发现新版自动下载更新，数据保留', '<button class="chip-btn" id="checkUpdate">检查</button>')+
       row('更新通道','调试：10 秒轮询实时更新；正式：30 分钟轮询',
         '<select id="updateChannel" class="model-sel"><option value="stable">正式通道</option><option value="debug">调试通道</option></select>')+
@@ -3588,13 +3588,13 @@ main{grid-template-columns:var(--lw,292px) 1fr var(--rw,330px)}
       '<input id="authCode" inputmode="numeric" placeholder="6 位验证码" style="flex:1">'+
       '<button class="chip-btn" id="authSend" style="white-space:nowrap">获取验证码</button></div>'+
       '<div id="authCodeNote" style="font-size:12px;color:var(--muted);margin-top:6px;line-height:1.5">'+
-      (window.__mcSidecar?'验证码会发到你的邮箱，5 分钟内有效。'
-        :'预览版暂不校验验证码，软件版邮箱验证。直接填邮箱和密码即可注册。')+'</div>';
+      (window.__mcSidecar?'注册必须填邮箱验证码：点「获取验证码」，验证码发到你的邮箱，5 分钟内有效。'
+        :'预览版没有本地发信服务，不能注册；请在软件里注册，验证码会发到邮箱。')+'</div>';
     pass2.closest('.mp-field').before(field);
     const btn=field.querySelector('#authSend');
     const note=field.querySelector('#authCodeNote');
     const guideMail=()=>{
-      note.innerHTML='发信通道还没配：服务器已预填，只需填一次发信邮箱和授权码。'+
+      note.innerHTML='发信通道还没配，验证码发不出去：服务器已预填（smtp.qq.com:465），填一次发信邮箱和授权码保存，发测试邮件确认后回来注册。'+
         '<button class="chip-btn" id="authGoMail" style="margin-left:6px">去配置</button>';
       note.querySelector('#authGoMail').onclick=()=>{
         const dlg=field.closest('.mc-dlg');if(dlg)dlg.remove();
@@ -3614,7 +3614,7 @@ main{grid-template-columns:var(--lw,292px) 1fr var(--rw,330px)}
     btn.onclick=async()=>{
       const email=document.querySelector('#authEmail').value.trim().toLowerCase();
       if(!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)){toast('先填对邮箱');return}
-      if(!window.__mcSidecar){toast('预览版暂不校验验证码，软件版邮箱验证。直接点注册并登录就行');return}
+      if(!window.__mcSidecar){toast('预览版没有本地发信服务，不能发验证码；请在软件里注册');return}
       btn.disabled=true;let n=60;btn.textContent=n+'s 后重发';
       const timer=setInterval(()=>{n--;if(n<=0){clearInterval(timer);
         btn.disabled=false;btn.textContent='获取验证码'}else btn.textContent=n+'s 后重发'},1000);
@@ -3622,11 +3622,12 @@ main{grid-template-columns:var(--lw,292px) 1fr var(--rw,330px)}
         const r=await fetch('/api/auth/send-code',{method:'POST',
           headers:{'content-type':'application/json'},body:JSON.stringify({email})});
         const d=await r.json();
-        if(d.ok)toast('验证码已发到邮箱');
-        else if(d.reason==='mail_not_configured'){
+        if(d.ok)toast(d.hint||'验证码已发到邮箱，5 分钟内有效');
+        else{
           clearInterval(timer);btn.disabled=false;btn.textContent='获取验证码';
-          guideMail();toast('发信通道未配置，点「去配置」填一次邮箱和授权码');
-        }else toast(d.hint||'发送失败，稍后再试');
+          if(d.reason==='mail_not_configured')guideMail();
+          toast(d.hint||'验证码没发出去，稍后再试');
+        }
       }catch(e){toast('当前是界面预览，发信接口在软件本地服务里')}
     };
   });
@@ -3952,6 +3953,8 @@ main{grid-template-columns:var(--lw,292px) 1fr var(--rw,330px)}
       if(mode==='register'){
         const p2=mask.querySelector('#authPass2');
         if(p2&&pass!==p2.value){toast('两次密码不一致');return}
+        if(!codeEl||!/^\d{6}$/.test(codeEl.value.trim())){
+          toast('注册必须填邮箱验证码：先点「获取验证码」，把邮箱里的 6 位验证码填上');return}
       }
       okBtn.disabled=true;okBtn.textContent='处理中…';
       try{
@@ -4657,6 +4660,7 @@ main{grid-template-columns:var(--lw,292px) 1fr var(--rw,330px)}
       if(pass.length<6){say('密码至少 6 位',1);return}
       const hs=await hashes(email+':'+pass);
       if(mode==='register'){
+        say('注册需要邮箱验证码，预览版没有本地发信服务发不了验证码；请在软件里注册（先到设置 → 账号配发信通道）',1);return;
         if(DB.accounts[email]){say('这个邮箱已注册，点下面「去登录」',1);return}
         if(pass!==mask.querySelector('#authPass2').value){say('两次密码不一致',1);return}
         DB.accounts[email]={passHash:hs[hs.length-1],created:Date.now()};

@@ -66,17 +66,13 @@ const xOrigin = await fetch(BASE + '/api/update/apply', { method: 'POST',
   headers: { 'content-type': 'text/plain', origin: 'https://evil.example' }, body: '{}' });
 check('CSRF 跨站 Origin 拒绝', xOrigin.status === 403, 'status=' + xOrigin.status);
 
-// 注册登录
-const reg = await post('/api/auth/register', { email: 'a@test.cn', password: 'secret1' });
-check('注册（未配发信如实降级）', reg.ok && reg.codeVerified === false, JSON.stringify(reg).slice(0, 120));
-const dup = await post('/api/auth/register', { email: 'a@test.cn', password: 'secret1' });
-check('重复注册 409', dup.status === 409);
-const badLogin = await post('/api/auth/login', { email: 'a@test.cn', password: 'wrong-pass' });
-check('错密码 401', badLogin.status === 401);
-const login = await post('/api/auth/login', { email: 'a@test.cn', password: 'secret1' });
-check('登录成功', !!login.ok);
+// 注册登录：验证码强制，未配发信拒绝注册（全链见 tests/auth-code-register.mjs）
+const reg = await post('/api/auth/register', { email: 'a@test.cn', password: 'secret1', code: '123456' });
+check('未配发信注册拒绝 503 不降级', reg.status === 503 && reg.reason === 'mail_not_configured', JSON.stringify(reg).slice(0, 120));
 const sendCode = await post('/api/auth/send-code', { email: 'a@test.cn' });
 check('验证码未配置 503 平实提示', sendCode.status === 503 && /发信/.test(sendCode.hint || ''), sendCode.hint);
+const noAcc = await post('/api/auth/login', { email: 'a@test.cn', password: 'secret1' });
+check('未注册登录 404 引导注册', noAcc.status === 404);
 
 // 会话 + 消息 + 记忆
 await post('/api/sessions', { id: 'parent', title: '父对话' });

@@ -14,6 +14,7 @@ import { dirname, join, resolve, relative, isAbsolute} from 'node:path';
 import { createHash, randomInt, randomBytes, scryptSync, timingSafeEqual} from 'node:crypto';
 import { DatabaseSync} from 'node:sqlite';
 import tls from 'node:tls';
+import net from 'node:net';
 import { homedir} from 'node:os';
 import { spawn} from 'node:child_process';
 
@@ -25,7 +26,7 @@ const here = dunce(dirname(fileURLToPath(import.meta.url)));
 const root = join(here, '..', 'frontend');
 const dataDir = dunce(process.env.MEMCHAIN_DATA_DIR) || join(here, '..', 'data');
 const port = +(process.env.MEMCHAIN_PORT || 17890);
-const VERSION = '0.3.22';
+const VERSION = '0.3.23';
 const workspaceRoot = resolve(dunce(process.env.MEMCHAIN_WORKSPACE) || join(here, '..', 'workspace'));
 const DEFAULT_GITHUB_REPO = 'zhangxuelin-91/memchain';
 const updateUrlEnv = process.env.MEMCHAIN_UPDATE_URL || '';
@@ -130,9 +131,10 @@ const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 // ---------- 邮箱验证码（原生 SMTP，无 nodemailer 依赖） ----------
 const codes = new Map();
-function smtpSend({ host, port: p, user, pass, from, to, subject, text}) {
+function smtpSend({ host, port: p, user, pass, from, to, subject, text, ssl}) {
 return new Promise((resolve, reject) => {
-const sock = tls.connect(p || 465, host, { servername: host}, () => {});
+const sock = ssl === false ? net.connect(p || 25, host, () => {})
+  : tls.connect(p || 465, host, { servername: host}, () => {});
 let buf = '', step = 0;
 const cmds = [
 `EHLO memchain.local`,
@@ -164,11 +166,12 @@ async function loadMailCfg() {
 const e = process.env;
 if (e.MEMCHAIN_SMTP_HOST && e.MEMCHAIN_SMTP_USER && e.MEMCHAIN_SMTP_PASS)
   mailCfgCache = { host: e.MEMCHAIN_SMTP_HOST, port: +(e.MEMCHAIN_SMTP_PORT || 465),
+    ssl: e.MEMCHAIN_SMTP_SSL !== '0',
     user: e.MEMCHAIN_SMTP_USER, pass: e.MEMCHAIN_SMTP_PASS, from: e.MEMCHAIN_MAIL_FROM || e.MEMCHAIN_SMTP_USER };
 else {
   try { const m = JSON.parse((await loadCreds())['__mail'] || 'null');
     mailCfgCache = (m && m.user && m.pass)
-      ? { host: m.host || 'smtp.qq.com', port: +(m.port || 465), ssl: true,
+      ? { host: m.host || 'smtp.qq.com', port: +(m.port || 465), ssl: m.ssl !== false,
           user: m.user, pass: m.pass, from: m.from || m.user } : null;
   } catch { mailCfgCache = null; }
 }
@@ -187,13 +190,23 @@ async function sendMail(to, code) {
 return sendMailRaw(to, '忆链 MemChain 注册验证码',
   `你的验证码是 ${code}，5 分钟内有效。如非本人操作请忽略。`);
 }
-function verifyCode(email, code) {
-const rec = codes.get((email || '').toLowerCase());
-if (!rec) return false;
+function verifyCode(email, code) { return verifyCodeDetailed(email, code).ok; }
+function verifyCodeDetailed(email, code) {
+const key = (email || '').toLowerCase();
+const rec = codes.get(key);
+if (!code || !String(code).trim())
+  return { ok: false, reason: 'code_required', hint: '注册必须填邮箱验证码：先点「获取验证码」，把邮箱里的 6 位验证码填上' };
+if (!rec)
+  return { ok: false, reason: 'code_missing', hint: '还没获取验证码，或验证码已用过：点「获取验证码」重新发一封' };
+if (rec.exp <= Date.now()) { codes.delete(key);
+  return { ok: false, reason: 'code_expired', hint: '验证码已过期（5 分钟有效），点「获取验证码」重新发一封' }; }
 rec.tries++;
-const ok = rec.exp > Date.now() && rec.tries <= 5 && rec.hash === sha(String(code || ''));
-if (ok) codes.delete(email.toLowerCase());
-return ok;
+if (rec.tries > 5) { codes.delete(key);
+  return { ok: false, reason: 'code_too_many', hint: '验证码输错太多次，这封已作废，点「获取验证码」重新发一封' }; }
+if (rec.hash !== sha(String(code).trim()))
+  return { ok: false, reason: 'code_wrong', hint: '验证码不对，再对一下邮箱里最新那封（旧验证码会作废）' };
+codes.delete(key);
+return { ok: true };
 }
 
 // ---------- 账号 ----------
@@ -1838,7 +1851,7 @@ return json(res, 200, { ok: true, app: 'memchain', version: kvGet('app-version')
 if (path === '/api/mail/config' && req.method === 'GET') {
   const cfg = mailCfgCache || await loadMailCfg();
   return json(res, 200, { ok: true, configured: !!cfg,
-    host: cfg?.host || 'smtp.qq.com', port: cfg?.port || 465, ssl: true,
+    host: cfg?.host || 'smtp.qq.com', port: cfg?.port || 465, ssl: cfg ? cfg.ssl !== false : true,
     user: cfg?.user || '', from: cfg?.from || '',
     hint: cfg ? '发信通道已配置，注册验证码会真发到邮箱'
       : '未配置：服务器已预填（smtp.qq.com:465 SSL），只填发信邮箱和授权码保存一次即可' });
@@ -1850,12 +1863,12 @@ if (path === '/api/mail/config' && req.method === 'POST') {
   const pass = String(b.pass || (prev && prev.user === String(b.user || '').trim() ? prev.pass : ''));
   if (!EMAIL_RE.test(b.user || '') || !pass)
     return json(res, 400, { ok: false, hint: '只填发信邮箱和授权码保存即可（授权码不是邮箱登录密码）' });
-  const cfg = { host: String(b.host || 'smtp.qq.com').trim(), port: +(b.port || 465), ssl: true,
+  const cfg = { host: String(b.host || 'smtp.qq.com').trim(), port: +(b.port || 465), ssl: b.ssl === false ? false : true,
     user: String(b.user).trim(), pass, from: String(b.from || b.user).trim() };
   await saveCred('__mail', JSON.stringify(cfg));
   mailCfgCache = cfg;
   return json(res, 200, { ok: true, configured: true, user: cfg.user,
-    host: cfg.host, port: cfg.port, ssl: true,
+    host: cfg.host, port: cfg.port, ssl: cfg.ssl !== false,
     hint: '已保存，重启软件也不用再填。点「发送测试邮件」确认能发出去' });
 }
 if (path === '/api/mail/test' && req.method === 'POST') {
@@ -1874,18 +1887,32 @@ if (path === '/api/mail/test' && req.method === 'POST') {
 // --- 验证码 ---
 if (path === '/api/auth/send-code' && req.method === 'POST') {
 const { email} = await bodyJson(req);
-if (!EMAIL_RE.test(email || '')) return json(res, 400, { ok: false, reason: 'bad_email', hint: '邮箱格式不对'});
+if (!EMAIL_RE.test(email || '')) return json(res, 400, { ok: false, reason: 'bad_email', hint: '邮箱格式不对，再检查一下'});
+const em = email.toLowerCase();
+if (!(mailCfgCache || await loadMailCfg()))
+return json(res, 503, { ok: false, reason: 'mail_not_configured',
+  hint: '发信通道还没配，验证码发不出去：到设置 → 账号 → 发信通道，服务器已预填（smtp.qq.com:465），填一次发信邮箱和授权码保存，再点「发送测试邮件」确认' });
+const prev = codes.get(em);
+if (prev && prev.sentAt && Date.now() - prev.sentAt < 60e3)
+return json(res, 429, { ok: false, reason: 'code_cooldown',
+  hint: '验证码刚发过，60 秒后再重新获取，先去邮箱看看（包括垃圾箱）' });
 const code = String(randomInt(100000, 1000000));
-codes.set(email.toLowerCase(), { hash: sha(code), exp: Date.now() + 5 * 60e3, tries: 0});
+codes.set(em, { hash: sha(code), exp: Date.now() + 5 * 60e3, tries: 0, sentAt: Date.now()});
 try {
-const r = await sendMail(email, code);
-return json(res, r.ok? 200: 503, r);
-} catch (e) { return json(res, 502, { ok: false, reason: 'smtp_error', hint: '发信失败：' + e.message});}
+const r = await sendMail(em, code);
+if (!r.ok) { codes.delete(em); return json(res, 503, r); }
+return json(res, 200, { ok: true, expiresIn: 300, cooldown: 60,
+  hint: '验证码已发到邮箱，5 分钟内有效' });
+} catch (e) { codes.delete(em);
+return json(res, 502, { ok: false, reason: 'smtp_error',
+  hint: /535|auth/i.test(e.message)
+    ? '验证码没发出去：授权码不对或已失效，到设置 → 账号重新填授权码（去 QQ 邮箱重新生成）'
+    : '验证码没发出去：' + e.message + '。检查授权码和 SMTP 是否开启，可先发测试邮件确认' }); }
 }
 if (path === '/api/auth/verify-code' && req.method === 'POST') {
 const { email, code} = await bodyJson(req);
-const ok = verifyCode(email, code);
-return json(res, ok? 200: 400, { ok,...(ok? {}: { hint: '验证码不对或已过期，重新获取'})});
+const v = verifyCodeDetailed(email, code);
+return json(res, v.ok? 200: 400, v);
 }
 // --- 注册/登录 ---
 if (path === '/api/auth/register' && req.method === 'POST') {
@@ -1895,16 +1922,18 @@ if (!EMAIL_RE.test(em)) return json(res, 400, { ok: false, hint: '邮箱格式�
 if (!password || password.length < 6) return json(res, 400, { ok: false, hint: '密码至少 6 位'});
 if (db.prepare('SELECT email FROM accounts WHERE email=?').get(em))
 return json(res, 409, { ok: false, hint: '这个邮箱已注册，去登录'});
-// 配置了发信通道才强制验证码；未配置时明确告知降级，不假装校验
-const mailOn = mailConfigured();
-if (mailOn &&!verifyCode(em, code))
-return json(res, 400, { ok: false, hint: '验证码不对或已过期，重新获取'});
+// 注册必须邮箱验证码校验，不降级绕过；未配发信先引导配置
+if (!(mailCfgCache || await loadMailCfg()))
+return json(res, 503, { ok: false, reason: 'mail_not_configured',
+  hint: '注册需要邮箱验证码，但发信通道还没配：到设置 → 账号 → 发信通道，服务器已预填（smtp.qq.com:465），填一次发信邮箱和授权码保存，发测试邮件确认后回来注册' });
+const v = verifyCodeDetailed(em, code);
+if (!v.ok) return json(res, 400, v);
 const salt = randomBytes(8).toString('hex');
 db.prepare('INSERT INTO accounts(email,pass_hash,salt,created) VALUES(?,?,?,?)')
 .run(em, hashPass(password, salt), salt, Date.now());
 const token = randomBytes(24).toString('hex');
 tokens.set(sha(token), em);
-return json(res, 200, { ok: true, email: em, token, codeVerified: mailOn});
+return json(res, 200, { ok: true, email: em, token, codeVerified: true});
 }
 if (path === '/api/auth/login' && req.method === 'POST') {
 const { email, password} = await bodyJson(req);
