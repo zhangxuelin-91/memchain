@@ -216,7 +216,7 @@ pub struct Candidate {
 /// 每一路都问完（raw 不早停），高于 `threshold` 的去重降序；
 /// 一路都没有新版时返回见过的最高版单个；全部失败抛最后一路
 /// 错误（经 [`plain_update_error`]）；源列表为空返回空。
-pub fn fetch_candidates<F: Fetcher>(
+pub fn fetch_candidates<F: Fetcher + Sync>(
     fetcher: &F,
     sources: &[String],
     threshold: &str,
@@ -224,14 +224,31 @@ pub fn fetch_candidates<F: Fetcher>(
     if sources.is_empty() {
         return Ok(Vec::new());
     }
+    // 并行问全部源：串行时被墙的源每路吃满 10s 超时，一轮
+    // tick 可拖近一分钟且排队积压；并行后一轮约等于最慢一路。
+    let results: Vec<Result<Manifest, String>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = sources
+            .iter()
+            .map(|src| {
+                scope.spawn(move || {
+                    let buf =
+                        fetcher.fetch_capped(src, Duration::from_secs(10), 256 * 1024)?;
+                    let text = String::from_utf8_lossy(&buf);
+                    parse_manifest(&text).map_err(|e| e.to_string())
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| {
+                h.join()
+                    .unwrap_or_else(|_| Err("更新源抓取线程异常".to_string()))
+            })
+            .collect()
+    });
     let mut found: Vec<(Manifest, String)> = Vec::new();
     let mut last_err: Option<String> = None;
-    for src in sources {
-        let attempt = (|| -> Result<Manifest, String> {
-            let buf = fetcher.fetch_capped(src, Duration::from_secs(10), 256 * 1024)?;
-            let text = String::from_utf8_lossy(&buf);
-            parse_manifest(&text).map_err(|e| e.to_string())
-        })();
+    for (src, attempt) in sources.iter().zip(results) {
         match attempt {
             Ok(m) => found.push((m, src.clone())),
             Err(e) => last_err = Some(e),
@@ -413,13 +430,33 @@ pub fn download_installer<F: Fetcher>(
             "安装包地址不是 https，已拒绝下载（请到设置→关于检查更新后重试）",
         ));
     }
-    let buf = fetcher
-        .fetch_capped(
-            &installer.url,
-            Duration::from_secs(600),
-            INSTALLER_MAX_BYTES,
-        )
-        .map_err(|e| UpdateExecError::failed(plain_update_error(&e, None)))?;
+    // 直连 github.com 在大陆网络常被墙/极慢：先给直连 150s，
+    // 失败再走 gh-proxy 加速镜像（sha256 校验兜底完整性）。
+    let mut attempts = vec![(installer.url.clone(), Duration::from_secs(150))];
+    if installer.url.starts_with("https://github.com/") {
+        attempts.push((
+            format!("https://gh-proxy.com/{}", installer.url),
+            Duration::from_secs(450),
+        ));
+    }
+    let mut buf = Vec::new();
+    let mut last_err = String::new();
+    for (url, timeout) in &attempts {
+        match fetcher.fetch_capped(url, *timeout, INSTALLER_MAX_BYTES) {
+            Ok(b) if !b.is_empty() => {
+                buf = b;
+                break;
+            }
+            Ok(_) => last_err = "安装包下载为空".to_string(),
+            Err(e) => last_err = e,
+        }
+    }
+    if buf.is_empty() {
+        return Err(UpdateExecError::failed(plain_update_error(
+            &last_err,
+            None,
+        )));
+    }
     if buf.is_empty() {
         return Err(UpdateExecError::failed(
             "安装包下载为空，已拒绝（稍后重试，或打开下载页手动下载）",
@@ -1592,8 +1629,8 @@ mod tests {
         assert_eq!(cands.len(), 1);
         assert_eq!(cands[0].manifest.version, "0.3.30");
         assert!(cands[0].source.contains("cdn.jsdelivr.net"));
-        // 全部路都问过（5 路）
-        assert_eq!(f.calls.lock().unwrap().len(), 5);
+        // 全部路都问过（6 路，含 gh-proxy 兜底）
+        assert_eq!(f.calls.lock().unwrap().len(), 6);
         // 没有新版时返回见过的最高版
         let cands = fetch_candidates(&f, &sources, "0.3.30").unwrap();
         assert_eq!(cands.len(), 1);

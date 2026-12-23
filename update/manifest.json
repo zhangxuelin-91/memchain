@@ -1,8 +1,8 @@
 {
-  "version": "0.3.51",
-  "packageUrl": "package-0.3.51.json",
-  "sha256": "732ec473885ce29623332f4a0739ef19caa782a9356e635fc206ab3fcf1e818a",
-  "notes": "热更新：权限/会话竞态序号、语义框按会话隔离、多智能体失效槽位清理、定时任务失败可见、壳版本对齐",
+  "version": "0.3.52",
+  "packageUrl": "package-0.3.52.json",
+  "sha256": "ba65167980289b36e71025922281b12a793689e26e769803391cbdb814922b74",
+  "notes": "远程更新修复：镜像重排加gh-proxy兜底/并行抓源/安装包镜像下载",
   "installer": {
     "version": "0.3.51",
     "url": "https://github.com/zhangxuelin-91/memchain/releases/download/v0.3.51/MemChain_0.3.51_x64-setup.exe",
