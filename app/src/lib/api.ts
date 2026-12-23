@@ -675,6 +675,8 @@ export async function chatStream(args: {
   /** 推理强度：low/high 随请求发后端转 reasoning_effort；
    * medium 为默认不附加参数（兼容不认该字段的提供商） */
   effort?: 'low' | 'medium' | 'high';
+  /** false 时不注入长期记忆（模型对比隔离，避免记忆污染对比） */
+  useMemory?: boolean;
   onDelta: (delta: string, full: string) => void;
   signal?: AbortSignal;
 }): Promise<string> {
@@ -688,6 +690,7 @@ export async function chatStream(args: {
         ...(args.scope ? { scope: args.scope } : {}),
         ...(args.effort && args.effort !== 'medium'
           ? { effort: args.effort } : {}),
+        ...(args.useMemory === false ? { useMemory: false } : {}),
       }),
       signal: args.signal,
     });

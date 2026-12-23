@@ -139,7 +139,7 @@ export const CATALOG_IDS = [
   'cloudflare-ai-gateway', 'cloudflare-workers-ai', 'deepseek', 'fireworks',
   'github-copilot', 'google', 'google-vertex', 'groq', 'huggingface', 'kimi',
   'minimax', 'mistral', 'moonshot', 'openai', 'openrouter', 'qwen',
-  'siliconflow', 'together', 'volcengine', 'xai', 'zhipu',
+  'siliconflow', 'together', 'volcengine', 'xai', 'zhipu', 'nvidia', 'mistral',
 ] as const;
 
 /**
@@ -164,6 +164,12 @@ export const CATALOG_BASE: Record<string, string> = {
   xai: 'https://api.x.ai/v1',
   google: 'https://generativelanguage.googleapis.com/v1beta/openai',
   gemini: 'https://generativelanguage.googleapis.com/v1beta/openai',
+  cerebras: 'https://api.cerebras.ai/v1',
+  mistral: 'https://api.mistral.ai/v1',
+  huggingface: 'https://router.huggingface.co/v1',
+  together: 'https://api.together.xyz/v1',
+  fireworks: 'https://api.fireworks.ai/inference/v1',
+  nvidia: 'https://integrate.api.nvidia.com/v1',
 };
 
 /** GET /api/mail/config：发信通道状态（授权码永不回显） */

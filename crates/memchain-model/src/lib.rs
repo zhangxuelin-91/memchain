@@ -55,6 +55,12 @@ pub const CATALOG_BASE: &[(&str, &str)] = &[
         "gemini",
         "https://generativelanguage.googleapis.com/v1beta/openai",
     ),
+    ("cerebras", "https://api.cerebras.ai/v1"),
+    ("mistral", "https://api.mistral.ai/v1"),
+    ("huggingface", "https://router.huggingface.co/v1"),
+    ("together", "https://api.together.xyz/v1"),
+    ("fireworks", "https://api.fireworks.ai/inference/v1"),
+    ("nvidia", "https://integrate.api.nvidia.com/v1"),
 ];
 
 /// 目录默认地址（id 大小写不敏感，与 sidecar 一致）。

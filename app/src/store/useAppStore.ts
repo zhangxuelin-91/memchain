@@ -15,6 +15,12 @@ import type {
 } from '../lib/types';
 import { DEFAULT_PREFS } from '../lib/types';
 import { scrubVerbatimText } from '../lib/paths';
+import {
+  fallbackOrder, loadFallbackSlots, loadHealth, recordHealth, shouldFailover,
+} from '../lib/freeModels';
+import {
+  estimateTokens, loadOutbox, queueOutbox, recordUsage, removeOutbox,
+} from '../lib/agentTools';
 
 const LS = {
   theme: 'memchain-theme',
@@ -395,6 +401,27 @@ export const useAppStore = create<AppState>()((set, get) => {
     });
   };
 
+  let outboxFlushing = false;
+  const flushOutbox = async () => {
+    if (outboxFlushing || get().conn !== 'online' || get().busy) return;
+    const items = loadOutbox();
+    if (!items.length) return;
+    outboxFlushing = true;
+    try {
+      for (const item of items) {
+        if (item.sessionId && get().sessions.some((s) => s.id === item.sessionId)) {
+          await get().selectSession(item.sessionId);
+        }
+        const ok = await get().sendMessage(item.text);
+        if (!ok) break;
+        removeOutbox(item.id);
+        // 等本轮生成结束再发下一条，不并发串话
+        while (get().busy) await new Promise((r) => setTimeout(r, 300));
+      }
+      if (!loadOutbox().length) showNotice('离线发件箱已全部发出');
+    } finally { outboxFlushing = false; }
+  };
+
   /**
    * 连上后重拉全量：sessions/providers/权限/共享组/SLC +
    * 当前会话消息与节点（force，断连期间的数据变化要看见）。
@@ -437,6 +464,7 @@ export const useAppStore = create<AppState>()((set, get) => {
             set({ shareGroups: groups, descendantSummaryOff }))
           .catch(() => { /* 共享组读不到不挡主链路 */ });
         if (active && !get().busy) await loadSessionData(active.id, true);
+        void flushOutbox();
       } catch (e) {
         set({ loading: false });
         // 断连已由连接监听明说并在重连，这里不叠第二条提示
@@ -720,7 +748,12 @@ export const useAppStore = create<AppState>()((set, get) => {
         return Promise.resolve(false);
       }
       if (st.conn !== 'online') {
-        showNotice('本地服务未连接，消息还没发出去（输入已保留）。连上 sidecar 后再发送。');
+        if (text && attachments.length === 0) {
+          queueOutbox(st.activeId, text);
+          showNotice('本地服务未连接，消息已进离线发件箱，连上后自动发送');
+          return Promise.resolve(true);
+        }
+        showNotice('本地服务未连接，带附件的消息先保留输入，连上后再发送。');
         return Promise.resolve(false);
       }
       if (st.multi.enabled && !st.multi.slots[0]) {
@@ -901,19 +934,56 @@ export const useAppStore = create<AppState>()((set, get) => {
               && get().health?.chatScope !== true) {
               showNotice('当前核心版本太旧，本会话 MCP/Skill 作用域这次未生效（消息照常发送）；安装最新版忆链后开关才真正生效。');
             }
-            try {
-              reply = await api.chatStream({
-                slot, sessionId: sid, messages: history, scope,
-                effort: get().effort, signal: abort.signal,
-                onDelta: (_d, full) => {
-                  const now = Date.now();
-                  if (now - lastFlush > 60) { lastFlush = now; flush(full); }
-                },
-              });
-              if (!reply.trim()) {
-                reply = '（模型没有返回内容，检查模型配置后重试）';
+            // 多源容灾：主模型限流/故障且无部分回复时，按健康分切备用
+            // 模型重试（用户自有 key）；已出字不切换，避免两段回复拼接。
+            const chain = fallbackOrder(
+              slot, loadFallbackSlots(), get().models.map((m) => m.id), loadHealth());
+            let lastErr: unknown = null;
+            reply = '';
+            for (let ci = 0; ci < chain.length; ci++) {
+              const curSlot = chain[ci];
+              const t0 = Date.now();
+              try {
+                reply = await api.chatStream({
+                  slot: curSlot, sessionId: sid, messages: history, scope,
+                  effort: get().effort, signal: abort.signal,
+                  onDelta: (_d, full) => {
+                    const now = Date.now();
+                    if (now - lastFlush > 60) { lastFlush = now; flush(full); }
+                  },
+                });
+                recordHealth(curSlot, true);
+                recordUsage({
+                  at: Date.now(), slot: curSlot, sessionId: sid,
+                  promptTokens: estimateTokens(sendText),
+                  replyTokens: estimateTokens(reply),
+                  ms: Date.now() - t0, ok: true,
+                });
+                if (ci > 0) {
+                  replyMeta = curSlot;
+                  showNotice(`主模型不可用，已自动切换备用模型：${curSlot}`);
+                }
+                lastErr = null;
+                break;
+              } catch (e) {
+                lastErr = e;
+                recordHealth(curSlot, false, errText(e));
+                recordUsage({
+                  at: Date.now(), slot: curSlot, sessionId: sid,
+                  promptTokens: estimateTokens(sendText), replyTokens: 0,
+                  ms: Date.now() - t0, ok: false,
+                });
+                const partial = e instanceof api.ApiError ? e.partial : undefined;
+                const canSwitch = ci < chain.length - 1 && !partial?.trim()
+                  && shouldFailover(
+                    e instanceof api.ApiError ? e.status : undefined,
+                    e instanceof api.ApiError ? e.reason : undefined);
+                if (!canSwitch) break;
+                flush(`（${curSlot} 不可用，正在切换备用模型…）`);
               }
-            } catch (e) {
+            }
+            if (lastErr) {
+              const e = lastErr;
               // 断流/流中途报错：已收到的部分回复保留展示，
               // 错误原因附在部分回复下方，不整段覆盖成失败文案
               const partial = e instanceof api.ApiError ? e.partial : undefined;
@@ -929,6 +999,8 @@ export const useAppStore = create<AppState>()((set, get) => {
                 reply = `调用失败：${errText(e)}\n消息已保存在本机对话中，修好配置后重新发送即可。`;
                 showNotice('调用失败，原因已写在回复里');
               }
+            } else if (!reply.trim()) {
+              reply = '（模型没有返回内容，检查模型配置后重试）';
             }
             flush(reply);
           }

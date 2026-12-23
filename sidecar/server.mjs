@@ -123,7 +123,7 @@ const dataDir = resolve(dunce(process.env.MEMCHAIN_DATA_DIR) || join(here, '..',
 const dbPath = join(dataDir, 'memchain.db');
 const credPath = join(dataDir, 'credentials.json');
 const port = +(process.env.MEMCHAIN_PORT || 17890);
-const VERSION = '0.3.53';
+const VERSION = '0.3.54';
 // 默认工作区：壳传 MEMCHAIN_WORKSPACE=AppData/workspace 并预创建；
 // 无壳直跑时回退应用根 workspace。目录建不出来（被同名文件占、权限、
 // 只读安装目录）时退到数据目录下 workspace 再退用户目录，宁可换个
@@ -200,6 +200,14 @@ const channels = {
   // 事件时不堵本机业务主通道（mirror/pushRemote 无房间状态，
   // 独立 core 进程安全；房间真值只在队长机 main 通道进程）。
   team: { proc: null, buf: '', waiters: [], chain: Promise.resolve() },
+  // teamSend：成员发送专道。mirror 长轮询最长挂 25s，若与
+  // pushRemote 同道，发送要排在自己的长轮询后面（平均 +10s，
+  // 审计 P0）；发送无房间状态，独立进程安全。
+  teamSend: { proc: null, buf: '', waiters: [], chain: Promise.resolve() },
+  // teamRoom：队长机房间四件套独占通道。房间状态在 core 进程
+  // 内存，全部房间 op 必须同进程防分叉；独立于 main 后队长
+  // 生成回复/多智能体长 op 不再堵成员 join/push/pull（审计 P0）。
+  teamRoom: { proc: null, buf: '', waiters: [], chain: Promise.resolve() },
 };
 function ensureCore(ch) {
   if (ch.proc && !ch.proc.killed) return ch.proc;
@@ -570,9 +578,9 @@ const ROUTES = [
   ['GET', '/api/share/groups', 'share.groups'],
   ['POST', '/api/share/descendant-summary', 'share.descendantSummary', 'body'],
   ['GET', '/api/tasks', 'tasks.get'], ['PUT', '/api/tasks', 'tasks.put', 'body'],
-  ['GET', '/api/tasks/fires', 'tasks.fires', c => ({ since: Math.max(0, Math.trunc(+c.q.get('since')) || 0) })],
-  ['GET', '/api/update/check', 'update.check', undefined, { timeout: 90000 }],
-  ['GET', '/api/update/status', 'update.status'],
+  ['GET', '/api/tasks/fires', 'tasks.fires', c => ({ since: Math.max(0, Math.trunc(+c.q.get('since')) || 0) }), { channel: 'aux' }],
+  ['GET', '/api/update/check', 'update.check', undefined, { timeout: 90000, channel: 'update' }],
+  ['GET', '/api/update/status', 'update.status', undefined, { channel: 'aux' }],
   // 大改安装包下载+启动（core 只认 manifest 同步信息；长下载走 update 通道不堵业务）
   ['POST', '/api/update/installer', 'update.installer', 'body', { timeout: 600000, channel: 'update' }],
   ['GET', '/api/perm', 'perm.get'], ['PUT', '/api/perm', 'perm.put', 'body'],
@@ -580,13 +588,13 @@ const ROUTES = [
   ['GET', '/api/files/read', 'files.read', c => ({ path: c.q.get('path') || undefined, encoding: c.q.get('encoding') || undefined })],
   ['POST', '/api/files/write', 'files.write', 'body'],
   ['POST', '/api/exec', 'exec.run', 'body', { timeout: 180000 }],
-  ['POST', '/api/team/create', 'team.create', 'body?'],
-  ['POST', '/api/team/join', 'team.join', 'body'],
-  ['POST', '/api/team/push', 'team.push', 'body'],
-  ['GET', '/api/team/pull', 'team.pull', c => ({ code: c.q.get('code') || '', since: Math.max(0, Math.trunc(+c.q.get('since')) || 0), wait: Math.min(25000, Math.max(0, Math.trunc(+c.q.get('wait')) || 0)), light: c.q.get('light') || undefined })],
+  ['POST', '/api/team/create', 'team.create', 'body?', { channel: 'teamRoom' }],
+  ['POST', '/api/team/join', 'team.join', 'body', { channel: 'teamRoom' }],
+  ['POST', '/api/team/push', 'team.push', 'body', { channel: 'teamRoom' }],
+  ['GET', '/api/team/pull', 'team.pull', c => ({ code: c.q.get('code') || '', since: Math.max(0, Math.trunc(+c.q.get('since')) || 0), wait: Math.min(25000, Math.max(0, Math.trunc(+c.q.get('wait')) || 0)), light: c.q.get('light') || undefined }), { channel: 'teamRoom' }],
   ['POST', '/api/team/sync-from', 'team.syncFrom', 'body', { timeout: 30000 }],
   ['POST', '/api/team/mirror', 'team.mirror', 'body', { timeout: 45000, channel: 'team' }],
-  ['POST', '/api/team/push-remote', 'team.pushRemote', 'body', { timeout: 30000, channel: 'team' }],
+  ['POST', '/api/team/push-remote', 'team.pushRemote', 'body', { timeout: 30000, channel: 'teamSend' }],
   // Skill / MCP / 更新渠道读（渠道写在特殊路由：切换后补跑一轮）
   ['GET', '/api/skills/detect', 'skills.detect', c => ({ home: homedir(),
     dirs: (c.q.get('dirs') || '').split(',').map(x => x.trim()).filter(Boolean) })],
@@ -624,6 +632,30 @@ function multiFingerprint(body) {
 // 毫秒级到达；超时回空增量由客户端立刻再挂。waiter 只在本
 // 进程内存，队长机重启后客户端带 seq 游标重拉补齐。
 const teamWaiters = new Map(); // code -> Set<resolve>
+// 事件直回缓存：push/join 成功时 sidecar 已知事件内容与 seq，
+// 长轮询被唤醒后直接回缓存增量，省掉第二次 core pull
+// （core pull 要恢复全部房间快照+查库，是 60ms 延迟大头）。
+// 缓存只作加速：since 早于缓存窗口或缓存缺失时回落 core 真值。
+const teamEventCache = new Map(); // code -> {seq, members, events[]}
+function cacheTeamEvent(code, event, members) {
+  if (!code || !event || typeof event.seq !== 'number') return;
+  let c = teamEventCache.get(code);
+  if (!c) { c = { seq: 0, members: [], events: [] }; teamEventCache.set(code, c); }
+  if (Array.isArray(members)) c.members = members;
+  if (event.seq > c.seq) {
+    c.events.push(event);
+    if (c.events.length > 200) c.events = c.events.slice(-200);
+    c.seq = event.seq;
+  }
+}
+function cachedTeamPull(code, since) {
+  const c = teamEventCache.get(code);
+  if (!c || since > c.seq) return null;
+  const events = c.events.filter(e => e.seq > since);
+  // 缓存窗口盖不住 since（中间事件被裁）则不冒充完整增量
+  if (since < c.seq && (!events.length || events[0].seq > since + 1)) return null;
+  return { ok: true, seq: c.seq, members: c.members, events, truncated: false };
+}
 function notifyTeam(code) {
   const set = teamWaiters.get(code);
   if (!set) return;
@@ -648,17 +680,35 @@ function waitTeam(code, ms, req) {
   });
 }
 async function teamLongPull(req, res, payload) {
+  const code = String(payload.code || '');
+  const since = Math.max(0, Math.trunc(+payload.since) || 0);
+  // 缓存已有增量直接回，不进 core
+  const hit0 = cachedTeamPull(code, since);
+  if (hit0 && hit0.events.length) return json(res, 200, hit0);
   const deadline = Date.now() + payload.wait;
   for (;;) {
-    const { status, body } = await coreData('team.pull', payload);
+    const { status, body } = await coreData('team.pull', payload, { channel: 'teamRoom' });
     const out = status === 200 && body && typeof body.httpStatus === 'number' && body.body
       ? body.body : body;
     const hasEvents = out && Array.isArray(out.events) && out.events.length > 0;
+    if (status === 200 && out && typeof out.seq === 'number') {
+      const c = teamEventCache.get(code) || { seq: 0, members: [], events: [] };
+      c.seq = Math.max(c.seq, out.seq);
+      if (Array.isArray(out.members)) c.members = out.members;
+      teamEventCache.set(code, c);
+    }
     const remain = deadline - Date.now();
     if (status !== 200 || hasEvents || remain <= 0 || res.destroyed)
       return json(res, status === 200 && out !== body ? body.httpStatus : status, out);
-    await waitTeam(String(payload.code || ''), remain, req);
+    await waitTeam(code, remain, req);
     if (res.destroyed) return;
+    // 被 push/join 唤醒：缓存直回增量，省第二次 core pull
+    const hit = cachedTeamPull(code, since);
+    if (hit && hit.events.length) return json(res, 200, hit);
+    if (Date.now() >= deadline) {
+      const empty = cachedTeamPull(code, since);
+      if (empty) return json(res, 200, empty);
+    }
   }
 }
 // 命中返回 true（响应已回）；payload 构建抛错（坏 JSON/坏编码）原样上抛外层 catch。
@@ -696,8 +746,29 @@ async function dispatchRoute(req, res, path, method, url) {
       if (r.op === 'team.push' && isPlainObj(payload.body))
         payload.body.teamRemote = !isLoopbackRemote(req.socket.remoteAddress);
       const out = await coreRoute(res, r.op, payload, r.opts);
-      if (out && out.ok !== false)
-        notifyTeam(String(payload.body?.code || ''));
+      if (out && out.ok !== false) {
+        const code = String(payload.body?.code || '');
+        if (r.op === 'team.push' && typeof out.seq === 'number' && !out.deduped) {
+          cacheTeamEvent(code, {
+            seq: out.seq, type: payload.body?.type || 'message',
+            ...(payload.body?.memberId !== undefined
+              ? { memberId: payload.body.memberId } : {}),
+            ...(payload.body?.payload !== undefined
+              ? { payload: payload.body.payload } : {}),
+            at: Date.now(),
+          });
+        }
+        if (r.op === 'team.join' && typeof out.seq === 'number' && !out.reconnected) {
+          cacheTeamEvent(code, {
+            seq: out.seq, type: 'join',
+            memberId: out.memberId || payload.body?.memberId, at: Date.now(),
+          }, out.members);
+        } else if (r.op === 'team.join' && Array.isArray(out.members)) {
+          const c = teamEventCache.get(code);
+          if (c) c.members = out.members;
+        }
+        notifyTeam(code);
+      }
       return true;
     }
     if (r.op === 'team.mirror') {
@@ -961,6 +1032,11 @@ server.on('error', e => {
 // 监听 0.0.0.0：团队成员要从局域网连队长机的 join/pull/push（只绑
 // 127.0.0.1 时队长地址发出去也连不上）；非本机请求在 handler
 // 入口被门禁只放行那两条，其余接口仍只限本机（见 [lan] 段）。
+// keep-alive 15s：成员长轮询/发送复用连接省建连；过长会让
+// 只读 EOF 的客户端（SSE 后）干等，15s 足够覆盖轮询间隔
+server.keepAliveTimeout = 15_000;
+server.headersTimeout = 20_000;
+server.on('connection', (socket) => { socket.setNoDelay(true); });
 server.listen(port, '0.0.0.0', () => {
   console.log(`memchain sidecar http://127.0.0.1:${port} data=${dataDir}`);
   // journal 回滚了 sidecar 文件但本进程跑的还是替换后的代码：重启一次让旧版代码真正生效

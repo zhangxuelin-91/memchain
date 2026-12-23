@@ -3907,8 +3907,12 @@ fn handle_team_join(req: &Json) -> Json {
         );
         match joined {
             Some(out) => {
-                if let Some(store) = store {
-                    team_persist(store);
+                // 重连 join 无状态变化：不全量落盘（审计 P0，
+                // 大镜像房间每轮同步都写 16MB 的放大源）
+                if !out.reconnected {
+                    if let Some(store) = store {
+                        team_persist(store);
+                    }
                 }
                 ok(vec![
                     ("memberId".into(), Json::Str(member_id.clone())),
@@ -3950,7 +3954,10 @@ fn handle_team_push(req: &Json) -> Json {
                 Some(Json::Obj(pairs)) => {
                     let body: Vec<(String, Json)> =
                         pairs.iter().filter(|(k, _)| k != "at").cloned().collect();
-                    Some(format!("snapshot:{member}:{}", Json::Obj(body).to_line()))
+                    Some(format!(
+                        "snapshot:{member}:{}",
+                        memchain_update::sha256_hex(Json::Obj(body).to_line().as_bytes())
+                    ))
                 }
                 _ => None,
             };
@@ -4017,7 +4024,13 @@ fn handle_team_push(req: &Json) -> Json {
             );
         match pushed {
             Some((seq, deduped)) => {
-                let persisted = store.map(|s| team_persist(s)).unwrap_or(false);
+                // 去重命中无新事件：不全量落盘；原事件已落盘，
+                // persisted 如实回 true（无 store 时 false）
+                let persisted = if deduped {
+                    store.is_some()
+                } else {
+                    store.map(|s| team_persist(s)).unwrap_or(false)
+                };
                 ok(vec![
                     ("seq".into(), Json::Num(seq.to_string())),
                     ("deduped".into(), Json::Bool(deduped)),

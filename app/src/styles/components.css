@@ -128,3 +128,24 @@ table.grid th{background:var(--chip);font-weight:750}
 .team-chat-msg b{font-size:11.5px;color:var(--muted);display:block;margin-bottom:2px;font-weight:700}
 .team-chat-msg p{margin:0;white-space:pre-wrap;word-break:break-word;background:var(--chip);border-radius:12px;padding:8px 11px;display:inline-block;text-align:left}
 .team-chat-msg.mine p{background:var(--ink);color:var(--on-accent)}
+
+/* 智能体工具箱（Ctrl+K）：黑白、紧凑、内部滚动 */
+.hub-card{width:min(680px,96vw)}
+.hub-head{display:flex;align-items:center;gap:10px}
+.hub-head h3{flex:1;margin:0}
+.hub-sub{color:var(--muted);font-size:12px}
+.hub-tabs{display:flex;gap:6px;flex-wrap:wrap;margin:14px 0}
+.hub-tabs button{padding:7px 12px;border:1.5px solid var(--line);border-radius:999px;background:var(--panel);color:var(--ink);font:inherit;font-size:13px;cursor:pointer}
+.hub-tabs button.on{background:var(--ink);color:var(--on-accent);border-color:var(--ink)}
+.hub-body{display:flex;flex-direction:column;gap:8px;max-height:62dvh;overflow-y:auto;padding-right:2px}
+.hub-input{width:100%;padding:11px 13px;border:1.5px solid var(--line);border-radius:11px;background:var(--panel);color:var(--ink);font:inherit;font-size:14px;outline:none;box-sizing:border-box}
+.hub-input:focus{border-color:var(--ink)}
+.hub-note{color:var(--muted);font-size:13px;line-height:1.65;margin:4px 0}
+.hub-sec{font-weight:700;font-size:13.5px;margin:12px 0 2px}
+.hub-row{display:flex;gap:10px;align-items:baseline;text-align:left;padding:10px 12px;border:1px solid var(--line);border-radius:12px;background:var(--panel);color:var(--ink);font:inherit;cursor:pointer}
+.hub-row span{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.hub-row em,.hub-line em{color:var(--muted);font-size:12px;font-style:normal}
+.hub-line{display:flex;gap:10px;align-items:center;padding:8px 12px;border:1px solid var(--line);border-radius:12px;font-size:13.5px;line-height:1.55}
+.hub-line span{flex:1;min-width:0}
+.hub-compare{border:1px solid var(--line);border-radius:12px;padding:12px}
+.hub-compare p{white-space:pre-wrap;word-break:break-word;line-height:1.65;font-size:13.5px}

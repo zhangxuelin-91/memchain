@@ -8,6 +8,7 @@ import { scrubVerbatimText } from '../lib/paths';
 import { CATALOG_BASE, CATALOG_IDS, slotModelName, type Provider } from '../lib/types';
 import { useAppStore } from '../store/useAppStore';
 import { useDirtyGuard, useEscape } from '../lib/ui';
+import { FREE_PRESETS, defaultPickedModels, type FreeProviderPreset } from '../lib/freeModels';
 
 const errText = (e: unknown) =>
   scrubVerbatimText(e instanceof Error ? e.message : String(e));
@@ -25,6 +26,8 @@ interface FormState {
   apiKey: string;
   modelsText: string;
   fetched: string[] | null;
+  /** 免费预设：拉取后只勾免费模型 */
+  freeOnly?: boolean;
 }
 
 const blankForm = (mode: 'catalog' | 'custom'): FormState => ({
@@ -125,6 +128,28 @@ export default function ProviderSettings() {
     const f = blankForm(mode);
     formBaseline.current = formSig(f);
     setForm(f);
+  };
+
+  const openPreset = (preset: FreeProviderPreset) => {
+    if (preset.status === 'retired') {
+      s.showNotice(`${preset.name}：${preset.quotaNote}。${preset.keyNote}`);
+      return;
+    }
+    const existing = s.providers.find((p) => p.id === preset.id);
+    if (existing) { openEdit(existing); return; }
+    lastSig.current = '';
+    setCancelArmed(false); setError(null); setConn(null); setShowKey(false);
+    const inCatalog = (CATALOG_IDS as readonly string[]).includes(preset.id);
+    const f: FormState = {
+      mode: inCatalog ? 'catalog' : 'custom', editingId: null,
+      pick: inCatalog ? preset.id : 'deepseek',
+      customId: inCatalog ? '' : preset.id,
+      name: preset.name, baseUrl: preset.baseUrl, apiKey: '',
+      modelsText: '', fetched: null, freeOnly: preset.freeOnly,
+    };
+    formBaseline.current = formSig(f);
+    setForm(f);
+    setConn({ text: `${preset.quotaNote}。${preset.keyNote}；填 key 后自动拉取${preset.freeOnly ? '并只勾免费模型' : ''}。` });
   };
 
   const openEdit = (p: Provider, keep?: Partial<FormState>) => {
@@ -250,8 +275,9 @@ export default function ProviderSettings() {
       const cur = new Set(splitModels(form.modelsText));
       // 拉回几十上百个时不全勾选（逐个取消太反人类）：保留已选，
       // 用户勾需要的或点全选；少量时全勾选省一步
-      const merged = models.length <= 10
-        ? [...new Set([...cur, ...models])] : [...cur];
+      const merged = defaultPickedModels(
+        form.freeOnly ? { freeOnly: true } as FreeProviderPreset : null,
+        models, [...cur]);
       set({ fetched: models, modelsText: merged.join(', ') });
       setConn({ text: models.length <= 10
         ? `${auto ? '已自动拉取' : '已拉取'} ${models.length} 个模型，取消勾选不需要的再保存`
@@ -308,8 +334,9 @@ export default function ProviderSettings() {
       }
       lastSig.current = `${formId}|${form.baseUrl}|${form.apiKey}`;
       const cur = new Set(splitModels(form.modelsText));
-      set({ fetched: r.models, modelsText: (r.models.length <= 10
-        ? [...new Set([...cur, ...r.models])] : [...cur]).join(', ') });
+      set({ fetched: r.models, modelsText: defaultPickedModels(
+        form.freeOnly ? { freeOnly: true } as FreeProviderPreset : null,
+        r.models, [...cur]).join(', ') });
       setConn({ text: r.hint });
       s.showNotice(r.hint);
     } catch (e) {
@@ -525,6 +552,21 @@ export default function ProviderSettings() {
 
       {!form && !offline && s.providers.length === 0 && (
         <div className="mp-empty">还没有已保存的提供商，从下方添加一个，填密钥和模型就能对话</div>
+      )}
+      {!form && !offline && (
+        <>
+          <div className="mp-sec">免费模型一键添加（官方免费层，各家 key 自己填）</div>
+          <div className="mp-chips">
+            {FREE_PRESETS.map((preset) => (
+              <button key={preset.id} className="chip-btn"
+                title={`${preset.quotaNote}。${preset.keyNote}${preset.privacyNote ? '。' + preset.privacyNote : ''}`}
+                onClick={() => openPreset(preset)}>
+                {preset.name}{s.providers.some((p) => p.id === preset.id) ? ' ✓' : ''}
+              </button>
+            ))}
+          </div>
+          <p className="mp-intro">多源容灾：添加多家免费模型后，在工具箱（Ctrl+K）勾选备用模型，主模型限流/故障自动切换。免费额度由各提供商提供，可能调整。</p>
+        </>
       )}
       {!form && !offline && (
         <div className="mp-addbar">

@@ -26,10 +26,20 @@ impl RemoteError {
 }
 
 fn client() -> Result<reqwest::blocking::Client, RemoteError> {
-    reqwest::blocking::Client::builder()
-        .connect_timeout(Duration::from_secs(10))
+    // 全局复用连接池：每请求新建 Client 会丢 keep-alive，
+    // 局域网每轮同步多付 TCP 握手（延迟大头之一）。
+    static CLIENT: std::sync::OnceLock<reqwest::blocking::Client> =
+        std::sync::OnceLock::new();
+    if let Some(c) = CLIENT.get() {
+        return Ok(c.clone());
+    }
+    let built = reqwest::blocking::Client::builder()
+        .connect_timeout(Duration::from_secs(5))
+        .tcp_nodelay(true)
+        .pool_idle_timeout(Duration::from_secs(90))
         .build()
-        .map_err(|e| RemoteError::new(500, e.to_string()))
+        .map_err(|e| RemoteError::new(500, e.to_string()))?;
+    Ok(CLIENT.get_or_init(|| built).clone())
 }
 
 /// GET 队长机 JSON；网络错误/非 JSON 按 sidecar fetch+`r.json()`
@@ -98,6 +108,35 @@ fn seq_reset(d: &Value, since: &str) -> bool {
     }
 }
 
+fn join_captain(
+    base: &str,
+    code: &str,
+    member_id: Option<&str>,
+) -> Result<Value, RemoteError> {
+    let mut join_body = json!({ "code": code });
+    if let Some(mid) = member_id.filter(|s| !s.is_empty()) {
+        join_body["memberId"] = json!(mid);
+    }
+    let mut resp = client()?
+        .post(format!("{base}/api/team/join"))
+        .timeout(Duration::from_secs(10))
+        .header("content-type", "application/json")
+        .header("x-memchain-client", "1")
+        .body(join_body.to_string())
+        .send()
+        .map_err(|e| RemoteError::new(502, format!("连不上队长机：{e}")))?;
+    let mut bytes = Vec::new();
+    let _ = resp.read_to_end(&mut bytes);
+    let d: Value = serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({}));
+    if !ok_flag(&d) {
+        return Err(RemoteError::new(
+            502,
+            hint_of(&d, "加入团队失败，邀请码不对或队长未建房"),
+        ));
+    }
+    Ok(d)
+}
+
 /// mirror：先在队长机登记加入（成员名单才有我），再拉事件含
 /// 快照 payload。成功回 `{seq, events, members, memberId}`
 /// （缺失字段不补，与 sidecar 响应口径一致）。
@@ -123,28 +162,13 @@ pub fn mirror_wait(
 ) -> Result<Value, RemoteError> {
     let wait_ms = wait_ms.min(25_000);
     let base = captain_url.trim_end_matches('/');
-    let mut join_body = json!({ "code": code });
-    if let Some(mid) = member_id.filter(|s| !s.is_empty()) {
-        join_body["memberId"] = json!(mid);
-    }
-    let join_resp = client()?
-        .post(format!("{base}/api/team/join"))
-        .timeout(Duration::from_secs(10))
-        .header("content-type", "application/json")
-        .header("x-memchain-client", "1")
-        .body(join_body.to_string())
-        .send()
-        .map_err(|e| RemoteError::new(502, format!("连不上队长机：{e}")))?;
-    let mut bytes = Vec::new();
-    let mut join_resp = join_resp;
-    let _ = join_resp.read_to_end(&mut bytes);
-    // sidecar joinD 解析失败按 {} 处理（落到 !ok 分支）
-    let join_d: Value = serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({}));
-    if !ok_flag(&join_d) {
-        return Err(RemoteError::new(
-            502,
-            hint_of(&join_d, "加入团队失败，邀请码不对或队长未建房"),
-        ));
+    // 已同步过（since>0）说明早已 join：跳过每轮重复 join
+    // （原每轮 join+pull 两跳且 join 还落盘，是延迟大头）；
+    // pull 失败时下方兜底补 join 再拉。
+    let since_n: f64 = since.parse().unwrap_or(0.0);
+    let mut join_member: Option<Value> = None;
+    if since_n <= 0.0 {
+        join_member = Some(join_captain(base, code, member_id)?);
     }
     let encoded = percent_encode(code);
     let pull_timeout = Duration::from_millis(wait_ms + 10_000);
@@ -153,6 +177,15 @@ pub fn mirror_wait(
         pull_timeout,
     )
     .map_err(|e| RemoteError::new(500, e.hint))?;
+    if !ok_flag(&d) && since_n > 0.0 {
+        // 队长重启/房间重建后成员表可能没我：补 join 后全量重拉
+        join_member = Some(join_captain(base, code, member_id)?);
+        d = get_json_timeout(
+            &format!("{base}/api/team/pull?code={encoded}&since=0&wait=0&light=1"),
+            Duration::from_secs(10),
+        )
+        .map_err(|e| RemoteError::new(500, e.hint))?;
+    }
     if !ok_flag(&d) {
         return Err(RemoteError::new(502, hint_of(&d, "队长机同步失败")));
     }
@@ -172,8 +205,10 @@ pub fn mirror_wait(
             out.insert(k.to_string(), v.clone());
         }
     }
-    if let Some(v) = join_d.get("memberId") {
+    if let Some(v) = join_member.as_ref().and_then(|j| j.get("memberId")) {
         out.insert("memberId".to_string(), v.clone());
+    } else if let Some(mid) = member_id.filter(|s| !s.is_empty()) {
+        out.insert("memberId".to_string(), json!(mid));
     }
     Ok(Value::Object(out))
 }

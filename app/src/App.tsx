@@ -27,6 +27,7 @@ import AccountSettings from './components/AccountSettings';
 import PluginsPanel from './components/PluginsPanel';
 import TeamPanel from './components/TeamPanel';
 import MultiPanel from './components/MultiPanel';
+import AgentHub from './components/AgentHub';
 import {
   isGoalManual, scopeCap, shareGroupOf, subtreeIds, useActiveSession,
   useAppStore,
@@ -479,6 +480,7 @@ export default function App() {
     () => readDismissedInstaller());
   // 小屏抽屉：左栏 ≤720px、右栏 ≤1080px，顶栏按钮开、遮罩/Esc 关
   const [drawer, setDrawer] = useState<'left' | 'right' | null>(null);
+  const [hubOpen, setHubOpen] = useState(false);
   // 面板/控制台常驻挂载（打开过才挂）：关掉再打开不丢加入团队的
   // 地址邀请码、插件/MCP 草稿、节点编辑草稿；隐藏时不挡界面
   const [visitedPanels, setVisitedPanels] = useState<Set<string>>(new Set());
@@ -532,6 +534,9 @@ export default function App() {
     const onKey = (e: KeyboardEvent) => {
       const k = e.key.toLowerCase();
       if (k === 'f5' || k === 'f12') { e.preventDefault(); return; }
+      if ((e.ctrlKey || e.metaKey) && k === 'k') {
+        e.preventDefault(); setHubOpen((v) => !v); return;
+      }
       if ((e.ctrlKey || e.metaKey) && ['r', 'p', 's', 'u'].includes(k)) {
         e.preventDefault();
         // Ctrl+S 被拦下要说话：在输入框里按是想存草稿，
@@ -715,6 +720,7 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedIds, session?.id, session?.title]);
   useEscape(() => {
+    if (hubOpen) { setHubOpen(false); return; }
     if (installerDlg) return; // 更新弹窗自己的 Esc（稍后）处理
     if (confirmFull) { setConfirmFull(false); return; }
     if (bulkDelete) { setBulkDelete(false); return; }
@@ -1046,6 +1052,8 @@ export default function App() {
             s.setConsoleOpen(true);
           }}
         >{IconChain}</button>
+        <button className="icon-btn" aria-label="智能体工具箱" title="智能体工具箱（Ctrl+K）"
+          onClick={() => setHubOpen(true)}>{IconSearch}</button>
         <button className="icon-btn" aria-label="昼夜" onClick={s.toggleTheme}>{IconTheme}</button>
       </header>
       <main style={{ position: 'relative' }} data-drawer={drawer ?? undefined}>
@@ -1293,6 +1301,10 @@ export default function App() {
             s.showNotice(`Snapshot 已导出（${nodes.length} 个记忆节点）`);
           }}
         />
+      )}
+      {hubOpen && (
+        <AgentHub onClose={() => setHubOpen(false)}
+          onInsert={(text) => setInsertRequest({ text, nonce: Date.now() })} />
       )}
       <SettingsModal
         open={s.settingsOpen}
