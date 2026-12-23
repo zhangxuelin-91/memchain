@@ -7,7 +7,9 @@
 
 use std::fmt;
 
-use memchain_model::{ChatMessage, ChatOptions, ModelError, OpenAiClient};
+use std::collections::HashMap;
+
+use memchain_model::{ChatMessage, ChatOptions, ModelError, OpenAiClient, ProviderConfig};
 
 use crate::{plan_multi, MultiMode, Slot};
 
@@ -120,6 +122,60 @@ where
 {
     fn call(&self, slot: &Slot, system: &str, user: &str) -> Result<String, String> {
         let client = (self.resolve)(slot).map_err(|e| e.to_string())?;
+        let messages = vec![ChatMessage::system(system), ChatMessage::user(user)];
+        client
+            .chat_complete(&slot.model, &messages, &self.options)
+            .map(|c| c.text)
+            .map_err(|e| e.to_string())
+    }
+}
+
+/// 生产 caller（目录版）：调用方把已配置提供商（含密钥，内存传入、
+/// 不落盘）整表注入，编排按槽位 provider 查表建真实客户端。
+/// core `multi.run` 用它；查不到的提供商按 sidecar resolveProvider
+/// 口径报「未配置」400 类错误。客户端按 provider 缓存复用连接池。
+pub struct DirectoryCaller {
+    configs: HashMap<String, ProviderConfig>,
+    clients: std::sync::Mutex<HashMap<String, OpenAiClient>>,
+    options: ChatOptions,
+}
+
+impl DirectoryCaller {
+    pub fn new(configs: Vec<ProviderConfig>) -> Self {
+        Self::with_options(configs, ChatOptions::default())
+    }
+
+    pub fn with_options(configs: Vec<ProviderConfig>, options: ChatOptions) -> Self {
+        Self {
+            configs: configs
+                .into_iter()
+                .map(|c| (c.provider_id.clone(), c))
+                .collect(),
+            clients: std::sync::Mutex::new(HashMap::new()),
+            options,
+        }
+    }
+
+    fn client_for(&self, provider_id: &str) -> Result<OpenAiClient, String> {
+        if let Some(c) = self.clients.lock().unwrap().get(provider_id) {
+            return Ok(c.clone());
+        }
+        let cfg = self
+            .configs
+            .get(provider_id)
+            .ok_or_else(|| format!("提供商 {provider_id} 未配置：先到设置 → 模型添加"))?;
+        let client = OpenAiClient::new(cfg).map_err(|e| e.to_string())?;
+        self.clients
+            .lock()
+            .unwrap()
+            .insert(provider_id.to_string(), client.clone());
+        Ok(client)
+    }
+}
+
+impl AgentCaller for DirectoryCaller {
+    fn call(&self, slot: &Slot, system: &str, user: &str) -> Result<String, String> {
+        let client = self.client_for(&slot.provider_id)?;
         let messages = vec![ChatMessage::system(system), ChatMessage::user(user)];
         client
             .chat_complete(&slot.model, &messages, &self.options)
@@ -595,5 +651,72 @@ mod tests {
         let request_body = server.join().unwrap();
         assert!(request_body.contains("任务X"), "{request_body}");
         assert!(request_body.contains("\"model\":\"m1\""), "{request_body}");
+    }
+    #[test]
+    fn directory_caller_discuss_against_loopback_and_missing_provider() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+        // 多请求回环服务器：按请求体里的 system 关键词回不同文本，
+        // 商讨 1 轮 = 副1 + 副2 + 主裁决共 3 次调用（同一 provider 复用）
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let mut bodies = Vec::new();
+            for _ in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut len = 0usize;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" || line.is_empty() {
+                        break;
+                    }
+                    if let Some(v) = line.to_lowercase().strip_prefix("content-length:") {
+                        len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut buf = vec![0u8; len];
+                reader.read_exact(&mut buf).unwrap();
+                let req = String::from_utf8_lossy(&buf).into_owned();
+                let reply = if req.contains("提出方案") {
+                    "方案甲"
+                } else if req.contains("挑刺反驳") {
+                    "漏洞乙"
+                } else {
+                    "裁决丙"
+                };
+                bodies.push(req);
+                let body = format!(r#"{{"choices":[{{"message":{{"content":"{reply}"}}}}]}}"#);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(resp.as_bytes()).unwrap();
+            }
+            bodies
+        });
+        let caller = DirectoryCaller::new(vec![memchain_model::ProviderConfig::new(
+            "custom", &base, None,
+        )]);
+        let out = execute_multi(
+            &caller,
+            &slots(&["custom / m0", "custom / m1", "custom / m2"]),
+            "discuss",
+            1,
+            "做方案",
+        )
+        .unwrap();
+        assert_eq!(out.mode, MultiMode::Discuss);
+        assert_eq!(out.steps.len(), 2);
+        assert_eq!(out.steps[0].text, "方案甲");
+        assert_eq!(out.steps[1].text, "漏洞乙");
+        assert_eq!(out.final_text, "裁决丙");
+        assert_eq!(server.join().unwrap().len(), 3);
+
+        // 目录里没有的提供商 → sidecar「未配置」口径，带 agent/phase 定位
+        let caller = DirectoryCaller::new(vec![]);
+        let e = execute_multi(&caller, &slots(&["ghost / m0"]), "auto", 1, "t").unwrap_err();
+        assert!(e.to_string().contains("提供商 ghost 未配置"), "{e}");
     }
 }

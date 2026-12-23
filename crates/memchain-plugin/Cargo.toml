@@ -3,6 +3,11 @@ name = "memchain-plugin"
 version = "0.1.0"
 edition.workspace = true
 license.workspace = true
-description = "忆链 MemChain 插件层纯逻辑：DSH 插件包 manifest/bundle/权限声明校验 + 注册表启停 + 作用域白名单（父子只缩不扩）"
+description = "忆链 MemChain 插件层：DSH 插件包 manifest/bundle/权限声明校验 + 注册表启停 + 作用域白名单（父子只缩不扩）+ rquickjs 沙箱执行 apply(ctx)（替代 node:vm）"
 
 [dependencies]
+serde_json = "1"
+# QuickJS 嵌入执行插件 JS bundle：C 源码随 crate 经 cc 编译
+# （与 rusqlite bundled 同类成本，Windows 走 MSVC）；只用
+# Runtime/Context/eval 基础面，不要 classes/properties/macro。
+rquickjs = { version = "0.8", default-features = false }

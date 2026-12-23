@@ -36,6 +36,26 @@
 //!   dbPath 落 kv/读状态镜像）、`share.organize|groups|delete`、
 //!   `tasks.get|put`、`mcp.servers.get|put`（后三组 kv 存储，get 的
 //!   MCP env 值脱敏口径与原路由一致）。
+//! - 模型/多智能体/语音/发信（密钥随请求传入，不落盘不回显；
+//!   字段可放顶层或 `body`，`id` 原样回显）：
+//!   `{"op":"chat.complete","slot":"custom / m1"|"providerId"+"model",`
+//!   `"baseUrl":..,"apiKey":..,"providers":[{id,baseUrl,apiKey}],`
+//!   `"messages":[{role,content}],"temperature":..,"stream":false}`
+//!   → `{"ok":true,"op":"chat.complete","text":..,"finishReason":..,"usage":..}`
+//!   `stream:true` 时逐行回 `{"event":"delta","seq":n,"content":..}` 事件行，
+//!   终局一行 `{"event":"done","text":聚合全文,..}`（失败终局
+//!   `{"ok":false,"event":"error","status":..,"hint":..}`）；
+//!   不带 stream 仍是一请求一行，旧调用方不受影响。
+//!   `{"op":"multi.run","slots":["p / m",..],"providers":[...],`
+//!   `"mode":"auto|discuss|split|single","rounds":2,"task":..,"stream":false}`
+//!   → `{"ok":true,"mode":"discuss","steps":[{agent,phase,text}],"final":..}`
+//!   （stream:true 时每步先回 `{"event":"step",..}` 行，终局 done 行同上）。
+//!   `{"op":"voice.transcribe","providerId":..,"baseUrl":..,"apiKey":..,`
+//!   `"models":[..],"audioBase64":..,"mime":"audio/webm","context":..}`
+//!   → `{"ok":true,"text":纠错后,"rawText":..,"fixes":[..],"engine":"provider-stt","model":..,"hotwords":[..]}`
+//!   `{"op":"mail.send","host":"smtp.qq.com","port":465,"ssl":true,`
+//!   `"starttls":false,"user":..,"pass":..,"from":..,"to":..,"subject":..,"text":..}`
+//!   → `{"ok":true}`（未填 user/pass 回 503 mail_not_configured）。
 //! - `{"op":"prompt.optimize","text":"帮我写个排序函数"}`
 //!   → `{"ok":true,"engine":"rust-local-rules","optimized":"【目标】...",`
 //!   `"intent":"写代码","goal":..,"constraints":[..],"format":..,"defaultOut":..}`
@@ -2653,7 +2673,722 @@ fn handle_mcp_servers_put(req: &Json) -> Json {
     })
 }
 
-fn handle(req: &Json) -> Json {
+// ---------- 模型/多智能体/语音/发信 op（memchain-model + memchain-agent） ----------
+//
+// chat.complete / multi.run / voice.transcribe / mail.send 自 sidecar
+// /api/chat、/api/multi、/api/voice/transcribe、smtpSend 真迁移。
+// 密钥（apiKey / SMTP pass）由调用方随请求传入、只进上游请求头与
+// AUTH 行，不落盘、不回显、不进错误文本。
+//
+// 流式协议（与既有长驻逐行协议兼容）：默认仍是一请求一行响应
+// （chat 非流式聚合、multi 一次回全 steps+final）；请求带
+// `"stream":true` 时才进入逐行事件模式——先逐行回事件行
+// （chat: {"event":"delta","seq":n,"content":..}；
+//  multi: {"event":"step","agent":..,"phase":..,"text":..}），
+// 最后回一行终局行（成功 {"event":"done",...聚合结果}，
+// 失败 {"ok":false,"event":"error","status":..,"hint":..}）。
+// 不带 stream 的旧调用方（sidecar callCore 一行一 waiter）不受影响；
+// 带 stream 的调用方须读到终局行才算一请求完成。请求带 id 时
+// 每行原样回 id，便于将来多路复用对账。
+
+use memchain_agent::{execute_multi_with_progress, parse_slot, DirectoryCaller, Slot};
+use memchain_model::voice::{correct_voice_text, voice_hotwords};
+use memchain_model::{
+    send_mail, ChatMessage, ChatOptions, MailMessage, OpenAiClient, ProviderConfig, SmtpConfig,
+    Usage,
+};
+
+/// 新 op 的请求 id（字符串/数字才回显，其余忽略）。
+fn op_id(req: &Json, body: &Json) -> Option<Json> {
+    match pick(req, body, "id") {
+        Some(v @ (Json::Str(_) | Json::Num(_))) => Some(v.clone()),
+        _ => None,
+    }
+}
+
+fn with_op_id(mut pairs: Vec<(String, Json)>, op: &str, id: &Option<Json>) -> Vec<(String, Json)> {
+    pairs.insert(0, ("op".into(), Json::Str(op.to_string())));
+    if let Some(id) = id {
+        pairs.insert(1, ("id".into(), id.clone()));
+    }
+    pairs
+}
+
+/// 新 op 统一错误行：ok:false + error/hint/status（+reason/event/id）。
+fn err_op(
+    op: &str,
+    id: &Option<Json>,
+    status: i64,
+    reason: Option<&str>,
+    event: Option<&str>,
+    hint: impl Into<String>,
+) -> Json {
+    let hint = hint.into();
+    let mut pairs = vec![
+        ("ok".to_string(), Json::Bool(false)),
+        ("error".to_string(), Json::Str(hint.clone())),
+        ("status".to_string(), Json::Num(status.to_string())),
+        ("hint".to_string(), Json::Str(hint)),
+    ];
+    if let Some(r) = reason {
+        pairs.push(("reason".into(), Json::Str(r.to_string())));
+    }
+    if let Some(e) = event {
+        pairs.push(("event".into(), Json::Str(e.to_string())));
+    }
+    Json::Obj(with_op_id(pairs, op, id))
+}
+
+fn pick_str(req: &Json, body: &Json, keys: &[&str]) -> Option<String> {
+    for k in keys {
+        if let Some(v) = pick(req, body, k) {
+            if truthy(v) {
+                return Some(js_string(v));
+            }
+        }
+    }
+    None
+}
+
+fn pick_bool(req: &Json, body: &Json, key: &str) -> Option<bool> {
+    match pick(req, body, key) {
+        Some(Json::Bool(b)) => Some(*b),
+        Some(v) => Some(truthy(v)),
+        None => None,
+    }
+}
+
+fn pick_str_list(req: &Json, body: &Json, key: &str) -> Vec<String> {
+    match pick(req, body, key) {
+        Some(Json::Arr(items)) => items
+            .iter()
+            .filter_map(|v| match v {
+                Json::Str(s) => Some(s.clone()),
+                // 模型列表也可能是 [{id|name}]（sidecar provider.models 形态）
+                Json::Obj(_) => v
+                    .get("id")
+                    .and_then(|x| x.as_str())
+                    .or_else(|| v.get("name").and_then(|x| x.as_str()))
+                    .map(|s| s.to_string()),
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// 一个提供商对象 → ProviderConfig（id/providerId、baseUrl、apiKey
+/// 多种键名都认；密钥只进内存配置）。
+fn provider_config_from(obj: &Json, fallback_id: &str) -> ProviderConfig {
+    let id = ["id", "providerId", "provider_id"]
+        .iter()
+        .find_map(|k| obj.get(k).and_then(|v| v.as_str()))
+        .filter(|s| !s.is_empty())
+        .unwrap_or(fallback_id)
+        .to_string();
+    let base = ["baseUrl", "base_url", "customBaseUrl"]
+        .iter()
+        .find_map(|k| obj.get(k).and_then(|v| v.as_str()))
+        .unwrap_or("")
+        .to_string();
+    let key = ["apiKey", "api_key", "key"]
+        .iter()
+        .find_map(|k| obj.get(k).and_then(|v| v.as_str()))
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string());
+    ProviderConfig::new(id, base, key)
+}
+
+/// 调用方注入的提供商目录（providers 数组）；None 表示没传目录。
+fn providers_directory(req: &Json, body: &Json) -> Option<Vec<ProviderConfig>> {
+    match pick(req, body, "providers") {
+        Some(Json::Arr(items)) => Some(
+            items
+                .iter()
+                .filter(|v| matches!(v, Json::Obj(_)))
+                .map(|v| provider_config_from(v, ""))
+                .collect(),
+        ),
+        _ => None,
+    }
+}
+
+/// 解析单槽位：providerId+model，或 slot:"provider / model"，
+/// 或 slot:{providerId,model}。model 可缺（voice 只需 provider）。
+fn resolve_slot(req: &Json, body: &Json) -> (Option<String>, Option<String>) {
+    let provider = pick_str(req, body, &["providerId", "provider_id"]);
+    let model = pick_str(req, body, &["model"]);
+    if provider.is_some() {
+        return (provider, model);
+    }
+    match pick(req, body, "slot") {
+        Some(Json::Str(s)) => match parse_slot(s) {
+            Some(slot) => (Some(slot.provider_id), model.or(Some(slot.model))),
+            None => (None, model),
+        },
+        Some(obj @ Json::Obj(_)) => (
+            ["providerId", "provider_id", "id"]
+                .iter()
+                .find_map(|k| obj.get(k).and_then(|v| v.as_str()))
+                .map(|s| s.to_string()),
+            model.or_else(|| {
+                obj.get("model")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string())
+            }),
+        ),
+        _ => (None, model),
+    }
+}
+
+/// 为 provider_id 建客户端：传了 providers 目录则必须命中
+/// （未命中 = sidecar「未配置」400）；没传目录则用顶层
+/// baseUrl/apiKey 平铺字段 + 内置目录地址兜底。
+fn client_for(req: &Json, body: &Json, provider_id: &str) -> Result<OpenAiClient, (i64, String)> {
+    let cfg = match providers_directory(req, body) {
+        Some(dir) => dir
+            .into_iter()
+            .find(|c| c.provider_id == provider_id)
+            .ok_or_else(|| {
+                (
+                    400,
+                    format!("提供商 {provider_id} 未配置：先到设置 → 模型添加"),
+                )
+            })?,
+        None => {
+            let flat = Json::Obj(vec![
+                (
+                    "baseUrl".into(),
+                    pick(req, body, "baseUrl").cloned().unwrap_or(Json::Null),
+                ),
+                (
+                    "apiKey".into(),
+                    pick(req, body, "apiKey").cloned().unwrap_or(Json::Null),
+                ),
+            ]);
+            provider_config_from(&flat, provider_id)
+        }
+    };
+    OpenAiClient::new(&cfg).map_err(|e| (e.status_code() as i64, e.to_string()))
+}
+
+fn usage_json(usage: &Option<Usage>) -> Json {
+    match usage {
+        Some(u) => Json::Obj(vec![
+            (
+                "prompt_tokens".into(),
+                u.prompt_tokens
+                    .map_or(Json::Null, |n| Json::Num(n.to_string())),
+            ),
+            (
+                "completion_tokens".into(),
+                u.completion_tokens
+                    .map_or(Json::Null, |n| Json::Num(n.to_string())),
+            ),
+            (
+                "total_tokens".into(),
+                u.total_tokens
+                    .map_or(Json::Null, |n| Json::Num(n.to_string())),
+            ),
+        ]),
+        None => Json::Null,
+    }
+}
+
+
+fn skill_json(sk: &memchain_skills::Skill) -> Json {
+    Json::Obj(vec![
+        ("name".into(), Json::Str(sk.name.clone())),
+        ("desc".into(), Json::Str(sk.desc.clone())),
+        ("path".into(), Json::Str(sk.path.to_string_lossy().to_string())),
+        ("source".into(), Json::Str(sk.source.clone())),
+    ])
+}
+fn handle_skills_detect(req: &Json) -> Json {
+    let body = body_of(req);
+    let home = pick(req, &body, "home").and_then(|v| v.as_str()).unwrap_or("");
+    let extra: Vec<std::path::PathBuf> = match pick(req, &body, "dirs") {
+        Some(Json::Arr(a)) => a.iter().filter_map(|v| v.as_str().map(std::path::PathBuf::from)).collect(),
+        _ => Vec::new(),
+    };
+    let (skills, scanned) = memchain_skills::detect_skills(Path::new(home), &extra);
+    ok(vec![
+        ("engine".into(), Json::Str("rust".into())),
+        ("skills".into(), Json::Arr(skills.iter().map(skill_json).collect())),
+        ("scanned".into(), Json::Arr(scanned.iter().map(|d| Json::Obj(vec![
+            ("dir".into(), Json::Str(d.dir.to_string_lossy().to_string())),
+            ("source".into(), Json::Str(d.source.clone())),
+            ("found".into(), Json::Num(d.found.to_string())),
+        ])).collect())),
+    ])
+}
+fn handle_skills_import(req: &Json) -> Json {
+    let body = body_of(req);
+    let path = pick(req, &body, "path").and_then(|v| v.as_str()).unwrap_or("");
+    if path.is_empty() { return err_status(400, "先选择或填写 Skill 路径"); }
+    match memchain_skills::import_skills(Path::new(path)) {
+        Ok(skills) if !skills.is_empty() => ok(vec![
+            ("engine".into(), Json::Str("rust".into())),
+            ("skills".into(), Json::Arr(skills.iter().map(skill_json).collect())),
+        ]),
+        Ok(_) => err_status(400, "这个路径下没找到 SKILL.md：请选择 Skill 文件夹或包含多个 Skill 的目录"),
+        Err(e) => err_status(400, e),
+    }
+}
+fn handle_mcp_test(req: &Json) -> Json {
+    let body = body_of(req);
+    let command = pick(req, &body, "command").and_then(|v| v.as_str()).unwrap_or("");
+    let version = pick(req, &body, "clientVersion").and_then(|v| v.as_str()).unwrap_or("0.3.30");
+    let mut r = memchain_skills::McpTestRequest::new(command, version);
+    if let Some(Json::Arr(a)) = pick(req, &body, "args") {
+        r.args = a.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect();
+    }
+    if let Some(Json::Obj(m)) = pick(req, &body, "env") {
+        for (k, v) in m { if let Some(s) = v.as_str() { r.env.insert(k.clone(), s.to_string()); } }
+    }
+    let out = memchain_skills::mcp_test(&r);
+    let mut pairs = vec![
+        ("engine".into(), Json::Str("rust".into())),
+        ("hint".into(), Json::Str(out.hint)),
+    ];
+    if let Some(n) = out.server_name { pairs.push(("serverName".into(), Json::Str(n))); }
+    if let Some(v) = out.server_version { pairs.push(("serverVersion".into(), Json::Str(v))); }
+    if out.ok { ok(pairs) } else { let hint=pairs.iter().find(|(k,_)|k=="hint").and_then(|(_,v)|v.as_str()).unwrap_or("MCP 测试失败").to_string(); err_status(400, hint) }
+}
+fn handle_plugin_load(req: &Json) -> Json {
+    let body = body_of(req);
+    let code = pick(req, &body, "code").and_then(|v| v.as_str()).unwrap_or("");
+    if code.is_empty() { return err_status(400, "缺插件代码 code"); }
+    let config = pick(req, &body, "config").map(|v| v.to_line()).unwrap_or_else(|| "{}".into());
+    match memchain_plugin::sandbox::run_plugin_bundle(code, &config, Default::default()) {
+        Ok(out) => ok(vec![
+            ("engine".into(), Json::Str("rust".into())),
+            ("tools".into(), Json::Arr(out.tools.iter().map(|t| Json::Obj(vec![
+                ("name".into(), Json::Str(t.name.clone())),
+                ("desc".into(), Json::Str(t.desc.clone())),
+            ])).collect())),
+            ("logs".into(), Json::Arr(out.logs.into_iter().map(Json::Str).collect())),
+            ("hint".into(), Json::Str("插件已加载，工具注册成功".into())),
+        ]),
+        Err(e) => err_status(400, format!("插件加载失败：{e}")),
+    }
+}
+
+fn handle_chat_complete(req: &Json, emit: &mut dyn FnMut(Json)) -> Json {
+    let op = "chat.complete";
+    let body = body_of(req);
+    let id = op_id(req, &body);
+    let (provider_id, model) = resolve_slot(req, &body);
+    let (provider_id, model) = match (provider_id, model) {
+        (Some(p), Some(m)) if !p.is_empty() && !m.is_empty() => (p, m),
+        _ => {
+            return err_op(
+                op,
+                &id,
+                400,
+                None,
+                None,
+                "还没选模型：到设置 → 模型添加提供商，再在对话框选模型",
+            )
+        }
+    };
+    let messages: Vec<ChatMessage> = match pick(req, &body, "messages") {
+        Some(Json::Arr(items)) if !items.is_empty() => items
+            .iter()
+            .map(|m| {
+                let role = m
+                    .get("role")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("user")
+                    .to_string();
+                let content = match m.get("content") {
+                    Some(Json::Str(s)) => s.clone(),
+                    Some(Json::Arr(parts)) => parts
+                        .iter()
+                        .filter_map(|p| p.get("text").and_then(|t| t.as_str()))
+                        .collect::<Vec<_>>()
+                        .join(""),
+                    _ => String::new(),
+                };
+                ChatMessage::new(role, content)
+            })
+            .collect(),
+        _ => return err_op(op, &id, 400, None, None, "消息不能为空"),
+    };
+    let opts = ChatOptions {
+        temperature: pick(req, &body, "temperature").and_then(|v| v.as_f64()),
+        max_tokens: pick(req, &body, "maxTokens")
+            .and_then(|v| v.as_f64())
+            .filter(|n| *n > 0.0)
+            .map(|n| n as u32),
+        include_usage: pick_bool(req, &body, "includeUsage").unwrap_or(false),
+    };
+    let client = match client_for(req, &body, &provider_id) {
+        Ok(c) => c,
+        Err((status, hint)) => return err_op(op, &id, status, None, None, hint),
+    };
+    let stream = pick_bool(req, &body, "stream").unwrap_or(false);
+    if !stream {
+        return match client.chat_complete(&model, &messages, &opts) {
+            Ok(c) => {
+                let mut pairs = vec![
+                    ("engine".into(), Json::Str("rust".into())),
+                    ("text".into(), Json::Str(c.text)),
+                ];
+                if !c.reasoning_content.is_empty() {
+                    pairs.push(("reasoningContent".into(), Json::Str(c.reasoning_content)));
+                }
+                pairs.push((
+                    "finishReason".into(),
+                    c.finish_reason.map_or(Json::Null, Json::Str),
+                ));
+                pairs.push(("model".into(), c.model.map_or(Json::Null, Json::Str)));
+                pairs.push(("usage".into(), usage_json(&c.usage)));
+                ok(with_op_id(pairs, op, &id))
+            }
+            Err(e) => err_op(op, &id, e.status_code() as i64, None, None, e.to_string()),
+        };
+    }
+    // 流式：逐行 delta 事件 + 终局 done/error 行
+    let chunks = match client.chat_stream(&model, &messages, &opts) {
+        Ok(s) => s,
+        Err(e) => {
+            return err_op(
+                op,
+                &id,
+                e.status_code() as i64,
+                None,
+                Some("error"),
+                e.to_string(),
+            )
+        }
+    };
+    let mut text = String::new();
+    let mut reasoning = String::new();
+    let mut finish: Option<String> = None;
+    let mut usage: Option<Usage> = None;
+    let mut seq: u64 = 0;
+    for chunk in chunks {
+        match chunk {
+            Ok(c) => {
+                if c.finish_reason.is_some() {
+                    finish = c.finish_reason.clone();
+                }
+                if c.usage.is_some() {
+                    usage = c.usage;
+                }
+                if c.content.is_empty() && c.reasoning_content.is_empty() {
+                    continue;
+                }
+                text.push_str(&c.content);
+                reasoning.push_str(&c.reasoning_content);
+                seq += 1;
+                emit(Json::Obj(with_op_id(
+                    vec![
+                        ("ok".into(), Json::Bool(true)),
+                        ("event".into(), Json::Str("delta".into())),
+                        ("seq".into(), Json::Num(seq.to_string())),
+                        ("content".into(), Json::Str(c.content)),
+                        ("reasoningContent".into(), Json::Str(c.reasoning_content)),
+                    ],
+                    op,
+                    &id,
+                )));
+            }
+            Err(e) => {
+                let mut err = err_op(
+                    op,
+                    &id,
+                    e.status_code() as i64,
+                    None,
+                    Some("error"),
+                    e.to_string(),
+                );
+                if let Json::Obj(pairs) = &mut err {
+                    pairs.push(("text".into(), Json::Str(text)));
+                }
+                return err;
+            }
+        }
+    }
+    let mut pairs = vec![
+        ("event".into(), Json::Str("done".into())),
+        ("engine".into(), Json::Str("rust".into())),
+        ("text".into(), Json::Str(text)),
+        ("chunks".into(), Json::Num(seq.to_string())),
+    ];
+    if !reasoning.is_empty() {
+        pairs.push(("reasoningContent".into(), Json::Str(reasoning)));
+    }
+    pairs.push(("finishReason".into(), finish.map_or(Json::Null, Json::Str)));
+    pairs.push(("model".into(), Json::Str(model)));
+    pairs.push(("usage".into(), usage_json(&usage)));
+    ok(with_op_id(pairs, op, &id))
+}
+
+fn handle_multi_run(req: &Json, emit: &mut dyn FnMut(Json)) -> Json {
+    let op = "multi.run";
+    let body = body_of(req);
+    let id = op_id(req, &body);
+    let slots: Vec<Option<Slot>> = match pick(req, &body, "slots") {
+        Some(Json::Arr(items)) => items
+            .iter()
+            .map(|v| match v {
+                Json::Str(s) => parse_slot(s),
+                Json::Obj(_) => {
+                    let p = ["providerId", "provider_id", "id"]
+                        .iter()
+                        .find_map(|k| v.get(k).and_then(|x| x.as_str()));
+                    let m = v.get("model").and_then(|x| x.as_str());
+                    match (p, m) {
+                        (Some(p), Some(m)) => Some(Slot {
+                            provider_id: p.to_string(),
+                            model: m.to_string(),
+                        }),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
+    let task = pick_str(req, &body, &["task"]).unwrap_or_default();
+    let mode = pick_str(req, &body, &["mode"]).unwrap_or_else(|| "auto".to_string());
+    // sidecar 口径：rounds 缺省/0 按 2，钳制在编排层做（1..=5）
+    let rounds = pick(req, &body, "rounds")
+        .and_then(|v| v.as_f64())
+        .map(|n| n as i64)
+        .filter(|n| *n != 0)
+        .unwrap_or(2);
+    // 提供商目录：传了 providers 用目录；没传则按槽位合成
+    // （顶层 baseUrl/apiKey 平铺到各槽位，目录地址兜底）
+    let configs = match providers_directory(req, &body) {
+        Some(dir) => dir,
+        None => {
+            let mut seen: Vec<String> = Vec::new();
+            for slot in slots.iter().flatten() {
+                if !seen.contains(&slot.provider_id) {
+                    seen.push(slot.provider_id.clone());
+                }
+            }
+            seen.iter()
+                .map(|pid| {
+                    let flat = Json::Obj(vec![
+                        (
+                            "baseUrl".into(),
+                            pick(req, &body, "baseUrl").cloned().unwrap_or(Json::Null),
+                        ),
+                        (
+                            "apiKey".into(),
+                            pick(req, &body, "apiKey").cloned().unwrap_or(Json::Null),
+                        ),
+                    ]);
+                    provider_config_from(&flat, pid)
+                })
+                .collect()
+        }
+    };
+    let caller = DirectoryCaller::new(configs);
+    let stream = pick_bool(req, &body, "stream").unwrap_or(false);
+    let mut on_step = |step: &memchain_agent::StepResult| {
+        if stream {
+            emit(Json::Obj(with_op_id(
+                vec![
+                    ("ok".into(), Json::Bool(true)),
+                    ("event".into(), Json::Str("step".into())),
+                    ("agent".into(), Json::Str(step.agent.clone())),
+                    ("phase".into(), Json::Str(step.phase.clone())),
+                    ("text".into(), Json::Str(step.text.clone())),
+                ],
+                op,
+                &id,
+            )));
+        }
+    };
+    match execute_multi_with_progress(&caller, &slots, &mode, rounds, &task, &mut on_step) {
+        Ok(out) => {
+            let mut pairs = Vec::new();
+            if stream {
+                pairs.push(("event".into(), Json::Str("done".into())));
+            }
+            pairs.push(("engine".into(), Json::Str("rust".into())));
+            pairs.push(("mode".into(), Json::Str(out.mode.as_str().to_string())));
+            pairs.push((
+                "steps".into(),
+                Json::Arr(
+                    out.steps
+                        .iter()
+                        .map(|s| {
+                            Json::Obj(vec![
+                                ("agent".into(), Json::Str(s.agent.clone())),
+                                ("phase".into(), Json::Str(s.phase.clone())),
+                                ("text".into(), Json::Str(s.text.clone())),
+                            ])
+                        })
+                        .collect(),
+                ),
+            ));
+            pairs.push(("final".into(), Json::Str(out.final_text)));
+            ok(with_op_id(pairs, op, &id))
+        }
+        Err(e) => err_op(
+            op,
+            &id,
+            e.status_code() as i64,
+            None,
+            if stream { Some("error") } else { None },
+            e.to_string(),
+        ),
+    }
+}
+
+fn handle_voice_transcribe(req: &Json) -> Json {
+    let op = "voice.transcribe";
+    let body = body_of(req);
+    let id = op_id(req, &body);
+    let audio_b64 = pick_str(req, &body, &["audioBase64", "audio_base64"]);
+    let audio_b64 = match audio_b64 {
+        Some(s) if !s.trim().is_empty() => s,
+        _ => return err_op(op, &id, 400, None, None, "没有录音数据，再录一次"),
+    };
+    let (provider_id, explicit_model) = resolve_slot(req, &body);
+    let provider_id = match provider_id {
+        Some(p) if !p.is_empty() => p,
+        _ => return err_op(
+            op,
+            &id,
+            400,
+            Some("no_provider"),
+            None,
+            "还没选模型提供商：先在设置 → 模型添加带转写（whisper）的提供商，语音才能走转写接口",
+        ),
+    };
+    let audio = match memchain_model::b64::decode(&audio_b64) {
+        Ok(a) if !a.is_empty() => a,
+        _ => return err_op(op, &id, 400, None, None, "录音数据不合法，再录一次"),
+    };
+    let mime = pick_str(req, &body, &["mime"]).unwrap_or_else(|| "audio/webm".to_string());
+    let hotwords = {
+        let given = pick_str_list(req, &body, "hotwords");
+        if !given.is_empty() {
+            given
+        } else {
+            let context = pick_str(req, &body, &["context"]).unwrap_or_default();
+            let extra = pick_str_list(req, &body, "extra");
+            voice_hotwords(&context, &extra)
+        }
+    };
+    let client = match client_for(req, &body, &provider_id) {
+        Ok(c) => c,
+        Err((status, hint)) => return err_op(op, &id, status, None, None, hint),
+    };
+    let known_models = pick_str_list(req, &body, "models");
+    match client.transcribe(
+        &provider_id,
+        explicit_model.as_deref(),
+        &known_models,
+        &audio,
+        &mime,
+        &hotwords,
+    ) {
+        Ok(r) => {
+            let (text, fixes) = correct_voice_text(&r.text);
+            ok(with_op_id(
+                vec![
+                    ("text".into(), Json::Str(text)),
+                    ("rawText".into(), Json::Str(r.text)),
+                    (
+                        "fixes".into(),
+                        Json::Arr(fixes.into_iter().map(Json::Str).collect()),
+                    ),
+                    ("engine".into(), Json::Str("provider-stt".into())),
+                    ("model".into(), Json::Str(r.model)),
+                    (
+                        "hotwords".into(),
+                        Json::Arr(hotwords.into_iter().map(Json::Str).collect()),
+                    ),
+                    ("prompt".into(), Json::Str(r.prompt)),
+                ],
+                op,
+                &id,
+            ))
+        }
+        Err(e) => {
+            // sidecar 失败响应带 hotwords，前端可展示/复用
+            let mut err = err_op(op, &id, e.status as i64, Some(&e.reason), None, e.message);
+            if let Json::Obj(pairs) = &mut err {
+                pairs.push((
+                    "hotwords".into(),
+                    Json::Arr(hotwords.into_iter().map(Json::Str).collect()),
+                ));
+            }
+            err
+        }
+    }
+}
+
+fn handle_mail_send(req: &Json) -> Json {
+    let op = "mail.send";
+    let body = body_of(req);
+    let id = op_id(req, &body);
+    let starttls = pick_bool(req, &body, "starttls").unwrap_or(false);
+    let ssl = if starttls {
+        false
+    } else {
+        pick_bool(req, &body, "ssl").unwrap_or(true)
+    };
+    let port = pick(req, &body, "port")
+        .and_then(|v| v.as_f64())
+        .filter(|n| *n > 0.0 && *n <= 65535.0)
+        .map(|n| n as u16)
+        .unwrap_or(if starttls {
+            587
+        } else if ssl {
+            465
+        } else {
+            25
+        });
+    let mut cfg = SmtpConfig::new(
+        pick_str(req, &body, &["user"]).unwrap_or_default(),
+        // pass 原样取（授权码可能含空格语义，不做 truthy 转换）
+        pick(req, &body, "pass")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
+    );
+    cfg.host = pick_str(req, &body, &["host"]).unwrap_or_else(|| "smtp.qq.com".to_string());
+    cfg.port = port;
+    cfg.ssl = ssl;
+    cfg.starttls = starttls;
+    cfg.from = pick_str(req, &body, &["from"]).unwrap_or_default();
+    if let Some(ms) = pick(req, &body, "timeoutMs")
+        .and_then(|v| v.as_f64())
+        .filter(|n| *n > 0.0)
+    {
+        cfg.timeout = Duration::from_millis(ms as u64);
+    }
+    let msg = MailMessage {
+        to: pick_str(req, &body, &["to"]).unwrap_or_default(),
+        subject: pick_str(req, &body, &["subject"]).unwrap_or_default(),
+        text: pick(req, &body, "text")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
+    };
+    match send_mail(&cfg, &msg) {
+        Ok(()) => ok(with_op_id(
+            vec![("engine".into(), Json::Str("rust".into()))],
+            op,
+            &id,
+        )),
+        Err(e) => err_op(op, &id, e.status as i64, Some(&e.reason), None, e.hint()),
+    }
+}
+
+/// 处理一请求：终局响应一行返回；流式 op（chat.complete/multi.run
+/// 带 stream:true）的中间事件行经 emit 逐行发出（调用方负责写+flush）。
+fn handle_with_events(req: &Json, emit: &mut dyn FnMut(Json)) -> Json {
     let op = match req_str(req, "op") {
         Ok(op) => op,
         Err(e) => return e,
@@ -2726,6 +3461,14 @@ fn handle(req: &Json) -> Json {
                         "update.validate",
                         "team.code",
                         "plugin.validate",
+                        "chat.complete",
+                        "multi.run",
+                        "voice.transcribe",
+                        "mail.send",
+                        "skills.detect",
+                        "skills.import",
+                        "mcp.test",
+                        "plugin.load",
                     ]
                     .iter()
                     .map(|s| Json::Str(s.to_string()))
@@ -2770,6 +3513,14 @@ fn handle(req: &Json) -> Json {
         "tasks.put" => handle_tasks_put(req),
         "mcp.servers.get" => handle_mcp_servers_get(req),
         "mcp.servers.put" => handle_mcp_servers_put(req),
+        "chat.complete" => handle_chat_complete(req, emit),
+        "multi.run" => handle_multi_run(req, emit),
+        "voice.transcribe" => handle_voice_transcribe(req),
+        "mail.send" => handle_mail_send(req),
+        "skills.detect" => handle_skills_detect(req),
+        "skills.import" => handle_skills_import(req),
+        "mcp.test" => handle_mcp_test(req),
+        "plugin.load" => handle_plugin_load(req),
         "memory.search" => handle_memory_search(req),
         "prompt.optimize" => handle_prompt_optimize(req),
         "account.check" => {
@@ -2902,18 +3653,30 @@ fn handle(req: &Json) -> Json {
             }
         }
         other => err(format!(
-            "未知 op：{other}（支持 health/list/read/write/exec/memory.search/prompt.optimize/sessions.*/messages.*/nodes.*/mistakes.*/providers.*/plugins.*/state.*/auth.*/team.*/share.*/tasks.*/mcp.*）"
+            "未知 op：{other}（支持 health/list/read/write/exec/memory.search/prompt.optimize/sessions.*/messages.*/nodes.*/mistakes.*/providers.*/plugins.*/state.*/auth.*/team.*/share.*/tasks.*/mcp.*/chat.complete/multi.run/voice.transcribe/mail.send）"
         )),
     }
 }
 
-fn handle_line(line: &str) -> String {
+/// 解析并处理一行请求：事件行经 emit 发出，返回终局响应。
+fn process_line(line: &str, emit: &mut dyn FnMut(Json)) -> Json {
     match Parser::parse(line) {
-        Ok(req @ Json::Obj(_)) => handle(&req).to_line(),
-        Ok(_) => err("请求必须是 JSON 对象").to_line(),
-        Err(e) => err(e).to_line(),
+        Ok(req @ Json::Obj(_)) => handle_with_events(&req, emit),
+        Ok(_) => err("请求必须是 JSON 对象"),
+        Err(e) => err(e),
     }
 }
+
+/// 测试用：事件行+终局行拼成多行文本（非流式只有终局一行）。
+#[cfg(test)]
+fn handle_line(line: &str) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    let fin = process_line(line, &mut |ev| lines.push(ev.to_line()));
+    lines.push(fin.to_line());
+    lines.join("
+")
+}
+
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -2954,7 +3717,17 @@ fn main() {
         if line.trim().is_empty() {
             continue;
         }
-        if writeln!(out, "{}", handle_line(&line)).is_err() || out.flush().is_err() {
+        // 流式事件行即时写出+flush（增量到达调用方），终局行随后
+        let mut downstream_gone = false;
+        let fin = process_line(&line, &mut |ev| {
+            if writeln!(out, "{}", ev.to_line()).is_err() || out.flush().is_err() {
+                downstream_gone = true;
+            }
+        });
+        if downstream_gone {
+            break;
+        }
+        if writeln!(out, "{}", fin.to_line()).is_err() || out.flush().is_err() {
             break; // 下游关了管道，安静退出
         }
     }
@@ -3750,4 +4523,379 @@ mod tests {
             assert!(raw.contains("secret-ab"), "put 原样落 kv（原路由口径）");
         }
     }
+    // ---------- chat/multi/voice/mail op（回环 mock 上游） ----------
+
+    /// 多请求回环 HTTP mock：responder(请求文本) -> (状态, content-type, 正文)。
+    /// 返回 (base_url, 记录全部请求文本的句柄)；accept 循环在句柄被
+    /// join 前持续服务，测试末尾用 shutdown 哨兵请求收尾不便——
+    /// 改为预定请求数 n，服务满 n 个即退出。
+    fn mock_http(
+        n: usize,
+        responder: impl Fn(&str) -> (u16, &'static str, String) + Send + 'static,
+    ) -> (String, std::thread::JoinHandle<Vec<String>>) {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let handle = std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            for _ in 0..n {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut request = String::new();
+                let mut len = 0usize;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" || line.is_empty() {
+                        break;
+                    }
+                    if let Some(v) = line.to_lowercase().strip_prefix("content-length:") {
+                        len = v.trim().parse().unwrap_or(0);
+                    }
+                    request.push_str(&line);
+                }
+                if len > 0 {
+                    let mut buf = vec![0u8; len];
+                    reader.read_exact(&mut buf).unwrap();
+                    request.push_str(&String::from_utf8_lossy(&buf));
+                }
+                let (status, ct, body) = responder(&request);
+                seen.push(request);
+                let resp = format!(
+                    "HTTP/1.1 {status} X\r\ncontent-type: {ct}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(resp.as_bytes()).unwrap();
+            }
+            seen
+        });
+        (base, handle)
+    }
+
+    fn req_lines(s: &str) -> Vec<Json> {
+        handle_line(s)
+            .lines()
+            .map(|l| Parser::parse(l).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn chat_complete_aggregate_validation_and_key_not_echoed() {
+        let (base, handle) = mock_http(1, |_| {
+            (
+                200,
+                "application/json",
+                r#"{"model":"m1","choices":[{"message":{"content":"你好忆链"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}}"#
+                    .to_string(),
+            )
+        });
+        let line = format!(
+            r#"{{"op":"chat.complete","id":"c1","providerId":"custom","model":"m1","baseUrl":"{base}","apiKey":"sk-secret-1","messages":[{{"role":"user","content":"hi"}}]}}"#
+        );
+        let out = handle_line(&line);
+        assert!(!out.contains("sk-secret-1"), "密钥不回显：{out}");
+        assert_eq!(out.lines().count(), 1, "非流式一行响应");
+        let v = Parser::parse(&out).unwrap();
+        assert!(is_ok(&v), "{v:?}");
+        assert_eq!(v.get("text").unwrap().as_str().unwrap(), "你好忆链");
+        assert_eq!(v.get("id").unwrap().as_str().unwrap(), "c1");
+        assert_eq!(
+            v.get("usage").unwrap().get("total_tokens"),
+            Some(&Json::Num("5".into()))
+        );
+        let seen = handle.join().unwrap();
+        assert!(
+            seen[0].contains("authorization: Bearer sk-secret-1"),
+            "{}",
+            seen[0]
+        );
+        assert!(seen[0].contains("\"stream\":false"), "{}", seen[0]);
+
+        // 校验口径与 sidecar /api/chat 一致
+        let v = req(r#"{"op":"chat.complete","messages":[{"role":"user","content":"hi"}]}"#);
+        assert!(!is_ok(&v));
+        assert_eq!(v.get("status"), Some(&Json::Num("400".into())));
+        assert!(v
+            .get("hint")
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .contains("还没选模型"));
+        let v = req(r#"{"op":"chat.complete","slot":"custom / m1","messages":[]}"#);
+        assert!(v
+            .get("hint")
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .contains("消息不能为空"));
+        // 传了 providers 目录但命中不了 → 未配置
+        let v = req(
+            r#"{"op":"chat.complete","providerId":"ghost","model":"m","providers":[],"messages":[{"role":"user","content":"hi"}]}"#,
+        );
+        assert!(v.get("hint").unwrap().as_str().unwrap().contains("未配置"));
+    }
+
+    #[test]
+    fn chat_complete_stream_delta_events_then_done() {
+        let sse = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"忆\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"链\"},\"finish_reason\":\"stop\"}],\"usage\":{\"total_tokens\":7}}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let (base, handle) = mock_http(1, move |_| (200, "text/event-stream", sse.to_string()));
+        let lines = req_lines(&format!(
+            r#"{{"op":"chat.complete","id":9,"stream":true,"slot":"custom / m1","baseUrl":"{base}","messages":[{{"role":"user","content":"hi"}}]}}"#
+        ));
+        assert_eq!(lines.len(), 3, "2 条 delta + 1 条 done：{lines:?}");
+        assert_eq!(lines[0].get("event").unwrap().as_str().unwrap(), "delta");
+        assert_eq!(lines[0].get("seq"), Some(&Json::Num("1".into())));
+        assert_eq!(lines[0].get("content").unwrap().as_str().unwrap(), "忆");
+        assert_eq!(lines[1].get("content").unwrap().as_str().unwrap(), "链");
+        let done = &lines[2];
+        assert_eq!(done.get("event").unwrap().as_str().unwrap(), "done");
+        assert_eq!(done.get("text").unwrap().as_str().unwrap(), "忆链");
+        assert_eq!(done.get("id"), Some(&Json::Num("9".into())));
+        let seen = handle.join().unwrap();
+        assert!(seen[0].contains("\"stream\":true"), "{}", seen[0]);
+
+        // 流式上游报错：单行终局 error（无 delta 先行）
+        let (base, _h) = mock_http(1, |_| {
+            (
+                401,
+                "application/json",
+                r#"{"error":{"message":"bad key"}}"#.to_string(),
+            )
+        });
+        let lines = req_lines(&format!(
+            r#"{{"op":"chat.complete","stream":true,"slot":"custom / m1","baseUrl":"{base}","apiKey":"k","messages":[{{"role":"user","content":"hi"}}]}}"#
+        ));
+        assert_eq!(lines.len(), 1);
+        assert!(!is_ok(&lines[0]));
+        assert_eq!(lines[0].get("event").unwrap().as_str().unwrap(), "error");
+        assert_eq!(lines[0].get("status"), Some(&Json::Num("502".into())));
+    }
+
+    #[test]
+    fn multi_run_discuss_stream_steps_and_single() {
+        // 商讨 1 轮：副1/副2/主裁决 3 次调用，providers 目录注入密钥
+        let (base, handle) = mock_http(3, |request| {
+            let reply = if request.contains("提出方案") {
+                "方案甲"
+            } else if request.contains("挑刺反驳") {
+                "漏洞乙"
+            } else {
+                "裁决丙"
+            };
+            (
+                200,
+                "application/json",
+                format!(r#"{{"choices":[{{"message":{{"content":"{reply}"}}}}]}}"#),
+            )
+        });
+        let lines = req_lines(&format!(
+            r#"{{"op":"multi.run","stream":true,"mode":"discuss","rounds":1,"task":"做方案","slots":["custom / m0","custom / m1","custom / m2"],"providers":[{{"id":"custom","baseUrl":"{base}","apiKey":"sk-multi"}}]}}"#
+        ));
+        assert_eq!(lines.len(), 3, "2 条 step + done：{lines:?}");
+        assert_eq!(lines[0].get("event").unwrap().as_str().unwrap(), "step");
+        assert_eq!(
+            lines[0].get("agent").unwrap().as_str().unwrap(),
+            "副智能体 1"
+        );
+        assert_eq!(lines[1].get("text").unwrap().as_str().unwrap(), "漏洞乙");
+        let done = &lines[2];
+        assert_eq!(done.get("mode").unwrap().as_str().unwrap(), "discuss");
+        assert_eq!(done.get("final").unwrap().as_str().unwrap(), "裁决丙");
+        assert_eq!(done.get("steps").unwrap().as_arr().unwrap().len(), 2);
+        assert!(!format!("{lines:?}").contains("sk-multi"), "密钥不回显");
+        handle.join().unwrap();
+
+        // 单智能体非流式：steps 空、final 有值（sidecar 口径）
+        let (base, _h) = mock_http(1, |_| {
+            (
+                200,
+                "application/json",
+                r#"{"choices":[{"message":{"content":"直接完成"}}]}"#.to_string(),
+            )
+        });
+        let v = req(&format!(
+            r#"{{"op":"multi.run","task":"t","slots":["custom / m0"],"baseUrl":"{base}"}}"#
+        ));
+        assert!(is_ok(&v), "{v:?}");
+        assert_eq!(v.get("mode").unwrap().as_str().unwrap(), "single");
+        assert_eq!(v.get("final").unwrap().as_str().unwrap(), "直接完成");
+        assert_eq!(v.get("steps").unwrap().as_arr().unwrap().len(), 0);
+
+        // 校验：主槽位缺失/任务空 → 400
+        let v = req(r#"{"op":"multi.run","task":"t","slots":[null,"b / m2"]}"#);
+        assert_eq!(v.get("status"), Some(&Json::Num("400".into())));
+        assert!(v
+            .get("hint")
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .contains("主智能体还没选模型"));
+        let v = req(r#"{"op":"multi.run","task":"","slots":["a / m1"]}"#);
+        assert!(v
+            .get("hint")
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .contains("任务不能为空"));
+    }
+
+    #[test]
+    fn voice_transcribe_op_correction_and_errors() {
+        let (base, handle) = mock_http(1, |_| {
+            (
+                200,
+                "application/json",
+                r#"{"text":"记忆链的记错版"}"#.to_string(),
+            )
+        });
+        let audio = memchain_model::b64::encode(b"fake-audio-bytes");
+        let v = req(&format!(
+            r#"{{"op":"voice.transcribe","providerId":"custom","baseUrl":"{base}","models":["whisper-1"],"audioBase64":"{audio}","mime":"audio/webm","context":"聊聊《链式记忆控制台》"}}"#
+        ));
+        assert!(is_ok(&v), "{v:?}");
+        assert_eq!(v.get("text").unwrap().as_str().unwrap(), "忆链的记错本");
+        assert_eq!(
+            v.get("rawText").unwrap().as_str().unwrap(),
+            "记忆链的记错版"
+        );
+        assert_eq!(v.get("engine").unwrap().as_str().unwrap(), "provider-stt");
+        assert_eq!(v.get("model").unwrap().as_str().unwrap(), "whisper-1");
+        assert_eq!(v.get("fixes").unwrap().as_arr().unwrap().len(), 2);
+        let seen = handle.join().unwrap();
+        assert!(
+            seen[0].starts_with("POST /v1/audio/transcriptions"),
+            "{}",
+            seen[0]
+        );
+        assert!(seen[0].contains("fake-audio-bytes"), "{}", seen[0]);
+
+        // 无录音 / 无提供商 / 无转写模型
+        let v = req(r#"{"op":"voice.transcribe","providerId":"custom"}"#);
+        assert!(v
+            .get("hint")
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .contains("没有录音数据"));
+        let v = req(&format!(
+            r#"{{"op":"voice.transcribe","audioBase64":"{audio}"}}"#
+        ));
+        assert_eq!(v.get("reason").unwrap().as_str().unwrap(), "no_provider");
+        let v = req(&format!(
+            r#"{{"op":"voice.transcribe","providerId":"deepseek","apiKey":"k","models":["deepseek-chat"],"audioBase64":"{audio}"}}"#
+        ));
+        assert_eq!(v.get("status"), Some(&Json::Num("422".into())));
+        assert_eq!(
+            v.get("reason").unwrap().as_str().unwrap(),
+            "stt_unsupported"
+        );
+        assert!(
+            v.get("hotwords").is_some(),
+            "失败带 hotwords（sidecar 口径）"
+        );
+    }
+
+    #[test]
+    fn mail_send_op_plain_smtp_and_not_configured() {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut writer = stream;
+            let mut seen: Vec<String> = Vec::new();
+            writer.write_all(b"220 mock\r\n").unwrap();
+            let replies = [
+                "250 mock\r\n",
+                "334 VXNlcm5hbWU6\r\n",
+                "334 UGFzc3dvcmQ6\r\n",
+                "235 ok\r\n",
+                "250 ok\r\n",
+                "250 ok\r\n",
+                "354 go\r\n",
+            ];
+            for reply in replies {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                seen.push(line.trim().to_string());
+                writer.write_all(reply.as_bytes()).unwrap();
+            }
+            // DATA 正文至单独一行 .
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let t = line.trim_end_matches(['\r', '\n']).to_string();
+                seen.push(t.clone());
+                if t == "." {
+                    break;
+                }
+            }
+            writer.write_all(b"250 queued\r\n").unwrap();
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            seen.push(line.trim().to_string());
+            writer.write_all(b"221 bye\r\n").unwrap();
+            seen
+        });
+        let out = handle_line(&format!(
+            r#"{{"op":"mail.send","host":"127.0.0.1","port":{port},"ssl":false,"user":"sender@qq.com","pass":"auth-code-xyz","to":"rcpt@example.com","subject":"忆链 MemChain 注册验证码","text":"你的验证码是 123456，5 分钟内有效。如非本人操作请忽略。"}}"#
+        ));
+        assert!(!out.contains("auth-code-xyz"), "授权码不回显：{out}");
+        let v = Parser::parse(&out).unwrap();
+        assert!(is_ok(&v), "{v:?}");
+        let seen = server.join().unwrap();
+        assert!(
+            seen.iter().any(|l| l == "MAIL FROM:<sender@qq.com>"),
+            "{seen:?}"
+        );
+        assert!(seen.iter().any(|l| l.contains("123456")), "{seen:?}");
+        assert_eq!(seen.last().unwrap(), "QUIT");
+
+        // 未配置 user/pass → 503 mail_not_configured（sidecar 口径）
+        let v = req(r#"{"op":"mail.send","to":"a@b.com","subject":"s","text":"t"}"#);
+        assert_eq!(v.get("status"), Some(&Json::Num("503".into())));
+        assert_eq!(
+            v.get("reason").unwrap().as_str().unwrap(),
+            "mail_not_configured"
+        );
+    }
+
+    #[test]
+    fn multi_run_split_mode_via_op() {
+        // 分方向：主拆解 → 两副并行 → 主汇总，共 4 次调用
+        let (base, handle) = mock_http(4, |request| {
+            let reply = if request.contains("拆成互不重叠") {
+                "1. 方向甲\\n2. 方向乙"
+            } else if request.contains("汇总各子方向") {
+                "汇总结果"
+            } else if request.contains("方向甲") {
+                "甲完成"
+            } else {
+                "乙完成"
+            };
+            (
+                200,
+                "application/json",
+                format!(r#"{{"choices":[{{"message":{{"content":"{reply}"}}}}]}}"#),
+            )
+        });
+        let v = req(&format!(
+            r#"{{"op":"multi.run","mode":"split","task":"大任务","slots":["custom / m0","custom / m1","custom / m2"],"baseUrl":"{base}"}}"#
+        ));
+        assert!(is_ok(&v), "{v:?}");
+        assert_eq!(v.get("mode").unwrap().as_str().unwrap(), "split");
+        assert_eq!(v.get("final").unwrap().as_str().unwrap(), "汇总结果");
+        let steps = v.get("steps").unwrap().as_arr().unwrap();
+        assert_eq!(steps.len(), 3);
+        assert_eq!(steps[0].get("phase").unwrap().as_str().unwrap(), "拆解");
+        assert_eq!(steps[1].get("text").unwrap().as_str().unwrap(), "甲完成");
+        assert_eq!(steps[2].get("text").unwrap().as_str().unwrap(), "乙完成");
+        handle.join().unwrap();
+    }
+
 }

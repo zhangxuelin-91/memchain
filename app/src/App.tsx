@@ -50,15 +50,118 @@ type TextDlg =
   | { kind: 'feedback'; initial: string }
   | { kind: 'goal'; initial: string }
   | { kind: 'rename'; sessionId: string; initial: string }
-  | { kind: 'workpath'; sessionId: string; initial: string }
-  | { kind: 'scope-mcp' | 'scope-skills'; sessionId: string; initial: string };
+  | { kind: 'workpath'; sessionId: string; initial: string };
 
 const DLG_TITLE: Record<TextDlg['kind'], string> = {
   feedback: '意见反馈（记录在本机）',
   goal: '设定本对话目标', rename: '重命名对话', workpath: '工作路径',
-  'scope-mcp': 'MCP 作用域（逗号分隔，留空为不启用）',
-  'scope-skills': 'Skill 作用域（逗号分隔，留空为不启用）',
 };
+
+/**
+ * MCP/Skill 作用域可视化开关面板（单文件 mcpPanel/skillPanel 同口径）：
+ * 候选来自真接口（/api/mcp/servers、/api/skills/detect），开关即时存
+ * 本机作用域；接口拉不到时如实报错，已启用项仍可关、也可手动加名称。
+ */
+function ScopePanel({ kind, sessionId, title, onClose }: {
+  kind: 'mcp' | 'skills'; sessionId: string; title: string;
+  onClose: () => void;
+}) {
+  const s = useAppStore();
+  const current = s.scopes[sessionId]?.[kind] ?? [];
+  const [items, setItems] = useState<{ name: string; desc: string }[] | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [query, setQuery] = useState('');
+  const [manual, setManual] = useState('');
+  useEffect(() => {
+    const load = kind === 'mcp'
+      ? api.listMcpServers().then((list) => list.map((sv) => ({
+        name: sv.name, desc: `${sv.command} ${sv.args.join(' ')}`.trim(),
+      })))
+      : api.detectSkills().then((d) => d.skills.map((sk) => ({
+        name: sk.name, desc: sk.desc || sk.source || sk.path,
+      })));
+    load.then(setItems).catch((e: unknown) => {
+      setItems([]);
+      setError(`候选列表拉取失败（${e instanceof Error ? e.message : String(e)}），`
+        + '已启用项仍可关闭，也可手动添加名称。');
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [kind]);
+  const rows = [...(items ?? [])];
+  for (const name of current) {
+    if (!rows.some((r) => r.name === name)) {
+      rows.push({ name, desc: '已启用（不在候选列表中）' });
+    }
+  }
+  const q = query.trim().toLowerCase();
+  const matched = rows.filter((r) => !q
+    || `${r.name} ${r.desc}`.toLowerCase().includes(q));
+  const shown = kind === 'skills' ? matched.slice(0, 25) : matched;
+  const toggle = (name: string) => {
+    s.setScope(sessionId, kind, current.includes(name)
+      ? current.filter((n) => n !== name) : [...current, name]);
+  };
+  const label = kind === 'mcp' ? 'MCP' : 'Skill';
+  return (
+    <div className="mc-dlg" onClick={onClose}>
+      <div className="mc-card v39-modal" onClick={(e) => e.stopPropagation()}>
+        <h3>{label} 作用域 · {title}</h3>
+        <p style={{ color: 'var(--muted)', fontSize: 12.5, lineHeight: 1.7 }}>
+          开关决定这个对话能用哪些 {label}（子对话只能缩小）。
+          {kind === 'skills' ? '列表最多显示 25 个，搜索缩小范围。' : ''}
+        </p>
+        <input
+          className="scope-search" value={query} autoFocus
+          placeholder={`搜索 ${label}…`}
+          onChange={(e) => setQuery(e.target.value)}
+        />
+        {error && <div className="form-err" role="alert">{error}</div>}
+        {items === null
+          ? <div className="empty">正在拉取候选列表…</div>
+          : shown.length
+            ? shown.map((r) => (
+              <div className="v39-row" key={r.name}>
+                <div className="grow"><b>{r.name}</b><small>{r.desc}</small></div>
+                <button
+                  className={`switch${current.includes(r.name) ? ' on' : ''}`}
+                  aria-label={`${r.name} 作用域开关`}
+                  onClick={() => toggle(r.name)}
+                />
+              </div>
+            ))
+            : <div className="empty">
+              {rows.length ? `没有匹配的 ${label}，换个关键词`
+                : kind === 'mcp'
+                  ? '还没有 MCP 服务器，先到设置 → 连接器添加'
+                  : '本机还没检测到 Skill，先到插件 → Skill 检测导入'}
+            </div>}
+        <div style={{ display: 'flex', gap: 8, marginTop: 12 }}>
+          <input
+            value={manual} placeholder="手动添加名称"
+            style={{ flex: 1 }}
+            onChange={(e) => setManual(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && !e.nativeEvent.isComposing
+                && manual.trim() && !current.includes(manual.trim())) {
+                toggle(manual.trim()); setManual('');
+              }
+            }}
+          />
+          <button
+            className="btn btn-line" disabled={!manual.trim()}
+            onClick={() => {
+              if (!current.includes(manual.trim())) toggle(manual.trim());
+              setManual('');
+            }}
+          >添加并启用</button>
+        </div>
+        <div className="mc-btns">
+          <button className="mc-ok" onClick={onClose}>完成</button>
+        </div>
+      </div>
+    </div>
+  );
+}
 
 /** 关于页：检查更新/通道/更新源（sidecar /api/update/*，单文件同口径） */
 function UpdateRows() {
@@ -149,6 +252,8 @@ export default function App() {
   const nodes = (session?.nodes ?? []).filter((n) => !n.kind.includes('起点'));
   const [ctxMenu, setCtxMenu] = useState<{ id: string; x: number; y: number } | null>(null);
   const [textDlg, setTextDlg] = useState<TextDlg | null>(null);
+  const [scopeDlg, setScopeDlg] = useState<
+    { kind: 'mcp' | 'skills'; sessionId: string } | null>(null);
   const [dlgText, setDlgText] = useState('');
   const [deleteId, setDeleteId] = useState<string | null>(null);
   const [confirmFull, setConfirmFull] = useState(false);
@@ -301,11 +406,6 @@ export default function App() {
     } else if (textDlg.kind === 'goal') void s.setGoal(dlgText.trim());
     else if (textDlg.kind === 'rename') void s.renameSession(textDlg.sessionId, dlgText);
     else if (textDlg.kind === 'workpath') void s.setWorkPath(textDlg.sessionId, dlgText.trim());
-    else {
-      s.setScope(textDlg.sessionId,
-        textDlg.kind === 'scope-mcp' ? 'mcp' : 'skills',
-        dlgText.split(/[,，]/).map((x) => x.trim()).filter(Boolean));
-    }
     setTextDlg(null);
   };
 
@@ -320,7 +420,7 @@ export default function App() {
           </button>
         </div>
         <div className="set-row">
-          <div className="info"><b>提示词优化</b><p>开启后发送前自动提炼成明确需求（有模型走大模型，无模型本地规则并标注）</p></div>
+          <div className="info"><b>提示词优化</b><p>单击输入框的「优化」在框内提炼成明确需求，可改可还原（有模型走大模型，无模型本地规则并标注）</p></div>
           <button
             className={`switch${s.promptOpt ? ' on' : ''}`} aria-label="提示词优化开关"
             onClick={() => s.setPromptOpt(!s.promptOpt)}
@@ -688,6 +788,7 @@ export default function App() {
             onModelChange={(id) => { s.setModel(id); s.showNotice(`已切换模型：${id}`); }}
             onEffortChange={s.setEffort}
             sendKey={s.prefs.sendKey}
+            approval={s.prefs.approval}
             voiceSessionId={s.activeId}
             voiceOnline={s.conn === 'online'}
             voiceContext={session
@@ -845,17 +946,11 @@ export default function App() {
             }}><span className="ic">{IconTable}</span>纵横表</button>
             <button onClick={() => {
               setCtxMenu(null);
-              openTextDlg({
-                kind: 'scope-mcp', sessionId: menuSession.id,
-                initial: (s.scopes[menuSession.id]?.mcp ?? []).join(','),
-              });
+              setScopeDlg({ kind: 'mcp', sessionId: menuSession.id });
             }}><span className="ic">{IconScope}</span>MCP 作用域...</button>
             <button onClick={() => {
               setCtxMenu(null);
-              openTextDlg({
-                kind: 'scope-skills', sessionId: menuSession.id,
-                initial: (s.scopes[menuSession.id]?.skills ?? []).join(','),
-              });
+              setScopeDlg({ kind: 'skills', sessionId: menuSession.id });
             }}><span className="ic">{IconScope}</span>Skill 作用域...</button>
             <button onClick={() => {
               setCtxMenu(null);
@@ -895,8 +990,7 @@ export default function App() {
               placeholder={textDlg.kind === 'feedback' ? '哪里不好用、想要什么功能'
                 : textDlg.kind === 'goal' ? '如：把记忆检索做到可验收'
                 : textDlg.kind === 'rename' ? '对话标题'
-                : textDlg.kind === 'workpath' ? '如：D:\\projects\\memchain（留空清除）'
-                : '名称，逗号分隔'}
+                : '如：D:\\projects\\memchain（留空清除）'}
               onChange={(e) => setDlgText(e.target.value)}
               onKeyDown={(e) => {
                 if (e.key === 'Enter' && !e.nativeEvent.isComposing) submitTextDlg();
@@ -909,6 +1003,15 @@ export default function App() {
             </div>
           </div>
         </div>
+      )}
+
+      {scopeDlg && (
+        <ScopePanel
+          kind={scopeDlg.kind}
+          sessionId={scopeDlg.sessionId}
+          title={s.sessions.find((x) => x.id === scopeDlg.sessionId)?.title ?? ''}
+          onClose={() => setScopeDlg(null)}
+        />
       )}
 
       {deleteId && (

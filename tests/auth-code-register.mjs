@@ -21,7 +21,7 @@ const post = (p, d) => api(p, { method: 'POST', headers: H, body: JSON.stringify
 const mails = [];
 const smtp = net.createServer(sock => {
   sock.write('220 mock ESMTP\r\n');
-  let buf = '', inData = false, data = '';
+  let buf = '', inData = false, data = '', authStep = 0;
   sock.on('data', chunk => {
     buf += chunk.toString();
     while (true) {
@@ -38,11 +38,12 @@ const smtp = net.createServer(sock => {
       const line = buf.slice(0, i); buf = buf.slice(i + 2);
       const cmd = line.split(' ')[0].toUpperCase();
       if (cmd === 'EHLO' || cmd === 'HELO') sock.write('250 mock\r\n');
-      else if (cmd === 'AUTH') sock.write('334 VXNlcm5hbWU6\r\n');
+      else if (cmd === 'AUTH') { authStep = 1; sock.write('334 VXNlcm5hbWU6\r\n'); }
       else if (cmd === 'MAIL' || cmd === 'RCPT') sock.write('250 OK\r\n');
       else if (cmd === 'DATA') { inData = true; sock.write('354 End with . on its own line\r\n'); }
       else if (cmd === 'QUIT') { sock.write('221 Bye\r\n'); sock.end(); }
-      else sock.write('235 Authentication successful\r\n'); // base64 user/pass 两步
+      else if (authStep === 1) { authStep = 2; sock.write('334 UGFzc3dvcmQ6\r\n'); }
+      else sock.write('235 Authentication successful\r\n');
     }
   });
   sock.on('error', () => {});

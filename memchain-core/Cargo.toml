@@ -7,7 +7,8 @@ license = "MIT"
 
 # 依赖只来自 workspace 内 crate；其中 memchain-storage 带 rusqlite
 # （bundled SQLite，编译需 C 编译器，CI windows-latest 自带 MSVC），
-# 数据路由 op 用它与 sidecar 同库读写。其余 crate 纯 std。
+# 数据路由 op 用它与 sidecar 同库读写；memchain-model/agent 带
+# reqwest+rustls，chat/multi/voice/mail op 用它真调用上游/SMTP。
 # 不反向依赖 Tauri。
 
 [[bin]]
@@ -21,3 +22,6 @@ memchain-update = { path = "../crates/memchain-update" }
 memchain-team = { path = "../crates/memchain-team" }
 memchain-plugin = { path = "../crates/memchain-plugin" }
 memchain-storage = { path = "../crates/memchain-storage" }
+memchain-model = { path = "../crates/memchain-model" }
+memchain-agent = { path = "../crates/memchain-agent" }
+memchain-skills = { path = "../crates/memchain-skills" }

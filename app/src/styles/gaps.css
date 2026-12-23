@@ -144,3 +144,12 @@
   color:var(--ink);font:inherit}
 main>.resize-h{z-index:31}
 @media (max-width:1080px){main>.resize-h{display:none}}
+
+/* Plan 审阅 / 敏感操作审批卡（输入区内真门控，批准前不发送） */
+.composer .plan-card{max-width:780px;margin:0 auto 10px}
+.composer .plan-card p{color:var(--muted);font-size:12.5px;line-height:1.7;margin:6px 0 4px}
+.composer .plan-card .appr-btns{margin-top:10px}
+/* MCP/Skill 作用域开关面板搜索框 */
+.scope-search{width:100%;padding:10px 12px;border:1.5px solid var(--line);
+  border-radius:11px;background:var(--panel2);color:var(--ink);font:inherit;
+  font-size:13px;outline:none;margin:10px 0}

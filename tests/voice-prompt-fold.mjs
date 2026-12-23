@@ -91,11 +91,12 @@ window.MediaRecorder=class{constructor(){this.state='inactive';this.mimeType='au
 await cdp('Page.addScriptToEvaluateOnNewDocument',{source:MOCK});
 await cdp('Page.navigate',{url:base+'/'});await sleep(2400);
 
-// 提示词优化在输入框内：开开关→输入停顿→输入框变优化版，未发送，可还原
+// 提示词优化在输入框内：输入完单击优化→输入框变优化版，未发送，可还原（手动触发口径）
 let ui=JSON.parse(await evalJs(`(async()=>{
  const q=s=>document.querySelector(s),input=q('#input');
- const optBefore=DB.promptOpt;q('#optBtn').click();
+ const optBefore=DB.promptOpt;
  input.value='帮我做个计划';input.dispatchEvent(new Event('input',{bubbles:true}));
+ q('#optBtn').click();
  await new Promise(r=>setTimeout(r,4500));
  const afterOpt=input.value,note=q('#optNoteText')?.textContent||'';
  const msgsBefore=document.querySelectorAll('.msg').length;

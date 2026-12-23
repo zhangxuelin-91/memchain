@@ -13,8 +13,6 @@ import { fileURLToPath} from 'node:url';
 import { dirname, join, resolve, relative, isAbsolute} from 'node:path';
 import { createHash, randomInt, randomBytes, scryptSync, timingSafeEqual} from 'node:crypto';
 import { DatabaseSync} from 'node:sqlite';
-import tls from 'node:tls';
-import net from 'node:net';
 import { homedir} from 'node:os';
 import { spawn} from 'node:child_process';
 
@@ -27,7 +25,7 @@ const root = join(here, '..', 'frontend');
 const dataDir = dunce(process.env.MEMCHAIN_DATA_DIR) || join(here, '..', 'data');
 const dbPath = join(dataDir, 'memchain.db'); // Rust core 数据路由同库读写用
 const port = +(process.env.MEMCHAIN_PORT || 17890);
-const VERSION = '0.3.29';
+const VERSION = '0.3.30';
 const workspaceRoot = resolve(dunce(process.env.MEMCHAIN_WORKSPACE) || join(here, '..', 'workspace'));
 const DEFAULT_GITHUB_REPO = 'zhangxuelin-91/memchain';
 const updateUrlEnv = process.env.MEMCHAIN_UPDATE_URL || '';
@@ -132,36 +130,6 @@ const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 // ---------- 邮箱验证码（原生 SMTP，无 nodemailer 依赖） ----------
 const codes = new Map();
-function smtpSend({ host, port: p, user, pass, from, to, subject, text, ssl}) {
-return new Promise((resolve, reject) => {
-const sock = ssl === false ? net.connect(p || 25, host, () => {})
-  : tls.connect(p || 465, host, { servername: host}, () => {});
-let buf = '', step = 0;
-const cmds = [
-`EHLO memchain.local`,
-'AUTH LOGIN',
-Buffer.from(user).toString('base64'),
-Buffer.from(pass).toString('base64'),
-`MAIL FROM:<${from || user}>`,
-`RCPT TO:<${to}>`,
-'DATA',
-`From: 忆链 MemChain <${from || user}>\r\nTo: <${to}>\r\nSubject: =?UTF-8?B?${Buffer.from(subject).toString('base64')}?=\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n${text}\r\n.`,
-'QUIT',
-];
-const timer = setTimeout(() => { sock.destroy(); reject(new Error('smtp timeout'));}, 20000);
-sock.on('data', d => {
-buf += d.toString();
-if (!/\r\n$/.test(buf)) return;
-const lines = buf.trim().split('\r\n'); buf = '';
-const last = lines[lines.length - 1];
-const code = parseInt(last.slice(0, 3), 10);
-if (code >= 400) { clearTimeout(timer); sock.destroy(); return reject(new Error('smtp ' + last));}
-if (step < cmds.length) sock.write(cmds[step++] + '\r\n');
-else { clearTimeout(timer); sock.end(); resolve({ ok: true});}
-});
-sock.on('error', e => { clearTimeout(timer); reject(e);});
-});
-}
 let mailCfgCache = null; // {host,port,user,pass,from} | null，启动时与保存配置时刷新
 async function loadMailCfg() {
 const e = process.env;
@@ -184,7 +152,9 @@ const cfg = mailCfgCache || await loadMailCfg();
 if (!cfg)
 return { ok: false, reason: 'mail_not_configured',
   hint: '发信通道未配置：服务器已预填，只需到设置 → 账号填发信邮箱和授权码保存一次' };
-await smtpSend({ ...cfg, to, subject, text });
+const r = await callCore({ op: 'mail.send', host: cfg.host, port: cfg.port, ssl: cfg.ssl !== false,
+  user: cfg.user, pass: cfg.pass, from: cfg.from, to, subject, text }, 30000);
+if (!r.ok) throw new Error(r.hint || r.error || '发信失败');
 return { ok: true };
 }
 async function sendMail(to, code) {
@@ -1110,16 +1080,10 @@ return { p, base, key};
 }
 async function chatComplete(providerId, model, messages, opts = {}) {
 const { base, key} = await resolveProvider(providerId);
-const r = await fetch(base + '/chat/completions', {
-method: 'POST',
-headers: { 'content-type': 'application/json',...(key? { authorization: 'Bearer ' + key}: {})},
-body: JSON.stringify({ model, messages, stream: false,...(opts.temperature!= null? { temperature: opts.temperature}: {})}),
-signal: AbortSignal.timeout(opts.timeout || 120000),
-});
-const text = await r.text();
-if (!r.ok) throw Object.assign(new Error(`模型接口 ${r.status}：${text.slice(0, 300)}`), { status: 502});
-const d = JSON.parse(text);
-return { text: d.choices?.[0]?.message?.content || '', usage: d.usage || null, raw: d};
+const r = await callCore({ op: 'chat.complete', providerId, model, baseUrl: base, apiKey: key,
+  messages, temperature: opts.temperature }, opts.timeout || 130000);
+if (!r.ok) throw Object.assign(new Error(r.hint || r.error || '模型调用失败'), { status: r.status || 502 });
+return { text: r.text || '', usage: r.usage || null, raw: r};
 }
 function parseSlot(s) { // "provider / model"
 const i = String(s || '').indexOf(' / ');
@@ -1236,64 +1200,6 @@ function correctVoiceText(text, hotwords = []) {
   }
   return { text: out, fixes };
 }
-function pickSttModel(provider, base) {
-  let models = [];
-  try { models = JSON.parse(provider?.models || '[]'); } catch {}
-  const ids = models.map(m => typeof m === 'string' ? m : (m?.id || m?.name || '')).filter(Boolean);
-  const hit = ids.find(id => /whisper|transcribe|asr|paraformer|sensevoice|funasr/i.test(id));
-  if (hit) return hit;
-  const host = String(base || '');
-  if (/api\.openai\.com/.test(host)) return 'whisper-1';
-  if (/api\.groq\.com/.test(host)) return 'whisper-large-v3-turbo';
-  if (/siliconflow/.test(host)) return 'FunAudioLLM/SenseVoiceSmall';
-  return null;
-}
-async function transcribeWithProvider({ providerId, audio, mime, hotwords }) {
-  const { p, base, key } = await resolveProvider(providerId);
-  const model = pickSttModel(p, base);
-  if (!model) throw Object.assign(new Error(
-    `提供商 ${providerId} 没有语音转写模型：在设置 → 模型给它添加 whisper 类模型，或换 OpenAI/Groq/硅基流动等带转写的提供商`),
-    { status: 422, reason: 'stt_unsupported' });
-  const prompt = ('以下是中文对话，可能出现这些词：' + hotwords.join('、') + '。').slice(0, 380);
-  const ext = /mp4|m4a/.test(mime || '') ? 'm4a' : /ogg/.test(mime || '') ? 'ogg' : /wav/.test(mime || '') ? 'wav' : 'webm';
-  let lastErr;
-  for (let attempt = 0; attempt < 2; attempt++) {
-    try {
-      const fd = new FormData();
-      fd.append('file', new Blob([audio], { type: mime || 'audio/webm' }), 'voice.' + ext);
-      fd.append('model', model);
-      fd.append('language', 'zh');
-      fd.append('prompt', prompt);
-      fd.append('temperature', '0');
-      const r = await fetch(base + '/audio/transcriptions', {
-        method: 'POST',
-        headers: key ? { authorization: 'Bearer ' + key } : {},
-        body: fd, signal: AbortSignal.timeout(60000),
-      });
-      const text = await r.text();
-      if (!r.ok) {
-        const hint = r.status === 401 || r.status === 403 ? '转写接口密钥不对，检查设置 → 模型里的密钥'
-          : r.status === 404 ? `提供商 ${providerId} 没有转写接口（/audio/transcriptions），换带转写的提供商或用浏览器识别`
-          : `转写接口 ${r.status}：${text.slice(0, 200)}`;
-        throw Object.assign(new Error(hint), { status: 502, reason: 'stt_upstream_' + r.status, retryable: r.status >= 500 });
-      }
-      let d; try { d = JSON.parse(text); } catch { d = { text }; }
-      const out = String(d.text || '').trim();
-      if (!out) throw Object.assign(new Error('转写没识别到文字，靠近麦克风再录一次'), { status: 422, reason: 'stt_empty' });
-      return { text: out, model, prompt };
-    } catch (e) {
-      lastErr = e;
-      const retryable = e.retryable || e.name === 'TimeoutError' || /fetch failed|network/i.test(e.message || '');
-      if (!retryable || attempt === 1) break;
-      await new Promise(r => setTimeout(r, 800));
-    }
-  }
-  if (/fetch failed|network/i.test(lastErr?.message || ''))
-    throw Object.assign(new Error('语音转写服务器连不上（已自动重试一次），录音还在，点「重新转写」或检查网络'),
-      { status: 502, reason: 'stt_network' });
-  throw lastErr;
-}
-
 // ---------- 记忆协同：父子孙 + 多对话共享组 ----------
 function frontendState() { try { return JSON.parse(kvGet('frontend-state') || 'null');} catch { return null;} }
 function sessionTitle(id) {
@@ -1321,67 +1227,6 @@ for (const g of [...(st?.shareGroups || []), ...kvGroups])
 if ((g.members || []).includes(sessionId)) g.members.forEach(id => scope.add(id));
 return scope;
 }
-// ---------- Skill 检测 / MCP ----------
-async function scanSkillDir(dir, source) {
-const out = [];
-let entries; try { entries = await readdir(dir, { withFileTypes: true});} catch { return out;}
-for (const e of entries) {
-if (!e.isDirectory()) continue;
-const skillFile = join(dir, e.name, 'SKILL.md');
-let text; try { text = await readFile(skillFile, 'utf8');} catch { continue;}
-const name = (text.match(/^name:\s*(.+)$/m)?.[1] || e.name).trim();
-const desc = (text.match(/^description:\s*(.+)$/m)?.[1] ||
-text.split('\n').find(l => l.trim() && !l.startsWith('#') && !l.startsWith('---')) || '').trim().slice(0, 140);
-out.push({ name, desc, path: join(dir, e.name), source});
-}
-return out;
-}
-async function detectSkills(extraDirs = []) {
-const dirs = [
-[join(homedir(), '.Muse', 'skills'), '本机 ~/.muse/skills'],
-[join(homedir(), 'workspace', 'custom-skills'), 'workspace/custom-skills'],
-['/opt/muse/skills', '系统技能库'],
-...extraDirs.map(d => [d, '指定目录']),
-];
-const seen = new Set(), skills = [], scanned = [];
-for (const [dir, source] of dirs) {
-const found = await scanSkillDir(dir, source);
-scanned.push({ dir, source, found: found.length});
-for (const sk of found) if (!seen.has(sk.path)) { seen.add(sk.path); skills.push(sk);}
-}
-return { skills, scanned};
-}
-function mcpTest({ command, args = [], env = {}}) {
-return new Promise(resolve => {
-if (!command) return resolve({ ok: false, hint: '先填启动命令'});
-let child;
-try { child = spawn(command, args, { env: {...process.env, ...env}, stdio: ['pipe', 'pipe', 'pipe']});}
-catch (e) { return resolve({ ok: false, hint: '启动失败：' + e.message});}
-let buf = '', err = '', done = false;
-const finish = r => { if (!done) { done = true; try { child.kill();} catch {} resolve(r);}};
-const timer = setTimeout(() => finish({ ok: false, hint: '8 秒无响应：检查命令和参数是否正确'}), 8000);
-child.on('error', e => { clearTimeout(timer); finish({ ok: false, hint: '启动失败：' + e.message});});
-child.stderr.on('data', d => { err += d;});
-child.stdout.on('data', d => {
-buf += d;
-for (const line of buf.split('\n')) {
-try {
-const j = JSON.parse(line);
-if (j.id === 1 && j.result) {
-clearTimeout(timer);
-const info = j.result.serverInfo || {};
-finish({ ok: true, hint: `连接成功：${info.name || 'MCP 服务器'} ${info.version || ''}`.trim()});
-}
-} catch {}
-}
-});
-child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {
-protocolVersion: '2024-11-05', capabilities: {},
-clientInfo: { name: 'memchain', version: VERSION}}}) + '\n');
-});
-}
-
-
 // ---------- 热更新 + 本地文件/命令（权限档控制） ----------
 // 热更新只替换 frontend/index.html + sidecar/server.mjs 两个代码文件，数据目录
 // （SQLite/凭据/备份）永不触碰，所以界面/功能/sidecar 更新都不需重装、不丢数据。
@@ -1895,10 +1740,11 @@ function ensureCore() {
     let i;
     while ((i = coreBuf.indexOf('\n')) >= 0) {
       const line = coreBuf.slice(0, i); coreBuf = coreBuf.slice(i + 1);
-      const w = coreWaiters.shift(); if (!w) continue;
-      clearTimeout(w.timer);
-      try { w.resolve(JSON.parse(line)); }
-      catch { w.reject(new Error('Rust 核心返回异常：' + line.slice(0, 200))); }
+      const w = coreWaiters[0]; if (!w) continue;
+      let parsed; try { parsed = JSON.parse(line); }
+      catch { coreWaiters.shift(); clearTimeout(w.timer); w.reject(new Error('Rust 核心返回异常：' + line.slice(0, 200))); continue; }
+      if (w.onEvent && parsed.event && parsed.event !== 'done' && parsed.event !== 'error') { w.onEvent(parsed); continue; }
+      coreWaiters.shift(); clearTimeout(w.timer); w.resolve(parsed);
     }
   });
   const die = e => {
@@ -1911,7 +1757,7 @@ function ensureCore() {
   c.stderr.on('data', () => {});
   return c;
 }
-function callCore(reqObj, timeoutMs) {
+function callCore(reqObj, timeoutMs, onEvent) {
   const run = () => new Promise((resolve2, reject) => {
     const c = ensureCore(); if (!c) return reject(new Error('no core'));
     const timer = setTimeout(() => {
@@ -1920,7 +1766,7 @@ function callCore(reqObj, timeoutMs) {
       if (coreProc === c) coreProc = null;
       reject(new Error('Rust 核心响应超时'));
     }, timeoutMs ?? Math.min(130000, (reqObj.timeoutMs || 30000) + 10000));
-    coreWaiters.push({ resolve: resolve2, reject, timer });
+    coreWaiters.push({ resolve: resolve2, reject, timer, onEvent });
     c.stdin.write(JSON.stringify(reqObj) + '\n', e => {
       if (e) { clearTimeout(timer); coreWaiters = coreWaiters.filter(w => w.timer !== timer); reject(e); }
     });
@@ -2114,11 +1960,15 @@ if (!slot?.providerId) return json(res, 400, { ok: false, reason: 'no_provider',
   hint: '还没选模型提供商：先在设置 → 模型添加带转写（whisper）的提供商，语音才能走转写接口' });
 const hotwords = voiceHotwords(b);
 try {
-  const r = await transcribeWithProvider({ providerId: slot.providerId,
-    audio: Buffer.from(b.audioBase64, 'base64'), mime: b.mime, hotwords });
-  const c = correctVoiceText(r.text, hotwords);
-  return json(res, 200, { ok: true, text: c.text, rawText: r.text, fixes: c.fixes,
-    engine: 'provider-stt', model: r.model, hotwords, prompt: r.prompt });
+  const { p, base, key} = await resolveProvider(slot.providerId);
+  let models = []; try { models = JSON.parse(p.models || '[]'); } catch {}
+  const r = await callCore({ op: 'voice.transcribe', providerId: slot.providerId, baseUrl: base,
+    apiKey: key, models, audioBase64: b.audioBase64, mime: b.mime, context: b.context || '',
+    hotwords }, 120000);
+  if (!r.ok) return json(res, r.status || 502, { ok: false, reason: r.reason || 'stt_failed',
+    hint: r.hint || r.error || '转写失败', hotwords });
+  return json(res, 200, { ok: true, text: r.text, rawText: r.rawText, fixes: r.fixes || [],
+    engine: 'provider-stt', model: r.model, hotwords: r.hotwords || hotwords, prompt: r.prompt });
 } catch (e) {
   return json(res, e.status || 502, { ok: false, reason: e.reason || 'stt_failed', hint: e.message, hotwords });
 }
@@ -2387,25 +2237,17 @@ messages = [
 }
 }
 const { base, key} = await resolveProvider(slot.providerId);
-const upstream = await fetch(base + '/chat/completions', {
-method: 'POST',
-headers: { 'content-type': 'application/json',...(key? { authorization: 'Bearer ' + key}: {})},
-body: JSON.stringify({ model: slot.model, messages, stream: true}),
-signal: AbortSignal.timeout(180000),
-});
-if (!upstream.ok) {
-const t = await upstream.text();
-return json(res, 502, { ok: false, hint: `模型接口 ${upstream.status}：${t.slice(0, 300)}`});
-}
 res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8',
 'cache-control': 'no-store', connection: 'keep-alive'});
-const reader = upstream.body.getReader();
-req.on('close', () => reader.cancel().catch(() => {}));
-for (;;) {
-const { done, value} = await reader.read();
-if (done) break;
-res.write(Buffer.from(value));
-}
+const sse = obj => res.write('data: ' + JSON.stringify(obj) + '\n\n');
+try {
+  const r = await callCore({ op: 'chat.complete', stream: true, providerId: slot.providerId,
+    model: slot.model, baseUrl: base, apiKey: key, messages }, 190000,
+    ev => { if (ev.event === 'delta' && ev.content)
+      sse({ choices: [{ delta: { content: ev.content } }] }); });
+  if (!r.ok) sse({ error: { message: r.hint || r.error || '模型调用失败' } });
+} catch (e) { sse({ error: { message: e.message } }); }
+res.write('data: [DONE]\n\n');
 return res.end();
 }
 
@@ -2415,49 +2257,16 @@ const b = await bodyJson(req);
 const slots = (b.slots || []).map(parseSlot);
 if (!slots[0]) return json(res, 400, { ok: false, hint: '主智能体还没选模型：左侧「多智能体协同」里先选'});
 if (!b.task) return json(res, 400, { ok: false, hint: '任务不能为空'});
-const rounds = Math.min(5, Math.max(1, b.rounds || 2));
-const mode = b.mode || 'auto';
-const steps = [];
-const call = async (slot, sys, user) => {
-const r = await chatComplete(slot.providerId, slot.model,
-[{ role: 'system', content: sys}, { role: 'user', content: user}]);
-return r.text;
-};
-const subs = slots.slice(1).filter(Boolean);
-if (!subs.length || mode === 'single') {
-const text = await call(slots[0], '你是主智能体，直接完成任务。', b.task);
-return json(res, 200, { ok: true, mode: 'single', steps, final: text});
+const providers = [];
+for (const sl of slots.filter(Boolean)) {
+  if (providers.some(x => x.id === sl.providerId)) continue;
+  const { base, key} = await resolveProvider(sl.providerId);
+  providers.push({ id: sl.providerId, baseUrl: base, apiKey: key });
 }
-if (mode === 'split') {
-// 分方向并行：主拆解 → 副并行 → 主汇总
-const plan = await call(slots[0], '你是主智能体，把任务拆成互不重叠的子方向，每行一个，只输出子任务列表。', b.task);
-steps.push({ agent: '主智能体', phase: '拆解', text: plan});
-const parts = plan.split('\n').map(x => x.replace(/^[-*\d.、\s]+/, '').trim()).filter(Boolean);
-const jobs = subs.map((s, i) => call(s, '你是副智能体，只完成分给你的子方向，给出具体结果。',
-`总任务：${b.task}\n你的子方向：${parts[i] || parts[0] || b.task}`)
-.then(t => ({ agent: '副智能体 ' + (i + 1), phase: '分方向推理', text: t})));
-const done = await Promise.all(jobs);
-steps.push(...done);
-const final = await call(slots[0], '你是主智能体，汇总各子方向结果，给出最终交付，说明取舍理由。',
-`任务：${b.task}\n\n` + done.map(d => `\n${d.text}`).join('\n\n'));
-return json(res, 200, { ok: true, mode, steps, final});
-}
-// 商讨 / 共同推理（auto 默认商讨）：副轮流提方案与挑刺，主裁决
-let transcript = '';
-for (let r = 1; r <= rounds; r++) {
-for (let i = 0; i < subs.length; i++) {
-const role = i === 0? '提出方案，尽量具体可执行': '挑刺反驳，指出漏洞并给修正';
-const t = await call(subs[i],
-`你是副智能体 ${i + 1}，与同伴商讨。你的职责：${role}。结论要有依据，不要空话。`,
-`任务：${b.task}\n\n已有商讨：\n${transcript || '（无）'}\n\n第 ${r} 轮，请发言。`);
-steps.push({ agent: '副智能体 ' + (i + 1), phase: `商讨第 ${r} 轮`, text: t});
-transcript += `\n${t}\n`;
-}
-}
-const final = await call(slots[0],
-'你是主智能体，综合商讨给出最终结论，说明采纳与否决的理由。',
-`任务：${b.task}\n\n商讨记录：${transcript}`);
-return json(res, 200, { ok: true, mode: 'discuss', steps, final});
+const r = await callCore({ op: 'multi.run', slots: b.slots, providers,
+  mode: b.mode || 'auto', rounds: Math.min(5, Math.max(1, b.rounds || 2)), task: b.task }, 300000);
+if (!r.ok) return json(res, r.status || 502, { ok: false, hint: r.hint || r.error || '多智能体运行失败' });
+return json(res, 200, { ok: true, mode: r.mode, steps: r.steps || [], final: r.final || '' });
 }
 
 // --- 插件持久化 + 前端状态镜像（Rust core 薄转发） ---
@@ -2486,23 +2295,14 @@ return await coreRoute(res, 'share.groups', {});
 // --- Skill：自动检测 / 指定路径导入 ---
 if (path === '/api/skills/detect' && req.method === 'GET') {
 const extra = (url.searchParams.get('dirs') || '').split(',').map(x => x.trim()).filter(Boolean);
-const { skills, scanned} = await detectSkills(extra);
-return json(res, 200, { ok: true, skills, scanned});
+return await coreRoute(res, 'skills.detect', { home: homedir(), dirs: extra });
 }
 if (path === '/api/skills/import' && req.method === 'POST') {
 const b = await bodyJson(req);
 if (!b.path) return json(res, 400, { ok: false, hint: '先选择或填写 Skill 路径'});
 const st = await stat(b.path).catch(() => null);
 if (!st) return json(res, 400, { ok: false, hint: '路径不存在：' + b.path});
-// 传单个 skill 目录或装有多个 skill 的父目录都认
-let skills = await scanSkillDir(b.path, '手动导入');
-if (!skills.length) {
-const parent = dirname(b.path);
-skills = (await scanSkillDir(parent, '手动导入')).filter(sk => sk.path === b.path);
-}
-if (!skills.length) return json(res, 400, { ok: false,
-hint: '这个路径下没找到 SKILL.md：请选择 Skill 文件夹或包含多个 Skill 的目录'});
-return json(res, 200, { ok: true, skills});
+return await coreRoute(res, 'skills.import', { path: b.path });
 }
 
 // --- MCP：可视化配置持久化 + 测试连接 ---
@@ -2512,8 +2312,7 @@ if (path === '/api/mcp/servers' && req.method === 'PUT')
 return await coreRoute(res, 'mcp.servers.put', { body: await bodyJson(req) });
 if (path === '/api/mcp/test' && req.method === 'POST') {
 const b = await bodyJson(req);
-const r = await mcpTest(b);
-return json(res, r.ok? 200: 400, r);
+return await coreRoute(res, 'mcp.test', { ...b, clientVersion: VERSION });
 }
 
 
@@ -2686,34 +2485,7 @@ if (path === '/api/team/sync-from' && req.method === 'POST') {
 if (path === '/api/plugins/load' && req.method === 'POST') {
   const b = await bodyJson(req);
   if (!b.code) return json(res, 400, { ok: false, hint: '缺插件代码 code' });
-  try {
-    const vm = await import('node:vm');
-    // 沙箱纪律：ctx/module/console 全部在 vm 上下文内创建，宿主对象一个不传进去，
-    // 且禁用字符串代码生成——否则插件可经 ctx.tools.register.constructor 拿到宿主
-    // Function 逃逸到 process/fs（实测可逃）。config 以 JSON 文本传入、上下文内解析。
-    const sandbox = Object.create(null);
-    const context = vm.createContext(sandbox, { codeGeneration: { strings: false, wasm: false } });
-    vm.runInContext(
-      'globalThis.module={exports:{}};globalThis.exports=globalThis.module.exports;' +
-      'globalThis.console={log:()=>{},warn:()=>{},error:()=>{}};' +
-      'globalThis.__tools=[];' +
-      'globalThis.__config=JSON.parse(' + JSON.stringify(JSON.stringify(b.config || {})) + ');' +
-      'globalThis.__ctx={tools:{register:t=>__tools.push({name:String(t.name),desc:String(t.desc||"")})},' +
-      'log:()=>{},config:__config};',
-      context, { timeout: 3000 });
-    vm.runInContext(String(b.code), context, { timeout: 3000 });
-    // apply 也在上下文内同步启动（vm timeout 能拦同步死循环），异步部分再限时等待
-    vm.runInContext(
-      'globalThis.__hasApply=typeof (module.exports.apply||module.exports)==="function";' +
-      'globalThis.__p=__hasApply?(async()=>{const a=module.exports.apply||module.exports;' +
-      'await a(__ctx,__config);})():null;',
-      context, { timeout: 3000 });
-    if (!sandbox.__hasApply) return json(res, 400, { ok: false, hint: '插件未导出 apply(ctx)' });
-    await Promise.race([sandbox.__p,
-      new Promise((_, rej) => setTimeout(() => rej(new Error('插件 apply 超过 3 秒未完成')), 3000))]);
-    const tools = JSON.parse(JSON.stringify(sandbox.__tools || []));
-    return json(res, 200, { ok: true, tools, hint: '插件已加载，工具注册成功' });
-  } catch (e) { return json(res, 400, { ok: false, hint: '插件加载失败：' + e.message }); }
+  return await coreRoute(res, 'plugin.load', { code: b.code, config: b.config || {} });
 }
 
 

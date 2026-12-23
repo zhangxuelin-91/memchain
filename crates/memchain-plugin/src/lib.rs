@@ -1,13 +1,21 @@
-//! 插件层纯逻辑：DSH 插件包 manifest 校验（含权限声明）、插件
-//! 注册表（安装/启停/卸载）、作用域白名单。
-//! 插件真加载（vm 沙箱执行 apply(ctx)）仍在 sidecar；本 crate 把
+//! 插件层：DSH 插件包 manifest 校验（含权限声明）、插件
+//! 注册表（安装/启停/卸载）、作用域白名单、JS bundle 沙箱执行。
 //! 安装入口的校验口径（name 必填、dsh.bundle 必备）与落库口径
 //! （plugins 表：enabled 默认 1、重装只更新 version/manifest 不动
-//! enabled）抽成纯逻辑。权限口径对齐 sidecar 沙箱：ctx 只给
-//! tools.register / log / config，文件/网络/进程一律不在沙箱内，
-//! manifest 声明了这类危险权限默认拒绝、须用户显式授权才放行。
+//! enabled）抽成纯逻辑；真加载在 [`sandbox`]（rquickjs 替代
+//! sidecar 的 node:vm，零宿主对象、时限中断、内存上限）。
+//! 权限口径对齐沙箱：ctx 只给 tools.register / log / config，
+//! 文件/网络/进程一律不在沙箱内，manifest 声明了这类危险权限
+//! 默认拒绝、须用户显式授权才放行。
 //! 作用域白名单（插件只在被作用到的对话里可用）父子只缩不扩：
 //! 子作用域必须是父作用域的子集，扩权请求直接拒。
+
+pub mod sandbox;
+
+pub use sandbox::{
+    load_plugin_from_dir, read_bundle, run_plugin_bundle, PluginLoadOutcome, RegisteredTool,
+    SandboxLimits,
+};
 
 /// 插件 manifest 的校验相关字段（来自 package.json）。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

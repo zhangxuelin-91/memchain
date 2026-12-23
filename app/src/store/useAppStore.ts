@@ -895,7 +895,7 @@ export const useAppStore = create<AppState>()((set, get) => {
     setPromptOpt: (on) => {
       lsSet(LS.promptOpt, on ? '1' : '0');
       set({ promptOpt: on });
-      showNotice(on ? '提示词优化已开启：输入停顿后在输入框内优化，可改可还原' : '提示词优化已关闭：原样发送');
+      showNotice(on ? '提示词优化已开启：单击「优化」在输入框内优化，可改可还原' : '提示词优化已关闭：原样发送');
     },
     setModel: (modelId) => {
       lsSet(LS.model, modelId);

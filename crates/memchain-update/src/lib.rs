@@ -1,16 +1,27 @@
-//! 更新层纯逻辑：版本号比较、更新源多镜像列表、manifest
-//! 解析校验与 sha256 校验、更新计划决策（渠道/退避/回滚钉版）。
-//! 热更新执行（下载/journal 原子替换/冒烟/回滚落盘）仍在 sidecar；
-//! 本 crate 把 cmpVer、updateSources、validateManifest 与
-//! autoUpdateTick 的决策口径抽成纯函数，迁移时共用，行为不变。
+//! 更新层：版本号比较、更新源多镜像列表、manifest 解析校验与
+//! sha256 校验、更新计划决策（渠道/退避/回滚钉版），以及热更新
+//! 执行器（下载校验/journal 原子替换/冒烟/回滚落盘）。
+//! 决策口径抽成纯函数与 sidecar 共用、行为不变；执行口径对齐
+//! sidecar 现行链路，kv 落点由调用方按执行结果写。
 //!
 //! - 本模块：`cmpVer`、`hasUpdate`（含回滚钉版）、多镜像源列表；
 //! - [`manifest`]：manifest 双格式解析校验、sha256 校验；
 //! - [`plan`]：渠道（debug/stable）、轮询与坏版本退避、
-//!   坏版本 memo、候选择新排序、单候选安装决策、回滚钉版。
+//!   坏版本 memo、候选择新排序、单候选安装决策、回滚钉版；
+//! - [`exec`]：限额下载、多镜像择新抓取、包下载校验、apply
+//!   原子替换+回滚、手动回滚、journal 恢复、备份轮转、冒烟。
 
+pub mod exec;
 pub mod manifest;
 pub mod plan;
+
+pub use exec::{
+    apply_update, download_package, fetch_candidates, plain_update_error, prune_old_backups,
+    recover_journal, resolve_url, restore_from_backup, rollback_update, smoke_test_sidecar,
+    write_file_atomic, ApplyGate, ApplyOptions, ApplyOutcome, BackupMetaFile, Candidate, Fetcher,
+    JournalRecovery, PackageFile, ReqwestFetcher, RollbackOutcome, UpdateExecError, UpdatePackage,
+    UpdateTargets,
+};
 
 pub use manifest::{
     check_package_version, is_valid_semver, is_valid_sha256_hex, parse_manifest, sha256_hex,

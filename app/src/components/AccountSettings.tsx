@@ -25,6 +25,7 @@ export default function AccountSettings() {
   const [mailPass, setMailPass] = useState('');
   const [mailBusy, setMailBusy] = useState<'save' | 'test' | null>(null);
   const [mailError, setMailError] = useState<string | null>(null);
+  const [confirmClear, setConfirmClear] = useState(false);
   const timer = useRef<ReturnType<typeof setInterval> | null>(null);
 
   useEffect(() => {
@@ -255,6 +256,41 @@ export default function AccountSettings() {
           }}
         >导出</button>
       </div>
+
+      <div className="set-row">
+        <div className="info"><b>清除本机偏好</b>
+          <p>只清这台浏览器/壳里的主题、偏好、作用域、反馈与登录标记，
+            不删本地服务里的对话、记忆与账号；清完自动刷新</p></div>
+        <button
+          className="btn btn-line" style={{ color: '#c62f3b' }}
+          onClick={() => setConfirmClear(true)}
+        >清除</button>
+      </div>
+      {confirmClear && (
+        <div className="mc-dlg" onClick={() => setConfirmClear(false)}>
+          <div className="mc-card" onClick={(e) => e.stopPropagation()}>
+            <h3>清除本机偏好？主题、设置偏好、MCP/Skill 作用域、意见反馈
+              与登录标记会被清掉并刷新界面；对话、记忆、账号与模型配置
+              在本地服务里，不受影响。</h3>
+            <div className="mc-btns">
+              <button className="mc-cancel" onClick={() => setConfirmClear(false)}>
+                取消
+              </button>
+              <button
+                className="mc-danger"
+                onClick={() => {
+                  try {
+                    Object.keys(localStorage)
+                      .filter((k) => k.startsWith('memchain-'))
+                      .forEach((k) => localStorage.removeItem(k));
+                  } catch { /* 存取不了也照样刷新 */ }
+                  location.reload();
+                }}
+              >清除并刷新</button>
+            </div>
+          </div>
+        </div>
+      )}
 
       <div className="set-row">
         <div className="info"><b>模型用量</b>

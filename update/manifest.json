@@ -1,6 +1,6 @@
 {
-  "version": "0.3.29",
-  "packageUrl": "package-0.3.29.json",
-  "sha256": "04917b428bb78d0cb0bc0493886674b69b05546cfaf36b0c912687f7f23de746",
-  "notes": "账号团队共享任务MCP迁Rust/去多选浮条/热更新择新修复/优化手动触发"
+  "version": "0.3.30",
+  "packageUrl": "package-0.3.30.json",
+  "sha256": "4e8d913bdfcae2b4c5c283aa29776d383b28101d8228facb63f222c0f39dcf13",
+  "notes": "chat/multi/voice/mail/skills/mcp/plugin迁Rust"
 }

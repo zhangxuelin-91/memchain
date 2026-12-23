@@ -6,7 +6,7 @@ pub mod execute;
 
 pub use execute::{
     execute_multi, execute_multi_with_progress, split_plan_parts, AgentCaller, AgentError,
-    ModelCaller, MultiOutcome, StepResult,
+    DirectoryCaller, ModelCaller, MultiOutcome, StepResult,
 };
 
 /// 模型槽位：`"provider / model"` 解析结果。

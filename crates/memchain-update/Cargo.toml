@@ -3,8 +3,11 @@ name = "memchain-update"
 version = "0.1.0"
 edition.workspace = true
 license.workspace = true
-description = "忆链 MemChain 更新层纯逻辑：版本号比较（cmpVer）、更新源多镜像、manifest 解析校验与 sha256 校验、更新计划决策（渠道/退避/回滚钉版）"
+description = "忆链 MemChain 更新层：版本号比较（cmpVer）、更新源多镜像、manifest 解析校验与 sha256 校验、更新计划决策（渠道/退避/回滚钉版）、热更新执行器（下载校验/journal 原子替换/冒烟/回滚）"
 
 [dependencies]
 serde_json = "1"
 sha2 = "0.11"
+# 阻塞式客户端 + rustls（与 memchain-model 同口径，纯 Rust TLS）：
+# 更新源是 https（GitHub/jsDelivr），限额下载走它；调用方须在阻塞线程里用。
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }

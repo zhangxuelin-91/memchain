@@ -44,6 +44,8 @@ export interface ComposerProps {
   /** 斜杠命令：/fork 开子对话、/compact 压缩进记忆、/clear 新对话 */
   /** 发送快捷键偏好（设置→通用，真生效） */
   sendKey?: 'enter' | 'ctrl-enter';
+  /** 审批策略（设置→权限）：ask 时工作区档敏感操作发送前弹审批卡 */
+  approval?: 'ask' | 'never';
   onFork?: () => void;
   onCompact?: () => void;
   onClear?: () => void;
@@ -134,8 +136,28 @@ export default function Composer(p: ComposerProps) {
     else if (cmd === '/compact') p.onCompact?.();
     else if (cmd === '/clear') p.onClear?.();
     else if (cmd === '/skill') p.onNotice?.('引用 Skill 在左栏「插件 → Skill」里检测导入，作用域在对话右键菜单里设。');
-    else if (cmd === '/plan') p.onNotice?.('Plan 模式还没接进来，先用目标条设定本对话目标。');
+    else if (cmd === '/plan') {
+      setPlanOn((on) => {
+        p.onNotice?.(on
+          ? 'Plan 模式已关闭，发送不再先审计划'
+          : 'Plan 模式已开启：发送前先出计划，批准后才真正发送');
+        return !on;
+      });
+    }
   };
+
+  // Plan 审阅 + 敏感操作审批（单文件 ui-approval / Plan 审阅的真门控版）：
+  // 单文件是先发送再弹卡、批准不执行；这里批准前不调用 onSend，
+  // 拒绝保留输入原文与附件。审批仅工作区档 + 策略 ask 时触发
+  // （仅可查看不执行写操作、完全权限不再逐项询问，与权限文案一致）。
+  const [planOn, setPlanOn] = useState(false);
+  const [gate, setGate] = useState<'plan' | 'approval' | null>(null);
+  const apprAlwaysKey = `memchain-appr-always-${p.voiceSessionId ?? 'default'}`;
+  const needsApproval = (v: string) =>
+    p.permission === 'workspace' && p.approval !== 'never'
+    && /(删除|运行|执行|修改文件|安装|部署|发送邮件)/.test(v)
+    && (() => { try { return !localStorage.getItem(apprAlwaysKey); }
+      catch { return true; } })();
 
   // 录音波形：Analyser 时域数据实时绘制
   useEffect(() => {
@@ -235,11 +257,30 @@ export default function Composer(p: ComposerProps) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [insertNonce]);
 
-  const send = () => {
+  const doSend = () => {
     const v = text.trim();
-    if ((!v && attachments.length === 0) || p.busy) return;
     if (p.onSend?.(v, attachments) !== false) {
       setText(''); setAttachments([]); setOptNote(null); setAtQuery(null);
+    }
+    setGate(null);
+  };
+  const send = () => {
+    const v = text.trim();
+    if ((!v && attachments.length === 0) || p.busy || gate) return;
+    if (planOn && v) { setGate('plan'); return; }
+    if (needsApproval(v)) { setGate('approval'); return; }
+    doSend();
+  };
+  /** Plan 批准后仍要过审批门；审批批准直接真发送 */
+  const approveGate = (always = false) => {
+    if (gate === 'plan') {
+      if (needsApproval(text.trim())) { setGate('approval'); return; }
+      doSend();
+    } else if (gate === 'approval') {
+      if (always) {
+        try { localStorage.setItem(apprAlwaysKey, '1'); } catch { /* 存不了就只批一次 */ }
+      }
+      doSend();
     }
   };
   const rollback = async () => {
@@ -258,10 +299,44 @@ export default function Composer(p: ComposerProps) {
 
   return (
     <div className={`composer${voice.recording ? ' recording' : ''}`}>
-      <div className={`goalbar${p.goal ? ' has-goal' : ''}`} id="goalBar">
+      <div className={`goalbar${p.goal || planOn ? ' has-goal' : ''}`} id="goalBar">
         <span>◎</span><span>{p.goal || '未设置目标'}</span>
+        {planOn && (
+          <button
+            type="button" title="Plan 模式已开启：发送前先审计划，点此关闭"
+            onClick={() => { setPlanOn(false); setGate(null); }}
+          >Plan 已开启 ✕</button>
+        )}
         <button onClick={p.onSetGoal}>设定目标</button>
       </div>
+      {gate === 'plan' && (
+        <div className="plan-card" role="dialog" aria-label="Plan 审阅">
+          <b>Plan 审阅</b>
+          <p>实施前请审阅计划，批准后才真正发送执行；拒绝则保留输入，不发送。</p>
+          <ol>
+            <li>理解需求：{text.trim().slice(0, 40)}</li>
+            <li>检索相关记忆节点（TAG 因果链优先）</li>
+            <li>分步执行并逐步沉淀记忆点</li>
+            <li>交付前自检与汇报</li>
+          </ol>
+          <div className="appr-btns">
+            <button className="allow" onClick={() => approveGate()}>批准执行</button>
+            <button onClick={() => setGate(null)}>拒绝（保留输入）</button>
+          </div>
+        </div>
+      )}
+      {gate === 'approval' && (
+        <div className="plan-card" role="dialog" aria-label="操作审批">
+          <b>需要你的批准</b>
+          <p>Agent 请求执行：{text.trim().slice(0, 60)}。批准后将继续发送，
+            拒绝则不发送、输入保留。</p>
+          <div className="appr-btns">
+            <button className="allow" onClick={() => approveGate()}>允许一次</button>
+            <button onClick={() => approveGate(true)}>本会话总是允许</button>
+            <button onClick={() => setGate(null)}>拒绝</button>
+          </div>
+        </div>
+      )}
       {slashList.length > 0 && (
         <div className="slash show" id="slashMenu">
           {slashList.map(([cmd, desc]) => (

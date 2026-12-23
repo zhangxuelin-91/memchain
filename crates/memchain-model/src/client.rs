@@ -16,12 +16,17 @@ use crate::types::{
     parse_embedding_response, parse_model_list, ChatChunk, ChatCompletion, ChatMessage,
     ChatOptions,
 };
+use crate::voice::{
+    build_transcription_multipart, parse_transcription_response, pick_stt_model,
+    transcription_http_error, transcription_prompt, TranscribeError, Transcription,
+};
 use crate::{base_url_of, is_local_base};
 
 pub const CHAT_TIMEOUT: Duration = Duration::from_secs(120);
 pub const STREAM_TIMEOUT: Duration = Duration::from_secs(180);
 pub const MODELS_TIMEOUT: Duration = Duration::from_secs(20);
 pub const EMBEDDING_TIMEOUT: Duration = Duration::from_secs(20);
+pub const TRANSCRIBE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// 提供商连接配置。`custom_base_url` 为空时回落内置目录地址；
 /// 密钥只进 Authorization 头，Debug 输出脱敏。
@@ -270,6 +275,109 @@ impl OpenAiClient {
             pending: VecDeque::new(),
             done: false,
         })
+    }
+
+    /// 语音转写（sidecar transcribeWithProvider）：按提供商模型列表/
+    /// 已知厂商默认挑 whisper 类模型（`explicit_model` 优先），
+    /// 带热词 prompt 上传 multipart；上游 5xx/网络失败自动重试一次
+    /// （间隔 800ms，与 sidecar 一致）。错误带 status/reason 口径。
+    pub fn transcribe(
+        &self,
+        provider_id: &str,
+        explicit_model: Option<&str>,
+        known_models: &[String],
+        audio: &[u8],
+        mime: &str,
+        hotwords: &[String],
+    ) -> Result<Transcription, TranscribeError> {
+        let model = explicit_model
+            .map(|m| m.trim())
+            .filter(|m| !m.is_empty())
+            .map(|m| m.to_string())
+            .or_else(|| pick_stt_model(known_models, &self.provider.base_url))
+            .ok_or_else(|| {
+                TranscribeError::new(
+                    422,
+                    "stt_unsupported",
+                    format!(
+                        "提供商 {provider_id} 没有语音转写模型：在设置 → 模型给它添加 whisper 类模型，或换 OpenAI/Groq/硅基流动等带转写的提供商"
+                    ),
+                )
+            })?;
+        let prompt = transcription_prompt(hotwords);
+        let mut last_err: Option<TranscribeError> = None;
+        for attempt in 0..2 {
+            match self.transcribe_once(provider_id, &model, &prompt, audio, mime) {
+                Ok(r) => return Ok(r),
+                Err(e) => {
+                    let retryable = e.retryable;
+                    last_err = Some(e);
+                    if !retryable || attempt == 1 {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(800));
+                }
+            }
+        }
+        let e = last_err.unwrap();
+        if e.reason == "stt_network" {
+            return Err(TranscribeError::new(
+                502,
+                "stt_network",
+                "语音转写服务器连不上（已自动重试一次），录音还在，点「重新转写」或检查网络",
+            ));
+        }
+        Err(e)
+    }
+
+    fn transcribe_once(
+        &self,
+        provider_id: &str,
+        model: &str,
+        prompt: &str,
+        audio: &[u8],
+        mime: &str,
+    ) -> Result<Transcription, TranscribeError> {
+        // boundary：进程+时刻+长度拼的唯一串，不与音频内容冲突即可
+        let boundary = format!(
+            "memchain-voice-{}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0),
+            audio.len()
+        );
+        let (content_type, body) =
+            build_transcription_multipart(audio, mime, model, prompt, &boundary);
+        let mut req = self
+            .http
+            .post(format!("{}/audio/transcriptions", self.provider.base_url))
+            .timeout(TRANSCRIBE_TIMEOUT)
+            .header("content-type", content_type)
+            .body(body);
+        if let Some(key) = &self.provider.api_key {
+            req = req.header("authorization", format!("Bearer {key}"));
+        }
+        let mut resp = req.send().map_err(|e| TranscribeError {
+            status: 502,
+            reason: "stt_network".to_string(),
+            message: format!("语音转写连接失败：{e}"),
+            retryable: true,
+        })?;
+        let status = resp.status().as_u16();
+        let mut bytes = Vec::new();
+        resp.read_to_end(&mut bytes).map_err(|e| TranscribeError {
+            status: 502,
+            reason: "stt_network".to_string(),
+            message: format!("语音转写读取响应失败：{e}"),
+            retryable: true,
+        })?;
+        let text = String::from_utf8_lossy(&bytes).into_owned();
+        if !(200..300).contains(&status) {
+            return Err(transcription_http_error(provider_id, status, &text));
+        }
+        parse_transcription_response(&text, model, prompt)
     }
 
     /// 拉模型列表（sidecar /api/models/fetch）。
@@ -539,6 +647,100 @@ mod tests {
             .unwrap_err();
         assert_eq!(e.to_string(), "模型接口 401：Incorrect API key");
         assert_eq!(e.status_code(), 502);
+    }
+
+    #[test]
+    fn transcribe_against_mock_server_and_unsupported() {
+        let (base, handle) = mock_server(
+            200,
+            "application/json",
+            r#"{"text":"忆链的链式记忆控制台"}"#.into(),
+        );
+        let hotwords = crate::voice::voice_hotwords("", &[]);
+        let out = client_for(&base)
+            .transcribe(
+                "custom",
+                None,
+                &["whisper-1".to_string()],
+                b"fake-audio",
+                "audio/webm",
+                &hotwords,
+            )
+            .unwrap();
+        assert_eq!(out.text, "忆链的链式记忆控制台");
+        assert_eq!(out.model, "whisper-1");
+        assert!(out.prompt.contains("忆链"));
+        let request = handle.join().unwrap();
+        assert!(
+            request.starts_with("POST /v1/audio/transcriptions"),
+            "{request}"
+        );
+        assert!(
+            request.contains("multipart/form-data; boundary="),
+            "{request}"
+        );
+        assert!(request.contains("filename=\"voice.webm\""), "{request}");
+        assert!(request.contains("fake-audio"), "{request}");
+
+        // 无转写模型 → 422 stt_unsupported，不打接口
+        let e = client_for("http://127.0.0.1:1/v1")
+            .transcribe(
+                "deepseek",
+                None,
+                &["deepseek-chat".to_string()],
+                b"x",
+                "audio/webm",
+                &hotwords,
+            )
+            .unwrap_err();
+        assert_eq!((e.status, e.reason.as_str()), (422, "stt_unsupported"));
+        assert!(e.message.contains("没有语音转写模型"));
+    }
+
+    #[test]
+    fn transcribe_retries_once_on_upstream_5xx() {
+        // 两段式 mock：第一次 503、第二次 200（sidecar 自动重试一次口径）
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let server = thread::spawn(move || {
+            let mut count = 0;
+            for (status, body) in [(503, "busy"), (200, r#"{"text":"重试成功"}"#)] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut len = 0usize;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" || line.is_empty() {
+                        break;
+                    }
+                    if let Some(v) = line.to_lowercase().strip_prefix("content-length:") {
+                        len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut buf = vec![0u8; len];
+                reader.read_exact(&mut buf).unwrap();
+                count += 1;
+                let resp = format!(
+                    "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(resp.as_bytes()).unwrap();
+            }
+            count
+        });
+        let out = client_for(&base)
+            .transcribe(
+                "custom",
+                Some("whisper-1"),
+                &[],
+                b"audio",
+                "audio/webm",
+                &[],
+            )
+            .unwrap();
+        assert_eq!(out.text, "重试成功");
+        assert_eq!(server.join().unwrap(), 2, "应恰好请求两次");
     }
 
     #[test]

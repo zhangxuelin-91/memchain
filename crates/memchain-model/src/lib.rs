@@ -7,14 +7,17 @@
 //! 请求构建/响应解析/SSE 解析都是纯函数，可离线测；客户端本身
 //! 以回环 mock 服务器做集成测试。
 
+pub mod b64;
 pub mod client;
 pub mod error;
+pub mod mail;
 pub mod sse;
 pub mod types;
 pub mod voice;
 
 pub use client::{HttpRequestSpec, OpenAiClient, ProviderConfig, ResolvedProvider};
 pub use error::ModelError;
+pub use mail::{send_mail, smtp_dialogue, MailError, MailMessage, SmtpConfig};
 pub use sse::{parse_sse, SseEvent, SseParser};
 pub use types::{
     build_chat_body, build_embedding_body, parse_chat_chunk, parse_chat_completion,
