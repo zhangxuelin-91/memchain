@@ -517,6 +517,8 @@ export function GraphCanvas({ nodes, selectedId, onSelect }: {
 }
 
 export interface ChainConsoleProps {
+  /** 当前会话 id：切换时清跨会话残留（删除确认/Hint/语义草稿等） */
+  sessionId?: string | null;
   /** 关闭时常驻挂载但隐藏：节点编辑草稿/Hint/语义指令不因返回对话丢失 */
   open?: boolean;
   nodes: MemoryNode[];
@@ -547,6 +549,18 @@ export default function ChainConsole(p: ChainConsoleProps) {
   const [busy, setBusy] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [editError, setEditError] = useState<string | null>(null);
+  // 切会话清残留（渲染期调整，首帧就不串）：删除确认/Hint/编辑错误
+  // 是上一会话的，带过去可能误删本会话节点或把 Hint 注入错会话。
+  // 语义草稿靠下方 SemanticEditBox 的 key 按会话重挂隔离；
+  // 节点编辑草稿按「会话:节点」键隔离，切回原会话还在。
+  const [prevSessionId, setPrevSessionId] = useState(p.sessionId ?? null);
+  if (prevSessionId !== (p.sessionId ?? null)) {
+    setPrevSessionId(p.sessionId ?? null);
+    setConfirmDelete(false);
+    setHintText('');
+    setEditError(null);
+    setTableOpen(false);
+  }
   // Esc 返回对话（纵横表打开时其 capture 先关表）；
   // 正在输入 Hint/语义指令/节点编辑时 Esc 只失焦，不退出控制台丢草稿
   useEscape(() => {
@@ -562,8 +576,9 @@ export default function ChainConsole(p: ChainConsoleProps) {
   // 未保存改动还在，不无声丢弃（保存成功后清该节点草稿）
   type NodeDraft = { id: string; title: string; body: string; kind: string };
   const [editDrafts, setEditDrafts] = useState<Record<string, NodeDraft>>({});
+  const draftKey = (id: string) => `${p.sessionId ?? ''}:${id}`;
   const setEdit = (d: NodeDraft) =>
-    setEditDrafts((prev) => ({ ...prev, [d.id]: d }));
+    setEditDrafts((prev) => ({ ...prev, [draftKey(d.id)]: d }));
   const sel = p.nodes.find((n) => n.id === p.selectedId) ?? null;
   const hints = p.nodes.filter((n) => n.kind.includes('Hint'));
   const mistakes = p.nodes.filter((n) => n.mistake || n.kind.includes('记错'));
@@ -584,7 +599,7 @@ export default function ChainConsole(p: ChainConsoleProps) {
   const ragCount = p.nodes.filter((n) => n.kind.includes('RAG')).length;
   const last = p.nodes[p.nodes.length - 1];
   const editState = sel
-    ? (editDrafts[sel.id]
+    ? (editDrafts[draftKey(sel.id)]
       ?? { id: sel.id, title: sel.title, body: sel.body, kind: sel.kind })
     : null;
   const editDirty = !!(sel && editState
@@ -599,6 +614,7 @@ export default function ChainConsole(p: ChainConsoleProps) {
     }
     setEditError(null);
     const id = sel.id;
+    const key = draftKey(id);
     await runBusy(async () => {
       const ok = await (p.onUpdateNode?.(id, {
         title: editState.title.trim(),
@@ -607,7 +623,7 @@ export default function ChainConsole(p: ChainConsoleProps) {
       if (ok !== false) {
         setEditDrafts((prev) => {
           const next = { ...prev };
-          delete next[id];
+          delete next[key];
           return next;
         });
       }
@@ -618,15 +634,20 @@ export default function ChainConsole(p: ChainConsoleProps) {
     setBusy(true);
     try { await fn(); } finally { setBusy(false); }
   };
+  const sessionIdRef = useRef(p.sessionId ?? null);
+  sessionIdRef.current = p.sessionId ?? null;
   const injectHint = async () => {
     const raw = hintText;
     const v = raw.trim();
     if (!v || busy) return;
+    const sid = p.sessionId ?? null;
     await runBusy(async () => {
       if (await p.onCreateNode?.({
         title: v.slice(0, 18), body: v, kind: 'Hint 提示',
         parent: p.selectedId ?? null,
-      })) setHintText((cur) => (cur === raw ? '' : cur));
+      }) && sessionIdRef.current === sid) {
+        setHintText((cur) => (cur === raw ? '' : cur));
+      }
     });
   };
 
@@ -766,7 +787,7 @@ export default function ChainConsole(p: ChainConsoleProps) {
                           onClick={() => {
                             setEditDrafts((prev) => {
                               const next = { ...prev };
-                              delete next[sel.id];
+                              delete next[draftKey(sel.id)];
                               return next;
                             });
                             setEditError(null);
@@ -818,6 +839,7 @@ export default function ChainConsole(p: ChainConsoleProps) {
                 nodes={p.nodes} selectedId={p.selectedId} onSelect={selectNode}
               />
               <SemanticEditBox
+                key={p.sessionId ?? 'none'}
                 models={p.models} onSubmit={p.onSemanticEdit}
                 selectedTitle={sel?.title ?? null}
               />

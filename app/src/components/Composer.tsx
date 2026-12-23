@@ -164,7 +164,7 @@ export default function Composer(p: ComposerProps) {
   const voiceBaseRef = useRef('');
   const waveRef = useRef<HTMLCanvasElement>(null);
   const voiceRef = useRef<{ recording: boolean; transcribing: boolean;
-    cancel: () => void } | null>(null);
+    retryText: string | null; cancel: () => void } | null>(null);
   const voice = useVoiceInput({
     onLiveText: (t) => setText(voiceBaseRef.current + t),
     onNotice: (t) => p.onNotice?.(t),
@@ -177,7 +177,7 @@ export default function Composer(p: ComposerProps) {
     if (prevVoiceSessionRef.current === p.voiceSessionId) return;
     prevVoiceSessionRef.current = p.voiceSessionId;
     const v = voiceRef.current;
-    if (v && (v.recording || v.transcribing)) {
+    if (v && (v.recording || v.transcribing || v.retryText)) {
       v.cancel();
       p.onNotice?.('已切换对话，刚才的录音已取消，不会串到这个对话');
     }
@@ -512,6 +512,12 @@ export default function Composer(p: ComposerProps) {
         }
         const sentIds = new Set(snapshotAtt.map((a) => a.id));
         setAttachments((prev) => prev.filter((a) => !sentIds.has(a.id)));
+        // 已发送：优化撤销/语音重试都是上一条的残留，清掉防误还原/误重转
+        setOptNote(null);
+        setOptUndoArmed(false);
+        undoRef.current = '';
+        lastOptimizedRef.current = '';
+        voice.clearRetry();
         // 已受理内容不许切走切回时以草稿复活
         const d = drafts.get(sendKey);
         if (d && d.text === snapshotText) drafts.delete(sendKey);
@@ -894,9 +900,13 @@ export default function Composer(p: ComposerProps) {
             id="sendBtn" aria-label={p.busy ? '停止生成' : '发送'}
             title={p.busy
               ? '停止生成（已收到的部分保留）'
+              : voice.recording ? '正在录音，先停止录音、等文字落框再发送'
+              : voice.transcribing ? '语音还在转写，等文字落框再发送'
+              : attaching ? '附件还在读取，等读完再发送'
+              : optimizing ? '提示词还在优化，等优化完确认后再发送'
               : sending ? '正在发送…'
               : p.sendKey === 'ctrl-enter' ? '发送（Ctrl+Enter）' : '发送（Enter）'}
-            className={sending ? 'busy' : ''} disabled={!p.busy && (sending || attaching || optimizing || voice.transcribing)}
+            className={sending ? 'busy' : ''} disabled={!p.busy && (sending || attaching || optimizing || voice.transcribing || voice.recording)}
             onClick={p.busy ? () => p.onStop?.() : send}
           >
             {p.busy ? (

@@ -18,11 +18,18 @@ export class ApiError extends Error {
   reason?: string;
   /** 流式对话断流/报错前已收到的部分回复（界面可保留展示，不整段丢） */
   partial?: string;
-  constructor(message: string, status: number, reason?: string, partial?: string) {
+  /** sidecar 错误体全文（解析后的 JSON）：界面据此读结构化字段，
+   *  如更新 409 的 needsReinstall/installer；非 JSON 错误体为空 */
+  data?: unknown;
+  constructor(
+    message: string, status: number, reason?: string, partial?: string,
+    data?: unknown,
+  ) {
     super(message);
     this.status = status;
     this.reason = reason;
     if (partial) this.partial = partial;
+    if (data !== undefined) this.data = data;
   }
 }
 
@@ -229,53 +236,77 @@ export function humanizeError(raw: string, status?: number): string {
   return wrap('请求失败');
 }
 
-export async function api<T>(path: string, init?: RequestInit): Promise<T> {
-  let r: Response;
-  // 无调用方 signal 时默认 45s 超时，挂起不再永久转圈；长任务传 signal 自管
-  const ctl = init?.signal ? null : new AbortController();
-  const timer = ctl ? setTimeout(() => ctl.abort(), 45000) : null;
+/** api() 入参：RequestInit + timeoutMs（毫秒）。
+ *  timeoutMs 计时覆盖 fetch + 读 body 全程（只掐响应头不够：
+ *  头回了 body 挂住同样永久转圈）；与调用方 signal 并存时
+ *  任一先触发即中止。不传 timeoutMs 时：有 signal 归调用方
+ *  自管、无 signal 默认 45s，挂起不再永久转圈。长任务按
+ *  sidecar/core 额度 + 余量显式传 timeoutMs。 */
+export interface ApiInit extends RequestInit { timeoutMs?: number }
+
+export async function api<T>(path: string, init?: ApiInit): Promise<T> {
+  const { timeoutMs, signal: callerSignal, ...rest } = init ?? {};
+  const limit = timeoutMs === undefined
+    ? (callerSignal ? undefined : 45_000)
+    : (timeoutMs > 0 ? timeoutMs : undefined);
+  const ctl = new AbortController();
+  const onCallerAbort = () => ctl.abort();
+  if (callerSignal) {
+    if (callerSignal.aborted) ctl.abort();
+    else callerSignal.addEventListener('abort', onCallerAbort, { once: true });
+  }
+  const timer = limit !== undefined
+    ? setTimeout(() => ctl.abort(), limit) : null;
   try {
-    r = await fetch(path, { ...init, signal: init?.signal ?? ctl!.signal, headers: headers(init) });
-  } catch (e) {
-    // 网络层失败（sidecar 没起/端口不通）与 HTTP 错误分开，界面据此降级；
-    // 真断连（非主动中止）启动重连监控，恢复后广播自动刷新
-    const aborted = e instanceof Error && e.name === 'AbortError';
-    if (!aborted) noteNetworkFailure();
-    throw new ApiError(
-      aborted
-        ? '请求超时：本地服务没有响应'
-        : '连不上本地服务（sidecar 未启动或端口不通），正在自动重连…',
-      0,
-      aborted ? 'aborted' : 'network',
-    );
-  } finally { if (timer) clearTimeout(timer); }
-  // 先读文本再解析：非 JSON 错误体（代理 HTML/纯文本）也要把
-  // 原文片段带给用户，而不是只剩一个状态码
-  const text = await r.text().catch(() => '');
-  type ApiBody = T & { ok?: boolean; hint?: string; reason?: string };
-  let data: ApiBody | null = null;
-  if (text.trim()) {
-    try { data = JSON.parse(text) as ApiBody; } catch { data = null; }
+    let r: Response;
+    let text: string;
+    try {
+      r = await fetch(path, { ...rest, signal: ctl.signal, headers: headers(init) });
+      // 先读文本再解析：非 JSON 错误体（代理 HTML/纯文本）也要把
+      // 原文片段带给用户，而不是只剩一个状态码。读 body 在
+      // 计时内：超时/断连在这里同样抛，不吞成空体假成功。
+      text = await r.text();
+    } catch (e) {
+      // 网络层失败（sidecar 没起/端口不通）与 HTTP 错误分开，界面据此降级；
+      // 真断连（非主动中止）启动重连监控，恢复后广播自动刷新
+      const aborted = e instanceof Error && e.name === 'AbortError';
+      if (!aborted) noteNetworkFailure();
+      throw new ApiError(
+        aborted
+          ? '请求超时：本地服务没有响应'
+          : '连不上本地服务（sidecar 未启动或端口不通），正在自动重连…',
+        0,
+        aborted ? 'aborted' : 'network',
+      );
+    }
+    type ApiBody = T & { ok?: boolean; hint?: string; reason?: string };
+    let data: ApiBody | null = null;
+    if (text.trim()) {
+      try { data = JSON.parse(text) as ApiBody; } catch { data = null; }
+    }
+    if (!r.ok || (data && data.ok === false)) {
+      const snippet = !data && text.trim()
+        ? `：${text.trim().replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').slice(0, 120)}`
+        : '';
+      throw new ApiError(
+        humanizeError(hintOf(data) || `请求失败 ${r.status}${snippet}`, r.status),
+        r.status, data?.reason, undefined, data ?? undefined,
+      );
+    }
+    noteReachable();
+    if (data == null) {
+      if (!text.trim()) return {} as T; // 204/空体成功不当错误
+      throw new ApiError(`本地服务返回了看不懂的内容（${r.status}），重启忆链后再试`, r.status);
+    }
+    return data;
+  } finally {
+    if (timer) clearTimeout(timer);
+    callerSignal?.removeEventListener('abort', onCallerAbort);
   }
-  if (!r.ok || (data && data.ok === false)) {
-    const snippet = !data && text.trim()
-      ? `：${text.trim().replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').slice(0, 120)}`
-      : '';
-    throw new ApiError(
-      humanizeError(hintOf(data) || `请求失败 ${r.status}${snippet}`, r.status),
-      r.status, data?.reason,
-    );
-  }
-  noteReachable();
-  if (data == null) {
-    if (!text.trim()) return {} as T; // 204/空体成功不当错误
-    throw new ApiError(`本地服务返回了看不懂的内容（${r.status}），重启忆链后再试`, r.status);
-  }
-  return data;
 }
 
-const post = <T>(path: string, body: unknown) =>
-  api<T>(path, { method: 'POST', body: JSON.stringify(body) });
+const post = <T>(path: string, body: unknown, timeoutMs?: number) =>
+  api<T>(path, { method: 'POST', body: JSON.stringify(body), timeoutMs });
 
 // ---------- 行 → 领域对象（SQLite 行字段与前端类型对齐） ----------
 
@@ -460,6 +491,7 @@ export async function semanticEdit(args: {
       sessionId: args.sessionId || undefined,
       slot: args.slot || undefined,
     },
+    190_000, // sidecar 额度 180s + 余量
   );
   return { engine: d.engine, note: d.note, node: toNode(d.node) };
 }
@@ -497,7 +529,7 @@ export async function getSlc(): Promise<SlcStatus> {
 export async function optimizePrompt(
   text: string, slot?: string | null,
 ): Promise<{ optimized: string; note: string; engine: string }> {
-  return post('/api/prompt/optimize', { text, slot: slot || undefined });
+  return post('/api/prompt/optimize', { text, slot: slot || undefined }, 310_000);
 }
 
 /**
@@ -680,6 +712,8 @@ export async function chatStream(args: {
         + (!hint && text.trim() ? `：${text.trim().slice(0, 120)}` : ''),
       r.status,
       (d as { reason?: string } | null)?.reason,
+      undefined,
+      d ?? undefined,
     );
   }
   noteReachable();
@@ -765,7 +799,7 @@ export async function fetchModels(args: {
     providerId: args.providerId || undefined,
     baseUrl: args.baseUrl?.trim() || undefined,
     apiKey: args.apiKey?.trim() || undefined,
-  });
+  }, 70_000);
   return (d.models ?? []).map(str).filter(Boolean);
 }
 
@@ -784,7 +818,7 @@ export async function testProvider(args: {
     baseUrl: args.baseUrl?.trim() || undefined,
     apiKey: args.apiKey?.trim() || undefined,
     model: args.model?.trim() || undefined,
-  });
+  }, 70_000);
   return {
     models: (d.models ?? []).map(str).filter(Boolean),
     modelCount: d.modelCount ?? (d.models ?? []).length,
@@ -797,7 +831,7 @@ export async function testProvider(args: {
 
 /** 发注册验证码；发信通道未配置时抛 ApiError(reason=mail_not_configured) */
 export async function sendAuthCode(email: string): Promise<void> {
-  await post('/api/auth/send-code', { email: email.trim().toLowerCase() });
+  await post('/api/auth/send-code', { email: email.trim().toLowerCase() }, 70_000);
 }
 
 /**
@@ -846,7 +880,7 @@ export async function saveMailConfig(args: {
 }
 
 export async function testMail(to?: string): Promise<string> {
-  const d = await post<{ hint?: string }>('/api/mail/test', { to: to?.trim() || undefined });
+  const d = await post<{ hint?: string }>('/api/mail/test', { to: to?.trim() || undefined }, 70_000);
   return str(d.hint) || '测试邮件已发送';
 }
 
@@ -982,7 +1016,7 @@ export async function importPluginNpm(
   return dedupeInflight(`plugin-npm:${spec.trim()}`, async () => {
     const d = await post<Row>('/api/plugins/import-npm', {
       spec: spec.trim(), category: category || undefined,
-    });
+    }, 310_000);
     return toImportResult(d);
   });
 }
@@ -997,7 +1031,7 @@ export async function importPluginGithub(
   return dedupeInflight(`plugin-github:${spec.trim()}`, async () => {
     const d = await post<Row>('/api/plugins/import-github', {
       spec: spec.trim(), category: category || undefined,
-    });
+    }, 310_000);
     return toImportResult(d);
   });
 }
@@ -1163,7 +1197,7 @@ export interface PluginProfileLoadResult {
 
 /** 按当前 profile 的 bundles 顺序真加载插件，返回工具/冲突/跳过明细 */
 export async function loadPluginProfile(): Promise<PluginProfileLoadResult> {
-  const d = await post<Row>('/api/plugins/load-profile', {});
+  const d = await post<Row>('/api/plugins/load-profile', {}, 310_000);
   const loaded = Array.isArray(d.loaded)
     ? d.loaded.map((x) => {
       const r = (x && typeof x === 'object' ? x : {}) as Row;
@@ -1213,10 +1247,22 @@ export async function listMcpServers(): Promise<McpServer[]> {
 }
 
 /**
- * 全量保存 MCP 配置。注意：GET 回传的 env 是打码值（••••尾号），
- * 调用方保存前必须把未改动的打码值剔除/还原，否则会把真值覆盖成打码串。
+ * 全量保存 MCP 配置。GET 回传的 env 是打码值（••••尾号）：
+ * 保存前先扫一遍，任一 env 值还是打码串就人话拒绝、不发请求，
+ * 防把已存的真实值覆盖成打码串（调用方应剔除未改动的打码
+ * 值或让用户重填真值；sidecar 同口径拦截兜底）。
  */
 export async function saveMcpServers(servers: McpServer[]): Promise<number> {
+  for (const sv of servers) {
+    for (const [k, v] of Object.entries(sv.env ?? {})) {
+      if (typeof v === 'string' && /^••••/.test(v)) {
+        throw new ApiError(
+          `MCP「${sv.name}」的环境变量 ${k} 还是打码值，不能保存：`
+          + '请重新填写真实值后再保存，直接保存会把已存的真实值覆盖掉',
+          400);
+      }
+    }
+  }
   const d = await api<{ count: number }>('/api/mcp/servers', {
     method: 'PUT', body: JSON.stringify({ servers }),
   });
@@ -1381,6 +1427,9 @@ export async function runMulti(args: {
   const run = async () => {
       const d = await api<MultiResult>('/api/multi', {
         method: 'POST', signal: args.signal,
+        // 无停止信号时按 sidecar 300s 额度 + 余量自管超时；
+        // 带 signal 时停止权归调用方，不叠加计时
+        timeoutMs: args.signal ? undefined : 310_000,
         body: JSON.stringify({ slots, task: args.task, rounds, mode: 'auto' }),
       });
       return { mode: str(d.mode), steps: d.steps ?? [], final: str(d.final) };
@@ -1401,7 +1450,7 @@ export interface UpdateCheck {
   shellVersion?: string;
 }
 export async function checkUpdate(): Promise<UpdateCheck> {
-  const d = await api<UpdateCheck>('/api/update/check');
+  const d = await api<UpdateCheck>('/api/update/check', { timeoutMs: 100_000 });
   return { ...d, current: str(d.current), hasUpdate: !!d.hasUpdate };
 }
 
@@ -1414,7 +1463,7 @@ export async function downloadInstaller(
   version: string,
 ): Promise<{ hint: string; launched: boolean; path: string }> {
   const d = await post<{ hint?: string; launched?: boolean; path?: string }>(
-    '/api/update/installer', { version },
+    '/api/update/installer', { version }, 610_000,
   );
   return {
     hint: str(d.hint) || '已下载安装包并启动安装，按向导覆盖安装即可，数据保留',
@@ -1423,8 +1472,39 @@ export async function downloadInstaller(
   };
 }
 export async function applyUpdate(): Promise<string> {
-  const d = await post<{ hint?: string }>('/api/update/apply', { fromUrl: true });
-  return str(d.hint) || '已更新，刷新页面即新版';
+  try {
+    const d = await post<{ hint?: string }>(
+      '/api/update/apply', { fromUrl: true }, 310_000);
+    return str(d.hint) || '已更新，刷新页面即新版';
+  } catch (e) {
+    // 大改需重装：core 回 409 + needsReinstall/installer，拒绝热装。
+    // 复用 App 已有监听 memchain:installer-update（detail 形状
+    // { installer, current }，与手动检查更新派发一致）弹更新
+    // 窗口；错误仍原样抛，调用方照常提示 hint。
+    if (e instanceof ApiError && e.status === 409
+      && e.data && typeof e.data === 'object'
+      && (e.data as Row).needsReinstall
+      && typeof window !== 'undefined') {
+      const data = e.data as Row;
+      window.dispatchEvent(new CustomEvent('memchain:installer-update', {
+        detail: {
+          installer: data.installer ?? null,
+          current: typeof data.current === 'string'
+            ? data.current
+            : typeof data.shellVersion === 'string'
+              ? data.shellVersion : undefined,
+        },
+      }));
+    }
+    throw e;
+  }
+}
+
+/** 回滚到上一版（POST /api/update/rollback，sidecar 额度 180s）；
+ *  无备份时抛 ApiError，hint 是人话原因 */
+export async function rollbackUpdate(): Promise<string> {
+  const d = await post<{ hint?: string }>('/api/update/rollback', {}, 190_000);
+  return str(d.hint) || '已回滚到上一版，刷新页面即旧版';
 }
 export async function setUpdateChannel(
   patch: { channel?: string; repo?: string },
@@ -1687,11 +1767,14 @@ export async function updateStatus(): Promise<{
   needsReinstall: boolean;
   installer: { version: string; url: string; notes: string } | null;
   current?: string; shellVersion?: string;
+  /** 有可回滚备份（界面据此显示回滚入口）；prevVersion 为备份对应版本 */
+  hasBackup: boolean; prevVersion?: string;
 } | null> {
   const d = await api<{
     event?: Row | null; needsReinstall?: boolean;
     installer?: { version: string; url: string; notes: string } | null;
     current?: string; shellVersion?: string;
+    hasBackup?: boolean; prevVersion?: string | null;
   }>('/api/update/status');
   const installer = d.installer && d.installer.version && d.installer.url
     ? {
@@ -1707,5 +1790,7 @@ export async function updateStatus(): Promise<{
     installer,
     current: d.current ? str(d.current) : undefined,
     shellVersion: d.shellVersion ? str(d.shellVersion) : undefined,
+    hasBackup: d.hasBackup === true,
+    prevVersion: d.prevVersion ? str(d.prevVersion) : undefined,
   };
 }

@@ -41,6 +41,19 @@ const formSig = (f: FormState) => JSON.stringify([
   f.editingId, f.customId, f.name, f.baseUrl, f.apiKey, f.modelsText,
 ]);
 
+const idOf = (f: FormState) =>
+  f.editingId ?? (f.mode === 'custom' ? f.customId.trim() : f.pick);
+/** 拉取/测试的完整表单签名：请求在途时任一字段被改，旧结果作废，
+ *  不许覆盖新编辑（id/mode/地址/密钥/模型文本/名称全算） */
+const reqSig = (f: FormState) => JSON.stringify([
+  idOf(f), f.mode, f.editingId, f.pick, f.customId, f.name,
+  f.baseUrl, f.apiKey, f.modelsText,
+]);
+/** 连接签名：只算决定拉取目标的字段，变化时值得自动重拉 */
+const connSig = (f: FormState) => JSON.stringify([
+  idOf(f), f.mode, f.baseUrl, f.apiKey,
+]);
+
 export default function ProviderSettings() {
   const s = useAppStore();
   const [form, setForm] = useState<FormState | null>(null);
@@ -70,6 +83,9 @@ export default function ProviderSettings() {
   // 取消表单的二次确认：有未保存输入时第一下只提醒，不直接丢草稿
   const [cancelArmed, setCancelArmed] = useState(false);
   const formRef = useRef<HTMLDivElement>(null);
+  // 最新表单快照：异步结果回来时与请求时签名比对
+  const formStateRef = useRef<FormState | null>(null);
+  formStateRef.current = form;
   const formOpenRef = useRef(false);
   // 表单开在已添加卡片列表下方：提供商多时点「编辑/添加」
   // 表单在可视区外，看起来像点了没反应。打开时滚到表单
@@ -194,7 +210,16 @@ export default function ProviderSettings() {
     if (auto && sig === lastSig.current) { releaseBusy(tok); return; }
     const seq = ++reqSeq.current;
     const key = formKeyRef.current;
-    const stale = () => seq !== reqSeq.current || key !== formKeyRef.current;
+    const sigAtReq = reqSig(form);
+    const connAtReq = connSig(form);
+    // 表单签名变了（在途时改了任何字段）= 旧结果作废，不覆盖新编辑
+    const stale = () => seq !== reqSeq.current
+      || !formStateRef.current
+      || reqSig(formStateRef.current) !== sigAtReq;
+    const sigChanged = () => !!formStateRef.current
+      && reqSig(formStateRef.current) !== sigAtReq;
+    const connChanged = () => !!formStateRef.current
+      && connSig(formStateRef.current) !== connAtReq;
     setBusy('fetch');
     setConn({ text: auto ? '检测到密钥，正在自动拉取模型…' : '正在拉取模型…' });
     try {
@@ -207,7 +232,13 @@ export default function ProviderSettings() {
         // 表单填了地址/密钥则优先用表单值试
         providerId: formId || undefined,
       });
-      if (stale()) return;
+      if (stale()) {
+        // 同一张表单里改的：明说作废；已切走/关表单则静默（conn 归新表单）
+        if (sigChanged() && key === formKeyRef.current) {
+          setConn({ text: '表单已改动，刚才拉取的结果已作废（没覆盖你的新编辑），确认无误后重新拉取', bad: true });
+        }
+        return;
+      }
       if (!models.length) {
         setConn({ text: '连通了但对方没返回任何模型，检查 API 地址是不是 OpenAI 兼容接口。', bad: true });
         return;
@@ -223,12 +254,24 @@ export default function ProviderSettings() {
         ? `${auto ? '已自动拉取' : '已拉取'} ${models.length} 个模型，取消勾选不需要的再保存`
         : `已拉取 ${models.length} 个模型，勾选要用的再保存（也可点全选）` });
     } catch (e) {
-      if (stale()) return;
+      if (stale()) {
+        if (sigChanged() && key === formKeyRef.current) {
+          setConn({ text: '表单已改动，刚才拉取的结果已作废（没覆盖你的新编辑），确认无误后重新拉取', bad: true });
+        }
+        return;
+      }
       lastSig.current = '';
       // 只在状态行报一次，不再叠一份表单错误框
       setConn({ text: `拉取模型失败：${errText(e)}`, bad: true });
     } finally {
+      const retryAuto = connChanged()
+        && (formStateRef.current?.apiKey.trim().length ?? 0) >= 8;
       releaseBusy(tok);
+      // 在途时改了密钥/地址/id：自动拉取那次被 busy 挡掉了，
+      // 释放后按新表单补拉一次，不让用户干等没结果
+      if (retryAuto) {
+        setTimeout(() => void fetchRef.current(true), 50);
+      }
     }
   };
 
@@ -240,7 +283,12 @@ export default function ProviderSettings() {
     if (!tok) return;
     const seq = ++reqSeq.current;
     const key = formKeyRef.current;
-    const stale = () => seq !== reqSeq.current || key !== formKeyRef.current;
+    const sigAtReq = reqSig(form);
+    const stale = () => seq !== reqSeq.current
+      || !formStateRef.current
+      || reqSig(formStateRef.current) !== sigAtReq;
+    const sigChanged = () => !!formStateRef.current
+      && reqSig(formStateRef.current) !== sigAtReq;
     setBusy('test');
     setConn({ text: '正在测试连接（真发请求验密钥和地址）…' });
     try {
@@ -249,7 +297,12 @@ export default function ProviderSettings() {
         apiKey: form.apiKey.trim() || undefined,
         providerId: formId || undefined,
       });
-      if (stale()) return;
+      if (stale()) {
+        if (sigChanged() && key === formKeyRef.current) {
+          setConn({ text: '表单已改动，刚才测试的结果已作废（没覆盖你的新编辑），确认无误后重新测试', bad: true });
+        }
+        return;
+      }
       lastSig.current = `${formId}|${form.baseUrl}|${form.apiKey}`;
       const cur = new Set(splitModels(form.modelsText));
       set({ fetched: r.models, modelsText: (r.models.length <= 10
@@ -258,6 +311,9 @@ export default function ProviderSettings() {
       s.showNotice(r.hint);
     } catch (e) {
       if (!stale()) setConn({ text: errText(e), bad: true });
+      else if (sigChanged() && key === formKeyRef.current) {
+        setConn({ text: '表单已改动，刚才测试的结果已作废（没覆盖你的新编辑），确认无误后重新测试', bad: true });
+      }
     } finally {
       releaseBusy(tok);
     }
@@ -324,8 +380,9 @@ export default function ProviderSettings() {
     const key = formKeyRef.current;
     setBusy('save');
     setError(null);
+    let saved: Awaited<ReturnType<typeof api.saveProvider>>;
     try {
-      const r = await api.saveProvider({
+      saved = await api.saveProvider({
         id,
         name: form.name.trim() || id,
         baseUrl: form.baseUrl.trim(),
@@ -333,17 +390,23 @@ export default function ProviderSettings() {
         apiKey: form.apiKey.trim(),
         custom: form.mode === 'custom',
       });
-      await s.refreshProviders();
-      if (formKeyRef.current === key) setForm(null);
-      s.showNotice(r.keyStored
-        ? `已保存 ${id}，密钥存本地凭据文件（不进数据库）`
-        : `已保存 ${id}${editing?.keyTail ? '，密钥未改动' : '（还没存密钥，对话前记得补）'}`);
     } catch (e) {
       if (formKeyRef.current === key) setError(`保存失败：${errText(e)}`);
       else s.showNotice(`保存失败：${errText(e)}`);
-    } finally {
       releaseBusy(tok);
+      return;
     }
+    // 写已成功：刷新列表失败不许报「保存失败」，分开如实提示
+    let refreshErr = '';
+    try { await s.refreshProviders(); } catch (e) { refreshErr = errText(e); }
+    if (formKeyRef.current === key) setForm(null);
+    s.showNotice((saved.keyStored
+      ? `已保存 ${id}，密钥存本地凭据文件（不进数据库）`
+      : `已保存 ${id}${editing?.keyTail ? '，密钥未改动' : '（还没存密钥，对话前记得补）'}`)
+      + (refreshErr
+        ? `；但提供商列表没刷新出来（${refreshErr}），重新打开设置再看，别重复保存`
+        : ''));
+    releaseBusy(tok);
   };
 
   const doDelete = async (id: string) => {
@@ -353,20 +416,28 @@ export default function ProviderSettings() {
     setBusy('delete');
     try {
       await api.deleteProvider(id);
-      await s.refreshProviders();
-      if (form?.editingId === id) setForm(null);
-      s.showNotice(`已删除 ${id}，其配置和存储的 API 密钥已移除`
-        + (wasCurrent ? '；它正是当前模型，已切回未选模型，重新选一个再对话' : ''));
     } catch (e) {
       s.showNotice(`删除失败：${errText(e)}`);
-    } finally {
       releaseBusy(tok);
       setDeleteId(null);
+      return;
     }
+    // 删除已成功：刷新失败分开提示，不报「删除失败」
+    let refreshErr = '';
+    try { await s.refreshProviders(); } catch (e) { refreshErr = errText(e); }
+    if (form?.editingId === id) setForm(null);
+    s.showNotice(`已删除 ${id}，其配置和存储的 API 密钥已移除`
+      + (wasCurrent ? '；它正是当前模型，已切回未选模型，重新选一个再对话' : '')
+      + (refreshErr
+        ? `；但提供商列表没刷新出来（${refreshErr}），重新打开设置再看`
+        : ''));
+    releaseBusy(tok);
+    setDeleteId(null);
   };
 
   const switchMode = (mode: 'catalog' | 'custom') => {
     if (!form || form.editingId || form.mode === mode) return;
+    setShowKey(false);
     setConn(null);
     setError(null);
     set({ mode, fetched: null, apiKey: '', modelsText: '' });
@@ -505,6 +576,7 @@ export default function ProviderSettings() {
                 <select
                   value={form.pick} disabled={!!form.editingId}
                   onChange={(e) => {
+                    setShowKey(false);
                     setError(null);
                     // 密钥属于某个提供商：换提供商时清掉已填密钥，
                     // 免得拿 A 的密钥去自动拉 B 的模型还报错看不懂

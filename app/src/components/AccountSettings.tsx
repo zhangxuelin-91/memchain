@@ -148,23 +148,27 @@ export default function AccountSettings() {
       setError(`验证码是发到 ${codeEmail} 的，你把邮箱改成了 ${em}，对不上。改回原邮箱，或对新邮箱重新获取验证码。`);
       return;
     }
+    const pwSnap = password; const pw2Snap = password2; const codeSnap = code;
     setBusy(true);
     setError(null);
     try {
       if (mode === 'register') {
-        const r = await api.registerAccount({ email: em, password, code: code.trim() });
+        const r = await api.registerAccount({ email: em, password: pwSnap, code: codeSnap.trim() });
         s.setAccount(r.email);
         s.showNotice('注册成功，邮箱已验证');
       } else {
-        const r = await api.loginAccount({ email: em, password });
+        const r = await api.loginAccount({ email: em, password: pwSnap });
         s.setAccount(r.email);
         s.showNotice('登录成功');
       }
-      setPassword('');
-      setPassword2('');
-      setCode('');
+      // 只清提交快照那份，期间新打的不误删（busy 时字段已禁用，双保险）
+      setPassword((cur) => (cur === pwSnap ? '' : cur));
+      setPassword2((cur) => (cur === pw2Snap ? '' : cur));
+      setCode((cur) => (cur === codeSnap ? '' : cur));
       // 注册成功清邮箱，免得退出登录后残留邮箱被误判成注册草稿
-      if (mode === 'register') setEmail('');
+      if (mode === 'register') {
+        setEmail((cur) => (cur.trim().toLowerCase() === em ? '' : cur));
+      }
     } catch (e) {
       setError(errText(e));
     } finally {
@@ -183,20 +187,36 @@ export default function AccountSettings() {
       setMailError('填授权码（不是邮箱登录密码，在 QQ 邮箱设置里生成）。');
       return;
     }
+    const userSnap = mailUser.trim().toLowerCase();
+    const passSnap = mailPass;
     mailBusyRef.current = true;
     setMailBusy('save');
     setMailError(null);
     try {
       const hint = await api.saveMailConfig({
-        user: mailUser.trim().toLowerCase(), pass: mailPass.trim(),
+        user: userSnap, pass: passSnap.trim(),
       });
-      setMailPass('');
+      // 只清快照那份授权码，期间新打的不误删
+      setMailPass((cur) => (cur === passSnap ? '' : cur));
       // 保存成功即清 dirty：基线更新到刚保存的邮箱
       // （重读配置失败也不把已保存的输入误判成草稿）
-      mailSavedUser.current = mailUser.trim().toLowerCase();
-      const cfg = await api.getMailConfig().catch(() => null);
+      mailSavedUser.current = userSnap;
+      let refreshErr = '';
+      const cfg = await api.getMailConfig().catch((e: unknown) => {
+        refreshErr = errText(e);
+        return null;
+      });
       if (cfg) { setMail(cfg); mailSavedUser.current = cfg.user; }
-      s.showNotice(hint);
+      if (refreshErr) {
+        // 已保存但状态未刷新：明说，别让用户以为保存失败重填授权码
+        setMailError(`发信配置已保存，但状态没刷新出来（${refreshErr}），`
+          + '重新打开设置或点「重新读取」确认，不用再填授权码。');
+        // mail 还没读出来时靠这个出「重新读取」按钮
+        setMailLoadError(`发信配置已保存，但状态没刷新出来（${refreshErr}）`);
+        s.showNotice(`${hint}（已保存，但发信状态未刷新，重新打开设置确认）`);
+      } else {
+        s.showNotice(hint);
+      }
     } catch (e) {
       setMailError(errText(e));
     } finally {
@@ -272,6 +292,7 @@ export default function AccountSettings() {
             <label>邮箱</label>
             <input
               type="email" value={email} autoComplete="email"
+              disabled={busy || sendingCode}
               placeholder="you@example.com"
               onChange={(e) => setEmail(e.target.value)}
               onKeyDown={(e) => {
@@ -286,7 +307,7 @@ export default function AccountSettings() {
             <label>密码（至少 6 位）</label>
             <div style={{ display: 'flex', gap: 8 }}>
             <input
-              ref={passwordRef} style={{ flex: 1, minWidth: 0 }}
+              ref={passwordRef} style={{ flex: 1, minWidth: 0 }} disabled={busy}
               type={showPassword ? 'text' : 'password'} value={password}
               autoComplete={mode === 'register' ? 'new-password' : 'current-password'}
               placeholder="输入密码"
@@ -296,7 +317,7 @@ export default function AccountSettings() {
               }}
             />
             <button
-              className="btn-line" type="button" aria-pressed={showPassword}
+              className="btn-line" type="button" aria-pressed={showPassword} disabled={busy}
               onClick={() => setShowPassword((v) => !v)}
             >{showPassword ? '隐藏' : '显示'}</button>
             </div>
@@ -306,7 +327,7 @@ export default function AccountSettings() {
               <div className="mp-field">
                 <label>确认密码</label>
                 <input
-                  type="password" value={password2} autoComplete="new-password"
+                  type="password" value={password2} autoComplete="new-password" disabled={busy}
                   placeholder="再输一次密码"
                   onChange={(e) => setPassword2(e.target.value)}
                   onKeyDown={(e) => {
@@ -320,7 +341,7 @@ export default function AccountSettings() {
                 <label>邮箱验证码</label>
                 <div style={{ display: 'flex', gap: 8 }}>
                   <input
-                    ref={codeRef}
+                    ref={codeRef} disabled={busy}
                     value={code} inputMode="numeric" style={{ flex: 1, minWidth: 0 }}
                     placeholder="6 位验证码" maxLength={6} autoComplete="one-time-code"
                     onChange={(e) => setCode(e.target.value.replace(/\D/g, ''))}
@@ -330,7 +351,7 @@ export default function AccountSettings() {
                   />
                   <button
                     className="btn-line" style={{ whiteSpace: 'nowrap' }}
-                    disabled={countdown > 0 || sendingCode}
+                    disabled={countdown > 0 || sendingCode || busy}
                     onClick={() => void sendCode()}
                   >{sendingCode ? '发送中…'
                     : countdown > 0 ? `${countdown}s 后重发` : '获取验证码'}</button>
@@ -434,6 +455,7 @@ export default function AccountSettings() {
             <label>发信邮箱</label>
             <input
               type="email" value={mailUser} placeholder="发验证码用的邮箱"
+              disabled={mailBusy !== null}
               onChange={(e) => setMailUser(e.target.value)}
               onKeyDown={(e) => {
                 if (e.key === 'Enter' && !e.nativeEvent.isComposing) void saveMail();
@@ -447,6 +469,7 @@ export default function AccountSettings() {
             </label>
             <input
               type="password" value={mailPass} autoComplete="off"
+              disabled={mailBusy !== null}
               placeholder="邮箱 SMTP 授权码"
               onChange={(e) => setMailPass(e.target.value)}
               onKeyDown={(e) => {

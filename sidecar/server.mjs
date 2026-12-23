@@ -121,7 +121,7 @@ const dataDir = resolve(dunce(process.env.MEMCHAIN_DATA_DIR) || join(here, '..',
 const dbPath = join(dataDir, 'memchain.db');
 const credPath = join(dataDir, 'credentials.json');
 const port = +(process.env.MEMCHAIN_PORT || 17890);
-const VERSION = '0.3.47';
+const VERSION = '0.3.48';
 // 默认工作区：壳传 MEMCHAIN_WORKSPACE=AppData/workspace 并预创建；
 // 无壳直跑时回退应用根 workspace。目录建不出来（被同名文件占、权限、
 // 只读安装目录）时退到数据目录下 workspace 再退用户目录，宁可换个
@@ -223,23 +223,60 @@ function ensureCore(ch) {
   c.stderr.on('data', () => {});
   return c;
 }
+// 排队截止：入队即计时，排队 + 执行总时限 = 该 op 的 timeout。
+// 排队超时（还没轮到）直接拒绝且不执行、不杀正在跑的 core；
+// 执行超时照旧杀进程（迟到响应会串给下一个 waiter，必须断代）。
+// 通道语义不变：同通道串行、waiters FIFO、事件行不占终局。
 function callCore(reqObj, timeoutMs, onEvent, channel = 'main') {
   const ch = channels[channel];
-  const run = () => new Promise((resolve2, reject) => {
-    const c = ensureCore(ch); if (!c) return reject(new Error('no core'));
-    const timer = setTimeout(() => {
-      ch.waiters = ch.waiters.filter(w => w.timer !== timer);
+  const limit = timeoutMs ?? 40000;
+  let started = false;
+  let settled = false;
+  let waiter = null;
+  let settleResolve; let settleReject;
+  const p = new Promise((resolve2, reject) => {
+    settleResolve = v => {
+      if (settled) return;
+      settled = true; clearTimeout(timer); resolve2(v);
+    };
+    settleReject = e => {
+      if (settled) return;
+      settled = true; clearTimeout(timer); reject(e);
+    };
+  });
+  const timer = setTimeout(() => {
+    if (settled) return;
+    if (!started) {
+      // 还在队列里：拒绝且永不执行，当前在跑的 op 不受影响
+      settleReject(new Error('Rust 核心响应超时（排队等待超时，该请求未执行）'));
+      return;
+    }
+    const c = waiter?.proc;
+    ch.waiters = ch.waiters.filter(w => w !== waiter);
+    if (c) {
       try { c.kill(); } catch {}
       if (ch.proc === c) ch.proc = null;
-      reject(new Error('Rust 核心响应超时'));
-    }, timeoutMs ?? 40000);
-    ch.waiters.push({ resolve: resolve2, reject, timer, onEvent, proc: c });
-    c.stdin.write(JSON.stringify(reqObj) + '\n', e => {
-      if (e) { clearTimeout(timer); ch.waiters = ch.waiters.filter(w => w.timer !== timer); reject(e); }
-    });
-  });
-  const p = ch.chain.then(run, run);
-  ch.chain = p.catch(() => {});
+    }
+    settleReject(new Error('Rust 核心响应超时'));
+  }, limit);
+  const run = () => {
+    if (settled) return; // 排队已超时：跳过执行，队列继续
+    started = true;
+    const c = ensureCore(ch);
+    if (!c) { settleReject(new Error('no core')); return p; }
+    waiter = { resolve: settleResolve, reject: settleReject, timer, onEvent, proc: c };
+    ch.waiters.push(waiter);
+    try {
+      c.stdin.write(JSON.stringify(reqObj) + '\n', e => {
+        if (e) { ch.waiters = ch.waiters.filter(w => w !== waiter); settleReject(e); }
+      });
+    } catch (e) {
+      ch.waiters = ch.waiters.filter(w => w !== waiter);
+      settleReject(e);
+    }
+    return p;
+  };
+  ch.chain = ch.chain.then(run, run).catch(() => {});
   return p;
 }
 // 响应顶层（及路由包装 body 层）的 workspace/path/cwd/hint/error
@@ -283,9 +320,52 @@ function normalizeCorePayload(op, payload) {
   }
   return display;
 }
+// 保留键：运行上下文只能由 sidecar 注入。core 的 ctx 读取是
+// 顶层优先、body 兜底（pick_str），body 里塞同名字段在顶层
+// 缺失时（如 shellVersion）能冒充真值改判定（大改重装/数据
+// 目录/工作区），转发前从 payload 与 payload.body 顶层剥除；
+// 更深层是用户数据（插件配置/状态镜像）原样不动。
+const RESERVED_KEYS = ['op', 'dbPath', 'credPath', 'dataDir', 'appRoot',
+  'workspace', 'codeVersion', 'shellVersion', 'nodePath'];
+const isPlainObj = v => !!v && typeof v === 'object' && !Array.isArray(v);
+function stripReserved(obj) {
+  if (isPlainObj(obj)) for (const k of RESERVED_KEYS) delete obj[k];
+  return obj;
+}
+// MCP 打码 env 拦截：GET 回传 env 是 ••••尾号，原样保存会把
+// 真值覆盖成打码串。命中返回人话原因（不回显值本身），null=放行。
+function maskedMcpEnvHint(body) {
+  const servers = isPlainObj(body) && Array.isArray(body.servers)
+    ? body.servers : [];
+  for (const sv of servers) {
+    if (!isPlainObj(sv) || !isPlainObj(sv.env)) continue;
+    for (const [k, v] of Object.entries(sv.env)) {
+      if (typeof v === 'string' && /^••••/.test(v))
+        return `MCP「${sv.name || '未命名'}」的环境变量 ${k} 还是打码值，不能保存：`
+          + '请重新填写真实值后再保存，直接保存会把已存的真实值覆盖掉';
+    }
+  }
+  return null;
+}
 // core op 统一入口：附运行上下文；失败按 status/hint/reason 回，
 // core 缺失/太旧明确 503 人话提示重装，绝不降级假装成功。
 async function coreData(op, payload = {}, opts = {}) {
+  // 转发前清洗先行（浅拷贝，不改调用方对象）：剥保留键；
+  // providers.upsert 剥 keyTail（尾号只能由真密钥算或保留旧值，
+  // 不许调用方伪造「已存密钥」尾号）；mcp.servers.put 拦截打码
+  // env（入参错误先报 400，不等 core 缺失的 503 掩盖）。
+  const clean = isPlainObj(payload) ? { ...payload } : {};
+  if (isPlainObj(clean.body)) clean.body = { ...clean.body };
+  stripReserved(clean);
+  stripReserved(clean.body);
+  if (op === 'providers.upsert') {
+    delete clean.keyTail;
+    if (isPlainObj(clean.body)) delete clean.body.keyTail;
+  }
+  if (op === 'mcp.servers.put') {
+    const hint = maskedMcpEnvHint(clean.body);
+    if (hint) return { status: 400, body: { ok: false, reason: 'mcp_env_masked', hint } };
+  }
   if (!coreBin()) {
     // 记忆/提示词/更新落地这批原走 callCoreOp：缺 core 与太旧同报
     // core_outdated（点名不支持什么），其余路由报 core_missing
@@ -295,12 +375,15 @@ async function coreData(op, payload = {}, opts = {}) {
     return { status: 503, body: { ok: false, reason: 'core_missing',
       hint: 'Rust 核心组件未就绪，本地服务暂时用不了：请安装最新版忆链安装包后重试' } };
   }
+  // ctx 最后展开：同名字段以 sidecar 真值为准，payload 盖不掉
+  const ctx = { op, dbPath, credPath, dataDir, appRoot,
+    workspace: workspaceRoot, codeVersion: VERSION, nodePath: process.execPath,
+    tzOffsetMin: -new Date().getTimezoneOffset(),
+    ...(process.env.MEMCHAIN_SHELL_VERSION
+      ? { shellVersion: process.env.MEMCHAIN_SHELL_VERSION } : {}) };
   let r;
   try {
-    r = await callCore({ op, dbPath, credPath, dataDir, appRoot,
-      workspace: workspaceRoot, codeVersion: VERSION, nodePath: process.execPath,
-      tzOffsetMin: -new Date().getTimezoneOffset(),
-      ...payload }, opts.timeout, opts.onEvent, opts.channel);
+    r = await callCore({ ...clean, ...ctx }, opts.timeout, opts.onEvent, opts.channel);
   } catch (e) {
     return { status: 502, body: { ok: false, reason: 'core_error',
       hint: scrubVerbatimText('Rust 核心响应异常：' + e.message) } };
@@ -392,9 +475,11 @@ function startUpdateLoop(initialDelayMs, disabled) {
 // ---------- 数据驱动路由表 ----------
 // [method, pattern, core op, payload?, opts?]：pattern 中 :name 为单段
 // 捕获 [^/]+，捕获名即 payload 键名。payload 省略={}，'body'={body:解析
-// 后 JSON}，'body?'=解析失败按 {}，'param'=捕获原样（不 decode），
-// 'param!'=decodeURIComponent，'+body' 后缀同理再带 body（decode 先于
-// body 解析，与原手写求值序一致）；函数 (ctx)=>payload 自定义（query）。
+// 后 JSON}，'body?'=解析失败按 {}，'param'/'param!'（! 为历史标记，
+// 现统一）=捕获经 decodeURIComponent（前端 encodeURIComponent 发的
+// id/name 必须解码才对得上库里真值；解码失败 400 人话），'+body'
+// 后缀同理再带 body（decode 先于 body 解析）；函数 (ctx)=>payload
+// 自定义（query），ctx.p 已是解码后的捕获，不再二次解码。
 // opts 原样透传 coreData：{timeout, outdatedWhat, channel}。表序即原
 // if 链顺序、首个命中者胜；health/chat SSE/update 落地·回滚·
 // channel PUT（落地后重启/补跑副作用）/静态为特殊路由手写，
@@ -408,14 +493,14 @@ const ROUTES = [
   ['POST', '/api/auth/verify-code', 'auth.code.verify', 'body'],
   ['POST', '/api/auth/register', 'auth.register', 'body'],
   ['POST', '/api/auth/login', 'auth.login', 'body'],
-  // 会话 / 消息（id/sessionId 原样，唯 truncate 解码）
+  // 会话 / 消息（id/sessionId 统一解码，见 dispatchRoute）
   ['GET', '/api/sessions', 'sessions.list'], ['POST', '/api/sessions', 'sessions.create', 'body'],
   ['PATCH', '/api/sessions/:id', 'sessions.patch', 'param+body'],
   ['DELETE', '/api/sessions/:id', 'sessions.delete', 'param'],
   ['GET', '/api/sessions/:sessionId/messages', 'messages.list', 'param'],
   ['POST', '/api/sessions/:sessionId/messages', 'messages.post', 'param+body'],
-  ['DELETE', '/api/sessions/:sessionId/messages', 'messages.truncate', c => ({ sessionId: decodeURIComponent(c.p.sessionId), keep: c.q.get('keep') })],
-  // 记忆节点 / 提炼 / 语义修改 / 记错本 / 检索 / SLC（节点/记错 id 解码）
+  ['DELETE', '/api/sessions/:sessionId/messages', 'messages.truncate', c => ({ sessionId: c.p.sessionId, keep: c.q.get('keep') })],
+  // 记忆节点 / 提炼 / 语义修改 / 记错本 / 检索 / SLC
   ['GET', '/api/memory/nodes', 'nodes.list', c => ({ sessionId: c.q.get('sessionId') })], ['POST', '/api/memory/nodes', 'nodes.create', 'body'],
   ['PATCH', '/api/memory/nodes/:id', 'nodes.patch', 'param!+body'],
   ['DELETE', '/api/memory/nodes/:id', 'nodes.delete', 'param!'],
@@ -432,13 +517,13 @@ const ROUTES = [
   ['POST', '/api/voice/correct', 'voice.correct', 'body'],
   ['POST', '/api/voice/transcribe', 'voice.transcribeRoute', 'body', { timeout: 180000 }],
   ['POST', '/api/prompt/optimize', 'prompt.optimizeRoute', 'body', { timeout: 300000, outdatedWhat: '提示词优化' }],
-  // 提供商 / 模型探测（id 原样）；多智能体
+  // 提供商 / 模型探测；多智能体
   ['GET', '/api/providers', 'providers.list'], ['POST', '/api/providers', 'providers.upsert', 'body'],
   ['DELETE', '/api/providers/:id', 'providers.delete', 'param'],
   ['POST', '/api/models/fetch', 'models.fetch', 'body', { timeout: 60000 }],
   ['POST', '/api/providers/test', 'providers.test', 'body', { timeout: 60000 }],
   ['POST', '/api/multi', 'multi.send', 'body', { timeout: 300000 }],
-  // 插件（name 解码；load 为特殊路由）/ 状态镜像 / 共享 / 任务
+  // 插件（load 为特殊路由）/ 状态镜像 / 共享 / 任务
   ['GET', '/api/plugins', 'plugins.list'], ['POST', '/api/plugins', 'plugins.create', 'body'],
   // DSH bundle 真导入（本地目录/tgz 解包校验落盘，core 沙箱真加载后登记）
   ['POST', '/api/plugins/import-local', 'plugins.importLocal', 'body', { timeout: 120000 }],
@@ -519,14 +604,24 @@ async function dispatchRoute(req, res, path, method, url) {
   for (const r of ROUTES) {
     const m = r.method === method ? r.re.exec(path) : null;
     if (!m) continue;
-    const p = {}; r.names.forEach((n, i) => { p[n] = m[i + 1]; });
+    // param 统一 decodeURIComponent（先于 body 解析）：坏编码
+    // （如 %E0%A4%A）明确 400，不把编码串当真 id 查库查不到
+    const p = {};
+    for (let i = 0; i < r.names.length; i++) {
+      try { p[r.names[i]] = decodeURIComponent(m[i + 1]); }
+      catch {
+        const e = new Error('路径参数编码不对，请刷新界面后重试');
+        e.status = 400;
+        throw e;
+      }
+    }
     const spec = r.payload; let payload;
     if (typeof spec === 'function') payload = await spec({ req, url, q: url.searchParams, p });
     else if (spec === 'body') payload = { body: await bodyJson(req) };
     else if (spec === 'body?') payload = { body: await bodyJson(req).catch(() => ({})) };
     else if (typeof spec === 'string' && spec.startsWith('param')) {
       const key = r.names[0];
-      payload = { [key]: spec.includes('!') ? decodeURIComponent(p[key]) : p[key] };
+      payload = { [key]: p[key] };
       if (spec.endsWith('+body')) payload.body = await bodyJson(req);
     } else payload = {};
     if (r.op === 'multi.send') {
@@ -576,7 +671,9 @@ const server = createServer({ maxHeaderSize: 65536 }, async (req, res) => {
       if (req.headers['x-memchain-client'] !== '1')
         return json(res, 403, { ok: false, hint: '请求缺少忆链客户端标记，已拒绝（请从忆链界面操作）' });
     }
-    if (path === '/api/health') {
+    // health 只认 GET：其他方法不命中任何路由，落底部 404
+    // （与既有方法不匹配口径一致），不拿写方法探活/触发 core
+    if (path === '/api/health' && method === 'GET') {
       const { status, body } = await coreData('app.health',
         { instance: process.env.MEMCHAIN_INSTANCE || '' }, { timeout: 2500, channel: 'aux' });
       if (status === 200 && body.body)
@@ -629,6 +726,7 @@ const server = createServer({ maxHeaderSize: 65536 }, async (req, res) => {
     // --- 模型对话（流式 SSE 转发） ---
     if (path === '/api/chat' && method === 'POST') {
       const b = await bodyJson(req);
+      stripReserved(b); // chat 直转发不经 coreData，保留键同样先剥
       normalizeCorePayload('chat.send', { body: b }); // path/cwd/workPath 剥 verbatim 前缀
       if (!coreBin()) return json(res, 503, { ok: false, reason: 'core_outdated',
         hint: 'Rust 核心组件版本太旧或未就绪，不支持模型对话：请安装最新版忆链安装包后重试（热更新换不了核心组件，本版需重装一次）' });
@@ -642,8 +740,10 @@ const server = createServer({ maxHeaderSize: 65536 }, async (req, res) => {
       };
       const sse = obj => { ensureSse(); res.write('data: ' + JSON.stringify(obj) + '\n\n'); };
       try {
-        const r = await callCore({ op: 'chat.send', dbPath, credPath, dataDir, appRoot,
-          workspace: workspaceRoot, codeVersion: VERSION, nodePath: process.execPath, body: b },
+        const r = await callCore({ body: b, op: 'chat.send', dbPath, credPath, dataDir, appRoot,
+          workspace: workspaceRoot, codeVersion: VERSION, nodePath: process.execPath,
+          ...(process.env.MEMCHAIN_SHELL_VERSION
+            ? { shellVersion: process.env.MEMCHAIN_SHELL_VERSION } : {}) },
           190000, ev => { if (ev.event === 'delta' && (ev.content || ev.reasoningContent))
             sse({ choices: [{ delta: { content: ev.content || '',
               ...(ev.reasoningContent ? { reasoning_content: ev.reasoningContent } : {}) } }] }); });

@@ -561,6 +561,8 @@ export const useAppStore = create<AppState>()((set, get) => {
       }
       const active = get().sessions.find((s) => s.id === get().activeId);
       if (active?.loaded && active.messages.length === 0 && active.title === '新对话') {
+        // 已在空新对话：也广播清搜索/归档，让它在左栏可见
+        window.dispatchEvent(new Event('memchain:new-session'));
         showNotice('已经在一条空的新对话里，直接发消息就行。');
         return;
       }
@@ -570,6 +572,7 @@ export const useAppStore = create<AppState>()((set, get) => {
         set((st) => ({
           sessions: [s, ...st.sessions], activeId: s.id, selectedNodeId: null,
         }));
+        window.dispatchEvent(new Event('memchain:new-session'));
       } catch (e) {
         showNotice(`新建对话失败：${errText(e)}`);
       } finally { inflight.delete('newSession'); }
@@ -1063,6 +1066,7 @@ export const useAppStore = create<AppState>()((set, get) => {
         set((st) => ({
           sessions: [s, ...st.sessions], activeId: s.id, selectedNodeId: null,
         }));
+        window.dispatchEvent(new Event('memchain:new-session'));
         showNotice('子对话已创建，继承父会话记忆');
       } catch (e) {
         showNotice(`新建子对话失败：${errText(e)}`);

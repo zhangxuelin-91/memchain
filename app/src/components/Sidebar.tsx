@@ -52,6 +52,8 @@ const fmtDay = (ts: number) => {
 const COLLAPSED_KEY = 'memchain-collapsed';
 /** store 改折叠（新建子对话展开父链/删除清理）后广播，Sidebar 同步状态 */
 export const COLLAPSED_EVENT = 'memchain:collapsed-changed';
+/** store 新建对话后广播：清搜索词并切回非归档，新会话立刻可见 */
+export const NEW_SESSION_EVENT = 'memchain:new-session';
 const saveCollapsed = (set: Set<string>) => {
   try { localStorage.setItem(COLLAPSED_KEY, JSON.stringify([...set])); }
   catch { /* 存不了只影响下次打开的折叠状态 */ }
@@ -129,12 +131,24 @@ export default function Sidebar({
       window.removeEventListener('storage', onStorage);
     };
   }, []);
-  // 清理已删会话的折叠记录；当前会话的祖先链自动展开（搜索选中后清搜索不消失）
+  // 新建对话：搜索词/归档视图会把新会话藏住，清掉让它可见
+  // （所有新建入口都走 store 广播，不只左栏按钮）
+  useEffect(() => {
+    const onNew = () => { setQuery(''); setShowArchived(false); };
+    window.addEventListener(NEW_SESSION_EVENT, onNew);
+    return () => window.removeEventListener(NEW_SESSION_EVENT, onNew);
+  }, []);
+  // 清理已删会话的折叠记录；当前会话的祖先链只在 active 切换时
+  // 自动展开（搜索选中后清搜索不消失）。sessions 变化（收消息等）
+  // 不许把用户刚手动折叠的父级又展开。
+  const prevActiveRef = useRef<string | null | undefined>(undefined);
   useEffect(() => {
     if (!sessions.length) return;
+    const activeChanged = prevActiveRef.current !== activeId;
+    prevActiveRef.current = activeId;
     const ids = new Set(sessions.map((s) => s.id));
     const next = new Set([...collapsed].filter((id) => ids.has(id)));
-    if (activeId) {
+    if (activeId && activeChanged) {
       const byId = new Map(sessions.map((s) => [s.id, s]));
       let cur = byId.get(activeId)?.parent ?? null;
       const seen = new Set<string>();

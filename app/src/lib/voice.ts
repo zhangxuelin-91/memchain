@@ -55,6 +55,8 @@ export interface VoiceInput {
   /** 转写失败且录音还在：重试条文案，null=不显示 */
   retryText: string | null;
   retry: () => void;
+  /** 清掉转写重试条与保留录音（发送成功后用，不动正在录的） */
+  clearRetry: () => void;
   toggle: () => void;
   /** 取消录音并丢弃（切对话用，结果不串话） */
   cancel: () => void;
@@ -91,6 +93,9 @@ export function useVoiceInput(args: {
   const cancelStartRef = useRef(false);
   const transcribingRef = useRef(false);
   const discardRef = useRef(false);
+  // 录音/转写代次：start/cancel/卸载递增。转写是异步的，cancel 后
+  // 旧代次结果回来必须丢弃，绝不写进（可能已切走的）输入框
+  const genRef = useRef(0);
   const chunksBytesRef = useRef(0);
   const srRestartsRef = useRef(0);
   const srBaseRef = useRef('');
@@ -119,6 +124,7 @@ export function useVoiceInput(args: {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      genRef.current++;
       cancelStartRef.current = true;
       try { recRef.current?.stop(); } catch { /* 已停 */ }
       try {
@@ -132,7 +138,10 @@ export function useVoiceInput(args: {
   }, [cleanup]);
 
   /** 录音结束：转写接口优先，失败回退浏览器识别+纠错，录音保留可重试 */
-  const finishWithBlob = useCallback(async (blob: Blob) => {
+  const finishWithBlob = useCallback(async (blob: Blob, gen = genRef.current) => {
+    const stale = () => gen !== genRef.current;
+    // 过期代次（cancel 后旧 onstop 迟到）：直接丢，不 cleanup 新录音
+    if (stale()) return;
     if (discardRef.current) { discardRef.current = false; cleanup(); return; }
     // 等浏览器识别把最后一句 final 送到再读（rec.stop 是异步的，
     // 立刻读 browserFinal 会丢尾句）；最多等 600ms 不吊死
@@ -144,6 +153,9 @@ export function useVoiceInput(args: {
         }),
         new Promise<void>((r) => setTimeout(r, 600)),
       ]);
+      // 等尾句期间被 cancel/切对话：整段丢弃（cancel 已清理，
+      // 这里再 cleanup 会误杀新开的录音）
+      if (stale() || discardRef.current) { discardRef.current = false; return; }
     }
     lastBlobRef.current = blob.size > 0 ? blob : null;
     const hadBrowser = browserFinalRef.current.trim();
@@ -157,6 +169,7 @@ export function useVoiceInput(args: {
       try {
         const d = await transcribeAudio(
           blob, a.slot ?? '', a.sessionId ?? '', a.context ?? '');
+        if (stale()) return;
         if (!d.text.trim()) throw new Error('转写没识别出文字');
         a.onLiveText(d.text);
         a.onNotice(`转写完成（${d.model}，已带上下文热词${
@@ -165,6 +178,7 @@ export function useVoiceInput(args: {
         setRetryText(null);
         return;
       } catch (e) {
+        if (stale()) return;
         const msg = e instanceof Error ? e.message : String(e);
         if (hadBrowser) {
           let text = correctLocal(hadBrowser);
@@ -173,6 +187,7 @@ export function useVoiceInput(args: {
               text, sessionId: a.sessionId, context: a.context,
             });
           } catch { /* 纠错接口没通就用本地词表结果 */ }
+          if (stale()) return;
           a.onLiveText(text);
           a.onNotice(`转写接口没通（${msg}），已用浏览器识别结果并按上下文词表纠错`);
           setRetryText('想要更准可重试转写接口。录音还在，可重试。');
@@ -181,10 +196,13 @@ export function useVoiceInput(args: {
         setRetryText(`${msg} 录音还在，可重试。`);
         return;
       } finally {
-        transcribingRef.current = false;
-        if (mountedRef.current) {
-          setTranscribing(false);
-          setLiveText('');
+        // 过期代次不许清新一代的转写状态（cancel 已重置旧状态）
+        if (!stale()) {
+          transcribingRef.current = false;
+          if (mountedRef.current) {
+            setTranscribing(false);
+            setLiveText('');
+          }
         }
       }
     }
@@ -201,6 +219,7 @@ export function useVoiceInput(args: {
 
   const stop = useCallback(() => {
     if (stateRef.current !== 'recording') return;
+    const gen = genRef.current;
     stateRef.current = 'stopping';
     setLiveText('识别中…');
     // 浏览器识别尾句等待句柄：onend 时 resolve（finishWithBlob 等它）
@@ -211,12 +230,12 @@ export function useVoiceInput(args: {
     const media = mediaRef.current;
     if (media && media.state !== 'inactive') {
       media.onstop = () => void finishWithBlob(
-        new Blob(chunksRef.current, { type: media.mimeType || 'audio/webm' }));
+        new Blob(chunksRef.current, { type: media.mimeType || 'audio/webm' }), gen);
       try { media.stop(); } catch {
-        void finishWithBlob(new Blob(chunksRef.current, { type: 'audio/webm' }));
+        void finishWithBlob(new Blob(chunksRef.current, { type: 'audio/webm' }), gen);
       }
     } else {
-      void finishWithBlob(new Blob([], { type: 'audio/webm' }));
+      void finishWithBlob(new Blob([], { type: 'audio/webm' }), gen);
     }
   }, [finishWithBlob]);
 
@@ -231,6 +250,9 @@ export function useVoiceInput(args: {
     }
     stateRef.current = 'starting';
     cancelStartRef.current = false;
+    // 上一轮 cancel 留下的丢弃标记不能带进新录音（否则录完被吞）
+    discardRef.current = false;
+    const gen = ++genRef.current;
     let stream: MediaStream;
     try {
       stream = await navigator.mediaDevices.getUserMedia({ audio: true });
@@ -310,6 +332,7 @@ export function useVoiceInput(args: {
       rec.interimResults = true;
       rec.continuous = true;
       rec.onresult = (e) => {
+        if (gen !== genRef.current) return;
         let fin = ''; let mid = '';
         for (let i = 0; i < e.results.length; i++) {
           if (e.results[i].isFinal) fin += e.results[i][0].transcript;
@@ -322,6 +345,7 @@ export function useVoiceInput(args: {
         cbRef.current.onLiveText(browserFinalRef.current + mid);
       };
       rec.onerror = (e) => {
+        if (gen !== genRef.current) return;
         // 连不上不中断录音，停止后走转写接口/重试（单文件 v53）
         srFailedRef.current = e.error;
         if (e.error === 'not-allowed' || e.error === 'audio-capture') {
@@ -388,30 +412,43 @@ export function useVoiceInput(args: {
       || stateRef.current !== 'idle') return;
     setRetryText(null);
     const a = cbRef.current;
+    const gen = genRef.current;
     transcribingRef.current = true;
     setTranscribing(true);
     transcribeAudio(blob, a.slot ?? '', a.sessionId ?? '', a.context ?? '')
       .then((d) => {
+        if (gen !== genRef.current) return;
         if (!d.text.trim()) throw new Error('转写没识别出文字');
         a.onLiveText(d.text);
         a.onNotice(`转写完成（${d.model}，已带上下文热词）`);
         lastBlobRef.current = null;
       })
       .catch((e: unknown) => {
+        if (gen !== genRef.current) return;
         setRetryText(`${e instanceof Error ? e.message : String(e)} 录音还在，可重试。`);
       })
       .finally(() => {
+        if (gen !== genRef.current) return;
         transcribingRef.current = false;
         if (mountedRef.current) setTranscribing(false);
       });
   }, []);
 
   // 切对话/关面板时取消：丢弃录音不转写，结果绝不串到别的对话
+  const clearRetry = useCallback(() => {
+    lastBlobRef.current = null;
+    setRetryText(null);
+  }, []);
+
   const cancel = useCallback(() => {
+    // 代次递增作废在途转写/识别结果，回来也不写输入框
+    genRef.current++;
     discardRef.current = true;
     cancelStartRef.current = true;
     lastBlobRef.current = null;
     setRetryText(null);
+    transcribingRef.current = false;
+    setTranscribing(false);
     try { recRef.current?.stop(); } catch { /* 已停 */ }
     try {
       if (mediaRef.current && mediaRef.current.state !== 'inactive') {
@@ -424,7 +461,7 @@ export function useVoiceInput(args: {
 
   return {
     recording, transcribing, liveText, elapsed, analyserRef,
-    retryText, retry, toggle, cancel,
+    retryText, retry, clearRetry, toggle, cancel,
   };
 }
 
@@ -443,6 +480,9 @@ export async function transcribeAudio(
   for (let i = 0; i < buf.length; i += 32768)
     bin += String.fromCharCode(...buf.subarray(i, i + 32768));
   let r: Response;
+  // 转写超时兜底：厂商接口挂住时不能无限转圈（录音保留可重试）
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), 190_000);
   try {
     r = await fetch('/api/voice/transcribe', {
       method: 'POST',
@@ -450,10 +490,16 @@ export async function transcribeAudio(
       body: JSON.stringify({
         audioBase64: btoa(bin), mime: blob.type, slot, sessionId, context,
       }),
+      signal: ctl.signal,
     });
-  } catch {
+  } catch (e) {
+    if ((e as { name?: string })?.name === 'AbortError') {
+      throw new Error('转写等太久没回来（超过约 3 分钟），录音还在，可重试');
+    }
     // 不把裸 "Failed to fetch" 甩给用户
     throw new Error('连不上本地服务，转写没送出去');
+  } finally {
+    clearTimeout(timer);
   }
   const text = await r.text().catch(() => '');
   let d: Record<string, unknown> | null = null;

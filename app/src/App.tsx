@@ -242,6 +242,36 @@ function UpdateRows() {
   const [confirm, setConfirm] = useState<string | null>(null);
   const [repoBusy, setRepoBusy] = useState(false);
   const [channelBusy, setChannelBusy] = useState(false);
+  // 回滚上一版：有备份才显示（updateStatus.hasBackup/prevVersion）
+  const [backup, setBackup] = useState<
+    { hasBackup: boolean; prevVersion?: string } | null>(null);
+  const [rollbackBusy, setRollbackBusy] = useState(false);
+  const [confirmRollback, setConfirmRollback] = useState(false);
+  const refreshBackup = () => {
+    api.updateStatus()
+      .then((d) => setBackup(d
+        ? { hasBackup: !!d.hasBackup, prevVersion: d.prevVersion }
+        : null))
+      .catch(() => setBackup(null));
+  };
+  useEffect(refreshBackup, []); // eslint-disable-line react-hooks/exhaustive-deps
+  useEscape(() => setConfirmRollback(false),
+    { enabled: confirmRollback && !rollbackBusy, capture: true });
+  const doRollback = async () => {
+    if (rollbackBusy) return;
+    setRollbackBusy(true);
+    try {
+      const hint = await api.rollbackUpdate();
+      setConfirmRollback(false);
+      s.showNotice(typeof hint === 'string' && hint
+        ? hint
+        : `已回滚到上一版${backup?.prevVersion ? ` ${backup.prevVersion}` : ''}，刷新页面即生效，数据保留`);
+      refreshBackup();
+    } catch (e) {
+      s.showNotice(`回滚没成功，还停留在当前版本：${
+        e instanceof Error ? e.message : String(e)}`);
+    } finally { setRollbackBusy(false); }
+  };
   const saveRepo = () => {
     if (repoBusy) return;
     const v = repo.trim();
@@ -275,7 +305,7 @@ function UpdateRows() {
       s.showNotice(s.conn === 'online'
         ? `检查更新失败：${e instanceof Error ? e.message : String(e)}`
         : '本地服务未连接，连上后再检查更新');
-    } finally { setBusy(false); }
+    } finally { setBusy(false); refreshBackup(); }
   };
   return (
     <>
@@ -285,6 +315,19 @@ function UpdateRows() {
           {busy ? '检查中…' : '检查'}
         </button>
       </div>
+      {backup?.hasBackup && (
+        <div className="set-row">
+          <div className="info"><b>回滚到上一版</b>
+            <p>新版不好用可退回{backup.prevVersion ? ` ${backup.prevVersion}` : '上一版'}，数据保留，刷新后生效</p></div>
+          <button
+            className="btn btn-line" disabled={rollbackBusy || busy}
+            title={rollbackBusy ? '正在回滚，等一下' : undefined}
+            onClick={() => setConfirmRollback(true)}
+          >
+            {rollbackBusy ? '回滚中…' : '回滚'}
+          </button>
+        </div>
+      )}
       <div className="set-row">
         <div className="info"><b>更新通道</b><p>调试：10 秒轮询实时更新；正式：30 分钟轮询</p></div>
         <select
@@ -324,6 +367,24 @@ function UpdateRows() {
           </button>
         </span>
       </div>
+      {confirmRollback && (
+        <div className="mc-dlg" onClick={() => !rollbackBusy && setConfirmRollback(false)}>
+          <div className="mc-card" onClick={(e) => e.stopPropagation()}>
+            <h3>回滚到上一版{backup?.prevVersion ? ` ${backup.prevVersion}` : ''}？
+              当前版本会被替换，对话与记忆数据保留，刷新页面后生效。</h3>
+            <div className="mc-btns">
+              <button
+                className="mc-cancel" disabled={rollbackBusy}
+                onClick={() => setConfirmRollback(false)}
+              >先不回滚</button>
+              <button
+                className="mc-ok" disabled={rollbackBusy}
+                onClick={() => void doRollback()}
+              >{rollbackBusy ? '回滚中…' : '确认回滚'}</button>
+            </div>
+          </div>
+        </div>
+      )}
       {confirm !== null && (
         <div className="mc-dlg" onClick={() => setConfirm(null)}>
           <div className="mc-card" onClick={(e) => e.stopPropagation()}>
@@ -1130,6 +1191,7 @@ export default function App() {
       {consoleVisited && (
         <ChainConsole
           open={s.consoleOpen}
+          sessionId={s.activeId}
           nodes={nodes}
           models={s.models}
           selectedId={s.selectedNodeId}
