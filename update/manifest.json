@@ -2,5 +2,11 @@
   "version": "0.3.34",
   "packageUrl": "package-0.3.34.json",
   "sha256": "ee98774813ce01122885b9f6fedd716fa6454522af0943c1862d439513e1b583",
-  "notes": "插件npm/GitHub真下载、双面UI插件、Cordis ctx/profile"
+  "notes": "插件npm/GitHub真下载、双面UI插件、Cordis ctx/profile",
+  "installer": {
+    "version": "0.3.34",
+    "url": "https://github.com/zhangxuelin-91/memchain/releases/download/v0.3.34/MemChain_0.3.34_x64-setup.exe",
+    "notes": "0.3.34 插件真下载与双面UI，大改需重装",
+    "sha256": "36f90ea6f230e843a624cd08cc7e6138d20a4d9b27e24e7681afe5db8e97fc90"
+  }
 }
