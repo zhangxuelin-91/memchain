@@ -4,9 +4,9 @@
   "sha256": "0b41b8382544a8231ed299b92a465d25e9e9815993f152102b5cb2523687321b",
   "notes": "滚动条悬停/窗口拖动/父子孙共享/控制台树形/局域网协同大改",
   "installer": {
-    "version": "0.3.51",
-    "url": "https://github.com/zhangxuelin-91/memchain/releases/download/v0.3.51/MemChain_0.3.51_x64-setup.exe",
-    "notes": "0.3.51 竞态修复，需重装",
-    "sha256": "a830777cd1e49851b890c086f6a8f4ed4662064017f697e347574abff8931bde"
+    "version": "0.3.53",
+    "url": "https://github.com/zhangxuelin-91/memchain/releases/download/v0.3.53/MemChain_0.3.53_x64-setup.exe",
+    "notes": "0.3.53 局域网协同与树形控制台，需重装",
+    "sha256": "207278d91696c3a0efafbbfd3bfcdf92b8d6cec8868c96edc31a0fee99302e12"
   }
 }
