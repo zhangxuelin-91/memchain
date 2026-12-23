@@ -18,6 +18,14 @@ pub const CHAT_MAX_CHARS: usize = 2_000;
 /// 队员快照上限（序列化字节）：队长只读看队员对话用，
 /// 比队长快照（8MB 前端上限）小一档，局域网传输不堵聊天。
 pub const MEMBER_SNAPSHOT_MAX_BYTES: usize = 2_000_000;
+/// 小事件（资料/子任务/状态/转让接任）payload 上限（序列化
+/// 字节）：这些事件本体只有昵称/标题/状态几个短字段，16KB
+/// 已很宽裕；不设限时成员机可灌 MB 级 profile 事件把房间
+/// 日志与队长落盘撑爆，聊天/任务被裁剪丢失。
+pub const SMALL_EVENT_MAX_BYTES: usize = 16_384;
+/// 聊天 payload 上限：正文另有 CHAT_MAX_CHARS 字数上限，
+/// 这里再挡空白填充把单条事件撑到 MB 级。
+pub const CHAT_PAYLOAD_MAX_BYTES: usize = 65_536;
 /// 远程（局域网成员机）可推的事件类型白名单。
 pub const REMOTE_KINDS: [&str; 6] = [
     "chat",
@@ -65,6 +73,16 @@ pub fn authorize_push(
     }
     if kind == "member-snapshot" && payload_bytes > MEMBER_SNAPSHOT_MAX_BYTES {
         return Err("工作区快照太大（超过 2MB），先归档一些旧对话再发布".into());
+    }
+    if kind == "chat" && payload_bytes > CHAT_PAYLOAD_MAX_BYTES {
+        return Err(format!("单条聊天最长 {CHAT_MAX_CHARS} 字"));
+    }
+    if matches!(
+        kind,
+        "profile" | "subtask" | "task-status" | "transfer-accept"
+    ) && payload_bytes > SMALL_EVENT_MAX_BYTES
+    {
+        return Err(format!("{kind} 事件内容太大，已拒绝"));
     }
     Ok(())
 }
@@ -251,12 +269,24 @@ pub fn reduce_events(events: &[CollabEvent]) -> CollabState {
                 if st.tasks.contains_key(&id) {
                     continue; // 同 id 重发不覆盖已有状态
                 }
-                let assignee = {
-                    let a = pstr(p, "assignee");
-                    if a.is_empty() && ev.kind == "subtask" {
-                        ev.member_id.clone()
+                // 子任务指派只能是创建者本人：队员在 payload 里
+                // 填别人的 memberId 是冒名分派（把活推给队友/
+                // 冒充队长分派），归约层一律改回创建者。队长
+                // 顶层分派（task）才认 payload 的 assignee。
+                let assignee = if ev.kind == "subtask" {
+                    ev.member_id.clone()
+                } else {
+                    pstr(p, "assignee")
+                };
+                // 父任务不在当前视图（已被裁剪/伪造 id）时子
+                // 任务升为顶层展示，不做界面上永远看不见的孤儿
+                // （丢消息）；父任务正常在先时层级不变。
+                let parent_task_id = {
+                    let parent = pstr(p, "parentTaskId");
+                    if parent.is_empty() || st.tasks.contains_key(&parent) {
+                        parent
                     } else {
-                        a
+                        String::new()
                     }
                 };
                 st.tasks.insert(
@@ -266,7 +296,7 @@ pub fn reduce_events(events: &[CollabEvent]) -> CollabState {
                         title,
                         assignee,
                         status: "todo".into(),
-                        parent_task_id: pstr(p, "parentTaskId"),
+                        parent_task_id,
                         parent_session_title: pstr(p, "parentSessionTitle"),
                         created_by: ev.member_id.clone(),
                         seq: ev.seq,
@@ -280,11 +310,14 @@ pub fn reduce_events(events: &[CollabEvent]) -> CollabState {
                 }
                 let task_id = pstr(p, "taskId");
                 if let Some(t) = st.tasks.get_mut(&task_id) {
-                    // 指派人本人或队长可改；未指派谁都能认领推进
-                    if ev.member_id == CAPTAIN_ID
-                        || t.assignee.is_empty()
-                        || t.assignee == ev.member_id
-                    {
+                    // 指派人本人或队长可改；未指派任务队员改
+                    // 状态即认领（assignee 落到认领者），之后
+                    // 只有认领者/队长能再改——否则未指派任务
+                    // 谁都能反复翻状态、两人同时开工重复劳动。
+                    if ev.member_id == CAPTAIN_ID || t.assignee == ev.member_id {
+                        t.status = status;
+                    } else if t.assignee.is_empty() && !ev.member_id.is_empty() {
+                        t.assignee = ev.member_id.clone();
                         t.status = status;
                     }
                 }
@@ -377,28 +410,187 @@ mod tests {
             None
         )
         .is_err());
+        // 小事件/聊天 payload 体积上限：防 MB 级 profile 灌爆日志
+        assert!(
+            authorize_push("profile", true, true, "m1", SMALL_EVENT_MAX_BYTES + 1, None).is_err()
+        );
+        assert!(
+            authorize_push("subtask", true, true, "m1", SMALL_EVENT_MAX_BYTES + 1, None).is_err()
+        );
+        assert!(authorize_push(
+            "task-status",
+            true,
+            true,
+            "m1",
+            SMALL_EVENT_MAX_BYTES + 1,
+            None
+        )
+        .is_err());
+        assert!(authorize_push(
+            "transfer-accept",
+            true,
+            true,
+            "m1",
+            SMALL_EVENT_MAX_BYTES + 1,
+            None
+        )
+        .is_err());
+        assert!(authorize_push("profile", true, true, "m1", SMALL_EVENT_MAX_BYTES, None).is_ok());
+        assert!(authorize_push(
+            "chat",
+            true,
+            true,
+            "m1",
+            CHAT_PAYLOAD_MAX_BYTES + 1,
+            Some(5)
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn claim_unassigned_and_subtask_guards() {
+        let log = vec![
+            ev(1, "join", "m1", json!(null)),
+            ev(2, "join", "m2", json!(null)),
+            // 未指派顶层任务
+            ev(
+                3,
+                "task",
+                "captain",
+                json!({"taskId":"t1","title":"认领任务","assignee":""}),
+            ),
+            // m1 改状态 = 认领；之后 m2 不能再翻
+            ev(
+                4,
+                "task-status",
+                "m1",
+                json!({"taskId":"t1","status":"doing"}),
+            ),
+            ev(
+                5,
+                "task-status",
+                "m2",
+                json!({"taskId":"t1","status":"done"}),
+            ),
+            // 子任务冒名指派给 m2：归约改回创建者 m1
+            ev(
+                6,
+                "subtask",
+                "m1",
+                json!({"subId":"s1","parentTaskId":"t1","title":"子活","assignee":"m2"}),
+            ),
+            // 父任务不存在的子任务：升顶层不做孤儿
+            ev(
+                7,
+                "subtask",
+                "m2",
+                json!({"subId":"s2","parentTaskId":"ghost","title":"孤儿子任务"}),
+            ),
+            // 队长改未指派任务状态不认领（仍可被队员认领）
+            ev(
+                8,
+                "task",
+                "captain",
+                json!({"taskId":"t2","title":"另一件","assignee":""}),
+            ),
+            ev(
+                9,
+                "task-status",
+                "captain",
+                json!({"taskId":"t2","status":"doing"}),
+            ),
+        ];
+        let st = reduce_events(&log);
+        assert_eq!(st.tasks["t1"].assignee, "m1", "改状态即认领");
+        assert_eq!(st.tasks["t1"].status, "doing", "认领后他人不能翻状态");
+        assert_eq!(st.tasks["s1"].assignee, "m1", "子任务指派只能是创建者");
+        assert_eq!(st.tasks["s1"].parent_task_id, "t1");
+        assert_eq!(st.tasks["s2"].parent_task_id, "", "孤儿子任务升顶层可见");
+        assert_eq!(st.tasks["s2"].assignee, "m2");
+        assert_eq!(st.tasks["t2"].assignee, "", "队长推进不认领");
+        assert_eq!(st.tasks["t2"].status, "doing");
     }
 
     fn sample_log() -> Vec<CollabEvent> {
         vec![
             ev(1, "join", "m1", json!(null)),
             ev(2, "join", "m2", json!(null)),
-            ev(3, "profile", "captain", json!({"name":"队长","model":"ds / deepseek-chat","multiModels":["ds / deepseek-chat","",""]})),
-            ev(4, "profile", "m1", json!({"name":"小明","model":"kimi / k2","multiModels":["kimi / k2","ds / deepseek-chat",""]})),
-            ev(5, "task", "captain", json!({"taskId":"t1","title":"查资料","assignee":"m1","parentSessionTitle":"主对话"})),
-            ev(6, "task", "captain", json!({"taskId":"t2","title":"写汇总","assignee":"m2","parentSessionTitle":"主对话"})),
-            ev(7, "subtask", "m1", json!({"subId":"s1","parentTaskId":"t1","title":"先查三篇"})),
+            ev(
+                3,
+                "profile",
+                "captain",
+                json!({"name":"队长","model":"ds / deepseek-chat","multiModels":["ds / deepseek-chat","",""]}),
+            ),
+            ev(
+                4,
+                "profile",
+                "m1",
+                json!({"name":"小明","model":"kimi / k2","multiModels":["kimi / k2","ds / deepseek-chat",""]}),
+            ),
+            ev(
+                5,
+                "task",
+                "captain",
+                json!({"taskId":"t1","title":"查资料","assignee":"m1","parentSessionTitle":"主对话"}),
+            ),
+            ev(
+                6,
+                "task",
+                "captain",
+                json!({"taskId":"t2","title":"写汇总","assignee":"m2","parentSessionTitle":"主对话"}),
+            ),
+            ev(
+                7,
+                "subtask",
+                "m1",
+                json!({"subId":"s1","parentTaskId":"t1","title":"先查三篇"}),
+            ),
             ev(8, "chat", "m1", json!({"id":"c1","text":"我开始了"})),
-            ev(9, "task-status", "m1", json!({"taskId":"t1","status":"doing"})),
+            ev(
+                9,
+                "task-status",
+                "m1",
+                json!({"taskId":"t1","status":"doing"}),
+            ),
             // m2 改 m1 的任务状态：归约层忽略（只有指派人/队长能改）
-            ev(10, "task-status", "m2", json!({"taskId":"t1","status":"done"})),
-            ev(11, "task-status", "captain", json!({"taskId":"t2","status":"doing"})),
-            ev(12, "member-snapshot", "m1", json!({"snapshot":{"kind":"snapshot","sessions":[{"id":"a"},{"id":"b"}]}})),
-            ev(13, "snapshot", "captain", json!({"kind":"snapshot","sessions":[{"id":"x"}]})),
+            ev(
+                10,
+                "task-status",
+                "m2",
+                json!({"taskId":"t1","status":"done"}),
+            ),
+            ev(
+                11,
+                "task-status",
+                "captain",
+                json!({"taskId":"t2","status":"doing"}),
+            ),
+            ev(
+                12,
+                "member-snapshot",
+                "m1",
+                json!({"snapshot":{"kind":"snapshot","sessions":[{"id":"a"},{"id":"b"}]}}),
+            ),
+            ev(
+                13,
+                "snapshot",
+                "captain",
+                json!({"kind":"snapshot","sessions":[{"id":"x"}]}),
+            ),
             ev(14, "transfer", "captain", json!({"toMemberId":"m2"})),
             // 非指名者冒名接任：忽略
-            ev(15, "transfer-accept", "m1", json!({"fromMemberId":"m1","captainUrl":"http://10.0.0.9:17890","code":"111111"})),
-            ev(16, "transfer-accept", "m2", json!({"fromMemberId":"m2","captainUrl":"http://192.168.1.8:17890","code":"654321"})),
+            ev(
+                15,
+                "transfer-accept",
+                "m1",
+                json!({"fromMemberId":"m1","captainUrl":"http://10.0.0.9:17890","code":"111111"}),
+            ),
+            ev(
+                16,
+                "transfer-accept",
+                "m2",
+                json!({"fromMemberId":"m2","captainUrl":"http://192.168.1.8:17890","code":"654321"}),
+            ),
         ]
     }
 
@@ -456,13 +648,28 @@ mod tests {
         for m in 1..=5 {
             push("join", &format!("m{m}"), json!(null), &mut log);
         }
-        push("task", "captain", json!({"taskId":"t1","title":"总任务","assignee":"m1"}), &mut log);
+        push(
+            "task",
+            "captain",
+            json!({"taskId":"t1","title":"总任务","assignee":"m1"}),
+            &mut log,
+        );
         for i in 0..194 {
             let m = format!("m{}", i % 5 + 1);
             if i % 50 == 49 {
-                push("profile", &m, json!({"name":m,"model":format!("p / model-{i}")}), &mut log);
+                push(
+                    "profile",
+                    &m,
+                    json!({"name":m,"model":format!("p / model-{i}")}),
+                    &mut log,
+                );
             } else {
-                push("chat", &m, json!({"id":format!("c{i}"),"text":format!("消息 {i} 同步测试文本")}), &mut log);
+                push(
+                    "chat",
+                    &m,
+                    json!({"id":format!("c{i}"),"text":format!("消息 {i} 同步测试文本")}),
+                    &mut log,
+                );
             }
         }
         let total = log.len() as u64;

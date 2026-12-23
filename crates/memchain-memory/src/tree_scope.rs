@@ -76,13 +76,15 @@ fn children_map(parents: &HashMap<String, Option<String>>) -> HashMap<String, Ve
     kids
 }
 
-/// 祖先链（不含自己，近到远，成环截断）。
+/// 祖先链（不含自己，近到远，成环截断）。祖先会话已不在表内
+/// （已删除）时不放行：其节点本应随删会话级联删除，残留的
+/// 孤儿节点不许靠父链继续被子对话读到（隔离底线）。
 pub fn ancestors_of(parents: &HashMap<String, Option<String>>, id: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut seen: HashSet<String> = HashSet::from([id.to_string()]);
     let mut cur = parents.get(id).cloned().flatten();
     while let Some(cid) = cur {
-        if !seen.insert(cid.clone()) {
+        if !parents.contains_key(&cid) || !seen.insert(cid.clone()) {
             break;
         }
         out.push(cid.clone());
@@ -138,18 +140,28 @@ pub fn resolve_scope(
     // 1. 自己 + 祖先全量（向上继承）
     scope.full.insert(session_id.to_string());
     scope.full.extend(ancestors_of(parents, session_id));
-    // 2. 共享组全量互见；整棵树组按当前子树动态展开，
-    //    后建的子孙不在成员快照里也自动加入
+    // 2. 共享组全量互见。整棵树组只认当前子树动态展开，不认建组
+    //    时的成员快照：快照里的会话后来移出树/被删，仍全量互见
+    //    是权限残留（审计实测）；后建子孙不在快照里照样自动加入。
+    //    普通组按成员名单，但已不存在的会话不放行（孤儿节点隔离）。
     for g in groups {
-        let tree_members: Vec<String> = match &g.tree_root {
-            Some(root) => subtree_of(parents, root),
-            None => Vec::new(),
-        };
-        let in_group = g.members.iter().any(|m| m == session_id)
-            || tree_members.iter().any(|m| m == session_id);
-        if in_group {
-            scope.full.extend(g.members.iter().cloned());
-            scope.full.extend(tree_members);
+        match &g.tree_root {
+            Some(root) => {
+                let tree_members = subtree_of(parents, root);
+                if tree_members.iter().any(|m| m == session_id) {
+                    scope.full.extend(tree_members);
+                }
+            }
+            None => {
+                if g.members.iter().any(|m| m == session_id) {
+                    scope.full.extend(
+                        g.members
+                            .iter()
+                            .filter(|m| parents.contains_key(*m))
+                            .cloned(),
+                    );
+                }
+            }
         }
     }
     // 3. 子孙关键记忆下行汇总（默认开，可关）

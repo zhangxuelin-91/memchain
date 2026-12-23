@@ -16,6 +16,8 @@ export interface FreeProviderPreset {
   freeOnly: boolean;
   verifiedAt: string;
   status: 'active' | 'retired';
+  /** 旧版预设 id（已添加的同家提供商按别名认，不重复添加） */
+  aliases?: string[];
 }
 
 export const FREE_PRESETS: FreeProviderPreset[] = [
@@ -44,7 +46,7 @@ export const FREE_PRESETS: FreeProviderPreset[] = [
     freeOnly: false, verifiedAt: '2026-12-23', status: 'active',
   },
   {
-    id: 'gemini', name: 'Google Gemini 免费层', category: 'free',
+    id: 'google', aliases: ['gemini'], name: 'Google Gemini 免费层', category: 'free',
     baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai',
     quotaNote: 'Flash/Flash-Lite 有免费额，长上下文强；限额按项目计',
     keyNote: 'AI Studio 创建 key',
@@ -90,7 +92,9 @@ export function defaultPickedModels(
 ): string[] {
   const cur = new Set(current);
   if (preset?.freeOnly) {
-    return [...new Set([...cur, ...fetched.filter(isFreeModelId)])];
+    // 只勾免费：已选里的付费模型一并取消（旧勾选/手填也不能混进来误扣费）
+    return [...new Set([...[...cur].filter(isFreeModelId),
+      ...fetched.filter(isFreeModelId)])];
   }
   return fetched.length <= 10 ? [...new Set([...cur, ...fetched])] : [...cur];
 }
@@ -106,6 +110,15 @@ export interface ModelHealth {
   /** 熔断冷却截止（429/5xx 后短暂跳过） */
   cooldownUntil: number;
   lastError: string;
+  /** 连续失败次数（成功清零）；旧账本无此字段时按冷却状态推断 */
+  streak?: number;
+}
+
+/** 错误文本进账本前打码：上游报错偶尔回显 Authorization/密钥，不能落 localStorage */
+export function redactSecrets(text: string): string {
+  return text
+    .replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer ••••')
+    .replace(/\b(sk-[A-Za-z0-9_-]{8,}|AIza[A-Za-z0-9_-]{10,}|gsk_[A-Za-z0-9_-]{8,}|xai-[A-Za-z0-9_-]{8,})\b/g, '••••');
 }
 
 const HEALTH_KEY = 'memchain-model-health-v1';
@@ -123,7 +136,21 @@ function lsSet(k: string, v: unknown): void {
 
 export function loadHealth(): Record<string, ModelHealth> {
   const raw = lsJson<Record<string, ModelHealth>>(HEALTH_KEY, {});
-  return raw && typeof raw === 'object' ? raw : {};
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  // 账本被旧版/手改写坏时逐项清洗，NaN 不能污染健康分排序
+  const num = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : 0);
+  const out: Record<string, ModelHealth> = {};
+  for (const [slot, h] of Object.entries(raw)) {
+    if (!h || typeof h !== 'object') continue;
+    out[slot] = {
+      slot, ok: num(h.ok), fail: num(h.fail),
+      lastOkAt: num(h.lastOkAt), lastFailAt: num(h.lastFailAt),
+      cooldownUntil: num(h.cooldownUntil),
+      lastError: typeof h.lastError === 'string' ? h.lastError.slice(0, 160) : '',
+      streak: typeof h.streak === 'number' ? num(h.streak) : undefined,
+    };
+  }
+  return out;
 }
 
 export function recordHealth(slot: string, ok: boolean, error = ''): ModelHealth {
@@ -134,10 +161,15 @@ export function recordHealth(slot: string, ok: boolean, error = ''): ModelHealth
   const now = Date.now();
   if (ok) {
     cur.ok += 1; cur.lastOkAt = now; cur.cooldownUntil = 0; cur.lastError = '';
+    cur.streak = 0;
   } else {
-    cur.fail += 1; cur.lastFailAt = now; cur.lastError = error.slice(0, 160);
-    // 熔断：连续失败越多冷却越久，封顶 5 分钟；成功即清零
-    const streak = Math.min(5, cur.fail);
+    cur.fail += 1; cur.lastFailAt = now;
+    cur.lastError = redactSecrets(error).slice(0, 160);
+    // 熔断按连续失败算（不是终身累计）：成功过一次后单次失败只冷却 15s，
+    // 不能因历史失败多就每次直接冷却数分钟
+    const prev = cur.streak ?? (cur.cooldownUntil > now ? 1 : 0);
+    cur.streak = prev + 1;
+    const streak = Math.min(5, cur.streak);
     cur.cooldownUntil = now + Math.min(300_000, 15_000 * 2 ** (streak - 1));
   }
   all[slot] = cur;
@@ -174,14 +206,24 @@ export function fallbackOrder(
   const rest = [...new Set(fallbacks)]
     .filter((s) => s && s !== primary && valid.has(s))
     .sort((a, b) => healthScore(health[b], now) - healthScore(health[a], now));
-  return primary && valid.has(primary) ? [primary, ...rest] : rest;
+  const chain = primary && valid.has(primary) ? [primary, ...rest] : rest;
+  // 冷却中的排到后面真跳过：主模型刚 429 进冷却时先走健康备用，
+  // 不每条消息都先撞一次限流；全在冷却时保持原序照常尝试（用户已发送）
+  const cooling = (slot: string) => (health[slot]?.cooldownUntil ?? 0) > now;
+  const warm = chain.filter((slot) => !cooling(slot));
+  return warm.length ? [...warm, ...chain.filter(cooling)] : chain;
 }
 
 /** 哪些错误值得切备用模型：限流/服务端/网络/超时；密钥错也切（换一家能救） */
 export function shouldFailover(status: number | undefined, reason?: string): boolean {
   if (reason === 'aborted') return false;
-  if (reason === 'network') return true;
-  if (status === undefined) return true;
-  return status === 401 || status === 403 || status === 404
-    || status === 408 || status === 429 || status >= 500;
+  // reason=network 是本机 sidecar 连不上/断流：备用模型走同一条本地链，
+  // 逐个试只会把全部备用打进冷却、拖慢报错，不切换
+  if (reason === 'network') return false;
+  // 主提供商未配置/无地址/无密钥（core 标 provider_config）：换备用能救
+  if (reason === 'provider_config') return true;
+  if (status === undefined || status === 0) return false;
+  return status === 401 || status === 402 || status === 403 || status === 404
+    || status === 408 || status === 409 || status === 425
+    || status === 429 || status >= 500;
 }

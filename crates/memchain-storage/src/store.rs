@@ -940,6 +940,32 @@ impl Store {
         )
     }
 
+    /// 作用域内最近节点：先按会话过滤再截断。检索语料若先取全库
+    /// 最近 4000 再按作用域筛，别会话的新节点会把本会话的旧记忆
+    /// 挤出语料（漏召回，审计确认）；上限只应作用于作用域内部。
+    /// session_ids 为空返回空（不退回全局）。
+    pub fn list_nodes_for_sessions(&self, session_ids: &[String], limit: i64) -> Result<Vec<Node>> {
+        if session_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let placeholders = vec!["?"; session_ids.len()].join(",");
+        let sql = format!(
+            "SELECT {NODE_COLS} FROM nodes WHERE session_id IN ({placeholders})
+             ORDER BY created DESC LIMIT ?"
+        );
+        let mut params: Vec<rusqlite::types::Value> = session_ids
+            .iter()
+            .map(|s| rusqlite::types::Value::Text(s.clone()))
+            .collect();
+        params.push(rusqlite::types::Value::Integer(limit));
+        query_all(
+            &self.lock(),
+            &sql,
+            rusqlite::params_from_iter(params.iter()),
+            node_from_row,
+        )
+    }
+
     /// 全库最近节点（sidecar 节点列表默认 LIMIT 500、语料索引 LIMIT 4000；
     /// limit 负数表示不限，与 SQLite 语义一致）。
     pub fn list_nodes_recent(&self, limit: i64) -> Result<Vec<Node>> {
@@ -1342,6 +1368,44 @@ impl Store {
         )
     }
 
+    /// 作用域内记错（作用域会话的 + 无会话归属的）：先过滤再截断，
+    /// 别会话的记错不许把本会话的纠正挤出 2000 名额（纠正失效）。
+    /// session_ids 为空时只取无会话归属的。
+    pub fn list_mistakes_for_sessions(
+        &self,
+        session_ids: &[String],
+        limit: i64,
+    ) -> Result<Vec<Mistake>> {
+        if session_ids.is_empty() {
+            return query_all(
+                &self.lock(),
+                &format!(
+                    "SELECT {MISTAKE_COLS} FROM mistakes WHERE session_id IS NULL
+                     ORDER BY created DESC LIMIT ?1"
+                ),
+                params![limit],
+                mistake_from_row,
+            );
+        }
+        let placeholders = vec!["?"; session_ids.len()].join(",");
+        let sql = format!(
+            "SELECT {MISTAKE_COLS} FROM mistakes
+             WHERE session_id IS NULL OR session_id IN ({placeholders})
+             ORDER BY created DESC LIMIT ?"
+        );
+        let mut params: Vec<rusqlite::types::Value> = session_ids
+            .iter()
+            .map(|s| rusqlite::types::Value::Text(s.clone()))
+            .collect();
+        params.push(rusqlite::types::Value::Integer(limit));
+        query_all(
+            &self.lock(),
+            &sql,
+            rusqlite::params_from_iter(params.iter()),
+            mistake_from_row,
+        )
+    }
+
     /// 某节点的记错（idx_mistake_node 索引路径）。
     pub fn list_mistakes_by_node(&self, node_id: &str) -> Result<Vec<Mistake>> {
         query_all(
@@ -1698,6 +1762,62 @@ mod tests {
         assert!(store.get_node("n2").unwrap().is_none());
         assert_eq!(store.get_node("n3").unwrap().unwrap().parent, None);
         assert!(!store.delete_node("n2").unwrap());
+    }
+
+    #[test]
+    fn scoped_fetch_filters_before_limit() {
+        // 检索语料/记错先按作用域过滤再截断：别会话的新数据再多，
+        // 也挤不掉本会话的旧记忆与纠正（漏召回/纠正失效回归）。
+        let store = Store::open_in_memory().unwrap();
+        store
+            .upsert_session(&session("mine", "我的", 1, 1))
+            .unwrap();
+        store
+            .upsert_session(&session("other", "别家", 1, 1))
+            .unwrap();
+        store
+            .insert_node(&node("old-mine", "mine", "青岚计划预算旧记忆", 100))
+            .unwrap();
+        for i in 0..10 {
+            store
+                .insert_node(&node(
+                    &format!("other-{i}"),
+                    "other",
+                    "别会话新节点",
+                    1000 + i,
+                ))
+                .unwrap();
+        }
+        let got = store
+            .list_nodes_for_sessions(&["mine".to_string()], 3)
+            .unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].id, "old-mine");
+        assert!(store.list_nodes_for_sessions(&[], 3).unwrap().is_empty());
+
+        let mk = |id: &str, sid: Option<&str>, created: i64| Mistake {
+            id: id.to_string(),
+            node_id: None,
+            session_id: sid.map(|s| s.to_string()),
+            wrong: format!("错{id}"),
+            correct: format!("对{id}"),
+            source: "手动".to_string(),
+            created,
+        };
+        store
+            .insert_mistake(&mk("mk-mine", Some("mine"), 100))
+            .unwrap();
+        store.insert_mistake(&mk("mk-global", None, 90)).unwrap();
+        for i in 0..10 {
+            store
+                .insert_mistake(&mk(&format!("mk-other-{i}"), Some("other"), 1000 + i))
+                .unwrap();
+        }
+        let got = store
+            .list_mistakes_for_sessions(&["mine".to_string()], 3)
+            .unwrap();
+        let ids: Vec<&str> = got.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, ["mk-mine", "mk-global"]);
     }
 
     #[test]

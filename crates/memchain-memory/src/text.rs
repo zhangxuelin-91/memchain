@@ -332,19 +332,112 @@ pub(crate) fn numbers_key(t: &str) -> String {
     nums.join(",")
 }
 
-/// 近重复判定：数字/金额不同 = 不同事实，绝不去重；否则分词集合
-/// （长度 > 1）重合率 >= 0.9 视为近重复。
-pub fn near_dup(a: &str, b: &str) -> bool {
-    if numbers_key(a) != numbers_key(b) {
-        return false;
+/// 中文数字/日期/否定等「值槽位」多重集：长模板只改一个值时
+/// 分词重合率仍 >0.9，靠它判定不同事实（预算三千五→二千、
+/// 下周五→下下周五、要→不要），否则更新被提炼去重吞掉、
+/// 检索永远只有旧版（审计实测 extract 建 0 节点）。
+fn value_slots_key(t: &str) -> String {
+    const ZH_NUM: &str = "零一二三四五六七八九十百千万亿两点";
+    const DATE_WORDS: &[&str] = &[
+        "下下周",
+        "下周",
+        "本周",
+        "上周",
+        "明天",
+        "后天",
+        "昨天",
+        "今天",
+        "月底",
+        "月初",
+        "年底",
+        "年初",
+        "周一",
+        "周二",
+        "周三",
+        "周四",
+        "周五",
+        "周六",
+        "周日",
+        "星期一",
+        "星期二",
+        "星期三",
+        "星期四",
+        "星期五",
+        "星期六",
+        "星期日",
+    ];
+    const NEG_WORDS: &[&str] = &["不要", "不能", "禁止", "取消", "没有", "不许", "拒绝"];
+    let mut slots: Vec<String> = Vec::new();
+    // 中文数字连续串（至少两字，或带量级字；单个「一/十」太常见不计）
+    let chars: Vec<char> = t.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if ZH_NUM.contains(chars[i]) {
+            let start = i;
+            while i < chars.len() && ZH_NUM.contains(chars[i]) {
+                i += 1;
+            }
+            if i - start >= 2 {
+                slots.push(chars[start..i].iter().collect());
+            }
+        } else {
+            i += 1;
+        }
     }
+    for w in DATE_WORDS.iter().chain(NEG_WORDS.iter()) {
+        // 长词优先计数后抹掉，避免「下下周」同时计出「下周」
+        let mut rest = t.to_string();
+        let mut count = 0;
+        while let Some(at) = rest.find(w) {
+            count += 1;
+            rest.replace_range(at..at + w.len(), " ");
+        }
+        for _ in 0..count {
+            slots.push(w.to_string());
+        }
+        // 日期/否定词的抹除只在本词内防重复计数，跨词不共享 rest：
+        // 「下下周」计 1 次下下周 + 1 次下周，两边同口径仍可比。
+    }
+    slots.sort();
+    slots.join(",")
+}
+
+/// 属性-值对是否冲突：同主体（或主体皆空）同归一属性、值不同
+/// = 同一事实的新旧版（负责人陈晓峰→刘思远），绝不去重。
+fn attr_value_conflict(a: &str, b: &str) -> bool {
+    let pa = crate::doc::extract_pairs(a);
+    let pb = crate::doc::extract_pairs(b);
+    pa.iter().any(|x| {
+        pb.iter().any(|y| {
+            crate::query::canon_attr(&x.attr) == crate::query::canon_attr(&y.attr)
+                && (x.subject == y.subject || x.subject.is_empty() || y.subject.is_empty())
+                && x.value != y.value
+                // 值互为前缀多半是抽取长度差异（陈晓峰 vs 陈晓峰后续），不算冲突
+                && !x.value.starts_with(&y.value)
+                && !y.value.starts_with(&x.value)
+        })
+    })
+}
+
+/// 近重复判定：数字/金额/中文数值/日期/否定/属性值不同 = 不同
+/// 事实，绝不去重；否则分词集合（长度 > 1）重合率 >= 0.9
+/// 视为近重复。
+pub fn near_dup(a: &str, b: &str) -> bool {
     let set_a: HashSet<String> = tokenize(a).into_iter().filter(|t| js_len(t) > 1).collect();
     let set_b: HashSet<String> = tokenize(b).into_iter().filter(|t| js_len(t) > 1).collect();
     if set_a.is_empty() || set_b.is_empty() {
         return norm_text(a) == norm_text(b);
     }
     let inter = set_a.iter().filter(|t| set_b.contains(*t)).count();
-    inter as f64 / set_a.len().min(set_b.len()) as f64 >= 0.9
+    if inter as f64 / set_a.len().min(set_b.len()) as f64 >= 0.9 {
+        // 高重合才查值槽位/属性值冲突（提炼时逐条比对，省无谓抽取）：
+        // 值不同是更新不是重复，绝不去重
+        numbers_key(a) == numbers_key(b)
+            && value_slots_key(a) == value_slots_key(b)
+            && !attr_value_conflict(a, b)
+    } else {
+        false
+    }
 }
 
 #[cfg(test)]

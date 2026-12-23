@@ -191,6 +191,10 @@ export default function TeamPanel() {
   const roomKeyRef = useRef('');
   const handledTransferRef = useRef('');
   const profileSigRef = useRef('');
+  const profileRetryRef = useRef(0);
+  // 聊天在途文本集合：连按回车/双击发送时输入框状态还没
+  // 清空，同一句会以不同 id 发两次；同文本在途只发一次。
+  const sendingChatRef = useRef(new Set<string>());
   // 已导入标记持久化：组件重挂/刷新后不重复导入同一镜像对话
   const [imported, setImported] = useState<Set<string>>(() => {
     try {
@@ -381,8 +385,17 @@ export default function TeamPanel() {
     const sig = profileSignature(profile);
     if (sig === profileSigRef.current) return;
     profileSigRef.current = sig;
-    void pushEvent('profile', profile).catch(() => {
-      profileSigRef.current = ''; // 失败下轮变化/重连再发
+    void pushEvent('profile', profile).then(() => {
+      profileRetryRef.current = 0;
+    }).catch(() => {
+      // 失败退避重试（队长机短暂离线时资料不能永远不发：
+      // 模型不变就没有下一次变化触发）。最多重试 12 次
+      // 约一分钟，之后等下一次资料变化/重连再发。
+      profileSigRef.current = '';
+      if (profileRetryRef.current < 12) {
+        profileRetryRef.current += 1;
+        setTimeout(() => profileDebounce.current.call(), 5_000);
+      }
     });
   }, 800));
   useEffect(() => {
@@ -557,6 +570,11 @@ export default function TeamPanel() {
   const sendChat = async (retry?: TeamChatMsg) => {
     const text = (retry?.text ?? chatText).trim();
     if (!text || !s.team) return;
+    // 同文本在途防重复（连按回车）；重试走原 id 不受此限
+    if (!retry) {
+      if (sendingChatRef.current.has(text)) return;
+      sendingChatRef.current.add(text);
+    }
     const msg: TeamChatMsg = retry
       ? { ...retry, pending: true, failed: false }
       : {
@@ -573,6 +591,8 @@ export default function TeamPanel() {
       setPendingChat((prev) => prev.map(
         (m) => (m.id === msg.id ? { ...m, pending: false, failed: true } : m)));
       setError(`聊天没发出去：${errText(e)}。点消息旁「重试」再发。`);
+    } finally {
+      if (!retry) sendingChatRef.current.delete(text);
     }
   };
 

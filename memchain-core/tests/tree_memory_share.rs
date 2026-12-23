@@ -66,13 +66,43 @@ fn tree_memory_sharing_contract() {
     h.session("s", Some("p"));
     h.session("other", None);
     let q = "青岚工程预算地点负责人里程碑";
-    h.node("p", "TAG 关键点", 80, "青岚工程的预算是父级专属一千元，团队确认记录在案。");
-    h.node("c", "TAG 关键点", 80, "青岚工程的地点是子级专属二号楼，团队确认记录在案。");
-    h.node("g", "TAG 关键点", 80, "青岚工程的负责人是孙级专属赵六，团队确认记录在案。");
+    h.node(
+        "p",
+        "TAG 关键点",
+        80,
+        "青岚工程的预算是父级专属一千元，团队确认记录在案。",
+    );
+    h.node(
+        "c",
+        "TAG 关键点",
+        80,
+        "青岚工程的地点是子级专属二号楼，团队确认记录在案。",
+    );
+    h.node(
+        "g",
+        "TAG 关键点",
+        80,
+        "青岚工程的负责人是孙级专属赵六，团队确认记录在案。",
+    );
     // 孙的普通片段：不该下行汇总到父/祖父
-    h.node("g", "RAG 语义点", 30, "青岚工程的里程碑是孙级片段演示日，随手记的备忘。");
-    h.node("s", "TAG 关键点", 80, "青岚工程的预算复核是兄弟专属王五，团队确认记录在案。");
-    h.node("other", "TAG 关键点", 80, "青岚工程的预算是树外专属钱七，团队确认记录在案。");
+    h.node(
+        "g",
+        "RAG 语义点",
+        30,
+        "青岚工程的里程碑是孙级片段演示日，随手记的备忘。",
+    );
+    h.node(
+        "s",
+        "TAG 关键点",
+        80,
+        "青岚工程的预算复核是兄弟专属王五，团队确认记录在案。",
+    );
+    h.node(
+        "other",
+        "TAG 关键点",
+        80,
+        "青岚工程的预算是树外专属钱七，团队确认记录在案。",
+    );
 
     // 1) 孙向上继承：见祖父+父+自己，不见兄弟分支/树外
     let b = h.search_bodies(q, "g");
@@ -160,7 +190,12 @@ fn tree_memory_sharing_contract() {
 
     // 5) 共享后新建的孙对话自动加入（不在建组快照里）
     h.session("g2", Some("s"));
-    h.node("g2", "RAG 语义点", 30, "青岚工程的里程碑是后建孙级李四，团队确认记录在案。");
+    h.node(
+        "g2",
+        "RAG 语义点",
+        30,
+        "青岚工程的里程碑是后建孙级李四，团队确认记录在案。",
+    );
     let b = h.search_bodies(q, "c");
     assert!(b.contains("后建孙级"), "后建子孙自动加入整棵树共享: {b}");
     let b = h.search_bodies(q, "g2");
@@ -171,7 +206,9 @@ fn tree_memory_sharing_contract() {
 
     // 6) 取消整棵树共享：回落默认（继承+关键点汇总），兄弟再隔离
     let gid = group["id"].as_str().unwrap().to_string();
-    h.core.call(json!({ "op": "share.delete", "id": gid })).expect_ok();
+    h.core
+        .call(json!({ "op": "share.delete", "id": gid }))
+        .expect_ok();
     let b = h.search_bodies(q, "s");
     assert!(
         !b.contains("子级专属") && b.contains("父级专属"),
@@ -184,6 +221,12 @@ fn tree_memory_sharing_contract() {
     );
 
     // 7) 无子对话整棵树共享如实报错
-    let r = h.core.op_body("share.organize", json!({ "treeRootId": "other" }));
-    assert!(!r.ok() && r.hint().contains("还没有子对话"), "无子对话报错: {}", r.body);
+    let r = h
+        .core
+        .op_body("share.organize", json!({ "treeRootId": "other" }));
+    assert!(
+        !r.ok() && r.hint().contains("还没有子对话"),
+        "无子对话报错: {}",
+        r.body
+    );
 }

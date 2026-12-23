@@ -28,6 +28,8 @@ interface FormState {
   fetched: string[] | null;
   /** 免费预设：拉取后只勾免费模型 */
   freeOnly?: boolean;
+  /** 免费预设的官方 key 申请页（表单里给链接，不用自己搜） */
+  signupUrl?: string;
 }
 
 const blankForm = (mode: 'catalog' | 'custom'): FormState => ({
@@ -135,8 +137,12 @@ export default function ProviderSettings() {
       s.showNotice(`${preset.name}：${preset.quotaNote}。${preset.keyNote}`);
       return;
     }
-    const existing = s.providers.find((p) => p.id === preset.id);
-    if (existing) { openEdit(existing); return; }
+    const existing = s.providers.find((p) => p.id === preset.id
+      || (preset.aliases ?? []).includes(p.id));
+    if (existing) {
+      openEdit(existing, { freeOnly: preset.freeOnly, signupUrl: preset.signupUrl });
+      return;
+    }
     lastSig.current = '';
     setCancelArmed(false); setError(null); setConn(null); setShowKey(false);
     const inCatalog = (CATALOG_IDS as readonly string[]).includes(preset.id);
@@ -146,6 +152,7 @@ export default function ProviderSettings() {
       customId: inCatalog ? '' : preset.id,
       name: preset.name, baseUrl: preset.baseUrl, apiKey: '',
       modelsText: '', fetched: null, freeOnly: preset.freeOnly,
+      signupUrl: preset.signupUrl,
     };
     formBaseline.current = formSig(f);
     setForm(f);
@@ -169,6 +176,12 @@ export default function ProviderSettings() {
       apiKey: keep?.apiKey ?? '',
       modelsText: keep?.modelsText?.trim() ? keep.modelsText : p.models.join(', '),
       fetched: keep?.fetched ?? null,
+      // 从免费预设/重复添加转编辑时保留「只勾免费」意图，
+      // 否则编辑 OpenRouter 再拉取会把付费模型也勾上
+      freeOnly: keep?.freeOnly,
+      signupUrl: keep?.signupUrl
+        ?? FREE_PRESETS.find((x) => x.id === p.id
+          || (x.aliases ?? []).includes(p.id))?.signupUrl,
     };
     // 转编辑带过来的已填内容仍是未保存输入：基线按已存配置算，
     // 带过来的地址/密钥/模型与已存不同就照样算 dirty
@@ -221,10 +234,12 @@ export default function ProviderSettings() {
     if (base && !/^https?:\/\/[^\s/]+/.test(base)) {
       return 'API 地址格式不对：填完整的 http(s) 地址，如 https://api.example.com/v1';
     }
-    if (form.mode !== 'custom') return null;
-    if (!formId) return '先填提供商 ID，再测试连接或拉取模型。';
-    if (!base && !editing?.baseUrl)
-      return '先填 API 地址，再测试连接或拉取模型。';
+    if (form.mode === 'custom' && !formId)
+      return '先填提供商 ID，再测试连接或拉取模型。';
+    // 目录提供商也不是都有内置地址（Cloudflare 要带 Account ID 的地址）：
+    // 没地址时本地先拦，不发注定失败的请求、更不拿 key 去试错地址
+    if (!base && !knownBase && !editing?.baseUrl)
+      return '先填 API 地址，再测试连接或拉取模型（该提供商没有内置地址，如 Cloudflare 需填带 Account ID 的完整地址）。';
     return null;
   };
 
@@ -279,9 +294,14 @@ export default function ProviderSettings() {
         form.freeOnly ? { freeOnly: true } as FreeProviderPreset : null,
         models, [...cur]);
       set({ fetched: models, modelsText: merged.join(', ') });
-      setConn({ text: models.length <= 10
-        ? `${auto ? '已自动拉取' : '已拉取'} ${models.length} 个模型，取消勾选不需要的再保存`
-        : `已拉取 ${models.length} 个模型，勾选要用的再保存（也可点全选）` });
+      setConn({ text: form.freeOnly
+        ? (merged.length
+          ? `已拉取 ${models.length} 个模型，只勾了 ${merged.length} 个免费模型（付费的没勾，不会误扣费）`
+          : `已拉取 ${models.length} 个模型，但没有免费模型可勾（付费模型未自动勾选）；确认要付费使用再手动勾选`)
+        : models.length <= 10
+          ? `${auto ? '已自动拉取' : '已拉取'} ${models.length} 个模型，取消勾选不需要的再保存`
+          : `已拉取 ${models.length} 个模型，勾选要用的再保存（也可点全选）`,
+        bad: !!form.freeOnly && merged.length === 0 });
     } catch (e) {
       if (stale()) {
         if (sigChanged() && key === formKeyRef.current) {
@@ -334,10 +354,15 @@ export default function ProviderSettings() {
       }
       lastSig.current = `${formId}|${form.baseUrl}|${form.apiKey}`;
       const cur = new Set(splitModels(form.modelsText));
-      set({ fetched: r.models, modelsText: defaultPickedModels(
+      const merged = defaultPickedModels(
         form.freeOnly ? { freeOnly: true } as FreeProviderPreset : null,
-        r.models, [...cur]).join(', ') });
-      setConn({ text: r.hint });
+        r.models, [...cur]);
+      set({ fetched: r.models, modelsText: merged.join(', ') });
+      setConn({
+        text: r.hint + (form.freeOnly && !merged.length
+          ? '；但没有免费模型可勾（付费模型未自动勾选）' : ''),
+        bad: !!form.freeOnly && !merged.length,
+      });
       s.showNotice(r.hint);
     } catch (e) {
       if (!stale()) setConn({ text: errText(e), bad: true });
@@ -358,7 +383,8 @@ export default function ProviderSettings() {
   const autoPick = form ? formId : '';
   useEffect(() => {
     if (!form || autoKey.trim().length < 8) return;
-    if (form.mode === 'custom' && !autoBase.trim()) return;
+    if (!autoBase.trim() && !CATALOG_BASE[autoPick.toLowerCase()]
+      && !s.providers.find((p) => p.id === form.editingId)?.baseUrl) return;
     const t = setTimeout(() => void fetchRef.current(true), 900);
     return () => clearTimeout(t);
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -484,7 +510,7 @@ export default function ProviderSettings() {
     setShowKey(false);
     setConn(null);
     setError(null);
-    set({ mode, fetched: null, apiKey: '', modelsText: '', baseUrl: '', name: '', customId: '' });
+    set({ mode, fetched: null, apiKey: '', modelsText: '', baseUrl: '', name: '', customId: '', freeOnly: false, signupUrl: undefined });
     lastSig.current = '';
   };
 
@@ -561,7 +587,7 @@ export default function ProviderSettings() {
               <button key={preset.id} className="chip-btn"
                 title={`${preset.quotaNote}。${preset.keyNote}${preset.privacyNote ? '。' + preset.privacyNote : ''}`}
                 onClick={() => openPreset(preset)}>
-                {preset.name}{s.providers.some((p) => p.id === preset.id) ? ' ✓' : ''}
+                {preset.name}{s.providers.some((p) => p.id === preset.id || (preset.aliases ?? []).includes(p.id)) ? ' ✓' : ''}
               </button>
             ))}
           </div>
@@ -644,11 +670,11 @@ export default function ProviderSettings() {
                     if (form.apiKey || form.modelsText) {
                       setConn({ text: '已切换提供商，之前填的密钥和模型已清空，填这个提供商的密钥后会自动拉取模型' });
                       lastSig.current = '';
-                      set({ pick: e.target.value, fetched: null, apiKey: '', modelsText: '', baseUrl: '', name: '' });
+                      set({ pick: e.target.value, fetched: null, apiKey: '', modelsText: '', baseUrl: '', name: '', freeOnly: false, signupUrl: undefined });
                     } else {
                       setConn(null);
                       lastSig.current = '';
-                      set({ pick: e.target.value, fetched: null, modelsText: '', baseUrl: '', name: '' });
+                      set({ pick: e.target.value, fetched: null, modelsText: '', baseUrl: '', name: '', freeOnly: false, signupUrl: undefined });
                     }
                   }}
                 >
@@ -717,6 +743,10 @@ export default function ProviderSettings() {
           </div>
           <div className={`mp-conn${conn?.bad ? ' bad' : ''}`}>
             {conn?.text ?? '填入 API 密钥后会自动拉取模型，也可以点「测试连接」先验密钥'}
+            {form.signupUrl && (
+              <> <a href={form.signupUrl} target="_blank" rel="noreferrer noopener">
+                打开官网申请/查看 key</a></>
+            )}
           </div>
           {form.fetched && (
             <div className="mp-fetched">

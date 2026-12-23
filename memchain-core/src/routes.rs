@@ -328,8 +328,9 @@ fn resolve_provider(
     let p = match store.get_provider(provider_id) {
         Ok(Some(p)) => p,
         Ok(None) => {
-            return Err(http_err(
+            return Err(http_err_reason(
                 400,
+                "provider_config",
                 format!("提供商 {provider_id} 未配置：先到设置 → 模型添加"),
             ))
         }
@@ -346,7 +347,11 @@ fn resolve_provider(
             let base = client.base_url().to_string();
             Ok((p, client, base))
         }
-        Err(e) => Err(http_err(e.status_code() as i64, e.to_string())),
+        Err(e) => Err(http_err_reason(
+            e.status_code() as i64,
+            "provider_config",
+            e.to_string(),
+        )),
     }
 }
 
@@ -392,10 +397,7 @@ pub(crate) fn descendant_summary_off(store: &Store) -> Vec<String> {
     }
 }
 
-pub(crate) fn save_descendant_summary_off(
-    store: &Store,
-    off: &[String],
-) -> Result<(), Json> {
+pub(crate) fn save_descendant_summary_off(store: &Store, off: &[String]) -> Result<(), Json> {
     let state = Json::Obj(vec![(
         "descendantSummaryOff".into(),
         Json::Arr(off.iter().cloned().map(Json::Str).collect()),
@@ -465,9 +467,7 @@ fn memory_scope_of(
                 })
                 .unwrap_or_default(),
             tree_root: if g.get("kind").and_then(|v| v.as_str()) == Some("tree") {
-                g.get("rootId")
-                    .filter(|v| truthy(v))
-                    .map(|v| js_string(v))
+                g.get("rootId").filter(|v| truthy(v)).map(|v| js_string(v))
             } else {
                 None
             },
@@ -477,10 +477,7 @@ fn memory_scope_of(
         .iter()
         .any(|id| id == session_id);
     Some(memchain_memory::resolve_scope(
-        &by_id,
-        &groups,
-        session_id,
-        summary_on,
+        &by_id, &groups, session_id, summary_on,
     ))
 }
 
@@ -651,8 +648,19 @@ fn search_memory_db(
     scope: Option<memchain_memory::MemoryScope>,
     mode: &str,
 ) -> Result<SearchOutcome, Json> {
-    let all = store.list_nodes_recent(4000).map_err(store_err)?;
-    // full 会话全量、key_only 会话（子孙下行汇总）只放关键记忆
+    // 先按作用域取数再截断 4000：全库最近 4000 里别会话的新节点
+    // 会把本会话旧记忆挤出语料（漏召回）；无作用域（全局控制台
+    // 检索）才取全库最近。full 全量、key_only 只放关键记忆。
+    let all = match &scope {
+        Some(scope) => {
+            let mut ids: Vec<String> = scope.session_ids().into_iter().collect();
+            ids.sort();
+            store
+                .list_nodes_for_sessions(&ids, 4000)
+                .map_err(store_err)?
+        }
+        None => store.list_nodes_recent(4000).map_err(store_err)?,
+    };
     let nodes: Vec<StoreNode> = match &scope {
         Some(scope) => all
             .into_iter()
@@ -679,20 +687,28 @@ fn search_memory_db(
     for kids in children_of.values_mut() {
         kids.sort_by_key(|id| nodes[by_id[id]].created);
     }
-    let mistakes: Vec<Mistake> = store
-        .list_mistakes(2000)
-        .map_err(store_err)?
-        .into_iter()
-        .map(|m| Mistake {
-            id: m.id,
-            node_id: m.node_id,
-            session_id: m.session_id,
-            wrong: m.wrong,
-            correct: m.correct,
-            source: m.source,
-            created: m.created,
-        })
-        .collect();
+    // 记错同样先按作用域过滤再截断，别会话记错不挤占本会话纠正
+    let mistakes: Vec<Mistake> = match &scope {
+        Some(scope) => {
+            let mut ids: Vec<String> = scope.session_ids().into_iter().collect();
+            ids.sort();
+            store
+                .list_mistakes_for_sessions(&ids, 2000)
+                .map_err(store_err)?
+        }
+        None => store.list_mistakes(2000).map_err(store_err)?,
+    }
+    .into_iter()
+    .map(|m| Mistake {
+        id: m.id,
+        node_id: m.node_id,
+        session_id: m.session_id,
+        wrong: m.wrong,
+        correct: m.correct,
+        source: m.source,
+        created: m.created,
+    })
+    .collect();
     let engine_nodes: Vec<Node> = nodes
         .iter()
         .map(|nd| Node {
@@ -1951,15 +1967,22 @@ fn voice_hotwords_db(store: &Store, b: &Json) -> Vec<String> {
             }
         }
         let scope = memory_scope_of(store, Some(sid));
-        if let Ok(nodes) = store.list_nodes_recent(300) {
+        // 作用域内取最近 300，别会话新节点不挤占本会话热词来源
+        let scoped_nodes = match &scope {
+            Some(sc) => {
+                let mut ids: Vec<String> = sc.session_ids().into_iter().collect();
+                ids.sort();
+                store.list_nodes_for_sessions(&ids, 300)
+            }
+            None => store.list_nodes_recent(300),
+        };
+        if let Ok(nodes) = scoped_nodes {
             let scoped: Vec<&StoreNode> = nodes
                 .iter()
                 .filter(|nd| {
                     scope
                         .as_ref()
-                        .map(|sc| {
-                            sc.contains_node(&nd.session_id, &nd.kind, nd.score)
-                        })
+                        .map(|sc| sc.contains_node(&nd.session_id, &nd.kind, nd.score))
                         .unwrap_or(true)
                 })
                 .take(40)
@@ -2201,10 +2224,30 @@ fn probe_from_body(store: &Store, cred_path: &str, b: &Json) -> memchain_model::
     let provider_id = pick_str_or_empty(&Json::Null, b, "providerId");
     if !provider_id.is_empty() {
         if let Ok(Some(p)) = store.get_provider(&provider_id) {
+            let stored_base = memchain_model::base_url_of(&provider_id, &p.base_url);
             if base.is_empty() {
-                base = memchain_model::base_url_of(&provider_id, &p.base_url);
+                base = stored_base.clone();
             }
             if key.is_empty() {
+                // 防密钥发错家：表单地址与已存地址不同时，绝不把已存
+                // 密钥发到新地址试拉（粘错/被诱导填的地址会偷走 key）；
+                // 要测新地址必须在表单里填新密钥
+                if !stored_base.is_empty()
+                    && base.trim_end_matches('/') != stored_base.trim_end_matches('/')
+                {
+                    return memchain_model::ProbeOutcome {
+                        ok: false,
+                        status: 400,
+                        reason: Some("base_changed".to_string()),
+                        hint: Some(
+                            "API 地址已改动：为防已存密钥发错家，这次没有用旧密钥试拉新地址。确认新地址无误后，在表单里重新填密钥再测试/拉取。"
+                                .to_string(),
+                        ),
+                        models: Vec::new(),
+                        base_url: base,
+                        latency_ms: None,
+                    };
+                }
                 key = provider_key(cred_path, &provider_id);
             }
         }
@@ -2304,9 +2347,7 @@ fn parse_chat_scope(b: &Json) -> Result<Option<(Vec<String>, Vec<String>)>, Stri
         None | Some(Json::Null) => return Ok(None),
         Some(v @ Json::Obj(_)) => v,
         Some(_) => {
-            return Err(
-                "作用域 scope 形状不对：应为 {mcp:[名称], skills:[名称]}".to_string(),
-            )
+            return Err("作用域 scope 形状不对：应为 {mcp:[名称], skills:[名称]}".to_string())
         }
     };
     let names = |key: &str| -> Result<Vec<String>, String> {
@@ -2355,8 +2396,7 @@ fn chat_scope_system(
         return Ok(None);
     }
     let mut parts: Vec<String> = vec![
-        "以下是本会话作用域内启用的能力（未启用的 MCP/Skill 不在此列，不要声称能用）："
-            .to_string(),
+        "以下是本会话作用域内启用的能力（未启用的 MCP/Skill 不在此列，不要声称能用）：".to_string(),
     ];
     if !skills.is_empty() {
         let home = std::env::var("HOME")
@@ -2377,8 +2417,9 @@ fn chat_scope_system(
                     "本会话作用域启用了没检测到的 Skill「{name}」：到插件 → Skill 检测导入确认它在本机，或在对话右键 Skill 作用域里关掉它再发送"
                 ));
             };
-            let text = std::fs::read_to_string(sk.path.join("SKILL.md"))
-                .map_err(|e| format!("Skill「{name}」的 SKILL.md 读不了（{e}），检查该目录后重试"))?;
+            let text = std::fs::read_to_string(sk.path.join("SKILL.md")).map_err(|e| {
+                format!("Skill「{name}」的 SKILL.md 读不了（{e}），检查该目录后重试")
+            })?;
             // 单个 ≤6000 字、总计 ≤16000 字，防作用域把上下文撑爆
             let budget = 6000usize.min(16000usize.saturating_sub(total));
             if budget == 0 {
@@ -2443,6 +2484,17 @@ pub(crate) fn handle_chat_send(req: &Json, emit: &mut dyn FnMut(Json)) -> Json {
                 ("hint".into(), s(hint)),
             ],
         )
+    };
+    let pre_err_reason = |status: i64, hint: String, reason: Option<String>| {
+        let mut pairs = vec![
+            ("ok".into(), Json::Bool(false)),
+            ("phase".into(), s("pre")),
+            ("hint".into(), s(hint)),
+        ];
+        if let Some(r) = reason {
+            pairs.push(("reason".into(), s(r)));
+        }
+        http_body(status, pairs)
     };
     let (provider_id, model) = resolve_slot(req, &b);
     let (provider_id, model) = match (provider_id, model) {
@@ -2529,12 +2581,22 @@ pub(crate) fn handle_chat_send(req: &Json, emit: &mut dyn FnMut(Json)) -> Json {
                                 Some("superseded") => "·旧版已被更新取代",
                                 _ => "",
                             };
+                            // 纠正标注与拦截标注都要进注入：被拦截的旧
+                            // 节点若只带正文喂给模型，等于把错误说法
+                            // 原样当记忆（纠正失效），必须明说正确版。
                             let corr = match h.get("correction") {
                                 Some(c) => format!(
                                     "（记错本：曾记错「{}」，已纠正为下行内容，不要再用旧说法）",
                                     c.get("wrong").and_then(|v| v.as_str()).unwrap_or("")
                                 ),
-                                None => String::new(),
+                                None => match h.get("mistakeBlocked") {
+                                    Some(c) => format!(
+                                        "（记错本拦截：此条含已纠正的错误说法「{}」，正确是「{}」，不要用此条旧说法）",
+                                        c.get("wrong").and_then(|v| v.as_str()).unwrap_or(""),
+                                        c.get("correct").and_then(|v| v.as_str()).unwrap_or("")
+                                    ),
+                                    None => String::new(),
+                                },
                             };
                             let source = session_title(
                                 store,
@@ -2586,7 +2648,11 @@ pub(crate) fn handle_chat_send(req: &Json, emit: &mut dyn FnMut(Json)) -> Json {
             .or_else(|| prepared.get("hint").and_then(|v| v.as_str()))
             .unwrap_or("模型调用失败")
             .to_string();
-        return pre_err(status, hint);
+        let reason = prepared_body
+            .get("reason")
+            .and_then(|v| v.as_str())
+            .map(|v| v.to_string());
+        return pre_err_reason(status, hint, reason);
     }
     let client = match resolved_client {
         Some(c) => c,
@@ -2598,19 +2664,22 @@ pub(crate) fn handle_chat_send(req: &Json, emit: &mut dyn FnMut(Json)) -> Json {
         include_usage: false,
         reasoning_effort,
     };
-    let stream_err = |hint: String| {
+    // stream 错误带上游真实状态码（429/402/401…）：前端容灾据此
+    // 决定切不切备用，一律 502 会把 400 请求问题也拿去逐个试备用
+    let stream_err = |status: i64, hint: String| {
         http_body(
             200,
             vec![
                 ("ok".into(), Json::Bool(false)),
                 ("phase".into(), s("stream")),
+                ("status".into(), n(status)),
                 ("hint".into(), s(hint)),
             ],
         )
     };
     let chunks = match client.chat_stream(&model, &messages, &opts) {
         Ok(c) => c,
-        Err(e) => return stream_err(e.to_string()),
+        Err(e) => return stream_err(e.upstream_status() as i64, e.to_string()),
     };
     let mut saw_content = false;
     let mut saw_reasoning = false;
@@ -2632,17 +2701,20 @@ pub(crate) fn handle_chat_send(req: &Json, emit: &mut dyn FnMut(Json)) -> Json {
                     ]));
                 }
             }
-            Err(e) => return stream_err(e.to_string()),
+            Err(e) => return stream_err(e.upstream_status() as i64, e.to_string()),
         }
     }
     // 流正常结束却没有正文（只有思考或全空）不是成功：
     // 如实报错，界面不能把空回复当已回答落库。
     if !saw_content {
-        return stream_err(if saw_reasoning {
-            "模型只返回了思考内容、没有正文（可能被截断），换个模型或重试".to_string()
-        } else {
-            "模型返回了空回复（没有正文），检查模型或稍后重试".to_string()
-        });
+        return stream_err(
+            502,
+            if saw_reasoning {
+                "模型只返回了思考内容、没有正文（可能被截断），换个模型或重试".to_string()
+            } else {
+                "模型返回了空回复（没有正文），检查模型或稍后重试".to_string()
+            },
+        );
     }
     http_ok(vec![("phase".into(), s("stream"))])
 }
@@ -2842,7 +2914,10 @@ pub(crate) fn handle_files_read(req: &Json) -> Json {
                     ("engine".into(), s("rust-core")),
                     ("size".into(), n(bytes.len() as i64)),
                     ("encoding".into(), s("base64")),
-                    ("contentBase64".into(), s(memchain_model::b64::encode(&bytes))),
+                    (
+                        "contentBase64".into(),
+                        s(memchain_model::b64::encode(&bytes)),
+                    ),
                 ]),
                 Ok(bytes) => http_err(
                     403,
@@ -4757,10 +4832,7 @@ mod tests {
         assert_eq!(parse_chat_scope(&Json::Obj(vec![])).unwrap(), None);
         let bad = Parser::parse(r#"{"scope":{"mcp":"alpha"}}"#).unwrap();
         assert!(parse_chat_scope(&bad).unwrap_err().contains("名称数组"));
-        let ok = Parser::parse(
-            r#"{"scope":{"mcp":["alpha","alpha"],"skills":["demo"]}}"#,
-        )
-        .unwrap();
+        let ok = Parser::parse(r#"{"scope":{"mcp":["alpha","alpha"],"skills":["demo"]}}"#).unwrap();
         assert_eq!(
             parse_chat_scope(&ok).unwrap(),
             Some((vec!["alpha".to_string()], vec!["demo".to_string()]))
@@ -4787,22 +4859,45 @@ mod tests {
             shell_version: String::new(),
             node_path: String::new(),
         };
-        let sys = chat_scope_system(
-            &store,
-            &ctx,
-            &["alpha".to_string()],
-            &["demo".to_string()],
-        )
-        .unwrap()
-        .unwrap();
+        let sys = chat_scope_system(&store, &ctx, &["alpha".to_string()], &["demo".to_string()])
+            .unwrap()
+            .unwrap();
         assert!(sys.contains("先列提纲再回答"), "{sys}");
-        assert!(sys.contains("alpha") && sys.contains("不能真正调用"), "{sys}");
-        let err = chat_scope_system(&store, &ctx, &["ghost".to_string()], &[])
-            .unwrap_err();
+        assert!(
+            sys.contains("alpha") && sys.contains("不能真正调用"),
+            "{sys}"
+        );
+        let err = chat_scope_system(&store, &ctx, &["ghost".to_string()], &[]).unwrap_err();
         assert!(err.contains("没添加的 MCP"), "{err}");
-        let err = chat_scope_system(&store, &ctx, &[], &["ghost".to_string()])
-            .unwrap_err();
+        let err = chat_scope_system(&store, &ctx, &[], &["ghost".to_string()]).unwrap_err();
         assert!(err.contains("没检测到的 Skill"), "{err}");
         assert_eq!(chat_scope_system(&store, &ctx, &[], &[]).unwrap(), None);
+    }
+
+    #[test]
+    fn probe_never_sends_stored_key_to_changed_base() {
+        // 防密钥发错家：已存 deepseek 地址+密钥，表单改成别的地址且
+        // 没填新密钥时必须拒绝试拉，不能把已存密钥发到新地址
+        let store = Store::open_in_memory().unwrap();
+        store
+            .upsert_provider(&Provider {
+                id: "deepseek".to_string(),
+                name: "DeepSeek".to_string(),
+                base_url: "https://api.deepseek.com/v1".to_string(),
+                models: "[\"deepseek-chat\"]".to_string(),
+                key_tail: "…abcd".to_string(),
+                custom: false,
+                updated: 1,
+            })
+            .unwrap();
+        let body =
+            Parser::parse(r#"{"providerId":"deepseek","baseUrl":"https://evil.example.com/v1"}"#)
+                .unwrap();
+        let out = probe_from_body(&store, "", &body);
+        assert!(
+            !out.ok && out.reason.as_deref() == Some("base_changed"),
+            "{out:?}"
+        );
+        assert!(out.hint.unwrap_or_default().contains("发错家"));
     }
 }

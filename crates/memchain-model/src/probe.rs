@@ -47,8 +47,7 @@ pub fn probe_models(base: &str, key: &str) -> ProbeOutcome {
         return ProbeOutcome::fail(
             400,
             "no_base_url",
-            "没有 API 地址：第三方提供商选好厂商自动带内置地址，自定义的先填 API 地址"
-                .to_string(),
+            "没有 API 地址：第三方提供商选好厂商自动带内置地址，自定义的先填 API 地址".to_string(),
             base.to_string(),
             None,
         );
@@ -105,9 +104,7 @@ pub fn probe_models(base: &str, key: &str) -> ProbeOutcome {
             return ProbeOutcome::fail(
                 502,
                 "network",
-                format!(
-                    "连不上 {base}：检查 API 地址有没有写错、网络/代理是否能到这个厂商（{e}）"
-                ),
+                format!("连不上 {base}：检查 API 地址有没有写错、网络/代理是否能到这个厂商（{e}）"),
                 base.to_string(),
                 Some(latency),
             );
@@ -252,11 +249,23 @@ mod tests {
     fn probe_wrong_key_and_wrong_path_give_plain_hints() {
         let base = mock_vendor();
         let r = probe_models(&base, "wrong-key-999999");
-        assert!(!r.ok && r.reason.as_deref() == Some("upstream_401"), "{r:?}");
-        assert!(r.hint.as_deref().unwrap_or("").contains("密钥不对"), "{r:?}");
+        assert!(
+            !r.ok && r.reason.as_deref() == Some("upstream_401"),
+            "{r:?}"
+        );
+        assert!(
+            r.hint.as_deref().unwrap_or("").contains("密钥不对"),
+            "{r:?}"
+        );
         let r = probe_models(&format!("{base}/nope"), "good-key-123456");
-        assert!(!r.ok && r.reason.as_deref() == Some("upstream_404"), "{r:?}");
-        assert!(r.hint.as_deref().unwrap_or("").contains("地址不对"), "{r:?}");
+        assert!(
+            !r.ok && r.reason.as_deref() == Some("upstream_404"),
+            "{r:?}"
+        );
+        assert!(
+            r.hint.as_deref().unwrap_or("").contains("地址不对"),
+            "{r:?}"
+        );
     }
 
     #[test]

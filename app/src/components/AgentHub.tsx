@@ -1,7 +1,7 @@
 // 智能体工具箱（Ctrl/Cmd+K 命令面板）：全局搜索、免费模型健康与
 // 故障链、上下文透视、记忆体检、模型对比、检查点、交接简报、
 // 提示词模板、用量账本、离线发件箱。全部真接现有数据链，黑白 UI。
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import * as api from '../lib/api';
 import { useAppStore } from '../store/useAppStore';
 import { copyText } from '../lib/ui';
@@ -12,7 +12,7 @@ import {
 import {
   contextReport, deleteCheckpoint, estimateTokens, globalSearch,
   handoffBrief, loadCheckpoints, loadOutbox, loadTemplates, loadUsage,
-  memoryHealth, removeOutbox, saveCheckpoint, saveTemplates, usageSummary,
+  memoryHealth, recordUsage, removeOutbox, saveCheckpoint, saveTemplates, usageSummary,
   type PromptTemplate,
 } from '../lib/agentTools';
 
@@ -33,6 +33,10 @@ export default function AgentHub({ onClose, onInsert }: {
   const [comparing, setComparing] = useState(false);
   const [templates, setTemplates] = useState<PromptTemplate[]>(loadTemplates);
   const [ckTick, setCkTick] = useState(0);
+  const [restoring, setRestoring] = useState(false);
+  const compareAbort = useRef<AbortController | null>(null);
+  // 关工具箱即中止对比调用，不让后台继续耗免费额度
+  useEffect(() => () => compareAbort.current?.abort(), []);
 
   const active = s.sessions.find((x) => x.id === s.activeId) ?? null;
   const configured = s.models.map((m) => m.id);
@@ -56,17 +60,33 @@ export default function AgentHub({ onClose, onInsert }: {
     setChecking(true);
     let okCount = 0;
     for (const p of s.providers) {
-      const slot = p.models[0] ? `${p.id} / ${p.models[0]}` : p.id;
+      const slots = p.models.map((m) => `${p.id} / ${m}`);
+      const mark = (ok: boolean, err = '') => {
+        // 该提供商全部已配置模型都记账，只记第一个会让备用槽位健康分失真
+        for (const slot of slots) recordHealth(slot, ok, err);
+      };
+      const local = /127\.0\.0\.1|localhost/.test(p.baseUrl);
+      if (!p.keyTail && !local) {
+        // 有些厂商 /models 公开可拉、无密钥也回 200：没存密钥不能报连通
+        mark(false, '未存 API 密钥');
+        continue;
+      }
+      if (!slots.length) continue;
       try {
-        await api.fetchModels({ providerId: p.id });
-        recordHealth(slot, true); okCount++;
+        const fetched = await api.fetchModels({ providerId: p.id });
+        if (!p.models.some((m) => fetched.includes(m))) {
+          mark(false, '已配置模型不在厂商列表里（可能已下线）');
+          continue;
+        }
+        mark(true); okCount++;
       } catch (e) {
-        recordHealth(slot, false, e instanceof Error ? e.message : String(e));
+        mark(false, e instanceof Error ? e.message : String(e));
       }
     }
     setChecking(false); setHealthTick((x) => x + 1);
-    s.showNotice(s.providers.length
-      ? `健康检查完成：${okCount}/${s.providers.length} 个提供商连通`
+    const total = s.providers.filter((p) => p.models.length).length;
+    s.showNotice(total
+      ? `健康检查完成：${okCount}/${total} 个提供商连通（已配置模型在列表内）`
       : '还没有已添加的提供商，先去设置 → 模型添加免费模型');
   };
 
@@ -78,45 +98,78 @@ export default function AgentHub({ onClose, onInsert }: {
     }
     if (!active) { s.showNotice('先选中一个对话再对比'); return; }
     setComparing(true); setCompareOut([]);
-    const results: { slot: string; text: string; ms: number }[] = [];
-    for (const slot of compareSlots.slice(0, 3)) {
+    const abort = new AbortController();
+    compareAbort.current = abort;
+    // 并行对比（串行时一个慢模型堵住全部），单模型 120s 超时中止；
+    // 结果按勾选顺序展示，完成一个先显示一个
+    const slots = compareSlots.slice(0, 3);
+    const results: ({ slot: string; text: string; ms: number } | null)[] =
+      slots.map(() => null);
+    await Promise.all(slots.map(async (slot, i) => {
       const t0 = Date.now();
+      const timer = setTimeout(() => abort.abort(), 120_000);
       try {
         const text = await api.chatStream({
           slot, sessionId: active.id,
           messages: [{ role: 'user', content: prompt }],
-          useMemory: false,
+          useMemory: false, signal: abort.signal,
           onDelta: () => {},
         });
-        recordHealth(slot, true);
-        results.push({ slot, text: text || '（无返回）', ms: Date.now() - t0 });
-      } catch (e) {
-        recordHealth(slot, false, e instanceof Error ? e.message : String(e));
-        results.push({
-          slot, ms: Date.now() - t0,
-          text: `调用失败：${e instanceof Error ? e.message : String(e)}`,
+        const ok = !!text.trim();
+        recordHealth(slot, ok, ok ? '' : '模型返回空回复');
+        recordUsage({
+          at: Date.now(), slot, sessionId: active.id,
+          promptTokens: estimateTokens(prompt),
+          replyTokens: estimateTokens(text), ms: Date.now() - t0, ok,
         });
+        results[i] = { slot, text: ok ? text : '（无返回）', ms: Date.now() - t0 };
+      } catch (e) {
+        const aborted = e instanceof api.ApiError && e.reason === 'aborted';
+        if (!aborted) {
+          recordHealth(slot, false, e instanceof Error ? e.message : String(e));
+          recordUsage({
+            at: Date.now(), slot, sessionId: active.id,
+            promptTokens: estimateTokens(prompt), replyTokens: 0,
+            ms: Date.now() - t0, ok: false,
+          });
+        }
+        results[i] = {
+          slot, ms: Date.now() - t0,
+          text: aborted ? '（已中止/超时）'
+            : `调用失败：${e instanceof Error ? e.message : String(e)}`,
+        };
+      } finally {
+        clearTimeout(timer);
+        setCompareOut(results.filter((r): r is NonNullable<typeof r> => !!r));
       }
-      setCompareOut([...results]);
-    }
+    }));
+    compareAbort.current = null;
     setComparing(false); setHealthTick((x) => x + 1);
   };
 
   const restoreCheckpoint = async (ckId: string) => {
+    if (restoring) return;
     const ck = loadCheckpoints().find((c) => c.id === ckId);
     if (!ck) return;
+    setRestoring(true);
+    let done = 0;
     try {
       const created = await api.createSession(`${ck.title}（检查点恢复）`);
       for (const m of ck.messages) {
         await api.postMessage(created.id, m.role, m.text, m.meta ?? '检查点');
+        done++;
       }
       await s.refreshSessions();
       await s.selectSession(created.id);
-      s.showNotice(`已从检查点恢复 ${ck.messages.length} 条消息到新对话`);
+      s.showNotice(`已从检查点恢复 ${ck.messages.length} 条消息到新对话（记忆节点未随检查点保存）`);
       onClose();
     } catch (e) {
-      s.showNotice(`恢复失败：${e instanceof Error ? e.message : String(e)}`);
-    }
+      // 中途失败如实报已恢复几条：新对话已建好保留，不假装全失败/全成功
+      await s.refreshSessions().catch(() => {});
+      s.showNotice(done
+        ? `恢复中断：已恢复 ${done}/${ck.messages.length} 条到新对话（保留在左栏），原因：${e instanceof Error ? e.message : String(e)}`
+        : `恢复失败：${e instanceof Error ? e.message : String(e)}`);
+    } finally { setRestoring(false); }
   };
 
   const insertTemplate = (t: PromptTemplate) => {
@@ -197,6 +250,8 @@ onInsert(t.body);
               <div key={p.id} className="hub-line">
                 <b>{p.category === 'free' ? '免费' : p.category === 'trial' ? '试用' : '退役'}</b>
                 <span>{p.name}：{p.quotaNote}</span>
+                <a href={p.signupUrl} target="_blank" rel="noreferrer noopener">
+                  {p.status === 'retired' ? '退役说明' : '申请 key'}</a>
               </div>
             ))}
           </div>
@@ -267,12 +322,12 @@ onInsert(t.body);
               if (!active) return;
               const ck = saveCheckpoint(active);
               setCkTick((x) => x + 1);
-              s.showNotice(ck ? `已保存检查点（${ck.messages.length} 条消息）` : '检查点保存失败（本机存储满）');
+              s.showNotice(ck ? `已保存检查点（${ck.messages.length} 条消息）` : '检查点保存失败：已满 30 个或本机存储满，先删旧检查点再保存');
             }}>保存当前对话检查点</button>
             {loadCheckpoints().map((ck) => (
               <div key={`${ck.id}-${ckTick}`} className="hub-line">
                 <span>{ck.title} · {ck.messages.length} 条 · {new Date(ck.created).toLocaleString()}</span>
-                <button className="btn-line sm" onClick={() => void restoreCheckpoint(ck.id)}>恢复到新对话</button>
+                <button className="btn-line sm" disabled={restoring} onClick={() => void restoreCheckpoint(ck.id)}>{restoring ? '恢复中…' : '恢复到新对话'}</button>
                 <button className="btn-line sm" onClick={() => {
                   deleteCheckpoint(ck.id); setCkTick((x) => x + 1);
                 }}>删除</button>

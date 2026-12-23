@@ -156,6 +156,13 @@ export function handoffBrief(session: Session | null): string {
   return lines.filter((l) => l !== '').join('\n');
 }
 
+let idSeq = 0;
+/** 本地条目 id：同毫秒连点/批量也不能撞（撞 id 会误删/误恢复另一条） */
+export function localId(prefix: string): string {
+  idSeq = (idSeq + 1) % 1_000_000;
+  return `${prefix}-${Date.now()}-${idSeq}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
 // ---------- 检查点 ----------
 export interface Checkpoint {
   id: string; sessionId: string; title: string; created: number;
@@ -175,17 +182,21 @@ function lsSet(k: string, v: unknown): boolean {
 
 export function loadCheckpoints(): Checkpoint[] {
   const v = lsJson<Checkpoint[]>(CK_KEY, []);
-  return Array.isArray(v) ? v : [];
+  if (!Array.isArray(v)) return [];
+  return v.filter((c) => c && typeof c.id === 'string'
+    && typeof c.title === 'string' && Array.isArray(c.messages));
 }
 export function saveCheckpoint(session: Session): Checkpoint | null {
   const ck: Checkpoint = {
-    id: `ck-${Date.now()}`, sessionId: session.id, title: session.title,
+    id: localId('ck'), sessionId: session.id, title: session.title,
     created: Date.now(),
     messages: (session.messages ?? []).map((m) => ({ ...m })),
     nodeCount: session.nodes?.length ?? 0,
   };
-  const all = [ck, ...loadCheckpoints()].slice(0, 30);
-  return lsSet(CK_KEY, all) ? ck : null;
+  const existing = loadCheckpoints();
+  // 满 30 个不静默丢最旧的（用户可能还要恢复）：拒绝保存，界面明说先删
+  if (existing.length >= 30) return null;
+  return lsSet(CK_KEY, [ck, ...existing]) ? ck : null;
 }
 export function deleteCheckpoint(id: string): void {
   lsSet(CK_KEY, loadCheckpoints().filter((c) => c.id !== id));
@@ -199,7 +210,13 @@ export interface UsageEntry {
 const USAGE_KEY = 'memchain-usage-v1';
 export function loadUsage(): UsageEntry[] {
   const v = lsJson<UsageEntry[]>(USAGE_KEY, []);
-  return Array.isArray(v) ? v : [];
+  if (!Array.isArray(v)) return [];
+  const num = (x: unknown) => (typeof x === 'number' && Number.isFinite(x) && x > 0 ? x : 0);
+  return v.filter((e) => e && typeof e === 'object').map((e) => ({
+    at: num(e.at), slot: String(e.slot ?? ''), sessionId: String(e.sessionId ?? ''),
+    promptTokens: num(e.promptTokens), replyTokens: num(e.replyTokens),
+    ms: num(e.ms), ok: !!e.ok,
+  }));
 }
 export function recordUsage(e: UsageEntry): void {
   lsSet(USAGE_KEY, [e, ...loadUsage()].slice(0, 500));
@@ -227,8 +244,14 @@ export const DEFAULT_TEMPLATES: PromptTemplate[] = [
   { id: 'tpl-debug', name: '排障', body: '按现象→证据→根因→修复→验证排查，不要猜。现象：' },
 ];
 export function loadTemplates(): PromptTemplate[] {
+  // 没存过才给默认模板；存过空数组 = 用户删光了，不能让默认模板复活
+  let raw: string | null = null;
+  try { raw = localStorage.getItem(TPL_KEY); } catch { raw = null; }
+  if (raw === null) return DEFAULT_TEMPLATES;
   const v = lsJson<PromptTemplate[]>(TPL_KEY, []);
-  return Array.isArray(v) && v.length ? v : DEFAULT_TEMPLATES;
+  if (!Array.isArray(v)) return DEFAULT_TEMPLATES;
+  return v.filter((t) => t && typeof t.id === 'string'
+    && typeof t.name === 'string' && typeof t.body === 'string');
 }
 export function saveTemplates(list: PromptTemplate[]): void {
   lsSet(TPL_KEY, list.slice(0, 50));
@@ -239,14 +262,19 @@ export interface OutboxItem { id: string; sessionId: string | null; text: string
 const OUTBOX_KEY = 'memchain-outbox-v1';
 export function loadOutbox(): OutboxItem[] {
   const v = lsJson<OutboxItem[]>(OUTBOX_KEY, []);
-  return Array.isArray(v) ? v : [];
+  if (!Array.isArray(v)) return [];
+  return v.filter((o) => o && typeof o.id === 'string'
+    && typeof o.text === 'string' && o.text.trim());
 }
-export function queueOutbox(sessionId: string | null, text: string): OutboxItem {
+/** 排队进发件箱；满 20 条或本机存不下时回 null（不静默丢最旧消息，
+ *  调用方保留输入并明说），成功回条目 */
+export function queueOutbox(sessionId: string | null, text: string): OutboxItem | null {
+  const existing = loadOutbox();
+  if (existing.length >= 20) return null;
   const item: OutboxItem = {
-    id: `ob-${Date.now()}`, sessionId, text, at: Date.now(),
+    id: localId('ob'), sessionId, text, at: Date.now(),
   };
-  lsSet(OUTBOX_KEY, [...loadOutbox(), item].slice(-20));
-  return item;
+  return lsSet(OUTBOX_KEY, [...existing, item]) ? item : null;
 }
 export function removeOutbox(id: string): void {
   lsSet(OUTBOX_KEY, loadOutbox().filter((x) => x.id !== id));

@@ -29,6 +29,17 @@ impl ModelError {
         }
     }
 
+    /// 上游真实状态码（容灾分类用）：Http 原样（429/402/401…），
+    /// 配置 400，传输/解析 502。不能一律压成 502，否则前端分不清
+    /// 限流（该切备用）与请求本身有问题（切了也白切）。
+    pub fn upstream_status(&self) -> u16 {
+        match self {
+            ModelError::Http { status, .. } => *status,
+            ModelError::Config(_) => 400,
+            _ => 502,
+        }
+    }
+
     /// 是否配置问题（UI 可引导用户去设置 → 模型修复）。
     pub fn is_config(&self) -> bool {
         matches!(self, ModelError::Config(_))
@@ -122,6 +133,16 @@ mod tests {
         );
         assert_eq!(ModelError::Transport("x".into()).status_code(), 502);
         assert_eq!(ModelError::Parse("x".into()).status_code(), 502);
+        // 容灾分类要真实上游状态：429 不能被压成 502
+        assert_eq!(
+            ModelError::Http {
+                status: 429,
+                message: "m".into()
+            }
+            .upstream_status(),
+            429
+        );
+        assert_eq!(ModelError::Transport("x".into()).upstream_status(), 502);
         assert!(ModelError::Config("x".into()).is_config());
     }
 

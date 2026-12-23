@@ -287,7 +287,11 @@ pub fn execute_multi_with_progress(
                 main,
                 "主智能体",
                 "拆解",
-                "你是主智能体，把任务拆成互不重叠的子方向，每行一个，只输出子任务列表。",
+                &format!(
+                    "你是主智能体，把任务拆成互不重叠的子方向，恰好 {} 个（有 {} 位副智能体并行执行），每行一个，只输出子任务列表，不要多拆也不要少拆。",
+                    subs.len(),
+                    subs.len()
+                ),
                 task,
             )?;
             let mut steps = vec![StepResult {
@@ -305,11 +309,19 @@ pub fn execute_multi_with_progress(
                     .iter()
                     .enumerate()
                     .map(|(i, slot)| {
-                        let part = parts
-                            .get(i)
-                            .or_else(|| parts.first())
-                            .map(|s| s.as_str())
-                            .unwrap_or(task);
+                        // 主拆出的方向多于副人数时，多出的方向
+                        // 并入最后一位副的 assignment 一起做，
+                        // 不静默丢弃（汇总会假装全做完了）；
+                        // 方向少于副人数时沿用首个方向兜底。
+                        let part = if i + 1 == subs.len() && parts.len() > subs.len() {
+                            parts[i..].join("\n")
+                        } else {
+                            parts
+                                .get(i)
+                                .or_else(|| parts.first())
+                                .cloned()
+                                .unwrap_or_else(|| task.to_string())
+                        };
                         let user = format!("总任务：{task}\n你的子方向：{part}");
                         scope.spawn(move || {
                             let agent = format!("副智能体 {}", i + 1);
@@ -341,9 +353,32 @@ pub fn execute_multi_with_progress(
                     })
                     .collect()
             });
+            // 单个副失败不拖垮整轮：失败如实记进步骤、主汇总
+            // 时知道哪块缺了并说明；全部副都失败才整轮报错
+            // （已花的主拆解不白费，也不用假结论糊弄）。
             let mut done = Vec::with_capacity(results.len());
-            for r in results {
-                done.push(r?);
+            let mut first_err: Option<AgentError> = None;
+            let mut any_ok = false;
+            for (i, r) in results.into_iter().enumerate() {
+                match r {
+                    Ok(step) => {
+                        any_ok = true;
+                        done.push(step);
+                    }
+                    Err(e) => {
+                        done.push(StepResult {
+                            agent: format!("副智能体 {}", i + 1),
+                            phase: "分方向推理".to_string(),
+                            text: format!("（本子方向调用失败，未产出结果：{e}）"),
+                        });
+                        if first_err.is_none() {
+                            first_err = Some(e);
+                        }
+                    }
+                }
+            }
+            if !any_ok {
+                return Err(first_err.expect("全部副失败必有首个错误"));
             }
             for step in &done {
                 on_step(step);
@@ -373,8 +408,18 @@ pub fn execute_multi_with_progress(
             let rounds = rounds.clamp(1, 5);
             let mut steps = Vec::new();
             let mut transcript = String::new();
+            // 单个副失败（密钥失效/限流）不拖垮整轮商讨：
+            // 失败如实记进步骤与商讨记录、后续轮次跳过它
+            // （不再对坏配置反复付费重试），其余副继续、主
+            // 照常裁决并能看到谁缺席。全部副都失败才报错。
+            let mut failed = vec![false; subs.len()];
+            let mut first_err: Option<AgentError> = None;
+            let mut any_ok = false;
             for r in 1..=rounds {
                 for (i, slot) in subs.iter().enumerate() {
+                    if failed[i] {
+                        continue;
+                    }
                     let role = if i == 0 {
                         "提出方案，尽量具体可执行"
                     } else {
@@ -387,7 +432,7 @@ pub fn execute_multi_with_progress(
                     } else {
                         &transcript
                     };
-                    let text = call(
+                    match call(
                         slot,
                         &agent,
                         &phase,
@@ -396,12 +441,30 @@ pub fn execute_multi_with_progress(
                             i + 1
                         ),
                         &format!("任务：{task}\n\n已有商讨：\n{shown}\n\n第 {r} 轮，请发言。"),
-                    )?;
-                    transcript.push_str(&format!("\n{text}\n"));
-                    let step = StepResult { agent, phase, text };
-                    on_step(&step);
-                    steps.push(step);
+                    ) {
+                        Ok(text) => {
+                            any_ok = true;
+                            transcript.push_str(&format!("\n{text}\n"));
+                            let step = StepResult { agent, phase, text };
+                            on_step(&step);
+                            steps.push(step);
+                        }
+                        Err(e) => {
+                            failed[i] = true;
+                            let text = format!("（本轮调用失败，未发言：{e}）");
+                            transcript.push_str(&format!("\n{text}\n"));
+                            let step = StepResult { agent, phase, text };
+                            on_step(&step);
+                            steps.push(step);
+                            if first_err.is_none() {
+                                first_err = Some(e);
+                            }
+                        }
+                    }
                 }
+            }
+            if !any_ok {
+                return Err(first_err.expect("全部副失败必有首个错误"));
             }
             let final_text = call(
                 main,
@@ -616,6 +679,65 @@ mod tests {
     }
 
     #[test]
+    fn split_extra_parts_merged_and_sub_failure_degrades() {
+        // 主拆出 4 个方向、只有 2 位副：多出的并入最后一位，
+        // 不静默丢弃；拆解提示词带恰好人数
+        let mock = MockCaller::new(|slot, system, _| {
+            if system.contains("拆成") {
+                assert!(system.contains("恰好 2 个"), "{system}");
+                Ok("方向甲\n方向乙\n方向丙\n方向丁".into())
+            } else if system.contains("汇总") {
+                Ok("汇总".into())
+            } else if slot.provider_id == "bad" {
+                Err("限流 429".into())
+            } else {
+                Ok("做完".into())
+            }
+        });
+        let out = execute_multi(
+            &mock,
+            &slots(&["main / m0", "sub1 / m1", "bad / m2"]),
+            "split",
+            1,
+            "大任务",
+        )
+        .unwrap();
+        let calls = mock.calls.lock().unwrap();
+        let sub_users: Vec<&str> = calls
+            .iter()
+            .filter(|(_, s, _)| s.contains("只完成分给你的子方向"))
+            .map(|(_, _, u)| u.as_str())
+            .collect();
+        assert!(
+            sub_users
+                .iter()
+                .any(|u| u.contains("方向乙") && u.contains("方向丙") && u.contains("方向丁")),
+            "多出方向应并入最后一位副: {sub_users:?}"
+        );
+        drop(calls);
+        // bad 副失败记进步骤，主仍汇总（汇总输入含失败说明）
+        assert!(out.steps[2].text.contains("调用失败"), "{:?}", out.steps[2]);
+        assert_eq!(out.final_text, "汇总");
+        // 全部副失败才报错
+        let mock = MockCaller::new(|_, system, _| {
+            if system.contains("拆成") {
+                Ok("甲\n乙".into())
+            } else {
+                Err("全挂".into())
+            }
+        });
+        let e = execute_multi(
+            &mock,
+            &slots(&["main / m0", "s1 / m1", "s2 / m2"]),
+            "split",
+            1,
+            "t",
+        )
+        .unwrap_err();
+        assert!(e.to_string().contains("副智能体 1"), "{e}");
+    }
+
+    #[test]
     fn validation_and_call_error_mapping() {
         let mock = MockCaller::new(|_, _, _| Ok("x".into()));
         let e = execute_multi(&mock, &[None, parse_slot("b / m2")], "auto", 2, "t").unwrap_err();
@@ -625,7 +747,8 @@ mod tests {
         let e = execute_multi(&mock, &slots(&["a / m1"]), "auto", 2, "").unwrap_err();
         assert_eq!(e, AgentError::EmptyTask);
 
-        // 商讨中副失败：错误带 agent/phase 定位，不继续裁决
+        // 商讨中单个副失败：降级继续（失败记进步骤、后续轮
+        // 跳过坏副、主照常裁决），不整轮丢失
         let mock = MockCaller::new(|slot, _, _| {
             if slot.provider_id == "bad" {
                 Err("模型接口 401：key 无效".into())
@@ -633,9 +756,36 @@ mod tests {
                 Ok("ok".into())
             }
         });
-        let e = execute_multi(
+        let out = execute_multi(
             &mock,
             &slots(&["main / m0", "bad / m1", "sub2 / m2"]),
+            "discuss",
+            2,
+            "t",
+        )
+        .unwrap();
+        assert_eq!(out.final_text, "ok");
+        assert!(
+            out.steps[0].text.contains("调用失败") && out.steps[0].text.contains("401"),
+            "{:?}",
+            out.steps[0]
+        );
+        // 坏副只被调一次（第 2 轮跳过），好副两轮都发言
+        let calls = mock.calls.lock().unwrap();
+        assert_eq!(calls.iter().filter(|(p, _, _)| p == "bad").count(), 1);
+        assert_eq!(calls.iter().filter(|(p, _, _)| p == "sub2").count(), 2);
+        drop(calls);
+        // 全部副都失败才整轮报错，带 agent/phase 定位
+        let mock = MockCaller::new(|slot, _, _| {
+            if slot.provider_id == "main" {
+                Ok("ok".into())
+            } else {
+                Err("模型接口 401：key 无效".into())
+            }
+        });
+        let e = execute_multi(
+            &mock,
+            &slots(&["main / m0", "bad / m1", "bad2 / m2"]),
             "discuss",
             2,
             "t",

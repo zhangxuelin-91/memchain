@@ -369,7 +369,7 @@ fn is_value_char(c: char) -> bool {
 }
 
 /// 抽取属性-值对：两条 JS 正则的等价扫描。
-fn extract_pairs(body: &str) -> Vec<AttrValue> {
+pub(crate) fn extract_pairs(body: &str) -> Vec<AttrValue> {
     let mut pairs = Vec::new();
     // 1) /([\u4e00-\u9fffA-Za-z0-9]{2,14}?)(?:改为|改成|更新为|调整为|是)([^\s，。；、！？]{1,24})/g
     //    改为/改成是更新表述，必须认，否则新版节点没有属性-值对，

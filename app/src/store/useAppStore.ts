@@ -408,17 +408,25 @@ export const useAppStore = create<AppState>()((set, get) => {
     if (!items.length) return;
     outboxFlushing = true;
     try {
+      let skipped = 0;
       for (const item of items) {
-        if (item.sessionId && get().sessions.some((s) => s.id === item.sessionId)) {
-          await get().selectSession(item.sessionId);
+        if (get().conn !== 'online') break;
+        if (item.sessionId
+          && !get().sessions.some((s) => s.id === item.sessionId)) {
+          // 原对话已被删：绝不能把消息发进当前对话，丢弃并明说
+          removeOutbox(item.id); skipped++;
+          continue;
         }
+        if (item.sessionId) await get().selectSession(item.sessionId);
         const ok = await get().sendMessage(item.text);
         if (!ok) break;
         removeOutbox(item.id);
         // 等本轮生成结束再发下一条，不并发串话
         while (get().busy) await new Promise((r) => setTimeout(r, 300));
       }
-      if (!loadOutbox().length) showNotice('离线发件箱已全部发出');
+      if (skipped) {
+        showNotice(`离线发件箱有 ${skipped} 条消息的原对话已删除，已丢弃（没发进其他对话）`);
+      } else if (!loadOutbox().length) showNotice('离线发件箱已全部发出');
     } finally { outboxFlushing = false; }
   };
 
@@ -749,7 +757,10 @@ export const useAppStore = create<AppState>()((set, get) => {
       }
       if (st.conn !== 'online') {
         if (text && attachments.length === 0) {
-          queueOutbox(st.activeId, text);
+          if (!queueOutbox(st.activeId, text)) {
+            showNotice('离线发件箱已满（20 条）或本机存不下，消息没排进去，输入已保留；连上后先把发件箱发完再发这条。');
+            return Promise.resolve(false);
+          }
           showNotice('本地服务未连接，消息已进离线发件箱，连上后自动发送');
           return Promise.resolve(true);
         }
@@ -952,6 +963,17 @@ export const useAppStore = create<AppState>()((set, get) => {
                     if (now - lastFlush > 60) { lastFlush = now; flush(full); }
                   },
                 });
+                if (!reply.trim() && ci < chain.length - 1) {
+                  // 空/纯空白回复也是故障：记健康失败并切备用，不当成功落库
+                  recordHealth(curSlot, false, '模型返回空回复');
+                  recordUsage({
+                    at: Date.now(), slot: curSlot, sessionId: sid,
+                    promptTokens: estimateTokens(sendText), replyTokens: 0,
+                    ms: Date.now() - t0, ok: false,
+                  });
+                  flush(`（${curSlot} 返回空回复，正在切换备用模型…）`);
+                  continue;
+                }
                 recordHealth(curSlot, true);
                 recordUsage({
                   at: Date.now(), slot: curSlot, sessionId: sid,
@@ -959,7 +981,7 @@ export const useAppStore = create<AppState>()((set, get) => {
                   replyTokens: estimateTokens(reply),
                   ms: Date.now() - t0, ok: true,
                 });
-                if (ci > 0) {
+                if (curSlot !== slot) {
                   replyMeta = curSlot;
                   showNotice(`主模型不可用，已自动切换备用模型：${curSlot}`);
                 }
@@ -967,12 +989,17 @@ export const useAppStore = create<AppState>()((set, get) => {
                 break;
               } catch (e) {
                 lastErr = e;
-                recordHealth(curSlot, false, errText(e));
-                recordUsage({
-                  at: Date.now(), slot: curSlot, sessionId: sid,
-                  promptTokens: estimateTokens(sendText), replyTokens: 0,
-                  ms: Date.now() - t0, ok: false,
-                });
+                const reason = e instanceof api.ApiError ? e.reason : undefined;
+                // 主动停止/本机 sidecar 断连不是模型故障：不记健康失败，
+                // 免得停一次生成就把主模型打进熔断冷却
+                if (reason !== 'aborted' && reason !== 'network') {
+                  recordHealth(curSlot, false, errText(e));
+                  recordUsage({
+                    at: Date.now(), slot: curSlot, sessionId: sid,
+                    promptTokens: estimateTokens(sendText), replyTokens: 0,
+                    ms: Date.now() - t0, ok: false,
+                  });
+                }
                 const partial = e instanceof api.ApiError ? e.partial : undefined;
                 const canSwitch = ci < chain.length - 1 && !partial?.trim()
                   && shouldFailover(

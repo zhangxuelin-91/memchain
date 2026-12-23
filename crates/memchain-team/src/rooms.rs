@@ -99,6 +99,11 @@ impl TeamRooms {
             .unwrap_or(false)
     }
 
+    /// 某房间当前成员数（房不存在为 0；加入上限判定用）。
+    pub fn member_count(&self, code: &str) -> usize {
+        self.rooms.get(code).map(|r| r.members.len()).unwrap_or(0)
+    }
+
     /// 全部房间快照（队长重启持久化：调用方序列化落 kv）。
     pub fn snapshot(&self) -> Vec<(String, TeamRoom)> {
         self.rooms
@@ -108,11 +113,13 @@ impl TeamRooms {
     }
 
     /// 恢复一个持久化房间；同码已在内存时不覆盖（内存更新）。
-    /// 回 true 表示真的恢复了。
-    pub fn restore(&mut self, code: String, room: TeamRoom) -> bool {
+    /// 回 true 表示真的恢复了。恢复时顺手剪掉已被新镜像取代
+    /// 的旧快照事件（旧版落盘可能堆了多份 MB 级镜像）。
+    pub fn restore(&mut self, code: String, mut room: TeamRoom) -> bool {
         if self.rooms.contains_key(&code) {
             return false;
         }
+        prune_superseded_snapshots(&mut room.events);
         self.rooms.insert(code, room);
         true
     }
@@ -230,6 +237,12 @@ impl TeamRooms {
             payload_json,
             at: now,
         });
+        // 新镜像取代同成员旧镜像：旧快照事件立刻剪掉。否则
+        // 每次发布都往日志堆一份 MB 级快照，1000 条窗口被
+        // 镜像占满后聊天/任务被裁剪丢失，每次 push 全量落盘
+        // 也随镜像份数膨胀。剪枝留 seq 空洞无妨：归约按 seq
+        // 排序、增量合并按 seq 去重都不要求连续。
+        prune_superseded_snapshots(&mut room.events);
         if room.events.len() > MAX_EVENTS {
             let drop = room.events.len() - MAX_EVENTS;
             room.events.drain(..drop);
@@ -260,6 +273,34 @@ impl TeamRooms {
             truncated,
         })
     }
+}
+
+/// 剪掉已被取代的镜像事件：`snapshot`（队长镜像）与
+/// `member-snapshot`（队员镜像）每名成员只保留最新一条。
+/// 归约口径本就只认最新镜像，旧份留着只有体积与裁剪风险。
+fn prune_superseded_snapshots(events: &mut Vec<TeamEvent>) {
+    // 从新到旧扫：每种 (kind, member) 首见即最新，保留；
+    // 其余同键旧镜像删除。非镜像事件全保留。
+    let mut seen: Vec<(&str, Option<&str>)> = Vec::new();
+    let mut keep = vec![true; events.len()];
+    for (i, ev) in events.iter().enumerate().rev() {
+        let kind = ev.kind_json.as_str();
+        if kind != "\"snapshot\"" && kind != "\"member-snapshot\"" {
+            continue;
+        }
+        let key = (kind, ev.member_id_json.as_deref());
+        if seen.contains(&key) {
+            keep[i] = false;
+        } else {
+            seen.push(key);
+        }
+    }
+    let mut idx = 0;
+    events.retain(|_| {
+        let k = keep[idx];
+        idx += 1;
+        k
+    });
 }
 
 /// 最小 JSON 字符串编码（join 事件的 memberId 用；中文原样 UTF-8，
@@ -417,5 +458,83 @@ mod tests {
             )
             .unwrap();
         assert!(!dup3 && seq3 > seq1);
+    }
+
+    #[test]
+    fn superseded_snapshots_pruned_chat_kept() {
+        let mut rooms = TeamRooms::new();
+        let code = rooms.create(11, 1_000);
+        rooms.join(&code, "m1", 1_000).unwrap();
+        let push = |rooms: &mut TeamRooms, kind: &str, member: &str, payload: &str, at: i64| {
+            rooms
+                .push(
+                    &code,
+                    format!("\"{kind}\""),
+                    Some(format!("\"{member}\"")),
+                    Some(payload.to_string()),
+                    at,
+                )
+                .unwrap()
+        };
+        push(&mut rooms, "snapshot", "captain", "{\"v\":1}", 1_100);
+        push(&mut rooms, "chat", "m1", "{\"text\":\"hi\"}", 1_200);
+        push(&mut rooms, "member-snapshot", "m1", "{\"v\":1}", 1_300);
+        // 新镜像取代旧镜像：旧份剪掉，聊天与 seq 不受影响
+        let seq = push(&mut rooms, "snapshot", "captain", "{\"v\":2}", 1_400);
+        push(&mut rooms, "member-snapshot", "m1", "{\"v\":2}", 1_500);
+        // 另一名队员的镜像互不取代
+        rooms.join(&code, "m2", 1_600).unwrap();
+        push(&mut rooms, "member-snapshot", "m2", "{\"v\":1}", 1_700);
+        let out = rooms.pull(&code, 0.0).unwrap();
+        let kinds: Vec<&str> = out.events.iter().map(|e| e.kind_json.as_str()).collect();
+        assert_eq!(
+            kinds,
+            [
+                "\"join\"",
+                "\"chat\"",
+                "\"snapshot\"",
+                "\"member-snapshot\"",
+                "\"join\"",
+                "\"member-snapshot\""
+            ],
+            "每人只留最新镜像，聊天保留"
+        );
+        assert_eq!(
+            out.events[2].payload_json.as_deref(),
+            Some("{\"v\":2}"),
+            "保留的是新镜像"
+        );
+        assert_eq!(out.seq, seq + 3, "seq 单调不因剪枝回退");
+        // 增量拉取跨 seq 空洞仍完整（since 在被剪事件之前）
+        let inc = rooms.pull(&code, 2.0).unwrap();
+        assert!(inc.events.iter().any(|e| e.kind_json == "\"chat\""));
+        assert!(!inc.truncated);
+        // 恢复旧落盘（多份镜像）同样剪枝
+        let mut restored = TeamRooms::new();
+        let room = TeamRoom {
+            created: 0,
+            members: vec!["m1".into()],
+            seq: 3,
+            events: vec![
+                TeamEvent {
+                    seq: 1,
+                    dedup_key: None,
+                    kind_json: "\"snapshot\"".into(),
+                    member_id_json: Some("\"captain\"".into()),
+                    payload_json: Some("{\"v\":1}".into()),
+                    at: 1,
+                },
+                TeamEvent {
+                    seq: 2,
+                    dedup_key: None,
+                    kind_json: "\"snapshot\"".into(),
+                    member_id_json: Some("\"captain\"".into()),
+                    payload_json: Some("{\"v\":2}".into()),
+                    at: 2,
+                },
+            ],
+        };
+        assert!(restored.restore(code.clone(), room));
+        assert_eq!(restored.pull(&code, 0.0).unwrap().events.len(), 1);
     }
 }

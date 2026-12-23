@@ -142,12 +142,16 @@ export function reduceTeamEvents(events: TeamEvent[]): TeamCollabState {
         const id = str(ev.type === 'task' ? p.taskId : p.subId)
           || `seq-${ev.seq}`;
         if (taskById.has(id)) break;
+        // 子任务指派只能是创建者本人（payload 填别人是冒名
+        // 分派，归约改回创建者）；父任务不在视图（被裁剪/
+        // 伪造）时升顶层，不做界面看不见的孤儿。与 Rust
+        // collab::reduce_events 同口径。
+        const parentId = str(p.parentTaskId);
         const task: TeamTask = {
           id, title,
-          assignee: str(p.assignee)
-            || (ev.type === 'subtask' ? from : ''),
+          assignee: ev.type === 'subtask' ? from : str(p.assignee),
           status: 'todo',
-          parentTaskId: str(p.parentTaskId),
+          parentTaskId: parentId && taskById.has(parentId) ? parentId : '',
           parentSessionTitle: str(p.parentSessionTitle),
           createdBy: from, seq: ev.seq,
         };
@@ -159,7 +163,12 @@ export function reduceTeamEvents(events: TeamEvent[]): TeamCollabState {
         const status = str(p.status) as TeamTaskStatus;
         if (!['todo', 'doing', 'done'].includes(status)) break;
         const t = taskById.get(str(p.taskId));
-        if (t && (from === CAPTAIN_ID || !t.assignee || t.assignee === from)) {
+        // 未指派任务队员改状态即认领，之后只有认领者/队长
+        // 能再改（防两人同时开工、状态被反复翻）。同 Rust 口径。
+        if (t && (from === CAPTAIN_ID || t.assignee === from)) {
+          t.status = status;
+        } else if (t && !t.assignee && from) {
+          t.assignee = from;
           t.status = status;
         }
         break;

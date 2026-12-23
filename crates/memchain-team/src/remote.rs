@@ -28,8 +28,7 @@ impl RemoteError {
 fn client() -> Result<reqwest::blocking::Client, RemoteError> {
     // 全局复用连接池：每请求新建 Client 会丢 keep-alive，
     // 局域网每轮同步多付 TCP 握手（延迟大头之一）。
-    static CLIENT: std::sync::OnceLock<reqwest::blocking::Client> =
-        std::sync::OnceLock::new();
+    static CLIENT: std::sync::OnceLock<reqwest::blocking::Client> = std::sync::OnceLock::new();
     if let Some(c) = CLIENT.get() {
         return Ok(c.clone());
     }
@@ -108,11 +107,7 @@ fn seq_reset(d: &Value, since: &str) -> bool {
     }
 }
 
-fn join_captain(
-    base: &str,
-    code: &str,
-    member_id: Option<&str>,
-) -> Result<Value, RemoteError> {
+fn join_captain(base: &str, code: &str, member_id: Option<&str>) -> Result<Value, RemoteError> {
     let mut join_body = json!({ "code": code });
     if let Some(mid) = member_id.filter(|s| !s.is_empty()) {
         join_body["memberId"] = json!(mid);
@@ -189,6 +184,26 @@ pub fn mirror_wait(
     if !ok_flag(&d) {
         return Err(RemoteError::new(502, hint_of(&d, "队长机同步失败")));
     }
+    // pull 不验成员：队长恢复旧状态/落盘失败重启后成员表里
+    // 可能没我，pull 照样成功但后续 push 全被拒「不在团队」，
+    // 且 since>0 跳过 join 永远自愈不了。名单里没我就补
+    // join 一次再增量拉（join 幂等，只在缺席时多一跳）。
+    if let Some(mid) = member_id.filter(|s| !s.is_empty()) {
+        let listed = d
+            .get("members")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().any(|m| m.as_str() == Some(mid)));
+        if listed == Some(false) {
+            join_member = Some(join_captain(base, code, member_id)?);
+            if let Ok(d1) = get_json(&format!(
+                "{base}/api/team/pull?code={encoded}&since={since}&light=1"
+            )) {
+                if ok_flag(&d1) {
+                    d = d1;
+                }
+            }
+        }
+    }
     if seq_reset(&d, since) || d.get("truncated").and_then(Value::as_bool).unwrap_or(false) {
         // 序号重置/事件裁剪：全量重拉，别把空增量当已最新
         if let Ok(d0) = get_json(&format!(
@@ -226,8 +241,7 @@ pub fn push_remote(
     client_event_id: Option<&str>,
 ) -> Result<Value, RemoteError> {
     let base = captain_url.trim_end_matches('/');
-    let payload: Value =
-        serde_json::from_str(payload_json).unwrap_or(Value::Null);
+    let payload: Value = serde_json::from_str(payload_json).unwrap_or(Value::Null);
     let mut body = json!({
         "code": code,
         "type": kind,
@@ -237,18 +251,28 @@ pub fn push_remote(
     if let Some(id) = client_event_id.filter(|s| !s.trim().is_empty()) {
         body["clientEventId"] = json!(id);
     }
-    let resp = client()?
-        .post(format!("{base}/api/team/push"))
-        .timeout(Duration::from_secs(15))
-        .header("content-type", "application/json")
-        .header("x-memchain-client", "1")
-        .body(body.to_string())
-        .send()
-        .map_err(|e| RemoteError::new(502, format!("连不上队长机：{e}")))?;
-    let mut bytes = Vec::new();
-    let mut resp = resp;
-    let _ = resp.read_to_end(&mut bytes);
-    let d: Value = serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({}));
+    let send = |body: &Value| -> Result<Value, RemoteError> {
+        let resp = client()?
+            .post(format!("{base}/api/team/push"))
+            .timeout(Duration::from_secs(15))
+            .header("content-type", "application/json")
+            .header("x-memchain-client", "1")
+            .body(body.to_string())
+            .send()
+            .map_err(|e| RemoteError::new(502, format!("连不上队长机：{e}")))?;
+        let mut bytes = Vec::new();
+        let mut resp = resp;
+        let _ = resp.read_to_end(&mut bytes);
+        Ok(serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({})))
+    };
+    let mut d = send(&body)?;
+    if !ok_flag(&d) && hint_of(&d, "").contains("不在这个团队") && !member_id.is_empty() {
+        // 队长恢复旧状态/重启丢了我的成员记录：补 join 后
+        // 原样重发一次（clientEventId 不变，队长侧幂等去重，
+        // 不会重复入列），不用队员手动退出重加。
+        join_captain(base, code, Some(member_id))?;
+        d = send(&body)?;
+    }
     if !ok_flag(&d) {
         return Err(RemoteError::new(
             502,
@@ -284,10 +308,106 @@ fn percent_encode(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
 
     #[test]
     fn percent_encode_matches_encode_uri_component() {
         assert_eq!(percent_encode("123456"), "123456");
         assert_eq!(percent_encode("a b&c"), "a%20b%26c");
+    }
+
+    /// 回环 mock 队长机：按请求路径顺序回脚本响应，记录路径。
+    fn mock_captain(
+        script: Vec<(&'static str, &'static str)>,
+    ) -> (String, Arc<Mutex<Vec<String>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen2 = seen.clone();
+        std::thread::spawn(move || {
+            for (want_path, body) in script {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut first = String::new();
+                reader.read_line(&mut first).unwrap();
+                let path = first.split_whitespace().nth(1).unwrap_or("").to_string();
+                assert!(path.starts_with(want_path), "want {want_path} got {path}");
+                seen2.lock().unwrap().push(path);
+                let mut len = 0usize;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" || line.is_empty() {
+                        break;
+                    }
+                    if let Some(v) = line.to_lowercase().strip_prefix("content-length:") {
+                        len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                if len > 0 {
+                    let mut buf = vec![0u8; len];
+                    reader.read_exact(&mut buf).unwrap();
+                }
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                stream.write_all(resp.as_bytes()).unwrap();
+            }
+        });
+        (base, seen)
+    }
+
+    #[test]
+    fn mirror_rejoins_when_member_missing_from_roster() {
+        // since>0 跳过 join，但名单里没我（队长恢复旧状态）：
+        // 补 join 后重拉，名单恢复有我
+        let (base, seen) = mock_captain(vec![
+            (
+                "/api/team/pull",
+                r#"{"ok":true,"seq":5,"members":["m2"],"events":[]}"#,
+            ),
+            (
+                "/api/team/join",
+                r#"{"ok":true,"memberId":"m1","members":["m2","m1"],"seq":6}"#,
+            ),
+            (
+                "/api/team/pull",
+                r#"{"ok":true,"seq":6,"members":["m2","m1"],"events":[{"seq":6,"type":"join","memberId":"m1"}]}"#,
+            ),
+        ]);
+        let out = mirror_wait(&base, "123456", Some("m1"), "5", 0).unwrap();
+        assert_eq!(out["members"].as_array().unwrap().len(), 2);
+        assert_eq!(out["seq"], 6);
+        assert_eq!(seen.lock().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn push_remote_rejoins_and_retries_once_when_not_member() {
+        let (base, seen) = mock_captain(vec![
+            (
+                "/api/team/push",
+                r#"{"ok":false,"hint":"你还不在这个团队里，先凭邀请码加入再发送"}"#,
+            ),
+            (
+                "/api/team/join",
+                r#"{"ok":true,"memberId":"m1","members":["m1"],"seq":1}"#,
+            ),
+            ("/api/team/push", r#"{"ok":true,"seq":2,"deduped":false}"#),
+        ]);
+        let out = push_remote(
+            &base,
+            "123456",
+            "m1",
+            "chat",
+            r#"{"id":"c1","text":"hi"}"#,
+            Some("c1"),
+        )
+        .unwrap();
+        assert_eq!(out["seq"], 2);
+        assert_eq!(seen.lock().unwrap().len(), 3);
     }
 }

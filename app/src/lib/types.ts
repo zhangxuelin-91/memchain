@@ -139,7 +139,7 @@ export const CATALOG_IDS = [
   'cloudflare-ai-gateway', 'cloudflare-workers-ai', 'deepseek', 'fireworks',
   'github-copilot', 'google', 'google-vertex', 'groq', 'huggingface', 'kimi',
   'minimax', 'mistral', 'moonshot', 'openai', 'openrouter', 'qwen',
-  'siliconflow', 'together', 'volcengine', 'xai', 'zhipu', 'nvidia', 'mistral',
+  'siliconflow', 'together', 'volcengine', 'xai', 'zhipu', 'nvidia',
 ] as const;
 
 /**

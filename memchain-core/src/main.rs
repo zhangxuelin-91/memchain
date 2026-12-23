@@ -3893,13 +3893,31 @@ fn handle_team_join(req: &Json) -> Json {
     let code = pick_str_or_empty(req, &b, "code");
     let member_id = {
         let m = pick_str_or_empty(req, &b, "memberId");
+        let m = m.trim().to_string();
         if m.is_empty() {
             gen_id("s")
         } else {
             m
         }
     };
+    // 队长标识是事件流里的固定 memberId：成员以 captain 加入
+    // 会在名单里冒出第二个队长、污染转让/资料归约，直接拒绝
+    // （本机队长不走 join，迁移后以成员身份加入用自己的 id）。
+    if member_id == memchain_team::collab::CAPTAIN_ID {
+        return err_status(403, "成员标识不能用队长标识，换一个再加入");
+    }
     team_with_store(req, |store| {
+        // 成员数上限：凭邀请码灌随机 memberId 能把名单与
+        // join 事件撑爆、挤掉聊天/任务；真实团队远小于此。
+        {
+            let rooms = team_rooms().lock().unwrap_or_else(|e| e.into_inner());
+            if rooms.contains(&code)
+                && !rooms.is_member(&code, &member_id)
+                && rooms.member_count(&code) >= 100
+            {
+                return err_status(403, "这个团队成员已满（100 人），请队长新建团队再加入");
+            }
+        }
         let joined = team_rooms().lock().unwrap_or_else(|e| e.into_inner()).join(
             &code,
             &member_id,
@@ -4311,10 +4329,7 @@ fn handle_share_organize(req: &Json) -> Json {
             }
             ids = memchain_memory::subtree_of(&parents, &tree_root);
             if ids.len() < 2 {
-                return err_status(
-                    400,
-                    "这个对话还没有子对话，先新建子对话再整棵树共享",
-                );
+                return err_status(400, "这个对话还没有子对话，先新建子对话再整棵树共享");
             }
         } else {
             for id in &wanted {
@@ -4566,7 +4581,11 @@ fn decorate_task(t: &Json, now: i64, offset_min: i64) -> Json {
     let enabled = !matches!(t.get("enabled"), Some(Json::Bool(false)));
     let anchor = {
         let last = task_num(t, "lastRunAt");
-        if last > 0 { last } else { task_num(t, "createdAt") }
+        if last > 0 {
+            last
+        } else {
+            task_num(t, "createdAt")
+        }
     };
     let next = if enabled {
         parsed
@@ -4575,11 +4594,12 @@ fn decorate_task(t: &Json, now: i64, offset_min: i64) -> Json {
     } else {
         None
     };
-    let set = |pairs: &mut Vec<(String, Json)>, key: &str, val: Json| {
-        match pairs.iter_mut().find(|(k, _)| k == key) {
-            Some(slot) => slot.1 = val,
-            None => pairs.push((key.into(), val)),
-        }
+    let set = |pairs: &mut Vec<(String, Json)>, key: &str, val: Json| match pairs
+        .iter_mut()
+        .find(|(k, _)| k == key)
+    {
+        Some(slot) => slot.1 = val,
+        None => pairs.push((key.into(), val)),
     };
     set(&mut pairs, "ruleOk", Json::Bool(parsed.is_some()));
     set(
@@ -4598,7 +4618,11 @@ fn run_tasks_tick(store: &Store, now: i64, offset_min: i64) -> Result<Vec<Json>,
         if matches!(t.get("enabled"), Some(Json::Bool(false))) {
             continue;
         }
-        let rule_text = t.get("rule").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let rule_text = t
+            .get("rule")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
         let Some(rule) = parse_rule(&rule_text) else {
             continue;
         };
@@ -4612,14 +4636,23 @@ fn run_tasks_tick(store: &Store, now: i64, offset_min: i64) -> Result<Vec<Json>,
         if slot <= last_run || slot <= created || now - slot > TASK_FIRE_GRACE_MS {
             continue;
         }
-        let id = t.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
-        let title = t.get("title").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let id = t
+            .get("id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let title = t
+            .get("title")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
         if let Json::Obj(pairs) = t {
-            let set = |pairs: &mut Vec<(String, Json)>, key: &str, val: i64| {
-                match pairs.iter_mut().find(|(k, _)| k == key) {
-                    Some(slot) => slot.1 = Json::Num(val.to_string()),
-                    None => pairs.push((key.into(), Json::Num(val.to_string()))),
-                }
+            let set = |pairs: &mut Vec<(String, Json)>, key: &str, val: i64| match pairs
+                .iter_mut()
+                .find(|(k, _)| k == key)
+            {
+                Some(slot) => slot.1 = Json::Num(val.to_string()),
+                None => pairs.push((key.into(), Json::Num(val.to_string()))),
             };
             set(pairs, "lastRunAt", slot);
             set(pairs, "lastFiredAt", now);
@@ -4663,7 +4696,12 @@ fn handle_tasks_get(req: &Json) -> Json {
         match load_tasks(store) {
             Ok(tasks) => ok(vec![(
                 "tasks".into(),
-                Json::Arr(tasks.iter().map(|t| decorate_task(t, now, offset)).collect()),
+                Json::Arr(
+                    tasks
+                        .iter()
+                        .map(|t| decorate_task(t, now, offset))
+                        .collect(),
+                ),
             )]),
             Err(e) => e,
         }
@@ -4743,7 +4781,12 @@ fn handle_tasks_put(req: &Json) -> Json {
         match store.kv_set("automation-tasks", &Json::Arr(tasks.clone()).to_line()) {
             Ok(()) => ok(vec![(
                 "tasks".into(),
-                Json::Arr(tasks.iter().map(|t| decorate_task(t, now, offset)).collect()),
+                Json::Arr(
+                    tasks
+                        .iter()
+                        .map(|t| decorate_task(t, now, offset))
+                        .collect(),
+                ),
             )]),
             Err(e) => store_err(e),
         }
@@ -6901,6 +6944,11 @@ mod tests {
         assert!(is_ok(&v), "{v:?}");
         assert_eq!(v.get("seq"), Some(&Json::Num("1".into())));
         assert_eq!(v.get("members").unwrap().as_arr().unwrap().len(), 1);
+        // 成员冒充队长标识加入被拒（名单不出现第二个队长）
+        let v = call(format!(
+            r#""op":"team.join","body":{{"code":"{room_code}","memberId":"captain"}}"#
+        ));
+        assert_eq!(v.get("status"), Some(&Json::Num("403".into())), "{v:?}");
         let v = call(format!(
             r#""op":"team.join","body":{{"code":"{room_code}"}}"#
         ));
@@ -8076,7 +8124,9 @@ mod tests {
         assert_eq!(v.get("persisted"), Some(&Json::Bool(true)));
         // 模拟队长重启：房间注册表与恢复标记全清
         *team_rooms().lock().unwrap_or_else(|e| e.into_inner()) = TeamRooms::new();
-        *team_restored_for().lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *team_restored_for()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
         let v = call(format!(
             r#""op":"team.pull","body":{{"code":"{code}","since":0}}"#
         ));
@@ -8086,7 +8136,13 @@ mod tests {
         let events = v.get("events").unwrap().as_arr().unwrap();
         assert_eq!(events.len(), 2);
         assert_eq!(
-            events[1].get("payload").unwrap().get("title").unwrap().as_str().unwrap(),
+            events[1]
+                .get("payload")
+                .unwrap()
+                .get("title")
+                .unwrap()
+                .as_str()
+                .unwrap(),
             "整理记忆"
         );
         // 重启后成员重连 join 幂等、seq 不重置
@@ -8104,9 +8160,8 @@ mod tests {
         let body = v.get("body").unwrap();
         assert_eq!(body.get("ok"), Some(&Json::Bool(true)), "{v:?}");
         assert!(body.get("bytes").unwrap().as_f64().unwrap() > 0.0);
-        let v = call(
-            r#""op":"files.read","path":"attachments/1-test.png","encoding":"base64""#.into(),
-        );
+        let v =
+            call(r#""op":"files.read","path":"attachments/1-test.png","encoding":"base64""#.into());
         let body = v.get("body").unwrap();
         assert_eq!(
             body.get("contentBase64").unwrap().as_str().unwrap(),

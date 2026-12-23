@@ -123,7 +123,7 @@ const dataDir = resolve(dunce(process.env.MEMCHAIN_DATA_DIR) || join(here, '..',
 const dbPath = join(dataDir, 'memchain.db');
 const credPath = join(dataDir, 'credentials.json');
 const port = +(process.env.MEMCHAIN_PORT || 17890);
-const VERSION = '0.3.54';
+const VERSION = '0.3.55';
 // 默认工作区：壳传 MEMCHAIN_WORKSPACE=AppData/workspace 并预创建；
 // 无壳直跑时回退应用根 workspace。目录建不出来（被同名文件占、权限、
 // 只读安装目录）时退到数据目录下 workspace 再退用户目录，宁可换个
@@ -617,7 +617,7 @@ const ROUTES = [
 // 跑完后同任务可正常再跑，不同任务不受影响。准入控制必须在
 // sidecar：core 主通道串行排队，迁进 core 时第二请求被看到
 // 已是第一跑完之后，去重失效。
-const multiInflight = new Set();
+const multiInflight = new Map(); // fingerprint -> token
 function multiFingerprint(body) {
   const b = body && typeof body === 'object' ? body : {};
   return JSON.stringify({
@@ -679,12 +679,44 @@ function waitTeam(code, ms, req) {
     req.once('close', finish); // 客户端断开即释放，不留挂起
   });
 }
+// 邀请码猜测限速：6 位码只有 90 万种，局域网里无限制试
+// join/pull 能在几十分钟内扫出房间并拉走工作区镜像。同
+// 来源 IP 一分钟内错码（404）满 20 次封一分钟；正常成员
+// 填错码的重试有前端退避（≤约 8 次/分钟），不受影响。
+const teamCodeFailures = new Map(); // ip -> {count, resetAt, blockedUntil}
+function teamCodeRateLimited(req) {
+  const e = teamCodeFailures.get(req.socket.remoteAddress || '');
+  return !!e && e.blockedUntil > Date.now();
+}
+function noteTeamCodeFailure(req) {
+  const ip = req.socket.remoteAddress || '';
+  const now = Date.now();
+  let e = teamCodeFailures.get(ip);
+  if (!e || now >= e.resetAt) {
+    e = { count: 0, resetAt: now + 60_000, blockedUntil: 0 };
+    teamCodeFailures.set(ip, e);
+  }
+  e.count += 1;
+  if (e.count >= 20) {
+    e.blockedUntil = now + 60_000;
+    e.count = 0;
+    e.resetAt = e.blockedUntil;
+  }
+  if (teamCodeFailures.size > 1000) {
+    for (const [k, v] of teamCodeFailures)
+      if (v.blockedUntil <= now && v.resetAt <= now) teamCodeFailures.delete(k);
+  }
+}
+function teamRateLimitReply(res) {
+  json(res, 429, { ok: false, reason: 'team_rate_limited',
+    hint: '邀请码错误次数太多，先等一分钟再试（确认队长给的邀请码没填错）' });
+}
 async function teamLongPull(req, res, payload) {
   const code = String(payload.code || '');
   const since = Math.max(0, Math.trunc(+payload.since) || 0);
   // 缓存已有增量直接回，不进 core
   const hit0 = cachedTeamPull(code, since);
-  if (hit0 && hit0.events.length) return json(res, 200, hit0);
+  if (hit0 && hit0.events.length) { json(res, 200, hit0); return 200; }
   const deadline = Date.now() + payload.wait;
   for (;;) {
     const { status, body } = await coreData('team.pull', payload, { channel: 'teamRoom' });
@@ -698,16 +730,19 @@ async function teamLongPull(req, res, payload) {
       teamEventCache.set(code, c);
     }
     const remain = deadline - Date.now();
-    if (status !== 200 || hasEvents || remain <= 0 || res.destroyed)
-      return json(res, status === 200 && out !== body ? body.httpStatus : status, out);
+    if (status !== 200 || hasEvents || remain <= 0 || res.destroyed) {
+      const finalStatus = status === 200 && out !== body ? body.httpStatus : status;
+      json(res, finalStatus, out);
+      return finalStatus;
+    }
     await waitTeam(code, remain, req);
-    if (res.destroyed) return;
+    if (res.destroyed) return 0;
     // 被 push/join 唤醒：缓存直回增量，省第二次 core pull
     const hit = cachedTeamPull(code, since);
-    if (hit && hit.events.length) return json(res, 200, hit);
+    if (hit && hit.events.length) { json(res, 200, hit); return 200; }
     if (Date.now() >= deadline) {
       const empty = cachedTeamPull(code, since);
-      if (empty) return json(res, 200, empty);
+      if (empty) { json(res, 200, empty); return 200; }
     }
   }
 }
@@ -736,16 +771,29 @@ async function dispatchRoute(req, res, path, method, url) {
       payload = { [key]: p[key] };
       if (spec.endsWith('+body')) payload.body = await bodyJson(req);
     } else payload = {};
-    if (r.op === 'team.pull' && payload.wait > 0) {
-      await teamLongPull(req, res, payload);
+    if (r.op === 'team.pull') {
+      if (teamCodeRateLimited(req)) { teamRateLimitReply(res); return true; }
+      if (payload.wait > 0) {
+        const status = await teamLongPull(req, res, payload);
+        if (status === 404) noteTeamCodeFailure(req);
+        return true;
+      }
+      const out = await coreRoute(res, r.op, payload, r.opts);
+      if (out && out.ok === false
+        && /房间不存在|邀请码不对/.test(out.hint || ''))
+        noteTeamCodeFailure(req);
       return true;
     }
     if (r.op === 'team.push' || r.op === 'team.join') {
+      if (teamCodeRateLimited(req)) { teamRateLimitReply(res); return true; }
       // teamRemote 真值由来源 IP 定，覆盖客户端同名字段：
       // 远程 push 的成员/白名单权限在 core 按此标记把关
       if (r.op === 'team.push' && isPlainObj(payload.body))
         payload.body.teamRemote = !isLoopbackRemote(req.socket.remoteAddress);
       const out = await coreRoute(res, r.op, payload, r.opts);
+      if (out && out.ok === false
+        && /房间不存在|邀请码不对/.test(out.hint || ''))
+        noteTeamCodeFailure(req);
       if (out && out.ok !== false) {
         const code = String(payload.body?.code || '');
         if (r.op === 'team.push' && typeof out.seq === 'number' && !out.deduped) {
@@ -785,9 +833,19 @@ async function dispatchRoute(req, res, path, method, url) {
           hint: '相同的多智能体任务还在运行中，不要重复提交，等它跑完再试' });
         return true;
       }
-      multiInflight.add(fp);
+      const token = {};
+      multiInflight.set(fp, token);
+      // 用户点停止（客户端断开）后同任务重发必须能真重跑：
+      // 断开即释放指纹（旧轮在 core 里跑完为止，结果无人
+      // 接收；token 比对防旧轮 finally 误删新轮指纹）。
+      res.once('close', () => {
+        if (!res.writableEnded && multiInflight.get(fp) === token)
+          multiInflight.delete(fp);
+      });
       try { await coreRoute(res, r.op, payload, r.opts); }
-      finally { multiInflight.delete(fp); }
+      finally {
+        if (multiInflight.get(fp) === token) multiInflight.delete(fp);
+      }
       return true;
     }
     await coreRoute(res, r.op, payload, r.opts);
@@ -905,12 +963,15 @@ const server = createServer({ maxHeaderSize: 65536 }, async (req, res) => {
         if (!r.ok || (out && out.ok === false)) {
           const hint = scrubVerbatimText((out && out.hint) || r.hint || r.error || '模型调用失败');
           if (!headersSent && out && out.phase === 'pre')
-            return json(res, r.httpStatus || r.status || 400, { ok: false, hint });
+            return json(res, r.httpStatus || r.status || 400,
+              { ok: false, hint, ...(out.reason ? { reason: out.reason } : {}) });
           if (!headersSent && /未知 op/.test(r.error || ''))
             return json(res, 503, { ok: false, reason: 'core_outdated',
               hint: 'Rust 核心版本太旧，不支持模型对话：请安装最新版忆链安装包（热更新换不了核心组件）' });
           streamFailed = true;
-          sse({ error: { message: hint } });
+          // 带上游真实状态码：前端容灾据此决定切不切备用模型
+          sse({ error: { message: hint },
+            ...(typeof out?.status === 'number' ? { status: out.status } : {}) });
         }
       } catch (e) {
         if (!headersSent)

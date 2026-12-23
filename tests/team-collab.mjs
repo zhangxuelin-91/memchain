@@ -53,6 +53,27 @@ check('聊天与队员镜像', st.chat.length === 1
 check('转让只认指名接任者', st.transferAccept?.code === '654321'
   && st.pendingTransfer === null);
 
+// 未指派认领 / 子任务冒名指派 / 孤儿子任务（与 Rust 同口径）
+{
+  const st2 = tc.reduceTeamEvents([
+    ev(1, 'join', 'm1', null),
+    ev(2, 'join', 'm2', null),
+    ev(3, 'task', 'captain', { taskId: 't1', title: '认领任务', assignee: '' }),
+    ev(4, 'task-status', 'm1', { taskId: 't1', status: 'doing' }),
+    ev(5, 'task-status', 'm2', { taskId: 't1', status: 'done' }),
+    ev(6, 'subtask', 'm1', { subId: 's1', parentTaskId: 't1', title: '子活', assignee: 'm2' }),
+    ev(7, 'subtask', 'm2', { subId: 's2', parentTaskId: 'ghost', title: '孤儿子任务' }),
+  ]);
+  const t = st2.tasks.find((x) => x.id === 't1');
+  const s1x = st2.tasks.find((x) => x.id === 's1');
+  const s2x = st2.tasks.find((x) => x.id === 's2');
+  check('未指派改状态即认领、他人不能再翻',
+    t.assignee === 'm1' && t.status === 'doing', JSON.stringify(t));
+  check('子任务冒名指派改回创建者', s1x.assignee === 'm1', JSON.stringify(s1x));
+  check('孤儿子任务升顶层可见', s2x.parentTaskId === '' && s2x.assignee === 'm2',
+    JSON.stringify(s2x));
+}
+
 // 乱序 + 重复到达收敛一致
 const shuffled = [...log].reverse().concat(log);
 check('乱序重复收敛一致',

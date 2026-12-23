@@ -158,6 +158,26 @@ struct CohortItem {
     id: String,
     value: String,
     created: i64,
+    /// 正文带更新表述（改为/以此为准…）：同毫秒批量提炼时
+    /// created 分不出新旧，更新版靠它胜出，不看传入顺序。
+    update_marker: bool,
+}
+
+/// 更新表述标记：出现即表明本节点是同事实的更新版。
+fn has_update_marker(body: &str) -> bool {
+    contains_any(
+        body,
+        &[
+            "改为",
+            "改成",
+            "更新为",
+            "调整为",
+            "以此为准",
+            "最新决定",
+            "重新定",
+            "改定",
+        ],
+    )
 }
 
 struct Corpus {
@@ -204,20 +224,26 @@ fn build_corpus(nodes: &[Node], mode: SearchMode) -> Corpus {
             if p.subject.is_empty() || js_len(&p.subject) < 2 {
                 continue;
             }
+            // 属性按同义词归一分组：旧版写「预算」、新版写「经费」
+            // 是同一事实，不归一则两组各只有一个值、时序取代永不
+            // 触发，旧版靠词面重复压过新版（审计实测）。
             cohorts
-                .entry(format!("{}|{}", p.subject, p.attr))
+                .entry(format!("{}|{}", p.subject, canon_attr(&p.attr)))
                 .or_default()
                 .push(CohortItem {
                     id: n.id.clone(),
                     value: p.value.clone(),
                     created: n.created,
+                    update_marker: has_update_marker(&n.body),
                 });
         }
     }
     cohorts.retain(|_, list| {
         let values: HashSet<&str> = list.iter().map(|x| x.value.as_str()).collect();
         let times: Vec<i64> = list.iter().map(|x| x.created).collect();
-        values.len() >= 2 && times.iter().max() != times.iter().min()
+        // 同毫秒也要能分新旧：有更新表述的一方即新版
+        values.len() >= 2
+            && (times.iter().max() != times.iter().min() || list.iter().any(|x| x.update_marker))
     });
     // by_id/children_of 只有 hybrid 因果链扩张用，bm25 跳过
     let by_id: HashMap<String, usize> = if mode == SearchMode::Bm25 {
@@ -319,6 +345,43 @@ fn mistake_signals(m: &Mistake) -> (Vec<String>, Vec<String>) {
     (strong, weak)
 }
 
+/// 独有值在文本中逐字出现且边界干净：数字值不许嵌在更长的数字里
+/// （错 2000 / 对 20000 时，问「20000 吗」不算命中错误说法，
+/// 含 20000 的正确节点也不许被拦截——子串匹配曾双向误伤）。
+fn contains_value(haystack: &str, value: &str) -> bool {
+    if value.is_empty() {
+        return false;
+    }
+    let edge_is_value_char = |edge: char, ch: char| {
+        if edge.is_ascii_digit() {
+            ch.is_ascii_digit() || ch == '.'
+        } else if edge.is_ascii_alphabetic() {
+            ch.is_ascii_alphanumeric() || matches!(ch, '_' | '+' | '-')
+        } else {
+            false
+        }
+    };
+    let first = value.chars().next().unwrap();
+    let last = value.chars().last().unwrap();
+    let mut from = 0usize;
+    while let Some(rel) = haystack[from..].find(value) {
+        let at = from + rel;
+        let before_ok = haystack[..at]
+            .chars()
+            .last()
+            .map_or(true, |c| !edge_is_value_char(first, c));
+        let after_ok = haystack[at + value.len()..]
+            .chars()
+            .next()
+            .map_or(true, |c| !edge_is_value_char(last, c));
+        if before_ok && after_ok {
+            return true;
+        }
+        from = at + haystack[at..].chars().next().map_or(1, |c| c.len_utf8());
+    }
+    false
+}
+
 /// 检索时应用记错本：scored 已排序未截断；返回调整后的列表。
 /// 查询命中错误说法时纠正节点优先并带 correction 标注；含错误内容的
 /// 节点降权拦截并带 mistakeBlocked 标注。
@@ -329,12 +392,19 @@ pub fn apply_mistakes(
     mistakes: &[Mistake],
     session_ids: Option<&HashSet<String>>,
 ) -> Vec<SearchHit> {
+    let node_by_id: HashMap<&str, &Node> = nodes.iter().map(|n| (n.id.as_str(), n)).collect();
     let all: Vec<&Mistake> = mistakes
         .iter()
         .filter(|m| match session_ids {
             None => true,
             Some(scope) => match &m.session_id {
-                None => true,
+                // 无会话归属但绑了节点的记错：节点不在本次作用域语料里
+                // 就不许跨会话拦截别家节点（串会话）；无节点绑定的
+                // 全局手动记错才全局生效。
+                None => match &m.node_id {
+                    None => true,
+                    Some(nid) => node_by_id.contains_key(nid.as_str()),
+                },
                 Some(sid) => scope.contains(sid),
             },
         })
@@ -343,12 +413,15 @@ pub fn apply_mistakes(
         return scored;
     }
     let q_norm = norm_text(q);
-    let node_by_id: HashMap<&str, &Node> = nodes.iter().map(|n| (n.id.as_str(), n)).collect();
     let mut inject: Vec<SearchHit> = Vec::new();
+    // 同一节点被多条记错命中时只处理一次：拦截降权/纠正加权/
+    // 注入都不叠加（两条记错曾把纠正分翻倍、拦截分压到 1.4%）。
+    let mut blocked_once: HashSet<String> = HashSet::new();
+    let mut corrected_once: HashSet<String> = HashSet::new();
     for m in all {
         let (strong, weak) = mistake_signals(m);
-        // 查询是否在问错误说法：独有值逐字出现，或错误句二元组高覆盖
-        let strong_hit = strong.iter().any(|v| q_norm.contains(v.as_str()));
+        // 查询是否在问错误说法：独有值边界干净地出现，或错误句二元组高覆盖
+        let strong_hit = strong.iter().any(|v| contains_value(&q_norm, v));
         let weak_hit = weak.len() >= 3
             && weak.iter().filter(|t| q.contains(t.as_str())).count() as f64 / weak.len() as f64
                 >= 0.6;
@@ -359,7 +432,7 @@ pub fn apply_mistakes(
             .filter(|t| js_len(t) > 1)
             .collect();
         for x in scored.iter_mut() {
-            if Some(&x.node.id) == m.node_id.as_ref() {
+            if Some(&x.node.id) == m.node_id.as_ref() || blocked_once.contains(&x.node.id) {
                 continue;
             }
             let body_norm = norm_text(&x.node.body);
@@ -376,7 +449,7 @@ pub fn apply_mistakes(
             let contains_wrong = if !strong.is_empty() {
                 strong
                     .iter()
-                    .any(|v| js_len(v) >= 3 && body_norm.contains(v.as_str()))
+                    .any(|v| js_len(v) >= 3 && contains_value(&body_norm, v))
                     && overlap >= 0.15
             } else {
                 let wn = norm_text(&m.wrong);
@@ -389,6 +462,7 @@ pub fn apply_mistakes(
                     correct: m.correct.clone(),
                     source: None,
                 });
+                blocked_once.insert(x.node.id.clone());
             }
         }
         if !query_hits_wrong {
@@ -400,32 +474,52 @@ pub fn apply_mistakes(
             .as_ref()
             .and_then(|nid| scored.iter().rposition(|x| &x.node.id == nid));
         if let Some(idx) = corr_idx {
-            let corr = &mut scored[idx];
-            corr.rank = round3(corr.rank * 1.8 + 2.0);
-            corr.correction = Some(Correction {
-                wrong: m.wrong.clone(),
-                correct: m.correct.clone(),
-                source: Some(m.source.clone()),
-            });
+            if corrected_once.insert(scored[idx].node.id.clone()) {
+                let corr = &mut scored[idx];
+                corr.rank = round3(corr.rank * 1.8 + 2.0);
+                corr.correction = Some(Correction {
+                    wrong: m.wrong.clone(),
+                    correct: m.correct.clone(),
+                    source: Some(m.source.clone()),
+                });
+            }
         } else if let Some(n) = m
             .node_id
             .as_ref()
             .and_then(|nid| node_by_id.get(nid.as_str()))
         {
-            let mut hit = SearchHit::bare(
-                (*n).clone(),
-                scored.first().map(|x| x.rank).unwrap_or(1.0) + 2.0,
-                0.0,
-                0.0,
-                "mistake-book",
-            );
-            hit.correction = Some(Correction {
-                wrong: m.wrong.clone(),
-                correct: m.correct.clone(),
-                source: Some(m.source.clone()),
-            });
-            inject.push(hit);
+            if corrected_once.insert(n.id.clone()) && !inject.iter().any(|h| h.node.id == n.id) {
+                let mut hit = SearchHit::bare(
+                    (*n).clone(),
+                    scored.first().map(|x| x.rank).unwrap_or(1.0) + 2.0,
+                    0.0,
+                    0.0,
+                    "mistake-book",
+                );
+                hit.correction = Some(Correction {
+                    wrong: m.wrong.clone(),
+                    correct: m.correct.clone(),
+                    source: Some(m.source.clone()),
+                });
+                inject.push(hit);
+            }
         }
+    }
+    // 因果链结果的顺序是链序不是分序：记错本重排只许动非链部分，
+    // 整链顺序原样保留（无关记错曾把全链打乱成锚点居中乱序）；
+    // 注入的纠正节点置于最前。
+    let chain_len = scored.iter().take_while(|x| x.chain_hop.is_some()).count();
+    if chain_len > 0 {
+        let rest = scored.split_off(chain_len);
+        let mut rest = rest;
+        rest.sort_by(|a, b| {
+            b.rank
+                .partial_cmp(&a.rank)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        inject.extend(scored);
+        inject.extend(rest);
+        return inject;
     }
     if !inject.is_empty() {
         inject.extend(scored);
@@ -492,13 +586,23 @@ pub fn search_memory(
         if pq.clean.is_empty() {
             return Vec::new(); // 纯套话查询无内容词，不靠向量噪声乱召回
         }
-        // 时序冲突：查当前事实默认最新版胜出，明说原来/最初/旧版时反过来
-        let historical = contains_any(
-            &q,
-            &[
-                "原来", "最初", "旧版", "旧的", "历史", "曾经", "以前", "原先",
-            ],
-        );
+        // 时序冲突：查当前事实默认最新版胜出，明说原来/最初/旧版时反过来；
+        // 但「不要原来的数，现在多少」是否定旧版不是查旧版，标记前
+        // 近距离有否定词时不算历史意图（审计实测误判 oldest）。
+        let historical = [
+            "原来", "最初", "旧版", "旧的", "历史", "曾经", "以前", "原先",
+        ]
+        .iter()
+        .any(|marker| {
+            q.match_indices(marker).any(|(at, _)| {
+                // 紧贴标记前的否定短语才算否定旧版（不要原来/不是旧版…），
+                // 「记不清以前的」这类远处否定字不误伤
+                let before = &q[..at];
+                !["不要", "不是", "不用", "别用", "别看", "勿用", "非"]
+                    .iter()
+                    .any(|neg| before.ends_with(neg))
+            })
+        });
         // 精确子串的稀有度：内容块在多少节点里逐字出现
         let chunk_idf: Vec<f64> = pq
             .chunks
@@ -732,8 +836,13 @@ pub fn search_memory(
                         rank *= w; // SLC 预取加成（调用方传入当前乘子）
                     }
                 }
-                // 相关性门槛：无词面/结构证据时不许靠向量噪声单独召回
-                if exact == 0.0 && joint == 0.0 && cons_boost == 0.0 && s < 1.0 {
+                // 相关性门槛：无词面/结构证据时不许靠本地哈希向量噪声
+                // 单独召回；但真远程 embedding 高相似是语义证据，
+                // 纯改写问法（零词面重合）靠它召回，不许一并杀掉。
+                // rank 只有 vec*1.6 量级，不会压过词面命中。
+                let remote_semantic = vec_src == "remote" && vec >= 0.5;
+                if exact == 0.0 && joint == 0.0 && cons_boost == 0.0 && s < 1.0 && !remote_semantic
+                {
                     rank = 0.0;
                 }
                 // 时序取代：本节点属于查询所问冲突组时胜出版放大、落败版压低
@@ -751,15 +860,22 @@ pub fn search_memory(
                     if !attr_hit {
                         continue;
                     }
-                    let key = format!("{}|{}", p.subject, p.attr);
+                    let key = format!("{}|{}", p.subject, canon_attr(&p.attr));
                     let list = match corpus.cohorts.get(&key) {
                         Some(l) => l,
                         None => continue,
                     };
+                    // 胜者：时间优先；同刻以更新表述定新旧（批量提炼
+                    // 同毫秒时传入顺序不可靠，旧版排前面曾误判 latest）
                     let winner = list.iter().reduce(|a, x| {
-                        if (historical && x.created < a.created)
-                            || (!historical && x.created > a.created)
-                        {
+                        let x_wins = if historical {
+                            x.created < a.created
+                                || (x.created == a.created && !x.update_marker && a.update_marker)
+                        } else {
+                            x.created > a.created
+                                || (x.created == a.created && x.update_marker && !a.update_marker)
+                        };
+                        if x_wins {
                             x
                         } else {
                             a
