@@ -4,9 +4,8 @@
   "sha256": "ad5ff8fe67b43121b915872deb1e5a2316927ade5f009efd0e15a4f32c82631c",
   "notes": "使用领域选择与行业知识库：首次选2个领域，150条知识包进入推理链",
   "installer": {
-    "version": "0.3.55",
-    "url": "https://github.com/zhangxuelin-91/memchain/releases/download/v0.3.55/MemChain_0.3.55_x64-setup.exe",
-    "notes": "0.3.55 可靠性深挖：协同组队/记忆检索/免费模型容灾，需重装",
-    "sha256": "8a0f56a06f9c0e0fd60230bd0d347bbee662c535b0567dfe8ba63e3b2319a918"
+    "version": "0.3.57",
+    "url": "https://github.com/zhangxuelin-91/memchain/releases/download/v0.3.57/MemChain_0.3.57_x64-setup.exe",
+    "notes": "忆链 MemChain 0.3.57 Windows 安装包（NSIS）"
   }
 }
