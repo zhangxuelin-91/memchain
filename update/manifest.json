@@ -1,8 +1,8 @@
 {
-  "version": "0.3.56",
-  "packageUrl": "package-0.3.56.json",
-  "sha256": "f587fc9cb42448d97f613deb9a87cafcb6469f470df72508e7af11d0840703fc",
-  "notes": "免费模型引导式一键配置：打开官网领key后剪贴板自动填入测试拉模型",
+  "version": "0.3.57",
+  "packageUrl": "package-0.3.57.json",
+  "sha256": "ad5ff8fe67b43121b915872deb1e5a2316927ade5f009efd0e15a4f32c82631c",
+  "notes": "使用领域选择与行业知识库：首次选2个领域，150条知识包进入推理链",
   "installer": {
     "version": "0.3.55",
     "url": "https://github.com/zhangxuelin-91/memchain/releases/download/v0.3.55/MemChain_0.3.55_x64-setup.exe",

@@ -15,6 +15,7 @@ import type {
 } from '../lib/types';
 import { DEFAULT_PREFS } from '../lib/types';
 import { scrubVerbatimText } from '../lib/paths';
+import { sanitizeDomains } from '../lib/domains';
 import {
   fallbackOrder, loadFallbackSlots, loadHealth, recordHealth, shouldFailover,
 } from '../lib/freeModels';
@@ -33,6 +34,7 @@ const LS = {
   prefs: 'memchain-prefs',
   feedback: 'memchain-feedback',
   collapsed: 'memchain-collapsed',
+  domains: 'memchain-domains',
 };
 const lsGet = (k: string): string | null => {
   try { return localStorage.getItem(k); } catch { return null; }
@@ -225,6 +227,11 @@ export interface AppState {
   descendantSummaryOff: string[];
   /** 本机偏好（设置六页对应行，sendKey 真生效） */
   prefs: AppPrefs;
+  /** 使用领域（最多 2 个，知识库注入范围；本机保存） */
+  domains: string[];
+  /** 是否已完成首次领域选择（跳过也算完成，不再弹引导） */
+  domainsChosen: boolean;
+  setDomains: (ids: string[]) => void;
   // 动作
   init: () => Promise<void>;
   /** 手动重新检测本地服务：原地探活+重拉，不刷新页面、不丢草稿 */
@@ -619,6 +626,13 @@ export const useAppStore = create<AppState>()((set, get) => {
     shareGroups: [],
     descendantSummaryOff: [],
     prefs: { ...DEFAULT_PREFS, ...(lsJson<Partial<AppPrefs>>(LS.prefs) ?? {}) },
+    domains: sanitizeDomains(lsJson<unknown>(LS.domains)),
+    domainsChosen: lsGet(LS.domains) != null,
+    setDomains: (ids) => {
+      const clean = sanitizeDomains(ids);
+      lsSet(LS.domains, JSON.stringify(clean));
+      set({ domains: clean, domainsChosen: true });
+    },
 
     showNotice,
     dismissNotice,
@@ -878,7 +892,7 @@ export const useAppStore = create<AppState>()((set, get) => {
               const m = get().multi;
               const r = await api.runMulti({
                 slots: m.slots.filter(Boolean), task: sendText, rounds: m.rounds,
-                signal: abort.signal,
+                signal: abort.signal, domains: get().domains,
               });
               reply = [
                 ...r.steps.map((x) => `【${x.agent} · ${x.phase}】\n${x.text}`),
@@ -958,6 +972,7 @@ export const useAppStore = create<AppState>()((set, get) => {
                 reply = await api.chatStream({
                   slot: curSlot, sessionId: sid, messages: history, scope,
                   effort: get().effort, signal: abort.signal,
+                  domains: get().domains,
                   onDelta: (_d, full) => {
                     const now = Date.now();
                     if (now - lastFlush > 60) { lastFlush = now; flush(full); }

@@ -21,6 +21,7 @@ members = [
     "crates/memchain-team",
     "crates/memchain-account",
     "crates/memchain-skills",
+    "crates/memchain-knowledge",
     "memchain-core",
 ]
 exclude = ["src-tauri"]

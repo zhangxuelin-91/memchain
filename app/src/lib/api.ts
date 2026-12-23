@@ -677,6 +677,8 @@ export async function chatStream(args: {
   effort?: 'low' | 'medium' | 'high';
   /** false 时不注入长期记忆（模型对比隔离，避免记忆污染对比） */
   useMemory?: boolean;
+  /** 使用领域 id（知识库检索注入范围，最多 2 个） */
+  domains?: string[];
   onDelta: (delta: string, full: string) => void;
   signal?: AbortSignal;
 }): Promise<string> {
@@ -691,6 +693,7 @@ export async function chatStream(args: {
         ...(args.effort && args.effort !== 'medium'
           ? { effort: args.effort } : {}),
         ...(args.useMemory === false ? { useMemory: false } : {}),
+        ...(args.domains?.length ? { domains: args.domains } : {}),
       }),
       signal: args.signal,
     });
@@ -1432,6 +1435,8 @@ export interface MultiResult {
 /** 主+副商讨/分方向（sidecar 编排，mode=auto 按有无副智能体决定） */
 export async function runMulti(args: {
   slots: string[]; task: string; rounds: number; signal?: AbortSignal;
+  /** 使用领域：知识库注入多智能体商讨推理链 */
+  domains?: string[];
 }): Promise<MultiResult> {
   // 重复模型拦截：同一 slot 配多个智能体只会重复花钱商讨，
   // 按顺序去重；轮数夹到 1..5；同任务在途重复提交只跑一次
@@ -1446,7 +1451,7 @@ export async function runMulti(args: {
         // 无停止信号时按 sidecar 300s 额度 + 余量自管超时；
         // 带 signal 时停止权归调用方，不叠加计时
         timeoutMs: args.signal ? undefined : 310_000,
-        body: JSON.stringify({ slots, task: args.task, rounds, mode: 'auto' }),
+        body: JSON.stringify({ slots, task: args.task, rounds, mode: 'auto', ...(args.domains?.length ? { domains: args.domains } : {}) }),
       });
       return { mode: str(d.mode), steps: d.steps ?? [], final: str(d.final) };
   };

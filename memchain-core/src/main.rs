@@ -5921,6 +5921,8 @@ fn handle_with_events(req: &Json, emit: &mut dyn FnMut(Json)) -> Json {
         "models.fetch" => routes::handle_models_fetch(req),
         "providers.test" => routes::handle_providers_test(req),
         "chat.send" => routes::handle_chat_send(req, emit),
+        "knowledge.domains" => routes::handle_knowledge_domains(req),
+        "knowledge.search" => routes::handle_knowledge_search(req),
         "multi.send" => routes::handle_multi_send(req),
         "perm.get" => routes::handle_perm_get(req),
         "perm.put" => routes::handle_perm_put(req),

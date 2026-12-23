@@ -578,6 +578,7 @@ dependencies = [
  "flate2",
  "memchain-account",
  "memchain-agent",
+ "memchain-knowledge",
  "memchain-memory",
  "memchain-model",
  "memchain-plugin",
@@ -589,6 +590,10 @@ dependencies = [
  "serde_json",
  "sha2",
 ]
+
+[[package]]
+name = "memchain-knowledge"
+version = "0.1.0"
 
 [[package]]
 name = "memchain-memory"

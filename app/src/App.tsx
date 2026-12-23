@@ -28,6 +28,8 @@ import PluginsPanel from './components/PluginsPanel';
 import TeamPanel from './components/TeamPanel';
 import MultiPanel from './components/MultiPanel';
 import AgentHub from './components/AgentHub';
+import DomainOnboarding, { DomainGrid } from './components/DomainPicker';
+import { domainName } from './lib/domains';
 import {
   isGoalManual, scopeCap, shareGroupOf, subtreeIds, useActiveSession,
   useAppStore,
@@ -780,6 +782,14 @@ export default function App() {
             切到{s.theme === 'dark' ? '日间' : '夜间'}
           </button>
         </div>
+        <div className="set-group">使用领域</div>
+        <div className="set-row">
+          <div className="info"><b>我的领域（选 2 个）</b>
+            <p>{s.domains.length
+              ? `当前：${s.domains.map(domainName).join('、')}。对话时会从对应行业知识库检索相关条目注入，让回答更懂行`
+              : '还没选领域：选 2 个后，对话会带上对应行业知识库'}</p></div>
+        </div>
+        <DomainGrid value={s.domains} onChange={s.setDomains} />
         <div className="set-row">
           <div className="info"><b>提示词优化</b><p>输入完单击输入框下方的「优化」按钮，在框内提炼成明确需求，可改可还原（有模型走大模型，无模型本地规则并标注）；手动触发，不会自动优化</p></div>
         </div>
@@ -1305,6 +1315,13 @@ export default function App() {
       {hubOpen && (
         <AgentHub onClose={() => setHubOpen(false)}
           onInsert={(text) => setInsertRequest({ text, nonce: Date.now() })} />
+      )}
+      {/* 首次引导只给新用户（无对话）；老用户在设置→通用选，不打扰 */}
+      {!s.domainsChosen && !s.loading && s.conn === 'online' && s.sessions.length === 0 && (
+        <DomainOnboarding onDone={(ids) => {
+          s.setDomains(ids);
+          if (ids.length) s.showNotice(`已选领域：${ids.map(domainName).join('、')}，知识库已启用`);
+        }} />
       )}
       <SettingsModal
         open={s.settingsOpen}

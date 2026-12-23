@@ -2472,6 +2472,57 @@ fn chat_scope_system(
 /// 解析提供商 → 流式 delta 事件。校验/注入/解析失败
 /// phase=pre（sidecar 回 JSON 错误），上游失败 phase=stream
 /// （sidecar 回 SSE error）。
+
+/// 领域知识库：领域清单（含每领域条目数），首次引导/设置页用。
+pub(crate) fn handle_knowledge_domains(_req: &Json) -> Json {
+    let domains: Vec<Json> = memchain_knowledge::DOMAINS
+        .iter()
+        .map(|d| {
+            Json::Obj(vec![
+                ("id".into(), s(d.id)),
+                ("name".into(), s(d.name)),
+                ("desc".into(), s(d.desc)),
+                ("entries".into(), n(memchain_knowledge::entry_count(d.id) as i64)),
+            ])
+        })
+        .collect();
+    http_ok(vec![("domains".into(), Json::Arr(domains))])
+}
+
+/// 领域知识检索：body {domains:[id..], q, limit} → 命中条目。
+pub(crate) fn handle_knowledge_search(req: &Json) -> Json {
+    let b = body_of(req);
+    let domains: Vec<String> = match b.get("domains") {
+        Some(Json::Arr(items)) => items
+            .iter()
+            .filter_map(|v| v.as_str().map(|x| x.to_string()))
+            .filter(|id| memchain_knowledge::domain_by_id(id).is_some())
+            .take(4)
+            .collect(),
+        _ => Vec::new(),
+    };
+    let q = b.get("q").and_then(|v| v.as_str()).unwrap_or("");
+    let limit = b
+        .get("limit")
+        .and_then(|v| v.as_f64())
+        .map(|v| v.clamp(1.0, 20.0) as usize)
+        .unwrap_or(5);
+    let refs: Vec<&str> = domains.iter().map(|x| x.as_str()).collect();
+    let hits: Vec<Json> = memchain_knowledge::search(&refs, q, limit)
+        .iter()
+        .map(|h| {
+            Json::Obj(vec![
+                ("domain".into(), s(h.entry.domain)),
+                ("title".into(), s(h.entry.title)),
+                ("body".into(), s(h.entry.body)),
+                ("steps".into(), s(h.entry.steps)),
+                ("score".into(), Json::Num(format!("{:.1}", h.score))),
+            ])
+        })
+        .collect();
+    http_ok(vec![("hits".into(), Json::Arr(hits))])
+}
+
 pub(crate) fn handle_chat_send(req: &Json, emit: &mut dyn FnMut(Json)) -> Json {
     let ctx = ctx_of(req);
     let b = body_of(req);
@@ -2626,6 +2677,39 @@ pub(crate) fn handle_chat_send(req: &Json, emit: &mut dyn FnMut(Json)) -> Json {
                 }
             }
         }
+
+        // 领域知识注入：用户选的 2 个领域内按本轮问题检索行业条目，
+        // 与长期记忆并列注入；无命中不硬塞。domains 非法值忽略。
+        {
+            let domains: Vec<String> = match b.get("domains") {
+                Some(Json::Arr(items)) => items
+                    .iter()
+                    .filter_map(|v| v.as_str().map(|x| x.to_string()))
+                    .filter(|id| memchain_knowledge::domain_by_id(id).is_some())
+                    .take(4)
+                    .collect(),
+                _ => Vec::new(),
+            };
+            if !domains.is_empty() {
+                let last_user = raw_messages
+                    .iter()
+                    .rev()
+                    .find(|m| m.get("role").and_then(|v| v.as_str()) == Some("user"));
+                if let Some(last_user) = last_user {
+                    let content = match last_user.get("content") {
+                        Some(Json::Str(text)) => text.clone(),
+                        Some(v) if truthy(v) => js_string(v),
+                        _ => String::new(),
+                    };
+                    let refs: Vec<&str> = domains.iter().map(|x| x.as_str()).collect();
+                    if let Some(block) = memchain_knowledge::injection_block(&refs, &content) {
+                        let mut injected = vec![ChatMessage::new("system", block)];
+                        injected.extend(messages.clone());
+                        messages = injected;
+                    }
+                }
+            }
+        }
         match resolve_provider(store, &ctx.cred_path, &provider_id) {
             Ok((_, client, _)) => {
                 resolved_client = Some(client);
@@ -2735,10 +2819,31 @@ pub(crate) fn handle_multi_send(req: &Json) -> Json {
     if slots.first().map(|x| x.is_none()).unwrap_or(true) {
         return http_err(400, "主智能体还没选模型：左侧「多智能体协同」里先选");
     }
-    let task = pick_str_or_empty(req, &b, "task");
-    if task.is_empty() {
+    let task_raw = pick_str_or_empty(req, &b, "task");
+    if task_raw.is_empty() {
         return http_err(400, "任务不能为空");
     }
+    // 领域知识服务推理链：商讨/分方向前先注入行业条目+推理脚手架，
+    // 副智能体挑错、主智能体裁决时有同一套方法论与检查清单可依，
+    // 弥补单模型（DeepSeek 等）领域行话与验证习惯的短板。
+    let task = {
+        let domains: Vec<String> = match b.get("domains") {
+            Some(Json::Arr(items)) => items
+                .iter()
+                .filter_map(|v| v.as_str().map(|x| x.to_string()))
+                .filter(|id| memchain_knowledge::domain_by_id(id).is_some())
+                .take(4)
+                .collect(),
+            _ => Vec::new(),
+        };
+        let refs: Vec<&str> = domains.iter().map(|x| x.as_str()).collect();
+        match memchain_knowledge::injection_block(&refs, &task_raw) {
+            Some(block) => format!(
+                "{block}\n【商讨要求】提案方按条目方法推导并写清前提；挑错方专查反例、边界与记错本式旧错误；裁决方逐条验证后再下结论，不确定处明说。\n\n任务：{task_raw}"
+            ),
+            None => task_raw,
+        }
+    };
     let mode = {
         let m = pick_str_or_empty(req, &b, "mode");
         if m.is_empty() {
