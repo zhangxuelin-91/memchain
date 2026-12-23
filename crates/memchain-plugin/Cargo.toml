@@ -14,3 +14,10 @@ flate2 = "1"
 # （与 rusqlite bundled 同类成本，Windows 走 MSVC）；只用
 # Runtime/Context/eval 基础面，不要 classes/properties/macro。
 rquickjs = { version = "0.8", default-features = false }
+# npm/GitHub 真下载：阻塞式客户端 + rustls（同 memchain-model 写法，
+# 纯 Rust TLS，Windows/Linux 同一实现）。调用方须在阻塞线程里用。
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
+# npm dist.integrity 的 sha512 SRI 校验（版本与 workspace Cargo.lock
+# 现有解析一致，不新增传递依赖）。
+sha2 = "0.11"
+base64 = "0.22"

@@ -14,7 +14,10 @@
 //! 设备文件/重复路径，压缩与解压体积、条目数、单文件大小都有
 //! 上限（防 zip 炸弹）；本地目录读取走 canonicalize 双查，
 //! 符号链接逃逸一律拒。双面插件的 browser 半（`dsh.client`）
-//! 只识别并报告，不在本层执行。
+//! 只识别并报告、不在本层执行，但声明了就必须真有入口文件
+//! （存在 + ≤2MB），否则拒登记——不登记指向空气的双面声明。
+//! GitHub archive（`repo-ref/` 顶层目录）走 [`inspect_archive`]：
+//! 自动剥一层顶层目录，可只取仓库内子目录落到包根。
 
 use std::collections::BTreeSet;
 use std::io::Read;
@@ -23,19 +26,21 @@ use std::path::{Path, PathBuf};
 use crate::sandbox::{read_bundle, run_plugin_bundle, RegisteredTool, SandboxLimits};
 use crate::{validate_manifest, Manifest, ValidatedPlugin};
 
-/// `cordis.patch.yml` 里的一条插件行（只解析组合层需要的字段，
-/// `config` 只记键名——配置值归运行时 settings/patch 合并层，
-/// 本轮不做完整 Cordis ctx，见 docs/plugin-compat.md）。
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// `cordis.patch.yml` 里的一条插件行（只解析组合层需要的字段）。
+/// `config` 解析标量值（string/number/bool）供 profile 合并层
+/// 用（见 [`crate::profile`]）；`config_keys` 保留键名清单
+/// （含嵌套块的键，config Map 只收标量值）。
+#[derive(Debug, Clone, PartialEq)]
 pub struct PatchEntry {
     pub id: Option<String>,
     pub name: Option<String>,
     pub disabled: bool,
     pub config_keys: Vec<String>,
+    pub config: serde_json::Map<String, serde_json::Value>,
 }
 
 /// 一个 bundle 校验通过后的完整结果（登记落库 + 可加载证明）。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct BundleInspection {
     pub validated: ValidatedPlugin,
     /// package.json 原文（落库 manifest 列）。
@@ -48,6 +53,9 @@ pub struct BundleInspection {
     pub logs: Vec<String>,
     /// 是否声明了 browser 半（`dsh.client`）；只报告不执行。
     pub has_client: bool,
+    /// browser 半入口相对路径（包内，已验存在且 ≤2MB）；
+    /// 未声明为 None。
+    pub client_rel: Option<String>,
     /// 包内文件相对路径清单（tgz 为解包清单，本地目录为遍历清单）。
     pub files: Vec<String>,
 }
@@ -138,6 +146,73 @@ fn scalar(raw: &str) -> String {
     }
 }
 
+/// YAML 标量 → JSON 值：引号串为 string，true/false 为 bool，
+/// 数字为 number，null/~/空为 Null，其余裸词为 string。
+fn scalar_value(raw: &str) -> serde_json::Value {
+    let s = raw.trim();
+    if s.len() >= 2 && s.starts_with('"') && s.ends_with('"') {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(s) {
+            return v;
+        }
+        return serde_json::Value::String(s[1..s.len() - 1].to_string());
+    }
+    if s.len() >= 2 && s.starts_with('\'') && s.ends_with('\'') {
+        return serde_json::Value::String(s[1..s.len() - 1].replace("''", "'"));
+    }
+    match s.to_ascii_lowercase().as_str() {
+        "true" | "yes" | "on" => return serde_json::Value::Bool(true),
+        "false" | "no" | "off" => return serde_json::Value::Bool(false),
+        "null" | "~" | "" => return serde_json::Value::Null,
+        _ => {}
+    }
+    if let Ok(n) = s.parse::<serde_json::Number>() {
+        return serde_json::Value::Number(n);
+    }
+    serde_json::Value::String(s.to_string())
+}
+
+fn record_config(entry: &mut PatchEntry, key: &str, value: &str) {
+    let key = key.trim().trim_matches(['\'', '"']).to_string();
+    if key.is_empty() {
+        return;
+    }
+    if !entry.config_keys.contains(&key) {
+        entry.config_keys.push(key.clone());
+    }
+    // 空值多为嵌套块的头（子键随后逐行进来、扁平记录），
+    // 不往 config 里塞 Null 占位
+    if !value.trim().is_empty() {
+        entry.config.insert(key, scalar_value(value));
+    }
+}
+
+/// 顶层逗号切分（尊重引号与 {} 嵌套），供流式映射解析。
+fn split_flow_parts(inner: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut depth = 0i32;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut cur = String::new();
+    for c in inner.chars() {
+        match c {
+            '\'' if !in_double => in_single = !in_single,
+            '"' if !in_single => in_double = !in_double,
+            '{' | '[' if !in_single && !in_double => depth += 1,
+            '}' | ']' if !in_single && !in_double => depth -= 1,
+            ',' if depth == 0 && !in_single && !in_double => {
+                parts.push(std::mem::take(&mut cur));
+                continue;
+            }
+            _ => {}
+        }
+        cur.push(c);
+    }
+    if !cur.trim().is_empty() {
+        parts.push(cur);
+    }
+    parts
+}
+
 fn apply_patch_kv(entry: &mut PatchEntry, key: &str, value: &str) {
     match key {
         "id" => entry.id = Some(scalar(value)).filter(|s| !s.is_empty()),
@@ -147,6 +222,17 @@ fn apply_patch_kv(entry: &mut PatchEntry, key: &str, value: &str) {
                 scalar(value).to_ascii_lowercase().as_str(),
                 "true" | "yes" | "on" | "1"
             )
+        }
+        "config" => {
+            // 流式 config：config: {prefix: hi, retries: 3}
+            let v = value.trim();
+            if v.starts_with('{') && v.ends_with('}') {
+                for part in split_flow_parts(&v[1..v.len() - 1]) {
+                    if let Some((k, val)) = part.split_once(':') {
+                        record_config(entry, k, val);
+                    }
+                }
+            }
         }
         _ => {}
     }
@@ -203,13 +289,14 @@ pub fn parse_cordis_patch(text: &str) -> Result<Vec<PatchEntry>, String> {
                 name: None,
                 disabled: false,
                 config_keys: Vec::new(),
+                config: serde_json::Map::new(),
             };
             let rest = content[1..].trim();
             cur_key_indent = None;
             in_config = false;
             if rest.starts_with('{') && rest.ends_with('}') {
                 // 流式映射：- {id: x, name: y, disabled: true}
-                for part in rest[1..rest.len() - 1].split(',') {
+                for part in split_flow_parts(&rest[1..rest.len() - 1]) {
                     if let Some((k, v)) = part.split_once(':') {
                         apply_patch_kv(&mut entry, k.trim(), v.trim());
                     }
@@ -232,11 +319,8 @@ pub fn parse_cordis_patch(text: &str) -> Result<Vec<PatchEntry>, String> {
             continue; // 列表前的包裹键（plugins: 等）
         };
         if in_config && indent > config_indent {
-            if let Some((k, _)) = content.split_once(':') {
-                let k = k.trim().trim_matches(['\'', '"']).to_string();
-                if !k.is_empty() && !entry.config_keys.contains(&k) {
-                    entry.config_keys.push(k);
-                }
+            if let Some((k, v)) = content.split_once(':') {
+                record_config(entry, k, v);
             }
             continue;
         }
@@ -326,6 +410,54 @@ fn list_files(dir: &Path) -> Vec<String> {
     out
 }
 
+/// browser 半入口上限（双面插件 client 入口文件）。
+const MAX_CLIENT_BYTES: u64 = 2 << 20;
+
+/// 声明了 `dsh.client` 就必须真有入口文件：相对路径安全、
+/// canonicalize 双查不逃逸、存在且 ≤2MB，否则拒登记。
+/// 返回规范化相对路径（剥 `./` 前缀）；未声明返回 None。
+fn inspect_client(dir: &Path, manifest: &Manifest) -> Result<Option<String>, String> {
+    let Some(rel) = manifest
+        .dsh_client
+        .as_deref()
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+    else {
+        return Ok(None);
+    };
+    if crate::is_unsafe_bundle_path(rel) {
+        return Err(format!(
+            "dsh.client 入口不安全：{rel}（只能是插件目录内的相对路径）"
+        ));
+    }
+    let base = dir
+        .canonicalize()
+        .map_err(|e| format!("插件目录不存在：{}（{e}）", dir.display()))?;
+    let real = base
+        .join(rel)
+        .canonicalize()
+        .map_err(|_| format!("声明了 dsh.client（{rel}）但包内没有这个入口文件，拒绝登记"))?;
+    if !real.starts_with(&base) {
+        return Err(format!(
+            "dsh.client 入口不安全：{rel}（符号链接逃逸插件目录）"
+        ));
+    }
+    let meta =
+        std::fs::metadata(&real).map_err(|e| format!("dsh.client 入口不可读：{rel}（{e}）"))?;
+    if !meta.is_file() {
+        return Err(format!("dsh.client 入口不是文件：{rel}，拒绝登记"));
+    }
+    if meta.len() > MAX_CLIENT_BYTES {
+        return Err(format!(
+            "dsh.client 入口过大（上限 {}MB）：{rel}，拒绝登记",
+            MAX_CLIENT_BYTES >> 20
+        ));
+    }
+    Ok(Some(
+        rel.strip_prefix("./").unwrap_or(rel).replace('\\', "/"),
+    ))
+}
+
 /// 校验一个本地插件目录（manifest + cordis.patch.yml + bundle
 /// 入口 + 沙箱真加载），全过才返回可登记结果。
 pub fn inspect_plugin_dir(dir: &Path) -> Result<BundleInspection, String> {
@@ -356,11 +488,22 @@ fn inspect_dir_with_files(
         .bundle
         .clone()
         .ok_or_else(|| "package.json 里没有 dsh.bundle，不是 DSH 插件包".to_string())?;
+    let client_rel = inspect_client(dir, &manifest)?;
     let code = read_bundle(dir, &bundle_rel)?;
-    let outcome = run_plugin_bundle(&code, "{}", SandboxLimits::default())
+    // 导入校验真加载用 bundle 自带 patch config（name 对位条目，
+    // 无对位取首条），与 profile 加载的 config 分层口径一致，
+    // 不让插件拿到空 config 注册出 undefined 工具名。
+    let patch_config = patch_entries
+        .iter()
+        .find(|e| e.name.as_deref() == Some(validated.name.as_str()))
+        .or_else(|| patch_entries.first())
+        .map(|e| serde_json::Value::Object(e.config.clone()).to_string())
+        .unwrap_or_else(|| "{}".to_string());
+    let outcome = run_plugin_bundle(&code, &patch_config, SandboxLimits::default())
         .map_err(|e| format!("插件 bundle 沙箱加载失败：{e}"))?;
     Ok(BundleInspection {
-        has_client: manifest.dsh_client.is_some(),
+        has_client: client_rel.is_some(),
+        client_rel,
         validated,
         manifest_text,
         patch_entries,
@@ -553,6 +696,90 @@ fn parse_pax_path(body: &[u8]) -> Option<String> {
 /// 真解包 `.tgz` 到 `dest`（须为不存在或空目录，防覆盖已有文件）。
 /// npm pack 形态的 `package/` 前缀自动剥掉。返回解出的文件清单。
 pub fn extract_tgz(bytes: &[u8], dest: &Path) -> Result<Vec<String>, String> {
+    unpack_tgz(bytes, dest, |mut entries| {
+        // npm pack 统一带 package/ 前缀；全条目同前缀才剥
+        if entries
+            .iter()
+            .all(|e| e.path == "package" || e.path.starts_with("package/"))
+        {
+            for e in &mut entries {
+                e.path = e.path.trim_start_matches("package/").to_string();
+            }
+            entries.retain(|e| !e.path.is_empty());
+        }
+        Ok(entries)
+    })
+}
+
+/// 真解包 GitHub archive（tar.gz）到 `dest`：顶层 `repo-ref/`
+/// 目录自动剥一层（全条目同顶层目录才剥）；`subdir` 给定时
+/// 只取该子目录内容落到 dest 根（monorepo 插件包位置）。
+/// 防穿越/链接/炸弹校验与 [`extract_tgz`] 同一套。返回文件清单。
+pub fn extract_archive(
+    bytes: &[u8],
+    dest: &Path,
+    subdir: Option<&str>,
+) -> Result<Vec<String>, String> {
+    let subdir = match subdir.map(str::trim).filter(|s| !s.is_empty()) {
+        None => None,
+        Some(sub) => {
+            let sub = sub.trim_matches('/');
+            if sub.is_empty() || crate::is_unsafe_bundle_path(sub) {
+                return Err(format!("archive 子目录不合法：{sub}"));
+            }
+            // 折叠 . 段，与 tar 路径规范化口径一致
+            let parts: Vec<&str> = sub.split('/').filter(|s| *s != ".").collect();
+            if parts.is_empty() {
+                None
+            } else {
+                Some(parts.join("/"))
+            }
+        }
+    };
+    unpack_tgz(bytes, dest, |mut entries| {
+        // GitHub archive 全条目同顶层目录 repo-ref/：剥一层。
+        // 顶层已有散文件（首段不一致）则不剥，按原样落。
+        let top = entries
+            .first()
+            .map(|e| e.path.split('/').next().unwrap_or("").to_string());
+        if let Some(top) = top.filter(|t| !t.is_empty()) {
+            let prefix = format!("{top}/");
+            if entries
+                .iter()
+                .all(|e| e.path == top || e.path.starts_with(&prefix))
+                && entries.iter().any(|e| e.path.starts_with(&prefix))
+            {
+                for e in &mut entries {
+                    e.path = e.path.strip_prefix(&prefix).unwrap_or("").to_string();
+                }
+                entries.retain(|e| !e.path.is_empty());
+            }
+        }
+        if let Some(sub) = &subdir {
+            let prefix = format!("{sub}/");
+            entries.retain(|e| e.path == *sub || e.path.starts_with(&prefix));
+            if !entries.iter().any(|e| !e.is_dir) {
+                return Err(format!(
+                    "archive 里没有子目录 {sub}（或子目录是空的），检查 GitHub spec 的子目录"
+                ));
+            }
+            for e in &mut entries {
+                e.path = e.path.strip_prefix(&prefix).unwrap_or("").to_string();
+            }
+            entries.retain(|e| !e.path.is_empty());
+        }
+        Ok(entries)
+    })
+}
+
+/// 解包共用骨架：gzip 限额解压 → tar 解析（防穿越/链接/炸弹）
+/// → transform 做前缀剥离/子目录选取 → 落盘（dest 须不存在
+/// 或为空，防覆盖）。
+fn unpack_tgz(
+    bytes: &[u8],
+    dest: &Path,
+    transform: impl FnOnce(Vec<TarEntry>) -> Result<Vec<TarEntry>, String>,
+) -> Result<Vec<String>, String> {
     if bytes.len() > MAX_TGZ_BYTES {
         return Err(format!("tarball 过大（上限 {}MB）", MAX_TGZ_BYTES >> 20));
     }
@@ -569,19 +796,13 @@ pub fn extract_tgz(bytes: &[u8], dest: &Path) -> Result<Vec<String>, String> {
             MAX_UNPACKED_BYTES >> 20
         ));
     }
-    let mut entries = parse_tar(&tar_data)?;
+    let entries = parse_tar(&tar_data)?;
     if entries.is_empty() {
         return Err("tarball 是空的".to_string());
     }
-    // npm pack 统一带 package/ 前缀；全条目同前缀才剥
-    if entries
-        .iter()
-        .all(|e| e.path == "package" || e.path.starts_with("package/"))
-    {
-        for e in &mut entries {
-            e.path = e.path.trim_start_matches("package/").to_string();
-        }
-        entries.retain(|e| !e.path.is_empty());
+    let entries = transform(entries)?;
+    if entries.is_empty() {
+        return Err("tarball 解包后是空的".to_string());
     }
     if dest.exists() {
         let non_empty = std::fs::read_dir(dest)
@@ -632,6 +853,24 @@ pub fn inspect_tgz(bytes: &[u8], dest: &Path) -> Result<BundleInspection, String
     }
 }
 
+/// 解包 GitHub archive 并按 bundle 口径全量校验（顶层
+/// `repo-ref/` 自动剥一层，`subdir` 只取子目录）；校验不过
+/// 清掉解包目录，不留半成品登记。
+pub fn inspect_archive(
+    bytes: &[u8],
+    dest: &Path,
+    subdir: Option<&str>,
+) -> Result<BundleInspection, String> {
+    let files = extract_archive(bytes, dest, subdir)?;
+    match inspect_dir_with_files(dest, Some(files)) {
+        Ok(insp) => Ok(insp),
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(dest);
+            Err(e)
+        }
+    }
+}
+
 // ---------- GitHub 安装 spec ----------
 
 /// GitHub 插件来源 spec：`github:owner/repo[#ref[:子目录]]`，
@@ -660,6 +899,17 @@ impl GithubSpec {
                 self.owner, self.repo, git_ref
             ),
         }
+    }
+
+    /// codeload archive 下载地址（ref 缺省 HEAD；子目录不进
+    /// URL——archive 是整仓，子目录在解包时选取）。
+    pub fn archive_url(&self) -> String {
+        format!(
+            "https://codeload.github.com/{}/{}/tar.gz/{}",
+            self.owner,
+            self.repo,
+            self.git_ref.as_deref().unwrap_or("HEAD")
+        )
     }
 
     /// 落库 source 串（可回溯到确切 ref）。
@@ -795,6 +1045,12 @@ mod tests {
         assert_eq!(entries[0].name.as_deref(), Some("@scope/demo"));
         assert!(!entries[0].disabled);
         assert_eq!(entries[0].config_keys, vec!["prefix", "retries"]);
+        // config 标量值真解析（string/number），供 profile 合并
+        assert_eq!(
+            entries[0].config["prefix"],
+            serde_json::Value::String("hi".into())
+        );
+        assert_eq!(entries[0].config["retries"], serde_json::Value::from(3));
         assert!(entries[1].disabled);
         // 包裹键 + 流式映射
         let entries = parse_cordis_patch("plugins:\n  - {id: a, name: pkg-a}\n").unwrap();
@@ -979,5 +1235,134 @@ mod tests {
         assert!(inspect_plugin_dir(&dir).is_err());
         let _ = std::fs::remove_dir_all(&dir);
         assert!(inspect_plugin_dir(&dir).is_err());
+    }
+
+    #[test]
+    fn cordis_patch_config_scalars() {
+        let entries = parse_cordis_patch(
+            "- id: demo\n  config:\n    prefix: 'hi there'\n    retries: 3\n    ratio: 1.5\n    flag: true\n    quoted-num: \"0123\"\n- {id: flow, config: {x: 1, y: hi, z: false}}\n- id: inline\n  config: {a: 2}\n",
+        )
+        .unwrap();
+        assert_eq!(entries.len(), 3);
+        let c = &entries[0].config;
+        assert_eq!(c["prefix"], serde_json::Value::String("hi there".into()));
+        assert_eq!(c["retries"], serde_json::Value::from(3));
+        assert_eq!(c["ratio"], serde_json::json!(1.5));
+        assert_eq!(c["flag"], serde_json::Value::Bool(true));
+        assert_eq!(c["quoted-num"], serde_json::Value::String("0123".into()));
+        // 流式 config（条目流式映射内嵌套 + 条目级内联）
+        assert_eq!(entries[1].config["x"], serde_json::Value::from(1));
+        assert_eq!(
+            entries[1].config["y"],
+            serde_json::Value::String("hi".into())
+        );
+        assert_eq!(entries[1].config["z"], serde_json::Value::Bool(false));
+        assert_eq!(entries[2].config["a"], serde_json::Value::from(2));
+    }
+
+    #[test]
+    fn archive_strips_top_dir_and_subdir() {
+        // GitHub archive 形态：repo-main/ 顶层 + monorepo 子目录
+        let tgz = make_tgz(&[
+            ("repo-main/", b'5', b""),
+            ("repo-main/README.md", b'0', b"readme"),
+            (
+                "repo-main/packages/demo/package.json",
+                b'0',
+                DEMO_MANIFEST.as_bytes(),
+            ),
+            (
+                "repo-main/packages/demo/cordis.patch.yml",
+                b'0',
+                DEMO_PATCH.as_bytes(),
+            ),
+            (
+                "repo-main/packages/demo/dist/index.js",
+                b'0',
+                DEMO_BUNDLE.as_bytes(),
+            ),
+        ]);
+        // 子目录选取：只取 packages/demo 落包根并全量校验
+        let dest = temp_dest("archive-sub");
+        let insp = inspect_archive(&tgz, &dest, Some("packages/demo")).unwrap();
+        assert_eq!(insp.validated.name, "@scope/demo");
+        assert_eq!(insp.files.len(), 3);
+        assert!(dest.join("package.json").is_file());
+        assert!(!dest.join("README.md").exists());
+        let _ = std::fs::remove_dir_all(&dest);
+        // 不带子目录：剥顶层后包根无 package.json，校验拒且清目录
+        let dest = temp_dest("archive-root");
+        assert!(inspect_archive(&tgz, &dest, None).is_err());
+        assert!(!dest.exists());
+        // 子目录不存在：明确报错
+        let err =
+            extract_archive(&tgz, &temp_dest("archive-nosub"), Some("packages/nope")).unwrap_err();
+        assert!(err.contains("子目录"), "{err}");
+        // 子目录穿越拒
+        assert!(extract_archive(&tgz, &temp_dest("archive-trav"), Some("../outside")).is_err());
+        // archive 内穿越/链接条目仍被同一套校验拒
+        let evil = make_tgz(&[("repo-main/../evil.js", b'0', b"x")]);
+        assert!(extract_archive(&evil, &temp_dest("archive-evil"), None).is_err());
+        let link = make_tgz(&[("repo-main/link.js", b'2', b"")]);
+        assert!(extract_archive(&link, &temp_dest("archive-link"), None).is_err());
+        // 插件就在仓库根：剥顶层即包根
+        let root_tgz = make_tgz(&[
+            ("repo-v1/package.json", b'0', DEMO_MANIFEST.as_bytes()),
+            ("repo-v1/cordis.patch.yml", b'0', DEMO_PATCH.as_bytes()),
+            ("repo-v1/dist/index.js", b'0', DEMO_BUNDLE.as_bytes()),
+        ]);
+        let dest = temp_dest("archive-rootpkg");
+        let insp = inspect_archive(&root_tgz, &dest, None).unwrap();
+        assert_eq!(insp.tools[0].name, "demo-echo");
+        let _ = std::fs::remove_dir_all(&dest);
+    }
+
+    #[test]
+    fn client_entry_must_exist_and_fit() {
+        const CLIENT_MANIFEST: &str = r#"{"name":"@scope/demo","version":"1.0.0",
+            "dsh":{"bundle":"dist/index.js","client":"dist/client.js"}}"#;
+        // 声明了 client 但包内没这个文件：拒登记且清解包目录
+        let tgz = make_tgz(&[
+            ("package/package.json", b'0', CLIENT_MANIFEST.as_bytes()),
+            ("package/cordis.patch.yml", b'0', DEMO_PATCH.as_bytes()),
+            ("package/dist/index.js", b'0', DEMO_BUNDLE.as_bytes()),
+        ]);
+        let dest = temp_dest("client-missing");
+        let err = inspect_tgz(&tgz, &dest).unwrap_err();
+        assert!(err.contains("dsh.client"), "{err}");
+        assert!(!dest.exists(), "校验失败不留半成品目录");
+        // client 入口真在：client_rel 报告、has_client 保留
+        let tgz = make_tgz(&[
+            ("package/package.json", b'0', CLIENT_MANIFEST.as_bytes()),
+            ("package/cordis.patch.yml", b'0', DEMO_PATCH.as_bytes()),
+            ("package/dist/index.js", b'0', DEMO_BUNDLE.as_bytes()),
+            ("package/dist/client.js", b'0', b"export default {};"),
+        ]);
+        let dest = temp_dest("client-ok");
+        let insp = inspect_tgz(&tgz, &dest).unwrap();
+        assert!(insp.has_client);
+        assert_eq!(insp.client_rel.as_deref(), Some("dist/client.js"));
+        let _ = std::fs::remove_dir_all(&dest);
+        // client 入口超 2MB：拒
+        let big = vec![b'x'; (2 << 20) + 1];
+        let tgz = make_tgz(&[
+            ("package/package.json", b'0', CLIENT_MANIFEST.as_bytes()),
+            ("package/cordis.patch.yml", b'0', DEMO_PATCH.as_bytes()),
+            ("package/dist/index.js", b'0', DEMO_BUNDLE.as_bytes()),
+            ("package/dist/client.js", b'0', &big),
+        ]);
+        let err = inspect_tgz(&tgz, &temp_dest("client-big")).unwrap_err();
+        assert!(err.contains("dsh.client") && err.contains("过大"), "{err}");
+        // 未声明 client：client_rel None、has_client false
+        let tgz = make_tgz(&[
+            ("package/package.json", b'0', DEMO_MANIFEST.as_bytes()),
+            ("package/cordis.patch.yml", b'0', DEMO_PATCH.as_bytes()),
+            ("package/dist/index.js", b'0', DEMO_BUNDLE.as_bytes()),
+        ]);
+        let dest = temp_dest("client-none");
+        let insp = inspect_tgz(&tgz, &dest).unwrap();
+        assert!(!insp.has_client);
+        assert_eq!(insp.client_rel, None);
+        let _ = std::fs::remove_dir_all(&dest);
     }
 }

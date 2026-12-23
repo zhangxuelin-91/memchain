@@ -1,6 +1,6 @@
 {
-  "version": "0.3.33",
-  "packageUrl": "package-0.3.33.json",
-  "sha256": "a30af2c07a0222273350cb16896a29137ededa47d5823d9eadc6e61bcb6b1422",
-  "notes": "大改重装弹窗/DSH插件真导入/sidecar瘦身/检索提速"
+  "version": "0.3.34",
+  "packageUrl": "package-0.3.34.json",
+  "sha256": "ee98774813ce01122885b9f6fedd716fa6454522af0943c1862d439513e1b583",
+  "notes": "插件npm/GitHub真下载、双面UI插件、Cordis ctx/profile"
 }

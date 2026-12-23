@@ -27,7 +27,7 @@ const dataDir = dunce(process.env.MEMCHAIN_DATA_DIR) || join(here, '..', 'data')
 const dbPath = join(dataDir, 'memchain.db');
 const credPath = join(dataDir, 'credentials.json');
 const port = +(process.env.MEMCHAIN_PORT || 17890);
-const VERSION = '0.3.33';
+const VERSION = '0.3.34';
 const workspaceRoot = resolve(dunce(process.env.MEMCHAIN_WORKSPACE) || join(here, '..', 'workspace'));
 try { await mkdir(workspaceRoot, { recursive: true }); await mkdir(dataDir, { recursive: true }); }
 catch (e) { console.error('数据/工作目录无法创建（权限或磁盘问题）：', e.message); process.exit(2); }
@@ -260,6 +260,17 @@ const ROUTES = [
   // DSH bundle 真导入（本地目录/tgz 解包校验落盘，core 沙箱真加载后登记）
   ['POST', '/api/plugins/import-local', 'plugins.importLocal', 'body', { timeout: 120000 }],
   ['POST', '/api/plugins/import-tarball', 'plugins.importTarball', 'body', { timeout: 180000 }],
+  // npm/GitHub 真下载安装（registry/codeload 拉包+校验+落盘，下载耗时给足）
+  ['POST', '/api/plugins/import-npm', 'plugins.importNpm', 'body', { timeout: 300000 }],
+  ['POST', '/api/plugins/import-github', 'plugins.importGithub', 'body', { timeout: 300000 }],
+  // profile 组合与按组合加载；browser 半入口代码供给。
+  // 路由顺序确认：profile 是 GET/PUT 一段、client 是 GET 两段
+  // （:name/client），与下面 DELETE/PATCH 的 :name 一段不同方法
+  // 不同段数，不会被误吞；仍排在 :name 前防将来加 GET :name 时踩坑
+  ['GET', '/api/plugins/profile', 'plugins.profile.get'],
+  ['PUT', '/api/plugins/profile', 'plugins.profile.put', 'body'],
+  ['POST', '/api/plugins/load-profile', 'plugins.loadProfile', 'body?', { timeout: 300000 }],
+  ['GET', '/api/plugins/:name/client', 'plugins.client', 'param!'],
   ['DELETE', '/api/plugins/:name', 'plugins.delete', 'param!'],
   ['PATCH', '/api/plugins/:name', 'plugins.patch', 'param!+body'],
   ['GET', '/api/state', 'state.get'], ['PUT', '/api/state', 'state.put', 'body'],

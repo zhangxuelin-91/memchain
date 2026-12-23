@@ -486,7 +486,11 @@ export async function listPlugins(): Promise<PluginInfo[]> {
     scope: Array.isArray(r.scope)
       ? (r.scope as unknown[]).map((x) => str(x)).filter(Boolean)
       : null,
-    installDir: str(r.install_dir),
+    installDir: str(r.install_dir ?? r.installDir),
+    // 列表可能不带 hasClient：带了才填，没带留 undefined 走 client 接口探测
+    hasClient: typeof (r.hasClient ?? r.has_client) === 'boolean'
+      ? (r.hasClient ?? r.has_client) as boolean
+      : undefined,
   }));
 }
 
@@ -527,6 +531,201 @@ export async function loadPluginCode(
     '/api/plugins/load', { code },
   );
   return { tools: d.tools ?? [], hint: str(d.hint) };
+}
+
+// ---------- 插件真下载导入 / 双面 UI client / profile ----------
+// 后端真下载落盘校验（不再浏览器拉 package.json 登记级安装）；
+// 错误体 { ok:false, hint } 由 api() 原样抛 ApiError，界面直接显示 hint。
+
+export interface PluginToolRef { name: string; desc: string }
+
+/** tools 可能是工具数组，也可能只是个数：统一成数组 + 计数，界面只认计数 */
+function toToolRefs(v: unknown): { tools: PluginToolRef[]; toolCount: number } {
+  if (typeof v === 'number' && Number.isFinite(v)) {
+    return { tools: [], toolCount: Math.max(0, Math.trunc(v)) };
+  }
+  if (!Array.isArray(v)) return { tools: [], toolCount: 0 };
+  const tools = v.map((t) => (typeof t === 'string'
+    ? { name: t, desc: '' }
+    : {
+      name: str((t as Row)?.name),
+      desc: str((t as Row)?.desc ?? (t as Row)?.description),
+    })).filter((t) => t.name);
+  return { tools, toolCount: tools.length };
+}
+
+/** conflicts/skipped/logs 可能是字符串数组或对象数组：压成人话行 */
+function toLines(v: unknown): string[] {
+  if (typeof v === 'string') return v.trim() ? [v] : [];
+  if (!Array.isArray(v)) return [];
+  return v.map((x) => {
+    if (typeof x === 'string') return x;
+    if (x && typeof x === 'object') {
+      const r = x as Row;
+      const head = str(r.name ?? r.plugin ?? r.id);
+      const tail = str(r.reason ?? r.hint ?? r.message ?? r.desc ?? r.detail);
+      if (head || tail) return head && tail ? `${head}：${tail}` : head || tail;
+      try { return JSON.stringify(x); } catch { return String(x); }
+    }
+    return str(x);
+  }).filter(Boolean);
+}
+
+export interface PluginImportResult {
+  name: string; version: string; source: string; installDir: string;
+  /** 双面插件：包内带 client 界面入口 */
+  hasClient: boolean;
+  tools: PluginToolRef[];
+  toolCount: number;
+  /** npm 包完整性（integrity）校验结果；GitHub 导入无此字段 */
+  integrityVerified?: boolean;
+  /** 本次是否真下载了包（false = 本地已有，直接复用） */
+  downloaded: boolean;
+}
+
+function toImportResult(d: Row): PluginImportResult {
+  const { tools, toolCount } = toToolRefs(d.tools);
+  return {
+    name: str(d.name), version: str(d.version), source: str(d.source),
+    installDir: str(d.installDir ?? d.install_dir),
+    hasClient: d.hasClient === true,
+    tools, toolCount,
+    integrityVerified: typeof d.integrityVerified === 'boolean'
+      ? d.integrityVerified : undefined,
+    downloaded: typeof d.downloaded === 'boolean' ? d.downloaded : true,
+  };
+}
+
+/**
+ * 从 npm 真下载安装：spec 支持 name / @scope/name / name@版本。
+ * 后端下载 tarball、验 integrity 与 dsh.bundle 后落盘登记；
+ * 失败抛 ApiError，hint 是人话原因（包不存在/不是 DSH 插件/网络等）。
+ */
+export async function importPluginNpm(
+  spec: string, category?: string,
+): Promise<PluginImportResult> {
+  const d = await post<Row>('/api/plugins/import-npm', {
+    spec: spec.trim(), category: category || undefined,
+  });
+  return toImportResult(d);
+}
+
+/**
+ * 从 GitHub 真下载安装：spec 形如 github:owner/repo#分支/tag/commit
+ * （裸 owner/repo 后端同样认）。无 integrityVerified 字段。
+ */
+export async function importPluginGithub(
+  spec: string, category?: string,
+): Promise<PluginImportResult> {
+  const d = await post<Row>('/api/plugins/import-github', {
+    spec: spec.trim(), category: category || undefined,
+  });
+  return toImportResult(d);
+}
+
+export interface PluginClientInfo {
+  name: string; version: string;
+  /** 是否带界面；false 时 code 为空，hint 说明原因 */
+  hasClient: boolean;
+  /** client 入口在包内的相对路径 */
+  clientRel?: string;
+  /** client 代码全文（module/exports 形，导出 apply(ctx)） */
+  code?: string;
+  hint?: string;
+}
+
+/** 取已安装插件的 client 界面代码；无界面/未安装时 hint 原样抛或随回包带回 */
+export async function getPluginClient(name: string): Promise<PluginClientInfo> {
+  const d = await api<Row>(`/api/plugins/${encodeURIComponent(name)}/client`);
+  return {
+    name: str(d.name) || name,
+    version: str(d.version),
+    hasClient: d.hasClient === true,
+    clientRel: str(d.clientRel) || undefined,
+    code: typeof d.code === 'string' && d.code ? d.code : undefined,
+    hint: str(d.hint) || undefined,
+  };
+}
+
+export interface PluginProfilePatch {
+  name: string;
+  disabled?: boolean;
+  config?: Record<string, unknown>;
+}
+export interface PluginProfile {
+  name: string;
+  /** bundle（插件）按加载顺序排列的名字列表 */
+  bundles: string[];
+  patch: PluginProfilePatch[];
+}
+
+function toProfile(v: unknown): PluginProfile {
+  const r = (v && typeof v === 'object' ? v : {}) as Row;
+  const bundles = Array.isArray(r.bundles)
+    ? r.bundles.map((b) => (typeof b === 'string'
+      ? b : str((b as Row)?.name))).filter(Boolean)
+    : [];
+  const patch = Array.isArray(r.patch)
+    ? r.patch.map((p) => {
+      const e = (p && typeof p === 'object' ? p : {}) as Row;
+      return {
+        name: str(e.name),
+        disabled: typeof e.disabled === 'boolean' ? e.disabled : undefined,
+        config: (e.config && typeof e.config === 'object'
+          && !Array.isArray(e.config))
+          ? e.config as Record<string, unknown> : undefined,
+      };
+    }).filter((p) => p.name)
+    : [];
+  return { name: str(r.name) || 'memchain', bundles, patch };
+}
+
+export async function getPluginProfile(): Promise<PluginProfile> {
+  const d = await api<{ profile: unknown }>('/api/plugins/profile');
+  return toProfile(d.profile);
+}
+
+/** 保存 profile（PUT 与 GET 同形：{ profile: {...} }），返回落库后的 profile */
+export async function putPluginProfile(
+  profile: PluginProfile,
+): Promise<PluginProfile> {
+  const d = await api<{ profile?: unknown }>('/api/plugins/profile', {
+    method: 'PUT', body: JSON.stringify({ profile }),
+  });
+  return d.profile ? toProfile(d.profile) : profile;
+}
+
+export interface PluginProfileLoadResult {
+  loaded: {
+    name: string;
+    tools: PluginToolRef[];
+    toolCount: number;
+    logs: string[];
+    /** 加载时执行了的副作用（effect）个数 */
+    effectsRun: number;
+  }[];
+  /** 人话行：冲突说明 */
+  conflicts: string[];
+  /** 人话行：被跳过的 bundle 及原因 */
+  skipped: string[];
+}
+
+/** 按当前 profile 的 bundles 顺序真加载插件，返回工具/冲突/跳过明细 */
+export async function loadPluginProfile(): Promise<PluginProfileLoadResult> {
+  const d = await post<Row>('/api/plugins/load-profile', {});
+  const loaded = Array.isArray(d.loaded)
+    ? d.loaded.map((x) => {
+      const r = (x && typeof x === 'object' ? x : {}) as Row;
+      const { tools, toolCount } = toToolRefs(r.tools);
+      return {
+        name: str(r.name), tools, toolCount,
+        logs: toLines(r.logs),
+        effectsRun: Array.isArray(r.effectsRun)
+          ? r.effectsRun.length : num(r.effectsRun),
+      };
+    }).filter((x) => x.name)
+    : [];
+  return { loaded, conflicts: toLines(d.conflicts), skipped: toLines(d.skipped) };
 }
 
 export async function detectSkills(): Promise<{

@@ -1,17 +1,20 @@
 // 插件 / Skill / MCP 管理（设置 → 连接器 与左栏「插件」共用同一组件）。
-// 插件市场：已安装（启停/卸载/作用域）/ 发现（社区目录一键安装）/
-// 添加（npm/GitHub#ref/本地目录/离线包 .tgz 真解包校验，须含
-// dsh.bundle + cordis.patch.yml）+ 沙箱真加载验证工具。
+// 插件市场：已安装（启停/卸载/作用域/双面插件打开界面 + profile 区）/
+// 发现（社区目录一键安装）/ 添加（npm/GitHub 由后端真下载落盘校验，
+// 本地目录/离线包 .tgz 浏览器侧真解包校验，须含 dsh.bundle +
+// cordis.patch.yml）+ 沙箱真加载验证工具。
 // 分类/来源/作用域走落库字段（PluginInfo），不靠硬编码目录猜。
 // Skill：扫描本机目录 + 按路径导入，实时搜索；只读检测，不假装已启用。
 // MCP：可视化配置持久化 + 真启动握手测试；env 打码值保存时不回写。
 import { useCallback, useEffect, useRef, useState } from 'react';
 import * as api from '../lib/api';
-import {
-  extractTgzTextFiles, inspectBundleFiles, parseGithubSpec,
-} from '../lib/pluginBundle';
+import { extractTgzTextFiles, inspectBundleFiles } from '../lib/pluginBundle';
 import type { McpServer, PluginInfo, SkillInfo } from '../lib/types';
 import { useAppStore } from '../store/useAppStore';
+import PluginClientView from './PluginClientView';
+import {
+  IconChevronD, IconChevronU, IconClose, IconLayers, IconLayout,
+} from './icons';
 
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 const MASKED = /^••••/;
@@ -48,8 +51,9 @@ export default function PluginsPanel() {
 }
 
 // 插件市场目录（单文件 DISCOVER + 内置 bundle）：发现页索引为社区目录，
-// 安装时真拉 npm/GitHub 的 package.json 交后端校验 dsh.bundle 登记，
-// 分类/来源随安装落库；拉不到/不是 DSH 插件就如实报错，不假装已安装。
+// 安装走后端真下载（import-npm/import-github：下载 tarball、校验
+// dsh.bundle 后落盘登记），分类随安装落库；下载不到/不是 DSH 插件
+// 就把后端 hint 如实报错，不假装已安装。
 // catOf 只作旧登记（无落库分类）的兜底展示。
 const PLUG_CATS = ['全部', '记忆', 'Skills', 'Tools', 'Web',
   'Infrastructure', 'Integration', 'Workflow', 'Experimental'];
@@ -65,37 +69,6 @@ const DISCOVER = [
 const catOf = (name: string) =>
   [...BUILTIN_PLUGINS, ...DISCOVER].find((x) => x.name === name)?.cat;
 
-async function fetchNpmManifest(
-  spec: string,
-): Promise<{ manifest: Record<string, unknown>; source: string }> {
-  // 支持 name / @scope/name / name@版本 / @scope/name@版本
-  const at = spec.lastIndexOf('@');
-  const name = at > 0 ? spec.slice(0, at) : spec;
-  const version = at > 0 ? spec.slice(at + 1) : 'latest';
-  const r = await fetch(
-    `https://registry.npmjs.org/${encodeURIComponent(name)}/${encodeURIComponent(version)}`);
-  if (!r.ok) throw new Error(`npm 上找不到 ${spec}（${r.status}），检查包名或网络`);
-  return {
-    manifest: (await r.json()) as Record<string, unknown>,
-    source: `npm:${spec}`,
-  };
-}
-async function fetchGithubManifest(
-  spec: string,
-): Promise<{ manifest: Record<string, unknown>; source: string }> {
-  const parsed = parseGithubSpec(spec);
-  const r = await fetch(parsed.rawUrl);
-  if (!r.ok) {
-    throw new Error(
-      `读不到 ${parsed.owner}/${parsed.repo}`
-      + `${parsed.ref ? `#${parsed.ref}` : ''} 的 package.json（${r.status}），检查仓库名/分支`);
-  }
-  return {
-    manifest: (await r.json()) as Record<string, unknown>,
-    source: parsed.source,
-  };
-}
-
 function PluginsTab() {
   const showNotice = useAppStore((st) => st.showNotice);
   const [sub, setSub] = useState<'installed' | 'discover' | 'add'>('installed');
@@ -109,6 +82,12 @@ function PluginsTab() {
   const [addMode, setAddMode] = useState<'npm' | 'git' | 'local' | 'tarball'>('npm');
   const [spec, setSpec] = useState('');
   const [scopeDraft, setScopeDraft] = useState<Record<string, string>>({});
+  // 正在真下载安装的 spec（发现页/添加页按钮显示「下载安装中…」）
+  const [installing, setInstalling] = useState<string | null>(null);
+  // 双面插件界面：hasClient 探测结果缓存 + 当前打开界面的插件
+  const [clientKnown, setClientKnown] = useState<Record<string, boolean>>({});
+  const [openClient, setOpenClient] = useState<string | null>(null);
+  const probedRef = useRef<Set<string>>(new Set());
   const dirRef = useRef<HTMLInputElement>(null);
   const tgzRef = useRef<HTMLInputElement>(null);
 
@@ -122,6 +101,20 @@ function PluginsTab() {
   }, []);
   useEffect(() => { void refresh(); }, [refresh]);
 
+  // list 回包可能没有 hasClient：缺字段的插件逐个用 client 接口探测
+  // （探测失败按无界面处理，不刷错误；真下载安装回包直接种子缓存）
+  useEffect(() => {
+    for (const p of plugins ?? []) {
+      if (p.hasClient !== undefined || p.name in clientKnown
+        || probedRef.current.has(p.name)) continue;
+      probedRef.current.add(p.name);
+      void api.getPluginClient(p.name)
+        .then((c) => setClientKnown((prev) => ({ ...prev, [p.name]: c.hasClient })))
+        .catch(() => setClientKnown((prev) => ({ ...prev, [p.name]: false })));
+    }
+  }, [plugins, clientKnown]);
+  const hasClientOf = (p: PluginInfo) => p.hasClient ?? clientKnown[p.name];
+
   const installManifest = async (
     manifest: Record<string, unknown>,
     meta?: { category?: string; source?: string },
@@ -132,20 +125,36 @@ function PluginsTab() {
     showNotice(notice ?? `插件 ${name} 已登记安装并启用`);
     setSub('installed');
   };
+  // npm/GitHub/发现页安装：后端真下载落盘校验（不再浏览器拉
+  // package.json 登记级安装）；失败 hint 原样显示，成功报工具数/
+  // 是否带界面/npm 完整性校验结果。
   const installFrom = async (
     kind: 'npm' | 'git', value: string, category?: string,
   ) => {
     const v = value.trim();
     if (!v) { setError(kind === 'npm' ? '先填 npm 包名' : '先填 GitHub 仓库 owner/repo'); return; }
     setBusy(true);
+    setInstalling(v);
     setError(null);
     try {
-      const { manifest, source } = kind === 'npm'
-        ? await fetchNpmManifest(v) : await fetchGithubManifest(v);
-      await installManifest(manifest, { category, source });
+      const r = kind === 'npm'
+        ? await api.importPluginNpm(v, category)
+        : await api.importPluginGithub(v, category);
+      probedRef.current.add(r.name);
+      setClientKnown((prev) => ({ ...prev, [r.name]: r.hasClient }));
+      await refresh();
+      const bits = [`工具 ${r.toolCount} 个`];
+      if (r.hasClient) bits.push('带界面，可在已安装里打开');
+      if (r.integrityVerified === true) bits.push('完整性校验通过');
+      if (r.integrityVerified === false) bits.push('registry 未提供完整性校验值，未做校验');
+      if (!r.downloaded) bits.push('本地已有包，未重新下载');
+      showNotice(
+        `插件 ${r.name}${r.version ? ` v${r.version}` : ''} 已下载安装并启用`
+        + `（${bits.join('，')}）`);
+      setSub('installed');
     } catch (e) {
       setError(`安装失败：${errText(e)}`);
-    } finally { setBusy(false); }
+    } finally { setBusy(false); setInstalling(null); }
   };
   // 本地目录 / 离线包：真校验（manifest+patch+bundle 入口）+
   // 沙箱真加载注册工具，全过才登记；任一步失败如实报错不登记。
@@ -211,6 +220,8 @@ function PluginsTab() {
     setBusy(true);
     try {
       await api.deletePlugin(name);
+      if (openClient === name) setOpenClient(null);
+      probedRef.current.delete(name);
       await refresh();
       showNotice(`已移除插件 ${name}`);
     } catch (e) {
@@ -221,6 +232,7 @@ function PluginsTab() {
     setBusy(true);
     try {
       await api.setPluginEnabled(p.name, !p.enabled);
+      if (p.enabled && openClient === p.name) setOpenClient(null);
       await refresh();
       showNotice(`${p.name} ${p.enabled ? '已停用' : '已启用'}`);
     } catch (e) {
@@ -277,6 +289,7 @@ function PluginsTab() {
             >{label}</button>
           ))}
       </div>
+      {sub === 'installed' && <PluginProfileSection plugins={plugins} />}
       {sub !== 'add' && (
         <>
           <div className="mp-field">
@@ -337,11 +350,24 @@ function PluginsTab() {
                       ? '作用域：全部对话'
                       : `作用域：${p.scope.length} 个对话`}
                   </span>
+                  {hasClientOf(p) && (
+                    <button
+                      className="chip-btn"
+                      onClick={() => setOpenClient(
+                        openClient === p.name ? null : p.name)}
+                    >{IconLayout}{openClient === p.name ? '关闭界面' : '打开界面'}</button>
+                  )}
                   <button
                     className="btn-line mp-del" disabled={busy}
                     onClick={() => void remove(p.name)}
                   >卸载</button>
                 </div>
+                {openClient === p.name && (
+                  <PluginClientView
+                    name={p.name} version={p.version}
+                    onClose={() => setOpenClient(null)}
+                  />
+                )}
                 <div style={{ display: 'flex', gap: 8, marginTop: 8 }}>
                   <input
                     style={{ flex: 1 }} disabled={busy}
@@ -385,7 +411,8 @@ function PluginsTab() {
                   <button
                     className="chip-btn" disabled={busy || installedNames.has(d.name)}
                     onClick={() => void installFrom('npm', d.name, d.cat)}
-                  >{installedNames.has(d.name) ? '已安装' : busy ? '安装中…' : '安装'}</button>
+                  >{installedNames.has(d.name) ? '已安装'
+                    : installing === d.name ? '下载安装中…' : '安装'}</button>
                 </div>
               </div>
             ))}
@@ -395,8 +422,9 @@ function PluginsTab() {
           )}
           <p className="mp-intro">
             发现页索引来自社区插件市场与 GitHub 的 dsh-plugin 主题；DSH 本身不预置
-            官方索引。安装时拉取该包的 package.json 校验 dsh.bundle 后登记，
-            分类与来源随安装落库；不是 DSH 插件会被拒绝并说明原因。
+            官方索引。安装时由本地服务真下载该包、校验完整性与 dsh.bundle
+            后落盘登记，分类随安装落库；下载不到或不是 DSH 插件会被拒绝
+            并说明原因。带界面的插件装好后可在「已安装」里打开界面。
           </p>
         </>
       )}
@@ -427,8 +455,16 @@ function PluginsTab() {
                 <button
                   className="btn primary" disabled={busy}
                   onClick={() => void installFrom(addMode, spec)}
-                >{busy ? '安装中…' : '安装'}</button>
+                >{installing ? '下载安装中…' : '安装'}</button>
               </div>
+            )}
+            {(addMode === 'npm' || addMode === 'git') && (
+              <p className="mp-intro" style={{ marginTop: 10 }}>
+                由本地服务真下载{addMode === 'npm'
+                  ? ' npm 包并校验完整性' : ' GitHub 仓库包'}，
+                校验 dsh.bundle 后落盘安装；失败会说明原因，
+                不会只登记一个跑不起来的名字。
+              </p>
             )}
             {addMode === 'local' && (
               <>
@@ -504,6 +540,255 @@ function PluginsTab() {
         }}
       />
       {error && <div className="form-err" role="alert">{error}</div>}
+    </div>
+  );
+}
+
+// 插件 profile 区（已安装页顶部，可折叠）：bundles 顺序即加载顺序，
+// 可上移/下移/移出、把已安装插件加入、patch 禁用开关（config 原样
+// 保留不编辑）；保存走 PUT，「按 profile 加载」真加载并展示
+// loaded 工具数 / conflicts / skipped。有未保存改动时先保存再加载。
+function PluginProfileSection({ plugins }: { plugins: PluginInfo[] | null }) {
+  const showNotice = useAppStore((st) => st.showNotice);
+  const [open, setOpen] = useState(false);
+  const [draft, setDraft] = useState<api.PluginProfile | null>(null);
+  const [savedJson, setSavedJson] = useState('');
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [pick, setPick] = useState('');
+  const [result, setResult] = useState<api.PluginProfileLoadResult | null>(null);
+
+  const load = useCallback(async () => {
+    try {
+      const p = await api.getPluginProfile();
+      setDraft(p);
+      setSavedJson(JSON.stringify(p));
+      setLoadError(null);
+    } catch (e) {
+      setLoadError(`profile 没读出来：${errText(e)}`);
+    }
+  }, []);
+  useEffect(() => { void load(); }, [load]);
+
+  const dirty = draft !== null && JSON.stringify(draft) !== savedJson;
+  const installedNames = new Set((plugins ?? []).map((p) => p.name));
+  const addable = (plugins ?? []).filter(
+    (p) => draft !== null && !draft.bundles.includes(p.name));
+  const patchOf = (name: string) => draft?.patch.find((x) => x.name === name);
+
+  const mutate = (fn: (p: api.PluginProfile) => api.PluginProfile) =>
+    setDraft((prev) => (prev ? fn(prev) : prev));
+  const move = (i: number, dir: -1 | 1) => mutate((p) => {
+    const bundles = [...p.bundles];
+    const j = i + dir;
+    if (j < 0 || j >= bundles.length) return p;
+    [bundles[i], bundles[j]] = [bundles[j], bundles[i]];
+    return { ...p, bundles };
+  });
+  const removeBundle = (name: string) => mutate((p) => ({
+    ...p, bundles: p.bundles.filter((b) => b !== name),
+  }));
+  const addBundle = () => {
+    const name = pick || addable[0]?.name;
+    if (!name) return;
+    mutate((p) => (p.bundles.includes(name)
+      ? p : { ...p, bundles: [...p.bundles, name] }));
+    setPick('');
+  };
+  const toggleDisabled = (name: string) => mutate((p) => {
+    const cur = p.patch.find((x) => x.name === name);
+    const patch = cur
+      ? p.patch.map((x) => (x.name === name ? { ...x, disabled: !x.disabled } : x))
+      : [...p.patch, { name, disabled: true }];
+    return { ...p, patch };
+  });
+
+  const save = async (): Promise<boolean> => {
+    if (!draft) return false;
+    const saved = await api.putPluginProfile(draft);
+    setDraft(saved);
+    setSavedJson(JSON.stringify(saved));
+    return true;
+  };
+  const onSave = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      if (await save() && draft) {
+        showNotice(`profile「${draft.name}」已保存（${draft.bundles.length} 个 bundle）`);
+      }
+    } catch (e) {
+      setError(`profile 保存失败：${errText(e)}`);
+    } finally { setBusy(false); }
+  };
+  const onLoadProfile = async () => {
+    setBusy(true);
+    setError(null);
+    setResult(null);
+    try {
+      if (dirty) await save();
+      const r = await api.loadPluginProfile();
+      setResult(r);
+      const tools = r.loaded.reduce((n, x) => n + x.toolCount, 0);
+      showNotice(
+        `已按 profile 加载 ${r.loaded.length} 个插件、共 ${tools} 个工具`
+        + (r.conflicts.length ? `，${r.conflicts.length} 处冲突` : '')
+        + (r.skipped.length ? `，跳过 ${r.skipped.length} 个` : ''));
+    } catch (e) {
+      setError(`按 profile 加载失败：${errText(e)}`);
+    } finally { setBusy(false); }
+  };
+
+  const summary = draft
+    ? `${draft.name} · ${draft.bundles.length} 个 bundle${dirty ? ' · 有未保存改动' : ''}`
+    : loadError ? '读取失败，展开重试' : '读取中…';
+
+  return (
+    <div className="plug-profile">
+      <button
+        className="plug-profile-head" aria-expanded={open}
+        onClick={() => setOpen((v) => !v)}
+      >
+        {IconLayers}
+        <span className="grow">插件 Profile<small>　{summary}</small></span>
+        {open ? IconChevronU : IconChevronD}
+      </button>
+      {open && (
+        <div className="plug-profile-body">
+          {!draft && loadError && (
+            <>
+              <div className="form-err" role="alert">{loadError}</div>
+              <button className="btn-line" disabled={busy} onClick={() => void load()}>
+                重新读取
+              </button>
+            </>
+          )}
+          {!draft && !loadError && <p className="mp-intro">正在读取 profile…</p>}
+          {draft && (
+            <>
+              <p className="mp-intro">
+                bundles 顺序即加载顺序；禁用开关只改 patch 的 disabled，
+                已有 config 原样保留。保存后点「按 profile 加载」真加载验证。
+              </p>
+              <div className="mp-field">
+                <label>Profile 名</label>
+                <input
+                  value={draft.name} disabled={busy}
+                  onChange={(e) => mutate((p) => ({ ...p, name: e.target.value }))}
+                />
+              </div>
+              {draft.bundles.length === 0 && (
+                <p className="mp-intro">profile 里还没有 bundle，从下面把已安装插件加入。</p>
+              )}
+              {draft.bundles.map((name, i) => {
+                const disabled = patchOf(name)?.disabled === true;
+                return (
+                  <div className="plug-bundle-row" key={name}>
+                    <span className="src-badge">{i + 1}</span>
+                    <span className="grow">
+                      <b>{name}</b>
+                      {!installedNames.has(name) && (
+                        <span className="mp-tag">未安装</span>
+                      )}
+                      {disabled && <span className="mp-tag">profile 中已禁用</span>}
+                    </span>
+                    <button
+                      className="btn-line sm" disabled={busy}
+                      onClick={() => toggleDisabled(name)}
+                    >{disabled ? '启用' : '禁用'}</button>
+                    <button
+                      className="icon-btn sm" disabled={busy || i === 0}
+                      title="上移" aria-label={`上移 ${name}`}
+                      onClick={() => move(i, -1)}
+                    >{IconChevronU}</button>
+                    <button
+                      className="icon-btn sm"
+                      disabled={busy || i === draft.bundles.length - 1}
+                      title="下移" aria-label={`下移 ${name}`}
+                      onClick={() => move(i, 1)}
+                    >{IconChevronD}</button>
+                    <button
+                      className="icon-btn sm" disabled={busy}
+                      title="移出 profile" aria-label={`移出 ${name}`}
+                      onClick={() => removeBundle(name)}
+                    >{IconClose}</button>
+                  </div>
+                );
+              })}
+              <div className="mp-field" style={{ marginTop: 12 }}>
+                <label>把已安装插件加入 profile</label>
+                {addable.length > 0 ? (
+                  <div style={{ display: 'flex', gap: 8 }}>
+                    <select
+                      style={{ flex: 1, minWidth: 0, width: 'auto' }}
+                      value={pick || addable[0].name} disabled={busy}
+                      onChange={(e) => setPick(e.target.value)}
+                    >
+                      {addable.map((p) => (
+                        <option key={p.name} value={p.name}>
+                          {p.name}{p.version ? ` v${p.version}` : ''}
+                        </option>
+                      ))}
+                    </select>
+                    <button className="btn-line" disabled={busy} onClick={addBundle}>
+                      加入
+                    </button>
+                  </div>
+                ) : (
+                  <p className="mp-intro" style={{ margin: 0 }}>
+                    {plugins === null
+                      ? '正在读取已安装插件…'
+                      : plugins.length === 0
+                        ? '还没有已安装插件，先到「发现」或「添加」安装。'
+                        : '已安装插件都已在 profile 里。'}
+                  </p>
+                )}
+              </div>
+              {error && <div className="form-err" role="alert">{error}</div>}
+              {result && (
+                <div className="form-ok" role="status">
+                  <b>已加载 {result.loaded.length} 个插件</b>
+                  {result.loaded.map((x) => (
+                    <div key={x.name}>
+                      {x.name}：工具 {x.toolCount} 个
+                      {x.tools.length > 0
+                        ? `（${x.tools.map((t) => t.name).join('、')}）` : ''}
+                      {x.effectsRun > 0 ? `，副作用 ${x.effectsRun} 个` : ''}
+                      {x.logs.length > 0 && (
+                        <details className="plug-client-logs">
+                          <summary>加载日志（{x.logs.length}）</summary>
+                          <pre>{x.logs.join('\n')}</pre>
+                        </details>
+                      )}
+                    </div>
+                  ))}
+                  {result.conflicts.length > 0 && (
+                    <div>冲突：{result.conflicts.join('；')}</div>
+                  )}
+                  {result.skipped.length > 0 && (
+                    <div>跳过：{result.skipped.join('；')}</div>
+                  )}
+                </div>
+              )}
+              <div className="mp-foot">
+                <button
+                  className="btn-line" disabled={busy}
+                  onClick={() => { setResult(null); void load(); }}
+                >重新读取</button>
+                <button
+                  className="btn-line" disabled={busy || !dirty}
+                  onClick={() => void onSave()}
+                >{busy ? '处理中…' : '保存 profile'}</button>
+                <button
+                  className="btn-black" disabled={busy}
+                  onClick={() => void onLoadProfile()}
+                >{busy ? '处理中…' : dirty ? '保存并按 profile 加载' : '按 profile 加载'}</button>
+              </div>
+            </>
+          )}
+        </div>
+      )}
     </div>
   );
 }

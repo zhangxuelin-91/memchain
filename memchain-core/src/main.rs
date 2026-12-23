@@ -1974,6 +1974,10 @@ fn inspection_json(
         ("bundle".into(), Json::Str(insp.bundle_rel.clone())),
         ("hasClient".into(), Json::Bool(insp.has_client)),
         (
+            "clientRel".into(),
+            insp.client_rel.clone().map_or(Json::Null, Json::Str),
+        ),
+        (
             "patchEntries".into(),
             Json::Arr(
                 insp.patch_entries
@@ -2021,6 +2025,7 @@ fn register_inspection(
     source: &str,
     install_dir: &str,
     category_override: Option<String>,
+    extra: &[(String, Json)],
 ) -> Json {
     let category = category_override
         .filter(|c| !c.trim().is_empty())
@@ -2028,6 +2033,8 @@ fn register_inspection(
     let source = source.to_string();
     let install_dir = install_dir.to_string();
     let mut pairs = inspection_json(insp, &source, &install_dir);
+    // 下载类导入的附加回包字段（downloaded/integrityVerified 等）
+    pairs.extend(extra.iter().cloned());
     // category 覆盖时回显实际落库值
     if let Some(slot) = pairs.iter_mut().find(|(k, _)| k == "category") {
         slot.1 = Json::Str(category.clone());
@@ -2077,6 +2084,7 @@ fn handle_plugins_import_local(req: &Json) -> Json {
         &source,
         &install_dir,
         pick_str(req, &b, &["category"]),
+        &[],
     )
 }
 
@@ -2119,36 +2127,31 @@ fn decode_base64(text: &str) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-/// `.tgz` 离线包真导入：真解包（防穿越/链接/炸弹）+ 全量校验
-/// 后登记。解包落点：body.destDir 显式给，或 dbPath 同级
-/// `plugins/<包名>`（重装替换旧解包目录）。
-fn handle_plugins_import_tarball(req: &Json) -> Json {
+/// 归档字节落盘归位公共逻辑（tarball 离线包 / npm 下载 /
+/// GitHub archive 共用）：解包落点 body.destDir 显式给，或
+/// dbPath 同级 `plugins/<包名>`（先解到临时目录全量校验，
+/// 过了再按包名归位、重装替换旧解包目录；校验失败 inspect
+/// 已清临时目录，不登记不留半成品）。`inspect` 决定解包校验
+/// 口径（tgz / 通用 archive+子目录），`extra` 为下载类导入的
+/// 附加回包字段。
+fn import_archive_bytes(
+    req: &Json,
+    bytes: &[u8],
+    source: &str,
+    category: Option<String>,
+    extra: &[(String, Json)],
+    inspect: impl Fn(&[u8], &Path) -> Result<memchain_plugin::BundleInspection, String>,
+) -> Json {
     let b = body_of(req);
-    let bytes = if let Some(path) = pick_str(req, &b, &["path"]) {
-        match std::fs::read(&path) {
-            Ok(bytes) => bytes,
-            Err(e) => return err_status(400, format!("读不到离线包 {path}：{e}")),
-        }
-    } else if let Some(data) = pick_str(req, &b, &["dataBase64"]) {
-        match decode_base64(&data) {
-            Ok(bytes) => bytes,
-            Err(e) => return err_status(400, e),
-        }
-    } else {
-        return err_status(400, "先选择 .tgz 离线包");
-    };
-    let source = pick_str(req, &b, &["source"]).unwrap_or_else(|| "tarball".to_string());
-    let category = pick_str(req, &b, &["category"]);
-
     if let Some(dest) = pick_str(req, &b, &["destDir"]) {
-        let insp = match memchain_plugin::inspect_tgz(&bytes, Path::new(&dest)) {
+        let insp = match inspect(bytes, Path::new(&dest)) {
             Ok(i) => i,
             Err(e) => return err_status(400, e),
         };
-        return register_inspection(req, &insp, &source, &dest, category);
+        return register_inspection(req, &insp, source, &dest, category, extra);
     }
     // 默认落点：dbPath 同级 plugins/ 下，先解到临时目录校验，
-    // 过了再按包名归位（校验失败 inspect_tgz 已清临时目录）
+    // 过了再按包名归位
     let db_path = match opt_str(req, "dbPath") {
         Ok(Some(p)) if !p.is_empty() => p.to_string(),
         _ => return err("缺 dbPath（数据路由需要 sidecar 传数据库路径）"),
@@ -2165,7 +2168,7 @@ fn handle_plugins_import_tarball(req: &Json) -> Json {
         std::process::id(),
         memchain_storage::now_ms()
     ));
-    let insp = match memchain_plugin::inspect_tgz(&bytes, &tmp) {
+    let insp = match inspect(bytes, &tmp) {
         Ok(i) => i,
         Err(e) => return err_status(400, e),
     };
@@ -2193,7 +2196,634 @@ fn handle_plugins_import_tarball(req: &Json) -> Json {
         return err_status(500, format!("解包目录归位失败：{e}"));
     }
     let install_dir = dest.to_string_lossy().to_string();
-    register_inspection(req, &insp, &source, &install_dir, category)
+    register_inspection(req, &insp, source, &install_dir, category, extra)
+}
+
+/// `.tgz` 字节真导入（离线包与 npm 下载共用同一落盘归位口径）。
+fn import_tarball_bytes(
+    req: &Json,
+    bytes: &[u8],
+    source: &str,
+    category: Option<String>,
+    extra: &[(String, Json)],
+) -> Json {
+    import_archive_bytes(req, bytes, source, category, extra, |bytes, dest| {
+        memchain_plugin::inspect_tgz(bytes, dest)
+    })
+}
+
+/// GitHub archive 字节真导入：通用 archive 解包（顶层目录剥除
+/// + monorepo 子目录定位在 inspect_archive 内），归位口径同
+/// tarball。
+fn register_archive_bytes(
+    req: &Json,
+    bytes: &[u8],
+    source: &str,
+    category: Option<String>,
+    subdir: Option<&str>,
+    extra: &[(String, Json)],
+) -> Json {
+    import_archive_bytes(req, bytes, source, category, extra, |bytes, dest| {
+        memchain_plugin::inspect_archive(bytes, dest, subdir)
+    })
+}
+
+/// `.tgz` 离线包真导入：真解包（防穿越/链接/炸弹）+ 全量校验
+/// 后登记。解包落点：body.destDir 显式给，或 dbPath 同级
+/// `plugins/<包名>`（重装替换旧解包目录）。
+fn handle_plugins_import_tarball(req: &Json) -> Json {
+    let b = body_of(req);
+    let bytes = if let Some(path) = pick_str(req, &b, &["path"]) {
+        match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(e) => return err_status(400, format!("读不到离线包 {path}：{e}")),
+        }
+    } else if let Some(data) = pick_str(req, &b, &["dataBase64"]) {
+        match decode_base64(&data) {
+            Ok(bytes) => bytes,
+            Err(e) => return err_status(400, e),
+        }
+    } else {
+        return err_status(400, "先选择 .tgz 离线包");
+    };
+    let source = pick_str(req, &b, &["source"]).unwrap_or_else(|| "tarball".to_string());
+    let category = pick_str(req, &b, &["category"]);
+    import_tarball_bytes(req, &bytes, &source, category, &[])
+}
+
+/// npm 真安装：registry 解析 spec → 下载 tarball（integrity
+/// 校验在 memchain-plugin）→ 同 tarball 落盘归位登记。
+/// source 落 `npm:<name>@<version>`（实际下载到的确切版本，
+/// 不是 spec 里可能浮动的范围）。
+fn handle_plugins_import_npm(req: &Json) -> Json {
+    let b = body_of(req);
+    let spec = pick_str(req, &b, &["spec"]).unwrap_or_default();
+    if spec.trim().is_empty() {
+        return err_status(400, "先填 npm 包名（如 @scope/pkg 或 @scope/pkg@1.0.0）");
+    }
+    let registry_base = pick_str(req, &b, &["registryBase", "registry"]);
+    let category = pick_str(req, &b, &["category"]);
+    let dl = match memchain_plugin::fetch_npm_tarball(&spec, registry_base.as_deref()) {
+        Ok(d) => d,
+        Err(e) => return err_status(400, e),
+    };
+    let source = format!("npm:{}@{}", dl.name, dl.version);
+    let extra = vec![
+        ("downloaded".into(), Json::Bool(true)),
+        (
+            "integrityVerified".into(),
+            Json::Bool(dl.integrity_verified),
+        ),
+        ("tarballUrl".into(), Json::Str(dl.tarball_url.clone())),
+    ];
+    import_tarball_bytes(req, &dl.bytes, &source, category, &extra)
+}
+
+/// GitHub 真安装：spec 解析（owner/repo#ref[:子目录]）→ 下载
+/// archive → inspect_archive 解包校验（子目录定位）→ 同
+/// tarball 落盘归位登记。source 落 spec 的确切 ref 串。
+fn handle_plugins_import_github(req: &Json) -> Json {
+    let b = body_of(req);
+    let spec_text = pick_str(req, &b, &["spec"]).unwrap_or_default();
+    if spec_text.trim().is_empty() {
+        return err_status(400, "先填 GitHub 仓库 owner/repo（可带 #分支/tag/commit）");
+    }
+    let spec = match memchain_plugin::parse_github_spec(&spec_text) {
+        Ok(s) => s,
+        Err(e) => return err_status(400, e),
+    };
+    let archive_base = pick_str(req, &b, &["archiveBase"]);
+    let category = pick_str(req, &b, &["category"]);
+    let bytes = match memchain_plugin::fetch_github_archive(&spec, archive_base.as_deref()) {
+        Ok(bytes) => bytes,
+        Err(e) => return err_status(400, e),
+    };
+    let source = spec.source_string();
+    let extra = vec![("downloaded".into(), Json::Bool(true))];
+    register_archive_bytes(
+        req,
+        &bytes,
+        &source,
+        category,
+        spec.subdir.as_deref(),
+        &extra,
+    )
+}
+
+/// browser 半（dsh.client）入口代码上限：界面加载用，超了明确
+/// 拒，不把几十 MB 塞进响应。
+const MAX_CLIENT_BYTES: u64 = 2 << 20;
+
+/// 取已安装插件的 browser 半入口代码（双面插件 client 半供给
+/// 界面加载）：查 plugins 表 install_dir + manifest 的
+/// dsh.client，防穿越读文件。无 client 回 hasClient:false +
+/// 人话 hint（不是错误）；登记级旧插件（install_dir 空、只有
+/// 登记信息没落盘）明确提示重新真安装，code 回 null。
+fn handle_plugins_client(req: &Json) -> Json {
+    let b = body_of(req);
+    let name = pick_str(req, &b, &["name"]).unwrap_or_default();
+    if name.is_empty() {
+        return err_status(400, "缺插件 name");
+    }
+    with_store(req, |store| {
+        let row = match store.get_plugin(&name) {
+            Ok(Some(p)) => p,
+            Ok(None) => return err_status(404, format!("插件不存在：{name}")),
+            Err(e) => return store_err(e),
+        };
+        let manifest = match memchain_plugin::parse_manifest_json(&row.manifest) {
+            Ok(m) => m,
+            Err(e) => return err_status(400, format!("插件 {name} 的 manifest 解析失败：{e}")),
+        };
+        let version = if row.version.is_empty() {
+            manifest.version.clone()
+        } else {
+            row.version.clone()
+        };
+        let Some(client_rel) = manifest.dsh_client.clone() else {
+            return ok(vec![
+                ("name".into(), Json::Str(name.clone())),
+                ("version".into(), Json::Str(version)),
+                ("clientRel".into(), Json::Null),
+                ("code".into(), Json::Null),
+                ("hasClient".into(), Json::Bool(false)),
+                (
+                    "hint".into(),
+                    Json::Str(
+                        "这个插件没有 browser 半（package.json 未声明 dsh.client），只有 host 半"
+                            .into(),
+                    ),
+                ),
+            ]);
+        };
+        if row.install_dir.trim().is_empty() {
+            return ok(vec![
+                ("name".into(), Json::Str(name.clone())),
+                ("version".into(), Json::Str(version)),
+                ("clientRel".into(), Json::Str(client_rel)),
+                ("code".into(), Json::Null),
+                ("hasClient".into(), Json::Bool(true)),
+                (
+                    "hint".into(),
+                    Json::Str(format!(
+                        "插件 {name} 是旧的登记级安装（只有登记信息、文件没落盘），\
+                         拿不到 browser 半代码：请重新真安装（npm / GitHub / 本地目录 / .tgz 导入）后再试"
+                    )),
+                ),
+            ]);
+        }
+        // 防穿越 + 大小上限后读（read_bundle 无大小上限，这里自带）
+        if memchain_plugin::is_unsafe_bundle_path(&client_rel) {
+            return err_status(
+                400,
+                format!("dsh.client 入口不安全：{client_rel}（只能是插件目录内的相对路径）"),
+            );
+        }
+        let base = match Path::new(&row.install_dir).canonicalize() {
+            Ok(p) => p,
+            Err(e) => {
+                return err_status(
+                    400,
+                    format!(
+                        "插件 {name} 的安装目录不存在：{}（{e}），请重新真安装",
+                        row.install_dir
+                    ),
+                )
+            }
+        };
+        let real = match base.join(&client_rel).canonicalize() {
+            Ok(p) => p,
+            Err(_) => {
+                return err_status(
+                    400,
+                    format!("插件 {name} 缺 browser 半文件（{client_rel} 不存在），请重新真安装"),
+                )
+            }
+        };
+        if !real.starts_with(&base) {
+            return err_status(
+                400,
+                format!("dsh.client 入口不安全：{client_rel}（符号链接逃逸插件目录）"),
+            );
+        }
+        match std::fs::metadata(&real) {
+            Ok(m) if m.len() > MAX_CLIENT_BYTES => {
+                return err_status(
+                    400,
+                    format!(
+                        "browser 半入口文件过大（{} 字节，上限 {}MB）：{client_rel}",
+                        m.len(),
+                        MAX_CLIENT_BYTES >> 20
+                    ),
+                )
+            }
+            Ok(_) => {}
+            Err(e) => return err_status(400, format!("browser 半文件读取失败：{e}")),
+        }
+        match std::fs::read_to_string(&real) {
+            Ok(code) => ok(vec![
+                ("name".into(), Json::Str(name.clone())),
+                ("version".into(), Json::Str(version)),
+                ("clientRel".into(), Json::Str(client_rel)),
+                ("code".into(), Json::Str(code)),
+                ("hasClient".into(), Json::Bool(true)),
+            ]),
+            Err(e) => err_status(400, format!("browser 半文件读取失败：{e}")),
+        }
+    })
+}
+
+// ---------- profile 组合（bundles 顺序 + patch 分层） ----------
+
+const PLUGIN_PROFILE_KEY: &str = "plugin-profile";
+const PLUGIN_SETTINGS_KEY: &str = "plugin-settings";
+
+fn default_profile_json() -> Json {
+    Json::Obj(vec![
+        ("name".into(), Json::Str("default".into())),
+        ("bundles".into(), Json::Arr(Vec::new())),
+        ("patch".into(), Json::Arr(Vec::new())),
+    ])
+}
+
+fn profile_json_of(profile: &memchain_plugin::profile::Profile) -> Json {
+    Parser::parse(&memchain_plugin::profile::serialize_profile_json(profile))
+        .unwrap_or_else(|_| default_profile_json())
+}
+
+/// 读 kv 里的 profile（无则默认空组合）；已存内容损坏明确报
+/// 500 人话，不静默当默认把用户的组合吞掉。
+fn read_profile(store: &Store) -> Result<memchain_plugin::profile::Profile, Json> {
+    match store.kv_get(PLUGIN_PROFILE_KEY) {
+        Ok(Some(raw)) if !raw.trim().is_empty() => {
+            memchain_plugin::profile::parse_profile_json(&raw).map_err(|e| {
+                err_status(
+                    500,
+                    format!("已保存的插件 profile 损坏：{e}（重新保存一次 profile 即可覆盖）"),
+                )
+            })
+        }
+        Ok(_) => memchain_plugin::profile::parse_profile_json(&default_profile_json().to_line())
+            .map_err(|e| err_status(500, format!("默认 profile 构造失败：{e}"))),
+        Err(e) => Err(store_err(e)),
+    }
+}
+
+fn handle_plugins_profile_get(req: &Json) -> Json {
+    with_store(req, |store| match read_profile(store) {
+        Ok(profile) => ok(vec![("profile".into(), profile_json_of(&profile))]),
+        Err(e) => e,
+    })
+}
+
+/// 保存 profile：body.profile {name,bundles,patch} 先 parse
+/// 校验（坏组合不落库），规范化后存 kv 并回显。
+fn handle_plugins_profile_put(req: &Json) -> Json {
+    let b = body_of(req);
+    let profile_obj = match b.get("profile") {
+        Some(v @ Json::Obj(_)) => v.clone(),
+        // 容忍直接把 profile 平铺在 body（name/bundles/patch）
+        _ if b.get("bundles").is_some() || b.get("patch").is_some() => b.clone(),
+        _ => return err_status(400, "缺 profile（{name,bundles,patch}）"),
+    };
+    let profile = match memchain_plugin::profile::parse_profile_json(&profile_obj.to_line()) {
+        Ok(p) => p,
+        Err(e) => return err_status(400, e),
+    };
+    let stored = memchain_plugin::profile::serialize_profile_json(&profile);
+    with_store(req, |store| {
+        match store.kv_set(PLUGIN_PROFILE_KEY, &stored) {
+            Ok(()) => ok(vec![("profile".into(), profile_json_of(&profile))]),
+            Err(e) => store_err(e),
+        }
+    })
+}
+
+/// 读已安装插件的 cordis.patch.yml 条目（组合层 config 来源）；
+/// 无 install_dir / 无 patch 文件按空条目，文件在但解析失败
+/// 如实报错（调用方列 skipped，不拿坏 config 硬加载）。
+fn read_patch_entries(install_dir: &str) -> Result<Vec<memchain_plugin::PatchEntry>, String> {
+    if install_dir.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    for file in ["cordis.patch.yml", "cordis.patch.yaml"] {
+        let path = Path::new(install_dir).join(file);
+        if path.is_file() {
+            let text =
+                std::fs::read_to_string(&path).map_err(|e| format!("{file} 读取失败：{e}"))?;
+            return memchain_plugin::parse_cordis_patch(&text);
+        }
+    }
+    Ok(Vec::new())
+}
+
+/// kv 里的 JSON 对象（plugin-settings）；缺失/损坏按空对象，
+/// 不让一份坏 settings 挡住全部插件加载。
+fn kv_json_obj(store: &Store, key: &str) -> Json {
+    match store.kv_get(key) {
+        Ok(Some(raw)) => match Parser::parse(&raw) {
+            Ok(v @ Json::Obj(_)) => v,
+            _ => Json::Obj(Vec::new()),
+        },
+        _ => Json::Obj(Vec::new()),
+    }
+}
+
+/// 按 profile 组合真加载全部插件：resolve_profile 分层合并
+/// config（bundle patch + profile patch）后按序对 enabled 且
+/// 有 install_dir 的插件读 bundle 入口、带 services 沙箱运行
+/// （settings 从 kv plugin-settings 读、逐插件传递并最终写
+/// 回；sessions 只给摘要；models 本轮空表）。工具聚合重名不
+/// 覆盖先到者、冲突列 conflicts；停用/登记级无落盘/加载失败
+/// 列 skipped 说明，不拖垮其余插件。
+fn handle_plugins_load_profile(req: &Json) -> Json {
+    with_store(req, |store| {
+        let profile = match read_profile(store) {
+            Ok(p) => p,
+            Err(e) => return e,
+        };
+        let rows = match store.list_plugins() {
+            Ok(r) => r,
+            Err(e) => return store_err(e),
+        };
+        let mut patch_errors: HashMap<String, String> = HashMap::new();
+        let installed: Vec<memchain_plugin::profile::InstalledBundle> = rows
+            .iter()
+            .map(|p| {
+                let patch_entries = match read_patch_entries(&p.install_dir) {
+                    Ok(entries) => entries,
+                    Err(e) => {
+                        patch_errors.insert(p.name.clone(), e);
+                        Vec::new()
+                    }
+                };
+                // 自带 patch config：取 name 对位本插件的条目
+                // （无对位条目取首条，bundle 主行通常在首），
+                // 多条按序浅合并；条目 disabled 计入基础启停，
+                // profile patch 仍可覆盖（resolve 层语义）
+                let matching: Vec<&memchain_plugin::PatchEntry> = patch_entries
+                    .iter()
+                    .filter(|e| e.name.as_deref() == Some(p.name.as_str()))
+                    .collect();
+                let chosen: Vec<&memchain_plugin::PatchEntry> = if matching.is_empty() {
+                    patch_entries.iter().take(1).collect()
+                } else {
+                    matching
+                };
+                let mut patch_config =
+                    memchain_plugin::profile::InstalledBundle::default().patch_config;
+                let mut patch_disabled = false;
+                for entry in chosen {
+                    patch_disabled |= entry.disabled;
+                    for (k, v) in &entry.config {
+                        patch_config.insert(k.clone(), v.clone());
+                    }
+                }
+                memchain_plugin::profile::InstalledBundle {
+                    name: p.name.clone(),
+                    enabled: p.enabled && !patch_disabled,
+                    patch_config,
+                }
+            })
+            .collect();
+        let resolved = match memchain_plugin::profile::resolve_profile(&profile, &installed) {
+            Ok(r) => r,
+            Err(e) => return err_status(400, e),
+        };
+        let rows_by_name: HashMap<&str, &Plugin> =
+            rows.iter().map(|p| (p.name.as_str(), p)).collect();
+
+        // services：settings 逐插件传递（插件改完下一个看得到），
+        // sessions 摘要（上限 100 条，置顶/最近在前），models 空表
+        let mut settings = kv_json_obj(store, PLUGIN_SETTINGS_KEY);
+        let sessions_json = Json::Arr(
+            store
+                .list_sessions()
+                .unwrap_or_default()
+                .iter()
+                .take(100)
+                .map(|s| {
+                    Json::Obj(vec![
+                        ("id".into(), Json::Str(s.id.clone())),
+                        ("title".into(), Json::Str(s.title.clone())),
+                        (
+                            "parent".into(),
+                            s.parent.clone().map_or(Json::Null, Json::Str),
+                        ),
+                        ("pinned".into(), Json::Bool(s.pinned)),
+                        ("archived".into(), Json::Bool(s.archived)),
+                        ("goal".into(), Json::Str(s.goal.clone())),
+                        ("created".into(), Json::Num(s.created.to_string())),
+                        ("updated".into(), Json::Num(s.updated.to_string())),
+                    ])
+                })
+                .collect(),
+        );
+
+        let mut loaded: Vec<Json> = Vec::new();
+        let mut skipped: Vec<Json> = Vec::new();
+        let mut conflicts: Vec<Json> = Vec::new();
+        let mut agg_tools: Vec<Json> = Vec::new();
+        let mut tool_owner: HashMap<String, String> = HashMap::new();
+        let mut effects_total: usize = 0;
+        let skip = |skipped: &mut Vec<Json>, name: &str, reason: String| {
+            skipped.push(Json::Obj(vec![
+                ("name".into(), Json::Str(name.to_string())),
+                ("reason".into(), Json::Str(reason)),
+            ]));
+        };
+
+        for bundle in &resolved {
+            let Some(row) = rows_by_name.get(bundle.name.as_str()) else {
+                skip(
+                    &mut skipped,
+                    &bundle.name,
+                    "profile 里有这个 bundle，但还没安装".into(),
+                );
+                continue;
+            };
+            // 生效启停以 resolve 结果为准（profile patch 可覆盖
+            // 已安装状态与 bundle 自带 patch 的 disabled）
+            if !bundle.enabled {
+                skip(
+                    &mut skipped,
+                    &row.name,
+                    if row.enabled {
+                        "已停用（cordis.patch.yml / profile patch）".into()
+                    } else {
+                        "插件已停用".into()
+                    },
+                );
+                continue;
+            }
+            if row.install_dir.trim().is_empty() {
+                skip(
+                    &mut skipped,
+                    &row.name,
+                    "登记级旧插件（文件没落盘），需重新真安装（npm / GitHub / 本地目录 / .tgz 导入）"
+                        .into(),
+                );
+                continue;
+            }
+            if let Some(e) = patch_errors.get(&row.name) {
+                skip(
+                    &mut skipped,
+                    &row.name,
+                    format!("cordis.patch.yml 解析失败：{e}"),
+                );
+                continue;
+            }
+            let bundle_rel = match memchain_plugin::parse_manifest_json(&row.manifest) {
+                Ok(m) => match m.dsh_bundle {
+                    Some(rel) => rel,
+                    None => {
+                        skip(
+                            &mut skipped,
+                            &row.name,
+                            "package.json 里没有 dsh.bundle，不是 DSH 插件包".into(),
+                        );
+                        continue;
+                    }
+                },
+                Err(e) => {
+                    skip(&mut skipped, &row.name, format!("manifest 解析失败：{e}"));
+                    continue;
+                }
+            };
+            let code = match memchain_plugin::read_bundle(Path::new(&row.install_dir), &bundle_rel)
+            {
+                Ok(c) => c,
+                Err(e) => {
+                    skip(&mut skipped, &row.name, format!("加载失败：{e}"));
+                    continue;
+                }
+            };
+            // 合并后 config（Map）拼 JSON 文本喂沙箱；core 不
+            // 直接依赖 serde_json，值走其 Display（即 JSON 文本）
+            let config_json = format!(
+                "{{{}}}",
+                bundle
+                    .config
+                    .iter()
+                    .map(|(k, v)| format!("{}:{}", Json::Str(k.clone()).to_line(), v))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            );
+            let services_json = Json::Obj(vec![
+                ("settings".into(), settings.clone()),
+                ("sessions".into(), sessions_json.clone()),
+                ("models".into(), Json::Arr(Vec::new())),
+            ])
+            .to_line();
+            let outcome = match memchain_plugin::run_plugin_bundle_with_services(
+                &code,
+                &config_json,
+                &services_json,
+                Default::default(),
+            ) {
+                Ok(o) => o,
+                Err(e) => {
+                    skip(&mut skipped, &row.name, format!("加载失败：{e}"));
+                    continue;
+                }
+            };
+            // settings 传递：插件改过的 settings 成为下一个的输入，
+            // 全部跑完写回 kv（坏 JSON 不采纳、保留上一份）
+            if !outcome.settings_json.trim().is_empty() {
+                if let Ok(parsed @ Json::Obj(_)) = Parser::parse(&outcome.settings_json) {
+                    settings = parsed;
+                }
+            }
+            effects_total += outcome.effects_run as usize;
+            for tool in &outcome.tools {
+                match tool_owner.get(&tool.name) {
+                    Some(owner) => conflicts.push(Json::Obj(vec![
+                        ("name".into(), Json::Str(tool.name.clone())),
+                        ("plugin".into(), Json::Str(row.name.clone())),
+                        ("keptFrom".into(), Json::Str(owner.clone())),
+                        (
+                            "reason".into(),
+                            Json::Str(format!(
+                                "与 {owner} 的同名工具冲突，保留先加载的 {owner}，{} 的这条未注册",
+                                row.name
+                            )),
+                        ),
+                    ])),
+                    None => {
+                        tool_owner.insert(tool.name.clone(), row.name.clone());
+                        agg_tools.push(Json::Obj(vec![
+                            ("name".into(), Json::Str(tool.name.clone())),
+                            ("desc".into(), Json::Str(tool.desc.clone())),
+                            ("plugin".into(), Json::Str(row.name.clone())),
+                        ]));
+                    }
+                }
+            }
+            loaded.push(Json::Obj(vec![
+                ("name".into(), Json::Str(row.name.clone())),
+                (
+                    "tools".into(),
+                    Json::Arr(
+                        outcome
+                            .tools
+                            .iter()
+                            .map(|t| {
+                                Json::Obj(vec![
+                                    ("name".into(), Json::Str(t.name.clone())),
+                                    ("desc".into(), Json::Str(t.desc.clone())),
+                                ])
+                            })
+                            .collect(),
+                    ),
+                ),
+                (
+                    "logs".into(),
+                    Json::Arr(outcome.logs.iter().map(|l| Json::Str(l.clone())).collect()),
+                ),
+                (
+                    "effectsRun".into(),
+                    Json::Num(outcome.effects_run.to_string()),
+                ),
+                (
+                    "inject".into(),
+                    Json::Arr(
+                        outcome
+                            .inject
+                            .iter()
+                            .map(|s| Json::Str(s.clone()))
+                            .collect(),
+                    ),
+                ),
+            ]));
+        }
+        // profile 点名但没装的 bundle 由 resolve_profile 直接
+        // 报错列出（拼写错误当场暴露），不静默进 skipped
+        // settings 写回（至少一个插件真跑过才写，避免空跑覆盖）
+        let settings_saved = if loaded.is_empty() {
+            true
+        } else {
+            store
+                .kv_set(PLUGIN_SETTINGS_KEY, &settings.to_line())
+                .is_ok()
+        };
+        let mut pairs = vec![
+            ("profile".into(), profile_json_of(&profile)),
+            ("loaded".into(), Json::Arr(loaded)),
+            ("tools".into(), Json::Arr(agg_tools)),
+            ("conflicts".into(), Json::Arr(conflicts)),
+            ("skipped".into(), Json::Arr(skipped)),
+            ("effectsRun".into(), Json::Num(effects_total.to_string())),
+            ("settings".into(), settings),
+            ("settingsSaved".into(), Json::Bool(settings_saved)),
+        ];
+        if !settings_saved {
+            pairs.push((
+                "hint".into(),
+                Json::Str("插件已加载，但 settings 写回数据库失败，下次加载可能还是旧设置".into()),
+            ));
+        }
+        ok(pairs)
+    })
 }
 
 pub(crate) fn scope_of_json(v: Option<&Json>) -> Result<memchain_plugin::Scope, String> {
@@ -3860,7 +4490,10 @@ fn handle_plugin_load(req: &Json) -> Json {
     let config = pick(req, &body, "config")
         .map(|v| v.to_line())
         .unwrap_or_else(|| "{}".into());
-    match memchain_plugin::sandbox::run_plugin_bundle(code, &config, Default::default()) {
+    // services 空：单代码加载不接 settings/sessions/models，
+    // effects/inject 仍真跑真报（与 profile 加载同一沙箱口径）
+    match memchain_plugin::run_plugin_bundle_with_services(code, &config, "{}", Default::default())
+    {
         Ok(out) => ok(vec![
             ("engine".into(), Json::Str("rust".into())),
             (
@@ -3880,6 +4513,15 @@ fn handle_plugin_load(req: &Json) -> Json {
             (
                 "logs".into(),
                 Json::Arr(out.logs.into_iter().map(Json::Str).collect()),
+            ),
+            ("effectsRun".into(), Json::Num(out.effects_run.to_string())),
+            (
+                "inject".into(),
+                Json::Arr(out.inject.into_iter().map(Json::Str).collect()),
+            ),
+            (
+                "settings".into(),
+                Parser::parse(&out.settings_json).unwrap_or(Json::Obj(Vec::new())),
             ),
             ("hint".into(), Json::Str("插件已加载，工具注册成功".into())),
         ]),
@@ -4355,6 +4997,12 @@ fn handle_with_events(req: &Json, emit: &mut dyn FnMut(Json)) -> Json {
                         "plugins.delete",
                         "plugins.importLocal",
                         "plugins.importTarball",
+                        "plugins.importNpm",
+                        "plugins.importGithub",
+                        "plugins.client",
+                        "plugins.profile.get",
+                        "plugins.profile.put",
+                        "plugins.loadProfile",
                         "plugins.scope",
                         "plugin.spec",
                         "state.get",
@@ -4456,6 +5104,12 @@ fn handle_with_events(req: &Json, emit: &mut dyn FnMut(Json)) -> Json {
         "plugins.delete" => handle_plugins_delete(req),
         "plugins.importLocal" => handle_plugins_import_local(req),
         "plugins.importTarball" => handle_plugins_import_tarball(req),
+        "plugins.importNpm" => handle_plugins_import_npm(req),
+        "plugins.importGithub" => handle_plugins_import_github(req),
+        "plugins.client" => handle_plugins_client(req),
+        "plugins.profile.get" => handle_plugins_profile_get(req),
+        "plugins.profile.put" => handle_plugins_profile_put(req),
+        "plugins.loadProfile" => handle_plugins_load_profile(req),
         "plugins.scope" => handle_plugins_scope(req),
         "plugin.spec" => handle_plugin_spec(req),
         "state.get" => handle_state_get(req),
@@ -6283,5 +6937,299 @@ mod tests {
         assert!(v.get("score").unwrap().as_f64().unwrap() > 0.0);
         let v = req(r#"{"op":"memory.summarize","role":"user"}"#);
         assert_eq!(v.get("status"), Some(&Json::Num("400".into())));
+    }
+    #[test]
+    fn plugins_download_client_profile_load_ops() {
+        let _guard = DATA_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let root = TempDir::new("plugin-ops");
+        let db = root.0.join("memchain.db");
+        let mut db_json = String::new();
+        write_json_string(&db.to_string_lossy(), &mut db_json);
+        let call = |body: String| -> Json {
+            Parser::parse(&handle_line(&format!(r#"{{"dbPath":{db_json},{body}}}"#))).unwrap()
+        };
+        let path_json = |p: &PathBuf| Json::Str(p.to_string_lossy().to_string()).to_line();
+
+        // health ops 含新 op
+        let v = req(r#"{"op":"health"}"#);
+        let ops: Vec<&str> = v
+            .get("ops")
+            .unwrap()
+            .as_arr()
+            .unwrap()
+            .iter()
+            .map(|o| o.as_str().unwrap())
+            .collect();
+        for op in [
+            "plugins.importNpm",
+            "plugins.importGithub",
+            "plugins.client",
+            "plugins.profile.get",
+            "plugins.profile.put",
+            "plugins.loadProfile",
+        ] {
+            assert!(ops.contains(&op), "health ops 缺 {op}");
+        }
+
+        // 下载类导入：空 spec / 坏 GitHub spec 当场 400（不触网）
+        let v = call(r#""op":"plugins.importNpm","body":{}"#.into());
+        assert_eq!(v.get("status"), Some(&Json::Num("400".into())));
+        let v = call(r#""op":"plugins.importGithub","body":{}"#.into());
+        assert_eq!(v.get("status"), Some(&Json::Num("400".into())));
+        let v = call(r#""op":"plugins.importGithub","body":{"spec":"justname"}"#.into());
+        assert_eq!(v.get("status"), Some(&Json::Num("400".into())));
+
+        // plugin.load 走 with_services：effects/inject/settings 真报
+        let code = "module.exports.inject=['settings'];\
+                    module.exports.apply=(ctx)=>{\
+                      ctx.tools.register({name:'solo',desc:'单'});\
+                      ctx.settings.namespace('solo').set('on',true);\
+                      ctx.effect(()=>ctx.log('solo-effect'));};";
+        let v = req(&format!(
+            r#"{{"op":"plugin.load","code":{},"config":{{}}}}"#,
+            Json::Str(code.into()).to_line()
+        ));
+        assert!(is_ok(&v), "{v:?}");
+        assert_eq!(v.get("effectsRun"), Some(&Json::Num("1".into())));
+        assert_eq!(
+            v.get("inject").unwrap().as_arr().unwrap()[0]
+                .as_str()
+                .unwrap(),
+            "settings"
+        );
+        assert_eq!(
+            v.get("settings").unwrap().get("solo").unwrap().get("on"),
+            Some(&Json::Bool(true))
+        );
+
+        // 两个真 bundle（alpha 双面、beta 只有 host 半）+ 一个登记级
+        let make_bundle = |dir_name: &str,
+                           manifest: &str,
+                           patch: &str,
+                           code: &str,
+                           client: Option<&str>|
+         -> PathBuf {
+            let dir = root.0.join(dir_name);
+            std::fs::create_dir_all(dir.join("dist")).unwrap();
+            std::fs::write(dir.join("package.json"), manifest).unwrap();
+            std::fs::write(dir.join("cordis.patch.yml"), patch).unwrap();
+            std::fs::write(dir.join("dist/index.js"), code).unwrap();
+            if let Some(client_code) = client {
+                std::fs::write(dir.join("dist/client.js"), client_code).unwrap();
+            }
+            dir
+        };
+        let alpha_dir = make_bundle(
+            "alpha",
+            r#"{"name":"alpha","version":"1.0.0","dsh":{"bundle":"dist/index.js","client":"dist/client.js","category":"Tools"}}"#,
+            "- id: alpha\n  name: 'alpha'\n  config:\n    prefix: a-\n",
+            "module.exports.inject=['settings','sessions'];\
+             module.exports.apply=(ctx,config)=>{\
+               ctx.tools.register({name:config.prefix+'echo',desc:'回声'});\
+               ctx.tools.register({name:'shared',desc:'alpha 的'});\
+               var ns=ctx.settings.namespace('alpha');\
+               ns.set('count',(ns.get('count',0)||0)+1);\
+               ctx.effect(()=>ctx.log('alpha-effect'));};",
+            Some("// alpha client marker\nexport const x=1;"),
+        );
+        let beta_dir = make_bundle(
+            "beta",
+            r#"{"name":"beta","version":"2.0.0","dsh":{"bundle":"dist/index.js"}}"#,
+            "- id: beta\n  name: 'beta'\n",
+            "module.exports.apply=(ctx)=>{\
+               ctx.tools.register({name:'shared',desc:'beta 的'});\
+               ctx.tools.register({name:'beta-saw-'+ctx.settings.namespace('alpha').get('count',0)});\
+               ctx.effect(()=>{});};",
+            None,
+        );
+        let v = call(format!(
+            r#""op":"plugins.importLocal","body":{{"path":{}}}"#,
+            path_json(&alpha_dir)
+        ));
+        assert!(is_ok(&v), "{v:?}");
+        assert_eq!(v.get("hasClient"), Some(&Json::Bool(true)));
+        assert_eq!(
+            v.get("clientRel").unwrap().as_str().unwrap(),
+            "dist/client.js"
+        );
+        let v = call(format!(
+            r#""op":"plugins.importLocal","body":{{"path":{}}}"#,
+            path_json(&beta_dir)
+        ));
+        assert!(is_ok(&v), "{v:?}");
+        assert_eq!(v.get("hasClient"), Some(&Json::Bool(false)));
+        assert_eq!(v.get("clientRel"), Some(&Json::Null));
+        // 登记级旧插件：有 manifest 声明 client 但没落盘
+        let v = call(r#""op":"plugins.create","body":{"manifest":{"name":"plain","version":"1","dsh":{"bundle":"index.js","client":"client.js"}}}"#.into());
+        assert!(is_ok(&v), "{v:?}");
+
+        // client：真代码 / 无 client 人话 / 登记级提示重装 / 不存在 404
+        let v = call(r#""op":"plugins.client","name":"alpha""#.into());
+        assert!(is_ok(&v), "{v:?}");
+        assert_eq!(v.get("hasClient"), Some(&Json::Bool(true)));
+        assert!(v
+            .get("code")
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .contains("alpha client marker"));
+        let v = call(r#""op":"plugins.client","name":"beta""#.into());
+        assert!(is_ok(&v), "{v:?}");
+        assert_eq!(v.get("hasClient"), Some(&Json::Bool(false)));
+        assert_eq!(v.get("code"), Some(&Json::Null));
+        assert!(v
+            .get("hint")
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .contains("dsh.client"));
+        let v = call(r#""op":"plugins.client","name":"plain""#.into());
+        assert!(is_ok(&v), "{v:?}");
+        assert_eq!(v.get("hasClient"), Some(&Json::Bool(true)));
+        assert_eq!(v.get("code"), Some(&Json::Null));
+        assert!(v
+            .get("hint")
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .contains("重新真安装"));
+        let v = call(r#""op":"plugins.client","name":"ghost""#.into());
+        assert_eq!(v.get("status"), Some(&Json::Num("404".into())));
+        // client 路径穿越拒（manifest 声明 ../evil.js + 真 install_dir）
+        let v = call(format!(
+            r#""op":"plugins.create","body":{{"installDir":{},"manifest":{{"name":"evil","version":"1","dsh":{{"bundle":"dist/index.js","client":"../evil.js"}}}}}}"#,
+            path_json(&alpha_dir)
+        ));
+        if is_ok(&v) {
+            // 登记放行时 client op 必须拦穿越
+            let v = call(r#""op":"plugins.client","name":"evil""#.into());
+            assert_eq!(v.get("status"), Some(&Json::Num("400".into())));
+            assert!(v.get("hint").unwrap().as_str().unwrap().contains("不安全"));
+            assert!(is_ok(&call(
+                r#""op":"plugins.delete","name":"evil""#.into()
+            )));
+        } else {
+            // manifest 校验已在登记时拦下不安全 client 路径，同样合格
+            assert!(
+                v.get("hint").unwrap().as_str().unwrap().contains("不安全"),
+                "{v:?}"
+            );
+        }
+
+        // profile：默认空组合、坏组合拒落库、存取往返
+        let v = call(r#""op":"plugins.profile.get""#.into());
+        assert!(is_ok(&v), "{v:?}");
+        let profile = v.get("profile").unwrap();
+        assert_eq!(profile.get("name").unwrap().as_str().unwrap(), "default");
+        assert_eq!(profile.get("bundles").unwrap().as_arr().unwrap().len(), 0);
+        let v = call(
+            r#""op":"plugins.profile.put","body":{"profile":{"name":"x","bundles":"nope"}}"#.into(),
+        );
+        assert_eq!(v.get("status"), Some(&Json::Num("400".into())));
+        let v = call(r#""op":"plugins.profile.put","body":{"profile":{"name":"work","bundles":["alpha","beta","plain"],"patch":[{"name":"alpha","config":{"prefix":"p-"}}]}}"#.into());
+        assert!(is_ok(&v), "{v:?}");
+        let v = call(r#""op":"plugins.profile.get""#.into());
+        let profile = v.get("profile").unwrap();
+        assert_eq!(profile.get("name").unwrap().as_str().unwrap(), "work");
+        assert_eq!(profile.get("bundles").unwrap().as_arr().unwrap().len(), 3);
+
+        // loadProfile：按序加载、config 分层合并（p- 覆盖 a-）、
+        // 工具聚合重名不覆盖、登记级 skipped、settings 传递+写回
+        let v = call(r#""op":"plugins.loadProfile""#.into());
+        assert!(is_ok(&v), "{v:?}");
+        let loaded = v.get("loaded").unwrap().as_arr().unwrap();
+        assert_eq!(loaded.len(), 2, "{v:?}");
+        assert_eq!(loaded[0].get("name").unwrap().as_str().unwrap(), "alpha");
+        assert_eq!(loaded[1].get("name").unwrap().as_str().unwrap(), "beta");
+        let tool_names: Vec<&str> = v
+            .get("tools")
+            .unwrap()
+            .as_arr()
+            .unwrap()
+            .iter()
+            .map(|t| t.get("name").unwrap().as_str().unwrap())
+            .collect();
+        assert!(tool_names.contains(&"p-echo"), "{tool_names:?}");
+        assert!(tool_names.contains(&"beta-saw-1"), "{tool_names:?}");
+        let shared = v
+            .get("tools")
+            .unwrap()
+            .as_arr()
+            .unwrap()
+            .iter()
+            .find(|t| t.get("name").unwrap().as_str() == Some("shared"))
+            .unwrap();
+        assert_eq!(shared.get("plugin").unwrap().as_str().unwrap(), "alpha");
+        let conflicts = v.get("conflicts").unwrap().as_arr().unwrap();
+        assert_eq!(conflicts.len(), 1, "{v:?}");
+        assert_eq!(
+            conflicts[0].get("name").unwrap().as_str().unwrap(),
+            "shared"
+        );
+        assert_eq!(
+            conflicts[0].get("plugin").unwrap().as_str().unwrap(),
+            "beta"
+        );
+        assert_eq!(
+            conflicts[0].get("keptFrom").unwrap().as_str().unwrap(),
+            "alpha"
+        );
+        assert!(conflicts[0]
+            .get("reason")
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .contains("保留先加载的 alpha"));
+        let skipped = v.get("skipped").unwrap().as_arr().unwrap();
+        assert_eq!(skipped.len(), 1, "{v:?}");
+        assert_eq!(skipped[0].get("name").unwrap().as_str().unwrap(), "plain");
+        assert!(skipped[0]
+            .get("reason")
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .contains("重新真安装"));
+        assert_eq!(v.get("effectsRun"), Some(&Json::Num("2".into())));
+        assert_eq!(v.get("settingsSaved"), Some(&Json::Bool(true)));
+        assert_eq!(
+            v.get("settings")
+                .unwrap()
+                .get("alpha")
+                .unwrap()
+                .get("count"),
+            Some(&Json::Num("1".into()))
+        );
+        // 再加载：settings 从 kv 读回（count 递增到 2，beta 看得到）
+        let v = call(r#""op":"plugins.loadProfile""#.into());
+        assert!(is_ok(&v), "{v:?}");
+        let tool_names: Vec<&str> = v
+            .get("tools")
+            .unwrap()
+            .as_arr()
+            .unwrap()
+            .iter()
+            .map(|t| t.get("name").unwrap().as_str().unwrap())
+            .collect();
+        assert!(tool_names.contains(&"beta-saw-2"), "{tool_names:?}");
+
+        // profile patch 停用 beta：只加载 alpha，beta 进 skipped
+        let v = call(r#""op":"plugins.profile.put","body":{"profile":{"name":"work","bundles":["alpha","beta","plain"],"patch":[{"name":"beta","disabled":true},{"name":"alpha","config":{"prefix":"p-"}}]}}"#.into());
+        assert!(is_ok(&v), "{v:?}");
+        let v = call(r#""op":"plugins.loadProfile""#.into());
+        assert!(is_ok(&v), "{v:?}");
+        assert_eq!(v.get("loaded").unwrap().as_arr().unwrap().len(), 1);
+        assert!(v.get("skipped").unwrap().as_arr().unwrap().iter().any(|s| s
+            .get("name")
+            .unwrap()
+            .as_str()
+            == Some("beta")
+            && s.get("reason").unwrap().as_str().unwrap().contains("停用")));
+
+        // profile 引用未安装 bundle：resolve 明确报错不静默跳过
+        let v = call(r#""op":"plugins.profile.put","body":{"profile":{"name":"work","bundles":["ghost"],"patch":[]}}"#.into());
+        assert!(is_ok(&v), "{v:?}");
+        let v = call(r#""op":"plugins.loadProfile""#.into());
+        assert_eq!(v.get("status"), Some(&Json::Num("400".into())));
+        assert!(v.get("hint").unwrap().as_str().unwrap().contains("未安装"));
     }
 }

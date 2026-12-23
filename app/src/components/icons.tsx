@@ -68,3 +68,9 @@ export const IconArchive = mk(14, <><rect x="3.5" y="4.5" width="17" height="4.5
 export const IconFile = mk(14, <><path d="M6 3.5h8L19 8v12.5H6z" /><path d="M14 3.5V8h5" /></>);
 export const IconChild = mk(14, <><circle cx="6" cy="5" r="2.2" /><circle cx="6" cy="19" r="2.2" /><circle cx="18" cy="12" r="2.2" /><path d="M6 7.2v9.6M6 12h6a3.5 3.5 0 0 1 3.5 3.5" transform="translate(0 -3.5)" /></>);
 export const IconShare = mk(14, <><circle cx="6" cy="12" r="2.6" /><circle cx="17.5" cy="5.5" r="2.6" /><circle cx="17.5" cy="18.5" r="2.6" /><path d="M8.3 10.8l6.9-4M8.3 13.2l6.9 4" /></>);
+// 插件双面 UI / profile：打开界面、关闭、重载、上移、层叠（profile）
+export const IconLayout = mk(14, <><rect x="3.5" y="4.5" width="17" height="15" rx="2" /><path d="M3.5 9h17M9 9v10.5" /></>);
+export const IconClose = mk(14, <path d="M6 6l12 12M18 6L6 18" />);
+export const IconRefresh = mk(14, <><path d="M20 12a8 8 0 1 1-2.3-5.6" /><path d="M20 3.5V8h-4.5" /></>);
+export const IconChevronU = mk(12, <path d="M5 15l7-7 7 7" />);
+export const IconLayers = mk(15, <><path d="M12 3.5 21 8l-9 4.5L3 8z" /><path d="M3.5 12.5 12 16.7l8.5-4.2" /><path d="M3.5 16.8 12 21l8.5-4.2" /></>);

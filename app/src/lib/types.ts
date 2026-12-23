@@ -176,6 +176,9 @@ export interface PluginInfo {
   name: string; version: string; enabled: boolean; installedAt: number;
   category: string; source: string;
   scope: string[] | null; installDir: string;
+  /** 双面插件是否有界面（client）；列表回包可能不带此字段，
+   * undefined = 未知，界面用 GET /api/plugins/:name/client 探测 */
+  hasClient?: boolean;
 }
 
 /** /api/skills/detect|import 的 Skill（本机目录扫描结果） */

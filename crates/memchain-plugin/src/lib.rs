@@ -11,16 +11,29 @@
 //! 子作用域必须是父作用域的子集，扩权请求直接拒。
 
 pub mod bundle;
+pub mod download;
+pub mod profile;
 pub mod sandbox;
 
 pub use bundle::{
-    extract_tgz, inspect_plugin_dir, inspect_tgz, parse_cordis_patch, parse_github_spec,
-    parse_manifest_json, BundleInspection, GithubSpec, PatchEntry,
+    extract_archive, extract_tgz, inspect_archive, inspect_plugin_dir, inspect_tgz,
+    parse_cordis_patch, parse_github_spec, parse_manifest_json, BundleInspection, GithubSpec,
+    PatchEntry,
+};
+
+pub use download::{
+    fetch_github_archive, fetch_npm_tarball, parse_npm_spec, verify_sha512_integrity, NpmDownload,
+    DEFAULT_GITHUB_ARCHIVE_BASE, DEFAULT_NPM_REGISTRY, MAX_DOWNLOAD_BYTES,
+};
+
+pub use profile::{
+    parse_profile_json, resolve_profile, serialize_profile_json, InstalledBundle, Profile,
+    ProfilePatch, ResolvedBundle,
 };
 
 pub use sandbox::{
-    load_plugin_from_dir, read_bundle, run_plugin_bundle, PluginLoadOutcome, RegisteredTool,
-    SandboxLimits,
+    load_plugin_from_dir, read_bundle, run_plugin_bundle, run_plugin_bundle_with_services,
+    PluginLoadOutcome, RegisteredTool, SandboxLimits, INJECTABLE_SERVICES,
 };
 
 /// 插件 manifest 的校验相关字段（来自 package.json）。
@@ -34,8 +47,9 @@ pub struct Manifest {
     pub category: String,
     /// `dsh.bundle` 入口（DSH 插件包标记；缺失即不是 DSH 插件包）。
     pub dsh_bundle: Option<String>,
-    /// `dsh.client` browser 半入口（双面插件）；只识别报告，
-    /// 本轮不执行 browser 半 UI。
+    /// `dsh.client` browser 半入口（双面插件）；只识别报告、
+    /// 不执行 browser 半 UI，但登记校验要求入口文件真存在
+    /// （见 bundle::inspect_client）。
     pub dsh_client: Option<String>,
     /// manifest 声明的权限（`dsh.permissions` 字符串表，如
     /// `tools.register`/`fs.read`）；空表 = 未声明，落到沙箱基线权限。
@@ -231,13 +245,25 @@ pub fn validate_manifest_with(
             ));
         }
     }
+    let client = manifest
+        .dsh_client
+        .as_deref()
+        .map(str::trim)
+        .filter(|c| !c.is_empty());
+    if let Some(client) = client {
+        if is_unsafe_bundle_path(client) {
+            return Err(format!(
+                "dsh.client 入口不安全：{client}（只能是插件目录内的相对路径）"
+            ));
+        }
+    }
     let permissions = validate_permissions(&manifest.permissions, policy)?;
     Ok(ValidatedPlugin {
         name: name.to_string(),
         version: manifest.version.clone(),
         description: manifest.description.clone(),
         category: manifest.category.trim().to_string(),
-        has_client: manifest.dsh_client.is_some(),
+        has_client: client.is_some(),
         bundle: bundle.map(|b| b.to_string()),
         permissions,
     })
