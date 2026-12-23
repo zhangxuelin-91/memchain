@@ -21,6 +21,8 @@ export interface ComposerProps {
   modelId: string | null;
   effort: EffortLevel;
   busy?: boolean;
+  /** 生成中点发送钮改为停止生成 */
+  onStop?: () => void;
   /** 返回/Promise 解析 false = 未受理或落库失败，输入框保留原文与附件不清空；
    * 只有确认受理（用户消息已落库）才清输入 */
   onSend?: (text: string, attachments: Attachment[]) =>
@@ -71,9 +73,25 @@ const EFFORTS: { id: EffortLevel; label: string }[] = [
   { id: 'low', label: '低' }, { id: 'medium', label: '中' }, { id: 'high', label: '高' },
 ];
 
+// 草稿按对话隔离：切对话时存下当前草稿、恢复目标对话草稿，
+// 不串会话误发，也不无声丢失（模块级 Map，软件重启后清空）。
+const drafts = new Map<string, { text: string; attachments: Attachment[] }>();
+
 export default function Composer(p: ComposerProps) {
   const [text, setText] = useState('');
   const [attachments, setAttachments] = useState<Attachment[]>([]);
+  const draftKeyRef = useRef<string>(p.voiceSessionId ?? 'new');
+  const draftStateRef = useRef({ text: '', attachments: [] as Attachment[] });
+  draftStateRef.current = { text, attachments };
+  useEffect(() => {
+    const key = p.voiceSessionId ?? 'new';
+    if (key === draftKeyRef.current) return;
+    drafts.set(draftKeyRef.current, draftStateRef.current);
+    draftKeyRef.current = key;
+    const saved = drafts.get(key);
+    setText(saved?.text ?? '');
+    setAttachments(saved?.attachments ?? []);
+  }, [p.voiceSessionId]);
   const [dragOver, setDragOver] = useState(false);
   const [atQuery, setAtQuery] = useState<string | null>(null);
   const [atIndex, setAtIndex] = useState(0);
@@ -706,15 +724,24 @@ export default function Composer(p: ComposerProps) {
               </svg>)
             : MIC}</button>
           <button
-            id="sendBtn" aria-label="发送" title={p.busy || sending
-              ? '正在生成，等回复完再发'
+            id="sendBtn" aria-label={p.busy ? '停止生成' : '发送'}
+            title={p.busy
+              ? '停止生成（已收到的部分保留）'
+              : sending ? '正在发送…'
               : p.sendKey === 'ctrl-enter' ? '发送（Ctrl+Enter）' : '发送（Enter）'}
-            className={p.busy || sending ? 'busy' : ''} onClick={send}
+            className={sending ? 'busy' : ''}
+            onClick={p.busy ? () => p.onStop?.() : send}
           >
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4"
-              strokeLinecap="round" strokeLinejoin="round">
-              <path d="M12 19V5" /><path d="M5 12l7-7 7 7" />
-            </svg>
+            {p.busy ? (
+              <svg viewBox="0 0 24 24" fill="currentColor">
+                <rect x="6" y="6" width="12" height="12" rx="2" />
+              </svg>
+            ) : (
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4"
+                strokeLinecap="round" strokeLinejoin="round">
+                <path d="M12 19V5" /><path d="M5 12l7-7 7 7" />
+              </svg>
+            )}
           </button>
         </div>
       </div>

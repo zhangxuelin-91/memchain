@@ -164,6 +164,8 @@ export interface AppState {
   /** Promise 解析 false = 未受理/用户消息落库失败，Composer 保留输入不清空；
    * 解析 true = 用户消息已落库（回复仍在生成中，busy 另管） */
   sendMessage: (text: string, attachments?: Attachment[]) => Promise<boolean>;
+  /** 停止当前生成：中止流式请求，已收到的部分回复保留 */
+  stopGeneration: () => void;
   /**
    * 回退上一轮：删掉最后一条用户消息及其后回复（sidecar 真删），
    * 返回原文供 Composer 放回输入框；无可回退返回 null。
@@ -220,6 +222,8 @@ let connWired = false;
 let reloadPromise: Promise<void> | null = null;
 /** 新建/子对话/压缩/共享/语义修改防重复提交（双击、连按快捷键） */
 const inflight = new Set<string>();
+/** 当前生成的中止控制器（停止生成按钮用）；无生成时 null */
+let chatAbort: AbortController | null = null;
 
 export const useAppStore = create<AppState>()((set, get) => {
   const patchLocal = (id: string, fn: (s: Session) => Session) =>
@@ -541,6 +545,8 @@ export const useAppStore = create<AppState>()((set, get) => {
         return Promise.resolve(false);
       }
       set({ busy: true });
+      chatAbort = new AbortController();
+      const abort = chatAbort;
       // 受理确认与整轮生成解耦：用户消息落库即 true，落库前失败即 false
       let accept!: (ok: boolean) => void;
       const accepted = new Promise<boolean>((r) => { accept = r; });
@@ -705,7 +711,7 @@ export const useAppStore = create<AppState>()((set, get) => {
             try {
               reply = await api.chatStream({
                 slot, sessionId: sid, messages: history, scope,
-                effort: get().effort,
+                effort: get().effort, signal: abort.signal,
                 onDelta: (_d, full) => {
                   const now = Date.now();
                   if (now - lastFlush > 60) { lastFlush = now; flush(full); }
@@ -718,7 +724,12 @@ export const useAppStore = create<AppState>()((set, get) => {
               // 断流/流中途报错：已收到的部分回复保留展示，
               // 错误原因附在部分回复下方，不整段覆盖成失败文案
               const partial = e instanceof api.ApiError ? e.partial : undefined;
-              if (partial?.trim()) {
+              if (e instanceof api.ApiError && e.reason === 'aborted') {
+                reply = partial?.trim()
+                  ? `${partial.replace(/\s+$/, '')}\n\n（已停止生成）`
+                  : '（已停止生成）';
+                showNotice('已停止生成，已收到的部分已保留');
+              } else if (partial?.trim()) {
                 reply = `${partial.replace(/\s+$/, '')}\n\n（回复中断：${errText(e)}）`;
                 showNotice('回复中途中断，已收到的部分已保留，原因附在回复下方');
               } else {
@@ -747,10 +758,18 @@ export const useAppStore = create<AppState>()((set, get) => {
           accept(false);
           showNotice(`发送失败，输入已保留：${errText(e)}`);
         } finally {
+          if (chatAbort === abort) chatAbort = null;
           set({ busy: false });
         }
       })();
       return accepted;
+    },
+
+    stopGeneration: () => {
+      if (chatAbort) {
+        chatAbort.abort();
+        showNotice('正在停止生成…');
+      }
     },
 
     semanticEdit: async (instruction, slot) => {
