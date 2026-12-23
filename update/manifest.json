@@ -1,8 +1,8 @@
 {
-  "version": "0.3.45",
-  "packageUrl": "package-0.3.45.json",
-  "sha256": "54b3b55d0dffc0c3ac718ef11f3d66e2977e0882b02ff17facdcb922599be36d",
-  "notes": "CDP tests全迁Rust占比过70%+反人类修复：设置未开放项人话说明/Ctrl+S反馈/局域网地址下沉Rust旧core兜底",
+  "version": "0.3.46",
+  "packageUrl": "package-0.3.46.json",
+  "sha256": "8fe425c8cec3b9f55c8f177a2da24a61cd66b8f5a418605bb3405ae5c8f269e6",
+  "notes": "反人类修复：附件不串对话/已发草稿不复活/输入框自适应高度/接口45秒超时不永久转圈/多智能体可停止/界面崩溃恢复页/生成中防删对话/菜单层级与中栏最小宽/core进程串话防护",
   "installer": {
     "version": "0.3.34",
     "url": "https://github.com/zhangxuelin-91/memchain/releases/download/v0.3.34/MemChain_0.3.34_x64-setup.exe",

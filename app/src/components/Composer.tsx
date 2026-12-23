@@ -418,6 +418,7 @@ export default function Composer(p: ComposerProps) {
     }
   };
   const addFilesImpl = async (list: File[]) => {
+    const startKey = draftKeyRef.current;
     const room = ATTACH_COUNT_MAX - attachments.length;
     if (room <= 0) {
       p.onNotice?.(`附件最多 ${ATTACH_COUNT_MAX} 个，先移除一些再加。`);
@@ -437,7 +438,15 @@ export default function Composer(p: ComposerProps) {
     if (list.length > room) {
       p.onNotice?.(`附件最多 ${ATTACH_COUNT_MAX} 个，多出的 ${list.length - room} 个没加。`);
     }
-    if (added.length) setAttachments((prev) => [...prev, ...added]);
+    if (added.length) {
+      if (draftKeyRef.current === startKey) {
+        setAttachments((prev) => [...prev, ...added]);
+      } else {
+        const d = drafts.get(startKey) ?? { text: '', attachments: [] };
+        drafts.set(startKey, { ...d, attachments: [...d.attachments, ...added] });
+        p.onNotice?.('附件已加到刚才那个对话的草稿里');
+      }
+    }
   };
 
   // @ 引用菜单：光标前 @查询 触发，候选 = 会话/记忆/文件，按查询过滤
@@ -489,6 +498,7 @@ export default function Composer(p: ComposerProps) {
     if (p.busy) { p.onNotice?.('上一条还在生成，等它回完再发（输入已保留）。'); return; }
     const snapshotText = text;
     const snapshotAtt = attachments;
+    const sendKey = draftKeyRef.current;
     setSending(true);
     try {
       const accepted = await p.onSend?.(snapshotText.trim(), snapshotAtt);
@@ -499,6 +509,9 @@ export default function Composer(p: ComposerProps) {
         }
         const sentIds = new Set(snapshotAtt.map((a) => a.id));
         setAttachments((prev) => prev.filter((a) => !sentIds.has(a.id)));
+        // 已受理内容不许切走切回时以草稿复活
+        const d = drafts.get(sendKey);
+        if (d && d.text === snapshotText) drafts.delete(sendKey);
         setGate(null); setGateSnap(null);
       }
       // false = 未受理/落库失败：原文与附件原样保留，门控关掉可改了重发
@@ -716,7 +729,10 @@ export default function Composer(p: ComposerProps) {
           </div>
         )}
         <textarea
-          id="input" rows={2} value={text} ref={inputRef}
+          id="input" rows={2} value={text} ref={(el) => {
+            inputRef.current = el;
+            if (el) { el.style.height = 'auto'; el.style.height = `${Math.min(el.scrollHeight, 140)}px`; }
+          }}
           placeholder="发消息给忆链… 输入 / 查看命令，@ 引用会话/记忆/文件，可粘贴或拖入附件"
           onChange={(e) => {
             setText(e.target.value);

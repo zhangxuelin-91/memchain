@@ -1,4 +1,4 @@
-import { StrictMode } from 'react';
+import { Component, StrictMode, type ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
 import App from './App';
 // CSS 模块导入顺序即层叠顺序：变量 → 基础 → 布局 → 各区域 → 通用组件
@@ -15,6 +15,27 @@ import './styles/components.css';
 import './styles/panels.css';
 import './styles/gaps.css';
 
+class ErrorBoundary extends Component<{ children: ReactNode }, { err: string }> {
+  state = { err: '' };
+  static getDerivedStateFromError(e: unknown) {
+    return { err: e instanceof Error ? e.message : String(e) };
+  }
+  render() {
+    if (!this.state.err) return this.props.children;
+    return (
+      <div style={{ padding: 40, fontFamily: 'sans-serif', color: '#111' }}>
+        <h2>忆链界面出了点问题</h2>
+        <p>数据都在本机没丢。点重新加载就能恢复；反复出现把下面这行发给维护者。</p>
+        <p style={{ color: '#666', wordBreak: 'break-all' }}>{this.state.err}</p>
+        <button onClick={() => window.location.reload()}
+          style={{ padding: '10px 22px', borderRadius: 10, background: '#111', color: '#fff', border: 'none', cursor: 'pointer' }}>
+          重新加载
+        </button>
+      </div>
+    );
+  }
+}
+
 createRoot(document.getElementById('root')!).render(
-  <StrictMode><App /></StrictMode>,
+  <StrictMode><ErrorBoundary><App /></ErrorBoundary></StrictMode>,
 );

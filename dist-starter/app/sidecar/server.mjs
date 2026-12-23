@@ -121,7 +121,7 @@ const dataDir = resolve(dunce(process.env.MEMCHAIN_DATA_DIR) || join(here, '..',
 const dbPath = join(dataDir, 'memchain.db');
 const credPath = join(dataDir, 'credentials.json');
 const port = +(process.env.MEMCHAIN_PORT || 17890);
-const VERSION = '0.3.45';
+const VERSION = '0.3.46';
 // 默认工作区：壳传 MEMCHAIN_WORKSPACE=AppData/workspace 并预创建；
 // 无壳直跑时回退应用根 workspace。目录建不出来（被同名文件占、权限、
 // 只读安装目录）时退到数据目录下 workspace 再退用户目录，宁可换个
@@ -155,15 +155,16 @@ function json(res, code, obj) {
   res.end(JSON.stringify(obj));
 }
 async function bodyJson(req, maxChars = 3e7) {
-  let b = '';
+  const chunks = []; let bytes = 0;
   for await (const c of req) {
-    b += c;
-    if (b.length > maxChars) {
+    chunks.push(c); bytes += c.length;
+    if (bytes > maxChars) {
       const e = new Error('请求内容过大，已拒绝（插件离线包上限 64MB）');
       e.status = 413;
       throw e;
     }
   }
+  const b = Buffer.concat(chunks).toString('utf8');
   return b ? JSON.parse(b) : {};
 }
 
@@ -197,6 +198,7 @@ function ensureCore(ch) {
   ch.proc = c; ch.buf = '';
   c.stdout.setEncoding('utf8');
   c.stdout.on('data', d => {
+    if (ch.proc !== c) return; // 旧代进程迟到输出不串给新请求
     ch.buf += d;
     let i;
     while ((i = ch.buf.indexOf('\n')) >= 0) {
@@ -208,9 +210,12 @@ function ensureCore(ch) {
       ch.waiters.shift(); clearTimeout(w.timer); w.resolve(parsed);
     }
   });
+  let died = false;
   const die = e => {
+    if (died) return; died = true;
     if (ch.proc === c) ch.proc = null;
-    const ws = ch.waiters; ch.waiters = [];
+    const ws = ch.waiters.filter(w => w.proc === c);
+    ch.waiters = ch.waiters.filter(w => w.proc !== c);
     for (const w of ws) { clearTimeout(w.timer); w.reject(e || new Error('Rust 核心进程已退出')); }
   };
   c.on('error', die);
@@ -228,7 +233,7 @@ function callCore(reqObj, timeoutMs, onEvent, channel = 'main') {
       if (ch.proc === c) ch.proc = null;
       reject(new Error('Rust 核心响应超时'));
     }, timeoutMs ?? 40000);
-    ch.waiters.push({ resolve: resolve2, reject, timer, onEvent });
+    ch.waiters.push({ resolve: resolve2, reject, timer, onEvent, proc: c });
     c.stdin.write(JSON.stringify(reqObj) + '\n', e => {
       if (e) { clearTimeout(timer); ch.waiters = ch.waiters.filter(w => w.timer !== timer); reject(e); }
     });

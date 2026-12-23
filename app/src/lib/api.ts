@@ -231,8 +231,11 @@ export function humanizeError(raw: string, status?: number): string {
 
 export async function api<T>(path: string, init?: RequestInit): Promise<T> {
   let r: Response;
+  // 无调用方 signal 时默认 45s 超时，挂起不再永久转圈；长任务传 signal 自管
+  const ctl = init?.signal ? null : new AbortController();
+  const timer = ctl ? setTimeout(() => ctl.abort(), 45000) : null;
   try {
-    r = await fetch(path, { ...init, headers: headers(init) });
+    r = await fetch(path, { ...init, signal: init?.signal ?? ctl!.signal, headers: headers(init) });
   } catch (e) {
     // 网络层失败（sidecar 没起/端口不通）与 HTTP 错误分开，界面据此降级；
     // 真断连（非主动中止）启动重连监控，恢复后广播自动刷新
@@ -245,7 +248,7 @@ export async function api<T>(path: string, init?: RequestInit): Promise<T> {
       0,
       aborted ? 'aborted' : 'network',
     );
-  }
+  } finally { if (timer) clearTimeout(timer); }
   // 先读文本再解析：非 JSON 错误体（代理 HTML/纯文本）也要把
   // 原文片段带给用户，而不是只剩一个状态码
   const text = await r.text().catch(() => '');
@@ -1366,7 +1369,7 @@ export interface MultiResult {
 
 /** 主+副商讨/分方向（sidecar 编排，mode=auto 按有无副智能体决定） */
 export async function runMulti(args: {
-  slots: string[]; task: string; rounds: number;
+  slots: string[]; task: string; rounds: number; signal?: AbortSignal;
 }): Promise<MultiResult> {
   // 重复模型拦截：同一 slot 配多个智能体只会重复花钱商讨，
   // 按顺序去重；轮数夹到 1..5；同任务在途重复提交只跑一次
@@ -1375,15 +1378,16 @@ export async function runMulti(args: {
     throw new ApiError('多智能体还没选模型：先给主智能体选一个', 400);
   }
   const rounds = Math.min(5, Math.max(1, Math.trunc(args.rounds) || 1));
-  return dedupeInflight(
-    `multi:${slots.join('|')}:${rounds}:${args.task}`,
-    async () => {
-      const d = await post<MultiResult>('/api/multi', {
-        slots, task: args.task, rounds, mode: 'auto',
+  const run = async () => {
+      const d = await api<MultiResult>('/api/multi', {
+        method: 'POST', signal: args.signal,
+        body: JSON.stringify({ slots, task: args.task, rounds, mode: 'auto' }),
       });
       return { mode: str(d.mode), steps: d.steps ?? [], final: str(d.final) };
-    },
-  );
+  };
+  // 带停止信号时不去重：停掉后同任务重发必须真重跑
+  return args.signal ? run()
+    : dedupeInflight(`multi:${slots.join('|')}:${rounds}:${args.task}`, run);
 }
 
 // ---------- 更新（关于页：检查/应用/通道/更新源，sidecar 已有接口） ----------

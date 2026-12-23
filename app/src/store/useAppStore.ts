@@ -226,6 +226,8 @@ let reloadPromise: Promise<void> | null = null;
 const inflight = new Set<string>();
 /** 当前生成的中止控制器（停止生成按钮用）；无生成时 null */
 let chatAbort: AbortController | null = null;
+let generatingSid: string | null = null;
+const loadInflight = new Map<string, Promise<void>>();
 
 export const useAppStore = create<AppState>()((set, get) => {
   const patchLocal = (id: string, fn: (s: Session) => Session) =>
@@ -272,10 +274,22 @@ export const useAppStore = create<AppState>()((set, get) => {
   const loadSessionData = async (id: string, force = false) => {
     const cur = get().sessions.find((s) => s.id === id);
     if (!cur || (cur.loaded && !force)) return;
-    const [messages, nodes] = await Promise.all([
-      api.listMessages(id), api.listNodes(id),
-    ]);
-    patchLocal(id, (s) => ({ ...s, messages, nodes, loaded: true }));
+    const flying = loadInflight.get(id);
+    if (flying && !force) return flying;
+    const p = (async () => {
+      const [messages, nodes] = await Promise.all([
+        api.listMessages(id), api.listNodes(id),
+      ]);
+      patchLocal(id, (s) => {
+        // 加载期间本地已上屏的新消息不能被旧快照盖掉
+        const maxFetched = messages.reduce((m, x) => Math.max(m, x.created || 0), 0);
+        const localNew = s.messages.filter((x) => (x.created || 0) > maxFetched
+          && !messages.some((y) => y.created === x.created && y.text === x.text));
+        return { ...s, messages: [...messages, ...localNew], nodes, loaded: true };
+      });
+    })().finally(() => { if (loadInflight.get(id) === p) loadInflight.delete(id); });
+    loadInflight.set(id, p);
+    return p;
   };
 
   const refreshSlc = () => {
@@ -594,6 +608,7 @@ export const useAppStore = create<AppState>()((set, get) => {
             sess = get().sessions.find((s) => s.id === sess?.id) ?? sess;
           }
           const sid = sess.id;
+          generatingSid = sid;
           const slot = get().multi.enabled ? get().multi.slots[0] : get().modelId;
 
           // 2) 优化在输入框内完成（停顿自动优化、可改可还原，Composer 负责）；
@@ -677,6 +692,7 @@ export const useAppStore = create<AppState>()((set, get) => {
               const m = get().multi;
               const r = await api.runMulti({
                 slots: m.slots.filter(Boolean), task: sendText, rounds: m.rounds,
+                signal: abort.signal,
               });
               reply = [
                 ...r.steps.map((x) => `【${x.agent} · ${x.phase}】\n${x.text}`),
@@ -684,8 +700,13 @@ export const useAppStore = create<AppState>()((set, get) => {
               ].join('\n\n');
               if (!r.final.trim()) reply = '（多智能体没有返回结论，检查各智能体模型配置后重试）';
             } catch (e) {
-              reply = `调用失败：${errText(e)}\n消息已保存在本机对话中，修好配置后重新发送即可。`;
-              showNotice('多智能体调用失败，原因已写在回复里');
+              if (abort.signal.aborted) {
+                reply = '已停止生成。';
+                showNotice('已停止多智能体商讨');
+              } else {
+                reply = `调用失败：${errText(e)}\n消息已保存在本机对话中，修好配置后重新发送即可。`;
+                showNotice('多智能体调用失败，原因已写在回复里');
+              }
             }
             patchLocal(sid, (s) => ({
               ...s,
@@ -789,6 +810,7 @@ export const useAppStore = create<AppState>()((set, get) => {
           showNotice(`发送失败，输入已保留：${errText(e)}`);
         } finally {
           if (chatAbort === abort) chatAbort = null;
+          generatingSid = null;
           set({ busy: false });
         }
       })();
@@ -973,6 +995,10 @@ export const useAppStore = create<AppState>()((set, get) => {
     },
 
     removeSession: async (id) => {
+      if (get().busy && generatingSid === id) {
+        showNotice('这个对话正在生成，先点停止再删除');
+        return false;
+      }
       try {
         await api.deleteSession(id);
       } catch (e) {
