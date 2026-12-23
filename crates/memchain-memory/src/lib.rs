@@ -11,6 +11,7 @@
 //!   让位+时序取代+因果链扩张）与 bm25 基线两种模式
 //! - [`apply_mistakes`]：记错本拦截/纠正优先
 //! - [`summarize_node`] / [`near_dup`]：节点提炼总结与近重复判定
+//! - [`extract_nodes`]：会话消息提炼为记忆节点（extractNodes 纯逻辑）
 //! - [`analyze_prompt`] / [`local_optimize_prompt`]：提示词优化本地规则
 //!
 //! 与 JS 版的差异（有意为之，调用方需知晓）：
@@ -23,12 +24,14 @@
 //!   足够快；缓存留待存储层迁移时一起做）。
 
 mod doc;
+mod extract;
 mod prompt;
 mod query;
 mod search;
 mod text;
 
 pub use doc::{doc_entry, AttrValue, DocEntry};
+pub use extract::{extract_nodes, ExtractMessage, ExtractedNode};
 pub use prompt::{analyze_prompt, local_optimize_prompt, OptimizedPrompt, PromptAnalysis};
 pub use query::{canon_attr, parse_query, Constraints, ParsedQuery, SYN_GROUPS};
 pub use search::{

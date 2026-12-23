@@ -1,5 +1,5 @@
 // Rust 记忆引擎接线回归：/api/memory/search 优先 memchain-core
-// memory.search（engine:'rust'），强制 JS 时降级标注（engine:'js'），
+// memory.search（engine:'rust' 唯一路径），core 缺失时 503 core_outdated 不降级 JS，
 // CLI prompt.optimize / memory.search 直调。隔离 sidecar 17898/17899。
 // 前置：cargo build --release -p memchain-core（根 target/release）。
 import { rmSync, existsSync } from 'node:fs';
@@ -143,27 +143,19 @@ const sess = (id, nodes) => ({
   }
 }
 
-// ---------- JS 降级标注 ----------
+// ---------- core 缺失不降级 JS ----------
 {
-  const { srv, api } = await startServer(17899, '/tmp/mc-rust-engine-js',
-    { MEMCHAIN_MEMORY_ENGINE: 'js' });
+  const { srv, api } = await startServer(17899, '/tmp/mc-rust-engine-nocore',
+    { MEMCHAIN_CORE_BIN: '/nonexistent/memchain-core' });
   try {
-    await api('/api/state', {
-      method: 'PUT',
-      headers: { 'content-type': 'application/json', 'x-memchain-client': '1' },
-      body: JSON.stringify({
-        state: {
-          sessions: [sess('main', [
-            node('only', '青岚计划的预算是三千五百元，团队周会上确认。', { kind: 'TAG 关键点' }),
-          ])],
-          shareGroups: [],
-        },
-      }),
-    });
     const r = await api('/api/memory/search?q=' + encodeURIComponent('青岚计划的经费额度'));
-    check('强制 JS 时 engine=js 且结果正常',
-      r.engine === 'js' && r.results?.[0]?.id === 'only' && !!r.engineNote,
-      `engine=${r.engine} note=${r.engineNote || ''} top=${r.results?.[0]?.id}`);
+    check('core 缺失检索 503 core_outdated（不降级 JS）',
+      r.status === 503 && r.reason === 'core_outdated' && /安装最新版/.test(r.hint || ''),
+      `status=${r.status} reason=${r.reason} hint=${r.hint || ''}`);
+    const ex = await post(api, '/api/memory/extract', { sessionId: 'main' });
+    check('core 缺失提炼 503 core_outdated',
+      ex.status === 503 && ex.reason === 'core_outdated',
+      `status=${ex.status} reason=${ex.reason}`);
   } finally {
     srv.kill();
   }

@@ -158,15 +158,15 @@ await put('/api/update/channel', { channel: 'stable', repo: 'zhangxuelin-91/memc
 
 // sha 必填：无 sha 的包拒绝
 const noSha = await post('/api/update/apply', { version: '9.9.9', files: {
-  'frontend/index.html': { content: Buffer.from('<html>x</html>').toString('base64'), encoding: 'base64' } } });
+  'frontend-dist/index.html': { content: Buffer.from('<html>x</html>').toString('base64'), encoding: 'base64' } } });
 check('更新包缺 sha256 拒绝', noSha.status === 400, JSON.stringify(noSha).slice(0, 120));
 
 // journal 恢复：伪造未完成更新后重启应回滚
 await stop();
-const backupDir = join(DATA, 'backup-test'); mkdirSync(join(backupDir, 'frontend'), { recursive: true });
-writeFileSync(join(backupDir, 'frontend/index.html'), readFileSync(join(ROOT, 'frontend/index.html')));
+const backupDir = join(DATA, 'backup-test'); mkdirSync(join(backupDir, 'frontend-dist'), { recursive: true });
+writeFileSync(join(backupDir, 'frontend-dist/index.html'), readFileSync(join(ROOT, 'frontend-dist/index.html')));
 writeFileSync(join(DATA, 'update-journal.json'), JSON.stringify(
-  { version: '9.9.9', prevVersion: h0.version, backupDir, files: ['frontend/index.html'], at: Date.now() }));
+  { version: '9.9.9', prevVersion: h0.version, backupDir, files: ['frontend-dist/index.html'], at: Date.now() }));
 const h1 = await start();
 check('journal 恢复后版本不谎报', h1.version === h0.version && !existsSync(join(DATA, 'update-journal.json')),
   'version=' + h1.version);

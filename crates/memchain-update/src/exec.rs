@@ -27,8 +27,8 @@ use std::time::Duration;
 use serde_json::{json, Value};
 
 use crate::manifest::{
-    check_package_version, is_valid_semver, is_valid_sha256_hex, parse_manifest, sha256_hex,
-    verify_sha256, Manifest, ALLOWED_UPDATE_FILES,
+    check_package_version, is_allowed_update_file, is_valid_semver, is_valid_sha256_hex,
+    parse_manifest, sha256_hex, verify_sha256, Manifest, FRONTEND_DIST_PREFIX,
 };
 use crate::{cmp_ver, rank_candidates};
 use std::cmp::Ordering;
@@ -397,28 +397,46 @@ pub fn parse_package_json(text: &str) -> Result<UpdatePackage, String> {
 
 // ================= 落地执行 =================
 
-/// 两个可替换文件的落点（sidecar `UPDATE_FILES`）。
+/// 可替换文件的落点：固定两文件（sidecar `UPDATE_FILES`，兼容
+/// 旧包）+ React 构建产物目录 `frontend-dist/`（白名单内静态
+/// 资源按相对路径落到该目录下）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpdateTargets {
     pub frontend_index: PathBuf,
     pub sidecar_server: PathBuf,
+    pub frontend_dist: PathBuf,
 }
 
 impl UpdateTargets {
     /// 应用根目录布局：`<root>/frontend/index.html` +
-    /// `<root>/sidecar/server.mjs`（sidecar here/root 口径）。
+    /// `<root>/sidecar/server.mjs` + `<root>/frontend-dist/...`
+    /// （sidecar here/root 口径）。
     pub fn from_app_root(root: &Path) -> Self {
         UpdateTargets {
             frontend_index: root.join("frontend").join("index.html"),
             sidecar_server: root.join("sidecar").join("server.mjs"),
+            frontend_dist: root.join("frontend-dist"),
         }
     }
 
-    pub fn dest_for(&self, rel: &str) -> Option<&Path> {
+    /// 白名单内 rel 的落点；不在白名单返回 None。dist 路径逐段
+    /// join（rel 已过 [`is_allowed_update_file`] 的安全相对路径
+    /// 校验，无 `..`/绝对/反斜杠段，不会逃出 frontend_dist）。
+    pub fn dest_for(&self, rel: &str) -> Option<PathBuf> {
         match rel {
-            "frontend/index.html" => Some(&self.frontend_index),
-            "sidecar/server.mjs" => Some(&self.sidecar_server),
-            _ => None,
+            "frontend/index.html" => Some(self.frontend_index.clone()),
+            "sidecar/server.mjs" => Some(self.sidecar_server.clone()),
+            _ => {
+                if !is_allowed_update_file(rel) {
+                    return None;
+                }
+                let rest = rel.strip_prefix(FRONTEND_DIST_PREFIX)?;
+                let mut dest = self.frontend_dist.clone();
+                for seg in rest.split('/') {
+                    dest.push(seg);
+                }
+                Some(dest)
+            }
         }
     }
 }
@@ -584,7 +602,7 @@ pub fn apply_update(pkg: &UpdatePackage, opts: &ApplyOptions) -> ExecResult<Appl
                 "{rel} 校验失败（缺 sha256 或不一致），已拒绝更新"
             )));
         }
-        if rel == "frontend/index.html" {
+        if rel == "frontend/index.html" || rel == "frontend-dist/index.html" {
             let html = String::from_utf8_lossy(&buf).to_ascii_lowercase();
             let has_open = html.contains("<html>") || html.contains("<html ");
             if !has_open || !html.contains("</html>") {
@@ -595,7 +613,7 @@ pub fn apply_update(pkg: &UpdatePackage, opts: &ApplyOptions) -> ExecResult<Appl
         }
         staged.push(Staged {
             rel: rel.clone(),
-            dest: dest.to_path_buf(),
+            dest,
             buf,
             digest,
         });
@@ -720,7 +738,7 @@ pub fn restore_from_backup(
             .dest_for(&f.rel)
             .ok_or_else(|| format!("备份清单含不允许的文件：{}", f.rel))?;
         if !f.existed {
-            let _ = std::fs::remove_file(dest);
+            let _ = std::fs::remove_file(&dest);
             continue;
         }
         let src = backup_dir.join(&f.rel);
@@ -733,9 +751,9 @@ pub fn restore_from_backup(
         if let Some(parent) = dest.parent() {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
-        write_file_atomic(dest, &buf)?;
+        write_file_atomic(&dest, &buf)?;
         if let Some(sha) = &f.sha256 {
-            if file_sha(dest)? != *sha {
+            if file_sha(&dest)? != *sha {
                 return Err(format!("回滚后校验失败：{}", f.rel));
             }
         }
@@ -752,6 +770,51 @@ pub struct RollbackOutcome {
     pub from_version: String,
     pub need_restart: bool,
     pub ignore_version: Option<String>,
+}
+
+/// 无清单备份的实际文件扫描（旧版备份兜底）：递归备份目录，
+/// 只认白名单 rel（固定两文件 + `frontend-dist/` 静态资源），
+/// sha 现算现验；结果按 rel 排序保证恢复顺序确定。
+fn scan_backup_files(dir: &Path) -> ExecResult<Vec<BackupMetaFile>> {
+    fn walk(base: &Path, cur: &Path, depth: usize, out: &mut Vec<String>) {
+        if depth > 8 {
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(cur) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(ft) = entry.file_type() else { continue };
+            if ft.is_dir() {
+                walk(base, &path, depth + 1, out);
+            } else if ft.is_file() {
+                if let Ok(rel) = path.strip_prefix(base) {
+                    let rel = rel
+                        .components()
+                        .map(|c| c.as_os_str().to_string_lossy().to_string())
+                        .collect::<Vec<_>>()
+                        .join("/");
+                    if is_allowed_update_file(&rel) {
+                        out.push(rel);
+                    }
+                }
+            }
+        }
+    }
+    let mut rels = Vec::new();
+    walk(dir, dir, 0, &mut rels);
+    rels.sort();
+    let mut files = Vec::new();
+    for rel in rels {
+        let sha = file_sha(&dir.join(&rel)).map_err(UpdateExecError::failed)?;
+        files.push(BackupMetaFile {
+            rel,
+            existed: true,
+            sha256: Some(sha),
+        });
+    }
+    Ok(files)
 }
 
 /// 手动回滚（sidecar `rollbackUpdate`）：按备份清单恢复+验真后
@@ -782,6 +845,12 @@ pub fn rollback_update(
         Some(arr) => {
             let files: Vec<BackupMetaFile> =
                 arr.iter().filter_map(BackupMetaFile::from_json).collect();
+            if files.len() != arr.len() {
+                // 清单有坏条目时绝不部分恢复后报成功
+                return Err(UpdateExecError::failed(
+                    "备份清单损坏，无法回滚（当前版本未动）",
+                ));
+            }
             let prev = meta
                 .as_ref()
                 .and_then(|m| m.get("prevVersion"))
@@ -790,19 +859,8 @@ pub fn rollback_update(
             (files, prev)
         }
         None => {
-            // 旧版备份无清单：以备份目录里实际存在的文件为准，sha 现算现验
-            let mut files = Vec::new();
-            for rel in ALLOWED_UPDATE_FILES {
-                let p = dir.join(rel);
-                if p.exists() {
-                    let sha = file_sha(&p).map_err(UpdateExecError::failed)?;
-                    files.push(BackupMetaFile {
-                        rel: rel.to_string(),
-                        existed: true,
-                        sha256: Some(sha),
-                    });
-                }
-            }
+            // 旧版备份无清单：以备份目录里实际存在的白名单文件为准
+            let files = scan_backup_files(dir)?;
             if files.is_empty() {
                 return Err(UpdateExecError::bad(
                     "备份已损坏或不存在，无法回滚（当前版本未动）",
@@ -856,16 +914,24 @@ pub fn recover_journal(
             .unwrap_or("")
             .to_string(),
     );
-    let mut meta_files: Vec<BackupMetaFile> = j
+    let meta_arr = j
         .get("meta")
         .and_then(Value::as_array)
+        .filter(|a| !a.is_empty());
+    let mut meta_files: Vec<BackupMetaFile> = meta_arr
         .map(|arr| arr.iter().filter_map(BackupMetaFile::from_json).collect())
         .unwrap_or_default();
+    if let Some(arr) = meta_arr {
+        if meta_files.len() != arr.len() {
+            // 清单有坏条目时保留 journal，绝不部分恢复后删 journal
+            return Err(UpdateExecError::failed("journal 备份清单损坏"));
+        }
+    }
     if meta_files.is_empty() {
         // 旧格式 journal 无清单：以备份目录实际文件为准
         if let Some(files) = j.get("files").and_then(Value::as_array) {
             for rel in files.iter().filter_map(Value::as_str) {
-                if ALLOWED_UPDATE_FILES.contains(&rel) {
+                if is_allowed_update_file(rel) {
                     let p = backup_dir.join(rel);
                     if p.exists() {
                         let sha = file_sha(&p).map_err(UpdateExecError::failed)?;
@@ -1727,6 +1793,280 @@ mod tests {
             data.join("update-journal.json").exists(),
             "坏 journal 必须保留"
         );
+    }
+
+    fn dist_pkg(version: &str) -> UpdatePackage {
+        // frontend-dist 包：index + 已有 asset 改版 + 新增 asset
+        let files = [
+            (
+                "frontend-dist/index.html",
+                "<html><body>react new</body></html>",
+            ),
+            ("frontend-dist/assets/app-new.js", "console.log('new')"),
+            ("frontend-dist/assets/extra.css", "body{color:red}"),
+        ];
+        UpdatePackage {
+            version: version.to_string(),
+            files: files
+                .iter()
+                .map(|(rel, content)| {
+                    (
+                        rel.to_string(),
+                        PackageFile {
+                            content: base64_encode(content.as_bytes()),
+                            encoding: "base64".to_string(),
+                            sha256: sha256_hex(content.as_bytes()),
+                        },
+                    )
+                })
+                .collect(),
+        }
+    }
+
+    fn setup_dist(dir: &Path, targets: &UpdateTargets) {
+        std::fs::create_dir_all(targets.frontend_dist.join("assets")).unwrap();
+        std::fs::write(
+            targets.frontend_dist.join("index.html"),
+            "<html><body>react old</body></html>",
+        )
+        .unwrap();
+        std::fs::write(
+            targets.frontend_dist.join("assets/app-new.js"),
+            "console.log('old')",
+        )
+        .unwrap();
+        let _ = dir;
+    }
+
+    #[test]
+    fn dest_for_frontend_dist_and_traversal() {
+        let targets = UpdateTargets::from_app_root(Path::new("/app"));
+        assert_eq!(
+            targets.dest_for("frontend-dist/assets/app-abc.js").unwrap(),
+            Path::new("/app/frontend-dist/assets/app-abc.js")
+        );
+        assert_eq!(
+            targets.dest_for("frontend/index.html").unwrap(),
+            Path::new("/app/frontend/index.html")
+        );
+        for rel in [
+            "frontend-dist/../sidecar/server.mjs",
+            "frontend-dist/..\\sidecar\\server.mjs",
+            "frontend-dist/assets/app.exe",
+            "data/memchain.db",
+        ] {
+            assert!(targets.dest_for(rel).is_none(), "{rel} 不应有落点");
+        }
+    }
+
+    #[test]
+    fn apply_frontend_dist_backup_and_rollback() {
+        let dir = TempDir::new("apply-dist");
+        let (targets, data) = setup_app(dir.path());
+        setup_dist(dir.path(), &targets);
+        let pkg = dist_pkg("0.3.31");
+        let out = apply_update(
+            &pkg,
+            &ApplyOptions {
+                current_version: "0.3.30",
+                allow_downgrade: false,
+                data_dir: &data,
+                targets: &targets,
+                smoke: None,
+                now_ms: 10,
+                backup_suffix: "dist",
+            },
+        )
+        .unwrap();
+        // 纯 dist 包：不需重启、直接确认，files 为 dist 清单
+        assert!(!out.need_restart && out.confirmed);
+        assert_eq!(out.files.len(), 3);
+        assert!(out.files.iter().all(|f| f.starts_with("frontend-dist/")));
+        assert_eq!(
+            std::fs::read_to_string(targets.frontend_dist.join("index.html")).unwrap(),
+            "<html><body>react new</body></html>"
+        );
+        assert_eq!(
+            std::fs::read_to_string(targets.frontend_dist.join("assets/extra.css")).unwrap(),
+            "body{color:red}"
+        );
+        // 旧固定两文件未动；备份含旧 dist、新增文件记 existed=false
+        assert_eq!(
+            std::fs::read_to_string(&targets.frontend_index).unwrap(),
+            HTML_OLD
+        );
+        assert_eq!(
+            std::fs::read_to_string(out.backup_dir.join("frontend-dist/index.html")).unwrap(),
+            "<html><body>react old</body></html>"
+        );
+        let meta: Value = serde_json::from_str(
+            &std::fs::read_to_string(out.backup_dir.join("backup-meta.json")).unwrap(),
+        )
+        .unwrap();
+        let extra = meta["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["rel"] == "frontend-dist/assets/extra.css")
+            .unwrap();
+        assert_eq!(extra["existed"], false);
+        // 回滚：旧 dist 恢复、新增 asset 删除、不需重启、钉住新版
+        let rb =
+            rollback_update(Some(&out.backup_dir), "0.3.31", None, "0.3.31", &targets).unwrap();
+        assert_eq!(rb.version, "0.3.30");
+        assert!(!rb.need_restart);
+        assert_eq!(rb.ignore_version.as_deref(), Some("0.3.31"));
+        assert_eq!(
+            std::fs::read_to_string(targets.frontend_dist.join("assets/app-new.js")).unwrap(),
+            "console.log('old')"
+        );
+        assert!(!targets.frontend_dist.join("assets/extra.css").exists());
+    }
+
+    #[test]
+    fn apply_rejects_dist_traversal_and_bad_ext_without_touching() {
+        let dir = TempDir::new("apply-dist-bad");
+        let (targets, data) = setup_app(dir.path());
+        setup_dist(dir.path(), &targets);
+        for rel in [
+            "frontend-dist/../sidecar/server.mjs",
+            "frontend-dist/..\\sidecar\\server.mjs",
+            "frontend-dist/assets/evil.exe",
+            "/frontend-dist/index.html",
+        ] {
+            let mut pkg = dist_pkg("0.3.31");
+            pkg.files.insert(
+                rel.to_string(),
+                PackageFile {
+                    content: base64_encode(b"evil"),
+                    encoding: "base64".to_string(),
+                    sha256: sha256_hex(b"evil"),
+                },
+            );
+            let err = apply_update(
+                &pkg,
+                &ApplyOptions {
+                    current_version: "0.3.30",
+                    allow_downgrade: false,
+                    data_dir: &data,
+                    targets: &targets,
+                    smoke: None,
+                    now_ms: 11,
+                    backup_suffix: "bad",
+                },
+            )
+            .unwrap_err();
+            assert!(
+                err.message.contains("不允许的文件"),
+                "{rel}: {}",
+                err.message
+            );
+            assert_eq!(err.status, 400);
+        }
+        // dist index 结构不完整同样拒绝
+        let mut pkg = dist_pkg("0.3.31");
+        let f = pkg.files.get_mut("frontend-dist/index.html").unwrap();
+        f.content = base64_encode(b"not html");
+        f.sha256 = sha256_hex(b"not html");
+        let err = apply_update(
+            &pkg,
+            &ApplyOptions {
+                current_version: "0.3.30",
+                allow_downgrade: false,
+                data_dir: &data,
+                targets: &targets,
+                smoke: None,
+                now_ms: 12,
+                backup_suffix: "bad2",
+            },
+        )
+        .unwrap_err();
+        assert!(err.message.contains("界面文件不完整"), "{}", err.message);
+        // 全部拒绝后文件原样、无 journal、无备份目录残留
+        assert_eq!(
+            std::fs::read_to_string(targets.frontend_dist.join("index.html")).unwrap(),
+            "<html><body>react old</body></html>"
+        );
+        assert!(!data.join("update-journal.json").exists());
+        assert_eq!(std::fs::read_dir(&data).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn journal_recovery_frontend_dist() {
+        let dir = TempDir::new("recover-dist");
+        let (targets, data) = setup_app(dir.path());
+        setup_dist(dir.path(), &targets);
+        let out = apply_update(
+            &dist_pkg("0.3.31"),
+            &ApplyOptions {
+                current_version: "0.3.30",
+                allow_downgrade: false,
+                data_dir: &data,
+                targets: &targets,
+                smoke: None,
+                now_ms: 13,
+                backup_suffix: "rec",
+            },
+        )
+        .unwrap();
+        // 模拟替换中途崩溃：dist 已是新版、journal 还在
+        let meta: Value = serde_json::from_str(
+            &std::fs::read_to_string(out.backup_dir.join("backup-meta.json")).unwrap(),
+        )
+        .unwrap();
+        let journal = json!({
+            "version": "0.3.31", "prevVersion": "0.3.30",
+            "backupDir": out.backup_dir.to_string_lossy(),
+            "files": out.files,
+            "meta": meta["files"],
+            "at": 14,
+        });
+        std::fs::write(data.join("update-journal.json"), journal.to_string()).unwrap();
+        let rec = recover_journal(&data, "0.3.31", &targets).unwrap().unwrap();
+        assert_eq!(rec.prev_version, "0.3.30");
+        assert_eq!(rec.ignore_version.as_deref(), Some("0.3.31"));
+        assert!(!rec.rolled_back_sidecar);
+        assert_eq!(
+            std::fs::read_to_string(targets.frontend_dist.join("index.html")).unwrap(),
+            "<html><body>react old</body></html>"
+        );
+        assert!(!targets.frontend_dist.join("assets/extra.css").exists());
+        assert!(!data.join("update-journal.json").exists());
+    }
+
+    #[test]
+    fn rollback_legacy_backup_without_meta_scans_dist() {
+        // 无清单旧备份里含 dist 文件：递归扫描认白名单文件恢复
+        let dir = TempDir::new("rollback-legacy-dist");
+        let (targets, data) = setup_app(dir.path());
+        setup_dist(dir.path(), &targets);
+        std::fs::write(
+            targets.frontend_dist.join("index.html"),
+            "<html><body>react new</body></html>",
+        )
+        .unwrap();
+        let backup = data.join("backup-legacy");
+        std::fs::create_dir_all(backup.join("frontend-dist/assets")).unwrap();
+        std::fs::write(
+            backup.join("frontend-dist/index.html"),
+            "<html><body>react old</body></html>",
+        )
+        .unwrap();
+        std::fs::write(
+            backup.join("frontend-dist/assets/app-new.js"),
+            "console.log('old')",
+        )
+        .unwrap();
+        // 非白名单文件不参与恢复
+        std::fs::write(backup.join("frontend-dist/evil.exe"), "evil").unwrap();
+        let rb =
+            rollback_update(Some(&backup), "0.3.31", Some("0.3.30"), "0.3.31", &targets).unwrap();
+        assert_eq!(rb.version, "0.3.30");
+        assert_eq!(
+            std::fs::read_to_string(targets.frontend_dist.join("index.html")).unwrap(),
+            "<html><body>react old</body></html>"
+        );
+        assert!(!targets.frontend_dist.join("evil.exe").exists());
     }
 
     #[test]

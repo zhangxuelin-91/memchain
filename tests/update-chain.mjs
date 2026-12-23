@@ -1,4 +1,4 @@
-// 热更新链反复测试：隔离沙盒（拷贝 sidecar+frontend 到 /tmp，绝不碰真实文件）
+// 热更新链反复测试：隔离沙盒（拷贝 sidecar+frontend-dist 到 /tmp，绝不碰真实文件）
 // + 三路 mock 镜像，覆盖：镜像择新/旧 manifest 不挡新版、包与逐文件 sha 校验、
 // 坏包拒绝（sha/语法/冒烟崩溃/版本不一致/不完整界面/未知文件/降级）、原子替换、
 // 失败退避去重与原地修包、并发去重、版本确认、多轮更新不丢数据、回滚钉版、
@@ -17,14 +17,15 @@ const PORT = 17893, MOCK_PORT = 17896;
 const BASE = `http://127.0.0.1:${PORT}`;
 rmSync(APP, { recursive: true, force: true }); rmSync(DATA, { recursive: true, force: true });
 rmSync(WS, { recursive: true, force: true });
-mkdirSync(join(APP, 'sidecar'), { recursive: true }); mkdirSync(join(APP, 'frontend'), { recursive: true });
+mkdirSync(join(APP, 'sidecar'), { recursive: true }); mkdirSync(join(APP, 'frontend-dist/assets'), { recursive: true });
 mkdirSync(WS, { recursive: true });
 copyFileSync(join(ROOT, 'sidecar/server.mjs'), join(APP, 'sidecar/server.mjs'));
 const serverSrc = readFileSync(join(APP, 'sidecar/server.mjs'), 'utf8');
 const V0 = serverSrc.match(/const VERSION = '([^']+)'/)[1];
 const bump = (v, n = 1) => { const [a, b, c] = v.split('.').map(Number); return `${a}.${b}.${c + n}`; };
 const html = marker => `<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8"><title>忆链</title></head><body>${marker}</body></html>`;
-writeFileSync(join(APP, 'frontend/index.html'), html('MARKER-V0'));
+writeFileSync(join(APP, 'frontend-dist/index.html'), html('MARKER-V0'));
+writeFileSync(join(APP, 'frontend-dist/assets/app.js'), 'console.log(1)');
 
 let pass = 0, fail = 0;
 const check = (n, ok, d = '') => { console.log(`${ok ? 'PASS' : 'FAIL'}  ${n}${d ? '  :: ' + d : ''}`); ok ? pass++ : fail++; };
@@ -76,7 +77,7 @@ function makePackage(version, marker, opts = {}) {
   }
   if (!opts.sidecarOnly) {
     const buf = Buffer.from(opts.badHtml ? '<html><body>truncated' : html(marker));
-    files['frontend/index.html'] = { content: buf.toString('base64'), encoding: 'base64', sha256: sha256(buf) };
+    files['frontend-dist/index.html'] = { content: buf.toString('base64'), encoding: 'base64', sha256: sha256(buf) };
   }
   const pkg = { version, files };
   const buf = Buffer.from(JSON.stringify(pkg));
@@ -231,13 +232,13 @@ const V6 = bump(V0, 6);
 publish(makePackage(V6, 'MARKER-V6'));
 stopping = true; srv.kill(); await sleep(500);
 const backupDir = join(DATA, 'backup-journal-test');
-mkdirSync(join(backupDir, 'frontend'), { recursive: true });
+mkdirSync(join(backupDir, 'frontend-dist'), { recursive: true });
 mkdirSync(join(backupDir, 'sidecar'), { recursive: true });
-copyFileSync(join(APP, 'frontend/index.html'), join(backupDir, 'frontend/index.html'));
+copyFileSync(join(APP, 'frontend-dist/index.html'), join(backupDir, 'frontend-dist/index.html'));
 copyFileSync(join(APP, 'sidecar/server.mjs'), join(backupDir, 'sidecar/server.mjs'));
-const metaFiles = ['frontend/index.html', 'sidecar/server.mjs'].map(rel => ({
+const metaFiles = ['frontend-dist/index.html', 'sidecar/server.mjs'].map(rel => ({
   rel, existed: true, sha256: sha256(readFileSync(join(backupDir, rel))) }));
-writeFileSync(join(APP, 'frontend/index.html'), html('MARKER-HALF-BROKEN'));
+writeFileSync(join(APP, 'frontend-dist/index.html'), html('MARKER-HALF-BROKEN'));
 writeFileSync(join(DATA, 'update-journal.json'), JSON.stringify(
   { version: V6, prevVersion: V5, backupDir, files: metaFiles.map(f => f.rel), meta: metaFiles, at: Date.now() }));
 stopping = false; spawnSrv();
@@ -270,7 +271,7 @@ unknown.files['evil.exe'] = { content: 'eA==', encoding: 'base64', sha256: sha25
 const unknownR = await post('/api/update/apply', unknown);
 check('未知文件拒绝', unknownR.status === 400, unknownR.hint);
 const badSha = makePackage(bump(V0, 8), 'MARKER-V8').pkg;
-badSha.files['frontend/index.html'].sha256 = '0'.repeat(64);
+badSha.files['frontend-dist/index.html'].sha256 = '0'.repeat(64);
 const badShaR = await post('/api/update/apply', badSha);
 check('逐文件 sha 不符拒绝', badShaR.status === 400, badShaR.hint);
 const emptyR = await post('/api/update/apply', { version: bump(V0, 8), files: {} });
@@ -293,7 +294,7 @@ const V8 = bump(V0, 8);
   const feBuf = Buffer.from(html('MARKER-V8'));
   const scBuf = Buffer.from(serverSrc.replace(/const VERSION = '[^']+'/, `const VERSION = '${V8}'`));
   mirrors.m1 = { manifest: { version: V8, notes: 'old-format', files: {
-      'frontend/index.html': { url: 'file-frontend.html', sha256: sha256(feBuf) },
+      'frontend-dist/index.html': { url: 'file-frontend.html', sha256: sha256(feBuf) },
       'sidecar/server.mjs': { url: 'file-server.mjs', sha256: sha256(scBuf) } } },
     rawFiles: { 'file-frontend.html': feBuf, 'file-server.mjs': scBuf } };
   mirrors.m2 = { manifest: makePackage(V7, 'MARKER-V7').manifest };

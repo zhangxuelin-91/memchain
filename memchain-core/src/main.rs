@@ -56,6 +56,27 @@
 //!   `{"op":"mail.send","host":"smtp.qq.com","port":465,"ssl":true,`
 //!   `"starttls":false,"user":..,"pass":..,"from":..,"to":..,"subject":..,"text":..}`
 //!   → `{"ok":true}`（未填 user/pass 回 503 mail_not_configured）。
+//! - 更新执行器（kv 落点归 sidecar，字段可放顶层或 body）：
+//!   `{"op":"update.apply","pkg":{"version":"0.3.31","files":{"sidecar/server.mjs":{...},`
+//!   `"frontend-dist/assets/app.js":{...}}},"currentVersion":"0.3.30","allowDowngrade":false,`
+//!   `"dataDir":"/abs/data","appRoot":"/abs/app","nodePath":"/abs/node"}`
+//!   → `{"ok":true,"op":"update.apply","engine":"rust","version":..,"prevVersion":..,`
+//!   `"files":[..],"backupDir":..,"needRestart":bool,"confirmed":bool,"at":毫秒}`
+//!   （nodePath 有值时新 sidecar 先冒烟；失败带 status/hint）
+//!   `{"op":"update.rollback","lastBackupDir":..,"currentVersion":..,"prevVersion":..,`
+//!   `"codeVersion":..,"appRoot":..}` → `{"ok":true,"version":..,"fromVersion":..,`
+//!   `"needRestart":bool,"ignoreVersion":..|null}`
+//!   `{"op":"update.recover","dataDir":..,"codeVersion":..,"appRoot":..}`
+//!   → `{"ok":true,"recovered":bool,"prevVersion":..,"ignoreVersion":..|null,`
+//!   `"rolledBackSidecar":bool}`
+//! - 记忆提炼（纯计算）：
+//!   `{"op":"memory.extract","sessionId":"s1","messages":[{"role":"user","text":..,"created":毫秒}],`
+//!   `"existingBodies":[已有节点正文..],"parentId":"n0"|null}`
+//!   → `{"ok":true,"engine":"rust","nodes":[{"title":..,"body":..,"kind":..,"tags":[..],`
+//!   `"sem_keys":[..],"score":n,"layer":"L1","parentIndex":-1|上一新节点下标,"created":毫秒}]}`
+//!   （不回 id，sidecar 生成 id 后按 parentIndex 串父链）
+//!   `{"op":"memory.summarize","text":..,"role":"user"}`
+//!   → `{"ok":true,"engine":"rust","title":..,"body":..,"breakthrough":bool,"score":n}`
 //! - `{"op":"prompt.optimize","text":"帮我写个排序函数"}`
 //!   → `{"ok":true,"engine":"rust-local-rules","optimized":"【目标】...",`
 //!   `"intent":"写代码","goal":..,"constraints":[..],"format":..,"defaultOut":..}`
@@ -675,6 +696,354 @@ fn handle_prompt_optimize(req: &Json) -> Json {
         ),
         ("format".into(), Json::Str(r.format)),
         ("defaultOut".into(), Json::Str(r.default_out)),
+    ])
+}
+
+
+
+// ---------- 更新执行器 op（memchain-update） ----------
+//
+// sidecar 热更新链路的执行段（apply 原子替换/手动回滚/journal
+// 恢复）由 Rust 执行器承接：sidecar 负责下载包与 kv 落点
+// （app-version/prev-app-version/last-backup/update-pending/
+// update-ignore-version 按响应字段写），core 只做校验/冒烟/
+// 备份/journal/替换/回滚落盘。appRoot 布局：
+// frontend/index.html + sidecar/server.mjs + frontend-dist/...
+// （白名单见 memchain_update::is_allowed_update_file）。
+// 字段可放顶层或 body，id 原样回显；失败 err_op 带 status/hint。
+
+/// 更新并发门（sidecar applyBusy 口径）：apply/rollback/recover
+/// 同一时刻只跑一个，撞车明确报忙 409，不交错写文件。
+fn update_gate() -> &'static memchain_update::ApplyGate {
+    static GATE: OnceLock<memchain_update::ApplyGate> = OnceLock::new();
+    GATE.get_or_init(memchain_update::ApplyGate::new)
+}
+
+fn handle_update_apply(req: &Json) -> Json {
+    let op = "update.apply";
+    let body = body_of(req);
+    let id = op_id(req, &body);
+    let pkg_json = match pick(req, &body, "pkg") {
+        Some(v @ Json::Obj(_)) => v.clone(),
+        _ => return err_op(op, &id, 400, None, None, "缺 pkg（更新包对象）"),
+    };
+    let version = pkg_json
+        .get("version")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let files_obj = match pkg_json.get("files") {
+        Some(Json::Obj(pairs)) if !pairs.is_empty() => pairs.clone(),
+        _ => return err_op(op, &id, 400, None, None, "更新包为空"),
+    };
+    let mut files: std::collections::BTreeMap<String, memchain_update::PackageFile> =
+        std::collections::BTreeMap::new();
+    for (rel, f) in &files_obj {
+        let content = match f.get("content").and_then(|v| v.as_str()) {
+            Some(c) => c.to_string(),
+            None => {
+                return err_op(
+                    op,
+                    &id,
+                    400,
+                    None,
+                    None,
+                    format!("{rel} 内容缺失，已拒绝更新"),
+                )
+            }
+        };
+        let encoding = match f.get("encoding") {
+            Some(v) if truthy(v) => js_string(v),
+            _ => "utf8".to_string(),
+        };
+        let sha256 = f
+            .get("sha256")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        files.insert(
+            rel.clone(),
+            memchain_update::PackageFile {
+                content,
+                encoding,
+                sha256,
+            },
+        );
+    }
+    let pkg = memchain_update::UpdatePackage { version, files };
+    let current_version = match pick_str(req, &body, &["currentVersion"]) {
+        Some(v) => v,
+        None => return err_op(op, &id, 400, None, None, "缺 currentVersion"),
+    };
+    let data_dir = match pick_str(req, &body, &["dataDir"]) {
+        Some(v) => std::path::PathBuf::from(v),
+        None => return err_op(op, &id, 400, None, None, "缺 dataDir"),
+    };
+    let app_root = match pick_str(req, &body, &["appRoot"]) {
+        Some(v) => std::path::PathBuf::from(v),
+        None => return err_op(op, &id, 400, None, None, "缺 appRoot"),
+    };
+    let allow_downgrade = pick_bool(req, &body, "allowDowngrade").unwrap_or(false);
+    let targets = memchain_update::UpdateTargets::from_app_root(&app_root);
+    // nodePath 有值时新 sidecar 先真冒烟（语法+启动+版本确认）
+    let smoke_fn = pick_str(req, &body, &["nodePath"]).map(|node| {
+        let data_dir = data_dir.clone();
+        move |buf: &[u8], pkg_version: &str| {
+            memchain_update::smoke_test_sidecar(
+                Path::new(&node),
+                &data_dir,
+                buf,
+                pkg_version,
+            )
+        }
+    });
+    let smoke: Option<&memchain_update::SmokeFn> =
+        smoke_fn.as_ref().map(|f| f as &memchain_update::SmokeFn);
+    let _guard = match update_gate().try_acquire() {
+        Ok(g) => g,
+        Err(e) => return err_op(op, &id, e.status as i64, None, None, e.message),
+    };
+    match memchain_update::apply_update(
+        &pkg,
+        &memchain_update::ApplyOptions {
+            current_version: &current_version,
+            allow_downgrade,
+            data_dir: &data_dir,
+            targets: &targets,
+            smoke,
+            now_ms: memchain_storage::now_ms(),
+            backup_suffix: "",
+        },
+    ) {
+        Ok(out) => ok(with_op_id(
+            vec![
+                ("engine".into(), Json::Str("rust".into())),
+                ("version".into(), Json::Str(out.version)),
+                ("prevVersion".into(), Json::Str(out.prev_version)),
+                (
+                    "files".into(),
+                    Json::Arr(out.files.into_iter().map(Json::Str).collect()),
+                ),
+                (
+                    "backupDir".into(),
+                    Json::Str(out.backup_dir.to_string_lossy().to_string()),
+                ),
+                ("needRestart".into(), Json::Bool(out.need_restart)),
+                ("confirmed".into(), Json::Bool(out.confirmed)),
+                ("at".into(), Json::Num(out.at_ms.to_string())),
+            ],
+            op,
+            &id,
+        )),
+        Err(e) => err_op(op, &id, e.status as i64, None, None, e.message),
+    }
+}
+
+fn handle_update_rollback(req: &Json) -> Json {
+    let op = "update.rollback";
+    let body = body_of(req);
+    let id = op_id(req, &body);
+    let current_version = match pick_str(req, &body, &["currentVersion"]) {
+        Some(v) => v,
+        None => return err_op(op, &id, 400, None, None, "缺 currentVersion"),
+    };
+    let app_root = match pick_str(req, &body, &["appRoot"]) {
+        Some(v) => std::path::PathBuf::from(v),
+        None => return err_op(op, &id, 400, None, None, "缺 appRoot"),
+    };
+    let last_backup_dir = pick_str(req, &body, &["lastBackupDir"]).map(std::path::PathBuf::from);
+    let prev_version = pick_str(req, &body, &["prevVersion"]);
+    let code_version =
+        pick_str(req, &body, &["codeVersion"]).unwrap_or_else(|| current_version.clone());
+    let targets = memchain_update::UpdateTargets::from_app_root(&app_root);
+    let _guard = match update_gate().try_acquire() {
+        Ok(g) => g,
+        Err(e) => return err_op(op, &id, e.status as i64, None, None, e.message),
+    };
+    match memchain_update::rollback_update(
+        last_backup_dir.as_deref(),
+        &current_version,
+        prev_version.as_deref(),
+        &code_version,
+        &targets,
+    ) {
+        Ok(out) => ok(with_op_id(
+            vec![
+                ("engine".into(), Json::Str("rust".into())),
+                ("version".into(), Json::Str(out.version)),
+                ("fromVersion".into(), Json::Str(out.from_version)),
+                ("needRestart".into(), Json::Bool(out.need_restart)),
+                (
+                    "ignoreVersion".into(),
+                    out.ignore_version.map_or(Json::Null, Json::Str),
+                ),
+            ],
+            op,
+            &id,
+        )),
+        Err(e) => err_op(op, &id, e.status as i64, None, None, e.message),
+    }
+}
+
+fn handle_update_recover(req: &Json) -> Json {
+    let op = "update.recover";
+    let body = body_of(req);
+    let id = op_id(req, &body);
+    let data_dir = match pick_str(req, &body, &["dataDir"]) {
+        Some(v) => std::path::PathBuf::from(v),
+        None => return err_op(op, &id, 400, None, None, "缺 dataDir"),
+    };
+    let code_version = match pick_str(req, &body, &["codeVersion"]) {
+        Some(v) => v,
+        None => return err_op(op, &id, 400, None, None, "缺 codeVersion"),
+    };
+    let app_root = match pick_str(req, &body, &["appRoot"]) {
+        Some(v) => std::path::PathBuf::from(v),
+        None => return err_op(op, &id, 400, None, None, "缺 appRoot"),
+    };
+    let targets = memchain_update::UpdateTargets::from_app_root(&app_root);
+    let _guard = match update_gate().try_acquire() {
+        Ok(g) => g,
+        Err(e) => return err_op(op, &id, e.status as i64, None, None, e.message),
+    };
+    match memchain_update::recover_journal(&data_dir, &code_version, &targets) {
+        Ok(Some(rec)) => ok(with_op_id(
+            vec![
+                ("engine".into(), Json::Str("rust".into())),
+                ("recovered".into(), Json::Bool(true)),
+                ("prevVersion".into(), Json::Str(rec.prev_version)),
+                (
+                    "ignoreVersion".into(),
+                    rec.ignore_version.map_or(Json::Null, Json::Str),
+                ),
+                (
+                    "rolledBackSidecar".into(),
+                    Json::Bool(rec.rolled_back_sidecar),
+                ),
+            ],
+            op,
+            &id,
+        )),
+        Ok(None) => ok(with_op_id(
+            vec![
+                ("engine".into(), Json::Str("rust".into())),
+                ("recovered".into(), Json::Bool(false)),
+                ("prevVersion".into(), Json::Str(code_version)),
+                ("ignoreVersion".into(), Json::Null),
+                ("rolledBackSidecar".into(), Json::Bool(false)),
+            ],
+            op,
+            &id,
+        )),
+        Err(e) => err_op(op, &id, e.status as i64, None, None, e.message),
+    }
+}
+
+// ---------- 记忆提炼 op（memchain-memory extract） ----------
+//
+// sidecar extractNodes 纯逻辑：sidecar 传会话消息 + 已有节点正文
+// + parentId，core 回新节点（不回 id，id 由 sidecar 生成后按
+// parentIndex 串父链：-1 挂 parentId，其余挂上一新节点）。
+
+fn handle_memory_extract(req: &Json) -> Json {
+    let op = "memory.extract";
+    let body = body_of(req);
+    let id = op_id(req, &body);
+    let messages = match pick(req, &body, "messages") {
+        Some(Json::Arr(items)) => items.clone(),
+        _ => return err_op(op, &id, 400, None, None, "缺 messages 数组"),
+    };
+    let existing_bodies: Vec<String> = match pick(req, &body, "existingBodies") {
+        None | Some(Json::Null) => Vec::new(),
+        Some(Json::Arr(items)) => items
+            .iter()
+            .filter_map(|v| v.as_str().map(|s| s.to_string()))
+            .collect(),
+        Some(_) => return err_op(op, &id, 400, None, None, "existingBodies 必须是数组"),
+    };
+    let msgs: Vec<memchain_memory::ExtractMessage> = messages
+        .iter()
+        .map(|m| {
+            let text = match m.get("text") {
+                Some(Json::Str(s)) => s.clone(),
+                Some(v) if truthy(v) => js_string(v),
+                _ => String::new(),
+            };
+            let created = match m.get("created") {
+                Some(v) => {
+                    let n = js_number(v);
+                    if n.is_finite() {
+                        n as i64
+                    } else {
+                        0
+                    }
+                }
+                None => 0,
+            };
+            memchain_memory::ExtractMessage {
+                role: field_str(m, "role"),
+                text,
+                created,
+            }
+        })
+        .collect();
+    let nodes = memchain_memory::extract_nodes(
+        &msgs,
+        &existing_bodies,
+        memchain_storage::now_ms(),
+    );
+    ok(vec![
+        ("engine".into(), Json::Str("rust".into())),
+        (
+            "nodes".into(),
+            Json::Arr(
+                nodes
+                    .into_iter()
+                    .map(|n| {
+                        Json::Obj(vec![
+                            ("title".into(), Json::Str(n.title)),
+                            ("body".into(), Json::Str(n.body)),
+                            ("kind".into(), Json::Str(n.kind)),
+                            (
+                                "tags".into(),
+                                Json::Arr(n.tags.into_iter().map(Json::Str).collect()),
+                            ),
+                            (
+                                "sem_keys".into(),
+                                Json::Arr(n.sem_keys.into_iter().map(Json::Str).collect()),
+                            ),
+                            ("score".into(), Json::Num(n.score.to_string())),
+                            ("layer".into(), Json::Str(n.layer)),
+                            (
+                                "parentIndex".into(),
+                                Json::Num(n.parent_index.to_string()),
+                            ),
+                            ("created".into(), Json::Num(n.created.to_string())),
+                        ])
+                    })
+                    .collect(),
+            ),
+        ),
+    ])
+}
+
+fn handle_memory_summarize(req: &Json) -> Json {
+    let op = "memory.summarize";
+    let body = body_of(req);
+    let id = op_id(req, &body);
+    let text = match pick(req, &body, "text") {
+        Some(Json::Str(s)) => s.clone(),
+        Some(v) if truthy(v) => js_string(v),
+        _ => return err_op(op, &id, 400, None, None, "缺 text"),
+    };
+    let role = pick_str(req, &body, &["role"]).unwrap_or_else(|| "user".to_string());
+    let sum = summarize_node(&text, &role);
+    ok(vec![
+        ("engine".into(), Json::Str("rust".into())),
+        ("title".into(), Json::Str(sum.title)),
+        ("body".into(), Json::Str(sum.body)),
+        ("breakthrough".into(), Json::Bool(sum.breakthrough)),
+        ("score".into(), Json::Num(sum.score.to_string())),
     ])
 }
 
@@ -3419,6 +3788,8 @@ fn handle_with_events(req: &Json, emit: &mut dyn FnMut(Json)) -> Json {
                         "write",
                         "exec",
                         "memory.search",
+                        "memory.extract",
+                        "memory.summarize",
                         "prompt.optimize",
                         "sessions.list",
                         "sessions.create",
@@ -3459,6 +3830,9 @@ fn handle_with_events(req: &Json, emit: &mut dyn FnMut(Json)) -> Json {
                         "mcp.servers.put",
                         "account.check",
                         "update.validate",
+                        "update.apply",
+                        "update.rollback",
+                        "update.recover",
                         "team.code",
                         "plugin.validate",
                         "chat.complete",
@@ -3522,6 +3896,11 @@ fn handle_with_events(req: &Json, emit: &mut dyn FnMut(Json)) -> Json {
         "mcp.test" => handle_mcp_test(req),
         "plugin.load" => handle_plugin_load(req),
         "memory.search" => handle_memory_search(req),
+        "memory.extract" => handle_memory_extract(req),
+        "memory.summarize" => handle_memory_summarize(req),
+        "update.apply" => handle_update_apply(req),
+        "update.rollback" => handle_update_rollback(req),
+        "update.recover" => handle_update_recover(req),
         "prompt.optimize" => handle_prompt_optimize(req),
         "account.check" => {
             let email = opt_str(req, "email").ok().flatten().unwrap_or("");
@@ -3653,7 +4032,7 @@ fn handle_with_events(req: &Json, emit: &mut dyn FnMut(Json)) -> Json {
             }
         }
         other => err(format!(
-            "未知 op：{other}（支持 health/list/read/write/exec/memory.search/prompt.optimize/sessions.*/messages.*/nodes.*/mistakes.*/providers.*/plugins.*/state.*/auth.*/team.*/share.*/tasks.*/mcp.*/chat.complete/multi.run/voice.transcribe/mail.send）"
+            "未知 op：{other}（支持 health/list/read/write/exec/memory.search/memory.extract/memory.summarize/update.apply/update.rollback/update.recover/prompt.optimize/sessions.*/messages.*/nodes.*/mistakes.*/providers.*/plugins.*/state.*/auth.*/team.*/share.*/tasks.*/mcp.*/chat.complete/multi.run/voice.transcribe/mail.send）"
         )),
     }
 }
@@ -4896,6 +5275,227 @@ mod tests {
         assert_eq!(steps[1].get("text").unwrap().as_str().unwrap(), "甲完成");
         assert_eq!(steps[2].get("text").unwrap().as_str().unwrap(), "乙完成");
         handle.join().unwrap();
+    }
+
+
+    #[test]
+    fn update_ops_apply_rollback_recover() {
+        // health ops 含新 op
+        let v = req(r#"{"op":"health"}"#);
+        let ops: Vec<&str> = v
+            .get("ops")
+            .unwrap()
+            .as_arr()
+            .unwrap()
+            .iter()
+            .map(|o| o.as_str().unwrap())
+            .collect();
+        for op in [
+            "update.apply",
+            "update.rollback",
+            "update.recover",
+            "memory.extract",
+            "memory.summarize",
+        ] {
+            assert!(ops.contains(&op), "health ops 缺 {op}");
+        }
+
+        let root = TempDir::new("update-ops");
+        let app = root.0.join("app");
+        let data = root.0.join("data");
+        std::fs::create_dir_all(app.join("frontend")).unwrap();
+        std::fs::create_dir_all(app.join("sidecar")).unwrap();
+        std::fs::create_dir_all(app.join("frontend-dist/assets")).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(app.join("frontend/index.html"), "<html>old</html>").unwrap();
+        std::fs::write(app.join("sidecar/server.mjs"), "//old-server").unwrap();
+        std::fs::write(app.join("frontend-dist/index.html"), "<html>react-old</html>").unwrap();
+        std::fs::write(app.join("frontend-dist/assets/app.js"), "old-js").unwrap();
+        let esc = |p: &std::path::Path| {
+            let mut s = String::new();
+            write_json_string(&p.to_string_lossy(), &mut s);
+            s
+        };
+        let (app_json, data_json) = (esc(&app), esc(&data));
+        let file_json = |content: &str| {
+            format!(
+                r#"{{"content":"{content}","encoding":"utf8","sha256":"{}"}}"#,
+                memchain_update::sha256_hex(content.as_bytes())
+            )
+        };
+        let apply_req = format!(
+            r#"{{"op":"update.apply","pkg":{{"version":"0.3.31","files":{{"sidecar/server.mjs":{},"frontend-dist/index.html":{},"frontend-dist/assets/app.js":{},"frontend-dist/assets/extra.css":{}}}}},"currentVersion":"0.3.30","allowDowngrade":false,"dataDir":{data_json},"appRoot":{app_json}}}"#,
+            file_json("//new-server"),
+            file_json("<html>react-new</html>"),
+            file_json("new-js"),
+            file_json("body{}"),
+        );
+        // apply：sidecar + dist 一起落地，needRestart、未确认
+        let v = req(&apply_req);
+        assert!(is_ok(&v), "{v:?}");
+        assert_eq!(v.get("op").unwrap().as_str().unwrap(), "update.apply");
+        assert_eq!(v.get("engine").unwrap().as_str().unwrap(), "rust");
+        assert_eq!(v.get("version").unwrap().as_str().unwrap(), "0.3.31");
+        assert_eq!(v.get("prevVersion").unwrap().as_str().unwrap(), "0.3.30");
+        assert_eq!(v.get("files").unwrap().as_arr().unwrap().len(), 4);
+        assert_eq!(v.get("needRestart"), Some(&Json::Bool(true)));
+        assert_eq!(v.get("confirmed"), Some(&Json::Bool(false)));
+        assert!(v.get("at").unwrap().as_f64().unwrap() > 0.0);
+        let backup_dir = v.get("backupDir").unwrap().as_str().unwrap().to_string();
+        assert!(std::path::Path::new(&backup_dir)
+            .join("backup-meta.json")
+            .exists());
+        assert_eq!(
+            std::fs::read_to_string(app.join("sidecar/server.mjs")).unwrap(),
+            "//new-server"
+        );
+        assert_eq!(
+            std::fs::read_to_string(app.join("frontend-dist/assets/app.js")).unwrap(),
+            "new-js"
+        );
+        assert_eq!(
+            std::fs::read_to_string(app.join("frontend/index.html")).unwrap(),
+            "<html>old</html>",
+            "包里没有的旧文件不动"
+        );
+        // rollback：恢复旧版、删新增 asset、钉住 0.3.31
+        let mut backup_json = String::new();
+        write_json_string(&backup_dir, &mut backup_json);
+        let v = req(&format!(
+            r#"{{"op":"update.rollback","lastBackupDir":{backup_json},"currentVersion":"0.3.31","prevVersion":"0.3.30","codeVersion":"0.3.31","appRoot":{app_json}}}"#
+        ));
+        assert!(is_ok(&v), "{v:?}");
+        assert_eq!(v.get("version").unwrap().as_str().unwrap(), "0.3.30");
+        assert_eq!(v.get("fromVersion").unwrap().as_str().unwrap(), "0.3.31");
+        assert_eq!(v.get("needRestart"), Some(&Json::Bool(true)));
+        assert_eq!(v.get("ignoreVersion").unwrap().as_str().unwrap(), "0.3.31");
+        assert_eq!(
+            std::fs::read_to_string(app.join("sidecar/server.mjs")).unwrap(),
+            "//old-server"
+        );
+        assert!(!app.join("frontend-dist/assets/extra.css").exists());
+        // recover 无 journal：recovered=false
+        let v = req(&format!(
+            r#"{{"op":"update.recover","dataDir":{data_json},"codeVersion":"0.3.30","appRoot":{app_json}}}"#
+        ));
+        assert!(is_ok(&v), "{v:?}");
+        assert_eq!(v.get("recovered"), Some(&Json::Bool(false)));
+        assert_eq!(v.get("prevVersion").unwrap().as_str().unwrap(), "0.3.30");
+        assert_eq!(v.get("ignoreVersion"), Some(&Json::Null));
+        assert_eq!(v.get("rolledBackSidecar"), Some(&Json::Bool(false)));
+        // 再 apply 后伪造 journal（替换中途崩溃）→ recover 回滚
+        let v = req(&apply_req);
+        assert!(is_ok(&v), "{v:?}");
+        let backup2 = v.get("backupDir").unwrap().as_str().unwrap().to_string();
+        let meta = Parser::parse(
+            &std::fs::read_to_string(
+                std::path::Path::new(&backup2).join("backup-meta.json"),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let journal = Json::Obj(vec![
+            ("version".into(), Json::Str("0.3.31".into())),
+            ("prevVersion".into(), Json::Str("0.3.30".into())),
+            ("backupDir".into(), Json::Str(backup2)),
+            (
+                "files".into(),
+                Json::Arr(
+                    v.get("files")
+                        .unwrap()
+                        .as_arr()
+                        .unwrap()
+                        .to_vec(),
+                ),
+            ),
+            ("meta".into(), meta.get("files").unwrap().clone()),
+            ("at".into(), Json::Num("1".into())),
+        ]);
+        std::fs::write(data.join("update-journal.json"), journal.to_line()).unwrap();
+        let v = req(&format!(
+            r#"{{"op":"update.recover","dataDir":{data_json},"codeVersion":"0.3.31","appRoot":{app_json}}}"#
+        ));
+        assert!(is_ok(&v), "{v:?}");
+        assert_eq!(v.get("recovered"), Some(&Json::Bool(true)));
+        assert_eq!(v.get("prevVersion").unwrap().as_str().unwrap(), "0.3.30");
+        assert_eq!(v.get("ignoreVersion").unwrap().as_str().unwrap(), "0.3.31");
+        assert_eq!(v.get("rolledBackSidecar"), Some(&Json::Bool(true)));
+        assert_eq!(
+            std::fs::read_to_string(app.join("sidecar/server.mjs")).unwrap(),
+            "//old-server"
+        );
+        assert!(!data.join("update-journal.json").exists());
+        // 穿越文件拒绝：400 + hint，文件不动
+        let v = req(&format!(
+            r#"{{"op":"update.apply","pkg":{{"version":"0.3.32","files":{{"frontend-dist/../sidecar/server.mjs":{}}}}},"currentVersion":"0.3.30","dataDir":{data_json},"appRoot":{app_json}}}"#,
+            file_json("evil"),
+        ));
+        assert!(!is_ok(&v), "{v:?}");
+        assert_eq!(v.get("status"), Some(&Json::Num("400".into())));
+        assert!(v.get("hint").unwrap().as_str().unwrap().contains("不允许"));
+        assert_eq!(
+            std::fs::read_to_string(app.join("sidecar/server.mjs")).unwrap(),
+            "//old-server"
+        );
+        // 缺字段 400
+        let v = req(r#"{"op":"update.apply","currentVersion":"0.3.30"}"#);
+        assert_eq!(v.get("status"), Some(&Json::Num("400".into())));
+        let v = req(&format!(
+            r#"{{"op":"update.rollback","currentVersion":"0.3.31","codeVersion":"0.3.31","appRoot":{app_json}}}"#
+        ));
+        assert_eq!(v.get("status"), Some(&Json::Num("400".into())));
+        assert!(v
+            .get("hint")
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .contains("没有可回滚的备份"));
+    }
+
+    #[test]
+    fn memory_extract_and_summarize_ops() {
+        let v = req(
+            r#"{"op":"memory.extract","sessionId":"s1","parentId":"n0","existingBodies":["青岚计划的预算定为三千五百元，负责人是陈晓峰。"],"messages":[{"role":"user","text":"好的。","created":100},{"role":"user","text":"根因终于找到，验证通过，缓存上限问题已解决，决定改为分层缓存方案。","created":200},{"role":"assistant","text":"星野课程的考试安排在周三下午，地点是实验楼三层。","created":300},{"role":"user","text":"青岚计划的预算定为三千五百元，负责人是陈晓峰，记一下。","created":400}]}"#,
+        );
+        assert!(is_ok(&v), "{v:?}");
+        assert_eq!(v.get("engine").unwrap().as_str().unwrap(), "rust");
+        let nodes = v.get("nodes").unwrap().as_arr().unwrap();
+        assert_eq!(nodes.len(), 2, "闲聊与近重复跳过：{v:?}");
+        let n0 = &nodes[0];
+        assert_eq!(n0.get("kind").unwrap().as_str().unwrap(), "TAG 突破点");
+        assert_eq!(n0.get("layer").unwrap().as_str().unwrap(), "L1");
+        assert_eq!(n0.get("parentIndex"), Some(&Json::Num("-1".into())));
+        assert_eq!(n0.get("created"), Some(&Json::Num("200".into())));
+        assert!(n0.get("id").is_none(), "不回 id，sidecar 生成");
+        assert!(n0
+            .get("tags")
+            .unwrap()
+            .as_arr()
+            .unwrap()
+            .iter()
+            .any(|t| t.as_str() == Some("突破")));
+        assert!(!n0.get("sem_keys").unwrap().as_arr().unwrap().is_empty());
+        assert_eq!(nodes[1].get("parentIndex"), Some(&Json::Num("0".into())));
+        // 缺 messages 400
+        let v = req(r#"{"op":"memory.extract","sessionId":"s1"}"#);
+        assert_eq!(v.get("status"), Some(&Json::Num("400".into())));
+        // summarize：突破判定 + 标题/正文/分数
+        let v = req(
+            r#"{"op":"memory.summarize","text":"今天聊了很多。根因终于找到，验证通过，缓存上限问题已解决。","role":"user"}"#,
+        );
+        assert!(is_ok(&v), "{v:?}");
+        assert_eq!(v.get("engine").unwrap().as_str().unwrap(), "rust");
+        assert_eq!(v.get("breakthrough"), Some(&Json::Bool(true)));
+        assert!(!v.get("title").unwrap().as_str().unwrap().is_empty());
+        assert!(v
+            .get("body")
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .contains("根因终于找到"));
+        assert!(v.get("score").unwrap().as_f64().unwrap() > 0.0);
+        let v = req(r#"{"op":"memory.summarize","role":"user"}"#);
+        assert_eq!(v.get("status"), Some(&Json::Num("400".into())));
     }
 
 }

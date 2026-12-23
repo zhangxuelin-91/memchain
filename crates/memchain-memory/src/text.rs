@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use crate::{contains_any, is_js_space, js_len, js_trim};
 
 /// 停用词单字集（与 JS `STOP` 逐字一致）。
-const STOP: &str =
+pub(crate) const STOP: &str =
     "的了是在和与或就都也把被让给对从到为以于而之其这那我你他她它们个们吗呢吧啊呀哦嗯";
 
 fn is_cjk(c: char) -> bool {

@@ -10,7 +10,9 @@
 //! 校验口径（`validateManifest`，顺序即口径）：
 //! 1. 必须是对象且 `version` 匹配 `^\d+\.\d+\.\d+$`；
 //! 2. 有 `files`（JS 真值）走旧格式：清单非空、每个 rel 必须在
-//!    允许清单（`frontend/index.html`、`sidecar/server.mjs`）内、
+//!    更新文件白名单内（见 [`is_allowed_update_file`]：固定两文件
+//!    `frontend/index.html`、`sidecar/server.mjs` 兼容旧包，另加
+//!    `frontend-dist/` 前缀下安全相对路径的静态资源）、
 //!    每项 `url` 必须是字符串（可为空串，JS 只查类型）、
 //!    `sha256` 匹配 `^[0-9a-f]{64}$/i`；
 //! 3. 无 `files` 走新格式：`packageUrl` 非空字符串、`sha256` 合法。
@@ -29,9 +31,61 @@ use std::collections::BTreeMap;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-/// 热更新允许替换的文件（sidecar `UPDATE_FILES` 的 key）。
-/// 数据目录（SQLite/凭据/备份）永不在清单内。
+/// 热更新允许替换的固定文件（sidecar `UPDATE_FILES` 的 key，
+/// 兼容旧包）。数据目录（SQLite/凭据/备份）永不在白名单内。
+/// React 构建产物走 [`FRONTEND_DIST_PREFIX`] 前缀白名单，
+/// 判定统一走 [`is_allowed_update_file`]。
 pub const ALLOWED_UPDATE_FILES: [&str; 2] = ["frontend/index.html", "sidecar/server.mjs"];
+
+/// React 前端构建产物目录前缀：该前缀下安全相对路径的静态
+/// 资源可随热更新替换（落点 `<appRoot>/frontend-dist/...`）。
+pub const FRONTEND_DIST_PREFIX: &str = "frontend-dist/";
+
+/// `frontend-dist/` 下允许的静态资源扩展名（小写比对）。
+pub const ALLOWED_UPDATE_EXTENSIONS: [&str; 9] = [
+    "html", "js", "css", "svg", "png", "ico", "json", "txt", "woff2",
+];
+
+/// 更新文件白名单判定：固定两文件，或 `frontend-dist/` 前缀下
+/// 安全相对路径 + 允许扩展名。安全相对路径口径（任一命中即拒）：
+/// 反斜杠（含 `\\` 穿越）、绝对路径、`.`/`..` 段、空段
+/// （`//`、尾随 `/`）、控制字符、Windows 盘符/ADS 的 `:`、
+/// URL 转义/分隔的 `%?#`；扩展名取最后一段最后一个 `.` 之后
+/// （大小写不敏感），点前文件名不能为空。
+pub fn is_allowed_update_file(rel: &str) -> bool {
+    if ALLOWED_UPDATE_FILES.contains(&rel) {
+        return true;
+    }
+    let Some(rest) = rel.strip_prefix(FRONTEND_DIST_PREFIX) else {
+        return false;
+    };
+    if rest.is_empty() || rel.len() > 1024 {
+        return false;
+    }
+    if rel.chars().any(|c| {
+        c == '\\'
+            || c == ':'
+            || c == '%'
+            || c == '?'
+            || c == '#'
+            || (c as u32) < 0x20
+            || c == '\u{7f}'
+    }) {
+        return false;
+    }
+    let mut segments = rest.split('/');
+    let mut last = "";
+    for seg in &mut segments {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return false;
+        }
+        last = seg;
+    }
+    let Some((stem, ext)) = last.rsplit_once('.') else {
+        return false;
+    };
+    !stem.is_empty() && ALLOWED_UPDATE_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str())
+}
 
 /// 版本号格式校验：`^\d+\.\d+\.\d+$`（sidecar `SEMVER_RE`，
 /// JS `\d` 是 ASCII 数字）。
@@ -243,7 +297,7 @@ pub fn validate_manifest(value: &Value) -> Result<Manifest, ManifestError> {
         }
         let mut files = BTreeMap::new();
         for (rel, f) in entries {
-            if !ALLOWED_UPDATE_FILES.contains(&rel.as_str()) {
+            if !is_allowed_update_file(rel) {
                 return Err(ManifestError::DisallowedFile(rel.clone()));
             }
             let url = f.get("url").and_then(Value::as_str);
@@ -342,6 +396,76 @@ mod tests {
         // 去重键：同内容同键、sha 变键变
         let m2 = parse_manifest(&json).unwrap();
         assert_eq!(m.candidate_key(), m2.candidate_key());
+    }
+
+    #[test]
+    fn allowed_update_file_whitelist() {
+        // 固定两文件兼容旧包
+        assert!(is_allowed_update_file("frontend/index.html"));
+        assert!(is_allowed_update_file("sidecar/server.mjs"));
+        // frontend-dist 静态资源（嵌套、哈希名、大写扩展名）
+        for rel in [
+            "frontend-dist/index.html",
+            "frontend-dist/assets/index-Bx7_O_Uo.js",
+            "frontend-dist/assets/index-DgFnLJl_.css",
+            "frontend-dist/assets/font.woff2",
+            "frontend-dist/favicon.ico",
+            "frontend-dist/img/logo.PNG",
+            "frontend-dist/data/manifest.json",
+            "frontend-dist/robots.txt",
+            "frontend-dist/icon.svg",
+        ] {
+            assert!(is_allowed_update_file(rel), "{rel} 应放行");
+        }
+        // 穿越/绝对/反斜杠/空段/点段/盘符/转义一律拒绝
+        for rel in [
+            "frontend-dist/../sidecar/server.mjs",
+            "frontend-dist/assets/../../data/x.js",
+            "frontend-dist/..\\sidecar\\server.mjs",
+            "frontend-dist/assets\\index.js",
+            "/frontend-dist/index.html",
+            "frontend-dist//index.html",
+            "frontend-dist/./index.html",
+            "frontend-dist/assets/",
+            "frontend-dist",
+            "frontend-dist/",
+            "frontend-dist/C:/evil.js",
+            "frontend-dist/index.html:ads",
+            "frontend-dist/%2e%2e/x.js",
+            "frontend-dist/index.html?x=1",
+            // 扩展名不在白名单 / 无扩展名 / 点前为空
+            "frontend-dist/assets/app.exe",
+            "frontend-dist/assets/app.mjs",
+            "frontend-dist/assets/app.js.map",
+            "frontend-dist/assets/noext",
+            "frontend-dist/.js",
+            "frontend-dist/index.html.",
+            // 前缀之外一律不放行（数据/其它代码路径）
+            "data/memchain.db",
+            "sidecar/other.mjs",
+            "frontend/other.html",
+            "frontend-distx/index.html",
+            "",
+        ] {
+            assert!(!is_allowed_update_file(rel), "{rel} 应拒绝");
+        }
+    }
+
+    #[test]
+    fn parse_legacy_manifest_with_frontend_dist() {
+        let json = format!(
+            r#"{{"version":"0.3.31","files":{{"sidecar/server.mjs":{{"url":"s.mjs","sha256":"{SHA_A}"}},"frontend-dist/index.html":{{"url":"dist/index.html","sha256":"{SHA_A}"}},"frontend-dist/assets/app-abc.js":{{"url":"dist/assets/app-abc.js","sha256":"{SHA_A}"}}}}}}"#
+        );
+        let m = parse_manifest(&json).unwrap();
+        assert_eq!(m.files.as_ref().unwrap().len(), 3);
+        // 穿越路径进 manifest 同样拒绝
+        let bad = format!(
+            r#"{{"version":"0.3.31","files":{{"frontend-dist/../sidecar/server.mjs":{{"url":"x","sha256":"{SHA_A}"}}}}}}"#
+        );
+        assert!(matches!(
+            parse_manifest(&bad),
+            Err(ManifestError::DisallowedFile(_))
+        ));
     }
 
     #[test]

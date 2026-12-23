@@ -1,10 +1,10 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "忆链 MemChain",
-  "version": "0.3.30",
+  "version": "0.3.31",
   "identifier": "cn.memchain.app",
   "build": {
-    "frontendDist": "../frontend"
+    "frontendDist": "../frontend-dist"
   },
   "app": {
     "windows": [
@@ -43,7 +43,7 @@
       "icons/icon.ico"
     ],
     "resources": {
-      "../frontend/index.html": "frontend/index.html",
+      "../frontend-dist/": "frontend-dist",
       "../sidecar/server.mjs": "sidecar/server.mjs",
       "../sidecar/package.json": "sidecar/package.json",
       "node/node.exe": "node/node.exe",

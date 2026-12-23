@@ -1,17 +1,17 @@
 // 忆链 MemChain sidecar：本地服务层
 // - SQLite 落盘（node:sqlite 内置，无第三方依赖）：会话/消息/记忆节点/账号/提供商/插件
 // - 模型代理：OpenAI 兼容 chat completions（流式 SSE 转发）+ 拉取模型列表（解决 CORS）
-// - 记忆引擎：TAG+RAG(BM25 关键词)+SLC 分层，本地提炼落库
+// - 记忆引擎：TAG+RAG+SLC 在 Rust core（memory.*），sidecar 只查库/落库/记账
 // - 多智能体：主+副1+副2 商讨/共同推理/分方向并行编排
 // - 邮箱验证码：原生 SMTP 客户端（环境变量 MEMCHAIN_SMTP_*），无依赖
 // 密钥纪律：API key 不进数据库明文，只存尾号引用；真实密钥存 data/credentials.json（0600）
 // 或环境变量 MEMCHAIN_KEY_<PROVIDER_ID 大写>。SMTP 授权码只走环境变量。
 import { createServer} from 'node:http';
-import { readFile, writeFile, mkdir, chmod, readdir, stat, rename, copyFile, rm, open} from 'node:fs/promises';
+import { readFile, writeFile, mkdir, chmod, readdir, stat} from 'node:fs/promises';
 import { existsSync, renameSync} from 'node:fs';
 import { fileURLToPath} from 'node:url';
 import { dirname, join, resolve, relative, isAbsolute} from 'node:path';
-import { createHash, randomInt, randomBytes, scryptSync, timingSafeEqual} from 'node:crypto';
+import { createHash, randomBytes, scryptSync, timingSafeEqual} from 'node:crypto';
 import { DatabaseSync} from 'node:sqlite';
 import { homedir} from 'node:os';
 import { spawn} from 'node:child_process';
@@ -21,11 +21,12 @@ const dunce = p => typeof p === 'string'
   ? p.replace(/^\\\\\?\\UNC\\/i, '\\\\').replace(/^\\\\\?\\/, '')
   : p;
 const here = dunce(dirname(fileURLToPath(import.meta.url)));
-const root = join(here, '..', 'frontend');
+const appRoot = join(here, '..'); // 应用根：sidecar/ 与 frontend-dist/ 的父目录（更新/静态托管共用）
+const frontendDistRoot = join(appRoot, 'frontend-dist');
 const dataDir = dunce(process.env.MEMCHAIN_DATA_DIR) || join(here, '..', 'data');
 const dbPath = join(dataDir, 'memchain.db'); // Rust core 数据路由同库读写用
 const port = +(process.env.MEMCHAIN_PORT || 17890);
-const VERSION = '0.3.30';
+const VERSION = '0.3.31';
 const workspaceRoot = resolve(dunce(process.env.MEMCHAIN_WORKSPACE) || join(here, '..', 'workspace'));
 const DEFAULT_GITHUB_REPO = 'zhangxuelin-91/memchain';
 const updateUrlEnv = process.env.MEMCHAIN_UPDATE_URL || '';
@@ -184,396 +185,106 @@ return { ok: true };
 function hashPass(pass, salt) { return scryptSync(pass, salt, 32).toString('hex');}
 const tokens = new Map(); // tokenHash -> email（进程内；重启需重新登录，本地应用可接受）
 
-// ---------- 记忆引擎：TAG+RAG(BM25)+SLC ----------
-const STOP = new Set('的了是在和与或就都也把被让给对从到为以于而之其这那我你他她它们个们吗呢吧啊呀哦嗯'.split(''));
-function tokenize(t) {
-const out = [];
-for (const m of String(t).toLowerCase().matchAll(/[a-z0-9_]+|[\u4e00-\u9fff]/g)) {
-if (!STOP.has(m[0])) out.push(m[0]);
+// ---------- 记忆引擎：Rust core 唯一实现（TAG+RAG+SLC） ----------
+// 提炼/总结/检索/提示词优化的 JS 副本已删除，全部调 memchain-core 的
+// memory.extract / memory.summarize / memory.search / prompt.optimize；
+// sidecar 只查 DB、落库、SLC 记账与记错本落库。core 缺失/太旧（未知 op）
+// 一律 503 core_outdated 人话提示重装，绝不降级 JS 副本假装成功。
+function coreOutdated(what) {
+  return Object.assign(new Error(
+    'Rust 核心组件版本太旧或未就绪，不支持' + what +
+    '：请安装最新版忆链安装包后重试（热更新换不了核心组件，本版需重装一次）'),
+    { status: 503, reason: 'core_outdated' });
 }
-// 中文二元组，提高召回
-const zh = String(t).replace(/[^\u4e00-\u9fff]/g, '');
-for (let i = 0; i + 1 < zh.length; i++) out.push(zh.slice(i, i + 2));
-return out;
+const isUnknownOp = r => /未知 op|unknown op|unsupported op/i.test((r && (r.error || r.hint)) || '');
+// 调 core 新 op：无二进制/进程失败/未知 op → 503 core_outdated；
+// core 业务拒绝（校验/降级等）原样抛其 status/hint，不吞不改口径。
+async function callCoreOp(reqObj, timeoutMs, what) {
+  if (!coreBin()) throw coreOutdated(what);
+  let r;
+  try { r = await callCore(reqObj, timeoutMs); }
+  catch (e) { throw coreOutdated(what + '（' + e.message + '）'); }
+  if (!r || !r.ok) {
+    if (isUnknownOp(r)) throw coreOutdated(what);
+    throw Object.assign(new Error((r && (r.hint || r.error)) || (what + '失败')),
+      { status: (r && r.status) || 400, ...((r && r.reason) ? { reason: r.reason } : {}) });
+  }
+  return r;
 }
-const BREAK_SIGNALS=/突破|首次|终于|根因|关键结论|验证通过|已解决|解决了|打通|跑通|定版|拍板|决定改为|推翻|纠正|发现原来|原来是|瓶颈|上限突破/;
-const CHATTER=/^(好的|好|嗯|哦|知道了|收到|谢谢|哈哈|是的|对|行|可以|没问题)[。！!~～\s]*$/;
+function normText(t){return String(t).toLowerCase().replace(/[\s，。！？；：、,.!?;:'"“”‘’「」『』()（）]/g,'')}
 function splitSentences(text){
   return String(text).split(/(?<=[。！？!?；;])\s*|\n+/).map(x=>x.trim()).filter(x=>x.length>=4);
 }
-function sentenceScore(p,role){
-  let sc=0;
-  if(/决定|确定|目标|重要|关键|必须|不要|方案|结论|问题|修复|完成|失败|成功|记住|规则|阈值|上限|选择|放弃|改为|新增|删除|因为|所以|导致/.test(p))sc+=4;
-  if(BREAK_SIGNALS.test(p))sc+=7;
-  if(/\d/.test(p))sc+=2;
-  if(/[A-Za-z][A-Za-z0-9_+-]{2,}/.test(p))sc+=1;
-  if(p.length>=10&&p.length<=60)sc+=2;
-  if(role==='user')sc+=1;
-  return sc;
-}
-// 总结：保留得分最高的至多 3 句（按原文顺序），关键信息不丢、突破句必留
-function summarizeNode(text,role){
-  const parts=splitSentences(text);
-  if(!parts.length)return {title:String(text).slice(0,24),body:String(text),breakthrough:BREAK_SIGNALS.test(text),score:20};
-  const ranked=parts.map((p,i)=>({p,i,sc:sentenceScore(p,role)}))
-    .sort((a,b)=>b.sc-a.sc||a.i-b.i);
-  const keep=ranked.slice(0,3).filter(x=>x.sc>0);
-  const chosen=(keep.length?keep:ranked.slice(0,1)).sort((a,b)=>a.i-b.i);
-  const best=ranked[0];
-  const breakthrough=BREAK_SIGNALS.test(text);
-  let score=20+Math.min(25,text.length/5)+best.sc*3+(breakthrough?18:0)+(role==='user'?5:0);
-  return {title:best.p.slice(0,30),body:chosen.map(x=>x.p).join(''),
-    breakthrough,score:Math.round(Math.min(100,score))};
-}
-function normText(t){return String(t).toLowerCase().replace(/[\s，。！？；：、,.!?;:'"“”‘’「」『』()（）]/g,'')}
-function nearDup(a,b){
-  // 数字/金额不同 = 不同事实，绝不去重（模板相近的预算节点不能误杀）
-  const nums=t=>[...String(t).matchAll(/\d+(?:\.\d+)?/g)].map(m=>m[0]).sort().join(',');
-  if(nums(a)!==nums(b))return false;
-  const A=new Set(tokenize(a).filter(t=>t.length>1)),B=new Set(tokenize(b).filter(t=>t.length>1));
-  if(!A.size||!B.size)return normText(a)===normText(b);
-  let inter=0;for(const t of A)if(B.has(t))inter++;
-  return inter/Math.min(A.size,B.size)>=0.9;
-}
-function extractNodes(sessionId) {
-const msgs = db.prepare('SELECT role,text,created FROM messages WHERE session_id=? ORDER BY id').all(sessionId);
-const existingRows = db.prepare('SELECT body FROM nodes WHERE session_id=?').all(sessionId);
-const existing = new Set(existingRows.map(r => normText(r.body)));
-const existingBodies = existingRows.map(r => r.body);
-const made = [];
-let parent = db.prepare('SELECT id FROM nodes WHERE session_id=? ORDER BY created DESC, rowid DESC LIMIT 1').get(sessionId)?.id || null;
-msgs.forEach((m) => {
-const text = (m.text || '').trim();
-if (text.length < 8 || CHATTER.test(text) || existing.has(normText(text))) return;
-const sum = summarizeNode(text, m.role);
-// 近重复去重：与已有节点总结高度重合则不新建（重复率优化），但突破节点不去重
-if (!sum.breakthrough && existingBodies.some(b => nearDup(b, sum.body))) return;
-const score = sum.score;
-const toks = tokenize(text);
-const freq = {};
-toks.forEach(t => { if (t.length > 1) freq[t] = (freq[t] || 0) + 1;});
-const known = [...new Set(SYN_GROUPS.flat().filter(w => w.length >= 2 && text.includes(w)))]
-  .sort((a, b) => b.length - a.length || text.indexOf(a) - text.indexOf(b));
-const grams = Object.entries(freq)
-  .filter(([t]) => ![...t].some(c => STOP.has(c)) && !known.some(w => w.includes(t)))
-  .sort((a, b) => b[1] - a[1] || text.indexOf(a[0]) - text.indexOf(b[0]))
-  .map(x => x[0]);
-const keys = [...known, ...grams].slice(0, 5);
-const decision = ['决定', '目标', '重要', '记住', '方案', '结论', '问题', '修复', '完成', '计划']
-  .filter(w => text.includes(w));
-const tags = [...new Set([...(sum.breakthrough?['突破']:[]), ...decision, ...keys])].slice(0, 4);
-const node = {
-id: uid(), session_id: sessionId, title: sum.title, body: sum.body,
-kind: sum.breakthrough ? 'TAG 突破点' : score >= 55? 'TAG 关键点': 'RAG 语义点',
-tags: JSON.stringify(tags), sem_keys: JSON.stringify(keys),
-score, layer: 'L1', parent, created: m.created || Date.now(),
-};
-db.prepare(`INSERT INTO nodes(id,session_id,title,body,kind,tags,sem_keys,score,layer,parent,created)
+// 提炼：sidecar 查消息/已有正文/链尾父节点，core 做去重与总结，
+// sidecar 生成 id、按 parentIndex 串 parent、落库并做 SLC 分层重排。
+async function extractNodes(sessionId) {
+  const messages = db.prepare('SELECT role,text,created FROM messages WHERE session_id=? ORDER BY id').all(sessionId);
+  const existingBodies = db.prepare('SELECT body FROM nodes WHERE session_id=?').all(sessionId).map(r => r.body);
+  const parentId = db.prepare('SELECT id FROM nodes WHERE session_id=? ORDER BY created DESC, rowid DESC LIMIT 1')
+    .get(sessionId)?.id || null;
+  const r = await callCoreOp({ op: 'memory.extract', sessionId, messages, existingBodies, parentId },
+    30000, '记忆提炼');
+  const made = [], madeIds = [];
+  (Array.isArray(r.nodes) ? r.nodes : []).forEach((n, i) => {
+    const parent = Number.isInteger(n.parentIndex) && n.parentIndex >= 0 && madeIds[n.parentIndex]
+      ? madeIds[n.parentIndex] : (i === 0 ? parentId : madeIds[i - 1]);
+    const node = {
+      id: uid(), session_id: sessionId,
+      title: String(n.title || ''), body: String(n.body || ''),
+      kind: String(n.kind || 'RAG 语义点'),
+      tags: JSON.stringify(Array.isArray(n.tags) ? n.tags.map(String) : []),
+      sem_keys: JSON.stringify(Array.isArray(n.sem_keys) ? n.sem_keys.map(String)
+        : Array.isArray(n.keys) ? n.keys.map(String) : []),
+      score: Number.isFinite(+n.score) ? Math.round(+n.score) : 0,
+      layer: /^L[123]$/.test(n.layer || '') ? n.layer : 'L1',
+      parent: parent || null,
+      created: Number.isFinite(+n.created) && +n.created ? +n.created : Date.now(),
+    };
+    db.prepare(`INSERT INTO nodes(id,session_id,title,body,kind,tags,sem_keys,score,layer,parent,created)
 VALUES(@id,@session_id,@title,@body,@kind,@tags,@sem_keys,@score,@layer,@parent,@created)`).run(node);
-parent = node.id; made.push(node);
-existing.add(normText(text)); existingBodies.push(sum.body);
-});
-const ranked = db.prepare(
-'SELECT id, layer FROM nodes WHERE session_id=? ORDER BY created DESC, rowid DESC').all(sessionId);
-const layerOf = new Map();
-let layerChanged = false;
-ranked.forEach((n, rank) => {
-const layer = rank < 4 ? 'L1' : rank < 12 ? 'L2' : 'L3';
-layerOf.set(n.id, layer);
-if (layer !== n.layer) { db.prepare('UPDATE nodes SET layer=? WHERE id=?').run(layer, n.id); layerChanged = true; }
-});
-for (const n of made) n.layer = layerOf.get(n.id) || n.layer;
-if (made.length || layerChanged) bumpNodes();
-return made;
+    made.push(node); madeIds.push(node.id);
+  });
+  const ranked = db.prepare(
+    'SELECT id, layer FROM nodes WHERE session_id=? ORDER BY created DESC, rowid DESC').all(sessionId);
+  const layerOf = new Map();
+  let layerChanged = false;
+  ranked.forEach((n, rank) => {
+    const layer = rank < 4 ? 'L1' : rank < 12 ? 'L2' : 'L3';
+    layerOf.set(n.id, layer);
+    if (layer !== n.layer) { db.prepare('UPDATE nodes SET layer=? WHERE id=?').run(layer, n.id); layerChanged = true; }
+  });
+  for (const n of made) n.layer = layerOf.get(n.id) || n.layer;
+  if (made.length || layerChanged) bumpNodes();
+  return made;
 }
-// 本地哈希向量 embedding（字符 n-gram → 256 维，余弦相似）；无外部模型也可语义召回，
-// 配置 embedding 提供商后走真向量（见下方 embedRemote），未配置/失败降级本地。
-function embedLocal(text, dim = 256) {
-  const v = new Float64Array(dim);
-  const t = String(text).toLowerCase().replace(/\s+/g, '');
-  const grams = [];
-  for (let n = 2; n <= 3; n++) for (let i = 0; i + n <= t.length; i++) grams.push(t.slice(i, i + n));
-  for (const g of grams) {
-    let h = 2166136261;
-    for (let i = 0; i < g.length; i++) { h ^= g.charCodeAt(i); h = Math.imul(h, 16777619); }
-    v[(h >>> 0) % dim] += ((h >>> 8) & 1) ? 1 : -1;
-  }
-  let norm = 0; for (const x of v) norm += x * x;
-  norm = Math.sqrt(norm) || 1;
-  return Array.from(v, x => x / norm);
+// 语义修改标题：core memory.summarize {text,role} → {title,...}
+async function summarizeViaCore(text, role) {
+  return callCoreOp({ op: 'memory.summarize', text: String(text || ''), role: role || 'user' },
+    15000, '记忆总结');
 }
-function cosine(a, b) { let s = 0; for (let i = 0; i < Math.min(a.length, b.length); i++) s += a[i] * b[i]; return s; }
-
-// ---------- 查询理解：同义词扩展 + 问句套话剥离 + 值约束抽取 ----------
-// 通用同义说法词表：查询出现任一成员时扩展同组其余成员（权重低于原词），
-// 让「经费额度」能命中写「预算」的记忆、「主理人」能命中「负责人」。
-const SYN_GROUPS = [
-  ['预算', '经费', '经费额度', '费用', '额度', '开销', '要花多少钱', '花多少钱', '多少钱', '要花多少'],
-  ['截止日期', '完成期限', '期限', '截止时间', '到期日', '截止', '最晚什么时候交', '最晚', '交期', '什么时候交'],
-  ['负责人', '主理人', '牵头人', '负责', '谁牵头', '牵头', '谁负责'],
-  ['地点', '会议地点', '开会场所', '会议场所', '开会地点', '地址', '位置', '场所', '在哪儿办', '在哪儿', '在哪', '哪里办'],
-  ['目标人数', '招募规模', '人数', '规模', '名额', '招多少人', '多少人', '招人'],
-  ['核心技术', '关键技术', '技术路线', '关键技术路线', '核心方案', '靠什么技术', '什么技术'],
-  ['风险等级', '风险评级', '风险级别'],
-  ['验收标准', '交付门槛', '验收门槛', '交付标准', '验收'],
-  ['合作单位', '协作机构', '合作机构', '协作单位', '合作方', '跟谁一起做', '一起做', '跟谁合作'],
-  ['里程碑', '阶段节点', '关键节点', '时间节点', '阶段目标'],
-  ['价格', '价钱', '售价', '多少钱'],
-  ['时间', '日期', '时候'],
-  ['名字', '名称', '叫法'],
-  ['电话', '手机号', '联系方式', '号码'],
-  ['邮箱', '邮件地址', '电子邮箱'],
-  ['密码', '口令'],
-  ['账号', '账户'],
-  ['文件', '文档'],
-  ['图片', '照片'],
-  ['视频', '录像'],
-  ['歌曲', '音乐'],
-  ['课程', '科目'],
-  ['考试', '测验'],
-  ['目标', '目的'],
-  ['原因', '理由'],
-  ['方法', '办法', '方式'],
-  ['结果', '成果', '成效'],
-  ['优点', '优势'],
-  ['缺点', '劣势'],
-  ['开始', '启动'],
-  ['结束', '完成'],
-  ['重要', '关键', '核心'],
-  ['喜欢', '偏好', '爱好'],
-  ['生日', '出生日期'],
-  ['决定', '定下来', '确定'],
-];
-// 属性归一：同义组首成员为 canonical，结构加权按归一后相等判定，
-// 避免子串误判（如属性「预算」被短语「经费额度」包含关系误命中/漏命中）。
-const SYN_CANON = new Map();
-for (const g of SYN_GROUPS) for (const m of g) if (!SYN_CANON.has(m)) SYN_CANON.set(m, g[0]);
-const canonAttr = a => SYN_CANON.get(a) || a;
-// 非正式记录标记：主体带备选/草案/副本/临时/旧版等标记的是备选或草稿记录，
-// 查询未明说时不应压过正式主体的同属性同值记录（反查问法同值并列时靠此区分）。
-const DRAFT_MARKER = /备选|草案|草稿|副本|临时|旧版|废弃|作废|示例|样例/;
-// 子主体后缀分两档：分部/二组等下级单位查询未明说时明显让位于主体本身；
-// 二期/三期是正式的后续期次，只轻微让位（不能与备选/草案同档，否则二期
-// 正式记录会被备选记录反超，难版实测 100%→93%）。
-const SUBUNIT_SUFFIX = /(分部|分会|支部|二组|三组)$/;
-const PHASE_SUFFIX = /(二期|三期|四期)$/;
-// 问句套话：不携带检索内容，剥离后避免「之前/那个/叫什么」等词给无关节点加分
-const QUERY_BOILERPLATE = [
-  '之前定的', '定下来了吗', '定下来', '定的是', '还记得', '记得吗', '叫什么', '是什么',
-  '有哪些', '请问', '帮我查一下', '帮我查', '查一下', '找一下', '搜一下',
-  '之前', '那个', '这个', '定的', '开头', '打头', '结尾', '什么时候',
-  '为什么', '怎么', '哪里', '多少', '谁', '吗', '呢',
-];
-// 指示词+泛称名词（那个项目/这个东西）是回指不是内容，整体剥离
-const DEMONSTRATIVE_GENERIC = /(那个|这个|哪一个|哪种)(项目|东西|事情|事|人|地方|文件|方案|计划|活动|课程|会议)/g;
-
-function parseQuery(q) {
-  const raw = String(q || '');
-  // 值约束：「是X开头/以X开头」「是X结尾」「包含X」——用户明说的约束，强信号
-  const cons = {};
-  const pre = raw.match(/(?:以|是|为|叫|名为|叫做|：|:|「|“)([^\s，。；、！？?]{1,16}?)开头/)
-    || raw.match(/([^\s，。；、！？?]{2,16}?)打头/);
-  if (pre) cons.prefix = pre[1].replace(/^(之前定的|定的|那个|这个)/, '');
-  const suf = raw.match(/(?:以|是|为|叫|名为|叫做|：|:|「|“)([^\s，。；、！？?]{1,16}?)结尾/);
-  if (suf) cons.suffix = suf[1];
-  const con = raw.match(/包含「?([^，。；、！？?」]{1,12})」?/);
-  if (con) cons.contains = con[1];
-  // 套话剥离（长词优先）
-  let clean = raw.replace(DEMONSTRATIVE_GENERIC, ' ');
-  for (const w of QUERY_BOILERPLATE) clean = clean.split(w).join(' ');
-  // 因果意图词是「问法」不是「内容」：问源头时「源头/根本原因」逐字命中链首节点、
-  // 问后果时「最终结果」命中链尾节点，会把锚点带偏到链的另一端（词面链实测锚点
-  // Top1 错位）。检出因果意图后把意图词从内容里剥离，只留实体/事件词定位锚点；
-  // 意图本身由 searchMemory 对原文判定方向。普通查询（无因果意图）不受影响。
-  const causalIntent = /根本原因|源头|起因|上游|下游|后果|链条|全链|链路|因果链|最终导致|导致了什么/.test(raw);
-  if (causalIntent) {
-    for (const w of ['根本原因', '因果链条', '因果链', '源头', '起因', '上游', '下游',
-      '后果', '链条', '全链', '链路', '因果', '最终导致', '导致', '最终', '原因',
-      '结果', '影响', '哪一环', '哪一', '在哪', '是什么'])
-      clean = clean.split(w).join(' ');
-  }
-  clean = clean.replace(/\s+/g, ' ').trim();
-  // 加权词项：原词 1.0，同义词扩展 0.55
-  const weighted = new Map();
-  const addToks = (text, w) => {
-    for (const t of tokenize(text)) if ((weighted.get(t) || 0) < w) weighted.set(t, w);
-  };
-  addToks(clean, 1);
-  const phrases = new Set(); // 查询涉及的属性/概念说法（含同义成员），供结构加权
-  for (const group of SYN_GROUPS) {
-    if (!group.some(m => clean.includes(m) || (!causalIntent && raw.includes(m)))) continue;
-    for (const m of group) { phrases.add(m); if (!clean.includes(m)) addToks(m, 0.55); }
-  }
-  // 内容块：按虚词/标点切分，供精确子串加权
-  const chunks = [...new Set(clean.split(/[的了是为和与或在有把被让给对从到，。；、！？?\s]+/)
-    .filter(c => c.length >= 2))];
-  return { raw, clean, weighted, phrases, chunks, cons };
-}
-
-// ---------- 真 embedding 接口（OpenAI 兼容 /embeddings） ----------
-// 配置：环境变量 MEMCHAIN_EMBEDDING_PROVIDER + MEMCHAIN_EMBEDDING_MODEL
-// （或 kv 的 embedding-provider / embedding-model）；提供商须先在设置→模型里添加，
-// 密钥走既有凭据文件/环境变量。未配置、未加提供商、无密钥、接口报错时一律
-// 降级本地哈希向量并在结果 vecSrc/embedHint 里如实标注，绝不假装已通。
-const embedStatus = { mode: 'local', provider: '', model: '', lastError: '', updatedAt: 0, pending: false };
-let embedCooldownUntil = 0;
-const remoteDocVec = new Map();   // provider/model/nodeId -> {sig, vec}
-const remoteQueryVec = new Map(); // provider/model/query -> vec
+// 远程 embedding 配置只读判定（env/kv）：core 暂不支持远程向量，
+// 配置了也走 Rust 本地向量并在结果 embedHint 如实标注待迁，不走 JS 检索。
 function embeddingConfig() {
   const provider = process.env.MEMCHAIN_EMBEDDING_PROVIDER || kvGet('embedding-provider') || '';
   const model = process.env.MEMCHAIN_EMBEDDING_MODEL || kvGet('embedding-model') || '';
   return provider && model ? { provider, model } : null;
 }
-async function embedRemote(texts) {
-  const cfg = embeddingConfig();
-  if (!cfg) throw new Error('未配置 embedding 提供商（MEMCHAIN_EMBEDDING_PROVIDER/MODEL），使用本地哈希向量');
-  const p = db.prepare('SELECT * FROM providers WHERE id=?').get(cfg.provider);
-  if (!p) throw new Error(`embedding 提供商 ${cfg.provider} 未配置：先到设置 → 模型添加，已降级本地哈希向量`);
-  const base = baseUrlOf(p);
-  if (!base) throw new Error(`embedding 提供商 ${cfg.provider} 没有 API 地址，已降级本地哈希向量`);
-  const key = await providerKey(cfg.provider);
-  if (!key && !/127\.0\.0\.1|localhost/.test(base))
-    throw new Error(`embedding 提供商 ${cfg.provider} 没有可用密钥：在设置 → 模型重新保存一次密钥，已降级本地哈希向量`);
-  let r;
-  try {
-    r = await fetch(base + '/embeddings', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json', ...(key ? { authorization: 'Bearer ' + key } : {}) },
-      body: JSON.stringify({ model: cfg.model, input: texts }),
-      signal: AbortSignal.timeout(20000),
-    });
-  } catch (e) {
-    throw new Error(`embedding 接口连接失败：${e.message}，已降级本地哈希向量`);
-  }
-  const text = await r.text();
-  if (!r.ok) throw new Error(`embedding 接口 ${r.status}：${text.slice(0, 200)}，已降级本地哈希向量`);
-  let d; try { d = JSON.parse(text); } catch { throw new Error('embedding 接口返回不是 JSON，已降级本地哈希向量'); }
-  const rows = (d.data || []).slice().sort((a, b) => (a.index || 0) - (b.index || 0));
-  if (rows.length !== texts.length || rows.some(x => !Array.isArray(x.embedding)))
-    throw new Error('embedding 接口返回向量数量不对，已降级本地哈希向量');
-  return rows.map(x => {
-    let norm = 0; for (const v of x.embedding) norm += v * v;
-    norm = Math.sqrt(norm) || 1;
-    return x.embedding.map(v => v / norm);
-  });
-}
-// 填充查询+节点真向量缓存；失败记录平实原因并冷却 60s，避免每查都打坏接口
-async function fillRemoteEmbeddings(q, nodes) {
-  const cfg = embeddingConfig();
-  if (!cfg || embedStatus.pending || Date.now() < embedCooldownUntil) return false;
-  embedStatus.pending = true;
-  embedStatus.provider = cfg.provider; embedStatus.model = cfg.model;
-  try {
-    const tag = cfg.provider + '/' + cfg.model + '/';
-    const jobs = []; // {key, text, sig}
-    if (!remoteQueryVec.has(tag + q)) jobs.push({ key: tag + q, text: q, query: true });
-    for (const n of nodes) {
-      const sig = sha(n.title + '\n' + n.body);
-      const hit = remoteDocVec.get(tag + n.id);
-      if (!hit || hit.sig !== sig) jobs.push({ key: tag + n.id, text: (n.title + ' ' + n.body).slice(0, 2000), sig });
-    }
-    for (let i = 0; i < jobs.length; i += 64) {
-      const batch = jobs.slice(i, i + 64);
-      const vecs = await embedRemote(batch.map(j => j.text));
-      batch.forEach((j, k) => {
-        if (j.query) { remoteQueryVec.set(j.key, vecs[k]); if (remoteQueryVec.size > 500) remoteQueryVec.clear(); }
-        else remoteDocVec.set(j.key, { sig: j.sig, vec: vecs[k] });
-      });
-    }
-    if (remoteDocVec.size > 8000) remoteDocVec.clear();
-    embedStatus.mode = 'remote'; embedStatus.lastError = ''; embedStatus.updatedAt = Date.now();
-    return true;
-  } catch (e) {
-    embedStatus.mode = 'local'; embedStatus.lastError = e.message;
-    embedCooldownUntil = Date.now() + 60000;
-    return false;
-  } finally { embedStatus.pending = false; }
-}
-
-// SLC 预取缓存：命中节点沿因果链预取相邻节点，下一次查询直接命中。
-// 真实计数口径：只预取「本次未返回」的因果相邻节点（已返回的不算预测）；
-// 预取条目被后续查询实际返回才记一次 prefetchHits 并立即消费删除，
-// 重复同一查询不会重复计数；超过 TTL 次查询未命中记过期，分母为 prefetchAdded。
-const slcPrefetch = new Map(); // nodeId -> { born: 预取时的查询序号 }（统计口径，命中即消费）
-// 排名加成与预取统计分离：因果相邻节点的加成不能随统计消费一起消失，
-// 否则同主题连续查询失去加成，难版 Acc@1 实测 94%→88%（bm25 70%→61%）。
-// slcBoost 只管加成（含已返回的相邻节点、不消费、容量逐出最旧），不进统计
-// 分母。加成分档且随查询衰减：只由 Top3 命中产生（Top1 邻居最强、含二跳
-// 弱加成），旧版「Top5 邻居永久 1.05」用久了人人有加成等于没有——连续追问
-// 实测（显式问一步→模糊问下一步，同值多链）旧版命中 27.8%。
+// SLC 预取/加成记账（sidecar 保留最小必要）：命中沿因果链预取相邻节点，
+// 预取条目被后续查询实际返回才记命中并消费；加成与统计分离、分档衰减。
+const slcPrefetch = new Map(); // nodeId -> { born: 预取时的查询序号 }
 const slcBoost = new Map(); // nodeId -> { born: 查询序号, w: 初始乘子 }
+const slcStats = { queries: 0, prefetchAdded: 0, prefetchHits: 0, prefetchHitQueries: 0,
+  prefetchExpired: 0, layerHits: { L1: 0, L2: 0, L3: 0 } };
+const PREFETCH_TTL_QUERIES = 50;
+const PREFETCH_MAX = 2000;
 const boostOf = (id, queries = slcStats.queries) => {
   const e = slcBoost.get(id);
   if (!e) return 1;
   const age = Math.max(0, queries - e.born);
   return 1 + ((e.w || 1.05) - 1) * Math.pow(0.82, age);
 };
-const slcStats = { queries: 0, prefetchAdded: 0, prefetchHits: 0, prefetchHitQueries: 0,
-  prefetchExpired: 0, layerHits: { L1: 0, L2: 0, L3: 0 } };
-const PREFETCH_TTL_QUERIES = 50;
-const PREFETCH_MAX = 2000;
-// 文档索引缓存：分词/字段权重/属性-值对/本地向量按内容签名缓存，避免每查全量重算
-const docCache = new Map(); // nodeId -> {sig, tf, len, tfLegacy, lenLegacy, pairs, vecLocal}
-function docEntry(n) {
-  const sig = sha(n.title + '\n' + n.body + '\n' + n.tags + '\n' + n.sem_keys);
-  let e = docCache.get(n.id);
-  if (e && e.sig === sig) return e;
-  // 旧版字段拼法（bm25 基线模式保持原样对照）
-  const legacyToks = tokenize(n.title + ' ' + n.body + ' ' + n.tags + ' ' + n.sem_keys);
-  const tfLegacy = {}; legacyToks.forEach(t => tfLegacy[t] = (tfLegacy[t] || 0) + 1);
-  // 混合模式字段权重：正文 1.0，人工标签/语义键 2.0，标题非正文前缀时 1.5（前缀不重复计）
-  const tf = {}; let len = 0;
-  const addField = (text, w) => {
-    for (const t of tokenize(text)) { tf[t] = (tf[t] || 0) + w; len += w; }
-  };
-  addField(n.body, 1);
-  let tagText = '';
-  try { tagText = [...JSON.parse(n.tags || '[]'), ...JSON.parse(n.sem_keys || '[]')].join(' '); } catch {}
-  if (tagText) addField(tagText, 2);
-  if (n.title && !n.body.startsWith(n.title)) addField(n.title, 1.5);
-  // 属性-值结构：「X的预算是三千五百元」「X的预算改为二千元」「负责人：陈晓峰」
-  // → {attr, value, subject}；subject 是「的<属性>」前的主体（时序冲突分组用，
-  // 同主体同属性不同值 = 同一事实的新旧版本）。改为/改成是更新表述，必须认，
-  // 否则新版节点没有属性-值对，检索时旧版靠词面重复永远压过新版（实测 0/20）。
-  const pairs = [];
-  const cleanSubject = seg => {
-    seg = String(seg || '').split(/确认了|决定把|记录了/).pop()
-      .replace(/^(更新决定|决定|更新|最新|记录|确认|关于|把)+/, '').replace(/这边$/, '');
-    return seg.length > 12 ? seg.slice(-12) : seg;
-  };
-  const subjectOf = attr => {
-    const body = String(n.body);
-    const i = body.indexOf('的' + attr);
-    if (i >= 0) return cleanSubject(body.slice(0, i).split(/[，。；、！？：:\s]/).pop() || '');
-    // 无「X的<属性>」句式时的主体句式：「关于X，…」「记录：X，…」「X这边，…」
-    const m = body.match(/关于([^\s，。；、]{2,12})[，,]/)
-      || body.match(/^记录[：:]([^\s，。；、]{2,12})[，,]/)
-      || body.match(/^([^\s，。；、]{2,12})这边[，,]/);
-    return m ? cleanSubject(m[1]) : '';
-  };
-  const cleanAttr = a => a.split('的').pop().replace(/(方面|最终|明确|定)$/, '');
-  // 赋值表述归一（只用于结构抽取，不改正文）：核定为/敲定/定的是/明确下来就是…
-  // 与「是」等价，否则这类句式没有属性-值对，结构加权与时序分组都失效。
-  const normBody = String(n.body).replace(
-    /明确下来[，,]?就是|核定为|敲定为|确定为|明确为|定为|定的是|最终敲定|敲定|核定/g, '是');
-  for (const m of normBody.matchAll(/([\u4e00-\u9fffA-Za-z0-9]{2,14}?)(?:改为|改成|更新为|调整为|是)([^\s，。；、！？]{1,24})/g)) {
-    const attr = cleanAttr(m[1]);
-    pairs.push({ attr, value: m[2], subject: subjectOf(attr) });
-  }
-  for (const m of String(n.body).matchAll(/([\u4e00-\u9fff]{2,10})[：:]([^\s，。；、！？]{1,24})/g)) {
-    const attr = cleanAttr(m[1]);
-    pairs.push({ attr, value: m[2], subject: subjectOf(attr) });
-  }
-  e = { sig, tf, len: len || 1, tfLegacy, lenLegacy: legacyToks.length || 1, pairs,
-        vecLocal: embedLocal(n.title + n.body) };
-  docCache.set(n.id, e);
-  while (docCache.size > 8000) docCache.delete(docCache.keys().next().value); // 逐出最旧，不整表清空
-  return e;
-}
-
-// 语料索引缓存：节点表/df/平均长/时序分组/子节点表按作用域缓存，
-// 节点任何变更（state 同步、extract、删除、SLC 降级）都 bump 版本整表失效，
-// 保证控制台编辑后下一次检索立即同步；无变更时查询不再全量重建索引。
+// 语料瘦身版：只查作用域内 nodes + byId/childrenOf（供 core 检索传参
+// 与 SLC 邻居记账），不再建 JS 索引（df/tf/向量都在 Rust core）。
 let nodesVersion = 0;
 const corpusCache = new Map(); // scopeKey -> corpus
 function bumpNodes() { nodesVersion++; corpusCache.clear(); }
@@ -583,26 +294,6 @@ function corpusOf(sessionIds) {
   if (c && c.version === nodesVersion) return c;
   const all = db.prepare('SELECT * FROM nodes ORDER BY created DESC LIMIT 4000').all();
   const nodes = sessionIds ? all.filter(n => sessionIds.has(n.session_id)) : all;
-  const entries = nodes.map(n => ({ n, e: docEntry(n) }));
-  const df = {}, dfLegacy = {};
-  let lenSum = 0, lenLegacySum = 0;
-  for (const { e } of entries) {
-    Object.keys(e.tf).forEach(t => df[t] = (df[t] || 0) + 1);
-    Object.keys(e.tfLegacy).forEach(t => dfLegacy[t] = (dfLegacy[t] || 0) + 1);
-    lenSum += e.len; lenLegacySum += e.lenLegacy;
-  }
-  const cohorts = new Map();
-  for (const { n, e } of entries) for (const p of e.pairs) {
-    if (!p.subject || p.subject.length < 2) continue;
-    const k = p.subject + '|' + p.attr;
-    if (!cohorts.has(k)) cohorts.set(k, []);
-    cohorts.get(k).push({ id: n.id, value: p.value, created: n.created || 0 });
-  }
-  for (const [k, list] of cohorts) {
-    const values = new Set(list.map(x => x.value));
-    const times = list.map(x => x.created);
-    if (values.size < 2 || Math.max(...times) === Math.min(...times)) cohorts.delete(k);
-  }
   const byId = new Map(nodes.map(n => [n.id, n]));
   const childrenOf = new Map();
   for (const n of nodes) if (n.parent && byId.has(n.parent)) {
@@ -611,20 +302,12 @@ function corpusOf(sessionIds) {
   }
   for (const kids of childrenOf.values())
     kids.sort((x, y) => (byId.get(x).created || 0) - (byId.get(y).created || 0));
-  c = { version: nodesVersion, nodes, entries, df, dfLegacy,
-    avgLen: entries.length ? lenSum / entries.length : 1,
-    avgLenLegacy: entries.length ? lenLegacySum / entries.length : 1,
-    cohorts, byId, childrenOf, chunkDf: new Map() };
+  c = { version: nodesVersion, nodes, byId, childrenOf };
   if (corpusCache.size > 64) corpusCache.clear();
   corpusCache.set(key, c);
   return c;
 }
-
-// ---------- 记错本：纠正过的错误不再重犯 ----------
-// 写入：节点被手动修改/语义修改推翻旧内容、或用户明确否定时，
-// 旧错误句与纠正句成对入本（错在哪/正确是什么/来源对话/时间）。
-// 检索：查询命中错误说法时，含错误内容的节点降权拦截，纠正后节点
-// 优先返回并带 correction 标注，注入对话时提示「曾记错已纠正」。
+// ---------- 记错本落库（检索时拦截/纠正由 core memory.search 应用） ----------
 let mistakesCache = null;
 function listMistakes() {
   if (!mistakesCache)
@@ -656,415 +339,74 @@ function recordEditMistake(node, newBody, source) {
   return recordMistake({ nodeId: node.id, sessionId: node.session_id,
     wrong: wrongS.join(''), correct: correctS.join(''), source });
 }
-// 错误说法独有信号：错误句里有、纠正句里没有的值（数字/英文词/中文二元组）
-function mistakeSignals(m) {
-  const vals = t => new Set([...String(t).matchAll(/\d+(?:\.\d+)?|[a-zA-Z][a-zA-Z0-9_+-]{1,}/g)]
-    .map(x => x[0].toLowerCase()));
-  const wv = vals(m.wrong), cv = vals(m.correct);
-  const strong = [...wv].filter(v => !cv.has(v));
-  const wt = new Set(tokenize(m.wrong).filter(t => t.length > 1));
-  const ct = new Set(tokenize(m.correct).filter(t => t.length > 1));
-  const weak = [...wt].filter(t => !ct.has(t));
-  return { strong, weak };
-}
-// 检索时应用记错本：scored 已排序未截断；返回调整后的列表
-function applyMistakes(q, scored, corpus, sessionIds, limit) {
-  const all = listMistakes().filter(m =>
-    !sessionIds || !m.session_id || sessionIds.has(m.session_id));
-  if (!all.length) return scored;
-  const qNorm = normText(q);
-  const byId = new Map(scored.map(x => [x.id, x]));
-  const inject = [];
-  for (const m of all) {
-    const { strong, weak } = mistakeSignals(m);
-    // 查询是否在问错误说法：独有值逐字出现，或错误句二元组高覆盖
-    const strongHit = strong.some(v => qNorm.includes(v));
-    const weakHit = weak.length >= 3 &&
-      weak.filter(t => q.includes(t)).length / weak.length >= 0.6;
-    const queryHitsWrong = strongHit || weakHit;
-    // 含错误内容的节点：正文逐字含错误独有值且不是纠正节点本身 → 拦截降权
-    for (const x of scored) {
-      if (x.id === m.node_id) continue;
-      const bodyNorm = normText(x.body);
-      // 错误句与纠正句常只差一个值：独有值在正文 + 错误句词面高重合即含错误
-      const wrongToks = tokenize(m.wrong).filter(t => t.length > 1);
-      const overlap = wrongToks.length
-        ? wrongToks.filter(t => x.body.includes(t)).length / wrongToks.length : 0;
-      const containsWrong = strong.length
-        ? strong.some(v => v.length >= 3 && bodyNorm.includes(v)) && overlap >= 0.15
-        : normText(m.wrong).length >= 6 && bodyNorm.includes(normText(m.wrong).slice(0, 24));
-      if (containsWrong && (queryHitsWrong || strong.length)) {
-        x.rank = +(x.rank * 0.12).toFixed(3);
-        x.mistakeBlocked = { wrong: m.wrong, correct: m.correct };
-      }
-    }
-    if (!queryHitsWrong) continue;
-    // 纠正后节点优先：已在结果中则加权标注；不在则从语料注入
-    const corr = m.node_id ? byId.get(m.node_id) : null;
-    if (corr) {
-      corr.rank = +(corr.rank * 1.8 + 2).toFixed(3);
-      corr.correction = { wrong: m.wrong, correct: m.correct, source: m.source };
-    } else if (m.node_id && corpus.byId.has(m.node_id)) {
-      const n = corpus.byId.get(m.node_id);
-      inject.push({ ...n, rank: (scored[0]?.rank || 1) + 2, bm25: 0, vec: 0,
-        vecSrc: 'mistake-book',
-        correction: { wrong: m.wrong, correct: m.correct, source: m.source } });
-    }
-  }
-  if (inject.length) scored = [...inject, ...scored];
-  return scored.sort((a, b) => b.rank - a.rank);
-}
-
-function searchMemory(q, limit = 8, sessionIds = null, mode = 'hybrid') {
-q = String(q || '').slice(0, 8000); // 超长查询截断打分，避免无界分词
-limit = Number.isFinite(+limit) ? Math.max(0, Math.min(200, Math.floor(+limit))) : 8;
-const corpus = corpusOf(sessionIds);
-const nodes = corpus.nodes;
-if (!nodes.length || !q || !limit) return [];
-const N = nodes.length;
-const entries = corpus.entries;
-const k1 = 1.5, b = 0.75;
-const idfOf = (df, t) => Math.log(1 + (N - (df[t] || 0) + 0.5) / ((df[t] || 0) + 0.5));
-slcStats.queries++;
-for (const [id, e] of slcPrefetch)
-  if (slcStats.queries - e.born > PREFETCH_TTL_QUERIES) { slcPrefetch.delete(id); slcStats.prefetchExpired++; }
-let scored;
-if (mode === 'bm25') {
-  // 纯 BM25 基线：保持旧版分词与打分（含 TAG/预取乘子），作对照不掺新逻辑
-  const qToks = tokenize(q);
-  const df = corpus.dfLegacy;
-  const avgLen = corpus.avgLenLegacy;
-  scored = entries.map(({ n, e }) => {
-    let s = 0;
-    for (const t of qToks) {
-      const f = e.tfLegacy[t]; if (!f) continue;
-      s += idfOf(df, t) * (f * (k1 + 1)) / (f + k1 * (1 - b + b * e.lenLegacy / avgLen));
-    }
-    let rank = s;
-    if (String(n.kind).startsWith('TAG')) rank *= 1.3;
-    if ((slcPrefetch.has(n.id) || slcBoost.has(n.id)) && rank > 0) rank *= 1.15;
-    return { ...n, rank: +rank.toFixed(3), bm25: +s.toFixed(3), vec: 0, vecSrc: 'bm25' };
-  });
-} else {
-  const pq = parseQuery(q);
-  if (!pq.clean) return []; // 纯标点/纯套话查询无内容词，不靠向量噪声乱召回
-  // 时序冲突分组：同主体+同属性+不同值 = 同一事实的新旧版本。
-  // 查当前事实默认最新版胜出（旧版词面重复/TAG 加成不能压过更新），
-  // 明说原来/最初/旧版时反过来。只对查询同时提到主体与属性的组生效，
-  // 不影响无冲突的普通检索（难版基准无此分组，分数不变）。
-  const historical = /原来|最初|旧版|旧的|历史|曾经|以前|原先/.test(q);
-  const cohorts = corpus.cohorts; // subject|attr -> [{id, value, created}]（缓存，见 corpusOf）
-  const df = corpus.df;
-  const avgLen = corpus.avgLen;
-  // 精确子串的稀有度：内容块在多少节点里逐字出现（按语料版本缓存 chunk df）
-  const chunkIdf = pq.chunks.map(c => {
-    let c_df = corpus.chunkDf.get(c);
-    if (c_df == null) {
-      c_df = 0;
-      for (const { n } of entries) if (n.body.includes(c) || n.title.includes(c)) c_df++;
-      if (corpus.chunkDf.size > 4096) corpus.chunkDf.clear();
-      corpus.chunkDf.set(c, c_df);
-    }
-    return c_df ? Math.log(1 + N / (1 + c_df)) : 0;
-  });
-  // 真向量：配置了提供商就后台填充缓存，本次先用已缓存的真向量，没有则本地哈希
-  const cfg = embeddingConfig();
-  if (cfg) fillRemoteEmbeddings(q, nodes); // 不阻塞本次查询；searchMemoryAsync 可等它
-  const tag = cfg ? cfg.provider + '/' + cfg.model + '/' : '';
-  const qVecRemote = cfg ? remoteQueryVec.get(tag + q) : null;
-  const qVecLocal = embedLocal(pq.clean || q);
-  const { prefix, suffix, contains } = pq.cons;
-  scored = entries.map(({ n, e }) => {
-    let s = 0;
-    for (const [t, w] of pq.weighted) {
-      const f = e.tf[t]; if (!f) continue;
-      s += w * idfOf(df, t) * (f * (k1 + 1)) / (f + k1 * (1 - b + b * e.len / avgLen));
-    }
-    // 精确子串加权：查询内容块逐字出现在节点里，越稀有越值钱
-    let exact = 0;
-    pq.chunks.forEach((c, i) => {
-      if (!chunkIdf[i]) return;
-      // 边界感知：内容块作为独立词出现（前后是标点/虚词/串首尾）算全分；
-      // 嵌在更长的名字里（如查「青岚计划」命中「青岚计划备选1」）只算半分，
-      // 那是另一个主体，不是查询所问的实体。
-      let best = 0;
-      for (const text of [n.body, n.title]) {
-        let at = text.indexOf(c);
-        while (at >= 0 && best < 1) {
-          const before = at ? text[at - 1] : '';
-          const after = text[at + c.length] || '';
-          const boundary = ch => !ch || /[，。；、！？：:\s的了是为和与或在有把被让给对从到·\-—()（）「」“”]/.test(ch);
-          best = Math.max(best, (boundary(before) && boundary(after)) ? 1 : 0.45);
-          at = text.indexOf(c, at + 1);
-        }
-        if (best >= 1) break;
-      }
-      exact += chunkIdf[i] * Math.min(c.length, 6) * 0.3 * best;
-    });
-    exact = Math.min(exact, 6);
-    // 值约束加权/惩罚：「X开头」须落在值的位置（是X/为X/属性值以X起），不含 X 的节点降权
-    let consBoost = 0, penalty = 1;
-    if (prefix) {
-      const atValue = e.pairs.some(p => p.value.startsWith(prefix))
-        || n.body.includes('是' + prefix) || n.body.includes('为' + prefix)
-        || n.body.includes('：' + prefix) || n.body.startsWith(prefix);
-      if (atValue) consBoost += 4 + Math.min(prefix.length, 6);
-      else if (n.body.includes(prefix) || n.title.includes(prefix)) consBoost += 2;
-      else penalty *= 0.3;
-    }
-    if (suffix) {
-      if (e.pairs.some(p => p.value.endsWith(suffix)) || n.body.includes(suffix)) consBoost += 4;
-      else penalty *= 0.3;
-    }
-    if (contains) {
-      if (n.body.includes(contains) || n.title.includes(contains)) consBoost += 3;
-      else penalty *= 0.4;
-    }
-    // 实体-属性结构加权：查询问的属性（或其同义说法）与节点属性-值对对上，
-    // 且值满足约束时联合加权——反查问法（给值找实体）靠这一条区分同属性干扰
-    let joint = 0, draftSubject = false, phaseSubject = false, subjectExact = false, subjectMismatch = false;
-    const queryCanon = new Set([...pq.phrases].map(canonAttr));
-    for (const p of e.pairs) {
-      if (p.subject && DRAFT_MARKER.test(p.subject) && !DRAFT_MARKER.test(q)) draftSubject = true;
-      if (p.subject && SUBUNIT_SUFFIX.test(p.subject) && !SUBUNIT_SUFFIX.test(q)) draftSubject = true;
-      if (p.subject && PHASE_SUFFIX.test(p.subject) && !PHASE_SUFFIX.test(q)) phaseSubject = true;
-      if (p.subject && p.subject.length >= 2) {
-        if (pq.clean.includes(p.subject)) subjectExact = true;
-        else {
-          // 查询提到的只是主体前缀（如查「临渊阁」而主体是「临渊阁二组」）：
-          // 那是另一个（子）主体，不是查询所问的实体。
-          for (let k = p.subject.length - 1; k >= 2; k--)
-            if (pq.clean.includes(p.subject.slice(0, k))) { subjectMismatch = true; break; }
-        }
-      }
-      const attrHit = queryCanon.has(canonAttr(p.attr)) ||
-        (!SYN_CANON.has(p.attr) && [...pq.phrases].some(ph => p.attr.includes(ph) || ph.includes(p.attr)));
-      if (!attrHit) continue;
-      if (prefix && p.value.startsWith(prefix)) joint = Math.max(joint, 8);
-      else if (!prefix && !suffix) joint = Math.max(joint, 4);
-      else if (suffix && p.value.endsWith(suffix)) joint = Math.max(joint, 8);
-    }
-    // 向量融合：真向量权重高，本地哈希向量只作弱语义补充（昨晚实测权重过高拖后腿）
-    let vec = 0, vecSrc = 'local';
-    const docRemote = cfg && qVecRemote ? remoteDocVec.get(tag + n.id) : null;
-    if (qVecRemote && docRemote && docRemote.sig === sha(n.title + '\n' + n.body)) {
-      vec = Math.max(0, cosine(qVecRemote, docRemote.vec)); vecSrc = 'remote';
-    } else {
-      vec = Math.max(0, cosine(qVecLocal, e.vecLocal));
-    }
-    let rank = (s + exact + consBoost + joint + (subjectExact ? 5 : 0)) * penalty
-      + vec * (vecSrc === 'remote' ? 4 : 1.6);
-    if (subjectMismatch && !subjectExact) rank *= 0.9;
-    if (String(n.kind).startsWith('TAG')) rank *= 1.05; // TAG 因果链优先（温和，不压过相关性）
-    if (draftSubject) rank *= 0.92; // 备选/草案/下级单位主体：查询未明说时让位于正式记录
-    else if (phaseSubject) rank *= 0.98; // 二期等正式期次：只轻微让位
-    if (rank > 0) rank *= boostOf(n.id); // SLC 预取加成（分档+衰减，见 slcBoost）
-    // 相关性门槛：本地哈希向量只是弱补充，无词面/结构证据时不许单独召回
-    // （实测无关查询、纯标点曾靠向量噪声返回结果，注入对话就是假记忆）。
-    // 真向量（remote）语义召回不受此限。
-    if (vecSrc !== 'remote' && exact === 0 && joint === 0 && consBoost === 0 && s < 1) rank = 0;
-    // 时序取代：本节点属于查询所问的冲突组时，胜出版放大、落败版压低并标注
-    let temporal = null;
-    for (const p of e.pairs) {
-      if (!p.subject || p.subject.length < 2 || !pq.clean.includes(p.subject)) continue;
-      const attrHit = pq.phrases.has(p.attr) || pq.clean.includes(p.attr) ||
-        [...pq.phrases].some(ph => p.attr.includes(ph) || ph.includes(p.attr));
-      if (!attrHit) continue;
-      const list = cohorts.get(p.subject + '|' + p.attr);
-      if (!list) continue;
-      const winner = list.reduce((a, x) =>
-        (historical ? x.created < a.created : x.created > a.created) ? x : a);
-      temporal = winner.id === n.id ? (historical ? 'oldest' : 'latest') : 'superseded';
-      break;
-    }
-    if (temporal === 'latest' || temporal === 'oldest') rank *= 1.9;
-    else if (temporal === 'superseded') rank *= 0.32;
-    return { ...n, rank: +rank.toFixed(3), bm25: +s.toFixed(3), vec: +vec.toFixed(3), vecSrc,
-             ...(temporal ? { temporal } : {}),
-             ...(embedStatus.lastError ? { embedHint: embedStatus.lastError } : {}) };
-  });
-}
-scored = scored.filter(x => x.rank > 0).sort((a, b2) => b2.rank - a.rank);
-if (mode !== 'bm25') {
-  // 同正文重复节点只保留最高分一份，不挤占 TopK 注入名额（实测 5 份同文占满 Top5）
-  const seenBody = new Set();
-  scored = scored.filter(x => {
-    const key = String(x.body || '').replace(/\s+/g, ' ').trim();
-    if (seenBody.has(key)) return false;
-    seenBody.add(key); return true;
-  });
-  // 长链因果扩张：沿 parent 因果指针把锚点的祖先/后代整链带回（只在当前
-  // 作用域内走，成环有 visited 守卫）。方向由意图词判定：问源头/原因→锚点
-  // 在前、祖先由近到远；问后果/最终→锚点在前、后代由近到远（BFS 分层）；
-  // 问全链/链条（无方向）→按因果时序 A→B→C 全序返回。锚点只取 Top1
-  // （意图词已在 parseQuery 剥离，锚点不再被链另一端带偏）；多锚点扩张会
-  // 把同一条链打乱顺序，Top1 无链时才依次试下一名。普通查询不触发。
-  const ancIntent = /根本原因|源头|起因|上游|为什么|原因/.test(q);
-  const descIntent = /最终|后果|导致|下游|结果|影响/.test(q);
-  const chainIntent = /因果|链条|全链|链路/.test(q);
-  if ((ancIntent || descIntent || chainIntent) && scored.length) {
-    const wantAnc = ancIntent || (chainIntent && !descIntent);
-    const wantDesc = descIntent || (chainIntent && !ancIntent);
-    const fullOrder = wantAnc && wantDesc; // 全链：时序全序
-    const nodeById = corpus.byId;
-    const kidsOf = corpus.childrenOf;
-    const directById = new Map(scored.map(x => [x.id, x]));
-    let ordered = null, anchorUsed = null;
-    for (const anchor of scored.slice(0, 5)) {
-      const ancestors = []; // 近→远
-      if (wantAnc) {
-        let cur = anchor; const guard = new Set([anchor.id]);
-        while (cur?.parent && nodeById.has(cur.parent) && !guard.has(cur.parent)
-               && ancestors.length < 64) {
-          guard.add(cur.parent); ancestors.push(cur.parent);
-          cur = nodeById.get(cur.parent);
-        }
-      }
-      const descendants = []; // BFS 近→远，同层按创建时间
-      if (wantDesc) {
-        const queue = [[anchor.id, 0]], guard = new Set([anchor.id]);
-        while (queue.length && descendants.length < 256) {
-          const [id, hop] = queue.shift();
-          if (hop >= 64) continue;
-          for (const kid of kidsOf.get(id) || []) {
-            if (guard.has(kid)) continue;
-            guard.add(kid); descendants.push(kid); queue.push([kid, hop + 1]);
-          }
-        }
-      }
-      if (!ancestors.length && !descendants.length) continue; // 无链，试下一名
-      const hopOf = new Map([[anchor.id, 0]]);
-      ancestors.forEach((id, i) => hopOf.set(id, -(i + 1)));
-      descendants.forEach((id, i) => { if (!hopOf.has(id)) hopOf.set(id, i + 1); });
-      const mk = id => {
-        const direct = directById.get(id), hop = hopOf.get(id) || 0;
-        const base = direct || { ...nodeById.get(id), bm25: 0, vec: 0, vecSrc: 'causal-chain' };
-        // rank 按离锚点跳数衰减，与返回顺序一致（直接命中节点原 rank 可能
-        // 跳变，消费者若按 rank 重排会打乱链序）；bm25/vec 保留原值供核查。
-        return { ...base, chainHop: hop,
-          rank: +(anchor.rank * Math.pow(0.98, Math.abs(hop))).toFixed(3) };
-      };
-      const seq = fullOrder
-        ? [...ancestors].reverse().concat(anchor.id, descendants)
-        : wantAnc ? [anchor.id, ...ancestors] : [anchor.id, ...descendants];
-      ordered = [...new Set(seq)].map(mk);
-      anchorUsed = anchor;
-      break;
-    }
-    if (ordered && ordered.length > 1) {
-      // 链长超过 limit 时保锚点与端点（问源头不能把源头截掉），其余按离锚点
-      // 近的优先填，选中后仍按意图顺序输出；非链直接命中只补剩余名额。
-      let chainPart = ordered;
-      if (ordered.length > limit) {
-        const keep = new Set([anchorUsed.id, ordered[0].id, ordered[ordered.length - 1].id]);
-        const byNear = [...ordered].sort((x, y) =>
-          Math.abs(x.chainHop || 0) - Math.abs(y.chainHop || 0));
-        for (const x of byNear) { if (keep.size >= limit) break; keep.add(x.id); }
-        chainPart = ordered.filter(x => keep.has(x.id));
-      }
-      const chainIds = new Set(chainPart.map(x => x.id));
-      scored = [...chainPart, ...scored.filter(x => !chainIds.has(x.id))];
-    }
-  }
-}
-if (mode !== 'bm25') scored = applyMistakes(q, scored, corpus, sessionIds, limit);
-scored = scored.slice(0, limit);
-recordSearchOutcome(scored, corpus);
-return scored;
-}
-// 异步版：先等真向量填充（配置了 embedding 提供商时），再检索；
-// 未配置/填充失败时与同步版一致走本地。HTTP 层接上 await 后首查即用真向量。
-async function searchMemoryAsync(q, limit = 8, sessionIds = null, mode = 'hybrid') {
-  if (mode !== 'bm25' && embeddingConfig()) {
-    const all = db.prepare('SELECT * FROM nodes ORDER BY created DESC LIMIT 4000').all();
-    const nodes = sessionIds ? all.filter(n => sessionIds.has(n.session_id)) : all;
-    await fillRemoteEmbeddings(q, nodes);
-  }
-  return searchMemory(q, limit, sessionIds, mode);
-}
-
-// SLC 记账尾段（层命中/预取真实命中/因果预取与加成计划）：JS 检索与
-// Rust 引擎检索共用同一口径，统计不因引擎切换而漂移。
+// SLC 记账尾段：层命中/预取真实命中/因果预取与加成计划。
 function recordSearchOutcome(scored, corpus) {
-for (const h of scored) if (slcStats.layerHits[h.layer] != null) slcStats.layerHits[h.layer]++;
-// 预取真实命中：此前预取的节点本次被实际返回，记一次并消费（防重复查询刷计数）
-const prefetchHitIds = scored.filter(h => slcPrefetch.has(h.id)).map(h => h.id);
-if (prefetchHitIds.length) {
-  slcStats.prefetchHits += prefetchHitIds.length;
-  slcStats.prefetchHitQueries++;
-  for (const id of prefetchHitIds) slcPrefetch.delete(id);
-}
-// 沿因果指针预取：Top3 命中的父/子节点进预取缓存（只沿因果，不按时间），
-// Top1 另带二跳邻居弱加成；本次已返回的节点不计入预取统计——它们已被
-// 检索到，之后再命中不算预测成功。加成强度按命中名次分档并随查询衰减。
-const byId = corpus.byId;
-const childrenOf = corpus.childrenOf;
-const resultIds = new Set(scored.map(h => h.id));
-const neighborsOf = id => {
-  const n = byId.get(id);
-  return [...(n?.parent && byId.has(n.parent) ? [n.parent] : []), ...(childrenOf.get(id) || [])];
-};
-const boostPlan = new Map(); // id -> w（取最强）
-const planBoost = (id, w) => { if ((boostPlan.get(id) || 0) < w) boostPlan.set(id, w); };
-scored.slice(0, 3).forEach((h, rankIdx) => {
-  const w = [1.12, 1.05, 1.03][rankIdx];
-  for (const id of neighborsOf(h.id)) planBoost(id, w);
-  if (rankIdx === 0) for (const id of neighborsOf(h.id))
-    for (const id2 of neighborsOf(id)) if (id2 !== h.id) planBoost(id2, 1.05);
-});
-for (const [id, w] of boostPlan) {
-  slcBoost.delete(id); slcBoost.set(id, { born: slcStats.queries, w });
-  if (!resultIds.has(id) && !slcPrefetch.has(id)) { // 统计：只记未返回的预测
-    slcPrefetch.set(id, { born: slcStats.queries });
-    slcStats.prefetchAdded++;
+  for (const h of scored) if (slcStats.layerHits[h.layer] != null) slcStats.layerHits[h.layer]++;
+  const prefetchHitIds = scored.filter(h => slcPrefetch.has(h.id)).map(h => h.id);
+  if (prefetchHitIds.length) {
+    slcStats.prefetchHits += prefetchHitIds.length;
+    slcStats.prefetchHitQueries++;
+    for (const id of prefetchHitIds) slcPrefetch.delete(id);
   }
+  const byId = corpus.byId;
+  const childrenOf = corpus.childrenOf;
+  const resultIds = new Set(scored.map(h => h.id));
+  const neighborsOf = id => {
+    const n = byId.get(id);
+    return [...(n?.parent && byId.has(n.parent) ? [n.parent] : []), ...(childrenOf.get(id) || [])];
+  };
+  const boostPlan = new Map();
+  const planBoost = (id, w) => { if ((boostPlan.get(id) || 0) < w) boostPlan.set(id, w); };
+  scored.slice(0, 3).forEach((h, rankIdx) => {
+    const w = [1.12, 1.05, 1.03][rankIdx];
+    for (const id of neighborsOf(h.id)) planBoost(id, w);
+    if (rankIdx === 0) for (const id of neighborsOf(h.id))
+      for (const id2 of neighborsOf(id)) if (id2 !== h.id) planBoost(id2, 1.05);
+  });
+  for (const [id, w] of boostPlan) {
+    slcBoost.delete(id); slcBoost.set(id, { born: slcStats.queries, w });
+    if (!resultIds.has(id) && !slcPrefetch.has(id)) {
+      slcPrefetch.set(id, { born: slcStats.queries });
+      slcStats.prefetchAdded++;
+    }
+  }
+  while (slcPrefetch.size > PREFETCH_MAX) {
+    slcPrefetch.delete(slcPrefetch.keys().next().value);
+    slcStats.prefetchExpired++;
+  }
+  while (slcBoost.size > PREFETCH_MAX) slcBoost.delete(slcBoost.keys().next().value);
 }
-while (slcPrefetch.size > PREFETCH_MAX) { // 超限逐出最旧，不整表清空
-  slcPrefetch.delete(slcPrefetch.keys().next().value);
-  slcStats.prefetchExpired++;
-}
-while (slcBoost.size > PREFETCH_MAX) slcBoost.delete(slcBoost.keys().next().value);
-}
-
-// Rust 记忆引擎接线：/api/memory/search 优先调 memchain-core 的
-// memory.search（传作用域内 nodes + 记错本 + query + SLC 加成/预取状态），
-// 失败/无核心/配置了远程 embedding 时降级 JS 并由路由标注 engine。
-// MEMCHAIN_MEMORY_ENGINE=js 可强制走 JS（排障/回滚开关）。
-// 返回 { results } 表示 Rust 成功；返回 { fallback: 原因 } 表示走 JS。
+// 记忆检索唯一路径：core memory.search（传作用域内 nodes + 记错本 +
+// query + SLC 加成/预取状态）。失败抛 503 人话错误，不降级 JS 副本。
+// 配置远程 embedding 时仍走 Rust 本地向量，结果标注 embedHint 待迁。
 async function searchMemoryViaRust(q, limit, sessionIds, mode) {
-  if (process.env.MEMCHAIN_MEMORY_ENGINE === 'js')
-    return { fallback: '已设置 MEMCHAIN_MEMORY_ENGINE=js，强制 JS 引擎' };
-  if (!coreBin()) return { fallback: '未找到 Rust 核心二进制，走 JS 引擎' };
-  if (mode !== 'bm25' && embeddingConfig())
-    return { fallback: '已配置远程 embedding，真向量路径走 JS 引擎' };
   const corpus = corpusOf(sessionIds);
   const qStr = String(q || '').slice(0, 8000);
   const limitNum = Number.isFinite(+limit) ? Math.max(0, Math.min(200, Math.floor(+limit))) : 8;
-  // 与 JS searchMemory 相同的记账时机：空查询/空库/limit=0 不计数；
-  // 其余 queries+1 后打分（加成按 +1 后的序号算，失败降级时不重复计数）
   const counted = !!(corpus.nodes.length && qStr && limitNum);
   const boosts = {};
   if (counted) for (const id of slcBoost.keys()) boosts[id] = boostOf(id, slcStats.queries + 1);
-  let r;
-  try {
-    r = await callCore({ op: 'memory.search', query: qStr, limit: limitNum, mode,
-      nodes: corpus.nodes, mistakes: listMistakes(),
-      sessionIds: sessionIds ? [...sessionIds] : null,
-      boosts, // 预取集按 JS 头部过期口径过滤（queries+1 时已超 TTL 的不算）
-      prefetchIds: [...slcPrefetch].filter(([, e]) =>
-        slcStats.queries + 1 - e.born <= PREFETCH_TTL_QUERIES).map(([id]) => id) }, 15000);
-  } catch (e) {
-    return { fallback: 'Rust 核心调用失败（' + e.message + '），已降级 JS 引擎' };
-  }
-  if (!r || !r.ok || !Array.isArray(r.results))
-    return { fallback: 'Rust 核心返回异常（' + ((r && r.error) || '无 results') + '），已降级 JS 引擎' };
+  const r = await callCoreOp({ op: 'memory.search', query: qStr, limit: limitNum, mode,
+    nodes: corpus.nodes, mistakes: listMistakes(),
+    sessionIds: sessionIds ? [...sessionIds] : null,
+    boosts,
+    prefetchIds: [...slcPrefetch].filter(([, e]) =>
+      slcStats.queries + 1 - e.born <= PREFETCH_TTL_QUERIES).map(([id]) => id) },
+    15000, '记忆检索');
+  if (!Array.isArray(r.results))
+    throw Object.assign(new Error('Rust 核心记忆检索返回异常（无 results），请安装最新版忆链安装包后重试'),
+      { status: 503, reason: 'core_outdated' });
   if (counted) {
     slcStats.queries++;
     for (const [id, e] of slcPrefetch)
       if (slcStats.queries - e.born > PREFETCH_TTL_QUERIES) { slcPrefetch.delete(id); slcStats.prefetchExpired++; }
     recordSearchOutcome(r.results, corpus);
   }
-  return { results: r.results };
+  const embedCfg = mode !== 'bm25' ? embeddingConfig() : null;
+  if (!embedCfg) return { results: r.results };
+  const embedHint = '已配置远程 embedding（' + embedCfg.provider + '/' + embedCfg.model +
+    '），远程向量待迁入 Rust 核心，本次走 Rust 本地向量（vecSrc=local）';
+  return { embedHint, results: r.results.map(x => ({ ...x, vecSrc: 'local', embedHint })) };
 }
 
 // ---------- 模型调用 ----------
@@ -1090,68 +432,18 @@ const i = String(s || '').indexOf(' / ');
 return i < 0? null: { providerId: s.slice(0, i), model: s.slice(i + 3)};
 }
 
-// ---------- 提示词优化：意图识别 + 槽位填充 + 结构化模板 ----------
-// 依据：任务型对话的意图/槽位框架（intent & slot filling）先把一句话拆成
-// 目标/背景/约束/输出四槽；结构化提示模板让模型少猜；有模型时再走一轮
-// Self-Refine（Madaan et al., NeurIPS 2023）：生成草稿→按清单自检→修订，
-// 只修一轮控成本。无模型时本地规则填槽，如实标注，不编造用户没说的信息。
-const PROMPT_INTENTS = [
-  ['改代码修错', /报错|bug|修复|改一下.*代码|调试|不运行|崩溃|异常/i, '先定位根因，再给可直接替换的修改，并说明验证方法'],
-  ['写代码', /写.*(代码|函数|脚本|程序|页面|接口)|实现|开发/i, '给出完整可运行代码，并说明用法与关键逻辑'],
-  ['翻译', /翻译|译成|translate/i, '只输出译文，术语准确，语气与原文一致'],
-  ['总结提炼', /总结|概括|提炼|摘要|归纳/, '先一句话结论，再分条列要点，不加原文没有的信息'],
-  ['写文档文案', /写.*(文章|文案|报告|方案|总结|通知|邮件|PPT|ppt|文档|简历)/, '结构完整、条理分明，可直接使用'],
-  ['做计划', /计划|安排|规划|步骤|怎么做|方案/, '按步骤列出，每步写清做什么、产出什么'],
-  ['解释答疑', /为什么|是什么|怎么理解|解释|区别|原理/, '先给结论，再用例子解释，避免空话'],
-  ['创作', /故事|诗|歌词|小说|创意|起名|名字/, '给出成品，并附一句创作思路'],
-];
-function analyzePrompt(text) {
-  const t = String(text || '').trim();
-  let intent = '完成任务', defaultOut = '直接给出结果，条理分明；不确定的地方明确标注';
-  for (const [name, re, out] of PROMPT_INTENTS) if (re.test(t)) { intent = name; defaultOut = out; break; }
-  const constraints = [];
-  for (const m of t.matchAll(/(?:不要|别|不能|禁止|避免)([^，。；;]{1,30})/g)) constraints.push('不要' + m[1].trim());
-  for (const m of t.matchAll(/(?:必须|一定要|务必|只能)([^，。；;]{1,30})/g)) constraints.push('必须' + m[1].trim());
-  const nums = [...t.matchAll(/\d+(?:\.\d+)?\s*(?:字|条|个|页|分钟|小时|秒|天|%|元|M|K|行|段|点)/g)].map(m => m[0].replace(/\s+/g, ''));
-  if (nums.length) constraints.push('数量/规格：' + [...new Set(nums)].join('、'));
-  if (/中文|汉语/.test(t)) constraints.push('用中文回答');
-  if (/英文|英语/.test(t) && intent !== '翻译') constraints.push('用英文回答');
-  let format = '';
-  if (/表格/.test(t)) format = '用表格呈现';
-  else if (/列表|分条|条目/.test(t)) format = '分条列出';
-  else if (/代码/.test(t) && intent.includes('代码')) format = '代码块给出完整代码';
-  else if (/json/i.test(t)) format = '输出 JSON';
-  else if (/markdown|md格式/i.test(t)) format = '用 Markdown 排版';
-  // 目标槽：去掉口语填充词，保留原意
-  const goal = t.replace(/^(帮我|麻烦|请你?|能不能|可以帮我|我想|我要|给我)\s*/, '')
-    .replace(/[。！!？?~～]+$/, '').trim() || t;
-  return { intent, goal, constraints: [...new Set(constraints)], format, defaultOut };
+// ---------- 提示词优化：core prompt.optimize（意图/槽位/结构化模板） ----------
+// JS 副本已删除；无模型时走 Rust 本地规则，有模型时路由再走 Self-Refine。
+async function localOptimizePrompt(text) {
+  const r = await callCoreOp({ op: 'prompt.optimize', text: String(text || '') }, 15000, '提示词优化');
+  if (!r.optimized)
+    throw Object.assign(new Error('Rust 核心提示词优化返回异常，请安装最新版忆链安装包后重试'),
+      { status: 503, reason: 'core_outdated' });
+  return { optimized: r.optimized, intent: r.intent || '完成任务',
+    goal: r.goal || r.slots?.goal || String(text || '').trim(),
+    constraints: r.constraints || r.slots?.constraints || [],
+    format: r.format || r.slots?.format || '' };
 }
-function localOptimizePrompt(text) {
-  const a = analyzePrompt(text);
-  const detail = {
-    '改代码修错': ['先复现并定位根因，不要只改表面症状', '给出可直接替换的完整修改，标注改了哪里、为什么', '说明验证方法：改完跑什么、看到什么算修好'],
-    '写代码': ['给出完整可运行代码，不要只给片段或伪代码', '说明用法、输入输出和关键逻辑', '考虑边界情况与报错处理'],
-    '翻译': ['只输出译文，不要解释', '专有名词、数字、格式与原文保持一致'],
-    '总结提炼': ['先一句话结论，再分条列要点', '只用原文信息，不添加原文没有的结论', '保留关键数字、名称和时间'],
-    '写文档文案': ['结构完整：开头点题、中间分段、结尾收束', '语言正式自然，可直接使用，不要空话套话'],
-    '做计划': ['按先后步骤列出，每步写清做什么、产出什么', '标出优先级和容易卡住的点及应对', '最后给一个可检查的完成标准'],
-    '解释答疑': ['先给结论，再解释原理', '用一个具体例子说明，避免空话', '指出常见误解或易混点'],
-    '创作': ['直接给出成品，不要只给思路', '附一句创作思路，方便继续改'],
-    '完成任务': ['先理解需求再动手，不确定的地方明确标注、不要编造', '给出可直接使用的结果，不要只给建议框架', '如有多种做法，先给推荐方案并说明理由'],
-  }[a.intent] || [];
-  const lines = [
-    `【目标】${a.goal}`,
-    `【背景】原始需求：「${String(text).trim()}」。如与本对话上下文有关，请结合上文已确认的信息；没有的信息不要编造，缺关键信息时先说明假设再继续。`,
-    `【具体要求】\n${detail.map((d,i)=>`${i+1}. ${d}`).join('\n')}`,
-    `【约束】${a.constraints.length ? a.constraints.join('；') : '无额外约束；保留原意和所有数字/名称，不添加没说过的事实'}`,
-    `【输出格式】${a.format ? a.format + '；' : ''}${a.defaultOut}`,
-    `【验收标准】结果能直接解决「${a.goal}」，且逐条满足上面的具体要求与约束。`,
-  ];
-  return { optimized: lines.join('\n'), ...a };
-}
-
-
 
 // ---------- 语音上下文偏置（contextual biasing / 热词） ----------
 // 依据：Whisper/OpenAI 转写 prompt 作前文上下文偏置专有名词拼写
@@ -1228,12 +520,19 @@ if ((g.members || []).includes(sessionId)) g.members.forEach(id => scope.add(id)
 return scope;
 }
 // ---------- 热更新 + 本地文件/命令（权限档控制） ----------
-// 热更新只替换 frontend/index.html + sidecar/server.mjs 两个代码文件，数据目录
-// （SQLite/凭据/备份）永不触碰，所以界面/功能/sidecar 更新都不需重装、不丢数据。
-// 链路纪律：多镜像择新 → 包 sha256 → 逐文件 sha256 → 语法+冒烟启动+版本确认 →
-// 全量备份落盘 → journal 原子落盘 → 逐文件 tmp+fsync+rename 原子替换 → 读回校验 →
-// 重启后以代码内 VERSION 确认生效；任一步失败保持/回滚旧版，坏版本退避去重不刷屏。
-const UPDATE_FILES = { 'frontend/index.html': join(root,'index.html'), 'sidecar/server.mjs': join(here,'server.mjs') };
+// 热更新文件集：sidecar/server.mjs + frontend-dist/**（React 构建产物），
+// 数据目录（SQLite/凭据/备份）永不触碰。落地/备份/journal/回滚/冒烟已迁
+// Rust core 的 update.apply/rollback/recover，sidecar 只做多镜像择新、
+// 包下载校验与 kv 落点；旧包 frontend/index.html 仍在白名单兼容落地。
+const UPDATE_LEGACY_FILES = new Set(['frontend/index.html', 'sidecar/server.mjs']);
+function isUpdateRel(rel) {
+  if (typeof rel !== 'string' || !rel || rel.includes('\\') || rel.startsWith('/')) return false;
+  if (UPDATE_LEGACY_FILES.has(rel)) return true;
+  if (!rel.startsWith('frontend-dist/')) return false;
+  const parts = rel.split('/');
+  return parts.length >= 2 && parts.every(p => p && p !== '.' && p !== '..' &&
+    /^[A-Za-z0-9._-]+$/.test(p));
+}
 const SEMVER_RE = /^\d+\.\d+\.\d+$/;
 const SHA_RE = /^[0-9a-f]{64}$/i;
 const updateDisabled = () => process.env.MEMCHAIN_DISABLE_UPDATE === '1';
@@ -1298,7 +597,7 @@ function validateManifest(m){
     const entries=Object.entries(m.files);
     if(!entries.length) throw new Error('更新源返回内容不对（manifest 文件清单为空）');
     for(const [rel,f] of entries){
-      if(!UPDATE_FILES[rel]) throw new Error('更新源返回内容不对（manifest 含不允许的文件：'+rel+'）');
+      if(!isUpdateRel(rel)) throw new Error('更新源返回内容不对（manifest 含不允许的文件：'+rel+'）');
       if(!f||typeof f.url!=='string'||!SHA_RE.test(f.sha256||''))
         throw new Error('更新源返回内容不对（manifest 缺文件地址或 sha256：'+rel+'）');
     }
@@ -1461,246 +760,47 @@ function startUpdateLoop(){
     setTimeout(tick, Math.round(delay*(0.9+Math.random()*0.2))); };
   setTimeout(tick, Math.min(3000,pollBase()));
 }
-// 原子落盘：同目录 tmp 写满+fsync 再 rename，崩溃/断电不留半截文件
-async function renameWithRetry(tmp,dest){
-  let lastErr=null;
-  for(let i=0;i<5;i++){ // Windows 文件占用/杀软扫描时 rename 会 EPERM/EBUSY
-    try{ await rename(tmp,dest); return; }
-    catch(e){ lastErr=e; await new Promise(r=>setTimeout(r,400*(i+1))); }
-  }
-  try{ await copyFile(tmp,dest); await rm(tmp,{force:true}); return; } // 兜底直接覆盖写
-  catch(e){ throw lastErr||e; }
+// 更新落地/回滚：core update.apply / update.rollback（校验、冒烟、备份、
+// journal、原子替换、读回验真都在 Rust）；kv 落点仍 sidecar 写，口径不变。
+// core 不可用/旧 core 无此 op → 503 core_outdated 提示重装，不假装成功。
+async function applyUpdate(pkg, opts = {}) {
+  if (applyBusy) throw Object.assign(new Error('已有更新正在进行，请稍候再试'), { status: 409 });
+  applyBusy = true;
+  try {
+    const cur = curVersion();
+    const r = await callCoreOp({ op: 'update.apply', pkg, currentVersion: cur,
+      allowDowngrade: !!opts.allowDowngrade, dataDir, appRoot,
+      nodePath: process.execPath }, 180000, '热更新落地');
+    const prevVersion = r.prevVersion ?? cur;
+    kvSet('prev-app-version', prevVersion);
+    kvSet('app-version', r.version);
+    kvSet('last-backup', r.backupDir || '');
+    if (r.needRestart) kvSet('update-pending', JSON.stringify(
+      { version: r.version, prevVersion, backupDir: r.backupDir || '', at: r.at || Date.now() }));
+    else kvSet('update-pending', '');
+    return { version: r.version, prevVersion, files: r.files || [],
+      backupDir: r.backupDir || '', needRestart: !!r.needRestart,
+      confirmed: !!r.confirmed, at: r.at || Date.now() };
+  } finally { applyBusy = false; }
 }
-async function writeFileAtomic(dest,buf){
-  const tmp=dest+'.tmp-'+randomBytes(4).toString('hex');
-  const fh=await open(tmp,'w');
-  try{ await fh.writeFile(buf); await fh.sync(); }finally{ await fh.close(); }
-  try{ await renameWithRetry(tmp,dest); }
-  catch(e){ await rm(tmp,{force:true}).catch(()=>{}); throw e; }
-}
-const fileSha=async p=>createHash('sha256').update(await readFile(p)).digest('hex');
-// 按备份清单恢复并逐文件验 sha；任一失败抛错（调用方保留 journal 待下次启动重试）
-async function restoreFromBackup(backupDir,metaFiles){
-  for(const f of metaFiles){
-    const dest=UPDATE_FILES[f.rel];
-    if(!dest) throw new Error('备份清单含不允许的文件：'+f.rel);
-    if(f.existed===false){ await rm(dest,{force:true}); continue; }
-    const src=join(backupDir,f.rel);
-    const buf=await readFile(src); // 备份缺失直接抛错，不假装回滚成功
-    if(f.sha256&&createHash('sha256').update(buf).digest('hex')!==f.sha256)
-      throw new Error('备份文件校验失败：'+f.rel);
-    await mkdir(dirname(dest),{recursive:true});
-    await writeFileAtomic(dest,buf);
-    if(f.sha256&&await fileSha(dest)!==f.sha256)
-      throw new Error('回滚后校验失败：'+f.rel);
-  }
-}
-// sidecar 冒烟：新代码先在隔离数据目录真启动一次，health 起来且代码版本与包一致才允许落地。
-// 只查语法挡不住顶层抛错/版本忘改——那种包装上就起不来、还得重装，正是热更新要避免的。
-async function smokeTestSidecar(buf,pkgVersion){
-  const tag=randomBytes(4).toString('hex');
-  const tmp=join(dataDir,'.update-check-'+tag+'.mjs');
-  const smokeDir=join(dataDir,'.update-smoke-'+tag);
-  await writeFile(tmp,buf);
-  try{
-    const chk=await new Promise(r=>{const c=spawn(process.execPath,['--check',tmp]);
-      let e='';c.stderr.on('data',d=>e+=d);c.on('close',code=>r({code,e}))});
-    if(chk.code!==0)
-      throw Object.assign(new Error('新版服务代码语法错误，已拒绝：'+chk.e.slice(0,200)),{status:400});
-    await mkdir(join(smokeDir,'ws'),{recursive:true});
-    let lastErr='';
-    for(let attempt=0;attempt<2;attempt++){
-      const smokePort=20000+randomInt(20000);
-      const child=spawn(process.execPath,[tmp],{stdio:['ignore','pipe','pipe'],env:{...process.env,
-        MEMCHAIN_PORT:String(smokePort),MEMCHAIN_DATA_DIR:smokeDir,
-        MEMCHAIN_WORKSPACE:join(smokeDir,'ws'),MEMCHAIN_DISABLE_UPDATE:'1',
-        MEMCHAIN_SUPERVISED:'',MEMCHAIN_INSTANCE:'update-smoke'}});
-      let errOut=''; child.stderr.on('data',d=>errOut=(errOut+d).slice(-2000));
-      child.stdout.on('data',()=>{});
-      const exited=new Promise(r=>child.on('close',code=>r(code)));
-      try{
-        const deadline=Date.now()+10000;
-        while(Date.now()<deadline){
-          const code=await Promise.race([exited,new Promise(r=>setTimeout(()=>r(null),200))]);
-          if(code!==null) throw new Error('新版服务冒烟启动失败（退出码 '+code+'），已拒绝更新：'+errOut.trim().slice(-300));
-          try{
-            const r=await fetch('http://127.0.0.1:'+smokePort+'/api/health',
-              {signal:AbortSignal.timeout(1000)});
-            if(r.ok){
-              const h=await r.json();
-              if(h.codeVersion!==pkgVersion)
-                throw Object.assign(new Error('新版服务版本确认失败（包版本 '+pkgVersion+
-                  '，代码内版本 '+(h.codeVersion||'无')+'，发布时忘改 VERSION？），已拒绝更新'),{status:400});
-              return; // 冒烟通过
-            }
-          }catch(e){ if(e.status) throw e; /* 还没起来，继续等 */ }
-        }
-        throw new Error('新版服务冒烟启动超时（10 秒 health 未响应），已拒绝更新');
-      }catch(e){
-        lastErr=e.message;
-        if(e.status) throw e;
-        if(!/EADDRINUSE|端口 .* 已被占用/.test(lastErr)) throw Object.assign(e,{status:400});
-        // 端口撞车换一个重试
-      }finally{ try{ child.kill(); }catch{} }
-    }
-    throw Object.assign(new Error(lastErr),{status:400});
-  }finally{
-    await rm(tmp,{force:true}).catch(()=>{});
-    await rm(smokeDir,{recursive:true,force:true}).catch(()=>{});
-  }
-}
-async function applyUpdate(pkg,opts={}){
-  // 并发去重：自动轮与手动点更新撞车时只跑一个，另一个明确报忙，不交错写文件
-  if(applyBusy) throw Object.assign(new Error('已有更新正在进行，请稍候再试'),{status:409});
-  applyBusy=true;
-  try{ return await applyUpdateInner(pkg,opts); }
-  finally{ applyBusy=false; }
-}
-async function applyUpdateInner(pkg,opts){
-  // pkg: {version, files:{path:{content(base64或utf8),encoding,sha256}}}
-  if(!pkg||!SEMVER_RE.test(pkg.version||''))
-    throw Object.assign(new Error('更新包版本号不合法，已拒绝更新'),{status:400});
-  const cur=curVersion();
-  if(cmpVer(pkg.version,cur)<0&&!opts.allowDowngrade)
-    throw Object.assign(new Error('更新包版本 '+pkg.version+' 低于当前 '+cur+'，不降级（回滚请用回滚功能）'),{status:400});
-  const entries=Object.entries(pkg.files||{});
-  if(!entries.length) throw Object.assign(new Error('更新包为空'),{status:400});
-  const staged=[];
-  for(const [rel,f] of entries){
-    const dest=UPDATE_FILES[rel];
-    if(!dest) throw Object.assign(new Error('更新包含不允许的文件：'+rel),{status:400});
-    if(!f||typeof f.content!=='string')
-      throw Object.assign(new Error(rel+' 内容缺失，已拒绝更新'),{status:400});
-    const enc=f.encoding||'utf8';
-    if(enc!=='base64'&&enc!=='utf8')
-      throw Object.assign(new Error(rel+' 编码不合法（'+enc+'），已拒绝更新'),{status:400});
-    if(enc==='base64'&&!/^[A-Za-z0-9+/]+={0,2}$/.test(f.content.replace(/\s/g,'')))
-      throw Object.assign(new Error(rel+' 内容不是合法 base64，已拒绝更新'),{status:400});
-    const buf=Buffer.from(f.content,enc);
-    if(!buf.length||buf.length>(12<<20))
-      throw Object.assign(new Error(rel+' 大小不合法（'+buf.length+' 字节），已拒绝更新'),{status:400});
-    const digest=createHash('sha256').update(buf).digest('hex');
-    if(!SHA_RE.test(f.sha256||'')||digest!==f.sha256.toLowerCase())
-      throw Object.assign(new Error(rel+' 校验失败（缺 sha256 或不一致），已拒绝更新'),{status:400});
-    if(rel==='frontend/index.html'){
-      const html=buf.toString('utf8');
-      if(!/<html[\s>]/i.test(html)||!/<\/html>/i.test(html))
-        throw Object.assign(new Error('新版界面文件不完整（缺 html 结构），已拒绝更新'),{status:400});
-    }
-    staged.push({rel,dest,buf,digest});
-  }
-  // sidecar 语法+冒烟+版本确认，坏包不落地
-  for(const st of staged) if(st.rel==='sidecar/server.mjs')
-    await smokeTestSidecar(st.buf,pkg.version);
-  // 先全量备份并验真，再写 journal，最后才替换——顺序反了崩溃时会拿半截备份覆盖好文件
-  const backupDir=join(dataDir,'backup-'+Date.now()+'-'+randomBytes(3).toString('hex'));
-  await mkdir(backupDir,{recursive:true});
-  const metaFiles=[];
-  for(const st of staged){
-    const existed=existsSync(st.dest);
-    let origSha=null;
-    if(existed){
-      origSha=await fileSha(st.dest);
-      await mkdir(join(backupDir,dirname(st.rel)),{recursive:true});
-      await copyFile(st.dest,join(backupDir,st.rel));
-      if(await fileSha(join(backupDir,st.rel))!==origSha)
-        throw Object.assign(new Error('备份 '+st.rel+' 校验失败，已取消更新（旧版未动）'),{status:500});
-    }
-    metaFiles.push({rel:st.rel,existed,sha256:origSha});
-  }
-  const meta={version:pkg.version,prevVersion:cur,at:Date.now(),files:metaFiles};
-  await writeFileAtomic(join(backupDir,'backup-meta.json'),Buffer.from(JSON.stringify(meta)));
-  // 更新事务 journal：崩溃在替换中途时下次启动按 journal 回滚，避免新旧混合
-  const journalPath=join(dataDir,'update-journal.json');
-  await writeFileAtomic(journalPath,Buffer.from(JSON.stringify(
-    {version:pkg.version,prevVersion:cur,backupDir,files:staged.map(x=>x.rel),meta:metaFiles,at:Date.now()})));
-  try{
-    for(const st of staged){
-      await mkdir(dirname(st.dest),{recursive:true});
-      await writeFileAtomic(st.dest,st.buf);
-      if(await fileSha(st.dest)!==st.digest)
-        throw new Error(st.rel+' 替换后校验失败');
-    }
-  }catch(e){ // 回滚并验真；回滚也失败则保留 journal，下次启动继续回滚
-    try{
-      await restoreFromBackup(backupDir,metaFiles);
-      await rm(journalPath,{force:true});
-    }catch(re){
-      throw Object.assign(new Error('更新失败且回滚未完成（已保留恢复记录，重启软件将自动回滚）：'+re.message),{status:500});
-    }
-    throw Object.assign(new Error('更新失败已回滚旧版：'+e.message),{status:500});
-  }
-  const needRestart=staged.some(x=>x.rel==='sidecar/server.mjs');
-  kvSet('prev-app-version',cur);
-  kvSet('app-version',pkg.version);
-  kvSet('last-backup',backupDir);
-  // 重启后版本确认：新进程起来且代码 VERSION 对上才算真生效（见启动处确认逻辑）；
-  // 纯界面更新读回校验已确认，不需重启。
-  if(needRestart) kvSet('update-pending',JSON.stringify(
-    {version:pkg.version,prevVersion:cur,backupDir,at:Date.now()}));
-  else kvSet('update-pending','');
-  await rm(journalPath,{force:true}).catch(()=>{});
-  pruneOldBackups(backupDir).catch(()=>{});
-  return {version:pkg.version,files:staged.map(x=>x.rel),backupDir,
-    needRestart,confirmed:!needRestart};
-}
-// 备份轮转：只留最近 3 份（回滚只需最新一份），多轮更新不无限占盘；
-// journal 引用的备份永不删（中断恢复还要用）。
-async function pruneOldBackups(keepDir){
-  const keep=new Set([keepDir]);
-  try{
-    const j=JSON.parse(await readFile(join(dataDir,'update-journal.json'),'utf8'));
-    if(j.backupDir) keep.add(j.backupDir);
-  }catch{}
-  const names=(await readdir(dataDir)).filter(n=>n.startsWith('backup-'));
-  const dirs=[];
-  for(const n of names){
-    const full=join(dataDir,n);
-    const st=await stat(full).catch(()=>null);
-    if(st?.isDirectory()) dirs.push({full,mtime:st.mtimeMs});
-  }
-  dirs.sort((a,b)=>b.mtime-a.mtime);
-  let kept=0;
-  for(const d of dirs){
-    if(keep.has(d.full)){ kept++; continue; }
-    if(++kept>3) await rm(d.full,{recursive:true,force:true}).catch(()=>{});
-  }
-}
-// 手动回滚：按备份清单恢复+验真后才改版本号；一次性（回滚后备份作废），
-// 防止二次回滚把钉住版本改低、自动更新又把坏版装回来。想再装回走手动检查更新。
-async function rollbackUpdate(){
-  if(applyBusy) throw Object.assign(new Error('已有更新正在进行，请稍候再试'),{status:409});
-  const dir=kvGet('last-backup');
-  if(!dir) throw Object.assign(new Error('没有可回滚的备份'),{status:400});
-  let meta=null;
-  try{ meta=JSON.parse(await readFile(join(dir,'backup-meta.json'),'utf8')); }catch{}
-  let metaFiles,prevVersion;
-  if(meta?.files?.length){ metaFiles=meta.files; prevVersion=meta.prevVersion; }
-  else{ // 旧版备份无清单：以备份目录里实际存在的文件为准，sha 现算现验
-    metaFiles=[];
-    for(const rel of Object.keys(UPDATE_FILES)){
-      const p=join(dir,rel);
-      if(existsSync(p)) metaFiles.push({rel,existed:true,sha256:await fileSha(p)});
-    }
-    prevVersion=kvGet('prev-app-version');
-    if(!metaFiles.length)
-      throw Object.assign(new Error('备份已损坏或不存在，无法回滚（当前版本未动）'),{status:400});
-  }
-  applyBusy=true;
-  try{
-    const fromVersion=curVersion();
-    await restoreFromBackup(dir,metaFiles);
-    const target=prevVersion||VERSION;
-    // 钉住被回滚掉的版本，不自动装回；之后发布更高版仍会自动更新
-    kvSet('update-ignore-version',cmpVer(fromVersion,target)>0?fromVersion:'');
-    kvSet('app-version',target);
-    kvSet('prev-app-version','');
-    kvSet('last-backup','');
-    kvSet('update-pending','');
-    kvSet('update-failed','');
-    return {version:target,fromVersion,
-      needRestart:metaFiles.some(f=>f.rel==='sidecar/server.mjs')};
-  }finally{ applyBusy=false; }
+async function rollbackUpdate() {
+  if (applyBusy) throw Object.assign(new Error('已有更新正在进行，请稍候再试'), { status: 409 });
+  const dir = kvGet('last-backup');
+  if (!dir) throw Object.assign(new Error('没有可回滚的备份'), { status: 400 });
+  applyBusy = true;
+  try {
+    const r = await callCoreOp({ op: 'update.rollback', lastBackupDir: dir,
+      currentVersion: curVersion(), prevVersion: kvGet('prev-app-version') || '',
+      codeVersion: VERSION, appRoot }, 120000, '更新回滚');
+    kvSet('update-ignore-version', r.ignoreVersion ?? '');
+    kvSet('app-version', r.version);
+    kvSet('prev-app-version', '');
+    kvSet('last-backup', '');
+    kvSet('update-pending', '');
+    kvSet('update-failed', '');
+    return { version: r.version, fromVersion: r.fromVersion,
+      needRestart: !!r.needRestart, ignoreVersion: r.ignoreVersion ?? '' };
+  } finally { applyBusy = false; }
 }
 function restartSelf(){
   // 壳监管模式：直接退出，由壳看门狗拉起新版（避免自重启进程与壳监管冲突/双进程占端口）
@@ -1715,12 +815,17 @@ function restartSelf(){
 }
 const permMode=()=>kvGet('perm-mode')||'workspace';
 // ---------- Rust 核心（memchain-core）接入 ----------
-// 文件/执行/沙箱与记忆检索优先由 Rust 核心把关；二进制不存在时 JS 降级，health.core 如实标注。
+// 文件/执行/沙箱/记忆/更新由 Rust 核心把关；health.core 如实标注核心是否就绪。
 function coreBin() {
 const exe = process.platform === 'win32' ? 'memchain-core.exe' : 'memchain-core';
 // workspace 化后开发构建产物在根 target/release，排在旧 memchain-core/target
 // 之前，避免陈旧二进制遮蔽新核心；打包形态仍认 core/ 与 sidecar 同目录。
-const cands = [dunce(process.env.MEMCHAIN_CORE_BIN),
+// 显式指定 MEMCHAIN_CORE_BIN 即权威：指错就如实无核心，不悄悄换别的二进制
+if (process.env.MEMCHAIN_CORE_BIN) {
+  const pinned = dunce(process.env.MEMCHAIN_CORE_BIN);
+  return existsSync(pinned) ? pinned : null;
+}
+const cands = [
   join(here, '..', 'target', 'release', exe),
   join(here, '..', 'memchain-core', 'target', 'release', exe),
   join(here, '..', 'core', exe), join(here, exe)].filter(Boolean);
@@ -1935,7 +1040,7 @@ return await coreRoute(res, 'nodes.delete', { id: decodeURIComponent(nodeMatch[1
 if (path === '/api/memory/extract' && req.method === 'POST') {
 const { sessionId} = await bodyJson(req);
 if (!sessionId) return json(res, 400, { ok: false, hint: '缺 sessionId'});
-const made = extractNodes(sessionId);
+const made = await extractNodes(sessionId);
 return json(res, 200, { ok: true, created: made.length, nodes: made});
 }
 // 语义修改记忆：有模型走大模型按指令改写；无模型本地规则降级并如实标注 engine
@@ -1979,8 +1084,8 @@ const b = await bodyJson(req);
 const text = String(b.text || '').trim();
 if (!text) return json(res, 400, { ok: false, hint: '先在输入框写一句需求，再点优化' });
 if (text.length > 4000) return json(res, 400, { ok: false, hint: '内容太长，先缩短到 4000 字以内再优化' });
-const local = localOptimizePrompt(text);
-let engine = 'local-rules', note = '本地规则结构化（无模型），优化结果可编辑后再发送';
+const local = await localOptimizePrompt(text);
+let engine = 'local-rules', note = 'Rust 本地规则结构化（无模型），优化结果可编辑后再发送';
 let optimized = local.optimized;
 const slot = b.providerId && b.model ? { providerId: b.providerId, model: b.model } : parseSlot(b.slot);
 if (slot?.providerId && slot?.model) {
@@ -2060,7 +1165,7 @@ if (engine === 'local-rules') {
   if (/突破/.test(instruction)) { next.kind = 'TAG 突破点'; if (!tags.includes('突破')) tags.unshift('突破'); changed = true; }
   if (!changed) return json(res, 422, { ok: false, engine, hint: '本地规则没听懂这条指令。试试「把X改成Y」「补充：…」，或在下方选一个模型做语义修改' });
   next.body = body;
-  next.title = summarizeNode(body, 'user').title;
+  next.title = (await summarizeViaCore(body, 'user')).title || next.title;
 }
 const mistake = recordEditMistake(node, next.body,
   engine === 'model' ? '语义修改（大模型）' : '语义修改（本地规则）');
@@ -2089,12 +1194,10 @@ const q = url.searchParams.get('q') || '';
 const limit = url.searchParams.get('limit') ?? 8;
 const scope = sid ? memoryScopeOf(sid) : null;
 const mode = url.searchParams.get('mode') || 'hybrid';
-// 优先 Rust 记忆引擎（memchain-memory），失败降级 JS；engine 如实标注，
-// results 契约不变（节点字段 + rank/bm25/vec/vecSrc 及可选标注）。
+// 唯一路径 Rust 记忆引擎；失败 503 人话错误（见 callCoreOp），不降级 JS。
 const rust = await searchMemoryViaRust(q, limit, scope, mode);
-if (rust.results) return json(res, 200, { ok: true, engine: 'rust', results: rust.results });
-return json(res, 200, { ok: true, engine: 'js', engineNote: rust.fallback,
-  results: await searchMemoryAsync(q, limit, scope, mode)});
+return json(res, 200, { ok: true, engine: 'rust', results: rust.results,
+  ...(rust.embedHint ? { embedHint: rust.embedHint } : {}) });
 }
 // SLC 状态与降级回收：L1 近期原文 / L2 摘要 / L3 索引；预算超限时先清 RAG、再压 L1 远端、最后压 L2
 if (path === '/api/memory/slc' && req.method === 'GET') {
@@ -2215,8 +1318,7 @@ const lastUser = [...b.messages].reverse().find(m => m.role === 'user');
 let hits = [];
 if (lastUser) {
   const scope = memoryScopeOf(b.sessionId);
-  const rust = await searchMemoryViaRust(lastUser.content, 5, scope, 'hybrid');
-  hits = rust.results || await searchMemoryAsync(lastUser.content, 5, scope);
+  hits = (await searchMemoryViaRust(lastUser.content, 5, scope, 'hybrid')).results;
 }
 if (hits.length) {
 const capOf = layer => layer === 'L1' ? 800 : layer === 'L2' ? 240 : 80;
@@ -2560,55 +1662,78 @@ if (path === '/api/team/mirror' && req.method === 'POST') {
     members: d.members, memberId: joinD.memberId });
 }
 
-// --- 静态前端 ---
-// React TS 新前端（逐步替代单文件）：/react/ 提供 frontend-dist 构建产物
-if (path === '/react' || path.startsWith('/react/')) {
-  const rel = path === '/react' ? 'index.html' : path.slice('/react/'.length) || 'index.html';
-  const distRoot = join(here, '..', 'frontend-dist');
-  const fp = join(distRoot, rel);
-  if (!fp.startsWith(distRoot)) return json(res, 403, { ok:false, hint:'路径不允许' });
-  try { const buf = await readFile(fp);
-    const ct = fp.endsWith('.html')?'text/html; charset=utf-8':fp.endsWith('.js')?'text/javascript':fp.endsWith('.css')?'text/css':'application/octet-stream';
-    res.writeHead(200, {'content-type':ct,'cache-control':'no-store'}); return res.end(buf);
-  } catch { return json(res, 404, { ok:false, hint:'React 前端未构建（frontend-dist 缺失），单文件界面仍在 /' }); }
+// --- 静态前端：React 构建产物 frontend-dist 为默认界面 ---
+// / 与 /index.html 发 frontend-dist/index.html，/assets/* 发 dist 资产，
+// 其余 GET 非 /api/ 路径按 dist 内文件精确发（防穿越、正确 MIME）；
+// /react/ 旧入口重定向兼容。dist 缺失回人话 503 页，不白屏。
+const DIST_MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8',
+  '.mjs': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8', '.map': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml', '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg',
+  '.gif': 'image/gif', '.ico': 'image/x-icon', '.webp': 'image/webp',
+  '.woff': 'font/woff', '.woff2': 'font/woff2', '.ttf': 'font/ttf',
+  '.txt': 'text/plain; charset=utf-8', '.webmanifest': 'application/manifest+json' };
+function distMissing(res) {
+  res.writeHead(503, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
+  return res.end('<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">' +
+    '<title>忆链 MemChain</title></head><body style="font-family:system-ui,sans-serif;' +
+    'padding:48px;line-height:1.8;color:#111"><h1>界面文件还没就绪</h1>' +
+    '<p>React 界面构建产物（frontend-dist）缺失，本地服务本身是好的，数据没有丢。</p>' +
+    '<p>请安装最新版忆链安装包，或等热更新把界面文件补齐后刷新这一页。</p>' +
+    '<p><a href="/">刷新重试</a></p></body></html>');
 }
-if (path === '/' || path === '/index.html') {
-const html = await readFile(join(root, 'index.html'));
-res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store'});
-return res.end(html);
+async function serveDist(res, rel) {
+  let decoded;
+  try { decoded = decodeURIComponent(rel); } catch { return json(res, 400, { ok: false, hint: '路径不允许' }); }
+  if (!decoded || decoded.includes('\\') || decoded.includes('\0') ||
+      decoded.split('/').some(p => p === '..' || p === '.'))
+    return json(res, 403, { ok: false, hint: '路径不允许' });
+  const fp = resolve(frontendDistRoot, decoded);
+  const inside = relative(frontendDistRoot, fp);
+  if (!inside || inside.startsWith('..') || isAbsolute(inside))
+    return json(res, 403, { ok: false, hint: '路径不允许' });
+  let buf;
+  try { buf = await readFile(fp); }
+  catch {
+    if (decoded === 'index.html') return distMissing(res);
+    return json(res, 404, { ok: false, hint: '界面文件不存在：' + decoded + '（可能热更新还没补齐，刷新或稍后再试）' });
+  }
+  const dot = decoded.lastIndexOf('.');
+  const ct = DIST_MIME[dot >= 0 ? decoded.slice(dot).toLowerCase() : ''] || 'application/octet-stream';
+  const cache = decoded === 'index.html' || decoded.endsWith('.html')
+    ? 'no-store' : 'public, max-age=31536000, immutable';
+  res.writeHead(200, { 'content-type': ct, 'cache-control': cache });
+  return res.end(buf);
 }
+if (path === '/react' || path === '/react/' || path.startsWith('/react/')) {
+  const target = path.startsWith('/react/assets/') ? path.slice('/react'.length) : '/';
+  res.writeHead(302, { location: target, 'cache-control': 'no-store' });
+  return res.end();
+}
+if (path === '/' || path === '/index.html') return await serveDist(res, 'index.html');
+if (req.method === 'GET' && !path.startsWith('/api/'))
+  return await serveDist(res, path.replace(/^\/+/, ''));
 return json(res, 404, { ok: false, hint: '接口不存在：' + path});
 } catch (e) {
-return json(res, e.status || 500, { ok: false, hint: e.message});
+return json(res, e.status || 500, { ok: false, hint: e.message, ...(e.reason ? { reason: e.reason } : {}) });
 }
 });
-// 更新事务恢复：上次更新中途崩溃（journal 还在）→ 按备份清单回滚并验真，避免新旧混合。
-// 回滚成功才删 journal、改版本号，并钉住中断的版本防自动轮立刻重装同一坏包；
-// 回滚失败保留 journal，下次启动继续回滚，绝不假装恢复。
+// 更新事务恢复：上次更新中途崩溃（journal 还在）→ core update.recover
+// 按备份清单回滚并验真；kv 落点仍 sidecar 写。core 太旧/恢复失败保留
+// journal 与人话事件，下次启动重试，绝不假装恢复。
 let journalRolledBackSidecar = false;
 try {
-  const jp = join(dataDir, 'update-journal.json');
-  if (existsSync(jp)) {
-    const j = JSON.parse(await readFile(jp, 'utf8'));
-    let metaFiles = Array.isArray(j.meta) && j.meta.length ? j.meta : null;
-    if (!metaFiles) { // 旧格式 journal 无清单：以备份目录实际文件为准
-      metaFiles = [];
-      for (const rel of j.files || []) {
-        const p = join(j.backupDir || '', rel);
-        if (UPDATE_FILES[rel] && existsSync(p))
-          metaFiles.push({ rel, existed: true, sha256: await fileSha(p) });
-      }
-    }
-    if (!metaFiles.length) throw new Error('journal 备份清单为空或备份文件缺失');
-    await restoreFromBackup(j.backupDir, metaFiles);
-    const prev = j.prevVersion || VERSION;
+  if (existsSync(join(dataDir, 'update-journal.json'))) {
+    const r = await callCoreOp({ op: 'update.recover', dataDir,
+      codeVersion: VERSION, appRoot }, 120000, '更新中断恢复');
+    if (!r.recovered) throw new Error('恢复记录还在但核心未完成回滚');
+    const prev = r.prevVersion || VERSION;
     kvSet('app-version', prev);
-    if (j.version && cmpVer(j.version, prev) > 0) kvSet('update-ignore-version', j.version);
+    if (r.ignoreVersion) kvSet('update-ignore-version', r.ignoreVersion);
     kvSet('prev-app-version', ''); kvSet('last-backup', ''); kvSet('update-pending', '');
     kvSet('update-event', JSON.stringify({ type: 'error',
       hint: '上次更新中途中断，已自动回滚到 ' + prev + '（中断版本已钉住，不会自动重装）', at: Date.now() }));
-    await rm(jp, { force: true });
-    journalRolledBackSidecar = metaFiles.some(f => f.rel === 'sidecar/server.mjs');
+    journalRolledBackSidecar = !!r.rolledBackSidecar;
     console.error('检测到未完成更新，已按 journal 回滚到', prev);
   }
 } catch (e) {

@@ -19,13 +19,14 @@ pub use exec::{
     apply_update, download_package, fetch_candidates, plain_update_error, prune_old_backups,
     recover_journal, resolve_url, restore_from_backup, rollback_update, smoke_test_sidecar,
     write_file_atomic, ApplyGate, ApplyOptions, ApplyOutcome, BackupMetaFile, Candidate, Fetcher,
-    JournalRecovery, PackageFile, ReqwestFetcher, RollbackOutcome, UpdateExecError, UpdatePackage,
-    UpdateTargets,
+    JournalRecovery, PackageFile, ReqwestFetcher, RollbackOutcome, SmokeFn, UpdateExecError,
+    UpdatePackage, UpdateTargets,
 };
 
 pub use manifest::{
-    check_package_version, is_valid_semver, is_valid_sha256_hex, parse_manifest, sha256_hex,
-    validate_manifest, verify_sha256, Manifest, ManifestError, ManifestFile, ALLOWED_UPDATE_FILES,
+    check_package_version, is_allowed_update_file, is_valid_semver, is_valid_sha256_hex,
+    parse_manifest, sha256_hex, validate_manifest, verify_sha256, Manifest, ManifestError,
+    ManifestFile, ALLOWED_UPDATE_EXTENSIONS, ALLOWED_UPDATE_FILES, FRONTEND_DIST_PREFIX,
 };
 pub use plan::{
     candidate_threshold, check_manual_apply, decide, is_backing_off, note_failure,

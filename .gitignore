@@ -12,3 +12,5 @@ dist-starter/workspace/*
 !dist-starter/workspace/.gitkeep
 app/node_modules/
 frontend-dist/
+!dist-starter/app/frontend-dist/
+!dist-starter/app/frontend-dist/**

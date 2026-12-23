@@ -1,6 +1,6 @@
 {
-  "version": "0.3.30",
-  "packageUrl": "package-0.3.30.json",
-  "sha256": "4e8d913bdfcae2b4c5c283aa29776d383b28101d8228facb63f222c0f39dcf13",
-  "notes": "chat/multi/voice/mail/skills/mcp/plugin迁Rust"
+  "version": "0.3.31",
+  "packageUrl": "package-0.3.31.json",
+  "sha256": "33a13fe19c1089fa66eb76b2b760c53f3b70fb837aa84baa99f91ea4724b1dd9",
+  "notes": "React切默认删单文件/update与记忆迁Rust"
 }

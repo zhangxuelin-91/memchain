@@ -327,7 +327,7 @@ fn spawn_sidecar(app: &tauri::AppHandle) -> Result<Child, String> {
             .map_err(|e| format!("无法创建数据目录 {}：{e}", data_root.join(sub).display()))?;
     }
     // 资源完整性校验：缺文件直接平实报错，不白屏
-    let frontend = res.join("frontend").join("index.html");
+    let frontend = res.join("frontend-dist").join("index.html");
     let server = res.join("sidecar").join("server.mjs");
     for (name, p) in [("界面文件", &frontend), ("本地服务", &server)] {
         if !p.exists() {
