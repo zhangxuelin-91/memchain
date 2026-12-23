@@ -121,7 +121,7 @@ const dataDir = resolve(dunce(process.env.MEMCHAIN_DATA_DIR) || join(here, '..',
 const dbPath = join(dataDir, 'memchain.db');
 const credPath = join(dataDir, 'credentials.json');
 const port = +(process.env.MEMCHAIN_PORT || 17890);
-const VERSION = '0.3.46';
+const VERSION = '0.3.47';
 // 默认工作区：壳传 MEMCHAIN_WORKSPACE=AppData/workspace 并预创建；
 // 无壳直跑时回退应用根 workspace。目录建不出来（被同名文件占、权限、
 // 只读安装目录）时退到数据目录下 workspace 再退用户目录，宁可换个
@@ -165,7 +165,7 @@ async function bodyJson(req, maxChars = 3e7) {
     }
   }
   const b = Buffer.concat(chunks).toString('utf8');
-  return b ? JSON.parse(b) : {};
+  if(!b) return {}; try { return JSON.parse(b); } catch { const e=new Error('请求内容格式不对，请刷新界面后重试'); e.status=400; throw e; }
 }
 
 // ---------- Rust 核心（memchain-core）长驻通道 ----------
@@ -561,6 +561,12 @@ const server = createServer({ maxHeaderSize: 65536 }, async (req, res) => {
         && !isLanAllowedRequest(method, path))
       return json(res, 403, { ok: false, reason: 'lan_forbidden',
         hint: '局域网只开放团队加入与同步（凭邀请码），其余功能只能在队长机本机使用' });
+    // DNS rebinding 防护：本机接口 Host 必须是本机名（局域网 team 除外）
+    if (path.startsWith('/api/') && !isLanAllowedRequest(method, path)) {
+      const host = String(req.headers.host||'').replace(/:\d+$/,'').replace(/^\[|\]$/g,'');
+      if (!['127.0.0.1','localhost','::1'].includes(host))
+        return json(res, 403, { ok:false, hint:'请求来源不允许' });
+    }
     // 防跨站请求：写操作必须带同源界面加的自定义头；跨站 Origin 直接拒
     if (path.startsWith('/api/') && method !== 'GET') {
       const origin = req.headers.origin;
@@ -572,7 +578,7 @@ const server = createServer({ maxHeaderSize: 65536 }, async (req, res) => {
     }
     if (path === '/api/health') {
       const { status, body } = await coreData('app.health',
-        { instance: process.env.MEMCHAIN_INSTANCE || '' }, { timeout: 10000 });
+        { instance: process.env.MEMCHAIN_INSTANCE || '' }, { timeout: 2500, channel: 'aux' });
       if (status === 200 && body.body)
         return json(res, 200, { ...body.body, workspace: workspaceRoot,
           pid: process.pid, core: true });
@@ -737,8 +743,8 @@ async function serveDist(res, rel) {
   }
   const dot = decoded.lastIndexOf('.');
   const ct = DIST_MIME[dot >= 0 ? decoded.slice(dot).toLowerCase() : ''] || 'application/octet-stream';
-  const cache = decoded === 'index.html' || decoded.endsWith('.html')
-    ? 'no-store' : 'public, max-age=31536000, immutable';
+  const hashed = /-[A-Za-z0-9_-]{8,}\.(js|css)$/.test(decoded);
+  const cache = decoded.endsWith('.html') ? 'no-store' : hashed ? 'public, max-age=31536000, immutable' : 'no-cache';
   res.writeHead(200, { 'content-type': ct, 'cache-control': cache });
   return res.end(buf);
 }
@@ -760,8 +766,9 @@ if (coreBin()) {
   }
 }
 startUpdateLoop(Math.min(3000, pollBaseMs), updateDisabled);
-setInterval(() => {
-  coreData('tasks.tick', {}, { timeout: 30000 }).catch(() => {});
+let tasksTickBusy=false;
+setInterval(() => { if(tasksTickBusy) return; tasksTickBusy=true;
+  coreData('tasks.tick', {}, { timeout: 30000 }).catch(() => {}).finally(()=>{tasksTickBusy=false;});
 }, 30_000);
 server.on('error', e => {
   if (e.code === 'EADDRINUSE') console.error(`端口 ${port} 已被占用：可能有旧的忆链进程残留，请关掉旧窗口/结束旧进程后重试。`);

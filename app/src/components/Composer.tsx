@@ -495,6 +495,9 @@ export default function Composer(p: ComposerProps) {
   const [sending, setSending] = useState(false);
   const doSend = async () => {
     if (sending) return;
+    if (voice.recording || voice.transcribing) { p.onNotice?.('还在录音/转写，等文字落框再发送'); return; }
+    if (attaching) { p.onNotice?.('附件还在读取，等读完再发送'); return; }
+    if (optimizing) { p.onNotice?.('提示词还在优化，等优化完确认后再发送'); return; }
     if (p.busy) { p.onNotice?.('上一条还在生成，等它回完再发（输入已保留）。'); return; }
     const snapshotText = text;
     const snapshotAtt = attachments;
@@ -893,7 +896,7 @@ export default function Composer(p: ComposerProps) {
               ? '停止生成（已收到的部分保留）'
               : sending ? '正在发送…'
               : p.sendKey === 'ctrl-enter' ? '发送（Ctrl+Enter）' : '发送（Enter）'}
-            className={sending ? 'busy' : ''}
+            className={sending ? 'busy' : ''} disabled={!p.busy && (sending || attaching || optimizing || voice.transcribing)}
             onClick={p.busy ? () => p.onStop?.() : send}
           >
             {p.busy ? (
@@ -931,6 +934,7 @@ export default function Composer(p: ComposerProps) {
             ? '确认还原（覆盖改动）' : '还原原文'}</button>
         </div>
       )}
+      {voice.transcribing && !voice.retryText && (<div id="voiceRetry" className="show" role="status"><span>语音转写中，文字马上填入输入框…</span></div>)}
       {voice.retryText && (
         <div id="voiceRetry" className="show">
           <span id="voiceRetryText">{voice.retryText}</span>

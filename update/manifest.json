@@ -1,8 +1,8 @@
 {
-  "version": "0.3.46",
-  "packageUrl": "package-0.3.46.json",
-  "sha256": "8fe425c8cec3b9f55c8f177a2da24a61cd66b8f5a418605bb3405ae5c8f269e6",
-  "notes": "反人类修复：附件不串对话/已发草稿不复活/输入框自适应高度/接口45秒超时不永久转圈/多智能体可停止/界面崩溃恢复页/生成中防删对话/菜单层级与中栏最小宽/core进程串话防护",
+  "version": "0.3.47",
+  "packageUrl": "package-0.3.47.json",
+  "sha256": "14b746432af09be30d426fc73cf6bdf35a78186863156ccb50eb7645b0932d55",
+  "notes": "反人类与可靠性：健康检查不排队误杀/转写附件优化中防误发/@引用全量可搜/三栏不撑出/目标入口常显/重新检测真按钮/任务定时不堆积/来源校验",
   "installer": {
     "version": "0.3.34",
     "url": "https://github.com/zhangxuelin-91/memchain/releases/download/v0.3.34/MemChain_0.3.34_x64-setup.exe",

@@ -31,7 +31,7 @@ aside{background:var(--panel);overflow-y:auto;overscroll-behavior:contain}
   .pill .pname{display:none}
 }
 /* v20: 三栏可调宽 + 对话框内模型/权限下拉 */
-main{display:grid;grid-template-columns:var(--lw,292px) minmax(360px,1fr) var(--rw,330px);height:calc(100dvh - 60px)}
+main{display:grid;grid-template-columns:var(--lw,292px) minmax(0,1fr) var(--rw,330px);height:calc(100dvh - 60px)}
 .resize-h{position:absolute;top:0;bottom:0;width:8px;cursor:col-resize;z-index:30}
 .resize-h:hover,.resize-h.drag{background:var(--chip)}
 #modelPill{padding:7px 12px;border-radius:99px;font-size:12.5px}

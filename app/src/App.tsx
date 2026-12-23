@@ -713,7 +713,7 @@ export default function App() {
             <p>{s.conn === 'online'
               ? `已连接 · 版本 ${s.health?.version ?? ''} · 记忆引擎 ${s.health?.core ? 'Rust 核心' : 'JS（Rust 核心未就绪）'}`
               : s.conn === 'checking' ? '正在连接…'
-              : '未连接：确认忆链本地服务已启动，或点下方重新检测'}</p></div>
+              : '未连接：确认忆链本地服务已启动，或点右侧重新检测'}</p></div><button className="btn-line" onClick={() => location.reload()}>重新检测</button>
         </div>
       </>
     ),
@@ -1043,17 +1043,17 @@ export default function App() {
             onSend={s.sendMessage}
             onRollback={s.rollbackLast}
             mentionItems={[
-              ...s.sessions.filter((x) => !x.archived).slice(0, 12).map((x) => ({
+              ...s.sessions.filter((x) => !x.archived).map((x) => ({
                 kind: 'session' as const, label: x.title, ref: x.id,
                 hint: x.id === s.activeId ? '当前对话' : undefined,
               })),
-              ...nodes.slice(0, 12).map((n) => ({
+              ...nodes.map((n) => ({
                 kind: 'node' as const, label: n.title, ref: n.id, hint: n.kind,
               })),
             ]}
             onLoadFileMentions={async () => {
               const d = await api.listFiles();
-              return d.files.filter((f) => !f.dir).slice(0, 30).map((f) => ({
+              return d.files.filter((f) => !f.dir).map((f) => ({
                 kind: 'file' as const, label: f.name, ref: f.name,
                 hint: '工作区文件',
               }));

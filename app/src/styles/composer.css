@@ -35,8 +35,8 @@
 }
 .ws-tools{display:none!important;gap:7px;margin:4px 0 10px}
 #planBtn,#skillBtn,#goalBtn{display:none!important}
-#goalBar{display:none}
-#goalBar.has-goal{display:flex}
+#goalBar{display:flex;opacity:.75}
+#goalBar.has-goal{opacity:1}
 .perm-sel{padding:7px 10px;border:1.5px solid var(--line);border-radius:99px;background:var(--panel);color:var(--ink);font:inherit;font-size:12.5px;font-weight:650;cursor:pointer}
 /* v21: 对话框只留附件/权限/模型下拉；DSH 式模型配置页 */
 #memToggle,#mcpBtn,#modelPill{display:none!important}
