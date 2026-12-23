@@ -1,8 +1,8 @@
 {
-  "version": "0.3.50",
-  "packageUrl": "package-0.3.50.json",
-  "sha256": "733a0ea01de41d5f442a14cfcfe0316d50c0958f4cb592afdc112988e8dd8426",
-  "notes": "热更新：密钥防发错家/回退确认/生成中标识/草稿防抖/设置焦点陷阱/sidecar分帧与超时对齐/版本真值",
+  "version": "0.3.51",
+  "packageUrl": "package-0.3.51.json",
+  "sha256": "732ec473885ce29623332f4a0739ef19caa782a9356e635fc206ab3fcf1e818a",
+  "notes": "热更新：权限/会话竞态序号、语义框按会话隔离、多智能体失效槽位清理、定时任务失败可见、壳版本对齐",
   "installer": {
     "version": "0.3.34",
     "url": "https://github.com/zhangxuelin-91/memchain/releases/download/v0.3.34/MemChain_0.3.34_x64-setup.exe",

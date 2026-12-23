@@ -9,6 +9,7 @@ import { FilesPane, PreviewPane, TasksPane, TrajectoryPane } from './RightPanes'
 export interface ScopeItem { name: string; desc: string; on: boolean }
 export interface RightPanelProps {
   tab: RightTab;
+  activeId?: string | null;
   nodes: MemoryNode[];
   models: ModelOption[];
   selectedNodeId?: string | null;
@@ -73,7 +74,7 @@ export default function RightPanel(p: RightPanelProps) {
               </div>
             </>
           )}
-          <SemanticEditBox
+          <SemanticEditBox key={p.activeId ?? 'none'}
             models={p.models} onSubmit={p.onSemanticEdit}
             selectedTitle={p.nodes.find((n) => n.id === p.selectedNodeId)?.title ?? null}
           />

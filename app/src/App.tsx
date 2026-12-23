@@ -1185,6 +1185,7 @@ export default function App() {
         </section>
         <RightPanel
           tab={s.rightTab}
+          activeId={s.activeId}
           nodes={nodes}
           models={s.models}
           selectedNodeId={s.selectedNodeId}

@@ -121,7 +121,7 @@ const dataDir = resolve(dunce(process.env.MEMCHAIN_DATA_DIR) || join(here, '..',
 const dbPath = join(dataDir, 'memchain.db');
 const credPath = join(dataDir, 'credentials.json');
 const port = +(process.env.MEMCHAIN_PORT || 17890);
-const VERSION = '0.3.50';
+const VERSION = '0.3.51';
 // 默认工作区：壳传 MEMCHAIN_WORKSPACE=AppData/workspace 并预创建；
 // 无壳直跑时回退应用根 workspace。目录建不出来（被同名文件占、权限、
 // 只读安装目录）时退到数据目录下 workspace 再退用户目录，宁可换个
@@ -880,7 +880,7 @@ if (coreBin()) {
 startUpdateLoop(Math.min(3000, pollBaseMs), updateDisabled);
 let tasksTickBusy=false;
 setInterval(() => { if(tasksTickBusy) return; tasksTickBusy=true;
-  coreData('tasks.tick', {}, { timeout: 30000 }).catch(() => {}).finally(()=>{tasksTickBusy=false;});
+  coreData('tasks.tick', {}, { timeout: 30000 }).catch(e => console.error('定时任务检查失败（核心可能太旧，需装新版安装包）：', e?.message||e)).finally(()=>{tasksTickBusy=false;});
 }, 30_000);
 server.on('error', e => {
   if (e.code === 'EADDRINUSE') console.error(`端口 ${port} 已被占用：可能有旧的忆链进程残留，请关掉旧窗口/结束旧进程后重试。`);

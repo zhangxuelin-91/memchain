@@ -37,6 +37,7 @@ const lsSet = (k: string, v: string | null) => {
     else localStorage.setItem(k, v);
   } catch { /* 隐私模式等存不了就算了，不挡主链路 */ }
 };
+let permSeq=0; let refreshSeq=0;
 const errText = (e: unknown) =>
   scrubVerbatimText(e instanceof Error ? e.message : String(e));
 
@@ -578,7 +579,9 @@ export const useAppStore = create<AppState>()((set, get) => {
 
     refreshSessions: async () => {
       if (get().conn !== 'online') return;
+      const seq = ++refreshSeq;
       const rows = await api.listSessions();
+      if (seq !== refreshSeq) return; // 旧快照不盖新状态
       // 保留已加载会话的消息/节点，只更新元信息与顺序
       const prev = new Map(get().sessions.map((s) => [s.id, s]));
       set({
@@ -597,7 +600,11 @@ export const useAppStore = create<AppState>()((set, get) => {
       const cur = get().modelId;
       const modelId = cur && models.some((m) => m.id === cur) ? cur : null;
       if (modelId !== cur) lsSet(LS.model, modelId);
-      set({ providers, models, modelId });
+      const multi = get().multi;
+      const slots = multi.slots.map((sl) => (sl && models.some((m) => m.id === sl) ? sl : null)) as typeof multi.slots;
+      const multiFixed = slots.some((sl, i) => sl !== multi.slots[i]) ? { ...multi, slots, enabled: multi.enabled && !!slots[0] } : multi;
+      if (multiFixed !== multi) { lsSet(LS.multi, JSON.stringify(multiFixed)); showNotice('多智能体里有模型已被删除，已清掉失效槽位'); }
+      set({ providers, models, modelId, multi: multiFixed });
     },
 
     setAccount: (email) => {
@@ -1308,11 +1315,13 @@ export const useAppStore = create<AppState>()((set, get) => {
       const prev = get().permission;
       if (mode === prev) return;
       set({ permission: mode });
+      const seq = ++permSeq;
       // 权限档由 sidecar 执行，必须真落库；失败回滚，不假装已切换
       api.setPerm(mode)
-        .then(() => showNotice(`权限：${mode === 'view' ? '仅可查看'
-          : mode === 'full' ? '完全权限' : '工作区内修改'}`))
+        .then(() => { if (seq !== permSeq) return; showNotice(`权限：${mode === 'view' ? '仅可查看'
+          : mode === 'full' ? '完全权限' : '工作区内修改'}`); })
         .catch((e) => {
+          if (seq !== permSeq) return;
           set({ permission: prev });
           showNotice(`权限没保存，已保持原档：${errText(e)}`);
         });
