@@ -4,8 +4,9 @@
 // - 会话/消息/节点走结构化接口；不 PUT /api/state（那是单文件前端镜像，
 //   拆表会按传入 sessions 删改消息，组件版数据不全时写它会丢数据）
 import type {
-  Health, MailConfig, McpServer, MemoryNode, Message, ModelOption,
+  FileList, Health, MailConfig, McpServer, MemoryNode, Message, ModelOption,
   PermissionMode, PluginInfo, Provider, Session, SkillInfo, SlcStatus,
+  TaskItem, TeamEvent,
 } from './types';
 
 export class ApiError extends Error {
@@ -276,7 +277,14 @@ export async function mirroredModelSlot(): Promise<string | null> {
   return typeof m === 'string' && m.includes(' / ') ? m : null;
 }
 
-export interface ChatTurn { role: 'user' | 'assistant'; content: string }
+export type ChatContentPart =
+  | { type: 'text'; text: string }
+  | { type: 'image_url'; image_url: { url: string } };
+export interface ChatTurn {
+  role: 'user' | 'assistant';
+  /** 纯文本，或多模态 part 数组（图片附件；sidecar 原样转发上游） */
+  content: string | ChatContentPart[];
+}
 
 /**
  * /api/chat 流式对话：sidecar 转发上游 OpenAI 兼容 SSE（data: {...delta}）。
@@ -555,7 +563,7 @@ export async function teamCreate(): Promise<{ code: string; hint: string }> {
 
 export interface TeamPull {
   seq: number; members: string[];
-  events: { seq: number; type: string; memberId?: string; at?: number }[];
+  events: TeamEvent[];
 }
 
 /** 队长侧：看本机房间成员与事件（房间在 sidecar 内存，重启即失效） */
@@ -633,4 +641,145 @@ export async function correctVoiceText(args: {
     context: args.context || undefined,
   });
   return str(d.text) || args.text;
+}
+
+// ---------- 回退 / 节点增删改（控制台图谱与回退按钮） ----------
+
+/**
+ * 回退截断：只保留前 keep 条消息，其余从 sidecar 删除（真删，刷新不回来）。
+ * keep 由界面按「最后一条用户消息下标」算；返回实际删除条数。
+ */
+export async function truncateMessages(
+  sessionId: string, keep: number,
+): Promise<{ removed: number; remaining: number }> {
+  const d = await api<{ removed: number; remaining: number }>(
+    `/api/sessions/${encodeURIComponent(sessionId)}/messages?keep=${keep}`,
+    { method: 'DELETE' },
+  );
+  return { removed: num(d.removed), remaining: num(d.remaining) };
+}
+
+/** 手动建节点（Hint 注入 / 子节点 / Intent / 目标，图谱控制台用） */
+export async function createNode(args: {
+  sessionId: string; title: string; body?: string; kind?: string;
+  parent?: string | null; tags?: string[]; keys?: string[];
+  layer?: string; score?: number;
+}): Promise<MemoryNode> {
+  const d = await post<{ node: Row }>('/api/memory/nodes', {
+    sessionId: args.sessionId, title: args.title, body: args.body ?? '',
+    kind: args.kind || '手动节点', parent: args.parent || undefined,
+    tags: args.tags ?? [], keys: args.keys ?? [],
+    layer: args.layer || 'L1', score: args.score ?? 60,
+  });
+  return toNode(d.node);
+}
+
+export async function patchNode(
+  id: string,
+  patch: Partial<{
+    title: string; body: string; kind: string; tags: string[];
+    keys: string[]; layer: string; score: number; parent: string | null;
+  }>,
+): Promise<MemoryNode> {
+  const d = await api<{ node: Row }>(
+    `/api/memory/nodes/${encodeURIComponent(id)}`,
+    { method: 'PATCH', body: JSON.stringify(patch) },
+  );
+  return toNode(d.node);
+}
+
+export async function deleteNode(id: string): Promise<void> {
+  await api(`/api/memory/nodes/${encodeURIComponent(id)}`, { method: 'DELETE' });
+}
+
+// ---------- 本地文件（右栏文件页 / @文件 引用 / 附件落盘，权限档由 sidecar 控） ----------
+
+export async function listFiles(path?: string): Promise<FileList> {
+  const d = await api<{
+    path: string; workspace: string; mode: string; files: Row[];
+  }>(`/api/files/list${path ? `?path=${encodeURIComponent(path)}` : ''}`);
+  return {
+    path: str(d.path), workspace: str(d.workspace), mode: str(d.mode),
+    files: (d.files ?? []).map((f) => ({
+      name: str(f.name), dir: !!f.dir, size: num(f.size), mtime: num(f.mtime),
+    })).sort((a, b) => Number(b.dir) - Number(a.dir)
+      || a.name.localeCompare(b.name, 'zh-CN')),
+  };
+}
+
+export async function readFile(path: string): Promise<{ path: string; size: number; content: string }> {
+  const d = await api<{ path: string; size: number; content: string }>(
+    `/api/files/read?path=${encodeURIComponent(path)}`,
+  );
+  return { path: str(d.path), size: num(d.size), content: str(d.content) };
+}
+
+export async function writeFile(
+  path: string, content: string,
+): Promise<{ path: string; bytes: number }> {
+  const d = await post<{ path: string; bytes: number }>(
+    '/api/files/write', { path, content },
+  );
+  return { path: str(d.path), bytes: num(d.bytes) };
+}
+
+// ---------- 自动化任务（右栏任务页；存 sidecar，调度执行未接） ----------
+
+export async function listTasks(): Promise<TaskItem[]> {
+  const d = await api<{ tasks: Row[] }>('/api/tasks');
+  return (d.tasks ?? []).map((t) => ({
+    id: str(t.id), title: str(t.title), rule: str(t.rule),
+    enabled: t.enabled !== false, createdAt: num(t.createdAt),
+  }));
+}
+
+export async function saveTasks(tasks: TaskItem[]): Promise<TaskItem[]> {
+  const d = await api<{ tasks: Row[] }>('/api/tasks', {
+    method: 'PUT', body: JSON.stringify({ tasks }),
+  });
+  return (d.tasks ?? []).map((t) => ({
+    id: str(t.id), title: str(t.title), rule: str(t.rule),
+    enabled: t.enabled !== false, createdAt: num(t.createdAt),
+  }));
+}
+
+// ---------- 插件启停（市场已安装页开关） ----------
+
+export async function setPluginEnabled(
+  name: string, enabled: boolean,
+): Promise<void> {
+  await api(`/api/plugins/${encodeURIComponent(name)}`, {
+    method: 'PATCH', body: JSON.stringify({ enabled }),
+  });
+}
+
+// ---------- 团队镜像（队长发布快照事件，成员经本机 sidecar 代理拉取） ----------
+
+/** 队长侧：向本机房间推事件（快照/任务分派），成员拉取时带 payload */
+export async function teamPush(args: {
+  code: string; type: string; payload: unknown; memberId?: string;
+}): Promise<number> {
+  const d = await post<{ seq: number }>('/api/team/push', {
+    code: args.code, type: args.type, payload: args.payload,
+    memberId: args.memberId || 'captain',
+  });
+  return num(d.seq);
+}
+
+/**
+ * 成员侧镜像拉取：本机 sidecar 代理先在队长机登记加入（成员名单才有我），
+ * 再拉事件（含队长发布的快照 payload）。不写 frontend-state 镜像，
+ * 不冒充本机数据；镜像内容只读展示，导入才落本机。
+ */
+export async function teamMirror(args: {
+  captainUrl: string; code: string; since?: number; memberId: string;
+}): Promise<TeamPull> {
+  const d = await post<TeamPull>('/api/team/mirror', {
+    captainUrl: args.captainUrl.trim().replace(/\/+$/, ''),
+    code: args.code.trim(), since: args.since ?? 0, memberId: args.memberId,
+  });
+  return {
+    seq: num(d.seq), members: (d.members ?? []).map(str),
+    events: d.events ?? [],
+  };
 }

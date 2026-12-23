@@ -7,6 +7,10 @@ import {
 } from '../lib/types';
 import { useVoiceInput } from '../lib/voice';
 import { optimizePrompt } from '../lib/api';
+import {
+  ATTACH_COUNT_MAX, fmtSize, readAttachment,
+} from '../lib/compose';
+import { MENTION_PREFIX, type Attachment, type MentionItem } from '../lib/types';
 import { IconWand } from './icons';
 
 export interface ComposerProps {
@@ -17,10 +21,15 @@ export interface ComposerProps {
   modelId: string | null;
   effort: EffortLevel;
   busy?: boolean;
-  /** 返回 false = 未受理（离线/忙），输入框保留原文不清空 */
-  onSend?: (text: string) => boolean | void;
-  onRollback?: () => void;
-  onAttach?: () => void;
+  /** 返回 false = 未受理（离线/忙），输入框保留原文与附件不清空 */
+  onSend?: (text: string, attachments: Attachment[]) => boolean | void;
+  /** 回退上一轮，返回原文放回输入框（null=无可回退） */
+  onRollback?: () => Promise<string | null>;
+  /** @ 引用候选（会话/记忆节点由上层给，文件懒加载） */
+  mentionItems?: MentionItem[];
+  onLoadFileMentions?: () => Promise<MentionItem[]>;
+  /** 外部插入文本（如右栏文件页「引用」），nonce 变化时插入光标处 */
+  insertRequest?: { text: string; nonce: number } | null;
   onPermissionChange?: (mode: PermissionMode) => void;
   onPromptOptChange?: (on: boolean) => void;
   onModelChange?: (id: string) => void;
@@ -58,6 +67,14 @@ const EFFORTS: { id: EffortLevel; label: string }[] = [
 
 export default function Composer(p: ComposerProps) {
   const [text, setText] = useState('');
+  const [attachments, setAttachments] = useState<Attachment[]>([]);
+  const [dragOver, setDragOver] = useState(false);
+  const [atQuery, setAtQuery] = useState<string | null>(null);
+  const [atIndex, setAtIndex] = useState(0);
+  const [fileMentions, setFileMentions] = useState<MentionItem[]>([]);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const inputRef = useRef<HTMLTextAreaElement>(null);
+  const fileMentionsLoaded = useRef(false);
   const [menu, setMenu] = useState<'perm' | 'model' | null>(null);
   const [confirmFull, setConfirmFull] = useState(false);
   const permRef = useRef<HTMLButtonElement>(null);
@@ -160,10 +177,80 @@ export default function Composer(p: ComposerProps) {
     return () => cancelAnimationFrame(raf);
   }, [voice.recording, voice.analyserRef]);
 
+  const addFiles = async (files: FileList | File[]) => {
+    const list = [...files];
+    if (!list.length) return;
+    const room = ATTACH_COUNT_MAX - attachments.length;
+    if (room <= 0) {
+      p.onNotice?.(`附件最多 ${ATTACH_COUNT_MAX} 个，先移除一些再加。`);
+      return;
+    }
+    const added: Attachment[] = [];
+    for (const f of list.slice(0, room)) {
+      try { added.push(await readAttachment(f)); }
+      catch (e) { p.onNotice?.(e instanceof Error ? e.message : String(e)); }
+    }
+    if (list.length > room) {
+      p.onNotice?.(`附件最多 ${ATTACH_COUNT_MAX} 个，多出的 ${list.length - room} 个没加。`);
+    }
+    if (added.length) setAttachments((prev) => [...prev, ...added]);
+  };
+
+  // @ 引用菜单：光标前 @查询 触发，候选 = 会话/记忆/文件，按查询过滤
+  const allMentions = [...(p.mentionItems ?? []), ...fileMentions];
+  const atItems = atQuery === null ? [] : allMentions
+    .filter((m) => !atQuery || m.label.toLowerCase().includes(atQuery.toLowerCase()))
+    .slice(0, 9);
+  const updateAtMenu = (value: string, caret: number) => {
+    const m = value.slice(0, caret).match(/@([^\s@]*)$/);
+    if (!m) { setAtQuery(null); return; }
+    setAtQuery(m[1]);
+    setAtIndex(0);
+    if (!fileMentionsLoaded.current && p.onLoadFileMentions) {
+      fileMentionsLoaded.current = true;
+      p.onLoadFileMentions().then(setFileMentions).catch(() => {
+        fileMentionsLoaded.current = false;
+      });
+    }
+  };
+  const pickMention = (item: MentionItem) => {
+    const el = inputRef.current;
+    const caret = el?.selectionStart ?? text.length;
+    const before = text.slice(0, caret).replace(/@[^\s@]*$/, '');
+    const insert = `${MENTION_PREFIX[item.kind]}${item.label} `;
+    const next = before + insert + text.slice(caret);
+    setText(next);
+    setAtQuery(null);
+    requestAnimationFrame(() => {
+      el?.focus();
+      const pos = before.length + insert.length;
+      el?.setSelectionRange(pos, pos);
+    });
+  };
+
+  // 外部插入（右栏文件引用等）
+  const insertNonce = p.insertRequest?.nonce;
+  useEffect(() => {
+    if (!p.insertRequest) return;
+    setText((prev) => (prev && !prev.endsWith(' ') ? `${prev} ` : prev)
+      + p.insertRequest!.text);
+    inputRef.current?.focus();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [insertNonce]);
+
   const send = () => {
     const v = text.trim();
-    if (!v || p.busy) return;
-    if (p.onSend?.(v) !== false) { setText(''); setOptNote(null); }
+    if ((!v && attachments.length === 0) || p.busy) return;
+    if (p.onSend?.(v, attachments) !== false) {
+      setText(''); setAttachments([]); setOptNote(null); setAtQuery(null);
+    }
+  };
+  const rollback = async () => {
+    const original = await p.onRollback?.();
+    if (original != null) {
+      setText(original);
+      inputRef.current?.focus();
+    }
   };
   const pickPerm = (mode: PermissionMode) => {
     setMenu(null);
@@ -187,25 +274,111 @@ export default function Composer(p: ComposerProps) {
           ))}
         </div>
       )}
-      <div className="box">
+      {atQuery !== null && atItems.length > 0 && (
+        <div className="slash show at-menu" id="atMenu">
+          {atItems.map((item, i) => (
+            <button
+              key={`${item.kind}-${item.ref}`}
+              className={i === atIndex ? 'sel' : ''}
+              onMouseDown={(e) => { e.preventDefault(); pickMention(item); }}
+              onMouseEnter={() => setAtIndex(i)}
+            >
+              <code>{item.kind === 'session' ? '› 会话'
+                : item.kind === 'node' ? '⛓ 记忆' : '▤ 文件'}</code>
+              <span className="at-label">{item.label}</span>
+              {item.hint && <span>{item.hint}</span>}
+            </button>
+          ))}
+        </div>
+      )}
+      <div
+        className={`box${dragOver ? ' drag-over' : ''}`}
+        onDragOver={(e) => { e.preventDefault(); setDragOver(true); }}
+        onDragLeave={() => setDragOver(false)}
+        onDrop={(e) => {
+          e.preventDefault(); setDragOver(false);
+          void addFiles(e.dataTransfer.files);
+        }}
+      >
+        {attachments.length > 0 && (
+          <div className="attach-chips">
+            {attachments.map((a) => (
+              <span className="attach-chip" key={a.id} title={a.name}>
+                {a.kind === 'image' && a.dataUrl
+                  ? <img src={a.dataUrl} alt="" />
+                  : <span className="attach-ic">▤</span>}
+                <span className="attach-name">{a.name}</span>
+                <small>{fmtSize(a.size)}{a.truncated ? ' · 已截断' : ''}</small>
+                <button
+                  type="button" aria-label={`移除附件 ${a.name}`}
+                  onClick={() => setAttachments(
+                    (prev) => prev.filter((x) => x.id !== a.id))}
+                >✕</button>
+              </span>
+            ))}
+          </div>
+        )}
         <textarea
-          id="input" rows={2} value={text}
-          placeholder="发消息给忆链… 输入 / 查看命令，@ 引用会话或文件"
-          onChange={(e) => setText(e.target.value)}
+          id="input" rows={2} value={text} ref={inputRef}
+          placeholder="发消息给忆链… 输入 / 查看命令，@ 引用会话/记忆/文件，可粘贴或拖入附件"
+          onChange={(e) => {
+            setText(e.target.value);
+            updateAtMenu(e.target.value, e.target.selectionStart ?? 0);
+          }}
+          onPaste={(e) => {
+            if (e.clipboardData.files.length) {
+              e.preventDefault();
+              void addFiles(e.clipboardData.files);
+            }
+          }}
           onKeyDown={(e) => {
+            if (atQuery !== null && atItems.length > 0
+              && !e.nativeEvent.isComposing) {
+              if (e.key === 'ArrowDown') {
+                e.preventDefault();
+                setAtIndex((i) => (i + 1) % atItems.length);
+                return;
+              }
+              if (e.key === 'ArrowUp') {
+                e.preventDefault();
+                setAtIndex((i) => (i - 1 + atItems.length) % atItems.length);
+                return;
+              }
+              if (e.key === 'Enter' || e.key === 'Tab') {
+                e.preventDefault();
+                pickMention(atItems[Math.min(atIndex, atItems.length - 1)]);
+                return;
+              }
+              if (e.key === 'Escape') { setAtQuery(null); return; }
+            }
             if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
               e.preventDefault(); send();
             }
           }}
         />
+        <input
+          ref={fileInputRef} type="file" multiple hidden
+          accept="image/*,.txt,.md,.markdown,.json,.csv,.log,.xml,.yaml,.yml,.toml,.ini,.html,.css,.js,.mjs,.ts,.tsx,.jsx,.py,.rs,.go,.java,.c,.h,.cpp,.sh,.sql,.vue,.php,.rb"
+          onChange={(e) => {
+            if (e.target.files) void addFiles(e.target.files);
+            e.target.value = '';
+          }}
+        />
         <div className="bar">
-          <button id="rollbackBtn" type="button" onClick={p.onRollback}>
+          <button
+            id="rollbackBtn" type="button" title="回退上一轮：撤下上一条发送并把原文放回输入框"
+            onClick={() => void rollback()}
+          >
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor"
               strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
               <path d="M9 14 4 9l5-5" /><path d="M4 9h10a6 6 0 0 1 0 12h-3" />
             </svg>回退
           </button>
-          <button className="chip-btn" id="attachBtn" onClick={p.onAttach}>＋ 附件</button>
+          <button
+            className="chip-btn" id="attachBtn" type="button"
+            title="附加文本文件或图片（也可粘贴/拖入）"
+            onClick={() => fileInputRef.current?.click()}
+          >＋ 附件{attachments.length ? ` ${attachments.length}` : ''}</button>
           <button
             ref={permRef} className="chip-btn" id="permMenuBtn"
             onClick={() => setMenu(menu === 'perm' ? null : 'perm')}

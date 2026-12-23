@@ -208,3 +208,62 @@ export interface TeamState {
 
 /** 左栏三个入口面板 */
 export type SidePanel = 'team' | 'plugins' | 'multi';
+
+/** 附件（Composer 选择/粘贴/拖拽）：文本类读入 content，图片类读入 dataUrl */
+export interface Attachment {
+  id: string;
+  name: string;
+  size: number;
+  kind: 'text' | 'image';
+  /** 文本附件正文（截断后），发送时拼进消息并存入工作区 attachments/ */
+  content?: string;
+  truncated?: boolean;
+  /** 图片 data URL，仅本轮随消息发给模型（落库消息只留【图片附件：名】标记） */
+  dataUrl?: string;
+}
+
+/** @ 引用候选：会话 / 记忆节点 / 工作区文件，插入文本形如 @会话：标题 */
+export interface MentionItem {
+  kind: 'session' | 'node' | 'file';
+  /** 插入与匹配用的标签（会话标题/节点标题/文件相对路径） */
+  label: string;
+  /** session/node 的 id；file 的绝对路径 */
+  ref: string;
+  hint?: string;
+}
+
+export const MENTION_PREFIX: Record<MentionItem['kind'], string> = {
+  session: '@会话：', node: '@记忆：', file: '@文件：',
+};
+
+/** 右栏文件页：/api/files/list 条目 */
+export interface FileEntry {
+  name: string; dir: boolean; size: number; mtime: number;
+}
+export interface FileList {
+  path: string; workspace: string; mode: string; files: FileEntry[];
+}
+
+/** 自动化任务（右栏任务页，存 sidecar kv；调度执行尚未接，界面明说） */
+export interface TaskItem {
+  id: string; title: string; rule: string; enabled: boolean; createdAt: number;
+}
+
+/** 团队镜像快照：队长经 /api/team/push 发布的只读工作区镜像 */
+export interface TeamSnapshotSession {
+  id: string; title: string; goal: string; parent: string | null;
+  updated: number;
+  messages: { role: 'user' | 'assistant'; text: string; meta?: string }[];
+  nodes: {
+    id: string; title: string; body: string; kind: string;
+    tags: string[]; keys: string[]; score: number; layer: string;
+    parent: string | null;
+  }[];
+}
+export interface TeamSnapshot {
+  kind: 'snapshot'; at: number; sessions: TeamSnapshotSession[];
+}
+export interface TeamEvent {
+  seq: number; type: string; memberId?: string; at?: number;
+  payload?: unknown;
+}

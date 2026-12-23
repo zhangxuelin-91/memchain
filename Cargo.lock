@@ -551,6 +551,7 @@ dependencies = [
  "memchain-account",
  "memchain-memory",
  "memchain-plugin",
+ "memchain-storage",
  "memchain-team",
  "memchain-update",
 ]

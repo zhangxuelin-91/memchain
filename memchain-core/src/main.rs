@@ -22,6 +22,11 @@
 //!   → `{"ok":true,"engine":"rust","results":[{节点字段...,rank,bm25,vec,vecSrc,...}]}`
 //!   （节点/记错字段与 sidecar DB 行一致；boosts/prefetchIds 为 SLC 状态传入，可省略；
 //!   不需要 workspace/perm，纯计算不碰文件）
+//! - 数据路由（会话/消息/节点/记错本 CRUD，sidecar 薄转发）：
+//!   `{"op":"sessions.list|create|patch|delete","dbPath":"/abs/memchain.db",...}`、
+//!   `messages.list|post`、`nodes.list|patch|delete`、`mistakes.list|create|delete`、
+//!   `providers.list|upsert|delete`、`plugins.list|create|delete`、`state.get|put`、`memory.rebalance`；
+//!   请求体放 `body`，响应字段与 sidecar 原路由一致，失败带 `status`/`hint`。
 //! - `{"op":"prompt.optimize","text":"帮我写个排序函数"}`
 //!   → `{"ok":true,"engine":"rust-local-rules","optimized":"【目标】...",`
 //!   `"intent":"写代码","goal":..,"constraints":[..],"format":..,"defaultOut":..}`
@@ -644,6 +649,1082 @@ fn handle_prompt_optimize(req: &Json) -> Json {
     ])
 }
 
+
+// ---------- 数据路由 op（memchain-storage 同库读写） ----------
+//
+// 会话/消息/记忆节点/记错本 CRUD 自 sidecar 路由真迁移：sidecar 只做
+// 薄转发（传 dbPath + 请求体）与本地缓存失效，响应字段与原路由逐字
+// 一致（pinned/archived 仍是 0/1 数字、节点行全字段、错误带
+// status/hint 供 sidecar 按原状态码回）。与 sidecar 的 node:sqlite
+// 同库共存：WAL + busy_timeout=5000（Store::open 已设），长驻进程内
+// 按 dbPath 缓存一个 Store，避免每请求重开+完整性检查。
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+
+use memchain_memory::{norm_text, split_sentences, tokenize};
+use memchain_storage::{Mistake as StoreMistake, Node as StoreNode, Session, SessionPatch, Store};
+
+/// 带 HTTP 状态码的错误：sidecar 按 status/hint 原样回前端。
+fn err_status(status: i64, hint: impl Into<String>) -> Json {
+    let hint = hint.into();
+    Json::Obj(vec![
+        ("ok".to_string(), Json::Bool(false)),
+        ("error".to_string(), Json::Str(hint.clone())),
+        ("status".to_string(), Json::Num(status.to_string())),
+        ("hint".to_string(), Json::Str(hint)),
+    ])
+}
+
+fn store_err(e: memchain_storage::Error) -> Json {
+    err_status(500, format!("数据库操作失败：{e}"))
+}
+
+/// JS 真值判定（`b.x || 默认` / `b.pinned ? 1 : 0` 口径）。
+fn truthy(v: &Json) -> bool {
+    match v {
+        Json::Null => false,
+        Json::Bool(b) => *b,
+        Json::Num(n) => n.parse::<f64>().map(|x| x != 0.0 && !x.is_nan()).unwrap_or(false),
+        Json::Str(s) => !s.is_empty(),
+        Json::Arr(_) | Json::Obj(_) => true,
+    }
+}
+
+/// JS `String(x)` 标量口径（路由里 title/text 等字段的兜底转换）。
+fn js_string(v: &Json) -> String {
+    match v {
+        Json::Null => "null".to_string(),
+        Json::Bool(b) => b.to_string(),
+        Json::Num(n) => match n.parse::<f64>() {
+            Ok(x) if x.is_finite() && x.fract() == 0.0 && x.abs() < 9e15 => {
+                format!("{}", x as i64)
+            }
+            Ok(x) => format!("{x}"),
+            Err(_) => n.clone(),
+        },
+        Json::Str(s) => s.clone(),
+        Json::Arr(items) => items
+            .iter()
+            .map(|x| if matches!(x, Json::Null) { String::new() } else { js_string(x) })
+            .collect::<Vec<_>>()
+            .join(","),
+        Json::Obj(_) => "[object Object]".to_string(),
+    }
+}
+
+/// 请求体对象（sidecar 转发时放在 body 里；非对象按空对象，字段全缺省）。
+fn body_of(req: &Json) -> Json {
+    match req.get("body") {
+        Some(v @ Json::Obj(_)) => v.clone(),
+        _ => Json::Obj(Vec::new()),
+    }
+}
+
+/// `b.key || 默认`：缺失/假值走默认，真值转字符串。
+fn body_str_or(body: &Json, key: &str, default: &str) -> String {
+    match body.get(key) {
+        Some(v) if truthy(v) => js_string(v),
+        _ => default.to_string(),
+    }
+}
+
+static ID_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// id 生成与 sidecar uid 同形：`s-<毫秒36进制><6位hex>`（mk- 同理）。
+/// 随机段用时间纳秒+进程号+计数器哈希，长驻进程内不重复。
+fn gen_id(prefix: &str) -> String {
+    let now = memchain_storage::now_ms();
+    let mut t = now.max(0) as u64;
+    let mut b36 = String::new();
+    loop {
+        let d = (t % 36) as u8;
+        b36.push(if d < 10 { (b'0' + d) as char } else { (b'a' + d - 10) as char });
+        t /= 36;
+        if t == 0 {
+            break;
+        }
+    }
+    let b36: String = b36.chars().rev().collect();
+    let n = ID_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let mut h = nanos ^ ((std::process::id() as u64) << 32) ^ n.wrapping_mul(0x9E3779B97F4A7C15);
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xFF51AFD7ED558CCD);
+    h ^= h >> 33;
+    format!("{prefix}-{b36}{:06x}", h & 0xFF_FFFF)
+}
+
+/// 按 dbPath 缓存 Store 并执行；dbPath 缺失/打开失败回带状态码错误。
+fn with_store(req: &Json, f: impl FnOnce(&Store) -> Json) -> Json {
+    let db_path = match opt_str(req, "dbPath") {
+        Ok(Some(p)) if !p.is_empty() => p.to_string(),
+        _ => return err("缺 dbPath（数据路由需要 sidecar 传数据库路径）"),
+    };
+    static CACHE: OnceLock<Mutex<Option<(String, Store)>>> = OnceLock::new();
+    let mut guard = CACHE
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if guard.as_ref().map(|(p, _)| p != &db_path).unwrap_or(true) {
+        match Store::open(&db_path) {
+            Ok(s) => *guard = Some((db_path, s)),
+            Err(e) => return err_status(500, format!("数据库打开失败：{e}")),
+        }
+    }
+    f(&guard.as_ref().unwrap().1)
+}
+
+fn session_to_json(s: &Session) -> Json {
+    Json::Obj(vec![
+        ("id".into(), Json::Str(s.id.clone())),
+        ("title".into(), Json::Str(s.title.clone())),
+        ("parent".into(), s.parent.clone().map_or(Json::Null, Json::Str)),
+        ("pinned".into(), Json::Num(if s.pinned { "1" } else { "0" }.into())),
+        ("archived".into(), Json::Num(if s.archived { "1" } else { "0" }.into())),
+        ("goal".into(), Json::Str(s.goal.clone())),
+        ("work_path".into(), Json::Str(s.work_path.clone())),
+        ("created".into(), Json::Num(s.created.to_string())),
+        ("updated".into(), Json::Num(s.updated.to_string())),
+    ])
+}
+
+fn store_node_to_json(n: &StoreNode) -> Json {
+    Json::Obj(vec![
+        ("id".into(), Json::Str(n.id.clone())),
+        ("session_id".into(), Json::Str(n.session_id.clone())),
+        ("title".into(), Json::Str(n.title.clone())),
+        ("body".into(), Json::Str(n.body.clone())),
+        ("kind".into(), Json::Str(n.kind.clone())),
+        ("tags".into(), Json::Str(n.tags.clone())),
+        ("sem_keys".into(), Json::Str(n.sem_keys.clone())),
+        ("score".into(), Json::Num(n.score.to_string())),
+        ("layer".into(), Json::Str(n.layer.clone())),
+        ("parent".into(), n.parent.clone().map_or(Json::Null, Json::Str)),
+        ("created".into(), Json::Num(n.created.to_string())),
+    ])
+}
+
+fn mistake_to_json(m: &StoreMistake) -> Json {
+    Json::Obj(vec![
+        ("id".into(), Json::Str(m.id.clone())),
+        ("node_id".into(), m.node_id.clone().map_or(Json::Null, Json::Str)),
+        ("session_id".into(), m.session_id.clone().map_or(Json::Null, Json::Str)),
+        ("wrong".into(), Json::Str(m.wrong.clone())),
+        ("correct".into(), Json::Str(m.correct.clone())),
+        ("source".into(), Json::Str(m.source.clone())),
+        ("created".into(), Json::Num(m.created.to_string())),
+    ])
+}
+
+/// 记错入本（sidecar recordMistake 口径）：trim、空/等价不记、重复不记。
+fn record_mistake(
+    store: &Store,
+    node_id: Option<String>,
+    session_id: Option<String>,
+    wrong: &str,
+    correct: &str,
+    source: &str,
+) -> Result<Option<StoreMistake>, Json> {
+    let wrong = wrong.trim().to_string();
+    let correct = correct.trim().to_string();
+    if wrong.is_empty() || norm_text(&wrong) == norm_text(&correct) {
+        return Ok(None);
+    }
+    let row = StoreMistake {
+        id: gen_id("mk"),
+        node_id,
+        session_id,
+        wrong,
+        correct,
+        source: source.to_string(),
+        created: memchain_storage::now_ms(),
+    };
+    match store.record_mistake(&row) {
+        Ok(true) => Ok(Some(row)),
+        Ok(false) => Ok(None),
+        Err(e) => Err(store_err(e)),
+    }
+}
+
+/// 修改前后句级 diff 记错（sidecar recordEditMistake 口径）：
+/// 被删/被改的旧句=错误，新增句=纠正；纯补充不记错。
+fn record_edit_mistake(
+    store: &Store,
+    node: &StoreNode,
+    new_body: &str,
+    source: &str,
+) -> Result<Option<StoreMistake>, Json> {
+    if norm_text(&node.body) == norm_text(new_body) {
+        return Ok(None);
+    }
+    let old_s = split_sentences(&node.body);
+    let new_s = split_sentences(new_body);
+    let new_norm: HashSet<String> = new_s.iter().map(|x| norm_text(x)).collect();
+    let old_norm: HashSet<String> = old_s.iter().map(|x| norm_text(x)).collect();
+    let wrong: Vec<&String> = old_s.iter().filter(|x| !new_norm.contains(&norm_text(x))).collect();
+    let correct: Vec<&String> = new_s.iter().filter(|x| !old_norm.contains(&norm_text(x))).collect();
+    if wrong.is_empty() {
+        return Ok(None);
+    }
+    record_mistake(
+        store,
+        Some(node.id.clone()),
+        Some(node.session_id.clone()),
+        &wrong.iter().map(|s| s.as_str()).collect::<String>(),
+        &correct.iter().map(|s| s.as_str()).collect::<String>(),
+        source,
+    )
+}
+
+fn handle_sessions_list(req: &Json) -> Json {
+    with_store(req, |store| match store.list_sessions() {
+        Ok(rows) => ok(vec![(
+            "sessions".into(),
+            Json::Arr(rows.iter().map(session_to_json).collect()),
+        )]),
+        Err(e) => store_err(e),
+    })
+}
+
+fn handle_sessions_create(req: &Json) -> Json {
+    let b = body_of(req);
+    with_store(req, |store| {
+        let now = memchain_storage::now_ms();
+        let s = Session {
+            id: body_str_or(&b, "id", &gen_id("s")),
+            title: body_str_or(&b, "title", "新对话"),
+            parent: match b.get("parent") {
+                Some(v) if truthy(v) => Some(js_string(v)),
+                _ => None,
+            },
+            pinned: b.get("pinned").map(truthy).unwrap_or(false),
+            archived: false,
+            goal: body_str_or(&b, "goal", ""),
+            work_path: body_str_or(&b, "workPath", ""),
+            created: now,
+            updated: now,
+        };
+        match store.upsert_session(&s) {
+            // 原路由回构造对象而非落库行（冲突更新时亦然），保持不变
+            Ok(()) => ok(vec![("session".into(), session_to_json(&s))]),
+            Err(e) => store_err(e),
+        }
+    })
+}
+
+fn handle_sessions_patch(req: &Json) -> Json {
+    let id = match req_str(req, "id") {
+        Ok(id) => id.to_string(),
+        Err(e) => return e,
+    };
+    let b = body_of(req);
+    with_store(req, |store| {
+        let str_field = |key: &str| match b.get(key) {
+            Some(Json::Str(s)) => Some(s.clone()),
+            Some(v) if !matches!(v, Json::Null) => Some(js_string(v)),
+            _ => None,
+        };
+        let bool_field = |key: &str| match b.get(key) {
+            Some(Json::Bool(v)) => Some(*v),
+            Some(v @ Json::Num(_)) => Some(truthy(v)),
+            _ => None,
+        };
+        let patch = SessionPatch {
+            title: str_field("title"),
+            pinned: bool_field("pinned"),
+            archived: bool_field("archived"),
+            goal: str_field("goal"),
+            work_path: str_field("workPath"),
+        };
+        match store.patch_session(&id, &patch, memchain_storage::now_ms()) {
+            Ok(_) => ok(vec![]),
+            Err(e) => store_err(e),
+        }
+    })
+}
+
+fn handle_sessions_delete(req: &Json) -> Json {
+    let id = match req_str(req, "id") {
+        Ok(id) => id.to_string(),
+        Err(e) => return e,
+    };
+    with_store(req, |store| match store.delete_session(&id) {
+        Ok(_) => ok(vec![]),
+        Err(e) => store_err(e),
+    })
+}
+
+fn handle_messages_list(req: &Json) -> Json {
+    let sid = match req_str(req, "sessionId") {
+        Ok(s) => s.to_string(),
+        Err(e) => return e,
+    };
+    with_store(req, |store| match store.list_messages(&sid) {
+        Ok(rows) => ok(vec![(
+            "messages".into(),
+            Json::Arr(
+                rows.iter()
+                    .map(|m| {
+                        Json::Obj(vec![
+                            ("role".into(), Json::Str(m.role.clone())),
+                            ("text".into(), Json::Str(m.text.clone())),
+                            ("meta".into(), Json::Str(m.meta.clone())),
+                            ("created".into(), Json::Num(m.created.to_string())),
+                        ])
+                    })
+                    .collect(),
+            ),
+        )]),
+        Err(e) => store_err(e),
+    })
+}
+
+fn handle_messages_post(req: &Json) -> Json {
+    let sid = match req_str(req, "sessionId") {
+        Ok(s) => s.to_string(),
+        Err(e) => return e,
+    };
+    let b = body_of(req);
+    if !b.get("text").map(truthy).unwrap_or(false) {
+        return err_status(400, "消息不能为空");
+    }
+    let role = body_str_or(&b, "role", "user");
+    let text = js_string(b.get("text").unwrap());
+    let meta = body_str_or(&b, "meta", "");
+    with_store(req, |store| {
+        match store.append_message(&sid, &role, &text, &meta, memchain_storage::now_ms()) {
+            Ok(_) => ok(vec![]),
+            Err(e) => store_err(e),
+        }
+    })
+}
+
+fn handle_nodes_list(req: &Json) -> Json {
+    let sid = match opt_str(req, "sessionId") {
+        Ok(s) => s.map(|x| x.to_string()),
+        Err(e) => return e,
+    };
+    with_store(req, |store| {
+        let rows = match &sid {
+            Some(sid) => store.list_nodes_by_session(sid),
+            None => store.list_nodes_recent(500),
+        };
+        match rows {
+            Ok(rows) => ok(vec![(
+                "nodes".into(),
+                Json::Arr(rows.iter().map(store_node_to_json).collect()),
+            )]),
+            Err(e) => store_err(e),
+        }
+    })
+}
+
+/// 节点 PATCH 的 tags/keys 归一（sidecar toArr 口径）：
+/// 数组逐项转字符串；字符串按 ,， 切分、trim、去 # 前缀、滤空。
+fn to_arr(v: Option<&Json>) -> Option<Vec<String>> {
+    match v {
+        Some(Json::Arr(items)) => Some(items.iter().map(js_string).collect()),
+        Some(Json::Str(s)) => Some(
+            s.split([',', '，'])
+                .map(|x| x.trim().strip_prefix('#').unwrap_or(x.trim()).to_string())
+                .filter(|x| !x.is_empty())
+                .collect(),
+        ),
+        _ => None,
+    }
+}
+
+fn handle_nodes_patch(req: &Json) -> Json {
+    let id = match req_str(req, "id") {
+        Ok(id) => id.to_string(),
+        Err(e) => return e,
+    };
+    let b = body_of(req);
+    with_store(req, |store| {
+        let cur = match store.get_node(&id) {
+            Ok(Some(n)) => n,
+            Ok(None) => return err_status(404, format!("节点不存在：{id}")),
+            Err(e) => return store_err(e),
+        };
+        let mut next = cur.clone();
+        if let Some(Json::Str(s)) = b.get("title") {
+            next.title = s.clone();
+        }
+        if let Some(Json::Str(s)) = b.get("body") {
+            next.body = s.clone();
+        }
+        if let Some(Json::Str(s)) = b.get("kind") {
+            if !s.is_empty() {
+                next.kind = s.clone();
+            }
+        }
+        if let Some(Json::Str(s)) = b.get("layer") {
+            if ["L1", "L2", "L3"].contains(&s.as_str()) {
+                next.layer = s.clone();
+            }
+        }
+        if let Some(v) = b.get("score") {
+            if !matches!(v, Json::Null) {
+                // JS +b.score：数字/数字字符串/布尔可转，其余 NaN 不改
+                let num = match v {
+                    Json::Num(_) | Json::Str(_) => v.as_f64(),
+                    Json::Bool(x) => Some(if *x { 1.0 } else { 0.0 }),
+                    _ => None,
+                };
+                if let Some(x) = num.filter(|x| x.is_finite()) {
+                    next.score = x.round() as i64;
+                }
+            }
+        }
+        if let Some(v) = b.get("parent") {
+            next.parent = if truthy(v) { Some(js_string(v)) } else { None };
+        }
+        if let Some(tags) = to_arr(b.get("tags")) {
+            next.tags = Json::Arr(tags.into_iter().map(Json::Str).collect()).to_line();
+        }
+        // b.keys ?? b.semKeys ?? b.sem_keys（nullish 链）
+        let keys_src = ["keys", "semKeys", "sem_keys"]
+            .iter()
+            .find_map(|k| match b.get(k) {
+                Some(v) if !matches!(v, Json::Null) => Some(v),
+                _ => None,
+            });
+        if let Some(keys) = to_arr(keys_src) {
+            next.sem_keys = Json::Arr(keys.into_iter().map(Json::Str).collect()).to_line();
+        }
+        let mistake = match record_edit_mistake(store, &cur, &next.body, "手动修改") {
+            Ok(m) => m,
+            Err(e) => return e,
+        };
+        if let Err(e) = store.update_node(&next) {
+            return store_err(e);
+        }
+        match store.get_node(&id) {
+            Ok(Some(node)) => ok(vec![
+                (
+                    "mistake".into(),
+                    mistake.as_ref().map_or(Json::Null, mistake_to_json),
+                ),
+                ("node".into(), store_node_to_json(&node)),
+            ]),
+            Ok(None) => err_status(404, format!("节点不存在：{id}")),
+            Err(e) => store_err(e),
+        }
+    })
+}
+
+fn handle_nodes_delete(req: &Json) -> Json {
+    let id = match req_str(req, "id") {
+        Ok(id) => id.to_string(),
+        Err(e) => return e,
+    };
+    with_store(req, |store| match store.delete_node(&id) {
+        Ok(gone) => ok(vec![(
+            "deleted".into(),
+            Json::Num(if gone { "1" } else { "0" }.into()),
+        )]),
+        Err(e) => store_err(e),
+    })
+}
+
+/// 会话标题（sidecar sessionTitle 口径）：前端镜像优先，其次会话表，
+/// 都没有回 id 本身。
+fn session_title(store: &Store, id: &str) -> String {
+    if let Ok(Some(raw)) = store.kv_get("frontend-state") {
+        if let Ok(state) = Parser::parse(&raw) {
+            if let Some(sessions) = state.get("sessions").and_then(|v| v.as_arr()) {
+                for s in sessions {
+                    if s.get("id").and_then(|v| v.as_str()) == Some(id) {
+                        if let Some(t) = s.get("title") {
+                            if truthy(t) {
+                                return js_string(t);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    match store.session_title(id) {
+        Ok(Some(t)) if !t.is_empty() => t,
+        _ => id.to_string(),
+    }
+}
+
+fn handle_mistakes_list(req: &Json) -> Json {
+    let q = opt_str(req, "q").ok().flatten().unwrap_or("").trim().to_string();
+    let sid = opt_str(req, "sessionId").ok().flatten().map(|s| s.to_string());
+    with_store(req, |store| {
+        let mut rows = match store.list_mistakes(2000) {
+            Ok(r) => r,
+            Err(e) => return store_err(e),
+        };
+        if let Some(sid) = &sid {
+            rows.retain(|m| m.session_id.as_deref().map_or(true, |s| s == sid));
+        }
+        if !q.is_empty() {
+            let toks: Vec<String> = tokenize(&q)
+                .into_iter()
+                .filter(|t| t.encode_utf16().count() > 1)
+                .collect();
+            rows.retain(|m| {
+                m.wrong.contains(&q)
+                    || m.correct.contains(&q)
+                    || toks.iter().any(|t| m.wrong.contains(t) || m.correct.contains(t))
+            });
+        }
+        let mut titles: HashMap<String, String> = HashMap::new();
+        for m in &rows {
+            if let Some(s) = &m.session_id {
+                titles.entry(s.clone()).or_insert_with(|| session_title(store, s));
+            }
+        }
+        let total = rows.len();
+        ok(vec![
+            ("total".into(), Json::Num(total.to_string())),
+            (
+                "mistakes".into(),
+                Json::Arr(
+                    rows.iter()
+                        .map(|m| {
+                            let mut pairs = match mistake_to_json(m) {
+                                Json::Obj(p) => p,
+                                _ => Vec::new(),
+                            };
+                            let title = m
+                                .session_id
+                                .as_ref()
+                                .and_then(|s| titles.get(s))
+                                .cloned()
+                                .unwrap_or_default();
+                            pairs.push(("sessionTitle".into(), Json::Str(title)));
+                            Json::Obj(pairs)
+                        })
+                        .collect(),
+                ),
+            ),
+        ])
+    })
+}
+
+fn handle_mistakes_create(req: &Json) -> Json {
+    let b = body_of(req);
+    with_store(req, |store| {
+        let node_id_in = match b.get("nodeId") {
+            Some(v) if truthy(v) => Some(js_string(v)),
+            _ => None,
+        };
+        let node = match &node_id_in {
+            Some(nid) => match store.get_node(nid) {
+                Ok(n) => n,
+                Err(e) => return store_err(e),
+            },
+            None => None,
+        };
+        let wrong = match b.get("wrong") {
+            Some(v) if truthy(v) => js_string(v),
+            _ => node.as_ref().map(|n| n.body.clone()).unwrap_or_default(),
+        }
+        .trim()
+        .to_string();
+        let correct = body_str_or(&b, "correct", "").trim().to_string();
+        if wrong.is_empty() {
+            return err_status(400, "记错本要写清错在哪：给 wrong，或选中节点否定它");
+        }
+        let session_id = match b.get("sessionId") {
+            Some(v) if truthy(v) => Some(js_string(v)),
+            _ => node.as_ref().map(|n| n.session_id.clone()),
+        };
+        let row = match record_mistake(
+            store,
+            node.as_ref().map(|n| n.id.clone()).or(node_id_in),
+            session_id,
+            &wrong,
+            &correct,
+            &body_str_or(&b, "source", "用户否定"),
+        ) {
+            Ok(r) => r,
+            Err(e) => return e,
+        };
+        let row = match row {
+            Some(r) => r,
+            None => {
+                return ok(vec![
+                    ("duplicate".into(), Json::Bool(true)),
+                    ("hint".into(), Json::Str("这条记错已在本子里".into())),
+                ])
+            }
+        };
+        // 否定且给了纠正内容：同步改节点，检索立即用纠正版
+        if let Some(node) = &node {
+            if !correct.is_empty() && norm_text(&node.body) != norm_text(&correct) {
+                if let Err(e) = store.update_node_body(&node.id, &correct) {
+                    return store_err(e);
+                }
+            }
+        }
+        ok(vec![("mistake".into(), mistake_to_json(&row))])
+    })
+}
+
+fn handle_mistakes_delete(req: &Json) -> Json {
+    let id = match req_str(req, "id") {
+        Ok(id) => id.to_string(),
+        Err(e) => return e,
+    };
+    with_store(req, |store| match store.delete_mistake(&id) {
+        Ok(gone) => ok(vec![(
+            "deleted".into(),
+            Json::Num(if gone { "1" } else { "0" }.into()),
+        )]),
+        Err(e) => store_err(e),
+    })
+}
+
+
+// ---------- 数据路由 op 第二批：提供商/插件/状态镜像/SLC 回收 ----------
+//
+// 提供商真实密钥不进 core：sidecar 只传 keyTail 尾号，凭据文件读写
+// 仍归 sidecar；插件 bundle 校验直接调 memchain-plugin，与原
+// plugin.validate op 同口径。
+
+use memchain_storage::{Message as StoreMessage, Plugin, Provider, SessionState};
+
+fn handle_providers_list(req: &Json) -> Json {
+    with_store(req, |store| match store.list_providers() {
+        Ok(rows) => ok(vec![(
+            "providers".into(),
+            Json::Arr(
+                rows.iter()
+                    .map(|p| {
+                        Json::Obj(vec![
+                            ("id".into(), Json::Str(p.id.clone())),
+                            ("name".into(), Json::Str(p.name.clone())),
+                            ("base_url".into(), Json::Str(p.base_url.clone())),
+                            ("models".into(), Json::Str(p.models.clone())),
+                            ("key_tail".into(), Json::Str(p.key_tail.clone())),
+                            ("custom".into(), Json::Num(if p.custom { "1" } else { "0" }.into())),
+                        ])
+                    })
+                    .collect(),
+            ),
+        )]),
+        Err(e) => store_err(e),
+    })
+}
+
+fn handle_providers_upsert(req: &Json) -> Json {
+    let b = body_of(req);
+    let id = body_str_or(&b, "id", "");
+    if id.is_empty() {
+        return err_status(400, "缺提供商 ID");
+    }
+    with_store(req, |store| {
+        let old = match store.get_provider(&id) {
+            Ok(o) => o,
+            Err(e) => return store_err(e),
+        };
+        let p = Provider {
+            name: body_str_or(&b, "name", &id),
+            base_url: match b.get("baseUrl") {
+                Some(v) if truthy(v) => js_string(v),
+                _ => old.as_ref().map(|o| o.base_url.clone()).unwrap_or_default(),
+            },
+            models: match b.get("models") {
+                Some(v) if truthy(v) => v.to_line(),
+                _ => "[]".to_string(),
+            },
+            // keyTail 由 sidecar 按真实密钥算好传入；没传保留旧尾号
+            key_tail: match b.get("keyTail") {
+                Some(Json::Str(s)) => s.clone(),
+                _ => old.as_ref().map(|o| o.key_tail.clone()).unwrap_or_default(),
+            },
+            custom: b.get("custom").map(truthy).unwrap_or(false),
+            updated: memchain_storage::now_ms(),
+            id: id.clone(),
+        };
+        match store.upsert_provider(&p) {
+            Ok(()) => ok(vec![]),
+            Err(e) => store_err(e),
+        }
+    })
+}
+
+fn handle_providers_delete(req: &Json) -> Json {
+    let id = match req_str(req, "id") {
+        Ok(id) => id.to_string(),
+        Err(e) => return e,
+    };
+    with_store(req, |store| match store.delete_provider(&id) {
+        Ok(_) => ok(vec![]),
+        Err(e) => store_err(e),
+    })
+}
+
+fn handle_plugins_list(req: &Json) -> Json {
+    with_store(req, |store| match store.list_plugins() {
+        Ok(rows) => ok(vec![(
+            "plugins".into(),
+            Json::Arr(
+                rows.iter()
+                    .map(|p| {
+                        Json::Obj(vec![
+                            ("name".into(), Json::Str(p.name.clone())),
+                            ("version".into(), Json::Str(p.version.clone())),
+                            ("enabled".into(), Json::Num(if p.enabled { "1" } else { "0" }.into())),
+                            ("installed_at".into(), Json::Num(p.installed_at.to_string())),
+                        ])
+                    })
+                    .collect(),
+            ),
+        )]),
+        Err(e) => store_err(e),
+    })
+}
+
+fn handle_plugins_create(req: &Json) -> Json {
+    let b = body_of(req);
+    let manifest = match b.get("manifest") {
+        Some(v) if truthy(v) => v.clone(),
+        _ => Json::Obj(Vec::new()),
+    };
+    let name = match b.get("name") {
+        Some(v) if truthy(v) => js_string(v),
+        _ => match manifest.get("name") {
+            Some(v) if truthy(v) => js_string(v),
+            _ => String::new(),
+        },
+    };
+    if name.is_empty() {
+        return err_status(400, "插件缺 name");
+    }
+    let bundle = manifest
+        .get("dsh")
+        .and_then(|d| d.get("bundle"))
+        .filter(|v| truthy(v))
+        .map(js_string);
+    if bundle.is_none() && !b.get("allowPlain").map(truthy).unwrap_or(false) {
+        return err_status(400, "package.json 里没有 dsh.bundle，不是 DSH 插件包");
+    }
+    if let Some(bundle) = bundle {
+        let m = memchain_plugin::Manifest {
+            name: name.clone(),
+            version: String::new(),
+            dsh_bundle: Some(bundle),
+            permissions: Vec::new(),
+        };
+        if let Err(e) = memchain_plugin::validate_manifest(None, &m, false) {
+            return err_status(400, e);
+        }
+    }
+    let version = match manifest.get("version") {
+        Some(v) if truthy(v) => js_string(v),
+        _ => body_str_or(&b, "version", ""),
+    };
+    with_store(req, |store| {
+        let p = Plugin {
+            name: name.clone(),
+            version,
+            manifest: manifest.to_line(),
+            enabled: true,
+            installed_at: memchain_storage::now_ms(),
+        };
+        match store.upsert_plugin(&p) {
+            Ok(()) => ok(vec![("name".into(), Json::Str(name.clone()))]),
+            Err(e) => store_err(e),
+        }
+    })
+}
+
+fn handle_plugins_delete(req: &Json) -> Json {
+    let name = match req_str(req, "name") {
+        Ok(n) => n.to_string(),
+        Err(e) => return e,
+    };
+    with_store(req, |store| match store.delete_plugin(&name) {
+        Ok(_) => ok(vec![]),
+        Err(e) => store_err(e),
+    })
+}
+
+fn handle_state_get(req: &Json) -> Json {
+    with_store(req, |store| match store.kv_get("frontend-state") {
+        Ok(Some(raw)) => match Parser::parse(&raw) {
+            Ok(state) => ok(vec![("state".into(), state)]),
+            Err(e) => err_status(500, format!("前端状态镜像解析失败：{e}")),
+        },
+        Ok(None) => ok(vec![("state".into(), Json::Null)]),
+        Err(e) => store_err(e),
+    })
+}
+
+/// 状态镜像里的数字字段：真值才取（`s.created || Date.now()` 口径）。
+fn state_num(v: Option<&Json>) -> Option<i64> {
+    match v {
+        Some(x) if truthy(x) => x.as_f64().filter(|n| n.is_finite()).map(|n| n as i64),
+        _ => None,
+    }
+}
+
+/// 状态镜像 tags/keys 归一（sidecar state PUT 口径，与节点 PATCH 的
+/// toArr 略不同：字符串切分不去 #）。
+fn state_tags(v: Option<&Json>) -> String {
+    match v {
+        Some(a @ Json::Arr(_)) => a.to_line(),
+        Some(Json::Str(s)) => Json::Arr(
+            s.split([',', '，'])
+                .map(|x| x.trim().to_string())
+                .filter(|x| !x.is_empty())
+                .map(Json::Str)
+                .collect(),
+        )
+        .to_line(),
+        _ => "[]".to_string(),
+    }
+}
+
+fn handle_state_put(req: &Json) -> Json {
+    let b = body_of(req);
+    let state = match b.get("state") {
+        Some(v @ (Json::Obj(_) | Json::Arr(_))) => v.clone(),
+        _ => return err_status(400, "缺 state"),
+    };
+    with_store(req, |store| {
+        // 与原路由同序：先落 kv 镜像原文，再拆表同步；拆表失败镜像已在
+        if let Err(e) = store.kv_set("frontend-state", &state.to_line()) {
+            return store_err(e);
+        }
+        let sessions = match state.get("sessions") {
+            None | Some(Json::Null) => Vec::new(),
+            Some(Json::Arr(items)) => items.clone(),
+            Some(_) => return err_status(500, "state.sessions 不是数组，拆表同步失败（镜像已保存）"),
+        };
+        let count = sessions.len();
+        let mut states: Vec<SessionState> = Vec::new();
+        for s in &sessions {
+            let sid = match s.get("id") {
+                Some(v) if truthy(v) => js_string(v),
+                _ => return err_status(500, "state 会话缺 id，拆表同步失败（镜像已保存）"),
+            };
+            let now = memchain_storage::now_ms();
+            let created = state_num(s.get("created")).unwrap_or(now);
+            let session = Session {
+                id: sid.clone(),
+                title: body_str_or(s, "title", "新对话"),
+                parent: match s.get("parent") {
+                    Some(v) if truthy(v) => Some(js_string(v)),
+                    _ => None,
+                },
+                pinned: s.get("pinned").map(truthy).unwrap_or(false),
+                archived: s.get("archived").map(truthy).unwrap_or(false),
+                goal: body_str_or(s, "goal", ""),
+                work_path: body_str_or(s, "workPath", ""),
+                created,
+                updated: state_num(s.get("updated")).unwrap_or(now),
+            };
+            let msg_base = state_num(s.get("created")).unwrap_or(now);
+            let messages = match s.get("messages") {
+                Some(Json::Arr(items)) => items
+                    .iter()
+                    .enumerate()
+                    .map(|(i, m)| StoreMessage {
+                        id: 0,
+                        session_id: sid.clone(),
+                        role: match m.get("role") {
+                            Some(v) if !matches!(v, Json::Null) => js_string(v),
+                            _ => String::new(),
+                        },
+                        text: body_str_or(m, "text", ""),
+                        meta: body_str_or(m, "meta", ""),
+                        created: msg_base + i as i64,
+                    })
+                    .collect(),
+                _ => Vec::new(),
+            };
+            let mut nodes: Vec<StoreNode> = Vec::new();
+            if let Some(Json::Arr(items)) = s.get("nodes") {
+                for n in items {
+                    let nid = match n.get("id") {
+                        Some(v) if truthy(v) => js_string(v),
+                        _ => return err_status(500, "state 节点缺 id，拆表同步失败（镜像已保存）"),
+                    };
+                    // n.keys || n.semKeys || n.sem_keys 为数组才直用；
+                    // 否则看 (n.keys || n.sem_keys) 是不是字符串切分
+                    let keys_arr = ["keys", "semKeys", "sem_keys"]
+                        .iter()
+                        .find_map(|k| match n.get(k) {
+                            Some(v) if truthy(v) => Some(v),
+                            _ => None,
+                        })
+                        .filter(|v| matches!(v, Json::Arr(_)));
+                    let sem_keys = match keys_arr {
+                        Some(a) => a.to_line(),
+                        None => {
+                            let src = match n.get("keys") {
+                                Some(v) if truthy(v) => Some(v),
+                                _ => n.get("sem_keys"),
+                            };
+                            state_tags(src)
+                        }
+                    };
+                    nodes.push(StoreNode {
+                        id: nid,
+                        session_id: sid.clone(),
+                        title: body_str_or(n, "title", ""),
+                        body: body_str_or(n, "body", ""),
+                        kind: body_str_or(n, "kind", "RAG 语义点"),
+                        tags: state_tags(n.get("tags")),
+                        sem_keys,
+                        score: state_num(n.get("score")).unwrap_or(0),
+                        layer: body_str_or(n, "layer", "L1"),
+                        parent: match n.get("parent") {
+                            Some(v) if truthy(v) => Some(js_string(v)),
+                            _ => None,
+                        },
+                        created: state_num(n.get("created")).unwrap_or(now),
+                    });
+                }
+            }
+            states.push(SessionState { session, messages, nodes });
+        }
+        match store.sync_frontend_state(&states) {
+            Ok(()) => ok(vec![("sessions".into(), Json::Num(count.to_string()))]),
+            Err(e) => store_err(e),
+        }
+    })
+}
+
+/// SLC 降级回收（sidecar rebalance 口径）：严格三相位、达标即停——
+/// 1) 先清 RAG 片段降 L3 2) 再 L1 远端压 L2 3) 最后原 L2 压 L3；
+/// L3 的 TAG 索引永不回收。占用按形态估算（字数≈token 上限，
+/// L1 全量 / L2 1/4 / L3 1/16），预算默认 1M，旧 budgetNodes 按
+/// 每节点 50 token 折算。层级变更整批单事务落库（原路由逐行更新，
+/// 最终形态一致）。
+fn handle_memory_rebalance(req: &Json) -> Json {
+    let b = body_of(req);
+    let budget: f64 = match b.get("budgetTokens") {
+        Some(v) if !matches!(v, Json::Null) => v.as_f64().unwrap_or(f64::NAN),
+        _ => match b.get("budgetNodes") {
+            Some(v) if truthy(v) => v.as_f64().unwrap_or(f64::NAN) * 50.0,
+            _ => 1_000_000.0,
+        },
+    };
+    let budget = if budget.is_nan() { f64::NAN } else { budget.max(0.0).floor() };
+    with_store(req, |store| {
+        let all = match store.list_nodes_oldest_first() {
+            Ok(a) => a,
+            Err(e) => return store_err(e),
+        };
+        let form_tokens = |n: &StoreNode, layer: &str| -> i64 {
+            let len = n.body.encode_utf16().count().max(1) as f64;
+            let factor = match layer {
+                "L1" => 1.0,
+                "L2" => 0.25,
+                _ => 0.0625,
+            };
+            (len * factor).ceil() as i64
+        };
+        let tokens_before: i64 = all.iter().map(|n| form_tokens(n, &n.layer)).sum();
+        let mut tokens_after = tokens_before;
+        // (id, kind, from, to, phase, savedTokens)
+        let mut actions: Vec<(String, String, String, &'static str, i64, i64)> = Vec::new();
+        let is_tag = |n: &StoreNode| n.kind.starts_with("TAG");
+        let oldest_first = |x: &StoreNode, y: &StoreNode| {
+            x.created.cmp(&y.created).then(x.score.cmp(&y.score))
+        };
+        let apply = |n: &StoreNode, to: &'static str, phase: i64,
+                         tokens_after: &mut i64,
+                         actions: &mut Vec<(String, String, String, &'static str, i64, i64)>| {
+            let saved = form_tokens(n, &n.layer) - form_tokens(n, to);
+            actions.push((n.id.clone(), n.kind.clone(), n.layer.clone(), to, phase, saved));
+            *tokens_after -= saved;
+        };
+        // 相位 1：清 RAG 片段（深层、旧、低分优先）
+        let mut phase1: Vec<&StoreNode> =
+            all.iter().filter(|n| !is_tag(n) && n.layer != "L3").collect();
+        phase1.sort_by(|x, y| y.layer.cmp(&x.layer).then_with(|| oldest_first(x, y)));
+        for n in phase1 {
+            if (tokens_after as f64) <= budget {
+                break;
+            }
+            apply(n, "L3", 1, &mut tokens_after, &mut actions);
+        }
+        // 相位 2：L1 远端（最旧的 L1）压 L2
+        let mut phase2: Vec<&StoreNode> =
+            all.iter().filter(|n| is_tag(n) && n.layer == "L1").collect();
+        phase2.sort_by(|x, y| oldest_first(x, y));
+        for n in phase2 {
+            if (tokens_after as f64) <= budget {
+                break;
+            }
+            apply(n, "L2", 2, &mut tokens_after, &mut actions);
+        }
+        // 相位 3：原 L2 压 L3（快照 layer，本轮刚压下的不二次压缩）
+        let mut phase3: Vec<&StoreNode> =
+            all.iter().filter(|n| is_tag(n) && n.layer == "L2").collect();
+        phase3.sort_by(|x, y| oldest_first(x, y));
+        for n in phase3 {
+            if (tokens_after as f64) <= budget {
+                break;
+            }
+            apply(n, "L3", 3, &mut tokens_after, &mut actions);
+        }
+        if !actions.is_empty() {
+            let layers: Vec<(String, memchain_storage::Layer)> = actions
+                .iter()
+                .map(|a| {
+                    (
+                        a.0.clone(),
+                        memchain_storage::Layer::parse(a.3).unwrap_or(memchain_storage::Layer::L3),
+                    )
+                })
+                .collect();
+            if let Err(e) = store.set_node_layers(&layers) {
+                return store_err(e);
+            }
+        }
+        let moved = Json::Obj(vec![
+            ("toL2".into(), Json::Num(actions.iter().filter(|a| a.3 == "L2").count().to_string())),
+            ("toL3".into(), Json::Num(actions.iter().filter(|a| a.3 == "L3").count().to_string())),
+            ("ragCleared".into(), Json::Num(actions.iter().filter(|a| a.4 == 1).count().to_string())),
+        ]);
+        ok(vec![
+            ("total".into(), Json::Num(all.len().to_string())),
+            ("moved".into(), moved),
+            (
+                "budgetTokens".into(),
+                if budget.is_nan() { Json::Null } else { json_num(budget) },
+            ),
+            ("tokensBefore".into(), Json::Num(tokens_before.to_string())),
+            ("tokensAfter".into(), Json::Num(tokens_after.to_string())),
+            ("satisfied".into(), Json::Bool((tokens_after as f64) <= budget)),
+            (
+                "actions".into(),
+                Json::Arr(
+                    actions
+                        .iter()
+                        .take(1000)
+                        .map(|a| {
+                            Json::Obj(vec![
+                                ("id".into(), Json::Str(a.0.clone())),
+                                ("kind".into(), Json::Str(a.1.clone())),
+                                ("from".into(), Json::Str(a.2.clone())),
+                                ("to".into(), Json::Str(a.3.to_string())),
+                                ("phase".into(), Json::Num(a.4.to_string())),
+                                ("savedTokens".into(), Json::Num(a.5.to_string())),
+                            ])
+                        })
+                        .collect(),
+                ),
+            ),
+        ])
+    })
+}
+
 fn handle(req: &Json) -> Json {
     let op = match req_str(req, "op") {
         Ok(op) => op,
@@ -676,6 +1757,27 @@ fn handle(req: &Json) -> Json {
                         "exec",
                         "memory.search",
                         "prompt.optimize",
+                        "sessions.list",
+                        "sessions.create",
+                        "sessions.patch",
+                        "sessions.delete",
+                        "messages.list",
+                        "messages.post",
+                        "nodes.list",
+                        "nodes.patch",
+                        "nodes.delete",
+                        "mistakes.list",
+                        "mistakes.create",
+                        "mistakes.delete",
+                        "providers.list",
+                        "providers.upsert",
+                        "providers.delete",
+                        "plugins.list",
+                        "plugins.create",
+                        "plugins.delete",
+                        "state.get",
+                        "state.put",
+                        "memory.rebalance",
                         "account.check",
                         "update.validate",
                         "team.code",
@@ -687,6 +1789,27 @@ fn handle(req: &Json) -> Json {
                 ),
             ),
         ]),
+        "sessions.list" => handle_sessions_list(req),
+        "sessions.create" => handle_sessions_create(req),
+        "sessions.patch" => handle_sessions_patch(req),
+        "sessions.delete" => handle_sessions_delete(req),
+        "messages.list" => handle_messages_list(req),
+        "messages.post" => handle_messages_post(req),
+        "nodes.list" => handle_nodes_list(req),
+        "nodes.patch" => handle_nodes_patch(req),
+        "nodes.delete" => handle_nodes_delete(req),
+        "mistakes.list" => handle_mistakes_list(req),
+        "mistakes.create" => handle_mistakes_create(req),
+        "mistakes.delete" => handle_mistakes_delete(req),
+        "providers.list" => handle_providers_list(req),
+        "providers.upsert" => handle_providers_upsert(req),
+        "providers.delete" => handle_providers_delete(req),
+        "plugins.list" => handle_plugins_list(req),
+        "plugins.create" => handle_plugins_create(req),
+        "plugins.delete" => handle_plugins_delete(req),
+        "state.get" => handle_state_get(req),
+        "state.put" => handle_state_put(req),
+        "memory.rebalance" => handle_memory_rebalance(req),
         "memory.search" => handle_memory_search(req),
         "prompt.optimize" => handle_prompt_optimize(req),
         "account.check" => {
@@ -819,7 +1942,7 @@ fn handle(req: &Json) -> Json {
             }
         }
         other => err(format!(
-            "未知 op：{other}（支持 health/list/read/write/exec/memory.search/prompt.optimize）"
+            "未知 op：{other}（支持 health/list/read/write/exec/memory.search/prompt.optimize/sessions.*/messages.*/nodes.*/mistakes.*）"
         )),
     }
 }
@@ -843,7 +1966,7 @@ fn main() {
         Some("--help" | "-h") => {
             println!(
                 "memchain-core {} — stdin 一行 JSON 请求，stdout 一行 JSON 响应（读到 EOF 退出）\n\
-                 op: health | list | read | write | exec | memory.search | prompt.optimize\n\
+                 op: health | list | read | write | exec | memory.search | prompt.optimize | sessions.* | messages.* | nodes.* | mistakes.*\n\
                  例: {{\"op\":\"health\"}}\n\
                      {{\"op\":\"write\",\"path\":\"a.txt\",\"content\":\"你好\",\"perm\":\"workspace\",\"workspace\":\"/abs/ws\"}}",
                 env!("CARGO_PKG_VERSION")
@@ -902,6 +2025,9 @@ mod tests {
             let _ = std::fs::remove_dir_all(&self.0);
         }
     }
+
+    /// 数据路由测试串行锁：静态 Store 缓存按 dbPath 切换，并行跑会串库。
+    static DATA_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     fn req(s: &str) -> Json {
         Parser::parse(&handle_line(s)).unwrap()
@@ -1085,5 +2211,252 @@ mod tests {
             .unwrap()
             .contains("【目标】"));
         assert!(!is_ok(&req(r#"{"op":"prompt.optimize"}"#)));
+    }
+
+    #[test]
+    fn data_routes_sessions_messages_nodes_mistakes() {
+        let _guard = DATA_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let root = TempDir::new("data-routes");
+        let db = root.0.join("memchain.db");
+        let mut db_json = String::new();
+        write_json_string(&db.to_string_lossy(), &mut db_json);
+        let call = |body: String| -> Json {
+            Parser::parse(&handle_line(&format!(
+                r#"{{"dbPath":{db_json},{body}}}"#
+            )))
+            .unwrap()
+        };
+
+        // 会话创建：缺省 id/title、pinned 0/1 数字、回构造对象
+        let v = call(r#""op":"sessions.create","body":{"id":"s1","title":"青岚计划","pinned":true}"#.into());
+        assert!(is_ok(&v), "{v:?}");
+        let s = v.get("session").unwrap();
+        assert_eq!(s.get("pinned"), Some(&Json::Num("1".into())));
+        assert_eq!(s.get("archived"), Some(&Json::Num("0".into())));
+        assert_eq!(s.get("parent"), Some(&Json::Null));
+        let v = call(r#""op":"sessions.create","body":{}"#.into());
+        let auto = v.get("session").unwrap();
+        assert!(auto.get("id").unwrap().as_str().unwrap().starts_with("s-"));
+        assert_eq!(auto.get("title").unwrap().as_str().unwrap(), "新对话");
+        // 同 id 再建：upsert 只更新 title/parent/updated
+        let v = call(r#""op":"sessions.create","body":{"id":"s1","title":"青岚计划定版"}"#.into());
+        assert!(is_ok(&v));
+        let v = call(r#""op":"sessions.list""#.into());
+        let rows = v.get("sessions").unwrap().as_arr().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].get("id").unwrap().as_str().unwrap(), "s1", "置顶优先");
+        assert_eq!(rows[0].get("title").unwrap().as_str().unwrap(), "青岚计划定版");
+        assert_eq!(rows[0].get("pinned"), Some(&Json::Num("1".into())), "pinned 不被覆盖");
+
+        // 会话 PATCH：布尔转 0/1、workPath 落 work_path
+        let v = call(r#""op":"sessions.patch","id":"s1","body":{"pinned":false,"workPath":"D:/work","goal":"联调"}"#.into());
+        assert!(is_ok(&v), "{v:?}");
+        let v = call(r#""op":"sessions.list""#.into());
+        let s1 = v.get("sessions").unwrap().as_arr().unwrap()
+            .iter().find(|x| x.get("id").unwrap().as_str() == Some("s1")).unwrap().clone();
+        assert_eq!(s1.get("pinned"), Some(&Json::Num("0".into())));
+        assert_eq!(s1.get("work_path").unwrap().as_str().unwrap(), "D:/work");
+        assert_eq!(s1.get("goal").unwrap().as_str().unwrap(), "联调");
+
+        // 消息：空消息 400、追加后按序读回且只带四字段
+        let v = call(r#""op":"messages.post","sessionId":"s1","body":{"text":""}"#.into());
+        assert!(!is_ok(&v));
+        assert_eq!(v.get("status"), Some(&Json::Num("400".into())));
+        assert_eq!(v.get("hint").unwrap().as_str().unwrap(), "消息不能为空");
+        assert!(is_ok(&call(r#""op":"messages.post","sessionId":"s1","body":{"role":"user","text":"预算是三千五百元，目标下周联调"}"#.into())));
+        assert!(is_ok(&call(r#""op":"messages.post","sessionId":"s1","body":{"role":"assistant","text":"已记录预算三千五百元"}"#.into())));
+        let v = call(r#""op":"messages.list","sessionId":"s1""#.into());
+        let msgs = v.get("messages").unwrap().as_arr().unwrap();
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[0].get("role").unwrap().as_str().unwrap(), "user");
+        assert!(msgs[0].get("id").is_none(), "消息行不带 id（原契约四字段）");
+
+        // 节点：直插一行后 list/patch/delete 全走 op
+        {
+            let store = Store::open(&db).unwrap();
+            store.insert_node(&StoreNode {
+                id: "n1".into(), session_id: "s1".into(), title: "预算".into(),
+                body: "青岚计划的预算是三千五百元。负责人是陈晓峰。".into(),
+                kind: "TAG 关键点".into(), tags: "[\"预算\"]".into(), sem_keys: "[]".into(),
+                score: 80, layer: "L1".into(), parent: None, created: 1000,
+            }).unwrap();
+            store.insert_node(&StoreNode {
+                id: "n2".into(), session_id: "s1".into(), title: "子节点".into(),
+                body: "子节点正文足够长。".into(), kind: "RAG 语义点".into(),
+                tags: "[]".into(), sem_keys: "[]".into(), score: 40, layer: "L2".into(),
+                parent: Some("n1".into()), created: 2000,
+            }).unwrap();
+        }
+        let v = call(r#""op":"nodes.list","sessionId":"s1""#.into());
+        assert_eq!(v.get("nodes").unwrap().as_arr().unwrap().len(), 2);
+        // patch 改预算句：记错入本、tags 字符串切分、score 取整、layer 白名单
+        let v = call(r#""op":"nodes.patch","id":"n1","body":{"body":"青岚计划的预算是四千元。负责人是陈晓峰。","tags":"预算, #定版","keys":["青岚计划"],"score":88.6,"layer":"L9"}"#.into());
+        assert!(is_ok(&v), "{v:?}");
+        let node = v.get("node").unwrap();
+        assert_eq!(node.get("tags").unwrap().as_str().unwrap(), "[\"预算\",\"定版\"]");
+        assert_eq!(node.get("sem_keys").unwrap().as_str().unwrap(), "[\"青岚计划\"]");
+        assert_eq!(node.get("score"), Some(&Json::Num("89".into())));
+        assert_eq!(node.get("layer").unwrap().as_str().unwrap(), "L1", "非法 layer 不改");
+        let mk = v.get("mistake").unwrap();
+        assert!(mk.get("wrong").unwrap().as_str().unwrap().contains("三千五百"));
+        assert!(mk.get("correct").unwrap().as_str().unwrap().contains("四千"));
+        assert_eq!(mk.get("source").unwrap().as_str().unwrap(), "手动修改");
+        // 纯补充不记错
+        let v = call(r#""op":"nodes.patch","id":"n1","body":{"body":"青岚计划的预算是四千元。负责人是陈晓峰。补充一句新的安排说明。"}"#.into());
+        assert_eq!(v.get("mistake"), Some(&Json::Null));
+        // 节点不存在 404
+        let v = call(r#""op":"nodes.patch","id":"nope","body":{"title":"x"}"#.into());
+        assert_eq!(v.get("status"), Some(&Json::Num("404".into())));
+        assert!(v.get("hint").unwrap().as_str().unwrap().contains("节点不存在"));
+
+        // 记错本：list 带 sessionTitle（会话表标题）、q 过滤、create 去重、delete
+        let v = call(r#""op":"mistakes.list","sessionId":"s1""#.into());
+        assert_eq!(v.get("total"), Some(&Json::Num("1".into())));
+        let m0 = &v.get("mistakes").unwrap().as_arr().unwrap()[0];
+        assert_eq!(m0.get("sessionTitle").unwrap().as_str().unwrap(), "青岚计划定版");
+        let v = call(r#""op":"mistakes.list","q":"三千五百""#.into());
+        assert_eq!(v.get("total"), Some(&Json::Num("1".into())));
+        let v = call(r#""op":"mistakes.create","body":{"nodeId":"n1","wrong":"负责人是李四","correct":"负责人是陈晓峰"}"#.into());
+        assert!(is_ok(&v), "{v:?}");
+        let mk_id = v.get("mistake").unwrap().get("id").unwrap().as_str().unwrap().to_string();
+        let v = call(r#""op":"mistakes.create","body":{"nodeId":"n1","wrong":"负责人是李四","correct":"负责人是陈晓峰"}"#.into());
+        assert_eq!(v.get("duplicate"), Some(&Json::Bool(true)));
+        let v = call(r#""op":"mistakes.create","body":{"wrong":"","correct":"x"}"#.into());
+        assert_eq!(v.get("status"), Some(&Json::Num("400".into())));
+        let v = call(format!(r#""op":"mistakes.delete","id":"{mk_id}""#));
+        assert_eq!(v.get("deleted"), Some(&Json::Num("1".into())));
+
+        // 删节点：子节点 parent 置空；删会话级联
+        let v = call(r#""op":"nodes.delete","id":"n1""#.into());
+        assert_eq!(v.get("deleted"), Some(&Json::Num("1".into())));
+        let v = call(r#""op":"nodes.list","sessionId":"s1""#.into());
+        let left = v.get("nodes").unwrap().as_arr().unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].get("parent"), Some(&Json::Null));
+        assert!(is_ok(&call(r#""op":"sessions.delete","id":"s1""#.into())));
+        let v = call(r#""op":"messages.list","sessionId":"s1""#.into());
+        assert_eq!(v.get("messages").unwrap().as_arr().unwrap().len(), 0);
+        let v = call(r#""op":"nodes.list","sessionId":"s1""#.into());
+        assert_eq!(v.get("nodes").unwrap().as_arr().unwrap().len(), 0);
+
+        // 缺 dbPath 明确报错不崩
+        assert!(!is_ok(&req(r#"{"op":"sessions.list"}"#)));
+    }
+
+    #[test]
+    fn data_routes_providers_plugins_state_rebalance() {
+        let _guard = DATA_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let root = TempDir::new("data-routes2");
+        let db = root.0.join("memchain.db");
+        let mut db_json = String::new();
+        write_json_string(&db.to_string_lossy(), &mut db_json);
+        let call = |body: String| -> Json {
+            Parser::parse(&handle_line(&format!(r#"{{"dbPath":{db_json},{body}}}"#))).unwrap()
+        };
+
+        // 提供商：缺 id 400、upsert 尾号/旧地址保留、list 不带 updated、delete
+        let v = call(r#""op":"providers.upsert","body":{}"#.into());
+        assert_eq!(v.get("status"), Some(&Json::Num("400".into())));
+        assert!(is_ok(&call(r#""op":"providers.upsert","body":{"id":"deepseek","name":"DeepSeek","baseUrl":"https://api.deepseek.com/v1","models":["deepseek-chat"],"keyTail":"…wxyz","custom":false}"#.into())));
+        // 再存不带 baseUrl/keyTail：旧值保留，models 覆盖
+        assert!(is_ok(&call(r#""op":"providers.upsert","body":{"id":"deepseek","models":["deepseek-chat","deepseek-reasoner"]}"#.into())));
+        let v = call(r#""op":"providers.list""#.into());
+        let rows = v.get("providers").unwrap().as_arr().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].get("base_url").unwrap().as_str().unwrap(), "https://api.deepseek.com/v1");
+        assert_eq!(rows[0].get("key_tail").unwrap().as_str().unwrap(), "…wxyz");
+        assert_eq!(rows[0].get("custom"), Some(&Json::Num("0".into())));
+        assert!(rows[0].get("updated").is_none(), "providers 行不带 updated（原契约）");
+        assert!(is_ok(&call(r#""op":"providers.delete","id":"deepseek""#.into())));
+        let v = call(r#""op":"providers.list""#.into());
+        assert_eq!(v.get("providers").unwrap().as_arr().unwrap().len(), 0);
+
+        // 插件：无 bundle 且不 allowPlain 拒绝、allowPlain 入库、list/delete
+        let v = call(r#""op":"plugins.create","body":{"name":"plain","manifest":{"name":"plain","version":"1.0"}}"#.into());
+        assert_eq!(v.get("status"), Some(&Json::Num("400".into())));
+        assert!(v.get("hint").unwrap().as_str().unwrap().contains("dsh.bundle"));
+        let v = call(r#""op":"plugins.create","body":{"name":"plain","allowPlain":true,"manifest":{"name":"plain","version":"1.0"}}"#.into());
+        assert!(is_ok(&v), "{v:?}");
+        assert_eq!(v.get("name").unwrap().as_str().unwrap(), "plain");
+        let v = call(r#""op":"plugins.create","body":{"manifest":{"name":"dshp","version":"2.0","dsh":{"bundle":"index.js"}}}"#.into());
+        assert!(is_ok(&v), "{v:?}");
+        let v = call(r#""op":"plugins.list""#.into());
+        let rows = v.get("plugins").unwrap().as_arr().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].get("enabled"), Some(&Json::Num("1".into())));
+        assert!(rows[0].get("manifest").is_none(), "plugins 行不带 manifest（原契约）");
+        assert!(is_ok(&call(r#""op":"plugins.delete","name":"plain""#.into())));
+
+        // 状态镜像：put 拆表（会话/消息/节点）+ get 原样读回
+        let v = call(r#""op":"state.get""#.into());
+        assert_eq!(v.get("state"), Some(&Json::Null));
+        let v = call(r#""op":"state.put","body":{}"#.into());
+        assert_eq!(v.get("status"), Some(&Json::Num("400".into())));
+        let v = call(r#""op":"state.put","body":{"state":{"sessions":[
+          {"id":"st1","title":"镜像会话","created":5000,"updated":6000,"pinned":true,
+           "messages":[{"role":"user","text":"第一句"},{"role":"assistant","text":"第二句"}],
+           "nodes":[{"id":"sn1","title":"节点","body":"镜像节点正文内容足够长","tags":"甲,乙","keys":["丙"],"score":70,"layer":"L2","created":5500}]}
+        ],"shareGroups":[]}}"#.into());
+        assert!(is_ok(&v), "{v:?}");
+        assert_eq!(v.get("sessions"), Some(&Json::Num("1".into())));
+        let v = call(r#""op":"sessions.list""#.into());
+        let rows = v.get("sessions").unwrap().as_arr().unwrap();
+        assert_eq!(rows[0].get("title").unwrap().as_str().unwrap(), "镜像会话");
+        assert_eq!(rows[0].get("pinned"), Some(&Json::Num("1".into())));
+        let v = call(r#""op":"messages.list","sessionId":"st1""#.into());
+        let msgs = v.get("messages").unwrap().as_arr().unwrap();
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[0].get("created"), Some(&Json::Num("5000".into())));
+        assert_eq!(msgs[1].get("created"), Some(&Json::Num("5001".into())));
+        let v = call(r#""op":"nodes.list","sessionId":"st1""#.into());
+        let node = &v.get("nodes").unwrap().as_arr().unwrap()[0];
+        assert_eq!(node.get("tags").unwrap().as_str().unwrap(), "[\"甲\",\"乙\"]");
+        assert_eq!(node.get("sem_keys").unwrap().as_str().unwrap(), "[\"丙\"]");
+        assert_eq!(node.get("kind").unwrap().as_str().unwrap(), "RAG 语义点");
+        let v = call(r#""op":"state.get""#.into());
+        assert_eq!(
+            v.get("state").unwrap().get("sessions").unwrap().as_arr().unwrap().len(),
+            1
+        );
+
+        // SLC 回收：预算压到极小，三相位依次降级、TAG L3 不回收
+        {
+            let store = Store::open(&db).unwrap();
+            for (id, kind, layer, created) in [
+                ("r1", "RAG 语义点", "L1", 100),
+                ("t1", "TAG 关键点", "L1", 200),
+                ("t2", "TAG 关键点", "L2", 300),
+                ("t3", "TAG 突破点", "L3", 400),
+            ] {
+                store.insert_node(&StoreNode {
+                    id: id.into(), session_id: "st1".into(), title: id.into(),
+                    body: "这是一段足够长的记忆正文用来估算形态占用".into(),
+                    kind: kind.into(), tags: "[]".into(), sem_keys: "[]".into(),
+                    score: 50, layer: layer.into(), parent: None, created,
+                }).unwrap();
+            }
+        }
+        let v = call(r#""op":"memory.rebalance","body":{"budgetTokens":1}"#.into());
+        assert!(is_ok(&v), "{v:?}");
+        assert_eq!(v.get("total"), Some(&Json::Num("5".into())));
+        let moved = v.get("moved").unwrap();
+        assert_eq!(moved.get("ragCleared"), Some(&Json::Num("2".into())), "sn1(L2 RAG)+r1 先清");
+        assert_eq!(moved.get("toL2"), Some(&Json::Num("1".into())));
+        assert_eq!(moved.get("toL3"), Some(&Json::Num("3".into())));
+        assert_eq!(v.get("satisfied"), Some(&Json::Bool(false)), "预算 1 达不到如实报");
+        let v = call(r#""op":"nodes.list","sessionId":"st1""#.into());
+        let layer_of = |id: &str| {
+            v.get("nodes").unwrap().as_arr().unwrap().iter()
+                .find(|n| n.get("id").unwrap().as_str() == Some(id)).unwrap()
+                .get("layer").unwrap().as_str().unwrap().to_string()
+        };
+        assert_eq!(layer_of("r1"), "L3");
+        assert_eq!(layer_of("t1"), "L2");
+        assert_eq!(layer_of("t2"), "L3");
+        assert_eq!(layer_of("t3"), "L3");
+        // 预算充足时不动
+        let v = call(r#""op":"memory.rebalance","body":{}"#.into());
+        assert_eq!(v.get("satisfied"), Some(&Json::Bool(true)));
+        assert_eq!(v.get("actions").unwrap().as_arr().unwrap().len(), 0);
     }
 }

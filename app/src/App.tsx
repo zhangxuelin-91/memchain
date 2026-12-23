@@ -147,6 +147,8 @@ export default function App() {
   const [deleteId, setDeleteId] = useState<string | null>(null);
   const [confirmFull, setConfirmFull] = useState(false);
   const [tableId, setTableId] = useState<string | null>(null);
+  const [insertRequest, setInsertRequest] = useState<
+    { text: string; nonce: number } | null>(null);
 
   useEffect(() => { void s.init(); }, []); // eslint-disable-line react-hooks/exhaustive-deps
   // Tauri 壳内才显示红黄绿圆点与边缘缩放（CSS 以 body.mc-tauri 为开关）
@@ -360,7 +362,10 @@ export default function App() {
               } else {
                 const lastUser = [...msgs.slice(0, i)].reverse()
                   .find((m) => m.role === 'user');
-                if (lastUser) s.sendMessage(lastUser.text);
+                if (lastUser) {
+                  s.sendMessage(lastUser.text
+                    .split(/\n\n(?=【(?:附件|引用|图片附件)：)/)[0]);
+                }
                 else s.showNotice('这条回复前面没有可重试的用户消息');
               }
             }}
@@ -374,8 +379,24 @@ export default function App() {
             effort={s.effort}
             busy={s.busy}
             onSend={s.sendMessage}
-            onRollback={() => s.showNotice('回退本阶段还没接进来。')}
-            onAttach={() => s.showNotice('附件本阶段还没接进来，先发文字消息。')}
+            onRollback={s.rollbackLast}
+            mentionItems={[
+              ...s.sessions.filter((x) => !x.archived).slice(0, 12).map((x) => ({
+                kind: 'session' as const, label: x.title, ref: x.id,
+                hint: x.id === s.activeId ? '当前对话' : undefined,
+              })),
+              ...nodes.slice(0, 12).map((n) => ({
+                kind: 'node' as const, label: n.title, ref: n.id, hint: n.kind,
+              })),
+            ]}
+            onLoadFileMentions={async () => {
+              const d = await api.listFiles();
+              return d.files.filter((f) => !f.dir).slice(0, 30).map((f) => ({
+                kind: 'file' as const, label: f.name, ref: f.name,
+                hint: '工作区文件',
+              }));
+            }}
+            insertRequest={insertRequest}
             onNotice={s.showNotice}
             onSetGoal={() => {
               if (!session) { s.showNotice('先新建或选中一个对话，再设定目标。'); return; }
@@ -418,6 +439,10 @@ export default function App() {
           onTabChange={s.setRightTab}
           onSelectNode={s.selectNode}
           onSemanticEdit={s.semanticEdit}
+          onMentionFile={(rel) => {
+            setInsertRequest({ text: `@文件：${rel} `, nonce: Date.now() });
+            s.showNotice(`已把 @文件：${rel} 放进输入框，发送时展开文件内容`);
+          }}
         />
       </main>
       {s.consoleOpen && (
@@ -425,9 +450,14 @@ export default function App() {
           nodes={nodes}
           models={s.models}
           selectedId={s.selectedNodeId}
+          sessionTitle={session?.title}
+          goal={session?.goal}
           onBack={() => s.setConsoleOpen(false)}
           onSelectNode={s.selectNode}
           onSemanticEdit={s.semanticEdit}
+          onCreateNode={s.createNode}
+          onUpdateNode={s.updateNode}
+          onDeleteNode={s.deleteNode}
           onExportSnapshot={() => {
             const blob = new Blob([JSON.stringify({
               app: '忆链 MemChain', exportedAt: new Date().toISOString(),

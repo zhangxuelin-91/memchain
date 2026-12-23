@@ -1,6 +1,6 @@
 {
-  "version": "0.3.27",
-  "packageUrl": "package-0.3.27.json",
-  "sha256": "3ceab677681d8bd322332fc894212a97bba3e23fc8bce88b96075da86e6307cf",
-  "notes": "账号更新团队插件迁Rust/React前端接入"
+  "version": "0.3.28",
+  "packageUrl": "package-0.3.28.json",
+  "sha256": "3663c4f8dc55ac04e140f7ba5112199d99c13240270bcfbbf9c3c1b531fd4d26",
+  "notes": "React补缺口与数据路由迁Rust"
 }

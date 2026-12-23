@@ -5,9 +5,13 @@
 // 不假装回复、不丢输入（sendMessage 返回 false 时 Composer 不清空）。
 import { create } from 'zustand';
 import * as api from '../lib/api';
+import {
+  composeStoredText, findMentions, type MentionBlock,
+} from '../lib/compose';
 import type {
-  EffortLevel, Health, ModelOption, MultiConfig, PermissionMode, Provider,
-  RightTab, Session, SettingsSection, SidePanel, SlcStatus, TeamState,
+  Attachment, EffortLevel, Health, MentionItem, ModelOption, MultiConfig,
+  PermissionMode, Provider, RightTab, Session, SettingsSection, SidePanel,
+  SlcStatus, TeamState,
 } from '../lib/types';
 
 const LS = {
@@ -98,7 +102,20 @@ export interface AppState {
   selectSession: (id: string) => Promise<void>;
   newSession: () => Promise<void>;
   /** 返回 false = 未受理（离线/忙），Composer 保留输入不清空 */
-  sendMessage: (text: string) => boolean;
+  sendMessage: (text: string, attachments?: Attachment[]) => boolean;
+  /**
+   * 回退上一轮：删掉最后一条用户消息及其后回复（sidecar 真删），
+   * 返回原文供 Composer 放回输入框；无可回退返回 null。
+   */
+  rollbackLast: () => Promise<string | null>;
+  /** 图谱控制台节点增删改（落 sidecar 后刷新当前会话节点） */
+  createNode: (args: {
+    title: string; body?: string; kind?: string; parent?: string | null;
+  }) => Promise<boolean>;
+  updateNode: (id: string, patch: {
+    title?: string; body?: string; kind?: string;
+  }) => Promise<boolean>;
+  deleteNode: (id: string) => Promise<boolean>;
   semanticEdit: (instruction: string, slot: string | null) => Promise<boolean>;
   setGoal: (goal: string) => Promise<void>;
   renameSession: (id: string, title: string) => Promise<void>;
@@ -152,6 +169,66 @@ export const useAppStore = create<AppState>()((set, get) => {
 
   const refreshSlc = () => {
     api.getSlc().then((slc) => set({ slc })).catch(() => { /* 条形图降级为空 */ });
+  };
+
+  /**
+   * @引用展开：@会话：标题 → 该会话最近消息；@记忆：标题 → 节点正文；
+   * @文件：相对路径 → 工作区文件内容（截断）。展开失败逐项标注，不假装。
+   */
+  const expandMentions = async (
+    text: string, activeSid: string,
+  ): Promise<MentionBlock[]> => {
+    const st = get();
+    const active = st.sessions.find((s) => s.id === activeSid);
+    const items: MentionItem[] = [
+      ...st.sessions.map((s) => ({
+        kind: 'session' as const, label: s.title, ref: s.id,
+      })),
+      ...(active?.nodes ?? []).map((n) => ({
+        kind: 'node' as const, label: n.title, ref: n.id,
+      })),
+    ];
+    const blocks: MentionBlock[] = [];
+    for (const item of findMentions(text, items)) {
+      if (item.kind === 'session') {
+        const target = st.sessions.find((s) => s.id === item.ref);
+        const msgs = target?.loaded
+          ? target.messages
+          : await api.listMessages(item.ref).catch(() => []);
+        const body = msgs.slice(-12)
+          .map((m) => `${m.role === 'user' ? '我' : '忆链'}：${m.text.slice(0, 800)}`)
+          .join('\n');
+        blocks.push({
+          title: `会话《${item.label}》最近 ${Math.min(msgs.length, 12)} 条`,
+          content: body || '（该会话暂无消息）',
+        });
+      } else {
+        const node = active?.nodes.find((n) => n.id === item.ref);
+        if (node) {
+          blocks.push({
+            title: `记忆节点《${node.title}》`,
+            content: node.body || node.keys.join(' · ') || '（无正文）',
+          });
+        }
+      }
+    }
+    // @文件：路径（无空格，Composer 从工作区文件列表插入相对路径）
+    const fileRefs = [...text.matchAll(/@文件：([^\s@]+)/g)].map((m) => m[1]);
+    const ws = st.health?.workspace ?? '';
+    for (const rel of [...new Set(fileRefs)]) {
+      const abs = /^([a-zA-Z]:[\\/]|\/)/.test(rel) ? rel : `${ws}/${rel}`;
+      try {
+        const f = await api.readFile(abs);
+        blocks.push({
+          title: `文件 ${rel}`,
+          content: f.content.length > 20000
+            ? `${f.content.slice(0, 20000)}\n…（已截断）` : f.content,
+        });
+      } catch (e) {
+        blocks.push({ title: `文件 ${rel}`, content: `（读取失败：${errText(e)}）` });
+      }
+    }
+    return blocks;
   };
 
   return {
@@ -293,9 +370,9 @@ export const useAppStore = create<AppState>()((set, get) => {
       }
     },
 
-    sendMessage: (raw) => {
+    sendMessage: (raw, attachments = []) => {
       const text = raw.trim();
-      if (!text) return false;
+      if (!text && attachments.length === 0) return false;
       const st = get();
       if (st.busy) { showNotice('上一条还在生成，等它回完再发。'); return false; }
       if (st.conn !== 'online') {
@@ -325,13 +402,31 @@ export const useAppStore = create<AppState>()((set, get) => {
 
           // 2) 优化在输入框内完成（停顿自动优化、可改可还原，Composer 负责）；
           //    发送只发输入框当前内容，不在发送时/发送后偷偷改（单文件 v53 口径）
-          const sendText = text;
+          //    附件与 @引用在此展开拼进全文落库（展示层折叠），模型/记忆看全文
+          const mentionBlocks = await expandMentions(text, sid).catch((e) => {
+            showNotice(`引用展开失败，按原文发送：${errText(e)}`);
+            return [] as MentionBlock[];
+          });
+          const sendText = composeStoredText(
+            text || '（见附件）', attachments, mentionBlocks);
           const userMeta = '刚刚';
+          // 文本附件另存工作区 attachments/（右栏文件页可见）；存不下不挡发送
+          const ws = get().health?.workspace;
+          if (ws) {
+            for (const a of attachments) {
+              if (a.kind !== 'text' || a.content == null) continue;
+              const safe = a.name.replace(/[\\/:*?"<>|]/g, '_');
+              api.writeFile(`${ws}/attachments/${Date.now()}-${safe}`, a.content)
+                .catch((e) => showNotice(
+                  `附件「${a.name}」没存进工作区（${errText(e)}），内容已随消息发送`));
+            }
+          }
 
           // 3) 用户消息上屏 + 落库（extract 读 messages 表，必须先落）
           patchLocal(sid, (s) => ({
             ...s, updated: Date.now(),
-            title: s.title === '新对话' ? sendText.slice(0, 22) : s.title,
+            title: s.title === '新对话'
+              ? (text || attachments[0]?.name || '新对话').slice(0, 22) : s.title,
             messages: [...s.messages,
               { role: 'user', text: sendText, meta: userMeta, created: Date.now() }],
           }));
@@ -384,12 +479,25 @@ export const useAppStore = create<AppState>()((set, get) => {
               ...s, messages: [...s.messages,
                 { role: 'assistant', text: '', meta: slot, created: Date.now() }],
             }));
-            const history = (get().sessions.find((s) => s.id === sid)?.messages ?? [])
-              .slice(0, -1)
-              .filter((m) => m.text.trim() && m.meta !== '未接入模型'
-                && !m.text.startsWith('调用失败：'))
-              .slice(-20)
-              .map((m) => ({ role: m.role, content: m.text }));
+            const history: api.ChatTurn[] =
+              (get().sessions.find((s) => s.id === sid)?.messages ?? [])
+                .slice(0, -1)
+                .filter((m) => m.text.trim() && m.meta !== '未接入模型'
+                  && !m.text.startsWith('调用失败：'))
+                .slice(-20)
+                .map((m) => ({ role: m.role, content: m.text }));
+            // 图片附件：单独一条多模态消息放在正文之前——sidecar 记忆检索
+            // 取最后一条用户消息的文本，正文保持纯文本才不丢记忆召回
+            const images = attachments.filter((a) => a.kind === 'image' && a.dataUrl);
+            if (images.length && history.length) {
+              history.splice(history.length - 1, 0, {
+                role: 'user',
+                content: images.map((a) => ({
+                  type: 'image_url' as const,
+                  image_url: { url: a.dataUrl as string },
+                })),
+              });
+            }
             let lastFlush = 0;
             const flush = (full: string) => patchLocal(sid, (s) => ({
               ...s,
@@ -457,6 +565,91 @@ export const useAppStore = create<AppState>()((set, get) => {
         showNotice(errText(e));
         return false;
       }
+    },
+
+    rollbackLast: async () => {
+      const st = get();
+      if (st.busy) { showNotice('正在生成，等它回完再回退。'); return null; }
+      const sess = st.sessions.find((s) => s.id === st.activeId);
+      if (!sess || st.conn !== 'online') {
+        showNotice('没有可回退的对话（先选中对话并连上本地服务）。');
+        return null;
+      }
+      if (!sess.loaded) await loadSessionData(sess.id).catch(() => {});
+      const cur = get().sessions.find((s) => s.id === sess.id);
+      const msgs = cur?.messages ?? [];
+      let idx = -1;
+      for (let i = msgs.length - 1; i >= 0; i--) {
+        if (msgs[i].role === 'user') { idx = i; break; }
+      }
+      if (idx < 0) { showNotice('没有可回退的发送'); return null; }
+      // 原文 = 正文部分（附件/引用块不回填，附件需重新选择）
+      const original = msgs[idx].text.split(/\n\n(?=【(?:附件|引用|图片附件)：)/)[0];
+      try {
+        await api.truncateMessages(sess.id, idx);
+      } catch (e) {
+        showNotice(`回退失败，消息未删：${errText(e)}`);
+        return null;
+      }
+      patchLocal(sess.id, (s) => ({ ...s, messages: s.messages.slice(0, idx) }));
+      showNotice('已回退上一轮，原文已放回输入框');
+      return original === '（见附件）' ? '' : original;
+    },
+
+    createNode: async (args) => {
+      const st = get();
+      const sid = st.activeId;
+      if (!sid || st.conn !== 'online') {
+        showNotice('先选中一个对话并连上本地服务，再添加节点。');
+        return false;
+      }
+      try {
+        const node = await api.createNode({ sessionId: sid, ...args });
+        patchLocal(sid, (s) => ({ ...s, nodes: [...s.nodes, node] }));
+        set({ selectedNodeId: node.id });
+        showNotice(`节点「${node.title}」已添加`);
+        return true;
+      } catch (e) {
+        showNotice(`添加节点失败：${errText(e)}`);
+        return false;
+      }
+    },
+
+    updateNode: async (id, patch) => {
+      const sid = get().activeId;
+      try {
+        const node = await api.patchNode(id, patch);
+        if (sid) {
+          patchLocal(sid, (s) => ({
+            ...s, nodes: s.nodes.map((n) => (n.id === id ? { ...n, ...node } : n)),
+          }));
+        }
+        showNotice('节点已保存');
+        return true;
+      } catch (e) {
+        showNotice(`节点没保存：${errText(e)}`);
+        return false;
+      }
+    },
+
+    deleteNode: async (id) => {
+      const sid = get().activeId;
+      try {
+        await api.deleteNode(id);
+      } catch (e) {
+        showNotice(`删除节点失败：${errText(e)}`);
+        return false;
+      }
+      if (sid) {
+        patchLocal(sid, (s) => ({
+          ...s,
+          nodes: s.nodes.filter((n) => n.id !== id)
+            .map((n) => (n.parent === id ? { ...n, parent: null } : n)),
+        }));
+      }
+      if (get().selectedNodeId === id) set({ selectedNodeId: null });
+      showNotice('节点已删除（子节点已断开父链）');
+      return true;
     },
 
     setGoal: async (goal) => {

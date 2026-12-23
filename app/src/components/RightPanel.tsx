@@ -1,8 +1,9 @@
 // 右栏：只留 记忆/文件/预览/轨迹/任务 五页签（单文件 v34）。
-// 记忆页 = 链式记忆控制台摘要（统计 + 树形节点 + 本会话作用域 + 底部语义修改框 v46）。
-import { useState } from 'react';
+// 记忆页 = 链式记忆控制台摘要（统计 + 树形节点 + 本会话作用域 + 底部语义修改框 v46）；
+// 文件/预览/轨迹/任务 = RightPanes 真数据页签。
 import { RIGHT_TABS, type MemoryNode, type ModelOption, type RightTab } from '../lib/types';
 import { MemoryTree, SemanticEditBox } from './ChainConsole';
+import { FilesPane, PreviewPane, TasksPane, TrajectoryPane } from './RightPanes';
 
 export interface ScopeItem { name: string; desc: string; on: boolean }
 export interface RightPanelProps {
@@ -18,43 +19,8 @@ export interface RightPanelProps {
   onSemanticEdit?: (instruction: string, modelId: string | null) =>
     boolean | void | Promise<boolean>;
   onScopeToggle?: (name: string, on: boolean) => void;
-  /** 文件/预览/轨迹/任务页内容由上层注入，未注入走空状态 */
-  paneContent?: Partial<Record<Exclude<RightTab, 'memory'>, React.ReactNode>>;
-}
-
-const EMPTY: Record<Exclude<RightTab, 'memory'>, [string, string]> = {
-  files: ['暂无文件', '对话中产生的文件会出现在这里'],
-  preview: ['暂无预览', '选择文件或输入网址直接看'],
-  trajectory: ['暂无执行轨迹', '工具调用与子对话会出现在这里'],
-  tasks: ['暂无任务', '分派的子对话任务会出现在这里'],
-};
-
-function PreviewPane() {
-  const [url, setUrl] = useState('');
-  const [src, setSrc] = useState('');
-  const go = () => {
-    const v = url.trim();
-    if (!v) return;
-    setSrc(/^https?:\/\//.test(v) ? v : `https://${v}`);
-  };
-  return (
-    <div className="preview-pane">
-      <div className="preview-bar">
-        <input
-          placeholder="输入网址直接看，如 example.com" value={url}
-          onChange={(e) => setUrl(e.target.value)}
-          onKeyDown={(e) => { if (e.key === 'Enter') go(); }}
-        />
-        <button className="btn-line" onClick={go}>打开</button>
-      </div>
-      {src
-        ? <iframe title="预览" src={src} sandbox="allow-scripts allow-same-origin allow-forms" />
-        : (
-          <div className="empty"><div className="ring-lg" />
-            暂无预览<br />输入网址直接看（部分站点禁止内嵌，会显示空白）</div>
-        )}
-    </div>
-  );
+  /** 文件页「引用到对话」：把 @文件：相对路径 插入输入框 */
+  onMentionFile?: (relPath: string) => void;
 }
 
 export default function RightPanel(p: RightPanelProps) {
@@ -102,13 +68,10 @@ export default function RightPanel(p: RightPanelProps) {
         </div>
       ) : (
         <div>
-          {p.tab === 'preview' && !p.paneContent?.preview
-            ? <PreviewPane />
-            : p.paneContent?.[p.tab] ?? (
-            <div className="empty">
-              <div className="ring-lg" />{EMPTY[p.tab][0]}<br />{EMPTY[p.tab][1]}
-            </div>
-          )}
+          {p.tab === 'files' && <FilesPane onMentionFile={p.onMentionFile} />}
+          {p.tab === 'preview' && <PreviewPane />}
+          {p.tab === 'trajectory' && <TrajectoryPane />}
+          {p.tab === 'tasks' && <TasksPane />}
         </div>
       )}
     </aside>

@@ -25,8 +25,9 @@ const dunce = p => typeof p === 'string'
 const here = dunce(dirname(fileURLToPath(import.meta.url)));
 const root = join(here, '..', 'frontend');
 const dataDir = dunce(process.env.MEMCHAIN_DATA_DIR) || join(here, '..', 'data');
+const dbPath = join(dataDir, 'memchain.db'); // Rust core 数据路由同库读写用
 const port = +(process.env.MEMCHAIN_PORT || 17890);
-const VERSION = '0.3.27';
+const VERSION = '0.3.28';
 const workspaceRoot = resolve(dunce(process.env.MEMCHAIN_WORKSPACE) || join(here, '..', 'workspace'));
 const DEFAULT_GITHUB_REPO = 'zhangxuelin-91/memchain';
 const updateUrlEnv = process.env.MEMCHAIN_UPDATE_URL || '';
@@ -40,7 +41,7 @@ process.on('unhandledRejection', e => { console.error('本地服务未处理拒�
 // 数据库损坏自恢复：打不开/完整性失败时把坏库改名保留、建新库，不让软件永久起不来
 let dbRecovered = null;
 function openDb() {
-  const p = join(dataDir, 'memchain.db');
+  const p = dbPath;
   try {
     const d = new DatabaseSync(p);
     const ok = d.prepare('PRAGMA integrity_check').get();
@@ -1937,6 +1938,31 @@ return r;
 
 // 纯逻辑 op 走 Rust crate（账号/更新/团队/插件），无核心或旧核心不支持时返回 null 走 JS 口径
 async function coreLogic(reqObj){ try{ if(!coreBin()) return null; const r=await callCore(reqObj,3000); return r&&r.ok?r:null; }catch{ return null; } }
+// 数据路由薄转发：会话/消息/节点/记错本 CRUD 已迁 Rust core 长驻服务
+// （memchain-storage 与本进程同库读写），响应原样透传、字段契约在 Rust
+// 侧对齐原路由；失败按 Rust 带的 status/hint 回。core 缺失/太旧明确
+// 503 不假装成功：热更新只换 sidecar、不换 core，这批路由必须与新
+// core 同包（安装包）发布，不能单独热更新。
+async function coreData(op, payload) {
+if (!coreBin()) return { status: 503, body: { ok: false, reason: 'core_missing',
+  hint: 'Rust 核心组件未就绪，会话与记忆数据暂时读不了：请安装最新版忆链安装包后重试' } };
+let r;
+try { r = await callCore({ op, dbPath, ...payload }); }
+catch (e) { return { status: 502, body: { ok: false, reason: 'core_error',
+  hint: 'Rust 核心响应异常：' + e.message } }; }
+if (!r.ok) {
+  if (/未知 op/.test(r.error || '')) return { status: 503, body: { ok: false, reason: 'core_outdated',
+    hint: 'Rust 核心版本太旧，不支持这批数据路由：请安装最新版忆链安装包（热更新换不了核心组件）' } };
+  return { status: r.status || 500, body: { ok: false, hint: r.hint || r.error || '操作失败' } };
+}
+return { status: 200, body: r };
+}
+async function coreRoute(res, op, payload, after) {
+const { status, body } = await coreData(op, payload);
+if (status === 200 && after) after();
+return json(res, status, body);
+}
+
 function insideWorkspace(p){const r=relative(workspaceRoot,resolve(p));
   return r===''||(!r.startsWith('..')&&!isAbsolute(r))}
 function guardPath(p,write){
@@ -2069,88 +2095,33 @@ tokens.set(sha(token), em);
 return json(res, 200, { ok: true, email: em, token});
 }
 
-// --- 会话 CRUD ---
-if (path === '/api/sessions' && req.method === 'GET') {
-const rows = db.prepare('SELECT * FROM sessions ORDER BY pinned DESC, updated DESC').all();
-return json(res, 200, { ok: true, sessions: rows});
-}
-if (path === '/api/sessions' && req.method === 'POST') {
-const b = await bodyJson(req);
-const s = { id: b.id || uid(), title: b.title || '新对话', parent: b.parent || null,
-pinned: b.pinned? 1: 0, archived: 0, goal: b.goal || '', work_path: b.workPath || '',
-created: Date.now(), updated: Date.now()};
-db.prepare(`INSERT INTO sessions(id,title,parent,pinned,archived,goal,work_path,created,updated)
-VALUES(@id,@title,@parent,@pinned,@archived,@goal,@work_path,@created,@updated)
-ON CONFLICT(id) DO UPDATE SET title=excluded.title,
-parent=COALESCE(excluded.parent,parent),updated=excluded.updated`).run(s);
-return json(res, 200, { ok: true, session: s});
-}
+// --- 会话/消息 CRUD（Rust core 薄转发，after 失效本地缓存） ---
+if (path === '/api/sessions' && req.method === 'GET')
+return await coreRoute(res, 'sessions.list', {});
+if (path === '/api/sessions' && req.method === 'POST')
+return await coreRoute(res, 'sessions.create', { body: await bodyJson(req) });
 const sessMatch = path.match(/^\/api\/sessions\/([^/]+)$/);
-if (sessMatch && req.method === 'PATCH') {
-const b = await bodyJson(req);
-const fields = { title: 'title', pinned: 'pinned', archived: 'archived', goal: 'goal', workPath: 'work_path'};
-for (const [k, col] of Object.entries(fields))
-if (k in b) db.prepare(`UPDATE sessions SET ${col}=?, updated=? WHERE id=?`)
-.run(typeof b[k] === 'boolean'? (b[k]? 1: 0): b[k], Date.now(), sessMatch[1]);
-return json(res, 200, { ok: true});
-}
-if (sessMatch && req.method === 'DELETE') {
-db.prepare('DELETE FROM messages WHERE session_id=?').run(sessMatch[1]);
-db.prepare('DELETE FROM nodes WHERE session_id=?').run(sessMatch[1]); bumpNodes();
-db.prepare('DELETE FROM sessions WHERE id=?').run(sessMatch[1]);
-return json(res, 200, { ok: true});
-}
+if (sessMatch && req.method === 'PATCH')
+return await coreRoute(res, 'sessions.patch', { id: sessMatch[1], body: await bodyJson(req) });
+if (sessMatch && req.method === 'DELETE')
+return await coreRoute(res, 'sessions.delete', { id: sessMatch[1] }, () => bumpNodes());
 const msgMatch = path.match(/^\/api\/sessions\/([^/]+)\/messages$/);
 if (msgMatch && req.method === 'GET')
-return json(res, 200, { ok: true, messages: db.prepare(
-'SELECT role,text,meta,created FROM messages WHERE session_id=? ORDER BY id').all(msgMatch[1])});
-if (msgMatch && req.method === 'POST') {
-const b = await bodyJson(req);
-if (!b.text) return json(res, 400, { ok: false, hint: '消息不能为空'});
-db.prepare('INSERT INTO messages(session_id,role,text,meta,created) VALUES(?,?,?,?,?)')
-.run(msgMatch[1], b.role || 'user', b.text, b.meta || '', Date.now());
-db.prepare('UPDATE sessions SET updated=? WHERE id=?').run(Date.now(), msgMatch[1]);
-return json(res, 200, { ok: true});
-}
+return await coreRoute(res, 'messages.list', { sessionId: msgMatch[1] });
+if (msgMatch && req.method === 'POST')
+return await coreRoute(res, 'messages.post', { sessionId: msgMatch[1], body: await bodyJson(req) });
 
-// --- 记忆节点 ---
-if (path === '/api/memory/nodes' && req.method === 'GET') {
-const sid = url.searchParams.get('sessionId');
-const rows = sid
-? db.prepare('SELECT * FROM nodes WHERE session_id=? ORDER BY created').all(sid)
-: db.prepare('SELECT * FROM nodes ORDER BY created DESC LIMIT 500').all();
-return json(res, 200, { ok: true, nodes: rows});
-}
+// --- 记忆节点（Rust core 薄转发） ---
+if (path === '/api/memory/nodes' && req.method === 'GET')
+return await coreRoute(res, 'nodes.list', { sessionId: url.searchParams.get('sessionId') });
 const nodeMatch = path.match(/^\/api\/memory\/nodes\/([^/]+)$/);
-if (nodeMatch && (req.method === 'PATCH' || req.method === 'DELETE')) {
-const id = decodeURIComponent(nodeMatch[1]);
-if (req.method === 'DELETE') {
-const gone = db.prepare('DELETE FROM nodes WHERE id=?').run(id);
-db.prepare('UPDATE nodes SET parent=NULL WHERE parent=?').run(id); // 子节点不断链
-bumpNodes();
-return json(res, 200, { ok: true, deleted: Number(gone.changes || 0)});
-}
-const curNode = db.prepare('SELECT * FROM nodes WHERE id=?').get(id);
-if (!curNode) return json(res, 404, { ok: false, hint: '节点不存在：' + id});
-const b = await bodyJson(req);
-const toArr = v => Array.isArray(v) ? v.map(String)
-  : typeof v === 'string' ? v.split(/[,，]/).map(x => x.trim().replace(/^#/, '')).filter(Boolean) : null;
-const next = { ...curNode };
-if (typeof b.title === 'string') next.title = b.title;
-if (typeof b.body === 'string') next.body = b.body;
-if (typeof b.kind === 'string' && b.kind) next.kind = b.kind;
-if (['L1', 'L2', 'L3'].includes(b.layer)) next.layer = b.layer;
-if (Number.isFinite(+b.score) && b.score != null) next.score = Math.round(+b.score);
-if ('parent' in b) next.parent = b.parent || null;
-const tags = toArr(b.tags); if (tags) next.tags = JSON.stringify(tags);
-const keys = toArr(b.keys ?? b.semKeys ?? b.sem_keys); if (keys) next.sem_keys = JSON.stringify(keys);
-const mistake = recordEditMistake(curNode, next.body, '手动修改');
-db.prepare(`UPDATE nodes SET title=?,body=?,kind=?,tags=?,sem_keys=?,score=?,layer=?,parent=? WHERE id=?`)
-  .run(next.title, next.body, next.kind, next.tags, next.sem_keys, next.score, next.layer, next.parent, id);
-bumpNodes(); // 编辑立即失效语料缓存，下一次检索同步新内容
-return json(res, 200, { ok: true, mistake,
-  node: db.prepare('SELECT * FROM nodes WHERE id=?').get(id)});
-}
+if (nodeMatch && req.method === 'PATCH')
+return await coreRoute(res, 'nodes.patch',
+  { id: decodeURIComponent(nodeMatch[1]), body: await bodyJson(req) },
+  () => { bumpNodes(); mistakesCache = null; }); // 编辑/记错立即失效检索缓存
+if (nodeMatch && req.method === 'DELETE')
+return await coreRoute(res, 'nodes.delete', { id: decodeURIComponent(nodeMatch[1]) },
+  () => bumpNodes());
 if (path === '/api/memory/extract' && req.method === 'POST') {
 const { sessionId} = await bodyJson(req);
 if (!sessionId) return json(res, 400, { ok: false, hint: '缺 sessionId'});
@@ -2287,47 +2258,17 @@ return json(res, 200, { ok: true, engine, note, mistake,
   node: db.prepare('SELECT * FROM nodes WHERE id=?').get(node.id) });
 }
 
-// --- 记错本：查看/搜索/否定记入/删除 ---
-if (path === '/api/memory/mistakes' && req.method === 'GET') {
-const q = (url.searchParams.get('q') || '').trim();
-const sid = url.searchParams.get('sessionId');
-let rows = listMistakes();
-if (sid) rows = rows.filter(m => !m.session_id || m.session_id === sid);
-if (q) {
-  const toks = tokenize(q).filter(t => t.length > 1);
-  rows = rows.filter(m => m.wrong.includes(q) || m.correct.includes(q)
-    || toks.some(t => m.wrong.includes(t) || m.correct.includes(t)));
-}
-const titles = {};
-for (const m of rows) if (m.session_id && !(m.session_id in titles))
-  titles[m.session_id] = sessionTitle(m.session_id);
-return json(res, 200, { ok: true, total: rows.length,
-  mistakes: rows.map(m => ({ ...m, sessionTitle: titles[m.session_id] || '' })) });
-}
-if (path === '/api/memory/mistakes' && req.method === 'POST') {
-const b = await bodyJson(req);
-const node = b.nodeId ? db.prepare('SELECT * FROM nodes WHERE id=?').get(b.nodeId) : null;
-const wrong = String(b.wrong || node?.body || '').trim();
-const correct = String(b.correct || '').trim();
-if (!wrong) return json(res, 400, { ok: false, hint: '记错本要写清错在哪：给 wrong，或选中节点否定它' });
-const row = recordMistake({ nodeId: node?.id || b.nodeId || null,
-  sessionId: b.sessionId || node?.session_id || null,
-  wrong, correct, source: b.source || '用户否定' });
-if (!row) return json(res, 200, { ok: true, duplicate: true, hint: '这条记错已在本子里' });
-// 否定且给了纠正内容：同步改节点，检索立即用纠正版
-if (node && correct && normText(node.body) !== normText(correct)) {
-  db.prepare('UPDATE nodes SET body=? WHERE id=?').run(correct, node.id);
-  bumpNodes();
-}
-return json(res, 200, { ok: true, mistake: row });
-}
+// --- 记错本：查看/搜索/否定记入/删除（Rust core 薄转发） ---
+if (path === '/api/memory/mistakes' && req.method === 'GET')
+return await coreRoute(res, 'mistakes.list',
+  { q: url.searchParams.get('q') || '', sessionId: url.searchParams.get('sessionId') });
+if (path === '/api/memory/mistakes' && req.method === 'POST')
+return await coreRoute(res, 'mistakes.create', { body: await bodyJson(req) },
+  () => { bumpNodes(); mistakesCache = null; });
 const mistakeMatch = path.match(/^\/api\/memory\/mistakes\/([^/]+)$/);
-if (mistakeMatch && req.method === 'DELETE') {
-const gone = db.prepare('DELETE FROM mistakes WHERE id=?')
-  .run(decodeURIComponent(mistakeMatch[1]));
-mistakesCache = null;
-return json(res, 200, { ok: true, deleted: Number(gone.changes || 0) });
-}
+if (mistakeMatch && req.method === 'DELETE')
+return await coreRoute(res, 'mistakes.delete', { id: decodeURIComponent(mistakeMatch[1]) },
+  () => { mistakesCache = null; });
 if (path === '/api/memory/search' && req.method === 'GET') {
 const sid = url.searchParams.get('sessionId');
 const q = url.searchParams.get('q') || '';
@@ -2348,77 +2289,28 @@ return json(res, 200, { ok: true, layers: rows, prefetchSize: slcPrefetch.size, 
 prefetchHitRate: slcStats.prefetchAdded ? +(slcStats.prefetchHits / slcStats.prefetchAdded).toFixed(4) : null,
 budgetTokens: 1000000 });
 }
-if (path === '/api/memory/slc/rebalance' && req.method === 'POST') {
-// 降级回收与 Rust memchain-core/src/slc.rs 同口径，严格三相位、达标即停：
-// 1) 先清 RAG 片段（降 L3 索引） 2) 再 L1 远端压 L2 3) 最后原 L2 压 L3；
-// L3 的 TAG 索引永不回收。占用按当前形态估算（字数≈token 上限，
-// L1 原文全量 / L2 摘要 1/4 / L3 索引 1/16），预算默认 1M 工作预算；
-// 旧 budgetNodes 按每节点 50 token 折算兼容。
-const b = await bodyJson(req).catch(() => ({}));
-const budgetTokens = Math.max(0, Math.floor(
-  b.budgetTokens != null ? b.budgetTokens : b.budgetNodes ? b.budgetNodes * 50 : 1000000));
-const all = db.prepare('SELECT * FROM nodes ORDER BY created ASC, rowid ASC').all(); // 旧→新
-const formTokens = (n, layer) => Math.ceil(Math.max(1, String(n.body || '').length) *
-  (layer === 'L1' ? 1 : layer === 'L2' ? 0.25 : 0.0625));
-const tokensBefore = all.reduce((a, n) => a + formTokens(n, n.layer), 0);
-let tokensAfter = tokensBefore;
-const actions = [];
-const apply = (n, to, phase) => {
-  const savedTokens = formTokens(n, n.layer) - formTokens(n, to);
-  db.prepare('UPDATE nodes SET layer=? WHERE id=?').run(to, n.id);
-  actions.push({ id: n.id, kind: n.kind, from: n.layer, to, phase, savedTokens });
-  tokensAfter -= savedTokens;
-};
-const isTag = n => String(n.kind).startsWith('TAG');
-const oldestFirst = (x, y) => (x.created - y.created) || ((x.score || 0) - (y.score || 0));
-// 相位 1：清 RAG 片段（深层、旧、低分优先）
-for (const n of all.filter(n => !isTag(n) && n.layer !== 'L3')
-    .sort((x, y) => (x.layer === y.layer ? 0 : y.layer > x.layer ? 1 : -1) || oldestFirst(x, y))) {
-  if (tokensAfter <= budgetTokens) break;
-  apply(n, 'L3', 1);
-}
-// 相位 2：L1 远端（最旧的 L1）压 L2
-for (const n of all.filter(n => isTag(n) && n.layer === 'L1').sort(oldestFirst)) {
-  if (tokensAfter <= budgetTokens) break;
-  apply(n, 'L2', 2);
-}
-// 相位 3：原 L2 压 L3（本轮刚压下的不二次压缩：n.layer 为快照值）
-for (const n of all.filter(n => isTag(n) && n.layer === 'L2').sort(oldestFirst)) {
-  if (tokensAfter <= budgetTokens) break;
-  apply(n, 'L3', 3);
-}
-if (actions.length) bumpNodes();
-const moved = { toL2: actions.filter(a => a.to === 'L2').length,
-  toL3: actions.filter(a => a.to === 'L3').length,
-  ragCleared: actions.filter(a => a.phase === 1).length };
-return json(res, 200, { ok: true, total: all.length, moved, budgetTokens,
-  tokensBefore, tokensAfter, satisfied: tokensAfter <= budgetTokens,
-  actions: actions.slice(0, 1000) });
-}
+if (path === '/api/memory/slc/rebalance' && req.method === 'POST')
+return await coreRoute(res, 'memory.rebalance',
+  { body: await bodyJson(req).catch(() => ({})) }, () => bumpNodes());
 
-// --- 提供商配置（密钥只进凭据文件，DB 只存尾号） ---
+// --- 提供商配置（DB 部分 Rust core；密钥只进凭据文件，core 只见尾号） ---
 if (path === '/api/providers' && req.method === 'GET')
-return json(res, 200, { ok: true, providers: db.prepare('SELECT id,name,base_url,models,key_tail,custom FROM providers').all()});
+return await coreRoute(res, 'providers.list', {});
 if (path === '/api/providers' && req.method === 'POST') {
-const b = await bodyJson(req);
-if (!b.id) return json(res, 400, { ok: false, hint: '缺提供商 ID'});
-const old = db.prepare('SELECT * FROM providers WHERE id=?').get(b.id);
-db.prepare(`INSERT INTO providers(id,name,base_url,models,key_tail,custom,updated) VALUES(?,?,?,?,?,?,?)
-ON CONFLICT(id) DO UPDATE SET name=excluded.name,base_url=excluded.base_url,models=excluded.models,
-key_tail=excluded.key_tail,custom=excluded.custom,updated=excluded.updated`).run(
-b.id, b.name || b.id, b.baseUrl || old?.base_url || '',
-JSON.stringify(b.models || []),
-b.apiKey? '…' + b.apiKey.slice(-4): (old?.key_tail || ''),
-b.custom? 1: 0, Date.now());
-if (b.apiKey) await saveCred(b.id, b.apiKey);
-return json(res, 200, { ok: true, keyStored:!!b.apiKey});
+const { apiKey, ...rest } = await bodyJson(req);
+const r = await coreData('providers.upsert', { body: { ...rest,
+  ...(apiKey ? { keyTail: '…' + String(apiKey).slice(-4) } : {}) } });
+if (r.status !== 200) return json(res, r.status, r.body);
+if (apiKey) await saveCred(rest.id, apiKey);
+return json(res, 200, { ok: true, keyStored: !!apiKey });
 }
 const provMatch = path.match(/^\/api\/providers\/([^/]+)$/);
 if (provMatch && req.method === 'DELETE') {
-db.prepare('DELETE FROM providers WHERE id=?').run(provMatch[1]);
+const r = await coreData('providers.delete', { id: provMatch[1] });
+if (r.status !== 200) return json(res, r.status, r.body);
 const c = await loadCreds(); delete c[provMatch[1]];
-await writeFile(credPath, JSON.stringify(c), { mode: 0o600});
-return json(res, 200, { ok: true});
+await writeFile(credPath, JSON.stringify(c), { mode: 0o600 });
+return json(res, 200, { ok: true });
 }
 // 拉取模型列表 / 测试连接（代理解决 CORS；真发请求验证密钥与地址）
 // 表单填了地址/密钥按表单试；没填则用已存配置（编辑已有提供商时密钥
@@ -2604,73 +2496,18 @@ const final = await call(slots[0],
 return json(res, 200, { ok: true, mode: 'discuss', steps, final});
 }
 
-// --- 插件持久化 ---
+// --- 插件持久化 + 前端状态镜像（Rust core 薄转发） ---
 if (path === '/api/plugins' && req.method === 'GET')
-return json(res, 200, { ok: true, plugins: db.prepare('SELECT name,version,enabled,installed_at FROM plugins').all()});
-if (path === '/api/plugins' && req.method === 'POST') {
-const b = await bodyJson(req);
-const manifest = b.manifest || {};
-const name = b.name || manifest.name;
-if (!name) return json(res, 400, { ok: false, hint: '插件缺 name'});
-if (!manifest.dsh?.bundle &&!b.allowPlain)
-return json(res, 400, { ok: false, hint: 'package.json 里没有 dsh.bundle，不是 DSH 插件包'});
-if (manifest.dsh?.bundle){ const pv=await coreLogic({op:'plugin.validate',name,bundle:String(manifest.dsh.bundle)});
-  if(!pv){ /* 旧核心无此 op 时再直查一次区分拒绝与不支持 */ try{ const r=coreBin()?await callCore({op:'plugin.validate',name,bundle:String(manifest.dsh.bundle)},3000):null;
-    if(r&&!r.ok&&!/未知|unknown/i.test(r.error||'')) return json(res,400,{ok:false,hint:r.error}); }catch{} } }
-db.prepare(`INSERT INTO plugins(name,version,manifest,enabled,installed_at) VALUES(?,?,?,?,?)
-ON CONFLICT(name) DO UPDATE SET version=excluded.version,manifest=excluded.manifest`)
-.run(name, manifest.version || b.version || '', JSON.stringify(manifest), 1, Date.now());
-return json(res, 200, { ok: true, name});
-}
+return await coreRoute(res, 'plugins.list', {});
+if (path === '/api/plugins' && req.method === 'POST')
+return await coreRoute(res, 'plugins.create', { body: await bodyJson(req) });
 const plugMatch = path.match(/^\/api\/plugins\/([^/]+)$/);
-if (plugMatch && req.method === 'DELETE') {
-db.prepare('DELETE FROM plugins WHERE name=?').run(decodeURIComponent(plugMatch[1]));
-return json(res, 200, { ok: true});
-}
-
-// --- 前端状态镜像（localStorage ↔ SQLite 双向同步的落点） ---
-if (path === '/api/state' && req.method === 'GET') {
-const raw = kvGet('frontend-state');
-return json(res, 200, { ok: true, state: raw? JSON.parse(raw): null});
-}
-if (path === '/api/state' && req.method === 'PUT') {
-const b = await bodyJson(req);
-if (!b.state || typeof b.state!== 'object') return json(res, 400, { ok: false, hint: '缺 state'});
-kvSet('frontend-state', JSON.stringify(b.state));
-// 同步拆表：会话/消息/节点落结构化表，供记忆引擎与检索用
-const st = b.state;
-const tx = db.prepare('BEGIN'); tx.run();
-try {
-for (const s of st.sessions || []) {
-db.prepare(`INSERT INTO sessions(id,title,parent,pinned,archived,goal,work_path,created,updated)
-VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET title=excluded.title,
-parent=excluded.parent,pinned=excluded.pinned,archived=excluded.archived,
-goal=excluded.goal,updated=excluded.updated`)
-.run(s.id, s.title || '新对话', s.parent || null, s.pinned? 1: 0, s.archived? 1: 0,
-s.goal || '', s.workPath || '', s.created || Date.now(), s.updated || Date.now());
-db.prepare('DELETE FROM messages WHERE session_id=?').run(s.id);
-(s.messages || []).forEach((m, i) =>
-db.prepare('INSERT INTO messages(session_id,role,text,meta,created) VALUES(?,?,?,?,?)')
-.run(s.id, m.role, m.text || '', m.meta || '', (s.created || Date.now()) + i));
-for (const n of s.nodes || [])
-db.prepare(`INSERT INTO nodes(id,session_id,title,body,kind,tags,sem_keys,score,layer,parent,created)
-VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET session_id=excluded.session_id,
-title=excluded.title,body=excluded.body,kind=excluded.kind,tags=excluded.tags,
-sem_keys=excluded.sem_keys,score=excluded.score,layer=excluded.layer,
-parent=excluded.parent,created=excluded.created`)
-.run(n.id, s.id, n.title || '', n.body || '', n.kind || 'RAG 语义点',
-JSON.stringify(Array.isArray(n.tags) ? n.tags : typeof n.tags === 'string'
-  ? n.tags.split(/[,，]/).map(x => x.trim()).filter(Boolean) : []),
-JSON.stringify(Array.isArray(n.keys || n.semKeys || n.sem_keys)
-  ? (n.keys || n.semKeys || n.sem_keys)
-  : typeof (n.keys || n.sem_keys) === 'string'
-    ? (n.keys || n.sem_keys).split(/[,，]/).map(x => x.trim()).filter(Boolean) : []),
-n.score || 0, n.layer || 'L1', n.parent || null, n.created || Date.now());
-}
-db.prepare('COMMIT').run(); bumpNodes();
-} catch (e) { db.prepare('ROLLBACK').run(); throw e;}
-return json(res, 200, { ok: true, sessions: (st.sessions || []).length});
-}
+if (plugMatch && req.method === 'DELETE')
+return await coreRoute(res, 'plugins.delete', { name: decodeURIComponent(plugMatch[1]) });
+if (path === '/api/state' && req.method === 'GET')
+return await coreRoute(res, 'state.get', {});
+if (path === '/api/state' && req.method === 'PUT')
+return await coreRoute(res, 'state.put', { body: await bodyJson(req) }, () => bumpNodes());
 
 
 // --- 记忆协同：多对话共享规整 ---
@@ -2975,6 +2812,90 @@ if (path === '/api/plugins/load' && req.method === 'POST') {
     const tools = JSON.parse(JSON.stringify(sandbox.__tools || []));
     return json(res, 200, { ok: true, tools, hint: '插件已加载，工具注册成功' });
   } catch (e) { return json(res, 400, { ok: false, hint: '插件加载失败：' + e.message }); }
+}
+
+
+// --- React 前端补缺口新增路由（回退/建节点/任务/插件启停/团队镜像代理）---
+// 与既有路由同库同契约；消息/节点表与 Rust core 同库读写（WAL），
+// 写后 bumpNodes() 失效语料缓存，检索立即同步。
+const truncateMatch = path.match(/^\/api\/sessions\/([^/]+)\/messages$/);
+if (truncateMatch && req.method === 'DELETE') {
+  const keep = Number(url.searchParams.get('keep'));
+  if (!Number.isInteger(keep) || keep < 0)
+    return json(res, 400, { ok: false, hint: 'keep 须为不小于 0 的整数' });
+  const sid = decodeURIComponent(truncateMatch[1]);
+  const rows = db.prepare('SELECT id FROM messages WHERE session_id=? ORDER BY id').all(sid);
+  const doomed = rows.slice(keep).map(r => r.id);
+  const del = db.prepare('DELETE FROM messages WHERE id=?');
+  for (const id of doomed) del.run(id);
+  db.prepare('UPDATE sessions SET updated=? WHERE id=?').run(Date.now(), sid);
+  return json(res, 200, { ok: true, removed: doomed.length, remaining: rows.length - doomed.length });
+}
+if (path === '/api/memory/nodes' && req.method === 'POST') {
+  const b = await bodyJson(req);
+  if (!b.sessionId || !db.prepare('SELECT id FROM sessions WHERE id=?').get(b.sessionId))
+    return json(res, 400, { ok: false, hint: '会话不存在，先选中一个对话再添加节点' });
+  const title = String(b.title || '').trim();
+  if (!title) return json(res, 400, { ok: false, hint: '节点标题不能为空' });
+  const toArr = v => Array.isArray(v) ? v.map(String)
+    : typeof v === 'string' ? v.split(/[,，]/).map(x => x.trim().replace(/^#/, '')).filter(Boolean) : [];
+  const node = { id: 'n-' + Date.now().toString(36) + randomBytes(3).toString('hex'),
+    session_id: b.sessionId, title: title.slice(0, 120), body: String(b.body || ''),
+    kind: String(b.kind || '手动节点'), tags: JSON.stringify(toArr(b.tags)),
+    sem_keys: JSON.stringify(toArr(b.keys ?? b.semKeys ?? b.sem_keys)),
+    score: Number.isFinite(+b.score) ? Math.max(0, Math.min(100, Math.round(+b.score))) : 60,
+    layer: ['L1', 'L2', 'L3'].includes(b.layer) ? b.layer : 'L1',
+    parent: b.parent || null, created: Date.now() };
+  db.prepare(`INSERT INTO nodes(id,session_id,title,body,kind,tags,sem_keys,score,layer,parent,created)
+    VALUES(@id,@session_id,@title,@body,@kind,@tags,@sem_keys,@score,@layer,@parent,@created)`).run(node);
+  bumpNodes();
+  return json(res, 200, { ok: true, node });
+}
+if (path === '/api/tasks' && req.method === 'GET') {
+  let tasks = [];
+  try { tasks = JSON.parse(kvGet('automation-tasks') || '[]'); } catch { tasks = []; }
+  return json(res, 200, { ok: true, tasks: Array.isArray(tasks) ? tasks : [] });
+}
+if (path === '/api/tasks' && req.method === 'PUT') {
+  const b = await bodyJson(req);
+  if (!Array.isArray(b.tasks)) return json(res, 400, { ok: false, hint: '缺 tasks 数组' });
+  const tasks = b.tasks.slice(0, 200).map(t => ({
+    id: String(t.id || ('task-' + Date.now().toString(36))),
+    title: String(t.title || '').slice(0, 200), rule: String(t.rule || '').slice(0, 100),
+    enabled: t.enabled !== false, createdAt: +t.createdAt || Date.now(),
+  })).filter(t => t.title);
+  kvSet('automation-tasks', JSON.stringify(tasks));
+  return json(res, 200, { ok: true, tasks });
+}
+const plugToggleMatch = path.match(/^\/api\/plugins\/([^/]+)$/);
+if (plugToggleMatch && req.method === 'PATCH') {
+  const b = await bodyJson(req);
+  const name = decodeURIComponent(plugToggleMatch[1]);
+  const r = db.prepare('UPDATE plugins SET enabled=? WHERE name=?')
+    .run(b.enabled ? 1 : 0, name);
+  if (!r.changes) return json(res, 404, { ok: false, hint: '插件不存在：' + name });
+  return json(res, 200, { ok: true, name, enabled: !!b.enabled });
+}
+// 成员侧镜像代理：先在队长机登记加入（成员名单才有我），再拉事件含快照
+// payload；不写 frontend-state，不冒充本机数据（与 sync-from 区分）。
+if (path === '/api/team/mirror' && req.method === 'POST') {
+  const b = await bodyJson(req);
+  const base = String(b.captainUrl || '').replace(/\/$/, '');
+  if (!/^https?:\/\/.+/.test(base) || !b.code)
+    return json(res, 400, { ok: false, hint: '缺队长机地址或邀请码' });
+  const joinR = await fetch(base + '/api/team/join', { method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-memchain-client': '1' },
+    body: JSON.stringify({ code: String(b.code), memberId: b.memberId || undefined }),
+    signal: AbortSignal.timeout(10000) }).catch(e => { throw Object.assign(
+      new Error('连不上队长机：' + e.message), { status: 502 }); });
+  const joinD = await joinR.json().catch(() => ({}));
+  if (!joinD.ok) return json(res, 502, { ok: false, hint: joinD.hint || '加入团队失败，邀请码不对或队长未建房' });
+  const pullR = await fetch(base + '/api/team/pull?code=' + encodeURIComponent(b.code)
+    + '&since=' + (+b.since || 0), { signal: AbortSignal.timeout(10000) });
+  const d = await pullR.json().catch(() => ({}));
+  if (!d.ok) return json(res, 502, { ok: false, hint: d.hint || '队长机同步失败' });
+  return json(res, 200, { ok: true, seq: d.seq, events: d.events,
+    members: d.members, memberId: joinD.memberId });
 }
 
 // --- 静态前端 ---

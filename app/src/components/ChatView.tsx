@@ -3,6 +3,24 @@
 // 用户上翻看历史时不强拉到底部。
 import { useEffect, useRef } from 'react';
 import { slotModelName, type Message } from '../lib/types';
+import { Markdown } from '../lib/markdown';
+import { splitMessageBlocks } from '../lib/compose';
+
+/** 消息正文：Markdown 渲染，【附件/引用】块折叠收起（点开看全文） */
+function MessageBody({ text }: { text: string }) {
+  const { head, folds } = splitMessageBlocks(text);
+  return (
+    <div className="body">
+      <Markdown text={head} />
+      {folds.map((f, i) => (
+        <details className="msg-fold" key={i}>
+          <summary>{f.title}</summary>
+          <Markdown text={f.body} />
+        </details>
+      ))}
+    </div>
+  );
+}
 
 export interface ChatViewProps {
   messages: Message[];
@@ -57,7 +75,14 @@ export default function ChatView({ messages, ctx, typing = false, onMessageActio
               <p>忆链 · 换模型，不换记忆</p>
             </div>
           )}
-          {messages.map((m, i) => (
+          {messages.length > 120 && (
+            <div className="more-hint">
+              仅显示最近 120 条，全部 {messages.length} 条已保存在本机与记忆链中
+            </div>
+          )}
+          {messages.slice(-120).map((m, j) => {
+            const i = messages.length - Math.min(messages.length, 120) + j;
+            return (
             <div key={i} className={`msg${m.role === 'user' ? ' user' : ''}`}>
               <div className="who">
                 <span className="ava">{m.role === 'user' ? '我' : '忆'}</span>
@@ -66,7 +91,7 @@ export default function ChatView({ messages, ctx, typing = false, onMessageActio
                 {m.meta && <span>{m.meta.includes(' / ') ? slotModelName(m.meta) : m.meta}</span>}
               </div>
               {m.text
-                ? <div className="body"><p>{m.text}</p></div>
+                ? <MessageBody text={m.text} />
                 : <div className="typing"><i /><i /><i /></div>}
               {onMessageAction && m.text && (
                 <div className="msg-actions">
@@ -77,7 +102,8 @@ export default function ChatView({ messages, ctx, typing = false, onMessageActio
                 </div>
               )}
             </div>
-          ))}
+            );
+          })}
           {typing && (
             <div className="msg">
               <div className="who"><span className="ava">忆</span><b>忆链</b></div>

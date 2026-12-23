@@ -1,6 +1,6 @@
 // 链式记忆控制台：标题栏图例横排（9 类节点颜色，单文件 v45）+ 树形节点
 // （父子缩进连接线）+ 记忆页语义修改框（v46 挪入记忆页底部）。
-import { useMemo, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import {
   KIND_COLOR, kindClass, type MemoryNode, type ModelOption, type NodeKind,
 } from '../lib/types';
@@ -202,47 +202,402 @@ export function NodeTableModal({ nodes, title, onClose }: {
   );
 }
 
+
+// ---------------- 图谱画布（石堆式：分层布局 + 平移/缩放/拖节点） ----------------
+
+const KIND_OPTIONS = [
+  'TAG 关键点', 'RAG 语义点', 'Intent 方向', 'Hint 提示',
+  '目标', 'TAG 突破点', '记错（已纠正）', '手动节点',
+];
+
+interface XY { x: number; y: number }
+
+/** 按父链深度分层布局（lr 横向 origin→goal / tb 纵向），与单文件 layoutGraph 同口径 */
+export function layoutNodes(
+  nodes: MemoryNode[], dir: 'lr' | 'tb',
+): Map<string, XY> {
+  const byId = new Map(nodes.map((n) => [n.id, n]));
+  const depthOf = (n: MemoryNode): number => {
+    let d = 0;
+    let cur: MemoryNode | undefined = n;
+    const seen = new Set<string>();
+    while (cur?.parent && byId.has(cur.parent) && !seen.has(cur.id)) {
+      seen.add(cur.id);
+      d++;
+      cur = byId.get(cur.parent);
+    }
+    return d;
+  };
+  const layers = new Map<number, MemoryNode[]>();
+  for (const n of nodes) {
+    const d = depthOf(n);
+    layers.set(d, [...(layers.get(d) ?? []), n]);
+  }
+  const pos = new Map<string, XY>();
+  for (const [d, list] of layers) {
+    list.forEach((n, i) => {
+      pos.set(n.id, dir === 'tb'
+        ? { x: 420 + (i - (list.length - 1) / 2) * 230, y: 110 + d * 170 }
+        : { x: 140 + d * 240, y: 320 + (i - (list.length - 1) / 2) * 150 });
+    });
+  }
+  return pos;
+}
+
+export function GraphCanvas({ nodes, selectedId, onSelect }: {
+  nodes: MemoryNode[];
+  selectedId?: string | null;
+  onSelect?: (id: string) => void;
+}) {
+  const [dir, setDir] = useState<'lr' | 'tb'>('lr');
+  const [view, setView] = useState({ x: 0, y: 0, k: 1 });
+  const [overrides, setOverrides] = useState<Record<string, XY>>({});
+  const dragRef = useRef<
+    | { kind: 'pan'; sx: number; sy: number; vx: number; vy: number }
+    | { kind: 'node'; id: string; sx: number; sy: number; ox: number; oy: number }
+    | null>(null);
+  const base = useMemo(() => layoutNodes(nodes, dir), [nodes, dir]);
+  const posOf = (n: MemoryNode): XY => overrides[n.id] ?? base.get(n.id) ?? { x: 140, y: 320 };
+  const byId = new Map(nodes.map((n) => [n.id, n]));
+
+  if (!nodes.length) {
+    return (
+      <div id="graphCanvas">
+        <div className="empty" style={{ marginTop: 80 }}>
+          <div className="ring-lg" />暂无记忆节点<br />
+          对话后自动沉淀为 TAG 链，图谱在这里展开
+        </div>
+      </div>
+    );
+  }
+  return (
+    <div id="graphCanvas">
+      <div id="graphTools">
+        <select
+          value={dir} aria-label="布局方向"
+          onChange={(e) => { setDir(e.target.value as 'lr' | 'tb'); setOverrides({}); }}
+        >
+          <option value="lr">横向布局</option>
+          <option value="tb">纵向布局</option>
+        </select>
+        <button
+          className="chip-btn"
+          onClick={() => { setView({ x: 0, y: 0, k: 1 }); setOverrides({}); }}
+        >Fit</button>
+        <span className="graph-hint">拖空白平移 · 滚轮缩放 · 拖节点挪位</span>
+      </div>
+      <svg
+        id="graphSvg"
+        onPointerDown={(e) => {
+          dragRef.current = {
+            kind: 'pan', sx: e.clientX, sy: e.clientY, vx: view.x, vy: view.y,
+          };
+          (e.currentTarget as SVGSVGElement).setPointerCapture(e.pointerId);
+        }}
+        onPointerMove={(e) => {
+          const d = dragRef.current;
+          if (!d) return;
+          if (d.kind === 'pan') {
+            setView((v) => ({ ...v, x: d.vx + e.clientX - d.sx, y: d.vy + e.clientY - d.sy }));
+          } else {
+            setOverrides((prev) => ({
+              ...prev,
+              [d.id]: {
+                x: d.ox + (e.clientX - d.sx) / view.k,
+                y: d.oy + (e.clientY - d.sy) / view.k,
+              },
+            }));
+          }
+        }}
+        onPointerUp={() => { dragRef.current = null; }}
+        onWheel={(e) => {
+          setView((v) => ({
+            ...v,
+            k: Math.min(2.4, Math.max(0.35, v.k * (e.deltaY < 0 ? 1.1 : 0.9))),
+          }));
+        }}
+      >
+        <defs>
+          <marker id="mcArrow" viewBox="0 0 10 10" refX="9" refY="5"
+            markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+            <path d="M0,0 L10,5 L0,10 z" fill="var(--line2)" />
+          </marker>
+        </defs>
+        <g transform={`translate(${view.x},${view.y}) scale(${view.k})`}>
+          {nodes.map((n) => {
+            const parent = n.parent ? byId.get(n.parent) : undefined;
+            if (!parent) return null;
+            const a = posOf(parent);
+            const b = posOf(n);
+            return (
+              <path
+                key={`e-${n.id}`} className="gedge"
+                d={dir === 'tb'
+                  ? `M${a.x},${a.y} C${a.x},${a.y + 70} ${b.x},${b.y - 70} ${b.x},${b.y}`
+                  : `M${a.x},${a.y} C${a.x + 90},${a.y} ${b.x - 90},${b.y} ${b.x},${b.y}`}
+              />
+            );
+          })}
+          {nodes.map((n) => {
+            const kind = kindClass(n);
+            const { x, y } = posOf(n);
+            const r = kind === 'origin' || kind === 'goal' ? 34 : 26;
+            return (
+              <g
+                key={n.id}
+                className={`gnode c-${kind}${n.id === selectedId ? ' sel' : ''}`}
+                transform={`translate(${x},${y})`}
+                onPointerDown={(e) => {
+                  e.stopPropagation();
+                  onSelect?.(n.id);
+                  dragRef.current = {
+                    kind: 'node', id: n.id, sx: e.clientX, sy: e.clientY, ox: x, oy: y,
+                  };
+                }}
+              >
+                <circle r={r} />
+                {kind === 'break' && <text className="star" y={6}>★</text>}
+                <text className="kind" y={-(r + 22)}>
+                  {n.kind.split(' ')[0].toUpperCase()}
+                </text>
+                <text y={r + 20}>
+                  {n.title.length > 16 ? `${n.title.slice(0, 16)}…` : n.title}
+                </text>
+                {n.mistake && (
+                  <>
+                    <circle className="mk-badge" cx={r - 4} cy={-(r - 4)} r={9} />
+                    <text className="mk-bang" x={r - 4} y={-(r - 4) + 4.5}>!</text>
+                  </>
+                )}
+              </g>
+            );
+          })}
+        </g>
+      </svg>
+    </div>
+  );
+}
+
 export interface ChainConsoleProps {
   nodes: MemoryNode[];
   models: ModelOption[];
   selectedId?: string | null;
+  sessionTitle?: string;
+  goal?: string;
   onBack?: () => void;
   onSelectNode?: (id: string) => void;
   onSemanticEdit?: SemanticEditBoxProps['onSubmit'];
   onExportSnapshot?: () => void;
+  onCreateNode?: (args: {
+    title: string; body?: string; kind?: string; parent?: string | null;
+  }) => Promise<boolean>;
+  onUpdateNode?: (id: string, patch: {
+    title?: string; body?: string; kind?: string;
+  }) => Promise<boolean>;
+  onDeleteNode?: (id: string) => Promise<boolean>;
 }
 
 export default function ChainConsole(p: ChainConsoleProps) {
   const [tableOpen, setTableOpen] = useState(false);
+  const [sideTab, setSideTab] = useState<'detail' | 'hints' | 'log'>('detail');
+  const [hintText, setHintText] = useState('');
+  const [edit, setEdit] = useState<{ id: string; title: string; body: string; kind: string } | null>(null);
   const sel = p.nodes.find((n) => n.id === p.selectedId) ?? null;
+  const hints = p.nodes.filter((n) => n.kind.includes('Hint'));
+  const tagCount = p.nodes.filter((n) => n.kind.includes('TAG')).length;
+  const ragCount = p.nodes.filter((n) => n.kind.includes('RAG')).length;
+  const last = p.nodes[p.nodes.length - 1];
+  const editState = sel
+    ? (edit?.id === sel.id ? edit
+      : { id: sel.id, title: sel.title, body: sel.body, kind: sel.kind })
+    : null;
+
+  const injectHint = async () => {
+    const v = hintText.trim();
+    if (!v) return;
+    if (await p.onCreateNode?.({
+      title: v.slice(0, 18), body: v, kind: 'Hint 提示', parent: p.selectedId ?? null,
+    })) setHintText('');
+  };
+
   return (
     <>
     <div id="graphWrap" className="show">
       <div id="graphBar">
         <button className="chip-btn" onClick={p.onBack}>← 返回对话</button>
-        <span className="gt">⛓ 链式记忆控制台</span>
-        <span style={{ fontSize: 12, color: 'var(--muted)' }}>{p.nodes.length} 个节点</span>
+        <span className="gt">⛓ {p.sessionTitle ? `${p.sessionTitle} · ` : ''}链式记忆控制台</span>
+        <span style={{ fontSize: 12, color: 'var(--muted)' }}>
+          TAG {tagCount} · RAG {ragCount} · Hint {hints.length} · 共 {p.nodes.length} 节点
+        </span>
         <span style={{ flex: 1 }} />
+        <button
+          className="chip-btn"
+          onClick={() => void p.onCreateNode?.({
+            title: '新探索方向', kind: 'Intent 方向', parent: sel?.id ?? last?.id ?? null,
+          })}
+        >＋ Intent</button>
+        <button className="chip-btn" onClick={() => setSideTab('hints')}>Hint</button>
+        <button
+          className="chip-btn"
+          onClick={() => {
+            if (p.nodes.some((n) => n.kind.includes('目标'))) return;
+            void p.onCreateNode?.({
+              title: p.goal || '完成目标', body: '会话目标达成点',
+              kind: '目标', parent: last?.id ?? null,
+            });
+          }}
+        >Complete</button>
         <button className="chip-btn" onClick={() => setTableOpen(true)}>纵横表</button>
         <button className="chip-btn" onClick={p.onExportSnapshot}>Snapshot 导出</button>
         <KindLegend />
       </div>
       <div id="graphBody">
-        <MemoryTree nodes={p.nodes} selectedId={p.selectedId} onSelect={p.onSelectNode} />
-        {sel && (
-          <div className="node-detail" id="detailCard">
-            <b>{sel.title}{sel.mistake && <span className="mem-badge" title="曾记错已纠正">!</span>}</b>
-            <p>{sel.body || '（无正文）'}</p>
-            <div className="meta">
-              <span className="layer">SLC {sel.layer || 'L1'}</span>
-              <span className="src">{sel.source || sel.kind}</span>
-              <span>重要度 {sel.score || 50}</span>
-              {sel.keys.length > 0 && <span>语义键：{sel.keys.join(' · ')}</span>}
-              {sel.tags.length > 0 && <span>{sel.tags.map((x) => `#${x}`).join(' ')}</span>}
-            </div>
+        <GraphCanvas nodes={p.nodes} selectedId={p.selectedId} onSelect={p.onSelectNode} />
+        <div id="graphSide">
+          <div id="sideTabs">
+            {([['detail', 'Detail'], ['hints', `Hints${hints.length ? ` ${hints.length}` : ''}`],
+              ['log', 'Log']] as const).map(([id, label]) => (
+              <button
+                key={id} className={sideTab === id ? 'on' : ''}
+                onClick={() => setSideTab(id)}
+              >{label}</button>
+            ))}
           </div>
-        )}
-        <SemanticEditBox models={p.models} onSubmit={p.onSemanticEdit} />
+          {sideTab === 'detail' && (
+            <div className="side-page on">
+              {sel && editState ? (
+                <div className="detail-card">
+                  <div className="detail-head">
+                    <span className="id-badge">
+                      {sel.kind.includes('起点') ? 'origin'
+                        : `TAG#${p.nodes.indexOf(sel)}`}
+                    </span>
+                    <b>{sel.kind.toUpperCase()}</b>
+                    {sel.mistake && <span className="mem-badge" title="曾记错已纠正">!</span>}
+                    <span style={{ marginLeft: 'auto', fontSize: 12, color: 'var(--muted)' }}>
+                      SLC {sel.layer || 'L1'}
+                    </span>
+                  </div>
+                  <div className="detail-body">
+                    <div className="node-edit" style={{ display: 'block' }}>
+                      <label>标题</label>
+                      <input
+                        value={editState.title}
+                        onChange={(e) => setEdit({ ...editState, title: e.target.value })}
+                      />
+                      <label>内容</label>
+                      <textarea
+                        rows={4} value={editState.body}
+                        onChange={(e) => setEdit({ ...editState, body: e.target.value })}
+                      />
+                      <label>类型</label>
+                      <select
+                        className="model-sel" value={editState.kind}
+                        onChange={(e) => setEdit({ ...editState, kind: e.target.value })}
+                      >
+                        {!KIND_OPTIONS.includes(editState.kind) && (
+                          <option value={editState.kind}>{editState.kind}</option>
+                        )}
+                        {KIND_OPTIONS.map((k) => <option key={k} value={k}>{k}</option>)}
+                      </select>
+                    </div>
+                    <div className="kv"><span>来源</span><b>{sel.source || sel.kind}</b></div>
+                    <div className="kv">
+                      <span>语义键</span><b>{sel.keys.join(' · ') || '—'}</b>
+                    </div>
+                    <div className="kv">
+                      <span>标签</span>
+                      <b>{sel.tags.map((t) => `#${t}`).join(' ') || '—'}</b>
+                    </div>
+                    <div className="kv"><span>重要度</span><b>{sel.score || 50}</b></div>
+                    <div className="kv">
+                      <span>父节点</span>
+                      <b>{p.nodes.find((n) => n.id === sel.parent)?.title.slice(0, 20)
+                        ?? '—（链首）'}</b>
+                    </div>
+                    <div style={{ display: 'flex', gap: 9, marginTop: 16, flexWrap: 'wrap' }}>
+                      <button
+                        className="btn primary" style={{ padding: 11 }}
+                        onClick={() => void p.onUpdateNode?.(sel.id, {
+                          title: editState.title.trim() || sel.title,
+                          body: editState.body, kind: editState.kind,
+                        })}
+                      >保存</button>
+                      <button
+                        className="btn ghost" style={{ padding: 11 }}
+                        onClick={() => void p.onCreateNode?.({
+                          title: '新方向', kind: 'Intent 方向', parent: sel.id,
+                        })}
+                      >加子节点</button>
+                      <button
+                        className="btn ghost" style={{ padding: 11, color: '#c62f3b' }}
+                        onClick={() => void p.onDeleteNode?.(sel.id)}
+                      >删除</button>
+                    </div>
+                  </div>
+                </div>
+              ) : (
+                <div className="empty">
+                  <div className="ring-lg" />单击图谱中的节点<br />
+                  <span style={{ fontSize: 12 }}>这里显示并可编辑该节点的记忆内容</span>
+                </div>
+              )}
+              <div className="sec-title">TAG 因果链</div>
+              <MemoryTree
+                nodes={p.nodes} selectedId={p.selectedId} onSelect={p.onSelectNode}
+              />
+              <SemanticEditBox models={p.models} onSubmit={p.onSemanticEdit} />
+            </div>
+          )}
+          {sideTab === 'hints' && (
+            <div className="side-page on">
+              {hints.length === 0 && (
+                <div className="empty">暂无 Hint<br />在下方注入人工判断</div>
+              )}
+              {hints.map((h) => (
+                <div
+                  className="hint-item" key={h.id}
+                  onClick={() => { p.onSelectNode?.(h.id); setSideTab('detail'); }}
+                >
+                  <b>◆ {h.title}</b>
+                  <p style={{ color: 'var(--muted)', marginTop: 5 }}>{h.body}</p>
+                </div>
+              ))}
+              <div id="hintBar">
+                <input
+                  placeholder="注入 Hint（人工判断）…" value={hintText}
+                  onChange={(e) => setHintText(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && !e.nativeEvent.isComposing) void injectHint();
+                  }}
+                />
+                <button onClick={() => void injectHint()}>注入</button>
+              </div>
+            </div>
+          )}
+          {sideTab === 'log' && (
+            <div className="side-page on">
+              {p.nodes.length === 0 && <div className="empty">暂无节点日志</div>}
+              {p.nodes.map((n, i) => (
+                <div
+                  className="log-item" key={n.id}
+                  onClick={() => { p.onSelectNode?.(n.id); setSideTab('detail'); }}
+                >
+                  <span className={`log-dot${n.kind.includes('RAG') ? ' rag' : ''}`} />
+                  <div style={{ minWidth: 0 }}>
+                    <b style={{ fontSize: 12 }}>
+                      {n.kind.includes('起点') ? 'origin' : `TAG#${i}`} · {n.kind}
+                    </b>
+                    <div style={{ fontSize: 13, marginTop: 2 }}>{n.title}</div>
+                    <div style={{ fontSize: 11.5, color: 'var(--muted)', marginTop: 3 }}>
+                      SLC {n.layer || 'L1'} · {n.source || n.kind} · 重要度 {n.score || 50}
+                    </div>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
       </div>
     </div>
     {tableOpen && (

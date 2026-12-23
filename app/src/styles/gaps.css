@@ -1,0 +1,121 @@
+/* gaps.css — React 补缺口样式：Markdown 渲染、附件 chips、@引用菜单、
+ * 右栏文件/轨迹行、插件市场分类、团队镜像、图谱工具提示。
+ * 黑白口径与现有 tokens 一致，不引入新色板（节点分色除外，已有）。 */
+
+/* ---------- Markdown ---------- */
+.md{word-break:break-word}
+.md p{margin:0 0 10px;white-space:normal}
+.md p:last-child{margin-bottom:0}
+.md .md-h{margin:16px 0 8px;line-height:1.4}
+.md .md-h:first-child{margin-top:0}
+.md .md-h1{font-size:22px;font-weight:900}
+.md .md-h2{font-size:19px;font-weight:850}
+.md .md-h3{font-size:16.5px;font-weight:800}
+.md .md-h4,.md .md-h5,.md .md-h6{font-size:15px;font-weight:750}
+.md ul,.md ol{margin:4px 0 10px;padding-left:22px}
+.md li{margin:3px 0;line-height:1.75}
+.md li>ul,.md li>ol{margin:2px 0 4px}
+.md li input[type="checkbox"]{margin-right:7px;accent-color:var(--ink)}
+.md a{color:inherit;text-decoration:underline;text-underline-offset:3px;
+  text-decoration-color:var(--line2)}
+.md a:hover{text-decoration-color:currentColor}
+.md .md-img{max-width:100%;border-radius:12px;margin:6px 0;display:block}
+.md .md-hr{border:none;border-top:1px solid var(--line);margin:14px 0}
+.md .md-quote{margin:8px 0;padding:4px 0 4px 14px;
+  border-left:3px solid var(--line2);color:var(--ink2)}
+.msg.user .md .md-quote{color:inherit;border-left-color:color-mix(in srgb,var(--on-accent) 45%,transparent)}
+.md-code{margin:8px 0;border:1px solid var(--line);border-radius:12px;
+  overflow:hidden;background:var(--panel2)}
+.msg.user .md-code{background:color-mix(in srgb,var(--on-accent) 10%,transparent);
+  border-color:color-mix(in srgb,var(--on-accent) 25%,transparent)}
+.md-code-bar{display:flex;align-items:center;justify-content:space-between;
+  padding:5px 12px;font-size:11px;color:var(--muted);
+  border-bottom:1px solid var(--line);font-family:ui-monospace,Consolas,monospace}
+.msg.user .md-code-bar{color:inherit;border-bottom-color:color-mix(in srgb,var(--on-accent) 25%,transparent)}
+.md-code-bar button{font-size:11px;padding:2px 9px;border:1px solid var(--line);
+  border-radius:99px;background:var(--panel);color:var(--ink2);cursor:pointer}
+.msg.user .md-code-bar button{background:transparent;color:inherit;
+  border-color:color-mix(in srgb,var(--on-accent) 35%,transparent)}
+.md-code pre{margin:0;padding:12px 14px;overflow:auto;max-height:420px;
+  font-family:ui-monospace,Consolas,monospace;font-size:12.5px;line-height:1.65}
+.md-code pre code{background:none;border:none;padding:0;font-size:inherit}
+.md-table-wrap{overflow-x:auto;margin:8px 0}
+.md-table{border-collapse:collapse;font-size:13px;min-width:60%}
+.md-table th,.md-table td{border:1px solid var(--line);padding:7px 11px;
+  text-align:left;line-height:1.6}
+.md-table th{background:var(--chip);font-weight:750}
+.msg.user .md-table th{background:color-mix(in srgb,var(--on-accent) 14%,transparent)}
+.msg-fold{margin-top:10px;border:1px dashed var(--line2);border-radius:12px;
+  padding:8px 12px}
+.msg.user .msg-fold{border-color:color-mix(in srgb,var(--on-accent) 40%,transparent)}
+.msg-fold summary{cursor:pointer;font-size:12.5px;font-weight:700}
+.msg-fold .md{margin-top:8px;font-size:13.5px}
+
+/* ---------- 附件 / @引用 ---------- */
+.composer .box.drag-over{border-color:var(--ink);border-style:dashed}
+.attach-chips{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:10px}
+.attach-chip{display:inline-flex;align-items:center;gap:7px;max-width:260px;
+  border:1px solid var(--line);border-radius:99px;padding:4px 6px 4px 10px;
+  background:var(--panel2);font-size:12.5px}
+.attach-chip img{width:26px;height:26px;object-fit:cover;border-radius:7px}
+.attach-chip .attach-ic{font-size:14px}
+.attach-chip .attach-name{overflow:hidden;text-overflow:ellipsis;
+  white-space:nowrap;font-weight:650}
+.attach-chip small{color:var(--muted);white-space:nowrap}
+.attach-chip button{width:20px;height:20px;border-radius:50%;border:none;
+  background:var(--chip);color:var(--ink2);cursor:pointer;flex:none;
+  display:grid;place-items:center;font-size:11px}
+.attach-chip button:hover{background:var(--ink);color:var(--on-accent)}
+.at-menu .at-label{color:var(--ink);font-weight:650;overflow:hidden;
+  text-overflow:ellipsis;white-space:nowrap}
+.at-menu code{min-width:64px}
+
+/* ---------- 右栏文件/轨迹 ---------- */
+.file-bar{display:flex;align-items:center;gap:8px;margin-bottom:12px}
+.file-bar b{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;
+  white-space:nowrap;font-size:13px}
+.file-bar span{color:var(--muted);font-size:12px}
+.file-row,.traj-row{display:flex;align-items:center;gap:10px;width:100%;
+  text-align:left;padding:10px 12px;border:1px solid var(--line);
+  border-radius:12px;background:var(--panel);margin-bottom:8px;cursor:pointer;
+  font:inherit;color:var(--ink)}
+.file-row:hover,.traj-row:hover{border-color:var(--ink)}
+.file-ic{flex:none;width:22px;text-align:center}
+.file-name{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;
+  white-space:nowrap;font-size:13.5px;font-weight:600}
+.file-row small{color:var(--muted);font-size:11.5px;white-space:nowrap}
+.file-preview{white-space:pre-wrap;word-break:break-word;font-size:12.5px;
+  line-height:1.65;max-height:52vh;overflow:auto;border:1px solid var(--line);
+  border-radius:12px;padding:12px;background:var(--panel2);margin-bottom:12px}
+.preview-img{max-width:100%;border-radius:14px}
+.traj-ic{flex:none;width:28px;height:28px;border-radius:9px;display:grid;
+  place-items:center;font-size:12px;font-weight:800;background:var(--chip);
+  border:1px solid var(--line)}
+.traj-ic.assistant{background:var(--accent);color:var(--on-accent);border-color:var(--accent)}
+.traj-main{flex:1;min-width:0}
+.traj-main b{display:block;font-size:13px}
+.traj-main small{display:block;color:var(--muted);font-size:12px;margin-top:2px;
+  overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.traj-row time{color:var(--muted);font-size:11.5px;white-space:nowrap}
+
+/* ---------- 插件市场 ---------- */
+.plug-tabs.sub{margin-bottom:12px}
+.cat-row{display:flex;flex-wrap:wrap;gap:7px;margin-bottom:14px}
+.src-badge{font-size:11px;font-weight:700;padding:3px 9px;border-radius:99px;
+  background:var(--chip);color:var(--ink2)}
+.mp-tag{margin-left:8px;font-size:11px;font-weight:700;padding:2px 8px;
+  border-radius:99px;border:1px solid var(--line);color:var(--muted)}
+
+/* ---------- 团队镜像 ---------- */
+.mirror-msgs{margin-top:12px;border-top:1px dashed var(--line);padding-top:10px;
+  max-height:320px;overflow-y:auto}
+.mirror-msg{margin-bottom:10px;font-size:13px;line-height:1.65}
+.mirror-msg b{font-size:11.5px;color:var(--muted);display:block;margin-bottom:2px}
+.mirror-msg p{margin:0;white-space:pre-wrap;word-break:break-word}
+.mirror-msg.user p{background:var(--chip);border-radius:12px;padding:8px 11px}
+
+/* ---------- 图谱 ---------- */
+.graph-hint{font-size:11.5px;color:var(--muted);align-self:center}
+#graphTools .chip-btn{background:var(--panel)}
+#graphSide .side-page{padding:16px}
+#graphSide .node-edit select{max-width:100%}

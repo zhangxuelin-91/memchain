@@ -1,6 +1,6 @@
 // 插件 / Skill / MCP 管理（设置 → 连接器 与左栏「插件」共用同一组件）。
-// 插件：已安装登记列表 + 本地导入 package.json（须含 dsh.bundle）+
-//       粘贴代码在 sidecar vm 沙箱真加载验证注册的工具。
+// 插件市场：已安装（启停/卸载）/ 发现（社区目录一键安装）/ 添加
+// （npm/GitHub/本地/离线包，须含 dsh.bundle）+ 沙箱真加载验证工具。
 // Skill：扫描本机目录 + 按路径导入，实时搜索；只读检测，不假装已启用。
 // MCP：可视化配置持久化 + 真启动握手测试；env 打码值保存时不回写。
 import { useCallback, useEffect, useRef, useState } from 'react';
@@ -42,14 +42,55 @@ export default function PluginsPanel() {
   );
 }
 
+// 插件市场目录（单文件 DISCOVER + 内置 bundle）：发现页索引为社区目录，
+// 安装时真拉 npm/GitHub 的 package.json 交 sidecar 校验 dsh.bundle 登记；
+// 拉不到/不是 DSH 插件就如实报错，不假装已安装。
+const PLUG_CATS = ['全部', '记忆', 'Skills', 'Tools', 'Web',
+  'Infrastructure', 'Integration', 'Workflow', 'Experimental'];
+const BUILTIN_PLUGINS = [
+  { name: 'memchain-memory', desc: '忆链记忆引擎：TAG+RAG+SLC 链式记忆、会话树、控制台（内置 bundle）', cat: '记忆' },
+  { name: 'memchain-team', desc: '局域网团队协作：队长权威、邀请码、成员镜像（内置 bundle）', cat: 'Workflow' },
+];
+const DISCOVER = [
+  { name: 'dsh-marketplace', desc: 'DSH 社区插件市场：浏览、搜索并一键安装社区插件', cat: 'Infrastructure', src: 'npm' },
+  { name: '@dsh-electron/dsh-plugin-git', desc: 'Git 面板：仓库状态、提交与分支可视化', cat: 'Tools', src: 'npm' },
+  { name: '@deepseek-ai/dsh-experimental-session-search', desc: '会话全文搜索（官方实验插件）', cat: 'Experimental', src: 'npm' },
+];
+const catOf = (name: string) =>
+  [...BUILTIN_PLUGINS, ...DISCOVER].find((x) => x.name === name)?.cat;
+
+async function fetchNpmManifest(name: string): Promise<Record<string, unknown>> {
+  const r = await fetch(
+    `https://registry.npmjs.org/${encodeURIComponent(name)}/latest`);
+  if (!r.ok) throw new Error(`npm 上找不到 ${name}（${r.status}），检查包名或网络`);
+  return (await r.json()) as Record<string, unknown>;
+}
+async function fetchGithubManifest(spec: string): Promise<Record<string, unknown>> {
+  const repo = spec.replace(/^github:/, '').replace(/\.git$/, '');
+  if (!/^[\w.-]+\/[\w.-]+$/.test(repo)) {
+    throw new Error('GitHub 仓库格式应为 owner/repo');
+  }
+  const r = await fetch(
+    `https://raw.githubusercontent.com/${repo}/HEAD/package.json`);
+  if (!r.ok) throw new Error(`读不到 ${repo} 的 package.json（${r.status}），检查仓库名/分支`);
+  return (await r.json()) as Record<string, unknown>;
+}
+
 function PluginsTab() {
   const showNotice = useAppStore((st) => st.showNotice);
+  const [sub, setSub] = useState<'installed' | 'discover' | 'add'>('installed');
   const [plugins, setPlugins] = useState<PluginInfo[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [code, setCode] = useState('');
   const [loadResult, setLoadResult] = useState<string | null>(null);
+  const [cat, setCat] = useState('全部');
+  const [query, setQuery] = useState('');
+  const [addMode, setAddMode] = useState<'npm' | 'git' | 'local' | 'tarball'>('npm');
+  const [spec, setSpec] = useState('');
+  const [tgzName, setTgzName] = useState('');
   const fileRef = useRef<HTMLInputElement>(null);
+  const tgzRef = useRef<HTMLInputElement>(null);
 
   const refresh = useCallback(async () => {
     try {
@@ -61,23 +102,37 @@ function PluginsTab() {
   }, []);
   useEffect(() => { void refresh(); }, [refresh]);
 
+  const installManifest = async (manifest: Record<string, unknown>) => {
+    const name = await api.installPlugin(manifest);
+    await refresh();
+    showNotice(`插件 ${name} 已登记安装并启用`);
+    setSub('installed');
+  };
+  const installFrom = async (kind: 'npm' | 'git', value: string) => {
+    const v = value.trim();
+    if (!v) { setError(kind === 'npm' ? '先填 npm 包名' : '先填 GitHub 仓库 owner/repo'); return; }
+    setBusy(true);
+    setError(null);
+    try {
+      const manifest = kind === 'npm'
+        ? await fetchNpmManifest(v) : await fetchGithubManifest(v);
+      await installManifest(manifest);
+    } catch (e) {
+      setError(`安装失败：${errText(e)}`);
+    } finally { setBusy(false); }
+  };
   const importManifest = async (file: File) => {
     setBusy(true);
     setError(null);
     try {
       const manifest = JSON.parse(await file.text()) as Record<string, unknown>;
-      const name = await api.installPlugin(manifest);
-      await refresh();
-      showNotice(`插件 ${name} 已登记安装`);
+      await installManifest(manifest);
     } catch (e) {
       setError(e instanceof SyntaxError
         ? '这个文件不是合法 JSON：请选择插件的 package.json。'
         : `导入失败：${errText(e)}`);
-    } finally {
-      setBusy(false);
-    }
+    } finally { setBusy(false); }
   };
-
   const remove = async (name: string) => {
     setBusy(true);
     try {
@@ -86,11 +141,18 @@ function PluginsTab() {
       showNotice(`已移除插件 ${name}`);
     } catch (e) {
       setError(`移除失败：${errText(e)}`);
-    } finally {
-      setBusy(false);
-    }
+    } finally { setBusy(false); }
   };
-
+  const toggle = async (p: PluginInfo) => {
+    setBusy(true);
+    try {
+      await api.setPluginEnabled(p.name, !p.enabled);
+      await refresh();
+      showNotice(`${p.name} ${p.enabled ? '已停用' : '已启用'}`);
+    } catch (e) {
+      setError(`启停失败：${errText(e)}`);
+    } finally { setBusy(false); }
+  };
   const verifyCode = async () => {
     if (!code.trim()) { setError('先粘贴插件代码（导出 apply(ctx) 的 JS）。'); return; }
     setBusy(true);
@@ -103,34 +165,219 @@ function PluginsTab() {
         : `${r.hint}，但没有注册任何工具`);
     } catch (e) {
       setError(errText(e));
-    } finally {
-      setBusy(false);
-    }
+    } finally { setBusy(false); }
   };
+
+  const installedNames = new Set((plugins ?? []).map((x) => x.name));
+  const q = query.trim().toLowerCase();
+  const matchQ = (name: string, desc: string) =>
+    !q || name.toLowerCase().includes(q) || desc.toLowerCase().includes(q);
+  const catRow = (
+    <div className="cat-row">
+      {PLUG_CATS.map((c) => (
+        <button
+          key={c} className={`cat-chip${cat === c ? ' on' : ''}`}
+          onClick={() => setCat(c)}
+        >{c}</button>
+      ))}
+    </div>
+  );
+  const ADD_META = {
+    npm: ['npm 包名', '如 @scope/dsh-plugin-xxx'],
+    git: ['GitHub 仓库', 'github:owner/repo'],
+    local: ['本地 package.json', '选择插件文件夹里的 package.json'],
+    tarball: ['离线包 .tgz', '选择 .tgz 后看等效命令'],
+  } as const;
+  const addCmd = `等效命令：dsh plugin --profile memchain add ${
+    addMode === 'git' && spec && !spec.startsWith('github:')
+      ? `github:${spec}` : spec || '<spec>'}`;
 
   return (
     <div>
-      {plugins === null && !error && <p className="mp-intro">正在读取已安装插件…</p>}
-      {plugins?.length === 0 && (
-        <div className="empty"><div className="ring-lg" />
-          还没有已安装插件<br />导入 DSH 插件的 package.json 登记安装
-        </div>
-      )}
-      {plugins?.map((p) => (
-        <div className="plug-card" key={p.name}>
-          <b>{p.name}</b>
-          {p.version && <span className="mp-tag">v{p.version}</span>}
-          <p>{p.enabled ? '已启用（登记状态）' : '未启用'}
-            {p.installedAt ? ` · 安装于 ${new Date(p.installedAt).toLocaleDateString('zh-CN')}` : ''}
-          </p>
-          <div className="plug-meta">
+      <div className="plug-tabs sub">
+        {([['installed', '已安装'], ['discover', '发现'], ['add', '添加']] as const)
+          .map(([id, label]) => (
             <button
-              className="btn-line mp-del" disabled={busy}
-              onClick={() => void remove(p.name)}
-            >移除</button>
+              key={id} className={sub === id ? 'on' : ''}
+              onClick={() => { setSub(id); setError(null); }}
+            >{label}</button>
+          ))}
+      </div>
+      {sub !== 'add' && (
+        <>
+          <div className="mp-field">
+            <input
+              className="v39-search" placeholder="搜索插件…"
+              value={query} onChange={(e) => setQuery(e.target.value)}
+            />
           </div>
-        </div>
-      ))}
+          {catRow}
+        </>
+      )}
+
+      {sub === 'installed' && (
+        <>
+          {plugins === null && !error && <p className="mp-intro">正在读取已安装插件…</p>}
+          {BUILTIN_PLUGINS
+            .filter((b) => (cat === '全部' || b.cat === cat) && matchQ(b.name, b.desc))
+            .map((b) => (
+              <div className="plug-card" key={b.name}>
+                <b>{b.name}</b><span className="mp-tag">内置</span>
+                <p>{b.desc}</p>
+                <div className="plug-meta">
+                  <span className="src-badge">内置</span>
+                  <span className="src-badge">{b.cat}</span>
+                  <span className="src-badge">随软件提供，不可卸载</span>
+                </div>
+              </div>
+            ))}
+          {(plugins ?? [])
+            .filter((p) => (cat === '全部' || catOf(p.name) === cat)
+              && matchQ(p.name, ''))
+            .map((p) => (
+              <div className="plug-card" key={p.name}>
+                <div style={{ display: 'flex', alignItems: 'flex-start', gap: 11 }}>
+                  <div style={{ flex: 1, minWidth: 0 }}>
+                    <b>{p.name}</b>
+                    {p.version && <span className="mp-tag">v{p.version}</span>}
+                    <p>{p.enabled ? '已启用' : '已停用'}
+                      {p.installedAt
+                        ? ` · 安装于 ${new Date(p.installedAt).toLocaleDateString('zh-CN')}`
+                        : ''}
+                    </p>
+                  </div>
+                  <button
+                    className={`switch${p.enabled ? ' on' : ''}`}
+                    aria-label={`${p.enabled ? '停用' : '启用'} ${p.name}`}
+                    disabled={busy} onClick={() => void toggle(p)}
+                  />
+                </div>
+                <div className="plug-meta">
+                  {catOf(p.name) && <span className="src-badge">{catOf(p.name)}</span>}
+                  <button
+                    className="btn-line mp-del" disabled={busy}
+                    onClick={() => void remove(p.name)}
+                  >卸载</button>
+                </div>
+              </div>
+            ))}
+          {plugins?.length === 0 && cat === '全部' && !q && (
+            <p className="mp-intro">
+              除内置外还没有已安装插件：到「发现」一键安装，或「添加」从 npm/GitHub/本地导入。
+            </p>
+          )}
+        </>
+      )}
+
+      {sub === 'discover' && (
+        <>
+          {DISCOVER
+            .filter((d) => (cat === '全部' || d.cat === cat) && matchQ(d.name, d.desc))
+            .map((d) => (
+              <div className="plug-card" key={d.name}>
+                <div style={{ display: 'flex', alignItems: 'flex-start', gap: 11 }}>
+                  <div style={{ flex: 1, minWidth: 0 }}>
+                    <b>{d.name}</b>
+                    <p>{d.desc}</p>
+                    <div className="plug-meta">
+                      <span className="src-badge">{d.src}</span>
+                      <span className="src-badge">{d.cat}</span>
+                    </div>
+                  </div>
+                  <button
+                    className="chip-btn" disabled={busy || installedNames.has(d.name)}
+                    onClick={() => void installFrom('npm', d.name)}
+                  >{installedNames.has(d.name) ? '已安装' : busy ? '安装中…' : '安装'}</button>
+                </div>
+              </div>
+            ))}
+          {DISCOVER.filter((d) => (cat === '全部' || d.cat === cat)
+            && matchQ(d.name, d.desc)).length === 0 && (
+            <div className="empty">该分类/搜索下暂无插件</div>
+          )}
+          <p className="mp-intro">
+            发现页索引来自社区插件市场与 GitHub 的 dsh-plugin 主题；DSH 本身不预置
+            官方索引。安装时拉取该包的 package.json 校验 dsh.bundle 后登记，
+            不是 DSH 插件会被拒绝并说明原因。
+          </p>
+        </>
+      )}
+
+      {sub === 'add' && (
+        <>
+          <div className="cat-row">
+            {([['npm', 'npm'], ['git', 'GitHub'], ['local', '本地'], ['tarball', '离线包']] as const)
+              .map(([id, label]) => (
+                <button
+                  key={id} className={`cat-chip${addMode === id ? ' on' : ''}`}
+                  onClick={() => setAddMode(id)}
+                >{label}</button>
+              ))}
+          </div>
+          <div className="mp-field">
+            <label>{ADD_META[addMode][0]}</label>
+            {(addMode === 'npm' || addMode === 'git') && (
+              <div style={{ display: 'flex', gap: 8 }}>
+                <input
+                  style={{ flex: 1 }} value={spec}
+                  placeholder={ADD_META[addMode][1]}
+                  onChange={(e) => setSpec(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') void installFrom(addMode, spec);
+                  }}
+                />
+                <button
+                  className="btn primary" disabled={busy}
+                  onClick={() => void installFrom(addMode, spec)}
+                >{busy ? '安装中…' : '安装'}</button>
+              </div>
+            )}
+            {addMode === 'local' && (
+              <button
+                className="mp-add" disabled={busy}
+                onClick={() => fileRef.current?.click()}
+              >＋ 选择 package.json 登记安装</button>
+            )}
+            {addMode === 'tarball' && (
+              <>
+                <button
+                  className="mp-add" disabled={busy}
+                  onClick={() => tgzRef.current?.click()}
+                >{tgzName ? `已选择 ${tgzName}` : '选择 .tgz 离线包'}</button>
+                <p className="mp-intro" style={{ marginTop: 10 }}>
+                  离线包需先解压，再用「本地」选解压出的 package.json 登记；
+                  界面不假装已装入未校验的包。
+                </p>
+              </>
+            )}
+            <p className="mp-intro" style={{ marginTop: 10 }}>
+              {addMode === 'tarball' && tgzName
+                ? `等效命令：dsh plugin --profile memchain add ./${tgzName}`
+                : addCmd}
+            </p>
+          </div>
+          <div className="set-group">验证插件代码</div>
+          <p className="mp-intro">
+            粘贴导出 apply(ctx) 的插件 JS，在本地服务的沙箱里真加载一次，
+            看它注册了哪些工具（沙箱无文件/网络直达）。
+          </p>
+          <div className="mp-field">
+            <textarea
+              className="code-input" rows={5} value={code}
+              placeholder="module.exports = { apply(ctx) { ctx.tools.register({ name: 'hello', desc: '示例' }) } }"
+              onChange={(e) => setCode(e.target.value)}
+            />
+          </div>
+          {loadResult && <div className="form-ok" role="status">{loadResult}</div>}
+          <div className="mp-foot">
+            <button
+              className="btn-black" disabled={busy}
+              onClick={() => void verifyCode()}
+            >{busy ? '处理中…' : '沙箱加载验证'}</button>
+          </div>
+        </>
+      )}
+
       <input
         ref={fileRef} type="file" accept=".json,application/json" hidden
         onChange={(e) => {
@@ -139,30 +386,15 @@ function PluginsTab() {
           if (f) void importManifest(f);
         }}
       />
-      <button
-        className="mp-add" disabled={busy}
-        onClick={() => fileRef.current?.click()}
-      >＋ 本地导入插件（选择 package.json）</button>
-      <div className="set-group">验证插件代码</div>
-      <p className="mp-intro">
-        粘贴导出 apply(ctx) 的插件 JS，在本地服务的沙箱里真加载一次，
-        看它注册了哪些工具（沙箱无文件/网络直达）。
-      </p>
-      <div className="mp-field">
-        <textarea
-          className="code-input" rows={5} value={code}
-          placeholder="module.exports = { apply(ctx) { ctx.tools.register({ name: 'hello', desc: '示例' }) } }"
-          onChange={(e) => setCode(e.target.value)}
-        />
-      </div>
-      {loadResult && <div className="form-ok" role="status">{loadResult}</div>}
+      <input
+        ref={tgzRef} type="file" accept=".tgz" hidden
+        onChange={(e) => {
+          const f = e.target.files?.[0];
+          e.target.value = '';
+          if (f) setTgzName(f.name);
+        }}
+      />
       {error && <div className="form-err" role="alert">{error}</div>}
-      <div className="mp-foot">
-        <button
-          className="btn-black" disabled={busy}
-          onClick={() => void verifyCode()}
-        >{busy ? '处理中…' : '沙箱加载验证'}</button>
-      </div>
     </div>
   );
 }
