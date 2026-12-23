@@ -4,6 +4,7 @@
 // - 会话/消息/节点走结构化接口；不 PUT /api/state（那是单文件前端镜像，
 //   拆表会按传入 sessions 删改消息，组件版数据不全时写它会丢数据）
 import type {
+  ShareGroup,
   FileList, Health, MailConfig, McpServer, MemoryNode, Message, ModelOption,
   PermissionMode, PluginInfo, Provider, Session, SkillInfo, SlcStatus,
   TaskItem, TeamEvent,
@@ -781,5 +782,55 @@ export async function teamMirror(args: {
   return {
     seq: num(d.seq), members: (d.members ?? []).map(str),
     events: d.events ?? [],
+  };
+}
+
+// ---------- 多对话记忆共享（单文件 v39：Ctrl+G 规整，sidecar kv 落组） ----------
+
+export async function listShareGroups(): Promise<ShareGroup[]> {
+  const d = await api<{ groups: Row[] }>('/api/share/groups');
+  return (d.groups ?? []).map((g) => ({
+    id: str(g.id), name: str(g.name) || '共享记忆域',
+    members: Array.isArray(g.members) ? g.members.map(str) : [],
+    created: num(g.created),
+  })).filter((g) => g.id && g.members.length > 1);
+}
+
+export interface ShareOrganizeResult {
+  group: ShareGroup;
+  sharedNodes: { id: string; title: string; kind: string; sessionId: string; sourceTitle: string }[];
+  extracted: number; deduped: number;
+}
+export async function organizeShare(args: {
+  sessionIds: string[]; groupId?: string; name?: string;
+}): Promise<ShareOrganizeResult> {
+  const d = await post<{ group: Row; sharedNodes: Row[]; extracted?: number; deduped?: number }>(
+    '/api/share/organize', args);
+  const g = d.group ?? {};
+  return {
+    group: {
+      id: str(g.id), name: str(g.name) || '共享记忆域',
+      members: Array.isArray(g.members) ? g.members.map(str) : args.sessionIds,
+      created: num(g.created),
+    },
+    sharedNodes: (d.sharedNodes ?? []).map((n) => ({
+      id: str(n.id), title: str(n.title), kind: str(n.kind),
+      sessionId: str(n.sessionId), sourceTitle: str(n.sourceTitle),
+    })),
+    extracted: num(d.extracted), deduped: num(d.deduped),
+  };
+}
+
+export async function deleteShareGroup(id: string): Promise<void> {
+  await api(`/api/share/${encodeURIComponent(id)}`, { method: 'DELETE' });
+}
+
+/** 更新状态轮询（单文件 poll /api/update/status：有事件 toast 提示） */
+export async function updateStatus(): Promise<{ hint?: string; version?: string } | null> {
+  const d = await api<{ event?: Row | null }>('/api/update/status');
+  if (!d.event) return null;
+  return {
+    hint: str(d.event.hint) || undefined,
+    version: str(d.event.version) || undefined,
   };
 }

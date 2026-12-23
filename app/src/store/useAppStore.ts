@@ -10,9 +10,10 @@ import {
 } from '../lib/compose';
 import type {
   Attachment, EffortLevel, Health, MentionItem, ModelOption, MultiConfig,
-  PermissionMode, Provider, RightTab, Session, SettingsSection, SidePanel,
-  SlcStatus, TeamState,
+  AppPrefs, PermissionMode, Provider, RightTab, Session, SettingsSection,
+  ShareGroup, SidePanel, SlcStatus, TeamState,
 } from '../lib/types';
+import { DEFAULT_PREFS } from '../lib/types';
 
 const LS = {
   theme: 'memchain-theme',
@@ -23,6 +24,8 @@ const LS = {
   multi: 'memchain-multi',
   team: 'memchain-team',
   scopes: 'memchain-scopes',
+  prefs: 'memchain-prefs',
+  feedback: 'memchain-feedback',
   collapsed: 'memchain-collapsed',
 };
 const lsGet = (k: string): string | null => {
@@ -90,6 +93,10 @@ export interface AppState {
   team: TeamState | null;
   /** 每对话 MCP/Skill 作用域（本机保存，右键菜单设置、右栏展示） */
   scopes: Record<string, { mcp: string[]; skills: string[] }>;
+  /** 多对话记忆共享组（sidecar kv 为真源，启动拉取） */
+  shareGroups: ShareGroup[];
+  /** 本机偏好（设置六页对应行，sendKey 真生效） */
+  prefs: AppPrefs;
   // 动作
   init: () => Promise<void>;
   refreshSessions: () => Promise<void>;
@@ -126,6 +133,15 @@ export interface AppState {
   newChildSession: (parentId: string) => Promise<void>;
   setWorkPath: (id: string, workPath: string) => Promise<void>;
   setScope: (id: string, kind: 'mcp' | 'skills', names: string[]) => void;
+  setPref: <K extends keyof AppPrefs>(key: K, value: AppPrefs[K]) => void;
+  /** Ctrl+G 共享规整：落 sidecar 组并返回结果（失败 null 并已 toast） */
+  organizeShare: (ids: string[]) =>
+    Promise<{ group: ShareGroup; extracted: number; deduped: number;
+      sharedNodes: { id: string; title: string; kind: string;
+        sessionId: string; sourceTitle: string }[] } | null>;
+  dissolveShare: (groupId: string) => Promise<void>;
+  /** 头像菜单意见反馈：存本机列表（单文件同口径，不假装已上传） */
+  addFeedback: (text: string) => void;
   /** /compact：把当前对话提炼进记忆节点并刷新右栏 */
   compactMemory: () => Promise<void>;
   showNotice: (text: string) => void;
@@ -258,6 +274,8 @@ export const useAppStore = create<AppState>()((set, get) => {
     multi: loadMulti(),
     team: lsJson<TeamState>(LS.team),
     scopes: lsJson<Record<string, { mcp: string[]; skills: string[] }>>(LS.scopes) ?? {},
+    shareGroups: [],
+    prefs: { ...DEFAULT_PREFS, ...(lsJson<Partial<AppPrefs>>(LS.prefs) ?? {}) },
 
     showNotice,
 
@@ -293,6 +311,8 @@ export const useAppStore = create<AppState>()((set, get) => {
             permission, modelId, activeId: first?.id ?? null, loading: false,
           });
           refreshSlc();
+          api.listShareGroups().then((shareGroups) => set({ shareGroups }))
+            .catch(() => { /* 共享组读不到不挡主链路 */ });
           if (first) await loadSessionData(first.id);
         } catch (e) {
           set({ loading: false });
@@ -530,6 +550,8 @@ export const useAppStore = create<AppState>()((set, get) => {
             const nodes = await api.listNodes(sid);
             patchLocal(sid, (s) => ({ ...s, nodes }));
             refreshSlc();
+          api.listShareGroups().then((shareGroups) => set({ shareGroups }))
+            .catch(() => { /* 共享组读不到不挡主链路 */ });
           } catch (e) {
             showNotice(`记忆提炼失败：${errText(e)}`);
           }
@@ -767,6 +789,62 @@ export const useAppStore = create<AppState>()((set, get) => {
       lsSet(LS.scopes, JSON.stringify(scopes));
       set({ scopes });
       showNotice(`${kind === 'mcp' ? 'MCP' : 'Skill'} 作用域已更新：${names.join('、') || '未启用'}`);
+    },
+    setPref: (key, value) => {
+      const prefs = { ...get().prefs, [key]: value };
+      lsSet(LS.prefs, JSON.stringify(prefs));
+      set({ prefs });
+      showNotice('设置已保存，下一次请求生效');
+    },
+    organizeShare: async (ids) => {
+      const uniq = [...new Set(ids)];
+      if (uniq.length < 2) {
+        showNotice('至少选 2 个对话才能开启记忆共享（Ctrl/Shift 多选后按 Ctrl+G）');
+        return null;
+      }
+      if (get().conn !== 'online') {
+        showNotice('本地服务未连接，共享组落不了本地服务，连上 sidecar 再试');
+        return null;
+      }
+      // 并入已有组：组 id/名沿用，成员取并集（单文件同口径，sidecar 负责去重落组）
+      const existing = get().shareGroups.find((g) =>
+        g.members.some((id) => uniq.includes(id)));
+      const members = existing
+        ? [...new Set([...existing.members, ...uniq])] : uniq;
+      try {
+        const r = await api.organizeShare({
+          sessionIds: members,
+          groupId: existing?.id,
+          name: existing?.name
+            ?? `共享记忆域 ${get().shareGroups.length + 1}`,
+        });
+        const groups = await api.listShareGroups().catch(() => null);
+        if (groups) set({ shareGroups: groups });
+        showNotice(`已开启多对话记忆共享：「${r.group.name}」${r.group.members.length} 个对话，`
+          + `规整节点 ${r.sharedNodes.length} 个`
+          + (r.deduped ? `，去重 ${r.deduped} 个` : ''));
+        return r;
+      } catch (e) {
+        showNotice(`共享规整失败：${errText(e)}`);
+        return null;
+      }
+    },
+    dissolveShare: async (groupId) => {
+      try {
+        await api.deleteShareGroup(groupId);
+        set((st) => ({
+          shareGroups: st.shareGroups.filter((g) => g.id !== groupId),
+        }));
+        showNotice('已解除记忆共享，各对话自己的记忆节点保留');
+      } catch (e) {
+        showNotice(`解除共享失败：${errText(e)}`);
+      }
+    },
+    addFeedback: (text) => {
+      const list = lsJson<{ text: string; at: number }[]>(LS.feedback) ?? [];
+      list.push({ text, at: Date.now() });
+      lsSet(LS.feedback, JSON.stringify(list.slice(-50)));
+      showNotice('反馈已记录在本机，谢谢你的反馈');
     },
 
     compactMemory: async () => {

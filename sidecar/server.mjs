@@ -27,7 +27,7 @@ const root = join(here, '..', 'frontend');
 const dataDir = dunce(process.env.MEMCHAIN_DATA_DIR) || join(here, '..', 'data');
 const dbPath = join(dataDir, 'memchain.db'); // Rust core 数据路由同库读写用
 const port = +(process.env.MEMCHAIN_PORT || 17890);
-const VERSION = '0.3.28';
+const VERSION = '0.3.29';
 const workspaceRoot = resolve(dunce(process.env.MEMCHAIN_WORKSPACE) || join(here, '..', 'workspace'));
 const DEFAULT_GITHUB_REPO = 'zhangxuelin-91/memchain';
 const updateUrlEnv = process.env.MEMCHAIN_UPDATE_URL || '';
@@ -1487,7 +1487,8 @@ async function fetchUpdateCandidates(){
         if(!seen.has(key)){ seen.add(key); candidates.push(m); }
       }else{
         if(!best||cmpVer(m.version,best.version)>0) best=m;
-        if(/raw\.githubusercontent\.com\//.test(src)&&!candidates.length) break;
+        // 不再因 raw 说没更新就停：raw CDN 实测会缓存旧 manifest（带 cache-bust 仍旧），
+        // 必须把镜像都问完择新，否则新版推上去软件看不见（Avery 2026-12-23 折叠未到）。
       }
     }catch(e){ lastErr=e; }
   }
@@ -1953,7 +1954,7 @@ catch (e) { return { status: 502, body: { ok: false, reason: 'core_error',
 if (!r.ok) {
   if (/未知 op/.test(r.error || '')) return { status: 503, body: { ok: false, reason: 'core_outdated',
     hint: 'Rust 核心版本太旧，不支持这批数据路由：请安装最新版忆链安装包（热更新换不了核心组件）' } };
-  return { status: r.status || 500, body: { ok: false, hint: r.hint || r.error || '操作失败' } };
+  return { status: r.status || 500, body: { ok: false, hint: r.hint || r.error || '操作失败', ...(r.reason?{reason:r.reason}:{}) } };
 }
 return { status: 200, body: r };
 }
@@ -1974,7 +1975,6 @@ function guardPath(p,write){
 }
 
 // ---------- HTTP ----------
-const teamRooms = new Map(); // 团队房间（模块级，跨请求保留）
 // maxHeaderSize 放宽：记忆检索 GET 带中文查询时 URL 编码膨胀，默认 16KB
 // 在约 2000 汉字查询时直接 431（实测），本地服务放宽到 64KB
 const server = createServer({ maxHeaderSize: 65536 }, async (req, res) => {
@@ -2031,69 +2031,33 @@ if (path === '/api/mail/test' && req.method === 'POST') {
       ? '发信失败：授权码不对或已失效，去 QQ 邮箱重新生成授权码再填'
       : '发信失败：' + e.message + '。检查授权码是否正确、SMTP 是否已开启' }); }
 }
-// --- 验证码 ---
+// --- 验证码/注册/登录（Rust core 薄转发；SMTP 发信仍 sidecar，code 不回 HTTP） ---
 if (path === '/api/auth/send-code' && req.method === 'POST') {
-const { email} = await bodyJson(req);
-if (!EMAIL_RE.test(email || '')) return json(res, 400, { ok: false, reason: 'bad_email', hint: '邮箱格式不对，再检查一下'});
-const em = email.toLowerCase();
-if (!(mailCfgCache || await loadMailCfg()))
-return json(res, 503, { ok: false, reason: 'mail_not_configured',
-  hint: '发信通道还没配，验证码发不出去：到设置 → 账号 → 发信通道，服务器已预填（smtp.qq.com:465），填一次发信邮箱和授权码保存，再点「发送测试邮件」确认' });
-const prev = codes.get(em);
-if (prev && prev.sentAt && Date.now() - prev.sentAt < 60e3)
-return json(res, 429, { ok: false, reason: 'code_cooldown',
-  hint: '验证码刚发过，60 秒后再重新获取，先去邮箱看看（包括垃圾箱）' });
-const code = String(randomInt(100000, 1000000));
-codes.set(em, { hash: sha(code), exp: Date.now() + 5 * 60e3, tries: 0, sentAt: Date.now()});
+const b = await bodyJson(req);
+const mailOn = !!(mailCfgCache || await loadMailCfg());
+const { status, body } = await coreData('auth.code.issue', { body: { email: b.email, mailConfigured: mailOn } });
+if (status !== 200) return json(res, status, body);
+const em = body.email, code = body.code;
 try {
 const r = await sendMail(em, code);
-if (!r.ok) { codes.delete(em); return json(res, 503, r); }
+if (!r.ok) { await coreData('auth.code.revoke', { body: { email: em } }); return json(res, 503, r); }
 return json(res, 200, { ok: true, expiresIn: 300, cooldown: 60,
   hint: '验证码已发到邮箱，5 分钟内有效' });
-} catch (e) { codes.delete(em);
+} catch (e) { await coreData('auth.code.revoke', { body: { email: em } });
 return json(res, 502, { ok: false, reason: 'smtp_error',
   hint: /535|auth/i.test(e.message)
     ? '验证码没发出去：授权码不对或已失效，到设置 → 账号重新填授权码（去 QQ 邮箱重新生成）'
     : '验证码没发出去：' + e.message + '。检查授权码和 SMTP 是否开启，可先发测试邮件确认' }); }
 }
-if (path === '/api/auth/verify-code' && req.method === 'POST') {
-const { email, code} = await bodyJson(req);
-const v = verifyCodeDetailed(email, code);
-return json(res, v.ok? 200: 400, v);
-}
-// --- 注册/登录 ---
+if (path === '/api/auth/verify-code' && req.method === 'POST')
+return await coreRoute(res, 'auth.code.verify', { body: await bodyJson(req) });
 if (path === '/api/auth/register' && req.method === 'POST') {
-const { email, password, code} = await bodyJson(req);
-const em = (email || '').toLowerCase();
-if (!EMAIL_RE.test(em)) return json(res, 400, { ok: false, hint: '邮箱格式不对'});
-if (!password || password.length < 6) return json(res, 400, { ok: false, hint: '密码至少 6 位'});
-if (db.prepare('SELECT email FROM accounts WHERE email=?').get(em))
-return json(res, 409, { ok: false, hint: '这个邮箱已注册，去登录'});
-// 注册必须邮箱验证码校验，不降级绕过；未配发信先引导配置
-if (!(mailCfgCache || await loadMailCfg()))
-return json(res, 503, { ok: false, reason: 'mail_not_configured',
-  hint: '注册需要邮箱验证码，但发信通道还没配：到设置 → 账号 → 发信通道，服务器已预填（smtp.qq.com:465），填一次发信邮箱和授权码保存，发测试邮件确认后回来注册' });
-const v = verifyCodeDetailed(em, code);
-if (!v.ok) return json(res, 400, v);
-const salt = randomBytes(8).toString('hex');
-db.prepare('INSERT INTO accounts(email,pass_hash,salt,created) VALUES(?,?,?,?)')
-.run(em, hashPass(password, salt), salt, Date.now());
-const token = randomBytes(24).toString('hex');
-tokens.set(sha(token), em);
-return json(res, 200, { ok: true, email: em, token, codeVerified: true});
+const b = await bodyJson(req);
+const mailOn = !!(mailCfgCache || await loadMailCfg());
+return await coreRoute(res, 'auth.register', { body: { ...b, mailConfigured: mailOn } });
 }
-if (path === '/api/auth/login' && req.method === 'POST') {
-const { email, password} = await bodyJson(req);
-const em = (email || '').toLowerCase();
-const acc = db.prepare('SELECT * FROM accounts WHERE email=?').get(em);
-if (!acc) return json(res, 404, { ok: false, hint: '这个邮箱还没注册，先注册'});
-const h = hashPass(password || '', acc.salt);
-if (!timingSafeEqual(Buffer.from(h), Buffer.from(acc.pass_hash)))
-return json(res, 401, { ok: false, hint: '密码不对，再检查一下'});
-const token = randomBytes(24).toString('hex');
-tokens.set(sha(token), em);
-return json(res, 200, { ok: true, email: em, token});
-}
+if (path === '/api/auth/login' && req.method === 'POST')
+return await coreRoute(res, 'auth.login', { body: await bodyJson(req) });
 
 // --- 会话/消息 CRUD（Rust core 薄转发，after 失效本地缓存） ---
 if (path === '/api/sessions' && req.method === 'GET')
@@ -2510,39 +2474,14 @@ if (path === '/api/state' && req.method === 'PUT')
 return await coreRoute(res, 'state.put', { body: await bodyJson(req) }, () => bumpNodes());
 
 
-// --- 记忆协同：多对话共享规整 ---
-if (path === '/api/share/organize' && req.method === 'POST') {
-const b = await bodyJson(req);
-const ids = [...new Set(b.sessionIds || [])].filter(id =>
-db.prepare('SELECT id FROM sessions WHERE id=?').get(id));
-if (ids.length < 2) return json(res, 400, { ok: false, hint: '至少选 2 个对话才能开启记忆共享（Ctrl/Shift 多选后按 Ctrl+G）'});
-let extracted = 0;
-for (const id of ids) extracted += extractNodes(id).length;
-// 规整：跨对话按正文去重统计，共享域节点标注来源
-const seen = new Map(); let dup = 0;
-for (const id of ids)
-for (const n of db.prepare('SELECT * FROM nodes WHERE session_id=?').all(id)) {
-const key = n.body.replace(/\s+/g, ' ').trim();
-if (seen.has(key)) dup++; else seen.set(key, {...n, sourceTitle: sessionTitle(id)});
-}
-const group = { id: b.groupId || ('share-' + Date.now().toString(36)),
-name: b.name || '共享记忆域', members: ids, created: Date.now()};
-const groups = JSON.parse(kvGet('share-groups') || '[]')
-.filter(g => !g.members.some(id => ids.includes(id)));
-groups.push(group); kvSet('share-groups', JSON.stringify(groups));
-return json(res, 200, { ok: true, group, extracted, deduped: dup,
-sharedNodes: [...seen.values()].map(n => ({ id: n.id, title: n.title, kind: n.kind,
-layer: n.layer, sessionId: n.session_id, sourceTitle: n.sourceTitle}))});
-}
+// --- 记忆协同：多对话共享规整（Rust core 薄转发） ---
+if (path === '/api/share/organize' && req.method === 'POST')
+return await coreRoute(res, 'share.organize', { body: await bodyJson(req) }, () => bumpNodes());
 const shareDel = path.match(/^\/api\/share\/([^/]+)$/);
-if (shareDel && req.method === 'DELETE') {
-const groups = JSON.parse(kvGet('share-groups') || '[]')
-.filter(g => g.id !== decodeURIComponent(shareDel[1]));
-kvSet('share-groups', JSON.stringify(groups));
-return json(res, 200, { ok: true});
-}
+if (shareDel && req.method === 'DELETE')
+return await coreRoute(res, 'share.delete', { id: decodeURIComponent(shareDel[1]) });
 if (path === '/api/share/groups' && req.method === 'GET')
-return json(res, 200, { ok: true, groups: JSON.parse(kvGet('share-groups') || '[]')});
+return await coreRoute(res, 'share.groups', {});
 
 // --- Skill：自动检测 / 指定路径导入 ---
 if (path === '/api/skills/detect' && req.method === 'GET') {
@@ -2567,18 +2506,10 @@ return json(res, 200, { ok: true, skills});
 }
 
 // --- MCP：可视化配置持久化 + 测试连接 ---
-if (path === '/api/mcp/servers' && req.method === 'GET') {
-const servers = JSON.parse(kvGet('mcp-servers') || '[]').map(sv => ({
-...sv, env: Object.fromEntries(Object.entries(sv.env || {})
-.map(([k, v]) => [k, v? '••••' + String(v).slice(-2): '']))}));
-return json(res, 200, { ok: true, servers});
-}
-if (path === '/api/mcp/servers' && req.method === 'PUT') {
-const b = await bodyJson(req);
-if (!Array.isArray(b.servers)) return json(res, 400, { ok: false, hint: '缺 servers 数组'});
-kvSet('mcp-servers', JSON.stringify(b.servers));
-return json(res, 200, { ok: true, count: b.servers.length});
-}
+if (path === '/api/mcp/servers' && req.method === 'GET')
+return await coreRoute(res, 'mcp.servers.get', {});
+if (path === '/api/mcp/servers' && req.method === 'PUT')
+return await coreRoute(res, 'mcp.servers.put', { body: await bodyJson(req) });
 if (path === '/api/mcp/test' && req.method === 'POST') {
 const b = await bodyJson(req);
 const r = await mcpTest(b);
@@ -2733,43 +2664,14 @@ if (path === '/api/exec' && req.method === 'POST') {
 
 // --- 团队局域网真同步：队长机建房，成员凭邀请码加入，状态/消息经 HTTP 同步 ---
 // 队长权威：成员拉取队长状态镜像；成员消息回推队长落库。局域网内直连队长 IP:端口。
-function teamRoom(code) {
-  if (!teamRooms.has(code)) teamRooms.set(code, { created: Date.now(), members: new Set(), seq: 0, events: [] });
-  return teamRooms.get(code);
-}
-if (path === '/api/team/create' && req.method === 'POST') {
-  const rustCode = await coreLogic({op:'team.code',seed:Date.now()^randomInt(0,1e9)});
-  const code = rustCode?.code || String(randomInt(100000, 1000000));
-  teamRoom(code);
-  kvSet('team-room', JSON.stringify({ code, role: 'captain', created: Date.now() }));
-  return json(res, 200, { ok: true, code, hint: '成员在同一 WiFi 下填队长电脑 IP 与此邀请码加入' });
-}
-if (path === '/api/team/join' && req.method === 'POST') {
-  const b = await bodyJson(req);
-  const room = teamRooms.get(String(b.code || ''));
-  if (!room) return json(res, 404, { ok: false, hint: '邀请码不对或队长未建房' });
-  const memberId = b.memberId || uid();
-  room.members.add(memberId);
-  room.events.push({ seq: ++room.seq, type: 'join', memberId, at: Date.now() });
-  return json(res, 200, { ok: true, memberId, members: [...room.members], seq: room.seq });
-}
-if (path === '/api/team/push' && req.method === 'POST') {
-  const b = await bodyJson(req);
-  const room = teamRooms.get(String(b.code || ''));
-  if (!room) return json(res, 404, { ok: false, hint: '房间不存在' });
-  const ev = { seq: ++room.seq, type: b.type || 'message', memberId: b.memberId, payload: b.payload, at: Date.now() };
-  room.events.push(ev);
-  if (room.events.length > 1000) room.events.splice(0, room.events.length - 1000);
-  return json(res, 200, { ok: true, seq: ev.seq });
-}
-if (path === '/api/team/pull' && req.method === 'GET') {
-  const room = teamRooms.get(String(url.searchParams.get('code') || ''));
-  if (!room) return json(res, 404, { ok: false, hint: '房间不存在' });
-  const since = +(url.searchParams.get('since') || 0);
-  return json(res, 200, { ok: true, seq: room.seq, members: [...room.members],
-    events: room.events.filter(e => e.seq > since),
-    state: JSON.parse(kvGet('frontend-state') || 'null') });
-}
+if (path === '/api/team/create' && req.method === 'POST')
+return await coreRoute(res, 'team.create', { body: await bodyJson(req).catch(()=>({})) });
+if (path === '/api/team/join' && req.method === 'POST')
+return await coreRoute(res, 'team.join', { body: await bodyJson(req) });
+if (path === '/api/team/push' && req.method === 'POST')
+return await coreRoute(res, 'team.push', { body: await bodyJson(req) });
+if (path === '/api/team/pull' && req.method === 'GET')
+return await coreRoute(res, 'team.pull', { code: url.searchParams.get('code')||'', since: +(url.searchParams.get('since')||0) });
 // 成员侧：连队长机同步（captainUrl 如 http://192.168.1.5:17890）
 if (path === '/api/team/sync-from' && req.method === 'POST') {
   const b = await bodyJson(req);
@@ -2851,22 +2753,10 @@ if (path === '/api/memory/nodes' && req.method === 'POST') {
   bumpNodes();
   return json(res, 200, { ok: true, node });
 }
-if (path === '/api/tasks' && req.method === 'GET') {
-  let tasks = [];
-  try { tasks = JSON.parse(kvGet('automation-tasks') || '[]'); } catch { tasks = []; }
-  return json(res, 200, { ok: true, tasks: Array.isArray(tasks) ? tasks : [] });
-}
-if (path === '/api/tasks' && req.method === 'PUT') {
-  const b = await bodyJson(req);
-  if (!Array.isArray(b.tasks)) return json(res, 400, { ok: false, hint: '缺 tasks 数组' });
-  const tasks = b.tasks.slice(0, 200).map(t => ({
-    id: String(t.id || ('task-' + Date.now().toString(36))),
-    title: String(t.title || '').slice(0, 200), rule: String(t.rule || '').slice(0, 100),
-    enabled: t.enabled !== false, createdAt: +t.createdAt || Date.now(),
-  })).filter(t => t.title);
-  kvSet('automation-tasks', JSON.stringify(tasks));
-  return json(res, 200, { ok: true, tasks });
-}
+if (path === '/api/tasks' && req.method === 'GET')
+return await coreRoute(res, 'tasks.get', {});
+if (path === '/api/tasks' && req.method === 'PUT')
+return await coreRoute(res, 'tasks.put', { body: await bodyJson(req) });
 const plugToggleMatch = path.match(/^\/api\/plugins\/([^/]+)$/);
 if (plugToggleMatch && req.method === 'PATCH') {
   const b = await bodyJson(req);

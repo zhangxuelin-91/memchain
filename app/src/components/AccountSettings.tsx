@@ -256,6 +256,16 @@ export default function AccountSettings() {
         >导出</button>
       </div>
 
+      <div className="set-row">
+        <div className="info"><b>模型用量</b>
+          <p>本机累计约 {s.sessions.reduce((n, x) => n + x.messages
+            .reduce((a, m) => a + Math.ceil(m.text.length * 0.6), 0), 0)
+            .toLocaleString()} tokens（按已加载消息长度估算）</p></div>
+        <button className="btn btn-line" onClick={() => {
+          s.setSettingsSection('models');
+        }}>接入模型</button>
+      </div>
+
       <div className="set-group">发信通道</div>
       {offline ? (
         <p className="mp-intro">本地服务未连接，读不到发信配置。</p>

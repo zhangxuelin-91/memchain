@@ -2502,8 +2502,8 @@ function setPageRender(){
       '<div style="text-align:center;padding:26px 0">'+
       '<img src="'+document.querySelector('.logo img').src+'" style="width:72px;height:72px;border-radius:18px">'+
       '<h3 style="margin-top:16px">忆链 MemChain</h3>'+
-      '<p class="desc">换模型，不换记忆<br>基于 DeepSeek Harness 底座 · TAG+RAG+SLC 分层记忆<br>版本 <span id=\"appVer\">0.3.28</span></p></div>'+
-      row('检查更新','发现新版自动下载更新，数据保留', '<button class="chip-btn" id="checkUpdate">检查</button>')+
+      '<p class="desc">换模型，不换记忆<br>基于 DeepSeek Harness 底座 · TAG+RAG+SLC 分层记忆<br>版本 <span id=\"appVer\">0.3.29</span></p></div>'+
+      row('检查更新','发现新版自动下载更新，数据保留', '<span style="display:flex;gap:6px"><button class="chip-btn" id="checkUpdate">检查并更新</button><button class="chip-btn" id="forceRefresh">强制刷新</button></span>')+
       row('更新通道','调试：10 秒轮询实时更新；正式：30 分钟轮询',
         '<select id="updateChannel" class="model-sel"><option value="stable">正式通道</option><option value="debug">调试通道</option></select>')+
       row('GitHub 更新源','默认 zhangxuelin-91/memchain，可改',
@@ -2517,12 +2517,13 @@ function setPageRender(){
           if(await mcConfirm('发现新版本 '+d.latest+'（当前 '+d.current+'），现在更新？数据保留，更新后刷新即新版。')){
             const a=await fetch('/api/update/apply',{method:'POST',
               headers:{'content-type':'application/json'},body:JSON.stringify({fromUrl:true})});
-            const ad=await a.json();toast(ad.hint||(ad.ok?'已更新，刷新页面':'更新失败'));
+            const ad=await a.json();toast(ad.hint||(ad.ok?'已更新，正在刷新…':'更新失败'));if(ad.ok)setTimeout(()=>location.replace('/?v='+Date.now()),900);
           }
         }else toast(d.hint||('已是最新版 '+d.current));
       }catch(e){toast('预览版没有本地服务，软件版里可检查更新')}
       btn.disabled=false;btn.textContent='检查';
     };
+    const fr=main.querySelector('#forceRefresh');if(fr)fr.onclick=()=>location.replace('/?v='+Date.now());
     fetch('/api/update/check').then(r=>r.json()).then(d=>{
       const v=main.querySelector('#appVer');if(v&&d.current)v.textContent=d.current;
       const sel=main.querySelector('#updateChannel');if(sel&&d.channel)sel.value=d.channel;
@@ -4154,20 +4155,8 @@ main{grid-template-columns:var(--lw,292px) 1fr var(--rw,330px)}
   function decorateRows(){
     document.querySelectorAll('#sessList .sessrow').forEach(el=>
       el.classList.toggle('multi-sel',selected.has(el.dataset.id)));
-    let bar=$('#multiBar');
-    if(!bar){
-      bar=document.createElement('div');bar.id='multiBar';
-      const list=$('#sessList');
-      list.parentNode.insertBefore(bar,list);
-      bar.innerHTML='<span id="multiCount"></span>'+
-        '<button class="primary" id="multiShare">共享 · 记忆共享 Ctrl+G</button>'+
-        '<button id="multiClear">取消</button>';
-      bar.querySelector('#multiShare').onclick=()=>organizeShare([...selected]);
-      bar.querySelector('#multiClear').onclick=clearSelection;
-    }
-    bar.classList.toggle('show',selected.size>0);
-    const c=bar.querySelector('#multiCount');
-    if(c)c.textContent='已选 '+selected.size+' 个对话';
+    /* Avery 2026-12-23：多选浮条去掉，共享走 Ctrl+G 快捷键/右键菜单 */
+    const oldBar=$('#multiBar'); if(oldBar) oldBar.remove();
   }
   function clearSelection(){selected.clear();anchorId=null;decorateRows()}
   document.addEventListener('click',e=>{
@@ -5816,13 +5805,14 @@ if(send&&input&&!$q('#voiceBtn')){
     const on=!!(typeof DB!=='undefined'&&DB.promptOpt);
     opt.classList.toggle('on',on);
     opt.setAttribute('aria-pressed',on?'true':'false');
-    opt.title='提示词优化：'+(on?'已开启，输入停顿后在输入框内优化':'已关闭，原样发送')+'（点按切换）';
+    opt.title='提示词优化：输入完或语音输入完后单击，在输入框内优化，可改可还原';
   };
   renderOpt();
   opt.onclick=()=>{
-    DB.promptOpt=!DB.promptOpt;save();renderOpt();
-    toast(DB.promptOpt?'提示词优化已开启：输入停顿后在输入框内优化，可改可还原':'提示词优化已关闭：原样发送');
-    if(DB.promptOpt)optimizeInPlace(true);
+    /* Avery 2026-12-23：不再自动优化，输入完单击才在输入框内优化 */
+    DB.promptOpt=true;save();renderOpt();
+    if(!input.value.trim()){toast('先输入内容，再点优化');return}
+    optimizeInPlace(true);
   };
   /* 输入框内优化：停顿 1.2 秒自动优化并替换输入框内容，用户可编辑；
      发送只发输入框当前内容，不在发送时/发送后偷偷改。 */
@@ -5845,12 +5835,7 @@ if(send&&input&&!$q('#voiceBtn')){
       toast('优化失败，原文保留在输入框：'+(err.message||err));
     }finally{optimizing=false;send.classList.remove('busy')}
   }
-  input.addEventListener('input',()=>{
-    if(!(typeof DB!=='undefined'&&DB.promptOpt))return;
-    if(input.value===lastOptimized)return;
-    clearTimeout(optTimer);
-    optTimer=setTimeout(()=>optimizeInPlace(false),1200);
-  });
+  /* 停顿自动优化已取消（Avery 2026-12-23），只单击优化按钮触发 */
 }
 })();
 </script>

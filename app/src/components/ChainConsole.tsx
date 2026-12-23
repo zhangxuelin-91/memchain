@@ -4,6 +4,7 @@ import { useMemo, useRef, useState } from 'react';
 import {
   KIND_COLOR, kindClass, type MemoryNode, type ModelOption, type NodeKind,
 } from '../lib/types';
+import { IconChain, IconScope } from './icons';
 
 /** 图例横排：与节点 9 色一一对应 */
 export function KindLegend() {
@@ -425,7 +426,7 @@ export default function ChainConsole(p: ChainConsoleProps) {
     <div id="graphWrap" className="show">
       <div id="graphBar">
         <button className="chip-btn" onClick={p.onBack}>← 返回对话</button>
-        <span className="gt">⛓ {p.sessionTitle ? `${p.sessionTitle} · ` : ''}链式记忆控制台</span>
+        <span className="gt ic-inline">{IconChain} {p.sessionTitle ? `${p.sessionTitle} · ` : ''}链式记忆控制台</span>
         <span style={{ fontSize: 12, color: 'var(--muted)' }}>
           TAG {tagCount} · RAG {ragCount} · Hint {hints.length} · 共 {p.nodes.length} 节点
         </span>
@@ -559,7 +560,7 @@ export default function ChainConsole(p: ChainConsoleProps) {
                   className="hint-item" key={h.id}
                   onClick={() => { p.onSelectNode?.(h.id); setSideTab('detail'); }}
                 >
-                  <b>◆ {h.title}</b>
+                  <b className="ic-inline">{IconScope} {h.title}</b>
                   <p style={{ color: 'var(--muted)', marginTop: 5 }}>{h.body}</p>
                 </div>
               ))}

@@ -6,6 +6,7 @@ import { useState } from 'react';
 import * as api from '../lib/api';
 import type { TeamEvent, TeamSnapshot, TeamSnapshotSession } from '../lib/types';
 import { useAppStore } from '../store/useAppStore';
+import { IconScope } from './icons';
 
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 const SNAPSHOT_MAX_BYTES = 8_000_000;
@@ -287,7 +288,7 @@ export default function TeamPanel() {
           <>
             <div className="set-group">分派任务（{tasks.length}）</div>
             {tasks.map((t, i) => (
-              <div className="task-item" key={i}><b>◆ {t}</b></div>
+              <div className="task-item" key={i}><b className="ic-inline">{IconScope} {t}</b></div>
             ))}
           </>
         )}

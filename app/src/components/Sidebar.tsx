@@ -3,7 +3,10 @@
 // 父子对话像文件夹折叠（v54，状态存 localStorage memchain-collapsed）。
 import { useMemo, useState } from 'react';
 import type { Session } from '../lib/types';
-import { IconBot, IconGear, IconPlugin, IconTeam } from './icons';
+import {
+  IconBot, IconChevronD, IconChevronL, IconChevronR, IconGear, IconPlugin,
+  IconShare, IconStar, IconTeam,
+} from './icons';
 
 export interface SidebarProps {
   sessions: Session[];
@@ -22,6 +25,15 @@ export interface SidebarProps {
   onContextMenu?: (id: string, e: React.MouseEvent) => void;
   /** Alt 单击会话行：选中并打开链式控制台（单文件同口径） */
   onAltSelect?: (id: string) => void;
+  /** 多选（Ctrl 不连续 / Shift 连续，单文件 v39）；选择态由上层持有供 Ctrl+G/批量菜单用 */
+  selectedIds?: string[];
+  onSelectionChange?: (ids: string[]) => void;
+  onShareSelected?: () => void;
+  /** 会话所在共享组名（行内徽标），无则 undefined */
+  shareNameOf?: (id: string) => string | undefined;
+  /** 头像菜单（单文件 v32）：登录/设置/反馈/退出 */
+  accountEmail?: string | null;
+  onAvatarAction?: (action: 'login' | 'settings' | 'feedback' | 'logout') => void;
 }
 
 const fmtDay = (ts: number) => {
@@ -48,12 +60,26 @@ export default function Sidebar({
   sessions, activeId, loading = false, offline = false,
   userName = '未登录', userSub = '本地模式 · 数据在本机',
   teamActive = false, onNew, onSelect, onOpenPanel, onOpenSettings, onContextMenu, onAltSelect,
+  selectedIds = [], onSelectionChange, onShareSelected, shareNameOf,
+  accountEmail = null, onAvatarAction,
 }: SidebarProps) {
   const [query, setQuery] = useState('');
   const [showArchived, setShowArchived] = useState(false);
   const [rail, setRail] = useState(false);
   const [collapsed, setCollapsed] = useState<Set<string>>(loadCollapsed);
+  const [avaMenu, setAvaMenu] = useState(false);
+  const [anchorId, setAnchorId] = useState<string | null>(null);
+  const selected = new Set(selectedIds);
 
+  const toggleRail = () => {
+    setRail((v) => {
+      const next = !v;
+      // 网格列宽跟轨道走，否则 56px 轨道旁留一列空白（单文件同修）
+      document.documentElement.style.setProperty(
+        '--lw', next ? '56px' : (localStorage.getItem('memchain-lw') ?? '292px'));
+      return next;
+    });
+  };
   const toggleFold = (id: string) => {
     setCollapsed((prev) => {
       const next = new Set(prev);
@@ -114,8 +140,8 @@ export default function Sidebar({
           <button
             id="collapseBtn" title={rail ? '展开侧栏' : '折叠侧栏'}
             aria-label={rail ? '展开侧栏' : '折叠侧栏'}
-            onClick={() => setRail((v) => !v)}
-          >{rail ? '⇥' : '⇤'}</button>
+            onClick={toggleRail}
+          >{rail ? IconChevronR : IconChevronL}</button>
         </div>
         <div style={{ marginTop: 14 }}>
           <div className="navrow" data-panel="team" onClick={() => onOpenPanel?.('team')}>
@@ -140,6 +166,7 @@ export default function Sidebar({
             onClick={() => setShowArchived((v) => !v)}
           >归档</button>
         </div>
+        {/* Avery 2026-12-23：多选浮条去掉，共享走 Ctrl+G/右键 */}
         <div id="sessList">
           {rows.length === 0 && (
             <div className="empty"><div className="ring-lg" />
@@ -155,9 +182,28 @@ export default function Sidebar({
             return (
               <div
                 key={s.id}
-                className={`sessrow${depth > 0 ? ' child' : ''}${s.id === activeId ? ' active' : ''}`}
+                className={`sessrow${depth > 0 ? ' child' : ''}${s.id === activeId ? ' active' : ''}${selected.has(s.id) ? ' multi-sel' : ''}`}
                 style={depth > 1 ? { marginLeft: 18 + (depth - 1) * 14 } : undefined}
                 onClick={(e) => {
+                  if (e.ctrlKey || e.metaKey || e.shiftKey) {
+                    e.preventDefault();
+                    if (e.shiftKey && anchorId) {
+                      const ids = rows.map((r) => r.s.id);
+                      const a = ids.indexOf(anchorId); const b = ids.indexOf(s.id);
+                      if (a >= 0 && b >= 0) {
+                        const range = ids.slice(Math.min(a, b), Math.max(a, b) + 1);
+                        onSelectionChange?.(e.ctrlKey || e.metaKey
+                          ? [...new Set([...selectedIds, ...range])] : range);
+                      }
+                    } else {
+                      onSelectionChange?.(selected.has(s.id)
+                        ? selectedIds.filter((x) => x !== s.id)
+                        : [...selectedIds, s.id]);
+                      setAnchorId(s.id);
+                    }
+                    return;
+                  }
+                  if (selectedIds.length) onSelectionChange?.([]);
                   if (e.altKey && onAltSelect) onAltSelect(s.id);
                   else onSelect?.(s.id);
                 }}
@@ -168,27 +214,70 @@ export default function Sidebar({
                     className="fold-btn" aria-label={folded ? '展开子对话' : '折叠子对话'}
                     title={folded ? '展开子对话' : '折叠子对话'}
                     onClick={(e) => { e.stopPropagation(); toggleFold(s.id); }}
-                  >{folded ? '▶' : '▼'}</button>
+                  >{folded ? IconChevronR : IconChevronD}</button>
                 )}
                 <b style={kids > 0 ? { paddingLeft: 18 } : undefined}>
                   {s.parent && depth === 0 ? `子对话 · ${s.title || '未命名对话'}`
                     : s.title || '未命名对话'}
                   {folded && <span className="fold-count">{kids} 个子对话</span>}
+                  {shareNameOf?.(s.id) && (
+                    <span className="share-badge" title={`记忆共享：${shareNameOf(s.id)}`}>
+                      {IconShare} 共享
+                    </span>
+                  )}
                 </b>
                 {/* 列表接口不带内容：加载过的显示真计数，没加载的显示更新时间，不编数字 */}
                 <small style={kids > 0 ? { paddingLeft: 18 } : undefined}>{s.loaded
                   ? `${s.messages.length} 条消息 · ${s.nodes.length} 个记忆点`
                   : fmtDay(s.updated)}</small>
-                {s.pinned && <span className="pin" title="已置顶">☆</span>}
+                {s.pinned && <span className="pin" title="已置顶">{IconStar}</span>}
               </div>
             );
           })}
         </div>
       </div>
-      <div className="userbar" onClick={onOpenSettings}>
-        <div className="avatar">{userName.slice(0, 1) || '访'}</div>
-        <div className="who"><b>{userName}</b><span>{userSub}</span></div>
-        <button className="ub-btn" title="设置" aria-label="设置">{IconGear}</button>
+      <div className="userbar" style={{ position: 'relative' }}>
+        <div
+          style={{ display: 'flex', alignItems: 'center', gap: 10, flex: 1, minWidth: 0 }}
+          onClick={() => setAvaMenu((v) => !v)}
+        >
+          <div className="avatar">{userName.slice(0, 1) || '访'}</div>
+          <div className="who"><b>{userName}</b><span>{userSub}</span></div>
+        </div>
+        <button
+          className="ub-btn" title="设置" aria-label="设置"
+          onClick={(e) => { e.stopPropagation(); setAvaMenu(false); onOpenSettings?.(); }}
+        >{IconGear}</button>
+        {avaMenu && (
+          <>
+            <div
+              style={{ position: 'fixed', inset: 0, zIndex: 249 }}
+              onClick={() => setAvaMenu(false)}
+            />
+            <div className="ava-menu" style={{ left: 12, bottom: 76 }}>
+              <div className="head">
+                <b>{accountEmail ?? '未登录'}</b>
+                <div>{accountEmail ? '本机账号 · 数据在本机' : '本地模式 · 数据只存在本机'}</div>
+              </div>
+              {!accountEmail && (
+                <button onClick={() => { setAvaMenu(false); onAvatarAction?.('login'); }}>
+                  登录忆链
+                </button>
+              )}
+              <button onClick={() => { setAvaMenu(false); onAvatarAction?.('settings'); }}>
+                设置
+              </button>
+              <button onClick={() => { setAvaMenu(false); onAvatarAction?.('feedback'); }}>
+                意见反馈
+              </button>
+              {accountEmail && (
+                <button onClick={() => { setAvaMenu(false); onAvatarAction?.('logout'); }}>
+                  退出登录
+                </button>
+              )}
+            </div>
+          </>
+        )}
       </div>
     </aside>
   );

@@ -8,7 +8,11 @@ import ChatView from './components/ChatView';
 import Composer from './components/Composer';
 import RightPanel from './components/RightPanel';
 import ChainConsole, { NodeTableModal } from './components/ChainConsole';
-import { IconChain } from './components/icons';
+import {
+  IconArchive, IconChain, IconChild, IconCopy, IconEdit, IconExternal,
+  IconFolder, IconScope, IconSearch, IconShare, IconSort, IconStar,
+  IconTable, IconTheme, IconTrash,
+} from './components/icons';
 import * as api from './lib/api';
 import SettingsModal from './components/SettingsModal';
 import ProviderSettings from './components/ProviderSettings';
@@ -43,12 +47,14 @@ const RESIZE_NAME: Record<string, string> = {
 };
 
 type TextDlg =
+  | { kind: 'feedback'; initial: string }
   | { kind: 'goal'; initial: string }
   | { kind: 'rename'; sessionId: string; initial: string }
   | { kind: 'workpath'; sessionId: string; initial: string }
   | { kind: 'scope-mcp' | 'scope-skills'; sessionId: string; initial: string };
 
 const DLG_TITLE: Record<TextDlg['kind'], string> = {
+  feedback: '意见反馈（记录在本机）',
   goal: '设定本对话目标', rename: '重命名对话', workpath: '工作路径',
   'scope-mcp': 'MCP 作用域（逗号分隔，留空为不启用）',
   'scope-skills': 'Skill 作用域（逗号分隔，留空为不启用）',
@@ -147,6 +153,14 @@ export default function App() {
   const [deleteId, setDeleteId] = useState<string | null>(null);
   const [confirmFull, setConfirmFull] = useState(false);
   const [tableId, setTableId] = useState<string | null>(null);
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [bulkMenu, setBulkMenu] = useState<{ x: number; y: number } | null>(null);
+  const [sharePanel, setSharePanel] = useState<{
+    groupId: string; extracted: number; deduped: number;
+    sharedNodes: { id: string; title: string; kind: string;
+      sessionId: string; sourceTitle: string }[];
+  } | null>(null);
+  const [bulkDelete, setBulkDelete] = useState(false);
   const [insertRequest, setInsertRequest] = useState<
     { text: string; nonce: number } | null>(null);
 
@@ -192,9 +206,99 @@ export default function App() {
     ? s.sessions.find((x) => x.id === ctxMenu.id) : null;
 
   const openTextDlg = (d: TextDlg) => { setTextDlg(d); setDlgText(d.initial); };
+  const shareSelected = async (ids: string[]) => {
+    const r = await s.organizeShare(ids);
+    if (r) {
+      setSelectedIds([]);
+      setSharePanel({
+        groupId: r.group.id, extracted: r.extracted,
+        deduped: r.deduped, sharedNodes: r.sharedNodes,
+      });
+    }
+  };
+  // 三栏拖宽（单文件 v20）：宽度存本机，刷新保留；轨道折叠时左宽由 Sidebar 接管
+  useEffect(() => {
+    const lw = localStorage.getItem('memchain-lw');
+    const rw = localStorage.getItem('memchain-rw');
+    if (lw) document.documentElement.style.setProperty('--lw', lw);
+    if (rw) document.documentElement.style.setProperty('--rw', rw);
+  }, []);
+  const startColResize = (side: 'l' | 'r') => (e: React.MouseEvent) => {
+    e.preventDefault();
+    const x0 = e.clientX;
+    const cur = parseInt(getComputedStyle(document.documentElement)
+      .getPropertyValue(side === 'l' ? '--lw' : '--rw')) || (side === 'l' ? 292 : 330);
+    const move = (ev: MouseEvent) => {
+      const d = ev.clientX - x0;
+      const w = Math.max(200, Math.min(520, side === 'l' ? cur + d : cur - d));
+      document.documentElement.style.setProperty(
+        side === 'l' ? '--lw' : '--rw', `${w}px`);
+    };
+    const up = () => {
+      removeEventListener('mousemove', move);
+      removeEventListener('mouseup', up);
+      const v = document.documentElement.style.getPropertyValue(
+        side === 'l' ? '--lw' : '--rw');
+      if (v && v !== '56px') {
+        localStorage.setItem(side === 'l' ? 'memchain-lw' : 'memchain-rw', v);
+      }
+    };
+    addEventListener('mousemove', move);
+    addEventListener('mouseup', up);
+  };
+  // 更新事件轮询（单文件 poll）：sidecar 后台检查到新版时 toast 一次
+  useEffect(() => {
+    if (s.conn !== 'online') return;
+    let seen = '';
+    const tick = () => {
+      api.updateStatus().then((ev) => {
+        if (!ev) return;
+        const key = `${ev.version ?? ''}|${ev.hint ?? ''}`;
+        if (key && key !== seen) {
+          seen = key;
+          s.showNotice(ev.hint
+            || `发现新版本 ${ev.version ?? ''}，到设置 → 关于检查更新`);
+        }
+      }).catch(() => { /* 轮询失败静默，下轮再试 */ });
+    };
+    tick();
+    const iv = setInterval(tick, 60_000);
+    return () => clearInterval(iv);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [s.conn]);
+  // 快捷键：Ctrl+G 共享 / Esc 取消多选 / 右键菜单标注的 Ctrl+Alt+G 重命名、
+  // Ctrl+Shift+A 归档（标注了就必须真能用）
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      const tag = (document.activeElement as HTMLElement)?.tagName;
+      const typing = tag === 'INPUT' || tag === 'TEXTAREA';
+      if (e.key === 'Escape' && selectedIds.length) {
+        setSelectedIds([]); setBulkMenu(null); return;
+      }
+      if (typing) return;
+      const k = e.key.toLowerCase();
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && k === 'g') {
+        e.preventDefault();
+        if (selectedIds.length < 2) {
+          s.showNotice('先多选对话再共享：Ctrl 单击选多个，或 Shift 单击选一段，然后按 Ctrl+G');
+        } else void shareSelected(selectedIds);
+      } else if ((e.ctrlKey || e.metaKey) && e.altKey && k === 'g' && session) {
+        e.preventDefault();
+        openTextDlg({ kind: 'rename', sessionId: session.id, initial: session.title });
+      } else if ((e.ctrlKey || e.metaKey) && e.shiftKey && k === 'a' && session) {
+        e.preventDefault();
+        void s.toggleArchive(session.id);
+      }
+    };
+    document.addEventListener('keydown', onKey);
+    return () => document.removeEventListener('keydown', onKey);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedIds, session?.id, session?.title]);
   const submitTextDlg = () => {
     if (!textDlg) return;
-    if (textDlg.kind === 'goal') void s.setGoal(dlgText.trim());
+    if (textDlg.kind === 'feedback') {
+      if (dlgText.trim()) s.addFeedback(dlgText.trim());
+    } else if (textDlg.kind === 'goal') void s.setGoal(dlgText.trim());
     else if (textDlg.kind === 'rename') void s.renameSession(textDlg.sessionId, dlgText);
     else if (textDlg.kind === 'workpath') void s.setWorkPath(textDlg.sessionId, dlgText.trim());
     else {
@@ -222,6 +326,38 @@ export default function App() {
             onClick={() => s.setPromptOpt(!s.promptOpt)}
           />
         </div>
+        <div className="set-group">常规</div>
+        <div className="set-row">
+          <div className="info"><b>界面语言</b><p>偏好保存在本机；界面文案当前为简体中文</p></div>
+          <select className="model-sel" value={s.prefs.language}
+            onChange={(e) => s.setPref('language', e.target.value as 'zh-CN' | 'en')}>
+            <option value="zh-CN">简体中文</option>
+            <option value="en">English</option>
+          </select>
+        </div>
+        <div className="set-row">
+          <div className="info"><b>发送快捷键</b><p>输入框内立即生效</p></div>
+          <select className="model-sel" value={s.prefs.sendKey}
+            onChange={(e) => s.setPref('sendKey', e.target.value as 'enter' | 'ctrl-enter')}>
+            <option value="enter">Enter 发送</option>
+            <option value="ctrl-enter">Ctrl+Enter 发送</option>
+          </select>
+        </div>
+        <div className="set-group">会话</div>
+        <div className="set-row">
+          <div className="info"><b>会话日志上传</b><p>随反馈上传会话日志用于改进；关闭后仅本地保存</p></div>
+          <button className={`switch${s.prefs.sessionLogUpload ? ' on' : ''}`}
+            aria-label="会话日志上传开关"
+            onClick={() => s.setPref('sessionLogUpload', !s.prefs.sessionLogUpload)} />
+        </div>
+        <div className="set-row">
+          <div className="info"><b>遥测</b><p>仅反馈时上传，或完全关闭</p></div>
+          <select className="model-sel" value={s.prefs.telemetry}
+            onChange={(e) => s.setPref('telemetry', e.target.value as 'feedback' | 'disabled')}>
+            <option value="feedback">仅反馈时</option>
+            <option value="disabled">完全关闭</option>
+          </select>
+        </div>
         <div className="set-row">
           <div className="info"><b>本地服务</b>
             <p>{s.conn === 'online'
@@ -239,7 +375,7 @@ export default function App() {
         {(Object.keys(PERMISSION_LABELS) as PermissionMode[]).map((mode) => (
           <div className="set-row" key={mode}>
             <div className="info">
-              <b>{PERMISSION_LABELS[mode].slice(0, -2)}</b>
+              <b>{PERMISSION_LABELS[mode]}</b>
               <p>{PERMISSION_DESC[mode]}</p>
             </div>
             <button
@@ -251,7 +387,34 @@ export default function App() {
             >{s.permission === mode ? '当前' : '切换'}</button>
           </div>
         ))}
+        <div className="set-group">沙箱与审批</div>
+        <div className="set-row">
+          <div className="info"><b>沙箱模式</b><p>决定能碰哪里，与上方三档一一对应</p></div>
+          <select className="model-sel"
+            value={s.permission === 'view' ? 'read-only'
+              : s.permission === 'full' ? 'danger-full-access' : 'workspace-write'}
+            onChange={(e) => {
+              const v = e.target.value;
+              if (v === 'danger-full-access' && s.permission !== 'full') setConfirmFull(true);
+              else s.setPermission(v === 'read-only' ? 'view' : 'workspace');
+            }}>
+            <option value="read-only">只读</option>
+            <option value="workspace-write">工作区可写</option>
+            <option value="danger-full-access">完全访问</option>
+          </select>
+        </div>
+        <div className="set-row">
+          <div className="info"><b>审批策略</b><p>危险动作前询问，或从不询问（偏好存本机）</p></div>
+          <select className="model-sel" value={s.prefs.approval}
+            onChange={(e) => s.setPref('approval', e.target.value as 'ask' | 'never')}>
+            <option value="ask">询问</option>
+            <option value="never">从不询问</option>
+          </select>
+        </div>
         <p style={{ color: 'var(--muted)', fontSize: 12, lineHeight: 1.7 }}>
+          当前组合：{s.permission === 'view' ? '只读预设'
+            : s.prefs.approval === 'never' || s.permission === 'full'
+              ? '完全访问预设' : '工作区预设（默认）'}。
           权限档保存在本地服务里，由它执行文件与命令的边界，不是界面摆设。
         </p>
       </>
@@ -260,6 +423,78 @@ export default function App() {
       <>
         <h3>连接器</h3>
         <PluginsPanel />
+        <div className="set-group">Agent Loop</div>
+        <div className="set-row">
+          <div className="info"><b>并行工具调用上限</b><p>一轮内最多同时执行的工具数（1–16）</p></div>
+          <input type="number" min={1} max={16} value={s.prefs.parallelCap}
+            onChange={(e) => {
+              const v = Number(e.target.value);
+              if (v >= 1 && v <= 16) s.setPref('parallelCap', v);
+            }} />
+        </div>
+        <div className="set-row">
+          <div className="info"><b>单轮最大步数</b><p>超过后暂停并汇报（5–500）</p></div>
+          <input type="number" min={5} max={500} value={s.prefs.maxSteps}
+            onChange={(e) => {
+              const v = Number(e.target.value);
+              if (v >= 5 && v <= 500) s.setPref('maxSteps', v);
+            }} />
+        </div>
+        <div className="set-group">Shell</div>
+        <div className="set-row">
+          <div className="info"><b>命令超时（秒）</b><p>超时自动终止（10–3600）</p></div>
+          <input type="number" min={10} max={3600} value={s.prefs.shellTimeoutSec}
+            onChange={(e) => {
+              const v = Number(e.target.value);
+              if (v >= 10 && v <= 3600) s.setPref('shellTimeoutSec', v);
+            }} />
+        </div>
+        <div className="set-group">Web Search</div>
+        <div className="set-row">
+          <div className="info"><b>启用联网搜索</b><p>偏好存本机</p></div>
+          <button className={`switch${s.prefs.webSearchEnabled ? ' on' : ''}`}
+            aria-label="联网搜索开关"
+            onClick={() => s.setPref('webSearchEnabled', !s.prefs.webSearchEnabled)} />
+        </div>
+        <div className="set-row">
+          <div className="info"><b>搜索提供方</b></div>
+          <select className="model-sel" value={s.prefs.webSearchProvider}
+            onChange={(e) => s.setPref('webSearchProvider', e.target.value)}>
+            <option value="deepseek">DeepSeek</option>
+            <option value="exa">Exa</option>
+            <option value="perplexity">Perplexity</option>
+          </select>
+        </div>
+        <div className="set-group">记忆引擎（内置）</div>
+        <div className="set-row">
+          <div className="info"><b>自动沉淀记忆点</b><p>对话后自动提炼关键点并打 TAG</p></div>
+          <button className={`switch${s.prefs.memoryWrite ? ' on' : ''}`}
+            aria-label="自动沉淀开关"
+            onClick={() => s.setPref('memoryWrite', !s.prefs.memoryWrite)} />
+        </div>
+        <div className="set-row">
+          <div className="info"><b>SLC 压缩阈值（%）</b><p>上下文占用超过阈值触发降级压缩（50–95）</p></div>
+          <input type="number" min={50} max={95} value={s.prefs.slcThreshold}
+            onChange={(e) => {
+              const v = Number(e.target.value);
+              if (v >= 50 && v <= 95) s.setPref('slcThreshold', v);
+            }} />
+        </div>
+        <div className="set-row">
+          <div className="info"><b>因果预取</b><p>命中节点后沿因果指针预加载相邻节点</p></div>
+          <button className={`switch${s.prefs.memoryPrefetch ? ' on' : ''}`}
+            aria-label="因果预取开关"
+            onClick={() => s.setPref('memoryPrefetch', !s.prefs.memoryPrefetch)} />
+        </div>
+        <div className="set-row">
+          <div className="info"><b>回收顺序</b><p>空间不足时先舍弃谁</p></div>
+          <select className="model-sel" value={s.prefs.memoryRecycle}
+            onChange={(e) => s.setPref('memoryRecycle',
+              e.target.value as 'rag-first' | 'oldest-first')}>
+            <option value="rag-first">先清 RAG 片段（推荐）</option>
+            <option value="oldest-first">先清最旧节点</option>
+          </select>
+        </div>
       </>
     ),
     about: (
@@ -317,9 +552,13 @@ export default function App() {
             s.setConsoleOpen(true);
           }}
         >{IconChain}</button>
-        <button className="icon-btn" aria-label="昼夜" onClick={s.toggleTheme}>◐</button>
+        <button className="icon-btn" aria-label="昼夜" onClick={s.toggleTheme}>{IconTheme}</button>
       </header>
-      <main>
+      <main style={{ position: 'relative' }}>
+        <div className="resize-h" style={{ left: 'calc(var(--lw, 292px) - 4px)' }}
+          onMouseDown={startColResize('l')} title="拖动调整左栏宽度" />
+        <div className="resize-h" style={{ right: 'calc(var(--rw, 330px) - 4px)' }}
+          onMouseDown={startColResize('r')} title="拖动调整右栏宽度" />
         <Sidebar
           sessions={s.sessions}
           activeId={s.activeId}
@@ -336,8 +575,32 @@ export default function App() {
           onSelect={(id) => void s.selectSession(id)}
           onOpenPanel={(panel) => s.setPanel(panel)}
           onOpenSettings={() => s.setSettingsOpen(true)}
+          selectedIds={selectedIds}
+          onSelectionChange={setSelectedIds}
+          onShareSelected={() => void shareSelected(selectedIds)}
+          shareNameOf={(id) => s.shareGroups
+            .find((g) => g.members.includes(id))?.name}
+          accountEmail={s.accountEmail}
+          onAvatarAction={(action) => {
+            if (action === 'login') {
+              s.setSettingsSection('account'); s.setSettingsOpen(true);
+            } else if (action === 'settings') s.setSettingsOpen(true);
+            else if (action === 'feedback') {
+              openTextDlg({ kind: 'feedback', initial: '' });
+            } else {
+              s.setAccount(null);
+              s.showNotice('已退出登录，对话与记忆仍在本机');
+            }
+          }}
           onContextMenu={(id, e) => {
             e.preventDefault();
+            if (selectedIds.length >= 2 && selectedIds.includes(id)) {
+              setBulkMenu({
+                x: Math.min(e.clientX, innerWidth - 284),
+                y: Math.min(e.clientY, innerHeight - 320),
+              });
+              return;
+            }
             setCtxMenu({
               id,
               x: Math.min(e.clientX, innerWidth - 284),
@@ -355,7 +618,25 @@ export default function App() {
             ctx={ctx}
             onMessageAction={(i, action) => {
               const msgs = session?.messages ?? [];
-              if (action === 'copy') {
+              if (action === 'edit') {
+                setInsertRequest({
+                  text: msgs[i]?.text
+                    .split(/\n\n(?=【(?:附件|引用|图片附件)：)/)[0] ?? '',
+                  nonce: Date.now(),
+                });
+                s.showNotice('原文已放回输入框，改完重新发送');
+              } else if (action === 'export') {
+                const md = `# ${session?.title ?? '对话'}\n\n`
+                  + msgs.map((m) => `## ${m.role === 'user' ? '我' : '忆链'}\n\n${m.text}`)
+                    .join('\n\n');
+                const blob = new Blob([md], { type: 'text/markdown' });
+                const a = document.createElement('a');
+                a.href = URL.createObjectURL(blob);
+                a.download = 'memchain-conversation.md';
+                a.click();
+                URL.revokeObjectURL(a.href);
+                s.showNotice(`对话已导出（${msgs.length} 条）`);
+              } else if (action === 'copy') {
                 navigator.clipboard?.writeText(msgs[i]?.text ?? '')
                   .then(() => s.showNotice('已复制'))
                   .catch(() => s.showNotice('复制失败，手动选中文字复制吧'));
@@ -406,6 +687,7 @@ export default function App() {
             onPromptOptChange={s.setPromptOpt}
             onModelChange={(id) => { s.setModel(id); s.showNotice(`已切换模型：${id}`); }}
             onEffortChange={s.setEffort}
+            sendKey={s.prefs.sendKey}
             voiceSessionId={s.activeId}
             voiceOnline={s.conn === 'online'}
             voiceContext={session
@@ -480,7 +762,22 @@ export default function App() {
         section={s.settingsSection}
         onSectionChange={s.setSettingsSection}
         onClose={() => s.setSettingsOpen(false)}
-        onOpenConfig={() => s.showNotice('打开配置文件本阶段还没接进来。')}
+        onOpenConfig={() => {
+          const cfg = {
+            profile: 'memchain', theme: s.theme, permission: s.permission,
+            promptOpt: s.promptOpt, model: s.modelId, effort: s.effort,
+            prefs: s.prefs, scopes: s.scopes,
+            note: '忆链配置文件：命名空间分区，API Key 不在此文件内（凭据库只写）',
+          };
+          const blob = new Blob([JSON.stringify(cfg, null, 2)],
+            { type: 'application/json' });
+          const a = document.createElement('a');
+          a.href = URL.createObjectURL(blob);
+          a.download = 'memchain.config.json';
+          a.click();
+          URL.revokeObjectURL(a.href);
+          s.showNotice('配置文件已打开（下载）');
+        }}
       >
         {settingsChildren}
       </SettingsModal>
@@ -514,75 +811,75 @@ export default function App() {
           />
           <div className="ctxmenu show" style={{ left: ctxMenu.x, top: ctxMenu.y }}>
             <button onClick={() => { setCtxMenu(null); void s.togglePin(menuSession.id); }}>
-              <span className="ic">☆</span>{menuSession.pinned ? '取消置顶' : '置顶会话'}
+              <span className="ic">{IconStar}</span>{menuSession.pinned ? '取消置顶' : '置顶会话'}
             </button>
             <button onClick={() => {
               setCtxMenu(null);
               openTextDlg({ kind: 'rename', sessionId: menuSession.id, initial: menuSession.title });
-            }}><span className="ic">✎</span>重命名<kbd>Ctrl + Alt + G</kbd></button>
+            }}><span className="ic">{IconEdit}</span>重命名<kbd>Ctrl + Alt + G</kbd></button>
             <hr />
             <button onClick={() => {
               setCtxMenu(null);
               navigator.clipboard?.writeText(menuSession.id)
                 .then(() => s.showNotice(`Session ID 已复制：${menuSession.id}`))
                 .catch(() => s.showNotice(`Session ID：${menuSession.id}`));
-            }}><span className="ic">⧉</span>复制 Session ID</button>
+            }}><span className="ic">{IconCopy}</span>复制 Session ID</button>
             <button onClick={() => {
               setCtxMenu(null);
               void s.selectSession(menuSession.id);
               s.setConsoleOpen(false);
-            }}><span className="ic">↗</span>在应用中打开<kbd>›</kbd></button>
+            }}><span className="ic">{IconExternal}</span>在应用中打开<kbd>›</kbd></button>
             <button onClick={() => {
               setCtxMenu(null);
               void s.selectSession(menuSession.id);
               s.setConsoleOpen(true);
-            }}><span className="ic">⛓</span>记忆图谱（链式）...</button>
+            }}><span className="ic">{IconChain}</span>记忆图谱（链式）...</button>
             <button onClick={() => {
               setCtxMenu(null);
               void s.newChildSession(menuSession.id);
-            }}><span className="ic">＋</span>新建子对话</button>
+            }}><span className="ic">{IconChild}</span>新建子对话</button>
             <button onClick={() => {
               setCtxMenu(null);
               void s.selectSession(menuSession.id);
               setTableId(menuSession.id);
-            }}><span className="ic">▦</span>纵横表</button>
+            }}><span className="ic">{IconTable}</span>纵横表</button>
             <button onClick={() => {
               setCtxMenu(null);
               openTextDlg({
                 kind: 'scope-mcp', sessionId: menuSession.id,
                 initial: (s.scopes[menuSession.id]?.mcp ?? []).join(','),
               });
-            }}><span className="ic">◆</span>MCP 作用域...</button>
+            }}><span className="ic">{IconScope}</span>MCP 作用域...</button>
             <button onClick={() => {
               setCtxMenu(null);
               openTextDlg({
                 kind: 'scope-skills', sessionId: menuSession.id,
                 initial: (s.scopes[menuSession.id]?.skills ?? []).join(','),
               });
-            }}><span className="ic">◆</span>Skill 作用域...</button>
+            }}><span className="ic">{IconScope}</span>Skill 作用域...</button>
             <button onClick={() => {
               setCtxMenu(null);
               openTextDlg({
                 kind: 'workpath', sessionId: menuSession.id,
                 initial: menuSession.workPath ?? '',
               });
-            }}><span className="ic">▸</span>工作路径...</button>
+            }}><span className="ic">{IconFolder}</span>工作路径...</button>
             <button onClick={() => {
               setCtxMenu(null);
               void s.selectSession(menuSession.id).then(() => s.compactMemory());
               s.setConsoleOpen(true);
-            }}><span className="ic">⌕</span>索引本对话并打开图谱</button>
+            }}><span className="ic">{IconSearch}</span>索引本对话并打开图谱</button>
             <button onClick={() => {
               setCtxMenu(null);
               void s.refreshSessions();
               s.showNotice('已按最近更新排序');
-            }}><span className="ic">⇅</span>自动排序（实验）</button>
+            }}><span className="ic">{IconSort}</span>自动排序（实验）</button>
             <button className="danger" onClick={() => { setCtxMenu(null); setDeleteId(menuSession.id); }}>
-              <span className="ic">✕</span>彻底删除对话（删除所有产物）
+              <span className="ic">{IconTrash}</span>彻底删除对话（删除所有产物）
             </button>
             <hr />
             <button onClick={() => { setCtxMenu(null); void s.toggleArchive(menuSession.id); }}>
-              <span className="ic">◆</span>{menuSession.archived ? '取消归档' : '归档会话'}
+              <span className="ic">{IconArchive}</span>{menuSession.archived ? '取消归档' : '归档会话'}
               <kbd>Ctrl + Shift + A</kbd>
             </button>
           </div>
@@ -595,7 +892,8 @@ export default function App() {
             <h3>{DLG_TITLE[textDlg.kind]}</h3>
             <input
               autoFocus value={dlgText}
-              placeholder={textDlg.kind === 'goal' ? '如：把记忆检索做到可验收'
+              placeholder={textDlg.kind === 'feedback' ? '哪里不好用、想要什么功能'
+                : textDlg.kind === 'goal' ? '如：把记忆检索做到可验收'
                 : textDlg.kind === 'rename' ? '对话标题'
                 : textDlg.kind === 'workpath' ? '如：D:\\projects\\memchain（留空清除）'
                 : '名称，逗号分隔'}
@@ -650,6 +948,126 @@ export default function App() {
           onClose={() => setTableId(null)}
         />
       )}
+
+      {bulkMenu && selectedIds.length >= 2 && (
+        <>
+          <div style={{ position: 'fixed', inset: 0, zIndex: 89 }}
+            onClick={() => setBulkMenu(null)}
+            onContextMenu={(e) => { e.preventDefault(); setBulkMenu(null); }} />
+          <div className="ctxmenu show" style={{ left: bulkMenu.x, top: bulkMenu.y }}>
+            <div style={{ padding: '8px 12px', fontSize: 12, color: 'var(--muted)' }}>
+              已选 {selectedIds.length} 个对话
+            </div>
+            <button onClick={() => {
+              setBulkMenu(null); void shareSelected(selectedIds);
+            }}>
+              <span className="ic">{IconShare}</span>链接多对话记忆共享<kbd>Ctrl + G</kbd>
+            </button>
+            {s.shareGroups.some((g) =>
+              g.members.some((id) => selectedIds.includes(id))) && (
+              <button onClick={() => {
+                setBulkMenu(null);
+                const groups = s.shareGroups.filter((g) =>
+                  g.members.some((id) => selectedIds.includes(id)));
+                void (async () => {
+                  for (const g of groups) await s.dissolveShare(g.id);
+                  setSelectedIds([]);
+                })();
+              }}>
+                <span className="ic">{IconChain}</span>解除这些对话的共享
+              </button>
+            )}
+            <hr />
+            <button onClick={() => {
+              setBulkMenu(null);
+              const ids = selectedIds.filter((id) =>
+                !s.sessions.find((x) => x.id === id)?.archived);
+              void (async () => {
+                for (const id of ids) await s.toggleArchive(id);
+                setSelectedIds([]);
+                s.showNotice(`已批量归档 ${ids.length} 个对话`);
+              })();
+            }}>
+              <span className="ic">{IconArchive}</span>批量归档（{selectedIds.length} 个）
+            </button>
+            <button className="danger" onClick={() => {
+              setBulkMenu(null); setBulkDelete(true);
+            }}>
+              <span className="ic">{IconTrash}</span>批量删除（{selectedIds.length} 个）
+            </button>
+            <hr />
+            <button onClick={() => { setBulkMenu(null); setSelectedIds([]); }}>
+              <span className="ic">{IconArchive}</span>取消多选<kbd>Esc</kbd>
+            </button>
+          </div>
+        </>
+      )}
+
+      {bulkDelete && (
+        <div className="mc-dlg" onClick={() => setBulkDelete(false)}>
+          <div className="mc-card" onClick={(e) => e.stopPropagation()}>
+            <h3>彻底删除已选的 {selectedIds.length} 个对话及其记忆节点？不能恢复。</h3>
+            <div className="mc-btns">
+              <button className="mc-cancel" onClick={() => setBulkDelete(false)}>取消</button>
+              <button className="mc-danger" onClick={() => {
+                const ids = [...selectedIds];
+                setBulkDelete(false); setSelectedIds([]);
+                void (async () => {
+                  for (const id of ids) await s.removeSession(id);
+                  s.showNotice(`已批量删除 ${ids.length} 个对话`);
+                })();
+              }}>删除</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {sharePanel && (() => {
+        const group = s.shareGroups.find((g) => g.id === sharePanel.groupId);
+        const members = (group?.members ?? [])
+          .map((id) => s.sessions.find((x) => x.id === id)).filter(Boolean);
+        return (
+          <div className="mc-dlg" onClick={() => setSharePanel(null)}>
+            <div className="mc-card v39-modal" onClick={(e) => e.stopPropagation()}>
+              <h3>共享 · {group?.name ?? '共享记忆域'}</h3>
+              <p style={{ color: 'var(--muted)', fontSize: 12.5, lineHeight: 1.7 }}>
+                成员对话互相共享记忆，发送时自动召回共享域节点。
+                本次规整：新增提炼 {sharePanel.extracted} 个、
+                去重 {sharePanel.deduped} 个、
+                共享节点共 {sharePanel.sharedNodes.length} 个。
+              </p>
+              <div className="sec-title">成员对话（{members.length}）</div>
+              {members.map((m) => m && (
+                <div className="v39-row" key={m.id}>
+                  <div className="grow"><b>{m.title}</b>
+                    <small>{m.loaded ? `${m.nodes.length} 个记忆节点` : '记忆节点在本地服务中'}</small>
+                  </div>
+                </div>
+              ))}
+              <div className="sec-title">
+                共享记忆（{sharePanel.sharedNodes.length}，标注来源）
+              </div>
+              {sharePanel.sharedNodes.length
+                ? sharePanel.sharedNodes.slice(0, 50).map((n) => (
+                  <div className="v39-row" key={n.id}>
+                    <div className="grow"><b>{n.title}</b>
+                      <small>来源「{n.sourceTitle}」 · {n.kind}</small></div>
+                  </div>
+                ))
+                : <div className="empty">暂无记忆节点，先在成员对话里聊几句</div>}
+              <div className="mc-btns">
+                <button className="mc-cancel" style={{ color: '#c62f3b' }}
+                  onClick={() => {
+                    const id = sharePanel.groupId;
+                    setSharePanel(null);
+                    void s.dissolveShare(id);
+                  }}>解除共享</button>
+                <button className="mc-ok" onClick={() => setSharePanel(null)}>完成</button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
 
       <div className={`toast${s.notice ? ' show' : ''}`} role="status">{s.notice ?? ''}</div>
     </>

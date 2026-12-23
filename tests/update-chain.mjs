@@ -91,7 +91,7 @@ let srv = null, stopping = false, restarts = 0;
 function spawnSrv() {
   srv = spawn('node', [join(APP, 'sidecar/server.mjs')], {
     env: { ...process.env, MEMCHAIN_PORT: String(PORT), MEMCHAIN_DATA_DIR: DATA, MEMCHAIN_WORKSPACE: WS,
-      MEMCHAIN_SUPERVISED: '1', MEMCHAIN_UPDATE_POLL_MS: '250', MEMCHAIN_UPDATE_RETRY_BASE_MS: '1500',
+      MEMCHAIN_SUPERVISED: '1', MEMCHAIN_CORE_BIN: join(ROOT, 'target/release/memchain-core'), MEMCHAIN_UPDATE_POLL_MS: '250', MEMCHAIN_UPDATE_RETRY_BASE_MS: '1500',
       MEMCHAIN_UPDATE_SOURCES: ['m1', 'm2', 'm3'].map(n => `http://127.0.0.1:${MOCK_PORT}/${n}/manifest.json`).join(',') },
     stdio: ['ignore', 'pipe', 'pipe'] });
   srv.stderr.on('data', d => process.env.MC_DEBUG && process.stderr.write('[srv] ' + d));

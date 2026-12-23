@@ -19,18 +19,21 @@
 //!   服务端只存 `sha256(token)` hex → 邮箱的映射，进程内有效、
 //!   无过期时间（重启需重新登录，本地应用可接受）。见 [`token`]。
 //!
-//! 随机数不在本 crate 内产生：与 memchain-team 邀请码同风格，
-//! 由调用方注入系统随机字节/数值，本 crate 只做格式与状态机，
-//! 保证纯逻辑可测。SMTP 发信、HTTP 路由、账号落库仍在调用方。
+//! 随机数默认由调用方注入（纯逻辑可测）；core 长驻进程的注入点
+//! 是 [`random`] 模块（OS 熵源：Unix `/dev/urandom`、Windows
+//! `BCryptGenRandom`，无额外依赖）。SMTP 发信、HTTP 路由仍在
+//! 调用方；账号落库走 memchain-storage 的 accounts 表。
 
 pub mod code;
 pub mod email;
 pub mod password;
+pub mod random;
 pub mod token;
 
 pub use code::{CodeError, CodeStore, VerifyOutcome};
 pub use email::{is_valid_email, normalize_email, validate_password};
 pub use password::{hash_password, new_salt, verify_password};
+pub use random::{fill_random, random_u32, random_u64};
 pub use token::{is_valid_token_format, token_from_random_bytes, token_hash, TokenStore};
 
 use sha2::{Digest, Sha256};

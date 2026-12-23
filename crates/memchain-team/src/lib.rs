@@ -12,6 +12,15 @@
 //! 生成用可注入种子的 SplitMix64：生产环境由调用方以系统随机/
 //! 时间种子注入，测试可复现。比 sidecar 更严一档：push/pull 要求
 //! 已加入成员、保留事件类型（join/leave/close/state）不许成员伪造。
+//!
+//! core 长驻进程承接 sidecar 现行 team 路由时用 [`rooms`] 的
+//! [`TeamRooms`]（与 sidecar `teamRooms` Map 逐字口径：队长不在
+//! 成员表、push/pull 不验成员）；上方更严的 [`Room`] 状态机
+//! 保留给后续收紧权限时切换。
+
+pub mod rooms;
+
+pub use rooms::{TeamEvent, TeamJoinOutcome, TeamPullOutcome, TeamRoom, TeamRooms};
 
 /// 邀请码数值范围（sidecar `randomInt(100000, 1000000)`）。
 pub const CODE_MIN: u32 = 100_000;

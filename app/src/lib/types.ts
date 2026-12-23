@@ -80,9 +80,9 @@ export function kindClass(node: Pick<MemoryNode, 'kind'>): NodeKind {
 /** 权限三档：单文件 v37 权限菜单往上弹，完全权限需风险确认 */
 export type PermissionMode = 'view' | 'workspace' | 'full';
 export const PERMISSION_LABELS: Record<PermissionMode, string> = {
-  view: '◆ 仅可查看 ∧',
-  workspace: '◆ 工作区内修改 ∧',
-  full: 'ⓘ 完全权限 ∧',
+  view: '仅可查看',
+  workspace: '工作区内修改',
+  full: '完全权限',
 };
 export const PERMISSION_DESC: Record<PermissionMode, string> = {
   view: '只读，不执行任何写操作',
@@ -93,7 +93,7 @@ export const PERMISSION_DESC: Record<PermissionMode, string> = {
 /** 右栏页签：只留 记忆/文件/预览/轨迹/任务（单文件 v34） */
 export type RightTab = 'memory' | 'files' | 'preview' | 'trajectory' | 'tasks';
 export const RIGHT_TABS: { id: RightTab; label: string }[] = [
-  { id: 'memory', label: '⛓ 记忆' },
+  { id: 'memory', label: '记忆' },
   { id: 'files', label: '文件' },
   { id: 'preview', label: '预览' },
   { id: 'trajectory', label: '轨迹' },
@@ -267,3 +267,37 @@ export interface TeamEvent {
   seq: number; type: string; memberId?: string; at?: number;
   payload?: unknown;
 }
+
+/** 多对话记忆共享组（单文件 v39 shareGroups；sidecar kv share-groups 为真源） */
+export interface ShareGroup {
+  id: string; name: string; members: string[]; created: number;
+}
+
+/**
+ * 本机偏好（单文件 DB.settings 对应行）：sendKey 真生效于输入框；
+ * 其余为本机保存的设置项，与单文件同口径（保存即提示下一次请求生效），
+ * 后端未逐项强制的在 docs/react-default.md 明说，不冒充已生效。
+ */
+export interface AppPrefs {
+  language: 'zh-CN' | 'en';
+  sendKey: 'enter' | 'ctrl-enter';
+  sessionLogUpload: boolean;
+  telemetry: 'feedback' | 'disabled';
+  approval: 'ask' | 'never';
+  parallelCap: number;
+  maxSteps: number;
+  shellTimeoutSec: number;
+  webSearchEnabled: boolean;
+  webSearchProvider: string;
+  memoryWrite: boolean;
+  slcThreshold: number;
+  memoryPrefetch: boolean;
+  memoryRecycle: 'rag-first' | 'oldest-first';
+}
+export const DEFAULT_PREFS: AppPrefs = {
+  language: 'zh-CN', sendKey: 'enter', sessionLogUpload: false,
+  telemetry: 'feedback', approval: 'ask', parallelCap: 4, maxSteps: 50,
+  shellTimeoutSec: 120, webSearchEnabled: false, webSearchProvider: 'deepseek',
+  memoryWrite: true, slcThreshold: 80, memoryPrefetch: true,
+  memoryRecycle: 'rag-first',
+};

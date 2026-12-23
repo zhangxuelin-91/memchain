@@ -119,3 +119,28 @@
 #graphTools .chip-btn{background:var(--panel)}
 #graphSide .side-page{padding:16px}
 #graphSide .node-edit select{max-width:100%}
+
+/* ---------- 切默认补齐：头像菜单/共享面板/图标内联 ---------- */
+.ava-menu button{display:flex;align-items:center;gap:9px;width:100%;
+  padding:9px 12px;border:none;background:none;border-radius:10px;
+  font:inherit;font-size:13.5px;font-weight:550;color:var(--ink);
+  text-align:left;cursor:pointer}
+.ava-menu button:hover{background:var(--hover)}
+.ic-inline{display:inline-flex;align-items:center;gap:4px}
+.ctxmenu .ic{display:inline-flex;align-items:center}
+.sessrow .share-badge{display:inline-flex;align-items:center;gap:3px}
+.sessrow .pin{display:inline-flex}
+.fold-btn svg{display:block}
+#collapseBtn{display:grid;place-items:center}
+.v39-modal{max-width:min(560px,94vw);max-height:86dvh;overflow-y:auto;text-align:left}
+.v39-row{display:flex;align-items:center;gap:10px;padding:9px 12px;
+  border:1px solid var(--line);border-radius:12px;margin-bottom:8px}
+.v39-row .grow{flex:1;min-width:0}
+.v39-row b{display:block;font-size:13.5px;white-space:nowrap;
+  overflow:hidden;text-overflow:ellipsis}
+.v39-row small{color:var(--muted);font-size:12px}
+.set-row input[type="number"]{width:92px;padding:8px 10px;
+  border:1.5px solid var(--line);border-radius:10px;background:var(--panel2);
+  color:var(--ink);font:inherit}
+main>.resize-h{z-index:31}
+@media (max-width:1080px){main>.resize-h{display:none}}

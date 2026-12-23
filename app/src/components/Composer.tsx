@@ -11,7 +11,7 @@ import {
   ATTACH_COUNT_MAX, fmtSize, readAttachment,
 } from '../lib/compose';
 import { MENTION_PREFIX, type Attachment, type MentionItem } from '../lib/types';
-import { IconWand } from './icons';
+import { IconChain, IconFile, IconWand } from './icons';
 
 export interface ComposerProps {
   goal?: string;
@@ -42,6 +42,8 @@ export interface ComposerProps {
   voiceContext?: string;
   voiceOnline?: boolean;
   /** 斜杠命令：/fork 开子对话、/compact 压缩进记忆、/clear 新对话 */
+  /** 发送快捷键偏好（设置→通用，真生效） */
+  sendKey?: 'enter' | 'ctrl-enter';
   onFork?: () => void;
   onCompact?: () => void;
   onClear?: () => void;
@@ -102,29 +104,24 @@ export default function Composer(p: ComposerProps) {
   const optimizingRef = useRef(false);
   const textRef = useRef('');
   textRef.current = text;
-  useEffect(() => {
-    if (!p.promptOpt || voice.recording) return;
+  // Avery 2026-12-23：不再停顿自动优化，单击优化按钮才在输入框内优化
+  const runOptimize = () => {
     const v = text.trim();
-    if (!v || v.startsWith('/') || v.includes('【目标】') || v.length < 4) return;
-    if (text === lastOptimizedRef.current) return;
-    const timer = window.setTimeout(() => {
-      if (optimizingRef.current) return;
-      optimizingRef.current = true;
-      optimizePrompt(v, p.modelId)
-        .then((r) => {
-          if (textRef.current.trim() !== v) return; // 优化期间用户又改了，不覆盖
-          undoRef.current = textRef.current;
-          lastOptimizedRef.current = r.optimized;
-          setText(r.optimized);
-          setOptNote(`已在输入框内优化，可编辑后发送 · ${r.note}`);
-        })
-        .catch((e: unknown) => p.onNotice?.(
-          `优化失败，原文保留在输入框：${e instanceof Error ? e.message : String(e)}`))
-        .finally(() => { optimizingRef.current = false; });
-    }, 1200);
-    return () => window.clearTimeout(timer);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [text, p.promptOpt, voice.recording]);
+    if (!v) { p.onNotice?.('先输入内容，再点优化'); return; }
+    if (v.startsWith('/') || v.includes('【目标】') || optimizingRef.current) return;
+    optimizingRef.current = true;
+    optimizePrompt(v, p.modelId)
+      .then((r) => {
+        if (textRef.current.trim() !== v) return;
+        undoRef.current = textRef.current;
+        lastOptimizedRef.current = r.optimized;
+        setText(r.optimized);
+        setOptNote(`已在输入框内优化，可编辑后发送 · ${r.note}`);
+      })
+      .catch((e: unknown) => p.onNotice?.(
+        `优化失败，原文保留在输入框：${e instanceof Error ? e.message : String(e)}`))
+      .finally(() => { optimizingRef.current = false; });
+  };
 
   const slashList = text.startsWith('/') && !text.includes(' ')
     ? SLASH_CMDS.filter(([c]) => c.startsWith(text)) : [];
@@ -284,7 +281,9 @@ export default function Composer(p: ComposerProps) {
               onMouseEnter={() => setAtIndex(i)}
             >
               <code>{item.kind === 'session' ? '› 会话'
-                : item.kind === 'node' ? '⛓ 记忆' : '▤ 文件'}</code>
+                : item.kind === 'node'
+                  ? <span className="ic-inline">{IconChain} 记忆</span>
+                  : <span className="ic-inline">{IconFile} 文件</span>}</code>
               <span className="at-label">{item.label}</span>
               {item.hint && <span>{item.hint}</span>}
             </button>
@@ -306,7 +305,7 @@ export default function Composer(p: ComposerProps) {
               <span className="attach-chip" key={a.id} title={a.name}>
                 {a.kind === 'image' && a.dataUrl
                   ? <img src={a.dataUrl} alt="" />
-                  : <span className="attach-ic">▤</span>}
+                  : <span className="attach-ic">{IconFile}</span>}
                 <span className="attach-name">{a.name}</span>
                 <small>{fmtSize(a.size)}{a.truncated ? ' · 已截断' : ''}</small>
                 <button
@@ -351,8 +350,10 @@ export default function Composer(p: ComposerProps) {
               }
               if (e.key === 'Escape') { setAtQuery(null); return; }
             }
-            if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
-              e.preventDefault(); send();
+            if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+              const want = p.sendKey === 'ctrl-enter'
+                ? (e.ctrlKey || e.metaKey) : !e.shiftKey;
+              if (want) { e.preventDefault(); send(); }
             }
           }}
         />
@@ -382,11 +383,11 @@ export default function Composer(p: ComposerProps) {
           <button
             ref={permRef} className="chip-btn" id="permMenuBtn"
             onClick={() => setMenu(menu === 'perm' ? null : 'perm')}
-          >{PERMISSION_LABELS[p.permission]}</button>
+          >{PERMISSION_LABELS[p.permission]} ▾</button>
           <button
             className={`chip-btn${p.promptOpt ? ' on' : ''}`} id="optBtn" type="button"
-            title={`提示词优化：${p.promptOpt ? '已开启，输入停顿后在输入框内优化，可改可还原' : '已关闭，原样发送'}（点按切换）`}
-            onClick={() => p.onPromptOptChange?.(!p.promptOpt)}
+            title="提示词优化：输入完或语音输入完后单击，在输入框内优化，可改可还原"
+            onClick={() => { p.onPromptOptChange?.(true); runOptimize(); }}
           ><span className="opt-t" style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>{IconWand}优化</span><span className="sw" /></button>
           <button
             className="model-btn" id="modelBtn"
@@ -461,7 +462,7 @@ export default function Composer(p: ComposerProps) {
               onClick={() => pickPerm(mode)}
             >
               <span className="k">
-                {PERMISSION_LABELS[mode].slice(0, -2)}
+                {PERMISSION_LABELS[mode]}
                 <small>{PERMISSION_DESC[mode]}</small>
               </span>
               {p.permission === mode && <span style={{ marginLeft: 'auto', fontWeight: 700 }}>✓</span>}

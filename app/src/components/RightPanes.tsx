@@ -8,6 +8,7 @@ import * as api from '../lib/api';
 import { fmtSize } from '../lib/compose';
 import type { FileEntry, TaskItem } from '../lib/types';
 import { useActiveSession, useAppStore } from '../store/useAppStore';
+import { IconChain, IconChevronR, IconFile } from './icons';
 
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 const joinPath = (dir: string, name: string) =>
@@ -132,7 +133,7 @@ export function FilesPane({ onMentionFile }: {
           key={f.name} className="file-row" disabled={busy}
           onClick={() => void openFile(f)}
         >
-          <span className="file-ic">{f.dir ? '▸' : '▤'}</span>
+          <span className="file-ic">{f.dir ? IconChevronR : IconFile}</span>
           <span className="file-name">{f.name}</span>
           <small>{f.dir ? '文件夹' : fmtSize(f.size)}
             {f.mtime ? ` · ${fmtTime(f.mtime)}` : ''}</small>
@@ -183,7 +184,7 @@ export function TrajectoryPane() {
       </div>
     );
   }
-  const ICON = { user: '我', assistant: '忆', node: '⛓', child: '›' } as const;
+  const ICON = { user: '我', assistant: '忆', node: IconChain, child: '›' } as const;
   return (
     <div>
       <p className="mp-intro">

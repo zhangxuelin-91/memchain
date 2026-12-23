@@ -27,7 +27,7 @@ export interface ChatViewProps {
   /** SLC 三级占比 0..1 与文案，如 ctxLabel="0 / 1M"（真数据由 /api/memory/slc 换算） */
   ctx?: { l1: number; l2: number; l3: number; label: string };
   typing?: boolean;
-  onMessageAction?: (index: number, action: 'copy' | 'retry') => void;
+  onMessageAction?: (index: number, action: 'copy' | 'retry' | 'edit' | 'export') => void;
 }
 
 export default function ChatView({ messages, ctx, typing = false, onMessageAction }: ChatViewProps) {
@@ -96,9 +96,13 @@ export default function ChatView({ messages, ctx, typing = false, onMessageActio
               {onMessageAction && m.text && (
                 <div className="msg-actions">
                   <button onClick={() => onMessageAction(i, 'copy')}>复制</button>
+                  {m.role === 'user' && (
+                    <button onClick={() => onMessageAction(i, 'edit')}>编辑重发</button>
+                  )}
                   {m.role === 'assistant' && (
                     <button onClick={() => onMessageAction(i, 'retry')}>重试</button>
                   )}
+                  <button onClick={() => onMessageAction(i, 'export')}>导出对话</button>
                 </div>
               )}
             </div>

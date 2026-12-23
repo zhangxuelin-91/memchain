@@ -27,6 +27,15 @@
 //!   `messages.list|post`、`nodes.list|patch|delete`、`mistakes.list|create|delete`、
 //!   `providers.list|upsert|delete`、`plugins.list|create|delete`、`state.get|put`、`memory.rebalance`；
 //!   请求体放 `body`，响应字段与 sidecar 原路由一致，失败带 `status`/`hint`。
+//! - 账号/团队/共享/任务/MCP（同上薄转发，字段与 sidecar 原路由一致）：
+//!   `auth.code.issue|verify|revoke`、`auth.register|login`（验证码与 token
+//!   状态存 core 进程内；issue 响应带明文 `code` 仅供 sidecar 本地通道
+//!   发信，sidecar 必须剥掉再回 HTTP；`body.mailConfigured:false` 时
+//!   issue/register 按原路由回 503 不发码/不验码）、
+//!   `team.create|join|push|pull`（房间状态 core 进程内；create/pull 需
+//!   dbPath 落 kv/读状态镜像）、`share.organize|groups|delete`、
+//!   `tasks.get|put`、`mcp.servers.get|put`（后三组 kv 存储，get 的
+//!   MCP env 值脱敏口径与原路由一致）。
 //! - `{"op":"prompt.optimize","text":"帮我写个排序函数"}`
 //!   → `{"ok":true,"engine":"rust-local-rules","optimized":"【目标】...",`
 //!   `"intent":"写代码","goal":..,"constraints":[..],"format":..,"defaultOut":..}`
@@ -731,21 +740,29 @@ fn body_str_or(body: &Json, key: &str, default: &str) -> String {
 
 static ID_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-/// id 生成与 sidecar uid 同形：`s-<毫秒36进制><6位hex>`（mk- 同理）。
-/// 随机段用时间纳秒+进程号+计数器哈希，长驻进程内不重复。
-fn gen_id(prefix: &str) -> String {
-    let now = memchain_storage::now_ms();
-    let mut t = now.max(0) as u64;
-    let mut b36 = String::new();
+/// JS `Number.prototype.toString(36)`（非负整数口径）。
+fn base36(mut t: u64) -> String {
+    let mut out = String::new();
     loop {
         let d = (t % 36) as u8;
-        b36.push(if d < 10 { (b'0' + d) as char } else { (b'a' + d - 10) as char });
+        out.push(if d < 10 {
+            (b'0' + d) as char
+        } else {
+            (b'a' + d - 10) as char
+        });
         t /= 36;
         if t == 0 {
             break;
         }
     }
-    let b36: String = b36.chars().rev().collect();
+    out.chars().rev().collect()
+}
+
+/// id 生成与 sidecar uid 同形：`s-<毫秒36进制><6位hex>`（mk- 同理）。
+/// 随机段用时间纳秒+进程号+计数器哈希，长驻进程内不重复。
+fn gen_id(prefix: &str) -> String {
+    let now = memchain_storage::now_ms();
+    let b36 = base36(now.max(0) as u64);
     let n = ID_COUNTER.fetch_add(1, Ordering::SeqCst);
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1725,6 +1742,917 @@ fn handle_memory_rebalance(req: &Json) -> Json {
     })
 }
 
+// ---------- 数据路由 op 第三批：账号/团队/共享/任务/MCP ----------
+//
+// 账号验证码与 token、团队房间是 core 进程内状态（与 sidecar 原
+// 模块级 Map 同口径：core 重启即失效，验证码重发、token 重登、
+// 房间重建）。账号落 accounts 表（scrypt 与 sidecar 兼容，旧账号
+// 可直接登录）；共享组/任务/MCP 配置落 kv（share-groups /
+// automation-tasks / mcp-servers），键名与值形态与原路由一致。
+// 请求字段放 body（原路由请求体），顶层同名字段亦认（team.pull 的
+// code/since 原是 query 参数，sidecar 转发时放哪层都行）。
+
+use memchain_account::code::generate_code_value;
+use memchain_account::{CodeError, CodeStore, TokenStore};
+use memchain_memory::{is_chatter, near_dup, summarize_node, SYN_GROUPS};
+use memchain_storage::Account;
+use memchain_team::TeamRooms;
+
+/// 带 HTTP 状态码 + reason 的错误（auth 原路由失败带 reason 字段）。
+fn err_reason(status: i64, reason: &str, hint: impl Into<String>) -> Json {
+    let hint = hint.into();
+    Json::Obj(vec![
+        ("ok".to_string(), Json::Bool(false)),
+        ("error".to_string(), Json::Str(hint.clone())),
+        ("status".to_string(), Json::Num(status.to_string())),
+        ("hint".to_string(), Json::Str(hint)),
+        ("reason".to_string(), Json::Str(reason.to_string())),
+    ])
+}
+
+/// 字段取值：body 优先，顶层兜底（见本节头注释）。
+fn pick<'a>(req: &'a Json, body: &'a Json, key: &str) -> Option<&'a Json> {
+    body.get(key).or_else(|| req.get(key))
+}
+
+/// `b.key || ''`：缺失/假值走空串，真值转字符串。
+fn pick_str_or_empty(req: &Json, body: &Json, key: &str) -> String {
+    match pick(req, body, key) {
+        Some(v) if truthy(v) => js_string(v),
+        _ => String::new(),
+    }
+}
+
+/// 发信通道是否已配置：sidecar 转发时在 body 带 mailConfigured；
+/// 明确 false 才按原路由回 503（不发码/不验码、不烧冷却），
+/// 缺省按已配置处理（发信成败仍归 sidecar，失败调 revoke 回滚）。
+fn mail_configured(req: &Json, body: &Json) -> bool {
+    !matches!(pick(req, body, "mailConfigured"), Some(Json::Bool(false)))
+}
+
+/// JS `Number(x)` 标量口径（since/createdAt 等字段）。
+fn js_number(v: &Json) -> f64 {
+    match v {
+        Json::Num(n) => n.parse::<f64>().unwrap_or(f64::NAN),
+        Json::Str(s) => {
+            let t = s.trim();
+            if t.is_empty() {
+                0.0
+            } else {
+                t.parse::<f64>().unwrap_or(f64::NAN)
+            }
+        }
+        Json::Bool(b) => {
+            if *b {
+                1.0
+            } else {
+                0.0
+            }
+        }
+        Json::Null => 0.0,
+        Json::Arr(items) => match items.len() {
+            0 => 0.0,
+            1 => js_number(&items[0]),
+            _ => f64::NAN,
+        },
+        Json::Obj(_) => f64::NAN,
+    }
+}
+
+/// JS `String.slice(0, n)`（n 为 UTF-16 码元数；恰切开代理对时
+/// 退到完整字符前，不产生孤代理）。
+fn js_slice(s: &str, max_utf16: usize) -> String {
+    let mut out = String::new();
+    let mut used = 0usize;
+    for c in s.chars() {
+        let w = c.len_utf16();
+        if used + w > max_utf16 {
+            break;
+        }
+        out.push(c);
+        used += w;
+    }
+    out
+}
+
+/// JS `String.slice(-n)`（末 n 个 UTF-16 码元，MCP env 脱敏用）。
+fn js_slice_last(s: &str, n: usize) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    let mut used = 0usize;
+    let mut start = chars.len();
+    while start > 0 {
+        let w = chars[start - 1].len_utf16();
+        if used + w > n {
+            break;
+        }
+        used += w;
+        start -= 1;
+    }
+    chars[start..].iter().collect()
+}
+
+/// JS `\s` 字符类与 `String.trim()` 口径（提炼消息文本用）。
+fn is_js_space(c: char) -> bool {
+    matches!(
+        c,
+        ' ' | '\t'
+            | '\n'
+            | '\u{000b}'
+            | '\u{000c}'
+            | '\r'
+            | '\u{00a0}'
+            | '\u{1680}'
+            | '\u{2000}'..='\u{200a}'
+            | '\u{2028}'
+            | '\u{2029}'
+            | '\u{202f}'
+            | '\u{205f}'
+            | '\u{3000}'
+            | '\u{feff}'
+    )
+}
+
+fn js_trim(s: &str) -> &str {
+    s.trim_matches(is_js_space)
+}
+
+// ----- 账号：验证码 / 注册 / 登录 -----
+
+struct AuthState {
+    codes: CodeStore,
+    tokens: TokenStore,
+}
+
+fn auth_state() -> &'static Mutex<AuthState> {
+    static STATE: OnceLock<Mutex<AuthState>> = OnceLock::new();
+    STATE.get_or_init(|| {
+        Mutex::new(AuthState {
+            codes: CodeStore::new(),
+            tokens: TokenStore::new(),
+        })
+    })
+}
+
+/// 发 token 并登记哈希→邮箱（明文只回客户端一次，与 sidecar 一致）。
+fn issue_token(email: &str) -> String {
+    let mut bytes = [0u8; memchain_account::token::TOKEN_BYTES];
+    memchain_account::fill_random(&mut bytes);
+    let token = memchain_account::token_from_random_bytes(&bytes);
+    auth_state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .tokens
+        .issue(&token, email);
+    token
+}
+
+/// 验证码输入归一：JS `!code`（缺失/null/false/0/''）按空码走
+/// code_required，其余 String(code) 后由 CodeStore trim 比对
+/// （数字型 code 123456 亦可验）。
+fn code_input(req: &Json, body: &Json) -> String {
+    pick_str_or_empty(req, body, "code")
+}
+
+fn handle_auth_code_issue(req: &Json) -> Json {
+    let b = body_of(req);
+    let email = pick_str_or_empty(req, &b, "email");
+    if !memchain_account::is_valid_email(&email) {
+        return err_reason(400, "bad_email", "邮箱格式不对，再检查一下");
+    }
+    if !mail_configured(req, &b) {
+        return err_reason(
+            503,
+            "mail_not_configured",
+            "发信通道还没配，验证码发不出去：到设置 → 账号 → 发信通道，服务器已预填（smtp.qq.com:465），填一次发信邮箱和授权码保存，再点「发送测试邮件」确认",
+        );
+    }
+    let em = memchain_account::normalize_email(&email);
+    let value = generate_code_value(memchain_account::random_u32);
+    let now = memchain_storage::now_ms();
+    let issued = auth_state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .codes
+        .issue(&em, value, now);
+    match issued {
+        // code 明文只经本地 core 通道回 sidecar 发信，sidecar 回
+        // HTTP 前必须剥掉（原路由响应只有 expiresIn/cooldown/hint）
+        Ok(code) => ok(vec![
+            ("code".into(), Json::Str(code)),
+            ("email".into(), Json::Str(em)),
+            ("expiresIn".into(), Json::Num("300".into())),
+            ("cooldown".into(), Json::Num("60".into())),
+            ("hint".into(), Json::Str("验证码已发到邮箱，5 分钟内有效".into())),
+        ]),
+        Err(e) => {
+            let status = match e {
+                CodeError::Cooldown { .. } => 429,
+                CodeError::InvalidCodeValue(_) => 500,
+            };
+            err_reason(status, e.reason(), e.hint())
+        }
+    }
+}
+
+fn handle_auth_code_verify(req: &Json) -> Json {
+    let b = body_of(req);
+    let email = pick_str_or_empty(req, &b, "email");
+    let code = code_input(req, &b);
+    let outcome = auth_state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .codes
+        .verify(&email, &code, memchain_storage::now_ms());
+    if outcome.is_ok() {
+        ok(vec![])
+    } else {
+        err_reason(
+            400,
+            outcome.reason().unwrap_or("code_wrong"),
+            outcome.hint().unwrap_or("验证码不对"),
+        )
+    }
+}
+
+/// 发信失败回滚：删掉刚登记的验证码（sidecar 原路由发信失败即
+/// codes.delete；不回滚则 60 秒冷却会挡住用户重试）。幂等。
+fn handle_auth_code_revoke(req: &Json) -> Json {
+    let b = body_of(req);
+    let email = pick_str_or_empty(req, &b, "email");
+    auth_state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .codes
+        .remove(&email);
+    ok(vec![])
+}
+
+fn handle_auth_register(req: &Json) -> Json {
+    let b = body_of(req);
+    let em = memchain_account::normalize_email(&pick_str_or_empty(req, &b, "email"));
+    if !memchain_account::is_valid_email(&em) {
+        return err_status(400, "邮箱格式不对");
+    }
+    let password = match pick(req, &b, "password") {
+        Some(Json::Str(s)) => s.clone(),
+        _ => String::new(),
+    };
+    if !memchain_account::validate_password(&password) {
+        return err_status(400, "密码至少 6 位");
+    }
+    let code = code_input(req, &b);
+    let mail_ok = mail_configured(req, &b);
+    with_store(req, |store| {
+        match store.account_exists(&em) {
+            Ok(true) => return err_status(409, "这个邮箱已注册，去登录"),
+            Ok(false) => {}
+            Err(e) => return store_err(e),
+        }
+        // 注册必须邮箱验证码校验，不降级绕过；未配发信先引导配置
+        // （此序与原路由一致：未配发信时不消费验证码）
+        if !mail_ok {
+            return err_reason(
+                503,
+                "mail_not_configured",
+                "注册需要邮箱验证码，但发信通道还没配：到设置 → 账号 → 发信通道，服务器已预填（smtp.qq.com:465），填一次发信邮箱和授权码保存，发测试邮件确认后回来注册",
+            );
+        }
+        let outcome = auth_state()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .codes
+            .verify(&em, &code, memchain_storage::now_ms());
+        if !outcome.is_ok() {
+            return err_reason(
+                400,
+                outcome.reason().unwrap_or("code_wrong"),
+                outcome.hint().unwrap_or("验证码不对"),
+            );
+        }
+        let mut salt_bytes = [0u8; memchain_account::password::SALT_BYTES];
+        memchain_account::fill_random(&mut salt_bytes);
+        let salt = memchain_account::new_salt(&salt_bytes);
+        let account = Account {
+            email: em.clone(),
+            pass_hash: memchain_account::hash_password(&password, &salt),
+            salt,
+            created: memchain_storage::now_ms(),
+        };
+        if let Err(e) = store.insert_account(&account) {
+            return store_err(e);
+        }
+        let token = issue_token(&em);
+        ok(vec![
+            ("email".into(), Json::Str(em.clone())),
+            ("token".into(), Json::Str(token)),
+            ("codeVerified".into(), Json::Bool(true)),
+        ])
+    })
+}
+
+fn handle_auth_login(req: &Json) -> Json {
+    let b = body_of(req);
+    let em = memchain_account::normalize_email(&pick_str_or_empty(req, &b, "email"));
+    let password = match pick(req, &b, "password") {
+        Some(Json::Str(s)) => s.clone(),
+        _ => String::new(),
+    };
+    with_store(req, |store| {
+        let account = match store.get_account(&em) {
+            Ok(Some(a)) => a,
+            Ok(None) => return err_status(404, "这个邮箱还没注册，先注册"),
+            Err(e) => return store_err(e),
+        };
+        if !memchain_account::verify_password(&password, &account.salt, &account.pass_hash) {
+            return err_status(401, "密码不对，再检查一下");
+        }
+        let token = issue_token(&em);
+        ok(vec![
+            ("email".into(), Json::Str(em.clone())),
+            ("token".into(), Json::Str(token)),
+        ])
+    })
+}
+
+// ----- 团队：建房 / 加入 / 推 / 拉（房间状态 core 进程内） -----
+
+fn team_rooms() -> &'static Mutex<TeamRooms> {
+    static ROOMS: OnceLock<Mutex<TeamRooms>> = OnceLock::new();
+    ROOMS.get_or_init(|| Mutex::new(TeamRooms::new()))
+}
+
+fn handle_team_create(req: &Json) -> Json {
+    with_store(req, |store| {
+        let now = memchain_storage::now_ms();
+        let code = team_rooms()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .create(memchain_account::random_u64(), now);
+        let room_kv = Json::Obj(vec![
+            ("code".into(), Json::Str(code.clone())),
+            ("role".into(), Json::Str("captain".into())),
+            ("created".into(), Json::Num(now.to_string())),
+        ]);
+        if let Err(e) = store.kv_set("team-room", &room_kv.to_line()) {
+            return store_err(e);
+        }
+        ok(vec![
+            ("code".into(), Json::Str(code)),
+            (
+                "hint".into(),
+                Json::Str("成员在同一 WiFi 下填队长电脑 IP 与此邀请码加入".into()),
+            ),
+        ])
+    })
+}
+
+fn handle_team_join(req: &Json) -> Json {
+    let b = body_of(req);
+    let code = pick_str_or_empty(req, &b, "code");
+    let member_id = {
+        let m = pick_str_or_empty(req, &b, "memberId");
+        if m.is_empty() {
+            gen_id("s")
+        } else {
+            m
+        }
+    };
+    let joined = team_rooms()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .join(&code, &member_id, memchain_storage::now_ms());
+    match joined {
+        Some(out) => ok(vec![
+            ("memberId".into(), Json::Str(member_id)),
+            (
+                "members".into(),
+                Json::Arr(out.members.into_iter().map(Json::Str).collect()),
+            ),
+            ("seq".into(), Json::Num(out.seq.to_string())),
+        ]),
+        None => err_status(404, "邀请码不对或队长未建房"),
+    }
+}
+
+fn handle_team_push(req: &Json) -> Json {
+    let b = body_of(req);
+    let code = pick_str_or_empty(req, &b, "code");
+    // type/memberId/payload 原样记 JSON 文本：缺席与显式 null 可区分，
+    // 非字符串 type 亦原样（原路由事件对象直存）
+    let kind_json = match pick(req, &b, "type") {
+        Some(v) if truthy(v) => v.to_line(),
+        _ => "\"message\"".to_string(),
+    };
+    let member_id_json = pick(req, &b, "memberId").map(|v| v.to_line());
+    let payload_json = pick(req, &b, "payload").map(|v| v.to_line());
+    let pushed = team_rooms()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(
+            &code,
+            kind_json,
+            member_id_json,
+            payload_json,
+            memchain_storage::now_ms(),
+        );
+    match pushed {
+        Some(seq) => ok(vec![("seq".into(), Json::Num(seq.to_string()))]),
+        None => err_status(404, "房间不存在"),
+    }
+}
+
+fn handle_team_pull(req: &Json) -> Json {
+    let b = body_of(req);
+    let code = pick_str_or_empty(req, &b, "code");
+    // since 原是 query 参数：+(since || 0)，非数字 NaN 时事件一件不回
+    let since = match pick(req, &b, "since") {
+        Some(v) if truthy(v) => js_number(v),
+        _ => 0.0,
+    };
+    with_store(req, |store| {
+        let pulled = team_rooms()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pull(&code, since);
+        let out = match pulled {
+            Some(out) => out,
+            None => return err_status(404, "房间不存在"),
+        };
+        let state = match store.kv_get("frontend-state") {
+            Ok(Some(raw)) => match Parser::parse(&raw) {
+                Ok(state) => state,
+                Err(e) => return err_status(500, format!("前端状态镜像解析失败：{e}")),
+            },
+            Ok(None) => Json::Null,
+            Err(e) => return store_err(e),
+        };
+        let events = out
+            .events
+            .iter()
+            .map(|ev| {
+                let mut pairs: Vec<(String, Json)> = vec![
+                    ("seq".into(), Json::Num(ev.seq.to_string())),
+                    (
+                        "type".into(),
+                        Parser::parse(&ev.kind_json).unwrap_or(Json::Null),
+                    ),
+                ];
+                if let Some(m) = &ev.member_id_json {
+                    pairs.push((
+                        "memberId".into(),
+                        Parser::parse(m).unwrap_or(Json::Null),
+                    ));
+                }
+                if let Some(p) = &ev.payload_json {
+                    pairs.push(("payload".into(), Parser::parse(p).unwrap_or(Json::Null)));
+                }
+                pairs.push(("at".into(), Json::Num(ev.at.to_string())));
+                Json::Obj(pairs)
+            })
+            .collect();
+        ok(vec![
+            ("seq".into(), Json::Num(out.seq.to_string())),
+            (
+                "members".into(),
+                Json::Arr(out.members.into_iter().map(Json::Str).collect()),
+            ),
+            ("events".into(), Json::Arr(events)),
+            ("state".into(), state),
+        ])
+    })
+}
+
+// ----- 共享记忆域：规整 / 组列表 / 删组 -----
+
+/// kv 里的 JSON 数组（share-groups 等）：缺失按空数组，
+/// 解析失败/非数组按数据损坏 500（原路由 JSON.parse 抛错同为 500）。
+fn kv_json_array(store: &Store, key: &str) -> Result<Vec<Json>, Json> {
+    match store.kv_get(key) {
+        Ok(Some(raw)) => match Parser::parse(&raw) {
+            Ok(Json::Arr(items)) => Ok(items),
+            Ok(_) => Err(err_status(500, format!("{key} 数据损坏（不是数组）"))),
+            Err(e) => Err(err_status(500, format!("{key} 数据损坏：{e}"))),
+        },
+        Ok(None) => Ok(Vec::new()),
+        Err(e) => Err(store_err(e)),
+    }
+}
+
+/// 提炼停用字（sidecar STOP）：语义键候选含任一停用字即剔除。
+const EXTRACT_STOP: &str = "的了是在和与或就都也把被让给对从到为以于而之其这那我你他她它们个们吗呢吧啊呀哦嗯";
+
+/// 会话消息提炼为记忆节点（sidecar extractNodes 口径）：闲聊/短句/
+/// 已有正文/近重复不建（突破节点不去重），总结/打分/同义词键复用
+/// memchain-memory，建后按新近排名重分 SLC 层级。返回新建数。
+fn extract_nodes(store: &Store, session_id: &str) -> Result<usize, Json> {
+    let msgs = store.list_messages(session_id).map_err(store_err)?;
+    let existing = store
+        .list_nodes_by_session(session_id)
+        .map_err(store_err)?;
+    let mut existing_norm: HashSet<String> =
+        existing.iter().map(|n| norm_text(&n.body)).collect();
+    let mut existing_bodies: Vec<String> = existing.iter().map(|n| n.body.clone()).collect();
+    let mut parent: Option<String> = store
+        .latest_node(session_id)
+        .map_err(store_err)?
+        .map(|n| n.id);
+    let mut made = 0usize;
+    for m in &msgs {
+        let text = js_trim(&m.text);
+        if text.encode_utf16().count() < 8
+            || is_chatter(text)
+            || existing_norm.contains(&norm_text(text))
+        {
+            continue;
+        }
+        let sum = summarize_node(text, &m.role);
+        if !sum.breakthrough && existing_bodies.iter().any(|b| near_dup(b, &sum.body)) {
+            continue;
+        }
+        // 语义键：同义词表命中（长词优先）+ 高频词（频次优先），取 5
+        let mut freq: HashMap<String, usize> = HashMap::new();
+        for t in tokenize(text) {
+            if t.encode_utf16().count() > 1 {
+                *freq.entry(t).or_insert(0) += 1;
+            }
+        }
+        let mut known: Vec<String> = Vec::new();
+        for w in SYN_GROUPS.iter().flat_map(|g| g.iter()) {
+            if w.encode_utf16().count() >= 2
+                && text.contains(w)
+                && !known.iter().any(|k| k == w)
+            {
+                known.push(w.to_string());
+            }
+        }
+        known.sort_by(|a, b| {
+            b.encode_utf16()
+                .count()
+                .cmp(&a.encode_utf16().count())
+                .then_with(|| text.find(a.as_str()).cmp(&text.find(b.as_str())))
+        });
+        let mut grams: Vec<(String, usize)> = freq
+            .into_iter()
+            .filter(|(t, _)| {
+                !t.chars().any(|c| EXTRACT_STOP.contains(c))
+                    && !known.iter().any(|w| w.contains(t.as_str()))
+            })
+            .collect();
+        grams.sort_by(|a, b| {
+            b.1.cmp(&a.1)
+                .then_with(|| text.find(a.0.as_str()).cmp(&text.find(b.0.as_str())))
+        });
+        let keys: Vec<String> = known
+            .iter()
+            .cloned()
+            .chain(grams.into_iter().map(|(t, _)| t))
+            .take(5)
+            .collect();
+        let decision: Vec<&str> = [
+            "决定", "目标", "重要", "记住", "方案", "结论", "问题", "修复", "完成", "计划",
+        ]
+        .into_iter()
+        .filter(|w| text.contains(w))
+        .collect();
+        let mut tags: Vec<String> = Vec::new();
+        if sum.breakthrough {
+            tags.push("突破".to_string());
+        }
+        for t in decision.iter().map(|s| s.to_string()).chain(keys.iter().cloned()) {
+            if !tags.contains(&t) {
+                tags.push(t);
+            }
+        }
+        tags.truncate(4);
+        let node = StoreNode {
+            id: gen_id("s"),
+            session_id: session_id.to_string(),
+            title: sum.title.clone(),
+            body: sum.body.clone(),
+            kind: if sum.breakthrough {
+                "TAG 突破点".to_string()
+            } else if sum.score >= 55 {
+                "TAG 关键点".to_string()
+            } else {
+                "RAG 语义点".to_string()
+            },
+            tags: Json::Arr(tags.into_iter().map(Json::Str).collect()).to_line(),
+            sem_keys: Json::Arr(keys.into_iter().map(Json::Str).collect()).to_line(),
+            score: sum.score,
+            layer: "L1".to_string(),
+            parent: parent.clone(),
+            created: if m.created != 0 {
+                m.created
+            } else {
+                memchain_storage::now_ms()
+            },
+        };
+        parent = Some(node.id.clone());
+        store.insert_node(&node).map_err(store_err)?;
+        made += 1;
+        existing_norm.insert(norm_text(text));
+        existing_bodies.push(sum.body);
+    }
+    // 提炼后按新近排名重分层（rank<4 L1、<12 L2、其余 L3）
+    let ranked = store.ranked_node_layers(session_id).map_err(store_err)?;
+    let changes: Vec<(String, memchain_storage::Layer)> = ranked
+        .iter()
+        .enumerate()
+        .filter_map(|(rank, (id, layer))| {
+            let next = memchain_storage::layer_for_rank(rank);
+            if next.as_str() != layer {
+                Some((id.clone(), next))
+            } else {
+                None
+            }
+        })
+        .collect();
+    if !changes.is_empty() {
+        store.set_node_layers(&changes).map_err(store_err)?;
+    }
+    Ok(made)
+}
+
+fn handle_share_organize(req: &Json) -> Json {
+    let b = body_of(req);
+    // sessionIds 去重保序（原路由 [...new Set(...)]）；非标量元素
+    // 在原路由查库永不命中，这里直接剔除
+    let mut wanted: Vec<String> = Vec::new();
+    if let Some(Json::Arr(items)) = pick(req, &b, "sessionIds") {
+        for item in items {
+            let id = match item {
+                Json::Str(s) => s.clone(),
+                Json::Num(_) | Json::Bool(_) => js_string(item),
+                _ => continue,
+            };
+            if !wanted.contains(&id) {
+                wanted.push(id);
+            }
+        }
+    }
+    let group_id = pick_str_or_empty(req, &b, "groupId");
+    let group_name = pick_str_or_empty(req, &b, "name");
+    with_store(req, |store| {
+        let mut ids: Vec<String> = Vec::new();
+        for id in &wanted {
+            match store.session_exists(id) {
+                Ok(true) => ids.push(id.clone()),
+                Ok(false) => {}
+                Err(e) => return store_err(e),
+            }
+        }
+        if ids.len() < 2 {
+            return err_status(
+                400,
+                "至少选 2 个对话才能开启记忆共享（Ctrl/Shift 多选后按 Ctrl+G）",
+            );
+        }
+        let mut extracted = 0usize;
+        for id in &ids {
+            match extract_nodes(store, id) {
+                Ok(n) => extracted += n,
+                Err(e) => return e,
+            }
+        }
+        // 规整：跨对话按正文（空白折叠）去重统计，共享域节点标注来源
+        let mut seen_keys: HashSet<String> = HashSet::new();
+        let mut shared: Vec<Json> = Vec::new();
+        let mut dup = 0usize;
+        for id in &ids {
+            let nodes = match store.list_nodes_by_session(id) {
+                Ok(n) => n,
+                Err(e) => return store_err(e),
+            };
+            let source_title = session_title(store, id);
+            for n in &nodes {
+                let key = n
+                    .body
+                    .split(is_js_space)
+                    .filter(|p| !p.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                if seen_keys.contains(&key) {
+                    dup += 1;
+                } else {
+                    seen_keys.insert(key);
+                    shared.push(Json::Obj(vec![
+                        ("id".into(), Json::Str(n.id.clone())),
+                        ("title".into(), Json::Str(n.title.clone())),
+                        ("kind".into(), Json::Str(n.kind.clone())),
+                        ("layer".into(), Json::Str(n.layer.clone())),
+                        ("sessionId".into(), Json::Str(n.session_id.clone())),
+                        ("sourceTitle".into(), Json::Str(source_title.clone())),
+                    ]));
+                }
+            }
+        }
+        let now = memchain_storage::now_ms();
+        let group = Json::Obj(vec![
+            (
+                "id".into(),
+                Json::Str(if group_id.is_empty() {
+                    format!("share-{}", base36(now.max(0) as u64))
+                } else {
+                    group_id.clone()
+                }),
+            ),
+            (
+                "name".into(),
+                Json::Str(if group_name.is_empty() {
+                    "共享记忆域".to_string()
+                } else {
+                    group_name.clone()
+                }),
+            ),
+            (
+                "members".into(),
+                Json::Arr(ids.iter().cloned().map(Json::Str).collect()),
+            ),
+            ("created".into(), Json::Num(now.to_string())),
+        ]);
+        let mut groups = match kv_json_array(store, "share-groups") {
+            Ok(g) => g,
+            Err(e) => return e,
+        };
+        // 与新组有成员重叠的旧组先剔除（一个对话只属一个共享域）
+        groups.retain(|g| {
+            let members = match g.get("members") {
+                Some(Json::Arr(items)) => items,
+                _ => return true,
+            };
+            !members
+                .iter()
+                .any(|m| matches!(m, Json::Str(s) if ids.contains(s)))
+        });
+        groups.push(group.clone());
+        if let Err(e) = store.kv_set("share-groups", &Json::Arr(groups).to_line()) {
+            return store_err(e);
+        }
+        ok(vec![
+            ("group".into(), group),
+            ("extracted".into(), Json::Num(extracted.to_string())),
+            ("deduped".into(), Json::Num(dup.to_string())),
+            ("sharedNodes".into(), Json::Arr(shared)),
+        ])
+    })
+}
+
+fn handle_share_groups(req: &Json) -> Json {
+    with_store(req, |store| match store.kv_get("share-groups") {
+        Ok(Some(raw)) => match Parser::parse(&raw) {
+            Ok(groups) => ok(vec![("groups".into(), groups)]),
+            Err(e) => err_status(500, format!("share-groups 数据损坏：{e}")),
+        },
+        Ok(None) => ok(vec![("groups".into(), Json::Arr(Vec::new()))]),
+        Err(e) => store_err(e),
+    })
+}
+
+/// 删共享组（原路由 DELETE /api/share/:id，id 放顶层或 body）。
+fn handle_share_delete(req: &Json) -> Json {
+    let b = body_of(req);
+    let id = pick_str_or_empty(req, &b, "id");
+    with_store(req, |store| {
+        let mut groups = match kv_json_array(store, "share-groups") {
+            Ok(g) => g,
+            Err(e) => return e,
+        };
+        groups.retain(|g| g.get("id").and_then(|v| v.as_str()) != Some(id.as_str()));
+        match store.kv_set("share-groups", &Json::Arr(groups).to_line()) {
+            Ok(()) => ok(vec![]),
+            Err(e) => store_err(e),
+        }
+    })
+}
+
+// ----- 自动化任务（kv automation-tasks） -----
+
+fn handle_tasks_get(req: &Json) -> Json {
+    with_store(req, |store| {
+        // 原路由解析失败/非数组都回空数组，不报错
+        let tasks = match store.kv_get("automation-tasks") {
+            Ok(Some(raw)) => match Parser::parse(&raw) {
+                Ok(v @ Json::Arr(_)) => v,
+                _ => Json::Arr(Vec::new()),
+            },
+            Ok(None) => Json::Arr(Vec::new()),
+            Err(e) => return store_err(e),
+        };
+        ok(vec![("tasks".into(), tasks)])
+    })
+}
+
+fn handle_tasks_put(req: &Json) -> Json {
+    let b = body_of(req);
+    let items = match pick(req, &b, "tasks") {
+        Some(Json::Arr(items)) => items.clone(),
+        _ => return err_status(400, "缺 tasks 数组"),
+    };
+    with_store(req, |store| {
+        let now = memchain_storage::now_ms();
+        let field = |t: &Json, key: &str| -> String {
+            match t.get(key) {
+                Some(v) if truthy(v) => js_string(v),
+                _ => String::new(),
+            }
+        };
+        let mut tasks: Vec<Json> = Vec::new();
+        for t in items.iter().take(200) {
+            let title = js_slice(&field(t, "title"), 200);
+            if title.is_empty() {
+                continue;
+            }
+            let id = field(t, "id");
+            let created_at = match t.get("createdAt") {
+                Some(v) => {
+                    let n = js_number(v);
+                    if n == 0.0 || n.is_nan() {
+                        now as f64
+                    } else {
+                        n
+                    }
+                }
+                None => now as f64,
+            };
+            tasks.push(Json::Obj(vec![
+                (
+                    "id".into(),
+                    Json::Str(if id.is_empty() {
+                        format!("task-{}", base36(now.max(0) as u64))
+                    } else {
+                        id
+                    }),
+                ),
+                ("title".into(), Json::Str(title)),
+                ("rule".into(), Json::Str(js_slice(&field(t, "rule"), 100))),
+                (
+                    "enabled".into(),
+                    Json::Bool(!matches!(t.get("enabled"), Some(Json::Bool(false)))),
+                ),
+                ("createdAt".into(), json_num(created_at)),
+            ]));
+        }
+        match store.kv_set("automation-tasks", &Json::Arr(tasks.clone()).to_line()) {
+            Ok(()) => ok(vec![("tasks".into(), Json::Arr(tasks))]),
+            Err(e) => store_err(e),
+        }
+    })
+}
+
+// ----- MCP 服务器配置（kv mcp-servers，get 时 env 脱敏） -----
+
+fn handle_mcp_servers_get(req: &Json) -> Json {
+    with_store(req, |store| {
+        let servers = match kv_json_array(store, "mcp-servers") {
+            Ok(s) => s,
+            Err(e) => return e,
+        };
+        let masked: Vec<Json> = servers
+            .iter()
+            .map(|sv| {
+                let mut pairs: Vec<(String, Json)> = match sv {
+                    Json::Obj(p) => p.clone(),
+                    _ => Vec::new(),
+                };
+                let env_pairs: Vec<(String, Json)> = match sv.get("env") {
+                    Some(Json::Obj(entries)) => entries
+                        .iter()
+                        .map(|(k, v)| {
+                            let masked = if truthy(v) {
+                                format!("••••{}", js_slice_last(&js_string(v), 2))
+                            } else {
+                                String::new()
+                            };
+                            (k.clone(), Json::Str(masked))
+                        })
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                // {...sv, env} 口径：env 已存在时位置不变、值替换
+                match pairs.iter_mut().find(|(k, _)| k == "env") {
+                    Some(slot) => slot.1 = Json::Obj(env_pairs),
+                    None => pairs.push(("env".into(), Json::Obj(env_pairs))),
+                }
+                Json::Obj(pairs)
+            })
+            .collect();
+        ok(vec![("servers".into(), Json::Arr(masked))])
+    })
+}
+
+fn handle_mcp_servers_put(req: &Json) -> Json {
+    let b = body_of(req);
+    let servers = match pick(req, &b, "servers") {
+        Some(v @ Json::Arr(_)) => v.clone(),
+        _ => return err_status(400, "缺 servers 数组"),
+    };
+    let count = servers.as_arr().map(|a| a.len()).unwrap_or(0);
+    with_store(req, |store| match store.kv_set("mcp-servers", &servers.to_line()) {
+        Ok(()) => ok(vec![("count".into(), Json::Num(count.to_string()))]),
+        Err(e) => store_err(e),
+    })
+}
+
 fn handle(req: &Json) -> Json {
     let op = match req_str(req, "op") {
         Ok(op) => op,
@@ -1778,6 +2706,22 @@ fn handle(req: &Json) -> Json {
                         "state.get",
                         "state.put",
                         "memory.rebalance",
+                        "auth.code.issue",
+                        "auth.code.verify",
+                        "auth.code.revoke",
+                        "auth.register",
+                        "auth.login",
+                        "team.create",
+                        "team.join",
+                        "team.push",
+                        "team.pull",
+                        "share.organize",
+                        "share.groups",
+                        "share.delete",
+                        "tasks.get",
+                        "tasks.put",
+                        "mcp.servers.get",
+                        "mcp.servers.put",
                         "account.check",
                         "update.validate",
                         "team.code",
@@ -1810,6 +2754,22 @@ fn handle(req: &Json) -> Json {
         "state.get" => handle_state_get(req),
         "state.put" => handle_state_put(req),
         "memory.rebalance" => handle_memory_rebalance(req),
+        "auth.code.issue" => handle_auth_code_issue(req),
+        "auth.code.verify" => handle_auth_code_verify(req),
+        "auth.code.revoke" => handle_auth_code_revoke(req),
+        "auth.register" => handle_auth_register(req),
+        "auth.login" => handle_auth_login(req),
+        "team.create" => handle_team_create(req),
+        "team.join" => handle_team_join(req),
+        "team.push" => handle_team_push(req),
+        "team.pull" => handle_team_pull(req),
+        "share.organize" => handle_share_organize(req),
+        "share.groups" => handle_share_groups(req),
+        "share.delete" => handle_share_delete(req),
+        "tasks.get" => handle_tasks_get(req),
+        "tasks.put" => handle_tasks_put(req),
+        "mcp.servers.get" => handle_mcp_servers_get(req),
+        "mcp.servers.put" => handle_mcp_servers_put(req),
         "memory.search" => handle_memory_search(req),
         "prompt.optimize" => handle_prompt_optimize(req),
         "account.check" => {
@@ -1942,7 +2902,7 @@ fn handle(req: &Json) -> Json {
             }
         }
         other => err(format!(
-            "未知 op：{other}（支持 health/list/read/write/exec/memory.search/prompt.optimize/sessions.*/messages.*/nodes.*/mistakes.*）"
+            "未知 op：{other}（支持 health/list/read/write/exec/memory.search/prompt.optimize/sessions.*/messages.*/nodes.*/mistakes.*/providers.*/plugins.*/state.*/auth.*/team.*/share.*/tasks.*/mcp.*）"
         )),
     }
 }
@@ -2458,5 +3418,336 @@ mod tests {
         let v = call(r#""op":"memory.rebalance","body":{}"#.into());
         assert_eq!(v.get("satisfied"), Some(&Json::Bool(true)));
         assert_eq!(v.get("actions").unwrap().as_arr().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn data_routes_auth_team_share_tasks_mcp() {
+        let _guard = DATA_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let root = TempDir::new("data-routes3");
+        let db = root.0.join("memchain.db");
+        let mut db_json = String::new();
+        write_json_string(&db.to_string_lossy(), &mut db_json);
+        let call = |body: String| -> Json {
+            Parser::parse(&handle_line(&format!(r#"{{"dbPath":{db_json},{body}}}"#))).unwrap()
+        };
+        let is_token = |v: &Json| {
+            let t = v.get("token").unwrap().as_str().unwrap();
+            t.len() == 48 && t.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+        };
+
+        // health ops 清单含新 op
+        let v = req(r#"{"op":"health"}"#);
+        let ops: Vec<&str> = v
+            .get("ops")
+            .unwrap()
+            .as_arr()
+            .unwrap()
+            .iter()
+            .map(|o| o.as_str().unwrap())
+            .collect();
+        for op in [
+            "auth.code.issue",
+            "auth.code.verify",
+            "auth.register",
+            "auth.login",
+            "team.create",
+            "team.join",
+            "team.push",
+            "team.pull",
+            "share.organize",
+            "share.groups",
+            "tasks.get",
+            "tasks.put",
+            "mcp.servers.get",
+            "mcp.servers.put",
+        ] {
+            assert!(ops.contains(&op), "health ops 缺 {op}");
+        }
+
+        // 验证码：坏邮箱 400/bad_email、未配发信 503、发码形态、冷却 429
+        let v = call(r#""op":"auth.code.issue","body":{"email":"not-an-email"}"#.into());
+        assert_eq!(v.get("status"), Some(&Json::Num("400".into())));
+        assert_eq!(v.get("reason").unwrap().as_str().unwrap(), "bad_email");
+        let v = call(
+            r#""op":"auth.code.issue","body":{"email":"a@example.com","mailConfigured":false}"#
+                .into(),
+        );
+        assert_eq!(v.get("status"), Some(&Json::Num("503".into())));
+        assert_eq!(v.get("reason").unwrap().as_str().unwrap(), "mail_not_configured");
+        let v = call(r#""op":"auth.code.issue","body":{"email":"A@Example.com"}"#.into());
+        assert!(is_ok(&v), "{v:?}");
+        let code = v.get("code").unwrap().as_str().unwrap().to_string();
+        assert_eq!(code.len(), 6);
+        assert!(code.bytes().all(|c| c.is_ascii_digit()));
+        assert_eq!(v.get("email").unwrap().as_str().unwrap(), "a@example.com");
+        assert_eq!(v.get("expiresIn"), Some(&Json::Num("300".into())));
+        assert_eq!(v.get("cooldown"), Some(&Json::Num("60".into())));
+        let v = call(r#""op":"auth.code.issue","body":{"email":"a@example.com"}"#.into());
+        assert_eq!(v.get("status"), Some(&Json::Num("429".into())));
+        assert_eq!(v.get("reason").unwrap().as_str().unwrap(), "code_cooldown");
+        // 验码：空码 code_required、错码 code_wrong、对码一次性
+        let v = call(r#""op":"auth.code.verify","body":{"email":"a@example.com","code":""}"#.into());
+        assert_eq!(v.get("reason").unwrap().as_str().unwrap(), "code_required");
+        let v = call(
+            r#""op":"auth.code.verify","body":{"email":"a@example.com","code":"000000"}"#.into(),
+        );
+        assert_eq!(v.get("status"), Some(&Json::Num("400".into())));
+        assert_eq!(v.get("reason").unwrap().as_str().unwrap(), "code_wrong");
+        let v = call(format!(
+            r#""op":"auth.code.verify","body":{{"email":"a@example.com","code":"{code}"}}"#
+        ));
+        assert!(is_ok(&v), "{v:?}");
+        let v = call(format!(
+            r#""op":"auth.code.verify","body":{{"email":"a@example.com","code":"{code}"}}"#
+        ));
+        assert_eq!(v.get("reason").unwrap().as_str().unwrap(), "code_missing");
+        // 发信失败回滚：revoke 后码作废且可立即重发（无冷却残留）
+        let v = call(r#""op":"auth.code.issue","body":{"email":"b@example.com"}"#.into());
+        let code_b = v.get("code").unwrap().as_str().unwrap().to_string();
+        assert!(is_ok(&call(
+            r#""op":"auth.code.revoke","body":{"email":"b@example.com"}"#.into()
+        )));
+        let v = call(format!(
+            r#""op":"auth.code.verify","body":{{"email":"b@example.com","code":"{code_b}"}}"#
+        ));
+        assert_eq!(v.get("reason").unwrap().as_str().unwrap(), "code_missing");
+        assert!(is_ok(&call(
+            r#""op":"auth.code.issue","body":{"email":"b@example.com"}"#.into()
+        )));
+
+        // 注册：短密码 400、错码 400、成功落库 scrypt、重复注册 409
+        let v = call(
+            r#""op":"auth.register","body":{"email":"c@example.com","password":"123","code":"123456"}"#
+                .into(),
+        );
+        assert_eq!(v.get("status"), Some(&Json::Num("400".into())));
+        assert!(v.get("hint").unwrap().as_str().unwrap().contains("至少 6 位"));
+        let v = call(r#""op":"auth.code.issue","body":{"email":"c@example.com"}"#.into());
+        let code_c = v.get("code").unwrap().as_str().unwrap().to_string();
+        let v = call(
+            r#""op":"auth.register","body":{"email":"c@example.com","password":"secret1","code":"000000"}"#
+                .into(),
+        );
+        assert_eq!(v.get("reason").unwrap().as_str().unwrap(), "code_wrong");
+        let v = call(format!(
+            r#""op":"auth.register","body":{{"email":"C@Example.com","password":"secret1","code":"{code_c}"}}"#
+        ));
+        assert!(is_ok(&v), "{v:?}");
+        assert_eq!(v.get("email").unwrap().as_str().unwrap(), "c@example.com");
+        assert_eq!(v.get("codeVerified"), Some(&Json::Bool(true)));
+        assert!(is_token(&v));
+        let reg_token = v.get("token").unwrap().as_str().unwrap().to_string();
+        {
+            let store = Store::open(&db).unwrap();
+            let acc = store.get_account("c@example.com").unwrap().unwrap();
+            assert_eq!(acc.pass_hash.len(), 64);
+            assert_eq!(acc.salt.len(), 16);
+            assert_eq!(
+                memchain_account::hash_password("secret1", &acc.salt),
+                acc.pass_hash,
+                "落库哈希须与 sidecar scrypt 口径一致"
+            );
+        }
+        let v = call(
+            r#""op":"auth.register","body":{"email":"c@example.com","password":"secret1","code":"123456"}"#
+                .into(),
+        );
+        assert_eq!(v.get("status"), Some(&Json::Num("409".into())));
+        // 未配发信注册 503 且不消费验证码：配好后同码仍可注册
+        let v = call(r#""op":"auth.code.issue","body":{"email":"d@example.com"}"#.into());
+        let code_d = v.get("code").unwrap().as_str().unwrap().to_string();
+        let v = call(format!(
+            r#""op":"auth.register","body":{{"email":"d@example.com","password":"secret2","code":"{code_d}","mailConfigured":false}}"#
+        ));
+        assert_eq!(v.get("status"), Some(&Json::Num("503".into())));
+        let v = call(format!(
+            r#""op":"auth.register","body":{{"email":"d@example.com","password":"secret2","code":"{code_d}"}}"#
+        ));
+        assert!(is_ok(&v), "503 不应消费验证码：{v:?}");
+
+        // 登录：未注册 404、错密 401、成功发新 token
+        let v = call(
+            r#""op":"auth.login","body":{"email":"nobody@example.com","password":"secret1"}"#.into(),
+        );
+        assert_eq!(v.get("status"), Some(&Json::Num("404".into())));
+        let v = call(
+            r#""op":"auth.login","body":{"email":"c@example.com","password":"wrong-pass"}"#.into(),
+        );
+        assert_eq!(v.get("status"), Some(&Json::Num("401".into())));
+        let v = call(
+            r#""op":"auth.login","body":{"email":"c@example.com","password":"secret1"}"#.into(),
+        );
+        assert!(is_ok(&v), "{v:?}");
+        assert!(is_token(&v));
+        assert_ne!(v.get("token").unwrap().as_str().unwrap(), reg_token);
+
+        // 团队：建房落 kv、加入/推送/拉取口径、错码 404 文案区分
+        let v = call(r#""op":"team.create","body":{}"#.into());
+        assert!(is_ok(&v), "{v:?}");
+        let room_code = v.get("code").unwrap().as_str().unwrap().to_string();
+        assert_eq!(room_code.len(), 6);
+        assert!(v.get("hint").unwrap().as_str().unwrap().contains("邀请码"));
+        {
+            let store = Store::open(&db).unwrap();
+            let kv = store.kv_get("team-room").unwrap().unwrap();
+            let parsed = Parser::parse(&kv).unwrap();
+            assert_eq!(parsed.get("code").unwrap().as_str().unwrap(), room_code);
+            assert_eq!(parsed.get("role").unwrap().as_str().unwrap(), "captain");
+        }
+        let v = call(r#""op":"team.join","body":{"code":"000000","memberId":"m1"}"#.into());
+        assert_eq!(v.get("status"), Some(&Json::Num("404".into())));
+        assert!(v.get("hint").unwrap().as_str().unwrap().contains("邀请码不对"));
+        let v = call(format!(
+            r#""op":"team.join","body":{{"code":"{room_code}","memberId":"m1"}}"#
+        ));
+        assert!(is_ok(&v), "{v:?}");
+        assert_eq!(v.get("seq"), Some(&Json::Num("1".into())));
+        assert_eq!(v.get("members").unwrap().as_arr().unwrap().len(), 1);
+        let v = call(format!(r#""op":"team.join","body":{{"code":"{room_code}"}}"#));
+        assert!(v
+            .get("memberId")
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .starts_with("s-"));
+        assert_eq!(v.get("members").unwrap().as_arr().unwrap().len(), 2);
+        assert_eq!(v.get("seq"), Some(&Json::Num("2".into())));
+        let v = call(format!(
+            r#""op":"team.push","body":{{"code":"{room_code}","type":"message","memberId":"m1","payload":{{"text":"你好"}}}}"#
+        ));
+        assert_eq!(v.get("seq"), Some(&Json::Num("3".into())));
+        let v = call(format!(r#""op":"team.push","body":{{"code":"{room_code}"}}"#));
+        assert_eq!(v.get("seq"), Some(&Json::Num("4".into())));
+        let v = call(r#""op":"team.push","body":{"code":"000000"}"#.into());
+        assert_eq!(v.get("status"), Some(&Json::Num("404".into())));
+        assert_eq!(v.get("hint").unwrap().as_str().unwrap(), "房间不存在");
+        // pull：since 增量、事件键缺席口径、state 镜像、NaN since
+        let v = call(format!(
+            r#""op":"team.pull","body":{{"code":"{room_code}","since":2}}"#
+        ));
+        assert!(is_ok(&v), "{v:?}");
+        assert_eq!(v.get("seq"), Some(&Json::Num("4".into())));
+        assert_eq!(v.get("state"), Some(&Json::Null));
+        let events = v.get("events").unwrap().as_arr().unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].get("type").unwrap().as_str().unwrap(), "message");
+        assert_eq!(events[0].get("memberId").unwrap().as_str().unwrap(), "m1");
+        assert_eq!(
+            events[0].get("payload").unwrap().get("text").unwrap().as_str().unwrap(),
+            "你好"
+        );
+        assert_eq!(events[1].get("type").unwrap().as_str().unwrap(), "message");
+        assert!(events[1].get("memberId").is_none(), "未带 memberId 不出键");
+        assert!(events[1].get("payload").is_none(), "未带 payload 不出键");
+        assert!(is_ok(&call(
+            r#""op":"state.put","body":{"state":{"sessions":[]}}"#.into()
+        )));
+        let v = call(format!(
+            r#""op":"team.pull","code":"{room_code}","since":"abc""#
+        ));
+        assert!(is_ok(&v), "顶层 code/since 亦认：{v:?}");
+        assert_eq!(v.get("events").unwrap().as_arr().unwrap().len(), 0);
+        assert!(v.get("state").unwrap().get("sessions").is_some());
+        let v = call(r#""op":"team.pull","body":{"code":"000000"}"#.into());
+        assert_eq!(v.get("status"), Some(&Json::Num("404".into())));
+
+        // 共享域：提炼+跨对话去重+组落 kv、少于 2 个 400、删组
+        assert!(is_ok(&call(
+            r#""op":"sessions.create","body":{"id":"sh1","title":"青岚会话"}"#.into()
+        )));
+        assert!(is_ok(&call(
+            r#""op":"sessions.create","body":{"id":"sh2","title":"雾桥会话"}"#.into()
+        )));
+        let shared_text = "青岚计划的预算是三千五百元，负责人是陈晓峰，下周三联调。";
+        for sid in ["sh1", "sh2"] {
+            assert!(is_ok(&call(format!(
+                r#""op":"messages.post","sessionId":"{sid}","body":{{"role":"user","text":"{shared_text}"}}"#
+            ))));
+        }
+        assert!(is_ok(&call(
+            r#""op":"messages.post","sessionId":"sh2","body":{"role":"user","text":"雾桥方案的地点在报告厅，截止日期是下周五。"}"#
+                .into()
+        )));
+        let v = call(
+            r#""op":"share.organize","body":{"sessionIds":["sh1"],"name":"x"}"#.into(),
+        );
+        assert_eq!(v.get("status"), Some(&Json::Num("400".into())));
+        let v = call(
+            r#""op":"share.organize","body":{"sessionIds":["sh1","sh2","sh1","nope"],"name":"测试共享域"}"#
+                .into(),
+        );
+        assert!(is_ok(&v), "{v:?}");
+        let group = v.get("group").unwrap().clone();
+        assert_eq!(group.get("name").unwrap().as_str().unwrap(), "测试共享域");
+        assert_eq!(group.get("members").unwrap().as_arr().unwrap().len(), 2);
+        assert!(
+            v.get("extracted").unwrap().as_f64().unwrap() >= 2.0,
+            "应提炼出节点：{v:?}"
+        );
+        assert!(
+            v.get("deduped").unwrap().as_f64().unwrap() >= 1.0,
+            "相同正文跨对话去重：{v:?}"
+        );
+        let shared = v.get("sharedNodes").unwrap().as_arr().unwrap();
+        assert!(shared
+            .iter()
+            .any(|n| n.get("sourceTitle").unwrap().as_str() == Some("青岚会话")));
+        let group_id = group.get("id").unwrap().as_str().unwrap().to_string();
+        let v = call(r#""op":"share.groups""#.into());
+        assert_eq!(v.get("groups").unwrap().as_arr().unwrap().len(), 1);
+        assert!(is_ok(&call(format!(
+            r#""op":"share.delete","id":"{group_id}""#
+        ))));
+        let v = call(r#""op":"share.groups""#.into());
+        assert_eq!(v.get("groups").unwrap().as_arr().unwrap().len(), 0);
+
+        // 任务：空读、缺数组 400、归一化（滤空标题/enabled/createdAt）
+        let v = call(r#""op":"tasks.get""#.into());
+        assert_eq!(v.get("tasks").unwrap().as_arr().unwrap().len(), 0);
+        let v = call(r#""op":"tasks.put","body":{}"#.into());
+        assert_eq!(v.get("status"), Some(&Json::Num("400".into())));
+        let v = call(
+            r#""op":"tasks.put","body":{"tasks":[{"title":"每日复盘","rule":"每天21点","enabled":false,"createdAt":123},{"title":""},{"id":"t2","title":"周报","createdAt":"abc"}]}"#
+                .into(),
+        );
+        assert!(is_ok(&v), "{v:?}");
+        let tasks = v.get("tasks").unwrap().as_arr().unwrap();
+        assert_eq!(tasks.len(), 2);
+        assert!(tasks[0].get("id").unwrap().as_str().unwrap().starts_with("task-"));
+        assert_eq!(tasks[0].get("enabled"), Some(&Json::Bool(false)));
+        assert_eq!(tasks[0].get("createdAt"), Some(&Json::Num("123".into())));
+        assert_eq!(tasks[1].get("id").unwrap().as_str().unwrap(), "t2");
+        assert_eq!(tasks[1].get("enabled"), Some(&Json::Bool(true)));
+        assert!(tasks[1].get("createdAt").unwrap().as_f64().unwrap() > 0.0);
+        let v = call(r#""op":"tasks.get""#.into());
+        assert_eq!(v.get("tasks").unwrap().as_arr().unwrap().len(), 2);
+
+        // MCP：缺数组 400、put 原样落 kv、get env 脱敏
+        let v = call(r#""op":"mcp.servers.get""#.into());
+        assert_eq!(v.get("servers").unwrap().as_arr().unwrap().len(), 0);
+        let v = call(r#""op":"mcp.servers.put","body":{}"#.into());
+        assert_eq!(v.get("status"), Some(&Json::Num("400".into())));
+        let v = call(
+            r#""op":"mcp.servers.put","body":{"servers":[{"name":"fs","command":"npx","env":{"API_KEY":"secret-ab","EMPTY":""}}]}"#
+                .into(),
+        );
+        assert!(is_ok(&v), "{v:?}");
+        assert_eq!(v.get("count"), Some(&Json::Num("1".into())));
+        let v = call(r#""op":"mcp.servers.get""#.into());
+        let sv = &v.get("servers").unwrap().as_arr().unwrap()[0];
+        assert_eq!(sv.get("name").unwrap().as_str().unwrap(), "fs");
+        assert_eq!(
+            sv.get("env").unwrap().get("API_KEY").unwrap().as_str().unwrap(),
+            "••••ab"
+        );
+        assert_eq!(
+            sv.get("env").unwrap().get("EMPTY").unwrap().as_str().unwrap(),
+            ""
+        );
+        {
+            let store = Store::open(&db).unwrap();
+            let raw = store.kv_get("mcp-servers").unwrap().unwrap();
+            assert!(raw.contains("secret-ab"), "put 原样落 kv（原路由口径）");
+        }
     }
 }
