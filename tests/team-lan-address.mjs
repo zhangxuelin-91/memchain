@@ -1,16 +1,17 @@
-// 团队局域网队长地址：
+// 团队局域网队长地址 · 纯逻辑镜像段（保留 JS，理由见下）：
 // A sidecar [lan] 镜像纯逻辑（与 Rust memchain-team lan 同用例表）
 // B 前端 api.ts normalizeCaptainUrl 镜像（同 Rust 用例表）+
 //   teamLanAddress 客户端契约 + 坏队长地址本机拦截
-// C 真起 sidecar：lan-address 形状/实际端口/查不到 ipconfig 指引，
-//   非本机请求门禁（只放行 team join/pull，其余 403）
-import { execFileSync, spawn } from 'node:child_process';
+// 原 C 段（真起 sidecar：lan-address 形状/实际端口/查不到
+// ipconfig 指引，非本机请求门禁只放行 team join/pull 其余
+// 403）已等价迁移到 memchain-core/tests/team_lan.rs 并从
+// 本文件删除，避免双份维护。A/B 段被测对象就是 sidecar JS
+// 镜像与前端 TS 本身（抽 [lan] 段真跑、tsc 编译 api.ts
+// 打桩 fetch 真跑），Rust 测原版/副本抓不到镜像漂移，故
+// 如实保留 JS，不弱化不断言。运行：node tests/team-lan-address.mjs
+import { execFileSync } from 'node:child_process';
 import { createRequire } from 'node:module';
-import {
-  mkdtempSync, readFileSync, rmSync, symlinkSync,
-} from 'node:fs';
-import net from 'node:net';
-import { networkInterfaces } from 'node:os';
+import { readFileSync, rmSync, symlinkSync } from 'node:fs';
 import { join } from 'node:path';
 
 const ROOT = process.env.HOME + '/workspace/agent-memory-app/memchain';
@@ -19,8 +20,6 @@ const check = (n, ok, d = '') => {
   console.log(`${ok ? 'PASS' : 'FAIL'}  ${n}${d ? '  :: ' + d : ''}`);
   ok ? pass++ : fail++;
 };
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const realFetch = globalThis.fetch;
 
 // ---------- A. sidecar [lan] 镜像 ----------
 const serverSrc = readFileSync(join(ROOT, 'sidecar/server.mjs'), 'utf8');
@@ -153,111 +152,6 @@ const api = createRequire(`${ROOT}/app/package.json`)(`${outDir}/api.js`);
     err instanceof api.ApiError && /队长机地址不对/.test(err.message)
       && !mirrorFetched,
     String(err && err.message));
-}
-
-// ---------- C. 真 sidecar ----------
-globalThis.fetch = realFetch;
-const freePort = () => new Promise((res, rej) => {
-  const s = net.createServer();
-  s.once('error', rej);
-  s.listen(0, '127.0.0.1', () => {
-    const p = s.address().port;
-    s.close(() => res(p));
-  });
-});
-const port = await freePort();
-const tmp = mkdtempSync('/tmp/mc-team-lan-srv-');
-const srv = spawn('node', [join(ROOT, 'sidecar/server.mjs')], {
-  env: {
-    ...process.env,
-    MEMCHAIN_PORT: String(port),
-    MEMCHAIN_DATA_DIR: join(tmp, 'data'),
-    MEMCHAIN_WORKSPACE: join(tmp, 'ws'),
-    MEMCHAIN_DISABLE_UPDATE: '1',
-  },
-  stdio: 'ignore',
-});
-try {
-  const base = `http://127.0.0.1:${port}`;
-  let info = null;
-  for (let i = 0; i < 80 && !info; i++) {
-    try {
-      const r = await fetch(`${base}/api/team/lan-address`,
-        { signal: AbortSignal.timeout(2000) });
-      if (r.ok) info = await r.json();
-    } catch { /* 还没起来 */ }
-    if (!info) await sleep(150);
-  }
-  check('GET /api/team/lan-address 本机可达', !!info && info.ok === true,
-    JSON.stringify(info));
-  if (info) {
-    const privateRe = /^http:\/\/(192\.168\.\d+\.\d+|10\.\d+\.\d+\.\d+|172\.(1[6-9]|2\d|3[01])\.\d+\.\d+):\d+$/;
-    check('urls 全是私有 IPv4 且带实际端口',
-      info.port === port
-        && info.urls.every((u) => privateRe.test(u)
-          && u.endsWith(`:${port}`))
-        && info.addresses.every((a) => info.urls.includes(a.url)),
-      JSON.stringify(info));
-    check('查不到时 hint 给 ipconfig 指引（有地址时 hint 为空）',
-      (info.urls?.length ?? 0) > 0 ? info.hint === ''
-        : /ipconfig/.test(info.hint) && info.hint.includes(String(port)),
-      info.hint);
-  }
-
-  // 非本机视角：用本机非回环 IPv4 连自己，remoteAddress 非回环
-  const lanIp = Object.values(networkInterfaces()).flat()
-    .find((a) => a && a.family === 'IPv4' && !a.internal)?.address;
-  // 某些沙箱 VM 拦截非回环 TCP（连本机 LAN IP 也被策略挡），
-  // 那时门禁集成测如实 SKIP，纯逻辑判定已在 A 段验过
-  let lanReachable = !!lanIp;
-  if (lanIp) {
-    try {
-      await fetch(`http://${lanIp}:${port}/api/health`,
-        { signal: AbortSignal.timeout(5000) });
-    } catch { lanReachable = false; }
-  }
-  if (!lanReachable) {
-    console.log('SKIP  非回环 TCP 不可达（沙箱策略/无 LAN IP），'
-      + '局域网门禁集成测跳过（纯逻辑已验）');
-  } else {
-    const lanBase = `http://${lanIp}:${port}`;
-    const health = await fetch(`${lanBase}/api/health`,
-      { signal: AbortSignal.timeout(5000) });
-    const healthBody = await health.json().catch(() => ({}));
-    check('局域网请求 health 被门禁 403',
-      health.status === 403 && healthBody.reason === 'lan_forbidden',
-      `status=${health.status} ${JSON.stringify(healthBody)}`);
-    const sessions = await fetch(`${lanBase}/api/sessions`,
-      { signal: AbortSignal.timeout(5000) });
-    check('局域网请求 sessions 被门禁 403', sessions.status === 403,
-      `status=${sessions.status}`);
-    const lanAddr = await fetch(`${lanBase}/api/team/lan-address`,
-      { signal: AbortSignal.timeout(5000) });
-    check('局域网请求 lan-address 被门禁 403', lanAddr.status === 403,
-      `status=${lanAddr.status}`);
-    const pull = await fetch(`${lanBase}/api/team/pull?code=000000&since=0`,
-      { signal: AbortSignal.timeout(5000) });
-    const pullBody = await pull.json().catch(() => ({}));
-    check('局域网 team pull 放行到 core（邀请码把关，非门禁 403）',
-      pullBody.reason !== 'lan_forbidden',
-      `status=${pull.status} ${JSON.stringify(pullBody).slice(0, 120)}`);
-    const joinR = await fetch(`${lanBase}/api/team/join`, {
-      method: 'POST',
-      headers: {
-        'content-type': 'application/json', 'x-memchain-client': '1',
-      },
-      body: JSON.stringify({ code: '000000', memberId: 'lan-test' }),
-      signal: AbortSignal.timeout(5000),
-    });
-    const joinBody = await joinR.json().catch(() => ({}));
-    check('局域网 team join 放行到 core（邀请码把关，非门禁 403）',
-      joinBody.reason !== 'lan_forbidden',
-      `status=${joinR.status} ${JSON.stringify(joinBody).slice(0, 120)}`);
-  }
-} finally {
-  srv.kill();
-  await sleep(300);
-  rmSync(tmp, { recursive: true, force: true });
 }
 
 console.log(`\n${pass} passed, ${fail} failed`);

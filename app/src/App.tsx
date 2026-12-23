@@ -373,7 +373,7 @@ export default function App() {
     } catch { /* 触发行已消失就算了 */ }
   };
   const closeCtxMenu = () => { setCtxMenu(null); restoreMenuFocus(); };
-  const closeBulkMenu = () => { setBulkMenu(null); restoreMenuFocus(); };
+  const closeBulkMenu = () => { setBulkMenu(null); setBulkDissolveArmed(false); restoreMenuFocus(); };
   useEffect(() => {
     if (!ctxMenu && !bulkMenu) return;
     document.querySelector<HTMLElement>('.ctxmenu.show button')?.focus();
@@ -393,6 +393,23 @@ export default function App() {
     () => readDismissedInstaller());
   // 小屏抽屉：左栏 ≤720px、右栏 ≤1080px，顶栏按钮开、遮罩/Esc 关
   const [drawer, setDrawer] = useState<'left' | 'right' | null>(null);
+  // 面板/控制台常驻挂载（打开过才挂）：关掉再打开不丢加入团队的
+  // 地址邀请码、插件/MCP 草稿、节点编辑草稿；隐藏时不挡界面
+  const [visitedPanels, setVisitedPanels] = useState<Set<string>>(new Set());
+  const [consoleVisited, setConsoleVisited] = useState(false);
+  const [shareDissolveArmed, setShareDissolveArmed] = useState(false);
+  const [bulkDissolveArmed, setBulkDissolveArmed] = useState(false);
+  // 渲染期登记，打开当帧就挂载不闪空白
+  if (s.panel && !visitedPanels.has(s.panel)) {
+    setVisitedPanels(new Set(visitedPanels).add(s.panel));
+  }
+  if (s.consoleOpen && !consoleVisited) setConsoleVisited(true);
+  useEffect(() => {
+    if (s.panel) return;
+    // 关面板时焦点若还在面板内先失焦，隐藏输入框不吃后续 Esc
+    const el = document.activeElement as HTMLElement | null;
+    if (el?.closest('.panel-modal')) el.blur();
+  }, [s.panel]);
   useEffect(() => {
     if (!drawer) return;
     const onKey = (e: KeyboardEvent) => {
@@ -1099,8 +1116,9 @@ export default function App() {
           }}
         />
       </main>
-      {s.consoleOpen && (
+      {consoleVisited && (
         <ChainConsole
+          open={s.consoleOpen}
           nodes={nodes}
           models={s.models}
           selectedId={s.selectedNodeId}
@@ -1146,8 +1164,11 @@ export default function App() {
         {settingsChildren}
       </SettingsModal>
 
-      {s.panel && (
-        <div className="mask show" onClick={() => s.setPanel(null)}>
+      {visitedPanels.size > 0 && (
+        <div
+          className="mask show" hidden={!s.panel} aria-hidden={!s.panel}
+          onClick={() => s.setPanel(null)}
+        >
           <div className="modal panel-modal" onClick={(e) => e.stopPropagation()}>
             <div style={{ display: 'flex', alignItems: 'center' }}>
               <h2 style={{ flex: 1 }}>
@@ -1159,9 +1180,15 @@ export default function App() {
                 onClick={() => s.setPanel(null)}
               >{IconClose}</button>
             </div>
-            {s.panel === 'team' && <TeamPanel />}
-            {s.panel === 'plugins' && <PluginsPanel />}
-            {s.panel === 'multi' && <MultiPanel />}
+            {visitedPanels.has('team') && (
+              <div className="panel-page" hidden={s.panel !== 'team'}><TeamPanel /></div>
+            )}
+            {visitedPanels.has('plugins') && (
+              <div className="panel-page" hidden={s.panel !== 'plugins'}><PluginsPanel /></div>
+            )}
+            {visitedPanels.has('multi') && (
+              <div className="panel-page" hidden={s.panel !== 'multi'}><MultiPanel /></div>
+            )}
           </div>
         </div>
       )}
@@ -1355,6 +1382,11 @@ export default function App() {
             {s.shareGroups.some((g) =>
               g.members.some((id) => selectedIds.includes(id))) && (
               <button onClick={() => {
+                if (!bulkDissolveArmed) {
+                  setBulkDissolveArmed(true);
+                  return;
+                }
+                setBulkDissolveArmed(false);
                 closeBulkMenu();
                 const groups = s.shareGroups.filter((g) =>
                   g.members.some((id) => selectedIds.includes(id)));
@@ -1363,7 +1395,8 @@ export default function App() {
                   setSelectedIds([]);
                 })();
               }}>
-                <span className="ic">{IconChain}</span>解除这些对话的共享
+                <span className="ic">{IconChain}</span>
+                {bulkDissolveArmed ? '确认解除共享（不能撤销）' : '解除这些对话的共享'}
               </button>
             )}
             <hr />
@@ -1425,7 +1458,7 @@ export default function App() {
         const members = (group?.members ?? [])
           .map((id) => s.sessions.find((x) => x.id === id)).filter(Boolean);
         return (
-          <div className="mc-dlg" onClick={() => setSharePanel(null)}>
+          <div className="mc-dlg" onClick={() => { setShareDissolveArmed(false); setSharePanel(null); }}>
             <div className="mc-card v39-modal" onClick={(e) => e.stopPropagation()}>
               <h3>共享 · {group?.name ?? '共享记忆域'}</h3>
               <p style={{ color: 'var(--muted)', fontSize: 12.5, lineHeight: 1.7 }}>
@@ -1462,11 +1495,20 @@ export default function App() {
               <div className="mc-btns">
                 <button className="mc-cancel" style={{ color: '#c62f3b' }}
                   onClick={() => {
+                    if (!shareDissolveArmed) {
+                      setShareDissolveArmed(true);
+                      s.showNotice('再点一次「确认解除共享」才会解除，成员对话不再互相召回记忆');
+                      return;
+                    }
                     const id = sharePanel.groupId;
+                    setShareDissolveArmed(false);
                     setSharePanel(null);
                     void s.dissolveShare(id);
-                  }}>解除共享</button>
-                <button className="mc-ok" onClick={() => setSharePanel(null)}>完成</button>
+                  }}>{shareDissolveArmed ? '确认解除共享' : '解除共享'}</button>
+                <button className="mc-ok" onClick={() => {
+                  setShareDissolveArmed(false);
+                  setSharePanel(null);
+                }}>完成</button>
               </div>
             </div>
           </div>

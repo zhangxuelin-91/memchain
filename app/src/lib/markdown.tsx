@@ -91,7 +91,10 @@ function renderList(items: ListItem[], keyPrefix: string): ReactNode {
         lis.push(
           <li key={`${keyPrefix}-li${i}`}>
             {it.checked !== undefined && (
-              <input type="checkbox" checked={it.checked} readOnly />
+              <input
+                type="checkbox" checked={it.checked} disabled
+                title="回复里的任务清单（只读展示，不能勾选）"
+              />
             )}
             {renderInline(it.text, `${keyPrefix}-li${i}`)}
             {children}

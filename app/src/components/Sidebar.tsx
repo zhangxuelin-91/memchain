@@ -197,7 +197,7 @@ export default function Sidebar({
     <aside id="left" className={`${rail ? 'rail' : ''}${drawerOpen ? ' open' : ''}`}>
       <div className="scroll">
         <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-          <button className="new-btn" id="newBtn" style={{ flex: 1 }} onClick={onNew}>
+          <button className="new-btn" id="newBtn" style={{ flex: 1 }} title="新建对话" aria-label="新建对话" onClick={onNew}>
             ＋ <span>新建对话</span>
           </button>
           <button
@@ -209,7 +209,7 @@ export default function Sidebar({
         <div style={{ marginTop: 14 }}>
           <div
             className="navrow" data-panel="team" role="button" tabIndex={0}
-            aria-label="团队协作"
+            aria-label="团队协作" title="团队协作"
             onClick={() => onOpenPanel?.('team')}
             onKeyDown={keyActivate(() => onOpenPanel?.('team'))}
           >
@@ -218,7 +218,7 @@ export default function Sidebar({
           </div>
           <div
             className="navrow" data-panel="plugins" role="button" tabIndex={0}
-            aria-label="插件"
+            aria-label="插件" title="插件"
             onClick={() => onOpenPanel?.('plugins')}
             onKeyDown={keyActivate(() => onOpenPanel?.('plugins'))}
           >
@@ -226,7 +226,7 @@ export default function Sidebar({
           </div>
           <div
             className="navrow" data-panel="multi" role="button" tabIndex={0}
-            aria-label="多智能体协同"
+            aria-label="多智能体协同" title="多智能体协同"
             onClick={() => onOpenPanel?.('multi')}
             onKeyDown={keyActivate(() => onOpenPanel?.('multi'))}
           >

@@ -306,6 +306,20 @@ export default function Composer(p: ComposerProps) {
   const slashList = text.startsWith('/') && !text.includes(' ')
     && slashDismissed !== text
     ? SLASH_CMDS.filter(([c]) => c.startsWith(text)) : [];
+  // 斜杠/@ 菜单点到输入框与菜单之外就收起：不然菜单一直浮在
+  // 对话区上方挡内容，Esc 又只在输入框聚焦时才管用
+  const menusOpen = slashList.length > 0 || atQuery !== null;
+  useEffect(() => {
+    if (!menusOpen) return;
+    const onDown = (e: PointerEvent) => {
+      const el = e.target as HTMLElement;
+      if (el === inputRef.current || el.closest('.slash')) return;
+      setSlashDismissed(textRef.current);
+      setAtQuery(null);
+    };
+    document.addEventListener('pointerdown', onDown);
+    return () => document.removeEventListener('pointerdown', onDown);
+  }, [menusOpen]);
   const runSlash = (cmd: string) => {
     setText('');
     if (cmd === '/model') openMenu('model');

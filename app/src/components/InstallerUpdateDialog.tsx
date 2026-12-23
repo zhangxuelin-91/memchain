@@ -74,7 +74,7 @@ export default function InstallerUpdateDialog({ installer, current, onLater, onN
         )}
         <div className="mc-btns">
           <button
-            className="mc-cancel" disabled={busy}
+            className="mc-cancel" autoFocus disabled={busy}
             onClick={() => onLater(installer.version)}
           >稍后</button>
           <button

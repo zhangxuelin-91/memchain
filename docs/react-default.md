@@ -54,7 +54,7 @@
 5. **MCP/Skill 作用域编辑形态**：单文件是可视化开关面板；React 现为右键菜单逗号文本
    输入 + 右栏展示。功能等价、形态较糙，可在切默认后迭代为开关面板。
 6. **真机未验**：本轮只做了 `npm run build`、产物静态冒烟与
-   `tests/react-gaps-contract.mjs`（35 pass）。Windows 壳内圆点/缩放/托盘/热更新、
+   `tests/react-gaps-contract.mjs` 纯逻辑段（7 pass）+ `memchain-core/tests/contracts.rs` HTTP 段（28 项）。Windows 壳内圆点/缩放/托盘/热更新、
    语音在 WebView2 的可用性，仍以 Avery 电脑实测为准，不因切默认自动成立。
 
 ## 4. 切默认步骤（执行时逐项做，本文未执行）

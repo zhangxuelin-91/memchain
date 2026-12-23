@@ -67,6 +67,8 @@ export default function ProviderSettings() {
     setBusy(null);
   };
   const [deleteId, setDeleteId] = useState<string | null>(null);
+  // 取消表单的二次确认：有未保存输入时第一下只提醒，不直接丢草稿
+  const [cancelArmed, setCancelArmed] = useState(false);
   const formRef = useRef<HTMLDivElement>(null);
   const formOpenRef = useRef(false);
   // 表单开在已添加卡片列表下方：提供商多时点「编辑/添加」
@@ -90,13 +92,16 @@ export default function ProviderSettings() {
   const [error, setError] = useState<string | null>(null);
 
   const offline = s.conn !== 'online';
-  const set = (patch: Partial<FormState>) =>
+  const set = (patch: Partial<FormState>) => {
+    setCancelArmed(false);
     setForm((f) => (f ? { ...f, ...patch } : f));
+  };
 
   // 打开表单时的输入基线：与当前签名不同 = 有未保存输入，
   // 关闭设置前由守卫注册表拦下确认；保存成功表单关闭即清 dirty
   const formBaseline = useRef('');
   const openForm = (mode: 'catalog' | 'custom') => {
+    setCancelArmed(false);
     setError(null);
     setConn(null);
     setShowKey(false);
@@ -106,6 +111,7 @@ export default function ProviderSettings() {
   };
 
   const openEdit = (p: Provider, keep?: Partial<FormState>) => {
+    setCancelArmed(false);
     setError(null);
     setConn(null);
     setShowKey(false);
@@ -134,6 +140,7 @@ export default function ProviderSettings() {
   // 取消永远可点：请求在途也不把用户锁在表单里。在途结果靠序号作废，
   // 保存若已发出仍会落库并以通知如实告知，不会关掉之后新开的表单。
   const closeForm = () => {
+    setCancelArmed(false);
     reqSeq.current++;
     releaseBusy();
     setForm(null);
@@ -601,7 +608,18 @@ export default function ProviderSettings() {
           </div>
           {error && <div className="form-err" role="alert">{error}</div>}
           <div className="mp-foot">
-            <button className="btn-line" onClick={closeForm}>取消</button>
+            <button
+              className="btn-line"
+              onClick={() => {
+                const dirty = formSig(form) !== formBaseline.current;
+                if (dirty && !cancelArmed) {
+                  setCancelArmed(true);
+                  setError('表单里有未保存的输入，再点一次「确认放弃」才会丢弃；想保留就点保存。');
+                  return;
+                }
+                closeForm();
+              }}
+            >{cancelArmed ? '确认放弃（丢弃输入）' : '取消'}</button>
             <button
               className="btn-black" disabled={busy !== null}
               onClick={() => void doSave()}

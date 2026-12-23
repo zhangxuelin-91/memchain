@@ -517,6 +517,8 @@ export function GraphCanvas({ nodes, selectedId, onSelect }: {
 }
 
 export interface ChainConsoleProps {
+  /** 关闭时常驻挂载但隐藏：节点编辑草稿/Hint/语义指令不因返回对话丢失 */
+  open?: boolean;
   nodes: MemoryNode[];
   models: ModelOption[];
   selectedId?: string | null;
@@ -555,7 +557,7 @@ export default function ChainConsole(p: ChainConsoleProps) {
       return;
     }
     p.onBack?.();
-  }, { enabled: !tableOpen, capture: true });
+  }, { enabled: p.open !== false && !tableOpen, capture: true });
   // 节点编辑草稿按节点存：改到一半点别的节点再回来，
   // 未保存改动还在，不无声丢弃（保存成功后清该节点草稿）
   type NodeDraft = { id: string; title: string; body: string; kind: string };
@@ -567,6 +569,11 @@ export default function ChainConsole(p: ChainConsoleProps) {
   const mistakes = p.nodes.filter((n) => n.mistake || n.kind.includes('记错'));
   const tagOf = tagIndexMap(p.nodes);
   /** 点任意节点（图谱/树/Hints/记错本/Log）都同步切到 Detail 页签看该节点 */
+  useEffect(() => {
+    if (p.open !== false) return;
+    const el = document.activeElement as HTMLElement | null;
+    if (el?.closest('#graphWrap')) el.blur();
+  }, [p.open]);
   const selectNode = (id: string) => {
     p.onSelectNode?.(id);
     setSideTab('detail');
@@ -625,7 +632,7 @@ export default function ChainConsole(p: ChainConsoleProps) {
 
   return (
     <>
-    <div id="graphWrap" className="show">
+    <div id="graphWrap" className={p.open === false ? undefined : 'show'} aria-hidden={p.open === false}>
       <div id="graphBar">
         <button className="chip-btn" onClick={p.onBack}>← 返回对话</button>
         <span className="gt ic-inline">{IconChain} {p.sessionTitle ? `${p.sessionTitle} · ` : ''}链式记忆控制台</span>
@@ -751,6 +758,21 @@ export default function ChainConsole(p: ChainConsoleProps) {
                         title={editDirty ? undefined : '没有改动，不用保存'}
                         onClick={() => void saveEdit()}
                       >{busy ? '处理中…' : editDirty ? '保存改动（未保存）' : '已保存'}</button>
+                      {editDirty && (
+                        <button
+                          className="btn ghost" style={{ padding: 11 }}
+                          disabled={busy}
+                          title="丢弃未保存的编辑，恢复节点原内容"
+                          onClick={() => {
+                            setEditDrafts((prev) => {
+                              const next = { ...prev };
+                              delete next[sel.id];
+                              return next;
+                            });
+                            setEditError(null);
+                          }}
+                        >放弃改动</button>
+                      )}
                       <button
                         className="btn ghost" style={{ padding: 11 }}
                         disabled={busy}
@@ -890,7 +912,7 @@ export default function ChainConsole(p: ChainConsoleProps) {
         </div>
       </div>
     </div>
-    {tableOpen && (
+    {tableOpen && p.open !== false && (
       <NodeTableModal nodes={p.nodes} onClose={() => setTableOpen(false)} />
     )}
     </>

@@ -283,18 +283,18 @@ export function TasksPane() {
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const busyRef = useRef(false);
 
+  const loadTasks = useCallback(() => {
+    if (busyRef.current) return; // 保存中不被轮询旧数据盖回去
+    void api.listTasks().then((list) => { setTasks(list); setError(null); })
+      .catch((e) => setError(`任务没读出来：${errText(e)}，点下方重新读取再试`));
+  }, []);
   useEffect(() => {
     if (s.conn !== 'online') return;
-    const load = () => {
-      if (busyRef.current) return; // 保存中不被轮询旧数据盖回去
-      void api.listTasks().then(setTasks)
-        .catch((e) => setError(`任务没读出来：${errText(e)}`));
-    };
-    void load();
+    loadTasks();
     // 调度器触发后 lastRunAt/nextRunAt 会变，停留本页时自动刷新
-    const iv = setInterval(() => { void load(); }, 30_000);
+    const iv = setInterval(loadTasks, 30_000);
     return () => clearInterval(iv);
-  }, [s.conn]);
+  }, [s.conn, loadTasks]);
 
   const persist = async (next: TaskItem[]) => {
     if (busyRef.current) return false;
@@ -365,7 +365,7 @@ export function TasksPane() {
           />
           <button
             className="btn primary" disabled={busy || tasks === null}
-            title={tasks === null ? '任务读取中' : undefined}
+            title={tasks === null ? (error ? '任务没读出来，先重新读取' : '任务读取中') : undefined}
             onClick={() => void add()}
           >
             ＋ 创建
@@ -378,6 +378,11 @@ export function TasksPane() {
         支持每天/每周几/工作日/每月几号/每 N 分钟等规则。
       </p>
       {error && <div className="form-err" role="alert">{error}</div>}
+      {error && tasks === null && (
+        <button className="btn-line" style={{ marginBottom: 12 }} onClick={loadTasks}>
+          重新读取任务
+        </button>
+      )}
       {tasks === null && !error && <p className="mp-intro">正在读取任务…</p>}
       {tasks?.length === 0 && (
         <div className="empty">暂无自动化任务<br />定时提醒与周期任务会出现在这里</div>

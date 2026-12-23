@@ -1,6 +1,7 @@
 // 右栏：只留 记忆/文件/预览/轨迹/任务 五页签（单文件 v34）。
 // 记忆页 = 链式记忆控制台摘要（统计 + 树形节点 + 本会话作用域 + 底部语义修改框 v46）；
 // 文件/预览/轨迹/任务 = RightPanes 真数据页签。
+import { useState } from 'react';
 import { RIGHT_TABS, type MemoryNode, type ModelOption, type RightTab } from '../lib/types';
 import { MemoryTree, SemanticEditBox } from './ChainConsole';
 import { FilesPane, PreviewPane, TasksPane, TrajectoryPane } from './RightPanes';
@@ -25,6 +26,11 @@ export interface RightPanelProps {
 
 export default function RightPanel(p: RightPanelProps) {
   const count = (layer: string) => p.nodes.filter((n) => n.layer === layer).length;
+  // 页签常驻挂载（打开过才挂）：切页签不丢任务草稿/预览网址/
+  // 文件位置/语义修改指令；没打开过的页签不预加载不轮询
+  const [visited, setVisited] = useState<Set<RightTab>>(() => new Set([p.tab]));
+  // 渲染期登记新页签，切换当帧就挂载，不闪一帧空白
+  if (!visited.has(p.tab)) setVisited(new Set(visited).add(p.tab));
   return (
     <aside id="right">
       <div className="tabs" id="rightTabs">
@@ -36,8 +42,8 @@ export default function RightPanel(p: RightPanelProps) {
           >{t.label}</button>
         ))}
       </div>
-      {p.tab === 'memory' ? (
-        <div id="tabMemory">
+      {visited.has('memory') && (
+        <div id="tabMemory" className="right-page" hidden={p.tab !== 'memory'}>
           <h3>链式记忆控制台 <span className="live"><i />实时</span></h3>
           <div className="stats" style={{ marginTop: 16 }}>
             <div className="stat"><b>{p.nodes.length}</b><span>记忆节点</span></div>
@@ -72,13 +78,20 @@ export default function RightPanel(p: RightPanelProps) {
             selectedTitle={p.nodes.find((n) => n.id === p.selectedNodeId)?.title ?? null}
           />
         </div>
-      ) : (
-        <div>
-          {p.tab === 'files' && <FilesPane onMentionFile={p.onMentionFile} />}
-          {p.tab === 'preview' && <PreviewPane />}
-          {p.tab === 'trajectory' && <TrajectoryPane />}
-          {p.tab === 'tasks' && <TasksPane />}
+      )}
+      {visited.has('files') && (
+        <div className="right-page" hidden={p.tab !== 'files'}>
+          <FilesPane onMentionFile={p.onMentionFile} />
         </div>
+      )}
+      {visited.has('preview') && (
+        <div className="right-page" hidden={p.tab !== 'preview'}><PreviewPane /></div>
+      )}
+      {visited.has('trajectory') && (
+        <div className="right-page" hidden={p.tab !== 'trajectory'}><TrajectoryPane /></div>
+      )}
+      {visited.has('tasks') && (
+        <div className="right-page" hidden={p.tab !== 'tasks'}><TasksPane /></div>
       )}
     </aside>
   );

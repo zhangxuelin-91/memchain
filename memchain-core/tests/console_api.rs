@@ -1,8 +1,8 @@
 //! 链式控制台 API 等价迁移（原 tests/console-api-check.mjs）：
 //! extract 建节点与消息对应、parent 链、标签/语义键、编辑后
 //! 检索立即同步、PATCH/DELETE 节点、图谱链式召回、semantic-edit。
-//! 业务全在 Rust core，直调 op；HTTP 路由映射由 full-check /
-//! react-gaps-contract 的 JS 测试继续覆盖。
+//! 业务全在 Rust core，直调 op；HTTP 路由映射由 full_check.rs /
+//! contracts.rs 继续覆盖。
 
 mod common;
 

@@ -279,3 +279,29 @@ div.traj-row:hover{border-color:var(--line)}
   .logo .name{font-size:16px}
   #modelPill{padding:7px 9px}
 }
+
+/* ---------- 反人类排查（0.3.42 后） ---------- */
+/* 轨道折叠态只剩 56px：团队/插件/多智能体入口改为纯图标保留，
+ * 不能整个消失（折叠侧栏不该把固定入口藏没，靠 title 认） */
+#left.rail .navrow{display:flex;justify-content:center;padding:8px 0;font-size:0;gap:0}
+#left.rail .navrow .team-dot{position:absolute;margin:0;transform:translate(14px,-14px)}
+#left.rail .navrow{position:relative}
+/* 轨道态设置齿轮保留：用户栏竖排，头像与齿轮都够得着 */
+#left.rail .userbar{flex-direction:column;gap:8px}
+#left.rail .userbar .ub-btn{display:grid!important}
+@media (max-width:720px){
+  /* 小屏抽屉打开时恢复完整左栏（覆盖上方轨道规则） */
+  #left.open.rail .navrow{justify-content:flex-start;padding:10px 11px;font-size:13.5px;gap:11px}
+  #left.open.rail .navrow .team-dot{position:static;transform:none;margin-left:auto}
+  #left.open.rail .userbar{flex-direction:row}
+}
+/* 右栏页签/左栏面板常驻挂载（切页签/关面板不丢草稿），非当前页隐藏 */
+.right-page[hidden],.panel-page[hidden]{display:none!important}
+.mask[hidden]{display:none!important}
+/* 极窄窗口顶栏：按钮收紧，入口不被挤出屏幕 */
+@media (max-width:480px){
+  header{gap:5px;padding:0 8px}
+  header .icon-btn{width:32px;height:32px}
+  .logo .name{font-size:14px}
+  body.mc-tauri header{padding-right:70px}
+}

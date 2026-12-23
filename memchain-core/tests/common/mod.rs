@@ -4,8 +4,8 @@
 //!
 //! 这些测试由 tests/*.mjs 等价迁移而来：原 JS 经 sidecar HTTP 或
 //! 直调 core op 断言的业务逻辑全部在 Rust core，sidecar 只做
-//! 路由转发/静态托管/进程监管（该层由保留的 JS 测试覆盖，如
-//! full-check / update-chain）。迁移后 cargo test 即可跑，不再
+//! 路由转发/静态托管/进程监管（该层由 sidecar_http /
+//! full_check 等 Rust 测试真起 sidecar 覆盖）。迁移后 cargo test 即可跑，不再
 //! 需要先起隔离 sidecar、占固定端口。
 
 #![allow(dead_code)]

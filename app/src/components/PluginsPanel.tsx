@@ -340,6 +340,12 @@ function PluginsTab() {
           ))}
       </div>
       {error && <div className="form-err" role="alert">{error}</div>}
+      {error && plugins === null && (
+        <button
+          className="btn-line" disabled={busy} style={{ marginBottom: 12 }}
+          onClick={() => void refresh()}
+        >重新读取插件列表</button>
+      )}
       <div className="plug-page" hidden={sub !== 'installed'}>
         <PluginProfileSection plugins={plugins} />
       </div>
@@ -781,6 +787,12 @@ function PluginProfileSection({ plugins }: { plugins: PluginInfo[] | null }) {
                 <input
                   value={draft.name} disabled={busy}
                   onChange={(e) => mutate((p) => ({ ...p, name: e.target.value }))}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                      e.preventDefault();
+                      void onSave();
+                    }
+                  }}
                 />
               </div>
               {draft.bundles.length === 0 && (
@@ -991,7 +1003,8 @@ function SkillsTab() {
       {skills === null && !error && <p className="mp-intro">正在检测本机 Skill…</p>}
       {skills !== null && visible.length === 0 && (
         <div className="empty"><div className="ring-lg" />
-          {q ? '没有匹配的 Skill' : '本机目录里还没检测到 Skill'}
+          {q ? '没有匹配的 Skill，换个关键词或按 Esc 清空搜索'
+            : '本机目录里还没检测到 Skill，在下方按路径导入'}
         </div>
       )}
       {visible.slice(0, 25).map((x) => (
@@ -1180,9 +1193,17 @@ function McpTab() {
         环境变量已存的值只显示尾号，改动时填新值。
       </p>
       {error && <div className="form-err" role="alert">{error}</div>}
+      {error && drafts === null && (
+        <button
+          className="btn-line" disabled={busy} style={{ marginBottom: 12 }}
+          onClick={() => void refresh()}
+        >重新读取 MCP 配置</button>
+      )}
       {drafts === null && !error && <p className="mp-intro">正在读取 MCP 配置…</p>}
       {drafts?.length === 0 && (
-        <div className="empty"><div className="ring-lg" />还没有 MCP 服务器</div>
+        <div className="empty"><div className="ring-lg" />
+          还没有 MCP 服务器<br />点下方「添加 MCP 服务器」填名称和启动命令
+        </div>
       )}
       {drafts?.map((d, i) => (
         <div

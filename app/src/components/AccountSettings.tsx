@@ -77,8 +77,10 @@ export default function AccountSettings() {
   // 注册/保存发信成功后字段清空、基线更新，dirty 自动清掉
   useDirtyGuard(
     'account-drafts', '账号注册/发信配置',
-    () => (mode === 'register' && !s.accountEmail
-        && !!(email || password || password2 || code))
+    () => (!s.accountEmail && (mode === 'register'
+        ? !!(email || password || password2 || code)
+        // 登录只守密码：邮箱留着方便下次登录，不因此拦关闭
+        : !!password))
       || !!mailPass
       || mailUser.trim().toLowerCase()
         !== mailSavedUser.current.trim().toLowerCase(),
@@ -383,7 +385,7 @@ export default function AccountSettings() {
               与登录标记会被清掉并刷新界面；对话、记忆、账号与模型配置
               在本地服务里，不受影响。</h3>
             <div className="mc-btns">
-              <button className="mc-cancel" onClick={() => setConfirmClear(false)}>
+              <button className="mc-cancel" autoFocus onClick={() => setConfirmClear(false)}>
                 取消
               </button>
               <button
