@@ -1,5 +1,5 @@
 //! 文档索引项：对应 sidecar 的 docEntry（字段加权 tf + 属性-值对抽取）。
-//! JS 版带内容签名缓存；Rust 版无状态，每次检索按传入节点现建。
+//! 与 JS 版同款内容签名缓存（doc_entry_cached，长驻 core 热查复用）。
 
 use std::collections::HashMap;
 
@@ -178,8 +178,16 @@ fn parse_json_array(s: &str) -> Option<Vec<String>> {
 }
 
 fn starts_with(chars: &[char], pos: usize, word: &str) -> bool {
-    let w: Vec<char> = word.chars().collect();
-    pos + w.len() <= chars.len() && chars[pos..pos + w.len()] == w[..]
+    // 逐字比对不分配：extract_pairs/normalize_assign 每位置每分支都调，
+    // 旧版每次 collect Vec<char> 是 1200 节点检索 ~120ms 的主因。
+    let mut i = pos;
+    for wc in word.chars() {
+        if chars.get(i) != Some(&wc) {
+            return false;
+        }
+        i += 1;
+    }
+    true
 }
 
 fn clean_subject(seg: &str) -> String {
@@ -444,7 +452,7 @@ fn extract_pairs(body: &str) -> Vec<AttrValue> {
     pairs
 }
 
-/// 建文档索引项（JS `docEntry`，无缓存版）。
+/// 建文档索引项（JS `docEntry` 本体；检索热路径走 doc_entry_cached）。
 pub fn doc_entry(n: &Node) -> DocEntry {
     let legacy_text = format!("{} {} {} {}", n.title, n.body, n.tags, n.sem_keys);
     let legacy_toks = tokenize(&legacy_text);
@@ -487,6 +495,32 @@ pub fn doc_entry(n: &Node) -> DocEntry {
         pairs: extract_pairs(&n.body),
         vec_local: embed_local(&format!("{}{}", n.title, n.body), 256),
     }
+}
+
+/// 内容签名缓存（JS 版 docEntry 同款）：core 是长驻进程，每次检索
+/// 重建全部节点的 tf/属性对/向量是延迟主因（1200 节点实测重建
+/// ~34ms、整查 ~48ms）。签名 = 参与索引的四字段原文，内容变了
+/// 签名必变，不会吃到旧索引；上限防长驻进程无限涨，满了整清重建。
+pub fn doc_entry_cached(n: &Node) -> std::sync::Arc<DocEntry> {
+    use std::collections::HashMap as Map;
+    use std::sync::{Arc, Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<Map<String, Arc<DocEntry>>>> = OnceLock::new();
+    const CAP: usize = 8192;
+    let sig = format!("{}\u{1}{}\u{1}{}\u{1}{}", n.title, n.body, n.tags, n.sem_keys);
+    let cache = CACHE.get_or_init(|| Mutex::new(Map::new()));
+    if let Ok(map) = cache.lock() {
+        if let Some(hit) = map.get(&sig) {
+            return Arc::clone(hit);
+        }
+    }
+    let entry = Arc::new(doc_entry(n));
+    if let Ok(mut map) = cache.lock() {
+        if map.len() >= CAP {
+            map.clear();
+        }
+        map.insert(sig, Arc::clone(&entry));
+    }
+    entry
 }
 
 #[cfg(test)]
@@ -554,5 +588,20 @@ mod tests {
         n.tags = "not-json".to_string();
         let e2 = doc_entry(&n);
         assert!(e2.len > 0.0);
+    }
+
+    #[test]
+    fn cached_entry_reuses_same_content_and_never_stale() {
+        let mut n = node("缓存签名测试甲的预算是1111元，确认记录。");
+        n.title = "缓存签名测试甲".to_string();
+        let a = doc_entry_cached(&n);
+        let b = doc_entry_cached(&n);
+        assert!(std::sync::Arc::ptr_eq(&a, &b), "同内容应复用同一索引");
+        // 改了正文签名必变：新索引必须反映新值，不能吃旧缓存
+        n.body = "缓存签名测试甲的预算是2222元，确认记录。".to_string();
+        let c = doc_entry_cached(&n);
+        assert!(!std::sync::Arc::ptr_eq(&a, &c));
+        assert!(c.pairs.iter().any(|p| p.value.starts_with("2222")));
+        assert!(!c.pairs.iter().any(|p| p.value.starts_with("1111")));
     }
 }

@@ -1,8 +1,13 @@
 // 模拟 Avery 实机：旧 sidecar 残留占 17890 -> 探 health 拿 pid -> 自动结束 -> 新 sidecar 正常启动
 import { spawn } from 'node:child_process';
-import { mkdtempSync } from 'node:fs';
+import { mkdtempSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+// 期望版本读根 package.json，升版不用再改测试（曾写死 0.3.17 假失败）
+const EXPECTED_VERSION = JSON.parse(
+  readFileSync(join(dirname(fileURLToPath(import.meta.url)), '..', 'package.json'), 'utf8'),
+).version;
 const PORT = 17890;
 const data = mkdtempSync(join(tmpdir(), 'mc-stale-'));
 const start = (instance) => spawn(process.execPath, ['sidecar/server.mjs'], {
@@ -34,7 +39,7 @@ ok((await health()) === null, '残留已清理端口释放');
 // 4. 清理后新 sidecar 正常启动
 const newProc = start('mc-new-shell');
 const h3 = await waitHealth('mc-new-shell');
-ok(!!h3 && h3.version === '0.3.17', `新版启动就绪 version=${h3?.version} pid=${h3?.pid}`);
+ok(!!h3 && h3.version === EXPECTED_VERSION, `新版启动就绪 version=${h3?.version} 期望=${EXPECTED_VERSION} pid=${h3?.pid}`);
 newProc.kill('SIGTERM');
 console.log(`\nstale-cleanup ${pass}/${pass + fail}`);
 process.exit(fail ? 1 : 0);

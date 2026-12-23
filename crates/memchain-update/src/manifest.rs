@@ -7,6 +7,19 @@
 //!   `{version, files:{path:{content,encoding,sha256}}}`；
 //! - 旧格式：`{version, files:{rel:{url,sha256}}}`，逐文件下载。
 //!
+//! 大改重装（2026-12-23）：两种格式都可带可选顶层字段
+//! `installer:{version,url,notes?,sha256?}`——壳/core 大改、
+//! 热更新装不了时发布方写它：`version` 是新安装包（壳）版本，
+//! `url` 是安装包地址（https 绝对地址，或相对 manifest 地址
+//! 解析），`notes` 弹窗更新说明（缺省用顶层 notes），
+//! `sha256` 可选完整性校验（给了就必须对上才启动安装）。
+//! 当前壳版本低于 `installer.version` 时判定 needsReinstall：
+//! 软件内弹窗点「立即更新」下载并启动安装包，不再静默热更新
+//! （判定在 [`crate::plan::needs_reinstall`]，执行在
+//! [`crate::exec::download_installer`]）。无此字段的旧清单
+//! 完全兼容，照常静默热更新；字段写坏则整份 manifest 拒绝
+//! （宁可不更新，也不能把大改当小更新热装过去）。
+//!
 //! 校验口径（`validateManifest`，顺序即口径）：
 //! 1. 必须是对象且 `version` 匹配 `^\d+\.\d+\.\d+$`；
 //! 2. 有 `files`（JS 真值）走旧格式：清单非空、每个 rel 必须在
@@ -132,10 +145,27 @@ pub struct ManifestFile {
     pub sha256: String,
 }
 
+/// 大改重装的安装包信息（manifest 可选字段 `installer`）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstallerInfo {
+    /// 新安装包（壳）版本；当前壳低于它即 needsReinstall。
+    pub version: String,
+    /// 安装包地址：https 绝对地址，或相对 manifest 地址的相对路径
+    /// （调用方按候选来源 resolve 成绝对地址再下发/下载）。
+    pub url: String,
+    /// 弹窗更新说明（缺省回退 manifest 顶层 notes，见
+    /// [`Manifest::installer_notes`]）。
+    pub notes: Option<String>,
+    /// 可选 sha256：给了则下载后必须校验一致才启动安装。
+    pub sha256: Option<String>,
+}
+
 /// 解析校验通过的 manifest。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Manifest {
     pub version: String,
+    /// 大改重装安装包（可选；无此字段 = 纯热更新，旧清单兼容）。
+    pub installer: Option<InstallerInfo>,
     /// 新格式的包地址（相对 manifest 解析）；旧格式为 None。
     pub package_url: Option<String>,
     /// 顶层 sha256（新格式必填；旧格式若带也保留，供候选去重键用，
@@ -148,14 +178,32 @@ pub struct Manifest {
 }
 
 impl Manifest {
+    /// 弹窗更新说明：installer.notes 优先，缺省回退顶层 notes。
+    pub fn installer_notes(&self) -> String {
+        self.installer
+            .as_ref()
+            .and_then(|i| i.notes.clone())
+            .or_else(|| self.notes.clone())
+            .unwrap_or_default()
+    }
+
     /// 候选去重键（sidecar `m.version + '|' + (m.sha256 ||
     /// JSON.stringify(m.files || {}))`）：同版本同包的多路镜像
     /// 只试一次，同版本不同包（sha 变）视为不同候选逐个试。
     /// files 的 JSON 串行化用键排序的确定形式——去重只需本机
     /// 内部一致，不要求与 JS 的插入序逐字相同。
     pub fn candidate_key(&self) -> String {
+        // installer 进去重键：同版本同包、仅 installer 不同的两路
+        // manifest（镜像缓存新旧）不能互相顶掉，弹窗信息以新为准
+        // 由择新顺序决定，但两份都要留作候选逐个试。
+        let installer_key = match &self.installer {
+            Some(i) => format!("|installer:{}:{}", i.version, i.url),
+            None => String::new(),
+        };
         match &self.sha256 {
-            Some(sha) if !sha.is_empty() => format!("{}|{}", self.version, sha),
+            Some(sha) if !sha.is_empty() => {
+                format!("{}|{}{}", self.version, sha, installer_key)
+            }
             _ => {
                 let files_json = match &self.files {
                     Some(files) => {
@@ -175,7 +223,7 @@ impl Manifest {
                     }
                     None => "{}".to_string(),
                 };
-                format!("{}|{}", self.version, files_json)
+                format!("{}|{}{}", self.version, files_json, installer_key)
             }
         }
     }
@@ -199,6 +247,9 @@ pub enum ManifestError {
     MissingFileUrlOrSha(String),
     MissingPackageUrl,
     MissingSha256,
+    /// installer 字段写坏（括号内为具体哪项）：整份拒绝，
+    /// 不能把大改当小更新热装过去。
+    BadInstaller(String),
 }
 
 impl std::fmt::Display for ManifestError {
@@ -228,6 +279,9 @@ impl std::fmt::Display for ManifestError {
             ManifestError::MissingSha256 => {
                 write!(f, "更新源返回内容不对（manifest 缺 sha256）")
             }
+            ManifestError::BadInstaller(why) => {
+                write!(f, "更新源返回内容不对（manifest installer {why}）")
+            }
         }
     }
 }
@@ -253,6 +307,71 @@ pub fn parse_manifest(json: &str) -> Result<Manifest, ManifestError> {
     validate_manifest(&value)
 }
 
+/// 解析可选 `installer` 字段：缺失/null/false/空串 = 无（旧清单
+/// 兼容）；给了就必须写对——version 合法 semver、url 非空且
+/// https 绝对地址或安全相对路径（拒 http、协议相对 `//`、
+/// 反斜杠、空白/控制字符、其它 scheme）、sha256 给了必须合法。
+/// 写坏整份 manifest 拒绝（见 [`ManifestError::BadInstaller`]）。
+fn parse_installer(
+    obj: &serde_json::Map<String, Value>,
+) -> Result<Option<InstallerInfo>, ManifestError> {
+    let Some(raw) = obj.get("installer").filter(|v| js_truthy(v)) else {
+        return Ok(None);
+    };
+    let bad = |why: &str| ManifestError::BadInstaller(why.to_string());
+    let inst = raw.as_object().ok_or_else(|| bad("必须是对象"))?;
+    let version = inst.get("version").and_then(Value::as_str).unwrap_or("");
+    if !is_valid_semver(version) {
+        return Err(bad("版本号不合法"));
+    }
+    let url = inst.get("url").and_then(Value::as_str).unwrap_or("");
+    if url.is_empty()
+        || url
+            .chars()
+            .any(|c| c.is_whitespace() || (c as u32) < 0x20 || c == '\\')
+        || url.starts_with("//")
+    {
+        return Err(bad("下载地址不合法"));
+    }
+    if url.contains("://") {
+        if !url.to_ascii_lowercase().starts_with("https://") {
+            return Err(bad("下载地址必须是 https"));
+        }
+    } else if url
+        .split(['/', '?', '#'])
+        .next()
+        .map(|head| head.contains(':'))
+        .unwrap_or(false)
+    {
+        // javascript:/data:/file: 等非 https scheme 一律拒
+        return Err(bad("下载地址必须是 https 或相对路径"));
+    }
+    let sha256 = match inst.get("sha256") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let sha = v.as_str().unwrap_or("");
+            if sha.is_empty() {
+                None
+            } else if is_valid_sha256_hex(sha) {
+                Some(sha.to_ascii_lowercase())
+            } else {
+                return Err(bad("sha256 不合法"));
+            }
+        }
+    };
+    let notes = inst
+        .get("notes")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string());
+    Ok(Some(InstallerInfo {
+        version: version.to_string(),
+        url: url.to_string(),
+        notes,
+        sha256,
+    }))
+}
+
 /// 校验已解析的 manifest 值。
 pub fn validate_manifest(value: &Value) -> Result<Manifest, ManifestError> {
     let obj = match value.as_object() {
@@ -268,6 +387,7 @@ pub fn validate_manifest(value: &Value) -> Result<Manifest, ManifestError> {
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .map(|s| s.to_string());
+    let installer = parse_installer(obj)?;
     let top_sha = obj
         .get("sha256")
         .and_then(Value::as_str)
@@ -317,6 +437,7 @@ pub fn validate_manifest(value: &Value) -> Result<Manifest, ManifestError> {
         }
         return Ok(Manifest {
             version: version.to_string(),
+            installer,
             package_url: None,
             sha256: top_sha,
             notes,
@@ -335,6 +456,7 @@ pub fn validate_manifest(value: &Value) -> Result<Manifest, ManifestError> {
     }
     Ok(Manifest {
         version: version.to_string(),
+        installer,
         package_url: Some(package_url.to_string()),
         sha256: Some(sha.to_string()),
         notes,
@@ -579,6 +701,87 @@ mod tests {
         assert!(err.contains("manifest 0.3.26，包内 0.3.25"));
         let err = check_package_version("0.3.26", None).unwrap_err();
         assert!(err.contains("包内 无"));
+    }
+
+    #[test]
+    fn parse_installer_field_and_legacy_compat() {
+        // 新格式带 installer：全字段保留，notes 优先 installer 的
+        let json = format!(
+            r#"{{"version":"0.4.0","packageUrl":"p.json","sha256":"{SHA_A}","notes":"顶层说明","installer":{{"version":"0.4.0","url":"https://example.com/MemChain-0.4.0-setup.exe","notes":"壳大改，需重装","sha256":"{}"}}}}"#,
+            "B".repeat(64)
+        );
+        let m = parse_manifest(&json).unwrap();
+        let inst = m.installer.as_ref().unwrap();
+        assert_eq!(inst.version, "0.4.0");
+        assert_eq!(inst.url, "https://example.com/MemChain-0.4.0-setup.exe");
+        assert_eq!(inst.sha256.as_deref(), Some("b".repeat(64).as_str()));
+        assert_eq!(m.installer_notes(), "壳大改，需重装");
+        // installer 无 notes 时回退顶层 notes；相对 url 放行
+        let json = format!(
+            r#"{{"version":"0.4.0","packageUrl":"p.json","sha256":"{SHA_A}","notes":"顶层说明","installer":{{"version":"0.4.0","url":"MemChain-0.4.0-setup.exe"}}}}"#
+        );
+        let m = parse_manifest(&json).unwrap();
+        assert_eq!(m.installer_notes(), "顶层说明");
+        assert!(m.installer.as_ref().unwrap().sha256.is_none());
+        // 旧清单无 installer：兼容，None（纯热更新）
+        let json = format!(
+            r#"{{"version":"0.3.32","packageUrl":"p.json","sha256":"{SHA_A}","notes":"小更新"}}"#
+        );
+        let m = parse_manifest(&json).unwrap();
+        assert!(m.installer.is_none());
+        assert_eq!(m.installer_notes(), "小更新");
+        // installer:null/false 同无字段
+        for raw in ["null", "false", "\"\""] {
+            let json = format!(
+                r#"{{"version":"0.3.32","packageUrl":"p.json","sha256":"{SHA_A}","installer":{raw}}}"#
+            );
+            assert!(parse_manifest(&json).unwrap().installer.is_none(), "{raw}");
+        }
+        // 旧格式 files 清单也可带 installer
+        let json = format!(
+            r#"{{"version":"0.4.0","files":{{"sidecar/server.mjs":{{"url":"s.mjs","sha256":"{SHA_A}"}}}},"installer":{{"version":"0.4.0","url":"https://example.com/setup.exe"}}}}"#
+        );
+        assert!(parse_manifest(&json).unwrap().installer.is_some());
+        // 去重键：仅 installer 不同 → 键不同，不互相顶掉
+        let with = parse_manifest(&format!(
+            r#"{{"version":"0.4.0","packageUrl":"p.json","sha256":"{SHA_A}","installer":{{"version":"0.4.0","url":"https://example.com/setup.exe"}}}}"#
+        ))
+        .unwrap();
+        let without = parse_manifest(&format!(
+            r#"{{"version":"0.4.0","packageUrl":"p.json","sha256":"{SHA_A}"}}"#
+        ))
+        .unwrap();
+        assert_ne!(with.candidate_key(), without.candidate_key());
+    }
+
+    #[test]
+    fn reject_bad_installer_field() {
+        let wrap = |inst: &str| {
+            format!(
+                r#"{{"version":"0.4.0","packageUrl":"p.json","sha256":"{SHA_A}","installer":{inst}}}"#
+            )
+        };
+        for inst in [
+            r#""https://example.com/setup.exe""#,         // 不是对象
+            r#"{"url":"https://example.com/setup.exe"}"#, // 缺 version
+            r#"{"version":"0.4","url":"https://example.com/setup.exe"}"#,
+            r#"{"version":"0.4.0"}"#, // 缺 url
+            r#"{"version":"0.4.0","url":""}"#,
+            r#"{"version":"0.4.0","url":"http://example.com/setup.exe"}"#, // 非 https
+            r#"{"version":"0.4.0","url":"//example.com/setup.exe"}"#,      // 协议相对
+            r#"{"version":"0.4.0","url":"javascript:alert(1)"}"#,
+            r#"{"version":"0.4.0","url":"file:///C:/setup.exe"}"#,
+            r#"{"version":"0.4.0","url":"https://example.com/set up.exe"}"#,
+            r#"{"version":"0.4.0","url":"https://example.com/setup.exe","sha256":"zz"}"#,
+        ] {
+            assert!(
+                matches!(
+                    parse_manifest(&wrap(inst)),
+                    Err(ManifestError::BadInstaller(_))
+                ),
+                "{inst} 应拒绝"
+            );
+        }
     }
 
     #[test]

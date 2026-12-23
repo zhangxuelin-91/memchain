@@ -1,10 +1,15 @@
 // 插件 / Skill / MCP 管理（设置 → 连接器 与左栏「插件」共用同一组件）。
-// 插件市场：已安装（启停/卸载）/ 发现（社区目录一键安装）/ 添加
-// （npm/GitHub/本地/离线包，须含 dsh.bundle）+ 沙箱真加载验证工具。
+// 插件市场：已安装（启停/卸载/作用域）/ 发现（社区目录一键安装）/
+// 添加（npm/GitHub#ref/本地目录/离线包 .tgz 真解包校验，须含
+// dsh.bundle + cordis.patch.yml）+ 沙箱真加载验证工具。
+// 分类/来源/作用域走落库字段（PluginInfo），不靠硬编码目录猜。
 // Skill：扫描本机目录 + 按路径导入，实时搜索；只读检测，不假装已启用。
 // MCP：可视化配置持久化 + 真启动握手测试；env 打码值保存时不回写。
 import { useCallback, useEffect, useRef, useState } from 'react';
 import * as api from '../lib/api';
+import {
+  extractTgzTextFiles, inspectBundleFiles, parseGithubSpec,
+} from '../lib/pluginBundle';
 import type { McpServer, PluginInfo, SkillInfo } from '../lib/types';
 import { useAppStore } from '../store/useAppStore';
 
@@ -43,8 +48,9 @@ export default function PluginsPanel() {
 }
 
 // 插件市场目录（单文件 DISCOVER + 内置 bundle）：发现页索引为社区目录，
-// 安装时真拉 npm/GitHub 的 package.json 交 sidecar 校验 dsh.bundle 登记；
-// 拉不到/不是 DSH 插件就如实报错，不假装已安装。
+// 安装时真拉 npm/GitHub 的 package.json 交后端校验 dsh.bundle 登记，
+// 分类/来源随安装落库；拉不到/不是 DSH 插件就如实报错，不假装已安装。
+// catOf 只作旧登记（无落库分类）的兜底展示。
 const PLUG_CATS = ['全部', '记忆', 'Skills', 'Tools', 'Web',
   'Infrastructure', 'Integration', 'Workflow', 'Experimental'];
 const BUILTIN_PLUGINS = [
@@ -59,21 +65,35 @@ const DISCOVER = [
 const catOf = (name: string) =>
   [...BUILTIN_PLUGINS, ...DISCOVER].find((x) => x.name === name)?.cat;
 
-async function fetchNpmManifest(name: string): Promise<Record<string, unknown>> {
+async function fetchNpmManifest(
+  spec: string,
+): Promise<{ manifest: Record<string, unknown>; source: string }> {
+  // 支持 name / @scope/name / name@版本 / @scope/name@版本
+  const at = spec.lastIndexOf('@');
+  const name = at > 0 ? spec.slice(0, at) : spec;
+  const version = at > 0 ? spec.slice(at + 1) : 'latest';
   const r = await fetch(
-    `https://registry.npmjs.org/${encodeURIComponent(name)}/latest`);
-  if (!r.ok) throw new Error(`npm 上找不到 ${name}（${r.status}），检查包名或网络`);
-  return (await r.json()) as Record<string, unknown>;
+    `https://registry.npmjs.org/${encodeURIComponent(name)}/${encodeURIComponent(version)}`);
+  if (!r.ok) throw new Error(`npm 上找不到 ${spec}（${r.status}），检查包名或网络`);
+  return {
+    manifest: (await r.json()) as Record<string, unknown>,
+    source: `npm:${spec}`,
+  };
 }
-async function fetchGithubManifest(spec: string): Promise<Record<string, unknown>> {
-  const repo = spec.replace(/^github:/, '').replace(/\.git$/, '');
-  if (!/^[\w.-]+\/[\w.-]+$/.test(repo)) {
-    throw new Error('GitHub 仓库格式应为 owner/repo');
+async function fetchGithubManifest(
+  spec: string,
+): Promise<{ manifest: Record<string, unknown>; source: string }> {
+  const parsed = parseGithubSpec(spec);
+  const r = await fetch(parsed.rawUrl);
+  if (!r.ok) {
+    throw new Error(
+      `读不到 ${parsed.owner}/${parsed.repo}`
+      + `${parsed.ref ? `#${parsed.ref}` : ''} 的 package.json（${r.status}），检查仓库名/分支`);
   }
-  const r = await fetch(
-    `https://raw.githubusercontent.com/${repo}/HEAD/package.json`);
-  if (!r.ok) throw new Error(`读不到 ${repo} 的 package.json（${r.status}），检查仓库名/分支`);
-  return (await r.json()) as Record<string, unknown>;
+  return {
+    manifest: (await r.json()) as Record<string, unknown>,
+    source: parsed.source,
+  };
 }
 
 function PluginsTab() {
@@ -88,8 +108,8 @@ function PluginsTab() {
   const [query, setQuery] = useState('');
   const [addMode, setAddMode] = useState<'npm' | 'git' | 'local' | 'tarball'>('npm');
   const [spec, setSpec] = useState('');
-  const [tgzName, setTgzName] = useState('');
-  const fileRef = useRef<HTMLInputElement>(null);
+  const [scopeDraft, setScopeDraft] = useState<Record<string, string>>({});
+  const dirRef = useRef<HTMLInputElement>(null);
   const tgzRef = useRef<HTMLInputElement>(null);
 
   const refresh = useCallback(async () => {
@@ -102,35 +122,89 @@ function PluginsTab() {
   }, []);
   useEffect(() => { void refresh(); }, [refresh]);
 
-  const installManifest = async (manifest: Record<string, unknown>) => {
-    const name = await api.installPlugin(manifest);
+  const installManifest = async (
+    manifest: Record<string, unknown>,
+    meta?: { category?: string; source?: string },
+    notice?: string,
+  ) => {
+    const name = await api.installPlugin(manifest, meta);
     await refresh();
-    showNotice(`插件 ${name} 已登记安装并启用`);
+    showNotice(notice ?? `插件 ${name} 已登记安装并启用`);
     setSub('installed');
   };
-  const installFrom = async (kind: 'npm' | 'git', value: string) => {
+  const installFrom = async (
+    kind: 'npm' | 'git', value: string, category?: string,
+  ) => {
     const v = value.trim();
     if (!v) { setError(kind === 'npm' ? '先填 npm 包名' : '先填 GitHub 仓库 owner/repo'); return; }
     setBusy(true);
     setError(null);
     try {
-      const manifest = kind === 'npm'
+      const { manifest, source } = kind === 'npm'
         ? await fetchNpmManifest(v) : await fetchGithubManifest(v);
-      await installManifest(manifest);
+      await installManifest(manifest, { category, source });
     } catch (e) {
       setError(`安装失败：${errText(e)}`);
     } finally { setBusy(false); }
   };
-  const importManifest = async (file: File) => {
+  // 本地目录 / 离线包：真校验（manifest+patch+bundle 入口）+
+  // 沙箱真加载注册工具，全过才登记；任一步失败如实报错不登记。
+  const importBundleFiles = async (
+    files: Map<string, string>, source: string,
+  ) => {
+    const insp = inspectBundleFiles(files);
+    const loaded = await api.loadPluginCode(insp.bundleCode);
+    const tools = loaded.tools.map((t) => t.name).join('、') || '无工具';
+    await installManifest(
+      insp.manifest,
+      { category: insp.category || undefined, source },
+      `插件 ${String(insp.manifest.name)} 已校验安装并启用`
+      + `（patch ${insp.patchEntries.length} 条，沙箱注册工具：${tools}）`,
+    );
+  };
+  const importLocalDir = async (picked: FileList) => {
     setBusy(true);
     setError(null);
     try {
-      const manifest = JSON.parse(await file.text()) as Record<string, unknown>;
-      await installManifest(manifest);
+      const files = new Map<string, string>();
+      for (const f of [...picked]) {
+        // webkitRelativePath 形如 文件夹/dist/index.js，剥掉顶层文件夹名
+        const rel = (f.webkitRelativePath || f.name).split('/').slice(1).join('/');
+        if (!rel || rel.includes('node_modules/')) continue;
+        files.set(rel, /\.(json|ya?ml|m?js|cjs|ts|md|txt)$/i.test(rel)
+          ? await f.text() : '');
+      }
+      if (!files.size) throw new Error('这个文件夹是空的');
+      await importBundleFiles(files, 'local');
     } catch (e) {
-      setError(e instanceof SyntaxError
-        ? '这个文件不是合法 JSON：请选择插件的 package.json。'
-        : `导入失败：${errText(e)}`);
+      setError(`导入失败：${errText(e)}`);
+    } finally { setBusy(false); }
+  };
+  const importTarball = async (file: File) => {
+    setBusy(true);
+    setError(null);
+    try {
+      const files = await extractTgzTextFiles(file);
+      await importBundleFiles(files, `tarball:${file.name}`);
+    } catch (e) {
+      setError(`离线包导入失败：${errText(e)}`);
+    } finally { setBusy(false); }
+  };
+  const saveScope = async (p: PluginInfo) => {
+    const draft = (scopeDraft[p.name] ?? '').trim();
+    const scope = draft
+      ? draft.split(/[,，\s]+/).map((x) => x.trim()).filter(Boolean)
+      : null;
+    setBusy(true);
+    setError(null);
+    try {
+      await api.setPluginScope(p.name, scope);
+      await refresh();
+      showNotice(scope
+        ? `${p.name} 作用域已收窄到 ${scope.length} 个对话`
+        : `${p.name} 作用域已设为全部对话`);
+    } catch (e) {
+      setError(`作用域保存失败：${errText(e)}`);
     } finally { setBusy(false); }
   };
   const remove = async (name: string) => {
@@ -183,10 +257,10 @@ function PluginsTab() {
     </div>
   );
   const ADD_META = {
-    npm: ['npm 包名', '如 @scope/dsh-plugin-xxx'],
-    git: ['GitHub 仓库', 'github:owner/repo'],
-    local: ['本地 package.json', '选择插件文件夹里的 package.json'],
-    tarball: ['离线包 .tgz', '选择 .tgz 后看等效命令'],
+    npm: ['npm 包名', '如 @scope/dsh-plugin-xxx（可带 @版本）'],
+    git: ['GitHub 仓库', 'github:owner/repo#分支/tag/commit'],
+    local: ['本地插件文件夹', '选择含 package.json 与 cordis.patch.yml 的文件夹'],
+    tarball: ['离线包 .tgz', '选择 .tgz 后真解包校验安装'],
   } as const;
   const addCmd = `等效命令：dsh plugin --profile memchain add ${
     addMode === 'git' && spec && !spec.startsWith('github:')
@@ -232,8 +306,9 @@ function PluginsTab() {
               </div>
             ))}
           {(plugins ?? [])
-            .filter((p) => (cat === '全部' || catOf(p.name) === cat)
-              && matchQ(p.name, ''))
+            .filter((p) => (cat === '全部'
+              || (p.category || catOf(p.name)) === cat)
+              && matchQ(p.name, p.category))
             .map((p) => (
               <div className="plug-card" key={p.name}>
                 <div style={{ display: 'flex', alignItems: 'flex-start', gap: 11 }}>
@@ -253,11 +328,34 @@ function PluginsTab() {
                   />
                 </div>
                 <div className="plug-meta">
-                  {catOf(p.name) && <span className="src-badge">{catOf(p.name)}</span>}
+                  {(p.category || catOf(p.name)) && (
+                    <span className="src-badge">{p.category || catOf(p.name)}</span>
+                  )}
+                  {p.source && <span className="src-badge">{p.source}</span>}
+                  <span className="src-badge">
+                    {p.scope === null
+                      ? '作用域：全部对话'
+                      : `作用域：${p.scope.length} 个对话`}
+                  </span>
                   <button
                     className="btn-line mp-del" disabled={busy}
                     onClick={() => void remove(p.name)}
                   >卸载</button>
+                </div>
+                <div style={{ display: 'flex', gap: 8, marginTop: 8 }}>
+                  <input
+                    style={{ flex: 1 }} disabled={busy}
+                    placeholder={p.scope === null
+                      ? '收窄作用域：填对话 id（逗号分隔），留空保存 = 全部对话'
+                      : `当前：${p.scope.join(', ')}（改后保存，留空 = 全部对话）`}
+                    value={scopeDraft[p.name] ?? ''}
+                    onChange={(e) => setScopeDraft(
+                      (prev) => ({ ...prev, [p.name]: e.target.value }))}
+                  />
+                  <button
+                    className="btn-line" disabled={busy}
+                    onClick={() => void saveScope(p)}
+                  >保存作用域</button>
                 </div>
               </div>
             ))}
@@ -286,7 +384,7 @@ function PluginsTab() {
                   </div>
                   <button
                     className="chip-btn" disabled={busy || installedNames.has(d.name)}
-                    onClick={() => void installFrom('npm', d.name)}
+                    onClick={() => void installFrom('npm', d.name, d.cat)}
                   >{installedNames.has(d.name) ? '已安装' : busy ? '安装中…' : '安装'}</button>
                 </div>
               </div>
@@ -298,7 +396,7 @@ function PluginsTab() {
           <p className="mp-intro">
             发现页索引来自社区插件市场与 GitHub 的 dsh-plugin 主题；DSH 本身不预置
             官方索引。安装时拉取该包的 package.json 校验 dsh.bundle 后登记，
-            不是 DSH 插件会被拒绝并说明原因。
+            分类与来源随安装落库；不是 DSH 插件会被拒绝并说明原因。
           </p>
         </>
       )}
@@ -333,28 +431,34 @@ function PluginsTab() {
               </div>
             )}
             {addMode === 'local' && (
-              <button
-                className="mp-add" disabled={busy}
-                onClick={() => fileRef.current?.click()}
-              >＋ 选择 package.json 登记安装</button>
+              <>
+                <button
+                  className="mp-add" disabled={busy}
+                  onClick={() => dirRef.current?.click()}
+                >＋ 选择插件文件夹校验安装</button>
+                <p className="mp-intro" style={{ marginTop: 10 }}>
+                  读取文件夹里的 package.json、cordis.patch.yml 与
+                  dsh.bundle 入口，沙箱真加载注册工具后才登记；
+                  缺任一项都会如实报错，不登记跑不起来的包。
+                </p>
+              </>
             )}
             {addMode === 'tarball' && (
               <>
                 <button
                   className="mp-add" disabled={busy}
                   onClick={() => tgzRef.current?.click()}
-                >{tgzName ? `已选择 ${tgzName}` : '选择 .tgz 离线包'}</button>
+                >选择 .tgz 离线包解包校验安装</button>
                 <p className="mp-intro" style={{ marginTop: 10 }}>
-                  离线包需先解压，再用「本地」选解压出的 package.json 登记；
-                  界面不假装已装入未校验的包。
+                  真解包校验（拒绝路径穿越/符号链接条目），再按
+                  manifest + cordis.patch.yml + bundle 入口全量校验、
+                  沙箱真加载后登记。
                 </p>
               </>
             )}
-            <p className="mp-intro" style={{ marginTop: 10 }}>
-              {addMode === 'tarball' && tgzName
-                ? `等效命令：dsh plugin --profile memchain add ./${tgzName}`
-                : addCmd}
-            </p>
+            {(addMode === 'npm' || addMode === 'git') && (
+              <p className="mp-intro" style={{ marginTop: 10 }}>{addCmd}</p>
+            )}
           </div>
           <div className="set-group">验证插件代码</div>
           <p className="mp-intro">
@@ -379,11 +483,16 @@ function PluginsTab() {
       )}
 
       <input
-        ref={fileRef} type="file" accept=".json,application/json" hidden
+        ref={(el) => {
+          dirRef.current = el;
+          // 文件夹选择（Chromium/WebView2 支持 webkitdirectory）
+          el?.setAttribute('webkitdirectory', '');
+        }}
+        type="file" hidden
         onChange={(e) => {
-          const f = e.target.files?.[0];
+          const picked = e.target.files;
           e.target.value = '';
-          if (f) void importManifest(f);
+          if (picked?.length) void importLocalDir(picked);
         }}
       />
       <input
@@ -391,7 +500,7 @@ function PluginsTab() {
         onChange={(e) => {
           const f = e.target.files?.[0];
           e.target.value = '';
-          if (f) setTgzName(f.name);
+          if (f) void importTarball(f);
         }}
       />
       {error && <div className="form-err" role="alert">{error}</div>}

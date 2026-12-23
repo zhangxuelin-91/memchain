@@ -202,7 +202,11 @@ impl Default for Provider {
     }
 }
 
-/// plugins 行。`manifest` 为 JSON 文本。
+/// plugins 行。`manifest` 为 JSON 文本；`category`/`source` 为
+/// 市场分类与安装来源（筛选走落库字段，不靠前端硬编码目录）；
+/// `scope` 为作用域白名单 JSON 数组文本（空串 = 全部对话，
+/// `[]` = 哪都不作用）；`install_dir` 为 bundle 落盘目录
+/// （本地导入原目录 / tarball 解包目录，空 = 只登记未落盘）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Plugin {
     pub name: String,
@@ -210,6 +214,10 @@ pub struct Plugin {
     pub manifest: String,
     pub enabled: bool,
     pub installed_at: i64,
+    pub category: String,
+    pub source: String,
+    pub scope: String,
+    pub install_dir: String,
 }
 
 impl Default for Plugin {
@@ -220,6 +228,10 @@ impl Default for Plugin {
             manifest: "{}".to_string(),
             enabled: true,
             installed_at: 0,
+            category: String::new(),
+            source: String::new(),
+            scope: String::new(),
+            install_dir: String::new(),
         }
     }
 }
@@ -283,7 +295,9 @@ COALESCE(layer,'L1'), parent, COALESCE(created,0)";
 const PROVIDER_COLS: &str = "id, COALESCE(name,''), COALESCE(base_url,''), COALESCE(models,'[]'), \
 COALESCE(key_tail,''), COALESCE(custom,0), COALESCE(updated,0)";
 const PLUGIN_COLS: &str =
-    "name, COALESCE(version,''), COALESCE(manifest,'{}'), COALESCE(enabled,1), COALESCE(installed_at,0)";
+    "name, COALESCE(version,''), COALESCE(manifest,'{}'), COALESCE(enabled,1), \
+COALESCE(installed_at,0), COALESCE(category,''), COALESCE(source,''), COALESCE(scope,''), \
+COALESCE(install_dir,'')";
 const MISTAKE_COLS: &str = "id, node_id, session_id, COALESCE(wrong,''), COALESCE(correct,''), \
 COALESCE(source,''), COALESCE(created,0)";
 const ACCOUNT_COLS: &str = "email, COALESCE(pass_hash,''), COALESCE(salt,''), COALESCE(created,0)";
@@ -348,6 +362,10 @@ fn plugin_from_row(row: &Row<'_>) -> rusqlite::Result<Plugin> {
         manifest: row.get(2)?,
         enabled: row.get::<_, i64>(3)? != 0,
         installed_at: row.get(4)?,
+        category: row.get(5)?,
+        source: row.get(6)?,
+        scope: row.get(7)?,
+        install_dir: row.get(8)?,
     })
 }
 
@@ -395,6 +413,24 @@ fn query_one<T, P: Params>(
 ) -> Result<Option<T>> {
     let mut stmt = conn.prepare(sql)?;
     Ok(stmt.query_row(params, map).optional()?)
+}
+
+/// 旧库 plugins 表补列（category/source/scope/install_dir）：
+/// SCHEMA_SQL 的 CREATE IF NOT EXISTS 对已存在的旧表不加列，
+/// 这里查 table_info 缺哪列补哪列，已有数据不动。
+fn migrate_plugins_columns(conn: &Connection) -> Result<()> {
+    let mut stmt = conn.prepare("PRAGMA table_info(plugins)")?;
+    let cols: Vec<String> = stmt
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for col in ["category", "source", "scope", "install_dir"] {
+        if !cols.iter().any(|c| c == col) {
+            conn.execute_batch(&format!(
+                "ALTER TABLE plugins ADD COLUMN {col} TEXT DEFAULT ''"
+            ))?;
+        }
+    }
+    Ok(())
 }
 
 fn bool_int(b: bool) -> i64 {
@@ -455,6 +491,7 @@ impl Store {
         let conn = Connection::open_in_memory()?;
         conn.execute_batch(PRAGMA_SQL)?;
         conn.execute_batch(SCHEMA_SQL)?;
+        migrate_plugins_columns(&conn)?;
         Ok(Store {
             conn: Mutex::new(conn),
             path: None,
@@ -467,6 +504,7 @@ impl Store {
         check_integrity(&conn)?;
         conn.execute_batch(PRAGMA_SQL)?;
         conn.execute_batch(SCHEMA_SQL)?;
+        migrate_plugins_columns(&conn)?;
         Ok(conn)
     }
 
@@ -1095,20 +1133,29 @@ impl Store {
         Ok(n > 0)
     }
 
-    /// 安装/更新插件（sidecar `POST /api/plugins`：冲突时只更新
-    /// version/manifest，enabled 与 installed_at 保留原值——重装
-    /// 不会把用户禁用的插件悄悄启用）。
+    /// 安装/更新插件（sidecar `POST /api/plugins`：冲突时更新
+    /// version/manifest/category，source/install_dir 非空才覆盖
+    /// （空来源重装不抹可回溯的旧来源），enabled/installed_at/
+    /// scope 保留原值——重装不会把用户禁用的插件悄悄启用，
+    /// 也不会重置作用域）。
     pub fn upsert_plugin(&self, p: &Plugin) -> Result<()> {
         self.lock().execute(
-            "INSERT INTO plugins(name,version,manifest,enabled,installed_at)
-             VALUES(?1,?2,?3,?4,?5)
-             ON CONFLICT(name) DO UPDATE SET version=excluded.version,manifest=excluded.manifest",
+            "INSERT INTO plugins(name,version,manifest,enabled,installed_at,category,source,scope,install_dir)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)
+             ON CONFLICT(name) DO UPDATE SET version=excluded.version,manifest=excluded.manifest,
+             category=excluded.category,
+             source=CASE WHEN excluded.source='' THEN plugins.source ELSE excluded.source END,
+             install_dir=CASE WHEN excluded.install_dir='' THEN plugins.install_dir ELSE excluded.install_dir END",
             params![
                 p.name,
                 p.version,
                 p.manifest,
                 bool_int(p.enabled),
-                p.installed_at
+                p.installed_at,
+                p.category,
+                p.source,
+                p.scope,
+                p.install_dir
             ],
         )?;
         Ok(())
@@ -1131,6 +1178,37 @@ impl Store {
             params![],
             plugin_from_row,
         )
+    }
+
+    /// 按分类/来源筛选插件（None 或空串 = 不限该项）。
+    pub fn list_plugins_filtered(
+        &self,
+        category: Option<&str>,
+        source: Option<&str>,
+    ) -> Result<Vec<Plugin>> {
+        let cat = category.map(str::trim).filter(|c| !c.is_empty());
+        let src = source.map(str::trim).filter(|c| !c.is_empty());
+        query_all(
+            &self.lock(),
+            &format!(
+                "SELECT {PLUGIN_COLS} FROM plugins
+                 WHERE (?1 IS NULL OR COALESCE(category,'')=?1)
+                   AND (?2 IS NULL OR COALESCE(source,'')=?2)"
+            ),
+            params![cat, src],
+            plugin_from_row,
+        )
+    }
+
+    /// 设置作用域白名单（JSON 数组文本；空串 = 全部对话）。
+    /// 只缩不扩的判定归插件层（memchain-plugin Scope::narrow），
+    /// 本层原样落库。
+    pub fn set_plugin_scope(&self, name: &str, scope: &str) -> Result<bool> {
+        let n = self.lock().execute(
+            "UPDATE plugins SET scope=?1 WHERE name=?2",
+            params![scope, name],
+        )?;
+        Ok(n > 0)
     }
 
     pub fn set_plugin_enabled(&self, name: &str, enabled: bool) -> Result<bool> {
@@ -1652,10 +1730,14 @@ mod tests {
             manifest: "{\"name\":\"demo\"}".to_string(),
             enabled: true,
             installed_at: 100,
+            category: "Tools".to_string(),
+            source: "github:owner/repo#v1".to_string(),
+            ..Default::default()
         };
         store.upsert_plugin(&plug).unwrap();
         assert!(store.set_plugin_enabled("demo", false).unwrap());
         let mut plug2 = plug.clone();
+        plug2.source = String::new();
         plug2.version = "1.1.0".to_string();
         plug2.enabled = true;
         plug2.installed_at = 200;
@@ -1664,7 +1746,34 @@ mod tests {
         assert_eq!(got.version, "1.1.0");
         assert!(!got.enabled);
         assert_eq!(got.installed_at, 100);
+        // category/source 落库；空来源重装（plug2.source 为空串
+        // ——clone 自 plug 时改掉）不抹旧来源
+        assert_eq!(got.category, "Tools");
+        assert_eq!(got.source, "github:owner/repo#v1");
         assert_eq!(store.list_plugins().unwrap().len(), 1);
+        assert_eq!(
+            store
+                .list_plugins_filtered(Some("Tools"), None)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(store
+            .list_plugins_filtered(Some("Web"), None)
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            store
+                .list_plugins_filtered(None, Some("github:owner/repo#v1"))
+                .unwrap()
+                .len(),
+            1
+        );
+        // 作用域落库 + 重装不重置
+        assert!(store.set_plugin_scope("demo", "[\"c1\"]").unwrap());
+        store.upsert_plugin(&plug2).unwrap();
+        assert_eq!(store.get_plugin("demo").unwrap().unwrap().scope, "[\"c1\"]");
+        assert!(!store.set_plugin_scope("ghost", "").unwrap());
         assert!(store.delete_plugin("demo").unwrap());
 
         // mistakes：去重（含 node_id 为 NULL）、按会话/节点查询、删除
@@ -1829,7 +1938,11 @@ mod tests {
                  VALUES('old1',NULL,NULL,NULL,NULL,NULL,NULL,111,222);
                  INSERT INTO messages(session_id,role,text,meta,created) VALUES('old1','user','旧消息内容',NULL,115);
                  INSERT INTO nodes(id,session_id,title,body,kind,tags,sem_keys,score,layer,parent,created)
-                 VALUES('oldn1','old1',NULL,'旧节点正文',NULL,NULL,NULL,NULL,NULL,NULL,120);",
+                 VALUES('oldn1','old1',NULL,'旧节点正文',NULL,NULL,NULL,NULL,NULL,NULL,120);
+                 CREATE TABLE plugins(name TEXT PRIMARY KEY, version TEXT DEFAULT '', manifest TEXT DEFAULT '{}',
+                 enabled INTEGER DEFAULT 1, installed_at INTEGER);
+                 INSERT INTO plugins(name,version,manifest,enabled,installed_at)
+                 VALUES('oldplug','0.9','{}',0,130);",
             )
             .unwrap();
         }
@@ -1846,6 +1959,13 @@ mod tests {
         assert_eq!(n.tags, "[]");
         assert_eq!(n.layer, "L1");
         assert_eq!(n.score, 0);
+        // 旧 plugins 表补列后旧行可读、新字段默认空
+        let old_plug = store.get_plugin("oldplug").unwrap().unwrap();
+        assert_eq!(old_plug.version, "0.9");
+        assert!(!old_plug.enabled);
+        assert_eq!(old_plug.category, "");
+        assert_eq!(old_plug.source, "");
+        assert!(store.set_plugin_scope("oldplug", "[\"c1\"]").unwrap());
         // 补齐的新表可直接用
         store.kv_set("k", "v").unwrap();
         assert_eq!(store.kv_get("k").unwrap().as_deref(), Some("v"));

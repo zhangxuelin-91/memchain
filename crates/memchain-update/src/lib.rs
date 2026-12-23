@@ -16,20 +16,22 @@ pub mod manifest;
 pub mod plan;
 
 pub use exec::{
-    apply_update, download_package, fetch_candidates, plain_update_error, prune_old_backups,
-    recover_journal, resolve_url, restore_from_backup, rollback_update, smoke_test_sidecar,
-    write_file_atomic, ApplyGate, ApplyOptions, ApplyOutcome, BackupMetaFile, Candidate, Fetcher,
+    apply_update, download_installer, download_package, fetch_candidates, installer_file_name,
+    launch_installer, plain_update_error, prune_old_backups, recover_journal, resolve_url,
+    restore_from_backup, rollback_update, smoke_test_sidecar, write_file_atomic, ApplyGate,
+    ApplyOptions, ApplyOutcome, BackupMetaFile, Candidate, Fetcher, InstallerOutcome,
     JournalRecovery, PackageFile, ReqwestFetcher, RollbackOutcome, SmokeFn, UpdateExecError,
-    UpdatePackage, UpdateTargets,
+    UpdatePackage, UpdateTargets, INSTALLER_MAX_BYTES,
 };
 
 pub use manifest::{
     check_package_version, is_allowed_update_file, is_valid_semver, is_valid_sha256_hex,
-    parse_manifest, sha256_hex, validate_manifest, verify_sha256, Manifest, ManifestError,
-    ManifestFile, ALLOWED_UPDATE_EXTENSIONS, ALLOWED_UPDATE_FILES, FRONTEND_DIST_PREFIX,
+    parse_manifest, sha256_hex, validate_manifest, verify_sha256, InstallerInfo, Manifest,
+    ManifestError, ManifestFile, ALLOWED_UPDATE_EXTENSIONS, ALLOWED_UPDATE_FILES,
+    FRONTEND_DIST_PREFIX,
 };
 pub use plan::{
-    candidate_threshold, check_manual_apply, decide, is_backing_off, note_failure,
+    candidate_threshold, check_manual_apply, decide, is_backing_off, needs_reinstall, note_failure,
     parse_custom_sources, rank_candidates, rollback_pin, should_stop_after_source, Channel,
     FailedMemo, UpdateDecision,
 };

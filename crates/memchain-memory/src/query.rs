@@ -216,8 +216,15 @@ fn is_cons_delim(c: char) -> bool {
 
 /// `chars[pos..]` 是否以 `word` 开头。
 fn starts_with_at(chars: &[char], pos: usize, word: &str) -> bool {
-    let w: Vec<char> = word.chars().collect();
-    pos + w.len() <= chars.len() && chars[pos..pos + w.len()] == w[..]
+    // 逐字比对不分配（同 doc::starts_with，热路径禁 collect）
+    let mut i = pos;
+    for wc in word.chars() {
+        if chars.get(i) != Some(&wc) {
+            return false;
+        }
+        i += 1;
+    }
+    true
 }
 
 /// JS 正则 `(?:以|是|为|叫|名为|叫做|：|:|「|“)([^\s，。；、！？?]{1,16}?)<tail>`

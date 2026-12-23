@@ -13,8 +13,11 @@ pub use store::{
 /// 同一版本，不必自己再声明一份依赖对齐版本。
 pub use rusqlite;
 
-/// 建表 SQL：与 sidecar 启动时 `db.exec(...)` 逐字一致（数据文件格式
+/// 建表 SQL：与 sidecar 启动时 `db.exec(...)` 同库兼容（数据文件格式
 /// 兼容现库，迁移后旧库可直接打开）。全部 IF NOT EXISTS，可重复执行。
+/// plugins 表多出 category/source/scope/install_dir 四列（DSH 插件
+/// 分类/来源/作用域/落盘目录）：新库直接带列，旧库由 store 打开时
+/// ALTER 补列；sidecar 的显式列 INSERT 不受影响。
 pub const SCHEMA_SQL: &str = "\
 CREATE TABLE IF NOT EXISTS accounts(email TEXT PRIMARY KEY, pass_hash TEXT, salt TEXT, created INTEGER);
 CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY, title TEXT, parent TEXT, pinned INTEGER DEFAULT 0,
@@ -27,7 +30,8 @@ parent TEXT, created INTEGER);
 CREATE TABLE IF NOT EXISTS providers(id TEXT PRIMARY KEY, name TEXT, base_url TEXT, models TEXT DEFAULT '[]',
 key_tail TEXT DEFAULT '', custom INTEGER DEFAULT 0, updated INTEGER);
 CREATE TABLE IF NOT EXISTS plugins(name TEXT PRIMARY KEY, version TEXT DEFAULT '', manifest TEXT DEFAULT '{}',
-enabled INTEGER DEFAULT 1, installed_at INTEGER);
+enabled INTEGER DEFAULT 1, installed_at INTEGER, category TEXT DEFAULT '', source TEXT DEFAULT '',
+scope TEXT DEFAULT '', install_dir TEXT DEFAULT '');
 CREATE TABLE IF NOT EXISTS kv(k TEXT PRIMARY KEY, v TEXT);
 CREATE TABLE IF NOT EXISTS mistakes(id TEXT PRIMARY KEY, node_id TEXT, session_id TEXT,
 wrong TEXT, correct TEXT DEFAULT '', source TEXT DEFAULT '', created INTEGER);

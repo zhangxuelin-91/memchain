@@ -1,6 +1,6 @@
 {
-  "version": "0.3.32",
-  "packageUrl": "package-0.3.32.json",
-  "sha256": "59822a4583d2fd8aab2e6c0af362985f881852c57e1ce980113070d81aa49f0d",
-  "notes": "sidecar业务全迁Rust/远程embedding/测试迁Rust"
+  "version": "0.3.33",
+  "packageUrl": "package-0.3.33.json",
+  "sha256": "a30af2c07a0222273350cb16896a29137ededa47d5823d9eadc6e61bcb6b1422",
+  "notes": "大改重装弹窗/DSH插件真导入/sidecar瘦身/检索提速"
 }

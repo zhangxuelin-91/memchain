@@ -27,7 +27,7 @@ const dataDir = dunce(process.env.MEMCHAIN_DATA_DIR) || join(here, '..', 'data')
 const dbPath = join(dataDir, 'memchain.db');
 const credPath = join(dataDir, 'credentials.json');
 const port = +(process.env.MEMCHAIN_PORT || 17890);
-const VERSION = '0.3.32';
+const VERSION = '0.3.33';
 const workspaceRoot = resolve(dunce(process.env.MEMCHAIN_WORKSPACE) || join(here, '..', 'workspace'));
 try { await mkdir(workspaceRoot, { recursive: true }); await mkdir(dataDir, { recursive: true }); }
 catch (e) { console.error('数据/工作目录无法创建（权限或磁盘问题）：', e.message); process.exit(2); }
@@ -209,6 +209,107 @@ function startUpdateLoop(initialDelayMs, disabled) {
   setTimeout(tick, initialDelayMs);
 }
 
+// ---------- 数据驱动路由表 ----------
+// [method, pattern, core op, payload?, opts?]：pattern 中 :name 为单段
+// 捕获 [^/]+，捕获名即 payload 键名。payload 省略={}，'body'={body:解析
+// 后 JSON}，'body?'=解析失败按 {}，'param'=捕获原样（不 decode），
+// 'param!'=decodeURIComponent，'+body' 后缀同理再带 body（decode 先于
+// body 解析，与原手写求值序一致）；函数 (ctx)=>payload 自定义（query）。
+// opts 原样透传 coreData：{timeout, outdatedWhat, channel}。表序即原
+// if 链顺序、首个命中者胜；health/chat SSE/plugins-load/skills/mcp/
+// update 落地·回滚·channel/静态为特殊路由手写，与表内 pattern 无重叠。
+const ROUTES = [
+  ['GET', '/api/mail/config', 'mail.config.get'], ['POST', '/api/mail/config', 'mail.config.post', 'body'],
+  ['POST', '/api/mail/test', 'mail.test', 'body', { timeout: 60000 }],
+  ['POST', '/api/auth/send-code', 'auth.sendCode', 'body', { timeout: 60000 }],
+  ['POST', '/api/auth/verify-code', 'auth.code.verify', 'body'],
+  ['POST', '/api/auth/register', 'auth.register', 'body'],
+  ['POST', '/api/auth/login', 'auth.login', 'body'],
+  // 会话 / 消息（id/sessionId 原样，唯 truncate 解码）
+  ['GET', '/api/sessions', 'sessions.list'], ['POST', '/api/sessions', 'sessions.create', 'body'],
+  ['PATCH', '/api/sessions/:id', 'sessions.patch', 'param+body'],
+  ['DELETE', '/api/sessions/:id', 'sessions.delete', 'param'],
+  ['GET', '/api/sessions/:sessionId/messages', 'messages.list', 'param'],
+  ['POST', '/api/sessions/:sessionId/messages', 'messages.post', 'param+body'],
+  ['DELETE', '/api/sessions/:sessionId/messages', 'messages.truncate', c => ({ sessionId: decodeURIComponent(c.p.sessionId), keep: c.q.get('keep') })],
+  // 记忆节点 / 提炼 / 语义修改 / 记错本 / 检索 / SLC（节点/记错 id 解码）
+  ['GET', '/api/memory/nodes', 'nodes.list', c => ({ sessionId: c.q.get('sessionId') })], ['POST', '/api/memory/nodes', 'nodes.create', 'body'],
+  ['PATCH', '/api/memory/nodes/:id', 'nodes.patch', 'param!+body'],
+  ['DELETE', '/api/memory/nodes/:id', 'nodes.delete', 'param!'],
+  ['POST', '/api/memory/extract', 'memory.extractSession', 'body', { outdatedWhat: '记忆提炼' }],
+  ['POST', '/api/memory/semantic-edit', 'memory.semanticEdit', 'body', { timeout: 180000, outdatedWhat: '记忆总结' }],
+  ['GET', '/api/memory/mistakes', 'mistakes.list', c => ({ q: c.q.get('q') || '', sessionId: c.q.get('sessionId') })],
+  ['POST', '/api/memory/mistakes', 'mistakes.create', 'body'],
+  ['DELETE', '/api/memory/mistakes/:id', 'mistakes.delete', 'param!'],
+  ['GET', '/api/memory/search', 'memory.searchSession', c => ({ q: c.q.get('q') || '', limit: c.q.get('limit') ?? undefined,
+    sessionId: c.q.get('sessionId') || undefined, mode: c.q.get('mode') || undefined }), { outdatedWhat: '记忆检索' }],
+  ['GET', '/api/memory/slc', 'memory.slc'],
+  ['POST', '/api/memory/slc/rebalance', 'memory.rebalance', 'body?'],
+  ['POST', '/api/voice/hotwords', 'voice.hotwords', 'body'],
+  ['POST', '/api/voice/correct', 'voice.correct', 'body'],
+  ['POST', '/api/voice/transcribe', 'voice.transcribeRoute', 'body', { timeout: 180000 }],
+  ['POST', '/api/prompt/optimize', 'prompt.optimizeRoute', 'body', { timeout: 300000, outdatedWhat: '提示词优化' }],
+  // 提供商 / 模型探测（id 原样）；多智能体
+  ['GET', '/api/providers', 'providers.list'], ['POST', '/api/providers', 'providers.upsert', 'body'],
+  ['DELETE', '/api/providers/:id', 'providers.delete', 'param'],
+  ['POST', '/api/models/fetch', 'models.fetch', 'body', { timeout: 60000 }],
+  ['POST', '/api/providers/test', 'providers.test', 'body', { timeout: 60000 }],
+  ['POST', '/api/multi', 'multi.send', 'body', { timeout: 300000 }],
+  // 插件（name 解码；load 为特殊路由）/ 状态镜像 / 共享 / 任务
+  ['GET', '/api/plugins', 'plugins.list'], ['POST', '/api/plugins', 'plugins.create', 'body'],
+  // DSH bundle 真导入（本地目录/tgz 解包校验落盘，core 沙箱真加载后登记）
+  ['POST', '/api/plugins/import-local', 'plugins.importLocal', 'body', { timeout: 120000 }],
+  ['POST', '/api/plugins/import-tarball', 'plugins.importTarball', 'body', { timeout: 180000 }],
+  ['DELETE', '/api/plugins/:name', 'plugins.delete', 'param!'],
+  ['PATCH', '/api/plugins/:name', 'plugins.patch', 'param!+body'],
+  ['GET', '/api/state', 'state.get'], ['PUT', '/api/state', 'state.put', 'body'],
+  ['POST', '/api/share/organize', 'share.organize', 'body'],
+  ['DELETE', '/api/share/:id', 'share.delete', 'param!'],
+  ['GET', '/api/share/groups', 'share.groups'],
+  ['GET', '/api/tasks', 'tasks.get'], ['PUT', '/api/tasks', 'tasks.put', 'body'],
+  ['GET', '/api/update/check', 'update.check', undefined, { timeout: 90000 }],
+  ['GET', '/api/update/status', 'update.status'],
+  // 大改安装包下载+启动（core 只认 manifest 同步信息；长下载走 update 通道不堵业务）
+  ['POST', '/api/update/installer', 'update.installer', 'body', { timeout: 600000, channel: 'update' }],
+  ['GET', '/api/perm', 'perm.get'], ['PUT', '/api/perm', 'perm.put', 'body'],
+  ['GET', '/api/files/list', 'files.list', c => ({ path: c.q.get('path') || undefined })],
+  ['GET', '/api/files/read', 'files.read', c => ({ path: c.q.get('path') || undefined })],
+  ['POST', '/api/files/write', 'files.write', 'body'],
+  ['POST', '/api/exec', 'exec.run', 'body', { timeout: 180000 }],
+  ['POST', '/api/team/create', 'team.create', 'body?'],
+  ['POST', '/api/team/join', 'team.join', 'body'],
+  ['POST', '/api/team/push', 'team.push', 'body'],
+  ['GET', '/api/team/pull', 'team.pull', c => ({ code: c.q.get('code') || '', since: +(c.q.get('since') || 0) })],
+  ['POST', '/api/team/sync-from', 'team.syncFrom', 'body', { timeout: 30000 }],
+  ['POST', '/api/team/mirror', 'team.mirror', 'body', { timeout: 30000 }],
+].map(([method, pattern, op, payload, opts]) => {
+  const names = [];
+  const re = new RegExp('^' + pattern.split('/').map(seg => seg.startsWith(':')
+    ? (names.push(seg.slice(1)), '([^/]+)')
+    : seg.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('/') + '$');
+  return { method, op, payload, opts, re, names };
+});
+// 命中返回 true（响应已回）；payload 构建抛错（坏 JSON/坏编码）原样上抛外层 catch。
+async function dispatchRoute(req, res, path, method, url) {
+  for (const r of ROUTES) {
+    const m = r.method === method ? r.re.exec(path) : null;
+    if (!m) continue;
+    const p = {}; r.names.forEach((n, i) => { p[n] = m[i + 1]; });
+    const spec = r.payload; let payload;
+    if (typeof spec === 'function') payload = await spec({ req, url, q: url.searchParams, p });
+    else if (spec === 'body') payload = { body: await bodyJson(req) };
+    else if (spec === 'body?') payload = { body: await bodyJson(req).catch(() => ({})) };
+    else if (typeof spec === 'string' && spec.startsWith('param')) {
+      const key = r.names[0];
+      payload = { [key]: spec.includes('!') ? decodeURIComponent(p[key]) : p[key] };
+      if (spec.endsWith('+body')) payload.body = await bodyJson(req);
+    } else payload = {};
+    await coreRoute(res, r.op, payload, r.opts);
+    return true;
+  }
+  return false;
+}
+
 // ---------- HTTP ----------
 // maxHeaderSize 放宽：记忆检索 GET 带中文查询时 URL 编码膨胀，默认 16KB
 // 在约 2000 汉字查询时直接 431（实测），本地服务放宽到 64KB
@@ -238,102 +339,7 @@ const server = createServer({ maxHeaderSize: 65536 }, async (req, res) => {
         core: !!coreBin() });
     }
 
-    // --- 发信通道 / 账号 ---
-    if (path === '/api/mail/config' && method === 'GET')
-      return await coreRoute(res, 'mail.config.get');
-    if (path === '/api/mail/config' && method === 'POST')
-      return await coreRoute(res, 'mail.config.post', { body: await bodyJson(req) });
-    if (path === '/api/mail/test' && method === 'POST')
-      return await coreRoute(res, 'mail.test', { body: await bodyJson(req) }, { timeout: 60000 });
-    if (path === '/api/auth/send-code' && method === 'POST')
-      return await coreRoute(res, 'auth.sendCode', { body: await bodyJson(req) }, { timeout: 60000 });
-    if (path === '/api/auth/verify-code' && method === 'POST')
-      return await coreRoute(res, 'auth.code.verify', { body: await bodyJson(req) });
-    if (path === '/api/auth/register' && method === 'POST')
-      return await coreRoute(res, 'auth.register', { body: await bodyJson(req) });
-    if (path === '/api/auth/login' && method === 'POST')
-      return await coreRoute(res, 'auth.login', { body: await bodyJson(req) });
-
-    // --- 会话 / 消息 ---
-    if (path === '/api/sessions' && method === 'GET')
-      return await coreRoute(res, 'sessions.list');
-    if (path === '/api/sessions' && method === 'POST')
-      return await coreRoute(res, 'sessions.create', { body: await bodyJson(req) });
-    const sessMatch = path.match(/^\/api\/sessions\/([^/]+)$/);
-    if (sessMatch && method === 'PATCH')
-      return await coreRoute(res, 'sessions.patch', { id: sessMatch[1], body: await bodyJson(req) });
-    if (sessMatch && method === 'DELETE')
-      return await coreRoute(res, 'sessions.delete', { id: sessMatch[1] });
-    const msgMatch = path.match(/^\/api\/sessions\/([^/]+)\/messages$/);
-    if (msgMatch && method === 'GET')
-      return await coreRoute(res, 'messages.list', { sessionId: msgMatch[1] });
-    if (msgMatch && method === 'POST')
-      return await coreRoute(res, 'messages.post', { sessionId: msgMatch[1], body: await bodyJson(req) });
-    if (msgMatch && method === 'DELETE')
-      return await coreRoute(res, 'messages.truncate',
-        { sessionId: decodeURIComponent(msgMatch[1]), keep: url.searchParams.get('keep') });
-
-    // --- 记忆节点 / 提炼 / 语义修改 / 记错本 / 检索 / SLC ---
-    if (path === '/api/memory/nodes' && method === 'GET')
-      return await coreRoute(res, 'nodes.list', { sessionId: url.searchParams.get('sessionId') });
-    if (path === '/api/memory/nodes' && method === 'POST')
-      return await coreRoute(res, 'nodes.create', { body: await bodyJson(req) });
-    const nodeMatch = path.match(/^\/api\/memory\/nodes\/([^/]+)$/);
-    if (nodeMatch && method === 'PATCH')
-      return await coreRoute(res, 'nodes.patch',
-        { id: decodeURIComponent(nodeMatch[1]), body: await bodyJson(req) });
-    if (nodeMatch && method === 'DELETE')
-      return await coreRoute(res, 'nodes.delete', { id: decodeURIComponent(nodeMatch[1]) });
-    if (path === '/api/memory/extract' && method === 'POST')
-      return await coreRoute(res, 'memory.extractSession',
-        { body: await bodyJson(req) }, { outdatedWhat: '记忆提炼' });
-    if (path === '/api/memory/semantic-edit' && method === 'POST')
-      return await coreRoute(res, 'memory.semanticEdit',
-        { body: await bodyJson(req) }, { timeout: 180000, outdatedWhat: '记忆总结' });
-    if (path === '/api/memory/mistakes' && method === 'GET')
-      return await coreRoute(res, 'mistakes.list',
-        { q: url.searchParams.get('q') || '', sessionId: url.searchParams.get('sessionId') });
-    if (path === '/api/memory/mistakes' && method === 'POST')
-      return await coreRoute(res, 'mistakes.create', { body: await bodyJson(req) });
-    const mistakeMatch = path.match(/^\/api\/memory\/mistakes\/([^/]+)$/);
-    if (mistakeMatch && method === 'DELETE')
-      return await coreRoute(res, 'mistakes.delete', { id: decodeURIComponent(mistakeMatch[1]) });
-    if (path === '/api/memory/search' && method === 'GET')
-      return await coreRoute(res, 'memory.searchSession', {
-        q: url.searchParams.get('q') || '',
-        limit: url.searchParams.get('limit') ?? undefined,
-        sessionId: url.searchParams.get('sessionId') || undefined,
-        mode: url.searchParams.get('mode') || undefined }, { outdatedWhat: '记忆检索' });
-    if (path === '/api/memory/slc' && method === 'GET')
-      return await coreRoute(res, 'memory.slc');
-    if (path === '/api/memory/slc/rebalance' && method === 'POST')
-      return await coreRoute(res, 'memory.rebalance',
-        { body: await bodyJson(req).catch(() => ({})) });
-
-    // --- 语音 / 提示词优化 ---
-    if (path === '/api/voice/hotwords' && method === 'POST')
-      return await coreRoute(res, 'voice.hotwords', { body: await bodyJson(req) });
-    if (path === '/api/voice/correct' && method === 'POST')
-      return await coreRoute(res, 'voice.correct', { body: await bodyJson(req) });
-    if (path === '/api/voice/transcribe' && method === 'POST')
-      return await coreRoute(res, 'voice.transcribeRoute',
-        { body: await bodyJson(req) }, { timeout: 180000 });
-    if (path === '/api/prompt/optimize' && method === 'POST')
-      return await coreRoute(res, 'prompt.optimizeRoute',
-        { body: await bodyJson(req) }, { timeout: 300000, outdatedWhat: '提示词优化' });
-
-    // --- 提供商 / 模型探测 ---
-    if (path === '/api/providers' && method === 'GET')
-      return await coreRoute(res, 'providers.list');
-    if (path === '/api/providers' && method === 'POST')
-      return await coreRoute(res, 'providers.upsert', { body: await bodyJson(req) });
-    const provMatch = path.match(/^\/api\/providers\/([^/]+)$/);
-    if (provMatch && method === 'DELETE')
-      return await coreRoute(res, 'providers.delete', { id: provMatch[1] });
-    if (path === '/api/models/fetch' && method === 'POST')
-      return await coreRoute(res, 'models.fetch', { body: await bodyJson(req) }, { timeout: 60000 });
-    if (path === '/api/providers/test' && method === 'POST')
-      return await coreRoute(res, 'providers.test', { body: await bodyJson(req) }, { timeout: 60000 });
+    if (await dispatchRoute(req, res, path, method, url)) return;
 
     // --- 模型对话（流式 SSE 转发） ---
     if (path === '/api/chat' && method === 'POST') {
@@ -372,40 +378,12 @@ const server = createServer({ maxHeaderSize: 65536 }, async (req, res) => {
       res.write('data: [DONE]\n\n');
       return res.end();
     }
-    if (path === '/api/multi' && method === 'POST')
-      return await coreRoute(res, 'multi.send', { body: await bodyJson(req) }, { timeout: 300000 });
-
-    // --- 插件 / 前端状态镜像 / 共享 / 任务 ---
-    if (path === '/api/plugins' && method === 'GET')
-      return await coreRoute(res, 'plugins.list');
-    if (path === '/api/plugins' && method === 'POST')
-      return await coreRoute(res, 'plugins.create', { body: await bodyJson(req) });
+    // --- 特殊：插件加载（先校验 code） ---
     if (path === '/api/plugins/load' && method === 'POST') {
       const b = await bodyJson(req);
       if (!b.code) return json(res, 400, { ok: false, hint: '缺插件代码 code' });
       return await coreRoute(res, 'plugin.load', { code: b.code, config: b.config || {} });
     }
-    const plugMatch = path.match(/^\/api\/plugins\/([^/]+)$/);
-    if (plugMatch && method === 'DELETE')
-      return await coreRoute(res, 'plugins.delete', { name: decodeURIComponent(plugMatch[1]) });
-    if (plugMatch && method === 'PATCH')
-      return await coreRoute(res, 'plugins.patch',
-        { name: decodeURIComponent(plugMatch[1]), body: await bodyJson(req) });
-    if (path === '/api/state' && method === 'GET')
-      return await coreRoute(res, 'state.get');
-    if (path === '/api/state' && method === 'PUT')
-      return await coreRoute(res, 'state.put', { body: await bodyJson(req) });
-    if (path === '/api/share/organize' && method === 'POST')
-      return await coreRoute(res, 'share.organize', { body: await bodyJson(req) });
-    const shareDel = path.match(/^\/api\/share\/([^/]+)$/);
-    if (shareDel && method === 'DELETE')
-      return await coreRoute(res, 'share.delete', { id: decodeURIComponent(shareDel[1]) });
-    if (path === '/api/share/groups' && method === 'GET')
-      return await coreRoute(res, 'share.groups');
-    if (path === '/api/tasks' && method === 'GET')
-      return await coreRoute(res, 'tasks.get');
-    if (path === '/api/tasks' && method === 'PUT')
-      return await coreRoute(res, 'tasks.put', { body: await bodyJson(req) });
 
     // --- Skill / MCP ---
     if (path === '/api/skills/detect' && method === 'GET') {
@@ -426,9 +404,7 @@ const server = createServer({ maxHeaderSize: 65536 }, async (req, res) => {
       return await coreRoute(res, 'mcp.test', { ...b, clientVersion: VERSION });
     }
 
-    // --- 热更新 ---
-    if (path === '/api/update/check' && method === 'GET')
-      return await coreRoute(res, 'update.check', {}, { timeout: 90000 });
+    // --- 特殊：热更新落地/回滚/channel（并发门、重启、切换后补跑） ---
     if (path === '/api/update/apply' && method === 'POST') {
       const out = await manualUpdateRoute(res, 'update.applyRoute',
         { body: await bodyJson(req) },
@@ -450,38 +426,6 @@ const server = createServer({ maxHeaderSize: 65536 }, async (req, res) => {
       if (out && out.ok) runUpdateTick(); // 切换后立刻补跑一轮
       return;
     }
-    if (path === '/api/update/status' && method === 'GET')
-      return await coreRoute(res, 'update.status');
-
-    // --- 权限档 / 本地文件 / 执行命令 ---
-    if (path === '/api/perm' && method === 'GET')
-      return await coreRoute(res, 'perm.get');
-    if (path === '/api/perm' && method === 'PUT')
-      return await coreRoute(res, 'perm.put', { body: await bodyJson(req) });
-    if (path === '/api/files/list' && method === 'GET')
-      return await coreRoute(res, 'files.list', { path: url.searchParams.get('path') || undefined });
-    if (path === '/api/files/read' && method === 'GET')
-      return await coreRoute(res, 'files.read', { path: url.searchParams.get('path') || undefined });
-    if (path === '/api/files/write' && method === 'POST')
-      return await coreRoute(res, 'files.write', { body: await bodyJson(req) });
-    if (path === '/api/exec' && method === 'POST')
-      return await coreRoute(res, 'exec.run', { body: await bodyJson(req) }, { timeout: 180000 });
-
-    // --- 团队局域网同步 ---
-    if (path === '/api/team/create' && method === 'POST')
-      return await coreRoute(res, 'team.create', { body: await bodyJson(req).catch(() => ({})) });
-    if (path === '/api/team/join' && method === 'POST')
-      return await coreRoute(res, 'team.join', { body: await bodyJson(req) });
-    if (path === '/api/team/push' && method === 'POST')
-      return await coreRoute(res, 'team.push', { body: await bodyJson(req) });
-    if (path === '/api/team/pull' && method === 'GET')
-      return await coreRoute(res, 'team.pull',
-        { code: url.searchParams.get('code') || '', since: +(url.searchParams.get('since') || 0) });
-    if (path === '/api/team/sync-from' && method === 'POST')
-      return await coreRoute(res, 'team.syncFrom', { body: await bodyJson(req) }, { timeout: 30000 });
-    if (path === '/api/team/mirror' && method === 'POST')
-      return await coreRoute(res, 'team.mirror', { body: await bodyJson(req) }, { timeout: 30000 });
-
     // --- 静态前端：React 构建产物 frontend-dist 为默认界面 ---
     if (path === '/react' || path === '/react/' || path.startsWith('/react/')) {
       const target = path.startsWith('/react/assets/') ? path.slice('/react'.length) : '/';

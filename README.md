@@ -92,6 +92,9 @@ cd sidecar && node server.mjs        # http://127.0.0.1:17890
   推送后调试通道软件 10 秒内自动更新，正式通道 30 分钟内自动更新，不用重新打包安装。
 - 接口：`GET /api/update/check|status|channel`、`PUT /api/update/channel`（{channel,repo,url}）、
   `POST /api/update/apply|rollback`。
+- 大改需重装时 manifest 加 `installer:{version,url,notes?,sha256?}`：旧壳软件内弹窗，
+  点「立即更新」下载并启动安装包（`POST /api/update/installer`），小更新仍静默热更新。
+  字段/判定/发布参数见 `docs/update-installer.md`。
 
 ### Avery 操作（只做一次）
 1. GitHub 建空仓库，名字 `memchain`（不要勾选初始化 README）。

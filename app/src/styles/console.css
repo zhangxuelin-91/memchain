@@ -118,8 +118,8 @@
 #chain .node{position:relative}
 #chain .node.tree-kid::before{content:'';position:absolute;left:-13px;top:0;width:11px;height:22px;border-left:1.5px solid var(--line2);border-bottom:1.5px solid var(--line2);border-bottom-left-radius:8px}
 .gedge{stroke:var(--line2);stroke-width:1.8;fill:none;marker-end:url(#mcArrow)}
-#graphComposer button{padding:11px 16px;border-radius:11px;border:none;background:var(--ink);color:var(--bg);font-weight:750;cursor:pointer;white-space:nowrap}
-#graphComposer button:disabled{opacity:.5}
+.graph-composer button{padding:11px 16px;border-radius:11px;border:none;background:var(--ink);color:var(--bg);font-weight:750;cursor:pointer;white-space:nowrap}
+.graph-composer button:disabled{opacity:.5}
 .gnode.break circle{fill:var(--ink);stroke:var(--ink);stroke-width:3.5}
 .gnode.break text{font-weight:850}
 .gnode .star{fill:var(--bg);font-size:17px;font-weight:900}
@@ -137,16 +137,16 @@
 #memEdit .row{display:flex;gap:8px;margin-top:8px}
 #memNote{font-size:12px;color:var(--muted);margin-top:8px;line-height:1.6}
 @media(max-width:720px){
-  #graphComposer{left:8px;right:8px;bottom:8px}
-  #graphComposer select{max-width:118px}
+  .graph-composer{left:8px;right:8px;bottom:8px}
+  .graph-composer select{max-width:118px}
   #graphBody{padding-bottom:60px}
 }
 #graphBody{flex:1;display:flex;overflow:hidden;min-height:0;padding-bottom:0!important}
 #page-memory{padding-bottom:14px}
-#graphComposer{position:sticky!important;left:auto!important;right:auto!important;bottom:0!important;z-index:8;display:flex;gap:8px;align-items:center;background:var(--panel);border:1.5px solid var(--line);border-radius:16px;padding:8px;box-shadow:0 -6px 18px rgba(0,0,0,.06);margin-top:14px;flex-wrap:wrap}
-#graphComposer #gcLabel{width:100%;font-size:12px;font-weight:800;letter-spacing:1px;color:var(--muted)}
-#graphComposer select{max-width:none;padding:10px;border:1.5px solid var(--line);border-radius:11px;background:var(--panel2);color:var(--ink);font:inherit;font-size:13px;flex:1 1 130px}
-#graphComposer input{flex:2 1 160px;min-width:0;padding:11px 13px;border:1.5px solid var(--line);border-radius:11px;background:var(--panel2);color:var(--ink);font:inherit}
+.graph-composer{position:sticky!important;left:auto!important;right:auto!important;bottom:0!important;z-index:8;display:flex;gap:8px;align-items:center;background:var(--panel);border:1.5px solid var(--line);border-radius:16px;padding:8px;box-shadow:0 -6px 18px rgba(0,0,0,.06);margin-top:14px;flex-wrap:wrap}
+.graph-composer .gc-label{width:100%;font-size:12px;font-weight:800;letter-spacing:1px;color:var(--muted)}
+.graph-composer select{max-width:none;padding:10px;border:1.5px solid var(--line);border-radius:11px;background:var(--panel2);color:var(--ink);font:inherit;font-size:13px;flex:1 1 130px}
+.graph-composer input{flex:2 1 160px;min-width:0;padding:11px 13px;border:1.5px solid var(--line);border-radius:11px;background:var(--panel2);color:var(--ink);font:inherit}
 .gnode.c-origin{color:#0e9f8a}
 .gnode.c-origin circle{fill:color-mix(in srgb,#0e9f8a 16%,var(--panel));stroke:#0e9f8a;stroke-width:2.6}
 .gnode.c-origin:hover circle{fill:color-mix(in srgb,#0e9f8a 34%,var(--panel))}

@@ -88,7 +88,7 @@
 //! 注意：构造 Sandbox 会确保 workspace 目录存在（不存在则创建）。
 
 use std::io::{self, BufRead, BufWriter, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use std::collections::{HashMap, HashSet};
@@ -703,8 +703,6 @@ fn handle_prompt_optimize(req: &Json) -> Json {
     ])
 }
 
-
-
 // ---------- 更新执行器 op（memchain-update） ----------
 //
 // sidecar 热更新链路的执行段（apply 原子替换/手动回滚/journal
@@ -793,12 +791,7 @@ fn handle_update_apply(req: &Json) -> Json {
     let smoke_fn = pick_str(req, &body, &["nodePath"]).map(|node| {
         let data_dir = data_dir.clone();
         move |buf: &[u8], pkg_version: &str| {
-            memchain_update::smoke_test_sidecar(
-                Path::new(&node),
-                &data_dir,
-                buf,
-                pkg_version,
-            )
+            memchain_update::smoke_test_sidecar(Path::new(&node), &data_dir, buf, pkg_version)
         }
     });
     let smoke: Option<&memchain_update::SmokeFn> =
@@ -991,11 +984,7 @@ fn handle_memory_extract(req: &Json) -> Json {
             }
         })
         .collect();
-    let nodes = memchain_memory::extract_nodes(
-        &msgs,
-        &existing_bodies,
-        memchain_storage::now_ms(),
-    );
+    let nodes = memchain_memory::extract_nodes(&msgs, &existing_bodies, memchain_storage::now_ms());
     ok(vec![
         ("engine".into(), Json::Str("rust".into())),
         (
@@ -1018,10 +1007,7 @@ fn handle_memory_extract(req: &Json) -> Json {
                             ),
                             ("score".into(), Json::Num(n.score.to_string())),
                             ("layer".into(), Json::Str(n.layer)),
-                            (
-                                "parentIndex".into(),
-                                Json::Num(n.parent_index.to_string()),
-                            ),
+                            ("parentIndex".into(), Json::Num(n.parent_index.to_string())),
                             ("created".into(), Json::Num(n.created.to_string())),
                         ])
                     })
@@ -1050,7 +1036,6 @@ fn handle_memory_summarize(req: &Json) -> Json {
         ("score".into(), Json::Num(sum.score.to_string())),
     ])
 }
-
 
 // ---------- 数据路由 op（memchain-storage 同库读写） ----------
 //
@@ -1087,7 +1072,10 @@ fn truthy(v: &Json) -> bool {
     match v {
         Json::Null => false,
         Json::Bool(b) => *b,
-        Json::Num(n) => n.parse::<f64>().map(|x| x != 0.0 && !x.is_nan()).unwrap_or(false),
+        Json::Num(n) => n
+            .parse::<f64>()
+            .map(|x| x != 0.0 && !x.is_nan())
+            .unwrap_or(false),
         Json::Str(s) => !s.is_empty(),
         Json::Arr(_) | Json::Obj(_) => true,
     }
@@ -1108,7 +1096,13 @@ fn js_string(v: &Json) -> String {
         Json::Str(s) => s.clone(),
         Json::Arr(items) => items
             .iter()
-            .map(|x| if matches!(x, Json::Null) { String::new() } else { js_string(x) })
+            .map(|x| {
+                if matches!(x, Json::Null) {
+                    String::new()
+                } else {
+                    js_string(x)
+                }
+            })
             .collect::<Vec<_>>()
             .join(","),
         Json::Obj(_) => "[object Object]".to_string(),
@@ -1192,9 +1186,18 @@ fn session_to_json(s: &Session) -> Json {
     Json::Obj(vec![
         ("id".into(), Json::Str(s.id.clone())),
         ("title".into(), Json::Str(s.title.clone())),
-        ("parent".into(), s.parent.clone().map_or(Json::Null, Json::Str)),
-        ("pinned".into(), Json::Num(if s.pinned { "1" } else { "0" }.into())),
-        ("archived".into(), Json::Num(if s.archived { "1" } else { "0" }.into())),
+        (
+            "parent".into(),
+            s.parent.clone().map_or(Json::Null, Json::Str),
+        ),
+        (
+            "pinned".into(),
+            Json::Num(if s.pinned { "1" } else { "0" }.into()),
+        ),
+        (
+            "archived".into(),
+            Json::Num(if s.archived { "1" } else { "0" }.into()),
+        ),
         ("goal".into(), Json::Str(s.goal.clone())),
         ("work_path".into(), Json::Str(s.work_path.clone())),
         ("created".into(), Json::Num(s.created.to_string())),
@@ -1213,7 +1216,10 @@ fn store_node_to_json(n: &StoreNode) -> Json {
         ("sem_keys".into(), Json::Str(n.sem_keys.clone())),
         ("score".into(), Json::Num(n.score.to_string())),
         ("layer".into(), Json::Str(n.layer.clone())),
-        ("parent".into(), n.parent.clone().map_or(Json::Null, Json::Str)),
+        (
+            "parent".into(),
+            n.parent.clone().map_or(Json::Null, Json::Str),
+        ),
         ("created".into(), Json::Num(n.created.to_string())),
     ])
 }
@@ -1221,8 +1227,14 @@ fn store_node_to_json(n: &StoreNode) -> Json {
 fn mistake_to_json(m: &StoreMistake) -> Json {
     Json::Obj(vec![
         ("id".into(), Json::Str(m.id.clone())),
-        ("node_id".into(), m.node_id.clone().map_or(Json::Null, Json::Str)),
-        ("session_id".into(), m.session_id.clone().map_or(Json::Null, Json::Str)),
+        (
+            "node_id".into(),
+            m.node_id.clone().map_or(Json::Null, Json::Str),
+        ),
+        (
+            "session_id".into(),
+            m.session_id.clone().map_or(Json::Null, Json::Str),
+        ),
         ("wrong".into(), Json::Str(m.wrong.clone())),
         ("correct".into(), Json::Str(m.correct.clone())),
         ("source".into(), Json::Str(m.source.clone())),
@@ -1275,8 +1287,14 @@ fn record_edit_mistake(
     let new_s = split_sentences(new_body);
     let new_norm: HashSet<String> = new_s.iter().map(|x| norm_text(x)).collect();
     let old_norm: HashSet<String> = old_s.iter().map(|x| norm_text(x)).collect();
-    let wrong: Vec<&String> = old_s.iter().filter(|x| !new_norm.contains(&norm_text(x))).collect();
-    let correct: Vec<&String> = new_s.iter().filter(|x| !old_norm.contains(&norm_text(x))).collect();
+    let wrong: Vec<&String> = old_s
+        .iter()
+        .filter(|x| !new_norm.contains(&norm_text(x)))
+        .collect();
+    let correct: Vec<&String> = new_s
+        .iter()
+        .filter(|x| !old_norm.contains(&norm_text(x)))
+        .collect();
     if wrong.is_empty() {
         return Ok(None);
     }
@@ -1566,8 +1584,16 @@ fn session_title(store: &Store, id: &str) -> String {
 }
 
 fn handle_mistakes_list(req: &Json) -> Json {
-    let q = opt_str(req, "q").ok().flatten().unwrap_or("").trim().to_string();
-    let sid = opt_str(req, "sessionId").ok().flatten().map(|s| s.to_string());
+    let q = opt_str(req, "q")
+        .ok()
+        .flatten()
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let sid = opt_str(req, "sessionId")
+        .ok()
+        .flatten()
+        .map(|s| s.to_string());
     with_store(req, |store| {
         let mut rows = match store.list_mistakes(2000) {
             Ok(r) => r,
@@ -1584,13 +1610,17 @@ fn handle_mistakes_list(req: &Json) -> Json {
             rows.retain(|m| {
                 m.wrong.contains(&q)
                     || m.correct.contains(&q)
-                    || toks.iter().any(|t| m.wrong.contains(t) || m.correct.contains(t))
+                    || toks
+                        .iter()
+                        .any(|t| m.wrong.contains(t) || m.correct.contains(t))
             });
         }
         let mut titles: HashMap<String, String> = HashMap::new();
         for m in &rows {
             if let Some(s) = &m.session_id {
-                titles.entry(s.clone()).or_insert_with(|| session_title(store, s));
+                titles
+                    .entry(s.clone())
+                    .or_insert_with(|| session_title(store, s));
             }
         }
         let total = rows.len();
@@ -1695,7 +1725,6 @@ fn handle_mistakes_delete(req: &Json) -> Json {
     })
 }
 
-
 // ---------- 数据路由 op 第二批：提供商/插件/状态镜像/SLC 回收 ----------
 //
 // 提供商真实密钥不进 core：sidecar 只传 keyTail 尾号，凭据文件读写
@@ -1717,7 +1746,10 @@ fn handle_providers_list(req: &Json) -> Json {
                             ("base_url".into(), Json::Str(p.base_url.clone())),
                             ("models".into(), Json::Str(p.models.clone())),
                             ("key_tail".into(), Json::Str(p.key_tail.clone())),
-                            ("custom".into(), Json::Num(if p.custom { "1" } else { "0" }.into())),
+                            (
+                                "custom".into(),
+                                Json::Num(if p.custom { "1" } else { "0" }.into()),
+                            ),
                         ])
                     })
                     .collect(),
@@ -1808,24 +1840,44 @@ fn handle_providers_delete(req: &Json) -> Json {
     })
 }
 
+pub(crate) fn plugin_scope_json(stored: &str) -> Json {
+    // 落库 scope：空串 = 全部对话（null），JSON 数组 = 白名单
+    if stored.trim().is_empty() {
+        return Json::Null;
+    }
+    Parser::parse(stored).unwrap_or(Json::Null)
+}
+
 fn handle_plugins_list(req: &Json) -> Json {
-    with_store(req, |store| match store.list_plugins() {
-        Ok(rows) => ok(vec![(
-            "plugins".into(),
-            Json::Arr(
-                rows.iter()
-                    .map(|p| {
-                        Json::Obj(vec![
-                            ("name".into(), Json::Str(p.name.clone())),
-                            ("version".into(), Json::Str(p.version.clone())),
-                            ("enabled".into(), Json::Num(if p.enabled { "1" } else { "0" }.into())),
-                            ("installed_at".into(), Json::Num(p.installed_at.to_string())),
-                        ])
-                    })
-                    .collect(),
-            ),
-        )]),
-        Err(e) => store_err(e),
+    let b = body_of(req);
+    let category = pick_str(req, &b, &["category"]);
+    let source = pick_str(req, &b, &["source"]);
+    with_store(req, |store| {
+        match store.list_plugins_filtered(category.as_deref(), source.as_deref()) {
+            Ok(rows) => ok(vec![(
+                "plugins".into(),
+                Json::Arr(
+                    rows.iter()
+                        .map(|p| {
+                            Json::Obj(vec![
+                                ("name".into(), Json::Str(p.name.clone())),
+                                ("version".into(), Json::Str(p.version.clone())),
+                                (
+                                    "enabled".into(),
+                                    Json::Num(if p.enabled { "1" } else { "0" }.into()),
+                                ),
+                                ("installed_at".into(), Json::Num(p.installed_at.to_string())),
+                                ("category".into(), Json::Str(p.category.clone())),
+                                ("source".into(), Json::Str(p.source.clone())),
+                                ("scope".into(), plugin_scope_json(&p.scope)),
+                                ("install_dir".into(), Json::Str(p.install_dir.clone())),
+                            ])
+                        })
+                        .collect(),
+                ),
+            )]),
+            Err(e) => store_err(e),
+        }
     })
 }
 
@@ -1835,49 +1887,52 @@ fn handle_plugins_create(req: &Json) -> Json {
         Some(v) if truthy(v) => v.clone(),
         _ => Json::Obj(Vec::new()),
     };
-    let name = match b.get("name") {
-        Some(v) if truthy(v) => js_string(v),
-        _ => match manifest.get("name") {
-            Some(v) if truthy(v) => js_string(v),
-            _ => String::new(),
-        },
+    let manifest_text = manifest.to_line();
+    let parsed = match memchain_plugin::parse_manifest_json(&manifest_text) {
+        Ok(m) => m,
+        Err(e) => return err_status(400, e),
     };
-    if name.is_empty() {
-        return err_status(400, "插件缺 name");
-    }
-    let bundle = manifest
-        .get("dsh")
-        .and_then(|d| d.get("bundle"))
-        .filter(|v| truthy(v))
-        .map(js_string);
-    if bundle.is_none() && !b.get("allowPlain").map(truthy).unwrap_or(false) {
-        return err_status(400, "package.json 里没有 dsh.bundle，不是 DSH 插件包");
-    }
-    if let Some(bundle) = bundle {
-        let m = memchain_plugin::Manifest {
-            name: name.clone(),
-            version: String::new(),
-            dsh_bundle: Some(bundle),
-            permissions: Vec::new(),
+    let req_name = match b.get("name") {
+        Some(v) if truthy(v) => Some(js_string(v)),
+        _ => None,
+    };
+    let allow_plain = b.get("allowPlain").map(truthy).unwrap_or(false);
+    let validated =
+        match memchain_plugin::validate_manifest(req_name.as_deref(), &parsed, allow_plain) {
+            Ok(v) => v,
+            Err(e) => return err_status(400, e),
         };
-        if let Err(e) = memchain_plugin::validate_manifest(None, &m, false) {
-            return err_status(400, e);
-        }
-    }
-    let version = match manifest.get("version") {
-        Some(v) if truthy(v) => js_string(v),
-        _ => body_str_or(&b, "version", ""),
+    let name = validated.name.clone();
+    let version = if validated.version.is_empty() {
+        body_str_or(&b, "version", "")
+    } else {
+        validated.version.clone()
     };
+    // 分类：body 显式给的优先（发现页目录分类），其次 manifest 声明
+    let category = match pick_str(req, &b, &["category"]) {
+        Some(c) if !c.trim().is_empty() => c.trim().to_string(),
+        _ => validated.category.clone(),
+    };
+    let source = pick_str(req, &b, &["source"]).unwrap_or_default();
+    let install_dir = pick_str(req, &b, &["installDir", "install_dir"]).unwrap_or_default();
     with_store(req, |store| {
         let p = Plugin {
             name: name.clone(),
             version,
-            manifest: manifest.to_line(),
+            manifest: manifest_text,
             enabled: true,
             installed_at: memchain_storage::now_ms(),
+            category,
+            source,
+            scope: String::new(),
+            install_dir,
         };
         match store.upsert_plugin(&p) {
-            Ok(()) => ok(vec![("name".into(), Json::Str(name.clone()))]),
+            Ok(()) => ok(vec![
+                ("name".into(), Json::Str(name.clone())),
+                ("category".into(), Json::Str(p.category.clone())),
+                ("source".into(), Json::Str(p.source.clone())),
+            ]),
             Err(e) => store_err(e),
         }
     })
@@ -1892,6 +1947,335 @@ fn handle_plugins_delete(req: &Json) -> Json {
         Ok(_) => ok(vec![]),
         Err(e) => store_err(e),
     })
+}
+
+// ---------- DSH bundle 真导入（本地目录 / .tgz / 作用域 / spec） ----------
+//
+// 校验与解包全在 memchain-plugin::bundle（防穿越/链接/炸弹、
+// cordis.patch.yml 解析、沙箱真加载证明可加载）；这里只做
+// 参数拾取与落库。sidecar 路由接上前，前端本地/离线包走
+// 浏览器内同口径校验登记（见 PluginsPanel），core op 是
+// 落盘真导入的权威路径。
+
+fn inspection_json(
+    insp: &memchain_plugin::BundleInspection,
+    source: &str,
+    install_dir: &str,
+) -> Vec<(String, Json)> {
+    vec![
+        ("name".into(), Json::Str(insp.validated.name.clone())),
+        ("version".into(), Json::Str(insp.validated.version.clone())),
+        (
+            "category".into(),
+            Json::Str(insp.validated.category.clone()),
+        ),
+        ("source".into(), Json::Str(source.to_string())),
+        ("installDir".into(), Json::Str(install_dir.to_string())),
+        ("bundle".into(), Json::Str(insp.bundle_rel.clone())),
+        ("hasClient".into(), Json::Bool(insp.has_client)),
+        (
+            "patchEntries".into(),
+            Json::Arr(
+                insp.patch_entries
+                    .iter()
+                    .map(|e| {
+                        Json::Obj(vec![
+                            ("id".into(), e.id.clone().map_or(Json::Null, Json::Str)),
+                            ("name".into(), e.name.clone().map_or(Json::Null, Json::Str)),
+                            ("disabled".into(), Json::Bool(e.disabled)),
+                            (
+                                "configKeys".into(),
+                                Json::Arr(
+                                    e.config_keys.iter().map(|k| Json::Str(k.clone())).collect(),
+                                ),
+                            ),
+                        ])
+                    })
+                    .collect(),
+            ),
+        ),
+        (
+            "tools".into(),
+            Json::Arr(
+                insp.tools
+                    .iter()
+                    .map(|t| {
+                        Json::Obj(vec![
+                            ("name".into(), Json::Str(t.name.clone())),
+                            ("desc".into(), Json::Str(t.desc.clone())),
+                        ])
+                    })
+                    .collect(),
+            ),
+        ),
+        (
+            "files".into(),
+            Json::Arr(insp.files.iter().map(|f| Json::Str(f.clone())).collect()),
+        ),
+    ]
+}
+
+fn register_inspection(
+    req: &Json,
+    insp: &memchain_plugin::BundleInspection,
+    source: &str,
+    install_dir: &str,
+    category_override: Option<String>,
+) -> Json {
+    let category = category_override
+        .filter(|c| !c.trim().is_empty())
+        .unwrap_or_else(|| insp.validated.category.clone());
+    let source = source.to_string();
+    let install_dir = install_dir.to_string();
+    let mut pairs = inspection_json(insp, &source, &install_dir);
+    // category 覆盖时回显实际落库值
+    if let Some(slot) = pairs.iter_mut().find(|(k, _)| k == "category") {
+        slot.1 = Json::Str(category.clone());
+    }
+    with_store(req, |store| {
+        let p = Plugin {
+            name: insp.validated.name.clone(),
+            version: insp.validated.version.clone(),
+            manifest: insp.manifest_text.clone(),
+            enabled: true,
+            installed_at: memchain_storage::now_ms(),
+            category,
+            source,
+            scope: String::new(),
+            install_dir,
+        };
+        match store.upsert_plugin(&p) {
+            Ok(()) => ok(pairs),
+            Err(e) => store_err(e),
+        }
+    })
+}
+
+/// 本地目录真导入：读 manifest + cordis.patch.yml + bundle 入口，
+/// 沙箱真加载后登记（install_dir 记原目录）。
+fn handle_plugins_import_local(req: &Json) -> Json {
+    let b = body_of(req);
+    let path = pick_str(req, &b, &["path", "dir"]).unwrap_or_default();
+    if path.is_empty() {
+        return err_status(
+            400,
+            "先选择插件文件夹（里面要有 package.json 与 cordis.patch.yml）",
+        );
+    }
+    let insp = match memchain_plugin::inspect_plugin_dir(Path::new(&path)) {
+        Ok(i) => i,
+        Err(e) => return err_status(400, e),
+    };
+    let source = pick_str(req, &b, &["source"]).unwrap_or_else(|| "local".to_string());
+    let install_dir = Path::new(&path)
+        .canonicalize()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or(path);
+    register_inspection(
+        req,
+        &insp,
+        &source,
+        &install_dir,
+        pick_str(req, &b, &["category"]),
+    )
+}
+
+fn decode_base64(text: &str) -> Result<Vec<u8>, String> {
+    fn val(c: u8) -> Option<u32> {
+        match c {
+            b'A'..=b'Z' => Some((c - b'A') as u32),
+            b'a'..=b'z' => Some((c - b'a' + 26) as u32),
+            b'0'..=b'9' => Some((c - b'0' + 52) as u32),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let clean: Vec<u8> = text.bytes().filter(|c| !c.is_ascii_whitespace()).collect();
+    if clean.len() % 4 != 0 {
+        return Err("tarball base64 数据损坏（长度不对）".to_string());
+    }
+    let mut out = Vec::with_capacity(clean.len() / 4 * 3);
+    for chunk in clean.chunks(4) {
+        let pad = chunk.iter().filter(|&&c| c == b'=').count();
+        let mut acc: u32 = 0;
+        for (i, &c) in chunk.iter().enumerate() {
+            if c == b'=' {
+                if i < 2 {
+                    return Err("tarball base64 数据损坏".to_string());
+                }
+            } else {
+                acc |= val(c).ok_or("tarball base64 数据损坏")? << (18 - 6 * i);
+            }
+        }
+        out.push((acc >> 16) as u8);
+        if pad < 2 {
+            out.push((acc >> 8) as u8);
+        }
+        if pad < 1 {
+            out.push(acc as u8);
+        }
+    }
+    Ok(out)
+}
+
+/// `.tgz` 离线包真导入：真解包（防穿越/链接/炸弹）+ 全量校验
+/// 后登记。解包落点：body.destDir 显式给，或 dbPath 同级
+/// `plugins/<包名>`（重装替换旧解包目录）。
+fn handle_plugins_import_tarball(req: &Json) -> Json {
+    let b = body_of(req);
+    let bytes = if let Some(path) = pick_str(req, &b, &["path"]) {
+        match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(e) => return err_status(400, format!("读不到离线包 {path}：{e}")),
+        }
+    } else if let Some(data) = pick_str(req, &b, &["dataBase64"]) {
+        match decode_base64(&data) {
+            Ok(bytes) => bytes,
+            Err(e) => return err_status(400, e),
+        }
+    } else {
+        return err_status(400, "先选择 .tgz 离线包");
+    };
+    let source = pick_str(req, &b, &["source"]).unwrap_or_else(|| "tarball".to_string());
+    let category = pick_str(req, &b, &["category"]);
+
+    if let Some(dest) = pick_str(req, &b, &["destDir"]) {
+        let insp = match memchain_plugin::inspect_tgz(&bytes, Path::new(&dest)) {
+            Ok(i) => i,
+            Err(e) => return err_status(400, e),
+        };
+        return register_inspection(req, &insp, &source, &dest, category);
+    }
+    // 默认落点：dbPath 同级 plugins/ 下，先解到临时目录校验，
+    // 过了再按包名归位（校验失败 inspect_tgz 已清临时目录）
+    let db_path = match opt_str(req, "dbPath") {
+        Ok(Some(p)) if !p.is_empty() => p.to_string(),
+        _ => return err("缺 dbPath（数据路由需要 sidecar 传数据库路径）"),
+    };
+    let base = Path::new(&db_path)
+        .parent()
+        .map(|p| p.join("plugins"))
+        .unwrap_or_else(|| PathBuf::from("plugins"));
+    if let Err(e) = std::fs::create_dir_all(&base) {
+        return err_status(500, format!("插件目录创建失败：{e}"));
+    }
+    let tmp = base.join(format!(
+        ".import-{}-{}",
+        std::process::id(),
+        memchain_storage::now_ms()
+    ));
+    let insp = match memchain_plugin::inspect_tgz(&bytes, &tmp) {
+        Ok(i) => i,
+        Err(e) => return err_status(400, e),
+    };
+    let safe_name: String = insp
+        .validated
+        .name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let dest = base.join(&safe_name);
+    if dest.exists() {
+        if let Err(e) = std::fs::remove_dir_all(&dest) {
+            let _ = std::fs::remove_dir_all(&tmp);
+            return err_status(500, format!("旧解包目录清理失败：{e}"));
+        }
+    }
+    if let Err(e) = std::fs::rename(&tmp, &dest) {
+        let _ = std::fs::remove_dir_all(&tmp);
+        return err_status(500, format!("解包目录归位失败：{e}"));
+    }
+    let install_dir = dest.to_string_lossy().to_string();
+    register_inspection(req, &insp, &source, &install_dir, category)
+}
+
+pub(crate) fn scope_of_json(v: Option<&Json>) -> Result<memchain_plugin::Scope, String> {
+    match v {
+        None | Some(Json::Null) => Ok(memchain_plugin::Scope::all()),
+        Some(Json::Arr(items)) => {
+            let mut ids = Vec::new();
+            for item in items {
+                match item.as_str() {
+                    Some(s) if !s.trim().is_empty() => ids.push(s.trim().to_string()),
+                    _ => return Err("作用域对话 id 必须是非空字符串".to_string()),
+                }
+            }
+            Ok(memchain_plugin::Scope::only(ids))
+        }
+        Some(_) => Err("作用域 scope 应为 null（全部对话）或对话 id 数组".to_string()),
+    }
+}
+
+/// 设置插件作用域白名单。带 parentScope 时按父子只缩不扩校验
+/// （子作用域超出父作用域直接拒、原作用域不动）；不带则是
+/// 管理员顶层设置。
+fn handle_plugins_scope(req: &Json) -> Json {
+    let b = body_of(req);
+    let name = pick_str(req, &b, &["name"]).unwrap_or_default();
+    if name.is_empty() {
+        return err_status(400, "缺插件 name");
+    }
+    let requested = match scope_of_json(pick(req, &b, "scope")) {
+        Ok(s) => s,
+        Err(e) => return err_status(400, e),
+    };
+    let effective = if pick(req, &b, "parentScope").is_some() {
+        let parent = match scope_of_json(pick(req, &b, "parentScope")) {
+            Ok(s) => s,
+            Err(e) => return err_status(400, e),
+        };
+        match parent.narrow(&requested) {
+            Ok(s) => s,
+            Err(e) => return err_status(400, e.to_string()),
+        }
+    } else {
+        requested
+    };
+    let stored = match effective.conversation_ids() {
+        None => String::new(),
+        Some(ids) => Json::Arr(ids.into_iter().map(Json::Str).collect()).to_line(),
+    };
+    with_store(req, |store| match store.set_plugin_scope(&name, &stored) {
+        Ok(true) => ok(vec![
+            ("name".into(), Json::Str(name.clone())),
+            ("scope".into(), plugin_scope_json(&stored)),
+        ]),
+        Ok(false) => err_status(404, format!("插件不存在：{name}")),
+        Err(e) => store_err(e),
+    })
+}
+
+/// 解析 GitHub 安装 spec（支持 #ref[:子目录]），回 manifest
+/// raw 地址与落库 source 串；拉取本身归调用方（前端 fetch /
+/// 后续 sidecar 路由），解析口径与前端一致。
+fn handle_plugin_spec(req: &Json) -> Json {
+    let b = body_of(req);
+    let spec = pick_str(req, &b, &["spec"]).unwrap_or_default();
+    match memchain_plugin::parse_github_spec(&spec) {
+        Ok(s) => ok(vec![
+            ("engine".into(), Json::Str("rust".into())),
+            ("owner".into(), Json::Str(s.owner.clone())),
+            ("repo".into(), Json::Str(s.repo.clone())),
+            (
+                "ref".into(),
+                s.git_ref.clone().map_or(Json::Null, Json::Str),
+            ),
+            (
+                "subdir".into(),
+                s.subdir.clone().map_or(Json::Null, Json::Str),
+            ),
+            ("rawUrl".into(), Json::Str(s.raw_package_json_url())),
+            ("source".into(), Json::Str(s.source_string())),
+        ]),
+        Err(e) => err_status(400, e),
+    }
 }
 
 fn handle_state_get(req: &Json) -> Json {
@@ -1944,7 +2328,9 @@ fn handle_state_put(req: &Json) -> Json {
         let sessions = match state.get("sessions") {
             None | Some(Json::Null) => Vec::new(),
             Some(Json::Arr(items)) => items.clone(),
-            Some(_) => return err_status(500, "state.sessions 不是数组，拆表同步失败（镜像已保存）"),
+            Some(_) => {
+                return err_status(500, "state.sessions 不是数组，拆表同步失败（镜像已保存）")
+            }
         };
         let count = sessions.len();
         let mut states: Vec<SessionState> = Vec::new();
@@ -2032,7 +2418,11 @@ fn handle_state_put(req: &Json) -> Json {
                     });
                 }
             }
-            states.push(SessionState { session, messages, nodes });
+            states.push(SessionState {
+                session,
+                messages,
+                nodes,
+            });
         }
         match store.sync_frontend_state(&states) {
             Ok(()) => ok(vec![("sessions".into(), Json::Num(count.to_string()))]),
@@ -2056,7 +2446,11 @@ fn handle_memory_rebalance(req: &Json) -> Json {
             _ => 1_000_000.0,
         },
     };
-    let budget = if budget.is_nan() { f64::NAN } else { budget.max(0.0).floor() };
+    let budget = if budget.is_nan() {
+        f64::NAN
+    } else {
+        budget.max(0.0).floor()
+    };
     with_store(req, |store| {
         let all = match store.list_nodes_oldest_first() {
             Ok(a) => a,
@@ -2076,19 +2470,30 @@ fn handle_memory_rebalance(req: &Json) -> Json {
         // (id, kind, from, to, phase, savedTokens)
         let mut actions: Vec<(String, String, String, &'static str, i64, i64)> = Vec::new();
         let is_tag = |n: &StoreNode| n.kind.starts_with("TAG");
-        let oldest_first = |x: &StoreNode, y: &StoreNode| {
-            x.created.cmp(&y.created).then(x.score.cmp(&y.score))
-        };
-        let apply = |n: &StoreNode, to: &'static str, phase: i64,
-                         tokens_after: &mut i64,
-                         actions: &mut Vec<(String, String, String, &'static str, i64, i64)>| {
-            let saved = form_tokens(n, &n.layer) - form_tokens(n, to);
-            actions.push((n.id.clone(), n.kind.clone(), n.layer.clone(), to, phase, saved));
-            *tokens_after -= saved;
-        };
+        let oldest_first =
+            |x: &StoreNode, y: &StoreNode| x.created.cmp(&y.created).then(x.score.cmp(&y.score));
+        let apply =
+            |n: &StoreNode,
+             to: &'static str,
+             phase: i64,
+             tokens_after: &mut i64,
+             actions: &mut Vec<(String, String, String, &'static str, i64, i64)>| {
+                let saved = form_tokens(n, &n.layer) - form_tokens(n, to);
+                actions.push((
+                    n.id.clone(),
+                    n.kind.clone(),
+                    n.layer.clone(),
+                    to,
+                    phase,
+                    saved,
+                ));
+                *tokens_after -= saved;
+            };
         // 相位 1：清 RAG 片段（深层、旧、低分优先）
-        let mut phase1: Vec<&StoreNode> =
-            all.iter().filter(|n| !is_tag(n) && n.layer != "L3").collect();
+        let mut phase1: Vec<&StoreNode> = all
+            .iter()
+            .filter(|n| !is_tag(n) && n.layer != "L3")
+            .collect();
         phase1.sort_by(|x, y| y.layer.cmp(&x.layer).then_with(|| oldest_first(x, y)));
         for n in phase1 {
             if (tokens_after as f64) <= budget {
@@ -2097,8 +2502,10 @@ fn handle_memory_rebalance(req: &Json) -> Json {
             apply(n, "L3", 1, &mut tokens_after, &mut actions);
         }
         // 相位 2：L1 远端（最旧的 L1）压 L2
-        let mut phase2: Vec<&StoreNode> =
-            all.iter().filter(|n| is_tag(n) && n.layer == "L1").collect();
+        let mut phase2: Vec<&StoreNode> = all
+            .iter()
+            .filter(|n| is_tag(n) && n.layer == "L1")
+            .collect();
         phase2.sort_by(|x, y| oldest_first(x, y));
         for n in phase2 {
             if (tokens_after as f64) <= budget {
@@ -2107,8 +2514,10 @@ fn handle_memory_rebalance(req: &Json) -> Json {
             apply(n, "L2", 2, &mut tokens_after, &mut actions);
         }
         // 相位 3：原 L2 压 L3（快照 layer，本轮刚压下的不二次压缩）
-        let mut phase3: Vec<&StoreNode> =
-            all.iter().filter(|n| is_tag(n) && n.layer == "L2").collect();
+        let mut phase3: Vec<&StoreNode> = all
+            .iter()
+            .filter(|n| is_tag(n) && n.layer == "L2")
+            .collect();
         phase3.sort_by(|x, y| oldest_first(x, y));
         for n in phase3 {
             if (tokens_after as f64) <= budget {
@@ -2131,20 +2540,36 @@ fn handle_memory_rebalance(req: &Json) -> Json {
             }
         }
         let moved = Json::Obj(vec![
-            ("toL2".into(), Json::Num(actions.iter().filter(|a| a.3 == "L2").count().to_string())),
-            ("toL3".into(), Json::Num(actions.iter().filter(|a| a.3 == "L3").count().to_string())),
-            ("ragCleared".into(), Json::Num(actions.iter().filter(|a| a.4 == 1).count().to_string())),
+            (
+                "toL2".into(),
+                Json::Num(actions.iter().filter(|a| a.3 == "L2").count().to_string()),
+            ),
+            (
+                "toL3".into(),
+                Json::Num(actions.iter().filter(|a| a.3 == "L3").count().to_string()),
+            ),
+            (
+                "ragCleared".into(),
+                Json::Num(actions.iter().filter(|a| a.4 == 1).count().to_string()),
+            ),
         ]);
         ok(vec![
             ("total".into(), Json::Num(all.len().to_string())),
             ("moved".into(), moved),
             (
                 "budgetTokens".into(),
-                if budget.is_nan() { Json::Null } else { json_num(budget) },
+                if budget.is_nan() {
+                    Json::Null
+                } else {
+                    json_num(budget)
+                },
             ),
             ("tokensBefore".into(), Json::Num(tokens_before.to_string())),
             ("tokensAfter".into(), Json::Num(tokens_after.to_string())),
-            ("satisfied".into(), Json::Bool((tokens_after as f64) <= budget)),
+            (
+                "satisfied".into(),
+                Json::Bool((tokens_after as f64) <= budget),
+            ),
             (
                 "actions".into(),
                 Json::Arr(
@@ -2281,20 +2706,14 @@ fn js_slice_last(s: &str, n: usize) -> String {
 fn is_js_space(c: char) -> bool {
     matches!(
         c,
-        ' ' | '\t'
-            | '\n'
-            | '\u{000b}'
-            | '\u{000c}'
-            | '\r'
-            | '\u{00a0}'
-            | '\u{1680}'
-            | '\u{2000}'..='\u{200a}'
-            | '\u{2028}'
-            | '\u{2029}'
-            | '\u{202f}'
-            | '\u{205f}'
-            | '\u{3000}'
-            | '\u{feff}'
+        ' ' | '\t' | '\n' | '\u{000b}' | '\u{000c}' | '\r' | '\u{00a0}' | '\u{1680}' | '\u{2000}'
+            ..='\u{200a}'
+                | '\u{2028}'
+                | '\u{2029}'
+                | '\u{202f}'
+                | '\u{205f}'
+                | '\u{3000}'
+                | '\u{feff}'
     )
 }
 
@@ -2368,7 +2787,10 @@ fn handle_auth_code_issue(req: &Json) -> Json {
             ("email".into(), Json::Str(em)),
             ("expiresIn".into(), Json::Num("300".into())),
             ("cooldown".into(), Json::Num("60".into())),
-            ("hint".into(), Json::Str("验证码已发到邮箱，5 分钟内有效".into())),
+            (
+                "hint".into(),
+                Json::Str("验证码已发到邮箱，5 分钟内有效".into()),
+            ),
         ]),
         Err(e) => {
             let status = match e {
@@ -2543,10 +2965,11 @@ fn handle_team_join(req: &Json) -> Json {
             m
         }
     };
-    let joined = team_rooms()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .join(&code, &member_id, memchain_storage::now_ms());
+    let joined = team_rooms().lock().unwrap_or_else(|e| e.into_inner()).join(
+        &code,
+        &member_id,
+        memchain_storage::now_ms(),
+    );
     match joined {
         Some(out) => ok(vec![
             ("memberId".into(), Json::Str(member_id)),
@@ -2571,16 +2994,13 @@ fn handle_team_push(req: &Json) -> Json {
     };
     let member_id_json = pick(req, &b, "memberId").map(|v| v.to_line());
     let payload_json = pick(req, &b, "payload").map(|v| v.to_line());
-    let pushed = team_rooms()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push(
-            &code,
-            kind_json,
-            member_id_json,
-            payload_json,
-            memchain_storage::now_ms(),
-        );
+    let pushed = team_rooms().lock().unwrap_or_else(|e| e.into_inner()).push(
+        &code,
+        kind_json,
+        member_id_json,
+        payload_json,
+        memchain_storage::now_ms(),
+    );
     match pushed {
         Some(seq) => ok(vec![("seq".into(), Json::Num(seq.to_string()))]),
         None => err_status(404, "房间不存在"),
@@ -2624,10 +3044,7 @@ fn handle_team_pull(req: &Json) -> Json {
                     ),
                 ];
                 if let Some(m) = &ev.member_id_json {
-                    pairs.push((
-                        "memberId".into(),
-                        Parser::parse(m).unwrap_or(Json::Null),
-                    ));
+                    pairs.push(("memberId".into(), Parser::parse(m).unwrap_or(Json::Null)));
                 }
                 if let Some(p) = &ev.payload_json {
                     pairs.push(("payload".into(), Parser::parse(p).unwrap_or(Json::Null)));
@@ -2665,7 +3082,8 @@ fn kv_json_array(store: &Store, key: &str) -> Result<Vec<Json>, Json> {
 }
 
 /// 提炼停用字（sidecar STOP）：语义键候选含任一停用字即剔除。
-const EXTRACT_STOP: &str = "的了是在和与或就都也把被让给对从到为以于而之其这那我你他她它们个们吗呢吧啊呀哦嗯";
+const EXTRACT_STOP: &str =
+    "的了是在和与或就都也把被让给对从到为以于而之其这那我你他她它们个们吗呢吧啊呀哦嗯";
 
 /// 会话消息提炼为记忆节点（sidecar extractNodes 口径）：闲聊/短句/
 /// 已有正文/近重复不建（突破节点不去重），总结/打分/同义词键复用
@@ -2673,11 +3091,8 @@ const EXTRACT_STOP: &str = "的了是在和与或就都也把被让给对从到�
 /// （layer 已按重分层结果回填，与原路由响应口径一致）。
 fn extract_nodes(store: &Store, session_id: &str) -> Result<Vec<StoreNode>, Json> {
     let msgs = store.list_messages(session_id).map_err(store_err)?;
-    let existing = store
-        .list_nodes_by_session(session_id)
-        .map_err(store_err)?;
-    let mut existing_norm: HashSet<String> =
-        existing.iter().map(|n| norm_text(&n.body)).collect();
+    let existing = store.list_nodes_by_session(session_id).map_err(store_err)?;
+    let mut existing_norm: HashSet<String> = existing.iter().map(|n| norm_text(&n.body)).collect();
     let mut existing_bodies: Vec<String> = existing.iter().map(|n| n.body.clone()).collect();
     let mut parent: Option<String> = store
         .latest_node(session_id)
@@ -2705,10 +3120,7 @@ fn extract_nodes(store: &Store, session_id: &str) -> Result<Vec<StoreNode>, Json
         }
         let mut known: Vec<String> = Vec::new();
         for w in SYN_GROUPS.iter().flat_map(|g| g.iter()) {
-            if w.encode_utf16().count() >= 2
-                && text.contains(w)
-                && !known.iter().any(|k| k == w)
-            {
+            if w.encode_utf16().count() >= 2 && text.contains(w) && !known.iter().any(|k| k == w) {
                 known.push(w.to_string());
             }
         }
@@ -2745,7 +3157,11 @@ fn extract_nodes(store: &Store, session_id: &str) -> Result<Vec<StoreNode>, Json
         if sum.breakthrough {
             tags.push("突破".to_string());
         }
-        for t in decision.iter().map(|s| s.to_string()).chain(keys.iter().cloned()) {
+        for t in decision
+            .iter()
+            .map(|s| s.to_string())
+            .chain(keys.iter().cloned())
+        {
             if !tags.contains(&t) {
                 tags.push(t);
             }
@@ -3085,9 +3501,11 @@ fn handle_mcp_servers_put(req: &Json) -> Json {
         _ => return err_status(400, "缺 servers 数组"),
     };
     let count = servers.as_arr().map(|a| a.len()).unwrap_or(0);
-    with_store(req, |store| match store.kv_set("mcp-servers", &servers.to_line()) {
-        Ok(()) => ok(vec![("count".into(), Json::Num(count.to_string()))]),
-        Err(e) => store_err(e),
+    with_store(req, |store| {
+        match store.kv_set("mcp-servers", &servers.to_line()) {
+            Ok(()) => ok(vec![("count".into(), Json::Num(count.to_string()))]),
+            Err(e) => store_err(e),
+        }
     })
 }
 
@@ -3313,80 +3731,156 @@ fn usage_json(usage: &Option<Usage>) -> Json {
     }
 }
 
-
 fn skill_json(sk: &memchain_skills::Skill) -> Json {
     Json::Obj(vec![
         ("name".into(), Json::Str(sk.name.clone())),
         ("desc".into(), Json::Str(sk.desc.clone())),
-        ("path".into(), Json::Str(sk.path.to_string_lossy().to_string())),
+        (
+            "path".into(),
+            Json::Str(sk.path.to_string_lossy().to_string()),
+        ),
         ("source".into(), Json::Str(sk.source.clone())),
     ])
 }
 fn handle_skills_detect(req: &Json) -> Json {
     let body = body_of(req);
-    let home = pick(req, &body, "home").and_then(|v| v.as_str()).unwrap_or("");
+    let home = pick(req, &body, "home")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
     let extra: Vec<std::path::PathBuf> = match pick(req, &body, "dirs") {
-        Some(Json::Arr(a)) => a.iter().filter_map(|v| v.as_str().map(std::path::PathBuf::from)).collect(),
+        Some(Json::Arr(a)) => a
+            .iter()
+            .filter_map(|v| v.as_str().map(std::path::PathBuf::from))
+            .collect(),
         _ => Vec::new(),
     };
     let (skills, scanned) = memchain_skills::detect_skills(Path::new(home), &extra);
     ok(vec![
         ("engine".into(), Json::Str("rust".into())),
-        ("skills".into(), Json::Arr(skills.iter().map(skill_json).collect())),
-        ("scanned".into(), Json::Arr(scanned.iter().map(|d| Json::Obj(vec![
-            ("dir".into(), Json::Str(d.dir.to_string_lossy().to_string())),
-            ("source".into(), Json::Str(d.source.clone())),
-            ("found".into(), Json::Num(d.found.to_string())),
-        ])).collect())),
+        (
+            "skills".into(),
+            Json::Arr(skills.iter().map(skill_json).collect()),
+        ),
+        (
+            "scanned".into(),
+            Json::Arr(
+                scanned
+                    .iter()
+                    .map(|d| {
+                        Json::Obj(vec![
+                            ("dir".into(), Json::Str(d.dir.to_string_lossy().to_string())),
+                            ("source".into(), Json::Str(d.source.clone())),
+                            ("found".into(), Json::Num(d.found.to_string())),
+                        ])
+                    })
+                    .collect(),
+            ),
+        ),
     ])
 }
 fn handle_skills_import(req: &Json) -> Json {
     let body = body_of(req);
-    let path = pick(req, &body, "path").and_then(|v| v.as_str()).unwrap_or("");
-    if path.is_empty() { return err_status(400, "先选择或填写 Skill 路径"); }
-    if !Path::new(path).exists() { return err_status(400, format!("路径不存在：{path}")); }
+    let path = pick(req, &body, "path")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if path.is_empty() {
+        return err_status(400, "先选择或填写 Skill 路径");
+    }
+    if !Path::new(path).exists() {
+        return err_status(400, format!("路径不存在：{path}"));
+    }
     match memchain_skills::import_skills(Path::new(path)) {
         Ok(skills) if !skills.is_empty() => ok(vec![
             ("engine".into(), Json::Str("rust".into())),
-            ("skills".into(), Json::Arr(skills.iter().map(skill_json).collect())),
+            (
+                "skills".into(),
+                Json::Arr(skills.iter().map(skill_json).collect()),
+            ),
         ]),
-        Ok(_) => err_status(400, "这个路径下没找到 SKILL.md：请选择 Skill 文件夹或包含多个 Skill 的目录"),
+        Ok(_) => err_status(
+            400,
+            "这个路径下没找到 SKILL.md：请选择 Skill 文件夹或包含多个 Skill 的目录",
+        ),
         Err(e) => err_status(400, e),
     }
 }
 fn handle_mcp_test(req: &Json) -> Json {
     let body = body_of(req);
-    let command = pick(req, &body, "command").and_then(|v| v.as_str()).unwrap_or("");
-    let version = pick(req, &body, "clientVersion").and_then(|v| v.as_str()).unwrap_or("0.3.30");
+    let command = pick(req, &body, "command")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let version = pick(req, &body, "clientVersion")
+        .and_then(|v| v.as_str())
+        .unwrap_or("0.3.30");
     let mut r = memchain_skills::McpTestRequest::new(command, version);
     if let Some(Json::Arr(a)) = pick(req, &body, "args") {
-        r.args = a.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect();
+        r.args = a
+            .iter()
+            .filter_map(|v| v.as_str().map(|s| s.to_string()))
+            .collect();
     }
     if let Some(Json::Obj(m)) = pick(req, &body, "env") {
-        for (k, v) in m { if let Some(s) = v.as_str() { r.env.insert(k.clone(), s.to_string()); } }
+        for (k, v) in m {
+            if let Some(s) = v.as_str() {
+                r.env.insert(k.clone(), s.to_string());
+            }
+        }
     }
     let out = memchain_skills::mcp_test(&r);
     let mut pairs = vec![
         ("engine".into(), Json::Str("rust".into())),
         ("hint".into(), Json::Str(out.hint)),
     ];
-    if let Some(n) = out.server_name { pairs.push(("serverName".into(), Json::Str(n))); }
-    if let Some(v) = out.server_version { pairs.push(("serverVersion".into(), Json::Str(v))); }
-    if out.ok { ok(pairs) } else { let hint=pairs.iter().find(|(k,_)|k=="hint").and_then(|(_,v)|v.as_str()).unwrap_or("MCP 测试失败").to_string(); err_status(400, hint) }
+    if let Some(n) = out.server_name {
+        pairs.push(("serverName".into(), Json::Str(n)));
+    }
+    if let Some(v) = out.server_version {
+        pairs.push(("serverVersion".into(), Json::Str(v)));
+    }
+    if out.ok {
+        ok(pairs)
+    } else {
+        let hint = pairs
+            .iter()
+            .find(|(k, _)| k == "hint")
+            .and_then(|(_, v)| v.as_str())
+            .unwrap_or("MCP 测试失败")
+            .to_string();
+        err_status(400, hint)
+    }
 }
 fn handle_plugin_load(req: &Json) -> Json {
     let body = body_of(req);
-    let code = pick(req, &body, "code").and_then(|v| v.as_str()).unwrap_or("");
-    if code.is_empty() { return err_status(400, "缺插件代码 code"); }
-    let config = pick(req, &body, "config").map(|v| v.to_line()).unwrap_or_else(|| "{}".into());
+    let code = pick(req, &body, "code")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if code.is_empty() {
+        return err_status(400, "缺插件代码 code");
+    }
+    let config = pick(req, &body, "config")
+        .map(|v| v.to_line())
+        .unwrap_or_else(|| "{}".into());
     match memchain_plugin::sandbox::run_plugin_bundle(code, &config, Default::default()) {
         Ok(out) => ok(vec![
             ("engine".into(), Json::Str("rust".into())),
-            ("tools".into(), Json::Arr(out.tools.iter().map(|t| Json::Obj(vec![
-                ("name".into(), Json::Str(t.name.clone())),
-                ("desc".into(), Json::Str(t.desc.clone())),
-            ])).collect())),
-            ("logs".into(), Json::Arr(out.logs.into_iter().map(Json::Str).collect())),
+            (
+                "tools".into(),
+                Json::Arr(
+                    out.tools
+                        .iter()
+                        .map(|t| {
+                            Json::Obj(vec![
+                                ("name".into(), Json::Str(t.name.clone())),
+                                ("desc".into(), Json::Str(t.desc.clone())),
+                            ])
+                        })
+                        .collect(),
+                ),
+            ),
+            (
+                "logs".into(),
+                Json::Arr(out.logs.into_iter().map(Json::Str).collect()),
+            ),
             ("hint".into(), Json::Str("插件已加载，工具注册成功".into())),
         ]),
         Err(e) => err_status(400, format!("插件加载失败：{e}")),
@@ -3859,6 +4353,10 @@ fn handle_with_events(req: &Json, emit: &mut dyn FnMut(Json)) -> Json {
                         "plugins.list",
                         "plugins.create",
                         "plugins.delete",
+                        "plugins.importLocal",
+                        "plugins.importTarball",
+                        "plugins.scope",
+                        "plugin.spec",
                         "state.get",
                         "state.put",
                         "memory.rebalance",
@@ -3930,6 +4428,7 @@ fn handle_with_events(req: &Json, emit: &mut dyn FnMut(Json)) -> Json {
                         "update.channel.put",
                         "update.status",
                         "update.tick",
+                        "update.installer",
                     ]
                     .iter()
                     .map(|s| Json::Str(s.to_string()))
@@ -3955,6 +4454,10 @@ fn handle_with_events(req: &Json, emit: &mut dyn FnMut(Json)) -> Json {
         "plugins.list" => handle_plugins_list(req),
         "plugins.create" => handle_plugins_create(req),
         "plugins.delete" => handle_plugins_delete(req),
+        "plugins.importLocal" => handle_plugins_import_local(req),
+        "plugins.importTarball" => handle_plugins_import_tarball(req),
+        "plugins.scope" => handle_plugins_scope(req),
+        "plugin.spec" => handle_plugin_spec(req),
         "state.get" => handle_state_get(req),
         "state.put" => handle_state_put(req),
         "memory.rebalance" => handle_memory_rebalance(req),
@@ -4019,6 +4522,7 @@ fn handle_with_events(req: &Json, emit: &mut dyn FnMut(Json)) -> Json {
         "update.channel.put" => routes::handle_update_channel_put(req),
         "update.status" => routes::handle_update_status(req),
         "update.tick" => routes::handle_update_tick(req),
+        "update.installer" => routes::handle_update_installer(req),
         "memory.search" => handle_memory_search(req),
         "memory.extract" => handle_memory_extract(req),
         "memory.summarize" => handle_memory_summarize(req),
@@ -4050,7 +4554,7 @@ fn handle_with_events(req: &Json, emit: &mut dyn FnMut(Json)) -> Json {
         "plugin.validate" => {
             let name = opt_str(req, "name").ok().flatten().unwrap_or("");
             let bundle = opt_str(req, "bundle").ok().flatten().filter(|b| !b.is_empty());
-            let manifest = memchain_plugin::Manifest { name: name.to_string(), version: String::new(), dsh_bundle: bundle.map(|b| b.to_string()), permissions: Vec::new() };
+            let manifest = memchain_plugin::Manifest { name: name.to_string(), dsh_bundle: bundle.map(|b| b.to_string()), ..Default::default() };
             match memchain_plugin::validate_manifest(None, &manifest, false) {
                 Ok(v) => ok(vec![("engine".into(), Json::Str("rust".into())), ("name".into(), Json::Str(v.name))]),
                 Err(e) => err(e),
@@ -4176,10 +4680,11 @@ fn handle_line(line: &str) -> String {
     let mut lines: Vec<String> = Vec::new();
     let fin = process_line(line, &mut |ev| lines.push(ev.to_line()));
     lines.push(fin.to_line());
-    lines.join("
-")
+    lines.join(
+        "
+",
+    )
 }
-
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -4457,14 +4962,13 @@ mod tests {
         let mut db_json = String::new();
         write_json_string(&db.to_string_lossy(), &mut db_json);
         let call = |body: String| -> Json {
-            Parser::parse(&handle_line(&format!(
-                r#"{{"dbPath":{db_json},{body}}}"#
-            )))
-            .unwrap()
+            Parser::parse(&handle_line(&format!(r#"{{"dbPath":{db_json},{body}}}"#))).unwrap()
         };
 
         // 会话创建：缺省 id/title、pinned 0/1 数字、回构造对象
-        let v = call(r#""op":"sessions.create","body":{"id":"s1","title":"青岚计划","pinned":true}"#.into());
+        let v = call(
+            r#""op":"sessions.create","body":{"id":"s1","title":"青岚计划","pinned":true}"#.into(),
+        );
         assert!(is_ok(&v), "{v:?}");
         let s = v.get("session").unwrap();
         assert_eq!(s.get("pinned"), Some(&Json::Num("1".into())));
@@ -4480,16 +4984,34 @@ mod tests {
         let v = call(r#""op":"sessions.list""#.into());
         let rows = v.get("sessions").unwrap().as_arr().unwrap();
         assert_eq!(rows.len(), 2);
-        assert_eq!(rows[0].get("id").unwrap().as_str().unwrap(), "s1", "置顶优先");
-        assert_eq!(rows[0].get("title").unwrap().as_str().unwrap(), "青岚计划定版");
-        assert_eq!(rows[0].get("pinned"), Some(&Json::Num("1".into())), "pinned 不被覆盖");
+        assert_eq!(
+            rows[0].get("id").unwrap().as_str().unwrap(),
+            "s1",
+            "置顶优先"
+        );
+        assert_eq!(
+            rows[0].get("title").unwrap().as_str().unwrap(),
+            "青岚计划定版"
+        );
+        assert_eq!(
+            rows[0].get("pinned"),
+            Some(&Json::Num("1".into())),
+            "pinned 不被覆盖"
+        );
 
         // 会话 PATCH：布尔转 0/1、workPath 落 work_path
         let v = call(r#""op":"sessions.patch","id":"s1","body":{"pinned":false,"workPath":"D:/work","goal":"联调"}"#.into());
         assert!(is_ok(&v), "{v:?}");
         let v = call(r#""op":"sessions.list""#.into());
-        let s1 = v.get("sessions").unwrap().as_arr().unwrap()
-            .iter().find(|x| x.get("id").unwrap().as_str() == Some("s1")).unwrap().clone();
+        let s1 = v
+            .get("sessions")
+            .unwrap()
+            .as_arr()
+            .unwrap()
+            .iter()
+            .find(|x| x.get("id").unwrap().as_str() == Some("s1"))
+            .unwrap()
+            .clone();
         assert_eq!(s1.get("pinned"), Some(&Json::Num("0".into())));
         assert_eq!(s1.get("work_path").unwrap().as_str().unwrap(), "D:/work");
         assert_eq!(s1.get("goal").unwrap().as_str().unwrap(), "联调");
@@ -4510,18 +5032,36 @@ mod tests {
         // 节点：直插一行后 list/patch/delete 全走 op
         {
             let store = Store::open(&db).unwrap();
-            store.insert_node(&StoreNode {
-                id: "n1".into(), session_id: "s1".into(), title: "预算".into(),
-                body: "青岚计划的预算是三千五百元。负责人是陈晓峰。".into(),
-                kind: "TAG 关键点".into(), tags: "[\"预算\"]".into(), sem_keys: "[]".into(),
-                score: 80, layer: "L1".into(), parent: None, created: 1000,
-            }).unwrap();
-            store.insert_node(&StoreNode {
-                id: "n2".into(), session_id: "s1".into(), title: "子节点".into(),
-                body: "子节点正文足够长。".into(), kind: "RAG 语义点".into(),
-                tags: "[]".into(), sem_keys: "[]".into(), score: 40, layer: "L2".into(),
-                parent: Some("n1".into()), created: 2000,
-            }).unwrap();
+            store
+                .insert_node(&StoreNode {
+                    id: "n1".into(),
+                    session_id: "s1".into(),
+                    title: "预算".into(),
+                    body: "青岚计划的预算是三千五百元。负责人是陈晓峰。".into(),
+                    kind: "TAG 关键点".into(),
+                    tags: "[\"预算\"]".into(),
+                    sem_keys: "[]".into(),
+                    score: 80,
+                    layer: "L1".into(),
+                    parent: None,
+                    created: 1000,
+                })
+                .unwrap();
+            store
+                .insert_node(&StoreNode {
+                    id: "n2".into(),
+                    session_id: "s1".into(),
+                    title: "子节点".into(),
+                    body: "子节点正文足够长。".into(),
+                    kind: "RAG 语义点".into(),
+                    tags: "[]".into(),
+                    sem_keys: "[]".into(),
+                    score: 40,
+                    layer: "L2".into(),
+                    parent: Some("n1".into()),
+                    created: 2000,
+                })
+                .unwrap();
         }
         let v = call(r#""op":"nodes.list","sessionId":"s1""#.into());
         assert_eq!(v.get("nodes").unwrap().as_arr().unwrap().len(), 2);
@@ -4529,13 +5069,33 @@ mod tests {
         let v = call(r#""op":"nodes.patch","id":"n1","body":{"body":"青岚计划的预算是四千元。负责人是陈晓峰。","tags":"预算, #定版","keys":["青岚计划"],"score":88.6,"layer":"L9"}"#.into());
         assert!(is_ok(&v), "{v:?}");
         let node = v.get("node").unwrap();
-        assert_eq!(node.get("tags").unwrap().as_str().unwrap(), "[\"预算\",\"定版\"]");
-        assert_eq!(node.get("sem_keys").unwrap().as_str().unwrap(), "[\"青岚计划\"]");
+        assert_eq!(
+            node.get("tags").unwrap().as_str().unwrap(),
+            "[\"预算\",\"定版\"]"
+        );
+        assert_eq!(
+            node.get("sem_keys").unwrap().as_str().unwrap(),
+            "[\"青岚计划\"]"
+        );
         assert_eq!(node.get("score"), Some(&Json::Num("89".into())));
-        assert_eq!(node.get("layer").unwrap().as_str().unwrap(), "L1", "非法 layer 不改");
+        assert_eq!(
+            node.get("layer").unwrap().as_str().unwrap(),
+            "L1",
+            "非法 layer 不改"
+        );
         let mk = v.get("mistake").unwrap();
-        assert!(mk.get("wrong").unwrap().as_str().unwrap().contains("三千五百"));
-        assert!(mk.get("correct").unwrap().as_str().unwrap().contains("四千"));
+        assert!(mk
+            .get("wrong")
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .contains("三千五百"));
+        assert!(mk
+            .get("correct")
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .contains("四千"));
         assert_eq!(mk.get("source").unwrap().as_str().unwrap(), "手动修改");
         // 纯补充不记错
         let v = call(r#""op":"nodes.patch","id":"n1","body":{"body":"青岚计划的预算是四千元。负责人是陈晓峰。补充一句新的安排说明。"}"#.into());
@@ -4543,18 +5103,33 @@ mod tests {
         // 节点不存在 404
         let v = call(r#""op":"nodes.patch","id":"nope","body":{"title":"x"}"#.into());
         assert_eq!(v.get("status"), Some(&Json::Num("404".into())));
-        assert!(v.get("hint").unwrap().as_str().unwrap().contains("节点不存在"));
+        assert!(v
+            .get("hint")
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .contains("节点不存在"));
 
         // 记错本：list 带 sessionTitle（会话表标题）、q 过滤、create 去重、delete
         let v = call(r#""op":"mistakes.list","sessionId":"s1""#.into());
         assert_eq!(v.get("total"), Some(&Json::Num("1".into())));
         let m0 = &v.get("mistakes").unwrap().as_arr().unwrap()[0];
-        assert_eq!(m0.get("sessionTitle").unwrap().as_str().unwrap(), "青岚计划定版");
+        assert_eq!(
+            m0.get("sessionTitle").unwrap().as_str().unwrap(),
+            "青岚计划定版"
+        );
         let v = call(r#""op":"mistakes.list","q":"三千五百""#.into());
         assert_eq!(v.get("total"), Some(&Json::Num("1".into())));
         let v = call(r#""op":"mistakes.create","body":{"nodeId":"n1","wrong":"负责人是李四","correct":"负责人是陈晓峰"}"#.into());
         assert!(is_ok(&v), "{v:?}");
-        let mk_id = v.get("mistake").unwrap().get("id").unwrap().as_str().unwrap().to_string();
+        let mk_id = v
+            .get("mistake")
+            .unwrap()
+            .get("id")
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .to_string();
         let v = call(r#""op":"mistakes.create","body":{"nodeId":"n1","wrong":"负责人是李四","correct":"负责人是陈晓峰"}"#.into());
         assert_eq!(v.get("duplicate"), Some(&Json::Bool(true)));
         let v = call(r#""op":"mistakes.create","body":{"wrong":"","correct":"x"}"#.into());
@@ -4599,18 +5174,31 @@ mod tests {
         let v = call(r#""op":"providers.list""#.into());
         let rows = v.get("providers").unwrap().as_arr().unwrap();
         assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].get("base_url").unwrap().as_str().unwrap(), "https://api.deepseek.com/v1");
+        assert_eq!(
+            rows[0].get("base_url").unwrap().as_str().unwrap(),
+            "https://api.deepseek.com/v1"
+        );
         assert_eq!(rows[0].get("key_tail").unwrap().as_str().unwrap(), "…wxyz");
         assert_eq!(rows[0].get("custom"), Some(&Json::Num("0".into())));
-        assert!(rows[0].get("updated").is_none(), "providers 行不带 updated（原契约）");
-        assert!(is_ok(&call(r#""op":"providers.delete","id":"deepseek""#.into())));
+        assert!(
+            rows[0].get("updated").is_none(),
+            "providers 行不带 updated（原契约）"
+        );
+        assert!(is_ok(&call(
+            r#""op":"providers.delete","id":"deepseek""#.into()
+        )));
         let v = call(r#""op":"providers.list""#.into());
         assert_eq!(v.get("providers").unwrap().as_arr().unwrap().len(), 0);
 
         // 插件：无 bundle 且不 allowPlain 拒绝、allowPlain 入库、list/delete
         let v = call(r#""op":"plugins.create","body":{"name":"plain","manifest":{"name":"plain","version":"1.0"}}"#.into());
         assert_eq!(v.get("status"), Some(&Json::Num("400".into())));
-        assert!(v.get("hint").unwrap().as_str().unwrap().contains("dsh.bundle"));
+        assert!(v
+            .get("hint")
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .contains("dsh.bundle"));
         let v = call(r#""op":"plugins.create","body":{"name":"plain","allowPlain":true,"manifest":{"name":"plain","version":"1.0"}}"#.into());
         assert!(is_ok(&v), "{v:?}");
         assert_eq!(v.get("name").unwrap().as_str().unwrap(), "plain");
@@ -4620,8 +5208,13 @@ mod tests {
         let rows = v.get("plugins").unwrap().as_arr().unwrap();
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].get("enabled"), Some(&Json::Num("1".into())));
-        assert!(rows[0].get("manifest").is_none(), "plugins 行不带 manifest（原契约）");
-        assert!(is_ok(&call(r#""op":"plugins.delete","name":"plain""#.into())));
+        assert!(
+            rows[0].get("manifest").is_none(),
+            "plugins 行不带 manifest（原契约）"
+        );
+        assert!(is_ok(&call(
+            r#""op":"plugins.delete","name":"plain""#.into()
+        )));
 
         // 状态镜像：put 拆表（会话/消息/节点）+ get 原样读回
         let v = call(r#""op":"state.get""#.into());
@@ -4646,12 +5239,21 @@ mod tests {
         assert_eq!(msgs[1].get("created"), Some(&Json::Num("5001".into())));
         let v = call(r#""op":"nodes.list","sessionId":"st1""#.into());
         let node = &v.get("nodes").unwrap().as_arr().unwrap()[0];
-        assert_eq!(node.get("tags").unwrap().as_str().unwrap(), "[\"甲\",\"乙\"]");
+        assert_eq!(
+            node.get("tags").unwrap().as_str().unwrap(),
+            "[\"甲\",\"乙\"]"
+        );
         assert_eq!(node.get("sem_keys").unwrap().as_str().unwrap(), "[\"丙\"]");
         assert_eq!(node.get("kind").unwrap().as_str().unwrap(), "RAG 语义点");
         let v = call(r#""op":"state.get""#.into());
         assert_eq!(
-            v.get("state").unwrap().get("sessions").unwrap().as_arr().unwrap().len(),
+            v.get("state")
+                .unwrap()
+                .get("sessions")
+                .unwrap()
+                .as_arr()
+                .unwrap()
+                .len(),
             1
         );
 
@@ -4664,27 +5266,53 @@ mod tests {
                 ("t2", "TAG 关键点", "L2", 300),
                 ("t3", "TAG 突破点", "L3", 400),
             ] {
-                store.insert_node(&StoreNode {
-                    id: id.into(), session_id: "st1".into(), title: id.into(),
-                    body: "这是一段足够长的记忆正文用来估算形态占用".into(),
-                    kind: kind.into(), tags: "[]".into(), sem_keys: "[]".into(),
-                    score: 50, layer: layer.into(), parent: None, created,
-                }).unwrap();
+                store
+                    .insert_node(&StoreNode {
+                        id: id.into(),
+                        session_id: "st1".into(),
+                        title: id.into(),
+                        body: "这是一段足够长的记忆正文用来估算形态占用".into(),
+                        kind: kind.into(),
+                        tags: "[]".into(),
+                        sem_keys: "[]".into(),
+                        score: 50,
+                        layer: layer.into(),
+                        parent: None,
+                        created,
+                    })
+                    .unwrap();
             }
         }
         let v = call(r#""op":"memory.rebalance","body":{"budgetTokens":1}"#.into());
         assert!(is_ok(&v), "{v:?}");
         assert_eq!(v.get("total"), Some(&Json::Num("5".into())));
         let moved = v.get("moved").unwrap();
-        assert_eq!(moved.get("ragCleared"), Some(&Json::Num("2".into())), "sn1(L2 RAG)+r1 先清");
+        assert_eq!(
+            moved.get("ragCleared"),
+            Some(&Json::Num("2".into())),
+            "sn1(L2 RAG)+r1 先清"
+        );
         assert_eq!(moved.get("toL2"), Some(&Json::Num("1".into())));
         assert_eq!(moved.get("toL3"), Some(&Json::Num("3".into())));
-        assert_eq!(v.get("satisfied"), Some(&Json::Bool(false)), "预算 1 达不到如实报");
+        assert_eq!(
+            v.get("satisfied"),
+            Some(&Json::Bool(false)),
+            "预算 1 达不到如实报"
+        );
         let v = call(r#""op":"nodes.list","sessionId":"st1""#.into());
         let layer_of = |id: &str| {
-            v.get("nodes").unwrap().as_arr().unwrap().iter()
-                .find(|n| n.get("id").unwrap().as_str() == Some(id)).unwrap()
-                .get("layer").unwrap().as_str().unwrap().to_string()
+            v.get("nodes")
+                .unwrap()
+                .as_arr()
+                .unwrap()
+                .iter()
+                .find(|n| n.get("id").unwrap().as_str() == Some(id))
+                .unwrap()
+                .get("layer")
+                .unwrap()
+                .as_str()
+                .unwrap()
+                .to_string()
         };
         assert_eq!(layer_of("r1"), "L3");
         assert_eq!(layer_of("t1"), "L2");
@@ -4708,7 +5336,9 @@ mod tests {
         };
         let is_token = |v: &Json| {
             let t = v.get("token").unwrap().as_str().unwrap();
-            t.len() == 48 && t.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+            t.len() == 48
+                && t.bytes()
+                    .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
         };
 
         // health ops 清单含新 op
@@ -4749,7 +5379,10 @@ mod tests {
                 .into(),
         );
         assert_eq!(v.get("status"), Some(&Json::Num("503".into())));
-        assert_eq!(v.get("reason").unwrap().as_str().unwrap(), "mail_not_configured");
+        assert_eq!(
+            v.get("reason").unwrap().as_str().unwrap(),
+            "mail_not_configured"
+        );
         let v = call(r#""op":"auth.code.issue","body":{"email":"A@Example.com"}"#.into());
         assert!(is_ok(&v), "{v:?}");
         let code = v.get("code").unwrap().as_str().unwrap().to_string();
@@ -4762,7 +5395,8 @@ mod tests {
         assert_eq!(v.get("status"), Some(&Json::Num("429".into())));
         assert_eq!(v.get("reason").unwrap().as_str().unwrap(), "code_cooldown");
         // 验码：空码 code_required、错码 code_wrong、对码一次性
-        let v = call(r#""op":"auth.code.verify","body":{"email":"a@example.com","code":""}"#.into());
+        let v =
+            call(r#""op":"auth.code.verify","body":{"email":"a@example.com","code":""}"#.into());
         assert_eq!(v.get("reason").unwrap().as_str().unwrap(), "code_required");
         let v = call(
             r#""op":"auth.code.verify","body":{"email":"a@example.com","code":"000000"}"#.into(),
@@ -4797,7 +5431,12 @@ mod tests {
                 .into(),
         );
         assert_eq!(v.get("status"), Some(&Json::Num("400".into())));
-        assert!(v.get("hint").unwrap().as_str().unwrap().contains("至少 6 位"));
+        assert!(v
+            .get("hint")
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .contains("至少 6 位"));
         let v = call(r#""op":"auth.code.issue","body":{"email":"c@example.com"}"#.into());
         let code_c = v.get("code").unwrap().as_str().unwrap().to_string();
         let v = call(
@@ -4843,7 +5482,8 @@ mod tests {
 
         // 登录：未注册 404、错密 401、成功发新 token
         let v = call(
-            r#""op":"auth.login","body":{"email":"nobody@example.com","password":"secret1"}"#.into(),
+            r#""op":"auth.login","body":{"email":"nobody@example.com","password":"secret1"}"#
+                .into(),
         );
         assert_eq!(v.get("status"), Some(&Json::Num("404".into())));
         let v = call(
@@ -4872,14 +5512,21 @@ mod tests {
         }
         let v = call(r#""op":"team.join","body":{"code":"000000","memberId":"m1"}"#.into());
         assert_eq!(v.get("status"), Some(&Json::Num("404".into())));
-        assert!(v.get("hint").unwrap().as_str().unwrap().contains("邀请码不对"));
+        assert!(v
+            .get("hint")
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .contains("邀请码不对"));
         let v = call(format!(
             r#""op":"team.join","body":{{"code":"{room_code}","memberId":"m1"}}"#
         ));
         assert!(is_ok(&v), "{v:?}");
         assert_eq!(v.get("seq"), Some(&Json::Num("1".into())));
         assert_eq!(v.get("members").unwrap().as_arr().unwrap().len(), 1);
-        let v = call(format!(r#""op":"team.join","body":{{"code":"{room_code}"}}"#));
+        let v = call(format!(
+            r#""op":"team.join","body":{{"code":"{room_code}"}}"#
+        ));
         assert!(v
             .get("memberId")
             .unwrap()
@@ -4892,7 +5539,9 @@ mod tests {
             r#""op":"team.push","body":{{"code":"{room_code}","type":"message","memberId":"m1","payload":{{"text":"你好"}}}}"#
         ));
         assert_eq!(v.get("seq"), Some(&Json::Num("3".into())));
-        let v = call(format!(r#""op":"team.push","body":{{"code":"{room_code}"}}"#));
+        let v = call(format!(
+            r#""op":"team.push","body":{{"code":"{room_code}"}}"#
+        ));
         assert_eq!(v.get("seq"), Some(&Json::Num("4".into())));
         let v = call(r#""op":"team.push","body":{"code":"000000"}"#.into());
         assert_eq!(v.get("status"), Some(&Json::Num("404".into())));
@@ -4909,7 +5558,13 @@ mod tests {
         assert_eq!(events[0].get("type").unwrap().as_str().unwrap(), "message");
         assert_eq!(events[0].get("memberId").unwrap().as_str().unwrap(), "m1");
         assert_eq!(
-            events[0].get("payload").unwrap().get("text").unwrap().as_str().unwrap(),
+            events[0]
+                .get("payload")
+                .unwrap()
+                .get("text")
+                .unwrap()
+                .as_str()
+                .unwrap(),
             "你好"
         );
         assert_eq!(events[1].get("type").unwrap().as_str().unwrap(), "message");
@@ -4944,9 +5599,7 @@ mod tests {
             r#""op":"messages.post","sessionId":"sh2","body":{"role":"user","text":"雾桥方案的地点在报告厅，截止日期是下周五。"}"#
                 .into()
         )));
-        let v = call(
-            r#""op":"share.organize","body":{"sessionIds":["sh1"],"name":"x"}"#.into(),
-        );
+        let v = call(r#""op":"share.organize","body":{"sessionIds":["sh1"],"name":"x"}"#.into());
         assert_eq!(v.get("status"), Some(&Json::Num("400".into())));
         let v = call(
             r#""op":"share.organize","body":{"sessionIds":["sh1","sh2","sh1","nope"],"name":"测试共享域"}"#
@@ -4989,7 +5642,12 @@ mod tests {
         assert!(is_ok(&v), "{v:?}");
         let tasks = v.get("tasks").unwrap().as_arr().unwrap();
         assert_eq!(tasks.len(), 2);
-        assert!(tasks[0].get("id").unwrap().as_str().unwrap().starts_with("task-"));
+        assert!(tasks[0]
+            .get("id")
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .starts_with("task-"));
         assert_eq!(tasks[0].get("enabled"), Some(&Json::Bool(false)));
         assert_eq!(tasks[0].get("createdAt"), Some(&Json::Num("123".into())));
         assert_eq!(tasks[1].get("id").unwrap().as_str().unwrap(), "t2");
@@ -5013,11 +5671,21 @@ mod tests {
         let sv = &v.get("servers").unwrap().as_arr().unwrap()[0];
         assert_eq!(sv.get("name").unwrap().as_str().unwrap(), "fs");
         assert_eq!(
-            sv.get("env").unwrap().get("API_KEY").unwrap().as_str().unwrap(),
+            sv.get("env")
+                .unwrap()
+                .get("API_KEY")
+                .unwrap()
+                .as_str()
+                .unwrap(),
             "••••ab"
         );
         assert_eq!(
-            sv.get("env").unwrap().get("EMPTY").unwrap().as_str().unwrap(),
+            sv.get("env")
+                .unwrap()
+                .get("EMPTY")
+                .unwrap()
+                .as_str()
+                .unwrap(),
             ""
         );
         {
@@ -5401,7 +6069,6 @@ mod tests {
         handle.join().unwrap();
     }
 
-
     #[test]
     fn update_ops_apply_rollback_recover() {
         // health ops 含新 op
@@ -5433,7 +6100,11 @@ mod tests {
         std::fs::create_dir_all(&data).unwrap();
         std::fs::write(app.join("frontend/index.html"), "<html>old</html>").unwrap();
         std::fs::write(app.join("sidecar/server.mjs"), "//old-server").unwrap();
-        std::fs::write(app.join("frontend-dist/index.html"), "<html>react-old</html>").unwrap();
+        std::fs::write(
+            app.join("frontend-dist/index.html"),
+            "<html>react-old</html>",
+        )
+        .unwrap();
         std::fs::write(app.join("frontend-dist/assets/app.js"), "old-js").unwrap();
         let esc = |p: &std::path::Path| {
             let mut s = String::new();
@@ -5512,10 +6183,8 @@ mod tests {
         assert!(is_ok(&v), "{v:?}");
         let backup2 = v.get("backupDir").unwrap().as_str().unwrap().to_string();
         let meta = Parser::parse(
-            &std::fs::read_to_string(
-                std::path::Path::new(&backup2).join("backup-meta.json"),
-            )
-            .unwrap(),
+            &std::fs::read_to_string(std::path::Path::new(&backup2).join("backup-meta.json"))
+                .unwrap(),
         )
         .unwrap();
         let journal = Json::Obj(vec![
@@ -5524,13 +6193,7 @@ mod tests {
             ("backupDir".into(), Json::Str(backup2)),
             (
                 "files".into(),
-                Json::Arr(
-                    v.get("files")
-                        .unwrap()
-                        .as_arr()
-                        .unwrap()
-                        .to_vec(),
-                ),
+                Json::Arr(v.get("files").unwrap().as_arr().unwrap().to_vec()),
             ),
             ("meta".into(), meta.get("files").unwrap().clone()),
             ("at".into(), Json::Num("1".into())),
@@ -5621,5 +6284,4 @@ mod tests {
         let v = req(r#"{"op":"memory.summarize","role":"user"}"#);
         assert_eq!(v.get("status"), Some(&Json::Num("400".into())));
     }
-
 }

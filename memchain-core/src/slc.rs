@@ -330,6 +330,30 @@ mod tests {
     }
 
     #[test]
+    fn layer_distribution_matches_slc_test_js_counts() {
+        // 迁自 tests/slc-test.mjs 1a/1b/1c 的分层计数断言。
+        // JS 版保留：它还覆盖因果预取计数/注入量/重启重建/延迟等
+        // sidecar 集成面，纯分层计数不等价、不删。
+        let cfg = SlcConfig::default();
+        let counts = |total: usize| {
+            let (mut l1, mut l2, mut l3) = (0, 0, 0);
+            for i in 0..total {
+                match classify_index(i, total, &cfg) {
+                    Layer::L1 => l1 += 1,
+                    Layer::L2 => l2 += 1,
+                    Layer::L3 => l3 += 1,
+                }
+            }
+            (l1, l2, l3)
+        };
+        assert_eq!(counts(20), (4, 8, 8), "20 条 L1=4/L2=8/L3=8");
+        assert_eq!(counts(40), (4, 8, 28), "40 条旧节点降级 L3=28");
+        // 最新 4 条 L1、次新 8 条 L2（20 条时下标 16..20 / 8..16）
+        assert!((16..20).all(|i| classify_index(i, 20, &cfg) == Layer::L1));
+        assert!((8..16).all(|i| classify_index(i, 20, &cfg) == Layer::L2));
+    }
+
+    #[test]
     fn under_budget_plans_nothing() {
         let items = vec![
             item("a", ItemKind::Rag, Layer::L3, 100, 30),

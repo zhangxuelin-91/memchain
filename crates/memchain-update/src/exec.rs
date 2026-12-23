@@ -28,7 +28,7 @@ use serde_json::{json, Value};
 
 use crate::manifest::{
     check_package_version, is_allowed_update_file, is_valid_semver, is_valid_sha256_hex,
-    parse_manifest, sha256_hex, verify_sha256, Manifest, FRONTEND_DIST_PREFIX,
+    parse_manifest, sha256_hex, verify_sha256, InstallerInfo, Manifest, FRONTEND_DIST_PREFIX,
 };
 use crate::{cmp_ver, rank_candidates};
 use std::cmp::Ordering;
@@ -353,6 +353,124 @@ fn download_from_base<F: Fetcher>(
         return Err("更新包为空，已拒绝更新".to_string());
     }
     Ok(pkg)
+}
+
+// ================= 大改重装：安装包下载与启动 =================
+
+/// 安装包大小上限（现行 NSIS 包约 26MB；256MB 封顶防异常源
+/// 把内存/磁盘灌满，超限拒绝并走界面兜底打开下载页）。
+pub const INSTALLER_MAX_BYTES: usize = 256 << 20;
+
+/// 安装包下载结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstallerOutcome {
+    /// 落盘路径（`<dest_dir>/<文件名>`）。
+    pub path: PathBuf,
+    pub bytes: usize,
+    /// 是否已启动安装程序（launch=false 时恒 false；
+    /// 启动失败不算下载失败，path 仍可用，调用方给人话提示）。
+    pub launched: bool,
+}
+
+/// 安装包文件名：取 URL 路径末段（去 query/fragment、百分号
+/// 解码不做——只收安全字符集），必须是 .exe/.msi 且文件名
+/// 安全（无路径分隔/盘符/控制字符）；不合规回退
+/// `MemChain-<version>-setup.exe`，绝不让 URL 决定落盘路径。
+pub fn installer_file_name(url: &str, version: &str) -> String {
+    let fallback = format!("MemChain-{version}-setup.exe");
+    let path = url.split(['?', '#']).next().unwrap_or("");
+    let Some(name) = path.rsplit('/').next().filter(|n| !n.is_empty()) else {
+        return fallback;
+    };
+    let lower = name.to_ascii_lowercase();
+    let safe = name.len() <= 128
+        && !name.starts_with('.')
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '+'));
+    if safe && (lower.ends_with(".exe") || lower.ends_with(".msi")) {
+        name.to_string()
+    } else {
+        fallback
+    }
+}
+
+/// 下载大改安装包到 `dest_dir`（原子落盘：tmp+rename），
+/// manifest 给了 sha256 必须校验一致否则删包拒绝；
+/// `launch=true` 时下载成功后启动安装程序（Windows 直接
+/// spawn .exe/.msi，NSIS 覆盖安装；其它平台用 xdg-open/open
+/// 交系统处理）。`installer.url` 须已是绝对 https 地址
+/// （相对地址由调用方按 manifest 来源 resolve）。
+/// 失败文案可直接作 hint；界面兜底打开下载页。
+pub fn download_installer<F: Fetcher>(
+    fetcher: &F,
+    installer: &InstallerInfo,
+    dest_dir: &Path,
+    launch: bool,
+) -> ExecResult<InstallerOutcome> {
+    if !installer.url.to_ascii_lowercase().starts_with("https://") {
+        return Err(UpdateExecError::bad(
+            "安装包地址不是 https，已拒绝下载（请到设置→关于检查更新后重试）",
+        ));
+    }
+    let buf = fetcher
+        .fetch_capped(
+            &installer.url,
+            Duration::from_secs(600),
+            INSTALLER_MAX_BYTES,
+        )
+        .map_err(|e| UpdateExecError::failed(plain_update_error(&e, None)))?;
+    if buf.is_empty() {
+        return Err(UpdateExecError::failed(
+            "安装包下载为空，已拒绝（稍后重试，或打开下载页手动下载）",
+        ));
+    }
+    if let Some(expected) = &installer.sha256 {
+        if !verify_sha256(&buf, expected) {
+            return Err(UpdateExecError::failed(
+                "安装包校验失败（sha256 不一致），已拒绝安装；多半是镜像缓存还没同步，稍后重试",
+            ));
+        }
+    }
+    std::fs::create_dir_all(dest_dir)
+        .map_err(|e| UpdateExecError::failed(format!("安装包保存目录创建失败：{e}")))?;
+    let path = dest_dir.join(installer_file_name(&installer.url, &installer.version));
+    write_file_atomic(&path, &buf)
+        .map_err(|e| UpdateExecError::failed(format!("安装包保存失败：{e}")))?;
+    let launched = launch && launch_installer(&path).is_ok();
+    Ok(InstallerOutcome {
+        path,
+        bytes: buf.len(),
+        launched,
+    })
+}
+
+/// 启动安装程序：Windows 直接 spawn（.msi 交 msiexec）；
+/// macOS `open`、Linux `xdg-open` 交系统。只 spawn 不等待
+/// （安装过程由用户在安装向导里走，覆盖安装数据保留）。
+pub fn launch_installer(path: &Path) -> Result<(), String> {
+    let mut cmd = if cfg!(target_os = "windows") {
+        if path
+            .extension()
+            .map(|e| e.eq_ignore_ascii_case("msi"))
+            .unwrap_or(false)
+        {
+            let mut c = std::process::Command::new("msiexec");
+            c.arg("/i").arg(path);
+            c
+        } else {
+            std::process::Command::new(path)
+        }
+    } else if cfg!(target_os = "macos") {
+        let mut c = std::process::Command::new("open");
+        c.arg(path);
+        c
+    } else {
+        let mut c = std::process::Command::new("xdg-open");
+        c.arg(path);
+        c
+    };
+    cmd.spawn().map(|_| ()).map_err(|e| e.to_string())
 }
 
 /// 解析代码包 JSON。字段缺失按 sidecar 口径在 apply 阶段逐项报，
@@ -1574,6 +1692,63 @@ mod tests {
             )
             .unwrap(),
             "https://b.example/p.json"
+        );
+    }
+
+    #[test]
+    fn download_installer_sha_name_and_rejects() {
+        let dir = TempDir::new("installer");
+        let dest = dir.path().join("update-installer");
+        let body = b"MZ-fake-installer".to_vec();
+        let inst = InstallerInfo {
+            version: "0.4.0".into(),
+            url: "https://example.com/releases/MemChain-0.4.0-setup.exe".into(),
+            notes: None,
+            sha256: Some(sha256_hex(&body)),
+        };
+        let mut f = FakeFetcher::default();
+        f.add(&inst.url, body.clone());
+        let out = download_installer(&f, &inst, &dest, false).unwrap();
+        assert_eq!(out.bytes, body.len());
+        assert!(!out.launched);
+        assert_eq!(out.path, dest.join("MemChain-0.4.0-setup.exe"));
+        assert_eq!(std::fs::read(&out.path).unwrap(), body);
+        // sha 不一致拒绝且不落盘
+        let bad = InstallerInfo {
+            sha256: Some("0".repeat(64)),
+            ..inst.clone()
+        };
+        let dest2 = dir.path().join("bad");
+        let err = download_installer(&f, &bad, &dest2, false).unwrap_err();
+        assert!(err.message.contains("校验失败"), "{}", err.message);
+        assert!(!dest2.join("MemChain-0.4.0-setup.exe").exists());
+        // 非 https 拒绝（相对地址须调用方先 resolve）
+        let rel = InstallerInfo {
+            url: "MemChain-0.4.0-setup.exe".into(),
+            sha256: None,
+            ..inst.clone()
+        };
+        assert!(download_installer(&f, &rel, &dest, false).is_err());
+        // 文件名安全：穿越/怪字符/非 exe 回退默认名，query 剥掉
+        assert_eq!(
+            installer_file_name("https://e.com/a/setup.exe?dl=1", "0.4.0"),
+            "setup.exe"
+        );
+        assert_eq!(
+            installer_file_name("https://e.com/../../evil.exe", "0.4.0"),
+            "evil.exe"
+        );
+        assert_eq!(
+            installer_file_name("https://e.com/a/b%20c.exe", "0.4.0"),
+            "MemChain-0.4.0-setup.exe"
+        );
+        assert_eq!(
+            installer_file_name("https://e.com/a/pkg.zip", "0.4.0"),
+            "MemChain-0.4.0-setup.exe"
+        );
+        assert_eq!(
+            installer_file_name("https://e.com/a/", "0.4.0"),
+            "MemChain-0.4.0-setup.exe"
         );
     }
 

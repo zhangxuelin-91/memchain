@@ -124,7 +124,8 @@ export interface SemanticEditBoxProps {
     boolean | void | Promise<boolean>;
 }
 
-/** 语义修改框：选模型或本地规则（单文件 #graphComposer，v46 在记忆页底部） */
+/** 语义修改框：选模型或本地规则（v46 在记忆页底部）。
+ * 右栏与全屏控制台各一份，用 class 不用 id，免重复 ID。 */
 export function SemanticEditBox({ models, disabled = false, onSubmit }: SemanticEditBoxProps) {
   const [text, setText] = useState('');
   const [modelId, setModelId] = useState<string>('');
@@ -138,8 +139,8 @@ export function SemanticEditBox({ models, disabled = false, onSubmit }: Semantic
     } finally { setBusy(false); }
   };
   return (
-    <div id="graphComposer">
-      <div id="gcLabel">语义修改这条记忆（选模型或本地规则）</div>
+    <div className="graph-composer">
+      <div className="gc-label">语义修改这条记忆（选模型或本地规则）</div>
       <select
         title="选择模型做语义修改" value={modelId}
         onChange={(e) => setModelId(e.target.value)}

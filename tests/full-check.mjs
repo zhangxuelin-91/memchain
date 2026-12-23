@@ -118,7 +118,7 @@ const skills = await api('/api/skills/detect');
 check('Skill 自动检测', skills.ok && Array.isArray(skills.skills), 'count=' + (skills.skills || []).length);
 const plugBad = await post('/api/plugins', { manifest: { name: 'x' } });
 check('插件无 dsh.bundle 拒绝', !plugBad.ok);
-const plug = await post('/api/plugins', { manifest: { name: 'demo-plug', version: '1.0.0', dsh: { bundle: true } } });
+const plug = await post('/api/plugins', { manifest: { name: 'demo-plug', version: '1.0.0', dsh: { bundle: 'dist/index.js' } } });
 check('插件校验通过', plug.ok, JSON.stringify(plug).slice(0, 100));
 const plugLoad = await post('/api/plugins/load', { code: 'module.exports={apply(ctx){ctx.tools.register({name:"t1"})}}' });
 check('插件沙箱加载注册工具', plugLoad.ok && JSON.stringify(plugLoad).includes('t1'), JSON.stringify(plugLoad).slice(0, 120));

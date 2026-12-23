@@ -5,8 +5,9 @@
 //! 最后记错本拦截/纠正优先。
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::Arc;
 
-use crate::doc::{doc_entry, DocEntry};
+use crate::doc::{doc_entry_cached, DocEntry};
 use crate::query::{
     canon_attr, has_draft_marker, has_phase_suffix, has_subunit_suffix, in_syn_table, parse_query,
 };
@@ -160,7 +161,7 @@ struct CohortItem {
 }
 
 struct Corpus {
-    entries: Vec<DocEntry>,
+    entries: Vec<Arc<DocEntry>>,
     df: HashMap<String, usize>,
     df_legacy: HashMap<String, usize>,
     avg_len: f64,
@@ -171,23 +172,34 @@ struct Corpus {
     children_of: HashMap<String, Vec<String>>,
 }
 
-fn build_corpus(nodes: &[Node]) -> Corpus {
-    let entries: Vec<DocEntry> = nodes.iter().map(doc_entry).collect();
+fn build_corpus(nodes: &[Node], mode: SearchMode) -> Corpus {
+    let entries: Vec<Arc<DocEntry>> = nodes.iter().map(doc_entry_cached).collect();
     let mut df: HashMap<String, usize> = HashMap::new();
     let mut df_legacy: HashMap<String, usize> = HashMap::new();
     let (mut len_sum, mut len_legacy_sum) = (0.0, 0.0);
+    // 只建当前模式用得上的 df：hybrid 不碰 legacy、bm25 不碰 hybrid，
+    // 旧版两张表每查全建 + 每词 clone key 是热查的固定浪费。
     for e in &entries {
-        for t in e.tf.keys() {
-            *df.entry(t.clone()).or_insert(0) += 1;
-        }
-        for t in e.tf_legacy.keys() {
-            *df_legacy.entry(t.clone()).or_insert(0) += 1;
+        let (map, keys) = match mode {
+            SearchMode::Hybrid => (&mut df, &e.tf),
+            SearchMode::Bm25 => (&mut df_legacy, &e.tf_legacy),
+        };
+        for t in keys.keys() {
+            match map.get_mut(t) {
+                Some(v) => *v += 1,
+                None => {
+                    map.insert(t.clone(), 1);
+                }
+            }
         }
         len_sum += e.len;
         len_legacy_sum += e.len_legacy;
     }
     let mut cohorts: HashMap<String, Vec<CohortItem>> = HashMap::new();
     for (n, e) in nodes.iter().zip(entries.iter()) {
+        if mode == SearchMode::Bm25 {
+            break; // 时序分组只有 hybrid 用
+        }
         for p in &e.pairs {
             if p.subject.is_empty() || js_len(&p.subject) < 2 {
                 continue;
@@ -207,11 +219,16 @@ fn build_corpus(nodes: &[Node]) -> Corpus {
         let times: Vec<i64> = list.iter().map(|x| x.created).collect();
         values.len() >= 2 && times.iter().max() != times.iter().min()
     });
-    let by_id: HashMap<String, usize> = nodes
-        .iter()
-        .enumerate()
-        .map(|(i, n)| (n.id.clone(), i))
-        .collect();
+    // by_id/children_of 只有 hybrid 因果链扩张用，bm25 跳过
+    let by_id: HashMap<String, usize> = if mode == SearchMode::Bm25 {
+        HashMap::new()
+    } else {
+        nodes
+            .iter()
+            .enumerate()
+            .map(|(i, n)| (n.id.clone(), i))
+            .collect()
+    };
     let mut children_of: HashMap<String, Vec<String>> = HashMap::new();
     for n in nodes {
         if let Some(parent) = &n.parent {
@@ -436,7 +453,7 @@ pub fn search_memory(
     if nodes.is_empty() || q.is_empty() || limit == 0 {
         return Vec::new();
     }
-    let corpus = build_corpus(nodes);
+    let corpus = build_corpus(nodes, opts.mode);
     let n_docs = nodes.len() as f64;
     let (k1, b) = (1.5f64, 0.75f64);
     let idf_of = |df: &HashMap<String, usize>, t: &str| -> f64 {

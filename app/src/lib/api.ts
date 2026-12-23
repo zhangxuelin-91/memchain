@@ -482,13 +482,37 @@ export async function listPlugins(): Promise<PluginInfo[]> {
   return (d.plugins ?? []).map((r) => ({
     name: str(r.name), version: str(r.version),
     enabled: !!num(r.enabled), installedAt: num(r.installed_at),
+    category: str(r.category), source: str(r.source),
+    scope: Array.isArray(r.scope)
+      ? (r.scope as unknown[]).map((x) => str(x)).filter(Boolean)
+      : null,
+    installDir: str(r.install_dir),
   }));
 }
 
-/** 登记插件（manifest 须含 dsh.bundle，否则 sidecar 拒绝并说明） */
-export async function installPlugin(manifest: Record<string, unknown>): Promise<string> {
-  const d = await post<{ name: string }>('/api/plugins', { manifest });
+/**
+ * 登记插件（manifest 须含 dsh.bundle，否则后端拒绝并说明）。
+ * category/source 一并落库：分类筛选与来源回溯走落库字段。
+ */
+export async function installPlugin(
+  manifest: Record<string, unknown>,
+  meta?: { category?: string; source?: string },
+): Promise<string> {
+  const d = await post<{ name: string }>('/api/plugins', {
+    manifest,
+    category: meta?.category || undefined,
+    source: meta?.source || undefined,
+  });
   return d.name;
+}
+
+/** 设置插件作用域白名单（null = 全部对话，数组 = 仅这些对话） */
+export async function setPluginScope(
+  name: string, scope: string[] | null,
+): Promise<void> {
+  await api(`/api/plugins/${encodeURIComponent(name)}`, {
+    method: 'PATCH', body: JSON.stringify({ scope }),
+  });
 }
 
 export async function deletePlugin(name: string): Promise<void> {
@@ -614,10 +638,32 @@ export async function runMulti(args: {
 export interface UpdateCheck {
   current: string; latest?: string; hasUpdate: boolean;
   channel?: string; hint?: string;
+  /** 大改需重装（小更新恒 false，静默热更新不弹窗） */
+  needsReinstall?: boolean;
+  installer?: { version: string; url: string; notes: string } | null;
+  shellVersion?: string;
 }
 export async function checkUpdate(): Promise<UpdateCheck> {
   const d = await api<UpdateCheck>('/api/update/check');
   return { ...d, current: str(d.current), hasUpdate: !!d.hasUpdate };
+}
+
+/**
+ * 大改安装包：后端下载并启动安装（POST /api/update/installer，
+ * core op update.installer，只认 manifest 同步的大改信息）。
+ * 失败抛 ApiError，调用方兜底 window.open(installer.url)。
+ */
+export async function downloadInstaller(
+  version: string,
+): Promise<{ hint: string; launched: boolean; path: string }> {
+  const d = await post<{ hint?: string; launched?: boolean; path?: string }>(
+    '/api/update/installer', { version },
+  );
+  return {
+    hint: str(d.hint) || '已下载安装包并启动安装，按向导覆盖安装即可，数据保留',
+    launched: !!d.launched,
+    path: str(d.path),
+  };
 }
 export async function applyUpdate(): Promise<string> {
   const d = await post<{ hint?: string }>('/api/update/apply', { fromUrl: true });
@@ -825,12 +871,35 @@ export async function deleteShareGroup(id: string): Promise<void> {
   await api(`/api/share/${encodeURIComponent(id)}`, { method: 'DELETE' });
 }
 
-/** 更新状态轮询（单文件 poll /api/update/status：有事件 toast 提示） */
-export async function updateStatus(): Promise<{ hint?: string; version?: string } | null> {
-  const d = await api<{ event?: Row | null }>('/api/update/status');
-  if (!d.event) return null;
+/**
+ * 更新状态轮询（/api/update/status）：event 有值 toast 提示；
+ * needsReinstall+installer 为大改重装信息，界面据此弹窗
+ * （小更新恒 needsReinstall=false，静默热更新不弹窗）。
+ */
+export async function updateStatus(): Promise<{
+  hint?: string; version?: string;
+  needsReinstall: boolean;
+  installer: { version: string; url: string; notes: string } | null;
+  current?: string; shellVersion?: string;
+} | null> {
+  const d = await api<{
+    event?: Row | null; needsReinstall?: boolean;
+    installer?: { version: string; url: string; notes: string } | null;
+    current?: string; shellVersion?: string;
+  }>('/api/update/status');
+  const installer = d.installer && d.installer.version && d.installer.url
+    ? {
+      version: str(d.installer.version),
+      url: str(d.installer.url),
+      notes: str(d.installer.notes),
+    }
+    : null;
   return {
-    hint: str(d.event.hint) || undefined,
-    version: str(d.event.version) || undefined,
+    hint: d.event ? str(d.event.hint) || undefined : undefined,
+    version: d.event ? str(d.event.version) || undefined : undefined,
+    needsReinstall: d.needsReinstall === true && installer !== null,
+    installer,
+    current: d.current ? str(d.current) : undefined,
+    shellVersion: d.shellVersion ? str(d.shellVersion) : undefined,
   };
 }

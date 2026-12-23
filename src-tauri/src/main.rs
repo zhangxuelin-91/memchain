@@ -382,6 +382,8 @@ fn spawn_sidecar(app: &tauri::AppHandle) -> Result<Child, String> {
         .env("MEMCHAIN_CORE_BIN", &core)
         .env("MEMCHAIN_INSTANCE", instance_token())
         .env("MEMCHAIN_SUPERVISED", "1")
+        // 壳版本真值：大改重装判定用（热更新抬 codeVersion 也掩盖不了）
+        .env("MEMCHAIN_SHELL_VERSION", env!("CARGO_PKG_VERSION"))
         .stdout(Stdio::from(log_file))
         .stderr(Stdio::from(log_err));
     #[cfg(windows)]

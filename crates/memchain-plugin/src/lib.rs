@@ -10,7 +10,13 @@
 //! 作用域白名单（插件只在被作用到的对话里可用）父子只缩不扩：
 //! 子作用域必须是父作用域的子集，扩权请求直接拒。
 
+pub mod bundle;
 pub mod sandbox;
+
+pub use bundle::{
+    extract_tgz, inspect_plugin_dir, inspect_tgz, parse_cordis_patch, parse_github_spec,
+    parse_manifest_json, BundleInspection, GithubSpec, PatchEntry,
+};
 
 pub use sandbox::{
     load_plugin_from_dir, read_bundle, run_plugin_bundle, PluginLoadOutcome, RegisteredTool,
@@ -22,8 +28,15 @@ pub use sandbox::{
 pub struct Manifest {
     pub name: String,
     pub version: String,
+    pub description: String,
+    /// 分类（`dsh.category` 或顶层 `category`；落库后市场筛选
+    /// 按它走，不靠前端硬编码目录表猜）。
+    pub category: String,
     /// `dsh.bundle` 入口（DSH 插件包标记；缺失即不是 DSH 插件包）。
     pub dsh_bundle: Option<String>,
+    /// `dsh.client` browser 半入口（双面插件）；只识别报告，
+    /// 本轮不执行 browser 半 UI。
+    pub dsh_client: Option<String>,
     /// manifest 声明的权限（`dsh.permissions` 字符串表，如
     /// `tools.register`/`fs.read`）；空表 = 未声明，落到沙箱基线权限。
     pub permissions: Vec<String>,
@@ -34,6 +47,10 @@ pub struct Manifest {
 pub struct ValidatedPlugin {
     pub name: String,
     pub version: String,
+    pub description: String,
+    pub category: String,
+    /// 是否声明了 browser 半（双面插件，UI 半本轮不支持）。
+    pub has_client: bool,
     pub bundle: Option<String>,
     /// 校验通过的权限声明（去重、排序；未声明时为沙箱基线权限）。
     pub permissions: Vec<Permission>,
@@ -218,6 +235,9 @@ pub fn validate_manifest_with(
     Ok(ValidatedPlugin {
         name: name.to_string(),
         version: manifest.version.clone(),
+        description: manifest.description.clone(),
+        category: manifest.category.trim().to_string(),
+        has_client: manifest.dsh_client.is_some(),
         bundle: bundle.map(|b| b.to_string()),
         permissions,
     })
@@ -246,7 +266,7 @@ mod tests {
             name: name.to_string(),
             version: "1.0.0".to_string(),
             dsh_bundle: bundle.map(|b| b.to_string()),
-            permissions: Vec::new(),
+            ..Default::default()
         }
     }
 
@@ -426,6 +446,11 @@ pub type PluginResult<T> = Result<T, PluginError>;
 pub struct PluginRecord {
     pub name: String,
     pub version: String,
+    /// 分类（manifest 声明，落库列 category）。
+    pub category: String,
+    /// 安装来源（npm 包名/github:owner/repo#ref/local/tarball…，
+    /// 落库列 source，可回溯）。
+    pub source: String,
     pub bundle: Option<String>,
     pub permissions: Vec<Permission>,
     pub enabled: bool,
@@ -483,9 +508,25 @@ impl PluginRegistry {
     /// （sidecar ON CONFLICT 只更新 version/manifest，不动 enabled——
     /// 用户停用过的插件升级后不能自己复活）。
     pub fn install(&mut self, validated: ValidatedPlugin, now: u64) -> InstallOutcome {
+        self.install_from(validated, now, "")
+    }
+
+    /// 同 [`PluginRegistry::install`]，并登记安装来源；重装时
+    /// category 随新 manifest 更新，source 非空才覆盖（空来源
+    /// 重装不抹掉可回溯的旧来源），enabled/作用域照旧保留。
+    pub fn install_from(
+        &mut self,
+        validated: ValidatedPlugin,
+        now: u64,
+        source: &str,
+    ) -> InstallOutcome {
         match self.plugins.get_mut(&validated.name) {
             Some(rec) => {
                 rec.version = validated.version;
+                rec.category = validated.category;
+                if !source.trim().is_empty() {
+                    rec.source = source.trim().to_string();
+                }
                 rec.bundle = validated.bundle;
                 rec.permissions = validated.permissions;
                 InstallOutcome { created: false }
@@ -496,6 +537,8 @@ impl PluginRegistry {
                     PluginRecord {
                         name: validated.name,
                         version: validated.version,
+                        category: validated.category,
+                        source: source.trim().to_string(),
                         bundle: validated.bundle,
                         permissions: validated.permissions,
                         enabled: true,
@@ -506,6 +549,22 @@ impl PluginRegistry {
                 InstallOutcome { created: true }
             }
         }
+    }
+
+    /// 按分类/来源筛选（None 或空串 = 不限该项；市场筛选走
+    /// 落库字段，不靠前端硬编码目录）。
+    pub fn list_filtered(
+        &self,
+        category: Option<&str>,
+        source: Option<&str>,
+    ) -> Vec<&PluginRecord> {
+        let cat = category.map(str::trim).filter(|c| !c.is_empty());
+        let src = source.map(str::trim).filter(|c| !c.is_empty());
+        self.plugins
+            .values()
+            .filter(|r| cat.map(|c| r.category == c).unwrap_or(true))
+            .filter(|r| src.map(|s| r.source == s).unwrap_or(true))
+            .collect()
     }
 
     /// 卸载（sidecar DELETE）；返回是否真删掉。
@@ -589,8 +648,10 @@ mod registry_tests {
         Manifest {
             name: "demo".to_string(),
             version: "1.0.0".to_string(),
+            category: "Tools".to_string(),
             dsh_bundle: Some("dist/index.js".to_string()),
             permissions: perms.iter().map(|s| s.to_string()).collect(),
+            ..Default::default()
         }
     }
 
@@ -667,6 +728,28 @@ mod registry_tests {
         assert!(reg.uninstall("demo"));
         assert!(!reg.uninstall("demo"));
         assert!(reg.is_empty());
+    }
+
+    #[test]
+    fn registry_category_source_filter() {
+        let mut reg = PluginRegistry::new();
+        let v = validate_manifest(None, &manifest_with_perms(&[]), false).unwrap();
+        assert_eq!(v.category, "Tools");
+        reg.install_from(v, 1_000, "github:owner/repo#v1");
+        let rec = reg.get("demo").unwrap();
+        assert_eq!(rec.category, "Tools");
+        assert_eq!(rec.source, "github:owner/repo#v1");
+        assert_eq!(reg.list_filtered(Some("Tools"), None).len(), 1);
+        assert!(reg.list_filtered(Some("Web"), None).is_empty());
+        assert_eq!(
+            reg.list_filtered(None, Some("github:owner/repo#v1")).len(),
+            1
+        );
+        assert_eq!(reg.list_filtered(Some(""), Some("")).len(), 1);
+        // 空来源重装不抹旧来源
+        let v2 = validate_manifest(None, &manifest_with_perms(&[]), false).unwrap();
+        reg.install(v2, 2_000);
+        assert_eq!(reg.get("demo").unwrap().source, "github:owner/repo#v1");
     }
 
     #[test]

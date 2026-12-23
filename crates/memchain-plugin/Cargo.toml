@@ -7,6 +7,9 @@ description = "忆链 MemChain 插件层：DSH 插件包 manifest/bundle/权限�
 
 [dependencies]
 serde_json = "1"
+# .tgz 离线包真解包（gzip 解压；tar 解析自研在 bundle.rs，
+# 防穿越/链接/炸弹口径自控，不引 tar crate）
+flate2 = "1"
 # QuickJS 嵌入执行插件 JS bundle：C 源码随 crate 经 cc 编译
 # （与 rusqlite bundled 同类成本，Windows 走 MSVC）；只用
 # Runtime/Context/eval 基础面，不要 classes/properties/macro。

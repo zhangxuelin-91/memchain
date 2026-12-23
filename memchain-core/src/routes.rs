@@ -22,13 +22,16 @@ use std::sync::{Mutex, OnceLock};
 use crate::{
     auth_state, body_of, extract_nodes, gen_id, handle_auth_code_issue, hit_to_json, js_number,
     js_slice, js_slice_last, js_string, js_trim, mistake_to_json, ok, pick, pick_str,
-    pick_str_or_empty, record_edit_mistake, resolve_slot,
-    session_title, store_err, store_node_to_json, to_arr, truthy, update_gate, with_store, Json,
-    Parser,
+    pick_str_or_empty, record_edit_mistake, resolve_slot, session_title, store_err,
+    store_node_to_json, to_arr, truthy, update_gate, with_store, Json, Parser,
 };
 use memchain_core::{PermissionMode, Sandbox};
-use memchain_memory::{local_optimize_prompt, search_memory, Mistake, Node, SearchMode, SearchOptions};
-use memchain_model::{ChatMessage, ChatOptions, MailMessage, OpenAiClient, ProviderConfig, SmtpConfig};
+use memchain_memory::{
+    local_optimize_prompt, search_memory, Mistake, Node, SearchMode, SearchOptions,
+};
+use memchain_model::{
+    ChatMessage, ChatOptions, MailMessage, OpenAiClient, ProviderConfig, SmtpConfig,
+};
 use memchain_storage::{Node as StoreNode, Provider, Store};
 
 // ---------- 通用 ----------
@@ -84,18 +87,34 @@ struct Ctx {
     app_root: String,
     workspace: String,
     code_version: String,
+    /// 壳（安装包）版本：sidecar ctx `shellVersion` 优先，
+    /// 其次环境变量 MEMCHAIN_SHELL_VERSION（壳启动 sidecar 时
+    /// 注入、core 子进程继承）；都没有为空，判定回退 codeVersion。
+    shell_version: String,
     node_path: String,
 }
 
 fn ctx_of(req: &Json) -> Ctx {
     let body = body_of(req);
     let get = |k: &str| pick_str(req, &body, &[k]).unwrap_or_default();
+    let shell_version = {
+        let from_ctx = get("shellVersion");
+        if memchain_update::is_valid_semver(&from_ctx) {
+            from_ctx
+        } else {
+            std::env::var("MEMCHAIN_SHELL_VERSION")
+                .ok()
+                .filter(|v| memchain_update::is_valid_semver(v))
+                .unwrap_or_default()
+        }
+    };
     Ctx {
         cred_path: get("credPath"),
         data_dir: get("dataDir"),
         app_root: get("appRoot"),
         workspace: get("workspace"),
         code_version: get("codeVersion"),
+        shell_version,
         node_path: get("nodePath"),
     }
 }
@@ -128,8 +147,7 @@ fn write_creds(cred_path: &str, pairs: &[(String, Json)]) -> Result<(), String> 
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
     }
-    std::fs::write(cred_path, Json::Obj(pairs.to_vec()).to_line())
-        .map_err(|e| e.to_string())?;
+    std::fs::write(cred_path, Json::Obj(pairs.to_vec()).to_line()).map_err(|e| e.to_string())?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -201,7 +219,9 @@ fn load_mail_cfg(cred_path: &str) -> Option<MailCfg> {
             port: env("MEMCHAIN_SMTP_PORT")
                 .and_then(|v| v.parse::<u16>().ok())
                 .unwrap_or(465),
-            ssl: std::env::var("MEMCHAIN_SMTP_SSL").map(|v| v != "0").unwrap_or(true),
+            ssl: std::env::var("MEMCHAIN_SMTP_SSL")
+                .map(|v| v != "0")
+                .unwrap_or(true),
             from: env("MEMCHAIN_MAIL_FROM").unwrap_or_else(|| user.clone()),
             user,
             pass,
@@ -419,7 +439,7 @@ fn memory_scope_of(store: &Store, session_id: Option<&str>) -> Option<HashSet<St
 #[derive(Default)]
 struct SlcState {
     queries: i64,
-    prefetch: Vec<(String, i64)>, // nodeId -> 预取时查询序号（保序）
+    prefetch: Vec<(String, i64)>,   // nodeId -> 预取时查询序号（保序）
     boost: Vec<(String, i64, f64)>, // nodeId -> (查询序号, 初始乘子)
     prefetch_added: i64,
     prefetch_hits: i64,
@@ -498,13 +518,8 @@ fn fetch_remote_vectors(
             .unwrap_or("embedding 提供商未配置")
             .to_string()
     })?;
-    let cache_key = |node: &StoreNode| {
-        format!(
-            "{provider}|{model}|{}|{:x}",
-            node.id,
-            body_hash(&node.body)
-        )
-    };
+    let cache_key =
+        |node: &StoreNode| format!("{provider}|{model}|{}|{:x}", node.id, body_hash(&node.body));
     let mut node_vecs: HashMap<String, Vec<f64>> = HashMap::new();
     let mut missing: Vec<&StoreNode> = Vec::new();
     {
@@ -541,9 +556,7 @@ fn fetch_remote_vectors(
         }
         texts.extend(batch_nodes.iter().map(|nd| node_text(nd)));
         let refs: Vec<&str> = texts.iter().map(|t| t.as_str()).collect();
-        let vectors = client
-            .embed(model, &refs)
-            .map_err(|e| e.to_string())?;
+        let vectors = client.embed(model, &refs).map_err(|e| e.to_string())?;
         let mut iter = vectors.into_iter();
         if first {
             query_vec = iter
@@ -745,8 +758,11 @@ fn search_memory_db(
         let result_ids: HashSet<String> = hits.iter().map(|h| h.node.id.clone()).collect();
         // plan: (节点, 加成乘子, 是否进预取集)——二跳只加成不预取
         let mut plan: Vec<(String, f64, bool)> = Vec::new();
-        let plan_boost = |plan: &mut Vec<(String, f64, bool)>, id: &str, w: f64, prefetch: bool| {
-            match plan.iter_mut().find(|(pid, _, _)| pid == id) {
+        let plan_boost =
+            |plan: &mut Vec<(String, f64, bool)>, id: &str, w: f64, prefetch: bool| match plan
+                .iter_mut()
+                .find(|(pid, _, _)| pid == id)
+            {
                 Some(slot) => {
                     if slot.1 < w {
                         slot.1 = w;
@@ -754,8 +770,7 @@ fn search_memory_db(
                     slot.2 = slot.2 || prefetch;
                 }
                 None => plan.push((id.to_string(), w, prefetch)),
-            }
-        };
+            };
         for (rank, h) in hits.iter().take(3).enumerate() {
             let w = [1.12, 1.05, 1.03][rank];
             for id in neighbors_of(&h.node.id) {
@@ -953,10 +968,7 @@ pub(crate) fn handle_app_startup(req: &Json) -> Json {
         ("rolledBackSidecar".into(), Json::Bool(rolled_back_sidecar)),
         ("updateDisabled".into(), Json::Bool(disabled)),
         ("pollBaseMs".into(), n(poll_base)),
-        (
-            "logs".into(),
-            Json::Arr(logs.into_iter().map(s).collect()),
-        ),
+        ("logs".into(), Json::Arr(logs.into_iter().map(s).collect())),
     ])
 }
 
@@ -999,7 +1011,10 @@ pub(crate) fn handle_app_confirm_pending(req: &Json) -> Json {
                         ("at".into(), n(memchain_storage::now_ms())),
                     ]);
                     let _ = store.kv_set("update-event", &event.to_line());
-                    logs.push(format!("更新未生效：pending {version} code {}", ctx.code_version));
+                    logs.push(format!(
+                        "更新未生效：pending {version} code {}",
+                        ctx.code_version
+                    ));
                 }
             }
         }
@@ -1019,12 +1034,27 @@ pub(crate) fn handle_mail_config_get(req: &Json) -> Json {
         ("configured".into(), Json::Bool(cfg.is_some())),
         (
             "host".into(),
-            s(cfg.as_ref().map(|c| c.host.clone()).unwrap_or_else(|| "smtp.qq.com".into())),
+            s(cfg
+                .as_ref()
+                .map(|c| c.host.clone())
+                .unwrap_or_else(|| "smtp.qq.com".into())),
         ),
-        ("port".into(), n(cfg.as_ref().map(|c| c.port as i64).unwrap_or(465))),
-        ("ssl".into(), Json::Bool(cfg.as_ref().map(|c| c.ssl).unwrap_or(true))),
-        ("user".into(), s(cfg.as_ref().map(|c| c.user.clone()).unwrap_or_default())),
-        ("from".into(), s(cfg.as_ref().map(|c| c.from.clone()).unwrap_or_default())),
+        (
+            "port".into(),
+            n(cfg.as_ref().map(|c| c.port as i64).unwrap_or(465)),
+        ),
+        (
+            "ssl".into(),
+            Json::Bool(cfg.as_ref().map(|c| c.ssl).unwrap_or(true)),
+        ),
+        (
+            "user".into(),
+            s(cfg.as_ref().map(|c| c.user.clone()).unwrap_or_default()),
+        ),
+        (
+            "from".into(),
+            s(cfg.as_ref().map(|c| c.from.clone()).unwrap_or_default()),
+        ),
         (
             "hint".into(),
             s(if cfg.is_some() {
@@ -1051,12 +1081,19 @@ pub(crate) fn handle_mail_config_post(req: &Json) -> Json {
         },
     };
     if !memchain_account::is_valid_email(&user) || pass.is_empty() {
-        return http_err(400, "只填发信邮箱和授权码保存即可（授权码不是邮箱登录密码）");
+        return http_err(
+            400,
+            "只填发信邮箱和授权码保存即可（授权码不是邮箱登录密码）",
+        );
     }
     let host_raw = pick_str_or_empty(req, &b, "host");
     let host = {
         let h = js_trim(&host_raw);
-        if h.is_empty() { "smtp.qq.com".to_string() } else { h.to_string() }
+        if h.is_empty() {
+            "smtp.qq.com".to_string()
+        } else {
+            h.to_string()
+        }
     };
     let port = match b.get("port") {
         Some(v) if truthy(v) => {
@@ -1073,7 +1110,11 @@ pub(crate) fn handle_mail_config_post(req: &Json) -> Json {
     let from_raw = pick_str_or_empty(req, &b, "from");
     let from = {
         let f = js_trim(&from_raw);
-        if f.is_empty() { user_trim.clone() } else { f.to_string() }
+        if f.is_empty() {
+            user_trim.clone()
+        } else {
+            f.to_string()
+        }
     };
     let cfg = Json::Obj(vec![
         ("host".into(), s(host.clone())),
@@ -1127,11 +1168,9 @@ pub(crate) fn handle_mail_test(req: &Json) -> Json {
         SendOutcome::NotConfigured => {
             http_err_reason(503, "mail_not_configured", MAIL_NOT_CONFIGURED_HINT)
         }
-        SendOutcome::Failed(message) => http_err_reason(
-            502,
-            "smtp_error",
-            smtp_fail_hint(&message, "发信失败"),
-        ),
+        SendOutcome::Failed(message) => {
+            http_err_reason(502, "smtp_error", smtp_fail_hint(&message, "发信失败"))
+        }
     }
 }
 
@@ -1207,9 +1246,7 @@ pub(crate) fn handle_auth_send_code(req: &Json) -> Json {
                 "验证码没发出去：授权码不对或已失效，到设置 → 账号重新填授权码（去 QQ 邮箱重新生成）"
                     .to_string()
             } else {
-                format!(
-                    "验证码没发出去：{message}。检查授权码和 SMTP 是否开启，可先发测试邮件确认"
-                )
+                format!("验证码没发出去：{message}。检查授权码和 SMTP 是否开启，可先发测试邮件确认")
             };
             http_err_reason(502, "smtp_error", hint)
         }
@@ -1246,7 +1283,11 @@ pub(crate) fn handle_memory_search_session(req: &Json) -> Json {
     };
     let mode = {
         let m = pick_str_or_empty(req, &b, "mode");
-        if m.is_empty() { "hybrid".to_string() } else { m }
+        if m.is_empty() {
+            "hybrid".to_string()
+        } else {
+            m
+        }
     };
     let session_id = pick_str(req, &b, &["sessionId"]);
     with_store(req, |store| {
@@ -1359,10 +1400,7 @@ fn local_semantic_edit(body: &str, instruction: &str) -> (String, bool, bool) {
                 let skipped = after.len() - after.trim_start_matches(is_js_space_char).len();
                 let value_text = &after[skipped..];
                 if let Some(value) = scan_number_unit(value_text) {
-                    let better = best
-                        .as_ref()
-                        .map(|(bat, _, _)| at < *bat)
-                        .unwrap_or(true);
+                    let better = best.as_ref().map(|(bat, _, _)| at < *bat).unwrap_or(true);
                     if better {
                         best = Some((at, at + kw.len() + skipped, value));
                     }
@@ -1549,14 +1587,13 @@ pub(crate) fn handle_memory_semantic_edit(req: &Json) -> Json {
         let mut note = "未选模型，本地规则修改（不是大模型改的）".to_string();
         if let (Some(pid), Some(model_name)) = (&provider_id, &model) {
             let attempt = (|| -> Result<(String, String, Vec<String>, bool), String> {
-                let (_, client, _) = resolve_provider(store, &ctx.cred_path, pid)
-                    .map_err(|e| {
-                        e.get("body")
-                            .and_then(|b| b.get("hint"))
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("提供商未配置")
-                            .to_string()
-                    })?;
+                let (_, client, _) = resolve_provider(store, &ctx.cred_path, pid).map_err(|e| {
+                    e.get("body")
+                        .and_then(|b| b.get("hint"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("提供商未配置")
+                        .to_string()
+                })?;
                 let text = chat_complete(
                     &client,
                     model_name,
@@ -1603,11 +1640,13 @@ pub(crate) fn handle_memory_semantic_edit(req: &Json) -> Json {
                     }
                     _ => Vec::new(),
                 };
-                let breakthrough = d
-                    .get("breakthrough")
-                    .map(truthy)
-                    .unwrap_or(false);
-                Ok((new_title, js_trim(&new_body).to_string(), new_tags, breakthrough))
+                let breakthrough = d.get("breakthrough").map(truthy).unwrap_or(false);
+                Ok((
+                    new_title,
+                    js_trim(&new_body).to_string(),
+                    new_tags,
+                    breakthrough,
+                ))
             })();
             match attempt {
                 Ok((title, new_body, new_tags, breakthrough)) => {
@@ -1631,8 +1670,7 @@ pub(crate) fn handle_memory_semantic_edit(req: &Json) -> Json {
             }
         }
         if engine == "local-rules" {
-            let (new_body, changed, breakthrough) =
-                local_semantic_edit(&next.body, &instruction);
+            let (new_body, changed, breakthrough) = local_semantic_edit(&next.body, &instruction);
             if breakthrough {
                 next.kind = "TAG 突破点".to_string();
                 if !tags.iter().any(|t| t == "突破") {
@@ -1862,7 +1900,12 @@ fn voice_hotwords_db(store: &Store, b: &Json) -> Vec<String> {
         if let Ok(nodes) = store.list_nodes_recent(300) {
             let scoped: Vec<&StoreNode> = nodes
                 .iter()
-                .filter(|nd| scope.as_ref().map(|sc| sc.contains(&nd.session_id)).unwrap_or(true))
+                .filter(|nd| {
+                    scope
+                        .as_ref()
+                        .map(|sc| sc.contains(&nd.session_id))
+                        .unwrap_or(true)
+                })
                 .take(40)
                 .collect();
             for nd in scoped {
@@ -1908,14 +1951,23 @@ fn voice_hotwords_db(store: &Store, b: &Json) -> Vec<String> {
                 if tok.len() > 21 {
                     // 超长 token 按正则最长 21 截断匹配后继续
                     let head: String = tok.chars().take(21).collect();
-                    if head.chars().next().map(|c| c.is_ascii_alphabetic()).unwrap_or(false) {
+                    if head
+                        .chars()
+                        .next()
+                        .map(|c| c.is_ascii_alphabetic())
+                        .unwrap_or(false)
+                    {
                         push(&mut terms, &head);
                     }
                     tok = tok.chars().skip(21).collect();
                 }
             } else {
                 if tok.len() >= 3
-                    && tok.chars().next().map(|c| c.is_ascii_alphabetic()).unwrap_or(false)
+                    && tok
+                        .chars()
+                        .next()
+                        .map(|c| c.is_ascii_alphabetic())
+                        .unwrap_or(false)
                 {
                     push(&mut terms, &tok.clone());
                 }
@@ -1945,7 +1997,10 @@ pub(crate) fn handle_voice_correct(req: &Json) -> Json {
         let (corrected, fixes) = memchain_model::voice::correct_voice_text(&text);
         http_ok(vec![
             ("text".into(), s(corrected)),
-            ("fixes".into(), Json::Arr(fixes.into_iter().map(s).collect())),
+            (
+                "fixes".into(),
+                Json::Arr(fixes.into_iter().map(s).collect()),
+            ),
             (
                 "hotwords".into(),
                 Json::Arr(hotwords.into_iter().map(s).collect()),
@@ -1964,13 +2019,11 @@ pub(crate) fn handle_voice_transcribe_route(req: &Json) -> Json {
     let (provider_id, _) = resolve_slot(req, &b);
     let provider_id = match provider_id.filter(|p| !p.is_empty()) {
         Some(p) => p,
-        None => {
-            return http_err_reason(
-                400,
-                "no_provider",
-                "还没选模型提供商：先在设置 → 模型添加带转写（whisper）的提供商，语音才能走转写接口",
-            )
-        }
+        None => return http_err_reason(
+            400,
+            "no_provider",
+            "还没选模型提供商：先在设置 → 模型添加带转写（whisper）的提供商，语音才能走转写接口",
+        ),
     };
     with_store(req, |store| {
         let hotwords = voice_hotwords_db(store, &b);
@@ -2012,7 +2065,11 @@ pub(crate) fn handle_voice_transcribe_route(req: &Json) -> Json {
         };
         let mime = {
             let m = pick_str_or_empty(req, &b, "mime");
-            if m.is_empty() { "audio/webm".to_string() } else { m }
+            if m.is_empty() {
+                "audio/webm".to_string()
+            } else {
+                m
+            }
         };
         match client.transcribe(&provider_id, None, &models, &audio, &mime, &hotwords) {
             Ok(r) => {
@@ -2020,7 +2077,10 @@ pub(crate) fn handle_voice_transcribe_route(req: &Json) -> Json {
                 http_ok(vec![
                     ("text".into(), s(text)),
                     ("rawText".into(), s(r.text)),
-                    ("fixes".into(), Json::Arr(fixes.into_iter().map(s).collect())),
+                    (
+                        "fixes".into(),
+                        Json::Arr(fixes.into_iter().map(s).collect()),
+                    ),
                     ("engine".into(), s("provider-stt")),
                     ("model".into(), s(r.model)),
                     ("hotwords".into(), hotwords_json),
@@ -2072,10 +2132,7 @@ fn probe_outcome_body(outcome: &memchain_model::ProbeOutcome) -> (i64, Vec<(Stri
                 n(outcome.latency_ms.unwrap_or(0) as i64),
             ));
         }
-        pairs.push((
-            "hint".into(),
-            s(outcome.hint.clone().unwrap_or_default()),
-        ));
+        pairs.push(("hint".into(), s(outcome.hint.clone().unwrap_or_default())));
         (outcome.status as i64, pairs)
     }
 }
@@ -2241,8 +2298,7 @@ pub(crate) fn handle_chat_send(req: &Json, emit: &mut dyn FnMut(Json)) -> Json {
                                 "L2" => 240,
                                 _ => 80,
                             };
-                            let body_text =
-                                h.get("body").and_then(|v| v.as_str()).unwrap_or("");
+                            let body_text = h.get("body").and_then(|v| v.as_str()).unwrap_or("");
                             let text = if js_len(body_text) > cap {
                                 format!("{}…", js_slice(body_text, cap))
                             } else {
@@ -2374,7 +2430,11 @@ pub(crate) fn handle_multi_send(req: &Json) -> Json {
     }
     let mode = {
         let m = pick_str_or_empty(req, &b, "mode");
-        if m.is_empty() { "auto".to_string() } else { m }
+        if m.is_empty() {
+            "auto".to_string()
+        } else {
+            m
+        }
     };
     let rounds_raw = match b.get("rounds") {
         Some(v) if truthy(v) => js_number(v),
@@ -2470,8 +2530,7 @@ pub(crate) fn handle_perm_put(req: &Json) -> Json {
 /// 现在权限档与工作区都在 core 侧读/收，sidecar 不再组装）。
 fn sandbox_for(store: &Store, workspace: &str) -> Result<(Sandbox, String), Json> {
     let mode_text = perm_mode(store);
-    let mode = PermissionMode::parse(&mode_text)
-        .map_err(|e| http_err(403, e.to_string()))?;
+    let mode = PermissionMode::parse(&mode_text).map_err(|e| http_err(403, e.to_string()))?;
     if workspace.is_empty() {
         return Err(http_err(403, "workspace 不能为空"));
     }
@@ -2599,10 +2658,7 @@ pub(crate) fn handle_exec_run(req: &Json) -> Json {
                 200,
                 vec![
                     ("ok".into(), Json::Bool(out.code == Some(0))),
-                    (
-                        "code".into(),
-                        out.code.map_or(Json::Null, |c| n(c as i64)),
-                    ),
+                    ("code".into(), out.code.map_or(Json::Null, |c| n(c as i64))),
                     ("out".into(), s(out.stdout)),
                     ("err".into(), s(out.stderr)),
                     ("timedOut".into(), Json::Bool(out.timed_out)),
@@ -2721,11 +2777,7 @@ pub(crate) fn handle_messages_truncate(req: &Json) -> Json {
         return http_err(400, "keep 须为不小于 0 的整数");
     }
     with_store(req, |store| {
-        match store.truncate_messages(
-            &session_id,
-            keep as usize,
-            memchain_storage::now_ms(),
-        ) {
+        match store.truncate_messages(&session_id, keep as usize, memchain_storage::now_ms()) {
             Ok((removed, remaining)) => http_ok(vec![
                 ("removed".into(), n(removed as i64)),
                 ("remaining".into(), n(remaining as i64)),
@@ -2751,9 +2803,7 @@ pub(crate) fn handle_nodes_create(req: &Json) -> Json {
         if title.is_empty() {
             return http_err(400, "节点标题不能为空");
         }
-        let to_arr_or_empty = |v: Option<&Json>| -> Vec<String> {
-            to_arr(v).unwrap_or_default()
-        };
+        let to_arr_or_empty = |v: Option<&Json>| -> Vec<String> { to_arr(v).unwrap_or_default() };
         let keys_src = ["keys", "semKeys", "sem_keys"]
             .iter()
             .find_map(|k| match b.get(k) {
@@ -2779,12 +2829,14 @@ pub(crate) fn handle_nodes_create(req: &Json) -> Json {
             body: pick_str_or_empty(req, &b, "body"),
             kind: {
                 let k = pick_str_or_empty(req, &b, "kind");
-                if k.is_empty() { "手动节点".to_string() } else { k }
+                if k.is_empty() {
+                    "手动节点".to_string()
+                } else {
+                    k
+                }
             },
-            tags: Json::Arr(to_arr_or_empty(b.get("tags")).into_iter().map(s).collect())
-                .to_line(),
-            sem_keys: Json::Arr(to_arr_or_empty(keys_src).into_iter().map(s).collect())
-                .to_line(),
+            tags: Json::Arr(to_arr_or_empty(b.get("tags")).into_iter().map(s).collect()).to_line(),
+            sem_keys: Json::Arr(to_arr_or_empty(keys_src).into_iter().map(s).collect()).to_line(),
             score,
             layer: if ["L1", "L2", "L3"].contains(&layer.as_str()) {
                 layer
@@ -2807,14 +2859,63 @@ pub(crate) fn handle_nodes_create(req: &Json) -> Json {
 pub(crate) fn handle_plugins_patch(req: &Json) -> Json {
     let b = body_of(req);
     let name = pick_str_or_empty(req, &b, "name");
-    let enabled = b.get("enabled").map(truthy).unwrap_or(false);
-    with_store(req, |store| match store.set_plugin_enabled(&name, enabled) {
-        Ok(true) => http_ok(vec![
+    // enabled 缺省 = 不动启停（只改作用域时不能顺手停用插件）；
+    // scope: null = 全部对话，数组 = 白名单；带 parentScope 时
+    // 按父子只缩不扩校验，扩权拒且原作用域不动。
+    let enabled = b.get("enabled").map(truthy);
+    let scope_patch = if pick(req, &b, "scope").is_some() {
+        let requested = match crate::scope_of_json(pick(req, &b, "scope")) {
+            Ok(s) => s,
+            Err(e) => return http_err(400, e),
+        };
+        let effective = if pick(req, &b, "parentScope").is_some() {
+            let parent = match crate::scope_of_json(pick(req, &b, "parentScope")) {
+                Ok(s) => s,
+                Err(e) => return http_err(400, e),
+            };
+            match parent.narrow(&requested) {
+                Ok(s) => s,
+                Err(e) => return http_err(400, e.to_string()),
+            }
+        } else {
+            requested
+        };
+        Some(match effective.conversation_ids() {
+            None => String::new(),
+            Some(ids) => Json::Arr(ids.into_iter().map(Json::Str).collect()).to_line(),
+        })
+    } else {
+        None
+    };
+    with_store(req, |store| {
+        let exists = match store.get_plugin(&name) {
+            Ok(Some(_)) => true,
+            Ok(None) => false,
+            Err(e) => return store_err(e),
+        };
+        if !exists {
+            return http_err(404, format!("插件不存在：{name}"));
+        }
+        if let Some(enabled) = enabled {
+            if let Err(e) = store.set_plugin_enabled(&name, enabled) {
+                return store_err(e);
+            }
+        }
+        if let Some(scope) = &scope_patch {
+            if let Err(e) = store.set_plugin_scope(&name, scope) {
+                return store_err(e);
+            }
+        }
+        let cur = match store.get_plugin(&name) {
+            Ok(Some(p)) => p,
+            Ok(None) => return http_err(404, format!("插件不存在：{name}")),
+            Err(e) => return store_err(e),
+        };
+        http_ok(vec![
             ("name".into(), s(name.clone())),
-            ("enabled".into(), Json::Bool(enabled)),
-        ]),
-        Ok(false) => http_err(404, format!("插件不存在：{name}")),
-        Err(e) => store_err(e),
+            ("enabled".into(), Json::Bool(cur.enabled)),
+            ("scope".into(), crate::plugin_scope_json(&cur.scope)),
+        ])
     })
 }
 
@@ -2829,15 +2930,13 @@ fn env_ms(name: &str) -> Option<u64> {
 }
 
 fn update_disabled() -> bool {
-    std::env::var("MEMCHAIN_DISABLE_UPDATE").map(|v| v == "1").unwrap_or(false)
+    std::env::var("MEMCHAIN_DISABLE_UPDATE")
+        .map(|v| v == "1")
+        .unwrap_or(false)
 }
 
 fn kv(store: &Store, key: &str) -> String {
-    store
-        .kv_get(key)
-        .ok()
-        .flatten()
-        .unwrap_or_default()
+    store.kv_get(key).ok().flatten().unwrap_or_default()
 }
 
 fn kv_set(store: &Store, key: &str, value: &str) {
@@ -2889,6 +2988,100 @@ fn update_sources_list(store: &Store) -> Vec<String> {
     memchain_update::update_sources_with_custom(&primary, custom.as_deref())
 }
 
+/// 大改判定用的壳版本：真壳版本优先，缺失回退 codeVersion
+/// （sidecar VERSION，热更新会抬它——所以 needsReinstall 时
+/// tick/apply 必须拦住热更新，弹窗才不会被版本号掩盖）。
+fn shell_of(ctx: &Ctx) -> String {
+    if ctx.shell_version.is_empty() {
+        ctx.code_version.clone()
+    } else {
+        ctx.shell_version.clone()
+    }
+}
+
+fn installer_obj(version: &str, url: &str, notes: &str) -> Json {
+    Json::Obj(vec![
+        ("version".into(), s(version)),
+        ("url".into(), s(url)),
+        ("notes".into(), s(notes)),
+    ])
+}
+
+/// 候选 manifest 的 installer 响应字段：(needsReinstall,
+/// installer 对象或 Null)。url 相对 manifest 来源 resolve
+/// 成绝对地址下发，前端兜底 window.open 可直接用。
+fn candidate_installer(cand: &memchain_update::Candidate, ctx: &Ctx) -> (bool, Json) {
+    match &cand.manifest.installer {
+        Some(inst) => {
+            let url = memchain_update::resolve_url(&cand.source, &inst.url)
+                .unwrap_or_else(|_| inst.url.clone());
+            (
+                memchain_update::needs_reinstall(&cand.manifest, &shell_of(ctx)),
+                installer_obj(&inst.version, &url, &cand.manifest.installer_notes()),
+            )
+        }
+        None => (false, Json::Null),
+    }
+}
+
+/// 把最新候选的 installer 同步进 kv `update-installer`
+/// （status 轮询与 installer 下载 op 都读它，不必每次抓源；
+/// 候选无 installer 则清掉——发布方撤下大改后弹窗自动消失）。
+/// url 存 resolve 后的绝对地址，sha256 一并存供下载校验。
+fn sync_installer_kv(store: &Store, cand: Option<&memchain_update::Candidate>) {
+    match cand.and_then(|c| c.manifest.installer.as_ref().map(|i| (c, i))) {
+        Some((cand, inst)) => {
+            let url = memchain_update::resolve_url(&cand.source, &inst.url)
+                .unwrap_or_else(|_| inst.url.clone());
+            let stored = Json::Obj(vec![
+                ("version".into(), s(inst.version.clone())),
+                ("url".into(), s(url)),
+                ("notes".into(), s(cand.manifest.installer_notes())),
+                ("sha256".into(), s(inst.sha256.clone().unwrap_or_default())),
+                ("manifestVersion".into(), s(cand.manifest.version.clone())),
+                ("at".into(), n(memchain_storage::now_ms())),
+            ]);
+            kv_set(store, "update-installer", &stored.to_line());
+        }
+        None => kv_set(store, "update-installer", ""),
+    }
+}
+
+/// 从 kv 读 installer 并按当前壳版本判定：(needsReinstall,
+/// installer 对象或 Null)。kv 内容不合法（手改/旧数据）按无处理；
+/// 壳已等于/高于 installer.version 时 needs=false 但对象仍下发
+/// （界面可展示已是新版），弹窗只看 needsReinstall。
+fn stored_installer(store: &Store, ctx: &Ctx) -> (bool, Json) {
+    let raw = kv(store, "update-installer");
+    let parsed = if raw.is_empty() {
+        None
+    } else {
+        Parser::parse(&raw).ok()
+    };
+    let Some(obj) = parsed else {
+        return (false, Json::Null);
+    };
+    let version = obj.get("version").and_then(|v| v.as_str()).unwrap_or("");
+    let url = obj.get("url").and_then(|v| v.as_str()).unwrap_or("");
+    if !memchain_update::is_valid_semver(version)
+        || !url.to_ascii_lowercase().starts_with("https://")
+    {
+        return (false, Json::Null);
+    }
+    let notes = obj.get("notes").and_then(|v| v.as_str()).unwrap_or("");
+    let needs = memchain_update::cmp_ver(version, &shell_of(ctx)) == std::cmp::Ordering::Greater;
+    (needs, installer_obj(version, url, notes))
+}
+
+/// check/status 共用的大改字段三件套。
+fn installer_pairs(needs: bool, installer: Json, ctx: &Ctx) -> Vec<(String, Json)> {
+    vec![
+        ("needsReinstall".into(), Json::Bool(needs)),
+        ("installer".into(), installer),
+        ("shellVersion".into(), s(shell_of(ctx))),
+    ]
+}
+
 /// 连续失败轮数（原 sidecar updateFailCount，core 进程内状态）。
 fn update_fail_count() -> &'static Mutex<i64> {
     static COUNT: OnceLock<Mutex<i64>> = OnceLock::new();
@@ -2896,7 +3089,9 @@ fn update_fail_count() -> &'static Mutex<i64> {
 }
 
 fn record_update_error(store: &Store, hint: &str) {
-    let fails = *update_fail_count().lock().unwrap_or_else(|e| e.into_inner());
+    let fails = *update_fail_count()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let now = memchain_storage::now_ms();
     let last = Json::Obj(vec![
         ("hint".into(), s(hint)),
@@ -2940,14 +3135,23 @@ fn failed_memos(store: &Store) -> Vec<memchain_update::FailedMemo> {
     items
         .iter()
         .map(|m| memchain_update::FailedMemo {
-            version: m.get("version").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-            sha256: m.get("sha256").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+            version: m
+                .get("version")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            sha256: m
+                .get("sha256")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
             fails: m.get("fails").and_then(|v| v.as_f64()).unwrap_or(1.0) as u32,
-            next_retry_at_ms: m
-                .get("nextRetryAt")
-                .and_then(|v| v.as_f64())
-                .unwrap_or(0.0) as i64,
-            hint: m.get("hint").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+            next_retry_at_ms: m.get("nextRetryAt").and_then(|v| v.as_f64()).unwrap_or(0.0) as i64,
+            hint: m
+                .get("hint")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
             at_ms: m.get("at").and_then(|v| v.as_f64()).unwrap_or(0.0) as i64,
         })
         .collect()
@@ -2994,13 +3198,16 @@ fn fetch_candidates_ctx(
     let ignore = kv(store, "update-ignore-version");
     let threshold = memchain_update::candidate_threshold(
         &current,
-        if ignore.is_empty() { None } else { Some(ignore.as_str()) },
+        if ignore.is_empty() {
+            None
+        } else {
+            Some(ignore.as_str())
+        },
     )
     .to_string();
     let fetcher = memchain_update::ReqwestFetcher::new()
         .map_err(|e| memchain_update::plain_update_error(&e, None))?;
-    memchain_update::fetch_candidates(&fetcher, &sources, &threshold)
-        .map_err(|e| e.message)
+    memchain_update::fetch_candidates(&fetcher, &sources, &threshold).map_err(|e| e.message)
 }
 
 fn pkg_from_json(body: &Json) -> Result<memchain_update::UpdatePackage, (i64, String)> {
@@ -3151,6 +3358,8 @@ pub(crate) fn handle_update_check(req: &Json) -> Json {
                     ]);
                     kv_set(store, "update-latest", &latest.to_line());
                 }
+                // 大改信息同步 kv：status 轮询弹窗与安装包下载读它
+                sync_installer_kv(store, manifest.as_ref());
             }
             Err(message) => {
                 let plain = memchain_update::plain_update_error(&message, None);
@@ -3165,16 +3374,28 @@ pub(crate) fn handle_update_check(req: &Json) -> Json {
         }
         let current = cur_version(store, &ctx.code_version);
         let ignore = kv(store, "update-ignore-version");
-        let has_update = manifest
-            .as_ref()
-            .map(|m| {
-                memchain_update::has_update(
-                    &m.manifest.version,
-                    &current,
-                    if ignore.is_empty() { None } else { Some(ignore.as_str()) },
-                )
-            })
-            .unwrap_or(false);
+        // 大改需重装：抓取失败时回退 kv 里上次的大改信息，
+        // 弹窗不因一时断网消失；hasUpdate 只表示可热更新，
+        // needsReinstall 时恒 false（界面走弹窗、不走热更新确认）
+        let (needs_reinstall, installer) = match &manifest {
+            Some(m) => candidate_installer(m, &ctx),
+            None => stored_installer(store, &ctx),
+        };
+        let has_update = !needs_reinstall
+            && manifest
+                .as_ref()
+                .map(|m| {
+                    memchain_update::has_update(
+                        &m.manifest.version,
+                        &current,
+                        if ignore.is_empty() {
+                            None
+                        } else {
+                            Some(ignore.as_str())
+                        },
+                    )
+                })
+                .unwrap_or(false);
         let source = update_source_url(store);
         let mut pairs = vec![
             ("current".into(), s(current)),
@@ -3215,6 +3436,7 @@ pub(crate) fn handle_update_check(req: &Json) -> Json {
                 Json::Arr(update_sources_list(store).into_iter().map(s).collect()),
             ),
         ];
+        pairs.extend(installer_pairs(needs_reinstall, installer, &ctx));
         if let Some(err) = err {
             pairs.push(("hint".into(), s(format!("检查更新失败：{err}"))));
         }
@@ -3251,6 +3473,29 @@ pub(crate) fn handle_update_apply_route(req: &Json) -> Json {
                         first.manifest.version
                     ),
                 );
+            }
+            // 大改需重装：拒绝热装（新前端先装上会掩盖弹窗），
+            // 同步 kv 后回 409 + 大改字段，界面弹窗点更新下载安装包
+            sync_installer_kv(store, Some(first));
+            let (needs_reinstall, installer) = candidate_installer(first, &ctx);
+            if needs_reinstall {
+                let version = first
+                    .manifest
+                    .installer
+                    .as_ref()
+                    .map(|i| i.version.clone())
+                    .unwrap_or_default();
+                let mut pairs = vec![
+                    ("ok".into(), Json::Bool(false)),
+                    (
+                        "hint".into(),
+                        s(format!(
+                            "新版本 {version} 是大改，需要重新安装：软件内会弹出更新窗口，点「立即更新」即可，数据保留"
+                        )),
+                    ),
+                ];
+                pairs.extend(installer_pairs(true, installer, &ctx));
+                return http_body(409, pairs);
             }
             // 候选逐个试下载，一路镜像包坏死不挡其他路
             let fetcher = match memchain_update::ReqwestFetcher::new() {
@@ -3330,7 +3575,11 @@ pub(crate) fn handle_update_rollback_route(req: &Json) -> Json {
         match memchain_update::rollback_update(
             Some(Path::new(&dir)),
             &current,
-            if prev.is_empty() { None } else { Some(prev.as_str()) },
+            if prev.is_empty() {
+                None
+            } else {
+                Some(prev.as_str())
+            },
             &ctx.code_version,
             &targets,
         ) {
@@ -3416,7 +3665,9 @@ pub(crate) fn handle_update_channel_put(req: &Json) -> Json {
             kv_set(store, "update-url", &value);
         }
         // 用户主动切换：清退避与坏版本 memo，sidecar 立刻补跑一轮
-        *update_fail_count().lock().unwrap_or_else(|e| e.into_inner()) = 0;
+        *update_fail_count()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = 0;
         kv_set(store, "update-failed", "");
         let current_channel = update_channel(store);
         http_ok(vec![
@@ -3450,7 +3701,10 @@ pub(crate) fn handle_update_status(req: &Json) -> Json {
             }
         };
         let memos = failed_memos(store);
-        http_ok(vec![
+        // 大改重装：读 kv（tick/check 同步）按当前壳判定，
+        // 前端轮询到 needsReinstall 即弹窗（小更新不弹）
+        let (needs_reinstall, installer) = stored_installer(store, &ctx);
+        let mut pairs = vec![
             ("current".into(), s(cur_version(store, &ctx.code_version))),
             ("codeVersion".into(), s(ctx.code_version.clone())),
             ("channel".into(), s(update_channel(store))),
@@ -3475,25 +3729,29 @@ pub(crate) fn handle_update_status(req: &Json) -> Json {
                 "failed".into(),
                 memos.last().map_or(Json::Null, memo_to_json),
             ),
-            (
-                "ignoreVersion".into(),
-                {
-                    let v = kv(store, "update-ignore-version");
-                    if v.is_empty() { Json::Null } else { s(v) }
-                },
-            ),
-            (
-                "prevVersion".into(),
-                {
-                    let v = kv(store, "prev-app-version");
-                    if v.is_empty() { Json::Null } else { s(v) }
-                },
-            ),
+            ("ignoreVersion".into(), {
+                let v = kv(store, "update-ignore-version");
+                if v.is_empty() {
+                    Json::Null
+                } else {
+                    s(v)
+                }
+            }),
+            ("prevVersion".into(), {
+                let v = kv(store, "prev-app-version");
+                if v.is_empty() {
+                    Json::Null
+                } else {
+                    s(v)
+                }
+            }),
             (
                 "hasBackup".into(),
                 Json::Bool(!kv(store, "last-backup").is_empty()),
             ),
-        ])
+        ];
+        pairs.extend(installer_pairs(needs_reinstall, installer, &ctx));
+        http_ok(pairs)
     })
 }
 
@@ -3517,12 +3775,17 @@ pub(crate) fn handle_update_tick(req: &Json) -> Json {
             ) as i64
         };
         let done = |need_restart: bool, logs: Vec<String>| {
-            let fails = *update_fail_count().lock().unwrap_or_else(|e| e.into_inner());
-            http_ok(vec![
+            let fails = *update_fail_count()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let (needs_reinstall, installer) = stored_installer(store, &ctx);
+            let mut pairs = vec![
                 ("needRestart".into(), Json::Bool(need_restart)),
                 ("nextDelayMs".into(), n(next_delay(fails))),
                 ("logs".into(), Json::Arr(logs.into_iter().map(s).collect())),
-            ])
+            ];
+            pairs.extend(installer_pairs(needs_reinstall, installer, &ctx));
+            http_ok(pairs)
         };
         if update_disabled() || update_source_url(store).is_empty() {
             return done(false, vec![]);
@@ -3547,11 +3810,23 @@ pub(crate) fn handle_update_tick(req: &Json) -> Json {
                 ("at".into(), n(memchain_storage::now_ms())),
             ]);
             kv_set(store, "update-latest", &latest.to_line());
+            // 大改需重装：同步 kv 供 status 弹窗，并拦住本轮热更新
+            // （含更低的镜像候选——先装中间版会抬 codeVersion
+            // 掩盖弹窗；用户点「立即更新」装新壳后再热更新追平）
+            sync_installer_kv(store, Some(first));
+            if memchain_update::needs_reinstall(&first.manifest, &shell_of(&ctx)) {
+                *update_fail_count()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = 0;
+                return Ok(None);
+            }
             let current = cur_version(store, &ctx.code_version);
             if memchain_update::cmp_ver(&first.manifest.version, &current)
                 != std::cmp::Ordering::Greater
             {
-                *update_fail_count().lock().unwrap_or_else(|e| e.into_inner()) = 0;
+                *update_fail_count()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = 0;
                 return Ok(None);
             }
             let ignore = kv(store, "update-ignore-version");
@@ -3559,7 +3834,9 @@ pub(crate) fn handle_update_tick(req: &Json) -> Json {
                 && memchain_update::cmp_ver(&first.manifest.version, &ignore)
                     != std::cmp::Ordering::Greater
             {
-                *update_fail_count().lock().unwrap_or_else(|e| e.into_inner()) = 0;
+                *update_fail_count()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = 0;
                 return Ok(None);
             }
             let fetcher = memchain_update::ReqwestFetcher::new()
@@ -3581,8 +3858,7 @@ pub(crate) fn handle_update_tick(req: &Json) -> Json {
                 let attempt = memchain_update::download_package(&fetcher, cand)
                     .map_err(|e| e.message)
                     .and_then(|pkg| {
-                        apply_package_ctx(store, &ctx, &pkg, false)
-                            .map_err(|(_, hint)| hint)
+                        apply_package_ctx(store, &ctx, &pkg, false).map_err(|(_, hint)| hint)
                     });
                 match attempt {
                     Ok(applied) => return Ok(Some(applied)),
@@ -3601,7 +3877,9 @@ pub(crate) fn handle_update_tick(req: &Json) -> Json {
         })();
         match tick {
             Ok(Some(applied)) => {
-                *update_fail_count().lock().unwrap_or_else(|e| e.into_inner()) = 0;
+                *update_fail_count()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = 0;
                 kv_set(store, "update-last-error", "");
                 kv_set(store, "update-failed", "");
                 let notes = parse_kv_notes(store);
@@ -3621,8 +3899,9 @@ pub(crate) fn handle_update_tick(req: &Json) -> Json {
             Ok(None) => done(false, vec![]),
             Err(message) => {
                 {
-                    let mut count =
-                        update_fail_count().lock().unwrap_or_else(|e| e.into_inner());
+                    let mut count = update_fail_count()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
                     *count += 1;
                 }
                 let plain = memchain_update::plain_update_error(&message, None);
@@ -3632,6 +3911,106 @@ pub(crate) fn handle_update_tick(req: &Json) -> Json {
                     vec![format!("memchain auto-update failed: {message}")],
                 )
             }
+        }
+    })
+}
+
+/// 大改安装包下载并启动（弹窗「立即更新」）：只认 kv
+/// `update-installer` 里 tick/check 同步的大改信息，不接受
+/// 前端传任意 URL（防本地接口被借道下载执行任意程序）；
+/// body 可带 `version` 做一致性确认、`launch:false` 只下载
+/// 不启动。响应 {version,path,bytes,launched,hint}；失败
+/// hint 人话，界面兜底 window.open(installer.url)。
+pub(crate) fn handle_update_installer(req: &Json) -> Json {
+    let ctx = ctx_of(req);
+    let b = body_of(req);
+    let want_version = pick_str_or_empty(req, &b, "version");
+    let launch = !matches!(b.get("launch"), Some(Json::Bool(false)));
+    with_store(req, |store| {
+        let raw = kv(store, "update-installer");
+        let stored = if raw.is_empty() {
+            None
+        } else {
+            Parser::parse(&raw).ok()
+        };
+        let Some(stored) = stored else {
+            return http_err(
+                400,
+                "还没有大改更新信息：先到设置→关于点「检查」确认新版，再点更新",
+            );
+        };
+        let version = stored
+            .get("version")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let url = stored
+            .get("url")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        if !memchain_update::is_valid_semver(&version)
+            || !url.to_ascii_lowercase().starts_with("https://")
+        {
+            return http_err(400, "大改更新信息不完整：到设置→关于点「检查」刷新后再试");
+        }
+        if !want_version.is_empty() && want_version != version {
+            return http_err(
+                409,
+                format!("更新信息已变化（当前大改版本 {version}），请重新检查更新"),
+            );
+        }
+        if memchain_update::cmp_ver(&version, &shell_of(&ctx)) != std::cmp::Ordering::Greater {
+            return http_err(400, format!("当前已是 {version} 或更新版本，无需重新安装"));
+        }
+        if ctx.data_dir.is_empty() {
+            return http_err(500, "数据目录未配置，安装包无处保存");
+        }
+        let sha = stored
+            .get("sha256")
+            .and_then(|v| v.as_str())
+            .filter(|v| memchain_update::is_valid_sha256_hex(v))
+            .map(|v| v.to_string());
+        let installer = memchain_update::InstallerInfo {
+            version: version.clone(),
+            url,
+            notes: None,
+            sha256: sha,
+        };
+        let _guard = match update_gate().try_acquire() {
+            Ok(g) => g,
+            Err(e) => return http_err(e.status as i64, e.message),
+        };
+        let fetcher = match memchain_update::ReqwestFetcher::new() {
+            Ok(f) => f,
+            Err(e) => return http_err(500, e),
+        };
+        let dest = Path::new(&ctx.data_dir).join("update-installer");
+        match memchain_update::download_installer(&fetcher, &installer, &dest, launch) {
+            Ok(out) => {
+                let path = out.path.to_string_lossy().to_string();
+                http_ok(vec![
+                    ("version".into(), s(version.clone())),
+                    ("path".into(), s(path.clone())),
+                    ("bytes".into(), n(out.bytes as i64)),
+                    ("launched".into(), Json::Bool(out.launched)),
+                    (
+                        "hint".into(),
+                        s(if out.launched {
+                            format!(
+                                "已下载 {version} 安装包并启动安装：按向导覆盖安装即可，数据保留；装完重新打开忆链"
+                            )
+                        } else if launch {
+                            format!(
+                                "已下载 {version} 安装包到 {path}，但没能自动启动：双击该文件安装即可，数据保留"
+                            )
+                        } else {
+                            format!("已下载 {version} 安装包到 {path}，双击安装即可，数据保留")
+                        }),
+                    ),
+                ])
+            }
+            Err(e) => http_err(e.status as i64, e.message),
         }
     })
 }
@@ -3722,7 +4101,10 @@ mod tests {
             r#"{{"op":"sessions.create",{ctx},"body":{{"id":"s1","title":"测试对话"}}}}"#
         ));
         assert!(matches!(v.get("ok"), Some(Json::Bool(true))), "{v:?}");
-        for text in ["决定青岚计划预算是 2000 元，供应商报价上涨必须控制成本。", "第二条消息用于回退测试，内容足够长。"] {
+        for text in [
+            "决定青岚计划预算是 2000 元，供应商报价上涨必须控制成本。",
+            "第二条消息用于回退测试，内容足够长。",
+        ] {
             let v = req(&format!(
                 r#"{{"op":"messages.post",{ctx},"sessionId":"s1","body":{{"role":"user","text":"{text}"}}}}"#
             ));
@@ -3769,13 +4151,13 @@ mod tests {
             r#"{{"op":"messages.truncate",{ctx},"sessionId":"s1","keep":1}}"#
         ));
         assert!(is_ok(&v), "{v:?}");
-        assert_eq!(
-            body(&v).get("removed").and_then(|x| x.as_f64()),
-            Some(1.0)
-        );
+        assert_eq!(body(&v).get("removed").and_then(|x| x.as_f64()), Some(1.0));
         // 权限档
         let v = req(&format!(r#"{{"op":"perm.get",{ctx}}}"#));
-        assert_eq!(body(&v).get("mode").and_then(|x| x.as_str()), Some("workspace"));
+        assert_eq!(
+            body(&v).get("mode").and_then(|x| x.as_str()),
+            Some("workspace")
+        );
         let v = req(&format!(
             r#"{{"op":"perm.put",{ctx},"body":{{"mode":"view"}}}}"#
         ));
@@ -3833,6 +4215,87 @@ mod tests {
         assert_eq!(
             body(&v).get("version").and_then(|x| x.as_str()),
             Some("0.3.31")
+        );
+    }
+
+    #[test]
+    fn update_status_installer_needs_reinstall() {
+        let root = TempDir::new("installer-status");
+        let db_path = root.0.join("memchain.db");
+        let db = root.json_path("memchain.db");
+        let data = root.json_path("");
+        let ctx = |shell: &str| {
+            format!(
+                r#""dbPath":{db},"dataDir":{data},"appRoot":{data},"codeVersion":"0.3.32","shellVersion":"{shell}""#
+            )
+        };
+        // 无大改信息：needsReinstall=false、installer=null
+        let v = req(&format!(r#"{{"op":"update.status",{}}}"#, ctx("0.3.32")));
+        assert_eq!(
+            body(&v).get("needsReinstall"),
+            Some(&Json::Bool(false)),
+            "{v:?}"
+        );
+        assert_eq!(body(&v).get("installer"), Some(&Json::Null));
+        // tick/check 同步的大改信息进 kv 后：壳低于 → true + 对象下发
+        {
+            let store = Store::open(&db_path).unwrap();
+            store
+                .kv_set(
+                    "update-installer",
+                    r#"{"version":"0.4.0","url":"https://example.com/MemChain-0.4.0-setup.exe","notes":"壳大改","sha256":"","manifestVersion":"0.4.0","at":1}"#,
+                )
+                .unwrap();
+        }
+        let v = req(&format!(r#"{{"op":"update.status",{}}}"#, ctx("0.3.32")));
+        assert_eq!(
+            body(&v).get("needsReinstall"),
+            Some(&Json::Bool(true)),
+            "{v:?}"
+        );
+        assert_eq!(
+            body(&v)
+                .get("installer")
+                .and_then(|i| i.get("version"))
+                .and_then(|x| x.as_str()),
+            Some("0.4.0")
+        );
+        assert_eq!(
+            body(&v).get("shellVersion").and_then(|x| x.as_str()),
+            Some("0.3.32")
+        );
+        // 壳等于/高于：不弹（对象仍下发）
+        for shell in ["0.4.0", "0.4.1"] {
+            let v = req(&format!(r#"{{"op":"update.status",{}}}"#, ctx(shell)));
+            assert_eq!(
+                body(&v).get("needsReinstall"),
+                Some(&Json::Bool(false)),
+                "{shell} {v:?}"
+            );
+        }
+        // 无真壳版本时回退 codeVersion 判定
+        let v = req(&format!(
+            r#"{{"op":"update.status","dbPath":{db},"dataDir":{data},"appRoot":{data},"codeVersion":"0.3.32"}}"#
+        ));
+        assert_eq!(body(&v).get("needsReinstall"), Some(&Json::Bool(true)));
+        // installer op：版本不一致 409、已是新版 400（不真下载）
+        let v = req(&format!(
+            r#"{{"op":"update.installer",{},"body":{{"version":"0.5.0"}}}}"#,
+            ctx("0.3.32")
+        ));
+        assert_eq!(
+            v.get("httpStatus").and_then(|x| x.as_f64()),
+            Some(409.0),
+            "{v:?}"
+        );
+        let v = req(&format!(
+            r#"{{"op":"update.installer",{},"body":{{"version":"0.4.0"}}}}"#,
+            ctx("0.4.0")
+        ));
+        assert_eq!(
+            v.get("httpStatus").and_then(|x| x.as_f64()),
+            Some(400.0),
+            "{v:?}"
         );
     }
 }

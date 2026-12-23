@@ -169,9 +169,13 @@ export interface MailConfig {
   user: string; from: string; hint: string;
 }
 
-/** GET /api/plugins 行（manifest 不回传，只有已安装登记信息） */
+/** GET /api/plugins 行（manifest 不回传，只有已安装登记信息）。
+ * category/source/scope/installDir 为落库字段：分类/来源筛选与
+ * 作用域展示走它们，不靠前端硬编码目录猜；scope null = 全部对话。 */
 export interface PluginInfo {
   name: string; version: string; enabled: boolean; installedAt: number;
+  category: string; source: string;
+  scope: string[] | null; installDir: string;
 }
 
 /** /api/skills/detect|import 的 Skill（本机目录扫描结果） */

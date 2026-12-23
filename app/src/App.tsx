@@ -15,6 +15,11 @@ import {
 } from './components/icons';
 import * as api from './lib/api';
 import SettingsModal from './components/SettingsModal';
+import InstallerUpdateDialog from './components/InstallerUpdateDialog';
+import {
+  parseInstallerStatus, readDismissedInstaller, rememberDismissedInstaller,
+  shouldShowInstaller, type InstallerInfo,
+} from './lib/installerUpdate';
 import ProviderSettings from './components/ProviderSettings';
 import AccountSettings from './components/AccountSettings';
 import PluginsPanel from './components/PluginsPanel';
@@ -175,7 +180,14 @@ function UpdateRows() {
     try {
       const d = await api.checkUpdate();
       if (d.channel) setChannel(d.channel);
-      if (d.hasUpdate) setConfirm(d.latest ?? '');
+      // 大改需重装：弹更新窗口（手动检查强制弹，不看「稍后」记录），
+      // 不走热更新确认；小更新照常确认/静默
+      const inst = parseInstallerStatus(d);
+      if (inst.needsReinstall && inst.installer) {
+        window.dispatchEvent(new CustomEvent('memchain:installer-update', {
+          detail: { installer: inst.installer, current: inst.shellVersion || d.current },
+        }));
+      } else if (d.hasUpdate) setConfirm(d.latest ?? '');
       else s.showNotice(d.hint || `已是最新版 ${d.current}`);
     } catch {
       s.showNotice('预览版没有本地服务，软件版里可检查更新');
@@ -184,7 +196,7 @@ function UpdateRows() {
   return (
     <>
       <div className="set-row">
-        <div className="info"><b>检查更新</b><p>发现新版自动下载更新，数据保留</p></div>
+        <div className="info"><b>检查更新</b><p>小更新自动下载；大改会弹出更新窗口，点更新即可重装，数据保留</p></div>
         <button className="btn btn-line" disabled={busy} onClick={() => void check()}>
           {busy ? '检查中…' : '检查'}
         </button>
@@ -268,6 +280,11 @@ export default function App() {
   const [bulkDelete, setBulkDelete] = useState(false);
   const [insertRequest, setInsertRequest] = useState<
     { text: string; nonce: number } | null>(null);
+  // 大改重装弹窗：status 轮询/手动检查触发；「稍后」按版本记本会话
+  const [installerDlg, setInstallerDlg] = useState<
+    { installer: InstallerInfo; current?: string } | null>(null);
+  const [installerDismissed, setInstallerDismissed] = useState<string | null>(
+    () => readDismissedInstaller());
 
   useEffect(() => { void s.init(); }, []); // eslint-disable-line react-hooks/exhaustive-deps
   // Tauri 壳内才显示红黄绿圆点与边缘缩放（CSS 以 body.mc-tauri 为开关）
@@ -351,13 +368,23 @@ export default function App() {
     addEventListener('mousemove', move);
     addEventListener('mouseup', up);
   };
-  // 更新事件轮询（单文件 poll）：sidecar 后台检查到新版时 toast 一次
+  // 更新事件轮询：启动即查、之后每分钟——小更新事件 toast 一次；
+  // 大改 needsReinstall 时弹更新窗口（稍后本会话不再弹同版本）
   useEffect(() => {
     if (s.conn !== 'online') return;
     let seen = '';
     const tick = () => {
       api.updateStatus().then((ev) => {
         if (!ev) return;
+        const inst = parseInstallerStatus(ev);
+        if (shouldShowInstaller(inst, installerDismissed) && inst.installer) {
+          setInstallerDlg({
+            installer: inst.installer,
+            current: inst.shellVersion || inst.current,
+          });
+          return;
+        }
+        if (!ev.version && !ev.hint) return;
         const key = `${ev.version ?? ''}|${ev.hint ?? ''}`;
         if (key && key !== seen) {
           seen = key;
@@ -370,7 +397,18 @@ export default function App() {
     const iv = setInterval(tick, 60_000);
     return () => clearInterval(iv);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [s.conn]);
+  }, [s.conn, installerDismissed]);
+  // 设置→关于手动检查发现大改：强制弹窗（不看「稍后」记录）
+  useEffect(() => {
+    const onInstaller = (e: Event) => {
+      const detail = (e as CustomEvent<{
+        installer: InstallerInfo; current?: string;
+      }>).detail;
+      if (detail?.installer) setInstallerDlg(detail);
+    };
+    window.addEventListener('memchain:installer-update', onInstaller);
+    return () => window.removeEventListener('memchain:installer-update', onInstaller);
+  }, []);
   // 快捷键：Ctrl+G 共享 / Esc 取消多选 / 右键菜单标注的 Ctrl+Alt+G 重命名、
   // Ctrl+Shift+A 归档（标注了就必须真能用）
   useEffect(() => {
@@ -1172,6 +1210,18 @@ export default function App() {
         );
       })()}
 
+      {installerDlg && (
+        <InstallerUpdateDialog
+          installer={installerDlg.installer}
+          current={installerDlg.current}
+          onLater={(version) => {
+            rememberDismissedInstaller(version);
+            setInstallerDismissed(version);
+            setInstallerDlg(null);
+          }}
+          onNotice={s.showNotice}
+        />
+      )}
       <div className={`toast${s.notice ? ' show' : ''}`} role="status">{s.notice ?? ''}</div>
     </>
   );

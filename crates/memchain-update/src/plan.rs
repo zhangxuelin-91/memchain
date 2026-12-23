@@ -251,9 +251,27 @@ pub fn should_stop_after_source(source_url: &str, candidates_found: bool) -> boo
     source_url.contains("raw.githubusercontent.com/") && !candidates_found
 }
 
+/// 大改重装判定：manifest 带 `installer` 且当前壳版本低于
+/// `installer.version`。`shell_version` 是壳（安装包）版本——
+/// 调用方有真壳版本就传真值；没有时传 codeVersion 兜底
+/// （热更新会抬 codeVersion，所以 needsReinstall 时自动轮
+/// 必须拦住热更新，否则新前端先装上、弹窗被版本号掩盖）。
+/// 无 installer 字段（旧清单/小更新）恒 false，静默热更新；
+/// 壳等于/高于 installer.version 恒 false（已重装过或更新）。
+pub fn needs_reinstall(manifest: &Manifest, shell_version: &str) -> bool {
+    match &manifest.installer {
+        Some(inst) => cmp_ver(&inst.version, shell_version) == Ordering::Greater,
+        None => false,
+    }
+}
+
 /// 单候选自动更新决策（sidecar `autoUpdateTick` 逐候选判断）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UpdateDecision {
+    /// 大改需重装：不热更新，界面弹窗让用户点「立即更新」
+    /// 下载安装包（判定优先于其余分支：哪怕热更新版本已是
+    /// 最新、或被回滚钉住，壳太旧仍要弹窗）。
+    NeedsReinstall,
     /// manifest 不高于当前版：已是最新（或镜像未同步）。
     UpToDate,
     /// manifest 不高于回滚钉住版：不自动装回，手动检查可装。
@@ -264,15 +282,20 @@ pub enum UpdateDecision {
     Install,
 }
 
-/// 对一个候选 manifest 做自动更新决策，判断顺序与 sidecar 一致：
-/// 先当前版、再钉版、再退避 memo。
+/// 对一个候选 manifest 做自动更新决策：先大改重装
+/// （`shell_version` 为壳版本，缺真值时调用方传 codeVersion
+/// 兜底），其余顺序与 sidecar 一致：当前版、钉版、退避 memo。
 pub fn decide(
     manifest: &Manifest,
     current: &str,
+    shell_version: &str,
     ignore_version: Option<&str>,
     memos: &[FailedMemo],
     now_ms: i64,
 ) -> UpdateDecision {
+    if needs_reinstall(manifest, shell_version) {
+        return UpdateDecision::NeedsReinstall;
+    }
     if cmp_ver(&manifest.version, current) != Ordering::Greater {
         return UpdateDecision::UpToDate;
     }
@@ -442,43 +465,84 @@ mod tests {
         let m = manifest("0.3.27", SHA_A);
         // 不高于当前 → UpToDate（哪怕也被钉住，先报这个）
         assert_eq!(
-            decide(&m, "0.3.27", Some("0.3.27"), &[], T0),
+            decide(&m, "0.3.27", "0.3.27", Some("0.3.27"), &[], T0),
             UpdateDecision::UpToDate
         );
         assert_eq!(
-            decide(&m, "0.3.28", None, &[], T0),
+            decide(&m, "0.3.28", "0.3.28", None, &[], T0),
             UpdateDecision::UpToDate
         );
         // 高于当前但不高于钉版 → PinnedByRollback
         assert_eq!(
-            decide(&m, "0.3.26", Some("0.3.27"), &[], T0),
+            decide(&m, "0.3.26", "0.3.26", Some("0.3.27"), &[], T0),
             UpdateDecision::PinnedByRollback
         );
         assert_eq!(
-            decide(&m, "0.3.26", Some("0.3.28"), &[], T0),
+            decide(&m, "0.3.26", "0.3.26", Some("0.3.28"), &[], T0),
             UpdateDecision::PinnedByRollback
         );
         // 高于钉版 → 可装
         assert_eq!(
-            decide(&m, "0.3.26", Some("0.3.26"), &[], T0),
+            decide(&m, "0.3.26", "0.3.26", Some("0.3.26"), &[], T0),
             UpdateDecision::Install
         );
-        assert_eq!(decide(&m, "0.3.26", None, &[], T0), UpdateDecision::Install);
         assert_eq!(
-            decide(&m, "0.3.26", Some(""), &[], T0),
+            decide(&m, "0.3.26", "0.3.26", None, &[], T0),
+            UpdateDecision::Install
+        );
+        assert_eq!(
+            decide(&m, "0.3.26", "0.3.26", Some(""), &[], T0),
             UpdateDecision::Install
         );
         // 退避期内 → BackingOff；退避结束 → Install
         let memos = note_failure(&[], &m, "坏包", Channel::Stable, None, T0);
         assert_eq!(
-            decide(&m, "0.3.26", None, &memos, T0 + 1_000),
+            decide(&m, "0.3.26", "0.3.26", None, &memos, T0 + 1_000),
             UpdateDecision::BackingOff {
                 next_retry_at_ms: T0 + 60_000
             }
         );
         assert_eq!(
-            decide(&m, "0.3.26", None, &memos, T0 + 60_000),
+            decide(&m, "0.3.26", "0.3.26", None, &memos, T0 + 60_000),
             UpdateDecision::Install
+        );
+    }
+
+    #[test]
+    fn needs_reinstall_below_equal_above_and_no_field() {
+        let big = parse_manifest(&format!(
+            r#"{{"version":"0.4.0","packageUrl":"p.json","sha256":"{SHA_A}","installer":{{"version":"0.4.0","url":"https://example.com/setup.exe"}}}}"#
+        ))
+        .unwrap();
+        // 壳低于 installer 版本 → 需重装弹窗
+        assert!(needs_reinstall(&big, "0.3.32"));
+        assert!(needs_reinstall(&big, "0.3.99"));
+        // 壳等于 → 已重装，不弹；高于 → 更新，不弹
+        assert!(!needs_reinstall(&big, "0.4.0"));
+        assert!(!needs_reinstall(&big, "0.4.1"));
+        assert!(!needs_reinstall(&big, "1.0.0"));
+        // 无 installer 字段（旧清单/小更新）→ 恒不弹，静默热更新
+        let small = manifest("0.4.0", SHA_A);
+        assert!(!needs_reinstall(&small, "0.3.32"));
+        assert!(!needs_reinstall(&small, "0.0.1"));
+        // decide：NeedsReinstall 优先于 UpToDate/钉版
+        // （热版已最新但壳太旧，仍要弹窗；钉版也不挡重装提示）
+        assert_eq!(
+            decide(&big, "0.4.0", "0.3.32", None, &[], T0),
+            UpdateDecision::NeedsReinstall
+        );
+        assert_eq!(
+            decide(&big, "0.3.32", "0.3.32", Some("0.4.0"), &[], T0),
+            UpdateDecision::NeedsReinstall
+        );
+        // 壳已新：同 manifest 回到正常热更新决策
+        assert_eq!(
+            decide(&big, "0.3.32", "0.4.0", None, &[], T0),
+            UpdateDecision::Install
+        );
+        assert_eq!(
+            decide(&big, "0.4.0", "0.4.0", None, &[], T0),
+            UpdateDecision::UpToDate
         );
     }
 
