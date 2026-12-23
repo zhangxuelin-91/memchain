@@ -11,6 +11,7 @@ pub mod client;
 pub mod error;
 pub mod sse;
 pub mod types;
+pub mod voice;
 
 pub use client::{HttpRequestSpec, OpenAiClient, ProviderConfig, ResolvedProvider};
 pub use error::ModelError;

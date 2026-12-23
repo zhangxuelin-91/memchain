@@ -1,6 +1,6 @@
 {
-  "version": "0.3.25",
-  "packageUrl": "package-0.3.25.json",
-  "sha256": "5f41bba8f25526daaa69cfb20eaecf3fe49d3dd252ca66a98db7c9ade5cbfe5d",
-  "notes": "模型配置测试连接与填密钥自动拉取模型"
+  "version": "0.3.26",
+  "packageUrl": "package-0.3.26.json",
+  "sha256": "9443bad0257ab910d07209029cf53c4777dfb491797f7ffda552a64e4c6dbcb8",
+  "notes": "语音上下文热词转写/输入框内提示词优化/父子折叠/图标黑白/架构定版"
 }

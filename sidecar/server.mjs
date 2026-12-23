@@ -26,7 +26,7 @@ const here = dunce(dirname(fileURLToPath(import.meta.url)));
 const root = join(here, '..', 'frontend');
 const dataDir = dunce(process.env.MEMCHAIN_DATA_DIR) || join(here, '..', 'data');
 const port = +(process.env.MEMCHAIN_PORT || 17890);
-const VERSION = '0.3.25';
+const VERSION = '0.3.26';
 const workspaceRoot = resolve(dunce(process.env.MEMCHAIN_WORKSPACE) || join(here, '..', 'workspace'));
 const DEFAULT_GITHUB_REPO = 'zhangxuelin-91/memchain';
 const updateUrlEnv = process.env.MEMCHAIN_UPDATE_URL || '';
@@ -1164,15 +1164,134 @@ function analyzePrompt(text) {
 }
 function localOptimizePrompt(text) {
   const a = analyzePrompt(text);
+  const detail = {
+    '改代码修错': ['先复现并定位根因，不要只改表面症状', '给出可直接替换的完整修改，标注改了哪里、为什么', '说明验证方法：改完跑什么、看到什么算修好'],
+    '写代码': ['给出完整可运行代码，不要只给片段或伪代码', '说明用法、输入输出和关键逻辑', '考虑边界情况与报错处理'],
+    '翻译': ['只输出译文，不要解释', '专有名词、数字、格式与原文保持一致'],
+    '总结提炼': ['先一句话结论，再分条列要点', '只用原文信息，不添加原文没有的结论', '保留关键数字、名称和时间'],
+    '写文档文案': ['结构完整：开头点题、中间分段、结尾收束', '语言正式自然，可直接使用，不要空话套话'],
+    '做计划': ['按先后步骤列出，每步写清做什么、产出什么', '标出优先级和容易卡住的点及应对', '最后给一个可检查的完成标准'],
+    '解释答疑': ['先给结论，再解释原理', '用一个具体例子说明，避免空话', '指出常见误解或易混点'],
+    '创作': ['直接给出成品，不要只给思路', '附一句创作思路，方便继续改'],
+    '完成任务': ['先理解需求再动手，不确定的地方明确标注、不要编造', '给出可直接使用的结果，不要只给建议框架', '如有多种做法，先给推荐方案并说明理由'],
+  }[a.intent] || [];
   const lines = [
     `【目标】${a.goal}`,
-    `【背景】（原始需求：${String(text).trim()}）如与本对话上下文有关，请结合上文；没有的信息不要编造。`,
-    `【约束】${a.constraints.length ? a.constraints.join('；') : '无额外约束；如有未说明的取舍，先给推荐方案并说明理由'}`,
+    `【背景】原始需求：「${String(text).trim()}」。如与本对话上下文有关，请结合上文已确认的信息；没有的信息不要编造，缺关键信息时先说明假设再继续。`,
+    `【具体要求】\n${detail.map((d,i)=>`${i+1}. ${d}`).join('\n')}`,
+    `【约束】${a.constraints.length ? a.constraints.join('；') : '无额外约束；保留原意和所有数字/名称，不添加没说过的事实'}`,
     `【输出格式】${a.format ? a.format + '；' : ''}${a.defaultOut}`,
+    `【验收标准】结果能直接解决「${a.goal}」，且逐条满足上面的具体要求与约束。`,
   ];
   return { optimized: lines.join('\n'), ...a };
 }
 
+
+
+// ---------- 语音上下文偏置（contextual biasing / 热词） ----------
+// 依据：Whisper/OpenAI 转写 prompt 作前文上下文偏置专有名词拼写
+// （developers.openai.com Whisper prompting guide，prompt 上限 224 token）；
+// Deepgram keyterm / AssemblyAI keyterms_prompt 同理。浏览器 Web Speech
+// 识别走厂商服务器（MDN），无热词入口且会 network 连不上，故录音存音频
+// 后优先走厂商转写接口带热词 prompt，无接口回退浏览器结果+词表纠错。
+const VOICE_FIXED_TERMS = ['忆链','MemChain','链式记忆控制台','TAG','RAG','SLC','记错本','提示词优化','多智能体协同','DeepSeek','DSH','凌盾研习社','济南职业学院'];
+const VOICE_VARIANTS = {
+  '忆链': ['记忆链','一链','意链','亿链','易链','忆练'],
+  'MemChain': ['mem chain','memory chain','梦chain','memchain'],
+  '链式记忆控制台': ['链式控制台','链式记忆控制太'],
+  '记错本': ['记错版','记错表'],
+  '提示词优化': ['提示词优话','提示词油画'],
+  '多智能体协同': ['多智能体鞋同','多智能体协通'],
+  '凌盾研习社': ['凌盾研习射','灵盾研习社'],
+};
+function voiceHotwords({ sessionId, context, extra } = {}) {
+  const terms = [...VOICE_FIXED_TERMS];
+  const push = t => { t = String(t || '').trim(); if (t.length >= 2 && t.length <= 24 && !terms.includes(t)) terms.push(t); };
+  (Array.isArray(extra) ? extra : []).forEach(push);
+  const texts = [String(context || '')];
+  if (sessionId) {
+    const sess = db.prepare('SELECT title FROM sessions WHERE id=?').get(sessionId);
+    if (sess?.title) texts.push(sess.title);
+    db.prepare('SELECT text FROM messages WHERE session_id=? ORDER BY id DESC LIMIT 12').all(sessionId)
+      .forEach(m => texts.push(m.text));
+    const scope = memoryScopeOf(sessionId);
+    const nodes = db.prepare('SELECT session_id,title,tags,sem_keys FROM nodes ORDER BY created DESC LIMIT 300').all()
+      .filter(n => !scope || scope.has(n.session_id)).slice(0, 40);
+    for (const n of nodes) {
+      try { JSON.parse(n.tags || '[]').forEach(push); } catch {}
+      try { JSON.parse(n.sem_keys || '[]').forEach(push); } catch {}
+    }
+  }
+  for (const t of texts) {
+    for (const m of String(t).matchAll(/[《「“"]([^》」”"]{2,16})[》」”"]/g)) push(m[1]);
+    for (const m of String(t).matchAll(/[A-Za-z][A-Za-z0-9_-]{2,20}/g)) push(m[0]);
+  }
+  return terms.slice(0, 40);
+}
+function correctVoiceText(text, hotwords = []) {
+  let out = String(text || ''); const fixes = [];
+  for (const [term, vars] of Object.entries(VOICE_VARIANTS)) {
+    for (const v of vars) if (out.includes(v)) { out = out.split(v).join(term); fixes.push(v + '→' + term); }
+  }
+  return { text: out, fixes };
+}
+function pickSttModel(provider, base) {
+  let models = [];
+  try { models = JSON.parse(provider?.models || '[]'); } catch {}
+  const ids = models.map(m => typeof m === 'string' ? m : (m?.id || m?.name || '')).filter(Boolean);
+  const hit = ids.find(id => /whisper|transcribe|asr|paraformer|sensevoice|funasr/i.test(id));
+  if (hit) return hit;
+  const host = String(base || '');
+  if (/api\.openai\.com/.test(host)) return 'whisper-1';
+  if (/api\.groq\.com/.test(host)) return 'whisper-large-v3-turbo';
+  if (/siliconflow/.test(host)) return 'FunAudioLLM/SenseVoiceSmall';
+  return null;
+}
+async function transcribeWithProvider({ providerId, audio, mime, hotwords }) {
+  const { p, base, key } = await resolveProvider(providerId);
+  const model = pickSttModel(p, base);
+  if (!model) throw Object.assign(new Error(
+    `提供商 ${providerId} 没有语音转写模型：在设置 → 模型给它添加 whisper 类模型，或换 OpenAI/Groq/硅基流动等带转写的提供商`),
+    { status: 422, reason: 'stt_unsupported' });
+  const prompt = ('以下是中文对话，可能出现这些词：' + hotwords.join('、') + '。').slice(0, 380);
+  const ext = /mp4|m4a/.test(mime || '') ? 'm4a' : /ogg/.test(mime || '') ? 'ogg' : /wav/.test(mime || '') ? 'wav' : 'webm';
+  let lastErr;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const fd = new FormData();
+      fd.append('file', new Blob([audio], { type: mime || 'audio/webm' }), 'voice.' + ext);
+      fd.append('model', model);
+      fd.append('language', 'zh');
+      fd.append('prompt', prompt);
+      fd.append('temperature', '0');
+      const r = await fetch(base + '/audio/transcriptions', {
+        method: 'POST',
+        headers: key ? { authorization: 'Bearer ' + key } : {},
+        body: fd, signal: AbortSignal.timeout(60000),
+      });
+      const text = await r.text();
+      if (!r.ok) {
+        const hint = r.status === 401 || r.status === 403 ? '转写接口密钥不对，检查设置 → 模型里的密钥'
+          : r.status === 404 ? `提供商 ${providerId} 没有转写接口（/audio/transcriptions），换带转写的提供商或用浏览器识别`
+          : `转写接口 ${r.status}：${text.slice(0, 200)}`;
+        throw Object.assign(new Error(hint), { status: 502, reason: 'stt_upstream_' + r.status, retryable: r.status >= 500 });
+      }
+      let d; try { d = JSON.parse(text); } catch { d = { text }; }
+      const out = String(d.text || '').trim();
+      if (!out) throw Object.assign(new Error('转写没识别到文字，靠近麦克风再录一次'), { status: 422, reason: 'stt_empty' });
+      return { text: out, model, prompt };
+    } catch (e) {
+      lastErr = e;
+      const retryable = e.retryable || e.name === 'TimeoutError' || /fetch failed|network/i.test(e.message || '');
+      if (!retryable || attempt === 1) break;
+      await new Promise(r => setTimeout(r, 800));
+    }
+  }
+  if (/fetch failed|network/i.test(lastErr?.message || ''))
+    throw Object.assign(new Error('语音转写服务器连不上（已自动重试一次），录音还在，点「重新转写」或检查网络'),
+      { status: 502, reason: 'stt_network' });
+  throw lastErr;
+}
 
 // ---------- 记忆协同：父子孙 + 多对话共享组 ----------
 function frontendState() { try { return JSON.parse(kvGet('frontend-state') || 'null');} catch { return null;} }
@@ -2038,6 +2157,36 @@ return json(res, 200, { ok: true, created: made.length, nodes: made});
 }
 // 语义修改记忆：有模型走大模型按指令改写；无模型本地规则降级并如实标注 engine
 
+
+// --- 语音：热词 / 转写（带上下文偏置）/ 词表纠错 ---
+if (path === '/api/voice/hotwords' && req.method === 'POST') {
+const b = await bodyJson(req);
+return json(res, 200, { ok: true, hotwords: voiceHotwords(b) });
+}
+if (path === '/api/voice/correct' && req.method === 'POST') {
+const b = await bodyJson(req);
+const hotwords = voiceHotwords(b);
+const r = correctVoiceText(b.text, hotwords);
+return json(res, 200, { ok: true, text: r.text, fixes: r.fixes, hotwords });
+}
+if (path === '/api/voice/transcribe' && req.method === 'POST') {
+const b = await bodyJson(req);
+if (!b.audioBase64) return json(res, 400, { ok: false, hint: '没有录音数据，再录一次' });
+const slot = b.providerId ? { providerId: b.providerId } : parseSlot(b.slot);
+if (!slot?.providerId) return json(res, 400, { ok: false, reason: 'no_provider',
+  hint: '还没选模型提供商：先在设置 → 模型添加带转写（whisper）的提供商，语音才能走转写接口' });
+const hotwords = voiceHotwords(b);
+try {
+  const r = await transcribeWithProvider({ providerId: slot.providerId,
+    audio: Buffer.from(b.audioBase64, 'base64'), mime: b.mime, hotwords });
+  const c = correctVoiceText(r.text, hotwords);
+  return json(res, 200, { ok: true, text: c.text, rawText: r.text, fixes: c.fixes,
+    engine: 'provider-stt', model: r.model, hotwords, prompt: r.prompt });
+} catch (e) {
+  return json(res, e.status || 502, { ok: false, reason: e.reason || 'stt_failed', hint: e.message, hotwords });
+}
+}
+
 if (path === '/api/prompt/optimize' && req.method === 'POST') {
 const b = await bodyJson(req);
 const text = String(b.text || '').trim();
@@ -2050,7 +2199,7 @@ const slot = b.providerId && b.model ? { providerId: b.providerId, model: b.mode
 if (slot?.providerId && slot?.model) {
   try {
     const sys = '你是提示词优化器。把用户一句简单需求提炼成明确可执行的需求，只输出优化后的提示词本身，不要解释。' +
-      '固定结构：【目标】一句话说清要什么；【背景】已知信息与上下文，没有就写结合对话上下文、不要编造；' +
+      '固定结构：【目标】一句话说清要什么；【背景】已知信息与上下文，没有就写结合对话上下文、不要编造；【具体要求】把简短需求展开成 3-5 条可执行要求；【验收标准】怎样算做好；' +
       '【约束】用户提到的限制、数量、语言、禁止项，没提到的不要编造，可写无额外约束；' +
       '【输出格式】期望的呈现方式。保留用户原意和所有数字/名称，不添加用户没说的事实。';
     const draft = await chatComplete(slot.providerId, slot.model, [
@@ -2068,7 +2217,7 @@ if (slot?.providerId && slot?.model) {
       const r2 = String(refined.text || '').trim();
       if (r2) out = r2;
     } catch { /* 自检失败保留草稿 */ }
-    optimized = out;
+    optimized = out.length >= Math.max(80, text.length * 2) ? out : out + '\n' + local.optimized;
     engine = 'model';
     note = `大模型 ${slot.model} 优化（意图识别+槽位填充+Self-Refine 自检一轮），可编辑后再发送`;
   } catch (e) {

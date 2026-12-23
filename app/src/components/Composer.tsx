@@ -138,7 +138,7 @@ export default function Composer(p: ComposerProps) {
           >{PERMISSION_LABELS[p.permission]}</button>
           <button
             className={`chip-btn${p.promptOpt ? ' on' : ''}`} id="optBtn" type="button"
-            title={`提示词优化：${p.promptOpt ? '已开启，发送前自动提炼成明确需求' : '已关闭，原样发送'}（点按切换）`}
+            title={`提示词优化：${p.promptOpt ? '已开启，输入停顿后在输入框内优化，可改可还原' : '已关闭，原样发送'}（点按切换）`}
             onClick={() => p.onPromptOptChange?.(!p.promptOpt)}
           ><span className="opt-t">✨ 优化</span><span className="sw" /></button>
           <button

@@ -573,3 +573,56 @@ GitHub Languages 口径：
 
 - Linguist（按字节、排除 vendored/generated/documentation/data/prose、
   `.gitattributes` 覆盖规则）：<https://github.com/octocat/linguist>
+
+## 2026-12-23 定版：先定架构，再选语言（主 Rust，JS 清零）
+
+对照 GitHub 成熟 Tauri+Rust+React TS Agent 项目（2026-12-23 查）：
+- Omni（Rust+Tauri v2+React）：crates 分层 omni-core/llm/guardian/extensions，
+  依赖单向向下，src-tauri 只桥接，React 19+TS+Vite+Zustand。
+  https://github.com/Omni-App-AI/Omni
+- Local AI Studio：Cargo workspace 专注 crate + 薄 Tauri 壳，
+  「All logic lives in Rust crates; the UI only renders」。
+- Virlen：agent loop 在零 tauri 依赖的 Rust core，GUI/CLI 双薄壳，
+  SQLite 单写者，OS 级沙箱。
+  https://github.com/WeiChens/virlen-app
+- goose（Block/AAIF）：Rust workspace 多 crate（core/cli/server/mcp/sdk），
+  MCP 为扩展总线，TS 只做桌面 UI。
+- AI00-X：Tauri 2 + crates/core + ai-adapters + transport + React 前端。
+  https://github.com/cgisky1980/AI00-X
+
+忆链定版（与上同构，后发优势在记忆层）：
+```
+React 19 + TypeScript + Vite + Zustand（只渲染/交互，CSS 模块）
+        │ Tauri IPC / 本地 HTTP（过渡期）
+src-tauri 薄壳（窗口/圆点/缩放/托盘/生命周期，零业务）
+        │
+Rust workspace crates（业务全在此，依赖单向向下）
+  memchain-memory  TAG+RAG+SLC/记错本/检索/提示词优化
+  memchain-storage SQLite/坏库自愈
+  memchain-model   厂商适配/流式/embedding/语音转写热词
+  memchain-agent   多智能体商讨/共同推理/分方向
+  memchain-plugin  DSH bundle 宿主/MCP/Skill 作用域
+  memchain-team    局域网队长权威同步
+  memchain-update  热更新/镜像/回滚
+Node sidecar：过渡层，逐项迁 Rust 后删除（JS 清零，不打包 node.exe）
+单文件 frontend/index.html：过渡 UI，React 组件接管后删除（HTML 大头消失）
+```
+
+### 先进点对照（做得晚，后发优势）
+| 能力 | 市面 Agent 常见 | 忆链 |
+|---|---|---|
+| 记忆 | 上下文压缩/向量库外挂 | TAG+RAG+SLC 三层：因果链标签+语义召回+三级缓存降级，注入量恒定不随历史膨胀 |
+| 记忆可视 | 黑盒 | 链式控制台（仿 Cairn）：节点分色/树形/语义修改，记错本纠正参与检索拦截旧错 |
+| 会话组织 | 平铺列表 | 父子孙会话树：折叠像文件夹、记忆继承、Ctrl+G 多对话共享规整 |
+| 语音 | 浏览器识别无上下文 | 上下文偏置 ASR：对话+记忆关键词作热词 prompt 走转写接口，同音纠错，录音保留可重试 |
+| 多智能体 | 单模型或固定角色 | 最多 3 模型主+双副，商讨/共同推理/分方向按任务自动选，防幻觉引用记忆链 |
+| 插件 | 全局开关 | DSH 兼容 bundle + 每对话 Skill/MCP 作用域，子对话只缩小不放大 |
+| 模型 | 绑定厂商 | 无内置模型，第三方导入，换模型不换记忆；测试连接+自动拉模型 |
+| 核心 | Electron/Node 为主 | 本地优先 Rust 核心：沙箱三档权限、SQLite、热更新不重装，JS 逐步清零 |
+
+### 语言占比（本地字节复算，含过渡期重复副本，不注水）
+2026-12-23：HTML 40.2% / JavaScript 29.1% / Rust 19.5% / TypeScript 7.9% / CSS 3.3%。
+HTML+JS 大头是单文件 UI 与 sidecar 各两份副本（frontend+dist-starter）；
+删 sidecar、删单文件、测试迁 Rust 后 Rust 才过 70%。每阶段报占比。
+本轮推进：语音热词/纠错/转写模型挑选迁入 memchain-model::voice（Rust 单测 4/4），
+TS 侧 transcribeAudio 客户端入 app/src/lib/voice.ts。

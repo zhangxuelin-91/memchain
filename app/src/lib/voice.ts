@@ -162,3 +162,29 @@ export function useVoiceInput(args: {
 
   return { recording, liveText, elapsed, analyserRef, toggle };
 }
+
+
+// 上下文偏置转写：录音音频送 sidecar，带当前对话/记忆热词 prompt
+// 走厂商 /audio/transcriptions；无转写接口时抛人话错误，调用方回退
+// 浏览器识别结果。Rust 侧同口径逻辑在 crates/memchain-model/src/voice.rs。
+export interface TranscribeResult {
+  text: string; model: string; hotwords: string[]; fixes: string[];
+}
+export async function transcribeAudio(
+  blob: Blob, slot: string, sessionId: string, context: string,
+): Promise<TranscribeResult> {
+  const buf = new Uint8Array(await blob.arrayBuffer());
+  let bin = '';
+  for (let i = 0; i < buf.length; i += 32768)
+    bin += String.fromCharCode(...buf.subarray(i, i + 32768));
+  const r = await fetch('/api/voice/transcribe', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-memchain-client': '1' },
+    body: JSON.stringify({
+      audioBase64: btoa(bin), mime: blob.type, slot, sessionId, context,
+    }),
+  });
+  const d = await r.json().catch(() => ({}));
+  if (!d.ok) throw new Error(d.hint || '转写失败');
+  return d as TranscribeResult;
+}

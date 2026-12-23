@@ -63,7 +63,7 @@
 .perm-menu .dsh-row.sel{background:var(--hover)}
 .perm-menu small{display:block;color:var(--muted);font-size:11.5px;margin-top:2px}
 .ctxmenu,.model-pop,.dsh-menu,.ava-menu,.perm-menu{z-index:500!important}
-#voiceBtn.rec{background:#c62f3b;color:#fff;border-color:#c62f3b;animation:mcPulse 1.2s infinite}
+#voiceBtn.rec{background:var(--ink);color:var(--bg);border-color:var(--ink);animation:mcPulse 1.2s infinite}
 #optNote{display:none;margin-top:8px;font-size:12px;color:var(--muted);align-items:center;gap:8px}
 #optNote.show{display:flex}
 #optNote button{font-size:12px;padding:4px 10px;border:1px solid var(--line);border-radius:999px;background:var(--panel);cursor:pointer}
@@ -76,14 +76,14 @@
 #optBtn{order:4;display:flex;align-items:center;gap:7px}
 #optBtn .sw{width:40px;height:23px;border-radius:99px;background:var(--chip);position:relative;flex:none;transition:.2s}
 #optBtn .sw::after{content:'';position:absolute;top:2.5px;left:3px;width:18px;height:18px;border-radius:50%;background:#fff;box-shadow:0 1px 4px rgba(0,0,0,.25);transition:.2s}
-#optBtn.on .sw{background:#3b82f6}
+#optBtn.on .sw{background:var(--ink)}
 #optBtn.on .sw::after{left:19px}
 #modelBtn{order:10;margin-left:auto;font-size:15px;font-weight:550;color:var(--ink);padding:7px 4px;white-space:nowrap;min-width:0;flex:0 1 auto;overflow:hidden;text-overflow:ellipsis}
 #voiceBtn{order:11;width:40px;height:40px;border-radius:50%;border:none;background:transparent;display:grid;place-items:center;color:var(--ink2);cursor:pointer;flex:none;padding:0}
 #voiceBtn:hover{background:var(--hover);color:var(--ink)}
 #voiceBtn svg{width:23px;height:23px}
-#sendBtn{order:12;margin-left:0;width:42px;height:42px;border-radius:50%;background:#5b9cf5;color:#fff;display:grid;place-items:center;flex:none;border:none;cursor:pointer;box-shadow:0 2px 8px rgba(59,130,246,.35)}
-#sendBtn:hover{background:#3b82f6;transform:scale(1.05)}
+#sendBtn{order:12;margin-left:0;width:42px;height:42px;border-radius:50%;background:var(--ink);color:var(--bg);display:grid;place-items:center;flex:none;border:none;cursor:pointer;box-shadow:none}
+#sendBtn:hover{background:var(--ink);opacity:.85;transform:scale(1.05)}
 #sendBtn svg{width:20px;height:20px}
 #sendBtn.busy{opacity:.55;pointer-events:none}
 @media(max-width:720px){
@@ -95,9 +95,9 @@
 #voiceWave{display:flex;order:5;flex:1 1 auto;min-width:0;align-items:center;gap:10px;height:42px}
 .composer.recording .bar>*:not(#voiceWave):not(#voiceBtn){display:none!important}
 #voiceWave canvas{flex:1 1 auto;min-width:0;height:36px;display:block}
-#voiceWave .vw-dot{width:9px;height:9px;border-radius:50%;background:#c62f3b;flex:none;animation:mcPulse 1.1s infinite}
+#voiceWave .vw-dot{width:9px;height:9px;border-radius:50%;background:var(--ink);flex:none;animation:mcPulse 1.1s infinite}
 #voiceWave .vw-time{font-size:13px;font-variant-numeric:tabular-nums;color:var(--ink2);flex:none;min-width:38px}
 #voiceWave .vw-text{flex:0 1 38%;min-width:0;font-size:13px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 @media(max-width:720px){#voiceWave .vw-text{display:none}}
-#voiceBtn.rec{background:#c62f3b;color:#fff;border-radius:12px;animation:none}
+#voiceBtn.rec{background:var(--ink);color:var(--bg);border-radius:12px;animation:none}
 #voiceBtn.rec svg{width:20px;height:20px}
