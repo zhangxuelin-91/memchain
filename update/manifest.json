@@ -1,6 +1,6 @@
 {
-  "version": "0.3.23",
-  "packageUrl": "package-0.3.23.json",
-  "sha256": "e79b6f9fa37815c4aeea7f10d52f37df2aca659313690bf0682b042d981bf862",
-  "notes": "注册必须邮箱验证码，未配发信引导配置"
+  "version": "0.3.24",
+  "packageUrl": "package-0.3.24.json",
+  "sha256": "50597f77c1ba08df3b28e4ee80c4343ca27ba3258fc7d2f4ece86b534d810df3",
+  "notes": "语音录音波形态+新建对话右键菜单修复"
 }

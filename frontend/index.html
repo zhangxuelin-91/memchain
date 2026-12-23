@@ -2502,7 +2502,7 @@ function setPageRender(){
       '<div style="text-align:center;padding:26px 0">'+
       '<img src="'+document.querySelector('.logo img').src+'" style="width:72px;height:72px;border-radius:18px">'+
       '<h3 style="margin-top:16px">忆链 MemChain</h3>'+
-      '<p class="desc">换模型，不换记忆<br>基于 DeepSeek Harness 底座 · TAG+RAG+SLC 分层记忆<br>版本 <span id=\"appVer\">0.3.23</span></p></div>'+
+      '<p class="desc">换模型，不换记忆<br>基于 DeepSeek Harness 底座 · TAG+RAG+SLC 分层记忆<br>版本 <span id=\"appVer\">0.3.24</span></p></div>'+
       row('检查更新','发现新版自动下载更新，数据保留', '<button class="chip-btn" id="checkUpdate">检查</button>')+
       row('更新通道','调试：10 秒轮询实时更新；正式：30 分钟轮询',
         '<select id="updateChannel" class="model-sel"><option value="stable">正式通道</option><option value="debug">调试通道</option></select>')+
@@ -5365,7 +5365,10 @@ body.mc-tauri header{padding-right:88px}
     closeAvaMenus();
     document.querySelectorAll('.mask.show').forEach(x=>x.classList.remove('show'));
     document.querySelectorAll('.mc-dlg').forEach(x=>x.remove());
-    document.querySelectorAll('.ctxmenu,.model-pop,.dsh-menu,.perm-menu').forEach(x=>x.remove());
+    document.querySelectorAll('.model-pop,.dsh-menu,.perm-menu').forEach(x=>x.remove());
+    /* #ctxMenu 是常驻元素（showCtx 闭包引用），只能隐藏不能 remove，
+       否则之后会话右键菜单写进游离节点永远弹不出 */
+    document.querySelectorAll('.ctxmenu').forEach(x=>x.classList.remove('show'));
   }
   window.__mcCloseOverlays=closeAllOverlays;
   // 捕获阶段拦截头像菜单项点击：先关菜单，阻止旧处理叠放，再走对应入口
@@ -5895,6 +5898,156 @@ body.mc-tauri .mc-rsz{display:block}
       inv('plugin:window|start_resize_dragging',{label:'main',value:dirs[k]}).catch(()=>{})});
     document.body.appendChild(d);
   }
+})();
+</script>
+<script>
+/* ===== v51：语音输入录音态——波形 + 控件消失 + 方形停止钮 =====
+   点麦克风：getUserMedia 真录音，WebAudio Analyser 实时波形；
+   回退/附件/权限/优化/模型/发送全部消失，只留波形+计时+方形停止钮。
+   webkitSpeechRecognition zh-CN 实时 interim 显示，停止后文字填入输入框。
+   无权限/识别不可用：人话提示并恢复界面，不假装在录。 */
+(function(){
+const $q=s=>document.querySelector(s);
+const voice=$q('#voiceBtn'),input=$q('#input');
+if(!voice||!input)return;
+const composer=voice.closest('.composer'),bar=voice.closest('.bar');
+if(!composer||!bar)return;
+const MIC=voice.innerHTML;
+const STOP='<svg viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>';
+const css=document.createElement('style');
+css.textContent=`
+#voiceWave{display:none;order:5;flex:1 1 auto;min-width:0;align-items:center;gap:10px;height:42px}
+.composer.recording #voiceWave{display:flex}
+.composer.recording .bar>*:not(#voiceWave):not(#voiceBtn){display:none!important}
+#voiceWave canvas{flex:1 1 auto;min-width:0;height:36px;display:block}
+#voiceWave .vw-dot{width:9px;height:9px;border-radius:50%;background:#c62f3b;flex:none;animation:mcPulse 1.1s infinite}
+#voiceWave .vw-time{font-size:13px;font-variant-numeric:tabular-nums;color:var(--ink2);flex:none;min-width:38px}
+#voiceWave .vw-text{flex:0 1 38%;min-width:0;font-size:13px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+@media(max-width:720px){#voiceWave .vw-text{display:none}}
+#voiceBtn.rec{background:#c62f3b;color:#fff;border-radius:12px;animation:none}
+#voiceBtn.rec svg{width:20px;height:20px}
+#voiceBtn.starting{opacity:.55;pointer-events:none}`;
+document.head.appendChild(css);
+const wave=document.createElement('div');
+wave.id='voiceWave';wave.setAttribute('aria-live','polite');
+wave.innerHTML='<span class="vw-dot"></span><canvas></canvas><span class="vw-text">正在听…</span><span class="vw-time">0:00</span>';
+bar.insertBefore(wave,voice);
+const canvas=wave.querySelector('canvas'),vwText=wave.querySelector('.vw-text'),vwTime=wave.querySelector('.vw-time');
+
+let state='idle'; /* idle|starting|recording|stopping */
+let stream=null,audioCtx=null,analyser=null,raf=0,rec=null,timer=0,t0=0;
+let baseText='',finalText='',gotText=false,endTimer=0;
+
+function fmt(ms){const s=Math.floor(ms/1000);return Math.floor(s/60)+':'+String(s%60).padStart(2,'0')}
+function draw(){
+  raf=requestAnimationFrame(draw);
+  const dpr=window.devicePixelRatio||1;
+  const w=canvas.clientWidth,h=canvas.clientHeight;
+  if(!w||!h)return;
+  if(canvas.width!==w*dpr||canvas.height!==h*dpr){canvas.width=w*dpr;canvas.height=h*dpr}
+  const ctx=canvas.getContext('2d');ctx.setTransform(dpr,0,0,dpr,0,0);
+  ctx.clearRect(0,0,w,h);
+  const dark=document.documentElement.dataset.theme==='dark';
+  ctx.strokeStyle=dark?'#f2f2f2':'#222';ctx.lineWidth=2;ctx.lineJoin='round';ctx.beginPath();
+  if(analyser){
+    const data=new Uint8Array(analyser.fftSize);
+    analyser.getByteTimeDomainData(data);
+    const step=Math.max(1,Math.floor(data.length/w));
+    for(let x=0;x<w;x++){
+      const v=data[Math.min(data.length-1,x*step)]/255; /* 0..1，中线 .5 */
+      const y=h/2+(v-.5)*h*1.7;
+      x===0?ctx.moveTo(x,y):ctx.lineTo(x,y);
+    }
+  }else{ctx.moveTo(0,h/2);ctx.lineTo(w,h/2)}
+  ctx.stroke();
+}
+function cleanup(){
+  cancelAnimationFrame(raf);clearInterval(timer);clearTimeout(endTimer);
+  if(stream){stream.getTracks().forEach(t=>t.stop());stream=null}
+  if(audioCtx){audioCtx.close().catch(()=>{});audioCtx=null}
+  analyser=null;rec=null;state='idle';
+  composer.classList.remove('recording');
+  voice.classList.remove('rec','starting');voice.innerHTML=MIC;
+  voice.title='语音输入：点击开始说话，再点停止，识别文字填入输入框';
+  voice.setAttribute('aria-label','语音输入');
+}
+function finish(notice){
+  const had=gotText;cleanup();input.focus();
+  if(notice)toast(notice);
+  else if(!had)toast('没识别到文字，靠近麦克风再试一次');
+}
+async function start(){
+  const SR=window.SpeechRecognition||window.webkitSpeechRecognition;
+  if(!SR){toast('当前环境不支持语音识别。软件版 WebView2 的语音识别依赖系统组件、可能不可用，可先用输入法自带语音输入');return}
+  if(!navigator.mediaDevices||!navigator.mediaDevices.getUserMedia){
+    toast('当前环境拿不到麦克风，可先用输入法自带语音输入');return}
+  state='starting';voice.classList.add('starting');
+  try{
+    stream=await navigator.mediaDevices.getUserMedia({audio:true});
+  }catch(e){
+    state='idle';voice.classList.remove('starting');
+    toast(e&&(e.name==='NotAllowedError'||e.name==='SecurityError')
+      ?'麦克风没授权，在系统设置里允许忆链使用麦克风'
+      :e&&e.name==='NotFoundError'?'没找到麦克风设备':'麦克风打开失败：'+((e&&e.message)||e));
+    return;
+  }
+  baseText=input.value?input.value.replace(/\s+$/,'')+' ':'';
+  finalText='';gotText=false;
+  composer.classList.add('recording');
+  voice.classList.remove('starting');voice.classList.add('rec');voice.innerHTML=STOP;
+  voice.title='停止录音并识别';voice.setAttribute('aria-label','停止录音');
+  vwText.textContent='正在听…';vwTime.textContent='0:00';t0=Date.now();
+  timer=setInterval(()=>{vwTime.textContent=fmt(Date.now()-t0)},250);
+  try{
+    audioCtx=new (window.AudioContext||window.webkitAudioContext)();
+    analyser=audioCtx.createAnalyser();analyser.fftSize=2048;
+    audioCtx.createMediaStreamSource(stream).connect(analyser);
+  }catch(e){analyser=null}
+  draw();
+  rec=new SR();rec.lang='zh-CN';rec.interimResults=true;rec.continuous=true;
+  rec.onresult=e=>{
+    let fin='',mid='';
+    for(let i=0;i<e.results.length;i++){
+      if(e.results[i].isFinal)fin+=e.results[i][0].transcript;
+      else mid+=e.results[i][0].transcript;
+    }
+    finalText=fin;
+    const show=(fin+mid).trim();
+    if(show){gotText=true;vwText.textContent=show}
+    input.value=baseText+fin+mid;
+    input.dispatchEvent(new Event('input',{bubbles:true}));
+  };
+  rec.onerror=e=>{
+    if(state==='stopping'&&e.error==='aborted')return;
+    const msg={'not-allowed':'麦克风没授权，在系统设置里允许忆链使用麦克风',
+      'no-speech':'没听到声音，靠近麦克风再试一次',
+      'audio-capture':'没找到麦克风设备',
+      'network':'语音识别服务连不上（识别需要联网），检查网络或改打字',
+      'service-not-allowed':'当前环境不允许语音识别服务，可用输入法自带语音输入'}[e.error]
+      ||('语音识别失败：'+e.error);
+    finish(msg);
+  };
+  rec.onend=()=>{if(state==='recording'||state==='stopping')finish()};
+  state='recording';
+  try{rec.start()}catch(e){finish('语音识别启动失败，再点一次试试')}
+}
+function stop(){
+  if(state!=='recording')return;
+  state='stopping';vwText.textContent='识别中…';
+  try{rec.stop()}catch(e){finish();return}
+  /* onend 不来时兜底恢复界面，已识别文字保留在输入框 */
+  endTimer=setTimeout(()=>{if(state==='stopping')finish()},2000);
+}
+voice.onclick=()=>{state==='idle'?start():stop()};
+/* 右键菜单自愈：#ctxMenu 若被其它逻辑移出 DOM，右键会话行前先挂回去 */
+const ctxMenuEl=document.querySelector('#ctxMenu');
+document.addEventListener('contextmenu',e=>{
+  if(ctxMenuEl&&!ctxMenuEl.isConnected&&e.target.closest&&e.target.closest('#sessList .sessrow'))
+    document.body.appendChild(ctxMenuEl);
+},true);
+document.addEventListener('keydown',e=>{
+  if(e.key==='Escape'&&state==='recording')stop();
+});
 })();
 </script>
 </body>

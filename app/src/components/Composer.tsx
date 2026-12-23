@@ -1,6 +1,6 @@
 // 输入区：目标条 + 回退/附件/权限上弹/优化开关/模型选择/语音/发送蓝圆钮。
 // 对应单文件 .composer（L772）+ v37 权限往上弹 + v46/v49 优化开关·语音·蓝色圆钮。
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   PERMISSION_DESC, PERMISSION_LABELS, slotModelName,
   type EffortLevel, type ModelOption, type PermissionMode,
@@ -46,10 +46,54 @@ export default function Composer(p: ComposerProps) {
   const permRef = useRef<HTMLButtonElement>(null);
   const modelName = p.models.find((m) => m.id === p.modelId)?.name
     ?? slotModelName(p.modelId);
+  const voiceBaseRef = useRef('');
+  const waveRef = useRef<HTMLCanvasElement>(null);
   const voice = useVoiceInput({
-    onText: (t) => setText((prev) => (prev.trim() ? `${prev.trim()}${t}` : t)),
+    onLiveText: (t) => setText(voiceBaseRef.current + t),
     onNotice: (t) => p.onNotice?.(t),
   });
+  const toggleVoice = () => {
+    if (!voice.recording) {
+      voiceBaseRef.current = text.trim() ? `${text.replace(/\s+$/, '')} ` : '';
+    }
+    voice.toggle();
+  };
+  // 录音波形：Analyser 时域数据实时绘制
+  useEffect(() => {
+    if (!voice.recording) return;
+    let raf = 0;
+    const draw = () => {
+      raf = requestAnimationFrame(draw);
+      const canvas = waveRef.current;
+      if (!canvas) return;
+      const dpr = window.devicePixelRatio || 1;
+      const w = canvas.clientWidth; const h = canvas.clientHeight;
+      if (!w || !h) return;
+      if (canvas.width !== w * dpr || canvas.height !== h * dpr) {
+        canvas.width = w * dpr; canvas.height = h * dpr;
+      }
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return;
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.clearRect(0, 0, w, h);
+      ctx.strokeStyle = document.documentElement.dataset.theme === 'dark' ? '#f2f2f2' : '#222';
+      ctx.lineWidth = 2; ctx.lineJoin = 'round'; ctx.beginPath();
+      const analyser = voice.analyserRef.current;
+      if (analyser) {
+        const data = new Uint8Array(analyser.fftSize);
+        analyser.getByteTimeDomainData(data);
+        const step = Math.max(1, Math.floor(data.length / w));
+        for (let x = 0; x < w; x++) {
+          const v = data[Math.min(data.length - 1, x * step)] / 255;
+          const y = h / 2 + (v - 0.5) * h * 1.7;
+          if (x === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+        }
+      } else { ctx.moveTo(0, h / 2); ctx.lineTo(w, h / 2); }
+      ctx.stroke();
+    };
+    draw();
+    return () => cancelAnimationFrame(raf);
+  }, [voice.recording, voice.analyserRef]);
 
   const send = () => {
     const v = text.trim();
@@ -64,7 +108,7 @@ export default function Composer(p: ComposerProps) {
   };
 
   return (
-    <div className="composer">
+    <div className={`composer${voice.recording ? ' recording' : ''}`}>
       <div className="goalbar" id="goalBar">
         <span>◎</span><span>{p.goal || '未设置目标'}</span>
         <button onClick={p.onSetGoal}>设定目标</button>
@@ -101,14 +145,28 @@ export default function Composer(p: ComposerProps) {
             className="model-btn" id="modelBtn"
             onClick={() => setMenu(menu === 'model' ? null : 'model')}
           >{modelName} ▾</button>
+          {voice.recording && (
+            <div id="voiceWave" aria-live="polite">
+              <span className="vw-dot" />
+              <canvas ref={waveRef} />
+              <span className="vw-text">{voice.liveText || '正在听…'}</span>
+              <span className="vw-time">
+                {Math.floor(voice.elapsed / 60)}:{String(voice.elapsed % 60).padStart(2, '0')}
+              </span>
+            </div>
+          )}
           <button
             id="voiceBtn" type="button" aria-label="语音输入"
             className={voice.recording ? 'rec' : ''}
             title={voice.recording
-              ? '识别中…点按停止'
+              ? '停止录音并识别'
               : '语音输入：点击开始说话，再点停止，识别文字填入输入框'}
-            onClick={voice.toggle}
-          >{MIC}</button>
+            onClick={toggleVoice}
+          >{voice.recording
+            ? (<svg viewBox="0 0 24 24" fill="currentColor">
+                <rect x="6" y="6" width="12" height="12" rx="2" />
+              </svg>)
+            : MIC}</button>
           <button
             id="sendBtn" aria-label="发送" className={p.busy ? 'busy' : ''} onClick={send}
           >

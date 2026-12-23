@@ -1,6 +1,7 @@
-// 语音输入：Web Speech API 中文识别（与单文件 v46 同口径）。
-// 环境不支持/没授权/识别服务连不上时如实报错并引导用输入法语音，
-// 不假装在录。识别文字回调给输入框追加，不自动发送。
+// 语音输入录音态（与单文件 v51 同口径）：
+// getUserMedia 真录音 + WebAudio Analyser 实时波形数据；
+// webkitSpeechRecognition zh-CN 实时 interim，停止后文字填入输入框。
+// 无权限/识别不可用如实报错并恢复界面，不假装在录。
 import { useCallback, useEffect, useRef, useState } from 'react';
 
 interface SpeechResultEvent {
@@ -25,7 +26,6 @@ const ERROR_TEXT: Record<string, string> = {
   'audio-capture': '没找到麦克风设备',
   network: '语音识别服务连不上（识别需要联网），检查网络或改打字',
   'service-not-allowed': '当前环境不允许语音识别服务，可用输入法自带语音输入',
-  aborted: '语音输入已停止',
 };
 
 function recognitionCtor(): (new () => SpeechRecognitionLike) | null {
@@ -35,58 +35,130 @@ function recognitionCtor(): (new () => SpeechRecognitionLike) | null {
     ? (ctor as new () => SpeechRecognitionLike) : null;
 }
 
+export interface VoiceInput {
+  recording: boolean;
+  liveText: string;
+  elapsed: number;
+  analyserRef: React.RefObject<AnalyserNode | null>;
+  toggle: () => void;
+}
+
 export function useVoiceInput(args: {
-  /** 识别出的最终文字（追加进输入框） */
-  onText: (text: string) => void;
+  onLiveText: (text: string) => void;
   onNotice: (text: string) => void;
-}): { recording: boolean; toggle: () => void } {
+}): VoiceInput {
   const [recording, setRecording] = useState(false);
+  const [liveText, setLiveText] = useState('');
+  const [elapsed, setElapsed] = useState(0);
+  const analyserRef = useRef<AnalyserNode | null>(null);
+  const stateRef = useRef<'idle' | 'starting' | 'recording' | 'stopping'>('idle');
+  const streamRef = useRef<MediaStream | null>(null);
+  const ctxRef = useRef<AudioContext | null>(null);
   const recRef = useRef<SpeechRecognitionLike | null>(null);
+  const timerRef = useRef<number>(0);
+  const gotTextRef = useRef(false);
   const cbRef = useRef(args);
   cbRef.current = args;
 
-  useEffect(() => () => { recRef.current?.stop(); }, []);
+  const cleanup = useCallback(() => {
+    window.clearInterval(timerRef.current);
+    streamRef.current?.getTracks().forEach((t) => t.stop());
+    streamRef.current = null;
+    ctxRef.current?.close().catch(() => {});
+    ctxRef.current = null;
+    analyserRef.current = null;
+    recRef.current = null;
+    stateRef.current = 'idle';
+    setRecording(false);
+    setLiveText('');
+    setElapsed(0);
+  }, []);
 
-  const toggle = useCallback(() => {
-    if (recRef.current) {
-      recRef.current.stop();
-      return;
-    }
+  const finish = useCallback((notice?: string) => {
+    const had = gotTextRef.current;
+    cleanup();
+    if (notice) cbRef.current.onNotice(notice);
+    else if (!had) cbRef.current.onNotice('没识别到文字，靠近麦克风再试一次');
+  }, [cleanup]);
+
+  useEffect(() => () => { recRef.current?.stop(); cleanup(); }, [cleanup]);
+
+  const start = useCallback(async () => {
     const Ctor = recognitionCtor();
     if (!Ctor) {
       cbRef.current.onNotice(
         '当前环境不支持语音识别。软件版 WebView2 的语音识别依赖系统组件、可能不可用，可先用输入法自带语音输入');
       return;
     }
+    if (!navigator.mediaDevices?.getUserMedia) {
+      cbRef.current.onNotice('当前环境拿不到麦克风，可先用输入法自带语音输入');
+      return;
+    }
+    stateRef.current = 'starting';
+    let stream: MediaStream;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    } catch (e) {
+      stateRef.current = 'idle';
+      const name = (e as { name?: string })?.name;
+      cbRef.current.onNotice(
+        name === 'NotAllowedError' || name === 'SecurityError'
+          ? '麦克风没授权，在系统设置里允许忆链使用麦克风'
+          : name === 'NotFoundError' ? '没找到麦克风设备'
+            : `麦克风打开失败：${(e as Error)?.message ?? e}`);
+      return;
+    }
+    streamRef.current = stream;
+    gotTextRef.current = false;
+    setLiveText('');
+    setElapsed(0);
+    const t0 = Date.now();
+    timerRef.current = window.setInterval(
+      () => setElapsed(Math.floor((Date.now() - t0) / 1000)), 250);
+    try {
+      const ctx = new AudioContext();
+      ctxRef.current = ctx;
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 2048;
+      ctx.createMediaStreamSource(stream).connect(analyser);
+      analyserRef.current = analyser;
+    } catch { analyserRef.current = null; }
     const rec = new Ctor();
     rec.lang = 'zh-CN';
-    rec.interimResults = false;
-    rec.continuous = false;
+    rec.interimResults = true;
+    rec.continuous = true;
     rec.onresult = (e) => {
-      let text = '';
-      for (let i = e.resultIndex; i < e.results.length; i++) {
-        if (e.results[i].isFinal) text += e.results[i][0].transcript;
+      let fin = ''; let mid = '';
+      for (let i = 0; i < e.results.length; i++) {
+        if (e.results[i].isFinal) fin += e.results[i][0].transcript;
+        else mid += e.results[i][0].transcript;
       }
-      if (text.trim()) cbRef.current.onText(text.trim());
+      const show = (fin + mid).trim();
+      if (show) { gotTextRef.current = true; setLiveText(show); }
+      cbRef.current.onLiveText(fin + mid);
     };
     rec.onerror = (e) => {
-      if (e.error !== 'aborted') {
-        cbRef.current.onNotice(ERROR_TEXT[e.error] ?? `语音识别失败：${e.error}`);
-      }
+      if (stateRef.current === 'stopping' && e.error === 'aborted') return;
+      finish(ERROR_TEXT[e.error] ?? `语音识别失败：${e.error}`);
     };
     rec.onend = () => {
-      recRef.current = null;
-      setRecording(false);
+      if (stateRef.current === 'recording' || stateRef.current === 'stopping') finish();
     };
-    try {
-      rec.start();
-      recRef.current = rec;
-      setRecording(true);
-      cbRef.current.onNotice('识别中…说完再点麦克风停止，文字会填入输入框');
-    } catch {
-      cbRef.current.onNotice('语音识别启动失败，再点一次试试');
-    }
-  }, []);
+    recRef.current = rec;
+    stateRef.current = 'recording';
+    setRecording(true);
+    try { rec.start(); } catch { finish('语音识别启动失败，再点一次试试'); }
+  }, [finish]);
 
-  return { recording, toggle };
+  const toggle = useCallback(() => {
+    if (stateRef.current === 'idle') { void start(); return; }
+    if (stateRef.current !== 'recording') return;
+    stateRef.current = 'stopping';
+    try { recRef.current?.stop(); } catch { finish(); return; }
+    window.setTimeout(() => {
+      if (stateRef.current === 'stopping') finish();
+    }, 2000);
+  }, [start, finish]);
+
+  return { recording, liveText, elapsed, analyserRef, toggle };
 }
