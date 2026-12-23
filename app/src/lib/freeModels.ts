@@ -80,6 +80,49 @@ export const FREE_PRESETS: FreeProviderPreset[] = [
   },
 ];
 
+// ---------- 引导式一键配置：剪贴板 key 识别 ----------
+// 用户在官网自己登录创建 key 并复制，软件只在引导等待期间读剪贴板，
+// 从里面挑出像该家 key 的一串自动填入。不自动注册、不绕验证码、
+// 不拿别人的 key。识别保守：宁可没认出让用户手动粘贴，也不乱填。
+
+/** 各家 key 的已知形状（公开格式，非密钥本身） */
+const KEY_PATTERNS: Record<string, RegExp> = {
+  openrouter: /sk-or-v1-[A-Za-z0-9_-]{20,}/,
+  groq: /gsk_[A-Za-z0-9]{20,}/,
+  google: /AIza[A-Za-z0-9_-]{20,}/,
+  cerebras: /csk-[A-Za-z0-9]{20,}/,
+  // 硅基流动 sk- 后纯字母数字；排除 sk-or- 等带连字符的别家格式
+  siliconflow: /sk-[A-Za-z0-9]{32,}/,
+};
+
+/**
+ * 从剪贴板文本里提取 API key：先按目标提供商的形状找，
+ * 再按其他已知形状找（用户复制时可能带整页文字）；
+ * 都没命中时，整段剪贴板恰好是单个 token 才接受。
+ * 认不出返回 null（界面提示手动粘贴），绝不猜。
+ */
+export function extractApiKey(text: string, presetId?: string): string | null {
+  if (!text) return null;
+  const own = presetId ? KEY_PATTERNS[presetId] : undefined;
+  if (own) {
+    const m = text.match(own);
+    if (m) return m[0];
+  }
+  for (const re of Object.values(KEY_PATTERNS)) {
+    const m = text.match(re);
+    if (m) return m[0];
+  }
+  const t = text.trim();
+  // 单 token 兜底（如 Cloudflare Token 无固定前缀）：
+  // 无空格、非网址、长度与字符集像密钥、含字母和数字
+  if (/^[A-Za-z0-9._~+/=-]{20,256}$/.test(t)
+    && /[A-Za-z]/.test(t) && /[0-9]/.test(t)
+    && !/^https?/i.test(t)) {
+    return t;
+  }
+  return null;
+}
+
 /** 模型是否免费（导入时快照口径）：:free 后缀 / openrouter/free 路由 */
 export function isFreeModelId(model: string): boolean {
   const m = model.trim().toLowerCase();

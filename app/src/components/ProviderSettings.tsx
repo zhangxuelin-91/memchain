@@ -8,7 +8,9 @@ import { scrubVerbatimText } from '../lib/paths';
 import { CATALOG_BASE, CATALOG_IDS, slotModelName, type Provider } from '../lib/types';
 import { useAppStore } from '../store/useAppStore';
 import { useDirtyGuard, useEscape } from '../lib/ui';
-import { FREE_PRESETS, defaultPickedModels, type FreeProviderPreset } from '../lib/freeModels';
+import {
+  FREE_PRESETS, defaultPickedModels, extractApiKey, type FreeProviderPreset,
+} from '../lib/freeModels';
 
 const errText = (e: unknown) =>
   scrubVerbatimText(e instanceof Error ? e.message : String(e));
@@ -85,6 +87,19 @@ export default function ProviderSettings() {
     setBusy(null);
   };
   const [deleteId, setDeleteId] = useState<string | null>(null);
+  // 引导式一键配置：点免费预设 → 打开官网领 key 页 → 用户复制 key
+  // 回到软件后检测剪贴板自动填入并测试连接。只在等待期间读剪贴板，
+  // 不自动注册、不绕验证码。baseline 是开始引导时剪贴板里已有的
+  // key（旧的不能当新复制的填进来）；读不到 baseline 时只认
+  // 窗口重新聚焦后读到的内容。
+  const [guide, setGuide] = useState<{
+    preset: FreeProviderPreset;
+    phase: 'waiting' | 'filled' | 'timeout';
+  } | null>(null);
+  const guideBaseline = useRef<string | null>(null);
+  const guideFocusSeen = useRef(false);
+  const guideWarned = useRef(false);
+  const testRef = useRef<() => Promise<void>>(async () => {});
   // 取消表单的二次确认：有未保存输入时第一下只提醒，不直接丢草稿
   const [cancelArmed, setCancelArmed] = useState(false);
   const formRef = useRef<HTMLDivElement>(null);
@@ -159,6 +174,63 @@ export default function ProviderSettings() {
     setConn({ text: `${preset.quotaNote}。${preset.keyNote}；填 key 后自动拉取${preset.freeOnly ? '并只勾免费模型' : ''}。` });
   };
 
+  const readClipboardKey = async (presetId?: string): Promise<string | null> => {
+    try {
+      const text = await navigator.clipboard?.readText();
+      return text ? extractApiKey(text, presetId) : null;
+    } catch {
+      return null;
+    }
+  };
+
+  // 一键配置：打开官网领 key 页 + 开始等剪贴板。
+  // 登录、验证码、创建 key 都在官网由用户自己完成，软件不代操作。
+  const startGuide = (preset: FreeProviderPreset) => {
+    openPreset(preset);
+    if (preset.status === 'retired') return;
+    guideBaseline.current = null;
+    guideFocusSeen.current = false;
+    guideWarned.current = false;
+    setGuide({ preset, phase: 'waiting' });
+    window.open(preset.signupUrl, '_blank', 'noopener');
+    setConn({
+      text: `已打开${preset.name}官网：在网页登录并创建 API key，点复制，`
+        + '然后切回忆链——软件会自动从剪贴板填入并测试连接拉模型。'
+        + '只在等待期间检测剪贴板里像 key 的文本，不上传。',
+    });
+    // 记下开始时剪贴板里已有的 key，免得把旧复制当新 key 填进来
+    void readClipboardKey(preset.id).then((k) => { guideBaseline.current = k; });
+  };
+
+  const fillKeyAndTest = (key: string) => {
+    setGuide((g) => (g ? { ...g, phase: 'filled' } : g));
+    set({ apiKey: key });
+    setConn({ text: '已从剪贴板填入 key，正在测试连接并拉取模型…' });
+    // 等表单状态落定再测，testRef 拿的是最新表单闭包
+    setTimeout(() => void testRef.current(), 120);
+  };
+
+  // 手动兜底：剪贴板自动检测被系统拦时，点按钮读一次（忽略 baseline）
+  const fillFromClipboard = async () => {
+    const presetId = guide?.preset.id
+      ?? FREE_PRESETS.find((x) => x.signupUrl === form?.signupUrl)?.id;
+    const key = await readClipboardKey(presetId);
+    if (!key) {
+      setConn({
+        text: '剪贴板里没认出 key：先在官网复制 key 再点这里，'
+          + '或直接点进密钥框按 Ctrl+V 粘贴（粘贴后也会自动拉取）。',
+        bad: true,
+      });
+      return;
+    }
+    if (key === form?.apiKey.trim()) {
+      setConn({ text: '剪贴板里的 key 和已填的一样，正在重新测试…' });
+      void testRef.current();
+      return;
+    }
+    fillKeyAndTest(key);
+  };
+
   const openEdit = (p: Provider, keep?: Partial<FormState>) => {
     lastSig.current = '';
     setCancelArmed(false);
@@ -196,6 +268,7 @@ export default function ProviderSettings() {
   // 取消永远可点：请求在途也不把用户锁在表单里。在途结果靠序号作废，
   // 保存若已发出仍会落库并以通知如实告知，不会关掉之后新开的表单。
   const closeForm = () => {
+    setGuide(null);
     lastSig.current = '';
     setCancelArmed(false);
     reqSeq.current++;
@@ -373,6 +446,60 @@ export default function ProviderSettings() {
       releaseBusy(tok);
     }
   };
+
+  testRef.current = doTest;
+
+  // 引导等待：轮询 + 窗口聚焦时读剪贴板，认出新复制的 key 就填入测试。
+  // 5 分钟没等到就停（不无限读剪贴板），界面留手动按钮兜底。
+  useEffect(() => {
+    if (!guide || guide.phase !== 'waiting') return;
+    const preset = guide.preset;
+    let stopped = false;
+    const check = async () => {
+      if (stopped) return;
+      let text: string | undefined;
+      try {
+        text = await navigator.clipboard?.readText();
+      } catch {
+        if (!guideWarned.current) {
+          guideWarned.current = true;
+          setConn({
+            text: '系统没让软件读剪贴板：在官网复制 key 后切回来点'
+              + '「从剪贴板填入」，或点进密钥框按 Ctrl+V 粘贴。',
+            bad: true,
+          });
+        }
+        return;
+      }
+      const key = text ? extractApiKey(text, preset.id) : null;
+      if (!key || stopped) return;
+      // 开始引导前就在剪贴板里的旧 key 不算；baseline 读不到时
+      // 只认用户切回来（窗口聚焦）之后读到的，防误填
+      if (guideBaseline.current === null && !guideFocusSeen.current) return;
+      if (key === guideBaseline.current) return;
+      if (key === formStateRef.current?.apiKey.trim()) return;
+      stopped = true;
+      fillKeyAndTest(key);
+    };
+    const onFocus = () => { guideFocusSeen.current = true; void check(); };
+    window.addEventListener('focus', onFocus);
+    const iv = setInterval(() => void check(), 1500);
+    const to = setTimeout(() => {
+      setGuide((g) => (g && g.phase === 'waiting' ? { ...g, phase: 'timeout' } : g));
+      setConn({
+        text: '等了 5 分钟还没检测到复制的 key，已停止检测。'
+          + '复制好后点「从剪贴板填入」，或直接粘贴到密钥框。',
+        bad: true,
+      });
+    }, 5 * 60_000);
+    return () => {
+      stopped = true;
+      window.removeEventListener('focus', onFocus);
+      clearInterval(iv);
+      clearTimeout(to);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [guide?.preset.id, guide?.phase]);
 
   // 填密钥/地址停顿 0.9 秒自动拉取（第三方目录地址由 sidecar 内置解析，
   // 自定义需地址已填）；签名防重复，失败不记签名可改完再拉
@@ -581,17 +708,17 @@ export default function ProviderSettings() {
       )}
       {!form && !offline && (
         <>
-          <div className="mp-sec">免费模型一键添加（官方免费层，各家 key 自己填）</div>
+          <div className="mp-sec">免费模型一键配置（官方免费层）</div>
           <div className="mp-chips">
             {FREE_PRESETS.map((preset) => (
               <button key={preset.id} className="chip-btn"
                 title={`${preset.quotaNote}。${preset.keyNote}${preset.privacyNote ? '。' + preset.privacyNote : ''}`}
-                onClick={() => openPreset(preset)}>
+                onClick={() => startGuide(preset)}>
                 {preset.name}{s.providers.some((p) => p.id === preset.id || (preset.aliases ?? []).includes(p.id)) ? ' ✓' : ''}
               </button>
             ))}
           </div>
-          <p className="mp-intro">多源容灾：添加多家免费模型后，在工具箱（Ctrl+K）勾选备用模型，主模型限流/故障自动切换。免费额度由各提供商提供，可能调整。</p>
+          <p className="mp-intro">点一家：自动打开官网领 key 页，你登录创建并复制 key，切回软件会自动填入、测试连接、拉取模型，最后点保存。key 是你自己的、只存本机。多源容灾：添加多家后在工具箱（Ctrl+K）勾选备用模型，主模型限流/故障自动切换。免费额度由各提供商提供，可能调整。</p>
         </>
       )}
       {!form && !offline && (
@@ -741,12 +868,27 @@ export default function ProviderSettings() {
               onClick={() => void doFetch()}
             >{busy === 'fetch' ? '正在拉取…' : '拉取模型列表'}</button>
           </div>
+          {form.signupUrl && (
+            <div className="fetch-row">
+              <button
+                className="btn-black" type="button"
+                onClick={() => {
+                  const preset = FREE_PRESETS.find(
+                    (x) => x.signupUrl === form.signupUrl);
+                  if (preset) startGuide(preset);
+                  else window.open(form.signupUrl, '_blank', 'noopener');
+                }}
+              >{guide?.phase === 'waiting'
+                ? '等待复制 key…（官网已打开）'
+                : '一键配置：打开官网领 key'}</button>
+              <button
+                className="btn-line" type="button" disabled={busy !== null}
+                onClick={() => void fillFromClipboard()}
+              >从剪贴板填入</button>
+            </div>
+          )}
           <div className={`mp-conn${conn?.bad ? ' bad' : ''}`}>
             {conn?.text ?? '填入 API 密钥后会自动拉取模型，也可以点「测试连接」先验密钥'}
-            {form.signupUrl && (
-              <> <a href={form.signupUrl} target="_blank" rel="noreferrer noopener">
-                打开官网申请/查看 key</a></>
-            )}
           </div>
           {form.fetched && (
             <div className="mp-fetched">

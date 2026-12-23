@@ -1,12 +1,12 @@
 {
-  "version": "0.3.55",
-  "packageUrl": "package-0.3.55.json",
-  "sha256": "8c185bcfd91057353408adf1bde0cae122a1ef8a2bad246a1e14ddbc3f70426e",
-  "notes": "可靠性深挖：协同组队/记忆检索/免费模型容灾",
+  "version": "0.3.56",
+  "packageUrl": "package-0.3.56.json",
+  "sha256": "f587fc9cb42448d97f613deb9a87cafcb6469f470df72508e7af11d0840703fc",
+  "notes": "免费模型引导式一键配置：打开官网领key后剪贴板自动填入测试拉模型",
   "installer": {
     "version": "0.3.55",
     "url": "https://github.com/zhangxuelin-91/memchain/releases/download/v0.3.55/MemChain_0.3.55_x64-setup.exe",
-    "notes": "忆链 MemChain 0.3.55 Windows 安装包",
+    "notes": "0.3.55 可靠性深挖：协同组队/记忆检索/免费模型容灾，需重装",
     "sha256": "8a0f56a06f9c0e0fd60230bd0d347bbee662c535b0567dfe8ba63e3b2319a918"
   }
 }

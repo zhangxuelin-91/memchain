@@ -165,5 +165,27 @@ for (let i = 0; i < 31; i++) {
 check('检查点满 30 拒绝保存', ckOk === 30 && tools.loadCheckpoints().length === 30);
 store.clear();
 
+// 引导式一键配置：剪贴板 key 识别（整页文字里挑、单 token 兜底、乱文本拒绝）
+check('剪贴板整页文字挑 OpenRouter key',
+  free.extractApiKey('Your API key is sk-or-v1-abc123XYZ_456def789ghi please copy', 'openrouter')
+    === 'sk-or-v1-abc123XYZ_456def789ghi');
+check('剪贴板挑 Groq/Gemini key',
+  free.extractApiKey('gsk_1234567890abcdefghij', 'groq') === 'gsk_1234567890abcdefghij'
+  && free.extractApiKey('key: AIzaSyA1234567890abcdefghijklmnopqrstu', 'google')
+    === 'AIzaSyA1234567890abcdefghijklmnopqrstu');
+check('硅基流动 sk- 识别且不误认 sk-or',
+  free.extractApiKey('sk-1234567890abcdefghijklmnopqrstuv', 'siliconflow')
+    === 'sk-1234567890abcdefghijklmnopqrstuv'
+  && free.extractApiKey('sk-or-v1-abc123XYZ_456def789ghi', 'siliconflow')
+    === 'sk-or-v1-abc123XYZ_456def789ghi');
+check('无固定前缀单 token 兜底（Cloudflare）',
+  free.extractApiKey('  Ab1Cd2Ef3Gh4Ij5Kl6Mn7Op8Qr9St0Uv  ', 'cloudflare-workers-ai')
+    === 'Ab1Cd2Ef3Gh4Ij5Kl6Mn7Op8Qr9St0Uv');
+check('乱文本/网址/短串不误填',
+  free.extractApiKey('今天天气不错我们去吃饭吧', 'groq') === null
+  && free.extractApiKey('https://console.groq.com/keys', 'groq') === null
+  && free.extractApiKey('abc123', 'groq') === null
+  && free.extractApiKey('', 'groq') === null);
+
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);
