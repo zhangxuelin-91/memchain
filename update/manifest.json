@@ -4,9 +4,9 @@
   "sha256": "8c185bcfd91057353408adf1bde0cae122a1ef8a2bad246a1e14ddbc3f70426e",
   "notes": "可靠性深挖：协同组队/记忆检索/免费模型容灾",
   "installer": {
-    "version": "0.3.53",
-    "url": "https://github.com/zhangxuelin-91/memchain/releases/download/v0.3.53/MemChain_0.3.53_x64-setup.exe",
-    "notes": "0.3.53 局域网协同与树形控制台，需重装",
-    "sha256": "207278d91696c3a0efafbbfd3fdbcf92b8d6cec8868c96edc31a0fee99302e12"
+    "version": "0.3.55",
+    "url": "https://github.com/zhangxuelin-91/memchain/releases/download/v0.3.55/MemChain_0.3.55_x64-setup.exe",
+    "notes": "忆链 MemChain 0.3.55 Windows 安装包",
+    "sha256": "8a0f56a06f9c0e0fd60230bd0d347bbee662c535b0567dfe8ba63e3b2319a918"
   }
 }
