@@ -59,6 +59,11 @@ export default function InstallerUpdateDialog({ installer, current, onLater, onN
           覆盖安装即可，对话和记忆数据都保留。
         </p>
         {installer.notes && <p className="installer-notes">{installer.notes}</p>}
+        {busy && (
+          <p className="installer-desc" role="status">
+            正在下载安装包，下载完成会自动启动安装；这期间不要关闭软件。
+          </p>
+        )}
         {failed && <p className="installer-failed" role="alert">{failed}</p>}
         {failed && (
           <p style={{ marginTop: 10 }}>

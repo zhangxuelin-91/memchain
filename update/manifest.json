@@ -1,8 +1,8 @@
 {
-  "version": "0.3.37",
-  "packageUrl": "package-0.3.37.json",
-  "sha256": "8869c6d6bc48457ecf05b572e20f3c9ea690ae3f207a6b342ab4a2e319c750d8",
-  "notes": "反人类排查修复/tests迁Rust JS清零",
+  "version": "0.3.38",
+  "packageUrl": "package-0.3.38.json",
+  "sha256": "1fdd3f1c7ff99949d9735954e5c7a42933c3eb16716da18a1530f7da498d005e",
+  "notes": "auth/embed/数据路由tests迁Rust+反人类排查",
   "installer": {
     "version": "0.3.34",
     "url": "https://github.com/zhangxuelin-91/memchain/releases/download/v0.3.34/MemChain_0.3.34_x64-setup.exe",

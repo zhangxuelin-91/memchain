@@ -122,7 +122,7 @@ cd sidecar && node server.mjs        # http://127.0.0.1:17890
 
 ## 2026-12-22 功能补全
 - 检索改进：查询理解（同义词扩展/问句套话剥离）、值约束（X开头/结尾/包含）、实体-属性结构加权、精确子串+字段权重、哈希向量权重修正、文档索引缓存。难版 100 题复测：hybrid Acc@1 94%（昨晚 68%）、反查 88%（36%）、Recall@5 100%、均延迟约 9ms；纯 BM25 对照 70%/反查 40%。脚本 tests/bench-hard.mjs。
-- 真 embedding 接口：配置 MEMCHAIN_EMBEDDING_PROVIDER + MEMCHAIN_EMBEDDING_MODEL 后走提供商 OpenAI 兼容 /embeddings（密钥走凭据文件），未配置/失败降级本地哈希并如实标注 vecSrc；mock 实测 tests/embed-mock-test.mjs。无真实密钥，未声称真向量已通。
+- 真 embedding 接口：配置 MEMCHAIN_EMBEDDING_PROVIDER + MEMCHAIN_EMBEDDING_MODEL 后走提供商 OpenAI 兼容 /embeddings（密钥走凭据文件），未配置/失败降级本地哈希并如实标注 vecSrc；mock 实测 memchain-core/tests/embed_mock.rs。无真实密钥，未声称真向量已通。
 - Rust 核心接入运行软件：memchain-core CLI（stdin/stdout JSON 行协议，cargo test 28/28）；sidecar 文件 list/read/write 与 exec 优先走 Rust 核心沙箱（符号链接逃逸拦截），无二进制时 JS 降级，health.core 如实标注，响应 engine:"rust-core"。Tauri 打包随包 core/memchain-core.exe，CI 先构建核心。
 - SMTP 配置入口：设置 → 账号 → 发信通道，填 SMTP 服务器/发信邮箱/授权码保存（授权码只存 data/credentials.json 0600，不回显、不进 DB），可发测试邮件；环境变量 MEMCHAIN_SMTP_* 仍优先。未填真实授权码前不声称真发信已通。
 - 真实厂商模型：链路与报错就绪，待用户在设置 → 模型填真实密钥后实测。

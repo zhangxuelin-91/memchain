@@ -25,7 +25,7 @@ const ICONS: Record<SettingsSection, React.ReactNode> = {
   ),
   permissions: (
     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8">
-      <path d="M20 12a8 8 0 1 1-2.3-5.6M20 3v4h-4" />
+      <path d="M12 3l7 3v6c0 4.5-3 7.5-7 9-4-1.5-7-4.5-7-9V6z" /><path d="M9 12l2 2 4-4" />
     </svg>
   ),
   plugins: (

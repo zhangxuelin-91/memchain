@@ -123,7 +123,10 @@ function ScopePanel({ kind, sessionId, title, onClose }: {
     if (toggle(name)) setManual('');
   };
   useEscape(() => {
-    if (query) { setQuery(''); return; }
+    const ae = document.activeElement as HTMLElement | null;
+    // 在手动添加框里按 Esc 只失焦，不关面板丢掉已填名称
+    if (ae?.dataset.scopeManual) { ae.blur(); return; }
+    if (query && ae?.dataset.scopeSearch) { setQuery(''); return; }
     onClose();
   }, { capture: true });
   const label = kind === 'mcp' ? 'MCP' : 'Skill';
@@ -137,7 +140,7 @@ function ScopePanel({ kind, sessionId, title, onClose }: {
           {kind === 'skills' ? '列表最多显示 25 个，搜索缩小范围。' : ''}
         </p>
         <input
-          className="scope-search" value={query} autoFocus
+          className="scope-search" value={query} autoFocus data-scope-search="1"
           placeholder={`搜索 ${label}…`}
           onChange={(e) => setQuery(e.target.value)}
         />
@@ -169,7 +172,7 @@ function ScopePanel({ kind, sessionId, title, onClose }: {
             </div>}
         <div style={{ display: 'flex', gap: 8, marginTop: 12 }}>
           <input
-            value={manual} placeholder="手动添加名称"
+            value={manual} placeholder="手动添加名称" data-scope-manual="1"
             style={{ flex: 1 }}
             onChange={(e) => setManual(e.target.value)}
             onKeyDown={(e) => {
@@ -283,7 +286,7 @@ function UpdateRows() {
       <div className="set-row">
         <div className="info"><b>更新通道</b><p>调试：10 秒轮询实时更新；正式：30 分钟轮询</p></div>
         <select
-          className="model-sel" value={channel} disabled={channelBusy}
+          className="model-sel" aria-label="更新通道" value={channel} disabled={channelBusy}
           onChange={(e) => {
             const prev = channel;
             const next = e.target.value;
@@ -313,7 +316,8 @@ function UpdateRows() {
               if (e.key === 'Enter' && !e.nativeEvent.isComposing) saveRepo();
             }}
           />
-          <button className="btn btn-line" disabled={repoBusy} onClick={saveRepo}>
+          <button className="btn btn-line" disabled={repoBusy || !repo.trim()}
+            title={!repo.trim() ? '先填用户名/仓库名再保存' : undefined} onClick={saveRepo}>
             {repoBusy ? '保存中…' : '保存'}
           </button>
         </span>
@@ -619,7 +623,7 @@ export default function App() {
         <div className="set-group">常规</div>
         <div className="set-row">
           <div className="info"><b>界面语言</b><p>偏好保存在本机；界面文案当前为简体中文，选 English 暂不切换界面语言</p></div>
-          <select className="model-sel" value={s.prefs.language}
+          <select className="model-sel" aria-label="界面语言" value={s.prefs.language}
             onChange={(e) => s.setPref('language', e.target.value as 'zh-CN' | 'en')}>
             <option value="zh-CN">简体中文</option>
             <option value="en">English（界面暂为简体中文）</option>
@@ -627,7 +631,7 @@ export default function App() {
         </div>
         <div className="set-row">
           <div className="info"><b>发送快捷键</b><p>输入框内立即生效</p></div>
-          <select className="model-sel" value={s.prefs.sendKey}
+          <select className="model-sel" aria-label="发送快捷键" value={s.prefs.sendKey}
             onChange={(e) => s.setPref('sendKey', e.target.value as 'enter' | 'ctrl-enter')}>
             <option value="enter">Enter 发送</option>
             <option value="ctrl-enter">Ctrl+Enter 发送</option>
@@ -643,7 +647,7 @@ export default function App() {
         </div>
         <div className="set-row">
           <div className="info"><b>遥测</b><p>偏好先保存；当前版本不上传遥测，此项暂未接入执行</p></div>
-          <select className="model-sel" value={s.prefs.telemetry}
+          <select className="model-sel" aria-label="遥测" value={s.prefs.telemetry}
             onChange={(e) => s.setPref('telemetry', e.target.value as 'feedback' | 'disabled')}>
             <option value="feedback">仅反馈时</option>
             <option value="disabled">完全关闭</option>
@@ -681,7 +685,7 @@ export default function App() {
         <div className="set-group">沙箱与审批</div>
         <div className="set-row">
           <div className="info"><b>沙箱模式</b><p>决定能碰哪里，与上方三档一一对应</p></div>
-          <select className="model-sel"
+          <select className="model-sel" aria-label="沙箱模式"
             value={s.permission === 'view' ? 'read-only'
               : s.permission === 'full' ? 'danger-full-access' : 'workspace-write'}
             onChange={(e) => {
@@ -696,7 +700,7 @@ export default function App() {
         </div>
         <div className="set-row">
           <div className="info"><b>审批策略</b><p>危险动作前询问，或从不询问（偏好存本机）</p></div>
-          <select className="model-sel" value={s.prefs.approval}
+          <select className="model-sel" aria-label="审批策略" value={s.prefs.approval}
             onChange={(e) => s.setPref('approval', e.target.value as 'ask' | 'never')}>
             <option value="ask">询问</option>
             <option value="never">从不询问</option>
@@ -741,7 +745,7 @@ export default function App() {
         </div>
         <div className="set-row">
           <div className="info"><b>搜索提供方</b></div>
-          <select className="model-sel" value={s.prefs.webSearchProvider}
+          <select className="model-sel" aria-label="搜索提供方" value={s.prefs.webSearchProvider}
             onChange={(e) => s.setPref('webSearchProvider', e.target.value)}>
             <option value="deepseek">DeepSeek</option>
             <option value="exa">Exa</option>
@@ -770,7 +774,7 @@ export default function App() {
         </div>
         <div className="set-row">
           <div className="info"><b>回收顺序</b><p>空间不足时先舍弃谁；偏好先保存，暂未接入执行</p></div>
-          <select className="model-sel" value={s.prefs.memoryRecycle}
+          <select className="model-sel" aria-label="回收顺序" value={s.prefs.memoryRecycle}
             onChange={(e) => s.setPref('memoryRecycle',
               e.target.value as 'rag-first' | 'oldest-first')}>
             <option value="rag-first">先清 RAG 片段（推荐）</option>
@@ -833,8 +837,10 @@ export default function App() {
         <div className="spacer" data-tauri-drag-region="" />
         <button
           className="pill" id="modelPill"
+          aria-label={s.multi.enabled ? '多智能体协同设置' : '选择模型'}
           title={s.multi.enabled ? '多智能体协同已开启，点开调整'
-            : s.conn === 'online' ? '选择模型' : '本地服务未连接'}
+            : s.conn === 'online' ? '选择模型'
+            : '本地服务未连接，点开可先看模型配置'}
           onClick={() => {
             if (s.multi.enabled) s.setPanel('multi');
             else { s.setSettingsSection('models'); s.setSettingsOpen(true); }
@@ -930,6 +936,7 @@ export default function App() {
         />
         <section id="center">
           <ChatView
+            key={session?.id ?? 'none'}
             messages={session?.messages ?? []}
             ctx={ctx}
             onMessageAction={(i, action) => {
@@ -1283,6 +1290,7 @@ export default function App() {
       {tableId && (
         <NodeTableModal
           nodes={nodes}
+          loading={!!session && !session.loaded}
           title={s.sessions.find((x) => x.id === tableId)?.title}
           onClose={() => setTableId(null)}
         />
@@ -1403,6 +1411,12 @@ export default function App() {
                   </div>
                 ))
                 : <div className="empty">暂无记忆节点，先在成员对话里聊几句</div>}
+              {sharePanel.sharedNodes.length > 50 && (
+                <p style={{ color: 'var(--muted)', fontSize: 12.5 }}>
+                  只列前 50 个，其余 {sharePanel.sharedNodes.length - 50} 个
+                  在各成员对话的记忆栏里看。
+                </p>
+              )}
               <div className="mc-btns">
                 <button className="mc-cancel" style={{ color: '#c62f3b' }}
                   onClick={() => {

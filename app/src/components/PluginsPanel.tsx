@@ -82,7 +82,11 @@ function PluginsTab() {
   const [cat, setCat] = useState('全部');
   const [query, setQuery] = useState('');
   const [addMode, setAddMode] = useState<'npm' | 'git' | 'local' | 'tarball'>('npm');
-  const [spec, setSpec] = useState('');
+  const [specs, setSpecs] = useState<{ npm: string; git: string }>({ npm: '', git: '' });
+  const spec = addMode === 'git' ? specs.git : specs.npm;
+  const setSpec = (v: string) => setSpecs((prev) => ({
+    ...prev, [addMode === 'git' ? 'git' : 'npm']: v,
+  }));
   const [scopeDraft, setScopeDraft] = useState<Record<string, string>>({});
   // 正在真下载安装的 spec（发现页/添加页按钮显示「下载安装中…」）
   const [installing, setInstalling] = useState<string | null>(null);
@@ -165,7 +169,9 @@ function PluginsTab() {
       showNotice(
         `插件 ${r.name}${r.version ? ` v${r.version}` : ''} 已下载安装并启用`
         + `（${bits.join('，')}）`);
-      setSpec((cur) => (cur.trim() === v ? '' : cur));
+      // 只清掉刚装的那个 spec，下载期间新打的内容不误删
+      setSpecs((prev) => (prev[kind].trim() === v
+        ? { ...prev, [kind]: '' } : prev));
       setSub('installed');
     } catch (e) {
       setError(`安装失败：${errText(e)}`);
@@ -331,6 +337,7 @@ function PluginsTab() {
             >{label}</button>
           ))}
       </div>
+      {error && <div className="form-err" role="alert">{error}</div>}
       <div className="plug-page" hidden={sub !== 'installed'}>
         <PluginProfileSection plugins={plugins} />
       </div>
@@ -432,7 +439,7 @@ function PluginsTab() {
                 )}
                 <div style={{ display: 'flex', gap: 8, marginTop: 8 }}>
                   <input
-                    style={{ flex: 1 }} disabled={busy}
+                    style={{ flex: 1, minWidth: 0 }} disabled={busy}
                     aria-label={`${p.name} 作用域`}
                     placeholder="收窄作用域：填对话 id（逗号分隔），留空保存 = 全部对话"
                     value={scopeDraft[p.name] ?? (p.scope?.join(', ') ?? '')}
@@ -487,6 +494,8 @@ function PluginsTab() {
                   </div>
                   <button
                     className="chip-btn" disabled={busy || installedNames.has(d.name)}
+                    title={installedNames.has(d.name)
+                      ? '已安装，在「已安装」里启停或卸载' : undefined}
                     onClick={() => void installFrom('npm', d.name, d.cat)}
                   >{installedNames.has(d.name) ? '已安装'
                     : installing === d.name ? '下载安装中…' : '安装'}</button>
@@ -522,7 +531,7 @@ function PluginsTab() {
             {(addMode === 'npm' || addMode === 'git') && (
               <div style={{ display: 'flex', gap: 8 }}>
                 <input
-                  style={{ flex: 1 }} value={spec}
+                  style={{ flex: 1, minWidth: 0 }} value={spec}
                   placeholder={ADD_META[addMode][1]}
                   onChange={(e) => setSpec(e.target.value)}
                   onKeyDown={(e) => {
@@ -618,7 +627,6 @@ function PluginsTab() {
           if (f) void importTarball(f);
         }}
       />
-      {error && <div className="form-err" role="alert">{error}</div>}
     </div>
   );
 }
@@ -877,7 +885,7 @@ function PluginProfileSection({ plugins }: { plugins: PluginInfo[] | null }) {
                     }
                     setConfirmReload(false);
                     setResult(null);
-                    void load();
+                    void runProfile(load);
                   }}
                 >{confirmReload && dirty
                   ? '放弃改动并重新读取' : '重新读取'}</button>
@@ -905,6 +913,7 @@ function SkillsTab() {
   const [query, setQuery] = useState('');
   const [path, setPath] = useState('');
   const [busy, setBusy] = useState(false);
+  const [busyKind, setBusyKind] = useState<'detect' | 'import' | null>(null);
   const [error, setError] = useState<string | null>(null);
   const busyRef = useRef(false);
 
@@ -912,6 +921,7 @@ function SkillsTab() {
     if (busyRef.current) return;
     busyRef.current = true;
     setBusy(true);
+    setBusyKind('detect');
     try {
       const r = await api.detectSkills();
       setSkills(r.skills);
@@ -922,6 +932,7 @@ function SkillsTab() {
     } finally {
       busyRef.current = false;
       setBusy(false);
+      setBusyKind(null);
     }
   }, []);
   useEffect(() => { void detect(); }, [detect]);
@@ -931,6 +942,7 @@ function SkillsTab() {
     if (!path.trim()) { setError('先填 Skill 路径（单个 Skill 文件夹或装有多个 Skill 的目录）。'); return; }
     busyRef.current = true;
     setBusy(true);
+    setBusyKind('import');
     setError(null);
     try {
       const found = await api.importSkills(path.trim());
@@ -950,6 +962,7 @@ function SkillsTab() {
     } finally {
       busyRef.current = false;
       setBusy(false);
+      setBusyKind(null);
     }
   };
 
@@ -972,6 +985,7 @@ function SkillsTab() {
           onKeyDown={(e) => { if (e.key === 'Escape') setQuery(''); }}
         />
       </div>
+      {error && <div className="form-err" role="alert">{error}</div>}
       {skills === null && !error && <p className="mp-intro">正在检测本机 Skill…</p>}
       {skills !== null && visible.length === 0 && (
         <div className="empty"><div className="ring-lg" />
@@ -994,20 +1008,19 @@ function SkillsTab() {
       <div className="mp-field">
         <div style={{ display: 'flex', gap: 8 }}>
           <input
-            style={{ flex: 1 }} value={path}
+            style={{ flex: 1, minWidth: 0 }} value={path}
             placeholder="如 D:\skills\my-skill 或 /home/you/skills"
             onChange={(e) => setPath(e.target.value)}
             onKeyDown={(e) => { if (e.key === 'Enter' && !e.nativeEvent.isComposing) void importPath(); }}
           />
           <button className="btn-line" disabled={busy} onClick={() => void importPath()}>
-            {busy ? '处理中…' : '导入'}
+            {busyKind === 'import' ? '导入中…' : '导入'}
           </button>
           <button className="btn-line" disabled={busy} onClick={() => void detect()}>
-            重新检测
+            {busyKind === 'detect' ? '检测中…' : '重新检测'}
           </button>
         </div>
       </div>
-      {error && <div className="form-err" role="alert">{error}</div>}
     </div>
   );
 }
@@ -1017,15 +1030,24 @@ interface McpDraft extends McpServer {
   envText: string;
 }
 
+const quoteArg = (a: string) => (/\s/.test(a) ? `"${a}"` : a);
+const splitArgs = (v: string): string[] => {
+  // 支持双引号包住带空格的路径：-y "D:\\my dir\\server.js"
+  const out: string[] = [];
+  const re = /"([^"]*)"|'([^']*)'|(\S+)/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(v)) !== null) out.push(m[1] ?? m[2] ?? m[3]);
+  return out;
+};
 const toDraft = (sv: McpServer): McpDraft => ({
   ...sv,
-  argsText: sv.args.join(' '),
+  argsText: sv.args.map(quoteArg).join(' '),
   envText: Object.entries(sv.env).map(([k, v]) => `${k}=${v}`).join('\n'),
 });
 const fromDraft = (d: McpDraft): McpServer => ({
   name: d.name.trim(),
   command: d.command.trim(),
-  args: d.argsText.split(/\s+/).map((x) => x.trim()).filter(Boolean),
+  args: splitArgs(d.argsText),
   env: Object.fromEntries(
     d.envText.split('\n').map((line) => line.trim()).filter(Boolean)
       .map((line) => {
@@ -1064,8 +1086,16 @@ function McpTab() {
   }, []);
   useEffect(() => { void refresh(); }, [refresh]);
 
-  const patch = (i: number, p: Partial<McpDraft>) =>
+  const patch = (i: number, p: Partial<McpDraft>) => {
     setDrafts((prev) => (prev ? prev.map((d, j) => (j === i ? { ...d, ...p } : d)) : prev));
+    // 改过配置后旧测试结果作废，不拿旧成功冒充新配置已通
+    setTestResult((prev) => {
+      if (!(i in prev)) return prev;
+      const next = { ...prev };
+      delete next[i];
+      return next;
+    });
+  };
 
   const save = async () => {
     if (!drafts || busyRef.current) return;
@@ -1147,6 +1177,7 @@ function McpTab() {
         MCP 服务器配置保存在本地服务里；「测试连接」会真启动命令做握手。
         环境变量已存的值只显示尾号，改动时填新值。
       </p>
+      {error && <div className="form-err" role="alert">{error}</div>}
       {drafts === null && !error && <p className="mp-intro">正在读取 MCP 配置…</p>}
       {drafts?.length === 0 && (
         <div className="empty"><div className="ring-lg" />还没有 MCP 服务器</div>
@@ -1173,7 +1204,7 @@ function McpTab() {
               onChange={(e) => patch(i, { command: e.target.value })} />
           </div>
           <div className="mp-field">
-            <label>参数（空格分隔）</label>
+            <label>参数（空格分隔，带空格的路径用双引号包住）</label>
             <input value={d.argsText} placeholder="-y @modelcontextprotocol/server-filesystem ."
               onChange={(e) => patch(i, { argsText: e.target.value })} />
           </div>
@@ -1223,7 +1254,6 @@ function McpTab() {
         onClick={() => setDrafts((prev) => [...(prev ?? []),
           toDraft({ name: '', command: '', args: [], env: {} })])}
       >＋ 添加 MCP 服务器</button>
-      {error && <div className="form-err" role="alert">{error}</div>}
       <div className="mp-foot">
         <button
           className="btn-black" disabled={busy || drafts === null}

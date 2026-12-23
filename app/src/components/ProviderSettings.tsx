@@ -143,8 +143,8 @@ export default function ProviderSettings() {
       const models = await api.fetchModels({
         // 表单填了地址/密钥就按表单试拉；都没填且在编辑已有提供商，
         // 用已存配置拉（密钥在 sidecar 凭据文件里，界面拿不到也不需要）
-        baseUrl: form.baseUrl || undefined,
-        apiKey: form.apiKey || undefined,
+        baseUrl: form.baseUrl.trim() || undefined,
+        apiKey: form.apiKey.trim() || undefined,
         // 始终带 providerId：目录地址/已存密钥由 sidecar 解析，
         // 表单填了地址/密钥则优先用表单值试
         providerId: formId || undefined,
@@ -181,8 +181,8 @@ export default function ProviderSettings() {
     setConn({ text: '正在测试连接（真发请求验密钥和地址）…' });
     try {
       const r = await api.testProvider({
-        baseUrl: form.baseUrl || undefined,
-        apiKey: form.apiKey || undefined,
+        baseUrl: form.baseUrl.trim() || undefined,
+        apiKey: form.apiKey.trim() || undefined,
         providerId: formId || undefined,
       });
       if (stale()) return;
@@ -263,9 +263,9 @@ export default function ProviderSettings() {
       const r = await api.saveProvider({
         id,
         name: form.name.trim() || id,
-        baseUrl: form.baseUrl,
+        baseUrl: form.baseUrl.trim(),
         models,
-        apiKey: form.apiKey,
+        apiKey: form.apiKey.trim(),
         custom: form.mode === 'custom',
       });
       await s.refreshProviders();
@@ -282,6 +282,7 @@ export default function ProviderSettings() {
   };
 
   const doDelete = async (id: string) => {
+    const wasCurrent = s.modelId?.startsWith(`${id} / `);
     const tok = claimBusy();
     if (!tok) { s.showNotice('正在处理上一项操作，稍候再删除'); return; }
     setBusy('delete');
@@ -289,7 +290,8 @@ export default function ProviderSettings() {
       await api.deleteProvider(id);
       await s.refreshProviders();
       if (form?.editingId === id) setForm(null);
-      s.showNotice(`已删除 ${id}，其配置和存储的 API 密钥已移除`);
+      s.showNotice(`已删除 ${id}，其配置和存储的 API 密钥已移除`
+        + (wasCurrent ? '；它正是当前模型，已切回未选模型，重新选一个再对话' : ''));
     } catch (e) {
       s.showNotice(`删除失败：${errText(e)}`);
     } finally {
@@ -419,7 +421,7 @@ export default function ProviderSettings() {
                 <input
                   value={form.customId} disabled={!!form.editingId}
                   placeholder="my-relay"
-                  onChange={(e) => set({ customId: e.target.value })}
+                  onChange={(e) => set({ customId: e.target.value.toLowerCase() })}
                 />
               </div>
               <div className="mp-field">
@@ -559,7 +561,9 @@ export default function ProviderSettings() {
       {deleteId && (
         <div className="mc-dlg" onClick={() => busy === null && setDeleteId(null)}>
           <div className="mc-card" onClick={(e) => e.stopPropagation()}>
-            <h3>删除 {deleteId}？会移除其配置和存储的 API 密钥。</h3>
+            <h3>删除 {deleteId}？会移除其配置和存储的 API 密钥。
+              {s.modelId?.startsWith(`${deleteId} / `)
+                ? '它正是当前模型，删后需重新选模型。' : ''}</h3>
             <div className="mc-btns">
               <button
                 className="mc-cancel" disabled={busy !== null}

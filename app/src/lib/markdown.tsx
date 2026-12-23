@@ -53,7 +53,7 @@ function renderInline(text: string, keyPrefix: string): ReactNode[] {
     } else if (italic1 !== undefined || italic2 !== undefined) {
       out.push(<em key={key}>{renderInline(italic1 ?? italic2, key)}</em>);
     } else if (bare !== undefined) {
-      const href = bare.replace(/[，。；、]+$/, '');
+      const href = bare.replace(/[，。；、.!?]+$/, '');
       out.push(
         <a key={key} href={href} target="_blank" rel="noreferrer noopener">{href}</a>,
       );
@@ -66,7 +66,7 @@ function renderInline(text: string, keyPrefix: string): ReactNode[] {
   return out;
 }
 
-interface ListItem { depth: number; ordered: boolean; text: string; checked?: boolean }
+interface ListItem { depth: number; ordered: boolean; text: string; checked?: boolean; num?: number }
 
 function renderList(items: ListItem[], keyPrefix: string): ReactNode {
   // 按 depth 递归分组：同层同类（有序/无序）合成一个列表
@@ -76,6 +76,7 @@ function renderList(items: ListItem[], keyPrefix: string): ReactNode {
     while (i < items.length && items[i].depth >= depth) {
       if (items[i].depth > depth) break;
       const ordered = items[i].ordered;
+      const startNum = items[i].num;
       const lis: ReactNode[] = [];
       while (i < items.length && items[i].depth === depth
         && items[i].ordered === ordered) {
@@ -98,7 +99,7 @@ function renderList(items: ListItem[], keyPrefix: string): ReactNode {
         );
       }
       nodes.push(ordered
-        ? <ol key={`${keyPrefix}-ol${i}`}>{lis}</ol>
+        ? <ol key={`${keyPrefix}-ol${i}`} start={startNum}>{lis}</ol>
         : <ul key={`${keyPrefix}-ul${i}`}>{lis}</ul>);
     }
     return [nodes, i];
@@ -155,7 +156,7 @@ export function Markdown({ text }: { text: string }): ReactNode {
       const Tag = `h${Math.min(level + 2, 6)}` as 'h3' | 'h4' | 'h5' | 'h6';
       blocks.push(
         <Tag className={`md-h md-h${level}`} key={key()}>
-          {renderInline(heading[2].trim(), key())}
+          {renderInline(heading[2].trim().replace(/\s+#+$/, ''), key())}
         </Tag>,
       );
       i++;
@@ -226,6 +227,7 @@ export function Markdown({ text }: { text: string }): ReactNode {
         items.push({
           depth: Math.floor(mm[1].replace(/\t/g, '  ').length / 2),
           ordered: /\d/.test(mm[2]), text: body, checked,
+          num: /\d/.test(mm[2]) ? parseInt(mm[2], 10) : undefined,
         });
         i++;
       }

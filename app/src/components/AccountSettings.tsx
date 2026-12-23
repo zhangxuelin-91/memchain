@@ -29,6 +29,9 @@ export default function AccountSettings() {
   const [confirmClear, setConfirmClear] = useState(false);
   const [mailLoadError, setMailLoadError] = useState<string | null>(null);
   const [sendingCode, setSendingCode] = useState(false);
+  const [showPassword, setShowPassword] = useState(false);
+  const passwordRef = useRef<HTMLInputElement>(null);
+  const codeRef = useRef<HTMLInputElement>(null);
   const [codeEmail, setCodeEmail] = useState('');
   const [mailLoading, setMailLoading] = useState(false);
   const mailBusyRef = useRef(false);
@@ -139,7 +142,8 @@ export default function AccountSettings() {
       setMailError('发信邮箱格式不对。');
       return;
     }
-    if (!mailPass && !(mail?.configured && mail.user === mailUser.trim())) {
+    if (!mailPass && !(mail?.configured
+      && mail.user.toLowerCase() === mailUser.trim().toLowerCase())) {
       setMailError('填授权码（不是邮箱登录密码，在 QQ 邮箱设置里生成）。');
       return;
     }
@@ -169,7 +173,7 @@ export default function AccountSettings() {
       setMailError('发信邮箱格式不对，先改对再发测试邮件。');
       return;
     }
-    if (mailPass.trim() || (mail && user !== mail.user)) {
+    if (mailPass.trim() || (mail && user !== mail.user.toLowerCase())) {
       setMailError('发信配置有未保存的改动：先点「保存发信配置」，再发测试邮件，'
         + '不然测的是旧配置。');
       return;
@@ -232,14 +236,19 @@ export default function AccountSettings() {
               placeholder="you@example.com"
               onChange={(e) => setEmail(e.target.value)}
               onKeyDown={(e) => {
-                if (e.key === 'Enter' && !e.nativeEvent.isComposing) void submit();
+                if (e.key !== 'Enter' || e.nativeEvent.isComposing) return;
+                // 密码还没填时回车先跳到密码框，不直接报错
+                if (!password) passwordRef.current?.focus();
+                else void submit();
               }}
             />
           </div>
           <div className="mp-field">
             <label>密码（至少 6 位）</label>
+            <div style={{ display: 'flex', gap: 8 }}>
             <input
-              type="password" value={password}
+              ref={passwordRef} style={{ flex: 1, minWidth: 0 }}
+              type={showPassword ? 'text' : 'password'} value={password}
               autoComplete={mode === 'register' ? 'new-password' : 'current-password'}
               placeholder="输入密码"
               onChange={(e) => setPassword(e.target.value)}
@@ -247,6 +256,11 @@ export default function AccountSettings() {
                 if (e.key === 'Enter' && !e.nativeEvent.isComposing) void submit();
               }}
             />
+            <button
+              className="btn-line" type="button" aria-pressed={showPassword}
+              onClick={() => setShowPassword((v) => !v)}
+            >{showPassword ? '隐藏' : '显示'}</button>
+            </div>
           </div>
           {mode === 'register' && (
             <>
@@ -257,7 +271,9 @@ export default function AccountSettings() {
                   placeholder="再输一次密码"
                   onChange={(e) => setPassword2(e.target.value)}
                   onKeyDown={(e) => {
-                    if (e.key === 'Enter' && !e.nativeEvent.isComposing) void submit();
+                    if (e.key !== 'Enter' || e.nativeEvent.isComposing) return;
+                    if (!code) codeRef.current?.focus();
+                    else void submit();
                   }}
                 />
               </div>
@@ -265,7 +281,8 @@ export default function AccountSettings() {
                 <label>邮箱验证码</label>
                 <div style={{ display: 'flex', gap: 8 }}>
                   <input
-                    value={code} inputMode="numeric" style={{ flex: 1 }}
+                    ref={codeRef}
+                    value={code} inputMode="numeric" style={{ flex: 1, minWidth: 0 }}
                     placeholder="6 位验证码" maxLength={6} autoComplete="one-time-code"
                     onChange={(e) => setCode(e.target.value.replace(/\D/g, ''))}
                     onKeyDown={(e) => {
@@ -314,7 +331,8 @@ export default function AccountSettings() {
 
       <div className="set-row">
         <div className="info"><b>清除本机偏好</b>
-          <p>只清这台浏览器/壳里的主题、偏好、作用域、反馈与登录标记，
+          <p>只清这台浏览器/壳里的主题、偏好、作用域、反馈、登录标记与
+            界面记录（栏宽/折叠/团队导入标记等），
             不删本地服务里的对话、记忆与账号；清完自动刷新</p></div>
         <button
           className="btn btn-line" style={{ color: '#c62f3b' }}
@@ -354,7 +372,7 @@ export default function AccountSettings() {
             .toLocaleString()} tokens（按已加载消息长度估算）</p></div>
         <button className="btn btn-line" onClick={() => {
           s.setSettingsSection('models');
-        }}>接入模型</button>
+        }}>查看模型</button>
       </div>
 
       <div className="set-group">发信通道</div>

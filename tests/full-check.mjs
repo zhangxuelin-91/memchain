@@ -66,7 +66,7 @@ const xOrigin = await fetch(BASE + '/api/update/apply', { method: 'POST',
   headers: { 'content-type': 'text/plain', origin: 'https://evil.example' }, body: '{}' });
 check('CSRF 跨站 Origin 拒绝', xOrigin.status === 403, 'status=' + xOrigin.status);
 
-// 注册登录：验证码强制，未配发信拒绝注册（全链见 tests/auth-code-register.mjs）
+// 注册登录：验证码强制，未配发信拒绝注册（全链见 memchain-core/tests/auth_code_register.rs）
 const reg = await post('/api/auth/register', { email: 'a@test.cn', password: 'secret1', code: '123456' });
 check('未配发信注册拒绝 503 不降级', reg.status === 503 && reg.reason === 'mail_not_configured', JSON.stringify(reg).slice(0, 120));
 const sendCode = await post('/api/auth/send-code', { email: 'a@test.cn' });

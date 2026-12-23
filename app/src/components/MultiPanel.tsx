@@ -87,6 +87,7 @@ export default function MultiPanel() {
         <div className="mp-field" key={role} style={{ marginTop: 14 }}>
           <label>{role} · {ROLE_DESC[i]}</label>
           <select
+            aria-label={`${role}模型`}
             value={multi.slots[i]} disabled={s.models.length === 0}
             onChange={(e) => setSlot(i, e.target.value)}
           >
@@ -112,6 +113,7 @@ export default function MultiPanel() {
       <div className="mp-field">
         <label>商讨轮数</label>
         <select
+          aria-label="商讨轮数"
           value={multi.rounds}
           onChange={(e) => {
             const n = Number(e.target.value);

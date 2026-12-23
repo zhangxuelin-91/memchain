@@ -109,6 +109,12 @@ pub struct Core {
 
 impl Core {
     pub fn spawn(dir: &Path, ctx_kind: Ctx) -> Self {
+        Self::spawn_env(dir, ctx_kind, &[])
+    }
+
+    /// 带显式环境变量起 core（SMTP 发信 / embedding 配置走 env
+    /// 的用例用；变量只进子进程，不继承宿主同名配置）。
+    pub fn spawn_env(dir: &Path, ctx_kind: Ctx, env: &[(&str, &str)]) -> Self {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_memchain-core"));
         // 环境隔离：不继承 MEMCHAIN_* 等宿主配置（embedding/更新源
         // 等会改变被测行为），只留进程运行必需项。
@@ -125,6 +131,9 @@ impl Core {
             if let Ok(v) = std::env::var(k) {
                 cmd.env(k, v);
             }
+        }
+        for (k, v) in env {
+            cmd.env(k, v);
         }
         let mut child = cmd
             .stdin(Stdio::piped())

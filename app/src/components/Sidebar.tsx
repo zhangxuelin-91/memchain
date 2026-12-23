@@ -146,7 +146,7 @@ export default function Sidebar({
       for (const s of pool) {
         if (s.parent) kidCount.set(s.parent, (kidCount.get(s.parent) ?? 0) + 1);
       }
-      return pool.filter((s) => s.title.includes(q))
+      return pool.filter((s) => s.title.toLowerCase().includes(q.toLowerCase()))
         .map((s) => ({ s, depth: s.parent ? 1 : 0, kids: kidCount.get(s.id) ?? 0 }));
     }
     const byId = new Map(pool.map((s) => [s.id, s]));
@@ -202,7 +202,7 @@ export default function Sidebar({
             onKeyDown={keyActivate(() => onOpenPanel?.('team'))}
           >
             <span className="ic">{IconTeam}</span>团队协作
-            {teamActive && <span className="team-dot on" />}
+            {teamActive && <span className="team-dot on" title="已在团队中" />}
           </div>
           <div
             className="navrow" data-panel="plugins" role="button" tabIndex={0}
@@ -284,6 +284,7 @@ export default function Sidebar({
                 }}
                 onContextMenu={(e) => onContextMenu?.(s.id, e)}
                 role="button" tabIndex={0}
+                title={s.title || '未命名对话'}
                 aria-label={`对话 ${s.title || '未命名对话'}`}
                 onKeyDown={(e) => {
                   if (e.target !== e.currentTarget) return;
@@ -341,6 +342,7 @@ export default function Sidebar({
             <div
               style={{ position: 'fixed', inset: 0, zIndex: 249 }}
               onClick={() => setAvaMenu(false)}
+              onContextMenu={(e) => { e.preventDefault(); setAvaMenu(false); }}
             />
             <div className="ava-menu" style={{ left: 12, bottom: 76 }}>
               <div className="head">

@@ -665,9 +665,11 @@ export async function chatStream(args: {
     const text = await r.text().catch(() => '');
     let d: unknown = null;
     try { d = JSON.parse(text); } catch { /* 非 JSON 错误体走原文片段 */ }
+    const hint = hintOf(d);
     throw new ApiError(
-      humanizeError(hintOf(d) || `模型调用失败 ${r.status}`, r.status)
-        + (text.trim() ? `：${text.trim().slice(0, 120)}` : ''),
+      humanizeError(hint || `模型调用失败 ${r.status}`, r.status)
+        // 已有人话 hint 就不再把原始 JSON 糊在后面重复一遍
+        + (!hint && text.trim() ? `：${text.trim().slice(0, 120)}` : ''),
       r.status,
       (d as { reason?: string } | null)?.reason,
     );

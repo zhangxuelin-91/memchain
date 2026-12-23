@@ -103,7 +103,10 @@ export default function TeamPanel() {
       throw new Error('工作区太大（快照超过 8MB），先归档一些旧对话再发布镜像');
     }
     await api.teamPush({ code, type: 'snapshot', payload: snapshot });
-    return snapSessions.length;
+    return {
+      n: snapSessions.length,
+      truncated: s.sessions.length > snapSessions.length,
+    };
   };
 
   const createImpl = async () => {
@@ -115,12 +118,13 @@ export default function TeamPanel() {
         updatedAt: Date.now(),
       });
       setEvents([]);
-      const n = await publish(r.code).catch((e) => {
+      const pub = await publish(r.code).catch((e) => {
         setError(`房间已建，但镜像没发出去：${errText(e)}。点「发布镜像」重试。`);
-        return 0;
+        return null;
       });
-      s.showNotice(n
-        ? `团队已创建，镜像已发布（${n} 个对话），把邀请码发给成员`
+      s.showNotice(pub
+        ? `团队已创建，镜像已发布（最近 ${pub.n} 个对话`
+          + `${pub.truncated ? '，更早的对话未包含' : ''}），把邀请码发给成员`
         : r.hint || '团队已创建，把邀请码发给成员');
     } catch (e) {
       setError(`建房失败：${errText(e)}`);
@@ -129,7 +133,9 @@ export default function TeamPanel() {
   const create = () => run(createImpl, '建房中…');
 
   const joinImpl = async () => {
-    const url = captainUrl.trim().replace(/\/+$/, '');
+    const rawUrl = captainUrl.trim().replace(/\/+$/, '');
+    // 只填 IP:端口也认，自动补 http://（局域网队长机没配证书）
+    const url = /^https?:\/\//i.test(rawUrl) ? rawUrl : `http://${rawUrl}`;
     const code = joinCode.trim();
     let urlOk = false;
     try {
@@ -204,8 +210,9 @@ export default function TeamPanel() {
     if (!s.team) return;
     setError(null);
     try {
-      const n = await publish(s.team.code);
-      s.showNotice(`镜像已更新发布（${n} 个对话），成员同步后可见`);
+      const pub = await publish(s.team.code);
+      s.showNotice(`镜像已更新发布（最近 ${pub.n} 个对话`
+        + `${pub.truncated ? '，更早的对话未包含' : ''}），成员同步后可见`);
       await refreshImpl();
     } catch (e) {
       setError(`镜像没发出去：${errText(e)}`);
@@ -346,7 +353,7 @@ export default function TeamPanel() {
             <div className="set-group">分派任务</div>
             <div style={{ display: 'flex', gap: 8 }}>
               <input
-                className="team-input" style={{ marginTop: 0, flex: 1 }}
+                className="team-input" style={{ marginTop: 0, flex: 1, minWidth: 0 }}
                 value={taskTitle} placeholder="分派给成员的子对话任务"
                 onChange={(e) => setTaskTitle(e.target.value)}
                 onKeyDown={(e) => { if (e.key === 'Enter' && !e.nativeEvent.isComposing) void assignTask(); }}
@@ -409,7 +416,8 @@ export default function TeamPanel() {
                     {snap.messages.map((m, i) => (
                       <div key={i} className={`mirror-msg${m.role === 'user' ? ' user' : ''}`}>
                         <b>{m.role === 'user' ? '队长' : '忆链'}</b>
-                        <p>{m.text.slice(0, 600)}</p>
+                        <p>{m.text.slice(0, 600)}
+                        {m.text.length > 600 ? '…（只预览前 600 字，导入后看全文）' : ''}</p>
                       </div>
                     ))}
                   </div>
@@ -424,6 +432,7 @@ export default function TeamPanel() {
           房间保存在队长机本地，队长重启软件后自动恢复、邀请码不变，成员用原码继续同步。
         </p>
         {error && <div className="form-err" role="alert">{error}</div>}
+        {busy && <p className="mp-intro" role="status">{busyLabel}</p>}
         <div className="mp-foot">
           {confirmLeave ? (
             <>
@@ -432,7 +441,8 @@ export default function TeamPanel() {
                 onClick={() => setConfirmLeave(false)}
               >取消</button>
               <button className="btn-line mp-del" disabled={busy} onClick={leave}>
-                确认退出{team.role === 'captain' ? '（成员将连不上）' : ''}
+                确认退出{team.role === 'captain'
+                  ? '（本机不再显示房间，房间记录仍在本地服务里）' : ''}
               </button>
             </>
           ) : (

@@ -93,7 +93,7 @@ export function MemoryTree({ nodes, selectedId, onSelect }: MemoryTreeProps) {
             key={n.id} role="button" tabIndex={0}
             aria-label={`记忆节点 ${n.title}`}
             className={`node${depth > 0 ? ' tree-kid' : ''}${n.id === selectedId ? ' sel' : ''}`}
-            style={{ marginLeft: depth * 18 }}
+            style={{ marginLeft: Math.min(depth, 6) * 18 }}
             onClick={() => onSelect?.(n.id)}
             onKeyDown={(e) => {
               if (e.key === 'Enter' || e.key === ' ') {
@@ -121,9 +121,9 @@ export function MemoryTree({ nodes, selectedId, onSelect }: MemoryTreeProps) {
               <div className="meta">
                 <span className="layer">SLC {n.layer || 'L1'}</span>
                 <span className="src">{n.source || n.kind}</span>
-                <span>重要度 {n.score || 50}</span>
+                <span>重要度 {n.score ?? 50}</span>
               </div>
-              <div className="impbar"><i style={{ width: `${Math.max(0, Math.min(100, n.score || 50))}%` }} /></div>
+              <div className="impbar"><i style={{ width: `${Math.max(0, Math.min(100, n.score ?? 50))}%` }} /></div>
             </div>
           </div>
         );
@@ -150,12 +150,17 @@ export function SemanticEditBox({
   const [text, setText] = useState('');
   const [modelId, setModelId] = useState<string>('');
   const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
   const submit = async () => {
     const v = text.trim();
     if (!v || busy) return;
     setBusy(true);
+    setError(null);
     try {
       if ((await onSubmit?.(v, modelId || null)) !== false) setText('');
+      else setError('语义修改没成功，指令保留在框里，改一下再试。');
+    } catch (e) {
+      setError(`语义修改没成功：${e instanceof Error ? e.message : String(e)}，指令已保留。`);
     } finally { setBusy(false); }
   };
   return (
@@ -171,6 +176,9 @@ export function SemanticEditBox({
         onChange={(e) => setModelId(e.target.value)}
       >
         <option value="">本地规则</option>
+        {modelId && !models.some((m) => m.id === modelId) && (
+          <option value={modelId}>{modelId}（已不可用，换一个）</option>
+        )}
         {models.map((m) => (
           <option key={m.id} value={m.id}>
             {m.provider ? `${m.provider} · ` : ''}{m.name}
@@ -189,13 +197,16 @@ export function SemanticEditBox({
         disabled={disabled || busy || !text.trim()}
         onClick={() => void submit()}
       >{busy ? '修改中…' : '语义修改'}</button>
+      {error && (
+        <div className="form-err" role="alert" style={{ width: '100%' }}>{error}</div>
+      )}
     </div>
   );
 }
 
 /** 纵横表：节点表格视图（单文件 openTable，右键菜单/控制台共用） */
-export function NodeTableModal({ nodes, title, onClose }: {
-  nodes: MemoryNode[]; title?: string; onClose: () => void;
+export function NodeTableModal({ nodes, title, loading = false, onClose }: {
+  nodes: MemoryNode[]; title?: string; loading?: boolean; onClose: () => void;
 }){
   useEscape(onClose, { capture: true });
   const tagOf = tagIndexMap(nodes);
@@ -217,14 +228,18 @@ export function NodeTableModal({ nodes, title, onClose }: {
                   <tr key={n.id}>
                     <td>{tagLabel(tagOf, n.id)}</td><td>{n.title}</td><td>{n.kind}</td>
                     <td>SLC {n.layer || 'L1'}</td>
-                    <td>{(n.keys.length ? n.keys.join(' · ') : n.body).slice(0, 80)}</td>
+                    <td>{(() => {
+                      const v = n.keys.length ? n.keys.join(' · ') : n.body;
+                      return v.length > 80 ? `${v.slice(0, 80)}…` : v;
+                    })()}</td>
                   </tr>
                 ))}
               </tbody>
             </table>
           ) : (
             <div className="empty"><div className="ring-lg" />
-              暂无记忆节点，先对话产生记忆点</div>
+              {loading ? '正在读取该对话的记忆节点…'
+                : '暂无记忆节点，先对话产生记忆点'}</div>
           )}
         </div>
       </div>
@@ -286,7 +301,31 @@ export function GraphCanvas({ nodes, selectedId, onSelect }: {
     | { kind: 'pan'; sx: number; sy: number; vx: number; vy: number }
     | { kind: 'node'; id: string; sx: number; sy: number; ox: number; oy: number }
     | null>(null);
+  const wrapRef = useRef<HTMLDivElement>(null);
   const base = useMemo(() => layoutNodes(nodes, dir), [nodes, dir]);
+  const fitView = () => {
+    const el = wrapRef.current;
+    const pts = nodes.map((n) => overrides[n.id] ?? base.get(n.id))
+      .filter(Boolean) as XY[];
+    if (!el || !pts.length) { setView({ x: 0, y: 0, k: 1 }); return; }
+    const xs = pts.map((q) => q.x); const ys = pts.map((q) => q.y);
+    const minX = Math.min(...xs) - 90; const maxX = Math.max(...xs) + 90;
+    const minY = Math.min(...ys) - 90; const maxY = Math.max(...ys) + 90;
+    const k = Math.max(0.2, Math.min(1.4,
+      el.clientWidth / (maxX - minX), el.clientHeight / (maxY - minY)));
+    setView({
+      k,
+      x: (el.clientWidth - (maxX - minX) * k) / 2 - minX * k,
+      y: (el.clientHeight - (maxY - minY) * k) / 2 - minY * k,
+    });
+  };
+  const zoomBy = (f: number) => setView((v) => {
+    const el = wrapRef.current;
+    const cx = (el?.clientWidth ?? 600) / 2;
+    const cy = (el?.clientHeight ?? 400) / 2;
+    const k = Math.min(2.4, Math.max(0.2, v.k * f));
+    return { k, x: cx - (cx - v.x) * (k / v.k), y: cy - (cy - v.y) * (k / v.k) };
+  });
   const posOf = (n: MemoryNode): XY => overrides[n.id] ?? base.get(n.id) ?? { x: 140, y: 320 };
   const byId = new Map(nodes.map((n) => [n.id, n]));
 
@@ -301,7 +340,7 @@ export function GraphCanvas({ nodes, selectedId, onSelect }: {
     );
   }
   return (
-    <div id="graphCanvas">
+    <div id="graphCanvas" ref={wrapRef}>
       <div id="graphTools">
         <select
           value={dir} aria-label="布局方向"
@@ -311,10 +350,18 @@ export function GraphCanvas({ nodes, selectedId, onSelect }: {
           <option value="tb">纵向布局</option>
         </select>
         <button
-          className="chip-btn" title="适配视图：重置平移、缩放和手动挪过的节点位置"
-          onClick={() => { setView({ x: 0, y: 0, k: 1 }); setOverrides({}); }}
+          className="chip-btn" title="适配视图：把全部节点缩放进画布（不改手动挪过的位置）"
+          onClick={fitView}
         >Fit</button>
-        <span className="graph-hint">拖空白平移 · 滚轮缩放 · 拖节点挪位</span>
+        <button
+          className="chip-btn" title="重置布局：恢复自动位置与缩放"
+          onClick={() => { setView({ x: 0, y: 0, k: 1 }); setOverrides({}); }}
+        >重置</button>
+        <button className="chip-btn" aria-label="放大图谱" title="放大"
+          onClick={() => zoomBy(1.25)}>＋</button>
+        <button className="chip-btn" aria-label="缩小图谱" title="缩小"
+          onClick={() => zoomBy(0.8)}>－</button>
+        <span className="graph-hint">拖空白平移 · 滚轮/按钮缩放 · 拖节点挪位</span>
       </div>
       <svg
         id="graphSvg"
@@ -342,10 +389,19 @@ export function GraphCanvas({ nodes, selectedId, onSelect }: {
         onPointerUp={() => { dragRef.current = null; }}
         onPointerCancel={() => { dragRef.current = null; }}
         onWheel={(e) => {
-          setView((v) => ({
-            ...v,
-            k: Math.min(2.4, Math.max(0.35, v.k * (e.deltaY < 0 ? 1.1 : 0.9))),
-          }));
+          // 以光标为中心缩放，鼠标指着的节点不跑走
+          const rect = e.currentTarget.getBoundingClientRect();
+          const cx = e.clientX - rect.left;
+          const cy = e.clientY - rect.top;
+          setView((v) => {
+            const k = Math.min(2.4, Math.max(0.2,
+              v.k * (e.deltaY < 0 ? 1.1 : 0.9)));
+            return {
+              k,
+              x: cx - (cx - v.x) * (k / v.k),
+              y: cy - (cy - v.y) * (k / v.k),
+            };
+          });
         }}
       >
         <defs>
@@ -389,6 +445,7 @@ export function GraphCanvas({ nodes, selectedId, onSelect }: {
                   };
                 }}
               >
+                <title>{n.title}</title>
                 <circle r={r} />
                 {kind === 'break' && <text className="star" y={6}>★</text>}
                 <text className="kind" y={-(r + 22)}>
@@ -437,6 +494,7 @@ export default function ChainConsole(p: ChainConsoleProps) {
   const [sideTab, setSideTab] = useState<
     'detail' | 'hints' | 'mistakes' | 'log'>('detail');
   const [hintText, setHintText] = useState('');
+  const hintInputRef = useRef<HTMLInputElement>(null);
   const [busy, setBusy] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [editError, setEditError] = useState<string | null>(null);
@@ -470,6 +528,9 @@ export default function ChainConsole(p: ChainConsoleProps) {
     ? (edit?.id === sel.id ? edit
       : { id: sel.id, title: sel.title, body: sel.body, kind: sel.kind })
     : null;
+  const editDirty = !!(sel && editState
+    && (editState.title !== sel.title || editState.body !== sel.body
+      || editState.kind !== sel.kind));
 
   const saveEdit = async () => {
     if (!sel || !editState || busy) return;
@@ -517,7 +578,13 @@ export default function ChainConsole(p: ChainConsoleProps) {
             parent: sel?.id ?? last?.id ?? null,
           }) ?? Promise.resolve())}
         >＋ Intent</button>
-        <button className="chip-btn" onClick={() => setSideTab('hints')}>Hint</button>
+        <button
+          className="chip-btn"
+          onClick={() => {
+            setSideTab('hints');
+            requestAnimationFrame(() => hintInputRef.current?.focus());
+          }}
+        >Hint</button>
         <button
           className="chip-btn" disabled={busy}
           title="添加目标节点（已有目标时选中它）"
@@ -606,7 +673,7 @@ export default function ChainConsole(p: ChainConsoleProps) {
                       <span>标签</span>
                       <b>{sel.tags.map((t) => `#${t}`).join(' ') || '—'}</b>
                     </div>
-                    <div className="kv"><span>重要度</span><b>{sel.score || 50}</b></div>
+                    <div className="kv"><span>重要度</span><b>{sel.score ?? 50}</b></div>
                     <div className="kv">
                       <span>父节点</span>
                       <b>{p.nodes.find((n) => n.id === sel.parent)?.title.slice(0, 20)
@@ -618,9 +685,10 @@ export default function ChainConsole(p: ChainConsoleProps) {
                     <div style={{ display: 'flex', gap: 9, marginTop: 16, flexWrap: 'wrap' }}>
                       <button
                         className="btn primary" style={{ padding: 11 }}
-                        disabled={busy}
+                        disabled={busy || !editDirty}
+                        title={editDirty ? undefined : '没有改动，不用保存'}
                         onClick={() => void saveEdit()}
-                      >{busy ? '处理中…' : '保存'}</button>
+                      >{busy ? '处理中…' : editDirty ? '保存改动' : '已保存'}</button>
                       <button
                         className="btn ghost" style={{ padding: 11 }}
                         disabled={busy}
@@ -692,6 +760,7 @@ export default function ChainConsole(p: ChainConsoleProps) {
               ))}
               <div id="hintBar">
                 <input
+                  ref={hintInputRef}
                   placeholder="注入 Hint（人工判断）…" value={hintText}
                   onChange={(e) => setHintText(e.target.value)}
                   onKeyDown={(e) => {
@@ -749,7 +818,7 @@ export default function ChainConsole(p: ChainConsoleProps) {
                     </b>
                     <div style={{ fontSize: 13, marginTop: 2 }}>{n.title}</div>
                     <div style={{ fontSize: 11.5, color: 'var(--muted)', marginTop: 3 }}>
-                      SLC {n.layer || 'L1'} · {n.source || n.kind} · 重要度 {n.score || 50}
+                      SLC {n.layer || 'L1'} · {n.source || n.kind} · 重要度 {n.score ?? 50}
                     </div>
                   </div>
                 </div>

@@ -37,7 +37,8 @@ export function FilesPane({ onMentionFile }: {
   const [workspace, setWorkspace] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [preview, setPreview] = useState<
-    { name: string; rel: string; content: string; size: number } | null>(null);
+    { name: string; rel: string; content: string; size: number;
+      image?: boolean } | null>(null);
   const [busy, setBusy] = useState(false);
   const loadSeq = useRef(0);
 
@@ -80,8 +81,10 @@ export function FilesPane({ onMentionFile }: {
           <b title={preview.rel}>{preview.name}</b>
           <span>{fmtSize(preview.size)}</span>
         </div>
-        <pre className="file-preview">{preview.content.slice(0, 100_000)}</pre>
-        {preview.content.length > 100_000 && (
+        {preview.image
+          ? <img className="preview-img" src={preview.content} alt={preview.name} />
+          : <pre className="file-preview">{preview.content.slice(0, 100_000)}</pre>}
+        {!preview.image && preview.content.length > 100_000 && (
           <p className="mp-intro">只显示前 100K 字符，全文引用到对话时同样截断。</p>
         )}
         <button
@@ -97,6 +100,26 @@ export function FilesPane({ onMentionFile }: {
     if (!path) return;
     const abs = joinPath(path, f.name);
     if (f.dir) { void load(abs); return; }
+    const ext = f.name.split('.').pop()?.toLowerCase() ?? '';
+    if (['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'svg', 'ico'].includes(ext)) {
+      setBusy(true);
+      try {
+        const url = await api.readFileDataUrl(abs);
+        setPreview({ name: f.name, rel: relOf(abs), content: url,
+          size: f.size, image: true });
+        setError(null);
+      } catch (e) {
+        setError(`「${f.name}」读不了：${errText(e)}`);
+      } finally { setBusy(false); }
+      return;
+    }
+    if (['pdf', 'zip', 'gz', 'tgz', 'exe', 'dll', 'so', 'dylib', 'bin',
+      'docx', 'xlsx', 'pptx', 'mp3', 'mp4', 'mov', 'woff', 'woff2', 'ttf']
+      .includes(ext)) {
+      setError(`「${f.name}」是二进制文件，这里不做文本预览（显示出来也是乱码）；`
+        + '需要看内容时到「预览」页选择该文件，或引用到对话让模型处理。');
+      return;
+    }
     setBusy(true);
     try {
       const d = await api.readFile(abs);
@@ -180,7 +203,9 @@ export function TrajectoryPane() {
       at: x.created, kind: 'child' as const,
       title: '子对话', sub: x.title, sessionId: x.id,
     })),
-  ].sort((a, b) => b.at - a.at).slice(0, 100);
+  ].sort((a, b) => b.at - a.at);
+  const totalEvents = events.length;
+  const shownEvents = events.slice(0, 100);
 
   if (!events.length) {
     return (
@@ -193,9 +218,10 @@ export function TrajectoryPane() {
   return (
     <div>
       <p className="mp-intro">
-        本对话真实轨迹：消息、记忆沉淀、子对话（最新在上，共 {events.length} 条）。
+        本对话真实轨迹：消息、记忆沉淀、子对话（最新在上，共 {totalEvents} 条
+        {totalEvents > 100 ? '，只显示最近 100 条' : ''}）。
       </p>
-      {events.map((ev, i) => (
+      {shownEvents.map((ev, i) => (
         ev.nodeId || ev.sessionId ? (
         <button
           key={`${ev.at}-${i}`} className="traj-row"
@@ -315,7 +341,7 @@ export function TasksPane() {
         <label>触发规则</label>
         <div style={{ display: 'flex', gap: 8 }}>
           <input
-            style={{ flex: 1 }} value={rule} placeholder="每天 9:00 / 每周一 9:00"
+            style={{ flex: 1, minWidth: 0 }} value={rule} placeholder="每天 9:00 / 每周一 9:00"
             onChange={(e) => setRule(e.target.value)}
             onKeyDown={(e) => { if (e.key === 'Enter' && !e.nativeEvent.isComposing) void add(); }}
           />
@@ -344,7 +370,7 @@ export function TasksPane() {
           <div style={{ color: 'var(--muted)', fontSize: 12, marginTop: 4 }}>
             {t.rule} · {t.enabled ? '已启用' : '已停用'} · 建于 {fmtTime(t.createdAt)}
             {t.ruleOk === false && (
-              <><br />⚠ 这条规则调度器没识别，不会触发——删掉按上面的格式重建</>
+              <><br />注意：这条规则调度器没识别，不会触发——删掉按上面的格式重建</>
             )}
             {t.enabled && t.ruleOk !== false && t.nextRunAt != null && (
               <><br />下次触发 {fmtTime(t.nextRunAt)}
@@ -424,7 +450,10 @@ export function PreviewPane() {
     if (!v) { setError('先输入网址，如 example.com'); return; }
     let parsed: URL;
     try {
-      parsed = new URL(/^https?:\/\//i.test(v) ? v : `https://${v}`);
+      // 本机/局域网地址默认 http（本地预览服务多半没配 https 证书）
+      const local = /^(localhost|127\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+|10\.\d+\.\d+\.\d+|172\.(1[6-9]|2\d|3[01])\.\d+\.\d+)(:\d+)?([/?#]|$)/.test(v);
+      parsed = new URL(/^https?:\/\//i.test(v) ? v
+        : `${local ? 'http' : 'https'}://${v}`);
     } catch {
       setError(`「${v}」不是有效网址，检查一下再打开`);
       return;
@@ -438,6 +467,7 @@ export function PreviewPane() {
     setView({ name: parsed.href, kind: 'url', src: parsed.href });
   };
   const [picking, setPicking] = useState(false);
+  const [reloadKey, setReloadKey] = useState(0);
   const pick = async (f: File) => {
     if (picking) return;
     setError(null);
@@ -483,17 +513,27 @@ export function PreviewPane() {
             onClick={() => { clearObjectUrl(); setView(null); }}
           >← 返回</button>
           <b title={view.name}>{view.name}</b>
+          {(view.kind === 'url' || view.kind === 'frame') && (
+            <button
+              className="chip-btn" title="重新加载预览"
+              onClick={() => setReloadKey((k) => k + 1)}
+            >刷新</button>
+          )}
         </div>
         {view.kind === 'image' && (
           <img className="preview-img" src={view.src} alt={view.name} />
         )}
         {(view.kind === 'url' || view.kind === 'frame') && (
           <iframe
+            key={reloadKey}
             title="预览" src={view.src}
             sandbox="allow-scripts allow-forms"
           />
         )}
         {view.kind === 'text' && <pre className="file-preview">{view.src}</pre>}
+        {view.kind === 'text' && view.src.length >= 200_000 && (
+          <p className="mp-intro">文件较长，只显示前 20 万字符。</p>
+        )}
         {view.kind === 'url' && (
           <p className="mp-intro">
             部分站点禁止内嵌，空白时
@@ -510,7 +550,8 @@ export function PreviewPane() {
       <div className="preview-bar">
         <input
           placeholder="输入网址直接看，如 example.com" value={url}
-          aria-label="预览网址"
+          aria-label="预览网址" inputMode="url" autoCapitalize="off"
+          autoCorrect="off" spellCheck={false}
           onChange={(e) => setUrl(e.target.value)}
           onKeyDown={(e) => {
             if (e.key === 'Enter' && !e.nativeEvent.isComposing) go();

@@ -235,3 +235,29 @@ div.traj-row:hover{border-color:var(--line)}
 .ava-menu{max-height:calc(100dvh - 92px);overflow-y:auto}
 /* 输入框随内容长高（上限已有 max-height），长文不挤在两行里滚 */
 .composer textarea{field-sizing:content;min-height:48px}
+
+/* ---------- 反人类排查（0.3.37 后） ---------- */
+/* 轨道折叠态：新建/展开按钮竖排，不互相挤出 56px 栏 */
+#left.rail .scroll>div:first-child{flex-direction:column;align-items:center}
+#left.rail #newBtn{flex:none!important;width:36px;height:36px;padding:0;border-radius:11px}
+#left.rail #collapseBtn{margin-left:0}
+/* 目标条：长目标省略号，按钮不被挤出 */
+.goalbar>span:nth-child(2){flex:1;min-width:0;overflow:hidden;
+  text-overflow:ellipsis;white-space:nowrap}
+.goalbar button{flex:none;margin-left:0!important}
+/* 优化提示与输入框同宽居中 */
+#optNote{max-width:780px;margin-left:auto;margin-right:auto;flex-wrap:wrap}
+/* 右栏作用域行：长名称省略号，开关不被挤走 */
+.scope .row>div{flex:1;min-width:0}
+.scope .row b{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+/* 图谱工具栏小屏换行，提示文字不撑宽 */
+#graphTools{flex-wrap:wrap;max-width:calc(100% - 24px)}
+@media (max-width:720px){.graph-hint{display:none}}
+/* 顶栏小屏：模型 pill 只剩圆点时也给足点击面 */
+@media (max-width:720px){#modelPill{min-width:44px;justify-content:center}}
+/* 设置小屏内容区表单行按钮换行 */
+@media (max-width:720px){
+  .mp-foot{flex-wrap:wrap}
+  .invite-code{flex-wrap:wrap}
+  .invite-code b{font-size:20px}
+}

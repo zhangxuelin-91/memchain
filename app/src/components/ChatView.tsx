@@ -81,6 +81,7 @@ export interface ChatViewProps {
 
 export default function ChatView({ messages, ctx, typing = false, onMessageAction }: ChatViewProps) {
   const pct = (v: number) => `${Math.max(0, Math.min(1, v)) * 100}%`;
+  const [showCount, setShowCount] = useState(120);
   const streamRef = useRef<HTMLDivElement>(null);
   const stickRef = useRef(true);
   const lastText = messages[messages.length - 1]?.text ?? '';
@@ -107,7 +108,7 @@ export default function ChatView({ messages, ctx, typing = false, onMessageActio
           <span><i style={{ background: 'var(--ink)' }} />一级 · 近期原文</span>
           <span><i style={{ background: '#8b8c94' }} />二级 · 摘要</span>
           <span><i style={{ background: '#c9c9d1' }} />三级 · 全量索引</span>
-          {messages.length === 0 && <span>暂无记忆</span>}
+          {ctx?.label.startsWith('0 /') && <span>暂无记忆占用</span>}
         </div>
       </div>
       <div
@@ -124,13 +125,18 @@ export default function ChatView({ messages, ctx, typing = false, onMessageActio
               <p>忆链 · 换模型，不换记忆</p>
             </div>
           )}
-          {messages.length > 120 && (
+          {messages.length > showCount && (
             <div className="more-hint">
-              仅显示最近 120 条，全部 {messages.length} 条已保存在本机与记忆链中
+              仅显示最近 {showCount} 条，全部 {messages.length} 条已保存在本机与记忆链中
+              <button
+                type="button" className="chip-btn"
+                style={{ marginLeft: 8 }}
+                onClick={() => setShowCount((n) => n + 120)}
+              >显示更早 120 条</button>
             </div>
           )}
-          {messages.slice(-120).map((m, j) => {
-            const i = messages.length - Math.min(messages.length, 120) + j;
+          {messages.slice(-showCount).map((m, j) => {
+            const i = messages.length - Math.min(messages.length, showCount) + j;
             return (
             <div key={i} className={`msg${m.role === 'user' ? ' user' : ''}`}>
               <div className="who">

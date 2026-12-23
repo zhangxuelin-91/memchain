@@ -123,17 +123,19 @@ export default function Composer(p: ComposerProps) {
       setMenu(null);
     };
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setMenu(null);
+      if (e.key === 'Escape') {
+        e.preventDefault(); e.stopPropagation(); setMenu(null);
+      }
     };
     addEventListener('resize', reposition);
     addEventListener('scroll', reposition, true);
     document.addEventListener('pointerdown', onDown);
-    document.addEventListener('keydown', onKey);
+    document.addEventListener('keydown', onKey, true);
     return () => {
       removeEventListener('resize', reposition);
       removeEventListener('scroll', reposition, true);
       document.removeEventListener('pointerdown', onDown);
-      document.removeEventListener('keydown', onKey);
+      document.removeEventListener('keydown', onKey, true);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [menu]);
@@ -489,6 +491,7 @@ export default function Composer(p: ComposerProps) {
         <div className="slash show" id="slashMenu">
           {slashList.map(([cmd, desc], i) => (
             <button
+              type="button"
               key={cmd} className={i === slashIndex ? 'sel' : ''}
               onMouseEnter={() => setSlashIndex(i)}
               onMouseDown={(e) => { e.preventDefault(); runSlash(cmd); }}
@@ -509,6 +512,7 @@ export default function Composer(p: ComposerProps) {
         <div className="slash show at-menu" id="atMenu">
           {atItems.map((item, i) => (
             <button
+              type="button"
               key={`${item.kind}-${item.ref}`}
               className={i === atIndex ? 'sel' : ''}
               onMouseDown={(e) => { e.preventDefault(); pickMention(item); }}
@@ -527,7 +531,12 @@ export default function Composer(p: ComposerProps) {
       <div
         className={`box${dragOver ? ' drag-over' : ''}`}
         onDragOver={(e) => { e.preventDefault(); setDragOver(true); }}
-        onDragLeave={() => setDragOver(false)}
+        onDragLeave={(e) => {
+          // 拖到子元素上也会触发 dragleave，relatedTarget 还在框内就不算离开
+          if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+            setDragOver(false);
+          }
+        }}
         onDrop={(e) => {
           e.preventDefault(); setDragOver(false);
           void addFiles(e.dataTransfer.files);
@@ -562,7 +571,8 @@ export default function Composer(p: ComposerProps) {
           }}
           onPaste={(e) => {
             if (e.clipboardData.files.length) {
-              e.preventDefault();
+              // 同时带文字时不拦默认粘贴，文字和附件都收下
+              if (!e.clipboardData.getData('text')) e.preventDefault();
               void addFiles(e.clipboardData.files);
             }
           }}
@@ -579,15 +589,30 @@ export default function Composer(p: ComposerProps) {
                 return;
               }
               if (e.key === 'Tab') {
+                // Tab 只补全不执行：/cl 按 Tab 不该直接开新对话，
+                // 补全后看清命令再按 Enter 执行
                 e.preventDefault();
-                runSlash(slashList[Math.min(slashIndex, slashList.length - 1)][0]);
+                setText(slashList[Math.min(slashIndex, slashList.length - 1)][0]);
                 return;
               }
-              if (e.key === 'Escape') { setSlashDismissed(text); return; }
-              // Enter 落到下方 send()：完整命令执行、半截命令明说
+              if (e.key === 'Escape') {
+                e.preventDefault(); e.stopPropagation();
+                setSlashDismissed(text); return;
+              }
+              if (e.key === 'Enter' && !SLASH_CMDS.some(([c]) => c === text.trim())
+                && (p.sendKey === 'ctrl-enter'
+                  ? (e.ctrlKey || e.metaKey) : !e.shiftKey)) {
+                // 半截命令回车先补全选中项，不报错也不误执行
+                e.preventDefault();
+                setText(slashList[Math.min(slashIndex, slashList.length - 1)][0]);
+                return;
+              }
+              // 完整命令 Enter 落到下方 send() 执行
             }
             if (atQuery !== null && atItems.length === 0
-              && e.key === 'Escape') { setAtQuery(null); return; }
+              && !e.nativeEvent.isComposing && e.key === 'Escape') {
+              e.preventDefault(); e.stopPropagation(); setAtQuery(null); return;
+            }
             if (atQuery !== null && atItems.length > 0
               && !e.nativeEvent.isComposing) {
               if (e.key === 'ArrowDown') {
@@ -605,7 +630,9 @@ export default function Composer(p: ComposerProps) {
                 pickMention(atItems[Math.min(atIndex, atItems.length - 1)]);
                 return;
               }
-              if (e.key === 'Escape') { setAtQuery(null); return; }
+              if (e.key === 'Escape') {
+                e.preventDefault(); e.stopPropagation(); setAtQuery(null); return;
+              }
             }
             if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
               const want = p.sendKey === 'ctrl-enter'
@@ -652,7 +679,7 @@ export default function Composer(p: ComposerProps) {
             onClick={runOptimize}
           ><span className="opt-t" style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>{IconWand}{optimizing ? '优化中…' : '优化'}</span></button>
           <button
-            ref={modelRef} className="model-btn" id="modelBtn"
+            ref={modelRef} className="model-btn" id="modelBtn" title={modelName}
             aria-haspopup="menu" aria-expanded={menu === 'model'}
             onClick={() => openMenu('model')}
           >{modelName} {IconChevronD}</button>
