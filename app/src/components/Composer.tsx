@@ -16,6 +16,11 @@ import { useEscape } from '../lib/ui';
 
 export interface ComposerProps {
   goal?: string;
+  /** 目标是自动派生的（非手动设定），目标条标注来源 */
+  goalAuto?: boolean;
+  /** 多智能体协同开关（模型菜单里切换，与左栏面板同状态） */
+  multiOn?: boolean;
+  onToggleMulti?: () => void;
   permission: PermissionMode;
   models: ModelOption[];
   modelId: string | null;
@@ -73,20 +78,95 @@ const EFFORTS: { id: EffortLevel; label: string }[] = [
   { id: 'low', label: '低' }, { id: 'medium', label: '中' }, { id: 'high', label: '高' },
 ];
 
-// 草稿按对话隔离：切对话时存下当前草稿、恢复目标对话草稿，
-// 不串会话误发，也不无声丢失（模块级 Map，软件重启后清空）。
-const drafts = new Map<string, { text: string; attachments: Attachment[] }>();
+// 草稿按对话隔离并持久化：切对话存下当前草稿、恢复目标对话草稿，
+// 不串会话误发；落 localStorage，刷新页面/重启软件/重新检测
+// 都不丢。附件正文过大时降级只存文本（图片 dataUrl 与长文本
+// 附件不进 localStorage，免得撑爆配额把文本草稿也挤掉）。
+type Draft = { text: string; attachments: Attachment[] };
+const DRAFTS_KEY = 'memchain-drafts-v1';
+const DRAFT_BUDGET = 1_800_000; // 全部草稿序列化上限（字符）
+function loadDrafts(): Map<string, Draft> {
+  try {
+    const raw = localStorage.getItem(DRAFTS_KEY);
+    if (!raw) return new Map();
+    const obj = JSON.parse(raw) as Record<string, Draft>;
+    const out = new Map<string, Draft>();
+    for (const [k, v] of Object.entries(obj)) {
+      if (v && typeof v.text === 'string') {
+        out.set(k, {
+          text: v.text,
+          attachments: Array.isArray(v.attachments) ? v.attachments : [],
+        });
+      }
+    }
+    return out;
+  } catch { return new Map(); }
+}
+const drafts = loadDrafts();
+function persistDrafts() {
+  try {
+    const slim = (d: Draft): Draft => ({
+      text: d.text,
+      attachments: d.attachments.map((a) => {
+        const copy = { ...a };
+        if (copy.dataUrl && copy.dataUrl.length > 400_000) delete copy.dataUrl;
+        if (copy.content && copy.content.length > 100_000) {
+          copy.content = copy.content.slice(0, 100_000);
+          copy.truncated = true;
+        }
+        return copy;
+      }).filter((a) => a.kind !== 'image' || !!a.dataUrl),
+    });
+    let entries = [...drafts.entries()]
+      .filter(([, d]) => d.text || d.attachments.length)
+      .map(([k, d]) => [k, slim(d)] as [string, Draft]);
+    let json = JSON.stringify(Object.fromEntries(entries));
+    // 超预算先丢最旧对话的附件、再丢整条，只保文本优先
+    while (json.length > DRAFT_BUDGET && entries.length > 1) {
+      entries = entries.slice(1);
+      json = JSON.stringify(Object.fromEntries(entries));
+    }
+    if (json.length > DRAFT_BUDGET) {
+      json = JSON.stringify(Object.fromEntries(
+        entries.map(([k, d]) => [k, { text: d.text, attachments: [] }])));
+    }
+    localStorage.setItem(DRAFTS_KEY, json);
+  } catch {
+    // 配额满：退到只存当前文本草稿，文本不丢优先于附件
+    try {
+      const texts = Object.fromEntries([...drafts.entries()]
+        .filter(([, d]) => d.text)
+        .map(([k, d]) => [k, { text: d.text, attachments: [] }]));
+      localStorage.setItem(DRAFTS_KEY, JSON.stringify(texts));
+    } catch { /* 存不了只影响重启恢复，本次会话内 Map 仍在 */ }
+  }
+}
+function setDraft(key: string, d: Draft) {
+  if (d.text || d.attachments.length) drafts.set(key, d);
+  else drafts.delete(key);
+  persistDrafts();
+}
 
 export default function Composer(p: ComposerProps) {
-  const [text, setText] = useState('');
-  const [attachments, setAttachments] = useState<Attachment[]>([]);
+  const initialDraft = drafts.get(p.voiceSessionId ?? 'new');
+  const [text, setText] = useState(initialDraft?.text ?? '');
+  const [attachments, setAttachments] = useState<Attachment[]>(
+    initialDraft?.attachments ?? []);
   const draftKeyRef = useRef<string>(p.voiceSessionId ?? 'new');
-  const draftStateRef = useRef({ text: '', attachments: [] as Attachment[] });
+  const draftStateRef = useRef<Draft>({
+    text: initialDraft?.text ?? '',
+    attachments: initialDraft?.attachments ?? [],
+  });
   draftStateRef.current = { text, attachments };
+  // 输入即落盘：打字/加删附件/语音填入/优化替换都同步持久化，
+  // 刷新、重启、重新检测后原样回来
+  useEffect(() => {
+    setDraft(draftKeyRef.current, { text, attachments });
+  }, [text, attachments]);
   useEffect(() => {
     const key = p.voiceSessionId ?? 'new';
     if (key === draftKeyRef.current) return;
-    drafts.set(draftKeyRef.current, draftStateRef.current);
+    setDraft(draftKeyRef.current, draftStateRef.current);
     draftKeyRef.current = key;
     const saved = drafts.get(key);
     setText(saved?.text ?? '');
@@ -100,6 +180,8 @@ export default function Composer(p: ComposerProps) {
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const fileMentionsLoaded = useRef(false);
   const [menu, setMenu] = useState<'perm' | 'model' | null>(null);
+  // 模型菜单二级行（DSH 式）：模型 › / 推理等级 › 点开才展开子列表
+  const [menuSub, setMenuSub] = useState<'model' | 'effort' | null>(null);
   const [confirmFull, setConfirmFull] = useState(false);
   const permRef = useRef<HTMLButtonElement>(null);
   const modelRef = useRef<HTMLButtonElement>(null);
@@ -120,8 +202,9 @@ export default function Composer(p: ComposerProps) {
       : { left, bottom: innerHeight - r.top + 8, width, maxHeight: Math.max(120, above) });
   };
   const openMenu = (kind: 'perm' | 'model') => {
-    if (menu === kind) { setMenu(null); return; }
+    if (menu === kind) { setMenu(null); setMenuSub(null); return; }
     placeMenu(kind);
+    setMenuSub(null);
     setMenu(kind);
   };
   // 滚动/resize 重定位（锚点移出视口则关闭）；点外部/Esc 关闭
@@ -443,7 +526,7 @@ export default function Composer(p: ComposerProps) {
         setAttachments((prev) => [...prev, ...added]);
       } else {
         const d = drafts.get(startKey) ?? { text: '', attachments: [] };
-        drafts.set(startKey, { ...d, attachments: [...d.attachments, ...added] });
+        setDraft(startKey, { ...d, attachments: [...d.attachments, ...added] });
         p.onNotice?.('附件已加到刚才那个对话的草稿里');
       }
     }
@@ -520,7 +603,7 @@ export default function Composer(p: ComposerProps) {
         voice.clearRetry();
         // 已受理内容不许切走切回时以草稿复活
         const d = drafts.get(sendKey);
-        if (d && d.text === snapshotText) drafts.delete(sendKey);
+        if (d && d.text === snapshotText) setDraft(sendKey, { text: '', attachments: [] });
         setGate(null); setGateSnap(null);
       }
       // false = 未受理/落库失败：原文与附件原样保留，门控关掉可改了重发
@@ -607,14 +690,24 @@ export default function Composer(p: ComposerProps) {
   return (
     <div className={`composer${voice.recording ? ' recording' : ''}`}>
       <div className={`goalbar${p.goal || planOn ? ' has-goal' : ''}`} id="goalBar">
-        <span className="ic-inline">{IconScope}</span><span>{p.goal || '未设置目标'}</span>
+        <span className="ic-inline">{IconScope}</span>
+        <span title={p.goal
+          ? (p.goalAuto
+            ? '目标由对话内容自动设定，点「修改目标」可手动改，改后不再自动覆盖'
+            : '手动设定的目标')
+          : '发第一条消息后按对话内容自动设定目标'}>
+          {p.goal || '未设置目标（发消息后自动设定）'}
+          {p.goal && p.goalAuto ? '（自动）' : ''}
+        </span>
         {planOn && (
           <button
             type="button" title="Plan 模式已开启：发送前先审计划，点此关闭"
             onClick={() => { setPlanOn(false); closeGate(); }}
           >Plan 已开启 {IconClose}</button>
         )}
-        <button type="button" onClick={p.onSetGoal}>设定目标</button>
+        <button type="button" onClick={p.onSetGoal}>
+          {p.goal ? '修改目标' : '设定目标'}
+        </button>
       </div>
       {gate === 'plan' && (
         <div className="plan-card" role="dialog" aria-label="Plan 审阅">
@@ -870,10 +963,11 @@ export default function Composer(p: ComposerProps) {
             onClick={runOptimize}
           ><span className="opt-t" style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>{IconWand}{optimizing ? '优化中…' : '优化'}</span></button>
           <button
-            ref={modelRef} className="model-btn" id="modelBtn" title={modelName}
+            ref={modelRef} className="model-btn" id="modelBtn"
+            title={`${modelName} · 推理强度${EFFORTS.find((e) => e.id === p.effort)?.label ?? ''}，点击切换模型/推理等级`}
             aria-haspopup="menu" aria-expanded={menu === 'model'}
             onClick={() => openMenu('model')}
-          >{modelName} {IconChevronD}</button>
+          >{modelName} · {EFFORTS.find((e) => e.id === p.effort)?.label} {IconChevronD}</button>
           {voice.recording && (
             <div id="voiceWave" aria-live="polite">
               <span className="vw-dot" />
@@ -976,32 +1070,73 @@ export default function Composer(p: ComposerProps) {
       )}
 
       {menu === 'model' && (
-        <div className="model-pop" role="menu" ref={menuRef} style={menuPos}>
-          <div className="mp-list">
-            {p.models.length === 0 && (
-              <div className="empty">未接入模型<br />
+        <div className="model-pop mp-rows" role="menu" ref={menuRef} style={menuPos}>
+          <button
+            type="button" className="mp-row" aria-expanded={menuSub === 'model'}
+            onClick={() => setMenuSub(menuSub === 'model' ? null : 'model')}
+          >
+            <span>模型</span>
+            <span className="mp-row-val">{modelName} ›</span>
+          </button>
+          {menuSub === 'model' && (
+            <div className="mp-sub">
+              {p.models.length === 0 && (
+                <div className="empty">未接入模型<br />
+                  <button
+                    className="btn-line" style={{ marginTop: 10 }}
+                    onClick={() => { setMenu(null); setMenuSub(null); p.onOpenModelSettings?.(); }}
+                  >去设置 → 模型添加</button>
+                </div>
+              )}
+              {p.models.map((m) => (
                 <button
-                  className="btn-line" style={{ marginTop: 10 }}
-                  onClick={() => { setMenu(null); p.onOpenModelSettings?.(); }}
-                >去设置 → 模型添加</button>
-              </div>
-            )}
-            {p.models.map((m) => (
-              <button
-                key={m.id} className={`mp-item${m.id === p.modelId ? ' sel' : ''}`}
-                onClick={() => { p.onModelChange?.(m.id); setMenu(null); focusInput(); }}
-              >{m.provider ? `${m.provider} · ` : ''}{m.name}</button>
-            ))}
-          </div>
-          <div className="mp-effort">
-            <h5>推理强度</h5>
-            {EFFORTS.map((e) => (
-              <button
-                key={e.id} className={e.id === p.effort ? 'sel' : ''}
-                onClick={() => p.onEffortChange?.(e.id)}
-              >{e.label}</button>
-            ))}
-          </div>
+                  key={m.id} className={`mp-item${m.id === p.modelId ? ' sel' : ''}`}
+                  onClick={() => {
+                    p.onModelChange?.(m.id);
+                    setMenu(null); setMenuSub(null); focusInput();
+                  }}
+                >
+                  <span>{m.provider ? `${m.provider} · ` : ''}{m.name}</span>
+                  {m.id === p.modelId && <span aria-hidden="true">✓</span>}
+                </button>
+              ))}
+            </div>
+          )}
+          <button
+            type="button" className="mp-row" aria-expanded={menuSub === 'effort'}
+            onClick={() => setMenuSub(menuSub === 'effort' ? null : 'effort')}
+          >
+            <span>推理等级</span>
+            <span className="mp-row-val">
+              {EFFORTS.find((e) => e.id === p.effort)?.label} ›
+            </span>
+          </button>
+          {menuSub === 'effort' && (
+            <div className="mp-sub">
+              {EFFORTS.map((e) => (
+                <button
+                  key={e.id} className={`mp-item${e.id === p.effort ? ' sel' : ''}`}
+                  onClick={() => {
+                    p.onEffortChange?.(e.id);
+                    setMenu(null); setMenuSub(null); focusInput();
+                  }}
+                >
+                  <span>{e.label}{e.id === 'medium' ? '（默认）' : ''}</span>
+                  {e.id === p.effort && <span aria-hidden="true">✓</span>}
+                </button>
+              ))}
+            </div>
+          )}
+          {p.onToggleMulti && (
+            <button
+              type="button" className="mp-row" role="switch"
+              aria-checked={!!p.multiOn}
+              onClick={() => p.onToggleMulti?.()}
+            >
+              <span>多智能体协同</span>
+              <span className={`switch${p.multiOn ? ' on' : ''}`} aria-hidden="true" />
+            </button>
+          )}
         </div>
       )}
 

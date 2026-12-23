@@ -27,7 +27,9 @@ import AccountSettings from './components/AccountSettings';
 import PluginsPanel from './components/PluginsPanel';
 import TeamPanel from './components/TeamPanel';
 import MultiPanel from './components/MultiPanel';
-import { scopeCap, useActiveSession, useAppStore } from './store/useAppStore';
+import {
+  isGoalManual, scopeCap, useActiveSession, useAppStore,
+} from './store/useAppStore';
 import { isTauri, startResize, winAct } from './lib/window';
 import {
   PERMISSION_DESC, PERMISSION_LABELS, slotModelName,
@@ -255,6 +257,21 @@ function UpdateRows() {
       .catch(() => setBackup(null));
   };
   useEffect(refreshBackup, []); // eslint-disable-line react-hooks/exhaustive-deps
+  // 通道同步：挂载时读后端真值；health 晚到/重连后变化也跟上，
+  // 不再停在挂载那一刻猜的 stable（实际调试通道却显示正式）。
+  // 正在切换（乐观值）时不被旧 health 盖回。
+  const healthChannel = s.health?.channel;
+  useEffect(() => {
+    if (healthChannel && !channelBusy) setChannel(healthChannel);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [healthChannel]);
+  useEffect(() => {
+    let alive = true;
+    api.getUpdateChannel()
+      .then((d) => { if (alive && d.channel) setChannel(d.channel); })
+      .catch(() => { /* 离线时靠 health 同步，不报错打扰 */ });
+    return () => { alive = false; };
+  }, []);
   useEscape(() => setConfirmRollback(false),
     { enabled: confirmRollback && !rollbackBusy, capture: true });
   const doRollback = async () => {
@@ -281,7 +298,10 @@ function UpdateRows() {
     }
     setRepoBusy(true);
     api.setUpdateChannel({ repo: v })
-      .then(() => s.showNotice('更新源已保存，正在检查新版'))
+      .then((d) => {
+        if (d.channel) setChannel(d.channel);
+        s.showNotice('更新源已保存，正在检查新版');
+      })
       .catch((e: unknown) => s.showNotice(
         `更新源没保存：${e instanceof Error ? e.message : String(e)}`))
       .finally(() => setRepoBusy(false));
@@ -338,7 +358,11 @@ function UpdateRows() {
             setChannel(next);
             setChannelBusy(true);
             api.setUpdateChannel({ channel: next })
-              .then((hint) => s.showNotice(hint || '通道已切换'))
+              .then((d) => {
+                // 以后端回传真值为准校正显示，不停在乐观值
+                if (d.channel) setChannel(d.channel);
+                s.showNotice(d.hint || '通道已切换');
+              })
               .catch((err: unknown) => {
                 setChannel(prev);
                 s.showNotice(`通道没切换成功，已保持原通道：${
@@ -512,7 +536,7 @@ export default function App() {
         // Ctrl+S 被拦下要说话：在输入框里按是想存草稿，
         // 明说草稿切对话自动保留，不用手动保存
         if (k === 's' && (e.target as HTMLElement)?.id === 'input') {
-          s.showNotice('草稿不用手动保存：切到别的对话再回来，输入框内容还在');
+          s.showNotice('草稿不用手动保存：切对话、刷新、重启软件后输入框内容都还在');
         }
       }
     };
@@ -774,7 +798,7 @@ export default function App() {
             <p>{s.conn === 'online'
               ? `已连接 · 版本 ${s.health?.version ?? ''} · 记忆引擎 ${s.health?.core ? 'Rust 核心' : 'JS（Rust 核心未就绪）'}`
               : s.conn === 'checking' ? '正在连接…'
-              : '未连接：确认忆链本地服务已启动，或点右侧重新检测'}</p></div><button className="btn-line" onClick={() => location.reload()}>重新检测</button>
+              : '未连接：确认忆链本地服务已启动，或点右侧重新检测（不刷新页面，草稿不丢）'}</p></div><button className="btn-line" disabled={s.conn === 'checking'} onClick={() => void s.reconnect()}>{s.conn === 'checking' ? '检测中…' : '重新检测'}</button>
         </div>
       </>
     ),
@@ -1095,6 +1119,17 @@ export default function App() {
           />
           <Composer
             goal={session?.goal}
+            goalAuto={!!session?.goal && !isGoalManual(session.id)}
+            multiOn={s.multi.enabled}
+            onToggleMulti={() => {
+              const next = !s.multi.enabled;
+              s.setMulti({ ...s.multi, enabled: next });
+              s.showNotice(next
+                ? (s.multi.slots[0]
+                  ? '多智能体协同已开启，发送走主+副智能体商讨'
+                  : '多智能体协同已开启，先到左栏「多智能体协同」给主智能体选模型')
+                : '多智能体协同已关闭，发送走单模型');
+            }}
             permission={s.permission}
             models={s.models}
             modelId={s.modelId}

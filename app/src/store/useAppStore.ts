@@ -47,6 +47,34 @@ const lsJson = <T,>(k: string): T | null => {
   } catch { return null; }
 };
 
+// 目标条自动设定：没手动设过目标的对话，从首条实质用户消息
+// 派生一句目标落库；手动设定/清除过的对话记在本机名单里，
+// 自动逻辑永不覆盖、也不在清除后偷偷填回。
+const GOAL_MANUAL_KEY = 'memchain-goal-manual';
+const goalManualIds = (): Set<string> => {
+  const v = lsJson<unknown>(GOAL_MANUAL_KEY);
+  return new Set(Array.isArray(v) ? v.map(String) : []);
+};
+const markGoalManual = (id: string) => {
+  const ids = goalManualIds();
+  ids.add(id);
+  lsSet(GOAL_MANUAL_KEY, JSON.stringify([...ids].slice(-500)));
+};
+export const isGoalManual = (id: string | null | undefined): boolean =>
+  !!id && goalManualIds().has(id);
+/** 从一条用户消息派生目标：剥附件/引用块与 @引用，取首句截断；
+ *  寒暄/斜杠命令/太短不算目标，返回空串 */
+export function deriveGoal(raw: string): string {
+  let t = (raw ?? '').split(/\n\n(?=【(?:附件|引用|图片附件)：)/)[0];
+  t = t.replace(/@(?:会话|记忆|文件)：[^\s@]+/g, ' ')
+    .replace(/\s+/g, ' ').trim();
+  if (!t || t.startsWith('/') || t === '（见附件）') return '';
+  if (/^(你好|您好|hi|hello|在吗|谢谢|好的|嗯|哦)[。！!？?~～\s]*$/i.test(t)) return '';
+  const first = t.split(/[。；;\n]/)[0].trim();
+  if (first.length < 4) return '';
+  return first.length > 42 ? `${first.slice(0, 42)}…` : first;
+}
+
 export type ScopeMap = Record<string, { mcp: string[]; skills: string[] }>;
 
 /** 作用域持久化清洗：坏形状不进状态，免得开关面板/右栏崩 */
@@ -153,6 +181,8 @@ export interface AppState {
   prefs: AppPrefs;
   // 动作
   init: () => Promise<void>;
+  /** 手动重新检测本地服务：原地探活+重拉，不刷新页面、不丢草稿 */
+  reconnect: () => Promise<boolean>;
   refreshSessions: () => Promise<void>;
   /** 提供商增删改后重拉列表并重建模型选项（已选模型被删时如实清掉） */
   refreshProviders: () => Promise<void>;
@@ -287,6 +317,8 @@ export const useAppStore = create<AppState>()((set, get) => {
           && !messages.some((y) => y.created === x.created && y.text === x.text));
         return { ...s, messages: [...messages, ...localNew], nodes, loaded: true };
       });
+      // 老对话没目标：打开即按首条消息自动补目标条
+      maybeAutoGoal(id);
     })().finally(() => { if (loadInflight.get(id) === p) loadInflight.delete(id); });
     loadInflight.set(id, p);
     return p;
@@ -294,6 +326,21 @@ export const useAppStore = create<AppState>()((set, get) => {
 
   const refreshSlc = () => {
     api.getSlc().then((slc) => set({ slc })).catch(() => { /* 条形图降级为空 */ });
+  };
+
+  /** 目标条自动设定：无目标且没手动管过的对话，从首条实质
+   *  用户消息派生目标并落库；失败撤回本地值不假装已设 */
+  const maybeAutoGoal = (sid: string, seedText?: string) => {
+    const sess = get().sessions.find((s) => s.id === sid);
+    if (!sess || sess.goal.trim() || isGoalManual(sid)) return;
+    const seed = seedText
+      ?? sess.messages.find((m) => m.role === 'user')?.text ?? '';
+    const goal = deriveGoal(seed);
+    if (!goal) return;
+    patchLocal(sid, (s) => (s.goal.trim() ? s : { ...s, goal }));
+    api.patchSession(sid, { goal }).catch(() => {
+      patchLocal(sid, (s) => (s.goal === goal ? { ...s, goal: '' } : s));
+    });
   };
 
   /**
@@ -505,6 +552,27 @@ export const useAppStore = create<AppState>()((set, get) => {
       return initPromise;
     },
 
+    // 重新检测不刷新页面：旧版 location.reload 会把输入框草稿、
+    // 设置未保存输入全丢掉。原地探活，通了重拉数据，
+    // 不通明说且界面原样保留（草稿已持久化，双保险）。
+    reconnect: async () => {
+      wireConnection();
+      set({ conn: 'checking' });
+      try {
+        const health = await api.health();
+        await reloadOnline(health);
+        if (get().conn === 'online') {
+          showNotice('本地服务已连接，对话与模型已刷新，草稿保留');
+          return true;
+        }
+        return false;
+      } catch {
+        set({ conn: 'offline', loading: false });
+        showNotice('还是连不上本地服务：确认忆链本地服务（sidecar）已启动后再点重新检测，输入草稿已保留不会丢');
+        return false;
+      }
+    },
+
     refreshSessions: async () => {
       if (get().conn !== 'online') return;
       const rows = await api.listSessions();
@@ -676,6 +744,8 @@ export const useAppStore = create<AppState>()((set, get) => {
             throw e;
           }
           accept(true);
+          // 目标条自动设定：首条实质消息即派生（手动管过的不碰）
+          maybeAutoGoal(sid, text);
           const titled = get().sessions.find((s) => s.id === sid);
           if (titled && titled.title !== '新对话') {
             api.patchSession(sid, { title: titled.title }).catch(() => {});
@@ -949,6 +1019,8 @@ export const useAppStore = create<AppState>()((set, get) => {
       patchLocal(sid, (s) => ({ ...s, goal }));
       try {
         await api.patchSession(sid, { goal });
+        // 手动设定/清除都算用户接管，自动目标不再覆盖/填回
+        markGoalManual(sid);
         showNotice(goal ? '目标已设定' : '目标已清除');
       } catch (e) {
         patchLocal(sid, (s) => ({ ...s, goal: prev }));

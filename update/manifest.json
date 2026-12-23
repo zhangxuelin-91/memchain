@@ -1,8 +1,8 @@
 {
-  "version": "0.3.48",
-  "packageUrl": "package-0.3.48.json",
-  "sha256": "563f171cda6740141e9deca3e50a469f9d47659a4cd85228e2b831125627fa8c",
-  "notes": "可靠性热更新：长任务超时对齐不误报/凭据防覆盖边角/回滚入口/语音与表单竞态/控制台跨会话残留",
+  "version": "0.3.49",
+  "packageUrl": "package-0.3.49.json",
+  "sha256": "db1433241bbd8822f702d963b3496fd8de18cce212084284e128e5e0b348ffec",
+  "notes": "热更新：更新通道同步真值/重新检测不丢草稿/草稿持久化/目标条自动设定/推理等级两级菜单",
   "installer": {
     "version": "0.3.34",
     "url": "https://github.com/zhangxuelin-91/memchain/releases/download/v0.3.34/MemChain_0.3.34_x64-setup.exe",

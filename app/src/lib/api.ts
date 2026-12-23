@@ -1506,13 +1506,26 @@ export async function rollbackUpdate(): Promise<string> {
   const d = await post<{ hint?: string }>('/api/update/rollback', {}, 190_000);
   return str(d.hint) || '已回滚到上一版，刷新页面即旧版';
 }
+export interface UpdateChannelInfo {
+  channel: string; source: string; hint: string;
+}
+/** 读后端真通道/更新源（关于页挂载与 health 变化时同步，
+ *  不靠挂载那一刻的 health 快照猜，health 晚到也不显示错通道） */
+export async function getUpdateChannel(): Promise<UpdateChannelInfo> {
+  const d = await api<{ channel?: string; source?: string }>(
+    '/api/update/channel');
+  return { channel: str(d.channel), source: str(d.source), hint: '' };
+}
 export async function setUpdateChannel(
   patch: { channel?: string; repo?: string },
-): Promise<string> {
-  const d = await api<{ hint?: string }>('/api/update/channel', {
-    method: 'PUT', body: JSON.stringify(patch),
-  });
-  return str(d.hint);
+): Promise<UpdateChannelInfo> {
+  const d = await api<{ hint?: string; channel?: string; source?: string }>(
+    '/api/update/channel', {
+      method: 'PUT', body: JSON.stringify(patch),
+    });
+  return {
+    channel: str(d.channel), source: str(d.source), hint: str(d.hint),
+  };
 }
 
 /** 语音纠错：浏览器识别结果按上下文词表纠正（转写接口没通时回退路径） */
