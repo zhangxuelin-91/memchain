@@ -123,7 +123,7 @@ const dataDir = resolve(dunce(process.env.MEMCHAIN_DATA_DIR) || join(here, '..',
 const dbPath = join(dataDir, 'memchain.db');
 const credPath = join(dataDir, 'credentials.json');
 const port = +(process.env.MEMCHAIN_PORT || 17890);
-const VERSION = '0.3.57';
+const VERSION = '0.3.58';
 // 默认工作区：壳传 MEMCHAIN_WORKSPACE=AppData/workspace 并预创建；
 // 无壳直跑时回退应用根 workspace。目录建不出来（被同名文件占、权限、
 // 只读安装目录）时退到数据目录下 workspace 再退用户目录，宁可换个
@@ -549,7 +549,7 @@ const ROUTES = [
   ['DELETE', '/api/providers/:id', 'providers.delete', 'param'],
   ['POST', '/api/models/fetch', 'models.fetch', 'body', { timeout: 60000 }],
   ['POST', '/api/providers/test', 'providers.test', 'body', { timeout: 60000 }],
-  ['POST', '/api/multi', 'multi.send', 'body', { timeout: 300000 }],
+  ['POST', '/api/multi', 'multi.send', 'body', { timeout: 2100000 }], // 商讨时长默认30min，动态超时见 multi.send 特殊处理
   // 插件（load 为特殊路由）/ 状态镜像 / 共享 / 任务
   ['GET', '/api/plugins', 'plugins.list'], ['POST', '/api/plugins', 'plugins.create', 'body'],
   // DSH bundle 真导入（本地目录/tgz 解包校验落盘，core 沙箱真加载后登记）
@@ -614,7 +614,7 @@ const ROUTES = [
     : seg.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('/') + '$');
   return { method, op, payload, opts, re, names };
 });
-// 多智能体在途去重：同一 slots+task+mode+rounds 还在跑时
+// 多智能体在途去重：同一 slots+task+mode+durationMin 还在跑时
 // 重复提交（双击/重试）直接 409，不排队再跑一遍烧调用费；
 // 跑完后同任务可正常再跑，不同任务不受影响。准入控制必须在
 // sidecar：core 主通道串行排队，迁进 core 时第二请求被看到
@@ -626,7 +626,7 @@ function multiFingerprint(body) {
     slots: Array.isArray(b.slots) ? b.slots.map(x => String(x).trim()) : [],
     task: String(b.task || '').trim(),
     mode: String(b.mode || 'auto'),
-    rounds: b.rounds ?? 2,
+    durationMin: b.durationMin ?? 30,
   });
 }
 // 团队长轮询 waiter：pull?wait=ms 在 sidecar 挂起（不占 core
@@ -844,7 +844,13 @@ async function dispatchRoute(req, res, path, method, url) {
         if (!res.writableEnded && multiInflight.get(fp) === token)
           multiInflight.delete(fp);
       });
-      try { await coreRoute(res, r.op, payload, r.opts); }
+      // 商讨超时随设定时长放宽（默认 30 分钟 + 5 分钟裁决余量），
+      // 不被固定 5 分钟掐掉长商讨
+      const mins = Math.min(120, Math.max(1, Math.trunc(+payload.body?.durationMin) || 30));
+      try {
+        await coreRoute(res, r.op, payload,
+          { ...r.opts, timeout: mins * 60000 + 300000 });
+      }
       finally {
         if (multiInflight.get(fp) === token) multiInflight.delete(fp);
       }

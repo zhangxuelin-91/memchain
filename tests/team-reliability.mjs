@@ -87,7 +87,7 @@ try {
     JSON.stringify(saved.body).slice(0, 160));
   const multiBody = {
     slots: ['slowmock / m0', 'slowmock / m1'], task: '中止重发测试',
-    rounds: 1, mode: 'auto',
+    durationMin: 1, mode: 'auto',
   };
   const ctl = new AbortController();
   const first = post('/api/multi', multiBody, ctl.signal)

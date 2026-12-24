@@ -1,6 +1,7 @@
 // 右栏 文件/轨迹/任务/预览 页签（真数据）：
 // 文件 = sidecar /api/files/list|read 浏览工作区（权限档由 sidecar 控，
-// 读不到明说原因）；轨迹 = 本会话消息/记忆沉淀/子对话的真实时间线；
+// 读不到明说原因）；轨迹 = 只记关键节点（突破/TAG/高分沉淀）+子对话，
+// 普通消息与低优先级节点过滤不列；
 // 任务 = 自动化任务（core 调度器到点触发提醒）+ 子对话任务；
 // 预览 = 网址 iframe 或本地选文件（图片/PDF/HTML/文本）直接看。
 import { useCallback, useEffect, useRef, useState } from 'react';
@@ -192,9 +193,18 @@ export function FilesPane({ onMentionFile }: {
 // ---------------- 轨迹 ----------------
 
 interface TrajEvent {
-  at: number; kind: 'user' | 'assistant' | 'node' | 'child';
+  at: number; kind: 'node' | 'child';
   title: string; sub: string; nodeId?: string; sessionId?: string;
+  /** 节点优先级徽标：P0 突破/高分，P1 TAG/重要；子对话无徽标 */
+  priority?: 'P0' | 'P1';
 }
+
+// 轨迹只记关键节点，不记每场对话原文：突破、TAG 因果链、
+// 高分沉淀（score>=55）才上轨迹，普通消息与低优先级节点过滤掉
+const isKeyNode = (n: { kind: string; score: number }) =>
+  n.kind.includes('突破') || n.kind.startsWith('TAG') || n.score >= 55;
+const nodePriority = (n: { kind: string; score: number }): 'P0' | 'P1' =>
+  (n.kind.includes('突破') || n.score >= 80) ? 'P0' : 'P1';
 
 export function TrajectoryPane() {
   const s = useAppStore();
@@ -202,20 +212,19 @@ export function TrajectoryPane() {
   if (!session) {
     return (
       <div className="empty"><div className="ring-lg" />
-        暂无执行轨迹<br />选中一个对话后，这里按时间列出消息、记忆沉淀与子对话
+        暂无关键轨迹<br />选中一个对话后，这里只列关键节点（突破 / TAG / 高分沉淀）
+        与子对话，不记每条对话原文，普通消息会被过滤
       </div>
     );
   }
+  const keyNodes = session.nodes.filter(isKeyNode);
+  const filteredMessages = session.messages.length;
+  const filteredNodes = session.nodes.length - keyNodes.length;
   const events: TrajEvent[] = [
-    ...session.messages.map((m, i) => ({
-      at: m.created ?? session.created + i,
-      kind: m.role,
-      title: m.role === 'user' ? '发送消息' : '模型回复',
-      sub: m.text.replace(/\s+/g, ' ').slice(0, 60),
-    })),
-    ...session.nodes.map((n) => ({
+    ...keyNodes.map((n) => ({
       at: n.created, kind: 'node' as const,
-      title: `记忆沉淀 · ${n.kind}`, sub: n.title, nodeId: n.id,
+      title: `关键节点 · ${n.kind}`, sub: n.title, nodeId: n.id,
+      priority: nodePriority(n),
     })),
     ...s.sessions.filter((x) => x.parent === session.id).map((x) => ({
       at: x.created, kind: 'child' as const,
@@ -224,23 +233,27 @@ export function TrajectoryPane() {
   ].sort((a, b) => b.at - a.at);
   const totalEvents = events.length;
   const shownEvents = events.slice(0, 100);
+  const filteredNote =
+    `已过滤 ${filteredMessages} 条普通消息、${filteredNodes} 个低优先级节点`;
 
   if (!events.length) {
     return (
       <div className="empty"><div className="ring-lg" />
-        暂无执行轨迹<br />发消息、沉淀记忆、开子对话后会出现在这里
+        暂无关键轨迹<br />这里只记关键节点（突破 / TAG / 高分沉淀）与子对话，
+        不记对话原文；{filteredNote}。
+        出现突破、TAG 沉淀或开子对话后会出现在这里
       </div>
     );
   }
-  const ICON = { user: '我', assistant: '忆', node: IconChain, child: '›' } as const;
+  const ICON = { node: IconChain, child: '›' } as const;
   return (
     <div>
       <p className="mp-intro">
-        本对话真实轨迹：消息、记忆沉淀、子对话（最新在上，共 {totalEvents} 条
-        {totalEvents > 100 ? '，只显示最近 100 条' : ''}）。
+        只记关键节点（突破 / TAG / 高分沉淀）与子对话，不记每条对话原文；
+        {filteredNote}。最新在上，共 {totalEvents} 条
+        {totalEvents > 100 ? '，只显示最近 100 条' : ''}。
       </p>
       {shownEvents.map((ev, i) => (
-        ev.nodeId || ev.sessionId ? (
         <button
           key={`${ev.at}-${i}`} className="traj-row"
           onClick={() => {
@@ -253,19 +266,21 @@ export function TrajectoryPane() {
             <b>{ev.title}</b>
             <small>{ev.sub}</small>
           </span>
+          {ev.priority && (
+            <span
+              title={ev.priority === 'P0' ? 'P0 突破/关键' : 'P1 重要'}
+              style={{
+                flex: 'none', fontSize: 11, fontWeight: 800, lineHeight: 1,
+                padding: '3px 7px', borderRadius: 99,
+                border: '1px solid var(--ink)',
+                background: ev.priority === 'P0' ? 'var(--ink)' : 'transparent',
+                color: ev.priority === 'P0' ? 'var(--bg)' : 'var(--ink)',
+              }}
+            >{ev.priority}</span>
+          )}
           <time>{fmtTime(ev.at)}</time>
         </button>
-        ) : (
-        <div key={`${ev.at}-${i}`} className="traj-row">
-          <span className={`traj-ic ${ev.kind}`}>{ICON[ev.kind]}</span>
-          <span className="traj-main">
-            <b>{ev.title}</b>
-            <small>{ev.sub}</small>
-          </span>
-          <time>{fmtTime(ev.at)}</time>
-        </div>
-        ))
-      )}
+      ))}
     </div>
   );
 }

@@ -104,11 +104,11 @@ fn console_cairn_ui() {
         .collect();
     assert!(
         tabs.len() == 4
-            && tabs[0] == "Detail"
-            && tabs[1].starts_with("Hints")
+            && tabs[0] == "详情"
+            && tabs[1].starts_with("提示")
             && tabs[2].starts_with("记错本")
-            && tabs[3] == "Log",
-        "控制台页签 Detail/Hints/记错本/Log: {tabs:?}"
+            && tabs[3] == "日志",
+        "控制台页签 详情/提示/记错本/日志: {tabs:?}"
     );
     let actions: Vec<&str> = info["actions"]
         .as_array()

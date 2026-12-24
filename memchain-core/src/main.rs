@@ -50,7 +50,7 @@
 //!   `{"ok":false,"event":"error","status":..,"hint":..}`）；
 //!   不带 stream 仍是一请求一行，旧调用方不受影响。
 //!   `{"op":"multi.run","slots":["p / m",..],"providers":[...],`
-//!   `"mode":"auto|discuss|split|single","rounds":2,"task":..,"stream":false}`
+//!   `"mode":"auto|discuss|split|single","durationMin":30,"task":..,"stream":false}`
 //!   → `{"ok":true,"mode":"discuss","steps":[{agent,phase,text}],"final":..}`
 //!   （stream:true 时每步先回 `{"event":"step",..}` 行，终局 done 行同上）。
 //!   `{"op":"voice.transcribe","providerId":..,"baseUrl":..,"apiKey":..,`
@@ -99,7 +99,8 @@ use std::collections::{HashMap, HashSet};
 use memchain_core::schedule::{latest_at_or_before, next_after, parse_rule};
 use memchain_core::{PermissionMode, Sandbox};
 use memchain_memory::{
-    local_optimize_prompt, search_memory, Mistake, Node, SearchHit, SearchMode, SearchOptions,
+    local_optimize_prompt, search_memory, summarize_node, Mistake, Node, SearchHit, SearchMode,
+    SearchOptions,
 };
 
 /// HTTP 路由编排 op（sidecar 薄层化后业务全在此长驻服务）。
@@ -1010,6 +1011,7 @@ fn handle_memory_extract(req: &Json) -> Json {
                                 Json::Arr(n.sem_keys.into_iter().map(Json::Str).collect()),
                             ),
                             ("score".into(), Json::Num(n.score.to_string())),
+                            ("priority".into(), Json::Str(n.priority)),
                             ("layer".into(), Json::Str(n.layer)),
                             ("parentIndex".into(), Json::Num(n.parent_index.to_string())),
                             ("created".into(), Json::Num(n.created.to_string())),
@@ -1219,6 +1221,14 @@ fn store_node_to_json(n: &StoreNode) -> Json {
         ("tags".into(), Json::Str(n.tags.clone())),
         ("sem_keys".into(), Json::Str(n.sem_keys.clone())),
         ("score".into(), Json::Num(n.score.to_string())),
+        (
+            "priority".into(),
+            Json::Str(
+                memchain_memory::priority_of(&n.kind, n.score, &n.body)
+                    .as_str()
+                    .to_string(),
+            ),
+        ),
         ("layer".into(), Json::Str(n.layer.clone())),
         (
             "parent".into(),
@@ -3182,7 +3192,8 @@ fn handle_state_put(req: &Json) -> Json {
     })
 }
 
-/// SLC 降级回收（sidecar rebalance 口径）：严格三相位、达标即停——
+/// SLC 降级回收：严格三相位、达标即停，相位内按优先级
+/// P3 先丢、P0 最后动——
 /// 1) 先清 RAG 片段降 L3 2) 再 L1 远端压 L2 3) 最后原 L2 压 L3；
 /// L3 的 TAG 索引永不回收。占用按形态估算（字数≈token 上限，
 /// L1 全量 / L2 1/4 / L3 1/16），预算默认 1M，旧 budgetNodes 按
@@ -3221,8 +3232,16 @@ fn handle_memory_rebalance(req: &Json) -> Json {
         // (id, kind, from, to, phase, savedTokens)
         let mut actions: Vec<(String, String, String, &'static str, i64, i64)> = Vec::new();
         let is_tag = |n: &StoreNode| n.kind.starts_with("TAG");
-        let oldest_first =
-            |x: &StoreNode, y: &StoreNode| x.created.cmp(&y.created).then(x.score.cmp(&y.score));
+        // 压力降级按优先级：P3 先丢、P0 最后动；同级旧/低分先
+        let prio = |n: &StoreNode| {
+            memchain_memory::priority_of(&n.kind, n.score, &n.body).rank()
+        };
+        let oldest_first = |x: &StoreNode, y: &StoreNode| {
+            prio(y)
+                .cmp(&prio(x))
+                .then_with(|| x.created.cmp(&y.created))
+                .then_with(|| x.score.cmp(&y.score))
+        };
         let apply =
             |n: &StoreNode,
              to: &'static str,
@@ -3356,7 +3375,6 @@ fn handle_memory_rebalance(req: &Json) -> Json {
 
 use memchain_account::code::generate_code_value;
 use memchain_account::{CodeError, CodeStore, TokenStore};
-use memchain_memory::{is_chatter, near_dup, summarize_node, SYN_GROUPS};
 use memchain_storage::Account;
 use memchain_team::TeamRooms;
 
@@ -4148,130 +4166,78 @@ fn kv_json_array(store: &Store, key: &str) -> Result<Vec<Json>, Json> {
     }
 }
 
-/// 提炼停用字（sidecar STOP）：语义键候选含任一停用字即剔除。
-const EXTRACT_STOP: &str =
-    "的了是在和与或就都也把被让给对从到为以于而之其这那我你他她它们个们吗呢吧啊呀哦嗯";
-
-/// 会话消息提炼为记忆节点（sidecar extractNodes 口径）：闲聊/短句/
-/// 已有正文/近重复不建（突破节点不去重），总结/打分/同义词键复用
-/// memchain-memory，建后按新近排名重分 SLC 层级。返回新建节点
-/// （layer 已按重分层结果回填，与原路由响应口径一致）。
+/// 会话消息提炼为记忆节点：走 memchain-memory 提炼门——废话/低价值
+/// 闲谈不建节点，只沉淀关键点（带 P0/P1/P2 优先级）；建后按
+/// 「优先级 + 新近」重分 SLC 层级：L1 = 最新 2 + 最高优先 2，
+/// L2 = 次新 4 + 次高优先 4，其余 L3（压力下低优先先降级）。
 fn extract_nodes(store: &Store, session_id: &str) -> Result<Vec<StoreNode>, Json> {
     let msgs = store.list_messages(session_id).map_err(store_err)?;
     let existing = store.list_nodes_by_session(session_id).map_err(store_err)?;
-    let mut existing_norm: HashSet<String> = existing.iter().map(|n| norm_text(&n.body)).collect();
-    let mut existing_bodies: Vec<String> = existing.iter().map(|n| n.body.clone()).collect();
+    let existing_bodies: Vec<String> = existing.iter().map(|n| n.body.clone()).collect();
     let mut parent: Option<String> = store
         .latest_node(session_id)
         .map_err(store_err)?
         .map(|n| n.id);
-    let mut made: Vec<StoreNode> = Vec::new();
-    for m in &msgs {
-        let text = js_trim(&m.text);
-        if text.encode_utf16().count() < 8
-            || is_chatter(text)
-            || existing_norm.contains(&norm_text(text))
-        {
-            continue;
-        }
-        let sum = summarize_node(text, &m.role);
-        if !sum.breakthrough && existing_bodies.iter().any(|b| near_dup(b, &sum.body)) {
-            continue;
-        }
-        // 语义键：同义词表命中（长词优先）+ 高频词（频次优先），取 5
-        let mut freq: HashMap<String, usize> = HashMap::new();
-        for t in tokenize(text) {
-            if t.encode_utf16().count() > 1 {
-                *freq.entry(t).or_insert(0) += 1;
-            }
-        }
-        let mut known: Vec<String> = Vec::new();
-        for w in SYN_GROUPS.iter().flat_map(|g| g.iter()) {
-            if w.encode_utf16().count() >= 2 && text.contains(w) && !known.iter().any(|k| k == w) {
-                known.push(w.to_string());
-            }
-        }
-        known.sort_by(|a, b| {
-            b.encode_utf16()
-                .count()
-                .cmp(&a.encode_utf16().count())
-                .then_with(|| text.find(a.as_str()).cmp(&text.find(b.as_str())))
-        });
-        let mut grams: Vec<(String, usize)> = freq
-            .into_iter()
-            .filter(|(t, _)| {
-                !t.chars().any(|c| EXTRACT_STOP.contains(c))
-                    && !known.iter().any(|w| w.contains(t.as_str()))
-            })
-            .collect();
-        grams.sort_by(|a, b| {
-            b.1.cmp(&a.1)
-                .then_with(|| text.find(a.0.as_str()).cmp(&text.find(b.0.as_str())))
-        });
-        let keys: Vec<String> = known
-            .iter()
-            .cloned()
-            .chain(grams.into_iter().map(|(t, _)| t))
-            .take(5)
-            .collect();
-        let decision: Vec<&str> = [
-            "决定", "目标", "重要", "记住", "方案", "结论", "问题", "修复", "完成", "计划",
-        ]
-        .into_iter()
-        .filter(|w| text.contains(w))
+    let input: Vec<memchain_memory::ExtractMessage> = msgs
+        .iter()
+        .map(|m| memchain_memory::ExtractMessage {
+            role: m.role.clone(),
+            text: m.text.clone(),
+            created: m.created,
+        })
         .collect();
-        let mut tags: Vec<String> = Vec::new();
-        if sum.breakthrough {
-            tags.push("突破".to_string());
-        }
-        for t in decision
-            .iter()
-            .map(|s| s.to_string())
-            .chain(keys.iter().cloned())
-        {
-            if !tags.contains(&t) {
-                tags.push(t);
-            }
-        }
-        tags.truncate(4);
+    let extracted = memchain_memory::extract_nodes(
+        &input,
+        &existing_bodies,
+        memchain_storage::now_ms(),
+    );
+    let mut made: Vec<StoreNode> = Vec::new();
+    for n in extracted {
         let node = StoreNode {
             id: gen_id("s"),
             session_id: session_id.to_string(),
-            title: sum.title.clone(),
-            body: sum.body.clone(),
-            kind: if sum.breakthrough {
-                "TAG 突破点".to_string()
-            } else if sum.score >= 55 {
-                "TAG 关键点".to_string()
-            } else {
-                "RAG 语义点".to_string()
-            },
-            tags: Json::Arr(tags.into_iter().map(Json::Str).collect()).to_line(),
-            sem_keys: Json::Arr(keys.into_iter().map(Json::Str).collect()).to_line(),
-            score: sum.score,
+            title: n.title,
+            body: n.body,
+            kind: n.kind,
+            tags: Json::Arr(n.tags.into_iter().map(Json::Str).collect()).to_line(),
+            sem_keys: Json::Arr(n.sem_keys.into_iter().map(Json::Str).collect()).to_line(),
+            score: n.score,
             layer: "L1".to_string(),
             parent: parent.clone(),
-            created: if m.created != 0 {
-                m.created
-            } else {
-                memchain_storage::now_ms()
-            },
+            created: n.created,
         };
         parent = Some(node.id.clone());
         store.insert_node(&node).map_err(store_err)?;
         made.push(node);
-        existing_norm.insert(norm_text(text));
-        existing_bodies.push(sum.body);
     }
-    // 提炼后按新近排名重分层（rank<4 L1、<12 L2、其余 L3）
-    let ranked = store.ranked_node_layers(session_id).map_err(store_err)?;
-    let changes: Vec<(String, memchain_storage::Layer)> = ranked
+    // 优先级 + 新近重分层
+    let all = store.list_nodes_by_session(session_id).map_err(store_err)?;
+    let prio = |n: &StoreNode| memchain_memory::priority_of(&n.kind, n.score, &n.body).rank();
+    let mut by_recent: Vec<&StoreNode> = all.iter().collect();
+    by_recent.sort_by(|a, b| b.created.cmp(&a.created).then(b.id.cmp(&a.id)));
+    let mut by_prio: Vec<&StoreNode> = all.iter().collect();
+    by_prio.sort_by(|a, b| {
+        prio(a)
+            .cmp(&prio(b))
+            .then_with(|| b.score.cmp(&a.score))
+            .then_with(|| b.created.cmp(&a.created))
+    });
+    let mut layer_of: HashMap<String, &'static str> = HashMap::new();
+    for n in by_recent.iter().take(2).chain(by_prio.iter().take(2)) {
+        layer_of.insert(n.id.clone(), "L1");
+    }
+    for n in by_recent.iter().skip(2).take(4).chain(by_prio.iter().skip(2).take(4)) {
+        layer_of.entry(n.id.clone()).or_insert("L2");
+    }
+    let changes: Vec<(String, memchain_storage::Layer)> = all
         .iter()
-        .enumerate()
-        .filter_map(|(rank, (id, layer))| {
-            let next = memchain_storage::layer_for_rank(rank);
-            if next.as_str() != layer {
-                Some((id.clone(), next))
+        .filter_map(|n| {
+            let next = layer_of.get(&n.id).copied().unwrap_or("L3");
+            if next != n.layer {
+                Some((
+                    n.id.clone(),
+                    memchain_storage::Layer::parse(next).unwrap_or(memchain_storage::Layer::L3),
+                ))
             } else {
                 None
             }
@@ -4280,16 +4246,8 @@ fn extract_nodes(store: &Store, session_id: &str) -> Result<Vec<StoreNode>, Json
     if !changes.is_empty() {
         store.set_node_layers(&changes).map_err(store_err)?;
     }
-    // 新建节点 layer 回填重分层结果（原路由 made[i].layer 同步）
-    let layer_of: HashMap<&str, &str> = ranked
-        .iter()
-        .enumerate()
-        .map(|(rank, (id, _))| (id.as_str(), memchain_storage::layer_for_rank(rank).as_str()))
-        .collect();
     for n in &mut made {
-        if let Some(l) = layer_of.get(n.id.as_str()) {
-            n.layer = l.to_string();
-        }
+        n.layer = layer_of.get(&n.id).copied().unwrap_or("L3").to_string();
     }
     Ok(made)
 }
@@ -5467,12 +5425,17 @@ fn handle_multi_run(req: &Json, emit: &mut dyn FnMut(Json)) -> Json {
     };
     let task = pick_str(req, &body, &["task"]).unwrap_or_default();
     let mode = pick_str(req, &body, &["mode"]).unwrap_or_else(|| "auto".to_string());
-    // sidecar 口径：rounds 缺省/0 按 2，钳制在编排层做（1..=5）
-    let rounds = pick(req, &body, "rounds")
-        .and_then(|v| v.as_f64())
-        .map(|n| n as i64)
-        .filter(|n| *n != 0)
-        .unwrap_or(2);
+    // 商讨时长：durationSecs 直传（0=首轮即停），或 durationMin
+    // 分钟（默认 30，钳制 1..=120）；到时/收敛提前停，不按轮数
+    let duration_secs: u64 = match pick(req, &body, "durationSecs").and_then(|v| v.as_f64()) {
+        Some(n) => n.clamp(0.0, 7200.0) as u64,
+        None => {
+            let mins = pick(req, &body, "durationMin")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(30.0);
+            (mins.clamp(1.0, 120.0) as u64) * 60
+        }
+    };
     // 提供商目录：传了 providers 用目录；没传则按槽位合成
     // （顶层 baseUrl/apiKey 平铺到各槽位，目录地址兜底）
     let configs = match providers_directory(req, &body) {
@@ -5518,7 +5481,7 @@ fn handle_multi_run(req: &Json, emit: &mut dyn FnMut(Json)) -> Json {
             )));
         }
     };
-    match execute_multi_with_progress(&caller, &slots, &mode, rounds, &task, &mut on_step) {
+    match execute_multi_with_progress(&caller, &slots, &mode, duration_secs, &task, &mut on_step) {
         Ok(out) => {
             let mut pairs = Vec::new();
             if stream {
@@ -7275,7 +7238,7 @@ mod tests {
 
     #[test]
     fn multi_run_discuss_stream_steps_and_single() {
-        // 商讨 1 轮：副1/副2/主裁决 3 次调用，providers 目录注入密钥
+        // 商讨时长 0：首轮后到时停，副1/副2/主裁决 3 次调用，providers 目录注入密钥
         let (base, handle) = mock_http(3, |request| {
             let reply = if request.contains("提出方案") {
                 "方案甲"
@@ -7291,7 +7254,7 @@ mod tests {
             )
         });
         let lines = req_lines(&format!(
-            r#"{{"op":"multi.run","stream":true,"mode":"discuss","rounds":1,"task":"做方案","slots":["custom / m0","custom / m1","custom / m2"],"providers":[{{"id":"custom","baseUrl":"{base}","apiKey":"sk-multi"}}]}}"#
+            r#"{{"op":"multi.run","stream":true,"mode":"discuss","durationSecs":0,"task":"做方案","slots":["custom / m0","custom / m1","custom / m2"],"providers":[{{"id":"custom","baseUrl":"{base}","apiKey":"sk-multi"}}]}}"#
         ));
         assert_eq!(lines.len(), 3, "2 条 step + done：{lines:?}");
         assert_eq!(lines[0].get("event").unwrap().as_str().unwrap(), "step");

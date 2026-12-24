@@ -206,7 +206,9 @@ export interface MultiConfig {
   enabled: boolean;
   /** slot「providerId / model」，空串 = 未选；[0] 是主智能体 */
   slots: [string, string, string];
-  rounds: number;
+  /** 商讨时长（分钟，1–120，默认 30）：商讨按情况进行不按轮数，
+   * 到时或各方收敛（无新增分歧）提前停，主智能体汇总 */
+  durationMin: number;
 }
 
 /** 团队协作状态（本机保存；房间本身在队长机 sidecar 内存里，重启即失效） */

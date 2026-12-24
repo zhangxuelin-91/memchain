@@ -6,7 +6,8 @@ pub mod execute;
 
 pub use execute::{
     execute_multi, execute_multi_with_progress, split_plan_parts, AgentCaller, AgentError,
-    DirectoryCaller, ModelCaller, MultiOutcome, StepResult,
+    DirectoryCaller, ModelCaller, MultiOutcome, StepResult, CONVERGED_MARK, MAX_DISCUSS_ROUNDS,
+    MAX_DISCUSS_TRANSCRIPT_CHARS,
 };
 
 /// 模型槽位：`"provider / model"` 解析结果。
@@ -58,16 +59,17 @@ pub struct PlanStep {
     pub role: String,
 }
 
-/// 商讨计划：给定槽位列表（首个为主、其余为副，最多主+两副）、
-/// 请求模式与轮次，产出实际模式与步骤序列。
+/// 商讨计划：给定槽位列表（首个为主、其余为副，最多主+两副）与
+/// 请求模式，产出实际模式与步骤序列。
 ///
-/// 口径与 sidecar 一致：
+/// 口径：
 /// - 主槽位缺失由调用方先行报错（这里以空计划表示不可执行）；
 /// - 无副智能体或 mode=single → Single；
 /// - mode=split → 拆解/分方向（每副一步）/汇总；
-/// - 其余（auto/discuss）→ 商讨 rounds 轮（钳制 1..=5），
-///   副 1 提方案、副 2 挑刺反驳，最后主裁决。
-pub fn plan_multi(slots: &[Option<Slot>], mode: &str, rounds: i64) -> (MultiMode, Vec<PlanStep>) {
+/// - 其余（auto/discuss）→ 商讨按情况进行、不按固定轮数：
+///   计划只列首轮（副 1 提方案、副 2 挑刺反驳）+ 主裁决，
+///   实际轮次由执行层的商讨时长/收敛/安全上限决定。
+pub fn plan_multi(slots: &[Option<Slot>], mode: &str) -> (MultiMode, Vec<PlanStep>) {
     if slots.first().map_or(true, |s| s.is_none()) {
         return (MultiMode::Single, Vec::new());
     }
@@ -102,20 +104,17 @@ pub fn plan_multi(slots: &[Option<Slot>], mode: &str, rounds: i64) -> (MultiMode
         });
         return (MultiMode::Split, steps);
     }
-    let rounds = rounds.clamp(1, 5);
     let mut steps = Vec::new();
-    for r in 1..=rounds {
-        for i in 0..subs.len() {
-            steps.push(PlanStep {
-                agent: format!("副智能体 {}", i + 1),
-                phase: format!("商讨第 {r} 轮"),
-                role: if i == 0 {
-                    "提出方案，尽量具体可执行".to_string()
-                } else {
-                    "挑刺反驳，指出漏洞并给修正".to_string()
-                },
-            });
-        }
+    for i in 0..subs.len() {
+        steps.push(PlanStep {
+            agent: format!("副智能体 {}", i + 1),
+            phase: "商讨第 1 轮（按情况）".to_string(),
+            role: if i == 0 {
+                "提出方案，尽量具体可执行".to_string()
+            } else {
+                "挑刺反驳，指出漏洞并给修正".to_string()
+            },
+        });
     }
     steps.push(PlanStep {
         agent: "主智能体".to_string(),
@@ -146,40 +145,38 @@ mod tests {
     }
 
     #[test]
-    fn plan_discuss_roles_and_round_clamp() {
+    fn plan_discuss_roles_first_round_only() {
         let slots = vec![slot("a / m1"), slot("b / m2"), slot("c / m3")];
-        let (mode, steps) = plan_multi(&slots, "auto", 2);
+        let (mode, steps) = plan_multi(&slots, "auto");
         assert_eq!(mode, MultiMode::Discuss);
-        // 2 轮 × 2 副 + 主裁决
-        assert_eq!(steps.len(), 5);
+        // 商讨不按固定轮数：计划只列首轮 2 副 + 主裁决，
+        // 实际轮次由时长/收敛/安全上限决定
+        assert_eq!(steps.len(), 3);
         assert_eq!(steps[0].agent, "副智能体 1");
         assert!(steps[0].role.contains("提出方案"));
         assert!(steps[1].role.contains("挑刺反驳"));
-        assert_eq!(steps[4].agent, "主智能体");
-        // 轮次钳制 1..=5
-        let (_, steps) = plan_multi(&slots, "discuss", 99);
-        assert_eq!(steps.len(), 5 * 2 + 1);
-        let (_, steps) = plan_multi(&slots, "discuss", 0);
-        assert_eq!(steps.len(), 1 * 2 + 1);
+        assert_eq!(steps[0].phase, "商讨第 1 轮（按情况）");
+        assert_eq!(steps[2].agent, "主智能体");
+        assert_eq!(steps[2].phase, "裁决");
     }
 
     #[test]
     fn plan_single_and_split() {
         let only_main = vec![slot("a / m1")];
-        let (mode, steps) = plan_multi(&only_main, "auto", 2);
+        let (mode, steps) = plan_multi(&only_main, "auto");
         assert_eq!(mode, MultiMode::Single);
         assert_eq!(steps.len(), 1);
         // 显式 single 即使有副也单跑
         let slots = vec![slot("a / m1"), slot("b / m2")];
-        assert_eq!(plan_multi(&slots, "single", 2).0, MultiMode::Single);
+        assert_eq!(plan_multi(&slots, "single").0, MultiMode::Single);
         // 分方向：拆解 + 每副一步 + 汇总
-        let (mode, steps) = plan_multi(&slots, "split", 2);
+        let (mode, steps) = plan_multi(&slots, "split");
         assert_eq!(mode, MultiMode::Split);
         assert_eq!(steps.len(), 3);
         assert_eq!(steps[0].phase, "拆解");
         assert_eq!(steps[2].phase, "汇总");
         // 主槽位缺失：空计划（调用方报错「主智能体还没选模型」）
-        let (mode, steps) = plan_multi(&[None, slot("b / m2")], "auto", 2);
+        let (mode, steps) = plan_multi(&[None, slot("b / m2")], "auto");
         assert_eq!(mode, MultiMode::Single);
         assert!(steps.is_empty());
     }

@@ -23,16 +23,20 @@
 //! - 索引缓存：doc_entry 内容签名缓存（同 JS），长驻进程热查复用；
 //!   内容变签名必变，不吃旧索引。
 
+mod context;
 mod doc;
 mod extract;
+mod priority;
 mod prompt;
 mod query;
 mod search;
 mod text;
 mod tree_scope;
 
+pub use context::{pack_history, HistoryTurn};
 pub use doc::{doc_entry, AttrValue, DocEntry};
 pub use extract::{extract_nodes, ExtractMessage, ExtractedNode};
+pub use priority::{has_strong_signal, is_filler_sentence, priority_of, worth_remembering, Priority};
 pub use prompt::{analyze_prompt, local_optimize_prompt, OptimizedPrompt, PromptAnalysis};
 pub use query::{canon_attr, parse_query, Constraints, ParsedQuery, SYN_GROUPS};
 pub use search::{

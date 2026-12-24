@@ -1,6 +1,7 @@
 // 链式记忆控制台：标题栏图例横排（9 类节点颜色，单文件 v45）+ 树形节点
 // （父子缩进连接线）+ 记忆页语义修改框（v46 挪入记忆页底部）。
-// 图谱为规整树布局：子树跨度居中、同层对齐、卡片节点、祖先链高亮、可折叠。
+// 图谱仿石堆 Cairn：默认 Dagre 分层布局（另有横向/纵向规整树），
+// 卡片节点、祖先链高亮、可折叠、Shift 多选、按创建时间回放、快照/恢复。
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   KIND_COLOR, kindClass, type MemoryNode, type ModelOption, type NodeKind,
@@ -449,7 +450,15 @@ function layoutTree(
     cursor += span(n, new Set()) + 0.7; // 根与根之间多留一截
   };
   roots.forEach(placeRoot);
-  nodes.forEach(placeRoot); // 环上节点兜底成根，不丢节点
+  // 兜底只补真正不可达的节点；折叠藏住的子树不能当根重新冒出来
+  const reachable = new Set<string>();
+  const mark = (n: MemoryNode) => {
+    if (reachable.has(n.id)) return;
+    reachable.add(n.id);
+    for (const k of kids.get(n.id) ?? []) mark(k);
+  };
+  roots.forEach(mark);
+  nodes.forEach((n) => { if (!reachable.has(n.id)) placeRoot(n); });
   // 归一化到左上角 (0,0)，bounds 即整棵树尺寸
   let minX = Infinity; let minY = Infinity;
   let maxX = -Infinity; let maxY = -Infinity;
@@ -464,6 +473,134 @@ function layoutTree(
   return {
     placed, visible, kids, treeParent, descCount,
     bounds: { w: maxX - minX, h: maxY - minY }, maxDepth,
+  };
+}
+
+/** Dagre 式分层布局（仿石堆 Cairn）：按父链最长路径分层（rank），
+ * 层内用父/子节点位置重心（barycenter）上下多轮排序减少连线交叉；
+ * 同层紧凑等距、整层居中对齐。折叠口径与规整树一致（折叠节点可见、
+ * 子树隐藏），卡片/连线/Fit/视口裁剪全部复用。 */
+function layoutDagre(
+  nodes: MemoryNode[], dir: 'lr' | 'tb', collapsed: ReadonlySet<string>,
+): TreeLayout {
+  const { byId, kids, roots, descCount, parentOf } = buildTree(nodes);
+  const pitch = PITCH[dir];
+  // 可见集 + DFS 初始序（重心排序前的稳定起点）
+  const visibleSet = new Set<string>();
+  const dfsOrder: MemoryNode[] = [];
+  const walk = (n: MemoryNode) => {
+    if (visibleSet.has(n.id)) return;
+    visibleSet.add(n.id);
+    dfsOrder.push(n);
+    if (!collapsed.has(n.id)) for (const k of kids.get(n.id) ?? []) walk(k);
+  };
+  roots.forEach(walk);
+  // 兜底只补真正不可达的节点；折叠藏住的子树不能当根重新冒出来
+  const reachable = new Set<string>();
+  const mark = (n: MemoryNode) => {
+    if (reachable.has(n.id)) return;
+    reachable.add(n.id);
+    for (const k of kids.get(n.id) ?? []) mark(k);
+  };
+  roots.forEach(mark);
+  nodes.forEach((n) => { if (!reachable.has(n.id)) walk(n); });
+  // rank = 父链最长路径（单父即深度，仍按最长路径口径算）
+  const rankMemo = new Map<string, number>();
+  const rankOf = (n: MemoryNode, seen: Set<string>): number => {
+    const hit = rankMemo.get(n.id);
+    if (hit !== undefined) return hit;
+    const parentId = parentOf.get(n.id);
+    const parent = parentId && visibleSet.has(parentId)
+      ? byId.get(parentId) : undefined;
+    const rank = parent && !seen.has(parent.id)
+      ? rankOf(parent, new Set([...seen, n.id])) + 1 : 0;
+    rankMemo.set(n.id, rank);
+    return rank;
+  };
+  const layers = new Map<number, MemoryNode[]>();
+  let maxRank = 0;
+  for (const n of dfsOrder) {
+    const rank = rankOf(n, new Set());
+    maxRank = Math.max(maxRank, rank);
+    layers.set(rank, [...(layers.get(rank) ?? []), n]);
+  }
+  const visibleKids = (n: MemoryNode) => (collapsed.has(n.id)
+    ? [] : (kids.get(n.id) ?? []).filter((k) => visibleSet.has(k.id)));
+  // barycenter 多轮排序：下行看父位置、上行看子位置均值，
+  // 无邻居的节点保持原位；整轮无变化即停（上限 8 轮防抖动）
+  const pos = new Map<string, number>();
+  const syncPos = () => {
+    // 位置归一化到 0..1，层宽不同时父/子重心才可比
+    for (const layer of layers.values()) {
+      layer.forEach((n, i) => pos.set(
+        n.id, layer.length <= 1 ? 0.5 : i / (layer.length - 1)));
+    }
+  };
+  syncPos();
+  const signature = () => [...layers.values()]
+    .map((layer) => layer.map((n) => n.id).join(',')).join('|');
+  for (let iter = 0; iter < 8; iter++) {
+    const before = signature();
+    for (let rank = 1; rank <= maxRank; rank++) {
+      const layer = layers.get(rank) ?? [];
+      const bary = (n: MemoryNode) => {
+        const parentId = parentOf.get(n.id);
+        return parentId && pos.has(parentId)
+          ? pos.get(parentId)! : pos.get(n.id) ?? 0;
+      };
+      layer.sort((a, b) => bary(a) - bary(b)
+        || (pos.get(a.id) ?? 0) - (pos.get(b.id) ?? 0));
+      syncPos();
+    }
+    for (let rank = maxRank - 1; rank >= 0; rank--) {
+      const layer = layers.get(rank) ?? [];
+      const bary = (n: MemoryNode) => {
+        const ks = visibleKids(n);
+        return ks.length
+          ? ks.reduce((sum, k) => sum + (pos.get(k.id) ?? 0), 0) / ks.length
+          : pos.get(n.id) ?? 0;
+      };
+      layer.sort((a, b) => bary(a) - bary(b)
+        || (pos.get(a.id) ?? 0) - (pos.get(b.id) ?? 0));
+      syncPos();
+    }
+    if (signature() === before) break;
+  }
+  // 坐标：主轴按 rank 等距，交叉轴层内等距、整层相对最宽层居中
+  const maxSlots = Math.max(1, ...[...layers.values()].map((l) => l.length));
+  const placed = new Map<string, Placed>();
+  const treeParent = new Map<string, string>();
+  const visible: MemoryNode[] = [];
+  for (let rank = 0; rank <= maxRank; rank++) {
+    const layer = layers.get(rank) ?? [];
+    const offset = (maxSlots - layer.length) / 2;
+    layer.forEach((n, i) => {
+      const cross = (offset + i + 0.5) * pitch.cross;
+      const main = rank * pitch.main;
+      const cx = dir === 'lr' ? main + CARD_W / 2 : cross;
+      const cy = dir === 'lr' ? cross : main + CARD_H / 2;
+      placed.set(n.id, {
+        id: n.id, cx, cy, depth: rank,
+        x: cx - CARD_W / 2, y: cy - CARD_H / 2,
+      });
+      const parentId = parentOf.get(n.id);
+      if (parentId && visibleSet.has(parentId)) treeParent.set(n.id, parentId);
+      visible.push(n);
+    });
+  }
+  let minX = Infinity; let minY = Infinity;
+  let maxX = -Infinity; let maxY = -Infinity;
+  for (const q of placed.values()) {
+    minX = Math.min(minX, q.x); minY = Math.min(minY, q.y);
+    maxX = Math.max(maxX, q.x + CARD_W); maxY = Math.max(maxY, q.y + CARD_H);
+  }
+  if (!placed.size) { minX = 0; minY = 0; maxX = 0; maxY = 0; }
+  for (const q of placed.values()) {
+    q.x -= minX; q.y -= minY; q.cx -= minX; q.cy -= minY;
+  }
+  return {
+    placed, visible, kids, treeParent, descCount,
+    bounds: { w: maxX - minX, h: maxY - minY }, maxDepth: maxRank,
   };
 }
 
@@ -527,6 +664,8 @@ const KIND_SHORT: Record<NodeKind, string> = {
 const NodeCard = memo(function NodeCard(props: {
   node: MemoryNode; tag: number; x: number; y: number; dir: 'lr' | 'tb';
   state: 'sel' | 'path' | 'dim' | 'plain';
+  /** Shift 多选中的非主选节点（虚线边框与主选区分） */
+  isMulti?: boolean;
   hasKids: boolean; isCollapsed: boolean; hiddenCount: number;
   onToggle: (id: string) => void;
   onSelect: (id: string) => void;
@@ -536,7 +675,7 @@ const NodeCard = memo(function NodeCard(props: {
   const color = KIND_COLOR[kind].c;
   return (
     <div
-      className={`tnode c-${kind} ${props.state}`}
+      className={`tnode c-${kind} ${props.state}${props.isMulti ? ' multi' : ''}`}
       data-node-id={n.id} role="button" tabIndex={0}
       aria-label={`记忆节点 ${n.title}`}
       title={n.title}
@@ -595,12 +734,22 @@ const NodeCard = memo(function NodeCard(props: {
   );
 });
 
-export function GraphCanvas({ nodes, selectedId, onSelect }: {
+type LayoutMode = 'dagre-tb' | 'dagre-lr' | 'tree-lr' | 'tree-tb';
+
+export function GraphCanvas({
+  nodes, selectedId, onSelect, multiSelectedIds, replayVisibleIds,
+}: {
   nodes: MemoryNode[];
   selectedId?: string | null;
-  onSelect?: (id: string) => void;
+  /** shift=true 为 Shift+点击多选（键盘 Enter 恒为单选） */
+  onSelect?: (id: string, opts?: { shift: boolean }) => void;
+  multiSelectedIds?: ReadonlySet<string>;
+  /** 回放模式：只渲染已显现节点（布局仍按全集算，位置不跳）；null=正常 */
+  replayVisibleIds?: ReadonlySet<string> | null;
 }) {
-  const [dir, setDir] = useState<'lr' | 'tb'>('lr');
+  // 仿石堆 Cairn 默认 Dagre↓ 分层布局
+  const [layoutMode, setLayoutMode] = useState<LayoutMode>('dagre-tb');
+  const dir: 'lr' | 'tb' = layoutMode.endsWith('tb') ? 'tb' : 'lr';
   const [view, setView] = useState({ x: 0, y: 0, k: 1 });
   const viewRef = useRef(view);
   viewRef.current = view;
@@ -608,7 +757,10 @@ export function GraphCanvas({ nodes, selectedId, onSelect }: {
   const [size, setSize] = useState({ w: 0, h: 0 });
   const wrapRef = useRef<HTMLDivElement>(null);
   const layout = useMemo(
-    () => layoutTree(nodes, dir, collapsed), [nodes, dir, collapsed]);
+    () => (layoutMode.startsWith('dagre')
+      ? layoutDagre(nodes, dir, collapsed)
+      : layoutTree(nodes, dir, collapsed)),
+    [nodes, layoutMode, dir, collapsed]);
   const tagOf = useMemo(() => tagIndexMap(nodes), [nodes]);
   const path = useMemo(() => ancestorSet(nodes, selectedId), [nodes, selectedId]);
 
@@ -675,7 +827,7 @@ export function GraphCanvas({ nodes, selectedId, onSelect }: {
       setView(fitRef.current()); // 首帧直接就位，不从左上角飞入
     } else animateTo(fitRef.current());
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [dir, nodes.length, collapsed, size]);
+  }, [layoutMode, nodes.length, collapsed, size]);
   useEffect(() => {
     const el = wrapRef.current;
     if (!el) return;
@@ -697,7 +849,8 @@ export function GraphCanvas({ nodes, selectedId, onSelect }: {
 
   const onSelectRef = useRef(onSelect);
   onSelectRef.current = onSelect;
-  const select = useCallback((id: string) => onSelectRef.current?.(id), []);
+  const select = useCallback(
+    (id: string) => onSelectRef.current?.(id, { shift: false }), []);
 
   // 选中项被折叠藏住时展开祖先；从侧栏选中且不在视口内时平移定位
   const prevSelectedRef = useRef(selectedId ?? null);
@@ -816,7 +969,7 @@ export function GraphCanvas({ nodes, selectedId, onSelect }: {
     pointersRef.current.delete(e.pointerId);
     if (!d) return;
     if (pointersRef.current.size === 0) {
-      if (!d.moved && d.nodeId) onSelect?.(d.nodeId);
+      if (!d.moved && d.nodeId) onSelect?.(d.nodeId, { shift: e.shiftKey });
       dragRef.current = null;
     } else if (d.pinch) {
       // 双指松一指：以剩余手指为新起点继续平移，不跳
@@ -846,20 +999,25 @@ export function GraphCanvas({ nodes, selectedId, onSelect }: {
   const inView = (q: Placed) => !viewRect
     || (q.x + CARD_W >= viewRect.x0 && q.x <= viewRect.x1
       && q.y + CARD_H >= viewRect.y0 && q.y <= viewRect.y1);
-  const rendered = layout.visible.filter((n) => inView(layout.placed.get(n.id)!));
+  const rendered = layout.visible.filter((n) =>
+    (!replayVisibleIds || replayVisibleIds.has(n.id))
+    && inView(layout.placed.get(n.id)!));
   const renderedIds = useMemo(
     () => new Set(rendered.map((n) => n.id)),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [layout, viewRect?.x0, viewRect?.y0, viewRect?.x1, viewRect?.y1]);
+    [layout, replayVisibleIds, viewRect?.x0, viewRect?.y0, viewRect?.x1, viewRect?.y1]);
   const edges = useMemo<EdgeSpec[]>(() => {
     const out: EdgeSpec[] = [];
     for (const n of layout.visible) {
       const parentId = layout.treeParent.get(n.id);
       if (!parentId) continue;
+      if (replayVisibleIds
+        && (!replayVisibleIds.has(n.id) || !replayVisibleIds.has(parentId))) continue;
       if (cull && !renderedIds.has(n.id) && !renderedIds.has(parentId)) continue;
       const a = layout.placed.get(parentId)!;
       const b = layout.placed.get(n.id)!;
-      const onPath = path.has(n.id) && path.has(parentId);
+      const onPath = (path.has(n.id) && path.has(parentId))
+        || (!!multiSelectedIds?.has(n.id) && !!multiSelectedIds?.has(parentId));
       let d: string;
       if (dir === 'lr') {
         const x0 = a.x + CARD_W; const y0 = a.cy;
@@ -872,10 +1030,13 @@ export function GraphCanvas({ nodes, selectedId, onSelect }: {
         const c = Math.max(30, (y1 - y0) / 2);
         d = `M${x0},${y0} C${x0},${y0 + c} ${x1},${y1 - c} ${x1},${y1}`;
       }
-      out.push({ id: n.id, d, onPath, dim: !!selectedId && !onPath });
+      out.push({
+        id: n.id, d, onPath,
+        dim: (!!selectedId || !!multiSelectedIds?.size) && !onPath,
+      });
     }
     return out;
-  }, [layout, dir, path, selectedId, cull, renderedIds]);
+  }, [layout, dir, path, selectedId, multiSelectedIds, replayVisibleIds, cull, renderedIds]);
 
   if (!nodes.length) {
     return (
@@ -899,11 +1060,13 @@ export function GraphCanvas({ nodes, selectedId, onSelect }: {
     >
       <div id="graphTools">
         <select
-          value={dir} aria-label="布局方向"
-          onChange={(e) => setDir(e.target.value as 'lr' | 'tb')}
+          value={layoutMode} aria-label="布局方式" title="布局方式（Dagre 为分层布局）"
+          onChange={(e) => setLayoutMode(e.target.value as LayoutMode)}
         >
-          <option value="lr">横向树</option>
-          <option value="tb">纵向树</option>
+          <option value="dagre-tb">Dagre ↓</option>
+          <option value="dagre-lr">Dagre →</option>
+          <option value="tree-lr">横向树</option>
+          <option value="tree-tb">纵向树</option>
         </select>
         <button
           className={`chip-btn${autoFit ? ' on' : ''}`} aria-pressed={autoFit}
@@ -928,7 +1091,7 @@ export function GraphCanvas({ nodes, selectedId, onSelect }: {
           onClick={() => zoomBy(0.8)}>－</button>
         <span className="graph-zoom">{Math.round(view.k * 100)}%</span>
         <span className="graph-hint">
-          拖动平移 · 滚轮缩放 · 点节点看祖先链 · 双击折叠/展开
+          拖动平移 · 滚轮缩放 · 点节点看祖先链 · Shift+点击多选 · 双击折叠/展开
         </span>
       </div>
       <div
@@ -948,8 +1111,10 @@ export function GraphCanvas({ nodes, selectedId, onSelect }: {
             <NodeCard
               key={n.id} node={n} tag={tagOf.get(n.id) ?? 0}
               x={q.x} y={q.y} dir={dir}
-              state={n.id === selectedId ? 'sel'
-                : path.has(n.id) ? 'path' : selectedId ? 'dim' : 'plain'}
+              state={n.id === selectedId || multiSelectedIds?.has(n.id) ? 'sel'
+                : path.has(n.id) ? 'path'
+                  : selectedId || multiSelectedIds?.size ? 'dim' : 'plain'}
+              isMulti={!!multiSelectedIds?.has(n.id) && n.id !== selectedId}
               hasKids={(layout.kids.get(n.id)?.length ?? 0) > 0}
               isCollapsed={collapsed.has(n.id)}
               hiddenCount={layout.descCount.get(n.id) ?? 0}
@@ -987,6 +1152,37 @@ export interface ChainConsoleProps {
   onDeleteNode?: (id: string) => Promise<boolean>;
 }
 
+/** 快照（localStorage，按会话隔离）：只存恢复能写回的字段
+ * （标题/内容/类型/父节点），恢复走 onUpdateNode/onCreateNode。 */
+interface ChainSnapshot {
+  savedAt: number;
+  nodes: {
+    id: string; title: string; body: string; kind: string;
+    parent: string | null;
+  }[];
+}
+const snapshotKey = (sessionId: string) =>
+  `memchain.chain-snapshot.${sessionId}`;
+function readChainSnapshot(sessionId: string): ChainSnapshot | null {
+  try {
+    const raw = localStorage.getItem(snapshotKey(sessionId));
+    if (!raw) return null;
+    const data = JSON.parse(raw) as Partial<ChainSnapshot>;
+    if (!Array.isArray(data.nodes)) return null;
+    const nodes = data.nodes.filter((n) => n
+      && typeof n.id === 'string' && typeof n.title === 'string'
+      && typeof n.body === 'string' && typeof n.kind === 'string')
+      .map((n) => ({
+        id: n.id, title: n.title, body: n.body, kind: n.kind,
+        parent: typeof n.parent === 'string' ? n.parent : null,
+      }));
+    return {
+      savedAt: typeof data.savedAt === 'number' ? data.savedAt : 0,
+      nodes,
+    };
+  } catch { return null; }
+}
+
 export default function ChainConsole(p: ChainConsoleProps) {
   const [tableOpen, setTableOpen] = useState(false);
   const [sideTab, setSideTab] = useState<
@@ -996,6 +1192,15 @@ export default function ChainConsole(p: ChainConsoleProps) {
   const [busy, setBusy] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [editError, setEditError] = useState<string | null>(null);
+  // Shift 多选（图谱点选；普通点击/键盘单选清空）
+  const [multiIds, setMultiIds] = useState<string[]>([]);
+  // 回放：null=未回放；step=已显现节点数（按 created 顺序）
+  const [replayStep, setReplayStep] = useState<number | null>(null);
+  const [replayPlaying, setReplayPlaying] = useState(false);
+  // 快照/恢复：恢复需两步确认
+  const [confirmRestore, setConfirmRestore] = useState(false);
+  const [snapshotInfo, setSnapshotInfo] = useState<
+    { savedAt: number; count: number } | null>(null);
   // 切会话清残留（渲染期调整，首帧就不串）：删除确认/Hint/编辑错误
   // 是上一会话的，带过去可能误删本会话节点或把 Hint 注入错会话。
   // 语义草稿靠下方 SemanticEditBox 的 key 按会话重挂隔离；
@@ -1007,6 +1212,10 @@ export default function ChainConsole(p: ChainConsoleProps) {
     setHintText('');
     setEditError(null);
     setTableOpen(false);
+    setMultiIds([]);
+    setReplayStep(null); // 切会话退出回放
+    setReplayPlaying(false);
+    setConfirmRestore(false);
   }
   // Esc 返回对话（纵横表打开时其 capture 先关表）；
   // 正在输入 Hint/语义指令/节点编辑时 Esc 只失焦，不退出控制台丢草稿
@@ -1030,20 +1239,54 @@ export default function ChainConsole(p: ChainConsoleProps) {
   const hints = p.nodes.filter((n) => n.kind.includes('Hint'));
   const mistakes = p.nodes.filter((n) => n.mistake || n.kind.includes('记错'));
   const tagOf = tagIndexMap(p.nodes);
-  /** 点任意节点（图谱/树/Hints/记错本/Log）都同步切到 Detail 页签看该节点 */
+  /** 点任意节点（图谱/树/Hints/记错本/Log）都同步切到详情页签看该节点 */
   useEffect(() => {
     if (p.open !== false) return;
     const el = document.activeElement as HTMLElement | null;
     if (el?.closest('#graphWrap')) el.blur();
+    setReplayStep(null); // 关闭控制台退出回放，定时器随之清理
+    setReplayPlaying(false);
   }, [p.open]);
+  const validMultiIds = multiIds.filter(
+    (id) => p.nodes.some((n) => n.id === id));
+  const multiSet = useMemo(() => new Set(validMultiIds),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [JSON.stringify(validMultiIds)]);
   const selectNode = (id: string) => {
+    setMultiIds([]); // 普通点击单选，清多选
     p.onSelectNode?.(id);
     setSideTab('detail');
     setConfirmDelete(false);
     setEditError(null);
   };
-  const tagCount = p.nodes.filter((n) => n.kind.includes('TAG')).length;
-  const ragCount = p.nodes.filter((n) => n.kind.includes('RAG')).length;
+  /** 图谱点选：Shift+点击多选（再点已选节点取消它），普通点击单选 */
+  const selectFromGraph = (id: string, opts?: { shift: boolean }) => {
+    if (!opts?.shift) { selectNode(id); return; }
+    setSideTab('detail');
+    setConfirmDelete(false);
+    setEditError(null);
+    if (validMultiIds.includes(id)) {
+      const next = validMultiIds.filter((x) => x !== id);
+      setMultiIds(next);
+      if (p.selectedId === id && next.length) {
+        p.onSelectNode?.(next[next.length - 1]);
+      }
+      return;
+    }
+    const base = validMultiIds.length ? validMultiIds
+      : p.selectedId && p.selectedId !== id
+        && p.nodes.some((n) => n.id === p.selectedId) ? [p.selectedId] : [];
+    setMultiIds([...base, id]);
+    p.onSelectNode?.(id);
+  };
+  // 事实/意图计数（仿石堆 Cairn 顶栏）：事实=起点/TAG/RAG/突破/记错/手动，
+  // 意图=Intent/目标/Hint；两类合起来即总数
+  const factCount = p.nodes.filter((n) => {
+    const k = kindClass(n);
+    return k === 'origin' || k === 'tag' || k === 'rag'
+      || k === 'break' || k === 'mistake' || k === 'manual';
+  }).length;
+  const intentCount = p.nodes.length - factCount;
   const last = p.nodes[p.nodes.length - 1];
   const editState = sel
     ? (editDrafts[draftKey(sel.id)]
@@ -1098,16 +1341,200 @@ export default function ChainConsole(p: ChainConsoleProps) {
     });
   };
 
+  // ---- 回放：按 created 顺序逐步显现，最新显现节点高亮选中 ----
+  const orderedNodes = useMemo(
+    () => [...p.nodes].sort((a, b) => (a.created || 0) - (b.created || 0)),
+    [p.nodes]);
+  const replayTotal = orderedNodes.length;
+  const replayShown = replayStep === null
+    ? null : Math.max(0, Math.min(replayStep, replayTotal));
+  const replayVisibleIds = useMemo(
+    () => (replayShown === null ? null
+      : new Set(orderedNodes.slice(0, replayShown).map((n) => n.id))),
+    [orderedNodes, replayShown]);
+  const onSelectNodeRef = useRef(p.onSelectNode);
+  onSelectNodeRef.current = p.onSelectNode;
+  const lastReplaySelRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (replayShown === null || replayShown === 0) return;
+    const latest = orderedNodes[replayShown - 1];
+    if (!latest) return;
+    const key = `${p.sessionId ?? ''}:${replayShown}:${latest.id}`;
+    if (lastReplaySelRef.current === key) return;
+    lastReplaySelRef.current = key;
+    setMultiIds((prev) => (prev.length ? [] : prev));
+    onSelectNodeRef.current?.(latest.id);
+  }, [replayShown, orderedNodes, p.sessionId]);
+  useEffect(() => {
+    if (!replayPlaying || replayShown === null) return;
+    if (replayShown >= replayTotal) { setReplayPlaying(false); return; }
+    // 节点多时加速，免得上百个节点回放几分钟
+    const intervalMs = replayTotal > 60 ? 180 : replayTotal > 25 ? 320 : 650;
+    const timer = setInterval(
+      () => setReplayStep((prev) => (prev === null ? prev : prev + 1)),
+      intervalMs);
+    return () => clearInterval(timer);
+  }, [replayPlaying, replayShown, replayTotal]);
+  const enterReplay = () => {
+    if (!replayTotal) return;
+    lastReplaySelRef.current = null;
+    setMultiIds([]);
+    setSideTab('detail');
+    setReplayStep(1);
+    setReplayPlaying(replayTotal > 1);
+  };
+  const exitReplay = () => {
+    lastReplaySelRef.current = null;
+    setReplayPlaying(false);
+    setReplayStep(null);
+  };
+  const toggleReplayPlay = () => {
+    if (replayShown === null) return;
+    if (replayShown >= replayTotal) {
+      lastReplaySelRef.current = null;
+      setReplayStep(1);
+      setReplayPlaying(replayTotal > 1);
+    } else setReplayPlaying((v) => !v);
+  };
+
+  // ---- 快照 / 恢复（localStorage，按会话隔离） ----
+  useEffect(() => {
+    if (!p.sessionId) { setSnapshotInfo(null); return; }
+    const snap = readChainSnapshot(p.sessionId);
+    setSnapshotInfo(snap
+      ? { savedAt: snap.savedAt, count: snap.nodes.length } : null);
+  }, [p.sessionId, p.open]);
+  const saveSnapshot = () => {
+    if (!p.sessionId) {
+      p.onNotice?.('还没有打开会话，先打开一个对话再存快照。');
+      return;
+    }
+    const snap: ChainSnapshot = {
+      savedAt: Date.now(),
+      nodes: p.nodes.map((n) => ({
+        id: n.id, title: n.title, body: n.body, kind: n.kind,
+        parent: n.parent ?? null,
+      })),
+    };
+    try {
+      localStorage.setItem(snapshotKey(p.sessionId), JSON.stringify(snap));
+    } catch (e) {
+      p.onNotice?.(`快照没存上：${e instanceof Error ? e.message : String(e)}`);
+      return;
+    }
+    setSnapshotInfo({ savedAt: snap.savedAt, count: snap.nodes.length });
+    setConfirmRestore(false);
+    p.onNotice?.(`已存快照：${snap.nodes.length} 个节点（${
+      new Date(snap.savedAt).toLocaleString('zh-CN', { hour12: false })
+    }），点「恢复」可回到这一刻。`);
+  };
+  const restoreSnapshot = async () => {
+    if (!p.sessionId || busy) return;
+    const snap = readChainSnapshot(p.sessionId);
+    if (!snap) {
+      setSnapshotInfo(null);
+      setConfirmRestore(false);
+      p.onNotice?.('还没有快照，先点「快照」存一份再恢复。');
+      return;
+    }
+    const sid = p.sessionId;
+    const currentById = new Map(p.nodes.map((n) => [n.id, n]));
+    let updated = 0; let recreated = 0; let unchanged = 0; let failed = 0;
+    await runBusy(async () => {
+      for (const sn of snap.nodes) {
+        if (sessionIdRef.current !== sid) return; // 切会话中止，不串写
+        const cur = currentById.get(sn.id);
+        if (cur) {
+          if (cur.title === sn.title && cur.body === sn.body
+            && cur.kind === sn.kind) { unchanged += 1; continue; }
+          const ok = p.onUpdateNode
+            ? await p.onUpdateNode(sn.id, {
+              title: sn.title, body: sn.body, kind: sn.kind,
+            }) : false;
+          if (ok) updated += 1; else failed += 1;
+        } else {
+          // parent 指向现存节点才带；父节点也被删时挂到链首，
+          // 重建出的新 id 拿不到，不能拿旧 id 当父节点
+          const parent = sn.parent && currentById.has(sn.parent)
+            ? sn.parent : null;
+          const ok = p.onCreateNode
+            ? await p.onCreateNode({
+              title: sn.title, body: sn.body, kind: sn.kind, parent,
+            }) : false;
+          if (ok) recreated += 1; else failed += 1;
+        }
+      }
+    });
+    if (sessionIdRef.current !== sid) return;
+    setConfirmRestore(false);
+    p.onNotice?.(`已恢复快照：更新 ${updated} 条、重建 ${recreated} 条`
+      + `${unchanged ? `、${unchanged} 条未变` : ''}`
+      + `${failed ? `、${failed} 条失败` : ''}`
+      + '；快照外的多余节点未删除。');
+  };
+
   return (
     <>
     <div id="graphWrap" className={p.open === false ? undefined : 'show'} aria-hidden={p.open === false}>
       <div id="graphBar">
         <button className="chip-btn" onClick={p.onBack}>← 返回对话</button>
         <span className="gt ic-inline">{IconChain} {p.sessionTitle ? `${p.sessionTitle} · ` : ''}链式记忆控制台</span>
-        <span style={{ fontSize: 12, color: 'var(--muted)' }}>
-          TAG {tagCount} · RAG {ragCount} · Hint {hints.length} · 共 {p.nodes.length} 节点
+        <span style={{ fontSize: 12.5, color: 'var(--muted)', whiteSpace: 'nowrap' }}>
+          {factCount} 个事实 · {intentCount} 个意图 · 共 {p.nodes.length} 节点
         </span>
         <span style={{ flex: 1 }} />
+        <button
+          className={`chip-btn${replayStep !== null ? ' on' : ''}`}
+          disabled={!p.nodes.length}
+          aria-pressed={replayStep !== null}
+          title={p.nodes.length
+            ? '按节点产生顺序逐步回放链的生长过程'
+            : '暂无节点，不能回放'}
+          onClick={() => (replayStep !== null ? exitReplay() : enterReplay())}
+        >回放</button>
+        <button
+          className="chip-btn" disabled={busy || !p.nodes.length}
+          title={p.nodes.length
+            ? '把当前会话节点存为快照（本机保存，按会话隔离）'
+            : '暂无节点，不能存快照'}
+          onClick={saveSnapshot}
+        >快照</button>
+        {confirmRestore ? (
+          <>
+            <span className="restore-confirm">用快照恢复？</span>
+            <button
+              className="chip-btn" disabled={busy}
+              title="已有节点按快照内容更新，缺失节点重建，快照外节点不删除"
+              onClick={() => void restoreSnapshot()}
+            >{busy ? '恢复中…' : '确认恢复'}</button>
+            <button
+              className="chip-btn" disabled={busy}
+              onClick={() => setConfirmRestore(false)}
+            >取消</button>
+          </>
+        ) : (
+          <button
+            className="chip-btn" disabled={busy}
+            title={snapshotInfo
+              ? '恢复到快照时刻（已有节点更新、缺失重建、不删多余节点）'
+              : '还没有快照，先点「快照」存一份'}
+            onClick={() => {
+              if (!snapshotInfo) {
+                p.onNotice?.('还没有快照，先点「快照」存一份再恢复。');
+                return;
+              }
+              setConfirmRestore(true);
+            }}
+          >恢复</button>
+        )}
+        {snapshotInfo && (
+          <span className="snapshot-meta">
+            快照 {new Date(snapshotInfo.savedAt).toLocaleString('zh-CN', {
+              month: 'numeric', day: 'numeric',
+              hour: '2-digit', minute: '2-digit', hour12: false,
+            })} · {snapshotInfo.count} 节点
+          </span>
+        )}
         <button
           className="chip-btn" disabled={busy} title="添加一个探索方向（Intent）节点"
           onClick={() => void runBusy(() => p.onCreateNode?.({
@@ -1142,16 +1569,46 @@ export default function ChainConsole(p: ChainConsoleProps) {
         <button
           className="chip-btn" title="导出本会话记忆节点快照（JSON 文件）"
           onClick={p.onExportSnapshot}
-        >Snapshot 导出</button>
+        >导出</button>
         <KindLegend />
+        {replayShown !== null && (
+          <div className="replay-bar">
+            <button
+              className="chip-btn" aria-pressed={replayPlaying}
+              title={replayShown >= replayTotal && !replayPlaying
+                ? '从头再回放一遍' : replayPlaying ? '暂停回放' : '继续回放'}
+              onClick={toggleReplayPlay}
+            >{replayPlaying ? '暂停'
+              : replayShown >= replayTotal ? '重播' : '播放'}</button>
+            <input
+              type="range" min={1} max={replayTotal} step={1}
+              value={replayShown} aria-label="回放进度"
+              onChange={(e) => {
+                setReplayPlaying(false);
+                setReplayStep(Number(e.target.value));
+              }}
+            />
+            <span className="replay-count">{replayShown} / {replayTotal}</span>
+            <span className="replay-hint">
+              {replayShown > 0
+                ? `最新：${orderedNodes[replayShown - 1]?.title ?? ''}`
+                : '拖动滑杆或点播放，逐步显现节点'}
+            </span>
+            <button className="chip-btn" onClick={exitReplay}>退出回放</button>
+          </div>
+        )}
       </div>
       <div id="graphBody">
-        <GraphCanvas nodes={p.nodes} selectedId={p.selectedId} onSelect={selectNode} />
+        <GraphCanvas
+          nodes={p.nodes} selectedId={p.selectedId}
+          onSelect={selectFromGraph} multiSelectedIds={multiSet}
+          replayVisibleIds={replayVisibleIds}
+        />
         <div id="graphSide">
           <div id="sideTabs">
-            {([['detail', 'Detail'], ['hints', `Hints${hints.length ? ` ${hints.length}` : ''}`],
-              ['mistakes', `记错本${mistakes.length ? ` ${mistakes.length}` : ''}`],
-              ['log', 'Log']] as const).map(([id, label]) => (
+            {([['detail', '详情'], ['hints', `提示 ${hints.length}`],
+              ['mistakes', `记错本 ${mistakes.length}`],
+              ['log', '日志']] as const).map(([id, label]) => (
               <button
                 key={id} className={sideTab === id ? 'on' : ''}
                 onClick={() => setSideTab(id)}
@@ -1160,7 +1617,30 @@ export default function ChainConsole(p: ChainConsoleProps) {
           </div>
           {sideTab === 'detail' && (
             <div className="side-page on">
-              {sel && editState ? (
+              {validMultiIds.length > 1 ? (
+                <div>
+                  <div className="multi-head">
+                    已选 {validMultiIds.length} 个节点
+                    <span>Shift+点击继续加选 · 点任意一条单选查看</span>
+                  </div>
+                  {validMultiIds.map((id) => {
+                    const n = p.nodes.find((x) => x.id === id);
+                    if (!n) return null;
+                    return (
+                      <button
+                        key={id} type="button"
+                        className="hint-item multi-item"
+                        title={`单选查看「${n.title}」`}
+                        onClick={() => selectNode(id)}
+                      >
+                        <span className="id-badge">{tagLabel(tagOf, id)}</span>
+                        <span className="mtitle">{n.title}</span>
+                        <span className="mkind">{n.kind}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              ) : sel && editState ? (
                 <div className="detail-card">
                   <div className="detail-head">
                     <span className="id-badge">{tagLabel(tagOf, sel.id)}</span>
@@ -1276,9 +1756,9 @@ export default function ChainConsole(p: ChainConsoleProps) {
                   </div>
                 </div>
               ) : (
-                <div className="empty">
-                  <div className="ring-lg" />单击图谱中的节点<br />
-                  <span style={{ fontSize: 12 }}>这里显示并可编辑该节点的记忆内容</span>
+                <div className="detail-empty">
+                  <b>点击节点或连线</b>
+                  <span>按住 Shift 点击可多选</span>
                 </div>
               )}
               <div className="sec-title">TAG 因果链</div>
@@ -1288,7 +1768,9 @@ export default function ChainConsole(p: ChainConsoleProps) {
               <SemanticEditBox
                 key={p.sessionId ?? 'none'}
                 models={p.models} onSubmit={p.onSemanticEdit}
-                selectedTitle={sel?.title ?? null}
+                selectedTitle={validMultiIds.length > 1 && sel
+                  ? `${sel.title}（多选 ${validMultiIds.length} 个中的主选）`
+                  : sel?.title ?? null}
               />
             </div>
           )}

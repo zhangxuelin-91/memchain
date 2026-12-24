@@ -178,7 +178,8 @@ function loadMulti(): MultiConfig {
   return {
     enabled: !!m?.enabled,
     slots: [slots[0] ?? '', slots[1] ?? '', slots[2] ?? ''],
-    rounds: [1, 2, 3, 5].includes(Number(m?.rounds)) ? Number(m?.rounds) : 2,
+    // 旧配置的 rounds（商讨轮数）已废弃、直接忽略；时长缺省 30 分钟
+    durationMin: Math.min(120, Math.max(1, Math.trunc(Number(m?.durationMin)) || 30)),
   };
 }
 
@@ -891,7 +892,7 @@ export const useAppStore = create<AppState>()((set, get) => {
             try {
               const m = get().multi;
               const r = await api.runMulti({
-                slots: m.slots.filter(Boolean), task: sendText, rounds: m.rounds,
+                slots: m.slots.filter(Boolean), task: sendText, durationMin: m.durationMin,
                 signal: abort.signal, domains: get().domains,
               });
               reply = [

@@ -2562,6 +2562,26 @@ pub(crate) fn handle_chat_send(req: &Json, emit: &mut dyn FnMut(Json)) -> Json {
         _ => return pre_err(400, "消息不能为空".to_string()),
     };
     let mut messages = parse_chat_messages(&b);
+    // 上下文打包：超预算时早期对话只留提炼摘要、废话丢弃，
+    // 最近原文与当前问题保留，提高窗口利用率（原文仍在记录里）
+    {
+        let budget = b
+            .get("contextBudgetChars")
+            .and_then(|v| v.as_f64())
+            .map(|v| v.clamp(4000.0, 200_000.0) as usize)
+            .unwrap_or(24_000);
+        let turns: Vec<memchain_memory::HistoryTurn> = messages
+            .iter()
+            .map(|m| memchain_memory::HistoryTurn {
+                role: m.role.clone(),
+                text: m.content.clone(),
+            })
+            .collect();
+        messages = memchain_memory::pack_history(&turns, budget)
+            .into_iter()
+            .map(|t| ChatMessage::new(t.role, t.text))
+            .collect();
+    }
     // MCP/Skill 作用域：形状先校验，名单与注入在 with_store 内
     let chat_scope = match parse_chat_scope(&b) {
         Ok(v) => v,
@@ -2615,6 +2635,18 @@ pub(crate) fn handle_chat_send(req: &Json, emit: &mut dyn FnMut(Json)) -> Json {
                         let mut used = 0usize;
                         let mut lines: Vec<String> = Vec::new();
                         for h in &out.results {
+                            // 低优先级存量节点不占注入预算（记错拦截/纠正除外）
+                            let prio = memchain_memory::priority_of(
+                                h.get("kind").and_then(|v| v.as_str()).unwrap_or(""),
+                                h.get("score").and_then(|v| v.as_f64()).unwrap_or(0.0) as i64,
+                                h.get("body").and_then(|v| v.as_str()).unwrap_or(""),
+                            );
+                            if prio == memchain_memory::Priority::P3
+                                && h.get("correction").is_none()
+                                && h.get("mistakeBlocked").is_none()
+                            {
+                                continue;
+                            }
                             let layer = h.get("layer").and_then(|v| v.as_str()).unwrap_or("L1");
                             let cap = match layer {
                                 "L1" => 800,
@@ -2653,7 +2685,10 @@ pub(crate) fn handle_chat_send(req: &Json, emit: &mut dyn FnMut(Json)) -> Json {
                                 store,
                                 h.get("session_id").and_then(|v| v.as_str()).unwrap_or(""),
                             );
-                            let line = format!("- [{layer}·来源:{source}{t_tag}] {text}{corr}");
+                            let line = format!(
+                                "- [{}·{layer}·来源:{source}{t_tag}] {text}{corr}",
+                                prio.as_str()
+                            );
                             if used + js_len(&line) > 4000 {
                                 break;
                             }
@@ -2852,11 +2887,20 @@ pub(crate) fn handle_multi_send(req: &Json) -> Json {
             m
         }
     };
-    let rounds_raw = match b.get("rounds") {
-        Some(v) if truthy(v) => js_number(v),
-        _ => 2.0,
+    // 商讨按情况不按轮数：时长滑杆 durationMin（默认 30 分钟，
+    // 钳制 1..=120），到时/收敛提前停；durationSecs 供内部/测试直传
+    let duration_secs: u64 = match b.get("durationSecs") {
+        Some(v) if truthy(v) || matches!(v, Json::Num(_)) => {
+            js_number(v).clamp(0.0, 7200.0) as u64
+        }
+        _ => {
+            let mins = match b.get("durationMin") {
+                Some(v) if truthy(v) => js_number(v),
+                _ => 30.0,
+            };
+            (mins.clamp(1.0, 120.0) as u64) * 60
+        }
     };
-    let rounds = rounds_raw.clamp(1.0, 5.0) as i64;
     with_store(req, |store| {
         let mut configs: Vec<ProviderConfig> = Vec::new();
         for slot in slots.iter().flatten() {
@@ -2881,7 +2925,7 @@ pub(crate) fn handle_multi_send(req: &Json) -> Json {
             &caller,
             &slots,
             &mode,
-            rounds,
+            duration_secs,
             &task,
             &mut |_| {},
         ) {

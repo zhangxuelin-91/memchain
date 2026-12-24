@@ -1,11 +1,11 @@
 {
-  "version": "0.3.57",
-  "packageUrl": "package-0.3.57.json",
-  "sha256": "ad5ff8fe67b43121b915872deb1e5a2316927ade5f009efd0e15a4f32c82631c",
-  "notes": "使用领域选择与行业知识库：首次选2个领域，150条知识包进入推理链",
+  "version": "0.3.58",
+  "packageUrl": "package-0.3.58.json",
+  "sha256": "94344f32dfd5c2b1952bbd282ca004e3e55749bf3e66ec49b7cf452ae3d78450",
+  "notes": "记忆只记关键点过滤废话+优先级SLC降级/Cairn Dagre控制台回放快照/商讨时长滑杆默认30分钟",
   "installer": {
     "version": "0.3.57",
     "url": "https://github.com/zhangxuelin-91/memchain/releases/download/v0.3.57/MemChain_0.3.57_x64-setup.exe",
-    "notes": "忆链 MemChain 0.3.57 Windows 安装包（NSIS）"
+    "notes": "0.3.57 领域知识库，需重装"
   }
 }

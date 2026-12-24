@@ -1432,32 +1432,35 @@ export interface MultiResult {
   final: string;
 }
 
-/** 主+副商讨/分方向（sidecar 编排，mode=auto 按有无副智能体决定） */
+/** 主+副商讨/分方向（sidecar 编排，mode=auto 按有无副智能体决定）。
+ * 商讨按情况进行、不按轮数：durationMin 为商讨时长（分钟），
+ * 到时或各方收敛（无新增分歧）提前停，主智能体汇总。 */
 export async function runMulti(args: {
-  slots: string[]; task: string; rounds: number; signal?: AbortSignal;
+  slots: string[]; task: string; durationMin: number; signal?: AbortSignal;
   /** 使用领域：知识库注入多智能体商讨推理链 */
   domains?: string[];
 }): Promise<MultiResult> {
   // 重复模型拦截：同一 slot 配多个智能体只会重复花钱商讨，
-  // 按顺序去重；轮数夹到 1..5；同任务在途重复提交只跑一次
+  // 按顺序去重；时长夹到 1..120 分钟（缺省 30）；
+  // 同任务在途重复提交只跑一次
   const slots = [...new Set(args.slots.map((x) => x.trim()).filter(Boolean))];
   if (!slots.length) {
     throw new ApiError('多智能体还没选模型：先给主智能体选一个', 400);
   }
-  const rounds = Math.min(5, Math.max(1, Math.trunc(args.rounds) || 1));
+  const durationMin = Math.min(120, Math.max(1, Math.trunc(args.durationMin) || 30));
   const run = async () => {
       const d = await api<MultiResult>('/api/multi', {
         method: 'POST', signal: args.signal,
-        // 无停止信号时按 sidecar 300s 额度 + 余量自管超时；
+        // 无停止信号时按商讨时长 + 汇总余量自管超时；
         // 带 signal 时停止权归调用方，不叠加计时
-        timeoutMs: args.signal ? undefined : 310_000,
-        body: JSON.stringify({ slots, task: args.task, rounds, mode: 'auto', ...(args.domains?.length ? { domains: args.domains } : {}) }),
+        timeoutMs: args.signal ? undefined : durationMin * 60_000 + 300_000,
+        body: JSON.stringify({ slots, task: args.task, durationMin, mode: 'auto', ...(args.domains?.length ? { domains: args.domains } : {}) }),
       });
       return { mode: str(d.mode), steps: d.steps ?? [], final: str(d.final) };
   };
   // 带停止信号时不去重：停掉后同任务重发必须真重跑
   return args.signal ? run()
-    : dedupeInflight(`multi:${slots.join('|')}:${rounds}:${args.task}`, run);
+    : dedupeInflight(`multi:${slots.join('|')}:${args.task}`, run);
 }
 
 // ---------- 更新（关于页：检查/应用/通道/更新源，sidecar 已有接口） ----------

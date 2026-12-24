@@ -21,6 +21,7 @@
 use std::collections::HashSet;
 
 use crate::query::SYN_GROUPS;
+use crate::priority::{priority_of, worth_remembering};
 use crate::text::{is_chatter, near_dup, norm_text, summarize_node, tokenize, STOP};
 use crate::{js_len, js_trim};
 
@@ -42,6 +43,8 @@ pub struct ExtractedNode {
     pub tags: Vec<String>,
     pub sem_keys: Vec<String>,
     pub score: i64,
+    /// 优先级 P0/P1/P2（P3 已被提炼门过滤，不建节点）。
+    pub priority: String,
     /// 恒为 `L1`（与 sidecar 建节点时一致，重分层归调用方）。
     pub layer: String,
     /// 上一新节点在返回数组中的下标；-1 表示挂调用方的 parentId。
@@ -118,6 +121,11 @@ pub fn extract_nodes(
             continue;
         }
         let sum = summarize_node(text, &m.role);
+        // 提炼门：废话/低价值闲谈不建节点（原文留在对话里，
+        // 不进记忆/轨迹、不占上下文预算）
+        if !worth_remembering(text, &m.role, sum.score, sum.breakthrough) {
+            continue;
+        }
         // 近重复去重：与已有节点总结高度重合则不新建，但突破节点不去重
         if !sum.breakthrough && bodies.iter().any(|b| near_dup(b, &sum.body)) {
             continue;
@@ -143,16 +151,19 @@ pub fn extract_nodes(
         } else {
             (made.len() - 1) as i64
         };
+        let kind = if sum.breakthrough {
+            "TAG 突破点".to_string()
+        } else if sum.score >= 55 {
+            "TAG 关键点".to_string()
+        } else {
+            "RAG 语义点".to_string()
+        };
+        let priority = priority_of(&kind, sum.score, text).as_str().to_string();
         made.push(ExtractedNode {
             title: sum.title.clone(),
             body: sum.body.clone(),
-            kind: if sum.breakthrough {
-                "TAG 突破点".to_string()
-            } else if sum.score >= 55 {
-                "TAG 关键点".to_string()
-            } else {
-                "RAG 语义点".to_string()
-            },
+            kind,
+            priority,
             tags,
             sem_keys: keys,
             score: sum.score,
@@ -336,11 +347,19 @@ mod tests {
     }
 
     #[test]
-    fn plain_node_is_rag_semantic_point() {
+    fn plain_chatter_not_remembered_but_semantic_fact_is() {
+        // 低价值闲谈不建节点（不是所有都记住）
+        let nodes = extract_nodes(
+            &[msg("assistant", "今天下午去图书馆借了三本书回来慢慢看。", 100)],
+            &[],
+            999,
+        );
+        assert!(nodes.is_empty(), "闲谈不应建节点：{nodes:?}");
+        // 有信息量的语义事实建 RAG 点，优先级 P2
         let nodes = extract_nodes(
             &[msg(
                 "assistant",
-                "今天下午去图书馆借了三本书回来慢慢看。",
+                "向量检索用余弦相似度衡量语义接近程度，维度越高表达越细，但计算成本也随之上升，需要在召回率和延迟之间权衡取舍。",
                 100,
             )],
             &[],
@@ -349,5 +368,23 @@ mod tests {
         assert_eq!(nodes.len(), 1, "{nodes:?}");
         assert_eq!(nodes[0].kind, "RAG 语义点", "score={}", nodes[0].score);
         assert!(nodes[0].score < 55);
+    }
+
+    #[test]
+    fn filler_mixed_message_keeps_only_key_sentence() {
+        let nodes = extract_nodes(
+            &[msg(
+                "user",
+                "哈哈好的。决定把青岚计划预算定为三千五百元，负责人陈晓峰。希望对你有帮助。你觉得怎么样？",
+                100,
+            )],
+            &[],
+            999,
+        );
+        assert_eq!(nodes.len(), 1, "{nodes:?}");
+        assert!(nodes[0].body.contains("预算定为三千五百元"), "{}", nodes[0].body);
+        assert!(!nodes[0].body.contains("哈哈"), "废话应过滤：{}", nodes[0].body);
+        assert!(!nodes[0].body.contains("希望对你有帮助"), "{}", nodes[0].body);
+        assert!(["P0", "P1"].contains(&nodes[0].priority.as_str()), "{}", nodes[0].priority);
     }
 }

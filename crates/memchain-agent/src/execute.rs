@@ -8,6 +8,14 @@
 use std::fmt;
 
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
+/// 商讨安全上限：最多轮数（防到时/收敛都不触发时无限烧钱）。
+pub const MAX_DISCUSS_ROUNDS: usize = 20;
+/// 商讨安全上限：商讨记录字符数上限（触顶停并在步骤里明说）。
+pub const MAX_DISCUSS_TRANSCRIPT_CHARS: usize = 120_000;
+/// 副智能体收敛约定标记：同意已有结论且无新增分歧时以此开头。
+pub const CONVERGED_MARK: &str = "【收敛】";
 
 use memchain_model::{ChatMessage, ChatOptions, ModelError, OpenAiClient, ProviderConfig};
 
@@ -191,15 +199,20 @@ impl AgentCaller for DirectoryCaller {
 
 /// 执行编排。`slots` 首个为主、其余为副（None 忽略）；
 /// `mode` 为 auto/discuss/split/single（auto 默认商讨）；
-/// `rounds` 商讨轮次钳制 1..=5。
+/// `duration_secs` 商讨时长预算（秒）：商讨按情况进行、不按
+/// 固定轮数，至少商讨 1 轮，之后每轮结束检查——已用时长
+/// >= duration_secs 到时停、存活副全部以【收敛】开头则收敛停，
+/// 另有安全上限（[`MAX_DISCUSS_ROUNDS`] 轮 /
+/// [`MAX_DISCUSS_TRANSCRIPT_CHARS`] 字符）防无限商讨。
+/// duration_secs=0 时商讨 1 轮即停。分方向/单智能体不受时长影响。
 pub fn execute_multi(
     caller: &dyn AgentCaller,
     slots: &[Option<Slot>],
     mode: &str,
-    rounds: i64,
+    duration_secs: u64,
     task: &str,
 ) -> Result<MultiOutcome, AgentError> {
-    execute_multi_with_progress(caller, slots, mode, rounds, task, &mut |_| {})
+    execute_multi_with_progress(caller, slots, mode, duration_secs, task, &mut |_| {})
 }
 
 /// 同 [`execute_multi`]，每完成一步回调 `on_step`（UI 实时展示用）。
@@ -208,7 +221,7 @@ pub fn execute_multi_with_progress(
     caller: &dyn AgentCaller,
     slots: &[Option<Slot>],
     mode: &str,
-    rounds: i64,
+    duration_secs: u64,
     task: &str,
     on_step: &mut dyn FnMut(&StepResult),
 ) -> Result<MultiOutcome, AgentError> {
@@ -247,7 +260,7 @@ pub fn execute_multi_with_progress(
         }
     }
     let subs: Vec<&Slot> = slots.iter().skip(1).filter_map(|s| s.as_ref()).collect();
-    let (mode, _plan) = plan_multi(slots, mode, rounds);
+    let (mode, _plan) = plan_multi(slots, mode);
 
     let call = |slot: &Slot, agent: &str, phase: &str, system: &str, user: &str| {
         caller
@@ -404,8 +417,10 @@ pub fn execute_multi_with_progress(
             })
         }
         MultiMode::Discuss => {
-            // 商讨/共同推理：副轮流发言（后发言者看得到已有商讨），主裁决
-            let rounds = rounds.clamp(1, 5);
+            // 商讨/共同推理：副轮流发言（后发言者看得到已有商讨），
+            // 主裁决。商讨按情况进行、不按固定轮数：至少 1 轮，
+            // 之后每轮结束按 收敛 → 到时 → 安全上限 顺序检查停。
+            let started = Instant::now();
             let mut steps = Vec::new();
             let mut transcript = String::new();
             // 单个副失败（密钥失效/限流）不拖垮整轮商讨：
@@ -415,7 +430,13 @@ pub fn execute_multi_with_progress(
             let mut failed = vec![false; subs.len()];
             let mut first_err: Option<AgentError> = None;
             let mut any_ok = false;
-            for r in 1..=rounds {
+            let mut stop_reason = String::new();
+            let mut r = 0usize;
+            loop {
+                r += 1;
+                // 本轮存活副的发言数与其中以【收敛】开头的数
+                let mut spoke_ok = 0usize;
+                let mut converged = 0usize;
                 for (i, slot) in subs.iter().enumerate() {
                     if failed[i] {
                         continue;
@@ -426,7 +447,7 @@ pub fn execute_multi_with_progress(
                         "挑刺反驳，指出漏洞并给修正"
                     };
                     let agent = format!("副智能体 {}", i + 1);
-                    let phase = format!("商讨第 {r} 轮");
+                    let phase = format!("商讨第 {r} 轮（按情况）");
                     let shown = if transcript.is_empty() {
                         "（无）"
                     } else {
@@ -437,13 +458,17 @@ pub fn execute_multi_with_progress(
                         &agent,
                         &phase,
                         &format!(
-                            "你是副智能体 {}，与同伴商讨。你的职责：{role}。结论要有依据，不要空话。",
+                            "你是副智能体 {}，与同伴商讨。你的职责：{role}。结论要有依据，不要空话。商讨按情况进行，不按固定轮数：若你同意已有结论且无新增漏洞/分歧，回复必须以【收敛】开头（可简述同意点）；只要还有新增分歧、漏洞或方案，就正常发言、不要以【收敛】开头。",
                             i + 1
                         ),
-                        &format!("任务：{task}\n\n已有商讨：\n{shown}\n\n第 {r} 轮，请发言。"),
+                        &format!("任务：{task}\n\n已有商讨：\n{shown}\n\n第 {r} 轮，请发言（商讨按情况进行，到设定时长或各方收敛即停）。"),
                     ) {
                         Ok(text) => {
                             any_ok = true;
+                            spoke_ok += 1;
+                            if text.trim_start().starts_with(CONVERGED_MARK) {
+                                converged += 1;
+                            }
                             transcript.push_str(&format!("\n{text}\n"));
                             let step = StepResult { agent, phase, text };
                             on_step(&step);
@@ -462,6 +487,38 @@ pub fn execute_multi_with_progress(
                         }
                     }
                 }
+                // 全部副都失败：停（下面整轮报错），不再空转
+                if failed.iter().all(|f| *f) {
+                    break;
+                }
+                // (b) 收敛停：本轮存活副全部【收敛】= 无新增分歧
+                if spoke_ok > 0 && converged == spoke_ok {
+                    stop_reason = "各方已收敛（无新增分歧），提前停止商讨".to_string();
+                    break;
+                }
+                // (a) 到时停：已用时长达到设定商讨时长
+                // （duration_secs=0 时首轮结束即停）
+                if started.elapsed() >= Duration::from_secs(duration_secs) {
+                    stop_reason = format!("已到设定商讨时长（{duration_secs} 秒），停止商讨");
+                    break;
+                }
+                // (c) 安全上限：轮数或商讨记录长度触顶，防无限
+                // 烧钱；触顶在步骤里明说，不假装自然收敛
+                if r >= MAX_DISCUSS_ROUNDS
+                    || transcript.chars().count() >= MAX_DISCUSS_TRANSCRIPT_CHARS
+                {
+                    stop_reason = format!(
+                        "已达安全上限（最多 {MAX_DISCUSS_ROUNDS} 轮 / 商讨记录 {MAX_DISCUSS_TRANSCRIPT_CHARS} 字符），提前停止商讨，防无限商讨"
+                    );
+                    let step = StepResult {
+                        agent: "主智能体".to_string(),
+                        phase: "商讨停止".to_string(),
+                        text: format!("（{stop_reason}，由主智能体汇总已有商讨。）"),
+                    };
+                    on_step(&step);
+                    steps.push(step);
+                    break;
+                }
             }
             if !any_ok {
                 return Err(first_err.expect("全部副失败必有首个错误"));
@@ -471,7 +528,9 @@ pub fn execute_multi_with_progress(
                 "主智能体",
                 "裁决",
                 "你是主智能体，综合商讨给出最终结论，说明采纳与否决的理由。",
-                &format!("任务：{task}\n\n商讨记录：{transcript}"),
+                &format!(
+                    "任务：{task}\n\n商讨记录：{transcript}\n\n商讨停止原因：{stop_reason}。请汇总给出最终结论。"
+                ),
             )?;
             Ok(MultiOutcome {
                 mode,
@@ -507,7 +566,6 @@ mod tests {
     use super::*;
     use crate::parse_slot;
     use std::sync::Mutex;
-    use std::time::{Duration, Instant};
 
     fn slots(list: &[&str]) -> Vec<Option<Slot>> {
         list.iter().map(|s| parse_slot(s)).collect()
@@ -546,21 +604,25 @@ mod tests {
     #[test]
     fn single_mode_calls_main_only_steps_empty() {
         let mock = MockCaller::new(|_, _, user| Ok(format!("完成：{user}")));
-        let out = execute_multi(&mock, &slots(&["a / m1"]), "auto", 2, "写首诗").unwrap();
+        let out = execute_multi(&mock, &slots(&["a / m1"]), "auto", 1800, "写首诗").unwrap();
         assert_eq!(out.mode, MultiMode::Single);
         assert!(out.steps.is_empty(), "single 口径 steps 为空");
         assert_eq!(out.final_text, "完成：写首诗");
         assert_eq!(mock.calls.lock().unwrap().len(), 1);
         // 有副但显式 single 也只跑主
-        let out = execute_multi(&mock, &slots(&["a / m1", "b / m2"]), "single", 2, "t").unwrap();
+        let out = execute_multi(&mock, &slots(&["a / m1", "b / m2"]), "single", 1800, "t").unwrap();
         assert_eq!(out.mode, MultiMode::Single);
     }
 
     #[test]
-    fn discuss_rounds_transcript_and_roles() {
-        let mock = MockCaller::new(|slot, system, _| {
+    fn discuss_until_converged_transcript_and_roles() {
+        // 商讨不按轮数：时长给足 30 分钟，第 2 轮两副都【收敛】
+        // 才停（第 1 轮正常发言不算收敛）
+        let mock = MockCaller::new(|slot, system, user| {
             if system.contains("综合商讨") {
                 Ok("裁决结论".into())
+            } else if user.contains("第 2 轮") {
+                Ok(format!("【收敛】同意已有结论（{}）", slot.provider_id))
             } else {
                 Ok(format!("{}的发言", slot.provider_id))
             }
@@ -570,7 +632,7 @@ mod tests {
             &mock,
             &slots(&["main / m0", "sub1 / m1", "sub2 / m2"]),
             "auto",
-            2,
+            1800,
             "做方案",
             &mut |s| seen.push(format!("{}:{}", s.agent, s.phase)),
         )
@@ -581,22 +643,108 @@ mod tests {
         assert_eq!(
             seen,
             vec![
-                "副智能体 1:商讨第 1 轮",
-                "副智能体 2:商讨第 1 轮",
-                "副智能体 1:商讨第 2 轮",
-                "副智能体 2:商讨第 2 轮"
+                "副智能体 1:商讨第 1 轮（按情况）",
+                "副智能体 2:商讨第 1 轮（按情况）",
+                "副智能体 1:商讨第 2 轮（按情况）",
+                "副智能体 2:商讨第 2 轮（按情况）"
             ]
         );
         let calls = mock.calls.lock().unwrap();
-        // 角色分工：副1 提方案、副2 挑刺
+        // 角色分工：副1 提方案、副2 挑刺；提示词带收敛约定
         assert!(calls[0].1.contains("提出方案"));
         assert!(calls[1].1.contains("挑刺反驳"));
+        assert!(calls[0].1.contains("【收敛】开头"), "{}", calls[0].1);
         // 第 2 个发言者看得到第 1 个的发言；首轮显示（无）
         assert!(calls[0].2.contains("（无）"));
         assert!(calls[1].2.contains("sub1的发言"));
-        // 主裁决拿到完整商讨记录
+        // 主裁决拿到完整商讨记录 + 停止原因（收敛）
         assert!(calls[4].2.contains("商讨记录"));
         assert!(calls[4].2.contains("sub2的发言"));
+        assert!(
+            calls[4].2.contains("商讨停止原因：各方已收敛"),
+            "{}",
+            calls[4].2
+        );
+    }
+
+    #[test]
+    fn discuss_duration_zero_one_round_then_stop() {
+        // duration_secs=0：至少商讨 1 轮，首轮结束到时停，
+        // 不等收敛、不跑第 2 轮
+        let mock = MockCaller::new(|slot, system, _| {
+            if system.contains("综合商讨") {
+                Ok("裁决".into())
+            } else {
+                Ok(format!("{}仍有分歧", slot.provider_id))
+            }
+        });
+        let out = execute_multi(
+            &mock,
+            &slots(&["main / m0", "sub1 / m1", "sub2 / m2"]),
+            "discuss",
+            0,
+            "t",
+        )
+        .unwrap();
+        assert_eq!(out.steps.len(), 2, "只跑 1 轮: {:?}", out.steps);
+        let calls = mock.calls.lock().unwrap();
+        assert_eq!(calls.len(), 3);
+        assert!(
+            calls[2]
+                .2
+                .contains("商讨停止原因：已到设定商讨时长（0 秒）"),
+            "{}",
+            calls[2].2
+        );
+    }
+
+    #[test]
+    fn discuss_safety_cap_rounds_and_transcript() {
+        // 永不收敛 + 时长给足：20 轮安全上限触顶停，步骤里明说
+        let mock = MockCaller::new(|_, system, _| {
+            if system.contains("综合商讨") {
+                Ok("裁决".into())
+            } else {
+                Ok("仍有新增分歧".into())
+            }
+        });
+        let out = execute_multi(
+            &mock,
+            &slots(&["main / m0", "sub1 / m1"]),
+            "discuss",
+            3600,
+            "t",
+        )
+        .unwrap();
+        assert_eq!(out.steps.len(), MAX_DISCUSS_ROUNDS + 1);
+        let stop = out.steps.last().unwrap();
+        assert_eq!(stop.phase, "商讨停止");
+        assert!(stop.text.contains("安全上限"), "{}", stop.text);
+        let calls = mock.calls.lock().unwrap();
+        assert!(calls
+            .last()
+            .unwrap()
+            .2
+            .contains("商讨停止原因：已达安全上限"));
+        drop(calls);
+        // 单轮发言超记录长度上限：首轮结束即触顶停
+        let mock = MockCaller::new(|_, system, _| {
+            if system.contains("综合商讨") {
+                Ok("裁决".into())
+            } else {
+                Ok("长".repeat(MAX_DISCUSS_TRANSCRIPT_CHARS + 1))
+            }
+        });
+        let out = execute_multi(
+            &mock,
+            &slots(&["main / m0", "sub1 / m1"]),
+            "discuss",
+            3600,
+            "t",
+        )
+        .unwrap();
+        assert_eq!(out.steps.len(), 2);
+        assert_eq!(out.steps[1].phase, "商讨停止");
     }
 
     #[test]
@@ -617,7 +765,7 @@ mod tests {
             &mock,
             &slots(&["main / m0", "sub1 / m1", "sub2 / m2"]),
             "split",
-            2,
+            1800,
             "大任务",
         )
         .unwrap();
@@ -664,7 +812,7 @@ mod tests {
             &mock,
             &slots(&["m / m0", "s1 / m1", "s2 / m2"]),
             "split",
-            1,
+            1800,
             "t",
         )
         .unwrap();
@@ -698,7 +846,7 @@ mod tests {
             &mock,
             &slots(&["main / m0", "sub1 / m1", "bad / m2"]),
             "split",
-            1,
+            1800,
             "大任务",
         )
         .unwrap();
@@ -730,7 +878,7 @@ mod tests {
             &mock,
             &slots(&["main / m0", "s1 / m1", "s2 / m2"]),
             "split",
-            1,
+            1800,
             "t",
         )
         .unwrap_err();
@@ -740,18 +888,21 @@ mod tests {
     #[test]
     fn validation_and_call_error_mapping() {
         let mock = MockCaller::new(|_, _, _| Ok("x".into()));
-        let e = execute_multi(&mock, &[None, parse_slot("b / m2")], "auto", 2, "t").unwrap_err();
+        let e = execute_multi(&mock, &[None, parse_slot("b / m2")], "auto", 1800, "t").unwrap_err();
         assert_eq!(e, AgentError::NoMainSlot);
         assert_eq!(e.status_code(), 400);
         assert!(e.to_string().contains("主智能体还没选模型"));
-        let e = execute_multi(&mock, &slots(&["a / m1"]), "auto", 2, "").unwrap_err();
+        let e = execute_multi(&mock, &slots(&["a / m1"]), "auto", 1800, "").unwrap_err();
         assert_eq!(e, AgentError::EmptyTask);
 
         // 商讨中单个副失败：降级继续（失败记进步骤、后续轮
         // 跳过坏副、主照常裁决），不整轮丢失
-        let mock = MockCaller::new(|slot, _, _| {
+        let mock = MockCaller::new(|slot, _, user| {
             if slot.provider_id == "bad" {
                 Err("模型接口 401：key 无效".into())
+            } else if slot.provider_id == "sub2" && user.contains("第 2 轮") {
+                // 存活副第 2 轮收敛停（坏副不计入收敛分母）
+                Ok("【收敛】ok".into())
             } else {
                 Ok("ok".into())
             }
@@ -760,7 +911,7 @@ mod tests {
             &mock,
             &slots(&["main / m0", "bad / m1", "sub2 / m2"]),
             "discuss",
-            2,
+            1800,
             "t",
         )
         .unwrap();
@@ -787,12 +938,16 @@ mod tests {
             &mock,
             &slots(&["main / m0", "bad / m1", "bad2 / m2"]),
             "discuss",
-            2,
+            1800,
             "t",
         )
         .unwrap_err();
         assert_eq!(e.status_code(), 502);
-        assert!(e.to_string().contains("副智能体 1（商讨第 1 轮）"), "{e}");
+        assert!(
+            e.to_string()
+                .contains("副智能体 1（商讨第 1 轮（按情况））"),
+            "{e}"
+        );
         assert!(e.to_string().contains("401"));
 
         // 重复模型/超 3 槽/空槽位调用前拦截（mock 一次都不该被调）
@@ -804,13 +959,13 @@ mod tests {
             slots(&["a / m1", " / m2"]),
             slots(&["a / m1", "b / "]),
         ] {
-            let e = execute_multi(&counting, &bad, "discuss", 2, "t").unwrap_err();
+            let e = execute_multi(&counting, &bad, "discuss", 1800, "t").unwrap_err();
             assert_eq!(e.status_code(), 400, "{bad:?} -> {e}");
             assert!(matches!(e, AgentError::BadSlots(_)), "{e}");
         }
         // 同提供商不同模型放行；空回复是失败不是假成功
         let mock = MockCaller::new(|_, _, _| Ok("  ".into()));
-        let e = execute_multi(&mock, &slots(&["a / m1"]), "single", 1, "t").unwrap_err();
+        let e = execute_multi(&mock, &slots(&["a / m1"]), "single", 1800, "t").unwrap_err();
         assert!(e.to_string().contains("空回复"), "{e}");
     }
 
@@ -853,7 +1008,7 @@ mod tests {
                 None,
             ))
         });
-        let out = execute_multi(&caller, &slots(&["custom / m1"]), "auto", 1, "任务X").unwrap();
+        let out = execute_multi(&caller, &slots(&["custom / m1"]), "auto", 1800, "任务X").unwrap();
         assert_eq!(out.final_text, "主智能体答复");
         let request_body = server.join().unwrap();
         assert!(request_body.contains("任务X"), "{request_body}");
@@ -864,7 +1019,8 @@ mod tests {
         use std::io::{BufRead, BufReader, Read, Write};
         use std::net::TcpListener;
         // 多请求回环服务器：按请求体里的 system 关键词回不同文本，
-        // 商讨 1 轮 = 副1 + 副2 + 主裁决共 3 次调用（同一 provider 复用）
+        // duration_secs=0 商讨 1 轮到时停 = 副1 + 副2 + 主裁决共
+        // 3 次调用（同一 provider 复用）
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}/v1", listener.local_addr().unwrap());
         let server = std::thread::spawn(move || {
@@ -910,7 +1066,7 @@ mod tests {
             &caller,
             &slots(&["custom / m0", "custom / m1", "custom / m2"]),
             "discuss",
-            1,
+            0,
             "做方案",
         )
         .unwrap();
@@ -923,7 +1079,7 @@ mod tests {
 
         // 目录里没有的提供商 → sidecar「未配置」口径，带 agent/phase 定位
         let caller = DirectoryCaller::new(vec![]);
-        let e = execute_multi(&caller, &slots(&["ghost / m0"]), "auto", 1, "t").unwrap_err();
+        let e = execute_multi(&caller, &slots(&["ghost / m0"]), "auto", 1800, "t").unwrap_err();
         assert!(e.to_string().contains("提供商 ghost 未配置"), "{e}");
     }
 }

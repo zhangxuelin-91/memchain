@@ -467,7 +467,7 @@ fn frontend_ui_bugs() {
     sleep_ms(400);
     cdp.eval(
         "[...document.querySelectorAll('#sideTabs button')]\
-         .find(b=>b.textContent.startsWith('Log')).click()",
+         .find(b=>b.textContent.startsWith('日志')).click()",
     );
     sleep_ms(200);
     let log_text = cdp.eval("document.querySelector('#graphSide').textContent");
@@ -486,7 +486,7 @@ fn frontend_ui_bugs() {
           tab:[...document.querySelectorAll('#sideTabs button.on')][0]?.textContent})",
     );
     assert!(
-        detail1["badge"] == json!("TAG#3") && detail1["tab"] == json!("Detail"),
+        detail1["badge"] == json!("TAG#3") && detail1["tab"] == json!("详情"),
         "点 Log 节点同步 Detail 且编号 TAG#3: {detail1}"
     );
     cdp.eval(

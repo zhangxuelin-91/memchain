@@ -1,0 +1,204 @@
+//! 记忆优先级与废话过滤：右侧记忆/轨迹只沉淀关键点，不记对话原文。
+//!
+//! 口径（Avery 2026-12-24）：总结过滤废话、不是所有都记住、有优先级、
+//! 上下文压力大时低优先级先丢弃，提高窗口利用率。
+//! - P0 突破/纠正/最高分：压力再大最后动；
+//! - P1 TAG 关键点（决策/目标/约束/事实值）；
+//! - P2 RAG 语义点；
+//! - P3 低优先：提炼门直接过滤不建节点，存量节点压力下最先降级。
+
+use crate::{contains_any, js_len, js_trim};
+
+/// 记忆优先级，rank 越小越重要。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Priority {
+    P0,
+    P1,
+    P2,
+    P3,
+}
+
+impl Priority {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Priority::P0 => "P0",
+            Priority::P1 => "P1",
+            Priority::P2 => "P2",
+            Priority::P3 => "P3",
+        }
+    }
+    pub fn rank(&self) -> i64 {
+        match self {
+            Priority::P0 => 0,
+            Priority::P1 => 1,
+            Priority::P2 => 2,
+            Priority::P3 => 3,
+        }
+    }
+}
+
+/// 按 kind/score/正文定优先级（与前端 RightPanel 分布口径一致）。
+pub fn priority_of(kind: &str, score: i64, text: &str) -> Priority {
+    if kind.contains("突破") || score >= 80 {
+        Priority::P0
+    } else if kind.starts_with("TAG") || score >= 55 {
+        Priority::P1
+    } else if score >= 40 {
+        Priority::P2
+    } else {
+        let _ = text;
+        Priority::P3
+    }
+}
+
+/// 强信号：决策/约束/偏好/身份/期限/负责人/纠正/明确要求记住。
+/// 命中任一即值得沉淀，哪怕句子很短（「负责人是陈晓峰」）。
+const STRONG_WORDS: &[&str] = &[
+    "决定", "确定", "拍板", "定版", "目标", "必须", "不要", "不能", "禁止", "只能", "规则",
+    "记住", "别忘", "偏好", "喜欢", "讨厌", "习惯", "我是", "我叫", "负责人", "截止", "期限",
+    "预算", "地点", "位置在", "时间是", "日期是", "结论", "方案", "根因", "已解决", "验证通过", "突破", "纠正", "推翻", "改为",
+    "改成", "安排在", "考试", "会议地点", "地址是", "电话", "账号", "密码规则",
+];
+
+const DATE_WORDS: &[&str] = &[
+    "今天", "明天", "后天", "昨天", "本周", "下周", "下下周", "月底", "月初", "年底",
+    "周一", "周二", "周三", "周四", "周五", "周六", "周日", "号之前", "点之前",
+];
+
+/// 数字事实：阿拉伯数字，或中文数字串（至少两字，如三千/八十）。
+fn has_number_fact(text: &str) -> bool {
+    if text.chars().any(|c| c.is_ascii_digit()) {
+        return true;
+    }
+    const ZH: &str = "零一二三四五六七八九十百千万亿两";
+    let mut run = 0usize;
+    for c in text.chars() {
+        if ZH.contains(c) {
+            run += 1;
+            if run >= 2 {
+                return true;
+            }
+        } else {
+            run = 0;
+        }
+    }
+    false
+}
+
+pub fn has_strong_signal(text: &str) -> bool {
+    contains_any(text, STRONG_WORDS)
+        || (contains_any(text, DATE_WORDS) && has_number_fact(text))
+        || (has_number_fact(text)
+            && contains_any(text, &["元", "人", "个", "次", "天", "小时", "分钟", "版本", "%"]))
+}
+
+/// 废话句：应答/寒暄/情绪/助手套话/纯提问（问题本身不是事实）。
+/// 总结时先剔除，整条全是废话则不建节点。
+pub fn is_filler_sentence(s: &str) -> bool {
+    let t = js_trim(s);
+    if t.is_empty() {
+        return true;
+    }
+    let core = t.trim_end_matches(|c: char| {
+        matches!(c, '。' | '！' | '!' | '？' | '?' | '~' | '～' | '…' | '.' | '，' | ',')
+    });
+    const ACK: &[&str] = &[
+        "好的", "好", "嗯", "哦", "知道了", "收到", "谢谢", "感谢", "哈哈", "嘿嘿", "是的",
+        "对", "行", "可以", "没问题", "不客气", "太好了", "无语", "随便", "都行", "你好",
+        "早上好", "晚上好", "晚安", "在吗", "辛苦了", "明白了", "懂了", "原来如此",
+    ];
+    if ACK.contains(&core) {
+        return true;
+    }
+    // 应答词打头短句（哈哈好的/谢谢啦/嗯好的）无事实即废话
+    if js_len(core) <= 6 && ACK.iter().any(|a| core.starts_with(a)) && !has_strong_signal(t) {
+        return true;
+    }
+    // 重复情绪字（哈哈哈/嗯嗯嗯/好好好）
+    let chars: Vec<char> = core.chars().collect();
+    if chars.len() >= 2 && chars.iter().all(|c| *c == chars[0]) {
+        return true;
+    }
+    const META: &[&str] = &[
+        "希望对你有帮助", "希望能帮到你", "如有问题", "随时问我", "随时告诉我", "我来帮你",
+        "让我想想", "让我看看", "我来解释一下", "简单聊聊", "随便聊聊", "闲聊一下",
+        "今天天气不错", "天气真好", "哈哈哈", "嘿嘿嘿",
+    ];
+    if contains_any(t, META) && !has_strong_signal(t) {
+        return true;
+    }
+    // 短寒暄带称呼（雪梨早上好呀）无事实信号即废话
+    if js_len(t) <= 12
+        && contains_any(t, &["早上好", "晚上好", "晚安", "你好", "在吗"])
+        && !has_strong_signal(t)
+    {
+        return true;
+    }
+    // 纯提问：问句本身不沉淀（答案/决定才沉淀），带强信号的除外
+    if (t.ends_with('？') || t.ends_with('?')) && !has_strong_signal(t) {
+        return true;
+    }
+    false
+}
+
+/// 提炼门：这条消息值不值得建记忆节点。
+/// 突破/强信号必记；高分记；其余低分闲谈不记（原文仍在对话里，
+/// 只是不进记忆/轨迹，不占上下文预算）。
+pub fn worth_remembering(text: &str, role: &str, score: i64, breakthrough: bool) -> bool {
+    if breakthrough || has_strong_signal(text) {
+        return true;
+    }
+    if crate::text::split_sentences(text)
+        .iter()
+        .all(|s| is_filler_sentence(s))
+    {
+        return false;
+    }
+    if score >= 42 {
+        return true;
+    }
+    // 用户亲口说的带数字/日期事实，哪怕分不高也留（个人事实）
+    role == "user" && score >= 40 && (has_number_fact(text) || contains_any(text, DATE_WORDS))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn filler_sentences_filtered() {
+        for s in [
+            "好的。", "哈哈哈", "嗯嗯嗯", "雪梨早上好呀", "希望对你有帮助。",
+            "如有问题随时问我。", "你觉得这个怎么样？", "今天天气不错大家聊聊。",
+            "谢谢啦！", "让我想想。",
+        ] {
+            assert!(is_filler_sentence(s), "应判废话：{s}");
+        }
+        for s in [
+            "决定预算定为三千元。", "负责人是陈晓峰。", "不要把密钥写进仓库。",
+            "下周五截止提交。", "根因找到了，验证通过。",
+        ] {
+            assert!(!is_filler_sentence(s), "不应判废话：{s}");
+        }
+    }
+
+    #[test]
+    fn worth_gate_drops_chatter_keeps_facts() {
+        assert!(!worth_remembering("今天下午随便逛了逛商场看看衣服。", "user", 35, false));
+        assert!(!worth_remembering("你觉得呢？", "user", 30, false));
+        assert!(worth_remembering("负责人是陈晓峰", "user", 25, false));
+        assert!(worth_remembering("预算定为三千元，下周五截止。", "user", 40, false));
+        assert!(worth_remembering("根因终于找到。", "assistant", 30, true));
+        assert!(worth_remembering("长篇分析得出的关键结论在此。", "assistant", 60, false));
+    }
+
+    #[test]
+    fn priority_tiers() {
+        assert_eq!(priority_of("TAG 突破点", 50, ""), Priority::P0);
+        assert_eq!(priority_of("RAG 语义点", 85, ""), Priority::P0);
+        assert_eq!(priority_of("TAG 关键点", 55, ""), Priority::P1);
+        assert_eq!(priority_of("RAG 语义点", 45, ""), Priority::P2);
+        assert_eq!(priority_of("RAG 语义点", 30, ""), Priority::P3);
+        assert!(Priority::P0.rank() < Priority::P3.rank());
+    }
+}

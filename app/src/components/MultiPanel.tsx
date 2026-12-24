@@ -1,6 +1,7 @@
-// 多智能体协同：最多 3 个模型（主 + 两副），只选模型与商讨轮数，
+// 多智能体协同：最多 3 个模型（主 + 两副），只选模型与商讨时长，
 // 协作方式按任务自动（sidecar /api/multi 编排）。开启后输入框发送
 // 走多智能体：副智能体商讨/分方向，主智能体汇总结论。
+// 商讨按情况进行、不按轮数：到设定时长或各方收敛提前停。
 import { useAppStore } from '../store/useAppStore';
 
 const ROLES = ['主智能体', '副智能体 1', '副智能体 2'];
@@ -113,20 +114,30 @@ export default function MultiPanel() {
         </div>
       ))}
       <div className="mp-field">
-        <label>商讨轮数</label>
-        <select
-          aria-label="商讨轮数"
-          value={multi.rounds}
+        <label style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline' }}>
+          <span>商讨时长</span>
+          <span>{multi.durationMin} 分钟</span>
+        </label>
+        <input
+          type="range" min={1} max={120} step={1}
+          aria-label="商讨时长（分钟）"
+          value={multi.durationMin}
+          style={{
+            padding: 0, border: 'none', background: 'transparent',
+            accentColor: 'var(--ink)', cursor: 'pointer',
+          }}
           onChange={(e) => {
             const n = Number(e.target.value);
-            s.setMulti({ ...multi, rounds: n });
-            s.showNotice(multi.enabled
-              ? `商讨轮数已设为 ${n} 轮，下一次发送生效`
-              : `商讨轮数已设为 ${n} 轮，开启协同后按这个轮数商讨`);
+            s.setMulti({ ...multi, durationMin: n });
           }}
-        >
-          {[1, 2, 3, 5].map((n) => <option key={n} value={n}>{n} 轮</option>)}
-        </select>
+          onPointerUp={() => s.showNotice(multi.enabled
+            ? `商讨时长已设为 ${multi.durationMin} 分钟，下一次发送生效`
+            : `商讨时长已设为 ${multi.durationMin} 分钟，开启协同后按这个时长商讨`)}
+        />
+        <p className="mp-intro" style={{ marginTop: 6 }}>
+          商讨按情况进行，不按轮数：到设定时长，或各方收敛
+          （无新增分歧）就提前停，主智能体汇总结论。
+        </p>
       </div>
       {dupSlot && (
         <div className="form-err" role="alert">

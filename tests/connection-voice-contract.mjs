@@ -212,14 +212,14 @@ globalThis.window = {
   check('分派同任务连按只推一条', fetches === 1, `fetches=${fetches}`);
   fetches = 0;
   const [m1] = await Promise.all([
-    api.runMulti({ slots: ['a / m1', 'a / m1', 'b / m2', ''], task: '题', rounds: 99 }),
-    api.runMulti({ slots: ['a / m1', 'b / m2'], task: '题', rounds: 5 }),
+    api.runMulti({ slots: ['a / m1', 'a / m1', 'b / m2', ''], task: '题', durationMin: 999 }),
+    api.runMulti({ slots: ['a / m1', 'b / m2'], task: '题', durationMin: 120 }),
   ]);
-  check('多智能体重复模型去重+轮数夹取+在途去重',
+  check('多智能体重复模型去重+时长夹取+在途去重',
     fetches === 1 && bodies.at(-1).slots.join() === 'a / m1,b / m2'
-    && bodies.at(-1).rounds === 5 && m1.final === '结论',
+    && bodies.at(-1).durationMin === 120 && m1.final === '结论',
     JSON.stringify(bodies.at(-1)));
-  const noModel = await api.runMulti({ slots: ['', ''], task: '题', rounds: 1 })
+  const noModel = await api.runMulti({ slots: ['', ''], task: '题', durationMin: 30 })
     .catch((x) => x);
   check('多智能体无模型人话拒绝', /还没选模型/.test(noModel.message));
 }

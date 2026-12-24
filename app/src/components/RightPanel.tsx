@@ -27,6 +27,13 @@ export interface RightPanelProps {
 
 export default function RightPanel(p: RightPanelProps) {
   const count = (layer: string) => p.nodes.filter((n) => n.layer === layer).length;
+  // 记忆优先级口径：P0 突破/关键，P1 TAG/重要，P2 语义，P3 低优先
+  const priorityOf = (n: MemoryNode) =>
+    (n.kind.includes('突破') || n.score >= 80) ? 'P0'
+      : (n.kind.startsWith('TAG') || n.score >= 55) ? 'P1'
+        : n.score >= 40 ? 'P2' : 'P3';
+  const priorityCount = (level: string) =>
+    p.nodes.filter((n) => priorityOf(n) === level).length;
   // 页签常驻挂载（打开过才挂）：切页签不丢任务草稿/预览网址/
   // 文件位置/语义修改指令；没打开过的页签不预加载不轮询
   const [visited, setVisited] = useState<Set<RightTab>>(() => new Set([p.tab]));
@@ -54,6 +61,17 @@ export default function RightPanel(p: RightPanelProps) {
             </div>
             <div className="stat"><b>{p.slcLabel ?? '—'}</b><span>SLC 占用 / 1M 预算</span></div>
           </div>
+          <p style={{
+            color: 'var(--ink)', fontSize: 12.5, fontWeight: 600,
+            margin: '12px 0 4px',
+          }}>
+            优先级分布：P0 突破/关键 {priorityCount('P0')} · P1 重要 {priorityCount('P1')}
+            {' '}· P2 语义 {priorityCount('P2')} · P3 低优先 {priorityCount('P3')}
+          </p>
+          <p className="mp-intro" style={{ marginBottom: 4 }}>
+            记忆只提炼关键点、过滤废话，不记对话原文；
+            上下文压力大时低优先级先降级丢弃，P0/P1 优先保留。
+          </p>
           <div className="sec-title">TAG 因果链</div>
           <MemoryTree nodes={p.nodes} selectedId={p.selectedNodeId} onSelect={p.onSelectNode} />
           {p.scope && p.scope.length > 0 && (

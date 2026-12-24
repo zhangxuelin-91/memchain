@@ -467,7 +467,7 @@ fn full_check() {
     // 多智能体
     let multi = side.post(
         "/api/multi",
-        json!({ "task": "商讨青岚项目推进方案", "mode": "discuss", "rounds": 1,
+        json!({ "task": "商讨青岚项目推进方案", "mode": "discuss", "durationSecs": 0,
             "slots": ["mockp / mock-1", "mockp / mock-2", "mockp / mock-3"] }),
     );
     let multi_j = multi.json();

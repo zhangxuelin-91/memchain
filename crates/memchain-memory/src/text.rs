@@ -172,7 +172,8 @@ pub fn split_sentences(text: &str) -> Vec<String> {
 const SENTENCE_KEYWORDS: &[&str] = &[
     "决定", "确定", "目标", "重要", "关键", "必须", "不要", "方案", "结论", "问题", "修复", "完成",
     "失败", "成功", "记住", "规则", "阈值", "上限", "选择", "放弃", "改为", "新增", "删除", "因为",
-    "所以", "导致",
+    "所以", "导致", "需要", "成本", "风险", "原因", "影响", "区别", "优点", "缺点", "步骤",
+    "方法", "原理", "权衡",
 ];
 
 /// `[A-Za-z][A-Za-z0-9_+-]{2,}` 是否出现。
@@ -199,6 +200,12 @@ fn sentence_score(p: &str, role: &str) -> i64 {
     if contains_any(p, SENTENCE_KEYWORDS) {
         sc += 4;
     }
+    if crate::priority::has_strong_signal(p) {
+        sc += 3;
+    }
+    if p.ends_with('？') || p.ends_with('?') {
+        sc -= 4; // 纯提问不是事实，总结里让位给结论句
+    }
     if has_break_signal(p) {
         sc += 7;
     }
@@ -209,7 +216,7 @@ fn sentence_score(p: &str, role: &str) -> i64 {
         sc += 1;
     }
     let len = js_len(p);
-    if (10..=60).contains(&len) {
+    if (10..=120).contains(&len) {
         sc += 2;
     }
     if role == "user" {
@@ -230,13 +237,20 @@ pub struct Summary {
 /// 总结：保留得分最高的至多 3 句（按原文顺序），突破句必留信号；
 /// 无完整句子时整段作正文。
 pub fn summarize_node(text: &str, role: &str) -> Summary {
-    let parts = split_sentences(text);
+    let all_parts = split_sentences(text);
+    // 先过滤废话句（应答/寒暄/套话/纯提问），只总结有信息量的句子；
+    // 全是废话时低分返回，提炼门据此不建节点。
+    let parts: Vec<String> = all_parts
+        .iter()
+        .filter(|p| !crate::priority::is_filler_sentence(p))
+        .cloned()
+        .collect();
     if parts.is_empty() {
         return Summary {
             title: text.chars().take(24).collect(),
-            body: text.to_string(),
-            breakthrough: has_break_signal(text),
-            score: 20,
+            body: text.chars().take(120).collect(),
+            breakthrough: false,
+            score: 10,
         };
     }
     let mut ranked: Vec<(usize, i64)> = parts
@@ -254,14 +268,29 @@ pub fn summarize_node(text: &str, role: &str) -> Summary {
     chosen.sort_by_key(|x| x.0);
     let best = ranked[0];
     let breakthrough = has_break_signal(text);
+    // 长度只给少量分：长篇废话不能靠字数混进高优先级
     let score = 20.0
-        + (js_len(text) as f64 / 5.0).min(25.0)
+        + (js_len(text) as f64 / 8.0).min(15.0)
         + (best.1 * 3) as f64
         + if breakthrough { 18.0 } else { 0.0 }
         + if role == "user" { 5.0 } else { 0.0 };
+    // 正文封顶约 320 字：记忆是提炼不是原文，单句超长也截断
+    let mut body = String::new();
+    for x in &chosen {
+        let piece = &parts[x.0];
+        if body.chars().count() + piece.chars().count() > 320 {
+            let room = 320usize.saturating_sub(body.chars().count());
+            if room > 20 {
+                body.extend(piece.chars().take(room));
+                body.push('…');
+            }
+            break;
+        }
+        body.push_str(piece);
+    }
     Summary {
         title: parts[best.0].chars().take(30).collect(),
-        body: chosen.iter().map(|x| parts[x.0].as_str()).collect(),
+        body,
         breakthrough,
         score: score.min(100.0).round() as i64,
     }
@@ -480,7 +509,7 @@ mod tests {
         assert!(s.breakthrough);
         assert!(s.score > 50, "score={}", s.score);
         let empty = summarize_node("短", "user");
-        assert_eq!(empty.score, 20);
+        assert_eq!(empty.score, 10, "短句/废话低分，提炼门过滤");
         assert_eq!(empty.body, "短");
     }
 
