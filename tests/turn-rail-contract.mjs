@@ -29,6 +29,6 @@ check('目录条右侧刻度+当前加粗', css.includes('.turn-item-tick{')
 check('条目单行省略号', css.includes('.turn-item-text{flex:1;min-width:0;white-space:nowrap'));
 check('展开动画', css.includes('.turn-rail.open .turn-panel{opacity:1'));
 check('对话流原生滚动条隐藏', base.includes('#stream::-webkit-scrollbar{width:0;height:0}'));
-check('其余区域滚动条保留', base.includes('::-webkit-scrollbar{width:12px'));
+check('其余区域滚动条保留', base.includes('::-webkit-scrollbar{width:8px'));
 console.log(`\n${pass}/${pass + fail} passed`);
 process.exit(fail ? 1 : 0);

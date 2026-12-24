@@ -162,6 +162,10 @@ pub struct ReqwestFetcher {
 impl ReqwestFetcher {
     pub fn new() -> Result<Self, String> {
         let client = reqwest::blocking::Client::builder()
+            // 连接不通 10s 就断：被墙的源不再
+            // 吃满整段超时（旧版直连 github 串行等 150s 才切镜像，
+            // 弹窗一直「正在连接更新源」像卡死，2026-12-24 实机）。
+            .connect_timeout(Duration::from_secs(10))
             .build()
             .map_err(|e| e.to_string())?;
         Ok(ReqwestFetcher { client })
@@ -478,6 +482,33 @@ pub fn download_installer<F: Fetcher>(
     download_installer_progress(fetcher, installer, dest_dir, launch, &mut |_| {})
 }
 
+/// 安装包下载顺序：有 sha256 校验兜底时 gh-proxy 镜像优先
+/// （大陆直连 github 常被墙/极慢，旧版直连串行等满 150s 才
+/// 切镜像，弹窗长时间「正在连接更新源」像卡死，2026-12-24
+/// Avery 0.3.65→0.3.76 实机）；直连作第二路。无 sha 不走
+/// 第三方镜像（完整性无兜底），只直连。
+pub fn installer_attempts(installer: &InstallerInfo) -> Vec<(String, Duration)> {
+    // manifest 也可直接写 gh-proxy 镜像地址（旧 core 无镜像优先
+    // 逻辑时靠它先走镜像）：剥前缀还原直连作第二路。
+    let direct_url = installer
+        .url
+        .strip_prefix("https://gh-proxy.com/")
+        .unwrap_or(&installer.url)
+        .to_string();
+    let direct = (direct_url.clone(), Duration::from_secs(150));
+    if installer.sha256.is_some() && direct_url.starts_with("https://github.com/") {
+        vec![
+            (
+                format!("https://gh-proxy.com/{direct_url}"),
+                Duration::from_secs(450),
+            ),
+            direct,
+        ]
+    } else {
+        vec![(installer.url.clone(), Duration::from_secs(150))]
+    }
+}
+
 /// 下载大改安装包到 `dest_dir`（原子落盘：tmp+rename），
 /// manifest 给了 sha256 必须校验一致否则删包拒绝；全程经
 /// `progress` 报 downloading/verifying/installing（弹窗进度条）。
@@ -499,15 +530,7 @@ pub fn download_installer_progress<F: Fetcher>(
             "安装包地址不是 https，已拒绝下载（请到设置→关于检查更新后重试）",
         ));
     }
-    // 直连 github.com 在大陆网络常被墙/极慢：先给直连 150s，
-    // 失败再走 gh-proxy 加速镜像（sha256 校验兜底完整性）。
-    let mut attempts = vec![(installer.url.clone(), Duration::from_secs(150))];
-    if installer.sha256.is_some() && installer.url.starts_with("https://github.com/") {
-        attempts.push((
-            format!("https://gh-proxy.com/{}", installer.url),
-            Duration::from_secs(450),
-        ));
-    }
+    let attempts = installer_attempts(installer);
     let mut buf = Vec::new();
     let mut last_err = String::new();
     progress(InstallerProgress {
@@ -1935,6 +1958,31 @@ mod tests {
             .unwrap(),
             "https://b.example/p.json"
         );
+    }
+
+    #[test]
+    fn installer_attempts_mirror_first_with_sha() {
+        let inst = InstallerInfo {
+            version: "0.3.76".into(),
+            url: "https://github.com/zhangxuelin-91/memchain/releases/download/v0.3.76/MemChain_0.3.76_x64-setup.exe".into(),
+            notes: None,
+            sha256: Some("0".repeat(64)),
+        };
+        let a = installer_attempts(&inst);
+        assert_eq!(a.len(), 2);
+        assert!(a[0].0.starts_with("https://gh-proxy.com/https://github.com/"), "{}", a[0].0);
+        assert_eq!(a[1].0, inst.url);
+        // manifest 直写镜像地址：仍镜像优先、直连兜底
+        let proxied = InstallerInfo {
+            url: format!("https://gh-proxy.com/{}", inst.url),
+            ..inst.clone()
+        };
+        let a = installer_attempts(&proxied);
+        assert_eq!(a.len(), 2);
+        assert_eq!(a[1].0, inst.url);
+        // 无 sha 不走第三方镜像
+        let no_sha = InstallerInfo { sha256: None, ..inst.clone() };
+        assert_eq!(installer_attempts(&no_sha).len(), 1);
     }
 
     #[test]

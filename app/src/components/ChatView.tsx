@@ -2,7 +2,7 @@
 // 无消息时脱敏空状态 hero（无演示内容）。流式回复逐字上屏并跟随滚动；
 // 用户上翻看历史时不强拉到底部。
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { slotModelName, type Message } from '../lib/types';
+import { type Message } from '../lib/types';
 import { Markdown } from '../lib/markdown';
 import {
   extractImageAttachments, splitMessageBlocks,
@@ -220,12 +220,6 @@ export default function ChatView({ messages, ctx, typing = false, onMessageActio
             const i = messages.length - Math.min(messages.length, showCount) + j;
             return (
             <div key={i} data-msg-index={i} className={`msg${m.role === 'user' ? ' user' : ''}`}>
-              <div className="who">
-                <span className="ava">{m.role === 'user' ? '我' : '忆'}</span>
-                <b>{m.role === 'user' ? '我' : '忆链'}</b>
-                {/* meta 存的是 slot 全名，显示只取模型名 */}
-                {m.meta && <span>{m.meta.includes(' / ') ? slotModelName(m.meta) : m.meta}</span>}
-              </div>
               {m.text
                 ? <MessageBody text={m.text} />
                 : <div className="typing"><i /><i /><i /></div>}
@@ -246,7 +240,6 @@ export default function ChatView({ messages, ctx, typing = false, onMessageActio
           })}
           {typing && (
             <div className="msg">
-              <div className="who"><span className="ava">忆</span><b>忆链</b></div>
               <div className="typing"><i /><i /><i /></div>
             </div>
           )}

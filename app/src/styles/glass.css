@@ -217,3 +217,71 @@ main{gap:10px;padding:10px;height:calc(100dvh - 70px)}
 .composer .bar{flex-wrap:nowrap}.composer .model-btn{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 
 .plug-keep{display:contents}.plug-keep[hidden]{display:none!important}
+
+/* ---------- 0.3.78 液态磨砂真用上/去模块感/滚动平滑过渡 ----------
+ * Avery：有的液态磨砂没用到、滚动条粗、模块化丑、对话不要头像标注、
+ * 文字滚动处要磨砂平滑过渡。根因：glass 旧滚动条规则 background 简写
+ * 把 background-clip:padding-box 重置掉，滑块整宽实心显粗；中间栏
+ * 42% panel 盖在近同色背景上，玻璃无物可透，看着像实心模块块。 */
+/* 环境光加强对比（仍黑白）：玻璃有东西可折射 */
+body{background:
+  radial-gradient(1000px 640px at 8% -12%,color-mix(in srgb,var(--ink) 16%,transparent),transparent 62%),
+  radial-gradient(900px 620px at 108% 112%,color-mix(in srgb,var(--ink) 13%,transparent),transparent 62%),
+  radial-gradient(620px 420px at 72% 18%,color-mix(in srgb,#fff 55%,transparent),transparent 65%),
+  var(--bg)}
+html[data-theme="dark"] body{background:
+  radial-gradient(1000px 640px at 8% -12%,color-mix(in srgb,#fff 13%,transparent),transparent 62%),
+  radial-gradient(900px 620px at 108% 112%,color-mix(in srgb,#fff 9%,transparent),transparent 62%),
+  var(--bg)}
+/* 去模块块：中间不再是实心 slab，对话浮在环境光上；左右栏真玻璃 */
+main{gap:12px;padding:12px}
+#center{background:transparent!important;box-shadow:none!important;
+  -webkit-backdrop-filter:none;backdrop-filter:none}
+#left,#right,header{background:linear-gradient(160deg,
+  color-mix(in srgb,#fff 34%,transparent),transparent 42%),var(--glass);
+  border:1px solid var(--glass-line)!important;border-radius:26px;
+  box-shadow:0 10px 36px rgba(16,16,19,.10),inset 0 1px 0 var(--glass-hi),
+  inset 0 -1px 0 color-mix(in srgb,var(--ink) 5%,transparent)}
+html[data-theme="dark"] #left,html[data-theme="dark"] #right,
+html[data-theme="dark"] header{background:linear-gradient(160deg,
+  color-mix(in srgb,#fff 9%,transparent),transparent 42%),var(--glass)}
+/* 上下文条改悬浮玻璃胶囊，不再整行模块 */
+.ctxbar{margin:2px clamp(14px,2.2vw,28px) 0;padding:10px 16px 8px;
+  border-radius:18px;background:linear-gradient(160deg,
+  color-mix(in srgb,#fff 30%,transparent),transparent 45%),var(--glass);
+  border:1px solid var(--glass-line);
+  -webkit-backdrop-filter:blur(20px) saturate(1.6);
+  backdrop-filter:blur(20px) saturate(1.6);
+  box-shadow:0 8px 28px rgba(16,16,19,.08),inset 0 1px 0 var(--glass-hi)}
+/* 输入框液态玻璃加强：镜面高光 + 更透 */
+.composer .box,.composer-box{background:linear-gradient(165deg,
+  color-mix(in srgb,#fff 38%,transparent),transparent 46%),var(--glass-strong)!important;
+  border-radius:22px}
+html[data-theme="dark"] .composer .box,html[data-theme="dark"] .composer-box,
+html[data-theme="dark"] .ctxbar{background:linear-gradient(165deg,
+  color-mix(in srgb,#fff 10%,transparent),transparent 46%),var(--glass-strong)}
+/* 气泡玻璃：助手气泡透、用户气泡保留黑白对比 */
+.msg .bubble,.bubble{background:linear-gradient(160deg,
+  color-mix(in srgb,#fff 26%,transparent),transparent 48%),var(--glass-chip);
+  -webkit-backdrop-filter:blur(16px) saturate(1.5);
+  backdrop-filter:blur(16px) saturate(1.5)}
+/* 滚动处磨砂平滑过渡：文字滚到上下边缘渐隐溶解，不硬切 */
+#stream{-webkit-mask-image:linear-gradient(to bottom,transparent 0,#000 34px,
+  #000 calc(100% - 40px),transparent 100%);
+  mask-image:linear-gradient(to bottom,transparent 0,#000 34px,
+  #000 calc(100% - 40px),transparent 100%)}
+.right-page,.right-scroll,#left .scroll,.left-panel .scroll{
+  -webkit-mask-image:linear-gradient(to bottom,transparent 0,#000 22px,
+  #000 calc(100% - 26px),transparent 100%);
+  mask-image:linear-gradient(to bottom,transparent 0,#000 22px,
+  #000 calc(100% - 26px),transparent 100%)}
+/* 滚动条细：恢复 padding-box 裁切，滑块只占中间细线 */
+::-webkit-scrollbar{width:8px;height:8px}
+::-webkit-scrollbar-thumb{background:color-mix(in srgb,var(--ink) 20%,transparent);
+  border:2.5px solid transparent;background-clip:padding-box;border-radius:99px}
+*:hover::-webkit-scrollbar-thumb{background:color-mix(in srgb,var(--ink) 36%,transparent);
+  border-width:2px;background-clip:padding-box}
+::-webkit-scrollbar-thumb:hover{background:color-mix(in srgb,var(--ink) 55%,transparent);
+  border-width:1px;background-clip:padding-box}
+/* 对话无头像无标注后，气泡间距收紧 */
+.msg{margin-bottom:14px}

@@ -1,0 +1,14 @@
+import fs from 'node:fs';
+const css=fs.readFileSync('app/src/styles/glass.css','utf8');
+const base=fs.readFileSync('app/src/styles/base.css','utf8');
+const chat=fs.readFileSync('app/src/components/ChatView.tsx','utf8');
+let n=0,f=0;const t=(name,ok)=>{n++;if(!ok){f++;console.log('FAIL',name)}};
+t('no avatar label',!chat.includes('className="who"'));
+t('stream fade mask',css.includes('#stream{-webkit-mask-image:linear-gradient'));
+t('right fade mask',css.includes('.right-page,.right-scroll'));
+t('center no slab',css.includes('#center{background:transparent!important'));
+t('ctxbar glass pill',css.includes('.ctxbar{margin:2px'));
+t('ambient stronger',css.includes('16%,transparent'));
+t('scrollbar clip restored',css.includes('background-clip:padding-box'));
+t('scrollbar slim 8px',base.includes('::-webkit-scrollbar{width:8px'));
+console.log(`glass-scroll ${n-f}/${n}`);process.exit(f?1:0);

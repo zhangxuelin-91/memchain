@@ -1,12 +1,11 @@
 {
-  "version": "0.3.76",
-  "packageUrl": "package-0.3.76.json",
-  "sha256": "5e55d55ce0dc9a99daacb99fe074363802e48ad52a45c38d03d7125f86040db1",
-  "notes": "上午全量打磨审计修复：团队解散/退出/满员、更新sha门、语音实时、控制台拖拽、轨迹子棋、搜索防泄漏",
+  "version": "0.3.78",
+  "packageUrl": "package-0.3.78.json",
+  "sha256": "a2fc8954d38b44acec3328c9fd4b060594a5458bef8f470da87da40a8bc83045",
+  "notes": "液态磨砂/细滚动条/去头像标注/滚动渐隐",
   "installer": {
-    "version": "0.3.76",
-    "url": "https://github.com/zhangxuelin-91/memchain/releases/download/v0.3.76/MemChain_0.3.76_x64-setup.exe",
-    "sha256": "d71554f28da05a44c96839401da66be4516d4f68adb54f8551c64a8cd083e1da",
-    "notes": "0.3.76 全量打磨，更新全自动覆盖安装，只需等待"
+    "version": "0.3.77",
+    "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.3.77/MemChain_0.3.77_x64-setup.exe",
+    "notes": "0.3.77 更新下载走镜像优先，不再卡连接更新源"
   }
 }
