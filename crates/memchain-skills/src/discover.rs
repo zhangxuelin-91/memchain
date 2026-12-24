@@ -15,7 +15,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::{parse_skill_md, scan_skill_dir, ScannedDir, Skill};
+use crate::{parse_skill_md, ScannedDir, Skill};
 
 /// 市面 agent 已知 skill 目录（相对 home，来源标签）。
 pub fn known_skill_dirs(home: &Path) -> Vec<(PathBuf, String)> {
@@ -35,8 +35,23 @@ pub fn known_skill_dirs(home: &Path) -> Vec<(PathBuf, String)> {
         (&[".windsurf", "skills"], "Windsurf ~/.windsurf/skills"),
         (&[".codeium", "windsurf", "skills"], "Windsurf (Codeium) skills"),
         (&[".trae", "skills"], "Trae ~/.trae/skills"),
+        (&[".trae-cn", "skills"], "Trae CN ~/.trae-cn/skills"),
         (&[".vscode", "skills"], "VS Code ~/.vscode/skills"),
+        (&[".openclaw", "skills"], "OpenClaw ~/.openclaw/skills"),
+        (&[".clawdbot", "skills"], "Clawdbot ~/.clawdbot/skills"),
+        (&[".roo", "skills"], "Roo Code ~/.roo/skills"),
+        (&[".cline", "skills"], "Cline ~/.cline/skills"),
+        (&[".augment", "skills"], "Augment ~/.augment/skills"),
+        (&[".codebuddy", "skills"], "CodeBuddy ~/.codebuddy/skills"),
+        (&[".qoder", "skills"], "Qoder ~/.qoder/skills"),
+        (&[".marscode", "skills"], "MarsCode ~/.marscode/skills"),
+        (&[".lingma", "skills"], "通义灵码 ~/.lingma/skills"),
+        (&[".config", "claude", "skills"], "Claude ~/.config/claude/skills"),
+        (&[".claude", "plugins"], "Claude Code 插件内 skills"),
         (&["AppData", "Roaming", "Code", "User", "skills"], "VS Code 用户 skills"),
+        (&["AppData", "Roaming", "Cursor", "User", "skills"], "Cursor 用户 skills"),
+        (&["AppData", "Roaming", "Trae", "User", "skills"], "Trae 用户 skills"),
+        (&["AppData", "Roaming", "Windsurf", "User", "skills"], "Windsurf 用户 skills"),
         (&["workspace", "custom-skills"], "workspace/custom-skills"),
     ];
     let mut out: Vec<(PathBuf, String)> = table
@@ -53,66 +68,288 @@ pub fn known_skill_dirs(home: &Path) -> Vec<(PathBuf, String)> {
     out
 }
 
+/// 已知目录深扫：分组目录（skills/分类/技能/SKILL.md）、插件缓存
+/// （plugins/市场/插件/skills/技能/SKILL.md）都要能找到，只看
+/// 直接子目录会漏。找到 skill 就不再往它内部挖。
+pub fn scan_skill_dir_deep(dir: &Path, source: &str, max_depth: usize) -> Vec<Skill> {
+    let mut out = Vec::new();
+    let mut queue: std::collections::VecDeque<(PathBuf, usize)> =
+        std::collections::VecDeque::from([(dir.to_path_buf(), 0usize)]);
+    let mut visited = 0usize;
+    while let Some((cur, depth)) = queue.pop_front() {
+        visited += 1;
+        if visited > 4_000 || out.len() >= MAX_SKILLS {
+            break;
+        }
+        let entries = match std::fs::read_dir(&cur) {
+            Ok(e) => e,
+            Err(_) => continue,
+        };
+        let mut skill_file: Option<PathBuf> = None;
+        let mut sub: Vec<PathBuf> = Vec::new();
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            let path = entry.path();
+            if name.eq_ignore_ascii_case("skill.md") && path.is_file() {
+                skill_file = Some(path);
+            } else if path.is_dir() {
+                sub.push(path);
+            }
+        }
+        if depth > 0 {
+            if let Some(f) = skill_file {
+                if let Ok(bytes) = std::fs::read(&f) {
+                    let text = String::from_utf8_lossy(&bytes);
+                    let name = cur
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_default();
+                    out.push(parse_skill_md(&text, &name, cur.clone(), source));
+                }
+                continue;
+            }
+        }
+        if depth >= max_depth {
+            continue;
+        }
+        sub.sort();
+        for p in sub {
+            queue.push_back((p, depth + 1));
+        }
+    }
+    out
+}
+
 const SKIP_DIRS: &[&str] = &[
     "node_modules", ".git", ".svn", ".hg", "target", "dist", "build",
-    ".cache", ".npm", ".cargo", ".rustup", "AppData", "Library",
+    ".cache", ".npm", ".cargo", ".rustup", "Library",
     ".Trash", "$Recycle.Bin", "System Volume Information", "venv",
     ".venv", "__pycache__", ".next", ".gradle", ".m2", ".pnpm-store",
-    ".local", "snap", "OneDriveTemp",
+    ".local", "snap", "OneDriveTemp", "extensions",
+    // Windows 系统目录（全盘扫盘符根时跳过）
+    "Windows", "Program Files", "Program Files (x86)", "ProgramData",
+    "Recovery", "PerfLogs", "MSOCache", "Intel", "AMD", "NVIDIA",
+    // 模型/运行时大目录，不可能放 skill，只会吃扫描额度
+    ".ollama", ".lmstudio", ".conda", "miniconda3", "anaconda3",
+    ".pyenv", ".nvm", ".volta", ".bun", ".deno", ".android",
+    ".docker", ".terraform", ".vs", "packages", ".nuget",
+    "site-packages", "vendor",
 ];
-const MAX_DEPTH: usize = 7;
-const MAX_DIRS: usize = 30_000;
+/// AppData 只放行各家 agent 的目录（整棵 AppData 太大，
+/// 但 VS Code/Cursor/Trae 的用户 skills 就藏在这里）。
+const APPDATA_AGENT_DIRS: &[&str] = &[
+    "Code", "Cursor", "Windsurf", "Trae", "Trae CN", "Claude",
+    "CodeBuddy", "Qoder", "Kiro", "Void", "Positron", "MarsCode",
+    "Lingma", "Comate", "Augment", "Continue",
+];
+/// 名字像 skill/agent 目录的优先扫（广度优先同层内排前面）。
+const HINT_DIRS: &[&str] = &[
+    "skills", "skill", ".claude", ".codex", ".agents", ".cursor",
+    ".gemini", ".trae", ".trae-cn", ".windsurf", ".codeium",
+    ".kiro", ".qwen", ".copilot", ".openclaw", ".roo", ".cline",
+    ".augment", ".codebuddy", ".qoder", ".continue", "custom-skills",
+];
 const MAX_SKILLS: usize = 500;
+/// 全盘扫描总预算：目录数 + 墙钟。旧版深度优先 3 万目录，
+/// 字母靠前的巨大目录树（项目/缓存）把额度吃光，后面的
+/// skill 目录根本轮不到——这是「检测不到」的主因。改广度
+/// 优先（浅层先扫、agent 目录优先）+ 预算放大 + 时间封顶。
+const MAX_DIRS_TOTAL: usize = 150_000;
+const SCAN_TIME_BUDGET: std::time::Duration = std::time::Duration::from_secs(75);
 
-/// 用户目录有界递归找 SKILL.md。返回 (skills, 实际扫的目录数)。
-pub fn scan_home_skills(home: &Path) -> (Vec<Skill>, usize) {
+fn norm_key(p: &Path) -> String {
+    p.to_string_lossy().replace('\\', "/").to_lowercase()
+}
+
+/// 广度优先扫一个根目录找 SKILL.md（大小写不敏感）。
+/// 跟随符号链接/junction（Windows skill 目录常用 junction，
+/// 不跟就漏），用目标规范路径防环。返回 (skills, 扫的目录数, 是否撞预算)。
+pub fn scan_root_skills(
+    root: &Path,
+    source: &str,
+    max_depth: usize,
+    max_dirs: usize,
+    deadline: std::time::Instant,
+    exclude: &[PathBuf],
+) -> (Vec<Skill>, usize, bool) {
     let mut out: Vec<Skill> = Vec::new();
     let mut visited = 0usize;
-    let mut stack: Vec<(PathBuf, usize)> = vec![(home.to_path_buf(), 0)];
-    while let Some((dir, depth)) = stack.pop() {
-        if visited >= MAX_DIRS || out.len() >= MAX_SKILLS {
+    let mut truncated = false;
+    let exclude_keys: Vec<String> = exclude.iter().map(|p| norm_key(p)).collect();
+    let mut link_targets: Vec<String> = Vec::new();
+    // 优先队列（best-first）：纯广度优先同层几千个目录照样淹没
+    // 深处的 agent 路径（AppData/Roaming/Code/User/skills）。
+    // 路径上每命中一个 agent/skill 名字大幅提优先级，普通目录
+    // 逐层降优先级——先把最像 skill 的地方扫完。
+    let mut queue: std::collections::BinaryHeap<
+        std::cmp::Reverse<(i64, u64, PathBuf, usize)>,
+    > = std::collections::BinaryHeap::new();
+    let mut seq: u64 = 0;
+    queue.push(std::cmp::Reverse((0, seq, root.to_path_buf(), 0usize)));
+    while let Some(std::cmp::Reverse((score, _, dir, depth))) = queue.pop() {
+        if visited >= max_dirs || out.len() >= MAX_SKILLS {
+            truncated = true;
+            break;
+        }
+        if visited % 512 == 0 && std::time::Instant::now() >= deadline {
+            truncated = true;
             break;
         }
         visited += 1;
-        let skill_file = dir.join("SKILL.md");
-        if depth > 0 && skill_file.is_file() {
-            if let Ok(bytes) = std::fs::read(&skill_file) {
-                let text = String::from_utf8_lossy(&bytes);
-                let name = dir
-                    .file_name()
-                    .map(|n| n.to_string_lossy().to_string())
-                    .unwrap_or_default();
-                out.push(parse_skill_md(&text, &name, dir.clone(), "全盘检索"));
-            }
-            continue; // skill 目录内部不再往下挖
-        }
-        if depth >= MAX_DEPTH {
-            continue;
-        }
         let entries = match std::fs::read_dir(&dir) {
             Ok(e) => e,
             Err(_) => continue,
         };
+        let mut skill_file: Option<PathBuf> = None;
         let mut sub: Vec<PathBuf> = Vec::new();
         for entry in entries.flatten() {
-            // 不跟符号链接（防环、防扫出用户目录）
-            let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
-            if !is_dir {
+            let name = entry.file_name().to_string_lossy().to_string();
+            let path = entry.path();
+            if name.eq_ignore_ascii_case("skill.md") && path.is_file() {
+                skill_file = Some(path);
                 continue;
             }
-            let name = entry.file_name().to_string_lossy().to_string();
+            let ft = entry.file_type().ok();
+            let is_link = ft.map(|t| t.is_symlink()).unwrap_or(false);
+            if !path.is_dir() {
+                continue;
+            }
             if SKIP_DIRS.contains(&name.as_str()) {
                 continue;
             }
-            sub.push(entry.path());
+            // AppData 定向放行：AppData→Roaming/Local→agent 目录
+            let parent_name = dir
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default();
+            if parent_name == "AppData"
+                && !matches!(name.as_str(), "Roaming" | "Local" | "LocalLow")
+            {
+                continue;
+            }
+            if matches!(parent_name.as_str(), "Roaming" | "Local" | "LocalLow")
+                && dir
+                    .parent()
+                    .and_then(|p| p.file_name())
+                    .map(|n| n == "AppData")
+                    .unwrap_or(false)
+                && !APPDATA_AGENT_DIRS.contains(&name.as_str())
+            {
+                continue;
+            }
+            if exclude_keys.contains(&norm_key(&path)) {
+                continue;
+            }
+            if is_link {
+                // junction/符号链接：规范目标防环（指回祖先或重复目标跳过）
+                if let Ok(canon) = std::fs::canonicalize(&path) {
+                    let key = norm_key(&canon);
+                    let dir_key = norm_key(&dir);
+                    if link_targets.contains(&key)
+                        || dir_key == key
+                        || dir_key.starts_with(&format!("{key}/"))
+                    {
+                        continue;
+                    }
+                    link_targets.push(key);
+                }
+            }
+            sub.push(path);
+        }
+        if depth > 0 {
+            if let Some(f) = skill_file {
+                if let Ok(bytes) = std::fs::read(&f) {
+                    let text = String::from_utf8_lossy(&bytes);
+                    let name = dir
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_default();
+                    out.push(parse_skill_md(&text, &name, dir.clone(), source));
+                }
+                continue; // skill 目录内部不再往下挖
+            }
+        }
+        if depth >= max_depth {
+            continue;
         }
         sub.sort();
-        // 栈后进先出：逆序压栈保持正序访问，结果确定
-        for p in sub.into_iter().rev() {
-            stack.push((p, depth + 1));
+        for p in sub {
+            let n = p
+                .file_name()
+                .map(|x| x.to_string_lossy().to_string())
+                .unwrap_or_default();
+            let hint = HINT_DIRS.contains(&n.as_str())
+                || matches!(
+                    n.as_str(),
+                    "AppData" | "Roaming" | "Local" | "LocalLow" | "User"
+                )
+                || APPDATA_AGENT_DIRS.contains(&n.as_str());
+            seq += 1;
+            queue.push(std::cmp::Reverse((
+                score + if hint { -60 } else { 10 },
+                seq,
+                p,
+                depth + 1,
+            )));
         }
     }
-    (out, visited)
+    (out, visited, truncated)
+}
+
+/// 用户目录全盘检索（兼容旧入口）。
+pub fn scan_home_skills(home: &Path) -> (Vec<Skill>, usize) {
+    let deadline = std::time::Instant::now() + SCAN_TIME_BUDGET;
+    let (skills, visited, _) =
+        scan_root_skills(home, "全盘检索", 9, MAX_DIRS_TOTAL, deadline, &[]);
+    (skills, visited)
+}
+
+/// 要扫的根：用户目录优先；Windows 再扫其他盘符根（skill
+/// 常放在 D:/F: 项目盘，只扫用户目录就是「全盘」名不副实），
+/// 用户目录所在盘最后扫且排除已扫的用户目录。
+fn scan_roots(home: &Path) -> Vec<(PathBuf, String, usize, Vec<PathBuf>)> {
+    #[allow(unused_mut)]
+    let mut roots = vec![(
+        home.to_path_buf(),
+        "全盘检索（用户目录）".to_string(),
+        9usize,
+        Vec::new(),
+    )];
+    #[cfg(windows)]
+    {
+        let home_drive = home
+            .to_string_lossy()
+            .chars()
+            .next()
+            .map(|c| c.to_ascii_uppercase());
+        let mut home_drive_root: Option<PathBuf> = None;
+        for letter in ('C'..='Z').chain(['A', 'B']) {
+            let root = PathBuf::from(format!("{letter}:\\"));
+            if !root.is_dir() {
+                continue;
+            }
+            if Some(letter) == home_drive {
+                home_drive_root = Some(root);
+                continue;
+            }
+            roots.push((
+                root,
+                format!("全盘检索（{letter}: 盘）"),
+                8,
+                Vec::new(),
+            ));
+        }
+        if let Some(root) = home_drive_root {
+            let letter = home_drive.unwrap_or('C');
+            roots.push((
+                root,
+                format!("全盘检索（{letter}: 盘）"),
+                8,
+                vec![home.to_path_buf()],
+            ));
+        }
+    }
+    roots
 }
 
 /// 已知目录 + extra（聊天注入快路，不全盘扫）。
@@ -127,7 +364,8 @@ pub fn detect_skills_known(
     crate::detect_skills_in(&dirs)
 }
 
-/// 全量检测（界面用）：已知目录 + extra + 全盘检索，按 path 去重
+/// 全量检测（界面用）：已知目录深扫 + extra + 真全盘检索
+/// （用户目录 + Windows 各盘符，广度优先），按规范路径去重
 /// （已知目录先到者胜，来源标签更准）。
 pub fn detect_skills_full(
     home: &Path,
@@ -137,19 +375,45 @@ pub fn detect_skills_full(
     if home.as_os_str().is_empty() {
         return (skills, scanned);
     }
-    let (found, _visited) = scan_home_skills(home);
-    let mut added = 0usize;
-    for sk in found {
-        if !skills.iter().any(|x| x.path == sk.path) {
-            skills.push(sk);
-            added += 1;
+    let deadline = std::time::Instant::now() + SCAN_TIME_BUDGET;
+    let mut budget = MAX_DIRS_TOTAL;
+    let mut seen: Vec<String> = skills.iter().map(|s| norm_key(&s.path)).collect();
+    for (root, label, depth, exclude) in scan_roots(home) {
+        if budget == 0 || std::time::Instant::now() >= deadline {
+            scanned.push(ScannedDir {
+                dir: root,
+                source: format!("{label}（预算用完未扫）"),
+                found: 0,
+            });
+            continue;
         }
+        // 用户目录额度大些，其他盘每盘封顶，防一盘吃光
+        let cap = if exclude.is_empty() && root == home {
+            budget.min(80_000)
+        } else {
+            budget.min(50_000)
+        };
+        let (found, visited, truncated) =
+            scan_root_skills(&root, &label, depth, cap, deadline, &exclude);
+        budget = budget.saturating_sub(visited);
+        let mut added = 0usize;
+        for sk in found {
+            let key = norm_key(&sk.path);
+            if !seen.contains(&key) {
+                seen.push(key);
+                skills.push(sk);
+                added += 1;
+            }
+        }
+        scanned.push(ScannedDir {
+            dir: root,
+            source: format!(
+                "{label}，扫 {visited} 个目录{}",
+                if truncated { "（达上限）" } else { "" }
+            ),
+            found: added,
+        });
     }
-    scanned.push(ScannedDir {
-        dir: home.to_path_buf(),
-        source: "全盘检索（用户目录）".to_string(),
-        found: added,
-    });
     (skills, scanned)
 }
 
@@ -402,6 +666,76 @@ mod tests {
         let (known, _) = detect_skills_known(&home.0, &[]);
         assert!(known.iter().all(|s| s.name != "深藏技能"));
         assert!(known.iter().any(|s| s.name == "codex-one"));
+    }
+
+    #[test]
+    fn bfs_not_starved_by_huge_early_tree_and_finds_variants() {
+        // 旧版深度优先：aaa 巨大目录树吃光额度，zzz 的 skill 扫不到。
+        // 广度优先浅层先扫，小预算也能找到。
+        let home = TempDir::new("bfs");
+        for i in 0..60 {
+            for j in 0..60 {
+                std::fs::create_dir_all(
+                    home.0.join(format!("aaa/d{i}/e{j}")),
+                )
+                .unwrap();
+            }
+        }
+        home.write("zzz/my-skill/SKILL.md", "name: 靠后技能\n");
+        home.write("lower/skill.md", "name: 小写技能\n");
+        home.write(
+            "AppData/Roaming/Code/User/skills/vs-one/SKILL.md",
+            "name: VS技能\n",
+        );
+        home.write(
+            "AppData/Roaming/RandomApp/skills/no/SKILL.md",
+            "name: 不该出现3\n",
+        );
+        let deadline =
+            std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let (found, visited, _) =
+            scan_root_skills(&home.0, "全盘检索", 9, 800, deadline, &[]);
+        let names: Vec<&str> = found.iter().map(|x| x.name.as_str()).collect();
+        assert!(names.contains(&"靠后技能"), "{names:?} visited={visited}");
+        assert!(names.contains(&"小写技能"), "{names:?}");
+        assert!(names.contains(&"VS技能"), "{names:?}");
+        assert!(!names.contains(&"不该出现3"), "{names:?}");
+    }
+
+    #[test]
+    fn known_dir_deep_scan_grouping_and_plugins() {
+        let home = TempDir::new("deep");
+        home.write(
+            ".claude/skills/分类组/grouped/SKILL.md",
+            "name: 分组技能\n",
+        );
+        home.write(
+            ".claude/plugins/market/plug/skills/plug-one/SKILL.md",
+            "name: 插件技能\n",
+        );
+        let (known, _) = detect_skills_known(&home.0, &[]);
+        let names: Vec<&str> = known.iter().map(|x| x.name.as_str()).collect();
+        assert!(names.contains(&"分组技能"), "{names:?}");
+        assert!(names.contains(&"插件技能"), "{names:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_skill_dir_followed_without_loop() {
+        let home = TempDir::new("link");
+        home.write("real/actual/SKILL.md", "name: 真技能\n");
+        std::os::unix::fs::symlink(
+            home.0.join("real"),
+            home.0.join("linked"),
+        )
+        .unwrap();
+        // 指回祖先的环链接不能死循环
+        std::os::unix::fs::symlink(&home.0, home.0.join("loop")).unwrap();
+        let (skills, _) = detect_skills_full(&home.0, &[]);
+        assert!(
+            skills.iter().any(|x| x.name == "真技能"),
+            "{skills:?}"
+        );
     }
 
     #[test]

@@ -5102,9 +5102,18 @@ fn skill_json(sk: &memchain_skills::Skill) -> Json {
 }
 fn handle_skills_detect(req: &Json) -> Json {
     let body = body_of(req);
-    let home = pick(req, &body, "home")
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
+    let home_owned;
+    let home = match pick(req, &body, "home").and_then(|v| v.as_str()) {
+        Some(h) if !h.is_empty() => h,
+        // sidecar 没给 home 时自己从环境取（Windows USERPROFILE），
+        // 空 home 会让全盘检索直接跳过、界面显示检测不到
+        _ => {
+            home_owned = std::env::var("USERPROFILE")
+                .or_else(|_| std::env::var("HOME"))
+                .unwrap_or_default();
+            &home_owned
+        }
+    };
     let extra: Vec<std::path::PathBuf> = match pick(req, &body, "dirs") {
         Some(Json::Arr(a)) => a
             .iter()

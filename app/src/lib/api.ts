@@ -1272,7 +1272,9 @@ export async function detectSkills(): Promise<{
   skills: SkillInfo[];
   scanned: { dir: string; source: string; found: number }[];
 }> {
-  const d = await api<{ skills: Row[]; scanned: Row[] }>('/api/skills/detect');
+  // 真全盘检索（用户目录+各盘符）可能跑几十秒：超时放宽到
+  // 130s（sidecar 120s、core 扫描预算 75s），默认 45s 会误杀
+  const d = await api<{ skills: Row[]; scanned: Row[] }>('/api/skills/detect', { timeoutMs: 130_000 });
   return {
     skills: (d.skills ?? []).map(toSkill),
     scanned: (d.scanned ?? []).map((r) => ({

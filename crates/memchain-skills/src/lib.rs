@@ -18,7 +18,7 @@ pub mod mcp;
 
 pub use discover::{
     detect_skills_full, detect_skills_known, discover_mcp, known_skill_dirs,
-    scan_home_skills, DiscoveredMcp,
+    scan_home_skills, scan_root_skills, scan_skill_dir_deep, DiscoveredMcp,
 };
 
 pub use mcp::{mcp_test, McpTestRequest, McpTestResult};
@@ -54,15 +54,22 @@ pub fn scan_skill_dir(dir: &Path, source: &str) -> Vec<Skill> {
     };
     let mut names: Vec<String> = Vec::new();
     for entry in entries.flatten() {
-        let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
-        if is_dir {
+        // path.is_dir() 跟随符号链接/junction（file_type 不跟，
+        // Windows 上 junction 挂的 skill 目录会被漏掉）
+        if entry.path().is_dir() {
             names.push(entry.file_name().to_string_lossy().to_string());
         }
     }
     names.sort();
     let mut out = Vec::new();
     for name in names {
-        let skill_file = dir.join(&name).join("SKILL.md");
+        // skill.md 大小写不敏感（Windows 本就如此，Linux 上也认）
+        let child = dir.join(&name);
+        let skill_file = ["SKILL.md", "skill.md", "Skill.md"]
+            .iter()
+            .map(|f| child.join(f))
+            .find(|f| f.is_file());
+        let Some(skill_file) = skill_file else { continue };
         let bytes = match std::fs::read(&skill_file) {
             Ok(b) => b,
             Err(_) => continue,
@@ -103,11 +110,13 @@ pub fn parse_skill_md(text: &str, dir_name: &str, path: PathBuf, source: &str) -
 fn frontmatter_value(text: &str, key: &str) -> Option<String> {
     let prefix = format!("{key}:");
     for line in text.lines() {
-        if let Some(rest) = line.strip_prefix(&prefix) {
+        if let Some(rest) = line.trim_start().strip_prefix(&prefix) {
             if rest.is_empty() {
                 continue; // \s*(.+) 至少要一个字符，此行不匹配、继续找
             }
-            return Some(rest.trim().to_string());
+            // YAML 引号值去引号（name: "foo" 不该带引号展示）
+            let v = rest.trim().trim_matches(|c| c == '"' || c == '\'');
+            return Some(v.to_string());
         }
     }
     None
@@ -131,7 +140,7 @@ pub fn detect_skills_in(dirs: &[(PathBuf, String)]) -> (Vec<Skill>, Vec<ScannedD
     let mut skills = Vec::new();
     let mut scanned = Vec::new();
     for (dir, source) in dirs {
-        let found = scan_skill_dir(&dir, &source);
+        let found = scan_skill_dir_deep(&dir, &source, 4);
         scanned.push(ScannedDir {
             dir,
             source,
@@ -155,7 +164,7 @@ pub fn import_skills(path: &Path) -> Result<Vec<Skill>, String> {
     if path.as_os_str().is_empty() {
         return Err("先选择或填写 Skill 路径".to_string());
     }
-    let mut skills = scan_skill_dir(path, "手动导入");
+    let mut skills = scan_skill_dir_deep(path, "手动导入", 4);
     if skills.is_empty() {
         if let Some(parent) = path.parent() {
             let want = normalize_path(path);

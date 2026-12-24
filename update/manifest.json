@@ -1,12 +1,11 @@
 {
-  "version": "0.3.88",
-  "packageUrl": "package-0.3.88.json",
-  "sha256": "9056b1dc786aee9dccf03159e484b68dcd4b75eb674d58007ef4beace30f66b8",
-  "notes": "团队游戏房间模块化分区 左侧deco折叠按钮 全界面过渡动画",
+  "version": "0.3.89",
+  "packageUrl": "package-0.3.89.json",
+  "sha256": "844ef0a80eef6410b5c7f29321e679f5d6641453d26171000d64a8b5a0d6b2bd",
+  "notes": "Skill全盘检索真找到 推理等级右侧显示 模型下拉大众审美",
   "installer": {
-    "version": "0.3.82",
-    "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.3.82/MemChain_0.3.82_x64-setup.exe",
-    "notes": "0.3.82 全量审计修复，全自动覆盖安装只需等待",
-    "sha256": "b3a808ffed5c076b8ebbe636a024cc516d474f671d54ddbd5b0e1a8c4c0d52d3"
+    "version": "0.3.89",
+    "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.3.89/MemChain_0.3.89_x64-setup.exe",
+    "notes": "0.3.89 Skill全盘检索（核心改动需装新版），全自动覆盖安装只需等待"
   }
 }

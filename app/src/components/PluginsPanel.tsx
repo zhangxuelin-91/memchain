@@ -1284,8 +1284,10 @@ function SkillsTab() {
   return (
     <div>
       <p className="mp-intro">
-        全盘检索本机 Skill（各家 agent 目录 + 用户目录递归找 SKILL.md）{scanned.length
-          ? `（${scanned.map((x) => `${x.source} ${x.found} 个`).join('、')}）` : ''}。
+        全盘检索本机 Skill（各家 agent 目录 + 用户目录与各盘符递归找 SKILL.md）{scanned.length
+          ? `（${scanned
+            .filter((x) => x.found > 0 || x.source.includes('全盘检索'))
+            .map((x) => `${x.source} ${x.found} 个`).join('、') || '各目录均未发现'}）` : ''}。
         检测结果只读展示，作用域在对话右键菜单里管。
       </p>
       <div className="mp-field">

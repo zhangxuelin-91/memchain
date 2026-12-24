@@ -198,8 +198,6 @@ export default function Composer(p: ComposerProps) {
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const fileMentionsLoaded = useRef(0);
   const [menu, setMenu] = useState<'perm' | 'model' | null>(null);
-  // 模型菜单二级行（DSH 式）：模型 › / 推理等级 › 点开才展开子列表
-  const [menuSub, setMenuSub] = useState<'model' | 'effort' | null>(null);
   const [confirmFull, setConfirmFull] = useState(false);
   const permRef = useRef<HTMLButtonElement>(null);
   const modelRef = useRef<HTMLButtonElement>(null);
@@ -210,7 +208,7 @@ export default function Composer(p: ComposerProps) {
     const anchor = kind === 'perm' ? permRef.current : modelRef.current;
     if (!anchor) return;
     const r = anchor.getBoundingClientRect();
-    const width = Math.min(kind === 'perm' ? 260 : 400, innerWidth - 16);
+    const width = Math.min(kind === 'perm' ? 260 : 320, innerWidth - 16);
     const estH = kind === 'perm' ? 240 : 360;
     const below = innerHeight - r.bottom - 16;
     const above = r.top - 16;
@@ -220,9 +218,8 @@ export default function Composer(p: ComposerProps) {
       : { left, bottom: innerHeight - r.top + 8, width, maxHeight: Math.max(120, above) });
   };
   const openMenu = (kind: 'perm' | 'model') => {
-    if (menu === kind) { setMenu(null); setMenuSub(null); return; }
+    if (menu === kind) { setMenu(null); return; }
     placeMenu(kind);
-    setMenuSub(null);
     setMenu(kind);
   };
   // 滚动/resize 重定位（锚点移出视口则关闭）；点外部/Esc 关闭
@@ -1011,7 +1008,7 @@ export default function Composer(p: ComposerProps) {
             title={`${modelName} · 推理强度${EFFORTS.find((e) => e.id === p.effort)?.label ?? ''}，点击切换模型/推理等级`}
             aria-haspopup="menu" aria-expanded={menu === 'model'}
             onClick={() => openMenu('model')}
-          >{modelName} · {EFFORTS.find((e) => e.id === p.effort)?.label} {IconChevronD}</button>
+          ><span className="model-btn-name">{modelName}</span><span className="model-btn-effort">· {EFFORTS.find((e) => e.id === p.effort)?.label} {IconChevronD}</span></button>
           {voice.recording && (
             <div id="voiceWave" aria-live="polite">
               <span className="vw-dot" />
@@ -1089,69 +1086,57 @@ export default function Composer(p: ComposerProps) {
 
       {menu === 'model' && (
         <div className="model-pop mp-rows" role="menu" ref={menuRef} style={menuPos}>
-          <button
-            type="button" className="mp-row" aria-expanded={menuSub === 'model'}
-            onClick={() => setMenuSub(menuSub === 'model' ? null : 'model')}
-          >
-            <span>模型</span>
-            <span className="mp-row-val">{modelName} ›</span>
-          </button>
-          {menuSub === 'model' && (
-            <div className="mp-sub">
-              {p.models.length === 0 && (
-                <div className="empty">未接入模型<br />
-                  <button
-                    className="btn-line" style={{ marginTop: 10 }}
-                    onClick={() => { setMenu(null); setMenuSub(null); p.onOpenModelSettings?.(); }}
-                  >去设置 → 模型添加</button>
-                </div>
-              )}
-              {p.models.map((m) => (
+          {/* 大众审美（ChatGPT/Claude 式）：分组小标题 + 列表行 +
+              推理等级分段选择，一眼看全，不用点开二级才看得见 */}
+          <div className="mp-sec">模型</div>
+          <div className="mp-list">
+            {p.models.length === 0 && (
+              <div className="empty">未接入模型<br />
                 <button
-                  key={m.id} className={`mp-item${m.id === p.modelId ? ' sel' : ''}`}
-                  onClick={() => {
-                    p.onModelChange?.(m.id);
-                    setMenu(null); setMenuSub(null); focusInput();
-                  }}
-                >
-                  <span>{m.provider ? `${m.provider} · ` : ''}{m.name}</span>
-                  {m.id === p.modelId && <span aria-hidden="true">✓</span>}
-                </button>
-              ))}
-            </div>
-          )}
-          <button
-            type="button" className="mp-row" aria-expanded={menuSub === 'effort'}
-            onClick={() => setMenuSub(menuSub === 'effort' ? null : 'effort')}
-          >
-            <span>推理等级</span>
-            <span className="mp-row-val">
-              {EFFORTS.find((e) => e.id === p.effort)?.label} ›
-            </span>
-          </button>
-          {menuSub === 'effort' && (
-            <div className="mp-sub">
-              {EFFORTS.map((e) => (
-                <button
-                  key={e.id} className={`mp-item${e.id === p.effort ? ' sel' : ''}`}
-                  onClick={() => {
-                    p.onEffortChange?.(e.id);
-                    setMenu(null); setMenuSub(null); focusInput();
-                  }}
-                >
-                  <span>{e.label}{e.id === 'medium' ? '（默认）' : ''}</span>
-                  {e.id === p.effort && <span aria-hidden="true">✓</span>}
-                </button>
-              ))}
-            </div>
-          )}
+                  className="btn-line" style={{ marginTop: 10 }}
+                  onClick={() => { setMenu(null); p.onOpenModelSettings?.(); }}
+                >去设置 → 模型添加</button>
+              </div>
+            )}
+            {p.models.map((m) => (
+              <button
+                key={m.id} type="button" role="menuitemradio"
+                aria-checked={m.id === p.modelId}
+                className={`mp-opt${m.id === p.modelId ? ' sel' : ''}`}
+                onClick={() => {
+                  p.onModelChange?.(m.id);
+                  setMenu(null); focusInput();
+                }}
+              >
+                <span className="mp-opt-main">
+                  <span className="mp-opt-name">{m.name}</span>
+                  {m.provider && <span className="mp-opt-sub">{m.provider}</span>}
+                </span>
+                {m.id === p.modelId && <span className="mp-check" aria-hidden="true">✓</span>}
+              </button>
+            ))}
+          </div>
+          <div className="mp-sec">推理等级</div>
+          <div className="mp-seg" role="radiogroup" aria-label="推理等级">
+            {EFFORTS.map((e) => (
+              <button
+                key={e.id} type="button" role="radio"
+                aria-checked={e.id === p.effort}
+                className={`mp-seg-btn${e.id === p.effort ? ' sel' : ''}`}
+                onClick={() => p.onEffortChange?.(e.id)}
+              >{e.label}{e.id === 'medium' ? ' · 默认' : ''}</button>
+            ))}
+          </div>
           {p.onToggleMulti && (
             <button
-              type="button" className="mp-row" role="switch"
+              type="button" className="mp-opt mp-multi" role="switch"
               aria-checked={!!p.multiOn}
               onClick={() => p.onToggleMulti?.()}
             >
-              <span>多智能体协同</span>
+              <span className="mp-opt-main">
+                <span className="mp-opt-name">多智能体协同</span>
+                <span className="mp-opt-sub">主智能体 + 两位副智能体商讨</span>
+              </span>
               <span className={`switch${p.multiOn ? ' on' : ''}`} aria-hidden="true" />
             </button>
           )}
