@@ -104,6 +104,23 @@ impl TeamRooms {
         self.rooms.get(code).map(|r| r.members.len()).unwrap_or(0)
     }
 
+    pub fn remove_member(&mut self, code: &str, member_id: &str) -> bool {
+        if let Some(r) = self.rooms.get_mut(code) {
+            let before = r.members.len();
+            r.members.retain(|m| m != member_id);
+            return r.members.len() != before;
+        }
+        false
+    }
+    pub fn is_dissolved(&self, code: &str) -> bool {
+        let Some(r) = self.rooms.get(code) else { return false };
+        for ev in r.events.iter().rev() {
+            if ev.member_id_json.as_deref() != Some("\"captain\"") { continue; }
+            if ev.kind_json == "\"dissolve\"" { return true; }
+            if ev.kind_json == "\"reopen\"" { return false; }
+        }
+        false
+    }
     /// 全部房间快照（队长重启持久化：调用方序列化落 kv）。
     pub fn snapshot(&self) -> Vec<(String, TeamRoom)> {
         self.rooms

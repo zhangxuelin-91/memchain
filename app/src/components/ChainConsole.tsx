@@ -769,14 +769,19 @@ export function GraphCanvas({
     [nodes, layoutMode, dir, collapsed]);
   // 节点可拖拽移动：偏移按会话存本机，拖父节点整棵子树跟随
   const posKey = `memchain.node-pos.${sessionId || 'default'}`;
-  const [offsets, setOffsets] = useState<Record<string, XY>>(() => {
-    try { return JSON.parse(localStorage.getItem(posKey) || '{}'); }
-    catch { return {}; }
-  });
-  useEffect(() => {
-    try { setOffsets(JSON.parse(localStorage.getItem(posKey) || '{}')); }
-    catch { setOffsets({}); }
-  }, [posKey]);
+  const loadOffsets = (): Record<string, XY> => {
+    try {
+      const raw = JSON.parse(localStorage.getItem(posKey) || '{}') as Record<string, unknown>;
+      const out: Record<string, XY> = {};
+      for (const [id, v] of Object.entries(raw)) {
+        const o = v as { x?: unknown; y?: unknown };
+        if (Number.isFinite(o?.x) && Number.isFinite(o?.y)) out[id] = { x: o.x as number, y: o.y as number };
+      }
+      return out;
+    } catch { return {}; }
+  };
+  const [offsets, setOffsets] = useState<Record<string, XY>>(loadOffsets);
+  useEffect(() => { setOffsets(loadOffsets()); }, [posKey]); // eslint-disable-line react-hooks/exhaustive-deps
   const saveOffsets = (next: Record<string, XY>) => {
     setOffsets(next);
     try { localStorage.setItem(posKey, JSON.stringify(next)); } catch { /* 忽略 */ }
@@ -796,13 +801,12 @@ export function GraphCanvas({
       acc.set(n.id, a);
       placed.set(n.id, { ...q, x: q.x + a.x, y: q.y + a.y, cx: q.cx + a.x, cy: q.cy + a.y });
     }
-    let minX = 0; let minY = 0; let maxX = layout.bounds.w; let maxY = layout.bounds.h;
+    // 不归一化：拖向左/上时节点跟手（世界坐标可为负，画布可平移）
+    let maxX = layout.bounds.w; let maxY = layout.bounds.h;
     for (const q of placed.values()) {
-      minX = Math.min(minX, q.x); minY = Math.min(minY, q.y);
       maxX = Math.max(maxX, q.x + CARD_W); maxY = Math.max(maxY, q.y + CARD_H);
     }
-    for (const q of placed.values()) { q.x -= minX; q.y -= minY; q.cx -= minX; q.cy -= minY; }
-    return { placed, bounds: { w: maxX - minX, h: maxY - minY } };
+    return { placed, bounds: { w: maxX, h: maxY } };
   }, [layout, offsets]);
   const tagOf = useMemo(() => tagIndexMap(nodes), [nodes]);
   const path = useMemo(() => ancestorSet(nodes, selectedId), [nodes, selectedId]);
@@ -959,6 +963,7 @@ export function GraphCanvas({
   }, []);
 
   const onPointerDown = (e: React.PointerEvent) => {
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
     if ((e.target as HTMLElement).closest('#graphTools')) return;
     cancelAnim();
     (e.currentTarget as HTMLDivElement).setPointerCapture(e.pointerId);

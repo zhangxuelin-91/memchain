@@ -1,11 +1,11 @@
 {
-  "version": "0.3.75",
-  "packageUrl": "package-0.3.75.json",
-  "sha256": "a9206a6fb89b65df41537b491866fbbdd19a75ec6c53362a67978fc347217a63",
-  "notes": "控制台不透明/树状链接/节点可拖拽",
+  "version": "0.3.76",
+  "packageUrl": "package-0.3.76.json",
+  "sha256": "5e55d55ce0dc9a99daacb99fe074363802e48ad52a45c38d03d7125f86040db1",
+  "notes": "上午全量打磨审计修复：团队解散/退出/满员、更新sha门、语音实时、控制台拖拽、轨迹子树、搜索防泄漏",
   "installer": {
-    "version": "0.3.73",
-    "url": "https://github.com/zhangxuelin-91/memchain/releases/download/v0.3.73/MemChain_0.3.73_x64-setup.exe",
-    "notes": "0.3.73 更新全自动覆盖安装，只需等待"
+    "version": "0.3.76",
+    "url": "https://github.com/zhangxuelin-91/memchain/releases/download/v0.3.76/MemChain_0.3.76_x64-setup.exe",
+    "notes": "0.3.76 全量打磨，全自动覆盖安装只需等待"
   }
 }

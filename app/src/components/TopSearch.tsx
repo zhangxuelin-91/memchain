@@ -46,17 +46,17 @@ export default function TopSearch({ sessions, activeId, online, onOpen }: {
   // 对话标题/id 本地即时匹配（不等后端，浏览器式联想）
   const sessionHits = useMemo(() => {
     const q = parsed.q.toLowerCase();
-    if (!q) return [];
+    if (!q || scopeId) return []; // 指定范围不泄漏其它对话联想
     return sessions
       .filter((x) => x.title.toLowerCase().includes(q)
         || x.id.toLowerCase() === q)
       .slice(0, 4);
-  }, [sessions, parsed.q]);
+  }, [sessions, parsed.q, scopeId]);
 
   useEffect(() => {
-    if (!open) return;
+    if (!open) { seqRef.current++; return; }
     const q = parsed.q;
-    if (!q || scopeUnknown) { setHits([]); setBusy(false); return; }
+    if (!q || scopeUnknown) { seqRef.current++; setHits([]); setBusy(false); setError(null); return; }
     if (!online) {
       setError('本地服务未连接，搜索要连上本地服务才能用');
       setHits([]);
@@ -77,7 +77,7 @@ export default function TopSearch({ sessions, activeId, online, onOpen }: {
         })
         .finally(() => { if (seqRef.current === seq) setBusy(false); });
     }, 180);
-    return () => clearTimeout(t);
+    return () => { clearTimeout(t); seqRef.current++; };
   }, [open, parsed.q, scopeId, scopeUnknown, online]);
 
   // Ctrl+K 打开搜索
@@ -85,6 +85,7 @@ export default function TopSearch({ sessions, activeId, online, onOpen }: {
     const onKey = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && !e.shiftKey
         && e.key.toLowerCase() === 'k') {
+        if (document.querySelector('#graphWrap.show,.modal')) return;
         e.preventDefault();
         setOpen(true);
         requestAnimationFrame(() => inputRef.current?.select());

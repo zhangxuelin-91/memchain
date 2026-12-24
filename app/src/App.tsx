@@ -514,6 +514,19 @@ export default function App() {
     setVisitedPanels(new Set(visitedPanels).add(s.panel));
   }
   if (s.consoleOpen && !consoleVisited) setConsoleVisited(true);
+  const prevPanelRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (s.panel === 'multi' && prevPanelRef.current
+      && prevPanelRef.current !== 'multi') {
+      sessionStorage.setItem('memchain-multi-return', prevPanelRef.current);
+    }
+    if (s.panel) prevPanelRef.current = s.panel;
+  }, [s.panel]);
+  const closeMulti = () => {
+    const back = sessionStorage.getItem('memchain-multi-return');
+    sessionStorage.removeItem('memchain-multi-return');
+    s.setPanel(back === 'team' || back === 'plugins' ? back : null);
+  };
   useEffect(() => {
     if (s.panel) return;
     // 关面板时焦点若还在面板内先失焦，隐藏输入框不吃后续 Esc
@@ -624,8 +637,8 @@ export default function App() {
     // 左侧默认折叠：首帧就只有 64px 图标栏，单击对话气泡才展开
     void pw;
     document.documentElement.style.setProperty('--lw', '64px');
-    const rw = localStorage.getItem('memchain-rw');
-    if (rw) document.documentElement.style.setProperty('--rw', rw);
+    const rw = Math.max(200, Math.min(520, parseInt(localStorage.getItem('memchain-rw') ?? '') || 330));
+    document.documentElement.style.setProperty('--rw', `${rw}px`);
   }, []);
   const startColResize = (side: 'l' | 'r') => (e: React.MouseEvent) => {
     e.preventDefault();
@@ -654,6 +667,17 @@ export default function App() {
     addEventListener('mousemove', move);
     addEventListener('mouseup', up);
   };
+  // 热更新自动落地后界面自动进新版：health 版本变化且不在生成中就 reload
+  useEffect(() => {
+    const v = s.health?.version;
+    if (!v) return;
+    const seen = sessionStorage.getItem('memchain-ui-version');
+    if (!seen) { sessionStorage.setItem('memchain-ui-version', v); return; }
+    if (seen !== v && !s.generatingId) {
+      sessionStorage.setItem('memchain-ui-version', v);
+      window.location.reload();
+    }
+  }, [s.health?.version, s.generatingId]);
   // 更新事件轮询：启动即查、之后每分钟——小更新事件 toast 一次；
   // 大改 needsReinstall 时弹更新窗口（稍后本会话不再弹同版本）
   useEffect(() => {
@@ -1023,8 +1047,8 @@ export default function App() {
         )}
         <div className="resize-h resize-h-l" style={{ left: 'calc(var(--lw, 336px) - 4px)' }}
           onMouseDown={startColResize('l')} title="拖动调整左栏宽度" />
-        <div className="resize-h resize-h-r" style={{ right: 'calc(var(--rw, 330px) - 4px)' }}
-          onMouseDown={startColResize('r')} title="拖动调整右栏宽度" />
+        {s.panel !== 'plugins' && s.panel !== 'team' && (<div className="resize-h resize-h-r" style={{ right: 'calc(var(--rw, 330px) - 4px)' }}
+          onMouseDown={startColResize('r')} title="拖动调整右栏宽度" />)}
         <Sidebar
           sessions={s.sessions}
           activeId={s.activeId}
@@ -1090,9 +1114,12 @@ export default function App() {
             s.setConsoleOpen(true);
           }}
         />
-        {s.panel === 'plugins' ? (
-          <PluginsPanel page />
-        ) : (<>
+        {visitedPanels.has('plugins') && (
+          <div className="plug-keep" hidden={s.panel !== 'plugins'}>
+            <PluginsPanel page />
+          </div>
+        )}
+        {s.panel !== 'plugins' && (<>
           {visitedPanels.has('team') && (
             <div className="team-page-wrap" hidden={s.panel !== 'team'}>
               <TeamPanel page />
@@ -1149,6 +1176,13 @@ export default function App() {
             multiOn={s.multi.enabled}
             onToggleMulti={() => {
               const next = !s.multi.enabled;
+              if (next) {
+                const slots = s.multi.slots.filter(Boolean);
+                if (!slots.length || new Set(slots).size !== slots.length) {
+                  s.showNotice(!slots.length ? '先到左栏「多智能体协同」给主智能体选模型' : '多智能体有重复模型，先在弹窗里改成不同模型');
+                  s.setPanel('multi'); return;
+                }
+              }
               s.setMulti({ ...s.multi, enabled: next });
               s.showNotice(next
                 ? (s.multi.slots[0]
@@ -1312,7 +1346,7 @@ export default function App() {
       {visitedPanels.size > 0 && (
         <div
           className="mask show" hidden={s.panel !== 'multi'} aria-hidden={s.panel !== 'multi'}
-          onClick={() => s.setPanel(null)}
+          onClick={closeMulti}
         >
           <div className="modal panel-modal" onClick={(e) => e.stopPropagation()}>
             <div style={{ display: 'flex', alignItems: 'center' }}>
@@ -1321,7 +1355,7 @@ export default function App() {
               </h2>
               <button
                 className="set-close" aria-label="关闭"
-                onClick={() => s.setPanel(null)}
+                onClick={closeMulti}
               >{IconClose}</button>
             </div>
             {visitedPanels.has('multi') && (

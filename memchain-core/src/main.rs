@@ -3927,20 +3927,18 @@ fn handle_team_join(req: &Json) -> Json {
     team_with_store(req, |store| {
         // 成员数上限：凭邀请码灌随机 memberId 能把名单与
         // join 事件撑爆、挤掉聊天/任务；真实团队远小于此。
-        {
-            let rooms = team_rooms().lock().unwrap_or_else(|e| e.into_inner());
-            if rooms.contains(&code)
-                && !rooms.is_member(&code, &member_id)
-                && rooms.member_count(&code) >= memchain_team::collab::MAX_TEAM_MEMBERS
-            {
-                return err_status(403, "房间已满员（五排：队长+4 名队员），等有人退出再加入");
+        let joined = {
+            let mut rooms = team_rooms().lock().unwrap_or_else(|e| e.into_inner());
+            if rooms.contains(&code) && !rooms.is_member(&code, &member_id) {
+                if rooms.is_dissolved(&code) {
+                    return err_status(403, "房间已解散，等队长重新开房后再加入");
+                }
+                if rooms.member_count(&code) >= memchain_team::collab::MAX_TEAM_MEMBERS {
+                    return err_status(403, "房间已满员（五排：队长+4 名队员），等有人退出再加入");
+                }
             }
-        }
-        let joined = team_rooms().lock().unwrap_or_else(|e| e.into_inner()).join(
-            &code,
-            &member_id,
-            memchain_storage::now_ms(),
-        );
+            rooms.join(&code, &member_id, memchain_storage::now_ms())
+        };
         match joined {
             Some(out) => {
                 // 重连 join 无状态变化：不全量落盘（审计 P0，
@@ -4046,6 +4044,12 @@ fn handle_team_push(req: &Json) -> Json {
                 return err_status(403, hint);
             }
         }
+        {
+            let rooms = team_rooms().lock().unwrap_or_else(|e| e.into_inner());
+            if rooms.is_dissolved(&code) && kind != "reopen" && kind != "profile" {
+                return err_status(403, "房间已解散，等队长重新开房后再操作");
+            }
+        }
         let pushed = team_rooms()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -4060,6 +4064,16 @@ fn handle_team_push(req: &Json) -> Json {
             );
         match pushed {
             Some((seq, deduped)) => {
+                if kind == "leave" {
+                    team_rooms().lock().unwrap_or_else(|e| e.into_inner())
+                        .remove_member(&code, &member);
+                } else if kind == "kick" && member == memchain_team::collab::CAPTAIN_ID {
+                    if let Some(who) = pick(req, &b, "payload")
+                        .and_then(|x| x.get("memberId")).and_then(|x| x.as_str()) {
+                        team_rooms().lock().unwrap_or_else(|e| e.into_inner())
+                            .remove_member(&code, who);
+                    }
+                }
                 // 去重命中无新事件：不全量落盘；原事件已落盘，
                 // persisted 如实回 true（无 store 时 false）
                 let persisted = if deduped {

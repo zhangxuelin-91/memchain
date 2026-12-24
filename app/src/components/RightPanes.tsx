@@ -90,20 +90,26 @@ export function TrajectoryPane() {
       </div>
     );
   }
-  const keyNodes = session.nodes.filter(isKeyNode);
+  const subtree = s.sessions.filter((x) => {
+    let cur: typeof x | undefined = x;
+    while (cur) { if (cur.id === session.id) return true; cur = s.sessions.find((y) => y.id === cur!.parent); }
+    return false;
+  });
+  const keyNodes = subtree.flatMap((x) => x.nodes.filter(isKeyNode).map((n) => ({ ...n, _from: x })));
   const filteredMessages = session.messages.length;
   const filteredNodes = session.nodes.length - keyNodes.length;
   const events: TrajEvent[] = [
     ...keyNodes.map((n) => ({
       at: n.created, kind: 'node' as const,
-      title: cleanTrajTitle(n.title), sub: n.kind, nodeId: n.id,
+      title: cleanTrajTitle(n.title), sub: n._from.id === session.id ? n.kind : `${n.kind} · 子对话「${n._from.title}」`, nodeId: n.id, sessionId: n._from.id,
       priority: nodePriority(n),
     })),
-    ...s.sessions.filter((x) => x.parent === session.id).map((x) => ({
+    ...subtree.filter((x) => x.id !== session.id).map((x) => ({
       at: x.created, kind: 'child' as const,
       title: x.title || '未命名子对话', sub: '子对话', sessionId: x.id,
     })),
-  ].sort((a, b) => b.at - a.at);
+  ].sort((a, b) => b.at - a.at).filter((ev, i, arr) =>
+    arr.findIndex((x) => x.kind === ev.kind && x.title === ev.title) === i);
   const totalEvents = events.length;
   const shownEvents = events.slice(0, 100);
   const filteredNote =
@@ -129,7 +135,7 @@ export function TrajectoryPane() {
         <button
           key={`${ev.at}-${i}`} className="traj-row"
           onClick={() => {
-            if (ev.nodeId) { s.selectNode(ev.nodeId); s.setConsoleOpen(true); }
+            if (ev.nodeId) { if (ev.sessionId && ev.sessionId !== session.id) void s.selectSession(ev.sessionId); s.selectNode(ev.nodeId); s.setConsoleOpen(true); }
             else if (ev.sessionId) void s.selectSession(ev.sessionId);
           }}
         >

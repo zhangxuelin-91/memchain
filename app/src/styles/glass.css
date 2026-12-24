@@ -206,3 +206,14 @@ main{gap:10px;padding:10px;height:calc(100dvh - 70px)}
 #graphCanvas{background-color:var(--bg)}
 .tnode{background:linear-gradient(135deg,color-mix(in srgb,var(--kind,#888) 16%,var(--panel)),var(--panel));
   -webkit-backdrop-filter:none;backdrop-filter:none}
+
+/* 0.3.76 全量打磨：栏宽/撑满/去线/贴底防挤 */
+#left{padding:6px 0}
+.team-page-wrap{grid-column:2/-1;min-width:0}
+@media(max-width:720px){.team-page-wrap{grid-column:1/-1}.logo-sub{display:none}.top-search.open{position:absolute;left:8px;right:8px;z-index:30}.top-search.open .ts-bar{width:100%!important}}
+.mp-sub,.plug-client-head,.mirror-msgs{border:none!important}
+.deliver-strip{max-height:30vh;overflow-y:auto;flex:none}
+.slash,.goalplan-tasks{max-height:34vh;overflow-y:auto}
+.composer .bar{flex-wrap:nowrap}.composer .model-btn{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+
+.plug-keep{display:contents}.plug-keep[hidden]{display:none!important}

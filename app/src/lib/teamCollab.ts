@@ -227,8 +227,13 @@ export function reduceTeamEvents(events: TeamEvent[]): TeamCollabState {
         const task = taskById.get(str(p.taskId));
         if (task) {
           task.assignee = CAPTAIN_ID;
-          if (task.status === 'done') task.status = 'doing';
+          // 已完成任务接管不复活
         }
+        break;
+      }
+      case 'leave': {
+        st.members = st.members.filter((m) => m !== from);
+        delete st.ready[from];
         break;
       }
       case 'kick': {

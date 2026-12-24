@@ -422,7 +422,9 @@ export function useVoiceInput(args: {
           setLiveText(show);
           cbRef.current.onLiveText(show);
         })
-        .catch(() => {
+        .catch((e: unknown) => {
+          // 开头停顿的空结果不算接口故障，不关停实时转写
+          if (e instanceof Error && e.message.includes('没识别出文字')) return;
           if (seq !== liveSeqRef.current || gen !== genRef.current
             || stateRef.current !== 'recording') return;
           liveFailuresRef.current += 1;

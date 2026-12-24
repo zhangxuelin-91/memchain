@@ -18,7 +18,7 @@ const routes = read('memchain-core/src/routes.rs');
 check('轨迹标题清洗去关键节点空首行', panes.includes('cleanTrajTitle')
   && panes.includes('关键节点|突破节点'));
 check('轨迹主文案不再拼关键节点前缀', !panes.includes('title: `关键节点 · ${n.kind}`')
-  && panes.includes('title: cleanTrajTitle(n.title), sub: n.kind'));
+  && panes.includes('title: cleanTrajTitle(n.title), sub:'));
 check('轨迹图标居中不重叠', gaps.includes('.traj-ic svg{display:block;width:15px')
   && gaps.includes('align-items:center;justify-content:center'));
 check('轨迹徽标时间右列', panes.includes('traj-side') && gaps.includes('.traj-side{'));

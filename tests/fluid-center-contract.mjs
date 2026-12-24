@@ -20,7 +20,7 @@ check('气泡按比例不卡640', chat.includes('max-width:86%') && chat.include
 check('交付条全宽对齐边距', gaps.includes('.deliver-strip{width:100%;max-width:none')
   && gaps.includes('clamp(14px,2.2vw,28px)'));
 check('边距随窗口弹性', chat.includes('padding:20px clamp(14px,2.2vw,28px) 10px')
-  && composer.includes('.composer{padding:10px clamp(14px,2.2vw,28px) 20px}'));
+  && composer.includes('.composer{padding:6px clamp(14px,2.2vw,28px) 10px;margin-top:auto}'));
 check('插件页全宽', plug.includes('.plug-page-inner{width:100%;max-width:none'));
 console.log(`\n${pass}/${pass + fail}`);
 process.exit(fail ? 1 : 0);

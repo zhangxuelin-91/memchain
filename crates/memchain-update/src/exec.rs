@@ -502,7 +502,7 @@ pub fn download_installer_progress<F: Fetcher>(
     // 直连 github.com 在大陆网络常被墙/极慢：先给直连 150s，
     // 失败再走 gh-proxy 加速镜像（sha256 校验兜底完整性）。
     let mut attempts = vec![(installer.url.clone(), Duration::from_secs(150))];
-    if installer.url.starts_with("https://github.com/") {
+    if installer.sha256.is_some() && installer.url.starts_with("https://github.com/") {
         attempts.push((
             format!("https://gh-proxy.com/{}", installer.url),
             Duration::from_secs(450),
@@ -565,7 +565,8 @@ pub fn download_installer_progress<F: Fetcher>(
             received: buf.len() as u64,
             total: Some(buf.len() as u64),
         });
-        match launch_installer_silent(&path, dest_dir) {
+        // 无 sha256 不静默执行（尤其镜像包），走普通向导让用户确认
+        match if installer.sha256.is_some() { launch_installer_silent(&path, dest_dir) } else { Err("no sha".to_string()) } {
             Ok(restart) => {
                 launched = true;
                 silent = cfg!(target_os = "windows");

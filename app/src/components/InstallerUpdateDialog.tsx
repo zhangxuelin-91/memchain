@@ -33,7 +33,7 @@ export default function InstallerUpdateDialog({ installer, current, onLater, onN
   const [finished, setFinished] = useState<string | null>(null);
   // Esc / 点遮罩 = 稍后（下载中不许关，免得以为取消了其实还在装）
   useEscape(() => onLater(installer.version),
-    { enabled: !busy, capture: true });
+    { enabled: !busy && !finished, capture: true });
   const [failed, setFailed] = useState<string | null>(null);
   const pollRef = useRef<number | undefined>(undefined);
   useEffect(() => () => window.clearInterval(pollRef.current), []);
@@ -45,11 +45,13 @@ export default function InstallerUpdateDialog({ installer, current, onLater, onN
     setFinished(null);
     setProgress(null);
     // 轮询真进度（500ms）；旧 core 无字段时保持不确定进度条
+    const startedAt = Date.now();
     pollRef.current = window.setInterval(() => {
       void api.updateStatus()
         .then((st) => {
           const p = st?.installerProgress;
-          if (p && (!p.version || p.version === installer.version)) {
+          if (p && (!p.version || p.version === installer.version)
+            && !(Date.now() - startedAt < 2000 && (p.phase === 'done' || p.phase === 'installing'))) {
             setProgress(p);
           }
         })

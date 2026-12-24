@@ -27,7 +27,7 @@ pub const SMALL_EVENT_MAX_BYTES: usize = 16_384;
 /// 这里再挡空白填充把单条事件撑到 MB 级。
 pub const CHAT_PAYLOAD_MAX_BYTES: usize = 65_536;
 /// 远程（局域网成员机）可推的事件类型白名单。
-pub const REMOTE_KINDS: [&str; 7] = [
+pub const REMOTE_KINDS: [&str; 8] = [
     "chat",
     "profile",
     "task-status",
@@ -35,6 +35,7 @@ pub const REMOTE_KINDS: [&str; 7] = [
     "member-snapshot",
     "transfer-accept",
     "ready",
+    "leave",
 ];
 /// 队长专属类型：远程一律拒绝（防成员伪造分派/镜像/转让）。
 pub const CAPTAIN_KINDS: [&str; 8] = [
@@ -368,9 +369,13 @@ pub fn reduce_events(events: &[CollabEvent]) -> CollabState {
                     let task_id = pstr(p, "taskId");
                     if let Some(task) = st.tasks.get_mut(&task_id) {
                         task.assignee = CAPTAIN_ID.into();
-                        if task.status == "done" { task.status = "doing".into(); }
+                        // 已完成任务接管不复活
                     }
                 }
+            }
+            "leave" => {
+                st.members.retain(|m| m != &ev.member_id);
+                st.ready.remove(&ev.member_id);
             }
             "kick" => {
                 if ev.member_id == CAPTAIN_ID {

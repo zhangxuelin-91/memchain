@@ -430,6 +430,7 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
   // 解散状态同步到左栏：团队任务对话变灰，重开恢复
   useEffect(() => {
     s.setTeamRoomState(collab.dissolved, Object.values(taskSessions));
+    try { localStorage.setItem('memchain-team-dissolved', JSON.stringify({ dissolved: collab.dissolved, ids: Object.values(taskSessions) })); } catch { /* 忽略 */ }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [collab.dissolved, taskSessions]);
 
@@ -461,16 +462,18 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
   }, [collab.transferAccept, s.team?.code]);
 
   const inviteText = () => {
-    const addr = lan.status === 'ok' ? lan.info.addresses[0]?.url : '';
+    const addr = s.team?.role === 'member' ? (s.team.captainUrl ?? '')
+      : lan.status === 'ok' ? lan.info.addresses[0]?.url : '';
     return `来忆链组队（五排房间）\n队长机地址：${addr || '（队长发你局域网地址）'}`
       + `\n房间码：${s.team?.code ?? ''}\n连同一个 WiFi，打开忆链「团队协作」加入房间填这两项`;
   };
   const addFriend = () => {
     const name = friendName.trim();
     if (!name) return;
+    const address = friendAddr.trim() ? (api.normalizeCaptainUrl(friendAddr) ?? '') : '';
+    if (friendAddr.trim() && !address) { s.showNotice('好友地址不对，填 IP 或 IP:端口，如 192.168.1.8'); return; }
     const next = [...friends, {
-      id: uid('friend'), name,
-      address: api.normalizeCaptainUrl(friendAddr) || friendAddr.trim(),
+      id: uid('friend'), name, address,
       memberId: '',
     }];
     setFriends(next); saveFriends(next);
@@ -491,11 +494,14 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
       : `${f.name} 没检测到上线（地址不可达或没开忆链）`);
   };
   const inviteFriend = async (f: TeamFriend) => {
+    if (collab.dissolved) { s.showNotice('房间已解散，重新开房后再邀请'); return; }
+    if (s.team && new Set([...s.team.members, ...collab.members]).size >= MAX_TEAM_SLOTS - 1) { s.showNotice('五排已满员，有人退出后再邀请'); return; }
     const ok = await copyText(inviteText());
     s.showNotice(ok ? `邀请已复制，发给 ${f.name} 即可进房`
       : `复制失败，房间码 ${s.team?.code ?? ''} 手动发给 ${f.name}`);
   };
   const roomAction = async (type: string, payload: unknown, msg: string) => {
+    if (collab.dissolved && type !== 'reopen') { s.showNotice('房间已解散，重新开房后才能操作'); return; }
     try { await pushEvent(type, payload); s.showNotice(msg); }
     catch (e) { setError(`没同步出去：${errText(e)}`); }
   };
@@ -614,11 +620,12 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
       const parent = s.sessions.find(
         (x) => x.id === (parentSessionId || s.activeId));
       let childId = '';
-      if (existingChildId) {
+      if (assignee && assignee !== CAPTAIN_ID && !new Set([...s.team.members, ...collab.members]).has(assignee)) throw new Error('指派的队员已不在房间，重新选人');
+      if (existingChildId && s.sessions.find((x) => x.id === existingChildId)?.parent === parent?.id) {
         childId = existingChildId;
       } else if (parent) {
         const child = await api.createSession(sentTitle, parent.id);
-        childId = child.id;
+        childId = child.id; setExistingChildId(child.id); // 失败重试复用，不产生孤儿对话
         await s.refreshSessions();
       }
       const taskId = uid('task');
@@ -821,6 +828,7 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
     }, '导入中…');
 
   const leave = () => {
+    void pushEvent('leave', {}).catch(() => { /* 队长机离线也允许本机退出 */ });
     s.setTeam(null);
     setEvents([]);
     eventsRef.current = [];
@@ -935,7 +943,7 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
                 onClick={() => void run(() => startTask(t), '打开中…')}
               >{taskSessions[t.id] ? '打开我的子对话' : '建子对话做任务'}</button>
             )}
-            {team.role === 'captain' && t.assignee
+            {team.role === 'captain' && t.status !== 'done' && t.assignee
               && t.assignee !== CAPTAIN_ID
               && !isOnline(collab.profiles, t.assignee, nowTick) && (
               <button className="chip-btn" onClick={() => void roomAction(
@@ -1173,7 +1181,7 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
               <select
                 aria-label="要拆分的主对话"
                 value={parentSessionId || s.activeId || ''}
-                onChange={(e) => setParentSessionId(e.target.value)}
+                onChange={(e) => { setParentSessionId(e.target.value); setExistingChildId(''); }}
               >
                 {s.sessions.filter((x) => !x.archived).map((x) => (
                   <option key={x.id} value={x.id}>{x.title}</option>

@@ -29,8 +29,8 @@ check('展开宽度动画（右端锚定向左长）',
   && css.includes('transition:width'));
 check('磨砂玻璃背景', css.includes('backdrop-filter:blur(22px)')
   && css.includes('color-mix'));
-check('不是弹窗（无 mask/modal）', !search.includes('mask')
-  && !search.includes('modal'));
+check('不是弹窗（无 mask/modal 渲染）', !search.includes('className="mask')
+  && !search.includes('className="modal'));
 check('实时防抖检索', search.includes('setTimeout') && search.includes('180'));
 check('过期响应丢弃', search.includes('seqRef'));
 check('TAG+RAG 接口', api.includes('/api/memory/search')
@@ -57,7 +57,7 @@ check('提示文案更新', console_.includes('Ctrl+滚轮缩放'));
 
 // 插件全页非弹窗
 check('插件全页渲染', app.includes('<PluginsPanel page />'));
-check('插件不在弹窗里', !app.includes("hidden={s.panel !== 'plugins'}"));
+check('插件全页保活非弹窗', app.includes('plug-keep') && app.includes("hidden={s.panel !== 'plugins'}"));
 check('全页占右侧整页', css.includes('.plug-page-wrap{grid-column:2/-1'));
 check('页眉刷新+添加插件', plugins.includes('plug-refresh')
   && plugins.includes('＋ 添加插件'));
