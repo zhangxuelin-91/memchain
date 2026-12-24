@@ -1,11 +1,11 @@
 {
-  "version": "0.3.62",
-  "packageUrl": "package-0.3.62.json",
-  "sha256": "70f07e3a346565358d53bf8e32e684c05cce83133704e775da6918aa7fd4645f",
-  "notes": "刻度滚动条/悬停对话目录跳转",
+  "version": "0.3.63",
+  "packageUrl": "package-0.3.63.json",
+  "sha256": "061721c5b89a40df83cccfbd8595422bed3503a5048ffb89b65ed575c424803e",
+  "notes": "轨迹卡片去重复/更新进度条静默安装自动重启/左栏去搜索归档",
   "installer": {
-    "version": "0.3.58",
-    "url": "https://github.com/zhangxuelin-91/memchain/releases/download/v0.3.58/MemChain_0.3.58_x64-setup.exe",
-    "notes": "0.3.58 记忆优先级/控制台/商讨滑杆，需重装；0.3.62 在其上热更新"
+    "version": "0.3.63",
+    "url": "https://github.com/zhangxuelin-91/memchain/releases/download/v0.3.63/MemChain_0.3.63_x64-setup.exe",
+    "notes": "0.3.63 更新进度条+静默安装自动重启，需重装一次"
   }
 }

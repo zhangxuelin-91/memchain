@@ -54,7 +54,7 @@ const fmtDay = (ts: number) => {
 const COLLAPSED_KEY = 'memchain-collapsed';
 /** store 改折叠（新建子对话展开父链/删除清理）后广播，Sidebar 同步状态 */
 export const COLLAPSED_EVENT = 'memchain:collapsed-changed';
-/** store 新建对话后广播：清搜索词并切回非归档，新会话立刻可见 */
+/** store 新建对话后广播（左栏已无搜索/归档过滤，保留事件兼容） */
 export const NEW_SESSION_EVENT = 'memchain:new-session';
 const saveCollapsed = (set: Set<string>) => {
   try { localStorage.setItem(COLLAPSED_KEY, JSON.stringify([...set])); }
@@ -76,8 +76,6 @@ export default function Sidebar({
   selectedIds = [], onSelectionChange, onShareSelected, shareBadgeOf,
   drawerOpen = false, generatingId = null, accountEmail = null, onAvatarAction,
 }: SidebarProps) {
-  const [query, setQuery] = useState('');
-  const [showArchived, setShowArchived] = useState(false);
   const [rail, setRail] = useState(false);
   const [collapsed, setCollapsed] = useState<Set<string>>(loadCollapsed);
   const [avaMenu, setAvaMenu] = useState(false);
@@ -133,13 +131,6 @@ export default function Sidebar({
       window.removeEventListener('storage', onStorage);
     };
   }, []);
-  // 新建对话：搜索词/归档视图会把新会话藏住，清掉让它可见
-  // （所有新建入口都走 store 广播，不只左栏按钮）
-  useEffect(() => {
-    const onNew = () => { setQuery(''); setShowArchived(false); };
-    window.addEventListener(NEW_SESSION_EVENT, onNew);
-    return () => window.removeEventListener(NEW_SESSION_EVENT, onNew);
-  }, []);
   // 清理已删会话的折叠记录；当前会话的祖先链只在 active 切换时
   // 自动展开（搜索选中后清搜索不消失）。sessions 变化（收消息等）
   // 不许把用户刚手动折叠的父级又展开。
@@ -165,18 +156,11 @@ export default function Sidebar({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sessions, activeId]);
 
-  // 树序：父在前、子孙跟随缩进；折叠隐藏子孙（搜索时不折叠，匹配优先）
+  // 树序：父在前、子孙跟随缩进；折叠隐藏子孙。
+  // 左栏不再放搜索会话框/归档按钮（顶栏智能搜索管检索）；
+  // 已归档的旧对话也照常列出，不让它无处可找。
   const rows = useMemo<Row[]>(() => {
-    const q = query.trim();
-    const pool = sessions.filter((s) => s.archived === showArchived);
-    if (q) {
-      const kidCount = new Map<string, number>();
-      for (const s of pool) {
-        if (s.parent) kidCount.set(s.parent, (kidCount.get(s.parent) ?? 0) + 1);
-      }
-      return pool.filter((s) => s.title.toLowerCase().includes(q.toLowerCase()))
-        .map((s) => ({ s, depth: s.parent ? 1 : 0, kids: kidCount.get(s.id) ?? 0 }));
-    }
+    const pool = sessions;
     const byId = new Map(pool.map((s) => [s.id, s]));
     const kidsOf = new Map<string, Session[]>();
     const roots: Session[] = [];
@@ -205,9 +189,9 @@ export default function Sidebar({
     walk(roots, 0);
     walk(pool, 0); // 环/遗漏兜底
     return out;
-  }, [sessions, showArchived, query, collapsed]);
+  }, [sessions, collapsed]);
 
-  const total = sessions.filter((s) => s.archived === showArchived).length;
+  const total = sessions.length;
   // 滚动中短暂显示滚动条（.is-scrolling，base.css），停滚 0.9s 后摘掉
   const scrollHideRef = useRef<number | undefined>(undefined);
   useEffect(() => () => window.clearTimeout(scrollHideRef.current), []);
@@ -262,38 +246,17 @@ export default function Sidebar({
           </div>
         </div>
         <div className="sec-title">对话 <span>{total || ''}</span></div>
-        <div className="ws-tools">
-          <input
-            placeholder="搜索会话…" value={query} aria-label="搜索会话"
-            onChange={(e) => setQuery(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === 'Escape') { setQuery(''); return; }
-              if (e.key === 'Enter' && !e.nativeEvent.isComposing
-                && rows.length) {
-                onSelect?.(rows[0].s.id);
-              }
-            }}
-          />
-          <button
-            title={showArchived ? '返回对话列表' : '查看已归档对话'}
-            aria-pressed={showArchived}
-            className={showArchived ? 'on' : ''}
-            onClick={() => setShowArchived((v) => !v)}
-          >归档</button>
-        </div>
         {/* Avery 2026-12-23：多选浮条去掉，共享走 Ctrl+G/右键 */}
         <div id="sessList">
           {rows.length === 0 && (
             <div className="empty"><div className="ring-lg" />
               {offline ? <>本地服务未连接<br />对话暂时读不到</>
                 : loading ? <>正在读取对话…</>
-                : query.trim() ? <>没有匹配的对话<br />换个关键词，或按 Esc 清空搜索</>
-                : showArchived ? <>暂无已归档对话</>
                 : <>暂无对话<br />新建一条开始</>}
             </div>
           )}
           {rows.map(({ s, depth, kids }) => {
-            const folded = collapsed.has(s.id) && !query.trim();
+            const folded = collapsed.has(s.id);
             return (
               <div
                 key={s.id}
@@ -335,7 +298,7 @@ export default function Sidebar({
                   }
                 }}
               >
-                {kids > 0 && !query.trim() && (
+                {kids > 0 && (
                   <button
                     className="fold-btn" aria-label={folded ? '展开子对话' : '折叠子对话'}
                     title={folded ? '展开子对话' : '折叠子对话'}

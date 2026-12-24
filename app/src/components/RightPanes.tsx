@@ -54,10 +54,23 @@ export function FilesPane({ onMentionFile }: {
 
 interface TrajEvent {
   at: number; kind: 'node' | 'child';
-  title: string; sub: string; nodeId?: string; sessionId?: string;
+  /** 主文案：节点提炼摘要本身（不再拼「关键节点 · TAG」前缀） */
+  title: string;
+  /** 次行小字：类型 · 子对话标题等，不与主文案重复 */
+  sub: string; nodeId?: string; sessionId?: string;
   /** 节点优先级徽标：P0 突破/高分，P1 TAG/重要；子对话无徽标 */
   priority?: 'P0' | 'P1';
 }
+
+/** 节点标题清洗：提炼标题常自带「关键节点」首行/编号，与轨迹
+ *  前缀叠在一起重复两遍（截图问题）。去掉这类空首行与行首
+ *  编号，只留真正的摘要句；清洗后为空回退原文。 */
+export const cleanTrajTitle = (raw: string): string => {
+  const lines = (raw || '').split(/\n+/).map((x) => x.trim()).filter(Boolean)
+    .filter((x) => !/^(关键节点|突破节点|记忆节点|节点)[:：]?$/.test(x));
+  const joined = lines.join(' ').replace(/^\d+[.、)]\s*/, '').trim();
+  return joined || (raw || '').trim() || '关键节点';
+};
 
 // 轨迹只记关键节点，不记每场对话原文：突破、TAG 因果链、
 // 高分沉淀（score>=55）才上轨迹，普通消息与低优先级节点过滤掉
@@ -83,12 +96,12 @@ export function TrajectoryPane() {
   const events: TrajEvent[] = [
     ...keyNodes.map((n) => ({
       at: n.created, kind: 'node' as const,
-      title: `关键节点 · ${n.kind}`, sub: n.title, nodeId: n.id,
+      title: cleanTrajTitle(n.title), sub: n.kind, nodeId: n.id,
       priority: nodePriority(n),
     })),
     ...s.sessions.filter((x) => x.parent === session.id).map((x) => ({
       at: x.created, kind: 'child' as const,
-      title: '子对话', sub: x.title, sessionId: x.id,
+      title: x.title || '未命名子对话', sub: '子对话', sessionId: x.id,
     })),
   ].sort((a, b) => b.at - a.at);
   const totalEvents = events.length;
@@ -109,9 +122,8 @@ export function TrajectoryPane() {
   return (
     <div>
       <p className="mp-intro">
-        只记关键节点（突破 / TAG / 高分沉淀）与子对话，不记每条对话原文；
-        {filteredNote}。最新在上，共 {totalEvents} 条
-        {totalEvents > 100 ? '，只显示最近 100 条' : ''}。
+        只记关键点，废话已过滤（{filteredNote}）· 共 {totalEvents} 条
+        {totalEvents > 100 ? '，显示最近 100 条' : ''}
       </p>
       {shownEvents.map((ev, i) => (
         <button
@@ -121,24 +133,20 @@ export function TrajectoryPane() {
             else if (ev.sessionId) void s.selectSession(ev.sessionId);
           }}
         >
-          <span className={`traj-ic ${ev.kind}`}>{ICON[ev.kind]}</span>
+          <span className={`traj-ic ${ev.kind}`} aria-hidden="true">{ICON[ev.kind]}</span>
           <span className="traj-main">
-            <b>{ev.title}</b>
+            <b title={ev.title}>{ev.title}</b>
             <small>{ev.sub}</small>
           </span>
-          {ev.priority && (
-            <span
-              title={ev.priority === 'P0' ? 'P0 突破/关键' : 'P1 重要'}
-              style={{
-                flex: 'none', fontSize: 11, fontWeight: 800, lineHeight: 1,
-                padding: '3px 7px', borderRadius: 99,
-                border: '1px solid var(--ink)',
-                background: ev.priority === 'P0' ? 'var(--ink)' : 'transparent',
-                color: ev.priority === 'P0' ? 'var(--bg)' : 'var(--ink)',
-              }}
-            >{ev.priority}</span>
-          )}
-          <time>{fmtTime(ev.at)}</time>
+          <span className="traj-side">
+            {ev.priority && (
+              <span
+                className={`traj-pri ${ev.priority === 'P0' ? 'p0' : ''}`}
+                title={ev.priority === 'P0' ? 'P0 突破/关键' : 'P1 重要'}
+              >{ev.priority}</span>
+            )}
+            <time>{fmtTime(ev.at)}</time>
+          </span>
         </button>
       ))}
     </div>

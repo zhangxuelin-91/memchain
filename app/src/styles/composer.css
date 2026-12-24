@@ -21,8 +21,6 @@
 .slash code{font-family:ui-monospace,Consolas,monospace;font-weight:700;font-size:13px;min-width:96px}
 .slash span{color:var(--muted);font-size:12.5px}
 .hint-item,.log-item{border:1px solid var(--line);border-radius:13px;background:var(--panel);padding:12px 14px;margin-bottom:10px;font-size:13px}
-.ws-tools input{flex:1;min-width:0;padding:9px 12px;border:1.5px solid var(--line);border-radius:11px;background:var(--panel2);color:var(--ink);font:inherit;font-size:12.5px;outline:none}
-.ws-tools button{padding:0 11px;border:1.5px solid var(--line);border-radius:11px;font-size:12px;font-weight:650}
 #approvalBar{display:none;border:1.5px solid var(--ink);border-radius:18px;padding:16px;margin:0 auto 12px;max-width:860px;background:var(--panel);box-shadow:var(--shadow)}
 #approvalBar.show{display:block;animation:rise .25s}
 #approvalBar h4{font-size:14px;font-weight:850}
@@ -33,7 +31,6 @@
 @media (max-width:720px){
   #stream,.composer,.ctxbar{padding-left:14px;padding-right:14px}
 }
-.ws-tools{display:none!important;gap:7px;margin:4px 0 10px}
 #planBtn,#skillBtn,#goalBtn{display:none!important}
 #goalBar{display:flex;opacity:.75}
 #goalBar.has-goal{opacity:1}

@@ -16,11 +16,11 @@ pub mod manifest;
 pub mod plan;
 
 pub use exec::{
-    apply_update, download_installer, download_package, fetch_candidates, installer_file_name,
-    launch_installer, plain_update_error, prune_old_backups, recover_journal, resolve_url,
+    apply_update, download_installer, download_installer_progress, download_package, fetch_candidates, installer_file_name,
+    launch_installer, launch_installer_silent, plain_update_error, relaunch_script, prune_old_backups, recover_journal, resolve_url,
     restore_from_backup, rollback_update, smoke_test_sidecar, write_file_atomic, ApplyGate,
     ApplyOptions, ApplyOutcome, BackupMetaFile, Candidate, Fetcher, InstallerOutcome,
-    JournalRecovery, PackageFile, ReqwestFetcher, RollbackOutcome, SmokeFn, UpdateExecError,
+    InstallerProgress, JournalRecovery, PackageFile, ReqwestFetcher, RollbackOutcome, SmokeFn, UpdateExecError,
     UpdatePackage, UpdateTargets, INSTALLER_MAX_BYTES,
 };
 

@@ -1247,7 +1247,7 @@ export const useAppStore = create<AppState>()((set, get) => {
       patchLocal(id, (s) => ({ ...s, archived }));
       try {
         await api.patchSession(id, { archived });
-        showNotice(archived ? '已归档，在左栏「归档」里能找回来' : '已取消归档');
+        showNotice(archived ? '已归档，对话仍在左栏列表里' : '已取消归档');
         if (archived && get().activeId === id) {
           const next = get().sessions.find((s) => !s.archived && s.id !== id);
           if (next) await get().selectSession(next.id);

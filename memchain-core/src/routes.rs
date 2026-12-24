@@ -4426,6 +4426,10 @@ pub(crate) fn handle_update_status(req: &Json) -> Json {
                 Json::Bool(!kv(store, "last-backup").is_empty()),
             ),
         ];
+        pairs.push((
+            "installerProgress".into(),
+            read_installer_progress(&ctx.data_dir),
+        ));
         pairs.extend(installer_pairs(needs_reinstall, installer, &ctx));
         http_ok(pairs)
     })
@@ -4597,6 +4601,52 @@ pub(crate) fn handle_update_tick(req: &Json) -> Json {
 /// body 可带 `version` 做一致性确认、`launch:false` 只下载
 /// 不启动。响应 {version,path,bytes,launched,hint}；失败
 /// hint 人话，界面兜底 window.open(installer.url)。
+/// 安装包下载进度文件：下载在 update 通道 core 进程、状态轮询
+/// 在 aux 通道 core 进程，跨进程靠数据目录文件传递（原子写）。
+/// 界面据此画真进度条；文件缺失/过期即无进度（旧 core 同理）。
+fn installer_progress_path(data_dir: &str) -> PathBuf {
+    Path::new(data_dir).join("update-installer").join("progress.json")
+}
+
+fn write_installer_progress(
+    data_dir: &str, version: &str,
+    prog: &memchain_update::InstallerProgress,
+) {
+    let path = installer_progress_path(data_dir);
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64).unwrap_or(0);
+    let body = format!(
+        "{{\"version\":\"{version}\",\"phase\":\"{}\",\"received\":{},\"total\":{},\"percent\":{},\"at\":{now}}}",
+        prog.phase,
+        prog.received,
+        prog.total.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
+        prog.percent().map(|v| v.to_string())
+            .unwrap_or_else(|| "null".into()),
+    );
+    let tmp = path.with_extension("json.tmp");
+    if std::fs::write(&tmp, body).is_ok() {
+        let _ = std::fs::rename(&tmp, &path);
+    }
+}
+
+fn read_installer_progress(data_dir: &str) -> Json {
+    if data_dir.is_empty() { return Json::Null; }
+    let Ok(raw) = std::fs::read_to_string(installer_progress_path(data_dir))
+    else { return Json::Null };
+    let Ok(v) = Parser::parse(&raw) else { return Json::Null };
+    // 15 分钟前的残留进度不报（上次下载中断的遗留）
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64).unwrap_or(0);
+    let at = v.get("at").and_then(|x| x.as_f64()).unwrap_or(0.0) as i64;
+    if at <= 0 || now - at > 15 * 60 * 1000 { return Json::Null; }
+    v
+}
+
 pub(crate) fn handle_update_installer(req: &Json) -> Json {
     let ctx = ctx_of(req);
     let b = body_of(req);
@@ -4662,7 +4712,25 @@ pub(crate) fn handle_update_installer(req: &Json) -> Json {
             Err(e) => return http_err(500, e),
         };
         let dest = Path::new(&ctx.data_dir).join("update-installer");
-        match memchain_update::download_installer(&fetcher, &installer, &dest, launch) {
+        // 进度落文件供状态轮询（节流：阶段变化或百分比变化才写）
+        let mut last_written = String::new();
+        let data_dir = ctx.data_dir.clone();
+        let prog_version = version.clone();
+        let mut report = |prog: memchain_update::InstallerProgress| {
+            let key = format!(
+                "{}:{}", prog.phase,
+                prog.percent().map(|v| v.to_string())
+                    .unwrap_or_else(|| prog.received.to_string()),
+            );
+            if key != last_written {
+                last_written = key;
+                write_installer_progress(&data_dir, &prog_version, &prog);
+            }
+        };
+        let result = memchain_update::download_installer_progress(
+            &fetcher, &installer, &dest, launch, &mut report,
+        );
+        match result {
             Ok(out) => {
                 let path = out.path.to_string_lossy().to_string();
                 http_ok(vec![
@@ -4670,9 +4738,19 @@ pub(crate) fn handle_update_installer(req: &Json) -> Json {
                     ("path".into(), s(path.clone())),
                     ("bytes".into(), n(out.bytes as i64)),
                     ("launched".into(), Json::Bool(out.launched)),
+                    ("silent".into(), Json::Bool(out.silent)),
+                    ("autoRestart".into(), Json::Bool(out.auto_restart)),
                     (
                         "hint".into(),
-                        s(if out.launched {
+                        s(if out.launched && out.silent && out.auto_restart {
+                            format!(
+                                "正在静默安装 {version}：软件会自动关闭，装完自动重新打开，数据保留，不用再操作"
+                            )
+                        } else if out.launched && out.silent {
+                            format!(
+                                "正在静默安装 {version}：软件会自动关闭，装完重新打开忆链即可，数据保留"
+                            )
+                        } else if out.launched {
                             format!(
                                 "已下载 {version} 安装包并启动安装：按向导覆盖安装即可，数据保留；装完重新打开忆链"
                             )
@@ -4686,7 +4764,15 @@ pub(crate) fn handle_update_installer(req: &Json) -> Json {
                     ),
                 ])
             }
-            Err(e) => http_err(e.status as i64, e.message),
+            Err(e) => {
+                write_installer_progress(
+                    &ctx.data_dir, &version,
+                    &memchain_update::InstallerProgress {
+                        phase: "failed", received: 0, total: None,
+                    },
+                );
+                http_err(e.status as i64, e.message)
+            }
         }
     })
 }

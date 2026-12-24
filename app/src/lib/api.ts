@@ -1520,15 +1520,33 @@ export async function checkUpdate(): Promise<UpdateCheck> {
  */
 export async function downloadInstaller(
   version: string,
-): Promise<{ hint: string; launched: boolean; path: string }> {
-  const d = await post<{ hint?: string; launched?: boolean; path?: string }>(
+): Promise<{
+  hint: string; launched: boolean; path: string;
+  silent: boolean; autoRestart: boolean;
+}> {
+  const d = await post<{
+    hint?: string; launched?: boolean; path?: string;
+    silent?: boolean; autoRestart?: boolean;
+  }>(
     '/api/update/installer', { version }, 610_000,
   );
   return {
     hint: str(d.hint) || '已下载安装包并启动安装，按向导覆盖安装即可，数据保留',
     launched: !!d.launched,
     path: str(d.path),
+    silent: !!d.silent,
+    autoRestart: !!d.autoRestart,
   };
+}
+
+/** 安装包下载/安装进度（core 落文件、状态接口带回）；
+ *  旧 core 无此字段 → null，界面走不确定进度条。 */
+export interface InstallerProgress {
+  version: string;
+  phase: 'downloading' | 'verifying' | 'installing' | 'done' | 'failed';
+  received: number;
+  total: number | null;
+  percent: number | null;
 }
 export async function applyUpdate(): Promise<string> {
   try {
@@ -1892,12 +1910,14 @@ export async function updateStatus(): Promise<{
   current?: string; shellVersion?: string;
   /** 有可回滚备份（界面据此显示回滚入口）；prevVersion 为备份对应版本 */
   hasBackup: boolean; prevVersion?: string;
+  installerProgress: InstallerProgress | null;
 } | null> {
   const d = await api<{
     event?: Row | null; needsReinstall?: boolean;
     installer?: { version: string; url: string; notes: string } | null;
     current?: string; shellVersion?: string;
     hasBackup?: boolean; prevVersion?: string | null;
+    installerProgress?: Row | null;
   }>('/api/update/status');
   const installer = d.installer && d.installer.version && d.installer.url
     ? {
@@ -1915,5 +1935,21 @@ export async function updateStatus(): Promise<{
     shellVersion: d.shellVersion ? str(d.shellVersion) : undefined,
     hasBackup: d.hasBackup === true,
     prevVersion: d.prevVersion ? str(d.prevVersion) : undefined,
+    installerProgress: (() => {
+      const p = d.installerProgress;
+      if (!p || typeof p !== 'object') return null;
+      const phase = str(p.phase);
+      if (!['downloading', 'verifying', 'installing', 'done', 'failed']
+        .includes(phase)) return null;
+      const num = (v: unknown) =>
+        (typeof v === 'number' && Number.isFinite(v) ? v : null);
+      return {
+        version: str(p.version),
+        phase: phase as InstallerProgress['phase'],
+        received: num(p.received) ?? 0,
+        total: num(p.total),
+        percent: num(p.percent),
+      };
+    })(),
   };
 }

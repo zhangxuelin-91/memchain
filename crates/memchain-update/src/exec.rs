@@ -137,6 +137,20 @@ pub trait Fetcher {
         timeout: Duration,
         max_bytes: usize,
     ) -> Result<Vec<u8>, String>;
+
+    /// 带下载进度（已收字节, 总字节[未知为 None]）。默认实现
+    /// 抓完一次性报满；生产抓取逐块上报，更新弹窗进度条靠它。
+    fn fetch_capped_progress(
+        &self,
+        url: &str,
+        timeout: Duration,
+        max_bytes: usize,
+        progress: &mut dyn FnMut(u64, Option<u64>),
+    ) -> Result<Vec<u8>, String> {
+        let buf = self.fetch_capped(url, timeout, max_bytes)?;
+        progress(buf.len() as u64, Some(buf.len() as u64));
+        Ok(buf)
+    }
 }
 
 /// reqwest 阻塞式抓取（rustls，与 memchain-model 同口径；
@@ -161,6 +175,16 @@ impl Fetcher for ReqwestFetcher {
         timeout: Duration,
         max_bytes: usize,
     ) -> Result<Vec<u8>, String> {
+        self.fetch_capped_progress(url, timeout, max_bytes, &mut |_, _| {})
+    }
+
+    fn fetch_capped_progress(
+        &self,
+        url: &str,
+        timeout: Duration,
+        max_bytes: usize,
+        progress: &mut dyn FnMut(u64, Option<u64>),
+    ) -> Result<Vec<u8>, String> {
         let bust = format!(
             "{}{}t={}",
             url,
@@ -183,6 +207,8 @@ impl Fetcher for ReqwestFetcher {
         if !resp.status().is_success() {
             return Err(format!("更新源返回 {}", resp.status().as_u16()));
         }
+        let total = resp.content_length().filter(|v| *v > 0);
+        progress(0, total);
         let mut buf = Vec::new();
         let mut chunk = [0u8; 64 * 1024];
         loop {
@@ -197,7 +223,9 @@ impl Fetcher for ReqwestFetcher {
                 ));
             }
             buf.extend_from_slice(&chunk[..n]);
+            progress(buf.len() as u64, total);
         }
+        progress(buf.len() as u64, Some(buf.len() as u64));
         Ok(buf)
     }
 }
@@ -379,6 +407,27 @@ fn download_from_base<F: Fetcher>(
 pub const INSTALLER_MAX_BYTES: usize = 256 << 20;
 
 /// 安装包下载结果。
+/// 安装包更新进度（弹窗进度条）：phase 为
+/// downloading/verifying/installing/done/failed。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstallerProgress {
+    pub phase: &'static str,
+    pub received: u64,
+    pub total: Option<u64>,
+}
+
+impl InstallerProgress {
+    /// 百分比 0-100；总大小未知时 None（界面走不确定进度条）。
+    /// installing 阶段下载已满，固定 100，靠文案区分。
+    pub fn percent(&self) -> Option<u64> {
+        match self.phase {
+            "verifying" | "installing" | "done" => Some(100),
+            _ => self.total.filter(|t| *t > 0)
+                .map(|t| (self.received.saturating_mul(100) / t).min(100)),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InstallerOutcome {
     /// 落盘路径（`<dest_dir>/<文件名>`）。
@@ -387,6 +436,12 @@ pub struct InstallerOutcome {
     /// 是否已启动安装程序（launch=false 时恒 false；
     /// 启动失败不算下载失败，path 仍可用，调用方给人话提示）。
     pub launched: bool,
+    /// 是否静默安装（Windows NSIS /S，无向导要用户点）；
+    /// 非 Windows/启动失败为 false，界面文案据此区分。
+    pub silent: bool,
+    /// 是否已挂自动重启助手：静默安装会关掉旧忆链，
+    /// 装完助手把新版拉起来，用户不用再手动打开。
+    pub auto_restart: bool,
 }
 
 /// 安装包文件名：取 URL 路径末段（去 query/fragment、百分号
@@ -412,18 +467,32 @@ pub fn installer_file_name(url: &str, version: &str) -> String {
     }
 }
 
-/// 下载大改安装包到 `dest_dir`（原子落盘：tmp+rename），
-/// manifest 给了 sha256 必须校验一致否则删包拒绝；
-/// `launch=true` 时下载成功后启动安装程序（Windows 直接
-/// spawn .exe/.msi，NSIS 覆盖安装；其它平台用 xdg-open/open
-/// 交系统处理）。`installer.url` 须已是绝对 https 地址
-/// （相对地址由调用方按 manifest 来源 resolve）。
-/// 失败文案可直接作 hint；界面兜底打开下载页。
+/// 下载大改安装包（无进度回调版，口径同
+/// [`download_installer_progress`]）。
 pub fn download_installer<F: Fetcher>(
     fetcher: &F,
     installer: &InstallerInfo,
     dest_dir: &Path,
     launch: bool,
+) -> ExecResult<InstallerOutcome> {
+    download_installer_progress(fetcher, installer, dest_dir, launch, &mut |_| {})
+}
+
+/// 下载大改安装包到 `dest_dir`（原子落盘：tmp+rename），
+/// manifest 给了 sha256 必须校验一致否则删包拒绝；全程经
+/// `progress` 报 downloading/verifying/installing（弹窗进度条）。
+/// `launch=true` 时校验通过后直接静默安装（Windows NSIS /S，
+/// 不弹向导）并挂自动重启助手：安装会关掉旧忆链，装完助手
+/// 把新版拉起来，用户点一次「立即更新」就完事，不用再操作；
+/// 静默启动失败回退普通启动（向导）。`installer.url` 须已是
+/// 绝对 https 地址（相对地址由调用方按 manifest 来源 resolve）。
+/// 失败文案可直接作 hint；界面兜底打开下载页。
+pub fn download_installer_progress<F: Fetcher>(
+    fetcher: &F,
+    installer: &InstallerInfo,
+    dest_dir: &Path,
+    launch: bool,
+    progress: &mut dyn FnMut(InstallerProgress),
 ) -> ExecResult<InstallerOutcome> {
     if !installer.url.to_ascii_lowercase().starts_with("https://") {
         return Err(UpdateExecError::bad(
@@ -441,8 +510,18 @@ pub fn download_installer<F: Fetcher>(
     }
     let mut buf = Vec::new();
     let mut last_err = String::new();
+    progress(InstallerProgress {
+        phase: "downloading", received: 0, total: None,
+    });
     for (url, timeout) in &attempts {
-        match fetcher.fetch_capped(url, *timeout, INSTALLER_MAX_BYTES) {
+        let mut report = |received: u64, total: Option<u64>| {
+            progress(InstallerProgress {
+                phase: "downloading", received, total,
+            });
+        };
+        match fetcher.fetch_capped_progress(
+            url, *timeout, INSTALLER_MAX_BYTES, &mut report,
+        ) {
             Ok(b) if !b.is_empty() => {
                 buf = b;
                 break;
@@ -462,6 +541,11 @@ pub fn download_installer<F: Fetcher>(
             "安装包下载为空，已拒绝（稍后重试，或打开下载页手动下载）",
         ));
     }
+    progress(InstallerProgress {
+        phase: "verifying",
+        received: buf.len() as u64,
+        total: Some(buf.len() as u64),
+    });
     if let Some(expected) = &installer.sha256 {
         if !verify_sha256(&buf, expected) {
             return Err(UpdateExecError::failed(
@@ -474,12 +558,106 @@ pub fn download_installer<F: Fetcher>(
     let path = dest_dir.join(installer_file_name(&installer.url, &installer.version));
     write_file_atomic(&path, &buf)
         .map_err(|e| UpdateExecError::failed(format!("安装包保存失败：{e}")))?;
-    let launched = launch && launch_installer(&path).is_ok();
+    let (mut launched, mut silent, mut auto_restart) = (false, false, false);
+    if launch {
+        progress(InstallerProgress {
+            phase: "installing",
+            received: buf.len() as u64,
+            total: Some(buf.len() as u64),
+        });
+        match launch_installer_silent(&path, dest_dir) {
+            Ok(restart) => {
+                launched = true;
+                silent = cfg!(target_os = "windows");
+                auto_restart = restart;
+            }
+            Err(_) => {
+                // 静默起不来回退普通向导，不让更新卡死
+                launched = launch_installer(&path).is_ok();
+            }
+        }
+    }
+    progress(InstallerProgress {
+        phase: "done",
+        received: buf.len() as u64,
+        total: Some(buf.len() as u64),
+    });
     Ok(InstallerOutcome {
         path,
         bytes: buf.len(),
         launched,
+        silent,
+        auto_restart,
     })
+}
+
+/// 自动重启助手脚本（PowerShell）：等安装进程退出后，在安装
+/// 目录找主程序拉起来。助手跑在系统 powershell 里、不在安装
+/// 目录下，静默安装关旧忆链时杀不到它；安装失败也把旧版
+/// 拉回来，不让用户对着桌面发呆。纯函数便于测试脚本口径。
+pub fn relaunch_script(installer_pid: u32, install_root: &Path) -> String {
+    let root = install_root.to_string_lossy().replace('\'', "''");
+    format!(
+        "$ErrorActionPreference='SilentlyContinue'\n\
+         $deadline=(Get-Date).AddMinutes(10)\n\
+         while((Get-Process -Id {installer_pid} -ErrorAction SilentlyContinue) -and (Get-Date) -lt $deadline){{ Start-Sleep -Milliseconds 500 }}\n\
+         Start-Sleep -Seconds 1\n\
+         $root='{root}'\n\
+         $exe=Get-ChildItem -LiteralPath $root -Filter *.exe -ErrorAction SilentlyContinue | Where-Object {{ $_.Name -notmatch 'uninstall' }} | Sort-Object {{ if($_.Name -match 'MemChain'){{0}}else{{1}} }} | Select-Object -First 1\n\
+         if($exe){{ Start-Process -FilePath $exe.FullName -WorkingDirectory $root }}\n"
+    )
+}
+
+/// 当前进程推安装根目录：core 在 `<安装根>/core/` 下；
+/// 开发环境（target/debug）推不出真安装根时返回父目录，
+/// 助手找不到主程序就静默退出，不误拉别的程序。
+fn install_root_guess() -> PathBuf {
+    let exe = std::env::current_exe().unwrap_or_default();
+    let parent = exe.parent().map(Path::to_path_buf).unwrap_or_default();
+    if parent.file_name().map(|n| n == "core").unwrap_or(false) {
+        parent.parent().map(Path::to_path_buf).unwrap_or(parent)
+    } else {
+        parent
+    }
+}
+
+/// 静默启动安装并挂自动重启助手（仅 Windows NSIS /S；
+/// .msi 用 /quiet /norestart）。返回是否挂上重启助手。
+/// 非 Windows 直接普通启动、返回 false。
+pub fn launch_installer_silent(
+    path: &Path,
+    dest_dir: &Path,
+) -> Result<bool, String> {
+    if !cfg!(target_os = "windows") {
+        launch_installer(path)?;
+        return Ok(false);
+    }
+    let is_msi = path.extension()
+        .map(|e| e.eq_ignore_ascii_case("msi")).unwrap_or(false);
+    let mut cmd = if is_msi {
+        let mut c = std::process::Command::new("msiexec");
+        c.arg("/i").arg(path).arg("/quiet").arg("/norestart");
+        c
+    } else {
+        let mut c = std::process::Command::new(path);
+        c.arg("/S");
+        c
+    };
+    let child = cmd.spawn().map_err(|e| e.to_string())?;
+    // 重启助手：脚本落数据目录（不在安装目录，不会被安装清理杀掉）
+    let script_path = dest_dir.join("relaunch-after-update.ps1");
+    let script = relaunch_script(child.id(), &install_root_guess());
+    if std::fs::write(&script_path, script).is_err() {
+        return Ok(false);
+    }
+    let spawned = std::process::Command::new("powershell")
+        .args([
+            "-NoProfile", "-ExecutionPolicy", "Bypass",
+            "-WindowStyle", "Hidden", "-File",
+        ])
+        .arg(&script_path)
+        .spawn();
+    Ok(spawned.is_ok())
 }
 
 /// 启动安装程序：Windows 直接 spawn（.msi 交 msiexec）；
@@ -1787,6 +1965,52 @@ mod tests {
             installer_file_name("https://e.com/a/", "0.4.0"),
             "MemChain-0.4.0-setup.exe"
         );
+    }
+
+    #[test]
+    fn installer_progress_phases_and_percent() {
+        let dir = TempDir::new("installer-progress");
+        let dest = dir.path().join("update-installer");
+        let body = vec![7u8; 4096];
+        let inst = InstallerInfo {
+            version: "0.4.0".into(),
+            url: "https://example.com/MemChain-0.4.0-setup.exe".into(),
+            notes: None,
+            sha256: Some(sha256_hex(&body)),
+        };
+        let mut f = FakeFetcher::default();
+        f.add(&inst.url, body);
+        let mut seen: Vec<InstallerProgress> = Vec::new();
+        let out = download_installer_progress(
+            &f, &inst, &dest, false, &mut |p| seen.push(p),
+        ).unwrap();
+        assert!(!out.launched && !out.silent && !out.auto_restart);
+        let phases: Vec<&str> = seen.iter().map(|p| p.phase).collect();
+        assert_eq!(phases.first(), Some(&"downloading"));
+        assert!(phases.contains(&"verifying"), "{phases:?}");
+        assert_eq!(phases.last(), Some(&"done"));
+        // 下载满格与百分比口径
+        let full = seen.iter().find(|p| p.phase == "downloading"
+            && p.received == 4096).expect("downloading full");
+        assert_eq!(full.percent(), Some(100));
+        assert_eq!(InstallerProgress {
+            phase: "downloading", received: 50, total: Some(200),
+        }.percent(), Some(25));
+        assert_eq!(InstallerProgress {
+            phase: "downloading", received: 50, total: None,
+        }.percent(), None);
+        assert_eq!(InstallerProgress {
+            phase: "installing", received: 1, total: None,
+        }.percent(), Some(100));
+    }
+
+    #[test]
+    fn relaunch_script_waits_installer_and_finds_main_exe() {
+        let s = relaunch_script(4242, Path::new("C:\\Users\\a'b\\MemChain"));
+        assert!(s.contains("Get-Process -Id 4242"), "{s}");
+        assert!(s.contains("a''b"), "单引号转义: {s}");
+        assert!(s.contains("notmatch 'uninstall'"), "{s}");
+        assert!(s.contains("Start-Process"), "{s}");
     }
 
     // ---- apply 落地 ----

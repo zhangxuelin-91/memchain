@@ -12,7 +12,7 @@ import { DeliverableStrip } from './components/Deliverables';
 import RightPanel from './components/RightPanel';
 import ChainConsole, { NodeTableModal } from './components/ChainConsole';
 import {
-  IconArchive, IconChain, IconChevronD, IconChild, IconClose, IconCopy,
+  IconChain, IconChevronD, IconChild, IconClose, IconCopy,
   IconEdit, IconExternal, IconFolder, IconLayout, IconMenu, IconScope,
   IconSearch, IconShare, IconSort, IconStar, IconTable, IconTheme, IconTrash,
 } from './components/icons';
@@ -248,6 +248,7 @@ function UpdateRows() {
   const [channel, setChannel] = useState(s.health?.channel ?? 'stable');
   const [repo, setRepo] = useState('');
   const [confirm, setConfirm] = useState<string | null>(null);
+  const [applyBusy, setApplyBusy] = useState(false);
   const [repoBusy, setRepoBusy] = useState(false);
   const [channelBusy, setChannelBusy] = useState(false);
   // 回滚上一版：有备份才显示（updateStatus.hasBackup/prevVersion）
@@ -312,7 +313,7 @@ function UpdateRows() {
         `更新源没保存：${e instanceof Error ? e.message : String(e)}`))
       .finally(() => setRepoBusy(false));
   };
-  useEscape(() => setConfirm(null), { enabled: confirm !== null, capture: true });
+  useEscape(() => setConfirm(null), { enabled: confirm !== null && !applyBusy, capture: true });
   const check = async () => {
     setBusy(true);
     try {
@@ -416,21 +417,39 @@ function UpdateRows() {
         </div>
       )}
       {confirm !== null && (
-        <div className="mc-dlg" onClick={() => setConfirm(null)}>
+        <div className="mc-dlg" onClick={() => { if (!applyBusy) setConfirm(null); }}>
           <div className="mc-card" onClick={(e) => e.stopPropagation()}>
-            <h3>发现新版本 {confirm}（当前 {s.health?.version ?? ''}），现在更新？数据保留，更新后刷新即新版。</h3>
+            <h3>发现新版本 {confirm}（当前 {s.health?.version ?? ''}），现在更新？数据保留，更新完自动重启软件。</h3>
+            {applyBusy && (
+              <div className="update-progress" role="status" aria-live="polite">
+                <div className="update-progress-head">
+                  <span>正在下载并应用更新</span>
+                </div>
+                <div className="update-bar" role="progressbar" aria-label="更新进度">
+                  <div className="update-bar-fill indeterminate" />
+                </div>
+                <p className="installer-desc">更新完会自动重启，不用再操作。</p>
+              </div>
+            )}
             <div className="mc-btns">
-              <button className="mc-cancel" onClick={() => setConfirm(null)}>暂不更新</button>
+              <button className="mc-cancel" disabled={applyBusy}
+                onClick={() => setConfirm(null)}>暂不更新</button>
               <button
-                className="mc-ok"
+                className="mc-ok" disabled={applyBusy}
                 onClick={() => {
-                  setConfirm(null);
+                  setApplyBusy(true);
                   api.applyUpdate()
-                    .then((hint) => s.showNotice(hint))
-                    .catch((e: unknown) => s.showNotice(
-                      `更新失败：${e instanceof Error ? e.message : String(e)}`));
+                    .then(() => {
+                      // 热更新落地后自动重启界面进新版，不让用户手动刷新
+                      window.location.reload();
+                    })
+                    .catch((e: unknown) => {
+                      setApplyBusy(false);
+                      s.showNotice(
+                        `更新失败：${e instanceof Error ? e.message : String(e)}`);
+                    });
                 }}
-              >现在更新</button>
+              >{applyBusy ? '更新中…' : '现在更新'}</button>
             </div>
           </div>
         </div>
@@ -695,11 +714,11 @@ export default function App() {
     window.addEventListener('memchain:installer-update', onInstaller);
     return () => window.removeEventListener('memchain:installer-update', onInstaller);
   }, []);
-  // 快捷键：Ctrl+G 共享 / Esc 取消多选 / 右键菜单标注的 Ctrl+Alt+G 重命名、
-  // Ctrl+Shift+A 归档（标注了就必须真能用）
+  // 快捷键：Ctrl+G 共享 / Esc 取消多选 / 右键菜单标注的 Ctrl+Alt+G 重命名
+  // （归档入口已随左栏归档按钮一并去掉，不留无处找回的死路）
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.repeat) return; // 按住不放不连发共享/归档
+      if (e.repeat) return; // 按住不放不连发共享
       const tag = (document.activeElement as HTMLElement)?.tagName;
       const typing = tag === 'INPUT' || tag === 'TEXTAREA';
       if (e.key === 'Escape' && selectedIds.length) {
@@ -715,9 +734,6 @@ export default function App() {
       } else if ((e.ctrlKey || e.metaKey) && e.altKey && k === 'g' && session) {
         e.preventDefault();
         openTextDlg({ kind: 'rename', sessionId: session.id, initial: session.title });
-      } else if ((e.ctrlKey || e.metaKey) && e.shiftKey && k === 'a' && session) {
-        e.preventDefault();
-        void s.toggleArchive(session.id);
       }
     };
     document.addEventListener('keydown', onKey);
@@ -1479,11 +1495,6 @@ export default function App() {
             <button className="danger" onClick={() => { closeCtxMenu(); setDeleteId(menuSession.id); }}>
               <span className="ic">{IconTrash}</span>彻底删除对话（删除所有产物）
             </button>
-            <hr />
-            <button onClick={() => { closeCtxMenu(); void s.toggleArchive(menuSession.id); }}>
-              <span className="ic">{IconArchive}</span>{menuSession.archived ? '取消归档' : '归档会话'}
-              <kbd>Ctrl + Shift + A</kbd>
-            </button>
           </div>
         </>
       )}
@@ -1608,22 +1619,6 @@ export default function App() {
               </button>
             )}
             <hr />
-            <button onClick={() => {
-              closeBulkMenu();
-              const ids = selectedIds.filter((id) =>
-                !s.sessions.find((x) => x.id === id)?.archived);
-              if (!ids.length) {
-                s.showNotice('已选对话都已归档，不用重复归档');
-                return;
-              }
-              void (async () => {
-                for (const id of ids) await s.toggleArchive(id);
-                setSelectedIds([]);
-                s.showNotice(`已批量归档 ${ids.length} 个对话`);
-              })();
-            }}>
-              <span className="ic">{IconArchive}</span>批量归档
-            </button>
             <button className="danger" onClick={() => {
               closeBulkMenu(); setBulkDelete(true);
             }}>
@@ -1631,7 +1626,7 @@ export default function App() {
             </button>
             <hr />
             <button onClick={() => { closeBulkMenu(); setSelectedIds([]); }}>
-              <span className="ic">{IconArchive}</span>取消多选<kbd>Esc</kbd>
+              取消多选<kbd>Esc</kbd>
             </button>
           </div>
         </>

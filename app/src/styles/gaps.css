@@ -88,15 +88,23 @@
   line-height:1.65;max-height:52vh;overflow:auto;border:1px solid var(--line);
   border-radius:12px;padding:12px;background:var(--panel2);margin-bottom:12px}
 .preview-img{max-width:100%;border-radius:14px}
-.traj-ic{flex:none;width:28px;height:28px;border-radius:9px;display:grid;
-  place-items:center;font-size:12px;font-weight:800;background:var(--chip);
-  border:1px solid var(--line)}
+.traj-row{align-items:flex-start}
+.traj-ic{flex:none;width:28px;height:28px;border-radius:9px;display:flex;
+  align-items:center;justify-content:center;font-size:14px;font-weight:800;
+  background:var(--chip);border:1px solid var(--line);line-height:1}
+.traj-ic svg{display:block;width:15px;height:15px;flex:none}
 .traj-ic.assistant{background:var(--accent);color:var(--on-accent);border-color:var(--accent)}
 .traj-main{flex:1;min-width:0}
-.traj-main b{display:block;font-size:13px}
-.traj-main small{display:block;color:var(--muted);font-size:12px;margin-top:2px;
+.traj-main b{display:-webkit-box;font-size:13px;line-height:1.45;font-weight:650;
+  overflow:hidden;-webkit-line-clamp:2;-webkit-box-orient:vertical;
+  word-break:break-word}
+.traj-main small{display:block;color:var(--muted);font-size:11.5px;margin-top:3px;
   overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.traj-row time{color:var(--muted);font-size:11.5px;white-space:nowrap}
+.traj-side{flex:none;display:flex;flex-direction:column;align-items:flex-end;gap:5px}
+.traj-pri{font-size:10.5px;font-weight:800;line-height:1;padding:3px 7px;
+  border-radius:99px;border:1px solid var(--ink);color:var(--ink)}
+.traj-pri.p0{background:var(--ink);color:var(--bg)}
+.traj-row time{color:var(--muted);font-size:11px;white-space:nowrap}
 
 /* ---------- 插件市场 ---------- */
 .plug-tabs.sub{margin-bottom:12px}
@@ -164,7 +172,6 @@ main>.resize-h{z-index:31}
   #left.open.rail .navrow,#left.open.rail .sec-title,#left.open.rail #sessList,
   #left.open.rail .userbar .who,#left.open.rail #newBtn span{display:revert}
   #left.open.rail .navrow{display:flex}
-  #left.open.rail .ws-tools{display:flex!important}
   #left.open.rail .userbar .ub-btn{display:grid!important}
   header{gap:8px;padding:0 10px}
   .logo .name{font-size:17px}
