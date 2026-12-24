@@ -5,7 +5,9 @@
   "notes": "0.4.9 团队直邀记忆关联预览询问",
   "installer": {
     "version": "0.4.9",
-    "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.4.9/MemChain_0.4.9_x64-setup.exe",
-    "notes": "0.4.9 团队直邀记忆关联（含core需装新版）"
+    "url": "https://gh-proxy.org/https://github.com/zhangxuelin-91/memchain/releases/download/v0.4.9/MemChain_0.4.9_x64-setup.exe",
+    "notes": "0.4.9 团队直邀记忆关联（含core需装新版）",
+    "sha256": "fbf546ad00c104843fd613ef1716972ba5e2b27bad4297591d6b9ae45367fcc7",
+    "size": 34195619
   }
 }
