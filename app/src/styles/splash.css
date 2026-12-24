@@ -43,3 +43,18 @@
 .preview-media{width:100%;max-height:100%;border-radius:12px}
 .preview-doc{flex:1;min-height:0;overflow:auto;border:1px solid var(--line);border-radius:12px;background:#fff}
 .goalplan-run{margin-left:auto;flex:none}
+/* 0.3.97 开屏进度条同口径黑白流星光尾 */
+.splash-bar i{background:linear-gradient(90deg,
+  color-mix(in srgb,var(--ink) 90%,transparent),
+  color-mix(in srgb,var(--ink) 55%,transparent) 78%,#fff);
+  box-shadow:0 0 12px 2px color-mix(in srgb,var(--ink) 30%,transparent),
+    14px 0 22px 4px color-mix(in srgb,var(--ink) 14%,transparent)}
+/* 0.3.98 黑夜开屏/首界面同步：M 黑砖加白环光，卡片磨砂 */
+html[data-theme="dark"] .splash-m{
+  box-shadow:0 0 0 1px color-mix(in srgb,#fff 34%,transparent),
+    0 18px 50px rgba(0,0,0,.6),0 0 44px 6px rgba(255,255,255,.16),
+    0 0 110px 26px rgba(255,255,255,.07)}
+html[data-theme="dark"] .role-card,html[data-theme="dark"] .fr-card{
+  background:color-mix(in srgb,var(--panel) 58%,transparent);
+  -webkit-backdrop-filter:blur(24px) saturate(1.7);
+  backdrop-filter:blur(24px) saturate(1.7)}

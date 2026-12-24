@@ -211,9 +211,9 @@ export default function ChatView({ messages, ctx, typing = false, onMessageActio
           )}
         </div>
         <div className="legend">
-          <span><i style={{ background: '#ef8f7d' }} />一级 · 近期原文</span>
-          <span><i style={{ background: '#f4b3a4' }} />二级 · 摘要</span>
-          <span><i style={{ background: '#f8d3c9' }} />三级 · 全量索引</span>
+          <span><i style={{ background: 'color-mix(in srgb,var(--ink) 88%,transparent)' }} />一级 · 近期原文</span>
+          <span><i style={{ background: 'color-mix(in srgb,var(--ink) 36%,transparent)' }} />二级 · 摘要</span>
+          <span><i style={{ background: 'color-mix(in srgb,var(--ink) 14%,transparent)' }} />三级 · 全量索引</span>
           {ctx?.label.startsWith('0 /') && <span>暂无记忆占用</span>}
         </div>
       </div>

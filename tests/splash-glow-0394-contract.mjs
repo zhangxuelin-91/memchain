@@ -7,8 +7,8 @@ check('M慢旋带动轨道',css.includes('splash-spin 14s')&&css.includes('splas
 check('粉色粒子混入',tsx.includes("const pink = '240,140,120'")&&tsx.includes('i % 3 === 0 ? pink : ink'));
 check('M粉色光晕',css.includes('0 0 110px 26px rgba(240,140,120,.20)'));
 check('轨道节点发光',css.includes('box-shadow:0 0 12px 3px rgba(240,140,120,.55)'));
-check('开屏进度条粉色光影',css.includes('linear-gradient(90deg,#e87f6d,#f6a894,#ffe3d9)'));
+check('开屏进度条黑白流星',css.includes('0.3.97 开屏进度条同口径黑白流星'));
 check('最短1.4s兜底4.5s',app.includes('waited > 1400')&&app.includes('waited > 4500'));
 const vers=['package.json','app/package.json','src-tauri/tauri.conf.json'].map(p=>JSON.parse(read(p)).version);
-check('版本号统一0.3.96',vers.every(v=>v==='0.3.96')&&read('src-tauri/Cargo.toml').includes('version = "0.3.96"')&&read('sidecar/server.mjs').includes("const VERSION = '0.3.96'"));
+check('版本号统一0.3.98',vers.every(v=>v==='0.3.98')&&read('src-tauri/Cargo.toml').includes('version = "0.3.98"')&&read('sidecar/server.mjs').includes("const VERSION = '0.3.98'"));
 console.log(`${pass}/${pass+fail}`);process.exit(fail?1:0);

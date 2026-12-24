@@ -49,7 +49,7 @@ const types=read('app/src/lib/types.ts');
 check('控制台节点颜色鲜艳',types.includes('#00b894')&&types.includes('#d946ef')
   &&read('app/src/styles/console.css').includes('var(--kind,#888) 38%'));
 const vers=['package.json','app/package.json','src-tauri/tauri.conf.json'].map(p=>JSON.parse(read(p)).version);
-check('版本号统一0.3.96',vers.every(v=>v==='0.3.96')
-  &&read('src-tauri/Cargo.toml').includes('version = "0.3.96"')
-  &&read('sidecar/server.mjs').includes("const VERSION = '0.3.96'"));
+check('版本号统一0.3.98',vers.every(v=>v==='0.3.98')
+  &&read('src-tauri/Cargo.toml').includes('version = "0.3.98"')
+  &&read('sidecar/server.mjs').includes("const VERSION = '0.3.98'"));
 console.log(`${pass}/${pass+fail}`);process.exit(fail?1:0);

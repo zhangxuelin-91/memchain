@@ -1202,3 +1202,294 @@ html[data-theme="dark"] .msg .body{background:linear-gradient(180deg,
   background:color-mix(in srgb,var(--panel) 55%,transparent)!important}
 #graphSide .log-item{border-radius:14px;padding:10px 12px}
 #graphSide .hint-item{border-radius:14px}
+
+/* ---------- 0.3.97 磨砂更透、效果明显（Avery） ----------
+ * 0.3.91 三档太实（主面 84→66 / 强面 92→80 / chip 76→58），
+ * 叠在近白背景上几乎看不出磨砂。现整体降约 20 个百分点：
+ * 主面 62→42、强面 78→60、chip 50→34（暗色各 +4 保对比）；
+ * 透的同时模糊 28→36px、饱和 1.8→2.0，下方内容只剩色块
+ * 轮廓、文字读不出来——透的是光影，不是字。环境光晕同步
+ * 加深（ink 16/13 + 一抹鲑鱼粉 15%），玻璃才有物可透；
+ * 边缘仍 1px 清晰线，不重蹈白虚化。 */
+:root{
+  --frost:linear-gradient(180deg,
+    color-mix(in srgb,var(--panel) 62%,transparent),
+    color-mix(in srgb,var(--panel) 42%,transparent));
+  --frost-strong:linear-gradient(180deg,
+    color-mix(in srgb,var(--panel) 78%,transparent),
+    color-mix(in srgb,var(--panel) 60%,transparent));
+  --frost-chip:linear-gradient(180deg,
+    color-mix(in srgb,var(--panel) 50%,transparent),
+    color-mix(in srgb,var(--panel) 34%,transparent));
+  --frost-filter:blur(36px) saturate(2) brightness(1.06);
+  --glass:color-mix(in srgb,var(--panel) 52%,transparent);
+  --glass-strong:color-mix(in srgb,var(--panel) 70%,transparent);
+  --glass-chip:color-mix(in srgb,var(--panel) 42%,transparent);
+  --glass-line:color-mix(in srgb,var(--ink) 16%,transparent);
+  --glass-hi:color-mix(in srgb,#fff 72%,transparent);
+}
+html[data-theme="dark"]{
+  --frost:linear-gradient(180deg,
+    color-mix(in srgb,var(--panel) 66%,transparent),
+    color-mix(in srgb,var(--panel) 46%,transparent));
+  --frost-strong:linear-gradient(180deg,
+    color-mix(in srgb,var(--panel) 82%,transparent),
+    color-mix(in srgb,var(--panel) 64%,transparent));
+  --frost-chip:linear-gradient(180deg,
+    color-mix(in srgb,var(--panel) 54%,transparent),
+    color-mix(in srgb,var(--panel) 38%,transparent));
+  --frost-filter:blur(36px) saturate(1.9) brightness(1.1);
+  --glass:color-mix(in srgb,var(--panel) 56%,transparent);
+  --glass-strong:color-mix(in srgb,var(--panel) 74%,transparent);
+  --glass-chip:color-mix(in srgb,var(--panel) 46%,transparent);
+  --glass-line:color-mix(in srgb,#fff 18%,transparent);
+  --glass-hi:color-mix(in srgb,#fff 26%,transparent);
+}
+/* 环境光晕加深：透光玻璃需要底下有明暗，效果才看得见 */
+body{background:
+  radial-gradient(900px 600px at 8% -12%,color-mix(in srgb,var(--ink) 16%,transparent),transparent 60%),
+  radial-gradient(820px 560px at 106% 112%,color-mix(in srgb,var(--ink) 13%,transparent),transparent 60%),
+  radial-gradient(640px 440px at 72% 14%,color-mix(in srgb,#f6a894 15%,transparent),transparent 65%),
+  radial-gradient(560px 380px at 30% 108%,color-mix(in srgb,#fff 42%,transparent),transparent 65%),
+  var(--bg)}
+html[data-theme="dark"] body{background:
+  radial-gradient(900px 600px at 8% -12%,color-mix(in srgb,#fff 14%,transparent),transparent 60%),
+  radial-gradient(820px 560px at 106% 112%,color-mix(in srgb,#fff 10%,transparent),transparent 60%),
+  radial-gradient(640px 440px at 72% 14%,color-mix(in srgb,#e87f6d 13%,transparent),transparent 65%),
+  var(--bg)}
+/* 写死浓度的面同步降透：气泡/控制台语义输入/强模糊组 */
+.ctxbar,#right,#rightTabs,.msg .body,
+#graphSide .detail-card,#graphSide .hint-item,#graphSide .log-item,
+#graphSide .detail-empty,#graphSide .node-edit,#graphSide .kv,
+#graphSide .restore-confirm,#graphSide .snapshot-meta,
+.console-side .detail-card,.console-side .hint-item,
+.console-side .log-item,.graph-composer,.replay-bar{
+  -webkit-backdrop-filter:blur(36px) saturate(2) brightness(1.06);
+  backdrop-filter:blur(36px) saturate(2) brightness(1.06)}
+.msg .body{background:linear-gradient(180deg,
+  color-mix(in srgb,var(--panel) 60%,transparent),
+  color-mix(in srgb,var(--panel) 42%,transparent))!important}
+html[data-theme="dark"] .msg .body{background:linear-gradient(180deg,
+  color-mix(in srgb,var(--panel) 64%,transparent),
+  color-mix(in srgb,var(--panel) 46%,transparent))!important}
+.msg.user .body{background:linear-gradient(180deg,
+  color-mix(in srgb,var(--ink) 80%,transparent),
+  color-mix(in srgb,var(--ink) 90%,transparent))!important}
+.graph-composer textarea,.graph-composer input{
+  background:color-mix(in srgb,var(--panel) 36%,transparent)!important}
+
+/* 0.3.97 滚动上方遮住处磨砂全覆盖（Avery）+ 好看处补磨砂：
+ * 此前 SLC 条/右栏页签/新建按钮/插件团队页头都是悬浮小块，
+ * 四周缝隙里滚动内容仍是清晰的，没被磨砂遮住。现每处加一层
+ * 全宽磨砂带垫在悬浮块后面，向下渐隐溶解，滚到上方整片被
+ * 磨砂覆盖、无清晰缝。底部输入区上方同样渐隐带。 */
+#center::before{content:"";position:absolute;top:0;left:0;right:0;
+  height:118px;z-index:5;pointer-events:none;
+  background:linear-gradient(180deg,
+    color-mix(in srgb,var(--panel) 46%,transparent),
+    color-mix(in srgb,var(--panel) 30%,transparent) 62%,transparent);
+  -webkit-backdrop-filter:blur(30px) saturate(1.9);
+  backdrop-filter:blur(30px) saturate(1.9);
+  -webkit-mask-image:linear-gradient(to bottom,#000 62%,transparent);
+  mask-image:linear-gradient(to bottom,#000 62%,transparent)}
+#center::after{content:"";position:absolute;left:0;right:0;bottom:0;
+  height:150px;z-index:5;pointer-events:none;
+  background:linear-gradient(to top,
+    color-mix(in srgb,var(--panel) 42%,transparent),transparent);
+  -webkit-backdrop-filter:blur(24px) saturate(1.8);
+  backdrop-filter:blur(24px) saturate(1.8);
+  -webkit-mask-image:linear-gradient(to top,#000 45%,transparent);
+  mask-image:linear-gradient(to top,#000 45%,transparent)}
+.composer{position:relative;z-index:6}
+#right::before{content:"";position:absolute;top:0;left:0;right:0;
+  height:96px;z-index:5;pointer-events:none;border-radius:26px 26px 0 0;
+  background:linear-gradient(180deg,
+    color-mix(in srgb,var(--panel) 46%,transparent),
+    color-mix(in srgb,var(--panel) 30%,transparent) 62%,transparent);
+  -webkit-backdrop-filter:blur(30px) saturate(1.9);
+  backdrop-filter:blur(30px) saturate(1.9);
+  -webkit-mask-image:linear-gradient(to bottom,#000 62%,transparent);
+  mask-image:linear-gradient(to bottom,#000 62%,transparent)}
+.left-panel .new-btn::before{content:"";position:absolute;
+  inset:-10px -18px;z-index:-1;border-radius:20px;pointer-events:none;
+  background:linear-gradient(180deg,
+    color-mix(in srgb,var(--panel) 48%,transparent),
+    color-mix(in srgb,var(--panel) 32%,transparent) 65%,transparent);
+  -webkit-backdrop-filter:blur(28px) saturate(1.9);
+  backdrop-filter:blur(28px) saturate(1.9);
+  -webkit-mask-image:linear-gradient(to bottom,#000 65%,transparent);
+  mask-image:linear-gradient(to bottom,#000 65%,transparent)}
+.plug-head::before,.team-page-head::before{content:"";position:absolute;
+  inset:-20px -24px -14px;z-index:-1;border-radius:24px;pointer-events:none;
+  background:linear-gradient(180deg,
+    color-mix(in srgb,var(--panel) 48%,transparent),
+    color-mix(in srgb,var(--panel) 32%,transparent) 65%,transparent);
+  -webkit-backdrop-filter:blur(30px) saturate(1.9);
+  backdrop-filter:blur(30px) saturate(1.9);
+  -webkit-mask-image:linear-gradient(to bottom,#000 68%,transparent);
+  mask-image:linear-gradient(to bottom,#000 68%,transparent)}
+.plug-head,.team-page-head{isolation:isolate}
+/* 好看处补磨砂：斜杠菜单/审批条/询问卡/任务清单/提示条黑玻璃 */
+.slash,#approvalBar,.ask-card,.goalplan-tasks{
+  background:var(--frost-strong)!important;
+  -webkit-backdrop-filter:var(--frost-filter);
+  backdrop-filter:var(--frost-filter);
+  border:1px solid var(--glass-line)!important;
+  box-shadow:inset 0 1px 0 var(--glass-hi),var(--glass-shadow)}
+.ask-opt{background:var(--frost-chip)!important;
+  -webkit-backdrop-filter:var(--frost-filter);
+  backdrop-filter:var(--frost-filter);
+  border:1px solid var(--glass-line)!important}
+.toast{background:linear-gradient(180deg,
+  color-mix(in srgb,var(--ink) 82%,transparent),
+  color-mix(in srgb,var(--ink) 92%,transparent))!important;
+  -webkit-backdrop-filter:blur(28px) saturate(1.8);
+  backdrop-filter:blur(28px) saturate(1.8);
+  border:1px solid color-mix(in srgb,#fff 22%,transparent);
+  box-shadow:inset 0 1px 0 color-mix(in srgb,#fff 30%,transparent),
+    0 18px 50px rgba(0,0,0,.30)}
+.deliver-strip{position:relative;z-index:6}
+
+/* 0.3.97 进度条流星光尾·黑白（Avery：不一定粉色，配黑白风格）：
+ * 填充由远及近：尾部深黑→中灰→近头浅灰，像流星拖尾向头
+ * 变亮；进度头=白芯黑环亮点 + 向左拉长的灰白光尾锥 + 一道
+ * 细光痕。用 --ink 混色，暗色自动反转为白流星。 */
+.ctxbar .track .l1{background:linear-gradient(90deg,
+  color-mix(in srgb,var(--ink) 94%,transparent),
+  color-mix(in srgb,var(--ink) 72%,transparent) 68%,
+  color-mix(in srgb,var(--ink) 52%,transparent))}
+.ctxbar .track .l2{background:linear-gradient(90deg,
+  color-mix(in srgb,var(--ink) 40%,transparent),
+  color-mix(in srgb,var(--ink) 26%,transparent))}
+.ctxbar .track .l3{background:
+  linear-gradient(90deg,transparent,color-mix(in srgb,#fff 40%,transparent)),
+  repeating-linear-gradient(45deg,
+    color-mix(in srgb,var(--ink) 18%,transparent) 0 5px,
+    color-mix(in srgb,var(--ink) 8%,transparent) 5px 10px)}
+.ctxbar .legend i.l1{background:color-mix(in srgb,var(--ink) 88%,transparent)}
+.ctxbar .legend i.l2{background:color-mix(in srgb,var(--ink) 36%,transparent)}
+.ctxbar .legend i.l3{background:color-mix(in srgb,var(--ink) 14%,transparent)}
+/* 流星光尾：长椭圆光晕锚在头上向左拖，越远越淡越细 */
+.ctxbar .ctx-head{width:190px;height:38px;
+  background:radial-gradient(ellipse 95px 15px at 100% 50%,
+    rgba(255,255,255,.98) 0%,
+    color-mix(in srgb,var(--ink) 34%,transparent) 20%,
+    color-mix(in srgb,var(--ink) 16%,transparent) 46%,
+    transparent 76%)}
+html[data-theme="dark"] .ctxbar .ctx-head{
+  background:radial-gradient(ellipse 95px 15px at 100% 50%,
+    rgba(255,255,255,.98) 0%,rgba(255,255,255,.42) 20%,
+    rgba(255,255,255,.16) 46%,transparent 76%)}
+/* 细光痕：光尾中轴一道亮线，头端最亮 */
+.ctxbar .ctx-head::before{content:"";position:absolute;right:2px;top:50%;
+  width:168px;height:2px;transform:translateY(-50%);border-radius:99px;
+  background:linear-gradient(90deg,transparent,
+    color-mix(in srgb,var(--ink) 22%,transparent) 45%,
+    color-mix(in srgb,var(--ink) 55%,transparent) 82%,#fff);
+  filter:blur(.4px)}
+.ctxbar .ctx-head::after{width:12px;height:12px;
+  background:radial-gradient(circle,#fff 0 34%,
+    color-mix(in srgb,var(--ink) 88%,transparent) 62%,
+    color-mix(in srgb,var(--ink) 55%,transparent) 100%);
+  box-shadow:0 0 10px 3px color-mix(in srgb,var(--ink) 34%,transparent),
+    0 0 30px 12px color-mix(in srgb,var(--ink) 16%,transparent)}
+/* 团队准备进度同口径黑白流星 */
+.team-ready-progress i{background:linear-gradient(90deg,
+  color-mix(in srgb,var(--ink) 92%,transparent),
+  color-mix(in srgb,var(--ink) 58%,transparent) 78%,#fff);
+  box-shadow:0 0 12px 2px color-mix(in srgb,var(--ink) 28%,transparent)}
+
+/* 0.3.98 黑夜风格同步（Avery）：布局/磨砂/流星/选中态暗色同口径。
+ * 变量已自动反转（ink 白/panel 深），这里补写死浅色处：
+ * 阴影改深、选中白液面黑字、菜单悬停、滚动条、代码块、
+ * 控制台画布点阵、卡片边线提亮，透光磨砂在暗底同样明显。 */
+html[data-theme="dark"] header,html[data-theme="dark"] #left,
+html[data-theme="dark"] #right,html[data-theme="dark"] .left-panel{
+  box-shadow:inset 0 1px 0 var(--glass-hi),0 14px 40px rgba(0,0,0,.5)}
+html[data-theme="dark"] .composer .box,html[data-theme="dark"] .ctxbar,
+html[data-theme="dark"] #rightTabs,html[data-theme="dark"] .modal,
+html[data-theme="dark"] .mc-select-menu,html[data-theme="dark"] .ctxmenu,
+html[data-theme="dark"] .ava-menu,html[data-theme="dark"] .dsh-menu{
+  box-shadow:inset 0 1px 0 var(--glass-hi),0 20px 55px rgba(0,0,0,.6)}
+html[data-theme="dark"] .rail-btn:hover{
+  background:color-mix(in srgb,#fff 12%,transparent);color:var(--ink)}
+html[data-theme="dark"] .rail-btn.on,html[data-theme="dark"] .rail-btn.sel,
+html[data-theme="dark"] .rail-btn.active{
+  background:color-mix(in srgb,#fff 18%,transparent);color:#fff;
+  box-shadow:inset 0 1px 0 color-mix(in srgb,#fff 30%,transparent)}
+html[data-theme="dark"] .sessrow:hover{
+  background:color-mix(in srgb,#fff 7%,transparent)}
+html[data-theme="dark"] .sessrow.active{
+  background:color-mix(in srgb,#fff 12%,transparent);
+  box-shadow:inset 3px 0 0 #fff,inset 0 1px 0 var(--glass-hi)}
+html[data-theme="dark"] .mc-select-menu button:hover,
+html[data-theme="dark"] .ctxmenu button:hover,
+html[data-theme="dark"] .ava-menu button:hover,
+html[data-theme="dark"] .slash button:hover,
+html[data-theme="dark"] .slash button.sel{
+  background:color-mix(in srgb,#fff 10%,transparent);color:var(--ink)}
+html[data-theme="dark"] input::placeholder,
+html[data-theme="dark"] textarea::placeholder{color:var(--muted)}
+html[data-theme="dark"] pre,html[data-theme="dark"] code{
+  background:color-mix(in srgb,#fff 7%,transparent);color:var(--ink)}
+html[data-theme="dark"] *{scrollbar-color:
+  color-mix(in srgb,#fff 26%,transparent) transparent}
+html[data-theme="dark"] ::-webkit-scrollbar-thumb{
+  background:color-mix(in srgb,#fff 24%,transparent);
+  border:3px solid transparent;background-clip:padding-box;border-radius:99px}
+html[data-theme="dark"] ::-webkit-scrollbar-thumb:hover{
+  background:color-mix(in srgb,#fff 38%,transparent);
+  border:2px solid transparent;background-clip:padding-box}
+html[data-theme="dark"] #graphWrap{background:
+  radial-gradient(circle,color-mix(in srgb,#fff 13%,transparent) 1px,transparent 1.4px),
+  var(--bg);background-size:26px 26px,auto}
+html[data-theme="dark"] .team-slot .ava{
+  box-shadow:0 0 0 3px color-mix(in srgb,var(--panel) 85%,transparent),
+    0 0 0 4.5px color-mix(in srgb,#fff 28%,transparent),
+    0 10px 24px rgba(0,0,0,.5)}
+html[data-theme="dark"] .team-slot.ready .ava{
+  box-shadow:0 0 0 3px color-mix(in srgb,var(--panel) 85%,transparent),
+    0 0 0 4.5px #fff,0 10px 24px rgba(0,0,0,.55)}
+html[data-theme="dark"] .team-chat-msg{
+  background:color-mix(in srgb,#fff 9%,transparent)}
+html[data-theme="dark"] .team-chat-msg.mine{background:#fff;color:#101013}
+html[data-theme="dark"] .turn-panel{
+  box-shadow:inset 0 1px 0 var(--glass-hi),0 18px 50px rgba(0,0,0,.6)}
+html[data-theme="dark"] .ctxbar .track{
+  background:color-mix(in srgb,#fff 14%,transparent);
+  box-shadow:inset 0 1px 3px rgba(0,0,0,.55)}
+
+/* 0.3.98 黑色界面画龙点睛（Avery）：黑白主体不变，只在关键
+ * 处点一抹暖色（鲑鱼粉→琥珀，与开屏光晕同源）：选中指示、
+ * 焦点光圈、流星头光晕、准备进度头。面积克制，一眼有神。 */
+html[data-theme="dark"]{--pop:#f0978a;--pop2:#f6c177;
+  --pop-grad:linear-gradient(90deg,#e87f6d,#f0978a 55%,#f6c177)}
+html[data-theme="dark"] .sessrow.active{
+  box-shadow:inset 3px 0 0 var(--pop),inset 0 1px 0 var(--glass-hi)}
+html[data-theme="dark"] .rail-btn.on,html[data-theme="dark"] .rail-btn.sel,
+html[data-theme="dark"] .rail-btn.active{
+  box-shadow:inset 0 1px 0 color-mix(in srgb,#fff 30%,transparent),
+    inset 0 -2px 0 var(--pop),0 6px 18px rgba(240,151,138,.22)}
+html[data-theme="dark"] #rightTabs button.sel,
+html[data-theme="dark"] .tabs button.sel{
+  box-shadow:inset 0 -2px 0 var(--pop),0 8px 22px rgba(240,151,138,.20)}
+html[data-theme="dark"] .composer .box:focus-within{
+  border-color:color-mix(in srgb,var(--pop) 55%,transparent)!important;
+  box-shadow:inset 0 1px 0 var(--glass-hi),
+    0 0 0 3px color-mix(in srgb,var(--pop) 18%,transparent),
+    0 20px 55px rgba(0,0,0,.6)}
+html[data-theme="dark"] .ctxbar .ctx-head::after{
+  box-shadow:0 0 10px 3px rgba(240,151,138,.55),
+    0 0 32px 13px rgba(232,127,109,.28)}
+html[data-theme="dark"] .team-ready-progress i{
+  background:linear-gradient(90deg,
+    color-mix(in srgb,#fff 88%,transparent),
+    color-mix(in srgb,var(--pop) 72%,#fff) 82%,var(--pop2));
+  box-shadow:0 0 12px 2px rgba(240,151,138,.45)}
+html[data-theme="dark"] .plug-nav button.on small{color:var(--pop)}
+html[data-theme="dark"] .multi-node.main{
+  box-shadow:0 0 0 2px color-mix(in srgb,var(--pop) 65%,transparent),
+    0 12px 28px rgba(0,0,0,.5)}
+html[data-theme="dark"] a{color:var(--pop)}
+html[data-theme="dark"] ::selection{
+  background:color-mix(in srgb,var(--pop) 42%,transparent);color:#fff}

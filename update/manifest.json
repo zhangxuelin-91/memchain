@@ -1,8 +1,8 @@
 {
-  "version": "0.3.96",
-  "packageUrl": "package-0.3.96.json",
-  "sha256": "fcfec05d5ebeb4ee1acd0fdaf17c999a7a3a9fb153f19551f6d42ef1b1ca12e6",
-  "notes": "团队正式化 多智能体弹窗动画 插件分区 气泡图标 毛玻璃 节点鲜艳",
+  "version": "0.3.98",
+  "packageUrl": "package-0.3.98.json",
+  "sha256": "6ef2c43abcfe687c252780db9f03e854e76b1bd7e0ca174769ec0356a9a062f1",
+  "notes": "磨砂更透滚动全覆盖 黑白流星 黑夜同步点睛",
   "installer": {
     "version": "0.3.90",
     "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.3.90/MemChain_0.3.90_x64-setup.exe",
