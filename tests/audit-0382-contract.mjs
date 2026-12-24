@@ -20,7 +20,7 @@ check('搜索离线停转圈+cursor重置', read('app/src/components/TopSearch.t
 check('免费模型不自动勾付费+key不串厂商', read('app/src/lib/freeModels.ts').includes('不自动全勾')
   && read('app/src/lib/freeModels.ts').includes('不拿别家 key'));
 check('Ctrl+G树外并入明确拦截不假共享', read('app/src/store/useAppStore.ts').includes('整棵树共享组不能并入树外对话'));
-check('记忆注入过滤后补位', read('memchain-core/src/routes.rs').includes('if lines.len() >= 5 { break; }'));
+check('记忆注入三层打包', read('memchain-core/src/routes.rs').includes('pack_injection(&hits, 4000)'));
 check('多智能体auto可分方向', read('crates/memchain-agent/src/execute.rs').includes('Split 不可达'));
 console.log(`\n${pass}/${pass + fail}`);
 process.exit(fail ? 1 : 0);

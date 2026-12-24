@@ -1,12 +1,11 @@
 {
-  "version": "0.4.3",
-  "packageUrl": "package-0.4.3.json",
-  "sha256": "98346db8800e0895947ce2672efbc17b29fadd4cf9fa9b1b900d79d816cb9a0b",
-  "notes": "0.4.3 团队局域网发现记忆三层",
+  "version": "0.4.4",
+  "packageUrl": "package-0.4.4.json",
+  "sha256": "e7a637aa52fa2ca3f7eb2877f08d49cee35dfb4c8f971ab4ed60f336986854dc",
+  "notes": "0.4.4 记忆接线团队心跳",
   "installer": {
-    "version": "0.4.3",
-    "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.4.3/MemChain_0.4.3_x64-setup.exe",
-    "sha256": "9097e63cebbc8d10825c57164f69ddd543e7dd19c49da69e2238d3bbbd8b9a5e",
-    "notes": "0.4.3 团队发现记忆"
+    "version": "0.4.4",
+    "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.4.4/MemChain_0.4.4_x64-setup.exe",
+    "notes": "0.4.4 记忆接线/团队心跳（含core需装新版）"
   }
 }

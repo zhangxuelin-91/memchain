@@ -1,4 +1,4 @@
-// 0.4.3：搜索框去大黑边/液态磨砂高斯模糊/deco本体动态模糊（Avery）
+// 0.4.4：搜索框去大黑边/液态磨砂高斯模糊/deco本体动态模糊（Avery）
 import { readFileSync } from 'node:fs';
 const read=(p)=>readFileSync(new URL('../'+p,import.meta.url),'utf8');
 let pass=0,fail=0;const ok=(n,c)=>{c?pass++:fail++;console.log((c?'PASS ':'FAIL ')+n)};
@@ -11,5 +11,5 @@ ok('搜索下拉高斯强模糊',tail.includes('.top-search .ts-drop{')&&tail.in
 ok('范围chip/id框无黑边',tail.includes('.top-search .ts-id{border:1px solid var(--glass-line)!important')&&tail.includes('.top-search .ts-chip{border:1px solid var(--glass-line)!important}'));
 ok('deco本体动态模糊',tail.includes('@keyframes deco-sheen')&&tail.includes('.rail-bar:hover,.left-panel:hover')&&tail.includes('blur(44px)'));
 ok('deco无旁垫层',tail.includes('animation:deco-sheen')&&!tail.includes('.rail-bar::before'));
-ok('版本0.4.3',JSON.parse(read('app/package.json')).version==='0.4.3');
+ok('版本0.4.4',JSON.parse(read('app/package.json')).version==='0.4.4');
 console.log(`${pass}/${pass+fail}`);process.exit(fail?1:0);

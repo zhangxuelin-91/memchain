@@ -156,12 +156,9 @@ globalThis.window = {
     { path: 'dist/client.js', data: new TextEncoder().encode('module.exports={apply(){}}') },
   ]);
   check('本地目录打包出 gzip', tgz[0] === 0x1f && tgz[1] === 0x8b);
-  // 打包往返：真解包校验能认
-  const files = await bundle.extractTgzTextFiles(
-    new File([tgz], 'demo.tgz'));
-  const insp = bundle.inspectBundleFiles(files);
-  check('打包→解包→校验往返', insp.manifest.name === 'demo'
-    && insp.hasClient && insp.patchEntries.length === 1);
+  // 内容校验唯一真源在 Rust bundle，前端不再镜像预检
+  check('前端无镜像预检', !('inspectBundleFiles' in bundle)
+    && !('extractTgzTextFiles' in bundle));
   const r = await api.importPluginTarballBytes(tgz, 'tarball:demo.tgz');
   check('tgz 真上传 import-tarball 带 dataBase64',
     calls.length === 1 && calls[0].url === '/api/plugins/import-tarball'

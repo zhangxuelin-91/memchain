@@ -1445,15 +1445,16 @@ export async function teamLanAddress(): Promise<TeamLanInfo> {
 /** 旧核心没有局域网搜索接口：404/405/501 都按「需更新核心」降级，
  * 界面据此优雅提示并停轮询，不把人话错误当故障刷屏。 */
 export function isTeamDiscoverUnsupported(e: unknown): boolean {
-  return e instanceof ApiError && [404, 405, 501].includes(e.status);
+  return e instanceof ApiError && [404, 405, 501, 503].includes(e.status);
 }
 
 /** 局域网搜索附近好友：GET /api/team/discover。
  * 返回 {peers:[{id,name,address,port,version,lastSeen}]}；
  * lastSeen 兼容秒/毫秒/ISO 字符串，统一归一为毫秒；
  * 按 id（无 id 按地址:端口）去重，lastSeen 新的在前。 */
-export async function teamDiscover(): Promise<TeamDiscoverPeer[]> {
-  const d = await api<{ peers?: unknown[] }>('/api/team/discover', {
+export async function teamDiscover(name = ''): Promise<{ peers: TeamDiscoverPeer[]; hint: string }> {
+  const d = await api<{ peers?: unknown[]; hint?: unknown }>(
+    `/api/team/discover${name.trim() ? `?name=${encodeURIComponent(name.trim())}` : ''}`, {
     timeoutMs: 8_000,
   });
   const byKey = new Map<string, TeamDiscoverPeer>();
@@ -1478,7 +1479,7 @@ export async function teamDiscover(): Promise<TeamDiscoverPeer[]> {
     const prev = byKey.get(key);
     if (!prev || peer.lastSeen >= prev.lastSeen) byKey.set(key, peer);
   }
-  return [...byKey.values()].sort((a, b) => b.lastSeen - a.lastSeen);
+  return { peers: [...byKey.values()].sort((a, b) => b.lastSeen - a.lastSeen), hint: str(d.hint) };
 }
 
 export async function teamCreate(): Promise<{ code: string; hint: string }> {

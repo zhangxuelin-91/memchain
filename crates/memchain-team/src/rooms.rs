@@ -292,8 +292,10 @@ impl TeamRooms {
     }
 }
 
-/// 剪掉已被取代的镜像事件：`snapshot`（队长镜像）与
-/// `member-snapshot`（队员镜像）每名成员只保留最新一条。
+/// 剪掉已被取代的镜像/心跳事件：`snapshot`（队长镜像）、
+/// `member-snapshot`（队员镜像）与 `profile`（20s 心跳）
+/// 每名成员只保留最新一条——心跳不剪会以 15 条/分钟灌满
+/// 1000 条窗口，约 66 分钟后任务/聊天事件被裁丢失。
 /// 归约口径本就只认最新镜像，旧份留着只有体积与裁剪风险。
 fn prune_superseded_snapshots(events: &mut Vec<TeamEvent>) {
     // 从新到旧扫：每种 (kind, member) 首见即最新，保留；
@@ -302,7 +304,7 @@ fn prune_superseded_snapshots(events: &mut Vec<TeamEvent>) {
     let mut keep = vec![true; events.len()];
     for (i, ev) in events.iter().enumerate().rev() {
         let kind = ev.kind_json.as_str();
-        if kind != "\"snapshot\"" && kind != "\"member-snapshot\"" {
+        if kind != "\"snapshot\"" && kind != "\"member-snapshot\"" && kind != "\"profile\"" {
             continue;
         }
         let key = (kind, ev.member_id_json.as_deref());
@@ -475,6 +477,23 @@ mod tests {
             )
             .unwrap();
         assert!(!dup3 && seq3 > seq1);
+    }
+
+    #[test]
+    fn profile_heartbeats_pruned_task_chat_kept() {
+        let mut rooms = TeamRooms::new();
+        let code = rooms.create(12, 1_000);
+        rooms.join(&code, "m1", 1_000).unwrap();
+        for i in 0..50 {
+            rooms.push(&code, "\"profile\"".into(), Some("\"m1\"".into()),
+                Some(format!("{{\"at\":{i}}}")), 1_000 + i).unwrap();
+        }
+        rooms.push(&code, "\"task\"".into(), Some("\"captain\"".into()),
+            Some("{\"title\":\"活\" }".into()), 2_000).unwrap();
+        let out = rooms.pull(&code, 0.0).unwrap();
+        assert_eq!(out.events.iter().filter(|e| e.kind_json == "\"profile\"").count(), 1,
+            "心跳每人只留最新，不灌满窗口挤掉任务");
+        assert!(out.events.iter().any(|e| e.kind_json == "\"task\""));
     }
 
     #[test]

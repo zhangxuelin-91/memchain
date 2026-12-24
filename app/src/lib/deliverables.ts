@@ -39,17 +39,20 @@ function cleanPath(raw: string): string {
 export function extractPaths(text: string): string[] {
   const out: string[] = [];
   const seen = new Set<string>();
+  const seenNames = new Set<string>();
   const push = (raw: string) => {
     const p = cleanPath(raw).replace(/^[和与及、]+/, '');
-    if (!p || seen.has(p.toLowerCase())
-      || seen.has(fileNameOf(p).toLowerCase())) return;
+    // 全路径去重；裸文件名与已见同名文件视为同一交付（不重复出卡），
+    // 同名不同目录的全路径都保留
+    if (!p || seen.has(p.toLowerCase())) return;
+    if (!/[\\/]/.test(p) && seenNames.has(fileNameOf(p).toLowerCase())) return;
     if (/^https?:\/\//i.test(p) || p.includes('://')) return;
     if (!new RegExp(String.raw`\.(?:${EXT})$`, 'i').test(p)) return;
     // 纯文件名要有像文件名的样子，挡掉 1.2.3.json 之类版本号误报
     const name = fileNameOf(p);
     if (/^[\d.]+$/.test(name.replace(/\.[^.]+$/, ''))) return;
     seen.add(p.toLowerCase());
-    seen.add(name.toLowerCase());
+    seenNames.add(name.toLowerCase());
     out.push(p);
   };
   // Markdown 链接目标优先
@@ -78,13 +81,16 @@ export function deliverablesOf(
   }
   const out: Deliverable[] = [];
   const have = new Set<string>();
+  const haveNames = new Set<string>();
   for (const s of subtree) {
     for (const m of s.messages) {
       if (m.role !== 'assistant') continue;
       for (const p of extractPaths(m.text)) {
-        const key = fileNameOf(p).toLowerCase();
+        const key = p.toLowerCase();
         if (have.has(key)) continue;
+        if (!/[\\/]/.test(p) && haveNames.has(fileNameOf(p).toLowerCase())) continue;
         have.add(key);
+        haveNames.add(fileNameOf(p).toLowerCase());
         out.push({
           path: p,
           name: fileNameOf(p),
@@ -99,15 +105,15 @@ export function deliverablesOf(
   return out;
 }
 
-/** 并入工作区扫描结果（本对话期间产生），按文件名去重，新的在前 */
+/** 并入工作区扫描结果（本对话期间产生），按全路径去重（同名不同目录都保留），新的在前 */
 export function mergeDeliverables(
   base: Deliverable[], extra: Deliverable[],
 ): Deliverable[] {
-  const have = new Set(base.map((d) => d.name.toLowerCase()));
+  const have = new Set(base.map((d) => d.path.toLowerCase()));
   const merged = [...base];
   for (const d of extra) {
-    if (have.has(d.name.toLowerCase())) continue;
-    have.add(d.name.toLowerCase());
+    if (have.has(d.path.toLowerCase())) continue;
+    have.add(d.path.toLowerCase());
     merged.push(d);
   }
   return merged.sort((a, b) => (b.mtime ?? 0) - (a.mtime ?? 0));

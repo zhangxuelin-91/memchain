@@ -180,6 +180,7 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
   const [discoverState, setDiscoverState] = useState<
     'idle' | 'loading' | 'ok' | 'unsupported' | 'error'>('idle');
   const [discoverErr, setDiscoverErr] = useState('');
+  const [discoverHint, setDiscoverHint] = useState('');
   const [discoverAt, setDiscoverAt] = useState(0);
   const discoverBusyRef = useRef(false);
   const discoverUnsupportedRef = useRef(false);
@@ -191,7 +192,8 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
     discoverBusyRef.current = true;
     if (manual || !discoverAtRef.current) setDiscoverState('loading');
     try {
-      const list = await api.teamDiscover();
+      const { peers: list, hint } = await api.teamDiscover(useAppStore.getState().team?.name ?? '');
+      setDiscoverHint(hint);
       discoverUnsupportedRef.current = false;
       discoverAtRef.current = Date.now();
       setPeers(list);
@@ -1054,8 +1056,7 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
         )}
         {discoverState === 'ok' && peers.length === 0 && (
           <p className="mp-intro">
-            附近暂未发现好友：确认对方和你连同一个 WiFi、已打开忆链，
-            这里每 15 秒自动再搜。
+{discoverHint || '附近暂未发现好友：确认对方和你连同一个 WiFi、已打开忆链，这里每 15 秒自动再搜。'}
           </p>
         )}
         {peers.map((peer) => {

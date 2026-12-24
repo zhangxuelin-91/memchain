@@ -9,9 +9,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import * as api from '../lib/api';
 import { scrubVerbatimText } from '../lib/paths';
-import {
-  extractTgzTextFiles, inspectBundleFiles, packFilesToTgz,
-} from '../lib/pluginBundle';
+import { packFilesToTgz } from '../lib/pluginBundle';
 import type { McpServer, PluginInfo, SkillInfo } from '../lib/types';
 import { domainName } from '../lib/domains';
 import { useActiveSession, useAppStore } from '../store/useAppStore';
@@ -505,7 +503,6 @@ function PluginsTab({ signal, pluginIndex }: {
     setError(null);
     try {
       const files: { path: string; data: Uint8Array }[] = [];
-      const textFiles = new Map<string, string>();
       let total = 0;
       for (const f of [...picked]) {
         // webkitRelativePath 形如 文件夹/dist/index.js，剥掉顶层文件夹名
@@ -519,14 +516,10 @@ function PluginsTab({ signal, pluginIndex }: {
         }
         const data = new Uint8Array(await f.arrayBuffer());
         files.push({ path: rel, data });
-        textFiles.set(rel, /\.(json|ya?ml|m?js|cjs|ts|md|txt)$/i.test(rel)
-          ? new TextDecoder().decode(data) : '');
       }
       if (!files.length) throw new Error('这个文件夹是空的');
-      const insp = inspectBundleFiles(textFiles);
       const tgz = await packFilesToTgz(files);
-      const r = await api.importPluginTarballBytes(
-        tgz, 'local', insp.category || undefined);
+      const r = await api.importPluginTarballBytes(tgz, 'local');
       await reportImported(r, '打包上传安装');
     } catch (e) {
       setError(`导入失败：${errText(e)}`);
@@ -536,11 +529,8 @@ function PluginsTab({ signal, pluginIndex }: {
     setError(null);
     try {
       api.validatePluginTarballFile(file);
-      // 先本地真解包校验给人话错误，再真上传后端落盘登记
-      const files = await extractTgzTextFiles(file);
-      const insp = inspectBundleFiles(files);
-      const r = await api.importPluginTarball(
-        file, insp.category || undefined);
+      // 内容校验唯一真源在 Rust bundle（上传后全量重验，人话 hint）
+      const r = await api.importPluginTarball(file);
       await reportImported(r, '上传安装');
     } catch (e) {
       setError(`离线包导入失败：${errText(e)}`);
