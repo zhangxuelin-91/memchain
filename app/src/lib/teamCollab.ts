@@ -231,6 +231,18 @@ export function reduceTeamEvents(events: TeamEvent[]): TeamCollabState {
         }
         break;
       }
+      case 'reassign': {
+        // 队长改派已有任务（同 Rust 口径）：状态保留、已完成
+        // 不改派、目标须为房间成员或队长本人
+        if (from !== CAPTAIN_ID) break;
+        const task = taskById.get(str(p.taskId));
+        const to = str(p.assignee);
+        if (task && task.status !== 'done'
+          && (to === CAPTAIN_ID || st.members.includes(to))) {
+          task.assignee = to;
+        }
+        break;
+      }
       case 'leave': {
         st.members = st.members.filter((m) => m !== from);
         delete st.ready[from];
@@ -299,10 +311,12 @@ export function saveFriends(friends: TeamFriend[]) {
   try { localStorage.setItem(FRIENDS_KEY, JSON.stringify(friends.slice(0, 100))); }
   catch { /* 本机存不下时本次会话仍可用 */ }
 }
-/** 在线判定：资料心跳 50 秒内（TeamPanel 每 20 秒发一次）。 */
+/** 心跳间隔：上提到 App 常驻后 10 秒一次，绿点更快变灰。 */
+export const HEARTBEAT_MS = 10_000;
+/** 在线判定：资料心跳 35 秒内（容忍两次心跳丢失）。 */
 export function isOnline(
   profiles: Record<string, TeamProfile>, id: string, now = Date.now(),
 ): boolean {
   const at = profiles[id]?.at ?? 0;
-  return at > 0 && now - at < 50_000;
+  return at > 0 && now - at < 35_000;
 }

@@ -13,7 +13,7 @@ import {
   type TeamSnapshot, type TeamSnapshotSession,
 } from '../lib/types';
 import {
-  CAPTAIN_ID, MAX_TEAM_SLOTS, TASK_STATUS_LABEL, debounceLatest,
+  CAPTAIN_ID, HEARTBEAT_MS, MAX_TEAM_SLOTS, TASK_STATUS_LABEL, debounceLatest,
   isOnline, loadFriends, mergeTeamEvents, profileSignature,
   reconcileChat, reduceTeamEvents, saveFriends,
   type TeamChatMsg, type TeamFriend, type TeamTask, type TeamTaskStatus,
@@ -245,6 +245,10 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
   const handledTransferRef = useRef('');
   const profileSigRef = useRef('');
   const profileRetryRef = useRef(0);
+  // 自动快照：内容签名不变不发、发送中不重入、两次至少隔 20 秒
+  const autoSnapSigRef = useRef('');
+  const autoSnapBusyRef = useRef(false);
+  const autoSnapAtRef = useRef(0);
   // 聊天在途文本集合：连按回车/双击发送时输入框状态还没
   // 清空，同一句会以不同 id 发两次；同文本在途只发一次。
   const sendingChatRef = useRef(new Set<string>());
@@ -288,6 +292,7 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
    * member-snapshot（队长只读看队员，体积小一档不堵聊天）。 */
   const publish = async (
     code: string, kind: 'snapshot' | 'member-snapshot' = 'snapshot',
+    auto = false,
   ) => {
     const now = useAppStore.getState();
     const sessions = [...now.sessions]
@@ -318,6 +323,10 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
     const snapshot: TeamSnapshot = {
       kind: 'snapshot', at: Date.now(), sessions: snapSessions,
     };
+    const sig = JSON.stringify({ ...snapshot, at: 0 });
+    if (auto && sig === autoSnapSigRef.current) {
+      return { n: snapSessions.length, truncated: false, skipped: true };
+    }
     const maxBytes = kind === 'snapshot' ? SNAPSHOT_MAX_BYTES : 2_000_000;
     if (JSON.stringify(snapshot).length > maxBytes) {
       throw new Error(kind === 'snapshot'
@@ -334,9 +343,12 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
         type: 'member-snapshot', payload: { snapshot },
       });
     }
+    autoSnapSigRef.current = sig;
+    autoSnapAtRef.current = Date.now();
     return {
       n: snapSessions.length,
       truncated: now.sessions.length > snapSessions.length,
+      skipped: false,
     };
   };
 
@@ -454,7 +466,7 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
   useEffect(() => {
     if (roomKey && syncLive) profileDebounce.current.call();
   }, [roomKey, syncLive, s.modelId, s.multi, s.team?.name]);
-  // 在线心跳：每 20 秒发资料（队友据此判在线/离线），
+  // 在线心跳：每 10 秒发资料（队友据此判在线/离线），
   // 同时刷新本页时钟让在线点实时变灰。
   useEffect(() => {
     if (!roomKey || offline) return;
@@ -467,11 +479,35 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
           || (st.team.role === 'captain' ? '队长' : st.team.memberId || ''),
         model: st.modelId ?? '', multiModels: [...st.multi.slots],
       }).catch(() => { /* 离线时下个心跳再发 */ });
-    }, 20_000);
+    }, HEARTBEAT_MS);
     return () => clearInterval(iv);
     // pushEvent 只用 getState，roomKey 变化重启即可
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [roomKey, offline]);
+  // 自动快照：进房/对话变化后自动发布工作区，队长看队员、
+  // 队员看队长都不用手动点发布。15 秒检查一次，内容签名
+  // 不变不发（publish 内比对），解散/离线不发，失败下轮重试
+  // 不弹错打扰聊天；手动发布按钮保留作立即刷新。
+  useEffect(() => {
+    if (!roomKey || offline || !syncLive || collab.dissolved) return;
+    let stopped = false;
+    const tick = () => {
+      if (stopped || autoSnapBusyRef.current) return;
+      if (Date.now() - autoSnapAtRef.current < 20_000) return;
+      const team = useAppStore.getState().team;
+      if (!team) return;
+      autoSnapBusyRef.current = true;
+      const kind = team.role === 'captain' ? 'snapshot' : 'member-snapshot';
+      void publish(team.code, kind, true)
+        .catch(() => { /* 下轮自动重试 */ })
+        .finally(() => { autoSnapBusyRef.current = false; });
+    };
+    const first = setTimeout(tick, 3_000);
+    const iv = setInterval(tick, 15_000);
+    return () => { stopped = true; clearTimeout(first); clearInterval(iv); };
+    // publish 只用 getState/ref，房间/同步状态变化重启即可
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [roomKey, offline, syncLive, collab.dissolved]);
   // 局域网搜索轮询：15 秒一轮，页面隐藏/团队页不在前台时跳过，
   // 旧核心不支持时 loadDiscover 内部停轮询（手动刷新才重探）。
   useEffect(() => {
@@ -1176,6 +1212,23 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
                 '已接管离线队员的任务，指派改回队长')}>
                 接管离线任务</button>
             )}
+            {team.role === 'captain' && t.status !== 'done' && (
+              <McSelect aria-label={`改派任务 ${t.title}`}
+                value={t.assignee || CAPTAIN_ID}
+                options={[
+                  { value: CAPTAIN_ID, label: '改派：队长自己' },
+                  ...memberIds.map((id) => ({
+                    value: id,
+                    label: `改派：${displayName(collab.profiles, id)}`
+                      + (isOnline(collab.profiles, id, nowTick) ? '（在线）' : '（离线）'),
+                  })),
+                ]}
+                onChange={(v) => {
+                  if (v === t.assignee) return;
+                  void roomAction('reassign', { taskId: t.id, assignee: v },
+                    `已改派给 ${displayName(collab.profiles, v)}，状态保留`);
+                }} />
+            )}
             {(t.assignee === myId || team.role === 'captain') && (
             <button
               className="chip-btn"
@@ -1599,7 +1652,7 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
               {' · '}{{ join: '进房', chat: '聊天', task: '分派任务',
                 subtask: '建子任务', 'task-status': '更新任务状态',
                 ready: '准备状态', dissolve: '解散房间', reopen: '重新开房',
-                takeover: '接管任务', kick: '移出队员', announce: '发公告',
+                takeover: '接管任务', reassign: '改派任务', kick: '移出队员', announce: '发公告',
                 snapshot: '发布镜像', 'member-snapshot': '发布工作区',
                 profile: '更新资料/模型', transfer: '转让队长',
                 'transfer-accept': '接任队长' }[ev.type] ?? ev.type}
@@ -1613,13 +1666,13 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
             <h2 className="team-mod-t">工作区镜像</h2>
             <p className="mp-intro">
               {snapshot
-                ? `上次发布 ${new Date(snapshot.at).toLocaleTimeString('zh-CN')} · ${snapshot.sessions.length} 个对话。新增对话后重新发布，成员实时可见。`
-                : '还没发布镜像：点下方「发布镜像」，成员才能看到你的对话与记忆。'}
+                ? `上次发布 ${new Date(snapshot.at).toLocaleTimeString('zh-CN')} · ${snapshot.sessions.length} 个对话。之后自动更新发布，成员实时可见。`
+                : '还没发布镜像：进房后会自动发布，成员能看到你的对话与记忆。'}
             </p>
             <h2 className="team-mod-t team-mod-sub">队员工作区（只读）</h2>
             {Object.keys(collab.memberSnapshots).length === 0 && (
               <p className="mp-intro">
-                还没有队员发布工作区。队员在团队页点「发布我的工作区」后，
+                还没有队员发布工作区。队员进房后会自动发布，
                 你能在这里只读查看他们的对话。
               </p>
             )}
@@ -1658,7 +1711,7 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
             )}
             {snapshot && renderSnapSessions(snapshot, '队长', true)}
             <p className="mp-intro" style={{ marginTop: 10 }}>
-              点下方「发布我的工作区」，队长能只读查看你的对话进度。
+              你的工作区会自动发布，队长能只读查看你的对话进度。
             </p>
           </>
         )}

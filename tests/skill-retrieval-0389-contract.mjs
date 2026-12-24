@@ -23,9 +23,9 @@ check('推理等级独立右侧段', composer.includes('model-btn-effort') && co
 check('等级不缩模型名省略', css.includes('.model-btn-effort{flex:none') && css.includes('.model-btn-name{min-width:0;overflow:hidden;text-overflow:ellipsis'));
 const vers = ['package.json','app/package.json','src-tauri/tauri.conf.json']
   .map((f) => JSON.parse(read(f)).version);
-check('版本号统一0.4.4', vers.every((v) => v === '0.4.4') &&
-  read('src-tauri/Cargo.toml').includes('version = "0.4.4"') &&
-  read('sidecar/server.mjs').includes("const VERSION = '0.4.4'"));
+check('版本号统一0.4.5', vers.every((v) => v === '0.4.5') &&
+  read('src-tauri/Cargo.toml').includes('version = "0.4.5"') &&
+  read('sidecar/server.mjs').includes("const VERSION = '0.4.5'"));
 check('模型下拉分组+分段等级', composer.includes('mp-sec') && composer.includes('mp-seg') && css.includes('.mp-seg-btn.sel'));
 check('模型下拉选中对勾右侧', composer.includes('mp-check') && css.includes('.mp-opt.sel'));
 console.log(`\n${pass}/${pass + fail} 通过`);

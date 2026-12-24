@@ -21,9 +21,9 @@ check('McSelect同value去重防双黑打勾',
   mc.includes('{opts.map((o, i) => ('));
 const vers=['package.json','app/package.json','src-tauri/tauri.conf.json']
   .map((p)=>JSON.parse(read(p)).version);
-check('版本号统一0.4.4',vers.every((v)=>v==='0.4.4') &&
-  read('src-tauri/Cargo.toml').includes('version = "0.4.4"') &&
-  read('sidecar/server.mjs').includes("const VERSION = '0.4.4'"));
+check('版本号统一0.4.5',vers.every((v)=>v==='0.4.5') &&
+  read('src-tauri/Cargo.toml').includes('version = "0.4.5"') &&
+  read('sidecar/server.mjs').includes("const VERSION = '0.4.5'"));
 check('SLC条液态玻璃镜面+凹槽轨道+三段光泽',
   css.includes('.ctxbar{position:relative;overflow:hidden') &&
   css.includes('saturate(1.9) brightness(1.04)') &&

@@ -554,7 +554,8 @@ export default function App() {
     }).catch(() => {}); }, 2500);
     return () => clearTimeout(id);
   }, [s.conn]);
-  // 面板/控制台常驻挂载（打开过才挂）：关掉再打开不丢加入团队的
+  // 面板/控制台常驻挂载（打开过才挂；已在团队中则启动即挂，
+  // 心跳/同步/自动快照上提到 App 层，不用先打开团队页）：关掉再打开不丢加入团队的
   // 地址邀请码、插件/MCP 草稿、节点编辑草稿；隐藏时不挡界面
   const [visitedPanels, setVisitedPanels] = useState<Set<string>>(new Set());
   const [consoleVisited, setConsoleVisited] = useState(false);
@@ -1204,17 +1205,17 @@ export default function App() {
             s.setConsoleOpen(true);
           }}
         />
+        {(visitedPanels.has('team') || s.team) && (
+          <div className="team-page-wrap" hidden={s.panel !== 'team'}>
+            <TeamPanel page />
+          </div>
+        )}
         {visitedPanels.has('plugins') && (
           <div className="plug-keep" hidden={s.panel !== 'plugins'}>
             <PluginsPanel page />
           </div>
         )}
         {s.panel !== 'plugins' && (<>
-          {visitedPanels.has('team') && (
-            <div className="team-page-wrap" hidden={s.panel !== 'team'}>
-              <TeamPanel page />
-            </div>
-          )}
           {s.panel !== 'team' && (<>
         <section id="center">
           <ChatView

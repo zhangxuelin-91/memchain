@@ -58,6 +58,12 @@ const DECISION_WORDS: &[&str] = &[
 ];
 
 /// 语义键生成：同义词命中 + 高频词，取 5（口径见模块说明）。
+/// 语义键生成（公开口径）：手动建节点/语义修改后重生成，
+/// 旧正文的键不残留召回。
+pub fn extract_sem_keys(text: &str) -> Vec<String> {
+    extract_keys(text)
+}
+
 fn extract_keys(text: &str) -> Vec<String> {
     // 高频词计数：保首次出现序（JS Object.entries 对非整数键的
     // 插入序 + 稳定排序；同频同位置时以此定序，不随机）

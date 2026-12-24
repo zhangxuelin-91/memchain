@@ -38,9 +38,9 @@ pub const REMOTE_KINDS: [&str; 8] = [
     "leave",
 ];
 /// 队长专属类型：远程一律拒绝（防成员伪造分派/镜像/转让）。
-pub const CAPTAIN_KINDS: [&str; 8] = [
+pub const CAPTAIN_KINDS: [&str; 9] = [
     "snapshot", "task", "transfer", "dissolve", "reopen",
-    "takeover", "kick", "announce",
+    "takeover", "reassign", "kick", "announce",
 ];
 /// 五排上限：队长 + 最多 4 名队员。
 pub const MAX_TEAM_MEMBERS: usize = 4;
@@ -373,6 +373,23 @@ pub fn reduce_events(events: &[CollabEvent]) -> CollabState {
                     }
                 }
             }
+            "reassign" => {
+                // 队长改派已有任务给另一队员（不新建任务、状态
+                // 保留）；已完成任务不改派，目标必须是房间成员
+                // 或队长本人，防改派给不存在的人任务消失。
+                if ev.member_id == CAPTAIN_ID {
+                    let task_id = pstr(p, "taskId");
+                    let to = pstr(p, "assignee");
+                    let valid = to == CAPTAIN_ID || st.members.contains(&to);
+                    if valid {
+                        if let Some(task) = st.tasks.get_mut(&task_id) {
+                            if task.status != "done" {
+                                task.assignee = to;
+                            }
+                        }
+                    }
+                }
+            }
             "leave" => {
                 st.members.retain(|m| m != &ev.member_id);
                 st.ready.remove(&ev.member_id);
@@ -446,6 +463,7 @@ mod tests {
         assert!(authorize_push("snapshot", true, true, "m1", 30, None).is_err());
         assert!(authorize_push("task", true, true, "m1", 30, None).is_err());
         assert!(authorize_push("transfer", true, true, "m1", 30, None).is_err());
+        assert!(authorize_push("reassign", true, true, "m1", 30, None).is_err());
         assert!(authorize_push("chat", true, true, "captain", 30, Some(5)).is_err());
         assert!(authorize_push("chat", true, false, "ghost", 30, Some(5)).is_err());
         assert!(authorize_push("join", true, true, "m1", 30, None).is_err());
@@ -789,4 +807,28 @@ mod tests {
         eprintln!("sim reduce 200 events avg {:?}", per);
         assert!(per.as_millis() < 16, "归约太慢: {:?}", per);
     }
+    #[test]
+    fn reassign_existing_task_captain_only() {
+        let log = vec![
+            ev(1, "join", "m1", json!(null)),
+            ev(2, "join", "m2", json!(null)),
+            ev(3, "task", "captain", json!({"taskId":"t1","title":"活","assignee":"m1"})),
+            ev(4, "task-status", "m1", json!({"taskId":"t1","status":"doing"})),
+            // 队员伪造改派：忽略
+            ev(5, "reassign", "m1", json!({"taskId":"t1","assignee":"m2"})),
+            // 队长改派给不存在的人：忽略
+            ev(6, "reassign", "captain", json!({"taskId":"t1","assignee":"ghost"})),
+            ev(7, "reassign", "captain", json!({"taskId":"t1","assignee":"m2"})),
+        ];
+        let st = reduce_events(&log);
+        assert_eq!(st.tasks["t1"].assignee, "m2");
+        assert_eq!(st.tasks["t1"].status, "doing", "改派保留状态不新建");
+        // 已完成不改派
+        let mut log2 = log.clone();
+        log2.push(ev(8, "task-status", "m2", json!({"taskId":"t1","status":"done"})));
+        log2.push(ev(9, "reassign", "captain", json!({"taskId":"t1","assignee":"m1"})));
+        assert_eq!(reduce_events(&log2).tasks["t1"].assignee, "m2");
+    }
+
 }
+

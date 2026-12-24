@@ -1,0 +1,14 @@
+import { readFileSync } from 'node:fs';
+const r=(p)=>readFileSync(new URL('../'+p,import.meta.url),'utf8');
+let pass=0,fail=0;const ok=(n,c)=>{c?pass++:(fail++,console.log('FAIL',n))};
+ok('auto snapshot',r('app/src/components/TeamPanel.tsx').includes('自动快照')&&r('app/src/components/TeamPanel.tsx').includes('autoSnapSigRef'));
+ok('member snapshot dedup',r('memchain-core/src/main.rs').includes('kind == "member-snapshot"'));
+ok('reassign rust+ts',r('crates/memchain-team/src/collab.rs').includes('"reassign"')&&r('app/src/lib/teamCollab.ts').includes("case 'reassign'"));
+ok('sidebar reassign same task',r('app/src/components/Sidebar.tsx').includes('existingTaskId'));
+ok('heartbeat app resident',r('app/src/App.tsx').includes("visitedPanels.has('team') || s.team")&&r('app/src/lib/teamCollab.ts').includes('HEARTBEAT_MS = 10_000'));
+ok('intent frontier',r('crates/memchain-memory/src/intent.rs').includes('intent_frontier')&&r('memchain-core/src/routes.rs').includes('未完成工作意图前沿'));
+ok('shared keys explain',r('crates/memchain-memory/src/search.rs').includes('shared_keys')&&r('memchain-core/src/main.rs').includes('sharedKeys'));
+ok('sem keys regen',r('memchain-core/src/routes.rs').includes('extract_sem_keys'));
+ok('dead toolbox removed',!r('app/src/lib/agentTools.ts').includes('globalSearch'));
+ok('version 0.4.5',r('app/package.json').includes('0.4.5')&&r('sidecar/server.mjs').includes("'0.4.5'"));
+console.log(`team-intent-0405 ${pass}/${pass+fail}`);process.exit(fail?1:0);

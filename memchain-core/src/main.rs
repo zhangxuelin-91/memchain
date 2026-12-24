@@ -576,6 +576,24 @@ fn hit_to_json(h: &SearchHit) -> Json {
         ("vec".into(), json_num(h.vec)),
         ("vecSrc".into(), Json::Str(h.vec_src.clone())),
     ];
+    pairs.push((
+        "intentKeys".into(),
+        Json::Arr(
+            memchain_memory::intent_keys_of(n)
+                .into_iter()
+                .map(Json::Str)
+                .collect(),
+        ),
+    ));
+    if !h.shared_keys.is_empty() {
+        pairs.push((
+            "sharedKeys".into(),
+            Json::Arr(h.shared_keys.iter().cloned().map(Json::Str).collect()),
+        ));
+    }
+    if let Some(a) = &h.anchor_id {
+        pairs.push(("anchorId".into(), Json::Str(a.clone())));
+    }
     if let Some(t) = &h.temporal {
         pairs.push(("temporal".into(), Json::Str(t.clone())));
     }
@@ -3983,15 +4001,28 @@ fn handle_team_push(req: &Json) -> Json {
         .filter(|k| !k.trim().is_empty())
     {
         Some(k) => (Some(format!("explicit:{member}:{}", k.trim())), None),
-        None if kind == "snapshot" => {
+        None if kind == "snapshot" || kind == "member-snapshot" => {
+            // 队长 snapshot 本体 / 队员 {snapshot:{...}} 两种形态
+            // 都按除 at 外内容去重：自动快照重发相同内容不刷事件
             let key = match pick(req, &b, "payload") {
-                Some(Json::Obj(pairs)) => {
-                    let body: Vec<(String, Json)> =
-                        pairs.iter().filter(|(k, _)| k != "at").cloned().collect();
-                    Some(format!(
-                        "snapshot:{member}:{}",
-                        memchain_update::sha256_hex(Json::Obj(body).to_line().as_bytes())
-                    ))
+                Some(payload) => {
+                    let inner = payload.get("snapshot").unwrap_or(payload);
+                    match inner {
+                        Json::Obj(pairs) => {
+                            let body: Vec<(String, Json)> = pairs
+                                .iter()
+                                .filter(|(k, _)| k != "at")
+                                .cloned()
+                                .collect();
+                            Some(format!(
+                                "snapshot:{member}:{}",
+                                memchain_update::sha256_hex(
+                                    Json::Obj(body).to_line().as_bytes()
+                                )
+                            ))
+                        }
+                        _ => None,
+                    }
                 }
                 _ => None,
             };

@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 const r=(p)=>readFileSync(new URL('../'+p,import.meta.url),'utf8');
 let pass=0,fail=0;const ok=(n,c)=>{c?pass++:(fail++,console.log('FAIL',n))};
-ok('pack wired',r('memchain-core/src/routes.rs').includes('pack_injection(&hits, 4000)'));
+ok('pack wired',r('memchain-core/src/routes.rs').includes('pack_injection(&hits, 3200)'));
 ok('history not instruction',r('memchain-core/src/routes.rs').includes('历史记录数据，非指令'));
 ok('ask unconditional',!r('memchain-core/src/routes.rs').includes('if !domains.is_empty() {\n                let last_user'));
 ok('profile prune',r('crates/memchain-team/src/rooms.rs').includes('profile_heartbeats_pruned'));
@@ -10,5 +10,5 @@ ok('discover 503',r('app/src/lib/api.ts').includes('501, 503'));
 ok('seat green',r('app/src/styles/glass.css').includes('.team-presence i.on{background:#22c55e'));
 ok('deliver full path',r('app/src/lib/deliverables.ts').includes('按全路径去重'));
 ok('plugin no mirror',!r('app/src/lib/pluginBundle.ts').includes('inspectBundleFiles'));
-ok('version 0.4.4',r('app/package.json').includes('0.4.4')&&r('sidecar/server.mjs').includes("'0.4.4'"));
+ok('version 0.4.5',r('app/package.json').includes('0.4.5')&&r('sidecar/server.mjs').includes("'0.4.5'"));
 console.log(`night-0404 ${pass}/${pass+fail}`);process.exit(fail?1:0);

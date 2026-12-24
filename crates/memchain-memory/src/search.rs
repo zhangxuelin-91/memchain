@@ -79,6 +79,10 @@ pub struct SearchHit {
     pub chain_hop: Option<i64>,
     pub correction: Option<Correction>,
     pub mistake_blocked: Option<Correction>,
+    /// 图邻居召回的锚点节点 id（解释为什么关联；直接命中为空）
+    pub anchor_id: Option<String>,
+    /// 与锚点共享的意图键（图邻居解释链；直接命中为空）
+    pub shared_keys: Vec<String>,
 }
 
 impl SearchHit {
@@ -93,6 +97,8 @@ impl SearchHit {
             chain_hop: None,
             correction: None,
             mistake_blocked: None,
+            anchor_id: None,
+            shared_keys: Vec::new(),
         }
     }
 }
@@ -997,10 +1003,23 @@ pub fn search_memory(
                     }
                     let factor = (0.16 * shared.len() as f64).min(0.5);
                     let rank = round3(anchor.rank * factor);
+                    let shared_keys: Vec<String> =
+                        shared.iter().map(|k| (*k).clone()).collect();
                     match extra.iter_mut().find(|h| h.node.id == n.id) {
-                        Some(prev) => prev.rank = prev.rank.max(rank),
-                        None => extra.push(SearchHit::bare(
-                            n.clone(), rank, 0.0, 0.0, "graph-neighbor")),
+                        Some(prev) => {
+                            if rank > prev.rank {
+                                prev.rank = rank;
+                                prev.anchor_id = Some(anchor.node.id.clone());
+                                prev.shared_keys = shared_keys;
+                            }
+                        }
+                        None => {
+                            let mut hit = SearchHit::bare(
+                                n.clone(), rank, 0.0, 0.0, "graph-neighbor");
+                            hit.anchor_id = Some(anchor.node.id.clone());
+                            hit.shared_keys = shared_keys;
+                            extra.push(hit);
+                        }
                     }
                 }
             }

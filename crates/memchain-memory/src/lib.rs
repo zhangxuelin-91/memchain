@@ -29,6 +29,7 @@
 mod context;
 mod doc;
 mod extract;
+mod intent;
 mod layers;
 mod priority;
 mod prompt;
@@ -43,7 +44,8 @@ pub use layers::{
     LayerDepth, NodeLayers, PackedInjection, PackedItem, SUMMARY_MAX_CHARS, TITLE_MAX_CHARS,
 };
 pub use doc::{doc_entry, AttrValue, DocEntry};
-pub use extract::{extract_nodes, ExtractMessage, ExtractedNode};
+pub use intent::{derive_intents, intent_frontier, intent_state_of, render_intent_frontier, IntentState, WorkIntent};
+pub use extract::{extract_nodes, extract_sem_keys, ExtractMessage, ExtractedNode};
 pub use priority::{has_strong_signal, is_filler_sentence, priority_of, worth_remembering, Priority};
 pub use prompt::{analyze_prompt, local_optimize_prompt, OptimizedPrompt, PromptAnalysis};
 pub use query::{canon_attr, parse_query, Constraints, ParsedQuery, SYN_GROUPS};

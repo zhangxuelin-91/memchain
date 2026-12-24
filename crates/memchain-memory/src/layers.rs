@@ -270,6 +270,9 @@ fn render_item(hit: &SearchHit, view: &NodeLayers, depth: LayerDepth) -> String 
     if hit.temporal.as_deref() == Some("superseded") {
         line.push_str("（旧版，已被新版取代）");
     }
+    if !hit.shared_keys.is_empty() {
+        line.push_str(&format!("（关联：{}）", hit.shared_keys.join("、")));
+    }
     line
 }
 
@@ -382,6 +385,8 @@ mod tests {
             chain_hop: None,
             correction: None,
             mistake_blocked: None,
+            anchor_id: None,
+            shared_keys: Vec::new(),
         }
     }
 

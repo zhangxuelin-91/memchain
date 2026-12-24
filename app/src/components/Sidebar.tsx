@@ -92,7 +92,7 @@ const loadTeamSidebar = (): TeamSidebarState | null => {
 };
 /** 在线判定与 teamCollab.isOnline 同口径：资料心跳 50 秒内 */
 const presenceOnline = (lastSeen: number, now: number) =>
-  lastSeen > 0 && now - lastSeen < 50_000;
+  lastSeen > 0 && now - lastSeen < 35_000;
 
 interface Row { s: Session; depth: number; kids: number }
 
@@ -375,9 +375,15 @@ export default function Sidebar({
         }
         const parent = session.parent
           ? sessions.find((x) => x.id === session.parent) : undefined;
-        const taskId = `task-${Date.now().toString(36)}-`
+        // 已分配过的对话再次右键选人 = 改派同一任务，不新建
+        // 第二条任务（状态保留，旧队员不再能改状态）
+        const existingTaskId = teamSide?.taskSessions[session.id]?.taskId;
+        const taskId = existingTaskId || `task-${Date.now().toString(36)}-`
           + Math.random().toString(36).slice(2, 8);
-        await api.teamPush({
+        await api.teamPush(existingTaskId ? {
+          code: team.code, type: 'reassign', memberId: 'captain',
+          payload: { taskId, assignee: member.id, at: Date.now() },
+        } : {
           code: team.code, type: 'task', memberId: 'captain',
           clientEventId: taskId,
           payload: {
@@ -418,7 +424,9 @@ export default function Sidebar({
           return next;
         });
       }
-      store.showNotice(`已分配给 ${member.name}，对方实时可见`);
+      store.showNotice(teamSide?.taskSessions[session.id]
+        ? `已改派给 ${member.name}，状态保留`
+        : `已分配给 ${member.name}，对方实时可见`);
       setAssignMenu(null);
       closeAppCtxMenu();
     } catch (err) {
