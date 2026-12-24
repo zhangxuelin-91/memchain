@@ -3931,9 +3931,9 @@ fn handle_team_join(req: &Json) -> Json {
             let rooms = team_rooms().lock().unwrap_or_else(|e| e.into_inner());
             if rooms.contains(&code)
                 && !rooms.is_member(&code, &member_id)
-                && rooms.member_count(&code) >= 100
+                && rooms.member_count(&code) >= memchain_team::collab::MAX_TEAM_MEMBERS
             {
-                return err_status(403, "这个团队成员已满（100 人），请队长新建团队再加入");
+                return err_status(403, "房间已满员（五排：队长+4 名队员），等有人退出再加入");
             }
         }
         let joined = team_rooms().lock().unwrap_or_else(|e| e.into_inner()).join(

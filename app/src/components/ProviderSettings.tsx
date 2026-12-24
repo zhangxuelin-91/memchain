@@ -73,8 +73,12 @@ export default function ProviderSettings() {
   // 挪到这里，故障链逻辑不变（store 发送时读同一份存储）
   const [fallbacks, setFallbacks] = useState<string[]>(loadFallbackSlots);
   const toggleFallback = (slot: string) => {
+    if (!fallbacks.includes(slot) && fallbacks.length >= 6) {
+      s.showNotice('备用模型最多 6 个，先取消一个再勾');
+      return;
+    }
     const next = fallbacks.includes(slot)
-      ? fallbacks.filter((x) => x !== slot) : [...fallbacks, slot].slice(0, 6);
+      ? fallbacks.filter((x) => x !== slot) : [...fallbacks, slot];
     setFallbacks(next); saveFallbackSlots(next);
   };
   const lastSig = useRef('');

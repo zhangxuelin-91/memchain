@@ -1,0 +1,27 @@
+// 0.3.65 契约：团队房间整页五排/好友/准备/解散接管、插件忆链功能、TAG 卡片不缩进
+import { readFileSync } from 'node:fs';
+const read = (p) => readFileSync(new URL(`../${p}`, import.meta.url), 'utf8');
+let pass = 0, fail = 0;
+const check = (name, ok) => { ok ? pass++ : fail++; console.log(`${ok ? '✓' : '✗'} ${name}`); };
+const app = read('app/src/App.tsx');
+const team = read('app/src/components/TeamPanel.tsx');
+const collab = read('app/src/lib/teamCollab.ts');
+const plug = read('app/src/components/PluginsPanel.tsx');
+const chain = read('app/src/components/ChainConsole.tsx');
+const rust = read('crates/memchain-team/src/collab.rs');
+check('团队整页非弹窗', app.includes('<TeamPanel page />') && !app.includes("hidden={s.panel !== 'team'}><TeamPanel />"));
+check('多智能体仍可弹窗', app.includes("s.panel !== 'multi'"));
+check('五排席位', team.includes('MAX_TEAM_SLOTS') && team.includes('team-slots') && collab.includes('MAX_TEAM_SLOTS = 5'));
+check('核心五排上限', rust.includes('MAX_TEAM_MEMBERS: usize = 4'));
+check('好友添加邀请上线', team.includes('添加好友') && team.includes('邀请进房') && team.includes('看上线没'));
+check('准备/全员准备', team.includes("'ready'") && team.includes('全员已准备'));
+check('解散变灰重开', team.includes('dissolve') && team.includes('重新开房') && app.includes('greySessionIds'));
+check('队长接管离线', team.includes('takeover') && team.includes('接管离线任务'));
+check('已有子对话分派', team.includes('existingChildId'));
+check('协作流程', team.includes('协作流程'));
+check('在线心跳', team.includes('20_000') && collab.includes('isOnline'));
+check('插件无DSH照搬', !plug.includes('网页搜索与获取') && !plug.includes('Agent 循环') && plug.includes('忆链内置功能'));
+check('插件团队跳房间页', plug.includes("s.setPanel('team')"));
+check('TAG卡片不缩进', !chain.includes('marginLeft: Math.min(depth'));
+console.log(`\n${pass}/${pass + fail}`);
+process.exit(fail ? 1 : 0);

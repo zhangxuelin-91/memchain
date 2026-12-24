@@ -143,7 +143,7 @@ function ScopePanel({ kind, sessionId, title, onClose }: {
       <div className="mc-card v39-modal" onClick={(e) => e.stopPropagation()}>
         <h3>{label} 作用域 · {title}</h3>
         <p style={{ color: 'var(--muted)', fontSize: 12.5, lineHeight: 1.7 }}>
-          开关决定这个对话能用哪些 {label}（子对话只能缩小）。
+          {label === 'MCP' ? '登记这个对话的 MCP 名单（子对话只能缩小）；工具调用环未接入聊天，当前不会真正调用 MCP 工具。' : `开关决定这个对话能用哪些 ${label}（子对话只能缩小）。`}
           {cap ? `父对话上限：${cap.join('、') || '未启用任何项'}，超出范围的不能开。` : ''}
           {kind === 'skills' ? '列表最多显示 25 个，搜索缩小范围。' : ''}
         </p>
@@ -735,6 +735,14 @@ export default function App() {
         if (selectedIds.length < 2) {
           s.showNotice('先多选对话再共享：Ctrl 单击选多个，或 Shift 单击选一段，然后按 Ctrl+G');
         } else void shareSelected(selectedIds);
+      } else if ((e.ctrlKey || e.metaKey) && !e.altKey && k === 'n') {
+        e.preventDefault(); s.setPanel(null); void s.newSession();
+      } else if ((e.ctrlKey || e.metaKey) && !e.altKey && k === '1') {
+        e.preventDefault(); s.setPanel('team');
+      } else if ((e.ctrlKey || e.metaKey) && !e.altKey && k === '2') {
+        e.preventDefault(); s.setPanel('plugins');
+      } else if ((e.ctrlKey || e.metaKey) && !e.altKey && k === '3') {
+        e.preventDefault(); s.setPanel('multi');
       } else if ((e.ctrlKey || e.metaKey) && e.altKey && k === 'g' && session) {
         e.preventDefault();
         openTextDlg({ kind: 'rename', sessionId: session.id, initial: session.title });
@@ -816,15 +824,6 @@ export default function App() {
           <div className="info"><b>提示词优化</b><p>输入完单击输入框下方的「优化」按钮，在框内提炼成明确需求，可改可还原（有模型走大模型，无模型本地规则并标注）；手动触发，不会自动优化</p></div>
         </div>
         <div className="set-group">常规</div>
-        <details className="set-soon"><summary>尚未开放（界面语言）</summary><div className="set-row">
-          <div className="info"><b>界面语言</b><p>界面目前只有简体中文，英文版还没做，所以这里先不能选；做出来后会在这里开放</p></div>
-          <select className="model-sel" aria-label="界面语言" disabled title="这个功能还没开放，现在改了也不会生效" value={s.prefs.language}
-            onChange={(e) => s.setPref('language', e.target.value as 'zh-CN' | 'en')}>
-            <option value="zh-CN">简体中文</option>
-            <option value="en">English（界面暂为简体中文）</option>
-          </select>
-        </div>
-        </details>
         <div className="set-row">
           <div className="info"><b>发送快捷键</b><p>输入框内立即生效</p></div>
           <select className="model-sel" aria-label="发送快捷键" value={s.prefs.sendKey}
@@ -833,23 +832,12 @@ export default function App() {
             <option value="ctrl-enter">Ctrl+Enter 发送</option>
           </select>
         </div>
-        <details className="set-soon"><summary>尚未开放（日志上传 / 遥测）</summary><div className="set-group">会话</div>
-        <div className="set-row">
-          <div className="info"><b>会话日志上传</b><p>现在反馈和日志只存在你电脑上、不会上传；上传功能还没做，这个开关先不能动</p></div>
-          <button role="switch" aria-checked={s.prefs.sessionLogUpload}
-            className={`switch${s.prefs.sessionLogUpload ? ' on' : ''}`}
-            aria-label="会话日志上传开关" disabled title="这个功能还没开放，现在改了也不会生效"
-            onClick={() => s.setPref('sessionLogUpload', !s.prefs.sessionLogUpload)} />
-        </div>
-        <div className="set-row">
-          <div className="info"><b>遥测</b><p>现在不会上传任何使用数据；以后真要加遥测，会先在这里让你选，所以目前不能改</p></div>
-          <select className="model-sel" aria-label="遥测" disabled title="这个功能还没开放，现在改了也不会生效" value={s.prefs.telemetry}
-            onChange={(e) => s.setPref('telemetry', e.target.value as 'feedback' | 'disabled')}>
-            <option value="feedback">仅反馈时</option>
-            <option value="disabled">完全关闭</option>
-          </select>
-        </div>
-        </details>
+        <div className="set-group">快捷键</div>
+        <p className="mp-intro" style={{ lineHeight: 1.9 }}>
+          Ctrl+K 智能搜索 · Ctrl+N 新对话 · Ctrl+1 团队房间 ·
+          Ctrl+2 插件 · Ctrl+3 多智能体 · Ctrl+G 多对话记忆共享 ·
+          Alt 单击对话进链式控制台 · 控制台内 Ctrl+滚轮缩放
+        </p>
         <div className="set-row">
           <div className="info"><b>本地服务</b>
             <p>{s.conn === 'online'
@@ -915,41 +903,6 @@ export default function App() {
       <>
         <h3>连接器</h3>
         <PluginsPanel />
-        <details className="set-soon"><summary>尚未开放（并行上限 / 最大步数 / 命令超时 / 联网搜索）</summary><div className="set-group">Agent Loop</div>
-        <div className="set-row">
-          <div className="info"><b>并行工具调用上限</b><p>一轮里同时跑几个工具由本地服务自己决定，还没开放手调，改了也不会生效，所以先禁用</p></div>
-          <NumberField value={s.prefs.parallelCap} min={1} max={16} label="并行工具调用上限"
-            onCommit={(v) => s.setPref('parallelCap', v)} disabled />
-        </div>
-        <div className="set-row">
-          <div className="info"><b>单轮最大步数</b><p>单轮步数上限由本地服务固定，还没开放手调，改了也不会生效，所以先禁用</p></div>
-          <NumberField value={s.prefs.maxSteps} min={5} max={500} label="单轮最大步数"
-            onCommit={(v) => s.setPref('maxSteps', v)} disabled />
-        </div>
-        <div className="set-group">Shell</div>
-        <div className="set-row">
-          <div className="info"><b>命令超时（秒）</b><p>命令超时由本地服务固定处理，还没开放手调，改了也不会生效，所以先禁用</p></div>
-          <NumberField value={s.prefs.shellTimeoutSec} min={10} max={3600} label="命令超时"
-            onCommit={(v) => s.setPref('shellTimeoutSec', v)} disabled />
-        </div>
-        <div className="set-group">Web Search</div>
-        <div className="set-row">
-          <div className="info"><b>启用联网搜索</b><p>联网搜索还没做：现在对话不会自己上网查资料，这个开关先不能开</p></div>
-          <button role="switch" aria-checked={s.prefs.webSearchEnabled}
-            className={`switch${s.prefs.webSearchEnabled ? ' on' : ''}`}
-            aria-label="联网搜索开关" disabled title="这个功能还没开放，现在改了也不会生效"
-            onClick={() => s.setPref('webSearchEnabled', !s.prefs.webSearchEnabled)} />
-        </div>
-        <div className="set-row">
-          <div className="info"><b>搜索提供方</b><p>联网搜索做出来之前没得选，先禁用</p></div>
-          <select className="model-sel" aria-label="搜索提供方" disabled title="这个功能还没开放，现在改了也不会生效" value={s.prefs.webSearchProvider}
-            onChange={(e) => s.setPref('webSearchProvider', e.target.value)}>
-            <option value="deepseek">DeepSeek</option>
-            <option value="exa">Exa</option>
-            <option value="perplexity">Perplexity</option>
-          </select>
-        </div>
-        </details>
         <div className="set-group">记忆引擎（内置）</div>
         <div className="set-row">
           <div className="info"><b>自动沉淀记忆点</b><p>对话后自动提炼关键点并打 TAG；关闭后不再自动提炼（手动压缩仍可用）</p></div>
@@ -958,28 +911,6 @@ export default function App() {
             aria-label="自动沉淀开关"
             onClick={() => s.setPref('memoryWrite', !s.prefs.memoryWrite)} />
         </div>
-        <details className="set-soon"><summary>尚未开放（SLC 阈值 / 因果预取 / 回收顺序）</summary><div className="set-row">
-          <div className="info"><b>SLC 压缩阈值（%）</b><p>记忆分层现在由本地服务按预算自动整理（提炼后重分层），阈值还没开放手调，改了也不会生效，所以先禁用</p></div>
-          <NumberField value={s.prefs.slcThreshold} min={50} max={95} label="SLC 压缩阈值"
-            onCommit={(v) => s.setPref('slcThreshold', v)} disabled />
-        </div>
-        <div className="set-row">
-          <div className="info"><b>因果预取</b><p>因果预取现在由记忆引擎自动做，还没开放手动开关，关掉也不会真的停，所以先禁用</p></div>
-          <button role="switch" aria-checked={s.prefs.memoryPrefetch}
-            className={`switch${s.prefs.memoryPrefetch ? ' on' : ''}`}
-            aria-label="因果预取开关" disabled title="这个功能还没开放，现在改了也不会生效"
-            onClick={() => s.setPref('memoryPrefetch', !s.prefs.memoryPrefetch)} />
-        </div>
-        <div className="set-row">
-          <div className="info"><b>回收顺序</b><p>空间不足时先清 RAG 片段是引擎固定策略，还没开放改顺序，所以先禁用</p></div>
-          <select className="model-sel" aria-label="回收顺序" disabled title="这个功能还没开放，现在改了也不会生效" value={s.prefs.memoryRecycle}
-            onChange={(e) => s.setPref('memoryRecycle',
-              e.target.value as 'rag-first' | 'oldest-first')}>
-            <option value="rag-first">先清 RAG 片段（推荐）</option>
-            <option value="oldest-first">先清最旧节点</option>
-          </select>
-        </div>
-</details>
               </>
     ),
     about: (
@@ -1104,6 +1035,7 @@ export default function App() {
               ? `本地模式 · v${s.health?.version ?? ''}`
               : s.conn === 'checking' ? '正在连接本地服务…' : '本地服务未连接'}
           teamActive={!!s.team}
+          greySessionIds={s.teamDissolved ? s.teamTaskSessionIds : []}
           drawerOpen={drawer === 'left'}
           generatingId={s.generatingId}
           onNew={() => { setDrawer(null); s.setPanel(null); void s.newSession(); }}
@@ -1159,6 +1091,12 @@ export default function App() {
         {s.panel === 'plugins' ? (
           <PluginsPanel page />
         ) : (<>
+          {visitedPanels.has('team') && (
+            <div className="team-page-wrap" hidden={s.panel !== 'team'}>
+              <TeamPanel page />
+            </div>
+          )}
+          {s.panel !== 'team' && (<>
         <section id="center">
           <ChatView
             key={session?.id ?? 'none'}
@@ -1310,6 +1248,7 @@ export default function App() {
             s.showNotice(`已把 @文件：${rel} 放进输入框，发送时展开文件内容`);
           }}
         />
+          </>)}
         </>)}
       </main>
       {consoleVisited && (
@@ -1370,23 +1309,19 @@ export default function App() {
 
       {visitedPanels.size > 0 && (
         <div
-          className="mask show" hidden={!s.panel || s.panel === 'plugins'} aria-hidden={!s.panel || s.panel === 'plugins'}
+          className="mask show" hidden={s.panel !== 'multi'} aria-hidden={s.panel !== 'multi'}
           onClick={() => s.setPanel(null)}
         >
           <div className="modal panel-modal" onClick={(e) => e.stopPropagation()}>
             <div style={{ display: 'flex', alignItems: 'center' }}>
               <h2 style={{ flex: 1 }}>
-                {s.panel === 'team' ? '团队协作'
-                  : s.panel === 'plugins' ? '插件' : '多智能体协同'}
+                多智能体协同
               </h2>
               <button
                 className="set-close" aria-label="关闭"
                 onClick={() => s.setPanel(null)}
               >{IconClose}</button>
             </div>
-            {visitedPanels.has('team') && (
-              <div className="panel-page" hidden={s.panel !== 'team'}><TeamPanel /></div>
-            )}
             {visitedPanels.has('multi') && (
               <div className="panel-page" hidden={s.panel !== 'multi'}><MultiPanel /></div>
             )}

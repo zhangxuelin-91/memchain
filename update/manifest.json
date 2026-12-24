@@ -1,11 +1,11 @@
 {
-  "version": "0.3.64",
-  "packageUrl": "package-0.3.64.json",
-  "sha256": "0124ed918411bfff49f06fe9b4a9465785d7f0a1c8c923408ee0f08603522840",
-  "notes": "磨砂液态玻璃/去智能体工具箱/拖窗搜索不冲突/Muse图标栏悬停展开/语义修改固定底部",
+  "version": "0.3.65",
+  "packageUrl": "package-0.3.65.json",
+  "sha256": "daaf9b731dc2677555fc07893f461690f1f1e7a0d8a77acc1f5d5c06d99733bf",
+  "notes": "团队房间五排/好友邀请/准备解散接管/插件忆链功能/TAG卡片对齐/控制台石堆分色/玻璃更广泛/审计P0快修",
   "installer": {
-    "version": "0.3.63",
-    "url": "https://github.com/zhangxuelin-91/memchain/releases/download/v0.3.63/MemChain_0.3.63_x64-setup.exe",
-    "notes": "0.3.63 更新进度条+静默安装自动重启，需重装一次"
+    "version": "0.3.65",
+    "url": "https://github.com/zhangxuelin-91/memchain/releases/download/v0.3.65/MemChain_0.3.65_x64-setup.exe",
+    "notes": "0.3.65 团队房间与全软件补齐，需重装一次"
   }
 }

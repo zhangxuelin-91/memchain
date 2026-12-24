@@ -9,9 +9,10 @@ import * as api from '../lib/api';
 import { scrubVerbatimText } from '../lib/paths';
 import type { TeamEvent, TeamSnapshot, TeamSnapshotSession } from '../lib/types';
 import {
-  CAPTAIN_ID, TASK_STATUS_LABEL, debounceLatest, mergeTeamEvents,
-  profileSignature, reconcileChat, reduceTeamEvents,
-  type TeamChatMsg, type TeamTask, type TeamTaskStatus,
+  CAPTAIN_ID, MAX_TEAM_SLOTS, TASK_STATUS_LABEL, debounceLatest,
+  isOnline, loadFriends, mergeTeamEvents, profileSignature,
+  reconcileChat, reduceTeamEvents, saveFriends,
+  type TeamChatMsg, type TeamFriend, type TeamTask, type TeamTaskStatus,
 } from '../lib/teamCollab';
 import { useAppStore } from '../store/useAppStore';
 import { IconScope } from './icons';
@@ -89,7 +90,7 @@ function LanAddressBlock({ lan, code, onRefresh, showNotice }: {
             className="btn-line"
             onClick={() => copy(
               `队长机地址：${main.url}\n邀请码：${code}\n`
-                + '（连同一个 WiFi，在忆链团队页「加入团队」填这两项）',
+                + '（连同一个 WiFi，在忆链团队页「加入房间」填这两项）',
               '地址+邀请码已复制，整段发给成员即可')}
           >复制地址+邀请码</button>
         )}
@@ -111,7 +112,7 @@ function LanAddressBlock({ lan, code, onRefresh, showNotice }: {
         </p>
       ))}
       <p className="mp-intro">
-        成员要和你连同一个 WiFi（同一局域网），在团队页「加入团队」
+        成员要和你连同一个 WiFi（同一局域网），在团队页「加入房间」
         填上面地址和邀请码。成员第一次连不上时，你电脑可能弹 Windows
         防火墙提示，选「允许访问」并勾选专用网络；校园网/访客 WiFi
         可能隔离设备互访，连不上就改用手机热点，大家连同一个热点。
@@ -121,7 +122,7 @@ function LanAddressBlock({ lan, code, onRefresh, showNotice }: {
   );
 }
 
-export default function TeamPanel() {
+export default function TeamPanel({ page = false }: { page?: boolean }) {
   const s = useAppStore();
   const offline = s.conn !== 'online';
   const [tab, setTab] = useState<'create' | 'join'>('create');
@@ -164,6 +165,13 @@ export default function TeamPanel() {
   const [chatText, setChatText] = useState('');
   const [pendingChat, setPendingChat] = useState<TeamChatMsg[]>([]);
   const [transferTo, setTransferTo] = useState('');
+  const [friends, setFriends] = useState<TeamFriend[]>(loadFriends);
+  const [friendName, setFriendName] = useState('');
+  const [friendAddr, setFriendAddr] = useState('');
+  const [friendOnline, setFriendOnline] = useState<Record<string, boolean>>({});
+  const [announceText, setAnnounceText] = useState('');
+  const [existingChildId, setExistingChildId] = useState('');
+  const [nowTick, setNowTick] = useState(Date.now());
   const [openMirrorId, setOpenMirrorId] = useState<string | null>(null);
   const [openMemberSnap, setOpenMemberSnap] = useState<string | null>(null);
   const [syncLive, setSyncLive] = useState(false);
@@ -275,7 +283,7 @@ export default function TeamPanel() {
       await api.teamPush({ code, type: 'snapshot', payload: snapshot });
     } else {
       const team = useAppStore.getState().team;
-      if (!team?.captainUrl || !team.memberId) throw new Error('还没加入团队');
+      if (!team?.captainUrl || !team.memberId) throw new Error('还没加入房间');
       await api.teamPushRemote({
         captainUrl: team.captainUrl, code, memberId: team.memberId,
         type: 'member-snapshot', payload: { snapshot },
@@ -292,13 +300,13 @@ export default function TeamPanel() {
     type: string, payload: unknown, clientEventId?: string,
   ): Promise<number> => {
     const team = useAppStore.getState().team;
-    if (!team) throw new Error('还没加入团队');
+    if (!team) throw new Error('还没加入房间');
     if (team.role === 'captain') {
       return api.teamPush({
         code: team.code, type, payload, memberId: CAPTAIN_ID, clientEventId,
       });
     }
-    if (!team.captainUrl || !team.memberId) throw new Error('还没加入团队');
+    if (!team.captainUrl || !team.memberId) throw new Error('还没加入房间');
     return api.teamPushRemote({
       captainUrl: team.captainUrl, code: team.code,
       memberId: team.memberId, type, payload, clientEventId,
@@ -401,6 +409,29 @@ export default function TeamPanel() {
   useEffect(() => {
     if (roomKey && syncLive) profileDebounce.current.call();
   }, [roomKey, syncLive, s.modelId, s.multi, s.team?.name]);
+  // 在线心跳：每 20 秒发资料（队友据此判在线/离线），
+  // 同时刷新本页时钟让在线点实时变灰。
+  useEffect(() => {
+    if (!roomKey || offline) return;
+    const iv = setInterval(() => {
+      setNowTick(Date.now());
+      const st = useAppStore.getState();
+      if (!st.team) return;
+      void pushEvent('profile', {
+        name: st.team.name
+          || (st.team.role === 'captain' ? '队长' : st.team.memberId || ''),
+        model: st.modelId ?? '', multiModels: [...st.multi.slots],
+      }).catch(() => { /* 离线时下个心跳再发 */ });
+    }, 20_000);
+    return () => clearInterval(iv);
+    // pushEvent 只用 getState，roomKey 变化重启即可
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [roomKey, offline]);
+  // 解散状态同步到左栏：团队任务对话变灰，重开恢复
+  useEffect(() => {
+    s.setTeamRoomState(collab.dissolved, Object.values(taskSessions));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [collab.dissolved, taskSessions]);
 
   // 队长转让迁移：看到 transfer-accept 且我不是新队长时，
   // 自动切到新队长机房间（权限随之切换）；只处理一次。
@@ -428,6 +459,46 @@ export default function TeamPanel() {
       + '已自动切到新队长机房间');
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [collab.transferAccept, s.team?.code]);
+
+  const inviteText = () => {
+    const addr = lan.status === 'ok' ? lan.info.addresses[0]?.url : '';
+    return `来忆链组队（五排房间）\n队长机地址：${addr || '（队长发你局域网地址）'}`
+      + `\n房间码：${s.team?.code ?? ''}\n连同一个 WiFi，打开忆链「团队协作」加入房间填这两项`;
+  };
+  const addFriend = () => {
+    const name = friendName.trim();
+    if (!name) return;
+    const next = [...friends, {
+      id: uid('friend'), name,
+      address: api.normalizeCaptainUrl(friendAddr) || friendAddr.trim(),
+      memberId: '',
+    }];
+    setFriends(next); saveFriends(next);
+    setFriendName(''); setFriendAddr('');
+    s.showNotice(`好友「${name}」已添加，上线后点邀请即可`);
+  };
+  const pingFriend = async (f: TeamFriend) => {
+    if (!f.address) { s.showNotice('这位好友没填地址，先复制邀请发给他'); return; }
+    let ok = false;
+    try {
+      const ctl = new AbortController();
+      const timer = setTimeout(() => ctl.abort(), 2500);
+      await fetch(`${f.address}/api/health`, { mode: 'no-cors', signal: ctl.signal });
+      clearTimeout(timer); ok = true;
+    } catch { ok = false; }
+    setFriendOnline((prev) => ({ ...prev, [f.id]: ok }));
+    s.showNotice(ok ? `${f.name} 在线（地址可达），可以邀请`
+      : `${f.name} 没检测到上线（地址不可达或没开忆链）`);
+  };
+  const inviteFriend = async (f: TeamFriend) => {
+    const ok = await copyText(inviteText());
+    s.showNotice(ok ? `邀请已复制，发给 ${f.name} 即可进房`
+      : `复制失败，房间码 ${s.team?.code ?? ''} 手动发给 ${f.name}`);
+  };
+  const roomAction = async (type: string, payload: unknown, msg: string) => {
+    try { await pushEvent(type, payload); s.showNotice(msg); }
+    catch (e) { setError(`没同步出去：${errText(e)}`); }
+  };
 
   const createImpl = async () => {
     setError(null);
@@ -462,7 +533,7 @@ export default function TeamPanel() {
       return;
     }
     if (!/^\d{6}$/.test(code)) {
-      setError('邀请码是队长给的 6 位数字。');
+      setError('房间码是队长给的 6 位数字。');
       return;
     }
     setError(null);
@@ -488,7 +559,7 @@ export default function TeamPanel() {
       eventsRef.current = r.events;
       cursorRef.current = r.seq;
       setEvents(r.events);
-      s.showNotice('已加入团队并拉取队长镜像');
+      s.showNotice('已加入房间并拉取队长镜像');
     } catch (e) {
       setError(`没连上队长机：${errText(e)}。确认同一 WiFi、队长已建房且地址端口对。`);
     }
@@ -543,7 +614,9 @@ export default function TeamPanel() {
       const parent = s.sessions.find(
         (x) => x.id === (parentSessionId || s.activeId));
       let childId = '';
-      if (parent) {
+      if (existingChildId) {
+        childId = existingChildId;
+      } else if (parent) {
         const child = await api.createSession(sentTitle, parent.id);
         childId = child.id;
         await s.refreshSessions();
@@ -557,6 +630,7 @@ export default function TeamPanel() {
         childSessionId: childId, at: Date.now(),
       }, taskId);
       setTaskTitle((cur) => (cur.trim() === sentTitle ? '' : cur));
+      setExistingChildId('');
       s.showNotice(assignee
         ? `已分派给 ${displayName(collab.profiles, assignee)}，对方实时可见`
         : '任务已分派（未指派，队员可认领）');
@@ -645,6 +719,9 @@ export default function TeamPanel() {
         await s.refreshSessions();
       }
       await setTaskStatus(task, 'doing');
+      if (s.team?.role === 'member') {
+        void publish(s.team.code, 'member-snapshot').catch(() => {});
+      }
       s.setPanel(null);
       await s.selectSession(localId);
     } catch (e) {
@@ -753,11 +830,65 @@ export default function TeamPanel() {
     s.showNotice('已退出团队协作（本机记录已清除，已导入的对话保留）');
   };
 
+  const pageHead = page ? (
+    <div className="team-page-head">
+      <div>
+        <h1>团队协作</h1>
+        <p>游戏房间式组队 · 五排（队长+4）· 房间码进房 · 各用各的模型</p>
+      </div>
+      {s.team && (
+        <span className="team-room-code">房间码 <b>{s.team.code}</b></span>
+      )}
+    </div>
+  ) : null;
+  const friendsBlock = (
+    <div>
+      <div className="set-group">好友（{friends.length}）</div>
+      {friends.length === 0 && (
+        <p className="mp-intro">还没有好友：添加后，上线就能直接邀请进房。</p>
+      )}
+      {friends.map((f) => (
+        <div className="member" key={f.id}>
+          <div className="ava guest">{f.name.slice(0, 1).toUpperCase()}</div>
+          <div style={{ flex: 1, minWidth: 0 }}>
+            <b>{f.name}
+              {friendOnline[f.id] === true ? ' · 在线'
+                : friendOnline[f.id] === false ? ' · 未上线' : ''}</b>
+            <small>{f.address || '没填地址（邀请靠复制发送）'}</small>
+          </div>
+          <button className="chip-btn" onClick={() => void pingFriend(f)}>
+            看上线没</button>
+          {s.team && (
+            <button className="chip-btn" onClick={() => void inviteFriend(f)}>
+              邀请进房</button>
+          )}
+          <button className="chip-btn" onClick={() => {
+            const next = friends.filter((x) => x.id !== f.id);
+            setFriends(next); saveFriends(next);
+          }}>删除</button>
+        </div>
+      ))}
+      <div style={{ display: 'flex', gap: 8, marginTop: 8, flexWrap: 'wrap' }}>
+        <input className="team-input" style={{ marginTop: 0, flex: 1, minWidth: 110 }}
+          value={friendName} placeholder="好友昵称"
+          onChange={(e) => setFriendName(e.target.value)} />
+        <input className="team-input" style={{ marginTop: 0, flex: 2, minWidth: 160 }}
+          value={friendAddr} placeholder="好友地址（可选，如 192.168.1.8）"
+          onChange={(e) => setFriendAddr(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' && !e.nativeEvent.isComposing) addFriend();
+          }} />
+        <button className="btn-line" disabled={!friendName.trim()}
+          onClick={addFriend}>添加好友</button>
+      </div>
+    </div>
+  );
+
   if (offline) {
     return (
-      <div className="empty"><div className="ring-lg" />
+      <div>{pageHead}<div className="empty"><div className="ring-lg" />
         本地服务未连接<br />团队房间由本地服务托管，连上本地服务后再组队
-      </div>
+      </div></div>
     );
   }
 
@@ -804,6 +935,15 @@ export default function TeamPanel() {
                 onClick={() => void run(() => startTask(t), '打开中…')}
               >{taskSessions[t.id] ? '打开我的子对话' : '建子对话做任务'}</button>
             )}
+            {team.role === 'captain' && t.assignee
+              && t.assignee !== CAPTAIN_ID
+              && !isOnline(collab.profiles, t.assignee, nowTick) && (
+              <button className="chip-btn" onClick={() => void roomAction(
+                'takeover', { taskId: t.id },
+                '已接管离线队员的任务，指派改回队长')}>
+                接管离线任务</button>
+            )}
+            {(t.assignee === myId || team.role === 'captain') && (
             <button
               className="chip-btn"
               onClick={() => {
@@ -811,6 +951,7 @@ export default function TeamPanel() {
                 setSubtaskTitle('');
               }}
             >加子任务分工</button>
+            )}
           </div>
           {subtaskFor === t.id && (
             <div style={{ display: 'flex', gap: 8, marginTop: 8 }}>
@@ -874,8 +1015,28 @@ export default function TeamPanel() {
         )}
       </div>
     ));
+    const slots: (string | null)[] = [
+      CAPTAIN_ID, ...memberIds,
+      ...Array.from({ length: Math.max(0, MAX_TEAM_SLOTS - 1 - memberIds.length) },
+        () => null),
+    ].slice(0, MAX_TEAM_SLOTS);
+    const allReady = memberIds.length > 0
+      && [CAPTAIN_ID, ...memberIds].every((id) => collab.ready[id]);
+    const flow = [...events].slice(-30).reverse();
     return (
-      <div>
+      <div className={collab.dissolved ? 'team-dissolved' : ''}>
+        {pageHead}
+        {collab.dissolved && (
+          <div className="form-err" role="alert">
+            房间已解散：团队任务对话已变灰。
+            {team.role === 'captain'
+              ? '点下方「重新开房」恢复，队友上线后自动可用。'
+              : '等队长重新开房，你上线后自动恢复可用。'}
+          </div>
+        )}
+        {collab.announcement && (
+          <p className="team-announce">队长公告：{collab.announcement}</p>
+        )}
         <p className="mp-intro">
           {team.role === 'captain'
             ? '你是队长（权威节点）：拆分主对话分派给队员，聊天与状态实时同步。'
@@ -918,34 +1079,76 @@ export default function TeamPanel() {
           </p>
         )}
 
-        <div className="set-group">成员（{memberIds.length + 1}）</div>
-        <div className="member">
-          <div className="ava">队</div>
-          <div>
-            <b>{displayName(collab.profiles, CAPTAIN_ID)}
-              {team.role === 'captain' ? '（我）' : ''} · 队长</b>
-            <small>{profileLine(CAPTAIN_ID)}</small>
-          </div>
+        <div className="set-group">
+          房间席位（{memberIds.length + 1}/{MAX_TEAM_SLOTS} 五排）
+          {allReady ? ' · 全员已准备，可以开始分派' : ''}
         </div>
-        {memberIds.length === 0 && (
-          <p className="mp-intro">
-            {team.role === 'captain'
-              ? '还没有成员加入，把邀请码和你的局域网地址发给队友。'
-              : '队长机还没返回成员名单，同步中…'}
-          </p>
-        )}
-        {memberIds.map((m) => (
-          <div className="member" key={m}>
-            <div className="ava guest">
-              {displayName(collab.profiles, m).slice(0, 1).toUpperCase()}
+        <div className="team-slots">
+          {slots.map((id, i) => id === null ? (
+            <div className="team-slot empty" key={`empty-${i}`}>
+              <div className="ava guest">?</div>
+              <b>空位</b>
+              <small>发房间码邀请好友</small>
+              <button className="chip-btn" onClick={() => {
+                void copyText(inviteText()).then((ok) => s.showNotice(
+                  ok ? '邀请已复制，发给好友即可' : `房间码 ${team.code}`));
+              }}>复制邀请</button>
             </div>
-            <div>
-              <b>{displayName(collab.profiles, m)}
-                {m === team.memberId ? '（我）' : ''}</b>
-              <small>{profileLine(m)}</small>
+          ) : (
+            <div className={`team-slot${collab.ready[id] ? ' ready' : ''}`}
+              key={id}>
+              <div className="ava">
+                {displayName(collab.profiles, id).slice(0, 1).toUpperCase()}
+              </div>
+              <b>{displayName(collab.profiles, id)}
+                {id === CAPTAIN_ID ? ' · 队长' : ''}
+                {id === myId ? '（我）' : ''}</b>
+              <small>
+                {(id === myId || isOnline(collab.profiles, id, nowTick))
+                  ? '● 在线' : '○ 离线'}
+                {' · '}{collab.ready[id] ? '已准备' : '未准备'}
+              </small>
+              <small>{profileLine(id)}</small>
+              {team.role === 'captain' && id !== CAPTAIN_ID && (
+                <button className="chip-btn" onClick={() => void roomAction(
+                  'kick', { memberId: id },
+                  `已把 ${displayName(collab.profiles, id)} 移出房间`)}>
+                  移出</button>
+              )}
             </div>
+          ))}
+        </div>
+        <div style={{ display: 'flex', gap: 8, marginTop: 10, flexWrap: 'wrap' }}>
+          <button className="btn primary" onClick={() => void roomAction(
+            'ready', { ready: !collab.ready[myId] },
+            collab.ready[myId] ? '已取消准备' : '已准备')}>
+            {collab.ready[myId] ? '取消准备' : '准备'}</button>
+          {team.role === 'captain' && !collab.dissolved && (
+            <button className="btn-line mp-del" onClick={() => void roomAction(
+              'dissolve', {}, '房间已解散，团队对话变灰')}>
+              解散房间</button>
+          )}
+          {team.role === 'captain' && collab.dissolved && (
+            <button className="btn primary" onClick={() => void roomAction(
+              'reopen', {}, '房间已重新打开，队友上线自动恢复')}>
+              重新开房</button>
+          )}
+        </div>
+        {team.role === 'captain' && (
+          <div style={{ display: 'flex', gap: 8, marginTop: 8 }}>
+            <input className="team-input"
+              style={{ marginTop: 0, flex: 1, minWidth: 0 }}
+              value={announceText} placeholder="队长公告（全队可见）"
+              onChange={(e) => setAnnounceText(e.target.value)} />
+            <button className="btn-line" disabled={!announceText.trim()}
+              onClick={() => {
+                void roomAction('announce', { text: announceText.trim() },
+                  '公告已发布');
+                setAnnounceText('');
+              }}>发公告</button>
           </div>
-        ))}
+        )}
+        {friendsBlock}
         <div style={{ display: 'flex', gap: 8, marginTop: 10 }}>
           <input
             className="team-input" style={{ marginTop: 0, flex: 1, minWidth: 0 }}
@@ -992,6 +1195,18 @@ export default function TeamPanel() {
                 ))}
               </select>
             </div>
+            <div className="mp-field">
+              <label>把已有子对话分给队友（可选）</label>
+              <select aria-label="已有子对话" value={existingChildId}
+                onChange={(e) => setExistingChildId(e.target.value)}>
+                <option value="">新建子对话分派</option>
+                {s.sessions.filter((x) => x.parent
+                  && x.parent === (parentSessionId || s.activeId))
+                  .map((x) => (
+                    <option key={x.id} value={x.id}>{x.title}</option>
+                  ))}
+              </select>
+            </div>
             <div style={{ display: 'flex', gap: 8, marginTop: 8 }}>
               <input
                 className="team-input" style={{ marginTop: 0, flex: 1, minWidth: 0 }}
@@ -1036,6 +1251,23 @@ export default function TeamPanel() {
         )}
         {topTasks.map((t) => renderTask(t, 0))}
 
+        <div className="set-group">协作流程（队长可看全队动态）</div>
+        <div className="team-flow">
+          {flow.length === 0 && <p className="mp-intro">暂无动态</p>}
+          {flow.map((ev) => (
+            <p key={ev.seq} className="mp-intro" style={{ margin: '2px 0' }}>
+              {ev.at ? new Date(ev.at).toLocaleTimeString('zh-CN') : ''}
+              {' '}{displayName(collab.profiles, ev.memberId || '')}
+              {' · '}{{ join: '进房', chat: '聊天', task: '分派任务',
+                subtask: '建子任务', 'task-status': '更新任务状态',
+                ready: '准备状态', dissolve: '解散房间', reopen: '重新开房',
+                takeover: '接管任务', kick: '移出队员', announce: '发公告',
+                snapshot: '发布镜像', 'member-snapshot': '发布工作区',
+                profile: '更新资料/模型', transfer: '转让队长',
+                'transfer-accept': '接任队长' }[ev.type] ?? ev.type}
+            </p>
+          ))}
+        </div>
         <div className="set-group">队伍聊天</div>
         <div className="team-chat">
           {chatMsgs.length === 0 && (
@@ -1173,18 +1405,21 @@ export default function TeamPanel() {
 
   return (
     <div>
+      {pageHead}
       <p className="mp-intro">
-        局域网组队 · 队长权威 · 同一 WiFi 下免安装，成员凭邀请码加入并镜像队长工作区。
+        游戏房间式组队：队长开房拿房间码，好友凭房间码进房（五排），
+        各用各的模型，队长把子对话分给队友，队友只能控制自己的任务。
       </p>
+      {friendsBlock}
       <div className="team-tabs">
         <button
           className={tab === 'create' ? 'on' : ''} disabled={busy}
           onClick={() => { setTab('create'); setError(null); }}
-        >创建团队（我是队长）</button>
+        >创建房间（我是队长）</button>
         <button
           className={tab === 'join' ? 'on' : ''} disabled={busy}
           onClick={() => { setTab('join'); setError(null); }}
-        >加入团队</button>
+        >加入房间</button>
       </div>
       {tab === 'create' ? (
         <>
@@ -1200,7 +1435,7 @@ export default function TeamPanel() {
           <button
             className="btn primary" style={{ width: '100%' }} disabled={busy}
             onClick={() => void create()}
-          >{busy ? busyLabel : '创建并生成邀请码'}</button>
+          >{busy ? busyLabel : '创建房间并生成房间码'}</button>
         </>
       ) : (
         <>
@@ -1215,7 +1450,7 @@ export default function TeamPanel() {
             />
           </div>
           <div className="mp-field">
-            <label>邀请码</label>
+            <label>房间码</label>
             <input
               value={joinCode} maxLength={6} inputMode="numeric"
               placeholder="队长给的 6 位邀请码"
@@ -1230,7 +1465,7 @@ export default function TeamPanel() {
           <button
             className="btn primary" style={{ width: '100%' }} disabled={busy}
             onClick={() => void join()}
-          >{busy ? busyLabel : '加入并拉取镜像'}</button>
+          >{busy ? busyLabel : '加入房间'}</button>
         </>
       )}
     </div>

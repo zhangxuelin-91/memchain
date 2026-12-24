@@ -13,11 +13,16 @@ import {
   extractTgzTextFiles, inspectBundleFiles, packFilesToTgz,
 } from '../lib/pluginBundle';
 import type { McpServer, PluginInfo, SkillInfo } from '../lib/types';
-import { useAppStore } from '../store/useAppStore';
+import { domainName } from '../lib/domains';
+import { useActiveSession, useAppStore } from '../store/useAppStore';
+import { useDeliverables } from './Deliverables';
+import { DomainGrid } from './DomainPicker';
+import MultiPanel from './MultiPanel';
 import PluginClientView from './PluginClientView';
 import {
-  IconBot, IconChain, IconChevronD, IconChevronU, IconClose, IconLayers,
-  IconLayout, IconPlugin, IconRefresh, IconScope, IconSearch,
+  IconBot, IconChain, IconChevronD, IconChevronR, IconChevronU, IconClose,
+  IconEdit, IconFile, IconLayers, IconLayout, IconMic, IconPlugin,
+  IconRefresh, IconScope, IconShield, IconTeam,
 } from './icons';
 
 const errText = (e: unknown) =>
@@ -28,11 +33,13 @@ type Tab = 'plugins' | 'skills' | 'mcp';
 type AddMode = 'npm' | 'git' | 'local' | 'tarball';
 interface PageSignal { nonce: number; kind: 'refresh' | 'add' | 'discover'; mode?: AddMode }
 
-/** 左栏「插件」= 全页（仿 DSH 截图，非弹窗）：页眉刷新/添加插件、
- * 内置插件配置、实验性插件开关、已安装/发现/添加。设置→连接器
- * 内嵌时 page=false，只显示原管理区。实验性开关都真生效：
- * 语音输入=输入框麦克风显隐，插件索引=发现页显隐，
- * 自动授权审查=审批策略，记忆预取=SLC 预取偏好。 */
+/** 左栏「插件」= 全页（非弹窗）：页眉刷新/添加插件、忆链内置功能、
+ * 功能开关、已安装/发现/添加。设置→连接器内嵌时 page=false，
+ * 只显示原管理区。内置区只列忆链自己的功能：点行真跳转
+ * （控制台/右栏）或页内展开真面板（领域/团队/多智能体/记错本），
+ * 不开设置弹窗；开关只留真生效的（自动沉淀=提炼门控、
+ * 语音=麦克风显隐、审批=发送前门控、插件索引=发现页显隐）。
+ * 记忆预取等后端未开放手调的偏好不在这里冒充开关。 */
 export default function PluginsPanel({ page = false }: { page?: boolean }) {
   const s = useAppStore();
   const offline = s.conn !== 'online';
@@ -66,35 +73,13 @@ export default function PluginsPanel({ page = false }: { page?: boolean }) {
     </div>
   );
   if (!page) return body;
-  const builtin: [React.ReactNode, string, string, () => void][] = [
-    [IconBot, '子智能体', '设置子智能体的递归层级、数量和模型。',
-      () => s.setPanel('multi')],
-    [IconSearch, '网页搜索与获取', '选择网页搜索与网页获取使用的提供方（尚未开放，设置里有说明）。',
-      () => { s.setSettingsSection('general'); s.setSettingsOpen(true); }],
-    [IconRefresh, 'Agent 循环', '控制 Agent 派发工具调用的方式。',
-      () => { s.setSettingsSection('general'); s.setSettingsOpen(true); }],
-    [IconChain, '终端', '限制每条命令最多能跑多久、最多输出多少内容，及文件权限档位。',
-      () => { s.setSettingsSection('permissions'); s.setSettingsOpen(true); }],
-  ];
-  const experimental: [React.ReactNode, string, string, boolean, () => void][] = [
-    [IconScope, '语音输入', '在本机录音转写填入输入框；关掉后输入框不再显示麦克风。',
-      s.prefs.voiceInput, () => s.setPref('voiceInput', !s.prefs.voiceInput)],
-    [IconPlugin, '自定义插件索引', '在插件页添加“发现”标签页，从插件索引中浏览和安装插件。',
-      s.prefs.pluginIndex, () => s.setPref('pluginIndex', !s.prefs.pluginIndex)],
-    [IconLayers, '自动授权审查', '每次工具调用前先审查：敏感操作弹审批卡，获准的调用立即运行。',
-      s.prefs.approval === 'ask',
-      () => s.setPref('approval', s.prefs.approval === 'ask' ? 'never' : 'ask')],
-    [IconChain, '记忆预取', 'SLC 沿 TAG 因果链预取相邻记忆，上下文压力大时先降级低优先级。',
-      s.prefs.memoryPrefetch,
-      () => s.setPref('memoryPrefetch', !s.prefs.memoryPrefetch)],
-  ];
   return (
     <div className="plug-page-wrap">
       <div className="plug-page-inner">
         <div className="plug-head">
           <div>
             <h1>插件</h1>
-            <p>安装、启用和配置插件</p>
+            <p>忆链内置功能、功能开关与外部插件，都在本页直接用</p>
           </div>
           <div className="plug-head-actions">
             <button className="plug-refresh" onClick={() => fire('refresh')}>
@@ -129,38 +114,38 @@ export default function PluginsPanel({ page = false }: { page?: boolean }) {
             </div>
           </div>
         </div>
+        <BuiltinSection />
         <section className="plug-sec">
-          <div className="plug-sec-head"><h2>内置插件配置</h2></div>
-          {builtin.map(([icon, name, desc, go]) => (
-            <button key={name} className="plug-row" onClick={go}>
-              <span className="plug-ic">{icon}</span>
-              <span className="plug-row-main">
-                <span className="plug-row-name">{name}</span>
-                <span className="plug-row-desc">{desc}</span>
-              </span>
-            </button>
-          ))}
-        </section>
-        <section className="plug-sec">
-          <div className="plug-sec-head">
-            <h2>实验性插件</h2>
-            <button className="more" onClick={() => fire('discover')}>
-              更多 ›
-            </button>
+          <div className="plug-sec-head"><h2>功能开关</h2>
+            <span className="plug-sec-note">拨动立即生效，不用保存</span>
           </div>
-          {experimental.map(([icon, name, desc, on, toggle]) => (
-            <div key={name} className="plug-row">
-              <span className="plug-ic">{icon}</span>
-              <span className="plug-row-main">
-                <span className="plug-row-name">{name}
-                  <span className="plug-exp">实验性</span></span>
-                <span className="plug-row-desc">{desc}</span>
-              </span>
-              <button role="switch" aria-checked={on}
-                aria-label={`${on ? '关闭' : '开启'}${name}`}
-                className={`switch${on ? ' on' : ''}`} onClick={toggle} />
-            </div>
-          ))}
+          {([
+            [IconLayers, '自动沉淀记忆点',
+              '每轮对话后自动提炼关键点打 TAG 进分层记忆；关掉后不再自动提炼，手动压缩仍可用。',
+              s.prefs.memoryWrite,
+              () => s.setPref('memoryWrite', !s.prefs.memoryWrite)],
+            [IconShield, '敏感操作审批',
+              '工作区权限档下，发送含删除/运行/修改文件等敏感意图前先弹审批卡确认；完全权限档不逐项询问。',
+              s.prefs.approval === 'ask',
+              () => s.setPref('approval',
+                s.prefs.approval === 'ask' ? 'never' : 'ask')],
+            [IconPlugin, '插件发现索引',
+              '在本页下方显示「发现」标签，从社区索引浏览安装外部插件；关掉后只剩已安装与添加。',
+              s.prefs.pluginIndex,
+              () => s.setPref('pluginIndex', !s.prefs.pluginIndex)],
+          ] as [React.ReactNode, string, string, boolean, () => void][])
+            .map(([icon, name, desc, on, toggle]) => (
+              <div key={name} className="plug-row">
+                <span className="plug-ic">{icon}</span>
+                <span className="plug-row-main">
+                  <span className="plug-row-name">{name}</span>
+                  <span className="plug-row-desc">{desc}</span>
+                </span>
+                <button role="switch" aria-checked={on}
+                  aria-label={`${on ? '关闭' : '开启'}${name}`}
+                  className={`switch${on ? ' on' : ''}`} onClick={toggle} />
+              </div>
+            ))}
         </section>
         <section className="plug-sec">
           <div className="plug-sec-head"><h2>已安装插件</h2></div>
@@ -168,6 +153,175 @@ export default function PluginsPanel({ page = false }: { page?: boolean }) {
         </section>
       </div>
     </div>
+  );
+}
+
+
+// 忆链内置功能区（全页专用）：每行状态取自 store 真数据，
+// 动作要么真跳转（链式控制台全屏 / 右栏页签），要么页内
+// 展开真面板（领域网格、团队房间、多智能体、记错本、SLC
+// 分层占用），语音行是真开关。不开设置弹窗、不摆假入口。
+type BuiltinId = 'memory' | 'mistakes' | 'domains' | 'team' | 'multi';
+function BuiltinSection() {
+  const s = useAppStore();
+  const session = useActiveSession();
+  const files = useDeliverables();
+  const [open, setOpen] = useState<BuiltinId | null>(null);
+  const nodes = session?.nodes ?? [];
+  const mistakes = nodes.filter((n) => n.mistake || n.kind.includes('记错'));
+  const toggle = (id: BuiltinId) => setOpen((v) => (v === id ? null : id));
+  const goRight = (tab: 'memory' | 'files') => {
+    s.setRightTab(tab);
+    s.setPanel(null);
+  };
+  const row = (
+    id: BuiltinId | null, icon: React.ReactNode, name: string,
+    desc: string, status: string, onClick: () => void,
+  ) => (
+    <button
+      key={name} className="plug-row" onClick={onClick}
+      aria-expanded={id ? open === id : undefined}
+    >
+      <span className="plug-ic">{icon}</span>
+      <span className="plug-row-main">
+        <span className="plug-row-name">{name}
+          <span className="plug-status">{status}</span></span>
+        <span className="plug-row-desc">{desc}</span>
+      </span>
+      <span className="plug-chev" aria-hidden>
+        {id && open === id ? IconChevronU : IconChevronR}
+      </span>
+    </button>
+  );
+  const slcTotal = (s.slc?.layers ?? []).reduce((n, l) => n + l.count, 0);
+  return (
+    <section className="plug-sec">
+      <div className="plug-sec-head"><h2>忆链内置功能</h2>
+        <span className="plug-sec-note">随软件提供，点开直接用</span>
+      </div>
+      {row(null, IconChain, '链式记忆控制台',
+        '石堆树状看当前对话的记忆链：回放、快照、记错本都在里面（Alt 单击对话也可进）。',
+        session ? `当前对话 ${nodes.length} 个记忆节点` : '未选对话',
+        () => s.setConsoleOpen(true))}
+      {row('memory', IconLayers, 'TAG + RAG + SLC 分层记忆',
+        '关键点打 TAG、语义召回走 RAG、SLC 按优先级分层装进上下文预算，换模型不换记忆。',
+        s.slc ? `共 ${slcTotal} 个节点` : '占用读取中',
+        () => toggle('memory'))}
+      {open === 'memory' && (
+        <div className="plug-expand">
+          {s.slc ? (
+            <>
+              <div className="plug-slc">
+                {s.slc.layers.map((l) => (
+                  <div className="plug-slc-row" key={l.layer}>
+                    <span className="plug-slc-layer">{l.layer}</span>
+                    <span className="plug-slc-bar" aria-hidden>
+                      <i style={{
+                        width: `${slcTotal
+                          ? Math.max(2, (l.count / slcTotal) * 100) : 0}%`,
+                      }} />
+                    </span>
+                    <span className="plug-slc-num">
+                      {l.count} 个 · {(l.bytes / 1024).toFixed(1)} KB
+                    </span>
+                  </div>
+                ))}
+              </div>
+              <p className="mp-intro">
+                SLC 工作预算 {(s.slc.budgetTokens / 10000).toFixed(0)} 万
+                token；上下文压力大时先降级低优先级节点，原始事件流只追加不删。
+              </p>
+            </>
+          ) : (
+            <p className="mp-intro">
+              {s.conn === 'online'
+                ? 'SLC 占用还没读回来，稍等或点页眉刷新。'
+                : '本地服务未连接，连上后这里显示各层真实占用。'}
+            </p>
+          )}
+          <div className="plug-expand-actions">
+            <button className="btn-line" onClick={() => goRight('memory')}>
+              打开右栏记忆
+            </button>
+            <button className="btn-line" onClick={() => s.setConsoleOpen(true)}>
+              打开链式控制台
+            </button>
+          </div>
+        </div>
+      )}
+      {row('mistakes', IconEdit, '记错本',
+        '曾记错又被纠正的记忆点单独收在这里，推理时会避开旧错误。',
+        session ? `当前对话 ${mistakes.length} 条` : '未选对话',
+        () => toggle('mistakes'))}
+      {open === 'mistakes' && (
+        <div className="plug-expand">
+          {!session ? (
+            <p className="mp-intro">先在左栏选中一个对话，这里列它的记错条目。</p>
+          ) : mistakes.length === 0 ? (
+            <p className="mp-intro">
+              当前对话还没有记错条目；对话中纠正过的错误会自动收进记错本。
+            </p>
+          ) : mistakes.map((n) => (
+            <div className="plug-mistake" key={n.id}>
+              <b>{n.title}</b>
+              {n.body && <p>{n.body}</p>}
+            </div>
+          ))}
+          <div className="plug-expand-actions">
+            <button className="btn-line" onClick={() => s.setConsoleOpen(true)}>
+              在控制台打开记错本页签
+            </button>
+          </div>
+        </div>
+      )}
+      {row('domains', IconScope, '领域知识库',
+        '选最多 2 个领域，对话时从对应行业知识库检索条目注入推理链。',
+        s.domains.length
+          ? `已选 ${s.domains.map(domainName).join('、')}` : '未选领域',
+        () => toggle('domains'))}
+      {open === 'domains' && (
+        <div className="plug-expand">
+          <DomainGrid value={s.domains} onChange={s.setDomains} />
+          <p className="mp-intro">
+            点选立即保存，下一次发送就按新领域检索注入；再点已选领域取消。
+          </p>
+        </div>
+      )}
+      {row('team', IconTeam, '团队房间',
+        '局域网组队：队长建房拆子对话分派，队员各用自己的模型，记忆与进度实时同步。',
+        s.team
+          ? (s.team.role === 'captain' ? '已建房（队长）' : '已加入房间')
+          : '未组队',
+        () => s.setPanel('team'))}
+      {row('multi', IconBot, '多智能体协同',
+        '最多 3 个模型（主 + 两副）商讨或分方向推理，主智能体汇总，时长到或收敛即停。',
+        s.multi.enabled
+          ? `已开启 · 商讨上限 ${s.multi.durationMin} 分钟` : '未开启',
+        () => toggle('multi'))}
+      {open === 'multi' && (
+        <div className="plug-expand"><MultiPanel /></div>
+      )}
+      <div className="plug-row">
+        <span className="plug-ic">{IconMic}</span>
+        <span className="plug-row-main">
+          <span className="plug-row-name">语音输入
+            <span className="plug-status">
+              {s.prefs.voiceInput ? '已开启' : '已关闭'}
+            </span></span>
+          <span className="plug-row-desc">
+            输入框麦克风录音转写、带上下文热词填入输入框；关掉后输入框不再显示麦克风。
+          </span>
+        </span>
+        <button role="switch" aria-checked={s.prefs.voiceInput}
+          aria-label={`${s.prefs.voiceInput ? '关闭' : '开启'}语音输入`}
+          className={`switch${s.prefs.voiceInput ? ' on' : ''}`}
+          onClick={() => s.setPref('voiceInput', !s.prefs.voiceInput)} />
+      </div>
+      {row(null, IconFile, '文件交付',
+        '当前对话（含子对话）交付的文件在右栏「文件」和对话底部横条，点开选打开方式。',
+        session ? `当前对话 ${files.length} 个文件` : '未选对话',
+        () => goRight('files'))}
+    </section>
   );
 }
 

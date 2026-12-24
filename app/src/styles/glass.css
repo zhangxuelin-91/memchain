@@ -129,3 +129,21 @@ input,select,textarea{border-color:var(--glass-line)}
 @media (max-width:1080px){
   #right.open{display:flex}
 }
+
+/* ---------- 磨砂玻璃更广泛覆盖 ---------- */
+.bubble,.msg .card,pre,code,.md-table-wrap,blockquote{
+  background:var(--glass-chip);border-color:var(--glass-line);
+  box-shadow:inset 0 1px 0 var(--glass-hi)}
+pre{-webkit-backdrop-filter:blur(14px) saturate(1.4);backdrop-filter:blur(14px) saturate(1.4)}
+.set-row,.plug-row,.team-slot,.task-item,.member,.plug-card,.node .card,
+.traj-item,.scope .row,.provider-card,.account-card{
+  background:var(--glass-chip);border-color:var(--glass-line);
+  box-shadow:inset 0 1px 0 var(--glass-hi)}
+input,select,textarea{background:var(--glass-chip);
+  -webkit-backdrop-filter:blur(12px) saturate(1.4);backdrop-filter:blur(12px) saturate(1.4)}
+#graphWrap,#graphSide,.console-head,.console-side,.team-page-wrap{
+  background:transparent}
+#graphSide,.console-side{background:var(--glass);
+  -webkit-backdrop-filter:blur(22px) saturate(1.6);backdrop-filter:blur(22px) saturate(1.6)}
+.tagchip,.ts-chip,.chip{background:var(--glass-chip);border:1px solid var(--glass-line)}
+::-webkit-scrollbar-thumb{background:color-mix(in srgb,var(--ink) 22%,transparent);border-radius:99px}

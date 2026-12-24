@@ -84,6 +84,7 @@ pub struct FileEntry {
     pub name: String,
     pub is_dir: bool,
     pub size: u64,
+    pub mtime_ms: i64,
 }
 
 /// 沙箱：一个权限档 + 一个 workspace 根目录。
@@ -174,7 +175,10 @@ impl Sandbox {
             entries.push(FileEntry {
                 name: entry.file_name().to_string_lossy().into_owned(),
                 is_dir: meta.as_ref().map(|m| m.is_dir()).unwrap_or(false),
-                size: meta.map(|m| m.len()).unwrap_or(0),
+                size: meta.as_ref().map(|m| m.len()).unwrap_or(0),
+                mtime_ms: meta.and_then(|m| m.modified().ok())
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_millis() as i64).unwrap_or(0),
             });
         }
         entries.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.cmp(&b.name)));

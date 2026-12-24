@@ -12,7 +12,7 @@
 #right h3 .live i{width:7px;height:7px;border-radius:50%;background:var(--ink);animation:blink 1.6s infinite}
 .chain{margin-top:18px;position:relative}
 .chain::before{content:"";position:absolute;left:10px;top:14px;bottom:14px;width:2px;background:repeating-linear-gradient(var(--line2) 0 6px,transparent 6px 12px)}
-.node{position:relative;padding:0 0 18px 36px;cursor:pointer}
+.node{position:relative;padding:0 0 14px 30px;cursor:pointer}
 .node .pt{position:absolute;left:3px;top:3px;width:16px;height:16px;border-radius:50%;border:3px solid var(--ink);background:var(--panel);transition:.2s;z-index:1}
 .node:hover .pt,.node.sel .pt{background:var(--ink)}
 .node .card{border:1px solid var(--line);border-radius:14px;padding:11px 13px;background:var(--panel2);transition:.2s}
@@ -121,7 +121,7 @@
 }
 /* v45: 右栏记忆树形缩进连接线 */
 #chain .node{position:relative}
-#chain .node.tree-kid::before{content:'';position:absolute;left:-13px;top:0;width:11px;height:22px;border-left:1.5px solid var(--line2);border-bottom:1.5px solid var(--line2);border-bottom-left-radius:8px}
+/* TAG 卡片统一左对齐，不按层级错开缩进（横向空间优先） */
 .gedge{stroke:var(--line2);stroke-width:1.8;fill:none;marker-end:url(#mcArrow)}
 .graph-composer button{padding:11px 16px;border-radius:11px;border:none;background:var(--ink);color:var(--bg);font-weight:750;cursor:pointer;white-space:nowrap}
 .graph-composer button:disabled{opacity:.5}
@@ -276,3 +276,16 @@
 .multi-item .mtitle{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-weight:650}
 .multi-item .mkind{flex:none;font-size:11.5px;color:var(--muted);white-space:nowrap}
 .tnode.multi{border-style:dashed}
+
+/* 石堆式不单调：分类色晕染玻璃卡 + 形状区分 */
+.tnode{background:linear-gradient(135deg,color-mix(in srgb,var(--kind,#888) 16%,var(--panel)),color-mix(in srgb,var(--panel) 72%,transparent));
+  border-color:color-mix(in srgb,var(--kind,#888) 45%,var(--line));
+  box-shadow:inset 0 1px 0 var(--glass-hi,transparent),0 6px 18px rgba(16,16,19,.08);
+  -webkit-backdrop-filter:blur(12px) saturate(1.4);backdrop-filter:blur(12px) saturate(1.4)}
+.tnode::before{content:'';position:absolute;left:0;top:10px;bottom:10px;width:4px;border-radius:99px;background:var(--kind,#888)}
+.tnode.c-origin,.tnode.c-goal{border-radius:99px}
+.tnode.c-break{border-width:2px;box-shadow:0 8px 24px color-mix(in srgb,var(--kind) 35%,transparent),inset 0 1px 0 var(--glass-hi,transparent)}
+.tnode.c-intent{border-style:dashed}
+.tnode.c-mistake{border-color:#d64545}
+.gedge{opacity:.55}
+.tree-guide line{stroke-dasharray:2 8;opacity:.7}

@@ -183,7 +183,6 @@ export function MemoryTree({ nodes, selectedId, onSelect }: MemoryTreeProps) {
             key={n.id} role="button" tabIndex={0} data-node-id={n.id}
             aria-label={`记忆节点 ${n.title}`}
             className={`node${depth > 0 ? ' tree-kid' : ''}${n.id === selectedId ? ' sel' : ''}${path.has(n.id) && n.id !== selectedId ? ' on-path' : ''}`}
-            style={{ marginLeft: Math.min(depth, 8) * 20 }}
             onClick={() => onSelect?.(n.id)}
             onKeyDown={(e) => {
               if (e.key === 'Enter' || e.key === ' ') {
@@ -247,7 +246,7 @@ export function SemanticEditBox({
   models, disabled = false, selectedTitle, onSubmit,
 }: SemanticEditBoxProps) {
   const [text, setText] = useState('');
-  const [modelId, setModelId] = useState<string>('');
+  const [modelId, setModelId] = useState<string>('__local__');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const submit = async () => {
@@ -256,7 +255,7 @@ export function SemanticEditBox({
     setBusy(true);
     setError(null);
     try {
-      if ((await onSubmit?.(v, modelId || null)) !== false) setText('');
+      if ((await onSubmit?.(v, modelId === '__local__' ? null : modelId || null)) !== false) setText('');
       else setError('语义修改没成功，指令保留在框里，改一下再试。');
     } catch (e) {
       setError(`语义修改没成功：${e instanceof Error ? e.message : String(e)}，指令已保留。`);
@@ -274,7 +273,7 @@ export function SemanticEditBox({
         title="选择模型做语义修改" value={modelId} disabled={disabled || busy}
         onChange={(e) => setModelId(e.target.value)}
       >
-        <option value="">本地规则</option>
+        <option value="__local__">本地规则（不用模型）</option>
         {modelId && !models.some((m) => m.id === modelId) && (
           <option value={modelId}>{modelId}（已不可用，换一个）</option>
         )}
@@ -612,7 +611,7 @@ export function layoutNodes(
   return new Map([...placed.values()].map((q) => [q.id, { x: q.cx, y: q.cy }]));
 }
 
-interface EdgeSpec { id: string; d: string; onPath: boolean; dim: boolean }
+interface EdgeSpec { id: string; d: string; onPath: boolean; dim: boolean; color: string; width: number }
 
 /** 连线层 + 层级参考线：与卡片同坐标系，memo 后平移缩放不重绘 */
 const EdgeLayer = memo(function EdgeLayer({ edges, bounds, dir, maxDepth }: {
@@ -648,7 +647,8 @@ const EdgeLayer = memo(function EdgeLayer({ edges, bounds, dir, maxDepth }: {
         <path
           key={e.id}
           className={`gedge${e.onPath ? ' on-path' : ''}${e.dim ? ' dim' : ''}`}
-          d={e.d}
+          d={e.d} stroke={e.onPath ? undefined : e.color}
+          strokeWidth={e.onPath ? undefined : e.width}
         />
       ))}
     </svg>
@@ -682,6 +682,7 @@ const NodeCard = memo(function NodeCard(props: {
       style={{
         width: CARD_W, height: CARD_H,
         transform: `translate(${props.x}px, ${props.y}px)`,
+        ['--kind' as string]: color,
       }}
       onDoubleClick={() => { if (props.hasKids) props.onToggle(n.id); }}
       onKeyDown={(e) => {
@@ -1062,6 +1063,8 @@ export function GraphCanvas({
       }
       out.push({
         id: n.id, d, onPath,
+        color: KIND_COLOR[kindClass(n)].c,
+        width: 1.2 + Math.min(100, n.score ?? 50) / 55,
         dim: (!!selectedId || !!multiSelectedIds?.size) && !onPath,
       });
     }

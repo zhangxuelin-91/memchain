@@ -221,6 +221,10 @@ export interface AppState {
   panel: SidePanel | null;
   multi: MultiConfig;
   team: TeamState | null;
+  /** 房间已解散：团队任务对话变灰（TeamPanel 同步） */
+  teamDissolved: boolean;
+  teamTaskSessionIds: string[];
+  setTeamRoomState: (dissolved: boolean, ids: string[]) => void;
   /** 每对话 MCP/Skill 作用域（本机保存，右键菜单设置、右栏展示） */
   scopes: ScopeMap;
   /** 多对话记忆共享组（sidecar kv 为真源，启动拉取） */
@@ -627,6 +631,9 @@ export const useAppStore = create<AppState>()((set, get) => {
     panel: null,
     multi: loadMulti(),
     team: lsJson<TeamState>(LS.team),
+    teamDissolved: false,
+    teamTaskSessionIds: [],
+    setTeamRoomState: (dissolved, ids) => set({ teamDissolved: dissolved, teamTaskSessionIds: ids }),
     scopes: loadScopes(),
     shareGroups: [],
     descendantSummaryOff: [],
@@ -1102,7 +1109,7 @@ export const useAppStore = create<AppState>()((set, get) => {
       try {
         const r = await api.semanticEdit({
           instruction, nodeId: st.selectedNodeId, sessionId: sid,
-          slot: slot ?? st.modelId,
+          slot: slot ?? null,
         });
         const nodes = await api.listNodes(sid).catch(() => null);
         patchLocal(sid, (s) => ({

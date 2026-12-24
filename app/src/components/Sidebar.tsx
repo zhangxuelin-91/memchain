@@ -20,6 +20,8 @@ export interface SidebarProps {
   userName?: string;
   userSub?: string;
   teamActive?: boolean;
+  /** 房间解散后变灰的团队任务对话 id */
+  greySessionIds?: string[];
   onNew?: () => void;
   onSelect?: (id: string) => void;
   onOpenPanel?: (panel: 'team' | 'plugins' | 'multi') => void;
@@ -73,7 +75,7 @@ interface Row { s: Session; depth: number; kids: number }
 export default function Sidebar({
   sessions, activeId, loading = false, offline = false,
   userName = '未登录', userSub = '本地模式 · 数据在本机',
-  teamActive = false, onNew, onSelect, onOpenPanel, onOpenSettings, onContextMenu, onAltSelect,
+  teamActive = false, greySessionIds = [], onNew, onSelect, onOpenPanel, onOpenSettings, onContextMenu, onAltSelect,
   selectedIds = [], onSelectionChange, onShareSelected, shareBadgeOf,
   drawerOpen = false, generatingId = null, accountEmail = null, onAvatarAction,
 }: SidebarProps) {
@@ -320,7 +322,7 @@ export default function Sidebar({
             return (
               <div
                 key={s.id}
-                className={`sessrow${depth > 0 ? ' child' : ''}${s.id === activeId ? ' active' : ''}${selected.has(s.id) ? ' multi-sel' : ''}`}
+                className={`sessrow${depth > 0 ? ' child' : ''}${s.id === activeId ? ' active' : ''}${selected.has(s.id) ? ' multi-sel' : ''}${greySessionIds.includes(s.id) ? ' team-grey' : ''}`}
                 style={depth > 1 ? { marginLeft: 18 + (depth - 1) * 14 } : undefined}
                 onClick={(e) => {
                   if (e.ctrlKey || e.metaKey || e.shiftKey) {

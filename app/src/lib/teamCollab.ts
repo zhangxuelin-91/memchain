@@ -57,7 +57,11 @@ export interface TeamCollabState {
     fromMemberId: string; captainUrl: string; code: string; seq: number;
   } | null;
   lastSeq: number;
+  ready: Record<string, boolean>;
+  dissolved: boolean;
+  announcement: string;
 }
+export const MAX_TEAM_SLOTS = 5;
 
 const obj = (v: unknown): Record<string, unknown> =>
   (v && typeof v === 'object' && !Array.isArray(v)
@@ -100,6 +104,7 @@ export function reduceTeamEvents(events: TeamEvent[]): TeamCollabState {
     captainSnapshot: null, captainSnapshotSeq: 0,
     memberSnapshots: {}, pendingTransfer: null,
     transferAccept: null, lastSeq: 0,
+    ready: {}, dissolved: false, announcement: '',
   };
   const taskById = new Map<string, TeamTask>();
   const chatIds = new Set<string>();
@@ -205,6 +210,34 @@ export function reduceTeamEvents(events: TeamEvent[]): TeamCollabState {
         }
         break;
       }
+      case 'ready':
+        if (from) st.ready[from] = p.ready !== false;
+        break;
+      case 'dissolve':
+        if (from === CAPTAIN_ID) st.dissolved = true;
+        break;
+      case 'reopen':
+        if (from === CAPTAIN_ID) st.dissolved = false;
+        break;
+      case 'announce':
+        if (from === CAPTAIN_ID) st.announcement = str(p.text);
+        break;
+      case 'takeover': {
+        if (from !== CAPTAIN_ID) break;
+        const task = taskById.get(str(p.taskId));
+        if (task) {
+          task.assignee = CAPTAIN_ID;
+          if (task.status === 'done') task.status = 'doing';
+        }
+        break;
+      }
+      case 'kick': {
+        if (from !== CAPTAIN_ID) break;
+        const who = str(p.memberId);
+        st.members = st.members.filter((m) => m !== who);
+        delete st.ready[who];
+        break;
+      }
       default:
         break;
     }
@@ -246,3 +279,25 @@ export function profileSignature(p: {
 export const TASK_STATUS_LABEL: Record<TeamTaskStatus, string> = {
   todo: '待做', doing: '进行中', done: '已完成',
 };
+
+export interface TeamFriend {
+  id: string; name: string; address: string; memberId: string;
+}
+const FRIENDS_KEY = 'memchain-team-friends';
+export function loadFriends(): TeamFriend[] {
+  try {
+    const raw = JSON.parse(localStorage.getItem(FRIENDS_KEY) || '[]');
+    return Array.isArray(raw) ? raw.filter((f) => f && f.name) : [];
+  } catch { return []; }
+}
+export function saveFriends(friends: TeamFriend[]) {
+  try { localStorage.setItem(FRIENDS_KEY, JSON.stringify(friends.slice(0, 100))); }
+  catch { /* 本机存不下时本次会话仍可用 */ }
+}
+/** 在线判定：资料心跳 50 秒内（TeamPanel 每 20 秒发一次）。 */
+export function isOnline(
+  profiles: Record<string, TeamProfile>, id: string, now = Date.now(),
+): boolean {
+  const at = profiles[id]?.at ?? 0;
+  return at > 0 && now - at < 50_000;
+}

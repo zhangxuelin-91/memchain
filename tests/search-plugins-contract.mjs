@@ -63,10 +63,11 @@ check('页眉刷新+添加插件', plugins.includes('plug-refresh')
   && plugins.includes('＋ 添加插件'));
 check('添加四来源菜单', ['npm 包', 'GitHub 仓库', '本地文件夹', '离线包 .tgz']
   .every((x) => plugins.includes(x)));
-check('内置插件配置区', plugins.includes('内置插件配置')
-  && ['子智能体', '网页搜索与获取', 'Agent 循环', '终端']
-    .every((x) => plugins.includes(x)));
-check('实验性插件开关区', plugins.includes('实验性插件')
+check('忆链内置功能区（非DSH照搬）', plugins.includes('忆链内置功能')
+  && ['链式记忆控制台', '记错本', '领域知识库', '团队房间']
+    .every((x) => plugins.includes(x))
+  && !plugins.includes('网页搜索与获取'));
+check('功能开关区', plugins.includes('功能开关')
   && plugins.includes('role="switch"'));
 check('语音开关真生效（麦克风显隐）',
   composer.includes('voiceEnabled') && plugins.includes('voiceInput'));

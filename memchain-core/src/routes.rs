@@ -3024,7 +3024,7 @@ pub(crate) fn handle_files_list(req: &Json) -> Json {
                                     ("name".into(), s(e.name)),
                                     ("dir".into(), Json::Bool(e.is_dir)),
                                     ("size".into(), n(e.size as i64)),
-                                    ("mtime".into(), n(0)),
+                                    ("mtime".into(), n(e.mtime_ms)),
                                 ])
                             })
                             .collect(),

@@ -27,16 +27,22 @@ pub const SMALL_EVENT_MAX_BYTES: usize = 16_384;
 /// 这里再挡空白填充把单条事件撑到 MB 级。
 pub const CHAT_PAYLOAD_MAX_BYTES: usize = 65_536;
 /// 远程（局域网成员机）可推的事件类型白名单。
-pub const REMOTE_KINDS: [&str; 6] = [
+pub const REMOTE_KINDS: [&str; 7] = [
     "chat",
     "profile",
     "task-status",
     "subtask",
     "member-snapshot",
     "transfer-accept",
+    "ready",
 ];
 /// 队长专属类型：远程一律拒绝（防成员伪造分派/镜像/转让）。
-pub const CAPTAIN_KINDS: [&str; 3] = ["snapshot", "task", "transfer"];
+pub const CAPTAIN_KINDS: [&str; 8] = [
+    "snapshot", "task", "transfer", "dissolve", "reopen",
+    "takeover", "kick", "announce",
+];
+/// 五排上限：队长 + 最多 4 名队员。
+pub const MAX_TEAM_MEMBERS: usize = 4;
 
 /// push 权限判定。`remote` 由队长机 sidecar 按来源 IP 注入
 /// （客户端改不了）；本地 push 即队长机本机操作。
@@ -79,7 +85,7 @@ pub fn authorize_push(
     }
     if matches!(
         kind,
-        "profile" | "subtask" | "task-status" | "transfer-accept"
+        "profile" | "subtask" | "task-status" | "transfer-accept" | "ready"
     ) && payload_bytes > SMALL_EVENT_MAX_BYTES
     {
         return Err(format!("{kind} 事件内容太大，已拒绝"));
@@ -154,6 +160,12 @@ pub struct CollabState {
     pub member_snapshots: BTreeMap<String, (u64, i64, usize)>,
     /// 待接任的转让：(目标 memberId, seq)。
     pub pending_transfer: Option<(String, u64)>,
+    /// 准备状态 memberId -> ready（游戏房间）。
+    pub ready: BTreeMap<String, bool>,
+    /// 房间已解散（对话变灰，上线/重开恢复）。
+    pub dissolved: bool,
+    /// 队长公告。
+    pub announcement: String,
     pub transfer_accept: Option<TransferAccept>,
     pub last_seq: u64,
 }
@@ -331,6 +343,40 @@ pub fn reduce_events(events: &[CollabEvent]) -> CollabState {
                 if !ev.member_id.is_empty() && ev.member_id != CAPTAIN_ID {
                     st.member_snapshots
                         .insert(ev.member_id.clone(), (ev.seq, ev.at, snapshot_sessions(p)));
+                }
+            }
+            "ready" => {
+                if !ev.member_id.is_empty() {
+                    let on = p.get("ready").and_then(Value::as_bool).unwrap_or(true);
+                    st.ready.insert(ev.member_id.clone(), on);
+                }
+            }
+            "dissolve" => {
+                if ev.member_id == CAPTAIN_ID { st.dissolved = true; }
+            }
+            "reopen" => {
+                if ev.member_id == CAPTAIN_ID { st.dissolved = false; }
+            }
+            "announce" => {
+                if ev.member_id == CAPTAIN_ID {
+                    st.announcement = pstr(p, "text");
+                }
+            }
+            "takeover" => {
+                // 队长接管离线队员的任务：指派改回队长。
+                if ev.member_id == CAPTAIN_ID {
+                    let task_id = pstr(p, "taskId");
+                    if let Some(task) = st.tasks.get_mut(&task_id) {
+                        task.assignee = CAPTAIN_ID.into();
+                        if task.status == "done" { task.status = "doing".into(); }
+                    }
+                }
+            }
+            "kick" => {
+                if ev.member_id == CAPTAIN_ID {
+                    let who = pstr(p, "memberId");
+                    st.members.retain(|m| m != &who);
+                    st.ready.remove(&who);
                 }
             }
             "transfer" => {
