@@ -56,20 +56,135 @@ const OPEN_MARKERS: &[&str] = &[
     "要做",
     "需要完成",
     "还没做",
+    "还没交",
     "未解决",
     "进行中",
+    "待确认",
+    "待提交",
+    "待验收",
+    "待联调",
+    "待盖章",
+    "未交",
+    "记得交",
+    "记得带",
+    "计划取消",
+    "准备取消",
 ];
 const DONE_MARKERS: &[&str] = &[
     "已完成",
     "完成了",
     "已解决",
+    "解决了",
     "已交付",
+    "交付了",
     "验收通过",
+    "通过验收",
     "已经完成",
     "做完了",
     "已关闭",
     "已上线",
+    "上线了",
+    // 完成改述（审计：搞定了/弄完了关不掉意图）
+    "搞定了",
+    "已经搞定",
+    "已搞定",
+    "弄完了",
+    "处理完了",
+    "办结",
+    "已办结",
+    "收尾了",
+    "验收完了",
+    "联调完了",
+    "提交了",
+    "交上去了",
 ];
+/// 取消改述标记（审计：取消X/不用做了/作废关不掉意图）。
+const CANCEL_MARKERS: &[&str] = &[
+    "已取消",
+    "决定取消",
+    "取消该",
+    "已放弃",
+    "放弃了",
+    "不再做了",
+    "不用做了",
+    "不用再做",
+    "不用再排",
+    "不再推进",
+    "不再需要",
+    "没必要做了",
+    "作废处理",
+    "已作废",
+    "取消了",
+];
+
+/// 问句/假设守卫：「要不要取消？」「如果取消会怎样」
+/// 「搞定了吗」不是取消/完成断言，不许关意图。
+fn is_question_or_hypothesis(text: &str) -> bool {
+    let t = text.trim();
+    if crate::priority::is_pure_question(t) {
+        return true;
+    }
+    // 假设从句打头且无明确断言标记
+    let hypothetical = ["如果", "假如", "要是", "万一", "是否", "要不要", "能不能", "会不会"]
+        .iter()
+        .any(|w| t.contains(w));
+    hypothetical
+        && !["决定", "已经", "已取消", "搞定了", "完成了", "不用做了"]
+            .iter()
+            .any(|w| t.contains(w))
+}
+
+/// 取消断言：取消/作废/放弃且非否定（不要取消）、非问句假设、
+/// 且其后没有新的下一步（取消旧方案，下一步推进新方案仍 Open）。
+fn has_cancel_assertion(text: &str) -> bool {
+    if is_question_or_hypothesis(text) {
+        return false;
+    }
+    if ["不要取消", "不能取消", "别取消", "不取消", "不要作废", "不能放弃"]
+        .iter()
+        .any(|w| text.contains(w))
+    {
+        return false;
+    }
+    let cancel_at = CANCEL_MARKERS
+        .iter()
+        .filter_map(|m| text.find(m))
+        .min()
+        .or_else(|| {
+            // 裸「取消X」：取消后接实体/动作（取消青岚计划联调）
+            text.find("取消").filter(|&at| {
+                let after = &text[at + "取消".len()..];
+                after.chars().count() >= 2
+                    && !after.starts_with('了')
+            })
+        })
+        .or_else(|| text.find("作废"));
+    let Some(at) = cancel_at else { return false };
+    // 取消之后又有下一步/待办：新意图仍 Open，不整条判 Done
+    let after = &text[at..];
+    if ["下一步", "接下来要", "待办", "后续要"]
+        .iter()
+        .any(|w| after.contains(w))
+    {
+        return false;
+    }
+    // 「下一步取消旧方案」是计划中的取消动作，不是已取消断言；
+    // 已取消/取消了等过去式不受此限
+    let past = ["已取消", "取消了", "已作废", "放弃了", "不用做了"]
+        .iter()
+        .any(|w| text.contains(w));
+    if !past
+        && (["下一步", "接下来", "待办"]
+            .iter()
+            .any(|w| text[..at].contains(w))
+            || ["计划", "准备", "打算"]
+                .iter()
+                .any(|w| text[..at].ends_with(w)))
+    {
+        return false;
+    }
+    true
+}
 
 /// 节点是否为工作意图及其状态；None=普通事实节点。
 pub fn intent_state_of(node: &Node) -> Option<IntentState> {
@@ -77,17 +192,21 @@ pub fn intent_state_of(node: &Node) -> Option<IntentState> {
     let kind_intent = ["intent", "意图", "目标", "任务"]
         .iter()
         .any(|m| node.kind.to_lowercase().contains(m));
-    if ["已取消","决定取消","不再做了","取消该","已放弃"].iter().any(|m| text.contains(m)) {
+    if has_cancel_assertion(&text) {
         return Some(IntentState::Done);
     }
     let open = kind_intent || OPEN_MARKERS.iter().any(|m| text.contains(m));
     if !open {
         // 已完成的工作（标题/正文带计划/任务/目标且带完成标记）
-        // 识别为 Done，frontier 据此排除而非当普通事实混入
-        let work_noun = ["计划", "任务", "目标", "联调", "验收", "上线", "交付", "接口"]
+        // 识别为 Done，frontier 据此排除而非当普通事实混入；
+        // 问句/假设（搞定了吗/要不要取消）不判 Done
+        let work_noun = ["计划", "任务", "目标", "联调", "验收", "上线", "交付", "接口", "项目", "材料", "排期"]
             .iter()
             .any(|m| text.contains(m));
-        if work_noun && DONE_MARKERS.iter().any(|m| text.contains(m)) {
+        if work_noun
+            && !is_question_or_hypothesis(&text)
+            && DONE_MARKERS.iter().any(|m| text.contains(m))
+        {
             return Some(IntentState::Done);
         }
         return None;
@@ -105,14 +224,29 @@ pub fn intent_state_of(node: &Node) -> Option<IntentState> {
             (Some(_), None) => true,
             _ => false,
         });
+    // 待X 在完成标记之后才是仍未完成（材料提交了，验收待确认）；
+    // 在完成标记之前（待确认事项已完成）不推翻 Done
+    let pending_after_done = ["待确认", "待提交", "待验收", "待联调", "待处理"]
+        .iter()
+        .any(|m| match (
+            text.rfind(m),
+            DONE_MARKERS.iter().filter_map(|d| text.rfind(d)).max(),
+        ) {
+            (Some(p), Some(d)) => p > d,
+            (Some(_), None) => true,
+            _ => false,
+        });
     let unfinished = next_step_after_done
+        || pending_after_done
         || text.contains("未完成")
         || text.contains("还没完成")
         || text.contains("未解决")
         || text.contains("待办")
-        || text.contains("待解决")
-        || text.contains("待处理");
-    if !unfinished && DONE_MARKERS.iter().any(|m| text.contains(m)) {
+        || text.contains("待解决");
+    if !unfinished
+        && !is_question_or_hypothesis(&text)
+        && DONE_MARKERS.iter().any(|m| text.contains(m))
+    {
         return Some(IntentState::Done);
     }
     Some(IntentState::Open)
@@ -164,6 +298,37 @@ fn same_work(open: &Node, done: &Node) -> bool {
     a.intersection(&b).count() as f64 / a.len() as f64 >= 0.45
 }
 
+/// 工作动作词：实体+动作同现才算同一件工作（改述关闭用）。
+const ACTION_WORDS: &[&str] = &[
+    "联调", "验收", "上线", "交付", "提交", "排期", "测试", "开发", "采购",
+    "报名", "盖章", "交表", "材料", "预算", "接口", "部署", "迁移", "培训",
+    "演示", "汇报", "评审", "签约", "付款", "发货", "安装", "调试",
+];
+
+fn actions_of(n: &Node) -> HashSet<&'static str> {
+    let text = format!("{} {}", n.title, n.body);
+    ACTION_WORDS.iter().copied().filter(|a| text.contains(a)).collect()
+}
+
+/// 实体+动作关闭：改述完成/取消（青岚计划联调搞定了 /
+/// 取消青岚计划联调）词面重合低、键也可能不足 2 个，
+/// same_work 关不掉。共享实体键（项目/人名）且共享动作词
+/// 即同一件工作；同项目不同动作（联调完成≠验收）不误关。
+fn entity_action_same_work(open: &Node, done: &Node) -> bool {
+    let ea: HashSet<String> = crate::extract::entity_keys(&format!("{} {}", open.title, open.body))
+        .into_iter().collect();
+    let eb: HashSet<String> = crate::extract::entity_keys(&format!("{} {}", done.title, done.body))
+        .into_iter().collect();
+    if ea.intersection(&eb).next().is_none() {
+        // 实体键抽不到时退到意图键实质共享
+        if !substantive_shared(open, done) {
+            return false;
+        }
+    }
+    let (aa, ab) = (actions_of(open), actions_of(done));
+    !aa.is_empty() && aa.intersection(&ab).next().is_some()
+}
+
 /// 从节点集合派生全部工作意图（Open+Done），关联事实边一并算好。
 pub fn derive_intents(nodes: &[Node]) -> Vec<WorkIntent> {
     // 键只解析一遍 + 倒排候选（旧版每 intent 扫全节点并
@@ -184,7 +349,9 @@ pub fn derive_intents(nodes: &[Node]) -> Vec<WorkIntent> {
     for (idx, node) in nodes.iter().enumerate() {
         let Some(state) = intent_state_of(node) else { continue; };
         let priority = priority_of(&node.kind, node.score.round() as i64, &node.body);
-        if priority == Priority::P3 { continue; }
+        // 显式 Open 意图不因 P3 丢弃（短待办分低但正是 frontier
+        // 要注入的未完成工作）；P3 只过滤 Done/普通低优先
+        if priority == Priority::P3 && state != IntentState::Open { continue; }
         let mut cand: HashSet<usize> = HashSet::new();
         for k in &keys_all[idx] {
             if let Some(v) = by_key.get(k.as_str()) { cand.extend(v.iter().copied()); }
@@ -227,7 +394,8 @@ pub fn intent_frontier(nodes: &[Node], limit: usize) -> Vec<WorkIntent> {
         done_nodes.iter().any(|d| {
             d.id != src.id
                 && d.created > src.created
-                && substantive_shared(src, d) && same_work(src, d)
+                && ((substantive_shared(src, d) && same_work(src, d))
+                    || entity_action_same_work(src, d))
         })
     };
     let mut open: Vec<WorkIntent> = derive_intents(nodes)
@@ -241,10 +409,36 @@ pub fn intent_frontier(nodes: &[Node], limit: usize) -> Vec<WorkIntent> {
             .then_with(|| b.created.cmp(&a.created))
             .then_with(|| a.id.cmp(&b.id))
     });
-    // 同标题意图重复提炼只留一条（优先级高/新者已排前），
-    // frontier 名额不被同一任务的复述占满
+    // 同标题/同实体+动作的改述重复只留一条（优先级高/新者
+    // 已排前），frontier 名额不被同一任务的复述占满
+    let by_id: std::collections::HashMap<&str, &Node> =
+        nodes.iter().map(|n| (n.id.as_str(), n)).collect();
     let mut seen_title: HashSet<String> = HashSet::new();
-    open.retain(|i| seen_title.insert(i.title.clone()));
+    let mut seen_sig: Vec<(HashSet<String>, HashSet<&'static str>)> = Vec::new();
+    open.retain(|i| {
+        if !seen_title.insert(i.title.clone()) {
+            return false;
+        }
+        if let Some(src) = by_id.get(i.id.as_str()) {
+            let ents: HashSet<String> =
+                crate::extract::entity_keys(&format!("{} {}", src.title, src.body))
+                    .into_iter().collect();
+            let acts = actions_of(src);
+            if !ents.is_empty() && !acts.is_empty() {
+                let dup = seen_sig.iter().any(|(e, a)| {
+                    e.intersection(&ents).next().is_some()
+                        && a.intersection(&acts).next().is_some()
+                        // 动作集须大体重合，同项目两件不同工作不误并
+                        && a.intersection(&acts).count() * 2 >= a.len().min(acts.len())
+                });
+                if dup {
+                    return false;
+                }
+                seen_sig.push((ents, acts));
+            }
+        }
+        true
+    });
     open.truncate(limit);
     open
 }
@@ -273,13 +467,32 @@ fn render_intent_frontier_inner(
     budget_chars: usize,
     gate: Option<(&str, &[String])>,
 ) -> String {
-    let mut frontier = intent_frontier(nodes, 5);
+    // 先过滤相关再截 5：旧版先截 5 条高优先再门控，相关但
+    // 排位靠后的意图被无关高优先挤掉、过滤后一条不剩
+    let mut frontier = intent_frontier(nodes, usize::MAX);
     if let Some((query, hit_ids)) = gate {
         let q = query.trim();
-        let continuation = ["继续", "接着", "下一步", "刚才", "上面", "这个", "那个", "然后呢", "进展", "怎么样了"]
-            .iter()
-            .any(|w| q.contains(w))
-            && q.chars().count() <= 12;
+        // 续聊判定收窄：剥掉续聊词与语气词后无具体话题才算
+        // 纯续聊（食堂菜单进展/这个食堂菜单怎么样了带话题，
+        // 不全量注入，走相关性门控）
+        let continuation = {
+            const CONT: &[&str] = &[
+                "怎么样了", "然后呢", "接着说", "继续说", "下一步", "继续", "接着",
+                "刚才", "上面", "这个", "那个", "进展", "如何", "怎样",
+            ];
+            let mut rest = q.to_string();
+            let mut hit = false;
+            for w in CONT {
+                if rest.contains(w) {
+                    hit = true;
+                    rest = rest.replace(w, "");
+                }
+            }
+            hit && q.chars().count() <= 12
+                && rest
+                    .chars()
+                    .all(|c| "了呢吗啊呀的吧事情况？?。！!，,、 ".contains(c))
+        };
         if !continuation {
             let pq = crate::query::parse_query(q);
             let chunks: Vec<&String> = pq
@@ -309,11 +522,33 @@ fn render_intent_frontier_inner(
                     }) {
                         return true;
                     }
+                    // 实体键出现在查询里（青岚计划验收进展如何：
+                    // 整块不是正文子串，但实体+动作都在）
+                    let ents = crate::extract::entity_keys(
+                        &format!("{} {}", src.title, src.body),
+                    );
+                    if ents.iter().any(|e| q.contains(e.as_str())) {
+                        return true;
+                    }
+                    // 二元组重合 ≥2（查询块被进展/如何等尾巴粘住时）
+                    let qgrams: HashSet<String> = tokenize(q)
+                        .into_iter()
+                        .filter(|t| js_len(t) == 2)
+                        .collect();
+                    let shared = tokenize(&format!("{} {}", src.title, src.body))
+                        .into_iter()
+                        .filter(|t| js_len(t) == 2 && qgrams.contains(t))
+                        .collect::<HashSet<_>>()
+                        .len();
+                    if shared >= 2 {
+                        return true;
+                    }
                 }
                 false
             });
         }
     }
+    frontier.truncate(5);
     if frontier.is_empty() || budget_chars == 0 {
         return String::new();
     }

@@ -338,6 +338,9 @@ export const TEAM_ASSIGN_EVENT = 'memchain:team-assign-session';
 export interface TeamInvite {
   id: string; fromName: string; captainUrl: string; code: string;
   at: number; expiresAt: number;
+  /** captainUrl 主机与邀请来源 IP 不一致（转邀/冒名）：
+   * 界面警告、确认是队友发的再接受 */
+  hostMismatch?: boolean;
 }
 export interface TeamEvent {
   seq: number; type: string; memberId?: string; at?: number;

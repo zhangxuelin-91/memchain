@@ -186,6 +186,22 @@ fn has_update_marker(body: &str) -> bool {
     )
 }
 
+/// 主体别名归一：青岚计划/青岚项目/青岚 是同一主体，
+/// 时序分组不归一则别名旧版与全称新版各成一组、旧版胜出
+/// （审计缺陷 5）。只剥通用后缀且词干 ≥2 字。
+fn canon_subject(subject: &str) -> &str {
+    let mut s = subject.trim();
+    for suf in ["计划", "项目", "系统", "平台", "工程", "方案", "课题", "行动"] {
+        if let Some(stem) = s.strip_suffix(suf) {
+            if js_len(stem) >= 2 {
+                s = stem;
+            }
+            break;
+        }
+    }
+    s
+}
+
 struct Corpus {
     entries: Vec<Arc<DocEntry>>,
     df: HashMap<String, usize>,
@@ -234,7 +250,7 @@ fn build_corpus(nodes: &[Node], mode: SearchMode) -> Corpus {
             // 是同一事实，不归一则两组各只有一个值、时序取代永不
             // 触发，旧版靠词面重复压过新版（审计实测）。
             cohorts
-                .entry(format!("{}|{}", p.subject, canon_attr(&p.attr)))
+                .entry(format!("{}|{}", canon_subject(&p.subject), canon_attr(&p.attr)))
                 .or_default()
                 .push(CohortItem {
                     id: n.id.clone(),
@@ -446,13 +462,59 @@ pub fn apply_mistakes(
     if all.is_empty() {
         return scored;
     }
+    // 记错传递闭包（审计缺陷 10）：1000→2000→3000 两条记错，
+    // 问 1000 必须给最终值 3000，拦截标注也指向最终值，
+    // 中间值节点同样拦截。链的连接：下一条 wrong 与本条
+    // correct 同属性同值 / 逐字包含 / 独有强信号全在 correct 里。
+    let link = |correct: &str, next: &Mistake| -> bool {
+        let (cn, wn) = (norm_text(correct), norm_text(&next.wrong));
+        if js_len(&wn) >= 4 && (cn.contains(&wn) || wn.contains(&cn)) {
+            return true;
+        }
+        let cp = crate::doc::extract_pairs(correct);
+        if crate::doc::extract_pairs(&next.wrong).iter().any(|wp| {
+            cp.iter().any(|c| {
+                canon_attr(&c.attr) == canon_attr(&wp.attr) && c.value == wp.value
+            })
+        }) {
+            return true;
+        }
+        // 强信号全含须至少 2 个，单个数字巧合（预算2000 vs
+        // 人数2000）不许误连成链
+        let (strong, _) = mistake_signals(next);
+        strong.len() >= 2 && strong.iter().all(|v| contains_value(&cn, v))
+    };
+    // resolved[i] = (最终 correct, 最终纠正节点 id, 来源)
+    let resolved: Vec<(String, Option<String>, String)> = all
+        .iter()
+        .map(|m| {
+            let mut cur: &Mistake = m;
+            let mut seen: HashSet<&str> = HashSet::from([cur.id.as_str()]);
+            loop {
+                let next = all.iter().copied().find(|n| {
+                    !seen.contains(n.id.as_str())
+                        && n.created >= cur.created
+                        && link(&cur.correct, n)
+                });
+                match next {
+                    Some(n) => {
+                        seen.insert(n.id.as_str());
+                        cur = n;
+                    }
+                    None => break,
+                }
+            }
+            (cur.correct.clone(), cur.node_id.clone(), cur.source.clone())
+        })
+        .collect();
     let q_norm = norm_text(q);
     let mut inject: Vec<SearchHit> = Vec::new();
     // 同一节点被多条记错命中时只处理一次：拦截降权/纠正加权/
     // 注入都不叠加（两条记错曾把纠正分翻倍、拦截分压到 1.4%）。
     let mut blocked_once: HashSet<String> = HashSet::new();
     let mut corrected_once: HashSet<String> = HashSet::new();
-    for m in all {
+    for (mi, m) in all.iter().enumerate() {
+        let (final_correct, final_node, final_source) = &resolved[mi];
         let (strong, weak) = mistake_signals(m);
         // 查询是否在问错误说法：独有值/实体出现，或独有弱二元组
         // 至少 1 个且全覆盖（旧版要求 >=3 个，人名纠正永不触发）
@@ -461,14 +523,14 @@ pub fn apply_mistakes(
             && weak.iter().all(|t| q.contains(t.as_str()));
         let query_hits_wrong = strong_hit || weak_hit;
         let wrong_pairs = crate::doc::extract_pairs(&m.wrong);
-        let correct_pairs = crate::doc::extract_pairs(&m.correct);
+        let correct_pairs = crate::doc::extract_pairs(final_correct);
         // 含错误内容的节点：正文逐字含错误独有值且不是纠正节点本身 → 拦截降权
         let wrong_toks: Vec<String> = tokenize(&m.wrong)
             .into_iter()
             .filter(|t| js_len(t) > 1)
             .collect();
         for x in scored.iter_mut() {
-            if Some(&x.node.id) == m.node_id.as_ref() || blocked_once.contains(&x.node.id) {
+            if Some(&x.node.id) == final_node.as_ref() || blocked_once.contains(&x.node.id) {
                 continue;
             }
             let body_norm = norm_text(&x.node.body);
@@ -518,7 +580,7 @@ pub fn apply_mistakes(
                 x.rank = round3(x.rank * 0.12);
                 x.mistake_blocked = Some(Correction {
                     wrong: m.wrong.clone(),
-                    correct: m.correct.clone(),
+                    correct: final_correct.clone(),
                     source: None,
                 });
                 blocked_once.insert(x.node.id.clone());
@@ -528,9 +590,11 @@ pub fn apply_mistakes(
             continue;
         }
         // 纠正后节点优先：已在结果中则加权标注；不在则从语料注入
-        let corr_idx = m
-            .node_id
+        let corr_node_id = final_node
             .as_ref()
+            .filter(|nid| node_by_id.contains_key(nid.as_str()))
+            .or(m.node_id.as_ref());
+        let corr_idx = corr_node_id
             .and_then(|nid| scored.iter().rposition(|x| &x.node.id == nid));
         if let Some(idx) = corr_idx {
             if corrected_once.insert(scored[idx].node.id.clone()) {
@@ -538,13 +602,11 @@ pub fn apply_mistakes(
                 corr.rank = round3(corr.rank * 1.8 + 2.0);
                 corr.correction = Some(Correction {
                     wrong: m.wrong.clone(),
-                    correct: m.correct.clone(),
-                    source: Some(m.source.clone()),
+                    correct: final_correct.clone(),
+                    source: Some(final_source.clone()),
                 });
             }
-        } else if let Some(n) = m
-            .node_id
-            .as_ref()
+        } else if let Some(n) = corr_node_id
             .and_then(|nid| node_by_id.get(nid.as_str()))
         {
             if corrected_once.insert(n.id.clone()) && !inject.iter().any(|h| h.node.id == n.id) {
@@ -557,8 +619,8 @@ pub fn apply_mistakes(
                 );
                 hit.correction = Some(Correction {
                     wrong: m.wrong.clone(),
-                    correct: m.correct.clone(),
-                    source: Some(m.source.clone()),
+                    correct: final_correct.clone(),
+                    source: Some(final_source.clone()),
                 });
                 inject.push(hit);
             }
@@ -1014,7 +1076,10 @@ pub fn search_memory(
                 // 时序取代：本节点属于查询所问冲突组时胜出版放大、落败版压低
                 let mut temporal: Option<&str> = None;
                 for p in &e.pairs {
-                    if js_len(&p.subject) < 2 || !pq.clean.contains(&p.subject) {
+                    if js_len(&p.subject) < 2
+                        || !(pq.clean.contains(&p.subject)
+                            || pq.clean.contains(canon_subject(&p.subject)))
+                    {
                         continue;
                     }
                     let attr_hit = pq.phrases.iter().any(|ph| ph == &p.attr)
@@ -1026,7 +1091,7 @@ pub fn search_memory(
                     if !attr_hit {
                         continue;
                     }
-                    let key = format!("{}|{}", p.subject, canon_attr(&p.attr));
+                    let key = format!("{}|{}", canon_subject(&p.subject), canon_attr(&p.attr));
                     let list = match corpus.cohorts.get(&key) {
                         Some(l) => l,
                         None => continue,

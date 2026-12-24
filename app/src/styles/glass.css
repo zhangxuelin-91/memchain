@@ -1774,3 +1774,41 @@ html[data-theme="dark"] .rail-bar,html[data-theme="dark"] .left-panel{
     --frost-chip:var(--panel2);--glass:var(--panel);
     --glass-strong:var(--panel);--glass-chip:var(--panel2)}
 }
+
+/* ---------- 审计修复：deco 无 backdrop 兜底实底 + sheen 按需 ----------
+ * 旧 @supports 兜底只改 --frost/--glass 变量，但 deco 本体
+ * (.rail-bar/.left-panel)、气泡、搜索条等是写死的半透渐变
+ * !important，无 backdrop-filter 的引擎（或被系统关掉毛玻璃）
+ * 下变量改了也盖不住，滚动文字直接透上来读不了。现把这些
+ * 硬编码面在无 backdrop 时一并改近实底（噪点/镜面层去掉，
+ * 只留实底+玻璃线），有 backdrop 时外观完全不变。
+ * sheen 旧版两块 deco 14s 无限动画常驻，空闲也持续重绘
+ * 大面积渐变；改按需：默认暂停，悬停/键盘聚焦进入时才
+ * 缓流（play-state 切换不跳位），reduced-motion 仍全关。 */
+.rail-bar,.left-panel{animation-play-state:paused}
+.rail-bar:hover,.left-panel:hover,
+.rail-bar:focus-within,.left-panel:focus-within{
+  animation-play-state:running}
+@media (prefers-reduced-motion:reduce){
+  .rail-bar,.left-panel{animation:none}}
+@supports not ((backdrop-filter:blur(1px)) or (-webkit-backdrop-filter:blur(1px))){
+  .rail-bar,.left-panel{
+    background-image:none!important;
+    background-color:var(--panel)!important;
+    animation:none}
+  .msg .body,html[data-theme="dark"] .msg .body{
+    background:var(--panel)!important}
+  .msg.user .body{background:var(--ink)!important}
+  .top-search .ts-bar,.top-search .ts-drop,
+  html[data-theme="dark"] .top-search .ts-bar,
+  html[data-theme="dark"] .top-search .ts-drop{
+    background:var(--panel)!important}
+  .top-search .ts-id{background:var(--panel2)!important}
+  /* 滚动磨砂带无模糊时只剩半透罩，改实底渐隐仍遮字不透字 */
+  #center::before,#right::before{
+    background:linear-gradient(180deg,var(--panel),transparent)}
+  #center::after{
+    background:linear-gradient(to top,var(--panel),transparent)}
+  .graph-composer textarea,.graph-composer input{
+    background:var(--panel2)!important}
+}

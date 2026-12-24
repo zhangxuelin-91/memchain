@@ -73,11 +73,16 @@ function parseAsk(text: string): { clean: string; asks: AskQ[]; notes: string[] 
     try {
       const d = JSON.parse(m[1]) as { questions?: unknown };
       const raw = Array.isArray(d.questions) ? d.questions : [];
-      if (raw.length > 3) {
-        notes.push(`询问有 ${raw.length} 道题，只显示前 3 道，其余未显示`);
+      // 总题封顶 3（跨全部 ask 块）：旧版每块各 3 题，多块
+      // 能堆出十几题的询问墙。超额明示，不静默吞。
+      const room = Math.max(0, 3 - asks.length);
+      if (raw.length > room) {
+        notes.push(room > 0
+          ? `询问有 ${asks.length + raw.length} 道题，只显示前 3 道，其余 ${raw.length - room} 道未显示`
+          : `询问已达 3 道上限，另有 ${raw.length} 道未显示`);
       }
       let invalid = 0;
-      for (const x of raw.slice(0, 3)) {
+      for (const x of raw.slice(0, room)) {
         const q = (x as AskQ)?.q; const opts = (x as AskQ)?.options;
         if (typeof q !== 'string' || !q.trim() || !Array.isArray(opts)) {
           invalid += 1; continue;
@@ -97,7 +102,7 @@ function parseAsk(text: string): { clean: string; asks: AskQ[]; notes: string[] 
       if (invalid > 0 && blockAsks.length > 0) {
         notes.push(`另有 ${invalid} 道询问格式不完整，未显示`);
       }
-      if (blockAsks.length === 0) broken = true;
+      if (blockAsks.length === 0 && room > 0) broken = true;
     } catch { broken = true; }
     if (broken) {
       // 保留原文 + 明说，不让问题凭空消失
@@ -110,23 +115,48 @@ function parseAsk(text: string): { clean: string; asks: AskQ[]; notes: string[] 
   clean += text.slice(last);
   return { clean: clean.trim(), asks, notes };
 }
-function MessageBody({ text, onAsk, busy, askEnabled = false, expired = false }: {
+function MessageBody({ text, onAsk, busy, askEnabled = false,
+  expired = false, created, historyAnswer = null }: {
   text: string; onAsk?: (a: string) => Promise<boolean>; busy?: boolean;
   /** 仅 assistant 消息解析 ask 卡 */
   askEnabled?: boolean;
-  /** 不是最后一条消息的旧询问卡：已过期，不可再提交 */
+  /** 被后续对话越过且未答的旧询问卡：已过期，不可再提交 */
   expired?: boolean;
+  /** 消息落库时间，ask 落库键的一部分 */
+  created?: number;
+  /** 后续用户消息里查到的已答选择（已答判定真源） */
+  historyAnswer?: {
+    picked: Record<number, string[]>;
+    custom: Record<number, string>;
+  } | null;
 }) {
   const { clean, asks, notes } = askEnabled
     ? parseAsk(text) : { clean: text, asks: [] as AskQ[], notes: [] as string[] };
   // AI 中途询问：多题整卡一次合并提交（逐题发送会在生成中丢答案）；
-  // 选项可多选组合+自定义补充；发送被受理才锁定，被拒可重答
-  const [picked, setPicked] = useState<Record<number, string[]>>({});
-  const [custom, setCustom] = useState<Record<number, string>>({});
-  const [answered, setAnswered] = useState(false);
+  // 选项可多选组合+自定义补充；发送被受理才锁定，被拒可重答。
+  // 初值优先级：历史已答（落库消息）> 本机落库选中态 > 空。
+  const askKey = asks.length ? askKeyOf(asks, created) : '';
+  const [saved] = useState(() => (askKey ? loadAskSaved(askKey) : null));
+  const sanitize = (
+    v: Record<number, string[]> | undefined,
+  ): Record<number, string[]> => Object.fromEntries(
+    asks.map((a, i) => [i, (v?.[i] ?? []).filter(
+      (o) => a.options.includes(o))]));
+  const [picked, setPicked] = useState<Record<number, string[]>>(
+    () => sanitize(historyAnswer?.picked ?? saved?.picked));
+  const [custom, setCustom] = useState<Record<number, string>>(
+    () => historyAnswer?.custom ?? saved?.custom ?? {});
+  const [answered, setAnswered] = useState(
+    () => !!historyAnswer || !!saved?.answered);
   // 提交中锁：answered 只在发送被受理后置位，await 期间连点/连按
   // Enter 会重复发同一份答案（审计 0.4.8 后小修）
   const [submitting, setSubmitting] = useState(false);
+  // 选中态落库：每次变更写本机，刷新/切会话回来还在
+  useEffect(() => {
+    if (askKey) {
+      saveAskSaved(askKey, { picked, custom, answered, at: Date.now() });
+    }
+  }, [askKey, picked, custom, answered]);
   const locked = answered || expired;
   const partsOf = (i: number) =>
     [...(picked[i] ?? []), (custom[i] ?? '').trim()].filter(Boolean);
@@ -193,6 +223,70 @@ function MessageBody({ text, onAsk, busy, askEnabled = false, expired = false }:
       )}
     </div>
   );
+}
+
+// ask 选中态落库（本机 localStorage）：旧版只在组件 state，
+// 切会话/刷新/窗口外重挂载后选择与已答标记全丢，旧卡只剩
+// 「已过期」。键 = 消息时间 + 题目内容哈希，同题不同消息
+// 不串；条目封顶 200 条按时间淘汰，坏数据直接忽略。
+interface AskSaved {
+  picked: Record<number, string[]>;
+  custom: Record<number, string>;
+  answered: boolean;
+  at: number;
+}
+const ASK_STORE_KEY = 'memchain-ask-state-v1';
+function askKeyOf(asks: AskQ[], created?: number): string {
+  const raw = asks.map((a) => `${a.q}\u0000${a.options.join('\u0001')}`).join('\u0002');
+  let h = 5381;
+  for (let i = 0; i < raw.length; i++) h = ((h << 5) + h + raw.charCodeAt(i)) >>> 0;
+  return `${created ?? 0}:${h.toString(36)}:${asks.length}`;
+}
+function loadAskSaved(key: string): AskSaved | null {
+  try {
+    const all = JSON.parse(localStorage.getItem(ASK_STORE_KEY) || '{}');
+    const v = all?.[key];
+    return v && typeof v === 'object' ? v as AskSaved : null;
+  } catch { return null; }
+}
+function saveAskSaved(key: string, v: AskSaved) {
+  try {
+    const all = JSON.parse(localStorage.getItem(ASK_STORE_KEY) || '{}');
+    const map = all && typeof all === 'object' ? all : {};
+    map[key] = v;
+    const keys = Object.keys(map);
+    if (keys.length > 200) {
+      keys.sort((a, b) => (map[a]?.at ?? 0) - (map[b]?.at ?? 0));
+      for (const k of keys.slice(0, keys.length - 200)) delete map[k];
+    }
+    localStorage.setItem(ASK_STORE_KEY, JSON.stringify(map));
+  } catch { /* 存不了不挡答题 */ }
+}
+/** 已答判定真源 = 后续用户消息里的答案行（落库消息本身），
+ * 不是「不是最后一条就过期」：答过的是已答并回填选择，
+ * 没答又被后续对话越过的才是过期。 */
+function answeredFromHistory(
+  asks: AskQ[], later: Message[],
+): { picked: Record<number, string[]>; custom: Record<number, string> } | null {
+  for (const m of later) {
+    if (m.role !== 'user') continue;
+    const picked: Record<number, string[]> = {};
+    const custom: Record<number, string> = {};
+    let hit = 0;
+    asks.forEach((a, i) => {
+      const line = m.text.split('\n').find(
+        (l) => l.startsWith(`${a.q} —— 我选：`));
+      if (!line) return;
+      hit += 1;
+      const parts = line.slice(a.q.length + 7).split('、')
+        .map((x) => x.trim()).filter(Boolean);
+      picked[i] = parts.filter((x) => a.options.includes(x));
+      const extra = parts.filter((x) => !a.options.includes(x));
+      if (extra.length) custom[i] = extra.join('、');
+    });
+    if (hit === asks.length && asks.length > 0) return { picked, custom };
+  }
+  return null;
 }
 
 /** 目录条目文案：去掉附件/引用标记，只留用户原话首行（截断靠 CSS 省略号） */
@@ -355,10 +449,29 @@ export default function ChatView({ messages, ctx, typing = false, onMessageActio
             return (
             <div key={i} data-msg-index={i} className={`msg${m.role === 'user' ? ' user' : ''}`}>
               {m.text
-                ? <MessageBody text={m.text} busy={typing}
-                    askEnabled={m.role === 'assistant'}
-                    expired={i !== messages.length - 1}
-                    onAsk={m.role === 'assistant' ? onAsk : undefined} />
+                ? (() => {
+                    // 已答判定：后续用户消息有答案行 = 已答（回填
+                    // 选择）；被越过且没答才是过期。旧版一律按
+                    // 「不是最后一条」判过期，答过的也显示已过期。
+                    const asks = m.role === 'assistant'
+                      && m.text.includes('```ask')
+                      ? parseAsk(m.text).asks : [];
+                    const historyAnswer = asks.length
+                      ? answeredFromHistory(asks, messages.slice(i + 1))
+                      : null;
+                    return (
+                      <MessageBody
+                        key={asks.length
+                          ? askKeyOf(asks, m.created) : i}
+                        text={m.text} busy={typing}
+                        askEnabled={m.role === 'assistant'}
+                        created={m.created}
+                        historyAnswer={historyAnswer}
+                        expired={asks.length > 0 && !historyAnswer
+                          && i !== messages.length - 1}
+                        onAsk={m.role === 'assistant' ? onAsk : undefined} />
+                    );
+                  })()
                 : <div className="typing"><i /><i /><i /></div>}
               {onMessageAction && m.text && (
                 <div className="msg-actions">

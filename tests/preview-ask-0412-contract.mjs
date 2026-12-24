@@ -63,8 +63,7 @@ merged = deliv.mergeDeliverables(
   [{ path: 'a.pdf', name: 'a.pdf', desc: '', mtime: 2 }],
   [{ path: '/ws/a.pdf', name: 'a.pdf', desc: '', mtime: 3 }]);
 check('裸文件名与扫描同名去重', merged.length === 1);
-check('扫描 path 带 workPath 目录',
-  /workPath\.replace\(\/\[\/\\\\\]\+\$\/, ''\)\}\/\$\{f\.name\}/.test(deliverTsx));
+check('扫描 path 带 workPath 目录', deliverTsx.includes('joinPath(base, f.name)'));
 
 // 1. Portal + 70% 居中
 check('viewer createPortal 到 body',
@@ -141,7 +140,7 @@ check('仅 assistant 解析 ask',
   chatTsx.includes("askEnabled={m.role === 'assistant'}")
   && chatTsx.includes('askEnabled\n    ? parseAsk(text)'));
 check('旧卡过期不可提交',
-  chatTsx.includes('expired={i !== messages.length - 1}')
+  chatTsx.includes('expired={asks.length > 0 && !historyAnswer')
   && chatTsx.includes('const locked = answered || expired;')
   && chatTsx.includes('已过期'));
 

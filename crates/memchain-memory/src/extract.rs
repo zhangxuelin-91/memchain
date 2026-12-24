@@ -363,7 +363,13 @@ pub fn extract_nodes_suppressed(
     let mut made: Vec<ExtractedNode> = Vec::new();
     for m in messages {
         let text = js_trim(&m.text);
-        if js_len(text) < 8 || is_chatter(text) || existing_norm.contains(&norm_text(text)) {
+        // 短句先判强信号：截止周五/待办交表/还没交表这类极短
+        // 待办不许被长度门一刀切（审计：待办提炼 0 节点）；
+        // 纯提问仍由 worth_remembering 拦截。
+        if is_chatter(text) || existing_norm.contains(&norm_text(text)) {
+            continue;
+        }
+        if js_len(text) < 8 && !crate::priority::has_strong_signal(text) {
             continue;
         }
         if suppressed_hashes.contains(&tombstone_hash(text)) {
@@ -382,63 +388,89 @@ pub fn extract_nodes_suppressed(
         if !worth_remembering(text, &m.role, sum.score, sum.breakthrough) {
             continue;
         }
-        // 幂等：总结正文已存在（含突破节点）绝不重复建；突破只豁免
-        // 近重复模糊判定，不豁免精确重复（每轮全量重提炼防污染）。
-        if existing_norm.contains(&norm_text(&sum.body)) {
-            continue;
-        }
-        if !sum.breakthrough && bodies.iter().any(|b| near_dup(b, &sum.body)) {
-            continue;
-        }
-        // 突破只豁免已有节点去重，不豁免记错本 wrong 抑制
-        if sum.breakthrough && wrong_bodies.iter().any(|b| near_dup(b, &sum.body)) {
-            continue;
-        }
-        let keys = extract_keys(text);
-        let mut tags: Vec<String> = Vec::new();
-        if sum.breakthrough {
-            tags.push("突破".to_string());
-        }
-        for t in keys.iter().cloned().chain(
-            DECISION_WORDS.iter().filter(|w| text.contains(**w)).map(|s| s.to_string()))
-        {
-            if !tags.contains(&t) {
-                tags.push(t);
+        // 一条消息不只 1 节点 3 句：总结没装下的强信号句拆
+        // 残差节点，事实不因 Top3 截断丢失（审计缺陷 2）。
+        // 残差只收强信号/更正/突破句，普通句仍只进总结，
+        // 防长回答节点爆炸；单消息封顶 6 节点。
+        let mut candidates = vec![sum];
+        for sent in crate::text::informative_sentences(text) {
+            if candidates.len() >= 6 {
+                break;
+            }
+            let head: String = sent.chars().take(20).collect();
+            if candidates[0].body.contains(&sent) || candidates[0].body.contains(&head) {
+                continue;
+            }
+            if crate::priority::has_strong_signal(&sent)
+                || crate::text::is_correction_sentence(&sent)
+            {
+                candidates.push(summarize_node(&sent, &m.role));
             }
         }
-        tags.truncate(4);
-        let parent_index = if made.is_empty() {
-            -1
-        } else {
-            (made.len() - 1) as i64
-        };
-        let kind = if sum.breakthrough {
-            "TAG 突破点".to_string()
-        } else if sum.score >= 55 {
-            "TAG 关键点".to_string()
-        } else {
-            "RAG 语义点".to_string()
-        };
-        let priority = priority_of(&kind, sum.score, text).as_str().to_string();
-        made.push(ExtractedNode {
-            title: sum.title.clone(),
-            body: sum.body.clone(),
-            kind,
-            priority,
-            tags,
-            sem_keys: keys,
-            score: sum.score,
-            layer: "L1".to_string(),
-            parent_index,
-            created: if m.created != 0 {
-                m.created
+        for sum in candidates {
+            if suppressed_hashes.contains(&tombstone_hash(&sum.body)) {
+                continue;
+            }
+            // 幂等：总结正文已存在（含突破节点）绝不重复建；突破只豁免
+            // 近重复模糊判定，不豁免精确重复（每轮全量重提炼防污染）。
+            if existing_norm.contains(&norm_text(&sum.body)) {
+                continue;
+            }
+            if !sum.breakthrough && bodies.iter().any(|b| near_dup(b, &sum.body)) {
+                continue;
+            }
+            // 突破只豁免已有节点去重，不豁免记错本 wrong 抑制
+            if sum.breakthrough && wrong_bodies.iter().any(|b| near_dup(b, &sum.body)) {
+                continue;
+            }
+            // 键只来自节点正文：全文键会把被丢弃句的实体挂到
+            // 本节点上假命中（审计缺陷 2）
+            let keys = extract_keys(&sum.body);
+            let mut tags: Vec<String> = Vec::new();
+            if sum.breakthrough {
+                tags.push("突破".to_string());
+            }
+            for t in keys.iter().cloned().chain(
+                DECISION_WORDS.iter().filter(|w| sum.body.contains(**w)).map(|s| s.to_string()))
+            {
+                if !tags.contains(&t) {
+                    tags.push(t);
+                }
+            }
+            tags.truncate(4);
+            let parent_index = if made.is_empty() {
+                -1
             } else {
-                fallback_created_ms
-            },
-        });
+                (made.len() - 1) as i64
+            };
+            let kind = if sum.breakthrough {
+                "TAG 突破点".to_string()
+            } else if sum.score >= 55 {
+                "TAG 关键点".to_string()
+            } else {
+                "RAG 语义点".to_string()
+            };
+            let priority = priority_of(&kind, sum.score, &sum.body).as_str().to_string();
+            existing_norm.insert(norm_text(&sum.body));
+            bodies.push(sum.body.clone());
+            made.push(ExtractedNode {
+                title: sum.title.clone(),
+                body: sum.body.clone(),
+                kind,
+                priority,
+                tags,
+                sem_keys: keys,
+                score: sum.score,
+                layer: "L1".to_string(),
+                parent_index,
+                created: if m.created != 0 {
+                    m.created
+                } else {
+                    fallback_created_ms
+                },
+            });
+        }
         existing_norm.insert(norm_text(text));
-        existing_norm.insert(norm_text(&sum.body));
-        bodies.push(sum.body);
     }
     made
 }

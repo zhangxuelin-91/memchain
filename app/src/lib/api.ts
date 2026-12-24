@@ -1490,6 +1490,7 @@ export async function teamInvites(): Promise<TeamInvite[]> {
       id: str(r.id), fromName: str(r.fromName) || '队友',
       captainUrl: str(r.captainUrl), code: str(r.code),
       at: num(r.at), expiresAt: num(r.expiresAt),
+      hostMismatch: r.hostMismatch === true,
     }))
     .filter((i) => i.id && i.captainUrl && /^\d{6}$/.test(i.code));
 }
@@ -1517,6 +1518,9 @@ export async function teamCreate(): Promise<{ code: string; hint: string }> {
 
 export interface TeamPull {
   seq: number; members: string[];
+  /** 被队长移出名单（队长 unban 入口；旧核心/缓存直回
+   * 可能缺席，缺席时界面沿用上次名单不清空） */
+  banned?: string[];
   events: TeamEvent[];
   /** since 之前的事件已被裁剪/序号重置：须全量重同步 */
   truncated?: boolean;
@@ -1534,6 +1538,7 @@ export async function teamPull(
   );
   return {
     seq: num(d.seq), members: (d.members ?? []).map(str),
+    banned: Array.isArray(d.banned) ? d.banned.map(str) : undefined,
     events: d.events ?? [], truncated: !!d.truncated,
   };
 }
@@ -1953,6 +1958,7 @@ export async function teamMirror(args: {
   }, wait + 20_000);
   return {
     seq: num(d.seq), members: (d.members ?? []).map(str),
+    banned: Array.isArray(d.banned) ? d.banned.map(str) : undefined,
     events: d.events ?? [], truncated: !!d.truncated,
   };
 }

@@ -183,6 +183,22 @@ impl TeamRooms {
         }
         false
     }
+    /// 解除移出（队长 unban）：只摘黑名单，不自动拉回
+    /// 名单、不恢复旧令牌（kick 时已撤销）——对方凭邀请
+    /// 码重新 join，自生成令牌哈希新签。回是否真的摘了。
+    pub fn unban_member(&mut self, code: &str, member_id: &str) -> bool {
+        if let Some(r) = self.rooms.get_mut(code) {
+            let before = r.banned.len();
+            r.banned.retain(|m| m != member_id);
+            return r.banned.len() != before;
+        }
+        false
+    }
+    /// 当前黑名单（pull 下发给队长界面做 unban 入口；
+    /// 事件窗口裁剪后 kick 事件可能已不在日志里）。
+    pub fn banned_members(&self, code: &str) -> Vec<String> {
+        self.rooms.get(code).map(|r| r.banned.clone()).unwrap_or_default()
+    }
     pub fn clear_token(&mut self, code: &str, member_id: &str) {
         if let Some(r) = self.rooms.get_mut(code) { r.token_hashes.remove(member_id); }
     }
@@ -666,6 +682,15 @@ mod tests {
         assert!(rooms.is_banned(&code, "m1"));
         assert!(rooms.join(&code, "m1", 1_200).is_none(), "被踢不得自动重入");
         assert!(!rooms.authorize_member(&code, "m1", "hash-a"), "踢后令牌失效");
+        assert_eq!(rooms.banned_members(&code), vec!["m1".to_string()]);
+        // 队长 unban 后可凭邀请码重入，旧令牌不恢复
+        assert!(rooms.unban_member(&code, "m1"));
+        assert!(!rooms.unban_member(&code, "m1"), "重复 unban 无操作");
+        assert!(!rooms.is_banned(&code, "m1"));
+        assert!(rooms.banned_members(&code).is_empty());
+        assert!(rooms.join(&code, "m1", 1_300).is_some(), "unban 后可重入");
+        assert!(rooms.token_hash(&code, "m1").is_none(), "旧令牌不恢复");
+        assert!(!rooms.unban_member("000000", "m1"), "房不存在 unban 无操作");
     }
 
     #[test]

@@ -4200,7 +4200,14 @@ fn handle_team_join(req: &Json) -> Json {
             }
             if rooms.contains(&code) && rooms.is_member(&code, &member_id) {
                 match rooms.token_hash(&code, &member_id) {
-                    Some(h) if presented.is_empty() || team_token_hash(&presented) != h => {
+                    // join 只送哈希（明文不发给队长机，防冒充
+                    // 队长机收割明文跨房冒充）：哈希与存档相等
+                    // 即认重连。哈希本身不是 pull/push 凭据
+                    // （那两处仍验明文的哈希），泄露哈希只能
+                    // 冒名 join、拉不到事件也推不了。
+                    // 旧成员机带明文 join 同样认（兼容）。
+                    Some(h) if team_token_hash(&presented) != h
+                        && presented_hash.as_deref() != Some(h.as_str()) => {
                         return err_reason(403, "team_token_invalid", "成员令牌不对，不能冒充已加入的成员；换一个成员标识或让队长重新邀请");
                     }
                     None => match &presented_hash {
@@ -4388,9 +4395,9 @@ fn handle_team_push(req: &Json) -> Json {
             let rooms = team_rooms().lock().unwrap_or_else(|e| e.into_inner());
             // 解散后仍放行 profile 心跳（队长看谁在线决定重开）、
             // leave（队员退出释放名额，否则幽灵成员占五排到重开）
-            // 与 kick（队长清理名单）；其余操作等重开。
+            // 与 kick/unban（队长清理名单）；其余操作等重开。
             if rooms.is_dissolved(&code)
-                && !matches!(kind.as_str(), "reopen" | "profile" | "leave" | "kick")
+                && !matches!(kind.as_str(), "reopen" | "profile" | "leave" | "kick" | "unban")
             {
                 return err_status(403, "房间已解散，等队长重新开房后再操作");
             }
@@ -4426,6 +4433,14 @@ fn handle_team_push(req: &Json) -> Json {
                         .and_then(|x| x.get("memberId")).and_then(|x| x.as_str()) {
                         team_rooms().lock().unwrap_or_else(|e| e.into_inner())
                             .ban_member(&code, who);
+                    }
+                } else if kind == "unban" && member == memchain_team::collab::CAPTAIN_ID && !remote {
+                    // 解除移出：摘黑名单后对方凭邀请码可重入
+                    // （不自动拉回、旧令牌不恢复）
+                    if let Some(who) = pick(req, &b, "payload")
+                        .and_then(|x| x.get("memberId")).and_then(|x| x.as_str()) {
+                        team_rooms().lock().unwrap_or_else(|e| e.into_inner())
+                            .unban_member(&code, who);
                     }
                 }
                 // 去重命中也重试落盘（0.4.12）：原事件可能
@@ -4548,6 +4563,18 @@ fn handle_team_pull(req: &Json) -> Json {
             (
                 "members".into(),
                 Json::Arr(out.members.into_iter().map(Json::Str).collect()),
+            ),
+            (
+                "banned".into(),
+                Json::Arr(
+                    team_rooms()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .banned_members(&code)
+                        .into_iter()
+                        .map(Json::Str)
+                        .collect(),
+                ),
             ),
             ("events".into(), Json::Arr(events)),
             ("state".into(), state),
@@ -8711,6 +8738,12 @@ mod tests {
             r#""op":"team.join","body":{{"code":"{code_a}","memberId":"m1","memberToken":"tok-evil","memberTokenHash":"{evil}"}}"#
         ));
         assert_eq!(v.get("reason").and_then(|x| x.as_str()), Some("team_token_invalid"), "{v:?}");
+        // join 只送哈希重连（明文不发队长机）：哈希相等认人
+        let v = call(format!(
+            r#""op":"team.join","body":{{"code":"{code_a}","memberId":"m1","memberTokenHash":"{hash}"}}"#
+        ));
+        assert!(is_ok(&v), "哈希重连：{v:?}");
+        assert_eq!(v.get("reconnected"), Some(&Json::Bool(true)));
         // 被踢结构化 reason
         assert!(is_ok(&call(format!(
             r#""op":"team.push","body":{{"code":"{code_a}","type":"kick","memberId":"captain","payload":{{"memberId":"m1"}}}}"#
@@ -8719,6 +8752,27 @@ mod tests {
             r#""op":"team.join","body":{{"code":"{code_a}","memberId":"m1","memberToken":"tok-self"}}"#
         ));
         assert_eq!(v.get("reason").and_then(|x| x.as_str()), Some("team_banned"), "{v:?}");
+        // pull 下发 banned 名单（队长 unban 入口数据源）
+        let v = call(format!(
+            r#""op":"team.pull","body":{{"code":"{code_a}","since":0}}"#
+        ));
+        assert_eq!(
+            v.get("banned").unwrap().as_arr().unwrap(),
+            &vec![Json::Str("m1".into())],
+            "banned 下发：{v:?}"
+        );
+        // 队员伪造 unban（远程）拒；队长 unban 后可重入
+        let v = call(format!(
+            r#""op":"team.push","body":{{"code":"{code_a}","type":"unban","memberId":"m1","teamRemote":true,"memberToken":"tok-self","payload":{{"memberId":"m1"}}}}"#
+        ));
+        assert!(!is_ok(&v), "远程 unban 拒：{v:?}");
+        assert!(is_ok(&call(format!(
+            r#""op":"team.push","body":{{"code":"{code_a}","type":"unban","memberId":"captain","payload":{{"memberId":"m1"}}}}"#
+        ))));
+        let v = call(format!(
+            r#""op":"team.join","body":{{"code":"{code_a}","memberId":"m1","memberTokenHash":"{hash}"}}"#
+        ));
+        assert!(is_ok(&v), "unban 后凭哈希重入：{v:?}");
         // 建新房淘汰旧房
         let v = call(r#""op":"team.create","body":{"force":true}"#.into());
         let code_b = v.get("code").unwrap().as_str().unwrap().to_string();

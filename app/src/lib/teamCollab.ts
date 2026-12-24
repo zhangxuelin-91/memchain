@@ -121,7 +121,14 @@ export interface TeamCollabState {
   captainSnapshotSeq: number;
   /** 队员镜像：memberId -> 快照（队长只读看队员对话） */
   memberSnapshots: Record<string, TeamSnapshot>;
-  pendingTransfer: { toMemberId: string; seq: number } | null;
+  pendingTransfer: {
+    toMemberId: string; seq: number;
+    /** 旧队长自报 memberId（接任重放 remap captain 归属） */
+    captainMemberId: string;
+  } | null;
+  /** 已移出未解除的 memberId（队长 unban 入口；权威名单
+   * 另由 pull banned 下发，事件裁剪兜底） */
+  banned: string[];
   transferAccept: {
     fromMemberId: string; captainUrl: string; code: string; seq: number;
   } | null;
@@ -178,7 +185,7 @@ export function reduceTeamEvents(events: TeamEvent[]): TeamCollabState {
   const st: TeamCollabState = {
     members: [], profiles: {}, chat: [], tasks: [],
     captainSnapshot: null, captainSnapshotSeq: 0,
-    memberSnapshots: {}, pendingTransfer: null,
+    memberSnapshots: {}, pendingTransfer: null, banned: [],
     transferAccept: null, lastSeq: 0,
     ready: {}, dissolved: false, announcement: '',
   };
@@ -196,9 +203,28 @@ export function reduceTeamEvents(events: TeamEvent[]): TeamCollabState {
     prevSeq = ev.seq;
     st.lastSeq = Math.max(st.lastSeq, ev.seq);
     // 解散即冻结（同 Rust）：除重开/退出/踢人清理外不再
-    // 改视图，灰行任务不被改状态、心跳不复活绿点。
+    // 改视图，灰行任务不被改状态。profile 心跳例外且只
+    // 更新 at：core 解散后放行心跳（队长看谁在线决定
+    // 重开），at 也冻住则在线判定全按解散前算、与 core
+    // 口径矛盾。昵称/模型仍冻结。
     if (st.dissolved
-      && !['reopen', 'leave', 'kick'].includes(ev.type)) continue;
+      && !['reopen', 'leave', 'kick', 'unban'].includes(ev.type)) {
+      if (ev.type === 'profile') {
+        const fromId = str(ev.memberId);
+        const atMs = typeof ev.at === 'number' ? ev.at : 0;
+        if (fromId) {
+          if (st.profiles[fromId]) st.profiles[fromId].at = atMs;
+          else {
+            const pp = obj(ev.payload);
+            st.profiles[fromId] = {
+              name: str(pp.name), model: str(pp.model),
+              multiModels: [], at: atMs,
+            };
+          }
+        }
+      }
+      continue;
+    }
     const from = str(ev.memberId);
     const p = obj(ev.payload);
     const at = typeof ev.at === 'number' ? ev.at : 0;
@@ -305,7 +331,11 @@ export function reduceTeamEvents(events: TeamEvent[]): TeamCollabState {
         const to = str(p.toMemberId);
         if (from === CAPTAIN_ID && to && to !== CAPTAIN_ID
           && isKnownMember(to)) {
-          st.pendingTransfer = { toMemberId: to, seq: ev.seq };
+          const cid = str(p.captainMemberId);
+          st.pendingTransfer = {
+            toMemberId: to, seq: ev.seq,
+            captainMemberId: cid === CAPTAIN_ID ? '' : cid,
+          };
         }
         break;
       }
@@ -394,6 +424,15 @@ export function reduceTeamEvents(events: TeamEvent[]): TeamCollabState {
           st.pendingTransfer = null;
         }
         delete st.memberSnapshots[who];
+        if (who && !st.banned.includes(who)) st.banned.push(who);
+        break;
+      }
+      case 'unban': {
+        // 队长解除移出（同 Rust）：只摘黑名单不自动拉回
+        // 房间，对方凭邀请码重新 join
+        if (from !== CAPTAIN_ID) break;
+        const who = str(p.memberId);
+        st.banned = st.banned.filter((m) => m !== who);
         break;
       }
       default:
@@ -401,6 +440,107 @@ export function reduceTeamEvents(events: TeamEvent[]): TeamCollabState {
     }
   }
   return st;
+}
+
+/** 队长转让接任重放清单（纯逻辑）：旧房协同状态带进新房，
+ * 不然接任即任务/聊天/公告全丢、全队进一间空房。按旧
+ * seq 序重放 task/subtask/task-status/chat/announce +
+ * 每人最新 profile（名字/模型立刻可见、isKnownMember
+ * 认人）；join/leave/kick/unban/snapshot/ready/转让类
+ * 不重放（成员重新 join、快照新队长发布、准备态重来）。
+ * 归属 remap：旧房 'captain' 是旧队长 -> 其 memberId，
+ * 接任者旧 memberId -> 新房 'captain'（任务指派/聊天
+ * 发送者/资料都不串人）。clientEventId 确定性生成，
+ * 接任重试同房重放不重复入列。 */
+export interface TransferReplayEvent {
+  type: string; memberId: string; payload: unknown;
+  clientEventId: string;
+}
+export function buildTransferReplay(
+  events: TeamEvent[],
+  opts: { oldCaptainMemberId: string; newCaptainMemberId: string },
+): TransferReplayEvent[] {
+  const remap = (id: string): string => {
+    if (id === CAPTAIN_ID) return opts.oldCaptainMemberId || CAPTAIN_ID;
+    if (opts.newCaptainMemberId && id === opts.newCaptainMemberId) {
+      return CAPTAIN_ID;
+    }
+    return id;
+  };
+  const sorted = [...events].sort((a, b) => a.seq - b.seq);
+  const latestProfileSeq = new Map<string, number>();
+  for (const ev of sorted) {
+    if (ev.type === 'profile') {
+      latestProfileSeq.set(str(ev.memberId), ev.seq);
+    }
+  }
+  const out: TransferReplayEvent[] = [];
+  for (const ev of sorted) {
+    const from = str(ev.memberId);
+    const p = obj(ev.payload);
+    const base = {
+      type: ev.type, memberId: remap(from),
+      clientEventId: `replay-${ev.seq}-${ev.type}`,
+    };
+    switch (ev.type) {
+      case 'profile':
+        if (latestProfileSeq.get(from) !== ev.seq) break;
+        out.push({ ...base, payload: { ...p } });
+        break;
+      case 'task':
+      case 'subtask': {
+        const payload: Record<string, unknown> = { ...p };
+        if (typeof payload.assignee === 'string' && payload.assignee) {
+          payload.assignee = remap(str(payload.assignee));
+        }
+        out.push({ ...base, payload });
+        break;
+      }
+      case 'reassign': {
+        const payload: Record<string, unknown> = { ...p };
+        if (typeof payload.assignee === 'string' && payload.assignee) {
+          payload.assignee = remap(str(payload.assignee));
+        }
+        // 新房队长专属事件 memberId 须为 captain 才归约；
+        // 旧队长改派记录以新队长身份重放（归属已 remap）
+        out.push({ ...base, memberId: CAPTAIN_ID, payload });
+        break;
+      }
+      case 'takeover':
+        out.push({ ...base, memberId: CAPTAIN_ID, payload: { ...p } });
+        break;
+      case 'task-status':
+        // 旧队长改的状态以新 captain 身份重放才归约得动
+        // （remap 成旧队长 id 时他既不是指派人也不是
+        // 新房队长，状态会被丢）；队员改的保留本人
+        out.push({
+          ...base,
+          memberId: from === CAPTAIN_ID ? CAPTAIN_ID : base.memberId,
+          payload: { ...p },
+        });
+        break;
+      case 'chat':
+      case 'announce':
+        out.push({ ...base, payload: { ...p } });
+        break;
+      default:
+        break;
+    }
+  }
+  // announce/takeover/reassign/task 归约要求发送者为
+  // captain：task 旧发送者本就是 captain，remap 后变成
+  // 旧队长 id 会被归约丢弃——这类队长专属事件统一以
+  // 新 captain 身份重放（createdBy 随之变新队长，任务
+  // 本体/指派不变）。
+  for (const e of out) {
+    if (['task', 'announce'].includes(e.type)) e.memberId = CAPTAIN_ID;
+  }
+  // profile 先行：reassign/认领归约要 isKnownMember 认人，
+  // 最新 profile 的原 seq 可能排在改派之后，先发才不丢
+  return [
+    ...out.filter((e) => e.type === 'profile'),
+    ...out.filter((e) => e.type !== 'profile'),
+  ];
 }
 
 /** 本地回显对账：已确认聊天（事件流）+ 未回流的本地待确认，

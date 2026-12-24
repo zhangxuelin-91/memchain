@@ -3171,22 +3171,68 @@ pub(crate) fn handle_files_read(req: &Json) -> Json {
         Some(p) => p,
         None => return http_err(403, "缺 path"),
     };
-    // encoding=base64：二进制回读（图片附件刷新后重显）。
-    // 图片附件上限 4MB，高于文本直读 2MB 上限，这里单独放宽到
-    // 8MB；路径仍走沙箱 resolve 权限判定，不绕档。
+    // encoding=base64：二进制回读（图片附件/预览/下载）。
+    // head=N：只回前 N 字节 + size 全长 + truncated（大文本
+    // 预览走 head，不再被整读上限一刀切）；无 head 时先
+    // metadata 预检再限量读，超 8MB 不整份进内存才被拒
+    // （旧版 fs::read 后判大小，大文件预览/下载同死）。
+    // 路径仍走沙箱 resolve 权限判定，不绕档。空文件回空
+    // contentBase64 + size 0，不误报读不了。
     let base64 = pick_str(req, &b, &["encoding"]).as_deref() == Some("base64");
+    let head: Option<u64> = match pick_str(req, &b, &["head"]) {
+        None => None,
+        Some(v) => match v.trim().parse::<u64>() {
+            Ok(n) if n > 0 => Some(n.min(memchain_core::sandbox::MAX_BASE64_BYTES)),
+            _ => return http_err(400, "head 必须是正整数字节数"),
+        },
+    };
     with_store(req, |store| {
         let (sb, _) = match sandbox_for(store, &ctx.workspace) {
             Ok(v) => v,
             Err(e) => return e,
         };
-        if base64 {
-            let resolved = match sb.resolve(Path::new(&path), false) {
-                Ok(p) => p,
-                Err(e) => return http_err(403, e.to_string()),
+        if let Some(max) = head {
+            return match sb.read_head(Path::new(&path), max) {
+                Ok(h) if base64 => http_ok(vec![
+                    ("path".into(), s(path.clone())),
+                    ("engine".into(), s("rust-core")),
+                    ("size".into(), n(h.total as i64)),
+                    ("returnedBytes".into(), n(h.bytes.len() as i64)),
+                    ("truncated".into(), Json::Bool(h.truncated)),
+                    ("encoding".into(), s("base64")),
+                    (
+                        "contentBase64".into(),
+                        s(memchain_model::b64::encode(&h.bytes)),
+                    ),
+                ]),
+                Ok(h) => {
+                    // 文本 head 可能切在多字节字符中间：只回完整
+                    // UTF-8 前缀，截断由 truncated 明示，不塞 �。
+                    let valid = match std::str::from_utf8(&h.bytes) {
+                        Ok(_) => h.bytes.len(),
+                        Err(e) => e.valid_up_to(),
+                    };
+                    http_ok(vec![
+                        ("path".into(), s(path.clone())),
+                        ("engine".into(), s("rust-core")),
+                        ("size".into(), n(h.total as i64)),
+                        ("returnedBytes".into(), n(valid as i64)),
+                        ("truncated".into(), Json::Bool(h.truncated)),
+                        (
+                            "content".into(),
+                            s(String::from_utf8_lossy(&h.bytes[..valid]).into_owned()),
+                        ),
+                    ])
+                }
+                Err(e) => http_err(403, format!("文件读不了：{e}")),
             };
-            return match std::fs::read(&resolved) {
-                Ok(bytes) if bytes.len() <= 8_000_000 => http_ok(vec![
+        }
+        if base64 {
+            return match sb.read_bytes_capped(
+                Path::new(&path),
+                memchain_core::sandbox::MAX_BASE64_BYTES,
+            ) {
+                Ok(bytes) => http_ok(vec![
                     ("path".into(), s(path.clone())),
                     ("engine".into(), s("rust-core")),
                     ("size".into(), n(bytes.len() as i64)),
@@ -3196,9 +3242,9 @@ pub(crate) fn handle_files_read(req: &Json) -> Json {
                         s(memchain_model::b64::encode(&bytes)),
                     ),
                 ]),
-                Ok(bytes) => http_err(
+                Err(memchain_core::CoreError::TooLarge { size, .. }) => http_err(
                     403,
-                    format!("文件太大（{} 字节），base64 回读上限 8MB", bytes.len()),
+                    format!("文件太大（{size} 字节），base64 回读上限 8MB"),
                 ),
                 Err(e) => http_err(403, format!("文件读不了：{e}")),
             };
@@ -3595,16 +3641,27 @@ pub(crate) fn handle_team_discover(req: &Json) -> Json {
 }
 
 
-// 成员令牌本机存储（0.4.12）：键只按邀请码+memberId
-// 哈希，不含 captainUrl——队长机换 IP/端口后令牌不丢、
-// 不再被旧哈希锁死（代价：同邀请码+同 memberId 的另一
-// 间房会共用一格，顺序进房时后房令牌覆盖前房；同一时刻
-// 只在一间房，接受此取舍）。旧键（含 base）只读迁移。
-fn team_token_kv_key(code: &str, member: &str) -> String {
-    format!("team-member-token:{}", memchain_update::sha256_hex(format!("{code}|{member}").as_bytes()))
+// 成员令牌本机存储：键含规范化 captainUrl+邀请码+
+// memberId。旧键只按邀请码+memberId 时，同码+同 id 的
+// 另一间房（冒充队长机）会共用同一令牌格：进假房时
+// join 送出的哈希/明文可被拿去冒充进真房。队长机换
+// IP 后键变化会新生成令牌、旧房哈希对不上——此时队长
+// unban/移出后重入，或成员换 memberId；安全优先于
+// 换 IP 免重入。旧键（未规范化 base / 无 base）只读
+// 迁移一次并删除，迁移后不再跨房共用。
+fn team_token_kv_key(base: &str, code: &str, member: &str) -> String {
+    let captain = memchain_team::normalize_captain_url(base)
+        .unwrap_or_else(|| base.trim().trim_end_matches('/').to_lowercase());
+    format!("team-member-token:{}", memchain_update::sha256_hex(format!("{captain}|{code}|{member}").as_bytes()))
 }
-fn team_token_legacy_key(base: &str, code: &str, member: &str) -> String {
-    format!("team-member-token:{}", memchain_update::sha256_hex(format!("{base}|{code}|{member}").as_bytes()))
+fn team_token_legacy_keys(base: &str, code: &str, member: &str) -> Vec<String> {
+    let mut keys = vec![
+        format!("team-member-token:{}", memchain_update::sha256_hex(format!("{base}|{code}|{member}").as_bytes())),
+        format!("team-member-token:{}", memchain_update::sha256_hex(format!("{code}|{member}").as_bytes())),
+    ];
+    keys.retain(|k| k != &team_token_kv_key(base, code, member));
+    keys.dedup();
+    keys
 }
 /// kv 落盘失败时的进程内兜底：令牌先记内存、接口报错，
 /// 重试时从内存取令牌鉴权并再试落盘，db 恢复即存下，
@@ -3617,14 +3674,14 @@ fn team_token_memory() -> &'static Mutex<HashMap<String, String>> {
 /// 旧键/内存命中需迁移落盘。
 fn team_token_load(req: &Json, base: &str, code: &str, member: &str) -> Option<(String, bool)> {
     if member.is_empty() { return None; }
-    let key = team_token_kv_key(code, member);
-    let legacy = team_token_legacy_key(base, code, member);
+    let key = team_token_kv_key(base, code, member);
+    let legacy = team_token_legacy_keys(base, code, member);
     let found = with_store(req, |store| {
         if let Ok(Some(v)) = store.kv_get(&key) {
             if !v.is_empty() { return Json::Arr(vec![s(v), Json::Bool(false)]); }
         }
-        if legacy != key {
-            if let Ok(Some(v)) = store.kv_get(&legacy) {
+        for old in &legacy {
+            if let Ok(Some(v)) = store.kv_get(old) {
                 if !v.is_empty() { return Json::Arr(vec![s(v), Json::Bool(true)]); }
             }
         }
@@ -3643,12 +3700,21 @@ fn team_token_load(req: &Json, base: &str, code: &str, member: &str) -> Option<(
         .map(|v| (v, true))
 }
 /// 落盘令牌：失败记内存并回 Err，调用方报错不假成功。
-fn team_token_save(req: &Json, code: &str, member: &str, token: &str) -> Result<(), Json> {
+fn team_token_save(req: &Json, base: &str, code: &str, member: &str, token: &str) -> Result<(), Json> {
     if member.is_empty() || token.is_empty() { return Ok(()); }
-    let key = team_token_kv_key(code, member);
+    let key = team_token_kv_key(base, code, member);
+    let legacy = team_token_legacy_keys(base, code, member);
     let t = token.to_string();
     let saved = with_store(req, |store| {
-        Json::Bool(store.kv_set(&key, &t).is_ok())
+        if store.kv_set(&key, &t).is_err() {
+            return Json::Bool(false);
+        }
+        // 旧键迁移后删除：留着无 base 旧键会让同码另一
+        // 间房再读到同一令牌，跨房共用没真正切断。
+        for old in &legacy {
+            let _ = store.kv_delete(old);
+        }
+        Json::Bool(true)
     });
     if saved == Json::Bool(true) {
         team_token_memory().lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
@@ -3671,14 +3737,14 @@ fn team_token_save(req: &Json, code: &str, member: &str, token: &str) -> Result<
 fn team_token_ensure(req: &Json, base: &str, code: &str, member: &str) -> Result<(String, String), Json> {
     let token = match team_token_load(req, base, code, member) {
         Some((t, needs_save)) => {
-            if needs_save { team_token_save(req, code, member, &t)?; }
+            if needs_save { team_token_save(req, base, code, member, &t)?; }
             t
         }
         None => {
             let mut bytes = [0u8; memchain_account::token::TOKEN_BYTES];
             memchain_account::fill_random(&mut bytes);
             let t = memchain_account::token_from_random_bytes(&bytes);
-            team_token_save(req, code, member, &t)?;
+            team_token_save(req, base, code, member, &t)?;
             t
         }
     };
@@ -3688,10 +3754,10 @@ fn team_token_ensure(req: &Json, base: &str, code: &str, member: &str) -> Result
 /// remote 错误 -> HTTP 错误：reason 原样透传（被踢等），
 /// Err 携带的新令牌先落盘（落盘失败改回落盘错误，
 /// 令牌已记内存重试可鉴权）。
-fn team_remote_err(req: &Json, code: &str, fallback_member: Option<&str>, e: memchain_team::remote::RemoteError) -> Json {
+fn team_remote_err(req: &Json, base: &str, code: &str, fallback_member: Option<&str>, e: memchain_team::remote::RemoteError) -> Json {
     if let Some(t) = e.member_token.as_deref() {
         let mid = e.member_id.as_deref().or(fallback_member).unwrap_or("");
-        if let Err(save_err) = team_token_save(req, code, mid, t) {
+        if let Err(save_err) = team_token_save(req, base, code, mid, t) {
             return save_err;
         }
     }
@@ -3814,19 +3880,19 @@ pub(crate) fn handle_team_mirror(req: &Json) -> Json {
             if let Some(t) = d.get("memberToken").and_then(|v| v.as_str()) {
                 let mid = d.get("memberId").and_then(|v| v.as_str())
                     .or(member_id.as_deref()).unwrap_or("");
-                if let Err(e) = team_token_save(req, &code, mid, t) {
+                if let Err(e) = team_token_save(req, &base, &code, mid, t) {
                     return e;
                 }
             }
             let mut pairs = vec![];
-            for k in ["seq", "events", "members", "memberId", "truncated"] {
+            for k in ["seq", "events", "members", "memberId", "truncated", "banned"] {
                 if let Some(v) = d.get(k) {
                     pairs.push((k.to_string(), value_to_json(v)));
                 }
             }
             http_ok(pairs)
         }
-        Err(e) => team_remote_err(req, &code, member_id.as_deref(), e),
+        Err(e) => team_remote_err(req, &base, &code, member_id.as_deref(), e),
     }
 }
 
@@ -3870,7 +3936,7 @@ pub(crate) fn handle_team_push_remote(req: &Json) -> Json {
     ) {
         Ok(d) => {
             if let Some(t) = d.get("memberToken").and_then(|v| v.as_str()) {
-                if let Err(e) = team_token_save(req, &code, &member_id, t) {
+                if let Err(e) = team_token_save(req, &base, &code, &member_id, t) {
                     return e;
                 }
             }
@@ -3884,7 +3950,7 @@ pub(crate) fn handle_team_push_remote(req: &Json) -> Json {
             }
             http_ok(pairs)
         }
-        Err(e) => team_remote_err(req, &code, Some(&member_id), e),
+        Err(e) => team_remote_err(req, &base, &code, Some(&member_id), e),
     }
 }
 
@@ -3905,6 +3971,7 @@ fn invite_to_json(i: &memchain_team::TeamInvite) -> Json {
         ("code".into(), s(i.code.clone())),
         ("at".into(), n(i.at)),
         ("expiresAt".into(), n(i.expires_at)),
+        ("hostMismatch".into(), Json::Bool(i.host_mismatch)),
     ])
 }
 
@@ -3925,10 +3992,15 @@ pub(crate) fn handle_team_invite_receive(req: &Json) -> Json {
         Err(hint) => return http_err(400, hint),
     };
     let id = invite.id.clone();
-    let is_new = team_invite_inbox()
+    let is_new = match team_invite_inbox()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .receive(invite, now);
+        .receive(invite, now)
+    {
+        Ok(v) => v,
+        // per-IP 限流：429 不入箱，发送方界面退回复制邀请
+        Err(hint) => return http_err(429, hint),
+    };
     http_ok(vec![
         ("inviteId".into(), s(id)),
         ("isNew".into(), Json::Bool(is_new)),

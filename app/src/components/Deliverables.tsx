@@ -6,48 +6,202 @@ import { createPortal } from 'react-dom';
 import * as api from '../lib/api';
 import { fmtSize } from '../lib/compose';
 import {
-  deliverablesOf, mergeDeliverables, type Deliverable,
+  canonicalPathKey, deliverablesOf, hasDeliverableExt,
+  mergeDeliverables, subtreeIds, type Deliverable,
 } from '../lib/deliverables';
 import { scrubVerbatimText } from '../lib/paths';
+import type { Message } from '../lib/types';
 import { useActiveSession, useAppStore } from '../store/useAppStore';
 import { IconChevronD, IconClose, IconFile } from './icons';
 
 const errText = (e: unknown) =>
   scrubVerbatimText(e instanceof Error ? e.message : String(e));
 
-/** 当前对话交付产物：消息提取 + 工作区本对话期间新文件并入 */
+const joinPath = (dir: string, name: string) =>
+  dir ? `${dir.replace(/[/\\]+$/, '')}/${name}` : name;
+
+/** 路径的父目录（存在校验按目录批量列）；裸名归工作区 */
+function parentDir(path: string, fallback: string): string {
+  const cut = Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\'));
+  if (cut < 0) return fallback;
+  if (cut === 0) return '/';
+  if (cut === 2 && path[1] === ':') return path.slice(0, 3);
+  return path.slice(0, cut);
+}
+
+// 扫描跳过的过程目录：依赖/构建/版本库/附件不是交付产物
+const SCAN_SKIP_DIRS = new Set([
+  '.git', 'node_modules', 'target', 'dist', 'build', '.next',
+  '__pycache__', 'attachments', '.cache', 'vendor',
+]);
+const SCAN_MAX_DEPTH = 3;
+const SCAN_MAX_DIRS = 48;
+
+/** 限深递归扫工作区（旧版只扫顶层，子目录交付全漏）：
+ * 深度≤3、目录≤48、扩展名过滤、隐藏/过程目录跳过。
+ * 归属不只看 mtime：须在本对话存续窗内，且同一时刻没有
+ * 另一个同工作区对话也存续（否则分不清是谁产的，不冒认，
+ * 消息里明确提到的文件不受此限）。 */
+async function scanWorkspace(
+  workPath: string, created: number, until: number,
+  ambiguous: (mtime: number) => boolean,
+): Promise<Deliverable[]> {
+  const out: Deliverable[] = [];
+  const visited = new Set<string>();
+  const queue: { path?: string; depth: number; rel: string }[] =
+    [{ path: workPath || undefined, depth: 0, rel: '' }];
+  let dirs = 0;
+  while (queue.length && dirs < SCAN_MAX_DIRS) {
+    const batch = queue.splice(0, 6);
+    dirs += batch.length;
+    const results = await Promise.all(batch.map(async (q) => {
+      try { return { q, d: await api.listFiles(q.path) }; }
+      catch { return null; }
+    }));
+    for (const r of results) {
+      if (!r) continue;
+      const base = r.d.path || r.q.path || workPath;
+      const key = canonicalPathKey(base);
+      if (visited.has(key)) continue;
+      visited.add(key);
+      for (const f of r.d.files) {
+        if (f.dir) {
+          if (r.q.depth < SCAN_MAX_DEPTH && !f.name.startsWith('.')
+            && !SCAN_SKIP_DIRS.has(f.name.toLowerCase())) {
+            queue.push({
+              path: joinPath(base, f.name), depth: r.q.depth + 1,
+              rel: r.q.rel ? `${r.q.rel}/${f.name}` : f.name,
+            });
+          }
+        } else if (!f.name.startsWith('.') && hasDeliverableExt(f.name)
+          && f.mtime >= created && f.mtime <= until
+          && !ambiguous(f.mtime)) {
+          out.push({
+            // path 必须带目录：只写裸文件名会去工作区根目录读
+            // 同名另一文件（或读不到），workPath 非根时全错
+            path: joinPath(base, f.name), name: f.name,
+            desc: r.q.rel
+              ? `本对话期间产生的文件（${r.q.rel}/）`
+              : '本对话期间产生的文件',
+            size: f.size, mtime: f.mtime,
+          });
+        }
+      }
+    }
+  }
+  return out.sort((a, b) => (b.mtime ?? 0) - (a.mtime ?? 0)).slice(0, 60);
+}
+
+/** 当前对话交付产物：消息提取（含子对话按需拉消息）+
+ * 工作区限深扫描并入；消息路径做存在校验，幻觉/已删路径
+ * 不出死卡（目录列不出时保留，不误杀权限外真文件）。 */
 export function useDeliverables(): Deliverable[] {
   const s = useAppStore();
   const session = useActiveSession();
   const [extra, setExtra] = useState<Deliverable[]>([]);
+  const [childMsgs, setChildMsgs] =
+    useState<Record<string, Message[]>>({});
+  const [verified, setVerified] = useState<{
+    key: string; keep: Set<string>;
+    meta: Map<string, { size: number; mtime: number }>;
+  } | null>(null);
   const rootId = session?.id ?? null;
   const created = session?.created ?? 0;
   const workPath = session?.workPath || s.health?.workspace || '';
   const msgCount = session?.messages.length ?? 0;
+  const updated = session?.updated ?? 0;
+  const subtree = subtreeIds(s.sessions, rootId);
+  const subtreeKey = subtree.join('|');
+  // 子对话懒加载未拉过消息时其交付全漏：按需拉（上限 20 个），
+  // 只存本地不写 store，拉不到的跳过不报错打扰。
+  const needChild = s.sessions
+    .filter((x) => x.id !== rootId && subtree.includes(x.id)
+      && !x.loaded && x.messages.length === 0 && !childMsgs[x.id])
+    .map((x) => x.id).slice(0, 20);
+  const needKey = needChild.join('|');
+  useEffect(() => {
+    if (!needKey || s.conn !== 'online') return;
+    let alive = true;
+    Promise.allSettled(needKey.split('|').map(async (id) => ({
+      id, messages: await api.listMessages(id),
+    }))).then((rs) => {
+      if (!alive) return;
+      setChildMsgs((prev) => {
+        const next = { ...prev };
+        for (const r of rs) {
+          if (r.status === 'fulfilled') next[r.value.id] = r.value.messages;
+        }
+        return next;
+      });
+    });
+    return () => { alive = false; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [needKey, s.conn]);
   useEffect(() => {
     setExtra([]);
-    if (!rootId || s.conn !== 'online') return;
+    if (!rootId || s.conn !== 'online' || !created) return;
     let alive = true;
-    api.listFiles(workPath || undefined).then((d) => {
-      if (!alive) return;
-      // 只算本对话开始后产生/更新的文件，旧文件不冒充本对话交付
-      const fresh = d.files
-        .filter((f) => !f.dir && f.mtime >= created - 60_000)
-        .map((f) => ({
-          // path 必须带目录：只写裸文件名会去工作区根目录读同名
-          // 另一文件（或读不到），workPath 非根时全错（0.4.12）
-          path: workPath
-            ? `${workPath.replace(/[/\\]+$/, '')}/${f.name}` : f.name,
-          name: f.name,
-          desc: '本对话期间产生的文件', size: f.size, mtime: f.mtime,
-        }));
-      setExtra(fresh);
-    }).catch(() => { /* 读不到就只显示消息里提到的，不报错打扰 */ });
+    const inSubtree = new Set(subtreeKey.split('|'));
+    const others = s.sessions.filter((x) => !inSubtree.has(x.id)
+      && canonicalPathKey(x.workPath || s.health?.workspace || '')
+        === canonicalPathKey(workPath));
+    const ambiguous = (mtime: number) => others.some(
+      (x) => x.created <= mtime && mtime <= (x.updated || x.created));
+    // 存续窗：创建到最后活动 +10 分钟宽限（长任务写文件在
+    // 回复落库前）；旧对话重开时今天别处改的文件不串进来。
+    const until = Math.max(updated, created) + 600_000;
+    scanWorkspace(workPath, created, until, ambiguous)
+      .then((fresh) => { if (alive) setExtra(fresh); })
+      .catch(() => { /* 读不到就只显示消息里提到的，不报错打扰 */ });
     return () => { alive = false; };
     // msgCount 变化（新回复交付文件）时重扫
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [rootId, created, workPath, s.conn, msgCount]);
-  return mergeDeliverables(deliverablesOf(s.sessions, rootId), extra);
+  const effective = s.sessions.map((x) => (childMsgs[x.id]
+    ? { ...x, messages: childMsgs[x.id] } : x));
+  const baseAll = deliverablesOf(effective, rootId);
+  const baseKey = baseAll.map((d) => canonicalPathKey(d.path)).join('|');
+  // 存在校验：按父目录批量列（≤16 个目录），列得清且文件
+  // 不在其中才撤卡；列失败（权限外/相对家目录/断线）保留。
+  useEffect(() => {
+    if (!baseKey || s.conn !== 'online') return;
+    let alive = true;
+    const dirs = [...new Set(baseAll.map(
+      (d) => parentDir(d.path, workPath)))].slice(0, 16);
+    Promise.all(dirs.map(async (dir) => {
+      try { return { dir, d: await api.listFiles(dir || undefined) }; }
+      catch { return { dir, d: null }; }
+    })).then((listings) => {
+      if (!alive) return;
+      const byDir = new Map(listings.map((x) => [x.dir, x.d]));
+      const keep = new Set<string>();
+      const meta = new Map<string, { size: number; mtime: number }>();
+      for (const d of baseAll) {
+        const dir = parentDir(d.path, workPath);
+        const listing = byDir.get(dir);
+        const key = canonicalPathKey(d.path);
+        if (!listing) { keep.add(key); continue; }
+        const hit = listing.files.find((f) => !f.dir
+          && f.name.toLowerCase() === d.name.toLowerCase());
+        if (hit) {
+          keep.add(key);
+          meta.set(key, { size: hit.size, mtime: hit.mtime });
+        }
+      }
+      setVerified({ key: baseKey, keep, meta });
+    }).catch(() => { /* 校验失败保留原卡，不误杀 */ });
+    return () => { alive = false; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [baseKey, workPath, s.conn]);
+  const base = verified && verified.key === baseKey
+    ? baseAll
+      .filter((d) => verified.keep.has(canonicalPathKey(d.path)))
+      .map((d) => {
+        const m = verified.meta.get(canonicalPathKey(d.path));
+        return m ? { ...d, size: d.size ?? m.size } : d;
+      })
+    : baseAll;
+  return mergeDeliverables(base, extra);
 }
 
 type OpenWay = 'view' | 'download' | 'copy' | 'mention';
@@ -121,23 +275,51 @@ async function loadDocViewer() {
   return m.DocViewer;
 }
 
-// 文本预览按字节解码：UTF-8 严格解码失败回退 GBK（中文 Windows
-// 记事本存的 .txt/.log 多是 GBK，服务端按 UTF-8 读会满屏 �）。
-// 字节回读失败（超限等）再退回服务端文本读，不让预览直接挂。
-async function readTextDecoded(path: string, size?: number): Promise<string> {
-  if (size === 0) return '';
-  try {
-    const url = await api.readFileDataUrl(path);
-    const buf = await (await fetch(url)).arrayBuffer();
+// 预览上限与 core 对齐：整读 base64 8MB（core 先 metadata
+// 预检，超限快速明示不整读）；文本走 head 只读前 512KB，
+// 大日志/大文本不再与图片视频一起死在 8MB。
+const PREVIEW_MAX_BYTES = 8_000_000;
+const TEXT_HEAD_BYTES = 512_000;
+
+// 文本预览按字节解码：UTF-8 严格解码失败回退 GBK（中文
+// Windows 记事本存的 .txt/.log 多是 GBK）。head 可能切在
+// 多字节字符中间：先削尾重试 UTF-8，仍失败才判 GBK。
+function decodeTextBytes(buf: ArrayBuffer): string {
+  for (let cut = 0; cut <= 3 && cut < buf.byteLength; cut++) {
     try {
-      return new TextDecoder('utf-8', { fatal: true }).decode(buf)
+      return new TextDecoder('utf-8', { fatal: true })
+        .decode(cut ? buf.slice(0, buf.byteLength - cut) : buf)
         .replace(/^\uFEFF/, '');
-    } catch {
-      return new TextDecoder('gbk').decode(buf).replace(/^\uFEFF/, '');
-    }
+    } catch { /* 削尾再试 / 落 GBK */ }
+  }
+  return new TextDecoder('gbk').decode(buf)
+    .replace(/^\uFEFF/, '').replace(/\uFFFD+$/, '');
+}
+
+async function readTextPreview(
+  path: string, size?: number,
+): Promise<{ text: string; truncated: boolean }> {
+  if (size === 0) return { text: '', truncated: false };
+  try {
+    const d = await api.api<{
+      contentBase64?: string; size?: number; truncated?: boolean;
+    }>(`/api/files/read?path=${encodeURIComponent(path)}`
+      + `&encoding=base64&head=${TEXT_HEAD_BYTES}`);
+    const buf = await (await fetch(
+      `data:application/octet-stream;base64,${d.contentBase64 ?? ''}`,
+    )).arrayBuffer();
+    return { text: decodeTextBytes(buf), truncated: !!d.truncated };
   } catch {
-    const d = await api.readFile(path);
-    return d.content;
+    // 旧 core 不认 head（整读或超限拒）：退回整读字节解码，
+    // 再不行服务端文本读，不让预览直接挂。
+    try {
+      const url = await api.readFileDataUrl(path);
+      const buf = await (await fetch(url)).arrayBuffer();
+      return { text: decodeTextBytes(buf), truncated: false };
+    } catch {
+      const d = await api.readFile(path);
+      return { text: d.content, truncated: false };
+    }
   }
 }
 
@@ -165,6 +347,10 @@ export function DeliverableCard({ file, onMention }: {
   const viewerRef = useRef<Viewer | null>(null);
   const sigRef = useRef('');
   const [stale, setStale] = useState(false);
+  // 实时刷新失败退避明示：旧版每 2 秒静默重试永不提示，
+  // 文件被删/写坏时预览停在旧版用户无从知晓。
+  const [liveErr, setLiveErr] = useState('');
+  const failRef = useRef(0);
   viewerRef.current = viewer;
   // 加载竞态 token（0.4.12）：每次新加载/关闭递增，旧加载的
   // await 回来后 token 不符就丢弃——否则关掉预览后旧结果又把
@@ -176,6 +362,8 @@ export function DeliverableCard({ file, onMention }: {
     loadingRef.current = null;
     if (viewerRef.current?.icon) URL.revokeObjectURL(viewerRef.current.icon);
     setStale(false);
+    setLiveErr('');
+    failRef.current = 0;
     setViewer(null);
   };
 
@@ -208,14 +396,15 @@ export function DeliverableCard({ file, onMention }: {
 
   // 全面预览：办公文档/图片/音视频/网页/文本/APK·压缩包目录。
   // live 时每 2 秒重读，AI 改文件后预览实时刷新（内容没变不重绘）。
-  const fileSig = async (): Promise<string> => {
+  const fileMeta = async (): Promise<
+    { sig: string; size: number } | null> => {
     try {
-      const cut = Math.max(file.path.lastIndexOf('/'), file.path.lastIndexOf('\\'));
-      const dir = cut > 0 ? file.path.slice(0, cut) : undefined;
-      const d = await api.listFiles(dir);
-      const f = d.files.find((x) => x.name === file.name);
-      return f ? `${f.mtime}:${f.size}` : '';
-    } catch { return ''; }
+      const dir = parentDir(file.path, '');
+      const d = await api.listFiles(dir || undefined);
+      const f = d.files.find((x) => !x.dir
+        && x.name.toLowerCase() === file.name.toLowerCase());
+      return f ? { sig: `${f.mtime}:${f.size}`, size: f.size } : null;
+    } catch { return null; }
   };
   const loadViewer = async (silent = false) => {
     // 手动加载进行中时静默轮询不插队（会把手动结果作废）；
@@ -230,23 +419,44 @@ export function DeliverableCard({ file, onMention }: {
       // 失败后签名已更新，之后每轮都判「未变」不再重试，
       // 预览永远停在旧版且不提示。
       let pendingSig = '';
+      let knownSize = file.size;
       if (silent) {
         // 未变不重读：先查 mtime/size 签名；音视频/文档/网页/压缩包
         // 自动重绘会重置播放/页码，只提示已更新、手动刷新
-        const sig = await fileSig();
+        const meta = await fileMeta();
         if (!alive()) return;
+        const sig = meta?.sig ?? '';
+        if (meta) knownSize = meta.size;
         if (sig && sig === sigRef.current) return;
         const kind = viewerRef.current?.kind;
         if (kind && !['text', 'image'].includes(kind)) { setStale(true); return; }
         pendingSig = sig;
       } else {
-        pendingSig = await fileSig();
+        const meta = await fileMeta();
         if (!alive()) return;
+        pendingSig = meta?.sig ?? '';
+        if (meta) knownSize = meta.size;
       }
       const commitSig = () => {
         if (pendingSig) sigRef.current = pendingSig;
         setStale(false);
       };
+      // 空文件不误报「数据为空/打开失败」：明示 0 字节
+      if (knownSize === 0) {
+        setViewer({ name: file.name, kind: 'text', stamp,
+          src: '（空文件，0 字节，没有内容可预览）' });
+        commitSig();
+        setLiveAt(new Date().toLocaleTimeString('zh-CN', { hour12: false }));
+        return;
+      }
+      // 超 8MB 非文本：前端先明示，不发注定被拒的整读请求
+      // （core 侧同样 metadata 预检）；文本走 head 不受此限。
+      if (knownSize != null && knownSize > PREVIEW_MAX_BYTES
+        && !TEXT_EXTS.includes(ext) && ext) {
+        throw new Error(
+          `文件 ${fmtSize(knownSize)}，超过软件内预览上限 8MB`
+          + '（下载同样受 8MB 上限，请直接在文件管理器里打开）');
+      }
       if (ARCHIVE_EXTS.includes(ext)) {
         const url = await api.readFileDataUrl(file.path);
         const buf = await (await fetch(url)).arrayBuffer();
@@ -283,12 +493,12 @@ export function DeliverableCard({ file, onMention }: {
         if (!alive()) return;
         setViewer({ name: file.name, kind: 'frame', stamp, src });
       } else if (TEXT_EXTS.includes(ext) || !ext) {
-        const content = await readTextDecoded(file.path, file.size);
+        const r = await readTextPreview(file.path, knownSize);
         if (!alive()) return;
-        const src = content.slice(0, 400_000);
+        const src = r.text.slice(0, 400_000);
         if (!silent || viewerRef.current?.src !== src) {
           setViewer({ name: file.name, kind: 'text', src, stamp,
-            truncated: content.length > src.length });
+            truncated: r.truncated || r.text.length > src.length });
         }
       } else if (!silent) {
         s.showNotice(`「${file.name}」是二进制文件，软件内看不了原文；用「下载到本机」后以对应程序打开`);
@@ -300,18 +510,45 @@ export function DeliverableCard({ file, onMention }: {
       if (alive()) loadingRef.current = null;
     }
   };
-  // 手动刷新走带错误提示的入口，不裸 void 吞掉失败（0.4.12）
+  // 手动刷新走带错误提示的入口，不裸 void 吞掉失败；
+  // 成功清退避计数，失败同步明示到预览条。
   const refreshViewer = () => {
-    loadViewer().catch((e) => {
+    loadViewer().then(() => {
+      failRef.current = 0;
+      setLiveErr('');
+    }).catch((e) => {
+      failRef.current += 1;
+      setLiveErr(`刷新失败：${errText(e)}`);
       s.showNotice(`「${file.name}」刷新失败：${errText(e)}`);
     });
   };
+  // 实时轮询失败指数退避（2s→4s→…→30s 封顶）并明示下次
+  // 重试，旧版固定 2 秒静默重试：文件被删也每 2 秒打一次
+  // 请求且界面毫无提示。成功即恢复 2 秒节奏。
   useEffect(() => {
     if (!viewer || !live) return;
-    const t = window.setInterval(() => {
-      loadViewer(true).catch(() => { /* AI 写一半读不到，下轮再试 */ });
-    }, 2000);
-    return () => window.clearInterval(t);
+    let alive = true;
+    let timer: number | undefined;
+    const tick = async () => {
+      try {
+        await loadViewer(true);
+        failRef.current = 0;
+        if (alive) setLiveErr('');
+        if (alive) timer = window.setTimeout(() => void tick(), 2000);
+      } catch (e) {
+        failRef.current += 1;
+        const delay = Math.min(
+          30_000, 2000 * 2 ** Math.min(failRef.current, 4));
+        if (alive) {
+          setLiveErr(`刷新失败：${errText(e)}，`
+            + `${Math.round(delay / 1000)} 秒后自动重试`
+            + `（第 ${failRef.current} 次）`);
+          timer = window.setTimeout(() => void tick(), delay);
+        }
+      }
+    };
+    timer = window.setTimeout(() => void tick(), 2000);
+    return () => { alive = false; window.clearTimeout(timer); };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [!!viewer, live, file.path]);
 
@@ -330,6 +567,22 @@ export function DeliverableCard({ file, onMention }: {
     try {
       if (way === 'view') { await loadViewer(); }
       else {
+        // 空文件直接下空包、超限先明示，都不发注定失败的整读
+        const size = file.size ?? (await fileMeta())?.size;
+        if (size === 0) {
+          const a = document.createElement('a');
+          a.href = URL.createObjectURL(new Blob([]));
+          a.download = file.name;
+          a.click();
+          setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+          s.showNotice(`已下载「${file.name}」（空文件）`);
+          return;
+        }
+        if (size != null && size > PREVIEW_MAX_BYTES) {
+          throw new Error(
+            `文件 ${fmtSize(size)}，超过下载上限 8MB，`
+            + '请直接在文件管理器里复制');
+        }
         // 下载一律走二进制原样保存：文本旧版经服务端 UTF-8 读
         // 再写回，GBK 原文件会被转码/丢字（0.4.12）
         const url = await api.readFileDataUrl(file.path);
@@ -353,7 +606,7 @@ export function DeliverableCard({ file, onMention }: {
         <b title={file.path}>{file.name}</b>
         <small>
           {file.desc}
-          {file.size ? ` · ${fmtSize(file.size)}` : ''}
+          {file.size != null ? ` · ${fmtSize(file.size)}` : ''}
         </small>
       </span>
       <span className="deliver-open">
@@ -384,7 +637,7 @@ export function DeliverableCard({ file, onMention }: {
         <div className={`deliver-viewer${full ? ' full' : ''}`} role="dialog" aria-label={viewer.name}>
           <div className="deliver-viewer-bar">
             <b title={viewer.name}>{viewer.name}</b>
-            <span className="pv-live">{stale ? '文件已更新，点刷新查看' : live ? `实时观看 AI 修改 · ${liveAt}` : '已暂停实时刷新'}</span>
+            <span className="pv-live">{liveErr || (stale ? '文件已更新，点刷新查看' : live ? `实时观看 AI 修改 · ${liveAt}` : '已暂停实时刷新')}</span>
             <span className="pv-ctl">
               <button type="button" title="缩小" disabled={!['image', 'text', 'doc'].includes(viewer.kind)} onClick={() => setZoom((z) => Math.max(.4, +(z - .15).toFixed(2)))}>－</button>
               <button type="button" title="重置缩放" disabled={!['image', 'text', 'doc'].includes(viewer.kind)} onClick={() => setZoom(1)}>{Math.round(zoom * 100)}%</button>
@@ -417,7 +670,7 @@ export function DeliverableCard({ file, onMention }: {
           )}
           {viewer.kind === 'text' && (<>
             <pre className="file-preview" style={{ fontSize: `${13 * zoom}px` }}>{viewer.src}</pre>
-            {viewer.truncated && <p className="pv-live">内容较长，预览只显示前 40 万字；完整内容用「下载到本机」打开</p>}
+            {viewer.truncated && <p className="pv-live">内容较长，预览只显示前段（head 512KB / 40 万字）；完整内容用「下载到本机」打开</p>}
           </>)}
           {viewer.kind === 'video' && <video className="preview-media" src={viewer.src} controls />}
           {viewer.kind === 'audio' && <audio className="preview-media" src={viewer.src} controls />}

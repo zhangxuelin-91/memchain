@@ -14,6 +14,11 @@ use crate::{is_valid_code, sanitize_name};
 pub const INVITE_TTL_MS: i64 = 5 * 60 * 1000;
 /// 收件箱上限：局域网里任何人都能发邀请，灌爆时淘汰最旧。
 pub const MAX_INVITES: usize = 20;
+/// 同一来源 IP 直邀限流：1 分钟最多 6 条。直邀入口对
+/// 局域网开放且无身份凭据，不限流时任何人可刷爆收件箱
+/// （淘汰真邀请）并反复弹通知骚扰；正常队长重发远低于此。
+pub const INVITE_RATE_MAX: usize = 6;
+pub const INVITE_RATE_WINDOW_MS: i64 = 60_000;
 
 /// 一条待处理邀请（captain_url 已规范化，code 已校验）。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -26,6 +31,34 @@ pub struct TeamInvite {
     pub expires_at: i64,
     /// 来源 IP（sidecar 按 socket 注入，只作限流/排查，不回界面）。
     pub source_ip: String,
+    /// captain_url 主机与来源 IP 不一致：邀请不是队长机
+    /// 本人发的（可能是队员转邀，也可能是冒名把人骗去连
+    /// 别人的房间）。不拒绝（转邀是正当用法），界面必须
+    /// 警告、由接受者确认是队友发的再进房。
+    pub host_mismatch: bool,
+}
+
+/// 规范化 URL 的主机部分（小写、去括号）。
+fn url_host(normalized: &str) -> String {
+    let rest = normalized
+        .strip_prefix("http://")
+        .or_else(|| normalized.strip_prefix("https://"))
+        .unwrap_or("");
+    let authority = rest.split('/').next().unwrap_or("");
+    if let Some(stripped) = authority.strip_prefix('[') {
+        stripped.split(']').next().unwrap_or("").to_lowercase()
+    } else {
+        authority.split(':').next().unwrap_or("").to_lowercase()
+    }
+}
+
+/// 来源 IP 归一：去括号/zone、IPv4-mapped IPv6 还原 IPv4，
+/// 与 captain_url 主机同口径比较。
+fn normalize_source_ip(ip: &str) -> String {
+    let ip = ip.trim().trim_start_matches('[').trim_end_matches(']');
+    let ip = ip.split('%').next().unwrap_or("");
+    let lower = ip.to_lowercase();
+    lower.strip_prefix("::ffff:").unwrap_or(&lower).to_string()
 }
 
 /// 邀请目标/队长地址是否局域网可达形：私有 IPv4、回环、
@@ -36,16 +69,8 @@ pub fn is_lan_url(url: &str) -> bool {
     let Some(normalized) = normalize_captain_url(url) else {
         return false;
     };
-    let rest = normalized
-        .strip_prefix("http://")
-        .or_else(|| normalized.strip_prefix("https://"))
-        .unwrap_or("");
-    let authority = rest.split('/').next().unwrap_or("");
-    let host = if let Some(stripped) = authority.strip_prefix('[') {
-        stripped.split(']').next().unwrap_or("")
-    } else {
-        authority.split(':').next().unwrap_or("")
-    };
+    let host = url_host(&normalized);
+    let host = host.as_str();
     if host == "localhost" || host == "::1" || host.ends_with(".local") {
         return true;
     }
@@ -82,6 +107,13 @@ pub fn validate_invite(
         .map(|n| n.chars().take(32).collect::<String>())
         .filter(|n| !n.is_empty())
         .unwrap_or_else(|| "队友".into());
+    let source_ip = normalize_source_ip(source_ip);
+    // 身份绑定校验：队长本人直邀时 captain_url 主机应
+    // 等于来源 IP；不等（队员转邀/主机名无法核对/冒名）
+    // 标 host_mismatch，界面警告后由接受者确认。来源
+    // 为空是本机直调（发送侧自校验），不标。
+    let host_mismatch =
+        !source_ip.is_empty() && url_host(&captain_url) != source_ip;
     Ok(TeamInvite {
         id: invite_id(&captain_url, code),
         from_name,
@@ -89,7 +121,8 @@ pub fn validate_invite(
         code: code.to_string(),
         at: now,
         expires_at: now + INVITE_TTL_MS,
-        source_ip: source_ip.trim().to_string(),
+        source_ip,
+        host_mismatch,
     })
 }
 
@@ -108,6 +141,8 @@ pub fn invite_id(captain_url: &str, code: &str) -> String {
 #[derive(Debug, Default)]
 pub struct InviteInbox {
     invites: Vec<TeamInvite>,
+    /// per-IP 限流记录 (source_ip, at)，窗口外自动清。
+    hits: Vec<(String, i64)>,
 }
 
 impl InviteInbox {
@@ -119,10 +154,27 @@ impl InviteInbox {
         self.invites.retain(|i| i.expires_at > now);
     }
 
-    /// 收一条邀请：先清过期，同 id 刷新（队长重发延长有效期、
-    /// 更新昵称），超上限淘汰最旧。回是否新邀请（界面据此
-    /// 只对新邀请弹一次通知，重发不反复打扰）。
-    pub fn receive(&mut self, invite: TeamInvite, now: i64) -> bool {
+    /// 收一条邀请：先 per-IP 限流（超限回 Err，调用方
+    /// 429，不入箱不弹通知），再清过期、同 id 刷新（队长
+    /// 重发延长有效期、更新昵称），超上限淘汰最旧。回
+    /// 是否新邀请（界面据此只对新邀请弹一次通知）。
+    /// 来源为空（本机直调）不限流。
+    pub fn receive(&mut self, invite: TeamInvite, now: i64) -> Result<bool, String> {
+        self.hits
+            .retain(|(_, at)| now - at < INVITE_RATE_WINDOW_MS);
+        if !invite.source_ip.is_empty() {
+            let recent = self
+                .hits
+                .iter()
+                .filter(|(ip, _)| ip == &invite.source_ip)
+                .count();
+            if recent >= INVITE_RATE_MAX {
+                return Err(
+                    "邀请发得太频繁了，稍等一分钟再发".into()
+                );
+            }
+            self.hits.push((invite.source_ip.clone(), now));
+        }
         self.prune(now);
         let is_new = !self.invites.iter().any(|i| i.id == invite.id);
         self.invites.retain(|i| i.id != invite.id);
@@ -130,7 +182,7 @@ impl InviteInbox {
         while self.invites.len() > MAX_INVITES {
             self.invites.remove(0);
         }
-        is_new
+        Ok(is_new)
     }
 
     /// 当前未过期邀请（新到在前，界面直接渲染）。
@@ -173,24 +225,65 @@ mod tests {
         assert!(!is_lan_url("http://192.168.1.999:17890"));
         // 昵称清洗：控制字符剥掉、超长截断、空回队友
         assert_eq!(invite("  ", "10.0.0.2", "123456", 0).from_name, "队友");
+        // 身份绑定：captain 主机=来源 IP 不警告；不等标
+        // host_mismatch（转邀/冒名，界面警告不拒绝）
+        assert!(!invite("甲", "192.168.1.8", "123456", 0).host_mismatch);
+        let forwarded =
+            validate_invite("乙", "192.168.1.8", "123456", "192.168.1.9", 0).unwrap();
+        assert!(forwarded.host_mismatch);
+        // IPv4-mapped 来源与主机名 captain：前者归一后相等，
+        // 后者无法核对按不一致警告
+        let mapped = validate_invite(
+            "甲", "192.168.1.8", "123456", "::ffff:192.168.1.8", 0).unwrap();
+        assert!(!mapped.host_mismatch);
+        let named = validate_invite(
+            "甲", "captain.local", "123456", "192.168.1.8", 0).unwrap();
+        assert!(named.host_mismatch);
+        // 本机直调无来源不标
+        assert!(!validate_invite("甲", "192.168.1.8", "123456", "", 0)
+            .unwrap().host_mismatch);
+    }
+
+    #[test]
+    fn inbox_per_ip_rate_limit() {
+        let mut inbox = InviteInbox::new();
+        for i in 0..INVITE_RATE_MAX {
+            let inv = validate_invite(
+                "x", "192.168.1.8", &format!("{}", 200_000 + i),
+                "192.168.1.8", 1_000).unwrap();
+            assert!(inbox.receive(inv, 1_000).is_ok(), "第 {i} 条应放行");
+        }
+        let over = validate_invite(
+            "x", "192.168.1.8", "299999", "192.168.1.8", 2_000).unwrap();
+        assert!(inbox.receive(over, 2_000).is_err(), "同 IP 超限拒绝");
+        // 别的 IP 不受影响；窗口过后同 IP 恢复
+        let other = validate_invite(
+            "x", "192.168.1.8", "299998", "192.168.1.9", 2_000).unwrap();
+        assert!(inbox.receive(other, 2_000).is_ok());
+        let later = validate_invite(
+            "x", "192.168.1.8", "299997", "192.168.1.8",
+            1_000 + INVITE_RATE_WINDOW_MS).unwrap();
+        assert!(inbox.receive(later, 1_000 + INVITE_RATE_WINDOW_MS).is_ok());
     }
 
     #[test]
     fn inbox_dedupe_expiry_cap_dismiss() {
         let mut inbox = InviteInbox::new();
-        assert!(inbox.receive(invite("甲", "192.168.1.8", "111111", 0), 0));
+        assert!(inbox.receive(invite("甲", "192.168.1.8", "111111", 0), 0).unwrap());
         // 同房间重发：刷新同一条、不算新邀请
-        assert!(!inbox.receive(invite("甲", "192.168.1.8", "111111", 60_000), 60_000));
+        assert!(!inbox.receive(invite("甲", "192.168.1.8", "111111", 60_000), 60_000).unwrap());
         assert_eq!(inbox.list(60_000).len(), 1);
         assert_eq!(inbox.list(60_000)[0].expires_at, 60_000 + INVITE_TTL_MS);
         // 过期自动清
         assert!(inbox.list(60_000 + INVITE_TTL_MS + 1).is_empty());
         // 上限淘汰最旧
         for i in 0..(MAX_INVITES + 5) {
-            inbox.receive(
-                invite("x", "192.168.1.8", &format!("{}", 100_000 + i), 1_000),
-                1_000,
-            );
+            // 不同来源 IP（同 IP 会先被限流，见下个测试）
+            let inv = validate_invite(
+                "x", "192.168.1.8", &format!("{}", 100_000 + i),
+                &format!("192.168.1.{}", 10 + i), 1_000,
+            ).unwrap();
+            inbox.receive(inv, 1_000).unwrap();
         }
         let list = inbox.list(1_000);
         assert_eq!(list.len(), MAX_INVITES);

@@ -38,9 +38,9 @@ pub const REMOTE_KINDS: [&str; 8] = [
     "leave",
 ];
 /// 队长专属类型：远程一律拒绝（防成员伪造分派/镜像/转让）。
-pub const CAPTAIN_KINDS: [&str; 9] = [
+pub const CAPTAIN_KINDS: [&str; 10] = [
     "snapshot", "task", "transfer", "dissolve", "reopen",
-    "takeover", "reassign", "kick", "announce",
+    "takeover", "reassign", "kick", "unban", "announce",
 ];
 /// 五排上限：队长 + 最多 4 名队员。
 pub const MAX_TEAM_MEMBERS: usize = 4;
@@ -173,6 +173,14 @@ pub struct CollabState {
     pub member_snapshots: BTreeMap<String, (u64, i64, usize)>,
     /// 待接任的转让：(目标 memberId, seq)。
     pub pending_transfer: Option<(String, u64)>,
+    /// 待转让时旧队长自己的 memberId（transfer payload
+    /// captainMemberId；接任重放时把旧房 'captain' 归属
+    ///  remap 到这个 id，空=旧队长没报，归属保留 captain）。
+    pub pending_transfer_captain_id: String,
+    /// 已被队长移出（kick）且未解除（unban）的 memberId：
+    /// 界面据此给队长「解除移出」入口，权威名单另由
+    /// rooms banned 经 pull 下发（事件窗口裁剪兜底）。
+    pub banned: Vec<String>,
     /// 准备状态 memberId -> ready（游戏房间）。
     pub ready: BTreeMap<String, bool>,
     /// 房间已解散（对话变灰，上线/重开恢复）。
@@ -235,10 +243,33 @@ pub fn reduce_events(events: &[CollabEvent]) -> CollabState {
     for ev in sorted {
         st.last_seq = st.last_seq.max(ev.seq);
         // 解散即冻结：除重开/退出/踢人清理外，聊天/任务/状态/
-        // 准备/快照/转让/心跳一律不再改视图。旧版解散后队员
-        // 心跳与聊天照常入列，灰行任务被改状态、绿点复活，
-        // 与「解散变灰、重开恢复」口径相悖。
-        if st.dissolved && !matches!(ev.kind.as_str(), "reopen" | "leave" | "kick") {
+        // 准备/快照/转让一律不再改视图。profile 心跳是例外
+        // 且只更新 at：core 解散后仍放行心跳（队长看谁在线
+        // 决定重开），归约若把 at 也冻住，在线判定与
+        // is_known_member 全按解散前时刻算、绿点全灰且与
+        // core 放行口径矛盾。昵称/模型仍冻结不改。
+        if st.dissolved
+            && !matches!(ev.kind.as_str(), "reopen" | "leave" | "kick" | "unban")
+        {
+            if ev.kind == "profile" {
+                let member = ev.member_id.trim();
+                if !member.is_empty() {
+                    match st.profiles.get_mut(member) {
+                        Some(profile) => profile.at = ev.at,
+                        None => {
+                            st.profiles.insert(
+                                member.to_string(),
+                                Profile {
+                                    name: pstr(&ev.payload, "name"),
+                                    model: pstr(&ev.payload, "model"),
+                                    multi_models: Vec::new(),
+                                    at: ev.at,
+                                },
+                            );
+                        }
+                    }
+                }
+            }
             continue;
         }
         let p = &ev.payload;
@@ -449,6 +480,7 @@ pub fn reduce_events(events: &[CollabEvent]) -> CollabState {
                     // 旧接任广播突然迁移全队。
                     st.ready.clear();
                     st.pending_transfer = None;
+                    st.pending_transfer_captain_id.clear();
                     st.transfer_accept = None;
                 }
             }
@@ -459,6 +491,7 @@ pub fn reduce_events(events: &[CollabEvent]) -> CollabState {
                     // 不许在重开后又把全队迁走。
                     st.transfer_accept = None;
                     st.pending_transfer = None;
+                    st.pending_transfer_captain_id.clear();
                 }
             }
             "announce" => {
@@ -510,6 +543,7 @@ pub fn reduce_events(events: &[CollabEvent]) -> CollabState {
                 }
                 if st.pending_transfer.as_ref().map(|(to, _)| to == member).unwrap_or(false) {
                     st.pending_transfer = None;
+                    st.pending_transfer_captain_id.clear();
                 }
                 st.member_snapshots.remove(member);
             }
@@ -523,8 +557,21 @@ pub fn reduce_events(events: &[CollabEvent]) -> CollabState {
                     }
                     if st.pending_transfer.as_ref().map(|(to, _)| to == &who).unwrap_or(false) {
                         st.pending_transfer = None;
+                        st.pending_transfer_captain_id.clear();
                     }
                     st.member_snapshots.remove(&who);
+                    if !who.is_empty() && !st.banned.iter().any(|m| m == &who) {
+                        st.banned.push(who);
+                    }
+                }
+            }
+            "unban" => {
+                // 队长解除移出：只摘黑名单不自动拉回房间，
+                // 对方凭邀请码重新 join（令牌已在 kick 时
+                // 撤销，重入走自生成哈希新签）。
+                if member == CAPTAIN_ID {
+                    let who = pstr(p, "memberId");
+                    st.banned.retain(|m| m != &who);
                 }
             }
             "transfer" => {
@@ -535,6 +582,11 @@ pub fn reduce_events(events: &[CollabEvent]) -> CollabState {
                     // （或队长自接自），界面一直挂着待转让。
                     if to != CAPTAIN_ID && is_known_member(&st, &to) {
                         st.pending_transfer = Some((to, ev.seq));
+                        // 旧队长自报 memberId 供接任重放 remap
+                        // 'captain' 归属；报队长标识/空按没报。
+                        let cid = pstr(p, "captainMemberId");
+                        st.pending_transfer_captain_id =
+                            if cid == CAPTAIN_ID { String::new() } else { cid };
                     }
                 }
             }
@@ -566,6 +618,7 @@ pub fn reduce_events(events: &[CollabEvent]) -> CollabState {
                             seq: ev.seq,
                         });
                         st.pending_transfer = None;
+                        st.pending_transfer_captain_id.clear();
                     }
                 }
             }
@@ -604,6 +657,8 @@ mod tests {
         assert!(authorize_push("task", true, true, "m1", 30, None).is_err());
         assert!(authorize_push("transfer", true, true, "m1", 30, None).is_err());
         assert!(authorize_push("reassign", true, true, "m1", 30, None).is_err());
+        assert!(authorize_push("unban", true, true, "m1", 30, None).is_err());
+        assert!(authorize_push("kick", true, true, "m1", 30, None).is_err());
         assert!(authorize_push("chat", true, true, "captain", 30, Some(5)).is_err());
         // 带空白的队长标识同样拒（归约按 trim 认人）
         assert!(authorize_push("chat", true, true, " captain", 30, Some(5)).is_err());
@@ -1085,7 +1140,10 @@ mod tests {
         assert!(st.chat.is_empty(), "解散后聊天不入列");
         assert_eq!(st.tasks["t1"].status, "todo", "解散后状态冻结");
         assert!(!st.tasks.contains_key("t2"));
-        assert_eq!(st.profiles["m1"].at, 20, "解散后心跳不复活绿点");
+        // 解散后心跳只更新 at（core 放行心跳、队长据此看
+        // 谁在线决定重开），昵称/模型与聊天/任务仍冻结
+        assert_eq!(st.profiles["m1"].at, 70, "解散后心跳更新 at");
+        assert_eq!(st.profiles["m1"].model, "p / m", "解散后模型冻结不改");
         assert!(st.ready.is_empty());
         // 重开后恢复正常归约
         let mut log2 = log.clone();
@@ -1105,5 +1163,39 @@ mod tests {
             reduce_events(&[join, b, a]),
             "同 seq 冲突须确定性收敛"
         );
+    }
+
+    #[test]
+    fn kick_unban_and_transfer_captain_id() {
+        let log = vec![
+            ev(1, "join", "m1", json!(null)),
+            ev(2, "join", "m2", json!(null)),
+            ev(3, "profile", "m1", json!({"name":"小明","model":"p / m"})),
+            // 队员伪造 unban/kick：忽略
+            ev(4, "kick", "m2", json!({"memberId":"m1"})),
+            ev(5, "kick", "captain", json!({"memberId":"m1"})),
+            ev(6, "unban", "m2", json!({"memberId":"m1"})),
+        ];
+        let st = reduce_events(&log);
+        assert_eq!(st.banned, vec!["m1".to_string()], "kick 入黑名单、伪造 unban 不摘");
+        assert!(!st.members.iter().any(|m| m == "m1"));
+        let mut log2 = log.clone();
+        log2.push(ev(7, "unban", "captain", json!({"memberId":"m1"})));
+        let st2 = reduce_events(&log2);
+        assert!(st2.banned.is_empty(), "队长 unban 摘黑名单");
+        assert!(!st2.members.iter().any(|m| m == "m1"), "unban 不自动拉回房间");
+        // 解散后 unban 仍可清理（同 kick 口径）
+        let mut log3 = log.clone();
+        log3.push(ev(7, "dissolve", "captain", json!(null)));
+        log3.push(ev(8, "unban", "captain", json!({"memberId":"m1"})));
+        assert!(reduce_events(&log3).banned.is_empty(), "解散后可 unban");
+        // transfer 带旧队长 memberId 供接任重放 remap
+        let log4 = vec![
+            ev(1, "join", "m2", json!(null)),
+            ev(2, "transfer", "captain",
+                json!({"toMemberId":"m2","captainMemberId":"member-old"})),
+        ];
+        let st4 = reduce_events(&log4);
+        assert_eq!(st4.pending_transfer_captain_id, "member-old");
     }
 }

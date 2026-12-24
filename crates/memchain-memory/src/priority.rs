@@ -41,12 +41,13 @@ impl Priority {
 pub fn priority_of(kind: &str, score: i64, text: &str) -> Priority {
     if kind.contains("突破") || score >= 80 {
         Priority::P0
-    } else if kind.starts_with("TAG") || score >= 55 {
+    } else if kind.starts_with("TAG") || score >= 55 || has_strong_signal(text) {
+        // 待办/截止/负责人等强信号短句分低但不落 P3（审计：
+        // 短待办提炼后被当低优先丢弃/frontier 不注入）
         Priority::P1
     } else if score >= 40 {
         Priority::P2
     } else {
-        let _ = text;
         Priority::P3
     }
 }
@@ -55,10 +56,37 @@ pub fn priority_of(kind: &str, score: i64, text: &str) -> Priority {
 /// 命中任一即值得沉淀，哪怕句子很短（「负责人是陈晓峰」）。
 const STRONG_WORDS: &[&str] = &[
     "决定", "确定", "拍板", "定版", "目标", "必须", "不要", "不能", "禁止", "只能", "规则",
-    "记住", "别忘", "偏好", "喜欢", "讨厌", "习惯", "我是", "我叫", "负责人", "截止", "期限",
+    "记住", "别忘", "记得", "偏好", "喜欢", "讨厌", "习惯", "我是", "我叫", "负责人", "截止", "期限",
     "预算", "地点", "位置在", "时间是", "日期是", "结论", "方案", "根因", "已解决", "验证通过", "突破", "纠正", "推翻", "改为",
     "改成", "安排在", "考试", "会议地点", "地址是", "电话", "账号", "密码规则",
+    // 待办/未完成类（审计：下一步/待办/还没/待X 短句提炼 0 节点）
+    "下一步", "待办", "还没", "尚未", "未完成", "未解决", "接下来要", "后续要",
+    "待确认", "待完成", "待解决", "待处理", "待提交", "待验收", "待联调",
+    "待定", "待办事项", "要交", "记得带", "记得交",
 ];
+
+/// 「待X」待办式：待+汉字动作（待验收/待提交/待盖章），
+/// 排除待会/等待/待遇/待在/待客/招待等非待办词。
+fn has_pending_pattern(text: &str) -> bool {
+    const NOT_PENDING: &[&str] = &[
+        "待会", "等待", "待遇", "待在", "待客", "招待", "款待", "善待", "虐待",
+        "对待", "期待", "有待", "待着", "待命", "待机", "待产", "待业",
+    ];
+    let chars: Vec<char> = text.chars().collect();
+    for i in 0..chars.len().saturating_sub(1) {
+        let pair: String = chars[i..i + 2].iter().collect();
+        // X待复合词（期待/招待/接待/等待…）的待不是待办式
+        let prev_is_compound = i > 0 && "期招款善虐对有等接".contains(chars[i - 1]);
+        if !prev_is_compound
+            && chars[i] == '待'
+            && ('\u{4e00}'..='\u{9fff}').contains(&chars[i + 1])
+            && !NOT_PENDING.contains(&pair.as_str())
+        {
+            return true;
+        }
+    }
+    false
+}
 
 const DATE_WORDS: &[&str] = &[
     "今天", "明天", "后天", "昨天", "本周", "下周", "下下周", "月底", "月初", "年底",
@@ -87,6 +115,7 @@ fn has_number_fact(text: &str) -> bool {
 
 pub fn has_strong_signal(text: &str) -> bool {
     contains_any(text, STRONG_WORDS)
+        || has_pending_pattern(text)
         || (contains_any(text, DATE_WORDS) && has_number_fact(text))
         || (has_number_fact(text)
             && contains_any(text, &["元", "人", "个", "次", "天", "小时", "分钟", "版本", "%"]))

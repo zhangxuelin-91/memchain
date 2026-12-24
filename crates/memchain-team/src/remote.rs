@@ -158,34 +158,57 @@ fn seq_reset(d: &Value, since: &str) -> bool {
 }
 
 /// join 队长机。`member_token_hash` 为成员自生成令牌的
-/// sha256（0.4.12）：新队长机直接存哈希、不回明文，响应
-/// 丢失也不锁死（明文 join 前已落成员机 kv）；旧队长机
-/// 忽略未知字段、照常签发令牌回传，调用方落盘覆盖。
+/// sha256：join 只送哈希不送明文——明文一旦发给冒充
+/// 队长机（同邀请码+同 memberId 的另一间房），对方就能
+/// 拿它冒充成员进真房间 pull/push。新队长机存/比对
+/// 哈希即可（重连按哈希相等认人，pull/push 仍须明文
+/// 鉴权，哈希本身不是凭据）。兼容旧队长机：旧版忽略
+/// 哈希字段、已在册成员无明文回 team_token_invalid，
+/// 此时才带明文重试一次（新成员旧版照常签发回传）。
 fn join_captain(base: &str, code: &str, member_id: Option<&str>, member_token: Option<&str>, member_token_hash: Option<&str>) -> Result<Value, RemoteError> {
-    let mut join_body = json!({ "code": code });
-    if let Some(mid) = member_id.filter(|s| !s.is_empty()) {
-        join_body["memberId"] = json!(mid);
+    let token = member_token.filter(|s| !s.is_empty());
+    let hash = member_token_hash.filter(|s| !s.is_empty());
+    let attempt = |with_plaintext: bool| -> Result<Value, RemoteError> {
+        let mut join_body = json!({ "code": code });
+        if let Some(mid) = member_id.filter(|s| !s.is_empty()) {
+            join_body["memberId"] = json!(mid);
+        }
+        if with_plaintext {
+            if let Some(t) = token {
+                join_body["memberToken"] = json!(t);
+            }
+        }
+        if let Some(h) = hash {
+            join_body["memberTokenHash"] = json!(h);
+        }
+        let mut resp = client()?
+            .post(format!("{base}/api/team/join"))
+            .timeout(Duration::from_secs(10))
+            .header("content-type", "application/json")
+            .header("x-memchain-client", "1")
+            .body(join_body.to_string())
+            .send()
+            .map_err(|e| RemoteError::new(502, format!("连不上队长机：{e}")))?;
+        let bytes = read_capped(&mut resp, MAX_RESPONSE_BYTES)?;
+        let d: Value = serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({}));
+        if !ok_flag(&d) {
+            return Err(RemoteError::from_body(&d, "加入团队失败，邀请码不对或队长未建房"));
+        }
+        Ok(d)
+    };
+    if hash.is_none() {
+        // 无自生成哈希（旧调用方）：维持旧口径带明文
+        return attempt(true);
     }
-    if let Some(t) = member_token.filter(|s| !s.is_empty()) {
-        join_body["memberToken"] = json!(t);
+    match attempt(false) {
+        Err(e)
+            if token.is_some()
+                && e.reason.as_deref() == Some("team_token_invalid") =>
+        {
+            attempt(true)
+        }
+        other => other,
     }
-    if let Some(h) = member_token_hash.filter(|s| !s.is_empty()) {
-        join_body["memberTokenHash"] = json!(h);
-    }
-    let mut resp = client()?
-        .post(format!("{base}/api/team/join"))
-        .timeout(Duration::from_secs(10))
-        .header("content-type", "application/json")
-        .header("x-memchain-client", "1")
-        .body(join_body.to_string())
-        .send()
-        .map_err(|e| RemoteError::new(502, format!("连不上队长机：{e}")))?;
-    let bytes = read_capped(&mut resp, MAX_RESPONSE_BYTES)?;
-    let d: Value = serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({}));
-    if !ok_flag(&d) {
-        return Err(RemoteError::from_body(&d, "加入团队失败，邀请码不对或队长未建房"));
-    }
-    Ok(d)
 }
 
 /// mirror：先在队长机登记加入（成员名单才有我），再拉事件含
@@ -339,7 +362,7 @@ pub fn mirror_wait(
         }
     }
     let mut out = serde_json::Map::new();
-    for k in ["seq", "events", "members", "truncated"] {
+    for k in ["seq", "events", "members", "truncated", "banned"] {
         if let Some(v) = d.get(k) {
             out.insert(k.to_string(), v.clone());
         }
@@ -695,7 +718,28 @@ mod tests {
         assert!(out.get("memberToken").is_none());
         let seen = seen.lock().unwrap();
         assert!(seen[0].contains(&format!(r#""memberTokenHash":"{hash}""#)), "{}", seen[0]);
+        assert!(!seen[0].contains(r#""memberToken":"#),
+            "join 不得送令牌明文: {}", seen[0]);
         assert!(seen[1].contains("memberToken=tok-self"), "{}", seen[1]);
+    }
+
+    #[test]
+    fn join_hash_only_falls_back_to_plaintext_for_old_captain() {
+        // 旧队长机忽略哈希、已在册成员无明文回
+        // team_token_invalid：才带明文重试一次兼容
+        let hash = "b".repeat(64);
+        let (base, seen) = mock_captain(vec![
+            ("/api/team/join", r#"{"ok":false,"reason":"team_token_invalid","hint":"成员令牌不对"}"#),
+            ("/api/team/join", r#"{"ok":true,"memberId":"m1","members":["m1"],"seq":1}"#),
+            ("/api/team/pull", r#"{"ok":true,"seq":1,"members":["m1"],"events":[]}"#),
+        ]);
+        let out = mirror_wait(&base, "123456", Some("m1"), Some("tok-self"),
+            Some(&hash), "0", 0).unwrap();
+        assert_eq!(out["seq"], 1);
+        let seen = seen.lock().unwrap();
+        assert!(!seen[0].contains(r#""memberToken":"#), "首试只送哈希: {}", seen[0]);
+        assert!(seen[1].contains(r#""memberToken":"tok-self""#),
+            "旧队长机回退带明文: {}", seen[1]);
     }
 
     #[test]

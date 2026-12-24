@@ -354,6 +354,26 @@ export default function Sidebar({
     else document.dispatchEvent(
       new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
   };
+  /** 分配/接管前请常驻 TeamPanel 强制发布含该对话的
+   * 快照（发布逻辑单份在 TeamPanel）：成功才放行分配
+   * 事件，队员 ensureTaskSession 按 childSessionId 从
+   * 快照导入内容；失败/超时中止，不只交接标题。 */
+  const requestTeamPublish = (sessionIds: string[]) =>
+    new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(
+        () => reject(new Error('团队页发布镜像超时，打开团队页后重试分配')),
+        20_000);
+      window.dispatchEvent(new CustomEvent(TEAM_ASSIGN_EVENT, {
+        detail: {
+          publishSessionIds: sessionIds.filter(Boolean),
+          onPublishDone: (err?: string) => {
+            clearTimeout(timer);
+            if (err) reject(new Error(`镜像没发出去：${err}`));
+            else resolve();
+          },
+        },
+      }));
+    });
   /** 分配走现有 team assign 事件流（同 TeamPanel.assignTaskImpl 的
    * task 事件 payload）：已有对话直接作 childSessionId 指派，
    * 不另建孤儿对话；绑定落 localStorage 并广播 TeamPanel 同步。 */
@@ -393,6 +413,7 @@ export default function Sidebar({
         // taskId 与对话确定性绑定（同 TeamPanel）：响应丢失
         // 重点/面板与右键各分一次都落同一任务，core 幂等去重
         const taskId = existingTaskId || `task-${session.id}`;
+        await requestTeamPublish([session.id, parent?.id ?? '']);
         await api.teamPush(existingTaskId ? {
           code: team.code, type: 'reassign', memberId: 'captain',
           payload: { taskId, assignee: member.id, at: Date.now() },
@@ -470,6 +491,7 @@ export default function Sidebar({
       if (!team || team.role !== 'captain') {
         throw new Error('只有队长能接管，确认已创建房间');
       }
+      await requestTeamPublish([assignMenu.sessionId]);
       await api.teamPush({
         code: team.code, type: 'takeover', memberId: 'captain',
         payload: { taskId: presence.taskId, at: Date.now() },

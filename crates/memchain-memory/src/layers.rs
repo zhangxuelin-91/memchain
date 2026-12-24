@@ -401,9 +401,30 @@ pub fn pack_injection_for_query(
         }
     }
 
-    // 一阶段顺序：优先级高者先占预算
+    // 一阶段顺序：相关性保底先于优先级（审计缺陷 11）——
+    // 查询针命中证据/带纠正标注/最高分命中的摘要不许被无关
+    // P0 挤到标题层或丢弃；同桶内再按优先级、命中顺序。
+    let top_idx = (0..uniq.len()).max_by(|&a, &b| {
+        uniq[a]
+            .rank
+            .partial_cmp(&uniq[b].rank)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| b.cmp(&a))
+    });
+    let bucket = |i: usize| -> usize {
+        let needle_hit = !needles.is_empty()
+            && needles.iter().any(|n| views[i].evidence.contains(n.as_str()));
+        if needle_hit || uniq[i].correction.is_some() {
+            0
+        } else if !needles.is_empty() && Some(i) == top_idx {
+            // 有查询时最高分命中保底；无查询保持优先级序
+            1
+        } else {
+            2
+        }
+    };
     let mut order: Vec<usize> = (0..uniq.len()).collect();
-    order.sort_by_key(|&i| (views[i].priority.rank(), i));
+    order.sort_by_key(|&i| (bucket(i), views[i].priority.rank(), i));
 
     let mut placed: Vec<Option<PackedItem>> = (0..uniq.len()).map(|_| None).collect();
     let mut used = 0usize;

@@ -258,6 +258,35 @@ fn subject_of(body: &str, attr: &str) -> String {
             .unwrap_or("");
         return clean_subject(last);
     }
+    // 逗号主体句式：「青岚计划，预算是1000元」「记录一下，
+    // 青岚计划，预算是…」——主体在逗号前、属性紧跟逗号后。
+    // 旧版只认 X的属性/关于X，逗号主体抽不到主体，时序
+    // 分组永不触发、旧版胜出（审计缺陷 5）。
+    for comma_attr in [format!("，{attr}"), format!(",{attr}")] {
+        if let Some(byte_idx) = body.find(&comma_attr) {
+            let before = &body[..byte_idx];
+            let last = before
+                .split(|c: char| {
+                    is_js_space(c)
+                        || matches!(c, '，' | ',' | '。' | '；' | '、' | '！' | '？' | '：' | ':')
+                })
+                .last()
+                .unwrap_or("");
+            let subject = clean_subject(last);
+            // 主体须像专名：2-12 字且不含动词/虚词尾巴
+            if (2..=12).contains(&js_len(&subject))
+                && ![
+                    "确认", "记录", "决定", "已经", "团队", "大家", "我们", "后续", "然后",
+                    "负责人", "主理人", "今天", "明天", "昨天", "本周", "下周", "刚才",
+                    "现在", "目前", "刚刚", "周会", "会议上",
+                ]
+                .iter()
+                .any(|v| subject.contains(v))
+            {
+                return subject;
+            }
+        }
+    }
     // 无「X的<属性>」句式时的主体句式：「关于X，…」「记录：X，…」「X这边，…」
     let chars: Vec<char> = body.chars().collect();
     let not_delim = |c: char| !is_js_space(c) && !matches!(c, '，' | '。' | '；' | '、');

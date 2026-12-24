@@ -173,7 +173,8 @@ const SENTENCE_KEYWORDS: &[&str] = &[
     "决定", "确定", "目标", "重要", "关键", "必须", "不要", "方案", "结论", "问题", "修复", "完成",
     "失败", "成功", "记住", "规则", "阈值", "上限", "选择", "放弃", "改为", "新增", "删除", "因为",
     "所以", "导致", "需要", "成本", "风险", "原因", "影响", "区别", "优点", "缺点", "步骤",
-    "方法", "原理", "权衡",
+    "方法", "原理", "权衡", "下一步", "待办", "还没", "记得", "截止", "待确认",
+    "待提交", "待验收", "未完成",
 ];
 
 /// `[A-Za-z][A-Za-z0-9_+-]{2,}` 是否出现。
@@ -311,18 +312,13 @@ fn negated_old_sentence(p: &str, corrections: &[String]) -> bool {
     false
 }
 
-/// 总结：保留得分最高的至多 3 句（更正句必留、可超 3 句），
-/// 突破句必留信号；无完整句子时整段作正文。
-pub fn summarize_node(text: &str, role: &str) -> Summary {
-    let all_parts = split_sentences(text);
-    // 先过滤废话句（应答/寒暄/套话/纯提问），只总结有信息量的句子；
-    // 全是废话时低分返回，提炼门据此不建节点。
-    let mut parts: Vec<String> = all_parts
-        .iter()
+/// 有信息量的句子：剔废话/纯提问句，更正句在场时剔被否定旧句。
+/// 提炼残差拆分与总结共用同一口径，残差不复活被否定旧句。
+pub(crate) fn informative_sentences(text: &str) -> Vec<String> {
+    let mut parts: Vec<String> = split_sentences(text)
+        .into_iter()
         .filter(|p| !crate::priority::is_filler_sentence(p))
-        .cloned()
         .collect();
-    // 更正句在场时剔除同消息被否定的旧句
     let corrections: Vec<String> = parts
         .iter()
         .filter(|p| is_correction_sentence(p))
@@ -331,6 +327,15 @@ pub fn summarize_node(text: &str, role: &str) -> Summary {
     if !corrections.is_empty() {
         parts.retain(|p| !negated_old_sentence(p, &corrections));
     }
+    parts
+}
+
+/// 总结：保留得分最高的至多 3 句（更正句必留、可超 3 句），
+/// 突破句必留信号；无完整句子时整段作正文。
+pub fn summarize_node(text: &str, role: &str) -> Summary {
+    // 先过滤废话句（应答/寒暄/套话/纯提问），只总结有信息量的句子；
+    // 全是废话时低分返回，提炼门据此不建节点。
+    let parts: Vec<String> = informative_sentences(text);
     if parts.is_empty() {
         return Summary {
             title: text.chars().take(24).collect(),

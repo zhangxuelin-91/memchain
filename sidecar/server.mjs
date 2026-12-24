@@ -642,6 +642,12 @@ function multiFingerprint(body) {
 // 毫秒级到达；超时回空增量由客户端立刻再挂。waiter 只在本
 // 进程内存，队长机重启后客户端带 seq 游标重拉补齐。
 const teamWaiters = new Map(); // code -> Set<resolve>
+// 房间事件代次：push/join 唤醒时递增。长轮询在 core pull
+// 前记下代次，pull 返回无事件但代次已变 = pull 期间有
+// 新事件且 notify 时 waiter 还没挂上（丢唤醒），必须
+// 立刻重拉而不是睡满 wait——旧版只靠 waiter 集合，
+// 事件恰落在 pull 与 waitTeam 之间就等满 20 秒。
+const teamGen = new Map(); // code -> number
 // 事件直回缓存：push/join 成功时 sidecar 已知事件内容与 seq，
 // 长轮询被唤醒后直接回缓存增量，省掉第二次 core pull
 // （core pull 要恢复全部房间快照+查库，是 60ms 延迟大头）。
@@ -663,13 +669,18 @@ function cacheTeamEvent(code, event, members) {
     teamEventCache.delete(code);
     c = undefined;
   }
-  if (!c) { c = { seq: 0, members: [], events: [] }; teamEventCache.set(code, c); }
+  if (!c) { c = { seq: 0, members: [], banned: [], events: [] }; teamEventCache.set(code, c); }
+  if (!Array.isArray(c.banned)) c.banned = [];
   if (Array.isArray(members)) c.members = members;
   // 成员表随事件同步（0.4.12）：leave 删发送者、kick
   // 删目标、join 补入；只靠 join/pull 更新时被踢者会
   // 一直留在缓存成员表里直回给长轮询。
-  else if (event.type === 'kick' && event.payload?.memberId)
+  else if (event.type === 'kick' && event.payload?.memberId) {
     c.members = c.members.filter(m => m !== event.payload.memberId);
+    if (!c.banned.includes(event.payload.memberId))
+      c.banned = [...c.banned, event.payload.memberId];
+  } else if (event.type === 'unban' && event.payload?.memberId)
+    c.banned = c.banned.filter(m => m !== event.payload.memberId);
   else if (event.type === 'leave' && event.memberId)
     c.members = c.members.filter(m => m !== event.memberId);
   else if (event.type === 'join' && event.memberId
@@ -687,9 +698,16 @@ function cachedTeamPull(code, since) {
   const events = c.events.filter(e => e.seq > since);
   // 缓存窗口盖不住 since（中间事件被裁）则不冒充完整增量
   if (since < c.seq && (!events.length || events[0].seq > since + 1)) return null;
-  return { ok: true, seq: c.seq, members: c.members, events, truncated: false };
+  return {
+    ok: true, seq: c.seq, members: c.members,
+    banned: Array.isArray(c.banned) ? c.banned : [],
+    events, truncated: false,
+  };
 }
 function notifyTeam(code) {
+  // 代次先递增再唤醒：还没挂上 waiter 的长轮询靠代次
+  // 变化发现丢唤醒（见 teamLongPull）
+  teamGen.set(code, (teamGen.get(code) || 0) + 1);
   const set = teamWaiters.get(code);
   if (!set) return;
   teamWaiters.delete(code);
@@ -725,21 +743,32 @@ async function teamLongPull(req, res, payload) {
   if (hit0 && hit0.events.length) { json(res, 200, hit0); return 200; }
   const deadline = Date.now() + payload.wait;
   for (;;) {
+    const gen0 = teamGen.get(code) || 0;
     const { status, body } = await coreData('team.pull', payload, { channel: 'teamRoom' });
     const out = status === 200 && body && typeof body.httpStatus === 'number' && body.body
       ? body.body : body;
     const hasEvents = out && Array.isArray(out.events) && out.events.length > 0;
     if (status === 200 && out && typeof out.seq === 'number') {
-      let c = teamEventCache.get(code) || { seq: 0, members: [], events: [] };
+      let c = teamEventCache.get(code)
+        || { seq: 0, members: [], banned: [], events: [] };
       // seq 回退/truncated = 房间重建：旧缓存事件作废，
       // 只记新 seq/成员表，增量回落 core 真值
       if (out.seq < c.seq || out.truncated)
-        c = { seq: 0, members: [], events: [] };
+        c = { seq: 0, members: [], banned: [], events: [] };
       c.seq = Math.max(c.seq, out.seq);
       if (Array.isArray(out.members)) c.members = out.members;
+      if (Array.isArray(out.banned)) c.banned = out.banned;
       teamEventCache.set(code, c);
     }
     const remain = deadline - Date.now();
+    // pull 期间代次变了 = 新事件已到但 notify 时 waiter
+    // 还没挂上：不睡，立刻走缓存/core 重拉（防丢唤醒）
+    if (status === 200 && !hasEvents && remain > 0 && !res.destroyed
+      && (teamGen.get(code) || 0) !== gen0) {
+      const hit = payload.teamRemote ? null : cachedTeamPull(code, since);
+      if (hit && hit.events.length) { json(res, 200, hit); return 200; }
+      continue;
+    }
     if (status !== 200 || hasEvents || remain <= 0 || res.destroyed) {
       const finalStatus = status === 200 && out !== body ? body.httpStatus : status;
       json(res, finalStatus, out);

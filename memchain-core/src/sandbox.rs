@@ -28,6 +28,19 @@ use crate::error::{CoreError, CoreResult};
 /// 直读文件大小上限，与 sidecar 一致（2MB）。
 pub const MAX_READ_BYTES: u64 = 2_000_000;
 
+/// base64 回读上限（8MB）：预览/下载/图片附件共用。判定必须
+/// 先 metadata 预检再读——旧路由先 `fs::read` 整文件后判大小，
+/// 几百 MB 的文件会先整份进内存才被拒，预览与下载同死。
+pub const MAX_BASE64_BYTES: u64 = 8_000_000;
+
+/// head 读取结果：只读文件前段（大文本预览），`total` 是全长。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeadRead {
+    pub bytes: Vec<u8>,
+    pub total: u64,
+    pub truncated: bool,
+}
+
 /// 权限三档。字符串名与 sidecar `/api/perm` 的 `view|workspace|full` 一致。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PermissionMode {
@@ -185,8 +198,9 @@ impl Sandbox {
         Ok(entries)
     }
 
-    /// 读文件为字节（上限 [`MAX_READ_BYTES`]）。
-    pub fn read_bytes(&self, path: &Path) -> CoreResult<Vec<u8>> {
+    /// 解析 + metadata 预检：不存在/是目录在此报，返回真实落点与全长。
+    /// 所有整读/head 都先过这里，大小判定不靠整读后数长度。
+    fn stat_file(&self, path: &Path) -> CoreResult<(PathBuf, u64)> {
         let p = self.resolve(path, false)?;
         let meta = fs::metadata(&p).map_err(|_| {
             CoreError::InvalidInput(format!("文件不存在或不是文件：{}", display_path(&p)))
@@ -197,14 +211,52 @@ impl Sandbox {
                 display_path(&p)
             )));
         }
-        if meta.len() > MAX_READ_BYTES {
+        Ok((p, meta.len()))
+    }
+
+    /// 只读前 `max` 字节（`take` 截断，文件再大也只进 `max` 字节）。
+    /// 空文件返回空字节 + total 0，不误报不存在。
+    fn read_prefix(p: &Path, max: u64) -> CoreResult<Vec<u8>> {
+        use std::io::Read;
+        let mut buf = Vec::with_capacity(max.min(1 << 20) as usize);
+        fs::File::open(p)?.take(max).read_to_end(&mut buf)?;
+        Ok(buf)
+    }
+
+    /// 读文件为字节，metadata 先判 `limit`、再限量读（读时文件
+    /// 被写大也只多读 1 字节就报 TooLarge，不整份进内存）。
+    pub fn read_bytes_capped(&self, path: &Path, limit: u64) -> CoreResult<Vec<u8>> {
+        let (p, size) = self.stat_file(path)?;
+        if size > limit {
             return Err(CoreError::TooLarge {
                 path: dunce_path(&p),
-                size: meta.len(),
-                limit: MAX_READ_BYTES,
+                size,
+                limit,
             });
         }
-        Ok(fs::read(&p)?)
+        let bytes = Self::read_prefix(&p, limit.saturating_add(1))?;
+        if bytes.len() as u64 > limit {
+            return Err(CoreError::TooLarge {
+                path: dunce_path(&p),
+                size: bytes.len() as u64,
+                limit,
+            });
+        }
+        Ok(bytes)
+    }
+
+    /// 读文件为字节（上限 [`MAX_READ_BYTES`]）。
+    pub fn read_bytes(&self, path: &Path) -> CoreResult<Vec<u8>> {
+        self.read_bytes_capped(path, MAX_READ_BYTES)
+    }
+
+    /// head 读取：大文件只回前 `max` 字节 + 全长 + 是否截断，
+    /// 文本预览不再被整读上限（2MB/8MB）一刀切拒掉。
+    pub fn read_head(&self, path: &Path, max: u64) -> CoreResult<HeadRead> {
+        let (p, total) = self.stat_file(path)?;
+        let bytes = Self::read_prefix(&p, max)?;
+        let truncated = total > bytes.len() as u64;
+        Ok(HeadRead { bytes, total, truncated })
     }
 
     /// 读文件为 UTF-8 文本。
@@ -660,6 +712,34 @@ mod tests {
         ws.write_bytes(Path::new("big.bin"), &big).unwrap();
         let err = ws.read_bytes(Path::new("big.bin")).unwrap_err();
         assert!(matches!(err, CoreError::TooLarge { .. }), "{err}");
+    }
+
+    #[test]
+    fn capped_read_prechecks_and_head_truncates() {
+        let root = TempDir::new("head");
+        let ws = sandbox(PermissionMode::Workspace, &root);
+        ws.write_bytes(Path::new("big.log"), &vec![b'x'; 10_000]).unwrap();
+        // 超限整读被 metadata 预检拒（TooLarge 带真实大小）
+        let err = ws.read_bytes_capped(Path::new("big.log"), 8_000).unwrap_err();
+        assert!(
+            matches!(err, CoreError::TooLarge { size: 10_000, limit: 8_000, .. }),
+            "{err}"
+        );
+        // head 只回前段 + 全长 + 截断标记，不受整读上限影响
+        let head = ws.read_head(Path::new("big.log"), 100).unwrap();
+        assert_eq!(head.bytes.len(), 100);
+        assert_eq!(head.total, 10_000);
+        assert!(head.truncated);
+        // head 大于全长不截断；空文件是空结果不是错误
+        let head = ws.read_head(Path::new("big.log"), 20_000).unwrap();
+        assert_eq!(head.bytes.len(), 10_000);
+        assert!(!head.truncated);
+        ws.write_bytes(Path::new("empty.txt"), b"").unwrap();
+        let head = ws.read_head(Path::new("empty.txt"), 100).unwrap();
+        assert!(head.bytes.is_empty() && head.total == 0 && !head.truncated);
+        assert!(ws.read_bytes_capped(Path::new("empty.txt"), 8).unwrap().is_empty());
+        // 不存在/目录仍报错，不与空文件混淆
+        assert!(ws.read_head(Path::new("nope.txt"), 100).is_err());
     }
 
     #[test]

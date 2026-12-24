@@ -139,5 +139,88 @@ const sigB = tc.profileSignature({ name: '小明', model: 'kimi / k2', multiMode
 const sigC = tc.profileSignature({ name: '小明', model: 'ds / x', multiModels: ['a'] });
 check('资料签名', sigA === sigB && sigA !== sigC);
 
+// kick/unban 名单 + 解散心跳只更新 at（同 Rust）
+{
+  const st4 = tc.reduceTeamEvents([
+    ev(1, 'join', 'm1', null),
+    ev(2, 'profile', 'm1', { name: '小明', model: 'p / m' }),
+    ev(3, 'task', 'captain', { taskId: 't1', title: '活', assignee: 'm1' }),
+    ev(4, 'kick', 'captain', { memberId: 'm1' }),
+    ev(5, 'unban', 'm1', { memberId: 'm1' }), // 伪造，忽略
+  ]);
+  check('kick 入黑名单/伪造 unban 忽略',
+    st4.banned.join() === 'm1' && !st4.members.includes('m1'),
+    JSON.stringify(st4.banned));
+  const st5 = tc.reduceTeamEvents([
+    ev(1, 'join', 'm1', null),
+    ev(2, 'profile', 'm1', { name: '小明', model: 'p / m' }),
+    ev(3, 'kick', 'captain', { memberId: 'm1' }),
+    ev(4, 'unban', 'captain', { memberId: 'm1' }),
+  ]);
+  check('队长 unban 摘名单不拉回',
+    st5.banned.length === 0 && !st5.members.includes('m1'));
+  const st6 = tc.reduceTeamEvents([
+    ev(1, 'join', 'm1', null),
+    ev(2, 'profile', 'm1', { name: '小明', model: 'p / m' }),
+    ev(3, 'task', 'captain', { taskId: 't1', title: '活', assignee: 'm1' }),
+    ev(4, 'dissolve', 'captain', null),
+    ev(5, 'profile', 'm1', { name: '改名', model: 'p / m2' }),
+    ev(6, 'chat', 'm1', { id: 'c1', text: '还在吗' }),
+    ev(7, 'task-status', 'm1', { taskId: 't1', status: 'done' }),
+  ]);
+  check('解散心跳更新 at、其余冻结',
+    st6.profiles.m1.at === 50 && st6.profiles.m1.model === 'p / m'
+    && st6.chat.length === 0 && st6.tasks[0].status === 'todo',
+    JSON.stringify(st6.profiles.m1));
+}
+
+// 转让接任重放：任务/聊天/公告/资料带进新房，归属 remap
+{
+  const old = [
+    ev(1, 'join', 'm1', null),
+    ev(2, 'join', 'm2', null),
+    ev(3, 'profile', 'captain', { name: '旧队长', model: 'p / a' }),
+    ev(4, 'profile', 'm2', { name: '接任者', model: 'p / b' }),
+    ev(5, 'profile', 'm1', { name: '小明', model: 'p / c' }),
+    ev(6, 'announce', 'captain', { text: '今晚联调' }),
+    ev(7, 'task', 'captain', { taskId: 't1', title: '队长的活', assignee: 'captain', childSessionId: 'c1' }),
+    ev(8, 'task', 'captain', { taskId: 't2', title: '接任者的活', assignee: 'm2', childSessionId: 'c2' }),
+    ev(9, 'task-status', 'captain', { taskId: 't2', status: 'doing' }),
+    ev(10, 'chat', 'captain', { id: 'x1', text: '队长发言' }),
+    ev(11, 'chat', 'm2', { id: 'x2', text: '接任者发言' }),
+    ev(12, 'ready', 'm1', { ready: true }),
+    ev(13, 'snapshot', 'captain', { kind: 'snapshot', sessions: [] }),
+    ev(14, 'transfer', 'captain', { toMemberId: 'm2', captainMemberId: 'member-old' }),
+  ];
+  const replay = tc.buildTransferReplay(old, {
+    oldCaptainMemberId: 'member-old', newCaptainMemberId: 'm2',
+  });
+  check('重放不带 ready/snapshot/transfer',
+    !replay.some((e) => ['ready', 'snapshot', 'transfer'].includes(e.type)),
+    replay.map((e) => e.type).join());
+  // 新房事件流：成员重新 join + 重放，归约应恢复状态
+  const newLog = [
+    ev(1, 'join', 'm1', null),
+    ev(2, 'join', 'member-old', null),
+    ...replay.map((e, i) => ev(10 + i, e.type, e.memberId, e.payload)),
+  ];
+  const st7 = tc.reduceTeamEvents(newLog);
+  const rt1 = st7.tasks.find((x) => x.id === 't1');
+  const rt2 = st7.tasks.find((x) => x.id === 't2');
+  check('重放后任务归属 remap',
+    rt1.assignee === 'member-old' && rt2.assignee === 'captain'
+    && rt2.status === 'doing' && rt1.childSessionId === 'c1',
+    JSON.stringify(st7.tasks));
+  check('重放后聊天/公告/资料恢复',
+    st7.announcement === '今晚联调' && st7.chat.length === 2
+    && st7.chat[0].from === 'member-old' && st7.chat[1].from === 'captain'
+    && st7.profiles['member-old'].name === '旧队长'
+    && st7.profiles.captain.name === '接任者',
+    JSON.stringify({ chat: st7.chat, ann: st7.announcement }));
+  const pend = tc.reduceTeamEvents(old.slice(0, 14)).pendingTransfer;
+  check('transfer 带旧队长 memberId',
+    pend?.captainMemberId === 'member-old', JSON.stringify(pend));
+}
+
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);
