@@ -93,14 +93,12 @@ export const PERMISSION_DESC: Record<PermissionMode, string> = {
   full: '可读写任意文件、执行命令，不再逐项询问',
 };
 
-/** 右栏页签：只留 记忆/文件/预览/轨迹/任务（单文件 v34） */
-export type RightTab = 'memory' | 'files' | 'preview' | 'trajectory' | 'tasks';
+/** 右栏页签：记忆/文件/轨迹（预览/任务已去掉，文件=本对话交付产物） */
+export type RightTab = 'memory' | 'files' | 'trajectory';
 export const RIGHT_TABS: { id: RightTab; label: string }[] = [
   { id: 'memory', label: '记忆' },
   { id: 'files', label: '文件' },
-  { id: 'preview', label: '预览' },
   { id: 'trajectory', label: '轨迹' },
-  { id: 'tasks', label: '任务' },
 ];
 
 /** 设置六项左竖排：单文件 SET_SECTIONS（L2336） */
@@ -269,7 +267,7 @@ export interface FileList {
   path: string; workspace: string; mode: string; files: FileEntry[];
 }
 
-/** 自动化任务（右栏任务页；core 调度器按 rule 到点触发提醒） */
+/** 自动化任务（core 调度器按 rule 到点触发提醒） */
 export interface TaskItem {
   id: string; title: string; rule: string; enabled: boolean; createdAt: number;
   /** 规则是否被调度器识别（认不出永不触发，界面明说） */

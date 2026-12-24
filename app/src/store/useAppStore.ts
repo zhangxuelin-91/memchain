@@ -16,6 +16,7 @@ import type {
 import { DEFAULT_PREFS } from '../lib/types';
 import { scrubVerbatimText } from '../lib/paths';
 import { sanitizeDomains } from '../lib/domains';
+import { isProjectDemand } from '../lib/goalPlan';
 import {
   fallbackOrder, loadFallbackSlots, loadHealth, recordHealth, shouldFailover,
 } from '../lib/freeModels';
@@ -56,7 +57,7 @@ const lsJson = <T,>(k: string): T | null => {
   } catch { return null; }
 };
 
-// 目标条自动设定：没手动设过目标的对话，从首条实质用户消息
+// 目标条自动设定：没手动设过目标的项目型对话，从首条实质用户消息
 // 派生一句目标落库；手动设定/清除过的对话记在本机名单里，
 // 自动逻辑永不覆盖、也不在清除后偷偷填回。
 const GOAL_MANUAL_KEY = 'memchain-goal-manual';
@@ -401,6 +402,9 @@ export const useAppStore = create<AppState>()((set, get) => {
     if (!sess || sess.goal.trim() || isGoalManual(sid)) return;
     const seed = seedText
       ?? sess.messages.find((m) => m.role === 'user')?.text ?? '';
+    // 不是每个对话都有最终目标：只有项目型需求才自动设目标并拆任务，
+    // 普通问答/闲聊不设目标条
+    if (!isProjectDemand(seed)) return;
     const goal = deriveGoal(seed);
     if (!goal) return;
     patchLocal(sid, (s) => (s.goal.trim() ? s : { ...s, goal }));

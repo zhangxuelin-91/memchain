@@ -1,10 +1,10 @@
-// 右栏：只留 记忆/文件/预览/轨迹/任务 五页签（单文件 v34）。
+// 右栏：记忆/文件/轨迹 三页签（预览/任务已去掉）。
 // 记忆页 = 链式记忆控制台摘要（统计 + 树形节点 + 本会话作用域 + 底部语义修改框 v46）；
-// 文件/预览/轨迹/任务 = RightPanes 真数据页签。
+// 文件 = 本对话交付产物；轨迹 = RightPanes 真数据页签。
 import { useState } from 'react';
 import { RIGHT_TABS, type MemoryNode, type ModelOption, type RightTab } from '../lib/types';
 import { MemoryTree, SemanticEditBox } from './ChainConsole';
-import { FilesPane, PreviewPane, TasksPane, TrajectoryPane } from './RightPanes';
+import { FilesPane, TrajectoryPane } from './RightPanes';
 
 export interface ScopeItem { name: string; desc: string; on: boolean }
 export interface RightPanelProps {
@@ -34,8 +34,8 @@ export default function RightPanel(p: RightPanelProps) {
         : n.score >= 40 ? 'P2' : 'P3';
   const priorityCount = (level: string) =>
     p.nodes.filter((n) => priorityOf(n) === level).length;
-  // 页签常驻挂载（打开过才挂）：切页签不丢任务草稿/预览网址/
-  // 文件位置/语义修改指令；没打开过的页签不预加载不轮询
+  // 页签常驻挂载（打开过才挂）：切页签不丢文件位置/
+  // 语义修改指令；没打开过的页签不预加载不轮询
   const [visited, setVisited] = useState<Set<RightTab>>(() => new Set([p.tab]));
   // 渲染期登记新页签，切换当帧就挂载，不闪一帧空白
   if (!visited.has(p.tab)) setVisited(new Set(visited).add(p.tab));
@@ -103,14 +103,8 @@ export default function RightPanel(p: RightPanelProps) {
           <FilesPane onMentionFile={p.onMentionFile} />
         </div>
       )}
-      {visited.has('preview') && (
-        <div className="right-page" hidden={p.tab !== 'preview'}><PreviewPane /></div>
-      )}
       {visited.has('trajectory') && (
         <div className="right-page" hidden={p.tab !== 'trajectory'}><TrajectoryPane /></div>
-      )}
-      {visited.has('tasks') && (
-        <div className="right-page" hidden={p.tab !== 'tasks'}><TasksPane /></div>
       )}
     </aside>
   );

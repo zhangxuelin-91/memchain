@@ -11,10 +11,14 @@ import {
   ATTACH_COUNT_MAX, fmtSize, readAttachment,
 } from '../lib/compose';
 import { MENTION_PREFIX, type Attachment, type MentionItem } from '../lib/types';
-import { IconChain, IconChevronD, IconClose, IconFile, IconScope, IconWand } from './icons';
+import { IconChain, IconChevronD, IconClose, IconFile, IconWand } from './icons';
 import { useEscape } from '../lib/ui';
+import GoalPlanBar from './GoalPlanBar';
 
 export interface ComposerProps {
+  sessionId?: string | null;
+  /** 本对话用户消息：判断项目型需求才显示目标任务分布 */
+  userTexts?: string[];
   goal?: string;
   /** 目标是自动派生的（非手动设定），目标条标注来源 */
   goalAuto?: boolean;
@@ -712,26 +716,19 @@ export default function Composer(p: ComposerProps) {
 
   return (
     <div className={`composer${voice.recording ? ' recording' : ''}`}>
-      <div className={`goalbar${p.goal || planOn ? ' has-goal' : ''}`} id="goalBar">
-        <span className="ic-inline">{IconScope}</span>
-        <span title={p.goal
-          ? (p.goalAuto
-            ? '目标由对话内容自动设定，点「修改目标」可手动改，改后不再自动覆盖'
-            : '手动设定的目标')
-          : '发第一条消息后按对话内容自动设定目标'}>
-          {p.goal || '未设置目标（发消息后自动设定）'}
-          {p.goal && p.goalAuto ? '（自动）' : ''}
-        </span>
-        {planOn && (
+      <GoalPlanBar
+        sessionId={p.sessionId} goal={p.goal} goalAuto={p.goalAuto}
+        userTexts={p.userTexts ?? []} onSetGoal={p.onSetGoal}
+      />
+      {planOn && (
+        <div className="goalbar has-goal">
+          <span>Plan 模式已开启：发送前先审计划</span>
           <button
-            type="button" title="Plan 模式已开启：发送前先审计划，点此关闭"
+            type="button" title="点此关闭 Plan 模式"
             onClick={() => { setPlanOn(false); closeGate(); }}
-          >Plan 已开启 {IconClose}</button>
-        )}
-        <button type="button" onClick={p.onSetGoal}>
-          {p.goal ? '修改目标' : '设定目标'}
-        </button>
-      </div>
+          >关闭 Plan {IconClose}</button>
+        </div>
+      )}
       {gate === 'plan' && (
         <div className="plan-card" role="dialog" aria-label="Plan 审阅">
           <b>Plan 审阅</b>

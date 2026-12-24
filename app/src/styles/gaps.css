@@ -305,3 +305,43 @@ div.traj-row:hover{border-color:var(--line)}
   .logo .name{font-size:14px}
   body.mc-tauri header{padding-right:70px}
 }
+
+/* 目标任务分布（仿 DSH）：项目型需求才出现，可展开逐个勾选 */
+.goalplan{max-width:780px;margin:0 auto 10px;border:1px dashed var(--line2);border-radius:14px;background:var(--panel);padding:8px 10px 8px 14px;display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+.goalplan-head{flex:1;min-width:0;display:flex;align-items:center;gap:10px;background:none;border:none;color:var(--ink2);font-size:13px;text-align:left;cursor:pointer;padding:4px 0}
+.goalplan-goal{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--ink);font-weight:650}
+.goalplan-progress{flex:none;font-size:12px;color:var(--muted);font-weight:700}
+.goalplan-edit{flex:none;font-size:12.5px;font-weight:700;padding:6px 12px;border:1px solid var(--line);border-radius:99px;background:var(--panel2);cursor:pointer}
+.goalplan-tasks{flex-basis:100%;margin:4px 0 6px;padding:0;list-style:none;display:flex;flex-direction:column;gap:6px}
+.goalplan-tasks li{border:1px solid var(--line);border-radius:12px;padding:9px 12px;background:var(--panel2)}
+.goalplan-tasks li.final{border-color:var(--ink)}
+.goalplan-tasks li.done{opacity:.55}
+.goalplan-tasks li.done b{text-decoration:line-through}
+.goalplan-tasks label{display:flex;gap:10px;align-items:flex-start;cursor:pointer}
+.goalplan-tasks input{margin-top:3px;accent-color:var(--ink);flex:none}
+.goalplan-task-main{display:flex;flex-direction:column;gap:2px;min-width:0}
+.goalplan-task-main b{font-size:13px;color:var(--ink)}
+.goalplan-task-main small{font-size:12px;color:var(--muted);line-height:1.5}
+
+/* 交付文件卡（仿截图）：图标+文件名+说明+右侧打开方式下拉 */
+.deliver-strip{max-width:780px;margin:0 auto;width:100%;padding:0 22px 10px;box-sizing:border-box}
+.deliver-strip-title{font-size:12px;font-weight:800;color:var(--muted);margin:2px 0 8px}
+.deliver-card{position:relative;display:flex;align-items:center;gap:14px;border:1px solid var(--line);border-radius:16px;background:var(--panel);padding:14px 16px;margin-bottom:10px}
+.deliver-ic{flex:none;width:44px;height:44px;border-radius:12px;background:var(--chip);display:grid;place-items:center;color:var(--ink2)}
+.deliver-ic svg{width:22px;height:22px}
+.deliver-main{flex:1;min-width:0;display:flex;flex-direction:column;gap:3px}
+.deliver-main b{font-size:15px;color:var(--ink);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.deliver-main small{font-size:12.5px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.deliver-open{position:relative;flex:none;display:flex;border:1px solid var(--line);border-radius:10px;overflow:visible;background:var(--panel2)}
+.deliver-open-main,.deliver-open-arrow{border:none;background:none;color:var(--ink);cursor:pointer;display:grid;place-items:center;height:34px}
+.deliver-open-main{width:38px}
+.deliver-open-arrow{width:30px;border-left:1px solid var(--line)}
+.deliver-open-main:hover,.deliver-open-arrow:hover{background:var(--chip)}
+.deliver-menu{position:absolute;right:0;top:calc(100% + 6px);z-index:60;min-width:168px;display:flex;flex-direction:column;border:1px solid var(--line);border-radius:12px;background:var(--panel);box-shadow:var(--shadow);padding:6px}
+.deliver-menu button{border:none;background:none;text-align:left;font-size:13px;color:var(--ink);padding:9px 10px;border-radius:8px;cursor:pointer}
+.deliver-menu button:hover{background:var(--chip)}
+.deliver-viewer{position:fixed;inset:4% 6%;z-index:200;border:1px solid var(--line);border-radius:18px;background:var(--panel);box-shadow:var(--shadow);display:flex;flex-direction:column;padding:14px;overflow:auto}
+.deliver-viewer-bar{display:flex;align-items:center;gap:10px;margin-bottom:12px}
+.deliver-viewer-bar b{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--ink)}
+.deliver-viewer-bar button{flex:none;border:1px solid var(--line);border-radius:99px;background:var(--panel2);width:32px;height:32px;display:grid;place-items:center;cursor:pointer;color:var(--ink)}
+.deliver-viewer iframe{flex:1;width:100%;min-height:420px;border:1px solid var(--line);border-radius:12px;background:#fff}

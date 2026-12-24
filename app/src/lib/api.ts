@@ -1667,11 +1667,17 @@ export async function readFileDataUrl(path: string): Promise<string> {
     : ext === 'webp' ? 'image/webp'
     : ext === 'svg' ? 'image/svg+xml'
     : ext === 'bmp' ? 'image/bmp'
-    : 'image/png';
+    : ext === 'ico' ? 'image/x-icon'
+    : ext === 'pdf' ? 'application/pdf'
+    : ext === 'html' || ext === 'htm' ? 'text/html'
+    : ext === 'zip' ? 'application/zip'
+    : ext === 'mp3' ? 'audio/mpeg'
+    : ext === 'mp4' ? 'video/mp4'
+    : 'application/octet-stream';
   return `data:${mime};base64,${str(d.contentBase64)}`;
 }
 
-// ---------- 自动化任务（右栏任务页；core 调度器到点触发） ----------
+// ---------- 自动化任务（core 调度器到点触发；右栏任务页已去掉，保留触发提醒） ----------
 
 function taskOf(t: Row): TaskItem {
   return {

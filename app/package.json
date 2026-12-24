@@ -1,7 +1,7 @@
 {
   "name": "memchain-app",
   "private": true,
-  "version": "0.3.58",
+  "version": "0.3.60",
   "type": "module",
   "scripts": {
     "dev": "vite",

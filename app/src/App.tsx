@@ -8,6 +8,7 @@ import TrafficLights from './components/TrafficLights';
 import Sidebar from './components/Sidebar';
 import ChatView from './components/ChatView';
 import Composer from './components/Composer';
+import { DeliverableStrip } from './components/Deliverables';
 import RightPanel from './components/RightPanel';
 import ChainConsole, { NodeTableModal } from './components/ChainConsole';
 import {
@@ -1176,7 +1177,16 @@ export default function App() {
               }
             }}
           />
+          <DeliverableStrip
+            onMention={(rel) => {
+              setInsertRequest({ text: `@文件：${rel} `, nonce: Date.now() });
+              s.showNotice(`已把 @文件：${rel} 放进输入框，发送时展开文件内容`);
+            }}
+          />
           <Composer
+            sessionId={session?.id ?? null}
+            userTexts={(session?.messages ?? [])
+              .filter((m) => m.role === 'user').map((m) => m.text)}
             goal={session?.goal}
             goalAuto={!!session?.goal && !isGoalManual(session.id)}
             multiOn={s.multi.enabled}
