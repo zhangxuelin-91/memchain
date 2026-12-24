@@ -442,3 +442,57 @@ html[data-theme="dark"] header{background:linear-gradient(155deg,
   color-mix(in srgb,var(--kind) 24%,var(--panel)),var(--panel));
   border-color:color-mix(in srgb,var(--kind) 58%,var(--line));
   box-shadow:0 5px 16px rgba(16,16,19,.09),inset 0 1px 0 var(--glass-hi)}
+
+/* ---------- 0.3.84 设置背景去灰叠灰 ----------
+ * Avery 截图：设置弹窗厚白框 + 两块灰面板 + 更灰的行卡，灰叠灰。
+ * 根因：mask 灰 → modal 90% 白 → nav/main 68% 白 → set-row 68% 白，
+ * 四层半透明复合出脏灰，层次还反了（行比底更暗）。
+ * 修法：玻璃只留弹窗外壳一层（轻微磨砂），内里全部实底干净层次——
+ * 左栏浅灰面、右栏纯 panel、行卡 panel2 + 细边，选中黑底白字。 */
+#setMask{background:color-mix(in srgb,var(--ink) 30%,transparent);
+  -webkit-backdrop-filter:blur(10px) saturate(1.3);
+  backdrop-filter:blur(10px) saturate(1.3)}
+#setMask .modal{background:linear-gradient(160deg,
+  color-mix(in srgb,#fff 55%,transparent),transparent 38%),
+  color-mix(in srgb,var(--panel) 96%,transparent)!important;
+  border:1px solid var(--glass-line);border-radius:22px;
+  box-shadow:0 28px 80px rgba(16,16,19,.30),inset 0 1px 0 var(--glass-hi)}
+html[data-theme="dark"] #setMask .modal{background:linear-gradient(160deg,
+  color-mix(in srgb,#fff 8%,transparent),transparent 38%),
+  color-mix(in srgb,var(--panel) 97%,transparent)!important;
+  box-shadow:0 28px 80px rgba(0,0,0,.65),inset 0 1px 0 var(--glass-hi)}
+/* 去掉 shell 的 padding/gap 双层框：左右栏贴满弹窗，靠色面区分 */
+.set-shell{gap:0!important;padding:0!important}
+.set-nav{background:color-mix(in srgb,var(--panel) 92%,var(--ink) 8%)!important;
+  border-radius:0!important;box-shadow:none!important;
+  -webkit-backdrop-filter:none;backdrop-filter:none}
+.set-main{background:var(--panel)!important;border-radius:0!important;
+  box-shadow:none!important;
+  -webkit-backdrop-filter:none;backdrop-filter:none}
+/* 导航选中一眼可见：黑底白字（暗色反白），悬停浅面 */
+.set-nav button{color:var(--ink2)}
+.set-nav button:hover{background:color-mix(in srgb,var(--panel) 70%,transparent);color:var(--ink)}
+.set-nav button.on{background:var(--ink);color:var(--on-accent);font-weight:700;
+  box-shadow:0 4px 14px rgba(16,16,19,.18)}
+/* 行卡实底：panel2 + 细边，不再半透明叠灰 */
+#setMask .set-row{background:var(--panel2);border:1px solid var(--line);
+  box-shadow:none;-webkit-backdrop-filter:none;backdrop-filter:none}
+#setMask .mp-card,#setMask .provider-card,#setMask .acct-card,
+#setMask .balance-card,#setMask .mp-form,#setMask .mp-mode,
+#setMask .preset-card,#setMask .prov button{
+  background:var(--panel2);border-color:var(--line);box-shadow:none;
+  -webkit-backdrop-filter:none;backdrop-filter:none}
+#setMask .prov button.sel,#setMask .preset-card.on{background:var(--panel);
+  border-color:var(--ink)}
+/* 设置内控件实底：按钮/输入/下拉不再透灰 */
+#setMask .btn-line,#setMask .chip-btn,#setMask .cfg-btn,
+#setMask input,#setMask textarea,#setMask .mc-select{
+  background:var(--panel2);border-color:var(--line);
+  -webkit-backdrop-filter:none;backdrop-filter:none;box-shadow:none}
+#setMask .btn-line:hover,#setMask .chip-btn:hover,#setMask .cfg-btn:hover{
+  background:var(--chip)}
+#setMask input:focus,#setMask textarea:focus{border-color:var(--ink);
+  background:var(--panel)}
+#setMask .mp-seg,#setMask .mp-modeseg{background:var(--chip)}
+#setMask .mp-seg button.on,#setMask .mp-modeseg button.on{background:var(--panel)}
+#setMask .set-close:hover{background:var(--chip)}

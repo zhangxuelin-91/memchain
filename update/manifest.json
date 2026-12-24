@@ -1,8 +1,8 @@
 {
-  "version": "0.3.83",
-  "packageUrl": "package-0.3.83.json",
-  "sha256": "16b08a0413d1f37f3ac14841048be4ce37a61723efebee6204bc1323766947d6",
-  "notes": "左侧按钮右下布局液态玻璃控制台树状",
+  "version": "0.3.84",
+  "packageUrl": "package-0.3.84.json",
+  "sha256": "89c7d6e790c1519fe9f0d06eb51d704c74e3f641381860c5279b8288c3f9ce89",
+  "notes": "设置背景去灰叠灰",
   "installer": {
     "version": "0.3.82",
     "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.3.82/MemChain_0.3.82_x64-setup.exe",

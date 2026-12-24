@@ -1,0 +1,14 @@
+import fs from 'node:fs';
+const read=(p)=>fs.readFileSync(p,'utf8');
+let f=0,n=0;const check=(name,ok)=>{n++;if(!ok){f++;console.log('FAIL',name)}};
+const glass=read('app/src/styles/glass.css');
+const seg=glass.slice(glass.indexOf('0.3.84 设置背景'));
+check('设置段存在',seg.length>200);
+check('shell去双层框',seg.includes('.set-shell{gap:0!important;padding:0!important}'));
+check('左栏实底浅灰面',seg.includes('.set-nav{background:color-mix(in srgb,var(--panel) 92%'));
+check('右栏纯panel实底',seg.includes('.set-main{background:var(--panel)!important'));
+check('行卡panel2实底',seg.includes('#setMask .set-row{background:var(--panel2)'));
+check('导航选中黑底白字',seg.includes('.set-nav button.on{background:var(--ink);color:var(--on-accent)'));
+check('控件实底不透灰',seg.includes('#setMask .btn-line')&&seg.includes('backdrop-filter:none;box-shadow:none'));
+check('玻璃只留外壳',seg.includes('#setMask .modal{background:linear-gradient')&&seg.includes('blur(10px)'));
+console.log(`settings-bg-0384 ${n-f}/${n}`);process.exit(f?1:0);
