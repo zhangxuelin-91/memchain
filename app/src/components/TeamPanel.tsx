@@ -15,7 +15,7 @@ import {
   type TeamChatMsg, type TeamFriend, type TeamTask, type TeamTaskStatus,
 } from '../lib/teamCollab';
 import { useAppStore } from '../store/useAppStore';
-import { IconScope } from './icons';
+import { IconCheck, IconScope, IconStar } from './icons';
 import { copyText, useEscape } from '../lib/ui';
 import McSelect from './McSelect';
 
@@ -76,7 +76,7 @@ function LanAddressBlock({ lan, code, onRefresh, showNotice }: {
   const [main, ...alternates] = addresses;
   return (
     <div>
-      <div className="set-group">队长机地址（发给成员）</div>
+      <h2 className="team-mod-t team-mod-sub">队长机地址（发给成员）</h2>
       <div className="invite-code">
         <span style={{ color: 'var(--muted)', fontSize: 12, fontWeight: 700 }}>
           地址
@@ -852,7 +852,7 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
   ) : null;
   const friendsBlock = (
     <div>
-      <div className="set-group">好友（{friends.length}）</div>
+      <h2 className="team-mod-t">好友（{friends.length}）</h2>
       {friends.length === 0 && (
         <p className="mp-intro">还没有好友：添加后，上线就能直接邀请进房。</p>
       )}
@@ -1046,6 +1046,92 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
         {collab.announcement && (
           <p className="team-announce">队长公告：{collab.announcement}</p>
         )}
+        <section className="team-mod team-mod-seats">
+          <h2 className="team-mod-t">房间席位（{memberIds.length + 1}/{MAX_TEAM_SLOTS} 五排）
+          {allReady ? ' · 全员已准备，可以开始分派' : ''}</h2>
+        <div className="team-slots">
+          {slots.map((id, i) => id === null ? (
+            <div className="team-slot empty" key={`empty-${i}`}>
+              <span className="team-seat-no">P{i + 1}</span>
+              <div className="ava guest team-slot-plus">+</div>
+              <b>空位</b>
+              <small>发房间码邀请好友</small>
+              <button className="chip-btn" onClick={() => {
+                void copyText(inviteText()).then((ok) => s.showNotice(
+                  ok ? '邀请已复制，发给好友即可' : `房间码 ${team.code}`));
+              }}>复制邀请</button>
+            </div>
+          ) : (
+            <div className={`team-slot${collab.ready[id] ? ' ready' : ''}`}
+              key={id}>
+              <span className="team-seat-no">P{i + 1}</span>
+              {id === CAPTAIN_ID && (
+                <span className="team-badge host ic-inline">{IconStar} 队长</span>
+              )}
+              <div className="ava">
+                {displayName(collab.profiles, id).slice(0, 1).toUpperCase()}
+              </div>
+              <b>{displayName(collab.profiles, id)}
+                {id === myId ? '（我）' : ''}</b>
+              <span className={`team-badge${collab.ready[id] ? ' ready' : ''}`}>
+                {collab.ready[id]
+                  ? <span className="ic-inline">{IconCheck} 已准备</span>
+                  : '未准备'}
+              </span>
+              <small>
+                {(id === myId || isOnline(collab.profiles, id, nowTick))
+                  ? '● 在线' : '○ 离线'}
+              </small>
+              <small>{profileLine(id)}</small>
+              {team.role === 'captain' && id !== CAPTAIN_ID && (
+                <button className="chip-btn" onClick={() => void roomAction(
+                  'kick', { memberId: id },
+                  `已把 ${displayName(collab.profiles, id)} 移出房间`)}>
+                  移出</button>
+              )}
+            </div>
+          ))}
+        </div>
+        <div className="team-ready-bar">
+          <span className="team-ready-count">
+            {allReady ? '全员已准备，可以开始分派'
+              : `已准备 ${[CAPTAIN_ID, ...memberIds]
+                .filter((id) => collab.ready[id]).length}/${memberIds.length + 1}`}
+          </span>
+          <button className="btn primary team-ready-btn" onClick={() => void roomAction(
+            'ready', { ready: !collab.ready[myId] },
+            collab.ready[myId] ? '已取消准备' : '已准备')}>
+            {collab.ready[myId] ? '取消准备' : '准备'}</button>
+          {team.role === 'captain' && !collab.dissolved && (
+            <button className="btn-line mp-del" onClick={() => void roomAction(
+              'dissolve', {}, '房间已解散，团队对话变灰')}>
+              解散房间</button>
+          )}
+          {team.role === 'captain' && collab.dissolved && (
+            <button className="btn primary" onClick={() => void roomAction(
+              'reopen', {}, '房间已重新打开，队友上线自动恢复')}>
+              重新开房</button>
+          )}
+        </div>
+        {team.role === 'captain' && (
+          <div style={{ display: 'flex', gap: 8, marginTop: 8 }}>
+            <input className="team-input"
+              style={{ marginTop: 0, flex: 1, minWidth: 0 }}
+              value={announceText} placeholder="队长公告（全队可见）"
+              onChange={(e) => setAnnounceText(e.target.value)} />
+            <button className="btn-line" disabled={!announceText.trim()}
+              onClick={() => {
+                void roomAction('announce', { text: announceText.trim() },
+                  '公告已发布');
+                setAnnounceText('');
+              }}>发公告</button>
+          </div>
+        )}
+        </section>
+        <div className="team-grid">
+          <div className="team-col">
+        <section className="team-mod">
+          <h2 className="team-mod-t">房间</h2>
         <p className="mp-intro">
           {team.role === 'captain'
             ? '你是队长（权威节点）：拆分主对话分派给队员，聊天与状态实时同步。'
@@ -1088,76 +1174,12 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
           </p>
         )}
 
-        <div className="set-group">
-          房间席位（{memberIds.length + 1}/{MAX_TEAM_SLOTS} 五排）
-          {allReady ? ' · 全员已准备，可以开始分派' : ''}
-        </div>
-        <div className="team-slots">
-          {slots.map((id, i) => id === null ? (
-            <div className="team-slot empty" key={`empty-${i}`}>
-              <div className="ava guest">?</div>
-              <b>空位</b>
-              <small>发房间码邀请好友</small>
-              <button className="chip-btn" onClick={() => {
-                void copyText(inviteText()).then((ok) => s.showNotice(
-                  ok ? '邀请已复制，发给好友即可' : `房间码 ${team.code}`));
-              }}>复制邀请</button>
-            </div>
-          ) : (
-            <div className={`team-slot${collab.ready[id] ? ' ready' : ''}`}
-              key={id}>
-              <div className="ava">
-                {displayName(collab.profiles, id).slice(0, 1).toUpperCase()}
-              </div>
-              <b>{displayName(collab.profiles, id)}
-                {id === CAPTAIN_ID ? ' · 队长' : ''}
-                {id === myId ? '（我）' : ''}</b>
-              <small>
-                {(id === myId || isOnline(collab.profiles, id, nowTick))
-                  ? '● 在线' : '○ 离线'}
-                {' · '}{collab.ready[id] ? '已准备' : '未准备'}
-              </small>
-              <small>{profileLine(id)}</small>
-              {team.role === 'captain' && id !== CAPTAIN_ID && (
-                <button className="chip-btn" onClick={() => void roomAction(
-                  'kick', { memberId: id },
-                  `已把 ${displayName(collab.profiles, id)} 移出房间`)}>
-                  移出</button>
-              )}
-            </div>
-          ))}
-        </div>
-        <div style={{ display: 'flex', gap: 8, marginTop: 10, flexWrap: 'wrap' }}>
-          <button className="btn primary" onClick={() => void roomAction(
-            'ready', { ready: !collab.ready[myId] },
-            collab.ready[myId] ? '已取消准备' : '已准备')}>
-            {collab.ready[myId] ? '取消准备' : '准备'}</button>
-          {team.role === 'captain' && !collab.dissolved && (
-            <button className="btn-line mp-del" onClick={() => void roomAction(
-              'dissolve', {}, '房间已解散，团队对话变灰')}>
-              解散房间</button>
-          )}
-          {team.role === 'captain' && collab.dissolved && (
-            <button className="btn primary" onClick={() => void roomAction(
-              'reopen', {}, '房间已重新打开，队友上线自动恢复')}>
-              重新开房</button>
-          )}
-        </div>
-        {team.role === 'captain' && (
-          <div style={{ display: 'flex', gap: 8, marginTop: 8 }}>
-            <input className="team-input"
-              style={{ marginTop: 0, flex: 1, minWidth: 0 }}
-              value={announceText} placeholder="队长公告（全队可见）"
-              onChange={(e) => setAnnounceText(e.target.value)} />
-            <button className="btn-line" disabled={!announceText.trim()}
-              onClick={() => {
-                void roomAction('announce', { text: announceText.trim() },
-                  '公告已发布');
-                setAnnounceText('');
-              }}>发公告</button>
-          </div>
-        )}
+        </section>
+        <section className="team-mod">
         {friendsBlock}
+        </section>
+        <section className="team-mod">
+          <h2 className="team-mod-t">我的资料</h2>
         <div style={{ display: 'flex', gap: 8, marginTop: 10 }}>
           <input
             className="team-input" style={{ marginTop: 0, flex: 1, minWidth: 0 }}
@@ -1174,9 +1196,12 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
           所用模型会显示在上面的成员资料里；密钥不出本机。
         </p>
 
+        </section>
+          </div>
+          <div className="team-col">
         {team.role === 'captain' && (
-          <>
-            <div className="set-group">拆分主对话分派</div>
+        <section className="team-mod">
+            <h2 className="team-mod-t">拆分主对话分派</h2>
             <div className="mp-field">
               <label>主对话</label>
               <McSelect
@@ -1225,7 +1250,7 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
                 onClick={() => void assignTask()}
               >拆分分派</button>
             </div>
-            <div className="set-group">队长转让</div>
+            <h2 className="team-mod-t team-mod-sub">队长转让</h2>
             <div style={{ display: 'flex', gap: 8 }}>
               <McSelect
                 aria-label="转让给哪位队员" style={{ flex: 1, minWidth: 0 }}
@@ -1243,10 +1268,10 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
                 onClick={() => void run(transferCaptain, '转让中…')}
               >转让队长</button>
             </div>
-          </>
+          </section>
         )}
-
-        <div className="set-group">团队任务（{collab.tasks.length}）</div>
+        <section className="team-mod">
+        <h2 className="team-mod-t">团队任务（{collab.tasks.length}）</h2>
         {topTasks.length === 0 && (
           <p className="mp-intro">
             {team.role === 'captain'
@@ -1256,24 +1281,9 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
         )}
         {topTasks.map((t) => renderTask(t, 0))}
 
-        <div className="set-group">协作流程（队长可看全队动态）</div>
-        <div className="team-flow">
-          {flow.length === 0 && <p className="mp-intro">暂无动态</p>}
-          {flow.map((ev) => (
-            <p key={ev.seq} className="mp-intro" style={{ margin: '2px 0' }}>
-              {ev.at ? new Date(ev.at).toLocaleTimeString('zh-CN') : ''}
-              {' '}{displayName(collab.profiles, ev.memberId || '')}
-              {' · '}{{ join: '进房', chat: '聊天', task: '分派任务',
-                subtask: '建子任务', 'task-status': '更新任务状态',
-                ready: '准备状态', dissolve: '解散房间', reopen: '重新开房',
-                takeover: '接管任务', kick: '移出队员', announce: '发公告',
-                snapshot: '发布镜像', 'member-snapshot': '发布工作区',
-                profile: '更新资料/模型', transfer: '转让队长',
-                'transfer-accept': '接任队长' }[ev.type] ?? ev.type}
-            </p>
-          ))}
-        </div>
-        <div className="set-group">队伍聊天</div>
+        </section>
+        <section className="team-mod">
+        <h2 className="team-mod-t">队伍聊天</h2>
         <div className="team-chat">
           {chatMsgs.length === 0 && (
             <p className="mp-intro">还没有消息，打个招呼开始协同。</p>
@@ -1315,15 +1325,36 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
           >发送</button>
         </div>
 
+        </section>
+        <section className="team-mod">
+        <h2 className="team-mod-t">协作流程（队长可看全队动态）</h2>
+        <div className="team-flow">
+          {flow.length === 0 && <p className="mp-intro">暂无动态</p>}
+          {flow.map((ev) => (
+            <p key={ev.seq} className="mp-intro" style={{ margin: '2px 0' }}>
+              {ev.at ? new Date(ev.at).toLocaleTimeString('zh-CN') : ''}
+              {' '}{displayName(collab.profiles, ev.memberId || '')}
+              {' · '}{{ join: '进房', chat: '聊天', task: '分派任务',
+                subtask: '建子任务', 'task-status': '更新任务状态',
+                ready: '准备状态', dissolve: '解散房间', reopen: '重新开房',
+                takeover: '接管任务', kick: '移出队员', announce: '发公告',
+                snapshot: '发布镜像', 'member-snapshot': '发布工作区',
+                profile: '更新资料/模型', transfer: '转让队长',
+                'transfer-accept': '接任队长' }[ev.type] ?? ev.type}
+            </p>
+          ))}
+        </div>
+        </section>
+        <section className="team-mod">
         {team.role === 'captain' && (
           <>
-            <div className="set-group">工作区镜像</div>
+            <h2 className="team-mod-t">工作区镜像</h2>
             <p className="mp-intro">
               {snapshot
                 ? `上次发布 ${new Date(snapshot.at).toLocaleTimeString('zh-CN')} · ${snapshot.sessions.length} 个对话。新增对话后重新发布，成员实时可见。`
                 : '还没发布镜像：点下方「发布镜像」，成员才能看到你的对话与记忆。'}
             </p>
-            <div className="set-group">队员工作区（只读）</div>
+            <h2 className="team-mod-t team-mod-sub">队员工作区（只读）</h2>
             {Object.keys(collab.memberSnapshots).length === 0 && (
               <p className="mp-intro">
                 还没有队员发布工作区。队员在团队页点「发布我的工作区」后，
@@ -1350,11 +1381,11 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
 
         {team.role === 'member' && (
           <>
-            <div className="set-group">
+            <h2 className="team-mod-t">
               队长工作区镜像{snapshot
                 ? `（${snapshot.sessions.length} 个对话 · ${new Date(snapshot.at).toLocaleTimeString('zh-CN')} 发布）`
                 : ''}
-            </div>
+            </h2>
             {!snapshot && (
               <p className="mp-intro">
                 队长还没发布镜像。队长发布后这里实时出现。
@@ -1370,7 +1401,10 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
           </>
         )}
 
-        <p className="mp-intro" style={{ marginTop: 12 }}>
+        </section>
+          </div>
+        </div>
+        <p className="mp-intro team-sync-line">
           上次同步 {new Date(team.updatedAt).toLocaleTimeString('zh-CN')} ·
           房间保存在队长机本地，队长重启软件后自动恢复、邀请码不变。
         </p>
@@ -1411,11 +1445,13 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
   return (
     <div>
       {pageHead}
-      <p className="mp-intro">
-        游戏房间式组队：队长开房拿房间码，好友凭房间码进房（五排），
-        各用各的模型，队长把子对话分给队友，队友只能控制自己的任务。
-      </p>
-      {friendsBlock}
+      <div className="team-grid team-grid-lobby">
+        <section className="team-mod">
+          <h2 className="team-mod-t">开房 / 进房</h2>
+          <p className="mp-intro">
+            游戏房间式组队：队长开房拿房间码，好友凭房间码进房（五排），
+            各用各的模型，队长把子对话分给队友，队友只能控制自己的任务。
+          </p>
       <div className="team-tabs">
         <button
           className={tab === 'create' ? 'on' : ''} disabled={busy}
@@ -1473,6 +1509,9 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
           >{busy ? busyLabel : '加入房间'}</button>
         </>
       )}
+        </section>
+        <section className="team-mod">{friendsBlock}</section>
+      </div>
     </div>
   );
 }

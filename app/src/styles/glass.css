@@ -671,3 +671,127 @@ html.rail-anim main{transition:grid-template-columns .3s cubic-bezier(.22,1,.36,
   background:color-mix(in srgb,var(--ink) 9%,transparent)}
 .rail-btn.active .rail-ava-face{background:color-mix(in srgb,var(--ink) 14%,transparent)}
 .rail-dot{right:5px;top:5px}
+
+/* ---------- 0.3.88 团队协作模块化分区 ----------
+ * Avery：团队页太宽难看、不要垂直堆功能。改模块网格：席位横跨
+ * 顶部，左栏房间/好友/我的资料，右栏分派/任务/聊天/流程/镜像，
+ * 内容限宽居中；大厅开房与好友左右分栏。窄屏退回单列。 */
+.team-page-wrap{padding:18px 20px 22px}
+.team-page-head,.team-mod-seats,.team-grid,.team-sync-line,
+.team-page-wrap .mp-foot,.team-page-wrap .team-announce,
+.team-page-wrap>.form-err{max-width:1240px;margin-left:auto;margin-right:auto}
+.team-page-head{margin-bottom:14px}
+.team-mod{background:var(--glass-chip);border:1px solid var(--glass-line);
+  border-radius:20px;padding:16px 18px;min-width:0;
+  box-shadow:inset 0 1px 0 var(--glass-hi)}
+.team-mod-seats{margin-bottom:14px}
+.team-grid{display:grid;gap:14px;align-items:start;
+  grid-template-columns:minmax(300px,5fr) minmax(340px,7fr)}
+.team-grid-lobby{grid-template-columns:minmax(340px,7fr) minmax(300px,5fr)}
+.team-col{display:flex;flex-direction:column;gap:14px;min-width:0}
+.team-mod-t{font-size:14px;font-weight:800;color:var(--ink);
+  margin:0 0 12px;line-height:1.45}
+.team-mod-t.team-mod-sub{font-size:12.5px;color:var(--muted);margin-top:16px}
+.team-mod .mp-intro{margin-bottom:10px;line-height:1.65}
+.team-mod .mp-intro:last-child{margin-bottom:0}
+.team-mod .btn{flex:none;padding:10px 22px}
+.team-mod .mp-field{margin-bottom:10px}
+.team-mod .invite-code{padding:12px 14px}
+.team-mod .member{padding:10px 2px}
+.team-mod .team-chat{max-height:300px}
+.team-mod .team-flow{max-height:150px}
+.team-mod .task-item:last-child,.team-mod .plug-card:last-child{margin-bottom:0}
+.team-slots{grid-template-columns:repeat(5,minmax(0,1fr))}
+.team-slot{min-height:118px;padding:12px 8px}
+.team-sync-line{margin-top:14px;margin-bottom:0}
+.team-page-wrap .mp-foot{margin-top:12px;padding:12px 14px;border-radius:18px;
+  background:var(--glass-chip);border:1px solid var(--glass-line);
+  box-shadow:inset 0 1px 0 var(--glass-hi);flex-wrap:wrap}
+.team-page-wrap .team-announce{margin-bottom:14px}
+@media(max-width:1080px){
+  .team-grid,.team-grid-lobby{grid-template-columns:minmax(0,1fr)}
+}
+@media(max-width:900px){
+  .team-slots{grid-template-columns:repeat(auto-fit,minmax(138px,1fr))}
+}
+@media(max-width:720px){
+  .team-page-wrap{padding:12px}
+  .team-mod{padding:14px}
+}
+
+/* 0.3.88 游戏房间席位舞台：P 位号/队长徽章/准备徽章/空位邀请/准备条 */
+.team-slot{position:relative;min-height:150px;justify-content:flex-start;
+  padding:16px 10px 12px;gap:6px}
+.team-slot.ready{border-color:var(--ink);
+  box-shadow:inset 0 0 0 1px var(--ink),inset 0 1px 0 var(--glass-hi)}
+.team-slot .ava{width:52px;height:52px;border-radius:50%;flex:none;
+  display:flex;align-items:center;justify-content:center;
+  background:var(--ink);color:var(--on-accent);
+  font-size:20px;font-weight:850}
+.team-slot .ava.guest{background:var(--chip);color:var(--muted)}
+.team-slot-plus{font-size:26px!important;font-weight:400!important;
+  border:1.5px dashed var(--line2)}
+.team-seat-no{position:absolute;top:10px;left:12px;font-size:11px;
+  font-weight:850;letter-spacing:1px;color:var(--muted)}
+.team-badge{display:inline-flex;align-items:center;gap:4px;
+  padding:3px 10px;border-radius:99px;font-size:11.5px;font-weight:750;
+  background:var(--chip);color:var(--muted)}
+.team-badge.ready{background:var(--ink);color:var(--on-accent)}
+.team-badge.host{position:absolute;top:8px;right:10px;
+  background:var(--ink);color:var(--on-accent)}
+.team-ready-bar{display:flex;align-items:center;gap:10px;flex-wrap:wrap;
+  margin-top:14px;padding-top:14px}
+.team-ready-count{flex:1;min-width:140px;font-size:13px;
+  font-weight:700;color:var(--muted)}
+.team-ready-btn{min-width:150px;padding:12px 28px!important;
+  border-radius:99px!important;font-size:15px}
+
+/* 0.3.88 左侧 deco 折叠按钮：箭头展开朝左（收起）、折叠朝右（展开） */
+.rail-fold svg{transition:transform .3s cubic-bezier(.22,1,.36,1)}
+.rail-fold.open svg{transform:rotate(180deg)}
+@media (prefers-reduced-motion:reduce){.rail-fold svg{transition:none}}
+
+/* ---------- 0.3.88 全界面过渡动画不生硬 ----------
+ * 页面切换淡入上浮、模块错峰进场、按钮/输入/卡片/页签统一
+ * 缓动；只动 opacity/transform/颜色，不引发布局抖动；
+ * 系统减少动态时全部关掉。 */
+@keyframes mc-page-in{from{opacity:0;transform:translateY(8px)}
+  to{opacity:1;transform:none}}
+@keyframes mc-mod-in{from{opacity:0;transform:translateY(10px) scale(.995)}
+  to{opacity:1;transform:none}}
+.team-page-wrap,.plug-page-wrap,.left-panel,#right{
+  animation:mc-page-in .32s cubic-bezier(.22,1,.36,1)}
+.team-mod,.plug-sec{animation:mc-mod-in .38s cubic-bezier(.22,1,.36,1) both}
+.team-grid .team-col:nth-child(2) .team-mod{animation-delay:.05s}
+.team-col .team-mod:nth-child(2){animation-delay:.06s}
+.team-col .team-mod:nth-child(3){animation-delay:.12s}
+.team-col .team-mod:nth-child(4){animation-delay:.18s}
+.team-col .team-mod:nth-child(5){animation-delay:.24s}
+.set-shell{animation:mc-mod-in .3s cubic-bezier(.22,1,.36,1)}
+button{transition:background-color .18s ease,color .18s ease,
+  border-color .18s ease,box-shadow .18s ease,transform .14s ease,
+  opacity .18s ease}
+button:active:not(:disabled){transform:scale(.97)}
+.rail-btn:active:not(:disabled){transform:scale(.94)}
+input,textarea,.mc-select{transition:border-color .18s ease,
+  background-color .18s ease,box-shadow .18s ease}
+input:focus,textarea:focus{box-shadow:0 0 0 3px
+  color-mix(in srgb,var(--ink) 10%,transparent)}
+.sessrow,.member,.plug-row,.team-slot,.task-item,.file-row,.set-row{
+  transition:background-color .18s ease,border-color .18s ease,
+  box-shadow .22s ease,transform .22s cubic-bezier(.22,1,.36,1)}
+.team-slot:hover,.task-item:hover,.plug-row:hover{
+  transform:translateY(-1px);
+  box-shadow:0 6px 18px color-mix(in srgb,var(--ink) 8%,transparent),
+    inset 0 1px 0 var(--glass-hi)}
+.team-tabs button,.plug-tabs button,.tabs button,#sideTabs button{
+  transition:background-color .2s ease,color .2s ease,
+    box-shadow .2s ease,transform .14s ease}
+header,#left,#right,.team-mod,.plug-sec{
+  transition:background-color .3s ease,border-color .3s ease}
+.team-page-wrap,.plug-page-wrap{scroll-behavior:smooth}
+@media (prefers-reduced-motion:reduce){
+  *,*::before,*::after{animation-duration:.01ms!important;
+    animation-iteration-count:1!important;
+    transition-duration:.01ms!important;scroll-behavior:auto!important}
+}

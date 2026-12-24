@@ -242,6 +242,14 @@ export default function Sidebar({
   ] as const;
   const chatActive = !activePanel && !settingsOpen;
   const showPanel = panelOpen || drawerOpen;
+  // deco 折叠按钮（Avery）：明确的展开/收起对话列表，不用猜气泡；
+  // 在团队/插件/设置界面时先回对话界面再展开
+  const onToggleFold = () => {
+    if (!showPanel && (activePanel || settingsOpen)) {
+      onShowChat?.();
+      applyPanel(true);
+    } else togglePanel();
+  };
   return (
     <aside
       id="left"
@@ -271,6 +279,13 @@ export default function Sidebar({
             {n.key === 'team' && teamActive && <span className="rail-dot" />}
           </button>
         ))}
+        <button
+          className={`rail-btn rail-fold${showPanel ? ' open' : ''}`}
+          title={showPanel ? '折叠对话列表' : '展开对话列表'}
+          aria-label={showPanel ? '折叠对话列表' : '展开对话列表'}
+          aria-expanded={showPanel}
+          onClick={onToggleFold}
+        >{IconChevronR}<span className="rail-label">折叠</span></button>
         <div className="rail-spacer" />
         <span className="rail-divider" aria-hidden="true" />
         <button

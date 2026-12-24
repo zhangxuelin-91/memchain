@@ -1,8 +1,8 @@
 {
-  "version": "0.3.87",
-  "packageUrl": "package-0.3.87.json",
-  "sha256": "02be3d0a7dab235867c131c436da77a5aacc885956a515b5d179b0c28469b132",
-  "notes": "deco纯图标竖栏 下拉悬停不变白 SLC与右栏页签液态玻璃滚动渐隐 deco切换动画",
+  "version": "0.3.88",
+  "packageUrl": "package-0.3.88.json",
+  "sha256": "9056b1dc786aee9dccf03159e484b68dcd4b75eb674d58007ef4beace30f66b8",
+  "notes": "团队游戏房间模块化分区 左侧deco折叠按钮 全界面过渡动画",
   "installer": {
     "version": "0.3.82",
     "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.3.82/MemChain_0.3.82_x64-setup.exe",
