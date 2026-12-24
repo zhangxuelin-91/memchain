@@ -162,11 +162,34 @@ function MessageBody({ text, onAsk, busy, askEnabled = false,
     () => historyAnswer?.custom ?? saved?.custom ?? {});
   const [answered, setAnswered] = useState(
     () => !!historyAnswer || !!saved?.answered);
+  // 流式挂载时 ask 块还没闭合、askKey 为空，saved 初值是 null；
+  // ask 卡出现后旧版不再读落库，刷新前选好的/已答的选中态
+  // 全丢（只剩空卡或误判过期）。askKey 首次出现时补读一次；
+  // 补读那一轮的落库 effect 跳过，免得用空态盖掉存档再写回。
+  const loadedAskKeyRef = useRef('');
+  const skipSaveOnceRef = useRef(false);
+  useEffect(() => {
+    if (!askKey || loadedAskKeyRef.current === askKey) return;
+    const firstMount = loadedAskKeyRef.current === '' && !!saved;
+    loadedAskKeyRef.current = askKey;
+    if (firstMount || historyAnswer) return;
+    const v = loadAskSaved(askKey);
+    if (!v) return;
+    skipSaveOnceRef.current = true;
+    setPicked(sanitize(v.picked));
+    setCustom(v.custom);
+    setAnswered(v.answered);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [askKey]);
   // 提交中锁：answered 只在发送被受理后置位，await 期间连点/连按
   // Enter 会重复发同一份答案（审计 0.4.8 后小修）
   const [submitting, setSubmitting] = useState(false);
   // 选中态落库：每次变更写本机，刷新/切会话回来还在
   useEffect(() => {
+    if (skipSaveOnceRef.current) {
+      skipSaveOnceRef.current = false;
+      return;
+    }
     if (askKey) {
       saveAskSaved(askKey, { picked, custom, answered, at: Date.now() });
     }
@@ -199,7 +222,7 @@ function MessageBody({ text, onAsk, busy, askEnabled = false,
         <div className={`ask-card${locked ? ' answered' : ''}`} key={i}>
           <b>{a.q}</b>
           {expired && !answered && <span className="pv-live">（已过期）</span>}
-          <div className="ask-opts">
+          <div className="ask-opts" role="group" aria-label={a.q}>
             {a.options.map((o) => (
               <button key={o} type="button" disabled={locked || submitting}
                 className={`ask-opt${(picked[i] ?? []).includes(o) ? ' on' : ''}`}
@@ -213,6 +236,7 @@ function MessageBody({ text, onAsk, busy, askEnabled = false,
           </div>
           <div className="ask-custom">
             <input value={custom[i] ?? ''} disabled={locked || submitting}
+              aria-label={`补充：${a.q}`}
               placeholder={expired && !answered ? '这张询问已过期' : '或自己补充一句…'}
               onChange={(e) => setCustom((v) => ({ ...v, [i]: e.target.value }))}
               onKeyDown={(e) => {
@@ -607,7 +631,11 @@ export default function ChatView({ messages, sessionId = null, busy, ctx, typing
                           && m.role === 'assistant'}
                         historyAnswer={historyAnswer}
                         expired={asks.length > 0 && !historyAnswer
-                          && i !== messages.length - 1}
+                          // 只有被后续用户消息越过才过期：旧版
+                          // 后面跟一条助手消息（续写/交付说明）
+                          // 就把卡锁死，答案再也发不出去。
+                          && messages.slice(i + 1)
+                            .some((x) => x.role === 'user')}
                         onAsk={m.role === 'assistant' ? onAsk : undefined} />
                     );
                   })()

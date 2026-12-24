@@ -1823,7 +1823,9 @@ html[data-theme="dark"] .rail-bar,html[data-theme="dark"] .left-panel{
 .pv-scroll>.preview-doc{flex:1;min-height:0;height:100%}
 .preview-doc>div{height:100%}
 .left-panel .scroll::before{content:"";display:block;position:sticky;
-  top:0;z-index:6;height:40px;margin-bottom:-40px;pointer-events:none;
+  /* z 低于粘顶新建按钮(z5)：旧版 z6 磨砂带盖在按钮上，
+   * 按钮文字被自己上方的袋口模糊掉；带只糊滚到其下的对话行 */
+  top:0;z-index:4;height:40px;margin-bottom:-40px;pointer-events:none;
   background:linear-gradient(180deg,
     color-mix(in srgb,var(--panel) 46%,transparent),transparent);
   -webkit-backdrop-filter:blur(18px) saturate(1.6);
@@ -1854,3 +1856,15 @@ html[data-theme="dark"] .rail-bar,html[data-theme="dark"] .left-panel{
     -webkit-backdrop-filter:none;backdrop-filter:none}
   .rail-bar,.left-panel{background:var(--panel)!important}
 }
+
+/* ---------- 预览模态隔离（审计修复） ----------
+ * 遮罩挡住预览后面的对话/输入框（点击与滚动链），点遮罩关闭；
+ * 遮罩本身不做 backdrop 模糊（预览窗已是 frost-strong，
+ * 再叠全屏模糊是嵌套重绘，只用半透黑白罩）。 */
+.deliver-scrim{position:fixed;inset:0;z-index:199;
+  background:color-mix(in srgb,var(--ink) 30%,transparent)}
+html[data-theme="dark"] .deliver-scrim{
+  background:rgba(0,0,0,.55)}
+.deliver-viewer:focus{outline:none}
+.pv-scroll{overscroll-behavior:contain}
+.pv-archive input{border-radius:10px;padding:7px 10px}

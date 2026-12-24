@@ -190,6 +190,13 @@ fn has_update_marker(body: &str) -> bool {
             "最新决定",
             "重新定",
             "改定",
+            "恢复为",
+            "恢复到",
+            "改回",
+            "调回",
+            "换回",
+            "降回",
+            "回到",
         ],
     )
 }
@@ -667,14 +674,39 @@ fn apply_mistakes_inner(
                             == crate::doc::canon_value(&wp.value)
                 }) && !negated_in(body, &wp.value)
                     && hp.body_pairs.iter().any(|bp| {
-                        canon_attr(&bp.attr) == canon_attr(&wp.attr)
+                        // 主体守卫：同属性同值但主体不同（白鹭计划预算
+                        // 2000 vs 青岚计划记错）不是错误说法，不许跨
+                        // 主体误拦；任一方无主体才按全局纠正处理。
+                        !(js_len(&wp.subject) >= 2
+                            && js_len(&bp.subject) >= 2
+                            && canon_subject(&wp.subject) != canon_subject(&bp.subject))
+                            && canon_attr(&bp.attr) == canon_attr(&wp.attr)
                             && (bp.value == wp.value
                                 || bp.value.starts_with(&wp.value)
                                 || crate::doc::canon_value(&bp.value)
                                     == crate::doc::canon_value(&wp.value))
                     })
             });
-            let contains_wrong = if pair_wrong {
+            // 主体冲突：记错带主体、命中同属性对全是别的主体
+            // （白鹭计划预算2000 vs 青岚记错）时，数字强信号/
+            // 词面重合旁路也不许误拦——同值不同主体是两件事。
+            let subject_conflict = wrong_pairs.iter().any(|wp| {
+                js_len(&wp.subject) >= 2
+                    && hp.body_pairs.iter().any(|bp| {
+                        canon_attr(&bp.attr) == canon_attr(&wp.attr)
+                            && js_len(&bp.subject) >= 2
+                            && canon_subject(&bp.subject) != canon_subject(&wp.subject)
+                    })
+                    && !hp.body_pairs.iter().any(|bp| {
+                        canon_attr(&bp.attr) == canon_attr(&wp.attr)
+                            && (js_len(&bp.subject) < 2
+                                || canon_subject(&bp.subject)
+                                    == canon_subject(&wp.subject))
+                    })
+            });
+            let contains_wrong = if subject_conflict {
+                false
+            } else if pair_wrong {
                 true
             } else {
                 let strong_in_body: Vec<&String> = strong

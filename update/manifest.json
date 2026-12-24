@@ -1,12 +1,11 @@
 {
-  "version": "0.4.15",
-  "packageUrl": "package-0.4.15.json",
-  "sha256": "6aa528e315a16a43b855bd4bae2a03649d5531e83f01b596eb367447ee1b2b8c",
-  "notes": "0.4.15 团队交接记忆性能预览大包",
+  "version": "0.4.16",
+  "packageUrl": "package-0.4.16.json",
+  "sha256": "daa171be429115b24173147539c2cf8e716de5052bc346103811d05f728ccb62",
+  "notes": "0.4.16 团队重定向记忆恢复预览模态",
   "installer": {
-    "version": "0.4.15",
-    "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.4.15/MemChain_0.4.15_x64-setup.exe",
-    "sha256": "cb2a3b5464a1c603b72854cacec57b73c64f89045d0632849275a4b19bdb93af",
-    "notes": "忆链 0.4.15：团队交接记忆。安装包更新。"
+    "version": "0.4.16",
+    "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.4.16/MemChain_0.4.16_x64-setup.exe",
+    "notes": "0.4.16 团队记忆（含core需装新版）"
   }
 }

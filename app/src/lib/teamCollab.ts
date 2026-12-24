@@ -162,9 +162,11 @@ export const MAX_TEAM_CHAT_EVENTS = 300;
  * 返回合并后全集与游标；truncated（事件被裁剪/序号重置）
  * 时调用方应以 incoming 全量替换（见 TeamPanel）。
  * 剪枝（与队长机 rooms prune_superseded_snapshots 同口径）：
- * snapshot/member-snapshot/profile 每人只留最新一条——
- * 不剪时自动快照每 20 秒一份 MB 级事件在本机 events 里
- * 无限堆积，每轮长轮询全量归约越来越卡；聊天只留最近
+ * snapshot/member-snapshot/profile/ready 每人只留最新
+ * 一条（ready 归约覆盖写、dissolve 清空、leave 删除，
+ * 只留最新与全量日志归约等价）——不剪时自动快照每 20 秒
+ * 一份 MB 级事件、ready 刷屏在本机 events 里无限堆积，
+ * 每轮长轮询全量归约越来越卡；聊天只留最近
  * MAX_TEAM_CHAT_EVENTS 条。游标按剪枝前最大 seq 算，
  * 剪掉旧事件不回退游标。 */
 export function mergeTeamEvents(
@@ -201,7 +203,7 @@ export function mergeTeamEvents(
   for (let i = sorted.length - 1; i >= 0; i--) {
     const e = sorted[i];
     if (e.type === 'snapshot' || e.type === 'member-snapshot'
-      || e.type === 'profile') {
+      || e.type === 'profile' || e.type === 'ready') {
       const key = `${e.type}\0${str(e.memberId)}`;
       if (seenLatest.has(key) && !keepBeforeDissolve.has(i)) keep[i] = false;
       else seenLatest.add(key);

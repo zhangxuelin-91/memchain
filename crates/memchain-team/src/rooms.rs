@@ -143,6 +143,14 @@ impl TeamRooms {
     }
 
     pub fn remove_member(&mut self, code: &str, member_id: &str) -> bool {
+        // 与归约层同口径 trim 后认人（kick/leave payload 的
+        // memberId 带首尾空白时，视图已移出/拉黑，注册表
+        // 原样存 " m1 " 会让被踢者仍在名单、黑名单查不到、
+        // 落盘恢复时整条黑名单还被 is_valid_member_id 丢掉）
+        let member_id = member_id.trim();
+        if member_id.is_empty() {
+            return false;
+        }
         if let Some(r) = self.rooms.get_mut(code) {
             let before = r.members.len();
             r.members.retain(|m| m != member_id);
@@ -155,7 +163,9 @@ impl TeamRooms {
         false
     }
     pub fn is_banned(&self, code: &str, member_id: &str) -> bool {
-        self.rooms.get(code).map(|r| r.banned.iter().any(|m| m == member_id)).unwrap_or(false)
+        let member_id = member_id.trim();
+        !member_id.is_empty()
+            && self.rooms.get(code).map(|r| r.banned.iter().any(|m| m == member_id)).unwrap_or(false)
     }
     pub fn token_hash(&self, code: &str, member_id: &str) -> Option<String> {
         self.rooms.get(code).and_then(|r| r.token_hashes.get(member_id).cloned())
@@ -186,6 +196,10 @@ impl TeamRooms {
     }
     /// 踢人：移出名单、撤销令牌并拉黑同 memberId，防自动重入。
     pub fn ban_member(&mut self, code: &str, member_id: &str) -> bool {
+        let member_id = member_id.trim();
+        if member_id.is_empty() {
+            return false;
+        }
         if let Some(r) = self.rooms.get_mut(code) {
             let before = r.members.len();
             r.members.retain(|m| m != member_id);
@@ -201,6 +215,10 @@ impl TeamRooms {
     /// 名单、不恢复旧令牌（kick 时已撤销）——对方凭邀请
     /// 码重新 join，自生成令牌哈希新签。回是否真的摘了。
     pub fn unban_member(&mut self, code: &str, member_id: &str) -> bool {
+        let member_id = member_id.trim();
+        if member_id.is_empty() {
+            return false;
+        }
         if let Some(r) = self.rooms.get_mut(code) {
             let before = r.banned.len();
             r.banned.retain(|m| m != member_id);
@@ -214,7 +232,7 @@ impl TeamRooms {
         self.rooms.get(code).map(|r| r.banned.clone()).unwrap_or_default()
     }
     pub fn clear_token(&mut self, code: &str, member_id: &str) {
-        if let Some(r) = self.rooms.get_mut(code) { r.token_hashes.remove(member_id); }
+        if let Some(r) = self.rooms.get_mut(code) { r.token_hashes.remove(member_id.trim()); }
     }
     pub fn is_dissolved(&self, code: &str) -> bool {
         let Some(r) = self.rooms.get(code) else { return false };
@@ -551,9 +569,11 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 }
 
 /// 剪掉已被取代的镜像/心跳事件：`snapshot`（队长镜像）、
-/// `member-snapshot`（队员镜像）与 `profile`（20s 心跳）
-/// 每名成员只保留最新一条——心跳不剪会以 15 条/分钟灌满
-/// 1000 条窗口，约 66 分钟后任务/聊天事件被裁丢失。
+/// `member-snapshot`（队员镜像）、`profile`（20s 心跳）与
+/// `ready`（准备态，归约覆盖写、dissolve 清空、leave 删除，
+/// 只认每人最新一条与全量日志归约等价）每名成员只保留
+/// 最新一条——心跳不剪会以 15 条/分钟灌满 1000 条窗口，
+/// 约 66 分钟后任务/聊天事件被裁丢失；ready 刷屏同理。
 /// 归约口径本就只认最新镜像，旧份留着只有体积与裁剪风险。
 /// 例外：解散前每人最新 profile 额外保留（解散期心跳只
 /// 更新 at、昵称冻结在解散前那份，只留全局最新会把冻结
@@ -591,7 +611,9 @@ fn prune_superseded_snapshots(events: &mut Vec<TeamEvent>) {
     let mut keep = vec![true; events.len()];
     for (i, ev) in events.iter().enumerate().rev() {
         let kind = ev.kind_json.as_str();
-        if kind != "\"snapshot\"" && kind != "\"member-snapshot\"" && kind != "\"profile\"" {
+        if kind != "\"snapshot\"" && kind != "\"member-snapshot\"" && kind != "\"profile\""
+            && kind != "\"ready\""
+        {
             continue;
         }
         let key = (kind, ev.member_id_json.as_deref());
@@ -1094,6 +1116,52 @@ mod tests {
             "\"member-snapshot\"".into(), Some("\"m1\"".into()),
             Some(snap.into()), 1_500, Some("snapshot:m1:abc".into()), None).unwrap();
         assert!(!dup3 && seq3 > seq1, "重入后同内容快照不被去重吞");
+    }
+
+    #[test]
+    fn ban_unban_remove_trim_member_id_like_reducer() {
+        // kick payload memberId 带首尾空白时归约层按 trim
+        // 认人（视图 banned=[m1]），注册表若原样存 " m1 "：
+        // 名单没移出、is_banned(m1)=false 被踢者照常在房/
+        // 重入，落盘恢复时 is_valid_member_id 还会把这条
+        // 黑名单整条丢掉。注册表须同口径 trim。
+        let mut rooms = TeamRooms::new();
+        let code = rooms.create(81, 1_000);
+        rooms.join(&code, "m1", 1_100).unwrap();
+        rooms.set_token_hash(&code, "m1", "hash-a".into());
+        assert!(rooms.ban_member(&code, " m1 "));
+        assert!(!rooms.is_member(&code, "m1"), "带空白 kick 也要移出名单");
+        assert!(rooms.is_banned(&code, "m1"));
+        assert_eq!(rooms.banned_members(&code), vec!["m1".to_string()]);
+        assert!(rooms.join(&code, "m1", 1_200).is_none(), "被踢不得重入");
+        assert!(rooms.unban_member(&code, " m1 "), "带空白 unban 同口径");
+        assert!(!rooms.is_banned(&code, "m1"));
+        // leave 副作用 remove_member 同理
+        rooms.join(&code, "m1", 1_300).unwrap();
+        assert!(rooms.remove_member(&code, " m1 "));
+        assert!(!rooms.is_member(&code, "m1"));
+    }
+
+    #[test]
+    fn ready_events_pruned_to_latest_per_member() {
+        // ready 只认每人最新（归约覆盖写、dissolve 清空）：
+        // 不剪时成员刷 ready（远程限流 30/分）把 1000 条
+        // 窗口灌满、客户端 merge 侧更无限堆积每轮全量归约。
+        let mut rooms = TeamRooms::new();
+        let code = rooms.create(82, 1_000);
+        rooms.join(&code, "m1", 1_000).unwrap();
+        for i in 0..50 {
+            rooms.push(&code, "\"ready\"".into(), Some("\"m1\"".into()),
+                Some(format!("{{\"ready\":{}}}", i % 2 == 0)), 1_000 + i).unwrap();
+        }
+        rooms.push(&code, "\"chat\"".into(), Some("\"m1\"".into()),
+            Some("{\"text\":\"hi\"}".into()), 2_000).unwrap();
+        let out = rooms.pull(&code, 0.0).unwrap();
+        assert_eq!(
+            out.events.iter().filter(|e| e.kind_json == "\"ready\"").count(), 1,
+            "ready 每人只留最新"
+        );
+        assert!(out.events.iter().any(|e| e.kind_json == "\"chat\""));
     }
 
     #[test]

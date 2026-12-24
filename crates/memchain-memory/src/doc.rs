@@ -234,6 +234,7 @@ fn clean_subject(seg: &str) -> String {
             "把",
             // 草案/假设语境前缀不是主体的一部分：
             // 草案里青岚计划/如果青岚计划 与青岚计划同主体分组
+            "他们说", "他说", "她说", "据说", "听说",
             "草案里", "草稿里", "草案中", "草稿中", "备选里", "暂定",
             "拟定", "如果", "假如", "要是", "假设", "万一", "初步",
         ] {
@@ -302,8 +303,14 @@ fn subject_of_at(body: &str, attr: &str, limit: usize) -> String {
                 let valid = if needle.starts_with('的') {
                     !subject.is_empty()
                 } else {
-                    // 逗号主体须像专名：2-12 字且不含动词/虚词尾巴
+                    // 逗号主体须像专名：2-12 字且不含动词/虚词尾巴；
+                    // 含的/是/数字的是前一子句的事实残段（预算是
+                    // 3000元，负责人是…），不是主体——认了会把第二
+                    // 对绑到 Franken 主体、时序组对不上永不取代。
+                    // 拒绝后走实体兜底就近绑定真主体。
                     (2..=12).contains(&js_len(&subject))
+                        && !subject.contains(['的', '是'])
+                        && !subject.chars().any(|c| c.is_ascii_digit())
                         && ![
                             "确认", "记录", "决定", "已经", "团队", "大家", "我们", "后续",
                             "然后", "负责人", "主理人", "今天", "明天", "昨天", "本周",
@@ -384,13 +391,33 @@ fn subject_of_at(body: &str, attr: &str, limit: usize) -> String {
     // 槽位句式兜底（青岚计划会议地点定在…/会议不在…在…）：
     // 命中前最近出现的实体专名即主体（就近绑定）
     let before: String = chars[..limit].iter().collect();
-    if let Some(e) = crate::extract::entity_keys(&before)
+    let entities: Vec<String> = crate::extract::entity_keys(&before)
         .into_iter()
         .filter(|e| js_len(e) >= 2)
+        .collect();
+    // 项目类专名优先于人名：属性主体是项目/组织，人名多是前一
+    // 对的值（负责人是李娜。预算是3000元→预算主体不许绑李娜，
+    // 否则与青岚计划|预算组对不上、取代失效）。无项目类时
+    // 才就近取任意实体。
+    let project_like: Vec<&String> = entities
+        .iter()
+        .filter(|e| {
+            ["计划", "项目", "系统", "平台", "工程", "课题", "方案", "行动"]
+                .iter()
+                .any(|suf| e.ends_with(suf))
+        })
+        .collect();
+    let pool: Vec<&String> = if project_like.is_empty() {
+        entities.iter().collect()
+    } else {
+        project_like
+    };
+    if let Some(e) = pool
+        .into_iter()
         // 同位置优先长实体：青岚计划胜过词干变体青岚
         .max_by_key(|e| (before.rfind(e.as_str()).unwrap_or(0), js_len(e)))
     {
-        return e;
+        return e.clone();
     }
     // 主体在值之后（预算改为2000元，青岚计划以此为准）：
     // 全文只有一个项目类专名时才绑定，人名不作主体兜底
@@ -621,9 +648,57 @@ fn clean_attr(a: &str) -> String {
     last.to_string()
 }
 
+/// 「不是X，是Y / 不是X而是Y」折叠为「是Y」（X 限同句短段）。
+/// 无后半现值的纯否定（负责人不是陈晓峰。）原样保留，
+/// 由 extract_pairs 的否定守卫跳过，不建现值对。
+fn collapse_negated_assign(body: &str) -> String {
+    let chars: Vec<char> = body.chars().collect();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if starts_with(&chars, i, "不是") && !(i > 0 && chars[i - 1] == '是') {
+            // 在同句 24 字内找「，是 / ,是 / 而是」
+            let mut jump = None;
+            let limit = (i + 26).min(chars.len());
+            let mut j = i + 2;
+            while j < limit {
+                if matches!(chars[j], '。' | '；' | '？' | '！' | ';' | '?' | '!') {
+                    break;
+                }
+                if (chars[j] == '，' || chars[j] == ',')
+                    && chars.get(j + 1) == Some(&'是')
+                    && j > i + 2
+                {
+                    jump = Some(j + 2);
+                    break;
+                }
+                if starts_with(&chars, j, "而是") && j > i + 2 {
+                    jump = Some(j + 2);
+                    break;
+                }
+                j += 1;
+            }
+            if let Some(to) = jump {
+                out.push('是');
+                i = to;
+                continue;
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
 /// 赋值表述归一（只用于结构抽取，不改正文）：核定为/敲定/定的是/明确
 /// 下来就是…与「是」等价，否则这类句式没有属性-值对。
 fn normalize_assign(body: &str) -> String {
+    // 更正句式「预算不是3000元，是5000元」「负责人不是陈晓峰而是
+    // 李娜」：旧值是否定提及、现值在后半。只抽前半会把旧值当
+    // 现值对（attr 还被「不」污染成「负责人不」），现值无对、
+    // 时序取代永不触发。归一为「预算是5000元」再抽对（正文不动）。
+    let body = collapse_negated_assign(body);
+    let body = body.as_str();
     const ALTS: &[&str] = &[
         "明确下来，就是",
         "明确下来就是",
@@ -631,6 +706,8 @@ fn normalize_assign(body: &str) -> String {
         "敲定为",
         "确定为",
         "明确为",
+        "重新定为",
+        "再次定为",
         "定为",
         "定的是",
         "最终敲定",
@@ -749,8 +826,14 @@ pub(crate) fn extract_pairs(body: &str) -> Vec<AttrValue> {
         for attr_len in 2..=14usize.min(run) {
             let verb_at = i + attr_len;
             let verb_len = [
-                "推迟到", "提前到", "调整到", "延期到", "改期到", "改为", "改成",
-                "更新为", "调整为", "改到", "调到", "换成", "换为", "是",
+                "推迟到", "提前到", "调整到", "延期到", "改期到", "重新定为",
+                "恢复为", "恢复到", "恢复至", "还原为", "还原到", "改为", "改成",
+                "更新为", "调整为", "改到", "调到", "换成", "换为",
+                // 恢复/改回类更新（预算恢复为2000/地点改回三号楼/
+                // 负责人换回李娜）：缺了则新版无属性对、不入时序
+                // 冲突组，中间版永远标 latest 压过最新版（探针实测）
+                "改回", "调回", "换回", "降回", "涨回", "升回", "定回", "切回",
+                "转回", "设回", "回到", "是",
             ]
             .iter()
                 .find(|v| starts_with(&chars, verb_at, v))
@@ -766,6 +849,12 @@ pub(crate) fn extract_pairs(body: &str) -> Vec<AttrValue> {
                 }
                 if val_end > val_start {
                     let raw_attr: String = chars[i..verb_at].iter().collect();
+                    if raw_attr.ends_with('不') {
+                        // 纯否定提及（负责人不是陈晓峰）：旧值不建
+                        // 现值对，否则 attr 被污染且旧值冒充现值入组
+                        matched_end = Some(val_end);
+                        break;
+                    }
                     let attr = clean_attr(&raw_attr);
                     let subject = {
                         let s = subject_from_attr_raw(&raw_attr);
@@ -856,7 +945,10 @@ pub(crate) fn extract_pairs(body: &str) -> Vec<AttrValue> {
     for attr in ["负责人", "主理人", "牵头人"] {
         for (at, _) in body.match_indices(attr) {
             let after = &body[at + attr.len()..];
-            let after = ["改为", "改成", "换成", "更新为", "是", "为", "：", ":"]
+            let after = [
+                "改由", "改为", "改成", "换成", "更新为", "改回", "换回", "调回", "恢复为", "由",
+                "是", "为", "：", ":",
+            ]
                 .iter()
                 .find_map(|p| after.strip_prefix(p))
                 .unwrap_or(after);
@@ -914,9 +1006,9 @@ pub(crate) fn extract_pairs(body: &str) -> Vec<AttrValue> {
             let after = &body[at + marker.len()..];
             // 会议/活动/考试只认「定在」类（会议是周五不是地点）
             let prefixes: &[&str] = if ["会议", "活动", "考试"].contains(&marker) {
-                &["定在", "设在", "安排在", "位于", "改在", "改到", "换成"]
+                &["定在", "设在", "安排在", "位于", "改在", "改到", "换成", "改回", "换回", "调回", "恢复到"]
             } else {
-                &["定在", "设在", "安排在", "位于", "改在", "改到", "换成", "改为", "定为", "是", "为", "：", ":"]
+                &["定在", "设在", "安排在", "位于", "改在", "改到", "换成", "改为", "定为", "改回", "换回", "调回", "恢复到", "恢复为", "是", "为", "：", ":"]
             };
             if let Some(val) = prefixes.iter().find_map(|p| after.strip_prefix(p)) {
                 let mut value: String = val

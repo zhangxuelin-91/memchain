@@ -61,6 +61,13 @@ fn client() -> Result<reqwest::blocking::Client, RemoteError> {
         return Ok(c.clone());
     }
     let built = reqwest::blocking::Client::builder()
+        // 不跟随重定向：直邀/探活/身份确认的目标先过
+        // is_lan_url 校验，pull/push 带 memberToken、join
+        // 带令牌哈希——跟随 307 会把 body/query 原样带到
+        // 重定向目标（可为公网/内网任意地址），LAN 校验
+        // 与凭据边界全被绕过。队长机/好友机都是直连
+        // sidecar，正常响应从不重定向，3xx 按失败处理。
+        .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(5))
         .tcp_nodelay(true)
         .pool_idle_timeout(Duration::from_secs(90))
@@ -828,6 +835,66 @@ mod tests {
         // health mock 状态 200 且无 app 字段：不冒充在线
         assert!(!ping_peer(&base).unwrap());
         assert_eq!(seen.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn lan_requests_do_not_follow_redirects_off_lan() {
+        // LAN 校验后跟随重定向等于没校验：307 会把邀请码
+        // body（或 pull 的 memberToken query）带到重定向
+        // 目标，目标可以是公网/内网任意地址。客户端必须
+        // 不跟随，3xx 按失败处理、目标机不被联系。
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let target = TcpListener::bind("127.0.0.1:0").unwrap();
+        let target_addr = target.local_addr().unwrap();
+        target.set_nonblocking(true).unwrap();
+        let hit = Arc::new(AtomicBool::new(false));
+        let hit2 = hit.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop2 = stop.clone();
+        std::thread::spawn(move || {
+            while !stop2.load(Ordering::SeqCst) {
+                match target.accept() {
+                    Ok((mut stream, _)) => {
+                        hit2.store(true, Ordering::SeqCst);
+                        let body = r#"{"ok":true,"inviteId":"inv-redir"}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                            body.len(), body
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                    }
+                    Err(_) => std::thread::sleep(Duration::from_millis(20)),
+                }
+            }
+        });
+        let first = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", first.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let (mut stream, _) = first.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut len = 0usize;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" || line.is_empty() { break; }
+                if let Some(v) = line.to_lowercase().strip_prefix("content-length:") {
+                    len = v.trim().parse().unwrap_or(0);
+                }
+            }
+            if len > 0 {
+                let mut buf = vec![0u8; len];
+                reader.read_exact(&mut buf).unwrap();
+            }
+            let resp = format!(
+                "HTTP/1.1 307 Temporary Redirect\r\nlocation: http://{target_addr}/api/team/invite\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+        });
+        let out = send_invite(&base, "甲", "192.168.1.8", "123456");
+        std::thread::sleep(Duration::from_millis(200));
+        stop.store(true, Ordering::SeqCst);
+        assert!(out.is_err(), "重定向响应不能当邀请成功: {out:?}");
+        assert!(!hit.load(Ordering::SeqCst), "重定向目标不许被联系");
     }
 
     #[test]

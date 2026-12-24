@@ -487,6 +487,13 @@ export function DeliverableCard({ file, onMention }: {
   // 文件被删/写坏时预览停在旧版用户无从知晓。
   const [liveErr, setLiveErr] = useState('');
   const failRef = useRef(0);
+  // busy 的同步镜像：state 异步，连点两下（或预览里连点下载）
+  // 两次 open 都读到 busy=false 会重复下载/重复加载。
+  const busyRef = useRef(false);
+  const viewerBoxRef = useRef<HTMLDivElement>(null);
+  const arrowBtnRef = useRef<HTMLButtonElement>(null);
+  const scrollUserAtRef = useRef(0);
+  const [archiveQ, setArchiveQ] = useState('');
   viewerRef.current = viewer;
   // 加载竞态 token（0.4.12）：每次新加载/关闭递增，旧加载的
   // await 回来后 token 不符就丢弃——否则关掉预览后旧结果又把
@@ -511,7 +518,19 @@ export function DeliverableCard({ file, onMention }: {
     scrollRestoreRef.current = null;
     setLiveErr('');
     failRef.current = 0;
+    // 缩放/全屏/暂停/包内筛选不跨次残留：旧版关掉再打开同一
+    // 文件仍是 300% 全屏暂停态，像预览坏了。
+    setZoom(1);
+    setFull(false);
+    setLive(true);
+    setArchiveQ('');
     setViewer(null);
+    // 焦点还给打开按钮：旧版关闭后焦点落 body，键盘用户要
+    // 从页面头重新 Tab 一遍。
+    requestAnimationFrame(() => {
+      wrapRef.current?.querySelector<HTMLButtonElement>(
+        '.deliver-open-main')?.focus();
+    });
   };
 
   // 预览 Esc 关闭（与其它弹窗一致；审计 0.4.8 后小修）
@@ -525,6 +544,13 @@ export function DeliverableCard({ file, onMention }: {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [viewer]);
 
+  // 打开时焦点进对话框（配合 Tab 圈定与遮罩，键盘不会
+  // Tab 到预览后面的对话/输入框去误操作）；只在开/关边沿跑，
+  // 实时刷新换 viewer 对象不抢焦点。
+  const viewerOpen = !!viewer;
+  useEffect(() => {
+    if (viewerOpen) viewerBoxRef.current?.focus();
+  }, [viewerOpen]);
   useEffect(() => {
     if (!viewer || scrollRestoreRef.current == null) return;
     const top = scrollRestoreRef.current;
@@ -533,7 +559,11 @@ export function DeliverableCard({ file, onMention }: {
     const raf = requestAnimationFrame(() => {
       if (scrollRef.current) scrollRef.current.scrollTop = top;
     });
+    const startedAt = Date.now();
     const t = window.setTimeout(() => {
+      // 300ms 内用户自己滚过就不再拽回去（旧版无条件恢复，
+      // 刷新后想往上看会被拽回原位）。
+      if (scrollUserAtRef.current >= startedAt) return;
       if (scrollRef.current
         && Math.abs(scrollRef.current.scrollTop - top) > 4) {
         scrollRef.current.scrollTop = top;
@@ -597,9 +627,16 @@ export function DeliverableCard({ file, onMention }: {
       pendingSig = meta?.sig ?? '';
       if (meta) { knownSize = meta.size; knownMtime = meta.mtime; }
       if (silent && pendingSig && pendingSig === sigRef.current) return;
-      if (viewerRef.current && scrollRef.current) {
-        scrollRestoreRef.current = scrollRef.current.scrollTop;
-      }
+      // 滚动位置只在真替换预览时记（commitViewer）：旧版每轮
+      // 轮询都记、内容没变（sameSrc 不重绘）时不清除，之后
+      // 内容真变时把用户拽回几轮前的旧位置。
+      scrollRestoreRef.current = null;
+      const commitViewer = (next: Viewer) => {
+        if (viewerRef.current && scrollRef.current) {
+          scrollRestoreRef.current = scrollRef.current.scrollTop;
+        }
+        setViewer(next);
+      };
       const commitSig = () => {
         if (pendingSig) sigRef.current = pendingSig;
       };
@@ -622,7 +659,7 @@ export function DeliverableCard({ file, onMention }: {
       // 时间/路径卡，下载与复制路径照常可用，不留死路。
       if (META_EXTS.includes(ext)) {
         if (!sameSrc('meta', `${knownSize ?? ''}:${knownMtime ?? ''}`)) {
-          setViewer({ name: file.name, kind: 'meta', stamp,
+          commitViewer({ name: file.name, kind: 'meta', stamp,
             src: `${knownSize ?? ''}:${knownMtime ?? ''}`,
             size: knownSize, mtime: knownMtime, path: readPath });
         }
@@ -632,7 +669,7 @@ export function DeliverableCard({ file, onMention }: {
       }
       // 空文件不误报「数据为空/打开失败」：明示 0 字节
       if (knownSize === 0) {
-        setViewer({ name: file.name, kind: 'text', stamp,
+        commitViewer({ name: file.name, kind: 'text', stamp,
           src: '（空文件，0 字节，没有内容可预览）' });
         commitSig();
         setLiveAt(new Date().toLocaleTimeString('zh-CN', { hour12: false }));
@@ -668,7 +705,7 @@ export function DeliverableCard({ file, onMention }: {
           if (viewerRef.current?.icon) {
             URL.revokeObjectURL(viewerRef.current.icon);
           }
-          setViewer({ name: file.name, kind: 'archive', src: entriesKey,
+          commitViewer({ name: file.name, kind: 'archive', src: entriesKey,
             entries, icon, stamp });
         }
       } else if (DOC_EXTS.includes(ext)) {
@@ -679,7 +716,7 @@ export function DeliverableCard({ file, onMention }: {
         if (!sameSrc('doc', url)) {
           const blob = await (await fetch(url)).blob();
           if (!alive()) return;
-          setViewer({ name: file.name, kind: 'doc', src: url,
+          commitViewer({ name: file.name, kind: 'doc', src: url,
             blob: new File([blob], file.name), stamp });
         }
       } else if (VIDEO_EXTS.includes(ext)) {
@@ -687,40 +724,40 @@ export function DeliverableCard({ file, onMention }: {
         if (!alive()) return;
         if (!sameSrc('video', src)) {
           captureMedia();
-          setViewer({ name: file.name, kind: 'video', stamp, src });
+          commitViewer({ name: file.name, kind: 'video', stamp, src });
         }
       } else if (AUDIO_EXTS.includes(ext)) {
         const src = fixMime(await api.readFileDataUrl(readPath), ext);
         if (!alive()) return;
         if (!sameSrc('audio', src)) {
           captureMedia();
-          setViewer({ name: file.name, kind: 'audio', stamp, src });
+          commitViewer({ name: file.name, kind: 'audio', stamp, src });
         }
       } else if (IMG_EXTS.includes(ext)) {
         const src = fixMime(await api.readFileDataUrl(readPath), ext);
         if (!alive()) return;
         if (!sameSrc('image', src)) {
-          setViewer({ name: file.name, kind: 'image', stamp, src });
+          commitViewer({ name: file.name, kind: 'image', stamp, src });
         }
       } else if (FRAME_EXTS.includes(ext)) {
         // frame 换 src：渲染处 key=stamp 强制 iframe 重载新页
         const src = await api.readFileDataUrl(readPath);
         if (!alive()) return;
         if (!sameSrc('frame', src)) {
-          setViewer({ name: file.name, kind: 'frame', stamp, src });
+          commitViewer({ name: file.name, kind: 'frame', stamp, src });
         }
       } else if (TEXT_EXTS.includes(ext) || !ext) {
         const r = await readTextPreview(readPath, knownSize);
         if (!alive()) return;
         const src = r.text.slice(0, 400_000);
         if (!silent || viewerRef.current?.src !== src) {
-          setViewer({ name: file.name, kind: 'text', src, stamp,
+          commitViewer({ name: file.name, kind: 'text', src, stamp,
             truncated: r.truncated || r.text.length > src.length });
         }
       } else {
         // 未知/二进制扩展名兜底元信息卡，同样不留死路
         if (!sameSrc('meta', `${knownSize ?? ''}:${knownMtime ?? ''}`)) {
-          setViewer({ name: file.name, kind: 'meta', stamp,
+          commitViewer({ name: file.name, kind: 'meta', stamp,
             src: `${knownSize ?? ''}:${knownMtime ?? ''}`,
             size: knownSize, mtime: knownMtime, path: readPath });
         }
@@ -784,7 +821,8 @@ export function DeliverableCard({ file, onMention }: {
       return;
     }
     if (way === 'mention') { onMention?.(file.path); return; }
-    if (busy) return;
+    if (busyRef.current) return;
+    busyRef.current = true;
     setBusy(true);
     try {
       if (way === 'view') { await loadViewer(); }
@@ -818,7 +856,7 @@ export function DeliverableCard({ file, onMention }: {
       }
     } catch (e) {
       s.showNotice(`「${file.name}」打开失败：${errText(e)}`);
-    } finally { setBusy(false); }
+    } finally { busyRef.current = false; setBusy(false); }
   };
 
   return (
@@ -838,13 +876,35 @@ export function DeliverableCard({ file, onMention }: {
           onClick={() => void open('view')}
         >{busy ? '…' : IconFile}</button>
         <button
+          ref={arrowBtnRef}
           type="button" className="deliver-open-arrow" disabled={busy}
           title="选择打开方式" aria-label="选择打开方式"
           aria-haspopup="menu" aria-expanded={menu}
           onClick={() => setMenu((v) => !v)}
         >{IconChevronD}</button>
         {menu && (
-          <span className="deliver-menu" role="menu">
+          <span className="deliver-menu" role="menu"
+            onKeyDown={(e) => {
+              // 菜单键盘：Esc 关闭并把焦点还给箭头，
+              // 上下/Home/End 在菜单项间走（旧版只能鼠标）。
+              const items = [...e.currentTarget
+                .querySelectorAll<HTMLButtonElement>('button')];
+              const at = items.indexOf(
+                document.activeElement as HTMLButtonElement);
+              if (e.key === 'Escape') {
+                e.preventDefault();
+                setMenu(false);
+                arrowBtnRef.current?.focus();
+              } else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+                e.preventDefault();
+                const d = e.key === 'ArrowDown' ? 1 : -1;
+                items[(at + d + items.length) % items.length]?.focus();
+              } else if (e.key === 'Home') {
+                e.preventDefault(); items[0]?.focus();
+              } else if (e.key === 'End') {
+                e.preventDefault(); items[items.length - 1]?.focus();
+              }
+            }}>
             {WAYS.map((w) => (
               <button key={w.id} type="button" role="menuitem"
                 onClick={() => void open(w.id)}>{w.label}</button>
@@ -856,7 +916,32 @@ export function DeliverableCard({ file, onMention }: {
           但祖先带 backdrop-filter/transform 时 fixed 的包含块变成
           祖先，预览被困在卡片/栏里裁剪（0.4.12 P0） */}
       {viewer && createPortal(
-        <div className={`deliver-viewer${full ? ' full' : ''}`} role="dialog" aria-label={viewer.name}>
+        <>
+        {/* 遮罩：旧版 70% 窗浮在对话上、无遮罩，后面的输入框/
+            按钮照样能点能 Tab，预览像没打开一样误操作；
+            点遮罩关闭与 Esc 一致。 */}
+        <div className="deliver-scrim" aria-hidden="true"
+          onMouseDown={closeViewer} />
+        <div className={`deliver-viewer${full ? ' full' : ''}`}
+          ref={viewerBoxRef} tabIndex={-1}
+          role="dialog" aria-modal="true" aria-label={viewer.name}
+          onKeyDown={(e) => {
+            if (e.key !== 'Tab') return;
+            const els = [...e.currentTarget.querySelectorAll<HTMLElement>(
+              'button:not([disabled]),input,iframe,video,audio,'
+              + 'a[href],[tabindex]:not([tabindex="-1"])')]
+              .filter((el) => el.offsetParent !== null);
+            if (!els.length) return;
+            const first = els[0];
+            const last = els[els.length - 1];
+            if (e.shiftKey && (document.activeElement === first
+              || document.activeElement === e.currentTarget)) {
+              e.preventDefault(); last.focus();
+            } else if (!e.shiftKey
+              && document.activeElement === last) {
+              e.preventDefault(); first.focus();
+            }
+          }}>
           <div className="deliver-viewer-bar">
             <b title={viewer.name}>{viewer.name}</b>
             <span className="pv-live">{liveErr || (live ? `实时观看 AI 修改 · ${liveAt}` : '已暂停实时刷新')}</span>
@@ -867,14 +952,20 @@ export function DeliverableCard({ file, onMention }: {
               <button type="button" className={live ? 'on' : ''} title="AI 改文件后预览自动刷新"
                 onClick={() => setLive((v) => !v)}>实时</button>
               <button type="button" title="立即刷新" onClick={refreshViewer}>刷新</button>
-              <button type="button" title="下载到本机" onClick={() => void open('download')}>下载</button>
+              <button type="button" title="下载到本机" disabled={busy} onClick={() => void open('download')}>{busy ? '下载中…' : '下载'}</button>
               <button type="button" title={full ? '回到 70% 窗口' : '放大到全屏'}
                 onClick={() => setFull((v) => !v)}>{full ? '70%' : '全屏'}</button>
             </span>
             <button type="button" aria-label="关闭查看"
               onClick={closeViewer}>{IconClose}</button>
           </div>
-          <div className="pv-scroll" ref={scrollRef}>
+          <div className="pv-scroll" ref={scrollRef}
+            onWheelCapture={() => {
+              scrollUserAtRef.current = Date.now();
+            }}
+            onTouchMoveCapture={() => {
+              scrollUserAtRef.current = Date.now();
+            }}>
           {viewer.kind === 'image' && (
             // 尺寸缩放而非 transform：放大后占位真变大，
             // pv-scroll 能滚到图片每一处（transform 放大
@@ -924,8 +1015,8 @@ export function DeliverableCard({ file, onMention }: {
                 <div><small>路径</small><span style={{ wordBreak: 'break-all' }}>{viewer.path ?? file.path}</span></div>
               </div>
               <p className="pv-live">
-                <button type="button" className="chip-btn"
-                  onClick={() => void open('download')}>下载到本机</button>
+                <button type="button" className="chip-btn" disabled={busy}
+                  onClick={() => void open('download')}>{busy ? '下载中…' : '下载到本机'}</button>
                 {' '}
                 <button type="button" className="chip-btn"
                   onClick={() => void open('copy')}>复制文件路径</button>
@@ -951,15 +1042,35 @@ export function DeliverableCard({ file, onMention }: {
                 <div><small>原生库 .so</small>{viewer.entries.filter((e) => e.name.endsWith('.so')).length}</div>
                 <div><small>资源文件</small>{viewer.entries.filter((e) => e.name.startsWith('res/')).length}</div>
               </div>
-              <table><thead><tr><th>路径</th><th>大小</th><th>压缩后</th></tr></thead>
-              <tbody>{[...viewer.entries].sort((a, b) => b.size - a.size).slice(0, 400).map((e, ei) => (
-                <tr key={`${ei}-${e.name}`}><td>{e.name}</td><td>{fmtSize(e.size)}</td><td>{fmtSize(e.packed)}</td></tr>
-              ))}</tbody></table>
-              {viewer.entries.length > 400 && <p className="pv-live">仅显示最大的 400 个文件</p>}
+              {/* 包内筛选：旧版只列最大 400 个，大 APK 里找
+                  某个文件只能干瞪眼；筛选后仍按大小列前 400。 */}
+              <p className="pv-live">
+                <input value={archiveQ} aria-label="筛选包内文件"
+                  placeholder="筛选包内文件（如 AndroidManifest / .so）…"
+                  onChange={(e) => setArchiveQ(e.target.value)}
+                  style={{ width: 'min(420px,100%)' }} />
+              </p>
+              {(() => {
+                const q = archiveQ.trim().toLowerCase();
+                const shown = viewer.entries
+                  .filter((e) => !q || e.name.toLowerCase().includes(q))
+                  .sort((a, b) => b.size - a.size);
+                return (<>
+                  <table><thead><tr><th>路径</th><th>大小</th><th>压缩后</th></tr></thead>
+                  <tbody>{shown.slice(0, 400).map((e, ei) => (
+                    <tr key={`${ei}-${e.name}`}><td>{e.name}</td><td>{fmtSize(e.size)}</td><td>{fmtSize(e.packed)}</td></tr>
+                  ))}</tbody></table>
+                  {shown.length === 0
+                    && <p className="pv-live">没有匹配「{archiveQ}」的文件</p>}
+                  {shown.length > 400 && <p className="pv-live">
+                    共 {shown.length} 个匹配，仅显示最大的 400 个，缩小筛选范围看其余</p>}
+                </>);
+              })()}
             </div>
           )}
           </div>
-        </div>,
+        </div>
+        </>,
         document.body,
       )}
     </div>
