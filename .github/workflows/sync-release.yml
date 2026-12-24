@@ -5,15 +5,14 @@ on:
 permissions:
   contents: write
 jobs:
-  release:
-    runs-on: windows-latest
+  sync:
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
         with:
           ref: main
           fetch-depth: 0
       - name: Download and sync source zip
-        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -24,48 +23,50 @@ jobs:
           if [ -d /tmp/unpacked/memchain ]; then SRC=/tmp/unpacked/memchain; else SRC=/tmp/unpacked; fi
           echo "Source root: $SRC"
           ls -la "$SRC"
+          grep -R -m1 '"version"' package.json src-tauri/tauri.conf.json 2>/dev/null || true
           rsync -a --delete --exclude .git/ --exclude .github/workflows/sync-release.yml "$SRC"/ ./
           git config user.name github-actions[bot]
           git config user.email 41898282+github-actions[bot]@users.noreply.github.com
           git add -A
           git status --short
           if git diff --cached --quiet; then echo "No source changes to commit"; else git commit -m "0.3.80 版本磨砂" && git push origin HEAD:main; fi
+  build-release:
+    needs: sync
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
       - uses: actions/setup-node@v4
         with:
           node-version: 20
-      - uses: dtolnay/rust-toolchain@stable
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: .
       - name: Install frontend dependencies
-        shell: bash
-        run: |
-          set -euo pipefail
-          if [ -f package-lock.json ]; then npm ci; else npm install; fi
-      - name: Build Tauri NSIS installer
-        shell: bash
-        run: |
-          set -euo pipefail
-          if [ -f node_modules/.bin/tauri.cmd ] || [ -f node_modules/.bin/tauri ]; then
-            npx tauri build --bundles nsis
-          else
-            npm run tauri -- build --bundles nsis
-          fi
+        working-directory: frontend
+        run: npm install
+      - name: Build installer (NSIS)
+        run: npm run build
       - name: Create release and backfill manifest
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          SETUP=$(find . -type f -name '*0.3.80*setup.exe' | head -n 1)
-          if [ -z "$SETUP" ]; then SETUP=$(find . -type f -name '*setup.exe' | head -n 1); fi
+          SETUP=$(find target -type f -name '*0.3.80*setup.exe' | head -n 1)
+          if [ -z "$SETUP" ]; then SETUP=$(find target -type f -name '*setup.exe' | head -n 1); fi
           test -n "$SETUP"
           echo "Setup: $SETUP"
           ASSET=MemChain_0.3.80_x64-setup.exe
           cp "$SETUP" "$ASSET"
-          SHA=$(sha256sum "$ASSET" | awk '{print $1}')
+          SHA=$(python -c "import hashlib; print(hashlib.sha256(open('$ASSET','rb').read()).hexdigest())")
           echo "SHA256: $SHA"
-          cat > /tmp/release-notes.md <<'EOF'
-          - 0.3.80 版本磨砂
-          - Windows x64 安装包：MemChain_0.3.80_x64-setup.exe
-          EOF
+          printf '%s\n' '- 0.3.80 版本磨砂' '- Windows x64 安装包：MemChain_0.3.80_x64-setup.exe' > /tmp/release-notes.md
           if gh release view v0.3.80 >/dev/null 2>&1; then
             gh release upload v0.3.80 "$ASSET" --clobber
             gh release edit v0.3.80 --title "忆链 MemChain v0.3.80" --notes-file /tmp/release-notes.md --latest
@@ -74,34 +75,29 @@ jobs:
           fi
           git fetch origin main
           git checkout -B main origin/main
-          MANIFEST=$(find update -type f -name '*.json' | head -n 1)
-          test -n "$MANIFEST"
-          echo "Manifest: $MANIFEST"
-          SHA="$SHA" MANIFEST="$MANIFEST" python - <<'PY'
+          MANIFEST=update/manifest.json
+          test -f "$MANIFEST"
+          SHA="$SHA" python - <<'PY'
           import json, os, re
-          path = os.environ['MANIFEST']
+          path = 'update/manifest.json'
           sha = os.environ['SHA']
           with open(path, encoding='utf-8') as f:
               data = json.load(f)
           print('Before:', json.dumps(data, ensure_ascii=False))
           data['version'] = '0.3.80'
-          installer = data.get('installer')
-          if not isinstance(installer, dict):
-              installer = {}
-              data['installer'] = installer
-          old_url = installer.get('url', '')
-          if old_url:
+          old = data.get('installer') or {}
+          old_url = old.get('url', '')
+          if old_url and 'gh-proxy' in old_url:
               url = re.sub(r'/v\d+\.\d+\.\d+/', '/v0.3.80/', old_url)
               url = re.sub(r'MemChain_\d+\.\d+\.\d+_x64-setup\.exe', 'MemChain_0.3.80_x64-setup.exe', url)
-              url = re.sub(r'\d+\.\d+\.\d+', '0.3.80', url) if '0.3.80' not in url else url
           else:
               url = 'https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.3.80/MemChain_0.3.80_x64-setup.exe'
-          installer['url'] = url
-          installer['sha256'] = sha
-          installer['file'] = 'MemChain_0.3.80_x64-setup.exe'
-          installer['version'] = '0.3.80'
-          if 'notes' in data:
-              data['notes'] = '0.3.80 版本磨砂'
+          data['installer'] = {
+              'version': '0.3.80',
+              'url': url,
+              'notes': '0.3.80 版本磨砂',
+              'sha256': sha,
+          }
           with open(path, 'w', encoding='utf-8') as f:
               json.dump(data, f, ensure_ascii=False, indent=2)
               f.write('\n')
@@ -111,4 +107,4 @@ jobs:
           git config user.name github-actions[bot]
           git config user.email 41898282+github-actions[bot]@users.noreply.github.com
           git add "$MANIFEST"
-          if git diff --cached --quiet; then echo "Manifest already up to date"; else git commit -m "chore: manifest installer 0.3.80" && git push origin HEAD:main; fi
+          if git diff --cached --quiet; then echo "Manifest already up to date"; else git commit -m "manifest: 0.3.80 installer sha256" && git push origin HEAD:main; fi
