@@ -4,8 +4,9 @@
   "sha256": "94344f32dfd5c2b1952bbd282ca004e3e55749bf3e66ec49b7cf452ae3d78450",
   "notes": "记忆只记关键点过滤废话+优先级SLC降级/Cairn Dagre控制台回放快照/商讨时长滑杆默认30分钟",
   "installer": {
-    "version": "0.3.57",
-    "url": "https://github.com/zhangxuelin-91/memchain/releases/download/v0.3.57/MemChain_0.3.57_x64-setup.exe",
-    "notes": "0.3.57 领域知识库，需重装"
+    "version": "0.3.58",
+    "url": "https://github.com/zhangxuelin-91/memchain/releases/download/v0.3.58/MemChain_0.3.58_x64-setup.exe",
+    "notes": "0.3.58 记忆优先级与控制台，需重装",
+    "sha256": "e0df4af7ed712a7db18d9416fc0da9a95d88b386c6e4cb50d233be8911f81386"
   }
 }
