@@ -5,7 +5,12 @@
   "notes": "开屏粒子首选兴趣角色 知识库实时更新 控制台分层 记忆检索升级 询问通知预览任务流",
   "installer": {
     "version": "0.3.90",
-    "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.3.90/MemChain_0.3.90_x64-setup.exe",
-    "notes": "0.3.90 开屏/角色/知识库同步/记忆检索（核心改动需装新版），全自动覆盖安装只需等待"
+    "url": "https://github.com/zhangxuelin-91/memchain/releases/download/v0.3.90/MemChain_0.3.90_x64-setup.exe",
+    "notes": "0.3.90 开屏知识记忆",
+    "mirrors": [
+      "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.3.90/MemChain_0.3.90_x64-setup.exe"
+    ],
+    "sha256": "3258a5db633f5829191bddbc560271159756acd377342968806abcc9f0d29194",
+    "size": 29822419
   }
 }
