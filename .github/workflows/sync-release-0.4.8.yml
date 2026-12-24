@@ -1,6 +1,8 @@
 name: sync-release-0.4.8
 on:
   workflow_dispatch:
+  push:
+    branches: [sync-0.4.8]
 permissions:
   contents: write
   actions: write
