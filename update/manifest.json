@@ -6,6 +6,7 @@
   "installer": {
     "version": "0.3.65",
     "url": "https://github.com/zhangxuelin-91/memchain/releases/download/v0.3.65/MemChain_0.3.65_x64-setup.exe",
-    "notes": "0.3.65 团队房间与全软件补齐，需重装一次"
+    "notes": "0.3.65 团队房间与全软件补齐，需重装一次",
+    "sha256": "31a8acceee826da7f85c26ef75ffa20a8b293b3a53772b3d34227c48055702b3"
   }
 }
