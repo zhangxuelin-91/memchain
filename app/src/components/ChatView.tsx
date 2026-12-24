@@ -60,22 +60,34 @@ function parseAsk(text: string): { clean: string; asks: AskQ[] } {
   const m = text.match(/```ask\s*([\s\S]*?)```/);
   if (!m) return { clean: text, asks: [] };
   try {
-    const d = JSON.parse(m[1]) as { questions?: AskQ[] };
-    const asks = (d.questions ?? []).filter((x) => x.q && x.options?.length).slice(0, 3);
+    const d = JSON.parse(m[1]) as { questions?: unknown };
+    const raw = Array.isArray(d.questions) ? d.questions : [];
+    const asks: AskQ[] = [];
+    for (const x of raw.slice(0, 3)) {
+      const q = (x as AskQ)?.q; const opts = (x as AskQ)?.options;
+      if (typeof q !== 'string' || !q.trim() || !Array.isArray(opts)) continue;
+      const options = [...new Set(opts.filter((o) => typeof o === 'string' && o.trim()))].slice(0, 6);
+      if (options.length >= 2) asks.push({ q: q.trim(), options });
+    }
     return { clean: text.replace(m[0], '').trim(), asks };
-  } catch { return { clean: text, asks: [] }; }
+  } catch { return { clean: text.replace(m[0], '').trim(), asks: [] }; }
 }
-function MessageBody({ text, onAsk }: { text: string; onAsk?: (a: string) => void }) {
+function MessageBody({ text, onAsk, busy }: {
+  text: string; onAsk?: (a: string) => Promise<boolean>; busy?: boolean;
+}) {
   const { clean, asks } = parseAsk(text);
-  // AI 中途询问：选项可多选组合，也可自定义补充；答过锁定防重复发送
+  // AI 中途询问：多题整卡一次合并提交（逐题发送会在生成中丢答案）；
+  // 选项可多选组合+自定义补充；发送被受理才锁定，被拒可重答
   const [picked, setPicked] = useState<Record<number, string[]>>({});
   const [custom, setCustom] = useState<Record<number, string>>({});
-  const [answered, setAnswered] = useState<Record<number, boolean>>({});
-  const answer = (i: number, q: string) => {
-    const parts = [...(picked[i] ?? []), (custom[i] ?? '').trim()].filter(Boolean);
-    if (!parts.length || answered[i]) return;
-    setAnswered((v) => ({ ...v, [i]: true }));
-    onAsk?.(`${q} —— 我选：${parts.join('、')}`);
+  const [answered, setAnswered] = useState(false);
+  const partsOf = (i: number) =>
+    [...(picked[i] ?? []), (custom[i] ?? '').trim()].filter(Boolean);
+  const ready = asks.length > 0 && asks.every((_, i) => partsOf(i).length > 0);
+  const answerAll = async () => {
+    if (!ready || answered || busy) return;
+    const msg = asks.map((a, i) => `${a.q} —— 我选：${partsOf(i).join('、')}`).join('\n');
+    if (await onAsk?.(msg)) setAnswered(true);
   };
   const { head, folds } = splitMessageBlocks(clean);
   const { text: headText, images } = extractImageAttachments(head);
@@ -90,11 +102,11 @@ function MessageBody({ text, onAsk }: { text: string; onAsk?: (a: string) => voi
         </details>
       ))}
       {asks.map((a, i) => (
-        <div className={`ask-card${answered[i] ? ' answered' : ''}`} key={i}>
+        <div className={`ask-card${answered ? ' answered' : ''}`} key={i}>
           <b>{a.q}</b>
           <div className="ask-opts">
             {a.options.map((o) => (
-              <button key={o} type="button" disabled={answered[i]}
+              <button key={o} type="button" disabled={answered}
                 className={`ask-opt${(picked[i] ?? []).includes(o) ? ' on' : ''}`}
                 aria-pressed={(picked[i] ?? []).includes(o)}
                 onClick={() => setPicked((v) => {
@@ -105,15 +117,24 @@ function MessageBody({ text, onAsk }: { text: string; onAsk?: (a: string) => voi
             ))}
           </div>
           <div className="ask-custom">
-            <input value={custom[i] ?? ''} disabled={answered[i]}
+            <input value={custom[i] ?? ''} disabled={answered}
               placeholder="或自己补充一句…"
               onChange={(e) => setCustom((v) => ({ ...v, [i]: e.target.value }))}
-              onKeyDown={(e) => { if (e.key === 'Enter') answer(i, a.q); }} />
-            <button type="button" className="ask-opt" disabled={answered[i]}
-              onClick={() => answer(i, a.q)}>{answered[i] ? '已回答' : '确定'}</button>
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && !e.nativeEvent.isComposing) void answerAll();
+              }} />
           </div>
         </div>
       ))}
+      {asks.length > 0 && (
+        <div className="ask-custom">
+          <button type="button" className="ask-opt"
+            disabled={answered || busy || !ready}
+            onClick={() => void answerAll()}>
+            {answered ? '已回答' : busy ? '生成中，稍等再答' : ready ? '确定' : '每题选一项或补充后确定'}
+          </button>
+        </div>
+      )}
     </div>
   );
 }
@@ -133,7 +154,7 @@ export interface ChatViewProps {
   ctx?: { l1: number; l2: number; l3: number; label: string };
   typing?: boolean;
   onMessageAction?: (index: number, action: 'copy' | 'retry' | 'edit' | 'export') => void;
-  onAsk?: (answer: string) => void;
+  onAsk?: (answer: string) => Promise<boolean>;
 }
 
 export default function ChatView({ messages, ctx, typing = false, onMessageAction, onAsk }: ChatViewProps) {
@@ -278,7 +299,7 @@ export default function ChatView({ messages, ctx, typing = false, onMessageActio
             return (
             <div key={i} data-msg-index={i} className={`msg${m.role === 'user' ? ' user' : ''}`}>
               {m.text
-                ? <MessageBody text={m.text} onAsk={m.role === 'assistant' ? onAsk : undefined} />
+                ? <MessageBody text={m.text} busy={typing} onAsk={m.role === 'assistant' ? onAsk : undefined} />
                 : <div className="typing"><i /><i /><i /></div>}
               {onMessageAction && m.text && (
                 <div className="msg-actions">

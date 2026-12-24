@@ -126,9 +126,23 @@ pub fn derive_intents(nodes: &[Node]) -> Vec<WorkIntent> {
 
 /// 未完成工作前沿：Open 意图按优先级、新近排序，至多 limit 条。
 pub fn intent_frontier(nodes: &[Node], limit: usize) -> Vec<WorkIntent> {
+    // 跨节点关闭：更晚出现的 Done 节点与 Open 意图共享 ≥2 实质键
+    // 或父子直连时，旧意图视为已关闭，不再反复注入过期任务
+    // （nvwabase intent 完成由图结构编码的派生版）。
+    let done_nodes: Vec<&Node> = nodes.iter()
+        .filter(|n| intent_state_of(n) == Some(IntentState::Done)).collect();
+    let closed = |intent: &WorkIntent| -> bool {
+        let Some(src) = nodes.iter().find(|n| n.id == intent.id) else { return false };
+        done_nodes.iter().any(|d| {
+            d.id != src.id && d.created > src.created
+                && (d.parent.as_deref() == Some(src.id.as_str())
+                    || src.parent.as_deref() == Some(d.id.as_str())
+                    || substantive_shared(src, d))
+        })
+    };
     let mut open: Vec<WorkIntent> = derive_intents(nodes)
         .into_iter()
-        .filter(|i| i.state == IntentState::Open)
+        .filter(|i| i.state == IntentState::Open && !closed(i))
         .collect();
     open.sort_by(|a, b| {
         a.priority
@@ -215,6 +229,21 @@ mod tests {
         assert!(text.contains("未完成") && text.contains("联调环境冻结"), "{text}");
         assert!(render_intent_frontier(&nodes, 5).is_empty(), "预算不足整条丢弃");
         assert!(render_intent_frontier(&[done], 500).is_empty());
+    }
+
+    #[test]
+    fn later_done_node_closes_open_intent() {
+        let mut open = node("o", "下一步联调", "下一步完成青岚计划联调任务。", 100);
+        open.tags = "[\"青岚计划\",\"财务线\"]".into();
+        open.sem_keys = "[\"联调\"]".into();
+        let mut done = node("d", "联调完成", "青岚计划联调任务已完成。", 200);
+        done.tags = "[\"青岚计划\",\"财务线\"]".into();
+        done.sem_keys = "[\"联调\"]".into();
+        assert!(intent_frontier(&[open.clone(), done], 5).is_empty(),
+            "后续完成节点关闭旧意图");
+        // 无关完成节点不误关
+        let other = node("x", "别的计划", "雾桥计划任务已完成。", 200);
+        assert_eq!(intent_frontier(&[open, other], 5).len(), 1);
     }
 
     #[test]

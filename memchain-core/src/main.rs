@@ -3761,6 +3761,14 @@ fn team_persist(store: &Store) -> bool {
                         "members".into(),
                         Json::Arr(room.members.into_iter().map(Json::Str).collect()),
                     ),
+                    (
+                        "tokenHashes".into(),
+                        Json::Obj(room.token_hashes.into_iter().map(|(k, v)| (k, Json::Str(v))).collect()),
+                    ),
+                    (
+                        "banned".into(),
+                        Json::Arr(room.banned.into_iter().map(Json::Str).collect()),
+                    ),
                     ("seq".into(), Json::Num(room.seq.to_string())),
                     ("events".into(), Json::Arr(events)),
                 ]),
@@ -3840,6 +3848,11 @@ fn team_restore(store: &Store, db_path: &str) {
             memchain_team::TeamRoom {
                 created: room.get("created").and_then(|v| v.as_f64()).unwrap_or(0.0) as i64,
                 members,
+                token_hashes: room.get("tokenHashes").and_then(|v| match v {
+                    Json::Obj(pairs) => Some(pairs.iter().filter_map(|(k, v)| v.as_str().map(|x| (k.clone(), x.to_string()))).collect()),
+                    _ => None,
+                }).unwrap_or_default(),
+                banned: room.get("banned").and_then(|v| v.as_arr()).map(|a| a.iter().filter_map(|m| m.as_str().map(str::to_string)).collect()).unwrap_or_default(),
                 seq: room.get("seq").and_then(|v| v.as_f64()).unwrap_or(0.0) as u64,
                 events,
             },
@@ -3860,6 +3873,15 @@ fn team_with_store(req: &Json, f: impl FnOnce(Option<&Store>) -> Json) -> Json {
         }
         _ => f(None),
     }
+}
+
+fn team_token_hash(token: &str) -> String {
+    memchain_update::sha256_hex(token.as_bytes())
+}
+fn team_issue_token() -> String {
+    let mut bytes = [0u8; memchain_account::token::TOKEN_BYTES];
+    memchain_account::fill_random(&mut bytes);
+    memchain_account::token_from_random_bytes(&bytes)
 }
 
 fn handle_team_create(req: &Json) -> Json {
@@ -3942,12 +3964,30 @@ fn handle_team_join(req: &Json) -> Json {
     if member_id == memchain_team::collab::CAPTAIN_ID {
         return err_status(403, "成员标识不能用队长标识，换一个再加入");
     }
+    let presented = pick_str_or_empty(req, &b, "memberToken");
     team_with_store(req, |store| {
-        // 成员数上限：凭邀请码灌随机 memberId 能把名单与
-        // join 事件撑爆、挤掉聊天/任务；真实团队远小于此。
+        // 成员令牌：新成员 join 时队长机签发（只回一次、只存哈希）；
+        // 已在名单内重连必须带对令牌，防凭邀请码冒充他人 memberId。
+        // 旧房间无哈希时首次重连迁移签发。被踢黑名单直接拒。
+        let mut issued: Option<String> = None;
         let joined = {
             let mut rooms = team_rooms().lock().unwrap_or_else(|e| e.into_inner());
-            if rooms.contains(&code) && !rooms.is_member(&code, &member_id) {
+            if rooms.is_banned(&code, &member_id) {
+                return err_status(403, "你已被队长移出这个团队，不能再加入");
+            }
+            if rooms.contains(&code) && rooms.is_member(&code, &member_id) {
+                match rooms.token_hash(&code, &member_id) {
+                    Some(h) if presented.is_empty() || team_token_hash(&presented) != h => {
+                        return err_status(403, "成员令牌不对，不能冒充已加入的成员；换一个成员标识或让队长重新邀请");
+                    }
+                    None => {
+                        let t = team_issue_token();
+                        rooms.set_token_hash(&code, &member_id, team_token_hash(&t));
+                        issued = Some(t);
+                    }
+                    _ => {}
+                }
+            } else if rooms.contains(&code) {
                 if rooms.is_dissolved(&code) {
                     return err_status(403, "房间已解散，等队长重新开房后再加入");
                 }
@@ -3955,32 +3995,32 @@ fn handle_team_join(req: &Json) -> Json {
                     return err_status(403, "房间已满员（五排：队长+4 名队员），等有人退出再加入");
                 }
             }
-            rooms.join(&code, &member_id, memchain_storage::now_ms())
+            let out = rooms.join(&code, &member_id, memchain_storage::now_ms());
+            if out.is_some() && issued.is_none() && rooms.token_hash(&code, &member_id).is_none() {
+                let t = team_issue_token();
+                rooms.set_token_hash(&code, &member_id, team_token_hash(&t));
+                issued = Some(t);
+            }
+            out
         };
         match joined {
             Some(out) => {
-                // 重连 join 无状态变化：不全量落盘（审计 P0，
-                // 大镜像房间每轮同步都写 16MB 的放大源）
-                if !out.reconnected {
-                    if let Some(store) = store {
-                        team_persist(store);
-                    }
+                if !out.reconnected || issued.is_some() {
+                    if let Some(store) = store { team_persist(store); }
                 }
-                ok(vec![
+                let mut pairs = vec![
                     ("memberId".into(), Json::Str(member_id.clone())),
-                    (
-                        "members".into(),
-                        Json::Arr(out.members.into_iter().map(Json::Str).collect()),
-                    ),
+                    ("members".into(), Json::Arr(out.members.into_iter().map(Json::Str).collect())),
                     ("seq".into(), Json::Num(out.seq.to_string())),
                     ("reconnected".into(), Json::Bool(out.reconnected)),
-                ])
+                ];
+                if let Some(t) = issued { pairs.push(("memberToken".into(), Json::Str(t))); }
+                ok(pairs)
             }
             None => err_status(404, "邀请码不对或队长未建房"),
         }
     })
 }
-
 fn handle_team_push(req: &Json) -> Json {
     let b = body_of(req);
     let code = pick_str_or_empty(req, &b, "code");
@@ -4051,10 +4091,11 @@ fn handle_team_push(req: &Json) -> Json {
         // 队长专属 snapshot/task/transfer 远程一律拒绝
         // （真值 memchain-team collab::authorize_push）。
         if remote {
+            let presented = pick_str_or_empty(req, &b, "memberToken");
             let is_member = team_rooms()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .is_member(&code, &member);
+                .authorize_member(&code, &member, &team_token_hash(&presented));
             let payload_bytes = payload_json.as_deref().map(|s| s.len()).unwrap_or(0);
             let chat_chars = if kind == "chat" {
                 pick(req, &b, "payload")
@@ -4096,13 +4137,14 @@ fn handle_team_push(req: &Json) -> Json {
         match pushed {
             Some((seq, deduped)) => {
                 if kind == "leave" {
-                    team_rooms().lock().unwrap_or_else(|e| e.into_inner())
-                        .remove_member(&code, &member);
-                } else if kind == "kick" && member == memchain_team::collab::CAPTAIN_ID {
+                    let mut rooms = team_rooms().lock().unwrap_or_else(|e| e.into_inner());
+                    rooms.remove_member(&code, &member);
+                    rooms.clear_token(&code, &member);
+                } else if kind == "kick" && member == memchain_team::collab::CAPTAIN_ID && !remote {
                     if let Some(who) = pick(req, &b, "payload")
                         .and_then(|x| x.get("memberId")).and_then(|x| x.as_str()) {
                         team_rooms().lock().unwrap_or_else(|e| e.into_inner())
-                            .remove_member(&code, who);
+                            .ban_member(&code, who);
                     }
                 }
                 // 去重命中无新事件：不全量落盘；原事件已落盘，
@@ -4136,6 +4178,19 @@ fn handle_team_pull(req: &Json) -> Json {
             Some(s) => s,
             None => return err("缺 dbPath（数据路由需要 sidecar 传数据库路径）"),
         };
+        // 远程 pull 必须带成员令牌（邀请码本身不再能拉全量事件/镜像）；
+        // 队长本机 pull（loopback，sidecar 标 teamRemote=false）不验。
+        let remote_pull = matches!(pick(req, &b, "teamRemote"), Some(Json::Bool(true)));
+        let pull_mid = pick_str_or_empty(req, &b, "memberId");
+        if remote_pull {
+            let mid = pull_mid.clone();
+            let presented = pick_str_or_empty(req, &b, "memberToken");
+            let ok_auth = team_rooms().lock().unwrap_or_else(|e| e.into_inner())
+                .authorize_member(&code, &mid, &team_token_hash(&presented));
+            if !ok_auth {
+                return err_status(403, "成员令牌不对或不在这个团队，先重新加入再同步");
+            }
+        }
         let pulled = team_rooms()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -4149,7 +4204,7 @@ fn handle_team_pull(req: &Json) -> Json {
         let light = matches!(pick(req, &b, "light"), Some(Json::Bool(true)))
             || matches!(pick(req, &b, "light"), Some(Json::Str(s)) if s == "1" || s == "true")
             || matches!(pick(req, &b, "light"), Some(Json::Num(n)) if n != "0");
-        let state = if light {
+        let state = if light || remote_pull {
             Json::Null
         } else {
             match store.kv_get("frontend-state") {
@@ -4176,7 +4231,17 @@ fn handle_team_pull(req: &Json) -> Json {
                     pairs.push(("memberId".into(), Parser::parse(m).unwrap_or(Json::Null)));
                 }
                 if let Some(p) = &ev.payload_json {
-                    pairs.push(("payload".into(), Parser::parse(p).unwrap_or(Json::Null)));
+                    // 快照隐私：远程成员只能拿队长 snapshot 与自己的
+                    // member-snapshot，他人快照 payload 抹掉只留 seq 占位
+                    let is_member_snap = ev.kind_json == "\"member-snapshot\"";
+                    let own = ev.member_id_json.as_deref()
+                        .map(|m| Parser::parse(m).ok().and_then(|v| v.as_str().map(str::to_string)))
+                        .flatten().as_deref() == Some(pull_mid.as_str());
+                    if remote_pull && is_member_snap && !own {
+                        pairs.push(("payload".into(), Json::Null));
+                    } else {
+                        pairs.push(("payload".into(), Parser::parse(p).unwrap_or(Json::Null)));
+                    }
                 }
                 pairs.push(("at".into(), Json::Num(ev.at.to_string())));
                 Json::Obj(pairs)
@@ -7014,6 +7079,8 @@ mod tests {
         assert!(is_ok(&v), "{v:?}");
         assert_eq!(v.get("seq"), Some(&Json::Num("1".into())));
         assert_eq!(v.get("members").unwrap().as_arr().unwrap().len(), 1);
+        let m1_token = v.get("memberToken").unwrap().as_str().unwrap().to_string();
+        assert!(!m1_token.is_empty(), "新成员 join 签发令牌");
         // 成员冒充队长标识加入被拒（名单不出现第二个队长）
         let v = call(format!(
             r#""op":"team.join","body":{{"code":"{room_code}","memberId":"captain"}}"#
@@ -7076,6 +7143,37 @@ mod tests {
         assert!(v.get("state").unwrap().get("sessions").is_some());
         let v = call(r#""op":"team.pull","body":{"code":"000000"}"#.into());
         assert_eq!(v.get("status"), Some(&Json::Num("404".into())));
+
+        // 成员令牌：无令牌冒充 m1 重连拒、带对令牌重连可、
+        // 远程 pull/push 无令牌拒、带令牌可；踢后同 id 重入拒
+        let v = call(format!(
+            r#""op":"team.join","body":{{"code":"{room_code}","memberId":"m1"}}"#
+        ));
+        assert_eq!(v.get("status"), Some(&Json::Num("403".into())), "冒充重连拒：{v:?}");
+        let v = call(format!(
+            r#""op":"team.join","body":{{"code":"{room_code}","memberId":"m1","memberToken":"{m1_token}"}}"#
+        ));
+        assert!(is_ok(&v), "带令牌重连：{v:?}");
+        let v = call(format!(
+            r#""op":"team.pull","body":{{"code":"{room_code}","since":0,"teamRemote":true,"memberId":"m1"}}"#
+        ));
+        assert_eq!(v.get("status"), Some(&Json::Num("403".into())), "远程无令牌 pull 拒");
+        let v = call(format!(
+            r#""op":"team.pull","body":{{"code":"{room_code}","since":0,"teamRemote":true,"memberId":"m1","memberToken":"{m1_token}"}}"#
+        ));
+        assert!(is_ok(&v), "远程带令牌 pull：{v:?}");
+        let v = call(format!(
+            r#""op":"team.push","body":{{"code":"{room_code}","type":"chat","memberId":"m1","teamRemote":true,"payload":{{"text":"冒充"}}}}"#
+        ));
+        assert_eq!(v.get("status"), Some(&Json::Num("403".into())), "远程无令牌 push 拒");
+        let v = call(format!(
+            r#""op":"team.push","body":{{"code":"{room_code}","type":"kick","memberId":"captain","payload":{{"memberId":"m1"}}}}"#
+        ));
+        assert!(is_ok(&v), "队长踢人：{v:?}");
+        let v = call(format!(
+            r#""op":"team.join","body":{{"code":"{room_code}","memberId":"m1","memberToken":"{m1_token}"}}"#
+        ));
+        assert_eq!(v.get("status"), Some(&Json::Num("403".into())), "被踢后不得重入");
 
         // 共享域：提炼+跨对话去重+组落 kv、少于 2 个 400、删组
         assert!(is_ok(&call(
@@ -8187,6 +8285,7 @@ mod tests {
             r#""op":"team.join","body":{{"code":"{code}","memberId":"m1"}}"#
         ));
         assert_eq!(v.get("seq"), Some(&Json::Num("1".into())));
+        let m1_token = v.get("memberToken").unwrap().as_str().unwrap().to_string();
         let v = call(format!(
             r#""op":"team.push","body":{{"code":"{code}","type":"task","memberId":"captain","payload":{{"title":"整理记忆"}}}}"#
         ));
@@ -8215,9 +8314,9 @@ mod tests {
                 .unwrap(),
             "整理记忆"
         );
-        // 重启后成员重连 join 幂等、seq 不重置
+        // 重启后成员带令牌重连 join 幂等、seq 不重置（令牌哈希已持久化）
         let v = call(format!(
-            r#""op":"team.join","body":{{"code":"{code}","memberId":"m1"}}"#
+            r#""op":"team.join","body":{{"code":"{code}","memberId":"m1","memberToken":"{m1_token}"}}"#
         ));
         assert_eq!(v.get("seq"), Some(&Json::Num("2".into())));
         assert_eq!(v.get("reconnected"), Some(&Json::Bool(true)));

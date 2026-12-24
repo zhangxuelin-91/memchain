@@ -44,6 +44,10 @@ pub struct TeamRoom {
     pub created: i64,
     /// 成员 id，加入顺序、去重（JS Set 语义）。
     pub members: Vec<String>,
+    /// 成员令牌哈希（memberId -> sha256 hex；明文只在 join 时回一次）。
+    pub token_hashes: BTreeMap<String, String>,
+    /// 被队长踢出的 memberId 黑名单（同 id 不得凭邀请码重入）。
+    pub banned: Vec<String>,
     pub seq: u64,
     pub events: Vec<TeamEvent>,
 }
@@ -112,6 +116,40 @@ impl TeamRooms {
         }
         false
     }
+    pub fn is_banned(&self, code: &str, member_id: &str) -> bool {
+        self.rooms.get(code).map(|r| r.banned.iter().any(|m| m == member_id)).unwrap_or(false)
+    }
+    pub fn token_hash(&self, code: &str, member_id: &str) -> Option<String> {
+        self.rooms.get(code).and_then(|r| r.token_hashes.get(member_id).cloned())
+    }
+    pub fn set_token_hash(&mut self, code: &str, member_id: &str, hash: String) {
+        if let Some(r) = self.rooms.get_mut(code) {
+            r.token_hashes.insert(member_id.to_string(), hash);
+        }
+    }
+    /// 远程成员鉴权：必须在名单内、未被踢、令牌哈希一致。
+    /// 旧房间无哈希时返回 false，由 join 迁移发令牌后再验。
+    pub fn authorize_member(&self, code: &str, member_id: &str, presented_hash: &str) -> bool {
+        if presented_hash.is_empty() || self.is_banned(code, member_id) { return false; }
+        self.is_member(code, member_id)
+            && self.token_hash(code, member_id).as_deref() == Some(presented_hash)
+    }
+    /// 踢人：移出名单、撤销令牌并拉黑同 memberId，防自动重入。
+    pub fn ban_member(&mut self, code: &str, member_id: &str) -> bool {
+        if let Some(r) = self.rooms.get_mut(code) {
+            let before = r.members.len();
+            r.members.retain(|m| m != member_id);
+            r.token_hashes.remove(member_id);
+            if !r.banned.iter().any(|m| m == member_id) {
+                r.banned.push(member_id.to_string());
+            }
+            return r.members.len() != before;
+        }
+        false
+    }
+    pub fn clear_token(&mut self, code: &str, member_id: &str) {
+        if let Some(r) = self.rooms.get_mut(code) { r.token_hashes.remove(member_id); }
+    }
     pub fn is_dissolved(&self, code: &str) -> bool {
         let Some(r) = self.rooms.get(code) else { return false };
         for ev in r.events.iter().rev() {
@@ -155,6 +193,8 @@ impl TeamRooms {
                     TeamRoom {
                         created: now,
                         members: Vec::new(),
+                        token_hashes: BTreeMap::new(),
+                        banned: Vec::new(),
                         seq: 0,
                         events: Vec::new(),
                     },
@@ -169,6 +209,7 @@ impl TeamRooms {
     /// （调用方已处理缺省生成），重复加入不重复入表；
     /// join 事件照记且不裁剪事件流（sidecar 口径）。
     pub fn join(&mut self, code: &str, member_id: &str, now: i64) -> Option<TeamJoinOutcome> {
+        if self.is_banned(code, member_id) { return None; }
         let room = self.rooms.get_mut(code)?;
         // 重复 join（mirror 每次同步都会先 join）幂等：不重复
         // 入表、不再刷 join 事件、不抬 seq——否则事件流被 join
@@ -480,6 +521,22 @@ mod tests {
     }
 
     #[test]
+    fn member_token_and_kick_blacklist() {
+        let mut rooms = TeamRooms::new();
+        let code = rooms.create(21, 1_000);
+        rooms.join(&code, "m1", 1_100).unwrap();
+        rooms.set_token_hash(&code, "m1", "hash-a".into());
+        assert!(rooms.authorize_member(&code, "m1", "hash-a"));
+        assert!(!rooms.authorize_member(&code, "m1", "hash-b"), "冒充令牌拒");
+        assert!(!rooms.authorize_member(&code, "m2", "hash-a"), "借令牌冒名拒");
+        assert!(rooms.ban_member(&code, "m1"));
+        assert!(!rooms.is_member(&code, "m1"));
+        assert!(rooms.is_banned(&code, "m1"));
+        assert!(rooms.join(&code, "m1", 1_200).is_none(), "被踢不得自动重入");
+        assert!(!rooms.authorize_member(&code, "m1", "hash-a"), "踢后令牌失效");
+    }
+
+    #[test]
     fn profile_heartbeats_pruned_task_chat_kept() {
         let mut rooms = TeamRooms::new();
         let code = rooms.create(12, 1_000);
@@ -550,6 +607,8 @@ mod tests {
         let room = TeamRoom {
             created: 0,
             members: vec!["m1".into()],
+            token_hashes: BTreeMap::new(),
+            banned: Vec::new(),
             seq: 3,
             events: vec![
                 TeamEvent {

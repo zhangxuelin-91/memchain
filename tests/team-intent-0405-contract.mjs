@@ -10,5 +10,5 @@ ok('intent frontier',r('crates/memchain-memory/src/intent.rs').includes('intent_
 ok('shared keys explain',r('crates/memchain-memory/src/search.rs').includes('shared_keys')&&r('memchain-core/src/main.rs').includes('sharedKeys'));
 ok('sem keys regen',r('memchain-core/src/routes.rs').includes('extract_sem_keys'));
 ok('dead toolbox removed',!r('app/src/lib/agentTools.ts').includes('globalSearch'));
-ok('version 0.4.5',r('app/package.json').includes('0.4.5')&&r('sidecar/server.mjs').includes("'0.4.5'"));
+ok('version 0.4.6',r('app/package.json').includes('0.4.6')&&r('sidecar/server.mjs').includes("'0.4.6'"));
 console.log(`team-intent-0405 ${pass}/${pass+fail}`);process.exit(fail?1:0);

@@ -137,6 +137,8 @@ export function DeliverableCard({ file, onMention }: {
   const [live, setLive] = useState(true);
   const [liveAt, setLiveAt] = useState('');
   const viewerRef = useRef<Viewer | null>(null);
+  const sigRef = useRef('');
+  const [stale, setStale] = useState(false);
   viewerRef.current = viewer;
 
   useEffect(() => {
@@ -151,8 +153,29 @@ export function DeliverableCard({ file, onMention }: {
 
   // 全面预览：办公文档/图片/音视频/网页/文本/APK·压缩包目录。
   // live 时每 2 秒重读，AI 改文件后预览实时刷新（内容没变不重绘）。
+  const fileSig = async (): Promise<string> => {
+    try {
+      const cut = Math.max(file.path.lastIndexOf('/'), file.path.lastIndexOf('\\'));
+      const dir = cut > 0 ? file.path.slice(0, cut) : undefined;
+      const d = await api.listFiles(dir);
+      const f = d.files.find((x) => x.name === file.name);
+      return f ? `${f.mtime}:${f.size}` : '';
+    } catch { return ''; }
+  };
   const loadViewer = async (silent = false) => {
     const ext = extOf(file.name); const stamp = Date.now();
+    if (silent) {
+      // 未变不重读：先查 mtime/size 签名；音视频/文档/网页/压缩包
+      // 自动重绘会重置播放/页码，只提示已更新、手动刷新
+      const sig = await fileSig();
+      if (sig && sig === sigRef.current) return;
+      const kind = viewerRef.current?.kind;
+      if (kind && !['text', 'image'].includes(kind)) { setStale(true); return; }
+      if (sig) sigRef.current = sig;
+    } else {
+      setStale(false);
+      sigRef.current = await fileSig();
+    }
     if (ARCHIVE_EXTS.includes(ext)) {
       const url = await api.readFileDataUrl(file.path);
       const buf = await (await fetch(url)).arrayBuffer();
@@ -268,7 +291,7 @@ export function DeliverableCard({ file, onMention }: {
         <div className={`deliver-viewer${full ? ' full' : ''}`} role="dialog" aria-label={viewer.name}>
           <div className="deliver-viewer-bar">
             <b title={viewer.name}>{viewer.name}</b>
-            <span className="pv-live">{live ? `实时观看 AI 修改 · ${liveAt}` : '已暂停实时刷新'}</span>
+            <span className="pv-live">{stale ? '文件已更新，点刷新查看' : live ? `实时观看 AI 修改 · ${liveAt}` : '已暂停实时刷新'}</span>
             <span className="pv-ctl">
               <button type="button" title="缩小" onClick={() => setZoom((z) => Math.max(.4, +(z - .15).toFixed(2)))}>－</button>
               <button type="button" title="重置缩放" onClick={() => setZoom(1)}>{Math.round(zoom * 100)}%</button>
@@ -281,7 +304,7 @@ export function DeliverableCard({ file, onMention }: {
                 onClick={() => setFull((v) => !v)}>{full ? '70%' : '全屏'}</button>
             </span>
             <button type="button" aria-label="关闭查看"
-              onClick={() => setViewer(null)}>{IconClose}</button>
+              onClick={() => { if (viewer.icon) URL.revokeObjectURL(viewer.icon); setViewer(null); }}>{IconClose}</button>
           </div>
           <div className="pv-scroll">
           {viewer.kind === 'image' && (

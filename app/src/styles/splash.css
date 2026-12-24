@@ -39,7 +39,7 @@
 .ask-opts{display:flex;flex-wrap:wrap;gap:8px}
 .ask-opt{padding:8px 16px;border-radius:99px;border:1px solid var(--ink);background:var(--panel);color:var(--ink);cursor:pointer;transition:all .15s}
 .ask-opt:hover{background:var(--ink);color:var(--bg);transform:translateY(-1px)}
-.deliver-viewer{inset:15% 15% !important;width:70vw;height:70vh;margin:auto}
+/* 70% 预览定位只在 glass.css 一处（left/top 50%+translate），此处不再冲突覆盖 */
 .preview-media{width:100%;max-height:100%;border-radius:12px}
 .preview-doc{flex:1;min-height:0;overflow:auto;border:1px solid var(--line);border-radius:12px;background:#fff}
 .goalplan-run{margin-left:auto;flex:none}

@@ -226,6 +226,9 @@ export default function TopSearch({ sessions, activeId, online, onOpen }: {
                       : ''}
                     {h.mistakeBlocked
                       ? ` · 旧说法已拦截：${h.mistakeBlocked.wrong}` : ''}
+                    {h.sharedKeys?.length
+                      ? ` · 关联命中：共享 ${h.sharedKeys.join('、')}` : ''}
+                    {h.chainHop ? ` · 因果链 ${h.chainHop} 跳` : ''}
                   </span>
                 </button>
               );

@@ -123,7 +123,7 @@ const dataDir = resolve(dunce(process.env.MEMCHAIN_DATA_DIR) || join(here, '..',
 const dbPath = join(dataDir, 'memchain.db');
 const credPath = join(dataDir, 'credentials.json');
 const port = +(process.env.MEMCHAIN_PORT || 17890);
-const VERSION = '0.4.5';
+const VERSION = '0.4.6';
 // 默认工作区：壳传 MEMCHAIN_WORKSPACE=AppData/workspace 并预创建；
 // 无壳直跑时回退应用根 workspace。目录建不出来（被同名文件占、权限、
 // 只读安装目录）时退到数据目录下 workspace 再退用户目录，宁可换个
@@ -595,7 +595,7 @@ const ROUTES = [
   ['POST', '/api/team/create', 'team.create', 'body?', { channel: 'teamRoom' }],
   ['POST', '/api/team/join', 'team.join', 'body', { channel: 'teamRoom' }],
   ['POST', '/api/team/push', 'team.push', 'body', { channel: 'teamRoom' }],
-  ['GET', '/api/team/pull', 'team.pull', c => ({ code: c.q.get('code') || '', since: Math.max(0, Math.trunc(+c.q.get('since')) || 0), wait: Math.min(25000, Math.max(0, Math.trunc(+c.q.get('wait')) || 0)), light: c.q.get('light') || undefined }), { channel: 'teamRoom' }],
+  ['GET', '/api/team/pull', 'team.pull', c => ({ code: c.q.get('code') || '', since: Math.max(0, Math.trunc(+c.q.get('since')) || 0), wait: Math.min(25000, Math.max(0, Math.trunc(+c.q.get('wait')) || 0)), light: c.q.get('light') || undefined, memberId: c.q.get('memberId') || undefined, memberToken: c.q.get('memberToken') || undefined }), { channel: 'teamRoom' }],
   ['POST', '/api/team/sync-from', 'team.syncFrom', 'body', { timeout: 30000 }],
   ['POST', '/api/team/mirror', 'team.mirror', 'body', { timeout: 45000, channel: 'team' }],
   ['POST', '/api/team/push-remote', 'team.pushRemote', 'body', { timeout: 30000, channel: 'teamSend' }],
@@ -735,7 +735,7 @@ async function teamLongPull(req, res, payload) {
   const code = String(payload.code || '');
   const since = Math.max(0, Math.trunc(+payload.since) || 0);
   // 缓存已有增量直接回，不进 core
-  const hit0 = cachedTeamPull(code, since);
+  const hit0 = payload.teamRemote ? null : cachedTeamPull(code, since);
   if (hit0 && hit0.events.length) { json(res, 200, hit0); return 200; }
   const deadline = Date.now() + payload.wait;
   for (;;) {
@@ -758,10 +758,10 @@ async function teamLongPull(req, res, payload) {
     await waitTeam(code, remain, req);
     if (res.destroyed) return 0;
     // 被 push/join 唤醒：缓存直回增量，省第二次 core pull
-    const hit = cachedTeamPull(code, since);
+    const hit = payload.teamRemote ? null : cachedTeamPull(code, since);
     if (hit && hit.events.length) { json(res, 200, hit); return 200; }
     if (Date.now() >= deadline) {
-      const empty = cachedTeamPull(code, since);
+      const empty = payload.teamRemote ? null : cachedTeamPull(code, since);
       if (empty) { json(res, 200, empty); return 200; }
     }
   }
@@ -792,6 +792,7 @@ async function dispatchRoute(req, res, path, method, url) {
       if (spec.endsWith('+body')) payload.body = await bodyJson(req);
     } else payload = {};
     if (r.op === 'team.pull') {
+      payload.teamRemote = !isLoopbackRemote(req.socket.remoteAddress);
       if (teamCodeRateLimited(req)) { teamRateLimitReply(res); return true; }
       if (payload.wait > 0) {
         const status = await teamLongPull(req, res, payload);

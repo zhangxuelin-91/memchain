@@ -107,10 +107,13 @@ fn seq_reset(d: &Value, since: &str) -> bool {
     }
 }
 
-fn join_captain(base: &str, code: &str, member_id: Option<&str>) -> Result<Value, RemoteError> {
+fn join_captain(base: &str, code: &str, member_id: Option<&str>, member_token: Option<&str>) -> Result<Value, RemoteError> {
     let mut join_body = json!({ "code": code });
     if let Some(mid) = member_id.filter(|s| !s.is_empty()) {
         join_body["memberId"] = json!(mid);
+    }
+    if let Some(t) = member_token.filter(|s| !s.is_empty()) {
+        join_body["memberToken"] = json!(t);
     }
     let mut resp = client()?
         .post(format!("{base}/api/team/join"))
@@ -141,7 +144,7 @@ pub fn mirror(
     member_id: Option<&str>,
     since: &str,
 ) -> Result<Value, RemoteError> {
-    mirror_wait(captain_url, code, member_id, since, 0)
+    mirror_wait(captain_url, code, member_id, None, since, 0)
 }
 
 /// mirror 长轮询版：`wait_ms>0` 时队长机 sidecar 挂起 pull 请求，
@@ -152,6 +155,7 @@ pub fn mirror_wait(
     captain_url: &str,
     code: &str,
     member_id: Option<&str>,
+    member_token: Option<&str>,
     since: &str,
     wait_ms: u64,
 ) -> Result<Value, RemoteError> {
@@ -163,20 +167,27 @@ pub fn mirror_wait(
     let since_n: f64 = since.parse().unwrap_or(0.0);
     let mut join_member: Option<Value> = None;
     if since_n <= 0.0 {
-        join_member = Some(join_captain(base, code, member_id)?);
+        join_member = Some(join_captain(base, code, member_id, member_token)?);
     }
+    // 新签发令牌优先于入参旧令牌（首次 join / 旧房迁移）
+    let issued_token = join_member.as_ref().and_then(|j| j.get("memberToken")).and_then(Value::as_str).map(str::to_string);
+    let effective_token = issued_token.as_deref().or(member_token);
     let encoded = percent_encode(code);
+    let auth_q = match (member_id.filter(|s| !s.is_empty()), effective_token.filter(|s| !s.is_empty())) {
+        (Some(mid), Some(t)) => format!("&memberId={}&memberToken={}", percent_encode(mid), percent_encode(t)),
+        _ => String::new(),
+    };
     let pull_timeout = Duration::from_millis(wait_ms + 10_000);
     let mut d = get_json_timeout(
-        &format!("{base}/api/team/pull?code={encoded}&since={since}&wait={wait_ms}&light=1"),
+        &format!("{base}/api/team/pull?code={encoded}&since={since}&wait={wait_ms}&light=1{auth_q}"),
         pull_timeout,
     )
     .map_err(|e| RemoteError::new(500, e.hint))?;
     if !ok_flag(&d) && since_n > 0.0 {
         // 队长重启/房间重建后成员表可能没我：补 join 后全量重拉
-        join_member = Some(join_captain(base, code, member_id)?);
+        join_member = Some(join_captain(base, code, member_id, member_token)?);
         d = get_json_timeout(
-            &format!("{base}/api/team/pull?code={encoded}&since=0&wait=0&light=1"),
+            &format!("{base}/api/team/pull?code={encoded}&since=0&wait=0&light=1{auth_q}"),
             Duration::from_secs(10),
         )
         .map_err(|e| RemoteError::new(500, e.hint))?;
@@ -194,9 +205,9 @@ pub fn mirror_wait(
             .and_then(Value::as_array)
             .map(|a| a.iter().any(|m| m.as_str() == Some(mid)));
         if listed == Some(false) {
-            join_member = Some(join_captain(base, code, member_id)?);
+            join_member = Some(join_captain(base, code, member_id, member_token)?);
             if let Ok(d1) = get_json(&format!(
-                "{base}/api/team/pull?code={encoded}&since={since}&light=1"
+                "{base}/api/team/pull?code={encoded}&since={since}&light=1{auth_q}"
             )) {
                 if ok_flag(&d1) {
                     d = d1;
@@ -207,7 +218,7 @@ pub fn mirror_wait(
     if seq_reset(&d, since) || d.get("truncated").and_then(Value::as_bool).unwrap_or(false) {
         // 序号重置/事件裁剪：全量重拉，别把空增量当已最新
         if let Ok(d0) = get_json(&format!(
-            "{base}/api/team/pull?code={encoded}&since=0&light=1"
+            "{base}/api/team/pull?code={encoded}&since=0&light=1{auth_q}"
         )) {
             if ok_flag(&d0) {
                 d = d0;
@@ -219,6 +230,9 @@ pub fn mirror_wait(
         if let Some(v) = d.get(k) {
             out.insert(k.to_string(), v.clone());
         }
+    }
+    if let Some(v) = join_member.as_ref().and_then(|j| j.get("memberToken")) {
+        out.insert("memberToken".to_string(), v.clone());
     }
     if let Some(v) = join_member.as_ref().and_then(|j| j.get("memberId")) {
         out.insert("memberId".to_string(), v.clone());
@@ -236,6 +250,7 @@ pub fn push_remote(
     captain_url: &str,
     code: &str,
     member_id: &str,
+    member_token: Option<&str>,
     kind: &str,
     payload_json: &str,
     client_event_id: Option<&str>,
@@ -250,6 +265,9 @@ pub fn push_remote(
     });
     if let Some(id) = client_event_id.filter(|s| !s.trim().is_empty()) {
         body["clientEventId"] = json!(id);
+    }
+    if let Some(t) = member_token.filter(|s| !s.is_empty()) {
+        body["memberToken"] = json!(t);
     }
     let send = |body: &Value| -> Result<Value, RemoteError> {
         let resp = client()?
@@ -270,8 +288,14 @@ pub fn push_remote(
         // 队长恢复旧状态/重启丢了我的成员记录：补 join 后
         // 原样重发一次（clientEventId 不变，队长侧幂等去重，
         // 不会重复入列），不用队员手动退出重加。
-        join_captain(base, code, Some(member_id))?;
+        let joined = join_captain(base, code, Some(member_id), member_token)?;
+        if let Some(t) = joined.get("memberToken").and_then(Value::as_str) {
+            body["memberToken"] = json!(t);
+        }
         d = send(&body)?;
+        if let Some(t) = joined.get("memberToken") {
+            if let Some(obj) = d.as_object_mut() { obj.insert("memberToken".into(), t.clone()); }
+        }
     }
     if !ok_flag(&d) {
         return Err(RemoteError::new(
@@ -379,7 +403,7 @@ mod tests {
                 r#"{"ok":true,"seq":6,"members":["m2","m1"],"events":[{"seq":6,"type":"join","memberId":"m1"}]}"#,
             ),
         ]);
-        let out = mirror_wait(&base, "123456", Some("m1"), "5", 0).unwrap();
+        let out = mirror_wait(&base, "123456", Some("m1"), None, "5", 0).unwrap();
         assert_eq!(out["members"].as_array().unwrap().len(), 2);
         assert_eq!(out["seq"], 6);
         assert_eq!(seen.lock().unwrap().len(), 3);
@@ -402,6 +426,7 @@ mod tests {
             &base,
             "123456",
             "m1",
+            None,
             "chat",
             r#"{"id":"c1","text":"hi"}"#,
             Some("c1"),

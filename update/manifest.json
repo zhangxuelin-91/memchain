@@ -1,12 +1,11 @@
 {
-  "version": "0.4.5",
-  "packageUrl": "package-0.4.5.json",
-  "sha256": "9af68ae39bd504ea8aa073f625faaa8f94f4c2d577d932f85aec0cd616cfe4b0",
-  "notes": "0.4.5 团队自动快照改派心跳记忆intent",
+  "version": "0.4.6",
+  "packageUrl": "package-0.4.6.json",
+  "sha256": "8d3a1ac0ea59e21be7c84ac1545653bf29498e265d087ebb208f880cf5c03723",
+  "notes": "0.4.6 团队令牌预览询问记忆",
   "installer": {
-    "version": "0.4.5",
-    "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.4.5/忆链 MemChain_0.4.5_x64-setup.exe",
-    "notes": "0.4.5 团队自动快照/改派/心跳上提/记忆intent（含core需装新版）",
-    "sha256": "3adf48f32711400d8df1c69b45b55273c30db9eee1ca8c3993e908812bacb52b"
+    "version": "0.4.6",
+    "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.4.6/MemChain_0.4.6_x64-setup.exe",
+    "notes": "0.4.6 团队令牌/预览/询问/记忆（含core需装新版）"
   }
 }

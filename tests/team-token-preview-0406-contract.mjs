@@ -1,0 +1,20 @@
+// 0.4.6 团队令牌/预览/询问/记忆 契约
+import { readFileSync } from 'node:fs';
+const r = (p) => readFileSync(p, 'utf8');
+let pass = 0, fail = 0;
+const ok = (name, cond) => { cond ? pass++ : (fail++, console.log('FAIL', name)); };
+ok('version 0.4.6', r('app/package.json').includes('0.4.6') && r('sidecar/server.mjs').includes("'0.4.6'"));
+ok('rooms token+banned', r('crates/memchain-team/src/rooms.rs').includes('authorize_member') && r('crates/memchain-team/src/rooms.rs').includes('ban_member'));
+ok('join issue token', r('memchain-core/src/main.rs').includes('memberToken') && r('memchain-core/src/main.rs').includes('team_issue_token'));
+ok('remote pull auth+snapshot filter', r('memchain-core/src/main.rs').includes('remote_pull') && r('memchain-core/src/main.rs').includes('member-snapshot'));
+ok('sidecar pull token+cache bypass', r('sidecar/server.mjs').includes('memberToken') && r('sidecar/server.mjs').includes('payload.teamRemote ? null'));
+ok('remote client token', r('crates/memchain-team/src/remote.rs').includes('memberToken'));
+ok('preview no css conflict', !r('app/src/styles/splash.css').includes('inset:15%'));
+ok('preview sig short-circuit', r('app/src/components/Deliverables.tsx').includes('sigRef') && r('app/src/components/Deliverables.tsx').includes('文件已更新，点刷新查看'));
+ok('ask whole-card', r('app/src/components/ChatView.tsx').includes('answerAll') && r('app/src/components/ChatView.tsx').includes('isComposing'));
+ok('intent cross-close', r('crates/memchain-memory/src/intent.rs').includes('later_done_node_closes_open_intent'));
+ok('multi memory inject', r('memchain-core/src/routes.rs').includes('多智能体不断记忆'));
+ok('hit explanation', r('app/src/lib/api.ts').includes('sharedKeys') && r('app/src/components/TopSearch.tsx').includes('关联命中'));
+ok('deco grain', r('app/src/styles/glass.css').includes('feTurbulence'));
+console.log(`team-token-preview-0406 ${pass}/${pass + fail}`);
+process.exit(fail ? 1 : 0);

@@ -489,6 +489,7 @@ export interface MemorySearchHit {
   id: string; sessionId: string; title: string; body: string;
   kind: string; tags: string[]; keys: string[]; layer: string;
   rank: number; vecSrc: string;
+  sharedKeys?: string[]; anchorId?: string; chainHop?: number;
   correction?: { wrong: string; correct: string };
   mistakeBlocked?: { wrong: string; correct: string };
 }
@@ -511,6 +512,9 @@ export async function searchMemory(
       kind: str(r.kind), tags: parseArr(r.tags),
       keys: parseArr(r.sem_keys), layer: str(r.layer) || 'L1',
       rank: num(r.rank), vecSrc: str(r.vecSrc),
+      sharedKeys: Array.isArray(r.sharedKeys) ? r.sharedKeys.map(str) : undefined,
+      anchorId: str(r.anchorId) || undefined,
+      chainHop: typeof r.chainHop === 'number' ? r.chainHop : undefined,
       correction: corr
         ? { wrong: str(corr.wrong), correct: str(corr.correct) } : undefined,
       mistakeBlocked: blocked
@@ -741,7 +745,7 @@ export async function chatStream(args: {
           ? { effort: args.effort } : {}),
         ...(args.useMemory === false ? { useMemory: false } : {}),
         ...(args.domains?.length ? { domains: args.domains } : {}),
-        ...(args.role ? { role: args.role } : {}),
+        ...(args.role ? { role: args.role } : {}), ...(args.sessionId ? { sessionId: args.sessionId } : {}),
       }),
       signal: args.signal,
     });
@@ -1541,7 +1545,7 @@ export interface MultiResult {
  * 商讨按情况进行、不按轮数：durationMin 为商讨时长（分钟），
  * 到时或各方收敛（无新增分歧）提前停，主智能体汇总。 */
 export async function runMulti(args: {
-  slots: string[]; task: string; durationMin: number; signal?: AbortSignal; role?: string;
+  slots: string[]; task: string; durationMin: number; signal?: AbortSignal; role?: string; sessionId?: string;
   /** 使用领域：知识库注入多智能体商讨推理链 */
   domains?: string[];
 }): Promise<MultiResult> {
@@ -1559,7 +1563,7 @@ export async function runMulti(args: {
         // 无停止信号时按商讨时长 + 汇总余量自管超时；
         // 带 signal 时停止权归调用方，不叠加计时
         timeoutMs: args.signal ? undefined : durationMin * 60_000 + 300_000,
-        body: JSON.stringify({ slots, task: args.task, durationMin, mode: 'auto', ...(args.domains?.length ? { domains: args.domains } : {}), ...(args.role ? { role: args.role } : {}) }),
+        body: JSON.stringify({ slots, task: args.task, durationMin, mode: 'auto', ...(args.domains?.length ? { domains: args.domains } : {}), ...(args.role ? { role: args.role } : {}), ...(args.sessionId ? { sessionId: args.sessionId } : {}) }),
       });
       return { mode: str(d.mode), steps: d.steps ?? [], final: str(d.final) };
   };

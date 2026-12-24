@@ -1222,7 +1222,7 @@ export default function App() {
             key={session?.id ?? 'none'}
             messages={session?.messages ?? []}
             ctx={ctx}
-            onAsk={(a) => void s.sendMessage(a)}
+            onAsk={(a) => s.sendMessage(a)}
             onMessageAction={(i, action) => {
               const msgs = session?.messages ?? [];
               if (action === 'edit') {

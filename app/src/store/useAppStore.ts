@@ -916,7 +916,7 @@ export const useAppStore = create<AppState>()((set, get) => {
               const m = get().multi;
               const r = await api.runMulti({
                 slots: m.slots.filter(Boolean), task: sendText, durationMin: m.durationMin,
-                signal: abort.signal, domains: get().domains, role: get().role ?? undefined,
+                signal: abort.signal, domains: get().domains, role: get().role ?? undefined, sessionId: sid,
               });
               reply = [
                 ...r.steps.map((x) => `【${x.agent} · ${x.phase}】\n${x.text}`),
