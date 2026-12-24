@@ -1,12 +1,12 @@
 {
-  "version": "0.3.82",
-  "packageUrl": "package-0.3.82.json",
-  "sha256": "16999ae3a415f9669167d0fc6ff1bc5885ac5b6a28faae879d3fa83efce9182a",
-  "notes": "全量审计修复",
+  "version": "0.3.83",
+  "packageUrl": "package-0.3.83.json",
+  "sha256": "16b08a0413d1f37f3ac14841048be4ce37a61723efebee6204bc1323766947d6",
+  "notes": "左侧按钮右下布局液态玻璃控制台树状",
   "installer": {
     "version": "0.3.82",
     "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.3.82/MemChain_0.3.82_x64-setup.exe",
     "sha256": "b3a808ffed5c076b8ebbe636a024cc516d474f671d54ddbd5b0e1a8c4c0d52d3",
-    "notes": "0.3.82 全量审计"
+    "notes": "0.3.82 全量审计修复，全自动覆盖安装只需等待"
   }
 }

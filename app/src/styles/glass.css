@@ -371,3 +371,74 @@ body.mc-tauri #graphBar{padding-right:96px}
 .graph-composer .mc-select{flex:0 0 132px}
 @media(max-width:720px){#left.open .rail-bar{display:flex}}
 @media(max-width:1080px){main[data-drawer="right"] #right{display:flex;top:82px;right:12px;bottom:12px;overflow:hidden}}
+
+/* ---------- 0.3.83 左侧按钮恢复/右下协调/轻微液态玻璃 ----------
+ * Avery：左侧 deco 按钮被删、右下布局乱、轻微液态玻璃没效果。
+ * 根因：0.3.82 把 --glass 改实底 panel，blur 无物可透；
+ * 语义框 select/input 横排挤压截断；统计卡文字长短不一撑高。 */
+/* 轻微液态玻璃：半透磨砂 + 环境光 + 镜面高光，浮层更实防透字 */
+:root{--glass:color-mix(in srgb,var(--panel) 76%,transparent);
+  --glass-strong:color-mix(in srgb,var(--panel) 90%,transparent);
+  --glass-chip:color-mix(in srgb,var(--panel) 68%,transparent);
+  --glass-hi:color-mix(in srgb,#fff 55%,transparent)}
+html[data-theme="dark"]{--glass:color-mix(in srgb,var(--panel) 78%,transparent);
+  --glass-strong:color-mix(in srgb,var(--panel) 92%,transparent);
+  --glass-chip:color-mix(in srgb,var(--panel) 72%,transparent);
+  --glass-hi:color-mix(in srgb,#fff 22%,transparent)}
+body{background:
+  radial-gradient(900px 600px at 8% -12%,color-mix(in srgb,var(--ink) 11%,transparent),transparent 60%),
+  radial-gradient(820px 560px at 106% 112%,color-mix(in srgb,var(--ink) 9%,transparent),transparent 60%),
+  radial-gradient(560px 380px at 70% 16%,color-mix(in srgb,#fff 38%,transparent),transparent 65%),
+  var(--bg)}
+html[data-theme="dark"] body{background:
+  radial-gradient(900px 600px at 8% -12%,color-mix(in srgb,#fff 10%,transparent),transparent 60%),
+  radial-gradient(820px 560px at 106% 112%,color-mix(in srgb,#fff 7%,transparent),transparent 60%),
+  var(--bg)}
+#left,#right,header{background:linear-gradient(155deg,
+  color-mix(in srgb,#fff 22%,transparent),transparent 44%),var(--glass);
+  -webkit-backdrop-filter:blur(20px) saturate(1.75);
+  backdrop-filter:blur(20px) saturate(1.75);
+  box-shadow:0 12px 36px rgba(16,16,19,.10),inset 0 1px 0 var(--glass-hi),
+  inset 1px 0 0 color-mix(in srgb,#fff 28%,transparent)}
+html[data-theme="dark"] #left,html[data-theme="dark"] #right,
+html[data-theme="dark"] header{background:linear-gradient(155deg,
+  color-mix(in srgb,#fff 8%,transparent),transparent 44%),var(--glass)}
+.composer .box,.composer-box,.ctxbar{background:linear-gradient(160deg,
+  color-mix(in srgb,#fff 24%,transparent),transparent 46%),var(--glass-strong)!important;
+  -webkit-backdrop-filter:blur(22px) saturate(1.8);
+  backdrop-filter:blur(22px) saturate(1.8)}
+/* 左侧 deco 按钮恢复可见：玻璃圆钮 + 小字标签，不再透明消失 */
+.rail-bar{width:64px;flex:none;gap:4px;padding:12px 6px}
+.rail-btn{width:52px;height:54px;border-radius:16px;flex-direction:column;gap:3px;
+  display:flex;align-items:center;justify-content:center;
+  background:var(--glass-chip);border:1px solid var(--glass-line);color:var(--ink2);
+  box-shadow:inset 0 1px 0 var(--glass-hi)}
+.rail-btn:hover{background:var(--glass-strong);color:var(--ink)}
+.rail-btn.active{background:var(--ink);color:var(--on-accent,#fff);border-color:var(--ink)}
+.rail-btn.active::before{left:-6px;height:28px}
+.rail-label{font-size:10px;line-height:1;font-weight:700;letter-spacing:1px}
+.rail-ava-face{width:24px;height:24px;border-radius:50%;display:grid;place-items:center;
+  background:var(--chip);color:var(--ink);font-size:12px;font-weight:800}
+.rail-btn.active .rail-ava-face{background:var(--on-accent,#fff)}
+/* 右栏统计三卡等高协调 */
+.stats{gap:8px;align-items:stretch}
+.stat{min-height:74px;padding:10px 6px;display:flex;flex-direction:column;
+  align-items:center;justify-content:center;gap:4px;border-radius:16px}
+.stat b{font-size:20px;line-height:1.1;white-space:nowrap}
+.stat.stat-layers b{font-size:12.5px;letter-spacing:.2px}
+.stat span{font-size:11px;line-height:1.25;text-align:center}
+/* 右下语义修改：纵向整行，不横排截断 */
+#tabMemory .graph-composer,.graph-composer{display:grid!important;
+  grid-template-columns:1fr auto;gap:8px;align-items:center;padding:12px}
+.graph-composer .gc-label{grid-column:1/-1;width:auto;line-height:1.5}
+.graph-composer .mc-select{grid-column:1/-1;flex:none!important;width:100%}
+.graph-composer input{grid-column:1;min-width:0;width:100%;height:42px}
+.graph-composer button{grid-column:2;height:42px;padding:0 16px}
+.graph-composer .form-err{grid-column:1/-1}
+/* 控制台分层树连线清晰 */
+.gedge{opacity:.78}
+.gedge.cross{opacity:.30}
+.tnode.pill{background:linear-gradient(135deg,
+  color-mix(in srgb,var(--kind) 24%,var(--panel)),var(--panel));
+  border-color:color-mix(in srgb,var(--kind) 58%,var(--line));
+  box-shadow:0 5px 16px rgba(16,16,19,.09),inset 0 1px 0 var(--glass-hi)}

@@ -62,7 +62,7 @@ check('语义框在滚动区外贴底', right.indexOf('</div>\n          <Semant
   > right.indexOf('right-scroll'));
 check('右栏 flex 纵向钉底', glass.includes('#right{display:flex;flex-direction:column')
   && glass.includes('#tabMemory .graph-composer{flex:none'));
-check('语义输入不被截断', glass.includes('.graph-composer select{flex:1 1 100%'));
+check('语义输入不被截断', glass.includes('.graph-composer .mc-select{grid-column:1/-1'));
 
 console.log(`\n${pass}/${pass + fail} passed`);
 process.exit(fail ? 1 : 0);

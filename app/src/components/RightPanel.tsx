@@ -58,7 +58,7 @@ export default function RightPanel(p: RightPanelProps) {
           <h3>链式记忆控制台 <span className="live"><i />实时</span></h3>
           <div className="stats" style={{ marginTop: 16 }}>
             <div className="stat"><b>{p.nodes.length}</b><span>记忆节点</span></div>
-            <div className="stat">
+            <div className="stat stat-layers">
               <b>{p.nodes.length ? `L1 ${count('L1')} · L2 ${count('L2')} · L3 ${count('L3')}` : '—'}</b>
               <span>SLC 分层</span>
             </div>

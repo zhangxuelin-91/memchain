@@ -5,7 +5,7 @@ const read = (p) => readFileSync(`${ROOT}/${p}`, 'utf8');
 let pass = 0, fail = 0;
 const check = (n, ok) => { console.log(`${ok ? 'PASS' : 'FAIL'}  ${n}`); ok ? pass++ : fail++; };
 const glass = read('app/src/styles/glass.css');
-check('玻璃实底非透明', glass.includes('--glass:var(--panel)') );
+check('玻璃轻微液态半透', glass.includes('--glass:color-mix(in srgb,var(--panel) 76%'));
 check('左/右栏无mask吃内容', glass.includes('.right-page,.right-scroll,#left .scroll,.left-panel .scroll{-webkit-mask-image:none'));
 check('选中黑条不被覆盖', glass.includes('.sessrow.active{box-shadow:inset 3px 0 0 var(--ink)'));
 check('页签选中黑底', glass.includes('.tabs button.sel{background:var(--ink)'));

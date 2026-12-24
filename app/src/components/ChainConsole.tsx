@@ -363,11 +363,11 @@ interface XY { x: number; y: number }
 const CARD_W = 208;
 const CARD_H = 58;
 /** Cairn 小药丸节点（Dagre 网状模式，截图样式） */
-const PILL_W = 124;
-const PILL_H = 28;
+const PILL_W = 136;
+const PILL_H = 30;
 const PILL_PITCH = {
-  lr: { main: PILL_W + 72, cross: PILL_H + 16 },
-  tb: { main: PILL_H + 46, cross: PILL_W + 18 },
+  lr: { main: PILL_W + 76, cross: PILL_H + 18 },
+  tb: { main: PILL_H + 54, cross: PILL_W + 20 },
 } as const;
 /** 主轴层距（卡片 + 连线区）/ 交叉轴槽距（卡片 + 等距间隔） */
 const PITCH = {
@@ -489,8 +489,45 @@ function layoutTree(
 function layoutDagre(
   nodes: MemoryNode[], dir: 'lr' | 'tb', collapsed: ReadonlySet<string>,
 ): TreeLayout {
-  const { byId, kids, roots, descCount, parentOf } = buildTree(nodes);
+  let { byId, kids, roots, descCount, parentOf } = buildTree(nodes);
   const pitch = PILL_PITCH[dir];
+  // 0.3.83 分层树状真生效：记忆提炼的父链是逐个串联的单链，
+  // 直接 Dagre 只能排成一条竖线（Avery 多次反馈没效果）。
+  // 单链时按共享 TAG/语义键/类型重建展示分支（每节点最多 2 子、
+  // 深度惩罚），原始父链数据不动，只改控制台展示树。
+  const maxKids = Math.max(0, ...[...kids.values()].map((k) => k.length));
+  if (nodes.length >= 4 && maxKids <= 1) {
+    const sorted = [...nodes].sort((a, b) => a.created - b.created);
+    const vp = new Map<string, string | null>([[sorted[0].id, null]]);
+    const vk = new Map<string, MemoryNode[]>();
+    const depthOf = new Map<string, number>([[sorted[0].id, 0]]);
+    for (let i = 1; i < sorted.length; i++) {
+      const n = sorted[i];
+      let best = sorted[0]; let bestScore = -Infinity;
+      for (let j = 0; j < i; j++) {
+        const c = sorted[j];
+        const cc = vk.get(c.id)?.length ?? 0;
+        if (cc >= 2) continue;
+        const shared = n.tags.filter((t) => c.tags.includes(t)).length * 3
+          + n.keys.filter((t) => c.keys.includes(t)).length * 2;
+        const score = shared + (n.kind === c.kind ? 0.6 : 0)
+          + (n.layer !== c.layer ? 0.4 : 0)
+          - (depthOf.get(c.id) ?? 0) * 1.15 - cc * 1.5 + j / Math.max(1, i) * 0.35;
+        if (score > bestScore) { bestScore = score; best = c; }
+      }
+      vp.set(n.id, best.id);
+      vk.set(best.id, [...(vk.get(best.id) ?? []), n]);
+      depthOf.set(n.id, (depthOf.get(best.id) ?? 0) + 1);
+    }
+    parentOf = vp; kids = vk; roots = [sorted[0]];
+    descCount = new Map();
+    const countV = (n: MemoryNode): number => {
+      let c = 0;
+      for (const k of vk.get(n.id) ?? []) c += 1 + countV(k);
+      descCount.set(n.id, c); return c;
+    };
+    countV(sorted[0]);
+  }
   // 可见集 + DFS 初始序（重心排序前的稳定起点）
   const visibleSet = new Set<string>();
   const dfsOrder: MemoryNode[] = [];
@@ -572,27 +609,50 @@ function layoutDagre(
     }
     if (signature() === before) break;
   }
-  // 坐标：主轴按 rank 等距，交叉轴层内等距、整层相对最宽层居中
-  const maxSlots = Math.max(1, ...[...layers.values()].map((l) => l.length));
+  // 坐标：子树跨度分层树（父居中于子跨度），不再同层等距居中
+  // 把树形抹平；rank 决定主轴层，叶子槽位决定交叉轴。
+  const spanMemo = new Map<string, number>();
+  const spanOf = (n: MemoryNode): number => {
+    const hit = spanMemo.get(n.id);
+    if (hit !== undefined) return hit;
+    const ks = visibleKids(n);
+    const v = ks.length ? ks.reduce((sum, k) => sum + spanOf(k), 0) : 1;
+    spanMemo.set(n.id, v); return v;
+  };
   const placed = new Map<string, Placed>();
   const treeParent = new Map<string, string>();
   const visible: MemoryNode[] = [];
-  for (let rank = 0; rank <= maxRank; rank++) {
-    const layer = layers.get(rank) ?? [];
-    const offset = (maxSlots - layer.length) / 2;
-    layer.forEach((n, i) => {
-      const cross = (offset + i + 0.5) * pitch.cross;
-      const main = rank * pitch.main;
-      const cx = dir === 'lr' ? main + PILL_W / 2 : cross;
-      const cy = dir === 'lr' ? cross : main + PILL_H / 2;
-      placed.set(n.id, {
-        id: n.id, cx, cy, depth: rank,
-        x: cx - PILL_W / 2, y: cy - PILL_H / 2,
+  const assign = (n: MemoryNode, startSlot: number, depth: number): number => {
+    const ks = visibleKids(n);
+    let center: number;
+    if (!ks.length) center = startSlot + 0.5;
+    else {
+      let cursor = startSlot; let first = 0; let last = 0;
+      ks.forEach((k, i) => {
+        const c = assign(k, cursor, depth + 1);
+        if (i === 0) first = c;
+        last = c; cursor += spanOf(k);
       });
-      const parentId = parentOf.get(n.id);
-      if (parentId && visibleSet.has(parentId)) treeParent.set(n.id, parentId);
-      visible.push(n);
-    });
+      center = (first + last) / 2;
+    }
+    const cross = center * pitch.cross;
+    const main = depth * pitch.main;
+    const cx = dir === 'lr' ? main + PILL_W / 2 : cross;
+    const cy = dir === 'lr' ? cross : main + PILL_H / 2;
+    placed.set(n.id, { id: n.id, cx, cy, depth, x: cx - PILL_W / 2, y: cy - PILL_H / 2 });
+    const parentId = parentOf.get(n.id);
+    if (parentId && visibleSet.has(parentId)) treeParent.set(n.id, parentId);
+    visible.push(n);
+    return center;
+  };
+  let slotCursor = 0;
+  for (const r of roots) {
+    if (!visibleSet.has(r.id) || placed.has(r.id)) continue;
+    assign(r, slotCursor, 0);
+    slotCursor += spanOf(r) + 0.7;
+  }
+  for (const n of dfsOrder) {
+    if (!placed.has(n.id)) { assign(n, slotCursor, 0); slotCursor += spanOf(n) + 0.7; }
   }
   let minX = Infinity; let minY = Infinity;
   let maxX = -Infinity; let maxY = -Infinity;
@@ -1128,8 +1188,16 @@ export function GraphCanvas({
         || (!!multiSelectedIds?.has(n.id) && !!multiSelectedIds?.has(parentId));
       let d: string;
       if (isDagre) {
-        // Cairn 网状：中心到中心细直连线
-        d = `M${a.cx},${a.cy} L${b.cx},${b.cy}`;
+        // 分层树状：父底边到子顶边贝塞尔（横向为右边到左边）
+        if (dir === 'tb') {
+          const y0 = a.y + PILL_H; const y1 = b.y;
+          const my = Math.max(22, (y1 - y0) / 2);
+          d = `M${a.cx},${y0} C${a.cx},${y0 + my} ${b.cx},${y1 - my} ${b.cx},${y1}`;
+        } else {
+          const x0 = a.x + PILL_W; const x1 = b.x;
+          const mx = Math.max(26, (x1 - x0) / 2);
+          d = `M${x0},${a.cy} C${x0 + mx},${a.cy} ${x1 - mx},${b.cy} ${x1},${b.cy}`;
+        }
       } else if (dir === 'lr') {
         // 树状链接：父边出线 → 中线竖脊 → 分支入子（直角折线）
         const x0 = a.x + CARD_W; const y0 = a.cy;
@@ -1145,7 +1213,7 @@ export function GraphCanvas({
       out.push({
         id: n.id, d, onPath,
         color: KIND_COLOR[kindClass(n)].c,
-        width: isDagre ? 0.9 : 1.2 + Math.min(100, n.score ?? 50) / 55,
+        width: isDagre ? 1.35 : 1.2 + Math.min(100, n.score ?? 50) / 55,
         dim: (!!selectedId || !!multiSelectedIds?.size) && !onPath,
       });
     }

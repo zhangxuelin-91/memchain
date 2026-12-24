@@ -9,7 +9,7 @@ const check = (n, ok) => { console.log(`${ok ? 'PASS' : 'FAIL'}  ${n}`); ok ? pa
 const glass = read('app/src/styles/glass.css');
 const tail = glass.slice(glass.indexOf('0.3.81'));
 check('白光晕收回(无55%白径向)', tail.includes('var(--ink) 5%')
-  && !tail.includes('#fff 55%'));
+  && !tail.includes('#fff 55%,transparent),transparent 65%'));
 check('面板白渐变≤10%+高光28%', tail.includes('#fff 10%')
   && tail.includes('--glass-hi:color-mix(in srgb,#fff 28%'));
 check('投影缩小无白雾边', tail.includes('0 4px 18px rgba(16,16,19,.06)'));

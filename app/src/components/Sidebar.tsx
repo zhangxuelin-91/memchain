@@ -249,7 +249,7 @@ export default function Sidebar({
               applyPanel(true);
             } else togglePanel();
           }}
-        >{IconChatBubble}</button>
+        >{IconChatBubble}<span className="rail-label">对话</span></button>
         {railNav.map((n) => (
           <button
             key={n.key}
@@ -257,7 +257,7 @@ export default function Sidebar({
             title={n.label} aria-label={n.label}
             aria-pressed={activePanel === n.key}
             onClick={() => { applyPanel(false); n.act(); }}
-          >{n.icon}
+          >{n.icon}<span className="rail-label">{n.key==='team'?'团队':n.key==='plugins'?'插件':'协同'}</span>
             {n.key === 'team' && teamActive && <span className="rail-dot" />}
           </button>
         ))}
@@ -266,12 +266,12 @@ export default function Sidebar({
           className={`rail-btn${settingsOpen ? ' active' : ''}`}
           title="设置" aria-label="设置" aria-pressed={settingsOpen}
           onClick={() => { applyPanel(false); onOpenSettings?.(); }}
-        >{IconGear}</button>
+        >{IconGear}<span className="rail-label">设置</span></button>
         <button
           className="rail-btn rail-ava" title={`${userName}（账号菜单）`}
           aria-label="账号菜单"
           onClick={() => setAvaMenu((v) => !v)}
-        >{userName.slice(0, 1) || '访'}</button>
+        ><span className="rail-ava-face">{userName.slice(0, 1) || '访'}</span><span className="rail-label">账号</span></button>
       </div>
       {showPanel && (
       <div className="left-panel">
