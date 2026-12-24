@@ -5,7 +5,7 @@
   "notes": "更新全自动覆盖安装只需等待/去重新转写提示条/左侧默认折叠单击对话展开",
   "installer": {
     "version": "0.3.73",
-    "url": "https://github.com/zhangxuelin-91/memchain/releases/download/v0.3.73/忆链 MemChain_0.3.73_x64-setup.exe",
+    "url": "https://github.com/zhangxuelin-91/memchain/releases/download/v0.3.73/MemChain_0.3.73_x64-setup.exe",
     "notes": "更新全自动覆盖安装只需等待/去重新转写提示条/左侧默认折叠单击对话展开",
     "sha256": "e54cdf8e6a8368b6083c8c6f84e3f722979d97fef4b3af88d0f1e2a735490fac"
   }
