@@ -5,7 +5,8 @@
   "notes": "上午全量打磨审计修复：团队解散/退出/满员、更新sha门、语音实时、控制台拖拽、轨迹子树、搜索防泄漏",
   "installer": {
     "version": "0.3.76",
-    "url": "https://github.com/zhangxuelin-91/memchain/releases/download/v0.3.76/MemChain_0.3.76_x64-setup.exe",
-    "notes": "0.3.76 全量打磨，全自动覆盖安装只需等待"
+    "url": "https://github.com/zhangxuelin-91/memchain/releases/download/v0.3.76/忆链 MemChain_0.3.76_x64-setup.exe",
+    "sha256": "d71554f28da05a44c96839401da66be4516d4f68adb54f8551c64a8cd083e1da",
+    "notes": "0.3.76 全量打磨，更新全自动覆盖安装，只需等待"
   }
 }
