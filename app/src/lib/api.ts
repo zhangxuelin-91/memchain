@@ -1838,6 +1838,25 @@ export async function readFileDataUrl(path: string): Promise<string> {
     zip: 'application/zip', jar: 'application/java-archive',
     epub: 'application/epub+zip', gz: 'application/gzip',
     apk: 'application/vnd.android.package-archive',
+    // 0.4.17 补齐与提取/预览扩展名表一致的 MIME：缺项落
+    // octet-stream 时媒体拒播、下载类型错、doc 引擎认不出。
+    heic: 'image/heic', heif: 'image/heif', jfif: 'image/jpeg',
+    avif: 'image/avif', tif: 'image/tiff', tiff: 'image/tiff',
+    ppm: 'image/x-portable-pixmap', pgm: 'image/x-portable-graymap',
+    xlsb: 'application/vnd.ms-excel.sheet.binary.macroEnabled.12',
+    xlsm: 'application/vnd.ms-excel.sheet.macroEnabled.12',
+    xltx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.template',
+    xltm: 'application/vnd.ms-excel.template.macroEnabled.12',
+    ods: 'application/vnd.oasis.opendocument.spreadsheet',
+    fods: 'application/vnd.oasis.opendocument.spreadsheet-flat-xml',
+    odt: 'application/vnd.oasis.opendocument.text',
+    odp: 'application/vnd.oasis.opendocument.presentation',
+    rtf: 'application/rtf', ipynb: 'application/x-ipynb+json',
+    ogv: 'video/ogg', avi: 'video/x-msvideo', wmv: 'video/x-ms-wmv',
+    flv: 'video/x-flv', '3gp': 'video/3gpp', mpg: 'video/mpeg',
+    mpeg: 'video/mpeg', mkv: 'video/x-matroska',
+    aac: 'audio/aac', opus: 'audio/opus', wma: 'audio/x-ms-wma',
+    mid: 'audio/midi', midi: 'audio/midi',
   };
   const mime = MIME[ext] ?? 'application/octet-stream';
   return `data:${mime};base64,${str(d.contentBase64)}`;

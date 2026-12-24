@@ -18,6 +18,11 @@ pub const MAX_INVITES: usize = 20;
 /// 局域网开放且无身份凭据，不限流时任何人可刷爆收件箱
 /// （淘汰真邀请）并反复弹通知骚扰；正常队长重发远低于此。
 pub const INVITE_RATE_MAX: usize = 6;
+/// 同一来源 IP 在收件箱里同时最多占的条数（0.4.17
+/// 防洪泛挤真邀请）：正常队长一间房一条、转邀至多两间；
+/// 同 IP 发第 3 条不同邀请时只淘汰自己最旧那条，
+/// 不占别人的格子。来源为空（本机直调）不限。
+pub const MAX_INVITES_PER_IP: usize = 2;
 pub const INVITE_RATE_WINDOW_MS: i64 = 60_000;
 
 /// 一条待处理邀请（captain_url 已规范化，code 已校验）。
@@ -178,9 +183,47 @@ impl InviteInbox {
         self.prune(now);
         let is_new = !self.invites.iter().any(|i| i.id == invite.id);
         self.invites.retain(|i| i.id != invite.id);
+        // 每 IP 上限：超限只淘汰该 IP 自己最旧的邀请
+        if !invite.source_ip.is_empty() {
+            while self
+                .invites
+                .iter()
+                .filter(|i| i.source_ip == invite.source_ip)
+                .count()
+                >= MAX_INVITES_PER_IP
+            {
+                let Some(at) = self
+                    .invites
+                    .iter()
+                    .position(|i| i.source_ip == invite.source_ip)
+                else {
+                    break;
+                };
+                self.invites.remove(at);
+            }
+        }
         self.invites.push(invite);
         while self.invites.len() > MAX_INVITES {
-            self.invites.remove(0);
+            // 全局超限先淘汰占格最多的 IP 的最旧条（洪泛
+            // 来源先让位），各 IP 都只占 1 格时才淘汰最旧
+            let mut counts: Vec<(&str, usize)> = Vec::new();
+            for i in &self.invites {
+                match counts.iter_mut().find(|(ip, _)| *ip == i.source_ip) {
+                    Some(slot) => slot.1 += 1,
+                    None => counts.push((&i.source_ip, 1)),
+                }
+            }
+            let hog = counts
+                .iter()
+                .filter(|(ip, n)| !ip.is_empty() && *n > 1)
+                .max_by_key(|(_, n)| *n)
+                .map(|(ip, _)| ip.to_string());
+            let at = hog
+                .and_then(|ip| {
+                    self.invites.iter().position(|i| i.source_ip == ip)
+                })
+                .unwrap_or(0);
+            self.invites.remove(at);
         }
         Ok(is_new)
     }
@@ -293,5 +336,39 @@ mod tests {
         assert!(inbox.dismiss(&id, 1_000));
         assert!(!inbox.dismiss(&id, 1_000));
         assert_eq!(inbox.list(1_000).len(), MAX_INVITES - 1);
+    }
+
+    #[test]
+    fn inbox_per_ip_cap_protects_real_invite() {
+        // 单 IP 洪泛不同房间邀请：只占 2 格、淘汰自己最旧，
+        // 真邀请不被挤（0.4.17）
+        let mut inbox = InviteInbox::new();
+        let real = validate_invite("真队长", "192.168.1.8", "111111",
+            "192.168.1.8", 0).unwrap();
+        assert!(inbox.receive(real, 0).unwrap());
+        for i in 0..10 {
+            // 绕开每分钟限流用间隔时刻，验的是占格上限
+            let at = (i as i64 + 1) * INVITE_RATE_WINDOW_MS;
+            let inv = validate_invite("伪造", "192.168.1.99",
+                &format!("{}", 200_000 + i), "192.168.1.99", at).unwrap();
+            inbox.receive(inv, at).unwrap();
+            let list = inbox.list(at);
+            assert!(list.iter().any(|x| x.code == "111111")
+                || at >= INVITE_TTL_MS, "真邀请未过期前不被挤");
+            assert!(list.iter()
+                .filter(|x| x.source_ip == "192.168.1.99").count()
+                <= MAX_INVITES_PER_IP, "单 IP 占格封顶");
+        }
+        // 同 IP 第 3 条淘汰自己最旧、保留最新两条
+        let mut inbox2 = InviteInbox::new();
+        for (i, code) in ["300001", "300002", "300003"].iter().enumerate() {
+            let at = i as i64 * INVITE_RATE_WINDOW_MS;
+            let inv = validate_invite("甲", "192.168.1.8", code,
+                "192.168.1.8", at).unwrap();
+            inbox2.receive(inv, at).unwrap();
+        }
+        let codes: Vec<String> = inbox2.list(2 * INVITE_RATE_WINDOW_MS)
+            .iter().map(|i| i.code.clone()).collect();
+        assert_eq!(codes, ["300003", "300002"]);
     }
 }

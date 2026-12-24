@@ -289,6 +289,29 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
     }
     return out;
   }, [taskSessions, collab.tasks, s.sessions]);
+  // 清失效绑定（0.4.17）：事件已拉到且对话列表已加载
+  // 时，任务不在当前房/对话已删的绑定从 state 与
+  // localStorage 一起清，不让旧房绑定长期占 must/头像。
+  useEffect(() => {
+    if (!events.length || !s.sessions.length) return;
+    const currentTaskIds = new Set(collab.tasks.map((t) => t.id));
+    const localIds = new Set(s.sessions.map((x) => x.id));
+    setTaskSessions((prev) => {
+      const valid = Object.entries(prev).filter(([taskId, sessionId]) =>
+        (currentTaskIds.has(taskId)
+          || boundTaskIdsRef.current.has(taskId))
+        && localIds.has(sessionId));
+      if (valid.length === Object.keys(prev).length) return prev;
+      const cleaned = Object.fromEntries(valid);
+      try {
+        localStorage.setItem(
+          'memchain-team-task-sessions', JSON.stringify(cleaned));
+      } catch { /* state 已清，下次发布再清 localStorage */ }
+      return cleaned;
+    });
+    // collab.tasks/sessions 变化时对账即可
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [collab.tasks, s.sessions, events.length]);
   const myId = s.team?.role === 'captain' ? CAPTAIN_ID : (s.team?.memberId ?? '');
   const roomKey = s.team
     ? `${s.team.role}|${s.team.captainUrl ?? ''}|${s.team.code}` : '';
@@ -410,8 +433,16 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
     auto = false, mustIncludeIds: string[] = [],
     extraSessions: TeamSnapshotSession[] = [],
   ) => {
+    // 捕获调用时 roomKey（0.4.17）：publish 排队+组装
+    // 耗时，期间换房/退出后旧房快照不能推进新房（或以
+    // 新房身份推旧内容），推送前复检中止。转让接任
+    // publish(新房码) 时 team 还是旧房成员，roomKeyAtCall
+    // 为空走 code 口径（见 publishOnce 复检）。
+    const teamAtCall = useAppStore.getState().team;
+    const roomKeyAtCall = teamAtCall && teamAtCall.code === code
+      ? `${teamAtCall.role}|${teamAtCall.captainUrl ?? ''}|${code}` : '';
     const runPublish = () => publishOnce(
-      code, kind, auto, mustIncludeIds, extraSessions);
+      code, kind, auto, mustIncludeIds, extraSessions, roomKeyAtCall);
     const result = publishQueueRef.current.then(runPublish, runPublish);
     publishQueueRef.current = result.catch(() => {});
     return result;
@@ -420,7 +451,21 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
     code: string, kind: 'snapshot' | 'member-snapshot' = 'snapshot',
     auto = false, mustIncludeIds: string[] = [],
     incomingExtras: TeamSnapshotSession[] = [],
+    roomKeyAtCall = '',
   ) => {
+    const assertRoomStill = () => {
+      const team = useAppStore.getState().team;
+      if (!team) throw new Error('已退出房间，镜像未发布');
+      if (!roomKeyAtCall) return; // 转让新房：team 尚未切过去
+      const currentKey =
+        `${team.role}|${team.captainUrl ?? ''}|${team.code}`;
+      if (currentKey === roomKeyAtCall) return;
+      // 接任完成切成新房队长且 code 相同：同一间房放行
+      if (kind === 'snapshot' && team.role === 'captain'
+        && team.code === code) return;
+      throw new Error('已切换房间，旧房镜像未发布');
+    };
+    assertRoomStill();
     const now0 = useAppStore.getState();
     // 交接 extra 持久并入：本次传入的先入注册表，之后每
     // 次队长快照（含自动）都带上，直到本机版更新超过它。
@@ -436,15 +481,45 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
     // 标题。自动发布同样优先带全部任务对话（队长快照
     // 带 child/parent，队员快照带本机绑定的任务对话），
     // 不被最近 50/20 条的窗口挤掉。
+    const currentTasks = reduceTeamEvents(eventsRef.current).tasks;
     const taskSessionIds = kind === 'snapshot'
-      ? reduceTeamEvents(eventsRef.current).tasks
+      ? currentTasks
         .flatMap((x) => [x.childSessionId, x.parentSessionId])
       : (() => {
+        // 队员 must 只取当前房 effectiveTaskSessions 口径
+        // （0.4.17）：旧版读 localStorage 全部绑定，旧房
+        // 任务对话被强制塞进新房快照（隐私+体积），失效
+        // 绑定（任务不在当前房/对话已删）顺手清理。
+        const currentTaskIds = new Set(currentTasks.map((t) => t.id));
+        const localIds = new Set(now.sessions.map((x) => x.id));
+        let stored: Record<string, string> = {};
         try {
-          return Object.values(JSON.parse(
+          stored = JSON.parse(
             localStorage.getItem('memchain-team-task-sessions')
-            || '{}') as Record<string, string>);
-        } catch { return []; }
+            || '{}') as Record<string, string>;
+        } catch { stored = {}; }
+        const eventsLoaded = eventsRef.current.length > 0;
+        const valid = Object.entries(stored).filter(
+          ([taskId, sessionId]) =>
+            (!eventsLoaded || currentTaskIds.has(taskId)
+              || boundTaskIdsRef.current.has(taskId))
+            && (localIds.size === 0 || localIds.has(sessionId)));
+        if (valid.length !== Object.keys(stored).length) {
+          const cleaned = Object.fromEntries(valid);
+          try {
+            localStorage.setItem(
+              'memchain-team-task-sessions', JSON.stringify(cleaned));
+          } catch { /* 本次 must 已按清理后口径 */ }
+          setTaskSessions((prev) => Object.fromEntries(
+            Object.entries(prev).filter(([taskId, sessionId]) =>
+              cleaned[taskId] === sessionId
+              || boundTaskIdsRef.current.has(taskId))));
+        }
+        return [
+          ...valid.map(([, sessionId]) => sessionId),
+          ...currentTasks.map((t) => t.childSessionId)
+            .filter((id) => id && localIds.has(id)),
+        ];
       })();
     const must = new Set(
       [...mustIncludeIds, ...taskSessionIds,
@@ -570,6 +645,7 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
       autoSnapAtRef.current = Date.now();
       return { n: snapshot.sessions.length, truncated: false, skipped: true };
     }
+    assertRoomStill();
     if (kind === 'snapshot') {
       await api.teamPush({ code, type: 'snapshot', payload: snapshot });
     } else {
@@ -609,7 +685,18 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
   };
 
   /** 应用一次拉取结果：增量合并（seq 去重），truncated 全量替换 */
-  const applyPull = (r: api.TeamPull, reset = false) => {
+  const applyPull = (
+    r: api.TeamPull, reset = false, expectedRoomKey?: string,
+  ): boolean => {
+    // 房间身份守卫（0.4.17）：拉取期间换房/退出，旧房
+    // 响应不能盖新房事件/名单（手动刷新旧版无此守卫）
+    if (expectedRoomKey !== undefined) {
+      const teamNow = useAppStore.getState().team;
+      const currentKey = teamNow
+        ? `${teamNow.role}|${teamNow.captainUrl ?? ''}|${teamNow.code}`
+        : '';
+      if (currentKey !== expectedRoomKey) return false;
+    }
     // 时钟偏移实测：本人心跳事件回流时 at（队长机打戳）与
     // 发送/确认时刻配对。队长本人 at 即本机时钟，偏移约 0。
     const probe = heartbeatProbeRef.current;
@@ -649,6 +736,7 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
         .map((m) => `${m.from}\0${m.id}`));
     setPendingChat((prev) => prev.filter(
       (m) => !confirmed.has(`${m.from}\0${m.id}`)));
+    return true;
   };
 
   /** 被踢/房间撤销确认后退出房间态（最小版，0.4.12） */
@@ -656,7 +744,7 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
     const msg = reason === 'team_banned'
       ? '你已被队长移出这个团队，已退出房间'
       : reason === 'team_token_invalid'
-        ? '成员令牌不对（可能已被移出或换了房间），已退出房间，让队长重新邀请后再加入'
+        ? '成员令牌不对，已退出房间。队长换 IP 时本会自动轮换令牌；还进不去就在加入页点「换一个成员标识」再加入，或让队长把你移出后重新邀请'
         : '房间已不存在（队长已退出或重建房间），已退出房间';
     useAppStore.getState().setTeam(null);
     setEvents([]);
@@ -716,7 +804,7 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
           if (stopped) return;
           // 期间已切换房间：旧响应不盖新房间
           if (roomKeyRef.current !== roomKey) return;
-          applyPull(r, since === 0);
+          if (!applyPull(r, since === 0, roomKey)) return;
           setSyncLive(true);
           backoff = 1000;
         } catch (e) {
@@ -945,6 +1033,11 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
         }
         // 右键改派同样带上一位进度片段（同 publishTaskSnapshot）
         const st = reduceTeamEvents(eventsRef.current);
+        if (st.tasks.some((t) => t.status === 'done'
+          && d.publishSessionIds!.includes(t.childSessionId))) {
+          d.onPublishDone('任务已完成，不能改派');
+          return;
+        }
         const extras = st.tasks
           .filter((t) => d.publishSessionIds!.includes(t.childSessionId))
           .map((t) => handoverSession(t, st.memberSnapshots,
@@ -1266,18 +1359,53 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
         extra ? [extra] : []);
     }
   };
+  /** 发布快照耗时，push 前按最新事件流复检（0.4.17）：
+   * 期间任务完成/目标退出/接管对象上线时中止，不发
+   * 归约会忽略或抢活的事件还假报成功。 */
+  const freshTaskForPush = (taskId: string) => {
+    const st = reduceTeamEvents(eventsRef.current);
+    const team = useAppStore.getState().team;
+    const key = team
+      ? `${team.role}|${team.captainUrl ?? ''}|${team.code}` : '';
+    const roster = team && rosterRoomRef.current === key
+      ? (team.members ?? []) : st.members;
+    return { st, team, roster, task: st.tasks.find((t) => t.id === taskId) };
+  };
   const reassignTask = async (task: TeamTask, to: string) => {
     if (collab.dissolved) { s.showNotice('房间已解散，重新开房后才能操作'); return; }
     try {
       await publishTaskSnapshot(task);
+      const fresh = freshTaskForPush(task.id);
+      if (!fresh.task) throw new Error('任务已不在当前房间，改派中止');
+      if (fresh.st.dissolved) throw new Error('房间已解散，改派中止');
+      if (fresh.task.status === 'done') {
+        throw new Error('任务刚已完成，不能改派');
+      }
+      if (to !== CAPTAIN_ID && !fresh.roster.includes(to)) {
+        throw new Error('指派的队员已不在房间，改派中止，重新选人');
+      }
       await pushEvent('reassign', { taskId: task.id, assignee: to });
-      s.showNotice(`已改派给 ${displayName(collab.profiles, to)}，任务对话内容已同步`);
+      s.showNotice(`已改派给 ${displayName(fresh.st.profiles, to)}，任务对话内容已同步`);
     } catch (e) { setError(`改派没同步出去：${errText(e)}`); }
   };
   const takeoverTask = async (task: TeamTask) => {
     if (collab.dissolved) { s.showNotice('房间已解散，重新开房后才能操作'); return; }
     try {
       await publishTaskSnapshot(task);
+      const fresh = freshTaskForPush(task.id);
+      if (!fresh.task) throw new Error('任务已不在当前房间，接管中止');
+      if (fresh.st.dissolved) throw new Error('房间已解散，接管中止');
+      if (fresh.task.status === 'done') {
+        throw new Error('任务刚已完成，不用接管');
+      }
+      if (fresh.task.assignee !== task.assignee) {
+        throw new Error('任务指派刚已变化，接管中止，刷新后再看');
+      }
+      if (fresh.task.assignee && fresh.task.assignee !== CAPTAIN_ID
+        && isOnline(fresh.st.profiles, fresh.task.assignee,
+          Date.now(), clockOffsetRef.current)) {
+        throw new Error('队员刚已上线，接管中止，不抢活');
+      }
       await pushEvent('takeover', { taskId: task.id });
       s.showNotice('已接管离线队员的任务，指派改回队长');
     } catch (e) { setError(`接管没同步出去：${errText(e)}`); }
@@ -1403,6 +1531,8 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
   const refreshImpl = async () => {
     const team = useAppStore.getState().team;
     if (!team) return;
+    const keyAtCall =
+      `${team.role}|${team.captainUrl ?? ''}|${team.code}`;
     setError(null);
     try {
       const since = cursorRef.current;
@@ -1412,7 +1542,10 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
           captainUrl: team.captainUrl ?? '', code: team.code,
           since, memberId: team.memberId ?? 'member',
         });
-      applyPull(r, since === 0);
+      if (!applyPull(r, since === 0, keyAtCall)) {
+        s.showNotice('已切换房间，旧房同步结果已丢弃');
+        return;
+      }
       s.showNotice('已同步到最新');
     } catch (e) {
       setError(team.role === 'captain'
@@ -1472,6 +1605,16 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
       // 内容；发布失败中止分配，不发只有标题的任务。
       await publish(s.team.code, 'snapshot', false,
         [childId, parent?.id ?? ''].filter(Boolean));
+      // 发布后复检（0.4.17）：期间指派人退出/房间解散
+      // 不再发任务假报分派成功
+      {
+        const fresh = freshTaskForPush(taskId);
+        if (fresh.st.dissolved) throw new Error('房间已解散，分派中止');
+        if (assignee && assignee !== CAPTAIN_ID
+          && !fresh.roster.includes(assignee)) {
+          throw new Error('指派的队员已不在房间，分派中止，重新选人');
+        }
+      }
       await pushEvent('task', {
         taskId, title: sentTitle, assignee,
         parentSessionId: parent?.id ?? '',
@@ -1872,21 +2015,54 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
     }, '导入中…');
 
   const leave = () => {
-    void pushEvent('leave', {}).catch(() => { /* 队长机离线也允许本机退出 */ });
-    s.setTeam(null);
-    setEvents([]);
-    eventsRef.current = [];
-    cursorRef.current = 0;
-    roomKeyRef.current = '';
-    setPendingChat([]);
-    rosterRoomRef.current = '';
-    boundTaskIdsRef.current.clear();
-    autoSnapSigRef.current = '';
-    autoSnapCheapRef.current = '';
-    goneStreakRef.current = 0;
-    try { localStorage.removeItem(TEAM_SIDEBAR_KEY); localStorage.removeItem('memchain-team-dissolved'); } catch { /* 忽略 */ }
-    window.dispatchEvent(new CustomEvent(TEAM_SIDEBAR_EVENT, { detail: null }));
-    s.showNotice('已退出团队协作（本机记录已清除，已导入的对话保留）');
+    // await leave 落地再退本机（0.4.17）：旧版发完不等
+    // 就退，队长机没收到时成员占五排名额成幽灵、队长
+    // 退出删房失败也假报已退。带超时，失败保留房间态
+    // 与确认按钮重试；房间已不存在/已被移出视为已退。
+    void run(async () => {
+      try {
+        await Promise.race([
+          pushEvent('leave', {}),
+          new Promise<never>((_, reject) => setTimeout(
+            () => reject(new Error('等队长机确认超时')), 8_000)),
+        ]);
+      } catch (e) {
+        if (!api.teamGoneReason(e)) {
+          setError(`退出没同步到队长机：${errText(e)}。`
+            + '你还在房间里，确认同一 WiFi 后点「确认退出」重试。');
+          return;
+        }
+      }
+      s.setTeam(null);
+      setEvents([]);
+      eventsRef.current = [];
+      cursorRef.current = 0;
+      roomKeyRef.current = '';
+      setPendingChat([]);
+      rosterRoomRef.current = '';
+      boundTaskIdsRef.current.clear();
+      autoSnapSigRef.current = '';
+      autoSnapCheapRef.current = '';
+      goneStreakRef.current = 0;
+      setConfirmLeave(false);
+      try { localStorage.removeItem(TEAM_SIDEBAR_KEY); localStorage.removeItem('memchain-team-dissolved'); } catch { /* 忽略 */ }
+      window.dispatchEvent(new CustomEvent(TEAM_SIDEBAR_EVENT, { detail: null }));
+      s.showNotice('已退出团队协作（本机记录已清除，已导入的对话保留）');
+    }, '退出中…');
+  };
+
+  /** 换成员标识入口（令牌轮换也救不回时）：新标识进房
+   * 是新成员，旧任务指派不跟随，队长需重新分派。 */
+  const resetMemberId = () => {
+    const memberId = uid('member');
+    try { localStorage.setItem('memchain-team-member', memberId); }
+    catch { /* 本次会话 join 时仍会生成并保存 */ }
+    if (s.team?.role === 'member') {
+      s.setTeam({ ...s.team, memberId });
+    }
+    setError(null);
+    s.showNotice('已换新的成员标识，填队长机地址和房间码重新加入；'
+      + '旧任务指派不会跟随，队长需重新分派');
   };
 
   const pageHead = page ? (
@@ -2757,6 +2933,13 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
             className="btn primary" style={{ width: '100%' }} disabled={busy}
             onClick={() => void join()}
           >{busy ? busyLabel : '加入房间'}</button>
+          <p className="mp-intro" style={{ marginTop: 8 }}>
+            队长换了 IP 时令牌会自动轮换，不用换标识。
+            一直提示令牌不对（可能被移出/旧标识被占用）时：
+          </p>
+          <button className="btn-line" disabled={busy}
+            onClick={resetMemberId}>
+            换一个成员标识再加入</button>
         </>
       )}
         </section>

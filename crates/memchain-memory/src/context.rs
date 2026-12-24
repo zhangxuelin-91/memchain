@@ -121,9 +121,18 @@ pub fn pack_history(turns: &[HistoryTurn], budget_chars: usize) -> Vec<HistoryTu
             break;
         }
     }
-    // 早期区：只留提炼摘要，废话/低价值丢弃
-    let mut early: Vec<HistoryTurn> = Vec::new();
-    for t in &turns[..recent_from] {
+    // 早期区：只留提炼摘要，废话/低价值丢弃。
+    // 优先级标记：P0 决定（定版/拍板/必须/不要/纠正/突破）
+    // 压力下不先丢，丢弃顺序低优先在前、同级最旧在前。
+    let is_p0 = |text: &str| {
+        crate::contains_any(
+            text,
+            &["决定", "定版", "拍板", "以此为准", "必须", "不要", "不能",
+              "禁止", "规则", "纠正", "更正", "突破", "根因", "记住"],
+        )
+    };
+    let mut early: Vec<(bool, usize, HistoryTurn)> = Vec::new();
+    for (seq, t) in turns[..recent_from].iter().enumerate() {
         if split_sentences(&t.text)
             .iter()
             .all(|s| is_filler_sentence(s))
@@ -135,18 +144,30 @@ pub fn pack_history(turns: &[HistoryTurn], budget_chars: usize) -> Vec<HistoryTu
             continue;
         }
         let body: String = sum.body.chars().take(180).collect();
-        early.push(HistoryTurn {
-            role: t.role.clone(),
-            text: format!("（早期摘要）{body}"),
-        });
+        early.push((
+            is_p0(&t.text) || sum.breakthrough,
+            seq,
+            HistoryTurn {
+                role: t.role.clone(),
+                text: format!("（早期摘要）{body}"),
+            },
+        ));
     }
-    // 仍超预算：先丢最旧摘要，再截断次新原文为摘要
+    // 仍超预算：先丢低优先最旧摘要（P0 最后），再压缩原文
     let mut recent: Vec<HistoryTurn> = turns[recent_from..].to_vec();
-    let total_now = |e: &[HistoryTurn], r: &[HistoryTurn]| -> usize {
-        e.iter().chain(r.iter()).map(|t| chars(&t.text)).sum()
+    let total_now = |e: &[(bool, usize, HistoryTurn)], r: &[HistoryTurn]| -> usize {
+        e.iter().map(|(_, _, t)| chars(&t.text)).sum::<usize>()
+            + r.iter().map(|t| chars(&t.text)).sum::<usize>()
     };
-    while total_now(&early, &recent) > budget_chars && !early.is_empty() {
-        early.remove(0);
+    while total_now(&early, &recent) > budget_chars && early.iter().any(|(p0, _, _)| !p0) {
+        let victim = early
+            .iter()
+            .enumerate()
+            .filter(|(_, (p0, _, _))| !p0)
+            .min_by_key(|(_, (_, seq, _))| *seq)
+            .map(|(i, _)| i)
+            .unwrap();
+        early.remove(victim);
     }
     while total_now(&early, &recent) > budget_chars && recent.len() > 1 {
         // 最旧的原文压成摘要；压完还超就整条丢弃（最后一条不动）
@@ -154,14 +175,54 @@ pub fn pack_history(turns: &[HistoryTurn], budget_chars: usize) -> Vec<HistoryTu
         let sum = summarize_node(&t.text, &t.role);
         if sum.score >= 42 || sum.breakthrough || has_strong_signal(&t.text) {
             let body: String = sum.body.chars().take(180).collect();
-            early.push(HistoryTurn {
-                role: t.role,
-                text: format!("（早期摘要）{body}"),
-            });
+            let seq = early.iter().map(|(_, s, _)| *s).max().unwrap_or(0) + 1;
+            early.push((
+                is_p0(&t.text) || sum.breakthrough,
+                seq,
+                HistoryTurn {
+                    role: t.role,
+                    text: format!("（早期摘要）{body}"),
+                },
+            ));
+        }
+        // 压缩出的低优先摘要同样先丢，P0 不先丢
+        while total_now(&early, &recent) > budget_chars
+            && early.iter().any(|(p0, _, _)| !p0)
+        {
+            let victim = early
+                .iter()
+                .enumerate()
+                .filter(|(_, (p0, _, _))| !p0)
+                .min_by_key(|(_, (_, seq, _))| *seq)
+                .map(|(i, _)| i)
+                .unwrap();
+            early.remove(victim);
         }
     }
-    early.extend(recent);
-    early
+    // 只剩 P0 仍超：先截断 P0 摘要保决定句，不整条丢
+    while total_now(&early, &recent) > budget_chars {
+        let Some((idx, _)) = early
+            .iter()
+            .enumerate()
+            .max_by_key(|(_, (_, _, t))| chars(&t.text))
+        else {
+            break;
+        };
+        let cur = chars(&early[idx].2.text);
+        if cur <= 48 {
+            break;
+        }
+        let over = total_now(&early, &recent) - budget_chars;
+        let keep = cur.saturating_sub(over).max(48);
+        early[idx].2.text = early[idx].2.text.chars().take(keep).collect();
+        if keep >= cur {
+            break;
+        }
+    }
+    early.sort_by_key(|(_, seq, _)| *seq);
+    let mut out: Vec<HistoryTurn> = early.into_iter().map(|(_, _, t)| t).collect();
+    out.extend(recent);
+    out
 }
 
 #[cfg(test)]

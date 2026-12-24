@@ -86,6 +86,14 @@ pub struct TeamRooms {
     push_times: BTreeMap<String, VecDeque<i64>>,
 }
 
+/// 子任务保留上限（结构事件洪泛防护，0.4.17）：队员刷
+/// subtask 是结构事件、trim 最后才淘汰，不设上限能把
+/// 队长 task/transfer 挤出 1000 条窗口。每父任务/每创建者
+/// 只留最新若干条，超限最旧子任务先剪（其 task-status
+/// 随之无对象，与窗口裁剪同口径）。前端 merge 同数值。
+pub const MAX_SUBTASKS_PER_PARENT: usize = 40;
+pub const MAX_SUBTASKS_PER_MEMBER: usize = 80;
+
 /// 带限流的 push 结果：房不存在 / 被限流 / 已入列（seq,
 /// deduped）。core 据此回 404 / 429 / ok，不把限流冒充
 /// 房间不存在触发错码计数。
@@ -257,6 +265,30 @@ impl TeamRooms {
             .collect()
     }
 
+    /// push 前房间快照（落盘失败回滚用，0.4.17）：克隆
+    /// 整房（成员/令牌/黑名单/seq/事件），persist 失败时
+    /// restore_room_checkpoint 原样放回，事件与 kick/leave/
+    /// unban 副作用一起撤销，不留「内存已生效、重启消失」
+    /// 的半截状态。房不存在回 None。
+    pub fn room_checkpoint(&self, code: &str) -> Option<TeamRoom> {
+        self.rooms.get(code).cloned()
+    }
+
+    /// 回滚到 push 前快照：prev 为 None 表示 push 前无此房
+    /// （队长 leave 删房后回滚即把房放回，prev 有值；prev
+    /// 无值时删掉期间出现的同码房）。不走 restore 清洗：
+    /// 快照本就是注册表内的合法状态，原样恢复才等价。
+    pub fn restore_room_checkpoint(&mut self, code: &str, prev: Option<TeamRoom>) {
+        match prev {
+            Some(room) => {
+                self.rooms.insert(code.to_string(), room);
+            }
+            None => {
+                self.rooms.remove(code);
+            }
+        }
+    }
+
     /// 恢复一个持久化房间；同码已在内存时不覆盖（内存更新）。
     /// 回 true 表示真的恢复了。恢复时顺手剪掉已被新镜像取代
     /// 的旧快照事件（旧版落盘可能堆了多份 MB 级镜像）。
@@ -371,6 +403,10 @@ impl TeamRooms {
             payload_json: None,
             at: now,
         });
+        // join 本身不裁窗口（sidecar 口径），但结构事件剪枝
+        // 要跑：join/leave 反复进出不剪会以结构事件身份把
+        // task 挤出窗口（0.4.17，见 prune_superseded_snapshots）。
+        prune_superseded_snapshots(&mut room.events);
         Some(TeamJoinOutcome {
             members: room.members.clone(),
             seq,
@@ -568,59 +604,185 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-/// 剪掉已被取代的镜像/心跳事件：`snapshot`（队长镜像）、
-/// `member-snapshot`（队员镜像）、`profile`（20s 心跳）与
-/// `ready`（准备态，归约覆盖写、dissolve 清空、leave 删除，
-/// 只认每人最新一条与全量日志归约等价）每名成员只保留
-/// 最新一条——心跳不剪会以 15 条/分钟灌满 1000 条窗口，
-/// 约 66 分钟后任务/聊天事件被裁丢失；ready 刷屏同理。
-/// 归约口径本就只认最新镜像，旧份留着只有体积与裁剪风险。
+/// 剪掉已被取代的镜像/心跳/结构事件（0.4.17 结构洪泛
+/// 防护，前端 mergeTeamEvents 同口径同数值）：
+/// - `snapshot`/`member-snapshot`/`profile`/`ready` 每人最新
+///   （原口径，见下解散冻结例外）；
+/// - `join`/`leave` 每人只留最新 join、最新 leave 与
+///   最早一条 join（leave 去重键不随重入被剪）：
+///   反复进出刷结构事件挤 task。最早 join 保 isKnownMember
+///   在其后认领/改派时序里认人，最新一条定最终在册/退出
+///   与 departed 墓碑（最新是 leave 时墓碑在、profile 心跳
+///   置零语义在；最新是 join 时已重入、旧墓碑本就被 join
+///   清除）。解散期 leave 同样只认最新，与全量归约的最终
+///   名单/墓碑一致；
+/// - `announce` 只留队长最新一条（覆盖写），另保留解散前
+///   最新一条（解散期 announce 被冻结忽略，只留全局最新
+///   会把冻结公告换掉，同 profile 冻结口径）；非队长
+///   announce 归约本就忽略，直接剪；
+/// - `dissolve`/`reopen` 只留队长最新一对（各最新一条）：
+///   最终解散态由两者相对序定，dissolve 清 ready/转让的
+///   副作用由最新 dissolve 或其后 reopen 覆盖；非队长
+///   dissolve/reopen 归约忽略，直接剪；
+/// - `subtask` 每父任务 [`MAX_SUBTASKS_PER_PARENT`] 条、
+///   每创建者 [`MAX_SUBTASKS_PER_MEMBER`] 条，只留最新。
 /// 例外：解散前每人最新 profile 额外保留（解散期心跳只
 /// 更新 at、昵称冻结在解散前那份，只留全局最新会把冻结
 /// 昵称换成解散期改的名；前端 merge 同口径）。
 fn prune_superseded_snapshots(events: &mut Vec<TeamEvent>) {
     let mut keep_before_dissolve: Vec<usize> = Vec::new();
     {
-        let mut latest_profile: Vec<(Option<&str>, usize)> = Vec::new();
-        for (i, ev) in events.iter().enumerate() {
-            match ev.kind_json.as_str() {
-                "\"profile\"" => {
-                    let key = ev.member_id_json.as_deref();
-                    if let Some(slot) =
-                        latest_profile.iter_mut().find(|(k, _)| *k == key)
-                    {
-                        slot.1 = i;
-                    } else {
-                        latest_profile.push((key, i));
-                    }
-                }
-                "\"dissolve\"" => {
-                    for (_, idx) in &latest_profile {
-                        if !keep_before_dissolve.contains(idx) {
-                            keep_before_dissolve.push(*idx);
+        // 只认最新 dissolve 前的冻结份：每轮 dissolve 都
+        // 留一份时 announce+dissolve+reopen 循环照样洪泛
+        let last_dissolve = events.iter().rposition(|ev| {
+            ev.kind_json == "\"dissolve\""
+                && ev.member_id_json.as_deref() == Some("\"captain\"")
+        });
+        if let Some(last_dissolve) = last_dissolve {
+            let mut latest_profile: Vec<(Option<&str>, usize)> = Vec::new();
+            let mut latest_announce: Option<usize> = None;
+            for (i, ev) in events.iter().enumerate().take(last_dissolve) {
+                match ev.kind_json.as_str() {
+                    "\"profile\"" => {
+                        let key = ev.member_id_json.as_deref();
+                        if let Some(slot) =
+                            latest_profile.iter_mut().find(|(k, _)| *k == key)
+                        {
+                            slot.1 = i;
+                        } else {
+                            latest_profile.push((key, i));
                         }
                     }
+                    "\"announce\""
+                        if ev.member_id_json.as_deref()
+                            == Some("\"captain\"") =>
+                    {
+                        latest_announce = Some(i);
+                    }
+                    _ => {}
                 }
-                _ => {}
+            }
+            for (_, idx) in &latest_profile {
+                keep_before_dissolve.push(*idx);
+            }
+            if let Some(idx) = latest_announce {
+                keep_before_dissolve.push(idx);
             }
         }
     }
-    // 从新到旧扫：每种 (kind, member) 首见即最新，保留；
-    // 其余同键旧镜像删除。非镜像事件全保留。
+    // 每人最早 join：认人时序锚点（见函数头）
+    let mut first_join: Vec<usize> = Vec::new();
+    {
+        let mut seen_join: Vec<Option<&str>> = Vec::new();
+        for (i, ev) in events.iter().enumerate() {
+            if ev.kind_json == "\"join\""
+                && !seen_join.contains(&ev.member_id_json.as_deref())
+            {
+                seen_join.push(ev.member_id_json.as_deref());
+                first_join.push(i);
+            }
+        }
+    }
+    // 从新到旧扫：每种键首见即最新，保留；其余同键旧事件
+    // 删除。非受剪事件全保留。
     let mut seen: Vec<(&str, Option<&str>)> = Vec::new();
+    let mut subtask_by_parent: Vec<(String, usize)> = Vec::new();
+    let mut subtask_by_member: Vec<(Option<&str>, usize)> = Vec::new();
     let mut keep = vec![true; events.len()];
     for (i, ev) in events.iter().enumerate().rev() {
         let kind = ev.kind_json.as_str();
-        if kind != "\"snapshot\"" && kind != "\"member-snapshot\"" && kind != "\"profile\""
-            && kind != "\"ready\""
-        {
-            continue;
-        }
-        let key = (kind, ev.member_id_json.as_deref());
-        if seen.contains(&key) && !keep_before_dissolve.contains(&i) {
-            keep[i] = false;
-        } else {
-            seen.push(key);
+        let member = ev.member_id_json.as_deref();
+        match kind {
+            "\"snapshot\"" | "\"member-snapshot\"" | "\"profile\""
+            | "\"ready\"" => {
+                let key = (kind, member);
+                if seen.contains(&key) && !keep_before_dissolve.contains(&i) {
+                    keep[i] = false;
+                } else {
+                    seen.push(key);
+                }
+            }
+            "\"join\"" | "\"leave\"" => {
+                // 最新 join 与最新 leave 分开留：只留合并最新
+                // 时 leave 后重入会把 leave 事件剪掉，其
+                // clientEventId 去重键随之消失，旧 leave
+                // 网络重试被当新事件再踢人（dedup 副作用
+                // 防护失效）。每人至多最早 join+最新 join+
+                // 最新 leave，仍有界。
+                let key = (kind, member);
+                if seen.contains(&key) && !first_join.contains(&i) {
+                    keep[i] = false;
+                } else {
+                    seen.push(key);
+                }
+            }
+            "\"announce\"" => {
+                if member != Some("\"captain\"") {
+                    keep[i] = false;
+                } else {
+                    let key = (kind, member);
+                    if seen.contains(&key)
+                        && !keep_before_dissolve.contains(&i)
+                    {
+                        keep[i] = false;
+                    } else {
+                        seen.push(key);
+                    }
+                }
+            }
+            "\"dissolve\"" | "\"reopen\"" => {
+                if member != Some("\"captain\"") {
+                    keep[i] = false;
+                } else {
+                    let key = (kind, member);
+                    if seen.contains(&key) {
+                        keep[i] = false;
+                    } else {
+                        seen.push(key);
+                    }
+                }
+            }
+            "\"subtask\"" => {
+                let parent = ev
+                    .payload_json
+                    .as_deref()
+                    .and_then(|raw| {
+                        serde_json::from_str::<serde_json::Value>(raw).ok()
+                    })
+                    .and_then(|v| {
+                        v.get("parentTaskId")
+                            .and_then(|x| x.as_str())
+                            .map(|x| x.trim().to_string())
+                    })
+                    .unwrap_or_default();
+                let by_parent = subtask_by_parent
+                    .iter()
+                    .find(|(k, _)| *k == parent)
+                    .map(|(_, n)| *n)
+                    .unwrap_or(0);
+                let by_member = subtask_by_member
+                    .iter()
+                    .find(|(k, _)| *k == member)
+                    .map(|(_, n)| *n)
+                    .unwrap_or(0);
+                if by_parent >= MAX_SUBTASKS_PER_PARENT
+                    || by_member >= MAX_SUBTASKS_PER_MEMBER
+                {
+                    keep[i] = false;
+                } else {
+                    match subtask_by_parent.iter_mut().find(|(k, _)| *k == parent)
+                    {
+                        Some(slot) => slot.1 += 1,
+                        None => subtask_by_parent.push((parent, 1)),
+                    }
+                    match subtask_by_member.iter_mut().find(|(k, _)| *k == member)
+                    {
+                        Some(slot) => slot.1 += 1,
+                        None => subtask_by_member.push((member, 1)),
+                    }
+                }
+            }
+            _ => {}
         }
     }
     let mut idx = 0;
@@ -1179,5 +1341,92 @@ mod tests {
         let profiles: Vec<_> = out.events.iter()
             .filter(|e| e.kind_json == "\"profile\"").collect();
         assert_eq!(profiles.len(), 2, "解散前 profile 与最新心跳都保留");
+    }
+
+    #[test]
+    fn structural_flood_pruned_task_survives() {
+        // join/leave/announce/dissolve/reopen/subtask 洪泛
+        // 不挤 task（0.4.17）：每人 join/leave 只留最新+
+        // 最早 join、announce 最新、dissolve/reopen 最新对、
+        // subtask 每父/每人上限
+        let mut rooms = TeamRooms::new();
+        let code = rooms.create(91, 1_000);
+        rooms.join(&code, "m1", 1_000).unwrap();
+        rooms.push(&code, "\"task\"".into(), Some("\"captain\"".into()),
+            Some("{\"taskId\":\"t1\",\"title\":\"活\",\"assignee\":\"m1\"}".into()), 1_100).unwrap();
+        for i in 0..300 {
+            rooms.push(&code, "\"leave\"".into(), Some("\"m1\"".into()),
+                Some("{}".into()), 2_000 + i).unwrap();
+            rooms.remove_member(&code, "m1");
+            rooms.join(&code, "m1", 3_000 + i).unwrap();
+        }
+        for i in 0..100 {
+            rooms.push(&code, "\"announce\"".into(), Some("\"captain\"".into()),
+                Some(format!("{{\"text\":\"公告{i}\"}}")), 4_000 + i).unwrap();
+            rooms.push(&code, "\"dissolve\"".into(), Some("\"captain\"".into()),
+                None, 5_000 + i).unwrap();
+            rooms.push(&code, "\"reopen\"".into(), Some("\"captain\"".into()),
+                None, 6_000 + i).unwrap();
+        }
+        for i in 0..200 {
+            rooms.push(&code, "\"subtask\"".into(), Some("\"m1\"".into()),
+                Some(format!(
+                    "{{\"subId\":\"s{i}\",\"parentTaskId\":\"t1\",\"title\":\"子{i}\"}}")),
+                7_000 + i).unwrap();
+        }
+        let out = rooms.pull(&code, 0.0).unwrap();
+        let count = |kind: &str| out.events.iter()
+            .filter(|e| e.kind_json == format!("\"{kind}\"")).count();
+        assert!(out.events.iter().any(|e| e.kind_json == "\"task\""),
+            "结构洪泛不挤任务");
+        assert_eq!(count("join"), 2, "最早 join + 最新 join");
+        assert_eq!(count("leave"), 1, "最新 leave 保留去重键");
+        assert_eq!(count("announce"), 1, "公告只留最新");
+        assert_eq!(count("dissolve"), 1);
+        assert_eq!(count("reopen"), 1);
+        assert_eq!(count("subtask"), MAX_SUBTASKS_PER_PARENT,
+            "subtask 每父上限");
+        assert!(out.events.len() < 60, "事件窗不被结构洪泛占满: {}", out.events.len());
+        // 最终 leave 保留墓碑：退出后最新 join/leave 是 leave
+        rooms.push(&code, "\"leave\"".into(), Some("\"m1\"".into()),
+            Some("{}".into()), 9_000).unwrap();
+        rooms.remove_member(&code, "m1");
+        let out = rooms.pull(&code, 0.0).unwrap();
+        let kinds: Vec<&str> = out.events.iter()
+            .filter(|e| matches!(e.kind_json.as_str(), "\"join\"" | "\"leave\""))
+            .map(|e| e.kind_json.as_str()).collect();
+        assert_eq!(kinds, ["\"join\"", "\"join\"", "\"leave\""],
+            "最早/最新 join + 最新 leave 墓碑");
+        assert!(out.members.is_empty());
+    }
+
+    #[test]
+    fn room_checkpoint_rollback_restores_side_effects() {
+        // push 落盘失败回滚口径：事件+kick/leave 副作用
+        // 一起撤销（0.4.17）
+        let mut rooms = TeamRooms::new();
+        let code = rooms.create(92, 1_000);
+        rooms.join(&code, "m1", 1_100).unwrap();
+        rooms.set_token_hash(&code, "m1", "hash-a".into());
+        let prev = rooms.room_checkpoint(&code);
+        rooms.push(&code, "\"kick\"".into(), Some("\"captain\"".into()),
+            Some("{\"memberId\":\"m1\"}".into()), 1_200).unwrap();
+        rooms.ban_member(&code, "m1");
+        assert!(rooms.is_banned(&code, "m1"));
+        rooms.restore_room_checkpoint(&code, prev);
+        assert!(rooms.is_member(&code, "m1"), "回滚恢复成员");
+        assert!(!rooms.is_banned(&code, "m1"), "回滚撤销黑名单");
+        assert!(rooms.authorize_member(&code, "m1", "hash-a"),
+            "回滚恢复令牌哈希");
+        let out = rooms.pull(&code, 0.0).unwrap();
+        assert_eq!(out.seq, 1, "回滚 seq 与事件");
+        assert_eq!(out.events.len(), 1);
+        // 队长 leave 删房后回滚把房放回
+        let prev = rooms.room_checkpoint(&code);
+        rooms.remove_room(&code);
+        assert!(!rooms.contains(&code));
+        rooms.restore_room_checkpoint(&code, prev);
+        assert!(rooms.contains(&code));
+        assert!(rooms.room_checkpoint("000000").is_none());
     }
 }

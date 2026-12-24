@@ -9,7 +9,8 @@ use std::sync::Arc;
 
 use crate::doc::{doc_entry_cached, DocEntry};
 use crate::query::{
-    canon_attr, has_draft_marker, has_phase_suffix, has_subunit_suffix, in_syn_table, parse_query,
+    canon_attr_group, has_draft_marker, has_phase_suffix, has_subunit_suffix,
+    in_syn_table, parse_query,
 };
 use crate::text::{cosine, embed_local, norm_text, tokenize};
 use crate::{contains_any, is_js_space, js_len, round3};
@@ -168,53 +169,71 @@ struct CohortItem {
     /// 问句/草案/假设/暂定等未确认表述：不许取代已确认值。
     tentative: bool,
     /// 正文带更新表述（改为/以此为准…）：同毫秒批量提炼时
-    /// created 分不出新旧，更新版靠它胜出，不看传入顺序。
+    /// created 分不出新旧，更新版靠它胜出。
     update_marker: bool,
+    /// 传入序（节点序*1000+句内对序）：同毫秒平述更新无
+    /// 更新标记时靠传入序/句序定新旧，后者胜出。
+    seq: usize,
 }
 
-/// 更新表述标记：出现即表明本节点是同事实的更新版。
-fn has_update_marker(body: &str) -> bool {
-    contains_any(
-        body,
-        &[
-            "改为",
-            "改成",
-            "改到",
-            "调到",
-            "推迟到",
-            "提前到",
-            "换成",
-            "更新为",
-            "调整为",
-            "以此为准",
-            "最新决定",
-            "重新定",
-            "改定",
-            "恢复为",
-            "恢复到",
-            "改回",
-            "调回",
-            "换回",
-            "降回",
-            "回到",
-        ],
-    )
-}
-
-/// 主体别名归一：青岚计划/青岚项目/青岚 是同一主体，
-/// 时序分组不归一则别名旧版与全称新版各成一组、旧版胜出
-/// （审计缺陷 5）。只剥通用后缀且词干 ≥2 字。
-fn canon_subject(subject: &str) -> &str {
-    let mut s = subject.trim();
-    for suf in ["计划", "项目", "系统", "平台", "工程", "方案", "课题", "行动"] {
-        if let Some(stem) = s.strip_suffix(suf) {
-            if js_len(stem) >= 2 {
-                s = stem;
+/// 主体类别：同类别名才合并（青岚计划/青岚项目同组），
+/// 跨类别不合并（青岚系统/青岚计划是不同主体，旧版剥后缀
+/// 全归词干同组互相取代，审计 0.4.17）。
+fn subject_class(subject: &str) -> Option<(&'static str, &str)> {
+    for (class, suffixes) in [
+        ("项", &["计划", "项目", "工程", "课题", "行动"][..]),
+        ("系", &["系统", "平台"][..]),
+        ("案", &["方案"][..]),
+    ] {
+        for suf in suffixes {
+            if let Some(stem) = subject.strip_suffix(suf) {
+                if js_len(stem) >= 2 {
+                    return Some((class, stem));
+                }
             }
-            break;
         }
     }
-    s
+    None
+}
+
+/// 主体词干（查询匹配/展示用，可截断；分组键不用它）。
+fn subject_stem(subject: &str) -> &str {
+    match subject_class(subject.trim()) {
+        Some((_, stem)) => stem,
+        None => subject.trim(),
+    }
+}
+
+/// 主体分组键：类别 + 词干展示 + 全串哈希。长主体只差头部
+/// 时哈希不同不撞组；同类别名（计划/项目）词干同则同键——
+/// 哈希取词干而非全串，否则别名不合并。无类别主体用全串。
+fn subject_group_key(subject: &str) -> String {
+    let s = subject.trim();
+    let (class, stem) = match subject_class(s) {
+        Some((c, stem)) => (c, stem),
+        None => ("", s),
+    };
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in stem.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    let display: String = stem.chars().take(12).collect();
+    format!("{class}:{display}#{h:016x}")
+}
+
+/// 两主体是否可为同一主体：分组键同，或一方是裸词干
+/// （青岚 vs 青岚计划）；跨类别全称（青岚系统 vs 青岚计划）否。
+fn subjects_compatible(a: &str, b: &str) -> bool {
+    if subject_group_key(a) == subject_group_key(b) {
+        return true;
+    }
+    let (ca, cb) = (subject_class(a.trim()), subject_class(b.trim()));
+    match (ca, cb) {
+        (None, Some((_, stem))) => a.trim() == stem,
+        (Some((_, stem)), None) => b.trim() == stem,
+        _ => false,
+    }
 }
 
 struct Corpus {
@@ -225,8 +244,54 @@ struct Corpus {
     avg_len_legacy: f64,
     /// 时序冲突分组：subject|attr -> 同一事实的新旧版本列表。
     cohorts: HashMap<String, Vec<CohortItem>>,
+    /// 裸词干 -> 类别分组键集（裸主体归组解析，build/查共用）。
+    stem_groups: HashMap<String, HashSet<String>>,
     by_id: HashMap<String, usize>,
     children_of: HashMap<String, Vec<String>>,
+}
+
+/// 查询是否提到该主体：全称命中，或裸词干命中；词干后带
+/// 异类别后缀（问青岚系统）不算提到青岚计划。
+fn query_mentions_subject(clean: &str, subject: &str) -> bool {
+    if clean.contains(subject) {
+        return true;
+    }
+    let stem = subject_stem(subject);
+    if js_len(stem) < 2 || !clean.contains(stem) {
+        return false;
+    }
+    let my_class = subject_class(subject.trim()).map(|(c, _)| c);
+    for (at, _) in clean.match_indices(stem) {
+        let after = &clean[at + stem.len()..];
+        let mut matched_class = None;
+        for suf in ["计划", "项目", "工程", "课题", "行动", "系统", "平台", "方案"] {
+            if after.starts_with(suf) {
+                matched_class = subject_class(&format!("{stem}{suf}")).map(|(c, _)| c);
+                break;
+            }
+        }
+        match (my_class, matched_class) {
+            (_, None) => return true,          // 裸词干提及
+            (None, Some(_)) => return true,    // 主体本身裸词干
+            (Some(a), Some(b)) if a == b => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+fn resolve_subject_key_with(
+    subject: &str,
+    groups_by_stem: &HashMap<String, HashSet<String>>,
+) -> String {
+    if subject_class(subject.trim()).is_none() {
+        if let Some(groups) = groups_by_stem.get(subject.trim()) {
+            if groups.len() == 1 {
+                return groups.iter().next().unwrap().clone();
+            }
+        }
+    }
+    subject_group_key(subject)
 }
 
 fn build_corpus(nodes: &[Node], mode: SearchMode) -> Corpus {
@@ -258,38 +323,63 @@ fn build_corpus(nodes: &[Node], mode: SearchMode) -> Corpus {
     // 时自成一组，不许误取代任一主体；双方都无主体同组互比。
     let mut subjectless: HashMap<String, Vec<CohortItem>> = HashMap::new();
     let mut subjects_by_attr: HashMap<String, HashSet<String>> = HashMap::new();
-    for (n, e) in nodes.iter().zip(entries.iter()) {
+    // 裸词干主体（青岚）归组：语料里同词干只有一个类别组时
+    // 并入该组；多类别并存（青岚计划+青岚系统）时自成一组，
+    // 不许猜它指哪一个。
+    let mut groups_by_stem: HashMap<String, HashSet<String>> = HashMap::new();
+    if mode != SearchMode::Bm25 {
+        for e in &entries {
+            for p in &e.pairs {
+                if subject_class(p.subject.trim()).is_some() {
+                    groups_by_stem
+                        .entry(subject_stem(&p.subject).to_string())
+                        .or_default()
+                        .insert(subject_group_key(&p.subject));
+                }
+            }
+        }
+    }
+    let resolve_subject_key = |subject: &str| -> String {
+        resolve_subject_key_with(subject, &groups_by_stem)
+    };
+    for (node_idx, (n, e)) in nodes.iter().zip(entries.iter()).enumerate() {
         if mode == SearchMode::Bm25 {
             break; // 时序分组只有 hybrid 用
         }
-        for p in &e.pairs {
+        // 定版/以此为准/已确认豁免草案标题与软 tentative：
+        // 草案标题的定版更新不许被 tentative 永久压住
+        let finalized = crate::has_final_assertion(&n.body)
+            || crate::has_final_assertion(&n.title);
+        for (pair_idx, p) in e.pairs.iter().enumerate() {
             let item = CohortItem {
                 id: n.id.clone(),
                 value: crate::doc::canon_value(&p.value),
                 created: n.created,
-                tentative: p.tentative
-                    || has_draft_marker(&p.subject)
-                    || has_draft_marker(&n.title)
-                    || has_draft_marker(&n.kind),
-                update_marker: has_update_marker(&n.body),
+                tentative: p.hard_tentative
+                    || (!finalized
+                        && (p.tentative
+                            || has_draft_marker(&p.subject)
+                            || has_draft_marker(&n.title)
+                            || has_draft_marker(&n.kind))),
+                update_marker: crate::has_update_marker(&n.body),
+                seq: node_idx * 1000 + pair_idx,
             };
             if p.subject.is_empty() || js_len(&p.subject) < 2 {
                 subjectless
-                    .entry(canon_attr(&p.attr).to_string())
+                    .entry(canon_attr_group(&p.attr).to_string())
                     .or_default()
                     .push(item);
                 continue;
             }
-            // 属性按同义词归一分组：旧版写「预算」、新版写「经费」
-            // 是同一事实，不归一则两组各只有一个值、时序取代永不
-            // 触发，旧版靠词面重复压过新版（审计实测）。
-            let subject = canon_subject(&p.subject).to_string();
+            // 属性按窄同义归一分组：预算/经费同组，人数/规模、
+            // 时间/日期、预算/费用异属性不并组互相取代。
+            let subject = resolve_subject_key(&p.subject);
             subjects_by_attr
-                .entry(canon_attr(&p.attr).to_string())
+                .entry(canon_attr_group(&p.attr).to_string())
                 .or_default()
                 .insert(subject.clone());
             cohorts
-                .entry(format!("{}|{}", subject, canon_attr(&p.attr)))
+                .entry(format!("{}|{}", subject, canon_attr_group(&p.attr)))
                 .or_default()
                 .push(item);
         }
@@ -303,15 +393,11 @@ fn build_corpus(nodes: &[Node], mode: SearchMode) -> Corpus {
         };
         cohorts.entry(key).or_default().extend(items);
     }
+    // 同毫秒平述更新靠传入序/句序定新旧，冲突组不因无时间差
+    // 无更新标记就整组丢弃（旧版最新版不标 latest、旧版不降权）
     cohorts.retain(|_, list| {
         let values: HashSet<&str> = list.iter().map(|x| x.value.as_str()).collect();
-        let times: Vec<i64> = list.iter().map(|x| x.created).collect();
-        // 同毫秒也要能分新旧：有更新表述的一方即新版
         values.len() >= 2
-            && (times.iter().max() != times.iter().min()
-                || list.iter().any(|x| x.update_marker)
-                || list.iter().any(|x| x.tentative)
-                    && list.iter().any(|x| !x.tentative))
     });
     // by_id/children_of 只有 hybrid 因果链扩张用，bm25 跳过
     let by_id: HashMap<String, usize> = if mode == SearchMode::Bm25 {
@@ -352,6 +438,7 @@ fn build_corpus(nodes: &[Node], mode: SearchMode) -> Corpus {
         df,
         df_legacy,
         cohorts,
+        stem_groups: groups_by_stem,
         by_id,
         children_of,
     }
@@ -407,7 +494,7 @@ fn mistake_signals(m: &Mistake) -> (Vec<String>, Vec<String>) {
     let correct_pairs = crate::doc::extract_pairs(&m.correct);
     for wp in crate::doc::extract_pairs(&m.wrong) {
         let same_in_correct = correct_pairs.iter().any(|cp| {
-            canon_attr(&cp.attr) == canon_attr(&wp.attr)
+            canon_attr_group(&cp.attr) == canon_attr_group(&wp.attr)
                 && crate::doc::canon_value(&cp.value) == crate::doc::canon_value(&wp.value)
         });
         if !same_in_correct && js_len(&wp.value) >= 2 && !m.correct.contains(&wp.value)
@@ -566,7 +653,7 @@ fn apply_mistakes_inner(
         }
         if preps[next].wrong_pairs.iter().any(|wp| {
             preps[from].correct_pairs.iter().any(|c| {
-                canon_attr(&c.attr) == canon_attr(&wp.attr)
+                canon_attr_group(&c.attr) == canon_attr_group(&wp.attr)
                     && crate::doc::canon_value(&c.value) == crate::doc::canon_value(&wp.value)
             })
         }) {
@@ -669,7 +756,7 @@ fn apply_mistakes_inner(
             // 无槽位时整句/高重合兜底。被否定提及（不是李四）不算。
             let pair_wrong = wrong_pairs.iter().any(|wp| {
                 !correct_pairs.iter().any(|cp| {
-                    canon_attr(&cp.attr) == canon_attr(&wp.attr)
+                    canon_attr_group(&cp.attr) == canon_attr_group(&wp.attr)
                         && crate::doc::canon_value(&cp.value)
                             == crate::doc::canon_value(&wp.value)
                 }) && !negated_in(body, &wp.value)
@@ -679,8 +766,8 @@ fn apply_mistakes_inner(
                         // 主体误拦；任一方无主体才按全局纠正处理。
                         !(js_len(&wp.subject) >= 2
                             && js_len(&bp.subject) >= 2
-                            && canon_subject(&wp.subject) != canon_subject(&bp.subject))
-                            && canon_attr(&bp.attr) == canon_attr(&wp.attr)
+                            && !subjects_compatible(&wp.subject, &bp.subject))
+                            && canon_attr_group(&bp.attr) == canon_attr_group(&wp.attr)
                             && (bp.value == wp.value
                                 || bp.value.starts_with(&wp.value)
                                 || crate::doc::canon_value(&bp.value)
@@ -693,15 +780,14 @@ fn apply_mistakes_inner(
             let subject_conflict = wrong_pairs.iter().any(|wp| {
                 js_len(&wp.subject) >= 2
                     && hp.body_pairs.iter().any(|bp| {
-                        canon_attr(&bp.attr) == canon_attr(&wp.attr)
+                        canon_attr_group(&bp.attr) == canon_attr_group(&wp.attr)
                             && js_len(&bp.subject) >= 2
-                            && canon_subject(&bp.subject) != canon_subject(&wp.subject)
+                            && !subjects_compatible(&bp.subject, &wp.subject)
                     })
                     && !hp.body_pairs.iter().any(|bp| {
-                        canon_attr(&bp.attr) == canon_attr(&wp.attr)
+                        canon_attr_group(&bp.attr) == canon_attr_group(&wp.attr)
                             && (js_len(&bp.subject) < 2
-                                || canon_subject(&bp.subject)
-                                    == canon_subject(&wp.subject))
+                                || subjects_compatible(&bp.subject, &wp.subject))
                     })
             });
             let contains_wrong = if subject_conflict {
@@ -817,6 +903,7 @@ fn apply_mistakes_inner(
 /// （审计实测误判 oldest）。
 fn is_historical_query(q: &str) -> bool {
     [
+        "上一版", "改之前", "上一次", "上次", "上回", "先前", "此前", "旧值",
         "原来", "最初", "旧版", "旧的", "历史", "曾经", "以前", "原先",
     ]
     .iter()
@@ -828,9 +915,12 @@ fn is_historical_query(q: &str) -> bool {
             // （旧版作废/以前的不要了，现在多少）都不是查
             // 历史；旧版只看标记前，这类问法误判 oldest
             // 把作废旧值当答案放大。
-            !["不要", "不是", "不用", "别用", "别看", "勿用", "非"]
-                .iter()
-                .any(|neg| before.ends_with(neg))
+            // 上次说的/定的…现在多少是续聊查现值，不是查历史
+            !((marker == &"上次" || marker == &"上回" || marker == &"上一次")
+                && (q.contains("现在") || q.contains("目前") || q.contains("如今")))
+                && !["不要", "不是", "不用", "别用", "别看", "勿用", "非"]
+                    .iter()
+                    .any(|neg| before.ends_with(neg))
                 && !{
                     // 标记所在小句（逗号前）里带作废/不要：
                     // 「旧版预算作废了，…」「以前的预算不要了，…」
@@ -862,20 +952,29 @@ fn cohort_winner<'a>(
         list.iter().collect()
     };
     pool.into_iter().reduce(|a, x| {
+        // 同刻：更新标记定新旧；都无标记的平述更新靠传入序/
+        // 句序（后传入/后句为新版），历史问法取最早传入者
+        // 同值重复的胜者身份按 id 定死（结果不随传入序漂移）；
+        // 异值平述才靠传入序定新旧
+        let seq_tie = if x.value == a.value {
+            x.id < a.id
+        } else if historical {
+            x.seq < a.seq
+        } else {
+            x.seq > a.seq
+        };
         let x_wins = if historical {
             x.created < a.created
                 || (x.created == a.created && !x.update_marker && a.update_marker)
-                // 同刻同标记确定性 tie-break（id 小者），
-                // 胜者不许随传入顺序漂移
                 || (x.created == a.created
                     && x.update_marker == a.update_marker
-                    && x.id < a.id)
+                    && seq_tie)
         } else {
             x.created > a.created
                 || (x.created == a.created && x.update_marker && !a.update_marker)
                 || (x.created == a.created
                     && x.update_marker == a.update_marker
-                    && x.id < a.id)
+                    && seq_tie)
         };
         if x_wins {
             x
@@ -897,8 +996,21 @@ fn superseded_ids(corpus: &Corpus) -> HashSet<String> {
     let mut out = HashSet::new();
     for list in corpus.cohorts.values() {
         if let Some(winner) = cohort_winner(list, false, false) {
+            // 胜者值集（共同负责人多值）：任一值在集内不失效
+            let winner_values: HashSet<&str> = list
+                .iter()
+                .filter(|x| x.id == winner.id && x.created == winner.created)
+                .map(|x| x.value.as_str())
+                .collect();
+            // 节点在本组有任一现值就不整节点失效
+            let mut current_ids: HashSet<&str> = HashSet::new();
             for item in list {
-                if item.id != winner.id && item.value != winner.value {
+                if winner_values.contains(item.value.as_str()) {
+                    current_ids.insert(item.id.as_str());
+                }
+            }
+            for item in list {
+                if item.id != winner.id && !current_ids.contains(item.id.as_str()) {
                     out.insert(item.id.clone());
                 }
             }
@@ -1030,7 +1142,7 @@ pub fn search_memory(
             })
             .collect();
         let q_vec_local = embed_local(&pq.clean, 256);
-        let query_canon: HashSet<&str> = pq.phrases.iter().map(|p| canon_attr(p)).collect();
+        let query_canon: HashSet<&str> = pq.phrases.iter().map(|p| canon_attr_group(p)).collect();
         // 用户明问草案/假设时才让未确认值胜出；否则草案让位已确认
         let seek_tentative = contains_any(
             &q,
@@ -1165,13 +1277,16 @@ pub fn search_memory(
                 let mut joint = 0.0f64;
                 let (mut draft_subject, mut phase_subject) = (false, false);
                 let (mut subject_exact, mut subject_mismatch) = (false, false);
+                let finalized = crate::has_final_assertion(&n.body)
+                    || crate::has_final_assertion(&n.title);
                 for p in &e.pairs {
-                    if p.tentative && !seek_tentative {
+                    if p.tentative && !seek_tentative && !finalized {
                         draft_subject = true;
                     }
                     if !p.subject.is_empty()
                         && has_draft_marker(&p.subject)
                         && !has_draft_marker(&q)
+                        && !finalized
                     {
                         draft_subject = true;
                     }
@@ -1202,7 +1317,7 @@ pub fn search_memory(
                             }
                         }
                     }
-                    let attr_hit = query_canon.contains(canon_attr(&p.attr))
+                    let attr_hit = query_canon.contains(canon_attr_group(&p.attr))
                         || (!in_syn_table(&p.attr)
                             && pq
                                 .phrases
@@ -1277,10 +1392,7 @@ pub fn search_memory(
                 let mut queried_current = false;
                 for p in &e.pairs {
                     let subjectless = js_len(&p.subject) < 2;
-                    if !subjectless
-                        && !(pq.clean.contains(&p.subject)
-                            || pq.clean.contains(canon_subject(&p.subject)))
-                    {
+                    if !subjectless && !query_mentions_subject(&pq.clean, &p.subject) {
                         continue;
                     }
                     let attr_hit = pq.phrases.iter().any(|ph| ph == &p.attr)
@@ -1296,7 +1408,7 @@ pub fn search_memory(
                     // 多主体时自成 |attr 组——查询明问某主体时
                     // 无主体组不许标 latest 抢答
                     let list = if subjectless {
-                        let suffix = format!("|{}", canon_attr(&p.attr));
+                        let suffix = format!("|{}", canon_attr_group(&p.attr));
                         let mut keys: Vec<&String> = corpus
                             .cohorts
                             .keys()
@@ -1313,11 +1425,22 @@ pub fn search_memory(
                             Some(k) => corpus.cohorts.get(*k),
                             None => {
                                 let asks_subject = corpus.cohorts.keys().any(|k| {
+                                    // 分组键 类别:词干展示#哈希|属性：
+                                    // 查询提到词干展示即明问某主体
+                                    let stem_disp = k
+                                        .split('|')
+                                        .next()
+                                        .unwrap_or("")
+                                        .split(':')
+                                        .nth(1)
+                                        .unwrap_or("")
+                                        .split('#')
+                                        .next()
+                                        .unwrap_or("");
                                     k.ends_with(&suffix)
                                         && !k.starts_with('|')
-                                        && pq.clean.contains(
-                                            k.split('|').next().unwrap_or(""),
-                                        )
+                                        && js_len(stem_disp) >= 2
+                                        && pq.clean.contains(stem_disp)
                                 });
                                 if asks_subject {
                                     None
@@ -1329,8 +1452,8 @@ pub fn search_memory(
                     } else {
                         let key = format!(
                             "{}|{}",
-                            canon_subject(&p.subject),
-                            canon_attr(&p.attr)
+                            resolve_subject_key_with(&p.subject, &corpus.stem_groups),
+                            canon_attr_group(&p.attr)
                         );
                         corpus.cohorts.get(&key)
                     };
@@ -1345,25 +1468,36 @@ pub fn search_memory(
                     };
                     let winner = cohort_winner(list, historical, seek_tentative);
                     if let Some(winner) = winner {
+                        // 胜者值集：共同负责人多值同为现值
+                        let winner_values: HashSet<&str> = list
+                            .iter()
+                            .filter(|x| x.id == winner.id && x.created == winner.created)
+                            .map(|x| x.value.as_str())
+                            .collect();
                         if winner.id == n.id
-                            && crate::doc::canon_value(&p.value) == winner.value
+                            && winner_values
+                                .contains(crate::doc::canon_value(&p.value).as_str())
                         {
                             temporal =
                                 Some(if historical { "oldest" } else { "latest" });
                             break;
-                        } else if crate::doc::canon_value(&p.value) == winner.value {
-                            // 同值异写（1000元用于采购/一千元 vs 1000元）
-                            // 不是旧版，不标 superseded 不降权
+                        } else if winner_values
+                            .contains(crate::doc::canon_value(&p.value).as_str())
+                        {
+                            // 同值异写/共同值不是旧版，不标 superseded
                             queried_current = true;
                             continue;
                         } else if winner.id != n.id {
+                            // 不立即 break：同节点另一对可能是现值
+                            // （共同负责人/多事实），扫完再定
                             temporal = Some("superseded");
-                            break;
+                            continue;
                         }
-                        // 本节点另一对是胜者（同节点确认+草案并存）：
-                        // 继续看其余对，不整节点误标
                         queried_current = true;
                     }
+                }
+                if temporal == Some("superseded") && queried_current {
+                    temporal = None;
                 }
                 match temporal {
                     Some("latest") | Some("oldest") => rank *= 1.9,
@@ -1534,21 +1668,39 @@ pub fn search_memory(
                     return None;
                 }
                 let shared: Vec<&String> = keys_all[from].intersection(&keys_all[to]).collect();
-                let has_substantive = shared.iter().any(|k| !is_generic_intent_key(k));
-                let has_rare_substantive = shared
+                // 变体去重：青岚计划/青岚、Tauri/tauri 是同一键，
+                // 不双计因子与解释链（保留最长/全称形态）
+                let variant_root = |k: &str| -> String {
+                    let lower = k.to_lowercase();
+                    subject_stem(&lower).to_string()
+                };
+                let mut by_root: HashMap<String, String> = HashMap::new();
+                for k in &shared {
+                    let root = variant_root(k);
+                    match by_root.get(&root) {
+                        Some(prev) if prev.chars().count() >= k.chars().count() => {}
+                        _ => {
+                            by_root.insert(root, (*k).clone());
+                        }
+                    }
+                }
+                let mut shared_keys: Vec<String> = by_root.values().cloned().collect();
+                shared_keys.sort();
+                let dedup_len = shared_keys.len();
+                let has_substantive =
+                    shared_keys.iter().any(|k| !is_generic_intent_key(k));
+                let has_rare_substantive = shared_keys
                     .iter()
                     .any(|k| !is_generic_intent_key(k) && !is_hub(k));
                 let to_is_parent = nodes[from].parent.as_deref() == Some(nodes[to].id.as_str());
                 let to_is_child = nodes[to].parent.as_deref() == Some(nodes[from].id.as_str());
-                let mut shared_keys: Vec<String> = shared.iter().map(|k| (*k).clone()).collect();
-                shared_keys.sort();
                 if (to_is_parent || to_is_child) && has_substantive {
                     shared_keys.push(if to_is_parent { "父链" } else { "子链" }.to_string());
-                    let factor = (0.16 * shared.len() as f64).clamp(0.30, 0.5);
+                    let factor = (0.16 * dedup_len as f64).clamp(0.30, 0.5);
                     return Some((factor, shared_keys));
                 }
-                if shared.len() >= 2 && has_rare_substantive {
-                    let factor = (0.16 * shared.len() as f64).min(0.5);
+                if dedup_len >= 2 && has_rare_substantive {
+                    let factor = (0.16 * dedup_len as f64).min(0.5);
                     return Some((factor, shared_keys));
                 }
                 None
@@ -1657,8 +1809,17 @@ pub fn search_memory(
                 }
             }
             extra.sort_by(cmp_hits);
-            // 图邻居保留名额至多 limit/4 且不打乱 MMR 直接命中顺序
-            extra.truncate((limit / 4).clamp(1, 4));
+            // 弱邻居配额：相对锚点太弱的邻居不保名额挤直接命中；
+            // 全弱时至多 1 条，强邻居至多 limit/4（封顶 4）
+            extra.retain(|h| h.rank >= top_rank * 0.08);
+            let strong_neighbors =
+                extra.iter().filter(|h| h.rank >= top_rank * 0.15).count();
+            let quota = if strong_neighbors == 0 {
+                1
+            } else {
+                (limit / 4).clamp(1, 4)
+            };
+            extra.truncate(quota);
             if !extra.is_empty() {
                 // 名额保证：直接命中先截到 limit-邻居数，邻居必进
                 // TopK；位置按分插入（直接命中相对序不变），高分

@@ -157,16 +157,21 @@ function asSnapshot(v: unknown): TeamSnapshot | null {
 /** 前端保留的聊天窗口（条）：更早的聊天不再进归约/渲染，
  * 任务/转让等结构事件全保留。 */
 export const MAX_TEAM_CHAT_EVENTS = 300;
+/** 子任务保留上限（rooms MAX_SUBTASKS_* 同数值） */
+export const MAX_SUBTASKS_PER_PARENT = 40;
+export const MAX_SUBTASKS_PER_MEMBER = 80;
 
 /** 增量合并：按 seq 去重排序，只保留新事件并入既有集合。
  * 返回合并后全集与游标；truncated（事件被裁剪/序号重置）
  * 时调用方应以 incoming 全量替换（见 TeamPanel）。
- * 剪枝（与队长机 rooms prune_superseded_snapshots 同口径）：
- * snapshot/member-snapshot/profile/ready 每人只留最新
- * 一条（ready 归约覆盖写、dissolve 清空、leave 删除，
- * 只留最新与全量日志归约等价）——不剪时自动快照每 20 秒
- * 一份 MB 级事件、ready 刷屏在本机 events 里无限堆积，
- * 每轮长轮询全量归约越来越卡；聊天只留最近
+ * 剪枝（与队长机 rooms prune_superseded_snapshots 同口径
+ * 同数值，0.4.17 结构洪泛防护）：snapshot/member-
+ * snapshot/profile/ready 每人最新；join/leave 每人最新
+ * 各一条+最早 join（departed 墓碑/认人锚点/去重键不破）；announce
+ * 队长最新（+解散前冻结份）；dissolve/reopen 队长最新
+ * 一对；subtask 每父/每人上限——不剪时自动快照、ready
+ * 刷屏与结构事件洪泛在本机 events 里无限堆积、挤掉
+ * 任务，每轮长轮询全量归约越来越卡；聊天只留最近
  * MAX_TEAM_CHAT_EVENTS 条。游标按剪枝前最大 seq 算，
  * 剪掉旧事件不回退游标。 */
 export function mergeTeamEvents(
@@ -181,32 +186,92 @@ export function mergeTeamEvents(
   const sorted = [...bySeq.values()].sort((a, b) => a.seq - b.seq);
   const cursor = sorted.length ? sorted[sorted.length - 1].seq : 0;
   const seenLatest = new Set<string>();
-  // 解散前每人最新 profile 额外保留：解散期心跳只更新 at、
-  // 昵称/模型冻结在解散前那份，只留全局最新（解散期心跳）
-  // 会把冻结的昵称/模型换成解散期改的名，归约与全量日志
-  // 分叉。rooms prune_superseded_snapshots 同口径。
+  // 解散前每人最新 profile + 最新公告额外保留：解散期
+  // 心跳只更新 at、昵称/公告冻结在解散前那份，只留全局
+  // 最新会把冻结值换成解散期改的，归约与全量日志分叉。
+  // rooms prune_superseded_snapshots 同口径。
   const keepBeforeDissolve = new Set<number>();
   {
-    const latestProfileAt = new Map<string, number>();
+    // 只认最新 dissolve 前的冻结份：每轮 dissolve 都留
+    // 一份时 announce+dissolve+reopen 循环照样洪泛
+    let lastDissolveAt = -1;
+    for (let i = 0; i < sorted.length; i++) {
+      if (sorted[i].type === 'dissolve'
+        && str(sorted[i].memberId) === CAPTAIN_ID) lastDissolveAt = i;
+    }
+    if (lastDissolveAt >= 0) {
+      const latestProfileAt = new Map<string, number>();
+      let latestAnnounceAt = -1;
+      for (let i = 0; i < lastDissolveAt; i++) {
+        const e = sorted[i];
+        if (e.type === 'profile') latestProfileAt.set(str(e.memberId), i);
+        else if (e.type === 'announce' && str(e.memberId) === CAPTAIN_ID) {
+          latestAnnounceAt = i;
+        }
+      }
+      for (const idx of latestProfileAt.values()) {
+        keepBeforeDissolve.add(idx);
+      }
+      if (latestAnnounceAt >= 0) keepBeforeDissolve.add(latestAnnounceAt);
+    }
+  }
+  // 每人最早 join：isKnownMember 时序认人锚点（同 rooms）
+  const firstJoin = new Set<number>();
+  {
+    const seenJoin = new Set<string>();
     for (let i = 0; i < sorted.length; i++) {
       const e = sorted[i];
-      if (e.type === 'profile') latestProfileAt.set(str(e.memberId), i);
-      else if (e.type === 'dissolve') {
-        for (const idx of latestProfileAt.values()) {
-          keepBeforeDissolve.add(idx);
-        }
+      if (e.type === 'join' && !seenJoin.has(str(e.memberId))) {
+        seenJoin.add(str(e.memberId));
+        firstJoin.add(i);
       }
     }
   }
   let chatKept = 0;
+  const subtaskByParent = new Map<string, number>();
+  const subtaskByMember = new Map<string, number>();
   const keep = new Array<boolean>(sorted.length).fill(true);
   for (let i = sorted.length - 1; i >= 0; i--) {
     const e = sorted[i];
+    const from = str(e.memberId);
     if (e.type === 'snapshot' || e.type === 'member-snapshot'
       || e.type === 'profile' || e.type === 'ready') {
-      const key = `${e.type}\0${str(e.memberId)}`;
+      const key = `${e.type}\0${from}`;
       if (seenLatest.has(key) && !keepBeforeDissolve.has(i)) keep[i] = false;
       else seenLatest.add(key);
+    } else if (e.type === 'join' || e.type === 'leave') {
+      // 每人最新 join、最新 leave + 最早 join（同 rooms）：
+      // 反复进出不挤任务；leave 分开留保其去重键，重入后
+      // 旧 leave 重试不被当新事件再踢人
+      const key = `${e.type}\0${from}`;
+      if (seenLatest.has(key) && !firstJoin.has(i)) keep[i] = false;
+      else seenLatest.add(key);
+    } else if (e.type === 'announce') {
+      if (from !== CAPTAIN_ID) keep[i] = false;
+      else {
+        const key = `announce\0${from}`;
+        if (seenLatest.has(key) && !keepBeforeDissolve.has(i)) keep[i] = false;
+        else seenLatest.add(key);
+      }
+    } else if (e.type === 'dissolve' || e.type === 'reopen') {
+      // 只留队长最新一对（同 rooms）；非队长归约忽略直接剪
+      if (from !== CAPTAIN_ID) keep[i] = false;
+      else {
+        const key = `${e.type}\0${from}`;
+        if (seenLatest.has(key)) keep[i] = false;
+        else seenLatest.add(key);
+      }
+    } else if (e.type === 'subtask') {
+      const parent = str(obj(e.payload).parentTaskId);
+      const byParent = subtaskByParent.get(parent) ?? 0;
+      const byMember = subtaskByMember.get(from) ?? 0;
+      if (byParent >= MAX_SUBTASKS_PER_PARENT
+        || byMember >= MAX_SUBTASKS_PER_MEMBER) {
+        keep[i] = false;
+      } else {
+        subtaskByParent.set(parent, byParent + 1);
+        subtaskByMember.set(from, byMember + 1);
+      }
     } else if (e.type === 'chat') {
       chatKept++;
       if (chatKept > MAX_TEAM_CHAT_EVENTS) keep[i] = false;
@@ -622,6 +687,19 @@ export function buildTransferReplay(
   for (const e of out) {
     if (['task', 'announce'].includes(e.type)) e.memberId = CAPTAIN_ID;
   }
+  // 旧队长在队员任务下建的 subtask（0.4.17）：remap 成
+  // 旧队长 memberId 后归约按「队员只能在自己任务下建
+  // 子任务」把父任务 assignee（队员）与创建者（旧队长）
+  // 对不上而丢弃，接任即丢子任务。以新 captain 身份
+  // 重放（同 task 口径），子任务保留、指派随归约落到
+  // 新队长（队长可再改派回旧队长）。
+  for (const e of out) {
+    if (e.type === 'subtask'
+      && opts.oldCaptainMemberId
+      && e.memberId === opts.oldCaptainMemberId) {
+      e.memberId = CAPTAIN_ID;
+    }
+  }
   // 在册但从没发过 profile 的成员（刚 join 就转让/心跳被
   // 裁）：补一份占位资料，不然重放的改派/认领认不出人、
   // 任务指派在新房失效。昵称先用 id，本人进房心跳即覆盖。
@@ -698,35 +776,47 @@ export interface TeamFriend {
 }
 const FRIENDS_KEY = 'memchain-team-friends';
 export const MAX_TEAM_FRIENDS = 100;
-/** 好友名单清洗：字段归一、按 memberId/地址/昵称+地址去重、
- * 上限截断。旧版只滤 name，损坏/重复条目会让在线匹配与邀请
+/** 好友名单清洗：字段归一、地址规范化、id 冲突重生成、
+ * 按 memberId/地址/昵称+地址去重、上限截断。旧版只滤 name，损坏/重复条目会让在线匹配与邀请
  * 点到幽灵好友；save 旧口径 slice(0,100) 还会把刚加的第
  * 101 位静默丢掉，调用方须先判满员再加。 */
 export function sanitizeFriends(raw: unknown): TeamFriend[] {
   if (!Array.isArray(raw)) return [];
   const out: TeamFriend[] = [];
   const seen = new Set<string>();
+  const seenIds = new Set<string>();
   for (const item of raw) {
     if (!item || typeof item !== 'object') continue;
     const f = item as Record<string, unknown>;
     const name = str(f.name).slice(0, 64);
     if (!name) continue;
-    const friend: TeamFriend = {
-      id: str(f.id) || `friend-${out.length}-${name}`,
-      name,
-      address: str(f.address),
-      memberId: str(f.memberId),
-    };
+    // 地址规范化（0.4.17）：手填 IP/带路径/大小写等形态
+    // 统一成规范 URL，去重与在线/直邀匹配才对得上；
+    // 规范化不了的垃圾地址清掉（好友本体保留，靠发现/
+    // 复制邀请），不让坏地址被当直邀目标。
+    const rawAddress = str(f.address);
+    const address = rawAddress
+      ? (normalizeCaptainUrl(rawAddress) ?? '') : '';
+    const memberId = str(f.memberId);
     const keys = [
-      friend.memberId ? `m:${friend.memberId}` : '',
+      memberId ? `m:${memberId}` : '',
       // 地址只在无 memberId 时作去重键：同机两个账号地址相同
       // 但 memberId 不同，是两位好友不能合并
-      friend.address && !friend.memberId ? `a:${friend.address}` : '',
-      `n:${name}\0${friend.address}`,
+      address && !memberId ? `a:${address}` : '',
+      `n:${name}\0${address}`,
     ].filter(Boolean);
     if (keys.some((k) => seen.has(k))) continue;
+    // id 冲突重生成（0.4.17）：重复 id 会让删除/探活/
+    // 在线态串到另一位好友（React key 与按 id 更新都撞）
+    let id = str(f.id);
+    if (!id || seenIds.has(id)) {
+      let n = out.length;
+      id = `friend-${n}-${name}`;
+      while (seenIds.has(id)) { n++; id = `friend-${n}-${name}`; }
+    }
+    seenIds.add(id);
     keys.forEach((k) => seen.add(k));
-    out.push(friend);
+    out.push({ id, name, address, memberId });
     if (out.length >= MAX_TEAM_FRIENDS) break;
   }
   return out;

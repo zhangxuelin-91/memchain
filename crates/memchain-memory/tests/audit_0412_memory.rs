@@ -298,7 +298,11 @@ fn tombstone_and_wrong_suppress_reextract() {
         &hashes2,
         &[],
     );
-    assert!(nodes.is_empty(), "被删句不复活 {nodes:?}");
+    // 0.4.17 口径：墓碑只剔命中句走残差，被删句不复活即可
+    assert!(
+        nodes.iter().all(|n| !n.body.contains("李四") && !n.body.contains("三千")),
+        "被删句不复活 {nodes:?}"
+    );
     // 记错 wrong 并入去重基准
     let wrong = vec!["负责人是李四，预算三千元已经确认记录在案。".to_string()];
     let nodes = extract_nodes_suppressed(

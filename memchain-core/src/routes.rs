@@ -3717,10 +3717,12 @@ pub(crate) fn handle_team_discover(req: &Json) -> Json {
 // memberId。旧键只按邀请码+memberId 时，同码+同 id 的
 // 另一间房（冒充队长机）会共用同一令牌格：进假房时
 // join 送出的哈希/明文可被拿去冒充进真房。队长机换
-// IP 后键变化会新生成令牌、旧房哈希对不上——此时队长
-// unban/移出后重入，或成员换 memberId；安全优先于
-// 换 IP 免重入。旧键（未规范化 base / 无 base）只读
-// 迁移一次并删除，迁移后不再跨房共用。
+// IP 后键变化会新生成令牌、旧房哈希对不上——0.4.17
+// 起走令牌轮换：另存 code+memberId 索引找旧令牌，
+// 只以旧哈希算绑定 proof 向新地址证明（不送旧明文/
+// 旧哈希原文，见 memchain-team token 模块），队长机
+// 验过才轮换存档哈希。旧键（未规范化 base / 无 base）
+// 只读迁移一次并删除，迁移后不再跨房共用。
 fn team_token_kv_key(base: &str, code: &str, member: &str) -> String {
     let captain = memchain_team::normalize_captain_url(base)
         .unwrap_or_else(|| base.trim().trim_end_matches('/').to_lowercase());
@@ -3734,6 +3736,30 @@ fn team_token_legacy_keys(base: &str, code: &str, member: &str) -> Vec<String> {
     keys.retain(|k| k != &team_token_kv_key(base, code, member));
     keys.dedup();
     keys
+}
+/// 轮换索引键：只按邀请码+memberId 找最近确认过的
+/// 令牌（队长换 IP 时算 proof 用）。索引令牌永不以
+/// 明文发给新地址，只算哈希 proof，假房收割不到。
+fn team_token_index_key(code: &str, member: &str) -> String {
+    format!("team-member-token-index:{code}|{member}")
+}
+fn team_token_load_index(req: &Json, code: &str, member: &str) -> Option<String> {
+    if member.is_empty() || code.is_empty() { return None; }
+    let key = team_token_index_key(code, member);
+    let found = with_store(req, |store| {
+        match store.kv_get(&key) {
+            Ok(Some(v)) if !v.is_empty() => s(v),
+            _ => Json::Null,
+        }
+    });
+    if let Json::Str(v) = found {
+        return Some(v);
+    }
+    team_token_memory()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .cloned()
 }
 /// kv 落盘失败时的进程内兜底：令牌先记内存、接口报错，
 /// 重试时从内存取令牌鉴权并再试落盘，db 恢复即存下，
@@ -3772,13 +3798,26 @@ fn team_token_load(req: &Json, base: &str, code: &str, member: &str) -> Option<(
         .map(|v| (v, true))
 }
 /// 落盘令牌：失败记内存并回 Err，调用方报错不假成功。
+/// write_index=false 时只写主格不覆盖轮换索引：新格
+/// 令牌还没经队长机确认（轮换未完成）就覆盖索引，
+/// 旧令牌丢失、之后再也算不出 proof。
 fn team_token_save(req: &Json, base: &str, code: &str, member: &str, token: &str) -> Result<(), Json> {
+    team_token_save_indexed(req, base, code, member, token, true)
+}
+fn team_token_save_indexed(
+    req: &Json, base: &str, code: &str, member: &str, token: &str,
+    write_index: bool,
+) -> Result<(), Json> {
     if member.is_empty() || token.is_empty() { return Ok(()); }
     let key = team_token_kv_key(base, code, member);
+    let index_key = team_token_index_key(code, member);
     let legacy = team_token_legacy_keys(base, code, member);
     let t = token.to_string();
     let saved = with_store(req, |store| {
         if store.kv_set(&key, &t).is_err() {
+            return Json::Bool(false);
+        }
+        if write_index && store.kv_set(&index_key, &t).is_err() {
             return Json::Bool(false);
         }
         // 旧键迁移后删除：留着无 base 旧键会让同码另一
@@ -3789,13 +3828,18 @@ fn team_token_save(req: &Json, base: &str, code: &str, member: &str, token: &str
         Json::Bool(true)
     });
     if saved == Json::Bool(true) {
-        team_token_memory().lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+        let mut mem = team_token_memory()
+            .lock().unwrap_or_else(|e| e.into_inner());
+        mem.remove(&key);
+        if write_index { mem.remove(&index_key); }
         Ok(())
     } else {
-        team_token_memory()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(key, token.to_string());
+        let mut mem = team_token_memory()
+            .lock().unwrap_or_else(|e| e.into_inner());
+        mem.insert(key, token.to_string());
+        if write_index {
+            mem.insert(index_key, token.to_string());
+        }
         Err(http_err_reason(
             500,
             "team_token_persist_failed",
@@ -3805,23 +3849,41 @@ fn team_token_save(req: &Json, base: &str, code: &str, member: &str, token: &str
 }
 /// 确保本机有令牌：已有则用（旧键/内存的迁移落盘），
 /// 没有则自生成并先落盘再 join——队长机只存哈希，
-/// join 响应丢失也不锁死（0.4.12）。回 (令牌, 哈希)。
-fn team_token_ensure(req: &Json, base: &str, code: &str, member: &str) -> Result<(String, String), Json> {
+/// join 响应丢失也不锁死（0.4.12）。回 (令牌, 哈希,
+/// 轮换旧哈希)：索引里有与当前令牌不同的旧令牌时
+/// 回其哈希，join 被拒带 nonce 时算 proof 轮换
+/// （队长换 IP）；索引与当前相同/无索引回 None。
+/// 索引只在队长机确认后由调用方 team_token_save
+/// 更新，ensure 不覆盖异值索引（见 save_indexed）。
+fn team_token_ensure(
+    req: &Json, base: &str, code: &str, member: &str,
+) -> Result<(String, String, Option<String>), Json> {
+    let index_token = team_token_load_index(req, code, member);
     let token = match team_token_load(req, base, code, member) {
         Some((t, needs_save)) => {
-            if needs_save { team_token_save(req, base, code, member, &t)?; }
+            if needs_save {
+                let keep_index = index_token.as_deref()
+                    .is_some_and(|old| old != t);
+                team_token_save_indexed(
+                    req, base, code, member, &t, !keep_index)?;
+            }
             t
         }
         None => {
             let mut bytes = [0u8; memchain_account::token::TOKEN_BYTES];
             memchain_account::fill_random(&mut bytes);
             let t = memchain_account::token_from_random_bytes(&bytes);
-            team_token_save(req, base, code, member, &t)?;
+            // 有旧索引（换 IP 场景）只写主格保住旧令牌
+            team_token_save_indexed(
+                req, base, code, member, &t, index_token.is_none())?;
             t
         }
     };
     let hash = memchain_update::sha256_hex(token.as_bytes());
-    Ok((token, hash))
+    let old_hash = index_token
+        .filter(|old| old != &token)
+        .map(|old| memchain_update::sha256_hex(old.as_bytes()));
+    Ok((token, hash, old_hash))
 }
 /// remote 错误 -> HTTP 错误：reason 原样透传（被踢等），
 /// Err 携带的新令牌先落盘（落盘失败改回落盘错误，
@@ -3938,14 +4000,14 @@ pub(crate) fn handle_team_mirror(req: &Json) -> Json {
     // 有 memberId 先确保自生成令牌已落盘再 join（哈希送
     // 队长机）；无 memberId 走旧路，队长机生成 id+签发
     // 令牌，响应回来按返回 id 落盘。
-    let (token, hash) = match member_id.as_deref().filter(|m| !m.is_empty()) {
+    let (token, hash, old_hash) = match member_id.as_deref().filter(|m| !m.is_empty()) {
         Some(m) => match team_token_ensure(req, &base, &code, m) {
-            Ok((t, h)) => (Some(t), Some(h)),
+            Ok((t, h, old)) => (Some(t), Some(h), old),
             Err(e) => return e,
         },
-        None => (None, None),
+        None => (None, None, None),
     };
-    match memchain_team::remote::mirror_wait(&base, &code, member_id.as_deref(), token.as_deref(), hash.as_deref(), &since, wait_ms) {
+    match memchain_team::remote::mirror_wait(&base, &code, member_id.as_deref(), token.as_deref(), hash.as_deref(), old_hash.as_deref(), &since, wait_ms) {
         Ok(d) => {
             // 旧队长机签发的令牌落盘（按返回 memberId，
             // 入参缺失时也不丢）；落盘失败报错不假成功
@@ -3953,6 +4015,13 @@ pub(crate) fn handle_team_mirror(req: &Json) -> Json {
                 let mid = d.get("memberId").and_then(|v| v.as_str())
                     .or(member_id.as_deref()).unwrap_or("");
                 if let Err(e) = team_token_save(req, &base, &code, mid, t) {
+                    return e;
+                }
+            } else if let (Some(t), Some(m)) = (&token, member_id.as_deref()) {
+                // 同步成功即队长机已确认当前令牌（含轮换
+                // 完成）：索引更新到当前令牌，下次换 IP
+                // 以它为旧令牌算 proof
+                if let Err(e) = team_token_save(req, &base, &code, m, t) {
                     return e;
                 }
             }
@@ -3992,7 +4061,7 @@ pub(crate) fn handle_team_push_remote(req: &Json) -> Json {
         None => "null".to_string(),
     };
     let client_event_id = pick_str(req, &b, &["clientEventId", "idempotencyKey"]);
-    let (token, hash) = match team_token_ensure(req, &base, &code, &member_id) {
+    let (token, hash, old_hash) = match team_token_ensure(req, &base, &code, &member_id) {
         Ok(v) => v,
         Err(e) => return e,
     };
@@ -4002,6 +4071,7 @@ pub(crate) fn handle_team_push_remote(req: &Json) -> Json {
         &member_id,
         Some(&token),
         Some(&hash),
+        old_hash.as_deref(),
         &kind,
         &payload_json,
         client_event_id.as_deref(),
@@ -4011,6 +4081,11 @@ pub(crate) fn handle_team_push_remote(req: &Json) -> Json {
                 if let Err(e) = team_token_save(req, &base, &code, &member_id, t) {
                     return e;
                 }
+            } else if let Err(e) =
+                team_token_save(req, &base, &code, &member_id, &token)
+            {
+                // push 成功即令牌已确认，索引跟上（同 mirror）
+                return e;
             }
             // persisted 透传（0.4.12）：false 时 api 抛错
             // 重试，不把没落盘的事件当已发送

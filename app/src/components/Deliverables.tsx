@@ -7,7 +7,7 @@ import * as api from '../lib/api';
 import { fmtSize } from '../lib/compose';
 import {
   ARCHIVE_EXTS, AUDIO_EXTS, canonicalPathKey, deliverablesOf,
-  DOC_EXTS, FRAME_EXTS, hasDeliverableExt, IMG_EXTS, META_EXTS,
+  DOC_EXTS, FRAME_EXTS, hasDeliverableExt, IMG_EXTS, isNoExtDeliverable, META_EXTS,
   mergeDeliverables, subtreeIds, TEXT_EXTS, VIDEO_EXTS,
   type Deliverable,
 } from '../lib/deliverables';
@@ -89,7 +89,8 @@ async function scanWorkspace(
               rel: r.q.rel ? `${r.q.rel}/${f.name}` : f.name,
             });
           }
-        } else if (!f.name.startsWith('.') && hasDeliverableExt(f.name)
+        } else if ((!f.name.startsWith('.') || isNoExtDeliverable(f.name))
+          && hasDeliverableExt(f.name)
           && f.mtime >= created && f.mtime <= until
           && !ambiguous(f.mtime)) {
           out.push({
@@ -271,30 +272,91 @@ const extOf = (name: string) => {
 };
 
 interface ZipEntry { name: string; size: number; packed: number }
-interface Viewer { name: string; kind: 'image' | 'text' | 'frame' | 'doc' | 'video' | 'audio' | 'archive' | 'meta'; src: string; blob?: Blob; entries?: ZipEntry[]; icon?: string; stamp: number; truncated?: boolean; size?: number; mtime?: number; path?: string }
+interface Viewer { name: string; kind: 'image' | 'text' | 'frame' | 'doc' | 'video' | 'audio' | 'archive' | 'meta'; src: string; blob?: Blob; entries?: ZipEntry[]; icon?: string; stamp: number; truncated?: boolean; size?: number; mtime?: number; path?: string; note?: string }
 // ZIP/APK/JAR 中央目录解析（APK 本质 zip）：不解压全包，目录秒开；
 // 找启动图标（res/mipmap*/ic_launcher*.png 优先）单独抽出显示。
-function parseZip(buf: ArrayBuffer): { entries: ZipEntry[]; iconAt?: { off: number; packed: number; method: number; size?: number } } {
+/** ZIP64 extra field (0x0001)：中央目录里 size/packed/local
+ * 偏移为 0xFFFFFFFF 时真值按序存在 extra 里（0.4.17，旧版
+ * 直接把 4294967295 当大小显示、图标偏移指飞）。 */
+function zip64Values(
+  v: DataView, extraOff: number, extraLen: number,
+  fields: ('size' | 'packed' | 'local')[],
+): Partial<Record<'size' | 'packed' | 'local', number>> {
+  const out: Partial<Record<'size' | 'packed' | 'local', number>> = {};
+  let off = extraOff;
+  const end = Math.min(extraOff + extraLen, v.byteLength);
+  while (off + 4 <= end) {
+    const id = v.getUint16(off, true);
+    const len = v.getUint16(off + 2, true);
+    if (id === 0x0001) {
+      let cur = off + 4;
+      for (const f of fields) {
+        if (cur + 8 > end) break;
+        out[f] = Number(v.getBigUint64(cur, true));
+        cur += 8;
+      }
+      break;
+    }
+    off += 4 + len;
+  }
+  return out;
+}
+/** EOCD64：EOCD 前 20 字节 locator(0x07064b50) 指向 record
+ * (0x06064b50)，真 count/cdSize/cdOff 在 record 里。buf 为
+ * 整包或尾部段，base 是 buf 在文件中的起始偏移。 */
+function zip64Dir(
+  v: DataView, eocd: number, base: number,
+): { count: number; cdSize: number; cdOff: number } | null {
+  const loc = eocd - 20;
+  if (loc < 0 || v.getUint32(loc, true) !== 0x07064b50) return null;
+  const recOff = Number(v.getBigUint64(loc + 8, true)) - base;
+  if (recOff < 0 || recOff + 56 > v.byteLength
+    || v.getUint32(recOff, true) !== 0x06064b50) return null;
+  return {
+    count: Number(v.getBigUint64(recOff + 32, true)),
+    cdSize: Number(v.getBigUint64(recOff + 40, true)),
+    cdOff: Number(v.getBigUint64(recOff + 48, true)),
+  };
+}
+function parseZip(buf: ArrayBuffer): { entries: ZipEntry[]; total: number; iconAt?: { off: number; packed: number; method: number; size?: number } } {
   const v = new DataView(buf); const u8 = new Uint8Array(buf);
   let eocd = -1;
   for (let i = buf.byteLength - 22; i >= Math.max(0, buf.byteLength - 66000); i--) {
     if (v.getUint32(i, true) === 0x06054b50) { eocd = i; break; }
   }
   if (eocd < 0) throw new Error('不是有效的 ZIP/APK 包（找不到中央目录）');
-  const count = v.getUint16(eocd + 10, true);
+  let count = v.getUint16(eocd + 10, true);
   let off = v.getUint32(eocd + 16, true);
+  if (count === 0xffff || off === 0xffffffff
+    || v.getUint32(eocd + 12, true) === 0xffffffff) {
+    const z64 = zip64Dir(v, eocd, 0);
+    if (!z64) throw new Error('ZIP64 包目录定位失败，请在文件管理器里打开');
+    count = z64.count;
+    off = z64.cdOff;
+  }
   const dec = new TextDecoder();
   const entries: ZipEntry[] = []; let iconAt;
   for (let n = 0; n < count && off + 46 <= buf.byteLength; n++) {
     if (v.getUint32(off, true) !== 0x02014b50) break;
     const method = v.getUint16(off + 10, true);
-    const packed = v.getUint32(off + 20, true);
-    const size = v.getUint32(off + 24, true);
+    let packed = v.getUint32(off + 20, true);
+    let size = v.getUint32(off + 24, true);
     const nl = v.getUint16(off + 28, true);
     const xl = v.getUint16(off + 30, true);
     const cl = v.getUint16(off + 32, true);
-    const local = v.getUint32(off + 42, true);
+    let local = v.getUint32(off + 42, true);
     const flags = v.getUint16(off + 8, true);
+    if (size === 0xffffffff || packed === 0xffffffff || local === 0xffffffff) {
+      const fields = [
+        ...(size === 0xffffffff ? ['size' as const] : []),
+        ...(packed === 0xffffffff ? ['packed' as const] : []),
+        ...(local === 0xffffffff ? ['local' as const] : []),
+      ];
+      const z = zip64Values(v, off + 46 + nl, xl, fields);
+      size = z.size ?? size;
+      packed = z.packed ?? packed;
+      local = z.local ?? local;
+    }
     // flag bit11=UTF-8；未置位多为中文 Windows GBK 文件名
     const name = (flags & 0x800 ? dec : new TextDecoder('gbk'))
       .decode(u8.subarray(off + 46, off + 46 + nl));
@@ -305,7 +367,7 @@ function parseZip(buf: ArrayBuffer): { entries: ZipEntry[]; iconAt?: { off: numb
     }
     off += 46 + nl + xl + cl;
   }
-  return { entries, iconAt };
+  return { entries, total: count, iconAt };
 }
 async function zipIcon(buf: ArrayBuffer, at?: { off: number; packed: number; method: number }): Promise<string | undefined> {
   if (!at) return undefined;
@@ -341,11 +403,20 @@ function parseCentral(buf: ArrayBuffer, count: number): ZipEntry[] {
   for (let n = 0; n < count && off + 46 <= buf.byteLength; n++) {
     if (v.getUint32(off, true) !== 0x02014b50) break;
     const flags = v.getUint16(off + 8, true);
-    const packed = v.getUint32(off + 20, true);
-    const size = v.getUint32(off + 24, true);
+    let packed = v.getUint32(off + 20, true);
+    let size = v.getUint32(off + 24, true);
     const nl = v.getUint16(off + 28, true);
     const xl = v.getUint16(off + 30, true);
     const cl = v.getUint16(off + 32, true);
+    if (size === 0xffffffff || packed === 0xffffffff) {
+      const fields = [
+        ...(size === 0xffffffff ? ['size' as const] : []),
+        ...(packed === 0xffffffff ? ['packed' as const] : []),
+      ];
+      const z = zip64Values(v, off + 46 + nl, xl, fields);
+      size = z.size ?? size;
+      packed = z.packed ?? packed;
+    }
     const name = (flags & 0x800 ? dec : new TextDecoder('gbk'))
       .decode(u8.subarray(off + 46, off + 46 + nl));
     entries.push({ name, size, packed });
@@ -353,27 +424,53 @@ function parseCentral(buf: ArrayBuffer, count: number): ZipEntry[] {
   }
   return entries;
 }
-async function readArchiveLarge(path: string, total: number):
-Promise<{ entries: ZipEntry[] }> {
-  const tailLen = Math.min(total, 262_144);
-  const tail = await fetchRange(path, total - tailLen, tailLen);
-  const v = new DataView(tail.buf);
-  let eocd = -1;
-  for (let i = tail.buf.byteLength - 22; i >= 0; i--) {
-    if (v.getUint32(i, true) === 0x06054b50) { eocd = i; break; }
+/** 大包/未知大小定点读中央目录。knownSize 未知时先 range
+ * 探 1 字节，以响应 total 为准（旧版未知大小整读，超 8MB
+ * 被 core 拒）；尾部响应 total 与已知不一致（文件在写）时
+ * 按新 total 重拉尾部一次。条目解析不全明示，不假装完整。 */
+async function readArchiveLarge(path: string, knownTotal?: number):
+Promise<{ entries: ZipEntry[]; total: number; note?: string }> {
+  let total = knownTotal ?? 0;
+  if (!total) {
+    const probe = await fetchRange(path, 0, 1);
+    total = probe.total;
+    if (!total) throw new Error('读不到压缩包大小，请在文件管理器里打开');
   }
-  if (eocd < 0) throw new Error('不是有效的 ZIP/APK 包（找不到中央目录）');
-  const count = v.getUint16(eocd + 10, true);
-  const cdSize = v.getUint32(eocd + 12, true);
-  const cdOff = v.getUint32(eocd + 16, true);
-  if (count === 0xffff || cdOff === 0xffffffff || cdSize === 0xffffffff) {
-    throw new Error('ZIP64 超大包暂不支持目录预览，请在文件管理器里打开');
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const tailLen = Math.min(total, 262_144);
+    const tail = await fetchRange(path, total - tailLen, tailLen);
+    if (tail.total && tail.total !== total && attempt === 0) {
+      total = tail.total; // 以响应 total 为准重拉
+      continue;
+    }
+    const v = new DataView(tail.buf);
+    let eocd = -1;
+    for (let i = tail.buf.byteLength - 22; i >= 0; i--) {
+      if (v.getUint32(i, true) === 0x06054b50) { eocd = i; break; }
+    }
+    if (eocd < 0) throw new Error('不是有效的 ZIP/APK 包（找不到中央目录）');
+    let count = v.getUint16(eocd + 10, true);
+    let cdSize = v.getUint32(eocd + 12, true);
+    let cdOff = v.getUint32(eocd + 16, true);
+    if (count === 0xffff || cdOff === 0xffffffff || cdSize === 0xffffffff) {
+      const z64 = zip64Dir(v, eocd, total - tailLen);
+      if (!z64) throw new Error('ZIP64 包目录定位失败，请在文件管理器里打开');
+      count = z64.count;
+      cdSize = z64.cdSize;
+      cdOff = z64.cdOff;
+    }
+    if (cdSize > 8_000_000) {
+      throw new Error('压缩包目录过大，暂不支持预览，请在文件管理器里打开');
+    }
+    const cd = await fetchRange(path, cdOff, cdSize);
+    const entries = parseCentral(cd.buf, count);
+    const note = entries.length < count
+      ? `目录条目不完整：包内应有 ${count} 个，只解析到 ${entries.length} 个`
+        + '（包可能损坏或正在写入），以下列表不完整'
+      : undefined;
+    return { entries, total: count, note };
   }
-  if (cdSize > 8_000_000) {
-    throw new Error('压缩包目录过大，暂不支持预览，请在文件管理器里打开');
-  }
-  const cd = await fetchRange(path, cdOff, cdSize);
-  return { entries: parseCentral(cd.buf, count) };
+  throw new Error('压缩包大小一直在变（可能正在写入），稍后再打开');
 }
 // 多类型预览框架：omni-doc-viewer（GitHub 开源，MIT，客户端渲染
 // PDF/Word/Excel/PPT/CSV/MD，懒加载引擎）；视频/音频用原生播放器。
@@ -400,6 +497,11 @@ const META_LABEL: Record<string, string> = {
   rar: 'RAR 压缩包', '7z': '7z 压缩包', gz: 'gzip 压缩包',
   tgz: 'gzip 压缩包', 'tar.gz': 'tar.gz 压缩包',
   doc: '旧版 Word 文档（DOC）', ppt: '旧版 PowerPoint（PPT）',
+  odt: 'OpenDocument 文本文档（ODT）', odp: 'OpenDocument 演示（ODP）',
+  heic: 'HEIC 图片', heif: 'HEIF 图片',
+  ppm: 'PPM 图片', pgm: 'PGM 图片',
+  avi: 'AVI 视频', wmv: 'WMV 视频', flv: 'FLV 视频',
+  wma: 'WMA 音频', mid: 'MIDI 音乐', midi: 'MIDI 音乐',
 };
 
 // 预览上限与 core 对齐：整读 base64 8MB（core 先 metadata
@@ -544,6 +646,19 @@ export function DeliverableCard({ file, onMention }: {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [viewer]);
 
+  // 卡片被复用到另一文件/另一 workPath（切对话同名文件）时
+  // 关掉旧 viewer：旧版 key 只 path 且 viewer 不关，预览里
+  // 显示的是上一个对话的文件、轮询还按新路径刷（0.4.17）。
+  const fileKey = `${workPath}\u0000${canonicalPathKey(file.path)}`;
+  const fileKeyRef = useRef(fileKey);
+  useEffect(() => {
+    if (fileKeyRef.current === fileKey) return;
+    fileKeyRef.current = fileKey;
+    sigRef.current = '';
+    if (viewerRef.current) closeViewer();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [fileKey]);
+
   // 打开时焦点进对话框（配合 Tab 圈定与遮罩，键盘不会
   // Tab 到预览后面的对话/输入框去误操作）；只在开/关边沿跑，
   // 实时刷新换 viewer 对象不抢焦点。
@@ -626,6 +741,12 @@ export function DeliverableCard({ file, onMention }: {
       if (!alive()) return;
       pendingSig = meta?.sig ?? '';
       if (meta) { knownSize = meta.size; knownMtime = meta.mtime; }
+      if (silent && !meta) {
+        // meta 读不到（文件被删/目录列不出）时不整读文件：
+        // 旧版每 2 秒把整份文件重读一遍判变化。抛错走轮询
+        // 指数退避并明示，meta 恢复后自动续上。
+        throw new Error('文件状态读不到（可能已被移走或目录不可读）');
+      }
       if (silent && pendingSig && pendingSig === sigRef.current) return;
       // 滚动位置只在真替换预览时记（commitViewer）：旧版每轮
       // 轮询都记、内容没变（sameSrc 不重绘）时不清除，之后
@@ -685,18 +806,29 @@ export function DeliverableCard({ file, onMention }: {
       }
       if (ARCHIVE_EXTS.includes(ext)) {
         let entries: ZipEntry[]; let icon: string | undefined;
-        if (knownSize != null && knownSize > PREVIEW_MAX_BYTES) {
-          ({ entries } = await readArchiveLarge(readPath, knownSize));
+        let archiveNote: string | undefined;
+        if (knownSize == null || knownSize > PREVIEW_MAX_BYTES) {
+          // 大包与大小未知都走 range 定点读（未知时以响应
+          // total 为准），不整读撞 8MB 上限
+          const r = await readArchiveLarge(readPath, knownSize);
+          entries = r.entries;
+          archiveNote = r.note;
         } else {
           const url = await api.readFileDataUrl(readPath);
           const buf = await (await fetch(url)).arrayBuffer();
           const parsed = parseZip(buf);
           entries = parsed.entries;
+          if (entries.length < parsed.total) {
+            archiveNote = `目录条目不完整：包内应有 ${parsed.total} 个，`
+              + `只解析到 ${entries.length} 个（包可能损坏或正在写入），`
+              + '以下列表不完整';
+          }
           icon = await zipIcon(buf, parsed.iconAt);
         }
         if (!alive()) { if (icon) URL.revokeObjectURL(icon); return; }
         // 目录内容没变不重绘（仅 mtime 动时保住滚动位置）
-        const entriesKey = entries.map((e) => `${e.name}:${e.size}:${e.packed}`).join('|');
+        const entriesKey = entries.map((e) => `${e.name}:${e.size}:${e.packed}`).join('|')
+          + `|${archiveNote ?? ''}`;
         if (sameSrc('archive', entriesKey)) {
           if (icon) URL.revokeObjectURL(icon);
         } else {
@@ -706,7 +838,8 @@ export function DeliverableCard({ file, onMention }: {
             URL.revokeObjectURL(viewerRef.current.icon);
           }
           commitViewer({ name: file.name, kind: 'archive', src: entriesKey,
-            entries, icon, stamp });
+            entries, icon, stamp, note: archiveNote,
+            size: knownSize, mtime: knownMtime, path: readPath });
         }
       } else if (DOC_EXTS.includes(ext)) {
         // doc 重读：签名变化整读新 blob，渲染处 key=stamp
@@ -724,20 +857,23 @@ export function DeliverableCard({ file, onMention }: {
         if (!alive()) return;
         if (!sameSrc('video', src)) {
           captureMedia();
-          commitViewer({ name: file.name, kind: 'video', stamp, src });
+          commitViewer({ name: file.name, kind: 'video', stamp, src,
+            size: knownSize, mtime: knownMtime, path: readPath });
         }
       } else if (AUDIO_EXTS.includes(ext)) {
         const src = fixMime(await api.readFileDataUrl(readPath), ext);
         if (!alive()) return;
         if (!sameSrc('audio', src)) {
           captureMedia();
-          commitViewer({ name: file.name, kind: 'audio', stamp, src });
+          commitViewer({ name: file.name, kind: 'audio', stamp, src,
+            size: knownSize, mtime: knownMtime, path: readPath });
         }
       } else if (IMG_EXTS.includes(ext)) {
         const src = fixMime(await api.readFileDataUrl(readPath), ext);
         if (!alive()) return;
         if (!sameSrc('image', src)) {
-          commitViewer({ name: file.name, kind: 'image', stamp, src });
+          commitViewer({ name: file.name, kind: 'image', stamp, src,
+            size: knownSize, mtime: knownMtime, path: readPath });
         }
       } else if (FRAME_EXTS.includes(ext)) {
         // frame 换 src：渲染处 key=stamp 强制 iframe 重载新页
@@ -771,6 +907,18 @@ export function DeliverableCard({ file, onMention }: {
   };
   // 手动刷新走带错误提示的入口，不裸 void 吞掉失败；
   // 成功清退避计数，失败同步明示到预览条。
+  // 图片/音视频解码失败（编码不支持/文件损坏）回退元信息
+  // 卡：旧版只剩破图/黑屏播放器，无任何说明与出路。轮询
+  // 签名未变时不重读，文件被修好后签名变化自动重试媒体。
+  const mediaErrorFallback = () => {
+    const v = viewerRef.current;
+    if (!v || !['image', 'video', 'audio'].includes(v.kind)) return;
+    setViewer({ name: v.name, kind: 'meta', stamp: Date.now(),
+      src: `media-error:${v.src.length}`,
+      size: v.size, mtime: v.mtime, path: v.path ?? readPath,
+      note: '这个文件在软件内解码失败（编码不受支持或文件已损坏），'
+        + '可下载到本机用对应程序打开。' });
+  };
   const refreshViewer = () => {
     loadViewer().then(() => {
       failRef.current = 0;
@@ -809,15 +957,17 @@ export function DeliverableCard({ file, onMention }: {
     timer = window.setTimeout(() => void tick(), 2000);
     return () => { alive = false; window.clearTimeout(timer); };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [!!viewer, live, file.path]);
+  }, [!!viewer, live, file.path, workPath, readPath]);
 
   const open = async (way: OpenWay) => {
     setMenu(false);
     if (way === 'copy') {
+      // 复制按 workPath 解析后的路径：裸名/相对路径贴到文件
+      // 管理器里找不到（旧版复制的就是消息里的相对写法）
       try {
-        await navigator.clipboard.writeText(file.path);
-        s.showNotice(`已复制路径：${file.path}`);
-      } catch { s.showNotice(`复制失败，路径是：${file.path}`); }
+        await navigator.clipboard.writeText(readPath);
+        s.showNotice(`已复制路径：${readPath}`);
+      } catch { s.showNotice(`复制失败，路径是：${readPath}`); }
       return;
     }
     if (way === 'mention') { onMention?.(file.path); return; }
@@ -827,8 +977,10 @@ export function DeliverableCard({ file, onMention }: {
     try {
       if (way === 'view') { await loadViewer(); }
       else {
-        // 空文件直接下空包、超限先明示，都不发注定失败的整读
-        const size = file.size ?? (await fileMeta())?.size;
+        // 下载前先 stat 拿当前大小：卡上 size 是扫描/校验时
+        // 的旧值，文件后来长大/被删时按旧值判会误放行整读
+        // 或误报。stat 不到（权限外目录）才退回卡上值。
+        const size = (await fileMeta())?.size ?? file.size;
         if (size === 0) {
           const a = document.createElement('a');
           a.href = URL.createObjectURL(new Blob([]));
@@ -971,6 +1123,7 @@ export function DeliverableCard({ file, onMention }: {
             // pv-scroll 能滚到图片每一处（transform 放大
             // 不扩滚动区，边缘永远滚不到，0.4.12）
             <img className="preview-img" src={viewer.src} alt={viewer.name}
+              onError={mediaErrorFallback}
               style={zoom === 1 ? undefined : {
                 width: `${zoom * 100}%`,
                 maxWidth: zoom > 1 ? 'none' : '100%',
@@ -987,11 +1140,13 @@ export function DeliverableCard({ file, onMention }: {
           </>)}
           {viewer.kind === 'video' && (
             <video className="preview-media" src={viewer.src} controls
+              onError={mediaErrorFallback}
               ref={(el) => { mediaRef.current = el; }}
               onLoadedMetadata={(e) => restoreMedia(e.currentTarget)} />
           )}
           {viewer.kind === 'audio' && (
             <audio className="preview-media" src={viewer.src} controls
+              onError={mediaErrorFallback}
               ref={(el) => { mediaRef.current = el; }}
               onLoadedMetadata={(e) => restoreMedia(e.currentTarget)} />
           )}
@@ -1003,9 +1158,9 @@ export function DeliverableCard({ file, onMention }: {
               <div className="pv-apk-head">
                 <div><b>{viewer.name}</b>
                   <div className="pv-live">
-                    {META_LABEL[extOf(viewer.name)]
-                      ?? '二进制文件'}，软件内看不了原文，
-                    可下载到本机用对应程序打开，或复制路径在文件管理器里找。
+                    {viewer.note ?? `${META_LABEL[extOf(viewer.name)]
+                      ?? '二进制文件'}，软件内看不了原文，`
+                      + '可下载到本机用对应程序打开，或复制路径在文件管理器里找。'}
                   </div></div>
               </div>
               <div className="pv-meta">
@@ -1034,6 +1189,7 @@ export function DeliverableCard({ file, onMention }: {
                     ? 'Android 安装包（APK）结构预览：图标、清单、代码与资源目录'
                     : '压缩包目录预览'}</div></div>
               </div>
+              {viewer.note && <p className="pv-live">{viewer.note}</p>}
               <div className="pv-meta">
                 <div><small>文件总数</small>{viewer.entries.length}</div>
                 <div><small>解压后大小</small>{fmtSize(viewer.entries.reduce((a, e) => a + e.size, 0))}</div>

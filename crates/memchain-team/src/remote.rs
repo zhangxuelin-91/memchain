@@ -22,6 +22,9 @@ pub struct RemoteError {
     /// 队长机结构化原因（如 team_banned 被踢拉黑），
     /// 前端据此提示并退出房间态，不靠 hint 文案猜。
     pub reason: Option<String>,
+    /// 队长机为令牌轮换现发的一次性 nonce（team_token_invalid
+    /// 时随错误回，见 token 模块挑战-应答）。
+    pub rotation_nonce: Option<String>,
 }
 
 impl RemoteError {
@@ -32,6 +35,7 @@ impl RemoteError {
             member_token: None,
             member_id: None,
             reason: None,
+            rotation_nonce: None,
         }
     }
     fn with_issued(mut self, token: Option<&str>, member_id: Option<&str>) -> Self {
@@ -49,7 +53,9 @@ impl RemoteError {
         let reason = v.get("reason").and_then(Value::as_str)
             .filter(|r| !r.is_empty()).map(str::to_string);
         let status = if reason.as_deref() == Some("team_banned") { 403 } else { 502 };
-        RemoteError { reason, ..RemoteError::new(status, hint_of(v, fallback)) }
+        let rotation_nonce = v.get("rotationNonce").and_then(Value::as_str)
+            .filter(|r| !r.is_empty()).map(str::to_string);
+        RemoteError { reason, rotation_nonce, ..RemoteError::new(status, hint_of(v, fallback)) }
     }
 }
 
@@ -172,10 +178,12 @@ fn seq_reset(d: &Value, since: &str) -> bool {
 /// 鉴权，哈希本身不是凭据）。兼容旧队长机：旧版忽略
 /// 哈希字段、已在册成员无明文回 team_token_invalid，
 /// 此时才带明文重试一次（新成员旧版照常签发回传）。
-fn join_captain(base: &str, code: &str, member_id: Option<&str>, member_token: Option<&str>, member_token_hash: Option<&str>) -> Result<Value, RemoteError> {
+fn join_captain(base: &str, code: &str, member_id: Option<&str>, member_token: Option<&str>, member_token_hash: Option<&str>, rotation_old_hash: Option<&str>) -> Result<Value, RemoteError> {
     let token = member_token.filter(|s| !s.is_empty());
     let hash = member_token_hash.filter(|s| !s.is_empty());
-    let attempt = |with_plaintext: bool| -> Result<Value, RemoteError> {
+    let attempt = |with_plaintext: bool,
+                   proof: Option<(&str, &str)>|
+     -> Result<Value, RemoteError> {
         let mut join_body = json!({ "code": code });
         if let Some(mid) = member_id.filter(|s| !s.is_empty()) {
             join_body["memberId"] = json!(mid);
@@ -187,6 +195,10 @@ fn join_captain(base: &str, code: &str, member_id: Option<&str>, member_token: O
         }
         if let Some(h) = hash {
             join_body["memberTokenHash"] = json!(h);
+        }
+        if let Some((nonce, proof)) = proof {
+            join_body["memberTokenNonce"] = json!(nonce);
+            join_body["memberTokenProof"] = json!(proof);
         }
         let mut resp = client()?
             .post(format!("{base}/api/team/join"))
@@ -205,14 +217,38 @@ fn join_captain(base: &str, code: &str, member_id: Option<&str>, member_token: O
     };
     if hash.is_none() {
         // 无自生成哈希（旧调用方）：维持旧口径带明文
-        return attempt(true);
+        return attempt(true, None);
     }
-    match attempt(false) {
+    match attempt(false, None) {
         Err(e)
-            if token.is_some()
-                && e.reason.as_deref() == Some("team_token_invalid") =>
+            if e.reason.as_deref() == Some("team_token_invalid") =>
         {
-            attempt(true)
+            // 队长换 IP 轮换（0.4.17）：队长机回一次性 nonce
+            // 且本机按 code+memberId 索引找到旧令牌时，以
+            // 旧哈希算绑定新哈希的 proof 重试，队长机验过
+            // 才轮换存档哈希；不送旧明文/旧哈希原文。
+            if let (Some(old_hash), Some(nonce), Some(mid), Some(new_hash)) = (
+                rotation_old_hash.filter(|h| !h.is_empty()),
+                e.rotation_nonce.as_deref(),
+                member_id.filter(|m| !m.is_empty()),
+                hash,
+            ) {
+                if old_hash != new_hash {
+                    let proof = crate::token::token_rotation_proof(
+                        old_hash, nonce, code, mid, new_hash);
+                    return attempt(false, Some((nonce, &proof)));
+                }
+            }
+            // 有旧令牌索引却没拿到 nonce（队长机旧版）：明文
+            // 回退送的是新令牌、与存档旧哈希必对不上，只会
+            // 把新明文白送给对方，直接报错走换标识入口。
+            if rotation_old_hash.is_some() {
+                return Err(e);
+            }
+            if token.is_some() {
+                return attempt(true, None);
+            }
+            Err(e)
         }
         other => other,
     }
@@ -227,7 +263,7 @@ pub fn mirror(
     member_id: Option<&str>,
     since: &str,
 ) -> Result<Value, RemoteError> {
-    mirror_wait(captain_url, code, member_id, None, None, since, 0)
+    mirror_wait(captain_url, code, member_id, None, None, None, since, 0)
 }
 
 /// pull 鉴权 query（memberId+memberToken 成对才带）。
@@ -255,6 +291,7 @@ pub fn mirror_wait(
     member_id: Option<&str>,
     member_token: Option<&str>,
     member_token_hash: Option<&str>,
+    rotation_old_hash: Option<&str>,
     since: &str,
     wait_ms: u64,
 ) -> Result<Value, RemoteError> {
@@ -302,7 +339,7 @@ pub fn mirror_wait(
         }
     };
     if since_n <= 0.0 {
-        let joined = join_captain(base, code, member_id, member_token, member_token_hash)?;
+        let joined = join_captain(base, code, member_id, member_token, member_token_hash, rotation_old_hash)?;
         absorb_join(&joined, &mut effective_member, &mut effective_token, &mut issued_token, &mut issued_id);
         join_member = Some(joined);
     }
@@ -317,7 +354,7 @@ pub fn mirror_wait(
         .with_issued(issued_token.as_deref(), issued_id.as_deref()))?;
     if !ok_flag(&d) && since_n > 0.0 {
         // 队长重启/房间重建后成员表可能没我：补 join 后全量重拉
-        let joined = join_captain(base, code, member_id, member_token, member_token_hash)
+        let joined = join_captain(base, code, member_id, member_token, member_token_hash, rotation_old_hash)
             .map_err(|e| e.with_issued(issued_token.as_deref(), issued_id.as_deref()))?;
         absorb_join(&joined, &mut effective_member, &mut effective_token, &mut issued_token, &mut issued_id);
         join_member = Some(joined);
@@ -343,7 +380,7 @@ pub fn mirror_wait(
             .and_then(Value::as_array)
             .map(|a| a.iter().any(|m| m.as_str() == Some(mid.as_str())));
         if listed == Some(false) {
-            let joined = join_captain(base, code, Some(&mid), effective_token.as_deref(), member_token_hash)
+            let joined = join_captain(base, code, Some(&mid), effective_token.as_deref(), member_token_hash, rotation_old_hash)
                 .map_err(|e| e.with_issued(issued_token.as_deref(), issued_id.as_deref()))?;
             absorb_join(&joined, &mut effective_member, &mut effective_token, &mut issued_token, &mut issued_id);
             join_member = Some(joined);
@@ -395,6 +432,7 @@ pub fn push_remote(
     member_id: &str,
     member_token: Option<&str>,
     member_token_hash: Option<&str>,
+    rotation_old_hash: Option<&str>,
     kind: &str,
     payload_json: &str,
     client_event_id: Option<&str>,
@@ -435,7 +473,7 @@ pub fn push_remote(
         // 队长恢复旧状态/重启丢了我的成员记录：补 join 后
         // 原样重发一次（clientEventId 不变，队长侧幂等去重，
         // 不会重复入列），不用队员手动退出重加。
-        let joined = join_captain(base, code, Some(member_id), member_token, member_token_hash)?;
+        let joined = join_captain(base, code, Some(member_id), member_token, member_token_hash, rotation_old_hash)?;
         let issued = joined.get("memberToken").and_then(Value::as_str)
             .filter(|t| !t.is_empty()).map(str::to_string);
         if let Some(t) = issued.as_deref() {
@@ -671,7 +709,7 @@ mod tests {
                 r#"{"ok":true,"seq":6,"members":["m2","m1"],"events":[{"seq":6,"type":"join","memberId":"m1"}]}"#,
             ),
         ]);
-        let out = mirror_wait(&base, "123456", Some("m1"), None, None, "5", 0).unwrap();
+        let out = mirror_wait(&base, "123456", Some("m1"), None, None, None, "5", 0).unwrap();
         assert_eq!(out["members"].as_array().unwrap().len(), 2);
         assert_eq!(out["seq"], 6);
         assert_eq!(seen.lock().unwrap().len(), 3);
@@ -695,7 +733,7 @@ mod tests {
                 r#"{"ok":true,"seq":6,"members":["m2","m1"],"events":[]}"#,
             ),
         ]);
-        let out = mirror_wait(&base, "123456", Some("m1"), Some("old-token"), None, "5", 0).unwrap();
+        let out = mirror_wait(&base, "123456", Some("m1"), Some("old-token"), None, None, "5", 0).unwrap();
         assert_eq!(out["memberToken"], "new-token");
         let paths = seen.lock().unwrap();
         assert!(paths[0].contains("memberToken=old-token"), "{}", paths[0]);
@@ -716,7 +754,7 @@ mod tests {
                 r#"{"ok":true,"seq":1,"members":["m-new"],"events":[]}"#,
             ),
         ]);
-        let out = mirror_wait(&base, "123456", None, None, None, "0", 0).unwrap();
+        let out = mirror_wait(&base, "123456", None, None, None, None, "0", 0).unwrap();
         assert_eq!(out["memberId"], "m-new");
         let paths = seen.lock().unwrap();
         assert!(paths[1].contains("memberId=m-new"), "{}", paths[1]);
@@ -731,7 +769,7 @@ mod tests {
             ("/api/team/join", r#"{"ok":true,"memberId":"m1","memberToken":"tok-new","members":["m1"],"seq":1}"#),
             ("/api/team/pull", r#"{"ok":false,"hint":"房间不存在"}"#),
         ]);
-        let err = mirror_wait(&base, "123456", Some("m1"), None, None, "0", 0).unwrap_err();
+        let err = mirror_wait(&base, "123456", Some("m1"), None, None, None, "0", 0).unwrap_err();
         assert_eq!(err.member_token.as_deref(), Some("tok-new"));
         assert_eq!(err.member_id.as_deref(), Some("m1"));
     }
@@ -741,7 +779,7 @@ mod tests {
         let (base, _seen) = mock_captain(vec![
             ("/api/team/join", r#"{"ok":false,"reason":"team_banned","hint":"你已被队长移出这个团队，不能再加入"}"#),
         ]);
-        let err = mirror_wait(&base, "123456", Some("m1"), None, None, "0", 0).unwrap_err();
+        let err = mirror_wait(&base, "123456", Some("m1"), None, None, None, "0", 0).unwrap_err();
         assert_eq!(err.status, 403);
         assert_eq!(err.reason.as_deref(), Some("team_banned"));
     }
@@ -755,7 +793,7 @@ mod tests {
             ("/api/team/join", r#"{"ok":true,"memberId":"m1","memberToken":"tok-2","members":["m1"],"seq":1}"#),
             ("/api/team/push", r#"{"ok":false,"hint":"房间已解散"}"#),
         ]);
-        let err = push_remote(&base, "123456", "m1", None, None, "chat",
+        let err = push_remote(&base, "123456", "m1", None, None, None, "chat",
             r#"{"id":"c1","text":"hi"}"#, Some("c1")).unwrap_err();
         assert_eq!(err.member_token.as_deref(), Some("tok-2"));
         assert_eq!(err.member_id.as_deref(), Some("m1"));
@@ -771,7 +809,7 @@ mod tests {
             ("/api/team/pull", r#"{"ok":true,"seq":1,"members":["m1"],"events":[]}"#),
         ]);
         let out = mirror_wait(&base, "123456", Some("m1"), Some("tok-self"),
-            Some(&hash), "0", 0).unwrap();
+            Some(&hash), None, "0", 0).unwrap();
         assert!(out.get("memberToken").is_none());
         let seen = seen.lock().unwrap();
         assert!(seen[0].contains(&format!(r#""memberTokenHash":"{hash}""#)), "{}", seen[0]);
@@ -791,7 +829,7 @@ mod tests {
             ("/api/team/pull", r#"{"ok":true,"seq":1,"members":["m1"],"events":[]}"#),
         ]);
         let out = mirror_wait(&base, "123456", Some("m1"), Some("tok-self"),
-            Some(&hash), "0", 0).unwrap();
+            Some(&hash), None, "0", 0).unwrap();
         assert_eq!(out["seq"], 1);
         let seen = seen.lock().unwrap();
         assert!(!seen[0].contains(r#""memberToken":"#), "首试只送哈希: {}", seen[0]);
@@ -810,6 +848,7 @@ mod tests {
             "http://127.0.0.1:1",
             "123456",
             "m1",
+            None,
             None,
             None,
             "subtask",
@@ -939,6 +978,7 @@ mod tests {
             "m1",
             None,
             None,
+            None,
             "chat",
             r#"{"id":"c1","text":"hi"}"#,
             Some("c1"),
@@ -946,5 +986,39 @@ mod tests {
         .unwrap();
         assert_eq!(out["seq"], 2);
         assert_eq!(seen.lock().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn join_rotation_proof_retries_without_old_plaintext() {
+        // 队长换 IP：新令牌哈希 join 被拒并回 nonce，本机
+        // 以旧哈希算 proof 重试；全程不送旧明文/旧哈希原文
+        let old_hash = crate::token::sha256_hex(b"old-token");
+        let new_hash = crate::token::sha256_hex(b"new-token");
+        let (base, seen) = mock_captain(vec![
+            ("/api/team/join", r#"{"ok":false,"reason":"team_token_invalid","hint":"成员令牌不对","rotationNonce":"nonce-9"}"#),
+            ("/api/team/join", r#"{"ok":true,"memberId":"m1","members":["m1"],"seq":3}"#),
+            ("/api/team/pull", r#"{"ok":true,"seq":3,"members":["m1"],"events":[]}"#),
+        ]);
+        let out = mirror_wait(&base, "123456", Some("m1"), Some("new-token"),
+            Some(&new_hash), Some(&old_hash), "0", 0).unwrap();
+        assert_eq!(out["seq"], 3);
+        let seen = seen.lock().unwrap();
+        let proof = crate::token::token_rotation_proof(
+            &old_hash, "nonce-9", "123456", "m1", &new_hash);
+        assert!(seen[1].contains(&format!(r#""memberTokenProof":"{proof}""#)),
+            "重试带绑定 proof: {}", seen[1]);
+        assert!(seen[1].contains(r#""memberTokenNonce":"nonce-9""#));
+        for req in seen.iter() {
+            assert!(!req.contains("old-token"), "不送旧明文: {req}");
+            assert!(!req.contains(&old_hash), "不送旧哈希原文: {req}");
+        }
+        // 有旧索引但队长机旧版不回 nonce：不把新明文白送出去
+        let (base2, seen2) = mock_captain(vec![
+            ("/api/team/join", r#"{"ok":false,"reason":"team_token_invalid","hint":"成员令牌不对"}"#),
+        ]);
+        let err = mirror_wait(&base2, "123456", Some("m1"), Some("new-token"),
+            Some(&new_hash), Some(&old_hash), "0", 0).unwrap_err();
+        assert_eq!(err.reason.as_deref(), Some("team_token_invalid"));
+        assert_eq!(seen2.lock().unwrap().len(), 1, "不做明文回退");
     }
 }

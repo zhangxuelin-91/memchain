@@ -157,16 +157,18 @@ check('App 传 typing+busy+sessionId',
   appTsx.includes('typing={s.busy && !!session && s.generatingId === session.id}')
   && appTsx.includes('busy={s.busy}')
   && appTsx.includes('sessionId={session?.id ?? null}'));
-check('ask key 用消息身份不用内容哈希',
+check('ask key 用内容哈希+出现序号不用created',
   chatTsx.includes('key={identity}')
-  && chatTsx.includes('const identity = `${sessionId ?? \'\'}:${i}:${m.created ?? \'\'}`'));
+  && chatTsx.includes(':ask:${hash}:${n}'));
 check('10) askKey 拼 sessionId（经 identity）',
   chatTsx.includes('askKeyOf(asks, identity)'));
 
 // --- 真跑 ask 编解码（抽 ChatView 段编译） ---
 const seg = chatTsx.slice(
-  chatTsx.indexOf('const ASK_DATA_RE'),
-  chatTsx.indexOf('/** 目录条目文案'));
+  chatTsx.indexOf('function parseAsk'),
+  chatTsx.indexOf('function MessageBody'))
+  + chatTsx.slice(chatTsx.indexOf('const ASK_DATA_RE'),
+    chatTsx.indexOf('/** 目录条目文案'));
 const askDir = `${tmpBase}/ask`;
 mkdirSync(askDir, { recursive: true });
 writeFileSync(`${askDir}/ask.ts`,
@@ -174,7 +176,7 @@ writeFileSync(`${askDir}/ask.ts`,
   + 'interface Message { role: string; text: string }\n'
   + seg
   + '\nexport { encodeAskAnswer, decodeAskAnswer, stripAskData,'
-  + ' stripUnclosedAsk, answeredFromHistory };\n');
+  + ' stripUnclosedAsk, resolveAskCards };\n');
 execFileSync(`${ROOT}/app/node_modules/.bin/tsc`, [
   `${askDir}/ask.ts`, '--outDir', `${askDir}/out`,
   '--module', 'commonjs', '--target', 'es2022', '--skipLibCheck',
@@ -194,22 +196,27 @@ check('展示行不变（数据行摘掉后与旧格式一致）',
     const parts = i === 0 ? ['甲、乙', '补充第一行\n补充第二行'] : ['丙'];
     return `${a.q} —— 我选：${parts.join('、')}`;
   }).join('\n'), ask.stripAskData(encoded));
-let hist = ask.answeredFromHistory(asks,
-  [{ role: 'user', text: encoded }]);
+const askMsg = (qs) => ({ role: 'assistant',
+  text: '```ask\n' + JSON.stringify({ questions: qs }) + '\n```' });
+let hist = ask.resolveAskCards(
+  [askMsg(asks), { role: 'user', text: encoded }], 's1').get(0)?.historyAnswer;
 check('结构化回填：、选项/换行题面/同题面各归各份/补充换行',
   hist && hist.picked[0].join() === '甲、乙'
   && hist.picked[1].join() === '丙'
   && hist.custom[0] === '补充第一行\n补充第二行',
   JSON.stringify(hist));
-hist = ask.answeredFromHistory(
-  [{ q: '同题', options: ['A', 'B'] }, { q: '同题', options: ['A', 'B'] }],
-  [{ role: 'user', text: '同题 —— 我选：A\n同题 —— 我选：B' }]);
+hist = ask.resolveAskCards(
+  [askMsg([{ q: '同题', options: ['A', 'B'] },
+    { q: '同题', options: ['A', 'B'] }]),
+   { role: 'user', text: '同题 —— 我选：A\n同题 —— 我选：B' }],
+  's1').get(0)?.historyAnswer;
 check('旧格式同题面顺序消费',
   hist && hist.picked[0].join() === 'A' && hist.picked[1].join() === 'B',
   JSON.stringify(hist));
 check('别的卡的结构化答案不误认',
-  ask.answeredFromHistory([{ q: '别的题', options: ['A', 'B'] }],
-    [{ role: 'user', text: encoded }]) === null);
+  !ask.resolveAskCards(
+    [askMsg([{ q: '别的题', options: ['A', 'B'] }]),
+     { role: 'user', text: encoded }], 's1').get(0)?.historyAnswer);
 check('流式未闭合 ask 隐藏',
   ask.stripUnclosedAsk('前文\n```ask\n{"questions":[{"q":"选')
     === '前文'

@@ -337,6 +337,16 @@ export default function Sidebar({
       .filter((id) => id !== 'captain' && id !== teamSide?.myId)
       .map((id) => byId.get(id) ?? { id, name: id, lastSeen: 0 });
   };
+  /** 发布快照后复检用的最新在场快照（0.4.17）：TeamPanel
+   * 每轮归约都写 localStorage，闭包 teamSide 是点击时
+   * 旧值；发布耗时期间任务完成/队员上线/退出要以最新
+   * 为准。prop 传入时以 prop 为准（测试/上层托管）。 */
+  const freshTeamSide = (): TeamSidebarState | null => {
+    const team = useAppStore.getState().team;
+    if (!team) return null;
+    const raw = teamSidebar !== undefined ? teamSidebar : loadTeamSidebar();
+    return raw && raw.code === team.code ? raw : null;
+  };
   // 队长身份只认 store 当前房间：旧房快照 role=captain
   // 不能让已是队员的本机还弹分配菜单（点了才失败）
   const isCaptain = () =>
@@ -425,6 +435,25 @@ export default function Sidebar({
         // 重点/面板与右键各分一次都落同一任务，core 幂等去重
         const taskId = existingTaskId || `task-${session.id}`;
         await requestTeamPublish([session.id, parent?.id ?? '']);
+        // 发布后复检（0.4.17）：期间任务完成/目标退出/
+        // 房间解散/换房时中止，不发归约忽略的改派还
+        // 乐观更新头像假报成功
+        {
+          const teamNow = useAppStore.getState().team;
+          if (!teamNow || teamNow.role !== 'captain'
+            || teamNow.code !== team.code) {
+            throw new Error('已切换房间，分配中止');
+          }
+          const fresh = freshTeamSide();
+          if (fresh?.dissolved) throw new Error('房间已解散，分配中止');
+          if (existingTaskId
+            && fresh?.taskSessions[session.id]?.status === 'done') {
+            throw new Error('任务刚已完成，不能改派');
+          }
+          if (!assignableMembers().some((m) => m.id === member.id)) {
+            throw new Error('指派的队员已不在房间，分配中止，重新选人');
+          }
+        }
         await api.teamPush(existingTaskId ? {
           code: team.code, type: 'reassign', memberId: 'captain',
           payload: { taskId, assignee: member.id, at: Date.now() },
@@ -503,6 +532,28 @@ export default function Sidebar({
         throw new Error('只有队长能接管，确认已创建房间');
       }
       await requestTeamPublish([assignMenu.sessionId]);
+      // 发布后复检（0.4.17）：期间任务完成/指派变化/
+      // 队员上线/解散换房时中止，不抢活不假报接管
+      {
+        const teamNow = useAppStore.getState().team;
+        if (!teamNow || teamNow.role !== 'captain'
+          || teamNow.code !== team.code) {
+          throw new Error('已切换房间，接管中止');
+        }
+        const fresh = freshTeamSide();
+        if (fresh?.dissolved) throw new Error('房间已解散，接管中止');
+        const cur = fresh?.taskSessions[assignMenu.sessionId];
+        if (cur?.status === 'done') {
+          throw new Error('任务刚已完成，不用接管');
+        }
+        if (cur && cur.assigneeId !== presence.assigneeId) {
+          throw new Error('任务指派刚已变化，接管中止，刷新后再看');
+        }
+        if (cur?.assigneeId && cur.assigneeId !== 'captain'
+          && presenceOnline(cur.assigneeLastSeen, Date.now())) {
+          throw new Error('队员刚已上线，接管中止，不抢活');
+        }
+      }
       await api.teamPush({
         code: team.code, type: 'takeover', memberId: 'captain',
         payload: { taskId: presence.taskId, at: Date.now() },

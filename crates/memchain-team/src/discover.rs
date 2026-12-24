@@ -47,9 +47,16 @@ pub const BEACON_INTERVAL_MS: u64 = 3_000;
 /// peer 过期阈值：15s（约连丢 5 条信标）没再听到视为离线
 /// 移除。边界口径：age == TTL 仍保留，age > TTL 过期。
 pub const PEER_TTL_MS: u64 = 15_000;
-/// peer 表上限：防局域网里有人狂发伪造 id 信标撑爆内存；
-/// 满时淘汰最久没听到的那个（真好友每 3s 刷新，不会被挤掉）。
+/// peer 表上限：防局域网里有人狂发伪造 id 信标撑爆内存。
 pub const MAX_PEERS: usize = 128;
+/// 同一来源 IP 的 peer 上限（0.4.17 防洪泛）：一台机器
+/// 正常 1-2 个实例（多 core 通道同 id 去重），8 已宽裕；
+/// 单 IP 伪造上百 id 时只占自己 8 格，挤不掉真好友。
+pub const MAX_PEERS_PER_ADDRESS: usize = 8;
+/// 满表淘汰的最近保护窗：最近 9 秒（约 3 条信标）听到
+/// 过的条目不淘汰——洪泛新 id 不能把刚刷新过的真好友
+/// 挤掉；全表都新鲜时新 id 直接拒绝，等旧条目过期。
+pub const PEER_EVICT_PROTECT_MS: u64 = 9_000;
 /// 信标报文上限：正常信标百字节级，超限直接丢弃不解析。
 pub const MAX_BEACON_BYTES: usize = 1024;
 /// 昵称展示上限（字符数），超长截断防列表被撑坏。
@@ -321,15 +328,37 @@ impl PeerTable {
         // 同地址同端口的旧 id 让位（对方换了实例/重装）
         self.peers
             .retain(|id, p| id == &beacon.id || p.address != address || p.port != beacon.port);
-        if !self.peers.contains_key(&beacon.id) && self.peers.len() >= MAX_PEERS {
-            // 满表淘汰最久没听到的（同刻按 id 定序，保证确定性）
-            if let Some(oldest) = self
+        if !self.peers.contains_key(&beacon.id) {
+            // 按源 IP 限新 id（0.4.17）：单机洪泛伪造 id
+            // 只占自己名额；已在表条目刷新不受限。
+            let same_address = self
                 .peers
                 .values()
-                .min_by(|a, b| (a.last_seen_ms, &a.id).cmp(&(b.last_seen_ms, &b.id)))
-                .map(|p| p.id.clone())
-            {
-                self.peers.remove(&oldest);
+                .filter(|p| p.address == address)
+                .count();
+            if same_address >= MAX_PEERS_PER_ADDRESS {
+                return false;
+            }
+            if self.peers.len() >= MAX_PEERS {
+                // 满表只淘汰保护窗外最久没听到的（同刻按
+                // id 定序）；全表新鲜时拒绝新 id，不挤真好友
+                let oldest = self
+                    .peers
+                    .values()
+                    .filter(|p| {
+                        now_ms.saturating_sub(p.last_seen_ms)
+                            > PEER_EVICT_PROTECT_MS
+                    })
+                    .min_by(|a, b| {
+                        (a.last_seen_ms, &a.id).cmp(&(b.last_seen_ms, &b.id))
+                    })
+                    .map(|p| p.id.clone());
+                match oldest {
+                    Some(oldest) => {
+                        self.peers.remove(&oldest);
+                    }
+                    None => return false,
+                }
             }
         }
         self.peers.insert(
@@ -925,17 +954,17 @@ mod tests {
         table.observe(
             &beacon("p001", "好友001", 17890),
             "192.168.1.3",
-            5_000,
+            12_000,
             "self1",
         );
         table.observe(
             &beacon("new1", "新好友", 17890),
             "192.168.1.200",
-            5_000,
+            12_000,
             "self1",
         );
         assert_eq!(table.len(), MAX_PEERS);
-        let snap = table.snapshot(5_000);
+        let snap = table.snapshot(12_000);
         assert!(snap.iter().any(|p| p.id == "new1"));
         assert!(snap.iter().any(|p| p.id == "p001"));
         assert!(!snap.iter().any(|p| p.id == "p000"));
@@ -944,5 +973,35 @@ mod tests {
         let mut sorted = names.clone();
         sorted.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()));
         assert_eq!(names, sorted);
+    }
+
+    #[test]
+    fn peer_flood_from_one_ip_cannot_evict_fresh_friend() {
+        // 单 IP 伪造 id 洪泛：每 IP 上限封顶，真好友不被挤
+        let mut table = PeerTable::new();
+        assert!(table.observe(&beacon("friend1", "真好友", 17890),
+            "192.168.1.6", 10_000, "self1"));
+        for i in 0..200 {
+            table.observe(&beacon(&format!("fake{i}"), "伪造", 20_000 + i as u16),
+                "192.168.1.99", 10_000, "self1");
+        }
+        let snap = table.snapshot(10_000);
+        assert!(snap.iter().any(|p| p.id == "friend1"), "真好友不被洪泛挤掉");
+        assert_eq!(snap.iter().filter(|p| p.address == "192.168.1.99").count(),
+            MAX_PEERS_PER_ADDRESS, "单 IP 名额封顶");
+        // 满表且全新鲜：新 id 拒绝，不淘汰最近条目
+        let mut full = PeerTable::new();
+        for i in 0..MAX_PEERS {
+            full.observe(&beacon(&format!("p{i:03}"), "好友", 17890),
+                &format!("192.168.{}.{}", i / 250, i % 250 + 2), 10_000, "self1");
+        }
+        assert_eq!(full.len(), MAX_PEERS);
+        assert!(!full.observe(&beacon("newbie", "新人", 17890),
+            "192.168.9.9", 11_000, "self1"),
+            "全表新鲜时不淘汰最近条目给新 id");
+        assert_eq!(full.len(), MAX_PEERS);
+        // 保护窗过后最旧可淘汰、新人可入
+        assert!(full.observe(&beacon("newbie", "新人", 17890),
+            "192.168.9.9", 10_000 + PEER_EVICT_PROTECT_MS + 1, "self1"));
     }
 }

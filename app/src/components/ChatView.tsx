@@ -63,15 +63,48 @@ interface AskQ { q: string; options: string[] }
 function parseAsk(text: string): { clean: string; asks: AskQ[]; notes: string[] } {
   const asks: AskQ[] = [];
   const notes: string[] = [];
-  let clean = '';
-  let last = 0;
-  for (const m of text.matchAll(/```ask\s*([\s\S]*?)```/g)) {
-    clean += text.slice(last, m.index);
-    last = m.index + m[0].length;
+  const cleanLines: string[] = [];
+  const lines = text.split('\n');
+  // 按行扫描（0.4.17）：开围栏容忍 ```ask json；闭合只认独占
+  // 一行的 ```——选项字符串里含 ```（同行）不再提前截断 JSON。
+  // 未闭合块（生成已结束仍没闭合）不裸露半截 JSON，明示格式
+  // 不完整；流式中由 stripUnclosedAsk 先摘掉，不出提示。
+  const OPEN_RE = /^\s*```ask(?=$|\s|\{)(?:\s+json)?\s*(.*)$/;
+  for (let i = 0; i < lines.length; i++) {
+    const open = OPEN_RE.exec(lines[i]);
+    if (!open) { cleanLines.push(lines[i]); continue; }
+    const rawLines = [lines[i]];
+    const bodyLines: string[] = [];
+    let closed = false;
+    const head = open[1].trim();
+    if (head) {
+      // 单行块 ```ask {...}```：行尾围栏即闭合
+      if (head.endsWith('```') && head.length > 3) {
+        bodyLines.push(head.slice(0, -3));
+        closed = true;
+      } else bodyLines.push(head);
+    }
+    while (!closed && ++i < lines.length) {
+      rawLines.push(lines[i]);
+      if (lines[i].trim() === '```') { closed = true; break; }
+      // 内容行以 ``` 收尾且拼上后 JSON 可解析（如 }```）也算
+      // 闭合；解析不了说明 ``` 在选项字符串里，继续收行。
+      const tail = lines[i].trimEnd();
+      if (tail.endsWith('```')) {
+        const cand = [...bodyLines, tail.slice(0, -3)].join('\n');
+        try { JSON.parse(cand); bodyLines.push(tail.slice(0, -3)); closed = true; break; }
+        catch { /* 选项内含围栏，整行都是内容 */ }
+      }
+      bodyLines.push(lines[i]);
+    }
+    if (!closed) {
+      notes.push('有一段询问格式不完整（未闭合），未显示');
+      continue;
+    }
     let blockAsks: AskQ[] = [];
     let broken = false;
     try {
-      const d = JSON.parse(m[1]) as { questions?: unknown };
+      const d = JSON.parse(bodyLines.join('\n')) as { questions?: unknown };
       const raw = Array.isArray(d.questions) ? d.questions : [];
       // 总题封顶 3（跨全部 ask 块）：旧版每块各 3 题，多块
       // 能堆出十几题的询问墙。超额明示，不静默吞。
@@ -107,13 +140,12 @@ function parseAsk(text: string): { clean: string; asks: AskQ[]; notes: string[] 
     if (broken) {
       // 保留原文 + 明说，不让问题凭空消失
       notes.push('有一段询问格式无法解析，已按原文显示在上方');
-      clean += m[0];
+      cleanLines.push(...rawLines);
     } else {
       asks.push(...blockAsks);
     }
   }
-  clean += text.slice(last);
-  return { clean: clean.trim(), asks, notes };
+  return { clean: cleanLines.join('\n').trim(), asks, notes };
 }
 function MessageBody({ text, onAsk, busy, askEnabled = false,
   expired = false, identity = '', streaming = false,
@@ -123,7 +155,7 @@ function MessageBody({ text, onAsk, busy, askEnabled = false,
   askEnabled?: boolean;
   /** 被后续对话越过且未答的旧询问卡：已过期，不可再提交 */
   expired?: boolean;
-  /** 消息身份（sessionId+下标+落库时间），ask 落库键的一部分 */
+  /** 消息身份（sessionId+同内容 ask 出现序号），ask 落库键的一部分 */
   identity?: string;
   /** 本条正在流式生成：未闭合的 ask 块先隐藏，不裸露半截 JSON */
   streaming?: boolean;
@@ -162,25 +194,37 @@ function MessageBody({ text, onAsk, busy, askEnabled = false,
     () => historyAnswer?.custom ?? saved?.custom ?? {});
   const [answered, setAnswered] = useState(
     () => !!historyAnswer || !!saved?.answered);
-  // 流式挂载时 ask 块还没闭合、askKey 为空，saved 初值是 null；
-  // ask 卡出现后旧版不再读落库，刷新前选好的/已答的选中态
-  // 全丢（只剩空卡或误判过期）。askKey 首次出现时补读一次；
-  // 补读那一轮的落库 effect 跳过，免得用空态盖掉存档再写回。
-  const loadedAskKeyRef = useRef('');
+  // 状态同步（0.4.17）：historyAnswer 后到（消息后加载/答案
+  // 后落库）必须回填已答，旧版只在挂载初值读一次，后到的
+  // 已答判定永远不回填、卡停在未答/已过期。askKey 变化
+  // （流式补齐/组件复用到另一张卡）按新键重读存档，无存档
+  // 清零，旧版把上一张卡的选中态串到新卡。已答优先于存档。
+  // 同步那一轮跳过落库 effect，免得用旧态盖新键存档。
+  const syncedRef = useRef<{ key: string; hist: string } | null>(null);
   const skipSaveOnceRef = useRef(false);
+  const histSig = historyAnswer ? JSON.stringify(historyAnswer) : '';
   useEffect(() => {
-    if (!askKey || loadedAskKeyRef.current === askKey) return;
-    const firstMount = loadedAskKeyRef.current === '' && !!saved;
-    loadedAskKeyRef.current = askKey;
-    if (firstMount || historyAnswer) return;
-    const v = loadAskSaved(askKey);
-    if (!v) return;
-    skipSaveOnceRef.current = true;
-    setPicked(sanitize(v.picked));
-    setCustom(v.custom);
-    setAnswered(v.answered);
+    const prev = syncedRef.current;
+    if (prev && prev.key === askKey && prev.hist === histSig) return;
+    const first = prev === null;
+    syncedRef.current = { key: askKey, hist: histSig };
+    if (historyAnswer) {
+      skipSaveOnceRef.current = true;
+      setPicked(sanitize(historyAnswer.picked));
+      setCustom(historyAnswer.custom);
+      setAnswered(true);
+      return;
+    }
+    if (first) return; // 初值已按 saved/historyAnswer 初始化
+    if (prev && prev.key !== askKey) {
+      const v = askKey ? loadAskSaved(askKey) : null;
+      skipSaveOnceRef.current = true;
+      setPicked(sanitize(v?.picked));
+      setCustom(v?.custom ?? {});
+      setAnswered(!!v?.answered);
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [askKey]);
+  }, [askKey, histSig]);
   // 提交中锁：answered 只在发送被受理后置位，await 期间连点/连按
   // Enter 会重复发同一份答案（审计 0.4.8 后小修）
   const [submitting, setSubmitting] = useState(false);
@@ -276,12 +320,8 @@ interface AskSaved {
 }
 const ASK_STORE_KEY = 'memchain-ask-state-v1';
 function askKeyOf(asks: AskQ[], identity: string): string {
-  const raw = asks.map((a) => `${a.q}\u0000${a.options.join('\u0001')}`).join('\u0002');
-  let h = 5381;
-  for (let i = 0; i < raw.length; i++) h = ((h << 5) + h + raw.charCodeAt(i)) >>> 0;
-  // 身份含 sessionId：旧键只有落库时间+内容哈希，两个对话里
-  // 同一时刻同题的选中态会串（0.4.13）。
-  return `${identity}:${h.toString(36)}:${asks.length}`;
+  // 身份含 sessionId+同内容序号：同题不同卡/不同对话不串
+  return `${identity}:${askContentHash(asks)}:${asks.length}`;
 }
 function loadAskSaved(key: string): AskSaved | null {
   try {
@@ -345,7 +385,7 @@ function encodeAskAnswer(
   const data = {
     v: 2, identity,
     answers: asks.map((a, i) => ({
-      q: a.q, picked: picked[i] ?? [],
+      q: a.q, options: a.options, picked: picked[i] ?? [],
       custom: (custom[i] ?? '').trim(),
     })),
   };
@@ -356,10 +396,11 @@ function encodeAskAnswer(
     .replace(/=+$/, '');
   return `${lines}\n【询问答案数据：${b64}】`;
 }
-function decodeAskAnswer(text: string): {
+interface DecodedAskAnswer {
   identity?: string;
-  answers: { q: string; picked: string[]; custom: string }[];
-} | null {
+  answers: { q: string; options?: string[]; picked: string[]; custom: string }[];
+}
+function decodeAskAnswer(text: string): DecodedAskAnswer | null {
   const m = [...text.matchAll(ASK_DATA_RE)].pop();
   if (!m) return null;
   try {
@@ -370,12 +411,15 @@ function decodeAskAnswer(text: string): {
       answers?: unknown; identity?: unknown;
     };
     if (!Array.isArray(d.answers)) return null;
-    const out: { q: string; picked: string[]; custom: string }[] = [];
+    const out: DecodedAskAnswer['answers'] = [];
     for (const x of d.answers) {
-      const a = x as { q?: unknown; picked?: unknown; custom?: unknown };
+      const a = x as { q?: unknown; options?: unknown; picked?: unknown; custom?: unknown };
       if (typeof a?.q !== 'string' || !Array.isArray(a.picked)) return null;
       out.push({
         q: a.q,
+        options: Array.isArray(a.options)
+          ? a.options.filter((o): o is string => typeof o === 'string')
+          : undefined,
         picked: a.picked.filter(
           (o): o is string => typeof o === 'string'),
         custom: typeof a.custom === 'string' ? a.custom : '',
@@ -385,63 +429,138 @@ function decodeAskAnswer(text: string): {
       ? d.identity : undefined, answers: out };
   } catch { return null; }
 }
-/** 流式未闭合 ask 隐藏：最后一个 ```ask 没有闭合 ``` 时，
- * 从它起整段先不显示（半截 JSON 裸露），闭合后整卡出现。 */
+/** 流式未闭合 ask 隐藏：最后一个开围栏（```ask / ```ask json）
+ * 没有独占一行的闭合 ``` 时，从它起整段先不显示（半截 JSON
+ * 裸露），闭合后整卡出现。选项同行含 ``` 不算闭合。 */
 function stripUnclosedAsk(text: string): string {
-  const at = text.lastIndexOf('```ask');
-  if (at < 0) return text;
-  const rest = text.slice(at + 6);
-  return rest.includes('```') ? text : text.slice(0, at).trimEnd();
+  const lines = text.split('\n');
+  let openAt = -1;
+  for (let i = 0; i < lines.length; i++) {
+    if (/^\s*```ask(?=$|\s|\{)(?:\s+json)?\s*(.*)$/.test(lines[i])) {
+      const head = lines[i].replace(/^\s*```ask(?:\s+json)?\s*/, '').trim();
+      openAt = head.endsWith('```') && head.length > 3 ? -1 : i;
+    } else if (openAt >= 0 && lines[i].trimEnd().endsWith('```')) {
+      // 独占一行或 }``` 内联收尾都算闭合（选项字符串行尾
+      // 是引号/逗号，不会以围栏结尾）
+      openAt = -1;
+    }
+  }
+  return openAt < 0 ? text : lines.slice(0, openAt).join('\n').trimEnd();
 }
-function answeredFromHistory(
-  asks: AskQ[], later: Message[], identity = '',
-): { picked: Record<number, string[]>; custom: Record<number, string> } | null {
-  for (const m of later) {
-    if (m.role !== 'user') continue;
-    // 结构化数据行优先：按题序对位，同题面两题各归各份
+
+type AskHistoryAnswer = {
+  picked: Record<number, string[]>;
+  custom: Record<number, string>;
+};
+interface AskCardInfo {
+  identity: string;
+  asks: AskQ[];
+  historyAnswer: AskHistoryAnswer | null;
+}
+const askContentHash = (asks: AskQ[]): string => {
+  const raw = asks.map((a) => `${a.q}\u0000${a.options.join('\u0001')}`).join('\u0002');
+  let h = 5381;
+  for (let i = 0; i < raw.length; i++) h = ((h << 5) + h + raw.charCodeAt(i)) >>> 0;
+  return h.toString(36);
+};
+function structuredToAnswer(
+  asks: AskQ[], answers: DecodedAskAnswer['answers'],
+): AskHistoryAnswer {
+  const picked: Record<number, string[]> = {};
+  const custom: Record<number, string> = {};
+  answers.forEach((a, i) => {
+    picked[i] = a.picked.filter((x) => asks[i].options.includes(x));
+    const extra = a.picked.filter((x) => !asks[i].options.includes(x));
+    const allCustom = [...extra, a.custom].filter(Boolean);
+    if (allCustom.length) custom[i] = allCustom.join('、');
+  });
+  return { picked, custom };
+}
+/** 全部 ask 卡的身份与已答回填（0.4.17）。
+ * 身份 = sessionId + 内容哈希 + 同内容 ask 在本对话的出现
+ * 序号：旧版含消息下标+落库时间 created，流式临时消息与
+ * 落库后 created 不一致，重启后答案身份对不上、已答卡变
+ * 「已过期」。序号只数同内容卡，前面增删无关消息不漂移。
+ * 认领：答案按消息序逐条分配给未认领卡——身份全等优先；
+ * 旧身份（对不上任何卡）按题面+选项全等认领最近一张未
+ * 认领卡（旧答案无 options 时以 picked⊆选项为准）；旧
+ * 展示行格式同样最近未认领认领。同题两卡各归各份，不串答。 */
+function resolveAskCards(
+  messages: Message[], sessionId: string | null,
+): Map<number, AskCardInfo> {
+  const cards = new Map<number, AskCardInfo>();
+  const ordinal = new Map<string, number>();
+  messages.forEach((m, i) => {
+    if (m.role !== 'assistant' || !m.text.includes('```ask')) return;
+    const asks = parseAsk(m.text).asks;
+    if (!asks.length) return;
+    const hash = askContentHash(asks);
+    const n = ordinal.get(hash) ?? 0;
+    ordinal.set(hash, n + 1);
+    cards.set(i, {
+      identity: `${sessionId ?? ''}:ask:${hash}:${n}`,
+      asks, historyAnswer: null,
+    });
+  });
+  if (!cards.size) return cards;
+  const claimed = new Set<number>();
+  const sameQuestions = (
+    asks: AskQ[], answers: DecodedAskAnswer['answers'],
+  ) => answers.length === asks.length && asks.length > 0
+    && answers.every((a, i) => a.q === asks[i].q
+      && (a.options
+        ? a.options.length === asks[i].options.length
+          && a.options.every((o, j) => o === asks[i].options[j])
+        : a.picked.every((x) => asks[i].options.includes(x))));
+  messages.forEach((m, j) => {
+    if (m.role !== 'user') return;
+    const before = [...cards.entries()]
+      .filter(([i]) => i < j && !claimed.has(i))
+      .sort((a, b) => b[0] - a[0]); // 最近的在前
+    if (!before.length) return;
     const decoded = decodeAskAnswer(m.text);
     if (decoded) {
-      const structured = decoded.answers;
-      // 带身份的答案只认同一张卡（同题面两次询问不串答）；
-      // 旧版无身份才按题面兜底
-      if (decoded.identity && identity
-        && decoded.identity !== identity) continue;
-      if (structured.length === asks.length && asks.length > 0
-        && structured.every((a, i) => a.q === asks[i].q)) {
-        const picked: Record<number, string[]> = {};
-        const custom: Record<number, string> = {};
-        structured.forEach((a, i) => {
-          picked[i] = a.picked.filter((x) => asks[i].options.includes(x));
-          const extra = a.picked.filter(
-            (x) => !asks[i].options.includes(x));
-          const allCustom = [...extra, a.custom].filter(Boolean);
-          if (allCustom.length) custom[i] = allCustom.join('、');
-        });
-        return { picked, custom };
+      let hit = before.find(([, c]) => decoded.identity
+        && c.identity === decoded.identity
+        && sameQuestions(c.asks, decoded.answers));
+      if (!hit && !(decoded.identity && [...cards.values()]
+        .some((c) => c.identity === decoded.identity))) {
+        // 旧身份认领：身份对不上任何卡时才按内容认最近未认领
+        hit = before.find(([, c]) => sameQuestions(c.asks, decoded.answers));
       }
-      continue; // 是别的询问卡的答案，不拿展示行误认
+      if (hit) {
+        claimed.add(hit[0]);
+        hit[1].historyAnswer = structuredToAnswer(hit[1].asks, decoded.answers);
+      }
+      return;
     }
-    // 旧格式兜底：按行顺序消费，同题面两题依次取两行
+    // 旧格式兜底：展示行全题命中才认领最近未认领卡
     const lines = m.text.split('\n');
-    const used = new Set<number>();
-    const picked: Record<number, string[]> = {};
-    const custom: Record<number, string> = {};
-    let hit = 0;
-    asks.forEach((a, i) => {
-      const li = lines.findIndex((l, j) => !used.has(j)
-        && l.startsWith(`${a.q} —— 我选：`));
-      if (li < 0) return;
-      used.add(li);
-      hit += 1;
-      const parts = lines[li].slice(a.q.length + 7).split('、')
-        .map((x) => x.trim()).filter(Boolean);
-      picked[i] = parts.filter((x) => a.options.includes(x));
-      const extra = parts.filter((x) => !a.options.includes(x));
-      if (extra.length) custom[i] = extra.join('、');
-    });
-    if (hit === asks.length && asks.length > 0) return { picked, custom };
-  }
-  return null;
+    for (const [i, card] of before) {
+      const used = new Set<number>();
+      const picked: Record<number, string[]> = {};
+      const custom: Record<number, string> = {};
+      let hitCount = 0;
+      card.asks.forEach((a, ai) => {
+        const li = lines.findIndex((l, lj) => !used.has(lj)
+          && l.startsWith(`${a.q} —— 我选：`));
+        if (li < 0) return;
+        used.add(li);
+        hitCount += 1;
+        const parts = lines[li].slice(a.q.length + 7).split('、')
+          .map((x) => x.trim()).filter(Boolean);
+        picked[ai] = parts.filter((x) => a.options.includes(x));
+        const extra = parts.filter((x) => !a.options.includes(x));
+        if (extra.length) custom[ai] = extra.join('、');
+      });
+      if (hitCount === card.asks.length && card.asks.length > 0) {
+        claimed.add(i);
+        card.historyAnswer = { picked, custom };
+        break;
+      }
+    }
+  });
+  return cards;
 }
 
 /** 目录条目文案：去掉附件/引用标记，只留用户原话首行（截断靠 CSS 省略号） */
@@ -538,6 +657,10 @@ export default function ChatView({ messages, sessionId = null, busy, ctx, typing
     }));
   };
 
+  // ask 卡身份/已答认领全对话统一算（同内容序号+最近未认领）
+  const askCards = useMemo(
+    () => resolveAskCards(messages, sessionId), [messages, sessionId]);
+
   // 新消息/流式增量：仅当用户贴在底部附近时跟随滚动
   useEffect(() => {
     const el = streamRef.current;
@@ -612,14 +735,10 @@ export default function ChatView({ messages, sessionId = null, busy, ctx, typing
                     // 已答判定：后续用户消息有答案行 = 已答（回填
                     // 选择）；被越过且没答才是过期。旧版一律按
                     // 「不是最后一条」判过期，答过的也显示已过期。
-                    const asks = m.role === 'assistant'
-                      && m.text.includes('```ask')
-                      ? parseAsk(m.text).asks : [];
-                    const identity = `${sessionId ?? ''}:${i}:${m.created ?? ''}`;
-                    const historyAnswer = asks.length
-                      ? answeredFromHistory(
-                        asks, messages.slice(i + 1), identity)
-                      : null;
+                    const card = askCards.get(i);
+                    const asks = card?.asks ?? [];
+                    const identity = card?.identity ?? '';
+                    const historyAnswer = card?.historyAnswer ?? null;
                     return (
                       <MessageBody
                         key={identity}

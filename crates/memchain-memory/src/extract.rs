@@ -265,6 +265,24 @@ pub(crate) fn entity_keys(text: &str) -> Vec<String> {
             }
             let tok: String = chars[start..i].iter().collect();
             let tok = tok.trim_end_matches(['-', '_']);
+            // 版本号整键：v0.4.16 不拆成 v0 碎键
+            if tok.len() >= 2
+                && (tok.starts_with('v') || tok.starts_with('V'))
+                && tok[1..].chars().all(|c| c.is_ascii_digit())
+                && chars.get(i) == Some(&'.')
+                && chars.get(i + 1).map_or(false, |c| c.is_ascii_digit())
+            {
+                let mut j = i;
+                while j < chars.len()
+                    && (chars[j].is_ascii_digit() || chars[j] == '.')
+                {
+                    j += 1;
+                }
+                let version: String = chars[start..j].iter().collect();
+                push(version.trim_end_matches('.'), &mut out);
+                i = j;
+                continue;
+            }
             if tok.chars().count() < 2 || COMMON.contains(&tok.to_lowercase().as_str()) {
                 continue;
             }
@@ -369,7 +387,13 @@ fn extract_keys(text: &str) -> Vec<String> {
     let mut grams: Vec<(String, usize)> = freq
         .into_iter()
         .filter(|(t, _)| {
-            !t.chars().any(|c| STOP.contains(c))
+            // 版本号碎键（v0/0416 纯数字）不入语义键
+            let version_fragment = t.chars().all(|c| c.is_ascii_digit())
+                || (t.len() >= 2
+                    && (t.starts_with('v') || t.starts_with('V'))
+                    && t[1..].chars().all(|c| c.is_ascii_digit()));
+            !version_fragment
+                && !t.chars().any(|c| STOP.contains(c))
                 && !EN_STOP.contains(&t.as_str())
                 && !garbage_gram(t)
         })
@@ -399,16 +423,74 @@ fn extract_keys(text: &str) -> Vec<String> {
                     && !e.chars().any(|c| c.is_ascii_uppercase()))
         })
     };
-    let mut keys: Vec<String> = entities.iter().filter(|e| !is_variant(e)).cloned().collect();
-    let variants: Vec<String> = entities.iter().filter(|e| is_variant(e)).cloned().collect();
-    for k in known.into_iter()
-        .chain(grams.into_iter().map(|(t, _)| t))
-        .chain(variants)
-    {
-        if !keys.contains(&k) { keys.push(k); }
+    let primary: Vec<String> =
+        entities.iter().filter(|e| !is_variant(e)).cloned().collect();
+    let variants: Vec<String> =
+        entities.iter().filter(|e| is_variant(e)).cloned().collect();
+    // 分桶配额（上限 8）：实体 ≤4 且保人名+项目、属性键 ≤3、
+    // 高频词/变体填余。旧版实体全占位，多项目文本把预算等
+    // 属性键挤出（审计 0.4.17）。
+    let is_person_like = |e: &String| {
+        (2..=4).contains(&js_len(e))
+            && e.chars().all(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))
+            && !["计划", "项目", "系统", "平台", "工程", "课题", "方案"]
+                .iter()
+                .any(|suf| e.ends_with(suf))
+            && crate::text::clean_person_name(e).as_deref() == Some(e.as_str())
+    };
+    let mut entity_bucket: Vec<String> = Vec::new();
+    // 先保一个项目类 + 一个人名，再按原序补到 4
+    if let Some(proj) = primary.iter().find(|e| !is_person_like(e)) {
+        entity_bucket.push(proj.clone());
     }
-    // 实体键（项目/人名）占位后上限 6→8，不挤掉预算等属性键
-    keys.truncate(8);
+    if let Some(person) = primary.iter().find(|e| is_person_like(e)) {
+        if !entity_bucket.contains(person) {
+            entity_bucket.push(person.clone());
+        }
+    }
+    for e in &primary {
+        if entity_bucket.len() >= 4 {
+            break;
+        }
+        if !entity_bucket.contains(e) {
+            entity_bucket.push(e.clone());
+        }
+    }
+    let mut keys: Vec<String> = Vec::new();
+    let push_key = |k: &String, keys: &mut Vec<String>| {
+        if keys.len() < 8 && !keys.contains(k) {
+            keys.push(k.clone());
+        }
+    };
+    for k in &entity_bucket {
+        push_key(k, &mut keys);
+    }
+    let known_quota = if entity_bucket.len() <= 2 { 4 } else { 3 };
+    // 属性键优先于泛化同义词（决定/确认不许挤掉预算）
+    const ATTR_PRIORITY: &[&str] = &[
+        "预算", "负责人", "截止日期", "会议地点", "地点", "目标人数", "人数",
+        "核心技术", "风险等级", "验收标准", "合作单位", "里程碑", "价格",
+        "经费额度", "经费", "费用", "时间", "日期", "电话", "邮箱", "规模",
+    ];
+    let mut known_sorted: Vec<&String> = known.iter().collect();
+    known_sorted.sort_by_key(|k| {
+        ATTR_PRIORITY
+            .iter()
+            .position(|a| *a == k.as_str())
+            .unwrap_or(ATTR_PRIORITY.len())
+    });
+    for k in known_sorted.iter().take(known_quota) {
+        push_key(k, &mut keys);
+    }
+    for (t, _) in &grams {
+        if keys.len() >= 7 {
+            break;
+        }
+        push_key(t, &mut keys);
+    }
+    for k in variants.iter().chain(primary.iter()).chain(known.iter()) {
+        push_key(k, &mut keys);
+    }
     keys
 }
 
@@ -483,13 +565,34 @@ pub fn extract_nodes_suppressed(
         if suppressed_hashes.contains(&tombstone_hash(text)) {
             continue; // 墓碑：删过/改掉的原文不复活
         }
-        let sum = summarize_node(text, &m.role);
-        if suppressed_hashes.contains(&tombstone_hash(&sum.body))
-            || crate::text::split_sentences(&sum.body)
+        // 墓碑只剔命中句、其余走残差提炼：一句被删不许杀
+        // 全消息的其它事实（审计 0.4.17）
+        let filtered_text: String;
+        let text: &str = if !suppressed_hashes.is_empty() {
+            let sents = crate::text::split_sentences(text);
+            if sents
                 .iter()
                 .any(|sent| suppressed_hashes.contains(&tombstone_hash(sent)))
-        {
-            continue; // 总结或其任一句命中墓碑
+            {
+                let kept: Vec<&str> = sents
+                    .iter()
+                    .map(|sent| sent.as_str())
+                    .filter(|sent| !suppressed_hashes.contains(&tombstone_hash(sent)))
+                    .collect();
+                if kept.is_empty() {
+                    continue;
+                }
+                filtered_text = kept.concat();
+                &filtered_text
+            } else {
+                text
+            }
+        } else {
+            text
+        };
+        let sum = summarize_node(text, &m.role);
+        if suppressed_hashes.contains(&tombstone_hash(&sum.body)) {
+            continue; // 总结整条命中墓碑
         }
         // 提炼门：废话/低价值闲谈不建节点（原文留在对话里，
         // 不进记忆/轨迹、不占上下文预算）

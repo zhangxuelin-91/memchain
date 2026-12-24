@@ -27,23 +27,28 @@ pub mod invite;
 pub mod lan;
 pub mod remote;
 pub mod rooms;
+pub mod token;
 
 pub use discover::{
     directed_broadcast, discovery, hostname_placeholder, sanitize_name, sanitize_version,
     stable_id, Beacon, DiscoveryConfig, DiscoverySnapshot, Peer, PeerTable, BEACON_INTERVAL_MS,
-    DISCOVERY_PORT, MAX_PEERS, PEER_TTL_MS,
+    DISCOVERY_PORT, MAX_PEERS, MAX_PEERS_PER_ADDRESS, PEER_EVICT_PROTECT_MS, PEER_TTL_MS,
 };
 pub use invite::{
     is_lan_url, validate_invite, InviteInbox, TeamInvite, INVITE_RATE_MAX,
-    INVITE_RATE_WINDOW_MS, INVITE_TTL_MS, MAX_INVITES,
+    INVITE_RATE_WINDOW_MS, INVITE_TTL_MS, MAX_INVITES, MAX_INVITES_PER_IP,
 };
 pub use lan::{
     is_private_ipv4, is_virtual_adapter_name, normalize_captain_url, rank_lan_addresses,
     LanAddress, LanInterfaceAddr, DEFAULT_CAPTAIN_PORT,
 };
 pub use remote::RemoteError;
+pub use token::{
+    sha256_hex, token_rotation_proof, verify_token_rotation_proof,
+};
 pub use rooms::{
     TeamEvent, TeamJoinOutcome, TeamPullOutcome, TeamPushResult, TeamRoom, TeamRooms,
+    MAX_SUBTASKS_PER_MEMBER, MAX_SUBTASKS_PER_PARENT,
 };
 
 /// 邀请码数值范围（sidecar `randomInt(100000, 1000000)`）。

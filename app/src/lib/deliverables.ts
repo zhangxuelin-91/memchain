@@ -24,14 +24,14 @@ export const TEXT_EXTS = ['txt', 'log', 'json', 'jsonl', 'geojson', 'xml', 'yaml
   'sh', 'bash', 'zsh', 'sql', 'vue', 'php', 'rb', 'pl', 'r', 'tex', 'diff', 'patch', 'ipynb',
   'mdown', 'mkd', 'srt', 'vtt', 'ass'];
 export const IMG_EXTS = ['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp',
-  'svg', 'ico', 'avif', 'heic', 'heif', 'jfif', 'ppm', 'pgm'];
+  'svg', 'ico', 'avif', 'jfif'];
 // omni-doc-viewer 客户端渲染：pdf/docx/xlsx/xls/xlsm/ods/pptx/
 // csv/tsv/md/rtf/tif/tiff/epub（epub 走文档阅读，不再当压缩包
 // 列目录；tif 浏览器 <img> 解不了，走 doc 的 TIFF 引擎）。
 export const DOC_EXTS = ['pdf', 'docx', 'xlsx', 'xls', 'xlsm', 'xlsb', 'xltx', 'xltm', 'ods', 'fods',
-  'pptx', 'csv', 'tsv', 'md', 'markdown', 'rtf', 'tif', 'tiff', 'epub', 'odt', 'odp'];
-export const VIDEO_EXTS = ['mp4', 'webm', 'mov', 'm4v', 'mkv', 'ogv', 'avi', 'wmv', 'flv', '3gp', 'mpg', 'mpeg'];
-export const AUDIO_EXTS = ['mp3', 'wav', 'm4a', 'ogg', 'flac', 'aac', 'opus', 'wma', 'mid', 'midi'];
+  'pptx', 'csv', 'tsv', 'md', 'markdown', 'rtf', 'tif', 'tiff', 'epub'];
+export const VIDEO_EXTS = ['mp4', 'webm', 'mov', 'm4v', 'mkv', 'ogv', '3gp', 'mpg', 'mpeg'];
+export const AUDIO_EXTS = ['mp3', 'wav', 'm4a', 'ogg', 'flac', 'aac', 'opus'];
 export const FRAME_EXTS = ['html', 'htm'];
 // ZIP 家族中央目录预览（APK 本质 zip）
 export const ARCHIVE_EXTS = ['apk', 'zip', 'jar', 'war', 'ear', 'ipa',
@@ -43,7 +43,12 @@ export const META_EXTS = ['exe', 'msi', 'rar', '7z', 'gz', 'tgz', 'tar', 'bz2', 
   'tar.gz', 'tar.bz2', 'tar.xz', 'doc', 'ppt', 'dmg', 'iso', 'img', 'psd', 'ai', 'sketch',
   'stl', 'obj', 'glb', 'gltf', 'fbx', 'blend', 'mobi', 'azw3', 'ttf', 'otf', 'woff', 'woff2',
   'sqlite', 'db', 'parquet', 'arrow', 'npy', 'npz', 'pkl', 'onnx', 'pt', 'pth', 'bin', 'dat',
-  'deb', 'rpm', 'appimage'];
+  'deb', 'rpm', 'appimage',
+  // 浏览器/omni 实际解不了的类型降元信息卡（0.4.17 审计）：
+  // 旧版路由进 img/video/audio/doc 后只剩破图/黑屏/引擎报错的
+  // 死预览。仍在 ALL_EXTS 里，提取照常出卡、下载/复制可用。
+  'odt', 'odp', 'heic', 'heif', 'ppm', 'pgm',
+  'avi', 'wmv', 'flv', 'wma', 'mid', 'midi'];
 export const ALL_EXTS = [...META_EXTS, ...ARCHIVE_EXTS, ...DOC_EXTS,
   ...IMG_EXTS, ...VIDEO_EXTS, ...AUDIO_EXTS, ...FRAME_EXTS, ...TEXT_EXTS];
 const EXT = ALL_EXTS.map((e) => e.replace(/\./g, '\\.')).join('|');
@@ -55,22 +60,23 @@ const EXT = ALL_EXTS.map((e) => e.replace(/\./g, '\\.')).join('|');
 export const NO_EXT_NAMES = ['README', 'LICENSE', 'LICENCE',
   'CHANGELOG', 'COPYING', 'NOTICE', 'AUTHORS', 'CONTRIBUTORS',
   'Makefile', 'Dockerfile', 'Gemfile', 'Rakefile', 'Procfile',
-  'TODO', 'INSTALL', 'NEWS', '.gitignore', '.dockerignore'];
+  'TODO', 'INSTALL', 'NEWS', '.gitignore', '.dockerignore', '.env'];
 export function isNoExtDeliverable(name: string): boolean {
   const base = fileNameOf(name);
   return NO_EXT_NAMES.includes(base)
     || /^LICEN[CS]E-[\w.-]+$/.test(base);
 }
 
-// 路径段字符：词字/汉字/点/连字符外补 ()+#[] 与全角括号——
-// 「报告(1).pdf」「报告+终版.pdf」「报告#2.pdf」「报告[终版].pdf」
-// 「报告（终版）.pdf」「【报告】.pdf」旧版全截断或漏提取（0.4.13）。
-const SEG = String.raw`[\w\u4e00-\u9fff.+\-#()\[\]（）【】]`;
+// 路径段字符（0.4.17）：Unicode 字母/组合记号/数字类，韩文、
+// 重音字母（café）、日文假名不再截断；补 @（icon@2x.png）、
+// &（R&D报告.pdf）、—（报告—终版.pdf）、·（报告·终版.pdf），
+// 及 ()+#[] 与全角括号。含 SEG 的正则必须带 u 标志。
+const SEG = String.raw`[\p{L}\p{M}\p{N}_.+\-#()\[\]（）【】@&—·]`;
 const PATH_RE = new RegExp(
   String.raw`(?:[A-Za-z]:[\\/]|\\\\|~[\\/]|\.{1,2}[\\/]|${SEG}+[\\/])`
   + String.raw`(?:${SEG}+[\\/])*${SEG}*\.(?:${EXT})\b`
   + String.raw`|${SEG}*\.(?:${EXT})\b`,
-  'gi',
+  'giu',
 );
 // 带空格路径（裸写无引号）：目录锚定的尽量整段认
 // （out/我的 报告 终版.pdf）；裸文件名带空格只认含汉字或
@@ -82,13 +88,14 @@ const SPACE_PATH_RE = new RegExp(
   + String.raw`(?:${SPACE_CHUNK}[\\/])*${SPACE_CHUNK}`
   + String.raw`(?: +${SPACE_CHUNK}){1,3}\.(?:${EXT})\b`
   + String.raw`|${SPACE_CHUNK}(?: +${SPACE_CHUNK}){1,3}\.(?:${EXT})\b`,
-  'gi',
+  'giu',
 );
 const NO_EXT_RE = new RegExp(
-  String.raw`(?:[A-Za-z]:[\\/]|\\\\|~[\\/]|\.{1,2}[\\/]|${SEG}+[\\/])?`
+  String.raw`(?<![\p{L}\p{M}\p{N}_-])`
+  + String.raw`(?:[A-Za-z]:[\\/]|\\\\|~[\\/]|\.{1,2}[\\/]|${SEG}+[\\/])?`
   + String.raw`(?:${NO_EXT_NAMES.map((n) => n.replace(/\./g, '\\.')).join('|')}`
   + String.raw`|LICEN[CS]E-[\w.-]+)(?![\w-])(?!\.[\w])`,
-  'g',
+  'gu',
 );
 
 export function fileNameOf(path: string): string {
@@ -302,6 +309,12 @@ export function extractPaths(text: string): string[] {
         chunks.shift();
       }
       if (chunks.length === 1) { push(chunks[0]); continue; }
+      // 「配置 .env」：点文件白名单是完整文件名，前面的空格
+      // 分隔块是正文不是文件名的一部分，不吞。
+      if (isNoExtDeliverable(chunks[chunks.length - 1])) {
+        push(chunks[chunks.length - 1]);
+        continue;
+      }
       const plausible = chunks.some((c) => /[\u4e00-\u9fff]/.test(c)
         || (/\d/.test(c) && /[A-Za-z]/.test(c)));
       push(plausible ? chunks.join(' ') : chunks[chunks.length - 1]);

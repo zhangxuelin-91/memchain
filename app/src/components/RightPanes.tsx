@@ -6,6 +6,7 @@ import { useActiveSession, useAppStore } from '../store/useAppStore';
 import { IconChain } from './icons';
 import { DeliverableCard, useDeliverables } from './Deliverables';
 import { scrubVerbatimText } from '../lib/paths';
+import { canonicalPathKey } from '../lib/deliverables';
 
 const errText = (e: unknown) =>
   scrubVerbatimText(e instanceof Error ? e.message : String(e));
@@ -20,8 +21,10 @@ const fmtTime = (t?: number) => (t
 export function FilesPane({ onMentionFile }: {
   onMentionFile?: (relPath: string) => void;
 }) {
+  const s = useAppStore();
   const session = useActiveSession();
   const files = useDeliverables();
+  const workPath = session?.workPath || s.health?.workspace || '';
   if (!session) {
     return (
       <div className="empty"><div className="ring-lg" />
@@ -44,7 +47,12 @@ export function FilesPane({ onMentionFile }: {
         点文件卡右侧下拉选打开方式。
       </p>
       {files.map((f) => (
-        <DeliverableCard key={f.path} file={f} onMention={onMentionFile} />
+        // key 带 sessionId+workPath+canonical：旧版只 path，
+        // 切对话同名文件复用同一组件，viewer/轮询串到上一
+        // 个对话的文件（0.4.17）
+        <DeliverableCard
+          key={`${session.id}\u0000${workPath}\u0000${canonicalPathKey(f.path)}`}
+          file={f} onMention={onMentionFile} />
       ))}
     </div>
   );

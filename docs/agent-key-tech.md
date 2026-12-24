@@ -1,6 +1,6 @@
 # 忆链 MemChain Agent 关键技术与功能点
 
-> 版本跟进：本文与软件版本同步维护，当前对应 **0.4.12**（2026-12-25）。
+> 版本跟进：本文与软件版本同步维护，当前对应 **0.4.17**（2026-12-25）。
 > 每次发版必须同步更新本文「版本跟进」与受影响条目；知识类内容另走
 > `update/knowledge-pack.json` 在线包，推 GitHub 后软件自动同步，
 > 不等发版（见 §5 实时更新）。
@@ -164,3 +164,5 @@ MCP 真工具调用环、真 embedding 默认化、双时态落库、
 - 0.4.13 夜研续：团队分配/改派/接管交接对话内容（mustInclude快照优先任务对话、ensure按childSessionId导入消息+节点、改派导入上一位队员进度、快照未到不建空对话）、队长转让重放任务/聊天/公告到新房、直邀host_mismatch警告+per-IP限流6/分钟、令牌键纳入captainUrl+join只送哈希、unban全链路、解散心跳只更新at、长轮询generation防丢唤醒；记忆待办/短事实强信号提炼（下一步/待X/还没/截止）、残差节点防多事实丢失+键只从正文、frontier先相关过滤再截5+续聊判定收窄、intent取消完成改述关闭+问句守卫、记错传递闭包、superseded逗号主体/别名归一、注入相关性保底；预览文件读metadata预检+head读取（大文本脱离8MB）、交付限深递归+mtime防串话+子对话按需拉+存在校验+canonical去重、ask选中态落库+已答判定+总题封顶3、deco无backdrop近实底+sheen悬停才动。Rust代码字节占比实测65.01%（排除dist-starter/frontend-dist/update/target/node_modules/data），未达80如实记、不注水。含core需新安装包。
 - 0.4.15 夜研续：团队交接extra持久并入防自动快照覆盖+publish串行、bound导入新进度、转让接任意图幂等防分裂、信标peer TTL+直邀身份核对、转让重放幽灵/banned收尾、退出重入快照去重失效、merge剪枝归约一致、push限流结构事件保留、时钟偏移在线判定、handover选最新；记忆MMR/frontier/记错性能有界、纠正形改到调到推迟到统一、无主体更新归组、intent关闭形补齐、短待办提炼、Latin实体键；预览文档height100%去双滚动、超8MB APK/ZIP定点读中央目录、扩展名补齐出卡、ask身份绑定防串答、deco滚动袋口粘顶粘底真磨砂带。Rust代码字节占比64.44%（排除dist-starter/frontend-dist/update/target/node_modules/data）未达80如实记不注水。含core需新安装包。
 - 0.4.16 夜研续：团队远程请求禁跟随重定向（307不再把邀请码/令牌带离局域网）、ban/unban/remove/clear_token统一trim认人防带空白绕黑名单、ready事件每人只留最新剪枝（Rust+TS同口径）；记忆恢复/改回类更新动词入属性-值对（A→B→A最新版居首）、多事实节点第二对主体不再污染、不是X是Y更正折叠现值、记错本跨主体不误拦；预览70%窗模态隔离（遮罩/焦点圈定/还焦点/滚动不链）、实时刷新滚动不陈旧拽回、连点下载守卫、关窗重置缩放全屏、打开方式菜单键盘、包内文件名筛选、ask仅被用户消息越过才过期+流式挂载补读落库、磨砂袋口带降层不糊新建按钮。Rust代码字节占比64.37%（排除dist-starter/frontend-dist/update/target/node_modules/data/workspace）未达80如实记不注水。含core需新安装包。
+- 0.4.17 夜研续：团队push落盘失败整房回滚（事件+kick/leave/unban副作用）+restore_blocked直拒、转让重放队长子任务不丢、结构事件洪泛剪枝（join/leave/announce/dissolve/subtask上限Rust+TS同口径）、改派接管右键发布后复检不假成功、队员快照must只取当前房绑定+publish换房中止、发现/收件箱防洪泛、好友清洗规范化、applyPull房间守卫、leave await超时、队长换IP令牌nonce-proof轮换全链路；记忆主体类别分组不跨类取代+长主体不撞组、无标点多事实续抽+共同负责人、草案定版豁免tentative、同毫秒序定时序+更新动词共用+单消息后值取代、墓碑只剔句+near_dup长度门、注入逐针救援、intent对象/全称/问句守卫、属性分组窄表、同值异写归一、历史问法补、实体键分桶+版本号整键、图邻居变体去重、注入先rank、frontier截止紧迫、早期P0决定保底；预览ask身份内容哈希+序号重启不丢已答+旧身份认领、预览卡key含session/workPath不串文件、死预览类型降META+MIME补全+媒体onError兜底、ask状态后到回填、ask解析容忍围栏变体、extractPaths Unicode字符集、实时刷新meta失败退避、下载stat复制解析路径、大包range total/ZIP64、deco环境明暗结构让高斯可见。Rust代码字节占比64.46%（排除dist-starter/frontend-dist/update/target/node_modules/data/workspace）未达80如实记不注水。含core需新安装包。
+- 0.4.17 瘦身续：历史热更新包剪枝——update/package-*.json 每版约10MB、120版堆380MB致推送zip 132MB超浏览器上限被拒；manifest只指当前版、旧客户端跳版直达最新包，故只留当前版+上一版（回滚兜底），publish-update 发布后自动剪枝（非package-<semver>.json不动），推送包降至约20MB级。应用与版本不变，仍0.4.17。

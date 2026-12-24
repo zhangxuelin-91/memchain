@@ -512,6 +512,18 @@ fn run_publish(
     manifest.push_str("\n}\n");
     std::fs::write(update_dir.join("manifest.json"), &manifest).map_err(|e| e.to_string())?;
 
+    // 剪枝历史热更新包：每版 package-*.json 约 10MB（base64 全量
+    // frontend-dist），120 版堆到 380MB，推送 zip 超浏览器上限
+    // （0.4.17 的 132MB 被拒）。manifest 只指向当前版，旧客户端
+    // 跳版直达最新包，不逐版走；只留当前版 + 上一版（回滚兜底），
+    // 其余删除。knowledge-pack.json / manifest.json 不动。
+    let pruned = prune_old_packages(&update_dir, version);
+    if pruned > 0 {
+        logs.push(format!(
+            "已剪枝 {pruned} 个历史热更新包（只留当前版与上一版）"
+        ));
+    }
+
     logs.push(format!(
         "已生成 update/{pkg_name}（{} 字节，{} 个文件：frontend-dist {} + sidecar）与 update/manifest.json，版本 {version}",
         pkg.len(),
@@ -531,6 +543,38 @@ fn run_publish(
         ));
     }
     Ok(())
+}
+
+/// 删除 update/ 下除当前版与最高旧版外的 package-<semver>.json，
+/// 返回删除数。文件名不合 package-<semver>.json 的一律不碰；
+/// 删除失败不阻断发布（下次发布再剪）。
+fn prune_old_packages(update_dir: &Path, current: &str) -> usize {
+    let Ok(entries) = std::fs::read_dir(update_dir) else {
+        return 0;
+    };
+    let mut pkgs: Vec<(String, PathBuf)> = Vec::new();
+    for e in entries.flatten() {
+        let name = e.file_name().to_string_lossy().to_string();
+        if let Some(ver) = name
+            .strip_prefix("package-")
+            .and_then(|s| s.strip_suffix(".json"))
+        {
+            if is_valid_semver(ver) {
+                pkgs.push((ver.to_string(), e.path()));
+            }
+        }
+    }
+    // 旧版按版本降序，第一名是回滚兜底，保留
+    let mut old: Vec<&(String, PathBuf)> =
+        pkgs.iter().filter(|(v, _)| v != current).collect();
+    old.sort_by(|a, b| cmp_ver(&b.0, &a.0));
+    let mut pruned = 0;
+    for (_, path) in old.iter().skip(1) {
+        if std::fs::remove_file(path).is_ok() {
+            pruned += 1;
+        }
+    }
+    pruned
 }
 
 /// 工程根目录：MEMCHAIN_PUBLISH_ROOT 显式指定，否则从当前目录
@@ -844,6 +888,25 @@ mod tests {
         let m = sb.manifest().unwrap();
         assert_eq!(m["packageUrl"], "package-0.3.35.json");
         assert_eq!(m["sha256"], sha256_hex(pkg_text.as_bytes()));
+    }
+
+    #[test]
+    fn publish_prunes_old_packages_keeping_current_and_previous() {
+        // 历史包堆积曾让推送 zip 超限：发布后只留当前版+上一版，
+        // 非 package-<semver>.json（如 knowledge-pack）不动
+        let sb = Sandbox::new(Some(json!({"version": "0.3.34", "sha256": SHA})));
+        for v in ["0.3.30", "0.3.33", "0.3.34"] {
+            std::fs::write(sb.0.join(format!("update/package-{v}.json")), "{}").unwrap();
+        }
+        std::fs::write(sb.0.join("update/knowledge-pack.json"), "{}").unwrap();
+        let (result, logs) = publish(&sb, &["0.3.35", "小更新", "--offline"], None);
+        assert!(result.is_ok(), "{result:?}");
+        assert!(logs.iter().any(|l| l.contains("已剪枝 2 个")));
+        assert!(sb.0.join("update/package-0.3.35.json").exists());
+        assert!(sb.0.join("update/package-0.3.34.json").exists());
+        assert!(!sb.0.join("update/package-0.3.33.json").exists());
+        assert!(!sb.0.join("update/package-0.3.30.json").exists());
+        assert!(sb.0.join("update/knowledge-pack.json").exists());
     }
 
     #[test]

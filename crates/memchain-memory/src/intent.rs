@@ -331,6 +331,22 @@ fn has_done_marker(text: &str) -> bool {
 fn has_open_marker(text: &str) -> bool {
     OPEN_MARKERS.iter().any(|m| {
         text.match_indices(m).any(|(at, _)| {
+            // 计划是/目标是/任务是描述句不是未完成意图：
+            // 青岚计划是重点项目/目标是八十人 后无动作词不误开
+            if ["计划是", "目标是", "任务是"].contains(m) {
+                let after = &text[at + m.len()..];
+                let clause: String = after
+                    .chars()
+                    .take_while(|c| !matches!(c, '。' | '；' | '！' | '？' | '，' | ','))
+                    .collect();
+                let has_action = ACTION_WORDS.iter().any(|a| clause.contains(a))
+                    || ["完成", "推进", "截止", "之前", "以内", "达成", "实现"]
+                        .iter()
+                        .any(|a| clause.contains(a));
+                if !has_action {
+                    return false;
+                }
+            }
             // 计划完成时间/按计划完成不是未完成意图（误开）
             if ["计划完成", "目标完成"].contains(m) {
                 let after = &text[at + m.len()..];
@@ -362,7 +378,28 @@ pub fn intent_state_of(node: &Node) -> Option<IntentState> {
     if has_cancel_assertion(&text) || has_pause_assertion(&text) {
         return Some(IntentState::Done);
     }
-    let open = kind_intent || has_open_marker(&text);
+    // Open 问句/假设守卫：开放标记只出现在问句/假设句里
+    // （下一步要不要联调？/如果下一步联调…）不是未完成意图
+    let open_only_in_question = !kind_intent
+        && has_open_marker(&text)
+        && {
+            let sents = crate::text::split_sentences(&text);
+            let open_sents: Vec<&String> = sents
+                .iter()
+                .filter(|sent| has_open_marker(sent))
+                .collect();
+            !open_sents.is_empty()
+                && open_sents.iter().all(|sent| {
+                    sent.ends_with('？')
+                        || sent.ends_with('?')
+                        || sent.trim_end_matches(['。', '！', '!']).ends_with('吗')
+                        || ["要不要", "是否", "能不能", "会不会", "如果", "假如",
+                            "要是", "万一", "假设"]
+                            .iter()
+                            .any(|w| sent.contains(w))
+                })
+        };
+    let open = (kind_intent || has_open_marker(&text)) && !open_only_in_question;
     if !open {
         // 已完成的工作（标题/正文带计划/任务/目标且带完成标记）
         // 识别为 Done，frontier 据此排除而非当普通事实混入；
@@ -489,17 +526,80 @@ fn actions_of(n: &Node) -> HashSet<&'static str> {
 /// same_work 关不掉。共享实体键（项目/人名）且共享动作词
 /// 即同一件工作；同项目不同动作（联调完成≠验收）不误关。
 /// 实体/动作/键全走 IntentIndex 缓存，不逐对重抽。
+/// 实体全称兼容：同全称或裸词干对全称可同主体；同词干异
+/// 类别全称（青岚计划 vs 青岚系统）不是同一件工作。
+fn entities_compatible(a: &HashSet<String>, b: &HashSet<String>) -> bool {
+    const SUFFIX_CLASS: &[(&str, &str)] = &[
+        ("计划", "项"), ("项目", "项"), ("工程", "项"), ("课题", "项"),
+        ("行动", "项"), ("系统", "系"), ("平台", "系"), ("方案", "案"),
+    ];
+    fn class_of<'a>(e: &'a str) -> Option<(&'static str, &'a str)> {
+        SUFFIX_CLASS.iter().find_map(|(suf, class)| {
+            e.strip_suffix(suf)
+                .filter(|stem| stem.chars().count() >= 2)
+                .map(|stem| (*class, stem))
+        })
+    }
+    a.iter().any(|x| {
+        b.iter().any(|y| {
+            if x == y {
+                // 裸词干相等但双方另有异类别全称时不算：
+                // 青岚计划集含青岚、青岚系统集含青岚，交集词干
+                // 不许把两件工作连起来
+                if class_of(x).is_none() {
+                    let a_full: Vec<(&str, &str)> =
+                        a.iter().filter_map(|e| class_of(e)).filter(|(_, stem)| *stem == x).collect();
+                    let b_full: Vec<(&str, &str)> =
+                        b.iter().filter_map(|e| class_of(e)).filter(|(_, stem)| *stem == x).collect();
+                    if !a_full.is_empty() && !b_full.is_empty() {
+                        return a_full.iter().any(|(ca, _)| {
+                            b_full.iter().any(|(cb, _)| ca == cb)
+                        });
+                    }
+                }
+                return true;
+            }
+            // 裸词干对全称：裸方集合里另有同词干全称时以全称为准，
+            // 变体词干不许连异类别工作
+            let bare_has_full = |set: &HashSet<String>, bare: &str| {
+                set.iter()
+                    .filter_map(|e| class_of(e))
+                    .any(|(_, stem)| stem == bare)
+            };
+            match (class_of(x), class_of(y)) {
+                (None, Some((_, stem))) => x == stem && !bare_has_full(a, x),
+                (Some((_, stem)), None) => y == stem && !bare_has_full(b, y),
+                (Some((ca, sa)), Some((cb, sb))) => ca == cb && sa == sb,
+                _ => false,
+            }
+        })
+    })
+}
+
 fn entity_action_same_work(index: &IntentIndex, i: usize, j: usize) -> bool {
-    if index.entities_all[i].intersection(&index.entities_all[j]).next().is_none()
+    if !entities_compatible(&index.entities_all[i], &index.entities_all[j])
         && !shared_ok(&index.keys_all[i], &index.keys_all[j])
     {
         return false;
     }
-    !index.actions_all[i].is_empty()
-        && index.actions_all[i]
+    if index.actions_all[i].is_empty()
+        || index.actions_all[i]
             .intersection(&index.actions_all[j])
             .next()
-            .is_some()
+            .is_none()
+    {
+        return false;
+    }
+    // 对象词守卫：联调接口完成不关联调数据（同实体同动作异对象）
+    let (objs_i, marks_i) = &index.objects_all[i];
+    let (objs_j, marks_j) = &index.objects_all[j];
+    let objs_ok = objs_i.is_empty()
+        || objs_j.is_empty()
+        || objs_i.intersection(objs_j).next().is_some();
+    let marks_ok = marks_i.is_empty()
+        || marks_j.is_empty()
+        || marks_i.intersection(marks_j).next().is_some();
+    objs_ok && marks_ok
 }
 
 /// intent 倒排+缓存索引：键/状态/实体/动作/词集每节点只算一遍，
@@ -514,6 +614,7 @@ struct IntentIndex {
     by_entity: std::collections::HashMap<String, Vec<usize>>,
     actions_all: Vec<HashSet<&'static str>>,
     toks_all: Vec<HashSet<String>>,
+    objects_all: Vec<(HashSet<String>, HashSet<String>)>,
 }
 
 impl IntentIndex {
@@ -527,7 +628,7 @@ impl IntentIndex {
         }
         let key_df = by_key.iter().map(|(k, v)| (k.clone(), v.len())).collect();
         let states = nodes.iter().map(intent_state_of).collect();
-        let (entities_all, by_entity, actions_all, toks_all) = if full {
+        let (entities_all, by_entity, actions_all, toks_all, objects_all) = if full {
             let entities_all: Vec<HashSet<String>> =
                 nodes.iter().map(entities_of).collect();
             let mut by_entity: std::collections::HashMap<String, Vec<usize>> =
@@ -537,14 +638,24 @@ impl IntentIndex {
                     by_entity.entry(e.clone()).or_default().push(i);
                 }
             }
+            let actions_all: Vec<HashSet<&'static str>> =
+                nodes.iter().map(actions_of).collect();
+            let objects_all = nodes
+                .iter()
+                .enumerate()
+                .map(|(i, n)| {
+                    object_words(n, &keys_all[i], &entities_all[i], &actions_all[i])
+                })
+                .collect();
             (
                 entities_all,
                 by_entity,
-                nodes.iter().map(actions_of).collect(),
+                actions_all,
                 nodes.iter().map(toks_of).collect(),
+                objects_all,
             )
         } else {
-            (Vec::new(), Default::default(), Vec::new(), Vec::new())
+            (Vec::new(), Default::default(), Vec::new(), Vec::new(), Vec::new())
         };
         IntentIndex {
             keys_all,
@@ -555,6 +666,7 @@ impl IntentIndex {
             by_entity,
             actions_all,
             toks_all,
+            objects_all,
         }
     }
 }
@@ -660,7 +772,33 @@ fn object_words(
     (out, marks)
 }
 
-/// 未完成工作前沿：Open 意图按优先级、新近排序，至多 limit 条。
+/// 截止紧迫度（越小越紧迫）：逾期/今天 < 明天 < 后天 <
+/// 本周/周X < 下周 < 月底 < 无截止信息。
+fn deadline_urgency(n: &Node) -> usize {
+    let text = format!("{} {}", n.title, n.body);
+    let has_deadline = ["截止", "期限", "到期", "之前交", "前完成", "前提交"]
+        .iter()
+        .any(|w| text.contains(w));
+    let tier = [
+        (0, &["已逾期", "逾期", "今天", "今晚", "今日"][..]),
+        (1, &["明天", "明早", "明晚", "明日"][..]),
+        (2, &["后天"][..]),
+        (3, &["本周", "这周", "周一", "周二", "周三", "周四", "周五", "周六", "周日"][..]),
+        (4, &["下周", "下下周"][..]),
+        (5, &["月底", "月末", "年底"][..]),
+    ]
+    .iter()
+    .filter(|(_, words)| words.iter().any(|w| text.contains(w)))
+    .map(|(t, _)| *t)
+    .min();
+    match tier {
+        Some(t) if has_deadline || t <= 3 => t,
+        Some(t) => t + 2,
+        None => 8,
+    }
+}
+
+/// 未完成工作前沿：Open 意图按截止紧迫、优先级、新近排序。
 pub fn intent_frontier(nodes: &[Node], limit: usize) -> Vec<WorkIntent> {
     let index = IntentIndex::build(nodes, true);
     intent_frontier_with(nodes, limit, &index)
@@ -690,7 +828,21 @@ fn intent_frontier_with(
             if let Some(v) = index.by_entity.get(e) { cand.extend(v.iter().copied()); }
         }
         cand.into_iter().any(|d| {
-            d != src
+            // 实体全称/对象词守卫对所有关闭路径生效
+            let entity_ok = index.entities_all[src].is_empty()
+                || index.entities_all[d].is_empty()
+                || entities_compatible(&index.entities_all[src], &index.entities_all[d]);
+            let (objs_src, marks_src) = &index.objects_all[src];
+            let (objs_d, marks_d) = &index.objects_all[d];
+            let object_ok = (objs_src.is_empty()
+                || objs_d.is_empty()
+                || objs_src.intersection(objs_d).next().is_some())
+                && (marks_src.is_empty()
+                    || marks_d.is_empty()
+                    || marks_src.intersection(marks_d).next().is_some());
+            entity_ok
+                && object_ok
+                && d != src
                 && index.states[d] == Some(IntentState::Done)
                 && (nodes[d].created > nodes[src].created
                     || (nodes[d].created == nodes[src].created && d > src))
@@ -704,15 +856,21 @@ fn intent_frontier_with(
         .filter(|i| i.state == IntentState::Open && !closed(i))
         .collect();
     open.sort_by(|a, b| {
-        a.priority
-            .rank()
-            .cmp(&b.priority.rank())
+        let urg = |i: &WorkIntent| {
+            idx_by_id
+                .get(i.id.as_str())
+                .map(|&src| deadline_urgency(&nodes[src]))
+                .unwrap_or(8)
+        };
+        urg(a)
+            .cmp(&urg(b))
+            .then_with(|| a.priority.rank().cmp(&b.priority.rank()))
             .then_with(|| b.created.cmp(&a.created))
             .then_with(|| a.id.cmp(&b.id))
     });
     // 同标题/同实体+动作的改述重复只留一条（优先级高/新者
     // 已排前），frontier 名额不被同一任务的复述占满
-    let mut seen_title: HashSet<String> = HashSet::new();
+    let mut seen_title: Vec<(String, HashSet<String>, HashSet<&'static str>)> = Vec::new();
     let mut seen_sig: Vec<(
         HashSet<String>,
         HashSet<&'static str>,
@@ -720,8 +878,23 @@ fn intent_frontier_with(
         HashSet<String>,
     )> = Vec::new();
     open.retain(|i| {
-        if !seen_title.insert(i.title.clone()) {
-            return false;
+        // 同标题去重须验实体+动作：同标题不同实体是两件工作
+        if let Some(&src) = idx_by_id.get(i.id.as_str()) {
+            let ents = &index.entities_all[src];
+            let acts = &index.actions_all[src];
+            let title_dup = seen_title.iter().any(|(t, e, a)| {
+                t == &i.title
+                    && (e.is_empty()
+                        || ents.is_empty()
+                        || entities_compatible(e, ents))
+                    && (a.is_empty()
+                        || acts.is_empty()
+                        || a.intersection(acts).next().is_some())
+            });
+            if title_dup {
+                return false;
+            }
+            seen_title.push((i.title.clone(), ents.clone(), acts.clone()));
         }
         if let Some(&src) = idx_by_id.get(i.id.as_str()) {
             let ents = &index.entities_all[src];
@@ -863,22 +1036,32 @@ fn render_intent_frontier_inner(
             });
         }
     }
-    frontier.truncate(5);
     if frontier.is_empty() || budget_chars == 0 {
         return String::new();
     }
+    // 先预算贪心再封顶条数：超长条跳过/降级（去关联事实），
+    // 后排短条仍可进预算，不先截 5 把短条挤掉
     let mut lines: Vec<String> = Vec::new();
     let mut used = 0usize;
     for intent in &frontier {
-        let mut line = format!("- 【未完成·{}】{}", intent.priority.as_str(), intent.title);
-        if !intent.fact_titles.is_empty() {
-            line.push_str(&format!("（关联事实：{}）", intent.fact_titles.join("、")));
+        if lines.len() >= 5 {
+            break;
         }
-        let cost = line.chars().count() + if lines.is_empty() { 0 } else { 1 };
-        if used + cost > budget_chars {
+        let base = format!("- 【未完成·{}】{}", intent.priority.as_str(), intent.title);
+        let full = if intent.fact_titles.is_empty() {
+            base.clone()
+        } else {
+            format!("{base}（关联事实：{}）", intent.fact_titles.join("、"))
+        };
+        let sep = if lines.is_empty() { 0 } else { 1 };
+        let line = if used + sep + full.chars().count() <= budget_chars {
+            full
+        } else if used + sep + base.chars().count() <= budget_chars {
+            base
+        } else {
             continue;
-        }
-        used += cost;
+        };
+        used += sep + line.chars().count();
         lines.push(line);
     }
     lines.join("\n")

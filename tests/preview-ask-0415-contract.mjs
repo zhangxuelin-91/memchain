@@ -13,7 +13,7 @@ ok(dv.includes('readArchiveLarge'),'large archive');
 ok(routes.includes('read_range')&&sb.includes('pub fn read_range'),'core range');
 ok(dl.includes("'heic'")&&dl.includes("'xlsb'")&&dl.includes("'ipynb'")&&dl.includes("'stl'"),'exts');
 ok(cv.includes('identity,')||cv.includes('v: 2, identity'),'ask identity encode');
-ok(cv.includes('decoded.identity !== identity'),'ask identity check');
+ok(cv.includes('resolveAskCards'),'ask identity check');
 ok(cv.includes('Array.isArray(arr)'),'ask saved validate');
 ok(css.includes('.left-panel .scroll::before'),'frost band');
 ok(css.includes('prefers-reduced-transparency'),'reduced transparency');

@@ -211,31 +211,28 @@ pub(crate) fn is_correction_sentence(p: &str) -> bool {
     if contains_any(p, &["不采用", "未采用", "不使用", "不选用", "放弃采用", "否决原", "改用"]) {
         return true;
     }
-    if contains_any(
-        p,
-        &[
-            "更正", "纠正", "改为", "改成", "更新为", "调整为", "以此为准",
-            "改到", "调到", "推迟到", "提前到", "换成", "调整到", "延期到",
-            "不是", "并非", "原定", "旧版作废", "作废", "取消原", "推翻",
-            "改定", "重新定", "最新决定",
-        ],
-    ) {
+    if contains_any(p, crate::UPDATE_MARKERS)
+        || contains_any(
+            p,
+            &["更正", "纠正", "不是", "并非", "原定", "旧版作废", "作废",
+              "取消原", "推翻"],
+        )
+    {
         // 「不是」须是「不是X，是Y」式纠正，普通否定句不算
         if p.contains("不是") || p.contains("并非") {
             let neg_at = p.find("不是").or_else(|| p.find("并非")).unwrap();
             let after = &p[neg_at..];
             if !(after.contains('，') && after.contains('是'))
                 && !after.contains("而是")
-                && !contains_any(p, &["更正", "纠正", "改为", "改成", "改到", "调到",
-                    "推迟到", "提前到", "换成", "以此为准"])
+                && !contains_any(p, crate::UPDATE_MARKERS)
+                && !contains_any(p, &["更正", "纠正"])
             {
                 // 只有弱标记时再看其它强标记
-                return contains_any(
-                    p,
-                    &["更正", "纠正", "改为", "改成", "改到", "调到", "推迟到", "提前到",
-                      "换成", "更新为", "调整为", "以此为准", "作废", "推翻", "改定",
-                      "重新定", "最新决定", "原定", "取消原"],
-                );
+                return contains_any(p, crate::UPDATE_MARKERS)
+                    || contains_any(
+                        p,
+                        &["更正", "纠正", "作废", "推翻", "原定", "取消原"],
+                    );
             }
         }
         return true;
@@ -320,7 +317,7 @@ fn negated_old_sentence(p: &str, corrections: &[String]) -> bool {
         // 同属性旧值：更正句属性-值对与本句同属性不同值
         for cp in crate::doc::extract_pairs(c) {
             if p_pairs.iter().any(|pp| {
-                crate::query::canon_attr(&pp.attr) == crate::query::canon_attr(&cp.attr)
+                crate::query::canon_attr_group(&pp.attr) == crate::query::canon_attr_group(&cp.attr)
                     && (pp.subject == cp.subject || pp.subject.is_empty() || cp.subject.is_empty())
                     && crate::doc::canon_value(&pp.value)
                         != crate::doc::canon_value(&cp.value)
@@ -349,7 +346,43 @@ pub(crate) fn informative_sentences(text: &str) -> Vec<String> {
     if !corrections.is_empty() {
         parts.retain(|p| !negated_old_sentence(p, &corrections));
     }
+    // 单消息同属性后值取代前值（平述无更正动词也算）：
+    // 前句全部属性对都被后句同主体同属性异值取代时剔前句，
+    // 不让旧值与现值同进一个节点、标题还挂旧值。
+    let pairs_of: Vec<Vec<crate::doc::AttrValue>> =
+        parts.iter().map(|p| crate::doc::extract_pairs(p)).collect();
+    let mut drop = vec![false; parts.len()];
+    for i in 0..parts.len() {
+        let mine: Vec<&crate::doc::AttrValue> =
+            pairs_of[i].iter().filter(|p| !p.tentative).collect();
+        if mine.is_empty() {
+            continue;
+        }
+        let all_superseded = mine.iter().all(|p| {
+            (i + 1..parts.len()).any(|j| {
+                pairs_of[j].iter().any(|q| {
+                    !q.tentative
+                        && crate::query::canon_attr_group(&q.attr)
+                            == crate::query::canon_attr_group(&p.attr)
+                        && (q.subject == p.subject
+                            || q.subject.is_empty()
+                            || p.subject.is_empty())
+                        && crate::doc::canon_value(&q.value)
+                            != crate::doc::canon_value(&p.value)
+                })
+            })
+        });
+        // 共同负责人多值同句不互杀：后句须在不同句
+        if all_superseded {
+            drop[i] = true;
+        }
+    }
     parts
+        .into_iter()
+        .enumerate()
+        .filter(|(i, _)| !drop[*i])
+        .map(|(_, p)| p)
+        .collect()
 }
 
 /// 总结：保留得分最高的至多 3 句（更正句必留、可超 3 句），
@@ -583,7 +616,7 @@ fn attr_value_conflict(a: &str, b: &str) -> bool {
     let pb = crate::doc::extract_pairs(b);
     pa.iter().any(|x| {
         pb.iter().any(|y| {
-            crate::query::canon_attr(&x.attr) == crate::query::canon_attr(&y.attr)
+            crate::query::canon_attr_group(&x.attr) == crate::query::canon_attr_group(&y.attr)
                 && (x.subject == y.subject || x.subject.is_empty() || y.subject.is_empty())
                 && crate::doc::canon_value(&x.value) != crate::doc::canon_value(&y.value)
                 // 值互为前缀多半是抽取长度差异（陈晓峰 vs 陈晓峰后续），不算冲突
@@ -668,7 +701,8 @@ pub(crate) fn clean_person_name(raw: &str) -> Option<String> {
         "共同", "分别", "各自", "记录", "整理", "安排", "部署", "落实", "执行",
         "跟进", "对接", "协调", "汇报", "取消", "停止", "暂停", "不是", "尚未",
         "还没", "暂定", "待定", "项目", "计划", "团队", "部门", "成员", "工作",
-        "任务",
+        "任务", "预算", "经费", "费用", "地点", "时间", "日期", "人数", "规模",
+        "电话", "邮箱", "价格", "截止", "会议",
     ];
     let mut name: String = raw
         .chars()
@@ -755,17 +789,62 @@ pub fn near_dup(a: &str, b: &str) -> bool {
         return norm_text(a) == norm_text(b);
     }
     let inter = set_a.iter().filter(|t| set_b.contains(*t)).count();
-    if inter as f64 / set_a.len().min(set_b.len()) as f64 >= 0.9 {
+    let (min_len, max_len) = (set_a.len().min(set_b.len()), set_a.len().max(set_b.len()));
+    let containment = inter as f64 / min_len as f64;
+    let jaccard = inter as f64 / (set_a.len() + set_b.len() - inter) as f64;
+    let len_ratio = min_len as f64 / max_len as f64;
+    // 子集吞新增守卫：短文是长文子集（containment 高）但长文
+    // 带新增事实时 Jaccard/长度比明显低，不是近重复
+    if containment >= 0.9 && jaccard >= 0.72 && len_ratio >= 0.78 {
         // 高重合才查值槽位/属性值冲突（提炼时逐条比对，省无谓抽取）：
         // 值不同是更新不是重复，绝不去重；实体集不同（换人/
         // 换项目/换地点专名）同样不是近重复
         let ent_a: HashSet<String> = crate::extract::entity_keys(a).into_iter().collect();
         let ent_b: HashSet<String> = crate::extract::entity_keys(b).into_iter().collect();
+        // 新增属性事实（子集+地点句）不是近重复：属性集不同即新事实
+        let attrs_of = |t: &str| -> HashSet<String> {
+            crate::doc::extract_pairs(t)
+                .iter()
+                .map(|p| crate::query::canon_attr_group(&p.attr).to_string())
+                .collect()
+        };
+        let (attrs_a, attrs_b) = (attrs_of(a), attrs_of(b));
+        // 新增强信号句（子集+地点句）不是近重复
+        let extra_fact_sentence = |long: &str, short: &str| {
+            let short_norm = norm_text(short);
+            let short_toks: HashSet<String> = tokenize(short)
+                .into_iter()
+                .filter(|t| js_len(t) > 1)
+                .collect();
+            split_sentences(long).iter().any(|sent| {
+                if short_norm.contains(&norm_text(sent)) {
+                    return false;
+                }
+                // 与原文高度重合的改述句（+记一下）不是新增事实；
+                // 低重合的强信号句（地点报告厅）才是
+                let sent_toks: HashSet<String> = tokenize(sent)
+                    .into_iter()
+                    .filter(|t| js_len(t) > 1)
+                    .collect();
+                let overlap = if sent_toks.is_empty() {
+                    1.0
+                } else {
+                    sent_toks.intersection(&short_toks).count() as f64
+                        / sent_toks.len() as f64
+                };
+                overlap < 0.6
+                    && (crate::priority::has_strong_signal(sent)
+                        || !crate::doc::extract_pairs(sent).is_empty())
+            })
+        };
         numbers_key(a) == numbers_key(b)
             && polarity_key(a) == polarity_key(b)
             && value_slots_key(a) == value_slots_key(b)
             && !attr_value_conflict(a, b)
+            && attrs_a == attrs_b
             && ent_a == ent_b
+            && !extra_fact_sentence(a, b)
+            && !extra_fact_sentence(b, a)
     } else {
         false
     }

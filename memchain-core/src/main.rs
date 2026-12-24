@@ -3923,7 +3923,71 @@ fn profile_persist_debounced(last_ok_ms: i64, now_ms: i64) -> bool {
     last_ok_ms > 0 && now_ms >= last_ok_ms && now_ms - last_ok_ms < 30_000
 }
 
+/// 恢复阻塞中（旧状态读不出/损坏）：persist 必失败，
+/// push 直接拒绝不先改内存（0.4.17），免得事件/副作用
+/// 在内存生效、重启消失、重试又重复。
+fn team_restore_blocked() -> bool {
+    team_restore_blocked_for()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_some()
+}
+
+/// 测试钩子：模拟 kv 写失败验 push/join 回滚（仅测试编译）。
+#[cfg(test)]
+static TEAM_PERSIST_FAIL_FOR_TEST: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// 令牌轮换 nonce 表（code|memberId -> (nonce, 过期时刻)）：
+/// join 哈希不对时现发、一次性、2 分钟过期，见
+/// memchain-team token 模块挑战-应答。只在内存：队长
+/// 重启后成员重新 join 拿新 nonce 即可。
+fn team_rotation_nonces(
+) -> &'static Mutex<std::collections::HashMap<String, (String, i64)>> {
+    static NONCES: OnceLock<
+        Mutex<std::collections::HashMap<String, (String, i64)>>,
+    > = OnceLock::new();
+    NONCES.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+fn team_issue_rotation_nonce(code: &str, member_id: &str) -> String {
+    let nonce = team_issue_token();
+    let now = memchain_storage::now_ms();
+    let mut map = team_rotation_nonces()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    map.retain(|_, (_, exp)| *exp > now);
+    // 表封顶：伪造 memberId 刷 join 不能把 nonce 表撑爆
+    if map.len() < 512 {
+        map.insert(
+            format!("{code}|{member_id}"),
+            (nonce.clone(), now + 120_000),
+        );
+    }
+    nonce
+}
+
+/// 验并烧掉 nonce：无论 proof 对错都一次性作废，防重放/
+/// 在线试探；失败成员重新 join 拿新 nonce。
+fn team_take_rotation_nonce(code: &str, member_id: &str, nonce: &str) -> bool {
+    if nonce.is_empty() {
+        return false;
+    }
+    let now = memchain_storage::now_ms();
+    let mut map = team_rotation_nonces()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    match map.remove(&format!("{code}|{member_id}")) {
+        Some((stored, exp)) => exp > now && stored == nonce,
+        None => false,
+    }
+}
+
 fn team_persist(store: &Store) -> bool {
+    #[cfg(test)]
+    if TEAM_PERSIST_FAIL_FOR_TEST.load(std::sync::atomic::Ordering::SeqCst) {
+        return false;
+    }
     // 恢复失败（kv 读不出/状态损坏）时禁止全量落盘：
     // 内存里是空/半截房间，写回去会把旧状态永久覆盖
     // （0.4.12）。恢复重试成功后解除（见 team_restore）。
@@ -4275,12 +4339,20 @@ fn handle_team_join(req: &Json) -> Json {
     let presented_hash = pick_str_or_empty(req, &b, "memberTokenHash");
     let presented_hash = memchain_update::is_valid_sha256_hex(&presented_hash)
         .then_some(presented_hash);
+    // 令牌轮换 proof（队长换 IP，0.4.17）：成员以旧哈希
+    // 算的绑定 proof + 队长机现发 nonce，验过才轮换存档
+    // 哈希；无 proof/错 proof 一律不替换（防凭邀请码接管）。
+    let rotation_proof = pick_str_or_empty(req, &b, "memberTokenProof");
+    let rotation_nonce = pick_str_or_empty(req, &b, "memberTokenNonce");
     team_with_store(req, |store| {
         // 成员令牌：新成员 join 时队长机签发（只回一次、只存哈希）；
         // 已在名单内重连必须带对令牌，防凭邀请码冒充他人 memberId。
         // 旧房间无哈希时首次重连迁移签发。被踢黑名单直接拒。
         let mut issued: Option<String> = None;
         let mut hash_stored = false;
+        // 轮换前的存档哈希：落盘失败回滚恢复它，不清令牌
+        // 把成员锁死（旧令牌在成员机索引里还找得到）。
+        let mut rotated_prev_hash: Option<String> = None;
         let joined = {
             let mut rooms = team_rooms().lock().unwrap_or_else(|e| e.into_inner());
             if rooms.is_banned(&code, &member_id) {
@@ -4296,7 +4368,46 @@ fn handle_team_join(req: &Json) -> Json {
                     // 旧成员机带明文 join 同样认（兼容）。
                     Some(h) if team_token_hash(&presented) != h
                         && presented_hash.as_deref() != Some(h.as_str()) => {
-                        return err_reason(403, "team_token_invalid", "成员令牌不对，不能冒充已加入的成员；换一个成员标识或让队长重新邀请");
+                        // 轮换：新哈希有效 + nonce 一次性验过 +
+                        // proof 以存档旧哈希验过，三者齐才替换
+                        let rotated = match &presented_hash {
+                            Some(new_hash)
+                                if team_take_rotation_nonce(
+                                    &code, &member_id, &rotation_nonce)
+                                    && memchain_team::verify_token_rotation_proof(
+                                        &h,
+                                        &rotation_nonce,
+                                        &code,
+                                        &member_id,
+                                        new_hash,
+                                        &rotation_proof,
+                                    ) =>
+                            {
+                                rooms.set_token_hash(
+                                    &code, &member_id, new_hash.clone());
+                                rotated_prev_hash = Some(h.clone());
+                                hash_stored = true;
+                                true
+                            }
+                            _ => false,
+                        };
+                        if !rotated {
+                            // 回一次性 nonce：真成员（队长换 IP
+                            // 后新格令牌）据此带 proof 重试；
+                            // 冒充者拿到 nonce 无旧令牌也算不出
+                            // proof。提示写准确：自动轮换优先，
+                            // 还不行才换标识/队长移出重邀。
+                            let nonce =
+                                team_issue_rotation_nonce(&code, &member_id);
+                            return Json::Obj(vec![
+                                ("ok".into(), Json::Bool(false)),
+                                ("error".into(), Json::Str("成员令牌不对：队长换了 IP 时会自动轮换令牌重试；还进不去就换一个成员标识，或让队长把你移出后重新邀请".into())),
+                                ("status".into(), Json::Num("403".into())),
+                                ("hint".into(), Json::Str("成员令牌不对：队长换了 IP 时会自动轮换令牌重试；还进不去就换一个成员标识，或让队长把你移出后重新邀请".into())),
+                                ("reason".into(), Json::Str("team_token_invalid".into())),
+                                ("rotationNonce".into(), Json::Str(nonce)),
+                            ]);
+                        }
                     }
                     None => match &presented_hash {
                         Some(h) => { rooms.set_token_hash(&code, &member_id, h.clone()); hash_stored = true; }
@@ -4342,7 +4453,12 @@ fn handle_team_join(req: &Json) -> Json {
                         if !team_persist(store) {
                             let mut rooms =
                                 team_rooms().lock().unwrap_or_else(|e| e.into_inner());
-                            if out.reconnected {
+                            if let Some(prev_hash) = &rotated_prev_hash {
+                                // 轮换落盘失败：恢复旧哈希，
+                                // 成员带 proof 重试再轮换
+                                rooms.set_token_hash(
+                                    &code, &member_id, prev_hash.clone());
+                            } else if out.reconnected {
                                 rooms.clear_token(&code, &member_id);
                             } else {
                                 rooms.remove_member(&code, &member_id);
@@ -4439,6 +4555,17 @@ fn handle_team_push(req: &Json) -> Json {
     };
     let remote = matches!(pick(req, &b, "teamRemote"), Some(Json::Bool(true)));
     team_with_store(req, |store| {
+        // 恢复阻塞直接拒 push（0.4.17）：persist 必失败，
+        // 先改内存再回 persisted=false 会让事件/副作用在
+        // 内存生效、重启消失、成员重试还可能重复。报错
+        // 让发送方保留重试，状态修好后原样重发。
+        if store.is_some() && team_restore_blocked() {
+            return err_reason(
+                500,
+                "team_persist_failed",
+                "队长机房间状态损坏待修复，这条没发出去，修好后重试",
+            );
+        }
         // 局域网远程 push 权限：teamRemote 由队长机 sidecar 按来源
         // IP 注入并覆盖客户端同名字段（本地前端改不了远程标记的
         // 真值在 sidecar）；远程必须是已加入成员且类型在白名单内，
@@ -4515,6 +4642,18 @@ fn handle_team_push(req: &Json) -> Json {
         } else {
             None
         };
+        // push 前房间快照（0.4.17）：落盘失败整房回滚，
+        // 事件与 kick/leave/unban/队长删房副作用一起撤销
+        // 再报错，不留内存已生效重启消失的半截状态。
+        // 无 store（CLI 调试纯内存口径）不快照。
+        let prev_room = if store.is_some() {
+            team_rooms()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .room_checkpoint(&code)
+        } else {
+            None
+        };
         let pushed = team_rooms()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -4570,6 +4709,22 @@ fn handle_team_push(req: &Json) -> Json {
                 // true 会让重试方以为已落盘。persisted=false
                 // 时 sidecar 不入缓存不唤醒、api 抛错重试。
                 let persisted = store.map(|s| team_persist_for_push(s, &kind)).unwrap_or(false);
+                if store.is_some() && !persisted {
+                    // 落盘失败回滚到 push 前快照再报错
+                    // （0.4.17）：去重命中同样回滚（快照含
+                    // 原事件、等价无-op）并报错重试落盘，
+                    // 不假报 persisted。profile 防抖返回
+                    // true 不进此路（心跳下轮带上）。
+                    team_rooms()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .restore_room_checkpoint(&code, prev_room);
+                    return err_reason(
+                        500,
+                        "team_persist_failed",
+                        "这条没存下（队长机本地数据库写入失败），稍后重试发送",
+                    );
+                }
                 ok(vec![
                     ("seq".into(), Json::Num(seq.to_string())),
                     ("deduped".into(), Json::Bool(deduped)),
@@ -9028,6 +9183,143 @@ mod tests {
         assert!(profile_persist_debounced(100_000, 110_000));
         assert!(!profile_persist_debounced(100_000, 130_000));
         assert!(!profile_persist_debounced(100_000, 90_000));
+        reset();
+    }
+
+    #[test]
+    fn team_0417_push_rollback_blocked_and_token_rotation() {
+        let _guard = DATA_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let root = TempDir::new("team-0417");
+        let db = root.0.join("memchain.db");
+        let mut db_json = String::new();
+        write_json_string(&db.to_string_lossy(), &mut db_json);
+        let call = |body: String| -> Json {
+            Parser::parse(&handle_line(&format!(
+                r#"{{"dbPath":{db_json},{body}}}"#
+            )))
+            .unwrap()
+        };
+        let reset = || {
+            *team_rooms().lock().unwrap_or_else(|e| e.into_inner()) =
+                TeamRooms::new();
+            *team_restored_for().lock().unwrap_or_else(|e| e.into_inner()) =
+                None;
+            *team_restore_blocked_for()
+                .lock().unwrap_or_else(|e| e.into_inner()) = None;
+            *team_last_persist_ok()
+                .lock().unwrap_or_else(|e| e.into_inner()) = 0;
+            TEAM_PERSIST_FAIL_FOR_TEST
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+        };
+        reset();
+        let v = call(r#""op":"team.create","body":{"force":true}"#.into());
+        let code = v.get("code").unwrap().as_str().unwrap().to_string();
+        let old_hash = memchain_update::sha256_hex(b"tok-old");
+        let v = call(format!(
+            r#""op":"team.join","body":{{"code":"{code}","memberId":"m1","memberTokenHash":"{old_hash}"}}"#
+        ));
+        assert!(is_ok(&v), "{v:?}");
+
+        // push 落盘失败回滚：kick 事件+黑名单副作用一起撤销
+        TEAM_PERSIST_FAIL_FOR_TEST
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let v = call(format!(
+            r#""op":"team.push","body":{{"code":"{code}","type":"kick","memberId":"captain","payload":{{"memberId":"m1"}}}}"#
+        ));
+        assert_eq!(
+            v.get("reason").and_then(|x| x.as_str()),
+            Some("team_persist_failed"), "{v:?}");
+        TEAM_PERSIST_FAIL_FOR_TEST
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        let v = call(format!(
+            r#""op":"team.pull","body":{{"code":"{code}","since":0}}"#
+        ));
+        assert_eq!(
+            v.get("members").unwrap().as_arr().unwrap(),
+            &vec![Json::Str("m1".into())],
+            "落盘失败 kick 回滚，成员还在：{v:?}");
+        assert!(v.get("banned").unwrap().as_arr().unwrap().is_empty(),
+            "黑名单副作用回滚：{v:?}");
+        assert_eq!(v.get("events").unwrap().as_arr().unwrap().len(), 1,
+            "kick 事件回滚，只剩 join：{v:?}");
+        // 队长 leave 删房落盘失败同样回滚，房间还在
+        TEAM_PERSIST_FAIL_FOR_TEST
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let v = call(format!(
+            r#""op":"team.push","body":{{"code":"{code}","type":"leave","memberId":"captain","payload":{{}}}}"#
+        ));
+        assert!(!is_ok(&v), "{v:?}");
+        TEAM_PERSIST_FAIL_FOR_TEST
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        let v = call(format!(
+            r#""op":"team.pull","body":{{"code":"{code}","since":0}}"#
+        ));
+        assert!(is_ok(&v), "删房回滚房间还在：{v:?}");
+
+        // restore 阻塞直接拒 push 且不改内存
+        *team_restore_blocked_for()
+            .lock().unwrap_or_else(|e| e.into_inner()) =
+            Some("blocked-db".into());
+        let v = call(format!(
+            r#""op":"team.push","body":{{"code":"{code}","type":"chat","memberId":"captain","payload":{{"id":"c1","text":"hi"}}}}"#
+        ));
+        assert_eq!(
+            v.get("reason").and_then(|x| x.as_str()),
+            Some("team_persist_failed"), "{v:?}");
+        *team_restore_blocked_for()
+            .lock().unwrap_or_else(|e| e.into_inner()) = None;
+        let v = call(format!(
+            r#""op":"team.pull","body":{{"code":"{code}","since":0}}"#
+        ));
+        assert_eq!(v.get("events").unwrap().as_arr().unwrap().len(), 1,
+            "阻塞期 push 不入列：{v:?}");
+
+        // 令牌轮换：新哈希 join 被拒回 nonce，带 proof 轮换成功
+        let new_hash = memchain_update::sha256_hex(b"tok-new");
+        let v = call(format!(
+            r#""op":"team.join","body":{{"code":"{code}","memberId":"m1","memberTokenHash":"{new_hash}"}}"#
+        ));
+        assert_eq!(
+            v.get("reason").and_then(|x| x.as_str()),
+            Some("team_token_invalid"), "{v:?}");
+        let nonce = v.get("rotationNonce").unwrap().as_str()
+            .unwrap().to_string();
+        assert!(!nonce.is_empty());
+        // 错 proof 不轮换（nonce 烧掉，回新 nonce）
+        let v = call(format!(
+            r#""op":"team.join","body":{{"code":"{code}","memberId":"m1","memberTokenHash":"{new_hash}","memberTokenNonce":"{nonce}","memberTokenProof":"{}"}}"#,
+            "0".repeat(64)
+        ));
+        assert_eq!(
+            v.get("reason").and_then(|x| x.as_str()),
+            Some("team_token_invalid"), "错 proof 拒：{v:?}");
+        let nonce2 = v.get("rotationNonce").unwrap().as_str()
+            .unwrap().to_string();
+        assert_ne!(nonce, nonce2, "nonce 一次性，失败换新");
+        // 旧 nonce 重放 + 对 proof 也拒
+        let proof_old_nonce = memchain_team::token_rotation_proof(
+            &old_hash, &nonce, &code, "m1", &new_hash);
+        let v = call(format!(
+            r#""op":"team.join","body":{{"code":"{code}","memberId":"m1","memberTokenHash":"{new_hash}","memberTokenNonce":"{nonce}","memberTokenProof":"{proof_old_nonce}"}}"#
+        ));
+        assert!(!is_ok(&v), "旧 nonce 重放拒：{v:?}");
+        let nonce3 = v.get("rotationNonce").unwrap().as_str()
+            .unwrap().to_string();
+        let proof = memchain_team::token_rotation_proof(
+            &old_hash, &nonce3, &code, "m1", &new_hash);
+        let v = call(format!(
+            r#""op":"team.join","body":{{"code":"{code}","memberId":"m1","memberTokenHash":"{new_hash}","memberTokenNonce":"{nonce3}","memberTokenProof":"{proof}"}}"#
+        ));
+        assert!(is_ok(&v), "proof 轮换成功：{v:?}");
+        // 轮换后新令牌可远程拉、旧令牌失效
+        let v = call(format!(
+            r#""op":"team.pull","body":{{"code":"{code}","since":0,"teamRemote":true,"memberId":"m1","memberToken":"tok-new"}}"#
+        ));
+        assert!(is_ok(&v), "新令牌生效：{v:?}");
+        let v = call(format!(
+            r#""op":"team.pull","body":{{"code":"{code}","since":0,"teamRemote":true,"memberId":"m1","memberToken":"tok-old"}}"#
+        ));
+        assert!(!is_ok(&v), "旧令牌轮换后失效：{v:?}");
         reset();
     }
 

@@ -169,7 +169,28 @@ fn summary_layer(body: &str) -> String {
 pub fn node_layers(node: &Node) -> NodeLayers {
     let evidence = node.body.clone();
     let body_trim = js_trim(&evidence);
-    let title = if !js_trim(&node.title).is_empty() {
+    // 标题挂旧值守卫：标题属性值已被正文后句同属性异值取代时，
+    // 标题换现值句，不许旧值标题进注入
+    let title_stale = !js_trim(&node.title).is_empty() && {
+        let title_pairs = crate::doc::extract_pairs(&node.title);
+        let body_pairs = crate::doc::extract_pairs(body_trim);
+        title_pairs.iter().any(|tp| {
+            body_pairs.iter().any(|bp| {
+                crate::query::canon_attr_group(&bp.attr)
+                    == crate::query::canon_attr_group(&tp.attr)
+                    && crate::doc::canon_value(&bp.value)
+                        != crate::doc::canon_value(&tp.value)
+            }) && !body_pairs.iter().any(|bp| {
+                crate::query::canon_attr_group(&bp.attr)
+                    == crate::query::canon_attr_group(&tp.attr)
+                    && crate::doc::canon_value(&bp.value)
+                        == crate::doc::canon_value(&tp.value)
+                    && body_trim.rfind(&bp.value).unwrap_or(0)
+                        > body_trim.rfind(&tp.value).unwrap_or(0)
+            })
+        })
+    };
+    let title = if !js_trim(&node.title).is_empty() && !title_stale {
         cap_chars(js_trim(&node.title), TITLE_MAX_CHARS)
     } else if !body_trim.is_empty() {
         cap_chars(&summarize_node(body_trim, "").title, TITLE_MAX_CHARS)
@@ -248,6 +269,17 @@ impl PackedInjection {
 }
 
 fn render_item(hit: &SearchHit, view: &NodeLayers, depth: LayerDepth) -> String {
+    render_item_capped(hit, view, depth, None)
+}
+
+/// 纠正标注可截断渲染：标注太长时截 correct 文本保条目，
+/// 不许整条丢弃（纠正信息比完整措辞重要）。
+fn render_item_capped(
+    hit: &SearchHit,
+    view: &NodeLayers,
+    depth: LayerDepth,
+    correct_cap: Option<usize>,
+) -> String {
     let body = match depth {
         LayerDepth::Title => "",
         // L3 命中也给摘要（旧版只给标题，居首命中答案值
@@ -264,18 +296,31 @@ fn render_item(hit: &SearchHit, view: &NodeLayers, depth: LayerDepth) -> String 
         format!("- 【{}】{body}", view.title)
     };
     // 纠正/拦截/时序标注必须随注入走，否则摘要层会把旧说法喂给模型
+    let cap_correct = |correct: &str| -> String {
+        match correct_cap {
+            Some(cap) if chars(correct) > cap => {
+                let mut t: String = correct.chars().take(cap).collect();
+                t.push('…');
+                t
+            }
+            _ => correct.to_string(),
+        }
+    };
     if let Some(c) = &hit.correction {
         // 删句编辑 correct 为空：渲染已删除/作废，不印空纠正
         if js_trim(&c.correct).is_empty() {
             line.push_str("（纠正：旧说法已删除/作废）");
         } else {
-            line.push_str(&format!("（纠正：{}）", c.correct));
+            line.push_str(&format!("（纠正：{}）", cap_correct(&c.correct)));
         }
     } else if let Some(c) = &hit.mistake_blocked {
         if js_trim(&c.correct).is_empty() {
             line.push_str("（旧说法已删除/作废）");
         } else {
-            line.push_str(&format!("（旧说法已被纠正，正确为：{}）", c.correct));
+            line.push_str(&format!(
+                "（旧说法已被纠正，正确为：{}）",
+                cap_correct(&c.correct)
+            ));
         }
     }
     if hit.temporal.as_deref() == Some("superseded") {
@@ -343,30 +388,41 @@ pub fn pack_injection_for_query(
         .cloned()
         .collect();
     for ph in &pq.phrases {
-        if ph.chars().count() >= 3 && !needles.contains(ph) {
+        // 属性说法（预算/负责人 2 字）也是针：内容块粘连
+        // （青岚计划预算）不在证据里时靠属性针救援答案句
+        if ph.chars().count() >= 2 && !needles.contains(ph) {
             needles.push(ph.clone());
         }
     }
     let mut query_missed: Vec<bool> = vec![false; views.len()];
     if !needles.is_empty() {
         for (i, view) in views.iter_mut().enumerate() {
-            let hit_needles: Vec<&String> = needles
+            // 逐针救援：任一针在摘要里不许跳过其余针的答案句
+            let missing: Vec<&String> = needles
                 .iter()
-                .filter(|n| view.evidence.contains(n.as_str()))
+                .filter(|n| {
+                    view.evidence.contains(n.as_str())
+                        && !view.summary.contains(n.as_str())
+                })
                 .collect();
-            if hit_needles.is_empty()
-                || hit_needles.iter().any(|n| view.summary.contains(n.as_str()))
-            {
+            if missing.is_empty() {
                 continue;
             }
-            // 命中句进摘要：命中句在前，旧摘要句按剩余预算补
             let sentences = split_sentences(&view.evidence);
-            let hit_sents: Vec<&String> = sentences
-                .iter()
-                .filter(|sent| hit_needles.iter().any(|n| sent.contains(n.as_str())))
-                .take(2)
-                .collect();
+            // 每根缺失针取其所在句（去重），缺失针句优先进摘要
+            let mut hit_sents: Vec<&String> = Vec::new();
+            for needle in &missing {
+                if let Some(sent) = sentences
+                    .iter()
+                    .find(|sent| sent.contains(needle.as_str()))
+                {
+                    if !hit_sents.contains(&sent) {
+                        hit_sents.push(sent);
+                    }
+                }
+            }
             if hit_sents.is_empty() {
+                // 针在证据里但切不出整句：无条件展开证据
                 query_missed[i] = true;
                 continue;
             }
@@ -377,17 +433,17 @@ pub fn pack_injection_for_query(
                 }
             }
             if summary.is_empty() {
-                // 命中句本身超摘要封顶：截取含针片段并强制展开证据
-                let sent = hit_sents[0];
-                summary = cap_chars(sent, SUMMARY_MAX_CHARS);
-                query_missed[i] = !hit_needles
-                    .iter()
-                    .any(|n| summary.contains(n.as_str()));
-                if !query_missed[i] {
-                    // 针在截取内但答案值可能在后半句，仍展开证据
-                    query_missed[i] = chars(sent) > SUMMARY_MAX_CHARS;
-                }
+                // 命中句本身超摘要封顶：截取含针片段并强制展开
+                summary = cap_chars(hit_sents[0], SUMMARY_MAX_CHARS);
+                query_missed[i] = true;
             } else {
+                // 仍有缺失针没进摘要（句太长装不下）：展开证据
+                if missing
+                    .iter()
+                    .any(|n| !summary.contains(n.as_str()))
+                {
+                    query_missed[i] = true;
+                }
                 for sent in split_sentences(&view.summary.clone()) {
                     if summary.contains(&sent) {
                         continue;
@@ -424,14 +480,63 @@ pub fn pack_injection_for_query(
         }
     };
     let mut order: Vec<usize> = (0..uniq.len()).collect();
-    order.sort_by_key(|&i| (bucket(i), views[i].priority.rank(), i));
+    // 有查询时 bucket 内先 rank 后 priority：高相关不许被
+    // 低相关高优先挤掉；无查询保持优先级序（P0 先占预算）
+    let has_query = !needles.is_empty();
+    order.sort_by(|&a, &b| {
+        bucket(a).cmp(&bucket(b)).then_with(|| {
+            if has_query {
+                uniq[b]
+                    .rank
+                    .partial_cmp(&uniq[a].rank)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| {
+                        views[a].priority.rank().cmp(&views[b].priority.rank())
+                    })
+            } else {
+                views[a]
+                    .priority
+                    .rank()
+                    .cmp(&views[b].priority.rank())
+                    .then_with(|| {
+                        uniq[b]
+                            .rank
+                            .partial_cmp(&uniq[a].rank)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    })
+            }
+        })
+        .then_with(|| a.cmp(&b))
+    });
 
     let mut placed: Vec<Option<PackedItem>> = (0..uniq.len()).map(|_| None).collect();
     let mut used = 0usize;
     let cost = |used: usize, text: &str| used + if used > 0 { 1 } else { 0 } + chars(text);
     for &i in &order {
         for depth in [LayerDepth::Summary, LayerDepth::Title] {
-            let text = render_item(uniq[i], &views[i], depth);
+            let mut text = render_item(uniq[i], &views[i], depth);
+            if cost(used, &text) > budget_chars {
+                // 纠正标注截断保条：剩余预算够标题+截断标注时入选
+                let correct_len = uniq[i]
+                    .correction
+                    .as_ref()
+                    .or(uniq[i].mistake_blocked.as_ref())
+                    .map(|c| chars(&c.correct))
+                    .unwrap_or(0);
+                if correct_len > 0 {
+                    let remaining = budget_chars
+                        .saturating_sub(used + if used > 0 { 1 } else { 0 });
+                    let overhead = chars(&text).saturating_sub(correct_len) + 1;
+                    if remaining > overhead + 8 {
+                        text = render_item_capped(
+                            uniq[i],
+                            &views[i],
+                            depth,
+                            Some(remaining - overhead),
+                        );
+                    }
+                }
+            }
             if cost(used, &text) <= budget_chars {
                 used = cost(used, &text);
                 placed[i] = Some(PackedItem {

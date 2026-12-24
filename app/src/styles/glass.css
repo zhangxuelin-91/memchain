@@ -1868,3 +1868,70 @@ html[data-theme="dark"] .deliver-scrim{
 .deliver-viewer:focus{outline:none}
 .pv-scroll{overscroll-behavior:contain}
 .pv-archive input{border-radius:10px;padding:7px 10px}
+
+/* ---------- 0.4.17 deco 背后环境明暗结构 + 小窗预览 ----------
+ * 旧环境光只有两团平滑径向晕，deco 本体 backdrop 高斯
+ * 模糊背后无明暗变化可糊，磨砂看起来像纯色块（Avery 多次
+ * 反馈没效果）。环境层（body 背景，不是 deco 旁垫层）加
+ * 左侧明暗交替的光斑与斜纹结构，deco 本体 blur 把它们
+ * 糊成可见的磨砂层次；黑白口径不变，强度克制不抢文字。 */
+body{background:
+  radial-gradient(420px 300px at 4% 12%,
+    color-mix(in srgb,var(--ink) 16%,transparent),transparent 62%),
+  radial-gradient(360px 420px at 10% 46%,
+    color-mix(in srgb,#fff 55%,transparent),transparent 64%),
+  radial-gradient(460px 340px at 2% 82%,
+    color-mix(in srgb,var(--ink) 13%,transparent),transparent 62%),
+  radial-gradient(520px 380px at 30% 104%,
+    color-mix(in srgb,var(--ink) 9%,transparent),transparent 64%),
+  radial-gradient(900px 600px at 12% -10%,
+    color-mix(in srgb,var(--ink) 7%,transparent),transparent 60%),
+  radial-gradient(800px 560px at 105% 110%,
+    color-mix(in srgb,var(--ink) 6%,transparent),transparent 60%),
+  repeating-linear-gradient(115deg,
+    color-mix(in srgb,var(--ink) 3.5%,transparent) 0 46px,
+    transparent 46px 118px),
+  var(--bg)}
+html[data-theme="dark"] body{background:
+  radial-gradient(420px 300px at 4% 12%,
+    color-mix(in srgb,#fff 13%,transparent),transparent 62%),
+  radial-gradient(360px 420px at 10% 46%,
+    color-mix(in srgb,#000 42%,transparent),transparent 64%),
+  radial-gradient(460px 340px at 2% 82%,
+    color-mix(in srgb,#fff 10%,transparent),transparent 62%),
+  radial-gradient(520px 380px at 30% 104%,
+    color-mix(in srgb,#fff 7%,transparent),transparent 64%),
+  radial-gradient(900px 600px at 12% -10%,
+    color-mix(in srgb,#fff 6%,transparent),transparent 60%),
+  radial-gradient(800px 560px at 105% 110%,
+    color-mix(in srgb,#fff 5%,transparent),transparent 60%),
+  repeating-linear-gradient(115deg,
+    color-mix(in srgb,#fff 3%,transparent) 0 46px,
+    transparent 46px 118px),
+  var(--bg)}
+/* 小窗预览最小尺寸：70vw/70vh 在小窗下工具条挤成一团、
+ * 文档区只剩一条缝；给下限且不超出视口。 */
+.deliver-viewer{min-width:min(560px,94vw);min-height:min(440px,92vh)}
+@media (max-width:640px){
+  .deliver-viewer{width:94vw;height:88vh}
+  .deliver-viewer.full{width:98vw;height:96vh}
+}
+/* reduced-transparency：磨砂带（滚动袋口）旧版只关 backdrop，
+ * 半透渐变还在，滚到带下的文字照样透上来。带改近实底
+ * 渐隐，deco 本体实底保留。 */
+@media (prefers-reduced-transparency:reduce){
+  .left-panel .scroll::before{
+    background:linear-gradient(180deg,var(--panel) 55%,
+      color-mix(in srgb,var(--panel) 94%,transparent))}
+  .left-panel .scroll::after{
+    background:linear-gradient(0deg,var(--panel) 55%,
+      color-mix(in srgb,var(--panel) 94%,transparent))}
+  #center::before,#right::before{
+    background:linear-gradient(180deg,var(--panel) 55%,
+      color-mix(in srgb,var(--panel) 94%,transparent));
+    -webkit-backdrop-filter:none;backdrop-filter:none}
+  #center::after{
+    background:linear-gradient(to top,var(--panel) 55%,
+      color-mix(in srgb,var(--panel) 94%,transparent));
+    -webkit-backdrop-filter:none;backdrop-filter:none}
+}
