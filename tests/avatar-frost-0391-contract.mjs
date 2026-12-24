@@ -14,5 +14,5 @@ check('右页签悬浮滚动磨砂', css.includes('#rightTabs{position:absolute'
 check('左新建粘顶磨砂', css.includes('.left-panel .new-btn{position:sticky'));
 check('插件团队页头粘顶磨砂', css.includes('.plug-head,.team-page-head{position:sticky'));
 const vers=['package.json','app/package.json','src-tauri/tauri.conf.json'].map(p=>JSON.parse(read(p)).version);
-check('版本号统一0.3.98',vers.every(v=>v==='0.3.98')&&read('src-tauri/Cargo.toml').includes('version = "0.3.98"')&&read('sidecar/server.mjs').includes("const VERSION = '0.3.98'"));
+check('版本号统一0.3.99',vers.every(v=>v==='0.3.99')&&read('src-tauri/Cargo.toml').includes('version = "0.3.99"')&&read('sidecar/server.mjs').includes("const VERSION = '0.3.99'"));
 console.log(`${pass}/${pass+fail}`);process.exit(fail?1:0);

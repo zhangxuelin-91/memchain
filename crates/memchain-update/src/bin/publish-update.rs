@@ -34,7 +34,10 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use memchain_update::{cmp_ver, is_valid_semver, is_valid_sha256_hex, sha256_hex, InstallerInfo};
+use memchain_update::{
+    cmp_ver, is_allowed_update_file, is_valid_semver, is_valid_sha256_hex, sha256_hex,
+    InstallerInfo,
+};
 use serde_json::Value;
 
 const VALUE_FLAGS: [&str; 4] = [
@@ -439,6 +442,22 @@ fn run_publish(
         .map(|f| format!("frontend-dist/{}", rel_of(f)))
         .collect();
     rels.push("sidecar/server.mjs".to_string());
+    // 0.3.99 发布侧白名单校验：包里有 core 不放行的文件
+    // （如 0.3.90 起 omni-doc-viewer 的 pdf.worker .mjs）
+    // 必须当场拦下——旧版照常发包，用户端下载 11MB 后
+    // apply 整包被拒，热更新永远装不上还反复重试。
+    let disallowed: Vec<&String> =
+        rels.iter().filter(|r| !is_allowed_update_file(r)).collect();
+    if !disallowed.is_empty() {
+        return Err(format!(
+            "更新包含 core 白名单不放行的文件（发出去用户端必被拒）：{}",
+            disallowed
+                .iter()
+                .map(|s| s.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
 
     // package JSON 紧凑格式、键序与原 JS JSON.stringify 一致
     let mut pkg = String::new();

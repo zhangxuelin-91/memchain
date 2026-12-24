@@ -1,12 +1,11 @@
 {
-  "version": "0.3.98",
-  "packageUrl": "package-0.3.98.json",
-  "sha256": "6ef2c43abcfe687c252780db9f03e854e76b1bd7e0ca174769ec0356a9a062f1",
-  "notes": "磨砂更透滚动全覆盖 黑白流星 黑夜同步点睛",
+  "version": "0.3.99",
+  "packageUrl": "package-0.3.99.json",
+  "sha256": "7c82f64d1f56385fa42e4567a4127365b4b46cb0648fdec84ba79b202ed55869",
+  "notes": "更新根治：热更新装不上/检查下载慢/弹窗不弹/全自动",
   "installer": {
-    "version": "0.3.90",
-    "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.3.90/MemChain_0.3.90_x64-setup.exe",
-    "notes": "0.3.90 开屏/角色/知识库同步/记忆检索（核心改动需装新版），全自动覆盖安装只需等待",
-    "sha256": "3258a5db633f5829191bddbc560271159756acd377342968806abcc9f0d29194"
+    "version": "0.3.99",
+    "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.3.99/MemChain_0.3.99_x64-setup.exe",
+    "notes": "0.3.99 更新根治（核心改动需装新版）：修复热更新装不上、检查/下载慢、弹窗不弹，全自动覆盖安装只需等待"
   }
 }

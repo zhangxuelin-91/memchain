@@ -1539,7 +1539,7 @@ export interface UpdateCheck {
   shellVersion?: string;
 }
 export async function checkUpdate(): Promise<UpdateCheck> {
-  const d = await api<UpdateCheck>('/api/update/check', { timeoutMs: 100_000 });
+  const d = await api<UpdateCheck>('/api/update/check', { timeoutMs: 30_000 });
   return { ...d, current: str(d.current), hasUpdate: !!d.hasUpdate };
 }
 
@@ -1581,7 +1581,7 @@ export interface InstallerProgress {
 export async function applyUpdate(): Promise<string> {
   try {
     const d = await post<{ hint?: string }>(
-      '/api/update/apply', { fromUrl: true }, 310_000);
+      '/api/update/apply', { fromUrl: true }, 180_000);
     return str(d.hint) || '已更新，刷新页面即新版';
   } catch (e) {
     // 大改需重装：core 回 409 + needsReinstall/installer，拒绝热装。

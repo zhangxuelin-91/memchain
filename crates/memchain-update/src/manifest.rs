@@ -55,8 +55,8 @@ pub const ALLOWED_UPDATE_FILES: [&str; 2] = ["frontend/index.html", "sidecar/ser
 pub const FRONTEND_DIST_PREFIX: &str = "frontend-dist/";
 
 /// `frontend-dist/` 下允许的静态资源扩展名（小写比对）。
-pub const ALLOWED_UPDATE_EXTENSIONS: [&str; 9] = [
-    "html", "js", "css", "svg", "png", "ico", "json", "txt", "woff2",
+pub const ALLOWED_UPDATE_EXTENSIONS: [&str; 11] = [
+    "html", "js", "mjs", "css", "svg", "png", "ico", "json", "txt", "woff2", "wasm",
 ];
 
 /// 更新文件白名单判定：固定两文件，或 `frontend-dist/` 前缀下
@@ -529,6 +529,7 @@ mod tests {
         for rel in [
             "frontend-dist/index.html",
             "frontend-dist/assets/index-Bx7_O_Uo.js",
+            "frontend-dist/assets/pdf.worker.min-AbC123.mjs",
             "frontend-dist/assets/index-DgFnLJl_.css",
             "frontend-dist/assets/font.woff2",
             "frontend-dist/favicon.ico",
@@ -557,7 +558,6 @@ mod tests {
             "frontend-dist/index.html?x=1",
             // 扩展名不在白名单 / 无扩展名 / 点前为空
             "frontend-dist/assets/app.exe",
-            "frontend-dist/assets/app.mjs",
             "frontend-dist/assets/app.js.map",
             "frontend-dist/assets/noext",
             "frontend-dist/.js",

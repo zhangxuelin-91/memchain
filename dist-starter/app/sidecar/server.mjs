@@ -123,7 +123,7 @@ const dataDir = resolve(dunce(process.env.MEMCHAIN_DATA_DIR) || join(here, '..',
 const dbPath = join(dataDir, 'memchain.db');
 const credPath = join(dataDir, 'credentials.json');
 const port = +(process.env.MEMCHAIN_PORT || 17890);
-const VERSION = '0.3.98';
+const VERSION = '0.3.99';
 // 默认工作区：壳传 MEMCHAIN_WORKSPACE=AppData/workspace 并预创建；
 // 无壳直跑时回退应用根 workspace。目录建不出来（被同名文件占、权限、
 // 只读安装目录）时退到数据目录下 workspace 再退用户目录，宁可换个
@@ -583,7 +583,7 @@ const ROUTES = [
   ['POST', '/api/share/descendant-summary', 'share.descendantSummary', 'body'],
   ['GET', '/api/tasks', 'tasks.get'], ['PUT', '/api/tasks', 'tasks.put', 'body'],
   ['GET', '/api/tasks/fires', 'tasks.fires', c => ({ since: Math.max(0, Math.trunc(+c.q.get('since')) || 0) }), { channel: 'aux' }],
-  ['GET', '/api/update/check', 'update.check', undefined, { timeout: 90000, channel: 'update' }],
+  ['GET', '/api/update/check', 'update.check', undefined, { timeout: 30000, channel: 'update' }],
   ['GET', '/api/update/status', 'update.status', undefined, { channel: 'aux' }],
   // 大改安装包下载+启动（core 只认 manifest 同步信息；长下载走 update 通道不堵业务）
   ['POST', '/api/update/installer', 'update.installer', 'body', { timeout: 600000, channel: 'update' }],

@@ -94,10 +94,16 @@ pub fn update_sources(primary: &str) -> Vec<String> {
         // 与 statically 的分支缓存可滞后数日（2026-12-23 实测停在
         // 0.3.29），只作最后兜底。gh-proxy 是第三方加速镜像，
         // manifest/包/安装包全程 sha256 校验，完整性不靠它。
+        // 0.3.99：gh-proxy 排第一——大陆实测回源最快且新鲜；
+        // raw 直连常被墙、jsDelivr 分支缓存滞后，只作兜底。
+        // 抓取层竞速早退（见 exec::fetch_candidates），顺序即
+        // 包下载的镜像优先序。
+        list.remove(0);
+        list.push(format!("https://gh-proxy.com/{primary}"));
         list.push(format!(
             "https://gcore.jsdelivr.net/gh/{owner}/{repo}@{branch}/{path}"
         ));
-        list.push(format!("https://gh-proxy.com/{primary}"));
+        list.push(primary.to_string());
         list.push(format!(
             "https://fastly.jsdelivr.net/gh/{owner}/{repo}@{branch}/{path}"
         ));
@@ -184,12 +190,12 @@ mod tests {
             "https://raw.githubusercontent.com/zhangxuelin-91/memchain/main/update/manifest.json";
         let sources = update_sources(primary);
         assert_eq!(sources.len(), 6);
-        assert_eq!(sources[0], primary);
+        assert_eq!(sources[0], format!("https://gh-proxy.com/{primary}"));
         assert_eq!(
             sources[1],
             "https://gcore.jsdelivr.net/gh/zhangxuelin-91/memchain@main/update/manifest.json"
         );
-        assert_eq!(sources[2], format!("https://gh-proxy.com/{primary}"));
+        assert_eq!(sources[2], primary);
         assert!(sources[5].contains("cdn.statically.io/gh/zhangxuelin-91/memchain/main/"));
         // 非 GitHub 主源不加镜像；空主源空列表
         assert_eq!(update_sources("https://example.com/m.json").len(), 1);

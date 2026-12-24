@@ -18,5 +18,5 @@ check('Ctrl滚轮阻止滚动与页面缩放',con.includes('e.preventDefault();\
 check('文本框内Ctrl滚轮不劫持',con.includes("t.closest('input,textarea,select"));
 check('普通滚轮仅画布平移',con.includes("t.closest('#graphCanvas') && !t.closest('#graphTools')"));
 const vers=['package.json','app/package.json','src-tauri/tauri.conf.json'].map(p=>JSON.parse(read(p)).version);
-check('版本号统一0.3.98',vers.every(v=>v==='0.3.98')&&read('src-tauri/Cargo.toml').includes('version = "0.3.98"')&&read('sidecar/server.mjs').includes("const VERSION = '0.3.98'"));
+check('版本号统一0.3.99',vers.every(v=>v==='0.3.99')&&read('src-tauri/Cargo.toml').includes('version = "0.3.99"')&&read('sidecar/server.mjs').includes("const VERSION = '0.3.99'"));
 console.log(`${pass}/${pass+fail}`);process.exit(fail?1:0);

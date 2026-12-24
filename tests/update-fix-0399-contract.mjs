@@ -1,0 +1,25 @@
+// 0.3.99 更新根治契约
+import { readFileSync } from 'node:fs';
+const read=(p)=>readFileSync(new URL('../'+p,import.meta.url),'utf8');
+let pass=0,fail=0;
+const check=(name,ok)=>{ok?pass++:fail++;console.log((ok?'PASS ':'FAIL ')+name);};
+const manifest=read('crates/memchain-update/src/manifest.rs');
+const exec=read('crates/memchain-update/src/exec.rs');
+const lib=read('crates/memchain-update/src/lib.rs');
+const routes=read('memchain-core/src/routes.rs');
+const publish=read('crates/memchain-update/src/bin/publish-update.rs');
+const app=read('app/src/App.tsx');
+check('白名单放行mjs/wasm',manifest.includes('"mjs"')&&manifest.includes('"wasm"'));
+check('发布侧白名单校验',publish.includes('is_allowed_update_file')&&publish.includes('必被拒'));
+check('gh-proxy源第一',lib.indexOf('gh-proxy.com/{primary}')<lib.indexOf('gcore.jsdelivr'));
+check('检查竞速早退700ms',exec.includes('from_millis(700)')&&exec.includes('竞速早退'));
+check('包下载双路竞速',exec.includes('前两路并行'));
+check('安装包双路竞速',exec.includes('双路竞速'));
+check('installer kv不降级',routes.includes('不降级覆盖'));
+check('无sha点击先刷新',routes.includes('先刷新'));
+check('手动检查全自动',app.includes('全自动：手动检查'));
+check('弹窗轮询15s',app.includes('setInterval(tick, 15_000)'));
+const vers=['app/package.json','src-tauri/tauri.conf.json'].map(p=>JSON.parse(read(p)).version);
+check('版本号统一0.3.99',vers.every(v=>v==='0.3.99')&&read('src-tauri/Cargo.toml').includes('version = "0.3.99"')&&read('sidecar/server.mjs').includes("const VERSION = '0.3.99'"));
+console.log(`update-fix-0399: ${pass}/${pass+fail}`);
+process.exit(fail?1:0);

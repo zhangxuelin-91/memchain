@@ -22,7 +22,8 @@ use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
@@ -165,7 +166,7 @@ impl ReqwestFetcher {
             // 连接不通 10s 就断：被墙的源不再
             // 吃满整段超时（旧版直连 github 串行等 150s 才切镜像，
             // 弹窗一直「正在连接更新源」像卡死，2026-12-24 实机）。
-            .connect_timeout(Duration::from_secs(10))
+            .connect_timeout(Duration::from_secs(8))
             .build()
             .map_err(|e| e.to_string())?;
         Ok(ReqwestFetcher { client })
@@ -248,57 +249,78 @@ pub struct Candidate {
 /// 每一路都问完（raw 不早停），高于 `threshold` 的去重降序；
 /// 一路都没有新版时返回见过的最高版单个；全部失败抛最后一路
 /// 错误（经 [`plain_update_error`]）；源列表为空返回空。
-pub fn fetch_candidates<F: Fetcher + Sync>(
-    fetcher: &F,
+pub fn fetch_candidates<F: Fetcher + Send + Sync + 'static>(
+    fetcher: &Arc<F>,
     sources: &[String],
     threshold: &str,
 ) -> ExecResult<Vec<Candidate>> {
     if sources.is_empty() {
         return Ok(Vec::new());
     }
-    // 并行问全部源：串行时被墙的源每路吃满 10s 超时，一轮
-    // tick 可拖近一分钟且排队积压；并行后一轮约等于最慢一路。
-    let results: Vec<Result<Manifest, String>> = std::thread::scope(|scope| {
-        let handles: Vec<_> = sources
-            .iter()
-            .map(|src| {
-                scope.spawn(move || {
-                    let buf =
-                        fetcher.fetch_capped(src, Duration::from_secs(10), 256 * 1024)?;
-                    let text = String::from_utf8_lossy(&buf);
-                    parse_manifest(&text).map_err(|e| e.to_string())
-                })
-            })
-            .collect();
-        handles
-            .into_iter()
-            .map(|h| {
-                h.join()
-                    .unwrap_or_else(|_| Err("更新源抓取线程异常".to_string()))
-            })
-            .collect()
-    });
+    // 0.3.99 竞速早退：旧版并行问全部源但 join 等最慢一路，
+    // 被墙的源每轮吃满 10s，手动「检查」半天没反应。现各路
+    // 独立线程回传：拿到高于阈值的新版后再等 700ms 收其他路
+    // 的同版/更高版就返回；一路新版都没有则等全部或 6s 截止。
+    // 慢线程脱离主流程自行结束（manifest 上限 256KB，无害）。
+    let (tx, rx) = std::sync::mpsc::channel::<(String, Result<Manifest, String>)>();
+    for src in sources {
+        let tx = tx.clone();
+        let fetcher = Arc::clone(fetcher);
+        let src = src.clone();
+        std::thread::spawn(move || {
+            let attempt = fetcher
+                .fetch_capped(&src, Duration::from_secs(6), 256 * 1024)
+                .and_then(|buf| {
+                    parse_manifest(&String::from_utf8_lossy(&buf))
+                        .map_err(|e| e.to_string())
+                });
+            let _ = tx.send((src, attempt));
+        });
+    }
+    drop(tx);
+    let deadline = Instant::now() + Duration::from_secs(6);
     let mut found: Vec<(Manifest, String)> = Vec::new();
     let mut last_err: Option<String> = None;
-    for (src, attempt) in sources.iter().zip(results) {
-        match attempt {
-            Ok(m) => found.push((m, src.clone())),
-            Err(e) => last_err = Some(e),
+    let mut received = 0usize;
+    let mut grace_until: Option<Instant> = None;
+    loop {
+        if received >= sources.len() {
+            break;
+        }
+        let wait_until = grace_until.map_or(deadline, |g| g.min(deadline));
+        let now = Instant::now();
+        if now >= wait_until {
+            break;
+        }
+        match rx.recv_timeout(wait_until - now) {
+            Ok((src, attempt)) => {
+                received += 1;
+                match attempt {
+                    Ok(m) => {
+                        if grace_until.is_none()
+                            && cmp_ver(&m.version, threshold) == Ordering::Greater
+                        {
+                            grace_until =
+                                Some(Instant::now() + Duration::from_millis(700));
+                        }
+                        found.push((m, src));
+                    }
+                    Err(e) => last_err = Some(e),
+                }
+            }
+            Err(_) => break,
         }
     }
     if found.is_empty() {
-        let msg = last_err.unwrap_or_default();
+        let msg = last_err.unwrap_or_else(|| "timeout".to_string());
         return Err(UpdateExecError::failed(plain_update_error(&msg, None)));
     }
-    // 择新/去重/降序复用纯逻辑 rank_candidates；它按值消费，
-    // 先记下每个 manifest 的来源再按 candidate_key 对回。
+    // 择新/去重/降序复用纯逻辑 rank_candidates；来源按
+    // candidate_key 对回（同 key 取先到者）。
     let mut src_by_key: BTreeMap<String, String> = BTreeMap::new();
     let mut manifests = Vec::new();
     for (m, src) in found {
-        src_by_key
-            .entry(m.candidate_key())
-            .or_insert_with(|| src.clone());
-        // 同 key 不同源时 rank 保留先到者；来源也取先到者。
+        src_by_key.entry(m.candidate_key()).or_insert(src);
         manifests.push(m);
     }
     let ranked = rank_candidates(manifests, threshold);
@@ -345,13 +367,54 @@ pub fn resolve_url(base: &str, rel: &str) -> Result<String, String> {
 /// 优先、其余镜像兜底逐路试；新格式先验整包 sha256 再解析，
 /// 旧格式逐文件验 sha；包内版本必须与 manifest 一致、包非空。
 /// 全部路失败抛最后一路错误（经 [`plain_update_error`]）。
-pub fn download_package<F: Fetcher>(fetcher: &F, cand: &Candidate) -> ExecResult<UpdatePackage> {
-    let m = &cand.manifest;
-    let mut bases = vec![cand.source.clone()];
-    bases.extend(cand.sources.iter().filter(|s| *s != &cand.source).cloned());
+pub fn download_package<F: Fetcher + Send + Sync + 'static>(
+    fetcher: &Arc<F>,
+    cand: &Candidate,
+) -> ExecResult<UpdatePackage> {
+    // 0.3.99：镜像优先序 = sources 顺序（gh-proxy/gcore 在前），
+    // 不再候选来源优先（raw 给的 manifest 包也先走 raw 下载，
+    // 大陆直连 11MB 包串行吃满 60s 才切镜像）。前两路并行
+    // 竞速、先成功者胜，其余路串行兜底；sha 校验不变。
+    let mut bases: Vec<String> = Vec::new();
+    for s in cand.sources.iter().chain(std::iter::once(&cand.source)) {
+        if !bases.contains(s) {
+            bases.push(s.clone());
+        }
+    }
     let mut last_err: Option<String> = None;
-    for base in &bases {
-        match download_from_base(fetcher, m, base) {
+    let race = bases.len().min(2);
+    if race > 1 {
+        let (tx, rx) = std::sync::mpsc::channel::<Result<UpdatePackage, String>>();
+        for base in &bases[..race] {
+            let tx = tx.clone();
+            let fetcher = Arc::clone(fetcher);
+            let manifest = cand.manifest.clone();
+            let base = base.clone();
+            std::thread::spawn(move || {
+                let _ = tx.send(download_from_base(&*fetcher, &manifest, &base));
+            });
+        }
+        drop(tx);
+        let mut failed = 0;
+        while failed < race {
+            match rx.recv() {
+                Ok(Ok(pkg)) => return Ok(pkg),
+                Ok(Err(e)) => {
+                    last_err = Some(e);
+                    failed += 1;
+                }
+                Err(_) => break,
+            }
+        }
+    }
+    for base in &bases[race.max(1)..] {
+        match download_from_base(&**fetcher, &cand.manifest, base) {
+            Ok(pkg) => return Ok(pkg),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    if race == 1 {
+        match download_from_base(&**fetcher, &cand.manifest, &bases[0]) {
             Ok(pkg) => return Ok(pkg),
             Err(e) => last_err = Some(e),
         }
@@ -473,8 +536,8 @@ pub fn installer_file_name(url: &str, version: &str) -> String {
 
 /// 下载大改安装包（无进度回调版，口径同
 /// [`download_installer_progress`]）。
-pub fn download_installer<F: Fetcher>(
-    fetcher: &F,
+pub fn download_installer<F: Fetcher + Send + Sync + 'static>(
+    fetcher: &Arc<F>,
     installer: &InstallerInfo,
     dest_dir: &Path,
     launch: bool,
@@ -495,17 +558,17 @@ pub fn installer_attempts(installer: &InstallerInfo) -> Vec<(String, Duration)> 
         .strip_prefix("https://gh-proxy.com/")
         .unwrap_or(&installer.url)
         .to_string();
-    let direct = (direct_url.clone(), Duration::from_secs(150));
+    let direct = (direct_url.clone(), Duration::from_secs(90));
     if installer.sha256.is_some() && direct_url.starts_with("https://github.com/") {
         vec![
             (
                 format!("https://gh-proxy.com/{direct_url}"),
-                Duration::from_secs(450),
+                Duration::from_secs(300),
             ),
             direct,
         ]
     } else {
-        vec![(installer.url.clone(), Duration::from_secs(150))]
+        vec![(installer.url.clone(), Duration::from_secs(90))]
     }
 }
 
@@ -518,8 +581,8 @@ pub fn installer_attempts(installer: &InstallerInfo) -> Vec<(String, Duration)> 
 /// 静默启动失败回退普通启动（向导）。`installer.url` 须已是
 /// 绝对 https 地址（相对地址由调用方按 manifest 来源 resolve）。
 /// 失败文案可直接作 hint；界面兜底打开下载页。
-pub fn download_installer_progress<F: Fetcher>(
-    fetcher: &F,
+pub fn download_installer_progress<F: Fetcher + Send + Sync + 'static>(
+    fetcher: &Arc<F>,
     installer: &InstallerInfo,
     dest_dir: &Path,
     launch: bool,
@@ -536,21 +599,55 @@ pub fn download_installer_progress<F: Fetcher>(
     progress(InstallerProgress {
         phase: "downloading", received: 0, total: None,
     });
+    // 0.3.99 双路竞速：镜像中途卡死不再串行吃满 300s 才切
+    // 直连；两路并行先完整下载者胜，进度取已收字节多者。
+    enum Msg {
+        Prog(u64, Option<u64>),
+        Done(Result<Vec<u8>, String>),
+    }
+    let (tx, rx) = std::sync::mpsc::channel::<Msg>();
     for (url, timeout) in &attempts {
-        let mut report = |received: u64, total: Option<u64>| {
-            progress(InstallerProgress {
-                phase: "downloading", received, total,
-            });
-        };
-        match fetcher.fetch_capped_progress(
-            url, *timeout, INSTALLER_MAX_BYTES, &mut report,
-        ) {
-            Ok(b) if !b.is_empty() => {
+        let tx = tx.clone();
+        let fetcher = Arc::clone(fetcher);
+        let url = url.clone();
+        let timeout = *timeout;
+        std::thread::spawn(move || {
+            let tx_prog = tx.clone();
+            let mut report = |received: u64, total: Option<u64>| {
+                let _ = tx_prog.send(Msg::Prog(received, total));
+            };
+            let r = fetcher.fetch_capped_progress(
+                &url, timeout, INSTALLER_MAX_BYTES, &mut report,
+            );
+            let _ = tx.send(Msg::Done(r));
+        });
+    }
+    drop(tx);
+    let mut failed = 0usize;
+    let mut best_received = 0u64;
+    while failed < attempts.len() {
+        match rx.recv() {
+            Ok(Msg::Prog(received, total)) => {
+                if received >= best_received {
+                    best_received = received;
+                    progress(InstallerProgress {
+                        phase: "downloading", received, total,
+                    });
+                }
+            }
+            Ok(Msg::Done(Ok(b))) if !b.is_empty() => {
                 buf = b;
                 break;
             }
-            Ok(_) => last_err = "安装包下载为空".to_string(),
-            Err(e) => last_err = e,
+            Ok(Msg::Done(Ok(_))) => {
+                last_err = "安装包下载为空".to_string();
+                failed += 1;
+            }
+            Ok(Msg::Done(Err(e))) => {
+                last_err = e;
+                failed += 1;
+            }
+            Err(_) => break,
         }
     }
     if buf.is_empty() {
@@ -558,11 +655,6 @@ pub fn download_installer_progress<F: Fetcher>(
             &last_err,
             None,
         )));
-    }
-    if buf.is_empty() {
-        return Err(UpdateExecError::failed(
-            "安装包下载为空，已拒绝（稍后重试，或打开下载页手动下载）",
-        ));
     }
     progress(InstallerProgress {
         phase: "verifying",
@@ -1731,6 +1823,7 @@ mod tests {
     struct FakeFetcher {
         routes: HashMap<String, Result<Vec<u8>, String>>,
         calls: Mutex<Vec<String>>,
+        delays: HashMap<String, Duration>,
     }
     impl FakeFetcher {
         fn add(&mut self, url: &str, body: impl Into<Vec<u8>>) {
@@ -1748,6 +1841,9 @@ mod tests {
             max_bytes: usize,
         ) -> Result<Vec<u8>, String> {
             self.calls.lock().unwrap().push(url.to_string());
+            if let Some(d) = self.delays.get(url) {
+                std::thread::sleep(*d);
+            }
             match self.routes.get(url) {
                 Some(Ok(buf)) => {
                     if buf.len() > max_bytes {
@@ -1853,6 +1949,7 @@ mod tests {
         let sources = crate::update_sources(
             "https://raw.githubusercontent.com/o/r/main/update/manifest.json",
         );
+        let f = Arc::new(f);
         let cands = fetch_candidates(&f, &sources, "0.3.29").unwrap();
         assert_eq!(cands.len(), 1);
         assert_eq!(cands[0].manifest.version, "0.3.30");
@@ -1867,7 +1964,7 @@ mod tests {
         assert!(fetch_candidates(&f, &[], "0.3.29").unwrap().is_empty());
         let mut f2 = FakeFetcher::default();
         f2.add_err("https://a/m.json", "fetch failed");
-        let err = fetch_candidates(&f2, &["https://a/m.json".into()], "0.3.29").unwrap_err();
+        let err = fetch_candidates(&Arc::new(f2), &["https://a/m.json".into()], "0.3.29").unwrap_err();
         assert!(err.message.contains("连不上更新源"), "{}", err.message);
     }
 
@@ -1890,7 +1987,7 @@ mod tests {
             b"{\"version\":\"0.3.30\",\"files\":{}}".to_vec(),
         );
         f.add("https://good.example/update/package-0.3.30.json", pkg);
-        let got = download_package(&f, &cand).unwrap();
+        let got = download_package(&Arc::new(f), &cand).unwrap();
         assert_eq!(got.version, "0.3.30");
         assert_eq!(got.files.len(), 2);
         // 全路坏：抛校验失败人话错误
@@ -1903,7 +2000,7 @@ mod tests {
             "https://good.example/update/package-0.3.30.json",
             b"y".to_vec(),
         );
-        let err = download_package(&f2, &cand).unwrap_err();
+        let err = download_package(&Arc::new(f2), &cand).unwrap_err();
         assert!(err.message.contains("校验失败"), "{}", err.message);
     }
 
@@ -1925,7 +2022,7 @@ mod tests {
             "https://a.example/update/index.html",
             HTML_NEW.as_bytes().to_vec(),
         );
-        let got = download_package(&f, &cand).unwrap();
+        let got = download_package(&Arc::new(f), &cand).unwrap();
         assert_eq!(
             base64_decode(&got.files["frontend/index.html"].content).unwrap(),
             HTML_NEW.as_bytes()
@@ -1940,8 +2037,64 @@ mod tests {
         };
         let mut f = FakeFetcher::default();
         f.add("https://a.example/update/package-0.3.30.json", pkg);
-        let err = download_package(&f, &cand).unwrap_err();
+        let err = download_package(&Arc::new(f), &cand).unwrap_err();
         assert!(err.message.contains("版本确认失败"), "{}", err.message);
+    }
+
+    #[test]
+    fn fetch_candidates_slow_mirror_does_not_block() {
+        // 0.3.99：快源给了新版，慢源（3s）不拖住检查
+        let pkg = package_json("0.3.99", HTML_NEW, SERVER_NEW);
+        let mut f = FakeFetcher::default();
+        f.add("https://fast.example/manifest.json", manifest_json("0.3.99", &pkg));
+        f.add("https://slow.example/manifest.json", manifest_json("0.3.98", &pkg));
+        f.delays.insert(
+            "https://slow.example/manifest.json".into(),
+            Duration::from_secs(3),
+        );
+        let sources = vec![
+            "https://fast.example/manifest.json".to_string(),
+            "https://slow.example/manifest.json".to_string(),
+        ];
+        let started = Instant::now();
+        let cands = fetch_candidates(&Arc::new(f), &sources, "0.3.98").unwrap();
+        assert_eq!(cands[0].manifest.version, "0.3.99");
+        assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+    }
+
+    #[test]
+    fn apply_package_with_mjs_worker() {
+        // 0.3.99 回归：omni-doc-viewer 的 pdf.worker .mjs
+        // 在包里时热更新必须能落地（0.3.90-0.3.98 白名单
+        // 不放行 mjs，下载完必被拒、永远装不上）
+        let dir = TempDir::new("mjs-worker");
+        let (targets, data) = setup_app(dir.path());
+        let worker = "export const x = 1;";
+        let mut pkg = pkg_of("0.3.99", HTML_NEW, SERVER_NEW);
+        pkg.files.insert(
+            "frontend-dist/assets/pdf.worker.min-AbC123.mjs".to_string(),
+            PackageFile {
+                content: base64_encode(worker.as_bytes()),
+                encoding: "base64".to_string(),
+                sha256: sha256_hex(worker.as_bytes()),
+            },
+        );
+        let out = apply_update(&pkg, &ApplyOptions {
+            current_version: "0.3.98",
+            allow_downgrade: false,
+            data_dir: &data,
+            targets: &targets,
+            smoke: None,
+            now_ms: 1_700_000_000_000,
+            backup_suffix: "mjs",
+        }).unwrap();
+        assert_eq!(out.version, "0.3.99");
+        assert_eq!(
+            std::fs::read_to_string(
+                dir.path().join("frontend-dist/assets/pdf.worker.min-AbC123.mjs")
+            ).unwrap(),
+            worker
+        );
     }
 
     #[test]
@@ -1998,6 +2151,7 @@ mod tests {
         };
         let mut f = FakeFetcher::default();
         f.add(&inst.url, body.clone());
+        let f = Arc::new(f);
         let out = download_installer(&f, &inst, &dest, false).unwrap();
         assert_eq!(out.bytes, body.len());
         assert!(!out.launched);
@@ -2057,7 +2211,7 @@ mod tests {
         f.add(&inst.url, body);
         let mut seen: Vec<InstallerProgress> = Vec::new();
         let out = download_installer_progress(
-            &f, &inst, &dest, false, &mut |p| seen.push(p),
+            &Arc::new(f), &inst, &dest, false, &mut |p| seen.push(p),
         ).unwrap();
         assert!(!out.launched && !out.silent && !out.auto_restart);
         let phases: Vec<&str> = seen.iter().map(|p| p.phase).collect();

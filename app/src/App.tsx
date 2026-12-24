@@ -342,8 +342,21 @@ function UpdateRows() {
         window.dispatchEvent(new CustomEvent('memchain:installer-update', {
           detail: { installer: inst.installer, current: inst.shellVersion || d.current },
         }));
-      } else if (d.hasUpdate) setConfirm(d.latest ?? '');
-      else s.showNotice(d.hint || `已是最新版 ${d.current}`);
+      } else if (d.hasUpdate) {
+        // 0.3.99 全自动：手动检查发现小更新直接下载应用，
+        // 不再弹确认等二次点击（进度在确认框里显示）
+        setConfirm(d.latest ?? '');
+        setApplyBusy(true);
+        try {
+          await api.applyUpdate();
+          window.location.reload();
+        } catch (e) {
+          setApplyBusy(false);
+          setConfirm(null);
+          s.showNotice(
+            `更新失败：${e instanceof Error ? e.message : String(e)}`);
+        }
+      } else s.showNotice(d.hint || `已是最新版 ${d.current}`);
     } catch (e) {
       s.showNotice(s.conn === 'online'
         ? `检查更新失败：${e instanceof Error ? e.message : String(e)}`
@@ -435,7 +448,7 @@ function UpdateRows() {
       {confirm !== null && (
         <div className="mc-dlg" onClick={() => { if (!applyBusy) setConfirm(null); }}>
           <div className="mc-card" onClick={(e) => e.stopPropagation()}>
-            <h3>发现新版本 {confirm}（当前 {s.health?.version ?? ''}），现在更新？数据保留，更新完自动重启软件。</h3>
+            <h3>发现新版本 {confirm}（当前 {s.health?.version ?? ''}），正在全自动更新，数据保留，更新完自动重启软件。</h3>
             {applyBusy && (
               <div className="update-progress" role="status" aria-live="polite">
                 <div className="update-progress-head">
@@ -758,7 +771,7 @@ export default function App() {
       }).catch(() => { /* 轮询失败静默，下轮再试 */ });
     };
     tick();
-    const iv = setInterval(tick, 60_000);
+    const iv = setInterval(tick, 15_000);
     return () => clearInterval(iv);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [s.conn, installerDismissed]);

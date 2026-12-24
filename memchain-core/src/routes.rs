@@ -17,7 +17,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::{
     auth_state, body_of, extract_nodes, gen_id, handle_auth_code_issue, hit_to_json, js_number,
@@ -3813,21 +3813,76 @@ fn candidate_installer(cand: &memchain_update::Candidate, ctx: &Ctx) -> (bool, J
 /// 候选无 installer 则清掉——发布方撤下大改后弹窗自动消失）。
 /// url 存 resolve 后的绝对地址，sha256 一并存供下载校验。
 fn sync_installer_kv(store: &Store, cand: Option<&memchain_update::Candidate>) {
+    // 0.3.99 不降级覆盖：镜像缓存滞后时抓到的旧 manifest
+    // （installer 更旧或没有）不能把已同步的新大改信息清掉/
+    // 降级——弹窗忽有忽无、sha 被抹掉走直连向导的根源之一。
+    let stored_raw = kv(store, "update-installer");
+    let stored = if stored_raw.is_empty() {
+        None
+    } else {
+        Parser::parse(&stored_raw).ok()
+    };
+    let stored_inst_ver = stored
+        .as_ref()
+        .and_then(|v| v.get("version"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let stored_manifest_ver = stored
+        .as_ref()
+        .and_then(|v| v.get("manifestVersion"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
     match cand.and_then(|c| c.manifest.installer.as_ref().map(|i| (c, i))) {
         Some((cand, inst)) => {
+            if memchain_update::is_valid_semver(&stored_inst_ver)
+                && memchain_update::cmp_ver(&inst.version, &stored_inst_ver)
+                    == std::cmp::Ordering::Less
+            {
+                return;
+            }
+            // 同版但新抓的没 sha、存量有 sha：保留存量（回填后
+            // 的完整信息不被回填前缓存的 manifest 抹掉）
+            let stored_sha = stored
+                .as_ref()
+                .and_then(|v| v.get("sha256"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let sha = match &inst.sha256 {
+                Some(s) => s.clone(),
+                None if inst.version == stored_inst_ver
+                    && memchain_update::is_valid_sha256_hex(stored_sha) =>
+                {
+                    stored_sha.to_string()
+                }
+                None => String::new(),
+            };
             let url = memchain_update::resolve_url(&cand.source, &inst.url)
                 .unwrap_or_else(|_| inst.url.clone());
             let stored = Json::Obj(vec![
                 ("version".into(), s(inst.version.clone())),
                 ("url".into(), s(url)),
                 ("notes".into(), s(cand.manifest.installer_notes())),
-                ("sha256".into(), s(inst.sha256.clone().unwrap_or_default())),
+                ("sha256".into(), s(sha)),
                 ("manifestVersion".into(), s(cand.manifest.version.clone())),
                 ("at".into(), n(memchain_storage::now_ms())),
             ]);
             kv_set(store, "update-installer", &stored.to_line());
         }
-        None => kv_set(store, "update-installer", ""),
+        None => {
+            // 候选无 installer：仅当候选 manifest 不旧于存量
+            // 同步时的版本才清（发布方真撤下大改）；滞后镜像
+            // 的旧 manifest 无权清掉新大改信息。
+            let cand_ver = cand.map(|c| c.manifest.version.as_str()).unwrap_or("");
+            if stored_inst_ver.is_empty()
+                || (!cand_ver.is_empty()
+                    && memchain_update::cmp_ver(cand_ver, &stored_manifest_ver)
+                        != std::cmp::Ordering::Less)
+            {
+                kv_set(store, "update-installer", "");
+            }
+        }
     }
 }
 
@@ -3989,8 +4044,10 @@ fn fetch_candidates_ctx(
         },
     )
     .to_string();
-    let fetcher = memchain_update::ReqwestFetcher::new()
-        .map_err(|e| memchain_update::plain_update_error(&e, None))?;
+    let fetcher = Arc::new(
+        memchain_update::ReqwestFetcher::new()
+            .map_err(|e| memchain_update::plain_update_error(&e, None))?,
+    );
     memchain_update::fetch_candidates(&fetcher, &sources, &threshold).map_err(|e| e.message)
 }
 
@@ -4283,7 +4340,7 @@ pub(crate) fn handle_update_apply_route(req: &Json) -> Json {
             }
             // 候选逐个试下载，一路镜像包坏死不挡其他路
             let fetcher = match memchain_update::ReqwestFetcher::new() {
-                Ok(f) => f,
+                Ok(f) => Arc::new(f),
                 Err(e) => return http_err(500, e),
             };
             let mut downloaded = None;
@@ -4627,8 +4684,10 @@ pub(crate) fn handle_update_tick(req: &Json) -> Json {
                     .unwrap_or_else(|e| e.into_inner()) = 0;
                 return Ok(None);
             }
-            let fetcher = memchain_update::ReqwestFetcher::new()
-                .map_err(|e| memchain_update::plain_update_error(&e, None))?;
+            let fetcher = Arc::new(
+                memchain_update::ReqwestFetcher::new()
+                    .map_err(|e| memchain_update::plain_update_error(&e, None))?,
+            );
             let memos = failed_memos(store);
             let now = memchain_storage::now_ms();
             let mut last_err: Option<String> = None;
@@ -4761,6 +4820,25 @@ pub(crate) fn handle_update_installer(req: &Json) -> Json {
     let want_version = pick_str_or_empty(req, &b, "version");
     let launch = !matches!(b.get("launch"), Some(Json::Bool(false)));
     with_store(req, |store| {
+        // 0.3.99：存量大改信息没 sha（回填前同步的）时先刷新
+        // 一轮 manifest 拿回填的 sha——有 sha 才走镜像+静默
+        // 全自动，没 sha 只能直连+向导（不全自动的根源之一）。
+        {
+            let raw0 = kv(store, "update-installer");
+            let sha0 = Parser::parse(&raw0)
+                .ok()
+                .and_then(|v| {
+                    v.get("sha256")
+                        .and_then(|x| x.as_str())
+                        .map(|x| x.to_string())
+                })
+                .unwrap_or_default();
+            if !raw0.is_empty() && !memchain_update::is_valid_sha256_hex(&sha0) {
+                if let Ok(cands) = fetch_candidates_ctx(store, &ctx.code_version) {
+                    sync_installer_kv(store, cands.first());
+                }
+            }
+        }
         let raw = kv(store, "update-installer");
         let stored = if raw.is_empty() {
             None
@@ -4816,7 +4894,7 @@ pub(crate) fn handle_update_installer(req: &Json) -> Json {
             Err(e) => return http_err(e.status as i64, e.message),
         };
         let fetcher = match memchain_update::ReqwestFetcher::new() {
-            Ok(f) => f,
+            Ok(f) => Arc::new(f),
             Err(e) => return http_err(500, e),
         };
         let dest = Path::new(&ctx.data_dir).join("update-installer");
