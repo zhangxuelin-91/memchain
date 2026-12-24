@@ -23,8 +23,8 @@ jobs:
           if [ -d /tmp/unpacked/memchain ]; then SRC=/tmp/unpacked/memchain; else SRC=/tmp/unpacked; fi
           echo "Source root: $SRC"
           ls -la "$SRC"
-          grep -R -m1 '"version"' package.json src-tauri/tauri.conf.json 2>/dev/null || true
           rsync -a --delete --exclude .git/ --exclude .github/workflows/sync-release.yml "$SRC"/ ./
+          grep -m1 '"version"' package.json || true
           git config user.name github-actions[bot]
           git config user.email 41898282+github-actions[bot]@users.noreply.github.com
           git add -A
@@ -39,18 +39,30 @@ jobs:
           ref: main
           fetch-depth: 0
       - uses: actions/setup-node@v4
+        with: { node-version: 24 }
+      - name: Download bundled Node runtime
+        shell: pwsh
+        run: |
+          $v = "v24.11.0"
+          Invoke-WebRequest "https://nodejs.org/dist/$v/node-$v-win-x64.zip" -OutFile node.zip
+          Expand-Archive node.zip -DestinationPath node-dist
+          New-Item -ItemType Directory -Force src-tauri/node | Out-Null
+          Copy-Item "node-dist/node-$v-win-x64/node.exe" src-tauri/node/node.exe
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
         with:
-          node-version: 20
-      - name: Install Rust stable
-        uses: dtolnay/rust-toolchain@stable
-      - name: Rust cache
-        uses: swatinem/rust-cache@v2
-        with:
-          workspaces: .
-      - name: Install frontend dependencies
-        working-directory: frontend
-        run: npm install
-      - name: Build installer (NSIS)
+          workspaces: |
+            src-tauri -> target
+            . -> target
+      - name: Build Rust core
+        run: cargo build --release --manifest-path memchain-core/Cargo.toml
+      - name: Build React frontend
+        working-directory: app
+        run: |
+          npm install
+          npm run build
+      - run: npm install
+      - name: Build installer NSIS
         run: npm run build
       - name: Create release and backfill manifest
         shell: bash
@@ -58,8 +70,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          SETUP=$(find target -type f -name '*0.3.80*setup.exe' | head -n 1)
-          if [ -z "$SETUP" ]; then SETUP=$(find target -type f -name '*setup.exe' | head -n 1); fi
+          SETUP=$(find src-tauri/target -type f -name '*0.3.80*setup.exe' | head -n 1)
+          if [ -z "$SETUP" ]; then SETUP=$(find src-tauri/target -type f -name '*setup.exe' | head -n 1); fi
           test -n "$SETUP"
           echo "Setup: $SETUP"
           ASSET=MemChain_0.3.80_x64-setup.exe
@@ -75,36 +87,11 @@ jobs:
           fi
           git fetch origin main
           git checkout -B main origin/main
-          MANIFEST=update/manifest.json
-          test -f "$MANIFEST"
-          SHA="$SHA" python - <<'PY'
-          import json, os, re
-          path = 'update/manifest.json'
-          sha = os.environ['SHA']
-          with open(path, encoding='utf-8') as f:
-              data = json.load(f)
-          print('Before:', json.dumps(data, ensure_ascii=False))
-          data['version'] = '0.3.80'
-          old = data.get('installer') or {}
-          old_url = old.get('url', '')
-          if old_url and 'gh-proxy' in old_url:
-              url = re.sub(r'/v\d+\.\d+\.\d+/', '/v0.3.80/', old_url)
-              url = re.sub(r'MemChain_\d+\.\d+\.\d+_x64-setup\.exe', 'MemChain_0.3.80_x64-setup.exe', url)
-          else:
-              url = 'https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.3.80/MemChain_0.3.80_x64-setup.exe'
-          data['installer'] = {
-              'version': '0.3.80',
-              'url': url,
-              'notes': '0.3.80 版本磨砂',
-              'sha256': sha,
-          }
-          with open(path, 'w', encoding='utf-8') as f:
-              json.dump(data, f, ensure_ascii=False, indent=2)
-              f.write('\n')
-          print('After:', json.dumps(data, ensure_ascii=False))
-          PY
-          cat "$MANIFEST"
+          test -f update/manifest.json
+          printf '%s\n' 'import json, os, re' 'path = "update/manifest.json"' 'sha = os.environ["SHA"]' 'data = json.load(open(path, encoding="utf-8"))' 'print("Before:", json.dumps(data, ensure_ascii=False))' 'data["version"] = "0.3.80"' 'old_url = (data.get("installer") or {}).get("url", "")' 'url = re.sub(r"/v\d+\.\d+\.\d+/", "/v0.3.80/", old_url) if "gh-proxy" in old_url else "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.3.80/MemChain_0.3.80_x64-setup.exe"' 'url = re.sub(r"MemChain_\d+\.\d+\.\d+_x64-setup\.exe", "MemChain_0.3.80_x64-setup.exe", url)' 'data["installer"] = {"version": "0.3.80", "url": url, "notes": "0.3.80 版本磨砂", "sha256": sha}' 'json.dump(data, open(path, "w", encoding="utf-8"), ensure_ascii=False, indent=2)' 'open(path, "a", encoding="utf-8").write("\n")' 'print("After:", json.dumps(data, ensure_ascii=False))' > /tmp/manifest.py
+          SHA="$SHA" python /tmp/manifest.py
+          cat update/manifest.json
           git config user.name github-actions[bot]
           git config user.email 41898282+github-actions[bot]@users.noreply.github.com
-          git add "$MANIFEST"
+          git add update/manifest.json
           if git diff --cached --quiet; then echo "Manifest already up to date"; else git commit -m "manifest: 0.3.80 installer sha256" && git push origin HEAD:main; fi
