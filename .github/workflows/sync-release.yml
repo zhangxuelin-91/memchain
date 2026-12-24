@@ -62,8 +62,8 @@ jobs:
           rm -rf /tmp/artifact && mkdir -p /tmp/artifact
           gh run download "$RUN_ID" -R "$REPO" -D /tmp/artifact
           find /tmp/artifact -type f -ls
-          setup=$(find /tmp/artifact -name 'MemChain_0.3.79_x64-setup.exe' | head -n1)
-          test -n "$setup"
+          setup=$(find /tmp/artifact -name '*MemChain_0.3.79_x64-setup.exe' | head -n1)
+          test -n "$setup"; cp "$setup" /tmp/MemChain_0.3.79_x64-setup.exe; setup=/tmp/MemChain_0.3.79_x64-setup.exe
           sha=$(sha256sum "$setup" | awk '{print $1}')
           echo "setup=$setup sha256=$sha"
           if gh release view v0.3.79 -R "$REPO" >/dev/null 2>&1; then
