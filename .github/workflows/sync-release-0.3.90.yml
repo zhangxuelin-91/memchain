@@ -57,6 +57,7 @@ jobs:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
+            target
             src-tauri/target
           key: windows-cargo-${{ hashFiles('Cargo.lock', 'src-tauri/Cargo.lock') }}
           restore-keys: windows-cargo-
@@ -69,13 +70,18 @@ jobs:
           npm run build
           Pop-Location
           if (-not (Test-Path frontend-dist/index.html)) { throw "frontend-dist/index.html missing" }
-          Get-ChildItem frontend-dist
       - name: Download node.exe sidecar
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force src-tauri/node | Out-Null
           Invoke-WebRequest https://nodejs.org/dist/v20.18.0/win-x64/node.exe -OutFile src-tauri/node/node.exe
           Get-Item src-tauri/node/node.exe
+      - name: Build memchain-core
+        shell: pwsh
+        run: |
+          cargo build --release -p memchain-core
+          if (-not (Test-Path target/release/memchain-core.exe)) { throw "memchain-core.exe missing" }
+          Get-Item target/release/memchain-core.exe
       - name: Tauri build NSIS
         shell: pwsh
         run: npx tauri build --bundles nsis
