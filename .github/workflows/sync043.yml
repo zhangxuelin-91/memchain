@@ -1,0 +1,95 @@
+name: sync043
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+  actions: write
+jobs:
+  release043:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+      - name: sync zip to root, build, release, manifest
+        run: |
+          set -euxo pipefail
+          git config user.name zhangxuelin-91
+          git config user.email zhangxuelin-91@users.noreply.github.com
+          gh release download sync-temp043 -p 'memchain-repo.zip' -O repo.zip
+          ls -lh repo.zip
+          mkdir -p src && unzip -q repo.zip -d src
+          test -d src/memchain
+          ls src/memchain
+          grep -n '"version"' src/memchain/package.json src/memchain/src-tauri/tauri.conf.json || true
+          grep -R -q '0.4.3' src/memchain/package.json src/memchain/src-tauri/tauri.conf.json
+          cat src/memchain/update/manifest.json || true
+          rsync -a --delete --exclude '/.git' --exclude '/repo.zip' --exclude '/src' --exclude '/.github/workflows/sync043.yml' src/memchain/ ./
+          rm -rf src repo.zip
+          git add -A
+          git status --short
+          if ! git diff --cached --quiet; then
+            git commit -m '0.4.3 团队发现记忆'
+            git push origin HEAD:main
+          fi
+          SYNC_SHA=$(git rev-parse HEAD)
+          echo "SYNC_SHA=$SYNC_SHA"
+          gh workflow run build-windows.yml --ref main
+          RUN_ID=''
+          for i in $(seq 1 40); do
+            sleep 10
+            RUN_ID=$(gh run list --workflow build-windows.yml --branch main --limit 10 --json databaseId,headSha,event -q ".[] | select(.headSha==\"$SYNC_SHA\" and .event==\"workflow_dispatch\") | .databaseId" | head -1 || true)
+            if [ -n "$RUN_ID" ]; then break; fi
+          done
+          test -n "$RUN_ID"
+          echo "BUILD_RUN_ID=$RUN_ID"
+          gh run watch "$RUN_ID" --exit-status --interval 20
+          rm -rf artifact && mkdir artifact
+          gh run download "$RUN_ID" -n '忆链MemChain-安装包' -D artifact
+          find artifact -type f -ls
+          EXE=$(find artifact -name '*-setup.exe' | head -1)
+          test -n "$EXE"
+          FILE=$(basename "$EXE")
+          echo "SETUP_FILE=$FILE"
+          case "$FILE" in *0.4.3*setup.exe) ;; *) echo "unexpected setup name: $FILE"; exit 1;; esac
+          SHA=$(sha256sum "$EXE" | cut -d' ' -f1)
+          echo "SHA256=$SHA"
+          printf '0.4.3 团队发现记忆\n\nWindows x64 安装包：%s\nSHA256：%s\n' "$FILE" "$SHA" > notes.txt
+          if gh release view v0.4.3 >/dev/null 2>&1; then
+            gh release upload v0.4.3 "$EXE" --clobber
+            gh release edit v0.4.3 --title '忆链 MemChain v0.4.3' --notes-file notes.txt --latest
+          else
+            gh release create v0.4.3 "$EXE" --target "$SYNC_SHA" --title '忆链 MemChain v0.4.3' --notes-file notes.txt --latest
+          fi
+          gh release view v0.4.3 --json tagName,name,url,assets
+          FILE="$FILE" SHA="$SHA" python3 - <<'PY'
+          import json, os, re
+          p='update/manifest.json'
+          d=json.load(open(p,encoding='utf-8'))
+          old=(d.get('installer') or {})
+          url=old.get('url') or ''
+          if 'gh-proxy' in url:
+              url=re.sub(r'/v[0-9]+\.[0-9]+\.[0-9]+/', '/v0.4.3/', url)
+              url=re.sub(r'MemChain_[0-9]+\.[0-9]+\.[0-9]+_x64-setup\.exe', os.environ['FILE'], url)
+              if 'v0.4.3' not in url or os.environ['FILE'] not in url:
+                  url='https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.4.3/'+os.environ['FILE']
+          else:
+              url='https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.4.3/'+os.environ['FILE']
+          d['installer']={'version':'0.4.3','url':url,'sha256':os.environ['SHA'],'notes':'0.4.3 团队发现记忆'}
+          open(p,'w',encoding='utf-8').write(json.dumps(d,ensure_ascii=False,indent=2)+'\n')
+          print(open(p,encoding='utf-8').read())
+          PY
+          rm -f .github/workflows/sync043.yml notes.txt
+          rm -rf artifact
+          git add -A update/manifest.json .github/workflows/sync043.yml
+          git status --short
+          if ! git diff --cached --quiet; then
+            git commit -m '0.4.3 manifest installer回填+清理临时工作流'
+            git push origin HEAD:main
+          fi
+          echo "sync=$SYNC_SHA build_run=$RUN_ID file=$FILE sha256=$SHA" >> "$GITHUB_STEP_SUMMARY"
+          gh release delete sync-temp043 --yes --cleanup-tag || true
