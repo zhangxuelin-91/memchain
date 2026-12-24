@@ -3383,6 +3383,187 @@ pub(crate) fn handle_team_lan_address(req: &Json) -> Json {
     ])
 }
 
+/// 局域网好友发现的环境配置：昵称取 MEMCHAIN_DISCOVERY_NAME
+/// / MEMCHAIN_NICKNAME，取不到用主机名占位；HTTP 端口取壳
+/// 注入的 MEMCHAIN_PORT（信标 port 即成员 join 入口），版本
+/// 取 MEMCHAIN_SHELL_VERSION（discover 请求带 codeVersion
+/// 时再更新为代码版本）。id 由主机名+端口+数据目录哈希
+/// 导出（memchain-team discover::stable_id），同机多 core
+/// 通道进程一致、信标不带主机名/路径原文。
+fn discovery_env_config() -> memchain_team::DiscoveryConfig {
+    let port = std::env::var("MEMCHAIN_PORT")
+        .ok()
+        .and_then(|v| v.trim().parse::<u16>().ok())
+        .filter(|p| *p != 0)
+        .unwrap_or(memchain_team::DEFAULT_CAPTAIN_PORT);
+    let hostname = memchain_team::hostname_placeholder();
+    let name = ["MEMCHAIN_DISCOVERY_NAME", "MEMCHAIN_NICKNAME"]
+        .iter()
+        .find_map(|k| std::env::var(k).ok().and_then(|v| memchain_team::sanitize_name(&v)))
+        .unwrap_or_else(|| hostname.clone());
+    memchain_team::DiscoveryConfig {
+        id: memchain_team::stable_id(
+            &hostname,
+            port,
+            &std::env::var("MEMCHAIN_DATA_DIR").unwrap_or_default(),
+        ),
+        name,
+        port,
+        version: memchain_team::sanitize_version(
+            &std::env::var("MEMCHAIN_SHELL_VERSION").unwrap_or_default(),
+        ),
+    }
+}
+
+/// 发现是否被环境关掉（MEMCHAIN_DISCOVERY=0/false/off/no）：
+/// 关掉后不广播不监听，discover 如实回 hint，手动填队长
+/// 地址加入不受影响。
+fn discovery_disabled_by_env() -> bool {
+    std::env::var("MEMCHAIN_DISCOVERY")
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"))
+        .unwrap_or(false)
+}
+
+/// core 启动钩子（main 调用）：拉起 UDP 信标广播+监听线程。
+/// 多通道进程各拉一份、广播同一信标、复用绑定同一发现
+/// 端口（口径见 memchain-team discover 模块头）。
+pub(crate) fn start_team_discovery() {
+    if discovery_disabled_by_env() {
+        memchain_team::discovery()
+            .mark_disabled("局域网好友发现已关闭，仍可手动填队长地址加入");
+        return;
+    }
+    memchain_team::discovery().start(discovery_env_config());
+}
+
+/// 局域网好友发现（GET /api/team/discover）：回当前 peer
+/// 列表（15s 没听到信标的已过期移除）与本机信息。请求可带
+/// name/nickname（界面昵称，更新后续信标）、port（sidecar
+/// 实际监听端口）、entries（sidecar 网卡清单，算本机地址与
+/// 各网段定向广播，口径同 team.lanAddress）；都不带也能回
+/// 列表（身份走环境/主机名占位）。响应 {ok, peers:[{id,
+/// name,address,port,version,lastSeen}], self:{id,address,
+/// port}, hint}，lastSeen 为 Unix 毫秒；hint 非空表示发现
+/// 不可用（被关掉/端口被占），peers 空+hint 空=附近暂无好友。
+pub(crate) fn handle_team_discover(req: &Json) -> Json {
+    let b = body_of(req);
+    if discovery_disabled_by_env() {
+        let cfg = discovery_env_config();
+        return http_ok(vec![
+            ("peers".into(), Json::Arr(Vec::new())),
+            (
+                "self".into(),
+                Json::Obj(vec![
+                    ("id".into(), s(cfg.id)),
+                    ("address".into(), s("")),
+                    ("port".into(), n(i64::from(cfg.port))),
+                ]),
+            ),
+            (
+                "hint".into(),
+                s("局域网好友发现已关闭，仍可手动填队长地址加入"),
+            ),
+        ]);
+    }
+    let service = memchain_team::discovery();
+    if !service.is_started() {
+        service.start(discovery_env_config());
+    }
+    // 身份更新：昵称/端口来自请求参数，版本以 sidecar 注入
+    // 的 codeVersion 为准（缺失回退 shellVersion）
+    let ctx = ctx_of(req);
+    let version = if !ctx.code_version.is_empty() {
+        Some(ctx.code_version)
+    } else if !ctx.shell_version.is_empty() {
+        Some(ctx.shell_version)
+    } else {
+        None
+    };
+    let port_param = match req.get("port").or_else(|| b.get("port")) {
+        Some(v) => {
+            let p = js_number(v);
+            if p.is_finite() && (1.0..=65535.0).contains(&p) {
+                Some(p as u16)
+            } else {
+                None
+            }
+        }
+        None => None,
+    };
+    // 网卡清单（sidecar 拍平喂入，同 lanAddress 口径）：
+    // 排序第一名作 self.address，每块私有网卡算定向广播
+    let field_str = |e: &Json, k: &str| match e.get(k) {
+        Some(v) if truthy(v) => js_string(v),
+        _ => String::new(),
+    };
+    let raw_entries: Vec<&Json> = req
+        .get("entries")
+        .and_then(|v| v.as_arr())
+        .unwrap_or(&[])
+        .iter()
+        .filter(|e| matches!(e, Json::Obj(_)))
+        .collect();
+    let entries: Vec<memchain_team::LanInterfaceAddr> = raw_entries
+        .iter()
+        .map(|e| memchain_team::LanInterfaceAddr {
+            name: field_str(e, "name"),
+            address: field_str(e, "address"),
+            family: field_str(e, "family"),
+            internal: e.get("internal").map(truthy).unwrap_or(false),
+        })
+        .collect();
+    let directed: Vec<std::net::Ipv4Addr> = raw_entries
+        .iter()
+        .filter(|e| !e.get("internal").map(truthy).unwrap_or(false))
+        .filter_map(|e| {
+            memchain_team::directed_broadcast(&field_str(e, "address"), &field_str(e, "netmask"))
+        })
+        .collect();
+    let self_address = memchain_team::rank_lan_addresses(
+        &entries,
+        port_param.unwrap_or(memchain_team::DEFAULT_CAPTAIN_PORT),
+    )
+    .first()
+    .map(|a| a.address.clone());
+    service.update(
+        pick_str(req, &b, &["name", "nickname"]),
+        version,
+        port_param,
+        directed,
+        self_address,
+    );
+    let snap = service.snapshot(memchain_storage::now_ms().max(0) as u64);
+    http_ok(vec![
+        (
+            "peers".into(),
+            Json::Arr(
+                snap.peers
+                    .iter()
+                    .map(|p| {
+                        Json::Obj(vec![
+                            ("id".into(), s(p.id.clone())),
+                            ("name".into(), s(p.name.clone())),
+                            ("address".into(), s(p.address.clone())),
+                            ("port".into(), n(i64::from(p.port))),
+                            ("version".into(), s(p.version.clone())),
+                            ("lastSeen".into(), n(p.last_seen_ms as i64)),
+                        ])
+                    })
+                    .collect(),
+            ),
+        ),
+        (
+            "self".into(),
+            Json::Obj(vec![
+                ("id".into(), s(snap.self_id)),
+                ("address".into(), s(snap.self_address)),
+                ("port".into(), n(i64::from(snap.self_port))),
+            ]),
+        ),
+        ("hint".into(), s(snap.hint)),
+    ])
+}
+
 pub(crate) fn handle_team_sync_from(req: &Json) -> Json {
     let b = body_of(req);
     let captain_url = pick_str_or_empty(req, &b, "captainUrl");

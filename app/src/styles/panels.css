@@ -76,3 +76,19 @@ button:disabled{opacity:.55;cursor:not-allowed}
 .team-dissolved .team-slots,.team-dissolved .task-item{opacity:.45;filter:grayscale(1)}
 .sessrow.team-grey{opacity:.45;filter:grayscale(1)}
 .team-flow{max-height:180px;overflow-y:auto;border:1px solid var(--line);border-radius:12px;padding:8px 12px}
+
+/* 局域网搜索附近好友：玻璃卡同配方（glass-chip 面 + 高光内描边，
+ * 浮层才上 backdrop blur，列表行不逐个 blur 防掉帧，同 glass.css） */
+.team-discover{margin-top:14px;padding:12px 14px;border-radius:16px;
+  background:var(--glass-chip,var(--panel2));
+  border:1px solid var(--glass-line,var(--line));
+  box-shadow:inset 0 1px 0 var(--glass-hi,transparent)}
+.team-discover-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.team-discover-head b{font-size:13.5px}
+.team-discover-head span{flex:1;min-width:0;font-size:12px;color:var(--muted)}
+.team-discover .member:last-of-type{border-bottom:none}
+.team-peer-ava{position:relative}
+.team-peer-dot{position:absolute;right:-1px;bottom:-1px;width:9px;height:9px;
+  border-radius:50%;background:var(--line2);border:1.5px solid var(--panel)}
+.team-peer-dot.on{background:#22c55e}
+.team-discover-at{margin:8px 0 0}

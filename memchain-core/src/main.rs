@@ -5962,6 +5962,7 @@ fn handle_with_events(req: &Json, emit: &mut dyn FnMut(Json)) -> Json {
         "files.write" => routes::handle_files_write(req),
         "exec.run" => routes::handle_exec_run(req),
         "team.lanAddress" => routes::handle_team_lan_address(req),
+        "team.discover" => routes::handle_team_discover(req),
         "team.syncFrom" => routes::handle_team_sync_from(req),
         "team.mirror" => routes::handle_team_mirror(req),
         "team.pushRemote" => routes::handle_team_push_remote(req),
@@ -6162,6 +6163,11 @@ fn main() {
             std::process::exit(2);
         }
     }
+
+    // 局域网好友发现：长驻模式一启动就周期广播 UDP 信标并
+    // 监听收集 peer（--version/--help 上面已返回，不广播；
+    // MEMCHAIN_DISCOVERY=0 可关，口径见 routes::start_team_discovery）
+    routes::start_team_discovery();
 
     let stdin = io::stdin();
     let stdout = io::stdout();

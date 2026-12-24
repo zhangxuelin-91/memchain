@@ -1,0 +1,14 @@
+import { readFileSync } from 'node:fs';
+const r = (p) => readFileSync(new URL('../' + p, import.meta.url), 'utf8');
+let pass = 0, fail = 0;
+const ok = (name, cond) => { cond ? pass++ : (fail++, console.log('FAIL', name)); };
+ok('discover.rs exists', r('crates/memchain-team/src/discover.rs').includes('47890'));
+ok('team.discover op', r('memchain-core/src/main.rs').includes('team.discover'));
+ok('sidecar route', r('sidecar/server.mjs').includes('/api/team/discover'));
+ok('layers.rs', r('crates/memchain-memory/src/layers.rs').includes('pack_injection'));
+ok('sidebar presence', r('app/src/components/Sidebar.tsx').includes('team-sidebar') || r('app/src/lib/types.ts').includes('TeamSidebarState'));
+ok('assign submenu', r('app/src/components/Sidebar.tsx').includes('分配给队员'));
+ok('lan search ui', r('app/src/components/TeamPanel.tsx').includes('局域网'));
+ok('version 0.4.3', r('app/package.json').includes('0.4.3') && r('sidecar/server.mjs').includes("'0.4.3'"));
+console.log(`team-memory-0403 ${pass}/${pass + fail}`);
+process.exit(fail ? 1 : 0);

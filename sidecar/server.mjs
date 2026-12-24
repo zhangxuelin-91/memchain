@@ -123,7 +123,7 @@ const dataDir = resolve(dunce(process.env.MEMCHAIN_DATA_DIR) || join(here, '..',
 const dbPath = join(dataDir, 'memchain.db');
 const credPath = join(dataDir, 'credentials.json');
 const port = +(process.env.MEMCHAIN_PORT || 17890);
-const VERSION = '0.4.2';
+const VERSION = '0.4.3';
 // 默认工作区：壳传 MEMCHAIN_WORKSPACE=AppData/workspace 并预创建；
 // 无壳直跑时回退应用根 workspace。目录建不出来（被同名文件占、权限、
 // 只读安装目录）时退到数据目录下 workspace 再退用户目录，宁可换个
@@ -599,6 +599,20 @@ const ROUTES = [
   ['POST', '/api/team/sync-from', 'team.syncFrom', 'body', { timeout: 30000 }],
   ['POST', '/api/team/mirror', 'team.mirror', 'body', { timeout: 45000, channel: 'team' }],
   ['POST', '/api/team/push-remote', 'team.pushRemote', 'body', { timeout: 30000, channel: 'teamSend' }],
+  // 局域网好友自动发现：core 启动后 UDP 广播信标+监听收集
+  // peer（真值 memchain-team discover），这里只把昵称参数
+  // （?name=，界面设的显示名）、实际监听端口与网卡清单喂
+  // core（本机地址/定向广播由 core 算，口径同 lan-address）；
+  // aux 通道不排 chat 长 op，旧 core 无此 op 如实 503 不假装
+  ['GET', '/api/team/discover', 'team.discover', c => {
+    let entries = [];
+    try {
+      entries = Object.entries(networkInterfaces())
+        .flatMap(([name, list]) => (list || []).map(a => ({ name, ...a })));
+    } catch { entries = []; }
+    return { name: c.q.get('name') || c.q.get('nickname') || undefined,
+      port, entries };
+  }, { channel: 'aux', outdatedWhat: '局域网好友发现' }],
   // Skill / MCP / 更新渠道读（渠道写在特殊路由：切换后补跑一轮）
   ['GET', '/api/skills/detect', 'skills.detect', c => ({ home: homedir(),
     dirs: (c.q.get('dirs') || '').split(',').map(x => x.trim()).filter(Boolean) }),

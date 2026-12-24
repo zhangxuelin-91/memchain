@@ -10,3 +10,8 @@ description = "忆链 MemChain 团队层纯逻辑：邀请码（6 位数字）+ 
 # 与 memchain-model/update 同口径；响应 JSON 原样透传。
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
 serde_json = "1"
+# 局域网发现信标（discover 模块）：std UdpSocket 绑不了
+# SO_REUSEADDR，多 core 通道进程同机共存监听同一发现端口
+# 需要 socket2 做复用绑定（版本与 workspace 锁文件现有
+# socket2 一致，不新增传递依赖）。
+socket2 = "0.6"

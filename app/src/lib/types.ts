@@ -298,6 +298,37 @@ export interface TeamSnapshotSession {
 export interface TeamSnapshot {
   kind: 'snapshot'; at: number; sessions: TeamSnapshotSession[];
 }
+/** GET /api/team/discover 局域网附近好友（lastSeen 已由 api 归一为毫秒） */
+export interface TeamDiscoverPeer {
+  id: string; name: string; address: string; port: number;
+  version: string; lastSeen: number;
+}
+
+/** 左栏团队在场快照：TeamPanel 归约事件流后发布（localStorage +
+ * 事件广播），Sidebar 只读渲染头像/在线点与分配子菜单，不自算事件。
+ * lastSeen 为资料心跳时刻，Sidebar 按 50 秒窗口判在线（与
+ * teamCollab.isOnline 同口径），快照过期自然变灰。 */
+export interface TeamPresenceMember {
+  id: string; name: string; lastSeen: number;
+}
+export interface TeamTaskPresence {
+  taskId: string; assigneeId: string; assigneeName: string;
+  assigneeLastSeen: number;
+}
+export interface TeamSidebarState {
+  role: 'captain' | 'member' | null;
+  myId: string;
+  dissolved: boolean;
+  members: TeamPresenceMember[];
+  /** 本机团队任务对话 sessionId -> 指派在场信息 */
+  taskSessions: Record<string, TeamTaskPresence>;
+  updatedAt: number;
+}
+export const TEAM_SIDEBAR_KEY = 'memchain-team-sidebar';
+export const TEAM_SIDEBAR_EVENT = 'memchain:team-sidebar';
+/** Sidebar 右键分配成功后广播，TeamPanel 据此绑定任务->对话映射 */
+export const TEAM_ASSIGN_EVENT = 'memchain:team-assign-session';
+
 export interface TeamEvent {
   seq: number; type: string; memberId?: string; at?: number;
   payload?: unknown;

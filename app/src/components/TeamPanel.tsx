@@ -7,7 +7,11 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import * as api from '../lib/api';
 import { scrubVerbatimText } from '../lib/paths';
-import type { TeamEvent, TeamSnapshot, TeamSnapshotSession } from '../lib/types';
+import {
+  TEAM_ASSIGN_EVENT, TEAM_SIDEBAR_EVENT, TEAM_SIDEBAR_KEY,
+  type TeamDiscoverPeer, type TeamEvent, type TeamSidebarState,
+  type TeamSnapshot, type TeamSnapshotSession,
+} from '../lib/types';
 import {
   CAPTAIN_ID, MAX_TEAM_SLOTS, TASK_STATUS_LABEL, debounceLatest,
   isOnline, loadFriends, mergeTeamEvents, profileSignature,
@@ -170,6 +174,44 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
   const [friendName, setFriendName] = useState('');
   const [friendAddr, setFriendAddr] = useState('');
   const [friendOnline, setFriendOnline] = useState<Record<string, boolean>>({});
+  // 局域网搜索（GET /api/team/discover）：附近好友自动列出、轮询刷新；
+  // 旧核心无此接口时停轮询优雅提示，手动刷新可重探（更新核心后）。
+  const [peers, setPeers] = useState<TeamDiscoverPeer[]>([]);
+  const [discoverState, setDiscoverState] = useState<
+    'idle' | 'loading' | 'ok' | 'unsupported' | 'error'>('idle');
+  const [discoverErr, setDiscoverErr] = useState('');
+  const [discoverAt, setDiscoverAt] = useState(0);
+  const discoverBusyRef = useRef(false);
+  const discoverUnsupportedRef = useRef(false);
+  const discoverAtRef = useRef(0);
+  const discoverBoxRef = useRef<HTMLDivElement>(null);
+  const loadDiscover = async (manual = false) => {
+    if (discoverBusyRef.current) return;
+    if (discoverUnsupportedRef.current && !manual) return;
+    discoverBusyRef.current = true;
+    if (manual || !discoverAtRef.current) setDiscoverState('loading');
+    try {
+      const list = await api.teamDiscover();
+      discoverUnsupportedRef.current = false;
+      discoverAtRef.current = Date.now();
+      setPeers(list);
+      setDiscoverAt(discoverAtRef.current);
+      setDiscoverErr('');
+      setDiscoverState('ok');
+    } catch (e) {
+      if (api.isTeamDiscoverUnsupported(e)) {
+        discoverUnsupportedRef.current = true;
+        setDiscoverState('unsupported');
+      } else {
+        // 瞬时失败保留上次名单，下一轮轮询自动重试
+        setDiscoverErr(errText(e));
+        setDiscoverState((cur) => (discoverAtRef.current
+          ? (cur === 'loading' ? 'ok' : cur) : 'error'));
+      }
+    } finally {
+      discoverBusyRef.current = false;
+    }
+  };
   const [announceText, setAnnounceText] = useState('');
   const [existingChildId, setExistingChildId] = useState('');
   const [nowTick, setNowTick] = useState(Date.now());
@@ -428,12 +470,82 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
     // pushEvent 只用 getState，roomKey 变化重启即可
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [roomKey, offline]);
+  // 局域网搜索轮询：15 秒一轮，页面隐藏/团队页不在前台时跳过，
+  // 旧核心不支持时 loadDiscover 内部停轮询（手动刷新才重探）。
+  useEffect(() => {
+    if (offline) return;
+    void loadDiscover();
+    const iv = setInterval(() => {
+      if (document.hidden) return;
+      const box = discoverBoxRef.current;
+      if (box && box.getClientRects().length === 0) return;
+      void loadDiscover();
+    }, 15_000);
+    return () => clearInterval(iv);
+    // loadDiscover 只用 ref/setState，offline 变化重启即可
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [offline]);
+  // Sidebar 右键「分配给队员」成功后广播绑定：任务 -> 本机对话，
+  // 左栏头像与解散变灰据此对上（Sidebar 已先落 localStorage，
+  // 这里同步进本组件 state，免得下一次发布把绑定冲掉）。
+  useEffect(() => {
+    const onAssign = (e: Event) => {
+      const d = (e as CustomEvent<{ taskId?: string; sessionId?: string }>).detail;
+      if (d?.taskId && d?.sessionId) bindTaskSession(d.taskId, d.sessionId);
+    };
+    window.addEventListener(TEAM_ASSIGN_EVENT, onAssign);
+    return () => window.removeEventListener(TEAM_ASSIGN_EVENT, onAssign);
+    // bindTaskSession 只用 setState 函数式更新
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
   // 解散状态同步到左栏：团队任务对话变灰，重开恢复
   useEffect(() => {
     s.setTeamRoomState(collab.dissolved, Object.values(taskSessions));
     try { localStorage.setItem('memchain-team-dissolved', JSON.stringify({ dissolved: collab.dissolved, ids: Object.values(taskSessions) })); } catch { /* 忽略 */ }
+    // 左栏在场快照：队员头像/在线点 + 任务对话指派人，Sidebar 只读渲染。
+    // 事件还没拉全时（任务/资料未到）沿用上次快照的同项，避免头像闪没。
+    const team = s.team;
+    let prev: TeamSidebarState | null = null;
+    try {
+      prev = JSON.parse(localStorage.getItem(TEAM_SIDEBAR_KEY) || 'null');
+    } catch { prev = null; }
+    const memberIds = team
+      ? [...new Set([CAPTAIN_ID, ...team.members, ...collab.members])] : [];
+    const snapshot: TeamSidebarState = {
+      role: team?.role ?? null,
+      myId,
+      dissolved: collab.dissolved,
+      members: memberIds.map((id) => ({
+        id,
+        name: collab.profiles[id]?.name
+          || prev?.members.find((m) => m.id === id)?.name
+          || displayName(collab.profiles, id),
+        lastSeen: id === myId
+          ? Date.now() : (collab.profiles[id]?.at ?? 0),
+      })),
+      taskSessions: Object.fromEntries(
+        Object.entries(taskSessions).map(([taskId, sessionId]) => {
+          const task = collab.tasks.find((x) => x.id === taskId);
+          const old = prev?.taskSessions[sessionId];
+          if (!task && old?.taskId === taskId) return [sessionId, old];
+          const assigneeId = task?.assignee ?? '';
+          return [sessionId, {
+            taskId,
+            assigneeId,
+            assigneeName: assigneeId
+              ? displayName(collab.profiles, assigneeId) : '未指派',
+            assigneeLastSeen: assigneeId === myId
+              ? Date.now() : (collab.profiles[assigneeId]?.at ?? 0),
+          }];
+        })),
+      updatedAt: Date.now(),
+    };
+    try {
+      localStorage.setItem(TEAM_SIDEBAR_KEY, JSON.stringify(snapshot));
+    } catch { /* 存不下时本次广播仍让左栏更新 */ }
+    window.dispatchEvent(new CustomEvent(TEAM_SIDEBAR_EVENT, { detail: snapshot }));
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [collab.dissolved, taskSessions]);
+  }, [collab, taskSessions, s.team, nowTick]);
 
   // 队长转让迁移：看到 transfer-accept 且我不是新队长时，
   // 自动切到新队长机房间（权限随之切换）；只处理一次。
@@ -500,6 +612,45 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
     const ok = await copyText(inviteText());
     s.showNotice(ok ? `邀请已复制，发给 ${f.name} 即可进房`
       : `复制失败，房间码 ${s.team?.code ?? ''} 手动发给 ${f.name}`);
+  };
+  const peerUrl = (peer: TeamDiscoverPeer) => api.normalizeCaptainUrl(
+    peer.address.includes('://') ? peer.address
+      : `${peer.address.includes(':') && !peer.address.startsWith('[')
+        ? `[${peer.address}]` : peer.address}:${peer.port || 17890}`) ?? '';
+  const friendOfPeer = (peer: TeamDiscoverPeer) => {
+    const url = peerUrl(peer);
+    return friends.find((f) => (peer.id && f.memberId === peer.id)
+      || (url && f.address === url));
+  };
+  const isSelfPeer = (peer: TeamDiscoverPeer) => {
+    if (peer.id && s.team?.memberId && peer.id === s.team.memberId) return true;
+    const url = peerUrl(peer);
+    return !!url && lan.status === 'ok'
+      && lan.info.addresses.some((a) => a.url === url);
+  };
+  /** 附近好友一键添加（已是好友不重复加），invite 时顺手复制邀请 */
+  const addPeerFriend = async (peer: TeamDiscoverPeer, invite: boolean) => {
+    const existing = friendOfPeer(peer);
+    if (existing) {
+      if (invite) await inviteFriend(existing);
+      else s.showNotice(`「${existing.name}」已经是好友了`);
+      return;
+    }
+    const friend: TeamFriend = {
+      id: uid('friend'), name: peer.name || peer.address,
+      address: peerUrl(peer), memberId: peer.id,
+    };
+    const next = [...friends, friend];
+    setFriends(next); saveFriends(next);
+    if (invite) await inviteFriend(friend);
+    else s.showNotice(`好友「${friend.name}」已添加，上线后点邀请即可`);
+  };
+  const peerSeenLabel = (peer: TeamDiscoverPeer) => {
+    if (!peer.lastSeen) return '刚刚发现';
+    const diff = Math.max(0, nowTick - peer.lastSeen);
+    if (diff < 60_000) return '刚刚在线';
+    if (diff < 3_600_000) return `${Math.floor(diff / 60_000)} 分钟前在线`;
+    return `${new Date(peer.lastSeen).toLocaleTimeString('zh-CN')} 在线`;
   };
   const roomAction = async (type: string, payload: unknown, msg: string) => {
     if (collab.dissolved && type !== 'reopen') { s.showNotice('房间已解散，重新开房后才能操作'); return; }
@@ -878,6 +1029,76 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
           }}>删除</button>
         </div>
       ))}
+      <div className="team-discover" ref={discoverBoxRef}>
+        <div className="team-discover-head">
+          <b>局域网搜索</b>
+          <span>同一 WiFi 附近打开忆链的好友，自动刷新</span>
+          <button className="chip-btn" disabled={discoverState === 'loading'}
+            onClick={() => void loadDiscover(true)}>
+            {discoverState === 'loading' ? '搜索中…' : '刷新'}</button>
+        </div>
+        {discoverState === 'unsupported' && (
+          <p className="mp-intro" role="status">
+            当前核心版本还不支持局域网搜索，更新核心（重启忆链装新版）后
+            这里会自动列出附近好友；现在先用下方手动添加好友。
+          </p>
+        )}
+        {discoverState === 'error' && (
+          <p className="mp-intro" role="status">
+            局域网搜索没连上本地服务（{discoverErr}），会自动重试，
+            也可以点「刷新」或用下方手动添加。
+          </p>
+        )}
+        {discoverState === 'loading' && peers.length === 0 && (
+          <p className="mp-intro" role="status">正在搜索附近好友…</p>
+        )}
+        {discoverState === 'ok' && peers.length === 0 && (
+          <p className="mp-intro">
+            附近暂未发现好友：确认对方和你连同一个 WiFi、已打开忆链，
+            这里每 15 秒自动再搜。
+          </p>
+        )}
+        {peers.map((peer) => {
+          const online = !peer.lastSeen
+            || nowTick - peer.lastSeen < 120_000;
+          const existing = friendOfPeer(peer);
+          const self = isSelfPeer(peer);
+          return (
+            <div className="member team-peer" key={peer.id || peerUrl(peer)}>
+              <div className="ava guest team-peer-ava">
+                {(peer.name || '?').slice(0, 1).toUpperCase()}
+                <i className={`team-peer-dot${online ? ' on' : ''}`}
+                  title={online ? '在线' : '离线'} />
+              </div>
+              <div style={{ flex: 1, minWidth: 0 }}>
+                <b>{peer.name}{self ? '（本机）' : ''}
+                  {peer.version ? ` · v${peer.version.replace(/^v/i, '')}` : ''}</b>
+                <small>{peer.address}{peer.port ? `:${peer.port}` : ''}
+                  {' · '}{peerSeenLabel(peer)}
+                  {existing ? ' · 已是好友' : ''}</small>
+              </div>
+              {!self && !existing && (
+                <button className="chip-btn"
+                  onClick={() => void addPeerFriend(peer, false)}>
+                  添加好友</button>
+              )}
+              {!self && (
+                <button className="chip-btn" disabled={!s.team}
+                  title={s.team ? '复制邀请发给对方进房'
+                    : '先创建或加入房间，再邀请好友'}
+                  onClick={() => void addPeerFriend(peer, true)}>
+                  {existing ? '邀请进房' : '添加并邀请'}</button>
+              )}
+            </div>
+          );
+        })}
+        {discoverAt > 0 && discoverState === 'ok' && (
+          <p className="mp-intro team-discover-at">
+            上次搜索 {new Date(discoverAt).toLocaleTimeString('zh-CN')}
+            ，每 15 秒自动刷新{discoverErr ? `（最近一次失败：${discoverErr}，名单为上次结果）` : ''}
+          </p>
+        )}
+      </div>
       <div style={{ display: 'flex', gap: 8, marginTop: 8, flexWrap: 'wrap' }}>
         <input className="team-input" style={{ marginTop: 0, flex: 1, minWidth: 110 }}
           value={friendName} placeholder="好友昵称"

@@ -13,6 +13,9 @@
 //! - [`summarize_node`] / [`near_dup`]：节点提炼总结与近重复判定
 //! - [`extract_nodes`]：会话消息提炼为记忆节点（extractNodes 纯逻辑）
 //! - [`analyze_prompt`] / [`local_optimize_prompt`]：提示词优化本地规则
+//! - [`node_layers`] / [`pack_injection`]：fact-intent 三层视图
+//!   （title/summary/evidence，证据逐字不可变）与摘要层优先、
+//!   证据按需展开的注入预算打包
 //!
 //! 与 JS 版的差异（有意为之，调用方需知晓）：
 //! - 无状态：JS 版的 SLC 预取/加成是进程内状态，这里以
@@ -26,6 +29,7 @@
 mod context;
 mod doc;
 mod extract;
+mod layers;
 mod priority;
 mod prompt;
 mod query;
@@ -34,6 +38,10 @@ mod text;
 mod tree_scope;
 
 pub use context::{pack_history, HistoryTurn};
+pub use layers::{
+    intent_keys_of, is_generic_intent_key, node_layers, pack_injection, parse_key_list,
+    LayerDepth, NodeLayers, PackedInjection, PackedItem, SUMMARY_MAX_CHARS, TITLE_MAX_CHARS,
+};
 pub use doc::{doc_entry, AttrValue, DocEntry};
 pub use extract::{extract_nodes, ExtractMessage, ExtractedNode};
 pub use priority::{has_strong_signal, is_filler_sentence, priority_of, worth_remembering, Priority};

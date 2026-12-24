@@ -1,12 +1,11 @@
 {
-  "version": "0.4.2",
-  "packageUrl": "package-0.4.2.json",
-  "sha256": "aa0ae521efe8dd26f3b1d6eb43ff23f150e2983e21c46fd37f7044f22178f6d0",
-  "notes": "0.4.2 搜索磨砂deco动态模糊",
+  "version": "0.4.3",
+  "packageUrl": "package-0.4.3.json",
+  "sha256": "98346db8800e0895947ce2672efbc17b29fadd4cf9fa9b1b900d79d816cb9a0b",
+  "notes": "0.4.3 团队局域网发现记忆三层",
   "installer": {
-    "version": "0.4.0",
-    "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.4.0/MemChain_0.4.0_x64-setup.exe",
-    "notes": "0.4.0 左栏/开屏/预览/组队（壳改动需装新版）",
-    "sha256": "be9b26daf910d10def158e337c0e4f4ed4a303cae3039ff45c94ffbe57e39000"
+    "version": "0.4.3",
+    "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.4.3/MemChain_0.4.3_x64-setup.exe",
+    "notes": "0.4.3 团队局域网发现/记忆三层（含core需装新版）"
   }
 }

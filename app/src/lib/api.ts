@@ -7,7 +7,7 @@ import type {
   ShareGroup,
   FileList, Health, MailConfig, McpServer, MemoryNode, Message, ModelOption,
   PermissionMode, PluginInfo, Provider, Session, SkillInfo, SlcStatus,
-  TaskFire, TaskItem, TeamEvent,
+  TaskFire, TaskItem, TeamDiscoverPeer, TeamEvent,
 } from './types';
 import { scrubVerbatimText } from './paths';
 
@@ -1440,6 +1440,45 @@ export async function teamLanAddress(): Promise<TeamLanInfo> {
     addresses,
     hint: str(d.hint),
   };
+}
+
+/** 旧核心没有局域网搜索接口：404/405/501 都按「需更新核心」降级，
+ * 界面据此优雅提示并停轮询，不把人话错误当故障刷屏。 */
+export function isTeamDiscoverUnsupported(e: unknown): boolean {
+  return e instanceof ApiError && [404, 405, 501].includes(e.status);
+}
+
+/** 局域网搜索附近好友：GET /api/team/discover。
+ * 返回 {peers:[{id,name,address,port,version,lastSeen}]}；
+ * lastSeen 兼容秒/毫秒/ISO 字符串，统一归一为毫秒；
+ * 按 id（无 id 按地址:端口）去重，lastSeen 新的在前。 */
+export async function teamDiscover(): Promise<TeamDiscoverPeer[]> {
+  const d = await api<{ peers?: unknown[] }>('/api/team/discover', {
+    timeoutMs: 8_000,
+  });
+  const byKey = new Map<string, TeamDiscoverPeer>();
+  for (const raw of Array.isArray(d.peers) ? d.peers : []) {
+    if (!raw || typeof raw !== 'object') continue;
+    const r = raw as Row;
+    const address = str(r.address).trim();
+    const port = Math.trunc(num(r.port)) || 17890;
+    const id = str(r.id).trim();
+    if (!address && !id) continue;
+    let lastSeen = 0;
+    if (typeof r.lastSeen === 'string') {
+      const parsed = Date.parse(r.lastSeen);
+      lastSeen = Number.isFinite(parsed) ? parsed : num(r.lastSeen);
+    } else lastSeen = num(r.lastSeen);
+    if (lastSeen > 0 && lastSeen < 1e12) lastSeen *= 1000; // 秒 -> 毫秒
+    const peer: TeamDiscoverPeer = {
+      id, name: str(r.name).trim() || address || id,
+      address, port, version: str(r.version).trim(), lastSeen,
+    };
+    const key = id || `${address}:${port}`;
+    const prev = byKey.get(key);
+    if (!prev || peer.lastSeen >= prev.lastSeen) byKey.set(key, peer);
+  }
+  return [...byKey.values()].sort((a, b) => b.lastSeen - a.lastSeen);
 }
 
 export async function teamCreate(): Promise<{ code: string; hint: string }> {

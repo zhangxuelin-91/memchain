@@ -965,31 +965,42 @@ pub fn search_memory(
                 if scored.len() >= limit.max(1) * 3 { scored.extend(pool); break; }
             }
         }
-        // 图邻居召回（nvwabase/A-MEM/Zep 图记忆）：Top3 锚点的
-        // TAG/语义键邻居即使词面未命中也带回，分数按锚点衰减，
-        // 让关联事实成组出现而非孤点。只补不在结果中的节点。
+        // 图邻居召回（fact-intent 意图边，nvwabase/A-MEM/Zep 图记忆）：
+        // Top3 锚点靠共享意图键（tags/sem_keys）把关联事实带回，
+        // 即使词面未命中，让关联事实成组出现而非孤点。
+        // 强化口径：共享 >=2 键且至少 1 个实质键（只共享决定/预算
+        // 这类泛化键是同类事、不是同一件事，不召回）；分数按锚点
+        // 衰减且封顶 0.5 倍锚点（共享键再多也不许反超锚点本身）；
+        // 同一邻居被多锚点命中取最高分一份。只补不在结果中的节点。
         {
+            use crate::layers::{intent_keys_of, is_generic_intent_key};
             let in_scored: HashSet<String> = scored.iter().map(|h| h.node.id.clone()).collect();
-            let parse_list = |s: &str| -> HashSet<String> {
-                s.trim_matches(|c| c == '[' || c == ']')
-                    .split(',').map(|x| x.trim().trim_matches('"').to_lowercase())
-                    .filter(|x| x.len() >= 2).collect()
+            let keys_of = |n: &Node| -> HashSet<String> {
+                intent_keys_of(n)
+                    .into_iter()
+                    .map(|k| k.to_lowercase())
+                    .filter(|k| k.chars().count() >= 2)
+                    .collect()
             };
             let mut extra: Vec<SearchHit> = Vec::new();
             for anchor in scored.iter().take(3) {
-                let akeys: HashSet<String> = parse_list(&anchor.node.tags)
-                    .union(&parse_list(&anchor.node.sem_keys)).cloned().collect();
-                if akeys.is_empty() { continue; }
+                let akeys = keys_of(&anchor.node);
+                if akeys.len() < 2 { continue; }
                 for n in nodes {
-                    if in_scored.contains(&n.id) || extra.iter().any(|h| h.node.id == n.id) { continue; }
-                    let nkeys: HashSet<String> = parse_list(&n.tags)
-                        .union(&parse_list(&n.sem_keys)).cloned().collect();
-                    let shared = akeys.intersection(&nkeys).count();
-                    if shared >= 2 {
-                        let mut hit = SearchHit::bare(n.clone(),
-                            round3(anchor.rank * 0.32 * shared as f64 / 2.0), 0.0, 0.0, "graph-neighbor");
-                        hit.chain_hop = None;
-                        extra.push(hit);
+                    if in_scored.contains(&n.id) { continue; }
+                    let nkeys = keys_of(n);
+                    let shared: Vec<&String> = akeys.intersection(&nkeys).collect();
+                    if shared.len() < 2
+                        || !shared.iter().any(|k| !is_generic_intent_key(k))
+                    {
+                        continue;
+                    }
+                    let factor = (0.16 * shared.len() as f64).min(0.5);
+                    let rank = round3(anchor.rank * factor);
+                    match extra.iter_mut().find(|h| h.node.id == n.id) {
+                        Some(prev) => prev.rank = prev.rank.max(rank),
+                        None => extra.push(SearchHit::bare(
+                            n.clone(), rank, 0.0, 0.0, "graph-neighbor")),
                     }
                 }
             }

@@ -1,0 +1,857 @@
+//! 局域网好友自动发现：UDP 广播信标（mDNS/桌面局域网发现的
+//! 常见做法的最小版，不引入完整 mDNS 协议栈）。
+//!
+//! 每个 core 进程启动后周期（[`BEACON_INTERVAL_MS`]）向
+//! `255.255.255.255:`[`DISCOVERY_PORT`] 广播一条 JSON 信标
+//! `{app:"memchain",id,name,port,version}`，同时在同一端口
+//! 监听收集同局域网其它忆链的信标，[`PEER_TTL_MS`] 没再听到
+//! 即过期移除。`port` 是 sidecar HTTP 监听端口（成员凭邀请码
+//! join/pull/push 的入口），peer 的 `address` 取 UDP 包的源 IP
+//! 而不是信标自报字段——自报地址可伪造且多网卡时经常是错的
+//! 那块网卡，源 IP 才是对方广播实际走的那条路。
+//!
+//! 信标只带发现必需的五项：昵称（请求参数/环境变量给的显示
+//! 名，取不到用主机名占位）、HTTP 端口、版本与一个不含原始
+//! 信息的稳定 id（主机名/端口/数据目录的哈希，见
+//! [`stable_id`]）。不带账号、邮箱、邀请码、文件路径等任何
+//! 敏感信息。发现结果只是「附近有谁」的提示，真正加入房间
+//! 仍须凭邀请码走 team join，信标本身不构成任何凭据，伪造
+//! 信标最多让列表里多一个假名字，进不了房间。
+//!
+//! 多进程口径：sidecar 会拉起多个 core 通道进程（main/aux/
+//! teamRoom…），它们都广播同一条信标（id 由机器+实例确定性
+//! 导出，见 [`stable_id`]，同机多进程 id 一致）、都监听同一
+//! 端口（SO_REUSEADDR 复用绑定），peer 表按 id 去重，所以
+//! 对端只看到一个好友、本机任一通道的 `team.discover` 都能
+//! 回完整列表，不需要指定某个通道独占发现状态。自己广播的
+//! 回声按 id 过滤，不把自己列进好友。
+//!
+//! 多网卡：全局广播只走默认路由那块网卡。sidecar 在
+//! `team.discover` 请求里带本机网卡清单时，core 顺带算出每块
+//! 私有网卡的子网定向广播地址，之后信标同时发往这些地址，
+//! WiFi+有线双网卡时两个网段的队友都能收到。
+
+use std::collections::HashMap;
+use std::net::{Ipv4Addr, UdpSocket};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use crate::is_private_ipv4;
+
+/// 发现信标固定 UDP 端口（与 sidecar HTTP 17890 同尾号好记；
+/// 47890 不在常见服务占用之列）。
+pub const DISCOVERY_PORT: u16 = 47890;
+/// 信标广播周期：3s 一条，好友上线最迟约 3s 被看见，
+/// 局域网流量可忽略（每条约百字节）。
+pub const BEACON_INTERVAL_MS: u64 = 3_000;
+/// peer 过期阈值：15s（约连丢 5 条信标）没再听到视为离线
+/// 移除。边界口径：age == TTL 仍保留，age > TTL 过期。
+pub const PEER_TTL_MS: u64 = 15_000;
+/// peer 表上限：防局域网里有人狂发伪造 id 信标撑爆内存；
+/// 满时淘汰最久没听到的那个（真好友每 3s 刷新，不会被挤掉）。
+pub const MAX_PEERS: usize = 128;
+/// 信标报文上限：正常信标百字节级，超限直接丢弃不解析。
+pub const MAX_BEACON_BYTES: usize = 1024;
+/// 昵称展示上限（字符数），超长截断防列表被撑坏。
+pub const MAX_NAME_CHARS: usize = 32;
+
+/// 一条发现信标（广播报文的逻辑形）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Beacon {
+    /// 稳定 id（[`stable_id`] 的 32 位 hex；解码时只认
+    /// `[A-Za-z0-9_-]{1,64}`，防畸形 id 进表）。
+    pub id: String,
+    /// 显示昵称（已清洗，见 [`sanitize_name`]）。
+    pub name: String,
+    /// sidecar HTTP 端口（join 入口），1..=65535。
+    pub port: u16,
+    /// 软件版本（可为空串：壳未注入版本时先空着，
+    /// `team.discover` 带 codeVersion 后补上）。
+    pub version: String,
+}
+
+impl Beacon {
+    /// 构造并清洗：id 非法或端口为 0 返回 None；昵称清洗后
+    /// 为空回退主机名占位（信标总得有个能显示的名字）。
+    pub fn new(id: &str, name: &str, port: u16, version: &str) -> Option<Beacon> {
+        if !is_valid_id(id) || port == 0 {
+            return None;
+        }
+        Some(Beacon {
+            id: id.to_string(),
+            name: sanitize_name(name).unwrap_or_else(hostname_placeholder),
+            port,
+            version: sanitize_version(version),
+        })
+    }
+
+    /// 编码为广播报文（单行 JSON，字段序固定便于抓包核对）。
+    pub fn encode(&self) -> Vec<u8> {
+        serde_json::json!({
+            "app": "memchain",
+            "id": self.id,
+            "name": self.name,
+            "port": self.port,
+            "version": self.version,
+        })
+        .to_string()
+        .into_bytes()
+    }
+
+    /// 解码广播报文：超限/非 UTF-8/非 JSON 对象/app 不是
+    /// memchain/id 非法/端口越界一律 None（局域网里什么包都
+    /// 可能飘过，丢弃即可，不报错不记日志）。未知额外字段
+    /// 忽略（新版信标加字段时旧版仍能发现它），但不透传。
+    pub fn decode(bytes: &[u8]) -> Option<Beacon> {
+        if bytes.is_empty() || bytes.len() > MAX_BEACON_BYTES {
+            return None;
+        }
+        let v: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+        let obj = v.as_object()?;
+        if obj.get("app")?.as_str()? != "memchain" {
+            return None;
+        }
+        let id = obj.get("id")?.as_str()?;
+        if !is_valid_id(id) {
+            return None;
+        }
+        let port = obj.get("port")?.as_u64()?;
+        if !(1..=65535).contains(&port) {
+            return None;
+        }
+        // 昵称缺失/非字符串/清洗后为空：用占位名仍收录，
+        // 对方在列表里至少有个可点的条目（地址端口才是关键）
+        let name = obj
+            .get("name")
+            .and_then(|n| n.as_str())
+            .and_then(sanitize_name)
+            .unwrap_or_else(|| "忆链用户".to_string());
+        let version = match obj.get("version") {
+            None => String::new(),
+            Some(v) => sanitize_version(v.as_str()?),
+        };
+        Some(Beacon {
+            id: id.to_string(),
+            name,
+            port: port as u16,
+            version,
+        })
+    }
+}
+
+fn is_valid_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// 昵称清洗：去首尾空白、剥控制字符（含换行，防列表注入
+/// 假行）、按字符截断到 [`MAX_NAME_CHARS`]。清洗后为空
+/// 返回 None，由调用方决定回退占位还是忽略本次更新。
+pub fn sanitize_name(raw: &str) -> Option<String> {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(MAX_NAME_CHARS)
+        .collect();
+    let cleaned = cleaned.trim().to_string();
+    if cleaned.is_empty() {
+        None
+    } else {
+        Some(cleaned)
+    }
+}
+
+/// 版本串清洗：只留版本常见字符、截断 32 字符，其余剥掉
+/// （信标里的 version 是对方自报的展示串，不进任何判定）。
+pub fn sanitize_version(raw: &str) -> String {
+    raw.trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '+'))
+        .take(32)
+        .collect()
+}
+
+/// 主机名占位昵称：Windows 读 COMPUTERNAME、Unix 读
+/// HOSTNAME 环境变量或 /etc/hostname，都取不到回「忆链用户」。
+/// 这是昵称未设置时的占位（与 mDNS 广播主机名同口径），
+/// 用户在界面设了昵称后信标改带昵称、不再带主机名。
+pub fn hostname_placeholder() -> String {
+    for key in ["COMPUTERNAME", "HOSTNAME"] {
+        if let Ok(v) = std::env::var(key) {
+            if let Some(name) = sanitize_name(&v) {
+                return name;
+            }
+        }
+    }
+    if let Ok(v) = std::fs::read_to_string("/etc/hostname") {
+        if let Some(name) = sanitize_name(&v) {
+            return name;
+        }
+    }
+    "忆链用户".to_string()
+}
+
+/// 稳定 id：主机名+HTTP 端口+数据目录的 128 位哈希 hex。
+/// 同机同实例的多个 core 通道进程导出同一 id（对端去重成
+/// 一个好友）；同机装两个实例（端口/数据目录不同）id 不同，
+/// 列表里是两个条目，符合实际。只广播哈希结果，主机名与
+/// 路径原文不进信标（数据目录含用户名路径，更不能带原文）。
+pub fn stable_id(hostname: &str, port: u16, data_dir: &str) -> String {
+    let seed = format!("memchain-discovery\0{hostname}\0{port}\0{data_dir}");
+    let mut out = String::with_capacity(32);
+    // 两路不同种子的 FNV-1a + SplitMix64 终混，拼 128 位；
+    // 这里要的是稳定去重标识不是密码学强度，信标本就公开。
+    for basis in [0xcbf2_9ce4_8422_2325u64, 0x8422_2325_cbf2_9ce4] {
+        let mut h = basis;
+        for b in seed.bytes() {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        h ^= h >> 30;
+        h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        h ^= h >> 27;
+        h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
+        h ^= h >> 31;
+        out.push_str(&format!("{h:016x}"));
+    }
+    out
+}
+
+/// 子网定向广播地址：`ip | ~netmask`。网卡清单来自 sidecar
+/// （Node os.networkInterfaces 的 address+netmask）；只认
+/// RFC1918 私有地址与合法掩码（连续 1 后连续 0、非 /32），
+/// 其余 None——定向广播只为覆盖多网卡的私有网段。
+pub fn directed_broadcast(address: &str, netmask: &str) -> Option<Ipv4Addr> {
+    if !is_private_ipv4(address) {
+        return None;
+    }
+    let ip: Ipv4Addr = address.parse().ok()?;
+    let mask: Ipv4Addr = netmask.parse().ok()?;
+    let m = u32::from(mask);
+    // 掩码合法性：取反后须为 2^k-1 形（连续低位 1），且不能
+    // 是 /32（无广播）或 /0（等于全局广播，已单独发送）
+    let inv = !m;
+    if inv == 0 || m == 0 || inv & inv.wrapping_add(1) != 0 {
+        return None;
+    }
+    Some(Ipv4Addr::from(u32::from(ip) | inv))
+}
+
+/// 一个已发现的局域网好友（peer 表条目 / discover 响应形）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Peer {
+    pub id: String,
+    pub name: String,
+    /// 信标源 IP（对方广播走的那块网卡地址）。
+    pub address: String,
+    /// 对方 sidecar HTTP 端口。
+    pub port: u16,
+    pub version: String,
+    /// 最近一次听到信标的时刻（Unix 毫秒）。
+    pub last_seen_ms: u64,
+}
+
+/// peer 表纯逻辑：收录/去重/过期/上限，时间注入可测。
+/// 去重两层：同 id 更新同一条（昵称/地址/端口/版本以最新
+/// 信标为准，DHCP 换 IP 后自动跟随）；同 (address,port) 来
+/// 了不同 id（对方重装/换实例）替换旧条，不留双份。
+#[derive(Debug, Default)]
+pub struct PeerTable {
+    peers: HashMap<String, Peer>,
+}
+
+impl PeerTable {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn len(&self) -> usize {
+        self.peers.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.peers.is_empty()
+    }
+
+    /// 移除过期条目（age > [`PEER_TTL_MS`]），返回移除数。
+    pub fn prune(&mut self, now_ms: u64) -> usize {
+        let before = self.peers.len();
+        self.peers
+            .retain(|_, p| now_ms.saturating_sub(p.last_seen_ms) <= PEER_TTL_MS);
+        before - self.peers.len()
+    }
+
+    /// 收录一条信标。自己的回声（id == self_id）不收；
+    /// 返回是否收录（新增或更新都算 true）。
+    pub fn observe(&mut self, beacon: &Beacon, address: &str, now_ms: u64, self_id: &str) -> bool {
+        if beacon.id == self_id {
+            return false;
+        }
+        self.prune(now_ms);
+        // 同地址同端口的旧 id 让位（对方换了实例/重装）
+        self.peers
+            .retain(|id, p| id == &beacon.id || p.address != address || p.port != beacon.port);
+        if !self.peers.contains_key(&beacon.id) && self.peers.len() >= MAX_PEERS {
+            // 满表淘汰最久没听到的（同刻按 id 定序，保证确定性）
+            if let Some(oldest) = self
+                .peers
+                .values()
+                .min_by(|a, b| (a.last_seen_ms, &a.id).cmp(&(b.last_seen_ms, &b.id)))
+                .map(|p| p.id.clone())
+            {
+                self.peers.remove(&oldest);
+            }
+        }
+        self.peers.insert(
+            beacon.id.clone(),
+            Peer {
+                id: beacon.id.clone(),
+                name: beacon.name.clone(),
+                address: address.to_string(),
+                port: beacon.port,
+                version: beacon.version.clone(),
+                last_seen_ms: now_ms,
+            },
+        );
+        true
+    }
+
+    /// 当前好友快照：先清过期，再按昵称（不分大小写）→
+    /// 地址→端口→id 排序，列表顺序稳定不跳动。
+    pub fn snapshot(&mut self, now_ms: u64) -> Vec<Peer> {
+        self.prune(now_ms);
+        let mut out: Vec<Peer> = self.peers.values().cloned().collect();
+        out.sort_by(|a, b| {
+            (a.name.to_lowercase(), &a.address, a.port, &a.id).cmp(&(
+                b.name.to_lowercase(),
+                &b.address,
+                b.port,
+                &b.id,
+            ))
+        });
+        out
+    }
+}
+
+/// 发现服务启动配置（core 路由层从环境/请求组装）。
+#[derive(Debug, Clone)]
+pub struct DiscoveryConfig {
+    pub id: String,
+    pub name: String,
+    pub port: u16,
+    pub version: String,
+}
+
+/// `team.discover` 响应所需的全部真值。
+#[derive(Debug, Clone)]
+pub struct DiscoverySnapshot {
+    pub peers: Vec<Peer>,
+    pub self_id: String,
+    /// 本机局域网地址（sidecar 网卡清单排序第一名；还没拿到
+    /// 清单时用 UDP 路由探测的私有地址兜底；都没有为空串，
+    /// 不编造——界面可再走 team.lanAddress 拿完整清单）。
+    pub self_address: String,
+    pub self_port: u16,
+    /// 非空表示发现不可用的人话原因（被环境关掉/端口被占），
+    /// 正常为空串。peers 为空 + hint 为空 = 附近暂无好友。
+    pub hint: String,
+}
+
+#[derive(Default)]
+struct Inner {
+    config: Option<DiscoveryConfig>,
+    table: PeerTable,
+    directed: Vec<Ipv4Addr>,
+    self_address: String,
+    hint: String,
+    started: bool,
+    disabled: bool,
+}
+
+/// 进程级发现服务：广播+监听后台线程 + peer 表。
+/// core 是多通道多进程，每个进程各一份、广播同一信标、
+/// 各自收表（见模块头多进程口径），任一进程可回 discover。
+pub struct DiscoveryService {
+    inner: Arc<Mutex<Inner>>,
+}
+
+/// 进程级单例。
+pub fn discovery() -> &'static DiscoveryService {
+    static SERVICE: OnceLock<DiscoveryService> = OnceLock::new();
+    SERVICE.get_or_init(|| DiscoveryService {
+        inner: Arc::new(Mutex::new(Inner::default())),
+    })
+}
+
+impl DiscoveryService {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// 标记禁用（环境变量关掉）：不广播不监听，snapshot
+    /// 如实带 hint。禁用后 start/update 不再拉起线程。
+    pub fn mark_disabled(&self, hint: &str) {
+        let mut inner = self.lock();
+        inner.disabled = true;
+        inner.hint = hint.to_string();
+    }
+
+    pub fn is_disabled(&self) -> bool {
+        self.lock().disabled
+    }
+
+    pub fn is_started(&self) -> bool {
+        self.lock().started
+    }
+
+    /// 启动广播+监听线程（幂等：重复调用只更新配置不重拉
+    /// 线程）。首条信标立即发出，好友不用等一个周期。
+    pub fn start(&self, config: DiscoveryConfig) {
+        let spawn = {
+            let mut inner = self.lock();
+            if inner.disabled {
+                return;
+            }
+            if inner.config.is_none() {
+                inner.config = Some(config);
+            }
+            if inner.started {
+                false
+            } else {
+                inner.started = true;
+                true
+            }
+        };
+        if spawn {
+            let inner = Arc::clone(&self.inner);
+            std::thread::Builder::new()
+                .name("memchain-discovery".to_string())
+                .spawn(move || run_loop(inner))
+                .ok();
+        }
+    }
+
+    /// 请求参数带来的身份更新：昵称/版本/HTTP 端口以最新
+    /// 一次为准（界面改昵称后下一次 discover 即生效于后续
+    /// 信标）；directed/self_address 来自 sidecar 网卡清单，
+    /// 传空表示本次没带清单、保留旧值。
+    pub fn update(
+        &self,
+        name: Option<String>,
+        version: Option<String>,
+        port: Option<u16>,
+        directed: Vec<Ipv4Addr>,
+        self_address: Option<String>,
+    ) {
+        let mut inner = self.lock();
+        if let Some(cfg) = inner.config.as_mut() {
+            if let Some(name) = name.and_then(|n| sanitize_name(&n)) {
+                cfg.name = name;
+            }
+            if let Some(version) = version {
+                let version = sanitize_version(&version);
+                if !version.is_empty() {
+                    cfg.version = version;
+                }
+            }
+            if let Some(port) = port.filter(|p| *p != 0) {
+                cfg.port = port;
+            }
+        }
+        if !directed.is_empty() {
+            let mut dedup: Vec<Ipv4Addr> = Vec::new();
+            for addr in directed {
+                if addr != Ipv4Addr::BROADCAST && !dedup.contains(&addr) {
+                    dedup.push(addr);
+                }
+            }
+            dedup.truncate(8);
+            inner.directed = dedup;
+        }
+        if let Some(addr) = self_address.filter(|a| is_private_ipv4(a)) {
+            inner.self_address = addr;
+        }
+    }
+
+    /// 当前快照（清过期后回好友列表 + 本机信息）。
+    pub fn snapshot(&self, now_ms: u64) -> DiscoverySnapshot {
+        let mut inner = self.lock();
+        let peers = inner.table.snapshot(now_ms);
+        let (self_id, self_port) = match &inner.config {
+            Some(cfg) => (cfg.id.clone(), cfg.port),
+            None => (String::new(), 0),
+        };
+        let self_address = if !inner.self_address.is_empty() {
+            inner.self_address.clone()
+        } else {
+            probe_local_address().unwrap_or_default()
+        };
+        DiscoverySnapshot {
+            peers,
+            self_id,
+            self_address,
+            self_port,
+            hint: inner.hint.clone(),
+        }
+    }
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// UDP 路由探测本机出口地址：connect 不发包，只让内核选
+/// 路由网卡。只认 RFC1918 私有地址（VPN 全隧道时出口是
+/// 虚拟地址、队友连不上，宁可回空串等网卡清单真值）。
+fn probe_local_address() -> Option<String> {
+    let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
+    socket.connect((Ipv4Addr::BROADCAST, DISCOVERY_PORT)).ok()?;
+    let addr = socket.local_addr().ok()?.ip().to_string();
+    if is_private_ipv4(&addr) {
+        Some(addr)
+    } else {
+        None
+    }
+}
+
+/// 复用绑定发现端口：多 core 通道进程同机共存、广播包每
+/// 个监听者都收到（UDP SO_REUSEADDR 口径）。Windows 同样
+/// 靠 SO_REUSEADDR；macOS/BSD 另需 SO_REUSEPORT。
+fn bind_discovery_socket() -> std::io::Result<UdpSocket> {
+    let socket = socket2::Socket::new(
+        socket2::Domain::IPV4,
+        socket2::Type::DGRAM,
+        Some(socket2::Protocol::UDP),
+    )?;
+    socket.set_reuse_address(true)?;
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd"
+    ))]
+    socket.set_reuse_port(true)?;
+    socket.set_broadcast(true)?;
+    socket.bind(&socket2::SockAddr::from(std::net::SocketAddrV4::new(
+        Ipv4Addr::UNSPECIFIED,
+        DISCOVERY_PORT,
+    )))?;
+    let socket: UdpSocket = socket.into();
+    socket.set_read_timeout(Some(Duration::from_millis(400)))?;
+    Ok(socket)
+}
+
+fn set_hint(inner: &Arc<Mutex<Inner>>, hint: &str) {
+    let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
+    if !guard.disabled {
+        guard.hint = hint.to_string();
+    }
+}
+
+/// 广播+监听主循环：绑定失败（端口被非忆链程序占）每 5s
+/// 重试并在 snapshot 里如实带 hint，不拖垮 core 主流程；
+/// 运行中 socket 出错则重绑。线程随进程退出而亡，无需停机
+/// 协议（core 进程本身就是长驻到 sidecar 关停为止）。
+fn run_loop(inner: Arc<Mutex<Inner>>) {
+    loop {
+        let socket = match bind_discovery_socket() {
+            Ok(s) => {
+                set_hint(&inner, "");
+                s
+            }
+            Err(_) => {
+                set_hint(
+                    &inner,
+                    "局域网好友发现暂不可用（发现端口被占用），仍可手动填队长地址加入",
+                );
+                std::thread::sleep(Duration::from_secs(5));
+                continue;
+            }
+        };
+        // 首条立即发，之后每 BEACON_INTERVAL_MS 一条
+        let mut last_beacon = Instant::now() - Duration::from_millis(BEACON_INTERVAL_MS);
+        let mut buf = [0u8; 2048];
+        loop {
+            if last_beacon.elapsed() >= Duration::from_millis(BEACON_INTERVAL_MS) {
+                last_beacon = Instant::now();
+                let (beacon, directed) = {
+                    let guard = inner.lock().unwrap_or_else(|e| e.into_inner());
+                    let beacon = guard
+                        .config
+                        .as_ref()
+                        .and_then(|cfg| Beacon::new(&cfg.id, &cfg.name, cfg.port, &cfg.version));
+                    (beacon, guard.directed.clone())
+                };
+                if let Some(beacon) = beacon {
+                    let payload = beacon.encode();
+                    let _ = socket.send_to(&payload, (Ipv4Addr::BROADCAST, DISCOVERY_PORT));
+                    for addr in directed {
+                        let _ = socket.send_to(&payload, (addr, DISCOVERY_PORT));
+                    }
+                }
+            }
+            match socket.recv_from(&mut buf) {
+                Ok((len, src)) => {
+                    let Some(beacon) = Beacon::decode(&buf[..len]) else {
+                        continue;
+                    };
+                    let address = src.ip().to_string();
+                    // 只收局域网来源：私有段 + 回环（同机双实例
+                    // 调试）；公网源地址的包不进表，防伪造灌入
+                    if !is_private_ipv4(&address) && !src.ip().is_loopback() {
+                        continue;
+                    }
+                    let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
+                    let self_id = guard
+                        .config
+                        .as_ref()
+                        .map(|c| c.id.clone())
+                        .unwrap_or_default();
+                    guard.table.observe(&beacon, &address, now_ms(), &self_id);
+                }
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        || e.kind() == std::io::ErrorKind::TimedOut =>
+                {
+                    // 读超时是常态节拍，回到循环顶发信标
+                }
+                Err(_) => break, // socket 坏了，外层重绑
+            }
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn beacon(id: &str, name: &str, port: u16) -> Beacon {
+        Beacon::new(id, name, port, "0.4.2").unwrap()
+    }
+
+    #[test]
+    fn beacon_codec_roundtrip_and_shape() {
+        let b = beacon("abc123", "雪梨的电脑", 17890);
+        let bytes = b.encode();
+        // 报文形状逐字段：app/name/port/version/id，无多余敏感字段
+        let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(v["app"], "memchain");
+        assert_eq!(v["id"], "abc123");
+        assert_eq!(v["name"], "雪梨的电脑");
+        assert_eq!(v["port"], 17890);
+        assert_eq!(v["version"], "0.4.2");
+        assert_eq!(v.as_object().unwrap().len(), 5);
+        assert_eq!(Beacon::decode(&bytes), Some(b));
+    }
+
+    #[test]
+    fn beacon_decode_rejects_garbage_and_foreign() {
+        for bad in [
+            &b""[..],
+            b"not json",
+            b"[1,2]",
+            // app 不是 memchain（局域网里别的软件的广播）
+            br#"{"app":"other","id":"a1","name":"x","port":17890}"#,
+            // 缺 id / id 含非法字符 / id 过长
+            br#"{"app":"memchain","name":"x","port":17890}"#,
+            br#"{"app":"memchain","id":"a b!","name":"x","port":17890}"#,
+            // 端口 0 / 越界 / 非整数 / 字符串
+            br#"{"app":"memchain","id":"a1","name":"x","port":0}"#,
+            br#"{"app":"memchain","id":"a1","name":"x","port":65536}"#,
+            br#"{"app":"memchain","id":"a1","name":"x","port":17890.5}"#,
+            br#"{"app":"memchain","id":"a1","name":"x","port":"17890"}"#,
+            // version 类型不对
+            br#"{"app":"memchain","id":"a1","name":"x","port":17890,"version":3}"#,
+        ] {
+            assert_eq!(
+                Beacon::decode(bad),
+                None,
+                "{:?}",
+                String::from_utf8_lossy(bad)
+            );
+        }
+        // 超限报文不解析
+        let big = vec![b'x'; MAX_BEACON_BYTES + 1];
+        assert_eq!(Beacon::decode(&big), None);
+        // 未知额外字段忽略但不透传（新版加字段旧版仍可发现）
+        let future =
+            br#"{"app":"memchain","id":"a1","name":"x","port":17890,"version":"9.9","extra":{"k":1}}"#;
+        let decoded = Beacon::decode(future).unwrap();
+        assert_eq!(decoded.version, "9.9");
+        assert!(!String::from_utf8(decoded.encode())
+            .unwrap()
+            .contains("extra"));
+        // 昵称缺失/为空仍收录，占位名
+        let noname = br#"{"app":"memchain","id":"a1","port":17890}"#;
+        assert_eq!(Beacon::decode(noname).unwrap().name, "忆链用户");
+    }
+
+    #[test]
+    fn name_and_version_sanitizing() {
+        assert_eq!(
+            sanitize_name("  雪梨\n的电脑  ").as_deref(),
+            Some("雪梨的电脑")
+        );
+        assert_eq!(sanitize_name(""), None);
+        assert_eq!(sanitize_name("   \n\t "), None);
+        let long = "好".repeat(50);
+        assert_eq!(
+            sanitize_name(&long).unwrap().chars().count(),
+            MAX_NAME_CHARS
+        );
+        assert_eq!(sanitize_version(" 0.4.2-beta+1 "), "0.4.2-beta+1");
+        assert_eq!(sanitize_version("0.4.2<script>"), "0.4.2script");
+        assert_eq!(sanitize_version(""), "");
+        // Beacon::new 非法 id/端口拒，空昵称回退占位（非空）
+        assert!(Beacon::new("bad id", "x", 17890, "").is_none());
+        assert!(Beacon::new("ok1", "x", 0, "").is_none());
+        assert!(!Beacon::new("ok1", "", 17890, "").unwrap().name.is_empty());
+    }
+
+    #[test]
+    fn stable_id_deterministic_and_instance_scoped() {
+        let a = stable_id("DESKTOP-ABC", 17890, "C:/Users/x/AppData/data");
+        assert_eq!(
+            a,
+            stable_id("DESKTOP-ABC", 17890, "C:/Users/x/AppData/data")
+        );
+        assert_eq!(a.len(), 32);
+        assert!(a.bytes().all(|b| b.is_ascii_hexdigit()));
+        // 同机另一实例（端口或数据目录不同）id 不同
+        assert_ne!(
+            a,
+            stable_id("DESKTOP-ABC", 18090, "C:/Users/x/AppData/data")
+        );
+        assert_ne!(
+            a,
+            stable_id("DESKTOP-ABC", 17890, "C:/Users/y/AppData/data")
+        );
+        assert_ne!(a, stable_id("OTHER-PC", 17890, "C:/Users/x/AppData/data"));
+        // id 本身不含主机名/路径原文
+        assert!(!a.contains("DESKTOP"));
+    }
+
+    #[test]
+    fn directed_broadcast_math() {
+        assert_eq!(
+            directed_broadcast("192.168.1.5", "255.255.255.0"),
+            Some(Ipv4Addr::new(192, 168, 1, 255))
+        );
+        assert_eq!(
+            directed_broadcast("172.20.10.3", "255.255.255.240"),
+            Some(Ipv4Addr::new(172, 20, 10, 15))
+        );
+        assert_eq!(
+            directed_broadcast("10.1.2.3", "255.0.0.0"),
+            Some(Ipv4Addr::new(10, 255, 255, 255))
+        );
+        // 非私有 / 坏掩码 / /32 / /0 一律 None
+        assert_eq!(directed_broadcast("8.8.8.8", "255.255.255.0"), None);
+        assert_eq!(directed_broadcast("192.168.1.5", "255.255.0.255"), None);
+        assert_eq!(directed_broadcast("192.168.1.5", "255.255.255.255"), None);
+        assert_eq!(directed_broadcast("192.168.1.5", "0.0.0.0"), None);
+        assert_eq!(directed_broadcast("192.168.1.5", "abc"), None);
+    }
+
+    #[test]
+    fn peer_table_dedupe_update_and_self_filter() {
+        let mut table = PeerTable::new();
+        // 自己的回声不收
+        assert!(!table.observe(&beacon("self1", "我", 17890), "192.168.1.5", 1_000, "self1"));
+        assert!(table.is_empty());
+        // 同 id 重复信标只更新一条（改名+换 IP 跟随最新）
+        assert!(table.observe(&beacon("p1", "小明", 17890), "192.168.1.6", 1_000, "self1"));
+        assert!(table.observe(
+            &beacon("p1", "小明新名", 17890),
+            "192.168.1.9",
+            4_000,
+            "self1"
+        ));
+        assert_eq!(table.len(), 1);
+        let snap = table.snapshot(4_000);
+        assert_eq!(snap[0].name, "小明新名");
+        assert_eq!(snap[0].address, "192.168.1.9");
+        assert_eq!(snap[0].last_seen_ms, 4_000);
+        // 同地址同端口换 id（对方重装）：旧条被替换不留双份
+        assert!(table.observe(&beacon("p2", "小明", 17890), "192.168.1.9", 7_000, "self1"));
+        assert_eq!(table.len(), 1);
+        assert_eq!(table.snapshot(7_000)[0].id, "p2");
+        // 同机第二实例（同地址不同端口）是另一个条目
+        assert!(table.observe(
+            &beacon("p3", "小明二号", 18090),
+            "192.168.1.9",
+            7_000,
+            "self1"
+        ));
+        assert_eq!(table.len(), 2);
+    }
+
+    #[test]
+    fn peer_table_expiry_boundary() {
+        let mut table = PeerTable::new();
+        table.observe(&beacon("p1", "小明", 17890), "192.168.1.6", 10_000, "self1");
+        table.observe(&beacon("p2", "小红", 17890), "192.168.1.7", 20_000, "self1");
+        // age == 15s 仍保留，age > 15s 过期
+        assert_eq!(table.snapshot(25_000).len(), 2);
+        let snap = table.snapshot(25_001);
+        assert_eq!(snap.len(), 1);
+        assert_eq!(snap[0].id, "p2");
+        // 全部过期后为空，prune 计数准确
+        assert_eq!(table.prune(100_000), 1);
+        assert!(table.is_empty());
+        // 过期后重新听到信标可再入表
+        table.observe(
+            &beacon("p1", "小明", 17890),
+            "192.168.1.6",
+            100_000,
+            "self1",
+        );
+        assert_eq!(table.snapshot(100_000).len(), 1);
+    }
+
+    #[test]
+    fn peer_table_cap_evicts_oldest_and_sort_stable() {
+        let mut table = PeerTable::new();
+        for i in 0..MAX_PEERS {
+            let id = format!("p{i:03}");
+            table.observe(
+                &beacon(&id, &format!("好友{i:03}"), 17890),
+                &format!("192.168.1.{}", i % 250 + 2),
+                1_000 + i as u64,
+                "self1",
+            );
+        }
+        assert_eq!(table.len(), MAX_PEERS);
+        // 新好友进表挤掉最久没听到的 p000，真好友刷新后不被挤
+        table.observe(
+            &beacon("p001", "好友001", 17890),
+            "192.168.1.3",
+            5_000,
+            "self1",
+        );
+        table.observe(
+            &beacon("new1", "新好友", 17890),
+            "192.168.1.200",
+            5_000,
+            "self1",
+        );
+        assert_eq!(table.len(), MAX_PEERS);
+        let snap = table.snapshot(5_000);
+        assert!(snap.iter().any(|p| p.id == "new1"));
+        assert!(snap.iter().any(|p| p.id == "p001"));
+        assert!(!snap.iter().any(|p| p.id == "p000"));
+        // 排序：昵称序稳定（同输入同输出）
+        let names: Vec<&str> = snap.iter().map(|p| p.name.as_str()).collect();
+        let mut sorted = names.clone();
+        sorted.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()));
+        assert_eq!(names, sorted);
+    }
+}

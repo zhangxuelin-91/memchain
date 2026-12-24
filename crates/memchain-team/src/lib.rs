@@ -17,12 +17,21 @@
 //! [`TeamRooms`]（与 sidecar `teamRooms` Map 逐字口径：队长不在
 //! 成员表、push/pull 不验成员）；上方更严的 [`Room`] 状态机
 //! 保留给后续收紧权限时切换。
+//!
+//! 局域网好友自动发现（UDP 广播信标）在 [`discover`]：core
+//! 启动后周期广播、监听收集 peer，`team.discover` op 回列表。
 
 pub mod collab;
+pub mod discover;
 pub mod lan;
 pub mod remote;
 pub mod rooms;
 
+pub use discover::{
+    directed_broadcast, discovery, hostname_placeholder, sanitize_name, sanitize_version,
+    stable_id, Beacon, DiscoveryConfig, DiscoverySnapshot, Peer, PeerTable, BEACON_INTERVAL_MS,
+    DISCOVERY_PORT, MAX_PEERS, PEER_TTL_MS,
+};
 pub use lan::{
     is_private_ipv4, is_virtual_adapter_name, normalize_captain_url, rank_lan_addresses,
     LanAddress, LanInterfaceAddr, DEFAULT_CAPTAIN_PORT,

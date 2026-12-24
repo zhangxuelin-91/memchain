@@ -4,8 +4,13 @@
 // 下面就是全部对话。团队/插件/多智能体/设置/头像都在图标栏。
 // 父子对话像文件夹折叠（状态存 localStorage）。
 import { useEffect, useMemo, useRef, useState } from 'react';
-import type { Session } from '../lib/types';
+import * as api from '../lib/api';
+import {
+  TEAM_ASSIGN_EVENT, TEAM_SIDEBAR_EVENT, TEAM_SIDEBAR_KEY,
+  type Session, type TeamPresenceMember, type TeamSidebarState,
+} from '../lib/types';
 import { useEscape } from '../lib/ui';
+import { useAppStore } from '../store/useAppStore';
 import {
   IconBot, IconChatBubble, IconChevronD, IconChevronR, IconGear, IconPlugin,
   IconShare, IconStar, IconTeam, IconUser,
@@ -25,6 +30,11 @@ export interface SidebarProps {
   onShowChat?: () => void;
   /** 房间解散后变灰的团队任务对话 id */
   greySessionIds?: string[];
+  /** 团队在场快照（不传则读 TeamPanel 发布的 localStorage/事件广播） */
+  teamSidebar?: TeamSidebarState | null;
+  /** 右键「分配给队员」回调（不传则 Sidebar 直接走 team task 事件流） */
+  onAssignToMember?: (sessionId: string, memberId: string) =>
+    Promise<void> | void;
   onNew?: () => void;
   onSelect?: (id: string) => void;
   onOpenPanel?: (panel: 'team' | 'plugins' | 'multi') => void;
@@ -73,12 +83,24 @@ const loadCollapsed = (): Set<string> => {
   } catch { return new Set(); }
 };
 
+const loadTeamSidebar = (): TeamSidebarState | null => {
+  try {
+    const v = JSON.parse(
+      localStorage.getItem(TEAM_SIDEBAR_KEY) || 'null') as TeamSidebarState | null;
+    return v && Array.isArray(v.members) && v.taskSessions ? v : null;
+  } catch { return null; }
+};
+/** 在线判定与 teamCollab.isOnline 同口径：资料心跳 50 秒内 */
+const presenceOnline = (lastSeen: number, now: number) =>
+  lastSeen > 0 && now - lastSeen < 50_000;
+
 interface Row { s: Session; depth: number; kids: number }
 
 export default function Sidebar({
   sessions, activeId, loading = false, offline = false,
   teamActive = false, activePanel = null, settingsOpen = false, onShowChat,
-  greySessionIds = [], onNew, onSelect, onOpenPanel, onOpenSettings, onContextMenu, onAltSelect,
+  greySessionIds = [], teamSidebar, onAssignToMember,
+  onNew, onSelect, onOpenPanel, onOpenSettings, onContextMenu, onAltSelect,
   selectedIds = [], onSelectionChange, onShareSelected, shareBadgeOf,
   drawerOpen = false, generatingId = null, accountEmail = null, onAvatarAction,
 }: SidebarProps) {
@@ -89,6 +111,56 @@ export default function Sidebar({
   const [collapsed, setCollapsed] = useState<Set<string>>(loadCollapsed);
   const [avaMenu, setAvaMenu] = useState(false);
   const [anchorId, setAnchorId] = useState<string | null>(null);
+  // 团队在场：TeamPanel 归约事件流后发布快照，左栏只读渲染
+  // 头像/在线点；快照心跳过期（队友离线/软件关了）自然变灰。
+  const [teamSideLocal, setTeamSideLocal] = useState<TeamSidebarState | null>(
+    loadTeamSidebar);
+  const teamSide = teamSidebar !== undefined ? teamSidebar : teamSideLocal;
+  const [nowTick, setNowTick] = useState(Date.now());
+  const [assignMenu, setAssignMenu] = useState<
+    { sessionId: string; x: number; y: number } | null>(null);
+  const [assignBusyId, setAssignBusyId] = useState<string | null>(null);
+  const assignBusyRef = useRef(false);
+  useEffect(() => {
+    const onSide = (e: Event) => {
+      const d = (e as CustomEvent<TeamSidebarState>).detail;
+      if (d && Array.isArray(d.members)) setTeamSideLocal(d);
+    };
+    const onStorage = (e: StorageEvent) => {
+      if (e.key === TEAM_SIDEBAR_KEY) setTeamSideLocal(loadTeamSidebar());
+    };
+    window.addEventListener(TEAM_SIDEBAR_EVENT, onSide);
+    window.addEventListener('storage', onStorage);
+    return () => {
+      window.removeEventListener(TEAM_SIDEBAR_EVENT, onSide);
+      window.removeEventListener('storage', onStorage);
+    };
+  }, []);
+  const hasTeamPresence = !!teamSide
+    && (teamSide.members.length > 0
+      || Object.keys(teamSide.taskSessions).length > 0);
+  useEffect(() => {
+    if (!hasTeamPresence) return;
+    const iv = setInterval(() => setNowTick(Date.now()), 10_000);
+    return () => clearInterval(iv);
+  }, [hasTeamPresence]);
+  // 分配子菜单：点菜单外/Esc/窗口变化即关（App 右键菜单同关）
+  useEscape(() => setAssignMenu(null), { enabled: !!assignMenu });
+  useEffect(() => {
+    if (!assignMenu) return;
+    const onDown = (e: MouseEvent) => {
+      if (!(e.target as HTMLElement).closest('.team-assign-menu')) {
+        setAssignMenu(null);
+      }
+    };
+    const onResize = () => setAssignMenu(null);
+    document.addEventListener('mousedown', onDown, true);
+    window.addEventListener('resize', onResize);
+    return () => {
+      document.removeEventListener('mousedown', onDown, true);
+      window.removeEventListener('resize', onResize);
+    };
+  }, [assignMenu]);
   const avaTriggerRef = useRef<HTMLButtonElement>(null);
   const avaMenuRef = useRef<HTMLDivElement>(null);
   // 键盘打开头像菜单时焦点进首项；鼠标打开不抢焦点
@@ -235,6 +307,129 @@ export default function Sidebar({
   const scrollHideRef = useRef<number | undefined>(undefined);
   useEffect(() => () => window.clearTimeout(scrollHideRef.current), []);
 
+  // ---- 团队任务对话在场 + 右键分配（队长） ----
+  const memberOnline = (m: TeamPresenceMember) =>
+    m.id === teamSide?.myId || presenceOnline(m.lastSeen, nowTick);
+  /** 可分配的队员：快照优先；快照还没发布（重启后没开团队页）
+   * 时退到 store 房间成员 id，名字/在线等 TeamPanel 发布后补齐。 */
+  const assignableMembers = (): TeamPresenceMember[] => {
+    const fromSide = (teamSide?.members ?? [])
+      .filter((m) => m.id !== 'captain' && m.id !== teamSide?.myId);
+    if (fromSide.length) return fromSide;
+    const team = useAppStore.getState().team;
+    return (team?.members ?? []).map((id) => ({
+      id, name: id, lastSeen: 0,
+    }));
+  };
+  const isCaptain = () =>
+    teamSide?.role === 'captain'
+    || useAppStore.getState().team?.role === 'captain';
+  const openAssignMenu = (sessionId: string, e: React.MouseEvent) => {
+    if (!isCaptain()) { setAssignMenu(null); return; }
+    if (selectedIds.length >= 2 && selectedIds.includes(sessionId)) {
+      setAssignMenu(null); return; // 多选走批量菜单，不叠分配子菜单
+    }
+    const members = assignableMembers();
+    // 与 App 右键菜单同口径钳位，子菜单贴在其右侧（放不下贴左侧）
+    const menuX = Math.max(8, Math.min(e.clientX, innerWidth - 284));
+    const width = 216;
+    const x = menuX + 276 + width <= innerWidth - 8
+      ? menuX + 276 : Math.max(8, menuX - width - 4);
+    const estH = 64 + Math.max(1, members.length) * 44;
+    const y = Math.max(8, Math.min(e.clientY, innerHeight - estH - 8));
+    setAssignMenu({ sessionId, x, y });
+  };
+  const closeAppCtxMenu = () => {
+    // App 右键菜单的遮罩是 .ctxmenu 的前一兄弟节点，点它即关；
+    // 找不到时退到 Esc（App 的 useEscape 同样关菜单）。
+    const overlay = document.querySelector('.ctxmenu.show')
+      ?.previousElementSibling as HTMLElement | null;
+    if (overlay) overlay.click();
+    else document.dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+  };
+  /** 分配走现有 team assign 事件流（同 TeamPanel.assignTaskImpl 的
+   * task 事件 payload）：已有对话直接作 childSessionId 指派，
+   * 不另建孤儿对话；绑定落 localStorage 并广播 TeamPanel 同步。 */
+  const assignToMember = async (member: TeamPresenceMember) => {
+    if (!assignMenu || assignBusyRef.current) return;
+    const session = sessions.find((x) => x.id === assignMenu.sessionId);
+    const store = useAppStore.getState();
+    if (!session) { setAssignMenu(null); return; }
+    if (teamSide?.dissolved) {
+      store.showNotice('房间已解散，重新开房后再分配');
+      return;
+    }
+    assignBusyRef.current = true;
+    setAssignBusyId(member.id);
+    try {
+      if (onAssignToMember) {
+        await onAssignToMember(session.id, member.id);
+      } else {
+        const team = store.team;
+        if (!team || team.role !== 'captain') {
+          throw new Error('只有队长能分配，确认已创建房间');
+        }
+        if (!assignableMembers().some((m) => m.id === member.id)) {
+          throw new Error('指派的队员已不在房间，重新选人');
+        }
+        const parent = session.parent
+          ? sessions.find((x) => x.id === session.parent) : undefined;
+        const taskId = `task-${Date.now().toString(36)}-`
+          + Math.random().toString(36).slice(2, 8);
+        await api.teamPush({
+          code: team.code, type: 'task', memberId: 'captain',
+          clientEventId: taskId,
+          payload: {
+            taskId, title: session.title || '未命名对话',
+            assignee: member.id,
+            parentSessionId: parent?.id ?? session.id,
+            parentSessionTitle: parent?.title ?? session.title ?? '',
+            childSessionId: session.id, at: Date.now(),
+          },
+        });
+        try {
+          const raw = JSON.parse(
+            localStorage.getItem('memchain-team-task-sessions') || '{}');
+          localStorage.setItem('memchain-team-task-sessions',
+            JSON.stringify({ ...raw, [taskId]: session.id }));
+        } catch { /* 广播仍让 TeamPanel 本次会话内绑定 */ }
+        window.dispatchEvent(new CustomEvent(TEAM_ASSIGN_EVENT, {
+          detail: { taskId, sessionId: session.id, assignee: member.id },
+        }));
+        // 乐观更新左栏头像，TeamPanel 下一轮快照会以事件流为准覆盖
+        setTeamSideLocal((prev) => {
+          if (!prev) return prev;
+          const next: TeamSidebarState = {
+            ...prev,
+            taskSessions: {
+              ...prev.taskSessions,
+              [session.id]: {
+                taskId, assigneeId: member.id,
+                assigneeName: member.name,
+                assigneeLastSeen: member.lastSeen,
+              },
+            },
+            updatedAt: Date.now(),
+          };
+          try {
+            localStorage.setItem(TEAM_SIDEBAR_KEY, JSON.stringify(next));
+          } catch { /* 存不下只影响跨刷新头像 */ }
+          return next;
+        });
+      }
+      store.showNotice(`已分配给 ${member.name}，对方实时可见`);
+      setAssignMenu(null);
+      closeAppCtxMenu();
+    } catch (err) {
+      store.showNotice(
+        `分配失败：${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      assignBusyRef.current = false;
+      setAssignBusyId(null);
+    }
+  };
+
   const railNav = [
     { key: 'team', label: '团队协作', icon: IconTeam, act: () => onOpenPanel?.('team') },
     { key: 'plugins', label: '插件', icon: IconPlugin, act: () => onOpenPanel?.('plugins') },
@@ -330,10 +525,26 @@ export default function Sidebar({
           )}
           {rows.map(({ s, depth, kids }) => {
             const folded = collapsed.has(s.id);
+            // 团队任务对话：指派队友头像 + 在线绿点/离线灰点；
+            // 解散（greySessionIds/快照 dissolved）或指派人离线整行变灰
+            const presence = teamSide?.taskSessions[s.id];
+            const dissolvedRow = greySessionIds.includes(s.id)
+              || (!!presence && !!teamSide?.dissolved);
+            const assigneeOnline = !!presence && !!presence.assigneeId
+              && (presence.assigneeId === teamSide?.myId
+                || presenceOnline(presence.assigneeLastSeen, nowTick));
+            const teamGrey = dissolvedRow
+              || (!!presence && !!presence.assigneeId && !assigneeOnline);
+            const presenceLabel = presence
+              ? (presence.assigneeId
+                ? `${presence.assigneeName} · ${dissolvedRow ? '房间已解散'
+                  : assigneeOnline ? '在线' : '离线'}`
+                : '团队任务 · 未指派')
+              : dissolvedRow ? '团队任务 · 房间已解散' : '';
             return (
               <div
                 key={s.id}
-                className={`sessrow${depth > 0 ? ' child' : ''}${s.id === activeId ? ' active' : ''}${selected.has(s.id) ? ' multi-sel' : ''}${greySessionIds.includes(s.id) ? ' team-grey' : ''}`}
+                className={`sessrow${depth > 0 ? ' child' : ''}${s.id === activeId ? ' active' : ''}${selected.has(s.id) ? ' multi-sel' : ''}${presence || dissolvedRow ? ' team-task' : ''}${teamGrey ? ' team-grey' : ''}`}
                 style={depth > 1 ? { marginLeft: 18 + (depth - 1) * 14 } : undefined}
                 onClick={(e) => {
                   if (e.ctrlKey || e.metaKey || e.shiftKey) {
@@ -358,10 +569,15 @@ export default function Sidebar({
                   if (e.altKey && onAltSelect) onAltSelect(s.id);
                   else onSelect?.(s.id);
                 }}
-                onContextMenu={(e) => onContextMenu?.(s.id, e)}
+                onContextMenu={(e) => {
+                  onContextMenu?.(s.id, e);
+                  openAssignMenu(s.id, e);
+                }}
                 role="button" tabIndex={0}
-                title={s.title || '未命名对话'}
-                aria-label={`对话 ${s.title || '未命名对话'}`}
+                title={presenceLabel
+                  ? `${s.title || '未命名对话'}（${presenceLabel}）`
+                  : s.title || '未命名对话'}
+                aria-label={`对话 ${s.title || '未命名对话'}${presenceLabel ? `，${presenceLabel}` : ''}`}
                 onKeyDown={(e) => {
                   if (e.target !== e.currentTarget) return;
                   if (e.key === 'Enter' || e.key === ' ') {
@@ -378,7 +594,10 @@ export default function Sidebar({
                     onClick={(e) => { e.stopPropagation(); toggleFold(s.id); }}
                   >{folded ? IconChevronR : IconChevronD}</button>
                 )}
-                <b style={kids > 0 ? { paddingLeft: 18 } : undefined}>
+                <b style={{
+                  paddingLeft: kids > 0 ? 18 : undefined,
+                  paddingRight: presence || dissolvedRow ? 34 : undefined,
+                }}>
                   {s.parent && depth === 0 ? `子对话 · ${s.title || '未命名对话'}`
                     : s.title || '未命名对话'}
                   {generatingId === s.id && <span className="fold-count" title="正在生成回复">生成中…</span>}
@@ -390,9 +609,29 @@ export default function Sidebar({
                   )}
                 </b>
                 {/* 列表接口不带内容：加载过的显示真计数，没加载的显示更新时间，不编数字 */}
-                <small style={kids > 0 ? { paddingLeft: 18 } : undefined}>{s.loaded
+                <small style={{
+                  paddingLeft: kids > 0 ? 18 : undefined,
+                  paddingRight: presence || dissolvedRow ? 34 : undefined,
+                }}>{s.loaded
                   ? `${s.messages.length} 条消息 · ${s.nodes.length} 个记忆点`
-                  : fmtDay(s.updated)}</small>
+                  : fmtDay(s.updated)}
+                  {presenceLabel && (
+                    <span className="team-ava-name"> · {presenceLabel}</span>
+                  )}
+                </small>
+                {(presence || dissolvedRow) && (
+                  <span
+                    className={`team-ava${teamGrey ? ' grey' : ''}`}
+                    title={presenceLabel} aria-hidden="true"
+                  >
+                    <span className="team-ava-face">
+                      {presence?.assigneeId
+                        ? presence.assigneeName.slice(0, 1).toUpperCase()
+                        : presence ? '?' : '团'}
+                    </span>
+                    <i className={`team-ava-dot${assigneeOnline && !dissolvedRow ? ' on' : ''}`} />
+                  </span>
+                )}
                 {s.pinned && <span className="pin" title="已置顶">{IconStar}</span>}
               </div>
             );
@@ -400,6 +639,51 @@ export default function Sidebar({
         </div>
       </div>
       </div>
+      )}
+      {assignMenu && (
+        <div
+          className="team-assign-menu" role="menu" aria-label="分配给队员"
+          style={{ left: assignMenu.x, top: assignMenu.y }}
+          onContextMenu={(e) => e.preventDefault()}
+        >
+          <div className="team-assign-head">
+            <b>分配给队员</b>
+            <span>{sessions.find((x) => x.id === assignMenu.sessionId)?.title
+              || '未命名对话'}</span>
+          </div>
+          {teamSide?.dissolved ? (
+            <p className="team-assign-empty">
+              房间已解散，重新开房后再分配</p>
+          ) : assignableMembers().length === 0 ? (
+            <p className="team-assign-empty">
+              暂无队员进房，先在团队页邀请好友</p>
+          ) : assignableMembers().map((m) => {
+            const online = memberOnline(m);
+            const current = teamSide?.taskSessions[assignMenu.sessionId]
+              ?.assigneeId === m.id;
+            return (
+              <button
+                key={m.id} role="menuitem"
+                disabled={!!assignBusyId || current}
+                title={current ? '已分配给这位队员'
+                  : `把这个对话分配给 ${m.name}`}
+                onClick={() => void assignToMember(m)}
+              >
+                <span className="team-ava in-menu" aria-hidden="true">
+                  <span className="team-ava-face">
+                    {m.name.slice(0, 1).toUpperCase()}
+                  </span>
+                  <i className={`team-ava-dot${online ? ' on' : ''}`} />
+                </span>
+                <span className="team-assign-name">{m.name}</span>
+                <span className="team-assign-state">
+                  {assignBusyId === m.id ? '分配中…'
+                    : current ? '当前指派' : online ? '在线' : '离线'}
+                </span>
+              </button>
+            );
+          })}
+        </div>
       )}
       {avaMenu && (
         <>
