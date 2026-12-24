@@ -6,6 +6,8 @@
   "installer": {
     "version": "0.4.16",
     "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.4.16/MemChain_0.4.16_x64-setup.exe",
-    "notes": "0.4.16 团队记忆（含core需装新版）"
+    "notes": "0.4.16 团队记忆预览（含core需装新版）",
+    "sha256": "55e46be927ad260da0aced3d230c50ea961a2674ab298e1a401315a67f6be4fa",
+    "size": 34350485
   }
 }
