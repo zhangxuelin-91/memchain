@@ -1,0 +1,103 @@
+name: sync-release-0.4.8
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+  actions: write
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: sync zip tree to main
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git fetch origin main
+          git reset --hard origin/main
+          mkdir -p /tmp/in /tmp/unz
+          gh release download temp-upload-0.4.8 --pattern "memchain-repo.zip" --dir /tmp/in --clobber
+          unzip -q /tmp/in/memchain-repo.zip -d /tmp/unz
+          SRC=/tmp/unz/memchain
+          if [ ! -d "$SRC" ]; then SRC=$(find /tmp/unz -maxdepth 2 -name package.json -printf '%h\n' | head -1); fi
+          echo "SRC=$SRC"
+          test -f "$SRC/package.json"
+          ls "$SRC" | head -50
+          cat "$SRC/update/manifest.json" || true
+          rsync -a --delete --exclude='.git/' "$SRC"/ ./
+          git add -A
+          git status --short | head -100
+          if git diff --cached --quiet; then echo "no changes"; exit 1; fi
+          git commit -m "0.4.8 记忆团队"
+          git push origin HEAD:main
+  build:
+    needs: sync
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with: { node-version: 24 }
+      - name: download bundled node runtime
+        shell: pwsh
+        run: |
+          $v = "v24.11.0"
+          Invoke-WebRequest "https://nodejs.org/dist/$v/node-$v-win-x64.zip" -OutFile node.zip
+          Expand-Archive node.zip -DestinationPath node-dist
+          New-Item -ItemType Directory -Force src-tauri/node | Out-Null
+          Copy-Item "node-dist/node-$v-win-x64/node.exe" src-tauri/node/node.exe
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            src-tauri -> target
+            . -> target
+      - name: build rust core
+        run: cargo build --release --manifest-path memchain-core/Cargo.toml
+      - name: build react frontend
+        working-directory: app
+        run: |
+          npm install
+          npm run build
+      - run: npm install
+      - run: npm run build
+      - name: release and backfill manifest
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference='Stop'
+          $exe = Get-ChildItem "src-tauri/target/release/bundle/nsis/*-setup.exe" | Select-Object -First 1
+          if (-not $exe) { throw "setup exe not found" }
+          $name = "MemChain_0.4.8_x64-setup.exe"
+          Copy-Item $exe.FullName $name -Force
+          $hash = (Get-FileHash $name -Algorithm SHA256).Hash.ToLower()
+          $size = (Get-Item $name).Length
+          Write-Host "exe=$($exe.Name) sha256=$hash size=$size"
+          $exists = $true
+          gh release view v0.4.8 2>$null
+          if ($LASTEXITCODE -ne 0) { $exists = $false }
+          if ($exists) {
+            gh release upload v0.4.8 $name --clobber
+            gh release edit v0.4.8 --title "忆链 v0.4.8" --notes "0.4.8 记忆团队" --latest
+          } else {
+            gh release create v0.4.8 $name --target main --title "忆链 v0.4.8" --notes "0.4.8 记忆团队" --latest
+          }
+          if ($LASTEXITCODE -ne 0) { throw "release failed" }
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git fetch origin main
+          git checkout -B main origin/main
+          $env:EXE_SHA=$hash; $env:EXE_SIZE=$size
+          python -c "import json,os; p='update/manifest.json'; d=json.load(open(p,encoding='utf-8')); d['version']='0.4.8'; d['notes']='0.4.8 记忆团队'; i=d.get('installer') or {}; i['version']='0.4.8'; i['url']='https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.4.8/MemChain_0.4.8_x64-setup.exe'; i['sha256']=os.environ['EXE_SHA']; i['size']=int(os.environ['EXE_SIZE']); i['notes']='0.4.8 记忆团队'; d['installer']=i; open(p,'w',encoding='utf-8').write(json.dumps(d,ensure_ascii=False,indent=2)+'\n'); print(open(p,encoding='utf-8').read())"
+          git add update/manifest.json
+          if (git diff --cached --quiet) { Write-Host "manifest unchanged" } else { git commit -m "chore: backfill installer sha256 for v0.4.8"; git push origin main }
+          gh release delete temp-upload-0.4.8 --yes --cleanup-tag
+          Write-Host "done sha256=$hash size=$size"
