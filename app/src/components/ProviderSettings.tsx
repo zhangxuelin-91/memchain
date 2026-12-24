@@ -13,6 +13,7 @@ import {
   loadFallbackSlots, loadHealth, saveFallbackSlots,
   type FreeProviderPreset,
 } from '../lib/freeModels';
+import McSelect from './McSelect';
 
 const errText = (e: unknown) =>
   scrubVerbatimText(e instanceof Error ? e.message : String(e));
@@ -815,9 +816,9 @@ export default function ProviderSettings() {
             <div className="mp-grid2">
               <div className="mp-field">
                 <label>提供商{form.editingId ? '（创建后不可改）' : ''}</label>
-                <select
+                <McSelect
                   value={form.pick} disabled={!!form.editingId}
-                  onChange={(e) => {
+                  onChange={(pickValue) => {
                     setShowKey(false);
                     setError(null);
                     // 密钥属于某个提供商：换提供商时清掉已填密钥，
@@ -826,21 +827,19 @@ export default function ProviderSettings() {
                     if (form.apiKey || form.modelsText) {
                       setConn({ text: '已切换提供商，之前填的密钥和模型已清空，填这个提供商的密钥后会自动拉取模型' });
                       lastSig.current = '';
-                      set({ pick: e.target.value, fetched: null, apiKey: '', modelsText: '', baseUrl: '', name: '', freeOnly: false, signupUrl: undefined });
+                      set({ pick: pickValue, fetched: null, apiKey: '', modelsText: '', baseUrl: '', name: '', freeOnly: false, signupUrl: undefined });
                     } else {
                       setConn(null);
                       lastSig.current = '';
-                      set({ pick: e.target.value, fetched: null, modelsText: '', baseUrl: '', name: '', freeOnly: false, signupUrl: undefined });
+                      set({ pick: pickValue, fetched: null, modelsText: '', baseUrl: '', name: '', freeOnly: false, signupUrl: undefined });
                     }
                   }}
-                >
-                  {CATALOG_IDS.map((id) => (
-                    <option key={id} value={id}>
-                      {id}{!form.editingId && s.providers.some((p) => p.id === id)
-                        ? '（已添加）' : ''}
-                    </option>
-                  ))}
-                </select>
+                  options={CATALOG_IDS.map((id) => ({
+                    value: id,
+                    label: id + (!form.editingId && s.providers.some((x) => x.id === id)
+                      ? '（已添加）' : ''),
+                  }))}
+                />
               </div>
               <div className="mp-field">
                 <label>显示名称（留空用 ID）</label>

@@ -17,6 +17,7 @@ import {
 import { useAppStore } from '../store/useAppStore';
 import { IconScope } from './icons';
 import { copyText, useEscape } from '../lib/ui';
+import McSelect from './McSelect';
 
 const errText = (e: unknown) =>
   scrubVerbatimText(e instanceof Error ? e.message : String(e));
@@ -1178,42 +1179,39 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
             <div className="set-group">拆分主对话分派</div>
             <div className="mp-field">
               <label>主对话</label>
-              <select
+              <McSelect
                 aria-label="要拆分的主对话"
                 value={parentSessionId || s.activeId || ''}
-                onChange={(e) => { setParentSessionId(e.target.value); setExistingChildId(''); }}
-              >
-                {s.sessions.filter((x) => !x.archived).map((x) => (
-                  <option key={x.id} value={x.id}>{x.title}</option>
-                ))}
-              </select>
+                onChange={(v) => { setParentSessionId(v); setExistingChildId(''); }}
+                options={s.sessions.filter((x) => !x.archived)
+                  .map((x) => ({ value: x.id, label: x.title }))}
+              />
             </div>
             <div className="mp-field">
               <label>指派给</label>
-              <select
+              <McSelect
                 aria-label="指派给哪位队员"
                 value={assignee}
-                onChange={(e) => setAssignee(e.target.value)}
-              >
-                <option value="">未指派（队员认领）</option>
-                {memberIds.map((m) => (
-                  <option key={m} value={m}>
-                    {displayName(collab.profiles, m)}
-                  </option>
-                ))}
-              </select>
+                onChange={setAssignee}
+                options={[
+                  { value: '', label: '未指派（队员认领）' },
+                  ...memberIds.map((m) => ({
+                    value: m, label: displayName(collab.profiles, m),
+                  })),
+                ]}
+              />
             </div>
             <div className="mp-field">
               <label>把已有子对话分给队友（可选）</label>
-              <select aria-label="已有子对话" value={existingChildId}
-                onChange={(e) => setExistingChildId(e.target.value)}>
-                <option value="">新建子对话分派</option>
-                {s.sessions.filter((x) => x.parent
-                  && x.parent === (parentSessionId || s.activeId))
-                  .map((x) => (
-                    <option key={x.id} value={x.id}>{x.title}</option>
-                  ))}
-              </select>
+              <McSelect aria-label="已有子对话" value={existingChildId}
+                onChange={setExistingChildId}
+                options={[
+                  { value: '', label: '新建子对话分派' },
+                  ...s.sessions.filter((x) => x.parent
+                    && x.parent === (parentSessionId || s.activeId))
+                    .map((x) => ({ value: x.id, label: x.title })),
+                ]}
+              />
             </div>
             <div style={{ display: 'flex', gap: 8, marginTop: 8 }}>
               <input
@@ -1229,18 +1227,17 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
             </div>
             <div className="set-group">队长转让</div>
             <div style={{ display: 'flex', gap: 8 }}>
-              <select
+              <McSelect
                 aria-label="转让给哪位队员" style={{ flex: 1, minWidth: 0 }}
                 value={transferTo}
-                onChange={(e) => setTransferTo(e.target.value)}
-              >
-                <option value="">选一位队员接任队长</option>
-                {memberIds.map((m) => (
-                  <option key={m} value={m}>
-                    {displayName(collab.profiles, m)}
-                  </option>
-                ))}
-              </select>
+                onChange={setTransferTo}
+                options={[
+                  { value: '', label: '选一位队员接任队长' },
+                  ...memberIds.map((m) => ({
+                    value: m, label: displayName(collab.profiles, m),
+                  })),
+                ]}
+              />
               <button
                 className="btn-line" disabled={busy || !transferTo}
                 onClick={() => void run(transferCaptain, '转让中…')}

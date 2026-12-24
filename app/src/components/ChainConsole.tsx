@@ -8,6 +8,7 @@ import {
 } from '../lib/types';
 import { IconChain, IconClose, IconScope } from './icons';
 import { useEscape } from '../lib/ui';
+import McSelect from './McSelect';
 
 /** 图例横排：与节点 9 色一一对应 */
 export function KindLegend() {
@@ -269,20 +270,19 @@ export function SemanticEditBox({
           ? <> · 当前选中「{selectedTitle}」</>
           : <> · 未选中节点，先点一个节点更准</>}
       </div>
-      <select
+      <McSelect
         title="选择模型做语义修改" value={modelId} disabled={disabled || busy}
-        onChange={(e) => setModelId(e.target.value)}
-      >
-        <option value="__local__">本地规则（不用模型）</option>
-        {modelId && !models.some((m) => m.id === modelId) && (
-          <option value={modelId}>{modelId}（已不可用，换一个）</option>
-        )}
-        {models.map((m) => (
-          <option key={m.id} value={m.id}>
-            {m.provider ? `${m.provider} · ` : ''}{m.name}
-          </option>
-        ))}
-      </select>
+        onChange={setModelId}
+        options={[
+          { value: '__local__', label: '本地规则（不用模型）' },
+          ...(modelId && !models.some((m) => m.id === modelId)
+            ? [{ value: modelId, label: `${modelId}（已不可用，换一个）` }] : []),
+          ...models.map((m) => ({
+            value: m.id,
+            label: `${m.provider ? `${m.provider} · ` : ''}${m.name}`,
+          })),
+        ]}
+      />
       <input
         placeholder="选中节点后输入指令，如：把预算改成 3000 元 / 补充：已验证通过"
         value={text} disabled={disabled || busy}
@@ -1216,15 +1216,16 @@ export function GraphCanvas({
       onPointerUp={onPointerUp} onPointerCancel={onPointerUp}
     >
       <div id="graphTools">
-        <select
+        <McSelect
           value={layoutMode} aria-label="布局方式" title="布局方式（Dagre 为分层布局）"
-          onChange={(e) => setLayoutMode(e.target.value as LayoutMode)}
-        >
-          <option value="dagre-tb">Dagre ↓</option>
-          <option value="dagre-lr">Dagre →</option>
-          <option value="tree-lr">横向树</option>
-          <option value="tree-tb">纵向树</option>
-        </select>
+          onChange={(v) => setLayoutMode(v as LayoutMode)}
+          options={[
+            { value: 'dagre-tb', label: 'Dagre ↓' },
+            { value: 'dagre-lr', label: 'Dagre →' },
+            { value: 'tree-lr', label: '横向树' },
+            { value: 'tree-tb', label: '纵向树' },
+          ]}
+        />
         <button
           className={`chip-btn${autoFit ? ' on' : ''}`} aria-pressed={autoFit}
           title={autoFit
@@ -1834,15 +1835,15 @@ export default function ChainConsole(p: ChainConsoleProps) {
                         onChange={(e) => setEdit({ ...editState, body: e.target.value })}
                       />
                       <label>类型</label>
-                      <select
+                      <McSelect
                         className="model-sel" value={editState.kind}
-                        onChange={(e) => setEdit({ ...editState, kind: e.target.value })}
-                      >
-                        {!KIND_OPTIONS.includes(editState.kind) && (
-                          <option value={editState.kind}>{editState.kind}</option>
-                        )}
-                        {KIND_OPTIONS.map((k) => <option key={k} value={k}>{k}</option>)}
-                      </select>
+                        onChange={(v) => setEdit({ ...editState, kind: v })}
+                        options={[
+                          ...(!KIND_OPTIONS.includes(editState.kind)
+                            ? [{ value: editState.kind, label: editState.kind }] : []),
+                          ...KIND_OPTIONS.map((k) => ({ value: k, label: k })),
+                        ]}
+                      />
                     </div>
                     <div className="kv"><span>来源</span><b>{sel.source || sel.kind}</b></div>
                     <div className="kv">

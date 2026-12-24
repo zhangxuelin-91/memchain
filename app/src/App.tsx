@@ -28,6 +28,7 @@ import AccountSettings from './components/AccountSettings';
 import PluginsPanel from './components/PluginsPanel';
 import TopSearch from './components/TopSearch';
 import TeamPanel from './components/TeamPanel';
+import McSelect from './components/McSelect';
 import MultiPanel from './components/MultiPanel';
 import DomainOnboarding, { DomainGrid } from './components/DomainPicker';
 import { domainName } from './lib/domains';
@@ -371,11 +372,10 @@ function UpdateRows() {
       )}
       <div className="set-row">
         <div className="info"><b>更新通道</b><p>调试：10 秒轮询实时更新；正式：30 分钟轮询</p></div>
-        <select
+        <McSelect
           className="model-sel" aria-label="更新通道" value={channel} disabled={channelBusy}
-          onChange={(e) => {
+          onChange={(next) => {
             const prev = channel;
-            const next = e.target.value;
             setChannel(next);
             setChannelBusy(true);
             api.setUpdateChannel({ channel: next })
@@ -391,10 +391,11 @@ function UpdateRows() {
               })
               .finally(() => setChannelBusy(false));
           }}
-        >
-          <option value="stable">正式通道</option>
-          <option value="debug">调试通道</option>
-        </select>
+          options={[
+            { value: 'stable', label: '正式通道' },
+            { value: 'debug', label: '调试通道' },
+          ]}
+        />
       </div>
       <div className="set-row">
         <div className="info"><b>GitHub 更新源</b><p>默认 zhangxuelin-91/memchain，可改</p></div>
@@ -865,11 +866,13 @@ export default function App() {
         <div className="set-group">常规</div>
         <div className="set-row">
           <div className="info"><b>发送快捷键</b><p>输入框内立即生效</p></div>
-          <select className="model-sel" aria-label="发送快捷键" value={s.prefs.sendKey}
-            onChange={(e) => s.setPref('sendKey', e.target.value as 'enter' | 'ctrl-enter')}>
-            <option value="enter">Enter 发送</option>
-            <option value="ctrl-enter">Ctrl+Enter 发送</option>
-          </select>
+          <McSelect className="model-sel" aria-label="发送快捷键" value={s.prefs.sendKey}
+            onChange={(v) => s.setPref('sendKey', v as 'enter' | 'ctrl-enter')}
+            options={[
+              { value: 'enter', label: 'Enter 发送' },
+              { value: 'ctrl-enter', label: 'Ctrl+Enter 发送' },
+            ]}
+          />
         </div>
         <div className="set-group">快捷键</div>
         <p className="mp-intro" style={{ lineHeight: 1.9 }}>
@@ -909,26 +912,29 @@ export default function App() {
         <div className="set-group">沙箱与审批</div>
         <div className="set-row">
           <div className="info"><b>沙箱模式</b><p>决定能碰哪里，与上方三档一一对应</p></div>
-          <select className="model-sel" aria-label="沙箱模式"
+          <McSelect className="model-sel" aria-label="沙箱模式"
             value={s.permission === 'view' ? 'read-only'
               : s.permission === 'full' ? 'danger-full-access' : 'workspace-write'}
-            onChange={(e) => {
-              const v = e.target.value;
+            onChange={(v) => {
               if (v === 'danger-full-access' && s.permission !== 'full') setConfirmFull(true);
               else s.setPermission(v === 'read-only' ? 'view' : 'workspace');
-            }}>
-            <option value="read-only">只读</option>
-            <option value="workspace-write">工作区可写</option>
-            <option value="danger-full-access">完全访问</option>
-          </select>
+            }}
+            options={[
+              { value: 'read-only', label: '只读' },
+              { value: 'workspace-write', label: '工作区可写' },
+              { value: 'danger-full-access', label: '完全访问' },
+            ]}
+          />
         </div>
         <div className="set-row">
           <div className="info"><b>审批策略</b><p>危险动作前询问，或从不询问（偏好存本机）</p></div>
-          <select className="model-sel" aria-label="审批策略" value={s.prefs.approval}
-            onChange={(e) => s.setPref('approval', e.target.value as 'ask' | 'never')}>
-            <option value="ask">询问</option>
-            <option value="never">从不询问</option>
-          </select>
+          <McSelect className="model-sel" aria-label="审批策略" value={s.prefs.approval}
+            onChange={(v) => s.setPref('approval', v as 'ask' | 'never')}
+            options={[
+              { value: 'ask', label: '询问' },
+              { value: 'never', label: '从不询问' },
+            ]}
+          />
         </div>
         <p style={{ color: 'var(--muted)', fontSize: 12, lineHeight: 1.7 }}>
           当前组合：{s.permission === 'view' ? '只读预设'

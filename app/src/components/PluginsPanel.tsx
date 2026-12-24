@@ -18,6 +18,7 @@ import { useActiveSession, useAppStore } from '../store/useAppStore';
 import { useDeliverables } from './Deliverables';
 import { DomainGrid } from './DomainPicker';
 import MultiPanel from './MultiPanel';
+import McSelect from './McSelect';
 import PluginClientView from './PluginClientView';
 import {
   IconBot, IconChain, IconChevronD, IconChevronR, IconChevronU, IconClose,
@@ -1124,17 +1125,15 @@ function PluginProfileSection({ plugins }: { plugins: PluginInfo[] | null }) {
                 <label>把已安装插件加入 profile</label>
                 {addable.length > 0 ? (
                   <div style={{ display: 'flex', gap: 8 }}>
-                    <select
+                    <McSelect
                       style={{ flex: 1, minWidth: 0, width: 'auto' }}
                       value={pick || addable[0].name} disabled={busy}
-                      onChange={(e) => setPick(e.target.value)}
-                    >
-                      {addable.map((p) => (
-                        <option key={p.name} value={p.name}>
-                          {p.name}{p.version ? ` v${p.version}` : ''}
-                        </option>
-                      ))}
-                    </select>
+                      onChange={setPick}
+                      options={addable.map((p) => ({
+                        value: p.name,
+                        label: `${p.name}${p.version ? ` v${p.version}` : ''}`,
+                      }))}
+                    />
                     <button className="btn-line" disabled={busy} onClick={addBundle}>
                       加入
                     </button>

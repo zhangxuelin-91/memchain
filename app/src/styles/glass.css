@@ -285,3 +285,77 @@ html[data-theme="dark"] .ctxbar{background:linear-gradient(165deg,
   border-width:1px;background-clip:padding-box}
 /* 对话无头像无标注后，气泡间距收紧 */
 .msg{margin-bottom:14px}
+
+/* ---------- 0.3.81 去边缘白虚化/自绘下拉/去分割条 ----------
+ * Avery 三截图：①边缘白色虚化——0.3.78 环境白光晕 55% + 面板
+ * 白渐变 34% + glass-hi 65% 叠出白雾边；收回克制：光晕只留
+ * 极淡灰、渐变 ≤10%、高光 28%、投影缩小，边缘回归 1px 清晰线。
+ * ②原生 select 下拉不符合设计——全换 McSelect 自绘黑白磨砂菜单。
+ * ③左右调节分割条去除——8px 全高 hover 条与控制台 1px 线都
+ * 不再显示，只留不可见拖拽热区（功能在、条不在）。 */
+:root{--glass-hi:color-mix(in srgb,#fff 28%,transparent);
+  --glass-shadow:0 10px 30px rgba(16,16,19,.10),0 2px 8px rgba(16,16,19,.05)}
+body{background:
+  radial-gradient(900px 600px at 10% -12%,color-mix(in srgb,var(--ink) 5%,transparent),transparent 60%),
+  radial-gradient(820px 560px at 106% 112%,color-mix(in srgb,var(--ink) 4%,transparent),transparent 60%),
+  var(--bg)}
+html[data-theme="dark"] body{background:
+  radial-gradient(900px 600px at 10% -12%,color-mix(in srgb,#fff 5%,transparent),transparent 60%),
+  radial-gradient(820px 560px at 106% 112%,color-mix(in srgb,#fff 4%,transparent),transparent 60%),
+  var(--bg)}
+#left,#right,header{background:linear-gradient(160deg,
+  color-mix(in srgb,#fff 10%,transparent),transparent 40%),var(--glass);
+  box-shadow:0 4px 18px rgba(16,16,19,.06),inset 0 1px 0 var(--glass-hi)}
+html[data-theme="dark"] #left,html[data-theme="dark"] #right,
+html[data-theme="dark"] header{background:linear-gradient(160deg,
+  color-mix(in srgb,#fff 4%,transparent),transparent 40%),var(--glass);
+  box-shadow:0 4px 18px rgba(0,0,0,.35),inset 0 1px 0 var(--glass-hi)}
+.ctxbar{background:linear-gradient(160deg,
+  color-mix(in srgb,#fff 10%,transparent),transparent 42%),var(--glass);
+  box-shadow:0 3px 14px rgba(16,16,19,.05),inset 0 1px 0 var(--glass-hi)}
+.composer .box,.composer-box{background:linear-gradient(165deg,
+  color-mix(in srgb,#fff 12%,transparent),transparent 44%),var(--glass-strong)!important}
+.msg .bubble,.bubble{background:linear-gradient(160deg,
+  color-mix(in srgb,#fff 8%,transparent),transparent 45%),var(--glass-chip)}
+/* 分割条去除：不可见热区，hover/拖动都不显形 */
+.resize-h{width:6px;background:transparent!important}
+.resize-h:hover,.resize-h.drag{background:transparent!important}
+#panelResizer{width:6px}
+#panelResizer i{display:none}
+/* 自绘下拉 McSelect */
+.mc-select{display:inline-flex;align-items:center;gap:8px;justify-content:space-between;
+  padding:9px 12px;border:1.5px solid var(--glass-line);border-radius:12px;
+  background:var(--glass-chip);color:var(--ink);font:inherit;font-size:13px;
+  cursor:pointer;text-align:left;min-width:0;max-width:100%;
+  -webkit-backdrop-filter:blur(12px) saturate(1.4);backdrop-filter:blur(12px) saturate(1.4);
+  box-shadow:inset 0 1px 0 var(--glass-hi);transition:border-color .15s,background .15s}
+.mc-select:hover:not(:disabled){background:var(--glass-strong)}
+.mc-select.open{border-color:color-mix(in srgb,var(--ink) 45%,transparent)}
+.mc-select:disabled{opacity:.45;cursor:not-allowed}
+.mc-select-label{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.mc-select-chev{flex:none;color:var(--muted);transition:transform .18s}
+.mc-select.open .mc-select-chev{transform:rotate(180deg)}
+.mc-select.model-sel{padding:7px 12px;border-radius:99px;font-size:12.5px;
+  font-weight:650;max-width:190px}
+.mp-field .mc-select{width:100%;padding:11px 13px;border-radius:10px;font-size:13.5px}
+.mp-page .mp-field .mc-select{padding:9px 11px;font-size:13px;border-radius:9px}
+.model-cfg .mc-select{width:100%;padding:8px 10px;border-radius:8px;font-size:12.5px}
+#graphTools .mc-select{height:34px;padding:0 10px;border-radius:10px;font-size:12.5px}
+.graph-composer .mc-select{flex:1 1 100%;min-width:0;padding:10px;border-radius:11px}
+#graphSide .node-edit .mc-select{max-width:100%}
+.mc-select-menu{position:fixed;z-index:20000;overflow-y:auto;overscroll-behavior:contain;
+  padding:6px;border-radius:16px;border:1px solid var(--glass-line);
+  background:var(--glass-strong);
+  -webkit-backdrop-filter:blur(24px) saturate(1.6);backdrop-filter:blur(24px) saturate(1.6);
+  box-shadow:var(--glass-shadow),inset 0 1px 0 var(--glass-hi);
+  animation:mc-sel-in .14s ease-out}
+@keyframes mc-sel-in{from{opacity:0;transform:translateY(-3px)}to{opacity:1;transform:none}}
+.mc-opt{display:flex;align-items:center;gap:8px;width:100%;padding:9px 11px;
+  border:none;border-radius:10px;background:transparent;color:var(--ink);
+  font:inherit;font-size:13px;cursor:pointer;text-align:left}
+.mc-opt-label{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.mc-opt.active{background:color-mix(in srgb,var(--ink) 8%,transparent)}
+.mc-opt.sel{background:var(--ink);color:var(--on-accent);font-weight:650}
+.mc-opt.sel.active{background:var(--ink)}
+.mc-opt:disabled{opacity:.4;cursor:not-allowed}
+.mc-opt-empty{padding:10px 11px;font-size:13px;color:var(--muted)}

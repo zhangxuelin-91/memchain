@@ -3,6 +3,7 @@
 // 走多智能体：副智能体商讨/分方向，主智能体汇总结论。
 // 商讨按情况进行、不按轮数：到设定时长或各方收敛提前停。
 import { useAppStore } from '../store/useAppStore';
+import McSelect from './McSelect';
 
 const ROLES = ['主智能体', '副智能体 1', '副智能体 2'];
 const ROLE_DESC = [
@@ -89,28 +90,25 @@ export default function MultiPanel() {
       {ROLES.map((role, i) => (
         <div className="mp-field" key={role} style={{ marginTop: 14 }}>
           <label>{role} · {ROLE_DESC[i]}</label>
-          <select
+          <McSelect
             aria-label={`${role}模型`}
             value={multi.slots[i]} disabled={s.models.length === 0}
-            onChange={(e) => setSlot(i, e.target.value)}
-          >
-            <option value="">{i === 0 ? '未选（必填）' : '未选（可不配）'}</option>
-            {s.models.map((m) => (
-              <option
-                key={m.id} value={m.id}
-                disabled={multi.slots.some((x, j) => j !== i && x === m.id)}
-              >
-                {m.provider ? `${m.provider} · ` : ''}{m.name}
-                {multi.slots.some((x, j) => j !== i && x === m.id)
-                  ? '（已配给其他智能体）' : ''}
-              </option>
-            ))}
-            {multi.slots[i] && !s.models.some((m) => m.id === multi.slots[i]) && (
-              <option value={multi.slots[i]}>
-                {multi.slots[i]}（提供商已删除，重新选）
-              </option>
-            )}
-          </select>
+            onChange={(v) => setSlot(i, v)}
+            options={[
+              { value: '', label: i === 0 ? '未选（必填）' : '未选（可不配）' },
+              ...s.models.map((m) => {
+                const taken = multi.slots.some((x, j) => j !== i && x === m.id);
+                return {
+                  value: m.id, disabled: taken,
+                  label: `${m.provider ? `${m.provider} · ` : ''}${m.name}`
+                    + (taken ? '（已配给其他智能体）' : ''),
+                };
+              }),
+              ...(multi.slots[i] && !s.models.some((m) => m.id === multi.slots[i])
+                ? [{ value: multi.slots[i], label: `${multi.slots[i]}（提供商已删除，重新选）` }]
+                : []),
+            ]}
+          />
         </div>
       ))}
       <div className="mp-field">
