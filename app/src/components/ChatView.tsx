@@ -116,26 +116,32 @@ function parseAsk(text: string): { clean: string; asks: AskQ[]; notes: string[] 
   return { clean: clean.trim(), asks, notes };
 }
 function MessageBody({ text, onAsk, busy, askEnabled = false,
-  expired = false, created, historyAnswer = null }: {
+  expired = false, identity = '', streaming = false,
+  historyAnswer = null }: {
   text: string; onAsk?: (a: string) => Promise<boolean>; busy?: boolean;
   /** 仅 assistant 消息解析 ask 卡 */
   askEnabled?: boolean;
   /** 被后续对话越过且未答的旧询问卡：已过期，不可再提交 */
   expired?: boolean;
-  /** 消息落库时间，ask 落库键的一部分 */
-  created?: number;
+  /** 消息身份（sessionId+下标+落库时间），ask 落库键的一部分 */
+  identity?: string;
+  /** 本条正在流式生成：未闭合的 ask 块先隐藏，不裸露半截 JSON */
+  streaming?: boolean;
   /** 后续用户消息里查到的已答选择（已答判定真源） */
   historyAnswer?: {
     picked: Record<number, string[]>;
     custom: Record<number, string>;
   } | null;
 }) {
+  const shownText = stripAskData(
+    streaming ? stripUnclosedAsk(text) : text);
   const { clean, asks, notes } = askEnabled
-    ? parseAsk(text) : { clean: text, asks: [] as AskQ[], notes: [] as string[] };
+    ? parseAsk(shownText)
+    : { clean: shownText, asks: [] as AskQ[], notes: [] as string[] };
   // AI 中途询问：多题整卡一次合并提交（逐题发送会在生成中丢答案）；
   // 选项可多选组合+自定义补充；发送被受理才锁定，被拒可重答。
   // 初值优先级：历史已答（落库消息）> 本机落库选中态 > 空。
-  const askKey = asks.length ? askKeyOf(asks, created) : '';
+  const askKey = asks.length ? askKeyOf(asks, identity) : '';
   const [saved] = useState(() => (askKey ? loadAskSaved(askKey) : null));
   const sanitize = (
     v: Record<number, string[]> | undefined,
@@ -165,7 +171,7 @@ function MessageBody({ text, onAsk, busy, askEnabled = false,
     if (!ready || locked || busy || submitting) return;
     setSubmitting(true);
     try {
-      const msg = asks.map((a, i) => `${a.q} —— 我选：${partsOf(i).join('、')}`).join('\n');
+      const msg = encodeAskAnswer(asks, picked, custom);
       if (await onAsk?.(msg)) setAnswered(true);
     } finally { setSubmitting(false); }
   };
@@ -227,8 +233,9 @@ function MessageBody({ text, onAsk, busy, askEnabled = false,
 
 // ask 选中态落库（本机 localStorage）：旧版只在组件 state，
 // 切会话/刷新/窗口外重挂载后选择与已答标记全丢，旧卡只剩
-// 「已过期」。键 = 消息时间 + 题目内容哈希，同题不同消息
-// 不串；条目封顶 200 条按时间淘汰，坏数据直接忽略。
+// 「已过期」。键 = 消息身份（含 sessionId）+ 题目内容哈希，
+// 同题不同消息/不同对话不串；条目封顶 200 条按时间淘汰，
+// 坏数据直接忽略。
 interface AskSaved {
   picked: Record<number, string[]>;
   custom: Record<number, string>;
@@ -236,11 +243,13 @@ interface AskSaved {
   at: number;
 }
 const ASK_STORE_KEY = 'memchain-ask-state-v1';
-function askKeyOf(asks: AskQ[], created?: number): string {
+function askKeyOf(asks: AskQ[], identity: string): string {
   const raw = asks.map((a) => `${a.q}\u0000${a.options.join('\u0001')}`).join('\u0002');
   let h = 5381;
   for (let i = 0; i < raw.length; i++) h = ((h << 5) + h + raw.charCodeAt(i)) >>> 0;
-  return `${created ?? 0}:${h.toString(36)}:${asks.length}`;
+  // 身份含 sessionId：旧键只有落库时间+内容哈希，两个对话里
+  // 同一时刻同题的选中态会串（0.4.13）。
+  return `${identity}:${h.toString(36)}:${asks.length}`;
 }
 function loadAskSaved(key: string): AskSaved | null {
   try {
@@ -265,20 +274,110 @@ function saveAskSaved(key: string, v: AskSaved) {
 /** 已答判定真源 = 后续用户消息里的答案行（落库消息本身），
  * 不是「不是最后一条就过期」：答过的是已答并回填选择，
  * 没答又被后续对话越过的才是过期。 */
+// ask 答案结构化编码（0.4.13）：展示行保持「题面 —— 我选：A、B」
+// 不变，末尾附一行 base64url(JSON) 数据行作回填真源。旧版只靠
+// 展示行反解：选项含「、」会被拆错、题面含换行找不到行、同
+// 题面两题串成一份、补充含换行被截断。数据行在展示层被摘掉
+// （stripAskData），用户看到的答案消息与旧版一字不差；模型
+// 读到的是展示行+结构化数据。旧消息无数据行走旧反解兜底。
+const ASK_DATA_RE = /\n?【询问答案数据：([A-Za-z0-9_-]+)】/g;
+function stripAskData(text: string): string {
+  return text.replace(ASK_DATA_RE, '');
+}
+function encodeAskAnswer(
+  asks: AskQ[], picked: Record<number, string[]>,
+  custom: Record<number, string>,
+): string {
+  const lines = asks.map((a, i) => {
+    const parts = [...(picked[i] ?? []),
+      (custom[i] ?? '').trim()].filter(Boolean);
+    return `${a.q} —— 我选：${parts.join('、')}`;
+  }).join('\n');
+  const data = {
+    v: 1,
+    answers: asks.map((a, i) => ({
+      q: a.q, picked: picked[i] ?? [],
+      custom: (custom[i] ?? '').trim(),
+    })),
+  };
+  const bytes = new TextEncoder().encode(JSON.stringify(data));
+  let bin = '';
+  bytes.forEach((b) => { bin += String.fromCharCode(b); });
+  const b64 = btoa(bin).replace(/\+/g, '-').replace(/\//g, '_')
+    .replace(/=+$/, '');
+  return `${lines}\n【询问答案数据：${b64}】`;
+}
+function decodeAskAnswer(text: string): {
+  q: string; picked: string[]; custom: string;
+}[] | null {
+  const m = [...text.matchAll(ASK_DATA_RE)].pop();
+  if (!m) return null;
+  try {
+    const b64 = m[1].replace(/-/g, '+').replace(/_/g, '/');
+    const bin = atob(b64 + '='.repeat((4 - b64.length % 4) % 4));
+    const bytes = Uint8Array.from(bin, (c) => c.charCodeAt(0));
+    const d = JSON.parse(new TextDecoder().decode(bytes)) as {
+      answers?: unknown;
+    };
+    if (!Array.isArray(d.answers)) return null;
+    const out: { q: string; picked: string[]; custom: string }[] = [];
+    for (const x of d.answers) {
+      const a = x as { q?: unknown; picked?: unknown; custom?: unknown };
+      if (typeof a?.q !== 'string' || !Array.isArray(a.picked)) return null;
+      out.push({
+        q: a.q,
+        picked: a.picked.filter(
+          (o): o is string => typeof o === 'string'),
+        custom: typeof a.custom === 'string' ? a.custom : '',
+      });
+    }
+    return out;
+  } catch { return null; }
+}
+/** 流式未闭合 ask 隐藏：最后一个 ```ask 没有闭合 ``` 时，
+ * 从它起整段先不显示（半截 JSON 裸露），闭合后整卡出现。 */
+function stripUnclosedAsk(text: string): string {
+  const at = text.lastIndexOf('```ask');
+  if (at < 0) return text;
+  const rest = text.slice(at + 6);
+  return rest.includes('```') ? text : text.slice(0, at).trimEnd();
+}
 function answeredFromHistory(
   asks: AskQ[], later: Message[],
 ): { picked: Record<number, string[]>; custom: Record<number, string> } | null {
   for (const m of later) {
     if (m.role !== 'user') continue;
+    // 结构化数据行优先：按题序对位，同题面两题各归各份
+    const structured = decodeAskAnswer(m.text);
+    if (structured) {
+      if (structured.length === asks.length && asks.length > 0
+        && structured.every((a, i) => a.q === asks[i].q)) {
+        const picked: Record<number, string[]> = {};
+        const custom: Record<number, string> = {};
+        structured.forEach((a, i) => {
+          picked[i] = a.picked.filter((x) => asks[i].options.includes(x));
+          const extra = a.picked.filter(
+            (x) => !asks[i].options.includes(x));
+          const allCustom = [...extra, a.custom].filter(Boolean);
+          if (allCustom.length) custom[i] = allCustom.join('、');
+        });
+        return { picked, custom };
+      }
+      continue; // 是别的询问卡的答案，不拿展示行误认
+    }
+    // 旧格式兜底：按行顺序消费，同题面两题依次取两行
+    const lines = m.text.split('\n');
+    const used = new Set<number>();
     const picked: Record<number, string[]> = {};
     const custom: Record<number, string> = {};
     let hit = 0;
     asks.forEach((a, i) => {
-      const line = m.text.split('\n').find(
-        (l) => l.startsWith(`${a.q} —— 我选：`));
-      if (!line) return;
+      const li = lines.findIndex((l, j) => !used.has(j)
+        && l.startsWith(`${a.q} —— 我选：`));
+      if (li < 0) return;
+      used.add(li);
       hit += 1;
-      const parts = line.slice(a.q.length + 7).split('、')
+      const parts = lines[li].slice(a.q.length + 7).split('、')
         .map((x) => x.trim()).filter(Boolean);
       picked[i] = parts.filter((x) => a.options.includes(x));
       const extra = parts.filter((x) => !a.options.includes(x));
@@ -291,7 +390,7 @@ function answeredFromHistory(
 
 /** 目录条目文案：去掉附件/引用标记，只留用户原话首行（截断靠 CSS 省略号） */
 function turnLabel(text: string): string {
-  const clean = text
+  const clean = stripAskData(text)
     .replace(/【(?:附件|引用|图片附件)[^】]*】/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
@@ -300,6 +399,10 @@ function turnLabel(text: string): string {
 
 export interface ChatViewProps {
   messages: Message[];
+  /** 当前对话 id，ask 身份/落库键的一部分 */
+  sessionId?: string | null;
+  /** 全局生成中（任一对话）：ask 提交禁用，typing 只管本对话打字点 */
+  busy?: boolean;
   /** SLC 三级占比 0..1 与文案，如 ctxLabel="0 / 1M"（真数据由 /api/memory/slc 换算） */
   ctx?: { l1: number; l2: number; l3: number; label: string };
   typing?: boolean;
@@ -307,7 +410,7 @@ export interface ChatViewProps {
   onAsk?: (answer: string) => Promise<boolean>;
 }
 
-export default function ChatView({ messages, ctx, typing = false, onMessageAction, onAsk }: ChatViewProps) {
+export default function ChatView({ messages, sessionId = null, busy, ctx, typing = false, onMessageAction, onAsk }: ChatViewProps) {
   const pct = (v: number) => `${Math.max(0, Math.min(1, v)) * 100}%`;
   const [showCount, setShowCount] = useState(120);
   const streamRef = useRef<HTMLDivElement>(null);
@@ -459,13 +562,18 @@ export default function ChatView({ messages, ctx, typing = false, onMessageActio
                     const historyAnswer = asks.length
                       ? answeredFromHistory(asks, messages.slice(i + 1))
                       : null;
+                    // key 用消息身份不用 ask 内容：流式中题目
+                    // 逐字变化时旧 key 跟着变、整卡重挂载丢选中态
+                    const identity = `${sessionId ?? ''}:${i}:${m.created ?? ''}`;
                     return (
                       <MessageBody
-                        key={asks.length
-                          ? askKeyOf(asks, m.created) : i}
-                        text={m.text} busy={typing}
+                        key={identity}
+                        text={m.text} busy={busy ?? typing}
                         askEnabled={m.role === 'assistant'}
-                        created={m.created}
+                        identity={identity}
+                        streaming={typing
+                          && i === messages.length - 1
+                          && m.role === 'assistant'}
                         historyAnswer={historyAnswer}
                         expired={asks.length > 0 && !historyAnswer
                           && i !== messages.length - 1}

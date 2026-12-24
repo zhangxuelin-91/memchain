@@ -6,8 +6,10 @@ import { createPortal } from 'react-dom';
 import * as api from '../lib/api';
 import { fmtSize } from '../lib/compose';
 import {
-  canonicalPathKey, deliverablesOf, hasDeliverableExt,
-  mergeDeliverables, subtreeIds, type Deliverable,
+  ARCHIVE_EXTS, AUDIO_EXTS, canonicalPathKey, deliverablesOf,
+  DOC_EXTS, FRAME_EXTS, hasDeliverableExt, IMG_EXTS, META_EXTS,
+  mergeDeliverables, subtreeIds, TEXT_EXTS, VIDEO_EXTS,
+  type Deliverable,
 } from '../lib/deliverables';
 import { scrubVerbatimText } from '../lib/paths';
 import type { Message } from '../lib/types';
@@ -28,6 +30,20 @@ function parentDir(path: string, fallback: string): string {
   if (cut === 2 && path[1] === ':') return path.slice(0, 3);
   return path.slice(0, cut);
 }
+
+const isAbsolutePath = (path: string) =>
+  /^([A-Za-z]:[\\/]|\\\\|\/|~[\\/])/.test(path);
+
+/** 相对交付路径按本对话 workPath 解析（0.4.13）：消息里的
+ * out/a.pdf、裸名 a.pdf 指的是工作路径下的文件，旧版 fileMeta
+ * 与读取都按全局工作区根解析，workPath 非根时签名查错文件、
+ * 预览读错/读不到。绝对/盘符/~/UNC 路径原样。 */
+function resolvePath(path: string, workPath: string): string {
+  if (!workPath || isAbsolutePath(path)) return path;
+  return joinPath(workPath, path.replace(/^\.\//, ''));
+}
+const parentDirOf = (path: string, workPath: string) =>
+  parentDir(resolvePath(path, workPath), workPath);
 
 // 扫描跳过的过程目录：依赖/构建/版本库/附件不是交付产物
 const SCAN_SKIP_DIRS = new Set([
@@ -99,8 +115,11 @@ export function useDeliverables(): Deliverable[] {
   const s = useAppStore();
   const session = useActiveSession();
   const [extra, setExtra] = useState<Deliverable[]>([]);
-  const [childMsgs, setChildMsgs] =
-    useState<Record<string, Message[]>>({});
+  // 子对话消息缓存带版本（拉取时该子对话的 updated）：子对话
+  // 后续有新回复时 updated 变大，缓存失效重拉，旧版拉过一次
+  // 永不更新、子对话新交付文件永远不出卡（0.4.13）。
+  const [childMsgs, setChildMsgs] = useState<
+    Record<string, { msgs: Message[]; updated: number }>>({});
   const [verified, setVerified] = useState<{
     key: string; keep: Set<string>;
     meta: Map<string, { size: number; mtime: number }>;
@@ -116,20 +135,32 @@ export function useDeliverables(): Deliverable[] {
   // 只存本地不写 store，拉不到的跳过不报错打扰。
   const needChild = s.sessions
     .filter((x) => x.id !== rootId && subtree.includes(x.id)
-      && !x.loaded && x.messages.length === 0 && !childMsgs[x.id])
-    .map((x) => x.id).slice(0, 20);
-  const needKey = needChild.join('|');
+      && !x.loaded && x.messages.length === 0
+      && (childMsgs[x.id]?.updated ?? -1) < (x.updated || 0))
+    .map((x) => ({ id: x.id, updated: x.updated || 0 })).slice(0, 20);
+  const needKey = needChild.map((x) => `${x.id}@${x.updated}`).join('|');
   useEffect(() => {
     if (!needKey || s.conn !== 'online') return;
     let alive = true;
-    Promise.allSettled(needKey.split('|').map(async (id) => ({
-      id, messages: await api.listMessages(id),
+    const wanted = needKey.split('|').map((t) => {
+      const at = t.lastIndexOf('@');
+      return { id: t.slice(0, at), updated: Number(t.slice(at + 1)) || 0 };
+    });
+    Promise.allSettled(wanted.map(async ({ id, updated }) => ({
+      id, updated, messages: await api.listMessages(id),
     }))).then((rs) => {
       if (!alive) return;
       setChildMsgs((prev) => {
         const next = { ...prev };
         for (const r of rs) {
-          if (r.status === 'fulfilled') next[r.value.id] = r.value.messages;
+          if (r.status !== 'fulfilled') continue;
+          // 版本记请求发出时的 updated：拉取期间子对话又更新
+          // 的话下一轮 needChild 仍命中、自动再拉，不吞新消息。
+          if ((next[r.value.id]?.updated ?? -1) <= r.value.updated) {
+            next[r.value.id] = {
+              msgs: r.value.messages, updated: r.value.updated,
+            };
+          }
         }
         return next;
       });
@@ -157,8 +188,11 @@ export function useDeliverables(): Deliverable[] {
     // msgCount 变化（新回复交付文件）时重扫
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [rootId, created, workPath, s.conn, msgCount]);
-  const effective = s.sessions.map((x) => (childMsgs[x.id]
-    ? { ...x, messages: childMsgs[x.id] } : x));
+  // store 里已加载的消息是真源，缓存只补未加载的子对话，
+  // 不许旧缓存盖掉后来加载到的新消息。
+  const effective = s.sessions.map((x) => (!x.loaded
+    && x.messages.length === 0 && childMsgs[x.id]
+    ? { ...x, messages: childMsgs[x.id].msgs } : x));
   const baseAll = deliverablesOf(effective, rootId);
   const baseKey = baseAll.map((d) => canonicalPathKey(d.path)).join('|');
   // 存在校验：按父目录批量列（≤16 个目录），列得清且文件
@@ -166,8 +200,10 @@ export function useDeliverables(): Deliverable[] {
   useEffect(() => {
     if (!baseKey || s.conn !== 'online') return;
     let alive = true;
-    const dirs = [...new Set(baseAll.map(
-      (d) => parentDir(d.path, workPath)))].slice(0, 16);
+    const dirs = [...new Set([
+      ...(workPath ? [workPath] : []),
+      ...baseAll.map((d) => parentDirOf(d.path, workPath)),
+    ])].slice(0, 16);
     Promise.all(dirs.map(async (dir) => {
       try { return { dir, d: await api.listFiles(dir || undefined) }; }
       catch { return { dir, d: null }; }
@@ -176,11 +212,23 @@ export function useDeliverables(): Deliverable[] {
       const byDir = new Map(listings.map((x) => [x.dir, x.d]));
       const keep = new Set<string>();
       const meta = new Map<string, { size: number; mtime: number }>();
+      const workListable = !workPath || !!byDir.get(workPath);
       for (const d of baseAll) {
-        const dir = parentDir(d.path, workPath);
+        const dir = parentDirOf(d.path, workPath);
         const listing = byDir.get(dir);
         const key = canonicalPathKey(d.path);
-        if (!listing) { keep.add(key); continue; }
+        if (!listing) {
+          // workPath 本身列得清、相对路径的父目录却列不出：
+          // 目录在工作路径下真不存在（如空格路径启发式吞了
+          // 正文），撤卡；绝对/权限外路径列不出仍保留不误杀。
+          // 目录超 16 个上限没轮到查的不算列不出，保留。
+          const resolved = resolvePath(d.path, workPath);
+          const insideWork = !!workPath && workListable && byDir.has(dir)
+            && canonicalPathKey(resolved)
+              .startsWith(`${canonicalPathKey(workPath)}/`);
+          if (!insideWork) keep.add(key);
+          continue;
+        }
         const hit = listing.files.find((f) => !f.dir
           && f.name.toLowerCase() === d.name.toLowerCase());
         if (hit) {
@@ -212,16 +260,17 @@ const WAYS: { id: OpenWay; label: string }[] = [
   { id: 'mention', label: '引用到对话' },
 ];
 
-const TEXT_EXTS = ['txt', 'md', 'markdown', 'json', 'csv', 'log', 'xml',
-  'yaml', 'yml', 'toml', 'ini', 'css', 'js', 'mjs', 'ts', 'tsx', 'jsx',
-  'py', 'rs', 'go', 'java', 'c', 'h', 'cpp', 'sh', 'sql', 'vue', 'php', 'rb'];
-const IMG_EXTS = ['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'svg', 'ico'];
-const extOf = (name: string) =>
-  /\.tar\.gz$/i.test(name) ? 'tar.gz'
-    : name.split('.').pop()?.toLowerCase() ?? '';
+// 扩展名分类表在 lib/deliverables 单一真源（提取/扫描/路由共用）
+const extOf = (name: string) => {
+  if (/\.tar\.gz$/i.test(name)) return 'tar.gz';
+  const dot = name.lastIndexOf('.');
+  // 无扩展名（README/Makefile）返回 '' 走文本预览，旧版把整个
+  // 文件名当扩展名，路由落到二进制死路。
+  return dot > 0 ? name.slice(dot + 1).toLowerCase() : '';
+};
 
 interface ZipEntry { name: string; size: number; packed: number }
-interface Viewer { name: string; kind: 'image' | 'text' | 'frame' | 'doc' | 'video' | 'audio' | 'archive'; src: string; blob?: Blob; entries?: ZipEntry[]; icon?: string; stamp: number; truncated?: boolean }
+interface Viewer { name: string; kind: 'image' | 'text' | 'frame' | 'doc' | 'video' | 'audio' | 'archive' | 'meta'; src: string; blob?: Blob; entries?: ZipEntry[]; icon?: string; stamp: number; truncated?: boolean; size?: number; mtime?: number; path?: string }
 // ZIP/APK/JAR 中央目录解析（APK 本质 zip）：不解压全包，目录秒开；
 // 找启动图标（res/mipmap*/ic_launcher*.png 优先）单独抽出显示。
 function parseZip(buf: ArrayBuffer): { entries: ZipEntry[]; iconAt?: { off: number; packed: number; method: number } } {
@@ -264,16 +313,32 @@ async function zipIcon(buf: ArrayBuffer, at?: { off: number; packed: number; met
     return URL.createObjectURL(new Blob([data], { type: 'image/png' }));
   } catch { return undefined; }
 }
-const ARCHIVE_EXTS = ['apk','zip','jar','war','ear','ipa','aab','xapk','epub','cbz'];
-const DOC_EXTS = ['pdf','docx','xlsx','xls','pptx','csv','tsv','md','markdown'];
-const VIDEO_EXTS = ['mp4','webm','mov','m4v'];
-const AUDIO_EXTS = ['mp3','wav','m4a','ogg','flac'];
 // 多类型预览框架：omni-doc-viewer（GitHub 开源，MIT，客户端渲染
 // PDF/Word/Excel/PPT/CSV/MD，懒加载引擎）；视频/音频用原生播放器。
 async function loadDocViewer() {
   const m = await import('omni-doc-viewer/react');
   return m.DocViewer;
 }
+
+// readFileDataUrl 的 MIME 表在 api.ts，mkv/avif 等新路由类型
+// 落 octet-stream 时 <video>/<img> 可能拒播/拒显；预览侧按
+// 扩展名把 data URL 的 MIME 改对，不动 api 层。
+const MIME_FIX: Record<string, string> = {
+  mkv: 'video/x-matroska', avif: 'image/avif',
+  ods: 'application/vnd.oasis.opendocument.spreadsheet',
+  rtf: 'application/rtf', tif: 'image/tiff', tiff: 'image/tiff',
+  xlsm: 'application/vnd.ms-excel.sheet.macroEnabled.12',
+  epub: 'application/epub+zip',
+};
+const fixMime = (url: string, ext: string) => (MIME_FIX[ext]
+  ? url.replace(/^data:[^;,]*/, `data:${MIME_FIX[ext]}`) : url);
+
+const META_LABEL: Record<string, string> = {
+  exe: 'Windows 程序（EXE）', msi: 'Windows 安装包（MSI）',
+  rar: 'RAR 压缩包', '7z': '7z 压缩包', gz: 'gzip 压缩包',
+  tgz: 'gzip 压缩包', 'tar.gz': 'tar.gz 压缩包',
+  doc: '旧版 Word 文档（DOC）', ppt: '旧版 PowerPoint（PPT）',
+};
 
 // 预览上限与 core 对齐：整读 base64 8MB（core 先 metadata
 // 预检，超限快速明示不整读）；文本走 head 只读前 512KB，
@@ -328,6 +393,9 @@ export function DeliverableCard({ file, onMention }: {
   onMention?: (relPath: string) => void;
 }) {
   const s = useAppStore();
+  const session = useActiveSession();
+  const workPath = session?.workPath || s.health?.workspace || '';
+  const readPath = resolvePath(file.path, workPath);
   const [menu, setMenu] = useState(false);
   const [busy, setBusy] = useState(false);
   const [viewer, setViewer] = useState<Viewer | null>(null);
@@ -346,7 +414,13 @@ export function DeliverableCard({ file, onMention }: {
   const [liveAt, setLiveAt] = useState('');
   const viewerRef = useRef<Viewer | null>(null);
   const sigRef = useRef('');
-  const [stale, setStale] = useState(false);
+  // 音视频自动刷新保进度：换 src 前记下播放位置/播放态/倍速，
+  // 新源 loadedmetadata 后恢复（0.4.13 全类型自动刷新）。
+  const mediaRef = useRef<HTMLMediaElement | null>(null);
+  const mediaRestoreRef = useRef<
+    { time: number; playing: boolean; rate: number } | null>(null);
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const scrollRestoreRef = useRef<number | null>(null);
   // 实时刷新失败退避明示：旧版每 2 秒静默重试永不提示，
   // 文件被删/写坏时预览停在旧版用户无从知晓。
   const [liveErr, setLiveErr] = useState('');
@@ -357,11 +431,22 @@ export function DeliverableCard({ file, onMention }: {
   // 窗口弹回来，或慢的旧刷新盖掉新的内容。
   const loadTokenRef = useRef(0);
   const loadingRef = useRef<'manual' | 'silent' | null>(null);
+  const restoreMedia = (el: HTMLMediaElement) => {
+    const r = mediaRestoreRef.current;
+    if (!r) return;
+    mediaRestoreRef.current = null;
+    try {
+      el.currentTime = Math.min(r.time, el.duration || r.time);
+      el.playbackRate = r.rate;
+      if (r.playing) void el.play().catch(() => { /* 自动播放被拦则停在原进度 */ });
+    } catch { /* 新源时长异常时不挡预览 */ }
+  };
   const closeViewer = () => {
     loadTokenRef.current += 1;
     loadingRef.current = null;
     if (viewerRef.current?.icon) URL.revokeObjectURL(viewerRef.current.icon);
-    setStale(false);
+    mediaRestoreRef.current = null;
+    scrollRestoreRef.current = null;
     setLiveErr('');
     failRef.current = 0;
     setViewer(null);
@@ -378,6 +463,22 @@ export function DeliverableCard({ file, onMention }: {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [viewer]);
 
+  useEffect(() => {
+    if (!viewer || scrollRestoreRef.current == null) return;
+    const top = scrollRestoreRef.current;
+    scrollRestoreRef.current = null;
+    // doc 引擎异步渲染，高度后到：下一帧与 300ms 后各恢复一次
+    const raf = requestAnimationFrame(() => {
+      if (scrollRef.current) scrollRef.current.scrollTop = top;
+    });
+    const t = window.setTimeout(() => {
+      if (scrollRef.current
+        && Math.abs(scrollRef.current.scrollTop - top) > 4) {
+        scrollRef.current.scrollTop = top;
+      }
+    }, 300);
+    return () => { cancelAnimationFrame(raf); window.clearTimeout(t); };
+  }, [viewer?.stamp]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => () => {
     loadTokenRef.current += 1;
     if (viewerRef.current?.icon) {
@@ -397,13 +498,17 @@ export function DeliverableCard({ file, onMention }: {
   // 全面预览：办公文档/图片/音视频/网页/文本/APK·压缩包目录。
   // live 时每 2 秒重读，AI 改文件后预览实时刷新（内容没变不重绘）。
   const fileMeta = async (): Promise<
-    { sig: string; size: number } | null> => {
+    { sig: string; size: number; mtime: number } | null> => {
     try {
-      const dir = parentDir(file.path, '');
+      // 父目录按 workPath 解析：裸名/相对路径旧版列全局工作区
+      // 根，签名查到同名另一文件或查不到（0.4.13）。
+      const dir = parentDirOf(file.path, workPath);
       const d = await api.listFiles(dir || undefined);
       const f = d.files.find((x) => !x.dir
         && x.name.toLowerCase() === file.name.toLowerCase());
-      return f ? { sig: `${f.mtime}:${f.size}`, size: f.size } : null;
+      return f
+        ? { sig: `${f.mtime}:${f.size}`, size: f.size, mtime: f.mtime }
+        : null;
     } catch { return null; }
   };
   const loadViewer = async (silent = false) => {
@@ -420,27 +525,49 @@ export function DeliverableCard({ file, onMention }: {
       // 预览永远停在旧版且不提示。
       let pendingSig = '';
       let knownSize = file.size;
-      if (silent) {
-        // 未变不重读：先查 mtime/size 签名；音视频/文档/网页/压缩包
-        // 自动重绘会重置播放/页码，只提示已更新、手动刷新
-        const meta = await fileMeta();
-        if (!alive()) return;
-        const sig = meta?.sig ?? '';
-        if (meta) knownSize = meta.size;
-        if (sig && sig === sigRef.current) return;
-        const kind = viewerRef.current?.kind;
-        if (kind && !['text', 'image'].includes(kind)) { setStale(true); return; }
-        pendingSig = sig;
-      } else {
-        const meta = await fileMeta();
-        if (!alive()) return;
-        pendingSig = meta?.sig ?? '';
-        if (meta) knownSize = meta.size;
+      let knownMtime = file.mtime;
+      // 签名变化全类型自动刷新（0.4.13）：旧版 doc/archive/
+      // 音视频/frame 只提示「已更新点刷新」，实时观看名不副实。
+      // 音视频换源保播放进度、frame 换 src、doc 重读新 blob，
+      // 内容没变（仅 mtime 动）不重绘不打断。
+      const meta = await fileMeta();
+      if (!alive()) return;
+      pendingSig = meta?.sig ?? '';
+      if (meta) { knownSize = meta.size; knownMtime = meta.mtime; }
+      if (silent && pendingSig && pendingSig === sigRef.current) return;
+      if (viewerRef.current && scrollRef.current) {
+        scrollRestoreRef.current = scrollRef.current.scrollTop;
       }
       const commitSig = () => {
         if (pendingSig) sigRef.current = pendingSig;
-        setStale(false);
       };
+      const sameSrc = (kind: Viewer['kind'], src: string) =>
+        silent && viewerRef.current?.kind === kind
+        && viewerRef.current.src === src;
+      const captureMedia = () => {
+        const el = mediaRef.current;
+        if (el && viewerRef.current
+          && ['video', 'audio'].includes(viewerRef.current.kind)) {
+          mediaRestoreRef.current = {
+            time: el.currentTime,
+            playing: !el.paused && !el.ended,
+            rate: el.playbackRate,
+          };
+        }
+      };
+      // 元信息卡：exe/msi/rar/7z/gz/tar.gz/doc/ppt 等看不了
+      // 原文的类型不整读文件（超 8MB 也一样），出类型/大小/
+      // 时间/路径卡，下载与复制路径照常可用，不留死路。
+      if (META_EXTS.includes(ext)) {
+        if (!sameSrc('meta', `${knownSize ?? ''}:${knownMtime ?? ''}`)) {
+          setViewer({ name: file.name, kind: 'meta', stamp,
+            src: `${knownSize ?? ''}:${knownMtime ?? ''}`,
+            size: knownSize, mtime: knownMtime, path: readPath });
+        }
+        commitSig();
+        setLiveAt(new Date().toLocaleTimeString('zh-CN', { hour12: false }));
+        return;
+      }
       // 空文件不误报「数据为空/打开失败」：明示 0 字节
       if (knownSize === 0) {
         setViewer({ name: file.name, kind: 'text', stamp,
@@ -458,50 +585,77 @@ export function DeliverableCard({ file, onMention }: {
           + '（下载同样受 8MB 上限，请直接在文件管理器里打开）');
       }
       if (ARCHIVE_EXTS.includes(ext)) {
-        const url = await api.readFileDataUrl(file.path);
+        const url = await api.readFileDataUrl(readPath);
         const buf = await (await fetch(url)).arrayBuffer();
         const { entries, iconAt } = parseZip(buf);
         const icon = await zipIcon(buf, iconAt);
         if (!alive()) { if (icon) URL.revokeObjectURL(icon); return; }
-        // 刷新替换预览时回收旧图标 objectURL，旧版每次
-        // 刷新泄漏一个 Blob URL，长时间实时观看累积。
-        if (viewerRef.current?.icon) {
-          URL.revokeObjectURL(viewerRef.current.icon);
+        // 目录内容没变不重绘（仅 mtime 动时保住滚动位置）
+        const entriesKey = entries.map((e) => `${e.name}:${e.size}`).join('|');
+        if (sameSrc('archive', entriesKey)) {
+          if (icon) URL.revokeObjectURL(icon);
+        } else {
+          // 刷新替换预览时回收旧图标 objectURL，旧版每次
+          // 刷新泄漏一个 Blob URL，长时间实时观看累积。
+          if (viewerRef.current?.icon) {
+            URL.revokeObjectURL(viewerRef.current.icon);
+          }
+          setViewer({ name: file.name, kind: 'archive', src: entriesKey,
+            entries, icon, stamp });
         }
-        setViewer({ name: file.name, kind: 'archive', src: '', entries,
-          icon, stamp });
       } else if (DOC_EXTS.includes(ext)) {
-        const url = await api.readFileDataUrl(file.path);
-        const blob = await (await fetch(url)).blob();
+        // doc 重读：签名变化整读新 blob，渲染处 key=stamp
+        // 强制引擎重挂载，不吃旧 blob 缓存
+        const url = fixMime(await api.readFileDataUrl(readPath), ext);
         if (!alive()) return;
-        setViewer({ name: file.name, kind: 'doc', src: url,
-          blob: new File([blob], file.name), stamp });
+        if (!sameSrc('doc', url)) {
+          const blob = await (await fetch(url)).blob();
+          if (!alive()) return;
+          setViewer({ name: file.name, kind: 'doc', src: url,
+            blob: new File([blob], file.name), stamp });
+        }
       } else if (VIDEO_EXTS.includes(ext)) {
-        const src = await api.readFileDataUrl(file.path);
+        const src = fixMime(await api.readFileDataUrl(readPath), ext);
         if (!alive()) return;
-        setViewer({ name: file.name, kind: 'video', stamp, src });
+        if (!sameSrc('video', src)) {
+          captureMedia();
+          setViewer({ name: file.name, kind: 'video', stamp, src });
+        }
       } else if (AUDIO_EXTS.includes(ext)) {
-        const src = await api.readFileDataUrl(file.path);
+        const src = fixMime(await api.readFileDataUrl(readPath), ext);
         if (!alive()) return;
-        setViewer({ name: file.name, kind: 'audio', stamp, src });
+        if (!sameSrc('audio', src)) {
+          captureMedia();
+          setViewer({ name: file.name, kind: 'audio', stamp, src });
+        }
       } else if (IMG_EXTS.includes(ext)) {
-        const src = await api.readFileDataUrl(file.path);
+        const src = fixMime(await api.readFileDataUrl(readPath), ext);
         if (!alive()) return;
-        setViewer({ name: file.name, kind: 'image', stamp, src });
-      } else if (ext === 'html' || ext === 'htm') {
-        const src = await api.readFileDataUrl(file.path);
+        if (!sameSrc('image', src)) {
+          setViewer({ name: file.name, kind: 'image', stamp, src });
+        }
+      } else if (FRAME_EXTS.includes(ext)) {
+        // frame 换 src：渲染处 key=stamp 强制 iframe 重载新页
+        const src = await api.readFileDataUrl(readPath);
         if (!alive()) return;
-        setViewer({ name: file.name, kind: 'frame', stamp, src });
+        if (!sameSrc('frame', src)) {
+          setViewer({ name: file.name, kind: 'frame', stamp, src });
+        }
       } else if (TEXT_EXTS.includes(ext) || !ext) {
-        const r = await readTextPreview(file.path, knownSize);
+        const r = await readTextPreview(readPath, knownSize);
         if (!alive()) return;
         const src = r.text.slice(0, 400_000);
         if (!silent || viewerRef.current?.src !== src) {
           setViewer({ name: file.name, kind: 'text', src, stamp,
             truncated: r.truncated || r.text.length > src.length });
         }
-      } else if (!silent) {
-        s.showNotice(`「${file.name}」是二进制文件，软件内看不了原文；用「下载到本机」后以对应程序打开`);
+      } else {
+        // 未知/二进制扩展名兜底元信息卡，同样不留死路
+        if (!sameSrc('meta', `${knownSize ?? ''}:${knownMtime ?? ''}`)) {
+          setViewer({ name: file.name, kind: 'meta', stamp,
+            src: `${knownSize ?? ''}:${knownMtime ?? ''}`,
+            size: knownSize, mtime: knownMtime, path: readPath });
+        }
       }
       if (!alive()) return;
       commitSig();
@@ -585,7 +739,7 @@ export function DeliverableCard({ file, onMention }: {
         }
         // 下载一律走二进制原样保存：文本旧版经服务端 UTF-8 读
         // 再写回，GBK 原文件会被转码/丢字（0.4.12）
-        const url = await api.readFileDataUrl(file.path);
+        const url = await api.readFileDataUrl(readPath);
         const blob = await (await fetch(url)).blob();
         const a = document.createElement('a');
         a.href = URL.createObjectURL(blob);
@@ -637,7 +791,7 @@ export function DeliverableCard({ file, onMention }: {
         <div className={`deliver-viewer${full ? ' full' : ''}`} role="dialog" aria-label={viewer.name}>
           <div className="deliver-viewer-bar">
             <b title={viewer.name}>{viewer.name}</b>
-            <span className="pv-live">{liveErr || (stale ? '文件已更新，点刷新查看' : live ? `实时观看 AI 修改 · ${liveAt}` : '已暂停实时刷新')}</span>
+            <span className="pv-live">{liveErr || (live ? `实时观看 AI 修改 · ${liveAt}` : '已暂停实时刷新')}</span>
             <span className="pv-ctl">
               <button type="button" title="缩小" disabled={!['image', 'text', 'doc'].includes(viewer.kind)} onClick={() => setZoom((z) => Math.max(.4, +(z - .15).toFixed(2)))}>－</button>
               <button type="button" title="重置缩放" disabled={!['image', 'text', 'doc'].includes(viewer.kind)} onClick={() => setZoom(1)}>{Math.round(zoom * 100)}%</button>
@@ -652,7 +806,7 @@ export function DeliverableCard({ file, onMention }: {
             <button type="button" aria-label="关闭查看"
               onClick={closeViewer}>{IconClose}</button>
           </div>
-          <div className="pv-scroll">
+          <div className="pv-scroll" ref={scrollRef}>
           {viewer.kind === 'image' && (
             // 尺寸缩放而非 transform：放大后占位真变大，
             // pv-scroll 能滚到图片每一处（transform 放大
@@ -664,7 +818,7 @@ export function DeliverableCard({ file, onMention }: {
               }} />
           )}
           {viewer.kind === 'frame' && (
-            <iframe title={viewer.name} src={viewer.src}
+            <iframe key={viewer.stamp} title={viewer.name} src={viewer.src}
               sandbox="allow-scripts allow-forms"
               style={{ height: '100%', minHeight: 420 }} />
           )}
@@ -672,11 +826,46 @@ export function DeliverableCard({ file, onMention }: {
             <pre className="file-preview" style={{ fontSize: `${13 * zoom}px` }}>{viewer.src}</pre>
             {viewer.truncated && <p className="pv-live">内容较长，预览只显示前段（head 512KB / 40 万字）；完整内容用「下载到本机」打开</p>}
           </>)}
-          {viewer.kind === 'video' && <video className="preview-media" src={viewer.src} controls />}
-          {viewer.kind === 'audio' && <audio className="preview-media" src={viewer.src} controls />}
+          {viewer.kind === 'video' && (
+            <video className="preview-media" src={viewer.src} controls
+              ref={(el) => { mediaRef.current = el; }}
+              onLoadedMetadata={(e) => restoreMedia(e.currentTarget)} />
+          )}
+          {viewer.kind === 'audio' && (
+            <audio className="preview-media" src={viewer.src} controls
+              ref={(el) => { mediaRef.current = el; }}
+              onLoadedMetadata={(e) => restoreMedia(e.currentTarget)} />
+          )}
           {viewer.kind === 'doc' && (DocViewer && viewer.blob
-            ? <div className="preview-doc" style={{ zoom }}><DocViewer source={viewer.blob} pagination /></div>
+            ? <div className="preview-doc" key={viewer.stamp} style={{ zoom }}><DocViewer source={viewer.blob} pagination /></div>
             : <p className="mp-intro">文档预览引擎加载中…</p>)}
+          {viewer.kind === 'meta' && (
+            <div className="pv-archive">
+              <div className="pv-apk-head">
+                <div><b>{viewer.name}</b>
+                  <div className="pv-live">
+                    {META_LABEL[extOf(viewer.name)]
+                      ?? '二进制文件'}，软件内看不了原文，
+                    可下载到本机用对应程序打开，或复制路径在文件管理器里找。
+                  </div></div>
+              </div>
+              <div className="pv-meta">
+                <div><small>类型</small>{META_LABEL[extOf(viewer.name)] ?? (extOf(viewer.name) ? `.${extOf(viewer.name)} 文件` : '无扩展名文件')}</div>
+                <div><small>大小</small>{viewer.size != null ? fmtSize(viewer.size) : '未知'}</div>
+                <div><small>修改时间</small>{viewer.mtime ? new Date(viewer.mtime).toLocaleString('zh-CN', { hour12: false }) : '未知'}</div>
+                <div><small>路径</small><span style={{ wordBreak: 'break-all' }}>{viewer.path ?? file.path}</span></div>
+              </div>
+              <p className="pv-live">
+                <button type="button" className="chip-btn"
+                  onClick={() => void open('download')}>下载到本机</button>
+                {' '}
+                <button type="button" className="chip-btn"
+                  onClick={() => void open('copy')}>复制文件路径</button>
+                {viewer.size != null && viewer.size > PREVIEW_MAX_BYTES
+                  ? '（超过 8MB 下载上限时请直接在文件管理器里复制）' : ''}
+              </p>
+            </div>
+          )}
           {viewer.kind === 'archive' && viewer.entries && (
             <div className="pv-archive">
               <div className="pv-apk-head">

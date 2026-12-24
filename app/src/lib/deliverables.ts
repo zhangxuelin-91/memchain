@@ -13,19 +13,77 @@ export interface Deliverable {
   mtime?: number;
 }
 
-// 扩展名真源：与 Deliverables 预览分类（文本/图片/文档/音视频/
-// 压缩包）保持一致——能预览的必须能被提取出卡，反之亦然（0.4.12）。
+// 扩展名真源（0.4.13 统一）：提取（EXT）、工作区扫描过滤与
+// Deliverables 预览路由共用下面这组分类表——能提取出卡的必须
+// 有路由（预览或元信息卡），有路由的必须能被提取，不再各写一份
+// 漂移（旧版 epub 被提取却走压缩包目录、doc/ppt 提取了却死路）。
 // tar.gz 是双扩展名，须排在 gz 前面先匹配。
-const EXT =
-  'tar\\.gz|apk|exe|msi|zip|rar|7z|gz|tgz|jar|war|ear|ipa|aab|xapk|epub|cbz'
-  + '|pdf|docx?|xlsx?|pptx?|md|markdown|txt|html?|csv|tsv|json|xml|ya?ml|toml|ini|log'
-  + '|png|jpe?g|gif|webp|bmp|svg|ico'
-  + '|mp3|wav|m4a|ogg|flac|mp4|webm|mov|m4v'
-  + '|py|js|mjs|ts|tsx|jsx|rs|go|java|c|h|cpp|sh|sql|vue|php|rb|css';
+export const TEXT_EXTS = ['txt', 'log', 'json', 'xml', 'yaml', 'yml',
+  'toml', 'ini', 'css', 'js', 'mjs', 'ts', 'tsx', 'jsx', 'py', 'rs',
+  'go', 'java', 'c', 'h', 'cpp', 'sh', 'sql', 'vue', 'php', 'rb'];
+export const IMG_EXTS = ['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp',
+  'svg', 'ico', 'avif'];
+// omni-doc-viewer 客户端渲染：pdf/docx/xlsx/xls/xlsm/ods/pptx/
+// csv/tsv/md/rtf/tif/tiff/epub（epub 走文档阅读，不再当压缩包
+// 列目录；tif 浏览器 <img> 解不了，走 doc 的 TIFF 引擎）。
+export const DOC_EXTS = ['pdf', 'docx', 'xlsx', 'xls', 'xlsm', 'ods',
+  'pptx', 'csv', 'tsv', 'md', 'markdown', 'rtf', 'tif', 'tiff', 'epub'];
+export const VIDEO_EXTS = ['mp4', 'webm', 'mov', 'm4v', 'mkv'];
+export const AUDIO_EXTS = ['mp3', 'wav', 'm4a', 'ogg', 'flac'];
+export const FRAME_EXTS = ['html', 'htm'];
+// ZIP 家族中央目录预览（APK 本质 zip）
+export const ARCHIVE_EXTS = ['apk', 'zip', 'jar', 'war', 'ear', 'ipa',
+  'aab', 'xapk', 'cbz'];
+// 软件内看不了原文但必须出元信息卡（类型/大小/路径/下载/复制），
+// 不许点开只弹一句通知的死路：安装包、非 zip 压缩包、旧版
+// Office 二进制（doc/ppt omni 明确不支持）。
+export const META_EXTS = ['exe', 'msi', 'rar', '7z', 'gz', 'tgz',
+  'tar.gz', 'doc', 'ppt'];
+export const ALL_EXTS = [...META_EXTS, ...ARCHIVE_EXTS, ...DOC_EXTS,
+  ...IMG_EXTS, ...VIDEO_EXTS, ...AUDIO_EXTS, ...FRAME_EXTS, ...TEXT_EXTS];
+const EXT = ALL_EXTS.map((e) => e.replace(/\./g, '\\.')).join('|');
+
+// 无扩展名白名单：README/LICENSE/Makefile 等约定俗成的交付文件
+// 按文本预览。大小写敏感认（README/LICENSE 全大写、Makefile/
+// Dockerfile 首字母大写），正文里小写 license/readme 是普通
+// 单词不误报；LICENSE-MIT 一类后缀变体也认。
+export const NO_EXT_NAMES = ['README', 'LICENSE', 'LICENCE',
+  'CHANGELOG', 'COPYING', 'NOTICE', 'AUTHORS', 'CONTRIBUTORS',
+  'Makefile', 'Dockerfile', 'Gemfile', 'Rakefile', 'Procfile',
+  'TODO', 'INSTALL', 'NEWS', '.gitignore', '.dockerignore'];
+export function isNoExtDeliverable(name: string): boolean {
+  const base = fileNameOf(name);
+  return NO_EXT_NAMES.includes(base)
+    || /^LICEN[CS]E-[\w.-]+$/.test(base);
+}
+
+// 路径段字符：词字/汉字/点/连字符外补 ()+#[] 与全角括号——
+// 「报告(1).pdf」「报告+终版.pdf」「报告#2.pdf」「报告[终版].pdf」
+// 「报告（终版）.pdf」「【报告】.pdf」旧版全截断或漏提取（0.4.13）。
+const SEG = String.raw`[\w\u4e00-\u9fff.+\-#()\[\]（）【】]`;
 const PATH_RE = new RegExp(
-  String.raw`(?:[A-Za-z]:[\\/]|~[\\/]|\.{0,2}[\\/]|[\w\u4e00-\u9fff.-]+[\\/])[\w\u4e00-\u9fff.\-\\/]*\.(?:${EXT})\b`
-  + String.raw`|[\w\u4e00-\u9fff-]+\.(?:${EXT})\b`,
+  String.raw`(?:[A-Za-z]:[\\/]|\\\\|~[\\/]|\.{1,2}[\\/]|${SEG}+[\\/])`
+  + String.raw`(?:${SEG}+[\\/])*${SEG}*\.(?:${EXT})\b`
+  + String.raw`|${SEG}*\.(?:${EXT})\b`,
   'gi',
+);
+// 带空格路径（裸写无引号）：目录锚定的尽量整段认
+// （out/我的 报告 终版.pdf）；裸文件名带空格只认含汉字或
+// 数字字母混排的（报告 8A.pdf），英文散文「the report.pdf」
+// 不把 the 吞进文件名，退回裸扫 report.pdf。
+const SPACE_CHUNK = String.raw`[^\s\\/，。；：、"'` + '`' + String.raw`<>|]+`;
+const SPACE_PATH_RE = new RegExp(
+  String.raw`(?:[A-Za-z]:[\\/]|\\\\|~[\\/]|\.{1,2}[\\/]|${SEG}+[\\/])`
+  + String.raw`(?:${SPACE_CHUNK}[\\/])*${SPACE_CHUNK}`
+  + String.raw`(?: +${SPACE_CHUNK}){1,3}\.(?:${EXT})\b`
+  + String.raw`|${SPACE_CHUNK}(?: +${SPACE_CHUNK}){1,3}\.(?:${EXT})\b`,
+  'gi',
+);
+const NO_EXT_RE = new RegExp(
+  String.raw`(?:[A-Za-z]:[\\/]|\\\\|~[\\/]|\.{1,2}[\\/]|${SEG}+[\\/])?`
+  + String.raw`(?:${NO_EXT_NAMES.map((n) => n.replace(/\./g, '\\.')).join('|')}`
+  + String.raw`|LICEN[CS]E-[\w.-]+)(?![\w-])(?!\.[\w])`,
+  'g',
 );
 
 export function fileNameOf(path: string): string {
@@ -34,13 +92,28 @@ export function fileNameOf(path: string): string {
   return parts[parts.length - 1] || clean;
 }
 
+/** file:// 归一：file:///C:/a.pdf → C:/a.pdf（旧版剥掉 file://
+ * 留下 /C:/a.pdf，Windows 下读不到）；file://host/share/a.pdf
+ * → //host/share/a.pdf（UNC）；file://localhost/C:/a → C:/a。 */
+function normalizeFileUrl(p: string): string {
+  if (!/^file:/i.test(p)) return p;
+  let rest = p.slice(5);
+  if (/^\/\/localhost\//i.test(rest)) rest = rest.slice(12);
+  else if (rest.startsWith('///')) rest = rest.slice(2);
+  if (/^\/[A-Za-z]:/.test(rest)) rest = rest.slice(1);
+  return rest;
+}
+
 /** 路径 canonical 去重键：斜杠/大小写/./../重复分隔符/盘符
  * 形式统一，`./out/a.pdf`、`out//a.pdf`、`out/x/../a.pdf`、
  * `C:\\ws\\a.pdf` 与 `c:/ws/a.pdf` 算同一文件。仅作去重键，
  * 不改展示/读取用的原路径。相对路径的 leading .. 保留。 */
 export function canonicalPathKey(path: string): string {
-  let p = path.trim().replace(/\\/g, '/')
-    .replace(/^sandbox:\/\//i, '').replace(/^file:\/\//i, '');
+  let p = normalizeFileUrl(path.trim().replace(/\\/g, '/')
+    .replace(/^sandbox:\/\//i, ''));
+  if (/%[0-9A-Fa-f]{2}/.test(p)) {
+    try { p = decodeURIComponent(p); } catch { /* 保留原文 */ }
+  }
   let prefix = '';
   if (/^[A-Za-z]:/.test(p)) { prefix = `${p[0].toLowerCase()}:`; p = p.slice(2); }
   else if (p.startsWith('//')) { prefix = '//'; p = p.replace(/^\/+/, ''); }
@@ -60,9 +133,10 @@ export function canonicalPathKey(path: string): string {
 }
 
 /** 工作区扫描的扩展名过滤：只收能交付/预览的类型，
- * .tmp/.lock/无扩展名等过程文件不冒充交付卡。 */
+ * .tmp/.lock 等过程文件不冒充交付卡；无扩展名只收白名单。 */
 export function hasDeliverableExt(name: string): boolean {
-  return new RegExp(String.raw`\.(?:${EXT})$`, 'i').test(name);
+  return new RegExp(String.raw`\.(?:${EXT})$`, 'i').test(name)
+    || isNoExtDeliverable(name);
 }
 
 /** 当前对话 + 全部子孙对话 id（BFS，环安全） */
@@ -81,12 +155,29 @@ export function subtreeIds(sessions: Session[], rootId: string | null): string[]
   return out;
 }
 
+const BRACKET_PAIRS: [string, string][] = [
+  ['(', ')'], ['[', ']'], ['（', '）'], ['【', '】'],
+];
 function cleanPath(raw: string): string {
-  let p = raw.trim()
-    .replace(/^[`"'「『（(【\[]+/, '')
-    .replace(/[`"'」』）)】\].,，。；：、]+$/, '')
-    .replace(/^sandbox:\/\//, '')
-    .replace(/^file:\/\//, '');
+  let p = raw.trim().replace(/^[`"'「『]+/, '');
+  // 前导括号只在无配对右括号时剥（正文「(见 a.pdf)」的左括号
+  // 不是文件名的一部分）；「【报告】.pdf」配对完整则保留原名。
+  for (const [open, close] of BRACKET_PAIRS) {
+    if (p.startsWith(open) && !p.includes(close)) p = p.slice(open.length);
+  }
+  p = p.replace(/[`"'」』，。；：、]+$/, '');
+  // 尾随右括号只剥不配对的（正文收尾括号），
+  // 「报告(1).pdf」的配对括号在扩展名前不受影响。
+  for (;;) {
+    const pair = BRACKET_PAIRS.find(([, close]) => p.endsWith(close));
+    if (!pair) break;
+    const opens = p.split(pair[0]).length - 1;
+    const closes = p.split(pair[1]).length - 1;
+    if (closes <= opens) break;
+    p = p.slice(0, -pair[1].length)
+      .replace(/[`"'」』，。；：、]+$/, '');
+  }
+  p = normalizeFileUrl(p.replace(/^sandbox:\/\//, ''));
   // URL 编码路径（%E6%8A%A5%E5%91%8A%208A.pdf）先解码再去重，
   // 与未编码的同一文件只出一张卡；坏编码原样保留不抛错。
   if (/%[0-9A-Fa-f]{2}/.test(p)) {
@@ -101,7 +192,12 @@ export function extractPaths(text: string): string[] {
   const seen = new Set<string>();
   const seenNames = new Set<string>();
   const push = (raw: string) => {
-    const p = cleanPath(raw).replace(/^[和与及、]+/, '');
+    let p = cleanPath(raw).replace(/^[和与及、]\s+/, '');
+    // 无空格路径剥连词前缀（和报告.pdf 多半是「和」+报告.pdf）；
+    // 带空格的多半是真文件名（和风 报告.pdf），不剥首字。
+    if (!p.includes(' ')) {
+      p = p.replace(/^[和与及、]+(?=[\w\u4e00-\u9fff])/, '');
+    }
     // 全路径去重；裸文件名与已见同名文件视为同一交付（不重复出卡），
     // 同名不同目录的全路径都保留
     if (!p || seen.has(canonicalPathKey(p))) return;
@@ -113,10 +209,12 @@ export function extractPaths(text: string): string[] {
         || [...seenNames].some((x) => x.endsWith(` ${n}`))) return;
     }
     if (/^https?:\/\//i.test(p) || p.includes('://')) return;
-    if (!new RegExp(String.raw`\.(?:${EXT})$`, 'i').test(p)) return;
+    if (!hasDeliverableExt(fileNameOf(p))) return;
     // 纯文件名要有像文件名的样子，挡掉 1.2.3.json 之类版本号误报
     const name = fileNameOf(p);
     if (/^[\d.]+$/.test(name.replace(/\.[^.]+$/, ''))) return;
+    // 裸扩展名（.pdf）不是文件名，白名单点文件除外
+    if (name.startsWith('.') && !isNoExtDeliverable(name)) return;
     seen.add(canonicalPathKey(p));
     seenNames.add(name.toLowerCase());
     out.push(p);
@@ -125,10 +223,16 @@ export function extractPaths(text: string): string[] {
   // 否则「[报告](报告%208A.pdf)」解码出真卡后，裸扫还会从
   // %20 后面截出「8A.pdf」假卡；尖括号/引号空格路径同理。
   let rest = text;
-  const mask = (re: RegExp, take: (m: RegExpMatchArray) => string) => {
+  const mask = (
+    re: RegExp, take: (m: RegExpMatchArray) => string,
+    valid?: (candidate: string) => boolean,
+  ) => {
     rest = rest.replace(re, (whole, ...args) => {
       const m = [whole, ...args.slice(0, -2)] as unknown as RegExpMatchArray;
-      push(take(m));
+      const candidate = take(m);
+      // 校验不过的候选不遮罩，留给后面的裸扫截真文件名
+      if (valid && !valid(candidate)) return whole;
+      push(candidate);
       return ' '.repeat(whole.length);
     });
   };
@@ -138,8 +242,15 @@ export function extractPaths(text: string): string[] {
     /\[[^\]]*\]\(\s*(?:<([^>]*)>|"([^"]*)"|'([^']*)'|([^\s)]+)(?:\s+"[^"]*")?)\s*\)/g,
     (m) => m[1] ?? m[2] ?? m[3] ?? m[4] ?? '',
   );
-  // sandbox:// / file:// 显式本地链接
-  mask(/(?:sandbox|file):\/\/[^\s)\]]+/gi, (m) => m[0]);
+  // sandbox:// / file:// 显式本地链接：空格路径也整段认到扩展名
+  // 为止（file:///C:/My Docs/报告(1).pdf），句读标点截断防吞正文
+  mask(
+    new RegExp(
+      String.raw`(?:sandbox|file):\/\/[^\n，。；：、]*?\.(?:${EXT})\b`,
+      'gi'),
+    (m) => m[0],
+  );
+  mask(/(?:sandbox|file):\/\/[^\s]+/gi, (m) => m[0]);
   // 引号/反引号包住的空格路径（裸扫会截成尾巴假卡）
   mask(new RegExp(String.raw`[\`"']([^\`"'\n]*\s[^\`"'\n]*\.(?:${EXT}))[\`"']`, 'gi'),
     (m) => m[1]);
@@ -148,6 +259,52 @@ export function extractPaths(text: string): string[] {
   // 网址整体遮掉：example.com/a.pdf 不是本机交付文件
   rest = rest.replace(/https?:\/\/[^\s)\]]+/gi,
     (w) => ' '.repeat(w.length));
+  // 盘符/UNC/~/ 锚定的空格路径整段认到扩展名
+  // （C:\My Docs\报告.pdf），句读标点截断防吞正文
+  mask(new RegExp(
+    String.raw`(?:[A-Za-z]:[\\/]|\\\\|~[\\/])[^\n，。；：、]*?\.(?:${EXT})\b`,
+    'gi'), (m) => m[0]);
+  // 裸写空格路径：目录锚定整认；裸名须含汉字或数字字母混排块，
+  // 英文散文不吞词。候选可能连吞一串空格分隔的文件
+  // （交付 a.ods b.rtf），按「块以扩展名收尾」切段逐个提取，
+  // 每段再剥散文首块（交付/做好了/和 等正文词不是文件名）。
+  const PROSE_HEAD = new Set(['交付', '做好', '完成', '生成', '更新',
+    '导出', '保存', '创建', '修改', '打开', '查看', '检查', '发送',
+    '上传', '下载', '这是', '那是', '文件', '路径', '位于', '放在',
+    '输出', '产出', '本地', '这里', '那里', '附件', '另见', '详见',
+    '参见', '版本']);
+  const extTail = new RegExp(String.raw`\.(?:${EXT})$`, 'i');
+  rest = rest.replace(SPACE_PATH_RE, (whole) => {
+    const segments: string[][] = [];
+    let cur: string[] = [];
+    for (const chunk of whole.split(/ +/)) {
+      cur.push(chunk);
+      if (extTail.test(chunk)) { segments.push(cur); cur = []; }
+    }
+    if (cur.length) segments.push(cur);
+    for (const seg of segments) {
+      if (seg.some((c) => /[\\/]/.test(c))) {
+        push(seg.join(' '));
+        continue;
+      }
+      const chunks = [...seg];
+      while (chunks.length > 1
+        && (PROSE_HEAD.has(chunks[0])
+          || /^[了的是在与和及或、]$/.test(chunks[0])
+          || (chunks.length > 2
+            && /[了的是在把被给到为与和及或也都就还又已将请见]$/
+              .test(chunks[0])))) {
+        chunks.shift();
+      }
+      if (chunks.length === 1) { push(chunks[0]); continue; }
+      const plausible = chunks.some((c) => /[\u4e00-\u9fff]/.test(c)
+        || (/\d/.test(c) && /[A-Za-z]/.test(c)));
+      push(plausible ? chunks.join(' ') : chunks[chunks.length - 1]);
+    }
+    return ' '.repeat(whole.length);
+  });
+  // 无扩展名白名单（README/Makefile 等，可带目录）
+  mask(NO_EXT_RE, (m) => m[0]);
   for (const m of rest.matchAll(PATH_RE)) push(m[0]);
   return out;
 }
@@ -194,48 +351,70 @@ export function deliverablesOf(
  * 全路径的后缀——裸文件名同名不再一刀切误杀：扫描同名只有
  * 一个时并入消息卡（补全真实路径/大小，保留交付说明）；
  * 多个同名在不同目录时全部保留、撤下无目录信息的裸名卡，
- * 用户看到的是真实存在的几份而不是被遮住一份。 */
+ * 用户看到的是真实存在的几份而不是被遮住一份。
+ * 相对路径同理保全（0.4.13）：out/a.pdf 若同时后缀命中
+ * /ws/out/a.pdf 与 /other/out/a.pdf 两份扫描结果，分不清
+ * 交付的是哪份，撤下含糊的相对卡、两份真实路径都保留，
+ * 不再先到先得把第二份吞掉。 */
 export function mergeDeliverables(
   base: Deliverable[], extra: Deliverable[],
 ): Deliverable[] {
-  const merged = base.map((d) => ({ ...d }));
   const isBare = (d: Deliverable) => !/[\\/]/.test(d.path);
-  const sameFile = (a: Deliverable, b: Deliverable) => {
-    const ka = canonicalPathKey(a.path);
-    const kb = canonicalPathKey(b.path);
-    if (ka === kb) return true;
-    // 相对路径（带目录段）与全路径后缀互认；裸名不走后缀，
-    // 否则 sub/a.pdf、other/a.pdf 会被一张裸名卡全遮住。
-    if (!isBare(a) && kb.endsWith(`/${ka}`)) return true;
-    if (!isBare(b) && ka.endsWith(`/${kb}`)) return true;
-    return false;
+  const isAbsolute = (d: Deliverable) =>
+    /^([A-Za-z]:[\\/]|\\\\|\/|~[\\/])/.test(d.path);
+  const suffixMatch = (rel: Deliverable, full: Deliverable) => {
+    const kr = canonicalPathKey(rel.path);
+    const kf = canonicalPathKey(full.path);
+    return kr !== kf && kf.endsWith(`/${kr}`) ? kr.length : 0;
   };
-  // 裸名消息卡的同名扫描候选数（决定并入还是撤卡保全）
-  const bareBase = merged.filter(isBare);
-  const ambiguousBare = new Set<string>();
-  for (const b of bareBase) {
-    const cands = extra.filter(
-      (d) => d.name.toLowerCase() === b.name.toLowerCase());
-    if (cands.length > 1) ambiguousBare.add(canonicalPathKey(b.path));
-  }
-  const kept = merged.filter(
-    (d) => !ambiguousBare.has(canonicalPathKey(d.path)));
+  const absorb = (hit: Deliverable, d: Deliverable) => {
+    // 同一文件：补扫描到的真实路径/大小/时间，说明保留消息侧
+    if (!isAbsolute(hit) && isAbsolute(d)) hit.path = d.path;
+    hit.size = hit.size ?? d.size;
+    hit.mtime = Math.max(hit.mtime ?? 0, d.mtime ?? 0) || undefined;
+  };
+  let kept = base.map((d) => ({ ...d }));
+  const pending: Deliverable[] = [];
+  // 第一遍：canonical 全等先并（绝对路径同文件无歧义）
   for (const d of extra) {
-    const hit = kept.find((b) => sameFile(b, d));
-    if (hit) {
-      // 同一文件：补扫描到的真实大小/时间，说明保留消息侧
-      hit.size = hit.size ?? d.size;
-      hit.mtime = Math.max(hit.mtime ?? 0, d.mtime ?? 0) || undefined;
-      continue;
+    const hit = kept.find(
+      (b) => canonicalPathKey(b.path) === canonicalPathKey(d.path));
+    if (hit) absorb(hit, d);
+    else pending.push(d);
+  }
+  // 含糊卡撤下保全：裸名多同名、相对路径多后缀候选
+  const ambiguous = new Set<Deliverable>();
+  for (const b of kept) {
+    if (isBare(b)) {
+      const cands = pending.filter(
+        (d) => d.name.toLowerCase() === b.name.toLowerCase());
+      if (cands.length > 1) ambiguous.add(b);
+    } else if (!isAbsolute(b)) {
+      const cands = new Set(pending
+        .filter((d) => suffixMatch(b, d) > 0)
+        .map((d) => canonicalPathKey(d.path)));
+      if (cands.size > 1) ambiguous.add(b);
     }
+  }
+  kept = kept.filter((d) => !ambiguous.has(d));
+  for (const d of pending) {
+    // 后缀命中取最长（最具体）的相对卡：x/out/a.pdf 与
+    // out/a.pdf 同时命中 /ws/x/out/a.pdf 时并入前者，
+    // 后者是另一份相对引用，不被顺带吞掉。
+    let hit: Deliverable | undefined;
+    let best = 0;
+    for (const b of kept) {
+      if (isBare(b)) continue;
+      const len = suffixMatch(b, d);
+      if (len > best) { best = len; hit = b; }
+    }
+    if (hit) { absorb(hit, d); continue; }
     if (!isBare(d)) {
       const bare = kept.find((b) => isBare(b)
         && b.name.toLowerCase() === d.name.toLowerCase());
       if (bare) {
         // 唯一同名：裸名卡升级为真实路径卡，不重复出两张
-        bare.path = d.path;
-        bare.size = bare.size ?? d.size;
-        bare.mtime = Math.max(bare.mtime ?? 0, d.mtime ?? 0) || undefined;
+        absorb(bare, d);
         continue;
       }
     } else if (kept.some(

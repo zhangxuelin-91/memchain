@@ -319,6 +319,21 @@ fn extract_keys(text: &str) -> Vec<String> {
     keys
 }
 
+/// 属性-值句：带主体或已知属性的属性-值对句子是事实载体，
+/// 总结 Top3 装不下时残差必须收（审计：长回答里的时间/地点/
+/// 过敏原等属性值句被截断丢失）。问句/草案/假设对不收。
+fn has_attr_value_sentence(sent: &str) -> bool {
+    crate::doc::extract_pairs(sent).iter().any(|pair| {
+        !pair.tentative
+            && (!pair.subject.is_empty()
+                || crate::query::in_syn_table(&pair.attr)
+                || ["时间", "日期", "生日", "电话", "地址", "地点", "会议地点",
+                    "负责人", "过敏原", "血型", "邮箱", "账号"]
+                    .contains(&pair.attr.as_str())
+                || pair.value.chars().any(|c| c.is_ascii_digit()))
+    })
+}
+
 /// 把一批会话消息提炼为记忆节点（sidecar `extractNodes` 纯逻辑）。
 ///
 /// `existing_bodies` 为该会话已有节点正文（去重基准）；
@@ -390,7 +405,7 @@ pub fn extract_nodes_suppressed(
         }
         // 一条消息不只 1 节点 3 句：总结没装下的强信号句拆
         // 残差节点，事实不因 Top3 截断丢失（审计缺陷 2）。
-        // 残差只收强信号/更正/突破句，普通句仍只进总结，
+        // 残差收强信号/更正/属性-值句，普通句仍只进总结，
         // 防长回答节点爆炸；单消息封顶 6 节点。
         let mut candidates = vec![sum];
         for sent in crate::text::informative_sentences(text) {
@@ -403,6 +418,7 @@ pub fn extract_nodes_suppressed(
             }
             if crate::priority::has_strong_signal(&sent)
                 || crate::text::is_correction_sentence(&sent)
+                || has_attr_value_sentence(&sent)
             {
                 candidates.push(summarize_node(&sent, &m.role));
             }

@@ -44,6 +44,22 @@ pub const CAPTAIN_KINDS: [&str; 10] = [
 ];
 /// 五排上限：队长 + 最多 4 名队员。
 pub const MAX_TEAM_MEMBERS: usize = 4;
+/// memberId 上限（字符）：本机生成约 20 字符，128 已很宽裕；
+/// 不设限时局域网任意机器可拿 MB 级 id join，把成员名单、
+/// 事件 memberId 与每次全量落盘一起撑爆。
+pub const MAX_MEMBER_ID_CHARS: usize = 128;
+
+/// join 的 memberId 是否可入册：非空、无首尾空白、不是队长
+/// 标识、限长且不含控制字符（控制字符进名单后会污染日志/
+/// 界面渲染与 dedup 键拼接，NUL 还能让键碰撞）。内部普通
+/// 空格不拒（旧 id 兼容），只挡控制类。
+pub fn is_valid_member_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.trim() == id
+        && id != CAPTAIN_ID
+        && id.chars().count() <= MAX_MEMBER_ID_CHARS
+        && !id.chars().any(|c| c.is_control())
+}
 
 /// push 权限判定。`remote` 由队长机 sidecar 按来源 IP 注入
 /// （客户端改不了）；本地 push 即队长机本机操作。
@@ -54,31 +70,38 @@ pub fn authorize_push(
     is_member: bool,
     member_id: &str,
     payload_bytes: usize,
-    chat_text_chars: Option<usize>,
+    text_chars: Option<usize>,
 ) -> Result<(), String> {
-    if !remote {
-        return Ok(()); // 队长机本机：既有口径全放行
+    if remote {
+        // 标识先 trim 再比队长：归约层与前端镜像都按 trim 后的
+        // memberId 认人，" captain" 这类带空白的标识若在这里放行，
+        // 事件进日志后会被当队长事件归约（伪造分派/转让）。
+        if member_id.trim().is_empty() || member_id.trim() == CAPTAIN_ID {
+            return Err("局域网推送必须带自己的成员标识".into());
+        }
+        if !is_member {
+            return Err("你还不在这个团队里，先凭邀请码加入再发送".into());
+        }
+        if CAPTAIN_KINDS.contains(&kind) {
+            return Err(format!("{kind} 只有队长能发"));
+        }
+        if !REMOTE_KINDS.contains(&kind) {
+            return Err(format!("局域网不接受 {kind} 类型事件"));
+        }
     }
-    // 标识先 trim 再比队长：归约层与前端镜像都按 trim 后的
-    // memberId 认人，" captain" 这类带空白的标识若在这里放行，
-    // 事件进日志后会被当队长事件归约（伪造分派/转让）。
-    if member_id.trim().is_empty() || member_id.trim() == CAPTAIN_ID {
-        return Err("局域网推送必须带自己的成员标识".into());
-    }
-    if !is_member {
-        return Err("你还不在这个团队里，先凭邀请码加入再发送".into());
-    }
-    if CAPTAIN_KINDS.contains(&kind) {
-        return Err(format!("{kind} 只有队长能发"));
-    }
-    if !REMOTE_KINDS.contains(&kind) {
-        return Err(format!("局域网不接受 {kind} 类型事件"));
-    }
-    if kind == "chat" {
-        match chat_text_chars {
-            Some(n) if n > 0 && n <= CHAT_MAX_CHARS => {}
-            Some(0) | None => return Err("聊天内容不能为空".into()),
-            Some(_) => return Err(format!("单条聊天最长 {CHAT_MAX_CHARS} 字")),
+    // 体积上限本地/远程同口径：队长本机 chat/announce/profile
+    // 此前全放行，一条 MB 级公告/资料同样灌爆房间日志与每次
+    // 全量落盘、挤掉任务事件（本地不验身份/白名单，转让重放
+    // 以旧成员身份推的 chat/profile 照常放行，只卡体积）。
+    if kind == "chat" || kind == "announce" {
+        let label = if kind == "chat" { "聊天" } else { "公告" };
+        match text_chars {
+            Some(n) if n <= CHAT_MAX_CHARS && (n > 0 || !remote) => {}
+            // 本地空文本不拒（转让重放旧事件不能因空公告整场
+            // 接任失败），只卡体积上限；远程空聊天照旧拒。
+            Some(0) | None if !remote => {}
+            Some(0) | None => return Err(format!("{label}内容不能为空")),
+            Some(_) => return Err(format!("单条{label}最长 {CHAT_MAX_CHARS} 字")),
         }
     }
     if kind == "member-snapshot" && payload_bytes > MEMBER_SNAPSHOT_MAX_BYTES {
@@ -87,12 +110,20 @@ pub fn authorize_push(
     if kind == "chat" && payload_bytes > CHAT_PAYLOAD_MAX_BYTES {
         return Err(format!("单条聊天最长 {CHAT_MAX_CHARS} 字"));
     }
+    if kind == "announce" && payload_bytes > SMALL_EVENT_MAX_BYTES {
+        return Err(format!("单条公告最长 {CHAT_MAX_CHARS} 字"));
+    }
     // leave 本体是空对象，同样走小事件上限：漏掉它时成员机
     // 可灌 MB 级 leave payload 撑爆日志、挤掉聊天/任务事件。
-    if matches!(
-        kind,
-        "profile" | "subtask" | "task-status" | "transfer-accept" | "ready" | "leave"
-    ) && payload_bytes > SMALL_EVENT_MAX_BYTES
+    // 本地只卡 profile（审计口径），其余小事件本地是队长/
+    // 重放操作不另设限。
+    if (remote
+        && matches!(
+            kind,
+            "profile" | "subtask" | "task-status" | "transfer-accept" | "ready" | "leave"
+        )
+        || kind == "profile")
+        && payload_bytes > SMALL_EVENT_MAX_BYTES
     {
         return Err(format!("{kind} 事件内容太大，已拒绝"));
     }
@@ -646,8 +677,41 @@ mod tests {
 
     #[test]
     fn authorize_matrix() {
-        // 本地（队长机）全放行，既有口径不变
+        // 本地（队长机）身份/白名单不验，snapshot 等照旧放行
         assert!(authorize_push("snapshot", false, false, "captain", 9_000_000, None).is_ok());
+        assert!(authorize_push("task", false, false, "captain", 30, None).is_ok());
+        // 本地 chat/announce/profile 体积同远程：MB 级公告/资料
+        // 同样灌爆日志，不能因队长本机就全放行
+        assert!(authorize_push("chat", false, false, "captain", 30, Some(5)).is_ok());
+        assert!(authorize_push(
+            "chat", false, false, "captain", 30, Some(CHAT_MAX_CHARS + 1)
+        ).is_err());
+        assert!(authorize_push(
+            "chat", false, false, "captain", CHAT_PAYLOAD_MAX_BYTES + 1, Some(5)
+        ).is_err());
+        assert!(authorize_push("announce", false, false, "captain", 30, Some(5)).is_ok());
+        assert!(authorize_push(
+            "announce", false, false, "captain", 30, Some(CHAT_MAX_CHARS + 1)
+        ).is_err());
+        assert!(authorize_push(
+            "announce", false, false, "captain", SMALL_EVENT_MAX_BYTES + 1, Some(5)
+        ).is_err());
+        assert!(authorize_push(
+            "profile", false, false, "captain", SMALL_EVENT_MAX_BYTES + 1, None
+        ).is_err());
+        assert!(authorize_push(
+            "profile", false, false, "captain", SMALL_EVENT_MAX_BYTES, None
+        ).is_ok());
+        // memberId 校验：限长 + 控制字符 + 队长标识
+        assert!(is_valid_member_id("member-abc123"));
+        assert!(!is_valid_member_id(""));
+        assert!(!is_valid_member_id("captain"));
+        assert!(!is_valid_member_id(&"m".repeat(MAX_MEMBER_ID_CHARS + 1)));
+        assert!(is_valid_member_id(&"m".repeat(MAX_MEMBER_ID_CHARS)));
+        assert!(!is_valid_member_id("m1\u{0}x"));
+        assert!(!is_valid_member_id("m1\nx"));
+        assert!(!is_valid_member_id("m1\u{7f}x"));
+        assert!(!is_valid_member_id(" m1"));
         // 远程成员白名单
         assert!(authorize_push("chat", true, true, "m1", 30, Some(5)).is_ok());
         assert!(authorize_push("subtask", true, true, "m1", 30, None).is_ok());

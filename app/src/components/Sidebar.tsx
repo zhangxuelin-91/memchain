@@ -115,7 +115,17 @@ export default function Sidebar({
   // 头像/在线点；快照心跳过期（队友离线/软件关了）自然变灰。
   const [teamSideLocal, setTeamSideLocal] = useState<TeamSidebarState | null>(
     loadTeamSidebar);
-  const teamSide = teamSidebar !== undefined ? teamSidebar : teamSideLocal;
+  // 只订阅 code|role：team 对象每次 pull 都换新引用，
+  // 全订阅会让左栏随心跳事件反复重渲染
+  const storeTeamKey = useAppStore((st) => st.team
+    ? `${st.team.code}|${st.team.role}` : '');
+  const storeTeamCode = storeTeamKey.split('|')[0] || '';
+  const teamSideRaw = teamSidebar !== undefined ? teamSidebar : teamSideLocal;
+  // 在场快照只认当前房间 code：旧房快照（localStorage 残留/
+  // 换房后 TeamPanel 还没发布新快照）不得把旧房头像、解散
+  // 变灰、分配名单串到新房；没进房时一律不显示在场。
+  const teamSide = teamSideRaw && storeTeamCode
+    && teamSideRaw.code === storeTeamCode ? teamSideRaw : null;
   const [nowTick, setNowTick] = useState(Date.now());
   const [assignMenu, setAssignMenu] = useState<
     { sessionId: string; x: number; y: number } | null>(null);
@@ -327,9 +337,10 @@ export default function Sidebar({
       .filter((id) => id !== 'captain' && id !== teamSide?.myId)
       .map((id) => byId.get(id) ?? { id, name: id, lastSeen: 0 });
   };
+  // 队长身份只认 store 当前房间：旧房快照 role=captain
+  // 不能让已是队员的本机还弹分配菜单（点了才失败）
   const isCaptain = () =>
-    teamSide?.role === 'captain'
-    || useAppStore.getState().team?.role === 'captain';
+    useAppStore.getState().team?.role === 'captain';
   const openAssignMenu = (sessionId: string, e: React.MouseEvent) => {
     if (!isCaptain()) { setAssignMenu(null); return; }
     if (selectedIds.length >= 2 && selectedIds.includes(sessionId)) {
@@ -439,7 +450,7 @@ export default function Sidebar({
         }));
         // 乐观更新左栏头像，TeamPanel 下一轮快照会以事件流为准覆盖
         setTeamSideLocal((prev) => {
-          if (!prev) return prev;
+          if (!prev || prev.code !== team.code) return prev;
           const next: TeamSidebarState = {
             ...prev,
             taskSessions: {
@@ -497,7 +508,7 @@ export default function Sidebar({
         payload: { taskId: presence.taskId, at: Date.now() },
       });
       setTeamSideLocal((prev) => {
-        if (!prev) return prev;
+        if (!prev || prev.code !== team.code) return prev;
         const next: TeamSidebarState = {
           ...prev,
           taskSessions: {

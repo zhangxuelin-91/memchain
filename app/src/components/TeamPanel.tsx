@@ -16,7 +16,9 @@ import {
 import {
   CAPTAIN_ID, HEARTBEAT_MS, MAX_TEAM_FRIENDS, MAX_TEAM_SLOTS,
   TASK_STATUS_LABEL, debounceLatest,
-  isOnline, loadFriends, mergeTeamEvents, profileSignature,
+  friendInviteAddress, handoverSession, isFriendOnline,
+  isOnline, isReadyOnline, loadFriends, mergeTeamEvents,
+  profileSignature, readyOnlineCount, snapshotCheapSignature,
   buildTransferReplay, reconcileChat, reduceTeamEvents,
   sanitizeFriends, saveFriends,
   type TeamChatMsg, type TeamFriend, type TeamTask, type TeamTaskStatus,
@@ -299,6 +301,7 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
   const profileRetryRef = useRef(0);
   // 自动快照：内容签名不变不发、发送中不重入、两次至少隔 20 秒
   const autoSnapSigRef = useRef('');
+  const autoSnapCheapRef = useRef('');
   const autoSnapBusyRef = useRef(false);
   const autoSnapAtRef = useRef(0);
   // 聊天在途文本集合：连按回车/双击发送时输入框状态还没
@@ -350,6 +353,7 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
   const publish = async (
     code: string, kind: 'snapshot' | 'member-snapshot' = 'snapshot',
     auto = false, mustIncludeIds: string[] = [],
+    extraSessions: TeamSnapshotSession[] = [],
   ) => {
     const now = useAppStore.getState();
     // 强制包含：分配/改派/接管时任务对话必须进快照，
@@ -368,7 +372,8 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
         } catch { return []; }
       })();
     const must = new Set(
-      [...mustIncludeIds, ...taskSessionIds].filter(Boolean));
+      [...mustIncludeIds, ...taskSessionIds,
+        ...extraSessions.map((x) => x.id)].filter(Boolean));
     const sortedSessions = [...now.sessions]
       .sort((a, b) => Number(a.archived) - Number(b.archived)
         || b.updated - a.updated);
@@ -378,6 +383,30 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
       ...sortedSessions.filter((x) => !must.has(x.id)),
     ].slice(0, Math.max(limit,
       sortedSessions.filter((x) => must.has(x.id)).length));
+    // 廉价签名先行：入选对话元数据没变就跳过，不读未加载
+    // 对话、不组装全量快照（旧版每 15 秒检查都把 50 个
+    // 对话全量读一遍+stringify 签名，内容没变也卡主线程）。
+    // skipped 同样更新 autoSnapAt，下轮检查推迟满 20 秒。
+    const cheapSig = snapshotCheapSignature(kind, [
+      ...sessions.map((x) => ({
+        id: x.id, title: x.title, goal: x.goal, parent: x.parent,
+        archived: x.archived, updated: x.updated, loaded: x.loaded,
+        messageCount: x.messages.length,
+        lastMessageLength: x.messages[x.messages.length - 1]?.text.length ?? 0,
+        nodeCount: x.nodes.length,
+      })),
+      ...extraSessions.map((x) => ({
+        id: x.id, title: x.title, goal: x.goal, parent: x.parent,
+        archived: false, updated: x.updated, loaded: true,
+        messageCount: x.messages.length,
+        lastMessageLength: x.messages[x.messages.length - 1]?.text.length ?? 0,
+        nodeCount: x.nodes.length,
+      })),
+    ], [...must]);
+    if (auto && cheapSig === autoSnapCheapRef.current) {
+      autoSnapAtRef.current = Date.now();
+      return { n: sessions.length, truncated: false, skipped: true };
+    }
     const snapSessions: TeamSnapshotSession[] = [];
     for (const sess of sessions) {
       // 任一对话读失败中止发布、保留旧镜像（0.4.12）：
@@ -408,6 +437,13 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
           layer: n.layer, parent: n.parent,
         })),
       });
+    }
+    // 交接片段并入（改派/接管上一位任务对话）：同 id 替换
+    // 队长本机旧版，新指派人按 childSessionId 导入到进度版
+    for (const extra of extraSessions) {
+      const at = snapSessions.findIndex((x) => x.id === extra.id);
+      if (at >= 0) snapSessions[at] = extra;
+      else snapSessions.unshift(extra);
     }
     const snapshot: TeamSnapshot = {
       kind: 'snapshot', at: Date.now(), sessions: snapSessions,
@@ -453,6 +489,10 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
     // 截断快照，白占局域网与房间日志。
     const sig = JSON.stringify({ ...snapshot, at: 0 });
     if (auto && sig === autoSnapSigRef.current) {
+      // 全量签名没变也更新检查时刻 + 廉价签名：不更新时
+      // 每 15 秒 tick 都重组装全量快照白卡主线程
+      autoSnapCheapRef.current = cheapSig;
+      autoSnapAtRef.current = Date.now();
       return { n: snapshot.sessions.length, truncated: false, skipped: true };
     }
     if (kind === 'snapshot') {
@@ -466,6 +506,7 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
       });
     }
     autoSnapSigRef.current = sig;
+    autoSnapCheapRef.current = cheapSig;
     autoSnapAtRef.current = Date.now();
     return {
       n: snapshot.sessions.length,
@@ -536,6 +577,7 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
     goneStreakRef.current = 0;
     setBannedIds([]);
     autoSnapSigRef.current = '';
+    autoSnapCheapRef.current = '';
     setPendingChat([]);
     setSyncLive(false);
     try {
@@ -562,6 +604,7 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
       // 换房清旧房状态（0.4.12）：自动快照签名不清会
       // 误判内容未变不发新房镜像，待确认聊天会串房
       autoSnapSigRef.current = '';
+      autoSnapCheapRef.current = '';
       setPendingChat([]);
       setBannedIds([]);
       boundTaskIdsRef.current.clear();
@@ -641,6 +684,13 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
   useEffect(() => {
     if (roomKey && syncLive) profileDebounce.current.call();
   }, [roomKey, syncLive, s.modelId, s.multi, s.team?.name]);
+  // 本页时钟 5 秒一跳：大厅（没进房）时邀请过期倒计时、
+  // 好友/附近在线点也要实时变灰，不能只靠进房后的心跳
+  // 10 秒刷新（大厅 nowTick 冻结会一直显示「在线」）。
+  useEffect(() => {
+    const iv = setInterval(() => setNowTick(Date.now()), 5_000);
+    return () => clearInterval(iv);
+  }, []);
   // 在线心跳：每 10 秒发资料（队友据此判在线/离线），
   // 同时刷新本页时钟让在线点实时变灰。
   useEffect(() => {
@@ -782,7 +832,15 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
           d.onPublishDone('只有队长能分配，确认已创建房间');
           return;
         }
-        void publish(team.code, 'snapshot', false, d.publishSessionIds)
+        // 右键改派同样带上一位进度片段（同 publishTaskSnapshot）
+        const st = reduceTeamEvents(eventsRef.current);
+        const extras = st.tasks
+          .filter((t) => d.publishSessionIds!.includes(t.childSessionId))
+          .map((t) => handoverSession(t, st.memberSnapshots,
+            useAppStore.getState().sessions
+              .find((x) => x.id === t.childSessionId)?.updated ?? 0))
+          .filter((x): x is TeamSnapshotSession => !!x);
+        void publish(team.code, 'snapshot', false, d.publishSessionIds, extras)
           .then(() => d.onPublishDone?.())
           .catch((err) => d.onPublishDone?.(errText(err)));
       }
@@ -906,12 +964,27 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
     setFriendName(''); setFriendAddr('');
     s.showNotice(`好友「${name}」已添加，上线后点邀请即可`);
   };
+  const peerUrl = (peer: TeamDiscoverPeer) => api.normalizeCaptainUrl(
+    peer.address.includes('://') ? peer.address
+      : `${peer.address.includes(':') && !peer.address.startsWith('[')
+        ? `[${peer.address}]` : peer.address}:${peer.port || 17890}`) ?? '';
+  const peerRefs = () => peers.map((peer) => ({
+    id: peer.id, url: peerUrl(peer),
+  }));
   const pingFriend = async (f: TeamFriend) => {
-    if (!f.address) { s.showNotice('这位好友没填地址，先复制邀请发给他'); return; }
+    // 已绑定好友只认 peer.id 对上的机器（防 DHCP 地址被
+    // 别人占了还探活出「在线」）；没发现就不探旧地址。
+    const target = friendInviteAddress(f, peerRefs());
+    if (!target) {
+      s.showNotice(f.memberId
+        ? `没在附近发现 ${f.name}（可能没开忆链或不在同一 WiFi）`
+        : '这位好友没填地址，先复制邀请发给他');
+      return;
+    }
     // 经本机 core 真探活（认忆链 sidecar 门禁标记），不再用
     // no-cors fetch 冒充：任意 HTTP 服务都会让旧探活误报在线
     let ok = false;
-    try { ok = await api.teamPingFriend(f.address); } catch { ok = false; }
+    try { ok = await api.teamPingFriend(target); } catch { ok = false; }
     setFriendOnline((prev) => ({
       ...prev, [f.id]: { online: ok, at: Date.now() },
     }));
@@ -927,10 +1000,14 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
     const captainUrl = s.team.role === 'member'
       ? (s.team.captainUrl ?? '')
       : lan.status === 'ok' ? (lan.info.addresses[0]?.url ?? '') : '';
-    if (f.address && captainUrl) {
+    // 已绑定好友直邀只发当前发现的同 id 机器，旧地址可能
+    // 已被 DHCP 分给陌生人，房间码不能直达陌生人收件箱；
+    // 没发现时退回复制邀请由用户手动发。
+    const inviteAddr = friendInviteAddress(f, peerRefs());
+    if (inviteAddr && captainUrl) {
       try {
         await api.teamInviteSend({
-          toUrl: f.address,
+          toUrl: inviteAddr,
           fromName: s.team.name
             || localStorage.getItem('memchain-team-nickname') || '队友',
           captainUrl, code: s.team.code,
@@ -943,10 +1020,6 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
     s.showNotice(ok ? `邀请已复制，发给 ${f.name} 即可进房`
       : `复制失败，房间码 ${s.team.code} 手动发给 ${f.name}`);
   };
-  const peerUrl = (peer: TeamDiscoverPeer) => api.normalizeCaptainUrl(
-    peer.address.includes('://') ? peer.address
-      : `${peer.address.includes(':') && !peer.address.startsWith('[')
-        ? `[${peer.address}]` : peer.address}:${peer.port || 17890}`) ?? '';
   const friendOfPeer = (peer: TeamDiscoverPeer) => {
     const url = peerUrl(peer);
     return friends.find((f) => (peer.id && f.memberId === peer.id)
@@ -1013,7 +1086,16 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
       effectiveTaskSessions[task.id] ?? task.childSessionId,
       task.parentSessionId,
     ].filter((id) => id && s.sessions.some((x) => x.id === id));
-    if (ids.length) await publish(team.code, 'snapshot', false, ids);
+    // member->member 改派交接：上一位进度只在他自己的
+    // member-snapshot 里（新指派人拿不到他人快照），队长
+    // 把任务对话一条摘进队长快照（handoverSession），
+    // 不然新指派人导入的是队长本机没动过的旧版。
+    const extra = handoverSession(task, collab.memberSnapshots,
+      s.sessions.find((x) => x.id === task.childSessionId)?.updated ?? 0);
+    if (ids.length || extra) {
+      await publish(team.code, 'snapshot', false, ids,
+        extra ? [extra] : []);
+    }
   };
   const reassignTask = async (task: TeamTask, to: string) => {
     if (collab.dissolved) { s.showNotice('房间已解散，重新开房后才能操作'); return; }
@@ -1569,6 +1651,7 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
     rosterRoomRef.current = '';
     boundTaskIdsRef.current.clear();
     autoSnapSigRef.current = '';
+    autoSnapCheapRef.current = '';
     goneStreakRef.current = 0;
     try { localStorage.removeItem(TEAM_SIDEBAR_KEY); localStorage.removeItem('memchain-team-dissolved'); } catch { /* 忽略 */ }
     window.dispatchEvent(new CustomEvent(TEAM_SIDEBAR_EVENT, { detail: null }));
@@ -1620,8 +1703,7 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
       )}
       {friends.map((f) => {
         const ping = friendOnline[f.id];
-        const peerOnline = peers.some((peer) => (peer.id && f.memberId === peer.id) || (f.address && peerUrl(peer) === f.address))
-          || (!!ping?.online && nowTick - ping.at < 60_000);
+        const peerOnline = isFriendOnline(f, peerRefs(), ping, nowTick);
         return (
         <div className={`member${peerOnline ? '' : ' friend-offline'}`} key={f.id}>
           <div className="ava guest">{f.name.slice(0, 1).toUpperCase()}<i className={`team-ava-dot${peerOnline ? ' on' : ''}`} /></div>
@@ -1890,8 +1972,11 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
       ...Array.from({ length: Math.max(0, MAX_TEAM_SLOTS - 1 - memberIds.length) },
         () => null),
     ].slice(0, MAX_TEAM_SLOTS);
+    // ready 只算在线：离线者旧准备态不凑全员已准备
+    const readyCount = readyOnlineCount(collab.ready, collab.profiles,
+      [CAPTAIN_ID, ...memberIds], myId, nowTick);
     const allReady = memberIds.length > 0
-      && [CAPTAIN_ID, ...memberIds].every((id) => collab.ready[id]);
+      && readyCount === memberIds.length + 1;
     const flow = events.filter((e) => !['profile','snapshot','member-snapshot'].includes(e.type)).slice(-30).reverse();
     return (
       <div className={collab.dissolved ? 'team-dissolved' : ''}>
@@ -1909,7 +1994,7 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
         )}
         <div className="team-stats" role="status" aria-label="房间状态">
           <div className="team-stat"><b>{memberIds.length + 1}<small>/{MAX_TEAM_SLOTS}</small></b><span>在房成员</span></div>
-          <div className="team-stat"><b>{[CAPTAIN_ID, ...memberIds].filter((id) => collab.ready[id]).length}<small>/{memberIds.length + 1}</small></b><span>已准备</span></div>
+          <div className="team-stat"><b>{readyCount}<small>/{memberIds.length + 1}</small></b><span>已准备</span></div>
           <div className="team-stat"><b>{collab.tasks.filter((x) => x.status === 'done').length}<small>/{collab.tasks.length}</small></b><span>任务完成</span></div>
           <div className="team-stat"><b>{chatMsgs.length}</b><span>队伍消息</span></div>
           <div className="team-stat live"><b>{syncLive ? '实时' : '重连'}</b><span>{syncLive ? '同步中' : '同步重连中'}</span></div>
@@ -1954,7 +2039,7 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
               }}>复制邀请</button>
             </div>
           ) : (
-            <div className={`team-slot${collab.ready[id] ? ' ready' : ''}`}
+            <div className={`team-slot${isReadyOnline(collab.ready, collab.profiles, id, myId, nowTick) ? ' ready' : ''}`}
               key={id}>
               <span className="team-seat-no">P{i + 1}</span>
               {id === CAPTAIN_ID && (
@@ -1965,10 +2050,10 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
               </div>
               <b>{displayName(collab.profiles, id)}
                 {id === myId ? '（我）' : ''}</b>
-              <span className={`team-badge${collab.ready[id] ? ' ready' : ''}`}>
-                {collab.ready[id]
+              <span className={`team-badge${isReadyOnline(collab.ready, collab.profiles, id, myId, nowTick) ? ' ready' : ''}`}>
+                {isReadyOnline(collab.ready, collab.profiles, id, myId, nowTick)
                   ? <span className="ic-inline">{IconCheck} 已准备</span>
-                  : '未准备'}
+                  : collab.ready[id] ? '已准备（离线）' : '未准备'}
               </span>
               <small className="team-presence">
                 <i className={(id === myId
@@ -2014,14 +2099,12 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
         )}
         <div className="team-ready-progress" aria-hidden="true">
           <i style={{ width: `${Math.round(
-            [CAPTAIN_ID, ...memberIds].filter((id) => collab.ready[id]).length
-            / Math.max(1, memberIds.length + 1) * 100)}%` }} />
+            readyCount / Math.max(1, memberIds.length + 1) * 100)}%` }} />
         </div>
         <div className="team-ready-bar">
           <span className="team-ready-count">
             {allReady ? '全员已准备，可以开始分派'
-              : `已准备 ${[CAPTAIN_ID, ...memberIds]
-                .filter((id) => collab.ready[id]).length}/${memberIds.length + 1}`}
+              : `已准备 ${readyCount}/${memberIds.length + 1}`}
           </span>
           <button className="btn primary team-ready-btn" onClick={() => void roomAction(
             'ready', { ready: !collab.ready[myId] },
@@ -2042,7 +2125,7 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
           <div style={{ display: 'flex', gap: 8, marginTop: 8 }}>
             <input className="team-input"
               style={{ marginTop: 0, flex: 1, minWidth: 0 }}
-              value={announceText} placeholder="队长公告（全队可见）"
+              value={announceText} maxLength={2000} placeholder="队长公告（全队可见，最长 2000 字）"
               onChange={(e) => setAnnounceText(e.target.value)} />
             <button className="btn-line" disabled={!announceText.trim()}
               onClick={() => {
@@ -2241,7 +2324,7 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
         <div style={{ display: 'flex', gap: 8, marginTop: 8 }}>
           <input
             className="team-input" style={{ marginTop: 0, flex: 1, minWidth: 0 }}
-            value={chatText} placeholder="发给全队…"
+            value={chatText} maxLength={2000} placeholder="发给全队…"
             onChange={(e) => setChatText(e.target.value)}
             onKeyDown={(e) => {
               if (e.key === 'Enter' && !e.nativeEvent.isComposing) {

@@ -2,7 +2,9 @@
 // 同口径，设计见 docs/team-collab-design.md）：队长机 seq 全序
 // 定序，客户端只按 seq 增量合并；同一事件集合任意到达顺序、
 // 重复到达，视图一致。聊天本地回显以 clientEventId 对账。
-import type { TeamEvent, TeamSnapshot } from './types';
+import type {
+  TeamEvent, TeamSnapshot, TeamSnapshotSession,
+} from './types';
 
 export const CAPTAIN_ID = 'captain';
 
@@ -152,9 +154,19 @@ function asSnapshot(v: unknown): TeamSnapshot | null {
     ? snap as unknown as TeamSnapshot : null;
 }
 
+/** 前端保留的聊天窗口（条）：更早的聊天不再进归约/渲染，
+ * 任务/转让等结构事件全保留。 */
+export const MAX_TEAM_CHAT_EVENTS = 300;
+
 /** 增量合并：按 seq 去重排序，只保留新事件并入既有集合。
  * 返回合并后全集与游标；truncated（事件被裁剪/序号重置）
- * 时调用方应以 incoming 全量替换（见 TeamPanel）。 */
+ * 时调用方应以 incoming 全量替换（见 TeamPanel）。
+ * 剪枝（与队长机 rooms prune_superseded_snapshots 同口径）：
+ * snapshot/member-snapshot/profile 每人只留最新一条——
+ * 不剪时自动快照每 20 秒一份 MB 级事件在本机 events 里
+ * 无限堆积，每轮长轮询全量归约越来越卡；聊天只留最近
+ * MAX_TEAM_CHAT_EVENTS 条。游标按剪枝前最大 seq 算，
+ * 剪掉旧事件不回退游标。 */
 export function mergeTeamEvents(
   existing: TeamEvent[], incoming: TeamEvent[],
 ): { events: TeamEvent[]; cursor: number; added: number } {
@@ -164,12 +176,24 @@ export function mergeTeamEvents(
   for (const e of incoming) {
     if (!bySeq.has(e.seq)) { bySeq.set(e.seq, e); added++; }
   }
-  const events = [...bySeq.values()].sort((a, b) => a.seq - b.seq);
-  return {
-    events,
-    cursor: events.length ? events[events.length - 1].seq : 0,
-    added,
-  };
+  const sorted = [...bySeq.values()].sort((a, b) => a.seq - b.seq);
+  const cursor = sorted.length ? sorted[sorted.length - 1].seq : 0;
+  const seenLatest = new Set<string>();
+  let chatKept = 0;
+  const keep = new Array<boolean>(sorted.length).fill(true);
+  for (let i = sorted.length - 1; i >= 0; i--) {
+    const e = sorted[i];
+    if (e.type === 'snapshot' || e.type === 'member-snapshot'
+      || e.type === 'profile') {
+      const key = `${e.type}\0${str(e.memberId)}`;
+      if (seenLatest.has(key)) keep[i] = false;
+      else seenLatest.add(key);
+    } else if (e.type === 'chat') {
+      chatKept++;
+      if (chatKept > MAX_TEAM_CHAT_EVENTS) keep[i] = false;
+    }
+  }
+  return { events: sorted.filter((_, i) => keep[i]), cursor, added };
 }
 
 /** 事件集合 -> 协同视图（与 Rust reduce_events 同规则）。 */
@@ -645,4 +669,106 @@ export function isOnline(
   profiles: Record<string, TeamProfile>, id: string, now = Date.now(),
 ): boolean {
   return isOnlineAt(profiles[id]?.at ?? 0, now);
+}
+
+/** 准备态只算在线的人：离线者旧 ready 不能凑「全员已准备」
+ * （人走了还显示全员准备、队长误判可以开分派）。本人恒在线。 */
+export function isReadyOnline(
+  ready: Record<string, boolean>,
+  profiles: Record<string, TeamProfile>,
+  id: string, myId: string, now = Date.now(),
+): boolean {
+  return !!ready[id] && (id === myId || isOnline(profiles, id, now));
+}
+export function readyOnlineCount(
+  ready: Record<string, boolean>,
+  profiles: Record<string, TeamProfile>,
+  ids: string[], myId: string, now = Date.now(),
+): number {
+  return ids.filter((id) => isReadyOnline(ready, profiles, id, myId, now)).length;
+}
+
+/** 好友在线/邀请地址（防 DHCP 劫持）：已绑定 memberId 的
+ * 好友只认发现名单里 peer.id 对上的那台机器——地址对上只
+ * 证明那个 IP 上有个忆链，DHCP 把地址分给别人时按地址判
+ * 在线/发邀请会把房间码直达陌生人。未绑定（手动按地址加）
+ * 才退回地址匹配。peers 为 {id,url} 归一列表。 */
+export interface FriendPeerRef { id: string; url: string }
+export function friendPeer(
+  friend: TeamFriend, peers: FriendPeerRef[],
+): FriendPeerRef | null {
+  if (friend.memberId) {
+    return peers.find((p) => p.id && p.id === friend.memberId) ?? null;
+  }
+  return peers.find((p) => p.url && p.url === friend.address) ?? null;
+}
+export function isFriendOnline(
+  friend: TeamFriend, peers: FriendPeerRef[],
+  ping?: { online: boolean; at: number } | null, now = Date.now(),
+): boolean {
+  if (friendPeer(friend, peers)) return true;
+  // ping 只探地址：已绑定好友 ping 到陌生人机器不能算他在线
+  if (friend.memberId) return false;
+  return !!ping?.online && now - ping.at < 60_000;
+}
+/** 直邀地址：已绑定只用当前发现的同 id 机器地址（没发现
+ * 就不直发、退回复制邀请，绝不发旧地址）；未绑定用手填地址。 */
+export function friendInviteAddress(
+  friend: TeamFriend, peers: FriendPeerRef[],
+): string {
+  if (friend.memberId) return friendPeer(friend, peers)?.url ?? '';
+  return friend.address;
+}
+
+/** 自动快照廉价签名：只看入选对话的元数据（id/updated/
+ * 标题/目标/父级/归档 + 已加载对话的消息/节点条数与末条
+ * 长度），不读未加载对话内容、不 stringify 全量快照。
+ * 内容变化通常伴随 updated/条数变化；签名不变时 publish
+ * 直接跳过，不再每 15 秒把 50 个对话全量组装一遍。 */
+export interface SnapshotSessionMeta {
+  id: string; title: string; goal: string; parent: string | null;
+  archived: boolean; updated: number; loaded?: boolean;
+  messageCount: number; lastMessageLength: number; nodeCount: number;
+}
+export function snapshotCheapSignature(
+  kind: string, selected: SnapshotSessionMeta[], mustIds: string[],
+): string {
+  return JSON.stringify([
+    kind,
+    [...mustIds].sort(),
+    selected.map((x) => [
+      x.id, x.updated, x.title, x.goal, x.parent ?? '',
+      x.archived ? 1 : 0,
+      x.loaded ? x.messageCount : -1,
+      x.loaded ? x.lastMessageLength : -1,
+      x.loaded ? x.nodeCount : -1,
+    ]),
+  ]);
+}
+
+/** 改派交接片段：上一位指派人的任务对话进度（其导入副本
+ * 在他自己的 member-snapshot 里，新指派人按隐私口径拿不到
+ * 他人快照）。队长改派/接管发布时把这一条对话摘出来、
+ * id remap 回任务 childSessionId 并入队长快照，新指派人
+ * ensureTaskSession 按 id 直接导入上一位进度。只摘任务
+ * 对话一条，不转发上一位的整份工作区。匹配：id 精确命中
+ * 优先；否则任务标题唯一命中且有消息才认（多个同名不猜，
+ * 防把私人同名对话发给全队）；比队长本机版旧/一样新时
+ * 不摘（队长版已是最新）。 */
+export function handoverSession(
+  task: Pick<TeamTask, 'title' | 'assignee' | 'childSessionId'>,
+  memberSnapshots: Record<string, TeamSnapshot>,
+  captainSessionUpdated = 0,
+): TeamSnapshotSession | null {
+  const prev = task.assignee;
+  if (!prev || prev === CAPTAIN_ID || !task.childSessionId) return null;
+  const sessions = memberSnapshots[prev]?.sessions ?? [];
+  const exact = sessions.find((x) => x.id === task.childSessionId);
+  const titleMatches = sessions.filter((x) =>
+    x.title === task.title && x.messages.length > 0);
+  const found = exact
+    ?? (titleMatches.length === 1 ? titleMatches[0] : undefined);
+  if (!found || found.messages.length === 0) return null;
+  if (found.updated <= captainSessionUpdated) return null;
+  return { ...found, id: task.childSessionId, title: task.title };
 }

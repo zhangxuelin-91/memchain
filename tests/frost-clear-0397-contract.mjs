@@ -19,7 +19,7 @@ check('语义输入36%',sec.includes('var(--panel) 36%'));
 const vers=['package.json','app/package.json','src-tauri/tauri.conf.json'].map(f=>JSON.parse(read(f)).version);
 check('版本号统一0.4.11',vers.every(v=>v==='0.4.11')&&read('src-tauri/Cargo.toml').includes('version = "0.4.11"')&&read('sidecar/server.mjs').includes("const VERSION = '0.4.11'"));
 check('上方全宽磨砂带center/right',sec.includes('#center::before')&&sec.includes('#right::before')&&sec.includes('height:118px'));
-check('新建/页头磨砂带垫后',sec.includes('.left-panel .new-btn::before')&&sec.includes('.plug-head::before,.team-page-head::before'));
+check('页头磨砂带垫后（new-btn 垫层 0.4.13 已删）',!sec.includes('.left-panel .new-btn::before')&&sec.includes('.plug-head::before,.team-page-head::before'));
 check('底部渐隐带+输入交付在上',sec.includes('#center::after')&&sec.includes('.composer{position:relative;z-index:6}')&&sec.includes('.deliver-strip{position:relative;z-index:6}'));
 check('斜杠审批询问补磨砂',sec.includes('.slash,#approvalBar,.ask-card,.goalplan-tasks'));
 check('toast黑玻璃',sec.includes('.toast{background:linear-gradient(180deg,'));

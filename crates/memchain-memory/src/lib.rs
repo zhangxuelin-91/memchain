@@ -43,7 +43,7 @@ mod slc;
 mod text;
 mod tree_scope;
 
-pub use context::{pack_history, HistoryTurn};
+pub use context::{expand_continuation_query, is_continuation_query, pack_history, HistoryTurn};
 pub use layers::{
     intent_keys_of, is_generic_intent_key, node_layers, pack_injection, pack_injection_for_query,
     parse_key_list,
@@ -59,8 +59,8 @@ pub use extract::{
     ExtractedNode,
 };
 pub use priority::{
-    has_strong_signal, is_filler_sentence, is_pure_question, priority_of, worth_remembering,
-    Priority,
+    has_strong_signal, is_filler_sentence, is_hypothetical_sentence, is_pure_question,
+    priority_of, worth_remembering, Priority,
 };
 pub use prompt::{analyze_prompt, local_optimize_prompt, OptimizedPrompt, PromptAnalysis};
 pub use query::{canon_attr, parse_query, Constraints, ParsedQuery, SYN_GROUPS};

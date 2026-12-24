@@ -1310,15 +1310,6 @@ html[data-theme="dark"] .msg .body{background:linear-gradient(180deg,
   backdrop-filter:blur(30px) saturate(1.9);
   -webkit-mask-image:linear-gradient(to bottom,#000 62%,transparent);
   mask-image:linear-gradient(to bottom,#000 62%,transparent)}
-.left-panel .new-btn::before{content:"";position:absolute;
-  inset:-10px -18px;z-index:-1;border-radius:20px;pointer-events:none;
-  background:linear-gradient(180deg,
-    color-mix(in srgb,var(--panel) 48%,transparent),
-    color-mix(in srgb,var(--panel) 32%,transparent) 65%,transparent);
-  -webkit-backdrop-filter:blur(28px) saturate(1.9);
-  backdrop-filter:blur(28px) saturate(1.9);
-  -webkit-mask-image:linear-gradient(to bottom,#000 65%,transparent);
-  mask-image:linear-gradient(to bottom,#000 65%,transparent)}
 .plug-head::before,.team-page-head::before{content:"";position:absolute;
   inset:-20px -24px -14px;z-index:-1;border-radius:24px;pointer-events:none;
   background:linear-gradient(180deg,
@@ -1534,8 +1525,9 @@ html[data-theme="dark"] .rail-bar,html[data-theme="dark"] .left-panel{
     color-mix(in srgb,var(--panel) 42%,transparent))!important}
 /* 预览框控制条 + APK/压缩包目录 */
 /* viewer 经 Portal 挂 body（0.4.12）：fixed 以视口为包含块，
- * 70vw/70vh 居中不被带 backdrop-filter 的祖先困住裁剪 */
-.deliver-viewer{position:fixed;z-index:200;inset:auto;left:50%;top:50%;transform:translate(-50%,-50%);width:min(70vw,1100px);height:70vh;overflow:hidden}
+ * 真 70vw/70vh 居中（0.4.13 去 1100px 封顶，大屏也占七成），
+ * 不被带 backdrop-filter 的祖先困住裁剪 */
+.deliver-viewer{position:fixed;z-index:200;inset:auto;left:50%;top:50%;transform:translate(-50%,-50%);width:70vw;height:70vh;overflow:hidden}
 .deliver-viewer.full{width:95vw;height:94vh}
 .deliver-viewer .preview-img{display:block;margin:0 auto}
 .deliver-viewer-bar{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
@@ -1714,9 +1706,14 @@ html[data-theme="dark"] .top-search .ts-drop{background:linear-gradient(165deg,
  * backdrop 模糊随悬停/展开加深过渡；无任何旁垫层 */
 .rail-bar,.left-panel{
   background-size:180% 180%,100% 100%;
-  animation:deco-sheen 14s ease-in-out infinite alternate;
   transition:-webkit-backdrop-filter .4s ease,backdrop-filter .4s ease,
     box-shadow .4s ease}
+.rail-bar{animation:deco-sheen 14s ease-in-out infinite alternate}
+/* 入场与 sheen 同列 animation 列表合并（0.4.13）：旧版此处
+ * 单写 deco-sheen 把 .left-panel 的 left-panel-in 整条覆盖，
+ * 面板滑入淡入从来没发生过。 */
+.left-panel{animation:left-panel-in .3s cubic-bezier(.22,1,.36,1),
+  deco-sheen 14s ease-in-out infinite alternate}
 /* 三层背景（噪点/镜面/底色）位置必须写满三层：旧版只写两层，
  * 位置列表循环复用，动的是噪点层和底色层，镜面层反而静止。
  * 只让中间镜面层缓流，噪点与底色钉住（0.4.12）。 */
@@ -1785,10 +1782,12 @@ html[data-theme="dark"] .rail-bar,html[data-theme="dark"] .left-panel{
  * sheen 旧版两块 deco 14s 无限动画常驻，空闲也持续重绘
  * 大面积渐变；改按需：默认暂停，悬停/键盘聚焦进入时才
  * 缓流（play-state 切换不跳位），reduced-motion 仍全关。 */
-.rail-bar,.left-panel{animation-play-state:paused}
-.rail-bar:hover,.left-panel:hover,
-.rail-bar:focus-within,.left-panel:focus-within{
+.rail-bar{animation-play-state:paused}
+.left-panel{animation-play-state:running,paused}
+.rail-bar:hover,.rail-bar:focus-within{
   animation-play-state:running}
+.left-panel:hover,.left-panel:focus-within{
+  animation-play-state:running,running}
 @media (prefers-reduced-motion:reduce){
   .rail-bar,.left-panel{animation:none}}
 @supports not ((backdrop-filter:blur(1px)) or (-webkit-backdrop-filter:blur(1px))){

@@ -21,7 +21,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::collab::{CAPTAIN_ID, MAX_TEAM_MEMBERS};
+use crate::collab::{is_valid_member_id, MAX_TEAM_MEMBERS};
 use crate::{CodeRng, MAX_EVENTS};
 
 /// 一条房间事件（sidecar `{seq,type,memberId,payload,at}`）。
@@ -211,6 +211,12 @@ impl TeamRooms {
         }
         false
     }
+    /// 借用遍历全部房间（persist 直拼序列化用：不克隆
+    /// MB 级事件 payload，调用方持锁拼完字符串再落盘）。
+    pub fn iter_rooms(&self) -> std::collections::btree_map::Iter<'_, String, TeamRoom> {
+        self.rooms.iter()
+    }
+
     /// 全部房间快照（队长重启持久化：调用方序列化落 kv）。
     pub fn snapshot(&self) -> Vec<(String, TeamRoom)> {
         self.rooms
@@ -235,16 +241,14 @@ impl TeamRooms {
         // 归约按 seq 去重会吞事件）；事件流裁回窗口上限。
         let mut banned: Vec<String> = Vec::new();
         for id in room.banned.drain(..) {
-            if !id.is_empty() && !banned.contains(&id) {
+            if is_valid_member_id(&id) && !banned.contains(&id) {
                 banned.push(id);
             }
         }
         room.banned = banned;
         let mut members: Vec<String> = Vec::new();
         for id in room.members.drain(..) {
-            if id.trim().is_empty()
-                || id.trim() != id
-                || id == CAPTAIN_ID
+            if !is_valid_member_id(&id)
                 || room.banned.contains(&id)
                 || members.contains(&id)
             {
@@ -303,11 +307,9 @@ impl TeamRooms {
         // 拒队长标识，这里防其它调用方直连）：空/带首尾
         // 空白的 id 进名单后与 push 的 memberId 对不上、
         // 鉴权永远失败还占名额；队长标识进名单会冒出第二
-        // 个队长污染归约。
-        if member_id.trim().is_empty()
-            || member_id.trim() != member_id
-            || member_id == CAPTAIN_ID
-        {
+        // 个队长污染归约；超长/控制字符 id 撑爆落盘与键拼接
+        // （is_valid_member_id 同口径）。
+        if !is_valid_member_id(member_id) {
             return None;
         }
         if self.is_banned(code, member_id) { return None; }
@@ -697,10 +699,13 @@ mod tests {
     fn join_guards_cap_and_token_lockout() {
         let mut rooms = TeamRooms::new();
         let code = rooms.create(31, 1_000);
-        // 空/带空白/队长标识不进名单
-        for bad in ["", " ", " m1", "m1 ", "captain"] {
+        // 空/带空白/队长标识/控制字符不进名单
+        for bad in ["", " ", " m1", "m1 ", "captain", "m1\u{0}", "m1\n", "m1\u{7f}"] {
             assert!(rooms.join(&code, bad, 1_100).is_none(), "{bad:?}");
         }
+        // 超长 memberId 拒（MB 级 id 撑爆名单与全量落盘）
+        let long_id = "m".repeat(crate::collab::MAX_MEMBER_ID_CHARS + 1);
+        assert!(rooms.join(&code, &long_id, 1_100).is_none());
         assert_eq!(rooms.member_count(&code), 0);
         // 五排上限：4 名队员满员后新人拒、已在册重连放行
         for i in 1..=MAX_TEAM_MEMBERS {

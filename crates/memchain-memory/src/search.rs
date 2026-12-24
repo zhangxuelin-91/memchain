@@ -162,8 +162,11 @@ pub fn clamp_limit(limit: f64) -> usize {
 
 struct CohortItem {
     id: String,
+    /// 规范化后的值（canon_value）：同值异写不算冲突。
     value: String,
     created: i64,
+    /// 问句/草案/假设/暂定等未确认表述：不许取代已确认值。
+    tentative: bool,
     /// 正文带更新表述（改为/以此为准…）：同毫秒批量提炼时
     /// created 分不出新旧，更新版靠它胜出，不看传入顺序。
     update_marker: bool,
@@ -254,8 +257,12 @@ fn build_corpus(nodes: &[Node], mode: SearchMode) -> Corpus {
                 .or_default()
                 .push(CohortItem {
                     id: n.id.clone(),
-                    value: p.value.clone(),
+                    value: crate::doc::canon_value(&p.value),
                     created: n.created,
+                    tentative: p.tentative
+                        || has_draft_marker(&p.subject)
+                        || has_draft_marker(&n.title)
+                        || has_draft_marker(&n.kind),
                     update_marker: has_update_marker(&n.body),
                 });
         }
@@ -265,7 +272,10 @@ fn build_corpus(nodes: &[Node], mode: SearchMode) -> Corpus {
         let times: Vec<i64> = list.iter().map(|x| x.created).collect();
         // 同毫秒也要能分新旧：有更新表述的一方即新版
         values.len() >= 2
-            && (times.iter().max() != times.iter().min() || list.iter().any(|x| x.update_marker))
+            && (times.iter().max() != times.iter().min()
+                || list.iter().any(|x| x.update_marker)
+                || list.iter().any(|x| x.tentative)
+                    && list.iter().any(|x| !x.tentative))
     });
     // by_id/children_of 只有 hybrid 因果链扩张用，bm25 跳过
     let by_id: HashMap<String, usize> = if mode == SearchMode::Bm25 {
@@ -361,7 +371,8 @@ fn mistake_signals(m: &Mistake) -> (Vec<String>, Vec<String>) {
     let correct_pairs = crate::doc::extract_pairs(&m.correct);
     for wp in crate::doc::extract_pairs(&m.wrong) {
         let same_in_correct = correct_pairs.iter().any(|cp| {
-            canon_attr(&cp.attr) == canon_attr(&wp.attr) && cp.value == wp.value
+            canon_attr(&cp.attr) == canon_attr(&wp.attr)
+                && crate::doc::canon_value(&cp.value) == crate::doc::canon_value(&wp.value)
         });
         if !same_in_correct && js_len(&wp.value) >= 2 && !m.correct.contains(&wp.value)
             && !strong.contains(&wp.value) {
@@ -474,7 +485,8 @@ pub fn apply_mistakes(
         let cp = crate::doc::extract_pairs(correct);
         if crate::doc::extract_pairs(&next.wrong).iter().any(|wp| {
             cp.iter().any(|c| {
-                canon_attr(&c.attr) == canon_attr(&wp.attr) && c.value == wp.value
+                canon_attr(&c.attr) == canon_attr(&wp.attr)
+                    && crate::doc::canon_value(&c.value) == crate::doc::canon_value(&wp.value)
             })
         }) {
             return true;
@@ -554,11 +566,16 @@ pub fn apply_mistakes(
             let body_pairs = crate::doc::extract_pairs(&x.node.body);
             let pair_wrong = wrong_pairs.iter().any(|wp| {
                 !correct_pairs.iter().any(|cp| {
-                    canon_attr(&cp.attr) == canon_attr(&wp.attr) && cp.value == wp.value
+                    canon_attr(&cp.attr) == canon_attr(&wp.attr)
+                        && crate::doc::canon_value(&cp.value)
+                            == crate::doc::canon_value(&wp.value)
                 }) && !negated(&wp.value)
                     && body_pairs.iter().any(|bp| {
                         canon_attr(&bp.attr) == canon_attr(&wp.attr)
-                            && (bp.value == wp.value || bp.value.starts_with(&wp.value))
+                            && (bp.value == wp.value
+                                || bp.value.starts_with(&wp.value)
+                                || crate::doc::canon_value(&bp.value)
+                                    == crate::doc::canon_value(&wp.value))
                     })
             });
             let ascii_strong_wrong = strong
@@ -681,12 +698,35 @@ fn is_historical_query(q: &str) -> bool {
 /// 时序冲突组胜者：时间优先；同刻以更新表述定新旧（批量提炼
 /// 同毫秒时传入顺序不可靠，旧版排前面曾误判 latest）。
 /// historical 时反过来取最早版。
-fn cohort_winner<'a>(list: &'a [CohortItem], historical: bool) -> Option<&'a CohortItem> {
-    list.iter().reduce(|a, x| {
+fn cohort_winner<'a>(
+    list: &'a [CohortItem],
+    historical: bool,
+    seek_tentative: bool,
+) -> Option<&'a CohortItem> {
+    // 问句/草案/假设不时序取代已确认：有已确认值时胜者只从
+    // 已确认里选（哪怕草案更新）；用户明问草案时反过来只看草案。
+    let pool: Vec<&CohortItem> = if seek_tentative && list.iter().any(|x| x.tentative) {
+        list.iter().filter(|x| x.tentative).collect()
+    } else if list.iter().any(|x| !x.tentative) {
+        list.iter().filter(|x| !x.tentative).collect()
+    } else {
+        list.iter().collect()
+    };
+    pool.into_iter().reduce(|a, x| {
         let x_wins = if historical {
-            x.created < a.created || (x.created == a.created && !x.update_marker && a.update_marker)
+            x.created < a.created
+                || (x.created == a.created && !x.update_marker && a.update_marker)
+                // 同刻同标记确定性 tie-break（id 小者），
+                // 胜者不许随传入顺序漂移
+                || (x.created == a.created
+                    && x.update_marker == a.update_marker
+                    && x.id < a.id)
         } else {
-            x.created > a.created || (x.created == a.created && x.update_marker && !a.update_marker)
+            x.created > a.created
+                || (x.created == a.created && x.update_marker && !a.update_marker)
+                || (x.created == a.created
+                    && x.update_marker == a.update_marker
+                    && x.id < a.id)
         };
         if x_wins {
             x
@@ -707,7 +747,7 @@ pub(crate) fn superseded_node_ids(nodes: &[Node]) -> HashSet<String> {
 fn superseded_ids(corpus: &Corpus) -> HashSet<String> {
     let mut out = HashSet::new();
     for list in corpus.cohorts.values() {
-        if let Some(winner) = cohort_winner(list, false) {
+        if let Some(winner) = cohort_winner(list, false, false) {
             for item in list {
                 if item.id != winner.id && item.value != winner.value {
                     out.insert(item.id.clone());
@@ -842,6 +882,11 @@ pub fn search_memory(
             .collect();
         let q_vec_local = embed_local(&pq.clean, 256);
         let query_canon: HashSet<&str> = pq.phrases.iter().map(|p| canon_attr(p)).collect();
+        // 用户明问草案/假设时才让未确认值胜出；否则草案让位已确认
+        let seek_tentative = contains_any(
+            &q,
+            &["草案", "草稿", "备选", "暂定", "假设", "如果", "拟定"],
+        );
         let (prefix, suffix, contains) = (
             pq.cons.prefix.as_deref(),
             pq.cons.suffix.as_deref(),
@@ -972,6 +1017,9 @@ pub fn search_memory(
                 let (mut draft_subject, mut phase_subject) = (false, false);
                 let (mut subject_exact, mut subject_mismatch) = (false, false);
                 for p in &e.pairs {
+                    if p.tentative && !seek_tentative {
+                        draft_subject = true;
+                    }
                     if !p.subject.is_empty()
                         && has_draft_marker(&p.subject)
                         && !has_draft_marker(&q)
@@ -1075,6 +1123,9 @@ pub fn search_memory(
                 }
                 // 时序取代：本节点属于查询所问冲突组时胜出版放大、落败版压低
                 let mut temporal: Option<&str> = None;
+                // 所问属性在本节点是现值（无冲突组/同值）：多事实
+                // 节点不因另一属性被取代而整节点标 superseded
+                let mut queried_current = false;
                 for p in &e.pairs {
                     if js_len(&p.subject) < 2
                         || !(pq.clean.contains(&p.subject)
@@ -1094,21 +1145,32 @@ pub fn search_memory(
                     let key = format!("{}|{}", canon_subject(&p.subject), canon_attr(&p.attr));
                     let list = match corpus.cohorts.get(&key) {
                         Some(l) => l,
-                        None => continue,
+                        None => {
+                            queried_current = true;
+                            continue;
+                        }
                     };
-                    let winner = cohort_winner(list, historical);
+                    let winner = cohort_winner(list, historical, seek_tentative);
                     if let Some(winner) = winner {
-                        temporal = Some(if winner.id == n.id {
-                            if historical {
-                                "oldest"
-                            } else {
-                                "latest"
-                            }
-                        } else {
-                            "superseded"
-                        });
+                        if winner.id == n.id
+                            && crate::doc::canon_value(&p.value) == winner.value
+                        {
+                            temporal =
+                                Some(if historical { "oldest" } else { "latest" });
+                            break;
+                        } else if crate::doc::canon_value(&p.value) == winner.value {
+                            // 同值异写（1000元用于采购/一千元 vs 1000元）
+                            // 不是旧版，不标 superseded 不降权
+                            queried_current = true;
+                            continue;
+                        } else if winner.id != n.id {
+                            temporal = Some("superseded");
+                            break;
+                        }
+                        // 本节点另一对是胜者（同节点确认+草案并存）：
+                        // 继续看其余对，不整节点误标
+                        queried_current = true;
                     }
-                    break;
                 }
                 match temporal {
                     Some("latest") | Some("oldest") => rank *= 1.9,
@@ -1117,7 +1179,7 @@ pub fn search_memory(
                 }
                 // 未问该属性但本节点已失效：标注旧版并温和降权，
                 // 摘要注入带「旧版，已被新版取代」，不裸奔污染
-                if temporal.is_none() && superseded.contains(&n.id) {
+                if temporal.is_none() && !queried_current && superseded.contains(&n.id) {
                     temporal = Some("superseded");
                     rank *= 0.55;
                 }

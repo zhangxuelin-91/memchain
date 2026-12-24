@@ -652,7 +652,28 @@ const teamGen = new Map(); // code -> number
 // 长轮询被唤醒后直接回缓存增量，省掉第二次 core pull
 // （core pull 要恢复全部房间快照+查库，是 60ms 延迟大头）。
 // 缓存只作加速：since 早于缓存窗口或缓存缺失时回落 core 真值。
-const teamEventCache = new Map(); // code -> {seq, members, events[]}
+const teamEventCache = new Map(); // code -> {seq, members, banned, events[], eventBytes[], bytes}
+// 缓存上限：旧房淘汰（LRU 最多 8 间）+ 单房字节上限。
+// 不设限时每建一间房就留一份缓存、快照事件每 20 秒一份
+// MB 级 payload 堆到 200 条，sidecar 内存只涨不落。
+const TEAM_CACHE_MAX_ROOMS = 8;
+const TEAM_CACHE_MAX_BYTES = 8_000_000;
+const TEAM_CACHE_MAX_EVENTS = 200;
+function teamEventBytes(event) {
+  try { return Buffer.byteLength(JSON.stringify(event)); }
+  catch { return 1024; }
+}
+function setTeamCache(code, c) {
+  teamEventCache.delete(code);
+  teamEventCache.set(code, c);
+  while (teamEventCache.size > TEAM_CACHE_MAX_ROOMS) {
+    const oldest = teamEventCache.keys().next().value;
+    if (oldest === code) break;
+    teamEventCache.delete(oldest);
+    if (!teamWaiters.has(oldest)) teamGen.delete(oldest);
+  }
+  return c;
+}
 function cacheTeamEvent(code, event, members) {
   if (!code || !event || typeof event.seq !== 'number') return;
   let c = teamEventCache.get(code);
@@ -664,13 +685,17 @@ function cacheTeamEvent(code, event, members) {
     const strip = e => JSON.stringify({ ...e, at: 0 });
     if (prev && strip(prev) === strip(event)) {
       if (Array.isArray(members)) c.members = members;
+      setTeamCache(code, c);
       return;
     }
     teamEventCache.delete(code);
     c = undefined;
   }
-  if (!c) { c = { seq: 0, members: [], banned: [], events: [] }; teamEventCache.set(code, c); }
+  if (!c) c = { seq: 0, members: [], banned: [], events: [], eventBytes: [], bytes: 0, pruned: [] };
   if (!Array.isArray(c.banned)) c.banned = [];
+  if (!Array.isArray(c.eventBytes)) { c.eventBytes = c.events.map(teamEventBytes); }
+  if (typeof c.bytes !== 'number')
+    c.bytes = c.eventBytes.reduce((a, b) => a + b, 0);
   if (Array.isArray(members)) c.members = members;
   // 成员表随事件同步（0.4.12）：leave 删发送者、kick
   // 删目标、join 补入；只靠 join/pull 更新时被踢者会
@@ -687,17 +712,61 @@ function cacheTeamEvent(code, event, members) {
     && !c.members.includes(event.memberId))
     c.members = [...c.members, event.memberId];
   if (event.seq > c.seq) {
+    // 被取代的旧快照/profile 立刻剪掉（同 core rooms 与
+    // 前端 merge 口径：每人只留最新）：seq 空洞无妨，
+    // 增量客户端拿到的是最新一份，旧份只有体积。
+    if (event.type === 'snapshot' || event.type === 'member-snapshot'
+      || event.type === 'profile') {
+      for (let i = c.events.length - 1; i >= 0; i--) {
+        if (c.events[i].type === event.type
+          && c.events[i].memberId === event.memberId) {
+          c.bytes -= c.eventBytes[i] || 0;
+          if (!Array.isArray(c.pruned)) c.pruned = [];
+          c.pruned.push(c.events[i].seq);
+          if (c.pruned.length > 1000) c.pruned = c.pruned.slice(-1000);
+          c.events.splice(i, 1);
+          c.eventBytes.splice(i, 1);
+        }
+      }
+    }
+    const bytes = teamEventBytes(event);
     c.events.push(event);
-    if (c.events.length > 200) c.events = c.events.slice(-200);
+    c.eventBytes.push(bytes);
+    c.bytes += bytes;
     c.seq = event.seq;
+    // 条数 + 字节双上限：从最旧开始淘汰（窗口前端缺口
+    // 由 cachedTeamPull 检出并回落 core，不冒充完整增量）。
+    while (c.events.length > TEAM_CACHE_MAX_EVENTS
+      || (c.bytes > TEAM_CACHE_MAX_BYTES && c.events.length > 1)) {
+      c.bytes -= c.eventBytes.shift() || 0;
+      c.events.shift();
+    }
+    // 单条事件本身超字节上限：不留在缓存（seq 已推进，
+    // cachedTeamPull 对旧 since 回 null 落 core 真值）。
+    if (c.bytes > TEAM_CACHE_MAX_BYTES && c.events.length === 1) {
+      c.events = [];
+      c.eventBytes = [];
+      c.bytes = 0;
+    }
   }
+  setTeamCache(code, c);
 }
 function cachedTeamPull(code, since) {
   const c = teamEventCache.get(code);
   if (!c || since > c.seq) return null;
   const events = c.events.filter(e => e.seq > since);
-  // 缓存窗口盖不住 since（中间事件被裁）则不冒充完整增量
-  if (since < c.seq && (!events.length || events[0].seq > since + 1)) return null;
+  // 缓存窗口盖不住 since（中间事件被裁）则不冒充完整增量：
+  // (since, seq] 内每个 seq 要么在窗口里、要么是被取代
+  // 快照/profile 的剪枝空洞（c.pruned 记账），否则回落 core。
+  if (since < c.seq) {
+    const missing = (c.seq - since) - events.length;
+    if (missing > 0) {
+      const prunedInRange = Array.isArray(c.pruned)
+        ? c.pruned.filter(seq => seq > since && seq <= c.seq).length : 0;
+      if (missing > prunedInRange) return null;
+    }
+  }
+  setTeamCache(code, c); // LRU 触摸，活跃房不被旧房挤掉
   return {
     ok: true, seq: c.seq, members: c.members,
     banned: Array.isArray(c.banned) ? c.banned : [],
@@ -705,6 +774,11 @@ function cachedTeamPull(code, since) {
   };
 }
 function notifyTeam(code) {
+  // 代次表同样限容：旧房 code 不无限堆积
+  if (!teamGen.has(code) && teamGen.size >= 32) {
+    const oldest = teamGen.keys().next().value;
+    if (oldest !== code && !teamWaiters.has(oldest)) teamGen.delete(oldest);
+  }
   // 代次先递增再唤醒：还没挂上 waiter 的长轮询靠代次
   // 变化发现丢唤醒（见 teamLongPull）
   teamGen.set(code, (teamGen.get(code) || 0) + 1);
@@ -758,7 +832,7 @@ async function teamLongPull(req, res, payload) {
       c.seq = Math.max(c.seq, out.seq);
       if (Array.isArray(out.members)) c.members = out.members;
       if (Array.isArray(out.banned)) c.banned = out.banned;
-      teamEventCache.set(code, c);
+      setTeamCache(code, c);
     }
     const remain = deadline - Date.now();
     // pull 期间代次变了 = 新事件已到但 notify 时 waiter

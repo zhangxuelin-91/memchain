@@ -200,6 +200,17 @@ fn has_latin_word(p: &str) -> bool {
 /// 总结必留最高优先（审计 0.4.12：更正句曾被关键词句挤出
 /// Top3，旧值反而被沉淀）。
 pub(crate) fn is_correction_sentence(p: &str) -> bool {
+    // 不在X在Y / 不在X而在Y：地点更正强信号（旧版只认不是…是…，
+    // 这类更正句被总结/残差丢掉，旧地点反而沉淀）
+    if let Some(at) = p.find("不在") {
+        let after = &p[at + "不在".len()..];
+        if after.contains("而在") || after.contains("，在") || after.contains(",在") {
+            return true;
+        }
+    }
+    if contains_any(p, &["不采用", "未采用", "不使用", "不选用", "放弃采用", "否决原", "改用"]) {
+        return true;
+    }
     if contains_any(
         p,
         &[
@@ -213,6 +224,7 @@ pub(crate) fn is_correction_sentence(p: &str) -> bool {
             let neg_at = p.find("不是").or_else(|| p.find("并非")).unwrap();
             let after = &p[neg_at..];
             if !(after.contains('，') && after.contains('是'))
+                && !after.contains("而是")
                 && !contains_any(p, &["更正", "纠正", "改为", "改成", "以此为准"])
             {
                 // 只有弱标记时再看其它强标记
@@ -236,6 +248,11 @@ fn sentence_score(p: &str, role: &str) -> i64 {
         sc += 4;
     }
     if crate::priority::has_strong_signal(p) {
+        sc += 3;
+    }
+    // 属性-值句（X的预算是…/会议时间是下午三点）是事实载体，
+    // 总结排序不许被关键词句挤掉
+    if crate::doc::extract_pairs(p).iter().any(|pair| !pair.tentative) {
         sc += 3;
     }
     if p.ends_with('？') || p.ends_with('?') {
@@ -301,7 +318,8 @@ fn negated_old_sentence(p: &str, corrections: &[String]) -> bool {
             if p_pairs.iter().any(|pp| {
                 crate::query::canon_attr(&pp.attr) == crate::query::canon_attr(&cp.attr)
                     && (pp.subject == cp.subject || pp.subject.is_empty() || cp.subject.is_empty())
-                    && pp.value != cp.value
+                    && crate::doc::canon_value(&pp.value)
+                        != crate::doc::canon_value(&cp.value)
                     && !pp.value.starts_with(&cp.value)
                     && !cp.value.starts_with(&pp.value)
             }) {
@@ -381,7 +399,7 @@ pub fn summarize_node(text: &str, role: &str) -> Summary {
     // 正文组装更正句在前（封顶截断不许把更正截掉），其余原文序
     chosen.sort_by_key(|x| (!is_correction_sentence(&parts[x.0]), x.0));
     let best = ranked[0];
-    let breakthrough = has_break_signal(text);
+    let breakthrough = parts.iter().any(|p| has_break_signal(p));
     // 长度只给少量分：长篇废话不能靠字数混进高优先级；
     // 更正句的 +100 只定保留序，计分封顶
     let score = 20.0
@@ -510,7 +528,7 @@ fn value_slots_key(t: &str) -> String {
         "星期六",
         "星期日",
     ];
-    const NEG_WORDS: &[&str] = &["不要", "不能", "禁止", "取消", "没有", "不许", "拒绝"];
+    const NEG_WORDS: &[&str] = &["不要", "不能", "禁止", "取消", "没有", "不许", "拒绝", "不采用", "未采用", "不在", "不是", "未完成", "没完成", "否决"];
     let mut slots: Vec<String> = Vec::new();
     // 中文数字连续串（至少两字，或带量级字；单个「一/十」太常见不计）
     let chars: Vec<char> = t.chars().collect();
@@ -563,12 +581,55 @@ fn attr_value_conflict(a: &str, b: &str) -> bool {
         pb.iter().any(|y| {
             crate::query::canon_attr(&x.attr) == crate::query::canon_attr(&y.attr)
                 && (x.subject == y.subject || x.subject.is_empty() || y.subject.is_empty())
-                && x.value != y.value
+                && crate::doc::canon_value(&x.value) != crate::doc::canon_value(&y.value)
                 // 值互为前缀多半是抽取长度差异（陈晓峰 vs 陈晓峰后续），不算冲突
                 && !x.value.starts_with(&y.value)
                 && !y.value.starts_with(&x.value)
         })
     })
+}
+
+/// 极性签名：否定标记+其后对象（不采用旧方案/不在报告厅/
+/// 未完成/没有过敏）。长模板只翻极性时词面重合仍 >0.9，
+/// 签名不同即不同事实，绝不去重（审计：更正句被近重复吞）。
+fn polarity_key(t: &str) -> String {
+    const NEG: &[&str] = &[
+        "不采用", "未采用", "不使用", "不选用", "不在", "不是", "并非",
+        "不要", "不能", "不用", "不许", "不得", "没有", "禁止", "拒绝",
+        "取消", "否决", "未完成", "没完成", "未", "没", "无", "别", "不",
+    ];
+    const IDIOM: &[&str] = &[
+        "不仅", "不但", "不管", "不论", "不止", "不妨", "不然", "不错",
+        "不禁", "不由", "不免", "不料", "没问题", "没关系", "无论",
+        "无疑", "别说", "别看", "未来", "未必", "未免", "无线", "无聊",
+        "无所谓", "无奈", "别人", "别墅", "不过", "不愧", "不时",
+    ];
+    let mut sig: Vec<String> = Vec::new();
+    let mut rest = t.to_string();
+    for marker in NEG {
+        // 长标记优先抹除，避免不在同时计出未/没等短标记
+        while let Some(at) = rest.find(marker) {
+            let after = &rest[at + marker.len()..];
+            let obj: String = after
+                .chars()
+                .take_while(|c| {
+                    (('\u{4e00}'..='\u{9fff}').contains(c) || c.is_ascii_alphanumeric())
+                        && !"的了是为在和与或就都也把被让给对从到，。；、".contains(*c)
+                })
+                .take(4)
+                .collect();
+            let entry = format!("{marker}{obj}");
+            // 单字标记无对象（区别的别）不计极性
+            if !(marker.chars().count() == 1 && obj.is_empty())
+                && !IDIOM.iter().any(|w| entry.starts_with(w))
+            {
+                sig.push(entry);
+            }
+            rest.replace_range(at..at + marker.len(), " ");
+        }
+    }
+    sig.sort();
+    sig.join(",")
 }
 
 /// 近重复判定：数字/金额/中文数值/日期/否定/属性值不同 = 不同
@@ -588,6 +649,7 @@ pub fn near_dup(a: &str, b: &str) -> bool {
         let ent_a: HashSet<String> = crate::extract::entity_keys(a).into_iter().collect();
         let ent_b: HashSet<String> = crate::extract::entity_keys(b).into_iter().collect();
         numbers_key(a) == numbers_key(b)
+            && polarity_key(a) == polarity_key(b)
             && value_slots_key(a) == value_slots_key(b)
             && !attr_value_conflict(a, b)
             && ent_a == ent_b

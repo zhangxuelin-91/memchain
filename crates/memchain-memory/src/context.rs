@@ -6,6 +6,7 @@
 //! 动的只是发给模型的窗口形态。
 
 use crate::priority::{has_strong_signal, is_filler_sentence};
+use crate::extract::entity_keys;
 use crate::text::{split_sentences, summarize_node};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -16,6 +17,82 @@ pub struct HistoryTurn {
 
 fn chars(s: &str) -> usize {
     s.chars().count()
+}
+
+/// 续聊/指代查询判定：那个/它/刚才/继续…，或短省略问句
+/// （预算呢？负责人是谁？）本身不带主体，单独检索召不回。
+pub fn is_continuation_query(query: &str) -> bool {
+    let q = query.trim();
+    if q.is_empty() {
+        return false;
+    }
+    const MARKERS: &[&str] = &[
+        "那个", "这个", "刚才", "上面", "前面", "之前说的", "上次说的",
+        "继续", "接着", "然后呢", "它", "他", "她", "该项目", "该计划",
+        "怎么样了", "进展呢", "后来呢",
+    ];
+    if MARKERS.iter().any(|m| q.contains(m)) {
+        return true;
+    }
+    // 短省略问句：无实体专名、带疑问尾巴（预算呢/地点在哪）
+    let chars = q.chars().count();
+    chars <= 12
+        && entity_keys(q).is_empty()
+        && (q.ends_with('呢') || q.ends_with('吗') || q.ends_with('？')
+            || q.ends_with('?') || q.contains("是谁") || q.contains("在哪")
+            || q.contains("多少") || q.contains("什么时候"))
+}
+
+/// 续聊指代查询扩展：把最近轮次的锚点（实体专名优先，
+/// 无实体时最近一条用户句）拼进检索查询，"那个预算呢"
+/// 才能召回青岚计划的预算节点。非续聊查询原样返回，
+/// 查询已带实体时不重复拼。
+pub fn expand_continuation_query(query: &str, recent: &[HistoryTurn]) -> String {
+    let q = query.trim();
+    if q.is_empty() || recent.is_empty() || !is_continuation_query(q) {
+        return query.to_string();
+    }
+    if !entity_keys(q).is_empty() {
+        return query.to_string();
+    }
+    // 锚点实体：最近轮次优先，至多 3 个
+    let mut anchors: Vec<String> = Vec::new();
+    for turn in recent.iter().rev().take(6) {
+        for e in entity_keys(&turn.text) {
+            if !anchors.contains(&e) && !q.contains(&e) {
+                anchors.push(e);
+            }
+        }
+        if anchors.len() >= 3 {
+            break;
+        }
+    }
+    anchors.truncate(3);
+    if !anchors.is_empty() {
+        return format!("{} {}", anchors.join(" "), q);
+    }
+    // 无实体锚点：拼最近一条有信息量的用户句（截断防噪声）
+    for turn in recent.iter().rev().take(6) {
+        if turn.role != "user" {
+            continue;
+        }
+        let text = turn.text.trim();
+        if text.is_empty() || text == q {
+            continue;
+        }
+        let anchor: String = split_sentences(text)
+            .into_iter()
+            .filter(|sent| !is_filler_sentence(sent))
+            .last()
+            .unwrap_or_else(|| text.chars().take(60).collect())
+            .chars()
+            .take(60)
+            .collect();
+        if !anchor.is_empty() {
+            return format!("{anchor} {q}");
+        }
+    }
+    query.to_string()
 }
 
 /// 把历史对话打包进 `budget_chars` 字预算（约等于 token 上限口径）。

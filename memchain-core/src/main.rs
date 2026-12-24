@@ -3842,6 +3842,87 @@ fn note_team_code_failure(req: &Json, body: &Json) {
 // team op 从 kv 恢复（同码内存已有则不覆盖，内存更新）。
 // 旧版只有 `team-room` {code,role,created} 时无状态可恢复，
 // 照旧建新房——不假装旧房间还在。
+/// 房间全状态直拼 JSON（不 parse）：事件 type/memberId/payload
+/// 本就是 JSON 文本（push 时 to_line / restore 时 to_line），
+/// 原样嵌入即可。旧版每次 persist 把 MB 级快照 payload 全量
+/// Parser::parse 再 to_line，心跳每 10 秒一人触发一次全量
+/// 解析+序列化，是队长机卡顿大头。字符串字段（code/成员/
+/// 哈希/去重键）仍走 Json::Str 转义，不手拼裸字符串。
+fn team_state_line<'a>(
+    rooms: impl Iterator<Item = (&'a String, &'a memchain_team::TeamRoom)>,
+) -> String {
+    let esc = |v: &str| Json::Str(v.to_string()).to_line();
+    let mut out = String::from("{\"rooms\":{");
+    let mut first_room = true;
+    for (code, room) in rooms {
+        if !first_room { out.push(','); }
+        first_room = false;
+        out.push_str(&esc(code));
+        out.push_str(":{\"created\":");
+        out.push_str(&room.created.to_string());
+        out.push_str(",\"members\":[");
+        for (i, m) in room.members.iter().enumerate() {
+            if i > 0 { out.push(','); }
+            out.push_str(&esc(m));
+        }
+        out.push_str("],\"tokenHashes\":{");
+        for (i, (k, v)) in room.token_hashes.iter().enumerate() {
+            if i > 0 { out.push(','); }
+            out.push_str(&esc(k));
+            out.push(':');
+            out.push_str(&esc(v));
+        }
+        out.push_str("},\"banned\":[");
+        for (i, m) in room.banned.iter().enumerate() {
+            if i > 0 { out.push(','); }
+            out.push_str(&esc(m));
+        }
+        out.push_str("],\"seq\":");
+        out.push_str(&room.seq.to_string());
+        out.push_str(",\"events\":[");
+        for (i, ev) in room.events.iter().enumerate() {
+            if i > 0 { out.push(','); }
+            out.push_str("{\"seq\":");
+            out.push_str(&ev.seq.to_string());
+            out.push_str(",\"type\":");
+            out.push_str(&ev.kind_json);
+            if let Some(m) = &ev.member_id_json {
+                out.push_str(",\"memberId\":");
+                out.push_str(m);
+            }
+            if let Some(pl) = &ev.payload_json {
+                out.push_str(",\"payload\":");
+                out.push_str(pl);
+            }
+            if let Some(k) = &ev.dedup_key {
+                out.push_str(",\"dedupKey\":");
+                out.push_str(&esc(k));
+            }
+            out.push_str(",\"at\":");
+            out.push_str(&ev.at.to_string());
+            out.push('}');
+        }
+        out.push_str("]}");
+    }
+    out.push_str("}}");
+    out
+}
+
+/// 上次全量落盘成功时刻（profile 心跳防抖用）。
+fn team_last_persist_ok() -> &'static Mutex<i64> {
+    static LAST: OnceLock<Mutex<i64>> = OnceLock::new();
+    LAST.get_or_init(|| Mutex::new(0))
+}
+
+/// profile 心跳防抖判定：30 秒内刚全量落盘过就跳过本次
+/// （心跳只刷新 at/昵称/模型，下一心跳 10 秒后或任一真
+/// 事件都会带上最新资料全量落盘；进程恰在此窗崩溃最多
+/// 丢 30 秒心跳，重启后在线判定按旧 at 变灰、成员下一
+/// 心跳即恢复，不丢任务/聊天）。
+fn profile_persist_debounced(last_ok_ms: i64, now_ms: i64) -> bool {
+    last_ok_ms > 0 && now_ms >= last_ok_ms && now_ms - last_ok_ms < 30_000
+}
+
 fn team_persist(store: &Store) -> bool {
     // 恢复失败（kv 读不出/状态损坏）时禁止全量落盘：
     // 内存里是空/半截房间，写回去会把旧状态永久覆盖
@@ -3853,61 +3934,36 @@ fn team_persist(store: &Store) -> bool {
     {
         return false;
     }
-    let rooms = team_rooms()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .snapshot();
-    let obj: Vec<(String, Json)> = rooms
-        .into_iter()
-        .map(|(code, room)| {
-            let events: Vec<Json> = room
-                .events
-                .iter()
-                .map(|ev| {
-                    let mut pairs: Vec<(String, Json)> = vec![
-                        ("seq".into(), Json::Num(ev.seq.to_string())),
-                        (
-                            "type".into(),
-                            Parser::parse(&ev.kind_json).unwrap_or(Json::Null),
-                        ),
-                    ];
-                    if let Some(m) = &ev.member_id_json {
-                        pairs.push(("memberId".into(), Parser::parse(m).unwrap_or(Json::Null)));
-                    }
-                    if let Some(pl) = &ev.payload_json {
-                        pairs.push(("payload".into(), Parser::parse(pl).unwrap_or(Json::Null)));
-                    }
-                    if let Some(k) = &ev.dedup_key {
-                        pairs.push(("dedupKey".into(), Json::Str(k.clone())));
-                    }
-                    pairs.push(("at".into(), Json::Num(ev.at.to_string())));
-                    Json::Obj(pairs)
-                })
-                .collect();
-            (
-                code,
-                Json::Obj(vec![
-                    ("created".into(), Json::Num(room.created.to_string())),
-                    (
-                        "members".into(),
-                        Json::Arr(room.members.into_iter().map(Json::Str).collect()),
-                    ),
-                    (
-                        "tokenHashes".into(),
-                        Json::Obj(room.token_hashes.into_iter().map(|(k, v)| (k, Json::Str(v))).collect()),
-                    ),
-                    (
-                        "banned".into(),
-                        Json::Arr(room.banned.into_iter().map(Json::Str).collect()),
-                    ),
-                    ("seq".into(), Json::Num(room.seq.to_string())),
-                    ("events".into(), Json::Arr(events)),
-                ]),
-            )
-        })
-        .collect();
-    let state = Json::Obj(vec![("rooms".into(), Json::Obj(obj))]);
-    store.kv_set("team-rooms-state", &state.to_line()).is_ok()
+    // 持锁直拼字符串（memcpy 级），不克隆整房、不 parse
+    // payload；拼完释放锁再写 kv，不堵其它 team op。
+    let line = {
+        let rooms = team_rooms().lock().unwrap_or_else(|e| e.into_inner());
+        team_state_line(rooms.iter_rooms())
+    };
+    let ok = store.kv_set("team-rooms-state", &line).is_ok();
+    if ok {
+        *team_last_persist_ok().lock().unwrap_or_else(|e| e.into_inner()) =
+            memchain_storage::now_ms();
+    }
+    ok
+}
+
+/// push 落盘：profile 心跳走防抖，其余事件（去重命中重试
+/// 在内）照旧立即全量落盘，persisted 口径不变。
+fn team_persist_for_push(store: &Store, kind: &str) -> bool {
+    if kind == "profile"
+        && team_restore_blocked_for()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_none()
+        && profile_persist_debounced(
+            *team_last_persist_ok().lock().unwrap_or_else(|e| e.into_inner()),
+            memchain_storage::now_ms(),
+        )
+    {
+        return true;
+    }
+    team_persist(store)
 }
 
 fn team_restored_for() -> &'static Mutex<Option<String>> {
@@ -4180,6 +4236,11 @@ fn handle_team_join(req: &Json) -> Json {
     if member_id == memchain_team::collab::CAPTAIN_ID {
         return err_status(403, "成员标识不能用队长标识，换一个再加入");
     }
+    // 超长/控制字符 memberId 明确 400（不冒充房间不存在
+    // 触发错码限速）：MB 级 id 会撑爆名单与每次全量落盘。
+    if !memchain_team::collab::is_valid_member_id(&member_id) {
+        return err_status(400, "成员标识不对（太长或含特殊字符），换一个再加入");
+    }
     let presented = pick_str_or_empty(req, &b, "memberToken");
     // 成员自生成令牌哈希（0.4.12）：新成员/旧房迁移时
     // 直接存此哈希不回明文，响应丢失不锁死。已有哈希
@@ -4356,6 +4417,17 @@ fn handle_team_push(req: &Json) -> Json {
         // 真值在 sidecar）；远程必须是已加入成员且类型在白名单内，
         // 队长专属 snapshot/task/transfer 远程一律拒绝
         // （真值 memchain-team collab::authorize_push）。
+        // 体积上限本地/远程同口径（队长 chat/announce/profile
+        // 不再全放行）；身份/白名单只验远程。
+        let payload_bytes = payload_json.as_deref().map(|s| s.len()).unwrap_or(0);
+        let text_chars = if kind == "chat" || kind == "announce" {
+            pick(req, &b, "payload")
+                .and_then(|p| p.get("text"))
+                .and_then(|t| t.as_str())
+                .map(|t| t.trim().chars().count())
+        } else {
+            None
+        };
         if remote {
             // 被踢拉黑结构化 reason：成员机据此提示并退出
             // 房间态，不再无限重试心跳（0.4.12）
@@ -4371,25 +4443,25 @@ fn handle_team_push(req: &Json) -> Json {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .authorize_member(&code, &member, &team_token_hash(&presented));
-            let payload_bytes = payload_json.as_deref().map(|s| s.len()).unwrap_or(0);
-            let chat_chars = if kind == "chat" {
-                pick(req, &b, "payload")
-                    .and_then(|p| p.get("text"))
-                    .and_then(|t| t.as_str())
-                    .map(|t| t.trim().chars().count())
-            } else {
-                None
-            };
             if let Err(hint) = memchain_team::collab::authorize_push(
                 &kind,
                 true,
                 is_member,
                 &member,
                 payload_bytes,
-                chat_chars,
+                text_chars,
             ) {
                 return err_status(403, hint);
             }
+        } else if let Err(hint) = memchain_team::collab::authorize_push(
+            &kind,
+            false,
+            false,
+            &member,
+            payload_bytes,
+            text_chars,
+        ) {
+            return err_status(403, hint);
         }
         {
             let rooms = team_rooms().lock().unwrap_or_else(|e| e.into_inner());
@@ -4416,7 +4488,10 @@ fn handle_team_push(req: &Json) -> Json {
             );
         match pushed {
             Some((seq, deduped)) => {
-                if kind == "leave" && member == memchain_team::collab::CAPTAIN_ID && !remote {
+                // 副作用只在首次入列时做（!deduped）：去重命中的
+                // 是网络重试，原副作用已做过；照做会在 unban 后
+                // 重踢、重入后重退、队长重建同码房后误删新房。
+                if !deduped && kind == "leave" && member == memchain_team::collab::CAPTAIN_ID && !remote {
                     // 队长退出即撤销房间（0.4.12）：整房删除，
                     // 旧房不再永久留在落盘里；成员再同步得
                     // team_room_gone 并退出房间态。
@@ -4424,17 +4499,17 @@ fn handle_team_push(req: &Json) -> Json {
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .remove_room(&code);
-                } else if kind == "leave" {
+                } else if !deduped && kind == "leave" {
                     let mut rooms = team_rooms().lock().unwrap_or_else(|e| e.into_inner());
                     rooms.remove_member(&code, &member);
                     rooms.clear_token(&code, &member);
-                } else if kind == "kick" && member == memchain_team::collab::CAPTAIN_ID && !remote {
+                } else if !deduped && kind == "kick" && member == memchain_team::collab::CAPTAIN_ID && !remote {
                     if let Some(who) = pick(req, &b, "payload")
                         .and_then(|x| x.get("memberId")).and_then(|x| x.as_str()) {
                         team_rooms().lock().unwrap_or_else(|e| e.into_inner())
                             .ban_member(&code, who);
                     }
-                } else if kind == "unban" && member == memchain_team::collab::CAPTAIN_ID && !remote {
+                } else if !deduped && kind == "unban" && member == memchain_team::collab::CAPTAIN_ID && !remote {
                     // 解除移出：摘黑名单后对方凭邀请码可重入
                     // （不自动拉回、旧令牌不恢复）
                     if let Some(who) = pick(req, &b, "payload")
@@ -4447,7 +4522,7 @@ fn handle_team_push(req: &Json) -> Json {
                 // 正是上次 persisted=false 没存下的，假报
                 // true 会让重试方以为已落盘。persisted=false
                 // 时 sidecar 不入缓存不唤醒、api 抛错重试。
-                let persisted = store.map(|s| team_persist(s)).unwrap_or(false);
+                let persisted = store.map(|s| team_persist_for_push(s, &kind)).unwrap_or(false);
                 ok(vec![
                     ("seq".into(), Json::Num(seq.to_string())),
                     ("deduped".into(), Json::Bool(deduped)),
@@ -8808,6 +8883,102 @@ mod tests {
         // 状态修好后下个 op 重试恢复成功，建房恢复正常
         let v = call(r#""op":"team.create","body":{"force":true}"#.into());
         assert!(is_ok(&v), "恢复重试成功后建房：{v:?}");
+        reset();
+    }
+
+    #[test]
+    fn team_deduped_side_effects_join_guard_and_local_limits() {
+        let _guard = DATA_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let root = TempDir::new("team-dedup-side");
+        let db = root.0.join("memchain.db");
+        let mut db_json = String::new();
+        write_json_string(&db.to_string_lossy(), &mut db_json);
+        let call = |body: String| -> Json {
+            Parser::parse(&handle_line(&format!(r#"{{"dbPath":{db_json},{body}}}"#))).unwrap()
+        };
+        let reset = || {
+            *team_rooms().lock().unwrap_or_else(|e| e.into_inner()) = TeamRooms::new();
+            *team_restored_for().lock().unwrap_or_else(|e| e.into_inner()) = None;
+            *team_restore_blocked_for().lock().unwrap_or_else(|e| e.into_inner()) = None;
+            *team_last_persist_ok().lock().unwrap_or_else(|e| e.into_inner()) = 0;
+        };
+        reset();
+        let v = call(r#""op":"team.create","body":{"force":true}"#.into());
+        let code = v.get("code").unwrap().as_str().unwrap().to_string();
+        // join 超长/控制字符 memberId 明确拒，不进名单
+        let long_id = "m".repeat(129);
+        let v = call(format!(
+            r#""op":"team.join","body":{{"code":"{code}","memberId":"{long_id}"}}"#
+        ));
+        assert!(!is_ok(&v), "超长 memberId 拒：{v:?}");
+        let v = call(format!(
+            r#""op":"team.join","body":{{"code":"{code}","memberId":"m1\nx"}}"#
+        ));
+        assert!(!is_ok(&v), "控制字符 memberId 拒：{v:?}");
+        let hash = memchain_update::sha256_hex(b"tok-m1");
+        let v = call(format!(
+            r#""op":"team.join","body":{{"code":"{code}","memberId":"m1","memberTokenHash":"{hash}"}}"#
+        ));
+        assert!(is_ok(&v), "{v:?}");
+        // kick 带幂等键 -> unban -> 原 kick 重试（deduped）
+        // 不得把已解除的人重新拉黑
+        let kick = format!(
+            r#""op":"team.push","body":{{"code":"{code}","type":"kick","memberId":"captain","clientEventId":"kick-1","payload":{{"memberId":"m1"}}}}"#
+        );
+        assert!(is_ok(&call(kick.clone())));
+        assert!(is_ok(&call(format!(
+            r#""op":"team.push","body":{{"code":"{code}","type":"unban","memberId":"captain","payload":{{"memberId":"m1"}}}}"#
+        ))));
+        let v = call(kick);
+        assert_eq!(v.get("deduped"), Some(&Json::Bool(true)), "{v:?}");
+        let v = call(format!(
+            r#""op":"team.join","body":{{"code":"{code}","memberId":"m1","memberTokenHash":"{hash}"}}"#
+        ));
+        assert!(is_ok(&v), "deduped kick 重试不得重拉黑：{v:?}");
+        // leave 带幂等键 -> 重入 -> 原 leave 重试不得再踢出
+        let leave = format!(
+            r#""op":"team.push","body":{{"code":"{code}","type":"leave","memberId":"m1","clientEventId":"leave-1","payload":{{}}}}"#
+        );
+        assert!(is_ok(&call(leave.clone())));
+        let v = call(format!(
+            r#""op":"team.join","body":{{"code":"{code}","memberId":"m1","memberTokenHash":"{hash}"}}"#
+        ));
+        assert!(is_ok(&v), "leave 后重入：{v:?}");
+        let v = call(leave);
+        assert_eq!(v.get("deduped"), Some(&Json::Bool(true)), "{v:?}");
+        let v = call(format!(r#""op":"team.pull","body":{{"code":"{code}","since":0}}"#));
+        assert_eq!(
+            v.get("members").unwrap().as_arr().unwrap(),
+            &vec![Json::Str("m1".into())],
+            "deduped leave 重试不得再移除：{v:?}"
+        );
+        // 队长本地 announce/profile/chat 体积同远程
+        let big_text = "告".repeat(2001);
+        let v = call(format!(
+            r#""op":"team.push","body":{{"code":"{code}","type":"announce","memberId":"captain","payload":{{"text":"{big_text}"}}}}"#
+        ));
+        assert!(!is_ok(&v), "本地超长公告拒：{v:?}");
+        let big_name = "名".repeat(6000);
+        let v = call(format!(
+            r#""op":"team.push","body":{{"code":"{code}","type":"profile","memberId":"captain","payload":{{"name":"{big_name}"}}}}"#
+        ));
+        assert!(!is_ok(&v), "本地超大 profile 拒：{v:?}");
+        let v = call(format!(
+            r#""op":"team.push","body":{{"code":"{code}","type":"chat","memberId":"captain","payload":{{"id":"c1","text":"{big_text}"}}}}"#
+        ));
+        assert!(!is_ok(&v), "本地超长聊天拒：{v:?}");
+        // persist 直拼：payload 原样嵌入、整行可 parse 回
+        let line = {
+            let rooms = team_rooms().lock().unwrap_or_else(|e| e.into_inner());
+            team_state_line(rooms.iter_rooms())
+        };
+        let parsed = Parser::parse(&line).unwrap();
+        assert!(parsed.get("rooms").unwrap().get(&code).is_some(), "{line}");
+        // profile 防抖判定纯函数
+        assert!(!profile_persist_debounced(0, 100_000));
+        assert!(profile_persist_debounced(100_000, 110_000));
+        assert!(!profile_persist_debounced(100_000, 130_000));
+        assert!(!profile_persist_debounced(100_000, 90_000));
         reset();
     }
 

@@ -63,6 +63,10 @@ const STRONG_WORDS: &[&str] = &[
     "下一步", "待办", "还没", "尚未", "未完成", "未解决", "接下来要", "后续要",
     "待确认", "待完成", "待解决", "待处理", "待提交", "待验收", "待联调",
     "待定", "待办事项", "要交", "记得带", "记得交",
+    // 个人健康/身份事实（审计：过敏句残差被丢、提炼不沉淀）
+    "过敏", "不耐受", "忌口", "血型", "生日", "吃不了", "不能吃",
+    // 更正/否决强信号（不采用旧方案是决定，不是闲谈）
+    "不采用", "未采用", "不使用", "否决", "不选用", "放弃采用",
 ];
 
 /// 「待X」待办式：待+汉字动作（待验收/待提交/待盖章），
@@ -113,8 +117,64 @@ fn has_number_fact(text: &str) -> bool {
     false
 }
 
+/// 时间点强信号：下午三点/上午9点半/晚上八点一刻/15:30/三点钟。
+/// 裸「一点/有点」不是时间点，须带时段前缀或点半/点钟/点X分。
+fn has_time_point(text: &str) -> bool {
+    let chars: Vec<char> = text.chars().collect();
+    // HH:MM
+    for w in chars.windows(4) {
+        if w[0].is_ascii_digit() && w[1].is_ascii_digit()
+            && (w[2] == ':' || w[2] == '：') && w[3].is_ascii_digit()
+        {
+            return true;
+        }
+    }
+    const ZH_NUM: &str = "零一二三四五六七八九十两";
+    let is_num = |c: char| c.is_ascii_digit() || ZH_NUM.contains(c);
+    for i in 0..chars.len() {
+        if chars[i] != '点' || i == 0 || !is_num(chars[i - 1]) {
+            continue;
+        }
+        // 点前数字串起点
+        let mut start = i;
+        while start > 0 && is_num(chars[start - 1]) {
+            start -= 1;
+        }
+        let before: String = chars[..start].iter().collect();
+        let has_period = ["上午", "下午", "晚上", "早上", "早晨", "中午", "凌晨",
+            "傍晚", "夜里", "今晚", "明早", "明晚"]
+            .iter().any(|w| before.ends_with(w));
+        let after: String = chars[i + 1..].iter().take(3).collect();
+        if has_period
+            || after.starts_with('半')
+            || after.starts_with("一刻")
+            || after.starts_with('钟')
+            || (after.chars().next().map_or(false, is_num)
+                && after.contains('分'))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// 假设句：如果/假如/要是/万一…是条件推演不是已确认事实，
+/// 不提炼成事实节点。带明确决定/规则标记的预案句
+/// （决定：如果下雨就改期）是已定规则，不算纯假设。
+pub fn is_hypothetical_sentence(s: &str) -> bool {
+    let t = js_trim(s);
+    if !contains_any(t, &["如果", "假如", "要是", "万一", "假设", "假使", "倘若"]) {
+        return false;
+    }
+    !contains_any(
+        t,
+        &["决定", "确定", "记住", "必须", "规则", "以此为准", "定版", "拍板"],
+    )
+}
+
 pub fn has_strong_signal(text: &str) -> bool {
     contains_any(text, STRONG_WORDS)
+        || has_time_point(text)
         || has_pending_pattern(text)
         || (contains_any(text, DATE_WORDS) && has_number_fact(text))
         || (has_number_fact(text)
@@ -192,6 +252,10 @@ pub fn is_filler_sentence(s: &str) -> bool {
     {
         return true;
     }
+    // 假设句不沉淀成事实（如果预算改成2000…不是已确认值）
+    if is_hypothetical_sentence(t) {
+        return true;
+    }
     // 纯提问：问句本身不沉淀（答案/决定才沉淀）；被问的命题
     // 带负责人/预算等强信号也不算断言（负责人是李四吗）
     if is_pure_question(t) {
@@ -207,25 +271,28 @@ pub fn is_filler_sentence(s: &str) -> bool {
 /// 突破/强信号必记；高分记；其余低分闲谈不记（原文仍在对话里，
 /// 只是不进记忆/轨迹，不占上下文预算）。
 pub fn worth_remembering(text: &str, role: &str, score: i64, breakthrough: bool) -> bool {
-    // 整条都是纯提问：强信号/高分也不沉淀（问题不是事实）
+    // 整条都是纯提问/假设/废话：强信号/高分也不沉淀
+    // （问题与假设不是事实，强信号词在问句里不算断言）
     let sentences = crate::text::split_sentences(text);
-    if !sentences.is_empty() && sentences.iter().all(|s| is_pure_question(s)) {
+    if !sentences.is_empty() && sentences.iter().all(|s| is_filler_sentence(s)) {
         return false;
     }
-    if breakthrough || has_strong_signal(text) {
+    // 强信号只看有信息量的句子：假设句里的预算/改为不许
+    // 把同条的闲谈句抬进记忆
+    let informative = crate::text::informative_sentences(text);
+    let eff: String = if informative.is_empty() {
+        text.to_string()
+    } else {
+        informative.concat()
+    };
+    if breakthrough || has_strong_signal(&eff) {
         return true;
-    }
-    if crate::text::split_sentences(text)
-        .iter()
-        .all(|s| is_filler_sentence(s))
-    {
-        return false;
     }
     if score >= 42 {
         return true;
     }
     // 用户亲口说的带数字/日期事实，哪怕分不高也留（个人事实）
-    role == "user" && score >= 40 && (has_number_fact(text) || contains_any(text, DATE_WORDS))
+    role == "user" && score >= 40 && (has_number_fact(&eff) || contains_any(&eff, DATE_WORDS))
 }
 
 #[cfg(test)]

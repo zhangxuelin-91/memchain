@@ -1222,6 +1222,9 @@ export default function App() {
           <ChatView
             key={session?.id ?? 'none'}
             messages={session?.messages ?? []}
+            sessionId={session?.id ?? null}
+            typing={s.busy && !!session && s.generatingId === session.id}
+            busy={s.busy}
             ctx={ctx}
             onAsk={(a) => s.sendMessage(a)}
             onMessageAction={(i, action) => {

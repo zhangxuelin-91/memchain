@@ -69,6 +69,16 @@ const OPEN_MARKERS: &[&str] = &[
     "记得带",
     "计划取消",
     "准备取消",
+    // 未完成改述（审计：没完成/尚未…关不掉也进不了 frontier）
+    "没完成",
+    "还没做完",
+    "没做完",
+    "未做完",
+    "尚未",
+    "还没搞定",
+    "未搞定",
+    "还没验收",
+    "还没提交",
 ];
 const DONE_MARKERS: &[&str] = &[
     "已完成",
@@ -97,6 +107,25 @@ const DONE_MARKERS: &[&str] = &[
     "联调完了",
     "提交了",
     "交上去了",
+    // 口语完成改述（做完啦/验收过了关不掉意图）
+    "做完啦",
+    "做完咯",
+    "完成啦",
+    "搞定啦",
+    "弄完啦",
+    "弄好啦",
+    "处理好啦",
+    "办好啦",
+    "验收过了",
+    "验收过啦",
+    "验收完啦",
+    "过了验收",
+    "提交啦",
+    "交付啦",
+    "上线啦",
+    "已经做完",
+    "已做完",
+    "联调完啦",
 ];
 /// 取消改述标记（审计：取消X/不用做了/作废关不掉意图）。
 const CANCEL_MARKERS: &[&str] = &[
@@ -115,6 +144,15 @@ const CANCEL_MARKERS: &[&str] = &[
     "作废处理",
     "已作废",
     "取消了",
+    // 口语取消改述（不要做了关不掉意图）
+    "不要做了",
+    "不要再做了",
+    "不做了",
+    "别做了",
+    "不用做啦",
+    "不要做啦",
+    "先不做了",
+    "不再做",
 ];
 
 /// 问句/假设守卫：「要不要取消？」「如果取消会怎样」
@@ -124,14 +162,19 @@ fn is_question_or_hypothesis(text: &str) -> bool {
     if crate::priority::is_pure_question(t) {
         return true;
     }
-    // 假设从句打头且无明确断言标记
-    let hypothetical = ["如果", "假如", "要是", "万一", "是否", "要不要", "能不能", "会不会"]
+    // 假设标记在断言标记之前才是假设（如果搞定了…不判 Done；
+    // 已经搞定了，如果还有问题再说 仍是 Done）
+    let hypo_at = ["如果", "假如", "要是", "万一", "是否", "要不要", "能不能", "会不会"]
         .iter()
-        .any(|w| t.contains(w));
-    hypothetical
-        && !["决定", "已经", "已取消", "搞定了", "完成了", "不用做了"]
-            .iter()
-            .any(|w| t.contains(w))
+        .filter_map(|w| t.find(w))
+        .min();
+    let Some(hypo_at) = hypo_at else { return false };
+    let assert_at = ["决定", "已经", "已取消", "搞定了", "完成了", "不用做了",
+        "不要做了", "做完啦", "验收过了"]
+        .iter()
+        .filter_map(|w| t.find(w))
+        .min();
+    assert_at.map_or(true, |a| hypo_at < a)
 }
 
 /// 取消断言：取消/作废/放弃且非否定（不要取消）、非问句假设、
@@ -170,7 +213,8 @@ fn has_cancel_assertion(text: &str) -> bool {
     }
     // 「下一步取消旧方案」是计划中的取消动作，不是已取消断言；
     // 已取消/取消了等过去式不受此限
-    let past = ["已取消", "取消了", "已作废", "放弃了", "不用做了"]
+    let past = ["已取消", "取消了", "已作废", "放弃了", "不用做了",
+        "不要做了", "不做了", "别做了", "不再做了"]
         .iter()
         .any(|w| text.contains(w));
     if !past
@@ -186,6 +230,45 @@ fn has_cancel_assertion(text: &str) -> bool {
     true
 }
 
+/// 完成标记的未否定出现位置：还没验收通过/未做完啦里的
+/// 完成标记被否定，不算 Done（旧版子串命中误关意图）。
+fn done_marker_positions(text: &str) -> Vec<usize> {
+    let mut out = Vec::new();
+    for m in DONE_MARKERS {
+        for (at, _) in text.match_indices(m) {
+            let before: String = text[..at].chars().rev().take(5)
+                .collect::<String>().chars().rev().collect();
+            let negated = ["还没", "尚未", "没有", "没", "未", "不曾", "别"]
+                .iter().any(|w| before.ends_with(w)
+                    || before.contains(&format!("{w}能"))
+                    || before.contains(&format!("{w}曾")));
+            if !negated {
+                out.push(at);
+            }
+        }
+    }
+    out
+}
+fn has_done_marker(text: &str) -> bool {
+    !done_marker_positions(text).is_empty()
+}
+
+/// Open 标记命中（要做否定守卫：不要做/不用做/要不要做/
+/// 不需要完成里的要做/需要完成不是未完成意图）。
+fn has_open_marker(text: &str) -> bool {
+    OPEN_MARKERS.iter().any(|m| {
+        text.match_indices(m).any(|(at, _)| {
+            if !["要做", "需要完成", "接下来要"].contains(m) {
+                return true;
+            }
+            let before: String = text[..at].chars().rev().take(4)
+                .collect::<String>().chars().rev().collect();
+            !["不", "别", "没必要", "不想", "不用", "要不", "无需", "无须"]
+                .iter().any(|w| before.ends_with(w))
+        })
+    })
+}
+
 /// 节点是否为工作意图及其状态；None=普通事实节点。
 pub fn intent_state_of(node: &Node) -> Option<IntentState> {
     let text = format!("{} {} {}", node.kind, node.title, node.body);
@@ -195,7 +278,7 @@ pub fn intent_state_of(node: &Node) -> Option<IntentState> {
     if has_cancel_assertion(&text) {
         return Some(IntentState::Done);
     }
-    let open = kind_intent || OPEN_MARKERS.iter().any(|m| text.contains(m));
+    let open = kind_intent || has_open_marker(&text);
     if !open {
         // 已完成的工作（标题/正文带计划/任务/目标且带完成标记）
         // 识别为 Done，frontier 据此排除而非当普通事实混入；
@@ -205,7 +288,7 @@ pub fn intent_state_of(node: &Node) -> Option<IntentState> {
             .any(|m| text.contains(m));
         if work_noun
             && !is_question_or_hypothesis(&text)
-            && DONE_MARKERS.iter().any(|m| text.contains(m))
+            && has_done_marker(&text)
         {
             return Some(IntentState::Done);
         }
@@ -218,8 +301,7 @@ pub fn intent_state_of(node: &Node) -> Option<IntentState> {
     // 在完成标记之后出现即仍 Open。
     let next_step_after_done = ["下一步", "接下来要", "接下来", "后续要", "然后要"]
         .iter()
-        .any(|m| match (text.rfind(m), DONE_MARKERS.iter()
-            .filter_map(|d| text.rfind(d)).max()) {
+        .any(|m| match (text.rfind(m), done_marker_positions(&text).into_iter().max()) {
             (Some(n), Some(d)) => n > d,
             (Some(_), None) => true,
             _ => false,
@@ -230,7 +312,7 @@ pub fn intent_state_of(node: &Node) -> Option<IntentState> {
         .iter()
         .any(|m| match (
             text.rfind(m),
-            DONE_MARKERS.iter().filter_map(|d| text.rfind(d)).max(),
+            done_marker_positions(&text).into_iter().max(),
         ) {
             (Some(p), Some(d)) => p > d,
             (Some(_), None) => true,
@@ -242,10 +324,15 @@ pub fn intent_state_of(node: &Node) -> Option<IntentState> {
         || text.contains("还没完成")
         || text.contains("未解决")
         || text.contains("待办")
-        || text.contains("待解决");
+        || text.contains("待解决")
+        || text.contains("没完成")
+        || text.contains("尚未")
+        || text.contains("还没做完")
+        || text.contains("没做完")
+        || text.contains("还没搞定");
     if !unfinished
         && !is_question_or_hypothesis(&text)
-        && DONE_MARKERS.iter().any(|m| text.contains(m))
+        && has_done_marker(&text)
     {
         return Some(IntentState::Done);
     }
@@ -378,6 +465,62 @@ pub fn derive_intents(nodes: &[Node]) -> Vec<WorkIntent> {
     out
 }
 
+/// 对象区分词：同实体+同动作但对象不同是两件工作
+/// （联调接口 vs 联调数据、采购设备 vs 采购材料），
+/// 去重签名只看实体+动作会把第二件误并掉。来源：
+/// 语义键（非实体/非动作/非泛化）+ 对象名词 + 期次/组别/
+/// 字母编号等区分标记。抽不到对象词时为空集（兼容旧口径）。
+fn object_words(
+    n: &Node,
+    ents: &HashSet<String>,
+    acts: &HashSet<&'static str>,
+) -> (HashSet<String>, HashSet<String>) {
+    const OBJECT_NOUNS: &[&str] = &[
+        "设备", "材料", "接口", "数据", "文档", "报告", "清单", "合同",
+        "发票", "预算表", "验收表", "联调表", "服务器", "账号", "权限",
+        "页面", "功能", "模块", "数据库", "报表", "图纸", "样品", "货物",
+        "订单", "客户", "供应商", "场地", "教室", "实验室", "机房", "网络",
+        "系统", "平台", "网站", "小程序", "海报", "视频", "课件", "题库",
+        "名单", "证书", "奖状", "横幅", "展板", "道具", "服装", "车辆",
+        "住宿", "餐饮", "门票", "保险", "药品", "食材", "桌椅", "音响",
+        "灯光", "投影", "电脑", "打印机", "路由器", "交换机", "传感器",
+    ];
+    let text = format!("{} {}", n.title, n.body);
+    let mut out: HashSet<String> = HashSet::new();
+    for k in keys_of(n) {
+        if !is_generic_intent_key(&k)
+            && !ents.iter().any(|e| e.to_lowercase() == k)
+            && !acts.iter().any(|a| *a == k)
+        {
+            out.insert(k);
+        }
+    }
+    for w in OBJECT_NOUNS {
+        // 接口等词既是动作词表成员也是对象区分词，不排除
+        if text.contains(w) {
+            out.insert(w.to_string());
+        }
+    }
+    // 期次/组别/批次/版本 + 字母数字编号是强区分标记：
+    // 接口A 与接口B 共享对象词接口仍是两件工作，须单独判
+    let mut marks: HashSet<String> = HashSet::new();
+    let chars: Vec<char> = text.chars().collect();
+    for i in 0..chars.len().saturating_sub(1) {
+        let pair: String = chars[i..i + 2].iter().collect();
+        if "一二三四五六七八九十甲乙丙丁".contains(chars[i])
+            && "期组批版号队班".contains(chars[i + 1])
+        {
+            marks.insert(pair);
+        }
+    }
+    for t in tokenize(&text) {
+        if t.chars().all(|c| c.is_ascii_alphanumeric()) && !t.is_empty() {
+            marks.insert(t);
+        }
+    }
+    (out, marks)
+}
+
 /// 未完成工作前沿：Open 意图按优先级、新近排序，至多 limit 条。
 pub fn intent_frontier(nodes: &[Node], limit: usize) -> Vec<WorkIntent> {
     // 跨节点关闭：更晚出现的 Done 节点与 Open 意图共享 ≥2 实质键
@@ -414,7 +557,12 @@ pub fn intent_frontier(nodes: &[Node], limit: usize) -> Vec<WorkIntent> {
     let by_id: std::collections::HashMap<&str, &Node> =
         nodes.iter().map(|n| (n.id.as_str(), n)).collect();
     let mut seen_title: HashSet<String> = HashSet::new();
-    let mut seen_sig: Vec<(HashSet<String>, HashSet<&'static str>)> = Vec::new();
+    let mut seen_sig: Vec<(
+        HashSet<String>,
+        HashSet<&'static str>,
+        HashSet<String>,
+        HashSet<String>,
+    )> = Vec::new();
     open.retain(|i| {
         if !seen_title.insert(i.title.clone()) {
             return false;
@@ -425,16 +573,27 @@ pub fn intent_frontier(nodes: &[Node], limit: usize) -> Vec<WorkIntent> {
                     .into_iter().collect();
             let acts = actions_of(src);
             if !ents.is_empty() && !acts.is_empty() {
-                let dup = seen_sig.iter().any(|(e, a)| {
+                let (objs, marks) = object_words(src, &ents, &acts);
+                let dup = seen_sig.iter().any(|(e, a, o, m)| {
                     e.intersection(&ents).next().is_some()
                         && a.intersection(&acts).next().is_some()
                         // 动作集须大体重合，同项目两件不同工作不误并
                         && a.intersection(&acts).count() * 2 >= a.len().min(acts.len())
+                        // 对象区分：双方都有对象词且无交集 = 两件工作
+                        // （联调接口 vs 联调数据），不误并
+                        && (o.is_empty()
+                            || objs.is_empty()
+                            || o.intersection(&objs).next().is_some())
+                        // 强区分标记（接口A/B、一期/二期）双方都有
+                        // 且无交集时不误并，哪怕对象词相同
+                        && (m.is_empty()
+                            || marks.is_empty()
+                            || m.intersection(&marks).next().is_some())
                 });
                 if dup {
                     return false;
                 }
-                seen_sig.push((ents, acts));
+                seen_sig.push((ents, acts, objs, marks));
             }
         }
         true

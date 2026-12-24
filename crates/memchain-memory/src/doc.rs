@@ -16,6 +16,9 @@ pub struct AttrValue {
     pub attr: String,
     pub value: String,
     pub subject: String,
+    /// 问句/草案/假设/暂定等未确认表述中的属性-值对：
+    /// 不许时序取代已确认值（检索层据此定胜者）。
+    pub tentative: bool,
 }
 
 /// 文档索引项。
@@ -198,7 +201,7 @@ fn clean_subject(seg: &str) -> String {
     let mut i = 0usize;
     while i < chars.len() {
         let mut hit = None;
-        for sep in ["确认了", "决定把", "记录了"] {
+        for sep in ["确认了", "决定把", "记录了", "确认", "决定", "记录", "同步", "宣布"] {
             if starts_with(&chars, i, sep) {
                 hit = Some(sep.chars().count());
                 break;
@@ -206,8 +209,12 @@ fn clean_subject(seg: &str) -> String {
         }
         match hit {
             Some(n) => {
+                // 分隔词在段尾（青岚计划确认）时其后无主体，
+                // 不切，保留原段
+                if chars.len() - (i + n) >= 2 {
+                    seg_start = i + n;
+                }
                 i += n;
-                seg_start = i;
             }
             None => i += 1,
         }
@@ -225,6 +232,10 @@ fn clean_subject(seg: &str) -> String {
             "确认",
             "关于",
             "把",
+            // 草案/假设语境前缀不是主体的一部分：
+            // 草案里青岚计划/如果青岚计划 与青岚计划同主体分组
+            "草案里", "草稿里", "草案中", "草稿中", "备选里", "暂定",
+            "拟定", "如果", "假如", "要是", "假设", "万一", "初步",
         ] {
             if let Some(rest) = s.strip_prefix(p) {
                 s = rest.to_string();
@@ -246,94 +257,341 @@ fn clean_subject(seg: &str) -> String {
     s
 }
 
-fn subject_of(body: &str, attr: &str) -> String {
-    let needle = format!("的{attr}");
-    if let Some(byte_idx) = body.find(&needle) {
-        let before = &body[..byte_idx];
-        let last = before
-            .split(|c: char| {
-                is_js_space(c) || matches!(c, '，' | '。' | '；' | '、' | '！' | '？' | '：' | ':')
-            })
-            .last()
-            .unwrap_or("");
-        return clean_subject(last);
+/// 子句段清洗：取最后一个子句再 clean_subject。
+fn clean_subject_segment(seg: &str) -> String {
+    let last = seg
+        .split(|c: char| {
+            is_js_space(c) || matches!(c, '，' | ',' | '。' | '；' | '、' | '！' | '？' | '：' | ':')
+        })
+        .last()
+        .unwrap_or("");
+    clean_subject(last)
+}
+
+/// 属性原始串内含「主体<的>属性」时主体就取该的之前
+/// （命中位置就近绑定：两主体同属性时第二处不再错绑第一主体）。
+fn subject_from_attr_raw(raw: &str) -> String {
+    match raw.rfind('的') {
+        Some(at) if at > 0 => {
+            let subject = clean_subject_segment(&raw[..at]);
+            if js_len(&subject) >= 2 { subject } else { String::new() }
+        }
+        _ => String::new(),
     }
-    // 逗号主体句式：「青岚计划，预算是1000元」「记录一下，
-    // 青岚计划，预算是…」——主体在逗号前、属性紧跟逗号后。
-    // 旧版只认 X的属性/关于X，逗号主体抽不到主体，时序
-    // 分组永不触发、旧版胜出（审计缺陷 5）。
-    for comma_attr in [format!("，{attr}"), format!(",{attr}")] {
-        if let Some(byte_idx) = body.find(&comma_attr) {
-            let before = &body[..byte_idx];
-            let last = before
-                .split(|c: char| {
-                    is_js_space(c)
-                        || matches!(c, '，' | ',' | '。' | '；' | '、' | '！' | '？' | '：' | ':')
-                })
-                .last()
-                .unwrap_or("");
-            let subject = clean_subject(last);
-            // 主体须像专名：2-12 字且不含动词/虚词尾巴
-            if (2..=12).contains(&js_len(&subject))
-                && ![
-                    "确认", "记录", "决定", "已经", "团队", "大家", "我们", "后续", "然后",
-                    "负责人", "主理人", "今天", "明天", "昨天", "本周", "下周", "刚才",
-                    "现在", "目前", "刚刚", "周会", "会议上",
-                ]
-                .iter()
-                .any(|v| subject.contains(v))
+}
+
+/// 按命中位置就近绑定主体：只看属性命中结束位置（字符下标
+/// `limit`）之前的「X的<属性>」「X，<属性>」「关于X，」
+/// 「记录：X，」「X这边，」，取离命中最近的一处。旧版全文
+/// find 首处，两主体同属性时第二主体的值错绑第一主体，
+/// 时序分组把两个主体的值当同一事实的新旧版互相取代。
+fn subject_of_at(body: &str, attr: &str, limit: usize) -> String {
+    let chars: Vec<char> = body.chars().collect();
+    let limit = limit.min(chars.len());
+    // 1) 的<属性> / ，<属性>：属性命中本身的紧邻前置主体优先
+    let mut best: Option<(usize, String)> = None;
+    for needle in [format!("的{attr}"), format!("，{attr}"), format!(",{attr}")] {
+        let nlen = needle.chars().count();
+        for (byte_at, _) in body.match_indices(&needle) {
+            let from = body[..byte_at].chars().count();
+            if from + nlen > limit {
+                break;
+            }
             {
-                return subject;
+                let subject = clean_subject_segment(&body[..byte_at]);
+                let valid = if needle.starts_with('的') {
+                    !subject.is_empty()
+                } else {
+                    // 逗号主体须像专名：2-12 字且不含动词/虚词尾巴
+                    (2..=12).contains(&js_len(&subject))
+                        && ![
+                            "确认", "记录", "决定", "已经", "团队", "大家", "我们", "后续",
+                            "然后", "负责人", "主理人", "今天", "明天", "昨天", "本周",
+                            "下周", "刚才", "现在", "目前", "刚刚", "周会", "会议上",
+                        ]
+                        .iter()
+                        .any(|v| subject.contains(v))
+                };
+                if valid && best.as_ref().map_or(true, |(at, _)| from >= *at) {
+                    best = Some((from, subject));
+                }
             }
         }
     }
-    // 无「X的<属性>」句式时的主体句式：「关于X，…」「记录：X，…」「X这边，…」
-    let chars: Vec<char> = body.chars().collect();
+    if let Some((_, subject)) = best {
+        return subject;
+    }
+    // 2) 关于X， / 记录：X， / X这边，：取 limit 前最近一处
     let not_delim = |c: char| !is_js_space(c) && !matches!(c, '，' | '。' | '；' | '、');
-    // /关于([^\s，。；、]{2,12})[，,]/
+    let mut best2: Option<(usize, String)> = None;
+    let consider = |at: usize, subject: String, best2: &mut Option<(usize, String)>| {
+        if js_len(&subject) >= 2 && best2.as_ref().map_or(true, |(b, _)| at >= *b) {
+            *best2 = Some((at, subject));
+        }
+    };
     let mut i = 0;
-    while i < chars.len() {
+    while i < limit {
         if starts_with(&chars, i, "关于") {
             let cap_start = i + 2;
             for cap_len in (2..=12usize).rev() {
                 let cap_end = cap_start + cap_len;
-                if cap_end >= chars.len() {
+                if cap_end >= chars.len() || cap_end > limit {
                     continue;
                 }
                 if chars[cap_start..cap_end].iter().all(|&c| not_delim(c))
                     && matches!(chars[cap_end], '，' | ',')
                 {
-                    return clean_subject(&chars[cap_start..cap_end].iter().collect::<String>());
+                    let subject =
+                        clean_subject(&chars[cap_start..cap_end].iter().collect::<String>());
+                    consider(i, subject, &mut best2);
+                    break;
                 }
             }
         }
         i += 1;
     }
-    // /^记录[：:]([^\s，。；、]{2,12})[，,]/
     if starts_with(&chars, 0, "记录") && chars.get(2).map_or(false, |c| matches!(c, '：' | ':'))
     {
         for cap_len in (2..=12usize).rev() {
             let cap_end = 3 + cap_len;
             if cap_end < chars.len()
+                && cap_end <= limit
                 && chars[3..cap_end].iter().all(|&c| not_delim(c))
                 && matches!(chars[cap_end], '，' | ',')
             {
-                return clean_subject(&chars[3..cap_end].iter().collect::<String>());
+                let subject = clean_subject(&chars[3..cap_end].iter().collect::<String>());
+                consider(0, subject, &mut best2);
+                break;
             }
         }
     }
-    // /^([^\s，。；、]{2,12})这边[，,]/
     for cap_len in (2..=12usize).rev() {
         let cap_end = cap_len;
         if cap_end + 2 < chars.len()
+            && cap_end + 2 <= limit
             && chars[..cap_end].iter().all(|&c| not_delim(c))
             && starts_with(&chars, cap_end, "这边")
             && matches!(chars[cap_end + 2], '，' | ',')
         {
-            return clean_subject(&chars[..cap_end].iter().collect::<String>());
+            let subject = clean_subject(&chars[..cap_end].iter().collect::<String>());
+            consider(0, subject, &mut best2);
+            break;
         }
     }
-    String::new()
+    if let Some((_, subject)) = best2 {
+        return subject;
+    }
+    // 槽位句式兜底（青岚计划会议地点定在…/会议不在…在…）：
+    // 命中前最近出现的实体专名即主体（就近绑定）
+    let before: String = chars[..limit].iter().collect();
+    crate::extract::entity_keys(&before)
+        .into_iter()
+        .filter(|e| js_len(e) >= 2)
+        .max_by_key(|e| before.rfind(e.as_str()).unwrap_or(0))
+        .unwrap_or_default()
+}
+
+/// 命中所在句是否为问句/草案/假设/暂定等未确认表述。
+/// 已确认/定版/以此为准等断言标记在场时，草案提及不算未确认
+/// （「草案已确认，预算是2000元」是确认值）；问句/假设标记
+/// 不被断言标记豁免（「如果改为2000元…」仍是假设）。
+pub(crate) fn tentative_at(body: &str, pos_chars: usize) -> bool {
+    let chars: Vec<char> = body.chars().collect();
+    let pos = pos_chars.min(chars.len().saturating_sub(1));
+    let is_delim = |c: char| matches!(c, '。' | '；' | '！' | '？' | '!' | '?' | ';' | '\n');
+    let mut start = pos;
+    while start > 0 && !is_delim(chars[start - 1]) {
+        start -= 1;
+    }
+    let mut end = pos;
+    while end < chars.len() && !is_delim(chars[end]) {
+        end += 1;
+    }
+    let sent: String = chars[start..end].iter().collect();
+    let question = (end < chars.len() && matches!(chars[end], '？' | '?'))
+        || ["吗", "是不是", "是否", "有没有", "能不能", "要不要", "会不会"]
+            .iter()
+            .any(|w| sent.contains(w));
+    let hypothetical = ["如果", "假如", "要是", "万一", "假设", "假使", "倘若", "拟如果"]
+        .iter()
+        .any(|w| sent.contains(w));
+    if question || hypothetical {
+        return true;
+    }
+    let draft = [
+        "草案", "草稿", "备选", "暂定", "拟定", "待确认", "未确认", "还没确认",
+        "尚未确认", "初步方案", "意向方案", "待定",
+    ]
+    .iter()
+    .any(|w| sent.contains(w));
+    if !draft {
+        return false;
+    }
+    ![
+        "已确认", "正式确认", "确认通过", "定版", "拍板", "以此为准", "已经确定",
+        "正式确定", "已定版",
+    ]
+    .iter()
+    .any(|w| sent.contains(w))
+}
+
+/// 中文数字串转数值（一千/三千五百/一万五/二点五/十五）。
+fn parse_zh_number(s: &str) -> Option<f64> {
+    let digit = |c: char| -> Option<f64> {
+        Some(match c {
+            '零' => 0.0, '一' => 1.0, '二' | '两' => 2.0, '三' => 3.0,
+            '四' => 4.0, '五' => 5.0, '六' => 6.0, '七' => 7.0,
+            '八' => 8.0, '九' => 9.0,
+            _ => return None,
+        })
+    };
+    let small_unit = |c: char| -> Option<f64> {
+        Some(match c { '十' => 10.0, '百' => 100.0, '千' => 1000.0, _ => return None })
+    };
+    let chars: Vec<char> = s.chars().collect();
+    if chars.is_empty() {
+        return None;
+    }
+    // 小数部分：点后逐位
+    let (int_part, frac_part) = match chars.iter().position(|&c| c == '点') {
+        Some(at) => (&chars[..at], Some(&chars[at + 1..])),
+        None => (&chars[..], None),
+    };
+    let mut total = 0.0f64; // 万/亿以上累计
+    let mut section = 0.0f64; // 当前万以下段
+    let mut pending: Option<f64> = None; // 待配单位的数字
+    let mut last_unit = 0.0f64;
+    let mut seen = false;
+    for &c in int_part {
+        if let Some(d) = digit(c) {
+            if pending.is_some() && pending != Some(0.0) {
+                return None; // 三五 这种并列数字不是数值
+            }
+            pending = Some(d);
+            seen = true;
+        } else if let Some(u) = small_unit(c) {
+            let d = pending.take().unwrap_or(1.0); // 十五的十
+            section += d * u;
+            last_unit = u;
+            seen = true;
+        } else if c == '万' || c == '亿' {
+            let big = if c == '万' { 1e4 } else { 1e8 };
+            let base = section + pending.take().unwrap_or(0.0);
+            total += if base == 0.0 { big } else { base * big };
+            section = 0.0;
+            last_unit = big;
+            seen = true;
+        } else {
+            return None;
+        }
+    }
+    if let Some(d) = pending {
+        // 末尾裸数字：三千五=3500、一万五=15000（省下一级单位），
+        // 无前置单位时就是个位
+        section += if last_unit >= 100.0 { d * (last_unit / 10.0) } else { d };
+    }
+    let mut value = total + section;
+    if let Some(frac) = frac_part {
+        if frac.is_empty() {
+            return None;
+        }
+        let mut place = 0.1;
+        for &c in frac {
+            value += digit(c)? * place;
+            place /= 10.0;
+        }
+    }
+    if seen { Some(value) } else { None }
+}
+
+/// 属性值规范化（同值判定用，不改正文）：「1000元用于采购」
+/// 与「1000元」、「一千元」与「1000元」、「1千元」「1000块」
+/// 是同一值，不许时序取代/互判冲突。只剥用途尾巴与数值
+/// 写法差异，实体/地点等非数值值原样（仅剥尾随虚词）。
+pub(crate) fn canon_value(raw: &str) -> String {
+    let mut v = raw.trim().to_string();
+    // 全角数字/逗号归一
+    v = v.chars().map(|c| match c {
+        '０'..='９' => char::from_u32(c as u32 - '０' as u32 + '0' as u32).unwrap(),
+        '，' => ',',
+        _ => c,
+    }).collect();
+    for pre in ["人民币", "￥", "¥"] {
+        if let Some(rest) = v.strip_prefix(pre) {
+            v = rest.to_string();
+        }
+    }
+    // 用途/说明尾巴不是值本身
+    for marker in ["用于", "用来", "作为", "专门用", "主要用", "供"] {
+        if let Some(at) = v.find(marker) {
+            if at > 0 {
+                v.truncate(at);
+            }
+        }
+    }
+    if let Some(at) = v.find(['（', '(']) {
+        if at > 0 {
+            v.truncate(at);
+        }
+    }
+    let v = v.trim_end_matches(['的', '了', '整', '。', '，', ',']).trim();
+    // 数值前缀（阿拉伯或中文）+ 单位余部
+    let chars: Vec<char> = v.chars().collect();
+    let mut num_end = 0;
+    let mut num: Option<f64> = None;
+    if chars.first().map_or(false, |c| c.is_ascii_digit()) {
+        let mut i = 0;
+        while i < chars.len()
+            && (chars[i].is_ascii_digit() || chars[i] == ',' || chars[i] == '.')
+        {
+            i += 1;
+        }
+        let text: String = chars[..i].iter().collect::<String>().replace(',', "");
+        if let Ok(n) = text.parse::<f64>() {
+            num = Some(n);
+            num_end = i;
+            // 1千元/1.2万元：阿拉伯数后带量级字
+            if let Some(&u) = chars.get(i) {
+                let mult = match u {
+                    '十' => Some(10.0), '百' => Some(100.0),
+                    '千' => Some(1000.0), '万' => Some(1e4), '亿' => Some(1e8),
+                    _ => None,
+                };
+                if let Some(m) = mult {
+                    num = Some(n * m);
+                    num_end = i + 1;
+                }
+            }
+        }
+    } else {
+        const ZH: &str = "零一二三四五六七八九十百千万亿两点";
+        let mut i = 0;
+        while i < chars.len() && ZH.contains(chars[i]) {
+            i += 1;
+        }
+        if i > 0 {
+            if let Some(n) = parse_zh_number(&chars[..i].iter().collect::<String>()) {
+                num = Some(n);
+                num_end = i;
+            }
+        }
+    }
+    match num {
+        Some(n) => {
+            let mut unit: String = chars[num_end..].iter().collect();
+            unit = unit.trim_end_matches(['的', '了', '整']).to_string();
+            if unit == "块" || unit == "块钱" || unit == "元钱" {
+                unit = "元".to_string();
+            }
+            let num_text = if n == n.trunc() && n.abs() < 1e15 {
+                format!("{}", n as i64)
+            } else {
+                format!("{n}")
+            };
+            format!("{num_text}{unit}")
+        }
+        None => v.to_string(),
+    }
 }
 
 fn clean_attr(a: &str) -> String {
@@ -472,13 +730,18 @@ pub(crate) fn extract_pairs(body: &str) -> Vec<AttrValue> {
                     val_end += 1;
                 }
                 if val_end > val_start {
-                    let attr = clean_attr(&chars[i..verb_at].iter().collect::<String>());
-                    let subject = subject_of(body, &attr);
+                    let raw_attr: String = chars[i..verb_at].iter().collect();
+                    let attr = clean_attr(&raw_attr);
+                    let subject = {
+                        let s = subject_from_attr_raw(&raw_attr);
+                        if s.is_empty() { subject_of_at(&norm, &attr, verb_at) } else { s }
+                    };
                     let (attr, subject) = split_subject_attr(attr, subject);
                     pairs.push(AttrValue {
                         subject,
                         attr,
                         value: chars[val_start..val_end].iter().collect(),
+                        tentative: tentative_at(&norm, i),
                     });
                     matched_end = Some(val_end);
                     break;
@@ -509,13 +772,18 @@ pub(crate) fn extract_pairs(body: &str) -> Vec<AttrValue> {
                     val_end += 1;
                 }
                 if val_end > val_start {
-                    let attr = clean_attr(&chars[i..colon_at].iter().collect::<String>());
-                    let subject = subject_of(body, &attr);
+                    let raw_attr: String = chars[i..colon_at].iter().collect();
+                    let attr = clean_attr(&raw_attr);
+                    let subject = {
+                        let s = subject_from_attr_raw(&raw_attr);
+                        if s.is_empty() { subject_of_at(body, &attr, colon_at) } else { s }
+                    };
                     let (attr, subject) = split_subject_attr(attr, subject);
                     pairs.push(AttrValue {
                         subject,
                         attr,
                         value: chars[val_start..val_end].iter().collect(),
+                        tentative: tentative_at(body, i),
                     });
                     matched_end = Some(val_end);
                     break;
@@ -558,34 +826,35 @@ pub(crate) fn extract_pairs(body: &str) -> Vec<AttrValue> {
             None
         }
     }
-    let push_pair = |pairs: &mut Vec<AttrValue>, attr: &str, value: String| {
+    let push_pair = |pairs: &mut Vec<AttrValue>, attr: &str, value: String, byte_at: usize| {
         if value.is_empty() {
             return;
         }
-        let subject = subject_of(body, attr);
-        if !pairs
-            .iter()
-            .any(|p| p.attr == attr && p.value == value && p.subject == subject)
-        {
+        let pos = body[..byte_at.min(body.len())].chars().count();
+        let subject = subject_of_at(body, attr, pos + attr.chars().count());
+        let tentative = tentative_at(body, pos);
+        if !pairs.iter().any(|p| {
+            p.attr == attr && p.value == value && p.subject == subject
+                && p.tentative == tentative
+        }) {
             pairs.push(AttrValue {
                 subject,
                 attr: attr.to_string(),
                 value,
+                tentative,
             });
         }
     };
     for attr in ["负责人", "主理人", "牵头人"] {
-        let mut rest = body;
-        while let Some(at) = rest.find(attr) {
-            let after = &rest[at + attr.len()..];
+        for (at, _) in body.match_indices(attr) {
+            let after = &body[at + attr.len()..];
             let after = ["改为", "改成", "更新为", "是", "为", "：", ":"]
                 .iter()
                 .find_map(|p| after.strip_prefix(p))
                 .unwrap_or(after);
             if let Some(name) = clean_person(after) {
-                push_pair(&mut pairs, attr, name);
+                push_pair(&mut pairs, attr, name, at);
             }
-            rest = &rest[at + attr.len()..];
         }
     }
     // 「由X负责/担任/牵头」与「X担任负责人」
@@ -603,7 +872,7 @@ pub(crate) fn extract_pairs(body: &str) -> Vec<AttrValue> {
             if let Some(pos) = before.rfind('由') {
                 if let Some(name) = clean_person(&before[pos + '由'.len_utf8()..]) {
                     if js_len(&name) <= 3 {
-                        push_pair(&mut pairs, "负责人", name);
+                        push_pair(&mut pairs, "负责人", name, at);
                     }
                 }
             }
@@ -620,7 +889,7 @@ pub(crate) fn extract_pairs(body: &str) -> Vec<AttrValue> {
             .rev()
             .collect();
         if let Some(name) = clean_person(&before) {
-            push_pair(&mut pairs, "负责人", name);
+            push_pair(&mut pairs, "负责人", name, at);
         }
     }
     // 地点槽位：会议地点定在X / 地点设在X / 会议安排在X
@@ -635,9 +904,8 @@ pub(crate) fn extract_pairs(body: &str) -> Vec<AttrValue> {
         ("活动", "地点"),
         ("考试", "地点"),
     ] {
-        let mut rest = body;
-        while let Some(at) = rest.find(marker) {
-            let after = &rest[at + marker.len()..];
+        for (at, _) in body.match_indices(marker) {
+            let after = &body[at + marker.len()..];
             // 会议/活动/考试只认「定在」类（会议是周五不是地点）
             let prefixes: &[&str] = if ["会议", "活动", "考试"].contains(&marker) {
                 &["定在", "设在", "安排在", "位于", "改在"]
@@ -659,10 +927,39 @@ pub(crate) fn extract_pairs(body: &str) -> Vec<AttrValue> {
                     }
                 }
                 if js_len(&value) >= 2 {
-                    push_pair(&mut pairs, attr, value);
+                    push_pair(&mut pairs, attr, value, at);
                 }
             }
-            rest = &rest[at + marker.len()..];
+        }
+    }
+    // 不在X在Y / 不在X而在Y / 改在Y：地点更正的现值槽位，
+    // 否则更正节点没有地点对，旧地点永不被时序取代
+    for (at, _) in body.match_indices("不在") {
+        let after = &body[at + "不在".len()..];
+        for sep in ["而在", "，在", ",在"] {
+            if let Some(sat) = after.find(sep) {
+                if sat > 0 && sat <= 24 {
+                    let val: String = after[sat + sep.len()..]
+                        .chars()
+                        .take_while(|c| is_value_char(*c))
+                        .take(16)
+                        .collect();
+                    if js_len(&val) >= 2 {
+                        push_pair(&mut pairs, "地点", val, at);
+                    }
+                }
+                break;
+            }
+        }
+    }
+    for (at, _) in body.match_indices("改在") {
+        let val: String = body[at + "改在".len()..]
+            .chars()
+            .take_while(|c| is_value_char(*c))
+            .take(16)
+            .collect();
+        if js_len(&val) >= 2 {
+            push_pair(&mut pairs, "地点", val, at);
         }
     }
     pairs

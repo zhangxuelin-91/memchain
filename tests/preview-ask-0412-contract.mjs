@@ -69,7 +69,7 @@ check('扫描 path 带 workPath 目录', deliverTsx.includes('joinPath(base, f.n
 check('viewer createPortal 到 body',
   deliverTsx.includes('createPortal(') && deliverTsx.includes('document.body'));
 check('glass viewer fixed 70vw/70vh',
-  /\.deliver-viewer\{position:fixed;z-index:200;[^}]*width:min\(70vw,1100px\);height:70vh/.test(glass));
+  /\.deliver-viewer\{position:fixed;z-index:200;[^}]*width:70vw;height:70vh/.test(glass));
 
 // 3. MIME 表补齐
 for (const [ext, mime] of [['webm', 'video/webm'], ['mov', 'video/quicktime'],
@@ -138,7 +138,7 @@ r = parseAsk(block([{ q: '好题', options: ['A', 'B'] }, { q: '', options: [] }
 check('坏题不吞好题且有提示', r.asks.length === 1 && r.notes.length >= 1);
 check('仅 assistant 解析 ask',
   chatTsx.includes("askEnabled={m.role === 'assistant'}")
-  && chatTsx.includes('askEnabled\n    ? parseAsk(text)'));
+  && chatTsx.includes('askEnabled\n    ? parseAsk(shownText)'));
 check('旧卡过期不可提交',
   chatTsx.includes('expired={asks.length > 0 && !historyAnswer')
   && chatTsx.includes('const locked = answered || expired;')
