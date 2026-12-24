@@ -1,0 +1,11 @@
+import fs from 'node:fs';
+const r=(p)=>fs.readFileSync(p,'utf8');let n=0;const ok=(name,c)=>{if(!c)throw new Error(name);n++};
+ok('version',r('app/package.json').includes('0.4.8')&&r('sidecar/server.mjs').includes("'0.4.8'"));
+ok('extract idempotent',r('crates/memchain-memory/src/extract.rs').includes('reextract_breakthrough_is_idempotent'));
+ok('subtask ownership rust',r('crates/memchain-team/src/collab.rs').includes('只能在指派给自己的父任务'));
+ok('subtask ownership ts',r('app/src/lib/teamCollab.ts').includes('parent.assignee !== from'));
+ok('friend peer online',r('app/src/components/TeamPanel.tsx').includes('peerOnline'));
+ok('leave clears sidebar',r('app/src/components/TeamPanel.tsx').includes('removeItem(TEAM_SIDEBAR_KEY)'));
+ok('flow filters heartbeat',r('app/src/components/TeamPanel.tsx').includes("['profile','snapshot','member-snapshot']"));
+ok('slc layer injection',r('crates/memchain-memory/src/layers.rs').includes('hit.node.layer != "L1"'));
+console.log(`team-memory-0408 ${n}/${n}`);

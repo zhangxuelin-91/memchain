@@ -132,7 +132,11 @@ pub fn extract_nodes(
         if !worth_remembering(text, &m.role, sum.score, sum.breakthrough) {
             continue;
         }
-        // 近重复去重：与已有节点总结高度重合则不新建，但突破节点不去重
+        // 幂等：总结正文已存在（含突破节点）绝不重复建；突破只豁免
+        // 近重复模糊判定，不豁免精确重复（每轮全量重提炼防污染）。
+        if existing_norm.contains(&norm_text(&sum.body)) {
+            continue;
+        }
         if !sum.breakthrough && bodies.iter().any(|b| near_dup(b, &sum.body)) {
             continue;
         }
@@ -182,6 +186,7 @@ pub fn extract_nodes(
             },
         });
         existing_norm.insert(norm_text(text));
+        existing_norm.insert(norm_text(&sum.body));
         bodies.push(sum.body);
     }
     made
@@ -230,6 +235,17 @@ mod tests {
         assert_eq!(nodes[0].layer, "L1");
         assert_eq!(nodes[0].parent_index, -1);
         assert_eq!(nodes[0].created, 100);
+    }
+
+    #[test]
+    fn reextract_breakthrough_is_idempotent() {
+        let text = "先排查了三轮都没有定位。根因终于找到，验证通过，缓存上限问题已解决。后续还要观察一周指标变化并记录结果。";
+        let first = extract_nodes(&[msg("user", text, 100)], &[], 999);
+        assert_eq!(first.len(), 1, "{first:?}");
+        let bodies: Vec<String> = first.iter().map(|n| n.body.clone()).collect();
+        for _ in 0..3 {
+            assert!(extract_nodes(&[msg("user", text, 100)], &bodies, 999).is_empty());
+        }
     }
 
     #[test]

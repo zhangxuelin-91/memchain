@@ -1,11 +1,11 @@
 {
-  "version": "0.4.7",
-  "packageUrl": "package-0.4.7.json",
-  "sha256": "272fc81081d14a3caf4c695b5c2e67bb5f29c5e3074c5672390f4211db9525ea",
-  "notes": "0.4.7 团队可靠性 SLC预算接线 policy迁core",
+  "version": "0.4.8",
+  "packageUrl": "package-0.4.8.json",
+  "sha256": "ea47b9cb179960c4ceb86702ed6188faa0bc55a9c5ac5d9c96b6c4e1dd7dbe36",
+  "notes": "0.4.8 团队记忆幂等SLC注入",
   "installer": {
-    "version": "0.4.7",
-    "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.4.7/MemChain_0.4.7_x64-setup.exe",
-    "notes": "0.4.7 团队可靠性/SLC预算/policy（含core需装新版）"
+    "version": "0.4.8",
+    "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.4.8/MemChain_0.4.8_x64-setup.exe",
+    "notes": "0.4.8 团队记忆幂等/SLC注入（含core需装新版）"
   }
 }

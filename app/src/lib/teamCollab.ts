@@ -220,6 +220,10 @@ export function reduceTeamEvents(events: TeamEvent[]): TeamCollabState {
         const id = str(ev.type === 'task' ? p.taskId : p.subId)
           || `seq-${ev.seq}`;
         if (taskById.has(id)) break;
+        if (ev.type === 'subtask' && from !== CAPTAIN_ID) {
+          const parent = taskById.get(str(p.parentTaskId));
+          if (!parent || parent.assignee !== from) break;
+        }
         // 子任务指派只能是创建者本人（payload 填别人是冒名
         // 分派，归约改回创建者）；父任务不在视图（被裁剪/
         // 伪造）时升顶层，不做界面看不见的孤儿。与 Rust

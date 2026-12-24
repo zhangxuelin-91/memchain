@@ -92,3 +92,5 @@ button:disabled{opacity:.55;cursor:not-allowed}
   border-radius:50%;background:var(--line2);border:1.5px solid var(--panel)}
 .team-peer-dot.on{background:#22c55e}
 .team-discover-at{margin:8px 0 0}
+
+.friend-offline{opacity:.55;filter:grayscale(1)}

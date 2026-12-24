@@ -306,6 +306,14 @@ pub fn reduce_events(events: &[CollabEvent]) -> CollabState {
                 if st.tasks.contains_key(&id) {
                     continue; // 同 id 重发不覆盖已有状态
                 }
+                // 队员只能在指派给自己的父任务下建子任务，
+                // 不能往队友任务下挂或凭空建顶层子任务。
+                if ev.kind == "subtask" && member != CAPTAIN_ID {
+                    let parent = pstr(p, "parentTaskId");
+                    let owned = st.tasks.get(&parent)
+                        .map(|t| t.assignee == member).unwrap_or(false);
+                    if !owned { continue; }
+                }
                 // 子任务指派只能是创建者本人：队员在 payload 里
                 // 填别人的 memberId 是冒名分派（把活推给队友/
                 // 冒充队长分派），归约层一律改回创建者。队长
@@ -661,8 +669,7 @@ mod tests {
         assert_eq!(st.tasks["t1"].status, "doing", "认领后他人不能翻状态");
         assert_eq!(st.tasks["s1"].assignee, "m1", "子任务指派只能是创建者");
         assert_eq!(st.tasks["s1"].parent_task_id, "t1");
-        assert_eq!(st.tasks["s2"].parent_task_id, "", "孤儿子任务升顶层可见");
-        assert_eq!(st.tasks["s2"].assignee, "m2");
+        assert!(!st.tasks.contains_key("s2"), "无归属子任务丢弃");
         assert_eq!(st.tasks["t2"].assignee, "", "队长推进不认领");
         assert_eq!(st.tasks["t2"].status, "doing");
     }

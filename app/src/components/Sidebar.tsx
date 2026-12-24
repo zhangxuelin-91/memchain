@@ -90,7 +90,7 @@ const loadTeamSidebar = (): TeamSidebarState | null => {
     return v && Array.isArray(v.members) && v.taskSessions ? v : null;
   } catch { return null; }
 };
-/** 在线判定与 teamCollab.isOnline 同口径：资料心跳 50 秒内 */
+/** 在线判定与 teamCollab.isOnline 同口径：资料心跳 35 秒内 */
 const presenceOnline = (lastSeen: number, now: number) =>
   lastSeen > 0 && now - lastSeen < 35_000;
 
@@ -378,6 +378,9 @@ export default function Sidebar({
         // 已分配过的对话再次右键选人 = 改派同一任务，不新建
         // 第二条任务（状态保留，旧队员不再能改状态）
         const existingTaskId = teamSide?.taskSessions[session.id]?.taskId;
+        if (existingTaskId && teamSide?.taskSessions[session.id]?.status === 'done') {
+          store.showNotice('任务已完成，不能改派'); return;
+        }
         const taskId = existingTaskId || `task-${Date.now().toString(36)}-`
           + Math.random().toString(36).slice(2, 8);
         await api.teamPush(existingTaskId ? {

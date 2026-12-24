@@ -989,7 +989,8 @@ pub fn search_memory(
                     .collect()
             };
             let mut extra: Vec<SearchHit> = Vec::new();
-            for anchor in scored.iter().take(3) {
+            let top_rank = scored.first().map(|h| h.rank).unwrap_or(0.0);
+            for anchor in scored.iter().take(3).filter(|h| h.rank >= top_rank * 0.5) {
                 let akeys = keys_of(&anchor.node);
                 if akeys.len() < 2 { continue; }
                 for n in nodes {
@@ -1003,8 +1004,9 @@ pub fn search_memory(
                     }
                     let factor = (0.16 * shared.len() as f64).min(0.5);
                     let rank = round3(anchor.rank * factor);
-                    let shared_keys: Vec<String> =
+                    let mut shared_keys: Vec<String> =
                         shared.iter().map(|k| (*k).clone()).collect();
+                    shared_keys.sort();
                     match extra.iter_mut().find(|h| h.node.id == n.id) {
                         Some(prev) => {
                             if rank > prev.rank {
@@ -1024,9 +1026,12 @@ pub fn search_memory(
                 }
             }
             extra.sort_by(|a, b| b.rank.partial_cmp(&a.rank).unwrap_or(std::cmp::Ordering::Equal));
-            extra.truncate(4);
+            // 图邻居保留名额至多 limit/4 且不打乱 MMR 直接命中顺序
+            extra.truncate((limit / 4).clamp(1, 4));
+            let insert_at = scored.len().min(limit.max(1).saturating_sub(extra.len()).max(1));
+            let tail: Vec<SearchHit> = scored.drain(insert_at..).collect();
             scored.extend(extra);
-            scored.sort_by(|a, b| b.rank.partial_cmp(&a.rank).unwrap_or(std::cmp::Ordering::Equal));
+            scored.extend(tail);
         }
         // 长链因果扩张：沿 parent 因果指针把锚点的祖先/后代整链带回。
         // 方向由意图词判定；锚点只取 Top1（无链时依次试下一名，最多 5 名）。

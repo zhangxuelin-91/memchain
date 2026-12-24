@@ -250,7 +250,10 @@ impl PackedInjection {
 fn render_item(hit: &SearchHit, view: &NodeLayers, depth: LayerDepth) -> String {
     let body = match depth {
         LayerDepth::Title => "",
-        LayerDepth::Summary => view.summary.as_str(),
+        LayerDepth::Summary => match hit.node.layer.as_str() {
+            "L3" => "",
+            _ => view.summary.as_str(),
+        },
         LayerDepth::Evidence => js_trim(&view.evidence),
     };
     let mut line = if body.is_empty() {
@@ -279,6 +282,9 @@ fn render_item(hit: &SearchHit, view: &NodeLayers, depth: LayerDepth) -> String 
 /// 证据是否值得展开：有信息增量 + 直接相关（非图邻居联想）+
 /// 不是已被取代/拦截的旧事实 + 相关度靠前或带纠正/时序标注。
 fn needs_evidence(hit: &SearchHit, view: &NodeLayers, pos: usize, top_rank: f64) -> bool {
+    if hit.node.layer != "L1" {
+        return false;
+    }
     if hit.vec_src == "graph-neighbor" || hit.mistake_blocked.is_some() {
         return false;
     }

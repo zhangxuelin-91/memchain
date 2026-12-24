@@ -550,7 +550,7 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
     const memberIds = team
       ? [...new Set([CAPTAIN_ID, ...team.members, ...collab.members])] : [];
     const snapshot: TeamSidebarState = {
-      role: team?.role ?? null,
+      role: team?.role ?? null, code: team?.code ?? '',
       myId,
       dissolved: collab.dissolved,
       members: memberIds.map((id) => ({
@@ -574,6 +574,7 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
               ? displayName(collab.profiles, assigneeId) : '未指派',
             assigneeLastSeen: assigneeId === myId
               ? Date.now() : (collab.profiles[assigneeId]?.at ?? 0),
+            status: task?.status ?? '',
           }];
         })),
       updatedAt: Date.now(),
@@ -623,6 +624,7 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
     if (!name) return;
     const address = friendAddr.trim() ? (api.normalizeCaptainUrl(friendAddr) ?? '') : '';
     if (friendAddr.trim() && !address) { s.showNotice('好友地址不对，填 IP 或 IP:端口，如 192.168.1.8'); return; }
+    if (friends.some((f) => f.name === name && f.address === address)) { s.showNotice('这位好友已经添加过了'); return; }
     const next = [...friends, {
       id: uid('friend'), name, address,
       memberId: '',
@@ -670,7 +672,10 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
   const addPeerFriend = async (peer: TeamDiscoverPeer, invite: boolean) => {
     const existing = friendOfPeer(peer);
     if (existing) {
-      if (invite) await inviteFriend(existing);
+      const refreshed = { ...existing, address: peerUrl(peer) || existing.address, memberId: peer.id || existing.memberId };
+      const next = friends.map((f) => f.id === existing.id ? refreshed : f);
+      setFriends(next); saveFriends(next);
+      if (invite) await inviteFriend(refreshed);
       else s.showNotice(`「${existing.name}」已经是好友了`);
       return;
     }
@@ -1025,6 +1030,8 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
     cursorRef.current = 0;
     roomKeyRef.current = '';
     setPendingChat([]);
+    try { localStorage.removeItem(TEAM_SIDEBAR_KEY); localStorage.removeItem('memchain-team-dissolved'); } catch { /* 忽略 */ }
+    window.dispatchEvent(new CustomEvent(TEAM_SIDEBAR_EVENT, { detail: null }));
     s.showNotice('已退出团队协作（本机记录已清除，已导入的对话保留）');
   };
 
@@ -1046,13 +1053,14 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
       {friends.length === 0 && (
         <p className="mp-intro">还没有好友：添加后，上线就能直接邀请进房。</p>
       )}
-      {friends.map((f) => (
-        <div className="member" key={f.id}>
-          <div className="ava guest">{f.name.slice(0, 1).toUpperCase()}</div>
+      {friends.map((f) => {
+        const peerOnline = peers.some((peer) => (peer.id && f.memberId === peer.id) || (f.address && peerUrl(peer) === f.address));
+        return (
+        <div className={`member${peerOnline ? '' : ' friend-offline'}`} key={f.id}>
+          <div className="ava guest">{f.name.slice(0, 1).toUpperCase()}<i className={`team-ava-dot${peerOnline ? ' on' : ''}`} /></div>
           <div style={{ flex: 1, minWidth: 0 }}>
             <b>{f.name}
-              {friendOnline[f.id] === true ? ' · 在线'
-                : friendOnline[f.id] === false ? ' · 未上线' : ''}</b>
+              {peerOnline ? ' · 在线' : ' · 离线'}</b>
             <small>{f.address || '没填地址（邀请靠复制发送）'}</small>
           </div>
           <button className="chip-btn" onClick={() => void pingFriend(f)}>
@@ -1066,7 +1074,8 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
             setFriends(next); saveFriends(next);
           }}>删除</button>
         </div>
-      ))}
+        );
+      })}
       <div className="team-discover" ref={discoverBoxRef}>
         <div className="team-discover-head">
           <b>局域网搜索</b>
@@ -1308,7 +1317,7 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
     ].slice(0, MAX_TEAM_SLOTS);
     const allReady = memberIds.length > 0
       && [CAPTAIN_ID, ...memberIds].every((id) => collab.ready[id]);
-    const flow = [...events].slice(-30).reverse();
+    const flow = events.filter((e) => !['profile','snapshot','member-snapshot'].includes(e.type)).slice(-30).reverse();
     return (
       <div className={collab.dissolved ? 'team-dissolved' : ''}>
         {pageHead}

@@ -311,17 +311,17 @@ export interface TeamDiscoverPeer {
 
 /** 左栏团队在场快照：TeamPanel 归约事件流后发布（localStorage +
  * 事件广播），Sidebar 只读渲染头像/在线点与分配子菜单，不自算事件。
- * lastSeen 为资料心跳时刻，Sidebar 按 50 秒窗口判在线（与
+ * lastSeen 为资料心跳时刻，Sidebar 按 35 秒窗口判在线（与
  * teamCollab.isOnline 同口径），快照过期自然变灰。 */
 export interface TeamPresenceMember {
   id: string; name: string; lastSeen: number;
 }
 export interface TeamTaskPresence {
   taskId: string; assigneeId: string; assigneeName: string;
-  assigneeLastSeen: number;
+  assigneeLastSeen: number; status?: string;
 }
 export interface TeamSidebarState {
-  role: 'captain' | 'member' | null;
+  role: 'captain' | 'member' | null; code?: string;
   myId: string;
   dissolved: boolean;
   members: TeamPresenceMember[];
