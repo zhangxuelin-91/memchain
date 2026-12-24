@@ -2,10 +2,12 @@
   "version": "0.4.4",
   "packageUrl": "package-0.4.4.json",
   "sha256": "e7a637aa52fa2ca3f7eb2877f08d49cee35dfb4c8f971ab4ed60f336986854dc",
-  "notes": "0.4.4 记忆接线团队心跳",
+  "notes": "0.4.4 记忆接线团队",
   "installer": {
     "version": "0.4.4",
-    "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.4.4/MemChain_0.4.4_x64-setup.exe",
-    "notes": "0.4.4 记忆接线/团队心跳（含core需装新版）"
+    "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.4.4/memchain-setup.exe",
+    "notes": "0.4.4 记忆接线/团队心跳（含core需装新版）",
+    "sha256": "bfe3373f2bcf5e8d512952c5b4d45f16c65844583ce8ae298650f26326cc3da3",
+    "size": 34134750
   }
 }
