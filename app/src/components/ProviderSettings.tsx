@@ -9,7 +9,9 @@ import { CATALOG_BASE, CATALOG_IDS, slotModelName, type Provider } from '../lib/
 import { useAppStore } from '../store/useAppStore';
 import { useDirtyGuard, useEscape } from '../lib/ui';
 import {
-  FREE_PRESETS, defaultPickedModels, extractApiKey, type FreeProviderPreset,
+  FREE_PRESETS, defaultPickedModels, extractApiKey, healthScore,
+  loadFallbackSlots, loadHealth, saveFallbackSlots,
+  type FreeProviderPreset,
 } from '../lib/freeModels';
 
 const errText = (e: unknown) =>
@@ -67,6 +69,14 @@ export default function ProviderSettings() {
   const [showKey, setShowKey] = useState(false);
   const [busy, setBusy] = useState<'save' | 'fetch' | 'test' | 'delete' | null>(null);
   const [conn, setConn] = useState<{ text: string; bad?: boolean } | null>(null);
+  // 备用模型（多源容灾）：原智能体工具箱里的勾选，工具箱去掉后
+  // 挪到这里，故障链逻辑不变（store 发送时读同一份存储）
+  const [fallbacks, setFallbacks] = useState<string[]>(loadFallbackSlots);
+  const toggleFallback = (slot: string) => {
+    const next = fallbacks.includes(slot)
+      ? fallbacks.filter((x) => x !== slot) : [...fallbacks, slot].slice(0, 6);
+    setFallbacks(next); saveFallbackSlots(next);
+  };
   const lastSig = useRef('');
   // 同步防重复 + 请求序号：busy state 异步双击能进两次；
   // 拉取/测试在途时切换表单，旧结果不能套到新表单上。
@@ -718,7 +728,22 @@ export default function ProviderSettings() {
               </button>
             ))}
           </div>
-          <p className="mp-intro">点一家：自动打开官网领 key 页，你登录创建并复制 key，切回软件会自动填入、测试连接、拉取模型，最后点保存。key 是你自己的、只存本机。多源容灾：添加多家后在工具箱（Ctrl+K）勾选备用模型，主模型限流/故障自动切换。免费额度由各提供商提供，可能调整。</p>
+          <p className="mp-intro">点一家：自动打开官网领 key 页，你登录创建并复制 key，切回软件会自动填入、测试连接、拉取模型，最后点保存。key 是你自己的、只存本机。多源容灾：添加多家后在下方勾选备用模型，主模型限流/故障自动切换。免费额度由各提供商提供，可能调整。</p>
+        </>
+      )}
+      {!form && !offline && s.models.length > 1 && (
+        <>
+          <div className="mp-sec">备用模型（多源容灾）</div>
+          <p className="mp-intro">勾选最多 6 个备用：当前模型限流/故障时自动切换到健康分高的备用，回复里会说明切了哪个。</p>
+          {s.models.map((m) => (
+            <label key={m.id} className="mp-fallback-row">
+              <input type="checkbox" checked={fallbacks.includes(m.id)}
+                disabled={m.id === s.modelId}
+                onChange={() => toggleFallback(m.id)} />
+              <span>{m.id}{m.id === s.modelId ? '（当前模型）' : ''}</span>
+              <em>健康 {healthScore(loadHealth()[m.id])}</em>
+            </label>
+          ))}
         </>
       )}
       {!form && !offline && (

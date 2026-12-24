@@ -1,6 +1,7 @@
-// 左栏：新建对话 + 团队协作/插件/多智能体协同入口 + 对话列表 + 用户栏。
-// 对应单文件 <aside id="left">：侧栏可折叠为 56px 轨道（ui-sidebar），
-// 父子对话像文件夹折叠（v54，状态存 localStorage memchain-collapsed）。
+// 左栏（0.3.64 仿 Muse）：展开 = 完整对话列表；折叠 = 64px 图标栏
+// （新建/团队/插件/多智能体/设置/头像全是图标+悬停提示，不再半截裁切），
+// 图标栏悬停或键盘聚焦时整栏以磨砂玻璃浮层展开（不挤中间对话），
+// 点展开按钮钉住为常驻展开。父子对话像文件夹折叠（状态存 localStorage）。
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { Session } from '../lib/types';
 import { useEscape } from '../lib/ui';
@@ -76,7 +77,12 @@ export default function Sidebar({
   selectedIds = [], onSelectionChange, onShareSelected, shareBadgeOf,
   drawerOpen = false, generatingId = null, accountEmail = null, onAvatarAction,
 }: SidebarProps) {
-  const [rail, setRail] = useState(false);
+  const [rail, setRail] = useState(() => {
+    try { return localStorage.getItem('memchain-rail') === '1'; }
+    catch { return false; }
+  });
+  // 图标栏悬停展开（Muse 式浮层）：只在折叠态生效，移开收回
+  const [railHover, setRailHover] = useState(false);
   const [collapsed, setCollapsed] = useState<Set<string>>(loadCollapsed);
   const [avaMenu, setAvaMenu] = useState(false);
   const [anchorId, setAnchorId] = useState<string | null>(null);
@@ -101,13 +107,26 @@ export default function Sidebar({
   };
   const selected = new Set(selectedIds);
 
-  const toggleRail = () => {
-    const next = !rail;
+  const applyRail = (next: boolean) => {
     setRail(next);
-    // 网格列宽跟轨道走，否则 56px 轨道旁留一列空白（单文件同修）
+    setRailHover(false);
+    try { localStorage.setItem('memchain-rail', next ? '1' : '0'); }
+    catch { /* 存不了只影响下次打开 */ }
+    // 网格列宽跟轨道走：图标栏 64px（图标 40 + 两侧留白，不裁切），
+    // 展开恢复用户拖过的宽度；html 标记供拖宽把手在图标栏时隐藏
     document.documentElement.style.setProperty(
-      '--lw', next ? '56px' : (localStorage.getItem('memchain-lw') ?? '292px'));
+      '--lw', next ? '64px' : (localStorage.getItem('memchain-lw') ?? '292px'));
+    document.documentElement.dataset.rail = next ? '1' : '';
   };
+  const toggleRail = () => applyRail(!rail);
+  // 首次挂载把持久化的折叠态同步到网格列宽（刷新后不先宽后窄闪一下）
+  useEffect(() => {
+    if (rail) {
+      document.documentElement.style.setProperty('--lw', '64px');
+      document.documentElement.dataset.rail = '1';
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
   const applyCollapsed = (next: Set<string>) => {
     saveCollapsed(next);
     setCollapsed(next);
@@ -196,8 +215,49 @@ export default function Sidebar({
   const scrollHideRef = useRef<number | undefined>(undefined);
   useEffect(() => () => window.clearTimeout(scrollHideRef.current), []);
 
+  const railNav = [
+    { key: 'new', label: '新建对话', icon: '＋', act: () => onNew?.() },
+    { key: 'team', label: '团队协作', icon: IconTeam, act: () => onOpenPanel?.('team') },
+    { key: 'plugins', label: '插件', icon: IconPlugin, act: () => onOpenPanel?.('plugins') },
+    { key: 'multi', label: '多智能体协同', icon: IconBot, act: () => onOpenPanel?.('multi') },
+  ] as const;
   return (
-    <aside id="left" className={`${rail ? 'rail' : ''}${drawerOpen ? ' open' : ''}`}>
+    <aside
+      id="left"
+      className={`${rail ? 'rail' : ''}${rail && railHover ? ' rail-hover' : ''}${drawerOpen ? ' open' : ''}`}
+      onMouseEnter={() => { if (rail) setRailHover(true); }}
+      onMouseLeave={() => setRailHover(false)}
+      onFocus={() => { if (rail) setRailHover(true); }}
+      onBlur={(e) => {
+        if (!e.currentTarget.contains(e.relatedTarget as Node)) setRailHover(false);
+      }}
+    >
+      {rail && (
+        <div className="rail-bar" aria-label="侧栏图标栏">
+          {railNav.map((n) => (
+            <button
+              key={n.key} className="rail-btn" title={n.label}
+              aria-label={n.label} onClick={n.act}
+            >{n.icon}
+              {n.key === 'team' && teamActive && <span className="rail-dot" />}
+            </button>
+          ))}
+          <div className="rail-spacer" />
+          <button
+            className="rail-btn" title="设置" aria-label="设置"
+            onClick={() => onOpenSettings?.()}
+          >{IconGear}</button>
+          <button
+            className="rail-btn rail-ava" title={`${userName}（悬停展开侧栏）`}
+            aria-label="展开侧栏" onClick={toggleRail}
+          >{userName.slice(0, 1) || '访'}</button>
+          <button
+            className="rail-btn" title="展开侧栏" aria-label="展开侧栏"
+            onClick={toggleRail}
+          >{IconChevronR}</button>
+        </div>
+      )}
+      <div className="left-panel">
       <div
         className="scroll"
         onScroll={(e) => {
@@ -386,6 +446,7 @@ export default function Sidebar({
             </div>
           </>
         )}
+      </div>
       </div>
     </aside>
   );

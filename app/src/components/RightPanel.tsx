@@ -1,5 +1,7 @@
 // 右栏：记忆/文件/轨迹 三页签（预览/任务已去掉）。
-// 记忆页 = 链式记忆控制台摘要（统计 + 树形节点 + 本会话作用域 + 底部语义修改框 v46）；
+// 记忆页 = 链式记忆控制台摘要（统计 + 树形节点 + 本会话作用域）；
+// 语义修改固定钉在右栏底部（0.3.64 Avery 规格）：上方内容自己滚动，
+// 修改框永远贴底可见，不随节点列表滚走、内容少时也不悬在半空。
 // 文件 = 本对话交付产物；轨迹 = RightPanes 真数据页签。
 import { useState } from 'react';
 import { RIGHT_TABS, type MemoryNode, type ModelOption, type RightTab } from '../lib/types';
@@ -51,7 +53,8 @@ export default function RightPanel(p: RightPanelProps) {
         ))}
       </div>
       {visited.has('memory') && (
-        <div id="tabMemory" className="right-page" hidden={p.tab !== 'memory'}>
+        <div id="tabMemory" className="right-page right-page-flex" hidden={p.tab !== 'memory'}>
+          <div className="right-scroll">
           <h3>链式记忆控制台 <span className="live"><i />实时</span></h3>
           <div className="stats" style={{ marginTop: 16 }}>
             <div className="stat"><b>{p.nodes.length}</b><span>记忆节点</span></div>
@@ -92,6 +95,7 @@ export default function RightPanel(p: RightPanelProps) {
               </div>
             </>
           )}
+          </div>
           <SemanticEditBox key={p.activeId ?? 'none'}
             models={p.models} onSubmit={p.onSemanticEdit}
             selectedTitle={p.nodes.find((n) => n.id === p.selectedNodeId)?.title ?? null}

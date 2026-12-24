@@ -1,12 +1,11 @@
 {
-  "version": "0.3.63",
-  "packageUrl": "package-0.3.63.json",
-  "sha256": "061721c5b89a40df83cccfbd8595422bed3503a5048ffb89b65ed575c424803e",
-  "notes": "轨迹卡片去重复/更新进度条静默安装自动重启/左栏去搜索归档",
+  "version": "0.3.64",
+  "packageUrl": "package-0.3.64.json",
+  "sha256": "0124ed918411bfff49f06fe9b4a9465785d7f0a1c8c923408ee0f08603522840",
+  "notes": "磨砂液态玻璃/去智能体工具箱/拖窗搜索不冲突/Muse图标栏悬停展开/语义修改固定底部",
   "installer": {
     "version": "0.3.63",
     "url": "https://github.com/zhangxuelin-91/memchain/releases/download/v0.3.63/MemChain_0.3.63_x64-setup.exe",
-    "notes": "0.3.63 更新进度条+静默安装自动重启，需重装一次",
-    "sha256": "f801fa54ee68a6ac1af3a49b340923bc6e2337a282aabd4dd6482a9d4914239d"
+    "notes": "0.3.63 更新进度条+静默安装自动重启，需重装一次"
   }
 }

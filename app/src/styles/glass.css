@@ -1,0 +1,131 @@
+/* glass.css — 0.3.64 磨砂液态玻璃（Avery：很多地方都采用）。
+ * 黑白口径不变：玻璃 = panel 半透明 + backdrop blur/saturate +
+ * 顶部高光内描边（液态玻璃的镜面边）+ 柔和投影。只给主要表面
+ * 与浮层上玻璃（顶栏/左右栏/输入框/弹窗/菜单/卡片），列表行不
+ * 逐个 backdrop-filter，免得长列表滚动掉帧。昼夜跟随变量。
+ * 背景加一层极淡的黑白环境光晕，玻璃才有东西可透、可折射。 */
+
+:root{
+  --glass:color-mix(in srgb,var(--panel) 62%,transparent);
+  --glass-strong:color-mix(in srgb,var(--panel) 82%,transparent);
+  --glass-chip:color-mix(in srgb,var(--panel) 55%,transparent);
+  --glass-line:color-mix(in srgb,var(--ink) 10%,transparent);
+  --glass-hi:color-mix(in srgb,#fff 65%,transparent);
+  --glass-shadow:0 18px 50px rgba(16,16,19,.16),0 4px 14px rgba(16,16,19,.08);
+}
+html[data-theme="dark"]{
+  --glass:color-mix(in srgb,var(--panel) 58%,transparent);
+  --glass-strong:color-mix(in srgb,var(--panel) 80%,transparent);
+  --glass-chip:color-mix(in srgb,var(--panel) 50%,transparent);
+  --glass-line:color-mix(in srgb,#fff 12%,transparent);
+  --glass-hi:color-mix(in srgb,#fff 16%,transparent);
+  --glass-shadow:0 18px 50px rgba(0,0,0,.55),0 4px 14px rgba(0,0,0,.4);
+}
+
+/* 环境光晕：左上/右下两团极淡灰白，玻璃透出层次（不引入彩色） */
+body{background:
+  radial-gradient(900px 600px at 12% -10%,color-mix(in srgb,var(--ink) 7%,transparent),transparent 60%),
+  radial-gradient(800px 560px at 105% 110%,color-mix(in srgb,var(--ink) 6%,transparent),transparent 60%),
+  var(--bg)}
+#center{background:transparent}
+main{background:transparent}
+
+/* ---------- 主要表面 ---------- */
+header{background:var(--glass);border-bottom:1px solid var(--glass-line);
+  -webkit-backdrop-filter:blur(22px) saturate(1.6);
+  backdrop-filter:blur(22px) saturate(1.6);
+  box-shadow:inset 0 1px 0 var(--glass-hi)}
+#left,#right{background:var(--glass);
+  -webkit-backdrop-filter:blur(22px) saturate(1.6);
+  backdrop-filter:blur(22px) saturate(1.6)}
+#left{border-right:1px solid var(--glass-line);
+  box-shadow:inset -1px 0 0 var(--glass-hi)}
+#right{border-left:1px solid var(--glass-line);
+  box-shadow:inset 1px 0 0 var(--glass-hi)}
+.plug-page-wrap{background:transparent}
+
+/* 输入框：液态玻璃胶囊感 */
+.composer .box,.composer-box{
+  background:var(--glass-strong)!important;
+  border:1px solid var(--glass-line)!important;
+  -webkit-backdrop-filter:blur(24px) saturate(1.7);
+  backdrop-filter:blur(24px) saturate(1.7);
+  box-shadow:var(--glass-shadow),inset 0 1px 0 var(--glass-hi)}
+.ctxbar,.goalbar,.goalplan,.deliver-strip{
+  background:var(--glass);border-color:var(--glass-line);
+  -webkit-backdrop-filter:blur(18px) saturate(1.5);
+  backdrop-filter:blur(18px) saturate(1.5);
+  box-shadow:inset 0 1px 0 var(--glass-hi)}
+
+/* ---------- 浮层：弹窗/菜单/下拉 ---------- */
+.mc-card,.modal,.installer-card,.deliver-viewer{
+  background:var(--glass-strong)!important;
+  border:1px solid var(--glass-line);
+  -webkit-backdrop-filter:blur(28px) saturate(1.7);
+  backdrop-filter:blur(28px) saturate(1.7);
+  box-shadow:var(--glass-shadow),inset 0 1px 0 var(--glass-hi)}
+.ctxmenu,.ava-menu,.dsh-menu,.at-menu,.deliver-menu,.plug-add-menu,
+.perm-menu,.turn-panel,.dsh-sub{
+  background:var(--glass-strong)!important;
+  border:1px solid var(--glass-line)!important;
+  -webkit-backdrop-filter:blur(24px) saturate(1.7);
+  backdrop-filter:blur(24px) saturate(1.7);
+  box-shadow:var(--glass-shadow),inset 0 1px 0 var(--glass-hi)}
+.mask,.mc-dlg,.drawer-mask{
+  background:color-mix(in srgb,var(--ink) 22%,transparent);
+  -webkit-backdrop-filter:blur(6px);backdrop-filter:blur(6px)}
+
+/* ---------- 控件与卡片 ---------- */
+.icon-btn,.pill,.btn-line,.chip-btn,.ts-chip{
+  background:var(--glass-chip);border-color:var(--glass-line);
+  -webkit-backdrop-filter:blur(14px) saturate(1.5);
+  backdrop-filter:blur(14px) saturate(1.5);
+  box-shadow:inset 0 1px 0 var(--glass-hi)}
+.icon-btn:hover,.pill:hover,.btn-line:hover,.chip-btn:hover{
+  background:var(--glass-strong)}
+.tabs{background:var(--glass-chip);border-color:var(--glass-line);
+  -webkit-backdrop-filter:blur(14px) saturate(1.5);
+  backdrop-filter:blur(14px) saturate(1.5)}
+.tabs button.sel{background:var(--glass-strong);
+  box-shadow:0 2px 10px rgba(16,16,19,.10),inset 0 1px 0 var(--glass-hi)}
+.stat,.detail-card,.detail-empty,.lan-card,.deliver-card,.hint-item,
+.mp-card,.plug-ic,.navrow .ic,.file-row{
+  background:var(--glass-chip);border-color:var(--glass-line);
+  box-shadow:inset 0 1px 0 var(--glass-hi)}
+.sessrow.active,.navrow:hover,.sessrow:hover{
+  background:var(--glass-chip);
+  box-shadow:inset 0 1px 0 var(--glass-hi)}
+.new-btn{box-shadow:0 8px 24px rgba(16,16,19,.18),inset 0 1px 0 var(--glass-hi)}
+.userbar{border-top:1px solid var(--glass-line)}
+input,select,textarea{border-color:var(--glass-line)}
+.mp-fallback-row{display:flex;align-items:center;gap:9px;padding:8px 11px;
+  margin:4px 0;border-radius:11px;border:1px solid var(--glass-line);
+  background:var(--glass-chip);font-size:13px;cursor:pointer;
+  box-shadow:inset 0 1px 0 var(--glass-hi)}
+.mp-fallback-row span{flex:1;min-width:0;overflow:hidden;
+  text-overflow:ellipsis;white-space:nowrap}
+.mp-fallback-row em{font-style:normal;font-size:11.5px;color:var(--muted)}
+
+/* ---------- 右栏：语义修改固定底部 ---------- */
+#right{display:flex;flex-direction:column;overflow:hidden;
+  padding:16px 16px 14px}
+#right .tabs{flex:none}
+.right-page{flex:1 1 auto;min-height:0;overflow-y:auto;overflow-x:hidden;
+  overscroll-behavior:contain}
+.right-page-flex{display:flex;flex-direction:column;overflow:hidden}
+.right-page-flex[hidden]{display:none!important}
+.right-scroll{flex:1 1 auto;min-height:0;overflow-y:auto;overflow-x:hidden;
+  overscroll-behavior:contain;padding-bottom:10px}
+#tabMemory .graph-composer{flex:none;position:static!important;
+  margin-top:10px;background:var(--glass-strong);
+  border:1px solid var(--glass-line);border-radius:16px;
+  -webkit-backdrop-filter:blur(20px) saturate(1.6);
+  backdrop-filter:blur(20px) saturate(1.6);
+  box-shadow:0 -8px 28px rgba(16,16,19,.10),inset 0 1px 0 var(--glass-hi)}
+/* 语义修改行内布局：输入框可收缩不再被按钮截断（截图问题） */
+.graph-composer input{flex:1 1 120px;min-width:0}
+.graph-composer select{flex:1 1 100%;min-width:0}
+.graph-composer button{flex:none}
+@media (max-width:1080px){
+  #right.open{display:flex}
+}

@@ -11,12 +11,11 @@ import { IconClose, IconSearch } from './icons';
 
 type Scope = 'all' | 'current' | 'id';
 
-export default function TopSearch({ sessions, activeId, online, onOpen, onOpenHub }: {
+export default function TopSearch({ sessions, activeId, online, onOpen }: {
   sessions: Session[];
   activeId: string | null;
   online: boolean;
   onOpen: (sessionId: string, nodeId?: string) => void;
-  onOpenHub: () => void;
 }) {
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState('');
@@ -81,7 +80,7 @@ export default function TopSearch({ sessions, activeId, online, onOpen, onOpenHu
     return () => clearTimeout(t);
   }, [open, parsed.q, scopeId, scopeUnknown, online]);
 
-  // Ctrl+K 打开搜索（工具箱改 Ctrl+Shift+K，见 App）
+  // Ctrl+K 打开搜索
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && !e.shiftKey
@@ -232,9 +231,6 @@ export default function TopSearch({ sessions, activeId, online, onOpen, onOpenHu
             })}
             <div className="ts-foot">
               <span>↑↓ 选择 · Enter 打开 · Esc 收起</span>
-              <button className="ts-hub" onClick={() => { close(); onOpenHub(); }}>
-                智能体工具箱（Ctrl+Shift+K）
-              </button>
             </div>
           </div>
         </>

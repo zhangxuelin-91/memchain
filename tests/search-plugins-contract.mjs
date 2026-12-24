@@ -42,7 +42,7 @@ check('未知 id 不偷改全库', search.includes('不会偷偷改成全库搜�
 check('当前对话范围', search.includes("'current', '当前对话'"));
 check('结果跳对话选节点', app.includes('s.selectNode(nodeId)'));
 check('Ctrl+K 打开搜索', search.includes("e.key.toLowerCase() === 'k'"));
-check('工具箱改 Ctrl+Shift+K', app.includes('e.shiftKey && k === \'k\''));
+check('工具箱已去掉（0.3.64）', !app.includes('hubOpen') && !search.includes('onOpenHub'));
 check('键盘上下回车', search.includes('ArrowDown')
   && search.includes("'Enter'"));
 

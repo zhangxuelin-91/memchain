@@ -29,7 +29,6 @@ import PluginsPanel from './components/PluginsPanel';
 import TopSearch from './components/TopSearch';
 import TeamPanel from './components/TeamPanel';
 import MultiPanel from './components/MultiPanel';
-import AgentHub from './components/AgentHub';
 import DomainOnboarding, { DomainGrid } from './components/DomainPicker';
 import { domainName } from './lib/domains';
 import {
@@ -503,7 +502,6 @@ export default function App() {
     () => readDismissedInstaller());
   // 小屏抽屉：左栏 ≤720px、右栏 ≤1080px，顶栏按钮开、遮罩/Esc 关
   const [drawer, setDrawer] = useState<'left' | 'right' | null>(null);
-  const [hubOpen, setHubOpen] = useState(false);
   // 面板/控制台常驻挂载（打开过才挂）：关掉再打开不丢加入团队的
   // 地址邀请码、插件/MCP 草稿、节点编辑草稿；隐藏时不挡界面
   const [visitedPanels, setVisitedPanels] = useState<Set<string>>(new Set());
@@ -557,10 +555,8 @@ export default function App() {
     const onKey = (e: KeyboardEvent) => {
       const k = e.key.toLowerCase();
       if (k === 'f5' || k === 'f12') { e.preventDefault(); return; }
-      // Ctrl+K 是顶栏智能搜索（TopSearch 自己监听）；工具箱 Ctrl+Shift+K
-      if ((e.ctrlKey || e.metaKey) && e.shiftKey && k === 'k') {
-        e.preventDefault(); setHubOpen((v) => !v); return;
-      }
+      // Ctrl+K 是顶栏智能搜索（TopSearch 自己监听）；智能体工具箱
+      // 已按 Avery 要求去掉（0.3.64），备用模型改到设置 → 模型勾选
       if ((e.ctrlKey || e.metaKey) && ['r', 'p', 's', 'u'].includes(k)) {
         e.preventDefault();
         // Ctrl+S 被拦下要说话：在输入框里按是想存草稿，
@@ -623,7 +619,12 @@ export default function App() {
   useEffect(() => {
     const lw = localStorage.getItem('memchain-lw');
     const rw = localStorage.getItem('memchain-rw');
-    if (lw) document.documentElement.style.setProperty('--lw', lw);
+    if (lw) {
+      document.documentElement.style.setProperty('--lw-full', lw);
+      if (localStorage.getItem('memchain-rail') !== '1') {
+        document.documentElement.style.setProperty('--lw', lw);
+      }
+    }
     if (rw) document.documentElement.style.setProperty('--rw', rw);
   }, []);
   const startColResize = (side: 'l' | 'r') => (e: React.MouseEvent) => {
@@ -636,6 +637,9 @@ export default function App() {
       const w = Math.max(200, Math.min(520, side === 'l' ? cur + d : cur - d));
       document.documentElement.style.setProperty(
         side === 'l' ? '--lw' : '--rw', `${w}px`);
+      if (side === 'l') {
+        document.documentElement.style.setProperty('--lw-full', `${w}px`);
+      }
     };
     const up = () => {
       removeEventListener('mousemove', move);
@@ -741,7 +745,6 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedIds, session?.id, session?.title]);
   useEscape(() => {
-    if (hubOpen) { setHubOpen(false); return; }
     if (installerDlg) return; // 更新弹窗自己的 Esc（稍后）处理
     if (confirmFull) { setConfirmFull(false); return; }
     if (bulkDelete) { setBulkDelete(false); return; }
@@ -1021,7 +1024,9 @@ export default function App() {
           // 不打扰。invoke 取法与 lib/window.ts 同口径。
           if (e.button !== 0 || e.altKey || e.ctrlKey || e.metaKey || !isTauri()) return;
           const el = e.target as HTMLElement;
-          if (el.closest('button,input,textarea,select,a,[contenteditable="true"],[role="menu"],[role="button"],#mcTraffic')) return;
+          // .top-search 整块不拖窗：搜索框展开后点框边/图标/下拉
+          // 曾被当成拖窗（与搜索冲突、窗口乱跑），搜索区只管搜索
+          if (el.closest('button,input,textarea,select,a,[contenteditable="true"],[role="menu"],[role="button"],#mcTraffic,.top-search')) return;
           if (e.detail === 2) {
             e.preventDefault();
             e.stopPropagation();
@@ -1073,7 +1078,6 @@ export default function App() {
               if (nodeId) s.selectNode(nodeId);
             });
           }}
-          onOpenHub={() => setHubOpen(true)}
         />
         <button className="icon-btn" aria-label="昼夜" onClick={s.toggleTheme}>{IconTheme}</button>
       </header>
@@ -1084,9 +1088,9 @@ export default function App() {
             onClick={() => setDrawer(null)}
           />
         )}
-        <div className="resize-h" style={{ left: 'calc(var(--lw, 292px) - 4px)' }}
+        <div className="resize-h resize-h-l" style={{ left: 'calc(var(--lw, 292px) - 4px)' }}
           onMouseDown={startColResize('l')} title="拖动调整左栏宽度" />
-        <div className="resize-h" style={{ right: 'calc(var(--rw, 330px) - 4px)' }}
+        <div className="resize-h resize-h-r" style={{ right: 'calc(var(--rw, 330px) - 4px)' }}
           onMouseDown={startColResize('r')} title="拖动调整右栏宽度" />
         <Sidebar
           sessions={s.sessions}
@@ -1336,10 +1340,6 @@ export default function App() {
             s.showNotice(`Snapshot 已导出（${nodes.length} 个记忆节点）`);
           }}
         />
-      )}
-      {hubOpen && (
-        <AgentHub onClose={() => setHubOpen(false)}
-          onInsert={(text) => setInsertRequest({ text, nonce: Date.now() })} />
       )}
       {/* 首次引导只给新用户（无对话）；老用户在设置→通用选，不打扰 */}
       {!s.domainsChosen && !s.loading && s.conn === 'online' && s.sessions.length === 0 && (

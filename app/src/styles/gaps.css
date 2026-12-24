@@ -169,10 +169,6 @@ main>.resize-h{z-index:31}
   #left.open{display:flex!important;z-index:40}
   /* 抽屉里不吃桌面轨道折叠态，否则列表被藏住关不掉也选不了 */
   #left.open.rail{width:min(300px,86vw)!important;min-width:0!important}
-  #left.open.rail .navrow,#left.open.rail .sec-title,#left.open.rail #sessList,
-  #left.open.rail .userbar .who,#left.open.rail #newBtn span{display:revert}
-  #left.open.rail .navrow{display:flex}
-  #left.open.rail .userbar .ub-btn{display:grid!important}
   header{gap:8px;padding:0 10px}
   .logo .name{font-size:17px}
 }
@@ -244,10 +240,7 @@ div.traj-row:hover{border-color:var(--line)}
 .composer textarea{field-sizing:content;min-height:48px}
 
 /* ---------- 反人类排查（0.3.37 后） ---------- */
-/* 轨道折叠态：新建/展开按钮竖排，不互相挤出 56px 栏 */
-#left.rail .scroll>div:first-child{flex-direction:column;align-items:center}
-#left.rail #newBtn{flex:none!important;width:36px;height:36px;padding:0;border-radius:11px}
-#left.rail #collapseBtn{margin-left:0}
+/* 旧 56px 轨道规则已删（0.3.64 Muse 图标栏，见 sidebar.css） */
 /* 目标条：长目标省略号，按钮不被挤出 */
 .goalbar>span:nth-child(2){flex:1;min-width:0;overflow:hidden;
   text-overflow:ellipsis;white-space:nowrap}
@@ -287,21 +280,6 @@ div.traj-row:hover{border-color:var(--line)}
   #modelPill{padding:7px 9px}
 }
 
-/* ---------- 反人类排查（0.3.42 后） ---------- */
-/* 轨道折叠态只剩 56px：团队/插件/多智能体入口改为纯图标保留，
- * 不能整个消失（折叠侧栏不该把固定入口藏没，靠 title 认） */
-#left.rail .navrow{display:flex;justify-content:center;padding:8px 0;font-size:0;gap:0}
-#left.rail .navrow .team-dot{position:absolute;margin:0;transform:translate(14px,-14px)}
-#left.rail .navrow{position:relative}
-/* 轨道态设置齿轮保留：用户栏竖排，头像与齿轮都够得着 */
-#left.rail .userbar{flex-direction:column;gap:8px}
-#left.rail .userbar .ub-btn{display:grid!important}
-@media (max-width:720px){
-  /* 小屏抽屉打开时恢复完整左栏（覆盖上方轨道规则） */
-  #left.open.rail .navrow{justify-content:flex-start;padding:10px 11px;font-size:13.5px;gap:11px}
-  #left.open.rail .navrow .team-dot{position:static;transform:none;margin-left:auto}
-  #left.open.rail .userbar{flex-direction:row}
-}
 /* 右栏页签/左栏面板常驻挂载（切页签/关面板不丢草稿），非当前页隐藏 */
 .right-page[hidden],.panel-page[hidden]{display:none!important}
 .mask[hidden]{display:none!important}
