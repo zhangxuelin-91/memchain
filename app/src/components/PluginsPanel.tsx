@@ -30,7 +30,7 @@ const errText = (e: unknown) =>
   scrubVerbatimText(e instanceof Error ? e.message : String(e));
 const MASKED = /^••••/;
 
-type Tab = 'plugins' | 'skills' | 'mcp';
+type Tab = 'builtin' | 'plugins' | 'skills' | 'mcp';
 type AddMode = 'npm' | 'git' | 'local' | 'tarball';
 interface PageSignal { nonce: number; kind: 'refresh' | 'add' | 'discover'; mode?: AddMode }
 
@@ -44,7 +44,7 @@ interface PageSignal { nonce: number; kind: 'refresh' | 'add' | 'discover'; mode
 export default function PluginsPanel({ page = false }: { page?: boolean }) {
   const s = useAppStore();
   const offline = s.conn !== 'online';
-  const [tab, setTab] = useState<Tab>('plugins');
+  const [tab, setTab] = useState<Tab>(page ? 'builtin' : 'plugins');
   const [signal, setSignal] = useState<PageSignal>({ nonce: 0, kind: 'refresh' });
   const [addMenu, setAddMenu] = useState(false);
   const fire = (kind: PageSignal['kind'], mode?: AddMode) => {
@@ -61,21 +61,30 @@ export default function PluginsPanel({ page = false }: { page?: boolean }) {
     document.addEventListener('keydown', onKey);
     return () => { document.removeEventListener('pointerdown', onDown); document.removeEventListener('keydown', onKey); };
   }, [addMenu]);
+  // 0.3.95 插件页分区：一级导航一次只看一区（内置功能/外部插件/
+  // Skill/MCP），不再内置+开关+已安装三段长堆、两层页签叠着看。
+  const nav = (
+    <nav className="plug-nav" aria-label="插件页分区">
+      {([
+        ...(page ? [['builtin', '内置功能', '忆链自带，点开直接用']] as const : []),
+        ['plugins', '外部插件', '已安装 · 发现 · 添加'],
+        ['skills', 'Skill', '本机技能检索与导入'],
+        ['mcp', 'MCP', '工具服务连接'],
+      ] as [Tab, string, string][]).map(([id, label, desc]) => (
+        <button key={id} className={tab === id ? 'on' : ''}
+          aria-pressed={tab === id} onClick={() => setTab(id)}>
+          <b>{label}</b><small>{desc}</small>
+        </button>
+      ))}
+    </nav>
+  );
   const body = offline ? (
     <div className="empty"><div className="ring-lg" />
       本地服务未连接<br />插件 / Skill / MCP 配置保存在本地服务里，连上本地服务后再管理
     </div>
   ) : (
     <div>
-      <div className="plug-tabs">
-        {([['plugins', '插件'], ['skills', 'Skill'], ['mcp', 'MCP']] as [Tab, string][])
-          .map(([id, label]) => (
-            <button
-              key={id} className={tab === id ? 'on' : ''}
-              onClick={() => setTab(id)}
-            >{label}</button>
-          ))}
-      </div>
+      {!page && nav}
       <div className="plug-page" hidden={tab !== 'plugins'}>
         <PluginsTab signal={signal} pluginIndex={s.prefs.pluginIndex} />
       </div>
@@ -125,6 +134,8 @@ export default function PluginsPanel({ page = false }: { page?: boolean }) {
             </div>
           </div>
         </div>
+        {nav}
+        <div hidden={tab !== 'builtin'}>
         <BuiltinSection />
         <section className="plug-sec">
           <div className="plug-sec-head"><h2>功能开关</h2>
@@ -158,8 +169,8 @@ export default function PluginsPanel({ page = false }: { page?: boolean }) {
               </div>
             ))}
         </section>
-        <section className="plug-sec">
-          <div className="plug-sec-head"><h2>已安装插件</h2></div>
+        </div>
+        <section className="plug-sec" hidden={tab === 'builtin'}>
           {body}
         </section>
       </div>
@@ -625,7 +636,8 @@ function PluginsTab({ signal, pluginIndex }: {
       ? `github:${spec}` : spec || '<spec>'}`;
 
   return (
-    <div>
+    <div className="plug-manage">
+      <div className="plug-toolbar">
       <div className="plug-tabs sub">
         {([['installed', '已安装'],
           ...(pluginIndex === false ? [] : [['discover', '发现'] as const]),
@@ -637,6 +649,14 @@ function PluginsTab({ signal, pluginIndex }: {
             >{label}</button>
           ))}
       </div>
+      {sub !== 'add' && (
+        <input
+          className="v39-search plug-search" placeholder="搜索插件…" aria-label="搜索插件"
+          value={query} onChange={(e) => setQuery(e.target.value)}
+          onKeyDown={(e) => { if (e.key === 'Escape') setQuery(''); }}
+        />
+      )}
+      </div>
       {error && <div className="form-err" role="alert">{error}</div>}
       {error && plugins === null && (
         <button
@@ -644,21 +664,7 @@ function PluginsTab({ signal, pluginIndex }: {
           onClick={() => void refresh()}
         >重新读取插件列表</button>
       )}
-      <div className="plug-page" hidden={sub !== 'installed'}>
-        <PluginProfileSection plugins={plugins} />
-      </div>
-      {sub !== 'add' && (
-        <>
-          <div className="mp-field">
-            <input
-              className="v39-search" placeholder="搜索插件…" aria-label="搜索插件"
-              value={query} onChange={(e) => setQuery(e.target.value)}
-              onKeyDown={(e) => { if (e.key === 'Escape') setQuery(''); }}
-            />
-          </div>
-          {catRow}
-        </>
-      )}
+      {sub !== 'add' && catRow}
 
       {sub === 'installed' && (
         <>
@@ -780,6 +786,10 @@ function PluginsTab({ signal, pluginIndex }: {
               除内置外还没有已安装插件：到「发现」一键安装，或「添加」从 npm/GitHub/本地导入。
             </p>
           )}
+          <div className="plug-advanced">
+            <p className="plug-advanced-t">高级 · 插件 Profile（加载顺序与启停组合）</p>
+            <PluginProfileSection plugins={plugins} />
+          </div>
         </>
       )}
 

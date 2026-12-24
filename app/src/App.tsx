@@ -565,6 +565,22 @@ export default function App() {
     sessionStorage.removeItem('memchain-multi-return');
     s.setPanel(back === 'team' || back === 'plugins' ? back : null);
   };
+  // 0.3.95 多智能体弹窗开合动画：此前 hidden 硬切，打开无过渡、
+  // 关闭瞬间消失（Avery：动画生硬）。phase 状态机 enter→open→
+  // closing，关闭先播退场再卸载遮罩，内容常驻不丢配置草稿。
+  const [multiPhase, setMultiPhase] =
+    useState<'closed' | 'enter' | 'open' | 'closing'>('closed');
+  useEffect(() => {
+    if (s.panel === 'multi') {
+      setMultiPhase('enter');
+      const raf = requestAnimationFrame(() =>
+        requestAnimationFrame(() => setMultiPhase('open')));
+      return () => cancelAnimationFrame(raf);
+    }
+    setMultiPhase((ph) => (ph === 'closed' ? ph : 'closing'));
+    const timer = setTimeout(() => setMultiPhase('closed'), 280);
+    return () => clearTimeout(timer);
+  }, [s.panel]);
   useEffect(() => {
     if (s.panel) return;
     // 关面板时焦点若还在面板内先失焦，隐藏输入框不吃后续 Esc
@@ -1407,12 +1423,15 @@ export default function App() {
         {settingsChildren}
       </SettingsModal>
 
-      {visitedPanels.size > 0 && (
+      {visitedPanels.has('multi') && multiPhase !== 'closed' && (
         <div
-          className="mask show" hidden={s.panel !== 'multi'} aria-hidden={s.panel !== 'multi'}
+          className={`mask show multi-mask phase-${multiPhase}`}
+          aria-hidden={s.panel !== 'multi'}
           onClick={closeMulti}
         >
-          <div className="modal panel-modal" onClick={(e) => e.stopPropagation()}>
+          <div className="modal panel-modal multi-modal"
+            role="dialog" aria-modal="true" aria-label="多智能体协同"
+            onClick={(e) => e.stopPropagation()}>
             <div style={{ display: 'flex', alignItems: 'center' }}>
               <h2 style={{ flex: 1 }}>
                 多智能体协同
@@ -1422,9 +1441,7 @@ export default function App() {
                 onClick={closeMulti}
               >{IconClose}</button>
             </div>
-            {visitedPanels.has('multi') && (
-              <div className="panel-page" hidden={s.panel !== 'multi'}><MultiPanel /></div>
-            )}
+            <div className="panel-page"><MultiPanel /></div>
           </div>
         </div>
       )}

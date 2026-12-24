@@ -1,8 +1,8 @@
 {
-  "version": "0.3.94",
-  "packageUrl": "package-0.3.94.json",
-  "sha256": "8b6bc42bc8ccc7f7cd763fe5209cfe77cbff0bb2b43e2652ca5c94f87ac832c8",
-  "notes": "开屏粉色光影 顶部进度条光影 输入框无边框 控制台Ctrl滚轮缩放",
+  "version": "0.3.96",
+  "packageUrl": "package-0.3.96.json",
+  "sha256": "fcfec05d5ebeb4ee1acd0fdaf17c999a7a3a9fb153f19551f6d42ef1b1ca12e6",
+  "notes": "团队正式化 多智能体弹窗动画 插件分区 气泡图标 毛玻璃 节点鲜艳",
   "installer": {
     "version": "0.3.90",
     "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.3.90/MemChain_0.3.90_x64-setup.exe",

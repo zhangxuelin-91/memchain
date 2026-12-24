@@ -20,7 +20,7 @@ export function KindLegend() {
           <span key={k} className="lg-item">
             <i style={{
               border: `2.6px ${k === 'rag' || k === 'intent' ? 'dashed' : 'solid'} ${v.c}`,
-              background: `color-mix(in srgb, ${v.c} 22%, var(--panel))`,
+              background: `color-mix(in srgb, ${v.c} 38%, var(--panel))`,
             }} />
             {v.label}
           </span>
@@ -194,7 +194,7 @@ export function MemoryTree({ nodes, selectedId, onSelect }: MemoryTreeProps) {
           >
             <span
               className="pt"
-              style={{ borderColor: KIND_COLOR[kind].c, background: `color-mix(in srgb, ${KIND_COLOR[kind].c} 22%, var(--panel))` }}
+              style={{ borderColor: KIND_COLOR[kind].c, background: `color-mix(in srgb, ${KIND_COLOR[kind].c} 38%, var(--panel))` }}
             />
             <div className="card">
               <b>
@@ -782,7 +782,7 @@ const NodeCard = memo(function NodeCard(props: {
         className={`tnode-dot${kind === 'rag' || kind === 'intent' ? ' dashed' : ''}`}
         style={{
           borderColor: color,
-          background: `color-mix(in srgb, ${color} 24%, var(--panel))`,
+          background: `color-mix(in srgb, ${color} 40%, var(--panel))`,
         }}
       />
       <span className="tnode-main">

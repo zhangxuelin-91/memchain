@@ -4,6 +4,7 @@
 // 商讨按情况进行、不按轮数：到设定时长或各方收敛提前停。
 import { useAppStore } from '../store/useAppStore';
 import McSelect from './McSelect';
+import { IconBot, IconCheck, IconClock } from './icons';
 
 const ROLES = ['主智能体', '副智能体 1', '副智能体 2'];
 const ROLE_DESC = [
@@ -54,12 +55,25 @@ export default function MultiPanel() {
       : '多智能体协同已关闭：恢复单模型对话');
   };
 
+  const configured = multi.slots.filter(Boolean).length;
   return (
-    <div>
-      <p className="mp-intro">
+    <div className="multi-panel">
+      <div className="multi-flow" aria-hidden="true">
+        <span className="multi-node main">{IconBot}</span>
+        <span className="multi-link" />
+        <span className="multi-node">{IconBot}</span>
+        <span className="multi-link" />
+        <span className="multi-node">{IconBot}</span>
+      </div>
+      <p className="mp-intro multi-intro">
         最多 3 个模型协同：副智能体商讨或分方向推理，主智能体汇总结论，
         协作方式按任务自动。开启后从输入框发送即走多智能体。
       </p>
+      <div className="multi-summary">
+        <span>{multi.enabled ? '协同已开启' : '协同未开启'}</span>
+        <span>已配置 {configured}/3 个智能体</span>
+        <span className="ic-inline">{IconClock} 商讨 {multi.durationMin} 分钟</span>
+      </div>
       <div className="set-row">
         <div className="info">
           <b>多智能体协同</b>
@@ -88,8 +102,17 @@ export default function MultiPanel() {
         </div>
       )}
       {ROLES.map((role, i) => (
-        <div className="mp-field" key={role} style={{ marginTop: 14 }}>
-          <label>{role} · {ROLE_DESC[i]}</label>
+        <div className={`mp-field multi-agent${i === 0 ? ' main' : ''}`
+          + `${multi.slots[i] ? ' configured' : ''}`}
+          key={role} style={{ animationDelay: `${0.05 + i * 0.06}s` }}>
+          <label>
+            <span className="multi-agent-badge">{i === 0 ? '主' : `副 ${i}`}</span>
+            <span className="multi-agent-name">{role}</span>
+            <span className="multi-agent-desc">{ROLE_DESC[i]}</span>
+            {multi.slots[i] && (
+              <span className="multi-agent-ok ic-inline">{IconCheck} 已配置</span>
+            )}
+          </label>
           <McSelect
             aria-label={`${role}模型`}
             value={multi.slots[i]} disabled={s.models.length === 0}
@@ -132,6 +155,16 @@ export default function MultiPanel() {
             ? `商讨时长已设为 ${multi.durationMin} 分钟，下一次发送生效`
             : `商讨时长已设为 ${multi.durationMin} 分钟，开启协同后按这个时长商讨`)}
         />
+        <div className="multi-presets">
+          {[5, 15, 30, 60].map((m) => (
+            <button key={m} type="button"
+              className={`chip-btn${multi.durationMin === m ? ' sel' : ''}`}
+              onClick={() => {
+                s.setMulti({ ...multi, durationMin: m });
+                s.showNotice(`商讨时长已设为 ${m} 分钟`);
+              }}>{m} 分钟{m === 30 ? '（默认）' : ''}</button>
+          ))}
+        </div>
         <p className="mp-intro" style={{ marginTop: 6 }}>
           商讨按情况进行，不按轮数：到设定时长，或各方收敛
           （无新增分歧）就提前停，主智能体汇总结论。

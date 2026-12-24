@@ -953,3 +953,252 @@ html[data-theme="dark"] .ctxbar .ctx-head{
     rgba(255,255,255,.98) 0%,rgba(255,205,190,.80) 24%,
     rgba(244,150,128,.45) 50%,rgba(240,130,110,0) 76%)}
 @media (prefers-reduced-motion:reduce){.ctxbar .ctx-head{transition:none}}
+
+/* ---------- 0.3.95 团队协作正式化 + 多智能体弹窗动画 ----------
+ * Avery：团队功能/UI 单调不正式没下功夫；多智能体弹窗动画生硬。
+ * 团队：页头眉题/状态指标条/模块编号感标题/席位舞台强化/准备
+ * 进度/任务状态徽章/聊天与流程时间线，黑白+统一磨砂，粉色只作
+ * 进度光影点缀。弹窗：遮罩淡入+卡片弹簧升起，关闭先退场。 */
+.team-page-head{align-items:flex-end;gap:16px}
+.team-eyebrow{display:block;font-size:10.5px;font-weight:850;
+  letter-spacing:3.2px;color:var(--muted);margin-bottom:4px}
+.team-page-head h1{font-size:26px;font-weight:900;letter-spacing:.5px;
+  margin:0;line-height:1.15}
+.team-page-head p{margin:5px 0 0;color:var(--muted);font-size:13px}
+.team-room-code{flex:none;padding:9px 16px;border-radius:99px;
+  background:var(--ink);color:var(--on-accent);font-size:13px;
+  font-weight:700;letter-spacing:1px}
+.team-room-code b{font-size:16px;letter-spacing:3px;margin-left:4px}
+.team-stats{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));
+  gap:12px;max-width:1240px;margin:0 auto 14px}
+.team-stats.lobby{grid-template-columns:repeat(4,minmax(0,1fr))}
+.team-stat{padding:14px 16px;border-radius:18px;text-align:left;
+  background:var(--frost-chip);border:1px solid var(--glass-line);
+  box-shadow:inset 0 1px 0 var(--glass-hi);
+  animation:mc-mod-in .38s cubic-bezier(.22,1,.36,1) both}
+.team-stat:nth-child(2){animation-delay:.05s}
+.team-stat:nth-child(3){animation-delay:.1s}
+.team-stat:nth-child(4){animation-delay:.15s}
+.team-stat:nth-child(5){animation-delay:.2s}
+.team-stat b{display:block;font-size:22px;font-weight:900;line-height:1.1;
+  color:var(--ink);font-variant-numeric:tabular-nums}
+.team-stat b small{font-size:13px;font-weight:700;color:var(--muted)}
+.team-stat span{display:block;margin-top:3px;font-size:12px;
+  font-weight:650;color:var(--muted)}
+.team-stat.live b{font-size:17px;padding-top:3px}
+.team-mod{border-radius:22px;padding:20px 22px;position:relative}
+.team-mod::before{content:"";position:absolute;top:0;left:22px;right:22px;
+  height:2px;border-radius:99px;
+  background:linear-gradient(90deg,var(--ink),transparent 55%);
+  opacity:.75}
+.team-mod-t{display:flex;align-items:center;gap:9px;font-size:15px;
+  font-weight:900;letter-spacing:.4px;padding-bottom:10px;
+  border-bottom:1px solid color-mix(in srgb,var(--ink) 9%,transparent)}
+.team-mod-t::before{content:"";width:4px;height:16px;border-radius:99px;
+  background:var(--ink);flex:none}
+.team-mod-t.team-mod-sub{border-bottom:0;padding-bottom:0}
+.team-mod-t.team-mod-sub::before{width:3px;height:12px;background:var(--muted)}
+.team-slot{border-radius:20px;padding:20px 12px 14px;gap:7px;
+  background:var(--frost-chip)}
+.team-slot .ava{width:58px;height:58px;font-size:22px;
+  box-shadow:0 0 0 3px color-mix(in srgb,var(--panel) 85%,transparent),
+    0 0 0 4.5px color-mix(in srgb,var(--ink) 22%,transparent),
+    0 10px 24px rgba(16,16,19,.16)}
+.team-slot.ready .ava{box-shadow:0 0 0 3px color-mix(in srgb,var(--panel) 85%,transparent),
+  0 0 0 4.5px var(--ink),0 10px 24px rgba(16,16,19,.20)}
+.team-slot.empty{border-style:dashed}
+.team-slot b{font-size:15px;font-weight:850}
+.team-slot small{color:var(--muted);font-size:12px;line-height:1.5;
+  overflow-wrap:anywhere}
+.team-presence{display:inline-flex;align-items:center;gap:6px;
+  font-weight:700}
+.team-presence i{width:8px;height:8px;border-radius:50%;flex:none;
+  background:color-mix(in srgb,var(--ink) 25%,transparent)}
+.team-presence i.on{background:var(--ink);
+  box-shadow:0 0 0 3px color-mix(in srgb,var(--ink) 14%,transparent)}
+.team-ready-progress{height:8px;border-radius:99px;margin-top:16px;
+  overflow:hidden;background:color-mix(in srgb,var(--ink) 13%,transparent);
+  box-shadow:inset 0 1px 3px rgba(16,16,19,.16)}
+.team-ready-progress i{display:block;height:100%;border-radius:99px;
+  background:linear-gradient(90deg,#e87f6d,#f6a894 75%,#ffd9cd);
+  box-shadow:0 0 12px 2px rgba(240,140,120,.55);
+  transition:width .6s cubic-bezier(.22,1,.36,1)}
+.team-ready-bar{margin-top:12px;padding-top:0}
+.team-task-status{display:inline-flex;padding:2px 10px;border-radius:99px;
+  font-size:11.5px;font-weight:800;vertical-align:1px;
+  background:color-mix(in srgb,var(--ink) 10%,transparent);color:var(--ink)}
+.team-task-status.st-doing{background:var(--ink);color:var(--on-accent)}
+.team-task-status.st-done{background:color-mix(in srgb,var(--ink) 78%,transparent);
+  color:var(--on-accent)}
+.task-item{border-radius:16px;padding:13px 15px}
+.team-chat{display:flex;flex-direction:column;gap:8px;padding-right:2px}
+.team-chat-msg{max-width:88%;align-self:flex-start;padding:9px 13px;
+  border-radius:16px 16px 16px 5px;
+  background:color-mix(in srgb,var(--ink) 6%,transparent);
+  animation:mc-mod-in .3s cubic-bezier(.22,1,.36,1) both}
+.team-chat-msg.mine{align-self:flex-end;border-radius:16px 16px 5px 16px;
+  background:var(--ink);color:var(--on-accent)}
+.team-chat-msg b{font-size:11.5px;font-weight:750;opacity:.72}
+.team-chat-msg p{margin:3px 0 0;line-height:1.6;overflow-wrap:anywhere}
+.team-flow{position:relative;padding-left:16px}
+.team-flow::before{content:"";position:absolute;left:4px;top:6px;bottom:6px;
+  width:2px;border-radius:99px;
+  background:color-mix(in srgb,var(--ink) 16%,transparent)}
+.team-flow p{position:relative;padding:3px 0}
+.team-flow p::before{content:"";position:absolute;left:-16px;top:10px;
+  width:8px;height:8px;border-radius:50%;background:var(--panel);
+  border:2px solid color-mix(in srgb,var(--ink) 45%,transparent)}
+.member{border-radius:16px;padding:11px 13px}
+.team-tabs{display:flex;gap:6px;padding:5px;border-radius:99px;
+  background:color-mix(in srgb,var(--ink) 7%,transparent);margin:4px 0 14px}
+.team-tabs button{flex:1;padding:9px 12px;border:0;border-radius:99px;
+  background:transparent;color:var(--muted);font:inherit;font-weight:750;
+  cursor:pointer}
+.team-tabs button.on{background:var(--ink);color:var(--on-accent);
+  box-shadow:0 6px 16px rgba(16,16,19,.20)}
+@media(max-width:900px){.team-stats{grid-template-columns:repeat(2,1fr)}
+  .team-stats.lobby{grid-template-columns:repeat(2,1fr)}}
+@media(max-width:720px){.team-mod{padding:16px}
+  .team-page-head h1{font-size:22px}}
+
+/* 多智能体弹窗：遮罩与卡片分开过渡，开合都顺滑 */
+.multi-mask{transition:opacity .26s ease}
+.multi-mask.phase-enter{opacity:0}
+.multi-mask.phase-open{opacity:1}
+.multi-mask.phase-closing{opacity:0;pointer-events:none}
+.multi-modal{animation:none!important;width:min(640px,100%);
+  transition:opacity .3s ease,
+    transform .38s cubic-bezier(.22,1.25,.36,1)}
+.multi-mask.phase-enter .multi-modal{opacity:0;
+  transform:translateY(26px) scale(.965)}
+.multi-mask.phase-open .multi-modal{opacity:1;transform:none}
+.multi-mask.phase-closing .multi-modal{opacity:0;
+  transform:translateY(16px) scale(.975);
+  transition:opacity .24s ease,transform .26s cubic-bezier(.5,0,.75,0)}
+.multi-flow{display:flex;align-items:center;justify-content:center;
+  gap:0;margin:2px 0 12px}
+.multi-node{width:44px;height:44px;border-radius:50%;flex:none;
+  display:flex;align-items:center;justify-content:center;
+  background:color-mix(in srgb,var(--ink) 8%,transparent);color:var(--ink);
+  border:1.5px solid color-mix(in srgb,var(--ink) 20%,transparent);
+  animation:multi-node-in .45s cubic-bezier(.22,1.4,.36,1) both}
+.multi-node.main{width:54px;height:54px;background:var(--ink);
+  color:var(--on-accent);border-color:var(--ink);
+  box-shadow:0 12px 28px rgba(16,16,19,.24)}
+.multi-node:nth-child(3){animation-delay:.08s}
+.multi-node:nth-child(5){animation-delay:.16s}
+.multi-link{width:56px;height:2px;flex:none;border-radius:99px;
+  background:linear-gradient(90deg,
+    color-mix(in srgb,var(--ink) 45%,transparent),
+    color-mix(in srgb,var(--ink) 14%,transparent));
+  transform-origin:left;animation:multi-link-in .4s ease both}
+.multi-link:nth-child(4){animation-delay:.12s}
+@keyframes multi-node-in{from{opacity:0;transform:scale(.6)}
+  to{opacity:1;transform:scale(1)}}
+@keyframes multi-link-in{from{transform:scaleX(0)}to{transform:scaleX(1)}}
+.multi-intro{text-align:center}
+.multi-summary{display:flex;justify-content:center;gap:8px;flex-wrap:wrap;
+  margin:0 0 14px}
+.multi-summary span{padding:5px 13px;border-radius:99px;font-size:12px;
+  font-weight:750;background:color-mix(in srgb,var(--ink) 7%,transparent);
+  color:var(--muted)}
+.multi-agent{padding:15px 16px;border-radius:18px;margin-top:12px;
+  background:var(--frost-chip);border:1px solid var(--glass-line);
+  box-shadow:inset 0 1px 0 var(--glass-hi);
+  animation:mc-mod-in .4s cubic-bezier(.22,1,.36,1) both}
+.multi-agent.main{border-color:color-mix(in srgb,var(--ink) 42%,transparent)}
+.multi-agent label{display:flex;align-items:center;gap:9px;flex-wrap:wrap;
+  margin-bottom:10px}
+.multi-agent-badge{padding:3px 11px;border-radius:99px;font-size:11.5px;
+  font-weight:850;background:color-mix(in srgb,var(--ink) 10%,transparent);
+  color:var(--ink)}
+.multi-agent.main .multi-agent-badge{background:var(--ink);
+  color:var(--on-accent)}
+.multi-agent-name{font-weight:850;font-size:14.5px}
+.multi-agent-desc{color:var(--muted);font-size:12.5px;font-weight:600}
+.multi-agent-ok{margin-left:auto;font-size:12px;font-weight:800;
+  color:var(--ink)}
+.multi-presets{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px}
+.multi-presets .chip-btn.sel{background:var(--ink);color:var(--on-accent);
+  border-color:var(--ink)}
+@media (prefers-reduced-motion:reduce){
+  .multi-mask,.multi-modal,.multi-node,.multi-link,
+  .team-ready-progress i{transition:none;animation:none}}
+
+/* 0.3.95 插件页分区整理（Avery 截图：两层页签+Profile 占首屏+
+ * 搜索分类游离）：一级导航四区一次看一区，外部插件工具栏
+ * 子页签与搜索同行、分类紧随，Profile 沉底作高级区。 */
+.plug-nav{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));
+  gap:10px;margin:0 0 18px}
+.plug-nav button{text-align:left;padding:14px 16px;border-radius:18px;
+  border:1px solid var(--glass-line);background:var(--frost-chip);
+  box-shadow:inset 0 1px 0 var(--glass-hi);color:var(--ink);
+  cursor:pointer;transition:transform .2s cubic-bezier(.22,1,.36,1),
+    background-color .2s ease,border-color .2s ease}
+.plug-nav button:hover{transform:translateY(-1px)}
+.plug-nav button b{display:block;font-size:15px;font-weight:900}
+.plug-nav button small{display:block;margin-top:3px;font-size:12px;
+  font-weight:600;color:var(--muted)}
+.plug-nav button.on{background:var(--ink);color:var(--on-accent);
+  border-color:var(--ink);box-shadow:0 12px 28px rgba(16,16,19,.22)}
+.plug-nav button.on small{color:color-mix(in srgb,var(--on-accent) 72%,transparent)}
+.plug-toolbar{display:flex;align-items:center;gap:12px;flex-wrap:wrap;
+  margin-bottom:12px}
+.plug-toolbar .plug-tabs.sub{margin:0;flex:none;min-width:min(360px,100%)}
+.plug-toolbar .plug-search{flex:1;min-width:min(260px,100%);width:auto}
+.plug-manage .cat-row{margin-bottom:16px}
+.plug-advanced{margin-top:22px;padding-top:16px;
+  border-top:1px dashed color-mix(in srgb,var(--ink) 18%,transparent)}
+.plug-advanced-t{margin:0 0 10px;font-size:12.5px;font-weight:800;
+  letter-spacing:.6px;color:var(--muted)}
+.plug-page-wrap .plug-sec{margin-bottom:18px}
+.plug-sec-head h2{display:flex;align-items:center;gap:9px}
+.plug-sec-head h2::before{content:"";width:4px;height:16px;
+  border-radius:99px;background:var(--ink)}
+@media(max-width:900px){.plug-nav{grid-template-columns:repeat(2,1fr)}}
+@media(max-width:560px){.plug-nav{grid-template-columns:1fr 1fr}
+  .plug-nav button{padding:11px 13px}
+  .plug-toolbar .plug-tabs.sub{min-width:100%}}
+
+/* 0.3.95 SLC/右栏/气泡毛玻璃强化 + 气泡图标不变形 */
+.rail-btn svg{flex:none;aspect-ratio:1}
+.ctxbar,#right,#rightTabs,.msg .body{
+  -webkit-backdrop-filter:blur(30px) saturate(1.9) brightness(1.06);
+  backdrop-filter:blur(30px) saturate(1.9) brightness(1.06)}
+.ctxbar{background:var(--frost-strong)!important;
+  box-shadow:inset 0 1px 0 var(--glass-hi),
+    inset 0 -1px 0 color-mix(in srgb,var(--panel) 35%,transparent),
+    0 14px 36px rgba(16,16,19,.12)}
+#right{background:var(--frost)!important}
+#rightTabs{background:var(--frost-strong)!important;
+  box-shadow:inset 0 1px 0 var(--glass-hi),0 12px 30px rgba(16,16,19,.12)}
+.msg .body{background:linear-gradient(180deg,
+  color-mix(in srgb,var(--panel) 82%,transparent),
+  color-mix(in srgb,var(--panel) 64%,transparent))!important;
+  border:1px solid var(--glass-line)!important;
+  box-shadow:inset 0 1px 0 var(--glass-hi),0 8px 24px rgba(16,16,19,.07)}
+.msg.user .body{background:linear-gradient(180deg,
+  color-mix(in srgb,var(--ink) 88%,transparent),
+  color-mix(in srgb,var(--ink) 96%,transparent))!important;
+  color:var(--on-accent)}
+html[data-theme="dark"] .msg .body{background:linear-gradient(180deg,
+  color-mix(in srgb,var(--panel) 86%,transparent),
+  color-mix(in srgb,var(--panel) 70%,transparent))!important}
+
+/* 0.3.95 控制台详情/提示/记错本/日志卡片+语义框毛玻璃 */
+#graphSide .detail-card,#graphSide .hint-item,#graphSide .log-item,
+#graphSide .detail-empty,#graphSide .node-edit,#graphSide .kv,
+#graphSide .restore-confirm,#graphSide .snapshot-meta,
+.console-side .detail-card,.console-side .hint-item,
+.console-side .log-item,.graph-composer,.replay-bar{
+  background:var(--frost-chip)!important;
+  -webkit-backdrop-filter:blur(28px) saturate(1.85) brightness(1.05);
+  backdrop-filter:blur(28px) saturate(1.85) brightness(1.05);
+  border:1px solid var(--glass-line)!important;
+  box-shadow:inset 0 1px 0 var(--glass-hi),0 8px 24px rgba(16,16,19,.07)}
+.graph-composer{background:var(--frost-strong)!important;
+  box-shadow:inset 0 1px 0 var(--glass-hi),0 14px 34px rgba(16,16,19,.12)}
+.graph-composer textarea,.graph-composer input{
+  background:color-mix(in srgb,var(--panel) 55%,transparent)!important}
+#graphSide .log-item{border-radius:14px;padding:10px 12px}
+#graphSide .hint-item{border-radius:14px}

@@ -841,7 +841,8 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
 
   const pageHead = page ? (
     <div className="team-page-head">
-      <div>
+      <div className="team-head-main">
+        <span className="team-eyebrow">TEAM COLLABORATION</span>
         <h1>团队协作</h1>
         <p>游戏房间式组队 · 五排（队长+4）· 房间码进房 · 各用各的模型</p>
       </div>
@@ -926,8 +927,9 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
             {t.parentSessionTitle ? `主对话「${t.parentSessionTitle}」拆分 · ` : ''}
             指派 {t.assignee
               ? displayName(collab.profiles, t.assignee) : '未指派'}
-            {' · '}{TASK_STATUS_LABEL[t.status]}
-            {t.assignee === myId ? '（我的任务）' : ''}
+            {t.assignee === myId ? ' · 我的任务' : ''}
+            {' '}<span className={`team-task-status st-${t.status}`}>
+              {TASK_STATUS_LABEL[t.status]}</span>
           </p>
           <div className="plug-meta">
             {canEditStatus(t) && (['todo', 'doing', 'done'] as TeamTaskStatus[])
@@ -1046,6 +1048,13 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
         {collab.announcement && (
           <p className="team-announce">队长公告：{collab.announcement}</p>
         )}
+        <div className="team-stats" role="status" aria-label="房间状态">
+          <div className="team-stat"><b>{memberIds.length + 1}<small>/{MAX_TEAM_SLOTS}</small></b><span>在房成员</span></div>
+          <div className="team-stat"><b>{[CAPTAIN_ID, ...memberIds].filter((id) => collab.ready[id]).length}<small>/{memberIds.length + 1}</small></b><span>已准备</span></div>
+          <div className="team-stat"><b>{collab.tasks.filter((x) => x.status === 'done').length}<small>/{collab.tasks.length}</small></b><span>任务完成</span></div>
+          <div className="team-stat"><b>{chatMsgs.length}</b><span>队伍消息</span></div>
+          <div className="team-stat live"><b>{syncLive ? '实时' : '重连'}</b><span>{syncLive ? '同步中' : '同步重连中'}</span></div>
+        </div>
         <section className="team-mod team-mod-seats">
           <h2 className="team-mod-t">房间席位（{memberIds.length + 1}/{MAX_TEAM_SLOTS} 五排）
           {allReady ? ' · 全员已准备，可以开始分派' : ''}</h2>
@@ -1078,9 +1087,11 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
                   ? <span className="ic-inline">{IconCheck} 已准备</span>
                   : '未准备'}
               </span>
-              <small>
+              <small className="team-presence">
+                <i className={(id === myId
+                  || isOnline(collab.profiles, id, nowTick)) ? 'on' : ''} />
                 {(id === myId || isOnline(collab.profiles, id, nowTick))
-                  ? '● 在线' : '○ 离线'}
+                  ? '在线' : '离线'}
               </small>
               <small>{profileLine(id)}</small>
               {team.role === 'captain' && id !== CAPTAIN_ID && (
@@ -1091,6 +1102,11 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
               )}
             </div>
           ))}
+        </div>
+        <div className="team-ready-progress" aria-hidden="true">
+          <i style={{ width: `${Math.round(
+            [CAPTAIN_ID, ...memberIds].filter((id) => collab.ready[id]).length
+            / Math.max(1, memberIds.length + 1) * 100)}%` }} />
         </div>
         <div className="team-ready-bar">
           <span className="team-ready-count">
@@ -1445,6 +1461,12 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
   return (
     <div>
       {pageHead}
+      <div className="team-stats lobby" aria-label="组队说明">
+        <div className="team-stat"><b>五排</b><span>队长 + 4 名队员</span></div>
+        <div className="team-stat"><b>房间码</b><span>凭 6 位码进房</span></div>
+        <div className="team-stat"><b>各用模型</b><span>每人自己的模型与密钥</span></div>
+        <div className="team-stat"><b>局域网</b><span>队长机权威同步</span></div>
+      </div>
       <div className="team-grid team-grid-lobby">
         <section className="team-mod">
           <h2 className="team-mod-t">开房 / 进房</h2>
