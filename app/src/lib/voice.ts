@@ -1,8 +1,9 @@
 // 语音输入（单文件 v51+v53 同口径）：
 // getUserMedia 真录音 + WebAudio Analyser 实时波形；录音同时 MediaRecorder
-// 存音频，停止后优先厂商转写接口带上下文热词 prompt（当前对话+记忆关键词），
-// 无接口/连不上回退浏览器识别结果并词表纠错；浏览器识别 network 错误不
-// 中断录音；转写失败录音保留可重试。无权限如实报错，不假装在录。
+// 存音频。WebView2 的浏览器识别常不可用/连不上厂商服务，所以录音中还会把
+// 已录的累计音频周期性送厂商转写接口， interim 文字实时显示并填入输入框；
+// 停止后再整段转写校准。无接口/连不上回退浏览器识别结果并词表纠错；
+// 浏览器识别 network 错误不中断录音；转写失败录音保留可重试。
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { correctVoiceText } from './api';
 
@@ -44,6 +45,50 @@ function correctLocal(t: string): string {
 export const VOICE_MAX_SECONDS = 120;
 /** 录音字节上限：超了自动停止（转写请求体/内存保护） */
 export const VOICE_MAX_BYTES = 15 << 20;
+/** 录音中累计音频送转写接口的检查间隔：浏览器识别不可用时靠它实时出字 */
+export const VOICE_LIVE_INTERVAL_MS = 1200;
+/** 首次实时转写至少要有这么多音频，避免把半个词送去识别 */
+export const VOICE_LIVE_MIN_BYTES = 6144;
+/** 两次实时转写之间至少新增这么多音频，避免同一段反复请求 */
+export const VOICE_LIVE_MIN_NEW_BYTES = 4096;
+
+export function shouldLiveTranscribe(args: {
+  online?: boolean; recording: boolean; busy: boolean; disabled: boolean;
+  bytes: number; lastBytes: number;
+}): boolean {
+  return !!args.online && args.recording && !args.busy && !args.disabled
+    && args.bytes >= VOICE_LIVE_MIN_BYTES
+    && (args.lastBytes === 0
+      || args.bytes - args.lastBytes >= VOICE_LIVE_MIN_NEW_BYTES);
+}
+
+/** 浏览器 interim 与接口累计转写谁更完整显示谁，短结果不覆盖已出文字 */
+export function pickLiveTranscript(current: string, next: string): string {
+  const a = current.trim(); const b = next.trim();
+  return b.length >= a.length ? b : a;
+}
+
+/**
+ * 转写不必绑当前聊天模型：聊天用 DeepSeek、另配了 Groq/硅基流动时，
+ * 自动借带 whisper/ASR 的提供商做实时与整段转写。找不到才用当前 slot
+ *（后端还会按 OpenAI/Groq/硅基流动地址给默认转写模型）。
+ */
+export function pickTranscribeSlot(
+  models: { id: string; name?: string; providerId?: string; model?: string }[],
+  currentSlot?: string | null,
+): string {
+  const currentProvider = (currentSlot ?? '').split(' / ')[0];
+  const isStt = (m: { name?: string; model?: string }) =>
+    /whisper|transcribe|asr|paraformer|sensevoice|funasr/i
+      .test(`${m.model ?? ''} ${m.name ?? ''}`);
+  const explicit = models.filter(isStt);
+  const same = explicit.find((m) => m.providerId === currentProvider);
+  if (same) return same.id;
+  if (explicit[0]) return explicit[0].id;
+  const known = models.find((m) =>
+    /^(openai|groq|siliconflow)$/i.test(m.providerId ?? ''));
+  return known?.id ?? currentSlot ?? '';
+}
 
 export interface VoiceInput {
   recording: boolean;
@@ -100,11 +145,22 @@ export function useVoiceInput(args: {
   const srRestartsRef = useRef(0);
   const srBaseRef = useRef('');
   const srEndResolveRef = useRef<(() => void) | null>(null);
+  const liveTimerRef = useRef<number>(0);
+  const liveBusyRef = useRef(false);
+  const liveDisabledRef = useRef(false);
+  const liveFailuresRef = useRef(0);
+  const liveSeqRef = useRef(0);
+  const liveLastBytesRef = useRef(0);
+  const liveVendorRef = useRef('');
+  const browserLiveRef = useRef('');
   const cbRef = useRef(args);
   cbRef.current = args;
 
   const cleanup = useCallback(() => {
     window.clearInterval(timerRef.current);
+    window.clearInterval(liveTimerRef.current);
+    liveSeqRef.current++;
+    liveBusyRef.current = false;
     srEndResolveRef.current?.();
     srEndResolveRef.current = null;
     streamRef.current?.getTracks().forEach((t) => t.stop());
@@ -158,7 +214,9 @@ export function useVoiceInput(args: {
       if (stale() || discardRef.current) { discardRef.current = false; return; }
     }
     lastBlobRef.current = blob.size > 0 ? blob : null;
-    const hadBrowser = browserFinalRef.current.trim();
+    // 整段转写失败时，录音中已经实时出的字也不能丢
+    const hadBrowser = pickLiveTranscript(
+      browserFinalRef.current, liveVendorRef.current);
     const a = cbRef.current;
     cleanup();
     if (!mountedRef.current) return;
@@ -189,7 +247,7 @@ export function useVoiceInput(args: {
           } catch { /* 纠错接口没通就用本地词表结果 */ }
           if (stale()) return;
           a.onLiveText(text);
-          a.onNotice(`转写接口没通（${msg}），已用浏览器识别结果并按上下文词表纠错`);
+          a.onNotice(`整段转写没通（${msg}），已保留实时识别文字并按上下文词表纠错`);
           setRetryText('想要更准可重试转写接口。录音还在，可重试。');
           return;
         }
@@ -221,6 +279,9 @@ export function useVoiceInput(args: {
     if (stateRef.current !== 'recording') return;
     const gen = genRef.current;
     stateRef.current = 'stopping';
+    window.clearInterval(liveTimerRef.current);
+    liveSeqRef.current++;
+    liveBusyRef.current = false;
     setLiveText('识别中…');
     // 浏览器识别尾句等待句柄：onend 时 resolve（finishWithBlob 等它）
     if (recRef.current) {
@@ -279,13 +340,20 @@ export function useVoiceInput(args: {
     }
     streamRef.current = stream;
     browserFinalRef.current = '';
+    browserLiveRef.current = '';
+    liveVendorRef.current = '';
+    liveBusyRef.current = false;
+    liveDisabledRef.current = false;
+    liveFailuresRef.current = 0;
+    liveLastBytesRef.current = 0;
+    liveSeqRef.current++;
     srFailedRef.current = '';
     srRestartsRef.current = 0;
     srBaseRef.current = '';
     chunksRef.current = [];
     chunksBytesRef.current = 0;
     setRetryText(null);
-    setLiveText('');
+    setLiveText('正在听，实时转写中…');
     setElapsed(0);
     const t0 = Date.now();
     timerRef.current = window.setInterval(() => {
@@ -325,6 +393,55 @@ export function useVoiceInput(args: {
       media.start(250);
       mediaRef.current = media;
     } catch { mediaRef.current = null; }
+    // 实时转写：不依赖 WebView2 的 SpeechRecognition。MediaRecorder
+    // 从头累计的 WebM 可直接送转写；请求串行，旧结果/停录后结果丢弃。
+    const runLiveTranscribe = () => {
+      const a = cbRef.current;
+      if (!shouldLiveTranscribe({
+        online: a.online, recording: stateRef.current === 'recording',
+        busy: liveBusyRef.current, disabled: liveDisabledRef.current,
+        bytes: chunksBytesRef.current, lastBytes: liveLastBytesRef.current,
+      })) return;
+      const seq = ++liveSeqRef.current;
+      const bytes = chunksBytesRef.current;
+      liveLastBytesRef.current = bytes;
+      liveBusyRef.current = true;
+      const blob = new Blob(chunksRef.current, {
+        type: mediaRef.current?.mimeType || 'audio/webm',
+      });
+      transcribeAudio(blob, a.slot ?? '', a.sessionId ?? '', a.context ?? '',
+        { timeoutMs: 15_000 })
+        .then((d) => {
+          if (seq !== liveSeqRef.current || gen !== genRef.current
+            || stateRef.current !== 'recording') return;
+          liveFailuresRef.current = 0;
+          const text = correctLocal(d.text.trim());
+          if (!text) return;
+          liveVendorRef.current = text;
+          const show = pickLiveTranscript(browserLiveRef.current, text);
+          setLiveText(show);
+          cbRef.current.onLiveText(show);
+        })
+        .catch(() => {
+          if (seq !== liveSeqRef.current || gen !== genRef.current
+            || stateRef.current !== 'recording') return;
+          liveFailuresRef.current += 1;
+          // 没配转写模型/接口不通时别每秒打一次；浏览器识别若可用
+          // 仍继续实时出字，停录后整段转写与重试也照常。
+          if (liveFailuresRef.current >= 2) {
+            liveDisabledRef.current = true;
+            if (!browserLiveRef.current && !liveVendorRef.current) {
+              setLiveText('实时转写接口未接通，停止后整段转写…');
+            }
+          }
+        })
+        .finally(() => {
+          if (seq === liveSeqRef.current) liveBusyRef.current = false;
+        });
+    };
+    window.clearInterval(liveTimerRef.current);
+    liveTimerRef.current = window.setInterval(
+      runLiveTranscribe, VOICE_LIVE_INTERVAL_MS);
     const Ctor = recognitionCtor();
     if (Ctor) {
       const rec = new Ctor();
@@ -340,9 +457,13 @@ export function useVoiceInput(args: {
         }
         // 识别重启后 results 从零计：拼上重启前已确认的文本
         browserFinalRef.current = srBaseRef.current + fin;
-        const show = (browserFinalRef.current + mid).trim();
-        if (show) setLiveText(show);
-        cbRef.current.onLiveText(browserFinalRef.current + mid);
+        browserLiveRef.current = (browserFinalRef.current + mid).trim();
+        const show = pickLiveTranscript(
+          liveVendorRef.current, browserLiveRef.current);
+        if (show) {
+          setLiveText(show);
+          cbRef.current.onLiveText(show);
+        }
       };
       rec.onerror = (e) => {
         if (gen !== genRef.current) return;
@@ -473,6 +594,7 @@ export interface TranscribeResult {
 }
 export async function transcribeAudio(
   blob: Blob, slot: string, sessionId: string, context: string,
+  options?: { timeoutMs?: number },
 ): Promise<TranscribeResult> {
   if (blob.size === 0) throw new Error('没有录音数据，再录一次');
   const buf = new Uint8Array(await blob.arrayBuffer());
@@ -482,7 +604,8 @@ export async function transcribeAudio(
   let r: Response;
   // 转写超时兜底：厂商接口挂住时不能无限转圈（录音保留可重试）
   const ctl = new AbortController();
-  const timer = setTimeout(() => ctl.abort(), 190_000);
+  const timeoutMs = options?.timeoutMs ?? 190_000;
+  const timer = setTimeout(() => ctl.abort(), timeoutMs);
   try {
     r = await fetch('/api/voice/transcribe', {
       method: 'POST',
@@ -494,7 +617,9 @@ export async function transcribeAudio(
     });
   } catch (e) {
     if ((e as { name?: string })?.name === 'AbortError') {
-      throw new Error('转写等太久没回来（超过约 3 分钟），录音还在，可重试');
+      throw new Error(timeoutMs >= 60_000
+        ? '转写等太久没回来（超过约 3 分钟），录音还在，可重试'
+        : '实时转写等太久没回来');
     }
     // 不把裸 "Failed to fetch" 甩给用户
     throw new Error('连不上本地服务，转写没送出去');

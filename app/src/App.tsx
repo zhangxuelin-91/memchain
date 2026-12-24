@@ -31,6 +31,7 @@ import TeamPanel from './components/TeamPanel';
 import MultiPanel from './components/MultiPanel';
 import DomainOnboarding, { DomainGrid } from './components/DomainPicker';
 import { domainName } from './lib/domains';
+import memchainIcon from './assets/memchain-icon.png';
 import {
   isGoalManual, scopeCap, shareGroupOf, subtreeIds, useActiveSession,
   useAppStore,
@@ -615,39 +616,39 @@ export default function App() {
       });
     }
   };
-  // 三栏拖宽（单文件 v20）：宽度存本机，刷新保留；轨道折叠时左宽由 Sidebar 接管
+  // 三栏拖宽：左列 = 图标栏 64 + 对话面板宽（memchain-lw 存面板宽，
+  // 0.3.66 双层栏）；面板开关由 Sidebar 接管，这里只做首帧防闪
   useEffect(() => {
-    const lw = localStorage.getItem('memchain-lw');
+    const pw = Math.max(200, Math.min(440,
+      parseInt(localStorage.getItem('memchain-lw') ?? '') || 272));
+    // 左侧默认折叠：首帧就只有 64px 图标栏，单击对话气泡才展开
+    void pw;
+    document.documentElement.style.setProperty('--lw', '64px');
     const rw = localStorage.getItem('memchain-rw');
-    if (lw) {
-      document.documentElement.style.setProperty('--lw-full', lw);
-      if (localStorage.getItem('memchain-rail') !== '1') {
-        document.documentElement.style.setProperty('--lw', lw);
-      }
-    }
     if (rw) document.documentElement.style.setProperty('--rw', rw);
   }, []);
   const startColResize = (side: 'l' | 'r') => (e: React.MouseEvent) => {
     e.preventDefault();
     const x0 = e.clientX;
     const cur = parseInt(getComputedStyle(document.documentElement)
-      .getPropertyValue(side === 'l' ? '--lw' : '--rw')) || (side === 'l' ? 292 : 330);
+      .getPropertyValue(side === 'l' ? '--lw' : '--rw')) || (side === 'l' ? 336 : 330);
     const move = (ev: MouseEvent) => {
       const d = ev.clientX - x0;
-      const w = Math.max(200, Math.min(520, side === 'l' ? cur + d : cur - d));
+      // 左列含 64px 图标栏，面板宽钳 200–440
+      const w = side === 'l'
+        ? Math.max(264, Math.min(504, cur + d))
+        : Math.max(200, Math.min(520, cur - d));
       document.documentElement.style.setProperty(
         side === 'l' ? '--lw' : '--rw', `${w}px`);
-      if (side === 'l') {
-        document.documentElement.style.setProperty('--lw-full', `${w}px`);
-      }
     };
     const up = () => {
       removeEventListener('mousemove', move);
       removeEventListener('mouseup', up);
-      const v = document.documentElement.style.getPropertyValue(
-        side === 'l' ? '--lw' : '--rw');
-      if (v && v !== '56px') {
-        localStorage.setItem(side === 'l' ? 'memchain-lw' : 'memchain-rw', v);
+      const v = parseInt(document.documentElement.style.getPropertyValue(
+        side === 'l' ? '--lw' : '--rw'));
+      if (v) {
+        localStorage.setItem(side === 'l' ? 'memchain-lw' : 'memchain-rw',
+          `${side === 'l' ? v - 64 : v}px`);
       }
     };
     addEventListener('mousemove', move);
@@ -980,9 +981,10 @@ export default function App() {
           aria-expanded={drawer === 'left'}
           onClick={() => setDrawer(drawer === 'left' ? null : 'left')}
         >{IconMenu}</button>
-        <div className="logo">
-          <div>
-            <div className="name">Mem<span className="gray">Cha<span className="idot">ı</span>n</span></div>
+        <div className="logo" aria-label="忆链 MemChain">
+          <img className="logo-mark" src={memchainIcon} alt="" draggable={false} />
+          <div className="logo-copy">
+            <div className="name">Mem<span className="gray">Chain</span></div>
             <div className="sub">忆链 · 换模型，不换记忆</div>
           </div>
         </div>
@@ -1019,7 +1021,7 @@ export default function App() {
             onClick={() => setDrawer(null)}
           />
         )}
-        <div className="resize-h resize-h-l" style={{ left: 'calc(var(--lw, 292px) - 4px)' }}
+        <div className="resize-h resize-h-l" style={{ left: 'calc(var(--lw, 336px) - 4px)' }}
           onMouseDown={startColResize('l')} title="拖动调整左栏宽度" />
         <div className="resize-h resize-h-r" style={{ right: 'calc(var(--rw, 330px) - 4px)' }}
           onMouseDown={startColResize('r')} title="拖动调整右栏宽度" />

@@ -105,9 +105,9 @@ export default function InstallerUpdateDialog({ installer, current, onLater, onN
           {current ? `（当前 ${current}）` : ''}
         </h3>
         <p className="installer-desc">
-          这次是大改，需要重新安装一次。点「立即更新」会自动下载、
-          静默安装，装完软件自动重启，对话和记忆数据都保留，
-          不用再点安装向导。
+          这次是大改。点「立即更新」后全自动下载、覆盖安装，
+          装完软件自动重启，你只需等待，不用卸载、不用点向导，
+          对话和记忆数据都保留。
         </p>
         {installer.notes && <p className="installer-notes">{installer.notes}</p>}
         {(busy || finished) && (

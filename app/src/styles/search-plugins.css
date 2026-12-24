@@ -64,7 +64,7 @@
 /* ---------- 插件全页（仿 DSH：左栏保留，右侧整页） ---------- */
 .plug-page-wrap{grid-column:2/-1;overflow-y:auto;min-height:0;
   background:var(--bg);padding:34px clamp(20px,5vw,72px) 60px}
-.plug-page-inner{max-width:980px;margin:0 auto}
+.plug-page-inner{width:100%;max-width:none;margin:0}
 .plug-head{display:flex;align-items:flex-start;gap:14px;margin-bottom:30px}
 .plug-head h1{font-size:24px;font-weight:850;letter-spacing:-.3px}
 .plug-head p{margin-top:5px;font-size:13px;color:var(--muted)}

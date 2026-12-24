@@ -36,12 +36,13 @@ check('更新弹窗轮询真进度', dlg.includes('api.updateStatus()')
 check('旧core无进度走不确定条', dlg.includes('indeterminate')
   && comp.includes('@keyframes update-slide'));
 check('静默安装自动重启文案', dlg.includes('装完自动重新打开')
-  && dlg.includes('不用再点安装向导'));
+  && dlg.includes('不用卸载、不用点向导'));
 check('core下载逐块报进度', exec.includes('fetch_capped_progress')
   && exec.includes('content_length'));
-check('core静默安装/S', exec.includes('c.arg("/S")')
+check('core静默覆盖安装/S /UPDATE /R', exec.includes('["/S", "/UPDATE", "/R"]')
+  && exec.includes('c.args(nsis_update_args())')
   && exec.includes('launch_installer_silent'));
-check('自动重启助手等安装进程', exec.includes('relaunch_script')
+check('自动重启助手等安装进程', exec.includes('relaunch_script_named')
   && exec.includes('Get-Process -Id'));
 check('进度跨进程落文件', routes.includes('write_installer_progress')
   && routes.includes('installerProgress'));

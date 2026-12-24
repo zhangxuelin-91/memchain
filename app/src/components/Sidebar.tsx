@@ -1,12 +1,13 @@
-// 左栏（0.3.64 仿 Muse）：展开 = 完整对话列表；折叠 = 64px 图标栏
-// （新建/团队/插件/多智能体/设置/头像全是图标+悬停提示，不再半截裁切），
-// 图标栏悬停或键盘聚焦时整栏以磨砂玻璃浮层展开（不挤中间对话），
-// 点展开按钮钉住为常驻展开。父子对话像文件夹折叠（状态存 localStorage）。
+// 左栏（0.3.66 仿 Muse 双层栏，Avery 截图）：最左常驻 64px 图标栏，
+// 顶部对话气泡图标单击开关旁边的对话列表面板（全高、推开中间对话，
+// 不再悬停浮层遮盖）；面板顶部是「新建对话」按钮（不放搜索框），
+// 下面就是全部对话。团队/插件/多智能体/设置/头像都在图标栏。
+// 父子对话像文件夹折叠（状态存 localStorage）。
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { Session } from '../lib/types';
 import { useEscape } from '../lib/ui';
 import {
-  IconBot, IconChevronD, IconChevronL, IconChevronR, IconGear, IconPlugin,
+  IconBot, IconChatBubble, IconChevronD, IconChevronR, IconGear, IconPlugin,
   IconShare, IconStar, IconTeam,
 } from './icons';
 
@@ -79,12 +80,10 @@ export default function Sidebar({
   selectedIds = [], onSelectionChange, onShareSelected, shareBadgeOf,
   drawerOpen = false, generatingId = null, accountEmail = null, onAvatarAction,
 }: SidebarProps) {
-  const [rail, setRail] = useState(() => {
-    try { return localStorage.getItem('memchain-rail') === '1'; }
-    catch { return false; }
-  });
-  // 图标栏悬停展开（Muse 式浮层）：只在折叠态生效，移开收回
-  const [railHover, setRailHover] = useState(false);
+  // 对话列表面板：每次打开软件左侧默认折叠（只有图标栏），
+  // 只有单击图标栏顶部对话气泡才展开成对话列表，再点收起；
+  // 鼠标移动/悬停绝不展开，展开态不跨启动保留。
+  const [panelOpen, setPanelOpen] = useState(false);
   const [collapsed, setCollapsed] = useState<Set<string>>(loadCollapsed);
   const [avaMenu, setAvaMenu] = useState(false);
   const [anchorId, setAnchorId] = useState<string | null>(null);
@@ -109,26 +108,24 @@ export default function Sidebar({
   };
   const selected = new Set(selectedIds);
 
-  const applyRail = (next: boolean) => {
-    setRail(next);
-    setRailHover(false);
-    try { localStorage.setItem('memchain-rail', next ? '1' : '0'); }
-    catch { /* 存不了只影响下次打开 */ }
-    // 网格列宽跟轨道走：图标栏 64px（图标 40 + 两侧留白，不裁切），
-    // 展开恢复用户拖过的宽度；html 标记供拖宽把手在图标栏时隐藏
+  // 网格左列宽 = 图标栏 64 + 面板宽（面板关时只有图标栏）；
+  // 面板宽存 memchain-lw（拖宽把手改它），html 标记供拖宽把手
+  // 在面板关闭时隐藏。面板全高推开中间对话，不浮层遮盖。
+  const applyPanel = (next: boolean) => {
+    setPanelOpen(next);
+    try {
+      localStorage.removeItem('memchain-panel-v2');
+      localStorage.setItem('memchain-rail', next ? '0' : '1');
+    } catch { /* 存不了只影响下次打开 */ }
+    const pw = Math.max(200, Math.min(440,
+      parseInt(localStorage.getItem('memchain-lw') ?? '') || 272));
     document.documentElement.style.setProperty(
-      '--lw', next ? '64px' : (localStorage.getItem('memchain-lw') ?? '292px'));
-    document.documentElement.dataset.rail = next ? '1' : '';
+      '--lw', next ? `${64 + pw}px` : '64px');
+    document.documentElement.dataset.rail = next ? '' : '1';
   };
-  const toggleRail = () => applyRail(!rail);
-  // 首次挂载把持久化的折叠态同步到网格列宽（刷新后不先宽后窄闪一下）
-  useEffect(() => {
-    if (rail) {
-      document.documentElement.style.setProperty('--lw', '64px');
-      document.documentElement.dataset.rail = '1';
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  const togglePanel = () => applyPanel(!panelOpen);
+  // 首次挂载把持久化面板态同步到网格列宽（刷新后不先宽后窄闪一下）
+  useEffect(() => { applyPanel(panelOpen); }, []); // eslint-disable-line
   const applyCollapsed = (next: Set<string>) => {
     saveCollapsed(next);
     setCollapsed(next);
@@ -218,47 +215,43 @@ export default function Sidebar({
   useEffect(() => () => window.clearTimeout(scrollHideRef.current), []);
 
   const railNav = [
-    { key: 'new', label: '新建对话', icon: '＋', act: () => onNew?.() },
     { key: 'team', label: '团队协作', icon: IconTeam, act: () => onOpenPanel?.('team') },
     { key: 'plugins', label: '插件', icon: IconPlugin, act: () => onOpenPanel?.('plugins') },
     { key: 'multi', label: '多智能体协同', icon: IconBot, act: () => onOpenPanel?.('multi') },
   ] as const;
+  const showPanel = panelOpen || drawerOpen;
   return (
     <aside
       id="left"
-      className={`${rail ? 'rail' : ''}${rail && railHover ? ' rail-hover' : ''}${drawerOpen ? ' open' : ''}`}
-      onMouseEnter={() => { if (rail) setRailHover(true); }}
-      onMouseLeave={() => setRailHover(false)}
-      onFocus={() => { if (rail) setRailHover(true); }}
-      onBlur={(e) => {
-        if (!e.currentTarget.contains(e.relatedTarget as Node)) setRailHover(false);
-      }}
+      className={`${showPanel ? 'panel-open' : 'panel-closed'}${drawerOpen ? ' open' : ''}`}
     >
-      {rail && (
-        <div className="rail-bar" aria-label="侧栏图标栏">
-          {railNav.map((n) => (
-            <button
-              key={n.key} className="rail-btn" title={n.label}
-              aria-label={n.label} onClick={n.act}
-            >{n.icon}
-              {n.key === 'team' && teamActive && <span className="rail-dot" />}
-            </button>
-          ))}
-          <div className="rail-spacer" />
+      <div className="rail-bar" aria-label="侧栏图标栏">
+        <button
+          className={`rail-btn rail-chat${showPanel ? ' active' : ''}`}
+          title={showPanel ? '收起对话列表' : '对话列表'}
+          aria-label="对话列表" aria-expanded={showPanel}
+          onClick={togglePanel}
+        >{IconChatBubble}</button>
+        {railNav.map((n) => (
           <button
-            className="rail-btn" title="设置" aria-label="设置"
-            onClick={() => onOpenSettings?.()}
-          >{IconGear}</button>
-          <button
-            className="rail-btn rail-ava" title={`${userName}（悬停展开侧栏）`}
-            aria-label="展开侧栏" onClick={toggleRail}
-          >{userName.slice(0, 1) || '访'}</button>
-          <button
-            className="rail-btn" title="展开侧栏" aria-label="展开侧栏"
-            onClick={toggleRail}
-          >{IconChevronR}</button>
-        </div>
-      )}
+            key={n.key} className="rail-btn" title={n.label}
+            aria-label={n.label} onClick={n.act}
+          >{n.icon}
+            {n.key === 'team' && teamActive && <span className="rail-dot" />}
+          </button>
+        ))}
+        <div className="rail-spacer" />
+        <button
+          className="rail-btn" title="设置" aria-label="设置"
+          onClick={() => onOpenSettings?.()}
+        >{IconGear}</button>
+        <button
+          className="rail-btn rail-ava" title={`${userName}（账号菜单）`}
+          aria-label="账号菜单"
+          onClick={() => setAvaMenu((v) => !v)}
+        >{userName.slice(0, 1) || '访'}</button>
+      </div>
+      {showPanel && (
       <div className="left-panel">
       <div
         className="scroll"
@@ -270,43 +263,10 @@ export default function Sidebar({
             () => el.classList.remove('is-scrolling'), 900);
         }}
       >
-        <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-          <button className="new-btn" id="newBtn" style={{ flex: 1 }} title="新建对话" aria-label="新建对话" onClick={onNew}>
-            ＋ <span>新建对话</span>
-          </button>
-          <button
-            id="collapseBtn" title={rail ? '展开侧栏' : '折叠侧栏'}
-            aria-label={rail ? '展开侧栏' : '折叠侧栏'}
-            onClick={toggleRail}
-          >{rail ? IconChevronR : IconChevronL}</button>
-        </div>
-        <div style={{ marginTop: 14 }}>
-          <div
-            className="navrow" data-panel="team" role="button" tabIndex={0}
-            aria-label="团队协作" title="团队协作"
-            onClick={() => onOpenPanel?.('team')}
-            onKeyDown={keyActivate(() => onOpenPanel?.('team'))}
-          >
-            <span className="ic">{IconTeam}</span>团队协作
-            {teamActive && <span className="team-dot on" title="已在团队中" />}
-          </div>
-          <div
-            className="navrow" data-panel="plugins" role="button" tabIndex={0}
-            aria-label="插件" title="插件"
-            onClick={() => onOpenPanel?.('plugins')}
-            onKeyDown={keyActivate(() => onOpenPanel?.('plugins'))}
-          >
-            <span className="ic">{IconPlugin}</span>插件
-          </div>
-          <div
-            className="navrow" data-panel="multi" role="button" tabIndex={0}
-            aria-label="多智能体协同" title="多智能体协同"
-            onClick={() => onOpenPanel?.('multi')}
-            onKeyDown={keyActivate(() => onOpenPanel?.('multi'))}
-          >
-            <span className="ic">{IconBot}</span>多智能体协同
-          </div>
-        </div>
+        {/* 面板顶部：新建对话（Avery：搜索去掉改新建对话，对话放这边） */}
+        <button className="new-btn" id="newBtn" title="新建对话" aria-label="新建对话" onClick={onNew}>
+          ＋ <span>新建对话</span>
+        </button>
         <div className="sec-title">对话 <span>{total || ''}</span></div>
         {/* Avery 2026-12-23：多选浮条去掉，共享走 Ctrl+G/右键 */}
         <div id="sessList">
@@ -416,40 +376,41 @@ export default function Sidebar({
           className="ub-btn" title="设置" aria-label="设置"
           onClick={(e) => { e.stopPropagation(); setAvaMenu(false); onOpenSettings?.(); }}
         >{IconGear}</button>
-        {avaMenu && (
-          <>
-            <div
-              style={{ position: 'fixed', inset: 0, zIndex: 249 }}
-              onClick={() => setAvaMenu(false)}
-              onContextMenu={(e) => { e.preventDefault(); setAvaMenu(false); }}
-            />
-            <div className="ava-menu" role="menu" ref={avaMenuRef}
-              style={{ left: 12, bottom: 76 }}>
-              <div className="head">
-                <b>{accountEmail ?? '未登录'}</b>
-                <div>{accountEmail ? '本机账号 · 数据在本机' : '本地模式 · 数据只存在本机'}</div>
-              </div>
-              {!accountEmail && (
-                <button onClick={() => { setAvaMenu(false); onAvatarAction?.('login'); }}>
-                  登录忆链
-                </button>
-              )}
-              <button onClick={() => { setAvaMenu(false); onAvatarAction?.('settings'); }}>
-                设置
-              </button>
-              <button onClick={() => { setAvaMenu(false); onAvatarAction?.('feedback'); }}>
-                意见反馈
-              </button>
-              {accountEmail && (
-                <button onClick={() => { setAvaMenu(false); onAvatarAction?.('logout'); }}>
-                  退出登录
-                </button>
-              )}
+      </div>
+      </div>
+      )}
+      {avaMenu && (
+        <>
+          <div
+            style={{ position: 'fixed', inset: 0, zIndex: 249 }}
+            onClick={() => setAvaMenu(false)}
+            onContextMenu={(e) => { e.preventDefault(); setAvaMenu(false); }}
+          />
+          <div className="ava-menu" role="menu" ref={avaMenuRef}
+            style={{ left: 76, bottom: 76 }}>
+            <div className="head">
+              <b>{accountEmail ?? '未登录'}</b>
+              <div>{accountEmail ? '本机账号 · 数据在本机' : '本地模式 · 数据只存在本机'}</div>
             </div>
-          </>
-        )}
-      </div>
-      </div>
+            {!accountEmail && (
+              <button onClick={() => { setAvaMenu(false); onAvatarAction?.('login'); }}>
+                登录忆链
+              </button>
+            )}
+            <button onClick={() => { setAvaMenu(false); onAvatarAction?.('settings'); }}>
+              设置
+            </button>
+            <button onClick={() => { setAvaMenu(false); onAvatarAction?.('feedback'); }}>
+              意见反馈
+            </button>
+            {accountEmail && (
+              <button onClick={() => { setAvaMenu(false); onAvatarAction?.('logout'); }}>
+                退出登录
+              </button>
+            )}
+          </div>
+        </>
+      )}
     </aside>
   );
 }

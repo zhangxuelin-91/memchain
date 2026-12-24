@@ -436,7 +436,7 @@ pub struct InstallerOutcome {
     /// 是否已启动安装程序（launch=false 时恒 false；
     /// 启动失败不算下载失败，path 仍可用，调用方给人话提示）。
     pub launched: bool,
-    /// 是否静默安装（Windows NSIS /S，无向导要用户点）；
+    /// 是否静默覆盖安装（Windows NSIS /S /UPDATE /R，无向导要用户点）；
     /// 非 Windows/启动失败为 false，界面文案据此区分。
     pub silent: bool,
     /// 是否已挂自动重启助手：静默安装会关掉旧忆链，
@@ -481,7 +481,7 @@ pub fn download_installer<F: Fetcher>(
 /// 下载大改安装包到 `dest_dir`（原子落盘：tmp+rename），
 /// manifest 给了 sha256 必须校验一致否则删包拒绝；全程经
 /// `progress` 报 downloading/verifying/installing（弹窗进度条）。
-/// `launch=true` 时校验通过后直接静默安装（Windows NSIS /S，
+/// `launch=true` 时校验通过后直接静默覆盖安装（Windows NSIS /S /UPDATE /R，
 /// 不弹向导）并挂自动重启助手：安装会关掉旧忆链，装完助手
 /// 把新版拉起来，用户点一次「立即更新」就完事，不用再操作；
 /// 静默启动失败回退普通启动（向导）。`installer.url` 须已是
@@ -596,16 +596,39 @@ pub fn download_installer_progress<F: Fetcher>(
 /// 目录下，静默安装关旧忆链时杀不到它；安装失败也把旧版
 /// 拉回来，不让用户对着桌面发呆。纯函数便于测试脚本口径。
 pub fn relaunch_script(installer_pid: u32, install_root: &Path) -> String {
+    relaunch_script_named(installer_pid, install_root, "")
+}
+
+/// 同上，另等同名安装进程（NSIS 会自复制到临时目录再跑，
+/// 父进程很快退出，只等父 pid 会抢在装完前拉起旧版锁文件）
+/// 与安装目录下的 uninstall.exe 全部退出；装完若 /R 已把
+/// 新版拉起来（安装目录下已有主程序在跑）就不再拉第二个。
+pub fn relaunch_script_named(
+    installer_pid: u32, install_root: &Path, installer_name: &str,
+) -> String {
     let root = install_root.to_string_lossy().replace('\'', "''");
+    let name = installer_name.replace('\'', "''");
     format!(
         "$ErrorActionPreference='SilentlyContinue'\n\
-         $deadline=(Get-Date).AddMinutes(10)\n\
-         while((Get-Process -Id {installer_pid} -ErrorAction SilentlyContinue) -and (Get-Date) -lt $deadline){{ Start-Sleep -Milliseconds 500 }}\n\
-         Start-Sleep -Seconds 1\n\
          $root='{root}'\n\
+         $setup='{name}'\n\
+         $deadline=(Get-Date).AddMinutes(10)\n\
+         function Busy{{ if(Get-Process -Id {installer_pid} -ErrorAction SilentlyContinue){{return $true}}; $ps=Get-CimInstance Win32_Process -ErrorAction SilentlyContinue; foreach($p in $ps){{ if($setup -and $p.Name -eq $setup){{return $true}}; if($p.ExecutablePath -and $p.ExecutablePath.StartsWith($root + [char]92,[System.StringComparison]::OrdinalIgnoreCase) -and $p.Name -match 'uninstall'){{return $true}} }}; return $false }}\n\
+         while((Busy) -and (Get-Date) -lt $deadline){{ Start-Sleep -Milliseconds 500 }}\n\
+         Start-Sleep -Seconds 1\n\
+         $running=Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {{ $_.ExecutablePath -and $_.ExecutablePath.StartsWith($root + [char]92,[System.StringComparison]::OrdinalIgnoreCase) -and $_.Name -notmatch 'uninstall|node|memchain-core' }}\n\
+         if($running){{ exit }}\n\
          $exe=Get-ChildItem -LiteralPath $root -Filter *.exe -ErrorAction SilentlyContinue | Where-Object {{ $_.Name -notmatch 'uninstall' }} | Sort-Object {{ if($_.Name -match 'MemChain'){{0}}else{{1}} }} | Select-Object -First 1\n\
          if($exe){{ Start-Process -FilePath $exe.FullName -WorkingDirectory $root }}\n"
     )
+}
+
+/// Tauri NSIS 更新模式参数：/S 静默、/UPDATE 跳过「先卸载
+/// 再安装」重装页并保留快捷方式/数据、/R 装完自动拉起新版。
+/// 只给 /S 时模板仍走重装判定，运行中还会弹关闭提示，
+/// 用户被迫全程手动（Avery 0.3.63→0.3.65 实机反馈）。
+pub fn nsis_update_args() -> [&'static str; 3] {
+    ["/S", "/UPDATE", "/R"]
 }
 
 /// 当前进程推安装根目录：core 在 `<安装根>/core/` 下；
@@ -621,7 +644,7 @@ fn install_root_guess() -> PathBuf {
     }
 }
 
-/// 静默启动安装并挂自动重启助手（仅 Windows NSIS /S；
+/// 静默启动安装并挂自动重启助手（仅 Windows NSIS /S /UPDATE /R；
 /// .msi 用 /quiet /norestart）。返回是否挂上重启助手。
 /// 非 Windows 直接普通启动、返回 false。
 pub fn launch_installer_silent(
@@ -640,13 +663,16 @@ pub fn launch_installer_silent(
         c
     } else {
         let mut c = std::process::Command::new(path);
-        c.arg("/S");
+        c.args(nsis_update_args());
         c
     };
     let child = cmd.spawn().map_err(|e| e.to_string())?;
     // 重启助手：脚本落数据目录（不在安装目录，不会被安装清理杀掉）
     let script_path = dest_dir.join("relaunch-after-update.ps1");
-    let script = relaunch_script(child.id(), &install_root_guess());
+    let setup_name = path.file_name()
+        .map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let script = relaunch_script_named(
+        child.id(), &install_root_guess(), &setup_name);
     if std::fs::write(&script_path, script).is_err() {
         return Ok(false);
     }
@@ -2002,6 +2028,15 @@ mod tests {
         assert_eq!(InstallerProgress {
             phase: "installing", received: 1, total: None,
         }.percent(), Some(100));
+    }
+
+    #[test]
+    fn nsis_update_args_skip_reinstall_page_and_relaunch() {
+        assert_eq!(nsis_update_args(), ["/S", "/UPDATE", "/R"]);
+        let named = relaunch_script_named(
+            7, Path::new("C:\\MemChain"), "MemChain_0.3.73_x64-setup.exe");
+        assert!(named.contains("MemChain_0.3.73_x64-setup.exe"));
+        assert!(named.contains("if($running)"));
     }
 
     #[test]

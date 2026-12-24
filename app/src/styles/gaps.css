@@ -154,7 +154,7 @@ main>.resize-h{z-index:31}
 @media (max-width:1080px){main>.resize-h{display:none}}
 
 /* Plan 审阅 / 敏感操作审批卡（输入区内真门控，批准前不发送） */
-.composer .plan-card{max-width:780px;margin:0 auto 10px}
+.composer .plan-card{width:100%;max-width:none;margin:0 auto 10px}
 .composer .plan-card p{color:var(--muted);font-size:12.5px;line-height:1.7;margin:6px 0 4px}
 .composer .plan-card .appr-btns{margin-top:10px}
 /* MCP/Skill 作用域开关面板搜索框 */
@@ -167,8 +167,6 @@ main>.resize-h{z-index:31}
   background:rgba(10,10,12,.45);backdrop-filter:blur(3px)}
 @media (max-width:720px){
   #left.open{display:flex!important;z-index:40}
-  /* 抽屉里不吃桌面轨道折叠态，否则列表被藏住关不掉也选不了 */
-  #left.open.rail{width:min(300px,86vw)!important;min-width:0!important}
   header{gap:8px;padding:0 10px}
   .logo .name{font-size:17px}
 }
@@ -237,7 +235,7 @@ div.traj-row:hover{border-color:var(--line)}
 /* 头像菜单小高度窗口不溢出顶部 */
 .ava-menu{max-height:calc(100dvh - 92px);overflow-y:auto}
 /* 输入框随内容长高（上限已有 max-height），长文不挤在两行里滚 */
-.composer textarea{field-sizing:content;min-height:48px}
+.composer textarea{field-sizing:content;min-height:24px}
 
 /* ---------- 反人类排查（0.3.37 后） ---------- */
 /* 旧 56px 轨道规则已删（0.3.64 Muse 图标栏，见 sidebar.css） */
@@ -246,7 +244,7 @@ div.traj-row:hover{border-color:var(--line)}
   text-overflow:ellipsis;white-space:nowrap}
 .goalbar button{flex:none;margin-left:0!important}
 /* 优化提示与输入框同宽居中 */
-#optNote{max-width:780px;margin-left:auto;margin-right:auto;flex-wrap:wrap}
+#optNote{width:100%;max-width:none;margin-left:auto;margin-right:auto;flex-wrap:nowrap}
 /* 右栏作用域行：长名称省略号，开关不被挤走 */
 .scope .row>div{flex:1;min-width:0}
 .scope .row b{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -292,7 +290,7 @@ div.traj-row:hover{border-color:var(--line)}
 }
 
 /* 目标任务分布（仿 DSH）：项目型需求才出现，可展开逐个勾选 */
-.goalplan{max-width:780px;margin:0 auto 10px;border:1px dashed var(--line2);border-radius:14px;background:var(--panel);padding:8px 10px 8px 14px;display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+.goalplan{width:100%;max-width:none;margin:0 auto 10px;border:1px dashed var(--line2);border-radius:14px;background:var(--panel);padding:8px 10px 8px 14px;display:flex;flex-wrap:wrap;align-items:center;gap:8px}
 .goalplan-head{flex:1;min-width:0;display:flex;align-items:center;gap:10px;background:none;border:none;color:var(--ink2);font-size:13px;text-align:left;cursor:pointer;padding:4px 0}
 .goalplan-goal{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--ink);font-weight:650}
 .goalplan-progress{flex:none;font-size:12px;color:var(--muted);font-weight:700}
@@ -309,7 +307,7 @@ div.traj-row:hover{border-color:var(--line)}
 .goalplan-task-main small{font-size:12px;color:var(--muted);line-height:1.5}
 
 /* 交付文件卡（仿截图）：图标+文件名+说明+右侧打开方式下拉 */
-.deliver-strip{max-width:780px;margin:0 auto;width:100%;padding:0 22px 10px;box-sizing:border-box}
+.deliver-strip{width:100%;max-width:none;margin:0;padding:0 clamp(14px,2.2vw,28px) 10px;box-sizing:border-box}
 .deliver-strip-title{font-size:12px;font-weight:800;color:var(--muted);margin:2px 0 8px}
 .deliver-card{position:relative;display:flex;align-items:center;gap:14px;border:1px solid var(--line);border-radius:16px;background:var(--panel);padding:14px 16px;margin-bottom:10px}
 .deliver-ic{flex:none;width:44px;height:44px;border-radius:12px;background:var(--chip);display:grid;place-items:center;color:var(--ink2)}

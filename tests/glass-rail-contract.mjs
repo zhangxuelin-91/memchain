@@ -46,11 +46,11 @@ check('拖窗仍走 start_dragging', app.includes('start_dragging'));
 
 // Muse 式侧边栏：64px 图标栏 + 悬停玻璃浮层展开 + 持久化
 check('图标栏渲染', sidebar.includes('rail-bar') && sidebar.includes('railNav'));
-check('图标栏 64px 不裁切', sidebarCss.includes('#left.rail{width:64px'));
-check('悬停展开浮层', sidebar.includes('railHover')
-  && sidebarCss.includes('#left.rail.rail-hover .left-panel'));
-check('浮层磨砂玻璃', sidebarCss.includes('backdrop-filter:blur(24px)'));
-check('折叠态持久化', sidebar.includes("memchain-rail"));
+check('图标栏 64px 不裁切', sidebarCss.includes('.rail-bar{flex:none;width:64px'));
+check('气泡单击开关面板不遮盖', sidebar.includes('togglePanel')
+  && !sidebarCss.includes('rail-hover'));
+check('面板玻璃底', glass.includes('#left,#right{background:var(--glass)'));
+check('面板态持久化', sidebar.includes("memchain-panel"));
 check('旧 56px 轨道规则已清', !gaps.includes('#left.rail #newBtn')
   && !gaps.includes('#left.rail .navrow{'));
 check('小屏抽屉不走图标栏', sidebarCss.includes('#left.open .rail-bar{display:none}'));

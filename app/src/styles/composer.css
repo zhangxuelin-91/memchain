@@ -4,24 +4,24 @@
  * 规则顺序保持单文件中的相对次序。模块间导入顺序见 main.tsx。 */
 
 /* 输入区 */
-.composer{padding:10px 22px 20px}
-.composer .box{max-width:780px;margin:0 auto;background:var(--panel);border:1.5px solid var(--line2);border-radius:20px;box-shadow:var(--shadow);padding:14px 16px 10px;transition:border-color .2s}
+.composer{padding:6px clamp(14px,2.2vw,28px) 10px;margin-top:auto}
+.composer .box{width:100%;max-width:none;margin:0 auto;background:var(--panel);border:1.5px solid var(--line2);border-radius:18px;box-shadow:var(--shadow);padding:10px 14px 8px;transition:border-color .2s}
 .composer .box:focus-within{border-color:var(--ink)}
-.composer textarea{width:100%;border:none;outline:none;resize:none;background:none;color:var(--ink);font:inherit;font-size:15px;line-height:1.6;max-height:140px}
+.composer textarea{width:100%;border:none;outline:none;resize:none;background:none;color:var(--ink);font:inherit;font-size:15px;line-height:1.45;max-height:120px}
 .send{margin-left:auto;width:40px;height:40px;border-radius:50%;background:var(--accent);color:var(--on-accent);display:grid;place-items:center;font-size:17px;transition:.2s;flex:none}
 .send:hover{transform:scale(1.07)}
-.hint{max-width:780px;margin:9px auto 0;text-align:center;font-size:11.5px;color:var(--muted)}
-.goalbar{max-width:780px;margin:0 auto 10px;display:flex;align-items:center;gap:10px;padding:10px 14px;border:1px dashed var(--line2);border-radius:14px;font-size:13px;color:var(--ink2);background:var(--panel)}
+.hint{width:100%;max-width:none;margin:5px auto 0;text-align:center;font-size:11.5px;color:var(--muted)}
+.goalbar{width:100%;max-width:none;margin:0 auto 10px;display:flex;align-items:center;gap:10px;padding:10px 14px;border:1px dashed var(--line2);border-radius:14px;font-size:13px;color:var(--ink2);background:var(--panel)}
 .goalbar b{color:var(--ink)}
 .goalbar button{margin-left:auto;font-size:12.5px;font-weight:700;padding:6px 12px;border:1px solid var(--line);border-radius:99px;background:var(--panel2)}
-.slash{max-width:780px;margin:0 auto 8px;background:var(--panel);border:1.5px solid var(--line2);border-radius:16px;box-shadow:var(--shadow);overflow:hidden;display:none}
+.slash{width:100%;max-width:none;margin:0 auto 8px;background:var(--panel);border:1.5px solid var(--line2);border-radius:16px;box-shadow:var(--shadow);overflow:hidden;display:none}
 .slash.show{display:block}
 .slash button{display:flex;width:100%;align-items:center;gap:12px;padding:12px 16px;text-align:left;font-size:13.5px;transition:.15s}
 .slash button:hover,.slash button.sel{background:var(--hover)}
 .slash code{font-family:ui-monospace,Consolas,monospace;font-weight:700;font-size:13px;min-width:96px}
 .slash span{color:var(--muted);font-size:12.5px}
 .hint-item,.log-item{border:1px solid var(--line);border-radius:13px;background:var(--panel);padding:12px 14px;margin-bottom:10px;font-size:13px}
-#approvalBar{display:none;border:1.5px solid var(--ink);border-radius:18px;padding:16px;margin:0 auto 12px;max-width:860px;background:var(--panel);box-shadow:var(--shadow)}
+#approvalBar{display:none;border:1.5px solid var(--ink);border-radius:18px;padding:16px;margin:0 auto 12px;width:100%;max-width:none;background:var(--panel);box-shadow:var(--shadow)}
 #approvalBar.show{display:block;animation:rise .25s}
 #approvalBar h4{font-size:14px;font-weight:850}
 #approvalBar p{font-size:13px;color:var(--muted);margin:7px 0 13px;line-height:1.7}
@@ -62,21 +62,23 @@
 .ctxmenu,.model-pop,.dsh-menu,.ava-menu,.perm-menu{z-index:250!important}
 .ctxmenu{max-height:calc(100dvh - 16px);overflow-y:auto}
 #voiceBtn.rec{background:var(--ink);color:var(--bg);border-color:var(--ink);animation:mcPulse 1.2s infinite}
-#optNote{display:none;margin-top:8px;font-size:12px;color:var(--muted);align-items:center;gap:8px}
+#optNote{display:none;margin:0 2px 6px;font-size:11.5px;line-height:1.35;color:var(--muted);align-items:center;gap:8px}
 #optNote.show{display:flex}
-#optNote button{font-size:12px;padding:4px 10px;border:1px solid var(--line);border-radius:999px;background:var(--panel);cursor:pointer}
+#optNote button{flex:none;font-size:11.5px;padding:3px 9px;border:1px solid var(--line);border-radius:999px;background:var(--panel);cursor:pointer}
 /* v49 composer 按截图：回退/模型/语音/发送一行，圆钮上箭头，优化单击按钮 */
-.composer .bar{display:flex;align-items:center;gap:8px;margin-top:8px;flex-wrap:wrap}
-#rollbackBtn{order:1;border:none;background:transparent;font-size:14px;font-weight:600;color:var(--ink2);display:flex;align-items:center;gap:6px;padding:7px 6px;cursor:pointer;white-space:nowrap}
+.composer .bar{display:flex;align-items:center;gap:6px;margin-top:4px;flex-wrap:wrap}
+.composer .bar .chip-btn{padding:5px 10px}
+#optNoteText{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#rollbackBtn{order:1;padding:5px 4px;border:none;background:transparent;font-size:14px;font-weight:600;color:var(--ink2);display:flex;align-items:center;gap:5px;cursor:pointer;white-space:nowrap}
 #rollbackBtn:hover{color:var(--ink)}
 #attachBtn{order:2}
 #permMenuBtn{order:3}
 #optBtn{order:4;display:flex;align-items:center;gap:7px}
-#modelBtn{order:10;margin-left:auto;font-size:15px;font-weight:550;color:var(--ink);padding:7px 4px;white-space:nowrap;min-width:0;flex:0 1 auto;overflow:hidden;text-overflow:ellipsis}
-#voiceBtn{order:11;width:40px;height:40px;border-radius:50%;border:none;background:transparent;display:grid;place-items:center;color:var(--ink2);cursor:pointer;flex:none;padding:0}
+#modelBtn{order:10;margin-left:auto;font-size:14px;font-weight:550;color:var(--ink);padding:5px 4px;white-space:nowrap;min-width:0;flex:0 1 auto;overflow:hidden;text-overflow:ellipsis}
+#voiceBtn{order:11;width:36px;height:36px;border-radius:50%;border:none;background:transparent;display:grid;place-items:center;color:var(--ink2);cursor:pointer;flex:none;padding:0}
 #voiceBtn:hover{background:var(--hover);color:var(--ink)}
 #voiceBtn svg{width:23px;height:23px}
-#sendBtn{order:12;margin-left:0;width:42px;height:42px;border-radius:50%;background:var(--ink);color:var(--bg);display:grid;place-items:center;flex:none;border:none;cursor:pointer;box-shadow:none}
+#sendBtn{order:12;margin-left:0;width:38px;height:38px;border-radius:50%;background:var(--ink);color:var(--bg);display:grid;place-items:center;flex:none;border:none;cursor:pointer;box-shadow:none}
 #sendBtn:hover{background:var(--ink);opacity:.85;transform:scale(1.05)}
 #sendBtn svg{width:20px;height:20px}
 #sendBtn.busy{opacity:.55}
@@ -87,7 +89,7 @@
   #modelBtn{font-size:13.5px;max-width:36vw}
 }
 /* v51 语音录音态：波形+计时+方形停止钮，其它控件消失 */
-#voiceWave{display:flex;order:5;flex:1 1 auto;min-width:0;align-items:center;gap:10px;height:42px}
+#voiceWave{display:flex;order:5;flex:1 1 auto;min-width:0;align-items:center;gap:10px;height:38px}
 .composer.recording .bar>*:not(#voiceWave):not(#voiceBtn){display:none!important}
 #voiceWave canvas{flex:1 1 auto;min-width:0;height:36px;display:block}
 #voiceWave .vw-dot{width:9px;height:9px;border-radius:50%;background:var(--ink);flex:none;animation:mcPulse 1.1s infinite}
@@ -100,11 +102,8 @@
    目标条只在已设目标时显示（has-goal），未设时靠斜杠 /goal 与右键设定 */
 #modelPill{display:flex!important}
 #goalBar.has-goal{display:flex}
-#voiceRetry{display:none;margin-top:8px;font-size:12.5px;color:var(--muted);
-  align-items:center;gap:8px;max-width:780px;margin-left:auto;margin-right:auto}
-#voiceRetry.show{display:flex}
-#voiceRetry button{font-size:12px;padding:4px 10px;border:1px solid var(--line);
-  border-radius:999px;background:var(--panel);cursor:pointer;color:var(--ink)}
+/* 重新转写是工具栏小按钮，不占提示条高度、不抬高输入框 */
+.voice-retry-chip{order:10;white-space:nowrap}
 /* 模型菜单 DSH 两级行：模型 › / 推理等级 › / 多智能体开关 */
 .model-pop.mp-rows{flex-direction:column;width:min(320px,calc(100vw - 16px));padding:6px;overflow-y:auto}
 .mp-row{display:flex;align-items:center;justify-content:space-between;gap:12px;width:100%;text-align:left;padding:10px 12px;border-radius:10px;font-size:13.5px;color:var(--ink);background:transparent;border:0;cursor:pointer}

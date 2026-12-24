@@ -4,14 +4,17 @@
  * 规则顺序保持单文件中的相对次序。模块间导入顺序见 main.tsx。 */
 
 /* ---------- 顶栏 ---------- */
-header{height:60px;display:flex;align-items:center;gap:14px;padding:0 18px;background:var(--panel);border-bottom:1px solid var(--line);position:relative;z-index:30}
+header{height:60px;display:flex;align-items:center;gap:14px;padding:0 18px 0 15px;background:var(--panel);border-bottom:1px solid var(--line);position:relative;z-index:30}
 /* logo/spacer 撑满顶栏高度：整条非按钮区都是拖动面（App.tsx mousedown），
- * 不留上下死边；按钮保持自身高度居中 */
-.logo{display:flex;align-items:center;gap:11px;min-width:0;align-self:stretch}
-.logo img{width:38px;height:38px;border-radius:10px;box-shadow:0 2px 10px rgba(0,0,0,.14)}
-.logo .name{font-size:20px;font-weight:900;letter-spacing:-.4px;white-space:nowrap}
+ * 不留上下死边；按钮保持自身高度居中。图标中心与下方 64px 图标栏
+ * 中心对齐（15 + 34/2 = 32），字标紧随图标形成完整品牌锁定。 */
+.logo{display:flex;align-items:center;gap:10px;min-width:0;align-self:stretch;user-select:none}
+.logo-mark{width:34px;height:34px;flex:none;border-radius:9px;object-fit:cover;
+  border:1px solid var(--line);box-shadow:0 3px 12px rgba(0,0,0,.13),inset 0 1px 0 rgba(255,255,255,.45)}
+.logo-copy{display:flex;flex-direction:column;justify-content:center;gap:1px;min-width:0;line-height:1.05}
+.logo .name{font-size:18px;font-weight:850;letter-spacing:-.35px;white-space:nowrap}
 .logo .name .gray{color:var(--ink2)}
-.logo .sub{font-size:11px;color:var(--muted);letter-spacing:2px;white-space:nowrap}
+.logo .sub{font-size:10.5px;color:var(--muted);letter-spacing:1.35px;white-space:nowrap}
 .spacer{flex:1;align-self:stretch}
 .pill{display:flex;align-items:center;gap:8px;padding:8px 14px;border:1px solid var(--line);border-radius:999px;background:var(--panel2);font-size:13px;font-weight:600;transition:.2s;white-space:nowrap}
 .pill:hover{border-color:var(--line2);background:var(--hover)}
@@ -33,17 +36,19 @@ aside{background:var(--panel);overflow-y:auto;overscroll-behavior:contain;min-he
 }
 @media (max-width:720px){
   #menuBtn{display:grid}
+  .logo{gap:8px}
+  .logo-mark{width:30px;height:30px;border-radius:8px}
   .logo .sub{display:none}
   .pill .pname{display:none}
 }
 /* v20: 三栏可调宽 + 对话框内模型/权限下拉 */
-main{display:grid;grid-template-columns:var(--lw,292px) minmax(0,1fr) var(--rw,330px);grid-template-rows:minmax(0,1fr);height:calc(100dvh - 60px);min-height:0}
+main{display:grid;grid-template-columns:var(--lw,336px) minmax(0,1fr) var(--rw,330px);grid-template-rows:minmax(0,1fr);height:calc(100dvh - 60px);min-height:0}
 main>*{min-height:0;min-width:0}
 .resize-h{position:absolute;top:0;bottom:0;width:8px;cursor:col-resize;z-index:30}
 .resize-h:hover,.resize-h.drag{background:var(--chip)}
 #modelPill{padding:7px 12px;border-radius:99px;font-size:12.5px}
 @media (max-width:1080px){
-  main{grid-template-columns:var(--lw,260px) 1fr}
+  main{grid-template-columns:var(--lw,336px) 1fr}
   .resize-h{display:none}
 }
 @media (max-width:720px){

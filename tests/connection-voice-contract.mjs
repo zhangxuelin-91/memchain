@@ -240,6 +240,30 @@ globalThis.window = {
   check('转写空文本判失败可重试', /没识别出文字/.test(e3.message), e3.message);
   check('语音上限常量', voice.VOICE_MAX_SECONDS === 120
     && voice.VOICE_MAX_BYTES > 0);
+  check('录音中实时转写调度（不依赖浏览器识别）',
+    voice.VOICE_LIVE_INTERVAL_MS <= 1500
+    && voice.shouldLiveTranscribe({ online: true, recording: true,
+      busy: false, disabled: false, bytes: voice.VOICE_LIVE_MIN_BYTES,
+      lastBytes: 0 })
+    && !voice.shouldLiveTranscribe({ online: true, recording: true,
+      busy: true, disabled: false, bytes: 99999, lastBytes: 0 })
+    && !voice.shouldLiveTranscribe({ online: false, recording: true,
+      busy: false, disabled: false, bytes: 99999, lastBytes: 0 })
+    && !voice.shouldLiveTranscribe({ online: true, recording: true,
+      busy: false, disabled: false,
+      bytes: voice.VOICE_LIVE_MIN_BYTES + 100,
+      lastBytes: voice.VOICE_LIVE_MIN_BYTES }));
+  check('聊天模型无转写时借其他提供商 ASR',
+    voice.pickTranscribeSlot([
+      { id: 'deepseek / deepseek-chat', providerId: 'deepseek', model: 'deepseek-chat' },
+      { id: 'groq / whisper-large-v3-turbo', providerId: 'groq', model: 'whisper-large-v3-turbo' },
+    ], 'deepseek / deepseek-chat') === 'groq / whisper-large-v3-turbo'
+    && voice.pickTranscribeSlot([
+      { id: 'groq / llama', providerId: 'groq', model: 'llama' },
+    ], 'deepseek / deepseek-chat') === 'groq / llama');
+  check('实时文字短结果不覆盖已出文字',
+    voice.pickLiveTranscript('已经识别出的完整一句', '已经') === '已经识别出的完整一句'
+    && voice.pickLiveTranscript('已经', '已经识别出的完整一句') === '已经识别出的完整一句');
 }
 
 // ---------- compose / installer ----------

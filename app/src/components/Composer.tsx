@@ -5,7 +5,7 @@ import {
   PERMISSION_DESC, PERMISSION_LABELS, slotModelName,
   type EffortLevel, type ModelOption, type PermissionMode,
 } from '../lib/types';
-import { useVoiceInput } from '../lib/voice';
+import { pickTranscribeSlot, useVoiceInput } from '../lib/voice';
 import { optimizePrompt } from '../lib/api';
 import {
   ATTACH_COUNT_MAX, fmtSize, readAttachment,
@@ -269,7 +269,8 @@ export default function Composer(p: ComposerProps) {
   const voice = useVoiceInput({
     onLiveText: (t) => setText(voiceBaseRef.current + t),
     onNotice: (t) => p.onNotice?.(t),
-    slot: p.modelId, sessionId: p.voiceSessionId,
+    slot: pickTranscribeSlot(p.models, p.modelId),
+    sessionId: p.voiceSessionId,
     context: p.voiceContext, online: p.voiceOnline,
   });
   voiceRef.current = voice;
@@ -340,7 +341,7 @@ export default function Composer(p: ComposerProps) {
         undoRef.current = textRef.current;
         lastOptimizedRef.current = r.optimized;
         setText(r.optimized);
-        setOptNote(`已在输入框内优化，可编辑后发送 · ${r.note}`);
+        setOptNote(`已优化，可编辑后发送 · ${r.note}`);
         refocus();
       })
       .catch((e: unknown) => {
@@ -819,6 +820,28 @@ export default function Composer(p: ComposerProps) {
           ))}
         </div>
       )}
+      {optNote && (
+        <div id="optNote" className="show" role="status">
+          <span id="optNoteText" title={optNote}>{optNote}</span>
+          <button
+            type="button" id="optUndo"
+            onClick={() => {
+              // 优化后又改过：直接还原会覆盖新改动，先警告再确认
+              if (text !== lastOptimizedRef.current && !optUndoArmed) {
+                setOptUndoArmed(true);
+                p.onNotice?.('优化后你又改过输入框，再点一次「确认还原」才会覆盖这些改动');
+                return;
+              }
+              setText(undoRef.current);
+              lastOptimizedRef.current = undoRef.current;
+              setOptNote(null);
+              setOptUndoArmed(false);
+              inputRef.current?.focus();
+            }}
+          >{optUndoArmed && text !== lastOptimizedRef.current
+            ? '确认还原（覆盖改动）' : '还原原文'}</button>
+        </div>
+      )}
       <div
         className={`box${dragOver ? ' drag-over' : ''}`}
         onDragOver={(e) => { e.preventDefault(); setDragOver(true); }}
@@ -852,9 +875,9 @@ export default function Composer(p: ComposerProps) {
           </div>
         )}
         <textarea
-          id="input" rows={2} value={text} ref={(el) => {
+          id="input" rows={1} value={text} ref={(el) => {
             inputRef.current = el;
-            if (el) { el.style.height = 'auto'; el.style.height = `${Math.min(el.scrollHeight, 140)}px`; }
+            if (el) { el.style.height = 'auto'; el.style.height = `${Math.min(el.scrollHeight, 120)}px`; }
           }}
           placeholder="发消息给忆链… 输入 / 查看命令，@ 引用会话/记忆/文件，可粘贴或拖入附件"
           onChange={(e) => {
@@ -999,13 +1022,21 @@ export default function Composer(p: ComposerProps) {
               </span>
             </div>
           )}
+          {(voice.retryText || voice.transcribing) && !voice.recording && (
+            <button
+              type="button" id="voiceRetryBtn" className="chip-btn voice-retry-chip"
+              disabled={voice.transcribing}
+              title={voice.retryText ?? '语音转写中，文字马上填入输入框'}
+              onClick={voice.retry}
+            >{voice.transcribing ? '转写中…' : '重新转写'}</button>
+          )}
           {p.voiceEnabled !== false && (
           <button
             id="voiceBtn" type="button" aria-label="语音输入"
             className={voice.recording ? 'rec' : ''}
             title={voice.recording
               ? '停止录音并识别'
-              : '语音输入：点击开始说话，再点停止，识别文字填入输入框'}
+              : '语音输入：点击开始说话，文字实时填入输入框，再点停止校准'}
             onClick={toggleVoice}
           >{voice.recording
             ? (<svg viewBox="0 0 24 24" fill="currentColor">
@@ -1039,42 +1070,6 @@ export default function Composer(p: ComposerProps) {
           </button>
         </div>
       </div>
-      {optNote && (
-        <div id="optNote" className="show" role="status">
-          <span id="optNoteText">{optNote}</span>
-          <button
-            type="button" id="optUndo"
-            onClick={() => {
-              // 优化后又改过：直接还原会覆盖新改动，先警告再确认
-              if (text !== lastOptimizedRef.current && !optUndoArmed) {
-                setOptUndoArmed(true);
-                p.onNotice?.('优化后你又改过输入框，再点一次「确认还原」才会覆盖这些改动');
-                return;
-              }
-              setText(undoRef.current);
-              lastOptimizedRef.current = undoRef.current;
-              setOptNote(null);
-              setOptUndoArmed(false);
-              inputRef.current?.focus();
-            }}
-          >{optUndoArmed && text !== lastOptimizedRef.current
-            ? '确认还原（覆盖改动）' : '还原原文'}</button>
-        </div>
-      )}
-      {voice.transcribing && !voice.retryText && (<div id="voiceRetry" className="show" role="status"><span>语音转写中，文字马上填入输入框…</span></div>)}
-      {voice.retryText && (
-        <div id="voiceRetry" className="show">
-          <span id="voiceRetryText">{voice.retryText}</span>
-          <button
-            type="button" id="voiceRetryBtn" disabled={voice.transcribing}
-            onClick={voice.retry}
-          >
-            {voice.transcribing ? '转写中…' : '重新转写'}
-          </button>
-        </div>
-      )}
-      <div className="hint">模型由你导入，忆链只负责记忆结构与协同</div>
-
       {menu === 'perm' && (
         <div className="perm-menu" role="menu" ref={menuRef} style={menuPos}>
           {(Object.keys(PERMISSION_LABELS) as PermissionMode[]).map((mode) => (

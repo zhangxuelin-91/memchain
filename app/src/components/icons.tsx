@@ -75,6 +75,13 @@ export const IconRefresh = mk(14, <><path d="M20 12a8 8 0 1 1-2.3-5.6" /><path d
 export const IconChevronU = mk(12, <path d="M5 15l7-7 7 7" />);
 export const IconLayers = mk(15, <><path d="M12 3.5 21 8l-9 4.5L3 8z" /><path d="M3.5 12.5 12 16.7l8.5-4.2" /><path d="M3.5 16.8 12 21l8.5-4.2" /></>);
 export const IconMenu = mk(17, <path d="M4 7h16M4 12h16M4 17h16" />);
+// 对话气泡（Avery 图2：圆气泡 + 三个点，左栏图标栏顶部，单击出对话列表）
+export const IconChatBubble = mk(20, <>
+  <path d="M21 11.5a8.5 8.5 0 0 1-12.4 7.5L3 21l2-5.6A8.5 8.5 0 1 1 21 11.5z" />
+  <circle cx="8.2" cy="11.5" r="1.15" fill="currentColor" stroke="none" />
+  <circle cx="12" cy="11.5" r="1.15" fill="currentColor" stroke="none" />
+  <circle cx="15.8" cy="11.5" r="1.15" fill="currentColor" stroke="none" />
+</>);
 export const IconCheck = mk(13, <path d="M4.5 12.5 9.5 17.5 19.5 6.5" />);
 export const IconClock = mk(14, <><circle cx="12" cy="12" r="8.5" /><path d="M12 7.5V12l3 2" /></>);
 export const IconMic = mk(14, <><rect x="9" y="3" width="6" height="11" rx="3" /><path d="M5.5 11a6.5 6.5 0 0 0 13 0M12 17.5V21M8.5 21h7" /></>);

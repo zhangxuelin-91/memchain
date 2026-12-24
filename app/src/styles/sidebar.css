@@ -63,45 +63,36 @@
 .role-badge{font-size:11px;font-weight:800;padding:3px 9px;border-radius:99px;background:var(--chip)}
 .lan-card{border:1px solid var(--line);border-radius:16px;padding:15px;margin-top:16px;background:var(--panel2)}
 .src-badge{font-size:11px;font-weight:800;padding:3px 9px;border-radius:99px;background:var(--chip)}
-/* 0.3.64 Muse 式图标栏：折叠=64px 图标栏（图标居中不裁切），
- * 悬停/聚焦整栏以磨砂玻璃浮层展开（宽度=用户拖过的左栏宽，
- * 不挤中间对话），点展开按钮钉住常驻。旧版把完整面板硬塞进
- * 56px 靠 display:none 藏文字，新建按钮与图标被裁成半截。 */
-#left.rail{width:64px!important;min-width:64px!important;overflow:visible;z-index:45}
-#left.rail .left-panel{display:none}
-#left.rail.rail-hover .left-panel{display:flex;position:absolute;left:0;top:0;bottom:0;
-  width:min(var(--lw-full,292px),86vw);z-index:46;
-  border-right:1px solid var(--glass-line);border-radius:0 18px 18px 0;
-  background:var(--glass-strong);
-  -webkit-backdrop-filter:blur(24px) saturate(1.6);
-  backdrop-filter:blur(24px) saturate(1.6);
-  box-shadow:var(--glass-shadow),inset 0 1px 0 var(--glass-hi);
-  animation:rail-in .18s ease-out}
-@keyframes rail-in{from{opacity:0;transform:translateX(-8px)}to{opacity:1}}
-.rail-bar{flex:1;display:flex;flex-direction:column;align-items:center;
-  gap:6px;padding:14px 0 12px;min-height:0}
+/* 0.3.66 Muse 双层栏（Avery 截图）：最左常驻 64px 图标栏，
+ * 顶部气泡单击开关对话列表面板；面板全高、推开中间对话，
+ * 不再悬停浮层遮盖（旧版遮盖且不满高）。面板顶部新建对话。 */
+#left{flex-direction:row}
+.rail-bar{flex:none;width:64px;display:flex;flex-direction:column;
+  align-items:center;gap:6px;padding:14px 0 12px;min-height:0;
+  border-right:1px solid var(--glass-line,var(--line))}
+#left.panel-closed .rail-bar{border-right:none}
 .rail-spacer{flex:1}
-.rail-btn{position:relative;width:42px;height:42px;flex:none;border-radius:13px;
+.rail-btn{position:relative;width:42px;height:42px;flex:none;border-radius:50%;
   display:grid;place-items:center;font-size:17px;color:var(--ink2);
-  border:1px solid transparent;transition:.15s}
-.rail-btn:hover{background:var(--glass-chip);border-color:var(--glass-line);
-  color:var(--ink);box-shadow:inset 0 1px 0 var(--glass-hi)}
-.rail-btn svg{width:19px;height:19px}
-.rail-ava{border-radius:50%;background:var(--chip);border-color:var(--line);
+  border:1px solid transparent;transition:.15s;background:none;cursor:pointer}
+.rail-btn:hover{background:var(--glass-chip,var(--hover));
+  border-color:var(--glass-line,var(--line));color:var(--ink);
+  box-shadow:inset 0 1px 0 var(--glass-hi,transparent)}
+.rail-btn.active{background:var(--chip);color:var(--ink);
+  border-color:var(--glass-line,var(--line))}
+.rail-btn svg{width:20px;height:20px}
+.rail-chat svg{width:23px;height:23px}
+.rail-ava{background:var(--chip);border-color:var(--line);
   font-size:14px;font-weight:800;color:var(--ink)}
 .rail-dot{position:absolute;right:7px;top:7px;width:7px;height:7px;
   border-radius:50%;background:var(--ink)}
 html[data-rail="1"] .resize-h-l{display:none}
-#collapseBtn{margin-left:auto;width:30px;height:30px;border-radius:9px;flex:none}
-#collapseBtn:hover{background:var(--hover)}
 @media (max-width:720px){
   #left{display:none}
-  #left.open{display:flex;position:fixed;left:0;top:60px;bottom:0;width:min(300px,86vw);z-index:40;box-shadow:var(--shadow)}
-  /* 小屏抽屉永远完整显示，不走图标栏 */
-  #left.open.rail{width:min(300px,86vw)!important;min-width:0!important}
+  #left.open{display:flex;position:fixed;left:0;top:60px;bottom:0;width:min(320px,88vw);z-index:40;box-shadow:var(--shadow)}
+  /* 小屏抽屉直接显示对话面板，不走图标栏 */
   #left.open .rail-bar{display:none}
-  #left.open .left-panel{display:flex;position:static;width:auto;box-shadow:none;
-    background:none;-webkit-backdrop-filter:none;backdrop-filter:none;border:none}
+  #left.open .left-panel{display:flex}
 }
 #left .resize-h{right:-4px}
 .userbar{border-top:1px solid var(--line);padding:12px 4px 14px;display:flex;align-items:center;gap:10px;cursor:pointer}
