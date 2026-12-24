@@ -171,6 +171,15 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
   const [subtaskTitle, setSubtaskTitle] = useState('');
   const [chatText, setChatText] = useState('');
   const [pendingChat, setPendingChat] = useState<TeamChatMsg[]>([]);
+  // 本房间内新建的任务绑定（事件还没回流时也算当前房；
+  // 换房清空，旧房绑定不串到新房，0.4.12）
+  const boundTaskIdsRef = useRef<Set<string>>(new Set());
+  // 已拉到权威成员名单的房间：之后席位只认拉取名单，
+  // 不再与事件归约并集（被踢者不留在席位，0.4.12）
+  const rosterRoomRef = useRef('');
+  // 被踢/房间不存在连续命中计数：两次确认再退出，
+  // 防单次瞬时错误把人踢出房间态
+  const goneStreakRef = useRef(0);
   const [transferTo, setTransferTo] = useState('');
   const [friends, setFriends] = useState<TeamFriend[]>(loadFriends);
   const [friendName, setFriendName] = useState('');
@@ -238,7 +247,8 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
       return JSON.parse(localStorage.getItem('memchain-team-task-sessions') || '{}');
     } catch { return {}; }
   });
-  const bindTaskSession = (taskId: string, sessionId: string) =>
+  const bindTaskSession = (taskId: string, sessionId: string) => {
+    boundTaskIdsRef.current.add(taskId);
     setTaskSessions((prev) => {
       const next = { ...prev, [taskId]: sessionId };
       try {
@@ -247,13 +257,22 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
       } catch { /* 存不下只影响跨刷新找回子对话 */ }
       return next;
     });
+  };
   const collab = useMemo(() => reduceTeamEvents(events), [events]);
   // 有效绑定 = 本机绑定 + 事件流重建：任务 childSessionId 在
   // 本机真实存在时以事件为准（清 localStorage/换机后左栏
   // 头像、接管、打开子对话仍对得上，不靠本机缓存单点）。
   const effectiveTaskSessions = useMemo(() => {
     const localIds = new Set(s.sessions.map((x) => x.id));
-    const out = { ...taskSessions };
+    // 跨房间绑定过滤（0.4.12）：只认当前房任务或本房
+    // 新建绑定的 taskId，旧房 taskSessions 不串进来
+    // （否则左栏头像/改派都指着旧房任务）。
+    const currentTaskIds = new Set(collab.tasks.map((t) => t.id));
+    const out: Record<string, string> = {};
+    for (const [taskId, sessionId] of Object.entries(taskSessions)) {
+      if (currentTaskIds.has(taskId)
+        || boundTaskIdsRef.current.has(taskId)) out[taskId] = sessionId;
+    }
     for (const t of collab.tasks) {
       if (t.childSessionId && localIds.has(t.childSessionId)) {
         out[t.id] = t.childSessionId;
@@ -264,6 +283,11 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
   const myId = s.team?.role === 'captain' ? CAPTAIN_ID : (s.team?.memberId ?? '');
   const roomKey = s.team
     ? `${s.team.role}|${s.team.captainUrl ?? ''}|${s.team.code}` : '';
+  // 席位成员：拉到权威名单后只认名单（被踢/退出即消失）；
+  // 还没拉到时退回名单+归约并集，避免进房瞬间席位闪空
+  const rosterMembers = roomKey && rosterRoomRef.current === roomKey
+    ? [...new Set(s.team?.members ?? [])]
+    : [...new Set([...(s.team?.members ?? []), ...collab.members])];
   const cursorRef = useRef(0);
   const eventsRef = useRef<TeamEvent[]>([]);
   const roomKeyRef = useRef('');
@@ -331,12 +355,22 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
       .slice(0, kind === 'snapshot' ? 50 : 20);
     const snapSessions: TeamSnapshotSession[] = [];
     for (const sess of sessions) {
-      const [messages, nodes] = sess.loaded
-        ? [sess.messages, sess.nodes]
-        : await Promise.all([
-          api.listMessages(sess.id).catch(() => []),
-          api.listNodes(sess.id).catch(() => []),
-        ]);
+      // 任一对话读失败中止发布、保留旧镜像（0.4.12）：
+      // 旧版 catch 成空数组照发，队友看到对话被清空的
+      // 假镜像且签名变化覆盖真镜像。
+      let messages = sess.messages;
+      let nodes = sess.nodes;
+      if (!sess.loaded) {
+        try {
+          [messages, nodes] = await Promise.all([
+            api.listMessages(sess.id),
+            api.listNodes(sess.id),
+          ]);
+        } catch (e) {
+          throw new Error(
+            `读取对话「${sess.title}」失败，镜像未发布（保留旧镜像）：${errText(e)}`);
+        }
+      }
       snapSessions.push({
         id: sess.id, title: sess.title, goal: sess.goal,
         parent: sess.parent, updated: sess.updated,
@@ -353,15 +387,31 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
     const snapshot: TeamSnapshot = {
       kind: 'snapshot', at: Date.now(), sessions: snapSessions,
     };
+    const maxBytes = kind === 'snapshot' ? SNAPSHOT_MAX_BYTES : 2_000_000;
+    // 按 UTF-8 字节计（旧版用 UTF-16 length，中文实际约
+    // 3 倍会被队长机拒绝且静默）；超限自适应从尾部旧对话
+    // 逐个丢弃直到装下，任务对话靠 updated 排序在前保留。
+    // 每对话字节只算一遍再累减：旧版每 pop 一次全量
+    // stringify+encode 整个快照，50 对话 8MB 时 O(n^2)
+    // 卡主线程。估算含分隔符余量，最后整包复核一次。
+    const enc = new TextEncoder();
+    const byteLen = (v: unknown) => enc.encode(JSON.stringify(v)).length;
+    const sessionBytes = snapshot.sessions.map((x) => byteLen(x) + 1);
+    let totalBytes = byteLen({ ...snapshot, sessions: [] })
+      + sessionBytes.reduce((a, b) => a + b, 0);
+    while (snapshot.sessions.length > 1 && totalBytes > maxBytes) {
+      totalBytes -= sessionBytes.pop() ?? 0;
+      snapshot.sessions.pop();
+    }
+    if (byteLen(snapshot) > maxBytes) {
+      throw new Error('工作区太大（单对话快照超限），先归档一些旧对话再发布');
+    }
+    // 签名在截断后算：旧版签全量、发截断版，被截掉的
+    // 尾部对话一变签名就变，自动发布每 20 秒重发同一份
+    // 截断快照，白占局域网与房间日志。
     const sig = JSON.stringify({ ...snapshot, at: 0 });
     if (auto && sig === autoSnapSigRef.current) {
-      return { n: snapSessions.length, truncated: false, skipped: true };
-    }
-    const maxBytes = kind === 'snapshot' ? SNAPSHOT_MAX_BYTES : 2_000_000;
-    if (JSON.stringify(snapshot).length > maxBytes) {
-      throw new Error(kind === 'snapshot'
-        ? '工作区太大（快照超过 8MB），先归档一些旧对话再发布镜像'
-        : '工作区太大（队员快照超过 2MB），先归档一些旧对话再发布');
+      return { n: snapshot.sessions.length, truncated: false, skipped: true };
     }
     if (kind === 'snapshot') {
       await api.teamPush({ code, type: 'snapshot', payload: snapshot });
@@ -376,8 +426,8 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
     autoSnapSigRef.current = sig;
     autoSnapAtRef.current = Date.now();
     return {
-      n: snapSessions.length,
-      truncated: now.sessions.length > snapSessions.length,
+      n: snapshot.sessions.length,
+      truncated: now.sessions.length > snapshot.sessions.length,
       skipped: false,
     };
   };
@@ -411,14 +461,46 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
     setEvents(merged.events);
     const team = useAppStore.getState().team;
     if (team) {
+      rosterRoomRef.current =
+        `${team.role}|${team.captainUrl ?? ''}|${team.code}`;
+      goneStreakRef.current = 0;
       useAppStore.getState().setTeam({
         ...team, members: r.members, seq: r.seq, updatedAt: Date.now(),
       });
     }
     // 本地回显对账：已回流的待确认聊天移除
     const confirmed = new Set(
-      reduceTeamEvents(merged.events).chat.map((m) => m.id));
-    setPendingChat((prev) => prev.filter((m) => !confirmed.has(m.id)));
+      reduceTeamEvents(merged.events).chat
+        .map((m) => `${m.from}\0${m.id}`));
+    setPendingChat((prev) => prev.filter(
+      (m) => !confirmed.has(`${m.from}\0${m.id}`)));
+  };
+
+  /** 被踢/房间撤销确认后退出房间态（最小版，0.4.12） */
+  const exitRoomState = (reason: 'team_banned' | 'team_room_gone' | 'team_token_invalid') => {
+    const msg = reason === 'team_banned'
+      ? '你已被队长移出这个团队，已退出房间'
+      : reason === 'team_token_invalid'
+        ? '成员令牌不对（可能已被移出或换了房间），已退出房间，让队长重新邀请后再加入'
+        : '房间已不存在（队长已退出或重建房间），已退出房间';
+    useAppStore.getState().setTeam(null);
+    setEvents([]);
+    eventsRef.current = [];
+    cursorRef.current = 0;
+    roomKeyRef.current = '';
+    rosterRoomRef.current = '';
+    boundTaskIdsRef.current.clear();
+    goneStreakRef.current = 0;
+    autoSnapSigRef.current = '';
+    setPendingChat([]);
+    setSyncLive(false);
+    try {
+      localStorage.removeItem(TEAM_SIDEBAR_KEY);
+      localStorage.removeItem('memchain-team-dissolved');
+    } catch { /* 忽略 */ }
+    window.dispatchEvent(new CustomEvent(TEAM_SIDEBAR_EVENT, { detail: null }));
+    setError(msg);
+    useAppStore.getState().showNotice(msg);
   };
 
   // 实时同步循环：长轮询挂起等新事件（队长机 push 即唤醒），
@@ -433,6 +515,12 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
       eventsRef.current = [];
       setEvents([]);
       profileSigRef.current = '';
+      // 换房清旧房状态（0.4.12）：自动快照签名不清会
+      // 误判内容未变不发新房镜像，待确认聊天会串房
+      autoSnapSigRef.current = '';
+      setPendingChat([]);
+      boundTaskIdsRef.current.clear();
+      goneStreakRef.current = 0;
     }
     const loop = async () => {
       while (!stopped) {
@@ -452,9 +540,21 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
           applyPull(r, since === 0);
           setSyncLive(true);
           backoff = 1000;
-        } catch {
+        } catch (e) {
           if (stopped) return;
           setSyncLive(false);
+          // 被踢/房间不存在：连续两次命中提示并退出
+          // 房间态，不再无限重连（0.4.12）
+          const gone = api.teamGoneReason(e);
+          if (gone) {
+            goneStreakRef.current += 1;
+            if (goneStreakRef.current >= 2) {
+              exitRoomState(gone);
+              return;
+            }
+          } else {
+            goneStreakRef.current = 0;
+          }
           await new Promise((res) => setTimeout(res, backoff));
           backoff = Math.min(15_000, backoff * 2);
         }
@@ -566,14 +666,17 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
     if (!peers.length || !friends.length) return;
     let changed = false;
     const next = friends.map((f) => {
-      const peer = peers.find((x) => (x.id && f.memberId === x.id)
-        || (f.address && peerUrl(x) === f.address));
+      // 只认 memberId 身份对账：地址对上只证明那个 IP 上
+      // 有个忆链，DHCP 把地址分给别人时按地址绑定会把
+      // 好友身份劫持给陌生人、邀请直达陌生人。手动按
+      // 地址加的好友保持未绑定，在线点仍按地址匹配显示，
+      // 用户在附近列表点添加时才显式绑身份。
+      if (!f.memberId) return f;
+      const peer = peers.find((x) => x.id && f.memberId === x.id);
       if (!peer) return f;
       const refreshed = {
         ...f,
-        name: peer.name || f.name,
         address: peerUrl(peer) || f.address,
-        memberId: peer.id || f.memberId,
       };
       if (JSON.stringify(refreshed) !== JSON.stringify(f)) changed = true;
       return refreshed;
@@ -650,8 +753,8 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
     try {
       prev = JSON.parse(localStorage.getItem(TEAM_SIDEBAR_KEY) || 'null');
     } catch { prev = null; }
-    const memberIds = team
-      ? [...new Set([CAPTAIN_ID, ...team.members, ...collab.members])] : [];
+    if (prev && prev.code !== team.code) prev = null;
+    const memberIds = team ? [CAPTAIN_ID, ...rosterMembers] : [];
     const snapshot: TeamSidebarState = {
       role: team?.role ?? null, code: team?.code ?? '',
       myId,
@@ -758,7 +861,7 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
   const inviteFriend = async (f: TeamFriend) => {
     if (!s.team) { s.showNotice('先创建或加入房间，再邀请好友'); return; }
     if (collab.dissolved) { s.showNotice('房间已解散，重新开房后再邀请'); return; }
-    if (new Set([...s.team.members, ...collab.members]).size >= MAX_TEAM_SLOTS - 1) { s.showNotice('五排已满员，有人退出后再邀请'); return; }
+    if (new Set(rosterMembers).size >= MAX_TEAM_SLOTS - 1) { s.showNotice('五排已满员，有人退出后再邀请'); return; }
     const captainUrl = s.team.role === 'member'
       ? (s.team.captainUrl ?? '')
       : lan.status === 'ok' ? (lan.info.addresses[0]?.url ?? '') : '';
@@ -843,6 +946,7 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
     setError(null);
     try {
       const r = await api.teamCreate();
+      rosterRoomRef.current = `captain||${r.code}`;
       s.setTeam({
         role: 'captain', code: r.code,
         name: s.team?.name
@@ -892,6 +996,8 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
         catch { /* 存不下时本次会话内仍由 team 状态保存 */ }
       }
       const r = await api.teamMirror({ captainUrl: url, code, since: 0, memberId });
+      rosterRoomRef.current = `member|${url}|${code}`;
+      goneStreakRef.current = 0;
       s.setTeam({
         role: 'member', code, captainUrl: url, memberId,
         name: s.team?.name
@@ -988,7 +1094,7 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
       const parent = s.sessions.find(
         (x) => x.id === (parentSessionId || s.activeId));
       let childId = '';
-      if (assignee && assignee !== CAPTAIN_ID && !new Set([...s.team.members, ...collab.members]).has(assignee)) throw new Error('指派的队员已不在房间，重新选人');
+      if (assignee && assignee !== CAPTAIN_ID && !rosterMembers.includes(assignee)) throw new Error('指派的队员已不在房间，重新选人');
       if (existingChildId && s.sessions.find((x) => x.id === existingChildId)?.parent === parent?.id) {
         childId = existingChildId;
       } else if (parent) {
@@ -1184,6 +1290,7 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
         at: Date.now(),
       });
       handledTransferRef.current = `${team.code}|self|${r.code}`;
+      rosterRoomRef.current = `captain||${r.code}`;
       s.setTeam({
         role: 'captain', code: r.code, name: team.name,
         memberId: team.memberId, members: [], seq: 0,
@@ -1272,6 +1379,10 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
     cursorRef.current = 0;
     roomKeyRef.current = '';
     setPendingChat([]);
+    rosterRoomRef.current = '';
+    boundTaskIdsRef.current.clear();
+    autoSnapSigRef.current = '';
+    goneStreakRef.current = 0;
     try { localStorage.removeItem(TEAM_SIDEBAR_KEY); localStorage.removeItem('memchain-team-dissolved'); } catch { /* 忽略 */ }
     window.dispatchEvent(new CustomEvent(TEAM_SIDEBAR_EVENT, { detail: null }));
     s.showNotice('已退出团队协作（本机记录已清除，已导入的对话保留）');
@@ -1439,7 +1550,7 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
     const subtasksOf = (id: string) =>
       collab.tasks.filter((t) => t.parentTaskId === id);
     const chatMsgs = reconcileChat(collab.chat, pendingChat);
-    const memberIds = [...new Set([...team.members, ...collab.members])];
+    const memberIds = rosterMembers;
     const canEditStatus = (t: TeamTask) =>
       team.role === 'captain' || !t.assignee || t.assignee === myId
       // 指派人已不在房间（退出/被踢）：队员改状态即认领，
@@ -2022,7 +2133,7 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
               >取消</button>
               <button className="btn-line mp-del" disabled={busy} onClick={leave}>
                 确认退出{team.role === 'captain'
-                  ? '（本机不再显示房间，房间记录仍在本地服务里）' : ''}
+                  ? '（房间将被撤销，队员将无法再同步）' : ''}
               </button>
             </>
           ) : (

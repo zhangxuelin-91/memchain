@@ -1,0 +1,10 @@
+import assert from 'node:assert'; import fs from 'node:fs';
+const r=p=>fs.readFileSync(p,'utf8'); let n=0; const ok=(c,m)=>{assert(c,m);n++};
+ok(r('app/src/components/TeamPanel.tsx').includes('只认 memberId 身份对账'),'好友自动化不按地址绑身份防劫持');
+ok(r('app/src/components/TeamPanel.tsx').includes('TextEncoder'),'快照按字节');
+ok(r('app/src/lib/teamCollab.ts').includes('delete st.memberSnapshots'),'退出清快照');
+ok(r('crates/memchain-memory/src/extract.rs').includes('entity_keys'),'实体键');
+ok(r('crates/memchain-memory/src/intent.rs').includes('by_key'),'intent倒排');
+ok(r('crates/memchain-memory/src/search.rs').includes('pool_toks'),'MMR预分词');
+ok(r('app/package.json').includes('0.4.11'),'版本');
+console.log(`team-memory-0410 ${n}/${n}`);

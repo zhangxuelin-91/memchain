@@ -14,6 +14,14 @@ use serde_json::{json, Value};
 pub struct RemoteError {
     pub status: u16,
     pub hint: String,
+    /// join 已签发但后续 pull/push 失败时回传的新令牌：
+    /// 调用方必须先落盘再报错，否则队长机只存哈希、明文
+    /// 随错误响应丢弃，成员同 id 永久锁死（0.4.12）。
+    pub member_token: Option<String>,
+    pub member_id: Option<String>,
+    /// 队长机结构化原因（如 team_banned 被踢拉黑），
+    /// 前端据此提示并退出房间态，不靠 hint 文案猜。
+    pub reason: Option<String>,
 }
 
 impl RemoteError {
@@ -21,7 +29,27 @@ impl RemoteError {
         RemoteError {
             status,
             hint: hint.into(),
+            member_token: None,
+            member_id: None,
+            reason: None,
         }
+    }
+    fn with_issued(mut self, token: Option<&str>, member_id: Option<&str>) -> Self {
+        if self.member_token.is_none() {
+            self.member_token = token.filter(|t| !t.is_empty()).map(str::to_string);
+        }
+        if self.member_id.is_none() {
+            self.member_id = member_id.filter(|m| !m.is_empty()).map(str::to_string);
+        }
+        self
+    }
+    /// 队长机错误体 -> RemoteError：reason 原样透传；
+    /// 被踢拉黑回 403（前端识别），其余保持 502 口径。
+    fn from_body(v: &Value, fallback: &str) -> Self {
+        let reason = v.get("reason").and_then(Value::as_str)
+            .filter(|r| !r.is_empty()).map(str::to_string);
+        let status = if reason.as_deref() == Some("team_banned") { 403 } else { 502 };
+        RemoteError { reason, ..RemoteError::new(status, hint_of(v, fallback)) }
     }
 }
 
@@ -129,13 +157,20 @@ fn seq_reset(d: &Value, since: &str) -> bool {
     }
 }
 
-fn join_captain(base: &str, code: &str, member_id: Option<&str>, member_token: Option<&str>) -> Result<Value, RemoteError> {
+/// join 队长机。`member_token_hash` 为成员自生成令牌的
+/// sha256（0.4.12）：新队长机直接存哈希、不回明文，响应
+/// 丢失也不锁死（明文 join 前已落成员机 kv）；旧队长机
+/// 忽略未知字段、照常签发令牌回传，调用方落盘覆盖。
+fn join_captain(base: &str, code: &str, member_id: Option<&str>, member_token: Option<&str>, member_token_hash: Option<&str>) -> Result<Value, RemoteError> {
     let mut join_body = json!({ "code": code });
     if let Some(mid) = member_id.filter(|s| !s.is_empty()) {
         join_body["memberId"] = json!(mid);
     }
     if let Some(t) = member_token.filter(|s| !s.is_empty()) {
         join_body["memberToken"] = json!(t);
+    }
+    if let Some(h) = member_token_hash.filter(|s| !s.is_empty()) {
+        join_body["memberTokenHash"] = json!(h);
     }
     let mut resp = client()?
         .post(format!("{base}/api/team/join"))
@@ -148,10 +183,7 @@ fn join_captain(base: &str, code: &str, member_id: Option<&str>, member_token: O
     let bytes = read_capped(&mut resp, MAX_RESPONSE_BYTES)?;
     let d: Value = serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({}));
     if !ok_flag(&d) {
-        return Err(RemoteError::new(
-            502,
-            hint_of(&d, "加入团队失败，邀请码不对或队长未建房"),
-        ));
+        return Err(RemoteError::from_body(&d, "加入团队失败，邀请码不对或队长未建房"));
     }
     Ok(d)
 }
@@ -165,7 +197,7 @@ pub fn mirror(
     member_id: Option<&str>,
     since: &str,
 ) -> Result<Value, RemoteError> {
-    mirror_wait(captain_url, code, member_id, None, since, 0)
+    mirror_wait(captain_url, code, member_id, None, None, since, 0)
 }
 
 /// pull 鉴权 query（memberId+memberToken 成对才带）。
@@ -192,6 +224,7 @@ pub fn mirror_wait(
     code: &str,
     member_id: Option<&str>,
     member_token: Option<&str>,
+    member_token_hash: Option<&str>,
     since: &str,
     wait_ms: u64,
 ) -> Result<Value, RemoteError> {
@@ -203,6 +236,10 @@ pub fn mirror_wait(
     let since_n: f64 = since.parse().unwrap_or(0.0);
     let since_enc = percent_encode(since);
     let mut join_member: Option<Value> = None;
+    // 本轮 join 新签发的令牌/标识：后续任一步失败都要随
+    // Err 回传（见 RemoteError.member_token），不能丢。
+    let mut issued_token: Option<String> = None;
+    let mut issued_id: Option<String> = None;
     // 生效身份：入参为准，join 新签发的 memberId（入参缺失
     // 时队长机生成）/memberToken 覆盖。每次补 join 后必须
     // 按最新身份重算鉴权 query——原实现 auth_q 只算一次，
@@ -214,7 +251,15 @@ pub fn mirror_wait(
         member_token.filter(|s| !s.is_empty()).map(str::to_string);
     let absorb_join = |joined: &Value,
                            member: &mut Option<String>,
-                           token: &mut Option<String>| {
+                           token: &mut Option<String>,
+                           issued_token: &mut Option<String>,
+                           issued_id: &mut Option<String>| {
+        if let Some(t) = joined.get("memberToken").and_then(Value::as_str) {
+            if !t.is_empty() { *issued_token = Some(t.to_string()); }
+        }
+        if let Some(mid) = joined.get("memberId").and_then(Value::as_str) {
+            if !mid.is_empty() { *issued_id = Some(mid.to_string()); }
+        }
         if let Some(mid) = joined.get("memberId").and_then(Value::as_str) {
             if !mid.is_empty() {
                 *member = Some(mid.to_string());
@@ -227,8 +272,8 @@ pub fn mirror_wait(
         }
     };
     if since_n <= 0.0 {
-        let joined = join_captain(base, code, member_id, member_token)?;
-        absorb_join(&joined, &mut effective_member, &mut effective_token);
+        let joined = join_captain(base, code, member_id, member_token, member_token_hash)?;
+        absorb_join(&joined, &mut effective_member, &mut effective_token, &mut issued_token, &mut issued_id);
         join_member = Some(joined);
     }
     let encoded = percent_encode(code);
@@ -238,21 +283,25 @@ pub fn mirror_wait(
         &format!("{base}/api/team/pull?code={encoded}&since={since_enc}&wait={wait_ms}&light=1{auth_q}"),
         pull_timeout,
     )
-    .map_err(|e| RemoteError::new(500, e.hint))?;
+    .map_err(|e| RemoteError::new(500, e.hint)
+        .with_issued(issued_token.as_deref(), issued_id.as_deref()))?;
     if !ok_flag(&d) && since_n > 0.0 {
         // 队长重启/房间重建后成员表可能没我：补 join 后全量重拉
-        let joined = join_captain(base, code, member_id, member_token)?;
-        absorb_join(&joined, &mut effective_member, &mut effective_token);
+        let joined = join_captain(base, code, member_id, member_token, member_token_hash)
+            .map_err(|e| e.with_issued(issued_token.as_deref(), issued_id.as_deref()))?;
+        absorb_join(&joined, &mut effective_member, &mut effective_token, &mut issued_token, &mut issued_id);
         join_member = Some(joined);
         let auth_q = auth_query(effective_member.as_deref(), effective_token.as_deref());
         d = get_json_timeout(
             &format!("{base}/api/team/pull?code={encoded}&since=0&wait=0&light=1{auth_q}"),
             Duration::from_secs(10),
         )
-        .map_err(|e| RemoteError::new(500, e.hint))?;
+        .map_err(|e| RemoteError::new(500, e.hint)
+            .with_issued(issued_token.as_deref(), issued_id.as_deref()))?;
     }
     if !ok_flag(&d) {
-        return Err(RemoteError::new(502, hint_of(&d, "队长机同步失败")));
+        return Err(RemoteError::from_body(&d, "队长机同步失败")
+            .with_issued(issued_token.as_deref(), issued_id.as_deref()));
     }
     // pull 不验成员：队长恢复旧状态/落盘失败重启后成员表里
     // 可能没我，pull 照样成功但后续 push 全被拒「不在团队」，
@@ -264,8 +313,9 @@ pub fn mirror_wait(
             .and_then(Value::as_array)
             .map(|a| a.iter().any(|m| m.as_str() == Some(mid.as_str())));
         if listed == Some(false) {
-            let joined = join_captain(base, code, Some(&mid), effective_token.as_deref())?;
-            absorb_join(&joined, &mut effective_member, &mut effective_token);
+            let joined = join_captain(base, code, Some(&mid), effective_token.as_deref(), member_token_hash)
+                .map_err(|e| e.with_issued(issued_token.as_deref(), issued_id.as_deref()))?;
+            absorb_join(&joined, &mut effective_member, &mut effective_token, &mut issued_token, &mut issued_id);
             join_member = Some(joined);
             let auth_q = auth_query(effective_member.as_deref(), effective_token.as_deref());
             if let Ok(d1) = get_json(&format!(
@@ -314,6 +364,7 @@ pub fn push_remote(
     code: &str,
     member_id: &str,
     member_token: Option<&str>,
+    member_token_hash: Option<&str>,
     kind: &str,
     payload_json: &str,
     client_event_id: Option<&str>,
@@ -354,20 +405,24 @@ pub fn push_remote(
         // 队长恢复旧状态/重启丢了我的成员记录：补 join 后
         // 原样重发一次（clientEventId 不变，队长侧幂等去重，
         // 不会重复入列），不用队员手动退出重加。
-        let joined = join_captain(base, code, Some(member_id), member_token)?;
-        if let Some(t) = joined.get("memberToken").and_then(Value::as_str) {
+        let joined = join_captain(base, code, Some(member_id), member_token, member_token_hash)?;
+        let issued = joined.get("memberToken").and_then(Value::as_str)
+            .filter(|t| !t.is_empty()).map(str::to_string);
+        if let Some(t) = issued.as_deref() {
             body["memberToken"] = json!(t);
         }
-        d = send(&body)?;
+        // 重发失败（网络/队长机拒）也要把新令牌随 Err 回传落盘
+        d = send(&body).map_err(|e| e.with_issued(issued.as_deref(), Some(member_id)))?;
+        if !ok_flag(&d) {
+            return Err(RemoteError::from_body(&d, "发送到队长机失败，确认同一 WiFi 且队长已建房")
+                .with_issued(issued.as_deref(), Some(member_id)));
+        }
         if let Some(t) = joined.get("memberToken") {
             if let Some(obj) = d.as_object_mut() { obj.insert("memberToken".into(), t.clone()); }
         }
     }
     if !ok_flag(&d) {
-        return Err(RemoteError::new(
-            502,
-            hint_of(&d, "发送到队长机失败，确认同一 WiFi 且队长已建房"),
-        ));
+        return Err(RemoteError::from_body(&d, "发送到队长机失败，确认同一 WiFi 且队长已建房"));
     }
     Ok(d)
 }
@@ -489,7 +544,6 @@ mod tests {
                 reader.read_line(&mut first).unwrap();
                 let path = first.split_whitespace().nth(1).unwrap_or("").to_string();
                 assert!(path.starts_with(want_path), "want {want_path} got {path}");
-                seen2.lock().unwrap().push(path);
                 let mut len = 0usize;
                 loop {
                     let mut line = String::new();
@@ -501,10 +555,13 @@ mod tests {
                         len = v.trim().parse().unwrap_or(0);
                     }
                 }
+                let mut req_body = String::new();
                 if len > 0 {
                     let mut buf = vec![0u8; len];
                     reader.read_exact(&mut buf).unwrap();
+                    req_body = String::from_utf8_lossy(&buf).to_string();
                 }
+                seen2.lock().unwrap().push(format!("{path}\n{req_body}"));
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
                     body.len(),
@@ -534,7 +591,7 @@ mod tests {
                 r#"{"ok":true,"seq":6,"members":["m2","m1"],"events":[{"seq":6,"type":"join","memberId":"m1"}]}"#,
             ),
         ]);
-        let out = mirror_wait(&base, "123456", Some("m1"), None, "5", 0).unwrap();
+        let out = mirror_wait(&base, "123456", Some("m1"), None, None, "5", 0).unwrap();
         assert_eq!(out["members"].as_array().unwrap().len(), 2);
         assert_eq!(out["seq"], 6);
         assert_eq!(seen.lock().unwrap().len(), 3);
@@ -558,7 +615,7 @@ mod tests {
                 r#"{"ok":true,"seq":6,"members":["m2","m1"],"events":[]}"#,
             ),
         ]);
-        let out = mirror_wait(&base, "123456", Some("m1"), Some("old-token"), "5", 0).unwrap();
+        let out = mirror_wait(&base, "123456", Some("m1"), Some("old-token"), None, "5", 0).unwrap();
         assert_eq!(out["memberToken"], "new-token");
         let paths = seen.lock().unwrap();
         assert!(paths[0].contains("memberToken=old-token"), "{}", paths[0]);
@@ -579,11 +636,66 @@ mod tests {
                 r#"{"ok":true,"seq":1,"members":["m-new"],"events":[]}"#,
             ),
         ]);
-        let out = mirror_wait(&base, "123456", None, None, "0", 0).unwrap();
+        let out = mirror_wait(&base, "123456", None, None, None, "0", 0).unwrap();
         assert_eq!(out["memberId"], "m-new");
         let paths = seen.lock().unwrap();
         assert!(paths[1].contains("memberId=m-new"), "{}", paths[1]);
         assert!(paths[1].contains("memberToken=tok-1"), "{}", paths[1]);
+    }
+
+    #[test]
+    fn mirror_error_carries_newly_issued_token() {
+        // join 签发新令牌后 pull 失败：Err 必须回传令牌，
+        // 调用方落盘后重试才不会被旧哈希锁死（0.4.12）
+        let (base, _seen) = mock_captain(vec![
+            ("/api/team/join", r#"{"ok":true,"memberId":"m1","memberToken":"tok-new","members":["m1"],"seq":1}"#),
+            ("/api/team/pull", r#"{"ok":false,"hint":"房间不存在"}"#),
+        ]);
+        let err = mirror_wait(&base, "123456", Some("m1"), None, None, "0", 0).unwrap_err();
+        assert_eq!(err.member_token.as_deref(), Some("tok-new"));
+        assert_eq!(err.member_id.as_deref(), Some("m1"));
+    }
+
+    #[test]
+    fn mirror_banned_reason_and_status_propagate() {
+        let (base, _seen) = mock_captain(vec![
+            ("/api/team/join", r#"{"ok":false,"reason":"team_banned","hint":"你已被队长移出这个团队，不能再加入"}"#),
+        ]);
+        let err = mirror_wait(&base, "123456", Some("m1"), None, None, "0", 0).unwrap_err();
+        assert_eq!(err.status, 403);
+        assert_eq!(err.reason.as_deref(), Some("team_banned"));
+    }
+
+    #[test]
+    fn push_remote_error_carries_rejoin_token() {
+        // 不在团队 -> 补 join 发新令牌 -> 重发仍失败：
+        // Err 回传新令牌，落盘后下次 push 带对令牌
+        let (base, _seen) = mock_captain(vec![
+            ("/api/team/push", r#"{"ok":false,"hint":"你还不在这个团队里，先凭邀请码加入再发送"}"#),
+            ("/api/team/join", r#"{"ok":true,"memberId":"m1","memberToken":"tok-2","members":["m1"],"seq":1}"#),
+            ("/api/team/push", r#"{"ok":false,"hint":"房间已解散"}"#),
+        ]);
+        let err = push_remote(&base, "123456", "m1", None, None, "chat",
+            r#"{"id":"c1","text":"hi"}"#, Some("c1")).unwrap_err();
+        assert_eq!(err.member_token.as_deref(), Some("tok-2"));
+        assert_eq!(err.member_id.as_deref(), Some("m1"));
+    }
+
+    #[test]
+    fn mirror_sends_self_generated_token_hash() {
+        // 自生成令牌：join 只送哈希，新队长机不回明文也
+        // 能 pull（明文在成员机本地，响应丢失不锁死）
+        let hash = "a".repeat(64);
+        let (base, seen) = mock_captain(vec![
+            ("/api/team/join", r#"{"ok":true,"memberId":"m1","members":["m1"],"seq":1}"#),
+            ("/api/team/pull", r#"{"ok":true,"seq":1,"members":["m1"],"events":[]}"#),
+        ]);
+        let out = mirror_wait(&base, "123456", Some("m1"), Some("tok-self"),
+            Some(&hash), "0", 0).unwrap();
+        assert!(out.get("memberToken").is_none());
+        let seen = seen.lock().unwrap();
+        assert!(seen[0].contains(&format!(r#""memberTokenHash":"{hash}""#)), "{}", seen[0]);
+        assert!(seen[1].contains("memberToken=tok-self"), "{}", seen[1]);
     }
 
     #[test]
@@ -597,6 +709,7 @@ mod tests {
             "http://127.0.0.1:1",
             "123456",
             "m1",
+            None,
             None,
             "subtask",
             "{not json",
@@ -640,6 +753,7 @@ mod tests {
             &base,
             "123456",
             "m1",
+            None,
             None,
             "chat",
             r#"{"id":"c1","text":"hi"}"#,

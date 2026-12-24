@@ -2,6 +2,7 @@
 // 文件只收当前对话（含子对话）交付的产物：助手消息提到的路径 +
 // 工作区里本对话期间新产生的文件。对话底部展示，右栏「文件」同源。
 import { useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import * as api from '../lib/api';
 import { fmtSize } from '../lib/compose';
 import {
@@ -33,7 +34,11 @@ export function useDeliverables(): Deliverable[] {
       const fresh = d.files
         .filter((f) => !f.dir && f.mtime >= created - 60_000)
         .map((f) => ({
-          path: f.name, name: f.name,
+          // path 必须带目录：只写裸文件名会去工作区根目录读同名
+          // 另一文件（或读不到），workPath 非根时全错（0.4.12）
+          path: workPath
+            ? `${workPath.replace(/[/\\]+$/, '')}/${f.name}` : f.name,
+          name: f.name,
           desc: '本对话期间产生的文件', size: f.size, mtime: f.mtime,
         }));
       setExtra(fresh);
@@ -58,7 +63,8 @@ const TEXT_EXTS = ['txt', 'md', 'markdown', 'json', 'csv', 'log', 'xml',
   'py', 'rs', 'go', 'java', 'c', 'h', 'cpp', 'sh', 'sql', 'vue', 'php', 'rb'];
 const IMG_EXTS = ['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'svg', 'ico'];
 const extOf = (name: string) =>
-  name.split('.').pop()?.toLowerCase() ?? '';
+  /\.tar\.gz$/i.test(name) ? 'tar.gz'
+    : name.split('.').pop()?.toLowerCase() ?? '';
 
 interface ZipEntry { name: string; size: number; packed: number }
 interface Viewer { name: string; kind: 'image' | 'text' | 'frame' | 'doc' | 'video' | 'audio' | 'archive'; src: string; blob?: Blob; entries?: ZipEntry[]; icon?: string; stamp: number; truncated?: boolean }
@@ -115,6 +121,26 @@ async function loadDocViewer() {
   return m.DocViewer;
 }
 
+// 文本预览按字节解码：UTF-8 严格解码失败回退 GBK（中文 Windows
+// 记事本存的 .txt/.log 多是 GBK，服务端按 UTF-8 读会满屏 �）。
+// 字节回读失败（超限等）再退回服务端文本读，不让预览直接挂。
+async function readTextDecoded(path: string, size?: number): Promise<string> {
+  if (size === 0) return '';
+  try {
+    const url = await api.readFileDataUrl(path);
+    const buf = await (await fetch(url)).arrayBuffer();
+    try {
+      return new TextDecoder('utf-8', { fatal: true }).decode(buf)
+        .replace(/^\uFEFF/, '');
+    } catch {
+      return new TextDecoder('gbk').decode(buf).replace(/^\uFEFF/, '');
+    }
+  } catch {
+    const d = await api.readFile(path);
+    return d.content;
+  }
+}
+
 export function DeliverableCard({ file, onMention }: {
   file: Deliverable;
   onMention?: (relPath: string) => void;
@@ -140,20 +166,36 @@ export function DeliverableCard({ file, onMention }: {
   const sigRef = useRef('');
   const [stale, setStale] = useState(false);
   viewerRef.current = viewer;
+  // 加载竞态 token（0.4.12）：每次新加载/关闭递增，旧加载的
+  // await 回来后 token 不符就丢弃——否则关掉预览后旧结果又把
+  // 窗口弹回来，或慢的旧刷新盖掉新的内容。
+  const loadTokenRef = useRef(0);
+  const loadingRef = useRef<'manual' | 'silent' | null>(null);
+  const closeViewer = () => {
+    loadTokenRef.current += 1;
+    loadingRef.current = null;
+    if (viewerRef.current?.icon) URL.revokeObjectURL(viewerRef.current.icon);
+    setStale(false);
+    setViewer(null);
+  };
 
   // 预览 Esc 关闭（与其它弹窗一致；审计 0.4.8 后小修）
   useEffect(() => {
     if (!viewer) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        if (viewer.icon) URL.revokeObjectURL(viewer.icon);
-        setViewer(null);
-      }
+      if (e.key === 'Escape') closeViewer();
     };
     document.addEventListener('keydown', onKey);
     return () => document.removeEventListener('keydown', onKey);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [viewer]);
 
+  useEffect(() => () => {
+    loadTokenRef.current += 1;
+    if (viewerRef.current?.icon) {
+      URL.revokeObjectURL(viewerRef.current.icon);
+    }
+  }, []);
   useEffect(() => {
     if (!menu) return;
     const close = (e: MouseEvent) => {
@@ -176,53 +218,93 @@ export function DeliverableCard({ file, onMention }: {
     } catch { return ''; }
   };
   const loadViewer = async (silent = false) => {
-    const ext = extOf(file.name); const stamp = Date.now();
-    if (silent) {
-      // 未变不重读：先查 mtime/size 签名；音视频/文档/网页/压缩包
-      // 自动重绘会重置播放/页码，只提示已更新、手动刷新
-      const sig = await fileSig();
-      if (sig && sig === sigRef.current) return;
-      const kind = viewerRef.current?.kind;
-      if (kind && !['text', 'image'].includes(kind)) { setStale(true); return; }
-      if (sig) sigRef.current = sig;
-    } else {
-      setStale(false);
-      sigRef.current = await fileSig();
-    }
-    if (ARCHIVE_EXTS.includes(ext)) {
-      const url = await api.readFileDataUrl(file.path);
-      const buf = await (await fetch(url)).arrayBuffer();
-      const { entries, iconAt } = parseZip(buf);
-      setViewer({ name: file.name, kind: 'archive', src: '', entries,
-        icon: await zipIcon(buf, iconAt), stamp });
-    } else if (DOC_EXTS.includes(ext)) {
-      const url = await api.readFileDataUrl(file.path);
-      const blob = await (await fetch(url)).blob();
-      setViewer({ name: file.name, kind: 'doc', src: url,
-        blob: new File([blob], file.name), stamp });
-    } else if (VIDEO_EXTS.includes(ext)) {
-      setViewer({ name: file.name, kind: 'video', stamp,
-        src: await api.readFileDataUrl(file.path) });
-    } else if (AUDIO_EXTS.includes(ext)) {
-      setViewer({ name: file.name, kind: 'audio', stamp,
-        src: await api.readFileDataUrl(file.path) });
-    } else if (IMG_EXTS.includes(ext)) {
-      setViewer({ name: file.name, kind: 'image', stamp,
-        src: await api.readFileDataUrl(file.path) });
-    } else if (ext === 'html' || ext === 'htm') {
-      setViewer({ name: file.name, kind: 'frame', stamp,
-        src: await api.readFileDataUrl(file.path) });
-    } else if (TEXT_EXTS.includes(ext) || !ext) {
-      const d = await api.readFile(file.path);
-      const src = d.content.slice(0, 400_000);
-      if (!silent || viewerRef.current?.src !== src) {
-        setViewer({ name: file.name, kind: 'text', src, stamp,
-          truncated: d.content.length > src.length });
+    // 手动加载进行中时静默轮询不插队（会把手动结果作废）；
+    // 手动刷新则递增 token 作废在途的静默加载。
+    if (silent && loadingRef.current) return;
+    const token = ++loadTokenRef.current;
+    loadingRef.current = silent ? 'silent' : 'manual';
+    const alive = () => token === loadTokenRef.current;
+    try {
+      const ext = extOf(file.name); const stamp = Date.now();
+      // 签名只在读成功后记：旧版读之前就记，AI 写一半读
+      // 失败后签名已更新，之后每轮都判「未变」不再重试，
+      // 预览永远停在旧版且不提示。
+      let pendingSig = '';
+      if (silent) {
+        // 未变不重读：先查 mtime/size 签名；音视频/文档/网页/压缩包
+        // 自动重绘会重置播放/页码，只提示已更新、手动刷新
+        const sig = await fileSig();
+        if (!alive()) return;
+        if (sig && sig === sigRef.current) return;
+        const kind = viewerRef.current?.kind;
+        if (kind && !['text', 'image'].includes(kind)) { setStale(true); return; }
+        pendingSig = sig;
+      } else {
+        pendingSig = await fileSig();
+        if (!alive()) return;
       }
-    } else if (!silent) {
-      s.showNotice(`「${file.name}」是二进制文件，软件内看不了原文；用「下载到本机」后以对应程序打开`);
+      const commitSig = () => {
+        if (pendingSig) sigRef.current = pendingSig;
+        setStale(false);
+      };
+      if (ARCHIVE_EXTS.includes(ext)) {
+        const url = await api.readFileDataUrl(file.path);
+        const buf = await (await fetch(url)).arrayBuffer();
+        const { entries, iconAt } = parseZip(buf);
+        const icon = await zipIcon(buf, iconAt);
+        if (!alive()) { if (icon) URL.revokeObjectURL(icon); return; }
+        // 刷新替换预览时回收旧图标 objectURL，旧版每次
+        // 刷新泄漏一个 Blob URL，长时间实时观看累积。
+        if (viewerRef.current?.icon) {
+          URL.revokeObjectURL(viewerRef.current.icon);
+        }
+        setViewer({ name: file.name, kind: 'archive', src: '', entries,
+          icon, stamp });
+      } else if (DOC_EXTS.includes(ext)) {
+        const url = await api.readFileDataUrl(file.path);
+        const blob = await (await fetch(url)).blob();
+        if (!alive()) return;
+        setViewer({ name: file.name, kind: 'doc', src: url,
+          blob: new File([blob], file.name), stamp });
+      } else if (VIDEO_EXTS.includes(ext)) {
+        const src = await api.readFileDataUrl(file.path);
+        if (!alive()) return;
+        setViewer({ name: file.name, kind: 'video', stamp, src });
+      } else if (AUDIO_EXTS.includes(ext)) {
+        const src = await api.readFileDataUrl(file.path);
+        if (!alive()) return;
+        setViewer({ name: file.name, kind: 'audio', stamp, src });
+      } else if (IMG_EXTS.includes(ext)) {
+        const src = await api.readFileDataUrl(file.path);
+        if (!alive()) return;
+        setViewer({ name: file.name, kind: 'image', stamp, src });
+      } else if (ext === 'html' || ext === 'htm') {
+        const src = await api.readFileDataUrl(file.path);
+        if (!alive()) return;
+        setViewer({ name: file.name, kind: 'frame', stamp, src });
+      } else if (TEXT_EXTS.includes(ext) || !ext) {
+        const content = await readTextDecoded(file.path, file.size);
+        if (!alive()) return;
+        const src = content.slice(0, 400_000);
+        if (!silent || viewerRef.current?.src !== src) {
+          setViewer({ name: file.name, kind: 'text', src, stamp,
+            truncated: content.length > src.length });
+        }
+      } else if (!silent) {
+        s.showNotice(`「${file.name}」是二进制文件，软件内看不了原文；用「下载到本机」后以对应程序打开`);
+      }
+      if (!alive()) return;
+      commitSig();
+      setLiveAt(new Date().toLocaleTimeString('zh-CN', { hour12: false }));
+    } finally {
+      if (alive()) loadingRef.current = null;
     }
-    setLiveAt(new Date().toLocaleTimeString('zh-CN', { hour12: false }));
+  };
+  // 手动刷新走带错误提示的入口，不裸 void 吞掉失败（0.4.12）
+  const refreshViewer = () => {
+    loadViewer().catch((e) => {
+      s.showNotice(`「${file.name}」刷新失败：${errText(e)}`);
+    });
   };
   useEffect(() => {
     if (!viewer || !live) return;
@@ -246,18 +328,12 @@ export function DeliverableCard({ file, onMention }: {
     if (busy) return;
     setBusy(true);
     try {
-      const ext = extOf(file.name);
       if (way === 'view') { await loadViewer(); }
       else {
-        // 下载：二进制走 base64 回读转 Blob，文本直接读
-        let blob: Blob;
-        if (TEXT_EXTS.includes(ext)) {
-          const d = await api.readFile(file.path);
-          blob = new Blob([d.content], { type: 'text/plain;charset=utf-8' });
-        } else {
-          const url = await api.readFileDataUrl(file.path);
-          blob = await (await fetch(url)).blob();
-        }
+        // 下载一律走二进制原样保存：文本旧版经服务端 UTF-8 读
+        // 再写回，GBK 原文件会被转码/丢字（0.4.12）
+        const url = await api.readFileDataUrl(file.path);
+        const blob = await (await fetch(url)).blob();
         const a = document.createElement('a');
         a.href = URL.createObjectURL(blob);
         a.download = file.name;
@@ -301,7 +377,10 @@ export function DeliverableCard({ file, onMention }: {
           </span>
         )}
       </span>
-      {viewer && (
+      {/* Portal 到 body（仿 McSelect）：viewer 是 fixed 70vw/70vh，
+          但祖先带 backdrop-filter/transform 时 fixed 的包含块变成
+          祖先，预览被困在卡片/栏里裁剪（0.4.12 P0） */}
+      {viewer && createPortal(
         <div className={`deliver-viewer${full ? ' full' : ''}`} role="dialog" aria-label={viewer.name}>
           <div className="deliver-viewer-bar">
             <b title={viewer.name}>{viewer.name}</b>
@@ -312,18 +391,24 @@ export function DeliverableCard({ file, onMention }: {
               <button type="button" title="放大" disabled={!['image', 'text', 'doc'].includes(viewer.kind)} onClick={() => setZoom((z) => Math.min(3, +(z + .15).toFixed(2)))}>＋</button>
               <button type="button" className={live ? 'on' : ''} title="AI 改文件后预览自动刷新"
                 onClick={() => setLive((v) => !v)}>实时</button>
-              <button type="button" title="立即刷新" onClick={() => void loadViewer()}>刷新</button>
+              <button type="button" title="立即刷新" onClick={refreshViewer}>刷新</button>
               <button type="button" title="下载到本机" onClick={() => void open('download')}>下载</button>
               <button type="button" title={full ? '回到 70% 窗口' : '放大到全屏'}
                 onClick={() => setFull((v) => !v)}>{full ? '70%' : '全屏'}</button>
             </span>
             <button type="button" aria-label="关闭查看"
-              onClick={() => { if (viewer.icon) URL.revokeObjectURL(viewer.icon); setViewer(null); }}>{IconClose}</button>
+              onClick={closeViewer}>{IconClose}</button>
           </div>
           <div className="pv-scroll">
           {viewer.kind === 'image' && (
+            // 尺寸缩放而非 transform：放大后占位真变大，
+            // pv-scroll 能滚到图片每一处（transform 放大
+            // 不扩滚动区，边缘永远滚不到，0.4.12）
             <img className="preview-img" src={viewer.src} alt={viewer.name}
-              style={{ transform: `scale(${zoom})`, transformOrigin: 'top center' }} />
+              style={zoom === 1 ? undefined : {
+                width: `${zoom * 100}%`,
+                maxWidth: zoom > 1 ? 'none' : '100%',
+              }} />
           )}
           {viewer.kind === 'frame' && (
             <iframe title={viewer.name} src={viewer.src}
@@ -364,7 +449,8 @@ export function DeliverableCard({ file, onMention }: {
             </div>
           )}
           </div>
-        </div>
+        </div>,
+        document.body,
       )}
     </div>
   );

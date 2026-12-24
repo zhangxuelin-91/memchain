@@ -495,6 +495,147 @@ pub(crate) fn extract_pairs(body: &str) -> Vec<AttrValue> {
         }
         i = matched_end.unwrap_or(i + 1);
     }
+    // 3) 无系词的实体槽位（审计 0.4.12）：「负责人陈晓峰」
+    // 「会议地点定在报告厅」没有是/冒号，上面两条抽不到，
+    // 近重复去重与记错本都认不出负责人/地点变更，更新被吞。
+    // 定向认人/地点槽位，值清洗掉动词尾巴，宁缺勿错组。
+    fn clean_person(raw: &str) -> Option<String> {
+        const VERB_HEAD: &[&str] = &[
+            "推进", "确认", "负责", "担任", "牵头", "主持", "统一", "汇总", "审核",
+            "已经", "正在", "需要", "可以", "应该", "必须", "主要", "具体", "相关",
+            "全面", "整体", "共同", "分别", "各自", "按原", "按计", "记录", "整理",
+            "安排", "部署", "落实", "执行", "跟进", "对接", "协调", "汇报", "介绍",
+            "取消", "停止", "暂停", "改为", "改成", "不是", "尚未", "还没", "暂定",
+            "待定", "另行", "重新", "再次", "正式", "大家", "我们", "他们", "自己",
+            "项目", "计划", "团队", "部门", "成员", "老师", "学生", "工作", "任务",
+        ];
+        let mut name: String = raw
+            .chars()
+            .take_while(|c| ('\u{4e00}'..='\u{9fff}').contains(c) && !"和与及的了是为在把被让给对从到".contains(*c))
+            .take(4)
+            .collect();
+        if VERB_HEAD.iter().any(|v| name.starts_with(v)) {
+            return None;
+        }
+        for tail in ["负责", "担任", "牵头", "主持", "推进", "确认", "负", "推"] {
+            if name.ends_with(tail) && js_len(&name) > js_len(tail) + 1 {
+                name = name[..name.len() - tail.len()].to_string();
+                break;
+            }
+        }
+        if (2..=4).contains(&js_len(&name)) {
+            Some(name)
+        } else {
+            None
+        }
+    }
+    let push_pair = |pairs: &mut Vec<AttrValue>, attr: &str, value: String| {
+        if value.is_empty() {
+            return;
+        }
+        let subject = subject_of(body, attr);
+        if !pairs
+            .iter()
+            .any(|p| p.attr == attr && p.value == value && p.subject == subject)
+        {
+            pairs.push(AttrValue {
+                subject,
+                attr: attr.to_string(),
+                value,
+            });
+        }
+    };
+    for attr in ["负责人", "主理人", "牵头人"] {
+        let mut rest = body;
+        while let Some(at) = rest.find(attr) {
+            let after = &rest[at + attr.len()..];
+            let after = ["改为", "改成", "更新为", "是", "为", "：", ":"]
+                .iter()
+                .find_map(|p| after.strip_prefix(p))
+                .unwrap_or(after);
+            if let Some(name) = clean_person(after) {
+                push_pair(&mut pairs, attr, name);
+            }
+            rest = &rest[at + attr.len()..];
+        }
+    }
+    // 「由X负责/担任/牵头」与「X担任负责人」
+    for verb in ["负责", "担任", "牵头", "主持"] {
+        for (at, _) in body.match_indices(verb) {
+            let before: String = body[..at]
+                .chars()
+                .rev()
+                .take_while(|c| ('\u{4e00}'..='\u{9fff}').contains(c))
+                .take(6)
+                .collect::<String>()
+                .chars()
+                .rev()
+                .collect();
+            if let Some(pos) = before.rfind('由') {
+                if let Some(name) = clean_person(&before[pos + '由'.len_utf8()..]) {
+                    if js_len(&name) <= 3 {
+                        push_pair(&mut pairs, "负责人", name);
+                    }
+                }
+            }
+        }
+    }
+    for (at, _) in body.match_indices("担任负责人") {
+        let before: String = body[..at]
+            .chars()
+            .rev()
+            .take_while(|c| ('\u{4e00}'..='\u{9fff}').contains(c))
+            .take(3)
+            .collect::<String>()
+            .chars()
+            .rev()
+            .collect();
+        if let Some(name) = clean_person(&before) {
+            push_pair(&mut pairs, "负责人", name);
+        }
+    }
+    // 地点槽位：会议地点定在X / 地点设在X / 会议安排在X
+    for (marker, attr) in [
+        ("会议地点", "会议地点"),
+        ("开会地点", "会议地点"),
+        ("会议场所", "会议地点"),
+        ("地点", "地点"),
+        ("地址", "地点"),
+        ("场所", "地点"),
+        ("会议", "地点"),
+        ("活动", "地点"),
+        ("考试", "地点"),
+    ] {
+        let mut rest = body;
+        while let Some(at) = rest.find(marker) {
+            let after = &rest[at + marker.len()..];
+            // 会议/活动/考试只认「定在」类（会议是周五不是地点）
+            let prefixes: &[&str] = if ["会议", "活动", "考试"].contains(&marker) {
+                &["定在", "设在", "安排在", "位于", "改在"]
+            } else {
+                &["定在", "设在", "安排在", "位于", "改在", "改为", "定为", "是", "为", "：", ":"]
+            };
+            if let Some(val) = prefixes.iter().find_map(|p| after.strip_prefix(p)) {
+                let mut value: String = val
+                    .chars()
+                    .take_while(|c| is_value_char(*c))
+                    .take(16)
+                    .collect();
+                for tail in ["举行", "召开", "进行", "开始", "举办", "的", "了"] {
+                    if let Some(pos) = value.find(tail) {
+                        if pos > 0 {
+                            value.truncate(pos);
+                            break;
+                        }
+                    }
+                }
+                if js_len(&value) >= 2 {
+                    push_pair(&mut pairs, attr, value);
+                }
+            }
+            rest = &rest[at + marker.len()..];
+        }
+    }
     pairs
 }
 

@@ -109,6 +109,25 @@ impl TeamRooms {
         self.rooms.get(code).map(|r| r.members.len()).unwrap_or(0)
     }
 
+    /// 撤销一个房间（队长退出/建新房淘汰旧房）：整房删除，
+    /// 成员再凭旧邀请码 join/pull 只会得到房间不存在，
+    /// 不再留永不删除的旧房把全量落盘越撑越大（0.4.12）。
+    pub fn remove_room(&mut self, code: &str) -> bool {
+        self.rooms.remove(code).is_some()
+    }
+
+    /// 只保留当前房、淘汰其余全部旧房，回淘汰数。keep
+    /// 不在册时不动任何房间（转让迁移/指针损坏时误传
+    /// 旧码不能把真房全删）。
+    pub fn retain_room(&mut self, keep: &str) -> usize {
+        if !self.rooms.contains_key(keep) {
+            return 0;
+        }
+        let before = self.rooms.len();
+        self.rooms.retain(|code, _| code == keep);
+        before - self.rooms.len()
+    }
+
     pub fn remove_member(&mut self, code: &str, member_id: &str) -> bool {
         if let Some(r) = self.rooms.get_mut(code) {
             let before = r.members.len();
@@ -495,6 +514,27 @@ mod tests {
         let code2 = rooms.create(42, 2_000);
         assert_ne!(code, code2);
         assert_eq!(rooms.room_count(), 2);
+    }
+
+    #[test]
+    fn retain_room_evicts_old_rooms_only() {
+        let mut rooms = TeamRooms::new();
+        let old1 = rooms.create(41, 1_000);
+        let old2 = rooms.create(42, 1_100);
+        let cur = rooms.create(43, 1_200);
+        rooms.join(&cur, "m1", 1_300).unwrap();
+        // keep 不在册：不误删任何房间（转让迁移误传旧码兜底）
+        assert_eq!(rooms.retain_room("000000"), 0);
+        assert_eq!(rooms.room_count(), 3);
+        assert_eq!(rooms.retain_room(&cur), 2);
+        assert_eq!(rooms.room_count(), 1);
+        assert!(rooms.pull(&old1, 0.0).is_none());
+        assert!(rooms.pull(&old2, 0.0).is_none());
+        assert_eq!(rooms.pull(&cur, 0.0).unwrap().members, vec!["m1".to_string()]);
+        // 队长退出撤销当前房
+        assert!(rooms.remove_room(&cur));
+        assert!(!rooms.remove_room(&cur));
+        assert_eq!(rooms.room_count(), 0);
     }
 
     #[test]

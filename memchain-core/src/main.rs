@@ -1007,7 +1007,28 @@ fn handle_memory_extract(req: &Json) -> Json {
             }
         })
         .collect();
-    let nodes = memchain_memory::extract_nodes(&msgs, &existing_bodies, memchain_storage::now_ms());
+    // sidecar 路径可带抑制集（墓碑哈希/记错 wrong），缺失按空
+    let suppressed: HashSet<String> = match pick(req, &body, "suppressedHashes") {
+        Some(Json::Arr(items)) => items
+            .iter()
+            .filter_map(|v| v.as_str().map(|x| x.to_string()))
+            .collect(),
+        _ => HashSet::new(),
+    };
+    let wrong_bodies: Vec<String> = match pick(req, &body, "wrongBodies") {
+        Some(Json::Arr(items)) => items
+            .iter()
+            .filter_map(|v| v.as_str().map(|x| x.to_string()))
+            .collect(),
+        _ => Vec::new(),
+    };
+    let nodes = memchain_memory::extract_nodes_suppressed(
+        &msgs,
+        &existing_bodies,
+        memchain_storage::now_ms(),
+        &suppressed,
+        &wrong_bodies,
+    );
     ok(vec![
         ("engine".into(), Json::Str("rust".into())),
         (
@@ -1289,6 +1310,62 @@ fn mistake_to_json(m: &StoreMistake) -> Json {
     ])
 }
 
+/// 记忆墓碑（0.4.12）：编辑/删除/记错时把原总结与被删句的
+/// norm 哈希存 kv（只存哈希不存原文，无需改表），提炼时
+/// 跳过，防删掉/改掉的记忆被全量重提炼复活。按会话隔离，
+/// 无会话归属的全局生效；上限 2000 条滚动保留最新。
+const TOMBSTONE_KV: &str = "memory-tombstones";
+
+fn add_tombstones(store: &Store, session_id: Option<&str>, texts: &[&str]) {
+    let mut rows: Vec<Json> = match store.kv_get(TOMBSTONE_KV) {
+        Ok(Some(raw)) => match Parser::parse(&raw) {
+            Ok(Json::Arr(items)) => items,
+            _ => Vec::new(),
+        },
+        _ => Vec::new(),
+    };
+    let sid = session_id.unwrap_or("");
+    let now = memchain_storage::now_ms();
+    for text in texts {
+        if text.trim().is_empty() {
+            continue;
+        }
+        let h = memchain_memory::tombstone_hash(text);
+        if rows.iter().any(|r| {
+            r.get("h").and_then(|v| v.as_str()) == Some(h.as_str())
+                && r.get("s").and_then(|v| v.as_str()) == Some(sid)
+        }) {
+            continue;
+        }
+        rows.push(Json::Obj(vec![
+            ("h".into(), Json::Str(h)),
+            ("s".into(), Json::Str(sid.to_string())),
+            ("t".into(), Json::Num(now.to_string())),
+        ]));
+    }
+    if rows.len() > 2000 {
+        rows.drain(..rows.len() - 2000);
+    }
+    let _ = store.kv_set(TOMBSTONE_KV, &Json::Arr(rows).to_line());
+}
+
+fn load_tombstone_hashes(store: &Store, session_id: &str) -> HashSet<String> {
+    let mut out = HashSet::new();
+    if let Ok(Some(raw)) = store.kv_get(TOMBSTONE_KV) {
+        if let Ok(Json::Arr(items)) = Parser::parse(&raw) {
+            for r in &items {
+                let sid = r.get("s").and_then(|v| v.as_str()).unwrap_or("");
+                if sid.is_empty() || sid == session_id {
+                    if let Some(h) = r.get("h").and_then(|v| v.as_str()) {
+                        out.insert(h.to_string());
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 /// 记错入本（sidecar recordMistake 口径）：trim、空/等价不记、重复不记。
 fn record_mistake(
     store: &Store,
@@ -1313,8 +1390,19 @@ fn record_mistake(
         created: memchain_storage::now_ms(),
     };
     match store.record_mistake(&row) {
-        Ok(true) => Ok(Some(row)),
-        Ok(false) => Ok(None),
+        Ok(true) => {
+            // wrong 原文与逐句记墓碑，提炼不再复活错误说法
+            let sentences = split_sentences(&row.wrong);
+            let mut texts: Vec<&str> = vec![row.wrong.as_str()];
+            texts.extend(sentences.iter().map(|x| x.as_str()));
+            add_tombstones(store, row.session_id.as_deref(), &texts);
+            Ok(Some(row))
+        }
+        Ok(false) => {
+            // 重复记错也补墓碑（旧行可能建于墓碑机制之前）
+            add_tombstones(store, row.session_id.as_deref(), &[row.wrong.as_str()]);
+            Ok(None)
+        }
         Err(e) => Err(store_err(e)),
     }
 }
@@ -1345,6 +1433,8 @@ fn record_edit_mistake(
     if wrong.is_empty() {
         return Ok(None);
     }
+    // 原总结整文记墓碑（被删句由 record_mistake 逐句记）
+    add_tombstones(store, Some(&node.session_id), &[node.body.as_str()]);
     record_mistake(
         store,
         Some(node.id.clone()),
@@ -1597,12 +1687,21 @@ fn handle_nodes_delete(req: &Json) -> Json {
         Ok(id) => id.to_string(),
         Err(e) => return e,
     };
-    with_store(req, |store| match store.delete_node(&id) {
-        Ok(gone) => ok(vec![(
-            "deleted".into(),
-            Json::Num(if gone { "1" } else { "0" }.into()),
-        )]),
-        Err(e) => store_err(e),
+    with_store(req, |store| {
+        // 删除前记墓碑（整文+逐句），重提炼不复活删掉的记忆
+        if let Ok(Some(node)) = store.get_node(&id) {
+            let sentences = split_sentences(&node.body);
+            let mut texts: Vec<&str> = vec![node.body.as_str()];
+            texts.extend(sentences.iter().map(|x| x.as_str()));
+            add_tombstones(store, Some(&node.session_id), &texts);
+        }
+        match store.delete_node(&id) {
+            Ok(gone) => ok(vec![(
+                "deleted".into(),
+                Json::Num(if gone { "1" } else { "0" }.into()),
+            )]),
+            Err(e) => store_err(e),
+        }
     })
 }
 
@@ -3744,6 +3843,16 @@ fn note_team_code_failure(req: &Json, body: &Json) {
 // 旧版只有 `team-room` {code,role,created} 时无状态可恢复，
 // 照旧建新房——不假装旧房间还在。
 fn team_persist(store: &Store) -> bool {
+    // 恢复失败（kv 读不出/状态损坏）时禁止全量落盘：
+    // 内存里是空/半截房间，写回去会把旧状态永久覆盖
+    // （0.4.12）。恢复重试成功后解除（见 team_restore）。
+    if team_restore_blocked_for()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_some()
+    {
+        return false;
+    }
     let rooms = team_rooms()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -3806,22 +3915,57 @@ fn team_restored_for() -> &'static Mutex<Option<String>> {
     RESTORED_FOR.get_or_init(|| Mutex::new(None))
 }
 
+/// 恢复失败的 dbPath：该库 team_persist 一律拒绝（不覆盖
+/// 旧值），下个 team op 重试恢复，成功后解除。
+fn team_restore_blocked_for() -> &'static Mutex<Option<String>> {
+    static BLOCKED_FOR: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+    BLOCKED_FOR.get_or_init(|| Mutex::new(None))
+}
+
 fn team_restore(store: &Store, db_path: &str) {
-    let cell = team_restored_for();
+    // 成功才标记已恢复（0.4.12）：旧版先标记再读 kv，
+    // 读失败/损坏后永不重试，后续 persist 还把空房间
+    // 全量写回覆盖旧状态。无状态（从未建房）算成功。
+    if team_restored_for()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_deref()
+        == Some(db_path)
     {
-        let mut guard = cell.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.as_deref() == Some(db_path) {
+        return;
+    }
+    let mark_ok = |db_path: &str| {
+        *team_restored_for().lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(db_path.to_string());
+        let mut blocked = team_restore_blocked_for()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if blocked.as_deref() == Some(db_path) {
+            *blocked = None;
+        }
+    };
+    let mark_blocked = |db_path: &str| {
+        *team_restore_blocked_for()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(db_path.to_string());
+    };
+    let raw = match store.kv_get("team-rooms-state") {
+        Ok(Some(raw)) => raw,
+        Ok(None) => {
+            mark_ok(db_path);
             return;
         }
-        *guard = Some(db_path.to_string());
-    }
-    let Ok(Some(raw)) = store.kv_get("team-rooms-state") else {
-        return;
+        Err(_) => {
+            mark_blocked(db_path);
+            return;
+        }
     };
     let Ok(parsed) = Parser::parse(&raw) else {
-        return; // 状态损坏不挡建房/加入，按无恢复处理
+        mark_blocked(db_path); // 状态损坏：不标记、不覆盖旧值
+        return;
     };
     let Some(Json::Obj(rooms)) = parsed.get("rooms").cloned() else {
+        mark_blocked(db_path);
         return;
     };
     let mut reg = team_rooms().lock().unwrap_or_else(|e| e.into_inner());
@@ -3880,6 +4024,18 @@ fn team_restore(store: &Store, db_path: &str) {
             },
         );
     }
+    // 旧版多房膨胀清理：team-room 指针指向的当前房在
+    // 恢复集里时只留它，其余旧房淘汰（下次 persist 生效）；
+    // 指针缺失/指向不在集里则全留，不误删（转让迁移兜底）。
+    if let Ok(Some(raw)) = store.kv_get("team-room") {
+        if let Ok(prev) = Parser::parse(&raw) {
+            if let Some(cur) = prev.get("code").and_then(|v| v.as_str()) {
+                reg.retain_room(cur);
+            }
+        }
+    }
+    drop(reg);
+    mark_ok(db_path);
 }
 
 /// team op 统一入口：有 dbPath 时先恢复持久化房间、变更后落盘；
@@ -3945,19 +4101,54 @@ fn handle_team_create(req: &Json) -> Json {
                 }
             }
         }
-        let code = team_rooms()
+        // 建新房即淘汰全部旧房（只保留当前房，0.4.12）：
+        // 旧房永不删除会让每次全量落盘越撑越大。落盘
+        // 失败回滚内存房间集 + team-room 指针并报错，
+        // 不假成功（重启后邀请码失效最坑）。
+        let prev_rooms = team_rooms()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .create(memchain_account::random_u64(), now);
+            .snapshot();
+        let prev_pointer = store.kv_get("team-room").ok().flatten();
+        let code = {
+            let mut rooms = team_rooms().lock().unwrap_or_else(|e| e.into_inner());
+            let code = rooms.create(memchain_account::random_u64(), now);
+            rooms.retain_room(&code);
+            code
+        };
         let room_kv = Json::Obj(vec![
             ("code".into(), Json::Str(code.clone())),
             ("role".into(), Json::Str("captain".into())),
             ("created".into(), Json::Num(now.to_string())),
         ]);
+        let rollback = |store: &Store| {
+            let mut rooms = team_rooms().lock().unwrap_or_else(|e| e.into_inner());
+            *rooms = TeamRooms::new();
+            for (c, r) in prev_rooms {
+                rooms.restore(c, r);
+            }
+            drop(rooms);
+            match &prev_pointer {
+                Some(raw) => {
+                    let _ = store.kv_set("team-room", raw);
+                }
+                None => {
+                    let _ = store.kv_delete("team-room");
+                }
+            }
+        };
         if let Err(e) = store.kv_set("team-room", &room_kv.to_line()) {
+            rollback(store);
             return store_err(e);
         }
-        team_persist(store);
+        if !team_persist(store) {
+            rollback(store);
+            return err_reason(
+                500,
+                "team_persist_failed",
+                "房间没存下（本地数据库写入失败或旧房间状态损坏），没建房成功，修好后重试",
+            );
+        }
         ok(vec![
             ("code".into(), Json::Str(code)),
             (
@@ -3990,26 +4181,36 @@ fn handle_team_join(req: &Json) -> Json {
         return err_status(403, "成员标识不能用队长标识，换一个再加入");
     }
     let presented = pick_str_or_empty(req, &b, "memberToken");
+    // 成员自生成令牌哈希（0.4.12）：新成员/旧房迁移时
+    // 直接存此哈希不回明文，响应丢失不锁死。已有哈希
+    // 时绝不接受新哈希替换（防凭邀请码冒充接管）。
+    let presented_hash = pick_str_or_empty(req, &b, "memberTokenHash");
+    let presented_hash = memchain_update::is_valid_sha256_hex(&presented_hash)
+        .then_some(presented_hash);
     team_with_store(req, |store| {
         // 成员令牌：新成员 join 时队长机签发（只回一次、只存哈希）；
         // 已在名单内重连必须带对令牌，防凭邀请码冒充他人 memberId。
         // 旧房间无哈希时首次重连迁移签发。被踢黑名单直接拒。
         let mut issued: Option<String> = None;
+        let mut hash_stored = false;
         let joined = {
             let mut rooms = team_rooms().lock().unwrap_or_else(|e| e.into_inner());
             if rooms.is_banned(&code, &member_id) {
-                return err_status(403, "你已被队长移出这个团队，不能再加入");
+                return err_reason(403, "team_banned", "你已被队长移出这个团队，不能再加入");
             }
             if rooms.contains(&code) && rooms.is_member(&code, &member_id) {
                 match rooms.token_hash(&code, &member_id) {
                     Some(h) if presented.is_empty() || team_token_hash(&presented) != h => {
-                        return err_status(403, "成员令牌不对，不能冒充已加入的成员；换一个成员标识或让队长重新邀请");
+                        return err_reason(403, "team_token_invalid", "成员令牌不对，不能冒充已加入的成员；换一个成员标识或让队长重新邀请");
                     }
-                    None => {
-                        let t = team_issue_token();
-                        rooms.set_token_hash(&code, &member_id, team_token_hash(&t));
-                        issued = Some(t);
-                    }
+                    None => match &presented_hash {
+                        Some(h) => { rooms.set_token_hash(&code, &member_id, h.clone()); hash_stored = true; }
+                        None => {
+                            let t = team_issue_token();
+                            rooms.set_token_hash(&code, &member_id, team_token_hash(&t));
+                            issued = Some(t);
+                        }
+                    },
                     _ => {}
                 }
             } else if rooms.contains(&code) {
@@ -4022,16 +4223,43 @@ fn handle_team_join(req: &Json) -> Json {
             }
             let out = rooms.join(&code, &member_id, memchain_storage::now_ms());
             if out.is_some() && issued.is_none() && rooms.token_hash(&code, &member_id).is_none() {
-                let t = team_issue_token();
-                rooms.set_token_hash(&code, &member_id, team_token_hash(&t));
-                issued = Some(t);
+                match &presented_hash {
+                    Some(h) => { rooms.set_token_hash(&code, &member_id, h.clone()); hash_stored = true; }
+                    None => {
+                        let t = team_issue_token();
+                        rooms.set_token_hash(&code, &member_id, team_token_hash(&t));
+                        issued = Some(t);
+                    }
+                }
             }
             out
         };
         match joined {
             Some(out) => {
-                if !out.reconnected || issued.is_some() {
-                    if let Some(store) = store { team_persist(store); }
+                // 落盘失败不假成功（0.4.12）：回滚本次加入/
+                // 令牌哈希再报错，成员重试 join 干净重来，
+                // 不留「队长存了哈希、明文没送到」的锁死。
+                let changed = !out.reconnected
+                    || issued.is_some()
+                    || hash_stored;
+                if changed {
+                    if let Some(store) = store {
+                        if !team_persist(store) {
+                            let mut rooms =
+                                team_rooms().lock().unwrap_or_else(|e| e.into_inner());
+                            if out.reconnected {
+                                rooms.clear_token(&code, &member_id);
+                            } else {
+                                rooms.remove_member(&code, &member_id);
+                            }
+                            drop(rooms);
+                            return err_reason(
+                                500,
+                                "team_persist_failed",
+                                "加入没存下（队长机本地数据库写入失败），稍后重试加入",
+                            );
+                        }
+                    }
                 }
                 let mut pairs = vec![
                     ("memberId".into(), Json::Str(member_id.clone())),
@@ -4044,7 +4272,7 @@ fn handle_team_join(req: &Json) -> Json {
             }
             None => {
                 note_team_code_failure(req, &b);
-                err_status(404, "邀请码不对或队长未建房")
+                err_reason(404, "team_room_gone", "邀请码不对或队长未建房")
             }
         }
     })
@@ -4122,6 +4350,15 @@ fn handle_team_push(req: &Json) -> Json {
         // 队长专属 snapshot/task/transfer 远程一律拒绝
         // （真值 memchain-team collab::authorize_push）。
         if remote {
+            // 被踢拉黑结构化 reason：成员机据此提示并退出
+            // 房间态，不再无限重试心跳（0.4.12）
+            if team_rooms()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_banned(&code, &member)
+            {
+                return err_reason(403, "team_banned", "你已被队长移出这个团队");
+            }
             let presented = pick_str_or_empty(req, &b, "memberToken");
             let is_member = team_rooms()
                 .lock()
@@ -4172,7 +4409,15 @@ fn handle_team_push(req: &Json) -> Json {
             );
         match pushed {
             Some((seq, deduped)) => {
-                if kind == "leave" {
+                if kind == "leave" && member == memchain_team::collab::CAPTAIN_ID && !remote {
+                    // 队长退出即撤销房间（0.4.12）：整房删除，
+                    // 旧房不再永久留在落盘里；成员再同步得
+                    // team_room_gone 并退出房间态。
+                    team_rooms()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove_room(&code);
+                } else if kind == "leave" {
                     let mut rooms = team_rooms().lock().unwrap_or_else(|e| e.into_inner());
                     rooms.remove_member(&code, &member);
                     rooms.clear_token(&code, &member);
@@ -4183,13 +4428,11 @@ fn handle_team_push(req: &Json) -> Json {
                             .ban_member(&code, who);
                     }
                 }
-                // 去重命中无新事件：不全量落盘；原事件已落盘，
-                // persisted 如实回 true（无 store 时 false）
-                let persisted = if deduped {
-                    store.is_some()
-                } else {
-                    store.map(|s| team_persist(s)).unwrap_or(false)
-                };
+                // 去重命中也重试落盘（0.4.12）：原事件可能
+                // 正是上次 persisted=false 没存下的，假报
+                // true 会让重试方以为已落盘。persisted=false
+                // 时 sidecar 不入缓存不唤醒、api 抛错重试。
+                let persisted = store.map(|s| team_persist(s)).unwrap_or(false);
                 ok(vec![
                     ("seq".into(), Json::Num(seq.to_string())),
                     ("deduped".into(), Json::Bool(deduped)),
@@ -4198,7 +4441,7 @@ fn handle_team_push(req: &Json) -> Json {
             }
             None => {
                 note_team_code_failure(req, &b);
-                err_status(404, "房间不存在")
+                err_reason(404, "team_room_gone", "房间不存在")
             }
         }
     })
@@ -4230,7 +4473,15 @@ fn handle_team_pull(req: &Json) -> Json {
             let ok_auth = team_rooms().lock().unwrap_or_else(|e| e.into_inner())
                 .authorize_member(&code, &mid, &team_token_hash(&presented));
             if !ok_auth {
-                return err_status(403, "成员令牌不对或不在这个团队，先重新加入再同步");
+                let banned = team_rooms()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_banned(&code, &mid);
+                return if banned {
+                    err_reason(403, "team_banned", "你已被队长移出这个团队")
+                } else {
+                    err_reason(403, "team_token_invalid", "成员令牌不对或不在这个团队，先重新加入再同步")
+                };
             }
         }
         let pulled = team_rooms()
@@ -4241,7 +4492,7 @@ fn handle_team_pull(req: &Json) -> Json {
             Some(out) => out,
             None => {
                 note_team_code_failure(req, &b);
-                return err_status(404, "房间不存在");
+                return err_reason(404, "team_room_gone", "房间不存在");
             }
         };
         // light=1（长轮询增量拉取）：不带前端状态镜像大字段，
@@ -4341,10 +4592,19 @@ fn extract_nodes(store: &Store, session_id: &str) -> Result<Vec<StoreNode>, Json
             created: m.created,
         })
         .collect();
-    let extracted = memchain_memory::extract_nodes(
+    // 墓碑 + 记错本 wrong 抑制（0.4.12）：删过/改掉/被纠正的
+    // 旧说法不被全量重提炼复活
+    let tombstones = load_tombstone_hashes(store, session_id);
+    let wrong_bodies: Vec<String> = store
+        .list_mistakes_for_session(session_id, 2000)
+        .map(|rows| rows.into_iter().map(|m| m.wrong).collect())
+        .unwrap_or_default();
+    let extracted = memchain_memory::extract_nodes_suppressed(
         &input,
         &existing_bodies,
         memchain_storage::now_ms(),
+        &tombstones,
+        &wrong_bodies,
     );
     let mut made: Vec<StoreNode> = Vec::new();
     for n in extracted {
@@ -8411,6 +8671,90 @@ mod tests {
             png,
             "回读应与原图一致：{v:?}"
         );
+    }
+
+    #[test]
+    fn team_0412_hash_join_evict_banned_and_restore_block() {
+        let _guard = DATA_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let root = TempDir::new("team-0412");
+        let db = root.0.join("memchain.db");
+        let mut db_json = String::new();
+        write_json_string(&db.to_string_lossy(), &mut db_json);
+        let call = |body: String| -> Json {
+            Parser::parse(&handle_line(&format!(
+                r#"{{"dbPath":{db_json},{body}}}"#
+            )))
+            .unwrap()
+        };
+        let reset = || {
+            *team_rooms().lock().unwrap_or_else(|e| e.into_inner()) = TeamRooms::new();
+            *team_restored_for().lock().unwrap_or_else(|e| e.into_inner()) = None;
+            *team_restore_blocked_for().lock().unwrap_or_else(|e| e.into_inner()) = None;
+        };
+        reset();
+        // 自生成令牌送哈希：队长只存哈希不回明文，带明文可远程拉
+        let v = call(r#""op":"team.create","body":{"force":true}"#.into());
+        let code_a = v.get("code").unwrap().as_str().unwrap().to_string();
+        let hash = memchain_update::sha256_hex(b"tok-self");
+        let v = call(format!(
+            r#""op":"team.join","body":{{"code":"{code_a}","memberId":"m1","memberTokenHash":"{hash}"}}"#
+        ));
+        assert!(is_ok(&v), "{v:?}");
+        assert!(v.get("memberToken").is_none(), "哈希加入不回明文：{v:?}");
+        let v = call(format!(
+            r#""op":"team.pull","body":{{"code":"{code_a}","since":0,"teamRemote":true,"memberId":"m1","memberToken":"tok-self"}}"#
+        ));
+        assert!(is_ok(&v), "自生成令牌远程 pull：{v:?}");
+        // 已有哈希时新哈希不得替换接管
+        let evil = memchain_update::sha256_hex(b"tok-evil");
+        let v = call(format!(
+            r#""op":"team.join","body":{{"code":"{code_a}","memberId":"m1","memberToken":"tok-evil","memberTokenHash":"{evil}"}}"#
+        ));
+        assert_eq!(v.get("reason").and_then(|x| x.as_str()), Some("team_token_invalid"), "{v:?}");
+        // 被踢结构化 reason
+        assert!(is_ok(&call(format!(
+            r#""op":"team.push","body":{{"code":"{code_a}","type":"kick","memberId":"captain","payload":{{"memberId":"m1"}}}}"#
+        ))));
+        let v = call(format!(
+            r#""op":"team.join","body":{{"code":"{code_a}","memberId":"m1","memberToken":"tok-self"}}"#
+        ));
+        assert_eq!(v.get("reason").and_then(|x| x.as_str()), Some("team_banned"), "{v:?}");
+        // 建新房淘汰旧房
+        let v = call(r#""op":"team.create","body":{"force":true}"#.into());
+        let code_b = v.get("code").unwrap().as_str().unwrap().to_string();
+        assert_ne!(code_a, code_b);
+        let v = call(format!(r#""op":"team.pull","body":{{"code":"{code_a}","since":0}}"#));
+        assert_eq!(v.get("reason").and_then(|x| x.as_str()), Some("team_room_gone"), "旧房已淘汰：{v:?}");
+        // 队长退出撤销房间
+        assert!(is_ok(&call(format!(
+            r#""op":"team.push","body":{{"code":"{code_b}","type":"leave","memberId":"captain","payload":{{}}}}"#
+        ))));
+        let v = call(format!(r#""op":"team.pull","body":{{"code":"{code_b}","since":0}}"#));
+        assert_eq!(v.get("reason").and_then(|x| x.as_str()), Some("team_room_gone"), "队长退出删房：{v:?}");
+        // restore 损坏：不标记、persist 不覆盖旧值、建房报错
+        let v = call(r#""op":"team.create","body":{"force":true}"#.into());
+        assert!(is_ok(&v), "{v:?}");
+        {
+            let store = Store::open(&db).unwrap();
+            store.kv_set("team-rooms-state", "{bad-json").unwrap();
+        }
+        *team_rooms().lock().unwrap_or_else(|e| e.into_inner()) = TeamRooms::new();
+        *team_restored_for().lock().unwrap_or_else(|e| e.into_inner()) = None;
+        let v = call(r#""op":"team.create","body":{"force":true}"#.into());
+        assert_eq!(v.get("reason").and_then(|x| x.as_str()), Some("team_persist_failed"), "{v:?}");
+        {
+            let store = Store::open(&db).unwrap();
+            assert_eq!(
+                store.kv_get("team-rooms-state").unwrap().as_deref(),
+                Some("{bad-json"),
+                "恢复失败不得覆盖旧状态"
+            );
+            store.kv_set("team-rooms-state", r#"{"rooms":{}}"#).unwrap();
+        }
+        // 状态修好后下个 op 重试恢复成功，建房恢复正常
+        let v = call(r#""op":"team.create","body":{"force":true}"#.into());
+        assert!(is_ok(&v), "恢复重试成功后建房：{v:?}");
+        reset();
     }
 
     #[test]

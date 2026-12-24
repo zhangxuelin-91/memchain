@@ -195,8 +195,42 @@ fn has_latin_word(p: &str) -> bool {
     false
 }
 
+/// 更正句：更正/纠正/改为/不是…是…/以此为准/作废原…。
+/// 总结必留最高优先（审计 0.4.12：更正句曾被关键词句挤出
+/// Top3，旧值反而被沉淀）。
+pub(crate) fn is_correction_sentence(p: &str) -> bool {
+    if contains_any(
+        p,
+        &[
+            "更正", "纠正", "改为", "改成", "更新为", "调整为", "以此为准",
+            "不是", "并非", "原定", "旧版作废", "作废", "取消原", "推翻",
+            "改定", "重新定", "最新决定",
+        ],
+    ) {
+        // 「不是」须是「不是X，是Y」式纠正，普通否定句不算
+        if p.contains("不是") || p.contains("并非") {
+            let neg_at = p.find("不是").or_else(|| p.find("并非")).unwrap();
+            let after = &p[neg_at..];
+            if !(after.contains('，') && after.contains('是'))
+                && !contains_any(p, &["更正", "纠正", "改为", "改成", "以此为准"])
+            {
+                // 只有弱标记时再看其它强标记
+                return contains_any(
+                    p,
+                    &["更正", "纠正", "改为", "改成", "更新为", "调整为", "以此为准", "作废", "推翻", "改定", "重新定", "最新决定", "原定", "取消原"],
+                );
+            }
+        }
+        return true;
+    }
+    false
+}
+
 fn sentence_score(p: &str, role: &str) -> i64 {
     let mut sc = 0;
+    if is_correction_sentence(p) {
+        sc += 100; // 更正句最高优先，必留
+    }
     if contains_any(p, SENTENCE_KEYWORDS) {
         sc += 4;
     }
@@ -234,17 +268,69 @@ pub struct Summary {
     pub score: i64,
 }
 
-/// 总结：保留得分最高的至多 3 句（按原文顺序），突破句必留信号；
-/// 无完整句子时整段作正文。
+/// 同消息里被更正句否定的旧句：不是X是Y 时含 X 不含 Y 的句、
+/// 或同属性旧值句（预算是1000 vs 预算改为2000）。总结剔除，
+/// 不让旧值与更正同进一个节点互相打架。
+fn negated_old_sentence(p: &str, corrections: &[String]) -> bool {
+    if is_correction_sentence(p) {
+        return false;
+    }
+    let p_pairs = crate::doc::extract_pairs(p);
+    for c in corrections {
+        // 不是X，是Y / 并非X，而是Y
+        for neg in ["不是", "并非"] {
+            if let Some(at) = c.find(neg) {
+                let after = &c[at + neg.len()..];
+                if let Some(comma) = after.find(['，', ',']) {
+                    let x = after[..comma].trim();
+                    let y_part = &after[comma..];
+                    let y = y_part
+                        .trim_start_matches(['，', ','])
+                        .trim_start_matches("而是")
+                        .trim_start_matches('是')
+                        .trim_end_matches(['。', '！', '；']);
+                    if js_len(x) >= 2 && p.contains(x) && (y.is_empty() || !p.contains(y)) {
+                        return true;
+                    }
+                }
+            }
+        }
+        // 同属性旧值：更正句属性-值对与本句同属性不同值
+        for cp in crate::doc::extract_pairs(c) {
+            if p_pairs.iter().any(|pp| {
+                crate::query::canon_attr(&pp.attr) == crate::query::canon_attr(&cp.attr)
+                    && (pp.subject == cp.subject || pp.subject.is_empty() || cp.subject.is_empty())
+                    && pp.value != cp.value
+                    && !pp.value.starts_with(&cp.value)
+                    && !cp.value.starts_with(&pp.value)
+            }) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// 总结：保留得分最高的至多 3 句（更正句必留、可超 3 句），
+/// 突破句必留信号；无完整句子时整段作正文。
 pub fn summarize_node(text: &str, role: &str) -> Summary {
     let all_parts = split_sentences(text);
     // 先过滤废话句（应答/寒暄/套话/纯提问），只总结有信息量的句子；
     // 全是废话时低分返回，提炼门据此不建节点。
-    let parts: Vec<String> = all_parts
+    let mut parts: Vec<String> = all_parts
         .iter()
         .filter(|p| !crate::priority::is_filler_sentence(p))
         .cloned()
         .collect();
+    // 更正句在场时剔除同消息被否定的旧句
+    let corrections: Vec<String> = parts
+        .iter()
+        .filter(|p| is_correction_sentence(p))
+        .cloned()
+        .collect();
+    if !corrections.is_empty() {
+        parts.retain(|p| !negated_old_sentence(p, &corrections));
+    }
     if parts.is_empty() {
         return Summary {
             title: text.chars().take(24).collect(),
@@ -259,19 +345,43 @@ pub fn summarize_node(text: &str, role: &str) -> Summary {
         .map(|(i, p)| (i, sentence_score(p, role)))
         .collect();
     ranked.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
-    let keep: Vec<(usize, i64)> = ranked.iter().take(3).filter(|x| x.1 > 0).copied().collect();
+    // 更正句必留（至多 3 条更正），其余按分补到总 3 句
+    let corr_idx: Vec<usize> = parts
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| is_correction_sentence(p))
+        .map(|(i, _)| i)
+        .take(3)
+        .collect();
+    let total_keep = 3usize.max(corr_idx.len());
+    let mut keep: Vec<(usize, i64)> = Vec::new();
+    for x in &ranked {
+        if keep.len() >= total_keep {
+            break;
+        }
+        if x.1 > 0 || corr_idx.contains(&x.0) {
+            keep.push(*x);
+        }
+    }
+    for &i in &corr_idx {
+        if !keep.iter().any(|x| x.0 == i) {
+            keep.push((i, sentence_score(&parts[i], role)));
+        }
+    }
     let mut chosen = if keep.is_empty() {
         vec![ranked[0]]
     } else {
         keep
     };
-    chosen.sort_by_key(|x| x.0);
+    // 正文组装更正句在前（封顶截断不许把更正截掉），其余原文序
+    chosen.sort_by_key(|x| (!is_correction_sentence(&parts[x.0]), x.0));
     let best = ranked[0];
     let breakthrough = has_break_signal(text);
-    // 长度只给少量分：长篇废话不能靠字数混进高优先级
+    // 长度只给少量分：长篇废话不能靠字数混进高优先级；
+    // 更正句的 +100 只定保留序，计分封顶
     let score = 20.0
         + (js_len(text) as f64 / 8.0).min(15.0)
-        + (best.1 * 3) as f64
+        + (best.1.min(20) * 3) as f64
         + if breakthrough { 18.0 } else { 0.0 }
         + if role == "user" { 5.0 } else { 0.0 };
     // 正文封顶约 320 字：记忆是提炼不是原文，单句超长也截断
@@ -427,6 +537,14 @@ fn value_slots_key(t: &str) -> String {
         // 日期/否定词的抹除只在本词内防重复计数，跨词不共享 rest：
         // 「下下周」计 1 次下下周 + 1 次下周，两边同口径仍可比。
     }
+    // 人/地点实体槽位（负责人陈晓峰→刘思远、地点定在报告厅→
+    // 图书馆）：长模板只换实体时词面重合仍 >0.9，槽位不同
+    // 即不同事实（审计 0.4.12 近重复吞变更）
+    for p in crate::doc::extract_pairs(t) {
+        if ["负责人", "主理人", "牵头人", "地点", "会议地点"].contains(&p.attr.as_str()) {
+            slots.push(format!("{}={}", p.attr, p.value));
+        }
+    }
     slots.sort();
     slots.join(",")
 }
@@ -460,10 +578,14 @@ pub fn near_dup(a: &str, b: &str) -> bool {
     let inter = set_a.iter().filter(|t| set_b.contains(*t)).count();
     if inter as f64 / set_a.len().min(set_b.len()) as f64 >= 0.9 {
         // 高重合才查值槽位/属性值冲突（提炼时逐条比对，省无谓抽取）：
-        // 值不同是更新不是重复，绝不去重
+        // 值不同是更新不是重复，绝不去重；实体集不同（换人/
+        // 换项目/换地点专名）同样不是近重复
+        let ent_a: HashSet<String> = crate::extract::entity_keys(a).into_iter().collect();
+        let ent_b: HashSet<String> = crate::extract::entity_keys(b).into_iter().collect();
         numbers_key(a) == numbers_key(b)
             && value_slots_key(a) == value_slots_key(b)
             && !attr_value_conflict(a, b)
+            && ent_a == ent_b
     } else {
         false
     }

@@ -10,5 +10,5 @@ check('轨道节点发光',css.includes('box-shadow:0 0 12px 3px rgba(240,140,12
 check('开屏进度条黑白流星',css.includes('0.3.97 开屏进度条同口径黑白流星'));
 check('最短1.4s兜底4.5s',app.includes('waited > 1400')&&app.includes('waited > 4500'));
 const vers=['package.json','app/package.json','src-tauri/tauri.conf.json'].map(p=>JSON.parse(read(p)).version);
-check('版本号统一0.4.9',vers.every(v=>v==='0.4.9')&&read('src-tauri/Cargo.toml').includes('version = "0.4.9"')&&read('sidecar/server.mjs').includes("const VERSION = '0.4.9'"));
+check('版本号统一0.4.11',vers.every(v=>v==='0.4.11')&&read('src-tauri/Cargo.toml').includes('version = "0.4.11"')&&read('sidecar/server.mjs').includes("const VERSION = '0.4.11'"));
 console.log(`${pass}/${pass+fail}`);process.exit(fail?1:0);

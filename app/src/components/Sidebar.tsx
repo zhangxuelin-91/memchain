@@ -10,6 +10,7 @@ import {
   type Session, type TeamPresenceMember, type TeamSidebarState,
 } from '../lib/types';
 import { useEscape } from '../lib/ui';
+import { isOnlineAt } from '../lib/teamCollab';
 import { useAppStore } from '../store/useAppStore';
 import {
   IconBot, IconChatBubble, IconChevronD, IconChevronR, IconGear, IconPlugin,
@@ -90,9 +91,8 @@ const loadTeamSidebar = (): TeamSidebarState | null => {
     return v && Array.isArray(v.members) && v.taskSessions ? v : null;
   } catch { return null; }
 };
-/** 在线判定与 teamCollab.isOnline 同口径：资料心跳 35 秒内 */
-const presenceOnline = (lastSeen: number, now: number) =>
-  lastSeen > 0 && now - lastSeen < 35_000;
+/** 在线判定唯一真源 teamCollab.isOnlineAt（含时钟超前钳制） */
+const presenceOnline = isOnlineAt;
 
 interface Row { s: Session; depth: number; kids: number }
 
@@ -315,20 +315,17 @@ export default function Sidebar({
   /** 可分配的队员：快照优先；快照还没发布（重启后没开团队页）
    * 时退到 store 房间成员 id，名字/在线等 TeamPanel 发布后补齐。 */
   const assignableMembers = (): TeamPresenceMember[] => {
-    // 快照与 store 名单合并：快照可能还没跟上刚进房的队员，
-    // store 名单可能还没跟上刚退出的——以快照资料为准补齐，
-    // store 独有成员先按 id 显示、在线等下轮快照补（不冒充在线）
-    const byId = new Map<string, TeamPresenceMember>();
-    for (const m of teamSide?.members ?? []) {
-      if (m.id !== 'captain' && m.id !== teamSide?.myId) byId.set(m.id, m);
-    }
+    // 当前房名单为准（0.4.12）：store members 是拉取的
+    // 权威名单，快照只补同房间成员的名字/在线；旧版并集
+    // 会让被踢/已退出/旧房间成员留在可分配列表里。
     const team = useAppStore.getState().team;
-    for (const id of team?.members ?? []) {
-      if (id !== 'captain' && id !== teamSide?.myId && !byId.has(id)) {
-        byId.set(id, { id, name: id, lastSeen: 0 });
-      }
-    }
-    return [...byId.values()];
+    if (!team) return [];
+    const snap = teamSide && teamSide.code === team.code
+      ? teamSide.members : [];
+    const byId = new Map(snap.map((m) => [m.id, m]));
+    return (team.members ?? [])
+      .filter((id) => id !== 'captain' && id !== teamSide?.myId)
+      .map((id) => byId.get(id) ?? { id, name: id, lastSeen: 0 });
   };
   const isCaptain = () =>
     teamSide?.role === 'captain'
@@ -386,7 +383,10 @@ export default function Sidebar({
           ? sessions.find((x) => x.id === session.parent) : undefined;
         // 已分配过的对话再次右键选人 = 改派同一任务，不新建
         // 第二条任务（状态保留，旧队员不再能改状态）
-        const existingTaskId = teamSide?.taskSessions[session.id]?.taskId;
+        // 跨房间绑定校验（0.4.12）：快照 taskId 只认
+        // 当前房间，旧房任务不改派、按新建任务分派
+        const existingTaskId = teamSide?.code === team.code
+          ? teamSide?.taskSessions[session.id]?.taskId : undefined;
         if (existingTaskId && teamSide?.taskSessions[session.id]?.status === 'done') {
           store.showNotice('任务已完成，不能改派'); return;
         }
@@ -455,7 +455,8 @@ export default function Sidebar({
    * 任务卡按钮），指派改回队长、整行恢复不灰，状态保留。 */
   const takeoverSession = async () => {
     if (!assignMenu || assignBusyRef.current) return;
-    const presence = teamSide?.taskSessions[assignMenu.sessionId];
+    const presence = teamSide?.code === useAppStore.getState().team?.code
+      ? teamSide?.taskSessions[assignMenu.sessionId] : undefined;
     const store = useAppStore.getState();
     if (!presence?.taskId || presence.status === 'done') return;
     if (teamSide?.dissolved) {
@@ -607,8 +608,8 @@ export default function Sidebar({
             const assigneeOnline = !!presence && !!presence.assigneeId
               && (presence.assigneeId === teamSide?.myId
                 || presenceOnline(presence.assigneeLastSeen, nowTick));
-            const teamGrey = dissolvedRow
-              || (!!presence && !!presence.assigneeId && !assigneeOnline);
+            const teamGrey = presence?.status !== 'done' && (dissolvedRow
+              || (!!presence && !!presence.assigneeId && !assigneeOnline));
             const presenceLabel = presence
               ? (presence.assigneeId
                 ? `${presence.assigneeName} · ${dissolvedRow ? '房间已解散'

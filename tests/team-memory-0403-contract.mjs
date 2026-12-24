@@ -9,6 +9,6 @@ ok('layers.rs', r('crates/memchain-memory/src/layers.rs').includes('pack_injecti
 ok('sidebar presence', r('app/src/components/Sidebar.tsx').includes('team-sidebar') || r('app/src/lib/types.ts').includes('TeamSidebarState'));
 ok('assign submenu', r('app/src/components/Sidebar.tsx').includes('分配给队员'));
 ok('lan search ui', r('app/src/components/TeamPanel.tsx').includes('局域网'));
-ok('version 0.4.9', r('app/package.json').includes('0.4.9') && r('sidecar/server.mjs').includes("'0.4.9'"));
+ok('version 0.4.11', r('app/package.json').includes('0.4.11') && r('sidecar/server.mjs').includes("'0.4.11'"));
 console.log(`team-memory-0403 ${pass}/${pass + fail}`);
 process.exit(fail ? 1 : 0);

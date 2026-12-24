@@ -1810,18 +1810,31 @@ export async function readFileDataUrl(path: string): Promise<string> {
   );
   if (!str(d.contentBase64)) throw new Error('图片数据为空');
   const ext = path.split('.').pop()?.toLowerCase() ?? '';
-  const mime = ext === 'jpg' || ext === 'jpeg' ? 'image/jpeg'
-    : ext === 'gif' ? 'image/gif'
-    : ext === 'webp' ? 'image/webp'
-    : ext === 'svg' ? 'image/svg+xml'
-    : ext === 'bmp' ? 'image/bmp'
-    : ext === 'ico' ? 'image/x-icon'
-    : ext === 'pdf' ? 'application/pdf'
-    : ext === 'html' || ext === 'htm' ? 'text/html'
-    : ext === 'zip' ? 'application/zip'
-    : ext === 'mp3' ? 'audio/mpeg'
-    : ext === 'mp4' ? 'video/mp4'
-    : 'application/octet-stream';
+  // MIME 真源与预览/提取扩展名一致（0.4.12）：webm/mov/m4a 等
+  // 旧表缺项时落 octet-stream，<video>/<audio> 拒播、下载类型错。
+  const MIME: Record<string, string> = {
+    png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg',
+    gif: 'image/gif', webp: 'image/webp', svg: 'image/svg+xml',
+    bmp: 'image/bmp', ico: 'image/x-icon',
+    mp4: 'video/mp4', webm: 'video/webm', mov: 'video/quicktime',
+    m4v: 'video/x-m4v',
+    mp3: 'audio/mpeg', wav: 'audio/wav', m4a: 'audio/mp4',
+    ogg: 'audio/ogg', flac: 'audio/flac',
+    pdf: 'application/pdf', html: 'text/html', htm: 'text/html',
+    txt: 'text/plain', md: 'text/markdown', markdown: 'text/markdown',
+    json: 'application/json', csv: 'text/csv', tsv: 'text/tab-separated-values',
+    xml: 'application/xml', yaml: 'application/yaml', yml: 'application/yaml',
+    log: 'text/plain', sh: 'application/x-sh',
+    docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+    doc: 'application/msword', xls: 'application/vnd.ms-excel',
+    ppt: 'application/vnd.ms-powerpoint',
+    zip: 'application/zip', jar: 'application/java-archive',
+    epub: 'application/epub+zip', gz: 'application/gzip',
+    apk: 'application/vnd.android.package-archive',
+  };
+  const mime = MIME[ext] ?? 'application/octet-stream';
   return `data:${mime};base64,${str(d.contentBase64)}`;
 }
 
@@ -1871,6 +1884,34 @@ export async function setPluginEnabled(
 
 // ---------- 团队镜像（队长发布快照事件，成员经本机 sidecar 代理拉取） ----------
 
+/** 被踢/房间已撤销识别（0.4.12）：优先结构化 reason，
+ * 旧队长机无 reason 时退到文案。命中后界面连续确认
+ * 即提示并退出房间态，不再无限重连/心跳。 */
+export function teamGoneReason(
+  e: unknown,
+): 'team_banned' | 'team_room_gone' | 'team_token_invalid' | null {
+  if (e instanceof ApiError) {
+    if (e.reason === 'team_banned' || e.reason === 'team_room_gone'
+      || e.reason === 'team_token_invalid') return e.reason;
+    if (e.status === 403 && /已被队长移出|已被移出/.test(e.message))
+      return 'team_banned';
+    if (e.status === 403 && /成员令牌不对/.test(e.message))
+      return 'team_token_invalid';
+  }
+  return null;
+}
+
+/** persisted=false = 事件进了队长机内存但没落盘：
+ * 抛错让发送方重试（同 clientEventId 去重、重试时
+ * core 再试落盘），不把没存下的事件当已发送。 */
+function mustPersisted(d: { persisted?: boolean }): void {
+  if (d.persisted === false) {
+    throw new ApiError(
+      '事件没存下（队长机本地数据库写入失败），稍后重试',
+      500, 'team_persist_failed');
+  }
+}
+
 /** 队长侧：向本机房间推事件（快照/任务分派），成员拉取时带 payload */
 export async function teamPush(args: {
   code: string; type: string; payload: unknown; memberId?: string;
@@ -1882,11 +1923,13 @@ export async function teamPush(args: {
   return dedupeInflight(
     `team-push:${args.code}:${args.type}:${payloadKey}`,
     async () => {
-      const d = await post<{ seq: number }>('/api/team/push', {
-        code: args.code, type: args.type, payload: args.payload,
-        memberId: args.memberId || 'captain',
-        clientEventId: args.clientEventId || undefined,
-      });
+      const d = await post<{ seq: number; persisted?: boolean }>(
+        '/api/team/push', {
+          code: args.code, type: args.type, payload: args.payload,
+          memberId: args.memberId || 'captain',
+          clientEventId: args.clientEventId || undefined,
+        });
+      mustPersisted(d);
       return num(d.seq);
     },
   );
@@ -1920,12 +1963,14 @@ export async function teamPushRemote(args: {
   captainUrl: string; code: string; memberId: string;
   type: string; payload: unknown; clientEventId?: string;
 }): Promise<number> {
-  const d = await post<{ seq: number }>('/api/team/push-remote', {
-    captainUrl: mustCaptainUrl(args.captainUrl),
-    code: args.code.trim(), memberId: args.memberId,
-    type: args.type, payload: args.payload,
-    clientEventId: args.clientEventId || undefined,
-  });
+  const d = await post<{ seq: number; persisted?: boolean }>(
+    '/api/team/push-remote', {
+      captainUrl: mustCaptainUrl(args.captainUrl),
+      code: args.code.trim(), memberId: args.memberId,
+      type: args.type, payload: args.payload,
+      clientEventId: args.clientEventId || undefined,
+    });
+  mustPersisted(d);
   return num(d.seq);
 }
 

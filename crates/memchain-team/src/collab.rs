@@ -7,7 +7,7 @@
 //! 本模块是真值口径：push 权限矩阵（远程成员白名单/队长专属
 //! 类型）与事件归约；前端 `app/src/lib/teamCollab.ts` 同口径镜像。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use serde_json::Value;
 
@@ -215,11 +215,32 @@ fn is_known_member(st: &CollabState, id: &str) -> bool {
 /// 结果不变。未知类型忽略（向前兼容新事件）。
 pub fn reduce_events(events: &[CollabEvent]) -> CollabState {
     let mut sorted: Vec<&CollabEvent> = events.iter().collect();
-    sorted.sort_by_key(|e| e.seq);
+    // 同 seq 冲突（日志损坏/两机各写一份）也要确定性收敛：
+    // 只按 seq 排序时 dedup 留谁取决于到达顺序，同一集合
+    // 不同顺序视图分叉。次序键补 kind/member/at/payload，
+    // 任意到达顺序都留同一条。
+    sorted.sort_by(|a, b| {
+        a.seq.cmp(&b.seq)
+            .then_with(|| a.kind.cmp(&b.kind))
+            .then_with(|| a.member_id.trim().cmp(b.member_id.trim()))
+            .then_with(|| a.at.cmp(&b.at))
+            .then_with(|| a.payload.to_string().cmp(&b.payload.to_string()))
+    });
     sorted.dedup_by_key(|e| e.seq);
     let mut st = CollabState::default();
+    // 聊天去重/子对话绑定集合化：旧版逐条线性扫，千条日志
+    // 归约 O(n^2)，长轮询每轮全量归约时卡帧。
+    let mut chat_keys: HashSet<(String, String)> = HashSet::new();
+    let mut bound_children: HashSet<String> = HashSet::new();
     for ev in sorted {
         st.last_seq = st.last_seq.max(ev.seq);
+        // 解散即冻结：除重开/退出/踢人清理外，聊天/任务/状态/
+        // 准备/快照/转让/心跳一律不再改视图。旧版解散后队员
+        // 心跳与聊天照常入列，灰行任务被改状态、绿点复活，
+        // 与「解散变灰、重开恢复」口径相悖。
+        if st.dissolved && !matches!(ev.kind.as_str(), "reopen" | "leave" | "kick") {
+            continue;
+        }
         let p = &ev.payload;
         // memberId 按 trim 后认人（前端镜像 str(ev.memberId)
         // 同口径）：不 trim 时 " captain" 在 Rust 侧不是队长、
@@ -277,7 +298,7 @@ pub fn reduce_events(events: &[CollabEvent]) -> CollabState {
                 // core 幂等键 explicit:{member}:{key} 同口径）：
                 // 只按 id 时两名队员撞 id（同毫秒随机后缀相同
                 // 或有人预占）后到的一条会被静默吞掉。
-                if st.chat.iter().any(|m| m.id == id && m.from == member) {
+                if !chat_keys.insert((member.to_string(), id.clone())) {
                     continue;
                 }
                 st.chat.push(ChatMsg {
@@ -318,7 +339,7 @@ pub fn reduce_events(events: &[CollabEvent]) -> CollabState {
                 // 两名队员同时控制同一对话、左栏绑定互相覆盖。
                 let child_session_id = pstr(p, "childSessionId");
                 if !child_session_id.is_empty()
-                    && st.tasks.values().any(|t| t.child_session_id == child_session_id)
+                    && bound_children.contains(&child_session_id)
                 {
                     continue;
                 }
@@ -350,6 +371,9 @@ pub fn reduce_events(events: &[CollabEvent]) -> CollabState {
                         String::new()
                     }
                 };
+                if !child_session_id.is_empty() {
+                    bound_children.insert(child_session_id.clone());
+                }
                 st.tasks.insert(
                     id.clone(),
                     CollabTask {
@@ -425,10 +449,17 @@ pub fn reduce_events(events: &[CollabEvent]) -> CollabState {
                     // 旧接任广播突然迁移全队。
                     st.ready.clear();
                     st.pending_transfer = None;
+                    st.transfer_accept = None;
                 }
             }
             "reopen" => {
-                if member == CAPTAIN_ID { st.dissolved = false; }
+                if member == CAPTAIN_ID {
+                    st.dissolved = false;
+                    // 重开是同一房间继续，解散前的接任广播
+                    // 不许在重开后又把全队迁走。
+                    st.transfer_accept = None;
+                    st.pending_transfer = None;
+                }
             }
             "announce" => {
                 if member == CAPTAIN_ID {
@@ -480,6 +511,7 @@ pub fn reduce_events(events: &[CollabEvent]) -> CollabState {
                 if st.pending_transfer.as_ref().map(|(to, _)| to == member).unwrap_or(false) {
                     st.pending_transfer = None;
                 }
+                st.member_snapshots.remove(member);
             }
             "kick" => {
                 if member == CAPTAIN_ID {
@@ -492,6 +524,7 @@ pub fn reduce_events(events: &[CollabEvent]) -> CollabState {
                     if st.pending_transfer.as_ref().map(|(to, _)| to == &who).unwrap_or(false) {
                         st.pending_transfer = None;
                     }
+                    st.member_snapshots.remove(&who);
                 }
             }
             "transfer" => {
@@ -1033,5 +1066,44 @@ mod tests {
         assert_eq!(st.chat.len(), 3);
         assert_eq!(st.chat[2].from, "m2");
     }
+    #[test]
+    fn dissolved_room_freezes_until_reopen_and_same_seq_deterministic() {
+        let log = vec![
+            ev(1, "join", "m1", json!(null)),
+            ev(2, "profile", "m1", json!({"name":"小明","model":"p / m"})),
+            ev(3, "task", "captain", json!({"taskId":"t1","title":"活","assignee":"m1"})),
+            ev(4, "dissolve", "captain", json!(null)),
+            // 解散后：聊天/状态/心跳/准备/新任务全冻结
+            ev(5, "chat", "m1", json!({"id":"c1","text":"还在吗"})),
+            ev(6, "task-status", "m1", json!({"taskId":"t1","status":"done"})),
+            ev(7, "profile", "m1", json!({"name":"小明","model":"p / m2"})),
+            ev(8, "ready", "m1", json!({"ready":true})),
+            ev(9, "task", "captain", json!({"taskId":"t2","title":"新活","assignee":"m1"})),
+        ];
+        let st = reduce_events(&log);
+        assert!(st.dissolved);
+        assert!(st.chat.is_empty(), "解散后聊天不入列");
+        assert_eq!(st.tasks["t1"].status, "todo", "解散后状态冻结");
+        assert!(!st.tasks.contains_key("t2"));
+        assert_eq!(st.profiles["m1"].at, 20, "解散后心跳不复活绿点");
+        assert!(st.ready.is_empty());
+        // 重开后恢复正常归约
+        let mut log2 = log.clone();
+        log2.push(ev(10, "reopen", "captain", json!(null)));
+        log2.push(ev(11, "chat", "m1", json!({"id":"c2","text":"回来了"})));
+        log2.push(ev(12, "task-status", "m1", json!({"taskId":"t1","status":"doing"})));
+        let st2 = reduce_events(&log2);
+        assert!(!st2.dissolved);
+        assert_eq!(st2.chat.len(), 1);
+        assert_eq!(st2.tasks["t1"].status, "doing");
+        // 同 seq 两条冲突事件：任意顺序留同一条
+        let a = ev(1, "chat", "m1", json!({"id":"c1","text":"甲"}));
+        let b = ev(1, "chat", "m2", json!({"id":"c1","text":"乙"}));
+        let join = ev(0, "join", "m1", json!(null));
+        assert_eq!(
+            reduce_events(&[join.clone(), a.clone(), b.clone()]),
+            reduce_events(&[join, b, a]),
+            "同 seq 冲突须确定性收敛"
+        );
+    }
 }
-

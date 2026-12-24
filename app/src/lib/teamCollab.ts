@@ -167,7 +167,14 @@ export function mergeTeamEvents(
 
 /** 事件集合 -> 协同视图（与 Rust reduce_events 同规则）。 */
 export function reduceTeamEvents(events: TeamEvent[]): TeamCollabState {
-  const sorted = [...events].sort((a, b) => a.seq - b.seq);
+  // 同 seq 冲突确定性收敛（同 Rust）：只按 seq 排序时
+  // 去重留谁取决于到达顺序，视图分叉。
+  const sorted = [...events].sort((a, b) => a.seq - b.seq
+    || String(a.type).localeCompare(String(b.type))
+    || str(a.memberId).localeCompare(str(b.memberId))
+    || (a.at ?? 0) - (b.at ?? 0)
+    || JSON.stringify(a.payload ?? null)
+      .localeCompare(JSON.stringify(b.payload ?? null)));
   const st: TeamCollabState = {
     members: [], profiles: {}, chat: [], tasks: [],
     captainSnapshot: null, captainSnapshotSeq: 0,
@@ -177,6 +184,7 @@ export function reduceTeamEvents(events: TeamEvent[]): TeamCollabState {
   };
   const taskById = new Map<string, TeamTask>();
   const chatIds = new Set<string>();
+  const boundChildren = new Set<string>();
   // 目标是不是房间里真实存在的人（Rust is_known_member 同
   // 口径）：join 名单在册，或有未被 leave/kick 置零的心跳
   // 资料（join 事件会被窗口裁掉，老成员靠资料认人）。
@@ -187,6 +195,10 @@ export function reduceTeamEvents(events: TeamEvent[]): TeamCollabState {
     if (ev.seq === prevSeq) continue;
     prevSeq = ev.seq;
     st.lastSeq = Math.max(st.lastSeq, ev.seq);
+    // 解散即冻结（同 Rust）：除重开/退出/踢人清理外不再
+    // 改视图，灰行任务不被改状态、心跳不复活绿点。
+    if (st.dissolved
+      && !['reopen', 'leave', 'kick'].includes(ev.type)) continue;
     const from = str(ev.memberId);
     const p = obj(ev.payload);
     const at = typeof ev.at === 'number' ? ev.at : 0;
@@ -227,8 +239,7 @@ export function reduceTeamEvents(events: TeamEvent[]): TeamCollabState {
         // 同一子对话只绑一条任务（同 Rust）：重复分派会让两名
         // 队员同时控制同一对话、左栏绑定互相覆盖
         const childSessionId = str(p.childSessionId);
-        if (childSessionId && [...taskById.values()]
-          .some((t) => t.childSessionId === childSessionId)) break;
+        if (childSessionId && boundChildren.has(childSessionId)) break;
         if (ev.type === 'subtask' && from !== CAPTAIN_ID) {
           const parent = taskById.get(str(p.parentTaskId));
           if (!parent || parent.assignee !== from) break;
@@ -248,6 +259,7 @@ export function reduceTeamEvents(events: TeamEvent[]): TeamCollabState {
           childSessionId,
           createdBy: from, seq: ev.seq,
         };
+        if (childSessionId) boundChildren.add(childSessionId);
         taskById.set(id, task);
         st.tasks.push(task);
         break;
@@ -324,10 +336,15 @@ export function reduceTeamEvents(events: TeamEvent[]): TeamCollabState {
           // 误显全员已准备、旧接任广播突然迁移全队
           st.ready = {};
           st.pendingTransfer = null;
+          st.transferAccept = null;
         }
         break;
       case 'reopen':
-        if (from === CAPTAIN_ID) st.dissolved = false;
+        if (from === CAPTAIN_ID) {
+          st.dissolved = false;
+          st.transferAccept = null;
+          st.pendingTransfer = null;
+        }
         break;
       case 'announce':
         if (from === CAPTAIN_ID) st.announcement = str(p.text);
@@ -364,6 +381,7 @@ export function reduceTeamEvents(events: TeamEvent[]): TeamCollabState {
         if (st.pendingTransfer?.toMemberId === from) {
           st.pendingTransfer = null;
         }
+        delete st.memberSnapshots[from];
         break;
       }
       case 'kick': {
@@ -375,6 +393,7 @@ export function reduceTeamEvents(events: TeamEvent[]): TeamCollabState {
         if (st.pendingTransfer?.toMemberId === who) {
           st.pendingTransfer = null;
         }
+        delete st.memberSnapshots[who];
         break;
       }
       default:
@@ -389,8 +408,11 @@ export function reduceTeamEvents(events: TeamEvent[]): TeamCollabState {
 export function reconcileChat(
   confirmed: TeamChatMsg[], pending: TeamChatMsg[],
 ): TeamChatMsg[] {
-  const ids = new Set(confirmed.map((m) => m.id));
-  return [...confirmed, ...pending.filter((m) => !ids.has(m.id))];
+  // 对账键 (发送者, id) 同归约层：只按 id 时队友撞 id
+  // 会把我的待确认消息吞掉（以为已回流）。
+  const ids = new Set(confirmed.map((m) => `${m.from}\0${m.id}`));
+  return [...confirmed,
+    ...pending.filter((m) => !ids.has(`${m.from}\0${m.id}`))];
 }
 
 /** 防抖合并：窗口内多次调用只执行最后一次（资料发布用；
@@ -471,9 +493,16 @@ export function saveFriends(friends: TeamFriend[]) {
 /** 心跳间隔：上提到 App 常驻后 10 秒一次，绿点更快变灰。 */
 export const HEARTBEAT_MS = 10_000;
 /** 在线判定：资料心跳 35 秒内（容忍两次心跳丢失）。 */
+export function isOnlineAt(lastSeen: number, now = Date.now()): boolean {
+  // at 是队长机时钟：队长机时钟超前时 at 在未来，旧口径
+  // now-at 为负恒 <35s，队员离线后绿点要等时钟差走完
+  // 才变灰（超前 1 小时就绿 1 小时）。未来超过一个
+  // 在线窗直接判离线，延迟有界。
+  const age = now - lastSeen;
+  return lastSeen > 0 && age < 35_000 && age > -35_000;
+}
 export function isOnline(
   profiles: Record<string, TeamProfile>, id: string, now = Date.now(),
 ): boolean {
-  const at = profiles[id]?.at ?? 0;
-  return at > 0 && now - at < 35_000;
+  return isOnlineAt(profiles[id]?.at ?? 0, now);
 }

@@ -56,26 +56,69 @@ function MessageImage({ image }: { image: ImageAttachmentRef }) {
 
 /** 消息正文：Markdown 渲染，【附件/引用】块折叠收起（点开看全文） */
 interface AskQ { q: string; options: string[] }
-function parseAsk(text: string): { clean: string; asks: AskQ[] } {
-  const m = text.match(/```ask\s*([\s\S]*?)```/);
-  if (!m) return { clean: text, asks: [] };
-  try {
-    const d = JSON.parse(m[1]) as { questions?: unknown };
-    const raw = Array.isArray(d.questions) ? d.questions : [];
-    const asks: AskQ[] = [];
-    for (const x of raw.slice(0, 3)) {
-      const q = (x as AskQ)?.q; const opts = (x as AskQ)?.options;
-      if (typeof q !== 'string' || !q.trim() || !Array.isArray(opts)) continue;
-      const options = [...new Set(opts.filter((o) => typeof o === 'string' && o.trim()))].slice(0, 6);
-      if (options.length >= 2) asks.push({ q: q.trim(), options });
+// 解析全部 ```ask 块（0.4.12）：旧版只认第一块，第二块裸露 JSON；
+// 坏 JSON/无有效题的块保留原文不静默吞；超限（>3 题/题、>6 选项）
+// 明确提示截断了什么。只对 assistant 消息调用——user 粘贴的 ask
+// 原样显示，不变成可点（却发不出去）的假卡。
+function parseAsk(text: string): { clean: string; asks: AskQ[]; notes: string[] } {
+  const asks: AskQ[] = [];
+  const notes: string[] = [];
+  let clean = '';
+  let last = 0;
+  for (const m of text.matchAll(/```ask\s*([\s\S]*?)```/g)) {
+    clean += text.slice(last, m.index);
+    last = m.index + m[0].length;
+    let blockAsks: AskQ[] = [];
+    let broken = false;
+    try {
+      const d = JSON.parse(m[1]) as { questions?: unknown };
+      const raw = Array.isArray(d.questions) ? d.questions : [];
+      if (raw.length > 3) {
+        notes.push(`询问有 ${raw.length} 道题，只显示前 3 道，其余未显示`);
+      }
+      let invalid = 0;
+      for (const x of raw.slice(0, 3)) {
+        const q = (x as AskQ)?.q; const opts = (x as AskQ)?.options;
+        if (typeof q !== 'string' || !q.trim() || !Array.isArray(opts)) {
+          invalid += 1; continue;
+        }
+        // 先 trim 再去重：旧版「 A」与「A 」算两个选项，
+        // 界面显示一样、答案却分两份。
+        const all = [...new Set(opts
+          .filter((o): o is string => typeof o === 'string')
+          .map((o) => o.trim()).filter(Boolean))];
+        if (all.length > 6) {
+          notes.push(`「${q.trim()}」有 ${all.length} 个选项，只显示前 6 个`);
+        }
+        const options = all.slice(0, 6);
+        if (options.length >= 2) blockAsks.push({ q: q.trim(), options });
+        else invalid += 1;
+      }
+      if (invalid > 0 && blockAsks.length > 0) {
+        notes.push(`另有 ${invalid} 道询问格式不完整，未显示`);
+      }
+      if (blockAsks.length === 0) broken = true;
+    } catch { broken = true; }
+    if (broken) {
+      // 保留原文 + 明说，不让问题凭空消失
+      notes.push('有一段询问格式无法解析，已按原文显示在上方');
+      clean += m[0];
+    } else {
+      asks.push(...blockAsks);
     }
-    return { clean: text.replace(m[0], '').trim(), asks };
-  } catch { return { clean: text.replace(m[0], '').trim(), asks: [] }; }
+  }
+  clean += text.slice(last);
+  return { clean: clean.trim(), asks, notes };
 }
-function MessageBody({ text, onAsk, busy }: {
+function MessageBody({ text, onAsk, busy, askEnabled = false, expired = false }: {
   text: string; onAsk?: (a: string) => Promise<boolean>; busy?: boolean;
+  /** 仅 assistant 消息解析 ask 卡 */
+  askEnabled?: boolean;
+  /** 不是最后一条消息的旧询问卡：已过期，不可再提交 */
+  expired?: boolean;
 }) {
-  const { clean, asks } = parseAsk(text);
+  const { clean, asks, notes } = askEnabled
+    ? parseAsk(text) : { clean: text, asks: [] as AskQ[], notes: [] as string[] };
   // AI 中途询问：多题整卡一次合并提交（逐题发送会在生成中丢答案）；
   // 选项可多选组合+自定义补充；发送被受理才锁定，被拒可重答
   const [picked, setPicked] = useState<Record<number, string[]>>({});
@@ -84,11 +127,12 @@ function MessageBody({ text, onAsk, busy }: {
   // 提交中锁：answered 只在发送被受理后置位，await 期间连点/连按
   // Enter 会重复发同一份答案（审计 0.4.8 后小修）
   const [submitting, setSubmitting] = useState(false);
+  const locked = answered || expired;
   const partsOf = (i: number) =>
     [...(picked[i] ?? []), (custom[i] ?? '').trim()].filter(Boolean);
   const ready = asks.length > 0 && asks.every((_, i) => partsOf(i).length > 0);
   const answerAll = async () => {
-    if (!ready || answered || busy || submitting) return;
+    if (!ready || locked || busy || submitting) return;
     setSubmitting(true);
     try {
       const msg = asks.map((a, i) => `${a.q} —— 我选：${partsOf(i).join('、')}`).join('\n');
@@ -108,11 +152,12 @@ function MessageBody({ text, onAsk, busy }: {
         </details>
       ))}
       {asks.map((a, i) => (
-        <div className={`ask-card${answered ? ' answered' : ''}`} key={i}>
+        <div className={`ask-card${locked ? ' answered' : ''}`} key={i}>
           <b>{a.q}</b>
+          {expired && !answered && <span className="pv-live">（已过期）</span>}
           <div className="ask-opts">
             {a.options.map((o) => (
-              <button key={o} type="button" disabled={answered || submitting}
+              <button key={o} type="button" disabled={locked || submitting}
                 className={`ask-opt${(picked[i] ?? []).includes(o) ? ' on' : ''}`}
                 aria-pressed={(picked[i] ?? []).includes(o)}
                 onClick={() => setPicked((v) => {
@@ -123,8 +168,8 @@ function MessageBody({ text, onAsk, busy }: {
             ))}
           </div>
           <div className="ask-custom">
-            <input value={custom[i] ?? ''} disabled={answered || submitting}
-              placeholder="或自己补充一句…"
+            <input value={custom[i] ?? ''} disabled={locked || submitting}
+              placeholder={expired && !answered ? '这张询问已过期' : '或自己补充一句…'}
               onChange={(e) => setCustom((v) => ({ ...v, [i]: e.target.value }))}
               onKeyDown={(e) => {
                 if (e.key === 'Enter' && !e.nativeEvent.isComposing) void answerAll();
@@ -132,12 +177,17 @@ function MessageBody({ text, onAsk, busy }: {
           </div>
         </div>
       ))}
+      {notes.map((n, i) => (
+        <p className="pv-live" key={`note-${i}`}>{n}</p>
+      ))}
       {asks.length > 0 && (
         <div className="ask-custom">
           <button type="button" className="ask-opt"
-            disabled={answered || busy || submitting || !ready}
+            disabled={locked || busy || submitting || !ready}
             onClick={() => void answerAll()}>
-            {answered ? '已回答' : submitting ? '发送中…' : busy ? '生成中，稍等再答' : ready ? '确定' : '每题选一项或补充后确定'}
+            {answered ? '已回答' : expired ? '已过期'
+              : submitting ? '发送中…' : busy ? '生成中，稍等再答'
+              : ready ? '确定' : '每题选一项或补充后确定'}
           </button>
         </div>
       )}
@@ -305,7 +355,10 @@ export default function ChatView({ messages, ctx, typing = false, onMessageActio
             return (
             <div key={i} data-msg-index={i} className={`msg${m.role === 'user' ? ' user' : ''}`}>
               {m.text
-                ? <MessageBody text={m.text} busy={typing} onAsk={m.role === 'assistant' ? onAsk : undefined} />
+                ? <MessageBody text={m.text} busy={typing}
+                    askEnabled={m.role === 'assistant'}
+                    expired={i !== messages.length - 1}
+                    onAsk={m.role === 'assistant' ? onAsk : undefined} />
                 : <div className="typing"><i /><i /><i /></div>}
               {onMessageAction && m.text && (
                 <div className="msg-actions">

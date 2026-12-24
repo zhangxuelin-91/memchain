@@ -1533,8 +1533,11 @@ html[data-theme="dark"] .rail-bar,html[data-theme="dark"] .left-panel{
     color-mix(in srgb,var(--panel) 56%,transparent),
     color-mix(in srgb,var(--panel) 42%,transparent))!important}
 /* 预览框控制条 + APK/压缩包目录 */
-.deliver-viewer{inset:auto;left:50%;top:50%;transform:translate(-50%,-50%);width:min(70vw,1100px);height:70vh;overflow:hidden}
+/* viewer 经 Portal 挂 body（0.4.12）：fixed 以视口为包含块，
+ * 70vw/70vh 居中不被带 backdrop-filter 的祖先困住裁剪 */
+.deliver-viewer{position:fixed;z-index:200;inset:auto;left:50%;top:50%;transform:translate(-50%,-50%);width:min(70vw,1100px);height:70vh;overflow:hidden}
 .deliver-viewer.full{width:95vw;height:94vh}
+.deliver-viewer .preview-img{display:block;margin:0 auto}
 .deliver-viewer-bar{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 .deliver-viewer-bar b{flex:1;min-width:120px;overflow:hidden;
   text-overflow:ellipsis;white-space:nowrap}
@@ -1714,8 +1717,11 @@ html[data-theme="dark"] .top-search .ts-drop{background:linear-gradient(165deg,
   animation:deco-sheen 14s ease-in-out infinite alternate;
   transition:-webkit-backdrop-filter .4s ease,backdrop-filter .4s ease,
     box-shadow .4s ease}
-@keyframes deco-sheen{from{background-position:0% 0%,0 0}
-  to{background-position:100% 60%,0 0}}
+/* 三层背景（噪点/镜面/底色）位置必须写满三层：旧版只写两层，
+ * 位置列表循环复用，动的是噪点层和底色层，镜面层反而静止。
+ * 只让中间镜面层缓流，噪点与底色钉住（0.4.12）。 */
+@keyframes deco-sheen{from{background-position:0 0,0% 0%,0 0}
+  to{background-position:0 0,100% 60%,0 0}}
 .rail-bar:hover,.left-panel:hover{
   -webkit-backdrop-filter:blur(44px) saturate(2.1) brightness(1.07);
   backdrop-filter:blur(44px) saturate(2.1) brightness(1.07)}

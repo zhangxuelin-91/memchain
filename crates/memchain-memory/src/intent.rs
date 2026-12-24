@@ -77,11 +77,14 @@ pub fn intent_state_of(node: &Node) -> Option<IntentState> {
     let kind_intent = ["intent", "意图", "目标", "任务"]
         .iter()
         .any(|m| node.kind.to_lowercase().contains(m));
+    if ["已取消","决定取消","不再做了","取消该","已放弃"].iter().any(|m| text.contains(m)) {
+        return Some(IntentState::Done);
+    }
     let open = kind_intent || OPEN_MARKERS.iter().any(|m| text.contains(m));
     if !open {
         // 已完成的工作（标题/正文带计划/任务/目标且带完成标记）
         // 识别为 Done，frontier 据此排除而非当普通事实混入
-        let work_noun = ["计划", "任务", "目标", "联调", "验收"]
+        let work_noun = ["计划", "任务", "目标", "联调", "验收", "上线", "交付", "接口"]
             .iter()
             .any(|m| text.contains(m));
         if work_noun && DONE_MARKERS.iter().any(|m| text.contains(m)) {
@@ -90,7 +93,20 @@ pub fn intent_state_of(node: &Node) -> Option<IntentState> {
         return None;
     }
     // 「未完成/还没完成」含「完成」子串，先判未完成再判完成
-    let unfinished = text.contains("未完成")
+    // 「联调已完成，下一步验收」：完成的是上一件，下一步
+    // 是新的未完成意图——只认未完成子串时整条被判 Done，
+    // frontier 把下一步吞掉。下一步/接下来要/待办类标记
+    // 在完成标记之后出现即仍 Open。
+    let next_step_after_done = ["下一步", "接下来要", "接下来", "后续要", "然后要"]
+        .iter()
+        .any(|m| match (text.rfind(m), DONE_MARKERS.iter()
+            .filter_map(|d| text.rfind(d)).max()) {
+            (Some(n), Some(d)) => n > d,
+            (Some(_), None) => true,
+            _ => false,
+        });
+    let unfinished = next_step_after_done
+        || text.contains("未完成")
         || text.contains("还没完成")
         || text.contains("未解决")
         || text.contains("待办")
@@ -102,18 +118,32 @@ pub fn intent_state_of(node: &Node) -> Option<IntentState> {
     Some(IntentState::Open)
 }
 
-fn substantive_shared(a: &Node, b: &Node) -> bool {
-    let ka: HashSet<String> = intent_keys_of(a)
-        .into_iter()
-        .map(|k| k.to_lowercase())
-        .filter(|k| k.chars().count() >= 2)
-        .collect();
-    let shared: Vec<String> = intent_keys_of(b)
-        .into_iter()
-        .map(|k| k.to_lowercase())
-        .filter(|k| k.chars().count() >= 2 && ka.contains(k))
-        .collect();
+fn keys_of(n: &Node) -> HashSet<String> {
+    intent_keys_of(n).into_iter().map(|k| k.to_lowercase())
+        .filter(|k| k.chars().count() >= 2).collect()
+}
+fn shared_ok(ka: &HashSet<String>, kb: &HashSet<String>) -> bool {
+    let shared: Vec<&String> = ka.intersection(kb).collect();
     shared.len() >= 2 && shared.iter().any(|k| !is_generic_intent_key(k))
+}
+/// hub 过滤版（审计 0.4.12，同图邻居口径）：共享键里至少
+/// 一个非泛化且非枢纽键——全库都挂的项目名+财务线只是同类事。
+fn shared_ok_hub(
+    ka: &HashSet<String>,
+    kb: &HashSet<String>,
+    key_df: &std::collections::HashMap<&str, usize>,
+    n_nodes: usize,
+) -> bool {
+    let shared: Vec<&String> = ka.intersection(kb).collect();
+    shared.len() >= 2
+        && shared.iter().any(|k| {
+            !is_generic_intent_key(k)
+                && !(key_df.get(k.as_str()).copied().unwrap_or(0) >= 9
+                    && key_df.get(k.as_str()).copied().unwrap_or(0) * 2 > n_nodes)
+        })
+}
+fn substantive_shared(a: &Node, b: &Node) -> bool {
+    shared_ok(&keys_of(a), &keys_of(b))
 }
 
 /// 完成节点与未完成意图是否同一件工作：共享意图键只证明同项目，
@@ -136,32 +166,44 @@ fn same_work(open: &Node, done: &Node) -> bool {
 
 /// 从节点集合派生全部工作意图（Open+Done），关联事实边一并算好。
 pub fn derive_intents(nodes: &[Node]) -> Vec<WorkIntent> {
+    // 键只解析一遍 + 倒排候选（旧版每 intent 扫全节点并
+    // 重解析双方键，4000 节点实测 24.7s/轮）
+    let keys_all: Vec<HashSet<String>> = nodes.iter().map(keys_of).collect();
+    let mut by_key: std::collections::HashMap<&str, Vec<usize>> = Default::default();
+    for (i, ks) in keys_all.iter().enumerate() {
+        for k in ks { by_key.entry(k.as_str()).or_default().push(i); }
+    }
+    let key_df: std::collections::HashMap<&str, usize> = by_key
+        .iter()
+        .map(|(k, v)| (*k, v.len()))
+        .collect();
+    // 关联事实排除已被新版取代的旧版与已完成意图（旧事实
+    // 不靠 intent 边回流进 frontier 注入）
+    let superseded = crate::search::superseded_node_ids(nodes);
     let mut out: Vec<WorkIntent> = Vec::new();
-    for node in nodes {
-        let Some(state) = intent_state_of(node) else {
-            continue;
-        };
+    for (idx, node) in nodes.iter().enumerate() {
+        let Some(state) = intent_state_of(node) else { continue; };
         let priority = priority_of(&node.kind, node.score.round() as i64, &node.body);
-        if priority == Priority::P3 {
-            continue; // 低价值闲谈不升格为工作意图
+        if priority == Priority::P3 { continue; }
+        let mut cand: HashSet<usize> = HashSet::new();
+        for k in &keys_all[idx] {
+            if let Some(v) = by_key.get(k.as_str()) { cand.extend(v.iter().copied()); }
         }
-        let mut facts: Vec<&Node> = nodes
-            .iter()
-            .filter(|other| {
-                other.id != node.id
-                    && (other.parent.as_deref() == Some(node.id.as_str())
-                        || node.parent.as_deref() == Some(other.id.as_str())
-                        || substantive_shared(node, other))
+        // 父链是提炼顺序链不是因果链：父/子直连须再共享
+        // 实质键才算关联，防无关邻居污染 frontier
+        let mut facts: Vec<&Node> = cand.into_iter()
+            .filter(|&j| {
+                j != idx
+                    && shared_ok_hub(&keys_all[idx], &keys_all[j], &key_df, nodes.len())
+                    && !superseded.contains(&nodes[j].id)
+                    && intent_state_of(&nodes[j]) != Some(IntentState::Done)
             })
-            .collect();
+            .map(|j| &nodes[j]).collect();
         facts.sort_by(|a, b| b.created.cmp(&a.created).then_with(|| a.id.cmp(&b.id)));
         facts.truncate(3);
         out.push(WorkIntent {
-            id: node.id.clone(),
-            title: node_layers(node).title,
-            state,
-            priority,
-            created: node.created,
+            id: node.id.clone(), title: node_layers(node).title, state,
+            priority, created: node.created,
             fact_ids: facts.iter().map(|f| f.id.clone()).collect(),
             fact_titles: facts.iter().map(|f| node_layers(f).title).collect(),
         });
@@ -185,9 +227,7 @@ pub fn intent_frontier(nodes: &[Node], limit: usize) -> Vec<WorkIntent> {
         done_nodes.iter().any(|d| {
             d.id != src.id
                 && d.created > src.created
-                && (d.parent.as_deref() == Some(src.id.as_str())
-                    || src.parent.as_deref() == Some(d.id.as_str())
-                    || (substantive_shared(src, d) && same_work(src, d)))
+                && substantive_shared(src, d) && same_work(src, d)
         })
     };
     let mut open: Vec<WorkIntent> = derive_intents(nodes)
@@ -212,7 +252,68 @@ pub fn intent_frontier(nodes: &[Node], limit: usize) -> Vec<WorkIntent> {
 /// frontier 渲染为注入块（标题层）；无未完成意图时空串。
 /// budget_chars 为硬上限，超预算的条目整条丢弃不截断成假事实。
 pub fn render_intent_frontier(nodes: &[Node], budget_chars: usize) -> String {
-    let frontier = intent_frontier(nodes, 5);
+    render_intent_frontier_inner(nodes, budget_chars, None)
+}
+
+/// 查询相关性门控版（审计 0.4.12）：无关问题不全量注入
+/// frontier；有相关命中（意图/关联事实在命中集）或查询与
+/// 意图键/标题重合才附带。纯续聊（继续/接着/下一步…）保留，
+/// 不断续聊上下文。
+pub fn render_intent_frontier_for_query(
+    nodes: &[Node],
+    budget_chars: usize,
+    query: &str,
+    hit_ids: &[String],
+) -> String {
+    render_intent_frontier_inner(nodes, budget_chars, Some((query, hit_ids)))
+}
+
+fn render_intent_frontier_inner(
+    nodes: &[Node],
+    budget_chars: usize,
+    gate: Option<(&str, &[String])>,
+) -> String {
+    let mut frontier = intent_frontier(nodes, 5);
+    if let Some((query, hit_ids)) = gate {
+        let q = query.trim();
+        let continuation = ["继续", "接着", "下一步", "刚才", "上面", "这个", "那个", "然后呢", "进展", "怎么样了"]
+            .iter()
+            .any(|w| q.contains(w))
+            && q.chars().count() <= 12;
+        if !continuation {
+            let pq = crate::query::parse_query(q);
+            let chunks: Vec<&String> = pq
+                .chunks
+                .iter()
+                .filter(|c| c.chars().count() >= 2)
+                .collect();
+            let by_id: std::collections::HashMap<&str, &Node> =
+                nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+            frontier.retain(|intent| {
+                if hit_ids.contains(&intent.id)
+                    || intent.fact_ids.iter().any(|f| hit_ids.contains(f))
+                {
+                    return true;
+                }
+                // 键重合：意图键出现在查询里，或查询块出现在
+                // 意图标题/正文/关联事实标题里
+                if let Some(src) = by_id.get(intent.id.as_str()) {
+                    let keys = keys_of(src);
+                    if keys.iter().any(|k| q.to_lowercase().contains(k)) {
+                        return true;
+                    }
+                    if chunks.iter().any(|c| {
+                        src.title.contains(c.as_str())
+                            || src.body.contains(c.as_str())
+                            || intent.fact_titles.iter().any(|t| t.contains(c.as_str()))
+                    }) {
+                        return true;
+                    }
+                }
+                false
+            });
+        }
+    }
     if frontier.is_empty() || budget_chars == 0 {
         return String::new();
     }
@@ -326,6 +427,16 @@ mod tests {
         let later = node("j", "计划排期", "计划下周排期。", 70);
         let frontier = intent_frontier(&[child_fact, intent, later], 5);
         assert_eq!(frontier[0].id, "i", "P0 先于新近");
-        assert!(frontier[0].fact_ids.contains(&"f".to_string()));
+        // 父链是顺序链：无共享实质键的子事实不算关联
+        assert!(!frontier[0].fact_ids.contains(&"f".to_string()));
+    }
+    #[test]
+    fn done_then_next_step_stays_open() {
+        let n = node("n", "联调完成下一步验收",
+            "青岚计划联调已完成，下一步完成验收任务。", 10);
+        assert_eq!(intent_state_of(&n), Some(IntentState::Open));
+        let d = node("d", "验收计划", "下一步验收任务已完成。", 20);
+        assert_eq!(intent_state_of(&d), Some(IntentState::Done),
+            "完成标记在下一步之后仍是 Done");
     }
 }

@@ -45,13 +45,23 @@ mod tree_scope;
 
 pub use context::{pack_history, HistoryTurn};
 pub use layers::{
-    intent_keys_of, is_generic_intent_key, node_layers, pack_injection, parse_key_list,
+    intent_keys_of, is_generic_intent_key, node_layers, pack_injection, pack_injection_for_query,
+    parse_key_list,
     LayerDepth, NodeLayers, PackedInjection, PackedItem, SUMMARY_MAX_CHARS, TITLE_MAX_CHARS,
 };
 pub use doc::{doc_entry, AttrValue, DocEntry};
-pub use intent::{derive_intents, intent_frontier, intent_state_of, render_intent_frontier, IntentState, WorkIntent};
-pub use extract::{extract_nodes, extract_sem_keys, ExtractMessage, ExtractedNode};
-pub use priority::{has_strong_signal, is_filler_sentence, priority_of, worth_remembering, Priority};
+pub use intent::{
+    derive_intents, intent_frontier, intent_state_of, render_intent_frontier,
+    render_intent_frontier_for_query, IntentState, WorkIntent,
+};
+pub use extract::{
+    extract_nodes, extract_nodes_suppressed, extract_sem_keys, tombstone_hash, ExtractMessage,
+    ExtractedNode,
+};
+pub use priority::{
+    has_strong_signal, is_filler_sentence, is_pure_question, priority_of, worth_remembering,
+    Priority,
+};
 pub use prompt::{analyze_prompt, local_optimize_prompt, OptimizedPrompt, PromptAnalysis};
 pub use query::{canon_attr, parse_query, Constraints, ParsedQuery, SYN_GROUPS};
 pub use search::{

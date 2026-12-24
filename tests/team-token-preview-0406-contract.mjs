@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 const r = (p) => readFileSync(p, 'utf8');
 let pass = 0, fail = 0;
 const ok = (name, cond) => { cond ? pass++ : (fail++, console.log('FAIL', name)); };
-ok('version 0.4.9', r('app/package.json').includes('0.4.9') && r('sidecar/server.mjs').includes("'0.4.9'"));
+ok('version 0.4.11', r('app/package.json').includes('0.4.11') && r('sidecar/server.mjs').includes("'0.4.11'"));
 ok('rooms token+banned', r('crates/memchain-team/src/rooms.rs').includes('authorize_member') && r('crates/memchain-team/src/rooms.rs').includes('ban_member'));
 ok('join issue token', r('memchain-core/src/main.rs').includes('memberToken') && r('memchain-core/src/main.rs').includes('team_issue_token'));
 ok('remote pull auth+snapshot filter', r('memchain-core/src/main.rs').includes('remote_pull') && r('memchain-core/src/main.rs').includes('member-snapshot'));

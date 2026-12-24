@@ -92,6 +92,35 @@ pub fn has_strong_signal(text: &str) -> bool {
             && contains_any(text, &["元", "人", "个", "次", "天", "小时", "分钟", "版本", "%"]))
 }
 
+/// 纯提问句：命题被问（负责人是李四吗/预算多少）不是被断言，
+/// 带强信号词也不沉淀为事实（审计 0.4.12）。带明确断言/指令
+/// 标记（决定/改为/更正/记住/必须/不要…）的不是纯提问，
+/// 「决定预算三千，可以吗」里的决定句仍是事实。
+pub fn is_pure_question(s: &str) -> bool {
+    let t = js_trim(s);
+    let core = t.trim_end_matches(|c: char| {
+        matches!(c, '。' | '！' | '!' | '？' | '?' | '~' | '～' | '…' | '.' | '，' | ',')
+    });
+    let interrogative = t.ends_with('？')
+        || t.ends_with('?')
+        || core.ends_with('吗')
+        || core.ends_with('呢')
+        || ["多少", "是谁", "什么", "哪里", "哪儿", "几号", "什么时候", "为什么", "怎么", "是否", "是不是", "有没有", "能不能", "可不可以"]
+            .iter()
+            .any(|w| core.ends_with(w) || core.contains(w) && (t.ends_with('？') || t.ends_with('?')));
+    if !interrogative {
+        return false;
+    }
+    // 断言/指令标记在场：句子主体是决定/纠正/约束，问号只是征询
+    !contains_any(
+        t,
+        &[
+            "决定", "确定", "改为", "改成", "更正", "纠正", "记住", "必须", "不要",
+            "不能", "禁止", "以此为准", "定版", "拍板",
+        ],
+    )
+}
+
 /// 废话句：应答/寒暄/情绪/助手套话/纯提问（问题本身不是事实）。
 /// 总结时先剔除，整条全是废话则不建节点。
 pub fn is_filler_sentence(s: &str) -> bool {
@@ -134,7 +163,11 @@ pub fn is_filler_sentence(s: &str) -> bool {
     {
         return true;
     }
-    // 纯提问：问句本身不沉淀（答案/决定才沉淀），带强信号的除外
+    // 纯提问：问句本身不沉淀（答案/决定才沉淀）；被问的命题
+    // 带负责人/预算等强信号也不算断言（负责人是李四吗）
+    if is_pure_question(t) {
+        return true;
+    }
     if (t.ends_with('？') || t.ends_with('?')) && !has_strong_signal(t) {
         return true;
     }
@@ -145,6 +178,11 @@ pub fn is_filler_sentence(s: &str) -> bool {
 /// 突破/强信号必记；高分记；其余低分闲谈不记（原文仍在对话里，
 /// 只是不进记忆/轨迹，不占上下文预算）。
 pub fn worth_remembering(text: &str, role: &str, score: i64, breakthrough: bool) -> bool {
+    // 整条都是纯提问：强信号/高分也不沉淀（问题不是事实）
+    let sentences = crate::text::split_sentences(text);
+    if !sentences.is_empty() && sentences.iter().all(|s| is_pure_question(s)) {
+        return false;
+    }
     if breakthrough || has_strong_signal(text) {
         return true;
     }

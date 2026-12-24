@@ -250,10 +250,9 @@ impl PackedInjection {
 fn render_item(hit: &SearchHit, view: &NodeLayers, depth: LayerDepth) -> String {
     let body = match depth {
         LayerDepth::Title => "",
-        LayerDepth::Summary => match hit.node.layer.as_str() {
-            "L3" => "",
-            _ => view.summary.as_str(),
-        },
+        // L3 命中也给摘要（旧版只给标题，居首命中答案值
+        // 不进注入、预算空转）；层级只影响证据展开优先级
+        LayerDepth::Summary => view.summary.as_str(),
         LayerDepth::Evidence => js_trim(&view.evidence),
     };
     let mut line = if body.is_empty() {
@@ -266,9 +265,18 @@ fn render_item(hit: &SearchHit, view: &NodeLayers, depth: LayerDepth) -> String 
     };
     // 纠正/拦截/时序标注必须随注入走，否则摘要层会把旧说法喂给模型
     if let Some(c) = &hit.correction {
-        line.push_str(&format!("（纠正：{}）", c.correct));
+        // 删句编辑 correct 为空：渲染已删除/作废，不印空纠正
+        if js_trim(&c.correct).is_empty() {
+            line.push_str("（纠正：旧说法已删除/作废）");
+        } else {
+            line.push_str(&format!("（纠正：{}）", c.correct));
+        }
     } else if let Some(c) = &hit.mistake_blocked {
-        line.push_str(&format!("（旧说法已被纠正，正确为：{}）", c.correct));
+        if js_trim(&c.correct).is_empty() {
+            line.push_str("（旧说法已删除/作废）");
+        } else {
+            line.push_str(&format!("（旧说法已被纠正，正确为：{}）", c.correct));
+        }
     }
     if hit.temporal.as_deref() == Some("superseded") {
         line.push_str("（旧版，已被新版取代）");
@@ -282,8 +290,8 @@ fn render_item(hit: &SearchHit, view: &NodeLayers, depth: LayerDepth) -> String 
 /// 证据是否值得展开：有信息增量 + 直接相关（非图邻居联想）+
 /// 不是已被取代/拦截的旧事实 + 相关度靠前或带纠正/时序标注。
 fn needs_evidence(hit: &SearchHit, view: &NodeLayers, pos: usize, top_rank: f64) -> bool {
-    if hit.node.layer != "L1" {
-        return false;
+    if hit.node.layer != "L1" && pos >= 3 {
+        return false; // L2/L3 居前命中可展开证据，靠后只给摘要
     }
     if hit.vec_src == "graph-neighbor" || hit.mistake_blocked.is_some() {
         return false;
@@ -308,12 +316,90 @@ fn needs_evidence(hit: &SearchHit, view: &NodeLayers, pos: usize, top_rank: f64)
 ///   used_chars 恒 <= budget_chars。hits 应为 search_memory 的
 ///   返回顺序；重复 id 只保留首次。
 pub fn pack_injection(hits: &[SearchHit], budget_chars: usize) -> PackedInjection {
+    pack_injection_for_query(hits, budget_chars, "")
+}
+
+/// 查询感知打包（审计 0.4.12）：摘要与查询无关会丢答案句——
+/// 传入查询后，命中块所在句强制进摘要（挤掉无关句），
+/// 摘要仍装不下命中块时强制展开证据（预算硬上限不变，
+/// 图邻居/被取代/被拦截仍永不展开）。
+pub fn pack_injection_for_query(
+    hits: &[SearchHit],
+    budget_chars: usize,
+    query: &str,
+) -> PackedInjection {
     let mut seen: HashSet<&str> = HashSet::new();
     let uniq: Vec<&SearchHit> = hits
         .iter()
         .filter(|h| seen.insert(h.node.id.as_str()))
         .collect();
-    let views: Vec<NodeLayers> = uniq.iter().map(|h| node_layers(&h.node)).collect();
+    let mut views: Vec<NodeLayers> = uniq.iter().map(|h| node_layers(&h.node)).collect();
+    // 查询针：内容块优先，属性说法兜底
+    let pq = crate::query::parse_query(query);
+    let mut needles: Vec<String> = pq
+        .chunks
+        .iter()
+        .filter(|c| c.chars().count() >= 2)
+        .cloned()
+        .collect();
+    for ph in &pq.phrases {
+        if ph.chars().count() >= 3 && !needles.contains(ph) {
+            needles.push(ph.clone());
+        }
+    }
+    let mut query_missed: Vec<bool> = vec![false; views.len()];
+    if !needles.is_empty() {
+        for (i, view) in views.iter_mut().enumerate() {
+            let hit_needles: Vec<&String> = needles
+                .iter()
+                .filter(|n| view.evidence.contains(n.as_str()))
+                .collect();
+            if hit_needles.is_empty()
+                || hit_needles.iter().any(|n| view.summary.contains(n.as_str()))
+            {
+                continue;
+            }
+            // 命中句进摘要：命中句在前，旧摘要句按剩余预算补
+            let sentences = split_sentences(&view.evidence);
+            let hit_sents: Vec<&String> = sentences
+                .iter()
+                .filter(|sent| hit_needles.iter().any(|n| sent.contains(n.as_str())))
+                .take(2)
+                .collect();
+            if hit_sents.is_empty() {
+                query_missed[i] = true;
+                continue;
+            }
+            let mut summary = String::new();
+            for sent in &hit_sents {
+                if chars(&summary) + chars(sent) <= SUMMARY_MAX_CHARS {
+                    summary.push_str(sent);
+                }
+            }
+            if summary.is_empty() {
+                // 命中句本身超摘要封顶：截取含针片段并强制展开证据
+                let sent = hit_sents[0];
+                summary = cap_chars(sent, SUMMARY_MAX_CHARS);
+                query_missed[i] = !hit_needles
+                    .iter()
+                    .any(|n| summary.contains(n.as_str()));
+                if !query_missed[i] {
+                    // 针在截取内但答案值可能在后半句，仍展开证据
+                    query_missed[i] = chars(sent) > SUMMARY_MAX_CHARS;
+                }
+            } else {
+                for sent in split_sentences(&view.summary.clone()) {
+                    if summary.contains(&sent) {
+                        continue;
+                    }
+                    if chars(&summary) + chars(&sent) <= SUMMARY_MAX_CHARS {
+                        summary.push_str(&sent);
+                    }
+                }
+            }
+            view.summary = summary;
+        }
+    }
 
     // 一阶段顺序：优先级高者先占预算
     let mut order: Vec<usize> = (0..uniq.len()).collect();
@@ -346,7 +432,12 @@ pub fn pack_injection(hits: &[SearchHit], budget_chars: usize) -> PackedInjectio
             Some(it) if it.depth == LayerDepth::Summary => it,
             _ => continue,
         };
-        if !needs_evidence(uniq[i], &views[i], i, top_rank) {
+        // 查询命中块不在摘要里：强制展开证据（仍守邻居/旧版禁令）
+        let force = query_missed[i]
+            && uniq[i].vec_src != "graph-neighbor"
+            && uniq[i].mistake_blocked.is_none()
+            && uniq[i].temporal.as_deref() != Some("superseded");
+        if !force && !needs_evidence(uniq[i], &views[i], i, top_rank) {
             continue;
         }
         let text = render_item(uniq[i], &views[i], LayerDepth::Evidence);

@@ -64,6 +64,174 @@ pub fn extract_sem_keys(text: &str) -> Vec<String> {
     extract_keys(text)
 }
 
+/// 实体键：项目/计划名、负责人名、书名号/引号内专名。
+/// 旧版键全是决定/预算等泛化词，图邻居与 intent 关联
+/// 在真实提炼数据上建不起来（探针实测）。
+pub(crate) fn entity_keys(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let push = |s: &str, out: &mut Vec<String>| {
+        let s = s.trim();
+        if js_len(s) >= 2 && js_len(s) <= 16 && !out.iter().any(|x| x == s) {
+            out.push(s.to_string());
+        }
+    };
+    let is_han = |c: char| '\u{4e00}' <= c && c <= '\u{9fff}';
+    for (open, close) in [('《','》'),('“','”'),('「','」')] {
+        let mut rest = text;
+        while let Some(i) = rest.find(open) {
+            let after = &rest[i + open.len_utf8()..];
+            if let Some(j) = after.find(close) {
+                // 长书名截到 12 字仍可作键，整条丢弃则关联全断
+                let name: String = after[..j].chars().take(12).collect();
+                push(&name, &mut out);
+                rest = &after[j + close.len_utf8()..];
+            } else { break; }
+        }
+    }
+    // 项目类专名：后缀前取至多 6 个汉字，再剥掉动词前缀。
+    // 旧版只取 4 字且不剥动词：「推进青岚计划」截成
+    // 「推进青岚计划」、「智能体协同系统」截成「能体协同系统」，
+    // 与别处干净的专名对不上，图邻居/intent 关联建不起来。
+    const VERB_PREFIX: &[&str] = &[
+        "推进", "启动", "完成", "负责", "参与", "加入", "开展", "实施",
+        "建设", "打造", "围绕", "关于", "针对", "通过", "使用", "采用",
+        "决定", "确定", "制定", "发布", "上线", "交付", "验收", "联调",
+        "测试", "开发", "设计", "优化", "升级", "迁移", "重构", "新建",
+        "创建", "建立", "成立", "组建", "申报", "申请", "参加", "主持",
+        "牵头", "协助", "配合", "支持", "确保", "实现", "达成", "获得",
+        "担任", "出任", "举行", "举办", "召开", "组织", "策划", "筹备",
+        "安排", "部署", "落实", "执行", "学习", "研究", "分析", "讨论",
+        "确认", "记录", "整理", "汇总", "检查", "排查", "修复", "解决",
+        "处理", "跟进", "对接", "协调", "沟通", "汇报", "介绍", "说明",
+        "展示", "演示", "讲解", "培训", "指导", "带领", "率领",
+        "取消", "停止", "暂停", "终止", "撤销", "废除", "恢复", "重启",
+        "重新", "再次", "正式", "全面", "深入", "持续", "加快", "开启",
+        "关闭", "团队", "我们", "大家", "项目组", "课题组", "工作组",
+        "决定把", "决定将", "计划把", "准备", "打算", "希望", "要求",
+    ];
+    let chars: Vec<char> = text.chars().collect();
+    for suf in ["计划","项目","系统","平台","工程"] {
+        let sc: Vec<char> = suf.chars().collect();
+        for i in 0..chars.len().saturating_sub(sc.len()) {
+            if chars[i..i+sc.len()] == sc[..] {
+                // 先宽扫（至多 14 字）再剥动词、最后才截长：
+                // 旧版先截 6 字再剥，「决定推进青岚计划」截出
+                // 动词残头「定推进…」、长专名截成残头，长专名
+                // 与别处干净专名永远对不上（审计 0.4.12）
+                let mut start = i;
+                while start > 0 && i - start < 14
+                    && is_han(chars[start-1])
+                    && !"是为的了和与在把被让给对从到将已就都也还又".contains(chars[start-1]) {
+                    start -= 1;
+                }
+                if i > start {
+                    let mut name: String = chars[start..i+sc.len()].iter().collect();
+                    loop {
+                        // 前缀动词/主体逐层剥（取消/停止/暂停/重新…）
+                        if let Some(n) = VERB_PREFIX.iter()
+                            .find(|v| name.starts_with(**v)
+                                && js_len(&name) > js_len(v) + 2)
+                            .map(|v| name[v.len()..].to_string())
+                        {
+                            name = n;
+                            continue;
+                        }
+                        // 动词在中间（团队决定推进青岚计划的残段）：
+                        // 切到动词之后再剥，不带残头
+                        let head_len = js_len(&name) - sc.len();
+                        let mut cut: Option<String> = None;
+                        for v in VERB_PREFIX {
+                            if let Some(pos) = name.find(v) {
+                                let pos_chars = name[..pos].chars().count();
+                                if pos_chars > 0 && pos_chars < head_len
+                                    && js_len(&name[pos..]) > js_len(v) + 2 {
+                                    cut = Some(name[pos..].to_string());
+                                    break;
+                                }
+                            }
+                        }
+                        match cut {
+                            Some(n) => name = n,
+                            None => break,
+                        }
+                    }
+                    if js_len(&name) > sc.len() {
+                        // 超长专名保留尾部 16 字（后缀完整、跨处同截）
+                        let name = if js_len(&name) > 16 {
+                            name.chars().skip(js_len(&name) - 16).collect::<String>()
+                        } else { name };
+                        push(&name, &mut out);
+                    }
+                }
+            }
+        }
+    }
+    // 人名：负责人是/为/：多处都收；「由X负责」「X负责」里
+    // X 只取真名——旧版由后取满 4 字，「由陈晓峰负责」截成
+    // 「陈晓峰负」，与别处「陈晓峰」永远对不上。
+    let clean_person = |raw: &str| -> String {
+        const VERB_HEAD: &[&str] = &[
+            "推进", "确认", "负责", "担任", "牵头", "主持", "统一", "汇总",
+            "审核", "已经", "正在", "需要", "可以", "应该", "必须", "主要",
+            "具体", "相关", "全面", "整体", "共同", "分别", "各自", "记录",
+            "整理", "安排", "部署", "落实", "执行", "跟进", "对接", "协调",
+            "汇报", "取消", "停止", "暂停", "不是", "尚未", "还没", "暂定",
+            "待定", "项目", "计划", "团队", "部门", "成员", "工作", "任务",
+        ];
+        let mut name: String = raw.chars().take_while(|c| is_han(*c) && !"和与及的了是为在把被让给对从到".contains(*c)).take(4).collect();
+        if VERB_HEAD.iter().any(|v| name.starts_with(v)) {
+            return String::new(); // 负责人推进…是动词不是人名
+        }
+        for tail in ["负责", "担任", "牵头", "主持", "推进", "确认", "负", "推"] {
+            if name.ends_with(tail) && js_len(&name) > js_len(tail) + 1 {
+                name = name[..name.len() - tail.len()].to_string();
+                break;
+            }
+        }
+        name
+    };
+    // 负责人X（无是/为）也认：「负责人陈晓峰，预算…」
+    for marker in ["负责人", "主理人", "牵头人"] {
+        let mut rest = text;
+        while let Some(i) = rest.find(marker) {
+            let after = &rest[i+marker.len()..];
+            let after = ["改为", "改成", "是", "为", "：", ":"]
+                .iter()
+                .find_map(|p| after.strip_prefix(p))
+                .unwrap_or(after);
+            push(&clean_person(after), &mut out);
+            rest = &rest[i+marker.len()..];
+        }
+    }
+    // 「由X负责/担任/牵头/主持」与句首「X负责」
+    for (i, _) in text.match_indices("负责") {
+        let before: String = text[..i].chars().rev()
+            .take_while(|c| is_han(*c)).take(5).collect::<String>()
+            .chars().rev().collect();
+        // 负责人是X负责…已由上面收录；这里只认「由X」或短名
+        let cand = if let Some(pos) = before.rfind('由') {
+            before[pos + '由'.len_utf8()..].to_string()
+        } else if js_len(&before) <= 3 {
+            before.clone()
+        } else {
+            String::new()
+        };
+        const NOT_PERSON: &[&str] = &[
+            "项目", "计划", "系统", "平台", "工程", "团队", "部门",
+            "公司", "学校", "学院", "小组", "成员", "老师", "学生",
+            "大家", "我们", "他们", "自己", "相关", "具体", "主要",
+            "全面", "整体", "统一", "共同", "分别", "各自", "已经",
+            "正在", "需要", "可以", "应该", "必须", "负责人", "责任",
+            "工作", "任务", "事项", "业务", "运营", "维护", "管理",
+        ];
+        if js_len(&cand) >= 2 && js_len(&cand) <= 3
+            && !NOT_PERSON.contains(&cand.as_str()) {
+            push(&cand, &mut out);
+        }
+    }
+    out
+}
+
 fn extract_keys(text: &str) -> Vec<String> {
     // 高频词计数：保首次出现序（JS Object.entries 对非整数键的
     // 插入序 + 稳定排序；同频同位置时以此定序，不随机）
@@ -88,24 +256,67 @@ fn extract_keys(text: &str) -> Vec<String> {
             .cmp(&js_len(a))
             .then_with(|| text.find(a.as_str()).cmp(&text.find(b.as_str())))
     });
-    // 高频词：剔除含停用字、已被同义词覆盖的；频次优先、
-    // 同频按首次出现位置（分词小写化后原文找不到时 find 为
-    // None，排序位置与 JS indexOf 的 -1 同为最前）
+    // 高频词：剔除含停用字、已被同义词/实体覆盖的，以及跨词
+    // 边界的垃圾二元组（人陈=负责人|陈晓峰、认青=确认|青岚，
+    // 审计 0.4.12）；频次优先、同频按首次出现位置
+    let entities = entity_keys(text);
+    // 动词词界也算边界：止推=停止|推进、停后=暂停|后续
+    const VERB_WORDS: &[&str] = &[
+        "取消", "停止", "暂停", "推进", "确认", "负责", "安排", "后续",
+        "决定", "完成", "记录", "整理", "汇总", "检查", "处理", "跟进",
+        "启动", "开展", "实施", "建设", "发布", "上线", "交付", "验收",
+        "联调", "测试", "开发", "设计", "优化", "升级", "迁移", "重构",
+        "重新", "再次", "正式", "全面", "继续", "开始", "结束", "进行",
+    ];
+    let verb_spans: Vec<(usize, usize)> = VERB_WORDS
+        .iter()
+        .flat_map(|w| {
+            text.match_indices(w)
+                .map(|(at, _)| (at, at + w.len()))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    let spans: Vec<(usize, usize)> = known
+        .iter()
+        .chain(entities.iter())
+        .flat_map(|w| {
+            text.match_indices(w.as_str())
+                .map(|(at, _)| (at, at + w.len()))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    let garbage_gram = |t: &str| -> bool {
+        if known.iter().chain(entities.iter()).any(|w| w.contains(t)) {
+            return true; // 已被整词覆盖，二元组冗余
+        }
+        let occ: Vec<usize> = text.match_indices(t).map(|(at, _)| at).collect();
+        if occ.is_empty() {
+            // 中文二元组在原文不存在 = 跨标点拼接（排，负→排负）
+            return t.chars().all(|c| ('\u{4e00}'..='\u{9fff}').contains(&c));
+        }
+        // 每次出现都跨实体/已知词边界 = 拼接垃圾
+        occ.iter().all(|&at| {
+            let end = at + t.len();
+            spans.iter().chain(verb_spans.iter()).any(|&(s, e)| {
+                (at < s && s < end) || (at < e && e < end)
+            })
+        })
+    };
     let mut grams: Vec<(String, usize)> = freq
         .into_iter()
-        .filter(|(t, _)| {
-            !t.chars().any(|c| STOP.contains(c)) && !known.iter().any(|w| w.contains(t.as_str()))
-        })
+        .filter(|(t, _)| !t.chars().any(|c| STOP.contains(c)) && !garbage_gram(t))
         .collect();
     grams.sort_by(|a, b| {
         b.1.cmp(&a.1)
             .then_with(|| text.find(a.0.as_str()).cmp(&text.find(b.0.as_str())))
     });
-    known
-        .into_iter()
-        .chain(grams.into_iter().map(|(t, _)| t))
-        .take(5)
-        .collect()
+    let mut keys = entities;
+    for k in known.into_iter().chain(grams.into_iter().map(|(t, _)| t)) {
+        if !keys.contains(&k) { keys.push(k); }
+    }
+    // 实体键（项目/人名）占位后上限 6→8，不挤掉预算等属性键
+    keys.truncate(8);
+    keys
 }
 
 /// 把一批会话消息提炼为记忆节点（sidecar `extractNodes` 纯逻辑）。
@@ -118,15 +329,54 @@ pub fn extract_nodes(
     existing_bodies: &[String],
     fallback_created_ms: i64,
 ) -> Vec<ExtractedNode> {
+    extract_nodes_suppressed(messages, existing_bodies, fallback_created_ms, &HashSet::new(), &[])
+}
+
+/// 墓碑哈希：原总结/被删句 norm 后的 FNV-1a 64（只存哈希，
+/// 不存原文）。编辑/删除时记，提炼时跳过，防删掉的记忆
+/// 被全量重提炼复活（审计 0.4.12）。
+pub fn tombstone_hash(text: &str) -> String {
+    let norm = norm_text(text);
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in norm.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    format!("{h:016x}")
+}
+
+/// 带抑制的提炼：`suppressed_hashes` 为墓碑哈希集（原总结/
+/// 被删句），`wrong_bodies` 为记错本 wrong 原文（并入去重
+/// 基准，近重复也抑制）。更正句消息的总结不含被否定旧句，
+/// 不会被误杀。
+pub fn extract_nodes_suppressed(
+    messages: &[ExtractMessage],
+    existing_bodies: &[String],
+    fallback_created_ms: i64,
+    suppressed_hashes: &HashSet<String>,
+    wrong_bodies: &[String],
+) -> Vec<ExtractedNode> {
     let mut existing_norm: HashSet<String> = existing_bodies.iter().map(|b| norm_text(b)).collect();
+    existing_norm.extend(wrong_bodies.iter().map(|b| norm_text(b)));
     let mut bodies: Vec<String> = existing_bodies.to_vec();
+    bodies.extend(wrong_bodies.iter().cloned());
     let mut made: Vec<ExtractedNode> = Vec::new();
     for m in messages {
         let text = js_trim(&m.text);
         if js_len(text) < 8 || is_chatter(text) || existing_norm.contains(&norm_text(text)) {
             continue;
         }
+        if suppressed_hashes.contains(&tombstone_hash(text)) {
+            continue; // 墓碑：删过/改掉的原文不复活
+        }
         let sum = summarize_node(text, &m.role);
+        if suppressed_hashes.contains(&tombstone_hash(&sum.body))
+            || crate::text::split_sentences(&sum.body)
+                .iter()
+                .any(|sent| suppressed_hashes.contains(&tombstone_hash(sent)))
+        {
+            continue; // 总结或其任一句命中墓碑
+        }
         // 提炼门：废话/低价值闲谈不建节点（原文留在对话里，
         // 不进记忆/轨迹、不占上下文预算）
         if !worth_remembering(text, &m.role, sum.score, sum.breakthrough) {
@@ -140,16 +390,17 @@ pub fn extract_nodes(
         if !sum.breakthrough && bodies.iter().any(|b| near_dup(b, &sum.body)) {
             continue;
         }
+        // 突破只豁免已有节点去重，不豁免记错本 wrong 抑制
+        if sum.breakthrough && wrong_bodies.iter().any(|b| near_dup(b, &sum.body)) {
+            continue;
+        }
         let keys = extract_keys(text);
         let mut tags: Vec<String> = Vec::new();
         if sum.breakthrough {
             tags.push("突破".to_string());
         }
-        for t in DECISION_WORDS
-            .iter()
-            .filter(|w| text.contains(**w))
-            .map(|s| s.to_string())
-            .chain(keys.iter().cloned())
+        for t in keys.iter().cloned().chain(
+            DECISION_WORDS.iter().filter(|w| text.contains(**w)).map(|s| s.to_string()))
         {
             if !tags.contains(&t) {
                 tags.push(t);
@@ -324,7 +575,8 @@ mod tests {
             "keys={:?}",
             n.sem_keys
         );
-        assert!(n.sem_keys.len() <= 5);
+        assert!(n.sem_keys.len() <= 8);
+        assert!(n.sem_keys.contains(&"青岚计划".to_string()), "实体键优先 keys={:?}", n.sem_keys);
         // keys 不含停用字词（如「的预」「算和」这类二元组被剔除）
         for k in &n.sem_keys {
             assert!(
@@ -334,7 +586,7 @@ mod tests {
             );
         }
         // tags：决策词「决定」在前，合计 ≤4
-        assert_eq!(n.tags.first().map(String::as_str), Some("决定"));
+        assert_eq!(n.tags.first().map(String::as_str), Some("青岚计划"));
         assert!(n.tags.len() <= 4);
         // 长决策文本 score 高 → TAG 关键点
         assert_eq!(n.kind, "TAG 关键点", "score={}", n.score);
@@ -408,5 +660,16 @@ mod tests {
         assert!(!nodes[0].body.contains("哈哈"), "废话应过滤：{}", nodes[0].body);
         assert!(!nodes[0].body.contains("希望对你有帮助"), "{}", nodes[0].body);
         assert!(["P0", "P1"].contains(&nodes[0].priority.as_str()), "{}", nodes[0].priority);
+    }
+    #[test]
+    fn entity_keys_person_and_project_names_clean() {
+        let keys = extract_sem_keys(
+            "决定推进青岚计划，由陈晓峰负责预算确认，王怡博负责联调，智能体协同系统下周验收。");
+        assert!(keys.contains(&"青岚计划".to_string()), "keys={keys:?}");
+        assert!(keys.contains(&"陈晓峰".to_string()), "keys={keys:?}");
+        assert!(!keys.contains(&"陈晓峰负".to_string()), "keys={keys:?}");
+        let keys2 = extract_sem_keys("青岚计划预算确认，负责人陈晓峰。");
+        assert!(keys.iter().any(|k| keys2.contains(k)),
+            "两处提炼须有共享实体键: {keys:?} vs {keys2:?}");
     }
 }

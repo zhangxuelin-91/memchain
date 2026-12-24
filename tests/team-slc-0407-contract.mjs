@@ -1,4 +1,4 @@
-// 0.4.9 团队可靠性 + SLC 预算接线 + sidecar 迁 core policy 契约
+// 0.4.11 团队可靠性 + SLC 预算接线 + sidecar 迁 core policy 契约
 // 前端镜像真跑 teamCollab.ts（与 Rust collab 同口径），后端
 // 接线查真值落点（storage/core），不只查版本字符串。
 import { execFileSync } from 'node:child_process';
@@ -8,11 +8,11 @@ const r = (p) => readFileSync(p, 'utf8');
 let pass = 0, fail = 0;
 const ok = (name, cond) => { cond ? pass++ : (fail++, console.log('FAIL', name)); };
 
-ok('version 0.4.9 五处', r('app/package.json').includes('"0.4.9"')
-  && r('package.json').includes('"0.4.9"')
-  && r('src-tauri/Cargo.toml').includes('version = "0.4.9"')
-  && r('src-tauri/tauri.conf.json').includes('"0.4.9"')
-  && r('sidecar/server.mjs').includes("const VERSION = '0.4.9'"));
+ok('version 0.4.11 五处', r('app/package.json').includes('"0.4.11"')
+  && r('package.json').includes('"0.4.11"')
+  && r('src-tauri/Cargo.toml').includes('version = "0.4.11"')
+  && r('src-tauri/tauri.conf.json').includes('"0.4.11"')
+  && r('sidecar/server.mjs').includes("const VERSION = '0.4.11'"));
 
 // SLC 接线：storage 全库取数落库、core 提炼/rebalance/压力
 ok('storage slc 三方法', r('crates/memchain-storage/src/store.rs')

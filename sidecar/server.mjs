@@ -126,7 +126,7 @@ const dataDir = resolve(dunce(process.env.MEMCHAIN_DATA_DIR) || join(here, '..',
 const dbPath = join(dataDir, 'memchain.db');
 const credPath = join(dataDir, 'credentials.json');
 const port = +(process.env.MEMCHAIN_PORT || 17890);
-const VERSION = '0.4.9';
+const VERSION = '0.4.11';
 // 默认工作区：壳传 MEMCHAIN_WORKSPACE=AppData/workspace 并预创建；
 // 无壳直跑时回退应用根 workspace。目录建不出来（被同名文件占、权限、
 // 只读安装目录）时退到数据目录下 workspace 再退用户目录，宁可换个
@@ -650,8 +650,31 @@ const teamEventCache = new Map(); // code -> {seq, members, events[]}
 function cacheTeamEvent(code, event, members) {
   if (!code || !event || typeof event.seq !== 'number') return;
   let c = teamEventCache.get(code);
+  // seq 复用失效（0.4.12）：同 seq 不同事件 / seq 回退 =
+  // 房间重建或旧房淘汰后同码新房，旧缓存整表作废，
+  // 不能把旧房间事件直回给新房间的长轮询。
+  if (c && event.seq <= c.seq) {
+    const prev = c.events.find(e => e.seq === event.seq);
+    const strip = e => JSON.stringify({ ...e, at: 0 });
+    if (prev && strip(prev) === strip(event)) {
+      if (Array.isArray(members)) c.members = members;
+      return;
+    }
+    teamEventCache.delete(code);
+    c = undefined;
+  }
   if (!c) { c = { seq: 0, members: [], events: [] }; teamEventCache.set(code, c); }
   if (Array.isArray(members)) c.members = members;
+  // 成员表随事件同步（0.4.12）：leave 删发送者、kick
+  // 删目标、join 补入；只靠 join/pull 更新时被踢者会
+  // 一直留在缓存成员表里直回给长轮询。
+  else if (event.type === 'kick' && event.payload?.memberId)
+    c.members = c.members.filter(m => m !== event.payload.memberId);
+  else if (event.type === 'leave' && event.memberId)
+    c.members = c.members.filter(m => m !== event.memberId);
+  else if (event.type === 'join' && event.memberId
+    && !c.members.includes(event.memberId))
+    c.members = [...c.members, event.memberId];
   if (event.seq > c.seq) {
     c.events.push(event);
     if (c.events.length > 200) c.events = c.events.slice(-200);
@@ -707,7 +730,11 @@ async function teamLongPull(req, res, payload) {
       ? body.body : body;
     const hasEvents = out && Array.isArray(out.events) && out.events.length > 0;
     if (status === 200 && out && typeof out.seq === 'number') {
-      const c = teamEventCache.get(code) || { seq: 0, members: [], events: [] };
+      let c = teamEventCache.get(code) || { seq: 0, members: [], events: [] };
+      // seq 回退/truncated = 房间重建：旧缓存事件作废，
+      // 只记新 seq/成员表，增量回落 core 真值
+      if (out.seq < c.seq || out.truncated)
+        c = { seq: 0, members: [], events: [] };
       c.seq = Math.max(c.seq, out.seq);
       if (Array.isArray(out.members)) c.members = out.members;
       teamEventCache.set(code, c);
@@ -780,8 +807,20 @@ async function dispatchRoute(req, res, path, method, url) {
           payload.body.teamRemote = !isLoopbackRemote(req.socket.remoteAddress);
       }
       const out = await coreRoute(res, r.op, payload, r.opts);
-      if (out && out.ok !== false) {
+      // persisted=false 不入缓存不唤醒（0.4.12）：事件没
+      // 落盘，缓存直回会让队员以为已同步、重启后又消失；
+      // 发送方 api 抛错重试，落盘成功再缓存唤醒。
+      if (out && out.ok !== false && out.persisted !== false) {
         const code = String(payload.body?.code || '');
+        // 队长退出删房：清缓存并唤醒，长轮询回落 core
+        // 得 team_room_gone，不再直回旧房间事件
+        if (r.op === 'team.push' && payload.body?.type === 'leave'
+          && payload.body?.memberId === 'captain'
+          && !payload.body?.teamRemote) {
+          teamEventCache.delete(code);
+          notifyTeam(code);
+          return true;
+        }
         if (r.op === 'team.push' && typeof out.seq === 'number' && !out.deduped) {
           cacheTeamEvent(code, {
             seq: out.seq, type: payload.body?.type || 'message',
