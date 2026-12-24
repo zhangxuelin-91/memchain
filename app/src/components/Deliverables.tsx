@@ -61,7 +61,7 @@ const extOf = (name: string) =>
   name.split('.').pop()?.toLowerCase() ?? '';
 
 interface ZipEntry { name: string; size: number; packed: number }
-interface Viewer { name: string; kind: 'image' | 'text' | 'frame' | 'doc' | 'video' | 'audio' | 'archive'; src: string; blob?: Blob; entries?: ZipEntry[]; icon?: string; stamp: number }
+interface Viewer { name: string; kind: 'image' | 'text' | 'frame' | 'doc' | 'video' | 'audio' | 'archive'; src: string; blob?: Blob; entries?: ZipEntry[]; icon?: string; stamp: number; truncated?: boolean }
 // ZIP/APK/JAR 中央目录解析（APK 本质 zip）：不解压全包，目录秒开；
 // 找启动图标（res/mipmap*/ic_launcher*.png 优先）单独抽出显示。
 function parseZip(buf: ArrayBuffer): { entries: ZipEntry[]; iconAt?: { off: number; packed: number; method: number } } {
@@ -141,6 +141,19 @@ export function DeliverableCard({ file, onMention }: {
   const [stale, setStale] = useState(false);
   viewerRef.current = viewer;
 
+  // 预览 Esc 关闭（与其它弹窗一致；审计 0.4.8 后小修）
+  useEffect(() => {
+    if (!viewer) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        if (viewer.icon) URL.revokeObjectURL(viewer.icon);
+        setViewer(null);
+      }
+    };
+    document.addEventListener('keydown', onKey);
+    return () => document.removeEventListener('keydown', onKey);
+  }, [viewer]);
+
   useEffect(() => {
     if (!menu) return;
     const close = (e: MouseEvent) => {
@@ -203,7 +216,8 @@ export function DeliverableCard({ file, onMention }: {
       const d = await api.readFile(file.path);
       const src = d.content.slice(0, 400_000);
       if (!silent || viewerRef.current?.src !== src) {
-        setViewer({ name: file.name, kind: 'text', src, stamp });
+        setViewer({ name: file.name, kind: 'text', src, stamp,
+          truncated: d.content.length > src.length });
       }
     } else if (!silent) {
       s.showNotice(`「${file.name}」是二进制文件，软件内看不了原文；用「下载到本机」后以对应程序打开`);
@@ -293,9 +307,9 @@ export function DeliverableCard({ file, onMention }: {
             <b title={viewer.name}>{viewer.name}</b>
             <span className="pv-live">{stale ? '文件已更新，点刷新查看' : live ? `实时观看 AI 修改 · ${liveAt}` : '已暂停实时刷新'}</span>
             <span className="pv-ctl">
-              <button type="button" title="缩小" onClick={() => setZoom((z) => Math.max(.4, +(z - .15).toFixed(2)))}>－</button>
-              <button type="button" title="重置缩放" onClick={() => setZoom(1)}>{Math.round(zoom * 100)}%</button>
-              <button type="button" title="放大" onClick={() => setZoom((z) => Math.min(3, +(z + .15).toFixed(2)))}>＋</button>
+              <button type="button" title="缩小" disabled={!['image', 'text', 'doc'].includes(viewer.kind)} onClick={() => setZoom((z) => Math.max(.4, +(z - .15).toFixed(2)))}>－</button>
+              <button type="button" title="重置缩放" disabled={!['image', 'text', 'doc'].includes(viewer.kind)} onClick={() => setZoom(1)}>{Math.round(zoom * 100)}%</button>
+              <button type="button" title="放大" disabled={!['image', 'text', 'doc'].includes(viewer.kind)} onClick={() => setZoom((z) => Math.min(3, +(z + .15).toFixed(2)))}>＋</button>
               <button type="button" className={live ? 'on' : ''} title="AI 改文件后预览自动刷新"
                 onClick={() => setLive((v) => !v)}>实时</button>
               <button type="button" title="立即刷新" onClick={() => void loadViewer()}>刷新</button>
@@ -316,9 +330,10 @@ export function DeliverableCard({ file, onMention }: {
               sandbox="allow-scripts allow-forms"
               style={{ height: '100%', minHeight: 420 }} />
           )}
-          {viewer.kind === 'text' && (
+          {viewer.kind === 'text' && (<>
             <pre className="file-preview" style={{ fontSize: `${13 * zoom}px` }}>{viewer.src}</pre>
-          )}
+            {viewer.truncated && <p className="pv-live">内容较长，预览只显示前 40 万字；完整内容用「下载到本机」打开</p>}
+          </>)}
           {viewer.kind === 'video' && <video className="preview-media" src={viewer.src} controls />}
           {viewer.kind === 'audio' && <audio className="preview-media" src={viewer.src} controls />}
           {viewer.kind === 'doc' && (DocViewer && viewer.blob
@@ -342,8 +357,8 @@ export function DeliverableCard({ file, onMention }: {
                 <div><small>资源文件</small>{viewer.entries.filter((e) => e.name.startsWith('res/')).length}</div>
               </div>
               <table><thead><tr><th>路径</th><th>大小</th><th>压缩后</th></tr></thead>
-              <tbody>{[...viewer.entries].sort((a, b) => b.size - a.size).slice(0, 400).map((e) => (
-                <tr key={e.name}><td>{e.name}</td><td>{fmtSize(e.size)}</td><td>{fmtSize(e.packed)}</td></tr>
+              <tbody>{[...viewer.entries].sort((a, b) => b.size - a.size).slice(0, 400).map((e, ei) => (
+                <tr key={`${ei}-${e.name}`}><td>{e.name}</td><td>{fmtSize(e.size)}</td><td>{fmtSize(e.packed)}</td></tr>
               ))}</tbody></table>
               {viewer.entries.length > 400 && <p className="pv-live">仅显示最大的 400 个文件</p>}
             </div>

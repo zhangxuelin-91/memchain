@@ -104,6 +104,10 @@ export interface TeamTask {
   parentTaskId: string;
   /** 队长拆分的主对话标题 */
   parentSessionTitle: string;
+  /** 队长主对话 id（镜像对账键，队员导入后挂子对话用） */
+  parentSessionId: string;
+  /** 分派时已存在的子对话 id（绑定由事件流重建，不只靠本机缓存） */
+  childSessionId: string;
   createdBy: string;
   seq: number;
 }
@@ -220,6 +224,11 @@ export function reduceTeamEvents(events: TeamEvent[]): TeamCollabState {
         const id = str(ev.type === 'task' ? p.taskId : p.subId)
           || `seq-${ev.seq}`;
         if (taskById.has(id)) break;
+        // 同一子对话只绑一条任务（同 Rust）：重复分派会让两名
+        // 队员同时控制同一对话、左栏绑定互相覆盖
+        const childSessionId = str(p.childSessionId);
+        if (childSessionId && [...taskById.values()]
+          .some((t) => t.childSessionId === childSessionId)) break;
         if (ev.type === 'subtask' && from !== CAPTAIN_ID) {
           const parent = taskById.get(str(p.parentTaskId));
           if (!parent || parent.assignee !== from) break;
@@ -235,6 +244,8 @@ export function reduceTeamEvents(events: TeamEvent[]): TeamCollabState {
           status: 'todo',
           parentTaskId: parentId && taskById.has(parentId) ? parentId : '',
           parentSessionTitle: str(p.parentSessionTitle),
+          parentSessionId: str(p.parentSessionId),
+          childSessionId,
           createdBy: from, seq: ev.seq,
         };
         taskById.set(id, task);
@@ -412,15 +423,50 @@ export interface TeamFriend {
   id: string; name: string; address: string; memberId: string;
 }
 const FRIENDS_KEY = 'memchain-team-friends';
+export const MAX_TEAM_FRIENDS = 100;
+/** 好友名单清洗：字段归一、按 memberId/地址/昵称+地址去重、
+ * 上限截断。旧版只滤 name，损坏/重复条目会让在线匹配与邀请
+ * 点到幽灵好友；save 旧口径 slice(0,100) 还会把刚加的第
+ * 101 位静默丢掉，调用方须先判满员再加。 */
+export function sanitizeFriends(raw: unknown): TeamFriend[] {
+  if (!Array.isArray(raw)) return [];
+  const out: TeamFriend[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const f = item as Record<string, unknown>;
+    const name = str(f.name).slice(0, 64);
+    if (!name) continue;
+    const friend: TeamFriend = {
+      id: str(f.id) || `friend-${out.length}-${name}`,
+      name,
+      address: str(f.address),
+      memberId: str(f.memberId),
+    };
+    const keys = [
+      friend.memberId ? `m:${friend.memberId}` : '',
+      // 地址只在无 memberId 时作去重键：同机两个账号地址相同
+      // 但 memberId 不同，是两位好友不能合并
+      friend.address && !friend.memberId ? `a:${friend.address}` : '',
+      `n:${name}\0${friend.address}`,
+    ].filter(Boolean);
+    if (keys.some((k) => seen.has(k))) continue;
+    keys.forEach((k) => seen.add(k));
+    out.push(friend);
+    if (out.length >= MAX_TEAM_FRIENDS) break;
+  }
+  return out;
+}
 export function loadFriends(): TeamFriend[] {
   try {
-    const raw = JSON.parse(localStorage.getItem(FRIENDS_KEY) || '[]');
-    return Array.isArray(raw) ? raw.filter((f) => f && f.name) : [];
+    return sanitizeFriends(JSON.parse(localStorage.getItem(FRIENDS_KEY) || '[]'));
   } catch { return []; }
 }
 export function saveFriends(friends: TeamFriend[]) {
-  try { localStorage.setItem(FRIENDS_KEY, JSON.stringify(friends.slice(0, 100))); }
-  catch { /* 本机存不下时本次会话仍可用 */ }
+  try {
+    localStorage.setItem(FRIENDS_KEY,
+      JSON.stringify(sanitizeFriends(friends)));
+  } catch { /* 本机存不下时本次会话仍可用 */ }
 }
 /** 心跳间隔：上提到 App 常驻后 10 秒一次，绿点更快变灰。 */
 export const HEARTBEAT_MS = 10_000;

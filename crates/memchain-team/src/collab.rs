@@ -141,6 +141,13 @@ pub struct CollabTask {
     pub parent_task_id: String,
     /// 队长拆分的主对话标题（顶层分派带，子任务可空）。
     pub parent_session_title: String,
+    /// 队长主对话 id（队员导入镜像后据此把任务子对话挂到
+    /// 导入的主对话下；跨机 id 只作镜像对账键，不当本机 id 用）。
+    pub parent_session_id: String,
+    /// 分派时已存在的子对话 id（队长右键分配的对话/队员子任务
+    /// 本机子对话）。绑定可由事件流重建，不只靠本机 localStorage：
+    /// 清缓存/换机后左栏头像与接管仍对得上同一对话。
+    pub child_session_id: String,
     pub created_by: String,
     pub seq: u64,
 }
@@ -306,6 +313,15 @@ pub fn reduce_events(events: &[CollabEvent]) -> CollabState {
                 if st.tasks.contains_key(&id) {
                     continue; // 同 id 重发不覆盖已有状态
                 }
+                // 同一子对话只能绑一条任务：右键分配响应丢失后
+                // 重点、或面板与右键各分一次时，第二条任务会让
+                // 两名队员同时控制同一对话、左栏绑定互相覆盖。
+                let child_session_id = pstr(p, "childSessionId");
+                if !child_session_id.is_empty()
+                    && st.tasks.values().any(|t| t.child_session_id == child_session_id)
+                {
+                    continue;
+                }
                 // 队员只能在指派给自己的父任务下建子任务，
                 // 不能往队友任务下挂或凭空建顶层子任务。
                 if ev.kind == "subtask" && member != CAPTAIN_ID {
@@ -343,6 +359,8 @@ pub fn reduce_events(events: &[CollabEvent]) -> CollabState {
                         status: "todo".into(),
                         parent_task_id,
                         parent_session_title: pstr(p, "parentSessionTitle"),
+                        parent_session_id: pstr(p, "parentSessionId"),
+                        child_session_id,
                         created_by: member.to_string(),
                         seq: ev.seq,
                     },
@@ -967,6 +985,26 @@ mod tests {
         log3.push(ev(13, "dissolve", "captain", json!(null)));
         let st3 = reduce_events(&log3);
         assert!(st3.dissolved && st3.ready.is_empty() && st3.pending_transfer.is_none());
+    }
+
+    #[test]
+    fn task_session_binding_rebuilt_and_duplicate_child_rejected() {
+        let log = vec![
+            ev(1, "join", "m1", json!(null)),
+            ev(2, "join", "m2", json!(null)),
+            ev(3, "task", "captain", json!({"taskId":"t1","title":"活","assignee":"m1","parentSessionId":"p1","parentSessionTitle":"主对话","childSessionId":"c1"})),
+            // 同一子对话再分给另一人（响应丢失重点/面板+右键各分一次）：丢弃
+            ev(4, "task", "captain", json!({"taskId":"t2","title":"活","assignee":"m2","childSessionId":"c1"})),
+            // 无 childSessionId 的任务不受影响
+            ev(5, "task", "captain", json!({"taskId":"t3","title":"另一件","assignee":"m2"})),
+            ev(6, "subtask", "m1", json!({"subId":"s1","parentTaskId":"t1","title":"子活","childSessionId":"c2"})),
+        ];
+        let st = reduce_events(&log);
+        assert_eq!(st.tasks.len(), 3);
+        assert_eq!(st.tasks["t1"].parent_session_id, "p1");
+        assert_eq!(st.tasks["t1"].child_session_id, "c1");
+        assert_eq!(st.tasks["t1"].assignee, "m1", "先分派者保留控制权");
+        assert_eq!(st.tasks["s1"].child_session_id, "c2");
     }
 
     #[test]

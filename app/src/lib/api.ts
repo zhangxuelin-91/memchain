@@ -7,7 +7,7 @@ import type {
   ShareGroup,
   FileList, Health, MailConfig, McpServer, MemoryNode, Message, ModelOption,
   PermissionMode, PluginInfo, Provider, Session, SkillInfo, SlcStatus,
-  TaskFire, TaskItem, TeamDiscoverPeer, TeamEvent,
+  TaskFire, TaskItem, TeamDiscoverPeer, TeamEvent, TeamInvite,
 } from './types';
 import { scrubVerbatimText } from './paths';
 import { normalizeCaptainUrl } from './teamCollab';
@@ -1424,8 +1424,11 @@ export function isTeamDiscoverUnsupported(e: unknown): boolean {
  * 返回 {peers:[{id,name,address,port,version,lastSeen}]}；
  * lastSeen 兼容秒/毫秒/ISO 字符串，统一归一为毫秒；
  * 按 id（无 id 按地址:端口）去重，lastSeen 新的在前。 */
-export async function teamDiscover(name = ''): Promise<{ peers: TeamDiscoverPeer[]; hint: string }> {
-  const d = await api<{ peers?: unknown[]; hint?: unknown }>(
+export interface TeamDiscoverSelf { id: string; address: string; port: number }
+export async function teamDiscover(name = ''): Promise<{
+  peers: TeamDiscoverPeer[]; hint: string; self: TeamDiscoverSelf;
+}> {
+  const d = await api<{ peers?: unknown[]; hint?: unknown; self?: Row }>(
     `/api/team/discover${name.trim() ? `?name=${encodeURIComponent(name.trim())}` : ''}`, {
     timeoutMs: 8_000,
   });
@@ -1451,7 +1454,57 @@ export async function teamDiscover(name = ''): Promise<{ peers: TeamDiscoverPeer
     const prev = byKey.get(key);
     if (!prev || peer.lastSeen >= prev.lastSeen) byKey.set(key, peer);
   }
-  return { peers: [...byKey.values()].sort((a, b) => b.lastSeen - a.lastSeen), hint: str(d.hint) };
+  // self 是本机发现身份：界面据此准确识别「本机」peer，
+  // 不再靠 memberId（另一套 id）/队长地址猜（成员侧猜不到）
+  const selfRaw = (d.self && typeof d.self === 'object') ? d.self : {};
+  return {
+    peers: [...byKey.values()].sort((a, b) => b.lastSeen - a.lastSeen),
+    hint: str(d.hint),
+    self: {
+      id: str(selfRaw.id).trim(),
+      address: str(selfRaw.address).trim(),
+      port: Math.trunc(num(selfRaw.port)) || 17890,
+    },
+  };
+}
+
+/** 好友直邀：把房间邀请发到好友忆链收件箱（对方点接受才进房）。
+ * 旧核心无此接口回 503，调用方退回复制邀请。 */
+export async function teamInviteSend(args: {
+  toUrl: string; fromName: string; captainUrl: string; code: string;
+}): Promise<void> {
+  await post('/api/team/invite-send', {
+    toUrl: mustCaptainUrl(args.toUrl), fromName: args.fromName,
+    captainUrl: mustCaptainUrl(args.captainUrl), code: args.code.trim(),
+  });
+}
+
+/** 本机待处理直邀列表（过期 core 已清）。 */
+export async function teamInvites(): Promise<TeamInvite[]> {
+  const d = await api<{ invites?: unknown[] }>('/api/team/invites', {
+    timeoutMs: 8_000,
+  });
+  return (Array.isArray(d.invites) ? d.invites : [])
+    .filter((x): x is Row => !!x && typeof x === 'object')
+    .map((r) => ({
+      id: str(r.id), fromName: str(r.fromName) || '队友',
+      captainUrl: str(r.captainUrl), code: str(r.code),
+      at: num(r.at), expiresAt: num(r.expiresAt),
+    }))
+    .filter((i) => i.id && i.captainUrl && /^\d{6}$/.test(i.code));
+}
+
+export async function teamInviteDismiss(id: string): Promise<void> {
+  await post('/api/team/invites/dismiss', { id });
+}
+
+/** 好友探活：经本机 core 探对方忆链 sidecar（不走错码 pull，
+ * 不触发对方邀请码限速）。地址非法抛错、连不上回 false。 */
+export async function teamPingFriend(address: string): Promise<boolean> {
+  const d = await post<{ online?: boolean }>('/api/team/ping-friend', {
+    address: mustCaptainUrl(address),
+  });
+  return d.online === true;
 }
 
 export async function teamCreate(): Promise<{ code: string; hint: string }> {

@@ -334,6 +334,11 @@ export const TEAM_SIDEBAR_EVENT = 'memchain:team-sidebar';
 /** Sidebar 右键分配成功后广播，TeamPanel 据此绑定任务->对话映射 */
 export const TEAM_ASSIGN_EVENT = 'memchain:team-assign-session';
 
+/** 好友直邀收件箱条目（core invite 真值，5 分钟过期） */
+export interface TeamInvite {
+  id: string; fromName: string; captainUrl: string; code: string;
+  at: number; expiresAt: number;
+}
 export interface TeamEvent {
   seq: number; type: string; memberId?: string; at?: number;
   payload?: unknown;

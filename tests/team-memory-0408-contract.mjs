@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 const r=(p)=>fs.readFileSync(p,'utf8');let n=0;const ok=(name,c)=>{if(!c)throw new Error(name);n++};
-ok('version',r('app/package.json').includes('0.4.8')&&r('sidecar/server.mjs').includes("'0.4.8'"));
+ok('version',r('app/package.json').includes('0.4.9')&&r('sidecar/server.mjs').includes("'0.4.9'"));
 ok('extract idempotent',r('crates/memchain-memory/src/extract.rs').includes('reextract_breakthrough_is_idempotent'));
 ok('subtask ownership rust',r('crates/memchain-team/src/collab.rs').includes('只能在指派给自己的父任务'));
 ok('subtask ownership ts',r('app/src/lib/teamCollab.ts').includes('parent.assignee !== from'));

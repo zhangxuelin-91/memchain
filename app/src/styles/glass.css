@@ -1747,3 +1747,24 @@ html[data-theme="dark"] .rail-bar,html[data-theme="dark"] .left-panel{
     linear-gradient(180deg,
       color-mix(in srgb,var(--panel) 48%,transparent),
       color-mix(in srgb,var(--panel) 36%,transparent))!important}
+
+/* ---------- 审计 0.4.8 后小修：嵌套磨砂减负 + 询问选项悬停 ----------
+ * .ask-opt 在 .ask-card（frost-strong）内、.pv-ctl button/.pv-meta div
+ * 在 .deliver-viewer（frost-strong）内，父层已做 backdrop 高斯模糊；
+ * 子层再各 blur(36px) 是嵌套 backdrop root，滚动/流式时逐个重算
+ * 只掉帧、视觉无增益。子层保留半透底+玻璃线，模糊交给父层一层。
+ * 另：splash.css 在 glass 之后加载，.ask-opt:hover 把字色改成 --bg，
+ * 但 glass 的 frost-chip !important 盖掉悬停黑底 -> 悬停时浅字压浅底
+ * 看不见。此处把悬停反色一并 !important 锁定。 */
+.ask-card .ask-opt,.deliver-viewer .pv-ctl button,.deliver-viewer .pv-meta div{
+  -webkit-backdrop-filter:none;backdrop-filter:none}
+.ask-opt:hover:not(.on):not(:disabled){
+  background:var(--ink)!important;color:var(--on-accent)!important}
+.ask-opt:disabled{cursor:default;opacity:.55}
+.ask-opt.on:disabled{opacity:1}
+/* 无 backdrop-filter 的引擎兜底：半透面改近实底，避免透字难读 */
+@supports not ((backdrop-filter:blur(1px)) or (-webkit-backdrop-filter:blur(1px))){
+  :root{--frost:var(--panel);--frost-strong:var(--panel);
+    --frost-chip:var(--panel2);--glass:var(--panel);
+    --glass-strong:var(--panel);--glass-chip:var(--panel2)}
+}

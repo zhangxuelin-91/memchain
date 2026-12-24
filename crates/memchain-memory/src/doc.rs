@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 
+use crate::query::SYN_GROUPS;
 use crate::search::Node;
 use crate::text::{embed_local, tokenize};
 use crate::{is_js_space, js_len};
@@ -368,6 +369,47 @@ fn is_value_char(c: char) -> bool {
     !is_js_space(c) && !matches!(c, '，' | '。' | '；' | '、' | '！' | '？')
 }
 
+/// 无「的」句式的主体-属性拆分：「青岚计划预算是1000元」抽出的
+/// attr 是整串「青岚计划预算」、subject 为空，时序冲突分组永不
+/// 触发，旧版靠词面压过新版（探针实测）。attr 以已知属性词
+/// （同义词表成员）结尾且前缀像主体时拆开；疑问式成员
+/// （多少钱/谁负责…）不是属性名，不拆；前缀只是项目/计划等
+/// 通用词时不拆（分不出是哪一个项目，宁缺勿错组）。
+fn split_subject_attr(attr: String, subject: String) -> (String, String) {
+    if !subject.is_empty() {
+        return (attr, subject);
+    }
+    let mut best: Option<&str> = None;
+    for member in SYN_GROUPS.iter().flat_map(|g| g.iter()) {
+        if js_len(member) < 2
+            || member.contains("多少")
+            || member.contains('谁')
+            || member.contains('哪')
+            || member.contains("什么")
+            || !attr.ends_with(member)
+            || attr.len() <= member.len()
+        {
+            continue;
+        }
+        if best.map_or(true, |b| member.len() > b.len()) {
+            best = Some(member);
+        }
+    }
+    if let Some(member) = best {
+        let prefix = &attr[..attr.len() - member.len()];
+        let subject = clean_subject(prefix);
+        if js_len(&subject) >= 2
+            && ![
+                "项目", "计划", "方案", "工程", "课题", "行动", "系统", "平台",
+            ]
+            .contains(&subject.as_str())
+        {
+            return (member.to_string(), subject);
+        }
+    }
+    (attr, subject)
+}
+
 /// 抽取属性-值对：两条 JS 正则的等价扫描。
 pub(crate) fn extract_pairs(body: &str) -> Vec<AttrValue> {
     let mut pairs = Vec::new();
@@ -402,8 +444,10 @@ pub(crate) fn extract_pairs(body: &str) -> Vec<AttrValue> {
                 }
                 if val_end > val_start {
                     let attr = clean_attr(&chars[i..verb_at].iter().collect::<String>());
+                    let subject = subject_of(body, &attr);
+                    let (attr, subject) = split_subject_attr(attr, subject);
                     pairs.push(AttrValue {
-                        subject: subject_of(body, &attr),
+                        subject,
                         attr,
                         value: chars[val_start..val_end].iter().collect(),
                     });
@@ -437,8 +481,10 @@ pub(crate) fn extract_pairs(body: &str) -> Vec<AttrValue> {
                 }
                 if val_end > val_start {
                     let attr = clean_attr(&chars[i..colon_at].iter().collect::<String>());
+                    let subject = subject_of(body, &attr);
+                    let (attr, subject) = split_subject_attr(attr, subject);
                     pairs.push(AttrValue {
-                        subject: subject_of(body, &attr),
+                        subject,
                         attr,
                         value: chars[val_start..val_end].iter().collect(),
                     });
@@ -506,7 +552,10 @@ pub fn doc_entry_cached(n: &Node) -> std::sync::Arc<DocEntry> {
     use std::sync::{Arc, Mutex, OnceLock};
     static CACHE: OnceLock<Mutex<Map<String, Arc<DocEntry>>>> = OnceLock::new();
     const CAP: usize = 8192;
-    let sig = format!("{}\u{1}{}\u{1}{}\u{1}{}", n.title, n.body, n.tags, n.sem_keys);
+    let sig = format!(
+        "{}\u{1}{}\u{1}{}\u{1}{}",
+        n.title, n.body, n.tags, n.sem_keys
+    );
     let cache = CACHE.get_or_init(|| Mutex::new(Map::new()));
     if let Ok(map) = cache.lock() {
         if let Some(hit) = map.get(&sig) {

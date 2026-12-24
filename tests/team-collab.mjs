@@ -70,8 +70,33 @@ check('转让只认指名接任者', st.transferAccept?.code === '654321'
   check('未指派改状态即认领、他人不能再翻',
     t.assignee === 'm1' && t.status === 'doing', JSON.stringify(t));
   check('子任务冒名指派改回创建者', s1x.assignee === 'm1', JSON.stringify(s1x));
-  check('孤儿子任务升顶层可见', s2x.parentTaskId === '' && s2x.assignee === 'm2',
-    JSON.stringify(s2x));
+  // 与 Rust 同口径：无归属子任务丢弃（父任务不在视图时不做
+  // 界面看不见的孤儿，也不让队员凭空建顶层分工）
+  check('孤儿子任务丢弃', s2x === undefined, JSON.stringify(st2.tasks));
+}
+
+// 会话绑定由事件流重建 + 同一子对话重复分派丢弃（同 Rust）
+{
+  const st3 = tc.reduceTeamEvents([
+    ev(1, 'join', 'm1', null),
+    ev(2, 'join', 'm2', null),
+    ev(3, 'task', 'captain', { taskId: 't1', title: '活', assignee: 'm1', parentSessionId: 'p1', childSessionId: 'c1' }),
+    ev(4, 'task', 'captain', { taskId: 't2', title: '活', assignee: 'm2', childSessionId: 'c1' }),
+  ]);
+  check('会话绑定重建/重复分派丢弃', st3.tasks.length === 1
+    && st3.tasks[0].parentSessionId === 'p1'
+    && st3.tasks[0].childSessionId === 'c1'
+    && st3.tasks[0].assignee === 'm1', JSON.stringify(st3.tasks));
+  const friends = tc.sanitizeFriends([
+    { id: 'f1', name: '甲', address: 'http://192.168.1.8:17890', memberId: 'peer1' },
+    { id: 'f2', name: '甲改名', address: 'http://192.168.1.9:17890', memberId: 'peer1' },
+    { id: 'f3', name: '', address: '', memberId: '' },
+    { id: 'f4', name: '乙', address: 'http://192.168.1.8:17890', memberId: 'peer2' },
+    'junk', null,
+  ]);
+  check('好友名单清洗去重', friends.length === 2
+    && friends[0].name === '甲' && friends[1].name === '乙',
+    JSON.stringify(friends));
 }
 
 // 乱序 + 重复到达收敛一致

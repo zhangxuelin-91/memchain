@@ -81,13 +81,19 @@ function MessageBody({ text, onAsk, busy }: {
   const [picked, setPicked] = useState<Record<number, string[]>>({});
   const [custom, setCustom] = useState<Record<number, string>>({});
   const [answered, setAnswered] = useState(false);
+  // 提交中锁：answered 只在发送被受理后置位，await 期间连点/连按
+  // Enter 会重复发同一份答案（审计 0.4.8 后小修）
+  const [submitting, setSubmitting] = useState(false);
   const partsOf = (i: number) =>
     [...(picked[i] ?? []), (custom[i] ?? '').trim()].filter(Boolean);
   const ready = asks.length > 0 && asks.every((_, i) => partsOf(i).length > 0);
   const answerAll = async () => {
-    if (!ready || answered || busy) return;
-    const msg = asks.map((a, i) => `${a.q} —— 我选：${partsOf(i).join('、')}`).join('\n');
-    if (await onAsk?.(msg)) setAnswered(true);
+    if (!ready || answered || busy || submitting) return;
+    setSubmitting(true);
+    try {
+      const msg = asks.map((a, i) => `${a.q} —— 我选：${partsOf(i).join('、')}`).join('\n');
+      if (await onAsk?.(msg)) setAnswered(true);
+    } finally { setSubmitting(false); }
   };
   const { head, folds } = splitMessageBlocks(clean);
   const { text: headText, images } = extractImageAttachments(head);
@@ -106,7 +112,7 @@ function MessageBody({ text, onAsk, busy }: {
           <b>{a.q}</b>
           <div className="ask-opts">
             {a.options.map((o) => (
-              <button key={o} type="button" disabled={answered}
+              <button key={o} type="button" disabled={answered || submitting}
                 className={`ask-opt${(picked[i] ?? []).includes(o) ? ' on' : ''}`}
                 aria-pressed={(picked[i] ?? []).includes(o)}
                 onClick={() => setPicked((v) => {
@@ -117,7 +123,7 @@ function MessageBody({ text, onAsk, busy }: {
             ))}
           </div>
           <div className="ask-custom">
-            <input value={custom[i] ?? ''} disabled={answered}
+            <input value={custom[i] ?? ''} disabled={answered || submitting}
               placeholder="或自己补充一句…"
               onChange={(e) => setCustom((v) => ({ ...v, [i]: e.target.value }))}
               onKeyDown={(e) => {
@@ -129,9 +135,9 @@ function MessageBody({ text, onAsk, busy }: {
       {asks.length > 0 && (
         <div className="ask-custom">
           <button type="button" className="ask-opt"
-            disabled={answered || busy || !ready}
+            disabled={answered || busy || submitting || !ready}
             onClick={() => void answerAll()}>
-            {answered ? '已回答' : busy ? '生成中，稍等再答' : ready ? '确定' : '每题选一项或补充后确定'}
+            {answered ? '已回答' : submitting ? '发送中…' : busy ? '生成中，稍等再答' : ready ? '确定' : '每题选一项或补充后确定'}
           </button>
         </div>
       )}

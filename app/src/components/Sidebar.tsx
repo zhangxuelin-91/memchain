@@ -123,8 +123,10 @@ export default function Sidebar({
   const assignBusyRef = useRef(false);
   useEffect(() => {
     const onSide = (e: Event) => {
-      const d = (e as CustomEvent<TeamSidebarState>).detail;
-      if (d && Array.isArray(d.members)) setTeamSideLocal(d);
+      const d = (e as CustomEvent<TeamSidebarState | null>).detail;
+      // null = 已退出房间，清左栏团队头像/分配菜单数据源
+      if (d === null) { setTeamSideLocal(null); setAssignMenu(null); }
+      else if (d && Array.isArray(d.members)) setTeamSideLocal(d);
     };
     const onStorage = (e: StorageEvent) => {
       if (e.key === TEAM_SIDEBAR_KEY) setTeamSideLocal(loadTeamSidebar());
@@ -141,7 +143,7 @@ export default function Sidebar({
       || Object.keys(teamSide.taskSessions).length > 0);
   useEffect(() => {
     if (!hasTeamPresence) return;
-    const iv = setInterval(() => setNowTick(Date.now()), 10_000);
+    const iv = setInterval(() => setNowTick(Date.now()), 5_000);
     return () => clearInterval(iv);
   }, [hasTeamPresence]);
   // 分配子菜单：点菜单外/Esc/窗口变化即关（App 右键菜单同关）
@@ -313,13 +315,20 @@ export default function Sidebar({
   /** 可分配的队员：快照优先；快照还没发布（重启后没开团队页）
    * 时退到 store 房间成员 id，名字/在线等 TeamPanel 发布后补齐。 */
   const assignableMembers = (): TeamPresenceMember[] => {
-    const fromSide = (teamSide?.members ?? [])
-      .filter((m) => m.id !== 'captain' && m.id !== teamSide?.myId);
-    if (fromSide.length) return fromSide;
+    // 快照与 store 名单合并：快照可能还没跟上刚进房的队员，
+    // store 名单可能还没跟上刚退出的——以快照资料为准补齐，
+    // store 独有成员先按 id 显示、在线等下轮快照补（不冒充在线）
+    const byId = new Map<string, TeamPresenceMember>();
+    for (const m of teamSide?.members ?? []) {
+      if (m.id !== 'captain' && m.id !== teamSide?.myId) byId.set(m.id, m);
+    }
     const team = useAppStore.getState().team;
-    return (team?.members ?? []).map((id) => ({
-      id, name: id, lastSeen: 0,
-    }));
+    for (const id of team?.members ?? []) {
+      if (id !== 'captain' && id !== teamSide?.myId && !byId.has(id)) {
+        byId.set(id, { id, name: id, lastSeen: 0 });
+      }
+    }
+    return [...byId.values()];
   };
   const isCaptain = () =>
     teamSide?.role === 'captain'
@@ -381,8 +390,9 @@ export default function Sidebar({
         if (existingTaskId && teamSide?.taskSessions[session.id]?.status === 'done') {
           store.showNotice('任务已完成，不能改派'); return;
         }
-        const taskId = existingTaskId || `task-${Date.now().toString(36)}-`
-          + Math.random().toString(36).slice(2, 8);
+        // taskId 与对话确定性绑定（同 TeamPanel）：响应丢失
+        // 重点/面板与右键各分一次都落同一任务，core 幂等去重
+        const taskId = existingTaskId || `task-${session.id}`;
         await api.teamPush(existingTaskId ? {
           code: team.code, type: 'reassign', memberId: 'captain',
           payload: { taskId, assignee: member.id, at: Date.now() },
@@ -435,6 +445,59 @@ export default function Sidebar({
     } catch (err) {
       store.showNotice(
         `分配失败：${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      assignBusyRef.current = false;
+      setAssignBusyId(null);
+    }
+  };
+
+  /** 队长接管离线队员的会话：右键灰行直接接管（同团队页
+   * 任务卡按钮），指派改回队长、整行恢复不灰，状态保留。 */
+  const takeoverSession = async () => {
+    if (!assignMenu || assignBusyRef.current) return;
+    const presence = teamSide?.taskSessions[assignMenu.sessionId];
+    const store = useAppStore.getState();
+    if (!presence?.taskId || presence.status === 'done') return;
+    if (teamSide?.dissolved) {
+      store.showNotice('房间已解散，重新开房后再接管');
+      return;
+    }
+    assignBusyRef.current = true;
+    setAssignBusyId('takeover');
+    try {
+      const team = store.team;
+      if (!team || team.role !== 'captain') {
+        throw new Error('只有队长能接管，确认已创建房间');
+      }
+      await api.teamPush({
+        code: team.code, type: 'takeover', memberId: 'captain',
+        payload: { taskId: presence.taskId, at: Date.now() },
+      });
+      setTeamSideLocal((prev) => {
+        if (!prev) return prev;
+        const next: TeamSidebarState = {
+          ...prev,
+          taskSessions: {
+            ...prev.taskSessions,
+            [assignMenu.sessionId]: {
+              ...presence, assigneeId: 'captain',
+              assigneeName: '队长', assigneeLastSeen: Date.now(),
+            },
+          },
+          updatedAt: Date.now(),
+        };
+        try {
+          localStorage.setItem(TEAM_SIDEBAR_KEY, JSON.stringify(next));
+        } catch { /* 存不下只影响跨刷新头像 */ }
+        return next;
+      });
+      store.showNotice(
+        `已接管 ${presence.assigneeName} 的离线任务，指派改回队长`);
+      setAssignMenu(null);
+      closeAppCtxMenu();
+    } catch (err) {
+      store.showNotice(
+        `接管失败：${err instanceof Error ? err.message : String(err)}`);
     } finally {
       assignBusyRef.current = false;
       setAssignBusyId(null);
@@ -662,6 +725,32 @@ export default function Sidebar({
             <span>{sessions.find((x) => x.id === assignMenu.sessionId)?.title
               || '未命名对话'}</span>
           </div>
+          {(() => {
+            const cur = teamSide?.taskSessions[assignMenu.sessionId];
+            const curOffline = !!cur?.assigneeId
+              && cur.assigneeId !== 'captain'
+              && cur.assigneeId !== teamSide?.myId
+              && !presenceOnline(cur.assigneeLastSeen, nowTick)
+              && cur.status !== 'done';
+            return cur?.assigneeId ? (
+              <>
+                <p className="team-assign-empty">
+                  当前指派 {cur.assigneeName}
+                  {curOffline ? '（离线，会话已变灰）' : ''}
+                </p>
+                {curOffline && !teamSide?.dissolved && (
+                  <button role="menuitem" disabled={!!assignBusyId}
+                    title="接管离线队员的任务，指派改回队长"
+                    onClick={() => void takeoverSession()}>
+                    <span className="team-assign-name">接管离线任务</span>
+                    <span className="team-assign-state">
+                      {assignBusyId === 'takeover' ? '接管中…' : '队长接手'}
+                    </span>
+                  </button>
+                )}
+              </>
+            ) : null;
+          })()}
           {teamSide?.dissolved ? (
             <p className="team-assign-empty">
               房间已解散，重新开房后再分配</p>

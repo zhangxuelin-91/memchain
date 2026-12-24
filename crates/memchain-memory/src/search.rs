@@ -518,11 +518,7 @@ pub fn apply_mistakes(
     if chain_len > 0 {
         let rest = scored.split_off(chain_len);
         let mut rest = rest;
-        rest.sort_by(|a, b| {
-            b.rank
-                .partial_cmp(&a.rank)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
+        rest.sort_by(cmp_hits);
         inject.extend(scored);
         inject.extend(rest);
         return inject;
@@ -531,12 +527,105 @@ pub fn apply_mistakes(
         inject.extend(scored);
         scored = inject;
     }
-    scored.sort_by(|a, b| {
-        b.rank
-            .partial_cmp(&a.rank)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
+    scored.sort_by(cmp_hits);
     scored
+}
+
+/// 历史意图：明说原来/最初/旧版…时查旧版；但「不要原来的数，
+/// 现在多少」是否定旧版不是查旧版，标记前紧贴否定词时不算
+/// （审计实测误判 oldest）。
+fn is_historical_query(q: &str) -> bool {
+    [
+        "原来", "最初", "旧版", "旧的", "历史", "曾经", "以前", "原先",
+    ]
+    .iter()
+    .any(|marker| {
+        q.match_indices(marker).any(|(at, _)| {
+            let before = &q[..at];
+            !["不要", "不是", "不用", "别用", "别看", "勿用", "非"]
+                .iter()
+                .any(|neg| before.ends_with(neg))
+        })
+    })
+}
+
+/// 时序冲突组胜者：时间优先；同刻以更新表述定新旧（批量提炼
+/// 同毫秒时传入顺序不可靠，旧版排前面曾误判 latest）。
+/// historical 时反过来取最早版。
+fn cohort_winner<'a>(list: &'a [CohortItem], historical: bool) -> Option<&'a CohortItem> {
+    list.iter().reduce(|a, x| {
+        let x_wins = if historical {
+            x.created < a.created || (x.created == a.created && !x.update_marker && a.update_marker)
+        } else {
+            x.created > a.created || (x.created == a.created && x.update_marker && !a.update_marker)
+        };
+        if x_wins {
+            x
+        } else {
+            a
+        }
+    })
+}
+
+/// 当前口径下已被取代的节点 id 集（Zep/Graphiti 双时态失效：
+/// 旧边失效不删除）。胜者同值旧节点不算失效（值仍是当前值）；
+/// 节点在任一冲突组落败即入集。查历史时不使用本集。
+fn superseded_ids(corpus: &Corpus) -> HashSet<String> {
+    let mut out = HashSet::new();
+    for list in corpus.cohorts.values() {
+        if let Some(winner) = cohort_winner(list, false) {
+            for item in list {
+                if item.id != winner.id && item.value != winner.value {
+                    out.insert(item.id.clone());
+                }
+            }
+        }
+    }
+    out
+}
+
+/// 命中确定性排序：分高优先，同分新者优先，再同 id 字典序。
+/// DB 返回序/传入序变化不许改变结果（同正文重复保留哪份、
+/// TopK 截断留谁都由此定死，可靠性口径）。
+fn cmp_hits(a: &SearchHit, b: &SearchHit) -> std::cmp::Ordering {
+    b.rank
+        .partial_cmp(&a.rank)
+        .unwrap_or(std::cmp::Ordering::Equal)
+        .then_with(|| b.node.created.cmp(&a.node.created))
+        .then_with(|| a.node.id.cmp(&b.node.id))
+}
+
+/// 图邻居候选入集：同一邻居被多锚点/多跳命中只留最高分一份
+/// （解释链随最高分走）；已在直接命中中或已被新版取代的节点
+/// 不作邻居召回（旧事实不靠关联回流）。
+fn offer_neighbor(
+    extra: &mut Vec<SearchHit>,
+    node: &Node,
+    rank: f64,
+    anchor_id: &str,
+    shared_keys: Vec<String>,
+    in_scored: &HashSet<String>,
+    superseded: &HashSet<String>,
+) {
+    if rank <= 0.0 || in_scored.contains(&node.id) || superseded.contains(&node.id) {
+        return;
+    }
+    let rank = round3(rank);
+    match extra.iter_mut().find(|h| h.node.id == node.id) {
+        Some(prev) => {
+            if rank > prev.rank {
+                prev.rank = rank;
+                prev.anchor_id = Some(anchor_id.to_string());
+                prev.shared_keys = shared_keys;
+            }
+        }
+        None => {
+            let mut hit = SearchHit::bare(node.clone(), rank, 0.0, 0.0, "graph-neighbor");
+            hit.anchor_id = Some(anchor_id.to_string());
+            hit.shared_keys = shared_keys;
+            extra.push(hit);
+        }
+    }
 }
 
 /// 混合检索主入口（JS `searchMemory`）。nodes 应已按作用域筛好；
@@ -554,6 +643,15 @@ pub fn search_memory(
         return Vec::new();
     }
     let corpus = build_corpus(nodes, opts.mode);
+    let historical = is_historical_query(&q);
+    // 已被新版取代的节点集：不只查该属性时才失效——泛问时旧值
+    // 节点靠词面重复压过新版、摘要注入又不带旧版标注，是旧事实
+    // 回流污染（探针实测）。查历史时旧版正是所求，不失效。
+    let superseded: HashSet<String> = if opts.mode == SearchMode::Bm25 || historical {
+        HashSet::new()
+    } else {
+        superseded_ids(&corpus)
+    };
     let n_docs = nodes.len() as f64;
     let (k1, b) = (1.5f64, 0.75f64);
     let idf_of = |df: &HashMap<String, usize>, t: &str| -> f64 {
@@ -592,23 +690,6 @@ pub fn search_memory(
         if pq.clean.is_empty() {
             return Vec::new(); // 纯套话查询无内容词，不靠向量噪声乱召回
         }
-        // 时序冲突：查当前事实默认最新版胜出，明说原来/最初/旧版时反过来；
-        // 但「不要原来的数，现在多少」是否定旧版不是查旧版，标记前
-        // 近距离有否定词时不算历史意图（审计实测误判 oldest）。
-        let historical = [
-            "原来", "最初", "旧版", "旧的", "历史", "曾经", "以前", "原先",
-        ]
-        .iter()
-        .any(|marker| {
-            q.match_indices(marker).any(|(at, _)| {
-                // 紧贴标记前的否定短语才算否定旧版（不要原来/不是旧版…），
-                // 「记不清以前的」这类远处否定字不误伤
-                let before = &q[..at];
-                !["不要", "不是", "不用", "别用", "别看", "勿用", "非"]
-                    .iter()
-                    .any(|neg| before.ends_with(neg))
-            })
-        });
         // 精确子串的稀有度：内容块在多少节点里逐字出现
         let chunk_idf: Vec<f64> = pq
             .chunks
@@ -626,15 +707,13 @@ pub fn search_memory(
             })
             .collect();
         let q_vec_local = embed_local(&pq.clean, 256);
-        let newest = nodes.iter().map(|n| n.created).max().unwrap_or(0);
-        let oldest = nodes.iter().map(|n| n.created).min().unwrap_or(0);
         let query_canon: HashSet<&str> = pq.phrases.iter().map(|p| canon_attr(p)).collect();
         let (prefix, suffix, contains) = (
             pq.cons.prefix.as_deref(),
             pq.cons.suffix.as_deref(),
             pq.cons.contains.as_deref(),
         );
-        nodes
+        let mut hits: Vec<SearchHit> = nodes
             .iter()
             .zip(corpus.entries.iter())
             .map(|(n, e)| {
@@ -834,15 +913,12 @@ pub fn search_memory(
                 if n.kind.starts_with("TAG") {
                     rank *= 1.05; // TAG 因果链优先（温和，不压过相关性）
                 }
-                // Generative Agents/Mem0 融合分：相关性之外温和叠加
-                // 重要度（提炼 score）与新近度（相对语料时间跨度衰减，
-                // 查历史时反转）。幅度封顶 ±8%，不压过词面/时序证据。
+                // Generative Agents/Mem0 融合分（重要度部分）：
+                // 提炼 score 温和叠加，幅度封顶 ±6%，不压证据。
+                // 新近度在命中集上后算（见下方），不在此算。
                 if rank > 0.0 {
                     let imp = (n.score.clamp(0.0, 100.0) / 100.0 - 0.5) * 0.12;
-                    let span = (newest - oldest).max(1) as f64;
-                    let age = ((newest - n.created).max(0) as f64 / span).clamp(0.0, 1.0);
-                    let rec = if historical { age } else { 1.0 - age };
-                    rank *= 1.0 + imp + (rec - 0.5) * 0.08;
+                    rank *= 1.0 + imp;
                 }
                 if draft_subject {
                     rank *= 0.92; // 备选/草案/下级单位主体让位于正式记录
@@ -883,22 +959,7 @@ pub fn search_memory(
                         Some(l) => l,
                         None => continue,
                     };
-                    // 胜者：时间优先；同刻以更新表述定新旧（批量提炼
-                    // 同毫秒时传入顺序不可靠，旧版排前面曾误判 latest）
-                    let winner = list.iter().reduce(|a, x| {
-                        let x_wins = if historical {
-                            x.created < a.created
-                                || (x.created == a.created && !x.update_marker && a.update_marker)
-                        } else {
-                            x.created > a.created
-                                || (x.created == a.created && x.update_marker && !a.update_marker)
-                        };
-                        if x_wins {
-                            x
-                        } else {
-                            a
-                        }
-                    });
+                    let winner = cohort_winner(list, historical);
                     if let Some(winner) = winner {
                         temporal = Some(if winner.id == n.id {
                             if historical {
@@ -917,20 +978,39 @@ pub fn search_memory(
                     Some("superseded") => rank *= 0.32,
                     _ => {}
                 }
+                // 未问该属性但本节点已失效：标注旧版并温和降权，
+                // 摘要注入带「旧版，已被新版取代」，不裸奔污染
+                if temporal.is_none() && superseded.contains(&n.id) {
+                    temporal = Some("superseded");
+                    rank *= 0.55;
+                }
                 let mut hit =
                     SearchHit::bare(n.clone(), round3(rank), round3(s), round3(vec), vec_src);
                 hit.temporal = temporal.map(|t| t.to_string());
                 hit
             })
-            .collect()
+            .collect::<Vec<SearchHit>>();
+        // 新近度（Generative Agents 指数衰减，半衰期 45 天，封顶
+        // ±4%，查历史反转）：参照点取命中集最新时间而非全语料——
+        // 一条未命中的远古/未来异常时间戳（团队时钟漂移）不许把
+        // 全体新近度压平；同月内先后只差毫厘，跨季旧记忆让位。
+        let newest_hit = hits
+            .iter()
+            .filter(|h| h.rank > 0.0)
+            .map(|h| h.node.created)
+            .max()
+            .unwrap_or(0);
+        for h in hits.iter_mut().filter(|h| h.rank > 0.0) {
+            let age_days = (newest_hit - h.node.created).max(0) as f64 / 86_400_000.0;
+            let fresh = 0.5f64.powf(age_days / 45.0);
+            let rec = if historical { 1.0 - fresh } else { fresh };
+            h.rank = round3(h.rank * (1.0 + (rec - 0.5) * 0.08));
+        }
+        hits
     };
 
     scored.retain(|x| x.rank > 0.0);
-    scored.sort_by(|a, b| {
-        b.rank
-            .partial_cmp(&a.rank)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
+    scored.sort_by(cmp_hits);
 
     if opts.mode != SearchMode::Bm25 {
         // 同正文重复节点只保留最高分一份，不挤占 TopK 名额
@@ -949,89 +1029,198 @@ pub fn search_memory(
         // 与已选高度重叠的近重复，避免 TopK 被同一事实的复述占满。
         if scored.len() > 2 {
             let toks = |h: &SearchHit| -> HashSet<String> {
-                tokenize(&h.node.body).into_iter().filter(|x| js_len(x) > 1).collect()
+                tokenize(&h.node.body)
+                    .into_iter()
+                    .filter(|x| js_len(x) > 1)
+                    .collect()
             };
             let mut pool: Vec<SearchHit> = scored.drain(1..).collect();
             let mut picked_toks: Vec<HashSet<String>> = vec![toks(&scored[0])];
             while !pool.is_empty() {
-                let mut best_i = 0; let mut best_v = f64::MIN;
+                let mut best_i = 0;
+                let mut best_v = f64::MIN;
                 for (i, h) in pool.iter().enumerate() {
                     let ht = toks(h);
-                    let sim = picked_toks.iter().map(|pt| {
-                        let inter = ht.intersection(pt).count() as f64;
-                        let union = ht.union(pt).count().max(1) as f64;
-                        inter / union
-                    }).fold(0.0f64, f64::max);
+                    let sim = picked_toks
+                        .iter()
+                        .map(|pt| {
+                            let inter = ht.intersection(pt).count() as f64;
+                            let union = ht.union(pt).count().max(1) as f64;
+                            inter / union
+                        })
+                        .fold(0.0f64, f64::max);
                     let v = h.rank * (1.0 - 0.35 * sim);
-                    if v > best_v { best_v = v; best_i = i; }
+                    if v > best_v {
+                        best_v = v;
+                        best_i = i;
+                    }
                 }
                 let h = pool.remove(best_i);
                 picked_toks.push(toks(&h));
                 scored.push(h);
-                if scored.len() >= limit.max(1) * 3 { scored.extend(pool); break; }
+                if scored.len() >= limit.max(1) * 3 {
+                    scored.extend(pool);
+                    break;
+                }
             }
         }
         // 图邻居召回（fact-intent 意图边，nvwabase/A-MEM/Zep 图记忆）：
         // Top3 锚点靠共享意图键（tags/sem_keys）把关联事实带回，
         // 即使词面未命中，让关联事实成组出现而非孤点。
-        // 强化口径：共享 >=2 键且至少 1 个实质键（只共享决定/预算
-        // 这类泛化键是同类事、不是同一件事，不召回）；分数按锚点
-        // 衰减且封顶 0.5 倍锚点（共享键再多也不许反超锚点本身）；
-        // 同一邻居被多锚点命中取最高分一份。只补不在结果中的节点。
+        // 口径：共享 >=2 键且至少 1 个非枢纽实质键（只共享决定/预算
+        // 这类泛化键是同类事；只共享过半节点都有的枢纽键——如全库
+        // 都挂的项目名+财务线——同样只是同类事，探针实测误召回食堂
+        // 菜单）；父/子链直连是强边，共享 1 个实质键即可带回（提炼
+        // 顺序链上相邻且同实体=上下文延续，无实质键共享的邻时噪声
+        // 不带）；二跳经一跳邻居/强关联直接命中衰减带回（预算→
+        // 采购清单→供应商报价这类链式关联一跳够不着）。分数按锚点
+        // 衰减且封顶 0.5 倍锚点；已被取代的旧版不作邻居、不作锚点。
         {
             use crate::layers::{intent_keys_of, is_generic_intent_key};
             let in_scored: HashSet<String> = scored.iter().map(|h| h.node.id.clone()).collect();
-            let keys_of = |n: &Node| -> HashSet<String> {
-                intent_keys_of(n)
-                    .into_iter()
-                    .map(|k| k.to_lowercase())
-                    .filter(|k| k.chars().count() >= 2)
-                    .collect()
+            // 意图键全语料只解析一遍（旧版每锚点重解析全部节点）
+            let keys_all: Vec<HashSet<String>> = nodes
+                .iter()
+                .map(|n| {
+                    intent_keys_of(n)
+                        .into_iter()
+                        .map(|k| k.to_lowercase())
+                        .filter(|k| k.chars().count() >= 2)
+                        .collect()
+                })
+                .collect();
+            let mut key_df: HashMap<&str, usize> = HashMap::new();
+            for keys in &keys_all {
+                for k in keys {
+                    *key_df.entry(k.as_str()).or_insert(0) += 1;
+                }
+            }
+            let is_hub = |k: &str| {
+                let df = key_df.get(k).copied().unwrap_or(0);
+                df >= 9 && df * 2 > nodes.len()
             };
-            let mut extra: Vec<SearchHit> = Vec::new();
-            let top_rank = scored.first().map(|h| h.rank).unwrap_or(0.0);
-            for anchor in scored.iter().take(3).filter(|h| h.rank >= top_rank * 0.5) {
-                let akeys = keys_of(&anchor.node);
-                if akeys.len() < 2 { continue; }
-                for n in nodes {
-                    if in_scored.contains(&n.id) { continue; }
-                    let nkeys = keys_of(n);
-                    let shared: Vec<&String> = akeys.intersection(&nkeys).collect();
-                    if shared.len() < 2
-                        || !shared.iter().any(|k| !is_generic_intent_key(k))
-                    {
-                        continue;
-                    }
+            // 边判定：返回 (衰减因子, 共享键解释链)
+            let edge = |from: usize, to: usize| -> Option<(f64, Vec<String>)> {
+                if from == to {
+                    return None;
+                }
+                let shared: Vec<&String> = keys_all[from].intersection(&keys_all[to]).collect();
+                let has_substantive = shared.iter().any(|k| !is_generic_intent_key(k));
+                let has_rare_substantive = shared
+                    .iter()
+                    .any(|k| !is_generic_intent_key(k) && !is_hub(k));
+                let to_is_parent = nodes[from].parent.as_deref() == Some(nodes[to].id.as_str());
+                let to_is_child = nodes[to].parent.as_deref() == Some(nodes[from].id.as_str());
+                let mut shared_keys: Vec<String> = shared.iter().map(|k| (*k).clone()).collect();
+                shared_keys.sort();
+                if (to_is_parent || to_is_child) && has_substantive {
+                    shared_keys.push(if to_is_parent { "父链" } else { "子链" }.to_string());
+                    let factor = (0.16 * shared.len() as f64).clamp(0.30, 0.5);
+                    return Some((factor, shared_keys));
+                }
+                if shared.len() >= 2 && has_rare_substantive {
                     let factor = (0.16 * shared.len() as f64).min(0.5);
-                    let rank = round3(anchor.rank * factor);
-                    let mut shared_keys: Vec<String> =
-                        shared.iter().map(|k| (*k).clone()).collect();
-                    shared_keys.sort();
-                    match extra.iter_mut().find(|h| h.node.id == n.id) {
-                        Some(prev) => {
-                            if rank > prev.rank {
-                                prev.rank = rank;
-                                prev.anchor_id = Some(anchor.node.id.clone());
-                                prev.shared_keys = shared_keys;
-                            }
-                        }
-                        None => {
-                            let mut hit = SearchHit::bare(
-                                n.clone(), rank, 0.0, 0.0, "graph-neighbor");
-                            hit.anchor_id = Some(anchor.node.id.clone());
-                            hit.shared_keys = shared_keys;
-                            extra.push(hit);
+                    return Some((factor, shared_keys));
+                }
+                None
+            };
+            let top_rank = scored.first().map(|h| h.rank).unwrap_or(0.0);
+            let anchors: Vec<(usize, f64)> = scored
+                .iter()
+                .take(3)
+                .filter(|h| h.rank >= top_rank * 0.5 && !superseded.contains(&h.node.id))
+                .filter_map(|h| corpus.by_id.get(&h.node.id).map(|&i| (i, h.rank)))
+                .collect();
+            let mut extra: Vec<SearchHit> = Vec::new();
+            // 一跳
+            for &(ai, arank) in &anchors {
+                for ni in 0..nodes.len() {
+                    if let Some((factor, shared_keys)) = edge(ai, ni) {
+                        offer_neighbor(
+                            &mut extra,
+                            &nodes[ni],
+                            arank * factor,
+                            &nodes[ai].id,
+                            shared_keys,
+                            &in_scored,
+                            &superseded,
+                        );
+                    }
+                }
+            }
+            // 二跳中间点：一跳邻居 + 与锚点强关联的直接命中（至多 6 个，
+            // 按关联基分取强者；确定性排序不依赖传入序）
+            let mut mids: Vec<(usize, f64)> = extra
+                .iter()
+                .filter_map(|h| corpus.by_id.get(&h.node.id).map(|&i| (i, h.rank)))
+                .collect();
+            for h in &scored {
+                if anchors.iter().any(|&(ai, _)| nodes[ai].id == h.node.id)
+                    || superseded.contains(&h.node.id)
+                {
+                    continue;
+                }
+                if let Some(&hi) = corpus.by_id.get(&h.node.id) {
+                    for &(ai, arank) in &anchors {
+                        if let Some((factor, _)) = edge(ai, hi) {
+                            mids.push((hi, arank * factor));
                         }
                     }
                 }
             }
-            extra.sort_by(|a, b| b.rank.partial_cmp(&a.rank).unwrap_or(std::cmp::Ordering::Equal));
+            mids.sort_by(|a, b| {
+                b.1.partial_cmp(&a.1)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| nodes[a.0].id.cmp(&nodes[b.0].id))
+            });
+            mids.dedup_by_key(|m| m.0);
+            mids.truncate(6);
+            for &(mi, basis) in &mids {
+                for ni in 0..nodes.len() {
+                    if anchors.iter().any(|&(ai, _)| ai == ni) {
+                        continue;
+                    }
+                    if let Some((factor, shared_keys)) = edge(mi, ni) {
+                        offer_neighbor(
+                            &mut extra,
+                            &nodes[ni],
+                            (basis * factor * 0.85).min(top_rank * 0.5),
+                            &nodes[mi].id,
+                            shared_keys,
+                            &in_scored,
+                            &superseded,
+                        );
+                    }
+                }
+            }
+            extra.sort_by(cmp_hits);
             // 图邻居保留名额至多 limit/4 且不打乱 MMR 直接命中顺序
             extra.truncate((limit / 4).clamp(1, 4));
-            let insert_at = scored.len().min(limit.max(1).saturating_sub(extra.len()).max(1));
-            let tail: Vec<SearchHit> = scored.drain(insert_at..).collect();
-            scored.extend(extra);
-            scored.extend(tail);
+            if !extra.is_empty() {
+                // 名额保证：直接命中先截到 limit-邻居数，邻居必进
+                // TopK；位置按分插入（直接命中相对序不变），高分
+                // 邻居不许排在低分噪声之后
+                let keep_direct = limit.max(1).saturating_sub(extra.len()).max(1);
+                let tail: Vec<SearchHit> = if scored.len() > keep_direct {
+                    scored.drain(keep_direct..).collect()
+                } else {
+                    Vec::new()
+                };
+                let mut merged: Vec<SearchHit> = Vec::with_capacity(scored.len() + extra.len());
+                let mut extra_iter = extra.into_iter().peekable();
+                for hit in scored.into_iter() {
+                    while extra_iter
+                        .peek()
+                        .map_or(false, |e| cmp_hits(e, &hit) == std::cmp::Ordering::Less)
+                    {
+                        merged.push(extra_iter.next().unwrap());
+                    }
+                    merged.push(hit);
+                }
+                merged.extend(extra_iter);
+                merged.extend(tail);
+                scored = merged;
+            }
         }
         // 长链因果扩张：沿 parent 因果指针把锚点的祖先/后代整链带回。
         // 方向由意图词判定；锚点只取 Top1（无链时依次试下一名，最多 5 名）。
@@ -1131,6 +1320,10 @@ pub fn search_memory(
                             });
                             // rank 按离锚点跳数衰减，与返回顺序一致
                             hit.chain_hop = Some(hop);
+                            // 链上旧版事实标注失效（链序保留，值不裸奔）
+                            if hit.temporal.is_none() && superseded.contains(id) {
+                                hit.temporal = Some("superseded".to_string());
+                            }
                             hit.rank =
                                 round3(anchor.rank * 0.98f64.powi(hop.unsigned_abs() as i32));
                             hit
@@ -1304,13 +1497,25 @@ mod tests {
     #[test]
     fn graph_neighbor_and_mmr_recall() {
         let mut a = fact("a", "青岚计划预算三千五百元已经确认，负责人推进。", 3000);
-        a.tags = "[\"项目甲\",\"财务线\"]".into(); a.sem_keys = "[\"甲线\"]".into();
+        a.tags = "[\"项目甲\",\"财务线\"]".into();
+        a.sem_keys = "[\"甲线\"]".into();
         let mut nb = fact("nb", "供应商交付排期与验收节点已经排定，下周联调。", 2000);
-        nb.tags = "[\"项目甲\",\"财务线\"]".into(); nb.sem_keys = "[\"甲线\"]".into();
+        nb.tags = "[\"项目甲\",\"财务线\"]".into();
+        nb.sem_keys = "[\"甲线\"]".into();
         let nodes = vec![a, nb, fact("x", "今天天气晴朗适合散步运动。", 1000)];
-        let hits = search_memory("青岚计划预算多少", 5.0, &nodes, &[], &SearchOptions::default());
+        let hits = search_memory(
+            "青岚计划预算多少",
+            5.0,
+            &nodes,
+            &[],
+            &SearchOptions::default(),
+        );
         assert_eq!(hits[0].node.id, "a", "hits={hits:?}");
-        assert!(hits.iter().any(|h| h.node.id == "nb" && h.vec_src == "graph-neighbor"), "hits={hits:?}");
+        assert!(
+            hits.iter()
+                .any(|h| h.node.id == "nb" && h.vec_src == "graph-neighbor"),
+            "hits={hits:?}"
+        );
     }
     #[test]
     fn mistake_book_correction_and_block() {

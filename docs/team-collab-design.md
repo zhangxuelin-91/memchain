@@ -60,7 +60,7 @@
   前端状态镜像（大字段）；资料（昵称/所用模型/多智能体模型）
   变化防抖 800ms 合并发布且内容不变不发；快照手动发布、
   内容去重（已有 snapshot dedup）。
-- **权限**：局域网只放行 team join/pull/push 三个入口；远程
+- **权限**：局域网只放行 team join/pull/push/invite 四个入口；远程
   push 由队长机 sidecar 注入 `teamRemote` 标记（客户端改不了），
   core 按 `collab::authorize_push` 把关：远程必须是已加入成员，
   且只能推白名单类型（chat/profile/task-status/subtask/
@@ -101,4 +101,8 @@
   （队长机/队员机各一份数据目录）真 HTTP：建房/加入/资料/
   聊天长轮询延迟实测/分派/子任务/状态/远程越权拒绝/队长转让。
 - 既有门禁契约：`tests/team-lan-address.mjs`（局域网放行面
-  更新为 join/pull/push，其余仍 403）。
+  join/pull/push/invite，其余仍 403）。
+- 好友直邀：`tests/team-invite-e2e.mjs`——双 sidecar 真 HTTP
+  直发邀请到好友收件箱（去重/忽略/接受进房）、探活、公网
+  邀请拒绝、解散后队员退出释放名额。邀请只进收件箱不自动
+  进房，5 分钟过期，队长地址须局域网形（`memchain-team::invite`）。

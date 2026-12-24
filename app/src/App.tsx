@@ -1205,11 +1205,12 @@ export default function App() {
             s.setConsoleOpen(true);
           }}
         />
-        {(visitedPanels.has('team') || s.team) && (
-          <div className="team-page-wrap" hidden={s.panel !== 'team'}>
-            <TeamPanel page />
-          </div>
-        )}
+        {/* 团队页常驻挂载（hidden 不卸载）：心跳/长轮询/局域网
+            发现/好友直邀收件不依赖开着团队页，好友上线与邀请
+            在对话页也能收到；解散/离线变灰快照持续发布左栏 */}
+        <div className="team-page-wrap" hidden={s.panel !== 'team'}>
+          <TeamPanel page />
+        </div>
         {visitedPanels.has('plugins') && (
           <div className="plug-keep" hidden={s.panel !== 'plugins'}>
             <PluginsPanel page />

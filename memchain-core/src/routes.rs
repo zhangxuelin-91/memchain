@@ -3771,6 +3771,105 @@ pub(crate) fn handle_team_push_remote(req: &Json) -> Json {
     }
 }
 
+// ---------- 好友直邀收件箱（invite 真值 memchain-team::invite） ----------
+
+/// 收件箱单例：sidecar 把全部 invite op 路由到 aux 通道，
+/// 同一 core 进程内收/列/删一致（多通道进程各一份会丢邀请）。
+fn team_invite_inbox() -> &'static Mutex<memchain_team::InviteInbox> {
+    static INBOX: OnceLock<Mutex<memchain_team::InviteInbox>> = OnceLock::new();
+    INBOX.get_or_init(|| Mutex::new(memchain_team::InviteInbox::new()))
+}
+
+fn invite_to_json(i: &memchain_team::TeamInvite) -> Json {
+    Json::Obj(vec![
+        ("id".into(), s(i.id.clone())),
+        ("fromName".into(), s(i.from_name.clone())),
+        ("captainUrl".into(), s(i.captain_url.clone())),
+        ("code".into(), s(i.code.clone())),
+        ("at".into(), n(i.at)),
+        ("expiresAt".into(), n(i.expires_at)),
+    ])
+}
+
+/// 收到好友直邀（LAN 唯一新入口）：校验在 invite 纯逻辑，
+/// 来源 IP 由 sidecar 按 socket 注入覆盖。邀请不自动进房，
+/// 界面弹接受后才走既有 join。
+pub(crate) fn handle_team_invite_receive(req: &Json) -> Json {
+    let b = body_of(req);
+    let now = memchain_storage::now_ms();
+    let invite = match memchain_team::validate_invite(
+        &pick_str_or_empty(req, &b, "fromName"),
+        &pick_str_or_empty(req, &b, "captainUrl"),
+        &pick_str_or_empty(req, &b, "code"),
+        &pick_str_or_empty(req, &b, "remoteIp"),
+        now,
+    ) {
+        Ok(i) => i,
+        Err(hint) => return http_err(400, hint),
+    };
+    let id = invite.id.clone();
+    let is_new = team_invite_inbox()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .receive(invite, now);
+    http_ok(vec![
+        ("inviteId".into(), s(id)),
+        ("isNew".into(), Json::Bool(is_new)),
+    ])
+}
+
+/// 本机待处理邀请列表（过期已清，新到在前）。
+pub(crate) fn handle_team_invites(req: &Json) -> Json {
+    let _ = req;
+    let now = memchain_storage::now_ms();
+    let list = team_invite_inbox()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .list(now);
+    http_ok(vec![(
+        "invites".into(),
+        Json::Arr(list.iter().map(invite_to_json).collect()),
+    )])
+}
+
+/// 忽略/接受后移除一条邀请。
+pub(crate) fn handle_team_invite_dismiss(req: &Json) -> Json {
+    let b = body_of(req);
+    let id = pick_str_or_empty(req, &b, "id");
+    let removed = team_invite_inbox()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .dismiss(&id, memchain_storage::now_ms());
+    http_ok(vec![("removed".into(), Json::Bool(removed))])
+}
+
+/// 向好友直发邀请（本机操作）：core 代发到好友忆链收件箱，
+/// 目标/队长地址局域网校验在 remote::send_invite。
+pub(crate) fn handle_team_invite_send(req: &Json) -> Json {
+    let b = body_of(req);
+    match memchain_team::remote::send_invite(
+        &pick_str_or_empty(req, &b, "toUrl"),
+        &pick_str_or_empty(req, &b, "fromName"),
+        &pick_str_or_empty(req, &b, "captainUrl"),
+        &pick_str_or_empty(req, &b, "code"),
+    ) {
+        Ok(d) => http_ok(vec![(
+            "inviteId".into(),
+            s(d.get("inviteId").and_then(|v| v.as_str()).unwrap_or("").to_string()),
+        )]),
+        Err(e) => http_err(e.status as i64, e.hint),
+    }
+}
+
+/// 好友探活（本机操作）：对方忆链 sidecar 在跑回 online。
+pub(crate) fn handle_team_ping_friend(req: &Json) -> Json {
+    let b = body_of(req);
+    match memchain_team::remote::ping_peer(&pick_str_or_empty(req, &b, "address")) {
+        Ok(online) => http_ok(vec![("online".into(), Json::Bool(online))]),
+        Err(e) => http_err(e.status as i64, e.hint),
+    }
+}
+
 // ---------- 剩余数据路由：消息回退 / 手动建节点 / 插件启停 ----------
 
 pub(crate) fn handle_messages_truncate(req: &Json) -> Json {

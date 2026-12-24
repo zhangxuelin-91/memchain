@@ -23,6 +23,7 @@
 
 pub mod collab;
 pub mod discover;
+pub mod invite;
 pub mod lan;
 pub mod remote;
 pub mod rooms;
@@ -32,6 +33,7 @@ pub use discover::{
     stable_id, Beacon, DiscoveryConfig, DiscoverySnapshot, Peer, PeerTable, BEACON_INTERVAL_MS,
     DISCOVERY_PORT, MAX_PEERS, PEER_TTL_MS,
 };
+pub use invite::{is_lan_url, validate_invite, InviteInbox, TeamInvite, INVITE_TTL_MS, MAX_INVITES};
 pub use lan::{
     is_private_ipv4, is_virtual_adapter_name, normalize_captain_url, rank_lan_addresses,
     LanAddress, LanInterfaceAddr, DEFAULT_CAPTAIN_PORT,

@@ -3,7 +3,7 @@
 // 会话/消息/记忆/SLC、模型对话与多智能体、语音、插件/技能/MCP、
 // 团队同步、文件/执行/权限、热更新全链。sidecar 只做：
 // - HTTP 路由转发（/api/* → core op，响应体由 core 组装原样回）
-// - 局域网团队入口（监听 0.0.0.0，非本机只放行 team join/pull/push；
+// - 局域网团队入口（监听 0.0.0.0，非本机只放行 team join/pull/push/invite；
 //   队长地址读本机网卡喂 core 分类，门禁见 [lan] 段）
 // - 静态前端托管（frontend-dist）
 // - core 子进程监管（主/更新/速答三长驻进程）与更新定时器
@@ -86,7 +86,7 @@ function relativizeToWorkspace(p, workspace) {
 // （真值 memchain-team lan::rank_lan_addresses），sidecar 只读
 // 本机网卡拍平喂给 core，不再留同规则 JS 镜像双份维护。
 // 门禁必须留 sidecar：它在请求进 core 之前把关（非本机只放行
-// team join/pull/push，邀请码与远程 push 权限在 core 把关；
+// team join/pull/push/invite，邀请码与远程 push 权限在 core 把关；
 // 会话/文件/执行/模型等
 // 其余接口一律只限本机），且不能为每请求往返串行 core 通道。
 function parseIpv4(s) {
@@ -113,7 +113,10 @@ function isLoopbackRemote(addr) {
 function isLanAllowedRequest(method, path) {
   return (method === 'GET' && path === '/api/team/pull')
     || (method === 'POST' && path === '/api/team/join')
-    || (method === 'POST' && path === '/api/team/push');
+    || (method === 'POST' && path === '/api/team/push')
+    // 好友直邀收件：只收邀请进收件箱，不自动进房（core 校验
+    // 局域网地址+6 位码、去重过期，接受才走 join）
+    || (method === 'POST' && path === '/api/team/invite');
 }
 // [lan:end]
 const here = dunce(dirname(fileURLToPath(import.meta.url)));
@@ -123,7 +126,7 @@ const dataDir = resolve(dunce(process.env.MEMCHAIN_DATA_DIR) || join(here, '..',
 const dbPath = join(dataDir, 'memchain.db');
 const credPath = join(dataDir, 'credentials.json');
 const port = +(process.env.MEMCHAIN_PORT || 17890);
-const VERSION = '0.4.8';
+const VERSION = '0.4.9';
 // 默认工作区：壳传 MEMCHAIN_WORKSPACE=AppData/workspace 并预创建；
 // 无壳直跑时回退应用根 workspace。目录建不出来（被同名文件占、权限、
 // 只读安装目录）时退到数据目录下 workspace 再退用户目录，宁可换个
@@ -579,6 +582,13 @@ const ROUTES = [
   ['POST', '/api/team/sync-from', 'team.syncFrom', 'body', { timeout: 30000 }],
   ['POST', '/api/team/mirror', 'team.mirror', 'body', { timeout: 45000, channel: 'team' }],
   ['POST', '/api/team/push-remote', 'team.pushRemote', 'body', { timeout: 30000, channel: 'teamSend' }],
+  // 好友直邀：收件（LAN 放行）/列表/忽略/直发/探活全走 aux
+  // 同一 core 进程，收件箱单例才一致；旧 core 无 op 如实 503
+  ['POST', '/api/team/invite', 'team.inviteReceive', 'body', { channel: 'aux', outdatedWhat: '好友直邀' }],
+  ['GET', '/api/team/invites', 'team.invites', undefined, { channel: 'aux', outdatedWhat: '好友直邀' }],
+  ['POST', '/api/team/invites/dismiss', 'team.inviteDismiss', 'body', { channel: 'aux', outdatedWhat: '好友直邀' }],
+  ['POST', '/api/team/invite-send', 'team.inviteSend', 'body', { timeout: 15000, channel: 'aux', outdatedWhat: '好友直邀' }],
+  ['POST', '/api/team/ping-friend', 'team.pingFriend', 'body', { timeout: 10000, channel: 'aux', outdatedWhat: '好友探活' }],
   // 局域网好友自动发现：core 启动后 UDP 广播信标+监听收集
   // peer（真值 memchain-team discover），这里只把昵称参数
   // （?name=，界面设的显示名）、实际监听端口与网卡清单喂
@@ -754,6 +764,13 @@ async function dispatchRoute(req, res, path, method, url) {
       await coreRoute(res, r.op, payload, r.opts);
       return true;
     }
+    if (r.op === 'team.inviteReceive') {
+      // 来源 IP 真值由 socket 定，覆盖客户端同名字段
+      if (isPlainObj(payload.body))
+        payload.body.remoteIp = req.socket.remoteAddress || '';
+      await coreRoute(res, r.op, payload, r.opts);
+      return true;
+    }
     if (r.op === 'team.push' || r.op === 'team.join') {
       // teamRemote/remoteIp 真值由来源 IP 定，覆盖客户端同
       // 名字段：远程 push 权限与邀请码限速都在 core 按此把关
@@ -838,7 +855,7 @@ const server = createServer({ maxHeaderSize: 65536 }, async (req, res) => {
   const method = req.method;
   try {
     // 局域网门禁（监听 0.0.0.0 的前提，见 [lan] 段）：非本机
-    // 请求只放行团队 join/pull/push，其余接口与静态界面只限本机
+    // 请求只放行团队 join/pull/push/invite，其余接口与静态界面只限本机
     if (!isLoopbackRemote(req.socket.remoteAddress)
         && !isLanAllowedRequest(method, path))
       return json(res, 403, { ok: false, reason: 'lan_forbidden',

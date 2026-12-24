@@ -4149,7 +4149,12 @@ fn handle_team_push(req: &Json) -> Json {
         }
         {
             let rooms = team_rooms().lock().unwrap_or_else(|e| e.into_inner());
-            if rooms.is_dissolved(&code) && kind != "reopen" && kind != "profile" {
+            // 解散后仍放行 profile 心跳（队长看谁在线决定重开）、
+            // leave（队员退出释放名额，否则幽灵成员占五排到重开）
+            // 与 kick（队长清理名单）；其余操作等重开。
+            if rooms.is_dissolved(&code)
+                && !matches!(kind.as_str(), "reopen" | "profile" | "leave" | "kick")
+            {
                 return err_status(403, "房间已解散，等队长重新开房后再操作");
             }
         }
@@ -6004,6 +6009,12 @@ fn handle_with_events(req: &Json, emit: &mut dyn FnMut(Json)) -> Json {
                         "files.write",
                         "exec.run",
                         "team.lanAddress",
+                        "team.discover",
+                        "team.inviteReceive",
+                        "team.invites",
+                        "team.inviteDismiss",
+                        "team.inviteSend",
+                        "team.pingFriend",
                         "team.syncFrom",
                         "team.mirror",
                         "team.pushRemote",
@@ -6118,6 +6129,11 @@ fn handle_with_events(req: &Json, emit: &mut dyn FnMut(Json)) -> Json {
         "team.syncFrom" => routes::handle_team_sync_from(req),
         "team.mirror" => routes::handle_team_mirror(req),
         "team.pushRemote" => routes::handle_team_push_remote(req),
+        "team.inviteReceive" => routes::handle_team_invite_receive(req),
+        "team.invites" => routes::handle_team_invites(req),
+        "team.inviteDismiss" => routes::handle_team_invite_dismiss(req),
+        "team.inviteSend" => routes::handle_team_invite_send(req),
+        "team.pingFriend" => routes::handle_team_ping_friend(req),
         "messages.truncate" => routes::handle_messages_truncate(req),
         "nodes.create" => routes::handle_nodes_create(req),
         "plugins.patch" => routes::handle_plugins_patch(req),

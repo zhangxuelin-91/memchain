@@ -9,13 +9,15 @@ import * as api from '../lib/api';
 import { scrubVerbatimText } from '../lib/paths';
 import {
   TEAM_ASSIGN_EVENT, TEAM_SIDEBAR_EVENT, TEAM_SIDEBAR_KEY,
-  type TeamDiscoverPeer, type TeamEvent, type TeamSidebarState,
+  type TeamDiscoverPeer, type TeamEvent, type TeamInvite,
+  type TeamSidebarState,
   type TeamSnapshot, type TeamSnapshotSession,
 } from '../lib/types';
 import {
-  CAPTAIN_ID, HEARTBEAT_MS, MAX_TEAM_SLOTS, TASK_STATUS_LABEL, debounceLatest,
+  CAPTAIN_ID, HEARTBEAT_MS, MAX_TEAM_FRIENDS, MAX_TEAM_SLOTS,
+  TASK_STATUS_LABEL, debounceLatest,
   isOnline, loadFriends, mergeTeamEvents, profileSignature,
-  reconcileChat, reduceTeamEvents, saveFriends,
+  reconcileChat, reduceTeamEvents, sanitizeFriends, saveFriends,
   type TeamChatMsg, type TeamFriend, type TeamTask, type TeamTaskStatus,
 } from '../lib/teamCollab';
 import { useAppStore } from '../store/useAppStore';
@@ -173,7 +175,14 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
   const [friends, setFriends] = useState<TeamFriend[]>(loadFriends);
   const [friendName, setFriendName] = useState('');
   const [friendAddr, setFriendAddr] = useState('');
-  const [friendOnline, setFriendOnline] = useState<Record<string, boolean>>({});
+  // 探活结果带时刻：60 秒后过期不再冒充在线（发现名单优先）
+  const [friendOnline, setFriendOnline] = useState<
+    Record<string, { online: boolean; at: number }>>({});
+  const [discoverSelf, setDiscoverSelf] = useState<api.TeamDiscoverSelf | null>(null);
+  // 好友直邀收件箱：轮询 core 列表，新邀请弹一次通知，
+  // 团队页横幅接受/忽略（接受才 join，不自动进房）
+  const [invites, setInvites] = useState<TeamInvite[]>([]);
+  const seenInviteIdsRef = useRef<Set<string>>(new Set());
   // 局域网搜索（GET /api/team/discover）：附近好友自动列出、轮询刷新；
   // 旧核心无此接口时停轮询优雅提示，手动刷新可重探（更新核心后）。
   const [peers, setPeers] = useState<TeamDiscoverPeer[]>([]);
@@ -192,8 +201,11 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
     discoverBusyRef.current = true;
     if (manual || !discoverAtRef.current) setDiscoverState('loading');
     try {
-      const { peers: list, hint } = await api.teamDiscover(useAppStore.getState().team?.name ?? '');
+      const { peers: list, hint, self } = await api.teamDiscover(
+        useAppStore.getState().team?.name
+        || localStorage.getItem('memchain-team-nickname') || '');
       setDiscoverHint(hint);
+      setDiscoverSelf(self);
       discoverUnsupportedRef.current = false;
       discoverAtRef.current = Date.now();
       setPeers(list);
@@ -236,6 +248,19 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
       return next;
     });
   const collab = useMemo(() => reduceTeamEvents(events), [events]);
+  // 有效绑定 = 本机绑定 + 事件流重建：任务 childSessionId 在
+  // 本机真实存在时以事件为准（清 localStorage/换机后左栏
+  // 头像、接管、打开子对话仍对得上，不靠本机缓存单点）。
+  const effectiveTaskSessions = useMemo(() => {
+    const localIds = new Set(s.sessions.map((x) => x.id));
+    const out = { ...taskSessions };
+    for (const t of collab.tasks) {
+      if (t.childSessionId && localIds.has(t.childSessionId)) {
+        out[t.id] = t.childSessionId;
+      }
+    }
+    return out;
+  }, [taskSessions, collab.tasks, s.sessions]);
   const myId = s.team?.role === 'captain' ? CAPTAIN_ID : (s.team?.memberId ?? '');
   const roomKey = s.team
     ? `${s.team.role}|${s.team.captainUrl ?? ''}|${s.team.code}` : '';
@@ -252,6 +277,11 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
   // 聊天在途文本集合：连按回车/双击发送时输入框状态还没
   // 清空，同一句会以不同 id 发两次；同文本在途只发一次。
   const sendingChatRef = useRef(new Set<string>());
+  // 子任务草稿：建了本机子对话但事件没发出去时，保留
+  // subId+childId 重试复用，不再建第二个孤儿子对话
+  const subtaskDraftRef = useRef<{
+    parentTaskId: string; title: string; subId: string; childId: string;
+  } | null>(null);
   // 已导入标记持久化：组件重挂/刷新后不重复导入同一镜像对话
   const [imported, setImported] = useState<Set<string>>(() => {
     try {
@@ -508,20 +538,81 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
     // publish 只用 getState/ref，房间/同步状态变化重启即可
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [roomKey, offline, syncLive, collab.dissolved]);
-  // 局域网搜索轮询：15 秒一轮，页面隐藏/团队页不在前台时跳过，
-  // 旧核心不支持时 loadDiscover 内部停轮询（手动刷新才重探）。
+  // 局域网搜索轮询：5 秒一轮（信标 3 秒、peer 过期 15 秒，
+  // 15 秒轮询会让好友在线点闪烁消失），页面隐藏时跳过；
+  // 团队页不在前台也继续搜，好友上线状态与直邀不依赖开着
+  // 团队页。旧核心不支持时 loadDiscover 内部停轮询。
   useEffect(() => {
     if (offline) return;
     void loadDiscover();
     const iv = setInterval(() => {
       if (document.hidden) return;
-      const box = discoverBoxRef.current;
-      if (box && box.getClientRects().length === 0) return;
       void loadDiscover();
-    }, 15_000);
-    return () => clearInterval(iv);
+    }, 5_000);
+    const onFocus = () => { void loadDiscover(); };
+    window.addEventListener('focus', onFocus);
+    document.addEventListener('visibilitychange', onFocus);
+    return () => {
+      clearInterval(iv);
+      window.removeEventListener('focus', onFocus);
+      document.removeEventListener('visibilitychange', onFocus);
+    };
     // loadDiscover 只用 ref/setState，offline 变化重启即可
     // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [offline]);
+  // 好友自动化：发现名单里对上的好友，地址/昵称自动跟随
+  // （好友换 IP/改名后不用手动删了重加，邀请直达新地址）
+  useEffect(() => {
+    if (!peers.length || !friends.length) return;
+    let changed = false;
+    const next = friends.map((f) => {
+      const peer = peers.find((x) => (x.id && f.memberId === x.id)
+        || (f.address && peerUrl(x) === f.address));
+      if (!peer) return f;
+      const refreshed = {
+        ...f,
+        name: peer.name || f.name,
+        address: peerUrl(peer) || f.address,
+        memberId: peer.id || f.memberId,
+      };
+      if (JSON.stringify(refreshed) !== JSON.stringify(f)) changed = true;
+      return refreshed;
+    });
+    if (changed) { setFriends(next); saveFriends(next); }
+    // peerUrl 只读 peer 字段；friends/peers 变化才对账
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [peers, friends]);
+  // 直邀收件轮询：5 秒一轮（团队页不在前台也收），新邀请
+  // 弹一次通知引导到团队页接受；旧核心无接口静默停轮询，
+  // 复制邀请的旧路不受影响。
+  useEffect(() => {
+    if (offline) return;
+    let stopped = false;
+    let unsupported = false;
+    const tick = async () => {
+      if (stopped || unsupported || document.hidden) return;
+      try {
+        const list = await api.teamInvites();
+        if (stopped) return;
+        setInvites(list);
+        for (const inv of list) {
+          if (!seenInviteIdsRef.current.has(inv.id)) {
+            seenInviteIdsRef.current.add(inv.id);
+            useAppStore.getState().showNotice(
+              `${inv.fromName} 邀请你组队（房间码 ${inv.code}），到团队协作页点「接受邀请」进房`);
+          }
+        }
+        // 已过期/已处理的 id 不再占已见集合，重发同房间能再提醒
+        const live = new Set(list.map((i) => i.id));
+        seenInviteIdsRef.current = new Set(
+          [...seenInviteIdsRef.current].filter((id) => live.has(id)));
+      } catch (e) {
+        if (api.isTeamDiscoverUnsupported(e)) unsupported = true;
+      }
+    };
+    void tick();
+    const iv = setInterval(() => void tick(), 5_000);
+    return () => { stopped = true; clearInterval(iv); };
   }, [offline]);
   // Sidebar 右键「分配给队员」成功后广播绑定：任务 -> 本机对话，
   // 左栏头像与解散变灰据此对上（Sidebar 已先落 localStorage，
@@ -536,10 +627,22 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
     // bindTaskSession 只用 setState 函数式更新
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
-  // 解散状态同步到左栏：团队任务对话变灰，重开恢复
+  // 解散状态同步到左栏：团队任务对话变灰，重开恢复。
+  // 不在房间时清左栏快照：否则退出后旧绑定还会以「未指派」
+  // 头像挂在对话旁（常驻挂载后每次启动都会重写一遍）。
   useEffect(() => {
-    s.setTeamRoomState(collab.dissolved, Object.values(taskSessions));
-    try { localStorage.setItem('memchain-team-dissolved', JSON.stringify({ dissolved: collab.dissolved, ids: Object.values(taskSessions) })); } catch { /* 忽略 */ }
+    if (!s.team) {
+      s.setTeamRoomState(false, []);
+      try {
+        localStorage.removeItem(TEAM_SIDEBAR_KEY);
+        localStorage.removeItem('memchain-team-dissolved');
+      } catch { /* 忽略 */ }
+      window.dispatchEvent(
+        new CustomEvent(TEAM_SIDEBAR_EVENT, { detail: null }));
+      return;
+    }
+    s.setTeamRoomState(collab.dissolved, Object.values(effectiveTaskSessions));
+    try { localStorage.setItem('memchain-team-dissolved', JSON.stringify({ dissolved: collab.dissolved, ids: Object.values(effectiveTaskSessions) })); } catch { /* 忽略 */ }
     // 左栏在场快照：队员头像/在线点 + 任务对话指派人，Sidebar 只读渲染。
     // 事件还没拉全时（任务/资料未到）沿用上次快照的同项，避免头像闪没。
     const team = s.team;
@@ -562,7 +665,7 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
           ? Date.now() : (collab.profiles[id]?.at ?? 0),
       })),
       taskSessions: Object.fromEntries(
-        Object.entries(taskSessions).map(([taskId, sessionId]) => {
+        Object.entries(effectiveTaskSessions).map(([taskId, sessionId]) => {
           const task = collab.tasks.find((x) => x.id === taskId);
           const old = prev?.taskSessions[sessionId];
           if (!task && old?.taskId === taskId) return [sessionId, old];
@@ -584,7 +687,7 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
     } catch { /* 存不下时本次广播仍让左栏更新 */ }
     window.dispatchEvent(new CustomEvent(TEAM_SIDEBAR_EVENT, { detail: snapshot }));
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [collab, taskSessions, s.team, nowTick]);
+  }, [collab, effectiveTaskSessions, s.team, nowTick]);
 
   // 队长转让迁移：看到 transfer-accept 且我不是新队长时，
   // 自动切到新队长机房间（权限随之切换）；只处理一次。
@@ -624,34 +727,56 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
     if (!name) return;
     const address = friendAddr.trim() ? (api.normalizeCaptainUrl(friendAddr) ?? '') : '';
     if (friendAddr.trim() && !address) { s.showNotice('好友地址不对，填 IP 或 IP:端口，如 192.168.1.8'); return; }
-    if (friends.some((f) => f.name === name && f.address === address)) { s.showNotice('这位好友已经添加过了'); return; }
-    const next = [...friends, {
-      id: uid('friend'), name, address,
-      memberId: '',
-    }];
+    if (friends.some((f) => (address && f.address === address && !f.memberId)
+      || (f.name === name && f.address === address))) {
+      s.showNotice('这位好友已经添加过了'); return;
+    }
+    if (friends.length >= MAX_TEAM_FRIENDS) {
+      s.showNotice(`好友已满 ${MAX_TEAM_FRIENDS} 位，先删一位再添加`); return;
+    }
+    const next = sanitizeFriends([...friends, {
+      id: uid('friend'), name, address, memberId: '',
+    }]);
     setFriends(next); saveFriends(next);
     setFriendName(''); setFriendAddr('');
     s.showNotice(`好友「${name}」已添加，上线后点邀请即可`);
   };
   const pingFriend = async (f: TeamFriend) => {
     if (!f.address) { s.showNotice('这位好友没填地址，先复制邀请发给他'); return; }
+    // 经本机 core 真探活（认忆链 sidecar 门禁标记），不再用
+    // no-cors fetch 冒充：任意 HTTP 服务都会让旧探活误报在线
     let ok = false;
-    try {
-      const ctl = new AbortController();
-      const timer = setTimeout(() => ctl.abort(), 2500);
-      await fetch(`${f.address}/api/health`, { mode: 'no-cors', signal: ctl.signal });
-      clearTimeout(timer); ok = true;
-    } catch { ok = false; }
-    setFriendOnline((prev) => ({ ...prev, [f.id]: ok }));
-    s.showNotice(ok ? `${f.name} 在线（地址可达），可以邀请`
+    try { ok = await api.teamPingFriend(f.address); } catch { ok = false; }
+    setFriendOnline((prev) => ({
+      ...prev, [f.id]: { online: ok, at: Date.now() },
+    }));
+    s.showNotice(ok ? `${f.name} 在线（忆链已打开），可以邀请`
       : `${f.name} 没检测到上线（地址不可达或没开忆链）`);
   };
+  /** 邀请好友进房：好友在线且有地址时直发到对方忆链收件箱
+   * （对方点接受进房）；直发失败/离线退回复制邀请文本。 */
   const inviteFriend = async (f: TeamFriend) => {
+    if (!s.team) { s.showNotice('先创建或加入房间，再邀请好友'); return; }
     if (collab.dissolved) { s.showNotice('房间已解散，重新开房后再邀请'); return; }
-    if (s.team && new Set([...s.team.members, ...collab.members]).size >= MAX_TEAM_SLOTS - 1) { s.showNotice('五排已满员，有人退出后再邀请'); return; }
+    if (new Set([...s.team.members, ...collab.members]).size >= MAX_TEAM_SLOTS - 1) { s.showNotice('五排已满员，有人退出后再邀请'); return; }
+    const captainUrl = s.team.role === 'member'
+      ? (s.team.captainUrl ?? '')
+      : lan.status === 'ok' ? (lan.info.addresses[0]?.url ?? '') : '';
+    if (f.address && captainUrl) {
+      try {
+        await api.teamInviteSend({
+          toUrl: f.address,
+          fromName: s.team.name
+            || localStorage.getItem('memchain-team-nickname') || '队友',
+          captainUrl, code: s.team.code,
+        });
+        s.showNotice(`邀请已直接发到 ${f.name} 的忆链，对方点「接受邀请」即可进房`);
+        return;
+      } catch { /* 对方旧版/离线：退回复制邀请 */ }
+    }
     const ok = await copyText(inviteText());
     s.showNotice(ok ? `邀请已复制，发给 ${f.name} 即可进房`
-      : `复制失败，房间码 ${s.team?.code ?? ''} 手动发给 ${f.name}`);
+      : `复制失败，房间码 ${s.team.code} 手动发给 ${f.name}`);
   };
   const peerUrl = (peer: TeamDiscoverPeer) => api.normalizeCaptainUrl(
     peer.address.includes('://') ? peer.address
@@ -660,30 +785,43 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
   const friendOfPeer = (peer: TeamDiscoverPeer) => {
     const url = peerUrl(peer);
     return friends.find((f) => (peer.id && f.memberId === peer.id)
-      || (url && f.address === url));
+      || (url && f.address === url && !f.memberId));
   };
   const isSelfPeer = (peer: TeamDiscoverPeer) => {
-    if (peer.id && s.team?.memberId && peer.id === s.team.memberId) return true;
+    // 本机发现身份为准（core discover self）；旧核心无 self
+    // 时退回队长地址比对，不再拿 memberId 猜（另一套 id）
+    if (discoverSelf?.id && peer.id === discoverSelf.id) return true;
+    if (discoverSelf?.address
+      && peer.address === discoverSelf.address
+      && (peer.port || 17890) === discoverSelf.port) return true;
     const url = peerUrl(peer);
     return !!url && lan.status === 'ok'
       && lan.info.addresses.some((a) => a.url === url);
   };
-  /** 附近好友一键添加（已是好友不重复加），invite 时顺手复制邀请 */
+  /** 附近好友一键添加（已是好友刷新地址/昵称），invite 时直邀 */
   const addPeerFriend = async (peer: TeamDiscoverPeer, invite: boolean) => {
+    if (isSelfPeer(peer)) { s.showNotice('这是本机，不用添加自己'); return; }
     const existing = friendOfPeer(peer);
     if (existing) {
-      const refreshed = { ...existing, address: peerUrl(peer) || existing.address, memberId: peer.id || existing.memberId };
+      const refreshed = {
+        ...existing, name: peer.name || existing.name,
+        address: peerUrl(peer) || existing.address,
+        memberId: peer.id || existing.memberId,
+      };
       const next = friends.map((f) => f.id === existing.id ? refreshed : f);
       setFriends(next); saveFriends(next);
       if (invite) await inviteFriend(refreshed);
-      else s.showNotice(`「${existing.name}」已经是好友了`);
+      else s.showNotice(`「${refreshed.name}」已经是好友了`);
       return;
+    }
+    if (friends.length >= MAX_TEAM_FRIENDS) {
+      s.showNotice(`好友已满 ${MAX_TEAM_FRIENDS} 位，先删一位再添加`); return;
     }
     const friend: TeamFriend = {
       id: uid('friend'), name: peer.name || peer.address,
       address: peerUrl(peer), memberId: peer.id,
     };
-    const next = [...friends, friend];
+    const next = sanitizeFriends([...friends, friend]);
     setFriends(next); saveFriends(next);
     if (invite) await inviteFriend(friend);
     else s.showNotice(`好友「${friend.name}」已添加，上线后点邀请即可`);
@@ -706,7 +844,9 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
     try {
       const r = await api.teamCreate();
       s.setTeam({
-        role: 'captain', code: r.code, name: s.team?.name,
+        role: 'captain', code: r.code,
+        name: s.team?.name
+          || localStorage.getItem('memchain-team-nickname') || undefined,
         memberId: s.team?.memberId, members: [], seq: 0,
         updatedAt: Date.now(),
       });
@@ -724,18 +864,18 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
   };
   const create = () => run(createImpl, '建房中…');
 
-  const joinImpl = async () => {
+  const joinImpl = async (override?: { url: string; code: string }) => {
     // 只填 IP 或 IP:端口也认（规范化规则见 api.normalizeCaptainUrl，
-    // 真值在 Rust lan::normalize_captain_url）
-    const url = api.normalizeCaptainUrl(captainUrl);
-    const code = joinCode.trim();
+    // 真值在 Rust lan::normalize_captain_url）；直邀接受带参直达
+    const url = api.normalizeCaptainUrl(override?.url ?? captainUrl);
+    const code = (override?.code ?? joinCode).trim();
     if (!url) {
       setError('填队长机地址，如 http://192.168.1.5:17890（队长电脑的局域网 IP + 端口，只填 IP 也行）。');
-      return;
+      return false;
     }
     if (!/^\d{6}$/.test(code)) {
       setError('房间码是队长给的 6 位数字。');
-      return;
+      return false;
     }
     setError(null);
     try {
@@ -754,18 +894,51 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
       const r = await api.teamMirror({ captainUrl: url, code, since: 0, memberId });
       s.setTeam({
         role: 'member', code, captainUrl: url, memberId,
-        name: s.team?.name,
+        name: s.team?.name
+          || localStorage.getItem('memchain-team-nickname') || undefined,
         members: r.members, seq: r.seq, updatedAt: Date.now(),
       });
       eventsRef.current = r.events;
       cursorRef.current = r.seq;
       setEvents(r.events);
       s.showNotice('已加入房间并拉取队长镜像');
+      return true;
     } catch (e) {
       setError(`没连上队长机：${errText(e)}。确认同一 WiFi、队长已建房且地址端口对。`);
+      return false;
     }
   };
-  const join = () => run(joinImpl, '连接中…');
+  const join = () => run(async () => { await joinImpl(); }, '连接中…');
+  /** 接受好友直邀：已在同一房间直接清掉；在别的房间先退出
+   * 再接受（不静默把人从当前房间拽走）；加入成功才清邀请，
+   * 失败保留可重试。 */
+  const acceptInvite = async (inv: TeamInvite) => {
+    const team = useAppStore.getState().team;
+    if (team && team.code === inv.code
+      && (team.role === 'captain'
+        || api.normalizeCaptainUrl(team.captainUrl ?? '') === inv.captainUrl)) {
+      await api.teamInviteDismiss(inv.id).catch(() => {});
+      setInvites((prev) => prev.filter((x) => x.id !== inv.id));
+      s.showNotice('你已经在这个房间里了');
+      return;
+    }
+    if (team) {
+      s.showNotice('你已在另一个房间，先退出当前房间再接受邀请');
+      return;
+    }
+    setCaptainUrl(inv.captainUrl);
+    setJoinCode(inv.code);
+    const ok = await joinImpl({ url: inv.captainUrl, code: inv.code });
+    if (ok) {
+      await api.teamInviteDismiss(inv.id).catch(() => {});
+      setInvites((prev) => prev.filter((x) => x.id !== inv.id));
+    }
+  };
+  const dismissInvite = async (inv: TeamInvite) => {
+    await api.teamInviteDismiss(inv.id).catch(() => {});
+    setInvites((prev) => prev.filter((x) => x.id !== inv.id));
+    s.showNotice(`已忽略 ${inv.fromName} 的组队邀请`);
+  };
 
   /** 手动刷新：按 seq 游标增量拉（平时长轮询自动实时同步） */
   const refreshImpl = async () => {
@@ -823,7 +996,17 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
         childId = child.id; setExistingChildId(child.id); // 失败重试复用，不产生孤儿对话
         await s.refreshSessions();
       }
-      const taskId = uid('task');
+      // 同一子对话已分派过：不再建第二条任务（改派走任务
+      // 列表/右键菜单），防两名队员同时控制同一对话
+      const already = childId
+        ? collab.tasks.find((t) => t.childSessionId === childId) : undefined;
+      if (already) {
+        throw new Error(
+          `这个子对话已分派给 ${displayName(collab.profiles, already.assignee) || '未指派'}，改派在任务列表里选人`);
+      }
+      // taskId 与子对话绑定确定性生成：响应丢失重试/右键再分
+      // 同一对话都落到同一任务，core 幂等去重不重复入列
+      const taskId = childId ? `task-${childId}` : uid('task');
       if (childId) bindTaskSession(taskId, childId);
       await pushEvent('task', {
         taskId, title: sentTitle, assignee,
@@ -880,47 +1063,83 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
     }
   };
 
-  /** 队员在自己任务下建子对话分工：本机子对话 + subtask 事件 */
+  /** 队员在自己任务下建子对话分工：本机子对话 + subtask 事件。
+   * 父任务本机对话还没建时先建（子对话真挂在任务对话下，
+   * 不建顶层孤儿）；事件发送失败保留草稿重试复用。 */
   const addSubtask = async (task: TeamTask) => {
     const title = subtaskTitle.trim();
     if (!title) return;
     setError(null);
     try {
-      const parentLocal = taskSessions[task.id];
-      const child = await api.createSession(
-        title, parentLocal || undefined);
-      const subId = uid('sub');
-      bindTaskSession(subId, child.id);
+      let parentLocal = effectiveTaskSessions[task.id];
+      if (!parentLocal
+        || !s.sessions.some((x) => x.id === parentLocal)) {
+        parentLocal = await ensureTaskSession(task);
+      }
+      const draft = subtaskDraftRef.current;
+      const reuse = draft && draft.parentTaskId === task.id
+        && draft.title === title
+        && s.sessions.some((x) => x.id === draft.childId)
+        ? draft : null;
+      const childId = reuse?.childId
+        ?? (await api.createSession(title, parentLocal)).id;
+      const subId = reuse?.subId ?? `sub-${childId}`;
+      subtaskDraftRef.current = {
+        parentTaskId: task.id, title, subId, childId,
+      };
+      bindTaskSession(subId, childId);
       await s.refreshSessions();
       await pushEvent('subtask', {
         subId, parentTaskId: task.id, title, assignee: myId,
-        childSessionId: child.id, at: Date.now(),
+        childSessionId: childId, at: Date.now(),
       }, subId);
+      subtaskDraftRef.current = null;
       setSubtaskTitle('');
       setSubtaskFor(null);
       s.showNotice('子任务已建，子对话已在本机创建');
     } catch (e) {
-      setError(`子任务没建起来：${errText(e)}`);
+      setError(`子任务没建起来：${errText(e)}。再点「建子任务」会复用已建子对话重试，不会重复建。`);
     }
+  };
+
+  /** 确保任务在本机有子对话并回 id：已有绑定且对话还在就
+   * 复用；绑定指向已删对话则重建。队员侧优先把子对话挂到
+   * 导入的队长主对话下（真子对话，带主对话上下文），镜像
+   * 里没有主对话时退顶层并在目标里注明来源。 */
+  const ensureTaskSession = async (task: TeamTask): Promise<string> => {
+    const bound = effectiveTaskSessions[task.id];
+    if (bound && s.sessions.some((x) => x.id === bound)) return bound;
+    let parentLocalId: string | undefined;
+    if (task.parentTaskId) {
+      const parentTask = collab.tasks.find((t) => t.id === task.parentTaskId);
+      if (parentTask) parentLocalId = await ensureTaskSession(parentTask);
+    } else if (task.parentSessionId
+      && s.sessions.some((x) => x.id === task.parentSessionId)) {
+      parentLocalId = task.parentSessionId;
+    } else if (task.parentSessionId && collab.captainSnapshot) {
+      const snap = collab.captainSnapshot.sessions
+        .find((x) => x.id === task.parentSessionId);
+      if (snap) {
+        parentLocalId = await importMirrorImpl(snap) ?? undefined;
+      }
+    }
+    const created = await api.createSession(task.title, parentLocalId);
+    bindTaskSession(task.id, created.id);
+    if (task.parentSessionTitle) {
+      await api.patchSession(created.id, {
+        goal: `团队任务（主对话：${task.parentSessionTitle}）`,
+      }).catch(() => {});
+    }
+    await s.refreshSessions();
+    return created.id;
   };
 
   /** 队员开始做分派任务：本机建子对话（或打开已建的）+ 状态进行中 */
   const startTask = async (task: TeamTask) => {
     setError(null);
     try {
-      let localId = taskSessions[task.id];
-      if (!localId) {
-        const created = await api.createSession(task.title);
-        localId = created.id;
-        bindTaskSession(task.id, localId);
-        if (task.parentSessionTitle) {
-          await api.patchSession(localId, {
-            goal: `团队任务（主对话：${task.parentSessionTitle}）`,
-          }).catch(() => {});
-        }
-        await s.refreshSessions();
-      }
-      await setTaskStatus(task, 'doing');
+      const localId = await ensureTaskSession(task);
+      if (task.status !== 'doing') await setTaskStatus(task, 'doing');
       if (s.team?.role === 'member') {
         void publish(s.team.code, 'member-snapshot').catch(() => {});
       }
@@ -976,11 +1195,25 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
     }
   };
 
-  /** 成员把镜像对话导入本机：新会话 + 消息 + 记忆节点（父链重映射） */
-  const importMirrorImpl = async (snap: TeamSnapshotSession) => {
+  /** 成员把镜像对话导入本机：新会话 + 消息 + 记忆节点（父链
+   * 重映射）。回本机会话 id（任务子对话挂父级用）；已导入
+   * 过回持久映射里的 id，映射丢失/对话已删回 null 不冒充。 */
+  const importMirrorImpl = async (
+    snap: TeamSnapshotSession,
+  ): Promise<string | null> => {
     const importKey = `${s.team?.captainUrl ?? ''}|${s.team?.code ?? ''}`
       + `|${snap.id}|${snap.updated}`;
-    if (imported.has(importKey)) return;
+    const readImportMap = (): Record<string, string> => {
+      try {
+        return JSON.parse(
+          localStorage.getItem('memchain-team-imported-map') || '{}');
+      } catch { return {}; }
+    };
+    if (imported.has(importKey)) {
+      const mapped = readImportMap()[importKey];
+      return mapped && useAppStore.getState().sessions
+        .some((x) => x.id === mapped) ? mapped : null;
+    }
     setError(null);
     try {
       let prog = importProgress.current.get(importKey);
@@ -1010,10 +1243,19 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
       importProgress.current.delete(importKey);
       await s.refreshSessions();
       markImported(importKey);
+      try {
+        const map = readImportMap();
+        map[importKey] = prog.sessionId;
+        const keys = Object.keys(map).slice(-200);
+        localStorage.setItem('memchain-team-imported-map',
+          JSON.stringify(Object.fromEntries(keys.map((k) => [k, map[k]]))));
+      } catch { /* 映射存不下只影响子对话挂父级 */ }
       s.showNotice(`「${snap.title}」已导入本机（${snap.messages.length} 条消息、${snap.nodes.length} 个记忆节点）`);
+      return prog.sessionId;
     } catch (e) {
       // 进度保留：再点导入从断点续，不新建半截对话
       setError(`导入中断：${errText(e)}。再点「导入到本机」会从断点续上，不会重复。`);
+      return null;
     }
   };
   const importMirror = (snap: TeamSnapshotSession) =>
@@ -1047,14 +1289,35 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
       )}
     </div>
   ) : null;
+  const invitesBlock = invites.length > 0 && (
+    <div className="team-invites" role="alert">
+      {invites.map((inv) => (
+        <div className="team-invite" key={inv.id}>
+          <div style={{ flex: 1, minWidth: 0 }}>
+            <b>{inv.fromName} 邀请你组队</b>
+            <small>房间码 {inv.code} · 队长机 {inv.captainUrl}
+              {' · '}{Math.max(0, Math.ceil((inv.expiresAt - nowTick) / 60000))} 分钟内有效</small>
+          </div>
+          <button className="btn primary" disabled={busy}
+            onClick={() => void run(() => acceptInvite(inv), '进房中…')}>
+            接受邀请</button>
+          <button className="chip-btn" disabled={busy}
+            onClick={() => void dismissInvite(inv)}>忽略</button>
+        </div>
+      ))}
+    </div>
+  );
   const friendsBlock = (
     <div>
+      {invitesBlock}
       <h2 className="team-mod-t">好友（{friends.length}）</h2>
       {friends.length === 0 && (
         <p className="mp-intro">还没有好友：添加后，上线就能直接邀请进房。</p>
       )}
       {friends.map((f) => {
-        const peerOnline = peers.some((peer) => (peer.id && f.memberId === peer.id) || (f.address && peerUrl(peer) === f.address));
+        const ping = friendOnline[f.id];
+        const peerOnline = peers.some((peer) => (peer.id && f.memberId === peer.id) || (f.address && peerUrl(peer) === f.address))
+          || (!!ping?.online && nowTick - ping.at < 60_000);
         return (
         <div className={`member${peerOnline ? '' : ' friend-offline'}`} key={f.id}>
           <div className="ava guest">{f.name.slice(0, 1).toUpperCase()}<i className={`team-ava-dot${peerOnline ? ' on' : ''}`} /></div>
@@ -1101,12 +1364,12 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
         )}
         {discoverState === 'ok' && peers.length === 0 && (
           <p className="mp-intro">
-{discoverHint || '附近暂未发现好友：确认对方和你连同一个 WiFi、已打开忆链，这里每 15 秒自动再搜。'}
+{discoverHint || '附近暂未发现好友：确认对方和你连同一个 WiFi、已打开忆链，这里每 5 秒自动再搜。'}
           </p>
         )}
         {peers.map((peer) => {
           const online = !peer.lastSeen
-            || nowTick - peer.lastSeen < 120_000;
+            || nowTick - peer.lastSeen < 20_000;
           const existing = friendOfPeer(peer);
           const self = isSelfPeer(peer);
           return (
@@ -1141,7 +1404,7 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
         {discoverAt > 0 && discoverState === 'ok' && (
           <p className="mp-intro team-discover-at">
             上次搜索 {new Date(discoverAt).toLocaleTimeString('zh-CN')}
-            ，每 15 秒自动刷新{discoverErr ? `（最近一次失败：${discoverErr}，名单为上次结果）` : ''}
+            ，每 5 秒自动刷新{discoverErr ? `（最近一次失败：${discoverErr}，名单为上次结果）` : ''}
           </p>
         )}
       </div>
@@ -1178,7 +1441,10 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
     const chatMsgs = reconcileChat(collab.chat, pendingChat);
     const memberIds = [...new Set([...team.members, ...collab.members])];
     const canEditStatus = (t: TeamTask) =>
-      team.role === 'captain' || !t.assignee || t.assignee === myId;
+      team.role === 'captain' || !t.assignee || t.assignee === myId
+      // 指派人已不在房间（退出/被踢）：队员改状态即认领，
+      // 与归约层同口径，界面不把可认领任务锁死
+      || (t.assignee !== CAPTAIN_ID && !memberIds.includes(t.assignee));
     const profileLine = (id: string) => {
       const p = collab.profiles[id];
       if (!p) return '资料未同步（对方打开团队页后自动显示模型）';
@@ -1186,14 +1452,21 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
       return `模型 ${p.model || '未选'}`
         + (multi.length > 1 ? ` · 多智能体 ${multi.join(' / ')}` : '');
     };
-    const renderTask = (t: TeamTask, depth: number): React.ReactNode => (
+    const renderTask = (t: TeamTask, depth: number): React.ReactNode => {
+      const assigneeOnline = !!t.assignee
+        && (t.assignee === myId
+          || isOnline(collab.profiles, t.assignee, nowTick));
+      const taskGrey = collab.dissolved
+        || (!!t.assignee && t.status !== 'done' && !assigneeOnline);
+      return (
       <div key={t.id} style={{ marginLeft: depth * 18 }}>
-        <div className="task-item">
+        <div className={`task-item${taskGrey ? ' team-task-grey' : ''}`}>
           <b className="ic-inline">{IconScope} {t.title}</b>
           <p className="mp-intro" style={{ margin: '4px 0' }}>
             {t.parentSessionTitle ? `主对话「${t.parentSessionTitle}」拆分 · ` : ''}
             指派 {t.assignee
-              ? displayName(collab.profiles, t.assignee) : '未指派'}
+              ? `${displayName(collab.profiles, t.assignee)}（${assigneeOnline ? '在线' : '离线'}）`
+              : '未指派'}
             {t.assignee === myId ? ' · 我的任务' : ''}
             {' '}<span className={`team-task-status st-${t.status}`}>
               {TASK_STATUS_LABEL[t.status]}</span>
@@ -1211,7 +1484,7 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
               <button
                 className="chip-btn" disabled={busy}
                 onClick={() => void run(() => startTask(t), '打开中…')}
-              >{taskSessions[t.id] ? '打开我的子对话' : '建子对话做任务'}</button>
+              >{effectiveTaskSessions[t.id] ? '打开我的子对话' : '建子对话做任务'}</button>
             )}
             {team.role === 'captain' && t.status !== 'done' && t.assignee
               && t.assignee !== CAPTAIN_ID
@@ -1269,7 +1542,8 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
         </div>
         {subtasksOf(t.id).map((sub) => renderTask(sub, depth + 1))}
       </div>
-    );
+      );
+    };
     const renderSnapSessions = (
       snap: TeamSnapshot, ownerLabel: string, importable: boolean,
     ) => snap.sessions.map((sess) => (
@@ -1508,7 +1782,12 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
           <input
             className="team-input" style={{ marginTop: 0, flex: 1, minWidth: 0 }}
             value={team.name ?? ''} placeholder="我的昵称（队友可见）"
-            onChange={(e) => s.setTeam({ ...team, name: e.target.value })}
+            onChange={(e) => {
+              s.setTeam({ ...team, name: e.target.value });
+              try {
+                localStorage.setItem('memchain-team-nickname', e.target.value);
+              } catch { /* 存不下只影响下次发现昵称 */ }
+            }}
           />
           <button
             className="btn-line"

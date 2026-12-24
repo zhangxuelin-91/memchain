@@ -372,6 +372,71 @@ pub fn push_remote(
     Ok(d)
 }
 
+/// 好友直邀：把房间邀请发到好友忆链的 /api/team/invite
+/// （对方收件箱校验后界面弹接受/忽略）。目标与队长地址都
+/// 须局域网形（invite::is_lan_url），防被当 SSRF 跳板；
+/// 成功回对方响应原文，失败回人话（调用方退回复制邀请）。
+pub fn send_invite(
+    peer_url: &str,
+    from_name: &str,
+    captain_url: &str,
+    code: &str,
+) -> Result<Value, RemoteError> {
+    let peer = crate::normalize_captain_url(peer_url)
+        .filter(|u| crate::is_lan_url(u))
+        .ok_or_else(|| RemoteError::new(400, "好友地址不对（应为局域网地址）"))?;
+    // 本地先校验一遍邀请本体，坏码/公网队长地址不发出去
+    crate::validate_invite(from_name, captain_url, code, "", 0)
+        .map_err(|hint| RemoteError::new(400, hint))?;
+    let body = json!({
+        "fromName": from_name,
+        "captainUrl": captain_url,
+        "code": code,
+    });
+    let mut resp = client()?
+        .post(format!("{peer}/api/team/invite"))
+        .timeout(Duration::from_secs(5))
+        .header("content-type", "application/json")
+        .header("x-memchain-client", "1")
+        .body(body.to_string())
+        .send()
+        .map_err(|e| RemoteError::new(502, format!("连不上好友的忆链：{e}")))?;
+    let bytes = read_capped(&mut resp, 65_536)?;
+    let d: Value = serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({}));
+    if !ok_flag(&d) {
+        return Err(RemoteError::new(
+            502,
+            hint_of(&d, "好友的忆链没收下邀请（版本可能较旧），改复制邀请发给他"),
+        ));
+    }
+    Ok(d)
+}
+
+/// 好友探活：GET 对方 /api/health。局域网来源会被门禁回
+/// 403 lan_forbidden——这恰好证明对方 sidecar 在跑且是忆链
+/// （回环自连时 200 app=memchain）。不走 team pull 探活：
+/// 错码 pull 会记邀请码限速失败，探活几次把好友封一分钟。
+pub fn ping_peer(peer_url: &str) -> Result<bool, RemoteError> {
+    let peer = crate::normalize_captain_url(peer_url)
+        .filter(|u| crate::is_lan_url(u))
+        .ok_or_else(|| RemoteError::new(400, "好友地址不对（应为局域网地址）"))?;
+    let mut resp = match client()?
+        .get(format!("{peer}/api/health"))
+        .timeout(Duration::from_secs(3))
+        .send()
+    {
+        Ok(r) => r,
+        Err(_) => return Ok(false),
+    };
+    let status = resp.status().as_u16();
+    let bytes = read_capped(&mut resp, 65_536).unwrap_or_default();
+    let d: Value = serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({}));
+    Ok((status == 403
+        && d.get("reason").and_then(Value::as_str) == Some("lan_forbidden"))
+        || (status == 200
+            && d.get("app").and_then(Value::as_str) == Some("memchain")))
+}
+
 /// JS `encodeURIComponent` 等价（邀请码一般是纯数字，这里保底）。
 fn percent_encode(s: &str) -> String {
     let mut out = String::new();
@@ -539,6 +604,23 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.status, 400);
+    }
+
+    #[test]
+    fn send_invite_and_ping_peer() {
+        // 公网目标本地先拒，不发网络
+        assert!(send_invite("http://8.8.8.8:17890", "甲", "192.168.1.8", "123456").is_err());
+        assert!(ping_peer("http://8.8.8.8:17890").is_err());
+        let (base, seen) = mock_captain(vec![
+            ("/api/team/invite", r#"{"ok":true,"inviteId":"inv-1"}"#),
+            ("/api/health", r#"{"ok":false,"reason":"lan_forbidden"}"#),
+        ]);
+        // mock 回 200，ping 认 lan_forbidden 标记（真机为 403 同体）
+        let d = send_invite(&base, "甲", "192.168.1.8", "123456").unwrap();
+        assert_eq!(d["inviteId"], "inv-1");
+        // health mock 状态 200 且无 app 字段：不冒充在线
+        assert!(!ping_peer(&base).unwrap());
+        assert_eq!(seen.lock().unwrap().len(), 2);
     }
 
     #[test]

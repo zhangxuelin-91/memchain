@@ -94,3 +94,16 @@ button:disabled{opacity:.55;cursor:not-allowed}
 .team-discover-at{margin:8px 0 0}
 
 .friend-offline{opacity:.55;filter:grayscale(1)}
+/* 指派队员离线/房间解散：任务卡变灰（接管/改派按钮仍可点，
+ * 不整卡禁用，队长离线接管入口就在卡上） */
+.task-item.team-task-grey{opacity:.55;filter:grayscale(1)}
+.task-item.team-task-grey .chip-btn,.task-item.team-task-grey .mc-select{filter:none}
+/* 好友直邀横幅：黑白风、接受主按钮，过期自动消失 */
+.team-invites{display:flex;flex-direction:column;gap:8px;margin-bottom:14px}
+.team-invite{display:flex;align-items:center;gap:10px;flex-wrap:wrap;
+  padding:12px 14px;border-radius:16px;border:1.5px solid var(--ink);
+  background:var(--glass-chip,var(--panel2));
+  box-shadow:inset 0 1px 0 var(--glass-hi,transparent)}
+.team-invite b{display:block;font-size:14px}
+.team-invite small{display:block;color:var(--muted);font-size:12px;
+  margin-top:2px;word-break:break-all}

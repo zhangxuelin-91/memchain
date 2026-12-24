@@ -105,14 +105,19 @@ export function deliverablesOf(
   return out;
 }
 
-/** 并入工作区扫描结果（本对话期间产生），按全路径去重（同名不同目录都保留），新的在前 */
+/** 并入工作区扫描结果（本对话期间产生），按全路径去重（同名不同目录都保留），新的在前。
+ * 扫描项只有裸文件名（listFiles 一层、path=name）时，与消息里已交付的
+ * 同名全路径视为同一文件，不再重复出卡（审计 0.4.8 后小修；
+ * 代价：工作区根目录真有同名另一文件会被消息卡遮住，右栏文件页仍可见）。 */
 export function mergeDeliverables(
   base: Deliverable[], extra: Deliverable[],
 ): Deliverable[] {
   const have = new Set(base.map((d) => d.path.toLowerCase()));
+  const haveNames = new Set(base.map((d) => fileNameOf(d.path).toLowerCase()));
   const merged = [...base];
   for (const d of extra) {
     if (have.has(d.path.toLowerCase())) continue;
+    if (!/[\\/]/.test(d.path) && haveNames.has(fileNameOf(d.path).toLowerCase())) continue;
     have.add(d.path.toLowerCase());
     merged.push(d);
   }
