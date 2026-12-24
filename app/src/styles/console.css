@@ -289,3 +289,5 @@
 .tnode.c-mistake{border-color:#d64545}
 .gedge{opacity:.55}
 .tree-guide line{stroke-dasharray:2 8;opacity:.7}
+.tnode{cursor:grab}
+.tnode:active{cursor:grabbing}

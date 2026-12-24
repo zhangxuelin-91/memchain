@@ -739,8 +739,11 @@ type LayoutMode = 'dagre-tb' | 'dagre-lr' | 'tree-lr' | 'tree-tb';
 
 export function GraphCanvas({
   nodes, selectedId, onSelect, multiSelectedIds, replayVisibleIds, active = true,
+  sessionId,
 }: {
   nodes: MemoryNode[];
+  /** 节点拖拽位置按会话持久化 */
+  sessionId?: string | null;
   selectedId?: string | null;
   /** shift=true 为 Shift+点击多选（键盘 Enter 恒为单选） */
   onSelect?: (id: string, opts?: { shift: boolean }) => void;
@@ -751,7 +754,7 @@ export function GraphCanvas({
   active?: boolean;
 }) {
   // 仿石堆 Cairn 默认 Dagre↓ 分层布局
-  const [layoutMode, setLayoutMode] = useState<LayoutMode>('dagre-tb');
+  const [layoutMode, setLayoutMode] = useState<LayoutMode>('tree-lr'); // 默认横向树状链接
   const dir: 'lr' | 'tb' = layoutMode.endsWith('tb') ? 'tb' : 'lr';
   const [view, setView] = useState({ x: 0, y: 0, k: 1 });
   const viewRef = useRef(view);
@@ -764,6 +767,43 @@ export function GraphCanvas({
       ? layoutDagre(nodes, dir, collapsed)
       : layoutTree(nodes, dir, collapsed)),
     [nodes, layoutMode, dir, collapsed]);
+  // 节点可拖拽移动：偏移按会话存本机，拖父节点整棵子树跟随
+  const posKey = `memchain.node-pos.${sessionId || 'default'}`;
+  const [offsets, setOffsets] = useState<Record<string, XY>>(() => {
+    try { return JSON.parse(localStorage.getItem(posKey) || '{}'); }
+    catch { return {}; }
+  });
+  useEffect(() => {
+    try { setOffsets(JSON.parse(localStorage.getItem(posKey) || '{}')); }
+    catch { setOffsets({}); }
+  }, [posKey]);
+  const saveOffsets = (next: Record<string, XY>) => {
+    setOffsets(next);
+    try { localStorage.setItem(posKey, JSON.stringify(next)); } catch { /* 忽略 */ }
+  };
+  // 有效坐标 = 树布局 + 自身与祖先偏移（子树跟随），归一化防负坐标裁剪
+  const eff = useMemo(() => {
+    const placed = new Map<string, Placed>();
+    const acc = new Map<string, XY>();
+    const ordered = [...layout.visible].sort((a, b) =>
+      (layout.placed.get(a.id)?.depth ?? 0) - (layout.placed.get(b.id)?.depth ?? 0));
+    for (const n of ordered) {
+      const q = layout.placed.get(n.id)!;
+      const parentId = layout.treeParent.get(n.id);
+      const pa = parentId ? acc.get(parentId) ?? { x: 0, y: 0 } : { x: 0, y: 0 };
+      const own = offsets[n.id] ?? { x: 0, y: 0 };
+      const a = { x: pa.x + own.x, y: pa.y + own.y };
+      acc.set(n.id, a);
+      placed.set(n.id, { ...q, x: q.x + a.x, y: q.y + a.y, cx: q.cx + a.x, cy: q.cy + a.y });
+    }
+    let minX = 0; let minY = 0; let maxX = layout.bounds.w; let maxY = layout.bounds.h;
+    for (const q of placed.values()) {
+      minX = Math.min(minX, q.x); minY = Math.min(minY, q.y);
+      maxX = Math.max(maxX, q.x + CARD_W); maxY = Math.max(maxY, q.y + CARD_H);
+    }
+    for (const q of placed.values()) { q.x -= minX; q.y -= minY; q.cx -= minX; q.cy -= minY; }
+    return { placed, bounds: { w: maxX - minX, h: maxY - minY } };
+  }, [layout, offsets]);
   const tagOf = useMemo(() => tagIndexMap(nodes), [nodes]);
   const path = useMemo(() => ancestorSet(nodes, selectedId), [nodes, selectedId]);
 
@@ -794,7 +834,7 @@ export function GraphCanvas({
     const el = wrapRef.current;
     const w = size.w || el?.clientWidth || 0;
     const h = size.h || el?.clientHeight || 0;
-    const { bounds } = layout;
+    const { bounds } = eff;
     if (!w || !h || !bounds.w) return { x: 0, y: 0, k: 1 };
     const padX = 64; const padTop = 76; const padBottom = 44;
     const k = Math.max(0.12, Math.min(1.05,
@@ -871,7 +911,7 @@ export function GraphCanvas({
       });
       return; // 展开后布局变化，自动 Fit 或手动 Fit 再定位
     }
-    const q = layout.placed.get(selectedId);
+    const q = eff.placed.get(selectedId);
     if (!q || !size.w || autoFitRef.current) return;
     const v = viewRef.current;
     const sx = q.cx * v.k + v.x;
@@ -968,6 +1008,23 @@ export function GraphCanvas({
     if (!d.moved && Math.hypot(dx, dy) < 4) return;
     d.moved = true;
     markManual();
+    if (d.nodeId) {
+      // 拖节点：按缩放换算到世界坐标，子树跟随（祖先偏移累加）
+      const k = viewRef.current.k;
+      const nodeId = d.nodeId;
+      const lx = (d as { lx?: number }).lx ?? d.sx;
+      const ly = (d as { ly?: number }).ly ?? d.sy;
+      (d as { lx?: number }).lx = e.clientX;
+      (d as { ly?: number }).ly = e.clientY;
+      setOffsets((prev) => {
+        const cur = prev[nodeId] ?? { x: 0, y: 0 };
+        const next = { ...prev, [nodeId]: {
+          x: cur.x + (e.clientX - lx) / k, y: cur.y + (e.clientY - ly) / k } };
+        try { localStorage.setItem(posKey, JSON.stringify(next)); } catch { /* 忽略 */ }
+        return next;
+      });
+      return;
+    }
     setView((v) => ({ ...v, x: d.vx + dx, y: d.vy + dy }));
   };
   const onPointerUp = (e: React.PointerEvent) => {
@@ -1032,7 +1089,7 @@ export function GraphCanvas({
       && q.y + CARD_H >= viewRect.y0 && q.y <= viewRect.y1);
   const rendered = layout.visible.filter((n) =>
     (!replayVisibleIds || replayVisibleIds.has(n.id))
-    && inView(layout.placed.get(n.id)!));
+    && inView(eff.placed.get(n.id)!));
   const renderedIds = useMemo(
     () => new Set(rendered.map((n) => n.id)),
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -1045,21 +1102,22 @@ export function GraphCanvas({
       if (replayVisibleIds
         && (!replayVisibleIds.has(n.id) || !replayVisibleIds.has(parentId))) continue;
       if (cull && !renderedIds.has(n.id) && !renderedIds.has(parentId)) continue;
-      const a = layout.placed.get(parentId)!;
-      const b = layout.placed.get(n.id)!;
+      const a = eff.placed.get(parentId)!;
+      const b = eff.placed.get(n.id)!;
       const onPath = (path.has(n.id) && path.has(parentId))
         || (!!multiSelectedIds?.has(n.id) && !!multiSelectedIds?.has(parentId));
+      // 树状链接：父边出线 → 中线竖脊 → 分支入子（直角折线）
       let d: string;
       if (dir === 'lr') {
         const x0 = a.x + CARD_W; const y0 = a.cy;
         const x1 = b.x; const y1 = b.cy;
-        const c = Math.max(30, (x1 - x0) / 2);
-        d = `M${x0},${y0} C${x0 + c},${y0} ${x1 - c},${y1} ${x1},${y1}`;
+        const mx = x0 + Math.max(18, (x1 - x0) / 2);
+        d = `M${x0},${y0} H${mx} V${y1} H${x1}`;
       } else {
         const x0 = a.cx; const y0 = a.y + CARD_H;
         const x1 = b.cx; const y1 = b.y;
-        const c = Math.max(30, (y1 - y0) / 2);
-        d = `M${x0},${y0} C${x0},${y0 + c} ${x1},${y1 - c} ${x1},${y1}`;
+        const my = y0 + Math.max(18, (y1 - y0) / 2);
+        d = `M${x0},${y0} V${my} H${x1} V${y1}`;
       }
       out.push({
         id: n.id, d, onPath,
@@ -1069,7 +1127,7 @@ export function GraphCanvas({
       });
     }
     return out;
-  }, [layout, dir, path, selectedId, multiSelectedIds, replayVisibleIds, cull, renderedIds]);
+  }, [layout, eff, dir, path, selectedId, multiSelectedIds, replayVisibleIds, cull, renderedIds]);
 
   if (!nodes.length) {
     return (
@@ -1123,23 +1181,27 @@ export function GraphCanvas({
         <button className="chip-btn" aria-label="缩小图谱" title="缩小"
           onClick={() => zoomBy(0.8)}>－</button>
         <span className="graph-zoom">{Math.round(view.k * 100)}%</span>
+        {!!Object.keys(offsets).length && (
+          <button className="chip-btn" title="清除拖拽位置，恢复树状布局"
+            onClick={() => saveOffsets({})}>复位节点</button>
+        )}
         <span className="graph-hint">
-          拖动平移 · Ctrl+滚轮缩放 · Ctrl +/−/0 调大小 · 点节点看祖先链 · Shift+点击多选 · 双击折叠/展开
+          拖节点移动子树 · 拖空白平移 · Ctrl+滚轮缩放 · 点节点看祖先链 · Shift+点击多选 · 双击折叠/展开
         </span>
       </div>
       <div
         className="tree-world"
         style={{
-          width: layout.bounds.w, height: layout.bounds.h,
+          width: eff.bounds.w, height: eff.bounds.h,
           transform: `translate(${view.x}px, ${view.y}px) scale(${view.k})`,
         }}
       >
         <EdgeLayer
-          edges={edges} bounds={layout.bounds}
+          edges={edges} bounds={eff.bounds}
           dir={dir} maxDepth={layout.maxDepth}
         />
         {rendered.map((n) => {
-          const q = layout.placed.get(n.id)!;
+          const q = eff.placed.get(n.id)!;
           return (
             <NodeCard
               key={n.id} node={n} tag={tagOf.get(n.id) ?? 0}
@@ -1633,7 +1695,7 @@ export default function ChainConsole(p: ChainConsoleProps) {
       </div>
       <div id="graphBody">
         <GraphCanvas
-          nodes={p.nodes} selectedId={p.selectedId}
+          nodes={p.nodes} selectedId={p.selectedId} sessionId={p.sessionId}
           onSelect={selectFromGraph} multiSelectedIds={multiSet}
           replayVisibleIds={replayVisibleIds}
           active={p.open !== false}

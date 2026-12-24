@@ -1,12 +1,11 @@
 {
-  "version": "0.3.73",
-  "packageUrl": "package-0.3.73.json",
-  "sha256": "19d5ef5080c068e86db085aefad0304bc9f89c75c1c79549b645dbf333af48f6",
-  "notes": "更新全自动覆盖安装只需等待/去重新转写提示条/左侧默认折叠单击对话展开",
+  "version": "0.3.75",
+  "packageUrl": "package-0.3.75.json",
+  "sha256": "a9206a6fb89b65df41537b491866fbbdd19a75ec6c53362a67978fc347217a63",
+  "notes": "控制台不透明/树状链接/节点可拖拽",
   "installer": {
     "version": "0.3.73",
     "url": "https://github.com/zhangxuelin-91/memchain/releases/download/v0.3.73/MemChain_0.3.73_x64-setup.exe",
-    "notes": "更新全自动覆盖安装只需等待/去重新转写提示条/左侧默认折叠单击对话展开",
-    "sha256": "e54cdf8e6a8368b6083c8c6f84e3f722979d97fef4b3af88d0f1e2a735490fac"
+    "notes": "0.3.73 更新全自动覆盖安装，只需等待"
   }
 }

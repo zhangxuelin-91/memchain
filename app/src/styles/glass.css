@@ -141,7 +141,7 @@ pre{-webkit-backdrop-filter:blur(14px) saturate(1.4);backdrop-filter:blur(14px) 
   box-shadow:inset 0 1px 0 var(--glass-hi)}
 input,select,textarea{background:var(--glass-chip);
   -webkit-backdrop-filter:blur(12px) saturate(1.4);backdrop-filter:blur(12px) saturate(1.4)}
-#graphWrap,#graphSide,.console-head,.console-side,.team-page-wrap{
+.console-head,.console-side,.team-page-wrap{
   background:transparent}
 #graphSide,.console-side{background:var(--glass);
   -webkit-backdrop-filter:blur(22px) saturate(1.6);backdrop-filter:blur(22px) saturate(1.6)}
@@ -193,3 +193,16 @@ main{gap:10px;padding:10px;height:calc(100dvh - 70px)}
   #left.open{top:76px;left:8px;bottom:8px;border-radius:20px}
   #right.open{top:76px;right:8px;bottom:8px;border-radius:20px}
 }
+
+/* ---------- 0.3.74 链式控制台全屏不透明 ----------
+ * 玻璃覆盖曾把 #graphWrap 改成 transparent，全屏控制台透出
+ * 对话/输入框/图标栏（Avery 截图）。控制台是全屏页不是浮层：
+ * 底、顶栏、右侧栏全部实底，玻璃只留卡片层。 */
+#graphWrap{background:var(--bg)!important;opacity:1;isolation:isolate}
+#graphBar{background:var(--panel)!important;
+  -webkit-backdrop-filter:none;backdrop-filter:none}
+#graphSide,.console-side{background:var(--panel)!important;
+  -webkit-backdrop-filter:none;backdrop-filter:none}
+#graphCanvas{background-color:var(--bg)}
+.tnode{background:linear-gradient(135deg,color-mix(in srgb,var(--kind,#888) 16%,var(--panel)),var(--panel));
+  -webkit-backdrop-filter:none;backdrop-filter:none}
