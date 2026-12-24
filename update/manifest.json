@@ -1,12 +1,12 @@
 {
-  "version": "0.4.0",
-  "packageUrl": "package-0.4.0.json",
-  "sha256": "a7b9891fbbc8ab9fecf8beecd8ef0c992648d743f6fd205c2a0497030616429d",
-  "notes": "左栏折叠磨砂/开屏启动/询问多选/全面预览APK实时/组队看板",
+  "version": "0.4.2",
+  "packageUrl": "package-0.4.2.json",
+  "sha256": "aa0ae521efe8dd26f3b1d6eb43ff23f150e2983e21c46fd37f7044f22178f6d0",
+  "notes": "0.4.2 搜索磨砂deco动态模糊",
   "installer": {
     "version": "0.4.0",
     "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.4.0/MemChain_0.4.0_x64-setup.exe",
-    "sha256": "be9b26daf910d10def158e337c0e4f4ed4a303cae3039ff45c94ffbe57e39000",
-    "notes": "0.4.0 左栏/开屏/预览/组队（壳改动需装新版）"
+    "notes": "0.4.0 左栏/开屏/预览/组队（壳改动需装新版）",
+    "sha256": "be9b26daf910d10def158e337c0e4f4ed4a303cae3039ff45c94ffbe57e39000"
   }
 }

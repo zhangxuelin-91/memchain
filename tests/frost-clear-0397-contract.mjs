@@ -17,7 +17,7 @@ check('气泡降透60→42',sec.includes('.msg .body{background:linear-gradient(
 check('用户气泡黑玻璃80→90保白字',sec.includes('var(--ink) 80%')&&sec.includes('var(--ink) 90%'));
 check('语义输入36%',sec.includes('var(--panel) 36%'));
 const vers=['package.json','app/package.json','src-tauri/tauri.conf.json'].map(f=>JSON.parse(read(f)).version);
-check('版本号统一0.4.0',vers.every(v=>v==='0.4.0')&&read('src-tauri/Cargo.toml').includes('version = "0.4.0"')&&read('sidecar/server.mjs').includes("const VERSION = '0.4.0'"));
+check('版本号统一0.4.2',vers.every(v=>v==='0.4.2')&&read('src-tauri/Cargo.toml').includes('version = "0.4.2"')&&read('sidecar/server.mjs').includes("const VERSION = '0.4.2'"));
 check('上方全宽磨砂带center/right',sec.includes('#center::before')&&sec.includes('#right::before')&&sec.includes('height:118px'));
 check('新建/页头磨砂带垫后',sec.includes('.left-panel .new-btn::before')&&sec.includes('.plug-head::before,.team-page-head::before'));
 check('底部渐隐带+输入交付在上',sec.includes('#center::after')&&sec.includes('.composer{position:relative;z-index:6}')&&sec.includes('.deliver-strip{position:relative;z-index:6}'));

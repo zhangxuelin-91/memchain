@@ -231,7 +231,9 @@ export default function ChatView({ messages, ctx, typing = false, onMessageActio
           {((ctx?.l1 ?? 0) + (ctx?.l2 ?? 0) + (ctx?.l3 ?? 0)) > 0 && (
             <i className="ctx-head" style={{
               left: pct((ctx?.l1 ?? 0) + (ctx?.l2 ?? 0) + (ctx?.l3 ?? 0)),
-            }} />
+              ['--p' as string]: Math.max(0, Math.min(1,
+                (ctx?.l1 ?? 0) + (ctx?.l2 ?? 0) + (ctx?.l3 ?? 0))) * 100,
+            } as React.CSSProperties} />
           )}
         </div>
         <div className="legend">

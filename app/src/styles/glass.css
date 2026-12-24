@@ -1581,3 +1581,144 @@ html[data-theme="dark"] .rail-bar,html[data-theme="dark"] .left-panel{
 .team-board-num{flex:0 0 170px;font-size:12px;color:var(--muted);text-align:right}
 html[data-theme="dark"] .team-board-bar i{
   background:linear-gradient(90deg,#fff,var(--pop,#f0978a))}
+
+/* ---------- 0.4.1 手电筒不被遮 + 磨砂直接做在 deco 上（Avery） ----------
+ * 手电筒旧版 190px 光尾锚在进度头向左拖，占用极小时整段伸出
+ * ctxbar 被 overflow:hidden 裁掉，只剩左缘一个黑点，难看。
+ * 新版：光尾长度随占用走（--p 为占用百分比，cqw 按轨道宽），
+ * 占用小尾巴就短、永不伸出轨道左缘；ctxbar 改 overflow:visible
+ * 且高光层自带圆角，光晕不再被任何一层裁。光尾收细收淡，
+ * 只留流星划过的亮头+细痕，不再一大团糊光。 */
+.ctxbar{overflow:visible}
+.ctxbar::after{border-radius:inherit}
+.ctxbar .track{container-type:inline-size}
+.ctxbar .ctx-head{width:min(150px,max(26px,calc(var(--p,0)*1cqw)));
+  height:26px;z-index:3;
+  background:radial-gradient(ellipse 70% 11px at 100% 50%,
+    rgba(255,255,255,.92) 0%,
+    color-mix(in srgb,var(--ink) 20%,transparent) 26%,
+    color-mix(in srgb,var(--ink) 8%,transparent) 55%,
+    transparent 78%)}
+html[data-theme="dark"] .ctxbar .ctx-head{
+  background:radial-gradient(ellipse 70% 11px at 100% 50%,
+    rgba(255,255,255,.95) 0%,rgba(255,255,255,.30) 26%,
+    rgba(255,255,255,.10) 55%,transparent 78%)}
+.ctxbar .ctx-head::before{right:1px;width:calc(100% - 6px);height:1.5px;
+  background:linear-gradient(90deg,transparent,
+    color-mix(in srgb,var(--ink) 16%,transparent) 40%,
+    color-mix(in srgb,var(--ink) 42%,transparent) 80%,#fff)}
+.ctxbar .ctx-head::after{right:0;width:9px;height:9px;
+  background:radial-gradient(circle,#fff 0 42%,
+    color-mix(in srgb,var(--ink) 82%,transparent) 78%,transparent 100%);
+  box-shadow:0 0 6px 2px color-mix(in srgb,var(--ink) 26%,transparent),
+    0 0 18px 7px color-mix(in srgb,var(--ink) 12%,transparent)}
+/* 磨砂直接做在 deco 本身（Avery：不是在它旁边加一层液态玻璃）：
+ * 旧版 #left 整块先垫一层玻璃，rail-bar/left-panel 里又各垫一层，
+ * deco 是被玻璃层包着/衬着的。现在 #left 外壳完全透明、无
+ * backdrop、无阴影；deco 图标栏 .rail-bar 本身就是磨砂玻璃
+ * （半透底+backdrop 强模糊+高光内边+玻璃线），对话面板
+ * .left-panel 本身同样是磨砂玻璃；面板上下伪元素磨砂带删除，
+ * 不再有任何"旁边/上面垫的"玻璃层。滚动溶解靠 scroll 自身
+ * mask + 粘顶新建按钮自身的磨砂。 */
+#left{background:transparent!important;
+  -webkit-backdrop-filter:none!important;backdrop-filter:none!important;
+  box-shadow:none!important;border:none!important}
+.rail-bar{background:linear-gradient(180deg,
+    color-mix(in srgb,var(--panel) 54%,transparent),
+    color-mix(in srgb,var(--panel) 40%,transparent))!important;
+  -webkit-backdrop-filter:blur(36px) saturate(2) brightness(1.06);
+  backdrop-filter:blur(36px) saturate(2) brightness(1.06);
+  border:1px solid var(--glass-line);border-radius:20px;
+  box-shadow:inset 0 1px 0 var(--glass-hi),var(--glass-shadow)}
+.left-panel{background:linear-gradient(180deg,
+    color-mix(in srgb,var(--panel) 52%,transparent),
+    color-mix(in srgb,var(--panel) 38%,transparent))!important;
+  -webkit-backdrop-filter:blur(36px) saturate(2) brightness(1.06);
+  backdrop-filter:blur(36px) saturate(2) brightness(1.06);
+  border:1px solid var(--glass-line);border-radius:20px;
+  box-shadow:inset 0 1px 0 var(--glass-hi),var(--glass-shadow)}
+.left-panel::before,.left-panel::after{content:none!important;
+  -webkit-backdrop-filter:none;backdrop-filter:none}
+html[data-theme="dark"] .rail-bar,html[data-theme="dark"] .left-panel{
+  background:linear-gradient(180deg,
+    color-mix(in srgb,var(--panel) 58%,transparent),
+    color-mix(in srgb,var(--panel) 44%,transparent))!important}
+
+/* ---------- 0.4.2 搜索框去大黑边/液态磨砂高斯模糊/deco动态模糊 ----------
+ * Avery 截图：搜索框大黑边。根因同 0.3.92 输入框：全局 input 磨砂
+ * chip 配方（border+底色 !important）套到 .ts-input 上，搜索条里
+ * 又套出一个带黑边的内框；全局 input:focus 黑光圈再加重。
+ * 修法：搜索条本身就是一整块液态磨砂（半透渐变+高斯强模糊+
+ * 镜面高光+细玻璃线），内层 input 完全无边框无底无光圈；
+ * 聚焦只在条外一圈极淡光。下拉/范围 chip/对话id框同口径。
+ * deco 高斯模糊动态：模糊与镜面光泽直接做在 .rail-bar/.left-panel
+ * 本身上（背景渐变流动+backdrop 过渡，悬停/展开时模糊加深），
+ * 不是在 deco 旁边/上面垫层。其他主表面统一 --frost-filter 高斯。 */
+.top-search .ts-bar{border:1px solid var(--glass-line)!important;
+  border-radius:14px;
+  background:linear-gradient(165deg,
+    color-mix(in srgb,#fff 34%,transparent),transparent 46%),
+    linear-gradient(180deg,
+    color-mix(in srgb,var(--panel) 66%,transparent),
+    color-mix(in srgb,var(--panel) 50%,transparent))!important;
+  -webkit-backdrop-filter:blur(36px) saturate(2) brightness(1.06);
+  backdrop-filter:blur(36px) saturate(2) brightness(1.06);
+  box-shadow:inset 0 1px 0 var(--glass-hi),
+    inset 0 -1px 0 color-mix(in srgb,var(--ink) 5%,transparent),
+    0 10px 30px rgba(16,16,19,.10);
+  transition:box-shadow .25s ease,background .25s ease}
+html[data-theme="dark"] .top-search .ts-bar{background:linear-gradient(165deg,
+    color-mix(in srgb,#fff 10%,transparent),transparent 46%),
+    linear-gradient(180deg,
+    color-mix(in srgb,var(--panel) 70%,transparent),
+    color-mix(in srgb,var(--panel) 56%,transparent))!important;
+  box-shadow:inset 0 1px 0 var(--glass-hi),0 10px 30px rgba(0,0,0,.4)}
+.top-search .ts-bar:focus-within{
+  box-shadow:inset 0 1px 0 var(--glass-hi),
+    0 0 0 3px color-mix(in srgb,var(--ink) 8%,transparent),
+    0 12px 34px rgba(16,16,19,.12)}
+.top-search .ts-input{border:0!important;background:transparent!important;
+  box-shadow:none!important;outline:none!important;
+  -webkit-backdrop-filter:none;backdrop-filter:none}
+.top-search .ts-input:focus,.top-search .ts-input:focus-visible{
+  border:0!important;box-shadow:none!important;outline:none!important}
+.top-search .ts-drop{border:1px solid var(--glass-line)!important;
+  border-radius:18px;
+  background:linear-gradient(165deg,
+    color-mix(in srgb,#fff 30%,transparent),transparent 44%),
+    linear-gradient(180deg,
+    color-mix(in srgb,var(--panel) 78%,transparent),
+    color-mix(in srgb,var(--panel) 64%,transparent))!important;
+  -webkit-backdrop-filter:blur(40px) saturate(2) brightness(1.06);
+  backdrop-filter:blur(40px) saturate(2) brightness(1.06);
+  box-shadow:inset 0 1px 0 var(--glass-hi),var(--glass-shadow)}
+html[data-theme="dark"] .top-search .ts-drop{background:linear-gradient(165deg,
+    color-mix(in srgb,#fff 9%,transparent),transparent 44%),
+    linear-gradient(180deg,
+    color-mix(in srgb,var(--panel) 82%,transparent),
+    color-mix(in srgb,var(--panel) 70%,transparent))!important}
+.top-search .ts-id{border:1px solid var(--glass-line)!important;
+  background:color-mix(in srgb,var(--panel) 55%,transparent)!important;
+  box-shadow:inset 0 1px 0 var(--glass-hi)!important;outline:none!important}
+.top-search .ts-id:focus{border-color:var(--glass-line)!important;
+  box-shadow:inset 0 1px 0 var(--glass-hi),
+    0 0 0 3px color-mix(in srgb,var(--ink) 8%,transparent)!important}
+.top-search .ts-chip{border:1px solid var(--glass-line)!important}
+.top-search .ts-chip.on{background:var(--ink)!important;
+  color:var(--on-accent)!important;border-color:var(--ink)!important}
+.top-search .ts-scope,.top-search .ts-foot{border-color:transparent!important}
+/* deco 本体动态高斯：镜面光泽在 deco 自己的背景里缓流，
+ * backdrop 模糊随悬停/展开加深过渡；无任何旁垫层 */
+.rail-bar,.left-panel{
+  background-size:180% 180%,100% 100%;
+  animation:deco-sheen 14s ease-in-out infinite alternate;
+  transition:-webkit-backdrop-filter .4s ease,backdrop-filter .4s ease,
+    box-shadow .4s ease}
+@keyframes deco-sheen{from{background-position:0% 0%,0 0}
+  to{background-position:100% 60%,0 0}}
+.rail-bar:hover,.left-panel:hover{
+  -webkit-backdrop-filter:blur(44px) saturate(2.1) brightness(1.07);
+  backdrop-filter:blur(44px) saturate(2.1) brightness(1.07)}
+@media (prefers-reduced-motion:reduce){
+  .rail-bar,.left-panel{animation:none;transition:none}
+  .top-search .ts-bar{transition:none}}
