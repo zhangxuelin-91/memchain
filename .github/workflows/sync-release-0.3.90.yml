@@ -1,0 +1,125 @@
+name: sync-release-0.3.90
+on:
+  push:
+    branches: [sync-0.3.90]
+    paths: [.github/workflows/sync-release-0.3.90.yml]
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: sync-release-0.3.90
+  cancel-in-progress: false
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+      - name: Sync zip memchain/ to main root
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -e
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          mkdir -p /tmp/up /tmp/unzip
+          if gh release download tmp-upload-0.3.90 -p memchain-repo.zip -D /tmp/up --clobber; then
+            unzip -q -o /tmp/up/memchain-repo.zip -d /tmp/unzip
+            test -d /tmp/unzip/memchain
+            grep -q '"version": "0.3.90"' /tmp/unzip/memchain/package.json
+            cp .github/workflows/build-windows.yml /tmp/build-windows.yml 2>/dev/null || true
+            rsync -a --delete --exclude .git --exclude .github/workflows/sync-release-0.3.90.yml /tmp/unzip/memchain/ ./
+            if [ ! -f .github/workflows/build-windows.yml ] && [ -f /tmp/build-windows.yml ]; then mkdir -p .github/workflows && cp /tmp/build-windows.yml .github/workflows/build-windows.yml; fi
+            rm -f .github/workflows/sync-release-0.3.90.yml
+            git add -A
+            git reset -q -- frontend-dist node_modules app/node_modules target src-tauri/target 2>/dev/null || true
+            if git diff --cached --quiet; then echo "no changes"; else git commit -m "0.3.90 开屏知识记忆" && git push origin HEAD:main; fi
+          else
+            grep -q '"version": "0.3.90"' package.json
+            echo "tmp zip gone but main already 0.3.90, skip sync"
+          fi
+  build:
+    needs: sync
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            src-tauri/target
+          key: windows-cargo-${{ hashFiles('Cargo.lock', 'src-tauri/Cargo.lock') }}
+          restore-keys: windows-cargo-
+      - name: Install deps and build frontend
+        shell: pwsh
+        run: |
+          npm install --no-audit --no-fund
+          Push-Location app
+          npm install --no-audit --no-fund
+          npm run build
+          Pop-Location
+          if (-not (Test-Path frontend-dist/index.html)) { throw "frontend-dist/index.html missing" }
+          Get-ChildItem frontend-dist
+      - name: Download node.exe sidecar
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force src-tauri/node | Out-Null
+          Invoke-WebRequest https://nodejs.org/dist/v20.18.0/win-x64/node.exe -OutFile src-tauri/node/node.exe
+          Get-Item src-tauri/node/node.exe
+      - name: Tauri build NSIS
+        shell: pwsh
+        run: npx tauri build --bundles nsis
+      - name: Locate setup.exe and hash
+        shell: pwsh
+        run: |
+          $f = Get-ChildItem src-tauri/target/release/bundle/nsis/*setup.exe | Select-Object -First 1
+          if (-not $f) { throw "setup.exe not found" }
+          $dest = "MemChain_0.3.90_x64-setup.exe"
+          Copy-Item $f.FullName $dest -Force
+          $sha = (Get-FileHash $dest -Algorithm SHA256).Hash.ToLower()
+          $size = (Get-Item $dest).Length
+          Write-Host "$dest sha256=$sha size=$size"
+          "SHA256=$sha" >> $env:GITHUB_ENV
+          "SIZE=$size" >> $env:GITHUB_ENV
+          "SETUP=$dest" >> $env:GITHUB_ENV
+      - name: Create Release v0.3.90 and upload setup.exe
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -e
+          if gh release view v0.3.90 >/dev/null 2>&1; then
+            gh release upload v0.3.90 "$SETUP" --clobber
+            gh release edit v0.3.90 --title "忆链 v0.3.90" --notes "忆链 0.3.90 开屏知识记忆" --latest
+          else
+            gh release create v0.3.90 "$SETUP" --target main --title "忆链 v0.3.90" --notes "忆链 0.3.90 开屏知识记忆" --latest
+          fi
+          gh release view v0.3.90
+      - name: Backfill manifest installer 0.3.90
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -e
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git fetch origin main
+          git checkout -B main origin/main
+          node -e 'const fs=require("fs");const p="update/manifest.json";const m=JSON.parse(fs.readFileSync(p,"utf8"));const v="0.3.90";const f="MemChain_"+v+"_x64-setup.exe";const url="https://github.com/"+process.env.GITHUB_REPOSITORY+"/releases/download/v"+v+"/"+f;const old=(m.installer&&m.installer.mirrors)||[];let mirrors=old.map(u=>u.replace(/v?0\.3\.\d+/g,s=>s.charAt(0)==="v"?"v"+v:v));if(!mirrors.some(u=>u.indexOf("gh-proxy")>=0))mirrors.unshift("https://gh-proxy.com/"+url);m.installer=Object.assign({},m.installer||{},{version:v,url:url,mirrors:mirrors,sha256:process.env.SHA256,size:Number(process.env.SIZE),notes:"0.3.90 开屏知识记忆"});fs.writeFileSync(p,JSON.stringify(m,null,2)+"\n");console.log(JSON.stringify(m.installer,null,2))'
+          git add update/manifest.json
+          if git diff --cached --quiet; then echo "manifest unchanged"; else git commit -m "chore: manifest installer 0.3.90" && git push origin main; fi
+      - name: Cleanup tmp upload
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release delete tmp-upload-0.3.90 --yes --cleanup-tag || true
