@@ -21,6 +21,7 @@
 
 use std::collections::BTreeMap;
 
+use crate::collab::{CAPTAIN_ID, MAX_TEAM_MEMBERS};
 use crate::{CodeRng, MAX_EVENTS};
 
 /// 一条房间事件（sidecar `{seq,type,memberId,payload,at}`）。
@@ -112,6 +113,10 @@ impl TeamRooms {
         if let Some(r) = self.rooms.get_mut(code) {
             let before = r.members.len();
             r.members.retain(|m| m != member_id);
+            // 移出名单同时撤销令牌：只删名单留哈希时，同 id
+            // 重新加入会撞上旧哈希（明文早已丢弃）被判冒充、
+            // 永久锁死；调用方再 clear_token 是幂等兜底。
+            r.token_hashes.remove(member_id);
             return r.members.len() != before;
         }
         false
@@ -124,6 +129,13 @@ impl TeamRooms {
     }
     pub fn set_token_hash(&mut self, code: &str, member_id: &str, hash: String) {
         if let Some(r) = self.rooms.get_mut(code) {
+            // 只给在册成员存非空哈希：给不在册 id 预置哈希
+            // 时，该 id 日后加入会被旧哈希挡住（明文从未
+            // 发出）永久锁死；空哈希同理（join 迁移只认
+            // 无哈希，空串会被判令牌不对）。
+            if hash.is_empty() || !r.members.iter().any(|m| m == member_id) {
+                return;
+            }
             r.token_hashes.insert(member_id.to_string(), hash);
         }
     }
@@ -131,8 +143,13 @@ impl TeamRooms {
     /// 旧房间无哈希时返回 false，由 join 迁移发令牌后再验。
     pub fn authorize_member(&self, code: &str, member_id: &str, presented_hash: &str) -> bool {
         if presented_hash.is_empty() || self.is_banned(code, member_id) { return false; }
-        self.is_member(code, member_id)
-            && self.token_hash(code, member_id).as_deref() == Some(presented_hash)
+        if !self.is_member(code, member_id) {
+            return false;
+        }
+        match self.token_hash(code, member_id) {
+            Some(stored) => constant_time_eq(stored.as_bytes(), presented_hash.as_bytes()),
+            None => false,
+        }
     }
     /// 踢人：移出名单、撤销令牌并拉黑同 memberId，防自动重入。
     pub fn ban_member(&mut self, code: &str, member_id: &str) -> bool {
@@ -174,7 +191,45 @@ impl TeamRooms {
         if self.rooms.contains_key(&code) {
             return false;
         }
+        // 持久化状态清洗（旧版落盘/损坏数据不能把房间带进
+        // 锁死状态）：名单去重并剔除空 id、队长标识与已被
+        // 踢者（占五排名额又进不来）；令牌哈希只保留在册
+        // 成员的非空值（空/幽灵哈希会让该 id 加入即被判
+        // 冒充、永久锁死）；事件按 seq 排序去重、seq 抬到
+        // 不小于最大事件 seq（否则下条 push 撞已有 seq，
+        // 归约按 seq 去重会吞事件）；事件流裁回窗口上限。
+        let mut banned: Vec<String> = Vec::new();
+        for id in room.banned.drain(..) {
+            if !id.is_empty() && !banned.contains(&id) {
+                banned.push(id);
+            }
+        }
+        room.banned = banned;
+        let mut members: Vec<String> = Vec::new();
+        for id in room.members.drain(..) {
+            if id.trim().is_empty()
+                || id.trim() != id
+                || id == CAPTAIN_ID
+                || room.banned.contains(&id)
+                || members.contains(&id)
+            {
+                continue;
+            }
+            members.push(id);
+        }
+        room.members = members;
+        room.token_hashes
+            .retain(|id, hash| !hash.is_empty() && room.members.contains(id));
+        room.events.sort_by_key(|e| e.seq);
+        room.events.dedup_by_key(|e| e.seq);
+        if let Some(max_seq) = room.events.last().map(|e| e.seq) {
+            room.seq = room.seq.max(max_seq);
+        }
         prune_superseded_snapshots(&mut room.events);
+        if room.events.len() > MAX_EVENTS {
+            let drop = room.events.len() - MAX_EVENTS;
+            room.events.drain(..drop);
+        }
         self.rooms.insert(code, room);
         true
     }
@@ -209,8 +264,26 @@ impl TeamRooms {
     /// （调用方已处理缺省生成），重复加入不重复入表；
     /// join 事件照记且不裁剪事件流（sidecar 口径）。
     pub fn join(&mut self, code: &str, member_id: &str, now: i64) -> Option<TeamJoinOutcome> {
+        // 标识守卫在注册表层兜底（core 路由已 trim/生成/
+        // 拒队长标识，这里防其它调用方直连）：空/带首尾
+        // 空白的 id 进名单后与 push 的 memberId 对不上、
+        // 鉴权永远失败还占名额；队长标识进名单会冒出第二
+        // 个队长污染归约。
+        if member_id.trim().is_empty()
+            || member_id.trim() != member_id
+            || member_id == CAPTAIN_ID
+        {
+            return None;
+        }
         if self.is_banned(code, member_id) { return None; }
         let room = self.rooms.get_mut(code)?;
+        // 五排上限兜底（core 已先行给出满员提示）：新成员
+        // 超过队长+4 拒绝，已在册重连不受影响。
+        if !room.members.iter().any(|m| m == member_id)
+            && room.members.len() >= MAX_TEAM_MEMBERS
+        {
+            return None;
+        }
         // 重复 join（mirror 每次同步都会先 join）幂等：不重复
         // 入表、不再刷 join 事件、不抬 seq——否则事件流被 join
         // 灌满、真快照被裁剪掉，成员永远拉不到镜像。
@@ -276,6 +349,9 @@ impl TeamRooms {
         dedup_key: Option<String>,
         window_ms: Option<i64>,
     ) -> Option<(u64, bool)> {
+        // 空幂等键按无键处理：否则所有空键 push 互相去重、
+        // 后到的聊天/任务被静默吞掉只回旧 seq。
+        let dedup_key = dedup_key.filter(|k| !k.trim().is_empty());
         let room = self.rooms.get_mut(code)?;
         if let Some(key) = &dedup_key {
             if let Some(ev) = room.events.iter().rev().find(|e| {
@@ -314,10 +390,13 @@ impl TeamRooms {
     pub fn pull(&self, code: &str, since: f64) -> Option<TeamPullOutcome> {
         let room = self.rooms.get(code)?;
         let earliest = room.events.first().map(|e| e.seq);
+        // 负 since 等价于从头拉（seq 从 1 起），事件完整
+        // 时不能误报 truncated 触发无谓全量重同步。
+        let floor = since.max(0.0);
         let truncated = since.is_finite()
             && (since > room.seq as f64
-                || earliest.map_or(room.seq > 0 && since < room.seq as f64, |first| {
-                    since + 1.0 < first as f64
+                || earliest.map_or(room.seq > 0 && floor < room.seq as f64, |first| {
+                    floor + 1.0 < first as f64
                 }));
         Some(TeamPullOutcome {
             seq: room.seq,
@@ -331,6 +410,19 @@ impl TeamRooms {
             truncated,
         })
     }
+}
+
+/// 常数时间字节比较（令牌哈希校验）：普通 == 首字节不同
+/// 即返回，局域网内可按响应时延逐字节试探存储哈希前缀；
+/// 长度不同也走完较长一遍，不泄露长度差的位置。
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let mut diff = (a.len() ^ b.len()) as u32;
+    for i in 0..a.len().max(b.len()) {
+        let x = a.get(i).copied().unwrap_or(0);
+        let y = b.get(i).copied().unwrap_or(0);
+        diff |= u32::from(x ^ y);
+    }
+    diff == 0
 }
 
 /// 剪掉已被取代的镜像/心跳事件：`snapshot`（队长镜像）、
@@ -534,6 +626,89 @@ mod tests {
         assert!(rooms.is_banned(&code, "m1"));
         assert!(rooms.join(&code, "m1", 1_200).is_none(), "被踢不得自动重入");
         assert!(!rooms.authorize_member(&code, "m1", "hash-a"), "踢后令牌失效");
+    }
+
+    #[test]
+    fn join_guards_cap_and_token_lockout() {
+        let mut rooms = TeamRooms::new();
+        let code = rooms.create(31, 1_000);
+        // 空/带空白/队长标识不进名单
+        for bad in ["", " ", " m1", "m1 ", "captain"] {
+            assert!(rooms.join(&code, bad, 1_100).is_none(), "{bad:?}");
+        }
+        assert_eq!(rooms.member_count(&code), 0);
+        // 五排上限：4 名队员满员后新人拒、已在册重连放行
+        for i in 1..=MAX_TEAM_MEMBERS {
+            assert!(rooms.join(&code, &format!("m{i}"), 1_100).is_some());
+        }
+        assert!(rooms.join(&code, "m5", 1_200).is_none(), "满员拒新人");
+        assert!(rooms.join(&code, "m1", 1_200).unwrap().reconnected);
+        // 给不在册 id 预置哈希/空哈希不落存，防加入即锁死
+        rooms.set_token_hash(&code, "ghost", "hash-x".into());
+        assert!(rooms.token_hash(&code, "ghost").is_none());
+        rooms.set_token_hash(&code, "m1", String::new());
+        assert!(rooms.token_hash(&code, "m1").is_none());
+        // 移出名单同时撤销令牌，同 id 可重新加入发新令牌
+        rooms.set_token_hash(&code, "m1", "hash-a".into());
+        assert!(rooms.authorize_member(&code, "m1", "hash-a"));
+        assert!(rooms.remove_member(&code, "m1"));
+        assert!(rooms.token_hash(&code, "m1").is_none());
+        assert!(rooms.join(&code, "m1", 1_300).is_some());
+        // 空幂等键不互相吞事件；负 since 不误报 truncated
+        let (s1, d1) = rooms
+            .push_dedup(&code, "\"chat\"".into(), None, None, 2_000, Some(String::new()), None)
+            .unwrap();
+        let (s2, d2) = rooms
+            .push_dedup(&code, "\"chat\"".into(), None, None, 2_100, Some("  ".into()), None)
+            .unwrap();
+        assert!(!d1 && !d2 && s2 > s1);
+        assert!(!rooms.pull(&code, -1.0).unwrap().truncated);
+    }
+
+    #[test]
+    fn restore_sanitizes_persisted_room() {
+        let mut rooms = TeamRooms::new();
+        let ev = |seq: u64, kind: &str| TeamEvent {
+            seq,
+            dedup_key: None,
+            kind_json: format!("\"{kind}\""),
+            member_id_json: Some("\"m1\"".into()),
+            payload_json: None,
+            at: seq as i64,
+        };
+        let mut token_hashes = BTreeMap::new();
+        token_hashes.insert("m1".to_string(), "hash-a".to_string());
+        token_hashes.insert("m2".to_string(), String::new()); // 空哈希锁死源
+        token_hashes.insert("ghost".to_string(), "hash-g".to_string());
+        token_hashes.insert("bad".to_string(), "hash-b".to_string());
+        let room = TeamRoom {
+            created: 0,
+            // 重复/队长/被踢/空 id 混在名单里
+            members: vec![
+                "m1".into(), "m1".into(), "captain".into(), "bad".into(), "".into(), "m2".into(),
+            ],
+            token_hashes,
+            banned: vec!["bad".into(), "bad".into()],
+            seq: 2, // 小于最大事件 seq（落盘截断）
+            events: vec![ev(5, "chat"), ev(3, "join"), ev(5, "chat")],
+        };
+        assert!(rooms.restore("123456".into(), room));
+        let out = rooms.pull("123456", 0.0).unwrap();
+        assert_eq!(out.members, vec!["m1".to_string(), "m2".to_string()]);
+        assert_eq!(out.seq, 5, "seq 抬到最大事件 seq 防撞号");
+        assert_eq!(
+            out.events.iter().map(|e| e.seq).collect::<Vec<_>>(),
+            vec![3, 5],
+            "事件排序去重"
+        );
+        assert!(rooms.authorize_member("123456", "m1", "hash-a"));
+        assert!(rooms.token_hash("123456", "m2").is_none(), "空哈希剔除可迁移发令牌");
+        assert!(rooms.token_hash("123456", "ghost").is_none());
+        assert!(rooms.is_banned("123456", "bad"));
+        assert!(!rooms.is_member("123456", "bad"), "被踢者不占名额");
+        // 下条 push seq 不撞已有事件
+        let seq = rooms.push("123456", "\"chat\"".into(), None, None, 9).unwrap();
+        assert_eq!(seq, 6);
     }
 
     #[test]

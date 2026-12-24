@@ -59,7 +59,10 @@ pub fn authorize_push(
     if !remote {
         return Ok(()); // 队长机本机：既有口径全放行
     }
-    if member_id.trim().is_empty() || member_id == CAPTAIN_ID {
+    // 标识先 trim 再比队长：归约层与前端镜像都按 trim 后的
+    // memberId 认人，" captain" 这类带空白的标识若在这里放行，
+    // 事件进日志后会被当队长事件归约（伪造分派/转让）。
+    if member_id.trim().is_empty() || member_id.trim() == CAPTAIN_ID {
         return Err("局域网推送必须带自己的成员标识".into());
     }
     if !is_member {
@@ -84,9 +87,11 @@ pub fn authorize_push(
     if kind == "chat" && payload_bytes > CHAT_PAYLOAD_MAX_BYTES {
         return Err(format!("单条聊天最长 {CHAT_MAX_CHARS} 字"));
     }
+    // leave 本体是空对象，同样走小事件上限：漏掉它时成员机
+    // 可灌 MB 级 leave payload 撑爆日志、挤掉聊天/任务事件。
     if matches!(
         kind,
-        "profile" | "subtask" | "task-status" | "transfer-accept" | "ready"
+        "profile" | "subtask" | "task-status" | "transfer-accept" | "ready" | "leave"
     ) && payload_bytes > SMALL_EVENT_MAX_BYTES
     {
         return Err(format!("{kind} 事件内容太大，已拒绝"));
@@ -189,6 +194,16 @@ fn snapshot_sessions(p: &Value) -> usize {
         .unwrap_or(0)
 }
 
+/// 目标是不是房间里真实存在的人：join 名单在册，或有未被
+/// leave/kick 置零的心跳资料。join 事件会被 1000 条窗口裁掉，
+/// 只认名单时老成员（资料心跳每人只留最新、不会被裁）会被
+/// 误判不存在、改派/转让失效；已退出/被踢者的资料 at 已置
+/// 零，不会被误认还在房里。
+fn is_known_member(st: &CollabState, id: &str) -> bool {
+    st.members.iter().any(|m| m == id)
+        || st.profiles.get(id).map(|p| p.at > 0).unwrap_or(false)
+}
+
 /// 归约事件集合：先按 seq 去重排序再逐条应用，乱序/重复到达
 /// 结果不变。未知类型忽略（向前兼容新事件）。
 pub fn reduce_events(events: &[CollabEvent]) -> CollabState {
@@ -199,14 +214,19 @@ pub fn reduce_events(events: &[CollabEvent]) -> CollabState {
     for ev in sorted {
         st.last_seq = st.last_seq.max(ev.seq);
         let p = &ev.payload;
+        // memberId 按 trim 后认人（前端镜像 str(ev.memberId)
+        // 同口径）：不 trim 时 " captain" 在 Rust 侧不是队长、
+        // 前端侧是队长，同一日志两边视图分叉；带空白的成员
+        // id 也会与名单里的干净 id 对不上、任务指派失效。
+        let member = ev.member_id.trim();
         match ev.kind.as_str() {
             "join" => {
-                if !ev.member_id.is_empty() && !st.members.contains(&ev.member_id) {
-                    st.members.push(ev.member_id.clone());
+                if !member.is_empty() && !st.members.iter().any(|m| m == member) {
+                    st.members.push(member.to_string());
                 }
             }
             "profile" => {
-                if ev.member_id.is_empty() {
+                if member.is_empty() {
                     continue;
                 }
                 let multi = p
@@ -219,7 +239,7 @@ pub fn reduce_events(events: &[CollabEvent]) -> CollabState {
                     })
                     .unwrap_or_default();
                 st.profiles.insert(
-                    ev.member_id.clone(),
+                    member.to_string(),
                     Profile {
                         name: pstr(p, "name"),
                         model: pstr(p, "model"),
@@ -235,7 +255,7 @@ pub fn reduce_events(events: &[CollabEvent]) -> CollabState {
                     .unwrap_or("")
                     .trim()
                     .to_string();
-                if text.is_empty() || ev.member_id.is_empty() {
+                if text.is_empty() || member.is_empty() {
                     continue;
                 }
                 let id = {
@@ -246,13 +266,17 @@ pub fn reduce_events(events: &[CollabEvent]) -> CollabState {
                         raw
                     }
                 };
-                if st.chat.iter().any(|m| m.id == id) {
-                    continue; // 重发对账：同 clientEventId 只入列一次
+                // 重发对账按 (发送者, clientEventId) 去重（与
+                // core 幂等键 explicit:{member}:{key} 同口径）：
+                // 只按 id 时两名队员撞 id（同毫秒随机后缀相同
+                // 或有人预占）后到的一条会被静默吞掉。
+                if st.chat.iter().any(|m| m.id == id && m.from == member) {
+                    continue;
                 }
                 st.chat.push(ChatMsg {
                     seq: ev.seq,
                     id,
-                    from: ev.member_id.clone(),
+                    from: member.to_string(),
                     text,
                     at: ev.at,
                 });
@@ -260,7 +284,7 @@ pub fn reduce_events(events: &[CollabEvent]) -> CollabState {
             "task" | "subtask" => {
                 // 只有队长能分派顶层任务；子任务队员自建（权限已在
                 // push 层把关，归约层再挡伪造的队长分派）。
-                if ev.kind == "task" && ev.member_id != CAPTAIN_ID {
+                if ev.kind == "task" && member != CAPTAIN_ID {
                     continue;
                 }
                 let title = pstr(p, "title");
@@ -287,7 +311,7 @@ pub fn reduce_events(events: &[CollabEvent]) -> CollabState {
                 // 冒充队长分派），归约层一律改回创建者。队长
                 // 顶层分派（task）才认 payload 的 assignee。
                 let assignee = if ev.kind == "subtask" {
-                    ev.member_id.clone()
+                    member.to_string()
                 } else {
                     pstr(p, "assignee")
                 };
@@ -311,7 +335,7 @@ pub fn reduce_events(events: &[CollabEvent]) -> CollabState {
                         status: "todo".into(),
                         parent_task_id,
                         parent_session_title: pstr(p, "parentSessionTitle"),
-                        created_by: ev.member_id.clone(),
+                        created_by: member.to_string(),
                         seq: ev.seq,
                     },
                 );
@@ -322,54 +346,80 @@ pub fn reduce_events(events: &[CollabEvent]) -> CollabState {
                     continue;
                 }
                 let task_id = pstr(p, "taskId");
+                // 指派人已不在房间（分派后退出/被踢，或分派
+                // 时名单已过期）时任务按未指派处理可被认领，
+                // 否则锁在幽灵名下谁都改不了状态、只能等队长
+                // 接管。指派人只是离线但仍在册时不开放认领，
+                // 防抢活；离线接管走队长 takeover/reassign。
+                let claimable = st
+                    .tasks
+                    .get(&task_id)
+                    .map(|t| {
+                        t.assignee.is_empty()
+                            || (t.assignee != CAPTAIN_ID && !is_known_member(&st, &t.assignee))
+                    })
+                    .unwrap_or(false);
+                let member_known = is_known_member(&st, member);
                 if let Some(t) = st.tasks.get_mut(&task_id) {
                     // 指派人本人或队长可改；未指派任务队员改
                     // 状态即认领（assignee 落到认领者），之后
                     // 只有认领者/队长能再改——否则未指派任务
                     // 谁都能反复翻状态、两人同时开工重复劳动。
-                    if ev.member_id == CAPTAIN_ID || t.assignee == ev.member_id {
+                    if member == CAPTAIN_ID || t.assignee == member {
                         t.status = status;
-                    } else if t.assignee.is_empty() && !ev.member_id.is_empty() {
-                        t.assignee = ev.member_id.clone();
+                    } else if claimable && member_known {
+                        t.assignee = member.to_string();
                         t.status = status;
                     }
                 }
             }
             "snapshot" => {
-                if ev.member_id == CAPTAIN_ID {
+                if member == CAPTAIN_ID {
                     st.captain_snapshot = Some((ev.seq, ev.at, snapshot_sessions(p)));
                 }
             }
             "member-snapshot" => {
-                if !ev.member_id.is_empty() && ev.member_id != CAPTAIN_ID {
+                if !member.is_empty() && member != CAPTAIN_ID {
                     st.member_snapshots
-                        .insert(ev.member_id.clone(), (ev.seq, ev.at, snapshot_sessions(p)));
+                        .insert(member.to_string(), (ev.seq, ev.at, snapshot_sessions(p)));
                 }
             }
             "ready" => {
-                if !ev.member_id.is_empty() {
+                if !member.is_empty() {
                     let on = p.get("ready").and_then(Value::as_bool).unwrap_or(true);
-                    st.ready.insert(ev.member_id.clone(), on);
+                    st.ready.insert(member.to_string(), on);
                 }
             }
             "dissolve" => {
-                if ev.member_id == CAPTAIN_ID { st.dissolved = true; }
+                if member == CAPTAIN_ID {
+                    st.dissolved = true;
+                    // 解散即全员下线准备态：不清的话重开后
+                    // ready 还是解散前的旧值，游戏房间误显
+                    // 全员已准备；待转让同理作废，防重开后
+                    // 旧接任广播突然迁移全队。
+                    st.ready.clear();
+                    st.pending_transfer = None;
+                }
             }
             "reopen" => {
-                if ev.member_id == CAPTAIN_ID { st.dissolved = false; }
+                if member == CAPTAIN_ID { st.dissolved = false; }
             }
             "announce" => {
-                if ev.member_id == CAPTAIN_ID {
+                if member == CAPTAIN_ID {
                     st.announcement = pstr(p, "text");
                 }
             }
             "takeover" => {
                 // 队长接管离线队员的任务：指派改回队长。
-                if ev.member_id == CAPTAIN_ID {
+                // 已完成任务不接管（与 reassign 同口径）：
+                // 原实现照改 assignee，完成者被抹掉、界面
+                // 显示队长干的活，状态虽没复活归属已错。
+                if member == CAPTAIN_ID {
                     let task_id = pstr(p, "taskId");
                     if let Some(task) = st.tasks.get_mut(&task_id) {
-                        task.assignee = CAPTAIN_ID.into();
-                        // 已完成任务接管不复活
+                        if task.status != "done" {
+                            task.assignee = CAPTAIN_ID.into();
+                        }
                     }
                 }
             }
@@ -377,10 +427,10 @@ pub fn reduce_events(events: &[CollabEvent]) -> CollabState {
                 // 队长改派已有任务给另一队员（不新建任务、状态
                 // 保留）；已完成任务不改派，目标必须是房间成员
                 // 或队长本人，防改派给不存在的人任务消失。
-                if ev.member_id == CAPTAIN_ID {
+                if member == CAPTAIN_ID {
                     let task_id = pstr(p, "taskId");
                     let to = pstr(p, "assignee");
-                    let valid = to == CAPTAIN_ID || st.members.contains(&to);
+                    let valid = to == CAPTAIN_ID || is_known_member(&st, &to);
                     if valid {
                         if let Some(task) = st.tasks.get_mut(&task_id) {
                             if task.status != "done" {
@@ -391,20 +441,40 @@ pub fn reduce_events(events: &[CollabEvent]) -> CollabState {
                 }
             }
             "leave" => {
-                st.members.retain(|m| m != &ev.member_id);
-                st.ready.remove(&ev.member_id);
+                st.members.retain(|m| m != member);
+                st.ready.remove(member);
+                // 资料保留昵称（聊天历史还要显示名字）但
+                // 心跳置零：在线判定只看 profile.at，不置零
+                // 时退出者绿点还亮 35 秒、其任务的接管按钮
+                // 也被「在线」挡住。待转让目标退出同理作废，
+                // 防重入后凭旧指名接任迁移全队。
+                if let Some(profile) = st.profiles.get_mut(member) {
+                    profile.at = 0;
+                }
+                if st.pending_transfer.as_ref().map(|(to, _)| to == member).unwrap_or(false) {
+                    st.pending_transfer = None;
+                }
             }
             "kick" => {
-                if ev.member_id == CAPTAIN_ID {
+                if member == CAPTAIN_ID {
                     let who = pstr(p, "memberId");
                     st.members.retain(|m| m != &who);
                     st.ready.remove(&who);
+                    if let Some(profile) = st.profiles.get_mut(&who) {
+                        profile.at = 0;
+                    }
+                    if st.pending_transfer.as_ref().map(|(to, _)| to == &who).unwrap_or(false) {
+                        st.pending_transfer = None;
+                    }
                 }
             }
             "transfer" => {
-                if ev.member_id == CAPTAIN_ID {
+                if member == CAPTAIN_ID {
                     let to = pstr(p, "toMemberId");
-                    if !to.is_empty() {
+                    // 目标必须是房里真实成员：指名已退出/被踢
+                    // 的人或队长自己时 pending 永远等不到接任
+                    // （或队长自接自），界面一直挂着待转让。
+                    if to != CAPTAIN_ID && is_known_member(&st, &to) {
                         st.pending_transfer = Some((to, ev.seq));
                     }
                 }
@@ -413,20 +483,31 @@ pub fn reduce_events(events: &[CollabEvent]) -> CollabState {
                 let from = pstr(p, "fromMemberId");
                 let url = pstr(p, "captainUrl");
                 let code = pstr(p, "code");
-                // 必须是被指名接任者本人广播新房间地址，防冒名迁移全队
+                // 必须是被指名接任者本人广播新房间地址，防冒名迁移全队。
+                // 地址/邀请码按加入口径校验并规范化：全队会
+                // 自动切到这个地址，畸形 url（带路径/非
+                // http）或非 6 位码会把全队带进连不上的房间
+                // 且旧房间已转让、无路可退。
                 let designated = st
                     .pending_transfer
                     .as_ref()
-                    .map(|(to, _)| to == &ev.member_id)
+                    .map(|(to, _)| to == member)
                     .unwrap_or(false);
-                if designated && from == ev.member_id && !url.is_empty() && !code.is_empty() {
-                    st.transfer_accept = Some(TransferAccept {
-                        from_member_id: from,
-                        captain_url: url,
-                        code,
-                        seq: ev.seq,
-                    });
-                    st.pending_transfer = None;
+                let normalized_url = crate::normalize_captain_url(&url);
+                if designated
+                    && from == member
+                    && is_known_member(&st, member)
+                    && crate::is_valid_code(&code)
+                {
+                    if let Some(captain_url) = normalized_url {
+                        st.transfer_accept = Some(TransferAccept {
+                            from_member_id: from,
+                            captain_url,
+                            code,
+                            seq: ev.seq,
+                        });
+                        st.pending_transfer = None;
+                    }
                 }
             }
             _ => {}
@@ -465,6 +546,12 @@ mod tests {
         assert!(authorize_push("transfer", true, true, "m1", 30, None).is_err());
         assert!(authorize_push("reassign", true, true, "m1", 30, None).is_err());
         assert!(authorize_push("chat", true, true, "captain", 30, Some(5)).is_err());
+        // 带空白的队长标识同样拒（归约按 trim 认人）
+        assert!(authorize_push("chat", true, true, " captain", 30, Some(5)).is_err());
+        assert!(authorize_push("task", true, true, "captain ", 30, None).is_err());
+        // leave 小事件上限（此前漏在名单外可灌 MB 级 payload）
+        assert!(authorize_push("leave", true, true, "m1", SMALL_EVENT_MAX_BYTES + 1, None).is_err());
+        assert!(authorize_push("leave", true, true, "m1", 2, None).is_ok());
         assert!(authorize_push("chat", true, false, "ghost", 30, Some(5)).is_err());
         assert!(authorize_push("join", true, true, "m1", 30, None).is_err());
         // 大小上限
@@ -830,5 +917,76 @@ mod tests {
         assert_eq!(reduce_events(&log2).tasks["t1"].assignee, "m2");
     }
 
+    #[test]
+    fn takeover_transfer_and_departure_guards() {
+        let log = vec![
+            ev(1, "join", "m1", json!(null)),
+            ev(2, "join", "m2", json!(null)),
+            ev(3, "profile", "m1", json!({"name":"小明","model":"p / m"})),
+            ev(4, "ready", "m1", json!({"ready":true})),
+            ev(5, "task", "captain", json!({"taskId":"t1","title":"活","assignee":"m1"})),
+            ev(6, "task-status", "m1", json!({"taskId":"t1","status":"done"})),
+            // 已完成任务接管：归属不被抹掉
+            ev(7, "takeover", "captain", json!({"taskId":"t1"})),
+            // 转让给不存在的人/队长自己：不挂 pending
+            ev(8, "transfer", "captain", json!({"toMemberId":"ghost"})),
+            ev(9, "transfer", "captain", json!({"toMemberId":"captain"})),
+            ev(10, "transfer", "captain", json!({"toMemberId":"m1"})),
+            // 接任广播地址畸形/邀请码非 6 位：不迁移全队
+            ev(11, "transfer-accept", "m1", json!({"fromMemberId":"m1","captainUrl":"ftp://x","code":"654321"})),
+            ev(12, "transfer-accept", "m1", json!({"fromMemberId":"m1","captainUrl":"http://192.168.1.8:17890","code":"123"})),
+        ];
+        let st = reduce_events(&log);
+        assert_eq!(st.tasks["t1"].assignee, "m1", "已完成不接管");
+        assert_eq!(st.pending_transfer, Some(("m1".into(), 10)));
+        assert!(st.transfer_accept.is_none(), "畸形接任广播不生效");
+        // 被指名者退出：pending 作废、资料心跳置零（立即离线）
+        let mut log2 = log.clone();
+        log2.push(ev(13, "leave", "m1", json!({})));
+        log2.push(ev(
+            14,
+            "transfer-accept",
+            "m1",
+            json!({"fromMemberId":"m1","captainUrl":"http://192.168.1.8:17890","code":"654321"}),
+        ));
+        let st2 = reduce_events(&log2);
+        assert!(st2.pending_transfer.is_none());
+        assert!(st2.transfer_accept.is_none(), "退出后旧指名不能接任");
+        assert_eq!(st2.profiles["m1"].at, 0, "退出立即离线");
+        assert_eq!(st2.profiles["m1"].name, "小明", "昵称保留给聊天历史");
+        assert!(!st2.ready.contains_key("m1"));
+        // 解散清 ready 与 pending，重开不带旧准备态
+        let mut log3 = log.clone();
+        log3.push(ev(13, "dissolve", "captain", json!(null)));
+        let st3 = reduce_events(&log3);
+        assert!(st3.dissolved && st3.ready.is_empty() && st3.pending_transfer.is_none());
+    }
+
+    #[test]
+    fn ghost_assignee_claimable_and_chat_dedup_per_sender() {
+        let log = vec![
+            ev(1, "join", "m1", json!(null)),
+            ev(2, "join", "m2", json!(null)),
+            // 分派给已不在房间的人：队员改状态即认领，不锁死
+            ev(3, "task", "captain", json!({"taskId":"t1","title":"活","assignee":"ghost"})),
+            ev(4, "task-status", "m1", json!({"taskId":"t1","status":"doing"})),
+            // 分派给在册（只是离线）的 m2：m1 不能抢
+            ev(5, "task", "captain", json!({"taskId":"t2","title":"活2","assignee":"m2"})),
+            ev(6, "task-status", "m1", json!({"taskId":"t2","status":"doing"})),
+            // 两名队员同 clientEventId：各入列一条；同人重发去重
+            ev(7, "chat", "m1", json!({"id":"c1","text":"甲"})),
+            ev(8, "chat", "m2", json!({"id":"c1","text":"乙"})),
+            ev(9, "chat", "m1", json!({"id":"c1","text":"甲重发"})),
+            // 带空白的 memberId 按 trim 认人（与前端镜像一致）
+            ev(10, "chat", " m2 ", json!({"id":"c2","text":"丙"})),
+        ];
+        let st = reduce_events(&log);
+        assert_eq!(st.tasks["t1"].assignee, "m1", "幽灵指派可认领");
+        assert_eq!(st.tasks["t1"].status, "doing");
+        assert_eq!(st.tasks["t2"].assignee, "m2", "在册离线者任务不被抢");
+        assert_eq!(st.tasks["t2"].status, "todo");
+        assert_eq!(st.chat.len(), 3);
+        assert_eq!(st.chat[2].from, "m2");
+    }
 }
 

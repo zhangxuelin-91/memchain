@@ -20,7 +20,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::{
-    auth_state, body_of, extract_nodes, gen_id, handle_auth_code_issue, hit_to_json, js_number,
+    auth_state, body_of, ctx_str, extract_nodes, gen_id, handle_auth_code_issue, hit_to_json,
+    js_number,
     js_slice, js_slice_last, js_string, js_trim, mistake_to_json, ok, pick, pick_str,
     pick_str_or_empty, record_edit_mistake, resolve_slot, store_err,
     store_node_to_json, to_arr, truthy, update_gate, with_store, Json, Parser,
@@ -96,8 +97,8 @@ struct Ctx {
 }
 
 fn ctx_of(req: &Json) -> Ctx {
-    let body = body_of(req);
-    let get = |k: &str| pick_str(req, &body, &[k]).unwrap_or_default();
+    // 保留键只认顶层 ctx（sidecar 注入），body 同名字段不冒充
+    let get = |k: &str| ctx_str(req, k).unwrap_or_default();
     let shell_version = {
         let from_ctx = get("shellVersion");
         if memchain_update::is_valid_semver(&from_ctx) {
@@ -270,7 +271,7 @@ pub(crate) fn mail_configured_now(req: &Json, body: &Json) -> bool {
     if let Some(Json::Bool(b)) = pick(req, body, "mailConfigured") {
         return *b;
     }
-    match pick_str(req, body, &["credPath"]) {
+    match ctx_str(req, "credPath") {
         Some(p) => load_mail_cfg(&p).is_some(),
         None => true,
     }
@@ -1393,6 +1394,12 @@ pub(crate) fn handle_memory_slc(req: &Json) -> Json {
             Ok(r) => r,
             Err(e) => return store_err(e),
         };
+        // 全库 1M 预算压力（0.4.7 接线 assess_slc_pressure）：
+        // 占用/利用率/是否应触发 rebalance 与提炼分层同口径
+        let pressure = match store.slc_pressure(memchain_memory::SLC_DEFAULT_BUDGET_TOKENS) {
+            Ok(p) => p,
+            Err(e) => return store_err(e),
+        };
         let state = slc_state().lock().unwrap_or_else(|e| e.into_inner());
         let hit_rate = if state.prefetch_added != 0 {
             let v = (state.prefetch_hits as f64 / state.prefetch_added as f64 * 10000.0).round()
@@ -1436,7 +1443,24 @@ pub(crate) fn handle_memory_slc(req: &Json) -> Json {
                 ]),
             ),
             ("prefetchHitRate".into(), hit_rate),
-            ("budgetTokens".into(), n(1_000_000)),
+            (
+                "budgetTokens".into(),
+                n(memchain_memory::SLC_DEFAULT_BUDGET_TOKENS as i64),
+            ),
+            ("tokens".into(), n(pressure.tokens as i64)),
+            (
+                "utilizationPerMille".into(),
+                n(i64::from(pressure.utilization_per_mille)),
+            ),
+            ("overTokens".into(), n(pressure.over_tokens as i64)),
+            (
+                "shouldRebalance".into(),
+                Json::Bool(pressure.should_rebalance),
+            ),
+            (
+                "unknownLayerCount".into(),
+                n(pressure.unknown_layer_count as i64),
+            ),
         ])
     })
 }
@@ -5412,7 +5436,9 @@ mod tests {
             store
                 .kv_set(
                     "update-installer",
-                    r#"{"version":"0.4.0","url":"https://example.com/MemChain-0.4.0-setup.exe","notes":"壳大改","sha256":"","manifestVersion":"0.4.0","at":1}"#,
+                    // sha256 给合法值：空 sha 会触发联网刷新 manifest
+                    // 同步 kv（真远端已是更高版），测试须离线确定
+                    r#"{"version":"0.4.0","url":"https://example.com/MemChain-0.4.0-setup.exe","notes":"壳大改","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","manifestVersion":"0.4.0","at":1}"#,
                 )
                 .unwrap();
         }

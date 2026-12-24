@@ -800,18 +800,18 @@ fn handle_update_apply(req: &Json) -> Json {
         Some(v) => v,
         None => return err_op(op, &id, 400, None, None, "缺 currentVersion"),
     };
-    let data_dir = match pick_str(req, &body, &["dataDir"]) {
+    let data_dir = match ctx_str(req, "dataDir") {
         Some(v) => std::path::PathBuf::from(v),
         None => return err_op(op, &id, 400, None, None, "缺 dataDir"),
     };
-    let app_root = match pick_str(req, &body, &["appRoot"]) {
+    let app_root = match ctx_str(req, "appRoot") {
         Some(v) => std::path::PathBuf::from(v),
         None => return err_op(op, &id, 400, None, None, "缺 appRoot"),
     };
     let allow_downgrade = pick_bool(req, &body, "allowDowngrade").unwrap_or(false);
     let targets = memchain_update::UpdateTargets::from_app_root(&app_root);
     // nodePath 有值时新 sidecar 先真冒烟（语法+启动+版本确认）
-    let smoke_fn = pick_str(req, &body, &["nodePath"]).map(|node| {
+    let smoke_fn = ctx_str(req, "nodePath").map(|node| {
         let data_dir = data_dir.clone();
         move |buf: &[u8], pkg_version: &str| {
             memchain_update::smoke_test_sidecar(Path::new(&node), &data_dir, buf, pkg_version)
@@ -867,14 +867,14 @@ fn handle_update_rollback(req: &Json) -> Json {
         Some(v) => v,
         None => return err_op(op, &id, 400, None, None, "缺 currentVersion"),
     };
-    let app_root = match pick_str(req, &body, &["appRoot"]) {
+    let app_root = match ctx_str(req, "appRoot") {
         Some(v) => std::path::PathBuf::from(v),
         None => return err_op(op, &id, 400, None, None, "缺 appRoot"),
     };
     let last_backup_dir = pick_str(req, &body, &["lastBackupDir"]).map(std::path::PathBuf::from);
     let prev_version = pick_str(req, &body, &["prevVersion"]);
     let code_version =
-        pick_str(req, &body, &["codeVersion"]).unwrap_or_else(|| current_version.clone());
+        ctx_str(req, "codeVersion").unwrap_or_else(|| current_version.clone());
     let targets = memchain_update::UpdateTargets::from_app_root(&app_root);
     let _guard = match update_gate().try_acquire() {
         Ok(g) => g,
@@ -909,15 +909,15 @@ fn handle_update_recover(req: &Json) -> Json {
     let op = "update.recover";
     let body = body_of(req);
     let id = op_id(req, &body);
-    let data_dir = match pick_str(req, &body, &["dataDir"]) {
+    let data_dir = match ctx_str(req, "dataDir") {
         Some(v) => std::path::PathBuf::from(v),
         None => return err_op(op, &id, 400, None, None, "缺 dataDir"),
     };
-    let code_version = match pick_str(req, &body, &["codeVersion"]) {
+    let code_version = match ctx_str(req, "codeVersion") {
         Some(v) => v,
         None => return err_op(op, &id, 400, None, None, "缺 codeVersion"),
     };
-    let app_root = match pick_str(req, &body, &["appRoot"]) {
+    let app_root = match ctx_str(req, "appRoot") {
         Some(v) => std::path::PathBuf::from(v),
         None => return err_op(op, &id, 400, None, None, "缺 appRoot"),
     };
@@ -1075,6 +1075,21 @@ use std::sync::{Mutex, OnceLock};
 
 use memchain_memory::{norm_text, split_sentences, tokenize};
 use memchain_storage::{Mistake as StoreMistake, Node as StoreNode, Session, SessionPatch, Store};
+
+// ---------- 数据路由 op 第三批：账号/团队/共享/任务/MCP ----------
+//
+// 账号验证码与 token、团队房间是 core 进程内状态（与 sidecar 原
+// 模块级 Map 同口径：core 重启即失效，验证码重发、token 重登、
+// 房间重建）。账号落 accounts 表（scrypt 与 sidecar 兼容，旧账号
+// 可直接登录）；共享组/任务/MCP 配置落 kv（share-groups /
+// automation-tasks / mcp-servers），键名与值形态与原路由一致。
+// 请求字段放 body（原路由请求体），顶层同名字段亦认（team.pull 的
+// code/since 原是 query 参数，sidecar 转发时放哪层都行）。
+
+use memchain_account::code::generate_code_value;
+use memchain_account::{CodeError, CodeStore, TokenStore};
+use memchain_storage::Account;
+use memchain_team::TeamRooms;
 
 /// 带 HTTP 状态码的错误：sidecar 按 status/hint 原样回前端。
 fn err_status(status: i64, hint: impl Into<String>) -> Json {
@@ -1812,16 +1827,14 @@ fn handle_providers_upsert(req: &Json) -> Json {
                 Some(v) if truthy(v) => v.to_line(),
                 _ => "[]".to_string(),
             },
-            // 真实密钥随 body.apiKey 传入时尾号在此算、密钥落凭据
-            // 文件（见下）；旧调用方传 keyTail 亦认；都没传保留旧尾号
+            // 尾号只能由真密钥算或保留旧值：body.keyTail 一律
+            // 不认（防伪造「已存密钥」尾号，原 sidecar 转发前
+            // 剥离，现 core 把关）；真实密钥落凭据文件（见下）
             key_tail: match b.get("apiKey") {
                 Some(Json::Str(k)) if !k.is_empty() => {
                     format!("…{}", js_slice_last(k, 4))
                 }
-                _ => match b.get("keyTail") {
-                    Some(Json::Str(s)) => s.clone(),
-                    _ => old.as_ref().map(|o| o.key_tail.clone()).unwrap_or_default(),
-                },
+                _ => old.as_ref().map(|o| o.key_tail.clone()).unwrap_or_default(),
             },
             custom: b.get("custom").map(truthy).unwrap_or(false),
             updated: memchain_storage::now_ms(),
@@ -1836,7 +1849,7 @@ fn handle_providers_upsert(req: &Json) -> Json {
             Some(Json::Str(k)) if !k.is_empty() => Some(k.clone()),
             _ => None,
         };
-        let cred_path = pick_str(req, &b, &["credPath"]).unwrap_or_default();
+        let cred_path = ctx_str(req, "credPath").unwrap_or_default();
         if let Some(key) = &api_key {
             if !cred_path.is_empty() {
                 if let Err(e) = routes::save_cred(&cred_path, &id, Json::Str(key.clone())) {
@@ -1856,8 +1869,7 @@ fn handle_providers_delete(req: &Json) -> Json {
         Ok(id) => id.to_string(),
         Err(e) => return e,
     };
-    let body = body_of(req);
-    let cred_path = pick_str(req, &body, &["credPath"]).unwrap_or_default();
+    let cred_path = ctx_str(req, "credPath").unwrap_or_default();
     with_store(req, |store| {
         if let Err(e) = store.delete_provider(&id) {
             return store_err(e);
@@ -3210,20 +3222,21 @@ fn handle_state_put(req: &Json) -> Json {
     })
 }
 
-/// SLC 降级回收：严格三相位、达标即停，相位内按优先级
-/// P3 先丢、P0 最后动——
-/// 1) 先清 RAG 片段降 L3 2) 再 L1 远端压 L2 3) 最后原 L2 压 L3；
-/// L3 的 TAG 索引永不回收。占用按形态估算（字数≈token 上限，
-/// L1 全量 / L2 1/4 / L3 1/16），预算默认 1M，旧 budgetNodes 按
-/// 每节点 50 token 折算。层级变更整批单事务落库（原路由逐行更新，
-/// 最终形态一致）。
+/// SLC 降级回收：计划真值在 memchain-memory
+/// `plan_slc_demotion`（严格三相位：清 RAG→L3 / TAG L1 压
+/// L2 / 原 L2 压 L3，相位内 P3 先丢、P0 最后动；超预算触发、
+/// 降到目标水位 90% 即停留迟滞，L3 的 TAG 索引永不回收、
+/// 永不删节点），经 storage 全库取数整批落库。预算默认 1M
+/// 全库口径，旧 budgetNodes 按每节点 50 token 折算；预算
+/// 非法（NaN）按 0 处理（三相位全降、satisfied=false、
+/// budgetTokens 回 null，与旧口径一致）。
 fn handle_memory_rebalance(req: &Json) -> Json {
     let b = body_of(req);
     let budget: f64 = match b.get("budgetTokens") {
         Some(v) if !matches!(v, Json::Null) => v.as_f64().unwrap_or(f64::NAN),
         _ => match b.get("budgetNodes") {
             Some(v) if truthy(v) => v.as_f64().unwrap_or(f64::NAN) * 50.0,
-            _ => 1_000_000.0,
+            _ => memchain_memory::SLC_DEFAULT_BUDGET_TOKENS as f64,
         },
     };
     let budget = if budget.is_nan() {
@@ -3236,109 +3249,49 @@ fn handle_memory_rebalance(req: &Json) -> Json {
             Ok(a) => a,
             Err(e) => return store_err(e),
         };
-        let form_tokens = |n: &StoreNode, layer: &str| -> i64 {
-            let len = n.body.encode_utf16().count().max(1) as f64;
-            let factor = match layer {
-                "L1" => 1.0,
-                "L2" => 0.25,
-                _ => 0.0625,
-            };
-            (len * factor).ceil() as i64
-        };
-        let tokens_before: i64 = all.iter().map(|n| form_tokens(n, &n.layer)).sum();
-        let mut tokens_after = tokens_before;
-        // (id, kind, from, to, phase, savedTokens)
-        let mut actions: Vec<(String, String, String, &'static str, i64, i64)> = Vec::new();
-        let is_tag = |n: &StoreNode| n.kind.starts_with("TAG");
-        // 压力降级按优先级：P3 先丢、P0 最后动；同级旧/低分先
-        let prio = |n: &StoreNode| {
-            memchain_memory::priority_of(&n.kind, n.score, &n.body).rank()
-        };
-        let oldest_first = |x: &StoreNode, y: &StoreNode| {
-            prio(y)
-                .cmp(&prio(x))
-                .then_with(|| x.created.cmp(&y.created))
-                .then_with(|| x.score.cmp(&y.score))
-        };
-        let apply =
-            |n: &StoreNode,
-             to: &'static str,
-             phase: i64,
-             tokens_after: &mut i64,
-             actions: &mut Vec<(String, String, String, &'static str, i64, i64)>| {
-                let saved = form_tokens(n, &n.layer) - form_tokens(n, to);
-                actions.push((
-                    n.id.clone(),
-                    n.kind.clone(),
-                    n.layer.clone(),
-                    to,
-                    phase,
-                    saved,
-                ));
-                *tokens_after -= saved;
-            };
-        // 相位 1：清 RAG 片段（深层、旧、低分优先）
-        let mut phase1: Vec<&StoreNode> = all
+        let kind_of: HashMap<&str, &str> = all
             .iter()
-            .filter(|n| !is_tag(n) && n.layer != "L3")
+            .map(|n| (n.id.as_str(), n.kind.as_str()))
             .collect();
-        phase1.sort_by(|x, y| y.layer.cmp(&x.layer).then_with(|| oldest_first(x, y)));
-        for n in phase1 {
-            if (tokens_after as f64) <= budget {
-                break;
-            }
-            apply(n, "L3", 1, &mut tokens_after, &mut actions);
-        }
-        // 相位 2：L1 远端（最旧的 L1）压 L2
-        let mut phase2: Vec<&StoreNode> = all
-            .iter()
-            .filter(|n| is_tag(n) && n.layer == "L1")
-            .collect();
-        phase2.sort_by(|x, y| oldest_first(x, y));
-        for n in phase2 {
-            if (tokens_after as f64) <= budget {
-                break;
-            }
-            apply(n, "L2", 2, &mut tokens_after, &mut actions);
-        }
-        // 相位 3：原 L2 压 L3（快照 layer，本轮刚压下的不二次压缩）
-        let mut phase3: Vec<&StoreNode> = all
-            .iter()
-            .filter(|n| is_tag(n) && n.layer == "L2")
-            .collect();
-        phase3.sort_by(|x, y| oldest_first(x, y));
-        for n in phase3 {
-            if (tokens_after as f64) <= budget {
-                break;
-            }
-            apply(n, "L3", 3, &mut tokens_after, &mut actions);
-        }
-        if !actions.is_empty() {
-            let layers: Vec<(String, memchain_storage::Layer)> = actions
-                .iter()
-                .map(|a| {
-                    (
-                        a.0.clone(),
-                        memchain_storage::Layer::parse(a.3).unwrap_or(memchain_storage::Layer::L3),
-                    )
-                })
-                .collect();
-            if let Err(e) = store.set_node_layers(&layers) {
-                return store_err(e);
-            }
-        }
+        let config = memchain_memory::SlcBudgetConfig::with_budget(if budget.is_nan() {
+            0
+        } else {
+            budget as u64
+        });
+        let plan = match store.rebalance_slc(&config) {
+            Ok(p) => p,
+            Err(e) => return store_err(e),
+        };
         let moved = Json::Obj(vec![
             (
                 "toL2".into(),
-                Json::Num(actions.iter().filter(|a| a.3 == "L2").count().to_string()),
+                Json::Num(
+                    plan.actions
+                        .iter()
+                        .filter(|a| a.to == memchain_memory::SlcLayer::L2)
+                        .count()
+                        .to_string(),
+                ),
             ),
             (
                 "toL3".into(),
-                Json::Num(actions.iter().filter(|a| a.3 == "L3").count().to_string()),
+                Json::Num(
+                    plan.actions
+                        .iter()
+                        .filter(|a| a.to == memchain_memory::SlcLayer::L3)
+                        .count()
+                        .to_string(),
+                ),
             ),
             (
                 "ragCleared".into(),
-                Json::Num(actions.iter().filter(|a| a.4 == 1).count().to_string()),
+                Json::Num(
+                    plan.actions
+                        .iter()
+                        .filter(|a| a.phase == 1)
+                        .count()
+                        .to_string(),
+                ),
             ),
         ]);
         ok(vec![
@@ -3352,26 +3305,53 @@ fn handle_memory_rebalance(req: &Json) -> Json {
                     json_num(budget)
                 },
             ),
-            ("tokensBefore".into(), Json::Num(tokens_before.to_string())),
-            ("tokensAfter".into(), Json::Num(tokens_after.to_string())),
             (
-                "satisfied".into(),
-                Json::Bool((tokens_after as f64) <= budget),
+                "targetTokens".into(),
+                Json::Num(plan.target_tokens.to_string()),
+            ),
+            (
+                "tokensBefore".into(),
+                Json::Num(plan.tokens_before.to_string()),
+            ),
+            (
+                "tokensAfter".into(),
+                Json::Num(plan.tokens_after.to_string()),
+            ),
+            ("satisfied".into(), Json::Bool(plan.satisfied)),
+            (
+                "reachedTarget".into(),
+                Json::Bool(plan.reached_target),
+            ),
+            (
+                "overflowTokens".into(),
+                Json::Num(plan.overflow_tokens.to_string()),
             ),
             (
                 "actions".into(),
                 Json::Arr(
-                    actions
+                    plan.actions
                         .iter()
                         .take(1000)
                         .map(|a| {
                             Json::Obj(vec![
-                                ("id".into(), Json::Str(a.0.clone())),
-                                ("kind".into(), Json::Str(a.1.clone())),
-                                ("from".into(), Json::Str(a.2.clone())),
-                                ("to".into(), Json::Str(a.3.to_string())),
-                                ("phase".into(), Json::Num(a.4.to_string())),
-                                ("savedTokens".into(), Json::Num(a.5.to_string())),
+                                ("id".into(), Json::Str(a.id.clone())),
+                                (
+                                    "kind".into(),
+                                    Json::Str(
+                                        kind_of
+                                            .get(a.id.as_str())
+                                            .copied()
+                                            .unwrap_or_default()
+                                            .to_string(),
+                                    ),
+                                ),
+                                ("from".into(), Json::Str(a.from.as_str().to_string())),
+                                ("to".into(), Json::Str(a.to.as_str().to_string())),
+                                ("phase".into(), Json::Num(a.phase.to_string())),
+                                (
+                                    "savedTokens".into(),
+                                    Json::Num(a.saved_tokens.to_string()),
+                                ),
                             ])
                         })
                         .collect(),
@@ -3380,21 +3360,6 @@ fn handle_memory_rebalance(req: &Json) -> Json {
         ])
     })
 }
-
-// ---------- 数据路由 op 第三批：账号/团队/共享/任务/MCP ----------
-//
-// 账号验证码与 token、团队房间是 core 进程内状态（与 sidecar 原
-// 模块级 Map 同口径：core 重启即失效，验证码重发、token 重登、
-// 房间重建）。账号落 accounts 表（scrypt 与 sidecar 兼容，旧账号
-// 可直接登录）；共享组/任务/MCP 配置落 kv（share-groups /
-// automation-tasks / mcp-servers），键名与值形态与原路由一致。
-// 请求字段放 body（原路由请求体），顶层同名字段亦认（team.pull 的
-// code/since 原是 query 参数，sidecar 转发时放哪层都行）。
-
-use memchain_account::code::generate_code_value;
-use memchain_account::{CodeError, CodeStore, TokenStore};
-use memchain_storage::Account;
-use memchain_team::TeamRooms;
 
 /// 带 HTTP 状态码 + reason 的错误（auth 原路由失败带 reason 字段）。
 fn err_reason(status: i64, reason: &str, hint: impl Into<String>) -> Json {
@@ -3411,6 +3376,18 @@ fn err_reason(status: i64, reason: &str, hint: impl Into<String>) -> Json {
 /// 字段取值：body 优先，顶层兜底（见本节头注释）。
 fn pick<'a>(req: &'a Json, body: &'a Json, key: &str) -> Option<&'a Json> {
     body.get(key).or_else(|| req.get(key))
+}
+
+/// 运行上下文保留键（dbPath/credPath/dataDir/appRoot/workspace/
+/// codeVersion/shellVersion/nodePath）只认请求顶层：顶层由
+/// sidecar 注入真值，body 是用户数据，同名字段不得冒充
+/// （原 sidecar stripReserved 剥离，现 core 真值把关；
+/// sidecar 剥离保留作旧 core 垫片，口径同 winpath 段）。
+pub(crate) fn ctx_str(req: &Json, key: &str) -> Option<String> {
+    match req.get(key) {
+        Some(v) if truthy(v) => Some(js_string(v)),
+        _ => None,
+    }
 }
 
 /// `b.key || ''`：缺失/假值走空串，真值转字符串。
@@ -3716,6 +3693,51 @@ fn team_rooms() -> &'static Mutex<TeamRooms> {
     ROOMS.get_or_init(|| Mutex::new(TeamRooms::new()))
 }
 
+/// 邀请码猜测限速（真值 policy::TeamCodeRateLimiter，原
+/// sidecar 内存计数）：来源 IP 由 sidecar 按 socket 注入
+/// remoteIp 并覆盖客户端同名字段；没带 remoteIp 的直调方
+/// 视为可信本机调用，不限速（直调语义不变）。
+fn team_code_limiter() -> &'static Mutex<memchain_core::policy::TeamCodeRateLimiter> {
+    static LIMITER: OnceLock<Mutex<memchain_core::policy::TeamCodeRateLimiter>> = OnceLock::new();
+    LIMITER.get_or_init(|| Mutex::new(memchain_core::policy::TeamCodeRateLimiter::new()))
+}
+
+fn team_remote_ip(req: &Json, body: &Json) -> String {
+    pick_str_or_empty(req, body, "remoteIp")
+}
+
+/// join/pull/push 入口限速判定：封禁中直接 429（同原 sidecar
+/// reason/hint），None=放行。
+fn team_rate_limit_reply(req: &Json, body: &Json) -> Option<Json> {
+    let ip = team_remote_ip(req, body);
+    if ip.is_empty() {
+        return None;
+    }
+    let blocked = team_code_limiter()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_blocked(&ip, memchain_storage::now_ms());
+    blocked.then(|| {
+        err_reason(
+            429,
+            "team_rate_limited",
+            "邀请码错误次数太多，先等一分钟再试（确认队长给的邀请码没填错）",
+        )
+    })
+}
+
+/// 错码（房间不存在/邀请码不对）记一次失败。
+fn note_team_code_failure(req: &Json, body: &Json) {
+    let ip = team_remote_ip(req, body);
+    if ip.is_empty() {
+        return;
+    }
+    team_code_limiter()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .note_failure(&ip, memchain_storage::now_ms());
+}
+
 // 队长重启持久化：房间全状态（成员/事件/seq/去重键）落 kv
 // `team-rooms-state`，每次建房/加入/推送后写；进程重启后首个
 // team op 从 kv 恢复（同码内存已有则不覆盖，内存更新）。
@@ -3948,6 +3970,9 @@ fn handle_team_create(req: &Json) -> Json {
 
 fn handle_team_join(req: &Json) -> Json {
     let b = body_of(req);
+    if let Some(reply) = team_rate_limit_reply(req, &b) {
+        return reply;
+    }
     let code = pick_str_or_empty(req, &b, "code");
     let member_id = {
         let m = pick_str_or_empty(req, &b, "memberId");
@@ -4017,12 +4042,18 @@ fn handle_team_join(req: &Json) -> Json {
                 if let Some(t) = issued { pairs.push(("memberToken".into(), Json::Str(t))); }
                 ok(pairs)
             }
-            None => err_status(404, "邀请码不对或队长未建房"),
+            None => {
+                note_team_code_failure(req, &b);
+                err_status(404, "邀请码不对或队长未建房")
+            }
         }
     })
 }
 fn handle_team_push(req: &Json) -> Json {
     let b = body_of(req);
+    if let Some(reply) = team_rate_limit_reply(req, &b) {
+        return reply;
+    }
     let code = pick_str_or_empty(req, &b, "code");
     // type/memberId/payload 原样记 JSON 文本：缺席与显式 null 可区分，
     // 非字符串 type 亦原样（原路由事件对象直存）
@@ -4160,13 +4191,19 @@ fn handle_team_push(req: &Json) -> Json {
                     ("persisted".into(), Json::Bool(persisted)),
                 ])
             }
-            None => err_status(404, "房间不存在"),
+            None => {
+                note_team_code_failure(req, &b);
+                err_status(404, "房间不存在")
+            }
         }
     })
 }
 
 fn handle_team_pull(req: &Json) -> Json {
     let b = body_of(req);
+    if let Some(reply) = team_rate_limit_reply(req, &b) {
+        return reply;
+    }
     let code = pick_str_or_empty(req, &b, "code");
     // since 原是 query 参数：+(since || 0)，非数字 NaN 时事件一件不回
     let since = match pick(req, &b, "since") {
@@ -4197,7 +4234,10 @@ fn handle_team_pull(req: &Json) -> Json {
             .pull(&code, since);
         let out = match pulled {
             Some(out) => out,
-            None => return err_status(404, "房间不存在"),
+            None => {
+                note_team_code_failure(req, &b);
+                return err_status(404, "房间不存在");
+            }
         };
         // light=1（长轮询增量拉取）：不带前端状态镜像大字段，
         // 只传 since 之后的变化；sync-from 全量口径不变。
@@ -4277,9 +4317,9 @@ fn kv_json_array(store: &Store, key: &str) -> Result<Vec<Json>, Json> {
 }
 
 /// 会话消息提炼为记忆节点：走 memchain-memory 提炼门——废话/低价值
-/// 闲谈不建节点，只沉淀关键点（带 P0/P1/P2 优先级）；建后按
-/// 「优先级 + 新近」重分 SLC 层级：L1 = 最新 2 + 最高优先 2，
-/// L2 = 次新 4 + 次高优先 4，其余 L3（压力下低优先先降级）。
+/// 闲谈不建节点，只沉淀关键点（带 P0/P1/P2 优先级）；建后全库
+/// 按 1M 工作预算重分 SLC 层级（plan_budget_layers，价值序
+/// 占浅层、总量恒不超预算，见 storage::apply_slc_budget_layers）。
 fn extract_nodes(store: &Store, session_id: &str) -> Result<Vec<StoreNode>, Json> {
     let msgs = store.list_messages(session_id).map_err(store_err)?;
     let existing = store.list_nodes_by_session(session_id).map_err(store_err)?;
@@ -4320,42 +4360,18 @@ fn extract_nodes(store: &Store, session_id: &str) -> Result<Vec<StoreNode>, Json
         store.insert_node(&node).map_err(store_err)?;
         made.push(node);
     }
-    // 优先级 + 新近重分层
-    let all = store.list_nodes_by_session(session_id).map_err(store_err)?;
-    let prio = |n: &StoreNode| memchain_memory::priority_of(&n.kind, n.score, &n.body).rank();
-    let mut by_recent: Vec<&StoreNode> = all.iter().collect();
-    by_recent.sort_by(|a, b| b.created.cmp(&a.created).then(b.id.cmp(&a.id)));
-    let mut by_prio: Vec<&StoreNode> = all.iter().collect();
-    by_prio.sort_by(|a, b| {
-        prio(a)
-            .cmp(&prio(b))
-            .then_with(|| b.score.cmp(&a.score))
-            .then_with(|| b.created.cmp(&a.created))
-    });
-    let mut layer_of: HashMap<String, &'static str> = HashMap::new();
-    for n in by_recent.iter().take(2).chain(by_prio.iter().take(2)) {
-        layer_of.insert(n.id.clone(), "L1");
-    }
-    for n in by_recent.iter().skip(2).take(4).chain(by_prio.iter().skip(2).take(4)) {
-        layer_of.entry(n.id.clone()).or_insert("L2");
-    }
-    let changes: Vec<(String, memchain_storage::Layer)> = all
+    // 全库 1M 预算感知重分层（0.4.7 接线 memchain-memory
+    // plan_budget_layers 经 storage 落库）：容量随预算缩放、
+    // 价值序（优先级→新近→高分）决定浅层，不再同会话固定
+    // 数量把小节点压进 L3；预算是全库口径，跨会话一起算。
+    let plan = store
+        .apply_slc_budget_layers(&memchain_memory::SlcBudgetConfig::default())
+        .map_err(store_err)?;
+    let layer_of: HashMap<String, &'static str> = plan
+        .assignments
         .iter()
-        .filter_map(|n| {
-            let next = layer_of.get(&n.id).copied().unwrap_or("L3");
-            if next != n.layer {
-                Some((
-                    n.id.clone(),
-                    memchain_storage::Layer::parse(next).unwrap_or(memchain_storage::Layer::L3),
-                ))
-            } else {
-                None
-            }
-        })
+        .map(|a| (a.id.clone(), a.to.as_str()))
         .collect();
-    if !changes.is_empty() {
-        store.set_node_layers(&changes).map_err(store_err)?;
-    }
     for n in &mut made {
         n.layer = layer_of.get(&n.id).copied().unwrap_or("L3").to_string();
     }
@@ -4879,9 +4895,10 @@ fn handle_tasks_tick(req: &Json) -> Json {
 /// 界面轮询：先 tick 再回 since（毫秒）之后的新触发记录。
 fn handle_tasks_fires(req: &Json) -> Json {
     let b = body_of(req);
-    let since = pick(req, &b, "since")
-        .and_then(|v| v.as_f64())
-        .unwrap_or(0.0) as i64;
+    // since 认 query 原始字符串，钳制在 core（负数/NaN 归 0）
+    let since = memchain_core::policy::clamp_query_nonneg(
+        pick(req, &b, "since").map(js_number).unwrap_or(0.0),
+    );
     let offset = tz_offset_min(req);
     with_store(req, |store| {
         let now = memchain_storage::now_ms();
@@ -4954,6 +4971,25 @@ fn handle_mcp_servers_put(req: &Json) -> Json {
         Some(v @ Json::Arr(_)) => v.clone(),
         _ => return err_status(400, "缺 servers 数组"),
     };
+    // 打码 env 拦截（真值 policy::masked_mcp_env_hint，原
+    // sidecar 转发前校验）：GET 回传的 ••••尾号原样保存会
+    // 覆盖已存真值，命中 400 不落库
+    let masked_hint = memchain_core::policy::masked_mcp_env_hint(
+        servers.as_arr().unwrap_or(&[]).iter().filter_map(|sv| {
+            let env = match sv.get("env") {
+                Some(Json::Obj(pairs)) => pairs,
+                _ => return None,
+            };
+            Some((
+                sv.get("name").and_then(|v| v.as_str()).unwrap_or(""),
+                env.iter()
+                    .filter_map(|(k, v)| v.as_str().map(|v| (k.as_str(), v))),
+            ))
+        }),
+    );
+    if let Some(hint) = masked_hint {
+        return err_reason(400, "mcp_env_masked", hint);
+    }
     let count = servers.as_arr().map(|a| a.len()).unwrap_or(0);
     with_store(req, |store| {
         match store.kv_set("mcp-servers", &servers.to_line()) {
@@ -5210,10 +5246,15 @@ fn handle_skills_detect(req: &Json) -> Json {
             &home_owned
         }
     };
+    // dirs 认 query 原始字符串（逗号拆分在 core）与数组（直调方）
     let extra: Vec<std::path::PathBuf> = match pick(req, &body, "dirs") {
         Some(Json::Arr(a)) => a
             .iter()
             .filter_map(|v| v.as_str().map(std::path::PathBuf::from))
+            .collect(),
+        Some(Json::Str(raw)) => memchain_core::policy::split_dirs_param(raw)
+            .into_iter()
+            .map(std::path::PathBuf::from)
             .collect(),
         _ => Vec::new(),
     };
@@ -5271,9 +5312,17 @@ fn handle_skills_import(req: &Json) -> Json {
 /// MCP 全盘检索：读各家 agent 配置文件（env 只回键名，值不回传）。
 fn handle_mcp_discover(req: &Json) -> Json {
     let body = body_of(req);
-    let home = pick(req, &body, "home")
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
+    // home 缺省自己从环境取（同 skills.detect，sidecar 不再注入）
+    let home_owned;
+    let home = match pick(req, &body, "home").and_then(|v| v.as_str()) {
+        Some(h) if !h.is_empty() => h,
+        _ => {
+            home_owned = std::env::var("USERPROFILE")
+                .or_else(|_| std::env::var("HOME"))
+                .unwrap_or_default();
+            &home_owned
+        }
+    };
     let found = memchain_skills::discover_mcp(Path::new(home));
     ok(vec![
         ("engine".into(), Json::Str("rust".into())),
@@ -5313,9 +5362,16 @@ fn handle_mcp_test(req: &Json) -> Json {
     let command = pick(req, &body, "command")
         .and_then(|v| v.as_str())
         .unwrap_or("");
-    let version = pick(req, &body, "clientVersion")
-        .and_then(|v| v.as_str())
-        .unwrap_or("0.3.30");
+    // 客户端版本认 body.clientVersion，缺省用 ctx codeVersion
+    // （sidecar 不再注入 VERSION），都没有才回退占位
+    let version_owned;
+    let version = match pick(req, &body, "clientVersion").and_then(|v| v.as_str()) {
+        Some(v) if !v.is_empty() => v,
+        _ => {
+            version_owned = ctx_str(req, "codeVersion").unwrap_or_else(|| "0.3.30".to_string());
+            &version_owned
+        }
+    };
     let mut r = memchain_skills::McpTestRequest::new(command, version);
     if let Some(Json::Arr(a)) = pick(req, &body, "args") {
         r.args = a
@@ -6723,8 +6779,10 @@ mod tests {
         // 提供商：缺 id 400、upsert 尾号/旧地址保留、list 不带 updated、delete
         let v = call(r#""op":"providers.upsert","body":{}"#.into());
         assert_eq!(v.get("status"), Some(&Json::Num("400".into())));
-        assert!(is_ok(&call(r#""op":"providers.upsert","body":{"id":"deepseek","name":"DeepSeek","baseUrl":"https://api.deepseek.com/v1","models":["deepseek-chat"],"keyTail":"…wxyz","custom":false}"#.into())));
-        // 再存不带 baseUrl/keyTail：旧值保留，models 覆盖
+        assert!(is_ok(&call(r#""op":"providers.upsert","body":{"id":"deepseek","name":"DeepSeek","baseUrl":"https://api.deepseek.com/v1","models":["deepseek-chat"],"apiKey":"sk-test-wxyz","custom":false}"#.into())));
+        // 伪造 keyTail 不认：尾号只能由真密钥算或保留旧值
+        assert!(is_ok(&call(r#""op":"providers.upsert","body":{"id":"deepseek","keyTail":"…evil"}"#.into())));
+        // 再存不带 baseUrl：旧值保留，models 覆盖
         assert!(is_ok(&call(r#""op":"providers.upsert","body":{"id":"deepseek","models":["deepseek-chat","deepseek-reasoner"]}"#.into())));
         let v = call(r#""op":"providers.list""#.into());
         let rows = v.get("providers").unwrap().as_arr().unwrap();
@@ -8337,5 +8395,63 @@ mod tests {
             png,
             "回读应与原图一致：{v:?}"
         );
+    }
+
+    #[test]
+    fn sidecar_policy_migrated_to_core() {
+        let _guard = DATA_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let root = TempDir::new("sidecar-policy");
+        let db = root.0.join("memchain.db");
+        let mut db_json = String::new();
+        write_json_string(&db.to_string_lossy(), &mut db_json);
+        let call = |body: String| -> Json {
+            Parser::parse(&handle_line(&format!(r#"{{"dbPath":{db_json},{body}}}"#))).unwrap()
+        };
+        // MCP 打码 env 保存拦截：400 + reason，不落库
+        let v = call(
+            r#""op":"mcp.servers.put","body":{"servers":[{"name":"fs","env":{"TOKEN":"••••ab"}}]}"#
+                .into(),
+        );
+        assert_eq!(v.get("status"), Some(&Json::Num("400".into())), "{v:?}");
+        assert_eq!(
+            v.get("reason").and_then(|x| x.as_str()),
+            Some("mcp_env_masked")
+        );
+        assert!(is_ok(&call(
+            r#""op":"mcp.servers.put","body":{"servers":[{"name":"fs","env":{"TOKEN":"real"}}]}"#
+                .into()
+        )));
+        // 保留键只认顶层：body.dataDir 不能冒充 ctx
+        let v = call(
+            r#""op":"update.recover","body":{"dataDir":"/tmp/evil","codeVersion":"0.4.6","appRoot":"/tmp"}"#
+                .into(),
+        );
+        assert_eq!(v.get("status"), Some(&Json::Num("400".into())), "{v:?}");
+        assert!(v
+            .get("hint")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .contains("缺 dataDir"));
+        // 邀请码限速：同 IP 错码 20 次 404，第 21 次 429
+        for i in 0..20 {
+            let v = call(format!(
+                r#""op":"team.pull","code":"00000{i}","remoteIp":"203.0.113.77""#
+            ));
+            assert_eq!(
+                v.get("status"),
+                Some(&Json::Num("404".into())),
+                "第 {} 次应 404：{v:?}",
+                i + 1
+            );
+        }
+        let v = call(r#""op":"team.pull","code":"123456","remoteIp":"203.0.113.77""#.into());
+        assert_eq!(v.get("status"), Some(&Json::Num("429".into())), "{v:?}");
+        assert_eq!(
+            v.get("reason").and_then(|x| x.as_str()),
+            Some("team_rate_limited")
+        );
+        // 无 remoteIp 直调不限速（可信本机语义不变）
+        let v = call(r#""op":"team.pull","code":"000000""#.into());
+        assert_eq!(v.get("status"), Some(&Json::Num("404".into())));
     }
 }

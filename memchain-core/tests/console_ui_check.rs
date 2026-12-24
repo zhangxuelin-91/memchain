@@ -71,6 +71,12 @@ fn console_ui_check() {
     let base = side.base();
     cdp.emulate(1280, 800, false);
     cdp.navigate(&format!("{base}/"));
+    // 左侧默认折叠：先点对话气泡展开列表
+    cdp.wait_for(
+        "!!document.querySelector('button[aria-label=\"对话列表\"]')",
+        10_000,
+    );
+    cdp.eval("document.querySelector('button[aria-label=\"对话列表\"]').click();'open-list'");
     assert!(
         cdp.wait_for(
             "[...document.querySelectorAll('.sessrow')].some(r=>r.textContent.includes('控制台核查会话'))",
@@ -244,6 +250,11 @@ fn console_ui_check() {
     sleep_ms(400);
     // 会话列表可能需刷新才有 ui2（API 建的）
     cdp.navigate(&format!("{base}/"));
+    cdp.wait_for(
+        "!!document.querySelector('button[aria-label=\"对话列表\"]')",
+        10_000,
+    );
+    cdp.eval("document.querySelector('button[aria-label=\"对话列表\"]').click();'open-list2'");
     assert!(
         cdp.wait_for(
             "[...document.querySelectorAll('.sessrow')].some(r=>r.textContent.includes('无模型会话'))",

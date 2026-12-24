@@ -47,6 +47,11 @@ export interface SlcStatus {
   budgetTokens: number;
   prefetchSize?: number;
   prefetchHitRate?: number | null;
+  /** 全库形态占用（1M 预算口径，旧 core 无此字段） */
+  tokens?: number;
+  utilizationPerMille?: number;
+  overTokens?: number;
+  shouldRebalance?: boolean;
 }
 
 /** 节点 9 类分色：单文件 KIND_COLOR（L5067），颜色变量见 styles/tokens.css */

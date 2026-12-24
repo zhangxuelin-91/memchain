@@ -201,6 +201,14 @@ pub fn hostname_placeholder() -> String {
 /// 列表里是两个条目，符合实际。只广播哈希结果，主机名与
 /// 路径原文不进信标（数据目录含用户名路径，更不能带原文）。
 pub fn stable_id(hostname: &str, port: u16, data_dir: &str) -> String {
+    // 规范化后再哈希：同机多通道进程拿到的主机名大小写、
+    // 数据目录斜杠方向/尾斜杠可能不一致，不规范化会导出
+    // 不同 id——对端看到两个好友、本机把自己的另一通道
+    // 回声当好友列出来。主机名大小写不敏感；路径只统一
+    // 斜杠不改大小写（Linux 路径大小写敏感）。
+    let hostname = hostname.trim().to_ascii_lowercase();
+    let data_dir = data_dir.trim().replace('\\', "/");
+    let data_dir = data_dir.trim_end_matches('/');
     let seed = format!("memchain-discovery\0{hostname}\0{port}\0{data_dir}");
     let mut out = String::with_capacity(32);
     // 两路不同种子的 FNV-1a + SplitMix64 终混，拼 128 位；
@@ -291,7 +299,25 @@ impl PeerTable {
         if beacon.id == self_id {
             return false;
         }
+        // 只收局域网来源（私有段+回环同机双实例）：监听
+        // 线程已过滤，表层再兜底防其它调用方把公网地址
+        // 灌进好友列表、邀请点向公网。
+        let loopback = address
+            .parse::<std::net::Ipv4Addr>()
+            .map(|ip| ip.is_loopback())
+            .unwrap_or(false);
+        if !is_private_ipv4(address) && !loopback {
+            return false;
+        }
         self.prune(now_ms);
+        // last_seen 单调不回退：系统时钟回拨（NTP 校时）时
+        // 新信标的 now 比旧 last_seen 还小，原样覆盖会让
+        // 还活着的好友提前过期消失。
+        let now_ms = self
+            .peers
+            .get(&beacon.id)
+            .map(|p| p.last_seen_ms.max(now_ms))
+            .unwrap_or(now_ms);
         // 同地址同端口的旧 id 让位（对方换了实例/重装）
         self.peers
             .retain(|id, p| id == &beacon.id || p.address != address || p.port != beacon.port);
@@ -398,6 +424,10 @@ impl DiscoveryService {
         let mut inner = self.lock();
         inner.disabled = true;
         inner.hint = hint.to_string();
+        // 已启动后再禁用也要真停：清好友表，广播/监听循环
+        // 每轮查 disabled 跳过收发（见 run_loop），否则
+        // 界面说已关闭、信标还在往局域网广播昵称与端口。
+        inner.table = PeerTable::new();
     }
 
     pub fn is_disabled(&self) -> bool {
@@ -416,9 +446,11 @@ impl DiscoveryService {
             if inner.disabled {
                 return;
             }
-            if inner.config.is_none() {
-                inner.config = Some(config);
-            }
+            // 重复 start 以最新配置为准（与函数注释口径一致）：
+            // 原实现已有配置时直接丢弃新配置，首次以占位
+            // 端口/昵称启动后，后续带真实端口的 start 不
+            // 生效，信标一直广播错端口、好友点了连不上。
+            inner.config = Some(config);
             if inner.started {
                 false
             } else {
@@ -579,6 +611,12 @@ fn run_loop(inner: Arc<Mutex<Inner>>) {
         let mut last_beacon = Instant::now() - Duration::from_millis(BEACON_INTERVAL_MS);
         let mut buf = [0u8; 2048];
         loop {
+            // 运行中被禁用：停广播停收录（socket 保持绑定，
+            // 进程内无重新启用口径；禁用是环境级开关）。
+            if inner.lock().unwrap_or_else(|e| e.into_inner()).disabled {
+                std::thread::sleep(Duration::from_millis(400));
+                continue;
+            }
             if last_beacon.elapsed() >= Duration::from_millis(BEACON_INTERVAL_MS) {
                 last_beacon = Instant::now();
                 let (beacon, directed) = {
@@ -792,6 +830,59 @@ mod tests {
             "self1"
         ));
         assert_eq!(table.len(), 2);
+    }
+
+    #[test]
+    fn peer_table_rejects_public_and_clock_rollback() {
+        let mut table = PeerTable::new();
+        // 公网/畸形来源不进好友表；回环（同机双实例）放行
+        assert!(!table.observe(&beacon("p1", "x", 17890), "8.8.8.8", 1_000, "self1"));
+        assert!(!table.observe(&beacon("p1", "x", 17890), "not-an-ip", 1_000, "self1"));
+        assert!(table.observe(&beacon("p1", "x", 17890), "127.0.0.1", 10_000, "self1"));
+        // 时钟回拨后新信标不把 last_seen 拉回去提前过期
+        assert!(table.observe(&beacon("p1", "x", 17890), "127.0.0.1", 5_000, "self1"));
+        assert_eq!(table.snapshot(5_000)[0].last_seen_ms, 10_000);
+        // stable_id 规范化：主机名大小写/路径斜杠差异同 id
+        assert_eq!(
+            stable_id("DESKTOP-ABC", 17890, "C:\\Users\\x\\data\\"),
+            stable_id("desktop-abc ", 17890, "C:/Users/x/data")
+        );
+    }
+
+    #[test]
+    fn discovery_start_updates_config_and_disable_clears_peers() {
+        // 预置 started 避免测试真拉线程绑 UDP 端口，只验
+        // 配置更新/禁用清表的逻辑口径
+        let service = DiscoveryService {
+            inner: Arc::new(Mutex::new(Inner {
+                started: true,
+                ..Inner::default()
+            })),
+        };
+        service.start(DiscoveryConfig {
+            id: "self1".into(),
+            name: "占位".into(),
+            port: 1,
+            version: String::new(),
+        });
+        service.start(DiscoveryConfig {
+            id: "self1".into(),
+            name: "真昵称".into(),
+            port: 17890,
+            version: "0.4.6".into(),
+        });
+        assert_eq!(service.snapshot(0).self_port, 17890, "重复 start 更新配置");
+        {
+            let mut inner = service.lock();
+            inner
+                .table
+                .observe(&beacon("p1", "小明", 17890), "192.168.1.6", 1_000, "self1");
+        }
+        assert_eq!(service.snapshot(1_000).peers.len(), 1);
+        service.mark_disabled("已关闭");
+        let snap = service.snapshot(1_000);
+        assert!(snap.peers.is_empty(), "禁用后好友表清空");
+        assert_eq!(snap.hint, "已关闭");
     }
 
     #[test]

@@ -16,6 +16,10 @@
 //! - [`node_layers`] / [`pack_injection`]：fact-intent 三层视图
 //!   （title/summary/evidence，证据逐字不可变）与摘要层优先、
 //!   证据按需展开的注入预算打包
+//! - [`plan_budget_layers`] / [`plan_slc_demotion`] /
+//!   [`assess_slc_pressure`]：SLC 预算感知分层（容量随 1M 工作
+//!   预算缩放，替代固定数量 rank<4/12）、三相位降级回收与
+//!   自动触发判据（audit-20261224 P1）
 //!
 //! 与 JS 版的差异（有意为之，调用方需知晓）：
 //! - 无状态：JS 版的 SLC 预取/加成是进程内状态，这里以
@@ -35,6 +39,7 @@ mod priority;
 mod prompt;
 mod query;
 mod search;
+mod slc;
 mod text;
 mod tree_scope;
 
@@ -52,6 +57,11 @@ pub use query::{canon_attr, parse_query, Constraints, ParsedQuery, SYN_GROUPS};
 pub use search::{
     apply_mistakes, clamp_limit, search_memory, Correction, Mistake, Node, RemoteVectors,
     SearchHit, SearchMode, SearchOptions,
+};
+pub use slc::{
+    assess_slc_pressure, plan_budget_layers, plan_slc_demotion, slc_form_tokens, SlcAssignment,
+    SlcBudgetConfig, SlcDemotion, SlcDemotionPlan, SlcLayer, SlcLayerPlan, SlcPressure,
+    SLC_DEFAULT_BUDGET_TOKENS,
 };
 pub use tree_scope::{
     ancestors_of, descendants_of, is_key_node, resolve_scope, subtree_of, MemoryScope,

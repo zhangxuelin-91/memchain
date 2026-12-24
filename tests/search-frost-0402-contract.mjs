@@ -11,5 +11,5 @@ ok('搜索下拉高斯强模糊',tail.includes('.top-search .ts-drop{')&&tail.in
 ok('范围chip/id框无黑边',tail.includes('.top-search .ts-id{border:1px solid var(--glass-line)!important')&&tail.includes('.top-search .ts-chip{border:1px solid var(--glass-line)!important}'));
 ok('deco本体动态模糊',tail.includes('@keyframes deco-sheen')&&tail.includes('.rail-bar:hover,.left-panel:hover')&&tail.includes('blur(44px)'));
 ok('deco无旁垫层',tail.includes('animation:deco-sheen')&&!tail.includes('.rail-bar::before'));
-ok('版本0.4.6',JSON.parse(read('app/package.json')).version==='0.4.6');
+ok('版本0.4.7',JSON.parse(read('app/package.json')).version==='0.4.7');
 console.log(`${pass}/${pass+fail}`);process.exit(fail?1:0);

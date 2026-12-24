@@ -10,6 +10,7 @@ import type {
   TaskFire, TaskItem, TeamDiscoverPeer, TeamEvent,
 } from './types';
 import { scrubVerbatimText } from './paths';
+import { normalizeCaptainUrl } from './teamCollab';
 
 export class ApiError extends Error {
   status: number;
@@ -566,6 +567,8 @@ export async function getSlc(): Promise<SlcStatus> {
     layers: { layer: string; c: number; bytes: number }[];
     budgetTokens: number; prefetchSize?: number;
     prefetchHitRate?: number | null;
+    tokens?: number; utilizationPerMille?: number;
+    overTokens?: number; shouldRebalance?: boolean;
   }>('/api/memory/slc');
   return {
     layers: (d.layers ?? []).map((l) => ({
@@ -574,6 +577,11 @@ export async function getSlc(): Promise<SlcStatus> {
     budgetTokens: num(d.budgetTokens) || 1_000_000,
     prefetchSize: d.prefetchSize,
     prefetchHitRate: d.prefetchHitRate,
+    tokens: d.tokens === undefined ? undefined : num(d.tokens),
+    utilizationPerMille: d.utilizationPerMille === undefined
+      ? undefined : num(d.utilizationPerMille),
+    overTokens: d.overTokens === undefined ? undefined : num(d.overTokens),
+    shouldRebalance: d.shouldRebalance,
   };
 }
 
@@ -1357,54 +1365,14 @@ export async function testMcpServer(sv: McpServer): Promise<string> {
 
 /**
  * 成员填写的队长机地址规范化。纯逻辑真值与单测在 Rust
- * memchain-team lan::normalize_captain_url，本函数同规则镜像
- * （前端够不到 Rust），改规则两处同步：
- * 只填 IP:端口补 http://、只填 IP 补默认端口 17890（https
- * 不补）、尾斜杠与路径剥到 origin、非 http(s)/带账号密码/
- * 含空白/端口越界回 null 由界面人话提示。
+ * memchain-team lan::normalize_captain_url，前端镜像单份
+ * 实现在 teamCollab.normalizeCaptainUrl（归约层转让校验
+ * 共用），此处 re-export 保持既有调用口径：只填 IP:端口
+ * 补 http://、只填 IP 补默认端口 17890（https 不补）、尾
+ * 斜杠与路径剥到 origin、非 http(s)/带账号密码/含空白/
+ * 端口越界/主机名标签非法/纯数字主机非合法 IPv4 回 null。
  */
-export function normalizeCaptainUrl(input: string): string | null {
-  const s = input.trim();
-  if (!s || /\s/.test(s)) return null;
-  let scheme = 'http';
-  let rest = s;
-  const schemeAt = s.indexOf('://');
-  if (schemeAt >= 0) {
-    scheme = s.slice(0, schemeAt).toLowerCase();
-    if (scheme !== 'http' && scheme !== 'https') return null;
-    rest = s.slice(schemeAt + 3);
-  }
-  const authority = rest.split(/[/?#]/)[0];
-  if (!authority || authority.includes('@')) return null;
-  let host: string;
-  let portStr: string | undefined;
-  if (authority.startsWith('[')) {
-    const close = authority.indexOf(']');
-    if (close < 0) return null;
-    const inside = authority.slice(1, close);
-    if (!inside || !/^[0-9a-fA-F:.]+$/.test(inside)) return null;
-    const tail = authority.slice(close + 1);
-    if (tail === '') portStr = undefined;
-    else if (tail.startsWith(':')) portStr = tail.slice(1);
-    else return null;
-    host = `[${inside.toLowerCase()}]`;
-  } else {
-    const colon = authority.indexOf(':');
-    const rawHost = colon >= 0 ? authority.slice(0, colon) : authority;
-    portStr = colon >= 0 ? authority.slice(colon + 1) : undefined;
-    if (portStr !== undefined && portStr.includes(':')) return null;
-    if (!rawHost || !/^[A-Za-z0-9._-]+$/.test(rawHost)) return null;
-    host = rawHost.toLowerCase();
-  }
-  let port: number | null = null;
-  if (portStr !== undefined && portStr !== '') {
-    if (!/^\d+$/.test(portStr)) return null;
-    port = Number(portStr);
-    if (port < 1 || port > 65535) return null;
-  }
-  if (port === null && scheme === 'http') port = 17890;
-  return port === null ? `${scheme}://${host}` : `${scheme}://${host}:${port}`;
-}
+export { normalizeCaptainUrl };
 
 /** 同步/镜像前先规范化队长地址，填错在本机就拦下人话提示，
  * 不拿坏地址去连队长机等超时 */

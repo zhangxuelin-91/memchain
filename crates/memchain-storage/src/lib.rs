@@ -101,8 +101,30 @@ impl Layer {
     }
 }
 
-/// 按新近排名分配层级：extract 后同会话节点按 created DESC 排名，
-/// rank < 4 → L1，rank < 12 → L2，其余 L3（与 sidecar extractNodes 一致）。
+impl From<memchain_memory::SlcLayer> for Layer {
+    fn from(l: memchain_memory::SlcLayer) -> Layer {
+        match l {
+            memchain_memory::SlcLayer::L1 => Layer::L1,
+            memchain_memory::SlcLayer::L2 => Layer::L2,
+            memchain_memory::SlcLayer::L3 => Layer::L3,
+        }
+    }
+}
+
+impl From<Layer> for memchain_memory::SlcLayer {
+    fn from(l: Layer) -> memchain_memory::SlcLayer {
+        match l {
+            Layer::L1 => memchain_memory::SlcLayer::L1,
+            Layer::L2 => memchain_memory::SlcLayer::L2,
+            Layer::L3 => memchain_memory::SlcLayer::L3,
+        }
+    }
+}
+
+/// 按新近排名分配层级（旧固定数量口径，仅保留兼容/对照）：
+/// rank < 4 → L1，rank < 12 → L2，其余 L3。0.4.7 起提炼后
+/// 分层走全库 1M 预算口径（`Store::apply_slc_budget_layers`，
+/// memchain-memory `plan_budget_layers`），不再按会话固定数量。
 pub fn layer_for_rank(rank: usize) -> Layer {
     if rank < 4 {
         Layer::L1
@@ -129,7 +151,7 @@ pub fn form_tokens(body_js_len: usize, layer: Layer) -> u64 {
 }
 
 /// SLC 工作预算默认值（1M token，申报口径；与 /api/memory/slc 一致）。
-pub const DEFAULT_BUDGET_TOKENS: u64 = 1_000_000;
+pub const DEFAULT_BUDGET_TOKENS: u64 = memchain_memory::SLC_DEFAULT_BUDGET_TOKENS;
 
 #[cfg(test)]
 mod tests {

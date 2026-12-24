@@ -123,7 +123,7 @@ const dataDir = resolve(dunce(process.env.MEMCHAIN_DATA_DIR) || join(here, '..',
 const dbPath = join(dataDir, 'memchain.db');
 const credPath = join(dataDir, 'credentials.json');
 const port = +(process.env.MEMCHAIN_PORT || 17890);
-const VERSION = '0.4.6';
+const VERSION = '0.4.7';
 // 默认工作区：壳传 MEMCHAIN_WORKSPACE=AppData/workspace 并预创建；
 // 无壳直跑时回退应用根 workspace。目录建不出来（被同名文件占、权限、
 // 只读安装目录）时退到数据目录下 workspace 再退用户目录，宁可换个
@@ -343,11 +343,11 @@ function normalizeCorePayload(op, payload) {
   }
   return display;
 }
-// 保留键：运行上下文只能由 sidecar 注入。core 的 ctx 读取是
-// 顶层优先、body 兜底（pick_str），body 里塞同名字段在顶层
-// 缺失时（如 shellVersion）能冒充真值改判定（大改重装/数据
-// 目录/工作区），转发前从 payload 与 payload.body 顶层剥除；
-// 更深层是用户数据（插件配置/状态镜像）原样不动。
+// 保留键：运行上下文只能由 sidecar 注入。新 core 的 ctx
+// 读取只认顶层（ctx_str，body 同名字段不冒充）；本剥离
+// 保留作旧 core 垫片（旧 core body 优先 pick，body 里塞
+// 同名字段能冒充真值改判定），口径同 winpath 段。更深层
+// 是用户数据（插件配置/状态镜像）原样不动。
 const RESERVED_KEYS = ['op', 'dbPath', 'credPath', 'dataDir', 'appRoot',
   'workspace', 'codeVersion', 'shellVersion', 'nodePath'];
 const isPlainObj = v => !!v && typeof v === 'object' && !Array.isArray(v);
@@ -355,40 +355,20 @@ function stripReserved(obj) {
   if (isPlainObj(obj)) for (const k of RESERVED_KEYS) delete obj[k];
   return obj;
 }
-// MCP 打码 env 拦截：GET 回传 env 是 ••••尾号，原样保存会把
-// 真值覆盖成打码串。命中返回人话原因（不回显值本身），null=放行。
-function maskedMcpEnvHint(body) {
-  const servers = isPlainObj(body) && Array.isArray(body.servers)
-    ? body.servers : [];
-  for (const sv of servers) {
-    if (!isPlainObj(sv) || !isPlainObj(sv.env)) continue;
-    for (const [k, v] of Object.entries(sv.env)) {
-      if (typeof v === 'string' && /^••••/.test(v))
-        return `MCP「${sv.name || '未命名'}」的环境变量 ${k} 还是打码值，不能保存：`
-          + '请重新填写真实值后再保存，直接保存会把已存的真实值覆盖掉';
-    }
-  }
-  return null;
-}
 // core op 统一入口：附运行上下文；失败按 status/hint/reason 回，
 // core 缺失/太旧明确 503 人话提示重装，绝不降级假装成功。
 async function coreData(op, payload = {}, opts = {}) {
-  // 转发前清洗先行（浅拷贝，不改调用方对象）：剥保留键；
-  // providers.upsert 剥 keyTail（尾号只能由真密钥算或保留旧值，
-  // 不许调用方伪造「已存密钥」尾号）；mcp.servers.put 拦截打码
-  // env（入参错误先报 400，不等 core 缺失的 503 掩盖）。
+  // 转发前清洗（浅拷贝，不改调用方对象）：只剥保留键
+  // （旧 core 垫片，见 stripReserved 段）。providers 尾号
+  // 防伪、MCP 打码 env 拦截已迁 Rust core 把关
+  // （policy::masked_mcp_env_hint / providers.upsert 不认
+  // body.keyTail），sidecar 不再重复校验；旧 core 配新
+  // sidecar 时这批守卫缺席（前端打码守卫仍在），发布须
+  // core 与 sidecar 同批，勿只热更新 sidecar。
   const clean = isPlainObj(payload) ? { ...payload } : {};
   if (isPlainObj(clean.body)) clean.body = { ...clean.body };
   stripReserved(clean);
   stripReserved(clean.body);
-  if (op === 'providers.upsert') {
-    delete clean.keyTail;
-    if (isPlainObj(clean.body)) delete clean.body.keyTail;
-  }
-  if (op === 'mcp.servers.put') {
-    const hint = maskedMcpEnvHint(clean.body);
-    if (hint) return { status: 400, body: { ok: false, reason: 'mcp_env_masked', hint } };
-  }
   if (!coreBin()) {
     // 记忆/提示词/更新落地这批原走 callCoreOp：缺 core 与太旧同报
     // core_outdated（点名不支持什么），其余路由报 core_missing
@@ -503,8 +483,11 @@ function startUpdateLoop(initialDelayMs, disabled) {
 // 后 JSON}，'body?'=解析失败按 {}，'param'/'param!'（! 为历史标记，
 // 现统一）=捕获经 decodeURIComponent（前端 encodeURIComponent 发的
 // id/name 必须解码才对得上库里真值；解码失败 400 人话），'+body'
-// 后缀同理再带 body（decode 先于 body 解析）；函数 (ctx)=>payload
-// 自定义（query），ctx.p 已是解码后的捕获，不再二次解码。
+// 后缀同理再带 body（decode 先于 body 解析）；'query'=query
+// 原样透传为 payload 顶层字段（数值钳制/拆分在 core，如
+// tasks.fires since、skills.detect dirs），'param+query' 同理
+// 再带捕获；函数 (ctx)=>payload 自定义，ctx.p 已是解码后
+// 的捕获，不再二次解码。
 // opts 原样透传 coreData：{timeout, outdatedWhat, channel}。表序即原
 // if 链顺序、首个命中者胜；health/chat SSE/update 落地·回滚·
 // channel PUT（落地后重启/补跑副作用）/静态为特殊路由手写，
@@ -524,18 +507,17 @@ const ROUTES = [
   ['DELETE', '/api/sessions/:id', 'sessions.delete', 'param'],
   ['GET', '/api/sessions/:sessionId/messages', 'messages.list', 'param'],
   ['POST', '/api/sessions/:sessionId/messages', 'messages.post', 'param+body'],
-  ['DELETE', '/api/sessions/:sessionId/messages', 'messages.truncate', c => ({ sessionId: c.p.sessionId, keep: c.q.get('keep') })],
+  ['DELETE', '/api/sessions/:sessionId/messages', 'messages.truncate', 'param+query'],
   // 记忆节点 / 提炼 / 语义修改 / 记错本 / 检索 / SLC
-  ['GET', '/api/memory/nodes', 'nodes.list', c => ({ sessionId: c.q.get('sessionId') })], ['POST', '/api/memory/nodes', 'nodes.create', 'body'],
+  ['GET', '/api/memory/nodes', 'nodes.list', 'query'], ['POST', '/api/memory/nodes', 'nodes.create', 'body'],
   ['PATCH', '/api/memory/nodes/:id', 'nodes.patch', 'param!+body'],
   ['DELETE', '/api/memory/nodes/:id', 'nodes.delete', 'param!'],
   ['POST', '/api/memory/extract', 'memory.extractSession', 'body', { timeout: 120000, outdatedWhat: '记忆提炼' }],
   ['POST', '/api/memory/semantic-edit', 'memory.semanticEdit', 'body', { timeout: 180000, outdatedWhat: '记忆总结' }],
-  ['GET', '/api/memory/mistakes', 'mistakes.list', c => ({ q: c.q.get('q') || '', sessionId: c.q.get('sessionId') })],
+  ['GET', '/api/memory/mistakes', 'mistakes.list', 'query'],
   ['POST', '/api/memory/mistakes', 'mistakes.create', 'body'],
   ['DELETE', '/api/memory/mistakes/:id', 'mistakes.delete', 'param!'],
-  ['GET', '/api/memory/search', 'memory.searchSession', c => ({ q: c.q.get('q') || '', limit: c.q.get('limit') ?? undefined,
-    sessionId: c.q.get('sessionId') || undefined, mode: c.q.get('mode') || undefined }), { outdatedWhat: '记忆检索' }],
+  ['GET', '/api/memory/search', 'memory.searchSession', 'query', { outdatedWhat: '记忆检索' }],
   ['GET', '/api/memory/slc', 'memory.slc'],
   ['GET', '/api/knowledge/domains', 'knowledge.domains'],
   ['POST', '/api/knowledge/search', 'knowledge.search', 'body'],
@@ -570,9 +552,7 @@ const ROUTES = [
   ['GET', '/api/plugins/profile', 'plugins.profile.get'],
   ['PUT', '/api/plugins/profile', 'plugins.profile.put', 'body'],
   ['POST', '/api/plugins/load-profile', 'plugins.loadProfile', 'body?', { timeout: 300000 }],
-  ['POST', '/api/plugins/load', 'plugin.load',
-    async c => { const b = await bodyJson(c.req); return { code: b.code, config: b.config || {} }; },
-    { timeout: 60000 }],
+  ['POST', '/api/plugins/load', 'plugin.load', 'body', { timeout: 60000 }],
   ['GET', '/api/plugins/:name/client', 'plugins.client', 'param!'],
   ['DELETE', '/api/plugins/:name', 'plugins.delete', 'param!'],
   ['PATCH', '/api/plugins/:name', 'plugins.patch', 'param!+body'],
@@ -582,14 +562,14 @@ const ROUTES = [
   ['GET', '/api/share/groups', 'share.groups'],
   ['POST', '/api/share/descendant-summary', 'share.descendantSummary', 'body'],
   ['GET', '/api/tasks', 'tasks.get'], ['PUT', '/api/tasks', 'tasks.put', 'body'],
-  ['GET', '/api/tasks/fires', 'tasks.fires', c => ({ since: Math.max(0, Math.trunc(+c.q.get('since')) || 0) }), { channel: 'aux' }],
+  ['GET', '/api/tasks/fires', 'tasks.fires', 'query', { channel: 'aux' }],
   ['GET', '/api/update/check', 'update.check', undefined, { timeout: 30000, channel: 'update' }],
   ['GET', '/api/update/status', 'update.status', undefined, { channel: 'aux' }],
   // 大改安装包下载+启动（core 只认 manifest 同步信息；长下载走 update 通道不堵业务）
   ['POST', '/api/update/installer', 'update.installer', 'body', { timeout: 600000, channel: 'update' }],
   ['GET', '/api/perm', 'perm.get'], ['PUT', '/api/perm', 'perm.put', 'body'],
-  ['GET', '/api/files/list', 'files.list', c => ({ path: c.q.get('path') || undefined })],
-  ['GET', '/api/files/read', 'files.read', c => ({ path: c.q.get('path') || undefined, encoding: c.q.get('encoding') || undefined })],
+  ['GET', '/api/files/list', 'files.list', 'query'],
+  ['GET', '/api/files/read', 'files.read', 'query'],
   ['POST', '/api/files/write', 'files.write', 'body'],
   ['POST', '/api/exec', 'exec.run', 'body', { timeout: 180000 }],
   ['POST', '/api/team/create', 'team.create', 'body?', { channel: 'teamRoom' }],
@@ -614,16 +594,16 @@ const ROUTES = [
       port, entries };
   }, { channel: 'aux', outdatedWhat: '局域网好友发现' }],
   // Skill / MCP / 更新渠道读（渠道写在特殊路由：切换后补跑一轮）
-  ['GET', '/api/skills/detect', 'skills.detect', c => ({ home: homedir(),
-    dirs: (c.q.get('dirs') || '').split(',').map(x => x.trim()).filter(Boolean) }),
+  // skills.detect 的 dirs 拆分、home 环境兜底，mcp.discover
+  // 的 home、mcp.test 的 clientVersion（ctx codeVersion）
+  // 都在 core，sidecar 只透传 query/body
+  ['GET', '/api/skills/detect', 'skills.detect', 'query',
     { timeout: 120000, channel: 'aux' }],
-  ['POST', '/api/skills/import', 'skills.import',
-    async c => ({ path: (await bodyJson(c.req)).path })],
+  ['POST', '/api/skills/import', 'skills.import', 'body'],
   ['GET', '/api/mcp/servers', 'mcp.servers.get'],
-  ['GET', '/api/mcp/discover', 'mcp.discover', c => ({ home: homedir() })],
+  ['GET', '/api/mcp/discover', 'mcp.discover'],
   ['PUT', '/api/mcp/servers', 'mcp.servers.put', 'body'],
-  ['POST', '/api/mcp/test', 'mcp.test',
-    async c => ({ ...await bodyJson(c.req), clientVersion: VERSION }), { timeout: 60000 }],
+  ['POST', '/api/mcp/test', 'mcp.test', 'body', { timeout: 60000 }],
   ['GET', '/api/update/channel', 'update.channel.get'],
 ].map(([method, pattern, op, payload, opts]) => {
   const names = [];
@@ -699,38 +679,11 @@ function waitTeam(code, ms, req) {
     req.once('close', finish); // 客户端断开即释放，不留挂起
   });
 }
-// 邀请码猜测限速：6 位码只有 90 万种，局域网里无限制试
-// join/pull 能在几十分钟内扫出房间并拉走工作区镜像。同
-// 来源 IP 一分钟内错码（404）满 20 次封一分钟；正常成员
-// 填错码的重试有前端退避（≤约 8 次/分钟），不受影响。
-const teamCodeFailures = new Map(); // ip -> {count, resetAt, blockedUntil}
-function teamCodeRateLimited(req) {
-  const e = teamCodeFailures.get(req.socket.remoteAddress || '');
-  return !!e && e.blockedUntil > Date.now();
-}
-function noteTeamCodeFailure(req) {
-  const ip = req.socket.remoteAddress || '';
-  const now = Date.now();
-  let e = teamCodeFailures.get(ip);
-  if (!e || now >= e.resetAt) {
-    e = { count: 0, resetAt: now + 60_000, blockedUntil: 0 };
-    teamCodeFailures.set(ip, e);
-  }
-  e.count += 1;
-  if (e.count >= 20) {
-    e.blockedUntil = now + 60_000;
-    e.count = 0;
-    e.resetAt = e.blockedUntil;
-  }
-  if (teamCodeFailures.size > 1000) {
-    for (const [k, v] of teamCodeFailures)
-      if (v.blockedUntil <= now && v.resetAt <= now) teamCodeFailures.delete(k);
-  }
-}
-function teamRateLimitReply(res) {
-  json(res, 429, { ok: false, reason: 'team_rate_limited',
-    hint: '邀请码错误次数太多，先等一分钟再试（确认队长给的邀请码没填错）' });
-}
+// 邀请码猜测限速已迁 Rust core（policy::TeamCodeRateLimiter，
+// teamRoom 通道进程内计数）：sidecar 只按 socket 注入
+// remoteIp 并覆盖客户端同名字段，错码计数/封禁/429 都在
+// core。长轮询缓存直回不经 core，封禁中的本机 pull 若缓存
+// 有增量仍直回（远程 pull 不走缓存，口径不变）。
 async function teamLongPull(req, res, payload) {
   const code = String(payload.code || '');
   const since = Math.max(0, Math.trunc(+payload.since) || 0);
@@ -786,6 +739,9 @@ async function dispatchRoute(req, res, path, method, url) {
     if (typeof spec === 'function') payload = await spec({ req, url, q: url.searchParams, p });
     else if (spec === 'body') payload = { body: await bodyJson(req) };
     else if (spec === 'body?') payload = { body: await bodyJson(req) };
+    else if (spec === 'query') payload = Object.fromEntries(url.searchParams);
+    else if (spec === 'param+query')
+      payload = { ...Object.fromEntries(url.searchParams), [r.names[0]]: p[r.names[0]] };
     else if (typeof spec === 'string' && spec.startsWith('param')) {
       const key = r.names[0];
       payload = { [key]: p[key] };
@@ -793,28 +749,20 @@ async function dispatchRoute(req, res, path, method, url) {
     } else payload = {};
     if (r.op === 'team.pull') {
       payload.teamRemote = !isLoopbackRemote(req.socket.remoteAddress);
-      if (teamCodeRateLimited(req)) { teamRateLimitReply(res); return true; }
-      if (payload.wait > 0) {
-        const status = await teamLongPull(req, res, payload);
-        if (status === 404) noteTeamCodeFailure(req);
-        return true;
-      }
-      const out = await coreRoute(res, r.op, payload, r.opts);
-      if (out && out.ok === false
-        && /房间不存在|邀请码不对/.test(out.hint || ''))
-        noteTeamCodeFailure(req);
+      payload.remoteIp = req.socket.remoteAddress || '';
+      if (payload.wait > 0) { await teamLongPull(req, res, payload); return true; }
+      await coreRoute(res, r.op, payload, r.opts);
       return true;
     }
     if (r.op === 'team.push' || r.op === 'team.join') {
-      if (teamCodeRateLimited(req)) { teamRateLimitReply(res); return true; }
-      // teamRemote 真值由来源 IP 定，覆盖客户端同名字段：
-      // 远程 push 的成员/白名单权限在 core 按此标记把关
-      if (r.op === 'team.push' && isPlainObj(payload.body))
-        payload.body.teamRemote = !isLoopbackRemote(req.socket.remoteAddress);
+      // teamRemote/remoteIp 真值由来源 IP 定，覆盖客户端同
+      // 名字段：远程 push 权限与邀请码限速都在 core 按此把关
+      if (isPlainObj(payload.body)) {
+        payload.body.remoteIp = req.socket.remoteAddress || '';
+        if (r.op === 'team.push')
+          payload.body.teamRemote = !isLoopbackRemote(req.socket.remoteAddress);
+      }
       const out = await coreRoute(res, r.op, payload, r.opts);
-      if (out && out.ok === false
-        && /房间不存在|邀请码不对/.test(out.hint || ''))
-        noteTeamCodeFailure(req);
       if (out && out.ok !== false) {
         const code = String(payload.body?.code || '');
         if (r.op === 'team.push' && typeof out.seq === 'number' && !out.deduped) {

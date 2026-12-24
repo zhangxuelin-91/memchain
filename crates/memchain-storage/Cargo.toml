@@ -9,3 +9,6 @@ description = "忆链 MemChain 存储层：rusqlite（bundled SQLite）读写现
 # bundled：SQLite C 源码随 crate 编译，不依赖系统 libsqlite3，
 # Windows 打包与本机/CI 行为一致；数据文件格式与 sidecar node:sqlite 现库兼容。
 rusqlite = { version = "0.32", features = ["bundled"] }
+# SLC 预算分层/降级纯逻辑真值（零依赖 crate，无环）：storage
+# 负责全库取数与落库，core 提炼/rebalance 经本层接线。
+memchain-memory = { path = "../memchain-memory" }

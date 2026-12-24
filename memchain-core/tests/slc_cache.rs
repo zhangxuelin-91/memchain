@@ -78,7 +78,8 @@ fn slc_layering_prefetch_injection_latency_restart() {
     let mut core = Core::spawn(tmp.path(), Ctx::Sidecar);
     let mut mirror = StateMirror { sessions: vec![] };
 
-    // 1) L1/L2/L3 分层：新近=L1，历史增长后旧节点渐远降级
+    // 1) 预算感知分层（0.4.7）：1M 全库预算下小节点全保 L1 原文，
+    // 不再同会话固定数量把旧节点压进 L3
     core.op_body(
         "sessions.create",
         json!({ "id": "s-layer", "title": "layer" }),
@@ -89,7 +90,7 @@ fn slc_layering_prefetch_injection_latency_restart() {
     }
     core.op_body("memory.extractSession", json!({ "sessionId": "s-layer" }));
     let nodes = nodes_of(&mut core, "s-layer");
-    assert_layers(&nodes, 4, 8, 8, "1a 20条分层 L1=4/L2=8/L3=8");
+    assert_layers(&nodes, 20, 0, 0, "1a 20条小节点 1M预算全L1");
     let former_newest = nodes.last().unwrap()["id"].as_str().unwrap().to_string();
     for i in 20..40 {
         core.call(json!({ "op": "messages.post", "sessionId": "s-layer",
@@ -97,27 +98,18 @@ fn slc_layering_prefetch_injection_latency_restart() {
     }
     core.op_body("memory.extractSession", json!({ "sessionId": "s-layer" }));
     let nodes = nodes_of(&mut core, "s-layer");
-    assert_layers(
-        &nodes,
-        4,
-        8,
-        28,
-        "1b 40条分层 L1=4/L2=8/L3=28（旧节点降级）",
-    );
+    assert_layers(&nodes, 40, 0, 0, "1b 40条仍全L1（预算绰绰有余不降级）");
     assert_eq!(
         nodes
             .iter()
             .find(|n| n["id"] == former_newest.as_str())
             .unwrap()["layer"],
-        "L3",
-        "1b 昔日最新节点降到 L3"
+        "L1",
+        "1b 昔日最新节点预算内仍保L1原文"
     );
     assert!(
-        nodes[nodes.len() - 4..].iter().all(|n| n["layer"] == "L1")
-            && nodes[nodes.len() - 12..nodes.len() - 4]
-                .iter()
-                .all(|n| n["layer"] == "L2"),
-        "1c 最新4=L1 次新8=L2: {:?}",
+        nodes.iter().all(|n| n["layer"] == "L1"),
+        "1c 全节点L1: {:?}",
         nodes[nodes.len() - 12..]
             .iter()
             .map(|n| &n["layer"])
@@ -352,7 +344,7 @@ fn slc_layering_prefetch_injection_latency_restart() {
         .collect();
     bodies.sort();
     assert_eq!(nodes.len(), 40, "6b 重建节点数");
-    assert_layers(&nodes, 4, 8, 28, "6b 删节点后从消息事件流重建分层");
+    assert_layers(&nodes, 40, 0, 0, "6b 删节点后从消息事件流重建分层（预算全L1）");
     assert_eq!(bodies, layer_bodies_before, "6b 重建正文一致");
 }
 
@@ -411,10 +403,11 @@ fn slc_rebalance_phase_order() {
         .body;
     assert!(
         reb["tokensBefore"] == 1535
-            && phases(&reb) == vec![1; 8]
-            && reb["moved"]["ragCleared"] == 8
-            && reb["satisfied"] == true,
-        "3a 预算1535→1400 只清RAG（相位1×8）: before={} after={} phases={:?} moved={}",
+            && phases(&reb) == [vec![1; 10], vec![2; 2]].concat()
+            && reb["moved"]["ragCleared"] == 10
+            && reb["satisfied"] == true
+            && reb["reachedTarget"] == true,
+        "3a 预算1400目标水位1260 清RAG后压L1（相位1×10+2×2）: before={} after={} phases={:?} moved={}",
         reb["tokensBefore"],
         reb["tokensAfter"],
         phases(&reb),
@@ -430,14 +423,14 @@ fn slc_rebalance_phase_order() {
         .filter(|n| n["id"].as_str().unwrap().starts_with("tagl1-"))
         .collect();
     assert!(
-        phases(&reb) == vec![1, 1, 2, 2, 2, 2, 2]
-            && tagl1[..5].iter().all(|n| n["layer"] == "L2")
-            && tagl1[5..].iter().all(|n| n["layer"] == "L1")
+        phases(&reb) == vec![2; 5]
+            && tagl1[..7].iter().all(|n| n["layer"] == "L2")
+            && tagl1[7..].iter().all(|n| n["layer"] == "L1")
             && rn
                 .iter()
                 .filter(|n| n["id"].as_str().unwrap().starts_with("tagl2-"))
                 .all(|n| n["layer"] == "L2"),
-        "3b →1000 清完RAG后L1远端压L2（相位1×2+2×5，不动L2）: after={} phases={:?}",
+        "3b →1000目标900 L1远端压L2（相位2×5，不动原L2）: after={} phases={:?}",
         reb["tokensAfter"],
         phases(&reb)
     );
@@ -446,8 +439,8 @@ fn slc_rebalance_phase_order() {
         .op_body("memory.rebalance", json!({ "budgetTokens": 500 }))
         .body;
     assert!(
-        phases(&reb) == vec![2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3] && reb["satisfied"] == true,
-        "3c →500 压完L1才压L2（相位2×5+3×6）: after={} phases={:?} moved={}",
+        phases(&reb) == [vec![2; 3], vec![3; 9]].concat() && reb["satisfied"] == true,
+        "3c →500目标450 压完L1才压L2（相位2×3+3×9）: after={} phases={:?} moved={}",
         reb["tokensAfter"],
         phases(&reb),
         reb["moved"]
@@ -470,10 +463,10 @@ fn slc_rebalance_phase_order() {
         .op_body("memory.rebalance", json!({ "budgetTokens": 500 }))
         .body;
     let ph = phases(&reb);
-    let expect: Vec<i64> = [vec![1; 10], vec![2; 10], vec![3; 6]].concat();
+    let expect: Vec<i64> = [vec![1; 10], vec![2; 10], vec![3; 9]].concat();
     assert!(
         ph.windows(2).all(|w| w[1] >= w[0]) && ph == expect,
-        "3e 单次收紧1535→500 相位单调（1×10→2×10→3×6）: before={} after={} phases={ph:?}",
+        "3e 单次收紧1535→500目标450 相位单调（1×10→2×10→3×9）: before={} after={} phases={ph:?}",
         reb["tokensBefore"],
         reb["tokensAfter"]
     );

@@ -155,6 +155,9 @@ fn physical_name_rank(name: &str) -> u8 {
 /// IP 数值（全序确定，sidecar 镜像同键同序）。同一 IP 多块
 /// 网卡重复出现只留排序最靠前那条（名字最可信）。
 pub fn rank_lan_addresses(entries: &[LanInterfaceAddr], port: u16) -> Vec<LanAddress> {
+    // 端口 0 拼出的 url 成员必然连不上：调用方没拿到实际
+    // 监听端口时回退默认端口，与 normalize 口径一致。
+    let port = if port == 0 { DEFAULT_CAPTAIN_PORT } else { port };
     let mut ranked: Vec<((u8, u8, u8, String, u32), LanAddress)> = Vec::new();
     for e in entries {
         if e.internal || !(e.family == "IPv4" || e.family == "4") {
@@ -251,6 +254,24 @@ pub fn normalize_captain_url(input: &str) -> Option<String> {
             || !host
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_'))
+        {
+            return None;
+        }
+        // 主机名标签校验：空标签（".."、".pc"、"pc."）、
+        // 标签首尾连字符都是填错的地址，放行只会让成员
+        // 拿着连不上的地址反复重试；纯数字+点的主机按
+        // IPv4 严格解析（"999.1.1.1"、"192.168.1" 不是
+        // 合法队长地址，不猜 inet_aton 的宽松口径）。
+        let host = host.trim_end_matches('.');
+        if host.is_empty()
+            || host
+                .split('.')
+                .any(|label| label.is_empty() || label.starts_with('-') || label.ends_with('-'))
+        {
+            return None;
+        }
+        if host.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+            && parse_ipv4(host).is_none()
         {
             return None;
         }
@@ -376,6 +397,11 @@ mod tests {
         assert_eq!(ranked[0].name, "WLAN");
         assert_eq!(ranked[0].url, "http://192.168.1.5:18090");
         assert!(rank_lan_addresses(&[], 17890).is_empty());
+        // 端口 0 回退默认端口，不拼连不上的 :0
+        assert_eq!(
+            rank_lan_addresses(&entries, 0)[0].url,
+            "http://192.168.1.5:17890"
+        );
     }
 
     #[test]
@@ -432,6 +458,15 @@ mod tests {
             ("192.168.1.5:abc", None),
             ("http://:17890", None), // 没主机
             ("::1", None),           // 裸 IPv6 无方括号
+            ("999.168.1.5:17890", None), // 数字主机不是合法 IPv4
+            ("192.168.1:17890", None),   // 三段数字不猜
+            ("..:17890", None),          // 空标签
+            (".captain-pc:17890", None),
+            ("-captain-:17890", None), // 标签首尾连字符
+            (
+                "captain-pc.:17890",
+                Some("http://captain-pc:17890"), // FQDN 尾点规范化
+            ),
         ];
         for (input, want) in cases {
             assert_eq!(

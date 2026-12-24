@@ -540,7 +540,7 @@ impl Room {
             return Err(TeamError::EmptyMemberId);
         }
         let reconnected = if let Some(m) = self.members.get_mut(member_id) {
-            m.last_seen = now;
+            m.last_seen = m.last_seen.max(now);
             true
         } else {
             self.members.insert(
@@ -590,7 +590,9 @@ impl Room {
     pub fn heartbeat(&mut self, member_id: &str, now: u64) -> TeamResult<()> {
         match self.members.get_mut(member_id) {
             Some(m) => {
-                m.last_seen = now;
+                // 单调不回退：时钟回拨时旧心跳覆盖会让在线
+                // 成员被误判掉线（在线标识闪烁/误接管）。
+                m.last_seen = m.last_seen.max(now);
                 Ok(())
             }
             None => Err(TeamError::NotMember),
@@ -648,10 +650,15 @@ impl Room {
         self.require_member(member_id)?;
         self.heartbeat(member_id, now)?;
         let earliest = self.events.first().map(|e| e.seq);
-        let truncated = match earliest {
-            Some(first) => since + 1 < first,
-            None => since < self.seq,
-        };
+        // since 超过房间 seq（队长重启/换房序号重置）同样
+        // 标 truncated：原实现只查窗口下界，重置后 pull
+        // 回空增量+truncated=false，成员把空增量当已最新、
+        // 永远停在旧状态（rooms::pull 已修同款，这里补齐）。
+        let truncated = since > self.seq
+            || match earliest {
+                Some(first) => since + 1 < first,
+                None => since < self.seq,
+            };
         Ok(PullOutcome {
             seq: self.seq,
             members: self.member_ids(),
@@ -1002,6 +1009,21 @@ mod room_tests {
         let pull = room.pull("m1", 1, 9_999).unwrap();
         assert!(pull.truncated);
         assert_eq!(pull.events.len(), MAX_EVENTS);
+        // since 超过房间 seq（序号重置）：空增量必须标
+        // truncated，不能让成员误以为已最新
+        let seq_now = room.seq();
+        let pull = room.pull("m1", seq_now + 100, 9_999).unwrap();
+        assert!(pull.events.is_empty() && pull.truncated);
+        // 心跳时钟回拨不把在线成员打成掉线
+        room.heartbeat("m1", 50_000).unwrap();
+        room.heartbeat("m1", 40_000).unwrap();
+        assert!(
+            room.members(50_000, DEFAULT_STALE_MS)
+                .iter()
+                .find(|v| v.id == "m1")
+                .unwrap()
+                .online
+        );
     }
 
     #[test]

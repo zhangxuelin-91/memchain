@@ -99,7 +99,7 @@ fn console_cairn_ui() {
           stars:document.querySelectorAll('#graphWrap .tnode-star').length,
           gnodes:document.querySelectorAll('#graphWrap .tnode').length,
           composer:!!document.querySelector('#graphWrap .graph-composer'),
-          modelOpts:[...document.querySelectorAll('#graphWrap .graph-composer select option')].map(o=>o.value),
+          modelOpts:[],
           actions:[...document.querySelectorAll('#graphBar button')].map(b=>b.textContent.trim())})"#,
     );
     let tabs: Vec<&str> = info["tabs"]
@@ -132,22 +132,42 @@ fn console_cairn_ui() {
         info["breakNodes"].as_u64().unwrap_or(0) >= 1 && info["stars"].as_u64().unwrap_or(0) >= 1,
         "突破节点★突出: {info}"
     );
-    let model_opts: Vec<&str> = info["modelOpts"]
+    // 模型选择是自绘 McSelect（0.3.81 起无原生 select）：
+    // 点开下拉读 .mc-opt 文案，mock 模型须在列（意图不变）
+    cdp.eval(
+        "document.querySelector('#graphWrap .graph-composer .mc-select').click();'open-model'",
+    );
+    assert!(
+        cdp.wait_for("document.querySelectorAll('.mc-opt').length>=2", 5_000),
+        "等待出现：模型下拉选项"
+    );
+    let model_opts = cdp.eval_json(
+        "JSON.stringify([...document.querySelectorAll('.mc-opt')].map(o=>o.textContent.trim()))",
+    );
+    let model_opts: Vec<&str> = model_opts
         .as_array()
         .unwrap()
         .iter()
         .filter_map(Value::as_str)
         .collect();
     assert!(
-        info["composer"] == json!(true) && model_opts.contains(&"mock / mock-1"),
+        info["composer"] == json!(true)
+            && model_opts.iter().any(|o| o.contains("mock-1")),
         "底部模型选择+语义修改框: {model_opts:?}"
     );
+    cdp.eval("document.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}));'esc-model'");
+    cdp.wait_for("document.querySelectorAll('.mc-opt').length===0", 5_000);
 
     // 单击图谱节点 -> Detail 随变（树形 DOM 序≠后端序，按标题定位）
     let click_node = |cdp: &mut Cdp, i: usize| {
         let kw = ["3500", "缓存", "陈晓峰"][i];
-        cdp.click_el(&format!(
-            "[...document.querySelectorAll('#graphWrap .tnode')].find(el=>el.title.includes('{kw}'))"
+        // 节点卡 tabIndex=0：聚焦+Enter 是真实键盘选中路径
+        // （画布坐标点击在入场适配动画中坐标漂移、点不中）
+        cdp.eval(&format!(
+            "(()=>{{const e=[...document.querySelectorAll('#graphWrap .tnode')]\
+             .find(el=>el.title.includes('{kw}'));e.focus();\
+             e.dispatchEvent(new KeyboardEvent('keydown',\
+             {{key:'Enter',bubbles:true}}));return 'sel'}})()"
         ));
         sleep_ms(400);
     };
@@ -159,6 +179,10 @@ fn console_cairn_ui() {
         )
     };
     click_node(&mut cdp, 0);
+    cdp.wait_for(
+        "(document.querySelector('.detail-card textarea')?.value||'').includes('3500')",
+        5_000,
+    );
     let mem = detail(&mut cdp);
     assert!(
         mem["body"].as_str().unwrap_or("").contains("3500"),
@@ -193,10 +217,16 @@ fn console_cairn_ui() {
         "Detail 改记忆同步后端: {bn}"
     );
 
-    // 底部语义修改（本地规则档：模型选「本地规则」空值）
+    // 底部语义修改（本地规则档：自绘下拉选「本地规则」）
+    cdp.eval(
+        "document.querySelector('#graphWrap .graph-composer .mc-select').click();'open-model2'",
+    );
+    cdp.wait_for("document.querySelectorAll('.mc-opt').length>=2", 5_000);
+    cdp.eval(
+        "[...document.querySelectorAll('.mc-opt')].find(o=>o.textContent.includes('本地规则')).click();'local'",
+    );
     cdp.eval(&format!(
         "const box=document.querySelector('#graphWrap .graph-composer');\
-         ({SET_VAL})(box.querySelector('select'),'');\
          ({SET_VAL})(box.querySelector('input'),'把4200元改成5000元');'fill'"
     ));
     sleep_ms(200);
@@ -240,11 +270,17 @@ fn console_cairn_ui() {
     // 移动端
     cdp.emulate_dsf(390, 844, true, 2);
     sleep_ms(600);
+    // 视口切换后控制台可能收起：点记忆页签重新打开再量
+    cdp.eval("document.querySelector('[data-tab=\"memory\"]')?.click();'mem-tab'");
+    cdp.wait_for(
+        "[...document.querySelectorAll('.graph-composer')].some(e=>e.getBoundingClientRect().width>0)",
+        5_000,
+    );
     let mob = cdp.eval_json(
-        r#"JSON.stringify({composer:!!document.querySelector('#graphWrap .graph-composer'),
-          cw:document.querySelector('#graphWrap .graph-composer')?.getBoundingClientRect().width||0,
+        r#"JSON.stringify({composer:[...document.querySelectorAll('.graph-composer')].some(e=>e.getBoundingClientRect().width>0),
+          cw:Math.max(0,...[...document.querySelectorAll('.graph-composer')].map(e=>e.getBoundingClientRect().width)),
           vw:innerWidth,memTab:!!document.querySelector('[data-tab="memory"]'),
-          graph:!!document.querySelector('#graphWrap')})"#,
+          graph:!!document.querySelector('#graphWrap'),})"#,
     );
     assert!(
         mob["graph"] == json!(true)

@@ -6,6 +6,71 @@ import type { TeamEvent, TeamSnapshot } from './types';
 
 export const CAPTAIN_ID = 'captain';
 
+/** 邀请码校验（Rust memchain-team is_valid_code 同口径：
+ * 6 位数字且 100000..=999999，转让接任广播用）。 */
+export function isValidTeamCode(code: string): boolean {
+  return /^\d{6}$/.test(code) && Number(code) >= 100000;
+}
+
+/** 队长机地址规范化（Rust lan::normalize_captain_url 同规则
+ * 镜像，api.ts normalizeCaptainUrl 同一份规则）：补 scheme/
+ * 默认端口、剥路径、主机名标签与纯数字主机 IPv4 严格校验。
+ * 转让接任广播在归约层用它校验+规范化，畸形地址不迁移全队。 */
+export function normalizeCaptainUrl(input: string): string | null {
+  const t = input.trim();
+  if (!t || /\s/.test(t)) return null;
+  let scheme = 'http';
+  let rest = t;
+  const schemeAt = t.indexOf('://');
+  if (schemeAt >= 0) {
+    scheme = t.slice(0, schemeAt).toLowerCase();
+    if (scheme !== 'http' && scheme !== 'https') return null;
+    rest = t.slice(schemeAt + 3);
+  }
+  const authority = rest.split(/[/?#]/)[0];
+  if (!authority || authority.includes('@')) return null;
+  let host: string;
+  let portStr: string | undefined;
+  if (authority.startsWith('[')) {
+    const close = authority.indexOf(']');
+    if (close < 0) return null;
+    const inside = authority.slice(1, close);
+    if (!inside || !/^[0-9a-fA-F:.]+$/.test(inside)) return null;
+    const tail = authority.slice(close + 1);
+    if (tail === '') portStr = undefined;
+    else if (tail.startsWith(':')) portStr = tail.slice(1);
+    else return null;
+    host = `[${inside.toLowerCase()}]`;
+  } else {
+    const colon = authority.indexOf(':');
+    const rawHost = colon >= 0 ? authority.slice(0, colon) : authority;
+    portStr = colon >= 0 ? authority.slice(colon + 1) : undefined;
+    if (portStr !== undefined && portStr.includes(':')) return null;
+    if (!rawHost || !/^[A-Za-z0-9._-]+$/.test(rawHost)) return null;
+    const trimmed = rawHost.replace(/\.+$/, '');
+    if (!trimmed || trimmed.split('.').some(
+      (label) => !label || label.startsWith('-') || label.endsWith('-'),
+    )) return null;
+    if (/^[0-9.]+$/.test(trimmed)) {
+      const parts = trimmed.split('.');
+      const ok = parts.length === 4 && parts.every((part) =>
+        part.length >= 1 && part.length <= 3
+        && !(part.length > 1 && part.startsWith('0'))
+        && Number(part) <= 255);
+      if (!ok) return null;
+    }
+    host = trimmed.toLowerCase();
+  }
+  let port: number | null = null;
+  if (portStr !== undefined && portStr !== '') {
+    if (!/^\d+$/.test(portStr)) return null;
+    port = Number(portStr);
+    if (port < 1 || port > 65535) return null;
+  }
+  if (port === null && scheme === 'http') port = 17890;
+  return port === null ? `${scheme}://${host}` : `${scheme}://${host}:${port}`;
+}
+
 export interface TeamProfile {
   name: string;
   /** 当前所用模型 slot，空=未选 */
@@ -108,6 +173,11 @@ export function reduceTeamEvents(events: TeamEvent[]): TeamCollabState {
   };
   const taskById = new Map<string, TeamTask>();
   const chatIds = new Set<string>();
+  // 目标是不是房间里真实存在的人（Rust is_known_member 同
+  // 口径）：join 名单在册，或有未被 leave/kick 置零的心跳
+  // 资料（join 事件会被窗口裁掉，老成员靠资料认人）。
+  const isKnownMember = (id: string): boolean =>
+    st.members.includes(id) || (st.profiles[id]?.at ?? 0) > 0;
   let prevSeq = -1;
   for (const ev of sorted) {
     if (ev.seq === prevSeq) continue;
@@ -134,8 +204,11 @@ export function reduceTeamEvents(events: TeamEvent[]): TeamCollabState {
         const text = str(p.text);
         if (!text || !from) break;
         const id = str(p.id) || `seq-${ev.seq}`;
-        if (chatIds.has(id)) break;
-        chatIds.add(id);
+        // 重发对账按 (发送者, clientEventId) 去重（同 Rust）：
+        // 只按 id 时两名队员撞 id 后到的一条会被静默吞掉
+        const dedupKey = `${from}\0${id}`;
+        if (chatIds.has(dedupKey)) break;
+        chatIds.add(dedupKey);
         st.chat.push({ seq: ev.seq, id, from, text, at });
         break;
       }
@@ -169,10 +242,16 @@ export function reduceTeamEvents(events: TeamEvent[]): TeamCollabState {
         if (!['todo', 'doing', 'done'].includes(status)) break;
         const t = taskById.get(str(p.taskId));
         // 未指派任务队员改状态即认领，之后只有认领者/队长
-        // 能再改（防两人同时开工、状态被反复翻）。同 Rust 口径。
+        // 能再改（防两人同时开工、状态被反复翻）；指派人已
+        // 不在房间（退出/被踢/名单过期）时同样可认领，不锁
+        // 在幽灵名下；指派人只是离线但仍在册时不开放认领，
+        // 防抢活（离线接管走队长 takeover/reassign）。
+        // 认领者须是房里真实成员。同 Rust 口径。
+        const claimable = !!t && (!t.assignee
+          || (t.assignee !== CAPTAIN_ID && !isKnownMember(t.assignee)));
         if (t && (from === CAPTAIN_ID || t.assignee === from)) {
           t.status = status;
-        } else if (t && !t.assignee && from) {
+        } else if (t && claimable && isKnownMember(from)) {
           t.assignee = from;
           t.status = status;
         }
@@ -193,17 +272,27 @@ export function reduceTeamEvents(events: TeamEvent[]): TeamCollabState {
         if (snap) st.memberSnapshots[from] = snap;
         break;
       }
-      case 'transfer':
-        if (from === CAPTAIN_ID && str(p.toMemberId)) {
-          st.pendingTransfer = { toMemberId: str(p.toMemberId), seq: ev.seq };
+      case 'transfer': {
+        // 目标必须是房里真实成员（同 Rust）：指名已退出/被踢
+        // 的人或队长自己时 pending 永远等不到接任
+        const to = str(p.toMemberId);
+        if (from === CAPTAIN_ID && to && to !== CAPTAIN_ID
+          && isKnownMember(to)) {
+          st.pendingTransfer = { toMemberId: to, seq: ev.seq };
         }
         break;
+      }
       case 'transfer-accept': {
         const fromId = str(p.fromMemberId);
         const designated = st.pendingTransfer?.toMemberId === from;
-        if (designated && fromId === from && str(p.captainUrl) && str(p.code)) {
+        // 地址/邀请码按加入口径校验并规范化（同 Rust）：全队
+        // 会自动切到这个地址，畸形 url 或非 6 位码会把全队
+        // 带进连不上的房间且无路可退
+        const captainUrl = normalizeCaptainUrl(str(p.captainUrl));
+        if (designated && fromId === from && isKnownMember(from)
+          && captainUrl && isValidTeamCode(str(p.code))) {
           st.transferAccept = {
-            fromMemberId: fromId, captainUrl: str(p.captainUrl),
+            fromMemberId: fromId, captainUrl,
             code: str(p.code), seq: ev.seq,
           };
           st.pendingTransfer = null;
@@ -214,7 +303,13 @@ export function reduceTeamEvents(events: TeamEvent[]): TeamCollabState {
         if (from) st.ready[from] = p.ready !== false;
         break;
       case 'dissolve':
-        if (from === CAPTAIN_ID) st.dissolved = true;
+        if (from === CAPTAIN_ID) {
+          st.dissolved = true;
+          // 解散即清准备态与待转让（同 Rust）：不清重开后
+          // 误显全员已准备、旧接任广播突然迁移全队
+          st.ready = {};
+          st.pendingTransfer = null;
+        }
         break;
       case 'reopen':
         if (from === CAPTAIN_ID) st.dissolved = false;
@@ -225,9 +320,10 @@ export function reduceTeamEvents(events: TeamEvent[]): TeamCollabState {
       case 'takeover': {
         if (from !== CAPTAIN_ID) break;
         const task = taskById.get(str(p.taskId));
-        if (task) {
+        // 已完成任务不接管（同 Rust）：照改 assignee 会抹掉
+        // 完成者归属
+        if (task && task.status !== 'done') {
           task.assignee = CAPTAIN_ID;
-          // 已完成任务接管不复活
         }
         break;
       }
@@ -238,7 +334,7 @@ export function reduceTeamEvents(events: TeamEvent[]): TeamCollabState {
         const task = taskById.get(str(p.taskId));
         const to = str(p.assignee);
         if (task && task.status !== 'done'
-          && (to === CAPTAIN_ID || st.members.includes(to))) {
+          && (to === CAPTAIN_ID || isKnownMember(to))) {
           task.assignee = to;
         }
         break;
@@ -246,6 +342,13 @@ export function reduceTeamEvents(events: TeamEvent[]): TeamCollabState {
       case 'leave': {
         st.members = st.members.filter((m) => m !== from);
         delete st.ready[from];
+        // 资料保留昵称但心跳置零立即离线（同 Rust）：不置零
+        // 退出者绿点还亮 35 秒、接管按钮被「在线」挡住；
+        // 待转让目标退出作废，防重入凭旧指名接任
+        if (st.profiles[from]) st.profiles[from].at = 0;
+        if (st.pendingTransfer?.toMemberId === from) {
+          st.pendingTransfer = null;
+        }
         break;
       }
       case 'kick': {
@@ -253,6 +356,10 @@ export function reduceTeamEvents(events: TeamEvent[]): TeamCollabState {
         const who = str(p.memberId);
         st.members = st.members.filter((m) => m !== who);
         delete st.ready[who];
+        if (st.profiles[who]) st.profiles[who].at = 0;
+        if (st.pendingTransfer?.toMemberId === who) {
+          st.pendingTransfer = null;
+        }
         break;
       }
       default:

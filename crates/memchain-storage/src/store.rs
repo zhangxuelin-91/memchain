@@ -1087,6 +1087,83 @@ impl Store {
         Ok(gone)
     }
 
+    /// 全库节点转记忆引擎节点（SLC 计划输入；score i64→f64，
+    /// 其余字段原样，层级字符串不预清洗——未知层级由计划层
+    /// 按 L3 计占用并在落库时纠正）。
+    fn memory_nodes(&self) -> Result<Vec<memchain_memory::Node>> {
+        Ok(self
+            .list_nodes_oldest_first()?
+            .into_iter()
+            .map(|n| memchain_memory::Node {
+                id: n.id,
+                session_id: n.session_id,
+                title: n.title,
+                body: n.body,
+                kind: n.kind,
+                tags: n.tags,
+                sem_keys: n.sem_keys,
+                score: n.score as f64,
+                layer: n.layer,
+                parent: n.parent,
+                created: n.created,
+            })
+            .collect())
+    }
+
+    /// 提炼后全库预算感知重分层（1M 全库口径，替代旧同会话
+    /// 固定数量 rank<4/12）：计划真值在 memchain-memory
+    /// `plan_budget_layers`，本层全库取数、只把变化行整批
+    /// 单事务落库。幂等：无变化时零写库。
+    pub fn apply_slc_budget_layers(
+        &self,
+        config: &memchain_memory::SlcBudgetConfig,
+    ) -> Result<memchain_memory::SlcLayerPlan> {
+        let nodes = self.memory_nodes()?;
+        let plan = memchain_memory::plan_budget_layers(&nodes, config);
+        let changes: Vec<(String, Layer)> = plan
+            .assignments
+            .iter()
+            .filter(|a| a.from != Some(a.to))
+            .map(|a| (a.id.clone(), Layer::from(a.to)))
+            .collect();
+        if !changes.is_empty() {
+            self.set_node_layers(&changes)?;
+        }
+        Ok(plan)
+    }
+
+    /// SLC 超预算降级回收（rebalance 本体）：三相位计划真值在
+    /// memchain-memory `plan_slc_demotion`（清 RAG→TAG L1 压
+    /// L2→原 L2 压 L3，降到目标水位即停、永不删节点），本层
+    /// 全库取数并整批落库。未超预算零动作零写库。
+    pub fn rebalance_slc(
+        &self,
+        config: &memchain_memory::SlcBudgetConfig,
+    ) -> Result<memchain_memory::SlcDemotionPlan> {
+        let nodes = self.memory_nodes()?;
+        let plan = memchain_memory::plan_slc_demotion(&nodes, config);
+        if !plan.actions.is_empty() {
+            let layers: Vec<(String, Layer)> = plan
+                .actions
+                .iter()
+                .map(|a| (a.id.clone(), Layer::from(a.to)))
+                .collect();
+            self.set_node_layers(&layers)?;
+        }
+        Ok(plan)
+    }
+
+    /// SLC 压力评估（自动触发 rebalance 判据）：全库占用对
+    /// 预算的利用率与是否超压，`/api/memory/slc` 与提炼后
+    /// 自检共用同一口径。
+    pub fn slc_pressure(
+        &self,
+        budget_tokens: u64,
+    ) -> Result<memchain_memory::SlcPressure> {
+        let nodes = self.memory_nodes()?;
+        Ok(memchain_memory::assess_slc_pressure(&nodes, budget_tokens))
+    }
+
     /// SLC 分层统计（sidecar `/api/memory/slc` 的 layers 取数；
     /// 历史 NULL layer 按 L1 计，与节点读取口径一致）。
     pub fn layer_stats(&self) -> Result<Vec<LayerStat>> {
@@ -1574,6 +1651,50 @@ mod tests {
             created,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn slc_budget_layers_rebalance_and_pressure_wired() {
+        // 0.4.7 接线：提炼后全库 1M 预算分层（跨会话一起算，
+        // 不再同会话固定数量）、幂等重跑零变更、超压三相位
+        // 降级落库、压力评估同口径。
+        let store = Store::open_in_memory().unwrap();
+        for i in 0..30 {
+            let sess = if i % 2 == 0 { "s1" } else { "s2" };
+            let mut n = node(&format!("n{i}"), sess, &"字".repeat(400), 100 + i);
+            n.layer = "L3".to_string();
+            n.score = 60;
+            if i % 3 == 0 {
+                n.kind = "TAG 关键点".to_string();
+            }
+            store.insert_node(&n).unwrap();
+        }
+        let cfg = memchain_memory::SlcBudgetConfig::default();
+        let plan = store.apply_slc_budget_layers(&cfg).unwrap();
+        assert_eq!(plan.l1_count, 30, "1M 全库预算小节点全保 L1：{plan:?}");
+        assert_eq!(plan.changed, 30);
+        assert!(store
+            .list_nodes_oldest_first()
+            .unwrap()
+            .iter()
+            .all(|n| n.layer == "L1"));
+        let again = store.apply_slc_budget_layers(&cfg).unwrap();
+        assert_eq!(again.changed, 0, "幂等不翻层");
+        let pressure = store.slc_pressure(1_000_000).unwrap();
+        assert!(!pressure.should_rebalance);
+        assert_eq!(pressure.tokens, plan.tokens_after);
+        // 预算收紧到 3000：占用 12000 超压，降级到目标水位内
+        let tight = memchain_memory::SlcBudgetConfig::with_budget(3_000);
+        assert!(store.slc_pressure(3_000).unwrap().should_rebalance);
+        let dem = store.rebalance_slc(&tight).unwrap();
+        assert!(dem.satisfied && dem.reached_target, "{dem:?}");
+        assert!(!dem.actions.is_empty());
+        assert_eq!(dem.actions[0].phase, 1, "先清 RAG");
+        let after = store.slc_pressure(3_000).unwrap();
+        assert_eq!(after.tokens, dem.tokens_after);
+        assert!(!after.should_rebalance);
+        // 节点一条不少（只改形态层级）
+        assert_eq!(store.list_nodes_oldest_first().unwrap().len(), 30);
     }
 
     #[test]

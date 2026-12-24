@@ -633,6 +633,7 @@ dependencies = [
 name = "memchain-storage"
 version = "0.1.0"
 dependencies = [
+ "memchain-memory",
  "rusqlite",
 ]
 
