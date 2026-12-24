@@ -6,6 +6,7 @@
   "installer": {
     "version": "0.3.82",
     "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.3.82/MemChain_0.3.82_x64-setup.exe",
-    "notes": "0.3.82 全量审计修复，全自动覆盖安装只需等待"
+    "sha256": "b3a808ffed5c076b8ebbe636a024cc516d474f671d54ddbd5b0e1a8c4c0d52d3",
+    "notes": "0.3.82 全量审计"
   }
 }
