@@ -6,6 +6,7 @@
   "installer": {
     "version": "0.3.79",
     "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.3.79/MemChain_0.3.79_x64-setup.exe",
-    "notes": "0.3.79 skill/mcp全盘检索+左侧选中+控制台网状"
+    "notes": "0.3.79 skill/mcp全盘检索+左侧选中+控制台网状",
+    "sha256": "3b9e89711c9d55034eb1da18125dc0eecb1d240c27a799cc03b86c0f9a4ef92b"
   }
 }
