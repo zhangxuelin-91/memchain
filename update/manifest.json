@@ -1,11 +1,11 @@
 {
-  "version": "0.4.14",
-  "packageUrl": "package-0.4.14.json",
-  "sha256": "a5609e0d2ee46e933794303bfd3886b5df133067e2b1eb51eef296f2948f2678",
-  "notes": "0.4.14 团队剪枝记忆主体预览70",
+  "version": "0.4.15",
+  "packageUrl": "package-0.4.15.json",
+  "sha256": "6aa528e315a16a43b855bd4bae2a03649d5531e83f01b596eb367447ee1b2b8c",
+  "notes": "0.4.15 团队交接记忆性能预览大包",
   "installer": {
-    "version": "0.4.14",
-    "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.4.14/MemChain_0.4.14_x64-setup.exe",
-    "notes": "0.4.14 团队记忆（含core需装新版）"
+    "version": "0.4.15",
+    "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.4.15/MemChain_0.4.15_x64-setup.exe",
+    "notes": "0.4.15 团队记忆（含core需装新版）"
   }
 }

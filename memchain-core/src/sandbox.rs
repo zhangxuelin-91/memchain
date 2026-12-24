@@ -259,6 +259,23 @@ impl Sandbox {
         Ok(HeadRead { bytes, total, truncated })
     }
 
+    /// 按偏移读一段（大 APK/ZIP 只拉尾部中央目录预览，
+    /// 不整包进内存）。len 上限由调用方钳制；offset 越界回空。
+    pub fn read_range(&self, path: &Path, offset: u64, len: u64) -> CoreResult<HeadRead> {
+        use std::io::{Read, Seek, SeekFrom};
+        let (p, total) = self.stat_file(path)?;
+        if offset >= total {
+            return Ok(HeadRead { bytes: Vec::new(), total, truncated: false });
+        }
+        let want = len.min(total - offset);
+        let mut f = fs::File::open(&p)?;
+        f.seek(SeekFrom::Start(offset))?;
+        let mut buf = Vec::with_capacity(want.min(1 << 20) as usize);
+        f.take(want).read_to_end(&mut buf)?;
+        let truncated = offset + (buf.len() as u64) < total;
+        Ok(HeadRead { bytes: buf, total, truncated })
+    }
+
     /// 读文件为 UTF-8 文本。
     pub fn read_file(&self, path: &Path) -> CoreResult<String> {
         let bytes = self.read_bytes(path)?;

@@ -3219,6 +3219,20 @@ pub(crate) fn handle_files_read(req: &Json) -> Json {
     // 路径仍走沙箱 resolve 权限判定，不绕档。空文件回空
     // contentBase64 + size 0，不误报读不了。
     let base64 = pick_str(req, &b, &["encoding"]).as_deref() == Some("base64");
+    // offset+len：大包中央目录等定点读（APK/ZIP tail 预览），
+    // 与 head 同走 base64 回读，len 钳 8MB。
+    let range: Option<(u64, u64)> = match (
+        pick_str(req, &b, &["offset"]),
+        pick_str(req, &b, &["len"]),
+    ) {
+        (Some(o), Some(l)) => match (o.trim().parse::<u64>(), l.trim().parse::<u64>()) {
+            (Ok(o), Ok(l)) if l > 0 => {
+                Some((o, l.min(memchain_core::sandbox::MAX_BASE64_BYTES)))
+            }
+            _ => return http_err(400, "offset/len 必须是正整数字节数"),
+        },
+        _ => None,
+    };
     let head: Option<u64> = match pick_str(req, &b, &["head"]) {
         None => None,
         Some(v) => match v.trim().parse::<u64>() {
@@ -3231,6 +3245,24 @@ pub(crate) fn handle_files_read(req: &Json) -> Json {
             Ok(v) => v,
             Err(e) => return e,
         };
+        if let Some((off, len)) = range {
+            return match sb.read_range(Path::new(&path), off, len) {
+                Ok(h) => http_ok(vec![
+                    ("path".into(), s(path.clone())),
+                    ("engine".into(), s("rust-core")),
+                    ("size".into(), n(h.total as i64)),
+                    ("offset".into(), n(off as i64)),
+                    ("returnedBytes".into(), n(h.bytes.len() as i64)),
+                    ("truncated".into(), Json::Bool(h.truncated)),
+                    ("encoding".into(), s("base64")),
+                    (
+                        "contentBase64".into(),
+                        s(memchain_model::b64::encode(&h.bytes)),
+                    ),
+                ]),
+                Err(e) => http_err(403, format!("文件读不了：{e}")),
+            };
+        }
         if let Some(max) = head {
             return match sb.read_head(Path::new(&path), max) {
                 Ok(h) if base64 => http_ok(vec![
@@ -4074,13 +4106,31 @@ pub(crate) fn handle_team_invite_dismiss(req: &Json) -> Json {
 
 /// 向好友直发邀请（本机操作）：core 代发到好友忆链收件箱，
 /// 目标/队长地址局域网校验在 remote::send_invite。
+/// 本机发现身份（GET /api/team/identity，局域网放行）：
+/// 直邀发送方在发房间码前核对目标机自报 id 与好友绑定
+/// id 是否一致（信标可伪造，见 remote::verify_peer_identity
+/// 的能力边界说明）。只回信标里本就公开的 id/port。
+pub(crate) fn handle_team_identity(_req: &Json) -> Json {
+    let service = memchain_team::discovery();
+    if !service.is_started() {
+        service.start(discovery_env_config());
+    }
+    let snap = service.snapshot(memchain_storage::now_ms().max(0) as u64);
+    http_ok(vec![
+        ("app".into(), s("memchain")),
+        ("id".into(), s(snap.self_id)),
+        ("port".into(), n(i64::from(snap.self_port))),
+    ])
+}
+
 pub(crate) fn handle_team_invite_send(req: &Json) -> Json {
     let b = body_of(req);
-    match memchain_team::remote::send_invite(
+    match memchain_team::remote::send_invite_verified(
         &pick_str_or_empty(req, &b, "toUrl"),
         &pick_str_or_empty(req, &b, "fromName"),
         &pick_str_or_empty(req, &b, "captainUrl"),
         &pick_str_or_empty(req, &b, "code"),
+        &pick_str_or_empty(req, &b, "expectedPeerId"),
     ) {
         Ok(d) => http_ok(vec![(
             "inviteId".into(),

@@ -18,18 +18,20 @@ export interface Deliverable {
 // 有路由（预览或元信息卡），有路由的必须能被提取，不再各写一份
 // 漂移（旧版 epub 被提取却走压缩包目录、doc/ppt 提取了却死路）。
 // tar.gz 是双扩展名，须排在 gz 前面先匹配。
-export const TEXT_EXTS = ['txt', 'log', 'json', 'xml', 'yaml', 'yml',
-  'toml', 'ini', 'css', 'js', 'mjs', 'ts', 'tsx', 'jsx', 'py', 'rs',
-  'go', 'java', 'c', 'h', 'cpp', 'sh', 'sql', 'vue', 'php', 'rb'];
+export const TEXT_EXTS = ['txt', 'log', 'json', 'jsonl', 'geojson', 'xml', 'yaml', 'yml',
+  'toml', 'ini', 'cfg', 'conf', 'env', 'css', 'scss', 'less', 'js', 'mjs', 'cjs', 'ts', 'tsx', 'jsx', 'py', 'rs',
+  'go', 'java', 'c', 'h', 'cpp', 'hpp', 'cs', 'kt', 'swift', 'dart', 'lua', 'ps1', 'bat', 'cmd',
+  'sh', 'bash', 'zsh', 'sql', 'vue', 'php', 'rb', 'pl', 'r', 'tex', 'diff', 'patch', 'ipynb',
+  'mdown', 'mkd', 'srt', 'vtt', 'ass'];
 export const IMG_EXTS = ['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp',
-  'svg', 'ico', 'avif'];
+  'svg', 'ico', 'avif', 'heic', 'heif', 'jfif', 'ppm', 'pgm'];
 // omni-doc-viewer 客户端渲染：pdf/docx/xlsx/xls/xlsm/ods/pptx/
 // csv/tsv/md/rtf/tif/tiff/epub（epub 走文档阅读，不再当压缩包
 // 列目录；tif 浏览器 <img> 解不了，走 doc 的 TIFF 引擎）。
-export const DOC_EXTS = ['pdf', 'docx', 'xlsx', 'xls', 'xlsm', 'ods',
-  'pptx', 'csv', 'tsv', 'md', 'markdown', 'rtf', 'tif', 'tiff', 'epub'];
-export const VIDEO_EXTS = ['mp4', 'webm', 'mov', 'm4v', 'mkv'];
-export const AUDIO_EXTS = ['mp3', 'wav', 'm4a', 'ogg', 'flac'];
+export const DOC_EXTS = ['pdf', 'docx', 'xlsx', 'xls', 'xlsm', 'xlsb', 'xltx', 'xltm', 'ods', 'fods',
+  'pptx', 'csv', 'tsv', 'md', 'markdown', 'rtf', 'tif', 'tiff', 'epub', 'odt', 'odp'];
+export const VIDEO_EXTS = ['mp4', 'webm', 'mov', 'm4v', 'mkv', 'ogv', 'avi', 'wmv', 'flv', '3gp', 'mpg', 'mpeg'];
+export const AUDIO_EXTS = ['mp3', 'wav', 'm4a', 'ogg', 'flac', 'aac', 'opus', 'wma', 'mid', 'midi'];
 export const FRAME_EXTS = ['html', 'htm'];
 // ZIP 家族中央目录预览（APK 本质 zip）
 export const ARCHIVE_EXTS = ['apk', 'zip', 'jar', 'war', 'ear', 'ipa',
@@ -37,8 +39,11 @@ export const ARCHIVE_EXTS = ['apk', 'zip', 'jar', 'war', 'ear', 'ipa',
 // 软件内看不了原文但必须出元信息卡（类型/大小/路径/下载/复制），
 // 不许点开只弹一句通知的死路：安装包、非 zip 压缩包、旧版
 // Office 二进制（doc/ppt omni 明确不支持）。
-export const META_EXTS = ['exe', 'msi', 'rar', '7z', 'gz', 'tgz',
-  'tar.gz', 'doc', 'ppt'];
+export const META_EXTS = ['exe', 'msi', 'rar', '7z', 'gz', 'tgz', 'tar', 'bz2', 'xz', 'zst',
+  'tar.gz', 'tar.bz2', 'tar.xz', 'doc', 'ppt', 'dmg', 'iso', 'img', 'psd', 'ai', 'sketch',
+  'stl', 'obj', 'glb', 'gltf', 'fbx', 'blend', 'mobi', 'azw3', 'ttf', 'otf', 'woff', 'woff2',
+  'sqlite', 'db', 'parquet', 'arrow', 'npy', 'npz', 'pkl', 'onnx', 'pt', 'pth', 'bin', 'dat',
+  'deb', 'rpm', 'appimage'];
 export const ALL_EXTS = [...META_EXTS, ...ARCHIVE_EXTS, ...DOC_EXTS,
   ...IMG_EXTS, ...VIDEO_EXTS, ...AUDIO_EXTS, ...FRAME_EXTS, ...TEXT_EXTS];
 const EXT = ALL_EXTS.map((e) => e.replace(/\./g, '\\.')).join('|');

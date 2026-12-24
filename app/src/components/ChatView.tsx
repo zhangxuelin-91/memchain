@@ -150,6 +150,14 @@ function MessageBody({ text, onAsk, busy, askEnabled = false,
       (o) => a.options.includes(o))]));
   const [picked, setPicked] = useState<Record<number, string[]>>(
     () => sanitize(historyAnswer?.picked ?? saved?.picked));
+  const asksSig = asks.map((a) => a.options.join('\u0001')).join('\u0002');
+  useEffect(() => {
+    setPicked((v) => {
+      const next = sanitize(v);
+      return JSON.stringify(next) === JSON.stringify(v) ? v : next;
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [asksSig]);
   const [custom, setCustom] = useState<Record<number, string>>(
     () => historyAnswer?.custom ?? saved?.custom ?? {});
   const [answered, setAnswered] = useState(
@@ -171,7 +179,7 @@ function MessageBody({ text, onAsk, busy, askEnabled = false,
     if (!ready || locked || busy || submitting) return;
     setSubmitting(true);
     try {
-      const msg = encodeAskAnswer(asks, picked, custom);
+      const msg = encodeAskAnswer(asks, picked, custom, identity);
       if (await onAsk?.(msg)) setAnswered(true);
     } finally { setSubmitting(false); }
   };
@@ -255,7 +263,24 @@ function loadAskSaved(key: string): AskSaved | null {
   try {
     const all = JSON.parse(localStorage.getItem(ASK_STORE_KEY) || '{}');
     const v = all?.[key];
-    return v && typeof v === 'object' ? v as AskSaved : null;
+    if (!v || typeof v !== 'object') return null;
+    const picked: Record<number, string[]> = {};
+    if (v.picked && typeof v.picked === 'object') {
+      for (const [k, arr] of Object.entries(v.picked)) {
+        if (Array.isArray(arr)) {
+          picked[Number(k)] = arr.filter(
+            (x): x is string => typeof x === 'string');
+        }
+      }
+    }
+    const custom: Record<number, string> = {};
+    if (v.custom && typeof v.custom === 'object') {
+      for (const [k, s] of Object.entries(v.custom)) {
+        if (typeof s === 'string') custom[Number(k)] = s;
+      }
+    }
+    return { picked, custom, answered: !!v.answered,
+      at: typeof v.at === 'number' ? v.at : 0 };
   } catch { return null; }
 }
 function saveAskSaved(key: string, v: AskSaved) {
@@ -286,7 +311,7 @@ function stripAskData(text: string): string {
 }
 function encodeAskAnswer(
   asks: AskQ[], picked: Record<number, string[]>,
-  custom: Record<number, string>,
+  custom: Record<number, string>, identity = '',
 ): string {
   const lines = asks.map((a, i) => {
     const parts = [...(picked[i] ?? []),
@@ -294,7 +319,7 @@ function encodeAskAnswer(
     return `${a.q} —— 我选：${parts.join('、')}`;
   }).join('\n');
   const data = {
-    v: 1,
+    v: 2, identity,
     answers: asks.map((a, i) => ({
       q: a.q, picked: picked[i] ?? [],
       custom: (custom[i] ?? '').trim(),
@@ -308,8 +333,9 @@ function encodeAskAnswer(
   return `${lines}\n【询问答案数据：${b64}】`;
 }
 function decodeAskAnswer(text: string): {
-  q: string; picked: string[]; custom: string;
-}[] | null {
+  identity?: string;
+  answers: { q: string; picked: string[]; custom: string }[];
+} | null {
   const m = [...text.matchAll(ASK_DATA_RE)].pop();
   if (!m) return null;
   try {
@@ -317,7 +343,7 @@ function decodeAskAnswer(text: string): {
     const bin = atob(b64 + '='.repeat((4 - b64.length % 4) % 4));
     const bytes = Uint8Array.from(bin, (c) => c.charCodeAt(0));
     const d = JSON.parse(new TextDecoder().decode(bytes)) as {
-      answers?: unknown;
+      answers?: unknown; identity?: unknown;
     };
     if (!Array.isArray(d.answers)) return null;
     const out: { q: string; picked: string[]; custom: string }[] = [];
@@ -331,7 +357,8 @@ function decodeAskAnswer(text: string): {
         custom: typeof a.custom === 'string' ? a.custom : '',
       });
     }
-    return out;
+    return { identity: typeof d.identity === 'string'
+      ? d.identity : undefined, answers: out };
   } catch { return null; }
 }
 /** 流式未闭合 ask 隐藏：最后一个 ```ask 没有闭合 ``` 时，
@@ -343,13 +370,18 @@ function stripUnclosedAsk(text: string): string {
   return rest.includes('```') ? text : text.slice(0, at).trimEnd();
 }
 function answeredFromHistory(
-  asks: AskQ[], later: Message[],
+  asks: AskQ[], later: Message[], identity = '',
 ): { picked: Record<number, string[]>; custom: Record<number, string> } | null {
   for (const m of later) {
     if (m.role !== 'user') continue;
     // 结构化数据行优先：按题序对位，同题面两题各归各份
-    const structured = decodeAskAnswer(m.text);
-    if (structured) {
+    const decoded = decodeAskAnswer(m.text);
+    if (decoded) {
+      const structured = decoded.answers;
+      // 带身份的答案只认同一张卡（同题面两次询问不串答）；
+      // 旧版无身份才按题面兜底
+      if (decoded.identity && identity
+        && decoded.identity !== identity) continue;
       if (structured.length === asks.length && asks.length > 0
         && structured.every((a, i) => a.q === asks[i].q)) {
         const picked: Record<number, string[]> = {};
@@ -559,12 +591,11 @@ export default function ChatView({ messages, sessionId = null, busy, ctx, typing
                     const asks = m.role === 'assistant'
                       && m.text.includes('```ask')
                       ? parseAsk(m.text).asks : [];
-                    const historyAnswer = asks.length
-                      ? answeredFromHistory(asks, messages.slice(i + 1))
-                      : null;
-                    // key 用消息身份不用 ask 内容：流式中题目
-                    // 逐字变化时旧 key 跟着变、整卡重挂载丢选中态
                     const identity = `${sessionId ?? ''}:${i}:${m.created ?? ''}`;
+                    const historyAnswer = asks.length
+                      ? answeredFromHistory(
+                        asks, messages.slice(i + 1), identity)
+                      : null;
                     return (
                       <MessageBody
                         key={identity}

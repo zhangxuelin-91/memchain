@@ -215,6 +215,7 @@ pub(crate) fn is_correction_sentence(p: &str) -> bool {
         p,
         &[
             "更正", "纠正", "改为", "改成", "更新为", "调整为", "以此为准",
+            "改到", "调到", "推迟到", "提前到", "换成", "调整到", "延期到",
             "不是", "并非", "原定", "旧版作废", "作废", "取消原", "推翻",
             "改定", "重新定", "最新决定",
         ],
@@ -225,12 +226,15 @@ pub(crate) fn is_correction_sentence(p: &str) -> bool {
             let after = &p[neg_at..];
             if !(after.contains('，') && after.contains('是'))
                 && !after.contains("而是")
-                && !contains_any(p, &["更正", "纠正", "改为", "改成", "以此为准"])
+                && !contains_any(p, &["更正", "纠正", "改为", "改成", "改到", "调到",
+                    "推迟到", "提前到", "换成", "以此为准"])
             {
                 // 只有弱标记时再看其它强标记
                 return contains_any(
                     p,
-                    &["更正", "纠正", "改为", "改成", "更新为", "调整为", "以此为准", "作废", "推翻", "改定", "重新定", "最新决定", "原定", "取消原"],
+                    &["更正", "纠正", "改为", "改成", "改到", "调到", "推迟到", "提前到",
+                      "换成", "更新为", "调整为", "以此为准", "作废", "推翻", "改定",
+                      "重新定", "最新决定", "原定", "取消原"],
                 );
             }
         }
@@ -630,6 +634,115 @@ fn polarity_key(t: &str) -> String {
     }
     sig.sort();
     sig.join(",")
+}
+
+/// 复姓前缀：4 字名（欧阳晓峰）靠它与「3 字名+动词尾」区分。
+pub(crate) fn has_compound_surname(s: &str) -> bool {
+    const COMPOUND: &[&str] = &[
+        "欧阳", "司马", "上官", "诸葛", "东方", "皇甫", "尉迟", "公孙", "慕容",
+        "令狐", "夏侯", "宇文", "长孙", "司徒", "鲜于", "司空", "端木", "巫马",
+        "公西", "漆雕", "乐正", "公良", "拓拔", "夹谷", "宰父", "谷梁", "段干",
+        "百里", "东郭", "南门", "呼延", "归海", "羊舌", "微生", "梁丘", "左丘",
+        "东门", "西门", "南宫", "北堂", "第五", "太史", "公冶", "申屠", "淳于",
+    ];
+    COMPOUND.iter().any(|c| s.starts_with(c))
+}
+
+/// 人名清洗（doc 槽位与 extract 实体键共用同一口径）：
+/// 剥老师/同学等称呼尾巴、切动词尾巴、认 4 字名；
+/// 动词打头/泛称（团队/成员…）不是人名返回 None。
+pub(crate) fn clean_person_name(raw: &str) -> Option<String> {
+    const VERB_HEAD: &[&str] = &[
+        "推进", "确认", "负责", "担任", "牵头", "主持", "统一", "汇总", "审核",
+        "已经", "正在", "需要", "可以", "应该", "必须", "主要", "具体", "相关",
+        "全面", "整体", "共同", "分别", "各自", "按原", "按计", "记录", "整理",
+        "安排", "部署", "落实", "执行", "跟进", "对接", "协调", "汇报", "介绍",
+        "取消", "停止", "暂停", "改为", "改成", "改到", "调到", "换成", "不是",
+        "尚未", "还没", "暂定", "待定", "另行", "重新", "再次", "正式", "大家",
+        "我们", "他们", "自己", "项目", "计划", "团队", "部门", "成员", "老师",
+        "学生", "工作", "任务", "指导", "任课", "各位", "所有", "全体",
+    ];
+    const CUT_WORDS: &[&str] = &[
+        "负责", "担任", "牵头", "主持", "推进", "确认", "后续", "已经", "正在",
+        "需要", "可以", "应该", "必须", "主要", "具体", "相关", "全面", "整体",
+        "共同", "分别", "各自", "记录", "整理", "安排", "部署", "落实", "执行",
+        "跟进", "对接", "协调", "汇报", "取消", "停止", "暂停", "不是", "尚未",
+        "还没", "暂定", "待定", "项目", "计划", "团队", "部门", "成员", "工作",
+        "任务",
+    ];
+    let mut name: String = raw
+        .chars()
+        .take_while(|c| is_cjk(*c) && !"和与及的了是为在把被让给对从到".contains(*c))
+        .take(8)
+        .collect();
+    if VERB_HEAD.iter().any(|v| name.starts_with(v)) {
+        return None;
+    }
+    // 动词尾巴在名后出现即切（陈晓峰推进/欧阳晓峰后续）
+    let mut cut = name.chars().count();
+    for w in CUT_WORDS {
+        if let Some(at) = name.find(w) {
+            let pos = name[..at].chars().count();
+            if pos >= 2 && pos < cut {
+                cut = pos;
+            }
+        }
+    }
+    name = name.chars().take(cut).collect();
+    // 称呼尾巴不是名字的一部分（张林老师→张林、陈晓峰同学→陈晓峰）；
+    // 剥完只剩 1 字（张老师）保留原称呼，不造单字人名
+    for tail in ["老师", "同学", "先生", "女士", "教授", "主任", "校长", "院长", "书记"] {
+        if let Some(stripped) = name.strip_suffix(tail) {
+            if js_len(stripped) >= 2 {
+                name = stripped.to_string();
+            }
+            break;
+        }
+    }
+    for tail in ["负", "推"] {
+        if name.ends_with(tail) && js_len(&name) > js_len(tail) + 1 {
+            name = name[..name.len() - tail.len()].to_string();
+            break;
+        }
+    }
+    if js_len(&name) > 4 {
+        name = name.chars().take(4).collect();
+    }
+    const NOT_PERSON_TAIL: &[&str] = &[
+        "成员", "团队", "部门", "小组", "公司", "学校", "学院", "项目", "计划",
+        "系统", "平台", "工程", "课题", "方案",
+    ];
+    if (2..=4).contains(&js_len(&name))
+        && !NOT_PERSON_TAIL.iter().any(|t| name.ends_with(t))
+    {
+        Some(name)
+    } else {
+        None
+    }
+}
+
+/// 动词前的人名段（「由X负责」「X负责」「X担任负责人」共用）：
+/// 段可带由/称呼尾巴/前缀词，4 字名（复姓）不截成 3 字。
+pub(crate) fn person_from_before(segment: &str) -> Option<String> {
+    let seg: String = segment.chars().filter(|c| is_cjk(*c)).collect();
+    if let Some(pos) = seg.rfind('由') {
+        return clean_person_name(&seg[pos + '由'.len_utf8()..]);
+    }
+    // 称呼尾巴先剥再判长（陈晓峰老师负责→陈晓峰）
+    let core = ["老师", "同学", "先生", "女士", "教授"]
+        .iter()
+        .find_map(|t| seg.strip_suffix(t))
+        .unwrap_or(&seg);
+    let n = core.chars().count();
+    if n <= 4 {
+        return clean_person_name(core);
+    }
+    let last4: String = core.chars().skip(n - 4).collect();
+    if has_compound_surname(&last4) {
+        return clean_person_name(&last4);
+    }
+    let last3: String = core.chars().skip(n - 3).collect();
+    clean_person_name(&last3)
 }
 
 /// 近重复判定：数字/金额/中文数值/日期/否定/属性值不同 = 不同

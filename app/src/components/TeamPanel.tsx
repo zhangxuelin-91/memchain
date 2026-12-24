@@ -15,13 +15,17 @@ import {
 } from '../lib/types';
 import {
   CAPTAIN_ID, HEARTBEAT_MS, MAX_TEAM_FRIENDS, MAX_TEAM_SLOTS,
-  TASK_STATUS_LABEL, debounceLatest,
-  friendInviteAddress, handoverSession, isFriendOnline,
-  isOnline, isReadyOnline, loadFriends, mergeTeamEvents,
-  profileSignature, readyOnlineCount, snapshotCheapSignature,
+  TASK_STATUS_LABEL, clockOffsetFromHeartbeat, debounceLatest,
+  friendInviteAddress, handoverSession, isFriendOnline, isPeerFresh,
+  isOnline, isReadyOnline, loadFriends, mergeHandoverExtras,
+  mergeTeamEvents, pickTaskSnapshotSession,
+  profileSignature, readyOnlineCount, sanitizeHandoverExtras,
+  sanitizeTransferIntent, shouldImportBoundProgress,
+  snapshotCheapSignature, transferIdempotencyKey,
   buildTransferReplay, reconcileChat, reduceTeamEvents,
   sanitizeFriends, saveFriends,
   type TeamChatMsg, type TeamFriend, type TeamTask, type TeamTaskStatus,
+  type TransferIntent,
 } from '../lib/teamCollab';
 import { useAppStore } from '../store/useAppStore';
 import { IconCheck, IconScope, IconStar } from './icons';
@@ -304,6 +308,24 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
   const autoSnapCheapRef = useRef('');
   const autoSnapBusyRef = useRef(false);
   const autoSnapAtRef = useRef(0);
+  // publish 串行队列：自动快照与改派/手动发布并发时旧的
+  // 后完成会覆盖新的（交接 extra 被自动快照盖掉就是这条），
+  // 全部 publish 排队逐个执行，后发的一定最后落地。
+  const publishQueueRef = useRef<Promise<unknown>>(Promise.resolve());
+  // 交接 extra 注册表（按房间码落 localStorage）：改派摘的
+  // 上一位进度每次队长快照都并入，自动快照不再覆盖掉。
+  const handoverExtrasRef = useRef<{
+    code: string; extras: TeamSnapshotSession[];
+  }>({ code: '', extras: [] });
+  // 队长机时钟偏移（队长机-本机，心跳往返实测）：在线判定
+  // 把本机 now 换算到队长机时钟，两机时钟差几分钟不误判。
+  const [clockOffsetMs, setClockOffsetMs] = useState(0);
+  const clockOffsetRef = useRef(0);
+  // 本人心跳 push 的 seq+发送/确认时刻：事件回流时配对
+  // 算时钟偏移（at 是队长机打戳、落在往返之间）。
+  const heartbeatProbeRef = useRef<{
+    seq: number; sentAt: number; ackAt: number;
+  } | null>(null);
   // 聊天在途文本集合：连按回车/双击发送时输入框状态还没
   // 清空，同一句会以不同 id 发两次；同文本在途只发一次。
   const sendingChatRef = useRef(new Set<string>());
@@ -348,13 +370,66 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
     idMap: Map<string, string>;
   }>());
 
+  /** 交接 extra 注册表读写（按房间码）：改派摘的上一位
+   * 进度持久并入每次队长快照，自动快照不覆盖；队长本机
+   * 版更新超过 extra 后由 mergeHandoverExtras 摘除。 */
+  const loadHandoverExtras = (code: string): TeamSnapshotSession[] => {
+    if (handoverExtrasRef.current.code === code) {
+      return handoverExtrasRef.current.extras;
+    }
+    let extras: TeamSnapshotSession[] = [];
+    try {
+      extras = sanitizeHandoverExtras(JSON.parse(
+        localStorage.getItem(`memchain-team-handover-extras:${code}`)
+        || '[]'));
+    } catch { extras = []; }
+    handoverExtrasRef.current = { code, extras };
+    return extras;
+  };
+  const saveHandoverExtras = (
+    code: string, extras: TeamSnapshotSession[],
+  ) => {
+    handoverExtrasRef.current = { code, extras };
+    try {
+      if (extras.length) {
+        localStorage.setItem(
+          `memchain-team-handover-extras:${code}`,
+          JSON.stringify(extras));
+      } else {
+        localStorage.removeItem(`memchain-team-handover-extras:${code}`);
+      }
+    } catch { /* 存不下时本次会话注册表仍并入，重启后靠改派重摘 */ }
+  };
+
   /** 发布工作区镜像：队长推 snapshot（成员只读看队长），队员推
-   * member-snapshot（队长只读看队员，体积小一档不堵聊天）。 */
+   * member-snapshot（队长只读看队员，体积小一档不堵聊天）。
+   * 全部 publish 串行排队：自动/手动/改派并发时旧发布后
+   * 完成覆盖新发布（交接 extra 被盖）不再发生。 */
   const publish = async (
     code: string, kind: 'snapshot' | 'member-snapshot' = 'snapshot',
     auto = false, mustIncludeIds: string[] = [],
     extraSessions: TeamSnapshotSession[] = [],
   ) => {
+    const runPublish = () => publishOnce(
+      code, kind, auto, mustIncludeIds, extraSessions);
+    const result = publishQueueRef.current.then(runPublish, runPublish);
+    publishQueueRef.current = result.catch(() => {});
+    return result;
+  };
+  const publishOnce = async (
+    code: string, kind: 'snapshot' | 'member-snapshot' = 'snapshot',
+    auto = false, mustIncludeIds: string[] = [],
+    incomingExtras: TeamSnapshotSession[] = [],
+  ) => {
+    const now0 = useAppStore.getState();
+    // 交接 extra 持久并入：本次传入的先入注册表，之后每
+    // 次队长快照（含自动）都带上，直到本机版更新超过它。
+    const extraSessions = kind === 'snapshot'
+      ? mergeHandoverExtras(
+        loadHandoverExtras(code), incomingExtras,
+        Object.fromEntries(now0.sessions.map((x) => [x.id, x.updated])))
+      : incomingExtras;
+    if (kind === 'snapshot') saveHandoverExtras(code, extraSessions);
     const now = useAppStore.getState();
     // 强制包含：分配/改派/接管时任务对话必须进快照，
     // 不然队员 ensureTaskSession 只能建空对话、只交接
@@ -535,6 +610,22 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
 
   /** 应用一次拉取结果：增量合并（seq 去重），truncated 全量替换 */
   const applyPull = (r: api.TeamPull, reset = false) => {
+    // 时钟偏移实测：本人心跳事件回流时 at（队长机打戳）与
+    // 发送/确认时刻配对。队长本人 at 即本机时钟，偏移约 0。
+    const probe = heartbeatProbeRef.current;
+    if (probe) {
+      const ev = r.events.find((e) => e.seq === probe.seq);
+      if (ev && typeof ev.at === 'number') {
+        const offset = clockOffsetFromHeartbeat(
+          ev.at, probe.sentAt, probe.ackAt);
+        if (offset !== null
+          && Math.abs(offset - clockOffsetRef.current) > 1_000) {
+          clockOffsetRef.current = offset;
+          setClockOffsetMs(offset);
+        }
+        heartbeatProbeRef.current = null;
+      }
+    }
     const merged = reset || r.truncated
       ? mergeTeamEvents([], r.events)
       : mergeTeamEvents(eventsRef.current, r.events);
@@ -699,10 +790,27 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
       setNowTick(Date.now());
       const st = useAppStore.getState();
       if (!st.team) return;
+      const sentAt = Date.now();
       void pushEvent('profile', {
         name: st.team.name
           || (st.team.role === 'captain' ? '队长' : st.team.memberId || ''),
         model: st.modelId ?? '', multiModels: [...st.multi.slots],
+      }).then((seq) => {
+        if (typeof seq !== 'number' || seq <= 0) return;
+        const ackAt = Date.now();
+        // 事件可能已先于 push 响应经长轮询回流：先在本机
+        // 事件集里配对，找不到再记探针等下一轮 pull
+        const ev = eventsRef.current.find((e) => e.seq === seq);
+        if (ev && typeof ev.at === 'number') {
+          const offset = clockOffsetFromHeartbeat(ev.at, sentAt, ackAt);
+          if (offset !== null
+            && Math.abs(offset - clockOffsetRef.current) > 1_000) {
+            clockOffsetRef.current = offset;
+            setClockOffsetMs(offset);
+          }
+        } else {
+          heartbeatProbeRef.current = { seq, sentAt, ackAt };
+        }
       }).catch(() => { /* 离线时下个心跳再发 */ });
     }, HEARTBEAT_MS);
     return () => clearInterval(iv);
@@ -767,7 +875,10 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
       // 地址加的好友保持未绑定，在线点仍按地址匹配显示，
       // 用户在附近列表点添加时才显式绑身份。
       if (!f.memberId) return f;
-      const peer = peers.find((x) => x.id && f.memberId === x.id);
+      // 过期 peer 不跟随改地址：冒充信标/旧名单不能把好友
+      // 地址劫持到陌生机器（直邀前另有身份确认）
+      const peer = peers.find((x) => x.id && f.memberId === x.id
+        && isPeerFresh({ id: x.id, url: '', lastSeen: x.lastSeen }));
       if (!peer) return f;
       const refreshed = {
         ...f,
@@ -884,8 +995,11 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
         name: collab.profiles[id]?.name
           || prev?.members.find((m) => m.id === id)?.name
           || displayName(collab.profiles, id),
+        // lastSeen 换算到本机时钟（at 是队长机时钟）：左栏
+        // 按本机 now 判在线，不换算时钟差会全员误判
         lastSeen: id === myId
-          ? Date.now() : (collab.profiles[id]?.at ?? 0),
+          ? Date.now()
+          : Math.max(0, (collab.profiles[id]?.at ?? 0) - clockOffsetMs),
       })),
       taskSessions: Object.fromEntries(
         Object.entries(effectiveTaskSessions).map(([taskId, sessionId]) => {
@@ -899,7 +1013,9 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
             assigneeName: assigneeId
               ? displayName(collab.profiles, assigneeId) : '未指派',
             assigneeLastSeen: assigneeId === myId
-              ? Date.now() : (collab.profiles[assigneeId]?.at ?? 0),
+              ? Date.now()
+              : Math.max(0,
+                (collab.profiles[assigneeId]?.at ?? 0) - clockOffsetMs),
             status: task?.status ?? '',
           }];
         })),
@@ -912,6 +1028,25 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [collab, effectiveTaskSessions, s.team, nowTick]);
 
+  // 接任意图落盘（防响应丢失分裂）：建房前先写意图，
+  // 建房带确定性幂等键，重试落回同一间新房。
+  const TRANSFER_INTENT_KEY = 'memchain-team-transfer-intent';
+  const loadTransferIntent = (): TransferIntent | null => {
+    try {
+      return sanitizeTransferIntent(JSON.parse(
+        localStorage.getItem(TRANSFER_INTENT_KEY) || 'null'));
+    } catch { return null; }
+  };
+  const saveTransferIntent = (intent: TransferIntent | null) => {
+    try {
+      if (intent) {
+        localStorage.setItem(TRANSFER_INTENT_KEY, JSON.stringify(intent));
+      } else {
+        localStorage.removeItem(TRANSFER_INTENT_KEY);
+      }
+    } catch { /* 存不下时幂等键仍确定性，重试同键回同码 */ }
+  };
+
   // 队长转让迁移：看到 transfer-accept 且我不是新队长时，
   // 自动切到新队长机房间（权限随之切换）；只处理一次。
   useEffect(() => {
@@ -922,6 +1057,25 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
     if (handledTransferRef.current === key) return;
     const iAmNewCaptain = team.role === 'captain' && team.code === acc.code;
     if (iAmNewCaptain) return;
+    // 我就是接任者但 transfer-accept 响应丢失、本机还没切
+    // 队长态：按意图认领新房队长身份，不把自己迁成队员
+    // （全队已去新房，我再以队员身份进去就没队长了）。
+    const intent = loadTransferIntent();
+    if (intent && intent.oldCode === team.code
+      && intent.memberId === (team.memberId ?? '')
+      && acc.fromMemberId === intent.memberId
+      && (!intent.newCode || intent.newCode === acc.code)) {
+      handledTransferRef.current = key;
+      saveTransferIntent(null);
+      rosterRoomRef.current = `captain||${acc.code}`;
+      s.setTeam({
+        role: 'captain', code: acc.code, name: team.name,
+        memberId: team.memberId, members: [], seq: 0,
+        updatedAt: Date.now(),
+      });
+      s.showNotice('你已接任队长，全队正在自动切到你的房间');
+      return;
+    }
     handledTransferRef.current = key;
     const memberId = team.memberId
       || localStorage.getItem('memchain-team-member')
@@ -969,7 +1123,7 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
       : `${peer.address.includes(':') && !peer.address.startsWith('[')
         ? `[${peer.address}]` : peer.address}:${peer.port || 17890}`) ?? '';
   const peerRefs = () => peers.map((peer) => ({
-    id: peer.id, url: peerUrl(peer),
+    id: peer.id, url: peerUrl(peer), lastSeen: peer.lastSeen,
   }));
   const pingFriend = async (f: TeamFriend) => {
     // 已绑定好友只认 peer.id 对上的机器（防 DHCP 地址被
@@ -1003,18 +1157,28 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
     // 已绑定好友直邀只发当前发现的同 id 机器，旧地址可能
     // 已被 DHCP 分给陌生人，房间码不能直达陌生人收件箱；
     // 没发现时退回复制邀请由用户手动发。
-    const inviteAddr = friendInviteAddress(f, peerRefs());
+    const inviteAddr = friendInviteAddress(f, peerRefs(), nowTick);
     if (inviteAddr && captainUrl) {
       try {
-        await api.teamInviteSend({
-          toUrl: inviteAddr,
-          fromName: s.team.name
-            || localStorage.getItem('memchain-team-nickname') || '队友',
-          captainUrl, code: s.team.code,
+        // 已绑定好友带 expectedPeerId：core 发房间码前先向
+        // 目标机核对发现 id（信标可伪造，冒充信标劫持的
+        // 地址上若是真忆链但不是好友本人，身份对不上不
+        // 直发）。api.teamInviteSend 签名不带此字段，走
+        // 通用 api 直达同一路由。
+        await api.api('/api/team/invite-send', {
+          method: 'POST',
+          body: JSON.stringify({
+            toUrl: inviteAddr,
+            fromName: s.team.name
+              || localStorage.getItem('memchain-team-nickname') || '队友',
+            captainUrl, code: s.team.code,
+            expectedPeerId: f.memberId || undefined,
+          }),
+          timeoutMs: 15_000,
         });
         s.showNotice(`邀请已直接发到 ${f.name} 的忆链，对方点「接受邀请」即可进房`);
         return;
-      } catch { /* 对方旧版/离线：退回复制邀请 */ }
+      } catch { /* 身份对不上/对方旧版/离线：退回复制邀请 */ }
     }
     const ok = await copyText(inviteText());
     s.showNotice(ok ? `邀请已复制，发给 ${f.name} 即可进房`
@@ -1039,6 +1203,11 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
   /** 附近好友一键添加（已是好友刷新地址/昵称），invite 时直邀 */
   const addPeerFriend = async (peer: TeamDiscoverPeer, invite: boolean) => {
     if (isSelfPeer(peer)) { s.showNotice('这是本机，不用添加自己'); return; }
+    if (invite && !isPeerFresh(
+      { id: peer.id, url: peerUrl(peer), lastSeen: peer.lastSeen }, nowTick)) {
+      s.showNotice('这位好友的发现信息已过期，先刷新附近列表确认他还在线再邀请');
+      return;
+    }
     const existing = friendOfPeer(peer);
     if (existing) {
       const refreshed = {
@@ -1406,7 +1575,43 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
    * 无 childSessionId 的旧任务才新建子对话挂主对话下。 */
   const ensureTaskSession = async (task: TeamTask): Promise<string> => {
     const bound = effectiveTaskSessions[task.id];
-    if (bound && s.sessions.some((x) => x.id === bound)) return bound;
+    const boundSession = bound
+      ? s.sessions.find((x) => x.id === bound) : undefined;
+    // 候选进度先挑好（队长快照精确版 vs 队员快照交接版，
+    // 选最新有消息、节点并集，见 pickTaskSnapshotSession）：
+    // 已绑定不再短路——改派交接的新进度比本机绑定版新时
+    // 导入新副本改绑，旧版短路返回会让新进度永远进不来。
+    let snapSession: TeamSnapshotSession | undefined;
+    if (task.childSessionId) {
+      const captainExact = (collab.captainSnapshot?.sessions ?? [])
+        .filter((x) => x.id === task.childSessionId)
+        .sort((a, b) => b.updated - a.updated)
+        .find((x) => x.messages.length > 0)
+        ?? (collab.captainSnapshot?.sessions ?? [])
+          .find((x) => x.id === task.childSessionId);
+      const memberSessions = Object.values(collab.memberSnapshots)
+        .flatMap((snap) => snap.sessions);
+      const memberPick = pickTaskSnapshotSession(memberSessions, task)
+        ?? undefined;
+      snapSession = memberPick && captainExact
+        ? (memberPick.updated > captainExact.updated
+          || captainExact.messages.length === 0
+          ? memberPick : captainExact)
+        : memberPick ?? captainExact;
+    }
+    if (bound && boundSession) {
+      if (!snapSession) return bound;
+      const importKey = `${s.team?.captainUrl ?? ''}|${s.team?.code ?? ''}`
+        + `|${snapSession.id}|${snapSession.updated}`;
+      const alreadyImported = imported.has(importKey);
+      if (!shouldImportBoundProgress({
+        boundUpdated: boundSession.updated,
+        snapshotUpdated: snapSession.updated,
+        snapshotMessages: snapSession.messages.length,
+        importedUpdated: alreadyImported ? snapSession.updated : 0,
+      })) return bound;
+      // 有更新进度：走下面导入新副本改绑（旧副本保留不删）
+    }
     let parentLocalId: string | undefined;
     if (task.parentTaskId) {
       const parentTask = collab.tasks.find((t) => t.id === task.parentTaskId);
@@ -1422,21 +1627,6 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
       }
     }
     if (task.childSessionId) {
-      const captainSnapSession = collab.captainSnapshot?.sessions
-        .find((x) => x.id === task.childSessionId);
-      const memberSessions = Object.values(collab.memberSnapshots)
-        .flatMap((snap) => snap.sessions);
-      // 改派交接上一位队员的进度：其导入的任务对话 id
-      // 与 childSessionId 不同（本机新 id），按任务标题
-      // 唯一匹配且比队长快照更新时优先导入队员版；
-      // 多个同名不猜，退回队长快照原版。
-      const titleMatches = memberSessions.filter((x) =>
-        x.title === task.title && x.messages.length > 0
-        && x.updated > (captainSnapSession?.updated ?? 0));
-      const snapSession = memberSessions
-        .find((x) => x.id === task.childSessionId)
-        ?? (titleMatches.length === 1 ? titleMatches[0] : undefined)
-        ?? captainSnapSession;
       if (snapSession) {
         const importedId = await importMirrorImpl(snapSession, {
           parentLocalId, title: task.title,
@@ -1449,6 +1639,7 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
         await s.refreshSessions();
         return importedId;
       }
+      if (bound && boundSession) return bound;
       // 队长本机子对话已删且快照也没有：内容确实没了，
       // 新建空对话继续（队长自己的任务不卡死）
       const iAmCaptainOwner = s.team?.role === 'captain'
@@ -1518,10 +1709,25 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
     }
   };
 
-  /** 接任队长：本机建新房 + 发布镜像 + 向旧房间广播新地址/邀请码 */
+  /** 接任队长：意图落盘 -> 本机建新房（确定性幂等键，
+   * 响应丢失重试同码）-> 重放旧房状态 -> 发布镜像 ->
+   * 向旧房间广播新地址/邀请码（确定性 clientEventId，
+   * 广播响应丢失重试不重复入列）。任一步失败重试都落
+   * 回同一间新房，不再建第二间把全队劈成两半。 */
   const acceptTransfer = async () => {
     const team = s.team;
     if (!team || team.role !== 'member') return;
+    const pending = collab.pendingTransfer;
+    if (!pending || pending.toMemberId !== (team.memberId ?? '')) {
+      // 广播已落地但本机没切队长态（响应丢失）：迁移
+      // effect 会按意图认领，这里不重复接任建房
+      if (collab.transferAccept?.fromMemberId === (team.memberId ?? '')) {
+        s.showNotice('接任广播已发出，正在切到新队长机房间');
+        return;
+      }
+      setError('没有待接任的转让（可能已被队长撤销或已接任）');
+      return;
+    }
     setError(null);
     try {
       const lan = await api.teamLanAddress();
@@ -1530,38 +1736,63 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
         setError('没检测到本机局域网地址，接任后队员连不上：先连 WiFi 再重试。');
         return;
       }
-      const r = await api.teamCreate();
+      const memberId = team.memberId ?? '';
+      const prevIntent = loadTransferIntent();
+      const intent: TransferIntent = prevIntent
+        && prevIntent.oldCode === team.code
+        && prevIntent.memberId === memberId
+        && prevIntent.pendingSeq === pending.seq
+        ? { ...prevIntent, captainUrl: url }
+        : {
+          oldCode: team.code, memberId, pendingSeq: pending.seq,
+          idempotencyKey: transferIdempotencyKey(
+            team.code, pending.seq, memberId),
+          newCode: '', captainUrl: url, at: Date.now(),
+        };
+      saveTransferIntent(intent);
+      // api.teamCreate 签名不带幂等键，走通用 api 同一路由
+      const created = await api.api<{ code?: string }>(
+        '/api/team/create', {
+          method: 'POST',
+          body: JSON.stringify({
+            idempotencyKey: intent.idempotencyKey,
+          }),
+          timeoutMs: 15_000,
+        });
+      const newCode = String(created.code ?? '');
+      if (!/^\d{6}$/.test(newCode)) {
+        throw new Error('建房没回邀请码，稍后重试接任（会落回同一间房）');
+      }
+      saveTransferIntent({ ...intent, newCode });
       // 接任重放旧房协同状态到新房（任务/聊天/公告/
-      // 资料，归属 remap）：不重放全队进空房、任务与
-      // 聊天记录全丢。重放或镜像发布失败中止接任
-      // （不广播 transfer-accept，旧房 pending 还在，
-      // 修好后重试接任会建新房重新重放）。
+      // 资料，归属 remap，幽灵/banned 收尾）：不重放全队
+      // 进空房。重放事件确定性 id，同房重试不重复入列。
       const replay = buildTransferReplay(eventsRef.current, {
-        oldCaptainMemberId:
-          collab.pendingTransfer?.captainMemberId ?? '',
-        newCaptainMemberId: team.memberId ?? '',
+        oldCaptainMemberId: pending.captainMemberId ?? '',
+        newCaptainMemberId: memberId,
       });
       for (const ev of replay) {
         await api.teamPush({
-          code: r.code, type: ev.type, payload: ev.payload,
+          code: newCode, type: ev.type, payload: ev.payload,
           memberId: ev.memberId, clientEventId: ev.clientEventId,
         });
       }
-      await publish(r.code);
+      await publish(newCode);
       await pushEvent('transfer-accept', {
-        fromMemberId: team.memberId, captainUrl: url, code: r.code,
+        fromMemberId: memberId, captainUrl: url, code: newCode,
         at: Date.now(),
-      });
-      handledTransferRef.current = `${team.code}|self|${r.code}`;
-      rosterRoomRef.current = `captain||${r.code}`;
+      }, `transfer-accept:${team.code}:${pending.seq}:${memberId}`);
+      handledTransferRef.current = `${team.code}|self|${newCode}`;
+      rosterRoomRef.current = `captain||${newCode}`;
+      saveTransferIntent(null);
       s.setTeam({
-        role: 'captain', code: r.code, name: team.name,
+        role: 'captain', code: newCode, name: team.name,
         memberId: team.memberId, members: [], seq: 0,
         updatedAt: Date.now(),
       });
       s.showNotice('你已接任队长，全队正在自动切到你的房间');
     } catch (e) {
-      setError(`接任失败：${errText(e)}`);
+      setError(`接任失败：${errText(e)}。重试接任会落回同一间新房，不会重复建房。`);
     }
   };
 
@@ -1754,8 +1985,8 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
           </p>
         )}
         {peers.map((peer) => {
-          const online = !peer.lastSeen
-            || nowTick - peer.lastSeen < 20_000;
+          const online = isPeerFresh(
+            { id: peer.id, url: '', lastSeen: peer.lastSeen }, nowTick);
           const existing = friendOfPeer(peer);
           const self = isSelfPeer(peer);
           return (
@@ -1841,7 +2072,7 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
     const renderTask = (t: TeamTask, depth: number): React.ReactNode => {
       const assigneeOnline = !!t.assignee
         && (t.assignee === myId
-          || isOnline(collab.profiles, t.assignee, nowTick));
+          || isOnline(collab.profiles, t.assignee, nowTick, clockOffsetMs));
       const taskGrey = collab.dissolved
         || (!!t.assignee && t.status !== 'done' && !assigneeOnline);
       return (
@@ -1874,7 +2105,7 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
             )}
             {team.role === 'captain' && t.status !== 'done' && t.assignee
               && t.assignee !== CAPTAIN_ID
-              && !isOnline(collab.profiles, t.assignee, nowTick) && (
+              && !isOnline(collab.profiles, t.assignee, nowTick, clockOffsetMs) && (
               <button className="chip-btn" onClick={() => void takeoverTask(t)}>
                 接管离线任务</button>
             )}
@@ -1886,7 +2117,7 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
                   ...memberIds.map((id) => ({
                     value: id,
                     label: `改派：${displayName(collab.profiles, id)}`
-                      + (isOnline(collab.profiles, id, nowTick) ? '（在线）' : '（离线）'),
+                      + (isOnline(collab.profiles, id, nowTick, clockOffsetMs) ? '（在线）' : '（离线）'),
                   })),
                 ]}
                 onChange={(v) => {
@@ -1974,7 +2205,7 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
     ].slice(0, MAX_TEAM_SLOTS);
     // ready 只算在线：离线者旧准备态不凑全员已准备
     const readyCount = readyOnlineCount(collab.ready, collab.profiles,
-      [CAPTAIN_ID, ...memberIds], myId, nowTick);
+      [CAPTAIN_ID, ...memberIds], myId, nowTick, clockOffsetMs);
     const allReady = memberIds.length > 0
       && readyCount === memberIds.length + 1;
     const flow = events.filter((e) => !['profile','snapshot','member-snapshot'].includes(e.type)).slice(-30).reverse();
@@ -2039,7 +2270,7 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
               }}>复制邀请</button>
             </div>
           ) : (
-            <div className={`team-slot${isReadyOnline(collab.ready, collab.profiles, id, myId, nowTick) ? ' ready' : ''}`}
+            <div className={`team-slot${isReadyOnline(collab.ready, collab.profiles, id, myId, nowTick, clockOffsetMs) ? ' ready' : ''}`}
               key={id}>
               <span className="team-seat-no">P{i + 1}</span>
               {id === CAPTAIN_ID && (
@@ -2050,15 +2281,15 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
               </div>
               <b>{displayName(collab.profiles, id)}
                 {id === myId ? '（我）' : ''}</b>
-              <span className={`team-badge${isReadyOnline(collab.ready, collab.profiles, id, myId, nowTick) ? ' ready' : ''}`}>
-                {isReadyOnline(collab.ready, collab.profiles, id, myId, nowTick)
+              <span className={`team-badge${isReadyOnline(collab.ready, collab.profiles, id, myId, nowTick, clockOffsetMs) ? ' ready' : ''}`}>
+                {isReadyOnline(collab.ready, collab.profiles, id, myId, nowTick, clockOffsetMs)
                   ? <span className="ic-inline">{IconCheck} 已准备</span>
                   : collab.ready[id] ? '已准备（离线）' : '未准备'}
               </span>
               <small className="team-presence">
                 <i className={(id === myId
-                  || isOnline(collab.profiles, id, nowTick)) ? 'on' : ''} />
-                {(id === myId || isOnline(collab.profiles, id, nowTick))
+                  || isOnline(collab.profiles, id, nowTick, clockOffsetMs)) ? 'on' : ''} />
+                {(id === myId || isOnline(collab.profiles, id, nowTick, clockOffsetMs))
                   ? '在线' : '离线'}
               </small>
               <small>{profileLine(id)}</small>

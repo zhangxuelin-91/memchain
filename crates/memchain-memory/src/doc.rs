@@ -384,11 +384,28 @@ fn subject_of_at(body: &str, attr: &str, limit: usize) -> String {
     // 槽位句式兜底（青岚计划会议地点定在…/会议不在…在…）：
     // 命中前最近出现的实体专名即主体（就近绑定）
     let before: String = chars[..limit].iter().collect();
-    crate::extract::entity_keys(&before)
+    if let Some(e) = crate::extract::entity_keys(&before)
         .into_iter()
         .filter(|e| js_len(e) >= 2)
-        .max_by_key(|e| before.rfind(e.as_str()).unwrap_or(0))
-        .unwrap_or_default()
+        // 同位置优先长实体：青岚计划胜过词干变体青岚
+        .max_by_key(|e| (before.rfind(e.as_str()).unwrap_or(0), js_len(e)))
+    {
+        return e;
+    }
+    // 主体在值之后（预算改为2000元，青岚计划以此为准）：
+    // 全文只有一个项目类专名时才绑定，人名不作主体兜底
+    let project_like: Vec<String> = crate::extract::entity_keys(body)
+        .into_iter()
+        .filter(|e| {
+            ["计划", "项目", "系统", "平台", "工程", "课题", "方案"]
+                .iter()
+                .any(|s| e.ends_with(s))
+        })
+        .collect();
+    if project_like.len() == 1 {
+        return project_like.into_iter().next().unwrap();
+    }
+    String::new()
 }
 
 /// 命中所在句是否为问句/草案/假设/暂定等未确认表述。
@@ -664,6 +681,14 @@ fn is_value_char(c: char) -> bool {
 /// 通用词时不拆（分不出是哪一个项目，宁缺勿错组）。
 fn split_subject_attr(attr: String, subject: String) -> (String, String) {
     if !subject.is_empty() {
+        // 无「的」句式且主体已就近绑定（青岚计划会议时间改到…）：
+        // attr 带主体前缀时剥掉，剩下的才是属性（会议时间），
+        // 否则 cohort 属性键与「青岚计划的会议时间是…」对不上
+        if let Some(rest) = attr.strip_prefix(&subject) {
+            if js_len(rest) >= 2 {
+                return (rest.to_string(), subject);
+            }
+        }
         return (attr, subject);
     }
     let mut best: Option<&str> = None;
@@ -682,12 +707,19 @@ fn split_subject_attr(attr: String, subject: String) -> (String, String) {
             best = Some(member);
         }
     }
+    // attr 本身是已知复合属性（截止日期/会议时间）不拆：
+    // 拆出「日期+截止」「时间+会议」会让 cohort 属性键对不上
+    if crate::query::in_syn_table(&attr) {
+        return (attr, subject);
+    }
     if let Some(member) = best {
         let prefix = &attr[..attr.len() - member.len()];
         let subject = clean_subject(prefix);
         if js_len(&subject) >= 2
             && ![
                 "项目", "计划", "方案", "工程", "课题", "行动", "系统", "平台",
+                "会议", "截止", "集合", "活动", "考试", "课程", "报名", "出发",
+                "到达", "开始", "结束", "验收", "联调", "交付", "上线", "开会",
             ]
             .contains(&subject.as_str())
         {
@@ -716,8 +748,11 @@ pub(crate) fn extract_pairs(body: &str) -> Vec<AttrValue> {
         }
         for attr_len in 2..=14usize.min(run) {
             let verb_at = i + attr_len;
-            let verb_len = ["改为", "改成", "更新为", "调整为", "是"]
-                .iter()
+            let verb_len = [
+                "推迟到", "提前到", "调整到", "延期到", "改期到", "改为", "改成",
+                "更新为", "调整为", "改到", "调到", "换成", "换为", "是",
+            ]
+            .iter()
                 .find(|v| starts_with(&chars, verb_at, v))
                 .map(|v| v.chars().count());
             if let Some(vl) = verb_len {
@@ -796,36 +831,9 @@ pub(crate) fn extract_pairs(body: &str) -> Vec<AttrValue> {
     // 「会议地点定在报告厅」没有是/冒号，上面两条抽不到，
     // 近重复去重与记错本都认不出负责人/地点变更，更新被吞。
     // 定向认人/地点槽位，值清洗掉动词尾巴，宁缺勿错组。
-    fn clean_person(raw: &str) -> Option<String> {
-        const VERB_HEAD: &[&str] = &[
-            "推进", "确认", "负责", "担任", "牵头", "主持", "统一", "汇总", "审核",
-            "已经", "正在", "需要", "可以", "应该", "必须", "主要", "具体", "相关",
-            "全面", "整体", "共同", "分别", "各自", "按原", "按计", "记录", "整理",
-            "安排", "部署", "落实", "执行", "跟进", "对接", "协调", "汇报", "介绍",
-            "取消", "停止", "暂停", "改为", "改成", "不是", "尚未", "还没", "暂定",
-            "待定", "另行", "重新", "再次", "正式", "大家", "我们", "他们", "自己",
-            "项目", "计划", "团队", "部门", "成员", "老师", "学生", "工作", "任务",
-        ];
-        let mut name: String = raw
-            .chars()
-            .take_while(|c| ('\u{4e00}'..='\u{9fff}').contains(c) && !"和与及的了是为在把被让给对从到".contains(*c))
-            .take(4)
-            .collect();
-        if VERB_HEAD.iter().any(|v| name.starts_with(v)) {
-            return None;
-        }
-        for tail in ["负责", "担任", "牵头", "主持", "推进", "确认", "负", "推"] {
-            if name.ends_with(tail) && js_len(&name) > js_len(tail) + 1 {
-                name = name[..name.len() - tail.len()].to_string();
-                break;
-            }
-        }
-        if (2..=4).contains(&js_len(&name)) {
-            Some(name)
-        } else {
-            None
-        }
-    }
+    // 人名清洗与 extract 实体键共用 text::clean_person_name
+    // （老师尾巴/4 字名/动词尾巴同一口径）
+    let clean_person = crate::text::clean_person_name;
     let push_pair = |pairs: &mut Vec<AttrValue>, attr: &str, value: String, byte_at: usize| {
         if value.is_empty() {
             return;
@@ -848,7 +856,7 @@ pub(crate) fn extract_pairs(body: &str) -> Vec<AttrValue> {
     for attr in ["负责人", "主理人", "牵头人"] {
         for (at, _) in body.match_indices(attr) {
             let after = &body[at + attr.len()..];
-            let after = ["改为", "改成", "更新为", "是", "为", "：", ":"]
+            let after = ["改为", "改成", "换成", "更新为", "是", "为", "：", ":"]
                 .iter()
                 .find_map(|p| after.strip_prefix(p))
                 .unwrap_or(after);
@@ -869,11 +877,9 @@ pub(crate) fn extract_pairs(body: &str) -> Vec<AttrValue> {
                 .chars()
                 .rev()
                 .collect();
-            if let Some(pos) = before.rfind('由') {
-                if let Some(name) = clean_person(&before[pos + '由'.len_utf8()..]) {
-                    if js_len(&name) <= 3 {
-                        push_pair(&mut pairs, "负责人", name, at);
-                    }
+            if before.contains('由') {
+                if let Some(name) = crate::text::person_from_before(&before) {
+                    push_pair(&mut pairs, "负责人", name, at);
                 }
             }
         }
@@ -883,12 +889,12 @@ pub(crate) fn extract_pairs(body: &str) -> Vec<AttrValue> {
             .chars()
             .rev()
             .take_while(|c| ('\u{4e00}'..='\u{9fff}').contains(c))
-            .take(3)
+            .take(8)
             .collect::<String>()
             .chars()
             .rev()
             .collect();
-        if let Some(name) = clean_person(&before) {
+        if let Some(name) = crate::text::person_from_before(&before) {
             push_pair(&mut pairs, "负责人", name, at);
         }
     }
@@ -908,9 +914,9 @@ pub(crate) fn extract_pairs(body: &str) -> Vec<AttrValue> {
             let after = &body[at + marker.len()..];
             // 会议/活动/考试只认「定在」类（会议是周五不是地点）
             let prefixes: &[&str] = if ["会议", "活动", "考试"].contains(&marker) {
-                &["定在", "设在", "安排在", "位于", "改在"]
+                &["定在", "设在", "安排在", "位于", "改在", "改到", "换成"]
             } else {
-                &["定在", "设在", "安排在", "位于", "改在", "改为", "定为", "是", "为", "：", ":"]
+                &["定在", "设在", "安排在", "位于", "改在", "改到", "换成", "改为", "定为", "是", "为", "：", ":"]
             };
             if let Some(val) = prefixes.iter().find_map(|p| after.strip_prefix(p)) {
                 let mut value: String = val

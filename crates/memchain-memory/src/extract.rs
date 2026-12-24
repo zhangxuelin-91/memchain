@@ -110,7 +110,7 @@ pub(crate) fn entity_keys(text: &str) -> Vec<String> {
         "决定把", "决定将", "计划把", "准备", "打算", "希望", "要求",
     ];
     let chars: Vec<char> = text.chars().collect();
-    for suf in ["计划","项目","系统","平台","工程"] {
+    for suf in ["计划","项目","系统","平台","工程","课题","方案"] {
         let sc: Vec<char> = suf.chars().collect();
         for i in 0..chars.len().saturating_sub(sc.len()) {
             if chars[i..i+sc.len()] == sc[..] {
@@ -160,7 +160,18 @@ pub(crate) fn entity_keys(text: &str) -> Vec<String> {
                         let name = if js_len(&name) > 16 {
                             name.chars().skip(js_len(&name) - 16).collect::<String>()
                         } else { name };
-                        push(&name, &mut out);
+                        // 决定方案/确认计划这类动词+后缀不是专名
+                        let stem = name.strip_suffix(suf).unwrap_or(&name);
+                        if !VERB_PREFIX.contains(&stem)
+                            && !["决定", "确认", "初步", "最终", "具体", "相关", "整体", "全面"]
+                                .contains(&stem)
+                        {
+                            push(&name, &mut out);
+                            // 词干变体：青岚课题/青岚计划靠词干关联
+                            if js_len(stem) >= 2 {
+                                push(stem, &mut out);
+                            }
+                        }
                     }
                 }
             }
@@ -170,32 +181,14 @@ pub(crate) fn entity_keys(text: &str) -> Vec<String> {
     // X 只取真名——旧版由后取满 4 字，「由陈晓峰负责」截成
     // 「陈晓峰负」，与别处「陈晓峰」永远对不上。
     let clean_person = |raw: &str| -> String {
-        const VERB_HEAD: &[&str] = &[
-            "推进", "确认", "负责", "担任", "牵头", "主持", "统一", "汇总",
-            "审核", "已经", "正在", "需要", "可以", "应该", "必须", "主要",
-            "具体", "相关", "全面", "整体", "共同", "分别", "各自", "记录",
-            "整理", "安排", "部署", "落实", "执行", "跟进", "对接", "协调",
-            "汇报", "取消", "停止", "暂停", "不是", "尚未", "还没", "暂定",
-            "待定", "项目", "计划", "团队", "部门", "成员", "工作", "任务",
-        ];
-        let mut name: String = raw.chars().take_while(|c| is_han(*c) && !"和与及的了是为在把被让给对从到".contains(*c)).take(4).collect();
-        if VERB_HEAD.iter().any(|v| name.starts_with(v)) {
-            return String::new(); // 负责人推进…是动词不是人名
-        }
-        for tail in ["负责", "担任", "牵头", "主持", "推进", "确认", "负", "推"] {
-            if name.ends_with(tail) && js_len(&name) > js_len(tail) + 1 {
-                name = name[..name.len() - tail.len()].to_string();
-                break;
-            }
-        }
-        name
+        crate::text::clean_person_name(raw).unwrap_or_default()
     };
     // 负责人X（无是/为）也认：「负责人陈晓峰，预算…」
     for marker in ["负责人", "主理人", "牵头人"] {
         let mut rest = text;
         while let Some(i) = rest.find(marker) {
             let after = &rest[i+marker.len()..];
-            let after = ["改为", "改成", "是", "为", "：", ":"]
+            let after = ["改为", "改成", "换成", "是", "为", "：", ":"]
                 .iter()
                 .find_map(|p| after.strip_prefix(p))
                 .unwrap_or(after);
@@ -203,19 +196,11 @@ pub(crate) fn entity_keys(text: &str) -> Vec<String> {
             rest = &rest[i+marker.len()..];
         }
     }
-    // 「由X负责/担任/牵头/主持」与句首「X负责」
+    // 「由X负责」与句首「X负责」：4 字名/老师尾巴同口径清洗
     for (i, _) in text.match_indices("负责") {
         let before: String = text[..i].chars().rev()
-            .take_while(|c| is_han(*c)).take(5).collect::<String>()
+            .take_while(|c| is_han(*c)).take(10).collect::<String>()
             .chars().rev().collect();
-        // 负责人是X负责…已由上面收录；这里只认「由X」或短名
-        let cand = if let Some(pos) = before.rfind('由') {
-            before[pos + '由'.len_utf8()..].to_string()
-        } else if js_len(&before) <= 3 {
-            before.clone()
-        } else {
-            String::new()
-        };
         const NOT_PERSON: &[&str] = &[
             "项目", "计划", "系统", "平台", "工程", "团队", "部门",
             "公司", "学校", "学院", "小组", "成员", "老师", "学生",
@@ -224,9 +209,82 @@ pub(crate) fn entity_keys(text: &str) -> Vec<String> {
             "正在", "需要", "可以", "应该", "必须", "负责人", "责任",
             "工作", "任务", "事项", "业务", "运营", "维护", "管理",
         ];
-        if js_len(&cand) >= 2 && js_len(&cand) <= 3
-            && !NOT_PERSON.contains(&cand.as_str()) {
-            push(&cand, &mut out);
+        if let Some(name) = crate::text::person_from_before(&before) {
+            if !NOT_PERSON.contains(&name.as_str()) {
+                push(&name, &mut out);
+            }
+        }
+    }
+    // 「X老师」称呼：剥尾巴取真名（张林老师确认→张林），
+    // 指导老师/任课老师等泛称不取
+    for (i, _) in text.match_indices("老师") {
+        let before: String = text[..i].chars().rev()
+            .take_while(|c| is_han(*c)).take(10).collect::<String>()
+            .chars().rev().collect();
+        let mut seg = before.as_str();
+        for pre in ["负责人是", "负责人", "指导", "任课", "班主任", "辅导员",
+                    "带队", "值班", "授课", "各位", "所有", "全体", "会议",
+                    "团队", "决定", "确认", "请", "让", "由", "是", "为"] {
+            if let Some(rest) = seg.strip_prefix(pre) {
+                seg = rest;
+            }
+        }
+        if (2..=4).contains(&js_len(seg)) {
+            if let Some(name) = crate::text::clean_person_name(seg) {
+                push(&name, &mut out);
+            }
+        }
+    }
+    // Latin 专名：MemChain/DeepSeek/GPT4/Tauri 项目等。
+    // 大写开头/驼峰/全大写/字母数字混合，或紧贴中文专名后缀；
+    // 常见英文虚词不入。原形+小写变体双收，跨大小写可关联。
+    {
+        const COMMON: &[&str] = &[
+            "the", "this", "that", "with", "from", "for", "and", "but", "not",
+            "you", "your", "we", "our", "they", "its", "in", "on", "at", "to",
+            "of", "an", "is", "are", "was", "were", "be", "been", "if", "when",
+            "what", "how", "why", "who", "can", "could", "should", "would",
+            "will", "may", "might", "do", "does", "did", "have", "has", "had",
+            "get", "got", "make", "made", "use", "using", "used", "via", "per",
+            "monday", "tuesday", "wednesday", "thursday", "friday", "saturday",
+            "sunday", "january", "february", "march", "april", "may", "june",
+            "july", "august", "september", "october", "november", "december",
+        ];
+        let chars: Vec<char> = text.chars().collect();
+        let mut i = 0;
+        while i < chars.len() {
+            if !chars[i].is_ascii_alphabetic() {
+                i += 1;
+                continue;
+            }
+            let start = i;
+            while i < chars.len()
+                && (chars[i].is_ascii_alphanumeric() || matches!(chars[i], '-' | '_'))
+            {
+                i += 1;
+            }
+            let tok: String = chars[start..i].iter().collect();
+            let tok = tok.trim_end_matches(['-', '_']);
+            if tok.chars().count() < 2 || COMMON.contains(&tok.to_lowercase().as_str()) {
+                continue;
+            }
+            let suffix: String = chars[i..].iter().take(2).collect();
+            let han_suffix = ["项目", "计划", "系统", "平台", "工程", "课题",
+                              "方案", "模型", "框架", "工具", "应用", "软件"]
+                .contains(&suffix.as_str());
+            let proper = tok.chars().next().map_or(false, |c| c.is_ascii_uppercase())
+                || tok.chars().skip(1).any(|c| c.is_ascii_uppercase())
+                || (tok.chars().any(|c| c.is_ascii_digit())
+                    && tok.chars().any(|c| c.is_ascii_alphabetic())
+                    && tok.chars().count() >= 3)
+                || (han_suffix && tok.chars().count() >= 3);
+            if proper {
+                push(tok, &mut out);
+                push(&tok.to_lowercase(), &mut out);
+                if han_suffix {
+                    push(&format!("{tok}{suffix}"), &mut out);
+                }
+            }
         }
     }
     out
@@ -302,16 +360,51 @@ fn extract_keys(text: &str) -> Vec<String> {
             })
         })
     };
+    const EN_STOP: &[&str] = &[
+        "the", "this", "that", "with", "from", "for", "and", "but", "not",
+        "you", "your", "our", "they", "its", "are", "was", "were", "been",
+        "when", "what", "how", "why", "who", "can", "could", "should",
+        "would", "will", "have", "has", "had", "using", "used",
+    ];
     let mut grams: Vec<(String, usize)> = freq
         .into_iter()
-        .filter(|(t, _)| !t.chars().any(|c| STOP.contains(c)) && !garbage_gram(t))
+        .filter(|(t, _)| {
+            !t.chars().any(|c| STOP.contains(c))
+                && !EN_STOP.contains(&t.as_str())
+                && !garbage_gram(t)
+        })
         .collect();
     grams.sort_by(|a, b| {
         b.1.cmp(&a.1)
             .then_with(|| text.find(a.0.as_str()).cmp(&text.find(b.0.as_str())))
     });
-    let mut keys = entities;
-    for k in known.into_iter().chain(grams.into_iter().map(|(t, _)| t)) {
+    // 实体变体（词干/小写形）排在属性键之后：变体是关联兜底，
+    // 不许挤掉预算/负责人等属性键的名额
+    let is_variant = |e: &String| {
+        entities.iter().any(|o| {
+            if o == e {
+                return false;
+            }
+            // Latin 基名（Tauri）是主形，Tauri框架/小写形是变体；
+            // 汉字词干（青岚）是变体，全称（青岚计划）是主形
+            if e.is_ascii() && o.starts_with(e.as_str()) && !o.is_ascii() {
+                return false;
+            }
+            if !e.is_ascii() && o.is_ascii() && e.starts_with(o.as_str()) {
+                return true;
+            }
+            (o.starts_with(e.as_str()) && !e.is_ascii())
+                || (o.to_lowercase() == e.to_lowercase()
+                    && o.chars().any(|c| c.is_ascii_uppercase())
+                    && !e.chars().any(|c| c.is_ascii_uppercase()))
+        })
+    };
+    let mut keys: Vec<String> = entities.iter().filter(|e| !is_variant(e)).cloned().collect();
+    let variants: Vec<String> = entities.iter().filter(|e| is_variant(e)).cloned().collect();
+    for k in known.into_iter()
+        .chain(grams.into_iter().map(|(t, _)| t))
+        .chain(variants)
+    {
         if !keys.contains(&k) { keys.push(k); }
     }
     // 实体键（项目/人名）占位后上限 6→8，不挤掉预算等属性键
@@ -406,22 +499,42 @@ pub fn extract_nodes_suppressed(
         // 一条消息不只 1 节点 3 句：总结没装下的强信号句拆
         // 残差节点，事实不因 Top3 截断丢失（审计缺陷 2）。
         // 残差收强信号/更正/属性-值句，普通句仍只进总结，
-        // 防长回答节点爆炸；单消息封顶 6 节点。
+        // 防长回答节点爆炸；单消息封顶 12 节点，封顶按重要性取舍。
         let mut candidates = vec![sum];
-        for sent in crate::text::informative_sentences(text) {
-            if candidates.len() >= 6 {
-                break;
-            }
+        // 残差候选先全收再按重要性选：封顶时丢普通句，
+        // 不按出现顺序把后面的更正/属性值事实截掉
+        let mut residual: Vec<(usize, usize, String)> = Vec::new();
+        for (idx, sent) in crate::text::informative_sentences(text).into_iter().enumerate() {
+            // head 误杀守卫：与总结句同前 20 字模板但尾巴不同
+            // 是新事实，只整句已在总结里（或头尾都在）才跳过
             let head: String = sent.chars().take(20).collect();
-            if candidates[0].body.contains(&sent) || candidates[0].body.contains(&head) {
+            let tail: String = {
+                let cs: Vec<char> = sent.chars().collect();
+                cs[cs.len().saturating_sub(20)..].iter().collect()
+            };
+            if candidates[0].body.contains(&sent)
+                || (candidates[0].body.contains(&head)
+                    && candidates[0].body.contains(&tail))
+            {
                 continue;
             }
-            if crate::priority::has_strong_signal(&sent)
-                || crate::text::is_correction_sentence(&sent)
-                || has_attr_value_sentence(&sent)
-            {
-                candidates.push(summarize_node(&sent, &m.role));
-            }
+            let rank = if crate::text::is_correction_sentence(&sent) {
+                0
+            } else if crate::priority::has_strong_signal(&sent) {
+                1
+            } else if has_attr_value_sentence(&sent) {
+                2
+            } else {
+                continue;
+            };
+            residual.push((rank, idx, sent));
+        }
+        residual.sort_by_key(|(rank, idx, _)| (*rank, *idx));
+        // 单消息封顶 12 节点（旧 6 丢多事实长消息的后半事实）
+        residual.truncate(11);
+        residual.sort_by_key(|(_, idx, _)| *idx);
+        for (_, _, sent) in residual {
+            candidates.push(summarize_node(&sent, &m.role));
         }
         for sum in candidates {
             if suppressed_hashes.contains(&tombstone_hash(&sum.body)) {

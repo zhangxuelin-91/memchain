@@ -4122,6 +4122,17 @@ fn handle_team_create(req: &Json) -> Json {
     let b = body_of(req);
     let force = matches!(pick(req, &b, "force"), Some(Json::Bool(true)))
         || matches!(pick(req, &b, "new"), Some(Json::Bool(true)));
+    // 建房幂等键（转让接任用）：意图先落盘、建房带确定性
+    // 键，响应丢失重试同键回同一邀请码，不建第二间房把
+    // 全队劈成两半。键限长防 kv 指针被撑爆。
+    let idempotency_key = pick_str_or_empty(req, &b, "idempotencyKey")
+        .trim()
+        .to_string();
+    let idempotency_key = if idempotency_key.chars().count() <= 128 {
+        idempotency_key
+    } else {
+        String::new()
+    };
     team_with_store(req, |store| {
         let store = match store {
             Some(s) => s,
@@ -4137,9 +4148,18 @@ fn handle_team_create(req: &Json) -> Json {
                     let prev_code = prev.get("code").and_then(|v| v.as_str()).unwrap_or("");
                     let prev_created =
                         prev.get("created").and_then(|v| v.as_f64()).unwrap_or(0.0) as i64;
+                    let prev_key = prev
+                        .get("idempotencyKey")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    // 同幂等键不受 10 秒窗限制：接任中途失败
+                    // 隔几分钟重试也必须落回同一间房
+                    let same_intent = !idempotency_key.is_empty()
+                        && prev_key == idempotency_key;
                     if !prev_code.is_empty()
-                        && now - prev_created >= 0
-                        && now - prev_created < 10_000
+                        && (same_intent
+                            || (now - prev_created >= 0
+                                && now - prev_created < 10_000))
                         && team_rooms()
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
@@ -4172,11 +4192,18 @@ fn handle_team_create(req: &Json) -> Json {
             rooms.retain_room(&code);
             code
         };
-        let room_kv = Json::Obj(vec![
+        let mut room_pairs = vec![
             ("code".into(), Json::Str(code.clone())),
             ("role".into(), Json::Str("captain".into())),
             ("created".into(), Json::Num(now.to_string())),
-        ]);
+        ];
+        if !idempotency_key.is_empty() {
+            room_pairs.push((
+                "idempotencyKey".into(),
+                Json::Str(idempotency_key.clone()),
+            ));
+        }
+        let room_kv = Json::Obj(room_pairs);
         let rollback = |store: &Store| {
             let mut rooms = team_rooms().lock().unwrap_or_else(|e| e.into_inner());
             *rooms = TeamRooms::new();
@@ -4474,10 +4501,24 @@ fn handle_team_push(req: &Json) -> Json {
                 return err_status(403, "房间已解散，等队长重新开房后再操作");
             }
         }
+        // 远程 push 限流（防成员机刷爆事件窗口/落盘）：
+        // 按类型给每分钟上限，心跳 6/分、自动快照 3/分
+        // 都留足余量；本地队长不限（转让重放是突发批量）。
+        // 去重命中在 rooms 内先行判定不计入限流。
+        let max_per_minute = if remote {
+            Some(match kind.as_str() {
+                "chat" => 60,
+                "profile" => 20,
+                "member-snapshot" => 12,
+                _ => 30,
+            })
+        } else {
+            None
+        };
         let pushed = team_rooms()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .push_dedup(
+            .push_dedup_limited(
                 &code,
                 kind_json.clone(),
                 member_id_json.clone(),
@@ -4485,9 +4526,15 @@ fn handle_team_push(req: &Json) -> Json {
                 memchain_storage::now_ms(),
                 dedup_key.clone(),
                 window_ms,
+                max_per_minute,
             );
         match pushed {
-            Some((seq, deduped)) => {
+            memchain_team::TeamPushResult::RateLimited => err_reason(
+                429,
+                "team_push_rate_limited",
+                "发送太频繁了，等一分钟再发",
+            ),
+            memchain_team::TeamPushResult::Pushed(seq, deduped) => {
                 // 副作用只在首次入列时做（!deduped）：去重命中的
                 // 是网络重试，原副作用已做过；照做会在 unban 后
                 // 重踢、重入后重退、队长重建同码房后误删新房。
@@ -4529,7 +4576,7 @@ fn handle_team_push(req: &Json) -> Json {
                     ("persisted".into(), Json::Bool(persisted)),
                 ])
             }
-            None => {
+            memchain_team::TeamPushResult::NoRoom => {
                 note_team_code_failure(req, &b);
                 err_reason(404, "team_room_gone", "房间不存在")
             }
@@ -6377,6 +6424,7 @@ fn handle_with_events(req: &Json, emit: &mut dyn FnMut(Json)) -> Json {
                         "team.inviteDismiss",
                         "team.inviteSend",
                         "team.pingFriend",
+                        "team.identity",
                         "team.syncFrom",
                         "team.mirror",
                         "team.pushRemote",
@@ -6496,6 +6544,7 @@ fn handle_with_events(req: &Json, emit: &mut dyn FnMut(Json)) -> Json {
         "team.inviteDismiss" => routes::handle_team_invite_dismiss(req),
         "team.inviteSend" => routes::handle_team_invite_send(req),
         "team.pingFriend" => routes::handle_team_ping_friend(req),
+        "team.identity" => routes::handle_team_identity(req),
         "messages.truncate" => routes::handle_messages_truncate(req),
         "nodes.create" => routes::handle_nodes_create(req),
         "plugins.patch" => routes::handle_plugins_patch(req),

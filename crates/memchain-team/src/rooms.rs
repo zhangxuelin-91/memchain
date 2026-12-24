@@ -19,7 +19,7 @@
 //! payload 以不透明 JSON 文本存（调用方序列化/反序列化），
 //! 本模块不解析 JSON。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 use crate::collab::{is_valid_member_id, MAX_TEAM_MEMBERS};
 use crate::{CodeRng, MAX_EVENTS};
@@ -80,6 +80,20 @@ pub struct TeamPullOutcome {
 #[derive(Debug, Default)]
 pub struct TeamRooms {
     rooms: BTreeMap<String, TeamRoom>,
+    /// 远程 push 限流滑动窗（key=code/member/kind -> 近
+    /// 60 秒 push 时刻）。只在内存：重启清零无妨，限流是
+    /// 防刷爆窗口不是审计账。落盘 snapshot 不带它。
+    push_times: BTreeMap<String, VecDeque<i64>>,
+}
+
+/// 带限流的 push 结果：房不存在 / 被限流 / 已入列（seq,
+/// deduped）。core 据此回 404 / 429 / ok，不把限流冒充
+/// 房间不存在触发错码计数。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TeamPushResult {
+    NoRoom,
+    RateLimited,
+    Pushed(u64, bool),
 }
 
 impl TeamRooms {
@@ -265,10 +279,7 @@ impl TeamRooms {
             room.seq = room.seq.max(max_seq);
         }
         prune_superseded_snapshots(&mut room.events);
-        if room.events.len() > MAX_EVENTS {
-            let drop = room.events.len() - MAX_EVENTS;
-            room.events.drain(..drop);
-        }
+        trim_events(&mut room.events);
         self.rooms.insert(code, room);
         true
     }
@@ -386,18 +397,98 @@ impl TeamRooms {
         dedup_key: Option<String>,
         window_ms: Option<i64>,
     ) -> Option<(u64, bool)> {
+        match self.push_dedup_limited(
+            code,
+            kind_json,
+            member_id_json,
+            payload_json,
+            now,
+            dedup_key,
+            window_ms,
+            None,
+        ) {
+            TeamPushResult::Pushed(seq, deduped) => Some((seq, deduped)),
+            _ => None,
+        }
+    }
+
+    /// 带远程限流的 push：`max_per_minute` 给定时按
+    /// (房间, 成员, 类型) 滑动窗限速，超限回 RateLimited
+    /// 不入列。去重命中不计入限流（网络重试不该被限流
+    /// 挡住对账）。本地队长 push 传 None 不限（转让重放
+    /// 本来就是突发批量）。成员机刷 chat/profile 灌爆
+    /// 1000 条窗口时，结构事件另有 trim_events 保留兜底。
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_dedup_limited(
+        &mut self,
+        code: &str,
+        kind_json: String,
+        member_id_json: Option<String>,
+        payload_json: Option<String>,
+        now: i64,
+        dedup_key: Option<String>,
+        window_ms: Option<i64>,
+        max_per_minute: Option<usize>,
+    ) -> TeamPushResult {
         // 空幂等键按无键处理：否则所有空键 push 互相去重、
         // 后到的聊天/任务被静默吞掉只回旧 seq。
         let dedup_key = dedup_key.filter(|k| !k.trim().is_empty());
-        let room = self.rooms.get_mut(code)?;
+        let Some(room) = self.rooms.get_mut(code) else {
+            return TeamPushResult::NoRoom;
+        };
         if let Some(key) = &dedup_key {
             if let Some(ev) = room.events.iter().rev().find(|e| {
                 e.dedup_key.as_deref() == Some(key.as_str())
                     && window_ms.map_or(true, |w| now - e.at <= w)
             }) {
-                return Some((ev.seq, true));
+                // 快照去重失效：同内容快照在成员退出/重入后
+                // 重发必须重新入列——leave 已把归约里的
+                // member-snapshot 删掉，去重吞掉重发的话队长
+                // 永远看不到他工作区（内容不变就永远不恢复）。
+                // kick/dissolve/reopen 同理让旧快照失效。
+                let snapshot_kind = kind_json == "\"snapshot\""
+                    || kind_json == "\"member-snapshot\"";
+                let stale = snapshot_kind
+                    && room.events.iter().any(|e| {
+                        e.seq > ev.seq
+                            && (matches!(
+                                e.kind_json.as_str(),
+                                "\"kick\"" | "\"dissolve\"" | "\"reopen\""
+                            ) || (matches!(
+                                e.kind_json.as_str(),
+                                "\"join\"" | "\"leave\""
+                            ) && e.member_id_json == member_id_json))
+                    });
+                if !stale {
+                    return TeamPushResult::Pushed(ev.seq, true);
+                }
             }
         }
+        if let Some(max) = max_per_minute {
+            let key = format!(
+                "{code}\0{}\0{kind_json}",
+                member_id_json.as_deref().unwrap_or("")
+            );
+            // 键数封顶：伪造 memberId 刷键不能把限流表撑爆
+            if self.push_times.len() > 512 {
+                self.push_times.retain(|_, times| {
+                    times.back().map(|t| now - t < 60_000).unwrap_or(false)
+                });
+            }
+            let times = self.push_times.entry(key).or_default();
+            while times
+                .front()
+                .map(|t| now - t >= 60_000)
+                .unwrap_or(false)
+            {
+                times.pop_front();
+            }
+            if times.len() >= max {
+                return TeamPushResult::RateLimited;
+            }
+            times.push_back(now);
+        }
+        let room = self.rooms.get_mut(code).expect("room checked above");
         room.seq += 1;
         let seq = room.seq;
         room.events.push(TeamEvent {
@@ -414,11 +505,8 @@ impl TeamRooms {
         // 也随镜像份数膨胀。剪枝留 seq 空洞无妨：归约按 seq
         // 排序、增量合并按 seq 去重都不要求连续。
         prune_superseded_snapshots(&mut room.events);
-        if room.events.len() > MAX_EVENTS {
-            let drop = room.events.len() - MAX_EVENTS;
-            room.events.drain(..drop);
-        }
-        Some((seq, false))
+        trim_events(&mut room.events);
+        TeamPushResult::Pushed(seq, false)
     }
 
     /// 拉取增量：房不存在返回 None（sidecar 404「房间不存在」）。
@@ -467,7 +555,36 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 /// 每名成员只保留最新一条——心跳不剪会以 15 条/分钟灌满
 /// 1000 条窗口，约 66 分钟后任务/聊天事件被裁丢失。
 /// 归约口径本就只认最新镜像，旧份留着只有体积与裁剪风险。
+/// 例外：解散前每人最新 profile 额外保留（解散期心跳只
+/// 更新 at、昵称冻结在解散前那份，只留全局最新会把冻结
+/// 昵称换成解散期改的名；前端 merge 同口径）。
 fn prune_superseded_snapshots(events: &mut Vec<TeamEvent>) {
+    let mut keep_before_dissolve: Vec<usize> = Vec::new();
+    {
+        let mut latest_profile: Vec<(Option<&str>, usize)> = Vec::new();
+        for (i, ev) in events.iter().enumerate() {
+            match ev.kind_json.as_str() {
+                "\"profile\"" => {
+                    let key = ev.member_id_json.as_deref();
+                    if let Some(slot) =
+                        latest_profile.iter_mut().find(|(k, _)| *k == key)
+                    {
+                        slot.1 = i;
+                    } else {
+                        latest_profile.push((key, i));
+                    }
+                }
+                "\"dissolve\"" => {
+                    for (_, idx) in &latest_profile {
+                        if !keep_before_dissolve.contains(idx) {
+                            keep_before_dissolve.push(*idx);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
     // 从新到旧扫：每种 (kind, member) 首见即最新，保留；
     // 其余同键旧镜像删除。非镜像事件全保留。
     let mut seen: Vec<(&str, Option<&str>)> = Vec::new();
@@ -478,7 +595,7 @@ fn prune_superseded_snapshots(events: &mut Vec<TeamEvent>) {
             continue;
         }
         let key = (kind, ev.member_id_json.as_deref());
-        if seen.contains(&key) {
+        if seen.contains(&key) && !keep_before_dissolve.contains(&i) {
             keep[i] = false;
         } else {
             seen.push(key);
@@ -490,6 +607,37 @@ fn prune_superseded_snapshots(events: &mut Vec<TeamEvent>) {
         idx += 1;
         k
     });
+}
+
+/// 事件窗口裁剪：结构事件（任务/转让/踢人/解散等）优先
+/// 保留，先淘汰最旧的聊天、再 ready、再镜像/心跳，最后
+/// 才动结构事件。旧口径从最旧一刀切：成员刷 1000 条聊天
+/// 就能把任务分派/转让指名挤出窗口，新加入/重连的成员
+/// 拉到的是没有任务的房间。
+fn trim_events(events: &mut Vec<TeamEvent>) {
+    fn droppable_rank(kind: &str) -> u8 {
+        match kind {
+            "\"chat\"" | "\"message\"" => 0,
+            "\"ready\"" => 1,
+            "\"profile\"" | "\"snapshot\"" | "\"member-snapshot\"" => 2,
+            _ => 3,
+        }
+    }
+    while events.len() > MAX_EVENTS {
+        let mut drop_at = 0usize;
+        let mut best_rank = u8::MAX;
+        for (i, ev) in events.iter().enumerate() {
+            let rank = droppable_rank(&ev.kind_json);
+            if rank < best_rank {
+                best_rank = rank;
+                drop_at = i;
+                if rank == 0 {
+                    break;
+                }
+            }
+        }
+        events.remove(drop_at);
+    }
 }
 
 /// 最小 JSON 字符串编码（join 事件的 memberId 用；中文原样 UTF-8，
@@ -876,5 +1024,92 @@ mod tests {
         };
         assert!(restored.restore(code.clone(), room));
         assert_eq!(restored.pull(&code, 0.0).unwrap().events.len(), 1);
+    }
+
+    #[test]
+    fn structural_events_survive_chat_flood_and_rate_limit() {
+        let mut rooms = TeamRooms::new();
+        let code = rooms.create(77, 1_000);
+        rooms.join(&code, "m1", 1_000).unwrap();
+        rooms.push(&code, "\"task\"".into(), Some("\"captain\"".into()),
+            Some("{\"taskId\":\"t1\"}".into()), 1_100).unwrap();
+        rooms.push(&code, "\"transfer\"".into(), Some("\"captain\"".into()),
+            Some("{\"toMemberId\":\"m1\"}".into()), 1_200).unwrap();
+        for i in 0..(MAX_EVENTS + 50) {
+            rooms.push(&code, "\"chat\"".into(), Some("\"m1\"".into()),
+                Some(format!("{{\"text\":\"{i}\"}}")), 2_000 + i as i64).unwrap();
+        }
+        let out = rooms.pull(&code, 0.0).unwrap();
+        assert_eq!(out.events.len(), MAX_EVENTS);
+        assert!(out.events.iter().any(|e| e.kind_json == "\"task\""),
+            "聊天刷爆不挤掉任务");
+        assert!(out.events.iter().any(|e| e.kind_json == "\"transfer\""),
+            "聊天刷爆不挤掉转让指名");
+        // 限流：同成员同类型超每分钟上限回 RateLimited，
+        // 去重命中不计入、窗口过后恢复
+        let mut rooms2 = TeamRooms::new();
+        let code2 = rooms2.create(78, 1_000);
+        rooms2.join(&code2, "m1", 1_000).unwrap();
+        for i in 0..3 {
+            let r = rooms2.push_dedup_limited(&code2, "\"chat\"".into(),
+                Some("\"m1\"".into()), Some("{}".into()), 2_000 + i,
+                Some(format!("c{i}")), None, Some(3));
+            assert!(matches!(r, TeamPushResult::Pushed(_, false)));
+        }
+        let r = rooms2.push_dedup_limited(&code2, "\"chat\"".into(),
+            Some("\"m1\"".into()), Some("{}".into()), 2_100,
+            Some("c0".into()), None, Some(3));
+        assert!(matches!(r, TeamPushResult::Pushed(_, true)), "去重命中不限流");
+        let r = rooms2.push_dedup_limited(&code2, "\"chat\"".into(),
+            Some("\"m1\"".into()), Some("{}".into()), 2_200,
+            Some("c9".into()), None, Some(3));
+        assert_eq!(r, TeamPushResult::RateLimited);
+        let r = rooms2.push_dedup_limited(&code2, "\"chat\"".into(),
+            Some("\"m1\"".into()), Some("{}".into()), 2_200 + 60_000,
+            Some("c9".into()), None, Some(3));
+        assert!(matches!(r, TeamPushResult::Pushed(_, false)), "窗口过后恢复");
+    }
+
+    #[test]
+    fn snapshot_dedup_expires_after_leave_rejoin() {
+        let mut rooms = TeamRooms::new();
+        let code = rooms.create(79, 1_000);
+        rooms.join(&code, "m1", 1_000).unwrap();
+        let snap = "{\"snapshot\":{\"kind\":\"snapshot\",\"sessions\":[]}}";
+        let (seq1, dup1) = rooms.push_dedup(&code,
+            "\"member-snapshot\"".into(), Some("\"m1\"".into()),
+            Some(snap.into()), 1_100, Some("snapshot:m1:abc".into()), None).unwrap();
+        assert!(!dup1);
+        // 同内容重发去重
+        let (seq2, dup2) = rooms.push_dedup(&code,
+            "\"member-snapshot\"".into(), Some("\"m1\"".into()),
+            Some(snap.into()), 1_200, Some("snapshot:m1:abc".into()), None).unwrap();
+        assert!(dup2 && seq2 == seq1);
+        // 退出重入后同内容必须重新入列（leave 已删归约镜像）
+        rooms.push(&code, "\"leave\"".into(), Some("\"m1\"".into()),
+            Some("{}".into()), 1_300).unwrap();
+        rooms.remove_member(&code, "m1");
+        rooms.join(&code, "m1", 1_400).unwrap();
+        let (seq3, dup3) = rooms.push_dedup(&code,
+            "\"member-snapshot\"".into(), Some("\"m1\"".into()),
+            Some(snap.into()), 1_500, Some("snapshot:m1:abc".into()), None).unwrap();
+        assert!(!dup3 && seq3 > seq1, "重入后同内容快照不被去重吞");
+    }
+
+    #[test]
+    fn profile_before_dissolve_kept_by_prune() {
+        let mut rooms = TeamRooms::new();
+        let code = rooms.create(80, 1_000);
+        rooms.join(&code, "m1", 1_000).unwrap();
+        rooms.push(&code, "\"profile\"".into(), Some("\"m1\"".into()),
+            Some("{\"name\":\"原名\"}".into()), 1_100).unwrap();
+        rooms.push(&code, "\"dissolve\"".into(), Some("\"captain\"".into()),
+            None, 1_200).unwrap();
+        rooms.push(&code, "\"profile\"".into(), Some("\"m1\"".into()),
+            Some("{\"name\":\"改名\"}".into()), 1_300).unwrap();
+        let out = rooms.pull(&code, 0.0).unwrap();
+        let profiles: Vec<_> = out.events.iter()
+            .filter(|e| e.kind_json == "\"profile\"").collect();
+        assert_eq!(profiles.len(), 2, "解散前 profile 与最新心跳都保留");
     }
 }

@@ -79,6 +79,12 @@ const OPEN_MARKERS: &[&str] = &[
     "未搞定",
     "还没验收",
     "还没提交",
+    // 短待办形（明天交表/需要提交材料进不了 frontier）
+    "交表",
+    "需要提交",
+    "要提交",
+    "需要交",
+    "待交",
 ];
 const DONE_MARKERS: &[&str] = &[
     "已完成",
@@ -126,6 +132,15 @@ const DONE_MARKERS: &[&str] = &[
     "已经做完",
     "已做完",
     "联调完啦",
+    // 已X 关闭形（已提交/已验收关不掉意图，旧版只有提交了/验收通过）
+    "已提交",
+    "已验收",
+    "已联调",
+    "已测试",
+    "已部署",
+    "已盖章",
+    "已报名",
+    "已采购",
 ];
 /// 取消改述标记（审计：取消X/不用做了/作废关不掉意图）。
 const CANCEL_MARKERS: &[&str] = &[
@@ -230,6 +245,46 @@ fn has_cancel_assertion(text: &str) -> bool {
     true
 }
 
+/// 暂停/搁置断言：暂停了/已搁置/先搁置关闭意图（frontier
+/// 不再反复注入已停的工作）；不要暂停/下一步暂停（计划中）
+/// /暂停后下一步继续推进不关闭。
+fn has_pause_assertion(text: &str) -> bool {
+    if is_question_or_hypothesis(text) {
+        return false;
+    }
+    if ["不要暂停", "不能暂停", "别暂停", "不暂停", "不要搁置", "不能搁置"]
+        .iter()
+        .any(|w| text.contains(w))
+    {
+        return false;
+    }
+    const PAUSE: &[&str] = &[
+        "已暂停", "暂停了", "暂停推进", "先暂停", "暂时暂停", "暂停该",
+        "已搁置", "搁置了", "先搁置", "暂时搁置", "搁置该", "先放一放",
+    ];
+    let Some(at) = PAUSE.iter().filter_map(|m| text.find(m)).min() else {
+        return false;
+    };
+    let after = &text[at..];
+    if ["下一步", "接下来要", "后续要", "恢复推进", "继续推进", "马上继续"]
+        .iter()
+        .any(|w| after.contains(w))
+    {
+        return false;
+    }
+    // 计划中的暂停（下一步暂停联调）不是已暂停断言
+    let past = ["已暂停", "暂停了", "已搁置", "搁置了"]
+        .iter()
+        .any(|w| text.contains(w));
+    if !past
+        && (["下一步", "接下来", "待办"].iter().any(|w| text[..at].contains(w))
+            || ["计划", "准备", "打算"].iter().any(|w| text[..at].ends_with(w)))
+    {
+        return false;
+    }
+    true
+}
+
 /// 完成标记的未否定出现位置：还没验收通过/未做完啦里的
 /// 完成标记被否定，不算 Done（旧版子串命中误关意图）。
 fn done_marker_positions(text: &str) -> Vec<usize> {
@@ -247,6 +302,24 @@ fn done_marker_positions(text: &str) -> Vec<usize> {
             }
         }
     }
+    // 裸「完成」句末断言（联调完成。/青岚计划完成。）：完成在
+    // 句末/标点前且非否定/非计划目标前缀才是 Done；完成时间/
+    // 计划完成联调（完成后接对象）不是关闭形
+    for (at, _) in text.match_indices("完成") {
+        let after = &text[at + "完成".len()..];
+        let sentence_final = after.is_empty()
+            || after.starts_with(['。', '；', ';', '，', ',', '！', '!', '、']);
+        if !sentence_final {
+            continue;
+        }
+        let before: String = text[..at].chars().rev().take(6)
+            .collect::<String>().chars().rev().collect();
+        let negated = ["还没", "尚未", "没有", "没", "未", "待", "需要", "要", "将"]
+            .iter().any(|w| before.ends_with(w));
+        if !negated && !out.contains(&at) {
+            out.push(at);
+        }
+    }
     out
 }
 fn has_done_marker(text: &str) -> bool {
@@ -258,6 +331,17 @@ fn has_done_marker(text: &str) -> bool {
 fn has_open_marker(text: &str) -> bool {
     OPEN_MARKERS.iter().any(|m| {
         text.match_indices(m).any(|(at, _)| {
+            // 计划完成时间/按计划完成不是未完成意图（误开）
+            if ["计划完成", "目标完成"].contains(m) {
+                let after = &text[at + m.len()..];
+                if ["时间", "日期", "期限", "率", "度", "情况", "标准"]
+                    .iter().any(|w| after.starts_with(w))
+                    || text[..at].ends_with('按')
+                {
+                    return false;
+                }
+                return true;
+            }
             if !["要做", "需要完成", "接下来要"].contains(m) {
                 return true;
             }
@@ -275,7 +359,7 @@ pub fn intent_state_of(node: &Node) -> Option<IntentState> {
     let kind_intent = ["intent", "意图", "目标", "任务"]
         .iter()
         .any(|m| node.kind.to_lowercase().contains(m));
-    if has_cancel_assertion(&text) {
+    if has_cancel_assertion(&text) || has_pause_assertion(&text) {
         return Some(IntentState::Done);
     }
     let open = kind_intent || has_open_marker(&text);
@@ -352,7 +436,7 @@ fn shared_ok(ka: &HashSet<String>, kb: &HashSet<String>) -> bool {
 fn shared_ok_hub(
     ka: &HashSet<String>,
     kb: &HashSet<String>,
-    key_df: &std::collections::HashMap<&str, usize>,
+    key_df: &std::collections::HashMap<String, usize>,
     n_nodes: usize,
 ) -> bool {
     let shared: Vec<&String> = ka.intersection(kb).collect();
@@ -363,26 +447,29 @@ fn shared_ok_hub(
                     && key_df.get(k.as_str()).copied().unwrap_or(0) * 2 > n_nodes)
         })
 }
-fn substantive_shared(a: &Node, b: &Node) -> bool {
-    shared_ok(&keys_of(a), &keys_of(b))
-}
-
 /// 完成节点与未完成意图是否同一件工作：共享意图键只证明同项目，
 /// 同项目的另一件工作完成（联调完成）不许误关验收意图（探针
 /// 实测 frontier 被清空）。须正文词面高度重合（意图词被完成
-/// 节点覆盖过半）才算同一件；父/子直连在调用方单独放行。
-fn same_work(open: &Node, done: &Node) -> bool {
-    let toks = |n: &Node| -> HashSet<String> {
-        tokenize(&format!("{} {}", n.title, n.body))
-            .into_iter()
-            .filter(|t| js_len(t) > 1)
-            .collect()
-    };
-    let (a, b) = (toks(open), toks(done));
+/// 节点覆盖过半）才算同一件。词集由 IntentIndex 预计算缓存，
+/// 不许每对候选重分词（frontier 热路径）。
+fn same_work_toks(a: &HashSet<String>, b: &HashSet<String>) -> bool {
     if a.is_empty() {
         return false;
     }
-    a.intersection(&b).count() as f64 / a.len() as f64 >= 0.45
+    a.intersection(b).count() as f64 / a.len() as f64 >= 0.45
+}
+
+fn toks_of(n: &Node) -> HashSet<String> {
+    tokenize(&format!("{} {}", n.title, n.body))
+        .into_iter()
+        .filter(|t| js_len(t) > 1)
+        .collect()
+}
+
+fn entities_of(n: &Node) -> HashSet<String> {
+    crate::extract::entity_keys(&format!("{} {}", n.title, n.body))
+        .into_iter()
+        .collect()
 }
 
 /// 工作动作词：实体+动作同现才算同一件工作（改述关闭用）。
@@ -401,56 +488,107 @@ fn actions_of(n: &Node) -> HashSet<&'static str> {
 /// 取消青岚计划联调）词面重合低、键也可能不足 2 个，
 /// same_work 关不掉。共享实体键（项目/人名）且共享动作词
 /// 即同一件工作；同项目不同动作（联调完成≠验收）不误关。
-fn entity_action_same_work(open: &Node, done: &Node) -> bool {
-    let ea: HashSet<String> = crate::extract::entity_keys(&format!("{} {}", open.title, open.body))
-        .into_iter().collect();
-    let eb: HashSet<String> = crate::extract::entity_keys(&format!("{} {}", done.title, done.body))
-        .into_iter().collect();
-    if ea.intersection(&eb).next().is_none() {
-        // 实体键抽不到时退到意图键实质共享
-        if !substantive_shared(open, done) {
-            return false;
+/// 实体/动作/键全走 IntentIndex 缓存，不逐对重抽。
+fn entity_action_same_work(index: &IntentIndex, i: usize, j: usize) -> bool {
+    if index.entities_all[i].intersection(&index.entities_all[j]).next().is_none()
+        && !shared_ok(&index.keys_all[i], &index.keys_all[j])
+    {
+        return false;
+    }
+    !index.actions_all[i].is_empty()
+        && index.actions_all[i]
+            .intersection(&index.actions_all[j])
+            .next()
+            .is_some()
+}
+
+/// intent 倒排+缓存索引：键/状态/实体/动作/词集每节点只算一遍，
+/// derive/frontier/render 共用。旧版 frontier 每对 Open×Done
+/// 重抽实体键+重分词，1600 节点实测 11.9s/轮。
+struct IntentIndex {
+    keys_all: Vec<HashSet<String>>,
+    by_key: std::collections::HashMap<String, Vec<usize>>,
+    key_df: std::collections::HashMap<String, usize>,
+    states: Vec<Option<IntentState>>,
+    entities_all: Vec<HashSet<String>>,
+    by_entity: std::collections::HashMap<String, Vec<usize>>,
+    actions_all: Vec<HashSet<&'static str>>,
+    toks_all: Vec<HashSet<String>>,
+}
+
+impl IntentIndex {
+    fn build(nodes: &[Node], full: bool) -> Self {
+        let keys_all: Vec<HashSet<String>> = nodes.iter().map(keys_of).collect();
+        let mut by_key: std::collections::HashMap<String, Vec<usize>> = Default::default();
+        for (i, ks) in keys_all.iter().enumerate() {
+            for k in ks {
+                by_key.entry(k.clone()).or_default().push(i);
+            }
+        }
+        let key_df = by_key.iter().map(|(k, v)| (k.clone(), v.len())).collect();
+        let states = nodes.iter().map(intent_state_of).collect();
+        let (entities_all, by_entity, actions_all, toks_all) = if full {
+            let entities_all: Vec<HashSet<String>> =
+                nodes.iter().map(entities_of).collect();
+            let mut by_entity: std::collections::HashMap<String, Vec<usize>> =
+                Default::default();
+            for (i, es) in entities_all.iter().enumerate() {
+                for e in es {
+                    by_entity.entry(e.clone()).or_default().push(i);
+                }
+            }
+            (
+                entities_all,
+                by_entity,
+                nodes.iter().map(actions_of).collect(),
+                nodes.iter().map(toks_of).collect(),
+            )
+        } else {
+            (Vec::new(), Default::default(), Vec::new(), Vec::new())
+        };
+        IntentIndex {
+            keys_all,
+            by_key,
+            key_df,
+            states,
+            entities_all,
+            by_entity,
+            actions_all,
+            toks_all,
         }
     }
-    let (aa, ab) = (actions_of(open), actions_of(done));
-    !aa.is_empty() && aa.intersection(&ab).next().is_some()
 }
 
 /// 从节点集合派生全部工作意图（Open+Done），关联事实边一并算好。
 pub fn derive_intents(nodes: &[Node]) -> Vec<WorkIntent> {
-    // 键只解析一遍 + 倒排候选（旧版每 intent 扫全节点并
-    // 重解析双方键，4000 节点实测 24.7s/轮）
-    let keys_all: Vec<HashSet<String>> = nodes.iter().map(keys_of).collect();
-    let mut by_key: std::collections::HashMap<&str, Vec<usize>> = Default::default();
-    for (i, ks) in keys_all.iter().enumerate() {
-        for k in ks { by_key.entry(k.as_str()).or_default().push(i); }
-    }
-    let key_df: std::collections::HashMap<&str, usize> = by_key
-        .iter()
-        .map(|(k, v)| (*k, v.len()))
-        .collect();
+    let index = IntentIndex::build(nodes, false);
+    derive_intents_with(nodes, &index)
+}
+
+fn derive_intents_with(nodes: &[Node], index: &IntentIndex) -> Vec<WorkIntent> {
     // 关联事实排除已被新版取代的旧版与已完成意图（旧事实
     // 不靠 intent 边回流进 frontier 注入）
     let superseded = crate::search::superseded_node_ids(nodes);
     let mut out: Vec<WorkIntent> = Vec::new();
     for (idx, node) in nodes.iter().enumerate() {
-        let Some(state) = intent_state_of(node) else { continue; };
+        let Some(state) = index.states[idx] else { continue; };
         let priority = priority_of(&node.kind, node.score.round() as i64, &node.body);
         // 显式 Open 意图不因 P3 丢弃（短待办分低但正是 frontier
         // 要注入的未完成工作）；P3 只过滤 Done/普通低优先
         if priority == Priority::P3 && state != IntentState::Open { continue; }
         let mut cand: HashSet<usize> = HashSet::new();
-        for k in &keys_all[idx] {
-            if let Some(v) = by_key.get(k.as_str()) { cand.extend(v.iter().copied()); }
+        for k in &index.keys_all[idx] {
+            if let Some(v) = index.by_key.get(k) { cand.extend(v.iter().copied()); }
         }
         // 父链是提炼顺序链不是因果链：父/子直连须再共享
         // 实质键才算关联，防无关邻居污染 frontier
         let mut facts: Vec<&Node> = cand.into_iter()
             .filter(|&j| {
                 j != idx
-                    && shared_ok_hub(&keys_all[idx], &keys_all[j], &key_df, nodes.len())
+                    && shared_ok_hub(&index.keys_all[idx], &index.keys_all[j],
+                        &index.key_df, nodes.len())
                     && !superseded.contains(&nodes[j].id)
-                    && intent_state_of(&nodes[j]) != Some(IntentState::Done)
+                    && index.states[j] != Some(IntentState::Done)
             })
             .map(|j| &nodes[j]).collect();
         facts.sort_by(|a, b| b.created.cmp(&a.created).then_with(|| a.id.cmp(&b.id)));
@@ -472,6 +610,7 @@ pub fn derive_intents(nodes: &[Node]) -> Vec<WorkIntent> {
 /// 字母编号等区分标记。抽不到对象词时为空集（兼容旧口径）。
 fn object_words(
     n: &Node,
+    keys: &HashSet<String>,
     ents: &HashSet<String>,
     acts: &HashSet<&'static str>,
 ) -> (HashSet<String>, HashSet<String>) {
@@ -487,12 +626,12 @@ fn object_words(
     ];
     let text = format!("{} {}", n.title, n.body);
     let mut out: HashSet<String> = HashSet::new();
-    for k in keys_of(n) {
+    for k in keys {
         if !is_generic_intent_key(&k)
-            && !ents.iter().any(|e| e.to_lowercase() == k)
+            && !ents.iter().any(|e| e.to_lowercase() == *k)
             && !acts.iter().any(|a| *a == k)
         {
-            out.insert(k);
+            out.insert(k.clone());
         }
     }
     for w in OBJECT_NOUNS {
@@ -523,25 +662,44 @@ fn object_words(
 
 /// 未完成工作前沿：Open 意图按优先级、新近排序，至多 limit 条。
 pub fn intent_frontier(nodes: &[Node], limit: usize) -> Vec<WorkIntent> {
-    // 跨节点关闭：更晚出现的 Done 节点与 Open 意图共享 ≥2 实质键
-    // 或父子直连时，旧意图视为已关闭，不再反复注入过期任务
-    // （nvwabase intent 完成由图结构编码的派生版）。
-    let done_nodes: Vec<&Node> = nodes
-        .iter()
-        .filter(|n| intent_state_of(n) == Some(IntentState::Done))
-        .collect();
+    let index = IntentIndex::build(nodes, true);
+    intent_frontier_with(nodes, limit, &index)
+}
+
+fn intent_frontier_with(
+    nodes: &[Node],
+    limit: usize,
+    index: &IntentIndex,
+) -> Vec<WorkIntent> {
+    // 跨节点关闭：Done 节点与 Open 意图共享实质键+词面重合，
+    // 或共享实体+动作时，旧意图视为已关闭。候选只走键/实体
+    // 倒排（关闭判定本就要求共享键或实体，与全扫等价）；
+    // 同 created 时以节点顺序定先后（完成在后关闭、意图在后
+    // 是重开不关闭），批量提炼同毫秒不许关不掉。
+    let idx_by_id: std::collections::HashMap<&str, usize> =
+        nodes.iter().enumerate().map(|(i, n)| (n.id.as_str(), i)).collect();
     let closed = |intent: &WorkIntent| -> bool {
-        let Some(src) = nodes.iter().find(|n| n.id == intent.id) else {
+        let Some(&src) = idx_by_id.get(intent.id.as_str()) else {
             return false;
         };
-        done_nodes.iter().any(|d| {
-            d.id != src.id
-                && d.created > src.created
-                && ((substantive_shared(src, d) && same_work(src, d))
-                    || entity_action_same_work(src, d))
+        let mut cand: HashSet<usize> = HashSet::new();
+        for k in &index.keys_all[src] {
+            if let Some(v) = index.by_key.get(k) { cand.extend(v.iter().copied()); }
+        }
+        for e in &index.entities_all[src] {
+            if let Some(v) = index.by_entity.get(e) { cand.extend(v.iter().copied()); }
+        }
+        cand.into_iter().any(|d| {
+            d != src
+                && index.states[d] == Some(IntentState::Done)
+                && (nodes[d].created > nodes[src].created
+                    || (nodes[d].created == nodes[src].created && d > src))
+                && ((shared_ok(&index.keys_all[src], &index.keys_all[d])
+                        && same_work_toks(&index.toks_all[src], &index.toks_all[d]))
+                    || entity_action_same_work(index, src, d))
         })
     };
-    let mut open: Vec<WorkIntent> = derive_intents(nodes)
+    let mut open: Vec<WorkIntent> = derive_intents_with(nodes, index)
         .into_iter()
         .filter(|i| i.state == IntentState::Open && !closed(i))
         .collect();
@@ -554,8 +712,6 @@ pub fn intent_frontier(nodes: &[Node], limit: usize) -> Vec<WorkIntent> {
     });
     // 同标题/同实体+动作的改述重复只留一条（优先级高/新者
     // 已排前），frontier 名额不被同一任务的复述占满
-    let by_id: std::collections::HashMap<&str, &Node> =
-        nodes.iter().map(|n| (n.id.as_str(), n)).collect();
     let mut seen_title: HashSet<String> = HashSet::new();
     let mut seen_sig: Vec<(
         HashSet<String>,
@@ -567,18 +723,17 @@ pub fn intent_frontier(nodes: &[Node], limit: usize) -> Vec<WorkIntent> {
         if !seen_title.insert(i.title.clone()) {
             return false;
         }
-        if let Some(src) = by_id.get(i.id.as_str()) {
-            let ents: HashSet<String> =
-                crate::extract::entity_keys(&format!("{} {}", src.title, src.body))
-                    .into_iter().collect();
-            let acts = actions_of(src);
+        if let Some(&src) = idx_by_id.get(i.id.as_str()) {
+            let ents = &index.entities_all[src];
+            let acts = &index.actions_all[src];
             if !ents.is_empty() && !acts.is_empty() {
-                let (objs, marks) = object_words(src, &ents, &acts);
+                let (objs, marks) =
+                    object_words(&nodes[src], &index.keys_all[src], ents, acts);
                 let dup = seen_sig.iter().any(|(e, a, o, m)| {
-                    e.intersection(&ents).next().is_some()
-                        && a.intersection(&acts).next().is_some()
+                    e.intersection(ents).next().is_some()
+                        && a.intersection(acts).next().is_some()
                         // 动作集须大体重合，同项目两件不同工作不误并
-                        && a.intersection(&acts).count() * 2 >= a.len().min(acts.len())
+                        && a.intersection(acts).count() * 2 >= a.len().min(acts.len())
                         // 对象区分：双方都有对象词且无交集 = 两件工作
                         // （联调接口 vs 联调数据），不误并
                         && (o.is_empty()
@@ -593,7 +748,7 @@ pub fn intent_frontier(nodes: &[Node], limit: usize) -> Vec<WorkIntent> {
                 if dup {
                     return false;
                 }
-                seen_sig.push((ents, acts, objs, marks));
+                seen_sig.push((ents.clone(), acts.clone(), objs, marks));
             }
         }
         true
@@ -628,7 +783,8 @@ fn render_intent_frontier_inner(
 ) -> String {
     // 先过滤相关再截 5：旧版先截 5 条高优先再门控，相关但
     // 排位靠后的意图被无关高优先挤掉、过滤后一条不剩
-    let mut frontier = intent_frontier(nodes, usize::MAX);
+    let index = IntentIndex::build(nodes, true);
+    let mut frontier = intent_frontier_with(nodes, usize::MAX, &index);
     if let Some((query, hit_ids)) = gate {
         let q = query.trim();
         // 续聊判定收窄：剥掉续聊词与语气词后无具体话题才算
@@ -659,19 +815,26 @@ fn render_intent_frontier_inner(
                 .iter()
                 .filter(|c| c.chars().count() >= 2)
                 .collect();
-            let by_id: std::collections::HashMap<&str, &Node> =
-                nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+            let idx_by_id: std::collections::HashMap<&str, usize> =
+                nodes.iter().enumerate().map(|(i, n)| (n.id.as_str(), i)).collect();
+            let q_lower = q.to_lowercase();
+            let qgrams: HashSet<String> = tokenize(q)
+                .into_iter()
+                .filter(|t| js_len(t) == 2)
+                .collect();
             frontier.retain(|intent| {
                 if hit_ids.contains(&intent.id)
                     || intent.fact_ids.iter().any(|f| hit_ids.contains(f))
                 {
                     return true;
                 }
-                // 键重合：意图键出现在查询里，或查询块出现在
-                // 意图标题/正文/关联事实标题里
-                if let Some(src) = by_id.get(intent.id.as_str()) {
-                    let keys = keys_of(src);
-                    if keys.iter().any(|k| q.to_lowercase().contains(k)) {
+                // 键/实体/词集全走 IntentIndex 缓存，不逐条重抽
+                if let Some(&src_idx) = idx_by_id.get(intent.id.as_str()) {
+                    let src = &nodes[src_idx];
+                    if index.keys_all[src_idx]
+                        .iter()
+                        .any(|k| q_lower.contains(k))
+                    {
                         return true;
                     }
                     if chunks.iter().any(|c| {
@@ -681,24 +844,17 @@ fn render_intent_frontier_inner(
                     }) {
                         return true;
                     }
-                    // 实体键出现在查询里（青岚计划验收进展如何：
-                    // 整块不是正文子串，但实体+动作都在）
-                    let ents = crate::extract::entity_keys(
-                        &format!("{} {}", src.title, src.body),
-                    );
-                    if ents.iter().any(|e| q.contains(e.as_str())) {
+                    if index.entities_all[src_idx]
+                        .iter()
+                        .any(|e| q.contains(e.as_str()))
+                    {
                         return true;
                     }
                     // 二元组重合 ≥2（查询块被进展/如何等尾巴粘住时）
-                    let qgrams: HashSet<String> = tokenize(q)
-                        .into_iter()
-                        .filter(|t| js_len(t) == 2)
-                        .collect();
-                    let shared = tokenize(&format!("{} {}", src.title, src.body))
-                        .into_iter()
-                        .filter(|t| js_len(t) == 2 && qgrams.contains(t))
-                        .collect::<HashSet<_>>()
-                        .len();
+                    let shared = index.toks_all[src_idx]
+                        .iter()
+                        .filter(|t| js_len(t) == 2 && qgrams.contains(*t))
+                        .count();
                     if shared >= 2 {
                         return true;
                     }

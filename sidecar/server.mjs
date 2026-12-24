@@ -116,7 +116,9 @@ function isLanAllowedRequest(method, path) {
     || (method === 'POST' && path === '/api/team/push')
     // 好友直邀收件：只收邀请进收件箱，不自动进房（core 校验
     // 局域网地址+6 位码、去重过期，接受才走 join）
-    || (method === 'POST' && path === '/api/team/invite');
+    || (method === 'POST' && path === '/api/team/invite')
+    // 直邀前身份确认：只回信标本就公开的发现 id/port
+    || (method === 'GET' && path === '/api/team/identity');
 }
 // [lan:end]
 const here = dunce(dirname(fileURLToPath(import.meta.url)));
@@ -589,6 +591,7 @@ const ROUTES = [
   ['POST', '/api/team/invites/dismiss', 'team.inviteDismiss', 'body', { channel: 'aux', outdatedWhat: '好友直邀' }],
   ['POST', '/api/team/invite-send', 'team.inviteSend', 'body', { timeout: 15000, channel: 'aux', outdatedWhat: '好友直邀' }],
   ['POST', '/api/team/ping-friend', 'team.pingFriend', 'body', { timeout: 10000, channel: 'aux', outdatedWhat: '好友探活' }],
+  ['GET', '/api/team/identity', 'team.identity', undefined, { channel: 'aux', outdatedWhat: '好友身份确认' }],
   // 局域网好友自动发现：core 启动后 UDP 广播信标+监听收集
   // peer（真值 memchain-team discover），这里只把昵称参数
   // （?name=，界面设的显示名）、实际监听端口与网卡清单喂
@@ -717,9 +720,22 @@ function cacheTeamEvent(code, event, members) {
     // 增量客户端拿到的是最新一份，旧份只有体积。
     if (event.type === 'snapshot' || event.type === 'member-snapshot'
       || event.type === 'profile') {
+      // 解散前每人最新 profile 保留（同 core/前端 merge：
+      // 解散期心跳只更新 at、昵称冻结在解散前那份）
+      const keepProfileSeqs = new Set();
+      if (event.type === 'profile') {
+        const latestBefore = new Map();
+        for (const e of c.events) {
+          if (e.type === 'profile') latestBefore.set(e.memberId, e.seq);
+          else if (e.type === 'dissolve') {
+            for (const seq of latestBefore.values()) keepProfileSeqs.add(seq);
+          }
+        }
+      }
       for (let i = c.events.length - 1; i >= 0; i--) {
         if (c.events[i].type === event.type
-          && c.events[i].memberId === event.memberId) {
+          && c.events[i].memberId === event.memberId
+          && !keepProfileSeqs.has(c.events[i].seq)) {
           c.bytes -= c.eventBytes[i] || 0;
           if (!Array.isArray(c.pruned)) c.pruned = [];
           c.pruned.push(c.events[i].seq);
@@ -734,12 +750,25 @@ function cacheTeamEvent(code, event, members) {
     c.eventBytes.push(bytes);
     c.bytes += bytes;
     c.seq = event.seq;
-    // 条数 + 字节双上限：从最旧开始淘汰（窗口前端缺口
-    // 由 cachedTeamPull 检出并回落 core，不冒充完整增量）。
+    // 条数 + 字节双上限：结构事件（任务/转让/踢人等）
+    // 优先保留，先淘汰最旧聊天、再 ready、再镜像/心跳
+    // （同 core trim_events；窗口缺口由 cachedTeamPull
+    // 检出并回落 core，不冒充完整增量）。
+    const droppableRank = (t) => (t === 'chat' || t === 'message' ? 0
+      : t === 'ready' ? 1
+        : t === 'profile' || t === 'snapshot'
+          || t === 'member-snapshot' ? 2 : 3);
     while (c.events.length > TEAM_CACHE_MAX_EVENTS
       || (c.bytes > TEAM_CACHE_MAX_BYTES && c.events.length > 1)) {
-      c.bytes -= c.eventBytes.shift() || 0;
-      c.events.shift();
+      let dropAt = 0;
+      let bestRank = Infinity;
+      for (let i = 0; i < c.events.length; i++) {
+        const rank = droppableRank(c.events[i].type);
+        if (rank < bestRank) { bestRank = rank; dropAt = i; if (!rank) break; }
+      }
+      c.bytes -= c.eventBytes[dropAt] || 0;
+      c.events.splice(dropAt, 1);
+      c.eventBytes.splice(dropAt, 1);
     }
     // 单条事件本身超字节上限：不留在缓存（seq 已推进，
     // cachedTeamPull 对旧 since 回 null 落 core 真值）。

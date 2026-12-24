@@ -245,9 +245,20 @@ fn snapshot_sessions(p: &Value) -> usize {
 /// 只认名单时老成员（资料心跳每人只留最新、不会被裁）会被
 /// 误判不存在、改派/转让失效；已退出/被踢者的资料 at 已置
 /// 零，不会被误认还在房里。
-fn is_known_member(st: &CollabState, id: &str) -> bool {
+fn is_known_member(
+    st: &CollabState,
+    id: &str,
+    ever_profile: &HashSet<String>,
+    departed: &HashSet<String>,
+) -> bool {
+    // 剪枝日志每人只剩最新 profile：改派/转让发生在最新
+    // 心跳之前时时序上 profile 还没出现，只认当前 profiles
+    // 会误判目标不存在丢事件（与前端 teamCollab 同口径）。
+    // 曾经有 profile 且时序上未退出/被踢即认人；已退出者
+    // 由 departed 挡住，旧指名不能凭未来心跳复活。
     st.members.iter().any(|m| m == id)
         || st.profiles.get(id).map(|p| p.at > 0).unwrap_or(false)
+        || (ever_profile.contains(id) && !departed.contains(id))
 }
 
 /// 归约事件集合：先按 seq 去重排序再逐条应用，乱序/重复到达
@@ -271,6 +282,12 @@ pub fn reduce_events(events: &[CollabEvent]) -> CollabState {
     // 归约 O(n^2)，长轮询每轮全量归约时卡帧。
     let mut chat_keys: HashSet<(String, String)> = HashSet::new();
     let mut bound_children: HashSet<String> = HashSet::new();
+    let ever_profile: HashSet<String> = sorted
+        .iter()
+        .filter(|e| e.kind == "profile" && !e.member_id.trim().is_empty())
+        .map(|e| e.member_id.trim().to_string())
+        .collect();
+    let mut departed: HashSet<String> = HashSet::new();
     for ev in sorted {
         st.last_seq = st.last_seq.max(ev.seq);
         // 解散即冻结：除重开/退出/踢人清理外，聊天/任务/状态/
@@ -285,6 +302,7 @@ pub fn reduce_events(events: &[CollabEvent]) -> CollabState {
             if ev.kind == "profile" {
                 let member = ev.member_id.trim();
                 if !member.is_empty() {
+                    departed.remove(member);
                     match st.profiles.get_mut(member) {
                         Some(profile) => profile.at = ev.at,
                         None => {
@@ -311,6 +329,7 @@ pub fn reduce_events(events: &[CollabEvent]) -> CollabState {
         let member = ev.member_id.trim();
         match ev.kind.as_str() {
             "join" => {
+                departed.remove(member);
                 if !member.is_empty() && !st.members.iter().any(|m| m == member) {
                     st.members.push(member.to_string());
                 }
@@ -319,6 +338,7 @@ pub fn reduce_events(events: &[CollabEvent]) -> CollabState {
                 if member.is_empty() {
                     continue;
                 }
+                departed.remove(member);
                 let multi = p
                     .get("multiModels")
                     .and_then(Value::as_array)
@@ -468,10 +488,10 @@ pub fn reduce_events(events: &[CollabEvent]) -> CollabState {
                     .get(&task_id)
                     .map(|t| {
                         t.assignee.is_empty()
-                            || (t.assignee != CAPTAIN_ID && !is_known_member(&st, &t.assignee))
+                            || (t.assignee != CAPTAIN_ID && !is_known_member(&st, &t.assignee, &ever_profile, &departed))
                     })
                     .unwrap_or(false);
-                let member_known = is_known_member(&st, member);
+                let member_known = is_known_member(&st, member, &ever_profile, &departed);
                 if let Some(t) = st.tasks.get_mut(&task_id) {
                     // 指派人本人或队长可改；未指派任务队员改
                     // 状态即认领（assignee 落到认领者），之后
@@ -551,7 +571,7 @@ pub fn reduce_events(events: &[CollabEvent]) -> CollabState {
                 if member == CAPTAIN_ID {
                     let task_id = pstr(p, "taskId");
                     let to = pstr(p, "assignee");
-                    let valid = to == CAPTAIN_ID || is_known_member(&st, &to);
+                    let valid = to == CAPTAIN_ID || is_known_member(&st, &to, &ever_profile, &departed);
                     if valid {
                         if let Some(task) = st.tasks.get_mut(&task_id) {
                             if task.status != "done" {
@@ -562,6 +582,9 @@ pub fn reduce_events(events: &[CollabEvent]) -> CollabState {
                 }
             }
             "leave" => {
+                if !member.is_empty() {
+                    departed.insert(member.to_string());
+                }
                 st.members.retain(|m| m != member);
                 st.ready.remove(member);
                 // 资料保留昵称（聊天历史还要显示名字）但
@@ -581,6 +604,9 @@ pub fn reduce_events(events: &[CollabEvent]) -> CollabState {
             "kick" => {
                 if member == CAPTAIN_ID {
                     let who = pstr(p, "memberId");
+                    if !who.is_empty() {
+                        departed.insert(who.clone());
+                    }
                     st.members.retain(|m| m != &who);
                     st.ready.remove(&who);
                     if let Some(profile) = st.profiles.get_mut(&who) {
@@ -611,7 +637,7 @@ pub fn reduce_events(events: &[CollabEvent]) -> CollabState {
                     // 目标必须是房里真实成员：指名已退出/被踢
                     // 的人或队长自己时 pending 永远等不到接任
                     // （或队长自接自），界面一直挂着待转让。
-                    if to != CAPTAIN_ID && is_known_member(&st, &to) {
+                    if to != CAPTAIN_ID && is_known_member(&st, &to, &ever_profile, &departed) {
                         st.pending_transfer = Some((to, ev.seq));
                         // 旧队长自报 memberId 供接任重放 remap
                         // 'captain' 归属；报队长标识/空按没报。
@@ -638,7 +664,7 @@ pub fn reduce_events(events: &[CollabEvent]) -> CollabState {
                 let normalized_url = crate::normalize_captain_url(&url);
                 if designated
                     && from == member
-                    && is_known_member(&st, member)
+                    && is_known_member(&st, member, &ever_profile, &departed)
                     && crate::is_valid_code(&code)
                 {
                     if let Some(captain_url) = normalized_url {
@@ -1227,6 +1253,33 @@ mod tests {
             reduce_events(&[join, b, a]),
             "同 seq 冲突须确定性收敛"
         );
+    }
+
+    #[test]
+    fn pruned_profile_still_known_for_reassign_and_transfer() {
+        // 剪枝日志：join 已被窗口裁掉、profile 只剩最新一份
+        // 且排在改派/转让之后。旧口径目标未知、事件被丢；
+        // ever-profile 认人后与全量日志归约一致。
+        let log = vec![
+            ev(10, "task", "captain", json!({"taskId":"t1","title":"活","assignee":"m2"})),
+            ev(11, "reassign", "captain", json!({"taskId":"t1","assignee":"m1"})),
+            ev(12, "transfer", "captain", json!({"toMemberId":"m1","captainMemberId":"old"})),
+            ev(99, "profile", "m1", json!({"name":"小明","model":"p / m"})),
+            ev(100, "profile", "m2", json!({"name":"小红","model":"p / m"})),
+        ];
+        let st = reduce_events(&log);
+        assert_eq!(st.tasks["t1"].assignee, "m1", "剪枝后改派不丢");
+        assert_eq!(st.pending_transfer, Some(("m1".into(), 12)));
+        // 已退出者不凭未来心跳复活：leave 后、rejoin 心跳前
+        // 的转让指名仍无效
+        let log2 = vec![
+            ev(1, "profile", "m1", json!({"name":"小明","model":"p / m"})),
+            ev(2, "leave", "m1", json!({})),
+            ev(3, "transfer", "captain", json!({"toMemberId":"m1"})),
+            ev(4, "profile", "m1", json!({"name":"小明","model":"p / m"})),
+        ];
+        assert!(reduce_events(&log2).pending_transfer.is_none(),
+            "退出期间指名不生效");
     }
 
     #[test]

@@ -179,6 +179,11 @@ fn has_update_marker(body: &str) -> bool {
         &[
             "改为",
             "改成",
+            "改到",
+            "调到",
+            "推迟到",
+            "提前到",
+            "换成",
             "更新为",
             "调整为",
             "以此为准",
@@ -241,31 +246,55 @@ fn build_corpus(nodes: &[Node], mode: SearchMode) -> Corpus {
         len_legacy_sum += e.len_legacy;
     }
     let mut cohorts: HashMap<String, Vec<CohortItem>> = HashMap::new();
+    // 无主体对（预算改为2000元）先按属性收集：该属性在语料里
+    // 只有一个主体时归入该主体组（无主体更新取代旧版）；多主体
+    // 时自成一组，不许误取代任一主体；双方都无主体同组互比。
+    let mut subjectless: HashMap<String, Vec<CohortItem>> = HashMap::new();
+    let mut subjects_by_attr: HashMap<String, HashSet<String>> = HashMap::new();
     for (n, e) in nodes.iter().zip(entries.iter()) {
         if mode == SearchMode::Bm25 {
             break; // 时序分组只有 hybrid 用
         }
         for p in &e.pairs {
+            let item = CohortItem {
+                id: n.id.clone(),
+                value: crate::doc::canon_value(&p.value),
+                created: n.created,
+                tentative: p.tentative
+                    || has_draft_marker(&p.subject)
+                    || has_draft_marker(&n.title)
+                    || has_draft_marker(&n.kind),
+                update_marker: has_update_marker(&n.body),
+            };
             if p.subject.is_empty() || js_len(&p.subject) < 2 {
+                subjectless
+                    .entry(canon_attr(&p.attr).to_string())
+                    .or_default()
+                    .push(item);
                 continue;
             }
             // 属性按同义词归一分组：旧版写「预算」、新版写「经费」
             // 是同一事实，不归一则两组各只有一个值、时序取代永不
             // 触发，旧版靠词面重复压过新版（审计实测）。
-            cohorts
-                .entry(format!("{}|{}", canon_subject(&p.subject), canon_attr(&p.attr)))
+            let subject = canon_subject(&p.subject).to_string();
+            subjects_by_attr
+                .entry(canon_attr(&p.attr).to_string())
                 .or_default()
-                .push(CohortItem {
-                    id: n.id.clone(),
-                    value: crate::doc::canon_value(&p.value),
-                    created: n.created,
-                    tentative: p.tentative
-                        || has_draft_marker(&p.subject)
-                        || has_draft_marker(&n.title)
-                        || has_draft_marker(&n.kind),
-                    update_marker: has_update_marker(&n.body),
-                });
+                .insert(subject.clone());
+            cohorts
+                .entry(format!("{}|{}", subject, canon_attr(&p.attr)))
+                .or_default()
+                .push(item);
         }
+    }
+    for (attr, items) in subjectless {
+        let key = match subjects_by_attr.get(&attr) {
+            Some(subjects) if subjects.len() == 1 => {
+                format!("{}|{}", subjects.iter().next().unwrap(), attr)
+            }
+            _ => format!("|{attr}"),
+        };
+        cohorts.entry(key).or_default().extend(items);
     }
     cohorts.retain(|_, list| {
         let values: HashSet<&str> = list.iter().map(|x| x.value.as_str()).collect();
@@ -448,10 +477,26 @@ fn contains_value(haystack: &str, value: &str) -> bool {
 /// 节点降权拦截并带 mistakeBlocked 标注。
 pub fn apply_mistakes(
     q: &str,
+    scored: Vec<SearchHit>,
+    nodes: &[Node],
+    mistakes: &[Mistake],
+    session_ids: Option<&HashSet<String>>,
+) -> Vec<SearchHit> {
+    apply_mistakes_inner(q, scored, nodes, mistakes, session_ids, None)
+}
+
+/// topk 版（search_memory 热路径）：拦截扫描只覆盖可能进最终
+/// TopK 的前段（纠正节点定位/注入仍全表按 id 查），大结果集
+/// ×多记错不做全笛卡尔扫描。预计算：每条记错的信号/属性对/
+/// 归一文本、每条命中的归一正文/属性对/二元组只算一遍，
+/// 旧版每对 (记错,命中) 重抽对+重归一+重分词。
+fn apply_mistakes_inner(
+    q: &str,
     mut scored: Vec<SearchHit>,
     nodes: &[Node],
     mistakes: &[Mistake],
     session_ids: Option<&HashSet<String>>,
+    topk: Option<usize>,
 ) -> Vec<SearchHit> {
     let node_by_id: HashMap<&str, &Node> = nodes.iter().map(|n| (n.id.as_str(), n)).collect();
     let all: Vec<&Mistake> = mistakes
@@ -473,18 +518,47 @@ pub fn apply_mistakes(
     if all.is_empty() {
         return scored;
     }
+    struct MistakePrep {
+        strong: Vec<String>,
+        weak: Vec<String>,
+        wrong_pairs: Vec<crate::doc::AttrValue>,
+        correct_pairs: Vec<crate::doc::AttrValue>,
+        wrong_norm: String,
+        correct_norm: String,
+        wrong_head: String,
+        wrong_toks: Vec<String>,
+    }
+    let preps: Vec<MistakePrep> = all
+        .iter()
+        .map(|m| {
+            let (strong, weak) = mistake_signals(m);
+            let wrong_norm = norm_text(&m.wrong);
+            MistakePrep {
+                strong,
+                weak,
+                wrong_pairs: crate::doc::extract_pairs(&m.wrong),
+                correct_pairs: crate::doc::extract_pairs(&m.correct),
+                wrong_head: wrong_norm.chars().take(24).collect(),
+                wrong_norm,
+                correct_norm: norm_text(&m.correct),
+                wrong_toks: tokenize(&m.wrong)
+                    .into_iter()
+                    .filter(|t| js_len(t) > 1)
+                    .collect(),
+            }
+        })
+        .collect();
     // 记错传递闭包（审计缺陷 10）：1000→2000→3000 两条记错，
     // 问 1000 必须给最终值 3000，拦截标注也指向最终值，
     // 中间值节点同样拦截。链的连接：下一条 wrong 与本条
     // correct 同属性同值 / 逐字包含 / 独有强信号全在 correct 里。
-    let link = |correct: &str, next: &Mistake| -> bool {
-        let (cn, wn) = (norm_text(correct), norm_text(&next.wrong));
-        if js_len(&wn) >= 4 && (cn.contains(&wn) || wn.contains(&cn)) {
+    let link = |from: usize, next: usize| -> bool {
+        let (cn, wn) = (&preps[from].correct_norm, &preps[next].wrong_norm);
+        if js_len(wn) >= 4 && (cn.contains(wn.as_str()) || wn.contains(cn.as_str())) {
             return true;
         }
-        let cp = crate::doc::extract_pairs(correct);
-        if crate::doc::extract_pairs(&next.wrong).iter().any(|wp| {
-            cp.iter().any(|c| {
+        if preps[next].wrong_pairs.iter().any(|wp| {
+            preps[from].correct_pairs.iter().any(|c| {
                 canon_attr(&c.attr) == canon_attr(&wp.attr)
                     && crate::doc::canon_value(&c.value) == crate::doc::canon_value(&wp.value)
             })
@@ -493,84 +567,106 @@ pub fn apply_mistakes(
         }
         // 强信号全含须至少 2 个，单个数字巧合（预算2000 vs
         // 人数2000）不许误连成链
-        let (strong, _) = mistake_signals(next);
-        strong.len() >= 2 && strong.iter().all(|v| contains_value(&cn, v))
+        let strong = &preps[next].strong;
+        strong.len() >= 2 && strong.iter().all(|v| contains_value(cn, v))
     };
-    // resolved[i] = (最终 correct, 最终纠正节点 id, 来源)
-    let resolved: Vec<(String, Option<String>, String)> = all
-        .iter()
-        .map(|m| {
-            let mut cur: &Mistake = m;
-            let mut seen: HashSet<&str> = HashSet::from([cur.id.as_str()]);
+    // resolved[mi] = 链尾记错下标（最终 correct/节点/来源取它）
+    let resolved: Vec<usize> = (0..all.len())
+        .map(|mi| {
+            let mut cur = mi;
+            let mut seen: HashSet<&str> = HashSet::from([all[cur].id.as_str()]);
             loop {
-                let next = all.iter().copied().find(|n| {
-                    !seen.contains(n.id.as_str())
-                        && n.created >= cur.created
-                        && link(&cur.correct, n)
+                let next = (0..all.len()).find(|&n| {
+                    !seen.contains(all[n].id.as_str())
+                        && all[n].created >= all[cur].created
+                        && link(cur, n)
                 });
                 match next {
                     Some(n) => {
-                        seen.insert(n.id.as_str());
+                        seen.insert(all[n].id.as_str());
                         cur = n;
                     }
                     None => break,
                 }
             }
-            (cur.correct.clone(), cur.node_id.clone(), cur.source.clone())
+            cur
         })
         .collect();
     let q_norm = norm_text(q);
+    let historical = is_historical_query(q);
+    // 命中预计算只覆盖拦截扫描段
+    let scan_len = topk.map_or(scored.len(), |k| k.min(scored.len()));
+    struct HitPrep {
+        body_norm: String,
+        body_pairs: Vec<crate::doc::AttrValue>,
+        bigrams: HashSet<String>,
+    }
+    let hit_preps: Vec<HitPrep> = scored[..scan_len]
+        .iter()
+        .map(|x| {
+            let chars: Vec<char> = x.node.body.chars().collect();
+            HitPrep {
+                body_norm: norm_text(&x.node.body),
+                body_pairs: crate::doc::extract_pairs(&x.node.body),
+                bigrams: chars
+                    .windows(2)
+                    .map(|w| w.iter().collect::<String>())
+                    .collect(),
+            }
+        })
+        .collect();
+    let tok_in_body = |prep: &HitPrep, body: &str, t: &str| -> bool {
+        // 二字词走二元组集（与 body.contains 等价），其余子串查
+        if t.chars().count() == 2 {
+            prep.bigrams.contains(t)
+        } else {
+            body.contains(t)
+        }
+    };
+    let negated_in = |body: &str, v: &str| -> bool {
+        !v.is_empty()
+            && body.match_indices(v).any(|(at, _)| {
+                body[..at].ends_with("不是") || body[..at].ends_with("并非")
+            })
+    };
     let mut inject: Vec<SearchHit> = Vec::new();
     // 同一节点被多条记错命中时只处理一次：拦截降权/纠正加权/
     // 注入都不叠加（两条记错曾把纠正分翻倍、拦截分压到 1.4%）。
     let mut blocked_once: HashSet<String> = HashSet::new();
     let mut corrected_once: HashSet<String> = HashSet::new();
     for (mi, m) in all.iter().enumerate() {
-        let (final_correct, final_node, final_source) = &resolved[mi];
-        let (strong, weak) = mistake_signals(m);
+        let fin = resolved[mi];
+        let (final_correct, final_node, final_source) = (
+            &all[fin].correct,
+            &all[fin].node_id,
+            &all[fin].source,
+        );
+        let prep = &preps[mi];
+        let (strong, weak) = (&prep.strong, &prep.weak);
         // 查询是否在问错误说法：独有值/实体出现，或独有弱二元组
         // 至少 1 个且全覆盖（旧版要求 >=3 个，人名纠正永不触发）
         let strong_hit = strong.iter().any(|v| contains_value(&q_norm, v));
         let weak_hit = !weak.is_empty()
             && weak.iter().all(|t| q.contains(t.as_str()));
         let query_hits_wrong = strong_hit || weak_hit;
-        let wrong_pairs = crate::doc::extract_pairs(&m.wrong);
-        let correct_pairs = crate::doc::extract_pairs(final_correct);
-        // 含错误内容的节点：正文逐字含错误独有值且不是纠正节点本身 → 拦截降权
-        let wrong_toks: Vec<String> = tokenize(&m.wrong)
-            .into_iter()
-            .filter(|t| js_len(t) > 1)
-            .collect();
-        for x in scored.iter_mut() {
+        let wrong_pairs = &prep.wrong_pairs;
+        let correct_pairs = &preps[fin].correct_pairs;
+        for (hi, x) in scored.iter_mut().take(scan_len).enumerate() {
             if Some(&x.node.id) == final_node.as_ref() || blocked_once.contains(&x.node.id) {
                 continue;
             }
-            let body_norm = norm_text(&x.node.body);
-            // 错误句与纠正句常只差一个值：独有值在正文 + 错误句词面高重合即含错误
-            let overlap = if wrong_toks.is_empty() {
-                0.0
-            } else {
-                wrong_toks
-                    .iter()
-                    .filter(|t| x.node.body.contains(t.as_str()))
-                    .count() as f64
-                    / wrong_toks.len() as f64
-            };
+            let hp = &hit_preps[hi];
+            let body = &x.node.body;
             // 含错误判定：属性槽位同属性同旧值（负责人=李四）最准，
             // 单纯提及旧人名不误伤；数字/英文独有值+词面重合次之；
             // 无槽位时整句/高重合兜底。被否定提及（不是李四）不算。
-            let negated = |v: &str| {
-                x.node.body.contains(&format!("不是{v}"))
-                    || x.node.body.contains(&format!("并非{v}"))
-            };
-            let body_pairs = crate::doc::extract_pairs(&x.node.body);
             let pair_wrong = wrong_pairs.iter().any(|wp| {
                 !correct_pairs.iter().any(|cp| {
                     canon_attr(&cp.attr) == canon_attr(&wp.attr)
                         && crate::doc::canon_value(&cp.value)
                             == crate::doc::canon_value(&wp.value)
-                }) && !negated(&wp.value)
-                    && body_pairs.iter().any(|bp| {
+                }) && !negated_in(body, &wp.value)
+                    && hp.body_pairs.iter().any(|bp| {
                         canon_attr(&bp.attr) == canon_attr(&wp.attr)
                             && (bp.value == wp.value
                                 || bp.value.starts_with(&wp.value)
@@ -578,22 +674,43 @@ pub fn apply_mistakes(
                                     == crate::doc::canon_value(&wp.value))
                     })
             });
-            let ascii_strong_wrong = strong
-                .iter()
-                .any(|v| v.is_ascii() && js_len(v) >= 3 && contains_value(&body_norm, v))
-                && overlap >= 0.15;
-            let wn = norm_text(&m.wrong);
-            let sentence_wrong = js_len(&wn) >= 6
-                && (body_norm.contains(&wn)
-                    || body_norm.contains(&wn.chars().take(24).collect::<String>()))
-                && !strong.iter().any(|v| negated(v));
-            let overlap_wrong = overlap >= 0.85
-                && (strong.iter().any(|v| contains_value(&body_norm, v) && !negated(v))
-                    || (!weak.is_empty() && weak.iter().all(|t| x.node.body.contains(t.as_str()))));
-            let contains_wrong = pair_wrong || ascii_strong_wrong || sentence_wrong || overlap_wrong;
+            let contains_wrong = if pair_wrong {
+                true
+            } else {
+                let strong_in_body: Vec<&String> = strong
+                    .iter()
+                    .filter(|v| contains_value(&hp.body_norm, v))
+                    .collect();
+                let weak_all = !weak.is_empty()
+                    && weak.iter().all(|t| tok_in_body(hp, body, t));
+                let ascii_candidate = strong_in_body
+                    .iter()
+                    .any(|v| v.is_ascii() && js_len(v) >= 3);
+                let overlap = if ascii_candidate || !strong_in_body.is_empty() || weak_all {
+                    if prep.wrong_toks.is_empty() {
+                        0.0
+                    } else {
+                        prep.wrong_toks
+                            .iter()
+                            .filter(|t| tok_in_body(hp, body, t))
+                            .count() as f64
+                            / prep.wrong_toks.len() as f64
+                    }
+                } else {
+                    0.0
+                };
+                let ascii_strong_wrong = ascii_candidate && overlap >= 0.15;
+                let sentence_wrong = js_len(&prep.wrong_norm) >= 6
+                    && (hp.body_norm.contains(&prep.wrong_norm)
+                        || hp.body_norm.contains(&prep.wrong_head))
+                    && !strong.iter().any(|v| negated_in(body, v));
+                let overlap_wrong = overlap >= 0.85
+                    && (strong_in_body.iter().any(|v| !negated_in(body, v)) || weak_all);
+                ascii_strong_wrong || sentence_wrong || overlap_wrong
+            };
             // 泛问（负责人是谁）也拦截旧版，不只问错说法时才拦；
             // 查历史时旧版正是所求，不拦不注入纠正
-            if contains_wrong && !is_historical_query(q) {
+            if contains_wrong && !historical {
                 x.rank = round3(x.rank * 0.12);
                 x.mistake_blocked = Some(Correction {
                     wrong: m.wrong.clone(),
@@ -603,7 +720,7 @@ pub fn apply_mistakes(
                 blocked_once.insert(x.node.id.clone());
             }
         }
-        if !query_hits_wrong || is_historical_query(q) {
+        if !query_hits_wrong || historical {
             continue;
         }
         // 纠正后节点优先：已在结果中则加权标注；不在则从语料注入
@@ -1127,8 +1244,9 @@ pub fn search_memory(
                 // 节点不因另一属性被取代而整节点标 superseded
                 let mut queried_current = false;
                 for p in &e.pairs {
-                    if js_len(&p.subject) < 2
-                        || !(pq.clean.contains(&p.subject)
+                    let subjectless = js_len(&p.subject) < 2;
+                    if !subjectless
+                        && !(pq.clean.contains(&p.subject)
                             || pq.clean.contains(canon_subject(&p.subject)))
                     {
                         continue;
@@ -1142,11 +1260,54 @@ pub fn search_memory(
                     if !attr_hit {
                         continue;
                     }
-                    let key = format!("{}|{}", canon_subject(&p.subject), canon_attr(&p.attr));
-                    let list = match corpus.cohorts.get(&key) {
+                    // 无主体对的冲突组：单主体时已归入主体组，
+                    // 多主体时自成 |attr 组——查询明问某主体时
+                    // 无主体组不许标 latest 抢答
+                    let list = if subjectless {
+                        let suffix = format!("|{}", canon_attr(&p.attr));
+                        let mut keys: Vec<&String> = corpus
+                            .cohorts
+                            .keys()
+                            .filter(|k| {
+                                k.ends_with(&suffix)
+                                    && corpus.cohorts[*k]
+                                        .iter()
+                                        .any(|item| item.id == n.id)
+                            })
+                            .collect();
+                        keys.sort();
+                        let subjectful = keys.iter().find(|k| !k.starts_with('|'));
+                        match subjectful {
+                            Some(k) => corpus.cohorts.get(*k),
+                            None => {
+                                let asks_subject = corpus.cohorts.keys().any(|k| {
+                                    k.ends_with(&suffix)
+                                        && !k.starts_with('|')
+                                        && pq.clean.contains(
+                                            k.split('|').next().unwrap_or(""),
+                                        )
+                                });
+                                if asks_subject {
+                                    None
+                                } else {
+                                    keys.first().and_then(|k| corpus.cohorts.get(*k))
+                                }
+                            }
+                        }
+                    } else {
+                        let key = format!(
+                            "{}|{}",
+                            canon_subject(&p.subject),
+                            canon_attr(&p.attr)
+                        );
+                        corpus.cohorts.get(&key)
+                    };
+                    let list = match list {
                         Some(l) => l,
                         None => {
-                            queried_current = true;
+                            if !subjectless {
+                                queried_current = true;
+                            }
                             continue;
                         }
                     };
@@ -1246,38 +1407,59 @@ pub fn search_memory(
                     .filter(|x| js_len(x) > 1)
                     .collect()
             };
+            // pool 截断：只对可能进 TopK 的前段做 MMR，尾部按
+            // 原分序接回不丢弃。旧版对全部命中分词+逐轮全 pool
+            // 与全部已选求交，4000 条同类命中实测秒级。
+            let pool_cap = (limit.max(1) * 10).max(128).min(1024);
             let mut pool: Vec<SearchHit> = scored.drain(1..).collect();
-            // 每条只分词一次（旧版每选一条对全 pool 重分词，
-            // 4000 条同类命中 limit=12 实测 5.1s）
+            let tail: Vec<SearchHit> = if pool.len() > pool_cap {
+                pool.split_off(pool_cap)
+            } else {
+                Vec::new()
+            };
             let mut pool_toks: Vec<HashSet<String>> = pool.iter().map(&toks).collect();
-            let mut picked_toks: Vec<HashSet<String>> = vec![toks(&scored[0])];
+            // 增量 max_sim：每条候选只与新选中的一条求交更新，
+            // 不重算与全部已选的相似度
+            let sim_of = |a: &HashSet<String>, b: &HashSet<String>| -> f64 {
+                let (small, big) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+                let inter = small.iter().filter(|t| big.contains(*t)).count() as f64;
+                let union = (a.len() + b.len()) as f64 - inter;
+                inter / union.max(1.0)
+            };
+            let first_toks = toks(&scored[0]);
+            let mut max_sim: Vec<f64> =
+                pool_toks.iter().map(|t| sim_of(t, &first_toks)).collect();
             while !pool.is_empty() {
                 let mut best_i = 0;
                 let mut best_v = f64::MIN;
                 for (i, h) in pool.iter().enumerate() {
-                    let ht = &pool_toks[i];
-                    let sim = picked_toks
-                        .iter()
-                        .map(|pt| {
-                            let inter = ht.intersection(pt).count() as f64;
-                            let union = ht.union(pt).count().max(1) as f64;
-                            inter / union
-                        })
-                        .fold(0.0f64, f64::max);
-                    let v = h.rank * (1.0 - 0.35 * sim);
+                    // pool 按分降序，v<=rank：rank 已不大于当前
+                    // 最优 v 时后面不可能胜出，提前止扫
+                    if h.rank <= best_v {
+                        break;
+                    }
+                    let v = h.rank * (1.0 - 0.35 * max_sim[i]);
                     if v > best_v {
                         best_v = v;
                         best_i = i;
                     }
                 }
                 let h = pool.remove(best_i);
-                picked_toks.push(pool_toks.remove(best_i));
+                let picked_toks = pool_toks.remove(best_i);
+                max_sim.remove(best_i);
                 scored.push(h);
                 if scored.len() >= limit.max(1) * 3 {
                     scored.extend(pool);
                     break;
                 }
+                for (i, t) in pool_toks.iter().enumerate() {
+                    let sim = sim_of(t, &picked_toks);
+                    if sim > max_sim[i] {
+                        max_sim[i] = sim;
+                    }
+                }
             }
+            scored.extend(tail);
         }
         // 图邻居召回（fact-intent 意图边，nvwabase/A-MEM/Zep 图记忆）：
         // Top3 锚点靠共享意图键（tags/sem_keys）把关联事实带回，
@@ -1646,7 +1828,14 @@ pub fn search_memory(
                 }
             }
         }
-        scored = apply_mistakes(&q, scored, nodes, mistakes, opts.session_ids.as_ref());
+        scored = apply_mistakes_inner(
+            &q,
+            scored,
+            nodes,
+            mistakes,
+            opts.session_ids.as_ref(),
+            Some((limit.max(1) * 8).max(128)),
+        );
     }
     scored.truncate(limit);
     scored

@@ -179,6 +179,23 @@ export function mergeTeamEvents(
   const sorted = [...bySeq.values()].sort((a, b) => a.seq - b.seq);
   const cursor = sorted.length ? sorted[sorted.length - 1].seq : 0;
   const seenLatest = new Set<string>();
+  // 解散前每人最新 profile 额外保留：解散期心跳只更新 at、
+  // 昵称/模型冻结在解散前那份，只留全局最新（解散期心跳）
+  // 会把冻结的昵称/模型换成解散期改的名，归约与全量日志
+  // 分叉。rooms prune_superseded_snapshots 同口径。
+  const keepBeforeDissolve = new Set<number>();
+  {
+    const latestProfileAt = new Map<string, number>();
+    for (let i = 0; i < sorted.length; i++) {
+      const e = sorted[i];
+      if (e.type === 'profile') latestProfileAt.set(str(e.memberId), i);
+      else if (e.type === 'dissolve') {
+        for (const idx of latestProfileAt.values()) {
+          keepBeforeDissolve.add(idx);
+        }
+      }
+    }
+  }
   let chatKept = 0;
   const keep = new Array<boolean>(sorted.length).fill(true);
   for (let i = sorted.length - 1; i >= 0; i--) {
@@ -186,7 +203,7 @@ export function mergeTeamEvents(
     if (e.type === 'snapshot' || e.type === 'member-snapshot'
       || e.type === 'profile') {
       const key = `${e.type}\0${str(e.memberId)}`;
-      if (seenLatest.has(key)) keep[i] = false;
+      if (seenLatest.has(key) && !keepBeforeDissolve.has(i)) keep[i] = false;
       else seenLatest.add(key);
     } else if (e.type === 'chat') {
       chatKept++;
@@ -219,8 +236,21 @@ export function reduceTeamEvents(events: TeamEvent[]): TeamCollabState {
   // 目标是不是房间里真实存在的人（Rust is_known_member 同
   // 口径）：join 名单在册，或有未被 leave/kick 置零的心跳
   // 资料（join 事件会被窗口裁掉，老成员靠资料认人）。
+  // 剪枝后的日志里每人只剩最新 profile：改派/转让发生在
+  // 最新心跳之前时，按时序 profile 还没出现、目标会被误判
+  // 不存在而丢事件（全量日志却生效，Rust/TS 分叉）。故预扫
+  // 「曾经有过 profile」集合，时序上未退出/被踢者即认人；
+  // 已退出者由 departed 集挡住，旧指名不能凭未来心跳复活。
+  const everProfile = new Set<string>();
+  for (const ev of sorted) {
+    if (ev.type === 'profile' && str(ev.memberId)) {
+      everProfile.add(str(ev.memberId));
+    }
+  }
+  const departed = new Set<string>();
   const isKnownMember = (id: string): boolean =>
-    st.members.includes(id) || (st.profiles[id]?.at ?? 0) > 0;
+    st.members.includes(id) || (st.profiles[id]?.at ?? 0) > 0
+    || (everProfile.has(id) && !departed.has(id));
   let prevSeq = -1;
   for (const ev of sorted) {
     if (ev.seq === prevSeq) continue;
@@ -237,6 +267,7 @@ export function reduceTeamEvents(events: TeamEvent[]): TeamCollabState {
         const fromId = str(ev.memberId);
         const atMs = typeof ev.at === 'number' ? ev.at : 0;
         if (fromId) {
+          departed.delete(fromId);
           if (st.profiles[fromId]) st.profiles[fromId].at = atMs;
           else {
             const pp = obj(ev.payload);
@@ -254,10 +285,12 @@ export function reduceTeamEvents(events: TeamEvent[]): TeamCollabState {
     const at = typeof ev.at === 'number' ? ev.at : 0;
     switch (ev.type) {
       case 'join':
+        if (from) departed.delete(from);
         if (from && !st.members.includes(from)) st.members.push(from);
         break;
       case 'profile':
         if (from) {
+          departed.delete(from);
           st.profiles[from] = {
             name: str(p.name), model: str(p.model),
             multiModels: Array.isArray(p.multiModels)
@@ -426,6 +459,7 @@ export function reduceTeamEvents(events: TeamEvent[]): TeamCollabState {
         break;
       }
       case 'leave': {
+        if (from) departed.add(from);
         st.members = st.members.filter((m) => m !== from);
         delete st.ready[from];
         // 资料保留昵称但心跳置零立即离线（同 Rust）：不置零
@@ -441,6 +475,7 @@ export function reduceTeamEvents(events: TeamEvent[]): TeamCollabState {
       case 'kick': {
         if (from !== CAPTAIN_ID) break;
         const who = str(p.memberId);
+        if (who) departed.add(who);
         st.members = st.members.filter((m) => m !== who);
         delete st.ready[who];
         if (st.profiles[who]) st.profiles[who].at = 0;
@@ -470,8 +505,10 @@ export function reduceTeamEvents(events: TeamEvent[]): TeamCollabState {
  * 不然接任即任务/聊天/公告全丢、全队进一间空房。按旧
  * seq 序重放 task/subtask/task-status/chat/announce +
  * 每人最新 profile（名字/模型立刻可见、isKnownMember
- * 认人）；join/leave/kick/unban/snapshot/ready/转让类
- * 不重放（成员重新 join、快照新队长发布、准备态重来）。
+ * 认人）；join/unban/snapshot/ready/转让类不重放（成员
+ * 重新 join、快照新队长发布、准备态重来）；已退出/被踢
+ * 者在历史重放后补 leave/kick 收尾，不成幽灵成员、
+ * 被踢者进新房黑名单。
  * 归属 remap：旧房 'captain' 是旧队长 -> 其 memberId，
  * 接任者旧 memberId -> 新房 'captain'（任务指派/聊天
  * 发送者/资料都不串人）。clientEventId 确定性生成，
@@ -498,6 +535,26 @@ export function buildTransferReplay(
       latestProfileSeq.set(str(ev.memberId), ev.seq);
     }
   }
+  // 幽灵成员/banned 不带进新房：已退出/被踢者的最新 profile
+  // 若原样重放，at 变成重放时刻、isKnownMember 认他们还在
+  // 房里（可被改派/转让指名、绿点亮），被踢者还能凭新房码
+  // 重入。口径：profile 照重放保昵称（聊天历史显示名字），
+  // 历史事件重放完后补 leave（退出者）/kick（被踢者，core
+  // 副作用同时把他写进新房黑名单）收尾——顺序在最后，旧
+  // 改派/状态记录先按当时归属归约，最终状态才置离线/拉黑，
+  // 其任务随之可被认领、不锁在幽灵名下。
+  const finalState = reduceTeamEvents(sorted);
+  const bannedIds = finalState.banned
+    .filter((id) => id && id !== CAPTAIN_ID
+      && id !== opts.newCaptainMemberId);
+  const currentIds = new Set<string>([
+    ...finalState.members,
+    ...Object.entries(finalState.profiles)
+      .filter(([, prof]) => prof.at > 0).map(([id]) => id),
+  ]);
+  const departedIds = Object.keys(finalState.profiles).filter((id) =>
+    id && id !== CAPTAIN_ID && id !== opts.newCaptainMemberId
+    && !currentIds.has(id) && !bannedIds.includes(id));
   const out: TransferReplayEvent[] = [];
   for (const ev of sorted) {
     const from = str(ev.memberId);
@@ -509,6 +566,10 @@ export function buildTransferReplay(
     switch (ev.type) {
       case 'profile':
         if (latestProfileSeq.get(from) !== ev.seq) break;
+        // 旧队长没报 memberId 时他的 profile remap 不了：
+        // 以 captain 身份重放会把新队长昵称/模型覆盖成旧
+        // 队长的，宁可丢这份资料（聊天归属同理只能保留）。
+        if (from === CAPTAIN_ID && !opts.oldCaptainMemberId) break;
         out.push({ ...base, payload: { ...p } });
         break;
       case 'task':
@@ -559,11 +620,36 @@ export function buildTransferReplay(
   for (const e of out) {
     if (['task', 'announce'].includes(e.type)) e.memberId = CAPTAIN_ID;
   }
+  // 在册但从没发过 profile 的成员（刚 join 就转让/心跳被
+  // 裁）：补一份占位资料，不然重放的改派/认领认不出人、
+  // 任务指派在新房失效。昵称先用 id，本人进房心跳即覆盖。
+  for (const id of currentIds) {
+    if (id === CAPTAIN_ID || id === opts.newCaptainMemberId) continue;
+    if (latestProfileSeq.has(id)) continue;
+    out.push({
+      type: 'profile', memberId: remap(id),
+      payload: { name: id, model: '', multiModels: [] },
+      clientEventId: `replay-profile-${id}`,
+    });
+  }
   // profile 先行：reassign/认领归约要 isKnownMember 认人，
-  // 最新 profile 的原 seq 可能排在改派之后，先发才不丢
+  // 最新 profile 的原 seq 可能排在改派之后，先发才不丢；
+  // leave/kick 收尾最后（见上幽灵口径），确定性 id 重试
+  // 同房重放不重复入列、kick 副作用不重复触发。
+  const cleanup: TransferReplayEvent[] = [
+    ...departedIds.map((id) => ({
+      type: 'leave', memberId: remap(id), payload: {},
+      clientEventId: `replay-leave-${id}`,
+    })),
+    ...bannedIds.map((id) => ({
+      type: 'kick', memberId: CAPTAIN_ID, payload: { memberId: id },
+      clientEventId: `replay-kick-${id}`,
+    })),
+  ];
   return [
     ...out.filter((e) => e.type === 'profile'),
     ...out.filter((e) => e.type !== 'profile'),
+    ...cleanup,
   ];
 }
 
@@ -656,19 +742,37 @@ export function saveFriends(friends: TeamFriend[]) {
 }
 /** 心跳间隔：上提到 App 常驻后 10 秒一次，绿点更快变灰。 */
 export const HEARTBEAT_MS = 10_000;
-/** 在线判定：资料心跳 35 秒内（容忍两次心跳丢失）。 */
-export function isOnlineAt(lastSeen: number, now = Date.now()): boolean {
-  // at 是队长机时钟：队长机时钟超前时 at 在未来，旧口径
-  // now-at 为负恒 <35s，队员离线后绿点要等时钟差走完
-  // 才变灰（超前 1 小时就绿 1 小时）。未来超过一个
-  // 在线窗直接判离线，延迟有界。
-  const age = now - lastSeen;
+/** 在线判定：资料心跳 35 秒内（容忍两次心跳丢失）。
+ * lastSeen 是队长机时钟（事件 at 由队长机打戳），now 是
+ * 本机时钟：两机时钟差几分钟时不校正就全员恒离线/恒在线。
+ * clockOffsetMs = 队长机时钟 - 本机时钟（心跳往返实测，
+ * 见 clockOffsetFromHeartbeat），判定先把 now 换算到队长
+ * 机时钟。offset 未测得（0）时未来超过一个在线窗判离线，
+ * 延迟有界（旧口径兜底）。 */
+export function isOnlineAt(
+  lastSeen: number, now = Date.now(), clockOffsetMs = 0,
+): boolean {
+  const age = (now + clockOffsetMs) - lastSeen;
   return lastSeen > 0 && age < 35_000 && age > -35_000;
 }
 export function isOnline(
   profiles: Record<string, TeamProfile>, id: string, now = Date.now(),
+  clockOffsetMs = 0,
 ): boolean {
-  return isOnlineAt(profiles[id]?.at ?? 0, now);
+  return isOnlineAt(profiles[id]?.at ?? 0, now, clockOffsetMs);
+}
+/** 队长机时钟偏移实测：本人心跳 push 的发送/确认时刻
+ * （本机时钟）与该事件回流时的 at（队长机打戳时刻，落在
+ * 发送与确认之间）配对，offset ≈ at - 往返中点，误差
+ * ≤ RTT/2。RTT 过大（弱网排队）样本不可信回 null；
+ * offset 超过 7 天按数据损坏回 null。 */
+export function clockOffsetFromHeartbeat(
+  eventAt: number, sentAt: number, ackAt: number,
+): number | null {
+  if (!(eventAt > 0) || !(sentAt > 0) || ackAt < sentAt) return null;
+  if (ackAt - sentAt > 30_000) return null;
+  const offset = eventAt - (sentAt + ackAt) / 2;
+  return Math.abs(offset) <= 7 * 24 * 3600_000 ? offset : null;
 }
 
 /** 准备态只算在线的人：离线者旧 ready 不能凑「全员已准备」
@@ -676,16 +780,18 @@ export function isOnline(
 export function isReadyOnline(
   ready: Record<string, boolean>,
   profiles: Record<string, TeamProfile>,
-  id: string, myId: string, now = Date.now(),
+  id: string, myId: string, now = Date.now(), clockOffsetMs = 0,
 ): boolean {
-  return !!ready[id] && (id === myId || isOnline(profiles, id, now));
+  return !!ready[id]
+    && (id === myId || isOnline(profiles, id, now, clockOffsetMs));
 }
 export function readyOnlineCount(
   ready: Record<string, boolean>,
   profiles: Record<string, TeamProfile>,
-  ids: string[], myId: string, now = Date.now(),
+  ids: string[], myId: string, now = Date.now(), clockOffsetMs = 0,
 ): number {
-  return ids.filter((id) => isReadyOnline(ready, profiles, id, myId, now)).length;
+  return ids.filter((id) =>
+    isReadyOnline(ready, profiles, id, myId, now, clockOffsetMs)).length;
 }
 
 /** 好友在线/邀请地址（防 DHCP 劫持）：已绑定 memberId 的
@@ -693,20 +799,36 @@ export function readyOnlineCount(
  * 证明那个 IP 上有个忆链，DHCP 把地址分给别人时按地址判
  * 在线/发邀请会把房间码直达陌生人。未绑定（手动按地址加）
  * 才退回地址匹配。peers 为 {id,url} 归一列表。 */
-export interface FriendPeerRef { id: string; url: string }
+export interface FriendPeerRef { id: string; url: string; lastSeen?: number }
+/** peer 新鲜窗：信标 3 秒一条、core 15 秒过期，界面 5 秒
+ * 轮询；超过 20 秒没再听到的 peer 视为过期。发现请求失败
+ * 时界面保留上次名单，过期 peer 若还参与在线/直邀匹配，
+ * 冒充信标或已下线好友的旧地址会被当成他本人直发房间码。 */
+export const PEER_FRESH_MS = 20_000;
+export function isPeerFresh(
+  peer: FriendPeerRef, now = Date.now(),
+): boolean {
+  // lastSeen 缺失/0 = 旧 core 没带时刻，无从过滤按新鲜处理
+  // （兼容）；带时刻的严格按窗过滤，未来时刻（本机时钟
+  // 回拨）超过窗同样不可信。
+  if (!peer.lastSeen) return true;
+  const age = now - peer.lastSeen;
+  return age <= PEER_FRESH_MS && age >= -PEER_FRESH_MS;
+}
 export function friendPeer(
-  friend: TeamFriend, peers: FriendPeerRef[],
+  friend: TeamFriend, peers: FriendPeerRef[], now = Date.now(),
 ): FriendPeerRef | null {
+  const fresh = peers.filter((p) => isPeerFresh(p, now));
   if (friend.memberId) {
-    return peers.find((p) => p.id && p.id === friend.memberId) ?? null;
+    return fresh.find((p) => p.id && p.id === friend.memberId) ?? null;
   }
-  return peers.find((p) => p.url && p.url === friend.address) ?? null;
+  return fresh.find((p) => p.url && p.url === friend.address) ?? null;
 }
 export function isFriendOnline(
   friend: TeamFriend, peers: FriendPeerRef[],
   ping?: { online: boolean; at: number } | null, now = Date.now(),
 ): boolean {
-  if (friendPeer(friend, peers)) return true;
+  if (friendPeer(friend, peers, now)) return true;
   // ping 只探地址：已绑定好友 ping 到陌生人机器不能算他在线
   if (friend.memberId) return false;
   return !!ping?.online && now - ping.at < 60_000;
@@ -714,9 +836,9 @@ export function isFriendOnline(
 /** 直邀地址：已绑定只用当前发现的同 id 机器地址（没发现
  * 就不直发、退回复制邀请，绝不发旧地址）；未绑定用手填地址。 */
 export function friendInviteAddress(
-  friend: TeamFriend, peers: FriendPeerRef[],
+  friend: TeamFriend, peers: FriendPeerRef[], now = Date.now(),
 ): string {
-  if (friend.memberId) return friendPeer(friend, peers)?.url ?? '';
+  if (friend.memberId) return friendPeer(friend, peers, now)?.url ?? '';
   return friend.address;
 }
 
@@ -746,15 +868,53 @@ export function snapshotCheapSignature(
   ]);
 }
 
+/** 交接候选挑选（改派摘片段与 ensureTaskSession 共用）：
+ * id 精确命中的候选里选最新且有消息的一份（旧版 find 取
+ * 第一份，可能是空/旧副本，进度被空对话盖掉）；无精确
+ * 有消息版时才看标题命中，且标题命中必须唯一（多份同名
+ * 不猜，防把私人同名对话发给全队）；精确版与唯一标题版
+ * 并存时选更新的那份。节点取最新：各候选节点按 id 并集
+ * （同 id 取所选版），所选版消息最新但节点可能落在另一
+ * 份副本里，只取所选版会丢记忆节点。 */
+export function pickTaskSnapshotSession(
+  sessions: TeamSnapshotSession[],
+  task: Pick<TeamTask, 'title' | 'childSessionId'>,
+): TeamSnapshotSession | null {
+  const exact = sessions.filter((x) => task.childSessionId
+    && x.id === task.childSessionId);
+  const exactWithMsgs = exact.filter((x) => x.messages.length > 0);
+  const titleMatches = sessions.filter((x) =>
+    x.title === task.title && x.messages.length > 0
+    && x.id !== task.childSessionId);
+  const latest = (list: TeamSnapshotSession[]) => list.reduce(
+    (best, x) => (!best || x.updated > best.updated
+      || (x.updated === best.updated
+        && x.messages.length > best.messages.length) ? x : best),
+    null as TeamSnapshotSession | null);
+  const exactBest = latest(exactWithMsgs);
+  const titleBest = titleMatches.length === 1 ? titleMatches[0] : null;
+  const found = exactBest && titleBest
+    ? (titleBest.updated > exactBest.updated ? titleBest : exactBest)
+    : exactBest ?? titleBest;
+  if (!found) return null;
+  const nodeByKey = new Map<string, TeamSnapshotSession['nodes'][number]>();
+  // 先放其它候选节点、最后放所选版：同 id 以所选版为准
+  for (const cand of [...exact, ...(titleBest ? [titleBest] : []), found]) {
+    for (const node of cand.nodes) {
+      nodeByKey.set(node.id || `${node.title}\0${node.body}`, node);
+    }
+  }
+  return { ...found, nodes: [...nodeByKey.values()].slice(0, 200) };
+}
+
 /** 改派交接片段：上一位指派人的任务对话进度（其导入副本
  * 在他自己的 member-snapshot 里，新指派人按隐私口径拿不到
  * 他人快照）。队长改派/接管发布时把这一条对话摘出来、
  * id remap 回任务 childSessionId 并入队长快照，新指派人
  * ensureTaskSession 按 id 直接导入上一位进度。只摘任务
- * 对话一条，不转发上一位的整份工作区。匹配：id 精确命中
- * 优先；否则任务标题唯一命中且有消息才认（多个同名不猜，
- * 防把私人同名对话发给全队）；比队长本机版旧/一样新时
- * 不摘（队长版已是最新）。 */
+ * 对话一条，不转发上一位的整份工作区。候选口径见
+ * pickTaskSnapshotSession；比队长本机版旧/一样新时不摘
+ * （队长版已是最新）。 */
 export function handoverSession(
   task: Pick<TeamTask, 'title' | 'assignee' | 'childSessionId'>,
   memberSnapshots: Record<string, TeamSnapshot>,
@@ -763,12 +923,106 @@ export function handoverSession(
   const prev = task.assignee;
   if (!prev || prev === CAPTAIN_ID || !task.childSessionId) return null;
   const sessions = memberSnapshots[prev]?.sessions ?? [];
-  const exact = sessions.find((x) => x.id === task.childSessionId);
-  const titleMatches = sessions.filter((x) =>
-    x.title === task.title && x.messages.length > 0);
-  const found = exact
-    ?? (titleMatches.length === 1 ? titleMatches[0] : undefined);
-  if (!found || found.messages.length === 0) return null;
-  if (found.updated <= captainSessionUpdated) return null;
+  const found = pickTaskSnapshotSession(sessions, task);
+  if (!found || found.updated <= captainSessionUpdated) return null;
   return { ...found, id: task.childSessionId, title: task.title };
+}
+
+/** 交接片段持久并入：改派时摘的 extra 只进当次快照的话，
+ * 下一轮自动快照（不带 extra）就把队长镜像覆盖回本机旧
+ * 版，新指派人还没导入进度就没了。extra 注册表按对话 id
+ * 保留最新一份、每次队长快照发布都并入，直到队长本机版
+ * 更新超过 extra（进度已回流本机）才摘除。 */
+export const MAX_HANDOVER_EXTRAS = 20;
+export function mergeHandoverExtras(
+  existing: TeamSnapshotSession[],
+  incoming: TeamSnapshotSession[],
+  localUpdatedById: Record<string, number> = {},
+): TeamSnapshotSession[] {
+  const byId = new Map<string, TeamSnapshotSession>();
+  for (const extra of [...existing, ...incoming]) {
+    if (!extra?.id || !Array.isArray(extra.messages)
+      || extra.messages.length === 0) continue;
+    const prev = byId.get(extra.id);
+    if (!prev || extra.updated >= prev.updated) byId.set(extra.id, extra);
+  }
+  return [...byId.values()]
+    .filter((extra) => extra.updated
+      > (localUpdatedById[extra.id] ?? 0))
+    .sort((a, b) => b.updated - a.updated)
+    .slice(0, MAX_HANDOVER_EXTRAS);
+}
+/** localStorage 恢复的 extra 清洗：形状不对的条目丢弃，
+ * 不让损坏数据进快照发布。 */
+export function sanitizeHandoverExtras(
+  raw: unknown,
+): TeamSnapshotSession[] {
+  if (!Array.isArray(raw)) return [];
+  const valid = raw.filter((x): x is TeamSnapshotSession => {
+    if (!x || typeof x !== 'object') return false;
+    const s = x as Record<string, unknown>;
+    return typeof s.id === 'string' && !!s.id
+      && typeof s.title === 'string'
+      && typeof s.updated === 'number' && Number.isFinite(s.updated)
+      && Array.isArray(s.messages) && s.messages.length > 0
+      && s.messages.every((m) => !!m && typeof m === 'object'
+        && typeof (m as Record<string, unknown>).text === 'string')
+      && Array.isArray(s.nodes);
+  });
+  return mergeHandoverExtras([], valid);
+}
+
+/** 已绑定任务对话要不要导入更新进度：bound 短路直接返回
+ * 本机旧副本时，改派交接的新进度永远进不来。快照版比
+ * 本机绑定版新、且这版还没导入过（importedUpdated 为已
+ * 导入版本时刻）才导入新副本并改绑；本机版更新（自己已
+ * 继续做）不覆盖。 */
+export function shouldImportBoundProgress(args: {
+  boundUpdated: number;
+  snapshotUpdated: number;
+  snapshotMessages: number;
+  importedUpdated?: number;
+}): boolean {
+  return args.snapshotMessages > 0
+    && args.snapshotUpdated > args.boundUpdated
+    && args.snapshotUpdated > (args.importedUpdated ?? 0);
+}
+
+/** 转让接任意图（落盘防响应丢失分裂）：接任先把意图写
+ * localStorage 再建房，建房带确定性幂等键（旧房码+转让
+ * seq+接任者，core 同键回同码），响应丢失/中途失败重试
+ * 都落回同一间新房，不再建第二间把全队劈成两半。 */
+export interface TransferIntent {
+  oldCode: string;
+  memberId: string;
+  pendingSeq: number;
+  idempotencyKey: string;
+  newCode: string;
+  captainUrl: string;
+  at: number;
+}
+export function transferIdempotencyKey(
+  oldCode: string, pendingSeq: number, memberId: string,
+): string {
+  return `transfer:${oldCode}:${pendingSeq}:${memberId}`;
+}
+export function sanitizeTransferIntent(
+  raw: unknown,
+): TransferIntent | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const o = raw as Record<string, unknown>;
+  const oldCode = str(o.oldCode);
+  const memberId = str(o.memberId);
+  const pendingSeq = typeof o.pendingSeq === 'number'
+    && Number.isFinite(o.pendingSeq) ? o.pendingSeq : 0;
+  if (!isValidTeamCode(oldCode) || !memberId || pendingSeq <= 0) {
+    return null;
+  }
+  return {
+    oldCode, memberId, pendingSeq,
+    idempotencyKey: transferIdempotencyKey(oldCode, pendingSeq, memberId),
+    newCode: isValidTeamCode(str(o.newCode)) ? str(o.newCode) : '',
+    captainUrl: normalizeCaptainUrl(str(o.captainUrl)) ?? '',
+    at: typeof o.at === 'number' && Number.isFinite(o.at) ? o.at : 0,
+  };
 }

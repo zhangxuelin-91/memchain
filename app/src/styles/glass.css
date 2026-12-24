@@ -1811,3 +1811,46 @@ html[data-theme="dark"] .rail-bar,html[data-theme="dark"] .left-panel{
   .graph-composer textarea,.graph-composer input{
     background:var(--panel2)!important}
 }
+
+/* ---------- 0.4.15 预览高度链/磨砂袋口真模糊/嵌套减负 ----------
+ * 文档引擎默认 80vh 塞进 70vh 窗双滚动：pv-scroll 改 flex 列，
+ * preview-doc 占满剩余高度，DocViewer 传 height=100%。
+ * deco 面板内滚动袋口：scroll 粘顶/粘底磨砂带（本体 backdrop
+ * 高斯模糊滚到其下的对话行），不是面板旁垫层；mask 渐隐保留。
+ * 气泡内 ask 卡、预览内 chip 不再嵌套 backdrop（祖先已模糊，
+ * 子层只半透底，省重绘）。 */
+.pv-scroll{display:flex;flex-direction:column}
+.pv-scroll>.preview-doc{flex:1;min-height:0;height:100%}
+.preview-doc>div{height:100%}
+.left-panel .scroll::before{content:"";display:block;position:sticky;
+  top:0;z-index:6;height:40px;margin-bottom:-40px;pointer-events:none;
+  background:linear-gradient(180deg,
+    color-mix(in srgb,var(--panel) 46%,transparent),transparent);
+  -webkit-backdrop-filter:blur(18px) saturate(1.6);
+  backdrop-filter:blur(18px) saturate(1.6);
+  -webkit-mask-image:linear-gradient(180deg,#000 30%,transparent);
+  mask-image:linear-gradient(180deg,#000 30%,transparent)}
+.left-panel .scroll::after{content:"";display:block;position:sticky;
+  bottom:0;z-index:6;height:32px;margin-top:-32px;pointer-events:none;
+  background:linear-gradient(0deg,
+    color-mix(in srgb,var(--panel) 46%,transparent),transparent);
+  -webkit-backdrop-filter:blur(18px) saturate(1.6);
+  backdrop-filter:blur(18px) saturate(1.6);
+  -webkit-mask-image:linear-gradient(0deg,#000 30%,transparent);
+  mask-image:linear-gradient(0deg,#000 30%,transparent)}
+.msg .body .ask-card,.deliver-viewer .pv-ctl button,
+.deliver-viewer .pv-meta div{
+  -webkit-backdrop-filter:none;backdrop-filter:none}
+@supports not ((backdrop-filter:blur(1px)) or (-webkit-backdrop-filter:blur(1px))){
+  .left-panel .scroll::before{
+    background:linear-gradient(180deg,var(--panel),transparent)}
+  .left-panel .scroll::after{
+    background:linear-gradient(0deg,var(--panel),transparent)}
+  .plug-head,.team-page-head{background:var(--panel)!important}
+}
+@media (prefers-reduced-transparency:reduce){
+  .rail-bar,.left-panel,.left-panel .scroll::before,
+  .left-panel .scroll::after{
+    -webkit-backdrop-filter:none;backdrop-filter:none}
+  .rail-bar,.left-panel{background:var(--panel)!important}
+}

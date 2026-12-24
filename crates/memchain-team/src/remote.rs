@@ -460,12 +460,62 @@ pub fn send_invite(
     captain_url: &str,
     code: &str,
 ) -> Result<Value, RemoteError> {
+    send_invite_verified(peer_url, from_name, captain_url, code, "")
+}
+
+/// 直邀前身份确认：发现信标无签名，局域网任何机器都能
+/// 广播好友的 id 把直邀地址劫持到自己机器、收走房间码。
+/// 发送前先向目标机 GET /api/team/identity，要求它自报
+/// 的发现 id 与好友绑定 id 一致才发邀请。注意 id 本身是
+/// 公开的（信标里就有），这挡的是「只伪造信标、目标机
+/// 是真忆链但不是好友本人」与地址被 DHCP 换人；自写
+/// 服务冒充 identity 仍挡不住（无密钥体系），界面据此
+/// 失败退回复制邀请由用户手动发，不假装已验明正身。
+pub fn verify_peer_identity(
+    peer_url: &str,
+    expected_id: &str,
+) -> Result<bool, RemoteError> {
+    let peer = crate::normalize_captain_url(peer_url)
+        .filter(|u| crate::is_lan_url(u))
+        .ok_or_else(|| RemoteError::new(400, "好友地址不对（应为局域网地址）"))?;
+    let mut resp = match client()?
+        .get(format!("{peer}/api/team/identity"))
+        .timeout(Duration::from_secs(3))
+        .send()
+    {
+        Ok(r) => r,
+        Err(_) => return Ok(false),
+    };
+    if resp.status().as_u16() != 200 {
+        return Ok(false);
+    }
+    let bytes = read_capped(&mut resp, 65_536).unwrap_or_default();
+    let d: Value = serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({}));
+    Ok(d.get("app").and_then(Value::as_str) == Some("memchain")
+        && d.get("id").and_then(Value::as_str) == Some(expected_id))
+}
+
+pub fn send_invite_verified(
+    peer_url: &str,
+    from_name: &str,
+    captain_url: &str,
+    code: &str,
+    expected_peer_id: &str,
+) -> Result<Value, RemoteError> {
     let peer = crate::normalize_captain_url(peer_url)
         .filter(|u| crate::is_lan_url(u))
         .ok_or_else(|| RemoteError::new(400, "好友地址不对（应为局域网地址）"))?;
     // 本地先校验一遍邀请本体，坏码/公网队长地址不发出去
     crate::validate_invite(from_name, captain_url, code, "", 0)
         .map_err(|hint| RemoteError::new(400, hint))?;
+    if !expected_peer_id.trim().is_empty()
+        && !verify_peer_identity(&peer, expected_peer_id.trim())?
+    {
+        return Err(RemoteError::new(
+            409,
+            "对方机器身份对不上（可能不是好友本人或版本较旧），没直发邀请，改复制邀请手动发给他",
+        ));
+    }
     let body = json!({
         "fromName": from_name,
         "captainUrl": captain_url,
@@ -778,6 +828,29 @@ mod tests {
         // health mock 状态 200 且无 app 字段：不冒充在线
         assert!(!ping_peer(&base).unwrap());
         assert_eq!(seen.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn send_invite_verifies_peer_identity_first() {
+        // 身份对不上：不发邀请（房间码不落到冒充者手里）
+        let (base, seen) = mock_captain(vec![
+            ("/api/team/identity", r#"{"ok":true,"app":"memchain","id":"peer-real","port":17890}"#),
+        ]);
+        let err = send_invite_verified(
+            &base, "甲", "192.168.1.8", "123456", "peer-friend",
+        ).unwrap_err();
+        assert_eq!(err.status, 409);
+        assert_eq!(seen.lock().unwrap().len(), 1, "只查身份、没发邀请");
+        // 身份对上才发
+        let (base2, seen2) = mock_captain(vec![
+            ("/api/team/identity", r#"{"ok":true,"app":"memchain","id":"peer-friend","port":17890}"#),
+            ("/api/team/invite", r#"{"ok":true,"inviteId":"inv-2"}"#),
+        ]);
+        let d = send_invite_verified(
+            &base2, "甲", "192.168.1.8", "123456", "peer-friend",
+        ).unwrap();
+        assert_eq!(d["inviteId"], "inv-2");
+        assert_eq!(seen2.lock().unwrap().len(), 2);
     }
 
     #[test]

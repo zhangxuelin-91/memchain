@@ -42,7 +42,9 @@ pub use lan::{
     LanAddress, LanInterfaceAddr, DEFAULT_CAPTAIN_PORT,
 };
 pub use remote::RemoteError;
-pub use rooms::{TeamEvent, TeamJoinOutcome, TeamPullOutcome, TeamRoom, TeamRooms};
+pub use rooms::{
+    TeamEvent, TeamJoinOutcome, TeamPullOutcome, TeamPushResult, TeamRoom, TeamRooms,
+};
 
 /// 邀请码数值范围（sidecar `randomInt(100000, 1000000)`）。
 pub const CODE_MIN: u32 = 100_000;

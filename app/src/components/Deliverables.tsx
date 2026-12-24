@@ -262,7 +262,8 @@ const WAYS: { id: OpenWay; label: string }[] = [
 
 // 扩展名分类表在 lib/deliverables 单一真源（提取/扫描/路由共用）
 const extOf = (name: string) => {
-  if (/\.tar\.gz$/i.test(name)) return 'tar.gz';
+  const tar = /\.(tar\.(?:gz|bz2|xz))$/i.exec(name);
+  if (tar) return tar[1].toLowerCase();
   const dot = name.lastIndexOf('.');
   // 无扩展名（README/Makefile）返回 '' 走文本预览，旧版把整个
   // 文件名当扩展名，路由落到二进制死路。
@@ -273,7 +274,7 @@ interface ZipEntry { name: string; size: number; packed: number }
 interface Viewer { name: string; kind: 'image' | 'text' | 'frame' | 'doc' | 'video' | 'audio' | 'archive' | 'meta'; src: string; blob?: Blob; entries?: ZipEntry[]; icon?: string; stamp: number; truncated?: boolean; size?: number; mtime?: number; path?: string }
 // ZIP/APK/JAR 中央目录解析（APK 本质 zip）：不解压全包，目录秒开；
 // 找启动图标（res/mipmap*/ic_launcher*.png 优先）单独抽出显示。
-function parseZip(buf: ArrayBuffer): { entries: ZipEntry[]; iconAt?: { off: number; packed: number; method: number } } {
+function parseZip(buf: ArrayBuffer): { entries: ZipEntry[]; iconAt?: { off: number; packed: number; method: number; size?: number } } {
   const v = new DataView(buf); const u8 = new Uint8Array(buf);
   let eocd = -1;
   for (let i = buf.byteLength - 22; i >= Math.max(0, buf.byteLength - 66000); i--) {
@@ -293,9 +294,15 @@ function parseZip(buf: ArrayBuffer): { entries: ZipEntry[]; iconAt?: { off: numb
     const xl = v.getUint16(off + 30, true);
     const cl = v.getUint16(off + 32, true);
     const local = v.getUint32(off + 42, true);
-    const name = dec.decode(u8.subarray(off + 46, off + 46 + nl));
+    const flags = v.getUint16(off + 8, true);
+    // flag bit11=UTF-8；未置位多为中文 Windows GBK 文件名
+    const name = (flags & 0x800 ? dec : new TextDecoder('gbk'))
+      .decode(u8.subarray(off + 46, off + 46 + nl));
     entries.push({ name, size, packed });
-    if (/ic_launcher[^/]*\.(png|webp)$/i.test(name) && !iconAt) iconAt = { off: local, packed, method };
+    if (/ic_launcher[^/]*\.(png|webp)$/i.test(name)
+      && (!iconAt || size > (iconAt.size ?? 0))) {
+      iconAt = { off: local, packed, method, size };
+    }
     off += 46 + nl + xl + cl;
   }
   return { entries, iconAt };
@@ -312,6 +319,61 @@ async function zipIcon(buf: ArrayBuffer, at?: { off: number; packed: number; met
         .pipeThrough(new DecompressionStream('deflate-raw'))).arrayBuffer();
     return URL.createObjectURL(new Blob([data], { type: 'image/png' }));
   } catch { return undefined; }
+}
+
+// 大包（>8MB APK/ZIP）定点读：先拉尾部找 EOCD，再按中央
+// 目录偏移/长度只拉目录段，不整包 base64（旧版超 8MB 直接拒，
+// 真实 APK 几乎都打不开）。图标在目录段外时单独定点抽。
+async function fetchRange(path: string, offset: number, len: number):
+Promise<{ buf: ArrayBuffer; total: number }> {
+  const d = await api.api<{ contentBase64?: string; size?: number }>(
+    `/api/files/read?path=${encodeURIComponent(path)}`
+    + `&encoding=base64&offset=${offset}&len=${len}`);
+  const buf = await (await fetch(
+    `data:application/octet-stream;base64,${d.contentBase64 ?? ''}`,
+  )).arrayBuffer();
+  return { buf, total: d.size ?? 0 };
+}
+function parseCentral(buf: ArrayBuffer, count: number): ZipEntry[] {
+  const v = new DataView(buf); const u8 = new Uint8Array(buf);
+  const dec = new TextDecoder(); const entries: ZipEntry[] = [];
+  let off = 0;
+  for (let n = 0; n < count && off + 46 <= buf.byteLength; n++) {
+    if (v.getUint32(off, true) !== 0x02014b50) break;
+    const flags = v.getUint16(off + 8, true);
+    const packed = v.getUint32(off + 20, true);
+    const size = v.getUint32(off + 24, true);
+    const nl = v.getUint16(off + 28, true);
+    const xl = v.getUint16(off + 30, true);
+    const cl = v.getUint16(off + 32, true);
+    const name = (flags & 0x800 ? dec : new TextDecoder('gbk'))
+      .decode(u8.subarray(off + 46, off + 46 + nl));
+    entries.push({ name, size, packed });
+    off += 46 + nl + xl + cl;
+  }
+  return entries;
+}
+async function readArchiveLarge(path: string, total: number):
+Promise<{ entries: ZipEntry[] }> {
+  const tailLen = Math.min(total, 262_144);
+  const tail = await fetchRange(path, total - tailLen, tailLen);
+  const v = new DataView(tail.buf);
+  let eocd = -1;
+  for (let i = tail.buf.byteLength - 22; i >= 0; i--) {
+    if (v.getUint32(i, true) === 0x06054b50) { eocd = i; break; }
+  }
+  if (eocd < 0) throw new Error('不是有效的 ZIP/APK 包（找不到中央目录）');
+  const count = v.getUint16(eocd + 10, true);
+  const cdSize = v.getUint32(eocd + 12, true);
+  const cdOff = v.getUint32(eocd + 16, true);
+  if (count === 0xffff || cdOff === 0xffffffff || cdSize === 0xffffffff) {
+    throw new Error('ZIP64 超大包暂不支持目录预览，请在文件管理器里打开');
+  }
+  if (cdSize > 8_000_000) {
+    throw new Error('压缩包目录过大，暂不支持预览，请在文件管理器里打开');
+  }
+  const cd = await fetchRange(path, cdOff, cdSize);
+  return { entries: parseCentral(cd.buf, count) };
 }
 // 多类型预览框架：omni-doc-viewer（GitHub 开源，MIT，客户端渲染
 // PDF/Word/Excel/PPT/CSV/MD，懒加载引擎）；视频/音频用原生播放器。
@@ -399,7 +461,7 @@ export function DeliverableCard({ file, onMention }: {
   const [menu, setMenu] = useState(false);
   const [busy, setBusy] = useState(false);
   const [viewer, setViewer] = useState<Viewer | null>(null);
-  const [DocViewer, setDocViewer] = useState<React.ComponentType<{ source: Blob; pagination?: boolean }> | null>(null);
+  const [DocViewer, setDocViewer] = useState<React.ComponentType<{ source: Blob; pagination?: boolean; height?: string }> | null>(null);
   useEffect(() => {
     if (viewer?.kind === 'doc' && !DocViewer) {
       loadDocViewer().then((c) => setDocViewer(() => c as never)).catch(() => {
@@ -579,19 +641,25 @@ export function DeliverableCard({ file, onMention }: {
       // 超 8MB 非文本：前端先明示，不发注定被拒的整读请求
       // （core 侧同样 metadata 预检）；文本走 head 不受此限。
       if (knownSize != null && knownSize > PREVIEW_MAX_BYTES
-        && !TEXT_EXTS.includes(ext) && ext) {
+        && !TEXT_EXTS.includes(ext) && !ARCHIVE_EXTS.includes(ext) && ext) {
         throw new Error(
           `文件 ${fmtSize(knownSize)}，超过软件内预览上限 8MB`
           + '（下载同样受 8MB 上限，请直接在文件管理器里打开）');
       }
       if (ARCHIVE_EXTS.includes(ext)) {
-        const url = await api.readFileDataUrl(readPath);
-        const buf = await (await fetch(url)).arrayBuffer();
-        const { entries, iconAt } = parseZip(buf);
-        const icon = await zipIcon(buf, iconAt);
+        let entries: ZipEntry[]; let icon: string | undefined;
+        if (knownSize != null && knownSize > PREVIEW_MAX_BYTES) {
+          ({ entries } = await readArchiveLarge(readPath, knownSize));
+        } else {
+          const url = await api.readFileDataUrl(readPath);
+          const buf = await (await fetch(url)).arrayBuffer();
+          const parsed = parseZip(buf);
+          entries = parsed.entries;
+          icon = await zipIcon(buf, parsed.iconAt);
+        }
         if (!alive()) { if (icon) URL.revokeObjectURL(icon); return; }
         // 目录内容没变不重绘（仅 mtime 动时保住滚动位置）
-        const entriesKey = entries.map((e) => `${e.name}:${e.size}`).join('|');
+        const entriesKey = entries.map((e) => `${e.name}:${e.size}:${e.packed}`).join('|');
         if (sameSrc('archive', entriesKey)) {
           if (icon) URL.revokeObjectURL(icon);
         } else {
@@ -837,7 +905,7 @@ export function DeliverableCard({ file, onMention }: {
               onLoadedMetadata={(e) => restoreMedia(e.currentTarget)} />
           )}
           {viewer.kind === 'doc' && (DocViewer && viewer.blob
-            ? <div className="preview-doc" key={viewer.stamp} style={{ zoom }}><DocViewer source={viewer.blob} pagination /></div>
+            ? <div className="preview-doc" key={viewer.stamp} style={{ zoom }}><DocViewer source={viewer.blob} pagination height="100%" /></div>
             : <p className="mp-intro">文档预览引擎加载中…</p>)}
           {viewer.kind === 'meta' && (
             <div className="pv-archive">
