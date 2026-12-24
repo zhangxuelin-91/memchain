@@ -60,7 +60,51 @@ const IMG_EXTS = ['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'svg', 'ico'];
 const extOf = (name: string) =>
   name.split('.').pop()?.toLowerCase() ?? '';
 
-interface Viewer { name: string; kind: 'image' | 'text' | 'frame' | 'doc' | 'video' | 'audio'; src: string; blob?: Blob }
+interface ZipEntry { name: string; size: number; packed: number }
+interface Viewer { name: string; kind: 'image' | 'text' | 'frame' | 'doc' | 'video' | 'audio' | 'archive'; src: string; blob?: Blob; entries?: ZipEntry[]; icon?: string; stamp: number }
+// ZIP/APK/JAR 中央目录解析（APK 本质 zip）：不解压全包，目录秒开；
+// 找启动图标（res/mipmap*/ic_launcher*.png 优先）单独抽出显示。
+function parseZip(buf: ArrayBuffer): { entries: ZipEntry[]; iconAt?: { off: number; packed: number; method: number } } {
+  const v = new DataView(buf); const u8 = new Uint8Array(buf);
+  let eocd = -1;
+  for (let i = buf.byteLength - 22; i >= Math.max(0, buf.byteLength - 66000); i--) {
+    if (v.getUint32(i, true) === 0x06054b50) { eocd = i; break; }
+  }
+  if (eocd < 0) throw new Error('不是有效的 ZIP/APK 包（找不到中央目录）');
+  const count = v.getUint16(eocd + 10, true);
+  let off = v.getUint32(eocd + 16, true);
+  const dec = new TextDecoder();
+  const entries: ZipEntry[] = []; let iconAt;
+  for (let n = 0; n < count && off + 46 <= buf.byteLength; n++) {
+    if (v.getUint32(off, true) !== 0x02014b50) break;
+    const method = v.getUint16(off + 10, true);
+    const packed = v.getUint32(off + 20, true);
+    const size = v.getUint32(off + 24, true);
+    const nl = v.getUint16(off + 28, true);
+    const xl = v.getUint16(off + 30, true);
+    const cl = v.getUint16(off + 32, true);
+    const local = v.getUint32(off + 42, true);
+    const name = dec.decode(u8.subarray(off + 46, off + 46 + nl));
+    entries.push({ name, size, packed });
+    if (/ic_launcher[^/]*\.(png|webp)$/i.test(name) && !iconAt) iconAt = { off: local, packed, method };
+    off += 46 + nl + xl + cl;
+  }
+  return { entries, iconAt };
+}
+async function zipIcon(buf: ArrayBuffer, at?: { off: number; packed: number; method: number }): Promise<string | undefined> {
+  if (!at) return undefined;
+  try {
+    const v = new DataView(buf);
+    const nl = v.getUint16(at.off + 26, true); const xl = v.getUint16(at.off + 28, true);
+    const start = at.off + 30 + nl + xl;
+    const raw = buf.slice(start, start + at.packed);
+    const data = at.method === 0 ? raw
+      : await new Response(new Blob([raw]).stream()
+        .pipeThrough(new DecompressionStream('deflate-raw'))).arrayBuffer();
+    return URL.createObjectURL(new Blob([data], { type: 'image/png' }));
+  } catch { return undefined; }
+}
+const ARCHIVE_EXTS = ['apk','zip','jar','war','ear','ipa','aab','xapk','epub','cbz'];
 const DOC_EXTS = ['pdf','docx','xlsx','xls','pptx','csv','tsv','md','markdown'];
 const VIDEO_EXTS = ['mp4','webm','mov','m4v'];
 const AUDIO_EXTS = ['mp3','wav','m4a','ogg','flac'];
@@ -88,6 +132,12 @@ export function DeliverableCard({ file, onMention }: {
     }
   }, [viewer, DocViewer]); // eslint-disable-line react-hooks/exhaustive-deps
   const wrapRef = useRef<HTMLDivElement>(null);
+  const [zoom, setZoom] = useState(1);
+  const [full, setFull] = useState(false);
+  const [live, setLive] = useState(true);
+  const [liveAt, setLiveAt] = useState('');
+  const viewerRef = useRef<Viewer | null>(null);
+  viewerRef.current = viewer;
 
   useEffect(() => {
     if (!menu) return;
@@ -97,6 +147,54 @@ export function DeliverableCard({ file, onMention }: {
     document.addEventListener('mousedown', close);
     return () => document.removeEventListener('mousedown', close);
   }, [menu]);
+
+
+  // 全面预览：办公文档/图片/音视频/网页/文本/APK·压缩包目录。
+  // live 时每 2 秒重读，AI 改文件后预览实时刷新（内容没变不重绘）。
+  const loadViewer = async (silent = false) => {
+    const ext = extOf(file.name); const stamp = Date.now();
+    if (ARCHIVE_EXTS.includes(ext)) {
+      const url = await api.readFileDataUrl(file.path);
+      const buf = await (await fetch(url)).arrayBuffer();
+      const { entries, iconAt } = parseZip(buf);
+      setViewer({ name: file.name, kind: 'archive', src: '', entries,
+        icon: await zipIcon(buf, iconAt), stamp });
+    } else if (DOC_EXTS.includes(ext)) {
+      const url = await api.readFileDataUrl(file.path);
+      const blob = await (await fetch(url)).blob();
+      setViewer({ name: file.name, kind: 'doc', src: url,
+        blob: new File([blob], file.name), stamp });
+    } else if (VIDEO_EXTS.includes(ext)) {
+      setViewer({ name: file.name, kind: 'video', stamp,
+        src: await api.readFileDataUrl(file.path) });
+    } else if (AUDIO_EXTS.includes(ext)) {
+      setViewer({ name: file.name, kind: 'audio', stamp,
+        src: await api.readFileDataUrl(file.path) });
+    } else if (IMG_EXTS.includes(ext)) {
+      setViewer({ name: file.name, kind: 'image', stamp,
+        src: await api.readFileDataUrl(file.path) });
+    } else if (ext === 'html' || ext === 'htm') {
+      setViewer({ name: file.name, kind: 'frame', stamp,
+        src: await api.readFileDataUrl(file.path) });
+    } else if (TEXT_EXTS.includes(ext) || !ext) {
+      const d = await api.readFile(file.path);
+      const src = d.content.slice(0, 400_000);
+      if (!silent || viewerRef.current?.src !== src) {
+        setViewer({ name: file.name, kind: 'text', src, stamp });
+      }
+    } else if (!silent) {
+      s.showNotice(`「${file.name}」是二进制文件，软件内看不了原文；用「下载到本机」后以对应程序打开`);
+    }
+    setLiveAt(new Date().toLocaleTimeString('zh-CN', { hour12: false }));
+  };
+  useEffect(() => {
+    if (!viewer || !live) return;
+    const t = window.setInterval(() => {
+      loadViewer(true).catch(() => { /* AI 写一半读不到，下轮再试 */ });
+    }, 2000);
+    return () => window.clearInterval(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [!!viewer, live, file.path]);
 
   const open = async (way: OpenWay) => {
     setMenu(false);
@@ -112,31 +210,8 @@ export function DeliverableCard({ file, onMention }: {
     setBusy(true);
     try {
       const ext = extOf(file.name);
-      if (way === 'view') {
-        if (DOC_EXTS.includes(ext)) {
-          const url = await api.readFileDataUrl(file.path);
-          const blob = await (await fetch(url)).blob();
-          setViewer({ name: file.name, kind: 'doc', src: url,
-            blob: new File([blob], file.name) });
-        } else if (VIDEO_EXTS.includes(ext)) {
-          setViewer({ name: file.name, kind: 'video', src: await api.readFileDataUrl(file.path) });
-        } else if (AUDIO_EXTS.includes(ext)) {
-          setViewer({ name: file.name, kind: 'audio', src: await api.readFileDataUrl(file.path) });
-        } else if (IMG_EXTS.includes(ext)) {
-          setViewer({ name: file.name, kind: 'image',
-            src: await api.readFileDataUrl(file.path) });
-        } else if (ext === 'pdf' || ext === 'html' || ext === 'htm') {
-          const url = await api.readFileDataUrl(file.path);
-          setViewer({ name: file.name, kind: 'frame', src: url });
-        } else if (TEXT_EXTS.includes(ext)) {
-          const d = await api.readFile(file.path);
-          setViewer({ name: file.name, kind: 'text',
-            src: d.content.slice(0, 200_000) });
-        } else {
-          s.showNotice(
-            `「${file.name}」是二进制文件，软件内看不了原文；用「下载到本机」后以对应程序打开`);
-        }
-      } else {
+      if (way === 'view') { await loadViewer(); }
+      else {
         // 下载：二进制走 base64 回读转 Blob，文本直接读
         let blob: Blob;
         if (TEXT_EXTS.includes(ext)) {
@@ -190,27 +265,67 @@ export function DeliverableCard({ file, onMention }: {
         )}
       </span>
       {viewer && (
-        <div className="deliver-viewer" role="dialog" aria-label={viewer.name}>
+        <div className={`deliver-viewer${full ? ' full' : ''}`} role="dialog" aria-label={viewer.name}>
           <div className="deliver-viewer-bar">
             <b title={viewer.name}>{viewer.name}</b>
+            <span className="pv-live">{live ? `实时观看 AI 修改 · ${liveAt}` : '已暂停实时刷新'}</span>
+            <span className="pv-ctl">
+              <button type="button" title="缩小" onClick={() => setZoom((z) => Math.max(.4, +(z - .15).toFixed(2)))}>－</button>
+              <button type="button" title="重置缩放" onClick={() => setZoom(1)}>{Math.round(zoom * 100)}%</button>
+              <button type="button" title="放大" onClick={() => setZoom((z) => Math.min(3, +(z + .15).toFixed(2)))}>＋</button>
+              <button type="button" className={live ? 'on' : ''} title="AI 改文件后预览自动刷新"
+                onClick={() => setLive((v) => !v)}>实时</button>
+              <button type="button" title="立即刷新" onClick={() => void loadViewer()}>刷新</button>
+              <button type="button" title="下载到本机" onClick={() => void open('download')}>下载</button>
+              <button type="button" title={full ? '回到 70% 窗口' : '放大到全屏'}
+                onClick={() => setFull((v) => !v)}>{full ? '70%' : '全屏'}</button>
+            </span>
             <button type="button" aria-label="关闭查看"
               onClick={() => setViewer(null)}>{IconClose}</button>
           </div>
+          <div className="pv-scroll">
           {viewer.kind === 'image' && (
-            <img className="preview-img" src={viewer.src} alt={viewer.name} />
+            <img className="preview-img" src={viewer.src} alt={viewer.name}
+              style={{ transform: `scale(${zoom})`, transformOrigin: 'top center' }} />
           )}
           {viewer.kind === 'frame' && (
             <iframe title={viewer.name} src={viewer.src}
-              sandbox="allow-scripts allow-forms" />
+              sandbox="allow-scripts allow-forms"
+              style={{ height: '100%', minHeight: 420 }} />
           )}
           {viewer.kind === 'text' && (
-            <pre className="file-preview">{viewer.src}</pre>
+            <pre className="file-preview" style={{ fontSize: `${13 * zoom}px` }}>{viewer.src}</pre>
           )}
           {viewer.kind === 'video' && <video className="preview-media" src={viewer.src} controls />}
           {viewer.kind === 'audio' && <audio className="preview-media" src={viewer.src} controls />}
           {viewer.kind === 'doc' && (DocViewer && viewer.blob
-            ? <div className="preview-doc"><DocViewer source={viewer.blob} pagination /></div>
+            ? <div className="preview-doc" style={{ zoom }}><DocViewer source={viewer.blob} pagination /></div>
             : <p className="mp-intro">文档预览引擎加载中…</p>)}
+          {viewer.kind === 'archive' && viewer.entries && (
+            <div className="pv-archive">
+              <div className="pv-apk-head">
+                {viewer.icon && <img src={viewer.icon} alt="应用图标" />}
+                <div><b>{viewer.name}</b>
+                  <div className="pv-live">{extOf(viewer.name) === 'apk'
+                    ? 'Android 安装包（APK）结构预览：图标、清单、代码与资源目录'
+                    : '压缩包目录预览'}</div></div>
+              </div>
+              <div className="pv-meta">
+                <div><small>文件总数</small>{viewer.entries.length}</div>
+                <div><small>解压后大小</small>{fmtSize(viewer.entries.reduce((a, e) => a + e.size, 0))}</div>
+                <div><small>AndroidManifest</small>{viewer.entries.some((e) => e.name === 'AndroidManifest.xml') ? '有' : '无'}</div>
+                <div><small>classes.dex</small>{viewer.entries.filter((e) => /^classes\d*\.dex$/.test(e.name)).length || '无'}</div>
+                <div><small>原生库 .so</small>{viewer.entries.filter((e) => e.name.endsWith('.so')).length}</div>
+                <div><small>资源文件</small>{viewer.entries.filter((e) => e.name.startsWith('res/')).length}</div>
+              </div>
+              <table><thead><tr><th>路径</th><th>大小</th><th>压缩后</th></tr></thead>
+              <tbody>{[...viewer.entries].sort((a, b) => b.size - a.size).slice(0, 400).map((e) => (
+                <tr key={e.name}><td>{e.name}</td><td>{fmtSize(e.size)}</td><td>{fmtSize(e.packed)}</td></tr>
+              ))}</tbody></table>
+              {viewer.entries.length > 400 && <p className="pv-live">仅显示最大的 400 个文件</p>}
+            </div>
+          )}
+          </div>
         </div>
       )}
     </div>

@@ -8,7 +8,6 @@
 #left{border-right:1px solid var(--line);display:flex;flex-direction:column;overflow:hidden;min-width:0}
 .left-panel{flex:1 1 auto;min-height:0;min-width:0;display:flex;flex-direction:column;padding:16px 12px 0}
 #left .scroll{flex:1 1 auto;min-height:0;overflow-y:auto;overflow-x:hidden;overscroll-behavior:contain;padding-bottom:16px}
-#left .userbar{flex:none}
 .userbar .avatar{width:36px;height:36px;font-size:14px;background:var(--chip);color:var(--ink);border:1px solid var(--line)}
 .userbar .who{min-width:0;flex:1}
 .userbar .who b{display:block;font-size:13.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}

@@ -67,6 +67,16 @@ function parseAsk(text: string): { clean: string; asks: AskQ[] } {
 }
 function MessageBody({ text, onAsk }: { text: string; onAsk?: (a: string) => void }) {
   const { clean, asks } = parseAsk(text);
+  // AI 中途询问：选项可多选组合，也可自定义补充；答过锁定防重复发送
+  const [picked, setPicked] = useState<Record<number, string[]>>({});
+  const [custom, setCustom] = useState<Record<number, string>>({});
+  const [answered, setAnswered] = useState<Record<number, boolean>>({});
+  const answer = (i: number, q: string) => {
+    const parts = [...(picked[i] ?? []), (custom[i] ?? '').trim()].filter(Boolean);
+    if (!parts.length || answered[i]) return;
+    setAnswered((v) => ({ ...v, [i]: true }));
+    onAsk?.(`${q} —— 我选：${parts.join('、')}`);
+  };
   const { head, folds } = splitMessageBlocks(clean);
   const { text: headText, images } = extractImageAttachments(head);
   return (
@@ -80,13 +90,27 @@ function MessageBody({ text, onAsk }: { text: string; onAsk?: (a: string) => voi
         </details>
       ))}
       {asks.map((a, i) => (
-        <div className="ask-card" key={i}>
+        <div className={`ask-card${answered[i] ? ' answered' : ''}`} key={i}>
           <b>{a.q}</b>
           <div className="ask-opts">
             {a.options.map((o) => (
-              <button key={o} type="button" className="ask-opt"
-                onClick={() => onAsk?.(`${a.q} —— 我选：${o}`)}>{o}</button>
+              <button key={o} type="button" disabled={answered[i]}
+                className={`ask-opt${(picked[i] ?? []).includes(o) ? ' on' : ''}`}
+                aria-pressed={(picked[i] ?? []).includes(o)}
+                onClick={() => setPicked((v) => {
+                  const cur = v[i] ?? [];
+                  return { ...v, [i]: cur.includes(o)
+                    ? cur.filter((x) => x !== o) : [...cur, o] };
+                })}>{o}</button>
             ))}
+          </div>
+          <div className="ask-custom">
+            <input value={custom[i] ?? ''} disabled={answered[i]}
+              placeholder="或自己补充一句…"
+              onChange={(e) => setCustom((v) => ({ ...v, [i]: e.target.value }))}
+              onKeyDown={(e) => { if (e.key === 'Enter') answer(i, a.q); }} />
+            <button type="button" className="ask-opt" disabled={answered[i]}
+              onClick={() => answer(i, a.q)}>{answered[i] ? '已回答' : '确定'}</button>
           </div>
         </div>
       ))}

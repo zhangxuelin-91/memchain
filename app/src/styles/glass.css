@@ -1493,3 +1493,91 @@ html[data-theme="dark"] .multi-node.main{
 html[data-theme="dark"] a{color:var(--pop)}
 html[data-theme="dark"] ::selection{
   background:color-mix(in srgb,var(--pop) 42%,transparent);color:#fff}
+
+/* ---------- 0.4.0 左栏磨砂透滚动 + 折叠固定设置上方（Avery） ----------
+ * 展开面板底部不再有重复设置/登录（0.3.91 已删 userbar，本版清残留
+ * 样式并锁定）；折叠按钮固定在设置正上方。磨砂要透过滚动的文字
+ * 和元素：图标栏/对话面板用半透强模糊，面板上下各一条全宽磨砂带，
+ * 对话列表滚到带下只剩模糊色块轮廓、字读不出来。 */
+.rail-bar{background:linear-gradient(180deg,
+    color-mix(in srgb,var(--panel) 52%,transparent),
+    color-mix(in srgb,var(--panel) 38%,transparent))!important;
+  -webkit-backdrop-filter:blur(36px) saturate(2) brightness(1.06);
+  backdrop-filter:blur(36px) saturate(2) brightness(1.06);
+  border-radius:20px}
+.left-panel{position:relative;isolation:isolate;
+  background:linear-gradient(180deg,
+    color-mix(in srgb,var(--panel) 50%,transparent),
+    color-mix(in srgb,var(--panel) 36%,transparent))!important;
+  -webkit-backdrop-filter:blur(36px) saturate(2) brightness(1.06);
+  backdrop-filter:blur(36px) saturate(2) brightness(1.06)}
+.left-panel::before,.left-panel::after{content:"";position:absolute;
+  left:0;right:0;height:76px;z-index:4;pointer-events:none;
+  -webkit-backdrop-filter:blur(34px) saturate(2);
+  backdrop-filter:blur(34px) saturate(2)}
+.left-panel::before{top:0;border-radius:18px 18px 0 0;
+  background:linear-gradient(180deg,
+    color-mix(in srgb,var(--panel) 48%,transparent),transparent);
+  -webkit-mask-image:linear-gradient(to bottom,#000 55%,transparent);
+  mask-image:linear-gradient(to bottom,#000 55%,transparent)}
+.left-panel::after{bottom:0;border-radius:0 0 18px 18px;
+  background:linear-gradient(to top,
+    color-mix(in srgb,var(--panel) 48%,transparent),transparent);
+  -webkit-mask-image:linear-gradient(to top,#000 55%,transparent);
+  mask-image:linear-gradient(to top,#000 55%,transparent)}
+.left-panel .new-btn{z-index:6}
+.rail-fold{margin-top:auto}
+.rail-spacer{flex:1}
+html[data-theme="dark"] .rail-bar,html[data-theme="dark"] .left-panel{
+  background:linear-gradient(180deg,
+    color-mix(in srgb,var(--panel) 56%,transparent),
+    color-mix(in srgb,var(--panel) 42%,transparent))!important}
+/* 预览框控制条 + APK/压缩包目录 */
+.deliver-viewer{inset:auto;left:50%;top:50%;transform:translate(-50%,-50%);width:min(70vw,1100px);height:70vh;overflow:hidden}
+.deliver-viewer.full{width:95vw;height:94vh}
+.deliver-viewer-bar{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.deliver-viewer-bar b{flex:1;min-width:120px;overflow:hidden;
+  text-overflow:ellipsis;white-space:nowrap}
+.pv-ctl{display:inline-flex;gap:4px;align-items:center}
+.pv-ctl button{border:1px solid var(--glass-line);border-radius:9px;
+  padding:4px 9px;font-size:12px;background:var(--frost-chip);
+  -webkit-backdrop-filter:var(--frost-filter);
+  backdrop-filter:var(--frost-filter);color:var(--ink);cursor:pointer}
+.pv-ctl button.on{background:var(--ink);color:var(--on-accent)}
+.pv-live{font-size:11px;color:var(--muted)}
+.pv-scroll{flex:1;min-height:0;overflow:auto}
+.pv-archive{padding:14px 18px;font-size:13px}
+.pv-archive table{width:100%;border-collapse:collapse}
+.pv-archive td,.pv-archive th{padding:5px 8px;text-align:left;
+  border-bottom:1px solid color-mix(in srgb,var(--ink) 8%,transparent);
+  word-break:break-all}
+.pv-apk-head{display:flex;gap:14px;align-items:center;margin-bottom:12px}
+.pv-apk-head img{width:72px;height:72px;border-radius:16px;object-fit:contain}
+.pv-meta{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));
+  gap:8px;margin-bottom:12px}
+.pv-meta div{padding:9px 11px;border-radius:12px;background:var(--frost-chip);
+  -webkit-backdrop-filter:var(--frost-filter);
+  backdrop-filter:var(--frost-filter)}
+.pv-meta small{display:block;color:var(--muted);font-size:11px}
+/* 询问卡自定义补充 */
+.ask-custom{display:flex;gap:6px;margin-top:8px}
+.ask-custom input{flex:1;min-width:0;border-radius:10px;padding:7px 10px}
+.ask-card.answered{opacity:.72}
+
+.ask-opt.on{background:var(--ink)!important;color:var(--on-accent)!important}
+
+/* 0.4.0 组队分工看板（正式化） */
+.team-board{margin:10px 0}
+.team-board-sub{font-size:12px;color:var(--muted);font-weight:500;margin-left:10px}
+.team-board-row{display:flex;align-items:center;gap:12px;padding:7px 2px}
+.team-board-name{flex:0 0 150px;font-weight:700;font-size:13px;
+  overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.team-board-bar{flex:1;height:9px;border-radius:99px;overflow:hidden;
+  background:color-mix(in srgb,var(--ink) 12%,transparent)}
+.team-board-bar i{display:block;height:100%;border-radius:99px;
+  background:linear-gradient(90deg,var(--ink),color-mix(in srgb,var(--ink) 55%,#fff));
+  box-shadow:0 0 12px color-mix(in srgb,var(--ink) 30%,transparent);
+  transition:width .6s cubic-bezier(.22,1,.36,1)}
+.team-board-num{flex:0 0 170px;font-size:12px;color:var(--muted);text-align:right}
+html[data-theme="dark"] .team-board-bar i{
+  background:linear-gradient(90deg,#fff,var(--pop,#f0978a))}

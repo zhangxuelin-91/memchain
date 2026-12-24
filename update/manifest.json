@@ -1,11 +1,11 @@
 {
-  "version": "0.3.99",
-  "packageUrl": "package-0.3.99.json",
-  "sha256": "7c82f64d1f56385fa42e4567a4127365b4b46cb0648fdec84ba79b202ed55869",
-  "notes": "更新根治：热更新装不上/检查下载慢/弹窗不弹/全自动",
+  "version": "0.4.0",
+  "packageUrl": "package-0.4.0.json",
+  "sha256": "a7b9891fbbc8ab9fecf8beecd8ef0c992648d743f6fd205c2a0497030616429d",
+  "notes": "左栏折叠磨砂/开屏启动/询问多选/全面预览APK实时/组队看板",
   "installer": {
-    "version": "0.3.99",
-    "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.3.99/MemChain_0.3.99_x64-setup.exe",
-    "notes": "0.3.99 更新根治（核心改动需装新版）：修复热更新装不上、检查/下载慢、弹窗不弹，全自动覆盖安装只需等待"
+    "version": "0.4.0",
+    "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.4.0/MemChain_0.4.0_x64-setup.exe",
+    "notes": "0.4.0 左栏/开屏/预览/组队（壳改动需装新版）"
   }
 }

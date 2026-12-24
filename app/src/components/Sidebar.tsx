@@ -279,6 +279,9 @@ export default function Sidebar({
             {n.key === 'team' && teamActive && <span className="rail-dot" />}
           </button>
         ))}
+        <div className="rail-spacer" />
+        <span className="rail-divider" aria-hidden="true" />
+        {/* 折叠按钮固定在设置正上方（Avery），不随导航漂移 */}
         <button
           className={`rail-btn rail-fold${showPanel ? ' open' : ''}`}
           title={showPanel ? '折叠对话列表' : '展开对话列表'}
@@ -286,8 +289,6 @@ export default function Sidebar({
           aria-expanded={showPanel}
           onClick={onToggleFold}
         >{IconChevronR}<span className="rail-label">折叠</span></button>
-        <div className="rail-spacer" />
-        <span className="rail-divider" aria-hidden="true" />
         <button
           className={`rail-btn${settingsOpen ? ' active' : ''}`}
           title="设置" aria-label="设置" aria-pressed={settingsOpen}

@@ -1055,6 +1055,30 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
           <div className="team-stat"><b>{chatMsgs.length}</b><span>队伍消息</span></div>
           <div className="team-stat live"><b>{syncLive ? '实时' : '重连'}</b><span>{syncLive ? '同步中' : '同步重连中'}</span></div>
         </div>
+        <section className="team-mod team-board" aria-label="分工看板">
+          <h2 className="team-mod-t">分工看板
+            <span className="team-board-sub">任务归属 · 进度 · 负载，一眼看清全队</span></h2>
+          {[CAPTAIN_ID, ...memberIds].map((id) => {
+            const mine = collab.tasks.filter((x) => x.assignee === id);
+            const done = mine.filter((x) => x.status === 'done').length;
+            const doing = mine.filter((x) => x.status === 'doing').length;
+            const pct = mine.length ? Math.round(done / mine.length * 100) : 0;
+            return (
+              <div className="team-board-row" key={id}>
+                <span className="team-board-name">
+                  {displayName(collab.profiles, id)}
+                  {id === CAPTAIN_ID ? ' · 队长' : ''}{id === myId ? '（我）' : ''}
+                </span>
+                <span className="team-board-bar"><i style={{ width: `${pct}%` }} /></span>
+                <span className="team-board-num">
+                  {mine.length ? `完成 ${done}/${mine.length} · 进行中 ${doing}` : '暂无任务'}
+                </span>
+              </div>
+            );
+          })}
+          <p className="mp-intro">协作规范：队长拆分主对话分派，队员只操作自己任务的子对话，
+            可自建子对话并开多智能体；队长只读看全队流程，离线队员任务可由队长接管。</p>
+        </section>
         <section className="team-mod team-mod-seats">
           <h2 className="team-mod-t">房间席位（{memberIds.length + 1}/{MAX_TEAM_SLOTS} 五排）
           {allReady ? ' · 全员已准备，可以开始分派' : ''}</h2>

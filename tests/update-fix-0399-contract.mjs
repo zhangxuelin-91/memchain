@@ -1,4 +1,4 @@
-// 0.3.99 更新根治契约
+// 0.4.0 更新根治契约
 import { readFileSync } from 'node:fs';
 const read=(p)=>readFileSync(new URL('../'+p,import.meta.url),'utf8');
 let pass=0,fail=0;
@@ -20,6 +20,6 @@ check('无sha点击先刷新',routes.includes('先刷新'));
 check('手动检查全自动',app.includes('全自动：手动检查'));
 check('弹窗轮询15s',app.includes('setInterval(tick, 15_000)'));
 const vers=['app/package.json','src-tauri/tauri.conf.json'].map(p=>JSON.parse(read(p)).version);
-check('版本号统一0.3.99',vers.every(v=>v==='0.3.99')&&read('src-tauri/Cargo.toml').includes('version = "0.3.99"')&&read('sidecar/server.mjs').includes("const VERSION = '0.3.99'"));
+check('版本号统一0.4.0',vers.every(v=>v==='0.4.0')&&read('src-tauri/Cargo.toml').includes('version = "0.4.0"')&&read('sidecar/server.mjs').includes("const VERSION = '0.4.0'"));
 console.log(`update-fix-0399: ${pass}/${pass+fail}`);
 process.exit(fail?1:0);
