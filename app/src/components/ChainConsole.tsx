@@ -362,6 +362,13 @@ interface XY { x: number; y: number }
 
 const CARD_W = 208;
 const CARD_H = 58;
+/** Cairn 小药丸节点（Dagre 网状模式，截图样式） */
+const PILL_W = 124;
+const PILL_H = 28;
+const PILL_PITCH = {
+  lr: { main: PILL_W + 72, cross: PILL_H + 16 },
+  tb: { main: PILL_H + 46, cross: PILL_W + 18 },
+} as const;
 /** 主轴层距（卡片 + 连线区）/ 交叉轴槽距（卡片 + 等距间隔） */
 const PITCH = {
   lr: { main: CARD_W + 68, cross: CARD_H + 20 },
@@ -483,7 +490,7 @@ function layoutDagre(
   nodes: MemoryNode[], dir: 'lr' | 'tb', collapsed: ReadonlySet<string>,
 ): TreeLayout {
   const { byId, kids, roots, descCount, parentOf } = buildTree(nodes);
-  const pitch = PITCH[dir];
+  const pitch = PILL_PITCH[dir];
   // 可见集 + DFS 初始序（重心排序前的稳定起点）
   const visibleSet = new Set<string>();
   const dfsOrder: MemoryNode[] = [];
@@ -576,11 +583,11 @@ function layoutDagre(
     layer.forEach((n, i) => {
       const cross = (offset + i + 0.5) * pitch.cross;
       const main = rank * pitch.main;
-      const cx = dir === 'lr' ? main + CARD_W / 2 : cross;
-      const cy = dir === 'lr' ? cross : main + CARD_H / 2;
+      const cx = dir === 'lr' ? main + PILL_W / 2 : cross;
+      const cy = dir === 'lr' ? cross : main + PILL_H / 2;
       placed.set(n.id, {
         id: n.id, cx, cy, depth: rank,
-        x: cx - CARD_W / 2, y: cy - CARD_H / 2,
+        x: cx - PILL_W / 2, y: cy - PILL_H / 2,
       });
       const parentId = parentOf.get(n.id);
       if (parentId && visibleSet.has(parentId)) treeParent.set(n.id, parentId);
@@ -591,7 +598,7 @@ function layoutDagre(
   let maxX = -Infinity; let maxY = -Infinity;
   for (const q of placed.values()) {
     minX = Math.min(minX, q.x); minY = Math.min(minY, q.y);
-    maxX = Math.max(maxX, q.x + CARD_W); maxY = Math.max(maxY, q.y + CARD_H);
+    maxX = Math.max(maxX, q.x + PILL_W); maxY = Math.max(maxY, q.y + PILL_H);
   }
   if (!placed.size) { minX = 0; minY = 0; maxX = 0; maxY = 0; }
   for (const q of placed.values()) {
@@ -611,12 +618,12 @@ export function layoutNodes(
   return new Map([...placed.values()].map((q) => [q.id, { x: q.cx, y: q.cy }]));
 }
 
-interface EdgeSpec { id: string; d: string; onPath: boolean; dim: boolean; color: string; width: number }
+interface EdgeSpec { id: string; d: string; onPath: boolean; dim: boolean; color: string; width: number; cross?: boolean }
 
 /** 连线层 + 层级参考线：与卡片同坐标系，memo 后平移缩放不重绘 */
-const EdgeLayer = memo(function EdgeLayer({ edges, bounds, dir, maxDepth }: {
+const EdgeLayer = memo(function EdgeLayer({ edges, bounds, dir, maxDepth, guides: showGuides = true }: {
   edges: EdgeSpec[]; bounds: { w: number; h: number };
-  dir: 'lr' | 'tb'; maxDepth: number;
+  dir: 'lr' | 'tb'; maxDepth: number; guides?: boolean;
 }) {
   const pitch = PITCH[dir];
   const guides = Array.from({ length: maxDepth + 1 }, (_, depth) => {
@@ -628,7 +635,7 @@ const EdgeLayer = memo(function EdgeLayer({ edges, bounds, dir, maxDepth }: {
       className="tree-edges" width={bounds.w} height={bounds.h}
       viewBox={`0 0 ${bounds.w} ${bounds.h}`} aria-hidden="true"
     >
-      {guides.map(({ depth, main }) => (
+      {showGuides && guides.map(({ depth, main }) => (
         <g key={depth} className="tree-guide">
           {dir === 'lr' ? (
             <>
@@ -646,7 +653,7 @@ const EdgeLayer = memo(function EdgeLayer({ edges, bounds, dir, maxDepth }: {
       {edges.map((e) => (
         <path
           key={e.id}
-          className={`gedge${e.onPath ? ' on-path' : ''}${e.dim ? ' dim' : ''}`}
+          className={`gedge${e.onPath ? ' on-path' : ''}${e.dim ? ' dim' : ''}${e.cross ? ' cross' : ''}`}
           d={e.d} stroke={e.onPath ? undefined : e.color}
           strokeWidth={e.onPath ? undefined : e.width}
         />
@@ -667,6 +674,8 @@ const NodeCard = memo(function NodeCard(props: {
   /** Shift 多选中的非主选节点（虚线边框与主选区分） */
   isMulti?: boolean;
   hasKids: boolean; isCollapsed: boolean; hiddenCount: number;
+  /** Cairn 小药丸（Dagre 网状）：单行小字，无 meta 行 */
+  compact?: boolean;
   onToggle: (id: string) => void;
   onSelect: (id: string) => void;
 }) {
@@ -675,12 +684,13 @@ const NodeCard = memo(function NodeCard(props: {
   const color = KIND_COLOR[kind].c;
   return (
     <div
-      className={`tnode c-${kind} ${props.state}${props.isMulti ? ' multi' : ''}`}
+      className={`tnode c-${kind} ${props.state}${props.isMulti ? ' multi' : ''}${props.compact ? ' pill' : ''}`}
       data-node-id={n.id} role="button" tabIndex={0}
       aria-label={`记忆节点 ${n.title}`}
       title={n.title}
       style={{
-        width: CARD_W, height: CARD_H,
+        width: props.compact ? PILL_W : CARD_W,
+        height: props.compact ? PILL_H : CARD_H,
         transform: `translate(${props.x}px, ${props.y}px)`,
         ['--kind' as string]: color,
       }}
@@ -715,9 +725,11 @@ const NodeCard = memo(function NodeCard(props: {
           {n.title}
           {n.mistake && <span className="tnode-mk" title="曾记错已纠正">!</span>}
         </span>
-        <span className="tnode-meta">
-          TAG#{props.tag} · {KIND_SHORT[kind]} · SLC {n.layer || 'L1'}
-        </span>
+        {!props.compact && (
+          <span className="tnode-meta">
+            TAG#{props.tag} · {KIND_SHORT[kind]} · SLC {n.layer || 'L1'}
+          </span>
+        )}
       </span>
       {props.hasKids && (
         <button
@@ -754,8 +766,11 @@ export function GraphCanvas({
   active?: boolean;
 }) {
   // 仿石堆 Cairn 默认 Dagre↓ 分层布局
-  const [layoutMode, setLayoutMode] = useState<LayoutMode>('tree-lr'); // 默认横向树状链接
+  const [layoutMode, setLayoutMode] = useState<LayoutMode>('dagre-tb'); // Cairn 截图：默认 Dagre↓ 小节点网状
   const dir: 'lr' | 'tb' = layoutMode.endsWith('tb') ? 'tb' : 'lr';
+  const isDagre = layoutMode.startsWith('dagre');
+  const nodeW = isDagre ? PILL_W : CARD_W;
+  const nodeH = isDagre ? PILL_H : CARD_H;
   const [view, setView] = useState({ x: 0, y: 0, k: 1 });
   const viewRef = useRef(view);
   viewRef.current = view;
@@ -804,10 +819,10 @@ export function GraphCanvas({
     // 不归一化：拖向左/上时节点跟手（世界坐标可为负，画布可平移）
     let maxX = layout.bounds.w; let maxY = layout.bounds.h;
     for (const q of placed.values()) {
-      maxX = Math.max(maxX, q.x + CARD_W); maxY = Math.max(maxY, q.y + CARD_H);
+      maxX = Math.max(maxX, q.x + nodeW); maxY = Math.max(maxY, q.y + nodeH);
     }
     return { placed, bounds: { w: maxX, h: maxY } };
-  }, [layout, offsets]);
+  }, [layout, offsets, nodeW, nodeH]);
   const tagOf = useMemo(() => tagIndexMap(nodes), [nodes]);
   const path = useMemo(() => ancestorSet(nodes, selectedId), [nodes, selectedId]);
 
@@ -1090,8 +1105,8 @@ export function GraphCanvas({
     x1: (size.w - view.x) / view.k + 340, y1: (size.h - view.y) / view.k + 340,
   } : null;
   const inView = (q: Placed) => !viewRect
-    || (q.x + CARD_W >= viewRect.x0 && q.x <= viewRect.x1
-      && q.y + CARD_H >= viewRect.y0 && q.y <= viewRect.y1);
+    || (q.x + nodeW >= viewRect.x0 && q.x <= viewRect.x1
+      && q.y + nodeH >= viewRect.y0 && q.y <= viewRect.y1);
   const rendered = layout.visible.filter((n) =>
     (!replayVisibleIds || replayVisibleIds.has(n.id))
     && inView(eff.placed.get(n.id)!));
@@ -1111,9 +1126,12 @@ export function GraphCanvas({
       const b = eff.placed.get(n.id)!;
       const onPath = (path.has(n.id) && path.has(parentId))
         || (!!multiSelectedIds?.has(n.id) && !!multiSelectedIds?.has(parentId));
-      // 树状链接：父边出线 → 中线竖脊 → 分支入子（直角折线）
       let d: string;
-      if (dir === 'lr') {
+      if (isDagre) {
+        // Cairn 网状：中心到中心细直连线
+        d = `M${a.cx},${a.cy} L${b.cx},${b.cy}`;
+      } else if (dir === 'lr') {
+        // 树状链接：父边出线 → 中线竖脊 → 分支入子（直角折线）
         const x0 = a.x + CARD_W; const y0 = a.cy;
         const x1 = b.x; const y1 = b.cy;
         const mx = x0 + Math.max(18, (x1 - x0) / 2);
@@ -1127,12 +1145,55 @@ export function GraphCanvas({
       out.push({
         id: n.id, d, onPath,
         color: KIND_COLOR[kindClass(n)].c,
-        width: 1.2 + Math.min(100, n.score ?? 50) / 55,
+        width: isDagre ? 0.9 : 1.2 + Math.min(100, n.score ?? 50) / 55,
         dim: (!!selectedId || !!multiSelectedIds?.size) && !onPath,
       });
     }
+    // Cairn 网状交叉边：共享 TAG/语义键的节点间语义关联细线
+    // （每节点最多 3 条、总量封顶，防糊成一团）
+    if (isDagre) {
+      const byKey = new Map<string, string[]>();
+      for (const n of layout.visible) {
+        for (const k of [...n.tags, ...n.keys]) {
+          const key = k.trim().toLowerCase();
+          if (key.length < 2) continue;
+          byKey.set(key, [...(byKey.get(key) ?? []), n.id]);
+        }
+      }
+      const seenPair = new Set<string>();
+      const perNode = new Map<string, number>();
+      let crossCount = 0;
+      for (const ids of byKey.values()) {
+        if (ids.length < 2 || ids.length > 12) continue;
+        for (let i = 0; i < ids.length && crossCount < 400; i++) {
+          for (let j = i + 1; j < ids.length && crossCount < 400; j++) {
+            const [u, v] = [ids[i], ids[j]];
+            const pair = u < v ? `${u}|${v}` : `${v}|${u}`;
+            if (seenPair.has(pair)) continue;
+            if (layout.treeParent.get(u) === v
+              || layout.treeParent.get(v) === u) continue;
+            if ((perNode.get(u) ?? 0) >= 3 || (perNode.get(v) ?? 0) >= 3) continue;
+            if (replayVisibleIds
+              && (!replayVisibleIds.has(u) || !replayVisibleIds.has(v))) continue;
+            seenPair.add(pair);
+            perNode.set(u, (perNode.get(u) ?? 0) + 1);
+            perNode.set(v, (perNode.get(v) ?? 0) + 1);
+            const a = eff.placed.get(u)!;
+            const b = eff.placed.get(v)!;
+            out.push({
+              id: `cross-${pair}`, cross: true,
+              d: `M${a.cx},${a.cy} L${b.cx},${b.cy}`,
+              onPath: path.has(u) && path.has(v),
+              color: '#5fbfa8', width: 0.7,
+              dim: !!selectedId && !(path.has(u) && path.has(v)),
+            });
+            crossCount++;
+          }
+        }
+      }
+    }
     return out;
-  }, [layout, eff, dir, path, selectedId, multiSelectedIds, replayVisibleIds, cull, renderedIds]);
+  }, [layout, eff, dir, isDagre, path, selectedId, multiSelectedIds, replayVisibleIds, cull, renderedIds]);
 
   if (!nodes.length) {
     return (
@@ -1203,7 +1264,7 @@ export function GraphCanvas({
       >
         <EdgeLayer
           edges={edges} bounds={eff.bounds}
-          dir={dir} maxDepth={layout.maxDepth}
+          dir={dir} maxDepth={layout.maxDepth} guides={!isDagre}
         />
         {rendered.map((n) => {
           const q = eff.placed.get(n.id)!;
@@ -1218,7 +1279,7 @@ export function GraphCanvas({
               hasKids={(layout.kids.get(n.id)?.length ?? 0) > 0}
               isCollapsed={collapsed.has(n.id)}
               hiddenCount={layout.descCount.get(n.id) ?? 0}
-              onToggle={toggle} onSelect={select}
+              onToggle={toggle} onSelect={select} compact={isDagre}
             />
           );
         })}

@@ -12,7 +12,7 @@ const app = read('app/src/App.tsx');
 
 check('气泡图标三点', icons.includes('IconChatBubble') && icons.includes('M21 11.5a8.5'));
 check('图标栏常驻渲染', sb.includes('className="rail-bar"') && !sb.includes('{rail && ('));
-check('气泡单击开关面板', sb.includes('rail-chat') && sb.includes('onClick={togglePanel}')
+check('气泡单击开关面板', sb.includes('rail-chat') && sb.includes('togglePanel()')
   && sb.includes('aria-expanded={showPanel}'));
 check('无悬停浮层遮盖', !sb.includes('railHover') && !css.includes('rail-hover')
   && !css.includes('position:absolute;left:0;top:0;bottom:0'));

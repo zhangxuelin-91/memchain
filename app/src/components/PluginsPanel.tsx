@@ -1275,7 +1275,7 @@ function SkillsTab() {
   return (
     <div>
       <p className="mp-intro">
-        自动检测本机 Skill 目录{scanned.length
+        全盘检索本机 Skill（各家 agent 目录 + 用户目录递归找 SKILL.md）{scanned.length
           ? `（${scanned.map((x) => `${x.source} ${x.found} 个`).join('、')}）` : ''}。
         检测结果只读展示，作用域在对话右键菜单里管。
       </p>
@@ -1371,6 +1371,8 @@ function McpTab() {
   const [error, setError] = useState<string | null>(null);
   const [testResult, setTestResult] = useState<Record<number, string>>({});
   const [confirmDelete, setConfirmDelete] = useState<number | null>(null);
+  const [found, setFound] = useState<api.DiscoveredMcp[] | null>(null);
+  const [finding, setFinding] = useState(false);
   const busyRef = useRef(false);
 
   const refresh = useCallback(async () => {
@@ -1473,6 +1475,31 @@ function McpTab() {
     }
   };
 
+  // 全盘检索：读 Claude Code/Cursor/Windsurf/Codex 等各家配置，
+  // env 值不回传（只键名），一键添加后需自己补 env 真值。
+  const discover = async () => {
+    if (finding) return;
+    setFinding(true);
+    try {
+      const list = await api.discoverMcp();
+      setFound(list);
+      if (!list.length) {
+        showNotice('全盘检索没发现 MCP 配置：各家 agent 的配置文件里都没有登记服务器');
+      }
+    } catch (e) {
+      setError(`MCP 全盘检索失败：${errText(e)}`);
+    } finally { setFinding(false); }
+  };
+  const addFound = (m: api.DiscoveredMcp) => {
+    setDrafts((prev) => [...(prev ?? []), toDraft({
+      name: m.name, command: m.command || m.url, args: m.args,
+      env: Object.fromEntries(m.envKeys.map((k) => [k, ''])),
+    })]);
+    showNotice(m.envKeys.length
+      ? `已加入草稿，补上 ${m.envKeys.join('、')} 的真值再保存`
+      : '已加入草稿，点保存 MCP 配置生效');
+  };
+
   return (
     <div>
       <p className="mp-intro">
@@ -1559,6 +1586,31 @@ function McpTab() {
           </div>
         </div>
       ))}
+      <button
+        className="mp-add" disabled={finding}
+        onClick={() => void discover()}
+      >{finding ? '全盘检索中…' : '全盘检索 MCP（Claude Code / Cursor / Codex 等配置）'}</button>
+      {found !== null && found.length > 0 && (
+        <div>
+          <p className="mp-intro">本机发现 {found.length} 个（环境变量只显示键名，值不读取）：</p>
+          {found.map((m) => {
+            const added = (drafts ?? []).some((d) => d.name === m.name);
+            return (
+              <div className="provider-card" key={`${m.source}-${m.name}-${m.command}`}>
+                <div className="grow">
+                  <b>{m.name}</b>
+                  <small>{m.source} · {m.command || m.url} {m.args.join(' ')}
+                    {m.envKeys.length ? ` · 需填 ${m.envKeys.join('、')}` : ''}</small>
+                </div>
+                <button className="btn-line" disabled={added}
+                  onClick={() => addFound(m)}>
+                  {added ? '已添加' : '一键添加'}
+                </button>
+              </div>
+            );
+          })}
+        </div>
+      )}
       <button
         className="mp-add" disabled={busy || drafts === null}
         onClick={() => setDrafts((prev) => [...(prev ?? []),

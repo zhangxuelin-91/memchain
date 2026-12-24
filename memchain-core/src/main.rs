@@ -5162,6 +5162,47 @@ fn handle_skills_import(req: &Json) -> Json {
         Err(e) => err_status(400, e),
     }
 }
+
+/// MCP 全盘检索：读各家 agent 配置文件（env 只回键名，值不回传）。
+fn handle_mcp_discover(req: &Json) -> Json {
+    let body = body_of(req);
+    let home = pick(req, &body, "home")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let found = memchain_skills::discover_mcp(Path::new(home));
+    ok(vec![
+        ("engine".into(), Json::Str("rust".into())),
+        (
+            "servers".into(),
+            Json::Arr(
+                found
+                    .iter()
+                    .map(|m| {
+                        Json::Obj(vec![
+                            ("name".into(), Json::Str(m.name.clone())),
+                            ("command".into(), Json::Str(m.command.clone())),
+                            (
+                                "args".into(),
+                                Json::Arr(m.args.iter().cloned().map(Json::Str).collect()),
+                            ),
+                            ("url".into(), Json::Str(m.url.clone())),
+                            (
+                                "envKeys".into(),
+                                Json::Arr(m.env_keys.iter().cloned().map(Json::Str).collect()),
+                            ),
+                            ("source".into(), Json::Str(m.source.clone())),
+                            (
+                                "configPath".into(),
+                                Json::Str(m.config_path.to_string_lossy().to_string()),
+                            ),
+                        ])
+                    })
+                    .collect(),
+            ),
+        ),
+    ])
+}
+
 fn handle_mcp_test(req: &Json) -> Json {
     let body = body_of(req);
     let command = pick(req, &body, "command")
@@ -5760,6 +5801,7 @@ fn handle_with_events(req: &Json, emit: &mut dyn FnMut(Json)) -> Json {
                         "tasks.fires",
                         "mcp.servers.get",
                         "mcp.servers.put",
+                        "mcp.discover",
                         "account.check",
                         "update.validate",
                         "update.apply",
@@ -5879,6 +5921,7 @@ fn handle_with_events(req: &Json, emit: &mut dyn FnMut(Json)) -> Json {
         "skills.detect" => handle_skills_detect(req),
         "skills.import" => handle_skills_import(req),
         "mcp.test" => handle_mcp_test(req),
+        "mcp.discover" => handle_mcp_discover(req),
         "plugin.load" => handle_plugin_load(req),
         "app.health" => routes::handle_app_health(req),
         "app.startup" => routes::handle_app_startup(req),

@@ -117,3 +117,14 @@ html[data-rail="1"] .resize-h-l{display:none}
 .sessrow .fold-count{margin-left:7px;font-size:10.5px;font-weight:650;color:var(--muted);
   border:1px solid var(--line);border-radius:99px;padding:1px 7px;vertical-align:1px}
 
+
+/* 0.3.79 左侧选中看得见（Avery）：图标栏选中黑底白图标+左指示条，
+ * 对话行选中左黑条+加粗，不再和悬停一个样 */
+.rail-btn.active{background:var(--ink);color:var(--on-accent,#fff);
+  border-color:var(--ink);box-shadow:0 6px 18px rgba(16,16,19,.28)}
+.rail-btn.active::before{content:"";position:absolute;left:-11px;top:50%;
+  transform:translateY(-50%);width:4px;height:24px;border-radius:99px;
+  background:var(--ink)}
+.rail-btn.active .rail-dot{background:var(--on-accent,#fff)}
+.sessrow.active{background:var(--chip);box-shadow:inset 3px 0 0 var(--ink)}
+.sessrow.active b{font-weight:800}

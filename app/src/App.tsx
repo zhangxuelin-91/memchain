@@ -83,17 +83,29 @@ function ScopePanel({ kind, sessionId, title, onClose }: {
 }) {
   const s = useAppStore();
   const current = s.scopes[sessionId]?.[kind] ?? [];
-  const [items, setItems] = useState<{ name: string; desc: string }[] | null>(null);
+  const [items, setItems] = useState<
+    { name: string; desc: string; foundOnly?: boolean }[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [query, setQuery] = useState('');
   const [manual, setManual] = useState('');
   useEffect(() => {
     const load = kind === 'mcp'
-      ? api.listMcpServers().then((list) => list.map((sv) => ({
-        name: sv.name, desc: `${sv.command} ${sv.args.join(' ')}`.trim(),
-      })))
+      ? Promise.all([api.listMcpServers(), api.discoverMcp().catch(() => [])])
+        .then(([list, found]) => [
+          ...list.map((sv) => ({
+            name: sv.name, desc: `${sv.command} ${sv.args.join(' ')}`.trim(),
+          })),
+          // 全盘检索发现但还没添加的：看得见，先到插件 → MCP 一键添加
+          ...found.filter((m) => !list.some((sv) => sv.name === m.name))
+            .map((m) => ({
+              name: m.name, foundOnly: true,
+              desc: `本机发现 · ${m.source} · 还没添加，到插件 → MCP 全盘检索一键添加`,
+            })),
+        ])
       : api.detectSkills().then((d) => d.skills.map((sk) => ({
-        name: sk.name, desc: scrubVerbatimText(sk.desc || sk.source || sk.path),
+        name: sk.name,
+        desc: scrubVerbatimText(
+          `${sk.source}${sk.desc ? ` · ${sk.desc}` : ''}`),
       })));
     load.then(setItems).catch((e: unknown) => {
       setItems([]);
@@ -165,10 +177,12 @@ function ScopePanel({ kind, sessionId, title, onClose }: {
                   className={`switch${current.includes(r.name) ? ' on' : ''}`}
                   aria-label={`${r.name} 作用域开关`}
                   aria-checked={current.includes(r.name)}
-                  disabled={!!cap && !cap.includes(r.name)
-                    && !current.includes(r.name)}
-                  title={cap && !cap.includes(r.name)
-                    ? '不在父对话作用域内，子对话不能扩大' : undefined}
+                  disabled={r.foundOnly || (!!cap && !cap.includes(r.name)
+                    && !current.includes(r.name))}
+                  title={r.foundOnly
+                    ? '本机发现但还没添加：到插件 → MCP 全盘检索一键添加后再启用'
+                    : cap && !cap.includes(r.name)
+                      ? '不在父对话作用域内，子对话不能扩大' : undefined}
                   onClick={() => toggle(r.name)}
                 />
               </div>
@@ -1061,6 +1075,9 @@ export default function App() {
               ? `本地模式 · v${s.health?.version ?? ''}`
               : s.conn === 'checking' ? '正在连接本地服务…' : '本地服务未连接'}
           teamActive={!!s.team}
+          activePanel={s.panel}
+          settingsOpen={s.settingsOpen}
+          onShowChat={() => { s.setPanel(null); s.setSettingsOpen(false); }}
           greySessionIds={s.teamDissolved ? s.teamTaskSessionIds : []}
           drawerOpen={drawer === 'left'}
           generatingId={s.generatingId}

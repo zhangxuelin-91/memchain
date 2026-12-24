@@ -291,3 +291,13 @@
 .tree-guide line{stroke-dasharray:2 8;opacity:.7}
 .tnode{cursor:grab}
 .tnode:active{cursor:grabbing}
+
+/* 0.3.79 Cairn 小药丸节点 + 网状细线（截图样式） */
+.tnode.pill{border-radius:99px;padding:0 10px;gap:6px;border-width:1px;
+  background:color-mix(in srgb,var(--kind) 16%,var(--panel))}
+.tnode.pill .tnode-dot{width:8px;height:8px;border-width:2px}
+.tnode.pill .tnode-title{font-size:11px;font-weight:650}
+.tnode.pill .tnode-toggle{min-width:17px;height:17px;font-size:10px;padding:0 4px}
+.tnode.pill .tnode-toggle.tb{bottom:-9px}
+.tnode.pill .tnode-toggle.lr{right:-9px}
+.gedge.cross{opacity:.38}

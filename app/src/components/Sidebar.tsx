@@ -21,6 +21,11 @@ export interface SidebarProps {
   userName?: string;
   userSub?: string;
   teamActive?: boolean;
+  /** 当前界面（团队/插件/多智能体）：图标栏选中态 + 对话面板自动收起 */
+  activePanel?: 'team' | 'plugins' | 'multi' | null;
+  settingsOpen?: boolean;
+  /** 点对话气泡回到对话界面 */
+  onShowChat?: () => void;
   /** 房间解散后变灰的团队任务对话 id */
   greySessionIds?: string[];
   onNew?: () => void;
@@ -76,7 +81,8 @@ interface Row { s: Session; depth: number; kids: number }
 export default function Sidebar({
   sessions, activeId, loading = false, offline = false,
   userName = '未登录', userSub = '本地模式 · 数据在本机',
-  teamActive = false, greySessionIds = [], onNew, onSelect, onOpenPanel, onOpenSettings, onContextMenu, onAltSelect,
+  teamActive = false, activePanel = null, settingsOpen = false, onShowChat,
+  greySessionIds = [], onNew, onSelect, onOpenPanel, onOpenSettings, onContextMenu, onAltSelect,
   selectedIds = [], onSelectionChange, onShareSelected, shareBadgeOf,
   drawerOpen = false, generatingId = null, accountEmail = null, onAvatarAction,
 }: SidebarProps) {
@@ -124,6 +130,11 @@ export default function Sidebar({
     document.documentElement.dataset.rail = next ? '' : '1';
   };
   const togglePanel = () => applyPanel(!panelOpen);
+  // 界面换了（插件/团队/多智能体/设置），对话列表面板消失，不占着
+  useEffect(() => {
+    if ((activePanel || settingsOpen) && panelOpen) applyPanel(false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activePanel, settingsOpen]);
   // 首次挂载把持久化面板态同步到网格列宽（刷新后不先宽后窄闪一下）
   useEffect(() => { applyPanel(panelOpen); }, []); // eslint-disable-line
   const applyCollapsed = (next: Set<string>) => {
@@ -219,6 +230,7 @@ export default function Sidebar({
     { key: 'plugins', label: '插件', icon: IconPlugin, act: () => onOpenPanel?.('plugins') },
     { key: 'multi', label: '多智能体协同', icon: IconBot, act: () => onOpenPanel?.('multi') },
   ] as const;
+  const chatActive = !activePanel && !settingsOpen;
   const showPanel = panelOpen || drawerOpen;
   return (
     <aside
@@ -227,23 +239,33 @@ export default function Sidebar({
     >
       <div className="rail-bar" aria-label="侧栏图标栏">
         <button
-          className={`rail-btn rail-chat${showPanel ? ' active' : ''}`}
+          className={`rail-btn rail-chat${chatActive ? ' active' : ''}`}
           title={showPanel ? '收起对话列表' : '对话列表'}
           aria-label="对话列表" aria-expanded={showPanel}
-          onClick={togglePanel}
+          aria-pressed={chatActive}
+          onClick={() => {
+            if (activePanel || settingsOpen) {
+              onShowChat?.();
+              applyPanel(true);
+            } else togglePanel();
+          }}
         >{IconChatBubble}</button>
         {railNav.map((n) => (
           <button
-            key={n.key} className="rail-btn" title={n.label}
-            aria-label={n.label} onClick={n.act}
+            key={n.key}
+            className={`rail-btn${activePanel === n.key ? ' active' : ''}`}
+            title={n.label} aria-label={n.label}
+            aria-pressed={activePanel === n.key}
+            onClick={() => { applyPanel(false); n.act(); }}
           >{n.icon}
             {n.key === 'team' && teamActive && <span className="rail-dot" />}
           </button>
         ))}
         <div className="rail-spacer" />
         <button
-          className="rail-btn" title="设置" aria-label="设置"
-          onClick={() => onOpenSettings?.()}
+          className={`rail-btn${settingsOpen ? ' active' : ''}`}
+          title="设置" aria-label="设置" aria-pressed={settingsOpen}
+          onClick={() => { applyPanel(false); onOpenSettings?.(); }}
         >{IconGear}</button>
         <button
           className="rail-btn rail-ava" title={`${userName}（账号菜单）`}

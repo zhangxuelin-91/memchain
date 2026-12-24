@@ -15,7 +15,9 @@ check('节点卡不透底', glass.includes('color-mix(in srgb,var(--kind,#888) 1
 check('控制台全屏固定层', cons.includes('#graphWrap{display:none;flex:1;position:fixed')
   && cons.includes('inset:0;z-index:55'));
 const cc = read('app/src/components/ChainConsole.tsx');
-check('默认横向树状链接', cc.includes("useState<LayoutMode>('tree-lr')"));
+check('默认 Dagre↓ Cairn 网状', cc.includes("useState<LayoutMode>('dagre-tb')"));
+check('小药丸节点', cc.includes('PILL_W = 124') && cc.includes('compact={isDagre}'));
+check('语义交叉边成网', cc.includes('cross-') && cc.includes('共享 TAG/语义键'));
 check('直角树状连线', cc.includes('H${mx} V${y1} H${x1}') && cc.includes('V${my} H${x1} V${y1}'));
 check('节点可拖拽子树跟随', cc.includes('拖节点：按缩放换算到世界坐标，子树跟随')
   && cc.includes('memchain.node-pos.'));

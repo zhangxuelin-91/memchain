@@ -1296,6 +1296,21 @@ export async function listMcpServers(): Promise<McpServer[]> {
  * 防把已存的真实值覆盖成打码串（调用方应剔除未改动的打码
  * 值或让用户重填真值；sidecar 同口径拦截兜底）。
  */
+export interface DiscoveredMcp {
+  name: string; command: string; args: string[]; url: string;
+  envKeys: string[]; source: string; configPath: string;
+}
+
+/** MCP 全盘检索：读各家 agent 配置（env 只回键名，值不回传）。 */
+export async function discoverMcp(): Promise<DiscoveredMcp[]> {
+  const d = await api<{ servers: Row[] }>('/api/mcp/discover');
+  return (d.servers ?? []).map((r) => ({
+    name: str(r.name), command: str(r.command), args: parseArr(r.args),
+    url: str(r.url), envKeys: parseArr(r.envKeys),
+    source: str(r.source), configPath: str(r.configPath),
+  })).filter((x) => x.name);
+}
+
 export async function saveMcpServers(servers: McpServer[]): Promise<number> {
   for (const sv of servers) {
     for (const [k, v] of Object.entries(sv.env ?? {})) {

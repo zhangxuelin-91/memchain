@@ -13,7 +13,13 @@
 //! MCP 在 [`mcp`]：spawn 子进程、发 JSON-RPC `initialize`、
 //! 限时等 `id=1` 的 result、回收子进程。
 
+pub mod discover;
 pub mod mcp;
+
+pub use discover::{
+    detect_skills_full, detect_skills_known, discover_mcp, known_skill_dirs,
+    scan_home_skills, DiscoveredMcp,
+};
 
 pub use mcp::{mcp_test, McpTestRequest, McpTestResult};
 
@@ -107,31 +113,15 @@ fn frontmatter_value(text: &str, key: &str) -> Option<String> {
     None
 }
 
-/// 默认检测目录（sidecar `detectSkills` 三路 + 调用方 extra）：
-/// `~/.muse/skills`、`~/workspace/custom-skills`、`/opt/muse/skills`。
-/// home 由调用方注入（壳/core 知道真实用户目录，不在这里猜）。
+/// 默认检测目录：市面 agent 已知 skill 目录表（discover）。
 pub fn default_skill_dirs(home: &Path) -> Vec<(PathBuf, String)> {
-    vec![
-        (
-            home.join(".Muse").join("skills"),
-            "本机 ~/.muse/skills".to_string(),
-        ),
-        (
-            home.join("workspace").join("custom-skills"),
-            "workspace/custom-skills".to_string(),
-        ),
-        (PathBuf::from("/opt/muse/skills"), "系统技能库".to_string()),
-    ]
+    known_skill_dirs(home)
 }
 
-/// 全路检测（sidecar `detectSkills`）：默认三路 + extra，
-/// 逐路扫描、按 path 去重（先到者胜）。
+/// 全量检测（界面用）：已知目录 + extra + 用户目录全盘检索。
+/// 聊天注入走 detect_skills_known 快路，不每次全盘扫。
 pub fn detect_skills(home: &Path, extra_dirs: &[PathBuf]) -> (Vec<Skill>, Vec<ScannedDir>) {
-    let mut dirs = default_skill_dirs(home);
-    for d in extra_dirs {
-        dirs.push((d.clone(), "指定目录".to_string()));
-    }
-    detect_skills_in(&dirs)
+    detect_skills_full(home, extra_dirs)
 }
 
 /// 按给定目录表检测（测试与自定义来源用；`detect_skills` 的内核）。
@@ -294,9 +284,10 @@ mod tests {
         assert_eq!(scanned[2].found, 1);
         // 默认目录表形状（不真扫，避免依赖本机环境）
         let defaults = default_skill_dirs(&home.0);
-        assert_eq!(defaults.len(), 3);
-        assert_eq!(defaults[0].0, claude_skills);
-        assert_eq!(defaults[2].1, "系统技能库");
+        assert!(defaults.len() >= 15);
+        assert_eq!(defaults[0].0, home.0.join(".claude/skills"));
+        assert!(defaults.iter().any(|(d, _)| *d == claude_skills));
+        assert_eq!(defaults.last().unwrap().1, "系统技能库");
     }
 
     #[test]

@@ -67,6 +67,12 @@ fn console_cairn_ui() {
     let base = side.base();
     cdp.emulate(1280, 800, false);
     cdp.navigate(&format!("{base}/"));
+    // 左侧默认折叠：先点对话气泡展开列表
+    cdp.wait_for(
+        "!!document.querySelector('button[aria-label=\"对话列表\"]')",
+        10_000,
+    );
+    cdp.eval("document.querySelector('button[aria-label=\"对话列表\"]').click();'open-list'");
     assert!(
         cdp.wait_for(
             "document.body&&document.body.textContent.includes('石堆控制台')",

@@ -2409,7 +2409,7 @@ fn chat_scope_system(
         if !ctx.data_dir.is_empty() {
             extra.push(Path::new(&ctx.data_dir).join("skills"));
         }
-        let (found, _) = memchain_skills::detect_skills(Path::new(&home), &extra);
+        let (found, _) = memchain_skills::detect_skills_known(Path::new(&home), &extra);
         let mut total = 0usize;
         for name in skills {
             let Some(sk) = found.iter().find(|x| &x.name == name) else {
