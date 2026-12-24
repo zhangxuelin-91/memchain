@@ -24,44 +24,35 @@ jobs:
         run: |
           set -euxo pipefail
           gh release download sync-0.3.79-upload -R "$REPO" -p memchain-repo.zip -D /tmp --clobber
-          ls -l /tmp/memchain-repo.zip
           sha256sum /tmp/memchain-repo.zip
           rm -rf /tmp/unzip && mkdir -p /tmp/unzip
           unzip -q /tmp/memchain-repo.zip -d /tmp/unzip
-          ls /tmp/unzip
           test -d /tmp/unzip/memchain
-          SRC=/tmp/unzip/memchain
-          python3 - <<'PY'
-          import json
-          m=json.load(open('/tmp/unzip/memchain/update/manifest.json'))
-          print(m)
-          assert m['version']=='0.3.79', m['version']
-          assert 'gh-proxy' in m['installer']['url'], m['installer']
-          PY
+          python3 -c "import json; m=json.load(open('/tmp/unzip/memchain/update/manifest.json')); print(m); assert m['version']=='0.3.79'; assert 'gh-proxy' in m['installer']['url']"
           git config user.name github-actions[bot]
           git config user.email 41898282+github-actions[bot]@users.noreply.github.com
-          rsync -a --delete --exclude .git --exclude memchain-repo.zip --exclude .github/workflows/sync-release.yml "$SRC/" ./
-          git status --short | head -n 200
+          rsync -a --delete --exclude .git --exclude memchain-repo.zip --exclude .github/workflows/sync-release.yml /tmp/unzip/memchain/ ./
           git add -A
           if git diff --cached --quiet; then echo 'no changes'; else git commit -m '0.3.79 选中全盘控制台'; git push origin HEAD:main; fi
           echo "main_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-      - name: Dispatch Windows build and wait
+      - name: Windows build (reuse successful or dispatch)
         id: build
         env:
           MAIN_SHA: ${{ steps.sync.outputs.main_sha }}
         run: |
           set -euxo pipefail
-          before=$(date -u +%s)
-          gh workflow run build-windows.yml -R "$REPO" --ref main
-          run_id=''
-          for i in $(seq 1 60); do
-            sleep 10
-            run_id=$(gh run list -R "$REPO" --workflow build-windows.yml --branch main --event workflow_dispatch --limit 20 --json databaseId,headSha,createdAt,status -q ".[] | select(.headSha==\"$MAIN_SHA\") | .databaseId" | head -n1 || true)
-            [ -n "$run_id" ] && break
-          done
-          test -n "$run_id"
+          run_id=$(gh run list -R "$REPO" --workflow build-windows.yml --branch main --limit 30 --json databaseId,headSha,status,conclusion -q ".[] | select(.headSha==\"$MAIN_SHA\" and .status==\"completed\" and .conclusion==\"success\") | .databaseId" | head -n1 || true)
+          if [ -z "$run_id" ]; then
+            gh workflow run build-windows.yml -R "$REPO" --ref main
+            for i in $(seq 1 60); do
+              sleep 10
+              run_id=$(gh run list -R "$REPO" --workflow build-windows.yml --branch main --event workflow_dispatch --limit 20 --json databaseId,headSha -q ".[] | select(.headSha==\"$MAIN_SHA\") | .databaseId" | head -n1 || true)
+              [ -n "$run_id" ] && break
+            done
+            test -n "$run_id"
+            gh run watch "$run_id" -R "$REPO" --exit-status --interval 20
+          fi
           echo "run_id=$run_id" >> "$GITHUB_OUTPUT"
-          gh run watch "$run_id" -R "$REPO" --exit-status --interval 20
       - name: Download setup, create Release, backfill manifest
         env:
           MAIN_SHA: ${{ steps.sync.outputs.main_sha }}
@@ -69,7 +60,7 @@ jobs:
         run: |
           set -euxo pipefail
           rm -rf /tmp/artifact && mkdir -p /tmp/artifact
-          gh run download "$RUN_ID" -R "$REPO" -n memchain-windows-installer -D /tmp/artifact
+          gh run download "$RUN_ID" -R "$REPO" -D /tmp/artifact
           find /tmp/artifact -type f -ls
           setup=$(find /tmp/artifact -name 'MemChain_0.3.79_x64-setup.exe' | head -n1)
           test -n "$setup"
@@ -86,11 +77,10 @@ jobs:
           import json, os, collections
           p='update/manifest.json'
           m=json.load(open(p), object_pairs_hook=collections.OrderedDict)
-          assert m['version']=='0.3.79', m['version']
-          inst=m['installer']
-          inst['version']='0.3.79'
-          inst['url']='https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.3.79/MemChain_0.3.79_x64-setup.exe'
-          inst['sha256']=os.environ['SHA']
+          assert m['version']=='0.3.79'
+          m['installer']['version']='0.3.79'
+          m['installer']['url']='https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.3.79/MemChain_0.3.79_x64-setup.exe'
+          m['installer']['sha256']=os.environ['SHA']
           json.dump(m, open(p,'w'), ensure_ascii=False, indent=2)
           open(p,'a').write('\n')
           print(json.dumps(m, ensure_ascii=False, indent=2))
@@ -99,10 +89,4 @@ jobs:
           git config user.email 41898282+github-actions[bot]@users.noreply.github.com
           git add update/manifest.json
           if git diff --cached --quiet; then echo 'manifest unchanged'; else git commit -m 'manifest: 0.3.79 installer sha256'; git push origin HEAD:main; fi
-          echo "FINAL_SHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
-          echo "SETUP_SHA256=$sha" >> "$GITHUB_ENV"
-      - name: Summary
-        run: |
-          echo "main_sha=${{ steps.sync.outputs.main_sha }}"
-          echo "build_run=${{ steps.build.outputs.run_id }}"
-          echo "final_sha=$FINAL_SHA setup_sha256=$SETUP_SHA256"
+          echo "final_sha=$(git rev-parse HEAD) setup_sha256=$sha build_run=$RUN_ID main_sha=$MAIN_SHA"
