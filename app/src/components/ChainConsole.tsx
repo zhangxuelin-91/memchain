@@ -737,7 +737,7 @@ const NodeCard = memo(function NodeCard(props: {
 type LayoutMode = 'dagre-tb' | 'dagre-lr' | 'tree-lr' | 'tree-tb';
 
 export function GraphCanvas({
-  nodes, selectedId, onSelect, multiSelectedIds, replayVisibleIds,
+  nodes, selectedId, onSelect, multiSelectedIds, replayVisibleIds, active = true,
 }: {
   nodes: MemoryNode[];
   selectedId?: string | null;
@@ -746,6 +746,8 @@ export function GraphCanvas({
   multiSelectedIds?: ReadonlySet<string>;
   /** 回放模式：只渲染已显现节点（布局仍按全集算，位置不跳）；null=正常 */
   replayVisibleIds?: ReadonlySet<string> | null;
+  /** 控制台是否打开：关着时不劫持 Ctrl +/−/0 */
+  active?: boolean;
 }) {
   // 仿石堆 Cairn 默认 Dagre↓ 分层布局
   const [layoutMode, setLayoutMode] = useState<LayoutMode>('dagre-tb');
@@ -904,8 +906,11 @@ export function GraphCanvas({
       cancelAnim();
       markManual();
       const rect = el.getBoundingClientRect();
+      // Ctrl/Cmd+滚轮：以指针为中心缩放（石堆口径，步进更跟手）；
+      // 普通滚轮同样缩放。preventDefault 拦住浏览器整页缩放。
+      const step = (e.ctrlKey || e.metaKey) ? 0.0035 : 0.0016;
       zoomAt(e.clientX - rect.left, e.clientY - rect.top,
-        Math.exp(-e.deltaY * 0.0016));
+        Math.exp(-e.deltaY * step));
     };
     el.addEventListener('wheel', onWheel, { passive: false });
     return () => el.removeEventListener('wheel', onWheel);
@@ -981,6 +986,30 @@ export function GraphCanvas({
     }
   };
 
+  // Ctrl/Cmd + + / − 缩放、Ctrl/Cmd + 0 适配全图（控制台打开时）
+  const activeRef = useRef(active);
+  activeRef.current = active;
+  const zoomByRef = useRef<(f: number) => void>(() => {});
+  const fitRef2 = useRef(restoreAutoFit);
+  fitRef2.current = restoreAutoFit;
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (!activeRef.current) return;
+      if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
+      const el = e.target as HTMLElement | null;
+      if (el?.closest('input,textarea,select,[contenteditable="true"]')) return;
+      if (e.key === '+' || e.key === '=') {
+        e.preventDefault(); e.stopPropagation(); zoomByRef.current(1.25);
+      } else if (e.key === '-' || e.key === '_') {
+        e.preventDefault(); e.stopPropagation(); zoomByRef.current(0.8);
+      } else if (e.key === '0') {
+        e.preventDefault(); e.stopPropagation(); fitRef2.current();
+      }
+    };
+    document.addEventListener('keydown', onKey, true);
+    return () => document.removeEventListener('keydown', onKey, true);
+  }, []);
+
   const zoomBy = (f: number) => {
     markManual();
     const v = viewRef.current;
@@ -989,6 +1018,7 @@ export function GraphCanvas({
     const k = Math.min(2.2, Math.max(0.12, v.k * f));
     animateTo({ k, x: cx - (cx - v.x) * (k / v.k), y: cy - (cy - v.y) * (k / v.k) });
   };
+  zoomByRef.current = zoomBy;
 
   // ---- 可见集裁剪（节点多时只渲染视口内 + 边距） ----
   const cull = layout.visible.length > 140 && size.w > 0;
@@ -1091,7 +1121,7 @@ export function GraphCanvas({
           onClick={() => zoomBy(0.8)}>－</button>
         <span className="graph-zoom">{Math.round(view.k * 100)}%</span>
         <span className="graph-hint">
-          拖动平移 · 滚轮缩放 · 点节点看祖先链 · Shift+点击多选 · 双击折叠/展开
+          拖动平移 · Ctrl+滚轮缩放 · Ctrl +/−/0 调大小 · 点节点看祖先链 · Shift+点击多选 · 双击折叠/展开
         </span>
       </div>
       <div
@@ -1603,6 +1633,7 @@ export default function ChainConsole(p: ChainConsoleProps) {
           nodes={p.nodes} selectedId={p.selectedId}
           onSelect={selectFromGraph} multiSelectedIds={multiSet}
           replayVisibleIds={replayVisibleIds}
+          active={p.open !== false}
         />
         <div id="graphSide">
           <div id="sideTabs">

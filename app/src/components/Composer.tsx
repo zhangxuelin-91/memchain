@@ -50,6 +50,7 @@ export interface ComposerProps {
   onNotice?: (text: string) => void;
   onSetGoal?: () => void;
   /** 语音转写参数（上下文热词）：会话 id + 标题/最近消息拼的上下文 */
+  voiceEnabled?: boolean;
   voiceSessionId?: string | null;
   voiceContext?: string;
   voiceOnline?: boolean;
@@ -998,6 +999,7 @@ export default function Composer(p: ComposerProps) {
               </span>
             </div>
           )}
+          {p.voiceEnabled !== false && (
           <button
             id="voiceBtn" type="button" aria-label="语音输入"
             className={voice.recording ? 'rec' : ''}
@@ -1010,6 +1012,7 @@ export default function Composer(p: ComposerProps) {
                 <rect x="6" y="6" width="12" height="12" rx="2" />
               </svg>)
             : MIC}</button>
+          )}
           <button
             id="sendBtn" aria-label={p.busy ? '停止生成' : '发送'}
             title={p.busy

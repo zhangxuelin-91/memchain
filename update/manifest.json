@@ -1,11 +1,11 @@
 {
-  "version": "0.3.60",
-  "packageUrl": "package-0.3.60.json",
-  "sha256": "bab6e4b2101a8b005813c65af2608ef3674cf03905c6deb074247c24903ae874",
-  "notes": "右栏去掉任务页签/左栏对话行高减20%",
+  "version": "0.3.62",
+  "packageUrl": "package-0.3.62.json",
+  "sha256": "70f07e3a346565358d53bf8e32e684c05cce83133704e775da6918aa7fd4645f",
+  "notes": "刻度滚动条/悬停对话目录跳转",
   "installer": {
     "version": "0.3.58",
     "url": "https://github.com/zhangxuelin-91/memchain/releases/download/v0.3.58/MemChain_0.3.58_x64-setup.exe",
-    "notes": "0.3.58 记忆优先级/控制台/商讨滑杆，需重装；0.3.60 在其上热更新"
+    "notes": "0.3.58 记忆优先级/控制台/商讨滑杆，需重装；0.3.62 在其上热更新"
   }
 }

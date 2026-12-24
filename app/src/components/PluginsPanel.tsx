@@ -16,7 +16,8 @@ import type { McpServer, PluginInfo, SkillInfo } from '../lib/types';
 import { useAppStore } from '../store/useAppStore';
 import PluginClientView from './PluginClientView';
 import {
-  IconChevronD, IconChevronU, IconClose, IconLayers, IconLayout,
+  IconBot, IconChain, IconChevronD, IconChevronU, IconClose, IconLayers,
+  IconLayout, IconPlugin, IconRefresh, IconScope, IconSearch,
 } from './icons';
 
 const errText = (e: unknown) =>
@@ -24,19 +25,29 @@ const errText = (e: unknown) =>
 const MASKED = /^••••/;
 
 type Tab = 'plugins' | 'skills' | 'mcp';
+type AddMode = 'npm' | 'git' | 'local' | 'tarball';
+interface PageSignal { nonce: number; kind: 'refresh' | 'add' | 'discover'; mode?: AddMode }
 
-export default function PluginsPanel() {
+/** 左栏「插件」= 全页（仿 DSH 截图，非弹窗）：页眉刷新/添加插件、
+ * 内置插件配置、实验性插件开关、已安装/发现/添加。设置→连接器
+ * 内嵌时 page=false，只显示原管理区。实验性开关都真生效：
+ * 语音输入=输入框麦克风显隐，插件索引=发现页显隐，
+ * 自动授权审查=审批策略，记忆预取=SLC 预取偏好。 */
+export default function PluginsPanel({ page = false }: { page?: boolean }) {
   const s = useAppStore();
   const offline = s.conn !== 'online';
   const [tab, setTab] = useState<Tab>('plugins');
-  if (offline) {
-    return (
-      <div className="empty"><div className="ring-lg" />
-        本地服务未连接<br />插件 / Skill / MCP 配置保存在本地服务里，连上本地服务后再管理
-      </div>
-    );
-  }
-  return (
+  const [signal, setSignal] = useState<PageSignal>({ nonce: 0, kind: 'refresh' });
+  const [addMenu, setAddMenu] = useState(false);
+  const fire = (kind: PageSignal['kind'], mode?: AddMode) => {
+    setTab('plugins'); setAddMenu(false);
+    setSignal((v) => ({ nonce: v.nonce + 1, kind, mode }));
+  };
+  const body = offline ? (
+    <div className="empty"><div className="ring-lg" />
+      本地服务未连接<br />插件 / Skill / MCP 配置保存在本地服务里，连上本地服务后再管理
+    </div>
+  ) : (
     <div>
       <div className="plug-tabs">
         {([['plugins', '插件'], ['skills', 'Skill'], ['mcp', 'MCP']] as [Tab, string][])
@@ -47,9 +58,115 @@ export default function PluginsPanel() {
             >{label}</button>
           ))}
       </div>
-      <div className="plug-page" hidden={tab !== 'plugins'}><PluginsTab /></div>
+      <div className="plug-page" hidden={tab !== 'plugins'}>
+        <PluginsTab signal={signal} pluginIndex={s.prefs.pluginIndex} />
+      </div>
       <div className="plug-page" hidden={tab !== 'skills'}><SkillsTab /></div>
       <div className="plug-page" hidden={tab !== 'mcp'}><McpTab /></div>
+    </div>
+  );
+  if (!page) return body;
+  const builtin: [React.ReactNode, string, string, () => void][] = [
+    [IconBot, '子智能体', '设置子智能体的递归层级、数量和模型。',
+      () => s.setPanel('multi')],
+    [IconSearch, '网页搜索与获取', '选择网页搜索与网页获取使用的提供方（尚未开放，设置里有说明）。',
+      () => { s.setSettingsSection('general'); s.setSettingsOpen(true); }],
+    [IconRefresh, 'Agent 循环', '控制 Agent 派发工具调用的方式。',
+      () => { s.setSettingsSection('general'); s.setSettingsOpen(true); }],
+    [IconChain, '终端', '限制每条命令最多能跑多久、最多输出多少内容，及文件权限档位。',
+      () => { s.setSettingsSection('permissions'); s.setSettingsOpen(true); }],
+  ];
+  const experimental: [React.ReactNode, string, string, boolean, () => void][] = [
+    [IconScope, '语音输入', '在本机录音转写填入输入框；关掉后输入框不再显示麦克风。',
+      s.prefs.voiceInput, () => s.setPref('voiceInput', !s.prefs.voiceInput)],
+    [IconPlugin, '自定义插件索引', '在插件页添加“发现”标签页，从插件索引中浏览和安装插件。',
+      s.prefs.pluginIndex, () => s.setPref('pluginIndex', !s.prefs.pluginIndex)],
+    [IconLayers, '自动授权审查', '每次工具调用前先审查：敏感操作弹审批卡，获准的调用立即运行。',
+      s.prefs.approval === 'ask',
+      () => s.setPref('approval', s.prefs.approval === 'ask' ? 'never' : 'ask')],
+    [IconChain, '记忆预取', 'SLC 沿 TAG 因果链预取相邻记忆，上下文压力大时先降级低优先级。',
+      s.prefs.memoryPrefetch,
+      () => s.setPref('memoryPrefetch', !s.prefs.memoryPrefetch)],
+  ];
+  return (
+    <div className="plug-page-wrap">
+      <div className="plug-page-inner">
+        <div className="plug-head">
+          <div>
+            <h1>插件</h1>
+            <p>安装、启用和配置插件</p>
+          </div>
+          <div className="plug-head-actions">
+            <button className="plug-refresh" onClick={() => fire('refresh')}>
+              {IconRefresh}刷新
+            </button>
+            <div className="plug-add-wrap">
+              <button className="plug-add" onClick={() => fire('add', 'npm')}>
+                ＋ 添加插件
+              </button>
+              <button className="plug-add-chev" aria-label="选择添加方式"
+                aria-expanded={addMenu}
+                onClick={() => setAddMenu((v) => !v)}>{IconChevronD}</button>
+              {addMenu && (
+                <div className="plug-add-menu" role="menu">
+                  {([['npm', 'npm 包', '真下载并校验完整性'],
+                    ['git', 'GitHub 仓库', 'owner/repo，可带分支/子目录'],
+                    ['local', '本地文件夹', '含 package.json 与 cordis.patch.yml'],
+                    ['tarball', '离线包 .tgz', '真解包校验后安装']] as [AddMode, string, string][])
+                    .map(([mode, label, desc]) => (
+                      <button key={mode} role="menuitem"
+                        onClick={() => fire('add', mode)}>
+                        {label}<small>{desc}</small>
+                      </button>
+                    ))}
+                  {s.prefs.pluginIndex && (
+                    <button role="menuitem" onClick={() => fire('discover')}>
+                      从发现页安装<small>社区插件索引一键安装</small>
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+        <section className="plug-sec">
+          <div className="plug-sec-head"><h2>内置插件配置</h2></div>
+          {builtin.map(([icon, name, desc, go]) => (
+            <button key={name} className="plug-row" onClick={go}>
+              <span className="plug-ic">{icon}</span>
+              <span className="plug-row-main">
+                <span className="plug-row-name">{name}</span>
+                <span className="plug-row-desc">{desc}</span>
+              </span>
+            </button>
+          ))}
+        </section>
+        <section className="plug-sec">
+          <div className="plug-sec-head">
+            <h2>实验性插件</h2>
+            <button className="more" onClick={() => fire('discover')}>
+              更多 ›
+            </button>
+          </div>
+          {experimental.map(([icon, name, desc, on, toggle]) => (
+            <div key={name} className="plug-row">
+              <span className="plug-ic">{icon}</span>
+              <span className="plug-row-main">
+                <span className="plug-row-name">{name}
+                  <span className="plug-exp">实验性</span></span>
+                <span className="plug-row-desc">{desc}</span>
+              </span>
+              <button role="switch" aria-checked={on}
+                aria-label={`${on ? '关闭' : '开启'}${name}`}
+                className={`switch${on ? ' on' : ''}`} onClick={toggle} />
+            </div>
+          ))}
+        </section>
+        <section className="plug-sec">
+          <div className="plug-sec-head"><h2>已安装插件</h2></div>
+          {body}
+        </section>
+      </div>
     </div>
   );
 }
@@ -73,7 +190,9 @@ const DISCOVER = [
 const catOf = (name: string) =>
   [...BUILTIN_PLUGINS, ...DISCOVER].find((x) => x.name === name)?.cat;
 
-function PluginsTab() {
+function PluginsTab({ signal, pluginIndex }: {
+  signal?: PageSignal; pluginIndex?: boolean;
+}) {
   const showNotice = useAppStore((st) => st.showNotice);
   const [sub, setSub] = useState<'installed' | 'discover' | 'add'>('installed');
   const [plugins, setPlugins] = useState<PluginInfo[] | null>(null);
@@ -83,7 +202,7 @@ function PluginsTab() {
   const [loadResult, setLoadResult] = useState<string | null>(null);
   const [cat, setCat] = useState('全部');
   const [query, setQuery] = useState('');
-  const [addMode, setAddMode] = useState<'npm' | 'git' | 'local' | 'tarball'>('npm');
+  const [addMode, setAddMode] = useState<AddMode>('npm');
   const [specs, setSpecs] = useState<{ npm: string; git: string }>({ npm: '', git: '' });
   const spec = addMode === 'git' ? specs.git : specs.npm;
   const setSpec = (v: string) => setSpecs((prev) => ({
@@ -123,6 +242,18 @@ function PluginsTab() {
     }
   }, []);
   useEffect(() => { void refresh(); }, [refresh]);
+  // 全页页眉的刷新/添加/发现信号
+  const signalNonce = signal?.nonce ?? 0;
+  useEffect(() => {
+    if (!signalNonce || !signal) return;
+    if (signal.kind === 'refresh') void refresh();
+    else if (signal.kind === 'discover') { setSub('discover'); setError(null); }
+    else { setSub('add'); if (signal.mode) setAddMode(signal.mode); setError(null); }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [signalNonce]);
+  useEffect(() => {
+    if (pluginIndex === false && sub === 'discover') setSub('installed');
+  }, [pluginIndex, sub]);
 
   // list 回包可能没有 hasClient：缺字段的插件逐个用 client 接口探测
   // （探测失败按无界面处理，不刷错误；真下载安装回包直接种子缓存）
@@ -331,7 +462,9 @@ function PluginsTab() {
   return (
     <div>
       <div className="plug-tabs sub">
-        {([['installed', '已安装'], ['discover', '发现'], ['add', '添加']] as const)
+        {([['installed', '已安装'],
+          ...(pluginIndex === false ? [] : [['discover', '发现'] as const]),
+          ['add', '添加']] as const)
           .map(([id, label]) => (
             <button
               key={id} className={sub === id ? 'on' : ''}

@@ -14,6 +14,7 @@ import './styles/settings.css';
 import './styles/components.css';
 import './styles/panels.css';
 import './styles/gaps.css';
+import './styles/search-plugins.css';
 
 class ErrorBoundary extends Component<{ children: ReactNode }, { err: string }> {
   state = { err: '' };

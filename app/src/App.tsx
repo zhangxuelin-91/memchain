@@ -26,6 +26,7 @@ import {
 import ProviderSettings from './components/ProviderSettings';
 import AccountSettings from './components/AccountSettings';
 import PluginsPanel from './components/PluginsPanel';
+import TopSearch from './components/TopSearch';
 import TeamPanel from './components/TeamPanel';
 import MultiPanel from './components/MultiPanel';
 import AgentHub from './components/AgentHub';
@@ -37,7 +38,7 @@ import {
 } from './store/useAppStore';
 import { isTauri, startResize, winAct } from './lib/window';
 import {
-  PERMISSION_DESC, PERMISSION_LABELS, slotModelName,
+  PERMISSION_DESC, PERMISSION_LABELS,
   type PermissionMode, type SettingsSection, type SlcStatus,
 } from './lib/types';
 
@@ -537,7 +538,8 @@ export default function App() {
     const onKey = (e: KeyboardEvent) => {
       const k = e.key.toLowerCase();
       if (k === 'f5' || k === 'f12') { e.preventDefault(); return; }
-      if ((e.ctrlKey || e.metaKey) && k === 'k') {
+      // Ctrl+K 是顶栏智能搜索（TopSearch 自己监听）；工具箱 Ctrl+Shift+K
+      if ((e.ctrlKey || e.metaKey) && e.shiftKey && k === 'k') {
         e.preventDefault(); setHubOpen((v) => !v); return;
       }
       if ((e.ctrlKey || e.metaKey) && ['r', 'p', 's', 'u'].includes(k)) {
@@ -1034,23 +1036,6 @@ export default function App() {
         </div>
         <div className="spacer" />
         <button
-          className="pill" id="modelPill"
-          aria-label={s.multi.enabled ? '多智能体协同设置' : '选择模型'}
-          title={s.multi.enabled ? '多智能体协同已开启，点开调整'
-            : s.conn === 'online' ? '选择模型'
-            : '本地服务未连接，点开可先看模型配置'}
-          onClick={() => {
-            if (s.multi.enabled) s.setPanel('multi');
-            else { s.setSettingsSection('models'); s.setSettingsOpen(true); }
-          }}
-        >
-          <span className="dot" style={s.conn === 'online' ? undefined : { opacity: 0.3 }} />
-          <span className="pname">
-            {s.multi.enabled ? '多智能体协同' : slotModelName(s.modelId)}
-          </span>
-          <span className="chev">{IconChevronD}</span>
-        </button>
-        <button
           className="icon-btn" id="memBtn" aria-label="打开记忆栏"
           aria-expanded={drawer === 'right'}
           onClick={() => setDrawer(drawer === 'right' ? null : 'right')}
@@ -1063,8 +1048,17 @@ export default function App() {
             s.setConsoleOpen(true);
           }}
         >{IconChain}</button>
-        <button className="icon-btn" aria-label="智能体工具箱" title="智能体工具箱（Ctrl+K）"
-          onClick={() => setHubOpen(true)}>{IconSearch}</button>
+        <TopSearch
+          sessions={s.sessions} activeId={s.activeId}
+          online={s.conn === 'online'}
+          onOpen={(sid, nodeId) => {
+            s.setPanel(null);
+            void s.selectSession(sid).then(() => {
+              if (nodeId) s.selectNode(nodeId);
+            });
+          }}
+          onOpenHub={() => setHubOpen(true)}
+        />
         <button className="icon-btn" aria-label="昼夜" onClick={s.toggleTheme}>{IconTheme}</button>
       </header>
       <main style={{ position: 'relative' }} data-drawer={drawer ?? undefined}>
@@ -1092,8 +1086,8 @@ export default function App() {
           teamActive={!!s.team}
           drawerOpen={drawer === 'left'}
           generatingId={s.generatingId}
-          onNew={() => { setDrawer(null); void s.newSession(); }}
-          onSelect={(id) => { setDrawer(null); void s.selectSession(id); }}
+          onNew={() => { setDrawer(null); s.setPanel(null); void s.newSession(); }}
+          onSelect={(id) => { setDrawer(null); s.setPanel(null); void s.selectSession(id); }}
           onOpenPanel={(panel) => { setDrawer(null); s.setPanel(panel); }}
           onOpenSettings={() => { setDrawer(null); s.setSettingsOpen(true); }}
           selectedIds={selectedIds}
@@ -1142,6 +1136,9 @@ export default function App() {
             s.setConsoleOpen(true);
           }}
         />
+        {s.panel === 'plugins' ? (
+          <PluginsPanel page />
+        ) : (<>
         <section id="center">
           <ChatView
             key={session?.id ?? 'none'}
@@ -1234,6 +1231,7 @@ export default function App() {
             onEffortChange={s.setEffort}
             sendKey={s.prefs.sendKey}
             approval={s.prefs.approval}
+            voiceEnabled={s.prefs.voiceInput}
             voiceSessionId={s.activeId}
             voiceOnline={s.conn === 'online'}
             voiceContext={session
@@ -1292,6 +1290,7 @@ export default function App() {
             s.showNotice(`已把 @文件：${rel} 放进输入框，发送时展开文件内容`);
           }}
         />
+        </>)}
       </main>
       {consoleVisited && (
         <ChainConsole
@@ -1355,7 +1354,7 @@ export default function App() {
 
       {visitedPanels.size > 0 && (
         <div
-          className="mask show" hidden={!s.panel} aria-hidden={!s.panel}
+          className="mask show" hidden={!s.panel || s.panel === 'plugins'} aria-hidden={!s.panel || s.panel === 'plugins'}
           onClick={() => s.setPanel(null)}
         >
           <div className="modal panel-modal" onClick={(e) => e.stopPropagation()}>
@@ -1371,9 +1370,6 @@ export default function App() {
             </div>
             {visitedPanels.has('team') && (
               <div className="panel-page" hidden={s.panel !== 'team'}><TeamPanel /></div>
-            )}
-            {visitedPanels.has('plugins') && (
-              <div className="panel-page" hidden={s.panel !== 'plugins'}><PluginsPanel /></div>
             )}
             {visitedPanels.has('multi') && (
               <div className="panel-page" hidden={s.panel !== 'multi'}><MultiPanel /></div>

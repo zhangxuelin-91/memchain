@@ -1,7 +1,7 @@
 // 中栏对话流：SLC 上下文条 + 消息气泡（用户右 / Agent 左，单文件 v45 L5432）。
 // 无消息时脱敏空状态 hero（无演示内容）。流式回复逐字上屏并跟随滚动；
 // 用户上翻看历史时不强拉到底部。
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { slotModelName, type Message } from '../lib/types';
 import { Markdown } from '../lib/markdown';
 import {
@@ -72,6 +72,15 @@ function MessageBody({ text }: { text: string }) {
   );
 }
 
+/** 目录条目文案：去掉附件/引用标记，只留用户原话首行（截断靠 CSS 省略号） */
+function turnLabel(text: string): string {
+  const clean = text
+    .replace(/【(?:附件|引用|图片附件)[^】]*】/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return clean || '（图片 / 附件）';
+}
+
 export interface ChatViewProps {
   messages: Message[];
   /** SLC 三级占比 0..1 与文案，如 ctxLabel="0 / 1M"（真数据由 /api/memory/slc 换算） */
@@ -90,6 +99,67 @@ export default function ChatView({ messages, ctx, typing = false, onMessageActio
   const scrollHideRef = useRef<number | undefined>(undefined);
   useEffect(() => () => window.clearTimeout(scrollHideRef.current), []);
   const lastText = messages[messages.length - 1]?.text ?? '';
+  // 刻度滚动条（0.3.62，Avery 两张截图）：右侧一列短横线，一道 = 一轮
+  // 用户提问，当前轮加长变黑；鼠标移上展开对话目录（提问列表），
+  // 点哪条跳到哪条。原生滚动条对 #stream 隐藏（base.css），滚轮/触摸照常。
+  const turns = useMemo(
+    () => messages
+      .map((m, i) => ({ i, label: turnLabel(m.text) }))
+      .filter((_, i) => messages[i].role === 'user' && messages[i].text),
+    [messages]);
+  const [railOpen, setRailOpen] = useState(false);
+  const [activeTurn, setActiveTurn] = useState(-1);
+  const panelRef = useRef<HTMLDivElement>(null);
+  const flashRef = useRef<number | undefined>(undefined);
+  useEffect(() => () => window.clearTimeout(flashRef.current), []);
+
+  /** 按滚动位置算当前轮：视口上部 40% 处之前最后一道用户提问 */
+  const syncActiveTurn = () => {
+    const el = streamRef.current;
+    if (!el || turns.length === 0) return;
+    const probe = el.scrollTop + el.clientHeight * 0.4;
+    let cur = turns[0].i;
+    for (const t of turns) {
+      const node = el.querySelector<HTMLElement>(`[data-msg-index="${t.i}"]`);
+      if (!node) continue; // 更早的还没渲染（showCount 窗口外）
+      if (node.offsetTop <= probe) cur = t.i;
+      else break;
+    }
+    setActiveTurn((prev) => (prev === cur ? prev : cur));
+  };
+  // 消息增减/切会话后重算当前轮（等一帧让 DOM 落位）
+  useEffect(() => {
+    const raf = requestAnimationFrame(syncActiveTurn);
+    return () => cancelAnimationFrame(raf);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [messages.length, showCount]);
+  // 目录展开时把当前轮滚进面板可视区
+  useEffect(() => {
+    if (!railOpen) return;
+    panelRef.current
+      ?.querySelector('.turn-item.active')
+      ?.scrollIntoView({ block: 'nearest' });
+  }, [railOpen]);
+
+  const jumpToTurn = (index: number) => {
+    const el = streamRef.current;
+    if (!el) return;
+    stickRef.current = false;
+    const start = messages.length - Math.min(messages.length, showCount);
+    if (index < start) setShowCount(messages.length - index);
+    // 扩窗后等渲染再定位；已渲染时下一帧同样成立
+    requestAnimationFrame(() => requestAnimationFrame(() => {
+      const node = el.querySelector<HTMLElement>(`[data-msg-index="${index}"]`);
+      if (!node) return;
+      el.scrollTo({ top: Math.max(0, node.offsetTop - 14), behavior: 'smooth' });
+      setActiveTurn(index);
+      node.classList.remove('flash');
+      void node.offsetWidth; // 重启动画
+      node.classList.add('flash');
+      window.clearTimeout(flashRef.current);
+      flashRef.current = window.setTimeout(() => node.classList.remove('flash'), 1600);
+    }));
+  };
 
   // 新消息/流式增量：仅当用户贴在底部附近时跟随滚动
   useEffect(() => {
@@ -116,11 +186,13 @@ export default function ChatView({ messages, ctx, typing = false, onMessageActio
           {ctx?.label.startsWith('0 /') && <span>暂无记忆占用</span>}
         </div>
       </div>
+      <div className="stream-wrap">
       <div
         id="stream" ref={streamRef}
         onScroll={(e) => {
           const el = e.currentTarget;
           stickRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 120;
+          syncActiveTurn();
           el.classList.add('is-scrolling');
           window.clearTimeout(scrollHideRef.current);
           scrollHideRef.current = window.setTimeout(
@@ -147,7 +219,7 @@ export default function ChatView({ messages, ctx, typing = false, onMessageActio
           {messages.slice(-showCount).map((m, j) => {
             const i = messages.length - Math.min(messages.length, showCount) + j;
             return (
-            <div key={i} className={`msg${m.role === 'user' ? ' user' : ''}`}>
+            <div key={i} data-msg-index={i} className={`msg${m.role === 'user' ? ' user' : ''}`}>
               <div className="who">
                 <span className="ava">{m.role === 'user' ? '我' : '忆'}</span>
                 <b>{m.role === 'user' ? '我' : '忆链'}</b>
@@ -179,6 +251,49 @@ export default function ChatView({ messages, ctx, typing = false, onMessageActio
             </div>
           )}
         </div>
+      </div>
+      {turns.length > 0 && (
+        <nav
+          className={`turn-rail${railOpen ? ' open' : ''}`}
+          aria-label="对话目录"
+          onMouseEnter={() => setRailOpen(true)}
+          onMouseLeave={() => setRailOpen(false)}
+          onFocus={() => setRailOpen(true)}
+          onBlur={(e) => {
+            if (!e.currentTarget.contains(e.relatedTarget as Node)) setRailOpen(false);
+          }}
+        >
+          <div
+            className="turn-ticks"
+            style={turns.length > 28
+              ? { height: 'min(62vh, 560px)', justifyContent: 'space-between' }
+              : undefined}
+          >
+            {turns.map((t) => (
+              <button
+                key={t.i} type="button" tabIndex={-1}
+                className={`turn-tick${t.i === activeTurn ? ' active' : ''}`}
+                title={t.label} aria-label={`跳到：${t.label}`}
+                onClick={() => jumpToTurn(t.i)}
+              />
+            ))}
+          </div>
+          <div className="turn-panel" ref={panelRef} role="listbox" aria-label="提问目录">
+            {turns.map((t) => (
+              <button
+                key={t.i} type="button" role="option"
+                aria-selected={t.i === activeTurn}
+                className={`turn-item${t.i === activeTurn ? ' active' : ''}`}
+                title={t.label}
+                onClick={() => jumpToTurn(t.i)}
+              >
+                <span className="turn-item-text">{t.label}</span>
+                <i className="turn-item-tick" />
+              </button>
+            ))}
+          </div>
+        </nav>
+      )}
       </div>
     </>
   );

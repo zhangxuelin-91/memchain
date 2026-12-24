@@ -334,11 +334,14 @@ export interface AppPrefs {
   slcThreshold: number;
   memoryPrefetch: boolean;
   memoryRecycle: 'rag-first' | 'oldest-first';
+  /** 实验性插件开关（插件全页）：语音输入入口显隐 / 插件发现索引 */
+  voiceInput: boolean;
+  pluginIndex: boolean;
 }
 export const DEFAULT_PREFS: AppPrefs = {
   language: 'zh-CN', sendKey: 'enter', sessionLogUpload: false,
   telemetry: 'feedback', approval: 'ask', parallelCap: 4, maxSteps: 50,
   shellTimeoutSec: 120, webSearchEnabled: false, webSearchProvider: 'deepseek',
   memoryWrite: true, slcThreshold: 80, memoryPrefetch: true,
-  memoryRecycle: 'rag-first',
+  memoryRecycle: 'rag-first', voiceInput: true, pluginIndex: true,
 };

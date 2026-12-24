@@ -83,3 +83,48 @@ html[data-theme="dark"] .track .l3{background:repeating-linear-gradient(45deg,#3
 :root:root body #thread .msg .body,:root:root body #thread .msg .body *,
 :root:root body input,:root:root body textarea,
 :root:root body [contenteditable="true"]{-webkit-user-select:text!important;user-select:text!important}
+
+/* ---------- 刻度滚动条 + 对话目录（0.3.62，Avery 两张截图） ----------
+ * 平时：右侧一列灰色短横线（一道 = 一轮用户提问），当前轮加长变黑；
+ * 鼠标移上：展开白底圆角目录面板，逐条列提问、右侧带刻度，
+ * 当前条加粗 + 黑刻度，点任意条跳到该轮。黑白随主题反转。 */
+.stream-wrap{position:relative;flex:1 1 auto;min-height:0;display:flex;flex-direction:column}
+.stream-wrap>#stream{flex:1 1 auto;min-height:0}
+.turn-rail{position:absolute;right:2px;top:50%;transform:translateY(-50%);z-index:25;
+  padding:10px 8px 10px 14px}
+.turn-ticks{display:flex;flex-direction:column;align-items:flex-end;gap:13px;
+  transition:opacity .16s ease}
+.turn-tick{width:11px;height:2px;border-radius:2px;padding:0;flex:none;
+  background:color-mix(in srgb,var(--ink) 22%,transparent);
+  transition:width .16s ease,background .16s ease}
+.turn-tick:hover{width:16px;background:color-mix(in srgb,var(--ink) 55%,transparent)}
+.turn-tick.active{width:17px;background:var(--ink)}
+.turn-rail.open .turn-ticks{opacity:0;pointer-events:none}
+.turn-panel{position:absolute;right:0;top:50%;width:min(348px,74vw);
+  max-height:min(72vh,640px);overflow-y:auto;overscroll-behavior:contain;
+  background:color-mix(in srgb,var(--panel) 94%,transparent);
+  -webkit-backdrop-filter:blur(18px) saturate(1.4);backdrop-filter:blur(18px) saturate(1.4);
+  border:1px solid var(--line);border-radius:16px;box-shadow:var(--shadow);
+  padding:10px 6px 10px 18px;
+  opacity:0;visibility:hidden;pointer-events:none;
+  transform:translateY(-50%) translateX(6px) scale(.985);transform-origin:right center;
+  transition:opacity .18s ease,transform .18s ease,visibility .18s}
+.turn-rail.open .turn-panel{opacity:1;visibility:visible;pointer-events:auto;
+  transform:translateY(-50%) translateX(0) scale(1)}
+.turn-item{display:flex;align-items:center;gap:14px;width:100%;text-align:left;
+  padding:7px 8px 7px 0;border-radius:8px;font-size:14px;line-height:1.45;
+  color:var(--ink2);transition:background .12s ease,color .12s ease}
+.turn-item:hover{background:var(--hover);color:var(--ink)}
+.turn-item-text{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.turn-item-tick{flex:none;width:11px;height:2px;border-radius:2px;
+  background:color-mix(in srgb,var(--ink) 22%,transparent);transition:width .14s ease,background .14s ease}
+.turn-item:hover .turn-item-tick{width:15px;background:color-mix(in srgb,var(--ink) 55%,transparent)}
+.turn-item.active{color:var(--ink);font-weight:700}
+.turn-item.active .turn-item-tick{width:17px;background:var(--ink)}
+/* 目录跳转落点闪一下，眼睛跟得上 */
+@keyframes msgFlash{0%{background:color-mix(in srgb,var(--ink) 9%,transparent)}100%{background:transparent}}
+#thread .msg.flash{border-radius:16px;animation:msgFlash 1.5s ease-out}
+@media (max-width:720px){
+  .turn-rail{right:0;padding-right:5px}
+  .turn-panel{width:min(320px,80vw)}
+}

@@ -54,3 +54,8 @@ body{font-family:-apple-system,"PingFang SC","Microsoft YaHei","Noto Sans SC",sa
 :root:root body,:root:root body *{-webkit-user-select:none!important;user-select:none!important}
 img{-webkit-user-drag:none;user-select:none}
 @keyframes mcPulse{50%{opacity:.55}}
+
+/* 0.3.62：对话流原生滚动条让位给刻度轨（ChatView turn-rail），
+ * 滚轮/触摸/键盘滚动不受影响；其余区域滚动条照旧。 */
+#stream{scrollbar-width:none;scrollbar-gutter:auto}
+#stream::-webkit-scrollbar{width:0;height:0}

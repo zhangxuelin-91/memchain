@@ -474,6 +474,41 @@ export async function listNodes(sessionId: string): Promise<MemoryNode[]> {
   return (d.nodes ?? []).map((n) => toNode(n, mistakeIds));
 }
 
+export interface MemorySearchHit {
+  id: string; sessionId: string; title: string; body: string;
+  kind: string; tags: string[]; keys: string[]; layer: string;
+  rank: number; vecSrc: string;
+  correction?: { wrong: string; correct: string };
+  mistakeBlocked?: { wrong: string; correct: string };
+}
+
+/** TAG+RAG 混合检索（core search_memory）：sessionId 给定时只搜
+ * 该对话作用域（本对话+祖先/共享链，core memory_scope_of 口径），
+ * 不给则全库。顶栏智能搜索实时调用。 */
+export async function searchMemory(
+  q: string, sessionId?: string | null, limit = 12,
+): Promise<MemorySearchHit[]> {
+  const p = new URLSearchParams({ q, limit: String(limit) });
+  if (sessionId) p.set('sessionId', sessionId);
+  const d = await api<{ results: Row[] }>(`/api/memory/search?${p}`);
+  return (d.results ?? []).map((r) => {
+    const corr = r.correction as Row | undefined;
+    const blocked = r.mistakeBlocked as Row | undefined;
+    return {
+      id: str(r.id), sessionId: str(r.session_id),
+      title: str(r.title), body: str(r.body),
+      kind: str(r.kind), tags: parseArr(r.tags),
+      keys: parseArr(r.sem_keys), layer: str(r.layer) || 'L1',
+      rank: num(r.rank), vecSrc: str(r.vecSrc),
+      correction: corr
+        ? { wrong: str(corr.wrong), correct: str(corr.correct) } : undefined,
+      mistakeBlocked: blocked
+        ? { wrong: str(blocked.wrong), correct: str(blocked.correct) }
+        : undefined,
+    };
+  });
+}
+
 /** 从已落库消息提炼记忆节点（extract 读 messages 表，调用前消息须先落库） */
 export async function extractMemory(sessionId: string): Promise<number> {
   const d = await post<{ created: number }>('/api/memory/extract', { sessionId }, 130_000);
