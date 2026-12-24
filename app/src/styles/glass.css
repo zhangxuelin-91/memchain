@@ -795,3 +795,161 @@ header,#left,#right,.team-mod,.plug-sec{
     animation-iteration-count:1!important;
     transition-duration:.01ms!important;scroll-behavior:auto!important}
 }
+
+/* ---------- 0.3.91 统一磨砂玻璃（Avery 第三张图） ----------
+ * 规格：内容从下方滚过，顶部区域半透、强模糊、向下渐隐溶解，
+ * 无硬边/无白虚化。所有玻璃面共用同一配方，只分三档浓度：
+ * 主面 / 强面（浮层）/ chip（卡片控件）。昼夜同构。 */
+:root{
+  --frost:linear-gradient(180deg,
+    color-mix(in srgb,var(--panel) 84%,transparent),
+    color-mix(in srgb,var(--panel) 66%,transparent));
+  --frost-strong:linear-gradient(180deg,
+    color-mix(in srgb,var(--panel) 92%,transparent),
+    color-mix(in srgb,var(--panel) 80%,transparent));
+  --frost-chip:linear-gradient(180deg,
+    color-mix(in srgb,var(--panel) 76%,transparent),
+    color-mix(in srgb,var(--panel) 58%,transparent));
+  --frost-filter:blur(28px) saturate(1.8) brightness(1.05);
+  --glass:color-mix(in srgb,var(--panel) 74%,transparent);
+  --glass-strong:color-mix(in srgb,var(--panel) 86%,transparent);
+  --glass-chip:color-mix(in srgb,var(--panel) 66%,transparent);
+}
+html[data-theme="dark"]{
+  --frost:linear-gradient(180deg,
+    color-mix(in srgb,var(--panel) 88%,transparent),
+    color-mix(in srgb,var(--panel) 70%,transparent));
+  --frost-strong:linear-gradient(180deg,
+    color-mix(in srgb,var(--panel) 94%,transparent),
+    color-mix(in srgb,var(--panel) 84%,transparent));
+  --frost-chip:linear-gradient(180deg,
+    color-mix(in srgb,var(--panel) 80%,transparent),
+    color-mix(in srgb,var(--panel) 62%,transparent));
+  --frost-filter:blur(28px) saturate(1.7) brightness(1.08);
+  --glass:color-mix(in srgb,var(--panel) 78%,transparent);
+  --glass-strong:color-mix(in srgb,var(--panel) 89%,transparent);
+  --glass-chip:color-mix(in srgb,var(--panel) 70%,transparent);
+}
+/* 主面 */
+header,#left,#right,.left-panel,.plug-page-wrap,.team-page-wrap,
+#graphBar,#graphSide,.console-side{
+  background:var(--frost)!important;
+  -webkit-backdrop-filter:var(--frost-filter);
+  backdrop-filter:var(--frost-filter);
+  border:1px solid var(--glass-line)!important;
+  box-shadow:inset 0 1px 0 var(--glass-hi),0 12px 36px rgba(16,16,19,.10)}
+/* 强面：浮层/弹窗/菜单/输入/SLC/页签 */
+.composer .box,.composer-box,.ctxbar,#rightTabs,.mc-card,.modal,
+.installer-card,.deliver-viewer,.ctxmenu,.ava-menu,.dsh-menu,.at-menu,
+.deliver-menu,.plug-add-menu,.perm-menu,.turn-panel,.dsh-sub,
+.mc-select-menu,.top-search .ts-bar,.top-search .ts-drop,
+#setMask .modal,#tabMemory .graph-composer,.graph-composer{
+  background:var(--frost-strong)!important;
+  -webkit-backdrop-filter:var(--frost-filter);
+  backdrop-filter:var(--frost-filter);
+  border:1px solid var(--glass-line)!important;
+  box-shadow:inset 0 1px 0 var(--glass-hi),var(--glass-shadow)}
+/* chip 面：卡片/控件/模块/行 */
+.icon-btn,.pill,.btn-line,.chip-btn,.ts-chip,.tabs,.stat,.detail-card,
+.detail-empty,.lan-card,.deliver-card,.hint-item,.mp-card,.file-row,
+.bubble,.msg .card,pre,blockquote,.set-row,.plug-row,.team-slot,
+.task-item,.member,.plug-card,.traj-item,.scope .row,.provider-card,
+.account-card,.team-mod,.plug-sec,.set-nav,.set-main,.mc-select,
+input,select,textarea,.goalbar,.goalplan,.deliver-strip,.tagchip,.chip,
+.team-page-wrap .mp-foot,#setMask .set-row,#setMask .mp-card,
+#setMask .provider-card,#setMask .acct-card,#setMask input,
+#setMask textarea,#setMask .mc-select,#setMask .btn-line{
+  background:var(--frost-chip)!important;
+  -webkit-backdrop-filter:var(--frost-filter);
+  backdrop-filter:var(--frost-filter);
+  border:1px solid var(--glass-line)!important;
+  box-shadow:inset 0 1px 0 var(--glass-hi)}
+/* 选中态保持黑液面，不被 chip 配方盖掉 */
+.tabs button.sel,#rightTabs button.sel,.set-nav button.on{
+  background:linear-gradient(180deg,
+    color-mix(in srgb,#fff 34%,var(--ink)),var(--ink) 58%,
+    color-mix(in srgb,#000 18%,var(--ink)))!important;
+  color:var(--on-accent)!important}
+/* 滚动超出顶部：SLC 条悬浮在对话流上方，消息滚到它下面被磨砂 */
+#center{position:relative}
+#center>.ctxbar{position:absolute;top:0;left:0;right:0;z-index:6}
+#stream{padding-top:104px;
+  -webkit-mask-image:linear-gradient(to bottom,transparent 0,#000 104px,
+    #000 calc(100% - 18px),transparent 100%);
+  mask-image:linear-gradient(to bottom,transparent 0,#000 104px,
+    #000 calc(100% - 18px),transparent 100%)}
+/* 右栏页签悬浮，记忆/文件/轨迹内容滚到页签下面被磨砂 */
+#right{position:relative}
+#rightTabs{position:absolute;top:14px;left:16px;right:16px;z-index:6}
+.right-scroll,.right-page{padding-top:84px;
+  -webkit-mask-image:linear-gradient(to bottom,transparent 0,#000 84px,
+    #000 calc(100% - 22px),transparent 100%);
+  mask-image:linear-gradient(to bottom,transparent 0,#000 84px,
+    #000 calc(100% - 22px),transparent 100%)}
+.right-page-flex{padding-top:0;-webkit-mask-image:none;mask-image:none}
+.right-page-flex .right-scroll{padding-top:84px}
+/* 左栏新建按钮粘顶磨砂，对话列表滚到它下面溶解 */
+.left-panel .new-btn{position:sticky;top:8px;z-index:5;
+  background:var(--frost-strong)!important;color:var(--ink);
+  -webkit-backdrop-filter:var(--frost-filter);
+  backdrop-filter:var(--frost-filter);
+  border:1px solid var(--glass-line)!important;
+  box-shadow:inset 0 1px 0 var(--glass-hi),0 10px 28px rgba(16,16,19,.12)}
+.left-panel .scroll{
+  -webkit-mask-image:linear-gradient(to bottom,transparent 0,#000 64px,
+    #000 calc(100% - 16px),transparent 100%);
+  mask-image:linear-gradient(to bottom,transparent 0,#000 64px,
+    #000 calc(100% - 16px),transparent 100%)}
+/* 插件/团队页头粘顶磨砂，模块滚到页头下面溶解 */
+.plug-head,.team-page-head{position:sticky;top:0;z-index:6;
+  padding:14px 16px;border-radius:18px;
+  background:var(--frost)!important;
+  -webkit-backdrop-filter:var(--frost-filter);
+  backdrop-filter:var(--frost-filter);
+  border:1px solid var(--glass-line)!important;
+  box-shadow:inset 0 1px 0 var(--glass-hi),0 12px 32px rgba(16,16,19,.10)}
+
+/* 0.3.92 输入框不要内边框：磨砂 chip 配方给所有 textarea 加了
+   1px 边框+底色，对话输入框里套出一个内框（Avery 截图）。
+   输入区只有外层 .box 一层磨砂，textarea 本身无边框无底色无光圈。 */
+.composer textarea{border:0!important;background:transparent!important;
+  box-shadow:none!important;-webkit-backdrop-filter:none;backdrop-filter:none}
+.composer textarea:focus,.composer textarea:focus-visible{
+  border:0!important;box-shadow:none!important;outline:none!important}
+
+/* 0.3.93 顶部进度条光影选色（Avery 参照图：音乐进度条）：
+   填充=鲑鱼粉渐变向末端变亮，进度头=白色亮芯+粉色光晕锥向左下
+   漫射，未填充段=暗灰轨道。三级仍可分：L1 深粉/L2 浅粉/L3 粉斜纹。 */
+.ctxbar .track{position:relative;overflow:visible;height:9px;border:0;
+  background:color-mix(in srgb,var(--ink) 16%,transparent);
+  box-shadow:inset 0 1px 3px rgba(16,16,19,.18)}
+html[data-theme="dark"] .ctxbar .track{
+  background:color-mix(in srgb,#fff 18%,transparent)}
+.ctxbar .track-clip{position:absolute;inset:0;display:flex;
+  border-radius:99px;overflow:hidden}
+.ctxbar .track .l1{background:linear-gradient(90deg,#e87f6d,#f0978a 70%,#f6a894)}
+.ctxbar .track .l2{background:linear-gradient(90deg,#f4b3a4,#f7c2b2)}
+.ctxbar .track .l3{background:
+  linear-gradient(90deg,transparent,color-mix(in srgb,#fff 45%,transparent)),
+  repeating-linear-gradient(45deg,#f8d3c9 0 5px,#fbe4dc 5px 10px)}
+html[data-theme="dark"] .ctxbar .track .l3{background:
+  linear-gradient(90deg,transparent,color-mix(in srgb,#fff 30%,transparent)),
+  repeating-linear-gradient(45deg,#c98a7c 0 5px,#dda08f 5px 10px)}
+/* 光晕锥：椭圆径向渐变锚在进度头，亮芯在右端，粉晕向左下漫射；
+   transition 与填充宽度同曲线，头跟着液面一起走 */
+.ctxbar .ctx-head{position:absolute;top:50%;width:110px;height:44px;
+  transform:translate(-100%,-50%);pointer-events:none;z-index:2;
+  background:radial-gradient(ellipse 55px 20px at 100% 50%,
+    rgba(255,255,255,.95) 0%,rgba(255,214,203,.75) 22%,
+    rgba(244,160,140,.38) 48%,rgba(240,140,120,0) 74%);
+  transition:left .6s cubic-bezier(.22,1,.36,1)}
+.ctxbar .ctx-head::after{content:"";position:absolute;right:-1px;top:50%;
+  width:11px;height:11px;border-radius:50%;transform:translateY(-50%);
+  background:radial-gradient(circle,#fff 0%,#ffe3d9 55%,#f6b3a1 100%);
+  box-shadow:0 0 10px 3px rgba(246,168,148,.85),
+    0 0 26px 10px rgba(240,140,120,.40)}
+html[data-theme="dark"] .ctxbar .ctx-head{
+  background:radial-gradient(ellipse 60px 22px at 100% 50%,
+    rgba(255,255,255,.98) 0%,rgba(255,205,190,.80) 24%,
+    rgba(244,150,128,.45) 50%,rgba(240,130,110,0) 76%)}
+@media (prefers-reduced-motion:reduce){.ctxbar .ctx-head{transition:none}}

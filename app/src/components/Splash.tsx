@@ -30,7 +30,8 @@ export default function Splash(p: { leaving: boolean }) {
       const lt = leaveAt ? (now - leaveAt) / 1000 : 0;
       const dark = document.documentElement.dataset.theme === 'dark';
       const ink = dark ? '255,255,255' : '17,17,17';
-      for (const q of parts) {
+      const pink = '240,140,120'; // 与顶部进度条同色光影
+      parts.forEach((q, i) => {
         if (!q.init) { // 从四周散布出生，向轨道聚合
           const a = Math.random() * Math.PI * 2, d = Math.max(w, h) * 0.55;
           q.x = cx + Math.cos(a) * d; q.y = cy + Math.sin(a) * d; q.init = true;
@@ -46,8 +47,8 @@ export default function Splash(p: { leaving: boolean }) {
         }
         const alpha = Math.max(0, Math.min(0.75, t * 0.9) - lt * 1.6);
         ctx.beginPath(); ctx.arc(q.x, q.y, q.s * 2, 0, 7);
-        ctx.fillStyle = `rgba(${ink},${alpha})`; ctx.fill();
-      }
+        ctx.fillStyle = `rgba(${i % 3 === 0 ? pink : ink},${alpha})`; ctx.fill();
+      });
       raf = requestAnimationFrame(draw);
     };
     raf = requestAnimationFrame(draw);

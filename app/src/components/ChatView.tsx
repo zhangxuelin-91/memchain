@@ -198,14 +198,22 @@ export default function ChatView({ messages, ctx, typing = false, onMessageActio
           <span>{ctx?.label ?? '0 / 1M'}</span>
         </div>
         <div className="track">
-          <i className="l1" style={{ width: pct(ctx?.l1 ?? 0) }} />
-          <i className="l2" style={{ width: pct(ctx?.l2 ?? 0) }} />
-          <i className="l3" style={{ width: pct(ctx?.l3 ?? 0) }} />
+          <div className="track-clip">
+            <i className="l1" style={{ width: pct(ctx?.l1 ?? 0) }} />
+            <i className="l2" style={{ width: pct(ctx?.l2 ?? 0) }} />
+            <i className="l3" style={{ width: pct(ctx?.l3 ?? 0) }} />
+          </div>
+          {/* 进度头光影（参照图）：粉色光晕锥 + 白色亮芯，锚在总占用末端 */}
+          {((ctx?.l1 ?? 0) + (ctx?.l2 ?? 0) + (ctx?.l3 ?? 0)) > 0 && (
+            <i className="ctx-head" style={{
+              left: pct((ctx?.l1 ?? 0) + (ctx?.l2 ?? 0) + (ctx?.l3 ?? 0)),
+            }} />
+          )}
         </div>
         <div className="legend">
-          <span><i style={{ background: 'var(--ink)' }} />一级 · 近期原文</span>
-          <span><i style={{ background: '#8b8c94' }} />二级 · 摘要</span>
-          <span><i style={{ background: '#c9c9d1' }} />三级 · 全量索引</span>
+          <span><i style={{ background: '#ef8f7d' }} />一级 · 近期原文</span>
+          <span><i style={{ background: '#f4b3a4' }} />二级 · 摘要</span>
+          <span><i style={{ background: '#f8d3c9' }} />三级 · 全量索引</span>
           {ctx?.label.startsWith('0 /') && <span>暂无记忆占用</span>}
         </div>
       </div>

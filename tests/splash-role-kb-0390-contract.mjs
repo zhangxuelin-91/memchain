@@ -27,7 +27,7 @@ const console_ = read('app/src/components/ChainConsole.tsx');
 ok(console_.includes('barycenter 排序必须落到 kids'), '控制台排序生效');
 ok(console_.includes('高亮口径与展示树一致'), '控制台高亮口径');
 ok(console_.includes('可读下限 0.5'), '控制台Fit可读下限');
-ok(console_.includes('普通滚轮/触控板双指：平移画布'), '控制台滚轮平移');
+ok(console_.includes('普通滚轮只在画布上平移'), '控制台滚轮平移');
 ok(!console_.includes("'#5fbfa8'"), '交叉边去青绿');
 console.log(`splash-role-kb-0390: ${pass}/${pass + fail}`);
 process.exit(fail ? 1 : 0);

@@ -1,0 +1,14 @@
+import {readFileSync} from 'node:fs';
+const read=(p)=>readFileSync(p,'utf8');
+let pass=0,fail=0;const check=(n,c)=>{c?pass++:fail++;console.log((c?'PASS ':'FAIL ')+n)};
+const tsx=read('app/src/components/Splash.tsx'),css=read('app/src/styles/splash.css'),app=read('app/src/App.tsx');
+check('粒子聚合扩散',tsx.includes('向轨道聚合')&&tsx.includes('扩散：沿径向飞出'));
+check('M慢旋带动轨道',css.includes('splash-spin 14s')&&css.includes('splash-orbit 14s'));
+check('粉色粒子混入',tsx.includes("const pink = '240,140,120'")&&tsx.includes('i % 3 === 0 ? pink : ink'));
+check('M粉色光晕',css.includes('0 0 110px 26px rgba(240,140,120,.20)'));
+check('轨道节点发光',css.includes('box-shadow:0 0 12px 3px rgba(240,140,120,.55)'));
+check('开屏进度条粉色光影',css.includes('linear-gradient(90deg,#e87f6d,#f6a894,#ffe3d9)'));
+check('最短1.4s兜底4.5s',app.includes('waited > 1400')&&app.includes('waited > 4500'));
+const vers=['package.json','app/package.json','src-tauri/tauri.conf.json'].map(p=>JSON.parse(read(p)).version);
+check('版本号统一0.3.94',vers.every(v=>v==='0.3.94')&&read('src-tauri/Cargo.toml').includes('version = "0.3.94"')&&read('sidecar/server.mjs').includes("const VERSION = '0.3.94'"));
+console.log(`${pass}/${pass+fail}`);process.exit(fail?1:0);

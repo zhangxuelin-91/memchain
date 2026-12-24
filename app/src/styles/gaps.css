@@ -235,7 +235,7 @@ div.traj-row:hover{border-color:var(--line)}
 /* 头像菜单小高度窗口不溢出顶部 */
 .ava-menu{max-height:calc(100dvh - 92px);overflow-y:auto}
 /* 输入框随内容长高（上限已有 max-height），长文不挤在两行里滚 */
-.composer textarea{field-sizing:content;min-height:24px}
+.composer textarea{field-sizing:content;min-height:29px}
 
 /* ---------- 反人类排查（0.3.37 后） ---------- */
 /* 旧 56px 轨道规则已删（0.3.64 Muse 图标栏，见 sidebar.css） */

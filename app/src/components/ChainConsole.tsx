@@ -1037,24 +1037,34 @@ export function GraphCanvas({
   useEffect(() => {
     const el = wrapRef.current;
     if (!el) return;
+    // 捕获阶段挂 window：Ctrl+滚轮在控制台任何位置（画布/工具条/
+    // 侧栏）都只缩放图谱，绝不上下滚动、也不触发 WebView 页面缩放；
+    // 冒泡阶段挂画布会被子元素滚动/浏览器手势先吃掉（Avery 实机）。
+    // 普通滚轮只在画布上平移，侧栏照常滚动看详情。
     const onWheel = (e: WheelEvent) => {
-      if ((e.target as HTMLElement).closest('#graphTools')) return;
-      e.preventDefault();
-      cancelAnim();
-      markManual();
-      const rect = el.getBoundingClientRect();
+      const t = e.target as HTMLElement;
+      if (!t.closest?.('#graphWrap')) return;
       const unit = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? el.clientHeight : 1;
       if (e.ctrlKey || e.metaKey) {
-        // Ctrl/Cmd+滚轮：以指针为中心缩放（石堆口径）
-        zoomAt(e.clientX - rect.left, e.clientY - rect.top,
-          Math.exp(-e.deltaY * unit * 0.0035));
-      } else {
-        // 普通滚轮/触控板双指：平移画布
+        if (t.closest('input,textarea,select,[contenteditable="true"]')) return;
+        e.preventDefault();
+        e.stopPropagation();
+        cancelAnim();
+        markManual();
+        const rect = el.getBoundingClientRect();
+        // 以指针为中心缩放（石堆口径）；指针在侧栏时锚点钳回画布内
+        const cx = Math.min(Math.max(e.clientX - rect.left, 0), rect.width);
+        const cy = Math.min(Math.max(e.clientY - rect.top, 0), rect.height);
+        zoomAt(cx, cy, Math.exp(-e.deltaY * unit * 0.0035));
+      } else if (t.closest('#graphCanvas') && !t.closest('#graphTools')) {
+        e.preventDefault();
+        cancelAnim();
+        markManual();
         setView((v) => ({ ...v, x: v.x - e.deltaX * unit, y: v.y - e.deltaY * unit }));
       }
     };
-    el.addEventListener('wheel', onWheel, { passive: false });
-    return () => el.removeEventListener('wheel', onWheel);
+    window.addEventListener('wheel', onWheel, { passive: false, capture: true });
+    return () => window.removeEventListener('wheel', onWheel, { capture: true });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 

@@ -1,0 +1,18 @@
+import {readFileSync} from 'node:fs';
+const read=(p)=>readFileSync(p,'utf8');
+let pass=0,fail=0;const check=(n,c)=>{c?pass++:fail++;console.log((c?'PASS ':'FAIL ')+n)};
+const sb=read('app/src/components/Sidebar.tsx'),css=read('app/src/styles/glass.css');
+check('左面板无重复头像设置userbar',!sb.includes('className="userbar"'));
+check('头像只剩图标栏一处', (sb.match(/rail-ava/g)||[]).length>=1 && !sb.includes('className="avatar"'));
+check('设置只剩图标栏一处', (sb.match(/title="设置"/g)||[]).length===1);
+check('头像菜单无设置反馈', !sb.includes("onAvatarAction?.('settings')") && !sb.includes("onAvatarAction?.('feedback')"));
+check('头像未登录登录已登录退出', sb.includes("onAvatarAction?.('login')") && sb.includes("onAvatarAction?.('logout')"));
+check('统一frost配方三档', css.includes('--frost:')&&css.includes('--frost-strong:')&&css.includes('--frost-chip:')&&css.includes('--frost-filter:blur(28px)'));
+check('所有玻璃面共用配方', css.includes('header,#left,#right')&&css.includes('.composer .box,.composer-box,.ctxbar,#rightTabs')&&css.includes('.team-mod,.plug-sec'));
+check('SLC悬浮滚动磨砂', css.includes('#center>.ctxbar{position:absolute')&&css.includes('#stream{padding-top:104px'));
+check('右页签悬浮滚动磨砂', css.includes('#rightTabs{position:absolute')&&css.includes('.right-scroll,.right-page{padding-top:84px'));
+check('左新建粘顶磨砂', css.includes('.left-panel .new-btn{position:sticky'));
+check('插件团队页头粘顶磨砂', css.includes('.plug-head,.team-page-head{position:sticky'));
+const vers=['package.json','app/package.json','src-tauri/tauri.conf.json'].map(p=>JSON.parse(read(p)).version);
+check('版本号统一0.3.94',vers.every(v=>v==='0.3.94')&&read('src-tauri/Cargo.toml').includes('version = "0.3.94"')&&read('sidecar/server.mjs').includes("const VERSION = '0.3.94'"));
+console.log(`${pass}/${pass+fail}`);process.exit(fail?1:0);

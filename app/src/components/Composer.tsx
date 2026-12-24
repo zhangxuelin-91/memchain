@@ -875,7 +875,7 @@ export default function Composer(p: ComposerProps) {
         <textarea
           id="input" rows={1} value={text} ref={(el) => {
             inputRef.current = el;
-            if (el) { el.style.height = 'auto'; el.style.height = `${Math.min(el.scrollHeight, 120)}px`; }
+            if (el) { el.style.height = 'auto'; el.style.height = `${Math.min(el.scrollHeight, 144)}px`; }
           }}
           placeholder="发消息给忆链… 输入 / 查看命令，@ 引用会话/记忆/文件，可粘贴或拖入附件"
           onChange={(e) => {

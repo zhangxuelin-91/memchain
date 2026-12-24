@@ -39,7 +39,7 @@ export interface SidebarProps {
   /** 会话共享状态徽标（整棵树共享/普通共享组），无则 undefined */
   shareBadgeOf?: (id: string) =>
     { label: string; title: string } | undefined;
-  /** 头像菜单（单文件 v32）：登录/设置/反馈/退出 */
+  /** 头像只管登录/退出，不打开设置 */
   /** 小屏抽屉打开态（≤720px 由 App 顶栏按钮/遮罩控制） */
   drawerOpen?: boolean;
   generatingId?: string | null;
@@ -89,7 +89,7 @@ export default function Sidebar({
   const [collapsed, setCollapsed] = useState<Set<string>>(loadCollapsed);
   const [avaMenu, setAvaMenu] = useState(false);
   const [anchorId, setAnchorId] = useState<string | null>(null);
-  const avaTriggerRef = useRef<HTMLDivElement>(null);
+  const avaTriggerRef = useRef<HTMLButtonElement>(null);
   const avaMenuRef = useRef<HTMLDivElement>(null);
   // 键盘打开头像菜单时焦点进首项；鼠标打开不抢焦点
   const avaFocusFirstRef = useRef(false);
@@ -294,6 +294,7 @@ export default function Sidebar({
           onClick={() => { applyPanel(false); onOpenSettings?.(); }}
         >{IconGear}<span className="rail-label">设置</span></button>
         <button
+          ref={avaTriggerRef}
           className="rail-btn rail-ava"
           title={accountEmail ? `${accountEmail}（点击退出登录）` : '点击登录'}
           aria-label={accountEmail ? '账号菜单' : '登录'}
@@ -397,35 +398,6 @@ export default function Sidebar({
           })}
         </div>
       </div>
-      <div className="userbar" style={{ position: 'relative' }}>
-        <div
-          ref={avaTriggerRef}
-          style={{ display: 'flex', alignItems: 'center', gap: 10, flex: 1, minWidth: 0 }}
-          role="button" tabIndex={0} aria-haspopup="menu" aria-expanded={avaMenu}
-          aria-label={accountEmail ? '账号菜单' : '登录'}
-          onClick={onAvatarClick}
-          onKeyDown={(e) => {
-            if (e.key === 'Enter' || e.key === ' ' || e.key === 'ArrowDown') {
-              e.preventDefault();
-              if (!accountEmail) { onAvatarClick(); return; }
-              if (avaMenu && e.key !== 'ArrowDown') {
-                setAvaMenu(false);
-              } else if (avaMenu) {
-                avaMenuRef.current?.querySelector<HTMLElement>('button')?.focus();
-              } else {
-                avaFocusFirstRef.current = true;
-                setAvaMenu(true);
-              }
-            }
-          }}
-        >
-          <div className="avatar" title={accountEmail ? `${accountEmail}（点击退出登录）` : '点击登录'}>{avatarFace}</div>
-        </div>
-        <button
-          className="ub-btn" title="设置" aria-label="设置"
-          onClick={(e) => { e.stopPropagation(); setAvaMenu(false); onOpenSettings?.(); }}
-        >{IconGear}</button>
-      </div>
       </div>
       )}
       {avaMenu && (
@@ -438,17 +410,6 @@ export default function Sidebar({
           <div className="ava-menu" role="menu" ref={avaMenuRef}
             style={{ left: 76, bottom: 76 }}>
             <div className="head"><b>{accountEmail}</b></div>
-            {!accountEmail && (
-              <button onClick={() => { setAvaMenu(false); onAvatarAction?.('login'); }}>
-                登录忆链
-              </button>
-            )}
-            <button onClick={() => { setAvaMenu(false); onAvatarAction?.('settings'); }}>
-              设置
-            </button>
-            <button onClick={() => { setAvaMenu(false); onAvatarAction?.('feedback'); }}>
-              意见反馈
-            </button>
             {accountEmail && (
               <button onClick={() => { setAvaMenu(false); onAvatarAction?.('logout'); }}>
                 退出登录

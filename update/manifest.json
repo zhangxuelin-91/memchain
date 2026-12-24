@@ -1,12 +1,12 @@
 {
-  "version": "0.3.90",
-  "packageUrl": "package-0.3.90.json",
-  "sha256": "d6944090dd4694ab86e66e62677558922f4f47b6343b3362e1e6154bceb389ce",
-  "notes": "开屏粒子首选兴趣角色 知识库实时更新 控制台分层 记忆检索升级 询问通知预览任务流",
+  "version": "0.3.94",
+  "packageUrl": "package-0.3.94.json",
+  "sha256": "8b6bc42bc8ccc7f7cd763fe5209cfe77cbff0bb2b43e2652ca5c94f87ac832c8",
+  "notes": "开屏粉色光影 顶部进度条光影 输入框无边框 控制台Ctrl滚轮缩放",
   "installer": {
     "version": "0.3.90",
     "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.3.90/MemChain_0.3.90_x64-setup.exe",
-    "notes": "0.3.90 开屏粒子首选兴趣角色 知识库实时更新 控制台分层 记忆检索升级 询问通知预览任务流",
+    "notes": "0.3.90 开屏/角色/知识库同步/记忆检索（核心改动需装新版），全自动覆盖安装只需等待",
     "sha256": "3258a5db633f5829191bddbc560271159756acd377342968806abcc9f0d29194"
   }
 }
