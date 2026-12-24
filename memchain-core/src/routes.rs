@@ -898,12 +898,10 @@ pub(crate) fn handle_app_health(req: &Json) -> Json {
     let body = body_of(req);
     let instance = pick_str_or_empty(req, &body, "instance");
     with_store(req, |store| {
-        let version = store
-            .kv_get("app-version")
-            .ok()
-            .flatten()
-            .filter(|v| !v.is_empty())
-            .unwrap_or_else(|| ctx.code_version.clone());
+        // 版本同步：安装包覆盖升级不会改 kv app-version（旧值
+        // 0.3.65 曾盖住新代码，界面功能已变版本没变），
+        // cur_version 取 kv 与代码版本高者并回写 kv 自愈。
+        let version = cur_version(store, &ctx.code_version);
         let db_recovered = match store.recovered() {
             Some(info) => Json::Obj(vec![
                 ("at".into(), n(info.at_ms)),
@@ -915,6 +913,7 @@ pub(crate) fn handle_app_health(req: &Json) -> Json {
             ("app".into(), s("memchain")),
             ("version".into(), s(version)),
             ("codeVersion".into(), s(ctx.code_version.clone())),
+            ("shellVersion".into(), s(ctx.shell_version.clone())),
             ("dbRecovered".into(), db_recovered),
             ("instance".into(), s(instance)),
             ("workspace".into(), s(strip_verbatim_str(&ctx.workspace))),
@@ -3621,6 +3620,16 @@ fn kv_set(store: &Store, key: &str, value: &str) {
 
 fn cur_version(store: &Store, code_version: &str) -> String {
     let v = kv(store, "app-version");
+    // 安装包覆盖升级只换文件不改 kv：代码版本高于 kv 时以
+    // 代码为准并回写 kv（显示/更新判定同步，不再停在旧版）；
+    // kv 高于代码是热更新已落地待重启/回滚钉版，保持 kv。
+    if memchain_update::is_valid_semver(code_version)
+        && (!memchain_update::is_valid_semver(&v)
+            || memchain_update::cmp_ver(code_version, &v) == std::cmp::Ordering::Greater)
+    {
+        kv_set(store, "app-version", code_version);
+        return code_version.to_string();
+    }
     if v.is_empty() {
         code_version.to_string()
     } else {

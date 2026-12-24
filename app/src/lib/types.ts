@@ -28,7 +28,7 @@ export interface Session {
 /** GET /api/health（sidecar 实际返回字段，core=Rust 记忆引擎是否可用） */
 export interface Health {
   ok: boolean; version: string; core: boolean;
-  app?: string; codeVersion?: string; channel?: string;
+  app?: string; codeVersion?: string; shellVersion?: string; channel?: string;
   mail?: boolean; workspace?: string;
   /** core 是否消费 chat 的 MCP/Skill scope（旧 core 无此字段，
    * 作用域开关在旧 core 上不生效，界面据此明说降级） */

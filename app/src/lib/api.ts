@@ -401,6 +401,17 @@ export async function health(timeoutMs = 4500): Promise<Health> {
   const t = setTimeout(() => c.abort(), timeoutMs);
   try {
     const h = await api<Health>('/api/health', { signal: c.signal });
+    // 版本同步：旧 core 的 version 是 kv 旧值（安装包升级后
+    // 仍停在旧版），codeVersion 是运行代码真值，显示取高者。
+    const cmpV = (a: string, b: string) => {
+      const pa = a.split('.').map(Number), pb = b.split('.').map(Number);
+      for (let i = 0; i < 3; i++) if ((pa[i] || 0) !== (pb[i] || 0)) return (pa[i] || 0) - (pb[i] || 0);
+      return 0;
+    };
+    if (h.codeVersion && /^\d+\.\d+\.\d+$/.test(h.codeVersion)
+      && (!/^\d+\.\d+\.\d+$/.test(h.version || '') || cmpV(h.codeVersion, h.version) > 0)) {
+      h.version = h.codeVersion;
+    }
     if (h.workspace) h.workspace = scrubVerbatimText(h.workspace);
     noteReachable(h);
     return h;

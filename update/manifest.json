@@ -1,12 +1,11 @@
 {
-  "version": "0.3.79",
-  "packageUrl": "package-0.3.79.json",
-  "sha256": "d9f826fb100e43c8a6dd6b41cdaed3b8ef9b20d608e8d3d9f722299e6bf4518e",
-  "notes": "左侧选中/面板消失/skill-mcp全盘检索/控制台Cairn网状/刻度目录",
+  "version": "0.3.80",
+  "packageUrl": "package-0.3.80.json",
+  "sha256": "cadd785582bef9ce4d76b273c0faf7083940305febf56b460e8fed71b27ab9d2",
+  "notes": "版本显示同步/磨砂玻璃不透明",
   "installer": {
-    "version": "0.3.79",
-    "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.3.79/MemChain_0.3.79_x64-setup.exe",
-    "notes": "0.3.79 skill/mcp全盘检索+左侧选中+控制台网状",
-    "sha256": "3b9e89711c9d55034eb1da18125dc0eecb1d240c27a799cc03b86c0f9a4ef92b"
+    "version": "0.3.80",
+    "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.3.80/MemChain_0.3.80_x64-setup.exe",
+    "notes": "0.3.80 版本同步+磨砂玻璃不透明"
   }
 }
