@@ -1,0 +1,108 @@
+name: sync-release-0.3.79
+on:
+  push:
+    branches: [sync-0.3.79]
+    paths: [.github/workflows/sync-release.yml]
+  workflow_dispatch:
+permissions:
+  contents: write
+  actions: write
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+      - name: Download zip and sync root to main
+        id: sync
+        run: |
+          set -euxo pipefail
+          gh release download sync-0.3.79-upload -R "$REPO" -p memchain-repo.zip -D /tmp --clobber
+          ls -l /tmp/memchain-repo.zip
+          sha256sum /tmp/memchain-repo.zip
+          rm -rf /tmp/unzip && mkdir -p /tmp/unzip
+          unzip -q /tmp/memchain-repo.zip -d /tmp/unzip
+          ls /tmp/unzip
+          test -d /tmp/unzip/memchain
+          SRC=/tmp/unzip/memchain
+          python3 - <<'PY'
+          import json
+          m=json.load(open('/tmp/unzip/memchain/update/manifest.json'))
+          print(m)
+          assert m['version']=='0.3.79', m['version']
+          assert 'gh-proxy' in m['installer']['url'], m['installer']
+          PY
+          git config user.name github-actions[bot]
+          git config user.email 41898282+github-actions[bot]@users.noreply.github.com
+          rsync -a --delete --exclude .git --exclude memchain-repo.zip --exclude .github/workflows/sync-release.yml "$SRC/" ./
+          git status --short | head -n 200
+          git add -A
+          if git diff --cached --quiet; then echo 'no changes'; else git commit -m '0.3.79 选中全盘控制台'; git push origin HEAD:main; fi
+          echo "main_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - name: Dispatch Windows build and wait
+        id: build
+        env:
+          MAIN_SHA: ${{ steps.sync.outputs.main_sha }}
+        run: |
+          set -euxo pipefail
+          before=$(date -u +%s)
+          gh workflow run build-windows.yml -R "$REPO" --ref main
+          run_id=''
+          for i in $(seq 1 60); do
+            sleep 10
+            run_id=$(gh run list -R "$REPO" --workflow build-windows.yml --branch main --event workflow_dispatch --limit 20 --json databaseId,headSha,createdAt,status -q ".[] | select(.headSha==\"$MAIN_SHA\") | .databaseId" | head -n1 || true)
+            [ -n "$run_id" ] && break
+          done
+          test -n "$run_id"
+          echo "run_id=$run_id" >> "$GITHUB_OUTPUT"
+          gh run watch "$run_id" -R "$REPO" --exit-status --interval 20
+      - name: Download setup, create Release, backfill manifest
+        env:
+          MAIN_SHA: ${{ steps.sync.outputs.main_sha }}
+          RUN_ID: ${{ steps.build.outputs.run_id }}
+        run: |
+          set -euxo pipefail
+          rm -rf /tmp/artifact && mkdir -p /tmp/artifact
+          gh run download "$RUN_ID" -R "$REPO" -n memchain-windows-installer -D /tmp/artifact
+          find /tmp/artifact -type f -ls
+          setup=$(find /tmp/artifact -name 'MemChain_0.3.79_x64-setup.exe' | head -n1)
+          test -n "$setup"
+          sha=$(sha256sum "$setup" | awk '{print $1}')
+          echo "setup=$setup sha256=$sha"
+          if gh release view v0.3.79 -R "$REPO" >/dev/null 2>&1; then
+            gh release upload v0.3.79 "$setup" -R "$REPO" --clobber
+          else
+            gh release create v0.3.79 "$setup" -R "$REPO" --target "$MAIN_SHA" --title '忆链 0.3.79' --notes '忆链 0.3.79 Windows 安装包。选中全盘控制台。'
+          fi
+          gh release view v0.3.79 -R "$REPO" --json tagName,name,url,assets
+          git fetch origin main && git checkout -B main origin/main
+          SHA="$sha" python3 - <<'PY'
+          import json, os, collections
+          p='update/manifest.json'
+          m=json.load(open(p), object_pairs_hook=collections.OrderedDict)
+          assert m['version']=='0.3.79', m['version']
+          inst=m['installer']
+          inst['version']='0.3.79'
+          inst['url']='https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.3.79/MemChain_0.3.79_x64-setup.exe'
+          inst['sha256']=os.environ['SHA']
+          json.dump(m, open(p,'w'), ensure_ascii=False, indent=2)
+          open(p,'a').write('\n')
+          print(json.dumps(m, ensure_ascii=False, indent=2))
+          PY
+          git config user.name github-actions[bot]
+          git config user.email 41898282+github-actions[bot]@users.noreply.github.com
+          git add update/manifest.json
+          if git diff --cached --quiet; then echo 'manifest unchanged'; else git commit -m 'manifest: 0.3.79 installer sha256'; git push origin HEAD:main; fi
+          echo "FINAL_SHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+          echo "SETUP_SHA256=$sha" >> "$GITHUB_ENV"
+      - name: Summary
+        run: |
+          echo "main_sha=${{ steps.sync.outputs.main_sha }}"
+          echo "build_run=${{ steps.build.outputs.run_id }}"
+          echo "final_sha=$FINAL_SHA setup_sha256=$SETUP_SHA256"
