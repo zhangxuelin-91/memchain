@@ -108,10 +108,12 @@ export function extractApiKey(text: string, presetId?: string): string | null {
     const m = text.match(own);
     if (m) return m[0];
   }
-  for (const re of Object.values(KEY_PATTERNS)) {
-    const m = text.match(re);
-    if (m) return m[0];
-  }
+  if (!presetId) {
+    for (const re of Object.values(KEY_PATTERNS)) {
+      const m = text.match(re);
+      if (m) return m[0];
+    }
+  } else if (own) return null; // 目标厂商格式没命中：不拿别家 key 填（防发错厂商）
   const t = text.trim();
   // 单 token 兜底（如 Cloudflare Token 无固定前缀）：
   // 无空格、非网址、长度与字符集像密钥、含字母和数字
@@ -139,7 +141,7 @@ export function defaultPickedModels(
     return [...new Set([...[...cur].filter(isFreeModelId),
       ...fetched.filter(isFreeModelId)])];
   }
-  return fetched.length <= 10 ? [...new Set([...cur, ...fetched])] : [...cur];
+  return [...cur]; // 非 freeOnly 也不自动全勾，防误勾付费模型，用户手动选
 }
 
 // ---------- 多源容灾：健康检查与故障链 ----------

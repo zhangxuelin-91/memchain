@@ -53,7 +53,7 @@ check('面板玻璃底', glass.includes('#left,#right{background:var(--glass)'))
 check('面板态持久化', sidebar.includes("memchain-panel"));
 check('旧 56px 轨道规则已清', !gaps.includes('#left.rail #newBtn')
   && !gaps.includes('#left.rail .navrow{'));
-check('小屏抽屉不走图标栏', sidebarCss.includes('#left.open .rail-bar{display:none}'));
+check('小屏抽屉保留图标栏入口', sidebarCss.includes('#left.open .rail-bar{display:flex}'));
 
 // 语义修改固定右栏底部：滚动区与修改框分离
 check('右栏滚动区独立', right.includes('right-scroll')

@@ -91,7 +91,7 @@ html[data-rail="1"] .resize-h-l{display:none}
   #left{display:none}
   #left.open{display:flex;position:fixed;left:0;top:60px;bottom:0;width:min(320px,88vw);z-index:40;box-shadow:var(--shadow)}
   /* 小屏抽屉直接显示对话面板，不走图标栏 */
-  #left.open .rail-bar{display:none}
+  #left.open .rail-bar{display:flex}
   #left.open .left-panel{display:flex}
 }
 #left .resize-h{right:-4px}

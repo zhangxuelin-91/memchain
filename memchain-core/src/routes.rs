@@ -2629,7 +2629,7 @@ pub(crate) fn handle_chat_send(req: &Json, emit: &mut dyn FnMut(Json)) -> Json {
                 };
                 let session_id = pick_str(req, &b, &["sessionId"]);
                 let scope = memory_scope_of(store, session_id.as_deref());
-                match search_memory_db(store, &ctx.cred_path, &content, 5.0, scope, "hybrid") {
+                match search_memory_db(store, &ctx.cred_path, &content, 12.0, scope, "hybrid") {
                     Ok(out) if !out.results.is_empty() => {
                         let mut used = 0usize;
                         let mut lines: Vec<String> = Vec::new();
@@ -2693,6 +2693,7 @@ pub(crate) fn handle_chat_send(req: &Json, emit: &mut dyn FnMut(Json)) -> Json {
                             }
                             used += js_len(&line);
                             lines.push(line);
+                            if lines.len() >= 5 { break; }
                         }
                         if !lines.is_empty() {
                             let mut injected = vec![ChatMessage::new(

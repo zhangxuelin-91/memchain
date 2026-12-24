@@ -48,9 +48,19 @@ export default function PluginsPanel({ page = false }: { page?: boolean }) {
   const [signal, setSignal] = useState<PageSignal>({ nonce: 0, kind: 'refresh' });
   const [addMenu, setAddMenu] = useState(false);
   const fire = (kind: PageSignal['kind'], mode?: AddMode) => {
-    setTab('plugins'); setAddMenu(false);
+    if (kind !== 'refresh') setTab('plugins'); setAddMenu(false);
     setSignal((v) => ({ nonce: v.nonce + 1, kind, mode }));
   };
+  useEffect(() => {
+    if (!addMenu) return;
+    const onDown = (e: PointerEvent) => {
+      if (!(e.target as Element).closest('.plug-add-wrap')) setAddMenu(false);
+    };
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') setAddMenu(false); };
+    document.addEventListener('pointerdown', onDown);
+    document.addEventListener('keydown', onKey);
+    return () => { document.removeEventListener('pointerdown', onDown); document.removeEventListener('keydown', onKey); };
+  }, [addMenu]);
   const body = offline ? (
     <div className="empty"><div className="ring-lg" />
       本地服务未连接<br />插件 / Skill / MCP 配置保存在本地服务里，连上本地服务后再管理

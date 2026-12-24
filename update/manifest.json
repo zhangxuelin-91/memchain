@@ -1,11 +1,11 @@
 {
-  "version": "0.3.81",
-  "packageUrl": "package-0.3.81.json",
-  "sha256": "189a36041b8e8ebbad4ee86096e4b489e4474ae427bbfd3e0bedb5a59147243f",
-  "notes": "去边缘白虚化/自绘下拉/去分割条",
+  "version": "0.3.82",
+  "packageUrl": "package-0.3.82.json",
+  "sha256": "16999ae3a415f9669167d0fc6ff1bc5885ac5b6a28faae879d3fa83efce9182a",
+  "notes": "全量审计修复",
   "installer": {
-    "version": "0.3.80",
-    "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.3.80/MemChain_0.3.80_x64-setup.exe",
-    "notes": "0.3.80 版本同步+磨砂玻璃不透明"
+    "version": "0.3.82",
+    "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.3.82/MemChain_0.3.82_x64-setup.exe",
+    "notes": "0.3.82 全量审计修复，全自动覆盖安装只需等待"
   }
 }

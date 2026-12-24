@@ -30,7 +30,7 @@ check('头像不连带打开面板', !sb.includes('applyPanel(true); setAvaMenu'
   && sb.includes('onClick={() => setAvaMenu((v) => !v)}'));
 check('图标栏64全高', css.includes('.rail-bar{flex:none;width:64px')
   && css.includes('#left{flex-direction:row}'));
-check('小屏抽屉只显面板', css.includes('#left.open .rail-bar{display:none}'));
+check('小屏抽屉保留图标栏入口', css.includes('#left.open .rail-bar{display:flex}'));
 check('拖宽存面板宽', app.includes('v - 64') && app.includes('Math.max(264'));
 console.log(`\n${pass}/${pass + fail} passed`);
 process.exit(fail ? 1 : 0);

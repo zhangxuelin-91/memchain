@@ -173,11 +173,11 @@ check('剪贴板挑 Groq/Gemini key',
   free.extractApiKey('gsk_1234567890abcdefghij', 'groq') === 'gsk_1234567890abcdefghij'
   && free.extractApiKey('key: AIzaSyA1234567890abcdefghijklmnopqrstu', 'google')
     === 'AIzaSyA1234567890abcdefghijklmnopqrstu');
-check('硅基流动 sk- 识别且不误认 sk-or',
+check('硅基流动 sk- 识别且不拿别家 key 填',
   free.extractApiKey('sk-1234567890abcdefghijklmnopqrstuv', 'siliconflow')
     === 'sk-1234567890abcdefghijklmnopqrstuv'
   && free.extractApiKey('sk-or-v1-abc123XYZ_456def789ghi', 'siliconflow')
-    === 'sk-or-v1-abc123XYZ_456def789ghi');
+    === null);
 check('无固定前缀单 token 兜底（Cloudflare）',
   free.extractApiKey('  Ab1Cd2Ef3Gh4Ij5Kl6Mn7Op8Qr9St0Uv  ', 'cloudflare-workers-ai')
     === 'Ab1Cd2Ef3Gh4Ij5Kl6Mn7Op8Qr9St0Uv');

@@ -6,17 +6,17 @@
  * 背景加一层极淡的黑白环境光晕，玻璃才有东西可透、可折射。 */
 
 :root{
-  --glass:color-mix(in srgb,var(--panel) 92%,transparent);
-  --glass-strong:color-mix(in srgb,var(--panel) 97%,transparent);
-  --glass-chip:color-mix(in srgb,var(--panel) 88%,transparent);
+  --glass:var(--panel);
+  --glass-strong:var(--panel);
+  --glass-chip:color-mix(in srgb,var(--panel) 92%,var(--ink) 8%);
   --glass-line:color-mix(in srgb,var(--ink) 10%,transparent);
   --glass-hi:color-mix(in srgb,#fff 65%,transparent);
   --glass-shadow:0 18px 50px rgba(16,16,19,.16),0 4px 14px rgba(16,16,19,.08);
 }
 html[data-theme="dark"]{
-  --glass:color-mix(in srgb,var(--panel) 90%,transparent);
-  --glass-strong:color-mix(in srgb,var(--panel) 96%,transparent);
-  --glass-chip:color-mix(in srgb,var(--panel) 86%,transparent);
+  --glass:var(--panel);
+  --glass-strong:var(--panel);
+  --glass-chip:color-mix(in srgb,var(--panel) 90%,#fff 10%);
   --glass-line:color-mix(in srgb,#fff 12%,transparent);
   --glass-hi:color-mix(in srgb,#fff 16%,transparent);
   --glass-shadow:0 18px 50px rgba(0,0,0,.55),0 4px 14px rgba(0,0,0,.4);
@@ -359,3 +359,15 @@ html[data-theme="dark"] header{background:linear-gradient(160deg,
 .mc-opt.sel.active{background:var(--ink)}
 .mc-opt:disabled{opacity:.4;cursor:not-allowed}
 .mc-opt-empty{padding:10px 11px;font-size:13px;color:var(--muted)}
+
+/* 0.3.82 全量审计修复 */
+.sessrow.active{box-shadow:inset 3px 0 0 var(--ink),inset 0 1px 0 var(--glass-hi);font-weight:650}
+.tabs button.sel{background:var(--ink);color:var(--on-accent);box-shadow:none}
+.right-page,.right-scroll,#left .scroll,.left-panel .scroll{-webkit-mask-image:none;mask-image:none}
+#stream{-webkit-mask-image:linear-gradient(to bottom,transparent 0,#000 18px,#000 calc(100% - 18px),transparent 100%);mask-image:linear-gradient(to bottom,transparent 0,#000 18px,#000 calc(100% - 18px),transparent 100%)}
+header{border-bottom:none}#left{border-right:none}#right{border-left:none}
+.userbar{border-top:none}
+body.mc-tauri #graphBar{padding-right:96px}
+.graph-composer .mc-select{flex:0 0 132px}
+@media(max-width:720px){#left.open .rail-bar{display:flex}}
+@media(max-width:1080px){main[data-drawer="right"] #right{display:flex;top:82px;right:12px;bottom:12px;overflow:hidden}}

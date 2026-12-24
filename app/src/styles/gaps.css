@@ -171,9 +171,9 @@ main>.resize-h{z-index:31}
   .logo .name{font-size:17px}
 }
 @media (max-width:1080px){
-  main[data-drawer="right"] #right{display:block;position:fixed;right:0;top:60px;
-    bottom:0;width:min(340px,88vw);z-index:40;box-shadow:var(--shadow);
-    background:var(--panel);overflow-y:auto}
+  main[data-drawer="right"] #right{display:flex;position:fixed;right:12px;top:82px;
+    bottom:12px;width:min(340px,88vw);z-index:40;box-shadow:var(--shadow);
+    background:var(--panel);overflow:hidden}
 }
 @media (min-width:1081px){#memBtn{display:none!important}}
 @media (min-width:721px){#menuBtn{display:none!important}}

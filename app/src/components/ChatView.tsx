@@ -259,7 +259,7 @@ export default function ChatView({ messages, ctx, typing = false, onMessageActio
           <div
             className="turn-ticks"
             style={turns.length > 28
-              ? { height: 'min(62vh, 560px)', justifyContent: 'space-between' }
+              ? { height: 'min(62vh, 560px)', justifyContent: 'space-between', gap: Math.max(2, Math.min(13, (560 - turns.length * 2) / Math.max(1, turns.length - 1))) }
               : undefined}
           >
             {turns.map((t) => (

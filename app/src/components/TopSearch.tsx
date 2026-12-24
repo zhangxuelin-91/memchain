@@ -59,7 +59,7 @@ export default function TopSearch({ sessions, activeId, online, onOpen }: {
     if (!q || scopeUnknown) { seqRef.current++; setHits([]); setBusy(false); setError(null); return; }
     if (!online) {
       setError('本地服务未连接，搜索要连上本地服务才能用');
-      setHits([]);
+      setHits([]); setBusy(false);
       return;
     }
     setBusy(true);
@@ -141,7 +141,7 @@ export default function TopSearch({ sessions, activeId, online, onOpen }: {
               className="ts-input" role="combobox" aria-expanded="true"
               aria-label="搜索记忆（TAG+RAG）"
               placeholder="问一句话搜记忆，或 id:对话id 只搜某个对话…"
-              onChange={(e) => setQuery(e.target.value)}
+              onChange={(e) => { setQuery(e.target.value); setCursor(0); }}
               onKeyDown={onInputKey}
             />
             {busy && <span className="ts-spin" aria-label="搜索中" />}

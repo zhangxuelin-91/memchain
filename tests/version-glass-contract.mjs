@@ -25,9 +25,8 @@ check('前端 health 显示取 version/codeVersion 高者',
 const glass = read('app/src/styles/glass.css');
 const pct = (name) => [...glass.matchAll(new RegExp(`--${name}:color-mix\\(in srgb,var\\(--panel\\) (\\d+)%`, 'g'))]
   .map((m) => Number(m[1]));
-check('玻璃近实底不透明(昼夜)', pct('glass').every((v) => v >= 90)
-  && pct('glass-strong').every((v) => v >= 96)
-  && pct('glass-chip').every((v) => v >= 86));
+check('玻璃实底不透明(昼夜)', glass.includes('--glass:var(--panel)')
+  && glass.includes('--glass-strong:var(--panel)'));
 const search = read('app/src/styles/search-plugins.css');
 const drop = search.match(/\.ts-drop\{[^}]*var\(--panel\) (\d+)%/)[1];
 const bar = search.match(/\.ts-bar\{[^}]*var\(--panel\) (\d+)%/)[1];

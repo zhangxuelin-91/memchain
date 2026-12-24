@@ -38,13 +38,13 @@ export default function McSelect(p: Props) {
     const el = btnRef.current;
     if (!el) return;
     const r = el.getBoundingClientRect();
-    const w = Math.max(r.width, 190);
+    const w = Math.min(320, Math.max(r.width, 190), window.innerWidth - 16);
     const left = Math.min(Math.max(8, r.left), window.innerWidth - w - 8);
     const below = window.innerHeight - r.bottom;
     const up = below < 250 && r.top > below;
     setPos(up
-      ? { left, width: w, bottom: window.innerHeight - r.top + 6, maxHeight: Math.min(320, r.top - 16) }
-      : { left, width: w, top: r.bottom + 6, maxHeight: Math.min(320, below - 16) });
+      ? { left, width: w, bottom: window.innerHeight - r.top + 6, maxHeight: Math.max(120, Math.min(320, r.top - 16)) }
+      : { left, width: w, top: r.bottom + 6, maxHeight: Math.max(120, Math.min(320, below - 16)) });
   }, []);
 
   const toggle = () => {

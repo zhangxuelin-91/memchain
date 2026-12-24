@@ -260,6 +260,13 @@ pub fn execute_multi_with_progress(
         }
     }
     let subs: Vec<&Slot> = slots.iter().skip(1).filter_map(|s| s.as_ref()).collect();
+    // auto 按任务选：多方向/多部分可并行拆的走分方向，其余商讨（此前 auto 恒商讨、Split 不可达）
+    let auto_mode;
+    let mode = if mode == "auto" {
+        let split_kw = ["分别", "分方向", "多个方面", "从不同角度", "并行", "各负责", "拆成", "分工"];
+        auto_mode = if split_kw.iter().any(|k| task.contains(k)) { "split" } else { "discuss" };
+        auto_mode
+    } else { mode };
     let (mode, _plan) = plan_multi(slots, mode);
 
     let call = |slot: &Slot, agent: &str, phase: &str, system: &str, user: &str| {

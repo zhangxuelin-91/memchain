@@ -1065,9 +1065,9 @@ export default function App() {
             onClick={() => setDrawer(null)}
           />
         )}
-        <div className="resize-h resize-h-l" style={{ left: 'calc(var(--lw, 336px) - 4px)' }}
+        <div className="resize-h resize-h-l" style={{ left: 'calc(var(--lw, 336px) + 8px)' }}
           onMouseDown={startColResize('l')} title="拖动调整左栏宽度" />
-        {s.panel !== 'plugins' && s.panel !== 'team' && (<div className="resize-h resize-h-r" style={{ right: 'calc(var(--rw, 330px) - 4px)' }}
+        {s.panel !== 'plugins' && s.panel !== 'team' && (<div className="resize-h resize-h-r" style={{ right: 'calc(var(--rw, 330px) + 8px)' }}
           onMouseDown={startColResize('r')} title="拖动调整右栏宽度" />)}
         <Sidebar
           sessions={s.sessions}

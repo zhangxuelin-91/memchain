@@ -1417,6 +1417,14 @@ export const useAppStore = create<AppState>()((set, get) => {
       const existing = uniq
         .map((id) => shareGroupOf(get().shareGroups, get().sessions, id))
         .find((g) => !!g);
+      // 整棵树组只认当前子树：外部对话并入会假共享（界面像加入、检索不到），明确拦截
+      if (existing?.kind === 'tree' && existing.rootId) {
+        const tree = new Set(subtreeIds(get().sessions, existing.rootId));
+        if (uniq.some((id) => !tree.has(id))) {
+          showNotice('整棵树共享组不能并入树外对话：先解除整棵树共享，或只选树内对话再 Ctrl+G');
+          return null;
+        }
+      }
       const members = existing
         ? [...new Set([...existing.members,
           ...(existing.kind === 'tree' && existing.rootId
