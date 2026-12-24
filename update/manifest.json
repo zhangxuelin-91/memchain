@@ -2,11 +2,11 @@
   "version": "0.4.8",
   "packageUrl": "package-0.4.8.json",
   "sha256": "ea47b9cb179960c4ceb86702ed6188faa0bc55a9c5ac5d9c96b6c4e1dd7dbe36",
-  "notes": "0.4.8 记忆团队",
+  "notes": "0.4.8 团队记忆幂等SLC注入",
   "installer": {
     "version": "0.4.8",
     "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.4.8/MemChain_0.4.8_x64-setup.exe",
-    "notes": "0.4.8 记忆团队",
+    "notes": "0.4.8 团队记忆幂等/SLC注入（含core需装新版）",
     "sha256": "9be6399c62881a888ce83b173361094e69e5304def8e8f72d6d115f7169b3c99",
     "size": 34174514
   }
