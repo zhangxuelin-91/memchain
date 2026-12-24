@@ -5,7 +5,8 @@
   "notes": "0.4.3 团队局域网发现记忆三层",
   "installer": {
     "version": "0.4.3",
-    "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.4.3/MemChain_0.4.3_x64-setup.exe",
-    "notes": "0.4.3 团队局域网发现/记忆三层（含core需装新版）"
+    "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.4.3/忆链 MemChain_0.4.3_x64-setup.exe",
+    "sha256": "9097e63cebbc8d10825c57164f69ddd543e7dd19c49da69e2238d3bbbd8b9a5e",
+    "notes": "0.4.3 团队发现记忆"
   }
 }
