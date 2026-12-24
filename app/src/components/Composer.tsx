@@ -718,6 +718,7 @@ export default function Composer(p: ComposerProps) {
       <GoalPlanBar
         sessionId={p.sessionId} goal={p.goal} goalAuto={p.goalAuto}
         userTexts={p.userTexts ?? []} onSetGoal={p.onSetGoal}
+        onDispatch={(task) => void p.onSend?.(task, [])}
       />
       {planOn && (
         <div className="goalbar has-goal">

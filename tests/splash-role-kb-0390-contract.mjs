@@ -1,0 +1,33 @@
+// 0.3.90 开屏粒子/M慢旋、首界面兴趣+角色、知识库实时更新、控制台修复契约
+import { readFileSync, existsSync } from 'node:fs';
+let pass = 0, fail = 0;
+const ok = (c, name) => { if (c) { pass++; } else { fail++; console.log('FAIL', name); } };
+const read = (p) => readFileSync(new URL(`../${p}`, import.meta.url), 'utf8');
+
+const splash = read('app/src/components/Splash.tsx');
+ok(splash.includes('splash-canvas') && splash.includes('requestAnimationFrame'), '开屏粒子画布');
+ok(splash.includes('leaveRef') && splash.includes('扩散'), '粒子聚合后扩散');
+const css = read('app/src/styles/splash.css');
+ok(css.includes('splash-spin 14s') && css.includes('splash-orbit 14s'), 'M慢旋带动轨道同速');
+ok(css.includes('prefers-reduced-motion'), '开屏尊重减少动画');
+const app = read('app/src/App.tsx');
+ok(app.includes('<Splash') && app.includes('1400') && app.includes('4500'), '开屏绑定加载+兜底');
+ok(app.includes('<FirstRun') && app.includes('knowledgeSync'), '首界面+启动同步知识库');
+const picker = read('app/src/components/DomainPicker.tsx');
+ok(picker.includes('第一步 · 兴趣爱好') && picker.includes('第二步 · 选一个角色'), '首界面两步选择');
+const domains = read('app/src/lib/domains.ts');
+ok((domains.match(/id: '/g) || []).length >= 32, '领域12+角色21目录');
+const kb = JSON.parse(read('update/knowledge-pack.json'));
+ok(kb.entries.length >= 12 && kb.version, '在线知识包存在');
+ok(existsSync(new URL('../crates/memchain-knowledge/src/entries_c.rs', import.meta.url)), '知识条目扩充entries_c');
+const routes = read('memchain-core/src/routes.rs');
+ok(routes.includes('handle_knowledge_sync') && routes.includes('gh-proxy.com'), '知识包镜像同步');
+ok(routes.includes('role_block'), '角色注入聊天/多智能体');
+const console_ = read('app/src/components/ChainConsole.tsx');
+ok(console_.includes('barycenter 排序必须落到 kids'), '控制台排序生效');
+ok(console_.includes('高亮口径与展示树一致'), '控制台高亮口径');
+ok(console_.includes('可读下限 0.5'), '控制台Fit可读下限');
+ok(console_.includes('普通滚轮/触控板双指：平移画布'), '控制台滚轮平移');
+ok(!console_.includes("'#5fbfa8'"), '交叉边去青绿');
+console.log(`splash-role-kb-0390: ${pass}/${pass + fail}`);
+process.exit(fail ? 1 : 0);

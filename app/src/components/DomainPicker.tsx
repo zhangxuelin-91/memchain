@@ -1,7 +1,7 @@
 // 领域选择：首次进入引导（选 2 个）+ 设置→通用里改选共用。
 // 黑白线性风，无彩色图标；选满 2 个后其余禁用，点已选取消。
 import { useState } from 'react';
-import { DOMAINS, MAX_DOMAINS } from '../lib/domains';
+import { DOMAINS, MAX_DOMAINS, ROLES } from '../lib/domains';
 
 export function DomainGrid(p: {
   value: string[];
@@ -68,4 +68,33 @@ export default function DomainOnboarding(p: {
       </div>
     </div>
   );
+}
+
+export function RoleGrid(p:{value:string|null;onChange:(id:string)=>void}){
+  return <div className="role-grid" role="group" aria-label="选择角色">
+    {ROLES.map(r=><button key={r.id} type="button" aria-pressed={p.value===r.id}
+      className={`role-card${p.value===r.id?' on':''}`} onClick={()=>p.onChange(r.id)}>
+      <span className="role-name">{r.name}{p.value===r.id?' ✓':''}</span>
+      <span className="role-desc">{r.desc}</span></button>)}
+  </div>;
+}
+/** 第一界面：全屏选兴趣爱好（领域）+ 角色，专用知识库随之启用 */
+export function FirstRun(p:{onDone:(ids:string[],role:string|null)=>void}){
+  const [picked,setPicked]=useState<string[]>([]);
+  const [role,setRole]=useState<string|null>(null);
+  const pickRole=(id:string)=>{setRole(id);const r=ROLES.find(x=>x.id===id);if(r&&r.domains.length)setPicked(r.domains.slice(0,2));};
+  return <div className="first-run" role="dialog" aria-modal="true" aria-label="选择兴趣与角色">
+    <div className="first-run-in">
+      <h1>你对什么感兴趣？</h1>
+      <p className="fr-sub">选 2 个兴趣方向，再挑一个角色。忆链会启用对应的专用知识库进入推理链，知识库可实时更新；之后随时能在设置 → 通用里改。</p>
+      <div className="fr-step">第一步 · 兴趣爱好（选 2 个）</div>
+      <DomainGrid value={picked} onChange={setPicked}/>
+      <div className="fr-step">第二步 · 选一个角色</div>
+      <RoleGrid value={role} onChange={pickRole}/>
+      <div className="fr-actions">
+        <button type="button" className="btn btn-line" onClick={()=>p.onDone([],null)}>先跳过</button>
+        <button type="button" className="btn btn-black" disabled={!picked.length&&!role}
+          onClick={()=>p.onDone(picked,role)}>开始使用{picked.length?`（${picked.length}/2）`:''}</button>
+      </div>
+    </div></div>;
 }

@@ -55,8 +55,19 @@ function MessageImage({ image }: { image: ImageAttachmentRef }) {
 }
 
 /** 消息正文：Markdown 渲染，【附件/引用】块折叠收起（点开看全文） */
-function MessageBody({ text }: { text: string }) {
-  const { head, folds } = splitMessageBlocks(text);
+interface AskQ { q: string; options: string[] }
+function parseAsk(text: string): { clean: string; asks: AskQ[] } {
+  const m = text.match(/```ask\s*([\s\S]*?)```/);
+  if (!m) return { clean: text, asks: [] };
+  try {
+    const d = JSON.parse(m[1]) as { questions?: AskQ[] };
+    const asks = (d.questions ?? []).filter((x) => x.q && x.options?.length).slice(0, 3);
+    return { clean: text.replace(m[0], '').trim(), asks };
+  } catch { return { clean: text, asks: [] }; }
+}
+function MessageBody({ text, onAsk }: { text: string; onAsk?: (a: string) => void }) {
+  const { clean, asks } = parseAsk(text);
+  const { head, folds } = splitMessageBlocks(clean);
   const { text: headText, images } = extractImageAttachments(head);
   return (
     <div className="body">
@@ -67,6 +78,17 @@ function MessageBody({ text }: { text: string }) {
           <summary>{f.title}</summary>
           <Markdown text={f.body} />
         </details>
+      ))}
+      {asks.map((a, i) => (
+        <div className="ask-card" key={i}>
+          <b>{a.q}</b>
+          <div className="ask-opts">
+            {a.options.map((o) => (
+              <button key={o} type="button" className="ask-opt"
+                onClick={() => onAsk?.(`${a.q} —— 我选：${o}`)}>{o}</button>
+            ))}
+          </div>
+        </div>
       ))}
     </div>
   );
@@ -87,9 +109,10 @@ export interface ChatViewProps {
   ctx?: { l1: number; l2: number; l3: number; label: string };
   typing?: boolean;
   onMessageAction?: (index: number, action: 'copy' | 'retry' | 'edit' | 'export') => void;
+  onAsk?: (answer: string) => void;
 }
 
-export default function ChatView({ messages, ctx, typing = false, onMessageAction }: ChatViewProps) {
+export default function ChatView({ messages, ctx, typing = false, onMessageAction, onAsk }: ChatViewProps) {
   const pct = (v: number) => `${Math.max(0, Math.min(1, v)) * 100}%`;
   const [showCount, setShowCount] = useState(120);
   const streamRef = useRef<HTMLDivElement>(null);
@@ -221,7 +244,7 @@ export default function ChatView({ messages, ctx, typing = false, onMessageActio
             return (
             <div key={i} data-msg-index={i} className={`msg${m.role === 'user' ? ' user' : ''}`}>
               {m.text
-                ? <MessageBody text={m.text} />
+                ? <MessageBody text={m.text} onAsk={m.role === 'assistant' ? onAsk : undefined} />
                 : <div className="typing"><i /><i /><i /></div>}
               {onMessageAction && m.text && (
                 <div className="msg-actions">

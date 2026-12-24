@@ -366,8 +366,8 @@ const CARD_H = 58;
 const PILL_W = 136;
 const PILL_H = 30;
 const PILL_PITCH = {
-  lr: { main: PILL_W + 76, cross: PILL_H + 18 },
-  tb: { main: PILL_H + 54, cross: PILL_W + 20 },
+  lr: { main: PILL_W + 48, cross: PILL_H + 12 },
+  tb: { main: PILL_H + 34, cross: PILL_W + 8 },
 } as const;
 /** 主轴层距（卡片 + 连线区）/ 交叉轴槽距（卡片 + 等距间隔） */
 const PITCH = {
@@ -609,6 +609,11 @@ function layoutDagre(
     }
     if (signature() === before) break;
   }
+  // barycenter 排序必须落到 kids 顺序，assign 才读得到（此前算了不用）
+  for (const arr of kids.values()) {
+    arr.sort((a, b) => (pos.get(a.id) ?? 0) - (pos.get(b.id) ?? 0));
+  }
+  roots.sort((a, b) => (pos.get(a.id) ?? 0) - (pos.get(b.id) ?? 0));
   // 坐标：子树跨度分层树（父居中于子跨度），不再同层等距居中
   // 把树形抹平；rank 决定主轴层，叶子槽位决定交叉轴。
   const spanMemo = new Map<string, number>();
@@ -682,7 +687,7 @@ interface EdgeSpec { id: string; d: string; onPath: boolean; dim: boolean; color
 
 /** 连线层 + 层级参考线：与卡片同坐标系，memo 后平移缩放不重绘 */
 const EdgeLayer = memo(function EdgeLayer({ edges, bounds, dir, maxDepth, guides: showGuides = true }: {
-  edges: EdgeSpec[]; bounds: { w: number; h: number };
+  edges: EdgeSpec[]; bounds: { w: number; h: number; minX?: number; minY?: number };
   dir: 'lr' | 'tb'; maxDepth: number; guides?: boolean;
 }) {
   const pitch = PITCH[dir];
@@ -693,7 +698,8 @@ const EdgeLayer = memo(function EdgeLayer({ edges, bounds, dir, maxDepth, guides
   return (
     <svg
       className="tree-edges" width={bounds.w} height={bounds.h}
-      viewBox={`0 0 ${bounds.w} ${bounds.h}`} aria-hidden="true"
+      style={{ left: bounds.minX ?? 0, top: bounds.minY ?? 0 }}
+      viewBox={`${bounds.minX ?? 0} ${bounds.minY ?? 0} ${bounds.w} ${bounds.h}`} aria-hidden="true"
     >
       {showGuides && guides.map(({ depth, main }) => (
         <g key={depth} className="tree-guide">
@@ -843,7 +849,7 @@ export function GraphCanvas({
       : layoutTree(nodes, dir, collapsed)),
     [nodes, layoutMode, dir, collapsed]);
   // 节点可拖拽移动：偏移按会话存本机，拖父节点整棵子树跟随
-  const posKey = `memchain.node-pos.${sessionId || 'default'}`;
+  const posKey = `memchain.node-pos.${sessionId || 'default'}.${layoutMode}`;
   const loadOffsets = (): Record<string, XY> => {
     try {
       const raw = JSON.parse(localStorage.getItem(posKey) || '{}') as Record<string, unknown>;
@@ -877,14 +883,22 @@ export function GraphCanvas({
       placed.set(n.id, { ...q, x: q.x + a.x, y: q.y + a.y, cx: q.cx + a.x, cy: q.cy + a.y });
     }
     // 不归一化：拖向左/上时节点跟手（世界坐标可为负，画布可平移）
+    let minX = 0; let minY = 0;
     let maxX = layout.bounds.w; let maxY = layout.bounds.h;
     for (const q of placed.values()) {
+      minX = Math.min(minX, q.x); minY = Math.min(minY, q.y);
       maxX = Math.max(maxX, q.x + nodeW); maxY = Math.max(maxY, q.y + nodeH);
     }
-    return { placed, bounds: { w: maxX, h: maxY } };
+    return { placed, bounds: { w: maxX - minX, h: maxY - minY, minX, minY } };
   }, [layout, offsets, nodeW, nodeH]);
   const tagOf = useMemo(() => tagIndexMap(nodes), [nodes]);
-  const path = useMemo(() => ancestorSet(nodes, selectedId), [nodes, selectedId]);
+  // 高亮口径与展示树一致（虚拟分支时原始父链会整图变灰/断边）
+  const path = useMemo(() => {
+    const out = new Set<string>();
+    let cur: string | null | undefined = selectedId;
+    while (cur && !out.has(cur)) { out.add(cur); cur = layout.treeParent.get(cur); }
+    return out;
+  }, [layout, selectedId]);
 
   // ---- 视图动画（Fit/按钮缩放/定位选中项共用，手动操作即取消） ----
   const animRef = useRef(0);
@@ -916,12 +930,15 @@ export function GraphCanvas({
     const { bounds } = eff;
     if (!w || !h || !bounds.w) return { x: 0, y: 0, k: 1 };
     const padX = 64; const padTop = 76; const padBottom = 44;
-    const k = Math.max(0.12, Math.min(1.05,
+    // 可读下限 0.5：节点再多也不缩成看不清，超出部分平移查看
+    const k = Math.max(0.5, Math.min(1.05,
       (w - padX * 2) / bounds.w, (h - padTop - padBottom) / bounds.h));
+    const minX = (bounds as { minX?: number }).minX ?? 0;
+    const minY = (bounds as { minY?: number }).minY ?? 0;
     return {
       k,
-      x: (w - bounds.w * k) / 2,
-      y: padTop + (h - padTop - padBottom - bounds.h * k) / 2,
+      x: (w - bounds.w * k) / 2 - minX * k,
+      y: padTop + Math.max(0, (h - padTop - padBottom - bounds.h * k) / 2) - minY * k,
     };
   };
   const fitRef = useRef(fitTarget);
@@ -1026,11 +1043,15 @@ export function GraphCanvas({
       cancelAnim();
       markManual();
       const rect = el.getBoundingClientRect();
-      // Ctrl/Cmd+滚轮：以指针为中心缩放（石堆口径，步进更跟手）；
-      // 普通滚轮同样缩放。preventDefault 拦住浏览器整页缩放。
-      const step = (e.ctrlKey || e.metaKey) ? 0.0035 : 0.0016;
-      zoomAt(e.clientX - rect.left, e.clientY - rect.top,
-        Math.exp(-e.deltaY * step));
+      const unit = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? el.clientHeight : 1;
+      if (e.ctrlKey || e.metaKey) {
+        // Ctrl/Cmd+滚轮：以指针为中心缩放（石堆口径）
+        zoomAt(e.clientX - rect.left, e.clientY - rect.top,
+          Math.exp(-e.deltaY * unit * 0.0035));
+      } else {
+        // 普通滚轮/触控板双指：平移画布
+        setView((v) => ({ ...v, x: v.x - e.deltaX * unit, y: v.y - e.deltaY * unit }));
+      }
     };
     el.addEventListener('wheel', onWheel, { passive: false });
     return () => el.removeEventListener('wheel', onWheel);
@@ -1098,10 +1119,8 @@ export function GraphCanvas({
       (d as { ly?: number }).ly = e.clientY;
       setOffsets((prev) => {
         const cur = prev[nodeId] ?? { x: 0, y: 0 };
-        const next = { ...prev, [nodeId]: {
+        return { ...prev, [nodeId]: {
           x: cur.x + (e.clientX - lx) / k, y: cur.y + (e.clientY - ly) / k } };
-        try { localStorage.setItem(posKey, JSON.stringify(next)); } catch { /* 忽略 */ }
-        return next;
       });
       return;
     }
@@ -1112,6 +1131,12 @@ export function GraphCanvas({
     pointersRef.current.delete(e.pointerId);
     if (!d) return;
     if (pointersRef.current.size === 0) {
+      if (d.moved && d.nodeId) {
+        setOffsets((prev) => {
+          try { localStorage.setItem(posKey, JSON.stringify(prev)); } catch { /* 忽略 */ }
+          return prev;
+        });
+      }
       if (!d.moved && d.nodeId) onSelect?.(d.nodeId, { shift: e.shiftKey });
       dragRef.current = null;
     } else if (d.pinch) {
@@ -1173,7 +1198,7 @@ export function GraphCanvas({
   const renderedIds = useMemo(
     () => new Set(rendered.map((n) => n.id)),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [layout, replayVisibleIds, viewRect?.x0, viewRect?.y0, viewRect?.x1, viewRect?.y1]);
+    [layout, eff, replayVisibleIds, viewRect?.x0, viewRect?.y0, viewRect?.x1, viewRect?.y1]);
   const edges = useMemo<EdgeSpec[]>(() => {
     const out: EdgeSpec[] = [];
     for (const n of layout.visible) {
@@ -1222,7 +1247,7 @@ export function GraphCanvas({
     if (isDagre) {
       const byKey = new Map<string, string[]>();
       for (const n of layout.visible) {
-        for (const k of [...n.tags, ...n.keys]) {
+        for (const k of [...new Set([...n.tags, ...n.keys])]) {
           const key = k.trim().toLowerCase();
           if (key.length < 2) continue;
           byKey.set(key, [...(byKey.get(key) ?? []), n.id]);
@@ -1236,6 +1261,7 @@ export function GraphCanvas({
         for (let i = 0; i < ids.length && crossCount < 400; i++) {
           for (let j = i + 1; j < ids.length && crossCount < 400; j++) {
             const [u, v] = [ids[i], ids[j]];
+            if (u === v) continue;
             const pair = u < v ? `${u}|${v}` : `${v}|${u}`;
             if (seenPair.has(pair)) continue;
             if (layout.treeParent.get(u) === v
@@ -1250,9 +1276,9 @@ export function GraphCanvas({
             const b = eff.placed.get(v)!;
             out.push({
               id: `cross-${pair}`, cross: true,
-              d: `M${a.cx},${a.cy} L${b.cx},${b.cy}`,
+              d: `M${a.cx},${a.cy} Q${(a.cx + b.cx) / 2},${Math.min(a.cy, b.cy) - 26} ${b.cx},${b.cy}`,
               onPath: path.has(u) && path.has(v),
-              color: '#5fbfa8', width: 0.7,
+              color: 'var(--muted)', width: 0.7,
               dim: !!selectedId && !(path.has(u) && path.has(v)),
             });
             crossCount++;
@@ -1321,7 +1347,7 @@ export function GraphCanvas({
             onClick={() => saveOffsets({})}>复位节点</button>
         )}
         <span className="graph-hint">
-          拖节点移动子树 · 拖空白平移 · Ctrl+滚轮缩放 · 点节点看祖先链 · Shift+点击多选 · 双击折叠/展开
+          拖节点移动子树 · 滚轮平移 · Ctrl+滚轮缩放 · 点节点看祖先链 · Shift+点击多选 · 双击折叠/展开
         </span>
       </div>
       <div

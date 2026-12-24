@@ -725,6 +725,7 @@ export async function chatStream(args: {
   useMemory?: boolean;
   /** 使用领域 id（知识库检索注入范围，最多 2 个） */
   domains?: string[];
+  role?: string;
   onDelta: (delta: string, full: string) => void;
   signal?: AbortSignal;
 }): Promise<string> {
@@ -740,6 +741,7 @@ export async function chatStream(args: {
           ? { effort: args.effort } : {}),
         ...(args.useMemory === false ? { useMemory: false } : {}),
         ...(args.domains?.length ? { domains: args.domains } : {}),
+        ...(args.role ? { role: args.role } : {}),
       }),
       signal: args.signal,
     });
@@ -1499,7 +1501,7 @@ export interface MultiResult {
  * 商讨按情况进行、不按轮数：durationMin 为商讨时长（分钟），
  * 到时或各方收敛（无新增分歧）提前停，主智能体汇总。 */
 export async function runMulti(args: {
-  slots: string[]; task: string; durationMin: number; signal?: AbortSignal;
+  slots: string[]; task: string; durationMin: number; signal?: AbortSignal; role?: string;
   /** 使用领域：知识库注入多智能体商讨推理链 */
   domains?: string[];
 }): Promise<MultiResult> {
@@ -1517,7 +1519,7 @@ export async function runMulti(args: {
         // 无停止信号时按商讨时长 + 汇总余量自管超时；
         // 带 signal 时停止权归调用方，不叠加计时
         timeoutMs: args.signal ? undefined : durationMin * 60_000 + 300_000,
-        body: JSON.stringify({ slots, task: args.task, durationMin, mode: 'auto', ...(args.domains?.length ? { domains: args.domains } : {}) }),
+        body: JSON.stringify({ slots, task: args.task, durationMin, mode: 'auto', ...(args.domains?.length ? { domains: args.domains } : {}), ...(args.role ? { role: args.role } : {}) }),
       });
       return { mode: str(d.mode), steps: d.steps ?? [], final: str(d.final) };
   };
@@ -1980,4 +1982,18 @@ export async function updateStatus(): Promise<{
       };
     })(),
   };
+}
+
+/** 知识库实时更新：从更新源拉最新知识包并落本机（core 校验后合并检索） */
+export interface KnowledgeSyncResult { ok: boolean; version?: string; entries?: number; added?: number; updatedAt?: string; hint?: string }
+export async function knowledgeSync(): Promise<KnowledgeSyncResult> {
+  const r = await fetch('/api/knowledge/sync', { method: 'POST', headers: headers({ method: 'POST' }), body: '{}' });
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok) return { ok: false, hint: d?.hint ?? `同步失败（${r.status}）` };
+  return d as KnowledgeSyncResult;
+}
+export async function knowledgeStatus(): Promise<{ version: string; entries: number; packEntries: number; updatedAt: string }> {
+  const r = await fetch('/api/knowledge/status', { headers: headers() });
+  if (!r.ok) throw new ApiError('知识库状态读取失败', r.status);
+  return r.json();
 }

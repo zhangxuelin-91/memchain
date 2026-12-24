@@ -60,7 +60,16 @@ const IMG_EXTS = ['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'svg', 'ico'];
 const extOf = (name: string) =>
   name.split('.').pop()?.toLowerCase() ?? '';
 
-interface Viewer { name: string; kind: 'image' | 'text' | 'frame'; src: string }
+interface Viewer { name: string; kind: 'image' | 'text' | 'frame' | 'doc' | 'video' | 'audio'; src: string; blob?: Blob }
+const DOC_EXTS = ['pdf','docx','xlsx','xls','pptx','csv','tsv','md','markdown'];
+const VIDEO_EXTS = ['mp4','webm','mov','m4v'];
+const AUDIO_EXTS = ['mp3','wav','m4a','ogg','flac'];
+// 多类型预览框架：omni-doc-viewer（GitHub 开源，MIT，客户端渲染
+// PDF/Word/Excel/PPT/CSV/MD，懒加载引擎）；视频/音频用原生播放器。
+async function loadDocViewer() {
+  const m = await import('omni-doc-viewer/react');
+  return m.DocViewer;
+}
 
 export function DeliverableCard({ file, onMention }: {
   file: Deliverable;
@@ -70,6 +79,14 @@ export function DeliverableCard({ file, onMention }: {
   const [menu, setMenu] = useState(false);
   const [busy, setBusy] = useState(false);
   const [viewer, setViewer] = useState<Viewer | null>(null);
+  const [DocViewer, setDocViewer] = useState<React.ComponentType<{ source: Blob; pagination?: boolean }> | null>(null);
+  useEffect(() => {
+    if (viewer?.kind === 'doc' && !DocViewer) {
+      loadDocViewer().then((c) => setDocViewer(() => c as never)).catch(() => {
+        s.showNotice('文档预览引擎加载失败，可下载到本机打开');
+      });
+    }
+  }, [viewer, DocViewer]); // eslint-disable-line react-hooks/exhaustive-deps
   const wrapRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -96,7 +113,16 @@ export function DeliverableCard({ file, onMention }: {
     try {
       const ext = extOf(file.name);
       if (way === 'view') {
-        if (IMG_EXTS.includes(ext)) {
+        if (DOC_EXTS.includes(ext)) {
+          const url = await api.readFileDataUrl(file.path);
+          const blob = await (await fetch(url)).blob();
+          setViewer({ name: file.name, kind: 'doc', src: url,
+            blob: new File([blob], file.name) });
+        } else if (VIDEO_EXTS.includes(ext)) {
+          setViewer({ name: file.name, kind: 'video', src: await api.readFileDataUrl(file.path) });
+        } else if (AUDIO_EXTS.includes(ext)) {
+          setViewer({ name: file.name, kind: 'audio', src: await api.readFileDataUrl(file.path) });
+        } else if (IMG_EXTS.includes(ext)) {
           setViewer({ name: file.name, kind: 'image',
             src: await api.readFileDataUrl(file.path) });
         } else if (ext === 'pdf' || ext === 'html' || ext === 'htm') {
@@ -180,6 +206,11 @@ export function DeliverableCard({ file, onMention }: {
           {viewer.kind === 'text' && (
             <pre className="file-preview">{viewer.src}</pre>
           )}
+          {viewer.kind === 'video' && <video className="preview-media" src={viewer.src} controls />}
+          {viewer.kind === 'audio' && <audio className="preview-media" src={viewer.src} controls />}
+          {viewer.kind === 'doc' && (DocViewer && viewer.blob
+            ? <div className="preview-doc"><DocViewer source={viewer.blob} pagination /></div>
+            : <p className="mp-intro">文档预览引擎加载中…</p>)}
         </div>
       )}
     </div>

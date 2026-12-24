@@ -63,7 +63,7 @@ body.mc-tauri header{padding-right:88px}
 #mcTraffic:hover .mc-dot span{opacity:1}
 .mc-dot.red{background:#ff5f57}
 .mc-dot.yellow{background:#febc2e}
-.mc-dot.max{background:var(--ink);color:var(--on-accent)}
+.mc-dot.max{background:#28c840}
 .mc-dot:active{filter:brightness(.88)}
 .mc-rsz{position:fixed;z-index:9999;display:none}
 body.mc-tauri .mc-rsz{display:block}

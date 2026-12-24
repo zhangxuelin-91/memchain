@@ -15,8 +15,9 @@ import type {
 } from '../lib/types';
 import { DEFAULT_PREFS } from '../lib/types';
 import { scrubVerbatimText } from '../lib/paths';
-import { sanitizeDomains } from '../lib/domains';
+import { roleById, sanitizeDomains } from '../lib/domains';
 import { isProjectDemand } from '../lib/goalPlan';
+import { askNotifyPermission, notifyDone } from '../lib/notify';
 import {
   fallbackOrder, loadFallbackSlots, loadHealth, recordHealth, shouldFailover,
 } from '../lib/freeModels';
@@ -36,6 +37,7 @@ const LS = {
   feedback: 'memchain-feedback',
   collapsed: 'memchain-collapsed',
   domains: 'memchain-domains',
+  role: 'memchain-role',
 };
 const lsGet = (k: string): string | null => {
   try { return localStorage.getItem(k); } catch { return null; }
@@ -238,6 +240,8 @@ export interface AppState {
   /** 是否已完成首次领域选择（跳过也算完成，不再弹引导） */
   domainsChosen: boolean;
   setDomains: (ids: string[]) => void;
+  role: string | null;
+  setRole: (id: string | null) => void;
   // 动作
   init: () => Promise<void>;
   /** 手动重新检测本地服务：原地探活+重拉，不刷新页面、不丢草稿 */
@@ -645,6 +649,13 @@ export const useAppStore = create<AppState>()((set, get) => {
       lsSet(LS.domains, JSON.stringify(clean));
       set({ domains: clean, domainsChosen: true });
     },
+    role: roleById(lsGet(LS.role))?.id ?? null,
+    setRole: (id) => {
+      const r = roleById(id);
+      lsSet(LS.role, r?.id ?? null);
+      set({ role: r?.id ?? null });
+      if (r && r.domains.length) get().setDomains(r.domains);
+    },
 
     showNotice,
     dismissNotice,
@@ -771,6 +782,7 @@ export const useAppStore = create<AppState>()((set, get) => {
     },
 
     sendMessage: (raw, attachments = []) => {
+      if (get().prefs.notifyDone) askNotifyPermission();
       const text = raw.trim();
       if (!text && attachments.length === 0) return Promise.resolve(false);
       const st = get();
@@ -904,7 +916,7 @@ export const useAppStore = create<AppState>()((set, get) => {
               const m = get().multi;
               const r = await api.runMulti({
                 slots: m.slots.filter(Boolean), task: sendText, durationMin: m.durationMin,
-                signal: abort.signal, domains: get().domains,
+                signal: abort.signal, domains: get().domains, role: get().role ?? undefined,
               });
               reply = [
                 ...r.steps.map((x) => `【${x.agent} · ${x.phase}】\n${x.text}`),
@@ -984,7 +996,7 @@ export const useAppStore = create<AppState>()((set, get) => {
                 reply = await api.chatStream({
                   slot: curSlot, sessionId: sid, messages: history, scope,
                   effort: get().effort, signal: abort.signal,
-                  domains: get().domains,
+                  domains: get().domains, role: get().role ?? undefined,
                   onDelta: (_d, full) => {
                     const now = Date.now();
                     if (now - lastFlush > 60) { lastFlush = now; flush(full); }
@@ -1057,6 +1069,10 @@ export const useAppStore = create<AppState>()((set, get) => {
               reply = '（模型没有返回内容，检查模型配置后重试）';
             }
             flush(reply);
+          }
+          if (get().prefs.notifyDone && reply.trim() && !reply.startsWith('调用失败')) {
+            notifyDone('忆链已完成', reply.replace(/\s+/g, ' ').slice(0, 100));
+            showNotice('已完成 ✓');
           }
           await api.postMessage(sid, 'assistant', reply, replyMeta)
             .catch((e) => showNotice(`回复没能落库：${errText(e)}`));

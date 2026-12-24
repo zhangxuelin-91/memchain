@@ -16,6 +16,7 @@ import './styles/panels.css';
 import './styles/gaps.css';
 import './styles/search-plugins.css';
 import './styles/glass.css'; // 0.3.64 磨砂液态玻璃（最后叠加）
+import './styles/splash.css'; // 0.3.90 开屏+首界面
 
 class ErrorBoundary extends Component<{ children: ReactNode }, { err: string }> {
   state = { err: '' };

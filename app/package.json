@@ -1,7 +1,7 @@
 {
   "name": "memchain-app",
   "private": true,
-  "version": "0.3.89",
+  "version": "0.3.90",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -9,6 +9,7 @@
     "typecheck": "tsc -b"
   },
   "dependencies": {
+    "omni-doc-viewer": "^0.3.0",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",
     "zustand": "^5.1.1"

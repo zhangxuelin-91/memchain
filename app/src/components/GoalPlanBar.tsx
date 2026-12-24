@@ -18,13 +18,14 @@ function saveMap(key: string, map: Record<string, unknown>) {
   try { localStorage.setItem(key, JSON.stringify(map)); } catch { /* 存不了不挡 */ }
 }
 
-export default function GoalPlanBar({ sessionId, goal, goalAuto, userTexts, onSetGoal }: {
+export default function GoalPlanBar({ sessionId, goal, goalAuto, userTexts, onSetGoal, onDispatch }: {
   sessionId?: string | null;
   goal?: string;
   goalAuto?: boolean;
   /** 本对话用户消息（判断是否项目型需求、按需求拆任务） */
   userTexts: string[];
   onSetGoal?: () => void;
+  onDispatch?: (task: string) => void;
 }) {
   const demand = useMemo(() => findProjectDemand(userTexts), [userTexts]);
   // 没目标、或目标不是项目型需求派生的普通问答：不出现目标条
@@ -103,6 +104,11 @@ export default function GoalPlanBar({ sessionId, goal, goalAuto, userTexts, onSe
                     <small>{t.detail}</small>
                   </span>
                 </label>
+                {!isDone && onDispatch && (
+                  <button type="button" className="chip-btn goalplan-run"
+                    title="把这个任务派给 Agent 执行"
+                    onClick={() => onDispatch(`请执行任务流第 ${i + 1} 步：${t.title}。${t.detail}（最终目标：${goal}）`)}>执行</button>
+                )}
               </li>
             );
           })}

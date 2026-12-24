@@ -1,11 +1,11 @@
 {
-  "version": "0.3.89",
-  "packageUrl": "package-0.3.89.json",
-  "sha256": "844ef0a80eef6410b5c7f29321e679f5d6641453d26171000d64a8b5a0d6b2bd",
-  "notes": "Skill全盘检索真找到 推理等级右侧显示 模型下拉大众审美",
+  "version": "0.3.90",
+  "packageUrl": "package-0.3.90.json",
+  "sha256": "d6944090dd4694ab86e66e62677558922f4f47b6343b3362e1e6154bceb389ce",
+  "notes": "开屏粒子首选兴趣角色 知识库实时更新 控制台分层 记忆检索升级 询问通知预览任务流",
   "installer": {
-    "version": "0.3.89",
-    "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.3.89/MemChain_0.3.89_x64-setup.exe",
-    "notes": "0.3.89 Skill全盘检索（核心改动需装新版），全自动覆盖安装只需等待"
+    "version": "0.3.90",
+    "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.3.90/MemChain_0.3.90_x64-setup.exe",
+    "notes": "0.3.90 开屏/角色/知识库同步/记忆检索（核心改动需装新版），全自动覆盖安装只需等待"
   }
 }

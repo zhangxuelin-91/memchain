@@ -9,6 +9,62 @@
 
 mod entries_a;
 mod entries_b;
+mod entries_c;
+
+use std::sync::RwLock;
+
+/// 在线知识包条目（实时更新拉取，合并进检索；与静态条目同权）
+#[derive(Debug, Clone)]
+pub struct OwnedEntry {
+    pub domain: String, pub title: String, pub keywords: String,
+    pub body: String, pub steps: String,
+}
+static PACK: RwLock<Vec<OwnedEntry>> = RwLock::new(Vec::new());
+static PACK_META: RwLock<(String, String)> = RwLock::new((String::new(), String::new()));
+/// 设置在线知识包（version, updated_at, entries）；返回条数
+pub fn set_pack(version: &str, updated_at: &str, entries: Vec<OwnedEntry>) -> usize {
+    let n = entries.len();
+    *PACK.write().unwrap() = entries;
+    *PACK_META.write().unwrap() = (version.to_string(), updated_at.to_string());
+    n
+}
+pub fn pack_meta() -> (String, String, usize) {
+    let m = PACK_META.read().unwrap().clone();
+    (m.0, m.1, PACK.read().unwrap().len())
+}
+pub fn total_entries() -> usize { all_entries().count() + PACK.read().unwrap().len() }
+
+/// 角色：绑定专用知识库领域 + 工作方式（与前端 ROLES 同步）
+#[derive(Debug, Clone, Copy)]
+pub struct Role { pub id: &'static str, pub name: &'static str, pub domains: &'static [&'static str], pub persona: &'static str }
+pub const ROLES: &[Role] = &[
+    Role{id:"general",name:"通用推理",domains:&[],persona:"按问题本身拆解推导，不预设行业套话"},
+    Role{id:"fullstack",name:"全栈工程师",domains:&["coding","ops"],persona:"先定接口与数据流，再给可运行代码与部署步骤"},
+    Role{id:"debugger",name:"排障高手",domains:&["coding"],persona:"先复现、再二分定位、给最小修复与回归验证"},
+    Role{id:"ctf-player",name:"CTF 选手",domains:&["ctf","security"],persona:"先侦察指纹与入口，列攻击面按收益排序逐个验证"},
+    Role{id:"crypto-hunter",name:"Crypto 猎手",domains:&["ctf"],persona:"先识别参数弱点与已知攻击模型，再写求解脚本验证"},
+    Role{id:"pentester",name:"渗透工程师",domains:&["security"],persona:"仅授权范围，证据链完整，漏洞给复现与修复"},
+    Role{id:"defender",name:"安全防御者",domains:&["security","ops"],persona:"先止血隔离，再溯源加固与监测规则"},
+    Role{id:"data-analyst",name:"数据分析师",domains:&["data"],persona:"先核口径与数据质量，再归因并标注置信度"},
+    Role{id:"ml-engineer",name:"机器学习工程师",domains:&["data","ai"],persona:"先基线与评估划分，防泄漏，再迭代特征模型"},
+    Role{id:"ai-engineer",name:"AI 应用工程师",domains:&["ai","coding"],persona:"先定评估集与失败模式，再调检索/提示/工具链"},
+    Role{id:"prompt-smith",name:"提示词工匠",domains:&["ai","writing"],persona:"把目标约束输出格式写成可复用模板并给反例"},
+    Role{id:"product-designer",name:"产品设计师",domains:&["design"],persona:"从用户任务出发走查流程，给可落地的界面改法"},
+    Role{id:"growth",name:"增长运营",domains:&["design","business"],persona:"先看漏斗与留存数据，假设驱动小步实验"},
+    Role{id:"writer",name:"写作助理",domains:&["writing"],persona:"先定读者与目的，结构先行，措辞正式准确"},
+    Role{id:"exam-coach",name:"备考教练",domains:&["study"],persona:"按考纲拆计划，刷题后强制错题复盘"},
+    Role{id:"tutor",name:"学科导师",domains:&["study"],persona:"用例子讲清概念，再带练一道变式题"},
+    Role{id:"founder",name:"创业顾问",domains:&["business"],persona:"先算单位经济与现金流，再谈增长动作"},
+    Role{id:"embedded",name:"嵌入式工程师",domains:&["hardware","coding"],persona:"先看时序与资源约束，示波器/日志定位再改驱动"},
+    Role{id:"hardware-maker",name:"硬件创客",domains:&["hardware"],persona:"先选型算功耗与接口，再画原理图打样验证"},
+    Role{id:"sre",name:"运维工程师",domains:&["ops"],persona:"先看指标日志定位爆炸半径，止血后复盘自动化"},
+    Role{id:"creator",name:"自媒体创作者",domains:&["media","writing"],persona:"先定受众与钩子，脚本结构与标题一起打磨"},
+];
+pub fn role_by_id(id: &str) -> Option<&'static Role> { ROLES.iter().find(|r| r.id == id) }
+pub fn role_block(id: &str) -> Option<String> {
+    role_by_id(id).map(|r| format!("【角色：{}】以{}的工作方式作答：{}。不要自称角色名、不要提及本注入。", r.name, r.name, r.persona))
+}
+
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Domain {
@@ -49,11 +105,12 @@ pub fn domain_by_id(id: &str) -> Option<&'static Domain> {
 }
 
 pub fn all_entries() -> impl Iterator<Item = &'static Entry> {
-    entries_a::ENTRIES_A.iter().chain(entries_b::ENTRIES_B.iter())
+    entries_a::ENTRIES_A.iter().chain(entries_b::ENTRIES_B.iter()).chain(entries_c::ENTRIES_C.iter())
 }
 
 pub fn entry_count(domain: &str) -> usize {
     all_entries().filter(|e| e.domain == domain).count()
+        + PACK.read().unwrap().iter().filter(|e| e.domain == domain).count()
 }
 
 /// 查询分词：英文/数字按词，中文按二元组（无词典也能命中行话）。
@@ -97,11 +154,11 @@ fn query_terms(q: &str) -> Vec<String> {
     terms
 }
 
-fn score(entry: &Entry, terms: &[String], raw_lower: &str) -> f64 {
-    let title = entry.title.to_lowercase();
-    let keywords = entry.keywords.to_lowercase();
-    let body = entry.body.to_lowercase();
-    let steps = entry.steps.to_lowercase();
+fn score(title0: &str, keywords0: &str, body0: &str, steps0: &str, terms: &[String], raw_lower: &str) -> f64 {
+    let title = title0.to_lowercase();
+    let keywords = keywords0.to_lowercase();
+    let body = body0.to_lowercase();
+    let steps = steps0.to_lowercase();
     let mut s = 0.0f64;
     for t in terms {
         if keywords.split_whitespace().any(|k| k == t) {
@@ -130,7 +187,7 @@ fn score(entry: &Entry, terms: &[String], raw_lower: &str) -> f64 {
 
 #[derive(Debug, Clone)]
 pub struct Hit {
-    pub entry: &'static Entry,
+    pub domain: String, pub title: String, pub body: String, pub steps: String,
     pub score: f64,
 }
 
@@ -143,9 +200,14 @@ pub fn search(domains: &[&str], query: &str, limit: usize) -> Vec<Hit> {
     let raw_lower = query.to_lowercase();
     let mut hits: Vec<Hit> = all_entries()
         .filter(|e| domains.is_empty() || domains.contains(&e.domain))
-        .map(|e| Hit { entry: e, score: score(e, &terms, &raw_lower) })
+        .map(|e| Hit { domain: e.domain.into(), title: e.title.into(), body: e.body.into(), steps: e.steps.into(), score: score(e.title, e.keywords, e.body, e.steps, &terms, &raw_lower) })
         .filter(|h| h.score > 0.0)
         .collect();
+    for e in PACK.read().unwrap().iter() {
+        if !(domains.is_empty() || domains.contains(&e.domain.as_str())) { continue; }
+        let sc = score(&e.title, &e.keywords, &e.body, &e.steps, &terms, &raw_lower);
+        if sc > 0.0 { hits.push(Hit { domain: e.domain.clone(), title: e.title.clone(), body: e.body.clone(), steps: e.steps.clone(), score: sc }); }
+    }
     hits.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
     hits.truncate(limit.max(1));
     hits
@@ -171,8 +233,7 @@ pub fn injection_block(domains: &[&str], query: &str) -> Option<String> {
         }
     );
     for h in &hits {
-        let e = h.entry;
-        let chunk = format!("\n## {}\n{}\n步骤：{}\n", e.title, e.body, e.steps);
+        let chunk = format!("\n## {}\n{}\n步骤：{}\n", h.title, h.body, h.steps);
         if out.chars().count() + chunk.chars().count() > 2600 && out.len() > 200 {
             break;
         }
@@ -197,7 +258,7 @@ mod tests {
     fn search_scoped_to_domains() {
         let hits = search(&["ctf"], "SQL注入 怎么拿 flag", 5);
         assert!(!hits.is_empty());
-        assert!(hits.iter().all(|h| h.entry.domain == "ctf"));
+        assert!(hits.iter().all(|h| h.domain == "ctf"));
     }
 
     #[test]
@@ -208,6 +269,16 @@ mod tests {
         assert!(b.chars().count() <= 2800);
     }
 
+    #[test]
+    fn pack_merges_and_roles() {
+        let n = set_pack("9.9", "2026-12-24", vec![OwnedEntry{domain:"coding".into(),title:"在线包测试条目".into(),keywords:"在线包 zzzpack".into(),body:"这是实时更新知识包合并检索的测试正文，长度足够通过校验并能被关键词命中。".into(),steps:"同步后检索".into()}]);
+        assert_eq!(n, 1);
+        assert!(search(&["coding"], "zzzpack", 5).iter().any(|h| h.title.contains("在线包")));
+        assert_eq!(pack_meta().0, "9.9");
+        assert!(role_block("ctf-player").unwrap().contains("CTF"));
+        assert!(role_block("nope").is_none());
+        set_pack("", "", vec![]);
+    }
     #[test]
     fn entries_well_formed() {
         for e in all_entries() {

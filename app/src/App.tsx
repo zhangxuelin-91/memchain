@@ -30,8 +30,9 @@ import TopSearch from './components/TopSearch';
 import TeamPanel from './components/TeamPanel';
 import McSelect from './components/McSelect';
 import MultiPanel from './components/MultiPanel';
-import DomainOnboarding, { DomainGrid } from './components/DomainPicker';
-import { domainName } from './lib/domains';
+import { DomainGrid, FirstRun, RoleGrid } from './components/DomainPicker';
+import Splash from './components/Splash';
+import { domainName, roleById } from './lib/domains';
 import memchainIcon from './assets/memchain-icon.png';
 import {
   isGoalManual, scopeCap, shareGroupOf, subtreeIds, useActiveSession,
@@ -518,6 +519,28 @@ export default function App() {
     () => readDismissedInstaller());
   // 小屏抽屉：左栏 ≤720px、右栏 ≤1080px，顶栏按钮开、遮罩/Esc 关
   const [drawer, setDrawer] = useState<'left' | 'right' | null>(null);
+  // 开屏：粒子聚合+M慢旋，加载完且最短1.4s后扩散淡出；4.5s兜底不挡人
+  const [splash, setSplash] = useState<'show'|'leaving'|'gone'>('show');
+  const [kbLine, setKbLine] = useState('');
+  useEffect(() => {
+    const t0 = Date.now();
+    const iv = setInterval(() => {
+      const waited = Date.now() - t0;
+      if ((waited > 1400 && !s.loading) || waited > 4500) {
+        clearInterval(iv); setSplash('leaving');
+        setTimeout(() => setSplash('gone'), 650);
+      }
+    }, 120);
+    return () => clearInterval(iv);
+  }, [s.loading]);
+  // 启动后后台同步知识库（实时更新，不挡开屏/聊天）
+  useEffect(() => {
+    if (s.conn !== 'online') return;
+    const id = setTimeout(() => { void api.knowledgeSync().then((r) => {
+      if (r.ok) setKbLine(`知识库已同步 v${r.version}，共 ${r.entries} 条`);
+    }).catch(() => {}); }, 2500);
+    return () => clearTimeout(id);
+  }, [s.conn]);
   // 面板/控制台常驻挂载（打开过才挂）：关掉再打开不丢加入团队的
   // 地址邀请码、插件/MCP 草稿、节点编辑草稿；隐藏时不挡界面
   const [visitedPanels, setVisitedPanels] = useState<Set<string>>(new Set());
@@ -860,6 +883,27 @@ export default function App() {
               : '还没选领域：选 2 个后，对话会带上对应行业知识库'}</p></div>
         </div>
         <DomainGrid value={s.domains} onChange={s.setDomains} />
+        <div className="set-group">角色</div>
+        <div className="set-row"><div className="info"><b>当前角色</b>
+          <p>{roleById(s.role) ? `${roleById(s.role)!.name}：${roleById(s.role)!.desc}` : '未选角色，选一个会带上对应专用知识库'}</p></div></div>
+        <RoleGrid value={s.role} onChange={(id) => s.setRole(id)} />
+        <div className="set-row">
+          <div className="info"><b>知识库实时更新</b>
+            <p>{kbLine || '启动后自动同步，也可手动拉最新知识包（条目合并进本机检索，不用重装）'}</p></div>
+          <button className="btn btn-line" onClick={() => {
+            setKbLine('正在同步知识库…');
+            void api.knowledgeSync().then((r) => setKbLine(r.ok
+              ? `知识库已同步 v${r.version}，共 ${r.entries} 条（新增 ${r.added ?? 0}）`
+              : (r.hint ?? '同步失败，稍后重试'))).catch(() => setKbLine('同步失败，稍后重试'));
+          }}>立即同步</button>
+        </div>
+        <div className="set-row">
+          <div className="info"><b>完成提示音与通知</b>
+            <p>回复完成时响提示音；窗口不在前台时弹系统通知</p></div>
+          <button className="btn btn-line" onClick={() => s.setPref('notifyDone', !s.prefs.notifyDone)}>
+            {s.prefs.notifyDone ? '已开启' : '已关闭'}
+          </button>
+        </div>
         <div className="set-row">
           <div className="info"><b>提示词优化</b><p>输入完单击输入框下方的「优化」按钮，在框内提炼成明确需求，可改可还原（有模型走大模型，无模型本地规则并标注）；手动触发，不会自动优化</p></div>
         </div>
@@ -1148,6 +1192,7 @@ export default function App() {
             key={session?.id ?? 'none'}
             messages={session?.messages ?? []}
             ctx={ctx}
+            onAsk={(a) => void s.sendMessage(a)}
             onMessageAction={(i, action) => {
               const msgs = session?.messages ?? [];
               if (action === 'edit') {
@@ -1334,12 +1379,14 @@ export default function App() {
         />
       )}
       {/* 首次引导只给新用户（无对话）；老用户在设置→通用选，不打扰 */}
-      {!s.domainsChosen && !s.loading && s.conn === 'online' && s.sessions.length === 0 && (
-        <DomainOnboarding onDone={(ids) => {
+      {splash === 'gone' && !s.domainsChosen && !s.loading && s.conn === 'online' && s.sessions.length === 0 && (
+        <FirstRun onDone={(ids, role) => {
+          if (role) s.setRole(role);
           s.setDomains(ids);
-          if (ids.length) s.showNotice(`已选领域：${ids.map(domainName).join('、')}，知识库已启用`);
+          if (ids.length) s.showNotice(`已选 ${ids.map(domainName).join('、')}${role ? ` · ${roleById(role)?.name}` : ''}，专用知识库已启用`);
         }} />
       )}
+      {splash !== 'gone' && <Splash leaving={splash === 'leaving'} />}
       <SettingsModal
         open={s.settingsOpen}
         section={s.settingsSection}

@@ -620,6 +620,8 @@ pub fn search_memory(
             })
             .collect();
         let q_vec_local = embed_local(&pq.clean, 256);
+        let newest = nodes.iter().map(|n| n.created).max().unwrap_or(0);
+        let oldest = nodes.iter().map(|n| n.created).min().unwrap_or(0);
         let query_canon: HashSet<&str> = pq.phrases.iter().map(|p| canon_attr(p)).collect();
         let (prefix, suffix, contains) = (
             pq.cons.prefix.as_deref(),
@@ -826,6 +828,16 @@ pub fn search_memory(
                 if n.kind.starts_with("TAG") {
                     rank *= 1.05; // TAG 因果链优先（温和，不压过相关性）
                 }
+                // Generative Agents/Mem0 融合分：相关性之外温和叠加
+                // 重要度（提炼 score）与新近度（相对语料时间跨度衰减，
+                // 查历史时反转）。幅度封顶 ±8%，不压过词面/时序证据。
+                if rank > 0.0 {
+                    let imp = (n.score.clamp(0.0, 100.0) / 100.0 - 0.5) * 0.12;
+                    let span = (newest - oldest).max(1) as f64;
+                    let age = ((newest - n.created).max(0) as f64 / span).clamp(0.0, 1.0);
+                    let rec = if historical { age } else { 1.0 - age };
+                    rank *= 1.0 + imp + (rec - 0.5) * 0.08;
+                }
                 if draft_subject {
                     rank *= 0.92; // 备选/草案/下级单位主体让位于正式记录
                 } else if phase_subject {
@@ -927,6 +939,65 @@ pub fn search_memory(
                 .join(" ");
             seen_body.insert(key)
         });
+        // MMR 多样性重排（Zep/混合检索常用）：Top1 不动，其后惩罚
+        // 与已选高度重叠的近重复，避免 TopK 被同一事实的复述占满。
+        if scored.len() > 2 {
+            let toks = |h: &SearchHit| -> HashSet<String> {
+                tokenize(&h.node.body).into_iter().filter(|x| js_len(x) > 1).collect()
+            };
+            let mut pool: Vec<SearchHit> = scored.drain(1..).collect();
+            let mut picked_toks: Vec<HashSet<String>> = vec![toks(&scored[0])];
+            while !pool.is_empty() {
+                let mut best_i = 0; let mut best_v = f64::MIN;
+                for (i, h) in pool.iter().enumerate() {
+                    let ht = toks(h);
+                    let sim = picked_toks.iter().map(|pt| {
+                        let inter = ht.intersection(pt).count() as f64;
+                        let union = ht.union(pt).count().max(1) as f64;
+                        inter / union
+                    }).fold(0.0f64, f64::max);
+                    let v = h.rank * (1.0 - 0.35 * sim);
+                    if v > best_v { best_v = v; best_i = i; }
+                }
+                let h = pool.remove(best_i);
+                picked_toks.push(toks(&h));
+                scored.push(h);
+                if scored.len() >= limit.max(1) * 3 { scored.extend(pool); break; }
+            }
+        }
+        // 图邻居召回（nvwabase/A-MEM/Zep 图记忆）：Top3 锚点的
+        // TAG/语义键邻居即使词面未命中也带回，分数按锚点衰减，
+        // 让关联事实成组出现而非孤点。只补不在结果中的节点。
+        {
+            let in_scored: HashSet<String> = scored.iter().map(|h| h.node.id.clone()).collect();
+            let parse_list = |s: &str| -> HashSet<String> {
+                s.trim_matches(|c| c == '[' || c == ']')
+                    .split(',').map(|x| x.trim().trim_matches('"').to_lowercase())
+                    .filter(|x| x.len() >= 2).collect()
+            };
+            let mut extra: Vec<SearchHit> = Vec::new();
+            for anchor in scored.iter().take(3) {
+                let akeys: HashSet<String> = parse_list(&anchor.node.tags)
+                    .union(&parse_list(&anchor.node.sem_keys)).cloned().collect();
+                if akeys.is_empty() { continue; }
+                for n in nodes {
+                    if in_scored.contains(&n.id) || extra.iter().any(|h| h.node.id == n.id) { continue; }
+                    let nkeys: HashSet<String> = parse_list(&n.tags)
+                        .union(&parse_list(&n.sem_keys)).cloned().collect();
+                    let shared = akeys.intersection(&nkeys).count();
+                    if shared >= 2 {
+                        let mut hit = SearchHit::bare(n.clone(),
+                            round3(anchor.rank * 0.32 * shared as f64 / 2.0), 0.0, 0.0, "graph-neighbor");
+                        hit.chain_hop = None;
+                        extra.push(hit);
+                    }
+                }
+            }
+            extra.sort_by(|a, b| b.rank.partial_cmp(&a.rank).unwrap_or(std::cmp::Ordering::Equal));
+            extra.truncate(4);
+            scored.extend(extra);
+            scored.sort_by(|a, b| b.rank.partial_cmp(&a.rank).unwrap_or(std::cmp::Ordering::Equal));
+        }
         // 长链因果扩张：沿 parent 因果指针把锚点的祖先/后代整链带回。
         // 方向由意图词判定；锚点只取 Top1（无链时依次试下一名，最多 5 名）。
         let anc_intent = contains_any(&q, &["根本原因", "源头", "起因", "上游", "为什么", "原因"]);
@@ -1195,6 +1266,17 @@ mod tests {
         assert!(hits[0].chain_hop.is_none());
     }
 
+    #[test]
+    fn graph_neighbor_and_mmr_recall() {
+        let mut a = fact("a", "青岚计划预算三千五百元已经确认，负责人推进。", 3000);
+        a.tags = "[\"项目甲\",\"财务线\"]".into(); a.sem_keys = "[\"甲线\"]".into();
+        let mut nb = fact("nb", "供应商交付排期与验收节点已经排定，下周联调。", 2000);
+        nb.tags = "[\"项目甲\",\"财务线\"]".into(); nb.sem_keys = "[\"甲线\"]".into();
+        let nodes = vec![a, nb, fact("x", "今天天气晴朗适合散步运动。", 1000)];
+        let hits = search_memory("青岚计划预算多少", 5.0, &nodes, &[], &SearchOptions::default());
+        assert_eq!(hits[0].node.id, "a", "hits={hits:?}");
+        assert!(hits.iter().any(|h| h.node.id == "nb" && h.vec_src == "graph-neighbor"), "hits={hits:?}");
+    }
     #[test]
     fn mistake_book_correction_and_block() {
         let nodes = vec![

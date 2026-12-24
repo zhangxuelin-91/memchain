@@ -2472,8 +2472,90 @@ fn chat_scope_system(
 /// phase=pre（sidecar 回 JSON 错误），上游失败 phase=stream
 /// （sidecar 回 SSE error）。
 
+/// 在线知识包：update/knowledge-pack.json 实时同步到本机数据目录，
+/// 校验后合并进检索（不用重装/热更新）。启动后前端自动 sync 一次，
+/// 设置里可手动同步；离线时用本机已落盘的包。
+fn pack_path(data_dir: &str) -> PathBuf { Path::new(data_dir).join("knowledge-pack.json") }
+fn apply_pack_text(text: &str) -> Result<(String, usize), String> {
+    let v = Parser::parse(text)?;
+    let version = v.get("version").and_then(|x| x.as_str()).unwrap_or("").to_string();
+    let updated = v.get("updatedAt").and_then(|x| x.as_str()).unwrap_or("").to_string();
+    let arr = match v.get("entries") { Some(Json::Arr(a)) => a, _ => return Err("知识包缺 entries".into()) };
+    if arr.len() > 20000 { return Err("知识包条目过多，已拒绝".into()); }
+    let mut out = Vec::new();
+    for e in arr {
+        let g = |k: &str| e.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
+        let (domain, title, keywords, body, steps) = (g("domain"), g("title"), g("keywords"), g("body"), g("steps"));
+        if memchain_knowledge::domain_by_id(&domain).is_none() || title.is_empty()
+            || body.chars().count() < 20 || keywords.is_empty() { continue; }
+        out.push(memchain_knowledge::OwnedEntry { domain, title, keywords, body, steps });
+    }
+    if out.is_empty() { return Err("知识包没有有效条目".into()); }
+    let n = memchain_knowledge::set_pack(&version, &updated, out);
+    Ok((version, n))
+}
+fn ensure_pack_loaded(data_dir: &str) {
+    if data_dir.is_empty() || memchain_knowledge::pack_meta().2 > 0 { return; }
+    if let Ok(text) = std::fs::read_to_string(pack_path(data_dir)) {
+        let _ = apply_pack_text(&text);
+    }
+}
+pub(crate) fn handle_knowledge_status(req: &Json) -> Json {
+    let ctx = ctx_of(req); ensure_pack_loaded(&ctx.data_dir);
+    let (version, updated, pack_n) = memchain_knowledge::pack_meta();
+    http_ok(vec![
+        ("version".into(), s(if version.is_empty() { "内置".into() } else { version })),
+        ("entries".into(), n(memchain_knowledge::total_entries() as i64)),
+        ("packEntries".into(), n(pack_n as i64)),
+        ("updatedAt".into(), s(updated)),
+    ])
+}
+pub(crate) fn handle_knowledge_sync(req: &Json) -> Json {
+    let ctx = ctx_of(req); ensure_pack_loaded(&ctx.data_dir);
+    let before = memchain_knowledge::pack_meta().2;
+    let urls = [
+        "https://gh-proxy.com/https://raw.githubusercontent.com/zhangxuelin-91/memchain/main/update/knowledge-pack.json",
+        "https://cdn.jsdelivr.net/gh/zhangxuelin-91/memchain@main/update/knowledge-pack.json",
+        "https://raw.githubusercontent.com/zhangxuelin-91/memchain/main/update/knowledge-pack.json",
+    ];
+    let fetcher = match memchain_update::ReqwestFetcher::new() {
+        Ok(f) => f, Err(e) => return http_err(502, &format!("知识库同步初始化失败：{e}")),
+    };
+    use memchain_update::Fetcher as _;
+    let mut last = String::new();
+    for url in urls {
+        match fetcher.fetch_capped(url, std::time::Duration::from_secs(25), 8 * 1024 * 1024) {
+            Ok(buf) => {
+                let text = String::from_utf8_lossy(&buf).to_string();
+                match apply_pack_text(&text) {
+                    Ok((version, cnt)) => {
+                        if !ctx.data_dir.is_empty() {
+                            let _ = std::fs::create_dir_all(&ctx.data_dir);
+                            let tmp = pack_path(&ctx.data_dir).with_extension("json.tmp");
+                            if std::fs::write(&tmp, &text).is_ok() {
+                                let _ = std::fs::rename(&tmp, pack_path(&ctx.data_dir));
+                            }
+                        }
+                        return http_ok(vec![
+                            ("ok".into(), Json::Bool(true)),
+                            ("version".into(), s(version)),
+                            ("entries".into(), n(memchain_knowledge::total_entries() as i64)),
+                            ("added".into(), n((cnt as i64 - before as i64).max(0))),
+                            ("updatedAt".into(), s(memchain_knowledge::pack_meta().1)),
+                        ]);
+                    }
+                    Err(e) => last = e,
+                }
+            }
+            Err(e) => last = e,
+        }
+    }
+    http_err(502, &format!("知识库同步失败（已用本机现有知识库，不影响聊天）：{last}"))
+}
+
 /// 领域知识库：领域清单（含每领域条目数），首次引导/设置页用。
-pub(crate) fn handle_knowledge_domains(_req: &Json) -> Json {
+pub(crate) fn handle_knowledge_domains(req: &Json) -> Json {
+    ensure_pack_loaded(&ctx_of(req).data_dir);
     let domains: Vec<Json> = memchain_knowledge::DOMAINS
         .iter()
         .map(|d| {
@@ -2490,6 +2572,7 @@ pub(crate) fn handle_knowledge_domains(_req: &Json) -> Json {
 
 /// 领域知识检索：body {domains:[id..], q, limit} → 命中条目。
 pub(crate) fn handle_knowledge_search(req: &Json) -> Json {
+    ensure_pack_loaded(&ctx_of(req).data_dir);
     let b = body_of(req);
     let domains: Vec<String> = match b.get("domains") {
         Some(Json::Arr(items)) => items
@@ -2511,10 +2594,10 @@ pub(crate) fn handle_knowledge_search(req: &Json) -> Json {
         .iter()
         .map(|h| {
             Json::Obj(vec![
-                ("domain".into(), s(h.entry.domain)),
-                ("title".into(), s(h.entry.title)),
-                ("body".into(), s(h.entry.body)),
-                ("steps".into(), s(h.entry.steps)),
+                ("domain".into(), s(h.domain.clone())),
+                ("title".into(), s(h.title.clone())),
+                ("body".into(), s(h.body.clone())),
+                ("steps".into(), s(h.steps.clone())),
                 ("score".into(), Json::Num(format!("{:.1}", h.score))),
             ])
         })
@@ -2742,6 +2825,18 @@ pub(crate) fn handle_chat_send(req: &Json, emit: &mut dyn FnMut(Json)) -> Json {
                         injected.extend(messages.clone());
                         messages = injected;
                     }
+                    {
+                        let ask = "【多询问用户】需求有歧义且会影响结果时，先问清再动手：一次最多 3 个问题，每题给 2-4 个可选项。提问时在回复末尾附一个 ask 代码块，格式：```ask\n{\"questions\":[{\"q\":\"问题\",\"options\":[\"选项一\",\"选项二\"]}]}\n```，界面会渲染成可点按钮。能自己查证/推断的不要问；小事直接做并说明假设。";
+                        let mut injected = vec![ChatMessage::new("system", ask.to_string())];
+                        injected.extend(messages.clone());
+                        messages = injected;
+                    }
+                    if let Some(rb) = b.get("role").and_then(|v| v.as_str())
+                        .and_then(memchain_knowledge::role_block) {
+                        let mut injected = vec![ChatMessage::new("system", rb)];
+                        injected.extend(messages.clone());
+                        messages = injected;
+                    }
                 }
             }
         }
@@ -2872,11 +2967,14 @@ pub(crate) fn handle_multi_send(req: &Json) -> Json {
             _ => Vec::new(),
         };
         let refs: Vec<&str> = domains.iter().map(|x| x.as_str()).collect();
+        let role_prefix = b.get("role").and_then(|v| v.as_str())
+            .and_then(memchain_knowledge::role_block)
+            .map(|r| format!("{r}\n")).unwrap_or_default();
         match memchain_knowledge::injection_block(&refs, &task_raw) {
             Some(block) => format!(
-                "{block}\n【商讨要求】提案方按条目方法推导并写清前提；挑错方专查反例、边界与记错本式旧错误；裁决方逐条验证后再下结论，不确定处明说。\n\n任务：{task_raw}"
+                "{role_prefix}{block}\n【商讨要求】提案方按条目方法推导并写清前提；挑错方专查反例、边界与记错本式旧错误；裁决方逐条验证后再下结论，不确定处明说。\n\n任务：{task_raw}"
             ),
-            None => task_raw,
+            None => format!("{role_prefix}{task_raw}"),
         }
     };
     let mode = {
