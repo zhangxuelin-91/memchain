@@ -27,7 +27,7 @@ check('左侧默认折叠单击对话才展开', sb.includes('useState(false)')
   && !sb.includes("memchain-panel-v2') === '1'")
   && !sb.includes('onMouseEnter') && !sb.includes('onMouseOver'));
 check('头像不连带打开面板', !sb.includes('applyPanel(true); setAvaMenu')
-  && sb.includes('onClick={() => setAvaMenu((v) => !v)}'));
+  && sb.includes('onClick={onAvatarClick}'));
 check('图标栏64全高', css.includes('.rail-bar{flex:none;width:64px')
   && css.includes('#left{flex-direction:row}'));
 check('小屏抽屉保留图标栏入口', css.includes('#left.open .rail-bar{display:flex}'));

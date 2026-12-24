@@ -1,12 +1,12 @@
 {
-  "version": "0.3.84",
-  "packageUrl": "package-0.3.84.json",
-  "sha256": "89c7d6e790c1519fe9f0d06eb51d704c74e3f641381860c5279b8288c3f9ce89",
-  "notes": "设置背景去灰叠灰",
+  "version": "0.3.87",
+  "packageUrl": "package-0.3.87.json",
+  "sha256": "02be3d0a7dab235867c131c436da77a5aacc885956a515b5d179b0c28469b132",
+  "notes": "deco纯图标竖栏 下拉悬停不变白 SLC与右栏页签液态玻璃滚动渐隐 deco切换动画",
   "installer": {
     "version": "0.3.82",
     "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.3.82/MemChain_0.3.82_x64-setup.exe",
-    "sha256": "b3a808ffed5c076b8ebbe636a024cc516d474f671d54ddbd5b0e1a8c4c0d52d3",
-    "notes": "0.3.82 全量审计修复，全自动覆盖安装只需等待"
+    "notes": "0.3.82 全量审计修复，全自动覆盖安装只需等待",
+    "sha256": "b3a808ffed5c076b8ebbe636a024cc516d474f671d54ddbd5b0e1a8c4c0d52d3"
   }
 }

@@ -8,7 +8,7 @@ import type { Session } from '../lib/types';
 import { useEscape } from '../lib/ui';
 import {
   IconBot, IconChatBubble, IconChevronD, IconChevronR, IconGear, IconPlugin,
-  IconShare, IconStar, IconTeam,
+  IconShare, IconStar, IconTeam, IconUser,
 } from './icons';
 
 export interface SidebarProps {
@@ -17,9 +17,6 @@ export interface SidebarProps {
   /** 首次加载中 / 本地服务未连接：空状态文案如实区分，不冒充「暂无对话」 */
   loading?: boolean;
   offline?: boolean;
-  /** 脱敏默认：未登录 / 本地模式 */
-  userName?: string;
-  userSub?: string;
   teamActive?: boolean;
   /** 当前界面（团队/插件/多智能体）：图标栏选中态 + 对话面板自动收起 */
   activePanel?: 'team' | 'plugins' | 'multi' | null;
@@ -80,7 +77,6 @@ interface Row { s: Session; depth: number; kids: number }
 
 export default function Sidebar({
   sessions, activeId, loading = false, offline = false,
-  userName = '未登录', userSub = '本地模式 · 数据在本机',
   teamActive = false, activePanel = null, settingsOpen = false, onShowChat,
   greySessionIds = [], onNew, onSelect, onOpenPanel, onOpenSettings, onContextMenu, onAltSelect,
   selectedIds = [], onSelectionChange, onShareSelected, shareBadgeOf,
@@ -117,7 +113,14 @@ export default function Sidebar({
   // 网格左列宽 = 图标栏 64 + 面板宽（面板关时只有图标栏）；
   // 面板宽存 memchain-lw（拖宽把手改它），html 标记供拖宽把手
   // 在面板关闭时隐藏。面板全高推开中间对话，不浮层遮盖。
-  const applyPanel = (next: boolean) => {
+  const applyPanel = (next: boolean, animate = true) => {
+    // 切换过渡：只在点 deco 开关面板的 320ms 内给网格列宽加 transition，
+    // 拖拽调宽不走这里、不被动画拖尾；首次挂载 animate=false 不闪
+    if (animate) {
+      const root = document.documentElement;
+      root.classList.add('rail-anim');
+      window.setTimeout(() => root.classList.remove('rail-anim'), 340);
+    }
     setPanelOpen(next);
     try {
       localStorage.removeItem('memchain-panel-v2');
@@ -130,13 +133,20 @@ export default function Sidebar({
     document.documentElement.dataset.rail = next ? '' : '1';
   };
   const togglePanel = () => applyPanel(!panelOpen);
+  // 头像：未登录点击直接去登录，已登录点击开菜单退出（Avery 0.3.85）
+  const onAvatarClick = () => {
+    if (!accountEmail) { setAvaMenu(false); onAvatarAction?.('login'); }
+    else setAvaMenu((v) => !v);
+  };
+  const avatarFace = accountEmail
+    ? accountEmail.slice(0, 1).toUpperCase() : IconUser;
   // 界面换了（插件/团队/多智能体/设置），对话列表面板消失，不占着
   useEffect(() => {
     if ((activePanel || settingsOpen) && panelOpen) applyPanel(false);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activePanel, settingsOpen]);
   // 首次挂载把持久化面板态同步到网格列宽（刷新后不先宽后窄闪一下）
-  useEffect(() => { applyPanel(panelOpen); }, []); // eslint-disable-line
+  useEffect(() => { applyPanel(panelOpen, false); }, []); // eslint-disable-line
   const applyCollapsed = (next: Set<string>) => {
     saveCollapsed(next);
     setCollapsed(next);
@@ -262,16 +272,18 @@ export default function Sidebar({
           </button>
         ))}
         <div className="rail-spacer" />
+        <span className="rail-divider" aria-hidden="true" />
         <button
           className={`rail-btn${settingsOpen ? ' active' : ''}`}
           title="设置" aria-label="设置" aria-pressed={settingsOpen}
           onClick={() => { applyPanel(false); onOpenSettings?.(); }}
         >{IconGear}<span className="rail-label">设置</span></button>
         <button
-          className="rail-btn rail-ava" title={`${userName}（账号菜单）`}
-          aria-label="账号菜单"
-          onClick={() => setAvaMenu((v) => !v)}
-        ><span className="rail-ava-face">{userName.slice(0, 1) || '访'}</span><span className="rail-label">账号</span></button>
+          className="rail-btn rail-ava"
+          title={accountEmail ? `${accountEmail}（点击退出登录）` : '点击登录'}
+          aria-label={accountEmail ? '账号菜单' : '登录'}
+          onClick={onAvatarClick}
+        ><span className="rail-ava-face">{avatarFace}</span><span className="rail-label">账号</span></button>
       </div>
       {showPanel && (
       <div className="left-panel">
@@ -375,11 +387,12 @@ export default function Sidebar({
           ref={avaTriggerRef}
           style={{ display: 'flex', alignItems: 'center', gap: 10, flex: 1, minWidth: 0 }}
           role="button" tabIndex={0} aria-haspopup="menu" aria-expanded={avaMenu}
-          aria-label="账号菜单"
-          onClick={() => setAvaMenu((v) => !v)}
+          aria-label={accountEmail ? '账号菜单' : '登录'}
+          onClick={onAvatarClick}
           onKeyDown={(e) => {
             if (e.key === 'Enter' || e.key === ' ' || e.key === 'ArrowDown') {
               e.preventDefault();
+              if (!accountEmail) { onAvatarClick(); return; }
               if (avaMenu && e.key !== 'ArrowDown') {
                 setAvaMenu(false);
               } else if (avaMenu) {
@@ -391,8 +404,7 @@ export default function Sidebar({
             }
           }}
         >
-          <div className="avatar">{userName.slice(0, 1) || '访'}</div>
-          <div className="who"><b>{userName}</b><span>{userSub}</span></div>
+          <div className="avatar" title={accountEmail ? `${accountEmail}（点击退出登录）` : '点击登录'}>{avatarFace}</div>
         </div>
         <button
           className="ub-btn" title="设置" aria-label="设置"
@@ -410,10 +422,7 @@ export default function Sidebar({
           />
           <div className="ava-menu" role="menu" ref={avaMenuRef}
             style={{ left: 76, bottom: 76 }}>
-            <div className="head">
-              <b>{accountEmail ?? '未登录'}</b>
-              <div>{accountEmail ? '本机账号 · 数据在本机' : '本地模式 · 数据只存在本机'}</div>
-            </div>
+            <div className="head"><b>{accountEmail}</b></div>
             {!accountEmail && (
               <button onClick={() => { setAvaMenu(false); onAvatarAction?.('login'); }}>
                 登录忆链

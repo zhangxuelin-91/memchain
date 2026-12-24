@@ -1074,12 +1074,6 @@ export default function App() {
           activeId={s.activeId}
           loading={s.loading || s.conn === 'checking'}
           offline={s.conn === 'offline'}
-          userName={s.accountEmail ?? '未登录'}
-          userSub={s.accountEmail
-            ? '本机账号 · 数据在本机'
-            : s.conn === 'online'
-              ? `本地模式 · v${s.health?.version ?? ''}`
-              : s.conn === 'checking' ? '正在连接本地服务…' : '本地服务未连接'}
           teamActive={!!s.team}
           activePanel={s.panel}
           settingsOpen={s.settingsOpen}

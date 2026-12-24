@@ -5,6 +5,11 @@ const P = {
   strokeLinecap: 'round', strokeLinejoin: 'round',
 } as const;
 
+export const IconUser = (
+  <svg viewBox="0 0 24 24" width="16" height="16" {...P}>
+    <circle cx="12" cy="8" r="3.6" /><path d="M5 20c1-3.6 3.6-5.4 7-5.4s6 1.8 7 5.4" />
+  </svg>
+);
 export const IconTeam = (
   <svg viewBox="0 0 24 24" width="15" height="15" {...P}>
     <circle cx="9" cy="8" r="3.2" /><path d="M3.5 19c.8-3 2.8-4.5 5.5-4.5S13.7 16 14.5 19" />

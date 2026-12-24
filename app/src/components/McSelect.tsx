@@ -32,7 +32,11 @@ export default function McSelect(p: Props) {
   const [active, setActive] = useState(0);
   const btnRef = useRef<HTMLButtonElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
-  const cur = p.options.find((o) => o.value === p.value);
+  // 同 value 只留第一项：防重复项同时黑底打勾（如本地规则与已不可用同值）
+  const opts = p.options.filter(
+    (o, i) => p.options.findIndex((x) => x.value === o.value) === i,
+  );
+  const cur = opts.find((o) => o.value === p.value);
 
   const place = useCallback(() => {
     const el = btnRef.current;
@@ -51,7 +55,7 @@ export default function McSelect(p: Props) {
     if (p.disabled) return;
     if (!open) {
       place();
-      const i = p.options.findIndex((o) => o.value === p.value);
+      const i = opts.findIndex((o) => o.value === p.value);
       setActive(i >= 0 ? i : 0);
     }
     setOpen(!open);
@@ -75,15 +79,15 @@ export default function McSelect(p: Props) {
         setActive((a) => {
           const d = e.key === 'ArrowDown' ? 1 : -1;
           let n = a;
-          for (let k = 0; k < p.options.length; k++) {
-            n = (n + d + p.options.length) % p.options.length;
-            if (!p.options[n].disabled) break;
+          for (let k = 0; k < opts.length; k++) {
+            n = (n + d + opts.length) % opts.length;
+            if (!opts[n].disabled) break;
           }
           return n;
         });
-      } else if (e.key === 'Enter' && p.options[active] && !p.options[active].disabled) {
+      } else if (e.key === 'Enter' && opts[active] && !opts[active].disabled) {
         e.preventDefault();
-        p.onChange(p.options[active].value);
+        p.onChange(opts[active].value);
         setOpen(false);
         btnRef.current?.focus();
       }
@@ -129,7 +133,7 @@ export default function McSelect(p: Props) {
       {open && createPortal(
         <div ref={menuRef} className="mc-select-menu" role="listbox"
           aria-label={p['aria-label']} style={pos}>
-          {p.options.map((o, i) => (
+          {opts.map((o, i) => (
             <button
               key={`${o.value}-${i}`} type="button" role="option"
               aria-selected={o.value === p.value} disabled={o.disabled}
@@ -147,7 +151,7 @@ export default function McSelect(p: Props) {
               )}
             </button>
           ))}
-          {p.options.length === 0 && <div className="mc-opt-empty">没有可选项</div>}
+          {opts.length === 0 && <div className="mc-opt-empty">没有可选项</div>}
         </div>,
         document.body,
       )}

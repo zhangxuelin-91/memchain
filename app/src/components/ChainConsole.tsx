@@ -275,7 +275,7 @@ export function SemanticEditBox({
         onChange={setModelId}
         options={[
           { value: '__local__', label: '本地规则（不用模型）' },
-          ...(modelId && !models.some((m) => m.id === modelId)
+          ...(modelId && modelId !== '__local__' && !models.some((m) => m.id === modelId)
             ? [{ value: modelId, label: `${modelId}（已不可用，换一个）` }] : []),
           ...models.map((m) => ({
             value: m.id,

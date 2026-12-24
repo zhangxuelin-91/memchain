@@ -1,0 +1,12 @@
+import fs from 'node:fs';
+const read=(p)=>fs.readFileSync(p,'utf8');
+let f=0,n=0;const check=(name,ok)=>{n++;if(!ok){f++;console.log('FAIL',name)}};
+const sb=read('app/src/components/Sidebar.tsx'), app=read('app/src/App.tsx'), ic=read('app/src/components/icons.tsx');
+check('左下无未登录本地模式版本号',!sb.includes('本地模式')&&!app.includes('本地模式 · v')&&!sb.includes("?? '未登录'"));
+check('userbar无who文字块',!sb.includes('className="who"')&&!sb.includes('userSub'));
+check('未登录点头像直达登录',sb.includes("if (!accountEmail) { setAvaMenu(false); onAvatarAction?.('login'); }"));
+check('已登录点头像开菜单退出',sb.includes('退出登录')&&sb.includes("onAvatarAction?.('logout')"));
+check('未登录头像是人物图标非未字',ic.includes('IconUser')&&sb.includes(': IconUser'));
+check('已登录头像显示邮箱首字母',sb.includes('accountEmail.slice(0, 1).toUpperCase()'));
+check('头像title提示登录退出',sb.includes("'点击登录'")&&sb.includes('点击退出登录'));
+console.log(`avatar-login-0385 ${n-f}/${n}`);process.exit(f?1:0);

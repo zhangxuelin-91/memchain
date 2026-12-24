@@ -496,3 +496,178 @@ html[data-theme="dark"] #setMask .modal{background:linear-gradient(160deg,
 #setMask .mp-seg,#setMask .mp-modeseg{background:var(--chip)}
 #setMask .mp-seg button.on,#setMask .mp-modeseg button.on{background:var(--panel)}
 #setMask .set-close:hover{background:var(--chip)}
+
+/* ---------- 0.3.86 下拉悬停变白修复 ----------
+ * Avery 截图：鼠标移到语义修改下拉上变白、字看不见。
+ * 根因：.graph-composer button（提交钮黑底 color:var(--bg) 白字，
+ * 特异性 0,1,1）压过 .mc-select（0,1,0）的 color:var(--ink)，
+ * 而 .mc-select:hover（0,2,0）背景变 glass-strong 近白——白底白字。
+ * 修法：语义框内下拉显式 ink 字色；选项悬停明确灰底黑字，
+ * 选中项悬停保持黑底白字，任何状态都不白底白字。 */
+.graph-composer .mc-select{color:var(--ink);background:var(--glass-chip);
+  border:1.5px solid var(--glass-line);font-weight:600}
+.graph-composer .mc-select:hover:not(:disabled){
+  background:var(--glass-strong);color:var(--ink)}
+.mc-opt{transition:background .12s,color .12s}
+.mc-opt:hover:not(:disabled),.mc-opt.active{
+  background:color-mix(in srgb,var(--ink) 12%,transparent);color:var(--ink)}
+.mc-opt.sel:hover:not(:disabled),.mc-opt.sel.active{
+  background:var(--ink);color:var(--on-accent)}
+
+/* SLC 三级缓存条液态玻璃：镜面高光层 + 玻璃凹槽轨道 + 三段光泽液面。
+ * 高光收在胶囊内部（overflow hidden 裁切），边缘仍是 1px 清晰玻璃线，
+ * 不重蹈 0.3.81 边缘白虚化；黑白灰三段口径不变。 */
+.ctxbar{position:relative;overflow:hidden;border-radius:20px;
+  background:
+    radial-gradient(420px 120px at 12% -40%,color-mix(in srgb,#fff 42%,transparent),transparent 62%),
+    linear-gradient(115deg,color-mix(in srgb,#fff 26%,transparent),transparent 38%,
+      color-mix(in srgb,#fff 10%,transparent) 62%,transparent 78%),
+    color-mix(in srgb,var(--panel) 62%,transparent);
+  -webkit-backdrop-filter:blur(22px) saturate(1.9) brightness(1.04);
+  backdrop-filter:blur(22px) saturate(1.9) brightness(1.04);
+  border:1px solid var(--glass-line);
+  box-shadow:0 10px 30px rgba(16,16,19,.10),
+    inset 0 1px 0 color-mix(in srgb,#fff 65%,transparent),
+    inset 0 -1px 0 color-mix(in srgb,var(--ink) 7%,transparent),
+    inset 1px 0 0 color-mix(in srgb,#fff 30%,transparent)}
+html[data-theme="dark"] .ctxbar{background:
+    radial-gradient(420px 120px at 12% -40%,color-mix(in srgb,#fff 14%,transparent),transparent 62%),
+    linear-gradient(115deg,color-mix(in srgb,#fff 9%,transparent),transparent 40%,
+      color-mix(in srgb,#fff 4%,transparent) 64%,transparent 80%),
+    color-mix(in srgb,var(--panel) 66%,transparent);
+  box-shadow:0 10px 30px rgba(0,0,0,.45),
+    inset 0 1px 0 color-mix(in srgb,#fff 22%,transparent),
+    inset 0 -1px 0 color-mix(in srgb,#fff 5%,transparent)}
+.ctxbar::after{content:"";position:absolute;inset:0;pointer-events:none;
+  background:linear-gradient(180deg,color-mix(in srgb,#fff 20%,transparent),
+    transparent 46%,color-mix(in srgb,var(--ink) 3%,transparent))}
+html[data-theme="dark"] .ctxbar::after{background:linear-gradient(180deg,
+  color-mix(in srgb,#fff 7%,transparent),transparent 46%,transparent)}
+.ctxbar>*{position:relative;z-index:1}
+/* 轨道=玻璃凹槽：内阴影压出槽深，液面段带顶部镜面光 */
+.ctxbar .track{height:10px;border:1px solid var(--glass-line);
+  background:linear-gradient(180deg,color-mix(in srgb,var(--ink) 10%,transparent),
+    color-mix(in srgb,var(--ink) 4%,transparent));
+  box-shadow:inset 0 2px 5px rgba(16,16,19,.16),
+    inset 0 -1px 0 color-mix(in srgb,#fff 45%,transparent)}
+.ctxbar .track i{transition:width .6s cubic-bezier(.22,1,.36,1)}
+.ctxbar .track .l1{background:linear-gradient(180deg,
+  color-mix(in srgb,#fff 38%,var(--ink)),var(--ink) 55%,
+  color-mix(in srgb,#000 22%,var(--ink)))}
+.ctxbar .track .l2{background:linear-gradient(180deg,#c4c5cc,#8b8c94 55%,#74757e)}
+.ctxbar .track .l3{background:
+  linear-gradient(180deg,color-mix(in srgb,#fff 55%,transparent),transparent 55%),
+  repeating-linear-gradient(45deg,#c9c9d1 0 5px,#e6e6ec 5px 10px)}
+html[data-theme="dark"] .ctxbar .track .l3{background:
+  linear-gradient(180deg,color-mix(in srgb,#fff 16%,transparent),transparent 55%),
+  repeating-linear-gradient(45deg,#3a3a42 0 5px,#2a2a31 5px 10px)}
+.ctxbar .legend i{border:1px solid var(--glass-line);
+  box-shadow:inset 0 1px 0 color-mix(in srgb,#fff 55%,transparent)}
+/* 插件页 SLC 分层条同口径液态玻璃 */
+.plug-slc-bar{height:10px;border:1px solid var(--glass-line);
+  background:linear-gradient(180deg,color-mix(in srgb,var(--ink) 10%,transparent),
+    color-mix(in srgb,var(--ink) 4%,transparent));
+  box-shadow:inset 0 2px 5px rgba(16,16,19,.16),
+    inset 0 -1px 0 color-mix(in srgb,#fff 45%,transparent)}
+.plug-slc-bar i{background:linear-gradient(180deg,
+  color-mix(in srgb,#fff 38%,var(--ink)),var(--ink) 55%,
+  color-mix(in srgb,#000 22%,var(--ink)))!important;
+  transition:width .6s cubic-bezier(.22,1,.36,1)}
+
+/* 右栏记忆/文件/轨迹页签液态玻璃 + 滚动超出渐隐。
+ * 页签槽=镜面玻璃胶囊，选中=黑液面（顶部光泽），悬停透白；
+ * 渐隐只作用滚动区（记忆 right-scroll、文件/轨迹 right-page），
+ * 页签与底部语义框在滚动区外不受影响；滚动区上下内边距与
+ * 渐隐带等高，静止时标题完整可见，滚动内容才在边缘溶解
+ * （修 0.3.82 mask 吃标题上半截的问题）。 */
+#rightTabs{position:relative;overflow:hidden;border-radius:16px;padding:4px;
+  background:
+    radial-gradient(300px 90px at 18% -60%,color-mix(in srgb,#fff 40%,transparent),transparent 62%),
+    linear-gradient(115deg,color-mix(in srgb,#fff 22%,transparent),transparent 42%,
+      color-mix(in srgb,#fff 8%,transparent) 68%,transparent 84%),
+    color-mix(in srgb,var(--panel) 58%,transparent);
+  -webkit-backdrop-filter:blur(20px) saturate(1.9) brightness(1.04);
+  backdrop-filter:blur(20px) saturate(1.9) brightness(1.04);
+  border:1px solid var(--glass-line);
+  box-shadow:0 8px 24px rgba(16,16,19,.08),
+    inset 0 1px 0 color-mix(in srgb,#fff 60%,transparent),
+    inset 0 -1px 0 color-mix(in srgb,var(--ink) 6%,transparent)}
+html[data-theme="dark"] #rightTabs{background:
+    radial-gradient(300px 90px at 18% -60%,color-mix(in srgb,#fff 13%,transparent),transparent 62%),
+    linear-gradient(115deg,color-mix(in srgb,#fff 8%,transparent),transparent 44%),
+    color-mix(in srgb,var(--panel) 62%,transparent);
+  box-shadow:0 8px 24px rgba(0,0,0,.4),
+    inset 0 1px 0 color-mix(in srgb,#fff 20%,transparent)}
+#rightTabs button{position:relative;border-radius:12px;background:transparent;
+  transition:background .15s,color .15s,box-shadow .15s}
+#rightTabs button:hover:not(.sel){
+  background:color-mix(in srgb,#fff 38%,transparent);color:var(--ink);
+  box-shadow:inset 0 1px 0 color-mix(in srgb,#fff 55%,transparent)}
+html[data-theme="dark"] #rightTabs button:hover:not(.sel){
+  background:color-mix(in srgb,#fff 10%,transparent)}
+#rightTabs button.sel{color:var(--on-accent);
+  background:linear-gradient(180deg,
+    color-mix(in srgb,#fff 34%,var(--ink)),var(--ink) 58%,
+    color-mix(in srgb,#000 18%,var(--ink)));
+  box-shadow:0 4px 14px rgba(16,16,19,.22),
+    inset 0 1px 0 color-mix(in srgb,#fff 45%,transparent),
+    inset 0 -1px 0 color-mix(in srgb,#000 25%,transparent)}
+.right-scroll,.right-page{
+  -webkit-mask-image:linear-gradient(to bottom,transparent 0,#000 22px,
+    #000 calc(100% - 22px),transparent 100%);
+  mask-image:linear-gradient(to bottom,transparent 0,#000 22px,
+    #000 calc(100% - 22px),transparent 100%)}
+.right-scroll{padding-top:22px;padding-bottom:24px}
+.right-page{padding-top:22px;padding-bottom:24px}
+.right-page-flex{padding-top:0;padding-bottom:0;
+  -webkit-mask-image:none;mask-image:none}
+
+/* 左侧 deco 切换过渡动画：点图标栏按钮时栏宽平滑推开/收回，
+ * 选中按钮弹一下、左指示条生长、对话面板滑入淡入。
+ * 列宽 transition 只在切换的 340ms 内挂 html.rail-anim，
+ * 拖拽调宽不拖尾；减少动效偏好下全部关闭。 */
+html.rail-anim main{transition:grid-template-columns .3s cubic-bezier(.22,1,.36,1)}
+.rail-btn{transition:background .22s,color .22s,border-color .22s,
+  box-shadow .22s,transform .18s cubic-bezier(.22,1,.36,1)}
+.rail-btn:hover{transform:translateY(-1px)}
+.rail-btn:active{transform:scale(.94)}
+.rail-btn svg,.rail-btn .rail-label{transition:transform .22s cubic-bezier(.22,1,.36,1)}
+.rail-btn.active{animation:rail-pop .28s cubic-bezier(.22,1.4,.36,1)}
+.rail-btn.active svg{transform:scale(1.08)}
+.rail-btn.active::before{animation:rail-ind .25s ease-out}
+@keyframes rail-pop{0%{transform:scale(.92)}55%{transform:scale(1.04)}100%{transform:scale(1)}}
+@keyframes rail-ind{from{transform:translateY(-50%) scaleY(0)}
+  to{transform:translateY(-50%) scaleY(1)}}
+.left-panel{animation:left-panel-in .3s cubic-bezier(.22,1,.36,1)}
+@keyframes left-panel-in{from{opacity:0;transform:translateX(-16px)}
+  to{opacity:1;transform:none}}
+@media (prefers-reduced-motion:reduce){
+  html.rail-anim main,.rail-btn,.rail-btn svg,.rail-btn .rail-label{
+    transition:none}
+  .rail-btn.active,.rail-btn.active::before,.left-panel{animation:none}
+  .rail-btn:hover,.rail-btn:active{transform:none}
+}
+
+/* 左侧 deco 纯图标竖栏（Avery 参考图）：无文字标签、无玻璃按钮框，
+ * 图标纵列大间距，选中=浅灰圆底黑图标（不再黑底白字），
+ * 底部细分隔线 + 设置/头像。名称靠 title 悬停提示，aria 不变。 */
+.rail-bar{gap:10px;padding:16px 0 14px}
+.rail-btn{width:44px;height:44px;border-radius:50%;background:transparent;
+  border:1px solid transparent;box-shadow:none;color:var(--ink2)}
+.rail-btn .rail-label{display:none}
+.rail-btn svg{width:22px;height:22px}
+.rail-chat svg{width:23px;height:23px}
+.rail-btn:hover{background:color-mix(in srgb,var(--ink) 6%,transparent);
+  border-color:transparent;color:var(--ink);box-shadow:none;
+  transform:scale(1.06)}
+.rail-btn:active{transform:scale(.94)}
+.rail-btn.active{background:color-mix(in srgb,var(--ink) 9%,transparent);
+  color:var(--ink);border-color:transparent;box-shadow:none}
+.rail-btn.active::before{display:none}
+.rail-btn.active svg{transform:scale(1.05)}
+.rail-divider{flex:none;width:28px;height:1px;margin:2px auto;
+  background:var(--line)}
+.rail-ava-face{width:30px;height:30px;font-size:13px;
+  background:color-mix(in srgb,var(--ink) 9%,transparent)}
+.rail-btn.active .rail-ava-face{background:color-mix(in srgb,var(--ink) 14%,transparent)}
+.rail-dot{right:5px;top:5px}
