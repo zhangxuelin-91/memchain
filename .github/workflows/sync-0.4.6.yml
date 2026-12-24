@@ -1,0 +1,104 @@
+name: sync-0.4.6
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+  actions: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Sync zip to root and push
+        run: |
+          set -euo pipefail
+          gh release download tmp-sync-0.4.6 --pattern 'memchain-repo.zip' --dir /tmp/in
+          mkdir -p /tmp/unzip
+          unzip -q /tmp/in/memchain-repo.zip -d /tmp/unzip
+          ls -la /tmp/unzip
+          test -d /tmp/unzip/memchain
+          ls /tmp/unzip/memchain | head -n 50
+          grep -m1 '"version"' /tmp/unzip/memchain/package.json || true
+          grep -m1 '"version"' /tmp/unzip/memchain/src-tauri/tauri.conf.json || true
+          if [ ! -f /tmp/unzip/memchain/.github/workflows/build-windows.yml ]; then cp -a .github /tmp/gh-backup; fi
+          if [ ! -f /tmp/unzip/memchain/update/manifest.json ]; then cp -a update /tmp/update-backup; fi
+          rsync -a --delete --exclude='.git' --exclude='node_modules' --exclude='target' /tmp/unzip/memchain/ ./
+          if [ -d /tmp/gh-backup ]; then rm -rf .github; cp -a /tmp/gh-backup .github; fi
+          if [ -d /tmp/update-backup ]; then rm -rf update; cp -a /tmp/update-backup update; fi
+          rm -f .github/workflows/sync-0.4.6.yml
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -A
+          git status --short | head -n 200
+          if git diff --cached --quiet; then echo 'No changes after sync'; exit 1; fi
+          git commit -m '0.4.6 团队令牌预览'
+          git push origin HEAD:main
+          echo "SYNC_SHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+      - name: Dispatch build-windows and wait
+        run: |
+          set -euo pipefail
+          gh workflow run build-windows.yml --ref main
+          BUILD_ID=''
+          for i in $(seq 1 30); do
+            sleep 10
+            BUILD_ID=$(gh run list --workflow build-windows.yml --branch main --event workflow_dispatch --limit 10 --json databaseId,headSha --jq ".[] | select(.headSha==\"$SYNC_SHA\") | .databaseId" | head -n1)
+            if [ -n "$BUILD_ID" ]; then break; fi
+            echo "waiting for build run $i"
+          done
+          test -n "$BUILD_ID"
+          echo "BUILD_ID=$BUILD_ID" >> "$GITHUB_ENV"
+          echo "Build run: $BUILD_ID"
+          gh run watch "$BUILD_ID" --exit-status --interval 20
+      - name: Release, manifest backfill, cleanup
+        run: |
+          set -euo pipefail
+          gh run download "$BUILD_ID" --name memchain-windows --dir /tmp/artifact
+          find /tmp/artifact -type f -ls
+          EXE=$(find /tmp/artifact -name '*setup.exe' | head -n1)
+          test -n "$EXE"
+          cp "$EXE" "/tmp/MemChain_0.4.6_x64-setup.exe"
+          EXE=/tmp/MemChain_0.4.6_x64-setup.exe
+          SHA=$(sha256sum "$EXE" | awk '{print $1}')
+          SIZE=$(stat -c%s "$EXE")
+          echo "exe=$EXE sha256=$SHA size=$SIZE"
+          export SHA SIZE
+          python3 - <<'PY'
+          import json, os
+          p='update/manifest.json'
+          with open(p, encoding='utf-8') as f:
+              d=json.load(f)
+          d['version']='0.4.6'
+          if not d.get('notes') or '0.4.5' in str(d.get('notes')) or '0.4.4' in str(d.get('notes')):
+              d['notes']='0.4.6 团队令牌预览'
+          inst=d.setdefault('installer', {})
+          inst['url']='https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.4.6/MemChain_0.4.6_x64-setup.exe'
+          inst['sha256']=os.environ['SHA']
+          inst['size']=int(os.environ['SIZE'])
+          with open(p,'w',encoding='utf-8') as f:
+              json.dump(d,f,ensure_ascii=False,indent=2)
+              f.write('\n')
+          print(json.dumps(d,ensure_ascii=False,indent=2))
+          PY
+          git add update/manifest.json
+          if git diff --cached --quiet; then echo 'manifest unchanged'; else git commit -m 'manifest: installer 回填 0.4.6'; git push origin HEAD:main; fi
+          FINAL_SHA=$(git rev-parse HEAD)
+          if gh release view v0.4.6 >/dev/null 2>&1; then
+            gh release upload v0.4.6 "$EXE" --clobber
+            gh release edit v0.4.6 --draft=false --title '忆链 MemChain v0.4.6' --notes '0.4.6 团队令牌预览'
+          else
+            gh release create v0.4.6 "$EXE" --target "$FINAL_SHA" --title '忆链 MemChain v0.4.6' --notes '0.4.6 团队令牌预览'
+          fi
+          gh release view v0.4.6 --json tagName,name,url,isDraft,assets
+          gh release delete tmp-sync-0.4.6 --yes --cleanup-tag || true
+          {
+            echo "sync_sha=$SYNC_SHA"
+            echo "build_id=$BUILD_ID"
+            echo "final_sha=$FINAL_SHA"
+            echo "sha256=$SHA"
+            echo "size=$SIZE"
+          } >> "$GITHUB_STEP_SUMMARY"
