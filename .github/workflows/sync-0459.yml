@@ -1,0 +1,35 @@
+name: sync-0459
+on:
+  push:
+    branches: [tmp-0.4.59]
+permissions:
+  contents: write
+jobs:
+  sync:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: tmp-0.4.59
+          fetch-depth: 0
+      - name: Unzip and sync to main
+        run: |
+          set -e
+          test -f memchain-repo.zip
+          rm -rf /tmp/x && mkdir -p /tmp/x
+          ditto -x -k memchain-repo.zip /tmp/x
+          SRC=/tmp/x/memchain
+          test -d "$SRC"
+          python3 -c "import json; v=json.load(open('/tmp/x/memchain/update/manifest.json'))['version']; assert v=='0.4.59', v; print('zip version', v)"
+          git fetch origin main
+          git checkout -B main origin/main
+          python3 -c "import json; v=tuple(map(int,json.load(open('update/manifest.json'))['version'].split('.'))); assert v <= (0,4,59), v; print('main version before', v)"
+          rsync -a --delete --exclude '.git' "$SRC"/ ./
+          rm -f memchain-repo.zip
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git status --short
+          git diff --cached --quiet && echo "no changes" && exit 0
+          git commit -m "0.4.59 白吸附进度条"
+          git push origin main
