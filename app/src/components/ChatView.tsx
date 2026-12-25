@@ -737,19 +737,19 @@ export default function ChatView({ messages, sessionId = null, busy, ctx, typing
             <i className="l2" style={{ width: pct(ctx?.l2 ?? 0) }} />
             <i className="l3" style={{ width: pct(ctx?.l3 ?? 0) }} />
           </div>
-          {/* 进度头光影（参照图）：粉色光晕锥 + 白色亮芯，锚在总占用末端 */}
+          {/* 进度头光影（参照图）：蓝色光束 + 白芯蓝环亮点，锚在总占用末端 */}
           {((ctx?.l1 ?? 0) + (ctx?.l2 ?? 0) + (ctx?.l3 ?? 0)) > 0 && (
             <i className="ctx-head" style={{
-              left: pct((ctx?.l1 ?? 0) + (ctx?.l2 ?? 0) + (ctx?.l3 ?? 0)),
+              left: `max(7px,min(calc(100% - 7px),${pct((ctx?.l1 ?? 0) + (ctx?.l2 ?? 0) + (ctx?.l3 ?? 0))}))`,
               ['--p' as string]: Math.max(0, Math.min(1,
                 (ctx?.l1 ?? 0) + (ctx?.l2 ?? 0) + (ctx?.l3 ?? 0))) * 100,
             } as React.CSSProperties} />
           )}
         </div>
         <div className="legend">
-          <span><i style={{ background: 'color-mix(in srgb,var(--ink) 88%,transparent)' }} />一级 · 近期原文</span>
-          <span><i style={{ background: 'color-mix(in srgb,var(--ink) 36%,transparent)' }} />二级 · 摘要</span>
-          <span><i style={{ background: 'color-mix(in srgb,var(--ink) 14%,transparent)' }} />三级 · 全量索引</span>
+          <span><i style={{ background: '#2f7bff' }} />一级 · 近期原文</span>
+          <span><i style={{ background: '#7db4ff' }} />二级 · 摘要</span>
+          <span><i style={{ background: 'color-mix(in srgb,#2f7bff 30%,transparent)' }} />三级 · 全量索引</span>
           {ctx?.label.startsWith('0 /') && <span>暂无记忆占用</span>}
         </div>
       </div>

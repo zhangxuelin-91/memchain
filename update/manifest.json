@@ -1,8 +1,8 @@
 {
-  "version": "0.4.20",
-  "packageUrl": "package-0.4.20.json",
-  "sha256": "7f1eec3c84e0dbdc23b71d8d911a8d1cf615e965a96da8c8287a233028063d66",
-  "notes": "0.4.20 布局样式冲突收敛",
+  "version": "0.4.21",
+  "packageUrl": "package-0.4.21.json",
+  "sha256": "dff9986d8a5263ed8ef91bc875d25bb55907a965a9aef2ff8740f365485205fe",
+  "notes": "SLC光束蓝色不切+参考图液态玻璃质感全组件",
   "installer": {
     "version": "0.4.19",
     "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.4.19/MemChain_0.4.19_x64-setup.exe",

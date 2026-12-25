@@ -2281,3 +2281,140 @@ html[data-theme="dark"] input:focus,html[data-theme="dark"] textarea:focus{
 .mc-select-menu{z-index:900}
 .toast{z-index:950!important}
 .deliver-menu{z-index:900}
+
+/* ---------- 0.4.21 SLC 光束蓝色 + 前端不切（Avery 截图） ----------
+ * 病根：占用极小时进度头贴轨道最左，光束固定 120px 向左伸出
+ * 卡片，前端被卡片边缘/左栏切掉，只剩半个灰环。改法：光束
+ * 长度随进度头位置收放（--p 为占用百分比数，% 基准即轨道宽），
+ * 最多伸进卡片内边距 20px 且尾端羽化到全透明，前端永远是
+ * 渐隐的光、不是被切的边；头点完整内收（left 在 ChatView 钳制）。
+ * 颜色按 Avery 改蓝色：填充三级蓝、光束蓝晕、白芯蓝环亮点。 */
+.ctxbar .track{background:color-mix(in srgb,#2f7bff 13%,transparent)}
+html[data-theme="dark"] .ctxbar .track{
+  background:color-mix(in srgb,#5ea2ff 20%,transparent)}
+.ctxbar .track .l1{background:linear-gradient(90deg,#1c5fd6,#2f7bff 68%,#5ea2ff)}
+.ctxbar .track .l2{background:linear-gradient(90deg,#7db4ff,#a9ccff)}
+.ctxbar .track .l3{background:
+  linear-gradient(90deg,transparent,color-mix(in srgb,#fff 40%,transparent)),
+  repeating-linear-gradient(45deg,
+    color-mix(in srgb,#2f7bff 30%,transparent) 0 5px,
+    color-mix(in srgb,#2f7bff 14%,transparent) 5px 10px)}
+.ctxbar .ctx-head{
+  width:min(170px,calc(var(--p,0)*1% + 20px));height:46px;
+  background:radial-gradient(ellipse 78% 38% at 100% 50%,
+    rgba(255,255,255,.98) 0%,
+    rgba(140,190,255,.60) 26%,
+    rgba(47,123,255,.24) 52%,
+    transparent 76%);
+  -webkit-mask-image:radial-gradient(ellipse 82% 66% at 100% 50%,#000 48%,transparent 96%);
+  mask-image:radial-gradient(ellipse 82% 66% at 100% 50%,#000 48%,transparent 96%)}
+html[data-theme="dark"] .ctxbar .ctx-head{
+  background:radial-gradient(ellipse 78% 38% at 100% 50%,
+    rgba(255,255,255,.98) 0%,
+    rgba(120,180,255,.62) 26%,
+    rgba(64,140,255,.30) 52%,
+    transparent 76%)}
+.ctxbar .ctx-head::before{right:1px;width:calc(100% - 4px);height:2px;
+  background:linear-gradient(90deg,transparent,
+    rgba(94,162,255,.55) 55%,#cfe5ff);
+  -webkit-mask-image:linear-gradient(90deg,transparent,#000 55%);
+  mask-image:linear-gradient(90deg,transparent,#000 55%)}
+.ctxbar .ctx-head::after{right:0;width:11px;height:11px;
+  transform:translate(50%,-50%);
+  background:radial-gradient(circle,#fff 0 34%,#5ea2ff 62%,#1c5fd6 100%);
+  box-shadow:0 0 8px 2px rgba(94,162,255,.85),
+    0 0 24px 9px rgba(47,123,255,.38)}
+/* 暗色头点旧粉色光晕（0.3.98 --pop）特异性更高，须同口径覆盖，
+ * 否则粉楔被父级 mask 在盒边竖切（真实渲染复核发现） */
+html[data-theme="dark"] .ctxbar .ctx-head::after{
+  box-shadow:0 0 8px 2px rgba(120,180,255,.90),
+    0 0 26px 10px rgba(64,140,255,.45)}
+
+/* 光束盒右缘留 26px 羽化区：头点光晕不再被 mask 在盒边竖切 */
+.ctxbar .ctx-head{
+  width:calc(min(170px,calc(var(--p,0)*1% + 20px)) + 26px);
+  transform:translate(calc(-100% + 26px),-50%);
+  background:radial-gradient(ellipse 72% 38% at calc(100% - 26px) 50%,
+    rgba(255,255,255,.98) 0%,
+    rgba(140,190,255,.60) 26%,
+    rgba(47,123,255,.24) 52%,
+    transparent 76%);
+  -webkit-mask-image:radial-gradient(ellipse 58% 62% at calc(100% - 26px) 50%,#000 42%,transparent 88%);
+  mask-image:radial-gradient(ellipse 58% 62% at calc(100% - 26px) 50%,#000 42%,transparent 88%)}
+html[data-theme="dark"] .ctxbar .ctx-head{
+  background:radial-gradient(ellipse 72% 38% at calc(100% - 26px) 50%,
+    rgba(255,255,255,.98) 0%,
+    rgba(120,180,255,.62) 26%,
+    rgba(64,140,255,.30) 52%,
+    transparent 76%)}
+.ctxbar .ctx-head::before{right:27px;width:calc(100% - 56px)}
+.ctxbar .ctx-head::after{right:26px}
+
+/* ---------- 0.4.21 续：参考图质感全组件（Avery 截图） ----------
+ * 参考图是深色导航条的液态玻璃质感：半透深底+斜向镜面光带
+ * （一道亮带+一道弱带斜扫）+顶部高光边+底部一条细亮线，
+ * 光在玻璃本体里折射，不是外加垫层/光晕。全部浮动组件同
+ * 口径：噪点颗粒+斜光带+镜面 sheen+半透底，backdrop 高斯
+ * 模糊不变；浅色同构（白光带），暗色光带更亮、底更深。
+ * 无外投影（模糊矩形教训），分离靠本体质感+细玻璃线。 */
+header,.ctxbar,.composer .box,.composer-box,#right,#rightTabs,
+.rail-bar,.left-panel,.goalbar,.deliver-strip,.slash,#approvalBar,
+.ask-card,.ctxmenu,.ava-menu,.dsh-menu,.at-menu,.deliver-menu,
+.plug-add-menu,.perm-menu,.turn-panel,.mc-select-menu,
+.top-search .ts-bar,.top-search .ts-drop,#graphBar,.graph-composer,
+.plug-head,.team-page-head,.left-panel .new-btn,.modal{
+  background-image:
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='140' height='140'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='2' stitchTiles='stitch'/%3E%3CfeColorMatrix type='saturate' values='0'/%3E%3C/filter%3E%3Crect width='140' height='140' filter='url(%23n)' opacity='0.34'/%3E%3C/svg%3E"),
+    linear-gradient(112deg,transparent 18%,
+      rgba(255,255,255,.70) 33%,rgba(110,145,200,.16) 45%,
+      transparent 57%,rgba(255,255,255,.38) 72%,transparent 86%),
+    linear-gradient(165deg,color-mix(in srgb,#fff 30%,transparent),transparent 46%),
+    linear-gradient(180deg,
+      color-mix(in srgb,var(--panel) 52%,transparent),
+      color-mix(in srgb,var(--panel) 38%,transparent))!important;
+  background-size:140px 140px,220% 220%,180% 180%,100% 100%;
+  background-position:0 0,72% 0,0 0,0 0;
+  background-blend-mode:overlay,normal,normal,normal;
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.75),
+    inset 1px 0 0 rgba(255,255,255,.28),
+    inset 0 -1px 0 rgba(255,255,255,.55),
+    inset -1px 0 0 color-mix(in srgb,var(--ink) 5%,transparent)!important}
+html[data-theme="dark"] header,html[data-theme="dark"] .ctxbar,
+html[data-theme="dark"] .composer .box,html[data-theme="dark"] .composer-box,
+html[data-theme="dark"] #right,html[data-theme="dark"] #rightTabs,
+html[data-theme="dark"] .rail-bar,html[data-theme="dark"] .left-panel,
+html[data-theme="dark"] .goalbar,html[data-theme="dark"] .deliver-strip,
+html[data-theme="dark"] .slash,html[data-theme="dark"] #approvalBar,
+html[data-theme="dark"] .ask-card,html[data-theme="dark"] .ctxmenu,
+html[data-theme="dark"] .ava-menu,html[data-theme="dark"] .dsh-menu,
+html[data-theme="dark"] .at-menu,html[data-theme="dark"] .deliver-menu,
+html[data-theme="dark"] .plug-add-menu,html[data-theme="dark"] .perm-menu,
+html[data-theme="dark"] .turn-panel,html[data-theme="dark"] .mc-select-menu,
+html[data-theme="dark"] .top-search .ts-bar,
+html[data-theme="dark"] .top-search .ts-drop,
+html[data-theme="dark"] #graphBar,html[data-theme="dark"] .graph-composer,
+html[data-theme="dark"] .plug-head,html[data-theme="dark"] .team-page-head,
+html[data-theme="dark"] .left-panel .new-btn,
+html[data-theme="dark"] .modal{
+  background-image:
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='140' height='140'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='2' stitchTiles='stitch'/%3E%3CfeColorMatrix type='saturate' values='0'/%3E%3C/filter%3E%3Crect width='140' height='140' filter='url(%23n)' opacity='0.26'/%3E%3C/svg%3E"),
+    linear-gradient(112deg,transparent 16%,
+      rgba(255,255,255,.20) 33%,rgba(255,255,255,.05) 44%,
+      transparent 57%,rgba(255,255,255,.11) 73%,transparent 87%),
+    linear-gradient(165deg,color-mix(in srgb,#fff 10%,transparent),transparent 46%),
+    linear-gradient(180deg,
+      color-mix(in srgb,var(--panel) 58%,transparent),
+      color-mix(in srgb,var(--panel) 44%,transparent))!important;
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.20),
+    inset 1px 0 0 rgba(255,255,255,.08),
+    inset 0 -1px 0 rgba(255,255,255,.22),
+    inset -1px 0 0 rgba(0,0,0,.30)!important}
+@media (prefers-reduced-transparency:reduce){
+  header,.ctxbar,.composer .box,.composer-box,#right,#rightTabs,
+  .rail-bar,.left-panel,.goalbar,.deliver-strip,.slash,#approvalBar,
+  .ask-card,.ctxmenu,.ava-menu,.dsh-menu,.at-menu,.deliver-menu,
+  .plug-add-menu,.perm-menu,.turn-panel,.mc-select-menu,
+  .top-search .ts-bar,.top-search .ts-drop,#graphBar,.graph-composer,
+  .plug-head,.team-page-head,.left-panel .new-btn,.modal{
+    background-image:none!important;background-color:var(--panel)!important;
+    -webkit-backdrop-filter:none;backdrop-filter:none}}

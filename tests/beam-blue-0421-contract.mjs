@@ -1,0 +1,18 @@
+import fs from 'node:fs';
+const css=fs.readFileSync('app/src/styles/glass.css','utf8');
+const tail=css.slice(css.indexOf('0.4.21 SLC 光束蓝色'));
+const chat=fs.readFileSync('app/src/components/ChatView.tsx','utf8');
+let pass=0,fail=0;const t=(n,c)=>{c?pass++:fail++;console.log(c?'ok':'FAIL',n)};
+t('0.4.21段存在',tail.length>300);
+t('光束随头收放不伸出卡',/width:min\(170px,calc\(var\(--p,0\)\*1% \+ 20px\)\)/.test(tail));
+t('尾端羽化全透明',/transparent 76%/.test(tail)&&/mask-image:radial-gradient\(ellipse 82% 66%/.test(tail));
+t('填充三级蓝',tail.includes('linear-gradient(90deg,#1c5fd6,#2f7bff 68%,#5ea2ff)')&&tail.includes('#7db4ff'));
+t('光束蓝晕白芯蓝环',tail.includes('rgba(47,123,255,.24)')&&tail.includes('#5ea2ff 62%,#1c5fd6'));
+t('暗色蓝光束',/html\[data-theme="dark"\] \.ctxbar \.ctx-head/.test(tail));
+t('头点完整内收',chat.includes('max(7px,min(calc(100% - 7px),'));
+t('图例蓝',chat.includes("background: '#2f7bff'")&&chat.includes("background: '#7db4ff'"));
+t('光束右羽化区',tail.includes('translate(calc(-100% + 26px),-50%)'));
+t('参考图质感斜光带',tail.includes('linear-gradient(112deg,transparent 18%')&&tail.includes('rgba(255,255,255,.20) 33%'));
+t('质感全组件名单',['header,.ctxbar','.rail-bar,.left-panel','.top-search .ts-bar','#graphBar'].every(x=>tail.includes(x)));
+t('细亮底边无外影',tail.includes('inset 0 -1px 0 rgba(255,255,255,.22)'));
+console.log(`${pass}/${pass+fail}`);process.exit(fail?1:0);
