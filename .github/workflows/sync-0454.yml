@@ -1,0 +1,34 @@
+name: sync-0454
+on:
+  workflow_dispatch:
+  push:
+    branches: [tmp-0.4.54]
+    paths: ['.github/workflows/sync-0454.yml']
+permissions:
+  contents: write
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: tmp-0.4.54
+          fetch-depth: 0
+      - name: Unzip and sync to main
+        run: |
+          set -e
+          mkdir -p /tmp/unz
+          unzip -q memchain-repo.zip -d /tmp/unz
+          test -d /tmp/unz/memchain
+          echo "unzipped:"; ls /tmp/unz/memchain | head -50
+          git config user.name "zhangxuelin-91"
+          git config user.email "zhangxuelin-91@users.noreply.github.com"
+          git fetch origin main
+          git checkout -B main origin/main
+          rsync -a --delete --exclude='.git/' --exclude='memchain-repo.zip' --exclude='.github/workflows/sync-*.yml' /tmp/unz/memchain/ ./
+          rm -f memchain-repo.zip .github/workflows/sync-0454.yml
+          git add -A
+          git status --short | head -100
+          if git diff --cached --quiet; then echo "no changes"; exit 0; fi
+          git commit -m "0.4.54 选中柔光"
+          git push origin main
