@@ -5,7 +5,7 @@
   "notes": "0.4.31 更新落地与记忆引擎断连根治（含core壳需装新版）",
   "installer": {
     "version": "0.4.31",
-    "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.4.31/忆链 MemChain_0.4.31_x64-setup.exe",
+    "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.4.31/MemChain_0.4.31_x64-setup.exe",
     "notes": "0.4.31 更新落地与记忆引擎断连根治（含core壳需装新版）",
     "sha256": "63322a1cf68da7776d7301c81c60fa75bf18861f7f6f1cc4bebc897940713560"
   }
