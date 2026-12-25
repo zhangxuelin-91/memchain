@@ -1,0 +1,31 @@
+name: sync-0449
+on:
+  push:
+    branches: ["tmp-0.4.49"]
+    paths: [".github/workflows/sync-0449.yml"]
+permissions:
+  contents: write
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: tmp-0.4.49
+          fetch-depth: 0
+      - name: Unzip and sync to main
+        run: |
+          set -e
+          unzip -q memchain-repo.zip -d /tmp/z
+          ls /tmp/z
+          test -d /tmp/z/memchain
+          grep -rn "0.4.49" /tmp/z/memchain/update/manifest.json
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B main origin/main
+          rsync -a --delete --exclude .git /tmp/z/memchain/ ./
+          git add -A
+          git status --short | head -100
+          git diff --cached --stat | tail -5
+          git commit -m "0.4.49 弹窗玻璃" || echo "no changes"
+          git push origin main
