@@ -1056,6 +1056,11 @@ html[data-theme="dark"] .ctxbar .ctx-head{
 .multi-mask.phase-enter{opacity:0}
 .multi-mask.phase-open{opacity:1}
 .multi-mask.phase-closing{opacity:0;pointer-events:none}
+/* 内层面板不套玻璃：弹窗本体已是玻璃，内层再套一层半透
+ * 叠加成近黑方角黑板（Avery 截图 image-6436e61d）。 */
+.multi-panel{background:transparent!important;border:none!important;
+  box-shadow:none!important;-webkit-backdrop-filter:none!important;
+  backdrop-filter:none!important}
 .multi-modal{animation:none!important;width:min(640px,100%);
   transition:opacity .3s ease,
     transform .38s cubic-bezier(.22,1.25,.36,1)}
@@ -2326,7 +2331,7 @@ html[data-theme="dark"] .ctxbar .ctx-head{
 .plug-add-menu,.perm-menu,.turn-panel,.mc-select-menu,.model-pop,
 .top-search .ts-bar,.top-search .ts-drop,.graph-composer,
 .left-panel .new-btn,.modal,
-.installer-card,.deliver-viewer,.domain-modal,.multi-panel,.panel-modal,
+.installer-card,.deliver-viewer,.domain-modal,.panel-modal,
 .toast,.team-remark-box,.team-assign-menu,.sess-drag-ghost,#hintBar,
 .team-drawer,.team-ctx-menu,.tabs,.team-tabs,.plug-tabs{
   /* iOS 26 Liquid Glass regular：无固有色取下层色，中性镜面
@@ -2364,7 +2369,6 @@ html[data-theme="dark"] .modal,
 html[data-theme="dark"] .installer-card,
 html[data-theme="dark"] .deliver-viewer,
 html[data-theme="dark"] .domain-modal,
-html[data-theme="dark"] .multi-panel,
 html[data-theme="dark"] .panel-modal,
 html[data-theme="dark"] .toast,
 html[data-theme="dark"] .team-remark-box,
@@ -2431,7 +2435,7 @@ html[data-theme="dark"] .plug-head,html[data-theme="dark"] .team-page-head{
 .mp-card,.provider-card,.acct-card,.plug-card,.plug-sec,.plug-row,
 .team-mod,.team-slot,.team-god-clone,.team-announce,.set-row,
 .card,.msg .card,.plan-card,.traj-row,.log-item,.file-row,.member,
-.task-item,.multi-node,.msg .body,.icon-btn,.pill,.btn-line,.chip-btn,
+.task-item,.multi-node,.multi-agent,.msg .body,.icon-btn,.pill,.btn-line,.chip-btn,
 .ts-chip,.tagchip,.mc-select,.goalplan,.team-info-summary div,.team-deco,
 .tool,.ask-opt,.balance-card,.cfg-btn,.code-input,.deliver-open,.file-preview,.goalplan-tasks li,.hub-input,.mc-cancel,.memref button,.branch button,.msg-actions button,.tool-btn,.model-sel,.perm-sel,.searchbox,.set-nav,.setnav button,.team-input,.team-room-code,.tnode,.v39-search,.field input,.field select,.field textarea,.model-cfg input,.model-cfg select,.mp-field input,.mp-field select,.node-edit input,.node-edit textarea,.preview-bar input,.scope-search,#page-mistakes .mk-search,#graphBar,#graphSide,.plug-expand,.plug-refresh,.deliver-viewer-bar,.goalplan-edit,.mp-mode,.mp-effort,.plug-profile-head,.hub-tabs button,.mp-seg button,.prov button,.lan button,.userbar .ub-btn,.navrow,.sessrow,.setnav,.mp-modelrow,.plug-ic,.team-god-bar,.mirror-card,.kb-card,.free-card,
 .team-discover,.team-invite,.team-drawer-row,.team-skill-row,.team-info-card,.team-god-picker button,.team-skill-chips i,.team-god-msg,.team-chat-msg p,.btn.ghost,.crumb button,.ns-tag,.cmd,table.grid th,#authMsg,.update-bar,.impbar,.goalbar button,#optNote button,.md-code,.md-code-bar button,.md-table th,.attach-chip button,.deliver-viewer-bar button,.traj-ic,#graphBar .gt,.tnode-toggle,.tree-toggle,#multiBar,#multiBar button,.navrow kbd,.members i,.plug-exp,.plug-status,.plug-mistake,.mp-fold>button,.preset-card,.fr-card,.set-main,.mp-seg,.mp-modeseg{
@@ -2483,7 +2487,7 @@ html[data-theme="dark"] .log-item,
 html[data-theme="dark"] .file-row,
 html[data-theme="dark"] .member,
 html[data-theme="dark"] .task-item,
-html[data-theme="dark"] .multi-node,
+html[data-theme="dark"] .multi-node,html[data-theme="dark"] .multi-agent,
 html[data-theme="dark"] .msg .body,
 html[data-theme="dark"] .icon-btn,
 html[data-theme="dark"] .pill,
@@ -2561,13 +2565,13 @@ header,.ctxbar,.composer .box,.composer-box,#right,#rightTabs,
 .plug-add-menu,.perm-menu,.turn-panel,.mc-select-menu,.model-pop,
 .top-search .ts-bar,.top-search .ts-drop,#graphBar,#graphSide,.graph-composer,
 .plug-head,.team-page-head,.left-panel .new-btn,.modal,.mc-card,
-.installer-card,.deliver-viewer,.domain-modal,.multi-panel,.panel-modal,
+.installer-card,.deliver-viewer,.domain-modal,.panel-modal,
 .toast,.team-remark-box,.team-assign-menu,.sess-drag-ghost,#hintBar,.role-card,.domain-card,.plug-profile,.team-god-win,.node-detail,.side-page,.tool-card,.attach-chip,.hub-row,.mp-form,.installer-notes,.team-chat,.plug-client,.detail-head,.mem-msg,.mk-item,.stat,.detail-card,.detail-empty,.lan-card,.deliver-card,.hint-item,
 .mp-card,.provider-card,.acct-card,.plug-card,.plug-sec,.plug-row,
 .team-mod,.team-slot,
 .team-god-clone,.team-drawer,.team-ctx-menu,.team-announce,.set-row,
 .card,.msg .card,.plan-card,.traj-row,.log-item,.file-row,.member,
-.task-item,.multi-node,.msg .body,.icon-btn,.pill,.btn-line,.chip-btn,
+.task-item,.multi-node,.multi-agent,.msg .body,.icon-btn,.pill,.btn-line,.chip-btn,
 .ts-chip,.tabs,.tagchip,.mc-select,.team-tabs,.plug-tabs,.tool,.ask-opt,.balance-card,.cfg-btn,.searchbox,.set-nav,.set-main,.sessrow,.navrow,#graphBar,#graphSide,.preset-card,.fr-card,.team-discover,.team-invite,.team-drawer-row,.team-skill-row,.team-info-card,.team-god-picker button,.team-skill-chips i,.team-god-msg,.team-chat-msg p,.btn.ghost,.crumb button,.ns-tag,.cmd,table.grid th,#authMsg,.update-bar,.impbar,.goalbar button,#optNote button,.md-code,.md-code-bar button,.md-table th,.attach-chip button,.deliver-viewer-bar button,.traj-ic,#graphBar .gt,.tnode-toggle,.tree-toggle,#multiBar,#multiBar button,.navrow kbd,.members i,.plug-exp,.plug-status,.plug-mistake,.mp-fold>button,.preset-card,.fr-card,.set-main,.mp-seg,.mp-modeseg{
     background-image:none!important;background-color:var(--panel)!important;
     -webkit-backdrop-filter:none;backdrop-filter:none}}

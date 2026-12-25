@@ -1,8 +1,8 @@
 {
-  "version": "0.4.48",
-  "packageUrl": "package-0.4.48.json",
-  "sha256": "b98524bcbbb5a35cf6d5136251aed279a4e8110dd8236c85048f41dba8630520",
-  "notes": "全覆盖高斯半透高饱和描边发光鼠标吸附",
+  "version": "0.4.49",
+  "packageUrl": "package-0.4.49.json",
+  "sha256": "80d120b4c8542294aebe1cad46f4adf5e1a8072560ae8dcfbd7a1c91d83b927d",
+  "notes": "多智能体弹窗去内层黑板",
   "installer": {
     "version": "0.4.31",
     "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.4.31/MemChain_0.4.31_x64-setup.exe",
