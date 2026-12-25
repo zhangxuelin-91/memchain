@@ -2120,20 +2120,10 @@ body{background:
   radial-gradient(800px 560px at 105% 110%,
     color-mix(in srgb,var(--ink) 5%,transparent),transparent 60%),
   var(--bg)}
+/* 黑夜参考图：顶部 #2e2e2e 向四周沉到 #191919 的炭灰暗角，无彩色光晕 */
 html[data-theme="dark"] body{background:
-  radial-gradient(420px 300px at 4% 12%,
-    color-mix(in srgb,#fff 11%,transparent),transparent 62%),
-  radial-gradient(360px 420px at 10% 46%,
-    color-mix(in srgb,#000 38%,transparent),transparent 64%),
-  radial-gradient(460px 340px at 2% 82%,
-    color-mix(in srgb,#fff 8%,transparent),transparent 62%),
-  radial-gradient(520px 380px at 30% 104%,
-    color-mix(in srgb,#fff 5%,transparent),transparent 64%),
-  radial-gradient(900px 600px at 12% -10%,
-    color-mix(in srgb,#fff 5%,transparent),transparent 60%),
-  radial-gradient(800px 560px at 105% 110%,
-    color-mix(in srgb,#fff 4%,transparent),transparent 60%),
-  var(--bg)}
+  radial-gradient(120% 90% at 50% -18%,#303030 0%,#242424 46%,#1a1a1a 78%),
+  linear-gradient(180deg,#232323,#191919)}
 
 /* ---------- 0.4.20 布局样式冲突收敛（Avery：冲突很大，仔细研究） ----------
  * 三路审计结论：2676 条规则、412 个选择器重复、692 组同属性冲突。
@@ -2357,15 +2347,36 @@ html[data-theme="dark"] #graphBar,html[data-theme="dark"] .graph-composer,
 html[data-theme="dark"] .plug-head,html[data-theme="dark"] .team-page-head,
 html[data-theme="dark"] .left-panel .new-btn,
 html[data-theme="dark"] .modal{
+  /* 参考图主面板近实炭灰：86/76% 落在 #1a 底上约 #353535→#303030，
+   * 只留顶部一道弱镜面与 1px 内高光，不再灰 slab/噪点/斜光带 */
   background-image:
-    radial-gradient(120% 100% at 50% -30%,rgba(255,255,255,.12),transparent 58%),
+    radial-gradient(120% 100% at 50% -30%,rgba(255,255,255,.07),transparent 58%),
     linear-gradient(180deg,
-      color-mix(in srgb,var(--panel) 42%,transparent),
-      color-mix(in srgb,var(--panel) 30%,transparent))!important;
-  box-shadow:inset 0 1px 0 rgba(255,255,255,.26),
-    inset 1px 0 0 rgba(255,255,255,.10),
-    inset 0 -1px 0 rgba(255,255,255,.10),
+      color-mix(in srgb,var(--panel) 86%,transparent),
+      color-mix(in srgb,var(--panel) 76%,transparent))!important;
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.14),
+    inset 1px 0 0 rgba(255,255,255,.06),
+    inset 0 -1px 0 rgba(0,0,0,.38),
     inset -1px 0 0 rgba(0,0,0,.30)!important}
+/* 真磨砂（Avery image-0f62d9a3）：浮层不是实炭灰板——半透深灰
+ * 62/52% + blur(28px) saturate(1.45)，下层鲜艳内容被糊成
+ * 柔和色晕透上来，边缘 1px 亮线、圆角 18px。结构面板保持
+ * 上面的近实炭灰，浮层（菜单/下拉/弹窗/搜索/语义框）才透。 */
+html[data-theme="dark"] .ctxmenu,html[data-theme="dark"] .ava-menu,
+html[data-theme="dark"] .dsh-menu,html[data-theme="dark"] .at-menu,
+html[data-theme="dark"] .deliver-menu,html[data-theme="dark"] .plug-add-menu,
+html[data-theme="dark"] .perm-menu,html[data-theme="dark"] .turn-panel,
+html[data-theme="dark"] .mc-select-menu,html[data-theme="dark"] .modal,
+html[data-theme="dark"] .top-search .ts-drop,
+html[data-theme="dark"] .team-ctx-menu,html[data-theme="dark"] .team-drawer{
+  background-image:linear-gradient(180deg,
+    color-mix(in srgb,#2e2e2e 64%,transparent),
+    color-mix(in srgb,#232323 54%,transparent))!important;
+  -webkit-backdrop-filter:blur(28px) saturate(1.45) brightness(1.04);
+  backdrop-filter:blur(28px) saturate(1.45) brightness(1.04);
+  border:1px solid rgba(255,255,255,.14)!important;border-radius:18px;
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.18),
+    inset 0 -1px 0 rgba(0,0,0,.35),0 18px 44px rgba(0,0,0,.42)!important}
 @media (prefers-reduced-transparency:reduce){
   header,.ctxbar,.composer .box,.composer-box,#right,#rightTabs,
   .rail-bar,.left-panel,.goalbar,.deliver-strip,.slash,#approvalBar,
@@ -2389,10 +2400,12 @@ html[data-theme="dark"] .modal{
   backdrop-filter:blur(40px) saturate(1.7) brightness(1.05)}
 html[data-theme="dark"] .graph-composer{
   background-image:
-    radial-gradient(120% 100% at 50% -30%,rgba(255,255,255,.13),transparent 58%),
+    radial-gradient(120% 100% at 50% -30%,rgba(255,255,255,.08),transparent 58%),
     linear-gradient(180deg,
-      color-mix(in srgb,var(--panel) 44%,transparent),
-      color-mix(in srgb,var(--panel) 32%,transparent))!important}
+      color-mix(in srgb,#2e2e2e 68%,transparent),
+      color-mix(in srgb,#232323 58%,transparent))!important;
+  -webkit-backdrop-filter:blur(28px) saturate(1.45) brightness(1.04);
+  backdrop-filter:blur(28px) saturate(1.45) brightness(1.04)}
 .graph-composer .gc-label{font-size:11.5px;font-weight:650;
   letter-spacing:0;color:var(--muted);line-height:1.45}
 .graph-composer input,.graph-composer select,
@@ -2404,7 +2417,10 @@ html[data-theme="dark"] .graph-composer{
 html[data-theme="dark"] .graph-composer input,
 html[data-theme="dark"] .graph-composer select,
 html[data-theme="dark"] .graph-composer .mc-select{
-  background:color-mix(in srgb,#fff 7%,transparent)!important}
+  /* 参考图搜索/输入是 #131415 内凹井：黑 42% + 内阴影 */
+  background:color-mix(in srgb,#000 42%,transparent)!important;
+  box-shadow:inset 0 2px 6px rgba(0,0,0,.42),
+    inset 0 -1px 0 rgba(255,255,255,.07)!important}
 .graph-composer button{border-radius:12px;
   box-shadow:inset 0 1px 0 rgba(255,255,255,.28)}
 @media (prefers-reduced-transparency:reduce){
