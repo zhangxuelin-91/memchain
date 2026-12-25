@@ -9,7 +9,7 @@ ok('missing leaves dark list',seg.includes('html[data-theme="dark"] .node .card{
 ok('modal inner thin tint no backdrop',seg.includes('.modal :is(.multi-agent,.multi-node,.set-row,.mp-card,.pill,.btn-line,')&&seg.includes('background-color:rgba(255,255,255,.055)!important'));
 ok('menu rows transparent',seg.includes('.plug-add-menu button,.perm-menu button,\n.mc-select-menu .mc-opt')&&seg.includes('background-color:transparent!important;'));
 ok('menu hover translucent not solid',seg.includes('.plug-add-menu button:hover')&&seg.includes('background-color:rgba(255,255,255,.10)!important'));
-ok('no spotlight/glow back',!seg.includes('circle at var(--spot-x')&&!seg.includes('translate(var(--mag-x'));
+ok('soft glow magnetic restored 0.4.54',seg.includes('translate(var(--mag-x),var(--mag-y))'));
 const sb=readFileSync('app/src/components/Sidebar.tsx','utf8');
 ok('drag hint text removed',!sb.includes('sess-drag-hint')&&!sb.includes('拖动排序 · 右拖成子对话 · 左拖升一级'));
 ok('semantic anchored to right rail bottom',seg.includes('#right{position:relative}')&&seg.includes('#tabMemory{flex:1 1 auto;min-height:0;'));

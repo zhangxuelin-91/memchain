@@ -1,0 +1,16 @@
+import {readFileSync} from 'fs';
+const g=readFileSync('app/src/styles/glass.css','utf8');
+const a=readFileSync('app/src/App.tsx','utf8');
+let pass=0,fail=0;const ok=(n,c)=>c?pass++:(fail++,console.log('FAIL',n));
+const seg=g.slice(g.indexOf('选中态系统 + 柔光吸附'));
+ok('model unselected transparent thin seg',seg.includes('.model-pop .mp-opt:not(.sel)')&&seg.includes('rgba(255,255,255,.045)!important'));
+ok('selected blue glass light+dark',seg.includes('.model-pop .mp-opt.sel,.model-pop .mp-seg-btn.sel,')&&seg.includes('html[data-theme="dark"] .model-pop .mp-opt.sel,')&&seg.includes('rgba(10,132,255,.22)!important'));
+ok('selected covers tabs chips nav cards',seg.includes('.team-tabs button.on,')&&seg.includes('.ask-opt.on,.preset-card.on,.role-card.on')&&seg.includes('.sessrow.active,.rail-btn.active,'));
+ok('chip rescue no solid ink',!g.includes('.chip-btn.on,.ts-chip.on,.cat-chip.on,\n.multi-presets .chip-btn.sel{\n  background:var(--ink)'));
+ok('switch droplet spring soft glow',g.includes('radial-gradient(circle at 34% 28%,#fff')&&g.includes('cubic-bezier(.22,1.45,.36,1)')&&g.includes('0 4px 16px rgba(47,123,255,.35)'));
+ok('switch active stretch',g.includes('.switch:active::after,.dsh-switch:active::after{width:26px}'));
+ok('magnetic transform glow vars',seg.includes('transform:translate(var(--mag-x),var(--mag-y))')&&seg.includes('at var(--glow-x,50%) var(--glow-y,50%)'));
+ok('app delegation fine pointer reduced motion',a.includes("matchMedia('(pointer:fine)')")&&a.includes('prefers-reduced-motion: reduce')&&a.includes("requestAnimationFrame(apply)"));
+ok('magnetic capped small only',a.includes('r.width <= 220 && r.height <= 64')&&a.includes('(dx * 6)'));
+ok('ambient dreamy subtle',g.includes('rgba(196,181,253,.24)')&&g.includes('rgba(112,96,180,.13)'));
+console.log(`${pass} passed, ${fail} failed`);process.exit(fail?1:0);

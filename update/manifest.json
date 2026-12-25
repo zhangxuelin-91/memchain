@@ -1,8 +1,8 @@
 {
-  "version": "0.4.52",
-  "packageUrl": "package-0.4.52.json",
-  "sha256": "8fe52cffe6680140b558fff64dcbce061419ab3ed31f532d1e8817329152e41f",
-  "notes": "组件半透高斯补齐：嵌套去叠透、菜单行透、语义框悬浮贴底、去拖动提示文字",
+  "version": "0.4.54",
+  "packageUrl": "package-0.4.54.json",
+  "sha256": "6328c1b081bb89c686ab4da7f3dc0c0ec42c75553b5385eb9165d8419eca23b5",
+  "notes": "选中蓝玻璃柔光吸附开关水珠",
   "installer": {
     "version": "0.4.31",
     "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.4.31/MemChain_0.4.31_x64-setup.exe",

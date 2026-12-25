@@ -546,7 +546,62 @@ export default function App() {
     }, 120);
     return () => clearInterval(iv);
   }, [s.loading]);
-  // 0.4.50 Avery：光影去除——聚光/磁吸委托已删，只留高斯半透。
+  // 0.4.54 Avery：吸附+柔光梦幻动效（大肥鱼/济职社区同款）：
+  // 小控件向指针磁吸 ≤3px、柔光跟随指针，离开归零弹簧回弹；
+  // 大行只光跟随不位移。rAF 节流、细指针才启用、reduced-motion 关。
+  useEffect(() => {
+    if (!matchMedia('(pointer:fine)').matches
+      || matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+    const SEL = '.icon-btn,.pill,.chip-btn,.btn-line,.tool-btn,'
+      + '.left-panel .new-btn,.team-deco button,.rail-bar button,'
+      + '.tabs button,.team-tabs button,.plug-tabs button,.ts-chip,'
+      + '.tagchip,.cfg-btn,.deliver-open,.switch,.dsh-switch,.mp-seg-btn,'
+      + '.mp-opt,.sessrow,.plug-nav button,.set-nav button,.preset-card,'
+      + '.role-card,.ask-opt,.mc-opt';
+    let cur: HTMLElement | null = null;
+    let raf = 0;
+    let last: PointerEvent | null = null;
+    const reset = (el: HTMLElement | null) => {
+      if (!el) return;
+      el.style.setProperty('--mag-x', '0px');
+      el.style.setProperty('--mag-y', '0px');
+    };
+    const apply = () => {
+      raf = 0;
+      const e = last;
+      if (!e) return;
+      const el = (e.target as HTMLElement | null)?.closest?.(SEL) as
+        HTMLElement | null;
+      if (el !== cur) { reset(cur); cur = el; }
+      if (!el) return;
+      const r = el.getBoundingClientRect();
+      if (!r.width || !r.height) return;
+      const dx = (e.clientX - r.left) / r.width - 0.5;
+      const dy = (e.clientY - r.top) / r.height - 0.5;
+      el.style.setProperty('--glow-x', `${((dx + 0.5) * 100).toFixed(1)}%`);
+      el.style.setProperty('--glow-y', `${((dy + 0.5) * 100).toFixed(1)}%`);
+      const small = r.width <= 220 && r.height <= 64;
+      el.style.setProperty('--mag-x', small ? `${(dx * 6).toFixed(2)}px` : '0px');
+      el.style.setProperty('--mag-y', small ? `${(dy * 5).toFixed(2)}px` : '0px');
+    };
+    const move = (e: PointerEvent) => {
+      last = e;
+      if (!raf) raf = requestAnimationFrame(apply);
+    };
+    const out = (e: PointerEvent) => {
+      if (cur && !cur.contains(e.relatedTarget as Node | null)) {
+        reset(cur); cur = null;
+      }
+    };
+    addEventListener('pointermove', move, { passive: true });
+    addEventListener('pointerout', out, { passive: true });
+    return () => {
+      removeEventListener('pointermove', move);
+      removeEventListener('pointerout', out);
+      if (raf) cancelAnimationFrame(raf);
+      reset(cur);
+    };
+  }, []);
   // 启动后后台同步知识库（实时更新，不挡开屏/聊天）
   useEffect(() => {
     if (s.conn !== 'online') return;
