@@ -1,13 +1,11 @@
 {
-  "version": "0.4.19",
-  "packageUrl": "package-0.4.19.json",
-  "sha256": "048b2a0e850f10977d594997e24be7c172a8e7fcf5a69f9655df12b79a85fc3b",
-  "notes": "0.4.19 团队墓碑记忆事实级交付缓存磨砂去光晕",
+  "version": "0.4.20",
+  "packageUrl": "package-0.4.20.json",
+  "sha256": "7f1eec3c84e0dbdc23b71d8d911a8d1cf615e965a96da8c8287a233028063d66",
+  "notes": "0.4.20 布局样式冲突收敛",
   "installer": {
     "version": "0.4.19",
     "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.4.19/MemChain_0.4.19_x64-setup.exe",
-    "notes": "0.4.19 团队记忆交付磨砂（含core需装新版）",
-    "sha256": "4512f9c78c25f6b9c3c20002d82bb50fdcb1aac1e8e3e599106cf5dc8e6a37d7",
-    "size": 34434911
+    "notes": "0.4.19 团队记忆（含core需装新版）"
   }
 }

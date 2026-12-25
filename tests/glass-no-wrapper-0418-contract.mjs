@@ -14,7 +14,7 @@ check('暗色本体60→46',sec.includes('var(--panel) 60%')&&sec.includes('var(
 check('流mask短渐隐内容从组件下过',sec.includes('#stream{')&&sec.includes('#000 26px')&&!sec.includes('#000 104px'));
 check('无backdrop/reduced兜底实底',sec.includes('@supports not')&&sec.includes('prefers-reduced-transparency'));
 const vers=['package.json','app/package.json','src-tauri/tauri.conf.json'].map(f=>JSON.parse(read(f)).version);
-check('版本号统一0.4.19',vers.every(v=>v==='0.4.19')&&read('src-tauri/Cargo.toml').includes('version = "0.4.19"')&&read('sidecar/server.mjs').includes("const VERSION = '0.4.19'"));
+check('版本号统一0.4.20',vers.every(v=>v==='0.4.20')&&read('src-tauri/Cargo.toml').includes('version = "0.4.20"')&&read('sidecar/server.mjs').includes("const VERSION = '0.4.20'"));
 check('左栏袋口带删',sec.includes('.left-panel .scroll::before,.left-panel .scroll::after'));
 check('全部浮动组件本体磨砂',sec.includes('header,#right,.goalbar')&&sec.includes('.ctxmenu'));
 check('光束不裁 overflow visible',sec.includes('#center,.ctxbar,.ctxbar .track{overflow:visible!important}'));

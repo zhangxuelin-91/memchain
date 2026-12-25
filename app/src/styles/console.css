@@ -152,64 +152,64 @@
 .graph-composer .gc-label{width:100%;font-size:12px;font-weight:800;letter-spacing:1px;color:var(--muted)}
 .graph-composer select{max-width:none;padding:10px;border:1.5px solid var(--line);border-radius:11px;background:var(--panel2);color:var(--ink);font:inherit;font-size:13px;flex:1 1 130px}
 .graph-composer input{flex:2 1 160px;min-width:0;padding:11px 13px;border:1.5px solid var(--line);border-radius:11px;background:var(--panel2);color:var(--ink);font:inherit}
-.gnode.c-origin{color:#0e9f8a}
-.gnode.c-origin circle{fill:color-mix(in srgb,#0e9f8a 16%,var(--panel));stroke:#0e9f8a;stroke-width:2.6}
-.gnode.c-origin:hover circle{fill:color-mix(in srgb,#0e9f8a 34%,var(--panel))}
-.gnode.c-origin .kind{fill:#0e9f8a}
-.gnode.c-origin.sel circle{stroke-width:5.5;fill:color-mix(in srgb,#0e9f8a 42%,var(--panel));filter:drop-shadow(0 0 7px #0e9f8a)}
-.gnode.c-goal{color:#7c5cd6}
-.gnode.c-goal circle{fill:color-mix(in srgb,#7c5cd6 16%,var(--panel));stroke:#7c5cd6;stroke-width:2.6}
-.gnode.c-goal:hover circle{fill:color-mix(in srgb,#7c5cd6 34%,var(--panel))}
-.gnode.c-goal .kind{fill:#7c5cd6}
-.gnode.c-goal.sel circle{stroke-width:5.5;fill:color-mix(in srgb,#7c5cd6 42%,var(--panel));filter:drop-shadow(0 0 7px #7c5cd6)}
-.gnode.c-tag{color:#2f6fed}
-.gnode.c-tag circle{fill:color-mix(in srgb,#2f6fed 16%,var(--panel));stroke:#2f6fed;stroke-width:2.6}
-.gnode.c-tag:hover circle{fill:color-mix(in srgb,#2f6fed 34%,var(--panel))}
-.gnode.c-tag .kind{fill:#2f6fed}
-.gnode.c-tag.sel circle{stroke-width:5.5;fill:color-mix(in srgb,#2f6fed 42%,var(--panel));filter:drop-shadow(0 0 7px #2f6fed)}
-.gnode.c-break{color:#e8a100}
-.gnode.c-break:hover circle{fill:color-mix(in srgb,#e8a100 34%,var(--panel))}
-.gnode.c-break .kind{fill:#e8a100}
-.gnode.c-break.sel circle{stroke-width:5.5;fill:color-mix(in srgb,#e8a100 42%,var(--panel));filter:drop-shadow(0 0 7px #e8a100)}
-.gnode.c-rag{color:#8a94a6}
-.gnode.c-rag circle{fill:color-mix(in srgb,#8a94a6 16%,var(--panel));stroke:#8a94a6;stroke-width:2.6}
-.gnode.c-rag:hover circle{fill:color-mix(in srgb,#8a94a6 34%,var(--panel))}
-.gnode.c-rag .kind{fill:#8a94a6}
-.gnode.c-rag.sel circle{stroke-width:5.5;fill:color-mix(in srgb,#8a94a6 42%,var(--panel));filter:drop-shadow(0 0 7px #8a94a6)}
-.gnode.c-intent{color:#c24fd0}
-.gnode.c-intent circle{fill:color-mix(in srgb,#c24fd0 16%,var(--panel));stroke:#c24fd0;stroke-width:2.6}
-.gnode.c-intent:hover circle{fill:color-mix(in srgb,#c24fd0 34%,var(--panel))}
-.gnode.c-intent .kind{fill:#c24fd0}
-.gnode.c-intent.sel circle{stroke-width:5.5;fill:color-mix(in srgb,#c24fd0 42%,var(--panel));filter:drop-shadow(0 0 7px #c24fd0)}
-.gnode.c-hint{color:#2ea44f}
-.gnode.c-hint circle{fill:color-mix(in srgb,#2ea44f 16%,var(--panel));stroke:#2ea44f;stroke-width:2.6}
-.gnode.c-hint:hover circle{fill:color-mix(in srgb,#2ea44f 34%,var(--panel))}
-.gnode.c-hint .kind{fill:#2ea44f}
-.gnode.c-hint.sel circle{stroke-width:5.5;fill:color-mix(in srgb,#2ea44f 42%,var(--panel));filter:drop-shadow(0 0 7px #2ea44f)}
-.gnode.c-mistake{color:#d64545}
-.gnode.c-mistake circle{fill:color-mix(in srgb,#d64545 16%,var(--panel));stroke:#d64545;stroke-width:2.6}
-.gnode.c-mistake:hover circle{fill:color-mix(in srgb,#d64545 34%,var(--panel))}
-.gnode.c-mistake .kind{fill:#d64545}
-.gnode.c-mistake.sel circle{stroke-width:5.5;fill:color-mix(in srgb,#d64545 42%,var(--panel));filter:drop-shadow(0 0 7px #d64545)}
-.gnode.c-manual{color:#6b7280}
-.gnode.c-manual circle{fill:color-mix(in srgb,#6b7280 16%,var(--panel));stroke:#6b7280;stroke-width:2.6}
-.gnode.c-manual:hover circle{fill:color-mix(in srgb,#6b7280 34%,var(--panel))}
-.gnode.c-manual .kind{fill:#6b7280}
-.gnode.c-manual.sel circle{stroke-width:5.5;fill:color-mix(in srgb,#6b7280 42%,var(--panel));filter:drop-shadow(0 0 7px #6b7280)}
-.gnode.c-break circle{fill:#e8a100;stroke:#b57d00;stroke-width:2.6}
+.gnode.c-origin{color:var(--kind-origin)}
+.gnode.c-origin circle{fill:color-mix(in srgb,var(--kind-origin) 16%,var(--panel));stroke:var(--kind-origin);stroke-width:2.6}
+.gnode.c-origin:hover circle{fill:color-mix(in srgb,var(--kind-origin) 34%,var(--panel))}
+.gnode.c-origin .kind{fill:var(--kind-origin)}
+.gnode.c-origin.sel circle{stroke-width:5.5;fill:color-mix(in srgb,var(--kind-origin) 42%,var(--panel));filter:drop-shadow(0 0 7px var(--kind-origin))}
+.gnode.c-goal{color:var(--kind-goal)}
+.gnode.c-goal circle{fill:color-mix(in srgb,var(--kind-goal) 16%,var(--panel));stroke:var(--kind-goal);stroke-width:2.6}
+.gnode.c-goal:hover circle{fill:color-mix(in srgb,var(--kind-goal) 34%,var(--panel))}
+.gnode.c-goal .kind{fill:var(--kind-goal)}
+.gnode.c-goal.sel circle{stroke-width:5.5;fill:color-mix(in srgb,var(--kind-goal) 42%,var(--panel));filter:drop-shadow(0 0 7px var(--kind-goal))}
+.gnode.c-tag{color:var(--kind-tag)}
+.gnode.c-tag circle{fill:color-mix(in srgb,var(--kind-tag) 16%,var(--panel));stroke:var(--kind-tag);stroke-width:2.6}
+.gnode.c-tag:hover circle{fill:color-mix(in srgb,var(--kind-tag) 34%,var(--panel))}
+.gnode.c-tag .kind{fill:var(--kind-tag)}
+.gnode.c-tag.sel circle{stroke-width:5.5;fill:color-mix(in srgb,var(--kind-tag) 42%,var(--panel));filter:drop-shadow(0 0 7px var(--kind-tag))}
+.gnode.c-break{color:var(--kind-break)}
+.gnode.c-break:hover circle{fill:color-mix(in srgb,var(--kind-break) 34%,var(--panel))}
+.gnode.c-break .kind{fill:var(--kind-break)}
+.gnode.c-break.sel circle{stroke-width:5.5;fill:color-mix(in srgb,var(--kind-break) 42%,var(--panel));filter:drop-shadow(0 0 7px var(--kind-break))}
+.gnode.c-rag{color:var(--kind-rag)}
+.gnode.c-rag circle{fill:color-mix(in srgb,var(--kind-rag) 16%,var(--panel));stroke:var(--kind-rag);stroke-width:2.6}
+.gnode.c-rag:hover circle{fill:color-mix(in srgb,var(--kind-rag) 34%,var(--panel))}
+.gnode.c-rag .kind{fill:var(--kind-rag)}
+.gnode.c-rag.sel circle{stroke-width:5.5;fill:color-mix(in srgb,var(--kind-rag) 42%,var(--panel));filter:drop-shadow(0 0 7px var(--kind-rag))}
+.gnode.c-intent{color:var(--kind-intent)}
+.gnode.c-intent circle{fill:color-mix(in srgb,var(--kind-intent) 16%,var(--panel));stroke:var(--kind-intent);stroke-width:2.6}
+.gnode.c-intent:hover circle{fill:color-mix(in srgb,var(--kind-intent) 34%,var(--panel))}
+.gnode.c-intent .kind{fill:var(--kind-intent)}
+.gnode.c-intent.sel circle{stroke-width:5.5;fill:color-mix(in srgb,var(--kind-intent) 42%,var(--panel));filter:drop-shadow(0 0 7px var(--kind-intent))}
+.gnode.c-hint{color:var(--kind-hint)}
+.gnode.c-hint circle{fill:color-mix(in srgb,var(--kind-hint) 16%,var(--panel));stroke:var(--kind-hint);stroke-width:2.6}
+.gnode.c-hint:hover circle{fill:color-mix(in srgb,var(--kind-hint) 34%,var(--panel))}
+.gnode.c-hint .kind{fill:var(--kind-hint)}
+.gnode.c-hint.sel circle{stroke-width:5.5;fill:color-mix(in srgb,var(--kind-hint) 42%,var(--panel));filter:drop-shadow(0 0 7px var(--kind-hint))}
+.gnode.c-mistake{color:var(--kind-mistake)}
+.gnode.c-mistake circle{fill:color-mix(in srgb,var(--kind-mistake) 16%,var(--panel));stroke:var(--kind-mistake);stroke-width:2.6}
+.gnode.c-mistake:hover circle{fill:color-mix(in srgb,var(--kind-mistake) 34%,var(--panel))}
+.gnode.c-mistake .kind{fill:var(--kind-mistake)}
+.gnode.c-mistake.sel circle{stroke-width:5.5;fill:color-mix(in srgb,var(--kind-mistake) 42%,var(--panel));filter:drop-shadow(0 0 7px var(--kind-mistake))}
+.gnode.c-manual{color:var(--kind-manual)}
+.gnode.c-manual circle{fill:color-mix(in srgb,var(--kind-manual) 16%,var(--panel));stroke:var(--kind-manual);stroke-width:2.6}
+.gnode.c-manual:hover circle{fill:color-mix(in srgb,var(--kind-manual) 34%,var(--panel))}
+.gnode.c-manual .kind{fill:var(--kind-manual)}
+.gnode.c-manual.sel circle{stroke-width:5.5;fill:color-mix(in srgb,var(--kind-manual) 42%,var(--panel));filter:drop-shadow(0 0 7px var(--kind-manual))}
+.gnode.c-break circle{fill:var(--kind-break);stroke:#b57d00;stroke-width:2.6}
 .gnode.c-break .star{fill:#241a00}
 .gnode.c-rag circle,.gnode.c-intent circle{stroke-dasharray:6 5}
-.gnode .mk-badge{fill:#d64545;stroke:var(--panel);stroke-width:2}
+.gnode .mk-badge{fill:var(--kind-mistake);stroke:var(--panel);stroke-width:2}
 .gnode .mk-bang{fill:#fff;font-size:13px;font-weight:900;pointer-events:none}
 #graphLegend .lg-title{font-weight:850;letter-spacing:1px;margin-bottom:2px}
 .mem-badge{font-size:11px;font-weight:850;letter-spacing:1px;border:1.5px solid var(--ink);border-radius:999px;padding:3px 9px;border-color:var(--ink)}
 #page-mistakes .mk-search{width:100%;box-sizing:border-box;padding:10px 12px;border:1.5px solid var(--line);border-radius:11px;background:var(--panel2);color:var(--ink);font:inherit;margin-bottom:10px}
-.mk-item{border:1.5px solid color-mix(in srgb,#d64545 45%,var(--line));border-radius:13px;padding:10px 12px;margin-bottom:9px;background:var(--panel)}
-.mk-item .mk-wrong{color:#d64545;text-decoration:line-through;font-size:13.5px;line-height:1.6;word-break:break-word}
+.mk-item{border:1.5px solid color-mix(in srgb,var(--kind-mistake) 45%,var(--line));border-radius:13px;padding:10px 12px;margin-bottom:9px;background:var(--panel)}
+.mk-item .mk-wrong{color:var(--kind-mistake);text-decoration:line-through;font-size:13.5px;line-height:1.6;word-break:break-word}
 .mk-item .mk-right{color:var(--ink);font-weight:650;font-size:13.5px;line-height:1.6;word-break:break-word;margin-top:4px}
 .mk-item .mk-meta{font-size:11.5px;color:var(--muted);margin-top:6px;display:flex;gap:8px;align-items:center}
 .mk-item .mk-del{margin-left:auto;border:1px solid var(--line);background:none;color:var(--muted);border-radius:8px;padding:3px 9px;cursor:pointer;font:inherit;font-size:11.5px}
-.mk-item .mk-del:hover{color:#d64545;border-color:#d64545}
+.mk-item .mk-del:hover{color:var(--kind-mistake);border-color:var(--kind-mistake)}
 @media(max-width:720px){
   #graphLegend{display:block;transform:scale(.82);transform-origin:bottom left;bottom:150px;left:8px;line-height:1.9}
 }
@@ -238,8 +238,8 @@
 .tnode-dot.dashed{border-style:dashed}
 .tnode-main{flex:1;min-width:0;display:flex;flex-direction:column;gap:3px}
 .tnode-title{font-size:13.5px;font-weight:700;color:var(--ink);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;line-height:1.3}
-.tnode-star{color:#e8a100;margin-right:4px}
-.tnode-mk{display:inline-flex;align-items:center;justify-content:center;width:15px;height:15px;margin-left:6px;border-radius:50%;background:#d64545;color:#fff;font-size:10.5px;font-weight:900;vertical-align:-2px}
+.tnode-star{color:var(--kind-break);margin-right:4px}
+.tnode-mk{display:inline-flex;align-items:center;justify-content:center;width:15px;height:15px;margin-left:6px;border-radius:50%;background:var(--kind-mistake);color:#fff;font-size:10.5px;font-weight:900;vertical-align:-2px}
 .tnode-meta{font-size:11px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;line-height:1.3}
 .tnode-toggle{position:absolute;z-index:2;display:flex;align-items:center;justify-content:center;min-width:22px;height:22px;padding:0 6px;border-radius:99px;border:1.5px solid var(--line2);background:var(--panel);color:var(--ink2);font:inherit;font-size:11.5px;font-weight:800;cursor:pointer;transition:.15s}
 .tnode-toggle:hover{border-color:var(--ink);color:var(--ink)}
@@ -286,7 +286,7 @@
 .tnode.c-origin,.tnode.c-goal{border-radius:99px}
 .tnode.c-break{border-width:2px;box-shadow:0 8px 24px color-mix(in srgb,var(--kind) 35%,transparent),inset 0 1px 0 var(--glass-hi,transparent)}
 .tnode.c-intent{border-style:dashed}
-.tnode.c-mistake{border-color:#d64545}
+.tnode.c-mistake{border-color:var(--kind-mistake)}
 .gedge{opacity:.55}
 .tree-guide line{stroke-dasharray:2 8;opacity:.7}
 .tnode{cursor:grab}

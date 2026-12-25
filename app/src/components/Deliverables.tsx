@@ -626,6 +626,7 @@ export function DeliverableCard({ file, onMention }: {
   const workPath = session?.workPath || s.health?.workspace || '';
   const readPath = resolvePath(file.path, workPath);
   const [menu, setMenu] = useState(false);
+  const [menuPos, setMenuPos] = useState<{ left: number; top?: number; bottom?: number } | null>(null);
   const [busy, setBusy] = useState(false);
   const [viewer, setViewer] = useState<Viewer | null>(null);
   const [DocViewer, setDocViewer] = useState<React.ComponentType<{ source: Blob; pagination?: boolean; height?: string }> | null>(null);
@@ -760,7 +761,9 @@ export function DeliverableCard({ file, onMention }: {
   useEffect(() => {
     if (!menu) return;
     const close = (e: MouseEvent) => {
-      if (!wrapRef.current?.contains(e.target as Node)) setMenu(false);
+      const t = e.target as Node;
+      if (!wrapRef.current?.contains(t)
+        && !(t as Element).closest?.('.deliver-menu')) setMenu(false);
     };
     document.addEventListener('mousedown', close);
     return () => document.removeEventListener('mousedown', close);
@@ -1097,10 +1100,22 @@ export function DeliverableCard({ file, onMention }: {
           type="button" className="deliver-open-arrow" disabled={busy}
           title="选择打开方式" aria-label="选择打开方式"
           aria-haspopup="menu" aria-expanded={menu}
-          onClick={() => setMenu((v) => !v)}
+          onClick={() => {
+            if (menu) { setMenu(false); return; }
+            const r = arrowBtnRef.current?.getBoundingClientRect();
+            if (r) {
+              const left = Math.max(8, Math.min(r.right - 176, innerWidth - 184));
+              setMenuPos(innerHeight - r.bottom < 190
+                ? { left, bottom: innerHeight - r.top + 6 }
+                : { left, top: r.bottom + 6 });
+            }
+            setMenu(true);
+          }}
         >{IconChevronD}</button>
-        {menu && (
+        {menu && menuPos && createPortal(
           <span className="deliver-menu" role="menu"
+            style={{ position: 'fixed', left: menuPos.left,
+              top: menuPos.top, bottom: menuPos.bottom, right: 'auto' }}
             onKeyDown={(e) => {
               // 菜单键盘：Esc 关闭并把焦点还给箭头，
               // 上下/Home/End 在菜单项间走（旧版只能鼠标）。
@@ -1126,8 +1141,7 @@ export function DeliverableCard({ file, onMention }: {
               <button key={w.id} type="button" role="menuitem"
                 onClick={() => void open(w.id)}>{w.label}</button>
             ))}
-          </span>
-        )}
+          </span>, document.body)}
       </span>
       {/* Portal 到 body（仿 McSelect）：viewer 是 fixed 70vw/70vh，
           但祖先带 backdrop-filter/transform 时 fixed 的包含块变成

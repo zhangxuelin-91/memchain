@@ -60,15 +60,15 @@ export type NodeKind =
   | 'intent' | 'hint' | 'mistake' | 'manual';
 
 export const KIND_COLOR: Record<NodeKind, { c: string; label: string }> = {
-  origin:  { c: '#00b894', label: '起点' },
-  goal:    { c: '#7c3aed', label: '目标' },
-  tag:     { c: '#2563eb', label: 'TAG 关键点' },
-  break:   { c: '#f59e0b', label: '★ 突破点' },
-  rag:     { c: '#06b6d4', label: 'RAG 语义点' },
-  intent:  { c: '#d946ef', label: 'Intent 方向' },
-  hint:    { c: '#22c55e', label: 'Hint 提示' },
-  mistake: { c: '#ef4444', label: '记错（已纠正）' },
-  manual:  { c: '#f97316', label: '手动/其他' },
+  origin:  { c: '#0e9f8a', label: '起点' },
+  goal:    { c: '#7c5cd6', label: '目标' },
+  tag:     { c: '#2f6fed', label: 'TAG 关键点' },
+  break:   { c: '#e8a100', label: '★ 突破点' },
+  rag:     { c: '#8a94a6', label: 'RAG 语义点' },
+  intent:  { c: '#c24fd0', label: 'Intent 方向' },
+  hint:    { c: '#2ea44f', label: 'Hint 提示' },
+  mistake: { c: '#d64545', label: '记错（已纠正）' },
+  manual:  { c: '#6b7280', label: '手动/其他' },
 };
 
 /** kind 文案 → 9 类之一，与单文件 kindClass() 同口径 */
