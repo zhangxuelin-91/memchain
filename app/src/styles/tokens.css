@@ -21,7 +21,8 @@
  * 浅色=珍珠银白底+冰蓝灰台阶+墨蓝黑字，珊瑚橙只作点缀（光束/焦点）；
  * 深色=暖石墨台阶+奶油字+原橙强调，蓝只留用户气泡。60 中性/30 台阶/10 强调。 */
 :root{--bg:#e8edf4;--panel:#f8fafc;--panel2:#edf2f8;--ink:#141922;--ink2:#46536a;--muted:#66738a;--line:#d3dce9;--line2:#bcc9dc;--chip:#e0e8f2;--accent:#141922;--on-accent:#ffffff;--hover:#e6edf6;--shadow:0 12px 40px rgba(20,25,34,.10),0 2px 8px rgba(20,25,34,.06);--radius:16px}
-/* 黑夜 0.4.40 采用济职社区同风格（Avery）：近黑底 #050607/#0a0c0e、
- * 银白字 #f5f7fa、玻璃=白 10%→3%→6% 斜向渐变、线白 9%；
- * 暖石墨/奶油字退场，橙只留光束与点睛（她前令黑夜保持原橙）。 */
-html[data-theme="dark"]{--bg:#050607;--panel:#0d1013;--panel2:#0a0c0e;--ink:#f5f7fa;--ink2:#c2c6ca;--muted:#7d838a;--line:rgba(255,255,255,.09);--line2:rgba(255,255,255,.16);--chip:rgba(255,255,255,.07);--accent:#f5f7fa;--on-accent:#0a0c0e;--hover:rgba(255,255,255,.09);--shadow:0 24px 60px rgba(0,0,0,.45);--radius:24px}
+/* 黑夜 0.4.41 仿哲风壁纸 haowallpaper（Avery 截图+链接，像素采样）：
+ * 外底 #191919、面板 #333~#3a、内井 #121212~#1b、选中 #555、
+ * 主字 #f2f2f2/次 #c9c9c9/弱 #929292、线白 8%。层级靠明度台阶
+ * + 顶部环境光 + 卡片投影（光影），不再近黑同色平涂。橙只点睛。 */
+html[data-theme="dark"]{--bg:#191919;--panel:#3a3a3a;--panel2:#2c2c2c;--ink:#f2f2f2;--ink2:#c9c9c9;--muted:#929292;--line:rgba(255,255,255,.08);--line2:rgba(255,255,255,.15);--chip:#3d3d3d;--accent:#f2f2f2;--on-accent:#1a1a1a;--hover:#454545;--shadow:0 18px 44px rgba(0,0,0,.48),0 3px 10px rgba(0,0,0,.32);--radius:20px}

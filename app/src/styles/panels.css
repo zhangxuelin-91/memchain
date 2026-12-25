@@ -70,7 +70,7 @@ button:disabled{opacity:.55;cursor:not-allowed}
 .team-room-code b{letter-spacing:3px;font-size:18px}
 .team-slots{display:grid;grid-template-columns:repeat(5,1fr);gap:14px}
 @media(max-width:900px){.team-slots{grid-template-columns:repeat(2,1fr)}}
-.team-slot{border:1px solid var(--line);border-radius:20px;padding:16px 12px;text-align:center;background:var(--panel2);display:flex;flex-direction:column;align-items:center;gap:5px;min-height:150px;box-shadow:inset 0 1px 0 rgba(255,255,255,.08)}
+.team-slot{border:1px solid var(--line);border-radius:20px;padding:16px 12px;text-align:center;background:var(--panel2);display:flex;flex-direction:column;align-items:center;gap:5px;min-height:150px;box-shadow:inset 0 1px 0 rgba(255,255,255,.14),0 14px 30px color-mix(in srgb,#000 30%,transparent)}
 .team-slot.ready{border-color:var(--ink)}
 .team-slot.empty{opacity:.65;border-style:dashed}
 .team-slot small{color:var(--muted);font-size:11.5px;word-break:break-all}
@@ -129,10 +129,11 @@ button:disabled{opacity:.55;cursor:not-allowed}
 .team-refactor-main{flex:1;min-width:0}
 .team-deco{position:sticky;top:50%;transform:translateY(-50%);flex:none;display:flex;
   flex-direction:column;gap:6px;padding:10px;border-radius:20px;
-  background:var(--glass-chip,var(--panel2));
+  background-image:linear-gradient(165deg,color-mix(in srgb,var(--panel) 92%,#fff 8%),var(--panel2));
   border:1px solid var(--glass-line,var(--line));
-  box-shadow:inset 0 1px 0 var(--glass-hi,transparent);
-  backdrop-filter:blur(14px) saturate(1.2);
+  box-shadow:inset 0 1px 0 var(--glass-hi,transparent),
+    0 16px 36px color-mix(in srgb,#000 34%,transparent),0 2px 8px color-mix(in srgb,#000 24%,transparent);
+  backdrop-filter:blur(20px) saturate(1.15);
   -webkit-backdrop-filter:blur(14px) saturate(1.2)}
 .team-deco button{display:flex;flex-direction:column;align-items:center;
   gap:5px;padding:12px 10px;border:1px solid transparent;border-radius:14px;min-height:52px;justify-content:center;
@@ -140,8 +141,8 @@ button:disabled{opacity:.55;cursor:not-allowed}
   font-weight:650;cursor:pointer;min-width:76px}
 .team-deco button:hover{color:var(--ink)}
 .team-deco button.on{color:var(--ink);border-color:var(--glass-line,var(--line));
-  background:var(--glass,var(--panel));
-  box-shadow:inset 0 1px 0 var(--glass-hi,transparent)}
+  background-image:linear-gradient(180deg,color-mix(in srgb,var(--ink) 22%,var(--panel)),color-mix(in srgb,var(--ink) 10%,var(--panel2)));
+  box-shadow:inset 0 1px 0 var(--glass-hi,transparent),0 6px 16px color-mix(in srgb,#000 30%,transparent)}
 @media(max-width:760px){
   .team-inroom>.team-page-head,
   .team-page-wrap .team-inroom>.team-announce,
@@ -257,31 +258,50 @@ button:disabled{opacity:.55;cursor:not-allowed}
 .team-home-code span{color:var(--muted);font-size:12px;font-weight:700}
 .team-home-code b{letter-spacing:3px;font-size:16px}
 .team-home-code .team-input{margin-top:0;width:130px}
-.team-info-summary{display:grid;grid-template-columns:repeat(6,1fr);gap:8px;margin:10px 0 14px;height:74px} /* 0.4.28 固定高 */
-.team-info-summary div{border:1px solid var(--line);border-radius:14px;padding:10px;text-align:center}
-.team-info-summary b{display:block;font-size:18px}
+.team-info-summary{display:grid;grid-template-columns:repeat(6,1fr);gap:12px;margin:14px 0;height:78px} /* 固定高 */
+.team-info-summary div{border:1px solid var(--line);border-radius:18px;padding:12px 10px;text-align:center;
+  background-image:radial-gradient(120% 110% at 50% -40%,color-mix(in srgb,#fff 14%,transparent),transparent 58%),
+    linear-gradient(165deg,color-mix(in srgb,var(--panel) 94%,#fff 6%),var(--panel2));
+  box-shadow:inset 0 1px 0 var(--glass-hi,transparent),
+    0 14px 30px color-mix(in srgb,#000 32%,transparent),0 2px 8px color-mix(in srgb,#000 22%,transparent)}
+.team-info-summary b{display:block;font-size:22px;line-height:1.15}
 .team-info-summary span{color:var(--muted);font-size:12px}
 /* 0.4.28 团队信息固定高:最多5人,表头+5行封顶,超限区内滚 */
-.team-info-tablewrap{overflow:auto;height:calc(37px + 5*84px)}
-.team-info-table thead th{position:sticky;top:0;background:var(--panel);z-index:1}
-.team-info-table tbody tr{height:84px}
-.team-info-table tr.team-info-empty{cursor:default;opacity:.45}
-.team-info-table tr.team-info-empty:hover{background:transparent}
-.team-info-table{width:100%;border-collapse:collapse;min-width:860px}
-.team-info-table th{text-align:left;color:var(--muted);font-size:12px;padding:8px;border-bottom:1px solid var(--line)}
-.team-info-table td{padding:10px 8px;border-bottom:1px solid var(--line);vertical-align:top;font-size:13px}
+.team-info-tablewrap{overflow:auto;height:calc(40px + 5*78px + 50px);padding:2px 2px 8px}
+.team-info-table thead th{position:sticky;top:0;z-index:1}
+.team-info-table tbody tr{height:78px}
+.team-info-table tr.team-info-empty{cursor:default;opacity:.68}
+.team-info-table{width:100%;border-collapse:separate;border-spacing:0 10px;min-width:860px}
+.team-info-table th{text-align:left;color:var(--muted);font-size:12px;font-weight:650;padding:2px 12px 0}
+.team-info-table td{padding:14px 12px;vertical-align:middle;font-size:13px;
+  background-image:radial-gradient(90% 130% at 18% -40%,color-mix(in srgb,#fff 12%,transparent),transparent 56%),
+    linear-gradient(165deg,color-mix(in srgb,var(--panel) 95%,#fff 5%),var(--panel2));
+  border-top:1px solid var(--line);border-bottom:1px solid var(--line);
+  box-shadow:inset 0 1px 0 var(--glass-hi,transparent),0 12px 26px color-mix(in srgb,#000 30%,transparent)}
+.team-info-table td:first-child{border-left:1px solid var(--line);border-radius:18px 0 0 18px}
+.team-info-table td:last-child{border-right:1px solid var(--line);border-radius:0 18px 18px 0}
+.team-info-table tr.team-info-empty td{background-image:none;background:color-mix(in srgb,var(--panel2) 88%,transparent);
+  border-top-style:dashed;border-bottom-style:dashed;box-shadow:inset 0 2px 8px color-mix(in srgb,#000 26%,transparent)}
 .team-info-table td small{display:block;color:var(--muted);margin-top:3px;line-height:1.5;
   white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:220px}
 .team-info-table tbody tr{cursor:pointer}
-.team-info-table tbody tr:hover{background:var(--chip)}
+.team-info-table tbody tr:hover td{background-image:radial-gradient(90% 130% at 18% -40%,color-mix(in srgb,#fff 17%,transparent),transparent 56%),
+    linear-gradient(165deg,color-mix(in srgb,var(--hover) 96%,#fff 4%),var(--panel))}
+.team-info-table tr.team-info-empty:hover td{background:color-mix(in srgb,var(--panel2) 88%,transparent)}
 .team-info-table tr.off{opacity:.55}
 .team-info-who{display:flex;align-items:center;gap:9px}
-.team-info-who .ava{width:38px;height:38px;flex:none;position:relative}
+.team-info-who .ava{width:42px;height:42px;flex:none;position:relative;border-radius:50%;
+  display:flex;align-items:center;justify-content:center;font-weight:800;
+  background-image:linear-gradient(150deg,color-mix(in srgb,var(--ink) 30%,var(--panel)),var(--panel2));
+  border:1px solid var(--line2);box-shadow:inset 0 1px 0 var(--glass-hi,transparent),0 8px 18px color-mix(in srgb,#000 34%,transparent)}
 .team-state{font-weight:800}
 .team-state.on{color:#159947}
-.team-viz-bar{height:8px;border-radius:99px;background:var(--chip);overflow:hidden;min-width:110px}
-.team-viz-bar i{display:block;height:100%;border-radius:99px;background:var(--ink)}
-.team-viz-bar.chars i{background:#2f7bff}
+.team-viz-bar{height:9px;border-radius:99px;overflow:hidden;min-width:110px;
+  background:color-mix(in srgb,var(--ink) 16%,var(--panel2));
+  box-shadow:inset 0 2px 5px color-mix(in srgb,#000 34%,transparent),inset 0 -1px 0 color-mix(in srgb,#fff 10%,transparent)}
+.team-viz-bar i{display:block;height:100%;border-radius:99px;
+  background:linear-gradient(90deg,#e87f6d,#f6a894);box-shadow:0 0 10px rgba(232,127,109,.55)}
+.team-viz-bar.chars i{background:linear-gradient(90deg,#2f7bff,#7db4ff);box-shadow:0 0 10px rgba(47,123,255,.55)}
 .team-god-bar{display:flex;align-items:center;gap:14px;flex-wrap:wrap}
 .team-god-bar h2{flex:1;min-width:200px}
 .team-god-layouts{display:flex;gap:6px}

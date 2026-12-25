@@ -153,7 +153,7 @@ header{margin:10px 10px 0;border:none;border-radius:20px;
   box-shadow:var(--glass-shadow),inset 0 1px 0 var(--glass-hi)}
 body.mc-tauri #mcTraffic{top:18px;right:20px}
 main{gap:10px;padding:10px;height:calc(100dvh - 70px)}
-#left,#center,#right,.plug-page-wrap,.team-page-wrap{
+#left,#center,#right{
   border:none!important;border-radius:22px;
   background:var(--glass);
   -webkit-backdrop-filter:blur(22px) saturate(1.6);
@@ -233,9 +233,10 @@ body{background:
   radial-gradient(620px 420px at 72% 18%,color-mix(in srgb,#fff 55%,transparent),transparent 65%),
   var(--bg)}
 html[data-theme="dark"] body{background:
-  radial-gradient(1000px 640px at 8% -12%,color-mix(in srgb,#fff 13%,transparent),transparent 62%),
-  radial-gradient(900px 620px at 108% 112%,color-mix(in srgb,#fff 9%,transparent),transparent 62%),
-  var(--bg)}
+  radial-gradient(1150px 540px at 50% -18%,rgba(255,255,255,.22),transparent 62%),
+  radial-gradient(820px 560px at 6% 112%,rgba(255,255,255,.06),transparent 62%),
+  radial-gradient(760px 520px at 104% 108%,rgba(232,127,109,.07),transparent 62%),
+  linear-gradient(180deg,#2e2e2e,#191919 36%,#141414)}
 /* 去模块块：中间不再是实心 slab，对话浮在环境光上；左右栏真玻璃 */
 main{gap:12px;padding:12px}
 #center{background:transparent!important;box-shadow:none!important;
@@ -2329,9 +2330,9 @@ header,.ctxbar,.composer .box,.composer-box,#right,#rightTabs,
 .top-search .ts-bar,.top-search .ts-drop,#graphBar,#graphSide,.graph-composer,
 .plug-head,.team-page-head,.left-panel .new-btn,.modal,.mc-card,
 .installer-card,.deliver-viewer,.domain-modal,.multi-panel,.panel-modal,
-.toast,.team-remark-box,.team-assign-menu,.sess-drag-ghost,#hintBar,.role-card,.domain-card,.plug-profile,.team-god-win,.node-detail,.side-page,.tool-card,.attach-chip,.hub-row,.mp-form,.installer-notes,.team-room-code,.team-chat,.plug-client,.detail-head,.mem-msg,.mk-item,.stat,.detail-card,.detail-empty,.lan-card,.deliver-card,.hint-item,
+.toast,.team-remark-box,.team-assign-menu,.sess-drag-ghost,#hintBar,.role-card,.domain-card,.plug-profile,.team-god-win,.node-detail,.side-page,.tool-card,.attach-chip,.hub-row,.mp-form,.installer-notes,.team-chat,.plug-client,.detail-head,.mem-msg,.mk-item,.stat,.detail-card,.detail-empty,.lan-card,.deliver-card,.hint-item,
 .mp-card,.provider-card,.acct-card,.plug-card,.plug-sec,.plug-row,
-.team-mod,.team-slot,.team-info-summary,.team-info-tablewrap,
+.team-mod,.team-slot,
 .team-god-clone,.team-drawer,.team-ctx-menu,.team-announce,.set-row,
 .card,.msg .card,.plan-card,.traj-row,.log-item,.file-row,.member,
 .task-item,.multi-node,.msg .body,.icon-btn,.pill,.btn-line,.chip-btn,
@@ -2385,7 +2386,7 @@ html[data-theme="dark"] .deliver-viewer,
 html[data-theme="dark"] .domain-modal,
 html[data-theme="dark"] .multi-panel,
 html[data-theme="dark"] .panel-modal,
-html[data-theme="dark"] .toast,html[data-theme="dark"] .team-remark-box,html[data-theme="dark"] .team-assign-menu,html[data-theme="dark"] .sess-drag-ghost,html[data-theme="dark"] #hintBar,html[data-theme="dark"] .role-card,html[data-theme="dark"] .domain-card,html[data-theme="dark"] .plug-profile,html[data-theme="dark"] .team-god-win,html[data-theme="dark"] .node-detail,html[data-theme="dark"] .side-page,html[data-theme="dark"] .tool-card,html[data-theme="dark"] .attach-chip,html[data-theme="dark"] .hub-row,html[data-theme="dark"] .mp-form,html[data-theme="dark"] .installer-notes,html[data-theme="dark"] .team-room-code,html[data-theme="dark"] .team-chat,html[data-theme="dark"] .plug-client,html[data-theme="dark"] .detail-head,html[data-theme="dark"] .mem-msg,html[data-theme="dark"] .mk-item,
+html[data-theme="dark"] .toast,html[data-theme="dark"] .team-remark-box,html[data-theme="dark"] .team-assign-menu,html[data-theme="dark"] .sess-drag-ghost,html[data-theme="dark"] #hintBar,html[data-theme="dark"] .role-card,html[data-theme="dark"] .domain-card,html[data-theme="dark"] .plug-profile,html[data-theme="dark"] .team-god-win,html[data-theme="dark"] .node-detail,html[data-theme="dark"] .side-page,html[data-theme="dark"] .tool-card,html[data-theme="dark"] .attach-chip,html[data-theme="dark"] .hub-row,html[data-theme="dark"] .mp-form,html[data-theme="dark"] .installer-notes,html[data-theme="dark"] html[data-theme="dark"] .team-chat,html[data-theme="dark"] .plug-client,html[data-theme="dark"] .detail-head,html[data-theme="dark"] .mem-msg,html[data-theme="dark"] .mk-item,
 html[data-theme="dark"] .stat,
 html[data-theme="dark"] .detail-card,
 html[data-theme="dark"] .detail-empty,
@@ -2400,8 +2401,6 @@ html[data-theme="dark"] .plug-sec,
 html[data-theme="dark"] .plug-row,
 html[data-theme="dark"] .team-mod,
 html[data-theme="dark"] .team-slot,
-html[data-theme="dark"] .team-info-summary,
-html[data-theme="dark"] .team-info-tablewrap,
 html[data-theme="dark"] .team-god-clone,
 html[data-theme="dark"] .team-drawer,
 html[data-theme="dark"] .team-ctx-menu,
@@ -2427,12 +2426,18 @@ html[data-theme="dark"] .tagchip,
 html[data-theme="dark"] .mc-select,
 html[data-theme="dark"] .team-tabs,
 html[data-theme="dark"] .plug-tabs{
-  background-image:linear-gradient(135deg,rgba(255,255,255,.10),
-    rgba(255,255,255,.03) 45%,rgba(255,255,255,.06))!important;
-  -webkit-backdrop-filter:blur(14px) saturate(.92);
-  backdrop-filter:blur(14px) saturate(.92);
-  border:1px solid rgba(255,255,255,.09)!important;
-  box-shadow:inset 0 1px 0 rgba(255,255,255,.14)!important}
+  background-image:
+    radial-gradient(120% 100% at 50% -30%,rgba(255,255,255,.16),transparent 58%),
+    linear-gradient(155deg,rgba(255,255,255,.10),transparent 42%,rgba(0,0,0,.16)),
+    linear-gradient(180deg,
+      color-mix(in srgb,var(--panel) 80%,transparent),
+      color-mix(in srgb,var(--panel2) 68%,transparent))!important;
+  -webkit-backdrop-filter:blur(20px) saturate(1.15) brightness(1.05);
+  backdrop-filter:blur(20px) saturate(1.15) brightness(1.05);
+  border:1px solid rgba(255,255,255,.10)!important;
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.20),
+    inset 0 -1px 0 rgba(0,0,0,.30),
+    0 16px 36px rgba(0,0,0,.38),0 2px 8px rgba(0,0,0,.28)!important}
 /* 浮层液态折射：菜单/下拉/弹窗/搜索下拉/抽屉/语义框半透更低 +
  * SVG 位移让下层内容在玻璃边缘弯曲（参考图帖子榜磨砂的进阶），
  * 不支持 url() 的引擎整条 backdrop 失效风险用 @supports 隔离，
@@ -2484,9 +2489,9 @@ header,.ctxbar,.composer .box,.composer-box,#right,#rightTabs,
 .top-search .ts-bar,.top-search .ts-drop,#graphBar,#graphSide,.graph-composer,
 .plug-head,.team-page-head,.left-panel .new-btn,.modal,.mc-card,
 .installer-card,.deliver-viewer,.domain-modal,.multi-panel,.panel-modal,
-.toast,.team-remark-box,.team-assign-menu,.sess-drag-ghost,#hintBar,.role-card,.domain-card,.plug-profile,.team-god-win,.node-detail,.side-page,.tool-card,.attach-chip,.hub-row,.mp-form,.installer-notes,.team-room-code,.team-chat,.plug-client,.detail-head,.mem-msg,.mk-item,.stat,.detail-card,.detail-empty,.lan-card,.deliver-card,.hint-item,
+.toast,.team-remark-box,.team-assign-menu,.sess-drag-ghost,#hintBar,.role-card,.domain-card,.plug-profile,.team-god-win,.node-detail,.side-page,.tool-card,.attach-chip,.hub-row,.mp-form,.installer-notes,.team-chat,.plug-client,.detail-head,.mem-msg,.mk-item,.stat,.detail-card,.detail-empty,.lan-card,.deliver-card,.hint-item,
 .mp-card,.provider-card,.acct-card,.plug-card,.plug-sec,.plug-row,
-.team-mod,.team-slot,.team-info-summary,.team-info-tablewrap,
+.team-mod,.team-slot,
 .team-god-clone,.team-drawer,.team-ctx-menu,.team-announce,.set-row,
 .card,.msg .card,.plan-card,.traj-row,.log-item,.file-row,.member,
 .task-item,.multi-node,.msg .body,.icon-btn,.pill,.btn-line,.chip-btn,

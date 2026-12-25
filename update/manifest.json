@@ -1,8 +1,8 @@
 {
-  "version": "0.4.40",
-  "packageUrl": "package-0.4.40.json",
-  "sha256": "6e5cd0a89229b217b858fbb31434f6cb9062a70b0d55a2c6d8baa14b6ee0dde7",
-  "notes": "黑夜济职社区风格隐隐线条",
+  "version": "0.4.41",
+  "packageUrl": "package-0.4.41.json",
+  "sha256": "1483d14b544d337ceae30502be8dd106277d22ac525f809b077a610b6b5543bf",
+  "notes": "黑夜仿哲风壁纸液态玻璃光影团队卡片",
   "installer": {
     "version": "0.4.31",
     "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.4.31/MemChain_0.4.31_x64-setup.exe",
