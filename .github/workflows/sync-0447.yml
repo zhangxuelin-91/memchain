@@ -1,0 +1,31 @@
+name: sync-0447
+on:
+  push:
+    branches: [tmp-0.4.47]
+    paths: ['.github/workflows/sync-0447.yml']
+permissions:
+  contents: write
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+      - name: sync from zip
+        run: |
+          set -e
+          git fetch origin tmp-0.4.47
+          git show origin/tmp-0.4.47:memchain-repo.zip > /tmp/repo.zip
+          rm -rf /tmp/unz && mkdir -p /tmp/unz
+          unzip -q /tmp/repo.zip -d /tmp/unz
+          test -d /tmp/unz/memchain
+          rsync -a --delete --exclude='.git/' /tmp/unz/memchain/ ./
+          grep -q '0.4.47' update/manifest.json
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git status --short
+          git commit -m "0.4.47 高斯半透"
+          git push origin main
