@@ -1,8 +1,8 @@
 {
-  "version": "0.4.49",
-  "packageUrl": "package-0.4.49.json",
-  "sha256": "80d120b4c8542294aebe1cad46f4adf5e1a8072560ae8dcfbd7a1c91d83b927d",
-  "notes": "多智能体弹窗去内层黑板",
+  "version": "0.4.50",
+  "packageUrl": "package-0.4.50.json",
+  "sha256": "1d6933d9688ca7b2e2d843d1e07d13039decbd145b0645d24b4e24f8d2dccf94",
+  "notes": "语义框高斯半透光影去除",
   "installer": {
     "version": "0.4.31",
     "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.4.31/MemChain_0.4.31_x64-setup.exe",

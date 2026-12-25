@@ -1,0 +1,18 @@
+import {readFileSync} from 'fs';
+const g=readFileSync('app/src/styles/glass.css','utf8');
+const app=readFileSync('app/src/App.tsx','utf8');
+let pass=0,fail=0;const ok=(n,c)=>c?pass++:(fail++,console.log('FAIL',n));
+ok('right rail floats over scroll',g.includes('#tabMemory .graph-composer{position:absolute!important'));
+ok('scroll bottom room',g.includes('#tabMemory .right-scroll{padding-bottom:224px}'));
+ok('console sticky',g.includes('.side-page .graph-composer{position:sticky;bottom:10px'));
+ok('light translucent gaussian',g.includes('background-color:rgba(248,250,252,.38)!important'));
+ok('dark translucent gaussian',g.includes('background-color:rgba(38,38,38,.42)!important'));
+ok('strong blur saturate',(g.match(/blur\(32px\) saturate\(2\.1\)/g)||[]).length>=4);
+const seg=g.slice(g.indexOf('语义修改高斯半透'));
+ok('inner no black well',!seg.slice(0,seg.indexOf('0.4.22 SLC')).includes('#000 42%'));
+ok('inner translucent dark',g.includes('background:rgba(255,255,255,.07)!important'));
+ok('no spotlight css',!g.includes('circle at var(--spot-x'));
+ok('no magnetic css',!g.includes('translate(var(--mag-x'));
+ok('no spot/mag delegation',!app.includes("setProperty('--spot-x'")&&!app.includes("setProperty('--mag-x'"));
+ok('no ambient aurora',!g.includes('rgba(125,185,255,.20)'));
+console.log(`${pass} passed, ${fail} failed`);process.exit(fail?1:0);
