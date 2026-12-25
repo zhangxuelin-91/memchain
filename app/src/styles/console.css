@@ -74,7 +74,7 @@
 #sideTabs{display:flex;border-bottom:1px solid var(--line);flex:none}
 #sideTabs button{flex:1;padding:12px 4px;font-size:12.5px;font-weight:650;color:var(--muted);border-bottom:2px solid transparent;transition:.15s}
 #sideTabs button.on{color:var(--ink);border-bottom-color:var(--ink)}
-.side-page{flex:1;overflow-y:auto;padding:16px;display:none;background:var(--panel2)}
+.side-page{flex:1;overflow-y:auto;padding:16px 16px 120px;display:none;background:var(--panel2)} /* 0.4.28 底部余量:卡片滚到语义框下被液态糊 */
 .side-page.on{display:block}
 .detail-card{border:1px solid var(--line);border-radius:16px;background:var(--panel);overflow:hidden;margin-bottom:14px}
 .detail-head{display:flex;align-items:center;gap:9px;padding:12px 15px;border-bottom:1px solid var(--line);background:var(--chip)}

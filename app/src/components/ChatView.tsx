@@ -670,10 +670,11 @@ export default function ChatView({ messages, sessionId = null, busy, ctx, typing
       }
       const headX = r.left + Math.max(16, Math.min(r.width - 16,
         ctxTotalRef.current * r.width));
-      const key = `${headX.toFixed(1)}|${(r.top + r.height / 2).toFixed(1)}`;
+      const key = `${headX.toFixed(1)}|${(r.top + r.height / 2).toFixed(1)}|${ctxTotalRef.current.toFixed(3)}`;
       if (key === last) return;
       last = key;
-      beam.style.opacity = '1';
+      beam.style.opacity = String(0.65 + 0.35 * ctxTotalRef.current);
+      beam.style.setProperty('--p', ctxTotalRef.current.toFixed(3));
       beam.style.left = `${headX}px`;
       beam.style.top = `${r.top + r.height / 2}px`;
     };

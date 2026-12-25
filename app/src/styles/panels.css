@@ -113,9 +113,10 @@ button:disabled{opacity:.55;cursor:not-allowed}
  * 玻璃质感只在组件本体（glass-chip 面 + 高光内描边，
  * 浮层本体 backdrop blur），无外围模糊矩形、无大投影；
  * 黑白线性，在线绿点沿用既有口径。 */
-.team-refactor-layout{display:flex;gap:14px;align-items:flex-start}
+.team-refactor-layout{display:flex;gap:14px;align-items:flex-start;
+  min-height:calc(100dvh - 230px)} /* 0.4.28 deco居中需layout撑满可视高 */
 .team-refactor-main{flex:1;min-width:0}
-.team-deco{position:sticky;top:12px;flex:none;display:flex;
+.team-deco{position:sticky;top:50%;transform:translateY(-50%);flex:none;display:flex;
   flex-direction:column;gap:6px;padding:8px;border-radius:18px;
   background:var(--glass-chip,var(--panel2));
   border:1px solid var(--glass-line,var(--line));
@@ -132,7 +133,7 @@ button:disabled{opacity:.55;cursor:not-allowed}
   box-shadow:inset 0 1px 0 var(--glass-hi,transparent)}
 @media(max-width:760px){
   .team-refactor-layout{flex-direction:column}
-  .team-deco{position:static;flex-direction:row;width:100%;
+  .team-deco{position:static;transform:none;flex-direction:row;width:100%;
     box-sizing:border-box}
   .team-deco button{flex:1;flex-direction:row;justify-content:center}
 }
@@ -141,7 +142,7 @@ button:disabled{opacity:.55;cursor:not-allowed}
 .team-add-member{flex:none}
 .team-ctx-ava{position:relative;cursor:context-menu}
 .team-orig-name{color:var(--muted);font-size:11px;font-weight:550}
-.team-skill-chips{display:flex;flex-wrap:wrap;gap:4px;justify-content:center}
+.team-skill-chips{display:flex;flex-wrap:nowrap;overflow:hidden;gap:4px;justify-content:center}
 .team-skill-chips i{font-style:normal;font-size:11px;padding:2px 8px;
   border-radius:999px;border:1px solid var(--glass-line,var(--line));
   background:var(--glass-chip,var(--panel2));color:var(--ink2)}
@@ -242,15 +243,21 @@ button:disabled{opacity:.55;cursor:not-allowed}
 .team-home-code span{color:var(--muted);font-size:12px;font-weight:700}
 .team-home-code b{letter-spacing:3px;font-size:16px}
 .team-home-code .team-input{margin-top:0;width:130px}
-.team-info-summary{display:grid;grid-template-columns:repeat(6,1fr);gap:8px;margin:10px 0 14px}
+.team-info-summary{display:grid;grid-template-columns:repeat(6,1fr);gap:8px;margin:10px 0 14px;height:74px} /* 0.4.28 固定高 */
 .team-info-summary div{border:1px solid var(--line);border-radius:14px;padding:10px;text-align:center}
 .team-info-summary b{display:block;font-size:18px}
 .team-info-summary span{color:var(--muted);font-size:12px}
-.team-info-tablewrap{overflow-x:auto}
+/* 0.4.28 团队信息固定高:最多5人,表头+5行封顶,超限区内滚 */
+.team-info-tablewrap{overflow:auto;height:calc(37px + 5*84px)}
+.team-info-table thead th{position:sticky;top:0;background:var(--panel);z-index:1}
+.team-info-table tbody tr{height:84px}
+.team-info-table tr.team-info-empty{cursor:default;opacity:.45}
+.team-info-table tr.team-info-empty:hover{background:transparent}
 .team-info-table{width:100%;border-collapse:collapse;min-width:860px}
 .team-info-table th{text-align:left;color:var(--muted);font-size:12px;padding:8px;border-bottom:1px solid var(--line)}
 .team-info-table td{padding:10px 8px;border-bottom:1px solid var(--line);vertical-align:top;font-size:13px}
-.team-info-table td small{display:block;color:var(--muted);margin-top:3px;line-height:1.5}
+.team-info-table td small{display:block;color:var(--muted);margin-top:3px;line-height:1.5;
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:220px}
 .team-info-table tbody tr{cursor:pointer}
 .team-info-table tbody tr:hover{background:var(--chip)}
 .team-info-table tr.off{opacity:.55}
@@ -272,7 +279,7 @@ button:disabled{opacity:.55;cursor:not-allowed}
 .team-god-grid.lay-row{grid-template-columns:repeat(4,minmax(0,1fr))}
 .team-god-grid.lay-col{grid-template-columns:minmax(0,1fr)}
 .team-god-grid.lay-one{grid-template-columns:minmax(0,1fr)}
-@media(max-width:900px){.team-god-grid.lay-2x2,.team-god-grid.lay-row{grid-template-columns:minmax(0,1fr)}.team-info-summary{grid-template-columns:repeat(3,1fr)}}
+@media(max-width:900px){.team-god-grid.lay-2x2,.team-god-grid.lay-row{grid-template-columns:minmax(0,1fr)}.team-info-summary{grid-template-columns:repeat(6,minmax(0,1fr))} /* 0.4.28 窄屏保持6列固定高不跳 */}
 .team-god-win{border:1px solid var(--line);border-radius:18px;overflow:hidden;display:flex;flex-direction:column;min-height:380px;background:var(--panel)}
 .team-god-win.off{opacity:.72}
 .team-god-winhead{display:flex;align-items:center;gap:9px;padding:9px 11px;border-bottom:1px solid var(--line)}

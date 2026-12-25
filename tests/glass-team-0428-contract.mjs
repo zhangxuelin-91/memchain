@@ -1,0 +1,23 @@
+// 0.4.28 去蓝光泽/光束随百分比/语义液态/团队deco居中信息固定高
+import { readFileSync } from 'node:fs';
+const root = new URL('..', import.meta.url).pathname;
+const read = (p) => readFileSync(root + p, 'utf8');
+const glass = read('app/src/styles/glass.css');
+const panels = read('app/src/styles/panels.css');
+const chat = read('app/src/components/ChatView.tsx');
+const team = read('app/src/components/TeamPanel.tsx');
+let pass = 0, fail = 0;
+const ok = (n, c) => { c ? pass++ : (fail++, console.log('FAIL', n)); };
+ok('无淡蓝影带', !glass.includes('110,145,200'));
+ok('无112斜光带', !glass.includes('linear-gradient(112deg'));
+ok('deco动画停', glass.includes('.rail-bar{animation:none}'));
+ok('光束随--p扩大', glass.includes('calc(36px + 104px*var(--p,0))'));
+ok('ChatView写--p', chat.includes("setProperty('--p'"));
+ok('语义液态blur40', glass.includes('.graph-composer{') && glass.includes('blur(40px) saturate(1.6)'));
+ok('语义内层去嵌套', glass.includes('.graph-composer input,.graph-composer .mc-select'));
+ok('deco垂直居中', panels.includes('top:50%;transform:translateY(-50%)'));
+ok('信息表固定高', panels.includes('height:calc(37px + 5*84px)'));
+ok('占位空行', team.includes('team-info-empty'));
+ok('chips封顶', team.includes('scope.skills.slice(0, 3)'));
+console.log(`glass-team-0428 ${pass}/${pass + fail}`);
+process.exit(fail ? 1 : 0);

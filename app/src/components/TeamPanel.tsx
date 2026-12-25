@@ -3797,7 +3797,9 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
                     </>) : <small>未同步</small>}</td>
                     <td>{scope && scope.skills.length > 0
                       ? <span className="team-skill-chips">
-                          {scope.skills.map((sk) => <i key={sk}>{sk}</i>)}
+                          {scope.skills.slice(0, 3).map((sk) => <i key={sk}>{sk}</i>)}
+                          {scope.skills.length > 3
+                            && <i>+{scope.skills.length - 3}</i>}
                         </span>
                       : <small>未设置</small>}</td>
                     <td>{snap
@@ -3807,6 +3809,19 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
                   </tr>
                 );
               })}
+              {Array.from({ length: Math.max(0,
+                MAX_TEAM_SLOTS - 1 - memberIds.length) },
+                (_, i) => (
+                  <tr key={`empty-${i}`} className="team-info-empty">
+                    <td><div className="team-info-who">
+                      <span className="ava">+</span>
+                      <span><b>空位</b><small>等待队员加入</small></span>
+                    </div></td>
+                    <td><small>—</small></td><td><small>—</small></td>
+                    <td><small>—</small></td><td><small>—</small></td>
+                    <td><small>—</small></td><td><small>—</small></td>
+                  </tr>
+                ))}
               </tbody>
             </table>
             </div>

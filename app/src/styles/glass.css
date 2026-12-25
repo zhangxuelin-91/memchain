@@ -1708,12 +1708,11 @@ html[data-theme="dark"] .top-search .ts-drop{background:linear-gradient(165deg,
   background-size:180% 180%,100% 100%;
   transition:-webkit-backdrop-filter .4s ease,backdrop-filter .4s ease,
     box-shadow .4s ease}
-.rail-bar{animation:deco-sheen 14s ease-in-out infinite alternate}
+.rail-bar{animation:none} /* 0.4.28 光带已删，缓流动画停 */
 /* 入场与 sheen 同列 animation 列表合并（0.4.13）：旧版此处
  * 单写 deco-sheen 把 .left-panel 的 left-panel-in 整条覆盖，
  * 面板滑入淡入从来没发生过。 */
-.left-panel{animation:left-panel-in .3s cubic-bezier(.22,1,.36,1),
-  deco-sheen 14s ease-in-out infinite alternate}
+.left-panel{animation:left-panel-in .3s cubic-bezier(.22,1,.36,1)}
 /* 三层背景（噪点/镜面/底色）位置必须写满三层：旧版只写两层，
  * 位置列表循环复用，动的是噪点层和底色层，镜面层反而静止。
  * 只让中间镜面层缓流，噪点与底色钉住（0.4.12）。 */
@@ -1782,12 +1781,7 @@ html[data-theme="dark"] .rail-bar,html[data-theme="dark"] .left-panel{
  * sheen 旧版两块 deco 14s 无限动画常驻，空闲也持续重绘
  * 大面积渐变；改按需：默认暂停，悬停/键盘聚焦进入时才
  * 缓流（play-state 切换不跳位），reduced-motion 仍全关。 */
-.rail-bar{animation-play-state:paused}
-.left-panel{animation-play-state:running,paused}
-.rail-bar:hover,.rail-bar:focus-within{
-  animation-play-state:running}
-.left-panel:hover,.left-panel:focus-within{
-  animation-play-state:running,running}
+/* 0.4.28 deco-sheen 已删，play-state 按需规则一并移除 */
 @media (prefers-reduced-motion:reduce){
   .rail-bar,.left-panel{animation:none}}
 @supports not ((backdrop-filter:blur(1px)) or (-webkit-backdrop-filter:blur(1px))){
@@ -2350,7 +2344,10 @@ html[data-theme="dark"] .ctxbar .ctx-head{
 .ctxbar .ctx-head::before{right:27px;width:calc(100% - 56px)}
 .ctxbar .ctx-head::after{right:26px}
 
-/* ---------- 0.4.21 续：参考图质感全组件（Avery 截图） ----------
+/* ---------- 0.4.21 质感全组件，0.4.28 去蓝光泽（Avery） ----------
+ * 斜向光带（含淡蓝影带）已删：每板块蓝光泽太难看。只留
+ * 噪点颗粒+半透 panel 底+inset 玻璃边，backdrop 高斯模糊
+ * 不变。在原规则内改，不追加覆盖段防层叠冲突。
  * 参考图是深色导航条的液态玻璃质感：半透深底+斜向镜面光带
  * （一道亮带+一道弱带斜扫）+顶部高光边+底部一条细亮线，
  * 光在玻璃本体里折射，不是外加垫层/光晕。全部浮动组件同
@@ -2365,16 +2362,12 @@ header,.ctxbar,.composer .box,.composer-box,#right,#rightTabs,
 .plug-head,.team-page-head,.left-panel .new-btn,.modal{
   background-image:
     url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='140' height='140'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='2' stitchTiles='stitch'/%3E%3CfeColorMatrix type='saturate' values='0'/%3E%3C/filter%3E%3Crect width='140' height='140' filter='url(%23n)' opacity='0.34'/%3E%3C/svg%3E"),
-    linear-gradient(112deg,transparent 18%,
-      rgba(255,255,255,.70) 33%,rgba(110,145,200,.16) 45%,
-      transparent 57%,rgba(255,255,255,.38) 72%,transparent 86%),
-    linear-gradient(165deg,color-mix(in srgb,#fff 30%,transparent),transparent 46%),
     linear-gradient(180deg,
       color-mix(in srgb,var(--panel) 52%,transparent),
       color-mix(in srgb,var(--panel) 38%,transparent))!important;
-  background-size:140px 140px,220% 220%,180% 180%,100% 100%;
-  background-position:0 0,72% 0,0 0,0 0;
-  background-blend-mode:overlay,normal,normal,normal;
+  background-size:140px 140px,100% 100%;
+  background-position:0 0,0 0;
+  background-blend-mode:overlay,normal;
   box-shadow:inset 0 1px 0 rgba(255,255,255,.75),
     inset 1px 0 0 rgba(255,255,255,.28),
     inset 0 -1px 0 rgba(255,255,255,.55),
@@ -2398,10 +2391,6 @@ html[data-theme="dark"] .left-panel .new-btn,
 html[data-theme="dark"] .modal{
   background-image:
     url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='140' height='140'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='2' stitchTiles='stitch'/%3E%3CfeColorMatrix type='saturate' values='0'/%3E%3C/filter%3E%3Crect width='140' height='140' filter='url(%23n)' opacity='0.26'/%3E%3C/svg%3E"),
-    linear-gradient(112deg,transparent 16%,
-      rgba(255,255,255,.20) 33%,rgba(255,255,255,.05) 44%,
-      transparent 57%,rgba(255,255,255,.11) 73%,transparent 87%),
-    linear-gradient(165deg,color-mix(in srgb,#fff 10%,transparent),transparent 46%),
     linear-gradient(180deg,
       color-mix(in srgb,var(--panel) 58%,transparent),
       color-mix(in srgb,var(--panel) 44%,transparent))!important;
@@ -2417,6 +2406,31 @@ html[data-theme="dark"] .modal{
   .top-search .ts-bar,.top-search .ts-drop,#graphBar,.graph-composer,
   .plug-head,.team-page-head,.left-panel .new-btn,.modal{
     background-image:none!important;background-color:var(--panel)!important;
+    -webkit-backdrop-filter:none;backdrop-filter:none}}
+
+/* 0.4.28 语义修改液态高斯（Avery 图二）：本体降透让下层
+ * 详情卡滚过时被 backdrop 糊成液态；内层去嵌套模糊防发奶。
+ * 父层实底决定不推翻（防灰叠灰），靠 .side-page 底部余量
+ * 让卡片能滚到语义框下。 */
+.graph-composer{
+  background-image:
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='140' height='140'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='2' stitchTiles='stitch'/%3E%3CfeColorMatrix type='saturate' values='0'/%3E%3C/filter%3E%3Crect width='140' height='140' filter='url(%23n)' opacity='0.34'/%3E%3C/svg%3E"),
+    linear-gradient(180deg,
+      color-mix(in srgb,var(--panel) 42%,transparent),
+      color-mix(in srgb,var(--panel) 28%,transparent))!important;
+  -webkit-backdrop-filter:blur(40px) saturate(1.6) brightness(1.05);
+  backdrop-filter:blur(40px) saturate(1.6) brightness(1.05)}
+html[data-theme="dark"] .graph-composer{
+  background-image:
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='140' height='140'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='2' stitchTiles='stitch'/%3E%3CfeColorMatrix type='saturate' values='0'/%3E%3C/filter%3E%3Crect width='140' height='140' filter='url(%23n)' opacity='0.26'/%3E%3C/svg%3E"),
+    linear-gradient(180deg,
+      color-mix(in srgb,var(--panel) 48%,transparent),
+      color-mix(in srgb,var(--panel) 34%,transparent))!important}
+.graph-composer input,.graph-composer .mc-select{
+  -webkit-backdrop-filter:none!important;backdrop-filter:none!important}
+@media (prefers-reduced-transparency:reduce){
+  .graph-composer{background-image:none!important;
+    background-color:var(--panel)!important;
     -webkit-backdrop-filter:none;backdrop-filter:none}}
 
 /* ---------- 0.4.22 SLC 光束重做（Avery 截图 image-ad080be5） ----------
@@ -2563,7 +2577,10 @@ html[data-theme="dark"] .ctx-beam-dot{
  * 中心头点 14→9px 小白芯细环、光晕半径同步减半，小而精致。
  * 轨道/图例同色系同步（浅陶土/暗原橙）。Portal 固定层不变，
  * 140 盒尾端羽化，不被切。 */
-.ctx-beam{width:140px;height:140px}
+/* 0.4.28 光束随百分比扩大：0% 36px 不遮左栏，100% 140px */
+.ctx-beam{width:calc(36px + 104px*var(--p,0));
+  height:calc(36px + 104px*var(--p,0));
+  transition:width .45s ease,height .45s ease}
 .ctx-beam::before,.ctx-beam::after{
   -webkit-mask-image:radial-gradient(ellipse 104% 42% at 100% 50%,#000 46%,transparent 90%);
   mask-image:radial-gradient(ellipse 104% 42% at 100% 50%,#000 46%,transparent 90%)}
