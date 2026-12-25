@@ -1,0 +1,43 @@
+name: sync-0463
+on:
+  push:
+    branches: [tmp-0.4.63]
+permissions:
+  contents: write
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: tmp-0.4.63
+          fetch-depth: 0
+      - name: sync
+        run: |
+          set -eux
+          git fetch origin main
+          git show origin/main:package.json > /tmp/main-package.json
+          unzip -q memchain-repo.zip -d /tmp/unzip
+          ls /tmp/unzip
+          test -d /tmp/unzip/memchain
+          python3 - <<'PY'
+          import json
+          def v(p):
+              return tuple(int(x) for x in json.load(open(p))['version'].split('-')[0].split('.'))
+          cur=v('/tmp/main-package.json')
+          new=v('/tmp/unzip/memchain/package.json')
+          print('main',cur,'zip',new)
+          assert new==(0,4,63), new
+          assert cur<new, (cur,new)
+          PY
+          rsync -a --delete --exclude='.git/' --exclude='.github/' /tmp/unzip/memchain/ ./
+          if [ -d /tmp/unzip/memchain/.github ]; then mkdir -p .github && cp -a /tmp/unzip/memchain/.github/. .github/; fi
+          rm -f memchain-repo.zip .github/workflows/sync-0463.yml
+          grep -m1 '"version"' package.json
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git status --short
+          git diff --cached --stat
+          git commit -m "0.4.63 夜攻收尾"
+          git push origin HEAD:main
