@@ -1221,21 +1221,13 @@ html[data-theme="dark"] .msg .body{background:linear-gradient(180deg,
 /* 0.4.43 黑夜去白霜：深色 tint 替代亮灰 --panel 高 alpha，
  * 删 brightness(1.1) 提亮雾；高光只留顶边一条。 */
 html[data-theme="dark"]{
-  --frost:linear-gradient(180deg,
-    color-mix(in srgb,var(--panel2) 56%,transparent),
-    color-mix(in srgb,var(--bg) 44%,transparent));
-  --frost-strong:linear-gradient(180deg,
-    color-mix(in srgb,var(--panel2) 70%,transparent),
-    color-mix(in srgb,var(--bg) 58%,transparent));
-  --frost-chip:linear-gradient(180deg,
-    color-mix(in srgb,var(--panel2) 44%,transparent),
-    color-mix(in srgb,var(--bg) 32%,transparent));
-  --frost-filter:blur(28px) saturate(1.45) contrast(1.05);
-  --glass:color-mix(in srgb,var(--panel2) 48%,transparent);
-  --glass-strong:color-mix(in srgb,var(--panel2) 62%,transparent);
-  --glass-chip:color-mix(in srgb,var(--panel2) 38%,transparent);
-  --glass-line:color-mix(in srgb,#fff 10%,transparent);
-  --glass-hi:color-mix(in srgb,#fff 14%,transparent);
+  --frost:linear-gradient(180deg,#3a3a3a,#343434);
+  --frost-strong:linear-gradient(180deg,#3e3e3e,#363636);
+  --frost-chip:linear-gradient(180deg,#3d3d3d,#373737);
+  --frost-filter:blur(18px) saturate(1);
+  --glass:#383838;--glass-strong:#3c3c3c;--glass-chip:#3d3d3d;
+  --glass-line:rgba(255,255,255,.08);
+  --glass-hi:rgba(255,255,255,.09);
 }
 /* 环境光晕加深：透光玻璃需要底下有明暗，效果才看得见 */
 body{background:
@@ -1261,9 +1253,7 @@ html[data-theme="dark"] body{background:
 .msg .body{background:linear-gradient(180deg,
   color-mix(in srgb,var(--panel) 60%,transparent),
   color-mix(in srgb,var(--panel) 42%,transparent))!important}
-html[data-theme="dark"] .msg .body{background:linear-gradient(180deg,
-  color-mix(in srgb,var(--panel) 64%,transparent),
-  color-mix(in srgb,var(--panel) 46%,transparent))!important}
+html[data-theme="dark"] .msg .body{background:linear-gradient(180deg,#3c3c3c,#353535)!important}
 .msg.user .body{background:linear-gradient(180deg,
   color-mix(in srgb,var(--ink) 80%,transparent),
   color-mix(in srgb,var(--ink) 90%,transparent))!important}
@@ -2125,12 +2115,12 @@ body{background:
 /* 0.4.42 黑夜环境光场（仿 haowallpaper：炭灰底+内容色晕，
  * 不用白光池洗白）：珊瑚暖光左上、青蓝冷光右上、紫光右下，
  * 玻璃透出的是色晕不是灰白。 */
+/* 0.4.46 黑夜仿哲风壁纸截图 image-d4fc4a41 实采样：哑光炭灰，
+ * 底 #404040 顶部光池→#2b2b2b 四周暗角，面板 #353535~#3a 实面，
+ * 选中 #555，内井近黑。光影=明度台阶+1px顶高光+柔投影，
+ * 无白透层（白霜）、无彩色极光、无 brightness 提亮。 */
 html[data-theme="dark"] body{background:
-  radial-gradient(940px 600px at 4% -14%,rgba(70,130,210,.34),transparent 62%),
-  radial-gradient(820px 580px at 102% 108%,rgba(45,170,160,.24),transparent 62%),
-  radial-gradient(700px 500px at 82% 2%,rgba(120,100,220,.22),transparent 64%),
-  radial-gradient(620px 440px at 34% 114%,rgba(60,110,190,.20),transparent 64%),
-  linear-gradient(180deg,#171a20,#101216 46%,#0b0c0f)}
+  radial-gradient(120% 90% at 50% -10%,#404040 0%,#343434 46%,#2b2b2b 100%)}
 
 /* ---------- 0.4.20 布局样式冲突收敛（Avery：冲突很大，仔细研究） ----------
  * 三路审计结论：2676 条规则、412 个选择器重复、692 组同属性冲突。
@@ -2407,20 +2397,13 @@ html[data-theme="dark"] .plug-tabs{
    * 投影+内底暗影+彩色外发光）。白霜根源是 --panel #3a 以
    * 72% 高 alpha 铺满且下层实底未清，嵌套收敛成平灰；
    * 改深炭低 alpha 透环境色晕，background-color 清实底。 */
-  background-image:radial-gradient(ellipse 26% 30% at 20% -6%,rgba(255,255,255,.42),transparent 70%),
-    radial-gradient(ellipse 72% 58% at 50% -20%,rgba(255,255,255,.30),rgba(255,255,255,.07) 55%,transparent 78%),
-    radial-gradient(ellipse 58% 42% at 50% 120%,rgba(140,190,255,.20),transparent 72%),
-    linear-gradient(180deg,rgba(255,255,255,.11),rgba(255,255,255,.03) 46%,rgba(255,255,255,.07))!important;
+  background-image:linear-gradient(180deg,#3c3c3c,#353535)!important;
   background-color:transparent!important;
-  -webkit-backdrop-filter:blur(16px) saturate(1.8) brightness(1.12);
-  backdrop-filter:blur(16px) saturate(1.8) brightness(1.12);
-  border:1px solid rgba(255,255,255,.20)!important;
-  box-shadow:inset 0 1px 0 rgba(255,255,255,.55),
-    inset 1px 0 0 rgba(255,255,255,.16),inset -1px 0 0 rgba(255,255,255,.09),
-    inset 0 -1px 0 rgba(170,210,255,.34),
-    inset 0 -14px 26px -14px rgba(140,190,255,.24),
-    inset 0 14px 26px -14px rgba(255,255,255,.16),
-    0 18px 42px -14px rgba(0,0,0,.60),0 10px 28px -10px rgba(50,110,190,.28),0 4px 14px -6px rgba(0,0,0,.45)!important}
+  -webkit-backdrop-filter:blur(18px) saturate(1);
+  backdrop-filter:blur(18px) saturate(1);
+  border:1px solid rgba(255,255,255,.08)!important;
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.09),
+    0 14px 32px -12px rgba(0,0,0,.45),0 3px 10px -4px rgba(0,0,0,.35)!important}
 /* 浮层液态折射：菜单/下拉/弹窗/搜索下拉/抽屉/语义框半透更低 +
  * SVG 位移让下层内容在玻璃边缘弯曲（参考图帖子榜磨砂的进阶），
  * 不支持 url() 的引擎整条 backdrop 失效风险用 @supports 隔离，
@@ -2433,20 +2416,13 @@ html[data-theme="dark"] .mc-select-menu,html[data-theme="dark"] .modal,
 html[data-theme="dark"] .top-search .ts-drop,html[data-theme="dark"] .model-pop,
 html[data-theme="dark"] .team-ctx-menu,html[data-theme="dark"] .team-drawer,
 html[data-theme="dark"] .toast{
-  background-image:radial-gradient(ellipse 26% 30% at 20% -6%,rgba(255,255,255,.42),transparent 70%),
-    radial-gradient(ellipse 72% 58% at 50% -20%,rgba(255,255,255,.30),rgba(255,255,255,.07) 55%,transparent 78%),
-    radial-gradient(ellipse 58% 42% at 50% 120%,rgba(140,190,255,.20),transparent 72%),
-    linear-gradient(180deg,rgba(255,255,255,.11),rgba(255,255,255,.03) 46%,rgba(255,255,255,.07))!important;
-  background-color:rgba(16,20,28,.34)!important;
-  -webkit-backdrop-filter:blur(22px) saturate(1.8) brightness(1.10);
-  backdrop-filter:blur(22px) saturate(1.8) brightness(1.10);
-  border:1px solid rgba(255,255,255,.22)!important;border-radius:22px;
-  box-shadow:inset 0 1px 0 rgba(255,255,255,.55),
-    inset 1px 0 0 rgba(255,255,255,.16),inset -1px 0 0 rgba(255,255,255,.09),
-    inset 0 -1px 0 rgba(170,210,255,.34),
-    inset 0 -14px 26px -14px rgba(140,190,255,.24),
-    inset 0 14px 26px -14px rgba(255,255,255,.16),
-    0 18px 42px -14px rgba(0,0,0,.60),0 10px 28px -10px rgba(50,110,190,.28),0 4px 14px -6px rgba(0,0,0,.45)!important}
+  background-image:linear-gradient(180deg,#3c3c3c,#353535)!important;
+  background-color:rgba(54,54,54,.94)!important;
+  -webkit-backdrop-filter:blur(20px) saturate(1);
+  backdrop-filter:blur(20px) saturate(1);
+  border:1px solid rgba(255,255,255,.09)!important;border-radius:22px;
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.09),
+    0 14px 32px -12px rgba(0,0,0,.45),0 3px 10px -4px rgba(0,0,0,.35)!important}
 /* 弱玻璃：贴边结构面（顶栏/侧栏/页头）更不透明、无外投影、
  * 无聚光——iOS/macOS 侧栏 regular 口径，不与浮层抢光。 */
 header,#right,.rail-bar,.left-panel,.plug-head,.team-page-head{
@@ -2467,20 +2443,13 @@ header,#right,.rail-bar,.left-panel,.plug-head,.team-page-head{
 html[data-theme="dark"] header,html[data-theme="dark"] #right,
 html[data-theme="dark"] .rail-bar,html[data-theme="dark"] .left-panel,
 html[data-theme="dark"] .plug-head,html[data-theme="dark"] .team-page-head{
-  background-image:radial-gradient(ellipse 26% 30% at 20% -6%,rgba(255,255,255,.42),transparent 70%),
-    radial-gradient(ellipse 72% 58% at 50% -20%,rgba(255,255,255,.30),rgba(255,255,255,.07) 55%,transparent 78%),
-    radial-gradient(ellipse 58% 42% at 50% 120%,rgba(140,190,255,.20),transparent 72%),
-    linear-gradient(180deg,rgba(255,255,255,.11),rgba(255,255,255,.03) 46%,rgba(255,255,255,.07))!important;
-  background-color:rgba(18,22,30,.30)!important;
-  -webkit-backdrop-filter:blur(18px) saturate(1.7) brightness(1.10);
-  backdrop-filter:blur(18px) saturate(1.7) brightness(1.10);
-  border:1px solid rgba(255,255,255,.18)!important;
-  box-shadow:inset 0 1px 0 rgba(255,255,255,.55),
-    inset 1px 0 0 rgba(255,255,255,.16),inset -1px 0 0 rgba(255,255,255,.09),
-    inset 0 -1px 0 rgba(170,210,255,.34),
-    inset 0 -14px 26px -14px rgba(140,190,255,.24),
-    inset 0 14px 26px -14px rgba(255,255,255,.16),
-    0 18px 42px -14px rgba(0,0,0,.60),0 10px 28px -10px rgba(50,110,190,.28),0 4px 14px -6px rgba(0,0,0,.45)!important}
+  background-image:linear-gradient(180deg,#3c3c3c,#353535)!important;
+  background-color:#363636!important;
+  -webkit-backdrop-filter:none;
+  backdrop-filter:none;
+  border:1px solid rgba(255,255,255,.07)!important;
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.09),
+    0 14px 32px -12px rgba(0,0,0,.45),0 3px 10px -4px rgba(0,0,0,.35)!important}
 /* 内容层标准材质（iOS 26：Don't use Liquid Glass in the content
  * layer）：卡片/行/气泡/控件静止态不玻璃、不聚光、不发光，
  * 分组实底+发丝线；避免玻璃叠玻璃与满屏光影不协调。 */
@@ -2561,20 +2530,13 @@ html[data-theme="dark"] .mc-select,
 html[data-theme="dark"] .goalplan,
 html[data-theme="dark"] .team-info-summary div,
 html[data-theme="dark"] .team-deco{
-  background-image:radial-gradient(ellipse 26% 30% at 20% -6%,rgba(255,255,255,.42),transparent 70%),
-    radial-gradient(ellipse 72% 58% at 50% -20%,rgba(255,255,255,.30),rgba(255,255,255,.07) 55%,transparent 78%),
-    radial-gradient(ellipse 58% 42% at 50% 120%,rgba(140,190,255,.20),transparent 72%),
-    linear-gradient(180deg,rgba(255,255,255,.11),rgba(255,255,255,.03) 46%,rgba(255,255,255,.07))!important;
-  background-color:rgba(18,22,30,.22)!important;
-  -webkit-backdrop-filter:blur(14px) saturate(1.7) brightness(1.10);
-  backdrop-filter:blur(14px) saturate(1.7) brightness(1.10);
-  border:1px solid rgba(255,255,255,.18)!important;
-  box-shadow:inset 0 1px 0 rgba(255,255,255,.55),
-    inset 1px 0 0 rgba(255,255,255,.16),inset -1px 0 0 rgba(255,255,255,.09),
-    inset 0 -1px 0 rgba(170,210,255,.34),
-    inset 0 -14px 26px -14px rgba(140,190,255,.24),
-    inset 0 14px 26px -14px rgba(255,255,255,.16),
-    0 18px 42px -14px rgba(0,0,0,.60),0 10px 28px -10px rgba(50,110,190,.28),0 4px 14px -6px rgba(0,0,0,.45)!important}
+  background-image:linear-gradient(180deg,#3c3c3c,#353535)!important;
+  background-color:#383838!important;
+  -webkit-backdrop-filter:none;
+  backdrop-filter:none;
+  border:1px solid rgba(255,255,255,.07)!important;
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.09),
+    0 14px 32px -12px rgba(0,0,0,.45),0 3px 10px -4px rgba(0,0,0,.35)!important}
 /* 团队行水珠：td 只走纵向穹顶渐变跨列连续，椭圆高光逐格
  * 重复会假；空位同水珠降透+虚线，hover 穹顶提亮 */
 .team-info-table td{
@@ -2584,15 +2546,14 @@ html[data-theme="dark"] .team-deco{
   border-bottom:1px solid rgba(160,200,255,.40)!important;
   box-shadow:inset 0 1px 0 rgba(255,255,255,.70),inset 0 -12px 22px -12px rgba(140,185,255,.35)}
 html[data-theme="dark"] .team-info-table td{
-  background-image:linear-gradient(180deg,rgba(255,255,255,.17),rgba(255,255,255,.05) 34%,rgba(255,255,255,.02) 58%,rgba(140,190,255,.13))!important;
-  background-color:rgba(18,22,30,.22)!important;
-  border-top:1px solid rgba(255,255,255,.20)!important;
-  border-bottom:1px solid rgba(170,210,255,.26)!important;
-  box-shadow:inset 0 1px 0 rgba(255,255,255,.42),inset 0 -12px 22px -12px rgba(140,190,255,.26)}
+  background-image:none!important;background-color:#383838!important;
+  border-top:1px solid rgba(255,255,255,.07)!important;
+  border-bottom:1px solid rgba(0,0,0,.35)!important;
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.06)}
 .team-info-table tbody tr:hover td{
   background-image:linear-gradient(180deg,rgba(255,255,255,.40),rgba(255,255,255,.15) 34%,rgba(255,255,255,.07) 58%,rgba(150,195,255,.24))!important}
 html[data-theme="dark"] .team-info-table tbody tr:hover td{
-  background-image:linear-gradient(180deg,rgba(255,255,255,.24),rgba(255,255,255,.09) 34%,rgba(255,255,255,.05) 58%,rgba(140,190,255,.19))!important}
+  background-image:none!important;background-color:#404040!important}
 .team-info-table tr.team-info-empty td{border-top-style:dashed!important;border-bottom-style:dashed!important}
 .team-deco button.on{
   background-image:radial-gradient(ellipse 26% 30% at 20% -6%,rgba(255,255,255,.65),transparent 70%),
@@ -2606,16 +2567,9 @@ html[data-theme="dark"] .team-info-table tbody tr:hover td{
     inset 0 14px 26px -14px rgba(255,255,255,.55),
     0 16px 38px -14px rgba(35,60,100,.28),0 3px 10px -4px rgba(35,60,100,.16)!important}
 html[data-theme="dark"] .team-deco button.on{
-  background-image:radial-gradient(ellipse 26% 30% at 20% -6%,rgba(255,255,255,.42),transparent 70%),
-    radial-gradient(ellipse 72% 58% at 50% -20%,rgba(255,255,255,.30),rgba(255,255,255,.07) 55%,transparent 78%),
-    radial-gradient(ellipse 58% 42% at 50% 120%,rgba(140,190,255,.20),transparent 72%),
-    linear-gradient(180deg,rgba(255,255,255,.11),rgba(255,255,255,.03) 46%,rgba(255,255,255,.07))!important;border-color:rgba(255,255,255,.28)!important;
-  box-shadow:inset 0 1px 0 rgba(255,255,255,.55),
-    inset 1px 0 0 rgba(255,255,255,.16),inset -1px 0 0 rgba(255,255,255,.09),
-    inset 0 -1px 0 rgba(170,210,255,.34),
-    inset 0 -14px 26px -14px rgba(140,190,255,.24),
-    inset 0 14px 26px -14px rgba(255,255,255,.16),
-    0 18px 42px -14px rgba(0,0,0,.60),0 10px 28px -10px rgba(50,110,190,.28),0 4px 14px -6px rgba(0,0,0,.45)!important}
+  background-image:linear-gradient(180deg,#3c3c3c,#353535)!important;border-color:rgba(255,255,255,.14)!important;
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.09),
+    0 14px 32px -12px rgba(0,0,0,.45),0 3px 10px -4px rgba(0,0,0,.35)!important}
 .ctxmenu,.ava-menu,.dsh-menu,.at-menu,.deliver-menu,.plug-add-menu,
 .perm-menu,.turn-panel,.mc-select-menu,.modal,.top-search .ts-drop,
 .model-pop,.team-ctx-menu,.team-drawer,.toast{
@@ -2666,12 +2620,9 @@ header,.ctxbar,.composer .box,.composer-box,#right,#rightTabs,
   backdrop-filter:blur(40px) saturate(1.7) brightness(1.05)}
 html[data-theme="dark"] .graph-composer{
   background-image:
-    radial-gradient(120% 100% at 50% -30%,rgba(255,255,255,.08),transparent 58%),
-    linear-gradient(180deg,
-      color-mix(in srgb,#14181c 58%,transparent),
-      color-mix(in srgb,#0a0c0e 46%,transparent))!important;
-  -webkit-backdrop-filter:blur(28px) saturate(1.6) brightness(1.05);
-  backdrop-filter:blur(28px) saturate(1.6) brightness(1.05)}
+    linear-gradient(180deg,#3a3a3a,#343434)!important;
+  -webkit-backdrop-filter:blur(20px) saturate(1);
+  backdrop-filter:blur(20px) saturate(1)}
 .graph-composer .gc-label{font-size:11.5px;font-weight:650;
   letter-spacing:0;color:var(--muted);line-height:1.45}
 .graph-composer input,.graph-composer select,

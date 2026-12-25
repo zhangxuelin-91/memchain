@@ -1,8 +1,8 @@
 {
-  "version": "0.4.45",
-  "packageUrl": "package-0.4.45.json",
-  "sha256": "e393e2a3f5115c168dc256782ab433b7f89982ce53037cac3ba64cb33014a802",
-  "notes": "气泡水珠统一液态玻璃",
+  "version": "0.4.46",
+  "packageUrl": "package-0.4.46.json",
+  "sha256": "a81dd2156d0f79883e132c3715f9504af06108900f93218489856c5c7bdb0452",
+  "notes": "黑夜哑光炭灰仿哲风壁纸去白霜",
   "installer": {
     "version": "0.4.31",
     "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.4.31/MemChain_0.4.31_x64-setup.exe",

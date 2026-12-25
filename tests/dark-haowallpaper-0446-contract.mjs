@@ -1,0 +1,12 @@
+import {readFileSync} from 'fs';
+const g=readFileSync('app/src/styles/glass.css','utf8'),t=readFileSync('app/src/styles/tokens.css','utf8');
+let pass=0,fail=0;const ok=(n,c)=>c?pass++:(fail++,console.log('FAIL',n));
+ok('dark body matte vignette',g.includes('radial-gradient(120% 90% at 50% -10%,#404040'));
+ok('no aurora colors dark body',!g.includes('rgba(70,130,210,.34)'));
+ok('no dark droplet white layers',!g.includes('ellipse 26% 30% at 20% -6%,rgba(255,255,255,.42)'));
+ok('dark solid charcoal panel',g.includes('linear-gradient(180deg,#3c3c3c,#353535)'));
+ok('no dark brightness boost',!g.includes('brightness(1.12)')&&!g.includes('brightness(1.10)'));
+ok('dark td solid',g.includes('background-color:#383838!important;\n  border-top:1px solid rgba(255,255,255,.07)'));
+ok('tokens charcoal',t.includes('--bg:#2e2e2e;--panel:#383838'));
+ok('frost solid',g.includes('--frost:linear-gradient(180deg,#3a3a3a,#343434)'));
+console.log(`${pass} passed, ${fail} failed`);process.exit(fail?1:0);
