@@ -1,0 +1,52 @@
+name: sync-0462
+on:
+  push:
+    branches: [tmp-0.4.62]
+    paths: [memchain-repo.zip]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: tmp-0.4.62
+          path: tmp
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          path: main-repo
+          token: ${{ secrets.GITHUB_TOKEN }}
+      - name: sync zip to main root
+        run: |
+          set -euo pipefail
+          test -f tmp/memchain-repo.zip
+          rm -rf _incoming && mkdir -p _incoming
+          unzip -q tmp/memchain-repo.zip -d _incoming
+          if [ -d _incoming/memchain ]; then SRC=_incoming/memchain; else SRC=_incoming; fi
+          echo "SRC=$SRC"
+          ls -la "$SRC" | head -50
+          REMOTE_VER=$(python3 -c "import json;print(json.load(open('main-repo/version.json')).get('version',''))" 2>/dev/null || echo "")
+          NEW_VER=$(python3 -c "import json,sys;print(json.load(open(sys.argv[1])).get('version',''))" "$SRC/version.json")
+          echo "remote=$REMOTE_VER new=$NEW_VER"
+          if [ "$NEW_VER" != "0.4.62" ]; then echo "incoming version is not 0.4.62, abort"; exit 1; fi
+          python3 - "$REMOTE_VER" <<'PY'
+          import sys
+          def p(v):
+              try: return tuple(int(x) for x in v.strip().split('.'))
+              except Exception: return (0,)
+          remote=sys.argv[1]
+          if p(remote) >= p('0.4.62'):
+              print(f'remote main {remote} >= 0.4.62, abort to avoid downgrade')
+              sys.exit(1)
+          PY
+          rsync -a --delete --exclude '.git' --exclude '.github' --exclude 'memchain-repo.zip' --exclude '_incoming' "$SRC/" main-repo/
+          cd main-repo
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if git diff --cached --quiet; then echo "no changes"; exit 0; fi
+          git commit -m "0.4.62 导航手电筒光束"
+          git push origin main
