@@ -5,7 +5,9 @@
   "notes": "去组件外围模糊矩形，磨砂做回本体，手电筒光束不裁",
   "installer": {
     "version": "0.4.17",
-    "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.4.17/MemChain_0.4.17_x64-setup.exe",
-    "notes": "0.4.17 团队记忆（含core需装新版）"
+    "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.4.17/忆链 MemChain_0.4.17_x64-setup.exe",
+    "notes": "0.4.17 团队记忆预览（含core需装新版）",
+    "sha256": "24d2510cdfa9e8b3426ed7bc62388036df07d726032dee32caf51ad3b83219b5",
+    "size": 34391672
   }
 }
