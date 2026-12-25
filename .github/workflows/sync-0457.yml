@@ -7,7 +7,7 @@ permissions:
   contents: write
 jobs:
   sync:
-    runs-on: ubuntu-latest
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
         with:
@@ -21,8 +21,7 @@ jobs:
           git checkout -B main origin/main
           CUR=$(python3 -c "import json;print(json.load(open('update/manifest.json'))['version'])")
           echo "remote main version: $CUR"
-          HIGHEST=$(printf '%s\n%s\n' "$CUR" "0.4.57" | sort -V | tail -1)
-          if [ "$CUR" != "0.4.57" ] && [ "$HIGHEST" = "$CUR" ]; then echo "remote main $CUR is higher than 0.4.57, abort"; exit 1; fi
+          python3 -c "import sys;cur=tuple(map(int,'$CUR'.split('.')));new=(0,4,57);sys.exit(1 if cur>new else 0)" || { echo "remote main $CUR is higher than 0.4.57, abort"; exit 1; }
           rm -rf /tmp/unzip && mkdir -p /tmp/unzip
           unzip -q /tmp/repo.zip -d /tmp/unzip
           ls /tmp/unzip
