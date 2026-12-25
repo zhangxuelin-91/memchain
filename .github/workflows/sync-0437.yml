@@ -1,0 +1,30 @@
+name: sync-0437
+on:
+  push:
+    branches: [tmp-0.4.37]
+permissions:
+  contents: write
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: tmp-0.4.37
+          fetch-depth: 0
+      - name: sync zip to main
+        run: |
+          set -e
+          unzip -q memchain-repo.zip -d /tmp/unz
+          ls /tmp/unz
+          SRC=/tmp/unz/memchain
+          test -d "$SRC" || SRC=/tmp/unz
+          git config user.name github-actions[bot]
+          git config user.email 41898282+github-actions[bot]@users.noreply.github.com
+          git checkout main
+          rsync -a --delete --exclude .git --exclude memchain-repo.zip "$SRC"/ ./
+          rm -f memchain-repo.zip .github/workflows/sync-0437.yml
+          git add -A
+          git status --short
+          git commit -m "0.4.37 液态玻璃颜色" || echo "no changes"
+          git push origin main
