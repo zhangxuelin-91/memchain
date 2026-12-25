@@ -28,8 +28,8 @@ jobs:
           if [ -d _incoming/memchain ]; then SRC=_incoming/memchain; else SRC=_incoming; fi
           echo "SRC=$SRC"
           ls -la "$SRC" | head -50
-          REMOTE_VER=$(python3 -c "import json;print(json.load(open('main-repo/version.json')).get('version',''))" 2>/dev/null || echo "")
-          NEW_VER=$(python3 -c "import json,sys;print(json.load(open(sys.argv[1])).get('version',''))" "$SRC/version.json")
+          REMOTE_VER=$(python3 -c "import json;print(json.load(open('main-repo/update/manifest.json')).get('version',''))" 2>/dev/null || echo "")
+          NEW_VER=$(python3 -c "import json,sys;print(json.load(open(sys.argv[1])).get('version',''))" "$SRC/update/manifest.json")
           echo "remote=$REMOTE_VER new=$NEW_VER"
           if [ "$NEW_VER" != "0.4.62" ]; then echo "incoming version is not 0.4.62, abort"; exit 1; fi
           python3 - "$REMOTE_VER" <<'PY'
