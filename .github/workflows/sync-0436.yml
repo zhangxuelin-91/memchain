@@ -1,0 +1,34 @@
+name: sync-0436
+on:
+  push:
+    branches: [tmp-0.4.36]
+    paths: ['.github/workflows/sync-0436.yml']
+permissions:
+  contents: write
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: tmp-0.4.36
+          path: src
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          path: repo
+          fetch-depth: 0
+      - name: Unzip and sync to main
+        run: |
+          mkdir -p /tmp/extract
+          unzip -q src/memchain-repo.zip -d /tmp/extract
+          test -d /tmp/extract/memchain
+          rsync -a --delete --exclude .git --exclude memchain-repo.zip --exclude '.github/workflows/sync-0436.yml' /tmp/extract/memchain/ repo/
+          cd repo
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git status --short
+          if git diff --cached --quiet; then echo "No changes"; exit 0; fi
+          git commit -m "0.4.36 黑夜磨砂"
+          git push origin main
