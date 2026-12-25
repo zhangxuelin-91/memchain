@@ -6,7 +6,7 @@ permissions:
   contents: write
 jobs:
   sync:
-    runs-on: ubuntu-latest
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
         with:
@@ -15,6 +15,7 @@ jobs:
       - name: Unzip and sync root
         run: |
           set -e
+          if grep -q '0.4.48' update/manifest.json; then echo already synced; exit 0; fi
           git fetch origin tmp-0.4.48
           git show origin/tmp-0.4.48:memchain-repo.zip > /tmp/memchain-repo.zip
           rm -rf /tmp/unz && mkdir -p /tmp/unz
