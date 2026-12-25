@@ -237,32 +237,26 @@ html[data-theme="dark"] body{background:
 main{gap:12px;padding:12px}
 #center{background:transparent!important;box-shadow:none!important;
   -webkit-backdrop-filter:none;backdrop-filter:none}
-#left,#right,header{background:linear-gradient(160deg,
-  color-mix(in srgb,#fff 34%,transparent),transparent 42%),var(--glass);
+#left,#right,header{background:radial-gradient(120% 100% at 50% -30%,rgba(255,255,255,0.34),transparent 58%),var(--glass);
   border:1px solid var(--glass-line)!important;border-radius:26px;
   box-shadow:0 10px 36px rgba(16,16,19,.10),inset 0 1px 0 var(--glass-hi),
   inset 0 -1px 0 color-mix(in srgb,var(--ink) 5%,transparent)}
 html[data-theme="dark"] #left,html[data-theme="dark"] #right,
-html[data-theme="dark"] header{background:linear-gradient(160deg,
-  color-mix(in srgb,#fff 9%,transparent),transparent 42%),var(--glass)}
+html[data-theme="dark"] header{background:radial-gradient(120% 100% at 50% -30%,rgba(255,255,255,0.09),transparent 58%),var(--glass)}
 /* 上下文条改悬浮玻璃胶囊，不再整行模块 */
 .ctxbar{margin:2px clamp(14px,2.2vw,28px) 0;padding:10px 16px 8px;
-  border-radius:18px;background:linear-gradient(160deg,
-  color-mix(in srgb,#fff 30%,transparent),transparent 45%),var(--glass);
+  border-radius:18px;background:radial-gradient(120% 100% at 50% -30%,rgba(255,255,255,0.30),transparent 58%),var(--glass);
   border:1px solid var(--glass-line);
   -webkit-backdrop-filter:blur(20px) saturate(1.6);
   backdrop-filter:blur(20px) saturate(1.6);
   box-shadow:0 8px 28px rgba(16,16,19,.08),inset 0 1px 0 var(--glass-hi)}
 /* 输入框液态玻璃加强：镜面高光 + 更透 */
-.composer .box,.composer-box{background:linear-gradient(165deg,
-  color-mix(in srgb,#fff 38%,transparent),transparent 46%),var(--glass-strong)!important;
+.composer .box,.composer-box{background:radial-gradient(120% 100% at 50% -30%,rgba(255,255,255,0.38),transparent 58%),var(--glass-strong)!important;
   border-radius:22px}
 html[data-theme="dark"] .composer .box,html[data-theme="dark"] .composer-box,
-html[data-theme="dark"] .ctxbar{background:linear-gradient(165deg,
-  color-mix(in srgb,#fff 10%,transparent),transparent 46%),var(--glass-strong)}
+html[data-theme="dark"] .ctxbar{background:radial-gradient(120% 100% at 50% -30%,rgba(255,255,255,0.10),transparent 58%),var(--glass-strong)}
 /* 气泡玻璃：助手气泡透、用户气泡保留黑白对比 */
-.msg .bubble,.bubble{background:linear-gradient(160deg,
-  color-mix(in srgb,#fff 26%,transparent),transparent 48%),var(--glass-chip);
+.msg .bubble,.bubble{background:radial-gradient(120% 100% at 50% -30%,rgba(255,255,255,0.26),transparent 58%),var(--glass-chip);
   -webkit-backdrop-filter:blur(16px) saturate(1.5);
   backdrop-filter:blur(16px) saturate(1.5)}
 /* 滚动处磨砂平滑过渡：文字滚到上下边缘渐隐溶解，不硬切 */
@@ -303,20 +297,15 @@ html[data-theme="dark"] body{background:
   radial-gradient(900px 600px at 10% -12%,color-mix(in srgb,#fff 5%,transparent),transparent 60%),
   radial-gradient(820px 560px at 106% 112%,color-mix(in srgb,#fff 4%,transparent),transparent 60%),
   var(--bg)}
-#left,#right,header{background:linear-gradient(160deg,
-  color-mix(in srgb,#fff 10%,transparent),transparent 40%),var(--glass);
+#left,#right,header{background:radial-gradient(120% 100% at 50% -30%,rgba(255,255,255,0.10),transparent 58%),var(--glass);
   box-shadow:0 4px 18px rgba(16,16,19,.06),inset 0 1px 0 var(--glass-hi)}
 html[data-theme="dark"] #left,html[data-theme="dark"] #right,
-html[data-theme="dark"] header{background:linear-gradient(160deg,
-  color-mix(in srgb,#fff 4%,transparent),transparent 40%),var(--glass);
+html[data-theme="dark"] header{background:radial-gradient(120% 100% at 50% -30%,rgba(255,255,255,0.04),transparent 58%),var(--glass);
   box-shadow:0 4px 18px rgba(0,0,0,.35),inset 0 1px 0 var(--glass-hi)}
-.ctxbar{background:linear-gradient(160deg,
-  color-mix(in srgb,#fff 10%,transparent),transparent 42%),var(--glass);
+.ctxbar{background:radial-gradient(120% 100% at 50% -30%,rgba(255,255,255,0.10),transparent 58%),var(--glass);
   box-shadow:0 3px 14px rgba(16,16,19,.05),inset 0 1px 0 var(--glass-hi)}
-.composer .box,.composer-box{background:linear-gradient(165deg,
-  color-mix(in srgb,#fff 12%,transparent),transparent 44%),var(--glass-strong)!important}
-.msg .bubble,.bubble{background:linear-gradient(160deg,
-  color-mix(in srgb,#fff 8%,transparent),transparent 45%),var(--glass-chip)}
+.composer .box,.composer-box{background:radial-gradient(120% 100% at 50% -30%,rgba(255,255,255,0.12),transparent 58%),var(--glass-strong)!important}
+.msg .bubble,.bubble{background:radial-gradient(120% 100% at 50% -30%,rgba(255,255,255,0.08),transparent 58%),var(--glass-chip)}
 /* 分割条去除：不可见热区，hover/拖动都不显形 */
 .resize-h{width:6px;background:transparent!important}
 .resize-h:hover,.resize-h.drag{background:transparent!important}
@@ -403,8 +392,7 @@ html[data-theme="dark"] body{background:
 html[data-theme="dark"] #left,html[data-theme="dark"] #right,
 html[data-theme="dark"] header{background:linear-gradient(155deg,
   color-mix(in srgb,#fff 8%,transparent),transparent 44%),var(--glass)}
-.composer .box,.composer-box,.ctxbar{background:linear-gradient(160deg,
-  color-mix(in srgb,#fff 24%,transparent),transparent 46%),var(--glass-strong)!important;
+.composer .box,.composer-box,.ctxbar{background:radial-gradient(120% 100% at 50% -30%,rgba(255,255,255,0.24),transparent 58%),var(--glass-strong)!important;
   -webkit-backdrop-filter:blur(22px) saturate(1.8);
   backdrop-filter:blur(22px) saturate(1.8)}
 /* 左侧 deco 按钮恢复可见：玻璃圆钮 + 小字标签，不再透明消失 */
@@ -452,13 +440,11 @@ html[data-theme="dark"] header{background:linear-gradient(155deg,
 #setMask{background:color-mix(in srgb,var(--ink) 30%,transparent);
   -webkit-backdrop-filter:blur(10px) saturate(1.3);
   backdrop-filter:blur(10px) saturate(1.3)}
-#setMask .modal{background:linear-gradient(160deg,
-  color-mix(in srgb,#fff 55%,transparent),transparent 38%),
+#setMask .modal{background:radial-gradient(120% 100% at 50% -30%,rgba(255,255,255,0.38),transparent 58%),
   color-mix(in srgb,var(--panel) 96%,transparent)!important;
   border:1px solid var(--glass-line);border-radius:22px;
   box-shadow:0 28px 80px rgba(16,16,19,.30),inset 0 1px 0 var(--glass-hi)}
-html[data-theme="dark"] #setMask .modal{background:linear-gradient(160deg,
-  color-mix(in srgb,#fff 8%,transparent),transparent 38%),
+html[data-theme="dark"] #setMask .modal{background:radial-gradient(120% 100% at 50% -30%,rgba(255,255,255,0.08),transparent 58%),
   color-mix(in srgb,var(--panel) 97%,transparent)!important;
   box-shadow:0 28px 80px rgba(0,0,0,.65),inset 0 1px 0 var(--glass-hi)}
 /* 去掉 shell 的 padding/gap 双层框：左右栏贴满弹窗，靠色面区分 */
@@ -1651,8 +1637,7 @@ html[data-theme="dark"] .rail-bar,html[data-theme="dark"] .left-panel{
  * 不是在 deco 旁边/上面垫层。其他主表面统一 --frost-filter 高斯。 */
 .top-search .ts-bar{border:1px solid var(--glass-line)!important;
   border-radius:14px;
-  background:linear-gradient(165deg,
-    color-mix(in srgb,#fff 34%,transparent),transparent 46%),
+  background:radial-gradient(120% 100% at 50% -30%,rgba(255,255,255,0.34),transparent 58%),
     linear-gradient(180deg,
     color-mix(in srgb,var(--panel) 66%,transparent),
     color-mix(in srgb,var(--panel) 50%,transparent))!important;
@@ -1662,8 +1647,7 @@ html[data-theme="dark"] .rail-bar,html[data-theme="dark"] .left-panel{
     inset 0 -1px 0 color-mix(in srgb,var(--ink) 5%,transparent),
     0 10px 30px rgba(16,16,19,.10);
   transition:box-shadow .25s ease,background .25s ease}
-html[data-theme="dark"] .top-search .ts-bar{background:linear-gradient(165deg,
-    color-mix(in srgb,#fff 10%,transparent),transparent 46%),
+html[data-theme="dark"] .top-search .ts-bar{background:radial-gradient(120% 100% at 50% -30%,rgba(255,255,255,0.10),transparent 58%),
     linear-gradient(180deg,
     color-mix(in srgb,var(--panel) 70%,transparent),
     color-mix(in srgb,var(--panel) 56%,transparent))!important;
@@ -1679,16 +1663,14 @@ html[data-theme="dark"] .top-search .ts-bar{background:linear-gradient(165deg,
   border:0!important;box-shadow:none!important;outline:none!important}
 .top-search .ts-drop{border:1px solid var(--glass-line)!important;
   border-radius:18px;
-  background:linear-gradient(165deg,
-    color-mix(in srgb,#fff 30%,transparent),transparent 44%),
+  background:radial-gradient(120% 100% at 50% -30%,rgba(255,255,255,0.30),transparent 58%),
     linear-gradient(180deg,
     color-mix(in srgb,var(--panel) 78%,transparent),
     color-mix(in srgb,var(--panel) 64%,transparent))!important;
   -webkit-backdrop-filter:blur(40px) saturate(2) brightness(1.06);
   backdrop-filter:blur(40px) saturate(2) brightness(1.06);
   box-shadow:inset 0 1px 0 var(--glass-hi),var(--glass-shadow)}
-html[data-theme="dark"] .top-search .ts-drop{background:linear-gradient(165deg,
-    color-mix(in srgb,#fff 9%,transparent),transparent 44%),
+html[data-theme="dark"] .top-search .ts-drop{background:radial-gradient(120% 100% at 50% -30%,rgba(255,255,255,0.09),transparent 58%),
     linear-gradient(180deg,
     color-mix(in srgb,var(--panel) 82%,transparent),
     color-mix(in srgb,var(--panel) 70%,transparent))!important}
@@ -1726,26 +1708,22 @@ html[data-theme="dark"] .top-search .ts-drop{background:linear-gradient(165deg,
   .top-search .ts-bar{transition:none}}
 
 /* 0.4.6 磨砂质感：deco 背后只有平滑环境光时 blur 无物可糊，
- * 质感靠 deco 本体背景里的噪点颗粒+镜面边，不靠旁垫层。
- * 颗粒是 deco 自身 background-image 的一层（feTurbulence），
- * alpha 再降一档更透；文字在上层不受影响。 */
+ * 液态玻璃=半透+高斯模糊+顶部镜面光+边缘高光，无噪点
+ * （Avery 2026-12-25：磨砂全噪点，从始至终做错，噪点层全删）。 */
 .rail-bar,.left-panel{
   background-image:
-    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='140' height='140'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='2' stitchTiles='stitch'/%3E%3CfeColorMatrix type='saturate' values='0'/%3E%3C/filter%3E%3Crect width='140' height='140' filter='url(%23n)' opacity='0.5'/%3E%3C/svg%3E"),
-    linear-gradient(165deg,color-mix(in srgb,#fff 26%,transparent),transparent 42%),
+    radial-gradient(120% 100% at 50% -30%,rgba(255,255,255,.34),transparent 58%),
     linear-gradient(180deg,
       color-mix(in srgb,var(--panel) 42%,transparent),
       color-mix(in srgb,var(--panel) 30%,transparent))!important;
-  background-size:140px 140px,180% 180%,100% 100%;
-  background-blend-mode:overlay,normal,normal;
+  background-size:180% 180%,100% 100%;
   box-shadow:inset 0 1px 0 var(--glass-hi),
     inset 1px 0 0 color-mix(in srgb,#fff 22%,transparent),
     inset 0 -1px 0 color-mix(in srgb,var(--ink) 6%,transparent),
     var(--glass-shadow)}
 html[data-theme="dark"] .rail-bar,html[data-theme="dark"] .left-panel{
   background-image:
-    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='140' height='140'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='2' stitchTiles='stitch'/%3E%3CfeColorMatrix type='saturate' values='0'/%3E%3C/filter%3E%3Crect width='140' height='140' filter='url(%23n)' opacity='0.35'/%3E%3C/svg%3E"),
-    linear-gradient(165deg,color-mix(in srgb,#fff 8%,transparent),transparent 42%),
+    radial-gradient(120% 100% at 50% -30%,rgba(255,255,255,.11),transparent 58%),
     linear-gradient(180deg,
       color-mix(in srgb,var(--panel) 48%,transparent),
       color-mix(in srgb,var(--panel) 36%,transparent))!important}
@@ -1946,13 +1924,11 @@ html[data-theme="dark"] body{background:
 .ctxbar,.composer .box,.composer-box,#rightTabs,
 .plug-head,.team-page-head{
   background-image:
-    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='140' height='140'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='2' stitchTiles='stitch'/%3E%3CfeColorMatrix type='saturate' values='0'/%3E%3C/filter%3E%3Crect width='140' height='140' filter='url(%23n)' opacity='0.3'/%3E%3C/svg%3E"),
-    linear-gradient(165deg,color-mix(in srgb,#fff 30%,transparent),transparent 44%),
+    radial-gradient(120% 100% at 50% -30%,rgba(255,255,255,.38),transparent 58%),
     linear-gradient(180deg,
       color-mix(in srgb,var(--panel) 54%,transparent),
       color-mix(in srgb,var(--panel) 40%,transparent))!important;
-  background-size:140px 140px,180% 180%,100% 100%;
-  background-blend-mode:overlay,normal,normal;
+  background-size:180% 180%,100% 100%;
   -webkit-backdrop-filter:blur(40px) saturate(2) brightness(1.06);
   backdrop-filter:blur(40px) saturate(2) brightness(1.06);
   border:1px solid var(--glass-line)!important;
@@ -1964,8 +1940,7 @@ html[data-theme="dark"] .ctxbar,html[data-theme="dark"] .composer .box,
 html[data-theme="dark"] .composer-box,html[data-theme="dark"] #rightTabs,
 html[data-theme="dark"] .plug-head,html[data-theme="dark"] .team-page-head{
   background-image:
-    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='140' height='140'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='2' stitchTiles='stitch'/%3E%3CfeColorMatrix type='saturate' values='0'/%3E%3C/filter%3E%3Crect width='140' height='140' filter='url(%23n)' opacity='0.3'/%3E%3C/svg%3E"),
-    linear-gradient(165deg,color-mix(in srgb,#fff 10%,transparent),transparent 44%),
+    radial-gradient(120% 100% at 50% -30%,rgba(255,255,255,.13),transparent 58%),
     linear-gradient(180deg,
       color-mix(in srgb,var(--panel) 60%,transparent),
       color-mix(in srgb,var(--panel) 46%,transparent))!important;
@@ -2013,13 +1988,11 @@ header,#right,.goalbar,.deliver-strip,.slash,#approvalBar,.ask-card,
 .perm-menu,.turn-panel,.mc-select-menu,.top-search .ts-bar,
 .top-search .ts-drop,#graphBar,.graph-composer,.left-panel .new-btn{
   background-image:
-    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='140' height='140'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='2' stitchTiles='stitch'/%3E%3CfeColorMatrix type='saturate' values='0'/%3E%3C/filter%3E%3Crect width='140' height='140' filter='url(%23n)' opacity='0.38'/%3E%3C/svg%3E"),
-    linear-gradient(165deg,color-mix(in srgb,#fff 26%,transparent),transparent 44%),
+    radial-gradient(120% 100% at 50% -30%,rgba(255,255,255,.34),transparent 58%),
     linear-gradient(180deg,
       color-mix(in srgb,var(--panel) 54%,transparent),
       color-mix(in srgb,var(--panel) 40%,transparent))!important;
-  background-size:140px 140px,180% 180%,100% 100%;
-  background-blend-mode:overlay,normal,normal;
+  background-size:180% 180%,100% 100%;
   -webkit-backdrop-filter:blur(40px) saturate(2) brightness(1.06);
   backdrop-filter:blur(40px) saturate(2) brightness(1.06)}
 html[data-theme="dark"] header,html[data-theme="dark"] #right,
@@ -2031,8 +2004,7 @@ html[data-theme="dark"] .top-search .ts-bar,
 html[data-theme="dark"] .top-search .ts-drop,
 html[data-theme="dark"] #graphBar,html[data-theme="dark"] .graph-composer{
   background-image:
-    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='140' height='140'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='2' stitchTiles='stitch'/%3E%3CfeColorMatrix type='saturate' values='0'/%3E%3C/filter%3E%3Crect width='140' height='140' filter='url(%23n)' opacity='0.28'/%3E%3C/svg%3E"),
-    linear-gradient(165deg,color-mix(in srgb,#fff 9%,transparent),transparent 44%),
+    radial-gradient(120% 100% at 50% -30%,rgba(255,255,255,.12),transparent 58%),
     linear-gradient(180deg,
       color-mix(in srgb,var(--panel) 60%,transparent),
       color-mix(in srgb,var(--panel) 46%,transparent))!important}
@@ -2237,8 +2209,7 @@ html[data-theme="dark"] .plug-add-menu,html[data-theme="dark"] .perm-menu,
 html[data-theme="dark"] .turn-panel,
 html[data-theme="dark"] .left-panel .new-btn{
   background-image:
-    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='140' height='140'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='2' stitchTiles='stitch'/%3E%3CfeColorMatrix type='saturate' values='0'/%3E%3C/filter%3E%3Crect width='140' height='140' filter='url(%23n)' opacity='0.28'/%3E%3C/svg%3E"),
-    linear-gradient(165deg,color-mix(in srgb,#fff 9%,transparent),transparent 44%),
+    radial-gradient(120% 100% at 50% -30%,rgba(255,255,255,.12),transparent 58%),
     linear-gradient(180deg,
       color-mix(in srgb,var(--panel) 60%,transparent),
       color-mix(in srgb,var(--panel) 46%,transparent))!important;
@@ -2351,7 +2322,7 @@ html[data-theme="dark"] .ctxbar .ctx-head{
  * 参考图是深色导航条的液态玻璃质感：半透深底+斜向镜面光带
  * （一道亮带+一道弱带斜扫）+顶部高光边+底部一条细亮线，
  * 光在玻璃本体里折射，不是外加垫层/光晕。全部浮动组件同
- * 口径：噪点颗粒+斜光带+镜面 sheen+半透底，backdrop 高斯
+ * 口径：半透底+顶部镜面光+边缘高光，backdrop 高斯
  * 模糊不变；浅色同构（白光带），暗色光带更亮、底更深。
  * 无外投影（模糊矩形教训），分离靠本体质感+细玻璃线。 */
 header,.ctxbar,.composer .box,.composer-box,#right,#rightTabs,
@@ -2361,13 +2332,10 @@ header,.ctxbar,.composer .box,.composer-box,#right,#rightTabs,
 .top-search .ts-bar,.top-search .ts-drop,#graphBar,.graph-composer,
 .plug-head,.team-page-head,.left-panel .new-btn,.modal{
   background-image:
-    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='140' height='140'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='2' stitchTiles='stitch'/%3E%3CfeColorMatrix type='saturate' values='0'/%3E%3C/filter%3E%3Crect width='140' height='140' filter='url(%23n)' opacity='0.34'/%3E%3C/svg%3E"),
+    radial-gradient(120% 100% at 50% -30%,rgba(255,255,255,.32),transparent 58%),
     linear-gradient(180deg,
       color-mix(in srgb,var(--panel) 52%,transparent),
       color-mix(in srgb,var(--panel) 38%,transparent))!important;
-  background-size:140px 140px,100% 100%;
-  background-position:0 0,0 0;
-  background-blend-mode:overlay,normal;
   box-shadow:inset 0 1px 0 rgba(255,255,255,.75),
     inset 1px 0 0 rgba(255,255,255,.28),
     inset 0 -1px 0 rgba(255,255,255,.55),
@@ -2390,13 +2358,13 @@ html[data-theme="dark"] .plug-head,html[data-theme="dark"] .team-page-head,
 html[data-theme="dark"] .left-panel .new-btn,
 html[data-theme="dark"] .modal{
   background-image:
-    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='140' height='140'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='2' stitchTiles='stitch'/%3E%3CfeColorMatrix type='saturate' values='0'/%3E%3C/filter%3E%3Crect width='140' height='140' filter='url(%23n)' opacity='0.26'/%3E%3C/svg%3E"),
+    radial-gradient(120% 100% at 50% -30%,rgba(255,255,255,.12),transparent 58%),
     linear-gradient(180deg,
-      color-mix(in srgb,var(--panel) 58%,transparent),
-      color-mix(in srgb,var(--panel) 44%,transparent))!important;
-  box-shadow:inset 0 1px 0 rgba(255,255,255,.20),
-    inset 1px 0 0 rgba(255,255,255,.08),
-    inset 0 -1px 0 rgba(255,255,255,.22),
+      color-mix(in srgb,var(--panel) 42%,transparent),
+      color-mix(in srgb,var(--panel) 30%,transparent))!important;
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.26),
+    inset 1px 0 0 rgba(255,255,255,.10),
+    inset 0 -1px 0 rgba(255,255,255,.10),
     inset -1px 0 0 rgba(0,0,0,.30)!important}
 @media (prefers-reduced-transparency:reduce){
   header,.ctxbar,.composer .box,.composer-box,#right,#rightTabs,
@@ -2408,26 +2376,37 @@ html[data-theme="dark"] .modal{
     background-image:none!important;background-color:var(--panel)!important;
     -webkit-backdrop-filter:none;backdrop-filter:none}}
 
-/* 0.4.28 语义修改液态高斯（Avery 图二）：本体降透让下层
- * 详情卡滚过时被 backdrop 糊成液态；内层去嵌套模糊防发奶。
- * 父层实底决定不推翻（防灰叠灰），靠 .side-page 底部余量
- * 让卡片能滚到语义框下。 */
+/* 语义修改液态玻璃（Avery 2026-12-25 截图 image-eb832803：
+ * 语义丑、磨砂全噪点）。本体=半透+高斯模糊+顶部镜面光，
+ * 无噪点；内层控件同口径半透玻璃，不再实底灰块。 */
 .graph-composer{
   background-image:
-    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='140' height='140'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='2' stitchTiles='stitch'/%3E%3CfeColorMatrix type='saturate' values='0'/%3E%3C/filter%3E%3Crect width='140' height='140' filter='url(%23n)' opacity='0.34'/%3E%3C/svg%3E"),
+    radial-gradient(120% 100% at 50% -30%,rgba(255,255,255,.34),transparent 58%),
     linear-gradient(180deg,
-      color-mix(in srgb,var(--panel) 42%,transparent),
-      color-mix(in srgb,var(--panel) 28%,transparent))!important;
-  -webkit-backdrop-filter:blur(40px) saturate(1.6) brightness(1.05);
-  backdrop-filter:blur(40px) saturate(1.6) brightness(1.05)}
+      color-mix(in srgb,var(--panel) 46%,transparent),
+      color-mix(in srgb,var(--panel) 32%,transparent))!important;
+  -webkit-backdrop-filter:blur(40px) saturate(1.7) brightness(1.05);
+  backdrop-filter:blur(40px) saturate(1.7) brightness(1.05)}
 html[data-theme="dark"] .graph-composer{
   background-image:
-    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='140' height='140'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='2' stitchTiles='stitch'/%3E%3CfeColorMatrix type='saturate' values='0'/%3E%3C/filter%3E%3Crect width='140' height='140' filter='url(%23n)' opacity='0.26'/%3E%3C/svg%3E"),
+    radial-gradient(120% 100% at 50% -30%,rgba(255,255,255,.13),transparent 58%),
     linear-gradient(180deg,
-      color-mix(in srgb,var(--panel) 48%,transparent),
-      color-mix(in srgb,var(--panel) 34%,transparent))!important}
-.graph-composer input,.graph-composer .mc-select{
-  -webkit-backdrop-filter:none!important;backdrop-filter:none!important}
+      color-mix(in srgb,var(--panel) 44%,transparent),
+      color-mix(in srgb,var(--panel) 32%,transparent))!important}
+.graph-composer .gc-label{font-size:11.5px;font-weight:650;
+  letter-spacing:0;color:var(--muted);line-height:1.45}
+.graph-composer input,.graph-composer select,
+.graph-composer .mc-select{
+  -webkit-backdrop-filter:none!important;backdrop-filter:none!important;
+  background:color-mix(in srgb,var(--panel) 55%,transparent)!important;
+  border:1px solid var(--glass-line)!important;border-radius:12px;
+  box-shadow:inset 0 1px 0 var(--glass-hi)}
+html[data-theme="dark"] .graph-composer input,
+html[data-theme="dark"] .graph-composer select,
+html[data-theme="dark"] .graph-composer .mc-select{
+  background:color-mix(in srgb,#fff 7%,transparent)!important}
+.graph-composer button{border-radius:12px;
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.28)}
 @media (prefers-reduced-transparency:reduce){
   .graph-composer{background-image:none!important;
     background-color:var(--panel)!important;

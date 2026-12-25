@@ -62,12 +62,13 @@ ok('同级序 置顶>sortOrder>updated', ordered === 'z,y,x');
 
 // ---- 接线 ----
 const sb = read('app/src/components/Sidebar.tsx');
-ok('Sidebar 行可拖+三区落点',
-  sb.includes('draggable') && sb.includes("ratio < 0.28")
-  && sb.includes("ratio > 0.72") && sb.includes("'child'"));
-ok('Sidebar 根区/升一级区+同级提示',
-  sb.includes('拖到这里升为顶层') && sb.includes('拖到这里升一级')
-  && sb.includes('只能同级互拖'));
+ok('Sidebar PS式指针拖拽+插入线',
+  sb.includes('onPointerDown') && sb.includes('sess-insert-line')
+  && sb.includes('sess-drag-ghost') && sb.includes("'child'")
+  && sb.includes("'promote'"));
+ok('Sidebar 无底部大投放区',
+  !sb.includes('拖到这里升为顶层') && !sb.includes('sess-drop-zone')
+  && sb.includes('右拖成子对话'));
 ok('Sidebar Alt+方向键等价移动',
   sb.includes('ArrowUp') && sb.includes('ArrowRight')
   && sb.includes("'up'"));
@@ -117,9 +118,10 @@ ok('内元素适配 代码/引用/链接/表格',
 ok('团队/镜像用户气泡同色',
   blue.includes('.team-god-msg.user') && blue.includes('.mirror-msg.user p'));
 const sidebarCss = read('app/src/styles/sidebar.css');
-ok('拖拽指示样式', sidebarCss.includes('.sessrow.drop-before')
+ok('拖拽指示样式', sidebarCss.includes('.sess-insert-line')
   && sidebarCss.includes('.sessrow.drop-child')
-  && sidebarCss.includes('.sess-drop-zone.over'));
+  && sidebarCss.includes('.sess-drag-ghost')
+  && !sidebarCss.includes('.sess-drop-zone'));
 
 console.log(`${pass}/${pass + fail}`);
 process.exit(fail ? 1 : 0);

@@ -1,12 +1,12 @@
 {
-  "version": "0.4.33",
-  "packageUrl": "package-0.4.33.json",
-  "sha256": "edd96a9ee8d37079ce0f7d5bbf72f28a9edc975b3f8209256c1a6893dd811fe2",
-  "notes": "0.4.33 目标分布只给非常复杂的需求",
+  "version": "0.4.35",
+  "packageUrl": "package-0.4.35.json",
+  "sha256": "509a3afb0877970d598eb5fcaae2716a74153e251cd3c02d89407f2cca4653f4",
+  "notes": "液态玻璃去噪点+PS式拖拽",
   "installer": {
     "version": "0.4.31",
     "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.4.31/MemChain_0.4.31_x64-setup.exe",
-    "sha256": "63322a1cf68da7776d7301c81c60fa75bf18861f7f6f1cc4bebc897940713560",
-    "notes": "0.4.31 更新与记忆引擎断连根治，请装此版"
+    "notes": "0.4.31 更新与记忆引擎断连根治，请装此版",
+    "sha256": "63322a1cf68da7776d7301c81c60fa75bf18861f7f6f1cc4bebc897940713560"
   }
 }

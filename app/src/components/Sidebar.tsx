@@ -4,6 +4,7 @@
 // 下面就是全部对话。团队/插件/多智能体/设置/头像都在图标栏。
 // 父子对话像文件夹折叠（状态存 localStorage）。
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import * as api from '../lib/api';
 import {
   TEAM_ASSIGN_EVENT, TEAM_SIDEBAR_EVENT, TEAM_SIDEBAR_KEY,
@@ -143,41 +144,180 @@ export default function Sidebar({
   const [takeoverArm, setTakeoverArm] = useState<
     { sessionId: string; at: number } | null>(null);
   const assignBusyRef = useRef(false);
-  // 对话拖拽调层级（同级规则见 lib/sessionTree）：dragId 为
-  // 正在拖的对话，dropHint 为当前落点指示（行上/下沿排序、
-  // 中间成子对话、底部根区/升一级区），ok=false 显示禁用态，
-  // 放下时由 store 再校验并 toast 具体原因，不假改本地顺序。
-  const [dragId, setDragId] = useState<string | null>(null);
-  const [dropHint, setDropHint] = useState<{
-    key: string; targetId: string | null;
-    position: MovePosition; ok: boolean;
-  } | null>(null);
+  // 对话拖拽调层级：PS 图层面板式（Avery 2026-12-25「类似于
+  // ps 那样」，不要底部大投放区）。指针拖动浮起一行跟随光标，
+  // 行间插入线（带缩进=落入层级）指示落点；向右拖到同级行上
+  // 成它的子对话，向左拖升一级；同级规则见 lib/sessionTree，
+  // 放下时 store 再校验并 toast 原因，不假改本地顺序。Esc 取消。
+  interface SessDrag {
+    id: string; title: string; active: boolean;
+    startX: number; startY: number; x: number; y: number; w: number;
+    mode: 'line' | 'child' | 'promote';
+    hoverId: string | null; lineY: number; lineDepth: number;
+    targetId: string | null; position: MovePosition;
+    ok: boolean; noop: boolean; label: string; reason: string;
+  }
+  const [drag, setDrag] = useState<SessDrag | null>(null);
+  const dragRef = useRef<SessDrag | null>(null);
+  const listRef = useRef<HTMLDivElement>(null);
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const suppressClickRef = useRef(false);
+  const rowsRef = useRef<Row[]>([]);
+  const sessionsRef = useRef<Session[]>(sessions);
+  sessionsRef.current = sessions;
   const doMove = (id: string, targetId: string | null,
     position: MovePosition) => {
     if (onMoveSession) void onMoveSession(id, targetId, position);
     else void useAppStore.getState().moveSession(id, targetId, position);
   };
-  const dragOverZone = (
-    e: React.DragEvent, key: string,
-    targetId: string | null, position: MovePosition,
-  ) => {
-    if (!dragId) return;
-    e.preventDefault();
-    e.dataTransfer.dropEffect = 'move';
-    const ok = checkMove(sessions, dragId, targetId, position).ok;
-    setDropHint((prev) => (prev && prev.key === key
-      && prev.position === position && prev.ok === ok
-      ? prev : { key, targetId, position, ok }));
+  const indentOf = (depth: number) =>
+    depth <= 0 ? 2 : 18 + (depth - 1) * 14;
+  // 插入点+模式 → 落点（target/position）与插入线层级/文案
+  const resolveDrop = (
+    dragId: string, insert: number, hoverId: string | null,
+    mode: SessDrag['mode'],
+  ): Pick<SessDrag, 'targetId' | 'position' | 'ok' | 'noop'
+    | 'label' | 'reason' | 'lineDepth'> => {
+    const all = sessionsRef.current;
+    const list = rowsRef.current;
+    const dragDepth = depthOf(all, dragId);
+    const bad = (reason: string, lineDepth = dragDepth) => ({
+      targetId: null, position: 'before' as MovePosition,
+      ok: false, noop: false, label: '', reason, lineDepth,
+    });
+    if (mode === 'promote') {
+      const chk = checkMove(all, dragId, null, 'up');
+      if (!chk.ok) return bad(chk.reason);
+      return {
+        targetId: null, position: 'up', ok: true, noop: false,
+        label: dragDepth === 1 ? '升为顶层' : '升一级',
+        reason: '', lineDepth: Math.max(0, dragDepth - 1),
+      };
+    }
+    if (mode === 'child') {
+      const hover = list.find((r) => r.s.id === hoverId);
+      if (!hover || hover.s.id === dragId) {
+        return bad('右拖到同级对话上，成为它的子对话', dragDepth + 1);
+      }
+      const chk = checkMove(all, dragId, hover.s.id, 'child');
+      if (!chk.ok) return bad(chk.reason, dragDepth + 1);
+      return {
+        targetId: hover.s.id, position: 'child', ok: true,
+        noop: false, label: '成为子对话', reason: '',
+        lineDepth: dragDepth + 1,
+      };
+    }
+    const prev = insert > 0 ? list[insert - 1] : undefined;
+    const next = insert < list.length ? list[insert] : undefined;
+    if (prev?.s.id === dragId || next?.s.id === dragId) {
+      return {
+        targetId: null, position: 'before', ok: true, noop: true,
+        label: '', reason: '', lineDepth: dragDepth,
+      };
+    }
+    const cand = next && next.depth === dragDepth
+      ? { id: next.s.id, position: 'before' as MovePosition }
+      : prev && prev.depth === dragDepth
+        ? { id: prev.s.id, position: 'after' as MovePosition }
+        : null;
+    if (!cand) {
+      return bad('只能在同一级别之间拖动；右拖成子对话，左拖升一级',
+        next?.depth ?? prev?.depth ?? dragDepth);
+    }
+    const chk = checkMove(all, dragId, cand.id, cand.position);
+    if (!chk.ok) return bad(chk.reason);
+    return {
+      targetId: cand.id, position: cand.position, ok: true,
+      noop: false, label: '', reason: '', lineDepth: dragDepth,
+    };
   };
-  const dropZone = (
-    e: React.DragEvent, targetId: string | null,
-    position: MovePosition,
-  ) => {
-    e.preventDefault();
-    const id = dragId;
-    setDragId(null);
-    setDropHint(null);
-    if (id) doMove(id, targetId, position);
+  const startDrag = (e: React.PointerEvent, s: Session) => {
+    if (e.button !== 0 || e.ctrlKey || e.metaKey || e.shiftKey
+      || e.altKey) return;
+    if ((e.target as HTMLElement).closest('button')) return;
+    const rowEl = e.currentTarget as HTMLElement;
+    const init: SessDrag = {
+      id: s.id, title: s.title || '未命名对话', active: false,
+      startX: e.clientX, startY: e.clientY,
+      x: e.clientX, y: e.clientY, w: rowEl.offsetWidth,
+      mode: 'line', hoverId: s.id, lineY: 0,
+      lineDepth: depthOf(sessionsRef.current, s.id),
+      targetId: null, position: 'before', ok: true, noop: true,
+      label: '', reason: '',
+    };
+    dragRef.current = init;
+    let cancelled = false;
+    const onMove = (ev: PointerEvent) => {
+      const cur = dragRef.current;
+      if (!cur || cancelled) return;
+      const dx = ev.clientX - cur.startX;
+      const dy = ev.clientY - cur.startY;
+      if (!cur.active && Math.hypot(dx, dy) < 5) return;
+      // 贴近滚动区上下沿自动滚动（PS 图层面板同款）
+      const sc = scrollRef.current;
+      if (sc) {
+        const r = sc.getBoundingClientRect();
+        if (ev.clientY < r.top + 36) sc.scrollTop -= 10;
+        else if (ev.clientY > r.bottom - 36) sc.scrollTop += 10;
+      }
+      const list = listRef.current;
+      const rowEls = list
+        ? [...list.querySelectorAll<HTMLElement>('[data-sess-id]')]
+        : [];
+      let insert = rowEls.length;
+      let hoverId: string | null = null;
+      let lineY = 0;
+      rowEls.forEach((el, i) => {
+        const r = el.getBoundingClientRect();
+        if (ev.clientY >= r.top && ev.clientY <= r.bottom) {
+          hoverId = el.dataset.sessId ?? null;
+        }
+        if (insert === rowEls.length
+          && ev.clientY < r.top + r.height / 2) {
+          insert = i;
+          lineY = el.offsetTop - 2;
+        }
+      });
+      if (insert === rowEls.length && rowEls.length) {
+        const last = rowEls[rowEls.length - 1];
+        lineY = last.offsetTop + last.offsetHeight + 1;
+      }
+      const mode: SessDrag['mode'] = dx > 30 ? 'child'
+        : dx < -30 ? 'promote' : 'line';
+      const next: SessDrag = {
+        ...cur, active: true, x: ev.clientX, y: ev.clientY,
+        mode, hoverId, lineY,
+        ...resolveDrop(cur.id, insert, hoverId, mode),
+      };
+      dragRef.current = next;
+      setDrag(next);
+    };
+    const finish = (commit: boolean) => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('keydown', onKey, true);
+      const cur = dragRef.current;
+      dragRef.current = null;
+      setDrag(null);
+      if (!cur?.active) return;
+      suppressClickRef.current = true;
+      window.setTimeout(() => { suppressClickRef.current = false; }, 0);
+      if (!commit) return;
+      if (!cur.ok) {
+        if (cur.reason) {
+          useAppStore.getState().showNotice(cur.reason);
+        }
+        return;
+      }
+      if (!cur.noop) doMove(cur.id, cur.targetId, cur.position);
+    };
+    const onUp = () => finish(!cancelled);
+    const onKey = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') { cancelled = true; finish(false); }
+    };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('keydown', onKey, true);
   };
   useEffect(() => {
     const onSide = (e: Event) => {
@@ -363,6 +503,7 @@ export default function Sidebar({
     return out;
   }, [sessions, collapsed]);
 
+  rowsRef.current = rows;
   const total = sessions.length;
   // 滚动中短暂显示滚动条（.is-scrolling，base.css），停滚 0.9s 后摘掉
   const scrollHideRef = useRef<number | undefined>(undefined);
@@ -790,6 +931,7 @@ export default function Sidebar({
       <div className="left-panel">
       <div
         className="scroll"
+        ref={scrollRef}
         onScroll={(e) => {
           const el = e.currentTarget;
           el.classList.add('is-scrolling');
@@ -803,10 +945,10 @@ export default function Sidebar({
           ＋ <span>新建对话</span>
         </button>
         <div className="sec-title">对话 <span>{total || ''}</span>
-          <span className="sess-drag-hint">可拖动调层级 · 同级互拖</span>
+          <span className="sess-drag-hint">拖动排序 · 右拖成子对话 · 左拖升一级</span>
         </div>
         {/* Avery 2026-12-23：多选浮条去掉，共享走 Ctrl+G/右键 */}
-        <div id="sessList">
+        <div id="sessList" className="sess-list" ref={listRef}>
           {rows.length === 0 && (
             <div className="empty"><div className="ring-lg" />
               {offline ? <>本地服务未连接<br />对话暂时读不到</>
@@ -835,38 +977,12 @@ export default function Sidebar({
             return (
               <div
                 key={s.id}
-                className={`sessrow${depth > 0 ? ' child' : ''}${s.id === activeId ? ' active' : ''}${selected.has(s.id) ? ' multi-sel' : ''}${presence || dissolvedRow ? ' team-task' : ''}${teamGrey ? ' team-grey' : ''}${dragId === s.id ? ' dragging' : ''}${dropHint?.key === s.id ? (dropHint.ok ? ` drop-${dropHint.position}` : ' drop-invalid') : ''}`}
+                className={`sessrow${depth > 0 ? ' child' : ''}${s.id === activeId ? ' active' : ''}${selected.has(s.id) ? ' multi-sel' : ''}${presence || dissolvedRow ? ' team-task' : ''}${teamGrey ? ' team-grey' : ''}${drag?.active && drag.id === s.id ? ' dragging' : ''}${drag?.active && drag.mode === 'child' && drag.hoverId === s.id ? (drag.ok ? ' drop-child' : ' drop-invalid') : ''}`}
                 style={depth > 1 ? { marginLeft: 18 + (depth - 1) * 14 } : undefined}
-                draggable
-                onDragStart={(e) => {
-                  setDragId(s.id);
-                  setDropHint(null);
-                  e.dataTransfer.effectAllowed = 'move';
-                  e.dataTransfer.setData('text/plain', s.id);
-                }}
-                onDragEnd={() => { setDragId(null); setDropHint(null); }}
-                onDragOver={(e) => {
-                  if (!dragId) return;
-                  const rect = e.currentTarget.getBoundingClientRect();
-                  const ratio = (e.clientY - rect.top) / rect.height;
-                  const position: MovePosition = ratio < 0.28
-                    ? 'before' : ratio > 0.72 ? 'after' : 'child';
-                  dragOverZone(e, s.id, s.id, position);
-                }}
-                onDragLeave={(e) => {
-                  if (!e.currentTarget.contains(e.relatedTarget as Node)) {
-                    setDropHint((prev) => (prev?.key === s.id ? null : prev));
-                  }
-                }}
-                onDrop={(e) => {
-                  if (!dragId) return;
-                  const rect = e.currentTarget.getBoundingClientRect();
-                  const ratio = (e.clientY - rect.top) / rect.height;
-                  const position: MovePosition = ratio < 0.28
-                    ? 'before' : ratio > 0.72 ? 'after' : 'child';
-                  dropZone(e, s.id, position);
-                }}
+                data-sess-id={s.id}
+                onPointerDown={(e) => startDrag(e, s)}
                 onClick={(e) => {
+                  if (suppressClickRef.current) return;
                   if (e.ctrlKey || e.metaKey || e.shiftKey) {
                     e.preventDefault();
                     if (e.shiftKey && anchorId) {
@@ -894,7 +1010,7 @@ export default function Sidebar({
                   openAssignMenu(s.id, e);
                 }}
                 role="button" tabIndex={0}
-                title={`${s.title || '未命名对话'}${presenceLabel ? `（${presenceLabel}）` : ''}（可拖动调层级：同级上/下沿排序、中间成子对话；Alt+方向键也可移动）`}
+                title={`${s.title || '未命名对话'}${presenceLabel ? `（${presenceLabel}）` : ''}（拖动排序，右拖成子对话，左拖升一级；Alt+方向键也可移动）`}
                 aria-label={`对话 ${s.title || '未命名对话'}${presenceLabel ? `，${presenceLabel}` : ''}`}
                 onKeyDown={(e) => {
                   if (e.target !== e.currentTarget) return;
@@ -978,35 +1094,26 @@ export default function Sidebar({
               </div>
             );
           })}
+          {drag?.active && drag.mode !== 'child' && (
+            <div
+              className={`sess-insert-line${drag.ok ? '' : ' invalid'}`}
+              style={{ top: drag.lineY, left: indentOf(drag.lineDepth) }}
+            >
+              {drag.label && <span>{drag.label}</span>}
+            </div>
+          )}
         </div>
-        {dragId && (
-          <div className="sess-drop-zones">
-            <div className="sess-drop-tip">
-              只能同级互拖：上/下沿排序，中间成子对话
-              （当前第 {depthOf(sessions, dragId) + 1} 层）
-            </div>
-            <div
-              className={`sess-drop-zone${dropHint?.key === 'zone-root' ? (dropHint.ok ? ' over' : ' invalid') : ''}`}
-              onDragOver={(e) => dragOverZone(e, 'zone-root', null, 'root')}
-              onDragLeave={() => setDropHint(
-                (prev) => (prev?.key === 'zone-root' ? null : prev))}
-              onDrop={(e) => dropZone(e, null, 'root')}
-            >
-              拖到这里升为顶层
-              <small>仅一级子对话；顶层拖这里排到末尾</small>
-            </div>
-            <div
-              className={`sess-drop-zone${dropHint?.key === 'zone-up' ? (dropHint.ok ? ' over' : ' invalid') : ''}`}
-              onDragOver={(e) => dragOverZone(e, 'zone-up', null, 'up')}
-              onDragLeave={() => setDropHint(
-                (prev) => (prev?.key === 'zone-up' ? null : prev))}
-              onDrop={(e) => dropZone(e, null, 'up')}
-            >
-              拖到这里升一级
-              <small>挂到祖父对话下，深层逐级上移</small>
-            </div>
-          </div>
-        )}
+        {drag?.active && createPortal(
+          <div
+            className={`sess-drag-ghost${drag.ok ? '' : ' invalid'}`}
+            style={{
+              left: drag.x + 14, top: drag.y - 16,
+              width: Math.min(drag.w, 240),
+            }}
+          >
+            <b>{drag.title}</b>
+            {drag.label && <small>{drag.label}</small>}
+          </div>, document.body)}
       </div>
       </div>
       )}
