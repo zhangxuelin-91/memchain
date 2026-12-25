@@ -5,7 +5,7 @@
   "notes": "修复更新死循环：壳版本统一",
   "installer": {
     "version": "0.4.26",
-    "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.4.26/忆链 MemChain_0.4.26_x64-setup.exe",
+    "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.4.26/MemChain_0.4.26_x64-setup.exe",
     "notes": "0.4.26 更新死循环",
     "sha256": "072709908d6a423f81a325e9ec53cfb768808ecb11916a30a6b0246303e742e7"
   }
