@@ -1092,6 +1092,15 @@ pub(crate) fn handle_app_confirm_pending(req: &Json) -> Json {
                     let _ = store.kv_set("update-event", &event.to_line());
                     logs.push(format!("memchain update confirmed at {}", ctx.code_version));
                 } else {
+                    // kv app-version 若已被 apply 抬到 pending 版，
+                    // 回滚到代码真值：否则 health 假报新版、tick
+                    // 阈值抬高、同一版本永不再装
+                    if kv(store, "app-version") == version {
+                        let _ = store.kv_set("app-version", &ctx.code_version);
+                    }
+                    if kv(store, "update-ignore-version") == version {
+                        let _ = store.kv_set("update-ignore-version", "");
+                    }
                     let hint = format!(
                         "更新到 {version} 未生效（当前代码版本 {}），已保持当前版本",
                         ctx.code_version
@@ -2555,9 +2564,27 @@ fn apply_pack_text(text: &str) -> Result<(String, usize), String> {
     Ok((version, n))
 }
 fn ensure_pack_loaded(data_dir: &str) {
-    if data_dir.is_empty() || memchain_knowledge::pack_meta().2 > 0 { return; }
-    if let Ok(text) = std::fs::read_to_string(pack_path(data_dir)) {
-        let _ = apply_pack_text(&text);
+    if data_dir.is_empty() { return; }
+    // 知识同步在 long 通道进程落盘，检索/状态在 read/main
+    // 进程：只在包为空时加载会让同步对其他进程不可见（旧版
+    // 要等 core 被杀重启才生效）。按文件 mtime+长度查新，
+    // 变了就重载；没变零读盘。
+    static PACK_STAMP: OnceLock<Mutex<Option<(std::time::SystemTime, u64)>>> =
+        OnceLock::new();
+    let path = pack_path(data_dir);
+    let Ok(meta) = std::fs::metadata(&path) else { return };
+    let stamp = (meta.modified().unwrap_or(std::time::UNIX_EPOCH), meta.len());
+    let cell = PACK_STAMP.get_or_init(|| Mutex::new(None));
+    {
+        let guard = cell.lock().unwrap_or_else(|e| e.into_inner());
+        if *guard == Some(stamp) && memchain_knowledge::pack_meta().2 > 0 {
+            return;
+        }
+    }
+    if let Ok(text) = std::fs::read_to_string(&path) {
+        if apply_pack_text(&text).is_ok() {
+            *cell.lock().unwrap_or_else(|e| e.into_inner()) = Some(stamp);
+        }
     }
 }
 pub(crate) fn handle_knowledge_status(req: &Json) -> Json {
@@ -3579,8 +3606,9 @@ fn discovery_disabled_by_env() -> bool {
 }
 
 /// core 启动钩子（main 调用）：拉起 UDP 信标广播+监听线程。
-/// 多通道进程各拉一份、广播同一信标、复用绑定同一发现
-/// 端口（口径见 memchain-team discover 模块头）。
+/// sidecar 只给 aux 通道进程 MEMCHAIN_DISCOVERY=1，其余通道
+/// =0：昵称/房间指纹只更新到 aux，多进程各广播占位名信标
+/// 会让好友/房间可见性闪烁（0.4.30 通道分级）。
 pub(crate) fn start_team_discovery() {
     if discovery_disabled_by_env() {
         memchain_team::discovery()
@@ -5480,17 +5508,18 @@ pub(crate) fn handle_update_tick(req: &Json) -> Json {
                     continue;
                 }
                 tried = true;
-                let attempt = memchain_update::download_package(&fetcher, cand)
-                    .map_err(|e| e.message)
-                    .and_then(|pkg| {
-                        apply_package_ctx(store, &ctx, &pkg, false).map_err(|(_, hint)| hint)
-                    });
-                match attempt {
-                    Ok(applied) => return Ok(Some(applied)),
-                    Err(message) => {
-                        note_update_failure(store, &cand.manifest, &message);
-                        last_err = Some(message);
-                    }
+                // 下载失败（网络/镜像陈旧/sha 对不上）不是坏
+                // 版本，不写 memo 退避——旧版一次镜像慢就被罚
+                // 到 10 分钟一试；只有落地失败才记坏版本
+                match memchain_update::download_package(&fetcher, cand) {
+                    Err(e) => last_err = Some(e.message),
+                    Ok(pkg) => match apply_package_ctx(store, &ctx, &pkg, false) {
+                        Ok(applied) => return Ok(Some(applied)),
+                        Err((_, hint)) => {
+                            note_update_failure(store, &cand.manifest, &hint);
+                            last_err = Some(hint);
+                        }
+                    },
                 }
             }
             if tried {

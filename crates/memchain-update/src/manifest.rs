@@ -197,7 +197,7 @@ impl Manifest {
         // manifest（镜像缓存新旧）不能互相顶掉，弹窗信息以新为准
         // 由择新顺序决定，但两份都要留作候选逐个试。
         let installer_key = match &self.installer {
-            Some(i) => format!("|installer:{}:{}", i.version, i.url),
+            Some(i) => format!("|installer:{}:{}:{}", i.version, i.url, i.sha256.as_deref().unwrap_or("")),
             None => String::new(),
         };
         match &self.sha256 {

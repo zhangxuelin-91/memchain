@@ -128,7 +128,7 @@ const dataDir = resolve(dunce(process.env.MEMCHAIN_DATA_DIR) || join(here, '..',
 const dbPath = join(dataDir, 'memchain.db');
 const credPath = join(dataDir, 'credentials.json');
 const port = +(process.env.MEMCHAIN_PORT || 17890);
-const VERSION = '0.4.29';
+const VERSION = '0.4.31';
 // 默认工作区：壳传 MEMCHAIN_WORKSPACE=AppData/workspace 并预创建；
 // 无壳直跑时回退应用根 workspace。目录建不出来（被同名文件占、权限、
 // 只读安装目录）时退到数据目录下 workspace 再退用户目录，宁可换个
@@ -180,10 +180,13 @@ async function bodyJson(req, maxChars = 3e7) {
 }
 
 // ---------- Rust 核心（memchain-core）长驻通道 ----------
-// 三通道：main 跑业务 op；update 专跑更新落地/回滚/自动轮/
-// 启动恢复（下载与冒烟耗时不堵业务请求，更新并发门在同一进程
-// 内）；aux 跑无状态速答（队长地址分类），不排 chat/multi
-// 长 op 的串行队列后面，原 JS 镜像的即时性不回退。
+// 通道按延迟分级（同通道串行，长 op 绝不能与探活同道）：
+// main 业务；update 更新落地/自动轮；health 只跑 app.health
+// 探活；aux 无状态速答；long 知识同步/Skill 全盘扫描；
+// voice 转写。旧版 health 与知识同步（启动自动跑、单路 25s
+// 三路串行）同在 aux：health 排队超时，壳看门狗连续判死
+// 杀整棵进程树，Rust 记忆引擎断连、更新 tick 一并被杀，
+// 重启后知识同步再堵——更新永远落不了地（0.4.27 实机）。
 function coreBin() {
   const exe = process.platform === 'win32' ? 'memchain-core.exe' : 'memchain-core';
   // 显式指定 MEMCHAIN_CORE_BIN 即权威：指错就如实无核心，不悄悄换别的二进制
@@ -201,6 +204,15 @@ const channels = {
   main: { proc: null, buf: '', waiters: [], chain: Promise.resolve() },
   update: { proc: null, buf: '', waiters: [], chain: Promise.resolve() },
   aux: { proc: null, buf: '', waiters: [], chain: Promise.resolve() },
+  health: { proc: null, buf: '', waiters: [], chain: Promise.resolve() },
+  long: { proc: null, buf: '', waiters: [], chain: Promise.resolve() },
+  voice: { proc: null, buf: '', waiters: [], chain: Promise.resolve() },
+  // read：会话/记忆/知识只读速答，chat/multi 长跑时右栏不排队过期
+  read: { proc: null, buf: '', waiters: [], chain: Promise.resolve() },
+  // model：提炼/语义改/优化/探测等模型长调用，不堵 main 业务写
+  model: { proc: null, buf: '', waiters: [], chain: Promise.resolve() },
+  multi: { proc: null, buf: '', waiters: [], chain: Promise.resolve() },
+  exec: { proc: null, buf: '', waiters: [], chain: Promise.resolve() },
   // team：成员侧长轮询 mirror/pushRemote 专道，挂起等队长机
   // 事件时不堵本机业务主通道（mirror/pushRemote 无房间状态，
   // 独立 core 进程安全；房间真值只在队长机 main 通道进程）。
@@ -214,10 +226,14 @@ const channels = {
   // 生成回复/多智能体长 op 不再堵成员 join/push/pull（审计 P0）。
   teamRoom: { proc: null, buf: '', waiters: [], chain: Promise.resolve() },
 };
-function ensureCore(ch) {
+function ensureCore(ch, channel = 'main') {
   if (ch.proc && !ch.proc.killed) return ch.proc;
   const bin = coreBin(); if (!bin) return null;
-  const c = spawn(bin, [], { env: process.env });
+  // 发现信标只由 aux 进程广播：多通道各广播一份且昵称/指纹
+  // 只更新到 aux，其余进程占位名信标会让好友可见性闪烁
+  const c = spawn(bin, [], { env: { ...process.env,
+    MEMCHAIN_DISCOVERY: channel === 'aux'
+      ? (process.env.MEMCHAIN_DISCOVERY ?? '1') : '0' } });
   ch.proc = c; ch.buf = '';
   c.stdout.setEncoding('utf8');
   c.stdout.on('data', d => {
@@ -251,48 +267,64 @@ function ensureCore(ch) {
   c.stderr.on('data', () => {});
   return c;
 }
-// 排队截止：入队即计时，排队 + 执行总时限 = 该 op 的 timeout。
-// 排队超时（还没轮到）直接拒绝且不执行、不杀正在跑的 core；
-// 执行超时照旧杀进程（迟到响应会串给下一个 waiter，必须断代）。
-// 通道语义不变：同通道串行、waiters FIFO、事件行不占终局。
-function callCore(reqObj, timeoutMs, onEvent, channel = 'main') {
+// 排队与执行分开计时：排队超时（还没轮到）直接拒绝且不
+// 执行、不杀正在跑的 core；轮到后执行预算从头算（旧版排队
+// 吃执行预算，op 常死在执行中途、副作用半成品+进程被杀）。
+// 执行超时杀进程断代（迟到响应会串给下一个 waiter）；流式
+// op 带 idleMs 时每个事件行续期（chat 长推理有 delta 就不
+// 被绝对时限掐死，静默 idleMs 才判卡死）。通道语义不变：
+// 同通道串行、waiters FIFO、事件行不占终局。
+function callCore(reqObj, timeoutMs, onEvent, channel = 'main', opts = {}) {
   const ch = channels[channel];
   const limit = timeoutMs ?? 40000;
+  const queueLimit = opts.queueTimeoutMs ?? limit;
   let started = false;
   let settled = false;
   let waiter = null;
+  let queueTimer = null, execTimer = null;
   let settleResolve; let settleReject;
+  const clearTimers = () => { clearTimeout(queueTimer); clearTimeout(execTimer); };
   const p = new Promise((resolve2, reject) => {
     settleResolve = v => {
       if (settled) return;
-      settled = true; clearTimeout(timer); resolve2(v);
+      settled = true; clearTimers(); resolve2(v);
     };
     settleReject = e => {
       if (settled) return;
-      settled = true; clearTimeout(timer); reject(e);
+      settled = true; clearTimers(); reject(e);
     };
   });
-  const timer = setTimeout(() => {
-    if (settled) return;
-    if (!started) {
-      // 还在队列里：拒绝且永不执行，当前在跑的 op 不受影响
-      settleReject(new Error('Rust 核心响应超时（排队等待超时，该请求未执行）'));
-      return;
-    }
-    const c = waiter?.proc;
-    ch.waiters = ch.waiters.filter(w => w !== waiter);
-    if (c) {
-      try { c.kill(); } catch {}
-      if (ch.proc === c) ch.proc = null;
-    }
-    settleReject(new Error('Rust 核心响应超时'));
-  }, limit);
+  const armExec = ms => {
+    clearTimeout(execTimer);
+    execTimer = setTimeout(() => {
+      if (settled) return;
+      const c = waiter?.proc;
+      ch.waiters = ch.waiters.filter(w => w !== waiter);
+      if (c) {
+        try { c.kill(); } catch {}
+        if (ch.proc === c) ch.proc = null;
+      }
+      settleReject(new Error('Rust 核心响应超时'));
+    }, ms);
+    if (waiter) waiter.timer = execTimer;
+  };
+  queueTimer = setTimeout(() => {
+    if (settled || started) return;
+    settleReject(new Error('Rust 核心响应超时（排队等待超时，该请求未执行）'));
+  }, queueLimit);
   const run = () => {
     if (settled) return; // 排队已超时：跳过执行，队列继续
     started = true;
-    const c = ensureCore(ch);
+    clearTimeout(queueTimer);
+    const c = ensureCore(ch, channel);
     if (!c) { settleReject(new Error('no core')); return p; }
-    waiter = { resolve: settleResolve, reject: settleReject, timer, onEvent, proc: c };
+    const wrappedOnEvent = onEvent || opts.idleMs ? ev => {
+      if (opts.idleMs) armExec(opts.idleMs);
+      if (onEvent) onEvent(ev);
+    } : undefined;
+    waiter = { resolve: settleResolve, reject: settleReject,
+      timer: null, onEvent: wrappedOnEvent, proc: c };
+    armExec(opts.idleMs ? Math.max(limit, opts.idleMs) : limit);
     ch.waiters.push(waiter);
     try {
       c.stdin.write(JSON.stringify(reqObj) + '\n', e => {
@@ -391,7 +423,7 @@ async function coreData(op, payload = {}, opts = {}) {
       ? { shellVersion: process.env.MEMCHAIN_SHELL_VERSION } : {}) };
   let r;
   try {
-    r = await callCore({ ...clean, ...ctx }, opts.timeout, opts.onEvent, opts.channel);
+    r = await callCore({ ...clean, ...ctx }, opts.timeout, opts.onEvent, opts.channel, opts);
   } catch (e) {
     const reason = /排队等待超时/.test(e.message) ? 'core_queue_timeout'
       : /响应超时/.test(e.message) ? 'core_timeout' : 'core_exited';
@@ -424,7 +456,68 @@ async function coreRoute(res, op, payload = {}, opts = {}) {
   return out;
 }
 
+// health 快答：壳看门狗每 3 秒探活、读超时只有 600ms（旧壳），
+// 探活绝不能等 core 排队/DB 锁。专用 health 通道单飞刷新
+// （10s 才判 core 进程真卡死并断代重拉），请求 350ms 内拿
+// 不到新值就回上次真值缓存（版本/通道不回退、标 degraded
+// 与陈旧毫秒，不假装新鲜）；无缓存的首探多等到 1.2s 立真值。
+let lastHealthBody = null, lastHealthAt = 0, healthInflight = null;
+let startupDone = false;
+function refreshHealth() {
+  if (healthInflight) return healthInflight;
+  healthInflight = (async () => {
+    const { status, body } = await coreData('app.health',
+      { instance: process.env.MEMCHAIN_INSTANCE || '' },
+      { timeout: 10000, channel: 'health' });
+    if (status === 200 && body.body) {
+      lastHealthBody = body.body;
+      lastHealthAt = Date.now();
+      return lastHealthBody;
+    }
+    return null;
+  })().catch(() => null).finally(() => { healthInflight = null; });
+  return healthInflight;
+}
+const delayMs = ms => new Promise(r => setTimeout(r, ms));
+async function healthBodyFast() {
+  const base = { ok: true, app: 'memchain', pid: process.pid,
+    instance: process.env.MEMCHAIN_INSTANCE || '',
+    workspace: workspaceRoot };
+  if (!startupDone)
+    return { ...base, version: VERSION, codeVersion: VERSION,
+      dbRecovered: null, updateSource: null, channel: null,
+      mail: null, degraded: true, starting: true, core: !!coreBin() };
+  if (!coreBin())
+    return { ...base, version: VERSION, codeVersion: VERSION,
+      dbRecovered: null, updateSource: null, channel: null,
+      mail: null, degraded: true, core: false };
+  const refresh = refreshHealth();
+  let fresh = await Promise.race([refresh, delayMs(350).then(() => null)]);
+  if (!fresh && !lastHealthBody)
+    fresh = await Promise.race([refresh, delayMs(850).then(() => null)]);
+  if (fresh)
+    return { ...fresh, ...base, core: true };
+  if (lastHealthBody) {
+    const proc = channels.health.proc;
+    return { ...lastHealthBody, ...base, degraded: true,
+      healthStaleMs: Date.now() - lastHealthAt,
+      core: !!(proc && !proc.killed) };
+  }
+  return { ...base, version: VERSION, codeVersion: VERSION,
+    dbRecovered: null, updateSource: null, channel: null,
+    mail: null, degraded: true, core: true };
+}
+
+function killAllCores() {
+  // 退出/重启前先杀全部 core 子进程：忙碌 core 不读 stdin
+  // EOF，留孤儿会与新 sidecar 的 core 抢 DB/端口/快照
+  for (const ch of Object.values(channels)) {
+    try { ch.proc?.kill(); } catch {}
+    ch.proc = null;
+  }
+}
 function restartSelf() {
+  killAllCores();
   // 壳监管模式：直接退出，由壳看门狗拉起新版（避免自重启进程与壳监管冲突/双进程占端口）
   if (process.env.MEMCHAIN_SUPERVISED === '1') { setTimeout(() => process.exit(75), 300); return; }
   const target = dunce(fileURLToPath(import.meta.url));
@@ -442,7 +535,7 @@ async function runUpdateTick() {
   if (tickBusy || manualUpdateBusy) { tickQueued = true; return null; }
   tickBusy = true;
   try {
-    const { status, body } = await coreData('update.tick', {}, { timeout: 300000, channel: 'update' });
+    const { status, body } = await coreData('update.tick', {}, { timeout: 480000, channel: 'update' });
     const out = status === 200 && body.body ? body.body : null;
     if (!out) { console.log('memchain auto-update failed:', body.hint || status); return null; }
     for (const line of out.logs || []) console.log(line);
@@ -473,13 +566,22 @@ async function manualUpdateRoute(res, op, payload, opts) {
     if (tickQueued) { tickQueued = false; setImmediate(() => runUpdateTick()); }
   }
 }
+// 可重排定时器：通道切换（stable→debug）必须立刻按新间隔
+// 跑，旧版一次性 setTimeout 链睡满 30 分钟、补跑返回值被
+// 丢弃，界面显示调试通道实际 20+ 分钟无 tick（0.4.27 实机）
+let updateTimer = null, updateLoopOn = false;
+function scheduleUpdateTick(delayMs) {
+  if (!updateLoopOn) return;
+  clearTimeout(updateTimer);
+  updateTimer = setTimeout(async () => {
+    const next = await runUpdateTick().catch(() => null);
+    scheduleUpdateTick(next > 0 ? next : 10000);
+  }, Math.max(0, delayMs));
+}
 function startUpdateLoop(initialDelayMs, disabled) {
   if (disabled) return;
-  const tick = async () => {
-    const next = await runUpdateTick().catch(() => null);
-    setTimeout(tick, next > 0 ? next : 10000);
-  };
-  setTimeout(tick, initialDelayMs);
+  updateLoopOn = true;
+  scheduleUpdateTick(initialDelayMs);
 }
 
 // ---------- 数据驱动路由表 ----------
@@ -507,49 +609,49 @@ const ROUTES = [
   ['POST', '/api/auth/register', 'auth.register', 'body'],
   ['POST', '/api/auth/login', 'auth.login', 'body'],
   // 会话 / 消息（id/sessionId 统一解码，见 dispatchRoute）
-  ['GET', '/api/sessions', 'sessions.list'], ['POST', '/api/sessions', 'sessions.create', 'body'],
+  ['GET', '/api/sessions', 'sessions.list', undefined, { channel: 'read' }], ['POST', '/api/sessions', 'sessions.create', 'body'],
   ['PATCH', '/api/sessions/:id', 'sessions.patch', 'param+body'],
   ['DELETE', '/api/sessions/:id', 'sessions.delete', 'param'],
-  ['GET', '/api/sessions/:sessionId/messages', 'messages.list', 'param'],
+  ['GET', '/api/sessions/:sessionId/messages', 'messages.list', 'param', { channel: 'read' }],
   ['POST', '/api/sessions/:sessionId/messages', 'messages.post', 'param+body'],
   ['DELETE', '/api/sessions/:sessionId/messages', 'messages.truncate', 'param+query'],
   // 记忆节点 / 提炼 / 语义修改 / 记错本 / 检索 / SLC
-  ['GET', '/api/memory/nodes', 'nodes.list', 'query'], ['POST', '/api/memory/nodes', 'nodes.create', 'body'],
+  ['GET', '/api/memory/nodes', 'nodes.list', 'query', { channel: 'read' }], ['POST', '/api/memory/nodes', 'nodes.create', 'body'],
   ['PATCH', '/api/memory/nodes/:id', 'nodes.patch', 'param!+body'],
   ['DELETE', '/api/memory/nodes/:id', 'nodes.delete', 'param!'],
-  ['POST', '/api/memory/extract', 'memory.extractSession', 'body', { timeout: 120000, outdatedWhat: '记忆提炼' }],
-  ['POST', '/api/memory/semantic-edit', 'memory.semanticEdit', 'body', { timeout: 180000, outdatedWhat: '记忆总结' }],
-  ['GET', '/api/memory/mistakes', 'mistakes.list', 'query'],
+  ['POST', '/api/memory/extract', 'memory.extractSession', 'body', { timeout: 120000, outdatedWhat: '记忆提炼', channel: 'model' }],
+  ['POST', '/api/memory/semantic-edit', 'memory.semanticEdit', 'body', { timeout: 180000, outdatedWhat: '记忆总结', channel: 'model' }],
+  ['GET', '/api/memory/mistakes', 'mistakes.list', 'query', { channel: 'read' }],
   ['POST', '/api/memory/mistakes', 'mistakes.create', 'body'],
   ['DELETE', '/api/memory/mistakes/:id', 'mistakes.delete', 'param!'],
-  ['GET', '/api/memory/search', 'memory.searchSession', 'query', { outdatedWhat: '记忆检索' }],
-  ['GET', '/api/memory/slc', 'memory.slc'],
-  ['GET', '/api/knowledge/domains', 'knowledge.domains'],
-  ['POST', '/api/knowledge/search', 'knowledge.search', 'body'],
-  ['POST', '/api/knowledge/sync', 'knowledge.sync', 'body', { timeout: 90000, channel: 'aux' }],
-  ['GET', '/api/knowledge/status', 'knowledge.status'],
+  ['GET', '/api/memory/search', 'memory.searchSession', 'query', { outdatedWhat: '记忆检索', channel: 'read' }],
+  ['GET', '/api/memory/slc', 'memory.slc', undefined, { channel: 'read' }],
+  ['GET', '/api/knowledge/domains', 'knowledge.domains', undefined, { channel: 'read' }],
+  ['POST', '/api/knowledge/search', 'knowledge.search', 'body', { channel: 'read' }],
+  ['POST', '/api/knowledge/sync', 'knowledge.sync', 'body', { timeout: 90000, channel: 'long' }],
+  ['GET', '/api/knowledge/status', 'knowledge.status', undefined, { channel: 'read' }],
   ['POST', '/api/memory/slc/rebalance', 'memory.rebalance', 'body?'],
-  ['POST', '/api/voice/hotwords', 'voice.hotwords', 'body'],
-  ['POST', '/api/voice/correct', 'voice.correct', 'body'],
-  ['POST', '/api/voice/transcribe', 'voice.transcribeRoute', 'body', { timeout: 180000, channel: 'aux' }],
-  ['POST', '/api/prompt/optimize', 'prompt.optimizeRoute', 'body', { timeout: 300000, outdatedWhat: '提示词优化' }],
+  ['POST', '/api/voice/hotwords', 'voice.hotwords', 'body', { channel: 'voice' }],
+  ['POST', '/api/voice/correct', 'voice.correct', 'body', { channel: 'voice' }],
+  ['POST', '/api/voice/transcribe', 'voice.transcribeRoute', 'body', { timeout: 180000, channel: 'voice' }],
+  ['POST', '/api/prompt/optimize', 'prompt.optimizeRoute', 'body', { timeout: 300000, outdatedWhat: '提示词优化', channel: 'model' }],
   // 提供商 / 模型探测；多智能体
-  ['GET', '/api/providers', 'providers.list'], ['POST', '/api/providers', 'providers.upsert', 'body'],
+  ['GET', '/api/providers', 'providers.list', undefined, { channel: 'read' }], ['POST', '/api/providers', 'providers.upsert', 'body'],
   ['DELETE', '/api/providers/:id', 'providers.delete', 'param'],
-  ['POST', '/api/models/fetch', 'models.fetch', 'body', { timeout: 60000 }],
-  ['POST', '/api/providers/test', 'providers.test', 'body', { timeout: 60000 }],
-  ['POST', '/api/multi', 'multi.send', 'body', { timeout: 2100000 }], // 商讨时长默认30min，动态超时见 multi.send 特殊处理
+  ['POST', '/api/models/fetch', 'models.fetch', 'body', { timeout: 60000, channel: 'model' }],
+  ['POST', '/api/providers/test', 'providers.test', 'body', { timeout: 60000, channel: 'model' }],
+  ['POST', '/api/multi', 'multi.send', 'body', { timeout: 2100000, channel: 'multi' }], // 商讨时长默认30min，动态超时见 multi.send 特殊处理
   // 插件（load 为特殊路由）/ 状态镜像 / 共享 / 任务
   ['GET', '/api/plugins', 'plugins.list'], ['POST', '/api/plugins', 'plugins.create', 'body'],
   // DSH bundle 真导入（本地目录/tgz 解包校验落盘，core 沙箱真加载后登记）
-  ['POST', '/api/plugins/import-local', 'plugins.importLocal', 'body', { timeout: 120000 }],
+  ['POST', '/api/plugins/import-local', 'plugins.importLocal', 'body', { timeout: 120000, channel: 'long' }],
   // tgz 以 base64 进 body：core 上限 64MB 包 -> base64 约 86M 字符，
   // 通用 30M 上限会把 22MB 以上的合法离线包挡在门外，这里单独放宽
   ['POST', '/api/plugins/import-tarball', 'plugins.importTarball',
-    async c => ({ body: await bodyJson(c.req, 9e7) }), { timeout: 180000 }],
+    async c => ({ body: await bodyJson(c.req, 9e7) }), { timeout: 180000, channel: 'long' }],
   // npm/GitHub 真下载安装（registry/codeload 拉包+校验+落盘，下载耗时给足）
-  ['POST', '/api/plugins/import-npm', 'plugins.importNpm', 'body', { timeout: 300000 }],
-  ['POST', '/api/plugins/import-github', 'plugins.importGithub', 'body', { timeout: 300000 }],
+  ['POST', '/api/plugins/import-npm', 'plugins.importNpm', 'body', { timeout: 300000, channel: 'long' }],
+  ['POST', '/api/plugins/import-github', 'plugins.importGithub', 'body', { timeout: 300000, channel: 'long' }],
   // profile 组合与按组合加载；browser 半入口代码供给。
   // 路由顺序确认：profile 是 GET/PUT 一段、client 是 GET 两段
   // （:name/client），与下面 DELETE/PATCH 的 :name 一段不同方法
@@ -561,29 +663,29 @@ const ROUTES = [
   ['GET', '/api/plugins/:name/client', 'plugins.client', 'param!'],
   ['DELETE', '/api/plugins/:name', 'plugins.delete', 'param!'],
   ['PATCH', '/api/plugins/:name', 'plugins.patch', 'param!+body'],
-  ['GET', '/api/state', 'state.get'], ['PUT', '/api/state', 'state.put', 'body'],
-  ['POST', '/api/share/organize', 'share.organize', 'body', { timeout: 120000 }],
+  ['GET', '/api/state', 'state.get', undefined, { channel: 'read' }], ['PUT', '/api/state', 'state.put', 'body'],
+  ['POST', '/api/share/organize', 'share.organize', 'body', { timeout: 120000, channel: 'model' }],
   ['DELETE', '/api/share/:id', 'share.delete', 'param!'],
-  ['GET', '/api/share/groups', 'share.groups'],
+  ['GET', '/api/share/groups', 'share.groups', undefined, { channel: 'read' }],
   ['POST', '/api/share/descendant-summary', 'share.descendantSummary', 'body'],
-  ['GET', '/api/tasks', 'tasks.get'], ['PUT', '/api/tasks', 'tasks.put', 'body'],
+  ['GET', '/api/tasks', 'tasks.get', undefined, { channel: 'read' }], ['PUT', '/api/tasks', 'tasks.put', 'body'],
   ['GET', '/api/tasks/fires', 'tasks.fires', 'query', { channel: 'aux' }],
   ['GET', '/api/update/check', 'update.check', undefined, { timeout: 30000, channel: 'update' }],
   ['GET', '/api/update/status', 'update.status', undefined, { channel: 'aux' }],
   // 大改安装包下载+启动（core 只认 manifest 同步信息；长下载走 update 通道不堵业务）
   ['POST', '/api/update/installer', 'update.installer', 'body', { timeout: 600000, channel: 'update' }],
-  ['GET', '/api/perm', 'perm.get'], ['PUT', '/api/perm', 'perm.put', 'body'],
-  ['GET', '/api/files/list', 'files.list', 'query'],
-  ['GET', '/api/files/read', 'files.read', 'query'],
+  ['GET', '/api/perm', 'perm.get', undefined, { channel: 'read' }], ['PUT', '/api/perm', 'perm.put', 'body'],
+  ['GET', '/api/files/list', 'files.list', 'query', { channel: 'read' }],
+  ['GET', '/api/files/read', 'files.read', 'query', { channel: 'read' }],
   ['POST', '/api/files/write', 'files.write', 'body'],
-  ['POST', '/api/exec', 'exec.run', 'body', { timeout: 180000 }],
+  ['POST', '/api/exec', 'exec.run', 'body', { timeout: 180000, channel: 'exec' }],
   ['POST', '/api/team/create', 'team.create', 'body?', { channel: 'teamRoom' }],
   // 队长改房间码：只限本机（远程 allowlist 不放行，成员改不了码）
   ['POST', '/api/team/change-code', 'team.changeCode', 'body', { channel: 'teamRoom', outdatedWhat: '改房间码' }],
   ['POST', '/api/team/join', 'team.join', 'body', { channel: 'teamRoom' }],
   ['POST', '/api/team/push', 'team.push', 'body', { channel: 'teamRoom' }],
   ['GET', '/api/team/pull', 'team.pull', c => ({ code: c.q.get('code') || '', since: Math.max(0, Math.trunc(+c.q.get('since')) || 0), wait: Math.min(25000, Math.max(0, Math.trunc(+c.q.get('wait')) || 0)), light: c.q.get('light') || undefined, memberId: c.q.get('memberId') || undefined, memberToken: c.q.get('memberToken') || undefined }), { channel: 'teamRoom' }],
-  ['POST', '/api/team/sync-from', 'team.syncFrom', 'body', { timeout: 30000 }],
+  ['POST', '/api/team/sync-from', 'team.syncFrom', 'body', { timeout: 30000, channel: 'teamSend' }],
   ['POST', '/api/team/mirror', 'team.mirror', 'body', { timeout: 45000, channel: 'team' }],
   ['POST', '/api/team/push-remote', 'team.pushRemote', 'body', { timeout: 30000, channel: 'teamSend' }],
   // 好友直邀：收件（LAN 放行）/列表/忽略/直发/探活全走 aux
@@ -591,8 +693,8 @@ const ROUTES = [
   ['POST', '/api/team/invite', 'team.inviteReceive', 'body', { channel: 'aux', outdatedWhat: '好友直邀' }],
   ['GET', '/api/team/invites', 'team.invites', undefined, { channel: 'aux', outdatedWhat: '好友直邀' }],
   ['POST', '/api/team/invites/dismiss', 'team.inviteDismiss', 'body', { channel: 'aux', outdatedWhat: '好友直邀' }],
-  ['POST', '/api/team/invite-send', 'team.inviteSend', 'body', { timeout: 15000, channel: 'aux', outdatedWhat: '好友直邀' }],
-  ['POST', '/api/team/ping-friend', 'team.pingFriend', 'body', { timeout: 10000, channel: 'aux', outdatedWhat: '好友探活' }],
+  ['POST', '/api/team/invite-send', 'team.inviteSend', 'body', { timeout: 15000, channel: 'teamSend', outdatedWhat: '好友直邀' }],
+  ['POST', '/api/team/ping-friend', 'team.pingFriend', 'body', { timeout: 10000, channel: 'teamSend', outdatedWhat: '好友探活' }],
   ['GET', '/api/team/identity', 'team.identity', undefined, { channel: 'aux', outdatedWhat: '好友身份确认' }],
   // 局域网好友自动发现：core 启动后 UDP 广播信标+监听收集
   // peer（真值 memchain-team discover），这里只把昵称参数
@@ -613,13 +715,13 @@ const ROUTES = [
   // 的 home、mcp.test 的 clientVersion（ctx codeVersion）
   // 都在 core，sidecar 只透传 query/body
   ['GET', '/api/skills/detect', 'skills.detect', 'query',
-    { timeout: 120000, channel: 'aux' }],
-  ['POST', '/api/skills/import', 'skills.import', 'body'],
-  ['GET', '/api/mcp/servers', 'mcp.servers.get'],
-  ['GET', '/api/mcp/discover', 'mcp.discover'],
+    { timeout: 120000, channel: 'long' }],
+  ['POST', '/api/skills/import', 'skills.import', 'body', { channel: 'long' }],
+  ['GET', '/api/mcp/servers', 'mcp.servers.get', undefined, { channel: 'read' }],
+  ['GET', '/api/mcp/discover', 'mcp.discover', undefined, { timeout: 120000, channel: 'long' }],
   ['PUT', '/api/mcp/servers', 'mcp.servers.put', 'body'],
-  ['POST', '/api/mcp/test', 'mcp.test', 'body', { timeout: 60000 }],
-  ['GET', '/api/update/channel', 'update.channel.get'],
+  ['POST', '/api/mcp/test', 'mcp.test', 'body', { timeout: 60000, channel: 'long' }],
+  ['GET', '/api/update/channel', 'update.channel.get', undefined, { channel: 'read' }],
 ].map(([method, pattern, op, payload, opts]) => {
   const names = [];
   const re = new RegExp('^' + pattern.split('/').map(seg => seg.startsWith(':')
@@ -1065,7 +1167,7 @@ async function dispatchRoute(req, res, path, method, url) {
       const mins = Math.min(120, Math.max(1, Math.trunc(+payload.body?.durationMin) || 30));
       try {
         await coreRoute(res, r.op, payload,
-          { ...r.opts, timeout: mins * 60000 + 300000 });
+          { ...r.opts, timeout: mins * 60000 + 300000, queueTimeoutMs: 60000 });
       }
       finally {
         if (multiInflight.get(fp) === token) multiInflight.delete(fp);
@@ -1110,16 +1212,7 @@ const server = createServer({ maxHeaderSize: 65536 }, async (req, res) => {
     // health 只认 GET：其他方法不命中任何路由，落底部 404
     // （与既有方法不匹配口径一致），不拿写方法探活/触发 core
     if (path === '/api/health' && method === 'GET') {
-      const { status, body } = await coreData('app.health',
-        { instance: process.env.MEMCHAIN_INSTANCE || '' }, { timeout: 1500, channel: 'aux' });
-      if (status === 200 && body.body)
-        return json(res, 200, { ...body.body, workspace: workspaceRoot,
-          pid: process.pid, core: true });
-      // core 缺失/太旧时健康检查仍如实回报（界面据此提示重装）
-      return json(res, 200, { ok: true, app: 'memchain', version: VERSION, codeVersion: VERSION,
-        dbRecovered: null, pid: process.pid, instance: process.env.MEMCHAIN_INSTANCE || '',
-        workspace: workspaceRoot, updateSource: null, channel: null, mail: null,
-        degraded: true, core: !!coreBin() });
+      return json(res, 200, await healthBodyFast());
     }
 
     // 队长机局域网地址：网卡枚举只有 sidecar 进程看得见，拍平
@@ -1157,6 +1250,9 @@ const server = createServer({ maxHeaderSize: 65536 }, async (req, res) => {
           : '没找到局域网地址：确认队长机已连 WiFi/网线，或在队长机运行 ipconfig 看 IPv4 地址手动填写。' });
     }
 
+    if (!startupDone && path.startsWith('/api/'))
+      return json(res, 503, { ok: false, reason: 'starting',
+        hint: '忆链正在启动恢复，请稍候几秒再试' });
     if (await dispatchRoute(req, res, path, method, url)) return;
 
     // --- 模型对话（流式 SSE 转发） ---
@@ -1180,9 +1276,10 @@ const server = createServer({ maxHeaderSize: 65536 }, async (req, res) => {
           workspace: workspaceRoot, codeVersion: VERSION, nodePath: process.execPath,
           ...(process.env.MEMCHAIN_SHELL_VERSION
             ? { shellVersion: process.env.MEMCHAIN_SHELL_VERSION } : {}) },
-          190000, ev => { if (ev.event === 'delta' && (ev.content || ev.reasoningContent))
+          600000, ev => { if (ev.event === 'delta' && (ev.content || ev.reasoningContent))
             sse({ choices: [{ delta: { content: ev.content || '',
-              ...(ev.reasoningContent ? { reasoning_content: ev.reasoningContent } : {}) } }] }); });
+              ...(ev.reasoningContent ? { reasoning_content: ev.reasoningContent } : {}) } }] }); },
+          'main', { idleMs: 180000, queueTimeoutMs: 120000 });
         const out = r && r.body ? r.body : r;
         if (!r.ok || (out && out.ok === false)) {
           const hint = scrubVerbatimText((out && out.hint) || r.hint || r.error || '模型调用失败');
@@ -1215,7 +1312,7 @@ const server = createServer({ maxHeaderSize: 65536 }, async (req, res) => {
     if (path === '/api/update/apply' && method === 'POST') {
       const out = await manualUpdateRoute(res, 'update.applyRoute',
         { body: await bodyJson(req) },
-        { timeout: 300000, channel: 'update', outdatedWhat: '热更新落地' });
+        { timeout: 480000, channel: 'update', outdatedWhat: '热更新落地' });
       if (out && out.needRestart) restartSelf();
       return;
     }
@@ -1227,8 +1324,11 @@ const server = createServer({ maxHeaderSize: 65536 }, async (req, res) => {
       return;
     }
     if (path === '/api/update/channel' && method === 'PUT') {
-      const out = await coreRoute(res, 'update.channel.put', { body: await bodyJson(req) });
-      if (out && out.ok) runUpdateTick(); // 切换后立刻补跑一轮
+      // 走 update 通道：清退避的静态量在 tick 所在 core 进程，
+      // 走 main 通道清的是另一个进程、poll 退避根本没清
+      const out = await coreRoute(res, 'update.channel.put',
+        { body: await bodyJson(req) }, { channel: 'update' });
+      if (out && out.ok) scheduleUpdateTick(0); // 切换后立刻按新通道节奏跑
       return;
     }
     // --- 静态前端：React 构建产物 frontend-dist 为默认界面 ---
@@ -1288,30 +1388,17 @@ async function serveDist(res, rel) {
   return res.end(buf);
 }
 
-// ---------- 启动：journal 恢复（core）+ 更新定时器 + 监听 ----------
+// ---------- 启动：先监听再 journal 恢复 ----------
+// 旧版同步等 app.startup（最长 120s）才 listen，壳只等 25s
+// 就杀树重试，恢复慢时永远起不来。先 listen：health 回
+// starting、其余 /api 503，壳/界面等恢复完成再用真接口。
 let journalRolledBackSidecar = false;
 let updateDisabled = process.env.MEMCHAIN_DISABLE_UPDATE === '1';
 let pollBaseMs = 10000;
-if (coreBin()) {
-  const { status, body } = await coreData('app.startup', {}, { timeout: 120000, channel: 'update' });
-  const out = status === 200 && body.body ? body.body : null;
-  if (out) {
-    for (const line of out.logs || []) console.error(line);
-    journalRolledBackSidecar = !!out.rolledBackSidecar;
-    updateDisabled = !!out.updateDisabled;
-    if (out.pollBaseMs > 0) pollBaseMs = out.pollBaseMs;
-  } else {
-    console.error('启动恢复未完成（core 太旧或异常，journal 保留，下次启动重试）：', body.hint || status);
-  }
-}
-startUpdateLoop(Math.min(3000, pollBaseMs), updateDisabled);
-let tasksTickBusy=false;
-setInterval(() => { if(tasksTickBusy) return; tasksTickBusy=true;
-  coreData('tasks.tick', {}, { timeout: 30000 }).catch(e => console.error('定时任务检查失败（核心可能太旧，需装新版安装包）：', e?.message||e)).finally(()=>{tasksTickBusy=false;});
-}, 30_000);
 server.on('error', e => {
   if (e.code === 'EADDRINUSE') console.error(`端口 ${port} 已被占用：可能有旧的忆链进程残留，请关掉旧窗口/结束旧进程后重试。`);
   else console.error('本地服务监听失败：', e.message);
+  killAllCores();
   process.exit(4);
 });
 // 监听 0.0.0.0：团队成员要从局域网连队长机的 join/pull/push（只绑
@@ -1324,11 +1411,31 @@ server.headersTimeout = 20_000;
 server.on('connection', (socket) => { socket.setNoDelay(true); });
 server.listen(port, '0.0.0.0', () => {
   console.log(`memchain sidecar http://127.0.0.1:${port} data=${dataDir}`);
+});
+(async () => {
+  if (coreBin()) {
+    const { status, body } = await coreData('app.startup', {}, { timeout: 120000, channel: 'update' });
+    const out = status === 200 && body.body ? body.body : null;
+    if (out) {
+      for (const line of out.logs || []) console.error(line);
+      journalRolledBackSidecar = !!out.rolledBackSidecar;
+      updateDisabled = !!out.updateDisabled;
+      if (out.pollBaseMs > 0) pollBaseMs = out.pollBaseMs;
+    } else {
+      console.error('启动恢复未完成（core 太旧或异常，journal 保留，下次启动重试）：', body.hint || status);
+    }
+  }
+  startupDone = true;
   // journal 回滚了 sidecar 文件但本进程跑的还是替换后的代码：重启一次让旧版代码真正生效
   if (journalRolledBackSidecar) { console.error('journal 回滚含服务代码，重启以生效旧版'); restartSelf(); return; }
+  startUpdateLoop(Math.min(3000, pollBaseMs), updateDisabled);
+  let tasksTickBusy=false;
+  setInterval(() => { if(tasksTickBusy) return; tasksTickBusy=true;
+    coreData('tasks.tick', {}, { timeout: 30000 }).catch(e => console.error('定时任务检查失败（核心可能太旧，需装新版安装包）：', e?.message||e)).finally(()=>{tasksTickBusy=false;});
+  }, 30_000);
   // 重启后版本确认：pending 的版本与代码内 VERSION 对上才算更新真生效
   coreData('app.confirmPending', {}, { timeout: 30000 }).then(({ body }) => {
     const out = body && body.body ? body.body : null;
     for (const line of (out && out.logs) || []) console.log(line);
   }).catch(() => {});
-});
+})();

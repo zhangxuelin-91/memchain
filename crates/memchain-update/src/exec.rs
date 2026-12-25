@@ -282,6 +282,7 @@ pub fn fetch_candidates<F: Fetcher + Send + Sync + 'static>(
     let mut found: Vec<(Manifest, String)> = Vec::new();
     let mut last_err: Option<String> = None;
     let mut received = 0usize;
+    let mut fresh_responded = false;
     let mut grace_until: Option<Instant> = None;
     loop {
         if received >= sources.len() {
@@ -297,6 +298,15 @@ pub fn fetch_candidates<F: Fetcher + Send + Sync + 'static>(
                 received += 1;
                 match attempt {
                     Ok(m) => {
+                        // 新鲜源 = gh-proxy 回源 / raw 源站；jsDelivr
+                        // 等 CDN 分支缓存可滞后数日，只剩它们应答
+                        // 时「没新版」不可信（0.4.27 实机：gcore
+                        // 停在 0.4.5，tick 每轮当已最新静默清零）
+                        if src.contains("gh-proxy.com/")
+                            || src.contains("raw.githubusercontent.com/")
+                        {
+                            fresh_responded = true;
+                        }
                         if grace_until.is_none()
                             && cmp_ver(&m.version, threshold) == Ordering::Greater
                         {
@@ -324,6 +334,17 @@ pub fn fetch_candidates<F: Fetcher + Send + Sync + 'static>(
         manifests.push(m);
     }
     let ranked = rank_candidates(manifests, threshold);
+    if !fresh_responded
+        && ranked
+            .first()
+            .map(|m| cmp_ver(&m.version, threshold) != Ordering::Greater)
+            .unwrap_or(true)
+    {
+        return Err(UpdateExecError::failed(
+            "更新镜像还没同步到最新版（新鲜源连不上、只有缓存镜像应答），稍后自动重试"
+                .to_string(),
+        ));
+    }
     Ok(ranked
         .into_iter()
         .map(|m| {
@@ -1590,7 +1611,7 @@ fn smoke_inner(
     std::fs::create_dir_all(smoke_dir.join("ws")).map_err(|e| e.to_string())?;
     let mut last_err = String::new();
     for _attempt in 0..2 {
-        let smoke_port = 20000 + (random_hex(2).parse::<u32>().unwrap_or(0) % 20000);
+        let smoke_port = 20000 + (u32::from_str_radix(&random_hex(2), 16).unwrap_or(0) % 20000);
         let mut child = std::process::Command::new(node_path)
             .arg(tmp)
             .env("MEMCHAIN_PORT", smoke_port.to_string())
@@ -1966,6 +1987,23 @@ mod tests {
         f2.add_err("https://a/m.json", "fetch failed");
         let err = fetch_candidates(&Arc::new(f2), &["https://a/m.json".into()], "0.3.29").unwrap_err();
         assert!(err.message.contains("连不上更新源"), "{}", err.message);
+    }
+
+    #[test]
+    fn fetch_candidates_stale_mirror_only_is_error() {
+        // 0.4.30：新鲜源全挂、只有 CDN 缓存镜像回旧版时，
+        // 不能当「已最新」静默清零，必须报错走退避+明示
+        let pkg = package_json("0.4.5", HTML_NEW, SERVER_NEW);
+        let mut f = FakeFetcher::default();
+        f.add(
+            "https://gcore.jsdelivr.net/gh/o/r@main/update/manifest.json",
+            manifest_json("0.4.5", &pkg),
+        );
+        let sources = crate::update_sources(
+            "https://raw.githubusercontent.com/o/r/main/update/manifest.json",
+        );
+        let err = fetch_candidates(&Arc::new(f), &sources, "0.4.27").unwrap_err();
+        assert!(err.message.contains("镜像还没同步"), "{}", err.message);
     }
 
     #[test]

@@ -17,7 +17,10 @@ use tauri::webview::PageLoadEvent;
 use tauri::{LogicalSize, Manager, WindowEvent};
 
 const PORT: u16 = 17890;
-const HEALTH_WAIT: Duration = Duration::from_secs(25);
+// sidecar 先监听、journal 恢复期间 health 回 starting，壳等
+// 恢复完成才导航；恢复预算 120s，壳等待须盖住正常恢复，
+// 不能 25s 就杀树重试让恢复永远完不成
+const HEALTH_WAIT: Duration = Duration::from_secs(90);
 const MAX_ATTEMPTS: u32 = 3;
 
 struct Sidecar(Mutex<Option<Child>>);
@@ -28,7 +31,10 @@ static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
 static LAST_STATUS: Mutex<Option<(String, bool)>> = Mutex::new(None);
 /// 看门狗判定无响应的连续失败次数（每 3 秒一轮）：忙碌中的 sidecar
 /// 偶发 health 超时不误杀；子进程已退出则不等次数、立即拉起。
-const WATCHDOG_FAIL_LIMIT: u32 = 3;
+// 6 轮×3s：sidecar health 已是缓存快答，连续 ~18s 无应答
+// 才判真死；旧 3 轮在 core 长任务堵 health 时误杀整树，
+// Rust 记忆引擎断连、更新 tick 一并被杀（0.4.27 实机）
+const WATCHDOG_FAIL_LIMIT: u32 = 6;
 /// 启动日志轮转阈值，避免 sidecar 输出无限追加。
 const LOG_ROTATE_BYTES: u64 = 2 * 1024 * 1024;
 
@@ -171,8 +177,8 @@ fn fit_window_to_monitor(app: &tauri::AppHandle) {
 fn health_body() -> Option<String> {
     let addr = SocketAddr::from(([127, 0, 0, 1], PORT));
     let mut s = TcpStream::connect_timeout(&addr, Duration::from_millis(300)).ok()?;
-    let _ = s.set_read_timeout(Some(Duration::from_millis(600)));
-    let _ = s.set_write_timeout(Some(Duration::from_millis(600)));
+    let _ = s.set_read_timeout(Some(Duration::from_millis(1500)));
+    let _ = s.set_write_timeout(Some(Duration::from_millis(1500)));
     s.write_all(b"GET /api/health HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n")
         .ok()?;
     let mut buf = String::new();
@@ -187,6 +193,7 @@ fn health_matches(body: &str, token: &str) -> bool {
     status_line.starts_with("HTTP/")
         && status_line.contains(" 200")
         && body.contains("\"app\":\"memchain\"")
+        && !body.contains("\"starting\":true")
         && body.contains(token)
 }
 

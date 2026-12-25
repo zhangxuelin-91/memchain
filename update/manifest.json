@@ -1,12 +1,11 @@
 {
-  "version": "0.4.29",
-  "packageUrl": "package-0.4.29.json",
-  "sha256": "bff8a6a6355cbce3960fff134169bc6e6b3311c43dfd794f2d3997d622ed5596",
-  "notes": "0.4.29 更新落地界面自动进新版 installer校验恢复",
+  "version": "0.4.31",
+  "packageUrl": "package-0.4.31.json",
+  "sha256": "84f35455b69f1b7322ffcee83f7a8c10e25d1f7c688eb2a7de772dbf1c97143f",
+  "notes": "0.4.31 更新落地与记忆引擎断连根治（含core壳需装新版）",
   "installer": {
-    "version": "0.4.27",
-    "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.4.27/MemChain_0.4.27_x64-setup.exe",
-    "notes": "0.4.27 协作上帝光束气泡拖拽（含core需装新版）",
-    "sha256": "0f8c7a47cff28cd78458de72c310067c3f45e38a95179f8277584486bedee112"
+    "version": "0.4.31",
+    "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.4.31/MemChain_0.4.31_x64-setup.exe",
+    "notes": "0.4.31 更新与记忆引擎断连根治，请装此版"
   }
 }
