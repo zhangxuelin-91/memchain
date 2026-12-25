@@ -1,11 +1,11 @@
 {
-  "version": "0.4.25",
-  "packageUrl": "package-0.4.25.json",
-  "sha256": "1b332340ec343c7129a581e2ef8802cc3e1d003778985ba5f4a130193216a499",
-  "notes": "主页只组队协作表格上帝投屏四窗",
+  "version": "0.4.26",
+  "packageUrl": "package-0.4.26.json",
+  "sha256": "4e3d8830f12d16bedec0053bd2a3cbef9ec1c3f6d4fc6050c4a3ed243cf58287",
+  "notes": "修复更新死循环：壳版本统一",
   "installer": {
-    "version": "0.4.22",
-    "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.4.22/MemChain_0.4.22_x64-setup.exe",
-    "notes": "0.4.22 团队重构+光束（含core需装新版）"
+    "version": "0.4.26",
+    "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.4.26/MemChain_0.4.26_x64-setup.exe",
+    "notes": "0.4.26 修复更新死循环（含core需装新版）"
   }
 }

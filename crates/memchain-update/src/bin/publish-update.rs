@@ -301,6 +301,26 @@ fn run_publish(
     let version = &args.version;
     let notes = &args.notes;
 
+    // 0.4.26 死循环根治：0.4.22 安装包 src-tauri/Cargo.toml
+    // 漏升（壳自报 0.4.21）而 manifest installer=0.4.22，
+    // needsReinstall 恒真、装完还判旧、无限重装。四处版本
+    // （壳 Cargo/tauri.conf/app package/sidecar VERSION）必须
+    // 与发布版本一致，漏升一处直接拦下不发布。
+    for (rel, needle) in [
+        ("src-tauri/Cargo.toml", format!("version = \"{version}\"")),
+        ("src-tauri/tauri.conf.json", format!("\"version\": \"{version}\"")),
+        ("app/package.json", format!("\"version\": \"{version}\"")),
+        ("sidecar/server.mjs", format!("const VERSION = '{version}';")),
+    ] {
+        if let Ok(text) = std::fs::read_to_string(root.join(rel)) {
+            if !text.contains(&needle) {
+                return Err(format!(
+                    "{rel} 版本与发布版本 {version} 不一致（漏升会导致更新死循环）：先统一四处版本再发布"
+                ));
+            }
+        }
+    }
+
     // 本地上一份 manifest（可能缺 installer：远端回填过而本地没同步）
     let prev_local: Option<Value> =
         std::fs::read_to_string(root.join("update").join("manifest.json"))
