@@ -1,0 +1,13 @@
+import {readFileSync} from 'fs';
+const g=readFileSync('app/src/styles/glass.css','utf8');
+const seg=g.slice(g.indexOf('0.4.47 高斯模糊'),g.indexOf('0.4.22 SLC 光束重做'));
+let pass=0,fail=0;const ok=(n,c)=>c?pass++:(fail++,console.log('FAIL',n));
+ok('no white droplet stack',!seg.includes('rgba(255,255,255,.65)')&&!seg.includes('rgba(255,255,255,.52)'));
+ok('no brightness boost',!seg.includes('brightness('));
+ok('light translucent tint',seg.includes('background-color:rgba(248,250,252,.55)!important'));
+ok('dark translucent tint',seg.includes('background-color:rgba(38,38,38,.55)!important'));
+ok('dark float translucent',seg.includes('background-color:rgba(44,44,44,.62)!important'));
+ok('gaussian blur present',seg.includes('backdrop-filter:blur(24px) saturate(1.4)')&&seg.includes('backdrop-filter:blur(28px) saturate(1.4)'));
+ok('no dark solid panel',!seg.includes('linear-gradient(180deg,#3c3c3c,#353535)'));
+ok('dark content blur',seg.includes('background-color:rgba(56,56,56,.50)!important'));
+console.log(`${pass} passed, ${fail} failed`);process.exit(fail?1:0);
