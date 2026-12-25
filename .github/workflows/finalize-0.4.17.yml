@@ -1,0 +1,70 @@
+name: finalize-0.4.17
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/finalize-0.4.17.yml]
+permissions:
+  contents: write
+  actions: read
+jobs:
+  finalize:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+      - name: release and manifest 0.4.17
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          git config user.name "zhangxuelin-91"
+          git config user.email "zhangxuelin-91@users.noreply.github.com"
+          id=$(gh run list --workflow build-windows.yml --limit 20 --json databaseId,number -q '[.[]|select(.number==57)][0].databaseId')
+          echo "build run=$id"
+          test -n "$id" && [ "$id" != "null" ]
+          rm -rf /tmp/art && mkdir /tmp/art
+          gh run download "$id" -D /tmp/art
+          find /tmp/art -type f -ls
+          SETUP=$(find /tmp/art -name '*0.4.17*setup.exe' | head -1)
+          test -n "$SETUP"
+          BASE=$(basename "$SETUP")
+          if gh release view v0.4.17 >/dev/null 2>&1; then
+            gh release upload v0.4.17 "$SETUP" --clobber
+          else
+            gh release create v0.4.17 "$SETUP" --title "MemChain v0.4.17" --notes "0.4.17 团队记忆预览"
+          fi
+          SHA=$(sha256sum "$SETUP" | cut -d' ' -f1)
+          SIZE=$(stat -c%s "$SETUP")
+          echo "$BASE $SHA $SIZE"
+          for attempt in 1 2 3; do
+            git fetch origin main && git reset --hard origin/main
+            BASE="$BASE" SHA="$SHA" SIZE="$SIZE" python3 - <<'PY'
+          import json,os
+          p='update/manifest.json'
+          m=json.load(open(p,encoding='utf-8'))
+          inst=m.get('installer') or {}
+          def ver(v):
+              try: return tuple(int(x) for x in str(v).split('.'))
+              except: return (0,)
+          if ver(inst.get('version','0')) <= (0,4,17):
+              inst.update({
+                'version':'0.4.17',
+                'url':f"https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.4.17/{os.environ['BASE']}",
+                'notes':'0.4.17 团队记忆预览（含core需装新版）',
+                'sha256':os.environ['SHA'],
+                'size':int(os.environ['SIZE']),
+              })
+              m['installer']=inst
+          json.dump(m,open(p,'w',encoding='utf-8'),ensure_ascii=False,indent=2)
+          open(p,'a',encoding='utf-8').write('\n')
+          print(json.dumps(m,ensure_ascii=False,indent=2))
+          PY
+            rm -f .github/workflows/finalize-0.4.17.yml
+            git add -A update/manifest.json .github/workflows/finalize-0.4.17.yml
+            git commit -m "chore: manifest installer 0.4.17" || echo "unchanged"
+            if git push origin main; then break; fi
+            sleep 10
+          done
+          git push origin --delete sync-0.4.17 || true
