@@ -75,11 +75,16 @@
 .plug-refresh:hover{background:var(--hover)}
 .plug-add-wrap{position:relative;display:flex}
 .plug-add{height:38px;padding:0 18px;border-radius:11px 0 0 11px;
-  background:var(--accent);color:var(--on-accent);
+  background:rgba(10,132,255,.22);color:var(--ink);
+  border:1px solid rgba(10,132,255,.40);border-right:none;
+  -webkit-backdrop-filter:blur(20px) saturate(1.95);
+  backdrop-filter:blur(20px) saturate(1.95);
   font-size:13px;font-weight:750}
 .plug-add-chev{height:38px;width:32px;border-radius:0 11px 11px 0;
-  background:var(--accent);color:var(--on-accent);
-  border-left:1px solid color-mix(in srgb,var(--on-accent) 28%,transparent);
+  background:rgba(10,132,255,.22);color:var(--ink);
+  border:1px solid rgba(10,132,255,.40);
+  -webkit-backdrop-filter:blur(20px) saturate(1.95);
+  backdrop-filter:blur(20px) saturate(1.95);
   display:grid;place-items:center}
 .plug-add-menu{position:absolute;top:calc(100% + 6px);right:0;z-index:40;
   width:230px;padding:6px;border:1px solid var(--line2);border-radius:14px;
