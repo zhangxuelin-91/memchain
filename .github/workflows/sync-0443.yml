@@ -1,0 +1,36 @@
+name: sync-0443
+on:
+  push:
+    branches: [tmp-0.4.43]
+permissions:
+  contents: write
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+      - name: Unzip and sync to main
+        run: |
+          set -e
+          git fetch origin tmp-0.4.43
+          git show origin/tmp-0.4.43:memchain-repo.zip > /tmp/memchain-repo.zip
+          rm -rf /tmp/unz && mkdir -p /tmp/unz
+          unzip -q /tmp/memchain-repo.zip -d /tmp/unz
+          ls -la /tmp/unz
+          test -d /tmp/unz/memchain
+          SRC=/tmp/unz/memchain
+          ls -la "$SRC"
+          grep -R -m1 '0.4.43' "$SRC/package.json" "$SRC/update" 2>/dev/null || true
+          find . -mindepth 1 -maxdepth 1 ! -name .git ! -name .github -exec rm -rf {} +
+          cp -a "$SRC"/. .
+          rm -f memchain-repo.zip .github/workflows/sync-0443.yml
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git status --short
+          git diff --cached --stat
+          git commit -m "0.4.43 去白霜光影"
+          git push origin main
