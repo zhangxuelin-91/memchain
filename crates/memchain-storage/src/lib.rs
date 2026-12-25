@@ -6,7 +6,7 @@ mod store;
 
 pub use store::{
     now_ms, Account, Error, LayerStat, Message, Mistake, Node, Plugin, Provider, RecoveryInfo,
-    Result, Session, SessionDeleteCounts, SessionPatch, SessionState, Store,
+    MovePosition, Result, Session, SessionDeleteCounts, SessionPatch, SessionState, Store,
 };
 
 /// 转出 rusqlite，上层用 [`Store::with_connection`] 逃生口时与本层
@@ -15,13 +15,16 @@ pub use rusqlite;
 
 /// 建表 SQL：与 sidecar 启动时 `db.exec(...)` 同库兼容（数据文件格式
 /// 兼容现库，迁移后旧库可直接打开）。全部 IF NOT EXISTS，可重复执行。
+/// sessions 表多出 sort_order 列（左栏同级拖拽排序，旧库 ALTER 补列，
+/// 默认 0 = 未手动排序、仍按 updated 倒序）。
 /// plugins 表多出 category/source/scope/install_dir 四列（DSH 插件
 /// 分类/来源/作用域/落盘目录）：新库直接带列，旧库由 store 打开时
 /// ALTER 补列；sidecar 的显式列 INSERT 不受影响。
 pub const SCHEMA_SQL: &str = "\
 CREATE TABLE IF NOT EXISTS accounts(email TEXT PRIMARY KEY, pass_hash TEXT, salt TEXT, created INTEGER);
 CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY, title TEXT, parent TEXT, pinned INTEGER DEFAULT 0,
-archived INTEGER DEFAULT 0, goal TEXT DEFAULT '', work_path TEXT DEFAULT '', created INTEGER, updated INTEGER);
+archived INTEGER DEFAULT 0, goal TEXT DEFAULT '', work_path TEXT DEFAULT '', created INTEGER, updated INTEGER,
+sort_order INTEGER DEFAULT 0);
 CREATE TABLE IF NOT EXISTS messages(id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, role TEXT,
 text TEXT, meta TEXT DEFAULT '', created INTEGER);
 CREATE TABLE IF NOT EXISTS nodes(id TEXT PRIMARY KEY, session_id TEXT, title TEXT, body TEXT, kind TEXT,

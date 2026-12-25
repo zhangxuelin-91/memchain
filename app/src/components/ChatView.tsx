@@ -774,7 +774,8 @@ export default function ChatView({ messages, sessionId = null, busy, ctx, typing
             <i className="l3" style={{ width: pct(ctx?.l3 ?? 0) }} />
           </div>
         </div>
-        {/* 进度头光束：蓝色手电筒锥向左拖尾，Portal 到 body 固定层，
+        {/* 进度头光束：暖橙手电筒锥向左拖尾（140px，暗色原橙/
+            浅色陶土珊瑚，glass.css 末段），Portal 到 body 固定层，
             伸出卡片压过左栏完整露出，永不被切；占用为 0 也常显 */}
         {createPortal(
           <div className="ctx-beam" ref={beamRef} aria-hidden="true">
@@ -784,9 +785,9 @@ export default function ChatView({ messages, sessionId = null, busy, ctx, typing
           document.body,
         )}
         <div className="legend">
-          <span><i style={{ background: '#2f7bff' }} />一级 · 近期原文</span>
-          <span><i style={{ background: '#7db4ff' }} />二级 · 摘要</span>
-          <span><i style={{ background: 'color-mix(in srgb,#2f7bff 30%,transparent)' }} />三级 · 全量索引</span>
+          <span><i style={{ background: '#cf5836' }} />一级 · 近期原文</span>
+          <span><i style={{ background: '#f0a07e' }} />二级 · 摘要</span>
+          <span><i style={{ background: 'rgba(226,106,69,.38)' }} />三级 · 全量索引</span>
           {ctx?.label.startsWith('0 /') && <span>暂无记忆占用</span>}
         </div>
       </div>

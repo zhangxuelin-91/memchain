@@ -2554,3 +2554,136 @@ html[data-theme="dark"] .ctx-beam-dot{
   box-shadow:0 0 12px 4px rgba(125,180,255,.98),
     0 0 36px 15px rgba(64,140,255,.55)}
 /* 旧 ctx-head 不再渲染，规则留作历史层叠无害 */
+
+/* ---------- 光束收小+暖橙（Avery 2026-12-25，未升版） ----------
+ * Avery：光束太大少 50%、光晕中心难看、蓝色换与界面互补色；
+ * 补充：黑色界面保持原来的橙色（暗色=原鲑鱼珊瑚橙 --pop 系
+ * #e87f6d/#f0978a/#f6a894 不换），浅色用同橙系加深的陶土珊瑚
+ * （白底互补暖色、避俗金）。盒 280→140，锥角收窄、alpha 降，
+ * 中心头点 14→9px 小白芯细环、光晕半径同步减半，小而精致。
+ * 轨道/图例同色系同步（浅陶土/暗原橙）。Portal 固定层不变，
+ * 140 盒尾端羽化，不被切。 */
+.ctx-beam{width:140px;height:140px}
+.ctx-beam::before,.ctx-beam::after{
+  -webkit-mask-image:radial-gradient(ellipse 104% 42% at 100% 50%,#000 46%,transparent 90%);
+  mask-image:radial-gradient(ellipse 104% 42% at 100% 50%,#000 46%,transparent 90%)}
+.ctx-beam::before{background:conic-gradient(from 0deg at 100% 50%,
+  transparent 0deg 248deg,rgba(226,106,69,.30) 262deg,
+  rgba(207,88,54,.58) 270deg,rgba(226,106,69,.30) 278deg,
+  transparent 292deg 360deg)}
+.ctx-beam::after{background:conic-gradient(from 0deg at 100% 50%,
+  transparent 0deg 258deg,rgba(246,168,148,.55) 265deg,
+  rgba(255,214,196,.92) 270deg,rgba(246,168,148,.55) 275deg,
+  transparent 282deg 360deg)}
+html[data-theme="dark"] .ctx-beam::before{background:conic-gradient(from 0deg at 100% 50%,
+  transparent 0deg 248deg,rgba(240,151,138,.34) 262deg,
+  rgba(232,127,109,.62) 270deg,rgba(240,151,138,.34) 278deg,
+  transparent 292deg 360deg)}
+html[data-theme="dark"] .ctx-beam::after{background:conic-gradient(from 0deg at 100% 50%,
+  transparent 0deg 258deg,rgba(246,193,170,.60) 265deg,
+  rgba(255,227,217,.95) 270deg,rgba(246,193,170,.60) 275deg,
+  transparent 282deg 360deg)}
+.ctx-beam-core{width:86%;height:2px;
+  background:linear-gradient(90deg,transparent,rgba(232,127,109,.55) 46%,#ffd9c9 86%,#fff);
+  filter:drop-shadow(0 0 4px rgba(207,88,54,.75))}
+html[data-theme="dark"] .ctx-beam-core{
+  background:linear-gradient(90deg,transparent,rgba(240,151,138,.60) 46%,#ffe3d9 86%,#fff);
+  filter:drop-shadow(0 0 4px rgba(232,127,109,.80))}
+.ctx-beam-dot{width:9px;height:9px;border:1px solid rgba(255,255,255,.95);
+  background:radial-gradient(circle,#fff 0 18%,#f6a894 45%,#cf5836 100%);
+  box-shadow:0 0 7px 2px rgba(232,127,109,.85),
+    0 0 16px 5px rgba(226,106,69,.32)}
+html[data-theme="dark"] .ctx-beam-dot{
+  background:radial-gradient(circle,#fff 0 18%,#f6b3a1 45%,#e87f6d 100%);
+  box-shadow:0 0 7px 2px rgba(246,168,148,.90),
+    0 0 17px 6px rgba(240,140,120,.38)}
+/* 轨道/图例同步：浅色陶土珊瑚，暗色恢复原橙 */
+.ctxbar .track{
+  background:linear-gradient(90deg,rgba(226,106,69,.16),rgba(226,106,69,.08));
+  box-shadow:inset 0 1px 2px rgba(160,64,36,.16)}
+html[data-theme="dark"] .ctxbar .track{
+  background:linear-gradient(90deg,rgba(240,151,138,.22),rgba(240,151,138,.10))}
+.ctxbar .track .l1{background:linear-gradient(90deg,#c9502e,#e26a45 62%,#ef8a63)}
+.ctxbar .track .l2{background:linear-gradient(90deg,#f0a07e,#f6bda3)}
+.ctxbar .track .l3{background:
+  linear-gradient(90deg,transparent,color-mix(in srgb,#fff 40%,transparent)),
+  repeating-linear-gradient(45deg,rgba(226,106,69,.34) 0 5px,rgba(226,106,69,.16) 5px 10px)}
+html[data-theme="dark"] .ctxbar .track .l1{background:linear-gradient(90deg,#e87f6d,#f0978a 70%,#f6a894)}
+html[data-theme="dark"] .ctxbar .track .l2{background:linear-gradient(90deg,#f4b3a4,#f7c2b2)}
+html[data-theme="dark"] .ctxbar .track .l3{background:
+  linear-gradient(90deg,transparent,color-mix(in srgb,#fff 30%,transparent)),
+  repeating-linear-gradient(45deg,#c98a7c 0 5px,#dda08f 5px 10px)}
+.ctxbar .legend span:nth-child(1) i{background:#cf5836!important;border:none}
+.ctxbar .legend span:nth-child(2) i{background:#f0a07e!important;border:none}
+.ctxbar .legend span:nth-child(3) i{background:rgba(226,106,69,.38)!important;border:none}
+html[data-theme="dark"] .ctxbar .legend span:nth-child(1) i{background:#e87f6d!important}
+html[data-theme="dark"] .ctxbar .legend span:nth-child(2) i{background:#f4b3a4!important}
+html[data-theme="dark"] .ctxbar .legend span:nth-child(3) i{background:rgba(240,151,138,.45)!important}
+
+/* ---------- 模块卡片光束元素删除（Avery 2026-12-25，未升版） ----------
+ * Avery：有的模块卡片上有光束元素太难看，删掉。定位结果：
+ * ① .team-mod::before 卡片顶边 2px 渐变亮线（ink→透明）；
+ * ② .ctxbar::after 玻璃卡顶部镜面渐变层。两处伪元素全删。
+ * SLC 进度光束本身（.ctx-beam Portal）保留不动；液态玻璃
+ * 本体高光边（inset glass-hi）、标题竖条、选中指示非光束，
+ * 不在此列。 */
+.team-mod::before,.ctxbar::after{
+  content:none!important;display:none!important}
+
+/* ---------- 用户气泡改蓝色（Avery 2026-12-25 截图，未升版） ----------
+ * 采样：截图气泡中心浅蓝 #b8dbfe、色块主体 #7db4ff 系。
+ * 浅色：#c4e2ff→#9cc8ff→#7db4ff 渐变 + 深蓝字 #0d2b52
+ * （对主体蓝对比约 6:1，白字只有约 2:1 不可读，故不用白字）；
+ * 暗色：同系加深一档 #6aa8fb→#4a8fe8 + 更深蓝字，夜里不刺眼
+ * 仍是同一块蓝。内元素（行内代码/代码块/引用/链接/表格/
+ * 分隔线/折叠/附件 chip/询问卡）统一换深蓝系半透，不再沿用
+ * 黑气泡时代的 --on-accent 白系。团队上帝视角/镜像用户气泡同色。 */
+.msg.user .body,.team-god-msg.user,.mirror-msg.user p{
+  background:linear-gradient(180deg,#c4e2ff 0%,#9cc8ff 45%,#7db4ff 100%)!important;
+  color:#0d2b52;border:1px solid rgba(47,123,255,.45)!important;
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.65),
+    inset 0 -1px 0 rgba(28,95,214,.18)!important}
+html[data-theme="dark"] .msg.user .body,
+html[data-theme="dark"] .team-god-msg.user,
+html[data-theme="dark"] .mirror-msg.user p{
+  background:linear-gradient(180deg,#6aa8fb 0%,#4a8fe8 100%)!important;
+  color:#081f3d;border-color:rgba(125,180,255,.55)!important;
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.45),
+    inset 0 -1px 0 rgba(8,31,61,.25)!important}
+.msg.user .who .ava{background:#7db4ff;color:#0d2b52;
+  border-color:rgba(47,123,255,.45)}
+html[data-theme="dark"] .msg.user .who .ava{background:#4a8fe8;
+  color:#081f3d;border-color:rgba(125,180,255,.55)}
+.msg.user .body ::selection{background:rgba(28,95,214,.35)}
+.msg.user .body code{background:rgba(255,255,255,.45);color:inherit;
+  border-color:rgba(13,43,82,.18)}
+.msg.user .md-code{background:rgba(255,255,255,.38);
+  border-color:rgba(13,43,82,.20)}
+.msg.user .md-code-bar{color:rgba(13,43,82,.75);
+  border-bottom-color:rgba(13,43,82,.18)}
+.msg.user .md-code-bar button{background:rgba(255,255,255,.5);
+  color:inherit;border-color:rgba(13,43,82,.25)}
+.msg.user .md-code pre code{background:none;border:none}
+.msg.user .md .md-quote{color:inherit;
+  border-left-color:rgba(13,43,82,.45)}
+.msg.user .md a{color:#0b3d91;
+  text-decoration-color:rgba(11,61,145,.45)}
+.msg.user .md a:hover{text-decoration-color:currentColor}
+.msg.user .md .md-hr{border-top-color:rgba(13,43,82,.25)}
+.msg.user .md-table th{background:rgba(255,255,255,.40)}
+.msg.user .md-table th,.msg.user .md-table td{
+  border-color:rgba(13,43,82,.20)}
+.msg.user .msg-fold{border-color:rgba(13,43,82,.35)}
+.msg.user .md li input[type="checkbox"]{accent-color:#1c5fd6}
+.msg.user .attach-chip{background:rgba(255,255,255,.45);
+  border-color:rgba(13,43,82,.20);color:inherit}
+.msg.user .body .ask-card{background:rgba(255,255,255,.55)!important;
+  color:#0d2b52;border-color:rgba(13,43,82,.20)!important}
+html[data-theme="dark"] .msg.user .body code,
+html[data-theme="dark"] .msg.user .md-code,
+html[data-theme="dark"] .msg.user .attach-chip{
+  background:rgba(255,255,255,.28)}
+html[data-theme="dark"] .msg.user .md a{color:#06265c}
+/* 蓝气泡内引用/代码块底不走玻璃青底，回到蓝系半透白 */
+.msg.user .md blockquote,.msg.user .md-code pre{
+  background:rgba(255,255,255,.25)!important}

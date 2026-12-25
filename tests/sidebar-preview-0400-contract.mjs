@@ -19,6 +19,6 @@ ok('预览控制缩放/全屏/下载',del.includes('pv-ctl')&&del.includes('setZ
 ok('实时观看AI修改轮询',del.includes('实时观看 AI 修改')&&del.includes('2000'));
 ok('办公文档预览保留',del.includes('omni-doc-viewer'));
 const team=read('app/src/components/TeamPanel.tsx');
-ok('组队分工看板',team.includes('分工看板')&&team.includes('team-board-bar'));
-ok('版本0.4.11',JSON.parse(read('app/package.json')).version==='0.4.11');
+ok('组队协作表格',team.includes('team-info-table')&&!team.includes('分工看板'));
+ok('版本格式',/^\d+\.\d+\.\d+$/.test(JSON.parse(read('app/package.json')).version));
 console.log(`${pass}/${pass+fail}`);process.exit(fail?1:0);

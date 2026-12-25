@@ -1,0 +1,97 @@
+// 协作信息只留表格 + 协作抽屉入口 + 上帝接管在线确认 +
+// 队长为队友选模型（model-assign 队长专属/profile 上报可用
+// 模型/队员本地有才切换）。运行：node tests/team-info-drawer-model-assign-contract.mjs
+import { execFileSync } from 'node:child_process';
+import { createRequire } from 'node:module';
+import { readFileSync, rmSync } from 'node:fs';
+const ROOT = process.env.HOME + '/workspace/agent-memory-app/memchain';
+const read = (p) => readFileSync(`${ROOT}/${p}`, 'utf8');
+let pass = 0, fail = 0;
+const ok = (n, c) => { c ? pass++ : (fail++, console.log('FAIL', n)); };
+const team = read('app/src/components/TeamPanel.tsx');
+const sidebar = read('app/src/components/Sidebar.tsx');
+const rust = read('crates/memchain-team/src/collab.rs');
+const rooms = read('crates/memchain-team/src/rooms.rs');
+const core = read('memchain-core/src/main.rs');
+// 信息页只留详细表格
+const info = team.slice(team.indexOf("{teamView === 'info'"),
+  team.indexOf("{teamView === 'god'"));
+ok('信息页有表格', info.includes('team-info-table')
+  && info.includes('team-info-summary'));
+ok('信息页无下半模块',
+  !/分工看板|队长公告|拆分主对话|团队任务|队伍聊天|协作流程|工作区镜像|我的资料|friendsBlock/.test(info));
+// 功能入口保留：主页按钮/抽屉页签/右击/上帝窗
+for (const tab of ['assign', 'tasks', 'chat', 'room', 'friends',
+  'profile', 'mirror', 'flow']) {
+  ok(`抽屉页签 ${tab}`, team.includes(`teamDrawer === '${tab}'`));
+}
+ok('主页协作入口', team.includes('team-home-actions')
+  && team.includes("setTeamDrawer('assign')"));
+ok('右击指派/备注/skill/转让/选模型/接管',
+  ['指派分配对话', '设置备注', 'Skill 作用域', '转让队长给他',
+    '为他选模型', '接管他的全部任务'].every((x) => team.includes(x)));
+ok('上帝窗小入口', team.includes('为他选模型')
+  && team.includes('指派任务') && team.includes('接管控制'));
+// 接管：在线二次确认、不再不抢活挡死、批量跳过连带、通知
+ok('接管在线确认', team.includes('他还在线，确认接管全部？')
+  && team.includes('takeoverArmed'));
+ok('无不抢活挡死', !team.includes('还在线，不抢活')
+  && !sidebar.includes('接管中止，不抢活'));
+ok('批量接管汇总+聊天通知', team.includes('takeoverMember')
+  && team.includes('已通知对方') && team.includes('skipped'));
+ok('接管定向通知队员', team.includes('fromMemberId')
+  && team.includes('队长已接管你的任务'));
+ok('左栏接管在线确认', sidebar.includes('他还在线，确认接管？'));
+// 选模型：后端队长专属 + profile 上报 + 本地应用
+ok('core 队长专属', rust.includes('"model-assign"')
+  && rust.includes('CAPTAIN_KINDS: [&str; 13]'));
+ok('rooms 剪枝 model-assign', rooms.includes('\\"model-assign\\"'));
+ok('core 入口测试', core.includes('远程 model-assign 拒'));
+ok('profile 上报可用模型', team.includes('availableModels: localAvailableModels()')
+  && team.includes('slice(0, 60)'));
+ok('队员本地有才切换', team.includes('s.setModel(assign.model)')
+  && team.includes('你本机没有') && team.includes('未切换'));
+ok('多智能体主槽位同步', team.includes('slots: [assign.model'));
+ok('没上报明说', team.includes('还没上报可用模型列表'));
+// TS 归约真跑
+const outDir = '/tmp/mc-team-model-assign/compiled';
+rmSync('/tmp/mc-team-model-assign', { recursive: true, force: true });
+execFileSync(`${ROOT}/app/node_modules/.bin/tsc`, [
+  'src/lib/teamCollab.ts', 'src/lib/types.ts',
+  '--outDir', outDir, '--module', 'commonjs', '--target', 'es2022',
+  '--esModuleInterop', '--skipLibCheck', '--moduleResolution', 'node',
+], { cwd: `${ROOT}/app`, stdio: 'pipe' });
+const tc = createRequire(`${ROOT}/app/package.json`)(`${outDir}/teamCollab.js`);
+const ev = (seq, type, memberId, payload) =>
+  ({ seq, type, memberId, payload, at: seq * 10 });
+const log = [
+  ev(1, 'join', 'm1', null),
+  ev(2, 'profile', 'm1', { name: '小明', model: 'kimi / k2',
+    availableModels: ['kimi / k2', 'ds / chat', 'kimi / k2'] }),
+  ev(3, 'model-assign', 'm1', { memberId: 'm1', model: 'ds / chat' }),
+  ev(4, 'model-assign', 'captain', { memberId: 'm1', model: 'ds / chat' }),
+  ev(5, 'model-assign', 'captain', { memberId: 'ghost', model: 'x / y' }),
+  ev(6, 'profile', 'm1', { name: '小明', model: 'ds / chat' }),
+];
+const st = tc.reduceTeamEvents(log);
+ok('归约可用模型去重+旧心跳不清',
+  st.profiles.m1.availableModels.join() === 'kimi / k2,ds / chat');
+ok('归约只认队长指定', st.modelAssigns.m1?.model === 'ds / chat'
+  && st.modelAssigns.m1?.seq === 4 && !st.modelAssigns.ghost);
+const merged = tc.mergeTeamEvents([], [
+  ...log,
+  ev(7, 'model-assign', 'captain', { memberId: 'm1', model: 'kimi / k2' }),
+  ev(8, 'model-assign', 'm1', { memberId: 'm1', model: 'evil / z' }),
+]);
+ok('剪枝每人最新指定', merged.events
+  .filter((e) => e.type === 'model-assign'
+    && e.payload.memberId === 'm1').length === 1
+  && tc.reduceTeamEvents(merged.events).modelAssigns.m1.model === 'kimi / k2');
+const replay = tc.buildTransferReplay(log, {
+  oldCaptainMemberId: 'oldcap', newCaptainMemberId: 'm2',
+});
+ok('转让重放带指定模型', replay.some((e) =>
+  e.type === 'model-assign' && e.memberId === 'captain'
+  && e.payload.memberId === 'm1'));
+console.log(`team-info-drawer-model-assign ${pass}/${pass + fail}`);
+process.exit(fail ? 1 : 0);

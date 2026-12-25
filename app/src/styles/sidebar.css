@@ -171,3 +171,32 @@ html[data-rail="1"] .resize-h-l{display:none}
 .team-assign-state{font-size:11px;color:var(--muted);flex:none}
 .team-assign-empty{margin:4px 10px 8px;font-size:12.5px;color:var(--muted);
   line-height:1.6}
+
+/* 对话拖拽调层级（同级规则，Avery 2026-12-25）：行可拖，
+ * 落点上/下沿蓝线=同级排序、中间蓝框=成子对话、虚线灰=
+ * 异级/后代不可落；拖动时底部粘住根区/升一级区两落区。 */
+.sess-drag-hint{font-size:10.5px;font-weight:600;letter-spacing:0;
+  color:var(--muted);text-transform:none}
+.sessrow[draggable="true"]{cursor:grab}
+.sessrow.dragging{opacity:.45;cursor:grabbing}
+.sessrow.drop-before{box-shadow:inset 0 2px 0 #2f7bff}
+.sessrow.drop-after{box-shadow:inset 0 -2px 0 #2f7bff}
+.sessrow.drop-child{background:color-mix(in srgb,#7db4ff 26%,transparent);
+  outline:2px solid #2f7bff;outline-offset:-2px}
+.sessrow.drop-invalid{outline:2px dashed var(--line2);outline-offset:-2px;
+  cursor:not-allowed}
+.sess-drop-zones{position:sticky;bottom:8px;z-index:7;margin-top:10px;
+  display:flex;flex-direction:column;gap:6px}
+.sess-drop-tip{font-size:11.5px;font-weight:650;color:var(--ink2);
+  text-align:center;padding:6px 8px;border-radius:10px;
+  background:var(--glass-strong,var(--panel));
+  border:1px solid var(--glass-line,var(--line))}
+.sess-drop-zone{padding:10px 12px;border-radius:12px;text-align:center;
+  font-size:13px;font-weight:700;color:var(--ink2);
+  border:1.5px dashed var(--line2);
+  background:var(--glass-strong,var(--panel));transition:.12s}
+.sess-drop-zone small{display:block;margin-top:2px;font-size:11px;
+  font-weight:600;color:var(--muted)}
+.sess-drop-zone.over{border-color:#2f7bff;color:var(--ink);
+  background:color-mix(in srgb,#7db4ff 30%,var(--panel))}
+.sess-drop-zone.invalid{opacity:.55;cursor:not-allowed}

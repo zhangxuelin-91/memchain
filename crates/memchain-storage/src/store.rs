@@ -46,6 +46,9 @@ pub enum Error {
     /// `Store::open` 遇到它会走改名重建，不会把这个错误抛给调用方；
     /// 只有重建后的新库仍不完整时才会以此形式返回。
     Corrupt { detail: String },
+    /// 业务规则拒绝（如对话拖拽调层级的同级规则/防环），
+    /// 文案直接给用户看，上层映射 400 而不是 500。
+    Invalid(String),
 }
 
 impl fmt::Display for Error {
@@ -54,6 +57,7 @@ impl fmt::Display for Error {
             Error::Sqlite(e) => write!(f, "SQLite 错误：{e}"),
             Error::Io(e) => write!(f, "文件错误：{e}"),
             Error::Corrupt { detail } => write!(f, "数据库完整性检查失败：{detail}"),
+            Error::Invalid(msg) => write!(f, "{msg}"),
         }
     }
 }
@@ -63,7 +67,7 @@ impl std::error::Error for Error {
         match self {
             Error::Sqlite(e) => Some(e),
             Error::Io(e) => Some(e),
-            Error::Corrupt { .. } => None,
+            Error::Corrupt { .. } | Error::Invalid(_) => None,
         }
     }
 }
@@ -103,7 +107,9 @@ pub struct RecoveryInfo {
 
 // ---------- 行类型（字段与表列一一对应） ----------
 
-/// sessions 行。`parent` 是父会话 id（会话树），无父为 None。
+/// sessions 行。`parent` 是父会话 id（会话树），无父为 None；
+/// `sort_order` 是同级（同一 parent）内拖拽排序号，默认 0
+/// 表示未手动排序（同级内仍按 updated 倒序，见 list_sessions）。
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Session {
     pub id: String,
@@ -115,6 +121,27 @@ pub struct Session {
     pub work_path: String,
     pub created: i64,
     pub updated: i64,
+    pub sort_order: i64,
+}
+
+/// 对话拖拽调层级的落点（左栏同级规则，Avery 2026-12-25：
+/// 「对话可以拖动调层级，只能在同一级别跨调用」）。
+/// 同级 = 在会话树里的 depth 相等（顶层 0、一级子对话 1、…）。
+/// - Before/After：拖到同级对话上/下沿，成为它的同级（换到
+///   它的 parent 下）并排在它前/后——跨父级移动只许同级之间；
+/// - Child：拖到同级对话中间，成为它的子对话（只降一级）；
+/// - Root：拖到根区升为顶层——只收顶层（排到顶层末尾）与
+///   一级子对话（升一级到顶层），深层子对话不许跳级直达顶层；
+/// - Up：拖到「升一级」区，挂到祖父对话下（只升一级，深层
+///   对话逐级上移的唯一通道，防乱层）。
+/// 防环：目标是自己或自己后代一律拒绝（见 move_session）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MovePosition {
+    Before,
+    After,
+    Child,
+    Root,
+    Up,
 }
 
 /// 会话 PATCH 字段（对应 sidecar `PATCH /api/sessions/:id` 的可改字段；
@@ -286,7 +313,7 @@ pub struct SessionDeleteCounts {
 
 const SESSION_COLS: &str = "id, COALESCE(title,''), parent, COALESCE(pinned,0), \
 COALESCE(archived,0), COALESCE(goal,''), COALESCE(work_path,''), \
-COALESCE(created,0), COALESCE(updated,0)";
+COALESCE(created,0), COALESCE(updated,0), COALESCE(sort_order,0)";
 const MESSAGE_COLS: &str =
     "id, COALESCE(session_id,''), COALESCE(role,''), COALESCE(text,''), COALESCE(meta,''), COALESCE(created,0)";
 const NODE_COLS: &str = "id, COALESCE(session_id,''), COALESCE(title,''), COALESCE(body,''), \
@@ -313,6 +340,7 @@ fn session_from_row(row: &Row<'_>) -> rusqlite::Result<Session> {
         work_path: row.get(6)?,
         created: row.get(7)?,
         updated: row.get(8)?,
+        sort_order: row.get(9)?,
     })
 }
 
@@ -433,6 +461,21 @@ fn migrate_plugins_columns(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// 旧库 sessions 表补 sort_order 列（同级拖拽排序）：
+/// 缺列才 ALTER，默认值 0，已有对话顺序口径不变。
+fn migrate_sessions_columns(conn: &Connection) -> Result<()> {
+    let mut stmt = conn.prepare("PRAGMA table_info(sessions)")?;
+    let cols: Vec<String> = stmt
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if !cols.iter().any(|c| c == "sort_order") {
+        conn.execute_batch(
+            "ALTER TABLE sessions ADD COLUMN sort_order INTEGER DEFAULT 0",
+        )?;
+    }
+    Ok(())
+}
+
 fn bool_int(b: bool) -> i64 {
     if b {
         1
@@ -492,6 +535,7 @@ impl Store {
         conn.execute_batch(PRAGMA_SQL)?;
         conn.execute_batch(SCHEMA_SQL)?;
         migrate_plugins_columns(&conn)?;
+        migrate_sessions_columns(&conn)?;
         Ok(Store {
             conn: Mutex::new(conn),
             path: None,
@@ -505,6 +549,7 @@ impl Store {
         conn.execute_batch(PRAGMA_SQL)?;
         conn.execute_batch(SCHEMA_SQL)?;
         migrate_plugins_columns(&conn)?;
+        migrate_sessions_columns(&conn)?;
         Ok(conn)
     }
 
@@ -658,11 +703,12 @@ fn append_suffix(path: &Path, suffix: &str) -> PathBuf {
 impl Store {
     /// 新建/更新会话（sidecar `POST /api/sessions` 语义）：冲突时只更新
     /// title、parent（新 parent 为 None 时保留旧值）、updated；
-    /// pinned/archived/goal/work_path/created 不被覆盖。
+    /// pinned/archived/goal/work_path/created/sort_order 不被覆盖
+    /// （同 id 重建不许把拖拽排好的同级顺序清零）。
     pub fn upsert_session(&self, s: &Session) -> Result<()> {
         self.lock().execute(
-            "INSERT INTO sessions(id,title,parent,pinned,archived,goal,work_path,created,updated)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)
+            "INSERT INTO sessions(id,title,parent,pinned,archived,goal,work_path,created,updated,sort_order)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
              ON CONFLICT(id) DO UPDATE SET title=excluded.title,
              parent=COALESCE(excluded.parent,parent),updated=excluded.updated",
             params![
@@ -674,7 +720,8 @@ impl Store {
                 s.goal,
                 s.work_path,
                 s.created,
-                s.updated
+                s.updated,
+                s.sort_order
             ],
         )?;
         Ok(())
@@ -712,11 +759,16 @@ impl Store {
         )
     }
 
-    /// 全部会话，置顶优先、最近更新优先（sidecar `GET /api/sessions`）。
+    /// 全部会话：置顶优先，其次同级拖拽排序号 sort_order，
+    /// 未手动排序（同为 0）时最近更新优先（旧口径不变）。
+    /// 前端左栏按同一口径在每个同级组内排序（sessionTree.ts）。
     pub fn list_sessions(&self) -> Result<Vec<Session>> {
         query_all(
             &self.lock(),
-            &format!("SELECT {SESSION_COLS} FROM sessions ORDER BY pinned DESC, updated DESC"),
+            &format!(
+                "SELECT {SESSION_COLS} FROM sessions \
+                 ORDER BY pinned DESC, COALESCE(sort_order,0) ASC, updated DESC, id ASC"
+            ),
             params![],
             session_from_row,
         )
@@ -748,6 +800,218 @@ impl Store {
             ],
         )?;
         Ok(n > 0)
+    }
+
+    /// 对话拖拽调层级（单事务）：按同级规则校验后改 parent 并
+    /// 重编号受影响的两个同级组（旧 parent 组 + 新 parent 组）
+    /// 的 sort_order 为 0..n，返回全部会话（list_sessions 口径）。
+    /// `target_id` 为 Before/After/Child 的落点对话，Root/Up 传 None。
+    /// `expect_parent`/`expect_order` 是前端按同一规则算出的预期
+    /// 结果（parentId/order），给了就必须与后端算出的一致，
+    /// 不一致说明拖拽期间树已变化，拒绝并让前端刷新重拖，
+    /// 不许静默落到别的位置。规则见 [`MovePosition`]；
+    /// 校验失败回 [`Error::Invalid`]（中文原因），库里不留半截改动。
+    pub fn move_session(
+        &self,
+        id: &str,
+        target_id: Option<&str>,
+        position: MovePosition,
+        expect_parent: Option<Option<&str>>,
+        expect_order: Option<i64>,
+        updated_ms: i64,
+    ) -> Result<Vec<Session>> {
+        use std::collections::{HashMap, HashSet};
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        let rows: Vec<Session> = {
+            let mut stmt = tx.prepare(&format!("SELECT {SESSION_COLS} FROM sessions"))?;
+            let mapped = stmt.query_map([], session_from_row)?;
+            mapped.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        let by_id: HashMap<&str, &Session> =
+            rows.iter().map(|s| (s.id.as_str(), s)).collect();
+        let invalid = |msg: String| Error::Invalid(msg);
+        let dragged = by_id
+            .get(id)
+            .ok_or_else(|| invalid("要拖动的对话不存在，刷新列表后再试".into()))?;
+        // 规范化 parent：指向不存在的对话/自己 = 顶层（左栏同口径）
+        let norm_parent = |s: &Session| -> Option<String> {
+            match &s.parent {
+                Some(p) if p != &s.id && by_id.contains_key(p.as_str()) => Some(p.clone()),
+                _ => None,
+            }
+        };
+        // depth：沿 parent 链上数，环/断链截断（与前端 sessionTree 同口径）
+        let depth_of = |start: &Session| -> usize {
+            let mut depth = 0usize;
+            let mut seen: HashSet<&str> = HashSet::from([start.id.as_str()]);
+            let mut cur = norm_parent(start);
+            while let Some(pid) = cur {
+                if !seen.insert(by_id[pid.as_str()].id.as_str()) {
+                    break;
+                }
+                depth += 1;
+                cur = norm_parent(by_id[pid.as_str()]);
+            }
+            depth
+        };
+        // target 是否在 dragged 子树内（含自己）：沿 target 祖先链找 dragged
+        let in_subtree = |target: &Session| -> bool {
+            let mut seen: HashSet<&str> = HashSet::new();
+            let mut cur: Option<&Session> = Some(target);
+            while let Some(s) = cur {
+                if s.id == id {
+                    return true;
+                }
+                if !seen.insert(s.id.as_str()) {
+                    return false;
+                }
+                cur = norm_parent(s).map(|p| by_id[p.as_str()]);
+            }
+            false
+        };
+        let drag_depth = depth_of(dragged);
+        let old_parent = norm_parent(dragged);
+        // 同级组（同一规范化 parent）按展示口径排序的 id 列表
+        let group_ids = |parent: &Option<String>| -> Vec<String> {
+            let mut group: Vec<&Session> = rows
+                .iter()
+                .filter(|s| &norm_parent(s) == parent)
+                .collect();
+            group.sort_by(|a, b| {
+                b.pinned
+                    .cmp(&a.pinned)
+                    .then(a.sort_order.cmp(&b.sort_order))
+                    .then(b.updated.cmp(&a.updated))
+                    .then(a.id.cmp(&b.id))
+            });
+            group.iter().map(|s| s.id.clone()).collect()
+        };
+
+        // ---- 按落点算新 parent 与插入位置（先全校验、后写库） ----
+        let (new_parent, anchor): (Option<String>, Option<(String, bool)>) = match position {
+            MovePosition::Before | MovePosition::After | MovePosition::Child => {
+                let target = target_id
+                    .and_then(|t| by_id.get(t).copied())
+                    .ok_or_else(|| {
+                        invalid("落点对话不存在，刷新列表后再拖".into())
+                    })?;
+                if target.id == id {
+                    return Err(invalid("不能拖到自己身上".into()));
+                }
+                if in_subtree(target) {
+                    return Err(invalid(
+                        "不能拖到自己的子对话下面，会把层级拖成环".into(),
+                    ));
+                }
+                if position == MovePosition::Child
+                    && old_parent.as_deref() == Some(target.id.as_str())
+                {
+                    return Err(invalid("已经是它的子对话了".into()));
+                }
+                let target_depth = depth_of(target);
+                if target_depth != drag_depth {
+                    return Err(invalid(format!(
+                        "只能在同一级别之间拖动：这个对话在第 {} 层，落点在第 {} 层；\
+                         上/下沿排序、中间成子对话都只对同级对话开放",
+                        drag_depth + 1,
+                        target_depth + 1
+                    )));
+                }
+                match position {
+                    MovePosition::Child => {
+                        (Some(target.id.clone()), None) // 子组末尾
+                    }
+                    MovePosition::Before => {
+                        (norm_parent(target), Some((target.id.clone(), false)))
+                    }
+                    _ => (norm_parent(target), Some((target.id.clone(), true))),
+                }
+            }
+            MovePosition::Root => {
+                if drag_depth >= 2 {
+                    return Err(invalid(
+                        "深层子对话不能直接升到顶层，会乱层；先拖到「升一级」逐级上移"
+                            .into(),
+                    ));
+                }
+                (None, None) // 顶层末尾；一级子对话即升一级到顶层
+            }
+            MovePosition::Up => {
+                if drag_depth == 0 {
+                    return Err(invalid("已经是顶层对话了，不能再升".into()));
+                }
+                // 挂到祖父下、排在原父对话之后（一级子对话即升顶层）
+                let parent_id = old_parent.clone().unwrap_or_default();
+                let grand = by_id
+                    .get(parent_id.as_str())
+                    .and_then(|p| norm_parent(p));
+                (grand, Some((parent_id, true)))
+            }
+        };
+
+        // ---- 组装新顺序：旧组摘除、新组插入，两组重编号 ----
+        let mut new_group: Vec<String> = group_ids(&new_parent)
+            .into_iter()
+            .filter(|x| x != id)
+            .collect();
+        let insert_at = match &anchor {
+            None => new_group.len(),
+            Some((anchor_id, after)) => {
+                let pos = new_group.iter().position(|x| x == anchor_id);
+                match pos {
+                    Some(p) => p + usize::from(*after),
+                    // 锚点不在新组（Up 时原父不在祖父组只会是环/断链
+                    // 残局）：退到组末尾，不丢对话
+                    None => new_group.len(),
+                }
+            }
+        };
+        new_group.insert(insert_at, id.to_string());
+        if let Some(expect) = expect_parent {
+            if expect.map(|s| s.to_string()) != new_parent {
+                return Err(invalid(
+                    "对话层级刚被改动过，刷新列表后重新拖一次".into(),
+                ));
+            }
+        }
+        if let Some(expect) = expect_order {
+            if expect != insert_at as i64 {
+                return Err(invalid(
+                    "对话顺序刚被改动过，刷新列表后重新拖一次".into(),
+                ));
+            }
+        }
+        let old_group: Vec<String> = if old_parent == new_parent {
+            Vec::new() // 同组只编号一次
+        } else {
+            group_ids(&old_parent)
+                .into_iter()
+                .filter(|x| x != id)
+                .collect()
+        };
+        tx.execute(
+            "UPDATE sessions SET parent=?1, updated=?2 WHERE id=?3",
+            params![new_parent, updated_ms, id],
+        )?;
+        for group in [&old_group, &new_group] {
+            for (i, sid) in group.iter().enumerate() {
+                tx.execute(
+                    "UPDATE sessions SET sort_order=?1 WHERE id=?2",
+                    params![i as i64, sid],
+                )?;
+            }
+        }
+        let out: Vec<Session> = {
+            let mut stmt = tx.prepare(&format!(
+                "SELECT {SESSION_COLS} FROM sessions \
+                 ORDER BY pinned DESC, COALESCE(sort_order,0) ASC, updated DESC, id ASC"
+            ))?;
+            let mapped = stmt.query_map([], session_from_row)?;
+            mapped.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        tx.commit()?;
+        Ok(out)
     }
 
     /// 只刷新 updated（发消息时 sidecar 的连带更新）。
@@ -1556,7 +1820,8 @@ impl Store {
 impl Store {
     /// 前端状态拆表同步（sidecar `PUT /api/state` 的结构化落库部分，
     /// 单事务）：逐会话 upsert（冲突更新 title/parent/pinned/archived/
-    /// goal/updated，work_path 只在新建时写入——与 sidecar SQL 一致）、
+    /// goal/updated，work_path/sort_order 只在新建时写入——旧镜像
+    /// 没带 sort_order 时不许把拖拽排好的同级顺序清零）、
     /// 消息整表替换、节点 upsert 且 session_id 以会话为准。
     /// kv 里的 frontend-state 原文由上层另行 kv_set。
     /// 消息 created 由调用方按 sidecar 口径给（会话 created + 序号）。
@@ -1566,8 +1831,8 @@ impl Store {
         for state in states {
             let s = &state.session;
             tx.execute(
-                "INSERT INTO sessions(id,title,parent,pinned,archived,goal,work_path,created,updated)
-                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)
+                "INSERT INTO sessions(id,title,parent,pinned,archived,goal,work_path,created,updated,sort_order)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
                  ON CONFLICT(id) DO UPDATE SET title=excluded.title,
                  parent=excluded.parent,pinned=excluded.pinned,archived=excluded.archived,
                  goal=excluded.goal,updated=excluded.updated",
@@ -1580,7 +1845,8 @@ impl Store {
                     s.goal,
                     s.work_path,
                     s.created,
-                    s.updated
+                    s.updated,
+                    s.sort_order
                 ],
             )?;
             tx.execute("DELETE FROM messages WHERE session_id=?1", params![s.id])?;
@@ -1815,6 +2081,100 @@ mod tests {
         assert_eq!(store.get_session("s1").unwrap().unwrap().updated, 1001);
         assert_eq!(store.delete_messages_of_session("s1").unwrap(), 3);
         assert!(store.list_messages("s1").unwrap().is_empty());
+    }
+
+    #[test]
+    fn move_session_same_level_rules_and_order_persist() {
+        let store = Store::open_in_memory().unwrap();
+        let add = |id: &str, parent: Option<&str>, updated: i64| {
+            let mut s = session(id, id, updated, updated);
+            s.parent = parent.map(|p| p.to_string());
+            store.upsert_session(&s).unwrap();
+        };
+        // 顶层 a/b/c；a 下 a1/a2，b 下 b1；a1 下 a1x（深层）
+        add("a", None, 300);
+        add("b", None, 200);
+        add("c", None, 100);
+        add("a1", Some("a"), 300);
+        add("a2", Some("a"), 200);
+        add("b1", Some("b"), 100);
+        add("a1x", Some("a1"), 100);
+        let parent_of = |id: &str| store.get_session(id).unwrap().unwrap().parent;
+        let order_of = |id: &str| store.get_session(id).unwrap().unwrap().sort_order;
+
+        // 同级排序：c 拖到 a 前（顶层组重编号 c/a/b）
+        store
+            .move_session("c", Some("a"), MovePosition::Before, Some(None), Some(0), 400)
+            .unwrap();
+        assert_eq!((order_of("c"), order_of("a"), order_of("b")), (0, 1, 2));
+        // 同级跨父：a2（a 下）拖到 b1 后 → 换到 b 下同级排序
+        store
+            .move_session(
+                "a2",
+                Some("b1"),
+                MovePosition::After,
+                Some(Some("b")),
+                Some(1),
+                401,
+            )
+            .unwrap();
+        assert_eq!(parent_of("a2").as_deref(), Some("b"));
+        assert_eq!((order_of("b1"), order_of("a2")), (0, 1));
+        // 同级成子：b 拖到 c 中间 → b 成 c 的子对话（只降一级）
+        store
+            .move_session("b", Some("c"), MovePosition::Child, Some(Some("c")), Some(0), 402)
+            .unwrap();
+        assert_eq!(parent_of("b").as_deref(), Some("c"));
+        // 异级拒：a（顶层）拖到 a1（现 b 下二级…a1 仍 a 下一级）中间
+        let err = store
+            .move_session("a", Some("a1"), MovePosition::Child, None, None, 403)
+            .unwrap_err();
+        assert!(matches!(err, Error::Invalid(_)), "{err}");
+        assert_eq!(parent_of("a"), None, "拒绝后不留半截改动");
+        // 防环/后代：c 拖到 b（c 的子）上/下沿也拒（先查后代）
+        let err = store
+            .move_session("c", Some("b"), MovePosition::After, None, None, 404)
+            .unwrap_err();
+        assert!(format!("{err}").contains("环"), "{err}");
+        // 自己拒
+        assert!(store
+            .move_session("c", Some("c"), MovePosition::Child, None, None, 405)
+            .is_err());
+        // 深层直达顶层拒：a1x（三级）拖根区
+        let err = store
+            .move_session("a1x", None, MovePosition::Root, None, None, 406)
+            .unwrap_err();
+        assert!(format!("{err}").contains("逐级上移"), "{err}");
+        assert_eq!(parent_of("a1x").as_deref(), Some("a1"));
+        // 升一级：a1x 挂到祖父 a 下、排在 a1 之后
+        store
+            .move_session("a1x", None, MovePosition::Up, Some(Some("a")), Some(1), 407)
+            .unwrap();
+        assert_eq!(parent_of("a1x").as_deref(), Some("a"));
+        assert_eq!((order_of("a1"), order_of("a1x")), (0, 1));
+        // 一级子对话拖根区升顶层：a1 → 顶层末尾
+        let rows = store
+            .move_session("a1", None, MovePosition::Root, Some(None), None, 408)
+            .unwrap();
+        assert_eq!(parent_of("a1"), None);
+        let roots: Vec<&str> = rows
+            .iter()
+            .filter(|s| s.parent.is_none())
+            .map(|s| s.id.as_str())
+            .collect();
+        assert_eq!(roots.last().copied(), Some("a1"), "升顶层排末尾：{roots:?}");
+        // 顶层再升一级拒；预期 parent/order 不符拒（并发守卫）
+        assert!(store
+            .move_session("a1", None, MovePosition::Up, None, None, 409)
+            .is_err());
+        let err = store
+            .move_session("a", Some("c"), MovePosition::After, Some(Some("x")), None, 410)
+            .unwrap_err();
+        assert!(format!("{err}").contains("刷新"), "{err}");
+        // sort_order 持久化：重开同库（内存库以 list 口径验证顺序）
+        let listed = store.list_sessions().unwrap();
+        let pos = |id: &str| listed.iter().position(|s| s.id == id).unwrap();
+        assert!(pos("c") < pos("a"), "顶层拖拽顺序在 list 中生效");
     }
 
     #[test]

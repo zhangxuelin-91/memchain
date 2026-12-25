@@ -11,6 +11,10 @@ import {
 } from '../lib/types';
 import { useEscape } from '../lib/ui';
 import { isOnlineAt } from '../lib/teamCollab';
+import {
+  checkMove, depthOf, normParent, siblingGroup, sortSiblings,
+  type MovePosition,
+} from '../lib/sessionTree';
 import { useAppStore } from '../store/useAppStore';
 import {
   IconBot, IconChatBubble, IconChevronD, IconChevronR, IconGear, IconPlugin,
@@ -38,6 +42,10 @@ export interface SidebarProps {
     Promise<void> | void;
   onNew?: () => void;
   onSelect?: (id: string) => void;
+  /** 拖拽调层级落库（不传则走 store.moveSession，同级规则校验） */
+  onMoveSession?: (
+    id: string, targetId: string | null, position: MovePosition,
+  ) => Promise<boolean> | boolean;
   onOpenPanel?: (panel: 'team' | 'plugins' | 'multi') => void;
   onOpenSettings?: () => void;
   onContextMenu?: (id: string, e: React.MouseEvent) => void;
@@ -100,7 +108,8 @@ export default function Sidebar({
   sessions, activeId, loading = false, offline = false,
   teamActive = false, activePanel = null, settingsOpen = false, onShowChat,
   greySessionIds = [], teamSidebar, onAssignToMember,
-  onNew, onSelect, onOpenPanel, onOpenSettings, onContextMenu, onAltSelect,
+  onNew, onSelect, onMoveSession, onOpenPanel, onOpenSettings,
+  onContextMenu, onAltSelect,
   selectedIds = [], onSelectionChange, onShareSelected, shareBadgeOf,
   drawerOpen = false, generatingId = null, accountEmail = null, onAvatarAction,
 }: SidebarProps) {
@@ -130,7 +139,46 @@ export default function Sidebar({
   const [assignMenu, setAssignMenu] = useState<
     { sessionId: string; x: number; y: number } | null>(null);
   const [assignBusyId, setAssignBusyId] = useState<string | null>(null);
+  // 接管在线队员二次确认（sessionId+时刻，15 秒内再点才接管）
+  const [takeoverArm, setTakeoverArm] = useState<
+    { sessionId: string; at: number } | null>(null);
   const assignBusyRef = useRef(false);
+  // 对话拖拽调层级（同级规则见 lib/sessionTree）：dragId 为
+  // 正在拖的对话，dropHint 为当前落点指示（行上/下沿排序、
+  // 中间成子对话、底部根区/升一级区），ok=false 显示禁用态，
+  // 放下时由 store 再校验并 toast 具体原因，不假改本地顺序。
+  const [dragId, setDragId] = useState<string | null>(null);
+  const [dropHint, setDropHint] = useState<{
+    key: string; targetId: string | null;
+    position: MovePosition; ok: boolean;
+  } | null>(null);
+  const doMove = (id: string, targetId: string | null,
+    position: MovePosition) => {
+    if (onMoveSession) void onMoveSession(id, targetId, position);
+    else void useAppStore.getState().moveSession(id, targetId, position);
+  };
+  const dragOverZone = (
+    e: React.DragEvent, key: string,
+    targetId: string | null, position: MovePosition,
+  ) => {
+    if (!dragId) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = 'move';
+    const ok = checkMove(sessions, dragId, targetId, position).ok;
+    setDropHint((prev) => (prev && prev.key === key
+      && prev.position === position && prev.ok === ok
+      ? prev : { key, targetId, position, ok }));
+  };
+  const dropZone = (
+    e: React.DragEvent, targetId: string | null,
+    position: MovePosition,
+  ) => {
+    e.preventDefault();
+    const id = dragId;
+    setDragId(null);
+    setDropHint(null);
+    if (id) doMove(id, targetId, position);
+  };
   useEffect(() => {
     const onSide = (e: Event) => {
       const d = (e as CustomEvent<TeamSidebarState | null>).detail;
@@ -294,8 +342,9 @@ export default function Sidebar({
     }
     const out: Row[] = [];
     const seen = new Set<string>();
-    const walk = (list: Session[], depth: number) => {
-      for (const s of list) {
+    const walk = (rawList: Session[], depth: number) => {
+      // 同级组内按拖拽排序号展示（置顶→sortOrder→最近更新）
+      for (const s of sortSiblings(rawList)) {
         if (seen.has(s.id)) continue;
         seen.add(s.id);
         const kids = kidsOf.get(s.id) ?? [];
@@ -570,14 +619,28 @@ export default function Sidebar({
     }
   };
 
-  /** 队长接管离线队员的会话：右键灰行直接接管（同团队页
-   * 任务卡按钮），指派改回队长、整行恢复不灰，状态保留。 */
+  /** 队长接管队员的会话：离线直接接管，在线先二次确认
+   * （同团队页任务卡），指派改回队长、状态保留并通知对方。 */
   const takeoverSession = async () => {
     if (!assignMenu || assignBusyRef.current) return;
     const presence = teamSide?.code === useAppStore.getState().team?.code
       ? teamSide?.taskSessions[assignMenu.sessionId] : undefined;
     const store = useAppStore.getState();
     if (!presence?.taskId || presence.status === 'done') return;
+    const assigneeOnline = !!presence.assigneeId
+      && presence.assigneeId !== 'captain'
+      && presenceOnline(presence.assigneeLastSeen, Date.now());
+    if (assigneeOnline && !(takeoverArm
+      && takeoverArm.sessionId === assignMenu.sessionId
+      && Date.now() - takeoverArm.at < 15_000)) {
+      setTakeoverArm(
+        { sessionId: assignMenu.sessionId, at: Date.now() });
+      store.showNotice(
+        `${presence.assigneeName} 还在线：再点一次「确认接管」`
+        + '就会接管这条任务并通知他');
+      return;
+    }
+    setTakeoverArm(null);
     if (teamSide?.dissolved) {
       store.showNotice('房间已解散，重新开房后再接管');
       return;
@@ -592,7 +655,7 @@ export default function Sidebar({
       await requestTeamPublish([assignMenu.sessionId],
         { taskId: presence.taskId, to: 'captain' });
       // 发布后复检（0.4.17）：期间任务完成/指派变化/
-      // 队员上线/解散换房时中止，不抢活不假报接管
+      // 任务完成/指派变化/解散换房时中止，不假报接管
       {
         const teamNow = useAppStore.getState().team;
         if (!teamNow || teamNow.role !== 'captain'
@@ -608,14 +671,17 @@ export default function Sidebar({
         if (cur && cur.assigneeId !== presence.assigneeId) {
           throw new Error('任务指派刚已变化，接管中止，刷新后再看');
         }
-        if (cur?.assigneeId && cur.assigneeId !== 'captain'
-          && presenceOnline(cur.assigneeLastSeen, Date.now())) {
-          throw new Error('队员刚已上线，接管中止，不抢活');
-        }
+        // 在线也可接管（已二次确认），不再以刚上线中止
       }
       await api.teamPush({
         code: team.code, type: 'takeover', memberId: 'captain',
-        payload: { taskId: presence.taskId, at: Date.now() },
+        payload: {
+          taskId: presence.taskId,
+          fromMemberId: presence.assigneeId,
+          title: sessions.find(
+            (x) => x.id === assignMenu.sessionId)?.title ?? '',
+          online: assigneeOnline, at: Date.now(),
+        },
       });
       const cascade = await requestTeamCascade(
         presence.taskId, 'captain', 'takeover')
@@ -639,7 +705,7 @@ export default function Sidebar({
         return next;
       });
       store.showNotice(
-        `已接管 ${presence.assigneeName} 的离线任务，指派改回队长`
+        `已接管 ${presence.assigneeName} 的任务，指派改回队长，对方会收到通知`
         + (cascade.n
           ? `，连带 ${cascade.n} 个未完成子任务一起接管` : ''));
       setAssignMenu(null);
@@ -736,7 +802,9 @@ export default function Sidebar({
         <button className="new-btn" id="newBtn" title="新建对话" aria-label="新建对话" onClick={onNew}>
           ＋ <span>新建对话</span>
         </button>
-        <div className="sec-title">对话 <span>{total || ''}</span></div>
+        <div className="sec-title">对话 <span>{total || ''}</span>
+          <span className="sess-drag-hint">可拖动调层级 · 同级互拖</span>
+        </div>
         {/* Avery 2026-12-23：多选浮条去掉，共享走 Ctrl+G/右键 */}
         <div id="sessList">
           {rows.length === 0 && (
@@ -767,8 +835,37 @@ export default function Sidebar({
             return (
               <div
                 key={s.id}
-                className={`sessrow${depth > 0 ? ' child' : ''}${s.id === activeId ? ' active' : ''}${selected.has(s.id) ? ' multi-sel' : ''}${presence || dissolvedRow ? ' team-task' : ''}${teamGrey ? ' team-grey' : ''}`}
+                className={`sessrow${depth > 0 ? ' child' : ''}${s.id === activeId ? ' active' : ''}${selected.has(s.id) ? ' multi-sel' : ''}${presence || dissolvedRow ? ' team-task' : ''}${teamGrey ? ' team-grey' : ''}${dragId === s.id ? ' dragging' : ''}${dropHint?.key === s.id ? (dropHint.ok ? ` drop-${dropHint.position}` : ' drop-invalid') : ''}`}
                 style={depth > 1 ? { marginLeft: 18 + (depth - 1) * 14 } : undefined}
+                draggable
+                onDragStart={(e) => {
+                  setDragId(s.id);
+                  setDropHint(null);
+                  e.dataTransfer.effectAllowed = 'move';
+                  e.dataTransfer.setData('text/plain', s.id);
+                }}
+                onDragEnd={() => { setDragId(null); setDropHint(null); }}
+                onDragOver={(e) => {
+                  if (!dragId) return;
+                  const rect = e.currentTarget.getBoundingClientRect();
+                  const ratio = (e.clientY - rect.top) / rect.height;
+                  const position: MovePosition = ratio < 0.28
+                    ? 'before' : ratio > 0.72 ? 'after' : 'child';
+                  dragOverZone(e, s.id, s.id, position);
+                }}
+                onDragLeave={(e) => {
+                  if (!e.currentTarget.contains(e.relatedTarget as Node)) {
+                    setDropHint((prev) => (prev?.key === s.id ? null : prev));
+                  }
+                }}
+                onDrop={(e) => {
+                  if (!dragId) return;
+                  const rect = e.currentTarget.getBoundingClientRect();
+                  const ratio = (e.clientY - rect.top) / rect.height;
+                  const position: MovePosition = ratio < 0.28
+                    ? 'before' : ratio > 0.72 ? 'after' : 'child';
+                  dropZone(e, s.id, position);
+                }}
                 onClick={(e) => {
                   if (e.ctrlKey || e.metaKey || e.shiftKey) {
                     e.preventDefault();
@@ -797,12 +894,34 @@ export default function Sidebar({
                   openAssignMenu(s.id, e);
                 }}
                 role="button" tabIndex={0}
-                title={presenceLabel
-                  ? `${s.title || '未命名对话'}（${presenceLabel}）`
-                  : s.title || '未命名对话'}
+                title={`${s.title || '未命名对话'}${presenceLabel ? `（${presenceLabel}）` : ''}（可拖动调层级：同级上/下沿排序、中间成子对话；Alt+方向键也可移动）`}
                 aria-label={`对话 ${s.title || '未命名对话'}${presenceLabel ? `，${presenceLabel}` : ''}`}
                 onKeyDown={(e) => {
                   if (e.target !== e.currentTarget) return;
+                  // Alt+方向键调层级（拖拽的键盘等价操作，同级规则）：
+                  // ↑/↓ 同级前后移，→ 成上一个同级的子对话，← 升一级
+                  if (e.altKey && e.key.startsWith('Arrow')) {
+                    e.preventDefault();
+                    const sibs = siblingGroup(
+                      sessions, normParent(sessions, s));
+                    const idx = sibs.findIndex((x) => x.id === s.id);
+                    const prev = idx > 0 ? sibs[idx - 1] : undefined;
+                    const next = idx >= 0 && idx < sibs.length - 1
+                      ? sibs[idx + 1] : undefined;
+                    if (e.key === 'ArrowUp' && prev) {
+                      doMove(s.id, prev.id, 'before');
+                    } else if (e.key === 'ArrowDown' && next) {
+                      doMove(s.id, next.id, 'after');
+                    } else if (e.key === 'ArrowRight' && prev) {
+                      doMove(s.id, prev.id, 'child');
+                    } else if (e.key === 'ArrowLeft') {
+                      doMove(s.id, null, 'up');
+                    } else {
+                      useAppStore.getState().showNotice(
+                        '这个方向没有同级对话可移动');
+                    }
+                    return;
+                  }
                   if (e.key === 'Enter' || e.key === ' ') {
                     e.preventDefault();
                     if (selectedIds.length) onSelectionChange?.([]);
@@ -860,6 +979,34 @@ export default function Sidebar({
             );
           })}
         </div>
+        {dragId && (
+          <div className="sess-drop-zones">
+            <div className="sess-drop-tip">
+              只能同级互拖：上/下沿排序，中间成子对话
+              （当前第 {depthOf(sessions, dragId) + 1} 层）
+            </div>
+            <div
+              className={`sess-drop-zone${dropHint?.key === 'zone-root' ? (dropHint.ok ? ' over' : ' invalid') : ''}`}
+              onDragOver={(e) => dragOverZone(e, 'zone-root', null, 'root')}
+              onDragLeave={() => setDropHint(
+                (prev) => (prev?.key === 'zone-root' ? null : prev))}
+              onDrop={(e) => dropZone(e, null, 'root')}
+            >
+              拖到这里升为顶层
+              <small>仅一级子对话；顶层拖这里排到末尾</small>
+            </div>
+            <div
+              className={`sess-drop-zone${dropHint?.key === 'zone-up' ? (dropHint.ok ? ' over' : ' invalid') : ''}`}
+              onDragOver={(e) => dragOverZone(e, 'zone-up', null, 'up')}
+              onDragLeave={() => setDropHint(
+                (prev) => (prev?.key === 'zone-up' ? null : prev))}
+              onDrop={(e) => dropZone(e, null, 'up')}
+            >
+              拖到这里升一级
+              <small>挂到祖父对话下，深层逐级上移</small>
+            </div>
+          </div>
+        )}
       </div>
       </div>
       )}
@@ -881,17 +1028,26 @@ export default function Sidebar({
               && cur.assigneeId !== teamSide?.myId
               && !presenceOnline(cur.assigneeLastSeen, nowTick)
               && cur.status !== 'done';
+            const curTakeable = !!cur?.assigneeId
+              && cur.assigneeId !== 'captain'
+              && cur.assigneeId !== teamSide?.myId
+              && cur.status !== 'done';
+            const armed = !!takeoverArm
+              && takeoverArm.sessionId === assignMenu.sessionId
+              && Date.now() - takeoverArm.at < 15_000;
             return cur?.assigneeId ? (
               <>
                 <p className="team-assign-empty">
                   当前指派 {cur.assigneeName}
-                  {curOffline ? '（离线，会话已变灰）' : ''}
+                  {curOffline ? '（离线，会话已变灰）'
+                    : curTakeable ? '（在线）' : ''}
                 </p>
-                {curOffline && !teamSide?.dissolved && (
+                {curTakeable && !teamSide?.dissolved && (
                   <button role="menuitem" disabled={!!assignBusyId}
-                    title="接管离线队员的任务，指派改回队长"
+                    title="接管队员的任务，指派改回队长并通知他"
                     onClick={() => void takeoverSession()}>
-                    <span className="team-assign-name">接管离线任务</span>
+                    <span className="team-assign-name">
+                      {armed ? '他还在线，确认接管？' : '接管任务'}</span>
                     <span className="team-assign-state">
                       {assignBusyId === 'takeover' ? '接管中…' : '队长接手'}
                     </span>

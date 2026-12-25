@@ -19,6 +19,8 @@ export interface MemoryNode {
 export interface Session {
   id: string; title: string; parent: string | null; pinned: boolean;
   archived: boolean; created: number; updated: number; goal: string;
+  /** 同级（同一 parent）拖拽排序号，后端 sort_order；缺省 0=未手动排序 */
+  sortOrder?: number;
   workPath?: string;
   messages: Message[]; nodes: MemoryNode[];
   /** messages/nodes 是否已从 sidecar 拉过（列表接口不带内容，懒加载） */

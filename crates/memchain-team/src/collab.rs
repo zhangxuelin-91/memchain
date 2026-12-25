@@ -41,11 +41,15 @@ pub const REMOTE_KINDS: [&str; 8] = [
 /// 技能作用域/改房间码）。skill-scope 是队长给对话定的
 /// Skill/MCP 作用域，room-code 是改名通知（真值走
 /// team.changeCode 落事件），成员伪造任一都会把全队带偏。
-pub const CAPTAIN_KINDS: [&str; 12] = [
+pub const CAPTAIN_KINDS: [&str; 13] = [
     "snapshot", "task", "transfer", "dissolve", "reopen",
     "takeover", "reassign", "kick", "unban", "announce",
-    "skill-scope", "room-code",
+    "skill-scope", "room-code", "model-assign",
 ];
+/// profile 上报的可用模型列表上限（前端 teamCollab
+/// MAX_AVAILABLE_MODELS 同数值）：profile payload 有
+/// 16KB 上限，列表封顶防心跳被拒、在线点全灰。
+pub const MAX_AVAILABLE_MODELS: usize = 60;
 /// skill-scope / room-code 本地 payload 上限（序列化字节）：
 /// 作用域本体是对话 id + skill 名单、改名通知只有新码，
 /// 64KB 已很宽裕；远程已被 CAPTAIN_KINDS 拒，这里防队长
@@ -139,7 +143,7 @@ pub fn authorize_push(
     // skill-scope/room-code：远程已在上面按队长专属拒绝，
     // 本地队长推也要卡 64KB（同小事件防灌爆口径放宽一档，
     // 作用域名单比资料/公告长）。
-    if matches!(kind, "skill-scope" | "room-code")
+    if matches!(kind, "skill-scope" | "room-code" | "model-assign")
         && payload_bytes > CAPTAIN_SCOPE_EVENT_MAX_BYTES
     {
         return Err(format!("{kind} 事件内容太大，已拒绝"));
@@ -164,6 +168,9 @@ pub struct Profile {
     pub model: String,
     /// 多智能体各槽位模型（主+两副，空串=未配）。
     pub multi_models: Vec<String>,
+    /// 本机可用模型 slot 列表（profile 上报，供队长为
+    /// 队友选模型；旧版队员缺席为空，队长端明说不猜）。
+    pub available_models: Vec<String>,
     pub at: i64,
 }
 
@@ -235,6 +242,9 @@ pub struct CollabState {
     pub dissolved: bool,
     /// 队长公告。
     pub announcement: String,
+    /// 队长为队员指定的模型 memberId -> (model, seq)，
+    /// model 空=撤销指定（model-assign 事件，每人最新胜）。
+    pub model_assigns: BTreeMap<String, (String, u64)>,
     pub transfer_accept: Option<TransferAccept>,
     pub last_seq: u64,
 }
@@ -276,6 +286,30 @@ fn is_known_member(
     st.members.iter().any(|m| m == id)
         || st.profiles.get(id).map(|p| p.at > 0).unwrap_or(false)
         || (ever_profile.contains(id) && !departed.contains(id))
+}
+
+/// profile.availableModels 清洗：trim/限长/去重/封顶
+/// （前端 asNameList 同口径）。
+fn parse_available_models(p: &Value) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    if let Some(arr) = p.get("availableModels").and_then(Value::as_array) {
+        for v in arr {
+            let s: String = v
+                .as_str()
+                .unwrap_or("")
+                .trim()
+                .chars()
+                .take(160)
+                .collect();
+            if !s.is_empty() && !out.contains(&s) {
+                out.push(s);
+                if out.len() >= MAX_AVAILABLE_MODELS {
+                    break;
+                }
+            }
+        }
+    }
+    out
 }
 
 /// 归约事件集合：先按 seq 去重排序再逐条应用，乱序/重复到达
@@ -329,6 +363,9 @@ pub fn reduce_events(events: &[CollabEvent]) -> CollabState {
                                     name: pstr(&ev.payload, "name"),
                                     model: pstr(&ev.payload, "model"),
                                     multi_models: Vec::new(),
+                                    available_models: parse_available_models(
+                                        &ev.payload,
+                                    ),
                                     at: ev.at,
                                 },
                             );
@@ -365,12 +402,23 @@ pub fn reduce_events(events: &[CollabEvent]) -> CollabState {
                             .collect()
                     })
                     .unwrap_or_default();
+                // 旧版心跳不带 availableModels：保留上一份
+                // 列表，不因字段缺席把队长可选模型清没
+                let available = if p.get("availableModels").is_some() {
+                    parse_available_models(p)
+                } else {
+                    st.profiles
+                        .get(member)
+                        .map(|old| old.available_models.clone())
+                        .unwrap_or_default()
+                };
                 st.profiles.insert(
                     member.to_string(),
                     Profile {
                         name: pstr(p, "name"),
                         model: pstr(p, "model"),
                         multi_models: multi,
+                        available_models: available,
                         at: ev.at,
                     },
                 );
@@ -634,6 +682,7 @@ pub fn reduce_events(events: &[CollabEvent]) -> CollabState {
                         st.pending_transfer_captain_id.clear();
                     }
                     st.member_snapshots.remove(&who);
+                    st.model_assigns.remove(&who);
                     if !who.is_empty() && !st.banned.iter().any(|m| m == &who) {
                         st.banned.push(who);
                     }
@@ -646,6 +695,23 @@ pub fn reduce_events(events: &[CollabEvent]) -> CollabState {
                 if member == CAPTAIN_ID {
                     let who = pstr(p, "memberId");
                     st.banned.retain(|m| m != &who);
+                }
+            }
+            "model-assign" => {
+                // 队长为队友选模型（远程已被 CAPTAIN_KINDS
+                // 拒）：目标须为房里真实成员，model 空=撤销
+                // 指定，每人最新胜。队员端本地有该模型才
+                // 切换、没有明说（前端应用层）。
+                if member == CAPTAIN_ID {
+                    let who = pstr(p, "memberId");
+                    if !who.is_empty()
+                        && who != CAPTAIN_ID
+                        && is_known_member(&st, &who, &ever_profile, &departed)
+                    {
+                        let model: String =
+                            pstr(p, "model").chars().take(160).collect();
+                        st.model_assigns.insert(who, (model, ev.seq));
+                    }
                 }
             }
             "transfer" => {
@@ -773,6 +839,13 @@ mod tests {
         // 本地队长推放行但 payload 卡 64KB 防灌爆
         assert!(authorize_push("skill-scope", true, true, "m1", 30, None).is_err());
         assert!(authorize_push("room-code", true, true, "m1", 30, None).is_err());
+        // model-assign 队长专属：远程拒、本地放行卡体积
+        assert!(authorize_push("model-assign", true, true, "m1", 30, None).is_err());
+        assert!(authorize_push("model-assign", false, false, "captain", 30, None).is_ok());
+        assert!(authorize_push(
+            "model-assign", false, false, "captain",
+            CAPTAIN_SCOPE_EVENT_MAX_BYTES + 1, None
+        ).is_err());
         assert!(authorize_push("skill-scope", false, false, "captain", 30, None).is_ok());
         assert!(authorize_push("room-code", false, false, "captain", 30, None).is_ok());
         assert!(authorize_push(
@@ -1353,4 +1426,40 @@ mod tests {
         let st4 = reduce_events(&log4);
         assert_eq!(st4.pending_transfer_captain_id, "member-old");
     }
+    #[test]
+    fn model_assign_captain_only_and_available_models() {
+        let log = vec![
+            ev(1, "join", "m1", json!(null)),
+            ev(2, "profile", "m1", json!({"name":"小明","model":"kimi / k2",
+                "availableModels":["kimi / k2","ds / chat","kimi / k2",""]})),
+            // 队员伪造 model-assign 忽略
+            ev(3, "model-assign", "m1", json!({"memberId":"m1","model":"ds / chat"})),
+            ev(4, "model-assign", "captain", json!({"memberId":"m1","model":"ds / chat"})),
+            // 指名不存在的人忽略
+            ev(5, "model-assign", "captain", json!({"memberId":"ghost","model":"x / y"})),
+            // 旧版心跳不带 availableModels 不清列表
+            ev(6, "profile", "m1", json!({"name":"小明","model":"ds / chat"})),
+        ];
+        let st = reduce_events(&log);
+        assert_eq!(
+            st.profiles["m1"].available_models,
+            vec!["kimi / k2".to_string(), "ds / chat".to_string()]
+        );
+        assert_eq!(
+            st.model_assigns.get("m1"),
+            Some(&("ds / chat".to_string(), 4))
+        );
+        assert!(!st.model_assigns.contains_key("ghost"));
+        // 撤销指定 + kick 清理
+        let mut log2 = log.clone();
+        log2.push(ev(7, "model-assign", "captain",
+            json!({"memberId":"m1","model":""})));
+        assert_eq!(
+            reduce_events(&log2).model_assigns.get("m1"),
+            Some(&(String::new(), 7))
+        );
+        log2.push(ev(8, "kick", "captain", json!({"memberId":"m1"})));
+        assert!(!reduce_events(&log2).model_assigns.contains_key("m1"));
+    }
+
 }

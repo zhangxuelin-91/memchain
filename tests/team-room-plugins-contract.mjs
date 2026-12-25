@@ -19,7 +19,7 @@ check('核心五排上限', rust.includes('MAX_TEAM_MEMBERS: usize = 4'));
 check('好友添加邀请上线', team.includes('添加好友') && team.includes('邀请进房') && team.includes('看上线没'));
 check('准备/全员准备', team.includes("'ready'") && team.includes('全员已准备'));
 check('解散变灰重开', team.includes('dissolve') && team.includes('重新开房') && app.includes('greySessionIds'));
-check('队长接管离线', team.includes('takeover') && team.includes('接管离线任务'));
+check('队长接管任务', team.includes('takeover') && team.includes('接管任务'));
 check('已有子对话分派', team.includes('existingChildId'));
 check('协作流程', team.includes('协作流程'));
 check('在线心跳', team.includes('20_000') && collab.includes('isOnline'));
@@ -27,7 +27,7 @@ check('插件无DSH照搬', !plug.includes('网页搜索与获取') && !plug.inc
 check('插件团队跳房间页', plug.includes("s.setPanel('team')"));
 check('TAG卡片不缩进', !chain.includes('marginLeft: Math.min(depth'));
 check('右击分配队员', sidebar.includes('分配给队员') && sidebar.includes('team-assign-menu'));
-check('右击接管离线会话', sidebar.includes('takeoverSession') && sidebar.includes('接管离线任务'));
+check('右击接管会话', sidebar.includes('takeoverSession') && sidebar.includes('接管任务'));
 check('对话旁队友绿灰标识', sidebar.includes('team-ava-dot') && sidebar.includes('team-grey'));
 check('绑定事件流重建', team.includes('effectiveTaskSessions') && collab.includes('childSessionId') && rust.includes('child_session_id'));
 check('队员子对话挂主对话', team.includes('ensureTaskSession') && team.includes('importMirrorImpl(snap)'));

@@ -92,8 +92,17 @@ export interface TeamProfile {
   model: string;
   /** 多智能体各槽位模型（主+两副） */
   multiModels: string[];
+  /** 本机可用模型 slot 列表（profile 上报，供队长为队友选模型；
+   * 旧版队员缺席=还没上报，队长端明说不猜） */
+  availableModels: string[];
   usage?: TeamUsage;
   at: number;
+}
+/** 队长为队员指定的模型（model-assign 事件，只认队长发的、
+ * 每人最新一条胜；model 空=撤销指定）。队员端本地有该模型
+ * 才真切换，没有明说未切换。 */
+export interface TeamModelAssign {
+  model: string; seq: number;
 }
 /** 队长给队员定的 Skill/MCP 作用域（skill-scope 事件，
  * 只认队长发的、每人最新一条胜）。 */
@@ -161,6 +170,8 @@ export interface TeamCollabState {
   roomCode: string;
   /** memberId -> 队长定的 Skill/MCP 作用域 */
   skillScopes: Record<string, TeamSkillScope>;
+  /** memberId -> 队长指定的模型 */
+  modelAssigns: Record<string, TeamModelAssign>;
 }
 export const MAX_TEAM_SLOTS = 5;
 
@@ -269,12 +280,12 @@ export function mergeTeamEvents(
       const key = `${e.type}\0${from}`;
       if (seenLatest.has(key) && !firstJoin.has(i)) keep[i] = false;
       else seenLatest.add(key);
-    } else if (e.type === 'skill-scope') {
+    } else if (e.type === 'skill-scope' || e.type === 'model-assign') {
       // 只认队长发、每目标最新一条（同 profile 剪枝口径）；
       // 非队长发的归约忽略，直接剪不堆积
       if (from !== CAPTAIN_ID) keep[i] = false;
       else {
-        const key = `skill-scope\0${str(obj(e.payload).memberId)}`;
+        const key = `${e.type}\0${str(obj(e.payload).memberId)}`;
         if (seenLatest.has(key)) keep[i] = false;
         else seenLatest.add(key);
       }
@@ -329,9 +340,13 @@ const asUsage = (v: unknown): TeamUsage | undefined => {
     || nodes === null || chars === null
     ? undefined : { sessions, messages, nodes, chars };
 };
-const asNameList = (v: unknown): string[] => (Array.isArray(v)
-  ? [...new Set(v.map((x) => str(x)).filter(Boolean))].slice(0, 200)
+const asNameList = (v: unknown, cap = 200): string[] => (Array.isArray(v)
+  ? [...new Set(v.map((x) => str(x).slice(0, 160)).filter(Boolean))]
+    .slice(0, cap)
   : []);
+/** profile 可用模型列表上限（与 Rust collab 同数值）：profile
+ * payload 有 16KB 上限，列表封顶防心跳被拒、在线点全灰。 */
+export const MAX_AVAILABLE_MODELS = 60;
 
 /** 事件集合 -> 协同视图（与 Rust reduce_events 同规则）。 */
 export function reduceTeamEvents(events: TeamEvent[]): TeamCollabState {
@@ -349,7 +364,7 @@ export function reduceTeamEvents(events: TeamEvent[]): TeamCollabState {
     memberSnapshots: {}, pendingTransfer: null, banned: [],
     transferAccept: null, lastSeq: 0,
     ready: {}, dissolved: false, announcement: '',
-    roomCode: '', skillScopes: {},
+    roomCode: '', skillScopes: {}, modelAssigns: {},
   };
   const taskById = new Map<string, TeamTask>();
   const chatIds = new Set<string>();
@@ -397,7 +412,10 @@ export function reduceTeamEvents(events: TeamEvent[]): TeamCollabState {
             const pp = obj(ev.payload);
             st.profiles[fromId] = {
               name: str(pp.name), model: str(pp.model),
-              multiModels: [], usage: asUsage(pp.usage), at: atMs,
+              multiModels: [],
+              availableModels: asNameList(
+                pp.availableModels, MAX_AVAILABLE_MODELS),
+              usage: asUsage(pp.usage), at: atMs,
             };
           }
         }
@@ -419,6 +437,11 @@ export function reduceTeamEvents(events: TeamEvent[]): TeamCollabState {
             name: str(p.name), model: str(p.model),
             multiModels: Array.isArray(p.multiModels)
               ? p.multiModels.map((x) => str(x)) : [],
+            // 旧版心跳不带 availableModels：保留上一份列表，
+            // 不因字段缺席把队长可选模型清没
+            availableModels: Array.isArray(p.availableModels)
+              ? asNameList(p.availableModels, MAX_AVAILABLE_MODELS)
+              : (st.profiles[from]?.availableModels ?? []),
             usage: asUsage(p.usage),
             at,
           };
@@ -609,6 +632,7 @@ export function reduceTeamEvents(events: TeamEvent[]): TeamCollabState {
         }
         delete st.memberSnapshots[who];
         delete st.skillScopes[who];
+        delete st.modelAssigns[who];
         if (who && !st.banned.includes(who)) st.banned.push(who);
         break;
       }
@@ -636,6 +660,18 @@ export function reduceTeamEvents(events: TeamEvent[]): TeamCollabState {
         st.skillScopes[who] = {
           skills: asNameList(p.skills), mcp: asNameList(p.mcp),
           seq: ev.seq,
+        };
+        break;
+      }
+      case 'model-assign': {
+        // 队长为队友选模型（后端队长专属）：目标须为房里
+        // 真实成员，model 空=撤销指定；每人最新胜。队员端
+        // 本地有该模型才切换（见 TeamPanel 应用 effect）。
+        if (from !== CAPTAIN_ID) break;
+        const who = str(p.memberId);
+        if (!who || who === CAPTAIN_ID || !isKnownMember(who)) break;
+        st.modelAssigns[who] = {
+          model: str(p.model).slice(0, 160), seq: ev.seq,
         };
         break;
       }
@@ -766,6 +802,18 @@ export function buildTransferReplay(
         });
         break;
       }
+      case 'model-assign': {
+        // 队长指定模型随队带进新房（同 skill-scope 口径：
+        // 只重放每人最新一条、目标 remap、接任者跳过）
+        const who = remap(str(p.memberId));
+        if (!who || who === CAPTAIN_ID) break;
+        if (finalState.modelAssigns[str(p.memberId)]?.seq !== ev.seq) break;
+        out.push({
+          ...base, memberId: CAPTAIN_ID,
+          payload: { ...p, memberId: who },
+        });
+        break;
+      }
       default:
         break;
     }
@@ -854,8 +902,10 @@ export function debounceLatest<T extends unknown[]>(
 /** 资料签名：昵称/模型/多智能体任一变化才重新发布。 */
 export function profileSignature(p: {
   name: string; model: string; multiModels: string[];
+  availableModels?: string[];
 }): string {
-  return JSON.stringify([p.name, p.model, p.multiModels]);
+  return JSON.stringify(
+    [p.name, p.model, p.multiModels, p.availableModels ?? []]);
 }
 
 export const TASK_STATUS_LABEL: Record<TeamTaskStatus, string> = {

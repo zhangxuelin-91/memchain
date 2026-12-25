@@ -205,6 +205,21 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
   const [godZoom, setGodZoom] = useState(1);
   const [godFocus, setGodFocus] = useState('');
   const [godSess, setGodSess] = useState<Record<string, string>>({});
+  // 协作抽屉：分派/任务/聊天/房间/好友/资料/镜像/动态都收
+  // 进抽屉（主页按钮/右击/上帝窗入口），协作信息页只留表格
+  const [teamDrawer, setTeamDrawer] = useState<
+    'assign' | 'tasks' | 'chat' | 'room' | 'friends'
+    | 'profile' | 'mirror' | 'flow' | null>(null);
+  // 队长为队友选模型面板（可用列表来自对方 profile 上报）
+  const [modelEdit, setModelEdit] = useState<
+    { memberId: string; manual: string } | null>(null);
+  // 接管二次确认（在线队员）：key=member:id / task:id，
+  // 15 秒内再点一次才真接管，不用浏览器原生弹窗
+  const [takeoverConfirm, setTakeoverConfirm] = useState<
+    { key: string; at: number } | null>(null);
+  const takeoverArmed = (key: string) => !!takeoverConfirm
+    && takeoverConfirm.key === key
+    && Date.now() - takeoverConfirm.at < 15_000;
   // 队长添加队员抽屉 + 搜索
   const [addDrawerOpen, setAddDrawerOpen] = useState(false);
   const [drawerQuery, setDrawerQuery] = useState('');
@@ -1002,6 +1017,11 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
 
   // 资料发布：昵称/当前模型/多智能体模型变化防抖合并，
   // 内容不变不发（签名比对），队友在成员资料里看到各自模型。
+  /** 本机可用模型 slot 列表（profile 上报供队长选模型，
+   * 封顶 60 防 profile payload 超 16KB 被拒）。 */
+  const localAvailableModels = (): string[] =>
+    [...new Set(useAppStore.getState().models.map((m) => m.id))]
+      .slice(0, 60);
   const profileDebounce = useRef(debounceLatest(() => {
     if (leavingRef.current) return;
     const st = useAppStore.getState();
@@ -1011,6 +1031,7 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
         || (st.team.role === 'captain' ? '队长' : st.team.memberId || ''),
       model: st.modelId ?? '',
       multiModels: [...st.multi.slots],
+      availableModels: localAvailableModels(),
       usage: localUsage(),
     };
     const sig = profileSignature(profile);
@@ -1031,7 +1052,7 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
   }, 800));
   useEffect(() => {
     if (roomKey && syncLive) profileDebounce.current.call();
-  }, [roomKey, syncLive, s.modelId, s.multi, s.team?.name]);
+  }, [roomKey, syncLive, s.modelId, s.multi, s.team?.name, s.models]);
   // 本页时钟 5 秒一跳：大厅（没进房）时邀请过期倒计时、
   // 好友/附近在线点也要实时变灰，不能只靠进房后的心跳
   // 10 秒刷新（大厅 nowTick 冻结会一直显示「在线」）。
@@ -1053,6 +1074,7 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
         name: st.team.name
           || (st.team.role === 'captain' ? '队长' : st.team.memberId || ''),
         model: st.modelId ?? '', multiModels: [...st.multi.slots],
+        availableModels: localAvailableModels(),
         usage: localUsage(),
       }).then((seq) => {
         if (typeof seq !== 'number' || seq <= 0) return;
@@ -1404,6 +1426,93 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [collab.skillScopes, collab.tasks, effectiveTaskSessions, myId]);
 
+  // 队长为我选模型（model-assign）：本地有该模型才真切换
+  // （全局 modelId + 多智能体主槽位，任务对话同走全局模型），
+  // 没有明说未切换、添加该模型后自动生效。同 seq 只应用
+  // 一次（落 localStorage），之后我手动换模型不被反复覆盖。
+  const promptedModelAssignRef = useRef('');
+  useEffect(() => {
+    if (!s.team || !myId || myId === CAPTAIN_ID) return;
+    const assign = collab.modelAssigns[myId];
+    if (!assign) return;
+    const appliedKey = `${s.team.code}|${assign.seq}|${assign.model}`;
+    let applied = '';
+    try {
+      applied = localStorage.getItem(
+        'memchain-team-model-assign-applied') || '';
+    } catch { applied = ''; }
+    if (applied === appliedKey) return;
+    if (!assign.model) {
+      try {
+        localStorage.setItem(
+          'memchain-team-model-assign-applied', appliedKey);
+      } catch { /* 本次会话靠 prompted 去重 */ }
+      if (promptedModelAssignRef.current !== appliedKey) {
+        promptedModelAssignRef.current = appliedKey;
+        s.showNotice('队长已撤销为你指定的模型，你可自己选模型');
+      }
+      return;
+    }
+    const local = s.models.some((m) => m.id === assign.model);
+    if (!local) {
+      const promptKey = `${appliedKey}|missing`;
+      if (promptedModelAssignRef.current !== promptKey) {
+        promptedModelAssignRef.current = promptKey;
+        s.showNotice(
+          `队长为你选了模型「${assign.model}」，但你本机没有`
+          + '这个模型（还没添加该提供商/模型），未切换；'
+          + '在设置里添加后会自动生效');
+      }
+      return;
+    }
+    s.setModel(assign.model);
+    if (s.multi.enabled && s.multi.slots[0] !== assign.model) {
+      s.setMulti({
+        ...s.multi,
+        slots: [assign.model, s.multi.slots[1], s.multi.slots[2]],
+      });
+    }
+    try {
+      localStorage.setItem(
+        'memchain-team-model-assign-applied', appliedKey);
+    } catch { /* 下次启动再应用一次同模型无害 */ }
+    promptedModelAssignRef.current = appliedKey;
+    s.showNotice(
+      `队长已为你选模型「${assign.model}」，已切换`
+      + '（任务对话与全局模型生效）');
+    // s 每次渲染新对象，靠指定/模型列表变化触发
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [collab.modelAssigns, s.models, myId, s.team?.code]);
+
+  // 队长接管我的任务通知：takeover 事件带 fromMemberId，
+  // 我上线/打开团队页时逐条提示（落 localStorage 记已提示
+  // seq 不重复弹；只提示近 24 小时的，旧账不刷屏）。
+  useEffect(() => {
+    if (!s.team || !myId || myId === CAPTAIN_ID) return;
+    const key = `memchain-team-takeover-notified:${s.team.code}`;
+    let seen = 0;
+    try { seen = Number(localStorage.getItem(key) || 0) || 0; }
+    catch { seen = 0; }
+    const mine = events.filter((e) => e.type === 'takeover'
+      && e.seq > seen
+      && (e.payload as { fromMemberId?: string } | null)
+        ?.fromMemberId === myId);
+    if (!mine.length) return;
+    const fresh = mine.filter((e) => !e.at
+      || Date.now() - e.at < 24 * 3600_000).slice(-5);
+    for (const e of fresh) {
+      const title = (e.payload as { title?: string } | null)?.title;
+      s.showNotice(
+        `队长已接管你的任务${title ? `「${title}」` : ''}`
+        + '，指派已改回队长，你不用再做这一项');
+    }
+    try {
+      localStorage.setItem(key,
+        String(Math.max(seen, ...mine.map((e) => e.seq))));
+    } catch { /* 本次会话 events 不变不重弹 */ }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [events, myId, s.team?.code]);
+
   // 接任意图落盘（防响应丢失分裂）：建房前先写意图，
   // 建房带确定性幂等键，重试落回同一间新房。
   const TRANSFER_INTENT_KEY = 'memchain-team-transfer-intent';
@@ -1644,6 +1753,10 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
     { enabled: addDrawerOpen, capture: true });
   useEscape(() => setSkillEdit(null),
     { enabled: !!skillEdit, capture: true });
+  useEscape(() => setTeamDrawer(null),
+    { enabled: !!teamDrawer, capture: true });
+  useEscape(() => setModelEdit(null),
+    { enabled: !!modelEdit, capture: true });
 
   const saveRemark = (id: string, value: string) => {
     const next = { ...remarks };
@@ -1656,20 +1769,37 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
     s.showNotice(v ? `备注已设为「${v}」（只存本机）` : '备注已清除');
   };
 
-  /** 菜单「指派分配对话」：预选队员、切主页、滚到分派区
+  /** 菜单「指派分配对话」：预选队员、开协作抽屉分派页
    * 聚焦任务输入。队员继承子对话内容、用自己的模型做。 */
   const gotoAssign = (id: string) => {
     setAssignee(id);
-    setTeamView('info');
+    setTeamDrawer('assign');
     setCtxMenu(null);
     s.showNotice(
       `已预选 ${nameOf(id)}：填任务点「拆分分派」，对方继承子对话内容、`
       + '用自己的模型做，只能控制自己的任务');
-    setTimeout(() => {
-      document.querySelector('[data-team-assign]')
-        ?.scrollIntoView({ behavior: 'smooth', block: 'center' });
-      taskTitleRef.current?.focus();
-    }, 60);
+    setTimeout(() => taskTitleRef.current?.focus(), 80);
+  };
+  /** 队长为队友选模型：推 model-assign 事件（队长专属），
+   * 对方本地有该模型自动切换、没有会明说未切换。 */
+  const assignModel = async (memberId: string, model: string) => {
+    if (collab.dissolved) {
+      s.showNotice('房间已解散，重新开房后才能操作'); return;
+    }
+    try {
+      await pushEvent('model-assign', { memberId, model });
+      setModelEdit(null);
+      const online = isOnline(
+        collab.profiles, memberId, nowTick, clockOffsetMs);
+      s.showNotice(model
+        ? `已为 ${nameOf(memberId)} 选模型「${model}」`
+          + (online
+            ? '，对方本地有这个模型会自动切换，没有会明说未切换'
+            : '，对方上线后本地有这个模型会自动切换')
+        : `已撤销为 ${nameOf(memberId)} 指定的模型`);
+    } catch (e) {
+      setError(`选模型没同步出去：${errText(e)}`);
+    }
   };
   const gotoGod = (id: string, section?: 'usage' | 'console') => {
     setGodMemberId(id);
@@ -1852,7 +1982,10 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
       if (mode === 'reassign') {
         await pushEvent('reassign', { taskId: sub.id, assignee: to });
       } else {
-        await pushEvent('takeover', { taskId: sub.id });
+        await pushEvent('takeover', {
+          taskId: sub.id, fromMemberId: sub.assignee,
+          title: sub.title, at: Date.now(),
+        });
       }
       n++;
     }
@@ -1882,35 +2015,128 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
           ? `。${cascade.warnings.join('；')}` : ''));
     } catch (e) { setError(`改派没同步出去：${errText(e)}`); }
   };
-  const takeoverTask = async (task: TeamTask) => {
-    if (collab.dissolved) { s.showNotice('房间已解散，重新开房后才能操作'); return; }
-    try {
-      const warning = await publishTaskSnapshot(task);
-      const fresh = freshTaskForPush(task.id);
-      if (!fresh.task) throw new Error('任务已不在当前房间，接管中止');
-      if (fresh.st.dissolved) throw new Error('房间已解散，接管中止');
-      if (fresh.task.status === 'done') {
-        throw new Error('任务刚已完成，不用接管');
-      }
-      if (fresh.task.assignee !== task.assignee) {
-        throw new Error('任务指派刚已变化，接管中止，刷新后再看');
-      }
-      if (fresh.task.assignee && fresh.task.assignee !== CAPTAIN_ID
-        && isOnline(fresh.st.profiles, fresh.task.assignee,
-          Date.now(), clockOffsetRef.current)) {
-        throw new Error('队员刚已上线，接管中止，不抢活');
-      }
-      const cascade = await prepareCascade(fresh.task, CAPTAIN_ID);
-      await pushEvent('takeover', { taskId: task.id });
-      const cascadeN = await pushCascade(
-        cascade.subs, CAPTAIN_ID, 'takeover');
+  /** 接管单条任务（队长）：在线队员也可接管（调用方先做
+   * 二次确认），不再以「不抢活」挡死。quiet 时不弹单条
+   * 提示（批量接管汇总一条），失败抛错由调用方汇总。
+   * 已被连带接管/已完成回 skipped，批量循环不误报。 */
+  const takeoverTask = async (
+    task: TeamTask,
+    opts?: { quiet?: boolean },
+  ): Promise<{ cascadeN: number; warning: string;
+    warnings: string[]; skipped: boolean }> => {
+    if (collab.dissolved) {
+      throw new Error('房间已解散，重新开房后才能操作');
+    }
+    const warning = await publishTaskSnapshot(task);
+    const fresh = freshTaskForPush(task.id);
+    if (!fresh.task) throw new Error('任务已不在当前房间，接管中止');
+    if (fresh.st.dissolved) throw new Error('房间已解散，接管中止');
+    if (fresh.task.status === 'done'
+      || fresh.task.assignee === CAPTAIN_ID) {
+      return { cascadeN: 0, warning: '', warnings: [], skipped: true };
+    }
+    if (fresh.task.assignee !== task.assignee) {
+      throw new Error('任务指派刚已变化，接管中止，刷新后再看');
+    }
+    const fromMemberId = fresh.task.assignee;
+    const online = !!fromMemberId && isOnline(
+      fresh.st.profiles, fromMemberId,
+      Date.now(), clockOffsetRef.current);
+    const cascade = await prepareCascade(fresh.task, CAPTAIN_ID);
+    await pushEvent('takeover', {
+      taskId: task.id, fromMemberId, title: fresh.task.title,
+      online, at: Date.now(),
+    });
+    const cascadeN = await pushCascade(
+      cascade.subs, CAPTAIN_ID, 'takeover');
+    if (!opts?.quiet) {
       s.showNotice(
-        '已接管离线队员的任务，指派改回队长'
+        `已接管${online ? '在线' : '离线'}队员的任务`
+        + `「${fresh.task.title}」，指派改回队长，对方会收到通知`
         + (cascadeN ? `，连带 ${cascadeN} 个未完成子任务一起接管` : '')
         + (warning ? `。${warning}` : '')
         + (cascade.warnings.length
           ? `。${cascade.warnings.join('；')}` : ''));
-    } catch (e) { setError(`接管没同步出去：${errText(e)}`); }
+    }
+    return {
+      cascadeN, warning, warnings: cascade.warnings, skipped: false,
+    };
+  };
+  /** 单条接管入口（任务卡）：在线先二次确认再接管。 */
+  const takeoverOne = async (task: TeamTask) => {
+    const online = !!task.assignee && task.assignee !== CAPTAIN_ID
+      && isOnline(collab.profiles, task.assignee,
+        nowTick, clockOffsetMs);
+    const key = `task:${task.id}`;
+    if (online && !takeoverArmed(key)) {
+      setTakeoverConfirm({ key, at: Date.now() });
+      s.showNotice(
+        `${nameOf(task.assignee)} 还在线：再点一次「确认接管」`
+        + '就会接管他的这条任务并通知他');
+      return;
+    }
+    setTakeoverConfirm(null);
+    try { await takeoverTask(task); }
+    catch (e) { setError(`接管没同步出去：${errText(e)}`); }
+  };
+  /** 上帝窗/右击接管某队员全部未完成任务：在线二次确认，
+   * 逐条接管（连带子任务已接管的跳过不误报），汇总提示
+   * + 队伍聊天通知全队。 */
+  const takeoverMember = async (id: string) => {
+    if (s.team?.role !== 'captain') {
+      s.showNotice('只有队长能接管队员任务'); return;
+    }
+    if (collab.dissolved) {
+      s.showNotice('房间已解散，重新开房后才能操作'); return;
+    }
+    const mine = collab.tasks.filter((x) => x.assignee === id
+      && x.status !== 'done');
+    if (!mine.length) {
+      s.showNotice(`${nameOf(id)} 没有未完成任务可接管`); return;
+    }
+    const online = isOnline(
+      collab.profiles, id, nowTick, clockOffsetMs);
+    const key = `member:${id}`;
+    if (online && !takeoverArmed(key)) {
+      setTakeoverConfirm({ key, at: Date.now() });
+      s.showNotice(
+        `${nameOf(id)} 还在线，他有 ${mine.length} 个未完成任务：`
+        + '再点一次「确认接管」就会全部接管并通知他');
+      return;
+    }
+    setTakeoverConfirm(null);
+    let done = 0; let cascadeN = 0;
+    const errors: string[] = []; const warnings: string[] = [];
+    for (const task of mine) {
+      try {
+        const r = await takeoverTask(task, { quiet: true });
+        if (!r.skipped) { done++; cascadeN += r.cascadeN; }
+        if (r.warning) warnings.push(r.warning);
+        warnings.push(...r.warnings);
+      } catch (e) {
+        errors.push(`「${task.title}」${errText(e)}`);
+      }
+    }
+    if (done > 0) {
+      // 队伍聊天通知（best-effort，失败不回滚接管；
+      // 对方本人另有 takeover 事件定向提示）
+      void pushEvent('chat', {
+        id: uid('chat'),
+        text: `队长已接管 ${nameOf(id)} 的 ${done} 个未完成任务`
+          + (cascadeN ? `（连带 ${cascadeN} 个子任务）` : '')
+          + '，指派已改回队长。',
+      }).catch(() => {});
+    }
+    s.showNotice(
+      done > 0
+        ? `已接管 ${nameOf(id)} 的 ${done} 个未完成任务`
+          + (cascadeN ? `，连带 ${cascadeN} 个子任务` : '')
+          + '，已通知对方'
+          + (warnings.length ? `。${warnings.join('；')}` : '')
+        : `没有接管成功${errors.length ? `：${errors.join('；')}` : ''}`);
+    if (errors.length && done > 0) {
+      setError(`部分任务接管失败：${errors.join('；')}`);
+    }
   };
 
   const createImpl = async () => {
@@ -2751,7 +2977,6 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
   );
   const friendsBlock = (
     <div>
-      {invitesBlock}
       <h2 className="team-mod-t">好友（{friends.length}）</h2>
       {friends.length === 0 && (
         <p className="mp-intro">还没有好友：添加后，上线就能直接邀请进房。</p>
@@ -3004,7 +3229,7 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
           });
         })}
         {friends.length === 0 && (
-          <p className="mp-intro">还没有好友：在协作信息好友区添加，
+          <p className="mp-intro">还没有好友：在好友抽屉添加，
             或从附近队员直接邀请（会自动加为好友）。</p>
         )}
       </aside>
@@ -3021,7 +3246,7 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
       <div className="team-ctx-menu" role="menu"
         style={{
           left: Math.max(8, Math.min(ctxMenu.x, window.innerWidth - 248)),
-          top: Math.max(8, Math.min(ctxMenu.y, window.innerHeight - 340)),
+          top: Math.max(8, Math.min(ctxMenu.y, window.innerHeight - 540)),
         }}
         onClick={(e) => e.stopPropagation()}>
         <div className="team-ctx-head">
@@ -3053,6 +3278,35 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
             onClick={() => void openSkillPanel(ctxTarget)}>
             Skill 作用域
             <small>作用到他的任务对话</small>
+          </button>
+        )}
+        {ctxIsCaptain && ctxTarget !== CAPTAIN_ID && (
+          <button role="menuitem" onClick={() => {
+            setModelEdit({ memberId: ctxTarget, manual: '' });
+            setCtxMenu(null);
+          }}>
+            为他选模型
+            <small>从他上报的可用模型里选，本地有才切换</small>
+          </button>
+        )}
+        {ctxIsCaptain && ctxTarget !== CAPTAIN_ID && (
+          <button role="menuitem" onClick={() => {
+            setCtxMenu(null);
+            gotoGod(ctxTarget);
+            void takeoverMember(ctxTarget);
+          }}>
+            接管他的全部任务
+            <small>在线需再确认，接管后通知他</small>
+          </button>
+        )}
+        {ctxIsCaptain && ctxTarget !== CAPTAIN_ID && (
+          <button role="menuitem" onClick={() => {
+            setTransferTo(ctxTarget);
+            setTeamDrawer('assign');
+            setCtxMenu(null);
+          }}>
+            转让队长给他…
+            <small>在抽屉里确认转让</small>
           </button>
         )}
         <button role="menuitem" onClick={() => {
@@ -3167,7 +3421,79 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
       </aside>
     </div>
   );
-  const overlays = <>{addDrawer}{ctxMenuBlock}{remarkBlock}{skillBlock}</>;
+  // ---- 为队友选模型面板（队长）：可用列表来自对方
+  // profile 上报；没上报明说（旧版/还没打开团队页），
+  // 可手动填 slot，对方本地没有会明说未切换。
+  const modelBlock = modelEdit && (() => {
+    const prof = collab.profiles[modelEdit.memberId];
+    const avail = prof?.availableModels ?? [];
+    const assigned = collab.modelAssigns[modelEdit.memberId]?.model ?? '';
+    return (
+      <div className="team-overlay" role="presentation"
+        onClick={() => setModelEdit(null)}>
+        <aside className="team-drawer" role="dialog"
+          aria-label="为队友选模型"
+          onClick={(e) => e.stopPropagation()}>
+          <div className="team-drawer-head">
+            <b>为 {nameOf(modelEdit.memberId)} 选模型</b>
+            <span>对方本地有这个模型会自动切换</span>
+            <button className="chip-btn"
+              onClick={() => setModelEdit(null)}>关闭</button>
+          </div>
+          <p className="mp-intro">
+            他现在用：{prof?.model || '未选'}
+            {assigned ? ` · 你已指定：${assigned}` : ''}
+          </p>
+          {avail.length === 0 ? (
+            <p className="mp-intro" role="status">
+              他还没上报可用模型列表（旧版本，或还没打开过
+              团队页发心跳）。让他更新忆链并打开团队页后
+              这里会列出他本机的模型；也可以在下面手动填
+              模型 slot（提供商 / 模型），他本地没有会明说未切换。
+            </p>
+          ) : avail.map((m) => (
+            <div className="team-drawer-row" key={m}>
+              <div style={{ flex: 1, minWidth: 0 }}>
+                <b>{m}</b>
+                <small>{m === prof?.model ? '他当前在用'
+                  : m === assigned ? '你已指定' : '他本机可用'}</small>
+              </div>
+              <button className="chip-btn"
+                disabled={m === assigned}
+                onClick={() => void assignModel(modelEdit.memberId, m)}>
+                {m === assigned ? '已指定' : '选这个'}</button>
+            </div>
+          ))}
+          <div style={{ display: 'flex', gap: 8, marginTop: 12 }}>
+            <input className="team-input"
+              style={{ marginTop: 0, flex: 1, minWidth: 0 }}
+              value={modelEdit.manual} maxLength={160}
+              placeholder="手动填 slot，如 deepseek / deepseek-chat"
+              onChange={(e) => setModelEdit(
+                { ...modelEdit, manual: e.target.value })}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && !e.nativeEvent.isComposing
+                  && modelEdit.manual.trim()) {
+                  void assignModel(
+                    modelEdit.memberId, modelEdit.manual.trim());
+                }
+              }} />
+            <button className="btn-line"
+              disabled={!modelEdit.manual.trim()}
+              onClick={() => void assignModel(
+                modelEdit.memberId, modelEdit.manual.trim())}>
+              指定</button>
+          </div>
+          {assigned && (
+            <button className="btn-line" style={{ marginTop: 12 }}
+              onClick={() => void assignModel(modelEdit.memberId, '')}>
+              撤销指定（让他自己选）</button>
+          )}
+        </aside>
+      </div>
+    );
+  })();
+  const overlays = <>{addDrawer}{ctxMenuBlock}{remarkBlock}{skillBlock}{modelBlock}</>;
 
 
   if (offline) {
@@ -3195,7 +3521,10 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
       const p = collab.profiles[id];
       if (!p) return '资料未同步（对方打开团队页后自动显示模型）';
       const multi = p.multiModels.filter(Boolean);
+      const assigned = collab.modelAssigns[id]?.model;
       return `模型 ${p.model || '未选'}`
+        + (assigned && assigned !== p.model
+          ? ` · 队长指定 ${assigned}（待生效）` : '')
         + (multi.length > 1 ? ` · 多智能体 ${multi.join(' / ')}` : '');
     };
     const renderTask = (t: TeamTask, depth: number): React.ReactNode => {
@@ -3233,10 +3562,11 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
               >{effectiveTaskSessions[t.id] ? '打开我的子对话' : '建子对话做任务'}</button>
             )}
             {team.role === 'captain' && t.status !== 'done' && t.assignee
-              && t.assignee !== CAPTAIN_ID
-              && !isOnline(collab.profiles, t.assignee, nowTick, clockOffsetMs) && (
-              <button className="chip-btn" onClick={() => void takeoverTask(t)}>
-                接管离线任务</button>
+              && t.assignee !== CAPTAIN_ID && (
+              <button className="chip-btn"
+                onClick={() => void takeoverOne(t)}>
+                {takeoverArmed(`task:${t.id}`)
+                  ? '他还在线，确认接管？' : '接管任务'}</button>
             )}
             {team.role === 'captain' && t.status !== 'done' && (
               <McSelect aria-label={`改派任务 ${t.title}`}
@@ -3353,6 +3683,19 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
         {collab.announcement && (
           <p className="team-announce">队长公告：{collab.announcement}</p>
         )}
+        {invitesBlock}
+        {collab.pendingTransfer
+          && collab.pendingTransfer.toMemberId === myId
+          && team.role === 'member' && (
+          <div className="form-err" role="alert">
+            队长要把队长转给你。接任后你的电脑成为新队长机，
+            全队自动切到你的房间。
+            <button
+              className="btn primary" style={{ marginLeft: 10 }} disabled={busy}
+              onClick={() => void run(acceptTransfer, '接任中…')}
+            >接任队长</button>
+          </div>
+        )}
         <div className="team-refactor-layout">
           <nav className="team-deco" aria-label="团队视图切换">
             {([
@@ -3427,9 +3770,19 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
                       {online ? '在线' : '离线'}</span>
                       <small>{ready ? '已准备' : '未准备'}</small></td>
                     <td><b>{prof?.model || '未选'}</b>
+                      {collab.modelAssigns[id]?.model
+                        && collab.modelAssigns[id].model !== prof?.model
+                        && <small>队长指定 {collab.modelAssigns[id].model}（待生效）</small>}
                       {prof && prof.multiModels.filter(Boolean).length > 1
                         && <small>多智能体 {prof.multiModels.filter(Boolean).join(' / ')}</small>}
-                      {!prof && <small>资料未同步</small>}</td>
+                      {!prof && <small>资料未同步</small>}
+                      {team.role === 'captain' && id !== CAPTAIN_ID && (
+                        <button className="chip-btn"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setModelEdit({ memberId: id, manual: '' });
+                          }}>为他选模型</button>
+                      )}</td>
                     <td><div className="team-viz-bar" role="img"
                         aria-label={`任务完成 ${pct}%`}>
                         <i style={{ width: `${pct}%` }} /></div>
@@ -3458,358 +3811,6 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
             </table>
             </div>
           </section>
-        <section className="team-mod team-board" aria-label="分工看板">
-          <h2 className="team-mod-t">分工看板
-            <span className="team-board-sub">任务归属 · 进度 · 负载，一眼看清全队</span></h2>
-          {[CAPTAIN_ID, ...memberIds].map((id) => {
-            const mine = collab.tasks.filter((x) => x.assignee === id);
-            const done = mine.filter((x) => x.status === 'done').length;
-            const doing = mine.filter((x) => x.status === 'doing').length;
-            const pct = mine.length ? Math.round(done / mine.length * 100) : 0;
-            return (
-              <div className="team-board-row" key={id}>
-                <span className="team-board-name">
-                  {nameOf(id)}
-                  {remarks[id] && remarks[id] !== origName(id)
-                    ? `（${origName(id)}）` : ''}
-                  {id === CAPTAIN_ID ? ' · 队长' : ''}{id === myId ? '（我）' : ''}
-                </span>
-                <span className="team-board-bar"><i style={{ width: `${pct}%` }} /></span>
-                <span className="team-board-num">
-                  {mine.length ? `完成 ${done}/${mine.length} · 进行中 ${doing}` : '暂无任务'}
-                </span>
-              </div>
-            );
-          })}
-          <p className="mp-intro">协作规范：队长拆分主对话分派，队员只操作自己任务的子对话，
-            可自建子对话并开多智能体；队长只读看全队流程，离线队员任务可由队长接管。</p>
-        </section>
-        <section className="team-mod">
-          <h2 className="team-mod-t">队长公告</h2>
-        {team.role === 'captain' && (
-          <div style={{ display: 'flex', gap: 8, marginTop: 8 }}>
-            <input className="team-input"
-              style={{ marginTop: 0, flex: 1, minWidth: 0 }}
-              value={announceText} maxLength={2000} placeholder="队长公告（全队可见，最长 2000 字）"
-              onChange={(e) => setAnnounceText(e.target.value)} />
-            <button className="btn-line" disabled={!announceText.trim()}
-              onClick={() => {
-                void roomAction('announce', { text: announceText.trim() },
-                  '公告已发布');
-                setAnnounceText('');
-              }}>发公告</button>
-          </div>
-        )}
-        </section>
-        <div className="team-grid">
-          <div className="team-col">
-        <section className="team-mod">
-          <h2 className="team-mod-t">房间</h2>
-        <p className="mp-intro">
-          {team.role === 'captain'
-            ? '你是队长（权威节点）：拆分主对话分派给队员，聊天与状态实时同步。'
-            : `你是成员，队长机 ${team.captainUrl}。任务、聊天与队长镜像实时同步。`}
-          {' '}{syncLive ? '● 实时同步中' : '○ 同步重连中…'}
-        </p>
-        <div className="invite-code">
-          <span style={{ color: 'var(--muted)', fontSize: 12, fontWeight: 700 }}>房间码</span>
-          <b>{team.code}</b>
-          <button
-            className="btn-line"
-            onClick={() => {
-              void copyText(team.code).then((ok) => s.showNotice(
-                ok ? '邀请码已复制' : `复制失败，手动记下邀请码 ${team.code}`));
-            }}
-          >复制</button>
-        </div>
-        {team.role === 'captain' && (
-          <div style={{ display: 'flex', gap: 8, marginTop: 8 }}>
-            <input className="team-input"
-              style={{ marginTop: 0, flex: 1, minWidth: 0 }}
-              value={changeCodeText} maxLength={12}
-              placeholder="改房间码：4-12 位字母数字连字符，如 TEAM-01"
-              onChange={(e) => setChangeCodeText(
-                e.target.value.toUpperCase().replace(/[^A-Z0-9-]/g, ''))}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
-                  void run(changeRoomCode, '改码中…');
-                }
-              }} />
-            <button className="btn-line" disabled={busy
-              || !changeCodeText.trim()}
-              onClick={() => void run(changeRoomCode, '改码中…')}>
-              改房间码</button>
-          </div>
-        )}
-        {team.role === 'captain' && (
-          <p className="mp-intro">改码后队员自动迁移不用重新加入，
-            旧码 10 分钟内仍可达；之后新邀请用新码。</p>
-        )}
-        {team.role === 'captain' && (
-          <LanAddressBlock
-            lan={lan} code={team.code}
-            onRefresh={() => void loadLan()} showNotice={s.showNotice}
-          />
-        )}
-        {collab.pendingTransfer
-          && collab.pendingTransfer.toMemberId === myId
-          && team.role === 'member' && (
-          <div className="form-err" role="alert" style={{ marginTop: 12 }}>
-            队长要把队长转给你。接任后你的电脑成为新队长机，
-            全队自动切到你的房间。
-            <button
-              className="btn primary" style={{ marginLeft: 10 }} disabled={busy}
-              onClick={() => void run(acceptTransfer, '接任中…')}
-            >接任队长</button>
-          </div>
-        )}
-        {collab.pendingTransfer && team.role === 'captain' && (
-          <p className="mp-intro" style={{ marginTop: 12 }}>
-            已请 {nameOf(collab.pendingTransfer.toMemberId)}
-            {' '}接任队长，等对方确认后全队自动迁移。
-          </p>
-        )}
-
-        </section>
-        <section className="team-mod">
-        {friendsBlock}
-        </section>
-        <section className="team-mod">
-          <h2 className="team-mod-t">我的资料</h2>
-        <div style={{ display: 'flex', gap: 8, marginTop: 10 }}>
-          <input
-            className="team-input" style={{ marginTop: 0, flex: 1, minWidth: 0 }}
-            value={team.name ?? ''} placeholder="我的昵称（队友可见）"
-            onChange={(e) => {
-              s.setTeam({ ...team, name: e.target.value });
-              try {
-                localStorage.setItem('memchain-team-nickname', e.target.value);
-              } catch { /* 存不下只影响下次发现昵称 */ }
-            }}
-          />
-          <button
-            className="btn-line"
-            onClick={() => s.setPanel('multi')}
-          >我的多智能体{s.multi.enabled ? '（已开启）' : ''}</button>
-        </div>
-        <p className="mp-intro">
-          每位队员在自己电脑上开多智能体（主+两副，各选各的模型），
-          所用模型会显示在上面的成员资料里；密钥不出本机。
-        </p>
-
-        </section>
-          </div>
-          <div className="team-col">
-        {team.role === 'captain' && (
-        <section className="team-mod" data-team-assign>
-            <h2 className="team-mod-t">拆分主对话分派</h2>
-            <p className="mp-intro">队员继承子对话内容、用自己的模型做，
-              只能控制自己的任务；头像右击可预选队员到这里。</p>
-            <div className="mp-field">
-              <label>主对话</label>
-              <McSelect
-                aria-label="要拆分的主对话"
-                value={parentSessionId || s.activeId || ''}
-                onChange={(v) => { setParentSessionId(v); setExistingChildId(''); }}
-                options={s.sessions.filter((x) => !x.archived)
-                  .map((x) => ({ value: x.id, label: x.title }))}
-              />
-            </div>
-            <div className="mp-field">
-              <label>指派给</label>
-              <McSelect
-                aria-label="指派给哪位队员"
-                value={assignee}
-                onChange={setAssignee}
-                options={[
-                  { value: '', label: '未指派（队员认领）' },
-                  ...memberIds.map((m) => ({
-                    value: m, label: nameOf(m),
-                  })),
-                ]}
-              />
-            </div>
-            <div className="mp-field">
-              <label>把已有子对话分给队友（可选）</label>
-              <McSelect aria-label="已有子对话" value={existingChildId}
-                onChange={setExistingChildId}
-                options={[
-                  { value: '', label: '新建子对话分派' },
-                  ...s.sessions.filter((x) => x.parent
-                    && x.parent === (parentSessionId || s.activeId))
-                    .map((x) => ({ value: x.id, label: x.title })),
-                ]}
-              />
-            </div>
-            <div style={{ display: 'flex', gap: 8, marginTop: 8 }}>
-              <input ref={taskTitleRef}
-                className="team-input" style={{ marginTop: 0, flex: 1, minWidth: 0 }}
-                value={taskTitle} placeholder="子对话任务，如：查三篇资料并汇总"
-                onChange={(e) => setTaskTitle(e.target.value)}
-                onKeyDown={(e) => { if (e.key === 'Enter' && !e.nativeEvent.isComposing) void assignTask(); }}
-              />
-              <button
-                className="btn primary" disabled={busy || !taskTitle.trim()}
-                onClick={() => void assignTask()}
-              >拆分分派</button>
-            </div>
-            <h2 className="team-mod-t team-mod-sub">队长转让</h2>
-            <div style={{ display: 'flex', gap: 8 }}>
-              <McSelect
-                aria-label="转让给哪位队员" style={{ flex: 1, minWidth: 0 }}
-                value={transferTo}
-                onChange={setTransferTo}
-                options={[
-                  { value: '', label: '选一位队员接任队长' },
-                  ...memberIds.map((m) => ({
-                    value: m, label: nameOf(m),
-                  })),
-                ]}
-              />
-              <button
-                className="btn-line" disabled={busy || !transferTo}
-                onClick={() => void run(transferCaptain, '转让中…')}
-              >转让队长</button>
-            </div>
-          </section>
-        )}
-        <section className="team-mod">
-        <h2 className="team-mod-t">团队任务（{collab.tasks.length}）</h2>
-        {topTasks.length === 0 && (
-          <p className="mp-intro">
-            {team.role === 'captain'
-              ? '还没有分派任务：在上面把主对话拆成子对话分给队员。'
-              : '队长还没分派任务，分派后这里实时出现。'}
-          </p>
-        )}
-        {topTasks.map((t) => renderTask(t, 0))}
-
-        </section>
-        <section className="team-mod">
-        <h2 className="team-mod-t">队伍聊天</h2>
-        <div className="team-chat">
-          {chatMsgs.length === 0 && (
-            <p className="mp-intro">还没有消息，打个招呼开始协同。</p>
-          )}
-          {chatMsgs.map((m) => (
-            <div
-              key={m.id}
-              className={`team-chat-msg${m.from === myId ? ' mine' : ''}`}
-            >
-              <b>{nameOf(m.from)}
-                {remarks[m.from] && remarks[m.from] !== origName(m.from)
-                  ? `（${origName(m.from)}）` : ''}
-                {m.from === myId ? '（我）' : ''}
-                {' '}{m.at ? new Date(m.at).toLocaleTimeString('zh-CN') : ''}
-                {m.pending ? ' · 发送中…' : ''}
-                {m.failed ? ' · 没发出去' : ''}</b>
-              <p>{m.text}</p>
-              {m.failed && (
-                <button
-                  className="chip-btn"
-                  onClick={() => void sendChat(m)}
-                >重试</button>
-              )}
-            </div>
-          ))}
-        </div>
-        <div style={{ display: 'flex', gap: 8, marginTop: 8 }}>
-          <input
-            className="team-input" style={{ marginTop: 0, flex: 1, minWidth: 0 }}
-            value={chatText} maxLength={2000} placeholder="发给全队…"
-            onChange={(e) => setChatText(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
-                void sendChat();
-              }
-            }}
-          />
-          <button
-            className="btn primary" disabled={!chatText.trim()}
-            onClick={() => void sendChat()}
-          >发送</button>
-        </div>
-
-        </section>
-        <section className="team-mod">
-        <h2 className="team-mod-t">协作流程（队长可看全队动态）</h2>
-        <div className="team-flow">
-          {flow.length === 0 && <p className="mp-intro">暂无动态</p>}
-          {flow.map((ev) => (
-            <p key={ev.seq} className="mp-intro" style={{ margin: '2px 0' }}>
-              {ev.at ? new Date(ev.at).toLocaleTimeString('zh-CN') : ''}
-              {' '}{nameOf(ev.memberId || '')}
-              {' · '}{{ join: '进房', chat: '聊天', task: '分派任务',
-                subtask: '建子任务', 'task-status': '更新任务状态',
-                ready: '准备状态', dissolve: '解散房间', reopen: '重新开房',
-                takeover: '接管任务', reassign: '改派任务', kick: '移出队员', unban: '解除移出', announce: '发公告',
-                snapshot: '发布镜像', 'member-snapshot': '发布工作区',
-                profile: '更新资料/模型', transfer: '转让队长',
-                'room-code': '改房间码', 'skill-scope': '设置 Skill 作用域',
-                'transfer-accept': '接任队长' }[ev.type] ?? ev.type}
-            </p>
-          ))}
-        </div>
-        </section>
-        <section className="team-mod">
-        {team.role === 'captain' && (
-          <>
-            <h2 className="team-mod-t">工作区镜像</h2>
-            <p className="mp-intro">
-              {snapshot
-                ? `上次发布 ${new Date(snapshot.at).toLocaleTimeString('zh-CN')} · ${snapshot.sessions.length} 个对话。之后自动更新发布，成员实时可见。`
-                : '还没发布镜像：进房后会自动发布，成员能看到你的对话与记忆。'}
-            </p>
-            <h2 className="team-mod-t team-mod-sub">队员工作区（只读）</h2>
-            {Object.keys(collab.memberSnapshots).length === 0 && (
-              <p className="mp-intro">
-                还没有队员发布工作区。队员进房后会自动发布，
-                你能在这里只读查看他们的对话。
-              </p>
-            )}
-            {Object.entries(collab.memberSnapshots).map(([mid, snap]) => (
-              <div key={mid}>
-                <button
-                  className="btn-line" style={{ marginBottom: 8 }}
-                  onClick={() => setOpenMemberSnap(
-                    openMemberSnap === mid ? null : mid)}
-                >{nameOf(mid)} 的工作区
-                  （{snap.sessions.length} 个对话 ·{' '}
-                  {new Date(snap.at).toLocaleTimeString('zh-CN')} 发布）
-                  {openMemberSnap === mid ? ' 收起' : ' 查看'}</button>
-                {openMemberSnap === mid
-                  && renderSnapSessions(
-                    snap, nameOf(mid), false)}
-              </div>
-            ))}
-          </>
-        )}
-
-        {team.role === 'member' && (
-          <>
-            <h2 className="team-mod-t">
-              队长工作区镜像{snapshot
-                ? `（${snapshot.sessions.length} 个对话 · ${new Date(snapshot.at).toLocaleTimeString('zh-CN')} 发布）`
-                : ''}
-            </h2>
-            {!snapshot && (
-              <p className="mp-intro">
-                队长还没发布镜像。队长发布后这里实时出现。
-              </p>
-            )}
-            {snapshot && snapshot.sessions.length === 0 && (
-              <p className="mp-intro">队长镜像里还没有对话。</p>
-            )}
-            {snapshot && renderSnapSessions(snapshot, '队长', true)}
-            <p className="mp-intro" style={{ marginTop: 10 }}>
-              你的工作区会自动发布，队长能只读查看你的对话进度。
-            </p>
-          </>
-        )}
-
-        </section>
-          </div>
-        </div>
         </>)}
         {teamView === 'god' && (() => {
           const allIds = [CAPTAIN_ID, ...memberIds];
@@ -3840,22 +3841,9 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
           };
           const takeoverWin = (id: string) => {
             if (id === myId) { s.setPanel(null); return; }
-            const online = isOnline(collab.profiles, id, nowTick, clockOffsetMs);
-            const mine = collab.tasks.filter((x) => x.assignee === id
-              && x.status !== 'done');
-            if (team.role !== 'captain') {
-              s.showNotice('只有队长能接管队员任务'); return;
-            }
-            if (online) {
-              s.showNotice(`${nameOf(id)} 还在线，不抢活；`
-                + '离线后可在这里接管他的任务'); return;
-            }
-            if (mine.length === 0) {
-              s.showNotice(`${nameOf(id)} 没有未完成任务可接管`); return;
-            }
-            void (async () => {
-              for (const task of mine) await takeoverTask(task);
-            })();
+            // 在线也可接管：takeoverMember 内二次确认后
+            // 全部接管并通知，不再以「不抢活」挡死
+            void takeoverMember(id);
           };
           const winIds = godFocus && allIds.includes(godFocus)
             ? [godFocus]
@@ -3922,7 +3910,10 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
                             {godFocus === id ? '还原' : '放大'}</button>
                           <button className="take" disabled={busy}
                             onClick={() => takeoverWin(id)}>
-                            {id === myId ? '回我的对话' : '接管控制'}</button>
+                            {id === myId ? '回我的对话'
+                              : takeoverArmed(`member:${id}`)
+                                ? '他还在线，确认接管全部？'
+                                : '接管控制'}</button>
                         </span>
                       </header>
                       <div className="team-god-clone">
@@ -3957,8 +3948,9 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
                               && <p className="mp-intro">暂无消息</p>}
                           </div>
                           <div className="team-god-composer" aria-hidden="true">
-                            <span>{online ? '投屏只读 · 接管后在自己对话继续'
-                              : '离线投屏 · 点接管控制接手任务'}</span>
+                            <span>{online
+                              ? '投屏只读 · 接管需二次确认，接管后通知他'
+                              : '离线投屏 · 点接管控制接手全部任务'}</span>
                           </div>
                         </div>
                       </div>
@@ -3979,6 +3971,17 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
                             onClick={() => s.setConsoleOpen(true)}>
                             打开完整链式记忆控制台</button>
                         )}
+                        {team.role === 'captain' && id !== CAPTAIN_ID && (<>
+                          <button className="chip-btn" onClick={() =>
+                            setModelEdit({ memberId: id, manual: '' })}>
+                            为他选模型</button>
+                          <button className="chip-btn"
+                            onClick={() => gotoAssign(id)}>
+                            指派任务</button>
+                          <button className="chip-btn"
+                            onClick={() => void openSkillPanel(id)}>
+                            Skill 作用域</button>
+                        </>)}
                       </footer>
                     </article>
                   );
@@ -4130,9 +4133,398 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
           </>)}
         </div>
         </section>
+        <div className="team-home-actions" aria-label="协作入口">
+          {team.role === 'captain' && (
+            <button className="chip-btn"
+              onClick={() => setTeamDrawer('assign')}>
+              分派任务 / 转让</button>
+          )}
+          <button className="chip-btn"
+            onClick={() => setTeamDrawer('tasks')}>
+            团队任务（{collab.tasks.length}）</button>
+          <button className="chip-btn"
+            onClick={() => setTeamDrawer('chat')}>队伍聊天</button>
+          <button className="chip-btn"
+            onClick={() => setTeamDrawer('room')}>房间 / 公告</button>
+          <button className="chip-btn"
+            onClick={() => setTeamDrawer('friends')}>好友</button>
+          <button className="chip-btn"
+            onClick={() => setTeamDrawer('profile')}>我的资料</button>
+          <button className="chip-btn"
+            onClick={() => setTeamDrawer('mirror')}>镜像</button>
+          <button className="chip-btn"
+            onClick={() => setTeamDrawer('flow')}>动态</button>
+        </div>
         </>)}
           </div>
         </div>
+        {teamDrawer && (
+          <div className="team-overlay" role="presentation"
+            onClick={() => setTeamDrawer(null)}>
+            <aside className="team-drawer wide" role="dialog"
+              aria-label="协作抽屉"
+              onClick={(e) => e.stopPropagation()}>
+              <div className="team-drawer-head">
+                <b>协作</b>
+                <span>分派 / 任务 / 聊天 / 房间都在这里，协作信息页只看表格</span>
+                <button className="chip-btn"
+                  onClick={() => setTeamDrawer(null)}>关闭</button>
+              </div>
+              <div className="team-drawer-tabs" role="tablist"
+                aria-label="协作抽屉页签">
+                {([
+                  ...(team.role === 'captain'
+                    ? [['assign', '分派/转让']] as const : []),
+                  ['tasks', `任务（${collab.tasks.length}）`],
+                  ['chat', '队伍聊天'],
+                  ['room', '房间/公告'],
+                  ['friends', '好友'],
+                  ['profile', '我的资料'],
+                  ['mirror', '镜像'],
+                  ['flow', '动态'],
+                ] as const).map(([tab, label]) => (
+                  <button key={tab} role="tab"
+                    aria-selected={teamDrawer === tab}
+                    className={teamDrawer === tab ? 'on' : ''}
+                    onClick={() => setTeamDrawer(tab)}>
+                    {label}</button>
+                ))}
+              </div>
+              {teamDrawer === 'assign' && (<>
+              {team.role !== 'captain' && (
+                <p className="mp-intro">只有队长能分派任务和转让队长。</p>
+              )}
+        {team.role === 'captain' && (
+        <section className="team-mod" data-team-assign>
+            <h2 className="team-mod-t">拆分主对话分派</h2>
+            <p className="mp-intro">队员继承子对话内容、用自己的模型做，
+              只能控制自己的任务；头像右击可预选队员到这里。</p>
+            <div className="mp-field">
+              <label>主对话</label>
+              <McSelect
+                aria-label="要拆分的主对话"
+                value={parentSessionId || s.activeId || ''}
+                onChange={(v) => { setParentSessionId(v); setExistingChildId(''); }}
+                options={s.sessions.filter((x) => !x.archived)
+                  .map((x) => ({ value: x.id, label: x.title }))}
+              />
+            </div>
+            <div className="mp-field">
+              <label>指派给</label>
+              <McSelect
+                aria-label="指派给哪位队员"
+                value={assignee}
+                onChange={setAssignee}
+                options={[
+                  { value: '', label: '未指派（队员认领）' },
+                  ...memberIds.map((m) => ({
+                    value: m, label: nameOf(m),
+                  })),
+                ]}
+              />
+            </div>
+            <div className="mp-field">
+              <label>把已有子对话分给队友（可选）</label>
+              <McSelect aria-label="已有子对话" value={existingChildId}
+                onChange={setExistingChildId}
+                options={[
+                  { value: '', label: '新建子对话分派' },
+                  ...s.sessions.filter((x) => x.parent
+                    && x.parent === (parentSessionId || s.activeId))
+                    .map((x) => ({ value: x.id, label: x.title })),
+                ]}
+              />
+            </div>
+            <div style={{ display: 'flex', gap: 8, marginTop: 8 }}>
+              <input ref={taskTitleRef}
+                className="team-input" style={{ marginTop: 0, flex: 1, minWidth: 0 }}
+                value={taskTitle} placeholder="子对话任务，如：查三篇资料并汇总"
+                onChange={(e) => setTaskTitle(e.target.value)}
+                onKeyDown={(e) => { if (e.key === 'Enter' && !e.nativeEvent.isComposing) void assignTask(); }}
+              />
+              <button
+                className="btn primary" disabled={busy || !taskTitle.trim()}
+                onClick={() => void assignTask()}
+              >拆分分派</button>
+            </div>
+            <h2 className="team-mod-t team-mod-sub">队长转让</h2>
+            <div style={{ display: 'flex', gap: 8 }}>
+              <McSelect
+                aria-label="转让给哪位队员" style={{ flex: 1, minWidth: 0 }}
+                value={transferTo}
+                onChange={setTransferTo}
+                options={[
+                  { value: '', label: '选一位队员接任队长' },
+                  ...memberIds.map((m) => ({
+                    value: m, label: nameOf(m),
+                  })),
+                ]}
+              />
+              <button
+                className="btn-line" disabled={busy || !transferTo}
+                onClick={() => void run(transferCaptain, '转让中…')}
+              >转让队长</button>
+            </div>
+          </section>
+        )}
+              </>)}
+              {teamDrawer === 'tasks' && (<>
+        <section className="team-mod">
+        <h2 className="team-mod-t">团队任务（{collab.tasks.length}）</h2>
+        {topTasks.length === 0 && (
+          <p className="mp-intro">
+            {team.role === 'captain'
+              ? '还没有分派任务：在上面把主对话拆成子对话分给队员。'
+              : '队长还没分派任务，分派后这里实时出现。'}
+          </p>
+        )}
+        {topTasks.map((t) => renderTask(t, 0))}
+
+        </section>
+              </>)}
+              {teamDrawer === 'chat' && (<>
+        <section className="team-mod">
+        <h2 className="team-mod-t">队伍聊天</h2>
+        <div className="team-chat">
+          {chatMsgs.length === 0 && (
+            <p className="mp-intro">还没有消息，打个招呼开始协同。</p>
+          )}
+          {chatMsgs.map((m) => (
+            <div
+              key={m.id}
+              className={`team-chat-msg${m.from === myId ? ' mine' : ''}`}
+            >
+              <b>{nameOf(m.from)}
+                {remarks[m.from] && remarks[m.from] !== origName(m.from)
+                  ? `（${origName(m.from)}）` : ''}
+                {m.from === myId ? '（我）' : ''}
+                {' '}{m.at ? new Date(m.at).toLocaleTimeString('zh-CN') : ''}
+                {m.pending ? ' · 发送中…' : ''}
+                {m.failed ? ' · 没发出去' : ''}</b>
+              <p>{m.text}</p>
+              {m.failed && (
+                <button
+                  className="chip-btn"
+                  onClick={() => void sendChat(m)}
+                >重试</button>
+              )}
+            </div>
+          ))}
+        </div>
+        <div style={{ display: 'flex', gap: 8, marginTop: 8 }}>
+          <input
+            className="team-input" style={{ marginTop: 0, flex: 1, minWidth: 0 }}
+            value={chatText} maxLength={2000} placeholder="发给全队…"
+            onChange={(e) => setChatText(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                void sendChat();
+              }
+            }}
+          />
+          <button
+            className="btn primary" disabled={!chatText.trim()}
+            onClick={() => void sendChat()}
+          >发送</button>
+        </div>
+
+        </section>
+              </>)}
+              {teamDrawer === 'room' && (<>
+        <section className="team-mod">
+          <h2 className="team-mod-t">队长公告</h2>
+        {team.role !== 'captain' && (
+          <p className="mp-intro">{collab.announcement
+            || '队长还没发公告。'}</p>
+        )}
+        {team.role === 'captain' && (
+          <div style={{ display: 'flex', gap: 8, marginTop: 8 }}>
+            <input className="team-input"
+              style={{ marginTop: 0, flex: 1, minWidth: 0 }}
+              value={announceText} maxLength={2000} placeholder="队长公告（全队可见，最长 2000 字）"
+              onChange={(e) => setAnnounceText(e.target.value)} />
+            <button className="btn-line" disabled={!announceText.trim()}
+              onClick={() => {
+                void roomAction('announce', { text: announceText.trim() },
+                  '公告已发布');
+                setAnnounceText('');
+              }}>发公告</button>
+          </div>
+        )}
+        </section>
+        <section className="team-mod">
+          <h2 className="team-mod-t">房间</h2>
+        <p className="mp-intro">
+          {team.role === 'captain'
+            ? '你是队长（权威节点）：拆分主对话分派给队员，聊天与状态实时同步。'
+            : `你是成员，队长机 ${team.captainUrl}。任务、聊天与队长镜像实时同步。`}
+          {' '}{syncLive ? '● 实时同步中' : '○ 同步重连中…'}
+        </p>
+        <div className="invite-code">
+          <span style={{ color: 'var(--muted)', fontSize: 12, fontWeight: 700 }}>房间码</span>
+          <b>{team.code}</b>
+          <button
+            className="btn-line"
+            onClick={() => {
+              void copyText(team.code).then((ok) => s.showNotice(
+                ok ? '邀请码已复制' : `复制失败，手动记下邀请码 ${team.code}`));
+            }}
+          >复制</button>
+        </div>
+        {team.role === 'captain' && (
+          <div style={{ display: 'flex', gap: 8, marginTop: 8 }}>
+            <input className="team-input"
+              style={{ marginTop: 0, flex: 1, minWidth: 0 }}
+              value={changeCodeText} maxLength={12}
+              placeholder="改房间码：4-12 位字母数字连字符，如 TEAM-01"
+              onChange={(e) => setChangeCodeText(
+                e.target.value.toUpperCase().replace(/[^A-Z0-9-]/g, ''))}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                  void run(changeRoomCode, '改码中…');
+                }
+              }} />
+            <button className="btn-line" disabled={busy
+              || !changeCodeText.trim()}
+              onClick={() => void run(changeRoomCode, '改码中…')}>
+              改房间码</button>
+          </div>
+        )}
+        {team.role === 'captain' && (
+          <p className="mp-intro">改码后队员自动迁移不用重新加入，
+            旧码 10 分钟内仍可达；之后新邀请用新码。</p>
+        )}
+        {team.role === 'captain' && (
+          <LanAddressBlock
+            lan={lan} code={team.code}
+            onRefresh={() => void loadLan()} showNotice={s.showNotice}
+          />
+        )}
+        {collab.pendingTransfer && team.role === 'captain' && (
+          <p className="mp-intro" style={{ marginTop: 12 }}>
+            已请 {nameOf(collab.pendingTransfer.toMemberId)}
+            {' '}接任队长，等对方确认后全队自动迁移。
+          </p>
+        )}
+
+        </section>
+              </>)}
+              {teamDrawer === 'friends' && (<>
+        <section className="team-mod">
+        {friendsBlock}
+        </section>
+              </>)}
+              {teamDrawer === 'profile' && (<>
+        <section className="team-mod">
+          <h2 className="team-mod-t">我的资料</h2>
+        <div style={{ display: 'flex', gap: 8, marginTop: 10 }}>
+          <input
+            className="team-input" style={{ marginTop: 0, flex: 1, minWidth: 0 }}
+            value={team.name ?? ''} placeholder="我的昵称（队友可见）"
+            onChange={(e) => {
+              s.setTeam({ ...team, name: e.target.value });
+              try {
+                localStorage.setItem('memchain-team-nickname', e.target.value);
+              } catch { /* 存不下只影响下次发现昵称 */ }
+            }}
+          />
+          <button
+            className="btn-line"
+            onClick={() => s.setPanel('multi')}
+          >我的多智能体{s.multi.enabled ? '（已开启）' : ''}</button>
+        </div>
+        <p className="mp-intro">
+          每位队员在自己电脑上开多智能体（主+两副，各选各的模型），
+          所用模型会显示在上面的成员资料里；密钥不出本机。
+        </p>
+
+        </section>
+              </>)}
+              {teamDrawer === 'mirror' && (<>
+        <section className="team-mod">
+        {team.role === 'captain' && (
+          <>
+            <h2 className="team-mod-t">工作区镜像</h2>
+            <p className="mp-intro">
+              {snapshot
+                ? `上次发布 ${new Date(snapshot.at).toLocaleTimeString('zh-CN')} · ${snapshot.sessions.length} 个对话。之后自动更新发布，成员实时可见。`
+                : '还没发布镜像：进房后会自动发布，成员能看到你的对话与记忆。'}
+            </p>
+            <h2 className="team-mod-t team-mod-sub">队员工作区（只读）</h2>
+            {Object.keys(collab.memberSnapshots).length === 0 && (
+              <p className="mp-intro">
+                还没有队员发布工作区。队员进房后会自动发布，
+                你能在这里只读查看他们的对话。
+              </p>
+            )}
+            {Object.entries(collab.memberSnapshots).map(([mid, snap]) => (
+              <div key={mid}>
+                <button
+                  className="btn-line" style={{ marginBottom: 8 }}
+                  onClick={() => setOpenMemberSnap(
+                    openMemberSnap === mid ? null : mid)}
+                >{nameOf(mid)} 的工作区
+                  （{snap.sessions.length} 个对话 ·{' '}
+                  {new Date(snap.at).toLocaleTimeString('zh-CN')} 发布）
+                  {openMemberSnap === mid ? ' 收起' : ' 查看'}</button>
+                {openMemberSnap === mid
+                  && renderSnapSessions(
+                    snap, nameOf(mid), false)}
+              </div>
+            ))}
+          </>
+        )}
+
+        {team.role === 'member' && (
+          <>
+            <h2 className="team-mod-t">
+              队长工作区镜像{snapshot
+                ? `（${snapshot.sessions.length} 个对话 · ${new Date(snapshot.at).toLocaleTimeString('zh-CN')} 发布）`
+                : ''}
+            </h2>
+            {!snapshot && (
+              <p className="mp-intro">
+                队长还没发布镜像。队长发布后这里实时出现。
+              </p>
+            )}
+            {snapshot && snapshot.sessions.length === 0 && (
+              <p className="mp-intro">队长镜像里还没有对话。</p>
+            )}
+            {snapshot && renderSnapSessions(snapshot, '队长', true)}
+            <p className="mp-intro" style={{ marginTop: 10 }}>
+              你的工作区会自动发布，队长能只读查看你的对话进度。
+            </p>
+          </>
+        )}
+
+        </section>
+
+              </>)}
+              {teamDrawer === 'flow' && (<>
+        <section className="team-mod">
+        <h2 className="team-mod-t">协作流程（队长可看全队动态）</h2>
+        <div className="team-flow">
+          {flow.length === 0 && <p className="mp-intro">暂无动态</p>}
+          {flow.map((ev) => (
+            <p key={ev.seq} className="mp-intro" style={{ margin: '2px 0' }}>
+              {ev.at ? new Date(ev.at).toLocaleTimeString('zh-CN') : ''}
+              {' '}{nameOf(ev.memberId || '')}
+              {' · '}{{ join: '进房', chat: '聊天', task: '分派任务',
+                subtask: '建子任务', 'task-status': '更新任务状态',
+                ready: '准备状态', dissolve: '解散房间', reopen: '重新开房',
+                takeover: '接管任务', reassign: '改派任务', kick: '移出队员', unban: '解除移出', announce: '发公告',
+                snapshot: '发布镜像', 'member-snapshot': '发布工作区',
+                profile: '更新资料/模型', transfer: '转让队长',
+                'room-code': '改房间码', 'skill-scope': '设置 Skill 作用域',
+                'transfer-accept': '接任队长', 'model-assign': '为队友选模型' }[ev.type] ?? ev.type}
+            </p>
+          ))}
+        </div>
+        </section>
+              </>)}
+            </aside>
+          </div>
+        )}
         <p className="mp-intro team-sync-line">
           上次同步 {new Date(team.updatedAt).toLocaleTimeString('zh-CN')} ·
           房间保存在队长机本地，队长重启软件后自动恢复、邀请码不变。
@@ -4175,6 +4567,7 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
     <div>
       {pageHead}
       {overlays}
+      {invitesBlock}
       <div className="team-stats lobby" aria-label="组队说明">
         <div className="team-stat"><b>五排</b><span>队长 + 4 名队员</span></div>
         <div className="team-stat"><b>房间码</b><span>只填房间码也能找房进房</span></div>

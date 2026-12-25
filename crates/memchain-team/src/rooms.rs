@@ -960,8 +960,9 @@ fn prune_superseded_snapshots(events: &mut Vec<TeamEvent>) {
                     }
                 }
             }
-            "\"skill-scope\"" => {
-                // 队长给每名队员定的 Skill/MCP 作用域：每
+            "\"skill-scope\"" | "\"model-assign\"" => {
+                // 队长给每名队员定的 Skill/MCP 作用域/指定
+                // 模型：每
                 // 目标成员只留最新一条（前端 merge 同口径），
                 // 反复改作用域不灌窗口；非队长发的归约忽略，
                 // 直接剪。目标取 payload.memberId（trim 口径
@@ -981,10 +982,11 @@ fn prune_superseded_snapshots(events: &mut Vec<TeamEvent>) {
                                 .map(|x| x.trim().to_string())
                         })
                         .unwrap_or_default();
-                    if skill_scope_seen.contains(&target) {
+                    let seen_key = format!("{kind}:{target}");
+                    if skill_scope_seen.contains(&seen_key) {
                         keep[i] = false;
                     } else {
-                        skill_scope_seen.push(target);
+                        skill_scope_seen.push(seen_key);
                     }
                 }
             }
@@ -1895,6 +1897,34 @@ mod tests {
                 "{\"memberId\":\"m2\",\"skills\":[\"c\"]}"
             ],
             "每目标最新作用域保留，旧份与伪造剪掉"
+        );
+        // model-assign 同口径：每目标只留队长最新一条
+        for (member, payload) in [
+            ("captain", "{\"memberId\":\"m1\",\"model\":\"a / x\"}"),
+            ("captain", "{\"memberId\":\"m1\",\"model\":\"b / y\"}"),
+            ("m1", "{\"memberId\":\"m1\",\"model\":\"evil / z\"}"),
+        ] {
+            rooms
+                .push(
+                    &code,
+                    "\"model-assign\"".into(),
+                    Some(format!("\"{member}\"")),
+                    Some(payload.into()),
+                    1_600,
+                )
+                .unwrap();
+        }
+        let out = rooms.pull(&code, 0.0).unwrap();
+        let assigns: Vec<_> = out
+            .events
+            .iter()
+            .filter(|e| e.kind_json == "\"model-assign\"")
+            .filter_map(|e| e.payload_json.as_deref())
+            .collect();
+        assert_eq!(
+            assigns,
+            ["{\"memberId\":\"m1\",\"model\":\"b / y\"}"],
+            "每目标最新指定模型保留，旧份与伪造剪掉"
         );
     }
 }

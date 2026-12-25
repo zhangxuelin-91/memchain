@@ -15,6 +15,7 @@ import type {
 } from '../lib/types';
 import { DEFAULT_PREFS } from '../lib/types';
 import { scrubVerbatimText } from '../lib/paths';
+import { checkMove, type MovePosition } from '../lib/sessionTree';
 import { roleById, sanitizeDomains } from '../lib/domains';
 import { isProjectDemand } from '../lib/goalPlan';
 import { askNotifyPermission, notifyDone } from '../lib/notify';
@@ -282,6 +283,14 @@ export interface AppState {
   removeSession: (id: string) => Promise<boolean>;
   /** 新建子对话（继承父会话记忆语义，parent 落库） */
   newChildSession: (parentId: string) => Promise<void>;
+  /**
+   * 左栏拖拽调层级（同级规则见 lib/sessionTree）：本地先校验
+   * 给即时原因，后端 patch 再校验落 parentId/order 并回全量；
+   * 成功 true，失败已 toast 原因并回 false（本地不假改）。
+   */
+  moveSession: (
+    id: string, targetId: string | null, position: MovePosition,
+  ) => Promise<boolean>;
   setWorkPath: (id: string, workPath: string) => Promise<void>;
   setScope: (id: string, kind: 'mcp' | 'skills', names: string[]) => void;
   setPref: <K extends keyof AppPrefs>(key: K, value: AppPrefs[K]) => void;
@@ -1383,6 +1392,63 @@ export const useAppStore = create<AppState>()((set, get) => {
       } catch (e) {
         showNotice(`新建子对话失败：${errText(e)}`);
       } finally { inflight.delete('newChild'); }
+    },
+
+    moveSession: async (id, targetId, position) => {
+      if (get().conn !== 'online') {
+        showNotice('本地服务未连接，拖动调层级需要先连上 sidecar。');
+        return false;
+      }
+      const check = checkMove(get().sessions, id, targetId, position);
+      if (!check.ok) { showNotice(check.reason); return false; }
+      if (inflight.has('moveSession')) return false;
+      inflight.add('moveSession');
+      try {
+        const rows = await api.moveSession(
+          id, { targetId, position },
+          { parentId: check.parentId, order: check.order });
+        // 后端回全量（parent/sortOrder 已重编号）：保留已加载
+        // 会话的消息/节点，只换元信息与顺序（同 refreshSessions）
+        const prev = new Map(get().sessions.map((x) => [x.id, x]));
+        set({
+          sessions: rows.map((r) => {
+            const old = prev.get(r.id);
+            return old?.loaded
+              ? { ...r, messages: old.messages, nodes: old.nodes, loaded: true }
+              : r;
+          }),
+        });
+        // 拖成子对话/换父后展开新父链，免得拖完被折叠藏住
+        if (check.parentId) {
+          try {
+            const collapsed = lsJson<string[]>(LS.collapsed) ?? [];
+            const byId = new Map(rows.map((x) => [x.id, x]));
+            const drop = new Set<string>();
+            let cur: string | null = check.parentId;
+            while (cur && !drop.has(cur)) {
+              drop.add(cur);
+              cur = byId.get(cur)?.parent ?? null;
+            }
+            if (collapsed.some((x) => drop.has(x))) {
+              lsSet(LS.collapsed, JSON.stringify(
+                collapsed.filter((x) => !drop.has(x))));
+              window.dispatchEvent(new Event('memchain:collapsed-changed'));
+            }
+          } catch { /* 折叠状态存不了不挡主链路 */ }
+        }
+        const targetTitle = targetId
+          ? get().sessions.find((x) => x.id === targetId)?.title : '';
+        showNotice(position === 'child'
+          ? `已拖成「${targetTitle || '未命名对话'}」的子对话`
+          : position === 'root' ? '已升为顶层对话'
+          : position === 'up' ? '已升一级'
+          : '已按同级顺序排好');
+        return true;
+      } catch (e) {
+        showNotice(`拖动没保存：${errText(e)}`);
+        void get().refreshSessions().catch(() => {});
+        return false;
+      } finally { inflight.delete('moveSession'); }
     },
 
     setWorkPath: async (id, rawWorkPath) => {

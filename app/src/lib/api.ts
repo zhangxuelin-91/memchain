@@ -10,6 +10,7 @@ import type {
   TaskFire, TaskItem, TeamDiscoverPeer, TeamEvent, TeamInvite,
 } from './types';
 import { scrubVerbatimText } from './paths';
+import type { MovePosition } from './sessionTree';
 import { isValidTeamCode, normalizeCaptainUrl, normalizeTeamCode } from './teamCollab';
 
 export class ApiError extends Error {
@@ -341,6 +342,7 @@ export function toSession(row: Row): Session {
     workPath: scrubVerbatimText(str(row.work_path ?? row.workPath)),
     created: num(row.created),
     updated: num(row.updated),
+    sortOrder: num(row.sortOrder ?? row.order ?? row.sort_order),
     messages: [],
     nodes: [],
     loaded: false,
@@ -451,6 +453,31 @@ export async function patchSession(
   await api(`/api/sessions/${encodeURIComponent(id)}`, {
     method: 'PATCH', body: JSON.stringify(body),
   });
+}
+
+/**
+ * 拖拽调层级：PATCH 带 move{targetId,position} + 前端按同级
+ * 规则算出的预期 parentId/order，后端同规则校验后落库并回
+ * 全量会话（parent/sortOrder 已重编号）；校验不过抛中文原因。
+ */
+export async function moveSession(
+  id: string,
+  move: { targetId: string | null; position: MovePosition },
+  expect: { parentId: string | null; order: number },
+): Promise<Session[]> {
+  const d = await api<{ sessions: Row[] }>(
+    `/api/sessions/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify({
+        move: {
+          targetId: move.targetId ?? undefined,
+          position: move.position,
+        },
+        parentId: expect.parentId,
+        order: expect.order,
+      }),
+    });
+  return (d.sessions ?? []).map(toSession);
 }
 
 export async function deleteSession(id: string): Promise<void> {

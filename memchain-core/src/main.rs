@@ -1095,7 +1095,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use memchain_memory::{norm_text, split_sentences, tokenize};
-use memchain_storage::{Mistake as StoreMistake, Node as StoreNode, Session, SessionPatch, Store};
+use memchain_storage::{
+    Mistake as StoreMistake, MovePosition, Node as StoreNode, Session, SessionPatch, Store,
+};
 
 // ---------- 数据路由 op 第三批：账号/团队/共享/任务/MCP ----------
 //
@@ -1262,6 +1264,9 @@ fn session_to_json(s: &Session) -> Json {
         ("work_path".into(), Json::Str(s.work_path.clone())),
         ("created".into(), Json::Num(s.created.to_string())),
         ("updated".into(), Json::Num(s.updated.to_string())),
+        // 同级拖拽排序号：sortOrder 为正名，order 为别名同值
+        ("sortOrder".into(), Json::Num(s.sort_order.to_string())),
+        ("order".into(), Json::Num(s.sort_order.to_string())),
     ])
 }
 
@@ -1462,7 +1467,7 @@ fn handle_sessions_create(req: &Json) -> Json {
         let s = Session {
             id: body_str_or(&b, "id", &gen_id("s")),
             title: body_str_or(&b, "title", "新对话"),
-            parent: match b.get("parent") {
+            parent: match b.get("parent").or_else(|| b.get("parentId")) {
                 Some(v) if truthy(v) => Some(js_string(v)),
                 _ => None,
             },
@@ -1472,6 +1477,13 @@ fn handle_sessions_create(req: &Json) -> Json {
             work_path: body_str_or(&b, "workPath", ""),
             created: now,
             updated: now,
+            sort_order: b
+                .get("sortOrder")
+                .or_else(|| b.get("order"))
+                .and_then(|v| v.as_f64())
+                .filter(|n| n.is_finite())
+                .map(|n| n as i64)
+                .unwrap_or(0),
         };
         match store.upsert_session(&s) {
             // 原路由回构造对象而非落库行（冲突更新时亦然），保持不变
@@ -1498,6 +1510,79 @@ fn handle_sessions_patch(req: &Json) -> Json {
             Some(v @ Json::Num(_)) => Some(truthy(v)),
             _ => None,
         };
+        // ---- 拖拽调层级：body.move{targetId,position} + 预期
+        // parentId/order。后端按同级规则校验（storage move_session
+        // 单事务），不许只写 parentId/order 绕过同级/防环校验。
+        let move_obj = b.get("move").filter(|v| matches!(v, Json::Obj(_)));
+        let has_parent_field =
+            b.get("parentId").is_some() || b.get("parent").is_some();
+        let has_order_field =
+            b.get("order").is_some() || b.get("sortOrder").is_some();
+        if move_obj.is_none() && (has_parent_field || has_order_field) {
+            return err_status(
+                400,
+                "调层级要带 move{targetId,position}，后端按同级规则校验后再落 parentId/order",
+            );
+        }
+        if let Some(mv) = move_obj {
+            let position = match mv
+                .get("position")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+            {
+                "before" => MovePosition::Before,
+                "after" => MovePosition::After,
+                "child" => MovePosition::Child,
+                "root" => MovePosition::Root,
+                "up" => MovePosition::Up,
+                _ => {
+                    return err_status(
+                        400,
+                        "move.position 只认 before/after/child/root/up",
+                    )
+                }
+            };
+            let target_id = mv
+                .get("targetId")
+                .filter(|v| truthy(v))
+                .map(|v| js_string(v));
+            // 预期 parentId：字段在场才校验（null/空串 = 顶层）
+            let expect_parent: Option<Option<String>> = if has_parent_field {
+                Some(
+                    b.get("parentId")
+                        .or_else(|| b.get("parent"))
+                        .filter(|v| truthy(v))
+                        .map(|v| js_string(v)),
+                )
+            } else {
+                None
+            };
+            let expect_order = b
+                .get("order")
+                .or_else(|| b.get("sortOrder"))
+                .and_then(|v| v.as_f64())
+                .filter(|n| n.is_finite())
+                .map(|n| n as i64);
+            return match store.move_session(
+                &id,
+                target_id.as_deref(),
+                position,
+                expect_parent
+                    .as_ref()
+                    .map(|p| p.as_ref().map(|s| s.as_str())),
+                expect_order,
+                memchain_storage::now_ms(),
+            ) {
+                Ok(rows) => ok(vec![(
+                    "sessions".into(),
+                    Json::Arr(rows.iter().map(session_to_json).collect()),
+                )]),
+                Err(memchain_storage::Error::Invalid(msg)) => {
+                    err_status(400, msg)
+                }
+                Err(e) => store_err(e),
+            };
+        }
         let patch = SessionPatch {
             title: str_field("title"),
             pinned: bool_field("pinned"),
@@ -3244,6 +3329,12 @@ fn handle_state_put(req: &Json) -> Json {
                 work_path: body_str_or(s, "workPath", ""),
                 created,
                 updated: state_num(s.get("updated")).unwrap_or(now),
+                // 镜像带 sortOrder/order 才认；冲突更新不覆盖库里
+                // 已排好的顺序（sync_frontend_state 口径）
+                sort_order: state_num(
+                    s.get("sortOrder").or_else(|| s.get("order")),
+                )
+                .unwrap_or(0),
             };
             let msg_base = state_num(s.get("created")).unwrap_or(now);
             let messages = match s.get("messages") {
@@ -7588,6 +7679,53 @@ mod tests {
         assert_eq!(s1.get("work_path").unwrap().as_str().unwrap(), "D:/work");
         assert_eq!(s1.get("goal").unwrap().as_str().unwrap(), "联调");
 
+        // 拖拽调层级 patch：同级成子落 parentId/order 并回全量；
+        // 异级/直写 parentId 绕校验一律 400 且不改库
+        for (id, parent) in [("mv-a", ""), ("mv-b", ""), ("mv-a1", "mv-a")] {
+            let body = if parent.is_empty() {
+                format!(r#""op":"sessions.create","body":{{"id":"{id}","title":"{id}"}}"#)
+            } else {
+                format!(
+                    r#""op":"sessions.create","body":{{"id":"{id}","title":"{id}","parent":"{parent}"}}"#
+                )
+            };
+            assert!(is_ok(&call(body)), "{id} 建会话");
+        }
+        let v = call(
+            r#""op":"sessions.patch","id":"mv-b","body":{"move":{"targetId":"mv-a","position":"child"},"parentId":"mv-a","order":1}"#
+                .into(),
+        );
+        assert!(is_ok(&v), "同级成子：{v:?}");
+        let mv_b = v
+            .get("sessions")
+            .unwrap()
+            .as_arr()
+            .unwrap()
+            .iter()
+            .find(|x| x.get("id").unwrap().as_str() == Some("mv-b"))
+            .unwrap()
+            .clone();
+        assert_eq!(mv_b.get("parent").unwrap().as_str().unwrap(), "mv-a");
+        assert_eq!(mv_b.get("sortOrder"), Some(&Json::Num("1".into())));
+        assert_eq!(mv_b.get("order"), Some(&Json::Num("1".into())));
+        // mv-a（顶层）拖到 mv-a1（一级）中间：异级 400
+        let v = call(
+            r#""op":"sessions.patch","id":"mv-a","body":{"move":{"targetId":"mv-a1","position":"child"},"parentId":"mv-a1","order":0}"#
+                .into(),
+        );
+        assert_eq!(v.get("status"), Some(&Json::Num("400".into())), "{v:?}");
+        // 只写 parentId 想绕过同级校验：400
+        let v = call(
+            r#""op":"sessions.patch","id":"mv-a","body":{"parentId":"mv-a1"}"#.into(),
+        );
+        assert_eq!(v.get("status"), Some(&Json::Num("400".into())), "{v:?}");
+        // 一级子对话拖根区升顶层
+        let v = call(
+            r#""op":"sessions.patch","id":"mv-b","body":{"move":{"position":"root"},"parentId":null}"#
+                .into(),
+        );
+        assert!(is_ok(&v), "升顶层：{v:?}");
+
         // 消息：空消息 400、追加后按序读回且只带四字段
         let v = call(r#""op":"messages.post","sessionId":"s1","body":{"text":""}"#.into());
         assert!(!is_ok(&v));
@@ -9885,6 +10023,13 @@ mod tests {
             r#""op":"team.push","body":{{"code":"ROOM-2","type":"skill-scope","memberId":"captain","payload":{{"scope":["{big}"]}}}}"#
         ));
         assert_eq!(status(&v), "403", "超 64KB skill-scope 拒");
+        // model-assign 队长专属：远程成员伪造拒、本地队长可推
+        let v = call(format!(
+            r#""op":"team.push","body":{{"code":"ROOM-2","type":"model-assign","memberId":"m1","teamRemote":true,"memberToken":"{m1_token}","payload":{{"memberId":"m1","model":"ds / chat"}}}}"#
+        ));
+        assert_eq!(status(&v), "403", "远程 model-assign 拒: {v:?}");
+        let v = call(r#""op":"team.push","body":{"code":"ROOM-2","type":"model-assign","memberId":"captain","payload":{"memberId":"m1","model":"ds / chat"}}"#.into());
+        assert!(is_ok(&v), "本地队长 model-assign 放行: {v:?}");
 
         // 落盘含 prevCode/prevUntil + team-room 指针已同步新码
         let store = Store::open(&db).unwrap();

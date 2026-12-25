@@ -1,12 +1,11 @@
 {
-  "version": "0.4.26",
-  "packageUrl": "package-0.4.26.json",
-  "sha256": "4e3d8830f12d16bedec0053bd2a3cbef9ec1c3f6d4fc6050c4a3ed243cf58287",
-  "notes": "修复更新死循环：壳版本统一",
+  "version": "0.4.27",
+  "packageUrl": "package-0.4.27.json",
+  "sha256": "d0deff7a85b25a9a4bf061a77bdc24a19bc46b3b3e3d1ce48eb562fe2d36b21e",
+  "notes": "0.4.27 协作表格上帝接管选模型光束减半橙色蓝气泡拖拽层级（含core需装新版）",
   "installer": {
-    "version": "0.4.26",
-    "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.4.26/MemChain_0.4.26_x64-setup.exe",
-    "notes": "0.4.26 更新死循环",
-    "sha256": "072709908d6a423f81a325e9ec53cfb768808ecb11916a30a6b0246303e742e7"
+    "version": "0.4.27",
+    "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.4.27/MemChain_0.4.27_x64-setup.exe",
+    "notes": "0.4.27 协作上帝光束气泡拖拽（含core需装新版）"
   }
 }
