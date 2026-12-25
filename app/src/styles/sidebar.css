@@ -176,8 +176,6 @@ html[data-rail="1"] .resize-h-l{display:none}
  * 浮起一行跟随光标（Portal 到 body 防磨砂祖先困住 fixed），
  * 行间插入线带缩进=落入层级、两端圆点；右拖同级行高亮成
  * 子对话，左拖插入线缩进一级升层；无底部大投放区。 */
-.sess-drag-hint{font-size:10.5px;font-weight:600;letter-spacing:0;
-  color:var(--muted);text-transform:none}
 .sess-list{position:relative}
 .sessrow{cursor:grab;user-select:none;-webkit-user-select:none;
   touch-action:pan-y}

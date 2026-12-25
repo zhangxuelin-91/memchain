@@ -944,9 +944,7 @@ export default function Sidebar({
         <button className="new-btn" id="newBtn" title="新建对话" aria-label="新建对话" onClick={onNew}>
           ＋ <span>新建对话</span>
         </button>
-        <div className="sec-title">对话 <span>{total || ''}</span>
-          <span className="sess-drag-hint">拖动排序 · 右拖成子对话 · 左拖升一级</span>
-        </div>
+        <div className="sec-title">对话 <span>{total || ''}</span></div>
         {/* Avery 2026-12-23：多选浮条去掉，共享走 Ctrl+G/右键 */}
         <div id="sessList" className="sess-list" ref={listRef}>
           {rows.length === 0 && (

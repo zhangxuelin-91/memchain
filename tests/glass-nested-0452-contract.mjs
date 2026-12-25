@@ -1,0 +1,16 @@
+import {readFileSync} from 'fs';
+const g=readFileSync('app/src/styles/glass.css','utf8');
+let pass=0,fail=0;const ok=(n,c)=>c?pass++:(fail++,console.log('FAIL',n));
+const seg=g.slice(g.indexOf('0.4.48 全覆盖高斯半透'));
+ok('content light alpha lowered',seg.includes('background-color:rgba(248,250,252,.30)!important'));
+ok('content dark alpha lowered lighter',seg.includes('background-color:rgba(64,64,64,.26)!important'));
+ok('missing leaves in content list',seg.includes('.multi-summary span,.multi-presets button,.src-badge,.cat-chip,.mp-item,.ts-hit,.dsh-row,.team-god-node,.deliver-ic,.node .card{'));
+ok('missing leaves dark list',seg.includes('html[data-theme="dark"] .node .card{'));
+ok('modal inner thin tint no backdrop',seg.includes('.modal :is(.multi-agent,.multi-node,.set-row,.mp-card,.pill,.btn-line,')&&seg.includes('background-color:rgba(255,255,255,.055)!important'));
+ok('menu rows transparent',seg.includes('.plug-add-menu button,.perm-menu button,\n.mc-select-menu .mc-opt')&&seg.includes('background-color:transparent!important;'));
+ok('menu hover translucent not solid',seg.includes('.plug-add-menu button:hover')&&seg.includes('background-color:rgba(255,255,255,.10)!important'));
+ok('no spotlight/glow back',!seg.includes('circle at var(--spot-x')&&!seg.includes('translate(var(--mag-x'));
+const sb=readFileSync('app/src/components/Sidebar.tsx','utf8');
+ok('drag hint text removed',!sb.includes('sess-drag-hint')&&!sb.includes('拖动排序 · 右拖成子对话 · 左拖升一级'));
+ok('semantic anchored to right rail bottom',seg.includes('#right{position:relative}')&&seg.includes('#tabMemory{flex:1 1 auto;min-height:0;'));
+console.log(`${pass} passed, ${fail} failed`);process.exit(fail?1:0);

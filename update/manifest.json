@@ -1,8 +1,8 @@
 {
-  "version": "0.4.51",
-  "packageUrl": "package-0.4.51.json",
-  "sha256": "d3314a85ec8e929dc9f8cd63eaf24326a8f9847bf682944f12bbf46bb9a13109",
-  "notes": "界面统一液态高斯半透：容器透明只叶子玻璃，右下语义框真透底",
+  "version": "0.4.52",
+  "packageUrl": "package-0.4.52.json",
+  "sha256": "8fe52cffe6680140b558fff64dcbce061419ab3ed31f532d1e8817329152e41f",
+  "notes": "组件半透高斯补齐：嵌套去叠透、菜单行透、语义框悬浮贴底、去拖动提示文字",
   "installer": {
     "version": "0.4.31",
     "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.4.31/MemChain_0.4.31_x64-setup.exe",

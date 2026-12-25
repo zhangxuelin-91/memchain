@@ -9,7 +9,7 @@ ok('plug nav leaf glass',g.includes('.mc-card,.plug-nav button,.plug-status'));
 ok('plug nav selected blue tint not solid',g.includes('html[data-theme] .plug-nav button.on{background-color:rgba(10,132,255,.20)!important'));
 ok('plug add translucent blue',sp.includes('background:rgba(10,132,255,.22);color:var(--ink)'));
 ok('strong alpha lowered',g.includes('background-color:rgba(38,38,38,.40)!important'));
-ok('content alpha lowered',g.includes('background-color:rgba(56,56,56,.32)!important'));
+ok('content alpha lowered',g.includes('background-color:rgba(64,64,64,.26)!important'));
 ok('semantic inset floating',g.includes('#tabMemory .graph-composer{position:absolute!important;left:10px;right:10px;'));
 ok('semantic dark liquid alpha',g.includes('background-color:rgba(38,38,38,.30)!important'));
 ok('semantic gaussian 36',g.includes('backdrop-filter:blur(36px) saturate(2.1)'));
