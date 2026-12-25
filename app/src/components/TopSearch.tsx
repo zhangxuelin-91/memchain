@@ -4,7 +4,8 @@
 // 地址栏。填对话 id 可只搜某个对话：下拉里有 id 输入框，也支持
 // 在搜索框写「id:<对话id> 关键词」。结果点击跳到该对话并选中
 // 记忆节点。Ctrl+K 打开/聚焦，Esc 收起，↑↓+Enter 键盘选。
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import * as api from '../lib/api';
 import type { Session } from '../lib/types';
 import { IconClose, IconSearch } from './icons';
@@ -27,6 +28,8 @@ export default function TopSearch({ sessions, activeId, online, onOpen }: {
   const [cursor, setCursor] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
   const rootRef = useRef<HTMLDivElement>(null);
+  const dropRef = useRef<HTMLDivElement>(null);
+  const [dropPos, setDropPos] = useState<{ top: number; right: number } | null>(null);
   const seqRef = useRef(0);
 
   // 「id:xxx 关键词」语法：id 部分即时剥离成作用域
@@ -99,10 +102,26 @@ export default function TopSearch({ sessions, activeId, online, onOpen }: {
   useEffect(() => {
     if (!open) return;
     const onDown = (e: MouseEvent) => {
-      if (!rootRef.current?.contains(e.target as Node)) setOpen(false);
+      const t = e.target as Node;
+      if (!rootRef.current?.contains(t) && !dropRef.current?.contains(t)) setOpen(false);
     };
     document.addEventListener('mousedown', onDown);
     return () => document.removeEventListener('mousedown', onDown);
+  }, [open]);
+
+  // 预览面板 Portal 到 body（0.4.56 Avery 截图 image-77420d35：
+  // 面板原在 header 内，header 的 backdrop-filter 成 backdrop
+  // root，面板 blur 只糊顶栏平灰、下层文字锐利透上来=没高斯；
+  // 脱离后真高斯糊下层。右端锚定搜索框，展开动画中右缘稳定。
+  useLayoutEffect(() => {
+    if (!open) { setDropPos(null); return; }
+    const place = () => {
+      const r = rootRef.current?.getBoundingClientRect();
+      if (r) setDropPos({ top: r.bottom + 8, right: Math.max(8, window.innerWidth - r.right) });
+    };
+    place();
+    window.addEventListener('resize', place);
+    return () => window.removeEventListener('resize', place);
   }, [open]);
 
   const close = () => { setOpen(false); inputRef.current?.blur(); };
@@ -148,7 +167,9 @@ export default function TopSearch({ sessions, activeId, online, onOpen }: {
             <button className="ts-x" aria-label="收起搜索"
               onClick={close}>{IconClose}</button>
           </div>
-          <div className="ts-drop" role="listbox" aria-label="搜索结果">
+          {dropPos && createPortal(
+          <div ref={dropRef} className="ts-drop ts-drop-portal" role="listbox" aria-label="搜索结果"
+            style={{ top: dropPos.top, right: dropPos.right }}>
             <div className="ts-scope">
               {([['all', '全部对话'], ['current', '当前对话'], ['id', '指定对话 id']] as [Scope, string][])
                 .map(([id, label]) => (
@@ -236,7 +257,7 @@ export default function TopSearch({ sessions, activeId, online, onOpen }: {
             <div className="ts-foot">
               <span>↑↓ 选择 · Enter 打开 · Esc 收起</span>
             </div>
-          </div>
+          </div>, document.body)}
         </>
       ) : (
         <button

@@ -7,6 +7,7 @@
 // Skill：扫描本机目录 + 按路径导入，实时搜索；只读检测，不假装已启用。
 // MCP：可视化配置持久化 + 真启动握手测试；env 打码值保存时不回写。
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import * as api from '../lib/api';
 import { scrubVerbatimText } from '../lib/paths';
 import { packFilesToTgz } from '../lib/pluginBundle';
@@ -45,6 +46,19 @@ export default function PluginsPanel({ page = false }: { page?: boolean }) {
   const [tab, setTab] = useState<Tab>(page ? 'builtin' : 'plugins');
   const [signal, setSignal] = useState<PageSignal>({ nonce: 0, kind: 'refresh' });
   const [addMenu, setAddMenu] = useState(false);
+  // 0.4.55 Avery：添加菜单太窄且不是高斯。病根：菜单在
+  // plug-head（backdrop-filter 玻璃）内，祖先成 backdrop root，
+  // 菜单 blur 只糊页头平灰、下层文字锐利透上来。改 Portal 到
+  // body 固定定位（同 McSelect），真高斯糊下层内容；宽 340。
+  const addWrapRef = useRef<HTMLDivElement>(null);
+  const [addPos, setAddPos] = useState<{ top: number; right: number } | null>(null);
+  const toggleAddMenu = () => {
+    if (!addMenu) {
+      const r = addWrapRef.current?.getBoundingClientRect();
+      if (r) setAddPos({ top: r.bottom + 6, right: Math.max(12, innerWidth - r.right) });
+    }
+    setAddMenu((v) => !v);
+  };
   const fire = (kind: PageSignal['kind'], mode?: AddMode) => {
     if (kind !== 'refresh') setTab('plugins'); setAddMenu(false);
     setSignal((v) => ({ nonce: v.nonce + 1, kind, mode }));
@@ -52,12 +66,15 @@ export default function PluginsPanel({ page = false }: { page?: boolean }) {
   useEffect(() => {
     if (!addMenu) return;
     const onDown = (e: PointerEvent) => {
-      if (!(e.target as Element).closest('.plug-add-wrap')) setAddMenu(false);
+      if (!(e.target as Element).closest('.plug-add-wrap,.plug-add-menu')) setAddMenu(false);
     };
     const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') setAddMenu(false); };
+    const onScroll = () => setAddMenu(false);
     document.addEventListener('pointerdown', onDown);
     document.addEventListener('keydown', onKey);
-    return () => { document.removeEventListener('pointerdown', onDown); document.removeEventListener('keydown', onKey); };
+    addEventListener('resize', onScroll);
+    document.addEventListener('scroll', onScroll, true);
+    return () => { document.removeEventListener('pointerdown', onDown); document.removeEventListener('keydown', onKey); removeEventListener('resize', onScroll); document.removeEventListener('scroll', onScroll, true); };
   }, [addMenu]);
   // 0.3.95 插件页分区：一级导航一次只看一区（内置功能/外部插件/
   // Skill/MCP），不再内置+开关+已安装三段长堆、两层页签叠着看。
@@ -103,15 +120,16 @@ export default function PluginsPanel({ page = false }: { page?: boolean }) {
             <button className="plug-refresh" onClick={() => fire('refresh')}>
               {IconRefresh}刷新
             </button>
-            <div className="plug-add-wrap">
+            <div className="plug-add-wrap" ref={addWrapRef}>
               <button className="plug-add" onClick={() => fire('add', 'npm')}>
                 ＋ 添加插件
               </button>
               <button className="plug-add-chev" aria-label="选择添加方式"
                 aria-expanded={addMenu}
-                onClick={() => setAddMenu((v) => !v)}>{IconChevronD}</button>
-              {addMenu && (
-                <div className="plug-add-menu" role="menu">
+                onClick={toggleAddMenu}>{IconChevronD}</button>
+              {addMenu && addPos && createPortal(
+                <div className="plug-add-menu" role="menu"
+                  style={{ top: addPos.top, right: addPos.right }}>
                   {([['npm', 'npm 包', '真下载并校验完整性'],
                     ['git', 'GitHub 仓库', 'owner/repo，可带分支/子目录'],
                     ['local', '本地文件夹', '含 package.json 与 cordis.patch.yml'],
@@ -127,8 +145,7 @@ export default function PluginsPanel({ page = false }: { page?: boolean }) {
                       从发现页安装<small>社区插件索引一键安装</small>
                     </button>
                   )}
-                </div>
-              )}
+                </div>, document.body)}
             </div>
           </div>
         </div>

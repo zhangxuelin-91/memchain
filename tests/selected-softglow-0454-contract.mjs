@@ -11,6 +11,6 @@ ok('switch droplet spring soft glow',g.includes('radial-gradient(circle at 34% 2
 ok('switch active stretch',g.includes('.switch:active::after,.dsh-switch:active::after{width:26px}'));
 ok('magnetic transform glow vars',seg.includes('transform:translate(var(--mag-x),var(--mag-y))')&&seg.includes('at var(--glow-x,50%) var(--glow-y,50%)'));
 ok('app delegation fine pointer reduced motion',a.includes("matchMedia('(pointer:fine)')")&&a.includes('prefers-reduced-motion: reduce')&&a.includes("requestAnimationFrame(apply)"));
-ok('magnetic capped small only',a.includes('r.width <= 220 && r.height <= 64')&&a.includes('(dx * 6)'));
-ok('ambient dreamy subtle',g.includes('rgba(196,181,253,.24)')&&g.includes('rgba(112,96,180,.13)'));
+ok('magnetic all sizes scaled 0455',a.includes('r.width <= 220 && r.height <= 64')&&a.includes('(dx * (small ? 9 : 7))'));
+ok('ambient dreamy subtle',g.includes('rgba(196,181,253,.24)')&&g.includes('rgba(112,96,180,.22)'));
 console.log(`${pass} passed, ${fail} failed`);process.exit(fail?1:0);

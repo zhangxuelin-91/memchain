@@ -546,9 +546,10 @@ export default function App() {
     }, 120);
     return () => clearInterval(iv);
   }, [s.loading]);
-  // 0.4.54 Avery：吸附+柔光梦幻动效（大肥鱼/济职社区同款）：
-  // 小控件向指针磁吸 ≤3px、柔光跟随指针，离开归零弹簧回弹；
-  // 大行只光跟随不位移。rAF 节流、细指针才启用、reduced-motion 关。
+  // 0.4.54 Avery：吸附+柔光梦幻动效（大肥鱼/济职社区同款）。
+  // 0.4.55 Avery：主界面卡片/行也要吸附到鼠标带光效，光更亮；
+  // 全部元素向指针磁吸（幅度按尺寸缩放）、柔光跟随，离开
+  // 归零弹簧回弹。rAF 节流、细指针才启用、reduced-motion 关。
   useEffect(() => {
     if (!matchMedia('(pointer:fine)').matches
       || matchMedia('(prefers-reduced-motion: reduce)').matches) return;
@@ -557,7 +558,10 @@ export default function App() {
       + '.tabs button,.team-tabs button,.plug-tabs button,.ts-chip,'
       + '.tagchip,.cfg-btn,.deliver-open,.switch,.dsh-switch,.mp-seg-btn,'
       + '.mp-opt,.sessrow,.plug-nav button,.set-nav button,.preset-card,'
-      + '.role-card,.ask-opt,.mc-opt';
+      + '.role-card,.ask-opt,.mc-opt,.node .card,.plug-row,.plug-card,'
+      + '.team-slot,.team-info-card,.deliver-card,.msg .body,.set-row,'
+      + '.hub-row,.file-row,.task-item,.traj-row,.multi-agent,'
+      + '.ctxmenu button,.plug-add-menu button,.model-pop button';
     let cur: HTMLElement | null = null;
     let raf = 0;
     let last: PointerEvent | null = null;
@@ -581,8 +585,8 @@ export default function App() {
       el.style.setProperty('--glow-x', `${((dx + 0.5) * 100).toFixed(1)}%`);
       el.style.setProperty('--glow-y', `${((dy + 0.5) * 100).toFixed(1)}%`);
       const small = r.width <= 220 && r.height <= 64;
-      el.style.setProperty('--mag-x', small ? `${(dx * 6).toFixed(2)}px` : '0px');
-      el.style.setProperty('--mag-y', small ? `${(dy * 5).toFixed(2)}px` : '0px');
+      el.style.setProperty('--mag-x', `${(dx * (small ? 9 : 7)).toFixed(2)}px`);
+      el.style.setProperty('--mag-y', `${(dy * (small ? 7 : 6)).toFixed(2)}px`);
     };
     const move = (e: PointerEvent) => {
       last = e;

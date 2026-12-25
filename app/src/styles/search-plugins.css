@@ -86,15 +86,19 @@
   -webkit-backdrop-filter:blur(20px) saturate(1.95);
   backdrop-filter:blur(20px) saturate(1.95);
   display:grid;place-items:center}
-.plug-add-menu{position:absolute;top:calc(100% + 6px);right:0;z-index:40;
-  width:230px;padding:6px;border:1px solid var(--line2);border-radius:14px;
+/* 0.4.55 Avery 截图 image-e52af6fb：菜单太窄、不是高斯。
+ * 230px 装不下说明文字（折行压字）；改 Portal 固定定位
+ * 脱离 plug-head 的 backdrop root（祖先 backdrop 让菜单
+ * blur 只糊页头平灰、下层文字锐利透上来），宽 340。 */
+.plug-add-menu{position:fixed;z-index:120;
+  width:min(340px,calc(100vw - 32px));padding:8px;border:1px solid var(--line2);border-radius:14px;
   background:color-mix(in srgb,var(--panel) 97%,transparent);
   -webkit-backdrop-filter:blur(18px) saturate(1.5);
   backdrop-filter:blur(18px) saturate(1.5);box-shadow:var(--shadow)}
 .plug-add-menu button{display:block;width:100%;text-align:left;
-  padding:9px 11px;border-radius:9px;font-size:13px;font-weight:600}
+  padding:11px 13px;line-height:1.45;border-radius:9px;font-size:13px;font-weight:600}
 .plug-add-menu button:hover{background:var(--hover)}
-.plug-add-menu small{display:block;margin-top:2px;font-size:11.5px;
+.plug-add-menu small{display:block;margin-top:3px;font-size:11.5px;line-height:1.5;
   font-weight:500;color:var(--muted)}
 .plug-sec{margin-bottom:34px}
 .plug-sec-head{display:flex;align-items:center;margin-bottom:8px}
