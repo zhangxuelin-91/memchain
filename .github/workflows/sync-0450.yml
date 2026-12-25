@@ -1,0 +1,34 @@
+name: sync-0450
+on:
+  push:
+    branches: [tmp-0.4.50]
+    paths: ['memchain-repo.zip']
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: tmp-0.4.50
+          fetch-depth: 0
+      - name: Unzip and sync to main
+        run: |
+          set -e
+          rm -rf /tmp/x && mkdir -p /tmp/x
+          unzip -q memchain-repo.zip -d /tmp/x
+          SRC=$(find /tmp/x -maxdepth 2 -name package.json -printf '%h\n' | head -1)
+          echo "SRC=$SRC"
+          ls "$SRC" | head -50
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git fetch origin main
+          git checkout -B main origin/main
+          rsync -a --delete --exclude '.git' --exclude 'memchain-repo.zip' "$SRC"/ ./
+          git add -A
+          git status --short | head -100
+          if git diff --cached --quiet; then echo "no changes"; exit 0; fi
+          git commit -m "0.4.50 去光影"
+          git push origin main
