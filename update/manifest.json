@@ -1,12 +1,11 @@
 {
-  "version": "0.4.22",
-  "packageUrl": "package-0.4.22.json",
-  "sha256": "98a3fbac7a39cf914681e9ae90825a0fdacedf2c0675fcb87a7d47575c5c6ef2",
-  "notes": "团队重构房间码找房右划邀请上帝视角+光束重做（含core需装新版）",
+  "version": "0.4.24",
+  "packageUrl": "package-0.4.24.json",
+  "sha256": "a732096e665e7345fca33ae02fe6ed97ebfd83aeed71c6df5c740cb88b7e024b",
+  "notes": "SLC光束Portal固定层不被左栏切",
   "installer": {
     "version": "0.4.22",
     "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.4.22/MemChain_0.4.22_x64-setup.exe",
-    "notes": "0.4.22 团队重构光束 安装包（Windows x64）",
-    "sha256": "32ce79c725f29c99f64745bc039507994a36b09b99b279e5d0956e0abc701358"
+    "notes": "0.4.22 团队重构+光束（含core需装新版）"
   }
 }

@@ -2,6 +2,7 @@
 // 无消息时脱敏空状态 hero（无演示内容）。流式回复逐字上屏并跟随滚动；
 // 用户上翻看历史时不强拉到底部。
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { type Message } from '../lib/types';
 import { Markdown } from '../lib/markdown';
 import {
@@ -644,6 +645,41 @@ export interface ChatViewProps {
 
 export default function ChatView({ messages, sessionId = null, busy, ctx, typing = false, onMessageAction, onAsk }: ChatViewProps) {
   const pct = (v: number) => `${Math.max(0, Math.min(1, v)) * 100}%`;
+  // SLC 光束 Portal 到 body 固定层（0.4.24）：光束向左拖尾伸出
+  // SLC 卡片是设计本意，但在中栏层叠里会被左栏 deco 盖住/切掉
+  // （Avery 两次截图「还是被切了」）。挂 body 后物理上不在任何
+  // 栏的裁剪/层叠内，rAF 跟随轨道真实坐标（折叠/拖栏/缩放都跟）。
+  const trackRef = useRef<HTMLDivElement>(null);
+  const beamRef = useRef<HTMLDivElement>(null);
+  const ctxTotal = Math.max(0, Math.min(1,
+    (ctx?.l1 ?? 0) + (ctx?.l2 ?? 0) + (ctx?.l3 ?? 0)));
+  const ctxTotalRef = useRef(ctxTotal);
+  ctxTotalRef.current = ctxTotal;
+  useEffect(() => {
+    let raf = 0;
+    let last = '';
+    const place = () => {
+      raf = requestAnimationFrame(place);
+      const track = trackRef.current;
+      const beam = beamRef.current;
+      if (!track || !beam) return;
+      const r = track.getBoundingClientRect();
+      if (r.width < 10 || r.bottom < 0 || r.top > innerHeight) {
+        if (last !== 'hide') { beam.style.opacity = '0'; last = 'hide'; }
+        return;
+      }
+      const headX = r.left + Math.max(16, Math.min(r.width - 16,
+        ctxTotalRef.current * r.width));
+      const key = `${headX.toFixed(1)}|${(r.top + r.height / 2).toFixed(1)}`;
+      if (key === last) return;
+      last = key;
+      beam.style.opacity = '1';
+      beam.style.left = `${headX}px`;
+      beam.style.top = `${r.top + r.height / 2}px`;
+    };
+    raf = requestAnimationFrame(place);
+    return () => cancelAnimationFrame(raf);
+  }, []);
   const [showCount, setShowCount] = useState(120);
   const streamRef = useRef<HTMLDivElement>(null);
   const stickRef = useRef(true);
@@ -731,21 +767,22 @@ export default function ChatView({ messages, sessionId = null, busy, ctx, typing
           <span>上下文 · <b>SLC 三级缓存</b></span>
           <span>{ctx?.label ?? '0 / 1M'}</span>
         </div>
-        <div className="track">
+        <div className="track" ref={trackRef}>
           <div className="track-clip">
             <i className="l1" style={{ width: pct(ctx?.l1 ?? 0) }} />
             <i className="l2" style={{ width: pct(ctx?.l2 ?? 0) }} />
             <i className="l3" style={{ width: pct(ctx?.l3 ?? 0) }} />
           </div>
-          {/* 进度头光影（参照图）：蓝色光束 + 白芯蓝环亮点，锚在总占用末端 */}
-          {((ctx?.l1 ?? 0) + (ctx?.l2 ?? 0) + (ctx?.l3 ?? 0)) > 0 && (
-            <i className="ctx-head" style={{
-              left: `max(16px,min(calc(100% - 16px),${pct((ctx?.l1 ?? 0) + (ctx?.l2 ?? 0) + (ctx?.l3 ?? 0))}))`,
-              ['--p' as string]: Math.max(0, Math.min(1,
-                (ctx?.l1 ?? 0) + (ctx?.l2 ?? 0) + (ctx?.l3 ?? 0))) * 100,
-            } as React.CSSProperties} />
-          )}
         </div>
+        {/* 进度头光束：蓝色手电筒锥向左拖尾，Portal 到 body 固定层，
+            伸出卡片压过左栏完整露出，永不被切；占用为 0 也常显 */}
+        {createPortal(
+          <div className="ctx-beam" ref={beamRef} aria-hidden="true">
+            <i className="ctx-beam-core" />
+            <i className="ctx-beam-dot" />
+          </div>,
+          document.body,
+        )}
         <div className="legend">
           <span><i style={{ background: '#2f7bff' }} />一级 · 近期原文</span>
           <span><i style={{ background: '#7db4ff' }} />二级 · 摘要</span>
