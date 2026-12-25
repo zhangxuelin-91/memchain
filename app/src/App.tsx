@@ -1060,6 +1060,18 @@ export default function App() {
 
   return (
     <>
+      {/* 液态玻璃折射滤镜（0.4.37）：浮层 backdrop-filter:url(#mc-lens)
+          让下层内容在玻璃下真实弯曲；不支持的引擎走 @supports 保底 blur */}
+      <svg width="0" height="0" style={{ position: 'absolute' }} aria-hidden="true">
+        <defs>
+          <filter id="mc-lens" x="-5%" y="-5%" width="110%" height="110%">
+            <feTurbulence type="fractalNoise" baseFrequency="0.012 0.02"
+              numOctaves="2" seed="7" result="n" />
+            <feDisplacementMap in="SourceGraphic" in2="n" scale="22"
+              xChannelSelector="R" yChannelSelector="G" />
+          </filter>
+        </defs>
+      </svg>
       <TrafficLights onNotice={s.showNotice} />
       {RESIZE_DIRS.map((d) => (
         <div

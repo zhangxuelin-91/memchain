@@ -198,7 +198,10 @@ main{gap:10px;padding:10px;height:calc(100dvh - 70px)}
  * 玻璃覆盖曾把 #graphWrap 改成 transparent，全屏控制台透出
  * 对话/输入框/图标栏（Avery 截图）。控制台是全屏页不是浮层：
  * 底、顶栏、右侧栏全部实底，玻璃只留卡片层。 */
-#graphWrap{background:var(--bg)!important;opacity:1;isolation:isolate}
+#graphWrap{background:
+  radial-gradient(820px 560px at 14% -14%,rgba(232,127,109,.16),transparent 62%),
+  radial-gradient(760px 600px at 104% 106%,rgba(94,162,255,.12),transparent 62%),
+  var(--bg)!important;opacity:1;isolation:isolate}
 #graphBar{background:var(--panel)!important;
   -webkit-backdrop-filter:none;backdrop-filter:none}
 #graphSide,.console-side{background:var(--panel)!important;
@@ -788,33 +791,33 @@ header,#left,#right,.team-mod,.plug-sec{
  * 主面 / 强面（浮层）/ chip（卡片控件）。昼夜同构。 */
 :root{
   --frost:linear-gradient(180deg,
-    color-mix(in srgb,var(--panel) 84%,transparent),
-    color-mix(in srgb,var(--panel) 66%,transparent));
+    color-mix(in srgb,var(--panel) 62%,transparent),
+    color-mix(in srgb,var(--panel) 46%,transparent));
   --frost-strong:linear-gradient(180deg,
-    color-mix(in srgb,var(--panel) 92%,transparent),
-    color-mix(in srgb,var(--panel) 80%,transparent));
+    color-mix(in srgb,var(--panel) 68%,transparent),
+    color-mix(in srgb,var(--panel) 52%,transparent));
   --frost-chip:linear-gradient(180deg,
-    color-mix(in srgb,var(--panel) 76%,transparent),
-    color-mix(in srgb,var(--panel) 58%,transparent));
+    color-mix(in srgb,var(--panel) 56%,transparent),
+    color-mix(in srgb,var(--panel) 40%,transparent));
   --frost-filter:blur(28px) saturate(1.8) brightness(1.05);
-  --glass:color-mix(in srgb,var(--panel) 74%,transparent);
-  --glass-strong:color-mix(in srgb,var(--panel) 86%,transparent);
-  --glass-chip:color-mix(in srgb,var(--panel) 66%,transparent);
+  --glass:color-mix(in srgb,var(--panel) 56%,transparent);
+  --glass-strong:color-mix(in srgb,var(--panel) 68%,transparent);
+  --glass-chip:color-mix(in srgb,var(--panel) 48%,transparent);
 }
 html[data-theme="dark"]{
   --frost:linear-gradient(180deg,
-    color-mix(in srgb,var(--panel) 88%,transparent),
-    color-mix(in srgb,var(--panel) 70%,transparent));
+    color-mix(in srgb,var(--panel) 64%,transparent),
+    color-mix(in srgb,var(--panel) 48%,transparent));
   --frost-strong:linear-gradient(180deg,
-    color-mix(in srgb,var(--panel) 94%,transparent),
-    color-mix(in srgb,var(--panel) 84%,transparent));
+    color-mix(in srgb,var(--panel) 70%,transparent),
+    color-mix(in srgb,var(--panel) 54%,transparent));
   --frost-chip:linear-gradient(180deg,
-    color-mix(in srgb,var(--panel) 80%,transparent),
-    color-mix(in srgb,var(--panel) 62%,transparent));
+    color-mix(in srgb,var(--panel) 58%,transparent),
+    color-mix(in srgb,var(--panel) 42%,transparent));
   --frost-filter:blur(28px) saturate(1.7) brightness(1.08);
-  --glass:color-mix(in srgb,var(--panel) 78%,transparent);
-  --glass-strong:color-mix(in srgb,var(--panel) 89%,transparent);
-  --glass-chip:color-mix(in srgb,var(--panel) 70%,transparent);
+  --glass:color-mix(in srgb,var(--panel) 60%,transparent);
+  --glass-strong:color-mix(in srgb,var(--panel) 70%,transparent);
+  --glass-chip:color-mix(in srgb,var(--panel) 52%,transparent);
 }
 /* 主面 */
 header,#left,#right,.left-panel,.plug-page-wrap,.team-page-wrap,
@@ -1159,8 +1162,8 @@ html[data-theme="dark"] .ctxbar .ctx-head{
 #rightTabs{background:var(--frost-strong)!important;
   box-shadow:inset 0 1px 0 var(--glass-hi),0 12px 30px rgba(16,16,19,.12)}
 .msg .body{background:linear-gradient(180deg,
-  color-mix(in srgb,var(--panel) 82%,transparent),
-  color-mix(in srgb,var(--panel) 64%,transparent))!important;
+  color-mix(in srgb,var(--panel) 58%,transparent),
+  color-mix(in srgb,var(--panel) 42%,transparent))!important;
   border:1px solid var(--glass-line)!important;
   box-shadow:inset 0 1px 0 var(--glass-hi),0 8px 24px rgba(16,16,19,.07)}
 .msg.user .body{background:linear-gradient(180deg,
@@ -1168,8 +1171,8 @@ html[data-theme="dark"] .ctxbar .ctx-head{
   color-mix(in srgb,var(--ink) 96%,transparent))!important;
   color:var(--on-accent)}
 html[data-theme="dark"] .msg .body{background:linear-gradient(180deg,
-  color-mix(in srgb,var(--panel) 86%,transparent),
-  color-mix(in srgb,var(--panel) 70%,transparent))!important}
+  color-mix(in srgb,var(--panel) 62%,transparent),
+  color-mix(in srgb,var(--panel) 48%,transparent))!important}
 
 /* 0.3.95 控制台详情/提示/记错本/日志卡片+语义框毛玻璃 */
 #graphSide .detail-card,#graphSide .hint-item,#graphSide .log-item,
@@ -2106,24 +2109,21 @@ html[data-theme="dark"] .ctxbar .ctx-head{
     0 0 22px 8px color-mix(in srgb,var(--ink) 10%,transparent)}
 /* 背景去斜纹：只留柔和光斑，组件本体 backdrop 糊光斑成磨砂，
  * 屏上不再有斜带脏纹 */
+/* 0.4.37 环境光场：液态玻璃需要有细节的背景才看得见折射/磨砂
+ * （旧版纯炭灰底+近实面板，blur 无物可糊=玻璃没做）。浅色冰蓝
+ * 光晕+右下珊瑚微光，暗色原橙暖光+左下冰蓝互补微光，克制不花。 */
 body{background:
-  radial-gradient(420px 300px at 4% 12%,
-    color-mix(in srgb,var(--ink) 13%,transparent),transparent 62%),
-  radial-gradient(360px 420px at 10% 46%,
-    color-mix(in srgb,#fff 50%,transparent),transparent 64%),
-  radial-gradient(460px 340px at 2% 82%,
-    color-mix(in srgb,var(--ink) 10%,transparent),transparent 62%),
-  radial-gradient(520px 380px at 30% 104%,
-    color-mix(in srgb,var(--ink) 7%,transparent),transparent 64%),
-  radial-gradient(900px 600px at 12% -10%,
-    color-mix(in srgb,var(--ink) 6%,transparent),transparent 60%),
-  radial-gradient(800px 560px at 105% 110%,
-    color-mix(in srgb,var(--ink) 5%,transparent),transparent 60%),
-  var(--bg)}
-/* 黑夜参考图：顶部 #2e2e2e 向四周沉到 #191919 的炭灰暗角，无彩色光晕 */
+  radial-gradient(760px 520px at 8% -12%,rgba(125,180,255,.34),transparent 62%),
+  radial-gradient(680px 520px at 102% 108%,rgba(240,160,126,.26),transparent 62%),
+  radial-gradient(560px 420px at 72% 12%,rgba(255,255,255,.55),transparent 64%),
+  radial-gradient(520px 420px at 22% 96%,rgba(169,204,255,.20),transparent 64%),
+  linear-gradient(180deg,#eef2f8,#e2e9f2)}
 html[data-theme="dark"] body{background:
-  radial-gradient(120% 90% at 50% -18%,#303030 0%,#242424 46%,#1a1a1a 78%),
-  linear-gradient(180deg,#232323,#191919)}
+  radial-gradient(820px 560px at 14% -14%,rgba(232,127,109,.30),transparent 62%),
+  radial-gradient(760px 600px at 104% 106%,rgba(94,162,255,.20),transparent 62%),
+  radial-gradient(620px 460px at 78% 8%,rgba(246,193,119,.14),transparent 64%),
+  radial-gradient(120% 90% at 50% -18%,#2a251f 0%,#1d1915 48%,#141210 80%),
+  linear-gradient(180deg,#1a1713,#12100e)}
 
 /* ---------- 0.4.20 布局样式冲突收敛（Avery：冲突很大，仔细研究） ----------
  * 三路审计结论：2676 条规则、412 个选择器重复、692 组同属性冲突。
@@ -2170,18 +2170,24 @@ main{grid-template-columns:min(var(--lw,336px),34vw)
 .drawer-mask{top:70px}
 
 /* 2) 被碾修复恢复：设置实底（灰叠灰）、控制台实底 */
-#setMask .modal{background:color-mix(in srgb,var(--panel) 97%,transparent)!important;
-  -webkit-backdrop-filter:none;backdrop-filter:none}
-.set-nav,.set-main{background:var(--panel)!important;
+/* 0.4.37 设置/控制台不再实底例外：同液态玻璃，靠 alpha 台阶分层
+ * （弹窗 66% > 导航/主区 38% > 行卡 46%），不灰叠灰。 */
+#setMask .modal{background-image:linear-gradient(180deg,
+    color-mix(in srgb,var(--panel) 72%,transparent),
+    color-mix(in srgb,var(--panel) 60%,transparent))!important;
+  -webkit-backdrop-filter:blur(30px) saturate(1.6);
+  backdrop-filter:blur(30px) saturate(1.6)}
+.set-nav,.set-main{background:color-mix(in srgb,var(--panel) 38%,transparent)!important;
   -webkit-backdrop-filter:none;backdrop-filter:none;border:none!important}
 #setMask .set-row,#setMask .mp-card,#setMask .provider-card,
-#setMask .acct-card{background:var(--panel2)!important;
+#setMask .acct-card{background:color-mix(in srgb,var(--panel) 52%,transparent)!important;
   -webkit-backdrop-filter:none;backdrop-filter:none}
 #setMask input,#setMask textarea,#setMask .mc-select,
-#setMask .btn-line{background:var(--panel2)!important;
+#setMask .btn-line{background:color-mix(in srgb,var(--panel2) 62%,transparent)!important;
   -webkit-backdrop-filter:none;backdrop-filter:none}
-#graphBar,#graphSide{background:var(--panel)!important;
-  -webkit-backdrop-filter:none;backdrop-filter:none;border:none!important}
+#graphBar,#graphSide{background:color-mix(in srgb,var(--panel) 58%,transparent)!important;
+  -webkit-backdrop-filter:blur(24px) saturate(1.55);
+  backdrop-filter:blur(24px) saturate(1.55);border:none!important}
 
 /* 3) 状态态救回：chip 基态 !important 不再杀选中/hover */
 .chip-btn.on,.ts-chip.on,.cat-chip.on,
@@ -2305,85 +2311,185 @@ html[data-theme="dark"] .ctxbar .ctx-head{
 .ctxbar .ctx-head::before{right:27px;width:calc(100% - 56px)}
 .ctxbar .ctx-head::after{right:26px}
 
-/* ---------- 0.4.21 质感全组件，0.4.28 去蓝光泽（Avery） ----------
- * 斜向光带（含淡蓝影带）已删：每板块蓝光泽太难看。只留
- * 噪点颗粒+半透 panel 底+inset 玻璃边，backdrop 高斯模糊
- * 不变。在原规则内改，不追加覆盖段防层叠冲突。
- * 参考图是深色导航条的液态玻璃质感：半透深底+斜向镜面光带
- * （一道亮带+一道弱带斜扫）+顶部高光边+底部一条细亮线，
- * 光在玻璃本体里折射，不是外加垫层/光晕。全部浮动组件同
- * 口径：半透底+顶部镜面光+边缘高光，backdrop 高斯
- * 模糊不变；浅色同构（白光带），暗色光带更亮、底更深。
- * 无外投影（模糊矩形教训），分离靠本体质感+细玻璃线。 */
+/* ---------- 0.4.37 真液态玻璃全覆盖 + 颜色分配（Avery） ----------
+ * 病根：结构面 86% 近实底+背景纯炭灰，blur 无物可糊，看不见玻璃；
+ * 名单只有 30 个浮动组件，卡片/控件/气泡/设置/控制台全实底。
+ * GitHub liquid-glass 六层光学模型：backdrop 模糊饱和 + 半透色调
+ * 渐变 + 亮 rim + 顶部镜面高光 + 内底阴影厚度 + 浮层投影；
+ * 浮层再加 SVG 位移折射（#mc-lens，App.tsx 注入，Chromium 实测
+ * 背景在玻璃下真实弯曲）。环境光场在 body（见上），玻璃才有物可透。
+ * 名单扩到结构面/浮层/卡片/控件/助手气泡/团队/插件/设置行；
+ * 列表行不逐个（滚动性能），行靠 hover/选中玻璃态。 */
 header,.ctxbar,.composer .box,.composer-box,#right,#rightTabs,
-.rail-bar,.left-panel,.goalbar,.deliver-strip,.slash,#approvalBar,
+.rail-bar,.left-panel,.goalbar,.goalplan,.deliver-strip,.slash,#approvalBar,
 .ask-card,.ctxmenu,.ava-menu,.dsh-menu,.at-menu,.deliver-menu,
-.plug-add-menu,.perm-menu,.turn-panel,.mc-select-menu,
-.top-search .ts-bar,.top-search .ts-drop,#graphBar,.graph-composer,
-.plug-head,.team-page-head,.left-panel .new-btn,.modal{
+.plug-add-menu,.perm-menu,.turn-panel,.mc-select-menu,.model-pop,
+.top-search .ts-bar,.top-search .ts-drop,#graphBar,#graphSide,.graph-composer,
+.plug-head,.team-page-head,.left-panel .new-btn,.modal,.mc-card,
+.installer-card,.deliver-viewer,.domain-modal,.multi-panel,.panel-modal,
+.toast,.team-remark-box,.team-assign-menu,.sess-drag-ghost,#hintBar,.role-card,.domain-card,.plug-profile,.team-god-win,.node-detail,.side-page,.tool-card,.attach-chip,.hub-row,.mp-form,.installer-notes,.team-room-code,.team-chat,.plug-client,.detail-head,.mem-msg,.mk-item,.stat,.detail-card,.detail-empty,.lan-card,.deliver-card,.hint-item,
+.mp-card,.provider-card,.acct-card,.plug-card,.plug-sec,.plug-row,
+.team-mod,.team-slot,.team-info-summary,.team-info-tablewrap,
+.team-god-clone,.team-drawer,.team-ctx-menu,.team-announce,.set-row,
+.card,.msg .card,.plan-card,.traj-row,.log-item,.file-row,.member,
+.task-item,.multi-node,.msg .body,.icon-btn,.pill,.btn-line,.chip-btn,
+.ts-chip,.tabs,.tagchip,.mc-select,.team-tabs,.plug-tabs{
   background-image:
-    radial-gradient(120% 100% at 50% -30%,rgba(255,255,255,.32),transparent 58%),
+    radial-gradient(120% 100% at 50% -30%,rgba(255,255,255,.42),transparent 58%),
+    linear-gradient(115deg,rgba(255,255,255,.20),transparent 42%),
     linear-gradient(180deg,
-      color-mix(in srgb,var(--panel) 52%,transparent),
+      color-mix(in srgb,var(--panel) 54%,transparent),
       color-mix(in srgb,var(--panel) 38%,transparent))!important;
-  box-shadow:inset 0 1px 0 rgba(255,255,255,.75),
-    inset 1px 0 0 rgba(255,255,255,.28),
-    inset 0 -1px 0 rgba(255,255,255,.55),
-    inset -1px 0 0 color-mix(in srgb,var(--ink) 5%,transparent)!important}
-html[data-theme="dark"] header,html[data-theme="dark"] .ctxbar,
-html[data-theme="dark"] .composer .box,html[data-theme="dark"] .composer-box,
-html[data-theme="dark"] #right,html[data-theme="dark"] #rightTabs,
-html[data-theme="dark"] .rail-bar,html[data-theme="dark"] .left-panel,
-html[data-theme="dark"] .goalbar,html[data-theme="dark"] .deliver-strip,
-html[data-theme="dark"] .slash,html[data-theme="dark"] #approvalBar,
-html[data-theme="dark"] .ask-card,html[data-theme="dark"] .ctxmenu,
-html[data-theme="dark"] .ava-menu,html[data-theme="dark"] .dsh-menu,
-html[data-theme="dark"] .at-menu,html[data-theme="dark"] .deliver-menu,
-html[data-theme="dark"] .plug-add-menu,html[data-theme="dark"] .perm-menu,
-html[data-theme="dark"] .turn-panel,html[data-theme="dark"] .mc-select-menu,
+  -webkit-backdrop-filter:blur(24px) saturate(1.65) brightness(1.04);
+  backdrop-filter:blur(24px) saturate(1.65) brightness(1.04);
+  border:1px solid rgba(255,255,255,.55)!important;
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.85),
+    inset 1px 0 0 rgba(255,255,255,.35),
+    inset 0 -1px 0 rgba(20,25,34,.08),
+    inset -1px 0 0 rgba(20,25,34,.05)!important}
+html[data-theme="dark"] header,
+html[data-theme="dark"] .ctxbar,
+html[data-theme="dark"] .composer .box,
+html[data-theme="dark"] .composer-box,
+html[data-theme="dark"] #right,
+html[data-theme="dark"] #rightTabs,
+html[data-theme="dark"] .rail-bar,
+html[data-theme="dark"] .left-panel,
+html[data-theme="dark"] .goalbar,
+html[data-theme="dark"] .goalplan,
+html[data-theme="dark"] .deliver-strip,
+html[data-theme="dark"] .slash,
+html[data-theme="dark"] #approvalBar,
+html[data-theme="dark"] .ask-card,
+html[data-theme="dark"] .ctxmenu,
+html[data-theme="dark"] .ava-menu,
+html[data-theme="dark"] .dsh-menu,
+html[data-theme="dark"] .at-menu,
+html[data-theme="dark"] .deliver-menu,
+html[data-theme="dark"] .plug-add-menu,
+html[data-theme="dark"] .perm-menu,
+html[data-theme="dark"] .turn-panel,
+html[data-theme="dark"] .mc-select-menu,
+html[data-theme="dark"] .model-pop,
 html[data-theme="dark"] .top-search .ts-bar,
 html[data-theme="dark"] .top-search .ts-drop,
-html[data-theme="dark"] #graphBar,html[data-theme="dark"] .graph-composer,
-html[data-theme="dark"] .plug-head,html[data-theme="dark"] .team-page-head,
+html[data-theme="dark"] #graphBar,
+html[data-theme="dark"] #graphSide,
+html[data-theme="dark"] .graph-composer,
+html[data-theme="dark"] .plug-head,
+html[data-theme="dark"] .team-page-head,
 html[data-theme="dark"] .left-panel .new-btn,
-html[data-theme="dark"] .modal{
-  /* 参考图主面板近实炭灰：86/76% 落在 #1a 底上约 #353535→#303030，
-   * 只留顶部一道弱镜面与 1px 内高光，不再灰 slab/噪点/斜光带 */
+html[data-theme="dark"] .modal,
+html[data-theme="dark"] .mc-card,
+html[data-theme="dark"] .installer-card,
+html[data-theme="dark"] .deliver-viewer,
+html[data-theme="dark"] .domain-modal,
+html[data-theme="dark"] .multi-panel,
+html[data-theme="dark"] .panel-modal,
+html[data-theme="dark"] .toast,html[data-theme="dark"] .team-remark-box,html[data-theme="dark"] .team-assign-menu,html[data-theme="dark"] .sess-drag-ghost,html[data-theme="dark"] #hintBar,html[data-theme="dark"] .role-card,html[data-theme="dark"] .domain-card,html[data-theme="dark"] .plug-profile,html[data-theme="dark"] .team-god-win,html[data-theme="dark"] .node-detail,html[data-theme="dark"] .side-page,html[data-theme="dark"] .tool-card,html[data-theme="dark"] .attach-chip,html[data-theme="dark"] .hub-row,html[data-theme="dark"] .mp-form,html[data-theme="dark"] .installer-notes,html[data-theme="dark"] .team-room-code,html[data-theme="dark"] .team-chat,html[data-theme="dark"] .plug-client,html[data-theme="dark"] .detail-head,html[data-theme="dark"] .mem-msg,html[data-theme="dark"] .mk-item,
+html[data-theme="dark"] .stat,
+html[data-theme="dark"] .detail-card,
+html[data-theme="dark"] .detail-empty,
+html[data-theme="dark"] .lan-card,
+html[data-theme="dark"] .deliver-card,
+html[data-theme="dark"] .hint-item,
+html[data-theme="dark"] .mp-card,
+html[data-theme="dark"] .provider-card,
+html[data-theme="dark"] .acct-card,
+html[data-theme="dark"] .plug-card,
+html[data-theme="dark"] .plug-sec,
+html[data-theme="dark"] .plug-row,
+html[data-theme="dark"] .team-mod,
+html[data-theme="dark"] .team-slot,
+html[data-theme="dark"] .team-info-summary,
+html[data-theme="dark"] .team-info-tablewrap,
+html[data-theme="dark"] .team-god-clone,
+html[data-theme="dark"] .team-drawer,
+html[data-theme="dark"] .team-ctx-menu,
+html[data-theme="dark"] .team-announce,
+html[data-theme="dark"] .set-row,
+html[data-theme="dark"] .card,
+html[data-theme="dark"] .msg .card,
+html[data-theme="dark"] .plan-card,
+html[data-theme="dark"] .traj-row,
+html[data-theme="dark"] .log-item,
+html[data-theme="dark"] .file-row,
+html[data-theme="dark"] .member,
+html[data-theme="dark"] .task-item,
+html[data-theme="dark"] .multi-node,
+html[data-theme="dark"] .msg .body,
+html[data-theme="dark"] .icon-btn,
+html[data-theme="dark"] .pill,
+html[data-theme="dark"] .btn-line,
+html[data-theme="dark"] .chip-btn,
+html[data-theme="dark"] .ts-chip,
+html[data-theme="dark"] .tabs,
+html[data-theme="dark"] .tagchip,
+html[data-theme="dark"] .mc-select,
+html[data-theme="dark"] .team-tabs,
+html[data-theme="dark"] .plug-tabs{
   background-image:
-    radial-gradient(120% 100% at 50% -30%,rgba(255,255,255,.07),transparent 58%),
+    radial-gradient(120% 100% at 50% -30%,rgba(255,244,230,.14),transparent 58%),
+    linear-gradient(115deg,rgba(255,244,230,.07),transparent 42%),
     linear-gradient(180deg,
-      color-mix(in srgb,var(--panel) 86%,transparent),
-      color-mix(in srgb,var(--panel) 76%,transparent))!important;
-  box-shadow:inset 0 1px 0 rgba(255,255,255,.14),
-    inset 1px 0 0 rgba(255,255,255,.06),
-    inset 0 -1px 0 rgba(0,0,0,.38),
+      color-mix(in srgb,var(--panel) 60%,transparent),
+      color-mix(in srgb,var(--panel) 44%,transparent))!important;
+  -webkit-backdrop-filter:blur(24px) saturate(1.6) brightness(1.05);
+  backdrop-filter:blur(24px) saturate(1.6) brightness(1.05);
+  border:1px solid rgba(255,244,230,.16)!important;
+  box-shadow:inset 0 1px 0 rgba(255,244,230,.26),
+    inset 1px 0 0 rgba(255,244,230,.10),
+    inset 0 -1px 0 rgba(0,0,0,.42),
     inset -1px 0 0 rgba(0,0,0,.30)!important}
-/* 真磨砂（Avery image-0f62d9a3）：浮层不是实炭灰板——半透深灰
- * 62/52% + blur(28px) saturate(1.45)，下层鲜艳内容被糊成
- * 柔和色晕透上来，边缘 1px 亮线、圆角 18px。结构面板保持
- * 上面的近实炭灰，浮层（菜单/下拉/弹窗/搜索/语义框）才透。 */
+/* 浮层液态折射：菜单/下拉/弹窗/搜索下拉/抽屉/语义框半透更低 +
+ * SVG 位移让下层内容在玻璃边缘弯曲（参考图帖子榜磨砂的进阶），
+ * 不支持 url() 的引擎整条 backdrop 失效风险用 @supports 隔离，
+ * 基础 blur 配方在上面名单里保底。 */
 html[data-theme="dark"] .ctxmenu,html[data-theme="dark"] .ava-menu,
 html[data-theme="dark"] .dsh-menu,html[data-theme="dark"] .at-menu,
 html[data-theme="dark"] .deliver-menu,html[data-theme="dark"] .plug-add-menu,
 html[data-theme="dark"] .perm-menu,html[data-theme="dark"] .turn-panel,
 html[data-theme="dark"] .mc-select-menu,html[data-theme="dark"] .modal,
-html[data-theme="dark"] .top-search .ts-drop,
-html[data-theme="dark"] .team-ctx-menu,html[data-theme="dark"] .team-drawer{
-  background-image:linear-gradient(180deg,
-    color-mix(in srgb,#2e2e2e 64%,transparent),
-    color-mix(in srgb,#232323 54%,transparent))!important;
-  -webkit-backdrop-filter:blur(28px) saturate(1.45) brightness(1.04);
-  backdrop-filter:blur(28px) saturate(1.45) brightness(1.04);
-  border:1px solid rgba(255,255,255,.14)!important;border-radius:18px;
-  box-shadow:inset 0 1px 0 rgba(255,255,255,.18),
-    inset 0 -1px 0 rgba(0,0,0,.35),0 18px 44px rgba(0,0,0,.42)!important}
+html[data-theme="dark"] .top-search .ts-drop,html[data-theme="dark"] .model-pop,
+html[data-theme="dark"] .team-ctx-menu,html[data-theme="dark"] .team-drawer,
+html[data-theme="dark"] .toast{
+  background-image:
+    radial-gradient(120% 100% at 50% -30%,rgba(255,244,230,.12),transparent 58%),
+    linear-gradient(180deg,
+      color-mix(in srgb,#38312a 56%,transparent),
+      color-mix(in srgb,#26211c 44%,transparent))!important;
+  -webkit-backdrop-filter:blur(28px) saturate(1.6) brightness(1.05);
+  backdrop-filter:blur(28px) saturate(1.6) brightness(1.05);
+  border:1px solid rgba(255,244,230,.20)!important;border-radius:18px;
+  box-shadow:inset 0 1px 0 rgba(255,244,230,.30),
+    inset 0 -1px 0 rgba(0,0,0,.40),0 18px 44px rgba(0,0,0,.44)!important}
+.ctxmenu,.ava-menu,.dsh-menu,.at-menu,.deliver-menu,.plug-add-menu,
+.perm-menu,.turn-panel,.mc-select-menu,.modal,.top-search .ts-drop,
+.model-pop,.team-ctx-menu,.team-drawer,.toast{
+  border-radius:18px;
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.85),
+    inset 0 -1px 0 rgba(20,25,34,.08),0 18px 44px rgba(20,25,34,.16)!important}
+@supports (backdrop-filter:url(#mc-lens)){
+  .ctxmenu,.ava-menu,.dsh-menu,.at-menu,.deliver-menu,.plug-add-menu,
+  .perm-menu,.turn-panel,.mc-select-menu,.top-search .ts-drop,
+  .model-pop,.team-ctx-menu,.toast{
+    -webkit-backdrop-filter:url(#mc-lens) blur(14px) saturate(1.65) brightness(1.05);
+    backdrop-filter:url(#mc-lens) blur(14px) saturate(1.65) brightness(1.05)}}
 @media (prefers-reduced-transparency:reduce){
-  header,.ctxbar,.composer .box,.composer-box,#right,#rightTabs,
-  .rail-bar,.left-panel,.goalbar,.deliver-strip,.slash,#approvalBar,
-  .ask-card,.ctxmenu,.ava-menu,.dsh-menu,.at-menu,.deliver-menu,
-  .plug-add-menu,.perm-menu,.turn-panel,.mc-select-menu,
-  .top-search .ts-bar,.top-search .ts-drop,#graphBar,.graph-composer,
-  .plug-head,.team-page-head,.left-panel .new-btn,.modal{
+header,.ctxbar,.composer .box,.composer-box,#right,#rightTabs,
+.rail-bar,.left-panel,.goalbar,.goalplan,.deliver-strip,.slash,#approvalBar,
+.ask-card,.ctxmenu,.ava-menu,.dsh-menu,.at-menu,.deliver-menu,
+.plug-add-menu,.perm-menu,.turn-panel,.mc-select-menu,.model-pop,
+.top-search .ts-bar,.top-search .ts-drop,#graphBar,#graphSide,.graph-composer,
+.plug-head,.team-page-head,.left-panel .new-btn,.modal,.mc-card,
+.installer-card,.deliver-viewer,.domain-modal,.multi-panel,.panel-modal,
+.toast,.team-remark-box,.team-assign-menu,.sess-drag-ghost,#hintBar,.role-card,.domain-card,.plug-profile,.team-god-win,.node-detail,.side-page,.tool-card,.attach-chip,.hub-row,.mp-form,.installer-notes,.team-room-code,.team-chat,.plug-client,.detail-head,.mem-msg,.mk-item,.stat,.detail-card,.detail-empty,.lan-card,.deliver-card,.hint-item,
+.mp-card,.provider-card,.acct-card,.plug-card,.plug-sec,.plug-row,
+.team-mod,.team-slot,.team-info-summary,.team-info-tablewrap,
+.team-god-clone,.team-drawer,.team-ctx-menu,.team-announce,.set-row,
+.card,.msg .card,.plan-card,.traj-row,.log-item,.file-row,.member,
+.task-item,.multi-node,.msg .body,.icon-btn,.pill,.btn-line,.chip-btn,
+.ts-chip,.tabs,.tagchip,.mc-select,.team-tabs,.plug-tabs{
     background-image:none!important;background-color:var(--panel)!important;
     -webkit-backdrop-filter:none;backdrop-filter:none}}
 
@@ -2402,10 +2508,10 @@ html[data-theme="dark"] .graph-composer{
   background-image:
     radial-gradient(120% 100% at 50% -30%,rgba(255,255,255,.08),transparent 58%),
     linear-gradient(180deg,
-      color-mix(in srgb,#2e2e2e 68%,transparent),
-      color-mix(in srgb,#232323 58%,transparent))!important;
-  -webkit-backdrop-filter:blur(28px) saturate(1.45) brightness(1.04);
-  backdrop-filter:blur(28px) saturate(1.45) brightness(1.04)}
+      color-mix(in srgb,#38312a 58%,transparent),
+      color-mix(in srgb,#26211c 46%,transparent))!important;
+  -webkit-backdrop-filter:blur(28px) saturate(1.6) brightness(1.05);
+  backdrop-filter:blur(28px) saturate(1.6) brightness(1.05)}
 .graph-composer .gc-label{font-size:11.5px;font-weight:650;
   letter-spacing:0;color:var(--muted);line-height:1.45}
 .graph-composer input,.graph-composer select,

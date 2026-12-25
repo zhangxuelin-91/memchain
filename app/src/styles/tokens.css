@@ -16,7 +16,11 @@
   --kind-manual:#6b7280; /* 手动/其他 */
 }
 
-:root{--bg:#f4f4f6;--panel:#ffffff;--panel2:#fafafa;--ink:#101013;--ink2:#55565e;--muted:#76777f;--line:#e6e6ea;--line2:#d8d8de;--chip:#f0f0f3;--accent:#101013;--on-accent:#ffffff;--hover:#f2f2f5;--shadow:0 12px 40px rgba(16,16,19,.10),0 2px 8px rgba(16,16,19,.06);--radius:16px}
-/* 黑夜参考图 image-8f487ea3 像素采样：外底 #191919、主面板 #353535-#3a3a3a、
- * 内凹井 #121212-#1b1b1b、选中面约 #555、边线白 6-10%；中性炭灰无蓝调。 */
-html[data-theme="dark"]{--bg:#1a1a1a;--panel:#3a3a3a;--panel2:#2b2b2b;--ink:#f2f2f2;--ink2:#c9c9c9;--muted:#929292;--line:#494949;--line2:#5a5a5a;--chip:#232323;--accent:#f2f2f2;--on-accent:#171717;--hover:#484848;--shadow:0 18px 44px rgba(0,0,0,.42),0 3px 10px rgba(0,0,0,.34);--radius:20px}
+/* 0.4.37 颜色分配重做（Avery：布局没问题，颜色分配搞好；GitHub 高级配色
+ * 参考 Linear 明度台阶 + Claude 暖中性 + 单一强调色克制）：
+ * 浅色=珍珠银白底+冰蓝灰台阶+墨蓝黑字，珊瑚橙只作点缀（光束/焦点）；
+ * 深色=暖石墨台阶+奶油字+原橙强调，蓝只留用户气泡。60 中性/30 台阶/10 强调。 */
+:root{--bg:#e8edf4;--panel:#f8fafc;--panel2:#edf2f8;--ink:#141922;--ink2:#46536a;--muted:#66738a;--line:#d3dce9;--line2:#bcc9dc;--chip:#e0e8f2;--accent:#141922;--on-accent:#ffffff;--hover:#e6edf6;--shadow:0 12px 40px rgba(20,25,34,.10),0 2px 8px rgba(20,25,34,.06);--radius:16px}
+/* 黑夜 0.4.37：参考图炭灰台阶保留明度关系，色温改暖石墨（旧纯灰 #3a3a3a
+ * 平板无层次被 Avery 判丑）；底 #141210→面板 #2c2721→悬停 #3a332c 明度台阶。 */
+html[data-theme="dark"]{--bg:#141210;--panel:#2c2721;--panel2:#201c18;--ink:#f4efe8;--ink2:#d2c8bb;--muted:#a3988a;--line:#403931;--line2:#574d42;--chip:#221e1a;--accent:#f4efe8;--on-accent:#1a1611;--hover:#3a332c;--shadow:0 18px 44px rgba(0,0,0,.42),0 3px 10px rgba(0,0,0,.34);--radius:20px}

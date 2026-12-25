@@ -1,8 +1,8 @@
 {
-  "version": "0.4.36",
-  "packageUrl": "package-0.4.36.json",
-  "sha256": "2219618a896aaedd2ca757febac0d189f74626fbc17f522a68edf2b8cd9ac8d5",
-  "notes": "黑夜炭灰参考风格+真磨砂浮层+团队排版",
+  "version": "0.4.37",
+  "packageUrl": "package-0.4.37.json",
+  "sha256": "eaedb033b7dfe2f7123a1bc1ffabe349383d7a82cd5a823b39a06a8a1513ffb1",
+  "notes": "真液态玻璃全覆盖+昼夜颜色分配",
   "installer": {
     "version": "0.4.31",
     "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.4.31/MemChain_0.4.31_x64-setup.exe",
