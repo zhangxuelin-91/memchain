@@ -1,0 +1,81 @@
+name: sync-0422
+on:
+  push:
+    paths: ['memchain-repo.zip']
+  workflow_dispatch:
+permissions:
+  contents: write
+  actions: write
+jobs:
+  sync-build-release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Sync zip, build, release, manifest
+        shell: bash
+        run: |
+          set -euxo pipefail
+          test -f memchain-repo.zip
+          rm -rf /tmp/unzip && mkdir -p /tmp/unzip
+          unzip -q memchain-repo.zip -d /tmp/unzip
+          SRC=/tmp/unzip/memchain
+          test -d "$SRC"
+          python3 -c "import json; d=json.load(open('/tmp/unzip/memchain/update/manifest.json')); assert d.get('version')=='0.4.22', d.get('version')"
+          rsync -a --delete --exclude .git --exclude memchain-repo.zip --exclude .github/workflows/sync-0422.yml "$SRC"/ ./
+          rm -f memchain-repo.zip .github/workflows/sync-0422.yml
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -A
+          git status --short
+          git commit -m '0.4.22 团队重构光束'
+          git push origin HEAD:main
+          SYNC_SHA=$(git rev-parse HEAD)
+          echo "SYNC_SHA=$SYNC_SHA"
+          gh workflow run build-windows.yml --ref main
+          BUILD_ID=''
+          for i in $(seq 1 60); do
+            sleep 10
+            BUILD_ID=$(gh run list --workflow build-windows.yml --branch main --limit 10 --json databaseId,headSha,event --jq "[.[] | select(.headSha==\"$SYNC_SHA\" and .event==\"workflow_dispatch\")][0].databaseId // empty")
+            if [ -n "$BUILD_ID" ]; then break; fi
+          done
+          test -n "$BUILD_ID"
+          echo "BUILD_ID=$BUILD_ID"
+          gh run watch "$BUILD_ID" --exit-status --interval 30
+          rm -rf /tmp/artifact && mkdir -p /tmp/artifact
+          gh run download "$BUILD_ID" --dir /tmp/artifact
+          SETUP=$(find /tmp/artifact -type f -name '*-setup.exe' | head -n 1)
+          test -n "$SETUP"
+          FILE=$(basename "$SETUP")
+          SHA=$(sha256sum "$SETUP" | awk '{print $1}')
+          echo "SETUP_FILE=$FILE"
+          echo "SETUP_SHA256=$SHA"
+          if gh release view v0.4.22 >/dev/null 2>&1; then
+            gh release upload v0.4.22 "$SETUP" --clobber
+          else
+            gh release create v0.4.22 "$SETUP" --target "$SYNC_SHA" --title '忆链 MemChain v0.4.22' --notes '0.4.22 团队重构光束'
+          fi
+          FILE="$FILE" SHA="$SHA" python3 - <<'PY'
+          import json, os
+          p='update/manifest.json'
+          d=json.load(open(p, encoding='utf-8'))
+          inst=d.setdefault('installer', {})
+          old=inst.get('url','')
+          prefix='https://gh-proxy.com/' if 'gh-proxy.com/' in old else 'https://gh-proxy.com/'
+          inst['version']='0.4.22'
+          inst['url']=prefix+'https://github.com/zhangxuelin-91/memchain/releases/download/v0.4.22/'+os.environ['FILE']
+          inst['sha256']=os.environ['SHA']
+          inst['notes']='0.4.22 团队重构光束 安装包（Windows x64）'
+          with open(p,'w',encoding='utf-8') as f:
+              json.dump(d,f,ensure_ascii=False,indent=2)
+              f.write('\n')
+          print(json.dumps(inst,ensure_ascii=False,indent=2))
+          PY
+          git add update/manifest.json
+          git commit -m '0.4.22 installer manifest sha256'
+          git push origin HEAD:main
+          echo "MANIFEST_SHA=$(git rev-parse HEAD)"
