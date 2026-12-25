@@ -1,10 +1,11 @@
 {
-  "version": "0.4.24",
-  "packageUrl": "package-0.4.24.json",
-  "sha256": "a732096e665e7345fca33ae02fe6ed97ebfd83aeed71c6df5c740cb88b7e024b",
-  "notes": "SLC光束Portal固定层不被左栏切",
+  "version": "0.4.25",
+  "packageUrl": "package-0.4.25.json",
+  "sha256": "1b332340ec343c7129a581e2ef8802cc3e1d003778985ba5f4a130193216a499",
+  "notes": "主页只组队协作表格上帝投屏四窗",
   "installer": {
-    "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.4.24/MemChain-v0.4.24-windows-x64-setup.exe",
-    "sha256": "238df925b0a648fb9c7b1b8395cb5ab65a017ac6485ccc9e1ed3dde870622e4c"
+    "version": "0.4.22",
+    "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.4.22/MemChain_0.4.22_x64-setup.exe",
+    "notes": "0.4.22 团队重构+光束（含core需装新版）"
   }
 }

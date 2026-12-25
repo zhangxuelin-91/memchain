@@ -234,3 +234,68 @@ button:disabled{opacity:.55;cursor:not-allowed}
 .team-god-node b{display:block;font-size:13px}
 .team-god-node small{display:block;color:var(--muted);font-size:11.5px;
   margin-top:2px;line-height:1.55;word-break:break-all}
+
+/* 0.4.25 团队页：主页只组队 / 协作表格 / 上帝投屏四窗 */
+.team-slot-plus{cursor:pointer;border:1px dashed var(--line)}
+.team-slot-plus:hover{border-color:var(--ink);color:var(--ink)}
+.team-home-code{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:12px}
+.team-home-code span{color:var(--muted);font-size:12px;font-weight:700}
+.team-home-code b{letter-spacing:3px;font-size:16px}
+.team-home-code .team-input{margin-top:0;width:130px}
+.team-info-summary{display:grid;grid-template-columns:repeat(6,1fr);gap:8px;margin:10px 0 14px}
+.team-info-summary div{border:1px solid var(--line);border-radius:14px;padding:10px;text-align:center}
+.team-info-summary b{display:block;font-size:18px}
+.team-info-summary span{color:var(--muted);font-size:12px}
+.team-info-tablewrap{overflow-x:auto}
+.team-info-table{width:100%;border-collapse:collapse;min-width:860px}
+.team-info-table th{text-align:left;color:var(--muted);font-size:12px;padding:8px;border-bottom:1px solid var(--line)}
+.team-info-table td{padding:10px 8px;border-bottom:1px solid var(--line);vertical-align:top;font-size:13px}
+.team-info-table td small{display:block;color:var(--muted);margin-top:3px;line-height:1.5}
+.team-info-table tbody tr{cursor:pointer}
+.team-info-table tbody tr:hover{background:var(--chip)}
+.team-info-table tr.off{opacity:.55}
+.team-info-who{display:flex;align-items:center;gap:9px}
+.team-info-who .ava{width:38px;height:38px;flex:none;position:relative}
+.team-state{font-weight:800}
+.team-state.on{color:#159947}
+.team-viz-bar{height:8px;border-radius:99px;background:var(--chip);overflow:hidden;min-width:110px}
+.team-viz-bar i{display:block;height:100%;border-radius:99px;background:var(--ink)}
+.team-viz-bar.chars i{background:#2f7bff}
+.team-god-bar{display:flex;align-items:center;gap:14px;flex-wrap:wrap}
+.team-god-bar h2{flex:1;min-width:200px}
+.team-god-layouts{display:flex;gap:6px}
+.team-god-layouts button{border:1px solid var(--line);background:transparent;border-radius:99px;padding:6px 12px;cursor:pointer;color:inherit}
+.team-god-layouts button.on{background:var(--ink);color:var(--panel)}
+.team-god-zoom{display:flex;align-items:center;gap:6px;font-size:12px;color:var(--muted)}
+.team-god-grid{display:grid;gap:12px;margin-top:12px}
+.team-god-grid.lay-2x2{grid-template-columns:repeat(2,minmax(0,1fr))}
+.team-god-grid.lay-row{grid-template-columns:repeat(4,minmax(0,1fr))}
+.team-god-grid.lay-col{grid-template-columns:minmax(0,1fr)}
+.team-god-grid.lay-one{grid-template-columns:minmax(0,1fr)}
+@media(max-width:900px){.team-god-grid.lay-2x2,.team-god-grid.lay-row{grid-template-columns:minmax(0,1fr)}.team-info-summary{grid-template-columns:repeat(3,1fr)}}
+.team-god-win{border:1px solid var(--line);border-radius:18px;overflow:hidden;display:flex;flex-direction:column;min-height:380px;background:var(--panel)}
+.team-god-win.off{opacity:.72}
+.team-god-winhead{display:flex;align-items:center;gap:9px;padding:9px 11px;border-bottom:1px solid var(--line)}
+.team-god-winhead .ava{width:36px;height:36px;flex:none;position:relative}
+.team-god-who{flex:1;min-width:0}
+.team-god-who b,.team-god-who small{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.team-god-who small{color:var(--muted);font-size:.78em}
+.team-god-winbtns{display:flex;gap:5px;flex-wrap:wrap;justify-content:flex-end}
+.team-god-winbtns button{border:1px solid var(--line);background:transparent;border-radius:99px;padding:4px 9px;cursor:pointer;color:inherit;font-size:.82em}
+.team-god-winbtns button.take{background:var(--ink);color:var(--panel);font-weight:700}
+.team-god-clone{display:grid;grid-template-columns:150px minmax(0,1fr);flex:1;min-height:0}
+.team-god-sesslist{border-right:1px solid var(--line);padding:8px;overflow-y:auto;display:flex;flex-direction:column;gap:5px}
+.team-god-sesslist button{text-align:left;border:0;background:transparent;border-radius:10px;padding:7px 8px;cursor:pointer;color:inherit}
+.team-god-sesslist button.on{background:var(--chip)}
+.team-god-sesslist b,.team-god-sesslist small{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.team-god-sesslist small{color:var(--muted);font-size:.78em}
+.team-god-chat{display:flex;flex-direction:column;min-width:0}
+.team-god-chattitle{padding:8px 12px;border-bottom:1px solid var(--line);font-weight:800;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.team-god-chattitle small{color:var(--muted);font-weight:400;margin-left:8px}
+.team-god-msgs{flex:1;overflow-y:auto;padding:12px;display:flex;flex-direction:column;gap:8px;max-height:420px}
+.lay-one .team-god-msgs{max-height:62vh}
+.team-god-msg{max-width:86%;padding:8px 11px;border-radius:14px;background:var(--chip);align-self:flex-start}
+.team-god-msg.user{align-self:flex-end;background:var(--ink);color:var(--panel)}
+.team-god-msg p{margin:0;white-space:pre-wrap;word-break:break-word;line-height:1.55;font-size:.92em}
+.team-god-composer{margin:10px;border:1px solid var(--line);border-radius:14px;padding:10px 12px;color:var(--muted);font-size:.85em}
+.team-god-winfoot{display:flex;gap:12px;flex-wrap:wrap;align-items:center;padding:8px 11px;border-top:1px solid var(--line);color:var(--muted);font-size:.82em}

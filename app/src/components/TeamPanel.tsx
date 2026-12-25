@@ -198,6 +198,13 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
   // 左侧 deco 三视图：主页组队 / 协作信息 / 上帝视角
   const [teamView, setTeamView] = useState<'home' | 'info' | 'god'>('home');
   const [godMemberId, setGodMemberId] = useState('');
+  // 上帝视角投屏：四窗 2x2 / 横排 / 竖排 / 单窗，顺序可调，
+  // 单窗可放大，缩放滑杆调克隆对话字号
+  const [godLayout, setGodLayout] = useState<'2x2' | 'row' | 'col' | 'one'>('2x2');
+  const [godOrder, setGodOrder] = useState<string[]>([]);
+  const [godZoom, setGodZoom] = useState(1);
+  const [godFocus, setGodFocus] = useState('');
+  const [godSess, setGodSess] = useState<Record<string, string>>({});
   // 队长添加队员抽屉 + 搜索
   const [addDrawerOpen, setAddDrawerOpen] = useState(false);
   const [drawerQuery, setDrawerQuery] = useState('');
@@ -1653,7 +1660,7 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
    * 聚焦任务输入。队员继承子对话内容、用自己的模型做。 */
   const gotoAssign = (id: string) => {
     setAssignee(id);
-    setTeamView('home');
+    setTeamView('info');
     setCtxMenu(null);
     s.showNotice(
       `已预选 ${nameOf(id)}：填任务点「拆分分派」，对方继承子对话内容、`
@@ -1666,6 +1673,7 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
   };
   const gotoGod = (id: string, section?: 'usage' | 'console') => {
     setGodMemberId(id);
+    setGodOrder((prev) => [id, ...prev.filter((x) => x !== id)]);
     setTeamView('god');
     setCtxMenu(null);
     if (section) {
@@ -2894,6 +2902,10 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
           <b>添加队员</b>
           <span>附近 / 历史 / 好友，点邀请直接进房</span>
           <button className="chip-btn"
+            disabled={discoverState === 'loading'}
+            onClick={() => void loadDiscover(true)}>
+            {discoverState === 'loading' ? '刷新中…' : '刷新'}</button>
+          <button className="chip-btn"
             onClick={() => setAddDrawerOpen(false)}>关闭</button>
         </div>
         <input className="team-input team-drawer-search" autoFocus
@@ -2992,7 +3004,7 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
           });
         })}
         {friends.length === 0 && (
-          <p className="mp-intro">还没有好友：在主页好友区添加，
+          <p className="mp-intro">还没有好友：在协作信息好友区添加，
             或从附近队员直接邀请（会自动加为好友）。</p>
         )}
       </aside>
@@ -3341,13 +3353,6 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
         {collab.announcement && (
           <p className="team-announce">队长公告：{collab.announcement}</p>
         )}
-        <div className="team-stats" role="status" aria-label="房间状态">
-          <div className="team-stat"><b>{memberIds.length + 1}<small>/{MAX_TEAM_SLOTS}</small></b><span>在房成员</span></div>
-          <div className="team-stat"><b>{readyCount}<small>/{memberIds.length + 1}</small></b><span>已准备</span></div>
-          <div className="team-stat"><b>{collab.tasks.filter((x) => x.status === 'done').length}<small>/{collab.tasks.length}</small></b><span>任务完成</span></div>
-          <div className="team-stat"><b>{chatMsgs.length}</b><span>队伍消息</span></div>
-          <div className="team-stat live"><b>{syncLive ? '实时' : '重连'}</b><span>{syncLive ? '同步中' : '同步重连中'}</span></div>
-        </div>
         <div className="team-refactor-layout">
           <nav className="team-deco" aria-label="团队视图切换">
             {([
@@ -3365,199 +3370,94 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
             ))}
           </nav>
           <div className="team-refactor-main">
-        {teamView === 'info' && (
+        {teamView === 'info' && (<>
           <section className="team-mod" aria-label="协作信息">
             <h2 className="team-mod-t">协作信息
               <span className="team-board-sub">
-                点卡片进上帝视角，头像右击更多操作</span></h2>
-            <div className="team-info-grid">
+                点行进上帝视角，头像右击更多操作</span></h2>
+            <div className="team-info-summary">
+              <div><b>{memberIds.length + 1}/{MAX_TEAM_SLOTS}</b><span>在房</span></div>
+              <div><b>{[CAPTAIN_ID, ...memberIds].filter((id) => id === myId
+                || isOnline(collab.profiles, id, nowTick, clockOffsetMs)).length}</b><span>在线</span></div>
+              <div><b>{readyCount}/{memberIds.length + 1}</b><span>已准备</span></div>
+              <div><b>{collab.tasks.filter((x) => x.status === 'done').length}/{collab.tasks.length}</b><span>任务完成</span></div>
+              <div><b>{chatMsgs.length}</b><span>队伍消息</span></div>
+              <div><b>{syncLive ? '实时' : '重连'}</b><span>同步</span></div>
+            </div>
+            <div className="team-info-tablewrap">
+            <table className="team-info-table">
+              <thead><tr>
+                <th>队员</th><th>状态</th><th>模型</th><th>任务进度</th>
+                <th>用量（已加载）</th><th>Skill 作用域</th><th>快照</th>
+              </tr></thead>
+              <tbody>
               {[CAPTAIN_ID, ...memberIds].map((id) => {
                 const mine = collab.tasks.filter((x) => x.assignee === id);
                 const done = mine.filter((x) => x.status === 'done').length;
                 const doing = mine.filter((x) => x.status === 'doing').length;
+                const todo = mine.filter((x) => x.status === 'todo').length;
+                const pct = mine.length ? Math.round(done / mine.length * 100) : 0;
                 const online = id === myId || isOnline(
                   collab.profiles, id, nowTick, clockOffsetMs);
+                const ready = isReadyOnline(collab.ready, collab.profiles,
+                  id, myId, nowTick, clockOffsetMs);
+                const prof = collab.profiles[id];
+                const usage = id === myId ? localUsage() : prof?.usage;
                 const scope = collab.skillScopes[id];
+                const snap = id === CAPTAIN_ID ? snapshot
+                  : collab.memberSnapshots[id];
+                const maxChars = Math.max(1, ...[CAPTAIN_ID, ...memberIds]
+                  .map((x) => (x === myId ? localUsage()
+                    : collab.profiles[x]?.usage)?.chars ?? 0));
                 return (
-                  <div className="team-info-card" key={id}
-                    onClick={() => gotoGod(id)}>
-                    <div className="ava team-ctx-ava" title="右击更多操作"
-                      onContextMenu={(e) => openCtxMenu(e, id)}>
-                      {nameOf(id).slice(0, 1).toUpperCase()}
-                      <i className={`team-peer-dot${online ? ' on' : ''}`} />
-                    </div>
-                    <b>{nameOf(id)}{id === myId ? '（我）' : ''}
-                      {id === CAPTAIN_ID ? ' · 队长' : ''}</b>
-                    {remarks[id] && remarks[id] !== origName(id)
-                      && <small>原名 {origName(id)}</small>}
-                    <small>{online ? '在线' : '离线'} · {isReadyOnline(
-                      collab.ready, collab.profiles, id, myId,
-                      nowTick, clockOffsetMs) ? '已准备' : '未准备'}</small>
-                    <small>{profileLine(id)}</small>
-              {(collab.skillScopes[id]?.skills.length ?? 0) > 0 && (
-                <span className="team-skill-chips">
-                  {collab.skillScopes[id].skills.map((sk) => (
-                    <i key={sk}>{sk}</i>))}
-                </span>
-              )}
-                    <small>任务 完成 {done}/{mine.length} · 进行中 {doing}</small>
-                    <small>{usageLine(id === myId
-                      ? localUsage() : collab.profiles[id]?.usage)}</small>
-                    {scope && scope.skills.length > 0 && (
-                      <span className="team-skill-chips">
-                        {scope.skills.map((sk) => (
-                          <i key={sk}>{sk}</i>))}
+                  <tr key={id} onClick={() => gotoGod(id)}
+                    className={online ? '' : 'off'}>
+                    <td><div className="team-info-who">
+                      <span className="ava team-ctx-ava" title="右击更多操作"
+                        onContextMenu={(e) => openCtxMenu(e, id)}>
+                        {nameOf(id).slice(0, 1).toUpperCase()}
+                        <i className={`team-peer-dot${online ? ' on' : ''}`} />
                       </span>
-                    )}
-                  </div>
+                      <span><b>{nameOf(id)}{id === myId ? '（我）' : ''}
+                        {id === CAPTAIN_ID ? ' · 队长' : ''}</b>
+                        {remarks[id] && remarks[id] !== origName(id)
+                          && <small>原名 {origName(id)}</small>}</span>
+                    </div></td>
+                    <td><span className={`team-state${online ? ' on' : ''}`}>
+                      {online ? '在线' : '离线'}</span>
+                      <small>{ready ? '已准备' : '未准备'}</small></td>
+                    <td><b>{prof?.model || '未选'}</b>
+                      {prof && prof.multiModels.filter(Boolean).length > 1
+                        && <small>多智能体 {prof.multiModels.filter(Boolean).join(' / ')}</small>}
+                      {!prof && <small>资料未同步</small>}</td>
+                    <td><div className="team-viz-bar" role="img"
+                        aria-label={`任务完成 ${pct}%`}>
+                        <i style={{ width: `${pct}%` }} /></div>
+                      <small>{mine.length
+                        ? `完成 ${done}/${mine.length}（${pct}%）· 进行 ${doing} · 待办 ${todo}`
+                        : '暂无任务'}</small></td>
+                    <td>{usage ? (<>
+                      <div className="team-viz-bar chars"><i style={{
+                        width: `${Math.round(usage.chars / maxChars * 100)}%` }} /></div>
+                      <small>对话 {usage.sessions} · 消息 {usage.messages}
+                        {' '}· 节点 {usage.nodes} · 字 {usage.chars}</small>
+                    </>) : <small>未同步</small>}</td>
+                    <td>{scope && scope.skills.length > 0
+                      ? <span className="team-skill-chips">
+                          {scope.skills.map((sk) => <i key={sk}>{sk}</i>)}
+                        </span>
+                      : <small>未设置</small>}</td>
+                    <td>{snap
+                      ? <small>{snap.sessions.length} 个对话<br />
+                          {new Date(snap.at).toLocaleTimeString('zh-CN')}</small>
+                      : <small>未发布</small>}</td>
+                  </tr>
                 );
               })}
+              </tbody>
+            </table>
             </div>
           </section>
-        )}
-        {teamView === 'god' && (() => {
-          const godId = godMemberId === CAPTAIN_ID
-            || memberIds.includes(godMemberId) ? godMemberId : CAPTAIN_ID;
-          const godSnap = godId === CAPTAIN_ID ? snapshot
-            : godId === myId ? {
-              kind: 'snapshot' as const, at: Date.now(),
-              sessions: s.sessions.filter((x) => !x.archived)
-                .slice(0, 20).map((x) => ({
-                  id: x.id, title: x.title, goal: x.goal,
-                  parent: x.parent, updated: x.updated,
-                  messages: x.messages.map((m) => ({
-                    role: m.role, text: m.text, meta: m.meta })),
-                  nodes: x.nodes.map((n) => ({
-                    id: n.id, title: n.title, body: n.body,
-                    kind: n.kind, tags: n.tags, keys: n.keys,
-                    score: n.score, layer: n.layer, parent: n.parent })),
-                })),
-            } : collab.memberSnapshots[godId] ?? null;
-          const godNodes = (godSnap?.sessions ?? []).flatMap((sess) =>
-            sess.nodes.map((n) => ({ ...n, sessionTitle: sess.title })));
-          const nodeById = new Map(godNodes.map((n) => [n.id, n]));
-          const chainOf = (n: typeof godNodes[number]): string => {
-            const chain: string[] = [];
-            const seen = new Set<string>();
-            let cur: typeof godNodes[number] | undefined = n;
-            while (cur?.parent && !seen.has(cur.parent)) {
-              seen.add(cur.parent);
-              cur = nodeById.get(cur.parent);
-              if (cur) chain.unshift(cur.title);
-            }
-            return chain.join(' ← ');
-          };
-          const kinds = [...new Set(godNodes.map((n) => n.kind || '其他'))];
-          const godScope = collab.skillScopes[godId];
-          return (
-            <>
-              <section className="team-mod" aria-label="上帝视角">
-                <h2 className="team-mod-t">上帝视角
-                  <span className="team-board-sub">
-                    选队员看他的对话 / 用量 / 链式记忆（只读）</span></h2>
-                <div className="team-god-picker">
-                  {[CAPTAIN_ID, ...memberIds].map((id) => {
-                    const online = id === myId || isOnline(
-                      collab.profiles, id, nowTick, clockOffsetMs);
-                    return (
-                      <button key={id}
-                        className={godId === id ? 'on' : ''}
-                        onClick={() => setGodMemberId(id)}>
-                        <span className="ava team-ctx-ava"
-                          title="右击更多操作"
-                          onContextMenu={(e) => openCtxMenu(e, id)}>
-                          {nameOf(id).slice(0, 1).toUpperCase()}
-                          <i className={
-                            `team-peer-dot${online ? ' on' : ''}`} />
-                        </span>
-                        <span>{nameOf(id)}
-                          {id === CAPTAIN_ID ? ' · 队长' : ''}
-                          {id === myId ? '（我）' : ''}</span>
-                      </button>
-                    );
-                  })}
-                </div>
-                <p className="mp-intro">
-                  {nameOf(godId)}
-                  {remarks[godId] && remarks[godId] !== origName(godId)
-                    ? `（原名 ${origName(godId)}）` : ''}
-                  {' · '}{profileLine(godId)}
-                  {godSnap
-                    ? ` · 快照 ${godSnap.sessions.length} 个对话`
-                      + `（${new Date(godSnap.at).toLocaleTimeString('zh-CN')}）`
-                    : ' · 还没发布工作区快照'}
-                </p>
-                {godScope && godScope.skills.length > 0 && (
-                  <span className="team-skill-chips">
-                    {godScope.skills.map((sk) => <i key={sk}>{sk}</i>)}
-                  </span>
-                )}
-                {!godSnap && (
-                  <p className="mp-intro">他的工作区还没同步过来：
-                    对方进房后会自动发布；队员视角可能看不到
-                    他人工作区（队长视角可见全队）。</p>
-                )}
-                {godSnap && godSnap.sessions.length === 0 && (
-                  <p className="mp-intro">快照里还没有对话。</p>
-                )}
-                {godSnap && renderSnapSessions(
-                  godSnap, nameOf(godId),
-                  godId === CAPTAIN_ID && team.role === 'member')}
-              </section>
-              <section className="team-mod" data-team-god-usage
-                aria-label="用量">
-                <h2 className="team-mod-t">{nameOf(godId)} 的用量</h2>
-                <p className="mp-intro">{usageLine(godId === myId
-                  ? localUsage() : collab.profiles[godId]?.usage)}</p>
-                <p className="mp-intro">消息/节点/字数只统计已加载
-                  对话（懒加载未拉的不冒充全量），随资料心跳同步。</p>
-              </section>
-              <section className="team-mod" data-team-god-console
-                aria-label="链式记忆控制台">
-                <h2 className="team-mod-t">
-                  <span className="ic-inline">{IconChain}</span>
-                  {' '}{nameOf(godId)} 的链式记忆控制台</h2>
-                {godId === myId && (
-                  <button className="btn primary"
-                    onClick={() => s.setConsoleOpen(true)}>
-                    打开完整链式记忆控制台</button>
-                )}
-                {!godSnap && (
-                  <p className="mp-intro">还没有他的快照节点：
-                    对方发布工作区后，这里按 kind 分组列出
-                    记忆节点与父链。</p>
-                )}
-                {godSnap && godNodes.length === 0 && (
-                  <p className="mp-intro">快照里还没有记忆节点。</p>
-                )}
-                {kinds.map((kind) => (
-                  <div key={kind} className="team-god-kind">
-                    <h3>{kind}（{godNodes.filter(
-                      (n) => (n.kind || '其他') === kind).length}）</h3>
-                    {godNodes.filter((n) => (n.kind || '其他') === kind)
-                      .map((n) => (
-                        <div className="team-god-node"
-                          key={`${n.sessionTitle}-${n.id}`}>
-                          <b>{n.title}</b>
-                          <small>
-                            对话「{n.sessionTitle}」· 层级 {n.layer || '-'}
-                            {n.tags.length
-                              ? ` · 标签 ${n.tags.join('、')}` : ''}
-                            {n.keys.length
-                              ? ` · 语义键 ${n.keys.join('、')}` : ''}
-                          </small>
-                          {chainOf(n) && (
-                            <small>父链：{chainOf(n)} ← 本节点</small>
-                          )}
-                        </div>
-                      ))}
-                  </div>
-                ))}
-              </section>
-            </>
-          );
-        })()}
-        {teamView === 'home' && (<>
         <section className="team-mod team-board" aria-label="分工看板">
           <h2 className="team-mod-t">分工看板
             <span className="team-board-sub">任务归属 · 进度 · 负载，一眼看清全队</span></h2>
@@ -3584,116 +3484,8 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
           <p className="mp-intro">协作规范：队长拆分主对话分派，队员只操作自己任务的子对话，
             可自建子对话并开多智能体；队长只读看全队流程，离线队员任务可由队长接管。</p>
         </section>
-        <section className="team-mod team-mod-seats">
-          <div className="team-seats-head">
-            <h2 className="team-mod-t">房间席位（{memberIds.length + 1}/{MAX_TEAM_SLOTS} 五排）
-            {allReady ? ' · 全员已准备，可以开始分派' : ''}</h2>
-            {team.role === 'captain' && (
-              <button className="btn primary team-add-member"
-                onClick={() => {
-                  setAddDrawerOpen(true);
-                  void loadDiscover();
-                }}>+ 添加队员</button>
-            )}
-          </div>
-        <div className="team-slots">
-          {slots.map((id, i) => id === null ? (
-            <div className="team-slot empty" key={`empty-${i}`}>
-              <span className="team-seat-no">P{i + 1}</span>
-              <div className="ava guest team-slot-plus">+</div>
-              <b>空位</b>
-              <small>发房间码邀请好友</small>
-              <button className="chip-btn" onClick={() => {
-                void copyText(inviteText()).then((ok) => s.showNotice(
-                  ok ? '邀请已复制，发给好友即可' : `房间码 ${team.code}`));
-              }}>复制邀请</button>
-            </div>
-          ) : (
-            <div className={`team-slot${isReadyOnline(collab.ready, collab.profiles, id, myId, nowTick, clockOffsetMs) ? ' ready' : ''}`}
-              key={id}>
-              <span className="team-seat-no">P{i + 1}</span>
-              {id === CAPTAIN_ID && (
-                <span className="team-badge host ic-inline">{IconStar} 队长</span>
-              )}
-              <div className="ava team-ctx-ava" title="右击更多操作"
-                onContextMenu={(e) => openCtxMenu(e, id)}>
-                {nameOf(id).slice(0, 1).toUpperCase()}
-              </div>
-              <b>{nameOf(id)}
-                {id === myId ? '（我）' : ''}</b>
-              {remarks[id] && remarks[id] !== origName(id)
-                && <small>原名 {origName(id)}</small>}
-              <span className={`team-badge${isReadyOnline(collab.ready, collab.profiles, id, myId, nowTick, clockOffsetMs) ? ' ready' : ''}`}>
-                {isReadyOnline(collab.ready, collab.profiles, id, myId, nowTick, clockOffsetMs)
-                  ? <span className="ic-inline">{IconCheck} 已准备</span>
-                  : collab.ready[id] ? '已准备（离线）' : '未准备'}
-              </span>
-              <small className="team-presence">
-                <i className={(id === myId
-                  || isOnline(collab.profiles, id, nowTick, clockOffsetMs)) ? 'on' : ''} />
-                {(id === myId || isOnline(collab.profiles, id, nowTick, clockOffsetMs))
-                  ? '在线' : '离线'}
-              </small>
-              <small>{profileLine(id)}</small>
-              {team.role === 'captain' && id !== CAPTAIN_ID && (
-                <button className="chip-btn" onClick={() => void roomAction(
-                  'kick', { memberId: id },
-                  `已把 ${nameOf(id)} 移出房间`)}>
-                  移出</button>
-              )}
-            </div>
-          ))}
-        </div>
-        {team.role === 'captain'
-          && [...new Set([...bannedIds, ...collab.banned])]
-            .filter((id) => !memberIds.includes(id)).length > 0 && (
-          <div style={{ marginTop: 8 }}>
-            <p className="mp-intro">
-              已移出名单（解除后对方凭邀请码可重新加入）：
-            </p>
-            {[...new Set([...bannedIds, ...collab.banned])]
-              .filter((id) => !memberIds.includes(id))
-              .map((id) => (
-                <div key={id} style={{
-                  display: 'flex', gap: 8, alignItems: 'center',
-                  marginTop: 4,
-                }}>
-                  <span style={{ flex: 1, minWidth: 0 }}>
-                    {nameOf(id)}
-                  </span>
-                  <button className="chip-btn" onClick={() => {
-                    setBannedIds((prev) => prev.filter((x) => x !== id));
-                    void roomAction('unban', { memberId: id },
-                      `已解除移出 ${nameOf(id)}，对方凭邀请码可重新加入`);
-                  }}>解除移出</button>
-                </div>
-              ))}
-          </div>
-        )}
-        <div className="team-ready-progress" aria-hidden="true">
-          <i style={{ width: `${Math.round(
-            readyCount / Math.max(1, memberIds.length + 1) * 100)}%` }} />
-        </div>
-        <div className="team-ready-bar">
-          <span className="team-ready-count">
-            {allReady ? '全员已准备，可以开始分派'
-              : `已准备 ${readyCount}/${memberIds.length + 1}`}
-          </span>
-          <button className="btn primary team-ready-btn" onClick={() => void roomAction(
-            'ready', { ready: !collab.ready[myId] },
-            collab.ready[myId] ? '已取消准备' : '已准备')}>
-            {collab.ready[myId] ? '取消准备' : '准备'}</button>
-          {team.role === 'captain' && !collab.dissolved && (
-            <button className="btn-line mp-del" onClick={() => void roomAction(
-              'dissolve', {}, '房间已解散，团队对话变灰')}>
-              解散房间</button>
-          )}
-          {team.role === 'captain' && collab.dissolved && (
-            <button className="btn primary" onClick={() => void roomAction(
-              'reopen', {}, '房间已重新打开，队友上线自动恢复')}>
-              重新开房</button>
-          )}
-        </div>
+        <section className="team-mod">
+          <h2 className="team-mod-t">队长公告</h2>
         {team.role === 'captain' && (
           <div style={{ display: 'flex', gap: 8, marginTop: 8 }}>
             <input className="team-input"
@@ -4018,6 +3810,326 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
         </section>
           </div>
         </div>
+        </>)}
+        {teamView === 'god' && (() => {
+          const allIds = [CAPTAIN_ID, ...memberIds];
+          const ordered = [...godOrder.filter((id) => allIds.includes(id)),
+            ...allIds.filter((id) => !godOrder.includes(id))];
+          const snapOf = (id: string): TeamSnapshot | null => (
+            id === CAPTAIN_ID ? snapshot
+            : id === myId ? {
+              kind: 'snapshot' as const, at: Date.now(),
+              sessions: s.sessions.filter((x) => !x.archived)
+                .slice(0, 20).map((x) => ({
+                  id: x.id, title: x.title, goal: x.goal,
+                  parent: x.parent, updated: x.updated,
+                  messages: x.messages.map((m) => ({
+                    role: m.role, text: m.text, meta: m.meta })),
+                  nodes: x.nodes.map((n) => ({
+                    id: n.id, title: n.title, body: n.body,
+                    kind: n.kind, tags: n.tags, keys: n.keys,
+                    score: n.score, layer: n.layer, parent: n.parent })),
+                })),
+            } : collab.memberSnapshots[id] ?? null);
+          const moveWin = (id: string, dir: -1 | 1) => {
+            const cur = [...ordered];
+            const i = cur.indexOf(id); const j = i + dir;
+            if (i < 0 || j < 0 || j >= cur.length) return;
+            [cur[i], cur[j]] = [cur[j], cur[i]];
+            setGodOrder(cur);
+          };
+          const takeoverWin = (id: string) => {
+            if (id === myId) { s.setPanel(null); return; }
+            const online = isOnline(collab.profiles, id, nowTick, clockOffsetMs);
+            const mine = collab.tasks.filter((x) => x.assignee === id
+              && x.status !== 'done');
+            if (team.role !== 'captain') {
+              s.showNotice('只有队长能接管队员任务'); return;
+            }
+            if (online) {
+              s.showNotice(`${nameOf(id)} 还在线，不抢活；`
+                + '离线后可在这里接管他的任务'); return;
+            }
+            if (mine.length === 0) {
+              s.showNotice(`${nameOf(id)} 没有未完成任务可接管`); return;
+            }
+            void (async () => {
+              for (const task of mine) await takeoverTask(task);
+            })();
+          };
+          const winIds = godFocus && allIds.includes(godFocus)
+            ? [godFocus]
+            : godLayout === 'one' ? ordered.slice(0, 1)
+            : ordered.slice(0, 4);
+          return (
+            <section className="team-mod team-god" aria-label="上帝视角">
+              <div className="team-god-bar">
+                <h2 className="team-mod-t">上帝视角
+                  <span className="team-board-sub">
+                    投屏四窗 · 一行两个 · 克隆对话窗口</span></h2>
+                <div className="team-god-layouts" role="group"
+                  aria-label="窗口组合">
+                  {([['2x2', '四窗 2×2'], ['row', '横排'],
+                    ['col', '竖排'], ['one', '单窗']] as const)
+                    .map(([v, label]) => (
+                      <button key={v}
+                        className={godLayout === v && !godFocus ? 'on' : ''}
+                        onClick={() => { setGodLayout(v); setGodFocus(''); }}>
+                        {label}</button>
+                    ))}
+                </div>
+                <label className="team-god-zoom">缩放
+                  <input type="range" min={0.6} max={1.5} step={0.1}
+                    value={godZoom} aria-label="投屏缩放"
+                    onChange={(e) => setGodZoom(Number(e.target.value))} />
+                  {Math.round(godZoom * 100)}%
+                </label>
+              </div>
+              <div className={`team-god-grid lay-${godFocus ? 'one' : godLayout}`}
+                style={{ fontSize: `${godZoom}em` }}>
+                {winIds.map((id) => {
+                  const snap = snapOf(id);
+                  const online = id === myId || isOnline(
+                    collab.profiles, id, nowTick, clockOffsetMs);
+                  const sess = snap?.sessions.find(
+                    (x) => x.id === godSess[id]) ?? snap?.sessions[0];
+                  const usage = id === myId ? localUsage()
+                    : collab.profiles[id]?.usage;
+                  const nodeCount = snap?.sessions.reduce(
+                    (n, x) => n + x.nodes.length, 0) ?? 0;
+                  return (
+                    <article key={id}
+                      className={`team-god-win${online ? '' : ' off'}`}
+                      data-team-god-usage={id === godMemberId ? '' : undefined}>
+                      <header className="team-god-winhead">
+                        <span className="ava team-ctx-ava" title="右击更多操作"
+                          onContextMenu={(e) => openCtxMenu(e, id)}>
+                          {nameOf(id).slice(0, 1).toUpperCase()}
+                          <i className={`team-peer-dot${online ? ' on' : ''}`} />
+                        </span>
+                        <span className="team-god-who">
+                          <b>{nameOf(id)}{id === CAPTAIN_ID ? ' · 队长' : ''}
+                            {id === myId ? '（我）' : ''}</b>
+                          <small>{online ? '在线' : '离线'} · {profileLine(id)}</small>
+                        </span>
+                        <span className="team-god-winbtns">
+                          <button title="左移组合" aria-label="左移窗口"
+                            onClick={() => moveWin(id, -1)}>←</button>
+                          <button title="右移组合" aria-label="右移窗口"
+                            onClick={() => moveWin(id, 1)}>→</button>
+                          <button onClick={() => setGodFocus(
+                            godFocus === id ? '' : id)}>
+                            {godFocus === id ? '还原' : '放大'}</button>
+                          <button className="take" disabled={busy}
+                            onClick={() => takeoverWin(id)}>
+                            {id === myId ? '回我的对话' : '接管控制'}</button>
+                        </span>
+                      </header>
+                      <div className="team-god-clone">
+                        <aside className="team-god-sesslist">
+                          {(snap?.sessions ?? []).map((x) => (
+                            <button key={x.id}
+                              className={sess?.id === x.id ? 'on' : ''}
+                              onClick={() => setGodSess(
+                                (prev) => ({ ...prev, [id]: x.id }))}>
+                              <b>{x.title}</b>
+                              <small>{x.messages.length} 条 · {x.nodes.length} 节点</small>
+                            </button>
+                          ))}
+                          {!snap && <p>还没发布工作区快照</p>}
+                          {snap && snap.sessions.length === 0
+                            && <p>快照里还没有对话</p>}
+                        </aside>
+                        <div className="team-god-chat">
+                          <div className="team-god-chattitle">
+                            {sess ? sess.title : '暂无对话'}
+                            {sess?.goal ? <small>目标：{sess.goal}</small> : null}
+                          </div>
+                          <div className="team-god-msgs">
+                            {(sess?.messages ?? []).map((m, i) => (
+                              <div key={i}
+                                className={`team-god-msg ${m.role}`}>
+                                <p>{m.text.slice(0, 1200)}
+                                  {m.text.length > 1200 ? '…' : ''}</p>
+                              </div>
+                            ))}
+                            {sess && sess.messages.length === 0
+                              && <p className="mp-intro">暂无消息</p>}
+                          </div>
+                          <div className="team-god-composer" aria-hidden="true">
+                            <span>{online ? '投屏只读 · 接管后在自己对话继续'
+                              : '离线投屏 · 点接管控制接手任务'}</span>
+                          </div>
+                        </div>
+                      </div>
+                      <footer className="team-god-winfoot"
+                        data-team-god-console={id === godMemberId ? '' : undefined}>
+                        <span>{usageLine(usage)}</span>
+                        <span>链式记忆节点 {nodeCount}
+                          {snap ? ` · 快照 ${new Date(snap.at)
+                            .toLocaleTimeString('zh-CN')}` : ''}</span>
+                        {(collab.skillScopes[id]?.skills.length ?? 0) > 0 && (
+                          <span className="team-skill-chips">
+                            {collab.skillScopes[id].skills.map(
+                              (sk) => <i key={sk}>{sk}</i>)}
+                          </span>
+                        )}
+                        {id === myId && (
+                          <button className="chip-btn"
+                            onClick={() => s.setConsoleOpen(true)}>
+                            打开完整链式记忆控制台</button>
+                        )}
+                      </footer>
+                    </article>
+                  );
+                })}
+              </div>
+              {ordered.length > 4 && !godFocus && (
+                <p className="mp-intro">共 {ordered.length} 人，投屏显示前四窗；
+                  用窗口 ← → 调顺序换人进四窗，或右击头像查看他的视角。</p>
+              )}
+            </section>
+          );
+        })()}
+        {teamView === 'home' && (<>
+        <section className="team-mod team-mod-seats">
+          <div className="team-seats-head">
+            <h2 className="team-mod-t">房间席位（{memberIds.length + 1}/{MAX_TEAM_SLOTS} 五排）
+            {allReady ? ' · 全员已准备，可以开始分派' : ''}</h2>
+          </div>
+        <div className="team-slots">
+          {slots.map((id, i) => id === null ? (
+            <div className="team-slot empty" key={`empty-${i}`}>
+              <span className="team-seat-no">P{i + 1}</span>
+              <button type="button" className="ava guest team-slot-plus"
+                aria-label="添加队员"
+                title={team.role === 'captain'
+                  ? '点加号打开队员列表邀请' : '等队长邀请队员'}
+                onClick={() => {
+                  if (team.role !== 'captain') {
+                    s.showNotice('只有队长能邀请队员');
+                    return;
+                  }
+                  setAddDrawerOpen(true);
+                  void loadDiscover();
+                }}>+</button>
+              <b>空位</b>
+              <small>{team.role === 'captain'
+                ? '点加号选队员邀请' : '发房间码邀请好友'}</small>
+              <button className="chip-btn" onClick={() => {
+                void copyText(inviteText()).then((ok) => s.showNotice(
+                  ok ? '邀请已复制，发给好友即可' : `房间码 ${team.code}`));
+              }}>复制邀请</button>
+            </div>
+          ) : (
+            <div className={`team-slot${isReadyOnline(collab.ready, collab.profiles, id, myId, nowTick, clockOffsetMs) ? ' ready' : ''}`}
+              key={id}>
+              <span className="team-seat-no">P{i + 1}</span>
+              {id === CAPTAIN_ID && (
+                <span className="team-badge host ic-inline">{IconStar} 队长</span>
+              )}
+              <div className="ava team-ctx-ava" title="右击更多操作"
+                onContextMenu={(e) => openCtxMenu(e, id)}>
+                {nameOf(id).slice(0, 1).toUpperCase()}
+              </div>
+              <b>{nameOf(id)}
+                {id === myId ? '（我）' : ''}</b>
+              {remarks[id] && remarks[id] !== origName(id)
+                && <small>原名 {origName(id)}</small>}
+              <span className={`team-badge${isReadyOnline(collab.ready, collab.profiles, id, myId, nowTick, clockOffsetMs) ? ' ready' : ''}`}>
+                {isReadyOnline(collab.ready, collab.profiles, id, myId, nowTick, clockOffsetMs)
+                  ? <span className="ic-inline">{IconCheck} 已准备</span>
+                  : collab.ready[id] ? '已准备（离线）' : '未准备'}
+              </span>
+              <small className="team-presence">
+                <i className={(id === myId
+                  || isOnline(collab.profiles, id, nowTick, clockOffsetMs)) ? 'on' : ''} />
+                {(id === myId || isOnline(collab.profiles, id, nowTick, clockOffsetMs))
+                  ? '在线' : '离线'}
+              </small>
+              <small>{profileLine(id)}</small>
+              {team.role === 'captain' && id !== CAPTAIN_ID && (
+                <button className="chip-btn" onClick={() => void roomAction(
+                  'kick', { memberId: id },
+                  `已把 ${nameOf(id)} 移出房间`)}>
+                  移出</button>
+              )}
+            </div>
+          ))}
+        </div>
+        {team.role === 'captain'
+          && [...new Set([...bannedIds, ...collab.banned])]
+            .filter((id) => !memberIds.includes(id)).length > 0 && (
+          <div style={{ marginTop: 8 }}>
+            <p className="mp-intro">
+              已移出名单（解除后对方凭邀请码可重新加入）：
+            </p>
+            {[...new Set([...bannedIds, ...collab.banned])]
+              .filter((id) => !memberIds.includes(id))
+              .map((id) => (
+                <div key={id} style={{
+                  display: 'flex', gap: 8, alignItems: 'center',
+                  marginTop: 4,
+                }}>
+                  <span style={{ flex: 1, minWidth: 0 }}>
+                    {nameOf(id)}
+                  </span>
+                  <button className="chip-btn" onClick={() => {
+                    setBannedIds((prev) => prev.filter((x) => x !== id));
+                    void roomAction('unban', { memberId: id },
+                      `已解除移出 ${nameOf(id)}，对方凭邀请码可重新加入`);
+                  }}>解除移出</button>
+                </div>
+              ))}
+          </div>
+        )}
+        <div className="team-ready-progress" aria-hidden="true">
+          <i style={{ width: `${Math.round(
+            readyCount / Math.max(1, memberIds.length + 1) * 100)}%` }} />
+        </div>
+        <div className="team-ready-bar">
+          <span className="team-ready-count">
+            {allReady ? '全员已准备，可以开始分派'
+              : `已准备 ${readyCount}/${memberIds.length + 1}`}
+          </span>
+          <button className="btn primary team-ready-btn" onClick={() => void roomAction(
+            'ready', { ready: !collab.ready[myId] },
+            collab.ready[myId] ? '已取消准备' : '已准备')}>
+            {collab.ready[myId] ? '取消准备' : '准备'}</button>
+          {team.role === 'captain' && !collab.dissolved && (
+            <button className="btn-line mp-del" onClick={() => void roomAction(
+              'dissolve', {}, '房间已解散，团队对话变灰')}>
+              解散房间</button>
+          )}
+          {team.role === 'captain' && collab.dissolved && (
+            <button className="btn primary" onClick={() => void roomAction(
+              'reopen', {}, '房间已重新打开，队友上线自动恢复')}>
+              重新开房</button>
+          )}
+        </div>
+        <div className="team-home-code">
+          <span>房间码</span><b>{team.code}</b>
+          <button className="chip-btn" onClick={() => {
+            void copyText(team.code).then((ok) => s.showNotice(
+              ok ? '房间码已复制' : `复制失败，手动记下 ${team.code}`));
+          }}>复制</button>
+          {team.role === 'captain' && (<>
+            <input className="team-input" value={changeCodeText}
+              maxLength={12} placeholder="改房间码"
+              onChange={(e) => setChangeCodeText(
+                e.target.value.toUpperCase().replace(/[^A-Z0-9-]/g, ''))}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                  void run(changeRoomCode, '改码中…');
+                }
+              }} />
+            <button className="chip-btn" disabled={busy
+              || !changeCodeText.trim()}
+              onClick={() => void run(changeRoomCode, '改码中…')}>
+              改码</button>
+          </>)}
+        </div>
+        </section>
         </>)}
           </div>
         </div>
