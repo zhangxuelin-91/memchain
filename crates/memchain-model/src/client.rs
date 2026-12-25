@@ -12,9 +12,9 @@ use std::time::Duration;
 use crate::error::{http_error, transport_error, ModelError};
 use crate::sse::SseParser;
 use crate::types::{
-    build_chat_body, build_embedding_body, parse_chat_chunk, parse_chat_completion,
-    parse_embedding_response, parse_model_list, sse_error_event, ChatChunk, ChatCompletion,
-    ChatMessage, ChatOptions,
+    build_chat_body, build_chat_body_with_tools, build_embedding_body, parse_chat_chunk,
+    parse_chat_completion, parse_embedding_response, parse_model_list, sse_error_event,
+    ChatChunk, ChatCompletion, ChatMessage, ChatOptions,
 };
 use crate::voice::{
     build_transcription_multipart, parse_transcription_response, pick_stt_model,
@@ -159,6 +159,18 @@ impl ResolvedProvider {
         self.spec("POST", "/chat/completions", Some(body))
     }
 
+    /// 带工具表的非流式对话请求（MCP 工具环轮次）。
+    pub fn chat_tools_request(
+        &self,
+        model: &str,
+        messages: &[ChatMessage],
+        opts: &ChatOptions,
+        tools: &[serde_json::Value],
+    ) -> HttpRequestSpec {
+        let body = build_chat_body_with_tools(model, messages, opts, tools).to_string();
+        self.spec("POST", "/chat/completions", Some(body))
+    }
+
     pub fn models_request(&self) -> HttpRequestSpec {
         self.spec("GET", "/models", None)
     }
@@ -247,6 +259,21 @@ impl OpenAiClient {
         opts: &ChatOptions,
     ) -> Result<ChatCompletion, ModelError> {
         let spec = self.provider.chat_request(model, messages, false, opts);
+        let text = self.send_text(&spec, CHAT_TIMEOUT, "模型接口连接失败", "模型接口", 300)?;
+        parse_chat_completion(&text)
+    }
+
+    /// 带工具表的非流式对话（MCP 工具环）：结果带
+    /// `tool_calls`，调用方执行后以 tool 消息回注再调。
+    /// 提供商不支持 tools 时上游会报错，原样透传不假装。
+    pub fn chat_complete_with_tools(
+        &self,
+        model: &str,
+        messages: &[ChatMessage],
+        opts: &ChatOptions,
+        tools: &[serde_json::Value],
+    ) -> Result<ChatCompletion, ModelError> {
+        let spec = self.provider.chat_tools_request(model, messages, opts, tools);
         let text = self.send_text(&spec, CHAT_TIMEOUT, "模型接口连接失败", "模型接口", 300)?;
         parse_chat_completion(&text)
     }

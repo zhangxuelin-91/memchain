@@ -55,7 +55,6 @@ export interface SidebarProps {
   /** 多选（Ctrl 不连续 / Shift 连续，单文件 v39）；选择态由上层持有供 Ctrl+G/批量菜单用 */
   selectedIds?: string[];
   onSelectionChange?: (ids: string[]) => void;
-  onShareSelected?: () => void;
   /** 会话共享状态徽标（整棵树共享/普通共享组），无则 undefined */
   shareBadgeOf?: (id: string) =>
     { label: string; title: string } | undefined;
@@ -111,7 +110,7 @@ export default function Sidebar({
   greySessionIds = [], teamSidebar, onAssignToMember,
   onNew, onSelect, onMoveSession, onOpenPanel, onOpenSettings,
   onContextMenu, onAltSelect,
-  selectedIds = [], onSelectionChange, onShareSelected, shareBadgeOf,
+  selectedIds = [], onSelectionChange, shareBadgeOf,
   drawerOpen = false, generatingId = null, accountEmail = null, onAvatarAction,
 }: SidebarProps) {
   // 对话列表面板：每次打开软件左侧默认折叠（只有图标栏），
@@ -374,12 +373,6 @@ export default function Sidebar({
     avaFocusFirstRef.current = false;
     avaMenuRef.current?.querySelector<HTMLElement>('button')?.focus();
   }, [avaMenu]);
-  const keyActivate = (fn: () => void) => (e: React.KeyboardEvent) => {
-    if (e.key === 'Enter' || e.key === ' ') {
-      e.preventDefault();
-      fn();
-    }
-  };
   const selected = new Set(selectedIds);
 
   // 网格左列宽 = 图标栏 64 + 面板宽（面板关时只有图标栏）；

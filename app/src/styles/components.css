@@ -25,7 +25,7 @@
 .btn.ghost{border:1px solid var(--line);background:var(--panel2)}
 .searchbox{width:100%;padding:14px 16px;border:1.5px solid var(--line2);border-radius:15px;background:var(--panel2);color:var(--ink);font:inherit;font-size:15px;outline:none}
 .searchbox:focus{border-color:var(--ink)}
-.ctxmenu{position:fixed;z-index:90;width:272px;background:var(--panel);border:1px solid var(--line);border-radius:16px;box-shadow:var(--shadow);padding:6px;display:none;animation:rise .18s}
+.ctxmenu{position:fixed;z-index:90;width:272px;max-width:calc(100vw - 16px);max-height:min(calc(100dvh - 16px),66dvh);overflow-y:auto;background:var(--panel);border:1px solid var(--line);border-radius:16px;box-shadow:var(--shadow);padding:6px;display:none;animation:rise .18s}
 .ctxmenu.show{display:block}
 .ctxmenu button{display:flex;width:100%;align-items:center;gap:11px;padding:9px 11px;border-radius:10px;font-size:13.5px;text-align:left;transition:.12s}
 .ctxmenu button:hover{background:var(--hover)}

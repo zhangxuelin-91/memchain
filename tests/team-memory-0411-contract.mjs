@@ -11,8 +11,9 @@ ok(r('crates/memchain-memory/src/extract.rs').includes('entity_keys_person_and_p
 ok(r('crates/memchain-memory/src/intent.rs').includes('next_step_after_done'),'intent下一步');
 ok(r('crates/memchain-memory/src/search.rs').includes('倒排候选'),'图邻居倒排');
 ok(r('app/src/components/Deliverables.tsx').includes('签名只在读成功后记'),'交付签名');
-ok(r('app/package.json').includes('"0.4.11"')&&r('package.json').includes('"0.4.11"')
-  &&r('src-tauri/Cargo.toml').includes('version = "0.4.11"')
-  &&r('src-tauri/tauri.conf.json').includes('"0.4.11"')
-  &&r('sidecar/server.mjs').includes("const VERSION = '0.4.11'"),'版本五处0.4.11');
+const curVer=JSON.parse(r('app/package.json')).version;
+ok(r('package.json').includes('"'+curVer+'"')
+  &&r('src-tauri/Cargo.toml').includes('version = "'+curVer+'"')
+  &&r('src-tauri/tauri.conf.json').includes('"'+curVer+'"')
+  &&r('sidecar/server.mjs').includes("const VERSION = '"+curVer+"'"),'版本五处统一');
 console.log(`team-memory-0411 ${n}/${n}`);

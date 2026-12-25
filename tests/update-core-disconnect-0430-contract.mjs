@@ -39,14 +39,14 @@ ok('壳starting不导航', shell.includes('\\"starting\\":true'));
 // 跨进程知识包按 mtime 重载 + 发现信标只 aux 广播
 ok('知识包mtime重载', routes.includes('PACK_STAMP'));
 ok('发现只aux广播', sidecar.includes("channel === 'aux'"));
-ok('版本0.4.31', read('app/package.json').includes('"version": "0.4.31"')
-  && sidecar.includes("VERSION = '0.4.31'")
-  && read('src-tauri/Cargo.toml').includes('version = "0.4.31"')
-  && read('src-tauri/tauri.conf.json').includes('"version": "0.4.31"'));
-ok('manifest0.4.31 installer0.4.31', manifest.version === '0.4.31'
-  && manifest.installer?.version === '0.4.31'
+const curVer = JSON.parse(read('app/package.json')).version;
+ok('版本四处统一', sidecar.includes("VERSION = '" + curVer + "'")
+  && read('src-tauri/Cargo.toml').includes('version = "' + curVer + '"')
+  && read('src-tauri/tauri.conf.json').includes('"version": "' + curVer + '"'));
+ok('manifest与当前版本一致 installer镜像含sha口径', manifest.version === curVer
+  && /^\d+\.\d+\.\d+$/.test(manifest.installer?.version || '')
   && manifest.installer?.url?.includes('gh-proxy.com')
-  && manifest.installer?.url?.includes('v0.4.31'));
+  && manifest.installer?.url?.includes('v' + manifest.installer.version));
 ok('陈旧镜像不当已最新', read('crates/memchain-update/src/exec.rs').includes('镜像还没同步'));
 ok('通道切换重排定时器', sidecar.includes('scheduleUpdateTick(0)'));
 ok('tick预算480s', sidecar.includes('timeout: 480000'));

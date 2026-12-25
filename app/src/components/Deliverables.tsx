@@ -2,6 +2,7 @@
 // 文件只收当前对话（含子对话）交付的产物：助手消息提到的路径 +
 // 工作区里本对话期间新产生的文件。对话底部展示，右栏「文件」同源。
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { errText } from '../lib/ui';
 import { createPortal } from 'react-dom';
 import * as api from '../lib/api';
 import { fmtSize } from '../lib/compose';
@@ -11,13 +12,10 @@ import {
   mergeDeliverables, subtreeIds, TEXT_EXTS, VIDEO_EXTS,
   type Deliverable,
 } from '../lib/deliverables';
-import { scrubVerbatimText } from '../lib/paths';
 import type { Message } from '../lib/types';
 import { useActiveSession, useAppStore } from '../store/useAppStore';
 import { IconChevronD, IconClose, IconFile } from './icons';
 
-const errText = (e: unknown) =>
-  scrubVerbatimText(e instanceof Error ? e.message : String(e));
 
 const joinPath = (dir: string, name: string) =>
   dir ? `${dir.replace(/[/\\]+$/, '')}/${name}` : name;

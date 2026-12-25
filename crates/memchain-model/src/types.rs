@@ -6,11 +6,59 @@ use serde_json::{json, Value};
 
 use crate::error::{excerpt, ModelError};
 
-/// 一条对话消息。只带 role/content 两字段，与 sidecar messages 口径一致。
+/// 模型报出的一次工具调用（OpenAI function calling 口径）。
+/// `arguments` 是模型给的 JSON 字符串原文（可能不是合法
+/// JSON，解析与容错归调用方工具环，不在此吞掉）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolCall {
+    pub id: String,
+    pub name: String,
+    pub arguments: String,
+}
+
+/// 一条对话消息。普通消息只带 role/content（与 sidecar
+/// messages 口径一致）；工具环消息额外带 tool_calls
+/// （assistant 报调用）或 tool_call_id（tool 回结果），
+/// 无值时不进请求体，不认工具字段的提供商不受影响。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatMessage {
     pub role: String,
     pub content: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_calls: Vec<ToolCallWire>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
+}
+
+/// tool_calls 的线格式（OpenAI：{id,type:"function",
+/// function:{name,arguments}}）。与 [`ToolCall`] 分开：
+/// 线格式嵌套 function 对象，内部口径拍平。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolCallWire {
+    pub id: String,
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub function: ToolCallFunction,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolCallFunction {
+    pub name: String,
+    #[serde(default)]
+    pub arguments: String,
+}
+
+impl From<&ToolCall> for ToolCallWire {
+    fn from(c: &ToolCall) -> Self {
+        ToolCallWire {
+            id: c.id.clone(),
+            kind: "function".to_string(),
+            function: ToolCallFunction {
+                name: c.name.clone(),
+                arguments: c.arguments.clone(),
+            },
+        }
+    }
 }
 
 impl ChatMessage {
@@ -18,6 +66,27 @@ impl ChatMessage {
         Self {
             role: role.into(),
             content: content.into(),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+        }
+    }
+    /// assistant 报工具调用的消息（回注下一轮时原样带上，
+    /// 提供商靠 tool_calls 与后续 tool 结果配对）。
+    pub fn assistant_tool_calls(content: impl Into<String>, calls: &[ToolCall]) -> Self {
+        Self {
+            role: "assistant".to_string(),
+            content: content.into(),
+            tool_calls: calls.iter().map(ToolCallWire::from).collect(),
+            tool_call_id: None,
+        }
+    }
+    /// 工具执行结果消息（role=tool，tool_call_id 对应调用）。
+    pub fn tool_result(tool_call_id: impl Into<String>, content: impl Into<String>) -> Self {
+        Self {
+            role: "tool".to_string(),
+            content: content.into(),
+            tool_calls: Vec::new(),
+            tool_call_id: Some(tool_call_id.into()),
         }
     }
     pub fn system(content: impl Into<String>) -> Self {
@@ -80,6 +149,8 @@ pub struct ChatCompletion {
     pub finish_reason: Option<String>,
     pub model: Option<String>,
     pub usage: Option<Usage>,
+    /// 模型报出的工具调用（带 tools 请求时才有；普通对话为空）。
+    pub tool_calls: Vec<ToolCall>,
 }
 
 /// 流式增量一块（一个 SSE data 帧解析结果）。
@@ -125,6 +196,65 @@ pub fn build_chat_body(
         body["stream_options"] = json!({ "include_usage": true });
     }
     body
+}
+
+/// 构建带工具表的 `/chat/completions` 请求体（MCP 工具环
+/// 非流式轮次）。tools 为空时与 [`build_chat_body`] 一致、
+/// 不带 tools 字段（不认该字段的提供商不受影响）。
+pub fn build_chat_body_with_tools(
+    model: &str,
+    messages: &[ChatMessage],
+    opts: &ChatOptions,
+    tools: &[Value],
+) -> Value {
+    let mut body = build_chat_body(model, messages, false, opts);
+    if !tools.is_empty() {
+        body["tools"] = Value::Array(tools.to_vec());
+        body["tool_choice"] = json!("auto");
+    }
+    body
+}
+
+/// 解析 message.tool_calls（OpenAI 口径）。缺 id 的调用
+/// 补序号 id（个别兼容接口不给 id，后续 tool 结果仍要
+/// 配对）；缺 function.name 的条目丢弃（没法执行）。
+fn parse_tool_calls(message: Option<&Value>) -> Vec<ToolCall> {
+    let Some(items) = message
+        .and_then(|m| m.get("tool_calls"))
+        .and_then(|v| v.as_array())
+    else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (i, item) in items.iter().enumerate() {
+        let function = item.get("function");
+        let Some(name) = function
+            .and_then(|f| f.get("name"))
+            .and_then(|n| n.as_str())
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        // arguments 正常是 JSON 字符串；个别接口直接给对象，
+        // 统一转回字符串口径给工具环解析
+        let arguments = match function.and_then(|f| f.get("arguments")) {
+            Some(Value::String(s)) => s.clone(),
+            Some(v) if !v.is_null() => v.to_string(),
+            _ => "{}".to_string(),
+        };
+        let id = item
+            .get("id")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| format!("memchain_call_{i}"));
+        out.push(ToolCall {
+            id,
+            name: name.to_string(),
+            arguments,
+        });
+    }
+    out
 }
 
 /// content 字段两种形态都收：纯字符串，或多模态分片数组
@@ -230,7 +360,9 @@ pub fn parse_chat_completion(body: &str) -> Result<ChatCompletion, ModelError> {
     let message = choice.get("message");
     let text = content_text(message.and_then(|m| m.get("content")));
     let reasoning = content_text(message.and_then(|m| m.get("reasoning_content")));
-    if text.trim().is_empty() && reasoning.trim().is_empty() {
+    let tool_calls = parse_tool_calls(message);
+    // 只报工具调用、正文为空是工具环的正常形态，不是空回复
+    if text.trim().is_empty() && reasoning.trim().is_empty() && tool_calls.is_empty() {
         return Err(ModelError::Parse(
             "模型接口返回了空回复（没有正文），检查模型或稍后重试".to_string(),
         ));
@@ -247,6 +379,7 @@ pub fn parse_chat_completion(body: &str) -> Result<ChatCompletion, ModelError> {
             .and_then(|m| m.as_str())
             .map(|s| s.to_string()),
         usage: v.get("usage").and_then(Usage::from_value),
+        tool_calls,
     })
 }
 
@@ -417,6 +550,38 @@ mod tests {
             Err(ModelError::Http { status: 502, .. })
         ));
         assert!(parse_chat_completion(r#"{"choices":[]}"#).is_err());
+    }
+
+    #[test]
+    fn tool_calls_parse_body_and_message_wire() {
+        // 只报工具调用、正文为空不是空回复
+        let body = r#"{"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"alpha__echo","arguments":"{\"text\":\"hi\"}"}},{"type":"function","function":{"name":"alpha__fail","arguments":{"x":1}}},{"type":"function","function":{"arguments":"{}"}}]},"finish_reason":"tool_calls"}]}"#;
+        let c = parse_chat_completion(body).unwrap();
+        assert_eq!(c.tool_calls.len(), 2, "缺 name 的条目丢弃");
+        assert_eq!(c.tool_calls[0].id, "call_1");
+        assert_eq!(c.tool_calls[0].arguments, r#"{"text":"hi"}"#);
+        assert_eq!(c.tool_calls[1].id, "memchain_call_1", "缺 id 补序号");
+        assert_eq!(c.tool_calls[1].arguments, r#"{"x":1}"#, "对象形 arguments 转字符串");
+        assert_eq!(c.finish_reason.as_deref(), Some("tool_calls"));
+
+        // 工具表进请求体；空工具表不带字段
+        let msgs = vec![
+            ChatMessage::user("hi"),
+            ChatMessage::assistant_tool_calls("", &c.tool_calls[..1]),
+            ChatMessage::tool_result("call_1", "echo:hi"),
+        ];
+        let tools = vec![json!({"type":"function","function":{"name":"alpha__echo","parameters":{"type":"object"}}})];
+        let body = build_chat_body_with_tools("m", &msgs, &ChatOptions::default(), &tools);
+        assert_eq!(body["tools"][0]["function"]["name"], "alpha__echo");
+        assert_eq!(body["tool_choice"], "auto");
+        assert_eq!(body["messages"][1]["tool_calls"][0]["function"]["name"], "alpha__echo");
+        assert_eq!(body["messages"][2]["role"], "tool");
+        assert_eq!(body["messages"][2]["tool_call_id"], "call_1");
+        // 普通消息不带工具字段（不认字段的提供商不受影响）
+        assert!(body["messages"][0].get("tool_calls").is_none());
+        assert!(body["messages"][0].get("tool_call_id").is_none());
+        let body = build_chat_body_with_tools("m", &msgs[..1], &ChatOptions::default(), &[]);
+        assert!(body.get("tools").is_none() && body.get("tool_choice").is_none());
     }
 
     #[test]

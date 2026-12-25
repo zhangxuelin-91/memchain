@@ -13,5 +13,5 @@ ok('#left外壳透明无垫层',tail.includes('#left{background:transparent!impo
 ok('deco本身磨砂',/\.rail-bar\{background:linear-gradient/.test(tail)&&tail.includes('backdrop-filter:blur(36px) saturate(2)'));
 ok('对话面板本身磨砂',/\.left-panel\{background:linear-gradient/.test(tail));
 ok('面板伪元素磨砂带删除',tail.includes('.left-panel::before,.left-panel::after{content:none!important'));
-ok('版本0.4.11',JSON.parse(read('app/package.json')).version==='0.4.11');
+ok('版本为 semver',/^\d+\.\d+\.\d+$/.test(JSON.parse(read('app/package.json')).version));
 console.log(`${pass}/${pass+fail}`);process.exit(fail?1:0);

@@ -128,7 +128,7 @@ const dataDir = resolve(dunce(process.env.MEMCHAIN_DATA_DIR) || join(here, '..',
 const dbPath = join(dataDir, 'memchain.db');
 const credPath = join(dataDir, 'credentials.json');
 const port = +(process.env.MEMCHAIN_PORT || 17890);
-const VERSION = '0.4.62';
+const VERSION = '0.4.63';
 // 默认工作区：壳传 MEMCHAIN_WORKSPACE=AppData/workspace 并预创建；
 // 无壳直跑时回退应用根 workspace。目录建不出来（被同名文件占、权限、
 // 只读安装目录）时退到数据目录下 workspace 再退用户目录，宁可换个
@@ -641,6 +641,8 @@ const ROUTES = [
   ['DELETE', '/api/providers/:id', 'providers.delete', 'param'],
   ['POST', '/api/models/fetch', 'models.fetch', 'body', { timeout: 60000, channel: 'model' }],
   ['POST', '/api/providers/test', 'providers.test', 'body', { timeout: 60000, channel: 'model' }],
+  ['GET', '/api/embedding/config', 'embedding.config.get', undefined, { channel: 'read' }], ['POST', '/api/embedding/config', 'embedding.config.post', 'body'],
+  ['POST', '/api/embedding/test', 'embedding.test', 'body', { timeout: 60000, channel: 'model' }],
   ['POST', '/api/multi', 'multi.send', 'body', { timeout: 2100000, channel: 'multi' }], // 商讨时长默认30min，动态超时见 multi.send 特殊处理
   // 插件（load 为特殊路由）/ 状态镜像 / 共享 / 任务
   ['GET', '/api/plugins', 'plugins.list'], ['POST', '/api/plugins', 'plugins.create', 'body'],
@@ -722,6 +724,11 @@ const ROUTES = [
   ['GET', '/api/mcp/discover', 'mcp.discover', undefined, { timeout: 120000, channel: 'long' }],
   ['PUT', '/api/mcp/servers', 'mcp.servers.put', 'body'],
   ['POST', '/api/mcp/test', 'mcp.test', 'body', { timeout: 60000, channel: 'long' }],
+  // 对话 MCP/Skill 作用域后端真值：前端 setScope 整表同步，
+  // core 按父链只缩不扩收窄落库，chat 时强制执行（工具环
+  // 只暴露作用域内 MCP 工具）；旧 core 无 op 如实 503
+  ['POST', '/api/scope', 'scope.set', 'body', { outdatedWhat: '作用域后端强制' }],
+  ['GET', '/api/scope', 'scope.get', undefined, { channel: 'read', outdatedWhat: '作用域后端强制' }],
   ['GET', '/api/update/channel', 'update.channel.get', undefined, { channel: 'read' }],
 ].map(([method, pattern, op, payload, opts]) => {
   const names = [];

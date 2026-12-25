@@ -424,11 +424,11 @@ fn memory_injection_session(session_id: Option<String>) -> Option<String> {
 /// kv share-groups 两处都认）+ 子孙关键记忆下行汇总（默认开，
 /// 可按对话关）。指定了 sessionId 却查无此会话时范围为空，
 /// 绝不退回全局（隔离不击穿）。
-fn memory_scope_of(
+/// 会话父链表（DB 真源 + frontend-state 镜像补缺）与镜像
+/// 共享组。记忆范围与作用域父子上限共用同一条父链口径。
+fn session_parent_map(
     store: &Store,
-    session_id: Option<&str>,
-) -> Option<memchain_memory::MemoryScope> {
-    let session_id = session_id.filter(|x| !x.is_empty())?;
+) -> (HashMap<String, Option<String>>, Vec<Json>) {
     let mut by_id: HashMap<String, Option<String>> = HashMap::new();
     if let Ok(rows) = store.list_sessions() {
         for row in rows {
@@ -457,6 +457,15 @@ fn memory_scope_of(
             }
         }
     }
+    (by_id, mirror_groups)
+}
+
+fn memory_scope_of(
+    store: &Store,
+    session_id: Option<&str>,
+) -> Option<memchain_memory::MemoryScope> {
+    let session_id = session_id.filter(|x| !x.is_empty())?;
+    let (by_id, mirror_groups) = session_parent_map(store);
     let mut kv_groups: Vec<Json> = Vec::new();
     if let Ok(Some(raw)) = store.kv_get("share-groups") {
         if let Ok(Json::Arr(items)) = Parser::parse(&raw) {
@@ -541,6 +550,148 @@ fn embedding_config(store: &Store) -> Option<(String, String)> {
     } else {
         Some((provider, model))
     }
+}
+
+/// embedding 配置界面入口（设置 → 模型）：读当前配置（env 优先
+/// 于 kv，与 embedding_config 同口径；env 覆盖时明说界面改了
+/// 也不生效，不假装保存成功）。密钥不在此层：复用所选提供商
+/// 在凭据文件里的 key，界面只选提供商 + 填 embedding 模型名。
+pub(crate) fn handle_embedding_config_get(req: &Json) -> Json {
+    with_store(req, |store| {
+        let env_provider = std::env::var("MEMCHAIN_EMBEDDING_PROVIDER")
+            .ok()
+            .filter(|v| !v.is_empty());
+        let env_model = std::env::var("MEMCHAIN_EMBEDDING_MODEL")
+            .ok()
+            .filter(|v| !v.is_empty());
+        let env_override = env_provider.is_some() || env_model.is_some();
+        let (provider, model) = embedding_config(store).unwrap_or_default();
+        let configured = !provider.is_empty() && !model.is_empty();
+        http_ok(vec![
+            ("configured".into(), Json::Bool(configured)),
+            ("provider".into(), s(provider)),
+            ("model".into(), s(model)),
+            ("envOverride".into(), Json::Bool(env_override)),
+            (
+                "hint".into(),
+                s(if env_override {
+                    "embedding 由环境变量 MEMCHAIN_EMBEDDING_PROVIDER/MODEL 指定，界面修改不生效；要改请改环境变量并重启"
+                } else if configured {
+                    "远程 embedding 已配置：记忆检索会真调厂商 /embeddings，失败自动降级本地向量并标注"
+                } else {
+                    "未配置远程 embedding：记忆检索用本地哈希向量。选一个已添加的提供商并填 embedding 模型名保存即可（密钥复用该提供商的）"
+                }),
+            ),
+        ])
+    })
+}
+
+/// 保存 embedding 配置：provider+model 同填同清；提供商必须
+/// 已添加（没添加明说先去添加，不存指向空气的配置）。
+pub(crate) fn handle_embedding_config_post(req: &Json) -> Json {
+    let b = body_of(req);
+    let provider = js_trim(&pick_str_or_empty(req, &b, "provider")).to_string();
+    let model = js_trim(&pick_str_or_empty(req, &b, "model")).to_string();
+    if provider.is_empty() != model.is_empty() {
+        return http_err(
+            400,
+            "embedding 提供商和模型名要一起填（或一起清空停用）：只填一个不会生效",
+        );
+    }
+    with_store(req, |store| {
+        if !provider.is_empty() {
+            match store.get_provider(&provider) {
+                Ok(Some(_)) => {}
+                Ok(None) => {
+                    return http_err_reason(
+                        400,
+                        "provider_config",
+                        format!(
+                            "提供商 {provider} 还没添加：先在设置 → 模型添加它并填密钥，再回来选它做 embedding"
+                        ),
+                    )
+                }
+                Err(e) => return store_err(e),
+            }
+        }
+        if let Err(e) = store.kv_set("embedding-provider", &provider) {
+            return store_err(e);
+        }
+        if let Err(e) = store.kv_set("embedding-model", &model) {
+            return store_err(e);
+        }
+        http_ok(vec![
+            (
+                "configured".into(),
+                Json::Bool(!provider.is_empty() && !model.is_empty()),
+            ),
+            ("provider".into(), s(provider.clone())),
+            ("model".into(), s(model.clone())),
+            (
+                "hint".into(),
+                s(if provider.is_empty() {
+                    "已停用远程 embedding：记忆检索改用本地哈希向量".to_string()
+                } else {
+                    format!(
+                        "embedding 已保存：{provider} / {model}。点「测试 embedding」真调一次确认密钥与模型可用"
+                    )
+                }),
+            ),
+        ])
+    })
+}
+
+/// 测试 embedding：真调所选（或已保存）提供商的 /embeddings
+/// 一条短文本，成功报向量维度与延迟；失败明说原因，
+/// 不拿本地向量冒充远程连通。
+pub(crate) fn handle_embedding_test(req: &Json) -> Json {
+    let ctx = ctx_of(req);
+    let b = body_of(req);
+    let want_provider = js_trim(&pick_str_or_empty(req, &b, "provider")).to_string();
+    let want_model = js_trim(&pick_str_or_empty(req, &b, "model")).to_string();
+    with_store(req, |store| {
+        let (provider, model) = if !want_provider.is_empty() || !want_model.is_empty() {
+            (want_provider, want_model)
+        } else {
+            embedding_config(store).unwrap_or_default()
+        };
+        if provider.is_empty() || model.is_empty() {
+            return http_err_reason(
+                400,
+                "embedding_not_configured",
+                "还没选 embedding 提供商和模型名：先选已添加的提供商、填 embedding 模型名（如 text-embedding-3-small / BAAI/bge-m3），保存后再测试",
+            );
+        }
+        let (_, client, _) = match resolve_provider(store, &ctx.cred_path, &provider) {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        let t0 = std::time::Instant::now();
+        match client.embed(&model, &["忆链记忆检索测试"]) {
+            Ok(vectors) => {
+                let dim = vectors.first().map(|v| v.len()).unwrap_or(0);
+                http_ok(vec![
+                    ("provider".into(), s(provider)),
+                    ("model".into(), s(model.clone())),
+                    ("dimension".into(), n(dim as i64)),
+                    ("latencyMs".into(), n(t0.elapsed().as_millis() as i64)),
+                    (
+                        "hint".into(),
+                        s(format!(
+                            "embedding 连通：{model} 返回 {dim} 维向量，记忆检索会用它做语义召回"
+                        )),
+                    ),
+                ])
+            }
+            Err(e) => http_err_reason(
+                502,
+                "embedding_failed",
+                format!(
+                    "embedding 没调通（{e}）：核对模型名是不是该提供商的 embedding 模型、密钥是否有权限；没调通前记忆检索用本地向量，不冒充远程"
+                ),
+            ),
+        }
+    })
 }
 
 /// 节点远程向量缓存（core 进程内；键含正文哈希，正文改了自动失效）。
@@ -952,6 +1103,9 @@ pub(crate) fn handle_app_health(req: &Json) -> Json {
             // 能力位：本 core 消费 chat 的 MCP/Skill scope；
             // 旧 core 无此字段，界面据此明说作用域未生效
             ("chatScope".into(), Json::Bool(true)),
+            // 能力位：MCP 真工具环（tools/list 发现 + tools/call
+            // 执行 + 结果回注）与 scope.set 后端强制执行
+            ("chatTools".into(), Json::Bool(true)),
         ])
     })
 }
@@ -2444,29 +2598,293 @@ fn parse_chat_scope(b: &Json) -> Result<Option<(Vec<String>, Vec<String>)>, Stri
     Ok(Some((names("mcp")?, names("skills")?)))
 }
 
+/// 作用域设置的后端真值 kv：{sessionId:{mcp:[],skills:[]}}。
+/// 前端 setScope 经 scope.set 同步（含显式空名单）；chat
+/// 请求名单只是自报，生效名单 = 自报 ∩ 最近已记录祖先
+/// 上限（父子只缩不扩的后端强制，纯逻辑在
+/// memchain_skills::scope）。
+const CHAT_SCOPES_KV: &str = "chat-scopes";
+
+fn recorded_scopes(
+    store: &Store,
+) -> std::collections::BTreeMap<String, memchain_skills::ChatScope> {
+    let mut out = std::collections::BTreeMap::new();
+    let Ok(Some(raw)) = store.kv_get(CHAT_SCOPES_KV) else {
+        return out;
+    };
+    let Ok(state) = Parser::parse(&raw) else {
+        return out;
+    };
+    let Some(Json::Obj(pairs)) = Some(&state) else {
+        return out;
+    };
+    for (id, v) in pairs {
+        let names = |key: &str| -> Vec<String> {
+            v.get(key)
+                .and_then(|x| x.as_arr())
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|m| m.as_str().map(|x| x.to_string()))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        out.insert(
+            id.clone(),
+            memchain_skills::ChatScope::normalized(&names("mcp"), &names("skills")),
+        );
+    }
+    out
+}
+
+fn save_recorded_scopes(
+    store: &Store,
+    recorded: &std::collections::BTreeMap<String, memchain_skills::ChatScope>,
+) -> Result<(), String> {
+    let pairs: Vec<(String, Json)> = recorded
+        .iter()
+        .map(|(id, scope)| {
+            (
+                id.clone(),
+                Json::Obj(vec![
+                    (
+                        "mcp".into(),
+                        Json::Arr(scope.mcp.iter().cloned().map(Json::Str).collect()),
+                    ),
+                    (
+                        "skills".into(),
+                        Json::Arr(scope.skills.iter().cloned().map(Json::Str).collect()),
+                    ),
+                ]),
+            )
+        })
+        .collect();
+    store
+        .kv_set(CHAT_SCOPES_KV, &Json::Obj(pairs).to_line())
+        .map_err(|e| e.to_string())
+}
+
+fn scope_json(scope: &memchain_skills::ChatScope) -> Json {
+    Json::Obj(vec![
+        (
+            "mcp".into(),
+            Json::Arr(scope.mcp.iter().cloned().map(Json::Str).collect()),
+        ),
+        (
+            "skills".into(),
+            Json::Arr(scope.skills.iter().cloned().map(Json::Str).collect()),
+        ),
+    ])
+}
+
+/// 某对话的作用域上限（最近已记录祖先名单）与父链表。
+fn scope_cap_of(
+    store: &Store,
+    session_id: &str,
+    recorded: &std::collections::BTreeMap<String, memchain_skills::ChatScope>,
+) -> Option<memchain_skills::ChatScope> {
+    let (parents, _) = session_parent_map(store);
+    let parents: std::collections::BTreeMap<String, Option<String>> =
+        parents.into_iter().collect();
+    memchain_skills::scope_cap(&parents, recorded, session_id).cloned()
+}
+
+/// 作用域设置同步（POST /api/scope）：body {scopes:{id:
+/// {mcp,skills}}} 整表同步（前端每次 setScope 发全表，
+/// 显式空名单也记录——空是「子对话一个都不能开」的上限，
+/// 与没设过严格区分）。落库前按父链上限逐条收窄（只缩
+/// 不扩，越界剔除并在响应 dropped 里明说），父级缩小
+/// 连带收窄已记录子孙。整表同步以请求为准替换旧表：
+/// 前端删掉的条目（对话删除/重置）后端同步消失。
+pub(crate) fn handle_scope_set(req: &Json) -> Json {
+    let b = body_of(req);
+    let Some(Json::Obj(pairs)) = b.get("scopes") else {
+        return http_err(400, "缺 scopes 对象（{sessionId:{mcp:[],skills:[]}}）");
+    };
+    if pairs.len() > 2000 {
+        return http_err(400, "作用域条目太多（上限 2000 个对话）");
+    }
+    let mut incoming: std::collections::BTreeMap<String, memchain_skills::ChatScope> =
+        std::collections::BTreeMap::new();
+    for (id, v) in pairs {
+        if id.trim().is_empty() || id.chars().count() > 128 {
+            return http_err(400, "作用域里有无效 sessionId");
+        }
+        // 单条形状复用 chat scope 解析（名称校验同口径）
+        let wrapped = Json::Obj(vec![("scope".into(), v.clone())]);
+        match parse_chat_scope(&wrapped) {
+            Ok(Some((mcp, skills))) => {
+                incoming.insert(
+                    id.clone(),
+                    memchain_skills::ChatScope::normalized(&mcp, &skills),
+                );
+            }
+            Ok(None) => {
+                incoming.insert(id.clone(), memchain_skills::ChatScope::default());
+            }
+            Err(hint) => return http_err(400, hint),
+        }
+    }
+    with_store(req, |store| {
+        let (parents, _) = session_parent_map(store);
+        let parents: std::collections::BTreeMap<String, Option<String>> =
+            parents.into_iter().collect();
+        // 按父链深度从根到叶收窄：父条目先定稿，子条目上限
+        // 取最近已定稿祖先（整表同步时祖先条目就在表里）
+        let depth = |id: &str| -> usize {
+            let mut d = 0;
+            let mut cur = parents.get(id).cloned().flatten();
+            let mut seen: Vec<String> = vec![id.to_string()];
+            while let Some(p) = cur {
+                if seen.contains(&p) {
+                    break;
+                }
+                seen.push(p.clone());
+                d += 1;
+                cur = parents.get(&p).cloned().flatten();
+            }
+            d
+        };
+        let mut ids: Vec<String> = incoming.keys().cloned().collect();
+        ids.sort_by_key(|id| depth(id));
+        let mut recorded: std::collections::BTreeMap<
+            String,
+            memchain_skills::ChatScope,
+        > = std::collections::BTreeMap::new();
+        let mut dropped: Vec<Json> = Vec::new();
+        for id in &ids {
+            let requested = incoming.get(id).cloned().unwrap_or_default();
+            let cap = memchain_skills::scope_cap(&parents, &recorded, id).cloned();
+            let eff = memchain_skills::effective_scope(&requested, cap.as_ref());
+            if eff.dropped_any() {
+                dropped.push(Json::Obj(vec![
+                    ("sessionId".into(), s(id.clone())),
+                    (
+                        "mcp".into(),
+                        Json::Arr(eff.dropped_mcp.iter().cloned().map(Json::Str).collect()),
+                    ),
+                    (
+                        "skills".into(),
+                        Json::Arr(
+                            eff.dropped_skills.iter().cloned().map(Json::Str).collect(),
+                        ),
+                    ),
+                ]));
+            }
+            recorded.insert(id.clone(), eff.scope);
+        }
+        // 父级缩小连带：整表已逐条按上限收窄，这里再兜一遍
+        // （父条目不在本次表里、子条目在表里的情形由 cap
+        // 取不到父条目——旧表父条目已被整表替换语义删掉，
+        // 与前端「没设过=不设限」一致，不额外收窄）
+        match save_recorded_scopes(store, &recorded) {
+            Ok(()) => http_ok(vec![
+                ("count".into(), n(recorded.len() as i64)),
+                ("dropped".into(), Json::Arr(dropped)),
+            ]),
+            Err(e) => http_err(500, format!("作用域保存失败：{e}")),
+        }
+    })
+}
+
+/// 作用域真值读回（GET /api/scope）：诊断/对账用。
+pub(crate) fn handle_scope_get(req: &Json) -> Json {
+    with_store(req, |store| {
+        let recorded = recorded_scopes(store);
+        let pairs: Vec<(String, Json)> = recorded
+            .iter()
+            .map(|(id, scope)| (id.clone(), scope_json(scope)))
+            .collect();
+        http_ok(vec![("scopes".into(), Json::Obj(pairs))])
+    })
+}
+
+/// 已添加 MCP 服务器配置（kv mcp-servers 全量，含 env 真值
+/// ——只在 core 进程内传给子进程，不回显前端）。
+fn mcp_server_configs(store: &Store) -> Vec<memchain_skills::McpServerConfig> {
+    let rows = store
+        .kv_get("mcp-servers")
+        .ok()
+        .flatten()
+        .and_then(|raw| Parser::parse(&raw).ok())
+        .and_then(|v| v.as_arr().map(|a| a.to_vec()))
+        .unwrap_or_default();
+    rows.iter()
+        .filter_map(|sv| {
+            let name = sv.get("name").and_then(|v| v.as_str())?.to_string();
+            if name.is_empty() {
+                return None;
+            }
+            let args = sv
+                .get("args")
+                .and_then(|v| v.as_arr())
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|a| a.as_str().map(|x| x.to_string()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let mut env = std::collections::BTreeMap::new();
+            if let Some(Json::Obj(pairs)) = sv.get("env") {
+                for (k, v) in pairs {
+                    if let Some(val) = v.as_str() {
+                        env.insert(k.clone(), val.to_string());
+                    }
+                }
+            }
+            Some(memchain_skills::McpServerConfig {
+                name,
+                command: sv
+                    .get("command")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                args,
+                env,
+            })
+        })
+        .collect()
+}
+
 /// 文件真交付规范（0.4.19）：聊天无工具环时模型总说「不能
 /// 发附件、你自己跑命令保存」——宿主其实能落盘。注入协议：
 /// deliver 块内容由宿主真写进工作区并渲染文档卡，docx/
 /// xlsx/pptx/pdf 由宿主把文本转成真文件。
 const DELIVER_SPEC: &str = "【文件交付】你能交付真文件：宿主会把你输出的 deliver 代码块内容真写进用户工作区，并在对话里渲染成可预览/下载的文档卡。用户要求创建/生成/修改/导出文档或文件（txt/docx/xlsx/pptx/pdf/md/csv/html/代码等）时，必须用 deliver 块交付，格式：\n````deliver filename=\"文件名.docx\" desc=\"一句话说明\"\n文件正文内容\n````\n规则：1) 严禁用「我不能直接发附件/只能给你正文和命令/由你保存为文件」等话术，严禁给 shell/python 命令让用户自己生成文件；2) txt/md/csv/代码正文原样落盘（用户对字数/换行/编码有口径时正文严格按口径，不要多加换行或解释）；3) docx 正文用 Markdown 式 # 标题、- 列表、|表格|，宿主转真 Word；xlsx 正文用 CSV 或 Markdown 表格；pptx 每页用 ## 页标题开头、下面 - 要点；pdf 正文纯文本逐行；4) 一次可多个 deliver 块（最多 6 个）；5) deliver 块外只写简短说明（文件已交付、改了什么），不要把正文再复制一遍到块外；6) 用户只要聊天回答、没要文件时不要硬塞 deliver 块；7) 历史里 [[交付文件|...]] 是宿主落盘后生成的标记，你不要自己输出这种标记，要交付新文件仍用 deliver 块。";
 
-/// 作用域注入文本：已启用 Skill 的 SKILL.md 正文（截断）+
-/// 已启用 MCP 服务器名单。名单对不上真实配置（服务器没添加/
-/// Skill 没检测到）直接报错明说，不让开关假生效、模型瞎编。
-/// 聊天通道尚无 MCP 工具调用环：注入里明说不可调用，
-/// 模型不得声称已使用 MCP 工具。
+/// 作用域注入文本：生效名单（自报 ∩ 祖先上限）内 Skill 的
+/// SKILL.md 正文（截断）+ MCP 服务器名单。越界被剔除的
+/// 项在注入里明说（只缩不扩的后端强制结果）；MCP 名单对
+/// 不上真实配置直接报错，不让开关假生效。MCP 工具经
+/// function calling 真提供（工具环在 handle_chat_send），
+/// 注入里说明调用纪律：需要时真调用、没调用不许声称用过。
 fn chat_scope_system(
     store: &Store,
     ctx: &Ctx,
-    mcp: &[String],
-    skills: &[String],
+    eff: &memchain_skills::EffectiveScope,
 ) -> Result<Option<String>, String> {
-    if mcp.is_empty() && skills.is_empty() {
+    let mcp = &eff.scope.mcp;
+    let skills = &eff.scope.skills;
+    if mcp.is_empty() && skills.is_empty() && !eff.dropped_any() {
         return Ok(None);
     }
     let mut parts: Vec<String> = vec![
         "以下是本会话作用域内启用的能力（未启用的 MCP/Skill 不在此列，不要声称能用）：".to_string(),
     ];
+    if eff.dropped_any() {
+        let mut dropped: Vec<String> = eff
+            .dropped_mcp
+            .iter()
+            .map(|n| format!("MCP「{n}」"))
+            .collect();
+        dropped.extend(eff.dropped_skills.iter().map(|n| format!("Skill「{n}」")));
+        parts.push(format!(
+            "（{} 超出父对话作用域上限，已按只缩不扩规则剔除、本轮不可用；要在子对话用先去父对话作用域里启用。）",
+            dropped.join("、")
+        ));
+    }
     if !skills.is_empty() {
         let home = std::env::var("HOME")
             .or_else(|_| std::env::var("USERPROFILE"))
@@ -2540,7 +2958,7 @@ fn chat_scope_system(
             }
         }
         parts.push(format!(
-            "【MCP 作用域】本会话启用的 MCP 服务器：{}。注意：当前聊天通道还没有 MCP 工具调用能力，你不能真正调用这些服务器的工具，也不要声称已经调用；需要工具时如实说明，并给出不用工具也能做的部分。",
+            "【MCP 作用域】本会话启用的 MCP 服务器：{}。这些服务器的工具已通过 function calling 真提供给你（工具名形如 服务器__工具）：需要查数据/执行操作时直接调用工具，拿到结果再回答；没真正调用就不要声称已调用或编造工具结果；工具返回错误时如实说明并给出不用工具也能做的部分。作用域外的服务器和工具本轮不可用，不要尝试调用。",
             mcp.join("、")
         ));
     }
@@ -2783,10 +3201,40 @@ pub(crate) fn handle_chat_send(req: &Json, emit: &mut dyn FnMut(Json)) -> Json {
         },
     };
     let mut resolved_client: Option<OpenAiClient> = None;
+    // 作用域生效名单与 MCP 配置在 with_store 内算好带出：
+    // spawn MCP 服务器（最长 10s/台）不能占着 store 全局锁
+    let mut effective_scope: Option<memchain_skills::EffectiveScope> = None;
+    let mut mcp_configs: Vec<memchain_skills::McpServerConfig> = Vec::new();
     let prepared = with_store(req, |store| {
-        // 作用域注入排在记忆注入之前（开关决定本会话能用什么）
+        // 作用域注入排在记忆注入之前（开关决定本会话能用什么）。
+        // 后端强制执行：生效名单 = 请求自报名单 ∩ 最近已记录
+        // 祖先上限（只缩不扩），越界剔除并在注入里明说；
+        // 无 sessionId 时无父链可查，按自报名单（旧客户端口径）。
         if let Some((mcp, skills)) = &chat_scope {
-            match chat_scope_system(store, &ctx, mcp, skills) {
+            let requested =
+                memchain_skills::ChatScope::normalized(mcp, skills);
+            let session_id =
+                memory_injection_session(pick_str(req, &b, &["sessionId"]));
+            let mut recorded = recorded_scopes(store);
+            let cap = session_id
+                .as_deref()
+                .and_then(|sid| scope_cap_of(store, sid, &recorded));
+            let eff = memchain_skills::effective_scope(&requested, cap.as_ref());
+            // 补记：本会话从未同步过作用域且本轮启用了能力时，
+            // 把生效名单记为其显式设置，子对话才有上限可查
+            // （旧前端/未同步场景）。只补不覆盖：显式空名单等
+            // 权威设置只经 scope.set 改，chat 自报改不动它；
+            // 空名单不补记（没设过与设空严格区分，见 scope.set）。
+            if let Some(sid) = &session_id {
+                if !eff.scope.is_empty() && !recorded.contains_key(sid) {
+                    recorded.insert(sid.clone(), eff.scope.clone());
+                    let _ = save_recorded_scopes(store, &recorded);
+                }
+            }
+            if !eff.scope.mcp.is_empty() {
+                mcp_configs = mcp_server_configs(store);
+            }
+            match chat_scope_system(store, &ctx, &eff) {
                 Ok(Some(system)) => {
                     let mut injected = vec![ChatMessage::new("system", system)];
                     injected.extend(messages.clone());
@@ -2795,6 +3243,7 @@ pub(crate) fn handle_chat_send(req: &Json, emit: &mut dyn FnMut(Json)) -> Json {
                 Ok(None) => {}
                 Err(hint) => return http_err(400, hint),
             }
+            effective_scope = Some(eff);
         }
         // 注入相关记忆（SLC 裁剪：最相关 5 条，按层截断，总量 ≤4000 字）
         // 缺 sessionId 时 fail-closed：不注入，绝不退回全库
@@ -3004,6 +3453,123 @@ pub(crate) fn handle_chat_send(req: &Json, emit: &mut dyn FnMut(Json)) -> Json {
             ],
         )
     };
+    // MCP 真工具环：作用域内有 MCP 服务器时，先连服务器发现
+    // 工具（只连作用域内的，越界服务器不 spawn），带工具表
+    // 非流式轮次让模型报调用 -> 注册表真执行（作用域外工具
+    // 名拒绝）-> 结果以 tool 消息回注 -> 直到模型给出正文。
+    // 连接/发现失败 phase=pre 人话报错，不假装工具可用；
+    // 轮次上限 8，超限后转普通流式让模型基于已有结果收尾。
+    if let Some(eff) = &effective_scope {
+        if !eff.scope.mcp.is_empty() {
+            let client_version = if !ctx.code_version.is_empty() {
+                ctx.code_version.clone()
+            } else if !ctx.shell_version.is_empty() {
+                ctx.shell_version.clone()
+            } else {
+                "memchain".to_string()
+            };
+            let mut registry = match memchain_skills::McpToolRegistry::connect_scoped(
+                &mcp_configs,
+                &eff.scope,
+                &client_version,
+            ) {
+                Ok(r) => r,
+                Err(hint) => return pre_err(502, hint),
+            };
+            if registry.is_empty() {
+                // 服务器连上了但没暴露工具：明说，不让模型瞎编调用
+                messages.insert(
+                    0,
+                    ChatMessage::new(
+                        "system",
+                        format!(
+                            "【MCP 工具】作用域内服务器（{}）已连接但没有暴露任何工具，本轮不能调用工具；需要工具时如实说明。",
+                            eff.scope.mcp.join("、")
+                        ),
+                    ),
+                );
+            } else {
+                let tools = registry.openai_tools();
+                for _round in 0..8 {
+                    let completion = match client.chat_complete_with_tools(
+                        &model, &messages, &opts, &tools,
+                    ) {
+                        Ok(c) => c,
+                        Err(e) => {
+                            return stream_err(e.upstream_status() as i64, e.to_string())
+                        }
+                    };
+                    if let Some(u) = &completion.usage {
+                        emit(Json::Obj(vec![
+                            ("ok".into(), Json::Bool(true)),
+                            ("event".into(), s("usage")),
+                            ("usage".into(), usage_json(&Some(u.clone()))),
+                        ]));
+                    }
+                    if completion.tool_calls.is_empty() {
+                        if completion.text.trim().is_empty() {
+                            return stream_err(
+                                502,
+                                "模型返回了空回复（没有正文），检查模型或稍后重试"
+                                    .to_string(),
+                            );
+                        }
+                        emit(Json::Obj(vec![
+                            ("ok".into(), Json::Bool(true)),
+                            ("event".into(), s("delta")),
+                            ("content".into(), s(completion.text)),
+                            (
+                                "reasoningContent".into(),
+                                s(completion.reasoning_content),
+                            ),
+                        ]));
+                        return http_ok(vec![("phase".into(), s("stream"))]);
+                    }
+                    if !completion.reasoning_content.is_empty() {
+                        emit(Json::Obj(vec![
+                            ("ok".into(), Json::Bool(true)),
+                            ("event".into(), s("delta")),
+                            ("content".into(), s("")),
+                            (
+                                "reasoningContent".into(),
+                                s(completion.reasoning_content.clone()),
+                            ),
+                        ]));
+                    }
+                    let calls = completion.tool_calls.clone();
+                    messages.push(ChatMessage::assistant_tool_calls(
+                        completion.text.clone(),
+                        &calls,
+                    ));
+                    for call in &calls {
+                        emit(Json::Obj(vec![
+                            ("ok".into(), Json::Bool(true)),
+                            ("event".into(), s("delta")),
+                            ("content".into(), s("")),
+                            (
+                                "reasoningContent".into(),
+                                s(format!("正在调用 MCP 工具 {}…\n", call.name)),
+                            ),
+                        ]));
+                        let outcome = registry.execute(&call.name, &call.arguments);
+                        let result_text = if outcome.is_error {
+                            format!("工具执行出错：{}", outcome.text)
+                        } else {
+                            outcome.text
+                        };
+                        messages.push(ChatMessage::tool_result(
+                            call.id.clone(),
+                            result_text,
+                        ));
+                    }
+                }
+                messages.push(ChatMessage::new(
+                    "system",
+                    "工具调用轮次已达上限（8 轮），不要再调用工具，基于已拿到的工具结果直接给出最终回答；信息不足就如实说明缺什么。",
+                ));
+            }
+        }
+    }
     let chunks = match client.chat_stream(&model, &messages, &opts) {
         Ok(c) => c,
         Err(e) => return stream_err(e.upstream_status() as i64, e.to_string()),
@@ -4048,12 +4614,20 @@ fn team_remote_err(req: &Json, base: &str, code: &str, fallback_member: Option<&
     }
 }
 
+/// 队长机地址后端归一（手动地址兜底）：裸 IP/host:port
+/// 补 http 与默认端口、尾路径剥到 origin，与前端
+/// normalizeCaptainUrl 同规则（memchain-team lan）。前端
+/// 已归一时幂等；绕过前端直调 API 填裸地址也能连，
+/// 不再只回「缺队长机地址」让用户猜格式。非法回 None。
+fn captain_base_of(req: &Json, b: &Json) -> Option<String> {
+    memchain_team::normalize_captain_url(&pick_str_or_empty(req, b, "captainUrl"))
+}
+
 pub(crate) fn handle_team_sync_from(req: &Json) -> Json {
     let b = body_of(req);
-    let captain_url = pick_str_or_empty(req, &b, "captainUrl");
-    if captain_url.is_empty() {
-        return http_err(500, "缺队长机地址");
-    }
+    let Some(captain_url) = captain_base_of(req, &b) else {
+        return http_err(400, "队长机地址不对：填队长电脑的局域网 IP（如 192.168.1.5）或完整地址");
+    };
     // 自定义码规范化大写：本机记录/队长机查房同口径
     let code = memchain_team::normalize_room_code(
         &pick_str_or_empty(req, &b, "code"),
@@ -4110,21 +4684,18 @@ pub(crate) fn handle_team_sync_from(req: &Json) -> Json {
 
 pub(crate) fn handle_team_mirror(req: &Json) -> Json {
     let b = body_of(req);
-    let base = pick_str_or_empty(req, &b, "captainUrl")
-        .trim_end_matches('/')
-        .to_string();
+    let base = captain_base_of(req, &b).unwrap_or_default();
     // 自定义码规范化大写：令牌 kv 键与队长机查房同口径，
     // 改名后前端更新到新码时令牌格不因大小写分叉
     let code = memchain_team::normalize_room_code(
         &pick_str_or_empty(req, &b, "code"),
     )
     .unwrap_or_else(|| pick_str_or_empty(req, &b, "code"));
-    let lower = base.to_lowercase();
-    if !(lower.starts_with("http://") || lower.starts_with("https://"))
-        || base.len() <= "https://".len() - 1
-        || code.is_empty()
-    {
-        return http_err(400, "缺队长机地址或邀请码");
+    if base.is_empty() || code.is_empty() {
+        return http_err(
+            400,
+            "缺队长机地址或邀请码（地址可只填队长电脑局域网 IP，如 192.168.1.5）",
+        );
     }
     let member_id = pick_str(req, &b, &["memberId"]);
     let since = {
@@ -4204,21 +4775,14 @@ pub(crate) fn handle_team_mirror(req: &Json) -> Json {
 /// 队长机按 collab 矩阵把关，这里只做形状校验与转发。
 pub(crate) fn handle_team_push_remote(req: &Json) -> Json {
     let b = body_of(req);
-    let base = pick_str_or_empty(req, &b, "captainUrl")
-        .trim_end_matches('/')
-        .to_string();
+    let base = captain_base_of(req, &b).unwrap_or_default();
     let code = memchain_team::normalize_room_code(
         &pick_str_or_empty(req, &b, "code"),
     )
     .unwrap_or_else(|| pick_str_or_empty(req, &b, "code"));
     let member_id = pick_str_or_empty(req, &b, "memberId");
     let kind = pick_str_or_empty(req, &b, "type");
-    let lower = base.to_lowercase();
-    if !(lower.starts_with("http://") || lower.starts_with("https://"))
-        || code.is_empty()
-        || member_id.is_empty()
-        || kind.is_empty()
-    {
+    if base.is_empty() || code.is_empty() || member_id.is_empty() || kind.is_empty() {
         return http_err(400, "缺队长机地址、邀请码、成员标识或事件类型");
     }
     let payload_json = match pick(req, &b, "payload") {
@@ -5985,6 +6549,60 @@ mod tests {
     }
 
     #[test]
+    fn embedding_config_ops_honest_states() {
+        // embedding 界面入口：未配明说、提供商未添加拒绝、
+        // 保存后可读回、测试未配明说、停用清干净
+        let root = TempDir::new("embedding");
+        let ctx = format!(
+            r#""dbPath":{},"credPath":{},"dataDir":{},"appRoot":{},"workspace":{},"codeVersion":"0.4.62""#,
+            root.json_path("memchain.db"),
+            root.json_path("credentials.json"),
+            root.json_path(""),
+            root.json_path(""),
+            root.json_path("ws")
+        );
+        let v = req(&format!(r#"{{"op":"embedding.config.get",{ctx}}}"#));
+        assert_eq!(body(&v).get("configured"), Some(&Json::Bool(false)), "{v:?}");
+        // 只填一个拒绝
+        let v = req(&format!(
+            r#"{{"op":"embedding.config.post",{ctx},"body":{{"provider":"siliconflow","model":""}}}}"#
+        ));
+        assert!(!is_ok(&v), "{v:?}");
+        // 提供商未添加拒绝，不存指向空气的配置
+        let v = req(&format!(
+            r#"{{"op":"embedding.config.post",{ctx},"body":{{"provider":"siliconflow","model":"BAAI/bge-m3"}}}}"#
+        ));
+        assert!(!is_ok(&v), "{v:?}");
+        assert!(v.to_line().contains("还没添加"), "{v:?}");
+        // 测试未配明说，不拿本地向量冒充
+        let v = req(&format!(r#"{{"op":"embedding.test",{ctx},"body":{{}}}}"#));
+        assert!(!is_ok(&v), "{v:?}");
+        assert!(v.to_line().contains("embedding_not_configured"), "{v:?}");
+        // 添加提供商后保存成功并可读回
+        let v = req(&format!(
+            r#"{{"op":"providers.upsert",{ctx},"body":{{"id":"siliconflow","name":"硅基流动","baseUrl":"https://api.siliconflow.cn/v1","models":["BAAI/bge-m3"]}}}}"#
+        ));
+        assert!(v.to_line().contains("\"ok\":true"), "{v:?}");
+        let v = req(&format!(
+            r#"{{"op":"embedding.config.post",{ctx},"body":{{"provider":"siliconflow","model":"BAAI/bge-m3"}}}}"#
+        ));
+        assert!(is_ok(&v), "{v:?}");
+        let v = req(&format!(r#"{{"op":"embedding.config.get",{ctx}}}"#));
+        assert_eq!(body(&v).get("configured"), Some(&Json::Bool(true)), "{v:?}");
+        assert_eq!(
+            body(&v).get("model").and_then(|x| x.as_str()),
+            Some("BAAI/bge-m3")
+        );
+        // 停用：同清
+        let v = req(&format!(
+            r#"{{"op":"embedding.config.post",{ctx},"body":{{"provider":"","model":""}}}}"#
+        ));
+        assert!(is_ok(&v), "{v:?}");
+        let v = req(&format!(r#"{{"op":"embedding.config.get",{ctx}}}"#));
+        assert_eq!(body(&v).get("configured"), Some(&Json::Bool(false)), "{v:?}");
+    }
+
+    #[test]
     fn route_ops_roundtrip() {
         let root = TempDir::new("roundtrip");
         let db = root.json_path("memchain.db");
@@ -6233,26 +6851,107 @@ mod tests {
             shell_version: String::new(),
             node_path: String::new(),
         };
-        let sys = chat_scope_system(&store, &ctx, &["alpha".to_string()], &["demo".to_string()])
+        let eff_of = |mcp: &[&str], skills: &[&str]| {
+            memchain_skills::effective_scope(
+                &memchain_skills::ChatScope::normalized(
+                    &mcp.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+                    &skills.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+                ),
+                None,
+            )
+        };
+        let sys = chat_scope_system(&store, &ctx, &eff_of(&["alpha"], &["demo"]))
             .unwrap()
             .unwrap();
         assert!(sys.contains("先列提纲再回答"), "{sys}");
         assert!(
-            sys.contains("alpha") && sys.contains("不能真正调用"),
+            sys.contains("alpha") && sys.contains("function calling 真提供"),
             "{sys}"
         );
-        let err = chat_scope_system(&store, &ctx, &["ghost".to_string()], &[]).unwrap_err();
+        let err = chat_scope_system(&store, &ctx, &eff_of(&["ghost"], &[])).unwrap_err();
         assert!(err.contains("没添加的 MCP"), "{err}");
         // Skill 预检降级：本机缺失不整轮报错，跳过并明说
         // （团队队长选的 Skill 队员本机可能没有）
-        let sys = chat_scope_system(&store, &ctx, &[], &["ghost".to_string()])
+        let sys = chat_scope_system(&store, &ctx, &eff_of(&[], &["ghost"]))
             .unwrap()
             .unwrap();
         assert!(
             sys.contains("ghost") && sys.contains("已跳过未启用"),
             "{sys}"
         );
-        assert_eq!(chat_scope_system(&store, &ctx, &[], &[]).unwrap(), None);
+        assert_eq!(chat_scope_system(&store, &ctx, &eff_of(&[], &[])).unwrap(), None);
+        // 越界剔除在注入里明说（只缩不扩后端强制结果）
+        let cap = memchain_skills::ChatScope::normalized(&["alpha".to_string()], &[]);
+        let eff = memchain_skills::effective_scope(
+            &memchain_skills::ChatScope::normalized(
+                &["alpha".to_string(), "beta".to_string()],
+                &["demo".to_string()],
+            ),
+            Some(&cap),
+        );
+        let sys = chat_scope_system(&store, &ctx, &eff).unwrap().unwrap();
+        assert!(sys.contains("beta") && sys.contains("只缩不扩"), "{sys}");
+        assert!(!sys.contains("先列提纲"), "越界 Skill 正文不注入: {sys}");
+    }
+
+    #[test]
+    fn scope_set_get_and_parent_cap_enforcement() {
+        // scope.set 整表同步：父 p 只开 alpha，子 c 自报
+        // alpha+beta+demo -> 落库收窄到 alpha、dropped 明说；
+        // 孙 g 自报 beta -> 上限取最近祖先 c（alpha）全剔除。
+        // 显式空名单 e 记录为空（与没设过区分）。
+        let root = TempDir::new("scope-set");
+        let ctx = format!(
+            r#""dbPath":{}"#,
+            root.json_path("memchain.db"),
+        );
+        // 父链落 DB：p -> c -> g，e 独立
+        for (id, parent) in [
+            ("p", "null"),
+            ("c", r#""p""#),
+            ("g", r#""c""#),
+            ("e", "null"),
+        ] {
+            let v = req(&format!(
+                r#"{{"op":"sessions.create",{ctx},"body":{{"id":"{id}","title":"{id}","parent":{parent}}}}}"#
+            ));
+            assert!(matches!(v.get("ok"), Some(Json::Bool(true))), "{id}: {v:?}");
+        }
+        let v = req(&format!(
+            r#"{{"op":"scope.set",{ctx},"body":{{"scopes":{{"p":{{"mcp":["alpha"],"skills":[]}},"c":{{"mcp":["alpha","beta"],"skills":["demo"]}},"g":{{"mcp":["beta"],"skills":[]}},"e":{{"mcp":[],"skills":[]}}}}}}}}"#
+        ));
+        assert!(is_ok(&v), "{v:?}");
+        let dropped = body(&v).get("dropped").cloned().unwrap_or(Json::Null);
+        let dropped_text = dropped.to_line();
+        assert!(dropped_text.contains("beta") && dropped_text.contains("demo"),
+            "{dropped_text}");
+        let v = req(&format!(r#"{{"op":"scope.get",{ctx}}}"#));
+        let scopes = body(&v).get("scopes").cloned().unwrap_or(Json::Null);
+        assert_eq!(
+            scopes.get("c").and_then(|x| x.get("mcp")).map(|x| x.to_line()),
+            Some(r#"["alpha"]"#.to_string()),
+            "{scopes:?}"
+        );
+        assert_eq!(
+            scopes.get("g").and_then(|x| x.get("mcp")).map(|x| x.to_line()),
+            Some("[]".to_string()),
+            "孙越界全剔除: {scopes:?}"
+        );
+        assert!(scopes.get("e").is_some(), "显式空名单有条目: {scopes:?}");
+        // chat 上限判定同源：g 的 cap 是 c 的 alpha
+        let store = Store::open(&root.0.join("memchain.db")).unwrap();
+        let recorded = recorded_scopes(&store);
+        let cap = scope_cap_of(&store, "g", &recorded).unwrap();
+        assert_eq!(cap.mcp, vec!["alpha"]);
+        assert_eq!(scope_cap_of(&store, "p", &recorded), None);
+        // 坏形状报错不落库
+        let v = req(&format!(
+            r#"{{"op":"scope.set",{ctx},"body":{{"scopes":{{"p":{{"mcp":"alpha"}}}}}}}}"#
+        ));
+        assert!(!is_ok(&v), "{v:?}");
+        let v = req(&format!(r#"{{"op":"scope.get",{ctx}}}"#));
+        assert!(body(&v).get("scopes").and_then(|x| x.get("p")).is_some(),
+            "坏同步不冲掉旧表");
     }
 
     #[test]

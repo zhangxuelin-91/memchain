@@ -103,6 +103,74 @@ function speakSystem(text: string, opts: SpeakOpts, seq: number): void {
   }
 }
 
+/** 自定义引擎缺什么明说；null = 配置齐全可真发请求 */
+export function ttsCustomGap(custom: TtsCustom = loadTtsCustom()): string | null {
+  if (!custom.endpoint.trim() && !custom.model.trim()) {
+    return '还没配自定义语音引擎：填引擎地址和模型名后可测试；不填就用系统语音朗读';
+  }
+  if (!custom.endpoint.trim()) return '缺引擎地址：如 https://api.siliconflow.cn/v1';
+  if (!/^https?:\/\/[^\s/]+/.test(custom.endpoint.trim())) {
+    return '引擎地址格式不对：填完整的 http(s) 地址';
+  }
+  if (!custom.model.trim()) return '缺模型名：如 FunAudioLLM/CosyVoice2-0.5B';
+  return null;
+}
+
+/** 音色留空时的默认：硅基流动 CosyVoice 的 voice 须是「模型:音色」
+ * 形式（如 FunAudioLLM/CosyVoice2-0.5B:anna），填 alloy 会被拒 */
+export function ttsDefaultVoice(custom: TtsCustom): string {
+  if (custom.voice.trim()) return custom.voice.trim();
+  if (/cosyvoice/i.test(custom.model)) return `${custom.model.trim()}:anna`;
+  return 'alloy';
+}
+
+async function fetchCustomSpeech(
+  text: string, custom: TtsCustom,
+): Promise<Blob> {
+  const gap = ttsCustomGap(custom);
+  if (gap) throw new Error(gap);
+  const base = custom.endpoint.trim().replace(/\/+$/, '');
+  const url = /\/audio\/speech$/.test(base) ? base : `${base}/audio/speech`;
+  let r: Response;
+  try {
+    r = await fetch(url, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        ...(custom.apiKey ? { authorization: `Bearer ${custom.apiKey}` } : {}),
+      },
+      body: JSON.stringify({
+        model: custom.model.trim(),
+        voice: ttsDefaultVoice(custom),
+        input: text.slice(0, 4000),
+      }),
+    });
+  } catch (e) {
+    throw new Error(`语音引擎连不上（${e instanceof Error ? e.message : String(e)}）：`
+      + '确认地址可达、网络正常');
+  }
+  if (!r.ok) {
+    const detail = (await r.text().catch(() => '')).slice(0, 200);
+    const hint = r.status === 401 || r.status === 403
+      ? '，多半是密钥不对或没填密钥'
+      : r.status === 404 ? '，多半是地址或模型名不对' : '';
+    throw new Error(`语音引擎返回 ${r.status}${hint}${detail ? `：${detail}` : ''}`);
+  }
+  const blob = await r.blob();
+  if (!blob.size) throw new Error('语音引擎返回了空音频');
+  return blob;
+}
+
+/** 测试自定义语音引擎：真发一句短合成请求，成功报字节数与耗时；
+ * 没配/连不上/密钥错都抛人话错误，不假装连通 */
+export async function testTtsCustom(
+  custom: TtsCustom = loadTtsCustom(),
+): Promise<{ bytes: number; latencyMs: number }> {
+  const t0 = Date.now();
+  const blob = await fetchCustomSpeech('你好，我是忆链。', custom);
+  return { bytes: blob.size, latencyMs: Date.now() - t0 };
+}
+
 /** 朗读一段文字：配了自定义引擎先走它（出真音频），失败回退系统语音并明说 */
 export async function speakText(text: string, opts: SpeakOpts = {}): Promise<void> {
   stopSpeaking();
@@ -110,22 +178,8 @@ export async function speakText(text: string, opts: SpeakOpts = {}): Promise<voi
   const custom = loadTtsCustom();
   if (custom.endpoint.trim() && custom.model.trim()) {
     try {
-      const base = custom.endpoint.trim().replace(/\/+$/, '');
-      const url = /\/audio\/speech$/.test(base) ? base : `${base}/audio/speech`;
-      const r = await fetch(url, {
-        method: 'POST',
-        headers: {
-          'content-type': 'application/json',
-          ...(custom.apiKey ? { authorization: `Bearer ${custom.apiKey}` } : {}),
-        },
-        body: JSON.stringify({
-          model: custom.model.trim(),
-          voice: custom.voice.trim() || 'alloy',
-          input: ttsChunks(text).join('').slice(0, 4000),
-        }),
-      });
-      if (!r.ok) throw new Error(`语音引擎返回 ${r.status}`);
-      const blob = await r.blob();
+      const blob = await fetchCustomSpeech(
+        ttsChunks(text).join(''), custom);
       if (seq !== speakSeq) return;
       const audio = new Audio(URL.createObjectURL(blob));
       currentAudio = audio;

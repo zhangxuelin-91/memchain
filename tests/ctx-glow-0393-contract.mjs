@@ -12,5 +12,5 @@ check('轨道裁剪与光晕不裁',tsx.includes('className="track-clip"')&&css.
 check('图例黑白同步',tsx.includes('var(--ink) 88%')&&tsx.includes('var(--ink) 14%'));
 check('暗色光晕加强',css.includes('html[data-theme="dark"] .ctxbar .ctx-head'));
 const vers=['package.json','app/package.json','src-tauri/tauri.conf.json'].map(p=>JSON.parse(read(p)).version);
-check('版本号统一0.4.11',vers.every(v=>v==='0.4.11')&&read('src-tauri/Cargo.toml').includes('version = "0.4.11"')&&read('sidecar/server.mjs').includes("const VERSION = '0.4.11'"));
+check('版本号五处统一',vers.every(v=>v===vers[0])&&read('src-tauri/Cargo.toml').includes('version = "'+vers[0]+'"')&&read('sidecar/server.mjs').includes("const VERSION = '"+vers[0]+"'"));
 console.log(`${pass}/${pass+fail}`);process.exit(fail?1:0);

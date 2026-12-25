@@ -76,18 +76,19 @@ ok('头像菜单窄窗钳位', sidebar.includes('calc(100vw - 264px)'));
 ok('拖拽幽灵行钳位', sidebar.includes('innerWidth - Math.min(drag.w, 240) - 8')
   && sidebar.includes('innerHeight - 64'));
 // 版本四处+根
-ok('版本0.4.61四处统一',
-  read('src-tauri/Cargo.toml').includes('version = "0.4.61"')
-  && read('src-tauri/tauri.conf.json').includes('"version": "0.4.61"')
-  && read('app/package.json').includes('"version": "0.4.61"')
-  && read('sidecar/server.mjs').includes("const VERSION = '0.4.61'"));
-ok('根package.json同步0.4.61', read('package.json').includes('"version": "0.4.61"'));
-ok('manifest0.4.61 installer沿用0.4.31含sha', (() => {
+const curVer = JSON.parse(read('app/package.json')).version;
+ok('版本四处统一（不 pin 具体版本）',
+  read('src-tauri/Cargo.toml').includes('version = "' + curVer + '"')
+  && read('src-tauri/tauri.conf.json').includes('"version": "' + curVer + '"')
+  && read('sidecar/server.mjs').includes("const VERSION = '" + curVer + "'"));
+ok('根package.json同步当前版本', read('package.json').includes('"version": "' + curVer + '"'));
+ok('manifest与当前版本一致 installer含sha', (() => {
   const m = JSON.parse(read('update/manifest.json'));
-  return m.version === '0.4.61' && m.packageUrl === 'package-0.4.61.json'
-    && m.installer?.version === '0.4.31' && /^[0-9a-f]{64}$/.test(m.installer.sha256 || '')
+  return m.version === curVer && m.packageUrl === `package-${curVer}.json`
+    && /^\d+\.\d+\.\d+$/.test(m.installer?.version || '')
+    && /^[0-9a-f]{64}$/.test(m.installer.sha256 || '')
     && /^[0-9a-f]{64}$/.test(m.sha256 || '');
 })());
-ok('package-0.4.61存在', existsSync(new URL('../update/package-0.4.61.json', import.meta.url)));
+ok('当前版本 package 存在', existsSync(new URL(`../update/package-${curVer}.json`, import.meta.url)));
 console.log(`closeout-0461: ${pass}/${pass + fail}`);
 process.exit(fail ? 1 : 0);

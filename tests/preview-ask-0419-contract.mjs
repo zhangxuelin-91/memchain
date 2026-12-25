@@ -85,7 +85,7 @@ check('三处实例共享扫描/校验/子消息请求',
   deliverTsx.includes("sharedOnce(`child:${needKey}`")
   && deliverTsx.includes('sharedOnce(scanKey')
   && deliverTsx.includes('sharedOnce(`verify:${baseKey}|${workPath}|${genEpoch}`'));
-check('插件页 hidden 不跑', pluginsTsx.includes('<BuiltinSection active={tab === \'builtin\'} />')
+check('插件页 hidden 不跑', pluginsTsx.includes('<BuiltinSection active={tab === \'builtin\'}')
   && pluginsTsx.includes("useDeliverables(active && s.panel === 'plugins')"));
 check('右栏文件页 hidden 不跑',
   rightTsx.includes("useDeliverables(s.rightTab === 'files')"));

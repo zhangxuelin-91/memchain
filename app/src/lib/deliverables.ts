@@ -308,6 +308,8 @@ export function extractPaths(text: string): string[] {
     '导出', '保存', '创建', '修改', '打开', '查看', '检查', '发送',
     '上传', '下载', '这是', '那是', '文件', '路径', '位于', '放在',
     '输出', '产出', '本地', '这里', '那里', '附件', '另见', '详见',
+    '重复', '再次', '另外', '还有', '子交付', '主交付', '本次', '这次',
+    '上述', '以下', '如下', '其中', '分别', '包含', '包括',
     '参见', '版本', '已生成', '已完成', '见']);
   const extTail = new RegExp(String.raw`\.(?:${EXT})$`, 'i');
   rest = rest.replace(SPACE_PATH_RE, (whole) => {
@@ -399,8 +401,11 @@ export function deliverablesOf(
   const fullNames = new Set(collected
     .filter((d) => /[\\/]/.test(d.path))
     .map((d) => d.name.toLowerCase()));
+  // 裸卡名是已见全路径文件名的空格尾巴（「重复 校园通.apk」
+  // 启发式吞了正文词）也视为同一交付，不重复出卡
   return collected.filter((d) => /[\\/]/.test(d.path)
-    || !fullNames.has(d.name.toLowerCase()));
+    || (!fullNames.has(d.name.toLowerCase())
+      && ![...fullNames].some((n) => d.name.toLowerCase().endsWith(` ${n}`))));
 }
 
 /** 并入工作区扫描结果（本对话期间产生），新的在前。

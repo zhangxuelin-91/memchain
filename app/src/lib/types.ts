@@ -37,6 +37,9 @@ export interface Health {
   /** core 是否消费 chat 的 MCP/Skill scope（旧 core 无此字段，
    * 作用域开关在旧 core 上不生效，界面据此明说降级） */
   chatScope?: boolean;
+  /** core 是否有 MCP 真工具环（tools/list+call+回注）与
+   * 作用域后端强制（旧 core 无此字段，MCP 只注入名单） */
+  chatTools?: boolean;
 }
 
 /** GET /api/providers 行（models 已由 api 客户端从 JSON 字符串解析；密钥只有尾号） */

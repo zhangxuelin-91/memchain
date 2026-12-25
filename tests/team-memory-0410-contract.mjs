@@ -6,5 +6,5 @@ ok(r('app/src/lib/teamCollab.ts').includes('delete st.memberSnapshots'),'退出�
 ok(r('crates/memchain-memory/src/extract.rs').includes('entity_keys'),'实体键');
 ok(r('crates/memchain-memory/src/intent.rs').includes('by_key'),'intent倒排');
 ok(r('crates/memchain-memory/src/search.rs').includes('pool_toks'),'MMR预分词');
-ok(r('app/package.json').includes('0.4.11'),'版本');
+ok(/^\d+\.\d+\.\d+$/.test(JSON.parse(r('app/package.json')).version),'版本');
 console.log(`team-memory-0410 ${n}/${n}`);

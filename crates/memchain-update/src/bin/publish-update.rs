@@ -303,19 +303,21 @@ fn run_publish(
 
     // 0.4.26 死循环根治：0.4.22 安装包 src-tauri/Cargo.toml
     // 漏升（壳自报 0.4.21）而 manifest installer=0.4.22，
-    // needsReinstall 恒真、装完还判旧、无限重装。四处版本
-    // （壳 Cargo/tauri.conf/app package/sidecar VERSION）必须
+    // needsReinstall 恒真、装完还判旧、无限重装。五处版本
+    // （壳 Cargo/tauri.conf/app package/根 package/sidecar
+    // VERSION；根 package 曾漏升停在 0.4.25 到 0.4.61）必须
     // 与发布版本一致，漏升一处直接拦下不发布。
     for (rel, needle) in [
         ("src-tauri/Cargo.toml", format!("version = \"{version}\"")),
         ("src-tauri/tauri.conf.json", format!("\"version\": \"{version}\"")),
         ("app/package.json", format!("\"version\": \"{version}\"")),
+        ("package.json", format!("\"version\": \"{version}\"")),
         ("sidecar/server.mjs", format!("const VERSION = '{version}';")),
     ] {
         if let Ok(text) = std::fs::read_to_string(root.join(rel)) {
             if !text.contains(&needle) {
                 return Err(format!(
-                    "{rel} 版本与发布版本 {version} 不一致（漏升会导致更新死循环）：先统一四处版本再发布"
+                    "{rel} 版本与发布版本 {version} 不一致（漏升会导致更新死循环）：先统一五处版本再发布"
                 ));
             }
         }
@@ -683,6 +685,10 @@ mod tests {
 
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     const SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    /// 沙盒 sidecar 内容：含测试用两个发布版本的 VERSION 行
+    /// 过五处版本校验（0.3.35 小更新 / 0.4.0 大改用例）。
+    const SIDECAR_FIXTURE: &str =
+        "// sidecar\nconst VERSION = '0.3.35';\nconst VERSION = '0.4.0';\n";
 
     struct Sandbox(PathBuf);
     impl Sandbox {
@@ -698,7 +704,10 @@ mod tests {
             std::fs::create_dir_all(dir.join("update")).unwrap();
             std::fs::write(dir.join("frontend-dist/index.html"), "<html>x</html>").unwrap();
             std::fs::write(dir.join("frontend-dist/assets/app.js"), "console.log(1)").unwrap();
-            std::fs::write(dir.join("sidecar/server.mjs"), "// sidecar").unwrap();
+            // 五处版本校验（0.4.26 起）：sidecar VERSION 写
+            // 同版才过校验（旧 fixture 只写注释致 9 个测试
+            // 全挂）；其余版本文件缺失跳过。
+            std::fs::write(dir.join("sidecar/server.mjs"), SIDECAR_FIXTURE).unwrap();
             if let Some(m) = local_manifest {
                 std::fs::write(dir.join("update/manifest.json"), m.to_string()).unwrap();
             }
@@ -925,7 +934,7 @@ mod tests {
         );
         assert_eq!(
             files["sidecar/server.mjs"]["sha256"],
-            sha256_hex(b"// sidecar")
+            sha256_hex(SIDECAR_FIXTURE.as_bytes())
         );
         assert_eq!(files["frontend-dist/index.html"]["encoding"], "base64");
         let m = sb.manifest().unwrap();
@@ -983,6 +992,30 @@ mod tests {
         assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
         assert_eq!(base64_encode(&[0xff, 0xfe, 0xfd]), "//79");
         assert_eq!(base64_encode("忆链".as_bytes()), "5b+G6ZO+");
+    }
+
+    #[test]
+    fn version_mismatch_in_any_of_five_places_is_rejected() {
+        // 根 package.json 漏升（曾停 0.4.25）与 sidecar
+        // VERSION 漏升都必须拦下，防更新死循环/版本假报。
+        let sb = Sandbox::new(None);
+        std::fs::write(
+            sb.0.join("package.json"),
+            "{\"name\":\"memchain\",\"version\": \"0.3.34\"}",
+        )
+        .unwrap();
+        let (result, _) = publish(&sb, &["0.3.35", "小更新", "--offline"], None);
+        let err = result.unwrap_err();
+        assert!(err.contains("package.json"), "{err}");
+        std::fs::remove_file(sb.0.join("package.json")).unwrap();
+        std::fs::write(
+            sb.0.join("sidecar/server.mjs"),
+            "const VERSION = '0.3.34';\n",
+        )
+        .unwrap();
+        let (result, _) = publish(&sb, &["0.3.35", "小更新", "--offline"], None);
+        let err = result.unwrap_err();
+        assert!(err.contains("sidecar/server.mjs"), "{err}");
     }
 
     #[test]

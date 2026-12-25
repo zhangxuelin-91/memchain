@@ -605,6 +605,21 @@ export async function setPerm(mode: PermissionMode): Promise<void> {
   await api('/api/perm', { method: 'PUT', body: JSON.stringify({ mode }) });
 }
 
+/**
+ * 对话 MCP/Skill 作用域整表同步到 core 后端真值（scope.set）：
+ * 后端按父链只缩不扩收窄落库，chat 时强制执行（工具环只
+ * 暴露作用域内 MCP 工具）。显式空名单也同步——空是子对话
+ * 上限，与没设过严格区分。失败由调用方决定提示口径
+ * （旧 core 无此 op 回 503，界面作用域仍按本地名单发送）。
+ */
+export async function syncScopes(
+  scopes: Record<string, { mcp: string[]; skills: string[] }>,
+): Promise<{ count: number; dropped: unknown[] }> {
+  return api('/api/scope', {
+    method: 'POST', body: JSON.stringify({ scopes }),
+  });
+}
+
 export async function getSlc(): Promise<SlcStatus> {
   const d = await api<{
     layers: { layer: string; c: number; bytes: number }[];
@@ -785,8 +800,10 @@ export function createChatSseParser(
  * 已收到的部分回复在 error.partial。返回完整回复文本。
  */
 /** 当前会话 MCP/Skill 作用域（开关真消费的契约：随 chat 发后端，
- * core 校验名单、注入已启用 Skill 正文与 MCP 名单；未启用的不注入。
- * 旧 core 不认此字段会忽略——界面靠 health.chatScope 明说降级） */
+ * core 按后端真值上限收窄（只缩不扩）、注入已启用 Skill 正文，
+ * MCP 工具经 function calling 真调用并回注结果；未启用的不注入、
+ * 不暴露工具。旧 core 不认此字段会忽略——界面靠 health.chatScope
+ * 明说降级，health.chatTools 表示真工具环可用） */
 export interface ChatScope { mcp: string[]; skills: string[] }
 
 export async function chatStream(args: {
@@ -957,6 +974,52 @@ export async function testProvider(args: {
     modelCount: d.modelCount ?? (d.models ?? []).length,
     latencyMs: d.latencyMs ?? 0,
     hint: d.hint || '连接成功',
+  };
+}
+
+// ---------- 远程 embedding（记忆语义检索；密钥复用提供商的） ----------
+
+export interface EmbeddingConfig {
+  configured: boolean; provider: string; model: string;
+  envOverride: boolean; hint: string;
+}
+
+export async function getEmbeddingConfig(): Promise<EmbeddingConfig> {
+  const d = await api<Partial<EmbeddingConfig>>('/api/embedding/config');
+  return {
+    configured: !!d.configured, provider: str(d.provider),
+    model: str(d.model), envOverride: !!d.envOverride, hint: str(d.hint),
+  };
+}
+
+/** 保存 embedding 配置；provider/model 同填同清（清空=停用远程，
+ * 回本地哈希向量）。提供商未添加时后端明说拒绝。 */
+export async function saveEmbeddingConfig(args: {
+  provider: string; model: string;
+}): Promise<EmbeddingConfig & { hint: string }> {
+  const d = await post<Partial<EmbeddingConfig>>('/api/embedding/config', {
+    provider: args.provider.trim(), model: args.model.trim(),
+  });
+  return {
+    configured: !!d.configured, provider: str(d.provider),
+    model: str(d.model), envOverride: !!d.envOverride,
+    hint: str(d.hint) || 'embedding 配置已保存',
+  };
+}
+
+/** 测试 embedding：后端真调 /embeddings 一条短文本，成功报维度；
+ * 没配/调不通抛 ApiError 人话原因，不拿本地向量冒充。 */
+export async function testEmbedding(args: {
+  provider?: string; model?: string;
+} = {}): Promise<{ dimension: number; latencyMs: number; hint: string }> {
+  const d = await post<{ dimension: number; latencyMs: number; hint: string }>(
+    '/api/embedding/test', {
+      provider: args.provider?.trim() || undefined,
+      model: args.model?.trim() || undefined,
+    }, 70_000);
+  return {
+    dimension: d.dimension ?? 0, latencyMs: d.latencyMs ?? 0,
+    hint: d.hint || 'embedding 连通',
   };
 }
 

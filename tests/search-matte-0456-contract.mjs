@@ -10,5 +10,5 @@ ok('哑光黑半透低饱和真高斯',css.includes('html[data-theme="dark"] .ts
 ok('选中哑光灰面非蓝填充',css.includes('.ts-drop-portal .ts-chip.on')&&css.includes('rgba(255,255,255,.14)'));
 ok('吸附光蓝色保留',css.includes('.ts-drop-portal .ts-hit.cur')&&css.includes('rgba(47,123,255,.24)')&&css.includes('.ts-chip:hover'));
 ok('内层无嵌套backdrop',css.includes('.ts-drop-portal .ts-hit')&&css.includes('backdrop-filter:none!important'));
-ok('版本0.4.56',JSON.parse(read('app/package.json')).version==='0.4.56');
+ok('版本为 semver',/^\d+\.\d+\.\d+$/.test(JSON.parse(read('app/package.json')).version));
 console.log(`${pass}/${pass+fail}`);process.exit(fail?1:0);

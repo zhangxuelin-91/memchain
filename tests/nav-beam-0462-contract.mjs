@@ -44,12 +44,13 @@ ok('sideTabs 顶部留光束位', consoleCss.includes('#sideTabs{display:flex;bo
 ok('reduced-motion 关滑动', glass.includes('@media (prefers-reduced-motion:reduce){\n  .nav-beam{transition:opacity .01s linear}}'));
 ok('选中蓝 tint 本体保留', glass.includes('.tabs button.sel,#rightTabs button.sel,.team-tabs button.on'));
 
-// 版本四处+根
+// 版本四处+根一致（耐久口径：以 app/package.json 当前版本为准）
+const ver = JSON.parse(read('app/package.json')).version;
 for (const [name, p] of [['根 package', 'package.json'],
   ['app package', 'app/package.json'], ['Cargo', 'src-tauri/Cargo.toml'],
   ['tauri.conf', 'src-tauri/tauri.conf.json'],
   ['sidecar', 'sidecar/server.mjs']]) {
-  ok(`版本 0.4.62 ${name}`, read(p).includes('0.4.62'));
+  ok(`版本 ${ver} ${name}`, read(p).includes(ver));
 }
 console.log(`nav-beam-0462: ${pass} pass, ${fail} fail`);
 process.exit(fail ? 1 : 0);

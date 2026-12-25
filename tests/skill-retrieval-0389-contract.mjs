@@ -14,7 +14,7 @@ check('跟随 junction/符号链接防环', disc.includes('canonicalize') && lib
 check('已知目录深扫分组/插件', disc.includes('scan_skill_dir_deep') && lib.includes('scan_skill_dir_deep(&dir, &source, 4)'));
 check('扫描预算目录+时间封顶', disc.includes('MAX_DIRS_TOTAL') && disc.includes('SCAN_TIME_BUDGET'));
 check('界面超时放宽130s', read('app/src/lib/api.ts').includes("'/api/skills/detect', { timeoutMs: 130_000 }"));
-check('sidecar aux通道120s不堵聊天', read('sidecar/server.mjs').includes("{ timeout: 120000, channel: 'aux' }"));
+check('sidecar long通道120s不堵聊天', read('sidecar/server.mjs').includes("{ timeout: 120000, channel: 'long' }"));
 check('core home 环境兜底', read('memchain-core/src/main.rs').includes('USERPROFILE'));
 check('界面显示扫描证明', read('app/src/components/PluginsPanel.tsx').includes("x.source.includes('全盘检索')"));
 const composer = read('app/src/components/Composer.tsx');
@@ -23,9 +23,9 @@ check('推理等级独立右侧段', composer.includes('model-btn-effort') && co
 check('等级不缩模型名省略', css.includes('.model-btn-effort{flex:none') && css.includes('.model-btn-name{min-width:0;overflow:hidden;text-overflow:ellipsis'));
 const vers = ['package.json','app/package.json','src-tauri/tauri.conf.json']
   .map((f) => JSON.parse(read(f)).version);
-check('版本号统一0.4.11', vers.every((v) => v === '0.4.11') &&
-  read('src-tauri/Cargo.toml').includes('version = "0.4.11"') &&
-  read('sidecar/server.mjs').includes("const VERSION = '0.4.11'"));
+check('版本号五处统一', vers.every(v=>v===vers[0]) &&
+  read('src-tauri/Cargo.toml').includes('version = "'+vers[0]+'"') &&
+  read('sidecar/server.mjs').includes("const VERSION = '"+vers[0]+"'"));
 check('模型下拉分组+推理滑杆0459', composer.includes('mp-sec') && composer.includes('effort-slider') && css.includes('.effort-fill'));
 check('模型下拉选中对勾右侧', composer.includes('mp-check') && css.includes('.mp-opt.sel'));
 console.log(`\n${pass}/${pass + fail} 通过`);

@@ -12,7 +12,7 @@ import { DeliverableStrip } from './components/Deliverables';
 import RightPanel from './components/RightPanel';
 import ChainConsole, { NodeTableModal } from './components/ChainConsole';
 import {
-  IconChain, IconChevronD, IconChild, IconClose, IconCopy,
+  IconChain, IconChild, IconClose, IconCopy,
   IconEdit, IconExternal, IconFile, IconFolder, IconLayout, IconMenu, IconScope,
   IconSearch, IconShare, IconSort, IconStar, IconTable, IconTheme, IconTrash,
 } from './components/icons';
@@ -222,46 +222,6 @@ function ScopePanel({ kind, sessionId, title, onClose }: {
         </div>
       </div>
     </div>
-  );
-}
-
-/**
- * 数字偏好输入：草稿态可清空重打（旧版受控值非法即忽略，
- * 如 80 删成 8 不在 50–95 内就永远删不掉）。
- * Enter/失焦提交并钳制到范围，Esc 还原，非法明说。
- */
-function NumberField({ value, min, max, label, onCommit, disabled }: {
-  value: number; min: number; max: number; label: string;
-  onCommit: (v: number) => void; disabled?: boolean;
-}) {
-  const [draft, setDraft] = useState<string | null>(null);
-  const s = useAppStore();
-  const commit = () => {
-    if (draft === null) return;
-    const v = Number(draft);
-    setDraft(null);
-    if (!draft.trim() || !Number.isFinite(v)) {
-      s.showNotice(`${label}没改：填 ${min}–${max} 之间的数字`);
-      return;
-    }
-    const clamped = Math.max(min, Math.min(max, Math.round(v)));
-    if (clamped !== v) s.showNotice(`${label}已调整到 ${clamped}（范围 ${min}–${max}）`);
-    if (clamped !== value) onCommit(clamped);
-  };
-  return (
-    <input
-      type="number" min={min} max={max} aria-label={label} disabled={disabled}
-      title={disabled ? '这个功能还没开放，现在改了也不会生效' : undefined}
-      value={draft ?? String(value)}
-      onChange={(e) => setDraft(e.target.value)}
-      onBlur={commit}
-      onKeyDown={(e) => {
-        if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
-          e.preventDefault(); commit();
-        }
-        if (e.key === 'Escape') { e.stopPropagation(); setDraft(null); }
-      }}
-    />
   );
 }
 
@@ -756,8 +716,7 @@ export default function App() {
       + '.crumb button,.deliver-viewer-bar button,.goalbar button,'
       + '.slash button,.ava-menu button,.team-ctx-menu button,'
       + '.team-assign-menu button,.rail-btn,.add-card,.invite-code,'
-      + '.appr-btns button,.tabs button,.team-tabs button,.plug-tabs button,'
-      + '#rightTabs button,#sideTabs button,.goalplan-head';
+      + '.appr-btns button,#rightTabs button,#sideTabs button,.goalplan-head';
     let cur: HTMLElement | null = null;
     let raf = 0;
     let last: PointerEvent | null = null;
@@ -1524,7 +1483,6 @@ export default function App() {
           onOpenSettings={() => { setDrawer(null); s.setSettingsOpen(true); }}
           selectedIds={selectedIds}
           onSelectionChange={setSelectedIds}
-          onShareSelected={() => void shareSelected(selectedIds)}
           shareBadgeOf={(id) => {
             const g = shareGroupOf(s.shareGroups, s.sessions, id);
             if (!g) return undefined;

@@ -8,11 +8,11 @@ const r = (p) => readFileSync(p, 'utf8');
 let pass = 0, fail = 0;
 const ok = (name, cond) => { cond ? pass++ : (fail++, console.log('FAIL', name)); };
 
-ok('version 0.4.11 五处', r('app/package.json').includes('"0.4.11"')
-  && r('package.json').includes('"0.4.11"')
-  && r('src-tauri/Cargo.toml').includes('version = "0.4.11"')
-  && r('src-tauri/tauri.conf.json').includes('"0.4.11"')
-  && r('sidecar/server.mjs').includes("const VERSION = '0.4.11'"));
+const curVer = JSON.parse(r('app/package.json')).version;
+ok('version 五处统一', r('package.json').includes('"' + curVer + '"')
+  && r('src-tauri/Cargo.toml').includes('version = "' + curVer + '"')
+  && r('src-tauri/tauri.conf.json').includes('"' + curVer + '"')
+  && r('sidecar/server.mjs').includes("const VERSION = '" + curVer + "'"));
 
 // SLC 接线：storage 全库取数落库、core 提炼/rebalance/压力
 ok('storage slc 三方法', r('crates/memchain-storage/src/store.rs')
@@ -102,8 +102,9 @@ const ev = (seq, type, memberId, payload) =>
   ok('normalize 尾点规范化', n('captain-pc.:17890') === 'http://captain-pc:17890');
   ok('normalize 常规', n('192.168.1.5') === 'http://192.168.1.5:17890'
     && n('https://example.com') === 'https://example.com');
-  ok('邀请码校验', tc.isValidTeamCode('654321') && !tc.isValidTeamCode('012345')
-    && !tc.isValidTeamCode('12345'));
+  ok('邀请码校验（自定义码口径）', tc.isValidTeamCode('654321') && tc.isValidTeamCode('012345')
+    && tc.isValidTeamCode('TEAM-2026') && !tc.isValidTeamCode('123')
+    && !tc.isValidTeamCode('-ABC') && !tc.isValidTeamCode('AB CD'));
 }
 console.log(`team-slc-0407 ${pass}/${pass + fail}`);
 process.exit(fail ? 1 : 0);

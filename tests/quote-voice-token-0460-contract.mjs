@@ -15,7 +15,8 @@ const store = read('app/src/store/useAppStore.ts');
 const sidecar = read('sidecar/server.mjs');
 const routes = read('memchain-core/src/routes.rs');
 const family = read('app/src/components/FamilyDock.tsx');
-const voiceSet = read('app/src/components/VoiceSettings.tsx');
+const voiceSet = read('app/src/components/VoiceSettings.tsx')
+  + read('app/src/components/SingSettings.tsx');
 
 ok('选区工具条五选项', ['引用', '复制', '朗读', '解释', '存记忆']
   .every((x) => chat.includes(`>${x}</button>`)));

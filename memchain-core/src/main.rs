@@ -4465,7 +4465,7 @@ fn handle_team_create(req: &Json) -> Json {
                         ("reused".into(), Json::Bool(true)),
                         (
                             "hint".into(),
-                            Json::Str("成员在同一 WiFi 下填队长电脑 IP 与此邀请码加入".into()),
+                            Json::Str("成员在同一 WiFi 下填队长电脑 IP 与此房间码加入".into()),
                         ),
                     ]);
                 }
@@ -7051,6 +7051,8 @@ fn handle_with_events(req: &Json, emit: &mut dyn FnMut(Json)) -> Json {
                         "skills.detect",
                         "skills.import",
                         "mcp.test",
+                        "scope.set",
+                        "scope.get",
                         "plugin.load",
                         "app.health",
                         "app.startup",
@@ -7069,6 +7071,9 @@ fn handle_with_events(req: &Json, emit: &mut dyn FnMut(Json)) -> Json {
                         "voice.transcribeRoute",
                         "models.fetch",
                         "providers.test",
+                        "embedding.config.get",
+                        "embedding.config.post",
+                        "embedding.test",
                         "chat.send",
                         "multi.send",
                         "perm.get",
@@ -7165,6 +7170,8 @@ fn handle_with_events(req: &Json, emit: &mut dyn FnMut(Json)) -> Json {
         "skills.detect" => handle_skills_detect(req),
         "skills.import" => handle_skills_import(req),
         "mcp.test" => handle_mcp_test(req),
+        "scope.set" => routes::handle_scope_set(req),
+        "scope.get" => routes::handle_scope_get(req),
         "mcp.discover" => handle_mcp_discover(req),
         "plugin.load" => handle_plugin_load(req),
         "app.health" => routes::handle_app_health(req),
@@ -7184,6 +7191,9 @@ fn handle_with_events(req: &Json, emit: &mut dyn FnMut(Json)) -> Json {
         "voice.transcribeRoute" => routes::handle_voice_transcribe_route(req),
         "models.fetch" => routes::handle_models_fetch(req),
         "providers.test" => routes::handle_providers_test(req),
+        "embedding.config.get" => routes::handle_embedding_config_get(req),
+        "embedding.config.post" => routes::handle_embedding_config_post(req),
+        "embedding.test" => routes::handle_embedding_test(req),
         "chat.send" => routes::handle_chat_send(req, emit),
         "knowledge.domains" => routes::handle_knowledge_domains(req),
         "knowledge.search" => routes::handle_knowledge_search(req),
@@ -8252,7 +8262,7 @@ mod tests {
         assert!(is_ok(&v), "{v:?}");
         let room_code = v.get("code").unwrap().as_str().unwrap().to_string();
         assert_eq!(room_code.len(), 6);
-        assert!(v.get("hint").unwrap().as_str().unwrap().contains("邀请码"));
+        assert!(v.get("hint").unwrap().as_str().unwrap().contains("房间码"));
         {
             let store = Store::open(&db).unwrap();
             let kv = store.kv_get("team-room").unwrap().unwrap();

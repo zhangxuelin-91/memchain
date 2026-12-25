@@ -101,7 +101,7 @@ ok('Session.sortOrder 类型', types.includes('sortOrder?: number'));
 
 // ---- 蓝气泡 CSS（glass 尾部追加，不改光束段） ----
 const glass = read('app/src/styles/glass.css');
-const beamAt = glass.indexOf('光束收小+暖橙');
+const beamAt = glass.indexOf('导航手电筒光束');
 const blueAt = glass.indexOf('用户气泡改蓝色');
 ok('蓝气泡在光束段之后尾部追加', beamAt >= 0 && blueAt > beamAt);
 const blue = glass.slice(blueAt);

@@ -15,13 +15,20 @@
 
 pub mod discover;
 pub mod mcp;
+pub mod scope;
 
 pub use discover::{
     detect_skills_full, detect_skills_known, discover_mcp, known_skill_dirs,
     scan_home_skills, scan_root_skills, scan_skill_dir_deep, DiscoveredMcp,
 };
 
-pub use mcp::{mcp_test, McpTestRequest, McpTestResult};
+pub use mcp::{
+    mcp_test, McpCallOutcome, McpServerConfig, McpSession, McpTestRequest, McpTestResult,
+    McpTool, McpToolRegistry,
+};
+pub use scope::{
+    effective_scope, narrow_descendants, scope_cap, scope_expansion, ChatScope, EffectiveScope,
+};
 
 use std::path::{Path, PathBuf};
 

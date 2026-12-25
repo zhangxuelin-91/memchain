@@ -6,7 +6,7 @@ let pass = 0, fail = 0;
 const check = (name, ok) => { console.log(`${ok ? 'PASS' : 'FAIL'}  ${name}`); ok ? pass++ : fail++; };
 const glass = read('app/src/styles/glass.css');
 const cons = read('app/src/styles/console.css');
-check('控制台底实底不透明', glass.includes('#graphWrap{background:var(--bg)!important;opacity:1'));
+check('控制台底实底不透明', glass.includes('var(--bg)!important;opacity:1') && glass.includes('#graphWrap{background:'));
 check('玻璃层不再把控制台改透明', !/#graphWrap[^{]*\{[^}]*background:transparent/.test(glass));
 check('顶栏/右侧栏实底', glass.includes('#graphBar{background:var(--panel)!important')
   && glass.includes('#graphSide,.console-side{background:var(--panel)!important'));

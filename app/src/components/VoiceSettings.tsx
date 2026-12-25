@@ -5,13 +5,17 @@ import { useEffect, useState } from 'react';
 import { useAppStore } from '../store/useAppStore';
 import {
   listSystemVoices, loadTtsCustom, saveTtsCustom, speakText, stopSpeaking,
+  testTtsCustom, ttsCustomGap,
 } from '../lib/tts';
 import McSelect from './McSelect';
+import SingSettings from './SingSettings';
 
 export default function VoiceSettings() {
   const s = useAppStore();
   const [voices, setVoices] = useState<SpeechSynthesisVoice[]>([]);
   const [custom, setCustom] = useState(loadTtsCustom);
+  const [ttsTest, setTtsTest] = useState<{ text: string; bad?: boolean } | null>(null);
+  const [ttsBusy, setTtsBusy] = useState(false);
   useEffect(() => listSystemVoices(setVoices), []);
   const patchCustom = (patch: Partial<typeof custom>) => {
     const next = { ...custom, ...patch };
@@ -102,11 +106,29 @@ export default function VoiceSettings() {
           autoComplete="off"
           onChange={(e) => patchCustom({ apiKey: e.target.value })} />
       </div>
-      <p className="mp-intro" style={{ lineHeight: 1.8 }}>
-        点歌唱歌说明：朗读变调不是唱歌。原调演唱需要简谱/MIDI/原曲音频
-        驱动歌声合成，或原曲分离后换音色；在拿到乐谱或原曲前，忆链不会
-        假唱冒充——把简谱、MIDI 或原曲音频发到对话里，可按乐谱路径继续做。
-      </p>
+      <div className="sing-row">
+        <button className="btn btn-line" disabled={ttsBusy}
+          onClick={() => {
+            const gap = ttsCustomGap(custom);
+            if (gap) { setTtsTest({ text: gap, bad: true }); return; }
+            setTtsBusy(true);
+            setTtsTest({ text: '正在测试语音引擎（真发一句短合成）…' });
+            void testTtsCustom(custom)
+              .then((r) => setTtsTest({
+                text: `语音引擎连通：返回 ${Math.round(r.bytes / 1024)} KB 音频，耗时 ${r.latencyMs}ms。朗读会优先用它。`,
+              }))
+              .catch((e: unknown) => setTtsTest({
+                text: e instanceof Error ? e.message : String(e), bad: true,
+              }))
+              .finally(() => setTtsBusy(false));
+          }}>{ttsBusy ? '测试中…' : '测试语音引擎连接'}</button>
+        <span className="mp-state">
+          {ttsTest && !ttsTest.bad ? ttsTest.text
+            : '填地址+模型+密钥后点测试，真发请求验通不通；失败会明说原因并回退系统语音'}
+        </span>
+      </div>
+      {ttsTest?.bad && <p className="form-err" role="alert">{ttsTest.text}</p>}
+      <SingSettings />
     </>
   );
 }

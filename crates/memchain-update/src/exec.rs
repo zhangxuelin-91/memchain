@@ -657,6 +657,17 @@ pub fn download_installer_progress<F: Fetcher + Send + Sync + 'static>(
                 }
             }
             Ok(Msg::Done(Ok(b))) if !b.is_empty() => {
+                // 竞速逐路验 sha：镜像先回坏包（缓存未同步/错误页
+                // 200）不能整轮判死，记失败继续等另一路；全部路
+                // 都坏才在下面统一报校验失败。无 sha 时首路即胜
+                // （口径不变，无 sha 只直连一路）。
+                if let Some(expected) = &installer.sha256 {
+                    if !verify_sha256(&b, expected) {
+                        last_err = "安装包校验失败（sha256 不一致），已拒绝安装；多半是镜像缓存还没同步，稍后重试".to_string();
+                        failed += 1;
+                        continue;
+                    }
+                }
                 buf = b;
                 break;
             }
@@ -2232,6 +2243,38 @@ mod tests {
             installer_file_name("https://e.com/a/", "0.4.0"),
             "MemChain-0.4.0-setup.exe"
         );
+    }
+
+    #[test]
+    fn download_installer_race_bad_mirror_falls_through_to_direct() {
+        // 镜像先回坏包（sha 不符）不能整轮判死：继续等直连好包
+        let dir = TempDir::new("installer-race");
+        let dest = dir.path().join("update-installer");
+        let body = b"MZ-good-installer".to_vec();
+        let inst = InstallerInfo {
+            version: "0.4.63".into(),
+            url: "https://github.com/zhangxuelin-91/memchain/releases/download/v0.4.63/MemChain_0.4.63_x64-setup.exe".into(),
+            notes: None,
+            sha256: Some(sha256_hex(&body)),
+        };
+        let mut f = FakeFetcher::default();
+        f.add(
+            &format!("https://gh-proxy.com/{}", inst.url),
+            b"<html>mirror cache stale</html>".to_vec(),
+        );
+        f.add(&inst.url, body.clone());
+        // 直连故意慢一点，确保坏镜像先到（旧口径此时整轮失败）
+        f.delays.insert(inst.url.clone(), Duration::from_millis(50));
+        let out = download_installer(&Arc::new(f), &inst, &dest, false).unwrap();
+        assert_eq!(std::fs::read(&out.path).unwrap(), body);
+        // 两路都坏才报校验失败且不落盘
+        let mut f2 = FakeFetcher::default();
+        f2.add(&format!("https://gh-proxy.com/{}", inst.url), b"bad1".to_vec());
+        f2.add(&inst.url, b"bad2".to_vec());
+        let dest2 = dir.path().join("bad");
+        let err = download_installer(&Arc::new(f2), &inst, &dest2, false).unwrap_err();
+        assert!(err.message.contains("校验失败"), "{}", err.message);
+        assert!(!dest2.join("MemChain_0.4.63_x64-setup.exe").exists());
     }
 
     #[test]

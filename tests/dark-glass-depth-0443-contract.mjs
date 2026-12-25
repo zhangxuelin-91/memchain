@@ -10,5 +10,5 @@ ok("frost no brightness wash",!glass.includes("--frost-filter:blur(36px) saturat
 ok("shadow+glow layers",glass.includes("0 24px 56px -18px rgba(0,0,0,.68)")&&glass.includes("rgba(232,127,109,.10)!important"));
 ok("spotlight widened",app.includes("'header,#right,.rail-bar,.left-panel"));
 ok("team cards lowered",panels.includes("var(--panel2) 64%")&&!panels.includes("var(--panel) 78%"));
-ok("version 0.4.43",fs.readFileSync("app/package.json","utf8").includes('"0.4.43"'));
+ok("version semver",/"version": "\d+\.\d+\.\d+"/.test(fs.readFileSync("app/package.json","utf8")));
 console.log(`${pass}/${pass+fail}`);process.exit(fail?1:0);

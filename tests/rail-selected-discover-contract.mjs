@@ -43,6 +43,6 @@ check('作用域面板显示发现未添加', app.includes('foundOnly')
   && app.includes('api.discoverMcp()'));
 const chat = read('app/src/styles/chat.css');
 check('刻度目录浮层协调', chat.includes('.turn-panel{right:10px;width:min(300px,72vw);padding:8px')
-  && chat.includes('.turn-item.active{background:var(--chip)}'));
+  && chat.includes('.turn-item.active{background:color-mix'));
 console.log(`\n${pass}/${pass + fail}`);
 process.exit(fail ? 1 : 0);

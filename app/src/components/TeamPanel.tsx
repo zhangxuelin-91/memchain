@@ -6,7 +6,6 @@
 // docs/team-collab-design.md。
 import { useEffect, useMemo, useRef, useState } from 'react';
 import * as api from '../lib/api';
-import { scrubVerbatimText } from '../lib/paths';
 import {
   TEAM_ASSIGN_EVENT, TEAM_SIDEBAR_EVENT, TEAM_SIDEBAR_KEY,
   type TeamDiscoverPeer, type TeamEvent, type TeamInvite,
@@ -31,14 +30,12 @@ import {
 } from '../lib/teamCollab';
 import { useAppStore } from '../store/useAppStore';
 import {
-  IconChain, IconCheck, IconLayout, IconScope, IconStar,
+  IconCheck, IconLayout, IconScope, IconStar,
   IconTeam,
 } from './icons';
-import { copyText, useEscape } from '../lib/ui';
+import { copyText, useEscape, errText } from '../lib/ui';
 import McSelect from './McSelect';
 
-const errText = (e: unknown) =>
-  scrubVerbatimText(e instanceof Error ? e.message : String(e));
 const SNAPSHOT_MAX_BYTES = 8_000_000;
 
 const uid = (prefix: string) =>
@@ -288,6 +285,9 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
   const [busy, setBusy] = useState(false);
   const [busyLabel, setBusyLabel] = useState('');
   const [confirmLeave, setConfirmLeave] = useState(false);
+  // 破坏性操作两步确认（审计：解散房间/删好友原一键生效无反馈）
+  const [dissolveArmed, setDissolveArmed] = useState(false);
+  const [friendDeleteId, setFriendDeleteId] = useState<string | null>(null);
   const [importingId, setImportingId] = useState<string | null>(null);
   const [lan, setLan] = useState<LanState>({ status: 'loading' });
   const lanBusyRef = useRef(false);
@@ -2300,7 +2300,13 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
       s.showNotice('已加入房间并拉取队长镜像');
       return true;
     } catch (e) {
-      setError(`没连上队长机：${errText(e)}。确认同一 WiFi、队长已建房且地址端口对。`);
+      // 连不上核查清单：同 WiFi/队长建房/地址端口之外，
+      // 最常见是队长机 Windows 防火墙没放行、校园网/访客
+      // WiFi 的 AP 隔离挡设备互访——逐项明说，不让用户瞎试
+      setError(`没连上队长机：${errText(e)}。逐项核查：①和队长连同一个 WiFi；`
+        + '②队长已建房、地址和端口抄对（队长机地址块可整段复制）；'
+        + '③队长电脑弹 Windows 防火墙提示时选「允许访问」并勾专用网络；'
+        + '④校园网/访客 WiFi 可能有 AP 隔离挡设备互访，换手机热点大家连同一个再试。');
       return false;
     }
   };
@@ -2351,7 +2357,8 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
       .sort((a, b) => b.lastSeen - a.lastSeen)[0];
     if (!match) {
       setError('附近没找到这个房间码的房间：确认和队长连同一个 WiFi、'
-        + '队长已开房且房间码没填错；也可以用下方手动填队长机地址+房间码加入。');
+        + '队长已开房且房间码没填错；校园网/访客 WiFi 的 AP 隔离会挡发现'
+        + '和互访，连不上就改用手机热点。也可以用下方手动填队长机地址+房间码加入。');
       return;
     }
     const url = peerUrl(match);
@@ -3068,9 +3075,16 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
               邀请进房</button>
           )}
           <button className="chip-btn" onClick={() => {
+            if (friendDeleteId !== f.id) {
+              setFriendDeleteId(f.id);
+              s.showNotice(`再点一次「确认删除」才会删掉好友 ${f.name}（地址一并删，不能恢复）`);
+              return;
+            }
+            setFriendDeleteId(null);
             const next = friends.filter((x) => x.id !== f.id);
             setFriends(next); saveFriends(next);
-          }}>删除</button>
+            s.showNotice(`已删除好友 ${f.name}`);
+          }}>{friendDeleteId === f.id ? '确认删除' : '删除'}</button>
         </div>
         );
       })}
@@ -4194,9 +4208,15 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
             collab.ready[myId] ? '已取消准备' : '已准备')}>
             {collab.ready[myId] ? '取消准备' : '准备'}</button>
           {team.role === 'captain' && !collab.dissolved && (
-            <button className="btn-line mp-del" onClick={() => void roomAction(
-              'dissolve', {}, '房间已解散，团队对话变灰')}>
-              解散房间</button>
+            <button className="btn-line mp-del" onClick={() => {
+              if (!dissolveArmed) {
+                setDissolveArmed(true);
+                s.showNotice('再点一次「确认解散」才会解散房间，全队对话变灰（之后可重新开房）');
+                return;
+              }
+              setDissolveArmed(false);
+              void roomAction('dissolve', {}, '房间已解散，团队对话变灰');
+            }}>{dissolveArmed ? '确认解散' : '解散房间'}</button>
           )}
           {team.role === 'captain' && collab.dissolved && (
             <button className="btn primary" onClick={() => void roomAction(

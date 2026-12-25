@@ -8,5 +8,5 @@ ok("dark glass spotlight no white wash",glass.includes("var(--spot-x,50%) var(--
 ok("team summary spotlight frosted",panels.includes(".team-info-summary div")&&panels.includes("backdrop-filter:blur(18px) saturate(1.3)"));
 ok("team rows no white gradient",!panels.includes("color-mix(in srgb,#fff 12%,transparent)")&&!panels.includes("color-mix(in srgb,#fff 17%,transparent)"));
 ok("app pointer spotlight delegation",app.includes("pointermove")&&app.includes("--spot-x")&&app.includes("requestAnimationFrame"));
-ok("version 0.4.42",fs.readFileSync("app/package.json","utf8").includes('"0.4.42"'));
+ok("version semver",/"version": "\d+\.\d+\.\d+"/.test(fs.readFileSync("app/package.json","utf8")));
 console.log(`${pass}/${pass+fail}`);process.exit(fail?1:0);

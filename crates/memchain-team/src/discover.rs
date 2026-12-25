@@ -717,6 +717,15 @@ fn run_loop(inner: Arc<Mutex<Inner>>) {
                     for addr in directed {
                         let _ = socket.send_to(&payload, (addr, DISCOVERY_PORT));
                     }
+                    // 同机回环一份：同一台电脑开两个忆链实例
+                    // （双账号/联调）时广播源地址可能是虚拟网卡
+                    // 非私有段被收录口径拒掉，回环信标让同机
+                    // 实例也能互发现（自家信标按 id 过滤，不
+                    // 会把自己列成好友；对局域网其他机器无影响）
+                    let _ = socket.send_to(
+                        &payload,
+                        (Ipv4Addr::LOCALHOST, DISCOVERY_PORT),
+                    );
                 }
             }
             match socket.recv_from(&mut buf) {
@@ -1107,5 +1116,53 @@ mod tests {
         // 保护窗过后最旧可淘汰、新人可入
         assert!(full.observe(&beacon("newbie", "新人", 17890),
             "192.168.9.9", 10_000 + PEER_EVICT_PROTECT_MS + 1, "self1"));
+    }
+
+    #[test]
+    fn dual_peer_discovery_protocol_simulation() {
+        // 双机发现协议模拟（未真双机）：队长/队员各一份
+        // PeerTable，信标经 encode->decode 真报文往返互收，
+        // 含房间码指纹匹配、自己回声过滤、离线过期消失、
+        // 回归刷新。真广播投递需两台电脑同 WiFi 实测；
+        // 沙箱禁 UDP 广播时 e2e 发现段如实 SKIP。
+        let cap_id = stable_id("cap-pc", 17890, "/data/cap");
+        let mem_id = stable_id("mem-pc", 17890, "/data/mem");
+        assert_ne!(cap_id, mem_id);
+        let room_hash = crate::room_code_hash("371524");
+        let cap_beacon = Beacon::new(&cap_id, "队长机", 17890, "0.4.62")
+            .unwrap()
+            .with_room_hash(Some(room_hash.clone()));
+        let mem_beacon = Beacon::new(&mem_id, "队员机", 17890, "0.4.62").unwrap();
+        let mut cap_table = PeerTable::new();
+        let mut mem_table = PeerTable::new();
+        // 互收对方信标（报文往返，不直传结构体）
+        let wire = Beacon::decode(&cap_beacon.encode()).unwrap();
+        assert!(mem_table.observe(&wire, "192.168.1.5", 10_000, &mem_id));
+        let wire = Beacon::decode(&mem_beacon.encode()).unwrap();
+        assert!(cap_table.observe(&wire, "192.168.1.6", 10_000, &cap_id));
+        // 自己回声不收
+        assert!(!cap_table.observe(&cap_beacon, "192.168.1.5", 10_000, &cap_id));
+        // 队员按房间码指纹找到队长（findAndJoin 同口径）
+        let found = mem_table
+            .snapshot(10_000)
+            .into_iter()
+            .find(|p| p.room_hash.as_deref() == Some(room_hash.as_str()))
+            .expect("按指纹找到队长");
+        assert_eq!(found.address, "192.168.1.5");
+        assert_eq!(found.port, 17890);
+        assert_eq!(cap_table.snapshot(10_000)[0].name, "队员机");
+        // 队员离线：TTL 过后队长表里消失（灰点/接管判定依据）
+        assert!(cap_table.snapshot(10_000 + PEER_TTL_MS + 1).is_empty());
+        // 队员回归：新信标重新收录
+        assert!(cap_table.observe(&mem_beacon, "192.168.1.6", 30_000, &cap_id));
+        assert_eq!(cap_table.snapshot(30_000).len(), 1);
+        // 队长解散房间：信标不再带指纹，队员按码找不到
+        let cap_no_room = Beacon::new(&cap_id, "队长机", 17890, "0.4.62").unwrap();
+        let wire = Beacon::decode(&cap_no_room.encode()).unwrap();
+        assert!(mem_table.observe(&wire, "192.168.1.5", 31_000, &mem_id));
+        assert!(mem_table
+            .snapshot(31_000)
+            .iter()
+            .all(|p| p.room_hash.is_none()));
     }
 }

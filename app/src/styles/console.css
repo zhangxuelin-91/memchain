@@ -32,11 +32,13 @@
 .scope .row b{font-weight:650}
 .scope .row small{display:block;color:var(--muted);font-size:11.5px;margin-top:1px}
 .fav-list{display:flex;flex-direction:column;gap:7px}
-.fav-item{display:flex;gap:7px;align-items:stretch;padding:9px 11px;
+.fav-item{display:flex;gap:7px;align-items:stretch;padding:9px 11px;min-width:0;
   border:1px solid var(--line);border-radius:13px;
   background:color-mix(in srgb,var(--panel) 72%,transparent);
   -webkit-backdrop-filter:blur(18px) saturate(1.3);
   backdrop-filter:blur(18px) saturate(1.3)}
+.fav-item>input{flex:none;margin-top:2px}
+.fav-item>span{min-width:0;overflow-wrap:anywhere}
 .fav-item:hover{border-color:color-mix(in srgb,#2f7bff 55%,var(--line));
   box-shadow:0 0 16px rgba(255,255,255,.40)}
 .fav-main{flex:1;min-width:0;border:none;background:none;color:var(--ink);

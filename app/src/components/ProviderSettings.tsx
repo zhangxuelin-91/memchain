@@ -7,16 +7,15 @@ import * as api from '../lib/api';
 import { scrubVerbatimText } from '../lib/paths';
 import { CATALOG_BASE, CATALOG_IDS, slotModelName, type Provider } from '../lib/types';
 import { useAppStore } from '../store/useAppStore';
-import { useDirtyGuard, useEscape } from '../lib/ui';
+import { errText, useDirtyGuard, useEscape } from '../lib/ui';
 import {
   FREE_PRESETS, defaultPickedModels, extractApiKey, healthScore,
   loadFallbackSlots, loadHealth, saveFallbackSlots,
   type FreeProviderPreset,
 } from '../lib/freeModels';
 import McSelect from './McSelect';
+import EmbeddingSettings from './EmbeddingSettings';
 
-const errText = (e: unknown) =>
-  scrubVerbatimText(e instanceof Error ? e.message : String(e));
 const splitModels = (v: string) =>
   [...new Set(v.split(/[,，\n]/).map((x) => x.trim()).filter(Boolean))];
 
@@ -969,6 +968,8 @@ export default function ProviderSettings() {
           </div>
         </div>
       )}
+
+      {!form && <EmbeddingSettings />}
 
       {deleteId && (
         <div className="mc-dlg" onClick={() => busy === null && setDeleteId(null)}>

@@ -11,7 +11,7 @@ ok('status轮询比current', app.includes('ev.current !== uiVer'));
 ok('不在生成中才reload', app.includes('!useAppStore.getState().generatingId'));
 ok('publish同版合并sha', publish.includes('同版 installer 合并 sha'));
 ok('manifest installer有sha', /^[0-9a-f]{64}$/.test(manifest.installer?.sha256 ?? ''));
-ok('版本0.4.29', read('app/package.json').includes('"version": "0.4.29"')
-  && read('sidecar/server.mjs').includes("VERSION = '0.4.29'"));
+ok('版本两处一致', read('sidecar/server.mjs').includes(
+  "VERSION = '" + JSON.parse(read('app/package.json')).version + "'"));
 console.log(`update-reload-0429 ${pass}/${pass + fail}`);
 process.exit(fail ? 1 : 0);

@@ -6,10 +6,8 @@ import * as api from '../lib/api';
 import { scrubVerbatimText } from '../lib/paths';
 import type { MailConfig } from '../lib/types';
 import { useAppStore } from '../store/useAppStore';
-import { downloadBlob, useDirtyGuard, useEscape } from '../lib/ui';
+import { downloadBlob, errText, useDirtyGuard, useEscape } from '../lib/ui';
 
-const errText = (e: unknown) =>
-  scrubVerbatimText(e instanceof Error ? e.message : String(e));
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 export default function AccountSettings() {
@@ -445,6 +443,10 @@ export default function AccountSettings() {
             {mail
               ? `${mail.hint}（${mail.host}:${mail.port} SSL，服务器已预填）`
               : mailLoadError ?? '正在读取发信配置…'}
+            {' '}你只需填两样：发信邮箱 + SMTP 授权码。授权码在 QQ 邮箱
+            网页版「设置 → 账号 → POP3/IMAP/SMTP/Exchange/CardDAV/CalDAV
+            服务」里开启 SMTP 后生成（不是邮箱登录密码）；填好保存，
+            再点「发送测试邮件」收到才算通，之后注册验证码才能真发。
           </p>
           {mailLoadError && !mail && (
             <button className="btn-line" disabled={mailLoading} onClick={loadMail}>

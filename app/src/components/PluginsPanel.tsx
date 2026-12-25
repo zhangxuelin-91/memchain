@@ -7,9 +7,9 @@
 // Skill：扫描本机目录 + 按路径导入，实时搜索；只读检测，不假装已启用。
 // MCP：可视化配置持久化 + 真启动握手测试；env 打码值保存时不回写。
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { errText } from '../lib/ui';
 import { createPortal } from 'react-dom';
 import * as api from '../lib/api';
-import { scrubVerbatimText } from '../lib/paths';
 import { packFilesToTgz } from '../lib/pluginBundle';
 import type { McpServer, PluginInfo, SkillInfo } from '../lib/types';
 import { domainName } from '../lib/domains';
@@ -25,8 +25,6 @@ import {
   IconRefresh, IconScope, IconShield, IconTeam,
 } from './icons';
 
-const errText = (e: unknown) =>
-  scrubVerbatimText(e instanceof Error ? e.message : String(e));
 const MASKED = /^••••/;
 
 type Tab = 'builtin' | 'plugins' | 'skills' | 'mcp';

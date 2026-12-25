@@ -184,7 +184,6 @@ main>.resize-h{z-index:31}
 .model-pop .mp-effort{flex:none;width:min(170px,38vw);overflow-y:auto}
 .model-pop .mp-list{overflow-y:auto}
 .perm-menu{max-width:calc(100vw - 16px);overflow-y:auto}
-.ctxmenu{max-width:calc(100vw - 16px);max-height:calc(100dvh - 16px);overflow-y:auto}
 .ava-menu{max-width:calc(100vw - 24px)}
 .switch:disabled{opacity:.35;cursor:not-allowed}
 

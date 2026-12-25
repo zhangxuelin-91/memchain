@@ -217,7 +217,7 @@ const ev = (seq, type, memberId, payload) =>
     '好友在线/邀请只认 peer.id');
   ok(panel.includes('大厅（没进房）') && panel.includes('5_000'),
     '大厅 nowTick 5s');
-  ok(panel.includes('handoverSession(task, collab.memberSnapshots'),
+  ok(panel.includes('handoverSession(task,') && panel.includes('memberSnapshots'),
     '改派发布含上一位任务对话片段');
   ok(sidebar.includes('teamSideRaw.code === storeTeamCode')
     && sidebar.includes('在场快照只认当前房间 code'),

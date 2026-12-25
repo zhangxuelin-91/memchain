@@ -11,6 +11,7 @@ mod entries_a;
 mod entries_b;
 mod entries_c;
 mod entries_d;
+mod entries_e;
 
 use std::sync::RwLock;
 
@@ -110,7 +111,7 @@ pub fn domain_by_id(id: &str) -> Option<&'static Domain> {
 }
 
 pub fn all_entries() -> impl Iterator<Item = &'static Entry> {
-    entries_a::ENTRIES_A.iter().chain(entries_b::ENTRIES_B.iter()).chain(entries_c::ENTRIES_C.iter()).chain(entries_d::ENTRIES_D.iter())
+    entries_a::ENTRIES_A.iter().chain(entries_b::ENTRIES_B.iter()).chain(entries_c::ENTRIES_C.iter()).chain(entries_d::ENTRIES_D.iter()).chain(entries_e::ENTRIES_E.iter())
 }
 
 pub fn entry_count(domain: &str) -> usize {
@@ -284,6 +285,21 @@ mod tests {
         assert!(role_block("nope").is_none());
         set_pack("", "", vec![]);
     }
+    #[test]
+    fn static_library_size_floor() {
+        // 扩充包 E 后静态条目 438 条（310+128），16 领域每域 ≥21。
+        // 只数静态条目，不含在线包，避免与 pack 测试并发互相影响。
+        assert!(all_entries().count() >= 438, "静态条目 {}", all_entries().count());
+        for d in DOMAINS {
+            let n = all_entries().filter(|e| e.domain == d.id).count();
+            assert!(n >= 21, "领域 {} 静态条目太少: {}", d.id, n);
+        }
+        // 新条目可被检索命中（抽查跨领域）
+        assert!(search(&["ctf"], "ECDSA nonce 重用 私钥", 5).iter().any(|h| h.title.contains("ECDSA")));
+        assert!(search(&["health"], "AED 心肺复苏 按压", 5).iter().any(|h| h.title.contains("AED")));
+        assert!(search(&["ops"], "inode 耗尽 小文件", 5).iter().any(|h| h.title.contains("inode")));
+    }
+
     #[test]
     fn entries_well_formed() {
         for e in all_entries() {

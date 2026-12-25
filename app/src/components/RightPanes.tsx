@@ -5,11 +5,8 @@
 import { useActiveSession, useAppStore } from '../store/useAppStore';
 import { IconChain } from './icons';
 import { DeliverableCard, useDeliverables } from './Deliverables';
-import { scrubVerbatimText } from '../lib/paths';
 import { canonicalPathKey } from '../lib/deliverables';
 
-const errText = (e: unknown) =>
-  scrubVerbatimText(e instanceof Error ? e.message : String(e));
 const fmtTime = (t?: number) => (t
   ? new Date(t).toLocaleString('zh-CN', {
     month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit',

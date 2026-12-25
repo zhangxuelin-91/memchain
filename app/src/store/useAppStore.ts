@@ -14,7 +14,7 @@ import type {
   ShareGroup, SidePanel, SlcStatus, TeamState,
 } from '../lib/types';
 import { DEFAULT_PREFS } from '../lib/types';
-import { scrubVerbatimText } from '../lib/paths';
+import { errText, scrubVerbatimText } from '../lib/ui';
 import { checkMove, type MovePosition } from '../lib/sessionTree';
 import { roleById, sanitizeDomains } from '../lib/domains';
 import { findComplexDemand, isComplexDemand } from '../lib/goalPlan';
@@ -52,9 +52,6 @@ const lsSet = (k: string, v: string | null) => {
   } catch { /* 隐私模式等存不了就算了，不挡主链路 */ }
 };
 let permSeq=0; let refreshSeq=0;
-const errText = (e: unknown) =>
-  scrubVerbatimText(e instanceof Error ? e.message : String(e));
-
 const lsJson = <T,>(k: string): T | null => {
   try {
     const v = localStorage.getItem(k);
@@ -501,6 +498,11 @@ export const useAppStore = create<AppState>()((set, get) => {
           permission, modelId, activeId: active?.id ?? null, loading: false,
         });
         refreshSlc();
+        // 作用域全表同步后端真值（旧存档显式条目含空名单
+        // 也进后端，子对话上限才有据；失败不挡主链路）
+        if (h.chatTools) {
+          void api.syncScopes(get().scopes).catch(() => { /* 旧 core 降级口径见 setScope */ });
+        }
         api.listShareState()
           .then(({ groups, descendantSummaryOff }) =>
             set({ shareGroups: groups, descendantSummaryOff }))
@@ -1517,6 +1519,11 @@ export const useAppStore = create<AppState>()((set, get) => {
       }
       lsSet(LS.scopes, JSON.stringify(scopes));
       set({ scopes });
+      // 整表同步后端真值：core 按父链只缩不扩收窄落库，
+      // chat 工具环据此强制执行。同步失败不挡本地开关
+      // （旧 core 无 scope.set 时界面已靠 health 明说降级；
+      // 本轮 chat 仍带生效名单，后端补记非空条目兜底）。
+      void api.syncScopes(scopes).catch(() => { /* 见上 */ });
       showNotice(dropped.length
         ? `子对话作用域只能缩小：${dropped.join('、')} 不在父对话范围内，未启用`
         : `${kind === 'mcp' ? 'MCP' : 'Skill'} 作用域已更新：${kept.join('、') || '未启用'}`);

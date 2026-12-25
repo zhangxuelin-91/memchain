@@ -22,9 +22,9 @@ pub use mail::{send_mail, smtp_dialogue, MailError, MailMessage, SmtpConfig};
 pub use probe::{probe_models, ProbeOutcome};
 pub use sse::{parse_sse, SseEvent, SseParser};
 pub use types::{
-    build_chat_body, build_embedding_body, parse_chat_chunk, parse_chat_completion,
-    parse_embedding_response, parse_model_list, sse_error_event, ChatChunk, ChatCompletion,
-    ChatMessage, ChatOptions, Usage,
+    build_chat_body, build_chat_body_with_tools, build_embedding_body, parse_chat_chunk,
+    parse_chat_completion, parse_embedding_response, parse_model_list, sse_error_event,
+    ChatChunk, ChatCompletion, ChatMessage, ChatOptions, ToolCall, Usage,
 };
 
 /// 内置目录提供商默认 API 地址（OpenAI 兼容），与 sidecar CATALOG_BASE
