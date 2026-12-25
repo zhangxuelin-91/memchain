@@ -32,6 +32,9 @@ import McSelect from './components/McSelect';
 import MultiPanel from './components/MultiPanel';
 import { DomainGrid, FirstRun, RoleGrid } from './components/DomainPicker';
 import Splash from './components/Splash';
+import VoiceSettings from './components/VoiceSettings';
+import FamilyDock from './components/FamilyDock';
+import { speakText, stopSpeaking } from './lib/tts';
 import { domainName, roleById } from './lib/domains';
 import memchainIcon from './assets/memchain-icon.png';
 import {
@@ -525,6 +528,28 @@ export default function App() {
   const [bulkDelete, setBulkDelete] = useState(false);
   const [insertRequest, setInsertRequest] = useState<
     { text: string; nonce: number } | null>(null);
+  // 引用区（0.4.60）：选区工具条/气泡横拖引用进输入框上方，
+  // 发送时拼【引用：…】块随消息落库，模型能看到引用上下文
+  const [quote, setQuote] = useState<
+    { text: string; role: 'user' | 'assistant' } | null>(null);
+  const lastReadRef = useRef('');
+  // 自动朗读：回复完成（busy 落下）且开关开时读最新一条，只读一次
+  useEffect(() => {
+    if (s.busy || !s.prefs.readAloud || !s.prefs.autoReadReply) return;
+    const msgs = session?.messages ?? [];
+    const last = msgs[msgs.length - 1];
+    if (!last || last.role !== 'assistant' || !last.text.trim()) return;
+    const key = `${s.activeId}:${msgs.length}:${last.text.length}`;
+    if (lastReadRef.current === key) return;
+    lastReadRef.current = key;
+    void speakText(last.text, {
+      voiceURI: s.prefs.ttsVoice, rate: s.prefs.ttsRate,
+      pitch: s.prefs.ttsPitch,
+      onError: (m) => s.showNotice(m),
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [s.busy, s.prefs.readAloud, s.prefs.autoReadReply, s.activeId,
+    session?.messages.length]);
   // 大改重装弹窗：status 轮询/手动检查触发；「稍后」按版本记本会话
   const [installerDlg, setInstallerDlg] = useState<
     { installer: InstallerInfo; current?: string } | null>(null);
@@ -1018,6 +1043,7 @@ export default function App() {
             {s.prefs.notifyDone ? '已开启' : '已关闭'}
           </button>
         </div>
+        <VoiceSettings />
         <div className="set-row">
           <div className="info"><b>提示词优化</b><p>输入完单击输入框下方的「优化」按钮，在框内提炼成明确需求，可改可还原（有模型走大模型，无模型本地规则并标注）；手动触发，不会自动优化</p></div>
         </div>
@@ -1214,6 +1240,32 @@ export default function App() {
             });
           }}
         />
+        <button
+          className={`icon-btn read-toggle${s.prefs.readAloud ? ' on' : ''}`}
+          aria-label={s.prefs.readAloud ? '关闭朗读' : '打开朗读'}
+          aria-pressed={s.prefs.readAloud}
+          title={s.prefs.readAloud ? '朗读已开（点此禁止朗读）' : '朗读已关（点此打开）'}
+          onClick={() => {
+            if (s.prefs.readAloud) stopSpeaking();
+            s.setPref('readAloud', !s.prefs.readAloud);
+            s.showNotice(s.prefs.readAloud ? '朗读已关闭' : '朗读已打开');
+          }}
+        >{s.prefs.readAloud ? (
+            <svg viewBox="0 0 24 24" width="19" height="19" fill="none"
+              stroke="currentColor" strokeWidth="1.8" strokeLinecap="round"
+              strokeLinejoin="round" aria-hidden="true">
+              <path d="M11 5 6 9H3v6h3l5 4z" />
+              <path d="M15.5 8.5a5 5 0 0 1 0 7" />
+              <path d="M18.5 5.5a9 9 0 0 1 0 13" />
+            </svg>
+          ) : (
+            <svg viewBox="0 0 24 24" width="19" height="19" fill="none"
+              stroke="currentColor" strokeWidth="1.8" strokeLinecap="round"
+              strokeLinejoin="round" aria-hidden="true">
+              <path d="M11 5 6 9H3v6h3l5 4z" />
+              <path d="m16 9 6 6M22 9l-6 6" />
+            </svg>
+          )}</button>
         <button className="icon-btn" aria-label="昼夜" onClick={s.toggleTheme}>{IconTheme}</button>
       </header>
       <main style={{ position: 'relative' }} data-drawer={drawer ?? undefined}>
@@ -1303,6 +1355,11 @@ export default function App() {
         {s.panel !== 'plugins' && (<>
           {s.panel !== 'team' && (<>
         <section id="center">
+          <FamilyDock
+            sessions={s.sessions}
+            activeId={s.activeId}
+            onSelect={(id) => { setDrawer(null); s.setPanel(null); void s.selectSession(id); }}
+          />
           <ChatView
             key={session?.id ?? 'none'}
             messages={session?.messages ?? []}
@@ -1311,6 +1368,27 @@ export default function App() {
             busy={s.busy}
             ctx={ctx}
             onAsk={(a) => s.sendMessage(a)}
+            onQuote={(text, role) => {
+              setQuote({ text, role });
+              s.showNotice('已引用到输入框上方，写下想问的再发送');
+            }}
+            onExplain={(text) => {
+              setQuote({ text, role: 'assistant' });
+              setInsertRequest({ text: '解释一下这段：', nonce: Date.now() });
+            }}
+            onSaveMemory={(text) => {
+              void s.createNode({
+                title: text.replace(/\s+/g, ' ').slice(0, 40),
+                body: text, kind: '事实',
+              }).then((ok) => {
+                if (ok) s.showNotice('已存为记忆点（右栏记忆可见）');
+              });
+            }}
+            onNotice={s.showNotice}
+            tts={{
+              enabled: s.prefs.readAloud, voice: s.prefs.ttsVoice,
+              rate: s.prefs.ttsRate, pitch: s.prefs.ttsPitch,
+            }}
             onMessageAction={(i, action) => {
               const msgs = session?.messages ?? [];
               if (action === 'edit') {
@@ -1376,7 +1454,16 @@ export default function App() {
             effort={s.effort}
             busy={s.busy}
             onStop={s.stopGeneration}
-            onSend={s.sendMessage}
+            quote={quote}
+            onClearQuote={() => setQuote(null)}
+            onSend={async (text, attachments) => {
+              const full = quote
+                ? `${text || '请看我引用的这段。'}\n\n【引用：${quote.role === 'user' ? '我之前说的话' : '忆链之前说的话'}】\n${quote.text}`
+                : text;
+              const ok = await s.sendMessage(full, attachments);
+              if (ok !== false) setQuote(null);
+              return ok;
+            }}
             onRollback={s.rollbackLast}
             mentionItems={[
               ...s.sessions.filter((x) => !x.archived).map((x) => ({

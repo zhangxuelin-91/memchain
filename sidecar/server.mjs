@@ -128,7 +128,7 @@ const dataDir = resolve(dunce(process.env.MEMCHAIN_DATA_DIR) || join(here, '..',
 const dbPath = join(dataDir, 'memchain.db');
 const credPath = join(dataDir, 'credentials.json');
 const port = +(process.env.MEMCHAIN_PORT || 17890);
-const VERSION = '0.4.59';
+const VERSION = '0.4.60';
 // 默认工作区：壳传 MEMCHAIN_WORKSPACE=AppData/workspace 并预创建；
 // 无壳直跑时回退应用根 workspace。目录建不出来（被同名文件占、权限、
 // 只读安装目录）时退到数据目录下 workspace 再退用户目录，宁可换个
@@ -1278,7 +1278,11 @@ const server = createServer({ maxHeaderSize: 65536 }, async (req, res) => {
             ? { shellVersion: process.env.MEMCHAIN_SHELL_VERSION } : {}) },
           600000, ev => { if (ev.event === 'delta' && (ev.content || ev.reasoningContent))
             sse({ choices: [{ delta: { content: ev.content || '',
-              ...(ev.reasoningContent ? { reasoning_content: ev.reasoningContent } : {}) } }] }); },
+              ...(ev.reasoningContent ? { reasoning_content: ev.reasoningContent } : {}) } }] });
+            // token usage 真值透传（0.4.60）：core 末帧 usage 事件转
+            // OpenAI 形 usage 帧，前端定格真值；旧 core 不发则前端估算标注
+            if (ev.event === 'usage' && ev.usage)
+              sse({ choices: [], usage: ev.usage }); },
           'main', { idleMs: 180000, queueTimeoutMs: 120000 });
         const out = r && r.body ? r.body : r;
         if (!r.ok || (out && out.ok === false)) {

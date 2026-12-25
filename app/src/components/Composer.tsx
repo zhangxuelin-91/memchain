@@ -43,6 +43,9 @@ export interface ComposerProps {
   onLoadFileMentions?: () => Promise<MentionItem[]>;
   /** 外部插入文本（如右栏文件页「引用」），nonce 变化时插入光标处 */
   insertRequest?: { text: string; nonce: number } | null;
+  /** 引用区（0.4.60）：选区/气泡拖引用进这里，发送时随消息带上 */
+  quote?: { text: string; role: 'user' | 'assistant' } | null;
+  onClearQuote?: () => void;
   onPermissionChange?: (mode: PermissionMode) => void;
   onModelChange?: (id: string) => void;
   onEffortChange?: (effort: EffortLevel) => void;
@@ -656,7 +659,7 @@ export default function Composer(p: ComposerProps) {
       p.onNotice?.('上一条还在生成，等它回完再发（输入已保留）');
       return;
     }
-    if (!v && attachments.length === 0) {
+    if (!v && attachments.length === 0 && !p.quote) {
       p.onNotice?.('先输入内容或加附件，再发送');
       inputRef.current?.focus();
       return;
@@ -851,6 +854,16 @@ export default function Composer(p: ComposerProps) {
             }}
           >{optUndoArmed && text !== lastOptimizedRef.current
             ? '确认还原（覆盖改动）' : '还原原文'}</button>
+        </div>
+      )}
+      {p.quote && (
+        <div className="quote-bar" role="note" aria-label="已引用内容">
+          <span className="quote-tag">
+            引用{p.quote.role === 'user' ? '我的' : '忆链的'}话
+          </span>
+          <span className="quote-text" title={p.quote.text}>{p.quote.text}</span>
+          <button type="button" aria-label="取消引用"
+            onClick={() => p.onClearQuote?.()}>{IconClose}</button>
         </div>
       )}
       <div

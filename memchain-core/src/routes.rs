@@ -24,7 +24,7 @@ use crate::{
     js_number,
     js_slice, js_slice_last, js_string, js_trim, mistake_to_json, ok, pick, pick_str,
     pick_str_or_empty, record_edit_mistake, resolve_slot, store_err,
-    store_node_to_json, to_arr, truthy, update_gate, with_store, Json, Parser,
+    store_node_to_json, to_arr, truthy, update_gate, usage_json, with_store, Json, Parser,
 };
 use memchain_core::{strip_verbatim_str, PermissionMode, Sandbox};
 use memchain_memory::{
@@ -2940,7 +2940,9 @@ pub(crate) fn handle_chat_send(req: &Json, emit: &mut dyn FnMut(Json)) -> Json {
     let opts = ChatOptions {
         temperature: None,
         max_tokens: None,
-        include_usage: false,
+        // 0.4.60：请求上游末帧带 usage，界面显示真值而非估算；
+        // 不认 stream_options 的上游由 client 层容错（见 model crate）
+        include_usage: true,
         reasoning_effort,
     };
     // stream 错误带上游真实状态码（429/402/401…）：前端容灾据此
@@ -2977,6 +2979,13 @@ pub(crate) fn handle_chat_send(req: &Json, emit: &mut dyn FnMut(Json)) -> Json {
                         ("event".into(), s("delta")),
                         ("content".into(), s(c.content)),
                         ("reasoningContent".into(), s(c.reasoning_content)),
+                    ]));
+                }
+                if let Some(u) = &c.usage {
+                    emit(Json::Obj(vec![
+                        ("ok".into(), Json::Bool(true)),
+                        ("event".into(), s("usage")),
+                        ("usage".into(), usage_json(&Some(u.clone()))),
                     ]));
                 }
             }

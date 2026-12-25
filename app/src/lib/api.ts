@@ -646,6 +646,9 @@ export interface ChatTurn {
  * error 事件、ok:false、非 JSON data 行都抛 ApiError 透传 hint，
  * 并把已收到的部分回复挂在 error.partial 上供界面保留。
  */
+export interface ChatUsage {
+  prompt: number; reply: number; total: number;
+}
 export interface ChatSseParser {
   /** 喂一段文本（可任意切分，半行内部拼接）；出错抛 ApiError */
   push: (chunk: string) => void;
@@ -653,6 +656,17 @@ export interface ChatSseParser {
   finish: () => string;
   readonly full: string;
   readonly done: boolean;
+  /** 模型返回的 usage 真值（末帧）；上游没给为 null，界面走估算并标注 */
+  readonly usage: ChatUsage | null;
+}
+export function parseUsage(v: unknown): ChatUsage | null {
+  if (!v || typeof v !== 'object') return null;
+  const o = v as Record<string, unknown>;
+  const n = (x: unknown) => (typeof x === 'number' && Number.isFinite(x) && x >= 0 ? x : 0);
+  const prompt = n(o.prompt_tokens ?? o.promptTokens ?? o.input_tokens);
+  const reply = n(o.completion_tokens ?? o.completionTokens ?? o.output_tokens);
+  const total = n(o.total_tokens ?? o.totalTokens) || prompt + reply;
+  return total > 0 ? { prompt, reply, total } : null;
 }
 
 function deltaText(v: unknown): string {
@@ -670,10 +684,12 @@ function deltaText(v: unknown): string {
 
 export function createChatSseParser(
   onDelta: (delta: string, full: string) => void,
+  onUsage?: (u: ChatUsage) => void,
 ): ChatSseParser {
   let buf = '';
   let full = '';
   let done = false;
+  let usage: ChatUsage | null = null;
   let eventName = '';
   const emit = (delta: string) => {
     if (!delta) return;
@@ -703,6 +719,8 @@ export function createChatSseParser(
       | undefined;
     emit(deltaText(choices?.[0]?.delta?.content)
       || deltaText(choices?.[0]?.message?.content));
+    const u = parseUsage(j.usage);
+    if (u) { usage = u; onUsage?.(u); }
   };
   const handleLine = (line: string) => {
     const s = line.replace(/\r$/, '');
@@ -719,6 +737,7 @@ export function createChatSseParser(
   return {
     get full() { return full; },
     get done() { return done; },
+    get usage() { return usage; },
     push(chunk: string) {
       if (done) return;
       buf += chunk;
@@ -766,6 +785,8 @@ export async function chatStream(args: {
   domains?: string[];
   role?: string;
   onDelta: (delta: string, full: string) => void;
+  /** 模型 usage 真值回调（末帧到达）；没回调=上游没给，界面估算标注 */
+  onUsage?: (u: ChatUsage) => void;
   signal?: AbortSignal;
 }): Promise<string> {
   let r: Response;
@@ -822,13 +843,15 @@ export async function chatStream(args: {
     const text = deltaText(choices?.[0]?.message?.content)
       || (typeof d.content === 'string' ? d.content : '');
     if (text) args.onDelta(text, text);
+    const u = parseUsage(d.usage);
+    if (u) args.onUsage?.(u);
     return text;
   }
   if (!r.body) throw new ApiError('模型没有返回内容流，检查模型配置后重试', 502);
 
   const reader = r.body.getReader();
   const dec = new TextDecoder();
-  const parser = createChatSseParser(args.onDelta);
+  const parser = createChatSseParser(args.onDelta, args.onUsage);
   try {
     for (;;) {
       const { done, value } = await reader.read();

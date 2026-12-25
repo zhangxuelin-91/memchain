@@ -1,8 +1,8 @@
 {
-  "version": "0.4.59",
-  "packageUrl": "package-0.4.59.json",
-  "sha256": "68f1a42afbee582ffada389ee0d99c428798d548eee3f82737d7e488298f9167",
-  "notes": "SLC卡不溢出、去蓝色底纹、吸附白光、推理等级科幻进度条、SLC长条柔模糊、样式bug深扫",
+  "version": "0.4.60",
+  "packageUrl": "package-0.4.60.json",
+  "sha256": "6d9d32caaf15f9d1298d04a1fb70320837c114066de80052490a10c6d63d9797",
+  "notes": "选区工具条引用复制朗读解释存记忆、气泡横拖引用、家族小列表、语音朗读与右上开关、token用量实时、选对话列表收回新建不被裁",
   "installer": {
     "version": "0.4.31",
     "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.4.31/MemChain_0.4.31_x64-setup.exe",

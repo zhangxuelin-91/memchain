@@ -2,6 +2,8 @@
 // UI 枚举（节点 9 类、权限三档、右栏页签、设置六项）源自单文件对应实现。
 export interface Message {
   role: 'user' | 'assistant'; text: string; meta?: string;
+  /** 本条 token 用量（0.4.60）：模型 usage 真值或本地估算（estimated 标注） */
+  usage?: { prompt: number; reply: number; total: number; estimated: boolean };
   /** sidecar messages.created（毫秒），本地乐观插入时为 Date.now() */
   created?: number;
 }
@@ -388,6 +390,12 @@ export interface AppPrefs {
   voiceInput: boolean;
   pluginIndex: boolean;
   notifyDone: boolean;
+  /** 语音朗读（0.4.60）：总开关/回复完成自动朗读/系统音色/语速/音调 */
+  readAloud: boolean;
+  autoReadReply: boolean;
+  ttsVoice: string;
+  ttsRate: number;
+  ttsPitch: number;
 }
 export const DEFAULT_PREFS: AppPrefs = {
   language: 'zh-CN', sendKey: 'enter', sessionLogUpload: false,
@@ -395,4 +403,5 @@ export const DEFAULT_PREFS: AppPrefs = {
   shellTimeoutSec: 120, webSearchEnabled: false, webSearchProvider: 'deepseek',
   memoryWrite: true, slcThreshold: 80, memoryPrefetch: true,
   memoryRecycle: 'rag-first', voiceInput: true, pluginIndex: true, notifyDone: true,
+  readAloud: true, autoReadReply: false, ttsVoice: '', ttsRate: 1, ttsPitch: 1,
 };

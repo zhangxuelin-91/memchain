@@ -929,6 +929,14 @@ export default function Sidebar({
       </div>
       {showPanel && (
       <div className="left-panel">
+      {/* 新建对话固定在面板顶部、不进滚动区（0.4.60 Avery：光效
+          超出部分被滚动容器裁掉且偏下）：与下方列表同宽对齐，
+          四周留光效呼吸位，吸附白光完整露出 */}
+      <div className="new-btn-wrap">
+        <button className="new-btn" id="newBtn" title="新建对话" aria-label="新建对话" onClick={onNew}>
+          ＋ <span>新建对话</span>
+        </button>
+      </div>
       <div
         className="scroll"
         ref={scrollRef}
@@ -940,10 +948,6 @@ export default function Sidebar({
             () => el.classList.remove('is-scrolling'), 900);
         }}
       >
-        {/* 面板顶部：新建对话（Avery：搜索去掉改新建对话，对话放这边） */}
-        <button className="new-btn" id="newBtn" title="新建对话" aria-label="新建对话" onClick={onNew}>
-          ＋ <span>新建对话</span>
-        </button>
         <div className="sec-title">对话 <span>{total || ''}</span></div>
         {/* Avery 2026-12-23：多选浮条去掉，共享走 Ctrl+G/右键 */}
         <div id="sessList" className="sess-list" ref={listRef}>
@@ -1001,7 +1005,12 @@ export default function Sidebar({
                   }
                   if (selectedIds.length) onSelectionChange?.([]);
                   if (e.altKey && onAltSelect) onAltSelect(s.id);
-                  else onSelect?.(s.id);
+                  else {
+                    onSelect?.(s.id);
+                    // 选完对话列表自动收回（0.4.60 Avery），
+                    // 中间对话区恢复全宽；多选/Alt 不收
+                    applyPanel(false);
+                  }
                 }}
                 onContextMenu={(e) => {
                   onContextMenu?.(s.id, e);

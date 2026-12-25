@@ -6235,7 +6235,7 @@ fn client_for(req: &Json, body: &Json, provider_id: &str) -> Result<OpenAiClient
     OpenAiClient::new(&cfg).map_err(|e| (e.status_code() as i64, e.to_string()))
 }
 
-fn usage_json(usage: &Option<Usage>) -> Json {
+pub(crate) fn usage_json(usage: &Option<Usage>) -> Json {
     match usage {
         Some(u) => Json::Obj(vec![
             (

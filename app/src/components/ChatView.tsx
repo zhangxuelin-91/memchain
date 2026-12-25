@@ -13,6 +13,8 @@ import * as api from '../lib/api';
 import { scrubVerbatimText } from '../lib/paths';
 import { extractDeliverMarkers } from '../lib/deliverFile';
 import { DeliverableCard } from './Deliverables';
+import { copyText } from '../lib/ui';
+import { speakText, stopSpeaking } from '../lib/tts';
 
 // 图片附件回读缓存：同一路径只读一次（刷新/切会话不重复拉）
 const imageCache = new Map<string, Promise<string>>();
@@ -641,9 +643,18 @@ export interface ChatViewProps {
   typing?: boolean;
   onMessageAction?: (index: number, action: 'copy' | 'retry' | 'edit' | 'export') => void;
   onAsk?: (answer: string) => Promise<boolean>;
+  /** 引用进输入框（选区工具条/气泡横拖，0.4.60） */
+  onQuote?: (text: string, role: 'user' | 'assistant') => void;
+  /** 选区「解释」：引用+预填追问 */
+  onExplain?: (text: string) => void;
+  /** 选区「存记忆」：真建记忆节点 */
+  onSaveMemory?: (text: string) => void;
+  onNotice?: (text: string) => void;
+  /** 朗读设置（右上开关/设置→通用同源） */
+  tts?: { enabled: boolean; voice: string; rate: number; pitch: number };
 }
 
-export default function ChatView({ messages, sessionId = null, busy, ctx, typing = false, onMessageAction, onAsk }: ChatViewProps) {
+export default function ChatView({ messages, sessionId = null, busy, ctx, typing = false, onMessageAction, onAsk, onQuote, onExplain, onSaveMemory, onNotice, tts }: ChatViewProps) {
   const pct = (v: number) => `${Math.max(0, Math.min(1, v)) * 100}%`;
   // SLC 光束 Portal 到 body 固定层（0.4.24）：光束向左拖尾伸出
   // SLC 卡片是设计本意，但在中栏层叠里会被左栏 deco 盖住/切掉
@@ -755,6 +766,88 @@ export default function ChatView({ messages, sessionId = null, busy, ctx, typing
   const askCards = useMemo(
     () => resolveAskCards(messages, sessionId), [messages, sessionId]);
 
+  // 选区工具条（0.4.60）：选中对话文字自动弹出引用/复制/朗读/
+  // 解释/存记忆，不用右击；定位跟随选区并钳制不出界，点外/Esc/
+  // 滚动收起。气泡横拖引用：横向拖过阈值才触发（防误触/不抢
+  // 文字选择：纵向为主或已有选区时不接管），松手回弹。
+  const [selBar, setSelBar] = useState<{
+    text: string; role: 'user' | 'assistant'; x: number; y: number;
+  } | null>(null);
+  const [speakingIdx, setSpeakingIdx] = useState(-1);
+  const dragRef = useRef<{
+    idx: number; x0: number; y0: number; active: boolean;
+  } | null>(null);
+  const [dragX, setDragX] = useState<{ idx: number; dx: number } | null>(null);
+  useEffect(() => () => stopSpeaking(), [sessionId]);
+  const speakMsg = (idx: number, text: string) => {
+    if (speakingIdx === idx) { stopSpeaking(); setSpeakingIdx(-1); return; }
+    if (tts && !tts.enabled) {
+      onNotice?.('朗读已关闭：点右上方朗读开关打开后再听');
+      return;
+    }
+    setSpeakingIdx(idx);
+    void speakText(text, {
+      voiceURI: tts?.voice, rate: tts?.rate, pitch: tts?.pitch,
+      onDone: () => setSpeakingIdx((v) => (v === idx ? -1 : v)),
+      onError: (m) => onNotice?.(m),
+    });
+  };
+  const onStreamMouseUp = () => {
+    // 等选区落定再读（mouseup 当帧 selection 可能还没更新）
+    requestAnimationFrame(() => {
+      const sel = window.getSelection();
+      const text = sel?.toString().trim() ?? '';
+      if (!sel || sel.isCollapsed || text.length < 2) { setSelBar(null); return; }
+      const anchor = sel.anchorNode?.parentElement?.closest('.msg');
+      if (!anchor || !streamRef.current?.contains(anchor)) { setSelBar(null); return; }
+      const rect = sel.getRangeAt(0).getBoundingClientRect();
+      const role = anchor.classList.contains('user') ? 'user' : 'assistant';
+      setSelBar({
+        text: text.slice(0, 4000), role: role as 'user' | 'assistant',
+        x: Math.max(8, Math.min(rect.left + rect.width / 2 - 150, innerWidth - 308)),
+        y: Math.max(8, rect.top - 52),
+      });
+    });
+  };
+  const closeSelBar = () => setSelBar(null);
+  const bubblePointer = (idx: number) => ({
+    onPointerDown: (e: React.PointerEvent) => {
+      if (e.button !== 0) return;
+      const el = e.target as HTMLElement;
+      if (el.closest('button,input,textarea,a,details,summary,.ask-card,.deliver-card')) return;
+      dragRef.current = { idx, x0: e.clientX, y0: e.clientY, active: false };
+    },
+    onPointerMove: (e: React.PointerEvent) => {
+      const d = dragRef.current;
+      if (!d || d.idx !== idx) return;
+      const dx = e.clientX - d.x0;
+      const dy = e.clientY - d.y0;
+      if (!d.active) {
+        // 横向明显大于纵向且过 14px 才接管；否则是选字/滚动，放行
+        if (Math.abs(dx) < 14 || Math.abs(dx) < Math.abs(dy) * 1.6) return;
+        if (window.getSelection()?.toString().trim()) { dragRef.current = null; return; }
+        d.active = true;
+      }
+      e.preventDefault();
+      setDragX({ idx, dx: Math.max(-72, Math.min(72, dx * 0.55)) });
+    },
+    onPointerUp: (e: React.PointerEvent) => {
+      const d = dragRef.current;
+      dragRef.current = null;
+      setDragX(null);
+      if (!d || d.idx !== idx || !d.active) return;
+      const dx = e.clientX - d.x0;
+      if (Math.abs(dx) >= 56) {
+        const m = messages[idx];
+        if (m?.text.trim()) {
+          onQuote?.(m.text.trim().slice(0, 4000), m.role);
+          window.getSelection()?.removeAllRanges();
+        }
+      }
+    },
+    onPointerCancel: () => { dragRef.current = null; setDragX(null); },
+  });
+
   // 新消息/流式增量：仅当用户贴在底部附近时跟随滚动
   useEffect(() => {
     const el = streamRef.current;
@@ -795,7 +888,9 @@ export default function ChatView({ messages, sessionId = null, busy, ctx, typing
       <div className="stream-wrap">
       <div
         id="stream" ref={streamRef}
+        onMouseUp={onStreamMouseUp}
         onScroll={(e) => {
+          closeSelBar();
           const el = e.currentTarget;
           stickRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 120;
           syncActiveTurn();
@@ -825,7 +920,12 @@ export default function ChatView({ messages, sessionId = null, busy, ctx, typing
           {messages.slice(-showCount).map((m, j) => {
             const i = messages.length - Math.min(messages.length, showCount) + j;
             return (
-            <div key={i} data-msg-index={i} className={`msg${m.role === 'user' ? ' user' : ''}`}>
+            <div key={i} data-msg-index={i}
+              className={`msg${m.role === 'user' ? ' user' : ''}${dragX?.idx === i ? ' drag-quote' : ''}`}
+              style={dragX?.idx === i
+                ? { transform: `translateX(${dragX.dx}px)` } : undefined}
+              title="横向拖动这条可引用到输入框"
+              {...bubblePointer(i)}>
               {m.text
                 ? (() => {
                     // 已答判定：后续用户消息有答案行 = 已答（回填
@@ -855,8 +955,23 @@ export default function ChatView({ messages, sessionId = null, busy, ctx, typing
                     );
                   })()
                 : <div className="typing"><i /><i /><i /></div>}
+              {m.role === 'assistant' && m.usage && (
+                <div className="msg-usage" title={m.usage.estimated
+                  ? '模型没返回 usage，本地估算（中文约1.6字/token）'
+                  : '模型返回的 usage 真值'}>
+                  {m.usage.total.toLocaleString()} tokens
+                  {m.usage.estimated ? ' · 估算' : ''}
+                  {`（入 ${m.usage.prompt.toLocaleString()} / 出 ${m.usage.reply.toLocaleString()}）`}
+                </div>
+              )}
               {onMessageAction && m.text && (
                 <div className="msg-actions">
+                  <button onClick={() => onQuote?.(m.text.trim().slice(0, 4000), m.role)}>引用</button>
+                  {m.role === 'assistant' && (
+                    <button onClick={() => speakMsg(i, m.text)}>
+                      {speakingIdx === i ? '停止朗读' : '朗读'}
+                    </button>
+                  )}
                   <button onClick={() => onMessageAction(i, 'copy')}>复制</button>
                   {m.role === 'user' && (
                     <button onClick={() => onMessageAction(i, 'edit')}>编辑重发</button>
@@ -920,6 +1035,33 @@ export default function ChatView({ messages, sessionId = null, busy, ctx, typing
         </nav>
       )}
       </div>
+      {selBar && createPortal(
+        <div className="sel-bar" role="toolbar" aria-label="选中文字操作"
+          style={{ left: selBar.x, top: selBar.y }}
+          onMouseDown={(e) => e.preventDefault()}>
+          <button type="button" onClick={() => {
+            onQuote?.(selBar.text, selBar.role); closeSelBar();
+            window.getSelection()?.removeAllRanges();
+          }}>引用</button>
+          <button type="button" onClick={() => {
+            void copyText(selBar.text).then((ok) =>
+              onNotice?.(ok ? '已复制选中文字' : '复制失败，再试一次'));
+            closeSelBar();
+          }}>复制</button>
+          <button type="button" onClick={() => {
+            speakMsg(-2, selBar.text); closeSelBar();
+          }}>朗读</button>
+          <button type="button" onClick={() => {
+            onExplain?.(selBar.text); closeSelBar();
+            window.getSelection()?.removeAllRanges();
+          }}>解释</button>
+          <button type="button" onClick={() => {
+            onSaveMemory?.(selBar.text); closeSelBar();
+            window.getSelection()?.removeAllRanges();
+          }}>存记忆</button>
+        </div>,
+        document.body,
+      )}
     </>
   );
 }

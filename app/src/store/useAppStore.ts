@@ -984,10 +984,24 @@ export const useAppStore = create<AppState>()((set, get) => {
               });
             }
             let lastFlush = 0;
+            // token 用量实时（0.4.60）：流式中按已收文字估算实时涨，
+            // 模型 usage 真值末帧到达即换真值定格；无真值全程标注估算
+            const promptEst = estimateTokens(sendText);
+            let realUsage = null as api.ChatUsage | null;
             const flush = (full: string) => patchLocal(sid, (s) => ({
               ...s,
               messages: s.messages.map((m, i) =>
-                i === s.messages.length - 1 ? { ...m, text: full } : m),
+                i === s.messages.length - 1 ? {
+                  ...m, text: full,
+                  usage: realUsage
+                    ? { ...realUsage, estimated: false }
+                    : {
+                      prompt: promptEst,
+                      reply: estimateTokens(full),
+                      total: promptEst + estimateTokens(full),
+                      estimated: true,
+                    },
+                } : m),
             }));
             // 作用域开关真消费：当前会话生效名单随 chat 发后端
             // （core 校验+注入）；旧 core 不消费时明说降级不假装
@@ -1014,6 +1028,7 @@ export const useAppStore = create<AppState>()((set, get) => {
                     const now = Date.now();
                     if (now - lastFlush > 60) { lastFlush = now; flush(full); }
                   },
+                  onUsage: (u) => { realUsage = u; },
                 });
                 if (!reply.trim() && ci < chain.length - 1) {
                   // 空/纯空白回复也是故障：记健康失败并切备用，不当成功落库
@@ -1029,8 +1044,8 @@ export const useAppStore = create<AppState>()((set, get) => {
                 recordHealth(curSlot, true);
                 recordUsage({
                   at: Date.now(), slot: curSlot, sessionId: sid,
-                  promptTokens: estimateTokens(sendText),
-                  replyTokens: estimateTokens(reply),
+                  promptTokens: (realUsage as api.ChatUsage | null)?.prompt ?? promptEst,
+                  replyTokens: (realUsage as api.ChatUsage | null)?.reply ?? estimateTokens(reply),
                   ms: Date.now() - t0, ok: true,
                 });
                 if (curSlot !== slot) {

@@ -876,17 +876,17 @@ input,select,textarea,.goalbar,.goalplan,.deliver-strip,.tagchip,.chip,
     #000 calc(100% - 22px),transparent 100%)}
 .right-page-flex{padding-top:0;-webkit-mask-image:none;mask-image:none}
 .right-page-flex .right-scroll{padding-top:84px}
-/* 左栏新建按钮粘顶磨砂，对话列表滚到它下面溶解 */
-.left-panel .new-btn{position:sticky;top:8px;z-index:5;
+/* 左栏新建按钮固定面板顶部磨砂（0.4.60 移出滚动区，光效不被裁） */
+.left-panel .new-btn{position:static;
   background:var(--frost-strong)!important;color:var(--ink);
   -webkit-backdrop-filter:var(--frost-filter);
   backdrop-filter:var(--frost-filter);
   border:1px solid var(--glass-line)!important;
   box-shadow:inset 0 1px 0 var(--glass-hi),0 10px 28px rgba(16,16,19,.12)}
 .left-panel .scroll{
-  -webkit-mask-image:linear-gradient(to bottom,transparent 0,#000 64px,
+  -webkit-mask-image:linear-gradient(to bottom,transparent 0,#000 18px,
     #000 calc(100% - 16px),transparent 100%);
-  mask-image:linear-gradient(to bottom,transparent 0,#000 64px,
+  mask-image:linear-gradient(to bottom,transparent 0,#000 18px,
     #000 calc(100% - 16px),transparent 100%)}
 /* 插件/团队页头粘顶磨砂，模块滚到页头下面溶解 */
 .plug-head,.team-page-head{position:sticky;top:0;z-index:6;

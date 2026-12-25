@@ -222,3 +222,12 @@ button,nav,header,.navrow,.sec-title,.set-nav,.tabs,.chip,.pill,.dsh-row{-webkit
 .domain-name { font-weight: 600; font-size: 15px; display: flex; gap: 6px; align-items: center; }
 .domain-desc { font-size: 12px; opacity: .72; line-height: 1.45; }
 .domain-actions { display: flex; justify-content: flex-end; gap: 10px; margin-top: 18px; }
+
+/* 0.4.60 语音朗读设置 */
+.tts-sliders{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.tts-sliders input[type="range"]{width:110px;accent-color:var(--ink)}
+.tts-custom{display:grid;grid-template-columns:1fr 1fr;gap:9px;margin:4px 0 10px}
+.tts-custom input{font:inherit;font-size:13px;color:var(--ink);
+  padding:10px 12px;border-radius:11px;border:1px solid var(--line);
+  background:color-mix(in srgb,var(--panel) 70%,transparent);min-width:0}
+@media (max-width:720px){.tts-custom{grid-template-columns:1fr}}

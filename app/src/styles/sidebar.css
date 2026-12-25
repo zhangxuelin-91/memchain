@@ -208,3 +208,8 @@ html[data-rail="1"] .resize-h-l{display:none}
   text-overflow:ellipsis}
 .sess-drag-ghost small{display:block;font-size:11px;font-weight:700;
   color:#2f7bff}
+
+/* 0.4.60 新建对话固定顶部：不进滚动区，光效不被裁、与列表对齐 */
+.new-btn-wrap{flex:none;padding:14px 2px 10px}
+.left-panel .new-btn{position:static;width:100%}
+#left .scroll{padding-top:2px}
