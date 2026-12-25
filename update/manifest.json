@@ -1,8 +1,8 @@
 {
-  "version": "0.4.43",
-  "packageUrl": "package-0.4.43.json",
-  "sha256": "d24d499181ce2b20108d3750680b416d68f2d3e13e8b8528f5618dde5a5aeafb",
-  "notes": "黑夜去白霜真光影阴影发光",
+  "version": "0.4.44",
+  "packageUrl": "package-0.4.44.json",
+  "sha256": "6a97abdba221c64986b0a372121bf8d5e4ada92a00c3af4e131751103d460c27",
+  "notes": "iOS26液态玻璃分层去红色光影",
   "installer": {
     "version": "0.4.31",
     "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.4.31/MemChain_0.4.31_x64-setup.exe",

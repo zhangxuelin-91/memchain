@@ -1,6 +1,6 @@
 # 忆链 MemChain Agent 关键技术与功能点
 
-> 版本跟进：本文与软件版本同步维护，当前对应 **0.4.43**（2026-12-25）。
+> 版本跟进：本文与软件版本同步维护，当前对应 **0.4.44**（2026-12-25）。
 > 每次发版必须同步更新本文「版本跟进」与受影响条目；知识类内容另走
 > `update/knowledge-pack.json` 在线包，推 GitHub 后软件自动同步，
 > 不等发版（见 §5 实时更新）。
@@ -193,3 +193,4 @@ MCP 真工具调用环、真 embedding 默认化、双时态落库、
 
 - 0.4.42 黑夜光效重做（Avery 截图 image-c456dbf6「没变化别发白」+haowallpaper 链接+GitHub 高级光效预制库）：病根暗色 body 仍近黑 #050607 白光池、暗玻璃叠白镜面 .16+白斜光 .10 洗成灰白、团队汇总/行卡白渐变。原规则内改：body 炭灰 #191919+珊瑚/青蓝/紫/青绿环境色晕（无白池）、暗玻璃删白渐变改指针聚光 --spot-x/--spot-y 珊瑚色晕+深炭半透（SpotlightCard/GlassKit 预制口径，App 事件委托 rAF 写坐标）、团队汇总/行卡同聚光+backdrop 磨砂。纯前端热更新，installer 沿用 0.4.31。
 - 0.4.43 黑夜去白霜真光影（Avery「所有组件跟铺了层白霜、光影一个都没有、加阴影和发光」+GitHub 主流液态玻璃调研）：病根主配方 --panel #3a 以 72% 高 alpha 铺满且 background-image 不清下层实底、嵌套收敛平灰，frost 令牌 brightness(1.1) 提亮雾，.team-chat 双重 html 笔误吃浅色白配方，焦点光圈被 !important 压死。原规则内改：主名单深炭低 alpha（#26262b 58%→#141416 46%）+background-color:transparent 清实底+聚光珊瑚 .22/冷光 .08+顶边镜面/内底暗影/双层投影/珊瑚外发光；浮层同族聚光+发光；frost 暗色令牌改 panel2/bg 低 alpha 删 brightness；设置/控制台例外段降底加聚光；团队汇总/行卡降底；聚光选择器扩到 header/#right/rail/left-panel/气泡/菜单等；焦点光圈恢复 !important。纯前端热更新，installer 沿用 0.4.31。
+- 0.4.44 iOS 26 Liquid Glass 分层（Avery「要有 iOS26 光影、红色光影不好看、去 GitHub 查设计、全面分析有的地方加光影难看不协调」）：审计结论难看根源是玻璃+珊瑚光加到几乎所有层级（约110选择器同配方珊瑚聚光+彩色发光+大投影），违反 Apple HIG 两层模型（玻璃只属导航/控制浮层、内容层标准材质、永不玻璃叠玻璃、tint 克制；GitHub 参考 axot/agent-skills liquid-glass、farkasseb/liquid-glass-skill）。原大名单内重构三档：强玻璃=输入/SLC/搜索/菜单/弹窗/toast/页签（中性白镜面高光+blur20 saturate1.8+顶边rim+柔投影），弱玻璃=顶栏/侧栏/页头（更不透明、无外投影无聚光），内容层=卡片/行/气泡/chip/设置行/团队表格（分组实底+发丝线、无backdrop无发光）；珊瑚聚光/外发光/四色环境光/噪声假折射 feTurbulence 全删，tint 改 iOS 系统蓝 #0a84ff 单色（含 SLC 光束/轨道/开屏），指针高光只挂功能层。契约 tests/ios26-liquid-glass-0444-contract.mjs 18/18。纯前端热更新，installer 沿用 0.4.31。

@@ -199,7 +199,7 @@ main{gap:10px;padding:10px;height:calc(100dvh - 70px)}
  * 对话/输入框/图标栏（Avery 截图）。控制台是全屏页不是浮层：
  * 底、顶栏、右侧栏全部实底，玻璃只留卡片层。 */
 #graphWrap{background:
-  radial-gradient(820px 560px at 14% -14%,rgba(232,127,109,.16),transparent 62%),
+  radial-gradient(820px 560px at 14% -14%,rgba(10,132,255,.16),transparent 62%),
   radial-gradient(760px 600px at 104% 106%,rgba(94,162,255,.12),transparent 62%),
   var(--bg)!important;opacity:1;isolation:isolate}
 #graphBar{background:var(--panel)!important;
@@ -235,7 +235,7 @@ body{background:
 html[data-theme="dark"] body{background:
   radial-gradient(1150px 540px at 50% -18%,rgba(255,255,255,.22),transparent 62%),
   radial-gradient(820px 560px at 6% 112%,rgba(255,255,255,.06),transparent 62%),
-  radial-gradient(760px 520px at 104% 108%,rgba(232,127,109,.07),transparent 62%),
+  radial-gradient(760px 520px at 104% 108%,rgba(10,132,255,.07),transparent 62%),
   linear-gradient(180deg,#2e2e2e,#191919 36%,#141414)}
 /* 去模块块：中间不再是实心 slab，对话浮在环境光上；左右栏真玻璃 */
 main{gap:12px;padding:12px}
@@ -917,31 +917,31 @@ html[data-theme="dark"] .ctxbar .track{
   background:color-mix(in srgb,#fff 18%,transparent)}
 .ctxbar .track-clip{position:absolute;inset:0;display:flex;
   border-radius:99px;overflow:hidden}
-.ctxbar .track .l1{background:linear-gradient(90deg,#e87f6d,#f0978a 70%,#f6a894)}
-.ctxbar .track .l2{background:linear-gradient(90deg,#f4b3a4,#f7c2b2)}
+.ctxbar .track .l1{background:linear-gradient(90deg,#0a84ff,#409cff 70%,#64d2ff)}
+.ctxbar .track .l2{background:linear-gradient(90deg,#8ecbff,#a9dcff)}
 .ctxbar .track .l3{background:
   linear-gradient(90deg,transparent,color-mix(in srgb,#fff 45%,transparent)),
-  repeating-linear-gradient(45deg,#f8d3c9 0 5px,#fbe4dc 5px 10px)}
+  repeating-linear-gradient(45deg,#cfeaff 0 5px,#e3f2ff 5px 10px)}
 html[data-theme="dark"] .ctxbar .track .l3{background:
   linear-gradient(90deg,transparent,color-mix(in srgb,#fff 30%,transparent)),
-  repeating-linear-gradient(45deg,#c98a7c 0 5px,#dda08f 5px 10px)}
+  repeating-linear-gradient(45deg,#5e9fd6 0 5px,#8ecbff 5px 10px)}
 /* 光晕锥：椭圆径向渐变锚在进度头，亮芯在右端，粉晕向左下漫射；
    transition 与填充宽度同曲线，头跟着液面一起走 */
 .ctxbar .ctx-head{position:absolute;top:50%;width:110px;height:44px;
   transform:translate(-100%,-50%);pointer-events:none;z-index:2;
   background:radial-gradient(ellipse 55px 20px at 100% 50%,
-    rgba(255,255,255,.95) 0%,rgba(255,214,203,.75) 22%,
-    rgba(244,160,140,.38) 48%,rgba(240,140,120,0) 74%);
+    rgba(255,255,255,.95) 0%,rgba(207,234,255,.75) 22%,
+    rgba(100,180,255,.38) 48%,rgba(64,156,255,0) 74%);
   transition:left .6s cubic-bezier(.22,1,.36,1)}
 .ctxbar .ctx-head::after{content:"";position:absolute;right:-1px;top:50%;
   width:11px;height:11px;border-radius:50%;transform:translateY(-50%);
-  background:radial-gradient(circle,#fff 0%,#ffe3d9 55%,#f6b3a1 100%);
-  box-shadow:0 0 10px 3px rgba(246,168,148,.85),
-    0 0 26px 10px rgba(240,140,120,.40)}
+  background:radial-gradient(circle,#fff 0%,#e3f2ff 55%,#64d2ff 100%);
+  box-shadow:0 0 10px 3px rgba(100,210,255,.85),
+    0 0 26px 10px rgba(64,156,255,.40)}
 html[data-theme="dark"] .ctxbar .ctx-head{
   background:radial-gradient(ellipse 60px 22px at 100% 50%,
-    rgba(255,255,255,.98) 0%,rgba(255,205,190,.80) 24%,
-    rgba(244,150,128,.45) 50%,rgba(240,130,110,0) 76%)}
+    rgba(255,255,255,.98) 0%,rgba(207,234,255,.80) 24%,
+    rgba(100,180,255,.45) 50%,rgba(64,156,255,0) 76%)}
 @media (prefers-reduced-motion:reduce){.ctxbar .ctx-head{transition:none}}
 
 /* ---------- 0.3.95 团队协作正式化 + 多智能体弹窗动画 ----------
@@ -1010,8 +1010,8 @@ html[data-theme="dark"] .ctxbar .ctx-head{
   overflow:hidden;background:color-mix(in srgb,var(--ink) 13%,transparent);
   box-shadow:inset 0 1px 3px rgba(16,16,19,.16)}
 .team-ready-progress i{display:block;height:100%;border-radius:99px;
-  background:linear-gradient(90deg,#e87f6d,#f6a894 75%,#ffd9cd);
-  box-shadow:0 0 12px 2px rgba(240,140,120,.55);
+  background:linear-gradient(90deg,#0a84ff,#64d2ff 75%,#cfeaff);
+  box-shadow:0 0 12px 2px rgba(64,156,255,.55);
   transition:width .6s cubic-bezier(.22,1,.36,1)}
 .team-ready-bar{margin-top:12px;padding-top:0}
 .team-task-status{display:inline-flex;padding:2px 10px;border-radius:99px;
@@ -1241,13 +1241,13 @@ html[data-theme="dark"]{
 body{background:
   radial-gradient(900px 600px at 8% -12%,color-mix(in srgb,var(--ink) 16%,transparent),transparent 60%),
   radial-gradient(820px 560px at 106% 112%,color-mix(in srgb,var(--ink) 13%,transparent),transparent 60%),
-  radial-gradient(640px 440px at 72% 14%,color-mix(in srgb,#f6a894 15%,transparent),transparent 65%),
+  radial-gradient(640px 440px at 72% 14%,color-mix(in srgb,#64d2ff 15%,transparent),transparent 65%),
   radial-gradient(560px 380px at 30% 108%,color-mix(in srgb,#fff 42%,transparent),transparent 65%),
   var(--bg)}
 html[data-theme="dark"] body{background:
   radial-gradient(900px 600px at 8% -12%,color-mix(in srgb,#fff 14%,transparent),transparent 60%),
   radial-gradient(820px 560px at 106% 112%,color-mix(in srgb,#fff 10%,transparent),transparent 60%),
-  radial-gradient(640px 440px at 72% 14%,color-mix(in srgb,#e87f6d 13%,transparent),transparent 65%),
+  radial-gradient(640px 440px at 72% 14%,color-mix(in srgb,#0a84ff 13%,transparent),transparent 65%),
   var(--bg)}
 /* 写死浓度的面同步降透：气泡/控制台语义输入/强模糊组 */
 .ctxbar,#right,#rightTabs,.msg .body,
@@ -1445,31 +1445,31 @@ html[data-theme="dark"] .ctxbar .track{
 /* 0.3.98 黑色界面画龙点睛（Avery）：黑白主体不变，只在关键
  * 处点一抹暖色（鲑鱼粉→琥珀，与开屏光晕同源）：选中指示、
  * 焦点光圈、流星头光晕、准备进度头。面积克制，一眼有神。 */
-html[data-theme="dark"]{--pop:#f0978a;--pop2:#f6c177;
-  --pop-grad:linear-gradient(90deg,#e87f6d,#f0978a 55%,#f6c177)}
+html[data-theme="dark"]{--pop:#0a84ff;--pop2:#64d2ff;
+  --pop-grad:linear-gradient(90deg,#0a84ff,#409cff 55%,#64d2ff)}
 html[data-theme="dark"] .sessrow.active{
   box-shadow:inset 3px 0 0 var(--pop),inset 0 1px 0 var(--glass-hi)}
 html[data-theme="dark"] .rail-btn.on,html[data-theme="dark"] .rail-btn.sel,
 html[data-theme="dark"] .rail-btn.active{
   box-shadow:inset 0 1px 0 color-mix(in srgb,#fff 30%,transparent),
-    inset 0 -2px 0 var(--pop),0 6px 18px rgba(240,151,138,.22)}
+    inset 0 -2px 0 var(--pop),0 6px 18px rgba(10,132,255,.22)}
 html[data-theme="dark"] #rightTabs button.sel,
 html[data-theme="dark"] .tabs button.sel{
-  box-shadow:inset 0 -2px 0 var(--pop),0 8px 22px rgba(240,151,138,.20)}
+  box-shadow:inset 0 -2px 0 var(--pop),0 8px 22px rgba(10,132,255,.20)}
 html[data-theme="dark"] .composer .box:focus-within{
   border-color:color-mix(in srgb,var(--pop) 55%,transparent)!important;
   box-shadow:inset 0 1px 0 var(--glass-hi),
     0 0 0 3px color-mix(in srgb,var(--pop) 22%,transparent),
-    0 12px 40px -10px rgba(240,151,138,.38),
+    0 12px 40px -10px rgba(10,132,255,.38),
     0 20px 55px rgba(0,0,0,.6)!important}
 html[data-theme="dark"] .ctxbar .ctx-head::after{
-  box-shadow:0 0 10px 3px rgba(240,151,138,.55),
-    0 0 32px 13px rgba(232,127,109,.28)}
+  box-shadow:0 0 10px 3px rgba(10,132,255,.55),
+    0 0 32px 13px rgba(10,132,255,.28)}
 html[data-theme="dark"] .team-ready-progress i{
   background:linear-gradient(90deg,
     color-mix(in srgb,#fff 88%,transparent),
     color-mix(in srgb,var(--pop) 72%,#fff) 82%,var(--pop2));
-  box-shadow:0 0 12px 2px rgba(240,151,138,.45)}
+  box-shadow:0 0 12px 2px rgba(10,132,255,.45)}
 html[data-theme="dark"] .plug-nav button.on small{color:var(--pop)}
 html[data-theme="dark"] .multi-node.main{
   box-shadow:0 0 0 2px color-mix(in srgb,var(--pop) 65%,transparent),
@@ -1568,7 +1568,7 @@ html[data-theme="dark"] .rail-bar,html[data-theme="dark"] .left-panel{
   transition:width .6s cubic-bezier(.22,1,.36,1)}
 .team-board-num{flex:0 0 170px;font-size:12px;color:var(--muted);text-align:right}
 html[data-theme="dark"] .team-board-bar i{
-  background:linear-gradient(90deg,#fff,var(--pop,#f0978a))}
+  background:linear-gradient(90deg,#fff,var(--pop,#409cff))}
 
 /* ---------- 0.4.1 手电筒不被遮 + 磨砂直接做在 deco 上（Avery） ----------
  * 手电筒旧版 190px 光尾锚在进度头向左拖，占用极小时整段伸出
@@ -2117,20 +2117,18 @@ html[data-theme="dark"] .ctxbar .ctx-head{
  * （旧版纯炭灰底+近实面板，blur 无物可糊=玻璃没做）。浅色冰蓝
  * 光晕+右下珊瑚微光，暗色原橙暖光+左下冰蓝互补微光，克制不花。 */
 body{background:
-  radial-gradient(760px 520px at 8% -12%,rgba(125,180,255,.34),transparent 62%),
-  radial-gradient(680px 520px at 102% 108%,rgba(240,160,126,.26),transparent 62%),
-  radial-gradient(560px 420px at 72% 12%,rgba(255,255,255,.55),transparent 64%),
-  radial-gradient(520px 420px at 22% 96%,rgba(169,204,255,.20),transparent 64%),
-  linear-gradient(180deg,#eef2f8,#e2e9f2)}
+  radial-gradient(820px 560px at 10% -14%,rgba(169,204,255,.30),transparent 62%),
+  radial-gradient(700px 520px at 102% 108%,rgba(190,205,225,.28),transparent 62%),
+  radial-gradient(560px 420px at 72% 10%,rgba(255,255,255,.50),transparent 64%),
+  linear-gradient(180deg,#eef2f8,#e3eaf3)}
 /* 0.4.42 黑夜环境光场（仿 haowallpaper：炭灰底+内容色晕，
  * 不用白光池洗白）：珊瑚暖光左上、青蓝冷光右上、紫光右下，
  * 玻璃透出的是色晕不是灰白。 */
 html[data-theme="dark"] body{background:
-  radial-gradient(900px 560px at 6% -8%,rgba(232,127,109,.20),transparent 62%),
-  radial-gradient(980px 620px at 96% -6%,rgba(64,145,180,.18),transparent 62%),
-  radial-gradient(860px 600px at 88% 112%,rgba(124,92,214,.13),transparent 62%),
-  radial-gradient(700px 480px at 18% 108%,rgba(38,160,140,.10),transparent 62%),
-  linear-gradient(180deg,#222224,#191919 38%,#141414)}
+  radial-gradient(940px 580px at 8% -12%,rgba(120,160,205,.16),transparent 62%),
+  radial-gradient(880px 600px at 98% 106%,rgba(90,110,140,.12),transparent 62%),
+  radial-gradient(620px 420px at 70% 8%,rgba(255,255,255,.05),transparent 64%),
+  linear-gradient(180deg,#1e1e20,#161617 42%,#101011)}
 
 /* ---------- 0.4.20 布局样式冲突收敛（Avery：冲突很大，仔细研究） ----------
  * 三路审计结论：2676 条规则、412 个选择器重复、692 组同属性冲突。
@@ -2180,13 +2178,13 @@ main{grid-template-columns:min(var(--lw,336px),34vw)
 /* 0.4.37 设置/控制台不再实底例外：同液态玻璃，靠 alpha 台阶分层
  * （弹窗 66% > 导航/主区 38% > 行卡 46%），不灰叠灰。 */
 #setMask .modal{background-image:
-    radial-gradient(420px 280px at var(--spot-x,50%) var(--spot-y,-20%),rgba(232,127,109,.14),transparent 68%),
+    radial-gradient(420px 280px at var(--spot-x,50%) var(--spot-y,-20%),rgba(255,255,255,.10),transparent 68%),
     linear-gradient(180deg,
     color-mix(in srgb,var(--panel2) 68%,transparent),
     color-mix(in srgb,var(--bg) 56%,transparent))!important;
   background-color:transparent!important;
   box-shadow:inset 0 1px 0 rgba(255,255,255,.14),inset 0 -1px 0 rgba(0,0,0,.35),
-    0 24px 60px -14px rgba(0,0,0,.62),0 10px 36px rgba(232,127,109,.07)!important;
+    0 24px 60px -14px rgba(0,0,0,.62)!important;
   -webkit-backdrop-filter:blur(30px) saturate(1.6);
   backdrop-filter:blur(30px) saturate(1.6)}
 .set-nav,.set-main{background:color-mix(in srgb,var(--panel2) 34%,transparent)!important;
@@ -2241,7 +2239,7 @@ html[data-theme="dark"]{--shadow:0 2px 10px rgba(0,0,0,.35)}
 .top-search .ts-bar:focus-within{
   box-shadow:0 0 0 2px color-mix(in srgb,var(--ink) 35%,transparent)!important}
 html[data-theme="dark"] input:focus,html[data-theme="dark"] textarea:focus{
-  box-shadow:0 0 0 2px color-mix(in srgb,var(--pop,#f0978a) 55%,transparent)}
+  box-shadow:0 0 0 2px color-mix(in srgb,var(--pop,#409cff) 55%,transparent)}
 
 /* 6) 开关统一尺寸 + 暗色旋钮可见（两套开关同口径） */
 .switch,.dsh-switch{width:46px;height:27px}
@@ -2328,47 +2326,43 @@ html[data-theme="dark"] .ctxbar .ctx-head{
  * 名单只有 30 个浮动组件，卡片/控件/气泡/设置/控制台全实底。
  * GitHub liquid-glass 六层光学模型：backdrop 模糊饱和 + 半透色调
  * 渐变 + 亮 rim + 顶部镜面高光 + 内底阴影厚度 + 浮层投影；
- * 浮层再加 SVG 位移折射（#mc-lens，App.tsx 注入，Chromium 实测
- * 背景在玻璃下真实弯曲）。环境光场在 body（见上），玻璃才有物可透。
- * 名单扩到结构面/浮层/卡片/控件/助手气泡/团队/插件/设置行；
- * 列表行不逐个（滚动性能），行靠 hover/选中玻璃态。
+ * 0.4.44 iOS 26 分层（Avery：红色光影不好看、全面分析不协调）：
+ * Apple HIG 玻璃只属导航/控制浮层，内容层标准材质，永不玻璃
+ * 叠玻璃；珊瑚聚光/发光/四色环境光/噪声假折射全删，tint 改
+ * iOS 系统蓝单色，镜面高光中性白。强玻璃=浮层，弱玻璃=贴边
+ * 结构面，内容=分组实底。GitHub 参考 axot/agent-skills
+ * liquid-glass、farkasseb/liquid-glass-skill design-rules。
  * 0.4.39 隐隐线条修正（Avery 截图 image-c300ce4a）：四边 rim
  * （border+上下左右 inset）叠成发丝框线，删侧/底 inset，
  * 边框与顶光减半，只留弱顶边镜面，玻璃靠透底分层不靠描线。 */
-header,.ctxbar,.composer .box,.composer-box,#right,#rightTabs,
-.rail-bar,.left-panel,.goalbar,.goalplan,.deliver-strip,.slash,#approvalBar,
+.ctxbar,.composer .box,.composer-box,#rightTabs,
+.goalbar,.deliver-strip,.slash,#approvalBar,
 .ask-card,.ctxmenu,.ava-menu,.dsh-menu,.at-menu,.deliver-menu,
 .plug-add-menu,.perm-menu,.turn-panel,.mc-select-menu,.model-pop,
-.top-search .ts-bar,.top-search .ts-drop,#graphBar,#graphSide,.graph-composer,
-.plug-head,.team-page-head,.left-panel .new-btn,.modal,.mc-card,
+.top-search .ts-bar,.top-search .ts-drop,.graph-composer,
+.left-panel .new-btn,.modal,
 .installer-card,.deliver-viewer,.domain-modal,.multi-panel,.panel-modal,
-.toast,.team-remark-box,.team-assign-menu,.sess-drag-ghost,#hintBar,.role-card,.domain-card,.plug-profile,.team-god-win,.node-detail,.side-page,.tool-card,.attach-chip,.hub-row,.mp-form,.installer-notes,.team-chat,.plug-client,.detail-head,.mem-msg,.mk-item,.stat,.detail-card,.detail-empty,.lan-card,.deliver-card,.hint-item,
-.mp-card,.provider-card,.acct-card,.plug-card,.plug-sec,.plug-row,
-.team-mod,.team-slot,
-.team-god-clone,.team-drawer,.team-ctx-menu,.team-announce,.set-row,
-.card,.msg .card,.plan-card,.traj-row,.log-item,.file-row,.member,
-.task-item,.multi-node,.msg .body,.icon-btn,.pill,.btn-line,.chip-btn,
-.ts-chip,.tabs,.tagchip,.mc-select,.team-tabs,.plug-tabs{
+.toast,.team-remark-box,.team-assign-menu,.sess-drag-ghost,#hintBar,
+.team-drawer,.team-ctx-menu,.tabs,.team-tabs,.plug-tabs{
+  /* iOS 26 Liquid Glass regular：无固有色取下层色，中性镜面
+   * 高光+ saturate(1.8)+顶边 rim+柔投影，只给导航/控制浮层 */
   background-image:
-    radial-gradient(120% 100% at 50% -30%,rgba(255,255,255,.42),transparent 58%),
-    linear-gradient(115deg,rgba(255,255,255,.20),transparent 42%),
+    radial-gradient(340px 240px at var(--spot-x,50%) var(--spot-y,-20%),rgba(255,255,255,.30),transparent 68%),
     linear-gradient(180deg,
-      color-mix(in srgb,var(--panel) 54%,transparent),
-      color-mix(in srgb,var(--panel) 38%,transparent))!important;
-  -webkit-backdrop-filter:blur(24px) saturate(1.65) brightness(1.04);
-  backdrop-filter:blur(24px) saturate(1.65) brightness(1.04);
-  border:1px solid rgba(255,255,255,.38)!important;
-  box-shadow:inset 0 1px 0 rgba(255,255,255,.50)!important}
-html[data-theme="dark"] header,
+      color-mix(in srgb,#fff 46%,transparent),
+      color-mix(in srgb,#fff 30%,transparent))!important;
+  background-color:transparent!important;
+  -webkit-backdrop-filter:blur(20px) saturate(1.8);
+  backdrop-filter:blur(20px) saturate(1.8);
+  border:1px solid rgba(255,255,255,.55)!important;
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.65),
+    inset 0 -1px 0 rgba(20,25,34,.06),
+    0 10px 32px -12px rgba(20,25,34,.18)!important}
 html[data-theme="dark"] .ctxbar,
 html[data-theme="dark"] .composer .box,
 html[data-theme="dark"] .composer-box,
-html[data-theme="dark"] #right,
 html[data-theme="dark"] #rightTabs,
-html[data-theme="dark"] .rail-bar,
-html[data-theme="dark"] .left-panel,
 html[data-theme="dark"] .goalbar,
-html[data-theme="dark"] .goalplan,
 html[data-theme="dark"] .deliver-strip,
 html[data-theme="dark"] .slash,
 html[data-theme="dark"] #approvalBar,
@@ -2385,20 +2379,121 @@ html[data-theme="dark"] .mc-select-menu,
 html[data-theme="dark"] .model-pop,
 html[data-theme="dark"] .top-search .ts-bar,
 html[data-theme="dark"] .top-search .ts-drop,
-html[data-theme="dark"] #graphBar,
-html[data-theme="dark"] #graphSide,
 html[data-theme="dark"] .graph-composer,
-html[data-theme="dark"] .plug-head,
-html[data-theme="dark"] .team-page-head,
 html[data-theme="dark"] .left-panel .new-btn,
 html[data-theme="dark"] .modal,
-html[data-theme="dark"] .mc-card,
 html[data-theme="dark"] .installer-card,
 html[data-theme="dark"] .deliver-viewer,
 html[data-theme="dark"] .domain-modal,
 html[data-theme="dark"] .multi-panel,
 html[data-theme="dark"] .panel-modal,
-html[data-theme="dark"] .toast,html[data-theme="dark"] .team-remark-box,html[data-theme="dark"] .team-assign-menu,html[data-theme="dark"] .sess-drag-ghost,html[data-theme="dark"] #hintBar,html[data-theme="dark"] .role-card,html[data-theme="dark"] .domain-card,html[data-theme="dark"] .plug-profile,html[data-theme="dark"] .team-god-win,html[data-theme="dark"] .node-detail,html[data-theme="dark"] .side-page,html[data-theme="dark"] .tool-card,html[data-theme="dark"] .attach-chip,html[data-theme="dark"] .hub-row,html[data-theme="dark"] .mp-form,html[data-theme="dark"] .installer-notes,html[data-theme="dark"] .team-chat,html[data-theme="dark"] .plug-client,html[data-theme="dark"] .detail-head,html[data-theme="dark"] .mem-msg,html[data-theme="dark"] .mk-item,
+html[data-theme="dark"] .toast,
+html[data-theme="dark"] .team-remark-box,
+html[data-theme="dark"] .team-assign-menu,
+html[data-theme="dark"] .sess-drag-ghost,
+html[data-theme="dark"] #hintBar,
+html[data-theme="dark"] .team-drawer,
+html[data-theme="dark"] .team-ctx-menu,
+html[data-theme="dark"] .tabs,
+html[data-theme="dark"] .team-tabs,
+html[data-theme="dark"] .plug-tabs{
+  /* 0.4.43 黑夜真光影（主流液态玻璃：深 tint+顶边镜面+双层
+   * 投影+内底暗影+彩色外发光）。白霜根源是 --panel #3a 以
+   * 72% 高 alpha 铺满且下层实底未清，嵌套收敛成平灰；
+   * 改深炭低 alpha 透环境色晕，background-color 清实底。 */
+  background-image:
+    radial-gradient(340px 240px at var(--spot-x,50%) var(--spot-y,-20%),rgba(255,255,255,.10),transparent 68%),
+    linear-gradient(180deg,
+      color-mix(in srgb,#2c2c2e 56%,transparent),
+      color-mix(in srgb,#1c1c1e 48%,transparent))!important;
+  background-color:transparent!important;
+  -webkit-backdrop-filter:blur(20px) saturate(1.8);
+  backdrop-filter:blur(20px) saturate(1.8);
+  border:1px solid rgba(255,255,255,.12)!important;
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.28),
+    inset 0 -1px 0 rgba(255,255,255,.06),
+    0 18px 44px -16px rgba(0,0,0,.55),
+    0 4px 14px -6px rgba(0,0,0,.40)!important}
+/* 浮层液态折射：菜单/下拉/弹窗/搜索下拉/抽屉/语义框半透更低 +
+ * SVG 位移让下层内容在玻璃边缘弯曲（参考图帖子榜磨砂的进阶），
+ * 不支持 url() 的引擎整条 backdrop 失效风险用 @supports 隔离，
+ * 基础 blur 配方在上面名单里保底。 */
+html[data-theme="dark"] .ctxmenu,html[data-theme="dark"] .ava-menu,
+html[data-theme="dark"] .dsh-menu,html[data-theme="dark"] .at-menu,
+html[data-theme="dark"] .deliver-menu,html[data-theme="dark"] .plug-add-menu,
+html[data-theme="dark"] .perm-menu,html[data-theme="dark"] .turn-panel,
+html[data-theme="dark"] .mc-select-menu,html[data-theme="dark"] .modal,
+html[data-theme="dark"] .top-search .ts-drop,html[data-theme="dark"] .model-pop,
+html[data-theme="dark"] .team-ctx-menu,html[data-theme="dark"] .team-drawer,
+html[data-theme="dark"] .toast{
+  background-image:
+    radial-gradient(360px 260px at var(--spot-x,50%) var(--spot-y,-20%),rgba(255,255,255,.09),transparent 68%),
+    linear-gradient(180deg,
+      color-mix(in srgb,#14181c 52%,transparent),
+      color-mix(in srgb,#0a0c0e 40%,transparent))!important;
+  background-color:transparent!important;
+  -webkit-backdrop-filter:blur(28px) saturate(1.7) contrast(1.05);
+  backdrop-filter:blur(28px) saturate(1.7) contrast(1.05);
+  border:1px solid rgba(255,255,255,.13)!important;border-radius:18px;
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.22),
+    inset 0 -1px 0 rgba(0,0,0,.45),
+    0 24px 56px -14px rgba(0,0,0,.62)!important}
+/* 弱玻璃：贴边结构面（顶栏/侧栏/页头）更不透明、无外投影、
+ * 无聚光——iOS/macOS 侧栏 regular 口径，不与浮层抢光。 */
+header,#right,.rail-bar,.left-panel,.plug-head,.team-page-head{
+  background-image:linear-gradient(180deg,
+    color-mix(in srgb,#fff 62%,transparent),
+    color-mix(in srgb,#fff 52%,transparent))!important;
+  background-color:transparent!important;
+  -webkit-backdrop-filter:blur(18px) saturate(1.5);
+  backdrop-filter:blur(18px) saturate(1.5);
+  border:1px solid rgba(255,255,255,.45)!important;
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.55)!important}
+html[data-theme="dark"] header,html[data-theme="dark"] #right,
+html[data-theme="dark"] .rail-bar,html[data-theme="dark"] .left-panel,
+html[data-theme="dark"] .plug-head,html[data-theme="dark"] .team-page-head{
+  background-image:linear-gradient(180deg,
+    color-mix(in srgb,#2c2c2e 78%,transparent),
+    color-mix(in srgb,#1c1c1e 70%,transparent))!important;
+  background-color:transparent!important;
+  -webkit-backdrop-filter:blur(18px) saturate(1.5);
+  backdrop-filter:blur(18px) saturate(1.5);
+  border:1px solid rgba(255,255,255,.09)!important;
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.16)!important}
+/* 内容层标准材质（iOS 26：Don't use Liquid Glass in the content
+ * layer）：卡片/行/气泡/控件静止态不玻璃、不聚光、不发光，
+ * 分组实底+发丝线；避免玻璃叠玻璃与满屏光影不协调。 */
+.mc-card,.role-card,.domain-card,.plug-profile,.team-god-win,
+.node-detail,.side-page,.tool-card,.attach-chip,.hub-row,.mp-form,
+.installer-notes,.team-chat,.plug-client,.detail-head,.mem-msg,.mk-item,
+.stat,.detail-card,.detail-empty,.lan-card,.deliver-card,.hint-item,
+.mp-card,.provider-card,.acct-card,.plug-card,.plug-sec,.plug-row,
+.team-mod,.team-slot,.team-god-clone,.team-announce,.set-row,
+.card,.msg .card,.plan-card,.traj-row,.log-item,.file-row,.member,
+.task-item,.multi-node,.msg .body,.icon-btn,.pill,.btn-line,.chip-btn,
+.ts-chip,.tagchip,.mc-select,.goalplan{
+  background-image:none!important;
+  background-color:color-mix(in srgb,#fff 66%,transparent)!important;
+  -webkit-backdrop-filter:none!important;backdrop-filter:none!important;
+  border:1px solid rgba(20,25,34,.07)!important;
+  box-shadow:none!important}
+html[data-theme="dark"] .mc-card,
+html[data-theme="dark"] .role-card,
+html[data-theme="dark"] .domain-card,
+html[data-theme="dark"] .plug-profile,
+html[data-theme="dark"] .team-god-win,
+html[data-theme="dark"] .node-detail,
+html[data-theme="dark"] .side-page,
+html[data-theme="dark"] .tool-card,
+html[data-theme="dark"] .attach-chip,
+html[data-theme="dark"] .hub-row,
+html[data-theme="dark"] .mp-form,
+html[data-theme="dark"] .installer-notes,
+html[data-theme="dark"] .team-chat,
+html[data-theme="dark"] .plug-client,
+html[data-theme="dark"] .detail-head,
+html[data-theme="dark"] .mem-msg,
+html[data-theme="dark"] .mk-item,
 html[data-theme="dark"] .stat,
 html[data-theme="dark"] .detail-card,
 html[data-theme="dark"] .detail-empty,
@@ -2414,8 +2509,6 @@ html[data-theme="dark"] .plug-row,
 html[data-theme="dark"] .team-mod,
 html[data-theme="dark"] .team-slot,
 html[data-theme="dark"] .team-god-clone,
-html[data-theme="dark"] .team-drawer,
-html[data-theme="dark"] .team-ctx-menu,
 html[data-theme="dark"] .team-announce,
 html[data-theme="dark"] .set-row,
 html[data-theme="dark"] .card,
@@ -2433,58 +2526,14 @@ html[data-theme="dark"] .pill,
 html[data-theme="dark"] .btn-line,
 html[data-theme="dark"] .chip-btn,
 html[data-theme="dark"] .ts-chip,
-html[data-theme="dark"] .tabs,
 html[data-theme="dark"] .tagchip,
 html[data-theme="dark"] .mc-select,
-html[data-theme="dark"] .team-tabs,
-html[data-theme="dark"] .plug-tabs{
-  /* 0.4.43 黑夜真光影（主流液态玻璃：深 tint+顶边镜面+双层
-   * 投影+内底暗影+彩色外发光）。白霜根源是 --panel #3a 以
-   * 72% 高 alpha 铺满且下层实底未清，嵌套收敛成平灰；
-   * 改深炭低 alpha 透环境色晕，background-color 清实底。 */
-  background-image:
-    radial-gradient(340px 240px at var(--spot-x,50%) var(--spot-y,-20%),rgba(232,127,109,.22),transparent 68%),
-    radial-gradient(520px 360px at calc(100% - var(--spot-x,50%)) 115%,rgba(125,180,255,.08),transparent 70%),
-    linear-gradient(165deg,
-      color-mix(in srgb,#26262b 58%,transparent),
-      color-mix(in srgb,#141416 46%,transparent) 58%,
-      color-mix(in srgb,#1d1d21 52%,transparent))!important;
-  background-color:transparent!important;
-  -webkit-backdrop-filter:blur(20px) saturate(1.55) contrast(1.06);
-  backdrop-filter:blur(20px) saturate(1.55) contrast(1.06);
-  border:1px solid rgba(255,255,255,.09)!important;
-  box-shadow:inset 0 1px 0 rgba(255,255,255,.20),
-    inset 1px 0 0 rgba(255,255,255,.05),
-    inset 0 -1px 0 rgba(0,0,0,.48),
-    inset 0 -18px 28px -22px rgba(0,0,0,.65),
-    0 24px 56px -18px rgba(0,0,0,.68),
-    0 6px 18px -6px rgba(0,0,0,.52),
-    0 10px 38px -8px rgba(232,127,109,.10)!important}
-/* 浮层液态折射：菜单/下拉/弹窗/搜索下拉/抽屉/语义框半透更低 +
- * SVG 位移让下层内容在玻璃边缘弯曲（参考图帖子榜磨砂的进阶），
- * 不支持 url() 的引擎整条 backdrop 失效风险用 @supports 隔离，
- * 基础 blur 配方在上面名单里保底。 */
-html[data-theme="dark"] .ctxmenu,html[data-theme="dark"] .ava-menu,
-html[data-theme="dark"] .dsh-menu,html[data-theme="dark"] .at-menu,
-html[data-theme="dark"] .deliver-menu,html[data-theme="dark"] .plug-add-menu,
-html[data-theme="dark"] .perm-menu,html[data-theme="dark"] .turn-panel,
-html[data-theme="dark"] .mc-select-menu,html[data-theme="dark"] .modal,
-html[data-theme="dark"] .top-search .ts-drop,html[data-theme="dark"] .model-pop,
-html[data-theme="dark"] .team-ctx-menu,html[data-theme="dark"] .team-drawer,
-html[data-theme="dark"] .toast{
-  background-image:
-    radial-gradient(360px 260px at var(--spot-x,50%) var(--spot-y,-20%),rgba(232,127,109,.15),transparent 68%),
-    linear-gradient(180deg,
-      color-mix(in srgb,#14181c 52%,transparent),
-      color-mix(in srgb,#0a0c0e 40%,transparent))!important;
-  background-color:transparent!important;
-  -webkit-backdrop-filter:blur(28px) saturate(1.7) contrast(1.05);
-  backdrop-filter:blur(28px) saturate(1.7) contrast(1.05);
-  border:1px solid rgba(255,255,255,.13)!important;border-radius:18px;
-  box-shadow:inset 0 1px 0 rgba(255,255,255,.22),
-    inset 0 -1px 0 rgba(0,0,0,.45),
-    0 24px 56px -14px rgba(0,0,0,.62),
-    0 10px 38px -8px rgba(232,127,109,.12)!important}
+html[data-theme="dark"] .goalplan{
+  background-image:none!important;
+  background-color:color-mix(in srgb,#2c2c2e 72%,transparent)!important;
+  -webkit-backdrop-filter:none!important;backdrop-filter:none!important;
+  border:1px solid rgba(255,255,255,.07)!important;
+  box-shadow:none!important}
 .ctxmenu,.ava-menu,.dsh-menu,.at-menu,.deliver-menu,.plug-add-menu,
 .perm-menu,.turn-panel,.mc-select-menu,.modal,.top-search .ts-drop,
 .model-pop,.team-ctx-menu,.team-drawer,.toast{
@@ -2500,12 +2549,6 @@ html[data-theme="dark"] .toast{
   border:1px solid rgba(255,255,255,.45)!important;border-radius:18px;
   box-shadow:inset 0 1px 0 rgba(255,255,255,.55),
     0 18px 44px rgba(20,25,34,.16)!important}
-@supports (backdrop-filter:url(#mc-lens)){
-  .ctxmenu,.ava-menu,.dsh-menu,.at-menu,.deliver-menu,.plug-add-menu,
-  .perm-menu,.turn-panel,.mc-select-menu,.top-search .ts-drop,
-  .model-pop,.team-ctx-menu,.toast{
-    -webkit-backdrop-filter:url(#mc-lens) blur(14px) saturate(1.65) brightness(1.05);
-    backdrop-filter:url(#mc-lens) blur(14px) saturate(1.65) brightness(1.05)}}
 @media (prefers-reduced-transparency:reduce){
 header,.ctxbar,.composer .box,.composer-box,#right,#rightTabs,
 .rail-bar,.left-panel,.goalbar,.goalplan,.deliver-strip,.slash,#approvalBar,
@@ -2704,7 +2747,7 @@ html[data-theme="dark"] .ctx-beam-dot{
 /* ---------- 光束收小+暖橙（Avery 2026-12-25，未升版） ----------
  * Avery：光束太大少 50%、光晕中心难看、蓝色换与界面互补色；
  * 补充：黑色界面保持原来的橙色（暗色=原鲑鱼珊瑚橙 --pop 系
- * #e87f6d/#f0978a/#f6a894 不换），浅色用同橙系加深的陶土珊瑚
+ * #0a84ff/#409cff/#64d2ff 不换），浅色用同橙系加深的陶土珊瑚
  * （白底互补暖色、避俗金）。盒 280→140，锥角收窄、alpha 降，
  * 中心头点 14→9px 小白芯细环、光晕半径同步减半，小而精致。
  * 轨道/图例同色系同步（浅陶土/暗原橙）。Portal 固定层不变，
@@ -2717,57 +2760,57 @@ html[data-theme="dark"] .ctx-beam-dot{
   -webkit-mask-image:radial-gradient(ellipse 104% 42% at 100% 50%,#000 46%,transparent 90%);
   mask-image:radial-gradient(ellipse 104% 42% at 100% 50%,#000 46%,transparent 90%)}
 .ctx-beam::before{background:conic-gradient(from 0deg at 100% 50%,
-  transparent 0deg 248deg,rgba(226,106,69,.30) 262deg,
-  rgba(207,88,54,.58) 270deg,rgba(226,106,69,.30) 278deg,
+  transparent 0deg 248deg,rgba(10,132,255,.30) 262deg,
+  rgba(0,96,223,.58) 270deg,rgba(10,132,255,.30) 278deg,
   transparent 292deg 360deg)}
 .ctx-beam::after{background:conic-gradient(from 0deg at 100% 50%,
-  transparent 0deg 258deg,rgba(246,168,148,.55) 265deg,
-  rgba(255,214,196,.92) 270deg,rgba(246,168,148,.55) 275deg,
+  transparent 0deg 258deg,rgba(100,210,255,.55) 265deg,
+  rgba(207,234,255,.92) 270deg,rgba(100,210,255,.55) 275deg,
   transparent 282deg 360deg)}
 html[data-theme="dark"] .ctx-beam::before{background:conic-gradient(from 0deg at 100% 50%,
-  transparent 0deg 248deg,rgba(240,151,138,.34) 262deg,
-  rgba(232,127,109,.62) 270deg,rgba(240,151,138,.34) 278deg,
+  transparent 0deg 248deg,rgba(10,132,255,.34) 262deg,
+  rgba(10,132,255,.62) 270deg,rgba(10,132,255,.34) 278deg,
   transparent 292deg 360deg)}
 html[data-theme="dark"] .ctx-beam::after{background:conic-gradient(from 0deg at 100% 50%,
-  transparent 0deg 258deg,rgba(246,193,170,.60) 265deg,
-  rgba(255,227,217,.95) 270deg,rgba(246,193,170,.60) 275deg,
+  transparent 0deg 258deg,rgba(169,220,255,.60) 265deg,
+  rgba(227,242,255,.95) 270deg,rgba(169,220,255,.60) 275deg,
   transparent 282deg 360deg)}
 .ctx-beam-core{width:86%;height:2px;
-  background:linear-gradient(90deg,transparent,rgba(232,127,109,.55) 46%,#ffd9c9 86%,#fff);
-  filter:drop-shadow(0 0 4px rgba(207,88,54,.75))}
+  background:linear-gradient(90deg,transparent,rgba(10,132,255,.55) 46%,#ffd9c9 86%,#fff);
+  filter:drop-shadow(0 0 4px rgba(0,96,223,.75))}
 html[data-theme="dark"] .ctx-beam-core{
-  background:linear-gradient(90deg,transparent,rgba(240,151,138,.60) 46%,#ffe3d9 86%,#fff);
-  filter:drop-shadow(0 0 4px rgba(232,127,109,.80))}
+  background:linear-gradient(90deg,transparent,rgba(10,132,255,.60) 46%,#e3f2ff 86%,#fff);
+  filter:drop-shadow(0 0 4px rgba(10,132,255,.80))}
 .ctx-beam-dot{width:9px;height:9px;border:1px solid rgba(255,255,255,.95);
-  background:radial-gradient(circle,#fff 0 18%,#f6a894 45%,#cf5836 100%);
-  box-shadow:0 0 7px 2px rgba(232,127,109,.85),
-    0 0 16px 5px rgba(226,106,69,.32)}
+  background:radial-gradient(circle,#fff 0 18%,#64d2ff 45%,#0060df 100%);
+  box-shadow:0 0 7px 2px rgba(10,132,255,.85),
+    0 0 16px 5px rgba(10,132,255,.32)}
 html[data-theme="dark"] .ctx-beam-dot{
-  background:radial-gradient(circle,#fff 0 18%,#f6b3a1 45%,#e87f6d 100%);
-  box-shadow:0 0 7px 2px rgba(246,168,148,.90),
-    0 0 17px 6px rgba(240,140,120,.38)}
+  background:radial-gradient(circle,#fff 0 18%,#64d2ff 45%,#0a84ff 100%);
+  box-shadow:0 0 7px 2px rgba(100,210,255,.90),
+    0 0 17px 6px rgba(64,156,255,.38)}
 /* 轨道/图例同步：浅色陶土珊瑚，暗色恢复原橙 */
 .ctxbar .track{
-  background:linear-gradient(90deg,rgba(226,106,69,.16),rgba(226,106,69,.08));
-  box-shadow:inset 0 1px 2px rgba(160,64,36,.16)}
+  background:linear-gradient(90deg,rgba(10,132,255,.16),rgba(10,132,255,.08));
+  box-shadow:inset 0 1px 2px rgba(0,70,160,.16)}
 html[data-theme="dark"] .ctxbar .track{
-  background:linear-gradient(90deg,rgba(240,151,138,.22),rgba(240,151,138,.10))}
-.ctxbar .track .l1{background:linear-gradient(90deg,#c9502e,#e26a45 62%,#ef8a63)}
-.ctxbar .track .l2{background:linear-gradient(90deg,#f0a07e,#f6bda3)}
+  background:linear-gradient(90deg,rgba(10,132,255,.22),rgba(10,132,255,.10))}
+.ctxbar .track .l1{background:linear-gradient(90deg,#0060df,#0a84ff 62%,#409cff)}
+.ctxbar .track .l2{background:linear-gradient(90deg,#64d2ff,#a9dcff)}
 .ctxbar .track .l3{background:
   linear-gradient(90deg,transparent,color-mix(in srgb,#fff 40%,transparent)),
-  repeating-linear-gradient(45deg,rgba(226,106,69,.34) 0 5px,rgba(226,106,69,.16) 5px 10px)}
-html[data-theme="dark"] .ctxbar .track .l1{background:linear-gradient(90deg,#e87f6d,#f0978a 70%,#f6a894)}
-html[data-theme="dark"] .ctxbar .track .l2{background:linear-gradient(90deg,#f4b3a4,#f7c2b2)}
+  repeating-linear-gradient(45deg,rgba(10,132,255,.34) 0 5px,rgba(10,132,255,.16) 5px 10px)}
+html[data-theme="dark"] .ctxbar .track .l1{background:linear-gradient(90deg,#0a84ff,#409cff 70%,#64d2ff)}
+html[data-theme="dark"] .ctxbar .track .l2{background:linear-gradient(90deg,#8ecbff,#a9dcff)}
 html[data-theme="dark"] .ctxbar .track .l3{background:
   linear-gradient(90deg,transparent,color-mix(in srgb,#fff 30%,transparent)),
-  repeating-linear-gradient(45deg,#c98a7c 0 5px,#dda08f 5px 10px)}
-.ctxbar .legend span:nth-child(1) i{background:#cf5836!important;border:none}
-.ctxbar .legend span:nth-child(2) i{background:#f0a07e!important;border:none}
-.ctxbar .legend span:nth-child(3) i{background:rgba(226,106,69,.38)!important;border:none}
-html[data-theme="dark"] .ctxbar .legend span:nth-child(1) i{background:#e87f6d!important}
-html[data-theme="dark"] .ctxbar .legend span:nth-child(2) i{background:#f4b3a4!important}
-html[data-theme="dark"] .ctxbar .legend span:nth-child(3) i{background:rgba(240,151,138,.45)!important}
+  repeating-linear-gradient(45deg,#5e9fd6 0 5px,#8ecbff 5px 10px)}
+.ctxbar .legend span:nth-child(1) i{background:#0060df!important;border:none}
+.ctxbar .legend span:nth-child(2) i{background:#64d2ff!important;border:none}
+.ctxbar .legend span:nth-child(3) i{background:rgba(10,132,255,.38)!important;border:none}
+html[data-theme="dark"] .ctxbar .legend span:nth-child(1) i{background:#0a84ff!important}
+html[data-theme="dark"] .ctxbar .legend span:nth-child(2) i{background:#8ecbff!important}
+html[data-theme="dark"] .ctxbar .legend span:nth-child(3) i{background:rgba(10,132,255,.45)!important}
 
 /* ---------- 模块卡片光束元素删除（Avery 2026-12-25，未升版） ----------
  * Avery：有的模块卡片上有光束元素太难看，删掉。定位结果：

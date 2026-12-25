@@ -546,19 +546,14 @@ export default function App() {
     }, 120);
     return () => clearInterval(iv);
   }, [s.loading]);
-  // 聚光灯光效（GitHub SpotlightCard 预制口径）：指针在卡片上
-  // 移动时把坐标写进 --spot-x/--spot-y，CSS 珊瑚色晕跟随；
-  // 事件委托+rAF 节流，不逐卡绑监听、不触发重渲染。
+  // iOS 26 镜面高光：只在导航/控制浮层随指针微亮（中性白，
+  // CSS 侧 .10-.30），内容层不跟鼠标发光；事件委托+rAF 节流。
   useEffect(() => {
     let raf = 0; let last: PointerEvent | null = null;
-    const sel = '.team-mod,.team-page-head,.team-info-summary>div,'
-      + '.team-info-table tbody tr,.team-slot,.plug-sec,.plug-card,'
-      + '.ctxbar,.composer-box,.composer .box,.modal,.stat,.card,.set-row,'
-      + 'header,#right,.rail-bar,.left-panel,.msg .body,.plug-head,'
-      + '.goalbar,.deliver-strip,.detail-card,.lan-card,.mp-card,'
-      + '.provider-card,.acct-card,.team-announce,.node-detail,'
-      + '.mem-msg,.mk-item,.tool-card,.hub-row,.team-chat,.ctxmenu,'
-      + '.dsh-menu,.model-pop,.toast';
+    const sel = 'header,.ctxbar,.composer-box,.composer .box,#right,'
+      + '.rail-bar,.left-panel,.goalbar,.deliver-strip,#approvalBar,'
+      + '.ctxmenu,.dsh-menu,.model-pop,.toast,.modal,.team-page-head,'
+      + '.plug-head,.graph-composer,.top-search .ts-bar';
     const apply = () => {
       raf = 0; const e = last; if (!e) return;
       const el = (e.target as HTMLElement)?.closest?.(sel) as HTMLElement | null;
@@ -1091,18 +1086,6 @@ export default function App() {
 
   return (
     <>
-      {/* 液态玻璃折射滤镜（0.4.37）：浮层 backdrop-filter:url(#mc-lens)
-          让下层内容在玻璃下真实弯曲；不支持的引擎走 @supports 保底 blur */}
-      <svg width="0" height="0" style={{ position: 'absolute' }} aria-hidden="true">
-        <defs>
-          <filter id="mc-lens" x="-5%" y="-5%" width="110%" height="110%">
-            <feTurbulence type="fractalNoise" baseFrequency="0.012 0.02"
-              numOctaves="2" seed="7" result="n" />
-            <feDisplacementMap in="SourceGraphic" in2="n" scale="22"
-              xChannelSelector="R" yChannelSelector="G" />
-          </filter>
-        </defs>
-      </svg>
       <TrafficLights onNotice={s.showNotice} />
       {RESIZE_DIRS.map((d) => (
         <div

@@ -260,11 +260,8 @@ button:disabled{opacity:.55;cursor:not-allowed}
 .team-home-code .team-input{margin-top:0;width:130px}
 .team-info-summary{display:grid;grid-template-columns:repeat(6,1fr);gap:12px;margin:14px 0;height:78px} /* 固定高 */
 .team-info-summary div{border:1px solid var(--line);border-radius:18px;padding:12px 10px;text-align:center;
-  background-image:radial-gradient(260px 160px at var(--spot-x,50%) var(--spot-y,-30%),rgba(232,127,109,.18),transparent 70%),
-    linear-gradient(180deg,color-mix(in srgb,var(--panel2) 64%,transparent),color-mix(in srgb,var(--bg) 52%,transparent));
-  -webkit-backdrop-filter:blur(18px) saturate(1.3);backdrop-filter:blur(18px) saturate(1.3);
-  box-shadow:inset 0 1px 0 var(--glass-hi,transparent),
-    0 14px 30px color-mix(in srgb,#000 32%,transparent),0 2px 8px color-mix(in srgb,#000 22%,transparent)}
+  background:var(--panel2);
+  box-shadow:inset 0 1px 0 var(--glass-hi,transparent)}
 .team-info-summary b{display:block;font-size:22px;line-height:1.15}
 .team-info-summary span{color:var(--muted);font-size:12px}
 /* 0.4.28 团队信息固定高:最多5人,表头+5行封顶,超限区内滚 */
@@ -275,11 +272,8 @@ button:disabled{opacity:.55;cursor:not-allowed}
 .team-info-table{width:100%;border-collapse:separate;border-spacing:0 10px;min-width:860px}
 .team-info-table th{text-align:left;color:var(--muted);font-size:12px;font-weight:650;padding:2px 12px 0}
 .team-info-table td{padding:14px 12px;vertical-align:middle;font-size:13px;
-  background-image:radial-gradient(420px 220px at var(--spot-x,18%) var(--spot-y,-40%),rgba(232,127,109,.13),transparent 70%),
-    linear-gradient(180deg,color-mix(in srgb,var(--panel2) 60%,transparent),color-mix(in srgb,var(--bg) 48%,transparent));
-  -webkit-backdrop-filter:blur(18px) saturate(1.3);backdrop-filter:blur(18px) saturate(1.3);
-  border-top:1px solid var(--line);border-bottom:1px solid var(--line);
-  box-shadow:inset 0 1px 0 var(--glass-hi,transparent),0 12px 26px color-mix(in srgb,#000 30%,transparent)}
+  background:var(--panel2);
+  border-top:1px solid var(--line);border-bottom:1px solid var(--line)}
 .team-info-table td:first-child{border-left:1px solid var(--line);border-radius:18px 0 0 18px}
 .team-info-table td:last-child{border-right:1px solid var(--line);border-radius:0 18px 18px 0}
 .team-info-table tr.team-info-empty td{background-image:none;background:color-mix(in srgb,var(--panel2) 88%,transparent);
@@ -287,8 +281,7 @@ button:disabled{opacity:.55;cursor:not-allowed}
 .team-info-table td small{display:block;color:var(--muted);margin-top:3px;line-height:1.5;
   white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:220px}
 .team-info-table tbody tr{cursor:pointer}
-.team-info-table tbody tr:hover td{background-image:radial-gradient(460px 240px at var(--spot-x,18%) var(--spot-y,-40%),rgba(232,127,109,.22),transparent 70%),
-    linear-gradient(180deg,color-mix(in srgb,var(--hover) 66%,transparent),color-mix(in srgb,var(--panel2) 56%,transparent))}
+.team-info-table tbody tr:hover td{background:var(--hover)}
 .team-info-table tr.team-info-empty:hover td{background:color-mix(in srgb,var(--panel2) 88%,transparent)}
 .team-info-table tr.off{opacity:.55}
 .team-info-who{display:flex;align-items:center;gap:9px}
@@ -302,8 +295,8 @@ button:disabled{opacity:.55;cursor:not-allowed}
   background:color-mix(in srgb,var(--ink) 16%,var(--panel2));
   box-shadow:inset 0 2px 5px color-mix(in srgb,#000 34%,transparent),inset 0 -1px 0 color-mix(in srgb,#fff 10%,transparent)}
 .team-viz-bar i{display:block;height:100%;border-radius:99px;
-  background:linear-gradient(90deg,#e87f6d,#f6a894);box-shadow:0 0 10px rgba(232,127,109,.55)}
-.team-viz-bar.chars i{background:linear-gradient(90deg,#2f7bff,#7db4ff);box-shadow:0 0 10px rgba(47,123,255,.55)}
+  background:linear-gradient(90deg,#0a84ff,#64d2ff)}
+.team-viz-bar.chars i{background:linear-gradient(90deg,#5e5ce6,#bf5af2)}
 .team-god-bar{display:flex;align-items:center;gap:14px;flex-wrap:wrap}
 .team-god-bar h2{flex:1;min-width:200px}
 .team-god-layouts{display:flex;gap:6px}
