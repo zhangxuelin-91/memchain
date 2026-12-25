@@ -2,7 +2,7 @@ name: sync-0462
 on:
   push:
     branches: [tmp-0.4.62]
-    paths: [memchain-repo.zip]
+    paths: [memchain-repo.zip, ".github/workflows/sync-0462.yml"]
   workflow_dispatch:
 permissions:
   contents: write
