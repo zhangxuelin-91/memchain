@@ -1218,22 +1218,24 @@ html[data-theme="dark"] .msg .body{background:linear-gradient(180deg,
   --glass-line:color-mix(in srgb,var(--ink) 16%,transparent);
   --glass-hi:color-mix(in srgb,#fff 72%,transparent);
 }
+/* 0.4.43 黑夜去白霜：深色 tint 替代亮灰 --panel 高 alpha，
+ * 删 brightness(1.1) 提亮雾；高光只留顶边一条。 */
 html[data-theme="dark"]{
   --frost:linear-gradient(180deg,
-    color-mix(in srgb,var(--panel) 66%,transparent),
-    color-mix(in srgb,var(--panel) 46%,transparent));
+    color-mix(in srgb,var(--panel2) 56%,transparent),
+    color-mix(in srgb,var(--bg) 44%,transparent));
   --frost-strong:linear-gradient(180deg,
-    color-mix(in srgb,var(--panel) 82%,transparent),
-    color-mix(in srgb,var(--panel) 64%,transparent));
+    color-mix(in srgb,var(--panel2) 70%,transparent),
+    color-mix(in srgb,var(--bg) 58%,transparent));
   --frost-chip:linear-gradient(180deg,
-    color-mix(in srgb,var(--panel) 54%,transparent),
-    color-mix(in srgb,var(--panel) 38%,transparent));
-  --frost-filter:blur(36px) saturate(1.9) brightness(1.1);
-  --glass:color-mix(in srgb,var(--panel) 56%,transparent);
-  --glass-strong:color-mix(in srgb,var(--panel) 74%,transparent);
-  --glass-chip:color-mix(in srgb,var(--panel) 46%,transparent);
-  --glass-line:color-mix(in srgb,#fff 18%,transparent);
-  --glass-hi:color-mix(in srgb,#fff 26%,transparent);
+    color-mix(in srgb,var(--panel2) 44%,transparent),
+    color-mix(in srgb,var(--bg) 32%,transparent));
+  --frost-filter:blur(28px) saturate(1.45) contrast(1.05);
+  --glass:color-mix(in srgb,var(--panel2) 48%,transparent);
+  --glass-strong:color-mix(in srgb,var(--panel2) 62%,transparent);
+  --glass-chip:color-mix(in srgb,var(--panel2) 38%,transparent);
+  --glass-line:color-mix(in srgb,#fff 10%,transparent);
+  --glass-hi:color-mix(in srgb,#fff 14%,transparent);
 }
 /* 环境光晕加深：透光玻璃需要底下有明暗，效果才看得见 */
 body{background:
@@ -1457,8 +1459,9 @@ html[data-theme="dark"] .tabs button.sel{
 html[data-theme="dark"] .composer .box:focus-within{
   border-color:color-mix(in srgb,var(--pop) 55%,transparent)!important;
   box-shadow:inset 0 1px 0 var(--glass-hi),
-    0 0 0 3px color-mix(in srgb,var(--pop) 18%,transparent),
-    0 20px 55px rgba(0,0,0,.6)}
+    0 0 0 3px color-mix(in srgb,var(--pop) 22%,transparent),
+    0 12px 40px -10px rgba(240,151,138,.38),
+    0 20px 55px rgba(0,0,0,.6)!important}
 html[data-theme="dark"] .ctxbar .ctx-head::after{
   box-shadow:0 0 10px 3px rgba(240,151,138,.55),
     0 0 32px 13px rgba(232,127,109,.28)}
@@ -2176,20 +2179,25 @@ main{grid-template-columns:min(var(--lw,336px),34vw)
 /* 2) 被碾修复恢复：设置实底（灰叠灰）、控制台实底 */
 /* 0.4.37 设置/控制台不再实底例外：同液态玻璃，靠 alpha 台阶分层
  * （弹窗 66% > 导航/主区 38% > 行卡 46%），不灰叠灰。 */
-#setMask .modal{background-image:linear-gradient(180deg,
-    color-mix(in srgb,var(--panel) 72%,transparent),
-    color-mix(in srgb,var(--panel) 60%,transparent))!important;
+#setMask .modal{background-image:
+    radial-gradient(420px 280px at var(--spot-x,50%) var(--spot-y,-20%),rgba(232,127,109,.14),transparent 68%),
+    linear-gradient(180deg,
+    color-mix(in srgb,var(--panel2) 68%,transparent),
+    color-mix(in srgb,var(--bg) 56%,transparent))!important;
+  background-color:transparent!important;
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.14),inset 0 -1px 0 rgba(0,0,0,.35),
+    0 24px 60px -14px rgba(0,0,0,.62),0 10px 36px rgba(232,127,109,.07)!important;
   -webkit-backdrop-filter:blur(30px) saturate(1.6);
   backdrop-filter:blur(30px) saturate(1.6)}
-.set-nav,.set-main{background:color-mix(in srgb,var(--panel) 38%,transparent)!important;
+.set-nav,.set-main{background:color-mix(in srgb,var(--panel2) 34%,transparent)!important;
   -webkit-backdrop-filter:none;backdrop-filter:none;border:none!important}
 #setMask .set-row,#setMask .mp-card,#setMask .provider-card,
-#setMask .acct-card{background:color-mix(in srgb,var(--panel) 52%,transparent)!important;
+#setMask .acct-card{background:color-mix(in srgb,var(--panel2) 48%,transparent)!important;
   -webkit-backdrop-filter:none;backdrop-filter:none}
 #setMask input,#setMask textarea,#setMask .mc-select,
 #setMask .btn-line{background:color-mix(in srgb,var(--panel2) 62%,transparent)!important;
   -webkit-backdrop-filter:none;backdrop-filter:none}
-#graphBar,#graphSide{background:color-mix(in srgb,var(--panel) 58%,transparent)!important;
+#graphBar,#graphSide{background:color-mix(in srgb,var(--panel2) 46%,transparent)!important;
   -webkit-backdrop-filter:blur(24px) saturate(1.55);
   backdrop-filter:blur(24px) saturate(1.55);border:none!important}
 
@@ -2198,7 +2206,7 @@ main{grid-template-columns:min(var(--lw,336px),34vw)
 .multi-presets .chip-btn.sel{
   background:var(--ink)!important;color:var(--on-accent)!important}
 .pill:hover,.icon-btn:hover,.btn-line:hover,.chip-btn:hover{
-  background:var(--hover)!important}
+  background-color:color-mix(in srgb,var(--hover) 55%,transparent)!important}
 .chip-btn.on:hover,.ts-chip.on:hover,.cat-chip.on:hover{
   background:var(--ink)!important}
 
@@ -2390,7 +2398,7 @@ html[data-theme="dark"] .deliver-viewer,
 html[data-theme="dark"] .domain-modal,
 html[data-theme="dark"] .multi-panel,
 html[data-theme="dark"] .panel-modal,
-html[data-theme="dark"] .toast,html[data-theme="dark"] .team-remark-box,html[data-theme="dark"] .team-assign-menu,html[data-theme="dark"] .sess-drag-ghost,html[data-theme="dark"] #hintBar,html[data-theme="dark"] .role-card,html[data-theme="dark"] .domain-card,html[data-theme="dark"] .plug-profile,html[data-theme="dark"] .team-god-win,html[data-theme="dark"] .node-detail,html[data-theme="dark"] .side-page,html[data-theme="dark"] .tool-card,html[data-theme="dark"] .attach-chip,html[data-theme="dark"] .hub-row,html[data-theme="dark"] .mp-form,html[data-theme="dark"] .installer-notes,html[data-theme="dark"] html[data-theme="dark"] .team-chat,html[data-theme="dark"] .plug-client,html[data-theme="dark"] .detail-head,html[data-theme="dark"] .mem-msg,html[data-theme="dark"] .mk-item,
+html[data-theme="dark"] .toast,html[data-theme="dark"] .team-remark-box,html[data-theme="dark"] .team-assign-menu,html[data-theme="dark"] .sess-drag-ghost,html[data-theme="dark"] #hintBar,html[data-theme="dark"] .role-card,html[data-theme="dark"] .domain-card,html[data-theme="dark"] .plug-profile,html[data-theme="dark"] .team-god-win,html[data-theme="dark"] .node-detail,html[data-theme="dark"] .side-page,html[data-theme="dark"] .tool-card,html[data-theme="dark"] .attach-chip,html[data-theme="dark"] .hub-row,html[data-theme="dark"] .mp-form,html[data-theme="dark"] .installer-notes,html[data-theme="dark"] .team-chat,html[data-theme="dark"] .plug-client,html[data-theme="dark"] .detail-head,html[data-theme="dark"] .mem-msg,html[data-theme="dark"] .mk-item,
 html[data-theme="dark"] .stat,
 html[data-theme="dark"] .detail-card,
 html[data-theme="dark"] .detail-empty,
@@ -2430,21 +2438,28 @@ html[data-theme="dark"] .tagchip,
 html[data-theme="dark"] .mc-select,
 html[data-theme="dark"] .team-tabs,
 html[data-theme="dark"] .plug-tabs{
-  /* 0.4.42 聚光灯液态玻璃（GitHub SpotlightCard/GlassKit 预制
-   * 光效口径）：删白镜面+白斜光（发白病根），改指针聚光
-   * --spot-x/--spot-y 珊瑚色晕 + 深炭半透色调，透环境色晕。 */
+  /* 0.4.43 黑夜真光影（主流液态玻璃：深 tint+顶边镜面+双层
+   * 投影+内底暗影+彩色外发光）。白霜根源是 --panel #3a 以
+   * 72% 高 alpha 铺满且下层实底未清，嵌套收敛成平灰；
+   * 改深炭低 alpha 透环境色晕，background-color 清实底。 */
   background-image:
-    radial-gradient(340px 240px at var(--spot-x,50%) var(--spot-y,-20%),rgba(232,127,109,.16),transparent 68%),
-    radial-gradient(120% 90% at 50% -40%,rgba(255,255,255,.05),transparent 55%),
-    linear-gradient(180deg,
-      color-mix(in srgb,var(--panel) 72%,transparent),
-      color-mix(in srgb,var(--panel2) 60%,transparent))!important;
-  -webkit-backdrop-filter:blur(22px) saturate(1.35);
-  backdrop-filter:blur(22px) saturate(1.35);
+    radial-gradient(340px 240px at var(--spot-x,50%) var(--spot-y,-20%),rgba(232,127,109,.22),transparent 68%),
+    radial-gradient(520px 360px at calc(100% - var(--spot-x,50%)) 115%,rgba(125,180,255,.08),transparent 70%),
+    linear-gradient(165deg,
+      color-mix(in srgb,#26262b 58%,transparent),
+      color-mix(in srgb,#141416 46%,transparent) 58%,
+      color-mix(in srgb,#1d1d21 52%,transparent))!important;
+  background-color:transparent!important;
+  -webkit-backdrop-filter:blur(20px) saturate(1.55) contrast(1.06);
+  backdrop-filter:blur(20px) saturate(1.55) contrast(1.06);
   border:1px solid rgba(255,255,255,.09)!important;
-  box-shadow:inset 0 1px 0 rgba(255,255,255,.13),
-    inset 0 -1px 0 rgba(0,0,0,.30),
-    0 16px 36px rgba(0,0,0,.38),0 2px 8px rgba(0,0,0,.28)!important}
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.20),
+    inset 1px 0 0 rgba(255,255,255,.05),
+    inset 0 -1px 0 rgba(0,0,0,.48),
+    inset 0 -18px 28px -22px rgba(0,0,0,.65),
+    0 24px 56px -18px rgba(0,0,0,.68),
+    0 6px 18px -6px rgba(0,0,0,.52),
+    0 10px 38px -8px rgba(232,127,109,.10)!important}
 /* 浮层液态折射：菜单/下拉/弹窗/搜索下拉/抽屉/语义框半透更低 +
  * SVG 位移让下层内容在玻璃边缘弯曲（参考图帖子榜磨砂的进阶），
  * 不支持 url() 的引擎整条 backdrop 失效风险用 @supports 隔离，
@@ -2458,15 +2473,18 @@ html[data-theme="dark"] .top-search .ts-drop,html[data-theme="dark"] .model-pop,
 html[data-theme="dark"] .team-ctx-menu,html[data-theme="dark"] .team-drawer,
 html[data-theme="dark"] .toast{
   background-image:
-    radial-gradient(120% 100% at 50% -30%,rgba(255,255,255,.08),transparent 58%),
+    radial-gradient(360px 260px at var(--spot-x,50%) var(--spot-y,-20%),rgba(232,127,109,.15),transparent 68%),
     linear-gradient(180deg,
       color-mix(in srgb,#14181c 52%,transparent),
       color-mix(in srgb,#0a0c0e 40%,transparent))!important;
-  -webkit-backdrop-filter:blur(30px) saturate(1.75) brightness(1.03);
-  backdrop-filter:blur(30px) saturate(1.75) brightness(1.03);
+  background-color:transparent!important;
+  -webkit-backdrop-filter:blur(28px) saturate(1.7) contrast(1.05);
+  backdrop-filter:blur(28px) saturate(1.7) contrast(1.05);
   border:1px solid rgba(255,255,255,.13)!important;border-radius:18px;
-  box-shadow:inset 0 1px 0 rgba(255,255,255,.18),
-    0 18px 44px rgba(0,0,0,.44)!important}
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.22),
+    inset 0 -1px 0 rgba(0,0,0,.45),
+    0 24px 56px -14px rgba(0,0,0,.62),
+    0 10px 38px -8px rgba(232,127,109,.12)!important}
 .ctxmenu,.ava-menu,.dsh-menu,.at-menu,.deliver-menu,.plug-add-menu,
 .perm-menu,.turn-panel,.mc-select-menu,.modal,.top-search .ts-drop,
 .model-pop,.team-ctx-menu,.team-drawer,.toast{

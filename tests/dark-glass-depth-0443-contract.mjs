@@ -1,0 +1,14 @@
+import fs from "node:fs";
+const glass=fs.readFileSync("app/src/styles/glass.css","utf8");
+const panels=fs.readFileSync("app/src/styles/panels.css","utf8");
+const app=fs.readFileSync("app/src/App.tsx","utf8");
+let pass=0,fail=0;const ok=(n,c)=>{c?pass++:fail++;console.log((c?"PASS ":"FAIL ")+n)};
+ok("main recipe deep tint not panel 72",glass.includes("#26262b 58%")&&!glass.includes("color-mix(in srgb,var(--panel) 72%,transparent))!important;\n  -webkit-backdrop-filter:blur(22px)"));
+ok("background-color clears solid underlayer",glass.includes("background-color:transparent!important"));
+ok("no double html typo",!glass.includes('html[data-theme="dark"] html[data-theme="dark"]'));
+ok("frost no brightness wash",!glass.includes("--frost-filter:blur(36px) saturate(1.9) brightness(1.1)"));
+ok("shadow+glow layers",glass.includes("0 24px 56px -18px rgba(0,0,0,.68)")&&glass.includes("rgba(232,127,109,.10)!important"));
+ok("spotlight widened",app.includes("'header,#right,.rail-bar,.left-panel"));
+ok("team cards lowered",panels.includes("var(--panel2) 64%")&&!panels.includes("var(--panel) 78%"));
+ok("version 0.4.43",fs.readFileSync("app/package.json","utf8").includes('"0.4.43"'));
+console.log(`${pass}/${pass+fail}`);process.exit(fail?1:0);

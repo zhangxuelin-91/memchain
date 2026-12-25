@@ -553,7 +553,12 @@ export default function App() {
     let raf = 0; let last: PointerEvent | null = null;
     const sel = '.team-mod,.team-page-head,.team-info-summary>div,'
       + '.team-info-table tbody tr,.team-slot,.plug-sec,.plug-card,'
-      + '.ctxbar,.composer-box,.modal,.stat,.card,.set-row';
+      + '.ctxbar,.composer-box,.composer .box,.modal,.stat,.card,.set-row,'
+      + 'header,#right,.rail-bar,.left-panel,.msg .body,.plug-head,'
+      + '.goalbar,.deliver-strip,.detail-card,.lan-card,.mp-card,'
+      + '.provider-card,.acct-card,.team-announce,.node-detail,'
+      + '.mem-msg,.mk-item,.tool-card,.hub-row,.team-chat,.ctxmenu,'
+      + '.dsh-menu,.model-pop,.toast';
     const apply = () => {
       raf = 0; const e = last; if (!e) return;
       const el = (e.target as HTMLElement)?.closest?.(sel) as HTMLElement | null;

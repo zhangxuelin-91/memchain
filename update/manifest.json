@@ -1,8 +1,8 @@
 {
-  "version": "0.4.42",
-  "packageUrl": "package-0.4.42.json",
-  "sha256": "c232770767082b7a5719ffd8d9d09eeaed487dec49f2627af495c054e4579362",
-  "notes": "黑夜聚光灯液态玻璃去发白环境色晕",
+  "version": "0.4.43",
+  "packageUrl": "package-0.4.43.json",
+  "sha256": "d24d499181ce2b20108d3750680b416d68f2d3e13e8b8528f5618dde5a5aeafb",
+  "notes": "黑夜去白霜真光影阴影发光",
   "installer": {
     "version": "0.4.31",
     "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.4.31/MemChain_0.4.31_x64-setup.exe",
