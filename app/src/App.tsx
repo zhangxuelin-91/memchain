@@ -561,7 +561,21 @@ export default function App() {
       + '.role-card,.ask-opt,.mc-opt,.node .card,.plug-row,.plug-card,'
       + '.team-slot,.team-info-card,.deliver-card,.msg .body,.set-row,'
       + '.hub-row,.file-row,.task-item,.traj-row,.multi-agent,'
-      + '.ctxmenu button,.plug-add-menu button,.model-pop button';
+      + '.ctxmenu button,.plug-add-menu button,.model-pop button,'
+      + '.btn,.btn-black,.mc-ok,.mc-cancel,.model-btn,.plug-add,'
+      + '.plug-add-chev,.team-ready-btn,.team-god-winbtns button,'
+      + '.team-god-layouts button,.team-god-sesslist button,'
+      + '.team-drawer-tabs button,.domain-card,.provider-card,'
+      + '.acct-card,.balance-card,.kb-card,.free-card,.mirror-card,'
+      + '.stat,.detail-card,.hint-item,.mk-item,.log-item,.member,'
+      + '.team-drawer-row,.tool-card,.plan-card,.multi-node,.v39-row,'
+      + '.turn-item,.cat-chip,.dsh-row,.hub-tabs button,.mp-seg button,'
+      + '.mp-modeseg button,.setnav button,.prov button,.lan button,'
+      + '.crumb button,.deliver-viewer-bar button,.goalbar button,'
+      + '.slash button,.ava-menu button,.team-ctx-menu button,'
+      + '.team-assign-menu button,.rail-btn,.add-card,.invite-code,'
+      + '.appr-btns button,.tabs button,.team-tabs button,.plug-tabs button,'
+      + '#rightTabs button,#sideTabs button,.goalplan-head';
     let cur: HTMLElement | null = null;
     let raf = 0;
     let last: PointerEvent | null = null;

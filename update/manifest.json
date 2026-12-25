@@ -1,8 +1,8 @@
 {
-  "version": "0.4.56",
-  "packageUrl": "package-0.4.56.json",
-  "sha256": "887ccf41258c7fe56dfe975041f64bfe0b8c74edbe68fc70c7f971973bb49505",
-  "notes": "搜索预览哑光黑真高斯吸附光蓝色",
+  "version": "0.4.57",
+  "packageUrl": "package-0.4.57.json",
+  "sha256": "2c1a3d3ca91e25f8396b1f42b4fc1b1e31246578b69539e86ac3859963ac4f76",
+  "notes": "全界面审计：容器透明叶子真高斯、嵌套去叠透、吸附补齐、选中统一",
   "installer": {
     "version": "0.4.31",
     "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.4.31/MemChain_0.4.31_x64-setup.exe",

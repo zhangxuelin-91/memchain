@@ -17,5 +17,5 @@ ok('magnetic all sizes scaled',a.includes('(dx * (small ? 9 : 7))')&&a.includes(
 ok('glow brighter wider light',g.includes('radial-gradient(190px 130px')&&g.includes('rgba(150,198,255,.52)'));
 ok('glow brighter dark',g.includes('rgba(125,190,255,.48)')&&g.includes('rgba(100,210,255,.55)!important'));
 ok('hover covers cards',g.includes('.node .card:hover,')&&g.includes('html[data-theme="dark"] .node .card:hover'));
-ok('reduced motion covers cards',g.includes('.multi-agent,.ctxmenu button,.plug-add-menu button,\n.model-pop button{transform:none;transition:none}'));
+ok('reduced motion covers cards',g.includes('.model-pop button,.btn,') && g.includes('{transform:none;transition:none}'));
 console.log(`${pass} passed, ${fail} failed`);process.exit(fail?1:0);

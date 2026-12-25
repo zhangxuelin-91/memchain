@@ -77,14 +77,10 @@
 .plug-add{height:38px;padding:0 18px;border-radius:11px 0 0 11px;
   background:rgba(10,132,255,.22);color:var(--ink);
   border:1px solid rgba(10,132,255,.40);border-right:none;
-  -webkit-backdrop-filter:blur(20px) saturate(1.95);
-  backdrop-filter:blur(20px) saturate(1.95);
   font-size:13px;font-weight:750}
 .plug-add-chev{height:38px;width:32px;border-radius:0 11px 11px 0;
   background:rgba(10,132,255,.22);color:var(--ink);
   border:1px solid rgba(10,132,255,.40);
-  -webkit-backdrop-filter:blur(20px) saturate(1.95);
-  backdrop-filter:blur(20px) saturate(1.95);
   display:grid;place-items:center}
 /* 0.4.55 Avery 截图 image-e52af6fb：菜单太窄、不是高斯。
  * 230px 装不下说明文字（折行压字）；改 Portal 固定定位
