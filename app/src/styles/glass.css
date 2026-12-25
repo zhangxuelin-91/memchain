@@ -570,7 +570,7 @@ html[data-theme="dark"] .ctxbar .track .l3{background:
  * 页签与底部语义框在滚动区外不受影响；滚动区上下内边距与
  * 渐隐带等高，静止时标题完整可见，滚动内容才在边缘溶解
  * （修 0.3.82 mask 吃标题上半截的问题）。 */
-#rightTabs{position:relative;overflow:hidden;border-radius:16px;padding:4px;
+#rightTabs{position:relative;overflow:visible;border-radius:16px;padding:4px;
   background:
     radial-gradient(300px 90px at 18% -60%,color-mix(in srgb,#fff 40%,transparent),transparent 62%),
     linear-gradient(115deg,color-mix(in srgb,#fff 22%,transparent),transparent 42%,
@@ -1122,7 +1122,7 @@ html[data-theme="dark"] .ctxbar .ctx-head{
  * 搜索分类游离）：一级导航四区一次看一区，外部插件工具栏
  * 子页签与搜索同行、分类紧随，Profile 沉底作高级区。 */
 .plug-nav{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));
-  gap:10px;margin:0 0 18px}
+  gap:10px;margin:8px 0 18px}
 .plug-nav button{text-align:left;padding:14px 16px;border-radius:18px;
   border:1px solid var(--glass-line);background:var(--frost-chip);
   box-shadow:inset 0 1px 0 var(--glass-hi);color:var(--ink);
@@ -2775,6 +2775,86 @@ html[data-theme="dark"] .team-god-layouts button.on,html[data-theme="dark"] .dom
     0 6px 20px rgba(255,255,255,.16)!important}
 .model-pop .mp-check{color:#0a84ff;font-weight:800}
 html[data-theme="dark"] .model-pop .mp-check{color:#64d2ff}
+/* 导航手电筒光束（0.4.62 Avery 参考图 33854_0_swbe：深色
+ * 导航条选中项顶部亮白小光条向下投梯形光锥照亮图标文字，
+ * 未选中灰色）。口径：光束是选中指示层，不替代选中蓝 tint
+ * 本体——蓝 tint 保留作面，光锥白光叠在上面照亮，与吸附
+ * 白光同源不打架；光条在选中项顶边上方 7px、光锥向下张开
+ * 罩住整项，超出容器顶部不裁（容器 overflow visible，
+ * #rightTabs 原 overflow:hidden 已改 visible）；层
+ * pointer-events none 不挡点击，z-index 在按钮面之上、
+ * 文字图标之下靠半透叠光（光锥 alpha 低不洗字）。
+ * 滑动：App 量选中项写 transform/宽高，transition 与吸附
+ * 弹簧同曲线 cubic-bezier(.22,1.4,.36,1) 轻微过冲吸附感；
+ * 首次挂载无前位置会从左上滑入，opacity 同步淡入遮掩。
+ * 浅色：白光锥在浅底不可见，改柔和暖白光+顶条墨白描边
+ * （亮条带灰描边与投影），alpha 更低不洗字。 */
+.rail-bar,#rightTabs,.team-tabs,.plug-tabs,.plug-nav,#setNav,
+#sideTabs,.team-drawer-tabs{position:relative;overflow:visible}
+.nav-beam{position:absolute;left:0;top:0;z-index:3;pointer-events:none;
+  opacity:0;border-radius:14px;
+  transition:transform .45s cubic-bezier(.22,1.4,.36,1),
+    width .45s cubic-bezier(.22,1.4,.36,1),
+    height .45s cubic-bezier(.22,1.4,.36,1),opacity .3s ease;
+  /* 光锥：顶部窄口向下张开的梯形，clip-path 裁形、渐变给
+   * 纵向衰减（口部最亮、底部羽化），两侧软边靠横向渐变；
+   * alpha 克制，照亮不洗字（探针实测过强会盖文字） */
+  background:
+    linear-gradient(90deg,transparent 0%,rgba(255,255,255,.06) 22%,
+      rgba(255,255,255,.20) 50%,rgba(255,255,255,.06) 78%,transparent 100%),
+    linear-gradient(180deg,rgba(255,255,255,.34) 0%,
+      rgba(210,228,255,.18) 34%,rgba(190,216,255,.07) 68%,
+      transparent 100%);
+  -webkit-clip-path:polygon(33% 6px,67% 6px,94% 100%,6% 100%);
+  clip-path:polygon(33% 6px,67% 6px,94% 100%,6% 100%);
+  -webkit-mask-image:linear-gradient(180deg,#000 55%,transparent 98%);
+  mask-image:linear-gradient(180deg,#000 55%,transparent 98%);
+  filter:drop-shadow(0 6px 14px rgba(160,196,255,.30))}
+/* 顶部亮条：光源本体，亮白小条+辉光，超出项顶完整露出 */
+.nav-beam::before{content:"";position:absolute;left:33%;right:33%;top:2px;
+  height:4px;border-radius:99px;background:#fff;
+  box-shadow:0 0 10px 3px rgba(255,255,255,.85),
+    0 0 26px 8px rgba(190,216,255,.55)}
+/* 口部聚光：亮条正下方一团柔光，锥面不生硬 */
+.nav-beam::after{content:"";position:absolute;left:24%;right:24%;top:4px;
+  height:26px;border-radius:50%;
+  background:radial-gradient(ellipse at 50% 0%,
+    rgba(255,255,255,.55),transparent 72%)}
+html[data-theme="dark"] .nav-beam{
+  background:
+    linear-gradient(90deg,transparent 0%,rgba(255,255,255,.08) 22%,
+      rgba(255,255,255,.26) 50%,rgba(255,255,255,.08) 78%,transparent 100%),
+    linear-gradient(180deg,rgba(255,255,255,.40) 0%,
+      rgba(205,226,255,.22) 34%,rgba(180,212,255,.09) 68%,
+      transparent 100%);
+  filter:drop-shadow(0 8px 18px rgba(170,204,255,.38))}
+html[data-theme="dark"] .nav-beam::before{
+  box-shadow:0 0 12px 4px rgba(255,255,255,.95),
+    0 0 32px 10px rgba(190,216,255,.65)}
+/* 浅色：光锥降 alpha 防洗字，亮条加灰描边在浅底立得住 */
+html:not([data-theme="dark"]) .nav-beam{
+  background:
+    linear-gradient(90deg,transparent 0%,rgba(255,255,255,.10) 22%,
+      rgba(255,255,255,.34) 50%,rgba(255,255,255,.10) 78%,transparent 100%),
+    linear-gradient(180deg,rgba(255,255,255,.46) 0%,
+      rgba(255,248,230,.24) 36%,rgba(255,244,214,.09) 70%,
+      transparent 100%);
+  filter:drop-shadow(0 6px 14px rgba(120,110,80,.24))}
+html:not([data-theme="dark"]) .nav-beam::before{
+  box-shadow:0 0 0 1px rgba(20,25,34,.22),
+    0 0 10px 3px rgba(255,255,255,.95),
+    0 4px 16px 4px rgba(255,240,200,.65)}
+/* 未选中导航项灰色（参考图口径）：只压导航类容器内按钮，
+ * 选中项保持 ink 全亮被光锥照亮；hover 恢复半亮 */
+.rail-bar .rail-btn:not(.active),#rightTabs button:not(.sel),
+.team-tabs button:not(.on),.plug-tabs button:not(.on),
+.plug-nav button:not(.on),#setNav button:not(.on),
+#sideTabs button:not(.on),.team-drawer-tabs button:not(.on){
+  color:var(--muted)}
+@media (prefers-reduced-motion:reduce){
+  .nav-beam{transition:opacity .01s linear}}
+@media (prefers-reduced-transparency:reduce){
+  .nav-beam{filter:none}}
 /* 磁吸+柔光：--mag-x/y 与 --glow-x/y 由 App 委托写入，
  * 离开归零；只小控件位移，行/卡只光跟随，梦幻不糊。 */
 .icon-btn,.pill,.chip-btn,.btn-line,.tool-btn,.left-panel .new-btn,

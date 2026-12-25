@@ -802,6 +802,75 @@ export default function App() {
       reset(cur);
     };
   }, []);
+  // 0.4.62 Avery 参考图：导航栏手电筒光束选中效果。每个导航
+  // 容器内挂一层 .nav-beam（顶部亮条+梯形光锥，CSS 画），
+  // JS 只负责量选中项位置/尺寸写 transform，切换时 CSS
+  // transition 让光束平滑滑到新选中项，与吸附弹簧同曲线。
+  // 容器名单：左图标栏/右栏页签/团队页签/插件页签+分区/
+  // 设置左导航/控制台页签/团队抽屉页签。MutationObserver
+  // 跟随 class 变化与新挂载容器（设置/抽屉后开），resize
+  // 与容器尺寸变化重定位；无选中项时光束淡出。光束层
+  // pointer-events none 不挡点击，reduced-motion 由 CSS 关滑动。
+  useEffect(() => {
+    const NAV = '.rail-bar,#rightTabs,.team-tabs,.plug-tabs,.plug-nav,'
+      + '#setNav,#sideTabs,.team-drawer-tabs';
+    const SEL = ':scope > button.active,:scope > button.sel,'
+      + ':scope > button.on';
+    let raf = 0;
+    const place = (box: HTMLElement) => {
+      let beam = box.querySelector<HTMLElement>(':scope > .nav-beam');
+      if (!beam) {
+        beam = document.createElement('span');
+        beam.className = 'nav-beam';
+        beam.setAttribute('aria-hidden', 'true');
+        box.appendChild(beam);
+      }
+      const sel = box.querySelector<HTMLElement>(SEL);
+      if (!sel || !sel.offsetWidth) {
+        beam.style.opacity = '0';
+        return;
+      }
+      // offsetLeft/Top 相对 offsetParent；容器需 position:relative
+      // （CSS 已给），按钮磁吸 transform 不影响 offset 读数，
+      // 光束不跟磁吸抖动，只跟选中项走。
+      beam.style.width = `${sel.offsetWidth}px`;
+      beam.style.height = `${sel.offsetHeight + 10}px`;
+      beam.style.transform =
+        `translate(${sel.offsetLeft}px,${sel.offsetTop - 7}px)`;
+      beam.style.opacity = '1';
+    };
+    const placeAll = () => {
+      raf = 0;
+      document.querySelectorAll<HTMLElement>(NAV).forEach(place);
+    };
+    const queue = () => { if (!raf) raf = requestAnimationFrame(placeAll); };
+    const mo = new MutationObserver((ms) => {
+      // 只关心导航容器内 class 变化与新节点挂载；光束层自身
+      // style 写入不触发（未监听 style），防自激循环。
+      for (const m of ms) {
+        const t = m.target as HTMLElement;
+        if (t.closest?.(NAV) || t.querySelector?.(NAV)) { queue(); return; }
+      }
+    });
+    mo.observe(document.body, {
+      subtree: true, childList: true,
+      attributes: true, attributeFilter: ['class', 'hidden'],
+    });
+    const ro = new ResizeObserver(queue);
+    ro.observe(document.body);
+    addEventListener('resize', queue);
+    queue();
+    // 字体/图标晚到会改按钮尺寸，首秒再补定位两次
+    const t1 = setTimeout(queue, 350);
+    const t2 = setTimeout(queue, 1200);
+    return () => {
+      mo.disconnect(); ro.disconnect();
+      removeEventListener('resize', queue);
+      if (raf) cancelAnimationFrame(raf);
+      clearTimeout(t1); clearTimeout(t2);
+      document.querySelectorAll('.nav-beam').forEach((b) => b.remove());
+    };
+  }, []);
   // 启动后后台同步知识库（实时更新，不挡开屏/聊天）
   useEffect(() => {
     if (s.conn !== 'online') return;

@@ -1,8 +1,8 @@
 {
-  "version": "0.4.61",
-  "packageUrl": "package-0.4.61.json",
-  "sha256": "caa7f9adb0d69ba949d1449c0c0910cd97d773adc70010158ed56c1b6ca04289",
-  "notes": "引用篮收藏夹多选导出待办提取菜单钳位DSH精选；热更新可达：前端引用篮/收藏/多选/导出/周报/待办/菜单钳位/DSH目录/控制台空白；需新安装包才生效：core消息patch落库/TAG提炼门槛/引用定向检索/知识库静态310条（installer仍沿用0.4.31，装0.4.31不会带入本版core）",
+  "version": "0.4.62",
+  "packageUrl": "package-0.4.62.json",
+  "sha256": "e0f9f1d6757cfe6e7b56b0599452e44b0cbfcae19452fb326f9cc330da48c415",
+  "notes": "导航手电筒光束：选中项顶部亮条+梯形光锥照亮，切换滑动吸附，昼夜两套；纯前端热更新，installer沿用0.4.31",
   "installer": {
     "version": "0.4.31",
     "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.4.31/MemChain_0.4.31_x64-setup.exe",
