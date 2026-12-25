@@ -1,6 +1,6 @@
 # 忆链 MemChain Agent 关键技术与功能点
 
-> 版本跟进：本文与软件版本同步维护，当前对应 **0.4.37**（2026-12-25）。
+> 版本跟进：本文与软件版本同步维护，当前对应 **0.4.38**（2026-12-25）。
 > 每次发版必须同步更新本文「版本跟进」与受影响条目；知识类内容另走
 > `update/knowledge-pack.json` 在线包，推 GitHub 后软件自动同步，
 > 不等发版（见 §5 实时更新）。
@@ -183,3 +183,4 @@ MCP 真工具调用环、真 embedding 默认化、双时态落库、
 - 0.4.30 更新不落地+Rust记忆引擎断连根治（Avery 截图 image-15a2dca7，0.4.27 调试通道）：根因链——前端上线 2.5s 自动知识同步与 /api/health 同在 aux 串行通道（同步三路镜像每路 25s），health 排队 1500ms 才回 degraded，壳看门狗读超时 600ms 等不到、每 3s 一轮连续 3 次判死杀整棵进程树（sidecar+全部 core+更新 tick），重启后同步再堵循环，更新永远落不了地、记忆引擎反复断。修：通道按延迟分级（health 专道单飞缓存快答 350ms 回上次真值标 degraded/陈旧毫秒；long 知识同步/Skill 扫描/插件导入/MCP；voice 转写；read 会话/记忆/知识只读不排 chat/multi 后过期；model 提炼/语义改/优化/探测；multi/exec 专道；直邀发送/ping 移 teamSend 不堵收件箱 aux）；排队与执行分开计时（排队超时不执行、轮到执行预算从头算）；chat 空闲超时 delta 续期（静默 180s 才判卡死）；sidecar 先监听再 journal 恢复（health 回 starting、其余 /api 503，壳等恢复 90s 不导航不杀树）；重启/退出先杀全部 core 防孤儿抢 DB/端口；壳 health 读超时 1500ms、看门狗 6 轮约 18s 才判死；知识包跨进程按 mtime+长度重载（同步在 long 进程、检索在 read 进程不再不可见）；发现信标只 aux 进程广播（其余通道 MEMCHAIN_DISCOVERY=0，占位名信标不再让好友闪烁）。本地实测：exec sleep 8 + 知识同步并发时 health 3ms、记忆节点 2ms。含 core+壳，需装 0.4.30 安装包（旧壳看门狗+旧 sidecar 通道分工热更新换不了）；installer 0.4.30 gh-proxy 预填，sha256 待 Release 回填。
 - 0.4.30 补（更新审计第二路）：陈旧镜像不当已最新（新鲜源 gh-proxy/raw 全挂、只有 jsDelivr 等 CDN 缓存回旧版时 tick 报错退避明示，不再静默清零；实测 gcore 停在 0.4.5）；更新定时器可重排（stable→debug 立刻按 10s 跑，不再睡满 30 分钟；通道切换走 update 通道清 tick 进程退避）；下载失败不写坏版本 memo（只有落地失败记，双重退避拆一层）；tick/手动落地预算 300→480s 盖住下载最坏耗时不被杀不留痕；confirmPending 不一致回滚 kv app-version/钉版防假新版永不重试；冒烟端口 hex 真解析（旧版 85% 恒 20000）；候选去重键含 installer sha。
 - 0.4.33 目标分布只给非常复杂的需求（Avery 截图 image-4f555482「1+1等于（自动）0/6 个任务」）：根因是旧 isProjectDemand 动词+对象即算项目型、且已落库的自动目标只要对话里出现过项目型消息就显示分布。修（原规则内改 goalPlan/GoalPlanBar/useAppStore，未追加覆盖层）：isComplexDemand 分级——小游戏/应用/网站/系统等本身多阶段才直接算，文档/脚本/页面/工具等轻交付物需 ≥3 个复杂信号（功能/约束/推进/枚举/篇幅），提问式与明说简单的一次性东西不算，明说拆任务/分阶段才算；shouldShowGoalPlan 要求自动目标与复杂需求对得上（旧版简单自动目标隐藏、后来话题转复杂不硬套），手动简单目标只显示目标本身不拆，decomposeGoal 对简单目标返回空防强行分布；自动设目标打开时扫全部用户消息找复杂需求。纯前端热更新，installer 沿用 0.4.31。
+- 0.4.38 真磨砂对照修正（Avery 截图 image-04e08dad 当前目录浮层 vs image-e41e71d1 参考帖子榜）：当前浅色面板采样近实白 #fafdff/#f6fafe，根源三层白渐变叠加有效不透明度过高、选中行实底；参考面板 #432734→#4d3e43→#853b49，下层粉色整面透入被高斯糊成色晕。原浮层规则内改：浅色只留薄色调 panel 40%→28%+blur30 saturate1.8，暗色 48%→36%+blur30 saturate1.75，目录 hover/active 改半透。纯前端热更新，installer 沿用 0.4.31。

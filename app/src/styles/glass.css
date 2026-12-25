@@ -2454,21 +2454,33 @@ html[data-theme="dark"] .top-search .ts-drop,html[data-theme="dark"] .model-pop,
 html[data-theme="dark"] .team-ctx-menu,html[data-theme="dark"] .team-drawer,
 html[data-theme="dark"] .toast{
   background-image:
-    radial-gradient(120% 100% at 50% -30%,rgba(255,244,230,.12),transparent 58%),
+    radial-gradient(120% 100% at 50% -30%,rgba(255,244,230,.08),transparent 58%),
     linear-gradient(180deg,
-      color-mix(in srgb,#38312a 56%,transparent),
-      color-mix(in srgb,#26211c 44%,transparent))!important;
-  -webkit-backdrop-filter:blur(28px) saturate(1.6) brightness(1.05);
-  backdrop-filter:blur(28px) saturate(1.6) brightness(1.05);
+      color-mix(in srgb,#38312a 48%,transparent),
+      color-mix(in srgb,#26211c 36%,transparent))!important;
+  -webkit-backdrop-filter:blur(30px) saturate(1.75) brightness(1.03);
+  backdrop-filter:blur(30px) saturate(1.75) brightness(1.03);
   border:1px solid rgba(255,244,230,.20)!important;border-radius:18px;
   box-shadow:inset 0 1px 0 rgba(255,244,230,.30),
     inset 0 -1px 0 rgba(0,0,0,.40),0 18px 44px rgba(0,0,0,.44)!important}
 .ctxmenu,.ava-menu,.dsh-menu,.at-menu,.deliver-menu,.plug-add-menu,
 .perm-menu,.turn-panel,.mc-select-menu,.modal,.top-search .ts-drop,
 .model-pop,.team-ctx-menu,.team-drawer,.toast{
-  border-radius:18px;
-  box-shadow:inset 0 1px 0 rgba(255,255,255,.85),
-    inset 0 -1px 0 rgba(20,25,34,.08),0 18px 44px rgba(20,25,34,.16)!important}
+  /* 浅色浮层与暗色参考同口径：只留一层薄色调，让下层内容
+   * 整面透上来被高斯糊成色晕；不能再叠三层白渐变洗成实白。 */
+  background-image:
+    radial-gradient(120% 100% at 50% -30%,rgba(255,255,255,.20),transparent 58%),
+    linear-gradient(180deg,
+      color-mix(in srgb,var(--panel) 40%,transparent),
+      color-mix(in srgb,var(--panel) 28%,transparent))!important;
+  -webkit-backdrop-filter:blur(30px) saturate(1.8) brightness(1.03);
+  backdrop-filter:blur(30px) saturate(1.8) brightness(1.03);
+  border:1px solid rgba(255,255,255,.62)!important;border-radius:18px;
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.78),
+    inset 1px 0 0 rgba(255,255,255,.34),
+    inset 0 -1px 0 rgba(20,25,34,.10),
+    inset -1px 0 0 rgba(20,25,34,.06),
+    0 18px 44px rgba(20,25,34,.16)!important}
 @supports (backdrop-filter:url(#mc-lens)){
   .ctxmenu,.ava-menu,.dsh-menu,.at-menu,.deliver-menu,.plug-add-menu,
   .perm-menu,.turn-panel,.mc-select-menu,.top-search .ts-drop,
