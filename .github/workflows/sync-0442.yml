@@ -1,0 +1,37 @@
+name: sync-0442
+on:
+  push:
+    branches: [tmp-0.4.42]
+permissions:
+  contents: write
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: tmp-0.4.42
+          fetch-depth: 0
+      - name: Unzip and sync to main
+        run: |
+          set -eux
+          unzip -q memchain-repo.zip -d /tmp/x
+          ls -la /tmp/x
+          ls -la /tmp/x/memchain
+          rm -rf /tmp/x/memchain/.git /tmp/x/memchain/memchain-repo.zip
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git fetch origin main
+          git checkout main
+          find . -mindepth 1 -maxdepth 1 ! -name .git ! -name .github -exec rm -rf {} +
+          cp -a /tmp/x/memchain/. .
+          rm -f memchain-repo.zip .github/workflows/sync-0442.yml
+          git add -A
+          git status --short
+          if git diff --cached --quiet; then
+            echo "No changes to sync"
+          else
+            git commit -m "0.4.42 黑夜聚光"
+            git push origin main
+          fi
+          git log -1 --oneline
