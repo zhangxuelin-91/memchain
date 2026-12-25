@@ -546,6 +546,32 @@ export default function App() {
     }, 120);
     return () => clearInterval(iv);
   }, [s.loading]);
+  // 聚光灯光效（GitHub SpotlightCard 预制口径）：指针在卡片上
+  // 移动时把坐标写进 --spot-x/--spot-y，CSS 珊瑚色晕跟随；
+  // 事件委托+rAF 节流，不逐卡绑监听、不触发重渲染。
+  useEffect(() => {
+    let raf = 0; let last: PointerEvent | null = null;
+    const sel = '.team-mod,.team-page-head,.team-info-summary>div,'
+      + '.team-info-table tbody tr,.team-slot,.plug-sec,.plug-card,'
+      + '.ctxbar,.composer-box,.modal,.stat,.card,.set-row';
+    const apply = () => {
+      raf = 0; const e = last; if (!e) return;
+      const el = (e.target as HTMLElement)?.closest?.(sel) as HTMLElement | null;
+      if (!el) return;
+      const r = el.getBoundingClientRect();
+      if (!r.width || !r.height) return;
+      el.style.setProperty('--spot-x', `${((e.clientX - r.left) / r.width * 100).toFixed(1)}%`);
+      el.style.setProperty('--spot-y', `${((e.clientY - r.top) / r.height * 100).toFixed(1)}%`);
+    };
+    const onMove = (e: PointerEvent) => {
+      last = e; if (!raf) raf = requestAnimationFrame(apply);
+    };
+    document.addEventListener('pointermove', onMove, { passive: true });
+    return () => {
+      document.removeEventListener('pointermove', onMove);
+      if (raf) cancelAnimationFrame(raf);
+    };
+  }, []);
   // 启动后后台同步知识库（实时更新，不挡开屏/聊天）
   useEffect(() => {
     if (s.conn !== 'online') return;

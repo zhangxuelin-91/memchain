@@ -2119,11 +2119,15 @@ body{background:
   radial-gradient(560px 420px at 72% 12%,rgba(255,255,255,.55),transparent 64%),
   radial-gradient(520px 420px at 22% 96%,rgba(169,204,255,.20),transparent 64%),
   linear-gradient(180deg,#eef2f8,#e2e9f2)}
+/* 0.4.42 黑夜环境光场（仿 haowallpaper：炭灰底+内容色晕，
+ * 不用白光池洗白）：珊瑚暖光左上、青蓝冷光右上、紫光右下，
+ * 玻璃透出的是色晕不是灰白。 */
 html[data-theme="dark"] body{background:
-  radial-gradient(1100px 620px at 78% -10%,rgba(211,211,211,.13),transparent 60%),
-  radial-gradient(900px 560px at 8% 18%,rgba(240,240,240,.09),transparent 60%),
-  radial-gradient(1000px 700px at 50% 115%,rgba(240,240,240,.07),transparent 62%),
-  linear-gradient(180deg,#07090b,#050607 40%,#040506)}
+  radial-gradient(900px 560px at 6% -8%,rgba(232,127,109,.20),transparent 62%),
+  radial-gradient(980px 620px at 96% -6%,rgba(64,145,180,.18),transparent 62%),
+  radial-gradient(860px 600px at 88% 112%,rgba(124,92,214,.13),transparent 62%),
+  radial-gradient(700px 480px at 18% 108%,rgba(38,160,140,.10),transparent 62%),
+  linear-gradient(180deg,#222224,#191919 38%,#141414)}
 
 /* ---------- 0.4.20 布局样式冲突收敛（Avery：冲突很大，仔细研究） ----------
  * 三路审计结论：2676 条规则、412 个选择器重复、692 组同属性冲突。
@@ -2426,16 +2430,19 @@ html[data-theme="dark"] .tagchip,
 html[data-theme="dark"] .mc-select,
 html[data-theme="dark"] .team-tabs,
 html[data-theme="dark"] .plug-tabs{
+  /* 0.4.42 聚光灯液态玻璃（GitHub SpotlightCard/GlassKit 预制
+   * 光效口径）：删白镜面+白斜光（发白病根），改指针聚光
+   * --spot-x/--spot-y 珊瑚色晕 + 深炭半透色调，透环境色晕。 */
   background-image:
-    radial-gradient(120% 100% at 50% -30%,rgba(255,255,255,.16),transparent 58%),
-    linear-gradient(155deg,rgba(255,255,255,.10),transparent 42%,rgba(0,0,0,.16)),
+    radial-gradient(340px 240px at var(--spot-x,50%) var(--spot-y,-20%),rgba(232,127,109,.16),transparent 68%),
+    radial-gradient(120% 90% at 50% -40%,rgba(255,255,255,.05),transparent 55%),
     linear-gradient(180deg,
-      color-mix(in srgb,var(--panel) 80%,transparent),
-      color-mix(in srgb,var(--panel2) 68%,transparent))!important;
-  -webkit-backdrop-filter:blur(20px) saturate(1.15) brightness(1.05);
-  backdrop-filter:blur(20px) saturate(1.15) brightness(1.05);
-  border:1px solid rgba(255,255,255,.10)!important;
-  box-shadow:inset 0 1px 0 rgba(255,255,255,.20),
+      color-mix(in srgb,var(--panel) 72%,transparent),
+      color-mix(in srgb,var(--panel2) 60%,transparent))!important;
+  -webkit-backdrop-filter:blur(22px) saturate(1.35);
+  backdrop-filter:blur(22px) saturate(1.35);
+  border:1px solid rgba(255,255,255,.09)!important;
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.13),
     inset 0 -1px 0 rgba(0,0,0,.30),
     0 16px 36px rgba(0,0,0,.38),0 2px 8px rgba(0,0,0,.28)!important}
 /* 浮层液态折射：菜单/下拉/弹窗/搜索下拉/抽屉/语义框半透更低 +

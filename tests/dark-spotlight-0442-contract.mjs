@@ -1,0 +1,12 @@
+import fs from "node:fs";
+const glass=fs.readFileSync("app/src/styles/glass.css","utf8");
+const panels=fs.readFileSync("app/src/styles/panels.css","utf8");
+const app=fs.readFileSync("app/src/App.tsx","utf8");
+let pass=0,fail=0;const ok=(n,c)=>{c?pass++:fail++;console.log((c?"PASS ":"FAIL ")+n)};
+ok("dark body charcoal color ambient no white pool",glass.includes("rgba(232,127,109,.20)")&&glass.includes("#191919 38%")&&!glass.includes("rgba(211,211,211,.13)"));
+ok("dark glass spotlight no white wash",glass.includes("var(--spot-x,50%) var(--spot-y,-20%)")&&!glass.includes("rgba(255,255,255,.16),transparent 58%),\n    linear-gradient(155deg,rgba(255,255,255,.10)"));
+ok("team summary spotlight frosted",panels.includes(".team-info-summary div")&&panels.includes("backdrop-filter:blur(18px) saturate(1.3)"));
+ok("team rows no white gradient",!panels.includes("color-mix(in srgb,#fff 12%,transparent)")&&!panels.includes("color-mix(in srgb,#fff 17%,transparent)"));
+ok("app pointer spotlight delegation",app.includes("pointermove")&&app.includes("--spot-x")&&app.includes("requestAnimationFrame"));
+ok("version 0.4.42",fs.readFileSync("app/package.json","utf8").includes('"0.4.42"'));
+console.log(`${pass}/${pass+fail}`);process.exit(fail?1:0);
