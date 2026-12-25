@@ -1,0 +1,48 @@
+name: sync-0460
+on:
+  push:
+    branches: [tmp-0.4.60]
+    paths: [memchain-repo.zip]
+permissions:
+  contents: write
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+      - name: sync
+        run: |
+          set -e
+          git fetch origin tmp-0.4.60
+          git show origin/tmp-0.4.60:memchain-repo.zip > /tmp/repo.zip
+          python3 - <<'PY'
+          import zipfile, os, json, sys
+          z=zipfile.ZipFile('/tmp/repo.zip')
+          names=z.namelist()
+          print(names[:20], len(names))
+          root='memchain/' if any(n.startswith('memchain/') for n in names) else ''
+          ver=json.loads(z.read(root+'package.json'))['version']
+          man=json.loads(z.read(root+'update/manifest.json'))
+          print('zip version',ver,'manifest',man)
+          if ver!='0.4.60' or man.get('version')!='0.4.60':
+              sys.exit('zip version mismatch')
+          cur=json.load(open('package.json'))['version']
+          print('main version',cur)
+          def t(v): return tuple(int(x) for x in v.split('.'))
+          if t(cur)>=t('0.4.60'):
+              sys.exit('main already >= 0.4.60, abort no downgrade')
+          os.makedirs('/tmp/extract',exist_ok=True)
+          z.extractall('/tmp/extract')
+          open('/tmp/root.txt','w').write(root)
+          PY
+          ROOT=$(cat /tmp/root.txt)
+          rsync -a --delete --exclude '.git' --exclude '.github' --exclude 'memchain-repo.zip' "/tmp/extract/$ROOT" ./
+          git config user.name zhangxuelin-91
+          git config user.email zhangxuelin-91@users.noreply.github.com
+          git add -A
+          git status --short | head -100
+          git commit -m "0.4.60 引用语音token"
+          git push origin main
