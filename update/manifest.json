@@ -6,6 +6,7 @@
   "installer": {
     "version": "0.4.27",
     "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.4.27/MemChain_0.4.27_x64-setup.exe",
-    "notes": "0.4.27 协作上帝光束气泡拖拽（含core需装新版）"
+    "sha256": "0f8c7a47cff28cd78458de72c310067c3f45e38a95179f8277584486bedee112",
+    "notes": "0.4.27 团队光束气泡拖拽"
   }
 }
