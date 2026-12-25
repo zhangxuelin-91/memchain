@@ -115,6 +115,15 @@ button:disabled{opacity:.55;cursor:not-allowed}
  * 黑白线性，在线绿点沿用既有口径。 */
 .team-refactor-layout{display:flex;gap:14px;align-items:flex-start;
   min-height:calc(100dvh - 230px)} /* 0.4.28 deco居中需layout撑满可视高 */
+/* 0.4.32 布局对齐（Avery截图）：页头原1240居中、席位原1240在
+ * 主列内居中、协作信息填满主列，三套口径左边缘各偏各的。
+ * 房内页头/公告/横幅左移 deco 列宽（82+14间隙），与主列同左
+ * 同宽，即与协作信息模块一样长；席位已在glass.css去掉1240
+ * 居中填满主列。窄屏deco横排时归零（下方媒体查询）。 */
+.team-inroom>.team-page-head,
+.team-page-wrap .team-inroom>.team-announce,
+.team-inroom>.form-err,.team-inroom>.team-invites{
+  margin-left:96px;max-width:none}
 .team-refactor-main{flex:1;min-width:0}
 .team-deco{position:sticky;top:50%;transform:translateY(-50%);flex:none;display:flex;
   flex-direction:column;gap:6px;padding:8px;border-radius:18px;
@@ -132,6 +141,9 @@ button:disabled{opacity:.55;cursor:not-allowed}
   background:var(--glass,var(--panel));
   box-shadow:inset 0 1px 0 var(--glass-hi,transparent)}
 @media(max-width:760px){
+  .team-inroom>.team-page-head,
+  .team-page-wrap .team-inroom>.team-announce,
+  .team-inroom>.form-err,.team-inroom>.team-invites{margin-left:0}
   .team-refactor-layout{flex-direction:column}
   .team-deco{position:static;transform:none;flex-direction:row;width:100%;
     box-sizing:border-box}

@@ -3669,7 +3669,7 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
       && readyCount === memberIds.length + 1;
     const flow = events.filter((e) => !['profile','snapshot','member-snapshot'].includes(e.type)).slice(-30).reverse();
     return (
-      <div className={collab.dissolved ? 'team-dissolved' : ''}>
+      <div className={`team-inroom${collab.dissolved ? ' team-dissolved' : ''}`}>
         {pageHead}
         {overlays}
         {collab.dissolved && (

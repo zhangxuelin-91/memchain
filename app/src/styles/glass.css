@@ -677,7 +677,7 @@ html.rail-anim main{transition:grid-template-columns .3s cubic-bezier(.22,1,.36,
  * 顶部，左栏房间/好友/我的资料，右栏分派/任务/聊天/流程/镜像，
  * 内容限宽居中；大厅开房与好友左右分栏。窄屏退回单列。 */
 .team-page-wrap{padding:18px 20px 22px}
-.team-page-head,.team-mod-seats,.team-grid,.team-sync-line,
+.team-page-head,.team-grid,.team-sync-line,
 .team-page-wrap .mp-foot,.team-page-wrap .team-announce,
 .team-page-wrap>.form-err{max-width:1240px;margin-left:auto;margin-right:auto}
 .team-page-head{margin-bottom:14px}
