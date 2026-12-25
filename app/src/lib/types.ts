@@ -307,6 +307,10 @@ export interface TeamSnapshot {
 export interface TeamDiscoverPeer {
   id: string; name: string; address: string; port: number;
   version: string; lastSeen: number;
+  /** 队长已开房时广播的房间码指纹：sha256(normalize 房间码)
+   * hex 前 16 位；只填房间码查找加入时本机算同口径比对，
+   * 明文房间码不进发现信标。旧核心/未开房缺席。 */
+  roomHash?: string;
 }
 
 /** 左栏团队在场快照：TeamPanel 归约事件流后发布（localStorage +

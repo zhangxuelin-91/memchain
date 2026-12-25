@@ -10,11 +10,14 @@
 //! 而不是信标自报字段——自报地址可伪造且多网卡时经常是错的
 //! 那块网卡，源 IP 才是对方广播实际走的那条路。
 //!
-//! 信标只带发现必需的五项：昵称（请求参数/环境变量给的显示
+//! 信标只带发现必需的几项：昵称（请求参数/环境变量给的显示
 //! 名，取不到用主机名占位）、HTTP 端口、版本与一个不含原始
 //! 信息的稳定 id（主机名/端口/数据目录的哈希，见
-//! [`stable_id`]）。不带账号、邮箱、邀请码、文件路径等任何
-//! 敏感信息。发现结果只是「附近有谁」的提示，真正加入房间
+//! [`stable_id`]）；本机是队长且有房间时另带房间码指纹
+//! `roomHash`（规范形房间码 sha256 前 16 位，见
+//! [`crate::room_code_hash`]），找房间者本地算同式比对定位
+//! 队长机，不广播房间码原文。不带账号、邮箱、文件路径等
+//! 任何敏感信息。发现结果只是「附近有谁」的提示，真正加入房间
 //! 仍须凭邀请码走 team join，信标本身不构成任何凭据，伪造
 //! 信标最多让列表里多一个假名字，进不了房间。
 //!
@@ -75,6 +78,22 @@ pub struct Beacon {
     /// 软件版本（可为空串：壳未注入版本时先空着，
     /// `team.discover` 带 codeVersion 后补上）。
     pub version: String,
+    /// 房间码指纹（[`crate::room_code_hash`] 的 16 位 hex）：
+    /// 本机有队长房间时才带，无房/旧版信标为 None（解码
+    /// 兼容缺字段，找房间时无指纹的 peer 不参与匹配）。
+    pub room_hash: Option<String>,
+}
+
+/// roomHash 形状校验：恰 16 位小写 hex（room_code_hash
+/// 输出形）。信标自报字段只认这个形状，畸形按无指纹处理
+/// 不整包丢弃（昵称/地址仍可用于好友发现）。
+fn sanitize_room_hash(raw: Option<&str>) -> Option<String> {
+    raw.filter(|h| {
+        h.len() == 16
+            && h.bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    })
+    .map(str::to_string)
 }
 
 impl Beacon {
@@ -89,20 +108,31 @@ impl Beacon {
             name: sanitize_name(name).unwrap_or_else(hostname_placeholder),
             port,
             version: sanitize_version(version),
+            room_hash: None,
         })
+    }
+
+    /// 带上房间码指纹（形状不对按无指纹，不广播畸形值）。
+    pub fn with_room_hash(mut self, room_hash: Option<String>) -> Beacon {
+        self.room_hash = sanitize_room_hash(room_hash.as_deref());
+        self
     }
 
     /// 编码为广播报文（单行 JSON，字段序固定便于抓包核对）。
     pub fn encode(&self) -> Vec<u8> {
-        serde_json::json!({
+        let mut obj = serde_json::json!({
             "app": "memchain",
             "id": self.id,
             "name": self.name,
             "port": self.port,
             "version": self.version,
-        })
-        .to_string()
-        .into_bytes()
+        });
+        // 无房不带 roomHash 键：旧版解码忽略未知字段，
+        // 新版无房信标与旧版逐字一致
+        if let Some(hash) = &self.room_hash {
+            obj["roomHash"] = serde_json::Value::String(hash.clone());
+        }
+        obj.to_string().into_bytes()
     }
 
     /// 解码广播报文：超限/非 UTF-8/非 JSON 对象/app 不是
@@ -137,11 +167,17 @@ impl Beacon {
             None => String::new(),
             Some(v) => sanitize_version(v.as_str()?),
         };
+        // roomHash 可选（旧信标无此字段）：缺失/非字符串/
+        // 形状不对都按无指纹收录，不整包丢弃
+        let room_hash = sanitize_room_hash(
+            obj.get("roomHash").and_then(|v| v.as_str()),
+        );
         Some(Beacon {
             id: id.to_string(),
             name,
             port: port as u16,
             version,
+            room_hash,
         })
     }
 }
@@ -266,6 +302,9 @@ pub struct Peer {
     /// 对方 sidecar HTTP 端口。
     pub port: u16,
     pub version: String,
+    /// 对方房间码指纹（信标 roomHash；无房/旧版为 None）。
+    /// 找房间时与本地算的 room_code_hash(输入码) 比对。
+    pub room_hash: Option<String>,
     /// 最近一次听到信标的时刻（Unix 毫秒）。
     pub last_seen_ms: u64,
 }
@@ -369,6 +408,7 @@ impl PeerTable {
                 address: address.to_string(),
                 port: beacon.port,
                 version: beacon.version.clone(),
+                room_hash: beacon.room_hash.clone(),
                 last_seen_ms: now_ms,
             },
         );
@@ -419,6 +459,9 @@ pub struct DiscoverySnapshot {
 #[derive(Default)]
 struct Inner {
     config: Option<DiscoveryConfig>,
+    /// 本机当前房间码指纹（team.discover 时按 kv team-room
+    /// 设置/清除，广播信标带上；无房为 None 不带 roomHash）
+    room_hash: Option<String>,
     table: PeerTable,
     directed: Vec<Ipv4Addr>,
     self_address: String,
@@ -538,6 +581,17 @@ impl DiscoveryService {
         }
     }
 
+    /// 设置/清除本机房间码指纹：core 在 team.discover 时
+    /// 从 kv team-room 读当前码算 hash 传入，无房传 None
+    /// 清掉（解散/退出后信标不再宣称有房）。形状不对按
+    /// 清除处理，不广播畸形指纹。多 core 通道进程各一份
+    /// 服务，discover 请求所在进程设置即可（其信标带指纹，
+    /// 对端 peer 表按 id 去重以最新信标为准）。
+    pub fn set_room_hash(&self, room_hash: Option<String>) {
+        self.lock().room_hash =
+            sanitize_room_hash(room_hash.as_deref());
+    }
+
     /// 当前快照（清过期后回好友列表 + 本机信息）。
     pub fn snapshot(&self, now_ms: u64) -> DiscoverySnapshot {
         let mut inner = self.lock();
@@ -653,7 +707,8 @@ fn run_loop(inner: Arc<Mutex<Inner>>) {
                     let beacon = guard
                         .config
                         .as_ref()
-                        .and_then(|cfg| Beacon::new(&cfg.id, &cfg.name, cfg.port, &cfg.version));
+                        .and_then(|cfg| Beacon::new(&cfg.id, &cfg.name, cfg.port, &cfg.version))
+                        .map(|b| b.with_room_hash(guard.room_hash.clone()));
                     (beacon, guard.directed.clone())
                 };
                 if let Some(beacon) = beacon {
@@ -717,6 +772,55 @@ mod tests {
         assert_eq!(v["version"], "0.4.2");
         assert_eq!(v.as_object().unwrap().len(), 5);
         assert_eq!(Beacon::decode(&bytes), Some(b));
+        // 带房间码指纹：多 roomHash 一键，解码原样回来；
+        // 形状不对的指纹不广播（按无指纹编码）
+        let hash = crate::room_code_hash("TEAM-2026");
+        let b2 = beacon("abc123", "雪梨的电脑", 17890)
+            .with_room_hash(Some(hash.clone()));
+        let v2: serde_json::Value =
+            serde_json::from_slice(&b2.encode()).unwrap();
+        assert_eq!(v2["roomHash"], hash);
+        assert_eq!(v2.as_object().unwrap().len(), 6);
+        assert_eq!(Beacon::decode(&b2.encode()), Some(b2));
+        let bad = beacon("abc123", "x", 17890)
+            .with_room_hash(Some("not-a-hash".into()));
+        assert_eq!(bad.room_hash, None);
+        assert!(!String::from_utf8(bad.encode()).unwrap().contains("roomHash"));
+    }
+
+    #[test]
+    fn beacon_room_hash_compat_and_peer_table() {
+        // 旧信标无 roomHash：照常收录，指纹 None
+        let old = br#"{"app":"memchain","id":"a1","name":"x","port":17890,"version":"0.4.20"}"#;
+        assert_eq!(Beacon::decode(old).unwrap().room_hash, None);
+        // 畸形 roomHash（非字符串/形状不对）：不整包丢弃，按无指纹
+        for raw in [
+            &br#"{"app":"memchain","id":"a1","name":"x","port":17890,"roomHash":3}"#[..],
+            br#"{"app":"memchain","id":"a1","name":"x","port":17890,"roomHash":"XYZ"}"#,
+            br#"{"app":"memchain","id":"a1","name":"x","port":17890,"roomHash":"ABCDEF0123456789"}"#,
+        ] {
+            let decoded = Beacon::decode(raw).unwrap();
+            assert_eq!(decoded.room_hash, None, "{:?}", String::from_utf8_lossy(raw));
+        }
+        // peer 表带指纹且随最新信标更新（改名/解散后指纹跟随）
+        let mut table = PeerTable::new();
+        let hash = crate::room_code_hash("TEAM-2026");
+        let b = beacon("p1", "队长", 17890).with_room_hash(Some(hash.clone()));
+        assert!(table.observe(&b, "192.168.1.6", 1_000, "self1"));
+        assert_eq!(table.snapshot(1_000)[0].room_hash.as_deref(), Some(hash.as_str()));
+        assert!(table.observe(&beacon("p1", "队长", 17890), "192.168.1.6", 4_000, "self1"));
+        assert_eq!(table.snapshot(4_000)[0].room_hash, None, "无房信标清指纹");
+        // set_room_hash 形状把关
+        let service = DiscoveryService {
+            inner: Arc::new(Mutex::new(Inner::default())),
+        };
+        service.set_room_hash(Some(hash.clone()));
+        assert_eq!(service.lock().room_hash.as_deref(), Some(hash.as_str()));
+        service.set_room_hash(Some("bogus".into()));
+        assert_eq!(service.lock().room_hash, None);
+        service.set_room_hash(Some(hash));
+        service.set_room_hash(None);
+        assert_eq!(service.lock().room_hash, None);
     }
 
     #[test]

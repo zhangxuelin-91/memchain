@@ -22,7 +22,7 @@
 use std::collections::{BTreeMap, VecDeque};
 
 use crate::collab::{is_valid_member_id, MAX_TEAM_MEMBERS};
-use crate::{CodeRng, MAX_EVENTS};
+use crate::{normalize_room_code, CodeRng, TeamError, TeamResult, MAX_EVENTS};
 
 /// 一条房间事件（sidecar `{seq,type,memberId,payload,at}`）。
 /// `kind_json`/`member_id_json`/`payload_json` 是 JSON 文本；
@@ -54,6 +54,13 @@ pub struct TeamRoom {
     /// 回 team_left，不把人拉回房间占席位；用户手动 join
     /// 带 explicitJoin 才清墓碑重入（0.4.19）。
     pub departed: Vec<(String, String)>,
+    /// 改名前的旧房间码（规范形）与别名失效时刻（Unix 毫秒，
+    /// 改名后 [`ROOM_CODE_ALIAS_MS`] 内）：别名期内成员凭旧码
+    /// join/push/pull 仍 resolve 到本房，pull 响应带当前码
+    /// 供成员更新；过期后旧码与错码无异。没改过名两项为空/0。
+    /// 随房间全状态落盘，队长重启后别名窗口不丢。
+    pub prev_code: Option<String>,
+    pub prev_until: i64,
     pub seq: u64,
     pub events: Vec<TeamEvent>,
 }
@@ -98,6 +105,11 @@ pub struct TeamRooms {
 /// 随之无对象，与窗口裁剪同口径）。前端 merge 同数值。
 pub const MAX_SUBTASKS_PER_PARENT: usize = 40;
 pub const MAX_SUBTASKS_PER_MEMBER: usize = 80;
+
+/// 改名后旧房间码别名保留时长：10 分钟。成员长轮询/心跳
+/// 周期远小于此，窗口内凭旧码同步会拿到新码并更新；
+/// 过期后旧码失效，防旧码被别人建房复用时串房。
+pub const ROOM_CODE_ALIAS_MS: i64 = 10 * 60 * 1000;
 
 /// 带限流的 push 结果：房不存在 / 被限流 / 已入列（seq,
 /// deduped）。core 据此回 404 / 429 / ok，不把限流冒充
@@ -147,12 +159,60 @@ impl TeamRooms {
     /// 不在册时不动任何房间（转让迁移/指针损坏时误传
     /// 旧码不能把真房全删）。
     pub fn retain_room(&mut self, keep: &str) -> usize {
-        if !self.rooms.contains_key(keep) {
-            return 0;
-        }
+        // keep 可能是改名前的旧码（team-room 指针还没同步
+        // 到新码就重启）：按 prev_code 别名认房，不误删真房。
+        // 这里不查别名过期——保留判定宁可留房，过期别名
+        // 本就 resolve 不到、不会串房。
+        let keep = if self.rooms.contains_key(keep) {
+            keep.to_string()
+        } else {
+            match self
+                .rooms
+                .iter()
+                .find(|(_, r)| r.prev_code.as_deref() == Some(keep))
+            {
+                Some((code, _)) => code.clone(),
+                None => return 0,
+            }
+        };
         let before = self.rooms.len();
-        self.rooms.retain(|code, _| code == keep);
+        self.rooms.retain(|code, _| code == &keep);
         before - self.rooms.len()
+    }
+
+    /// 把成员带来的房间码 resolve 成当前码：先规范化
+    /// （大小写/空白不敏感），命中现房回现码；命中某房
+    /// 未过期的改名别名（prev_code 且 now < prev_until）
+    /// 回该房当前码；都不命中回 None（错码/别名已过期）。
+    /// join/push/pull 入口统一先 resolve，后续成员/令牌/
+    /// 事件操作全用当前码，旧码只作过渡门牌。
+    pub fn resolve_code(&self, code: &str, now: i64) -> Option<String> {
+        let code = normalize_room_code(code)?;
+        if self.rooms.contains_key(&code) {
+            return Some(code);
+        }
+        self.rooms
+            .iter()
+            .find(|(_, r)| {
+                r.prev_code.as_deref() == Some(code.as_str()) && now < r.prev_until
+            })
+            .map(|(cur, _)| cur.clone())
+    }
+
+    /// 房间码是否被占用：现房码或某房未过期改名别名都算
+    /// 占用（别名期内别人拿旧码建房会与过渡中的成员串房）。
+    /// `except` 是改名时自己的当前码（改回自己的旧别名、
+    /// 或新码等于现码都不算被别人占用）。
+    pub fn is_code_taken(&self, code: &str, now: i64, except: Option<&str>) -> bool {
+        let Some(code) = normalize_room_code(code) else {
+            return false;
+        };
+        self.rooms.iter().any(|(cur, r)| {
+            Some(cur.as_str()) != except
+                && (cur == &code
+                    || (r.prev_code.as_deref() == Some(code.as_str())
+                        && now < r.prev_until))
+        })
     }
 
     pub fn remove_member(&mut self, code: &str, member_id: &str) -> bool {
@@ -414,6 +474,23 @@ impl TeamRooms {
         room.departed = departed;
         room.token_hashes
             .retain(|id, hash| !hash.is_empty() && room.members.contains(id));
+        // 改名别名清洗：别名须是规范形、不能等于本房现码、
+        // 不能撞已在册房间的现码/别名（撞了 resolve 会串房，
+        // 宁可丢别名让旧码失效）；prev_until 非正即无别名。
+        room.prev_code = room
+            .prev_code
+            .as_deref()
+            .and_then(normalize_room_code)
+            .filter(|prev| {
+                prev != &code
+                    && room.prev_until > 0
+                    && !self.rooms.iter().any(|(cur, r)| {
+                        cur == prev || r.prev_code.as_deref() == Some(prev.as_str())
+                    })
+            });
+        if room.prev_code.is_none() {
+            room.prev_until = 0;
+        }
         room.events.sort_by_key(|e| e.seq);
         room.events.dedup_by_key(|e| e.seq);
         if let Some(max_seq) = room.events.last().map(|e| e.seq) {
@@ -429,26 +506,74 @@ impl TeamRooms {
     /// sidecar 撞码会复用旧房，这里换码新建——响应形态不变，
     /// 且不会把新队长塞进别人的旧房间。房间为空房（队长不在
     /// 成员表），与 sidecar 一致。
+    fn empty_room(now: i64) -> TeamRoom {
+        TeamRoom {
+            created: now,
+            members: Vec::new(),
+            token_hashes: BTreeMap::new(),
+            banned: Vec::new(),
+            departed: Vec::new(),
+            prev_code: None,
+            prev_until: 0,
+            seq: 0,
+            events: Vec::new(),
+        }
+    }
+
     pub fn create(&mut self, seed: u64, now: i64) -> String {
         let mut rng = CodeRng::new(seed);
         loop {
             let code = rng.next_code();
-            if !self.rooms.contains_key(&code) {
-                self.rooms.insert(
-                    code.clone(),
-                    TeamRoom {
-                        created: now,
-                        members: Vec::new(),
-                        token_hashes: BTreeMap::new(),
-                        banned: Vec::new(),
-                        departed: Vec::new(),
-                        seq: 0,
-                        events: Vec::new(),
-                    },
-                );
+            // 随机码也不撞未过期改名别名，防过渡成员串进新房
+            if !self.is_code_taken(&code, now, None) {
+                self.rooms.insert(code.clone(), Self::empty_room(now));
                 return code;
             }
         }
+    }
+
+    /// 以队长自定义房间码建房：先规范化（非法回
+    /// InvalidCode），已被现房/未过期别名占用回 CodeTaken；
+    /// 成功回规范形码。占用判定与插入同在注册表内完成，
+    /// 调用方持锁调用即无竞态。
+    pub fn create_with_code(&mut self, desired: &str, now: i64) -> TeamResult<String> {
+        let code = normalize_room_code(desired).ok_or(TeamError::InvalidCode)?;
+        if self.is_code_taken(&code, now, None) {
+            return Err(TeamError::CodeTaken);
+        }
+        self.rooms.insert(code.clone(), Self::empty_room(now));
+        Ok(code)
+    }
+
+    /// 队长改房间码：`code` 可为现码或未过期旧别名（改名
+    /// 响应丢失后带旧码重试仍找得到房），`new_code` 先
+    /// 规范化。新码等于现码是幂等成功（不刷别名、不记
+    /// 事件由调用方据返回值判断）；新码被别的房/别名占用
+    /// 回 CodeTaken，现房不存在回 RoomNotFound。改名后旧
+    /// 现码成为别名保留 [`ROOM_CODE_ALIAS_MS`]，成员/令牌/
+    /// 事件/seq 原样随房迁移，只换注册表键。
+    pub fn rename_room(
+        &mut self,
+        code: &str,
+        new_code: &str,
+        now: i64,
+    ) -> TeamResult<String> {
+        let new_code =
+            normalize_room_code(new_code).ok_or(TeamError::InvalidCode)?;
+        let current = self
+            .resolve_code(code, now)
+            .ok_or(TeamError::RoomNotFound)?;
+        if new_code == current {
+            return Ok(current);
+        }
+        if self.is_code_taken(&new_code, now, Some(&current)) {
+            return Err(TeamError::CodeTaken);
+        }
+        let mut room = self.rooms.remove(&current).expect("resolved above");
+        room.prev_code = Some(current);
+        room.prev_until = now + ROOM_CODE_ALIAS_MS;
+        self.rooms.insert(new_code.clone(), room);
+        Ok(new_code)
     }
 
     /// 凭邀请码加入：房不存在返回 None（sidecar 404
@@ -778,6 +903,7 @@ fn prune_superseded_snapshots(events: &mut Vec<TeamEvent>) {
     // 从新到旧扫：每种键首见即最新，保留；其余同键旧事件
     // 删除。非受剪事件全保留。
     let mut seen: Vec<(&str, Option<&str>)> = Vec::new();
+    let mut skill_scope_seen: Vec<String> = Vec::new();
     let mut subtask_by_parent: Vec<(String, usize)> = Vec::new();
     let mut subtask_by_member: Vec<(Option<&str>, usize)> = Vec::new();
     let mut keep = vec![true; events.len()];
@@ -823,6 +949,50 @@ fn prune_superseded_snapshots(events: &mut Vec<TeamEvent>) {
                 }
             }
             "\"dissolve\"" | "\"reopen\"" => {
+                if member != Some("\"captain\"") {
+                    keep[i] = false;
+                } else {
+                    let key = (kind, member);
+                    if seen.contains(&key) {
+                        keep[i] = false;
+                    } else {
+                        seen.push(key);
+                    }
+                }
+            }
+            "\"skill-scope\"" => {
+                // 队长给每名队员定的 Skill/MCP 作用域：每
+                // 目标成员只留最新一条（前端 merge 同口径），
+                // 反复改作用域不灌窗口；非队长发的归约忽略，
+                // 直接剪。目标取 payload.memberId（trim 口径
+                // 同归约 pstr）。
+                if member != Some("\"captain\"") {
+                    keep[i] = false;
+                } else {
+                    let target = ev
+                        .payload_json
+                        .as_deref()
+                        .and_then(|raw| {
+                            serde_json::from_str::<serde_json::Value>(raw).ok()
+                        })
+                        .and_then(|v| {
+                            v.get("memberId")
+                                .and_then(|x| x.as_str())
+                                .map(|x| x.trim().to_string())
+                        })
+                        .unwrap_or_default();
+                    if skill_scope_seen.contains(&target) {
+                        keep[i] = false;
+                    } else {
+                        skill_scope_seen.push(target);
+                    }
+                }
+            }
+            "\"room-code\"" => {
+                // 改名事件只留队长最新一条：成员增量拉到它即
+                // 知当前码，旧改名事件留着只占窗口；非队长
+                // room-code 是伪造（远程已被 CAPTAIN_KINDS
+                // 拒、本地重放也只认队长），直接剪。
                 if member != Some("\"captain\"") {
                     keep[i] = false;
                 } else {
@@ -1184,6 +1354,8 @@ mod tests {
             token_hashes,
             banned: vec!["bad".into(), "bad".into()],
             departed: vec![("m1".into(), "hash-a".into()), ("gone".into(), "hash-g".into())],
+            prev_code: None,
+            prev_until: 0,
             seq: 2, // 小于最大事件 seq（落盘截断）
             events: vec![ev(5, "chat"), ev(3, "join"), ev(5, "chat")],
         };
@@ -1280,6 +1452,8 @@ mod tests {
             token_hashes: BTreeMap::new(),
             banned: Vec::new(),
             departed: Vec::new(),
+            prev_code: None,
+            prev_until: 0,
             seq: 3,
             events: vec![
                 TeamEvent {
@@ -1553,5 +1727,174 @@ mod tests {
         assert!(rooms.unban_member(&code, "m1"));
         assert!(rooms.is_departed(&code, "m1", Some("hash-b")),
             "unban 不清墓碑，须手动重入");
+    }
+
+    #[test]
+    fn custom_code_create_and_rename_alias() {
+        let mut rooms = TeamRooms::new();
+        // 自定义码建房：规范化大写；非法/占用明确区分
+        let code = rooms.create_with_code(" team-2026 ", 1_000).unwrap();
+        assert_eq!(code, "TEAM-2026");
+        assert_eq!(
+            rooms.create_with_code("TEAM-2026", 1_100),
+            Err(crate::TeamError::CodeTaken)
+        );
+        assert_eq!(
+            rooms.create_with_code("-bad", 1_100),
+            Err(crate::TeamError::InvalidCode)
+        );
+        assert_eq!(
+            rooms.create_with_code("abc", 1_100),
+            Err(crate::TeamError::InvalidCode)
+        );
+        rooms.join(&code, "m1", 1_200).unwrap();
+        rooms.set_token_hash(&code, "m1", "hash-a".into());
+
+        // 改名：成员/令牌/seq 随房迁移，旧码别名 10 分钟
+        let new = rooms.rename_room("team-2026", "room-2", 2_000).unwrap();
+        assert_eq!(new, "ROOM-2");
+        assert!(!rooms.contains("TEAM-2026"));
+        assert!(rooms.contains("ROOM-2"));
+        assert!(rooms.is_member("ROOM-2", "m1"));
+        assert!(rooms.authorize_member("ROOM-2", "m1", "hash-a"));
+        // 别名期内旧码（任意大小写）resolve 到新房
+        assert_eq!(
+            rooms.resolve_code("team-2026", 2_000).as_deref(),
+            Some("ROOM-2")
+        );
+        assert_eq!(
+            rooms.resolve_code("TEAM-2026", 2_000 + ROOM_CODE_ALIAS_MS - 1).as_deref(),
+            Some("ROOM-2")
+        );
+        // 别名过期（now == prev_until 起失效）：旧码与错码无异
+        assert_eq!(rooms.resolve_code("TEAM-2026", 2_000 + ROOM_CODE_ALIAS_MS), None);
+        assert_eq!(rooms.resolve_code("TEAM-2026", 2_000 + ROOM_CODE_ALIAS_MS + 1), None);
+        // 现码始终 resolve 自己；错码/非法码 None
+        assert_eq!(rooms.resolve_code("room-2", 9_999_999).as_deref(), Some("ROOM-2"));
+        assert_eq!(rooms.resolve_code("NOPE-1", 2_000), None);
+        assert_eq!(rooms.resolve_code("-bad", 2_000), None);
+        // 别名期内旧码被占用：别人不能拿它建房、别的房不能改成它
+        assert!(rooms.is_code_taken("TEAM-2026", 3_000, None));
+        assert_eq!(
+            rooms.create_with_code("TEAM-2026", 3_000),
+            Err(crate::TeamError::CodeTaken)
+        );
+        let other = rooms.create_with_code("OTHER-1", 3_000).unwrap();
+        assert_eq!(
+            rooms.rename_room(&other, "TEAM-2026", 3_000),
+            Err(crate::TeamError::CodeTaken)
+        );
+        assert_eq!(
+            rooms.rename_room(&other, "ROOM-2", 3_000),
+            Err(crate::TeamError::CodeTaken)
+        );
+        // 别名过期后旧码可被新房复用
+        assert!(!rooms.is_code_taken(
+            "TEAM-2026",
+            2_000 + ROOM_CODE_ALIAS_MS,
+            None
+        ));
+        // 改名幂等：新码等于现码成功且不刷别名；带旧别名重试
+        // 改到同一新码同样成功（响应丢失重试口径）
+        assert_eq!(rooms.rename_room("ROOM-2", "room-2", 4_000).unwrap(), "ROOM-2");
+        assert_eq!(
+            rooms.rename_room("TEAM-2026", "ROOM-2", 4_000).unwrap(),
+            "ROOM-2"
+        );
+        assert_eq!(
+            rooms.resolve_code("TEAM-2026", 4_000).as_deref(),
+            Some("ROOM-2"),
+            "幂等改名不刷掉原别名"
+        );
+        // 改回自己的旧别名允许，别名随之换成中间码
+        assert_eq!(
+            rooms.rename_room("ROOM-2", "TEAM-2026", 5_000).unwrap(),
+            "TEAM-2026"
+        );
+        assert_eq!(
+            rooms.resolve_code("ROOM-2", 5_000).as_deref(),
+            Some("TEAM-2026")
+        );
+        // 现房不存在/新码非法
+        assert_eq!(
+            rooms.rename_room("GHOST-1", "NEW-1", 5_000),
+            Err(crate::TeamError::RoomNotFound)
+        );
+        assert_eq!(
+            rooms.rename_room("TEAM-2026", "x", 5_000),
+            Err(crate::TeamError::InvalidCode)
+        );
+        // retain_room 认旧别名指针，不误删改名后的真房
+        assert_eq!(rooms.retain_room("ROOM-2"), 1, "淘汰 OTHER-1");
+        assert!(rooms.contains("TEAM-2026"));
+        assert_eq!(rooms.room_count(), 1);
+    }
+
+    #[test]
+    fn room_code_events_pruned_to_latest_captain() {
+        let mut rooms = TeamRooms::new();
+        let code = rooms.create_with_code("ROOM-1", 1_000).unwrap();
+        rooms.join(&code, "m1", 1_100).unwrap();
+        for (i, c) in ["ROOM-2", "ROOM-3"].iter().enumerate() {
+            rooms
+                .push(
+                    &code,
+                    "\"room-code\"".into(),
+                    Some("\"captain\"".into()),
+                    Some(format!("{{\"code\":\"{c}\"}}")),
+                    1_200 + i as i64,
+                )
+                .unwrap();
+        }
+        // 非队长伪造 room-code 直接剪
+        rooms
+            .push(
+                &code,
+                "\"room-code\"".into(),
+                Some("\"m1\"".into()),
+                Some("{\"code\":\"EVIL-1\"}".into()),
+                1_400,
+            )
+            .unwrap();
+        let out = rooms.pull(&code, 0.0).unwrap();
+        let codes: Vec<_> = out
+            .events
+            .iter()
+            .filter(|e| e.kind_json == "\"room-code\"")
+            .collect();
+        assert_eq!(codes.len(), 1, "只留队长最新改名事件");
+        assert_eq!(codes[0].payload_json.as_deref(), Some("{\"code\":\"ROOM-3\"}"));
+        // skill-scope 每目标只留队长最新一条，非队长剪掉
+        for (member, payload) in [
+            ("captain", "{\"memberId\":\"m1\",\"skills\":[\"a\"]}"),
+            ("captain", "{\"memberId\":\"m1\",\"skills\":[\"b\"]}"),
+            ("captain", "{\"memberId\":\"m2\",\"skills\":[\"c\"]}"),
+            ("m1", "{\"memberId\":\"m1\",\"skills\":[\"evil\"]}"),
+        ] {
+            rooms
+                .push(
+                    &code,
+                    "\"skill-scope\"".into(),
+                    Some(format!("\"{member}\"")),
+                    Some(payload.into()),
+                    1_500,
+                )
+                .unwrap();
+        }
+        let out = rooms.pull(&code, 0.0).unwrap();
+        let scopes: Vec<_> = out
+            .events
+            .iter()
+            .filter(|e| e.kind_json == "\"skill-scope\"")
+            .filter_map(|e| e.payload_json.as_deref())
+            .collect();
+        assert_eq!(
+            scopes,
+            [
+                "{\"memberId\":\"m1\",\"skills\":[\"b\"]}",
+                "{\"memberId\":\"m2\",\"skills\":[\"c\"]}"
+            ],
+            "每目标最新作用域保留，旧份与伪造剪掉"
+        );
     }
 }

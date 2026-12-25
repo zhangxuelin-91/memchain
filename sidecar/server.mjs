@@ -115,7 +115,7 @@ function isLanAllowedRequest(method, path) {
     || (method === 'POST' && path === '/api/team/join')
     || (method === 'POST' && path === '/api/team/push')
     // 好友直邀收件：只收邀请进收件箱，不自动进房（core 校验
-    // 局域网地址+6 位码、去重过期，接受才走 join）
+    // 局域网地址+房间码、去重过期，接受才走 join）
     || (method === 'POST' && path === '/api/team/invite')
     // 直邀前身份确认：只回信标本就公开的发现 id/port
     || (method === 'GET' && path === '/api/team/identity');
@@ -128,7 +128,7 @@ const dataDir = resolve(dunce(process.env.MEMCHAIN_DATA_DIR) || join(here, '..',
 const dbPath = join(dataDir, 'memchain.db');
 const credPath = join(dataDir, 'credentials.json');
 const port = +(process.env.MEMCHAIN_PORT || 17890);
-const VERSION = '0.4.21';
+const VERSION = '0.4.22';
 // 默认工作区：壳传 MEMCHAIN_WORKSPACE=AppData/workspace 并预创建；
 // 无壳直跑时回退应用根 workspace。目录建不出来（被同名文件占、权限、
 // 只读安装目录）时退到数据目录下 workspace 再退用户目录，宁可换个
@@ -578,6 +578,8 @@ const ROUTES = [
   ['POST', '/api/files/write', 'files.write', 'body'],
   ['POST', '/api/exec', 'exec.run', 'body', { timeout: 180000 }],
   ['POST', '/api/team/create', 'team.create', 'body?', { channel: 'teamRoom' }],
+  // 队长改房间码：只限本机（远程 allowlist 不放行，成员改不了码）
+  ['POST', '/api/team/change-code', 'team.changeCode', 'body', { channel: 'teamRoom', outdatedWhat: '改房间码' }],
   ['POST', '/api/team/join', 'team.join', 'body', { channel: 'teamRoom' }],
   ['POST', '/api/team/push', 'team.push', 'body', { channel: 'teamRoom' }],
   ['GET', '/api/team/pull', 'team.pull', c => ({ code: c.q.get('code') || '', since: Math.max(0, Math.trunc(+c.q.get('since')) || 0), wait: Math.min(25000, Math.max(0, Math.trunc(+c.q.get('wait')) || 0)), light: c.q.get('light') || undefined, memberId: c.q.get('memberId') || undefined, memberToken: c.q.get('memberToken') || undefined }), { channel: 'teamRoom' }],
@@ -655,7 +657,15 @@ const teamGen = new Map(); // code -> number
 // 长轮询被唤醒后直接回缓存增量，省掉第二次 core pull
 // （core pull 要恢复全部房间快照+查库，是 60ms 延迟大头）。
 // 缓存只作加速：since 早于缓存窗口或缓存缺失时回落 core 真值。
-const teamEventCache = new Map(); // code -> {seq, members, banned, events[], eventBytes[], bytes}
+const teamEventCache = new Map(); // code -> {code, seq, members, banned, events[], eventBytes[], bytes}
+// 房间码规范形（同 core normalize_room_code：trim+大写，
+// 4-12 位字母/数字/连字符首尾非连字符）：缓存/waiter 键
+// 统一用规范形，成员凭旧码/小写码长轮询与队长新码推送
+// 才能同键唤醒；非法形原样作键（core 会回错码，不入缓存）。
+function normalizeTeamCode(code) {
+  const c = String(code || '').trim().toUpperCase();
+  return /^[A-Z0-9][A-Z0-9-]{2,10}[A-Z0-9]$/.test(c) ? c : String(code || '');
+}
 // 缓存上限：旧房淘汰（LRU 最多 8 间）+ 单房字节上限。
 // 不设限时每建一间房就留一份缓存、快照事件每 20 秒一份
 // MB 级 payload 堆到 200 条，sidecar 内存只涨不落。
@@ -797,7 +807,9 @@ function cachedTeamPull(code, since) {
   }
   setTeamCache(code, c); // LRU 触摸，活跃房不被旧房挤掉
   return {
-    ok: true, seq: c.seq, members: c.members,
+    // code 是当前房间码：凭旧码长轮询缓存直回也带新码，
+    // 成员据此更新本地记录（同 core pull 响应口径）
+    ok: true, code: c.code || code, seq: c.seq, members: c.members,
     banned: Array.isArray(c.banned) ? c.banned : [],
     events, truncated: false,
   };
@@ -839,7 +851,9 @@ function waitTeam(code, ms, req) {
 // core。长轮询缓存直回不经 core，封禁中的本机 pull 若缓存
 // 有增量仍直回（远程 pull 不走缓存，口径不变）。
 async function teamLongPull(req, res, payload) {
-  const code = String(payload.code || '');
+  // 缓存/waiter 键用规范形；payload.code 原样交 core resolve
+  // （改名别名期内旧码落到新房，响应 code 带当前码）
+  const code = normalizeTeamCode(payload.code);
   const since = Math.max(0, Math.trunc(+payload.since) || 0);
   // 缓存已有增量直接回，不进 core
   const hit0 = payload.teamRemote ? null : cachedTeamPull(code, since);
@@ -859,9 +873,13 @@ async function teamLongPull(req, res, payload) {
       if (out.seq < c.seq || out.truncated)
         c = { seq: 0, members: [], banned: [], events: [] };
       c.seq = Math.max(c.seq, out.seq);
+      if (typeof out.code === 'string' && out.code) c.code = out.code;
       if (Array.isArray(out.members)) c.members = out.members;
       if (Array.isArray(out.banned)) c.banned = out.banned;
       setTeamCache(code, c);
+      // 当前码与请求码不同（改名别名）：同一缓存也挂到
+      // 新码键下，队长本机按新码长轮询能直回增量
+      if (c.code && c.code !== code) setTeamCache(c.code, c);
     }
     const remain = deadline - Date.now();
     // pull 期间代次变了 = 新事件已到但 notify 时 waiter
@@ -943,14 +961,20 @@ async function dispatchRoute(req, res, path, method, url) {
       // 落盘，缓存直回会让队员以为已同步、重启后又消失；
       // 发送方 api 抛错重试，落盘成功再缓存唤醒。
       if (out && out.ok !== false && out.persisted !== false) {
-        const code = String(payload.body?.code || '');
+        // 缓存键用 core 回的当前码（改名别名期内凭旧码
+        // push/join 落到新房）；请求码不同时一并唤醒挂在
+        // 旧码上的长轮询
+        const requested = normalizeTeamCode(payload.body?.code);
+        const code = normalizeTeamCode(out.code || payload.body?.code);
         // 队长退出删房：清缓存并唤醒，长轮询回落 core
         // 得 team_room_gone，不再直回旧房间事件
         if (r.op === 'team.push' && payload.body?.type === 'leave'
           && payload.body?.memberId === 'captain'
           && !payload.body?.teamRemote) {
           teamEventCache.delete(code);
+          if (requested !== code) teamEventCache.delete(requested);
           notifyTeam(code);
+          if (requested !== code) notifyTeam(requested);
           return true;
         }
         if (r.op === 'team.push' && typeof out.seq === 'number' && !out.deduped) {
@@ -972,7 +996,44 @@ async function dispatchRoute(req, res, path, method, url) {
           const c = teamEventCache.get(code);
           if (c) c.members = out.members;
         }
+        const cached = teamEventCache.get(code);
+        if (cached) cached.code = code;
         notifyTeam(code);
+        if (requested !== code) notifyTeam(requested);
+      }
+      return true;
+    }
+    if (r.op === 'team.create' || r.op === 'team.changeCode') {
+      const out = await coreRoute(res, r.op, payload, r.opts);
+      if (out && out.ok !== false && typeof out.code === 'string' && out.code) {
+        const code = normalizeTeamCode(out.code);
+        if (r.op === 'team.create') {
+          // 自定义码可复用旧码：清掉同码旧房缓存，防长
+          // 轮询直回已解散旧房事件；唤醒挂旧码的 waiter
+          // 回落 core 拿新房真值（reused 回现房同理无害）
+          teamEventCache.delete(code);
+          notifyTeam(code);
+        } else if (!out.deduped && typeof out.seq === 'number') {
+          // 改名成功：缓存迁到新码键并入 room-code 事件，
+          // 旧码/新码 waiter 一并唤醒（成员凭旧码长轮询
+          // 立刻回增量+新码，不等超时）
+          const requested = normalizeTeamCode(payload.body?.code);
+          const c = teamEventCache.get(requested)
+            || teamEventCache.get(code);
+          if (c) {
+            teamEventCache.delete(requested);
+            c.code = code;
+            setTeamCache(code, c);
+          }
+          cacheTeamEvent(code, {
+            seq: out.seq, type: 'room-code', memberId: 'captain',
+            payload: { code }, at: Date.now(),
+          });
+          const cached = teamEventCache.get(code);
+          if (cached) cached.code = code;
+          notifyTeam(code);
+          if (requested !== code) notifyTeam(requested);
+        }
       }
       return true;
     }

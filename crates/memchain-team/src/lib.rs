@@ -1,8 +1,9 @@
 //! 团队层纯逻辑：局域网同步邀请码 + 房间状态机。
 //! 队长机建房、成员凭邀请码加入的 HTTP 同步仍在 sidecar；本 crate
 //! 把其口径抽成纯逻辑（零依赖、时间/种子注入、可测）：
-//! - 邀请码 6 位数字（100000..=999999，sidecar `randomInt` 口径），
-//!   只是局域网房间门牌，不是密码学凭据；
+//! - 房间码：随机生成仍是 6 位数字（100000..=999999），队长也可
+//!   自定义 4-12 位字母/数字/连字符（规范形转大写，见
+//!   [`normalize_room_code`]）；只是局域网房间门牌，不是密码学凭据；
 //! - 队长权威：状态镜像只有队长能推（`push_state`），成员拉取
 //!   （`pull`，since 增量事件 + 最新状态），成员消息回推队长落库
 //!   （`push`）；事件 seq 单调递增、保留最近 [`MAX_EVENTS`] 条
@@ -48,7 +49,7 @@ pub use token::{
 };
 pub use rooms::{
     TeamEvent, TeamJoinOutcome, TeamPullOutcome, TeamPushResult, TeamRoom, TeamRooms,
-    MAX_SUBTASKS_PER_MEMBER, MAX_SUBTASKS_PER_PARENT,
+    MAX_SUBTASKS_PER_MEMBER, MAX_SUBTASKS_PER_PARENT, ROOM_CODE_ALIAS_MS,
 };
 
 /// 邀请码数值范围（sidecar `randomInt(100000, 1000000)`）。
@@ -92,27 +93,52 @@ pub fn generate_code(seed: u64) -> String {
     CodeRng::new(seed).next_code()
 }
 
-/// 邀请码格式校验：恰 6 位 ASCII 数字且数值在 100000..=999999
-/// （首位不能为 0）。成员输入先 trim 再校验由调用方决定；
-/// 这里严格匹配，不吞空白。
-pub fn is_valid_code(code: &str) -> bool {
-    if code.len() != 6 || !code.bytes().all(|b| b.is_ascii_digit()) {
-        return false;
+/// 自定义房间码长度范围（字符数；只认 ASCII，字节数同字符数）。
+pub const ROOM_CODE_MIN_LEN: usize = 4;
+pub const ROOM_CODE_MAX_LEN: usize = 12;
+
+/// 规范化房间码：去首尾空白、转大写后须为 4-12 位字母/
+/// 数字/连字符，且首尾不能是连字符（中间连字符可连续）。
+/// 旧随机 6 位数字码天然合法（含首位 0 的自定义数字码）。
+/// 不合法回 None，调用方给人话提示；所有入口（建房/加入/
+/// 推送/拉取/直邀/转让）先过这里再查房，大小写不敏感。
+pub fn normalize_room_code(input: &str) -> Option<String> {
+    let code = input.trim().to_ascii_uppercase();
+    if !(ROOM_CODE_MIN_LEN..=ROOM_CODE_MAX_LEN).contains(&code.len())
+        || code.starts_with('-')
+        || code.ends_with('-')
+        || !code
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        return None;
     }
-    match code.parse::<u32>() {
-        Ok(v) => (CODE_MIN..=CODE_MAX).contains(&v),
-        Err(_) => false,
-    }
+    Some(code)
 }
 
-/// 规范化成员输入的邀请码：去首尾空白后校验，通过返回规范形。
+/// 房间码格式校验（规范形口径）：已是规范形（大写、无首尾
+/// 空白）且合自定义规则才算合法。用户原始输入先走
+/// [`normalize_room_code`]，这里不吞空白/小写——注册表键、
+/// 落盘与信标 hash 都只认规范形，避免同码两形分叉成两间房。
+pub fn is_valid_code(code: &str) -> bool {
+    normalize_room_code(code).as_deref() == Some(code)
+}
+
+/// 规范化成员输入的房间码（[`normalize_room_code`] 别名，
+/// 旧调用口径保留）。
 pub fn normalize_code(input: &str) -> Option<String> {
-    let code = input.trim();
-    if is_valid_code(code) {
-        Some(code.to_string())
-    } else {
-        None
-    }
+    normalize_room_code(input)
+}
+
+/// 房间码指纹（找房间用）：规范形房间码的 sha256 hex 前
+/// 16 位。队长信标只广播这个指纹，找房者本地算同式比对，
+/// 不广播房间码原文。输入先 normalize，大小写/首尾空白
+/// 不影响结果；不合法输入按 trim+大写原文哈希（调用方
+/// 应只对合法码用，这里不 panic 也不回空串冒充无房）。
+pub fn room_code_hash(code: &str) -> String {
+    let normalized = normalize_room_code(code)
+        .unwrap_or_else(|| code.trim().to_ascii_uppercase());
+    sha256_hex(normalized.as_bytes())[..16].to_string()
 }
 
 #[cfg(test)]
@@ -138,16 +164,50 @@ mod tests {
 
     #[test]
     fn code_validation_contract() {
+        // 旧随机 6 位数字仍合法，自定义码放宽到 4-12 位
         assert!(is_valid_code("100000"));
         assert!(is_valid_code("999999"));
         assert!(is_valid_code("483920"));
-        assert!(!is_valid_code("099999")); // 首位零不在生成范围内
-        assert!(!is_valid_code("12345"));
-        assert!(!is_valid_code("1234567"));
+        assert!(is_valid_code("099999")); // 自定义数字码首位可为 0
+        assert!(is_valid_code("12345"));
+        assert!(is_valid_code("1234567"));
+        assert!(is_valid_code("TEAM-2026"));
+        assert!(is_valid_code("ABCD"));
+        assert!(is_valid_code("A--B")); // 中间连字符可连续
+        assert!(is_valid_code("ABCDEFGHIJKL")); // 12 位上限
+        // 规范形口径：小写/首尾空白不是规范形，先 normalize
         assert!(!is_valid_code("12a456"));
+        assert!(!is_valid_code("team-2026"));
+        assert!(!is_valid_code(" ABCD "));
+        // 长度/字符/首尾连字符不合法
+        assert!(!is_valid_code("ABC"));
+        assert!(!is_valid_code("ABCDEFGHIJKLM")); // 13 位
+        assert!(!is_valid_code("-ABCD"));
+        assert!(!is_valid_code("ABCD-"));
+        assert!(!is_valid_code("AB CD"));
+        assert!(!is_valid_code("AB_CD"));
+        assert!(!is_valid_code("房间码ABCD"));
         assert!(!is_valid_code(""));
         assert_eq!(normalize_code(" 483920 ").as_deref(), Some("483920"));
-        assert_eq!(normalize_code("48392"), None);
+        assert_eq!(normalize_room_code(" team-2026 ").as_deref(), Some("TEAM-2026"));
+        assert_eq!(normalize_room_code("abc"), None);
+        assert_eq!(normalize_room_code("-abcd"), None);
+        assert_eq!(normalize_room_code("abcd-"), None);
+        assert_eq!(normalize_room_code("ab cd"), None);
+    }
+
+    #[test]
+    fn room_code_hash_contract() {
+        // sha256("TEAM-2026") 前 16 位 hex（与前端同式：
+        // 规范形原文哈希，无前缀无盐）
+        let h = room_code_hash("TEAM-2026");
+        assert_eq!(h.len(), 16);
+        assert!(h.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
+        assert_eq!(h, sha256_hex(b"TEAM-2026")[..16]);
+        // 输入先 normalize：大小写/首尾空白同指纹
+        assert_eq!(room_code_hash(" team-2026 "), h);
+        assert_eq!(room_code_hash("483920"), sha256_hex(b"483920")[..16]);
+        assert_ne!(room_code_hash("TEAM-2027"), h);
     }
 }
 
@@ -209,7 +269,7 @@ pub enum TeamError {
     BadCode,
     /// push/pull 时房间不存在（sidecar 404「房间不存在」）。
     RoomNotFound,
-    /// 邀请码格式不对（非 6 位数字）。
+    /// 房间码格式不对（非 4-12 位字母/数字/连字符）。
     InvalidCode,
     /// 指定邀请码建房时码已被占用。
     CodeTaken,
@@ -230,7 +290,9 @@ impl fmt::Display for TeamError {
         match self {
             TeamError::BadCode => write!(f, "邀请码不对或队长未建房"),
             TeamError::RoomNotFound => write!(f, "房间不存在"),
-            TeamError::InvalidCode => write!(f, "邀请码格式不对（应为 6 位数字）"),
+            TeamError::InvalidCode => {
+                write!(f, "房间码格式不对（4-12 位字母、数字或连字符，首尾不能是连字符）")
+            }
             TeamError::CodeTaken => write!(f, "邀请码已被占用"),
             TeamError::RoomClosed => write!(f, "房间已关闭"),
             TeamError::NotMember => write!(f, "不是房间成员，请先凭邀请码加入"),
@@ -761,11 +823,14 @@ impl RoomRegistry {
     }
 
     pub fn room(&self, code: &str) -> Option<&Room> {
-        self.rooms.get(code.trim())
+        // 自定义码大小写不敏感：先规范化再查（旧 6 位数字不受影响）
+        let key = normalize_room_code(code)?;
+        self.rooms.get(&key)
     }
 
     pub fn room_mut(&mut self, code: &str) -> Option<&mut Room> {
-        self.rooms.get_mut(code.trim())
+        let key = normalize_room_code(code)?;
+        self.rooms.get_mut(&key)
     }
 
     /// 建房并生成邀请码（种子注入；撞码自动换下一个，sidecar 未做
@@ -801,7 +866,8 @@ impl RoomRegistry {
 
     /// 凭邀请码加入（sidecar join：房不存在 404「邀请码不对或队长未建房」）。
     pub fn join(&mut self, code: &str, member_id: &str, now: u64) -> TeamResult<JoinOutcome> {
-        let room = self.rooms.get_mut(code.trim()).ok_or(TeamError::BadCode)?;
+        let key = normalize_room_code(code).ok_or(TeamError::BadCode)?;
+        let room = self.rooms.get_mut(&key).ok_or(TeamError::BadCode)?;
         room.join(member_id, now)
     }
 
@@ -814,9 +880,10 @@ impl RoomRegistry {
         payload: Option<String>,
         now: u64,
     ) -> TeamResult<u64> {
+        let key = normalize_room_code(code).ok_or(TeamError::RoomNotFound)?;
         let room = self
             .rooms
-            .get_mut(code.trim())
+            .get_mut(&key)
             .ok_or(TeamError::RoomNotFound)?;
         room.push(member_id, kind, payload, now)
     }
@@ -829,9 +896,10 @@ impl RoomRegistry {
         state: String,
         now: u64,
     ) -> TeamResult<StatePushOutcome> {
+        let key = normalize_room_code(code).ok_or(TeamError::RoomNotFound)?;
         let room = self
             .rooms
-            .get_mut(code.trim())
+            .get_mut(&key)
             .ok_or(TeamError::RoomNotFound)?;
         room.push_state(captain_id, state, now)
     }
@@ -844,9 +912,10 @@ impl RoomRegistry {
         since: u64,
         now: u64,
     ) -> TeamResult<PullOutcome> {
+        let key = normalize_room_code(code).ok_or(TeamError::RoomNotFound)?;
         let room = self
             .rooms
-            .get_mut(code.trim())
+            .get_mut(&key)
             .ok_or(TeamError::RoomNotFound)?;
         room.pull(member_id, since, now)
     }
@@ -864,7 +933,10 @@ impl RoomRegistry {
         match self.room(code) {
             None => Err(TeamError::RoomNotFound),
             Some(room) if room.captain_id() != captain_id => Err(TeamError::NotCaptain),
-            Some(_) => Ok(self.rooms.remove(code.trim()).is_some()),
+            Some(room) => {
+                let key = room.code().to_string();
+                Ok(self.rooms.remove(&key).is_some())
+            }
         }
     }
 }
@@ -1083,7 +1155,7 @@ mod room_tests {
             Err(TeamError::CodeTaken)
         );
         assert_eq!(
-            reg.create_room_with_code("12345", "cap", 2_000),
+            reg.create_room_with_code("abc", "cap", 2_000),
             Err(TeamError::InvalidCode)
         );
         assert!(reg.create_room_with_code(" 654321 ", "cap", 2_000).is_ok());

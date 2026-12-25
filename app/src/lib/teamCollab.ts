@@ -8,10 +8,17 @@ import type {
 
 export const CAPTAIN_ID = 'captain';
 
-/** 邀请码校验（Rust memchain-team is_valid_code 同口径：
- * 6 位数字且 100000..=999999，转让接任广播用）。 */
+/** 房间码规范化：去空白转大写（自定义码 4-12 位字母/
+ * 数字/连字符；旧 6 位数字码是其子集，兼容存量房间）。
+ * roomHash 指纹与全部码比对都以规范化后为准。 */
+export function normalizeTeamCode(code: string): string {
+  return code.trim().toUpperCase();
+}
+/** 房间码校验（后端同口径：4-12 位字母数字连字符大写）。 */
 export function isValidTeamCode(code: string): boolean {
-  return /^\d{6}$/.test(code) && Number(code) >= 100000;
+  const c = normalizeTeamCode(code);
+  return /^[A-Z0-9-]{4,12}$/.test(c)
+    && !c.startsWith('-') && !c.endsWith('-');
 }
 
 /** 队长机地址规范化（Rust lan::normalize_captain_url 同规则
@@ -73,13 +80,25 @@ export function normalizeCaptainUrl(input: string): string | null {
   return port === null ? `${scheme}://${host}` : `${scheme}://${host}:${port}`;
 }
 
+/** 队员用量（profile 心跳自报）：sessions 为本机对话总数，
+ * messages/nodes/chars 只统计已加载对话（懒加载未拉的
+ * 不冒充全量，界面标注「已加载」）。旧队员缺席=未同步。 */
+export interface TeamUsage {
+  sessions: number; messages: number; nodes: number; chars: number;
+}
 export interface TeamProfile {
   name: string;
   /** 当前所用模型 slot，空=未选 */
   model: string;
   /** 多智能体各槽位模型（主+两副） */
   multiModels: string[];
+  usage?: TeamUsage;
   at: number;
+}
+/** 队长给队员定的 Skill/MCP 作用域（skill-scope 事件，
+ * 只认队长发的、每人最新一条胜）。 */
+export interface TeamSkillScope {
+  skills: string[]; mcp: string[]; seq: number;
 }
 
 export interface TeamChatMsg {
@@ -138,6 +157,10 @@ export interface TeamCollabState {
   ready: Record<string, boolean>;
   dissolved: boolean;
   announcement: string;
+  /** 队长改码广播的当前房间码（room-code 事件，空=未改过） */
+  roomCode: string;
+  /** memberId -> 队长定的 Skill/MCP 作用域 */
+  skillScopes: Record<string, TeamSkillScope>;
 }
 export const MAX_TEAM_SLOTS = 5;
 
@@ -246,6 +269,22 @@ export function mergeTeamEvents(
       const key = `${e.type}\0${from}`;
       if (seenLatest.has(key) && !firstJoin.has(i)) keep[i] = false;
       else seenLatest.add(key);
+    } else if (e.type === 'skill-scope') {
+      // 只认队长发、每目标最新一条（同 profile 剪枝口径）；
+      // 非队长发的归约忽略，直接剪不堆积
+      if (from !== CAPTAIN_ID) keep[i] = false;
+      else {
+        const key = `skill-scope\0${str(obj(e.payload).memberId)}`;
+        if (seenLatest.has(key)) keep[i] = false;
+        else seenLatest.add(key);
+      }
+    } else if (e.type === 'room-code') {
+      if (from !== CAPTAIN_ID) keep[i] = false;
+      else {
+        const key = `room-code\0${from}`;
+        if (seenLatest.has(key)) keep[i] = false;
+        else seenLatest.add(key);
+      }
     } else if (e.type === 'announce') {
       if (from !== CAPTAIN_ID) keep[i] = false;
       else {
@@ -280,6 +319,20 @@ export function mergeTeamEvents(
   return { events: sorted.filter((_, i) => keep[i]), cursor, added };
 }
 
+const asUsage = (v: unknown): TeamUsage | undefined => {
+  const u = obj(v);
+  const n = (x: unknown) => (typeof x === 'number'
+    && Number.isFinite(x) && x >= 0 ? Math.trunc(x) : null);
+  const sessions = n(u.sessions); const messages = n(u.messages);
+  const nodes = n(u.nodes); const chars = n(u.chars);
+  return sessions === null || messages === null
+    || nodes === null || chars === null
+    ? undefined : { sessions, messages, nodes, chars };
+};
+const asNameList = (v: unknown): string[] => (Array.isArray(v)
+  ? [...new Set(v.map((x) => str(x)).filter(Boolean))].slice(0, 200)
+  : []);
+
 /** 事件集合 -> 协同视图（与 Rust reduce_events 同规则）。 */
 export function reduceTeamEvents(events: TeamEvent[]): TeamCollabState {
   // 同 seq 冲突确定性收敛（同 Rust）：只按 seq 排序时
@@ -296,6 +349,7 @@ export function reduceTeamEvents(events: TeamEvent[]): TeamCollabState {
     memberSnapshots: {}, pendingTransfer: null, banned: [],
     transferAccept: null, lastSeq: 0,
     ready: {}, dissolved: false, announcement: '',
+    roomCode: '', skillScopes: {},
   };
   const taskById = new Map<string, TeamTask>();
   const chatIds = new Set<string>();
@@ -335,12 +389,15 @@ export function reduceTeamEvents(events: TeamEvent[]): TeamCollabState {
         const atMs = typeof ev.at === 'number' ? ev.at : 0;
         if (fromId) {
           departed.delete(fromId);
-          if (st.profiles[fromId]) st.profiles[fromId].at = atMs;
-          else {
+          if (st.profiles[fromId]) {
+            st.profiles[fromId].at = atMs;
+            const u = asUsage(obj(ev.payload).usage);
+            if (u) st.profiles[fromId].usage = u;
+          } else {
             const pp = obj(ev.payload);
             st.profiles[fromId] = {
               name: str(pp.name), model: str(pp.model),
-              multiModels: [], at: atMs,
+              multiModels: [], usage: asUsage(pp.usage), at: atMs,
             };
           }
         }
@@ -362,6 +419,7 @@ export function reduceTeamEvents(events: TeamEvent[]): TeamCollabState {
             name: str(p.name), model: str(p.model),
             multiModels: Array.isArray(p.multiModels)
               ? p.multiModels.map((x) => str(x)) : [],
+            usage: asUsage(p.usage),
             at,
           };
         }
@@ -550,6 +608,7 @@ export function reduceTeamEvents(events: TeamEvent[]): TeamCollabState {
           st.pendingTransfer = null;
         }
         delete st.memberSnapshots[who];
+        delete st.skillScopes[who];
         if (who && !st.banned.includes(who)) st.banned.push(who);
         break;
       }
@@ -559,6 +618,25 @@ export function reduceTeamEvents(events: TeamEvent[]): TeamCollabState {
         if (from !== CAPTAIN_ID) break;
         const who = str(p.memberId);
         st.banned = st.banned.filter((m) => m !== who);
+        break;
+      }
+      case 'room-code': {
+        // 队长改房间码广播：成员据此自动迁移 s.team.code
+        // （pull.code 变化同口径兜底，见 TeamPanel applyPull）
+        if (from !== CAPTAIN_ID) break;
+        const code = normalizeTeamCode(str(p.code));
+        if (isValidTeamCode(code)) st.roomCode = code;
+        break;
+      }
+      case 'skill-scope': {
+        // 只认队长发的（后端同样只放行队长），每人最新胜
+        if (from !== CAPTAIN_ID) break;
+        const who = str(p.memberId);
+        if (!who) break;
+        st.skillScopes[who] = {
+          skills: asNameList(p.skills), mcp: asNameList(p.mcp),
+          seq: ev.seq,
+        };
         break;
       }
       default:
@@ -675,6 +753,19 @@ export function buildTransferReplay(
       case 'announce':
         out.push({ ...base, payload: { ...p } });
         break;
+      case 'skill-scope': {
+        // 作用域随队带进新房：目标 remap（接任者变 captain
+        // 时作用域落到新队长名下无意义，跳过），发送者
+        // 统一新 captain 才归约得动
+        const who = remap(str(p.memberId));
+        if (!who || who === CAPTAIN_ID) break;
+        if (finalState.skillScopes[str(p.memberId)]?.seq !== ev.seq) break;
+        out.push({
+          ...base, memberId: CAPTAIN_ID,
+          payload: { ...p, memberId: who },
+        });
+        break;
+      }
       default:
         break;
     }

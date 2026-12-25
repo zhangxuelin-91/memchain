@@ -3884,7 +3884,17 @@ fn team_state_line<'a>(
             out.push(':');
             out.push_str(&esc(v));
         }
-        out.push_str("},\"seq\":");
+        out.push_str("}");
+        // 改名别名随房落盘：队长重启后 10 分钟窗口不丢，
+        // 成员凭旧码仍能 resolve 到新房（旧落盘无此两键，
+        // restore 按无别名处理）
+        if let Some(prev) = &room.prev_code {
+            out.push_str(",\"prevCode\":");
+            out.push_str(&esc(prev));
+            out.push_str(",\"prevUntil\":");
+            out.push_str(&room.prev_until.to_string());
+        }
+        out.push_str(",\"seq\":");
         out.push_str(&room.seq.to_string());
         out.push_str(",\"events\":[");
         for (i, ev) in room.events.iter().enumerate() {
@@ -4150,6 +4160,14 @@ fn team_restore(store: &Store, db_path: &str) {
                     Json::Obj(pairs) => Some(pairs.iter().filter_map(|(k, v)| v.as_str().map(|x| (k.clone(), x.to_string()))).collect()),
                     _ => None,
                 }).unwrap_or_default(),
+                prev_code: room
+                    .get("prevCode")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string),
+                prev_until: room
+                    .get("prevUntil")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.0) as i64,
                 seq: room.get("seq").and_then(|v| v.as_f64()).unwrap_or(0.0) as u64,
                 events,
             },
@@ -4184,6 +4202,22 @@ fn team_with_store(req: &Json, f: impl FnOnce(Option<&Store>) -> Json) -> Json {
     }
 }
 
+/// 成员带来的房间码 resolve 成当前码（join/push/pull 入口
+/// 统一先过）：自定义码规范化大写、改名别名期内旧码映射
+/// 到新房；查不到房时回规范形（非法格式回原文），后续
+/// 错码/限速口径不变。须在 team_restore 之后调用（房间
+/// 已从 kv 恢复），故各 handler 在 team_with_store 内 resolve。
+fn team_resolve_code(code: &str) -> String {
+    team_rooms()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .resolve_code(code, memchain_storage::now_ms())
+        .unwrap_or_else(|| {
+            memchain_team::normalize_room_code(code)
+                .unwrap_or_else(|| code.to_string())
+        })
+}
+
 fn team_token_hash(token: &str) -> String {
     memchain_update::sha256_hex(token.as_bytes())
 }
@@ -4208,47 +4242,105 @@ fn handle_team_create(req: &Json) -> Json {
     } else {
         String::new()
     };
+    // 自定义房间码（desiredCode）：空/缺失走随机 6 位；
+    // 带了就必须合法（4-12 位字母/数字/连字符，首尾不能
+    // 是连字符，规范化大写），非法明确 400 不悄悄随机
+    // 换码（队长以为是自己定的码、成员却填不进来）。
+    let desired_raw = pick_str_or_empty(req, &b, "desiredCode");
+    let desired_code = if desired_raw.trim().is_empty() {
+        None
+    } else {
+        match memchain_team::normalize_room_code(&desired_raw) {
+            Some(code) => Some(code),
+            None => {
+                return err_status(
+                    400,
+                    "房间码格式不对（4-12 位字母、数字或连字符，首尾不能是连字符），换一个再建房",
+                )
+            }
+        }
+    };
     team_with_store(req, |store| {
         let store = match store {
             Some(s) => s,
             None => return err("缺 dbPath（数据路由需要 sidecar 传数据库路径）"),
         };
         let now = memchain_storage::now_ms();
-        // 重复提交（双击/重试）防重：10 秒内刚建的房直接回原
-        // 邀请码，不再建新房把成员已加入的旧房孤儿化；明确
-        // force/new 或过了窗口才建新房。
-        if !force {
-            if let Ok(Some(raw)) = store.kv_get("team-room") {
-                if let Ok(prev) = Parser::parse(&raw) {
-                    let prev_code = prev.get("code").and_then(|v| v.as_str()).unwrap_or("");
-                    let prev_created =
-                        prev.get("created").and_then(|v| v.as_f64()).unwrap_or(0.0) as i64;
-                    let prev_key = prev
-                        .get("idempotencyKey")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("");
-                    // 同幂等键不受 10 秒窗限制：接任中途失败
-                    // 隔几分钟重试也必须落回同一间房
-                    let same_intent = !idempotency_key.is_empty()
-                        && prev_key == idempotency_key;
-                    if !prev_code.is_empty()
-                        && (same_intent
-                            || (now - prev_created >= 0
-                                && now - prev_created < 10_000))
-                        && team_rooms()
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .contains(prev_code)
-                    {
-                        return ok(vec![
-                            ("code".into(), Json::Str(prev_code.to_string())),
-                            ("reused".into(), Json::Bool(true)),
-                            (
-                                "hint".into(),
-                                Json::Str("成员在同一 WiFi 下填队长电脑 IP 与此邀请码加入".into()),
-                            ),
-                        ]);
-                    }
+        // 当前房指针（team-room）：防重/自定义码回现房共用
+        let prev_pointer_raw = store.kv_get("team-room").ok().flatten();
+        let prev_info = prev_pointer_raw.as_deref().and_then(|raw| {
+            let prev = Parser::parse(raw).ok()?;
+            let code = prev.get("code").and_then(|v| v.as_str())?.to_string();
+            if code.is_empty() {
+                return None;
+            }
+            Some((
+                code,
+                prev.get("created").and_then(|v| v.as_f64()).unwrap_or(0.0) as i64,
+                prev.get("idempotencyKey")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+            ))
+        });
+        if let Some(desired) = &desired_code {
+            // desiredCode 与现房相同（或正是现房改名前的
+            // 别名）回现房：重复提交/重试不建新房把成员
+            // 已加入的房孤儿化，force 也不例外（要换码走
+            // team.changeCode、要新房先退出或换 desiredCode）
+            if let Some((prev_code, _, _)) = &prev_info {
+                let rooms = team_rooms().lock().unwrap_or_else(|e| e.into_inner());
+                if rooms.contains(prev_code)
+                    && rooms.resolve_code(desired, now).as_deref()
+                        == Some(prev_code.as_str())
+                {
+                    return ok(vec![
+                        ("code".into(), Json::Str(prev_code.clone())),
+                        ("reused".into(), Json::Bool(true)),
+                        (
+                            "hint".into(),
+                            Json::Str("成员在同一 WiFi 下填队长电脑 IP 与此房间码加入".into()),
+                        ),
+                    ]);
+                }
+            }
+            // 已被现房/未过期改名别名占用：409 明说换一个，
+            // 不悄悄随机换码也不顶掉别人的房
+            if team_rooms()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_code_taken(desired, now, None)
+            {
+                return err_reason(
+                    409,
+                    "team_code_taken",
+                    "这个房间码已被占用，换一个再建房",
+                );
+            }
+        } else if !force {
+            // 重复提交（双击/重试）防重：10 秒内刚建的房直接回原
+            // 邀请码，不再建新房把成员已加入的旧房孤儿化；明确
+            // force/new 或过了窗口才建新房。
+            if let Some((prev_code, prev_created, prev_key)) = &prev_info {
+                // 同幂等键不受 10 秒窗限制：接任中途失败
+                // 隔几分钟重试也必须落回同一间房
+                let same_intent = !idempotency_key.is_empty()
+                    && prev_key == &idempotency_key;
+                if (same_intent
+                    || (now - prev_created >= 0 && now - prev_created < 10_000))
+                    && team_rooms()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .contains(prev_code)
+                {
+                    return ok(vec![
+                        ("code".into(), Json::Str(prev_code.clone())),
+                        ("reused".into(), Json::Bool(true)),
+                        (
+                            "hint".into(),
+                            Json::Str("成员在同一 WiFi 下填队长电脑 IP 与此邀请码加入".into()),
+                        ),
+                    ]);
                 }
             }
         }
@@ -4260,10 +4352,24 @@ fn handle_team_create(req: &Json) -> Json {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .snapshot();
-        let prev_pointer = store.kv_get("team-room").ok().flatten();
+        let prev_pointer = prev_pointer_raw.clone();
         let code = {
             let mut rooms = team_rooms().lock().unwrap_or_else(|e| e.into_inner());
-            let code = rooms.create(memchain_account::random_u64(), now);
+            let code = match &desired_code {
+                Some(desired) => match rooms.create_with_code(desired, now) {
+                    Ok(code) => code,
+                    // 上面已查占用，持锁内仍冲突只可能是
+                    // 并发建房抢先：同 409 口径回，不建房
+                    Err(_) => {
+                        return err_reason(
+                            409,
+                            "team_code_taken",
+                            "这个房间码已被占用，换一个再建房",
+                        )
+                    }
+                },
+                None => rooms.create(memchain_account::random_u64(), now),
+            };
             rooms.retain_room(&code);
             code
         };
@@ -4311,8 +4417,197 @@ fn handle_team_create(req: &Json) -> Json {
             ("code".into(), Json::Str(code)),
             (
                 "hint".into(),
-                Json::Str("成员在同一 WiFi 下填队长电脑 IP 与此邀请码加入".into()),
+                Json::Str("成员在同一 WiFi 下填队长电脑 IP 与此房间码加入".into()),
             ),
+        ])
+    })
+}
+
+/// 队长改房间码（team.changeCode，仅本机：sidecar 远程
+/// allowlist 不放行此路由）。body {code, newCode}：code 可
+/// 为现码或未过期旧别名（响应丢失重试），newCode 规范化
+/// 大写。改名后旧码别名保留 10 分钟（rooms prev_code/
+/// prev_until 随房落盘），成员凭旧码 join/push/pull 仍
+/// resolve 到新房并从 pull 响应 code / room-code 事件
+/// 学到新码；team-room 指针同步新码。落盘失败整房回滚
+/// + 指针回滚再报错，不留「内存已改名、重启变回旧码」。
+/// 返回 {code: 新码, seq, deduped}（deduped=true 表示
+/// 新码等于现码的幂等成功、没记新事件，sidecar 据此
+/// 不重复入缓存）。
+fn handle_team_change_code(req: &Json) -> Json {
+    let b = body_of(req);
+    let code = pick_str_or_empty(req, &b, "code");
+    if code.trim().is_empty() {
+        return err_status(400, "缺当前房间码，没改成");
+    }
+    let new_raw = pick_str_or_empty(req, &b, "newCode");
+    let new_code = match memchain_team::normalize_room_code(&new_raw) {
+        Some(code) => code,
+        None => {
+            return err_status(
+                400,
+                "新房间码格式不对（4-12 位字母、数字或连字符，首尾不能是连字符），换一个再改",
+            )
+        }
+    };
+    team_with_store(req, |store| {
+        let store = match store {
+            Some(s) => s,
+            None => return err("缺 dbPath（数据路由需要 sidecar 传数据库路径）"),
+        };
+        // 恢复阻塞直接拒（同 push 口径）：persist 必失败，
+        // 先改内存只会重启消失、成员已切新码却进不了房
+        if team_restore_blocked() {
+            return err_reason(
+                500,
+                "team_persist_failed",
+                "队长机房间状态损坏待修复，没改成，修好后重试",
+            );
+        }
+        let now = memchain_storage::now_ms();
+        let prev_rooms = team_rooms()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .snapshot();
+        let prev_pointer = store.kv_get("team-room").ok().flatten();
+        // 改名 + room-code 事件同锁完成：事件 seq 与新码
+        // 一起落盘，成员增量拉到事件即知新码（payload
+        // {code: 新码}，memberId captain，队长专属类型）
+        let outcome = {
+            let mut rooms = team_rooms().lock().unwrap_or_else(|e| e.into_inner());
+            match rooms.resolve_code(&code, now) {
+                None => Err(err_reason(
+                    404,
+                    "team_room_gone",
+                    "房间不存在（可能已解散或队长未建房），没改成",
+                )),
+                Some(current) if current == new_code => {
+                    let seq = rooms
+                        .room_checkpoint(&current)
+                        .map(|r| r.seq)
+                        .unwrap_or(0);
+                    Ok((current, seq, true))
+                }
+                Some(_) => match rooms.rename_room(&code, &new_code, now) {
+                    Ok(renamed) => {
+                        let payload = Json::Obj(vec![(
+                            "code".into(),
+                            Json::Str(renamed.clone()),
+                        )])
+                        .to_line();
+                        let seq = rooms
+                            .push(
+                                &renamed,
+                                "\"room-code\"".to_string(),
+                                Some("\"captain\"".to_string()),
+                                Some(payload),
+                                now,
+                            )
+                            .unwrap_or(0);
+                        Ok((renamed, seq, false))
+                    }
+                    Err(memchain_team::TeamError::CodeTaken) => Err(err_reason(
+                        409,
+                        "team_code_taken",
+                        "这个房间码已被占用，换一个再改",
+                    )),
+                    Err(memchain_team::TeamError::InvalidCode) => Err(err_status(
+                        400,
+                        "新房间码格式不对（4-12 位字母、数字或连字符，首尾不能是连字符），换一个再改",
+                    )),
+                    Err(_) => Err(err_reason(
+                        404,
+                        "team_room_gone",
+                        "房间不存在（可能已解散或队长未建房），没改成",
+                    )),
+                },
+            }
+        };
+        let (renamed, seq, deduped) = match outcome {
+            Ok(v) => v,
+            Err(reply) => return reply,
+        };
+        if deduped {
+            // 幂等成功：指针若还停在旧别名顺手同步新码
+            // （上次改名落盘成功、指针写失败的重试场景），
+            // 写失败不挡成功回（房间真值在注册表+落盘状态）
+            if let Some(raw) = &prev_pointer {
+                if let Ok(prev) = Parser::parse(raw) {
+                    if prev.get("code").and_then(|v| v.as_str())
+                        != Some(renamed.as_str())
+                    {
+                        let mut pairs = match prev {
+                            Json::Obj(pairs) => pairs,
+                            _ => Vec::new(),
+                        };
+                        pairs.retain(|(k, _)| k != "code");
+                        pairs.insert(
+                            0,
+                            ("code".into(), Json::Str(renamed.clone())),
+                        );
+                        let _ = store.kv_set(
+                            "team-room",
+                            &Json::Obj(pairs).to_line(),
+                        );
+                    }
+                }
+            }
+            return ok(vec![
+                ("code".into(), Json::Str(renamed)),
+                ("seq".into(), Json::Num(seq.to_string())),
+                ("deduped".into(), Json::Bool(true)),
+            ]);
+        }
+        // team-room 指针同步新码（其余字段原样保留：
+        // created/idempotencyKey 防重口径不变）；指针缺失/
+        // 损坏时按建房口径补一份
+        let pointer_pairs = match prev_pointer
+            .as_deref()
+            .and_then(|raw| Parser::parse(raw).ok())
+        {
+            Some(Json::Obj(mut pairs)) => {
+                pairs.retain(|(k, _)| k != "code");
+                pairs.insert(0, ("code".into(), Json::Str(renamed.clone())));
+                pairs
+            }
+            _ => vec![
+                ("code".into(), Json::Str(renamed.clone())),
+                ("role".into(), Json::Str("captain".into())),
+                ("created".into(), Json::Num(now.to_string())),
+            ],
+        };
+        let rollback = |store: &Store| {
+            let mut rooms = team_rooms().lock().unwrap_or_else(|e| e.into_inner());
+            *rooms = TeamRooms::new();
+            for (c, r) in prev_rooms {
+                rooms.restore(c, r);
+            }
+            drop(rooms);
+            match &prev_pointer {
+                Some(raw) => {
+                    let _ = store.kv_set("team-room", raw);
+                }
+                None => {
+                    let _ = store.kv_delete("team-room");
+                }
+            }
+        };
+        if store
+            .kv_set("team-room", &Json::Obj(pointer_pairs).to_line())
+            .is_err()
+            || !team_persist(store)
+        {
+            rollback(store);
+            return err_reason(
+                500,
+                "team_persist_failed",
+                "改名没存下（队长机本地数据库写入失败），房间码还是原来的，修好后重试",
+            );
+        }
+        ok(vec![
+            ("code".into(), Json::Str(renamed)),
+            ("seq".into(), Json::Num(seq.to_string())),
+            ("deduped".into(), Json::Bool(false)),
         ])
     })
 }
@@ -4360,6 +4655,11 @@ fn handle_team_join(req: &Json) -> Json {
     // team_left 不复活（0.4.19）
     let explicit_join = matches!(pick(req, &b, "explicitJoin"), Some(Json::Bool(true)));
     team_with_store(req, |store| {
+        // 自定义码规范化 + 改名别名 resolve：凭旧码加入
+        // 落到新房，响应 code 带当前码供成员更新本地记录
+        let presented_code = memchain_team::normalize_room_code(&code)
+            .unwrap_or_else(|| code.clone());
+        let code = team_resolve_code(&code);
         // 成员令牌：新成员 join 时队长机签发（只回一次、只存哈希）；
         // 已在名单内重连必须带对令牌，防凭邀请码冒充他人 memberId。
         // 旧房间无哈希时首次重连迁移签发。被踢黑名单直接拒。
@@ -4402,14 +4702,26 @@ fn handle_team_join(req: &Json) -> Json {
                             Some(new_hash)
                                 if team_take_rotation_nonce(
                                     &code, &member_id, &rotation_nonce)
-                                    && memchain_team::verify_token_rotation_proof(
+                                    && (memchain_team::verify_token_rotation_proof(
                                         &h,
                                         &rotation_nonce,
                                         &code,
                                         &member_id,
                                         new_hash,
                                         &rotation_proof,
-                                    ) =>
+                                    )
+                                        // 改名别名期内成员还按旧码算
+                                        // proof：旧码同样验（nonce 一次性
+                                        // + 新哈希绑定不变，不降安全）
+                                        || (presented_code != code
+                                            && memchain_team::verify_token_rotation_proof(
+                                                &h,
+                                                &rotation_nonce,
+                                                &presented_code,
+                                                &member_id,
+                                                new_hash,
+                                                &rotation_proof,
+                                            ))) =>
                             {
                                 rooms.set_token_hash(
                                     &code, &member_id, new_hash.clone());
@@ -4507,6 +4819,7 @@ fn handle_team_join(req: &Json) -> Json {
                     }
                 }
                 let mut pairs = vec![
+                    ("code".into(), Json::Str(code.clone())),
                     ("memberId".into(), Json::Str(member_id.clone())),
                     ("members".into(), Json::Arr(out.members.into_iter().map(Json::Str).collect())),
                     ("seq".into(), Json::Num(out.seq.to_string())),
@@ -4589,6 +4902,9 @@ fn handle_team_push(req: &Json) -> Json {
     };
     let remote = matches!(pick(req, &b, "teamRemote"), Some(Json::Bool(true)));
     team_with_store(req, |store| {
+        // 自定义码规范化 + 改名别名 resolve（同 join）：
+        // 凭旧码推送落到新房，响应 code 带当前码
+        let code = team_resolve_code(&code);
         // 恢复阻塞直接拒 push（0.4.17）：persist 必失败，
         // 先改内存再回 persisted=false 会让事件/副作用在
         // 内存生效、重启消失、成员重试还可能重复。报错
@@ -4774,6 +5090,7 @@ fn handle_team_push(req: &Json) -> Json {
                     );
                 }
                 ok(vec![
+                    ("code".into(), Json::Str(code.clone())),
                     ("seq".into(), Json::Num(seq.to_string())),
                     ("deduped".into(), Json::Bool(deduped)),
                     ("persisted".into(), Json::Bool(persisted)),
@@ -4803,6 +5120,10 @@ fn handle_team_pull(req: &Json) -> Json {
             Some(s) => s,
             None => return err("缺 dbPath（数据路由需要 sidecar 传数据库路径）"),
         };
+        // 自定义码规范化 + 改名别名 resolve（同 join）：
+        // 凭旧码拉取落到新房，响应 code 带当前码，成员
+        // 据此把本地记录更新到新码（别名过期前完成迁移）
+        let code = team_resolve_code(&code);
         // 远程 pull 必须带成员令牌（邀请码本身不再能拉全量事件/镜像）；
         // 队长本机 pull（loopback，sidecar 标 teamRemote=false）不验。
         let remote_pull = matches!(pick(req, &b, "teamRemote"), Some(Json::Bool(true)));
@@ -4891,6 +5212,7 @@ fn handle_team_pull(req: &Json) -> Json {
             })
             .collect();
         ok(vec![
+            ("code".into(), Json::Str(code.clone())),
             ("seq".into(), Json::Num(out.seq.to_string())),
             (
                 "members".into(),
@@ -6574,6 +6896,7 @@ fn handle_with_events(req: &Json, emit: &mut dyn FnMut(Json)) -> Json {
                         "auth.register",
                         "auth.login",
                         "team.create",
+                        "team.changeCode",
                         "team.join",
                         "team.push",
                         "team.pull",
@@ -6693,6 +7016,7 @@ fn handle_with_events(req: &Json, emit: &mut dyn FnMut(Json)) -> Json {
         "auth.register" => handle_auth_register(req),
         "auth.login" => handle_auth_login(req),
         "team.create" => handle_team_create(req),
+        "team.changeCode" => handle_team_change_code(req),
         "team.join" => handle_team_join(req),
         "team.push" => handle_team_push(req),
         "team.pull" => handle_team_pull(req),
@@ -9449,5 +9773,125 @@ mod tests {
         // 无 remoteIp 直调不限速（可信本机语义不变）
         let v = call(r#""op":"team.pull","code":"000000""#.into());
         assert_eq!(v.get("status"), Some(&Json::Num("404".into())));
+    }
+
+    #[test]
+    fn team_custom_code_create_change_alias_and_skill_scope() {
+        let _guard = DATA_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let root = TempDir::new("team-custom-code");
+        let db = root.0.join("memchain.db");
+        let mut db_json = String::new();
+        write_json_string(&db.to_string_lossy(), &mut db_json);
+        let call = |body: String| -> Json {
+            Parser::parse(&handle_line(&format!(
+                r#"{{"dbPath":{db_json},{body}}}"#
+            )))
+            .unwrap()
+        };
+        let status = |v: &Json| match v.get("status") {
+            Some(Json::Num(n)) => n.clone(),
+            Some(Json::Str(t)) => t.clone(),
+            _ => String::new(),
+        };
+
+        // 自定义码建房：小写规范化大写；非法 400 人话
+        let v = call(r#""op":"team.create","body":{"desiredCode":"-bad"}"#.into());
+        assert_eq!(status(&v), "400", "{v:?}");
+        let v = call(r#""op":"team.create","body":{"desiredCode":"team-2026"}"#.into());
+        assert!(is_ok(&v), "{v:?}");
+        assert_eq!(v.get("code").unwrap().as_str().unwrap(), "TEAM-2026");
+        // desiredCode 与现房相同回现房（不建新房、成员不孤儿）
+        let v = call(r#""op":"team.join","body":{"code":"team-2026","memberId":"m1"}"#.into());
+        assert!(is_ok(&v), "{v:?}");
+        assert_eq!(v.get("code").unwrap().as_str().unwrap(), "TEAM-2026");
+        let m1_token = v.get("memberToken").unwrap().as_str().unwrap().to_string();
+        let v = call(r#""op":"team.create","body":{"desiredCode":"TEAM-2026","force":true}"#.into());
+        assert!(is_ok(&v), "{v:?}");
+        assert_eq!(v.get("reused"), Some(&Json::Bool(true)));
+        let v = call(r#""op":"team.pull","body":{"code":"TEAM-2026","since":0}"#.into());
+        assert_eq!(v.get("members").unwrap().as_arr().unwrap().len(), 1, "回现房成员还在");
+
+        // 占用：desiredCode 撞现房以外的占用走改名占用判定
+        // （现房相同已回现房，这里验 changeCode 占用与非法）
+        let v = call(r#""op":"team.changeCode","body":{"code":"TEAM-2026","newCode":"x"}"#.into());
+        assert_eq!(status(&v), "400", "{v:?}");
+        let v = call(r#""op":"team.changeCode","body":{"code":"GHOST-1","newCode":"ROOM-2"}"#.into());
+        assert_eq!(status(&v), "404", "{v:?}");
+
+        // 改名：返回新码，room-code 事件入日志，指针同步
+        let v = call(r#""op":"team.changeCode","body":{"code":"team-2026","newCode":"room-2"}"#.into());
+        assert!(is_ok(&v), "{v:?}");
+        assert_eq!(v.get("code").unwrap().as_str().unwrap(), "ROOM-2");
+        assert_eq!(v.get("deduped"), Some(&Json::Bool(false)));
+        // 幂等重试：带旧码改到同一新码成功不刷事件
+        let seq_after_rename = v.get("seq").unwrap().clone();
+        let v = call(r#""op":"team.changeCode","body":{"code":"TEAM-2026","newCode":"ROOM-2"}"#.into());
+        assert!(is_ok(&v), "{v:?}");
+        assert_eq!(v.get("deduped"), Some(&Json::Bool(true)));
+        assert_eq!(v.get("seq").unwrap(), &seq_after_rename);
+
+        // 别名期内凭旧码 pull/push/join 全落新房，响应带新码
+        let v = call(format!(
+            r#""op":"team.pull","body":{{"code":"TEAM-2026","since":0,"teamRemote":true,"memberId":"m1","memberToken":"{m1_token}"}}"#
+        ));
+        assert!(is_ok(&v), "{v:?}");
+        assert_eq!(v.get("code").unwrap().as_str().unwrap(), "ROOM-2");
+        let events = v.get("events").unwrap().as_arr().unwrap();
+        let rename_ev = events
+            .iter()
+            .find(|e| e.get("type").and_then(|t| t.as_str()) == Some("room-code"))
+            .expect("room-code 事件在日志里");
+        assert_eq!(
+            rename_ev.get("payload").unwrap().get("code").unwrap().as_str().unwrap(),
+            "ROOM-2"
+        );
+        assert_eq!(
+            rename_ev.get("memberId").unwrap().as_str().unwrap(),
+            "captain"
+        );
+        let v = call(format!(
+            r#""op":"team.push","body":{{"code":"team-2026","type":"chat","memberId":"m1","teamRemote":true,"memberToken":"{m1_token}","payload":{{"id":"c1","text":"旧码推送"}}}}"#
+        ));
+        assert!(is_ok(&v), "{v:?}");
+        assert_eq!(v.get("code").unwrap().as_str().unwrap(), "ROOM-2");
+        let v = call(format!(
+            r#""op":"team.join","body":{{"code":"TEAM-2026","memberId":"m1","memberToken":"{m1_token}"}}"#
+        ));
+        assert!(is_ok(&v), "{v:?}");
+        assert_eq!(v.get("code").unwrap().as_str().unwrap(), "ROOM-2");
+        assert_eq!(v.get("reconnected"), Some(&Json::Bool(true)));
+
+        // 别名占用：改名后 desiredCode 撞旧别名 409（现房
+        // 是 ROOM-2，TEAM-2026 在别名期内不可复用建房）
+        let v = call(r#""op":"team.create","body":{"desiredCode":"TEAM-2026"}"#.into());
+        // desired 正是现房别名：回现房口径优先（见 create）
+        assert!(is_ok(&v), "{v:?}");
+        assert_eq!(v.get("code").unwrap().as_str().unwrap(), "ROOM-2");
+
+        // skill-scope/room-code 远程成员推被拒，本地队长可推
+        let v = call(format!(
+            r#""op":"team.push","body":{{"code":"ROOM-2","type":"skill-scope","memberId":"m1","teamRemote":true,"memberToken":"{m1_token}","payload":{{"scope":[]}}}}"#
+        ));
+        assert_eq!(status(&v), "403", "{v:?}");
+        let v = call(format!(
+            r#""op":"team.push","body":{{"code":"ROOM-2","type":"room-code","memberId":"m1","teamRemote":true,"memberToken":"{m1_token}","payload":{{"code":"EVIL-1"}}}}"#
+        ));
+        assert_eq!(status(&v), "403", "{v:?}");
+        let v = call(r#""op":"team.push","body":{"code":"ROOM-2","type":"skill-scope","memberId":"captain","payload":{"scope":["s1"]}}"#.into());
+        assert!(is_ok(&v), "{v:?}");
+        // 本地 skill-scope 超 64KB 拒
+        let big = "x".repeat(70_000);
+        let v = call(format!(
+            r#""op":"team.push","body":{{"code":"ROOM-2","type":"skill-scope","memberId":"captain","payload":{{"scope":["{big}"]}}}}"#
+        ));
+        assert_eq!(status(&v), "403", "超 64KB skill-scope 拒");
+
+        // 落盘含 prevCode/prevUntil + team-room 指针已同步新码
+        let store = Store::open(&db).unwrap();
+        let state = store.kv_get("team-rooms-state").unwrap().unwrap();
+        assert!(state.contains(r#""prevCode":"TEAM-2026""#), "别名落盘");
+        assert!(state.contains(r#""prevUntil":"#));
+        let pointer = store.kv_get("team-room").unwrap().unwrap();
+        assert!(pointer.contains(r#""code":"ROOM-2""#), "指针同步新码: {pointer}");
     }
 }

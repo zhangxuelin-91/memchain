@@ -576,8 +576,9 @@ pub fn send_invite_verified(
     let peer = crate::normalize_captain_url(peer_url)
         .filter(|u| crate::is_lan_url(u))
         .ok_or_else(|| RemoteError::new(400, "好友地址不对（应为局域网地址）"))?;
-    // 本地先校验一遍邀请本体，坏码/公网队长地址不发出去
-    crate::validate_invite(from_name, captain_url, code, "", 0)
+    // 本地先校验一遍邀请本体，坏码/公网队长地址不发出去；
+    // 自定义码发规范形（大写），对方收件箱与 join 同口径
+    let invite = crate::validate_invite(from_name, captain_url, code, "", 0)
         .map_err(|hint| RemoteError::new(400, hint))?;
     if !expected_peer_id.trim().is_empty()
         && !verify_peer_identity(&peer, expected_peer_id.trim())?
@@ -590,7 +591,7 @@ pub fn send_invite_verified(
     let body = json!({
         "fromName": from_name,
         "captainUrl": captain_url,
-        "code": code,
+        "code": invite.code,
     });
     let mut resp = client()?
         .post(format!("{peer}/api/team/invite"))

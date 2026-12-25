@@ -740,7 +740,7 @@ export default function ChatView({ messages, sessionId = null, busy, ctx, typing
           {/* 进度头光影（参照图）：蓝色光束 + 白芯蓝环亮点，锚在总占用末端 */}
           {((ctx?.l1 ?? 0) + (ctx?.l2 ?? 0) + (ctx?.l3 ?? 0)) > 0 && (
             <i className="ctx-head" style={{
-              left: `max(7px,min(calc(100% - 7px),${pct((ctx?.l1 ?? 0) + (ctx?.l2 ?? 0) + (ctx?.l3 ?? 0))}))`,
+              left: `max(16px,min(calc(100% - 16px),${pct((ctx?.l1 ?? 0) + (ctx?.l2 ?? 0) + (ctx?.l3 ?? 0))}))`,
               ['--p' as string]: Math.max(0, Math.min(1,
                 (ctx?.l1 ?? 0) + (ctx?.l2 ?? 0) + (ctx?.l3 ?? 0))) * 100,
             } as React.CSSProperties} />

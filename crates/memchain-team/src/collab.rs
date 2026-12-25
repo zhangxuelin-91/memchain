@@ -37,11 +37,20 @@ pub const REMOTE_KINDS: [&str; 8] = [
     "ready",
     "leave",
 ];
-/// 队长专属类型：远程一律拒绝（防成员伪造分派/镜像/转让）。
-pub const CAPTAIN_KINDS: [&str; 10] = [
+/// 队长专属类型：远程一律拒绝（防成员伪造分派/镜像/转让/
+/// 技能作用域/改房间码）。skill-scope 是队长给对话定的
+/// Skill/MCP 作用域，room-code 是改名通知（真值走
+/// team.changeCode 落事件），成员伪造任一都会把全队带偏。
+pub const CAPTAIN_KINDS: [&str; 12] = [
     "snapshot", "task", "transfer", "dissolve", "reopen",
     "takeover", "reassign", "kick", "unban", "announce",
+    "skill-scope", "room-code",
 ];
+/// skill-scope / room-code 本地 payload 上限（序列化字节）：
+/// 作用域本体是对话 id + skill 名单、改名通知只有新码，
+/// 64KB 已很宽裕；远程已被 CAPTAIN_KINDS 拒，这里防队长
+/// 本机误推 MB 级作用域灌爆房间日志与每次全量落盘。
+pub const CAPTAIN_SCOPE_EVENT_MAX_BYTES: usize = 65_536;
 /// 五排上限：队长 + 最多 4 名队员。
 pub const MAX_TEAM_MEMBERS: usize = 4;
 /// memberId 上限（字符）：本机生成约 20 字符，128 已很宽裕；
@@ -124,6 +133,14 @@ pub fn authorize_push(
         )
         || kind == "profile")
         && payload_bytes > SMALL_EVENT_MAX_BYTES
+    {
+        return Err(format!("{kind} 事件内容太大，已拒绝"));
+    }
+    // skill-scope/room-code：远程已在上面按队长专属拒绝，
+    // 本地队长推也要卡 64KB（同小事件防灌爆口径放宽一档，
+    // 作用域名单比资料/公告长）。
+    if matches!(kind, "skill-scope" | "room-code")
+        && payload_bytes > CAPTAIN_SCOPE_EVENT_MAX_BYTES
     {
         return Err(format!("{kind} 事件内容太大，已拒绝"));
     }
@@ -650,11 +667,14 @@ pub fn reduce_events(events: &[CollabEvent]) -> CollabState {
             "transfer-accept" => {
                 let from = pstr(p, "fromMemberId");
                 let url = pstr(p, "captainUrl");
-                let code = pstr(p, "code");
+                // 自定义码大小写不敏感：规范化后存，全队按
+                // 规范形迁移（旧 6 位数字不受影响）
+                let code = crate::normalize_room_code(&pstr(p, "code"))
+                    .unwrap_or_default();
                 // 必须是被指名接任者本人广播新房间地址，防冒名迁移全队。
                 // 地址/邀请码按加入口径校验并规范化：全队会
                 // 自动切到这个地址，畸形 url（带路径/非
-                // http）或非 6 位码会把全队带进连不上的房间
+                // http）或非法房间码会把全队带进连不上的房间
                 // 且旧房间已转让、无路可退。
                 let designated = st
                     .pending_transfer
@@ -749,6 +769,24 @@ mod tests {
         assert!(authorize_push("reassign", true, true, "m1", 30, None).is_err());
         assert!(authorize_push("unban", true, true, "m1", 30, None).is_err());
         assert!(authorize_push("kick", true, true, "m1", 30, None).is_err());
+        // skill-scope/room-code 队长专属：远程成员推一律拒，
+        // 本地队长推放行但 payload 卡 64KB 防灌爆
+        assert!(authorize_push("skill-scope", true, true, "m1", 30, None).is_err());
+        assert!(authorize_push("room-code", true, true, "m1", 30, None).is_err());
+        assert!(authorize_push("skill-scope", false, false, "captain", 30, None).is_ok());
+        assert!(authorize_push("room-code", false, false, "captain", 30, None).is_ok());
+        assert!(authorize_push(
+            "skill-scope", false, false, "captain",
+            CAPTAIN_SCOPE_EVENT_MAX_BYTES, None
+        ).is_ok());
+        assert!(authorize_push(
+            "skill-scope", false, false, "captain",
+            CAPTAIN_SCOPE_EVENT_MAX_BYTES + 1, None
+        ).is_err());
+        assert!(authorize_push(
+            "room-code", false, false, "captain",
+            CAPTAIN_SCOPE_EVENT_MAX_BYTES + 1, None
+        ).is_err());
         assert!(authorize_push("chat", true, true, "captain", 30, Some(5)).is_err());
         // 带空白的队长标识同样拒（归约按 trim 认人）
         assert!(authorize_push("chat", true, true, " captain", 30, Some(5)).is_err());
@@ -1135,7 +1173,7 @@ mod tests {
             ev(8, "transfer", "captain", json!({"toMemberId":"ghost"})),
             ev(9, "transfer", "captain", json!({"toMemberId":"captain"})),
             ev(10, "transfer", "captain", json!({"toMemberId":"m1"})),
-            // 接任广播地址畸形/邀请码非 6 位：不迁移全队
+            // 接任广播地址畸形/房间码非法：不迁移全队
             ev(11, "transfer-accept", "m1", json!({"fromMemberId":"m1","captainUrl":"ftp://x","code":"654321"})),
             ev(12, "transfer-accept", "m1", json!({"fromMemberId":"m1","captainUrl":"http://192.168.1.8:17890","code":"123"})),
         ];

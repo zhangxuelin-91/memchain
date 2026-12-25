@@ -1,11 +1,11 @@
 {
-  "version": "0.4.21",
-  "packageUrl": "package-0.4.21.json",
-  "sha256": "dff9986d8a5263ed8ef91bc875d25bb55907a965a9aef2ff8740f365485205fe",
-  "notes": "SLC光束蓝色不切+参考图液态玻璃质感全组件",
+  "version": "0.4.22",
+  "packageUrl": "package-0.4.22.json",
+  "sha256": "98a3fbac7a39cf914681e9ae90825a0fdacedf2c0675fcb87a7d47575c5c6ef2",
+  "notes": "团队重构房间码找房右划邀请上帝视角+光束重做（含core需装新版）",
   "installer": {
-    "version": "0.4.19",
-    "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.4.19/MemChain_0.4.19_x64-setup.exe",
-    "notes": "0.4.19 团队记忆（含core需装新版）"
+    "version": "0.4.22",
+    "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.4.22/MemChain_0.4.22_x64-setup.exe",
+    "notes": "0.4.22 团队重构+光束（含core需装新版）"
   }
 }

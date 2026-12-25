@@ -7,7 +7,7 @@
 //! 这里，core 路由只做形状转发，口径可单测。
 
 use crate::lan::{is_private_ipv4, normalize_captain_url};
-use crate::{is_valid_code, sanitize_name};
+use crate::{normalize_room_code, sanitize_name};
 
 /// 邀请有效期：5 分钟。队长发完好友没及时看就过期重发，
 /// 不让旧邀请在收件箱里躺到房间早已解散还被点开。
@@ -101,10 +101,10 @@ pub fn validate_invite(
     source_ip: &str,
     now: i64,
 ) -> Result<TeamInvite, String> {
-    let code = code.trim();
-    if !is_valid_code(code) {
-        return Err("邀请里的房间码不对（应为 6 位数字）".into());
-    }
+    // 自定义房间码直邀可用：规范化大写后存，接受方凭
+    // 规范形 join（旧 6 位数字不受影响）
+    let code = normalize_room_code(code)
+        .ok_or("邀请里的房间码不对（4-12 位字母、数字或连字符）")?;
     let captain_url = normalize_captain_url(captain_url)
         .filter(|u| is_lan_url(u))
         .ok_or("邀请里的队长机地址不对（应为局域网地址）")?;
@@ -120,10 +120,10 @@ pub fn validate_invite(
     let host_mismatch =
         !source_ip.is_empty() && url_host(&captain_url) != source_ip;
     Ok(TeamInvite {
-        id: invite_id(&captain_url, code),
+        id: invite_id(&captain_url, &code),
         from_name,
         captain_url,
-        code: code.to_string(),
+        code,
         at: now,
         expires_at: now + INVITE_TTL_MS,
         source_ip,
@@ -260,7 +260,11 @@ mod tests {
         assert!(validate_invite("x", "http://8.8.8.8:17890", "123456", "", 0).is_err());
         assert!(validate_invite("x", "https://example.com", "123456", "", 0).is_err());
         assert!(validate_invite("x", "192.168.1.8", "123", "", 0).is_err());
-        assert!(validate_invite("x", "192.168.1.8", "012345", "", 0).is_err());
+        assert!(validate_invite("x", "192.168.1.8", "-team1", "", 0).is_err());
+        assert!(validate_invite("x", "192.168.1.8", "team 1", "", 0).is_err());
+        // 自定义房间码直邀：小写输入规范化大写存
+        assert_eq!(invite("甲", "192.168.1.8", "team-2026", 0).code, "TEAM-2026");
+        assert_eq!(invite("甲", "192.168.1.8", "012345", 0).code, "012345");
         // 回环/链路本地/.local 放行（同机双实例、直连、mDNS 名）
         assert!(is_lan_url("http://127.0.0.1:17890"));
         assert!(is_lan_url("http://169.254.1.2:17890"));

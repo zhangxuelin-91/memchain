@@ -1,0 +1,24 @@
+// 0.4.22 团队重构契约：房间码可改/找房/右划邀请/头像菜单/deco三视图/skill作用域/备注/用量
+import { readFileSync } from 'node:fs';
+const R = (p) => readFileSync(new URL('../' + p, import.meta.url), 'utf8');
+const panel = R('app/src/components/TeamPanel.tsx');
+const api = R('app/src/lib/api.ts');
+const collab = R('app/src/lib/teamCollab.ts');
+const css = R('app/src/styles/panels.css');
+const sidecar = R('sidecar/server.mjs');
+let pass = 0, fail = 0;
+const ok = (n, c) => { c ? pass++ : (fail++, console.log('FAIL', n)); };
+ok('api改码', api.includes('/api/team/change-code'));
+ok('api自定义建房', api.includes('desiredCode'));
+ok('roomHash', api.includes('roomHash') && panel.includes('roomHash'));
+ok('找房入口', panel.includes('查找并加入'));
+ok('添加队员抽屉', panel.includes('添加队员') && css.includes('team-drawer'));
+ok('历史队员', panel.includes('memchain-team-history'));
+ok('头像右击', panel.includes('onContextMenu'));
+ok('备注', panel.includes('memchain-team-remarks'));
+ok('skill作用域事件', panel.includes('skill-scope') && collab.includes('skillScopes'));
+ok('deco三视图', panel.includes('上帝视角') && panel.includes('协作信息') && panel.includes('主页组队'));
+ok('用量心跳', panel.includes('usage') && collab.includes('usage'));
+ok('sidecar改码路由', sidecar.includes('/api/team/change-code'));
+console.log(`team-refactor-0422 ${pass}/${pass + fail}`);
+process.exit(fail ? 1 : 0);

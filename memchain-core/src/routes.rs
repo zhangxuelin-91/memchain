@@ -3599,6 +3599,41 @@ pub(crate) fn start_team_discovery() {
 /// name,address,port,version,lastSeen}], self:{id,address,
 /// port}, hint}，lastSeen 为 Unix 毫秒；hint 非空表示发现
 /// 不可用（被关掉/端口被占），peers 空+hint 空=附近暂无好友。
+/// 本机当前队长房间码指纹：kv team-room 指针的 code
+/// 规范化后算 room_code_hash；指针缺失/码非法回 None。
+/// 指针在队长退出删房后仍留着，故再核 team-rooms-state
+/// 里确有此房（现码键或改名别名 prevCode）才认有房；
+/// 状态键缺失（从未落盘/旧版）时只认指针，不误清真房。
+/// 状态原文只做子串查找不全量 parse（快照可达 MB 级，
+/// discover 是周期调用；码只含大写字母/数字/连字符，
+/// JSON 键形 `"CODE":{` 与别名形 `"prevCode":"CODE"`
+/// 不会被转义改写，误命中只影响信标指纹不进任何判定）。
+fn team_current_room_hash(req: &Json) -> Option<String> {
+    let found = with_store(req, |store| {
+        let pointer = store.kv_get("team-room").ok().flatten();
+        let state = store.kv_get("team-rooms-state").ok().flatten();
+        Json::Arr(vec![
+            pointer.map(s).unwrap_or(Json::Null),
+            state.map(s).unwrap_or(Json::Null),
+        ])
+    });
+    let Json::Arr(pair) = found else { return None };
+    let raw = pair.first().and_then(|v| v.as_str())?;
+    let code = Parser::parse(raw)
+        .ok()?
+        .get("code")
+        .and_then(|v| v.as_str())
+        .and_then(memchain_team::normalize_room_code)?;
+    if let Some(state) = pair.get(1).and_then(|v| v.as_str()) {
+        let as_room_key = format!("\"{code}\":{{");
+        let as_alias = format!("\"prevCode\":\"{code}\"");
+        if !state.contains(&as_room_key) && !state.contains(&as_alias) {
+            return None;
+        }
+    }
+    Some(memchain_team::room_code_hash(&code))
+}
+
 pub(crate) fn handle_team_discover(req: &Json) -> Json {
     let b = body_of(req);
     if discovery_disabled_by_env() {
@@ -3686,6 +3721,14 @@ pub(crate) fn handle_team_discover(req: &Json) -> Json {
         directed,
         self_address,
     );
+    // 找房间：本机有队长房间时信标带房间码指纹 roomHash
+    // （规范形码 sha256 前 16 位，不广播码原文），找房者
+    // 本地算同式比对 peers 的 roomHash 定位队长机。当前码
+    // 读 kv team-room 指针；无指针/码非法/房间状态里已无
+    // 此房（队长退出删房后指针还留着）都清掉指纹，信标
+    // 不再宣称有房。多 core 通道进程各一份发现服务，
+    // discover 请求所在进程设置即可。
+    service.set_room_hash(team_current_room_hash(req));
     let snap = service.snapshot(memchain_storage::now_ms().max(0) as u64);
     http_ok(vec![
         (
@@ -3700,6 +3743,15 @@ pub(crate) fn handle_team_discover(req: &Json) -> Json {
                             ("address".into(), s(p.address.clone())),
                             ("port".into(), n(i64::from(p.port))),
                             ("version".into(), s(p.version.clone())),
+                            // 房间码指纹（无房/旧版 peer 为 null，
+                            // 找房间时不参与匹配）
+                            (
+                                "roomHash".into(),
+                                match &p.room_hash {
+                                    Some(hash) => s(hash.clone()),
+                                    None => Json::Null,
+                                },
+                            ),
                             ("lastSeen".into(), n(p.last_seen_ms as i64)),
                         ])
                     })
@@ -3913,7 +3965,11 @@ pub(crate) fn handle_team_sync_from(req: &Json) -> Json {
     if captain_url.is_empty() {
         return http_err(500, "缺队长机地址");
     }
-    let code = pick_str_or_empty(req, &b, "code");
+    // 自定义码规范化大写：本机记录/队长机查房同口径
+    let code = memchain_team::normalize_room_code(
+        &pick_str_or_empty(req, &b, "code"),
+    )
+    .unwrap_or_else(|| pick_str_or_empty(req, &b, "code"));
     let since = js_number_text(b.get("since"));
     match memchain_team::remote::sync_from(&captain_url, &code, &since) {
         Ok(d) => with_store(req, |store| {
@@ -3950,7 +4006,7 @@ pub(crate) fn handle_team_sync_from(req: &Json) -> Json {
                 }
             }
             let mut pairs = vec![];
-            for k in ["seq", "events", "members", "truncated"] {
+            for k in ["code", "seq", "events", "members", "truncated"] {
                 if let Some(v) = d.get(k) {
                     pairs.push((k.to_string(), value_to_json(v)));
                 }
@@ -3968,7 +4024,12 @@ pub(crate) fn handle_team_mirror(req: &Json) -> Json {
     let base = pick_str_or_empty(req, &b, "captainUrl")
         .trim_end_matches('/')
         .to_string();
-    let code = pick_str_or_empty(req, &b, "code");
+    // 自定义码规范化大写：令牌 kv 键与队长机查房同口径，
+    // 改名后前端更新到新码时令牌格不因大小写分叉
+    let code = memchain_team::normalize_room_code(
+        &pick_str_or_empty(req, &b, "code"),
+    )
+    .unwrap_or_else(|| pick_str_or_empty(req, &b, "code"));
     let lower = base.to_lowercase();
     if !(lower.starts_with("http://") || lower.starts_with("https://"))
         || base.len() <= "https://".len() - 1
@@ -4036,7 +4097,9 @@ pub(crate) fn handle_team_mirror(req: &Json) -> Json {
                 }
             }
             let mut pairs = vec![];
-            for k in ["seq", "events", "members", "memberId", "truncated", "banned"] {
+            // code 是队长机当前码（改名别名期内凭旧码同步
+            // 也回新码），前端据此更新本地记录
+            for k in ["code", "seq", "events", "members", "memberId", "truncated", "banned"] {
                 if let Some(v) = d.get(k) {
                     pairs.push((k.to_string(), value_to_json(v)));
                 }
@@ -4055,7 +4118,10 @@ pub(crate) fn handle_team_push_remote(req: &Json) -> Json {
     let base = pick_str_or_empty(req, &b, "captainUrl")
         .trim_end_matches('/')
         .to_string();
-    let code = pick_str_or_empty(req, &b, "code");
+    let code = memchain_team::normalize_room_code(
+        &pick_str_or_empty(req, &b, "code"),
+    )
+    .unwrap_or_else(|| pick_str_or_empty(req, &b, "code"));
     let member_id = pick_str_or_empty(req, &b, "memberId");
     let kind = pick_str_or_empty(req, &b, "type");
     let lower = base.to_lowercase();
@@ -4100,7 +4166,7 @@ pub(crate) fn handle_team_push_remote(req: &Json) -> Json {
             // persisted 透传（0.4.12）：false 时 api 抛错
             // 重试，不把没落盘的事件当已发送
             let mut pairs = vec![];
-            for k in ["seq", "deduped", "persisted"] {
+            for k in ["code", "seq", "deduped", "persisted"] {
                 if let Some(v) = d.get(k) {
                     pairs.push((k.to_string(), value_to_json(v)));
                 }
@@ -4214,7 +4280,11 @@ pub(crate) fn handle_team_invite_send(req: &Json) -> Json {
         &pick_str_or_empty(req, &b, "toUrl"),
         &pick_str_or_empty(req, &b, "fromName"),
         &pick_str_or_empty(req, &b, "captainUrl"),
-        &pick_str_or_empty(req, &b, "code"),
+        // 自定义码规范化大写再直邀（remote 内亦规范化兜底）
+        &memchain_team::normalize_room_code(
+            &pick_str_or_empty(req, &b, "code"),
+        )
+        .unwrap_or_else(|| pick_str_or_empty(req, &b, "code")),
         &pick_str_or_empty(req, &b, "expectedPeerId"),
     ) {
         Ok(d) => http_ok(vec![(

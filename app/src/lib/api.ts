@@ -10,7 +10,7 @@ import type {
   TaskFire, TaskItem, TeamDiscoverPeer, TeamEvent, TeamInvite,
 } from './types';
 import { scrubVerbatimText } from './paths';
-import { normalizeCaptainUrl } from './teamCollab';
+import { isValidTeamCode, normalizeCaptainUrl, normalizeTeamCode } from './teamCollab';
 
 export class ApiError extends Error {
   status: number;
@@ -1449,6 +1449,8 @@ export async function teamDiscover(name = ''): Promise<{
     const peer: TeamDiscoverPeer = {
       id, name: str(r.name).trim() || address || id,
       address, port, version: str(r.version).trim(), lastSeen,
+      // 房间码指纹（sha256 前 16 hex）：只填码查找加入比对用
+      roomHash: str(r.roomHash).trim().toLowerCase() || undefined,
     };
     const key = id || `${address}:${port}`;
     const prev = byKey.get(key);
@@ -1488,11 +1490,12 @@ export async function teamInvites(): Promise<TeamInvite[]> {
     .filter((x): x is Row => !!x && typeof x === 'object')
     .map((r) => ({
       id: str(r.id), fromName: str(r.fromName) || '队友',
-      captainUrl: str(r.captainUrl), code: str(r.code),
+      captainUrl: str(r.captainUrl),
+      code: normalizeTeamCode(str(r.code)),
       at: num(r.at), expiresAt: num(r.expiresAt),
       hostMismatch: r.hostMismatch === true,
     }))
-    .filter((i) => i.id && i.captainUrl && /^\d{6}$/.test(i.code));
+    .filter((i) => i.id && i.captainUrl && isValidTeamCode(i.code));
 }
 
 export async function teamInviteDismiss(id: string): Promise<void> {
@@ -1508,16 +1511,45 @@ export async function teamPingFriend(address: string): Promise<boolean> {
   return d.online === true;
 }
 
-export async function teamCreate(): Promise<{ code: string; hint: string }> {
+export async function teamCreate(
+  desiredCode?: string,
+): Promise<{ code: string; hint: string }> {
+  // 自定义房间码（可选，4-12 位字母数字连字符大写）；
+  // 不填后端随机生成。填错本机先拦，不拿坏码去建房。
+  const desired = desiredCode ? normalizeTeamCode(desiredCode) : '';
+  if (desired && !isValidTeamCode(desired)) {
+    throw new ApiError(
+      '自定义房间码要 4-12 位字母、数字或连字符（如 TEAM-01）', 400);
+  }
   // 双击建房只建一间：在途重复调用返回同一结果
-  return dedupeInflight('team-create', async () => {
-    const d = await post<{ code: string; hint?: string }>('/api/team/create', {});
-    return { code: str(d.code), hint: str(d.hint) };
+  return dedupeInflight(`team-create:${desired}`, async () => {
+    const d = await post<{ code: string; hint?: string }>(
+      '/api/team/create', desired ? { desiredCode: desired } : {});
+    return { code: normalizeTeamCode(str(d.code)), hint: str(d.hint) };
   });
+}
+
+/** 队长改房间码：旧码别名保留 10 分钟，队员经 room-code
+ * 事件/pull.code 自动迁移，不掉线。回当前（新）码。 */
+export async function teamChangeCode(
+  code: string, newCode: string,
+): Promise<{ code: string }> {
+  const next = normalizeTeamCode(newCode);
+  if (!isValidTeamCode(next)) {
+    throw new ApiError(
+      '新房间码要 4-12 位字母、数字或连字符（如 TEAM-01）', 400);
+  }
+  const d = await post<{ code?: string }>('/api/team/change-code', {
+    code: normalizeTeamCode(code), newCode: next,
+  });
+  return { code: normalizeTeamCode(str(d.code)) || next };
 }
 
 export interface TeamPull {
   seq: number; members: string[];
+  /** 房间当前码（队长改码后与请求用的旧码不同）：成员据此
+   * 自动迁移 s.team.code。旧核心缺席。 */
+  code?: string;
   /** 被队长移出名单（队长 unban 入口；旧核心/缓存直回
    * 可能缺席，缺席时界面沿用上次名单不清空） */
   banned?: string[];
@@ -1538,6 +1570,7 @@ export async function teamPull(
   );
   return {
     seq: num(d.seq), members: (d.members ?? []).map(str),
+    code: d.code ? normalizeTeamCode(str(d.code)) : undefined,
     banned: Array.isArray(d.banned) ? d.banned.map(str) : undefined,
     events: d.events ?? [], truncated: !!d.truncated,
   };
@@ -1556,7 +1589,12 @@ export async function teamSyncFrom(args: {
     captainUrl: mustCaptainUrl(args.captainUrl),
     code: args.code.trim(), since: args.since ?? 0,
   });
-  return { seq: num(d.seq), members: (d.members ?? []).map(str), events: d.events ?? [] };
+  return {
+    seq: num(d.seq), members: (d.members ?? []).map(str),
+    code: d.code ? normalizeTeamCode(str(d.code)) : undefined,
+    banned: Array.isArray(d.banned) ? d.banned.map(str) : undefined,
+    events: d.events ?? [], truncated: !!d.truncated,
+  };
 }
 
 // ---------- 多智能体协同 ----------
@@ -1993,6 +2031,7 @@ export async function teamMirror(args: {
   }, wait + 20_000);
   return {
     seq: num(d.seq), members: (d.members ?? []).map(str),
+    code: d.code ? normalizeTeamCode(str(d.code)) : undefined,
     banned: Array.isArray(d.banned) ? d.banned.map(str) : undefined,
     events: d.events ?? [], truncated: !!d.truncated,
   };
