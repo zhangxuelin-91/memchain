@@ -1,0 +1,24 @@
+// 0.4.18 契约：去组件外围模糊矩形，磨砂做回组件本体（Avery 截图）
+import {readFileSync} from 'node:fs';
+const read=p=>readFileSync(new URL('../'+p,import.meta.url),'utf8');
+let pass=0,fail=0;
+const check=(n,c)=>{if(c){pass++;console.log('ok',n)}else{fail++;console.log('FAIL',n)}};
+const glass=read('app/src/styles/glass.css');
+const sec=glass.slice(glass.lastIndexOf('0.4.18 去组件外围模糊矩形'));
+check('0.4.18段在文件尾部生效区',sec.length>800&&glass.indexOf('0.4.18 去组件外围')>glass.indexOf('#center::before{content:""'));
+check('外围垫带全删 center/right/页头',sec.includes('#center::before,#center::after,#right::before')&&sec.includes('.plug-head::before,.team-page-head::before')&&sec.includes('content:none!important'));
+check('SLC/输入/页签/页头本体半透54→40',sec.includes('.ctxbar,.composer .box')&&sec.includes('var(--panel) 54%')&&sec.includes('var(--panel) 40%'));
+check('本体高斯模糊40px饱和2',sec.includes('backdrop-filter:blur(40px) saturate(2)'));
+check('噪点颗粒+镜面高光在本体',sec.includes('feTurbulence')&&sec.includes('inset 0 1px 0 var(--glass-hi)'));
+check('暗色本体60→46',sec.includes('var(--panel) 60%')&&sec.includes('var(--panel) 46%'));
+check('流mask短渐隐内容从组件下过',sec.includes('#stream{')&&sec.includes('#000 26px')&&!sec.includes('#000 104px'));
+check('无backdrop/reduced兜底实底',sec.includes('@supports not')&&sec.includes('prefers-reduced-transparency'));
+const vers=['package.json','app/package.json','src-tauri/tauri.conf.json'].map(f=>JSON.parse(read(f)).version);
+check('版本号统一0.4.18',vers.every(v=>v==='0.4.18')&&read('src-tauri/Cargo.toml').includes('version = "0.4.18"')&&read('sidecar/server.mjs').includes("const VERSION = '0.4.18'"));
+check('左栏袋口带删',sec.includes('.left-panel .scroll::before,.left-panel .scroll::after'));
+check('全部浮动组件本体磨砂',sec.includes('header,#right,.goalbar')&&sec.includes('.ctxmenu'));
+check('光束不裁 overflow visible',sec.includes('#center,.ctxbar,.ctxbar .track{overflow:visible!important}'));
+check('光束去container包含',sec.includes('container-type:normal'));
+check('光束固定长束120起',sec.includes('max(120px')&&sec.includes('height:64px'));
+console.log(`\n${pass}/${pass+fail} passed`);
+process.exit(fail?1:0);

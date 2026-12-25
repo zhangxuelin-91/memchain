@@ -1,8 +1,8 @@
 {
-  "version": "0.4.17",
-  "packageUrl": "package-0.4.17.json",
-  "sha256": "fff34dd6ffcb01af98e2535f25b21af75d86f8c4ab7436f922dbe5758beef53c",
-  "notes": "0.4.17 团队回滚轮换记忆主体预览身份",
+  "version": "0.4.18",
+  "packageUrl": "package-0.4.18.json",
+  "sha256": "853f31d3f6b2d9cb5350fb6be88e02e2e2b41315d8154d8331dd4d73579a0aa4",
+  "notes": "去组件外围模糊矩形，磨砂做回本体，手电筒光束不裁",
   "installer": {
     "version": "0.4.17",
     "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.4.17/MemChain_0.4.17_x64-setup.exe",

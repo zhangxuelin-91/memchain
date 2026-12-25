@@ -1935,3 +1935,146 @@ html[data-theme="dark"] body{background:
       color-mix(in srgb,var(--panel) 94%,transparent));
     -webkit-backdrop-filter:none;backdrop-filter:none}
 }
+
+/* ---------- 0.4.18 去组件外围模糊矩形，磨砂做回组件本体（Avery 截图） ----------
+ * 根因：0.3.97 给悬浮组件背后垫了全宽磨砂带（#center::before 118px、
+ * #center::after、#right::before、页头 ::before inset:-20px -24px），
+ * 在 SLC 条四周形成一圈可见的模糊矩形，组件本体反而是近实白
+ * （frost-strong 78%→60%），看起来像白卡片套在模糊框里。
+ * 修法：外围垫带全部删除；半透明磨砂高斯液态玻璃直接做在组件
+ * 本体上（噪点颗粒+镜面高光+半透渐变+backdrop blur(40px)），
+ * 滚动内容从组件下面过、被组件本身模糊；流顶部 mask 只留短渐隐，
+ * 不再把组件下方内容整片抹掉。 */
+#center::before,#center::after,#right::before,
+.plug-head::before,.team-page-head::before{
+  content:none!important;display:none!important;
+  -webkit-backdrop-filter:none!important;backdrop-filter:none!important}
+.ctxbar,.composer .box,.composer-box,#rightTabs,
+.plug-head,.team-page-head{
+  background-image:
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='140' height='140'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='2' stitchTiles='stitch'/%3E%3CfeColorMatrix type='saturate' values='0'/%3E%3C/filter%3E%3Crect width='140' height='140' filter='url(%23n)' opacity='0.3'/%3E%3C/svg%3E"),
+    linear-gradient(165deg,color-mix(in srgb,#fff 30%,transparent),transparent 44%),
+    linear-gradient(180deg,
+      color-mix(in srgb,var(--panel) 54%,transparent),
+      color-mix(in srgb,var(--panel) 40%,transparent))!important;
+  background-size:140px 140px,180% 180%,100% 100%;
+  background-blend-mode:overlay,normal,normal;
+  -webkit-backdrop-filter:blur(40px) saturate(2) brightness(1.06);
+  backdrop-filter:blur(40px) saturate(2) brightness(1.06);
+  border:1px solid var(--glass-line)!important;
+  box-shadow:inset 0 1px 0 var(--glass-hi),
+    inset 1px 0 0 color-mix(in srgb,#fff 24%,transparent),
+    inset 0 -1px 0 color-mix(in srgb,var(--ink) 6%,transparent),
+    0 12px 34px rgba(16,16,19,.10)}
+html[data-theme="dark"] .ctxbar,html[data-theme="dark"] .composer .box,
+html[data-theme="dark"] .composer-box,html[data-theme="dark"] #rightTabs,
+html[data-theme="dark"] .plug-head,html[data-theme="dark"] .team-page-head{
+  background-image:
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='140' height='140'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='2' stitchTiles='stitch'/%3E%3CfeColorMatrix type='saturate' values='0'/%3E%3C/filter%3E%3Crect width='140' height='140' filter='url(%23n)' opacity='0.3'/%3E%3C/svg%3E"),
+    linear-gradient(165deg,color-mix(in srgb,#fff 10%,transparent),transparent 44%),
+    linear-gradient(180deg,
+      color-mix(in srgb,var(--panel) 60%,transparent),
+      color-mix(in srgb,var(--panel) 46%,transparent))!important;
+  box-shadow:inset 0 1px 0 var(--glass-hi),
+    inset 0 -1px 0 color-mix(in srgb,#fff 5%,transparent),
+    0 14px 38px rgba(0,0,0,.5)}
+/* 内容真从组件下滚过：顶部 mask 只在流边缘短渐隐，
+ * SLC 条/右栏页签下方的内容由组件本体 backdrop 模糊 */
+#stream{
+  -webkit-mask-image:linear-gradient(to bottom,transparent 0,#000 26px,
+    #000 calc(100% - 18px),transparent 100%);
+  mask-image:linear-gradient(to bottom,transparent 0,#000 26px,
+    #000 calc(100% - 18px),transparent 100%)}
+.right-scroll,.right-page{
+  -webkit-mask-image:linear-gradient(to bottom,transparent 0,#000 26px,
+    #000 calc(100% - 22px),transparent 100%);
+  mask-image:linear-gradient(to bottom,transparent 0,#000 26px,
+    #000 calc(100% - 22px),transparent 100%)}
+@supports not ((backdrop-filter:blur(1px)) or (-webkit-backdrop-filter:blur(1px))){
+  .ctxbar,.composer .box,.composer-box,#rightTabs,
+  .plug-head,.team-page-head{
+    background-image:none!important;background-color:var(--panel)!important}
+}
+@media (prefers-reduced-transparency:reduce){
+  .ctxbar,.composer .box,.composer-box,#rightTabs,
+  .plug-head,.team-page-head{
+    background-image:none!important;background-color:var(--panel)!important;
+    -webkit-backdrop-filter:none;backdrop-filter:none}
+}
+
+/* 0.4.18 续：全部组件同口径 + 手电筒光束不裁（Avery 补充）
+ * 左栏滚动袋口的粘顶/粘底磨砂带同属"组件外围模糊矩形"，一并删，
+ * 面板与新建按钮本体已是磨砂玻璃。顶栏/右栏/目标条/交付条/菜单/
+ * 询问卡/控制台栏等浮动组件统一本体半透磨砂，不再近实底。 */
+.left-panel .scroll::before,.left-panel .scroll::after{
+  content:none!important;display:none!important;
+  -webkit-backdrop-filter:none!important;backdrop-filter:none!important}
+.left-panel .scroll{
+  -webkit-mask-image:linear-gradient(to bottom,transparent 0,#000 22px,
+    #000 calc(100% - 16px),transparent 100%);
+  mask-image:linear-gradient(to bottom,transparent 0,#000 22px,
+    #000 calc(100% - 16px),transparent 100%)}
+header,#right,.goalbar,.deliver-strip,.slash,#approvalBar,.ask-card,
+.ctxmenu,.ava-menu,.dsh-menu,.at-menu,.deliver-menu,.plug-add-menu,
+.perm-menu,.turn-panel,.mc-select-menu,.top-search .ts-bar,
+.top-search .ts-drop,#graphBar,.graph-composer,.left-panel .new-btn{
+  background-image:
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='140' height='140'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='2' stitchTiles='stitch'/%3E%3CfeColorMatrix type='saturate' values='0'/%3E%3C/filter%3E%3Crect width='140' height='140' filter='url(%23n)' opacity='0.38'/%3E%3C/svg%3E"),
+    linear-gradient(165deg,color-mix(in srgb,#fff 26%,transparent),transparent 44%),
+    linear-gradient(180deg,
+      color-mix(in srgb,var(--panel) 54%,transparent),
+      color-mix(in srgb,var(--panel) 40%,transparent))!important;
+  background-size:140px 140px,180% 180%,100% 100%;
+  background-blend-mode:overlay,normal,normal;
+  -webkit-backdrop-filter:blur(40px) saturate(2) brightness(1.06);
+  backdrop-filter:blur(40px) saturate(2) brightness(1.06)}
+html[data-theme="dark"] header,html[data-theme="dark"] #right,
+html[data-theme="dark"] .goalbar,html[data-theme="dark"] .deliver-strip,
+html[data-theme="dark"] .slash,html[data-theme="dark"] .ask-card,
+html[data-theme="dark"] .ctxmenu,html[data-theme="dark"] .dsh-menu,
+html[data-theme="dark"] .mc-select-menu,
+html[data-theme="dark"] .top-search .ts-bar,
+html[data-theme="dark"] .top-search .ts-drop,
+html[data-theme="dark"] #graphBar,html[data-theme="dark"] .graph-composer{
+  background-image:
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='140' height='140'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='2' stitchTiles='stitch'/%3E%3CfeColorMatrix type='saturate' values='0'/%3E%3C/filter%3E%3Crect width='140' height='140' filter='url(%23n)' opacity='0.28'/%3E%3C/svg%3E"),
+    linear-gradient(165deg,color-mix(in srgb,#fff 9%,transparent),transparent 44%),
+    linear-gradient(180deg,
+      color-mix(in srgb,var(--panel) 60%,transparent),
+      color-mix(in srgb,var(--panel) 46%,transparent))!important}
+/* 手电筒是光束：超出 SLC 条的部分必须完整露出来，不许被裁。
+ * 旧版三处裁剪：轨道 container-type:inline-size 的布局包含、
+ * ctxbar::after 镜面层盖在光束上、光束宽随占用缩到 26px 且
+ * 向左伸出胶囊后被外围磨砂带糊掉。现：全链 overflow visible、
+ * 去 container 包含、镜面层降到光束之下、光束固定锥形长束
+ * （占用再小也是一束光，锚在进度头向左漫射，溢出胶囊照常画）。 */
+#center,.ctxbar,.ctxbar .track{overflow:visible!important}
+.ctxbar .track{container-type:normal}
+.ctxbar::after{z-index:0}
+.ctxbar .track{z-index:3}
+.ctxbar .ctx-head{
+  width:min(210px,max(120px,calc(var(--p,0)*1% + 110px)));
+  height:64px;z-index:5;pointer-events:none;
+  background:radial-gradient(ellipse 72% 34% at 100% 50%,
+    rgba(255,255,255,.96) 0%,
+    color-mix(in srgb,var(--ink) 26%,transparent) 24%,
+    color-mix(in srgb,var(--ink) 12%,transparent) 52%,
+    transparent 78%)}
+html[data-theme="dark"] .ctxbar .ctx-head{
+  background:radial-gradient(ellipse 72% 34% at 100% 50%,
+    rgba(255,255,255,.98) 0%,rgba(255,255,255,.38) 24%,
+    rgba(255,255,255,.14) 52%,transparent 78%)}
+.ctxbar .ctx-head::before{right:1px;width:calc(100% - 4px);height:2px;
+  background:linear-gradient(90deg,transparent,
+    color-mix(in srgb,var(--ink) 20%,transparent) 38%,
+    color-mix(in srgb,var(--ink) 48%,transparent) 80%,#fff)}
+.ctxbar .ctx-head::after{right:-2px;width:11px;height:11px;
+  box-shadow:0 0 10px 3px color-mix(in srgb,var(--ink) 34%,transparent),
+    0 0 34px 14px color-mix(in srgb,var(--ink) 18%,transparent)}
+@media (prefers-reduced-transparency:reduce){
+  header,#right,.goalbar,.deliver-strip,.slash,.ask-card,
+  .ctxmenu,.dsh-menu,.mc-select-menu,.top-search .ts-bar,
+  .top-search .ts-drop,#graphBar,.graph-composer{
+    background-image:none!important;background-color:var(--panel)!important;
+    -webkit-backdrop-filter:none;backdrop-filter:none}
+}
