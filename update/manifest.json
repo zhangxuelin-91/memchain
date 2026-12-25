@@ -1,11 +1,12 @@
 {
-  "version": "0.4.28",
-  "packageUrl": "package-0.4.28.json",
-  "sha256": "efaf6f471f5f3b523e7d1173fa9af3a3c82dab7b2d1fdcf4a654455b680d4854",
-  "notes": "0.4.28 去蓝光泽光束随百分比语义液态团队布局",
+  "version": "0.4.29",
+  "packageUrl": "package-0.4.29.json",
+  "sha256": "bff8a6a6355cbce3960fff134169bc6e6b3311c43dfd794f2d3997d622ed5596",
+  "notes": "0.4.29 更新落地界面自动进新版 installer校验恢复",
   "installer": {
     "version": "0.4.27",
     "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.4.27/MemChain_0.4.27_x64-setup.exe",
-    "notes": "0.4.27 协作上帝光束气泡拖拽（含core需装新版）"
+    "notes": "0.4.27 协作上帝光束气泡拖拽（含core需装新版）",
+    "sha256": "0f8c7a47cff28cd78458de72c310067c3f45e38a95179f8277584486bedee112"
   }
 }

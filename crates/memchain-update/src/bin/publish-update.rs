@@ -408,13 +408,36 @@ fn run_publish(
             candidates.push((validate_installer(raw, "远端 manifest")?, "远端"));
         }
         if !candidates.is_empty() {
-            let picked = if candidates.len() == 2
+            let mut picked = if candidates.len() == 2
                 && cmp_ver(&candidates[0].0.version, &candidates[1].0.version) == Ordering::Greater
             {
                 candidates.into_iter().next().unwrap()
             } else {
                 candidates.into_iter().last().unwrap()
             };
+            // 同版 installer 合并 sha：本地预填无 sha、远端回填有
+            // sha（或反之）时保留有 sha 的一份，sha 被覆盖没了
+            // 弹窗下载就走不了镜像静默装（0.4.28 实锤）。
+            if picked.0.sha256.is_none() {
+                let other_sha = if picked.1 == "本地" {
+                    prev_remote
+                        .as_ref()
+                        .and_then(|p| p.get("installer"))
+                        .filter(|v| js_truthy(v))
+                        .and_then(|raw| validate_installer(raw, "远端 manifest").ok())
+                } else {
+                    prev_local
+                        .as_ref()
+                        .and_then(|p| p.get("installer"))
+                        .filter(|v| js_truthy(v))
+                        .and_then(|raw| validate_installer(raw, "本地旧 manifest").ok())
+                };
+                if let Some(other) = other_sha {
+                    if other.version == picked.0.version {
+                        picked.0.sha256 = other.sha256;
+                    }
+                }
+            }
             logs.push(format!(
                 "沿用{}大改 installer {}（旧壳仍弹窗重装；不再需要加 --no-installer）",
                 picked.1, picked.0.version

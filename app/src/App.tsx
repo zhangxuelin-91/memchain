@@ -754,6 +754,16 @@ export default function App() {
     const tick = () => {
       api.updateStatus().then((ev) => {
         if (!ev) return;
+        // 热更新已落地（kv current 已是新版）但界面还是旧版：
+        // sidecar 重启重连没触发 health 变化时靠这里兜底 reload，
+        // 否则更新装上了界面永远旧版（Avery 0.4.28 没效果）。
+        const uiVer = sessionStorage.getItem('memchain-ui-version');
+        if (ev.current && uiVer && ev.current !== uiVer
+          && !useAppStore.getState().generatingId) {
+          sessionStorage.setItem('memchain-ui-version', ev.current);
+          window.location.reload();
+          return;
+        }
         const inst = parseInstallerStatus(ev);
         if (shouldShowInstaller(inst, installerDismissed) && inst.installer) {
           setInstallerDlg({
