@@ -1,0 +1,57 @@
+name: release-0424
+on:
+  push:
+    paths: [".github/workflows/release-0424.yml"]
+permissions:
+  contents: write
+  actions: write
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { ref: main, fetch-depth: 0 }
+      - name: Build windows, release, backfill manifest
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -e
+          grep -q '"version": "0.4.24"' update/manifest.json
+          gh workflow run build-windows.yml --ref main
+          sleep 20
+          RUN=$(gh run list --workflow=build-windows.yml --limit 1 --json databaseId -q '.[0].databaseId')
+          echo "run=$RUN"
+          gh run watch "$RUN" --exit-status
+          rm -rf /tmp/art && mkdir -p /tmp/art
+          gh run download "$RUN" -D /tmp/art
+          find /tmp/art -type f | head -50
+          EXE=$(find /tmp/art -iname '*setup*.exe' | head -1)
+          test -n "$EXE"
+          cp "$EXE" "/tmp/MemChain-v0.4.24-windows-x64-setup.exe"
+          SHA=$(sha256sum "/tmp/MemChain-v0.4.24-windows-x64-setup.exe" | cut -d' ' -f1)
+          echo "sha256=$SHA"
+          if gh release view v0.4.24 >/dev/null 2>&1; then
+            gh release upload v0.4.24 "/tmp/MemChain-v0.4.24-windows-x64-setup.exe" --clobber
+          else
+            gh release create v0.4.24 "/tmp/MemChain-v0.4.24-windows-x64-setup.exe" --target main --title "忆链 MemChain v0.4.24" --notes "0.4.24 光束Portal 安装包（Windows x64）"
+          fi
+          git pull --ff-only origin main
+          python3 - "$SHA" <<'PY'
+          import json,sys
+          sha=sys.argv[1]
+          p='update/manifest.json'
+          m=json.load(open(p,encoding='utf-8'))
+          url='https://github.com/zhangxuelin-91/memchain/releases/download/v0.4.24/MemChain-v0.4.24-windows-x64-setup.exe'
+          old=m.get('installer',{}).get('url','')
+          if old.startswith('https://gh-proxy.com/'):
+              url='https://gh-proxy.com/'+url
+          m['installer']={'url':url,'sha256':sha}
+          open(p,'w',encoding='utf-8').write(json.dumps(m,ensure_ascii=False,indent=2)+'\n')
+          print(m)
+          PY
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          rm -f .github/workflows/release-0424.yml
+          git add -A update/manifest.json .github/workflows/release-0424.yml
+          git commit -m "0.4.24 installer manifest sha256"
+          git push origin main
