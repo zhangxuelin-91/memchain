@@ -1,8 +1,8 @@
 {
-  "version": "0.4.47",
-  "packageUrl": "package-0.4.47.json",
-  "sha256": "d2e839cb8d851aea1c530776260d373d1574c2a12de4866265ae8b46d875cfb3",
-  "notes": "高斯模糊半透明去白霜",
+  "version": "0.4.48",
+  "packageUrl": "package-0.4.48.json",
+  "sha256": "b98524bcbbb5a35cf6d5136251aed279a4e8110dd8236c85048f41dba8630520",
+  "notes": "全覆盖高斯半透高饱和描边发光鼠标吸附",
   "installer": {
     "version": "0.4.31",
     "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.4.31/MemChain_0.4.31_x64-setup.exe",

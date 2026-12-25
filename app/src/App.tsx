@@ -546,29 +546,72 @@ export default function App() {
     }, 120);
     return () => clearInterval(iv);
   }, [s.loading]);
-  // iOS 26 镜面高光：只在导航/控制浮层随指针微亮（中性白，
-  // CSS 侧 .10-.30），内容层不跟鼠标发光；事件委托+rAF 节流。
+  // 0.4.48 鼠标灵动：聚光随指针（--spot-x/y，CSS radial
+  // 高光）覆盖浮层/结构/卡片/行；小控件磁吸吸附（--mag-x/y
+  // 按距中心比例位移 ≤3.5px，离开归零弹簧回弹）。事件委托
+  // +rAF 节流，不逐元素绑监听、不触发重渲染。
   useEffect(() => {
     let raf = 0; let last: PointerEvent | null = null;
+    let magEl: HTMLElement | null = null;
+    let spotEl: HTMLElement | null = null;
     const sel = 'header,.ctxbar,.composer-box,.composer .box,#right,'
-      + '.rail-bar,.left-panel,.goalbar,.deliver-strip,#approvalBar,'
-      + '.ctxmenu,.dsh-menu,.model-pop,.toast,.modal,.team-page-head,'
-      + '.plug-head,.graph-composer,.top-search .ts-bar';
+      + '.rail-bar,.left-panel,.goalbar,.goalplan,.deliver-strip,#approvalBar,'
+      + '.ctxmenu,.dsh-menu,.model-pop,.toast,.modal,.mc-card,.team-page-head,'
+      + '.plug-head,.graph-composer,.top-search .ts-bar,.top-search .ts-drop,'
+      + '.card,.msg .body,.team-mod,.team-slot,.plug-card,.set-row,'
+      + '.deliver-card,.provider-card,.role-card,.domain-card,.stat,.member,'
+      + '.task-item,.file-row,.traj-row,.hub-row,.team-deco,.ask-card,.slash,'
+      + '.ava-menu,.at-menu,.deliver-menu,.plug-add-menu,.perm-menu,.turn-panel,'
+      + '.mc-select-menu,.team-ctx-menu,.team-drawer,.installer-card,.deliver-viewer,'
+      + '.domain-modal,.multi-panel,.panel-modal,.tabs,.team-tabs,.plug-tabs,'
+      + '.sessrow,.navrow,.icon-btn,.pill,.chip-btn,.btn-line,.tool-btn,.set-row';
+    const magSel = '.icon-btn,.pill,.chip-btn,.btn-line,.tool-btn,'
+      + '.left-panel .new-btn,.team-deco button,.rail-bar button,'
+      + '.tabs button,.team-tabs button,.plug-tabs button,.ts-chip,'
+      + '.tagchip,.cfg-btn,.deliver-open';
+    const clearMag = () => {
+      if (magEl) {
+        magEl.style.setProperty('--mag-x', '0px');
+        magEl.style.setProperty('--mag-y', '0px');
+        magEl = null;
+      }
+    };
     const apply = () => {
       raf = 0; const e = last; if (!e) return;
-      const el = (e.target as HTMLElement)?.closest?.(sel) as HTMLElement | null;
-      if (!el) return;
-      const r = el.getBoundingClientRect();
-      if (!r.width || !r.height) return;
-      el.style.setProperty('--spot-x', `${((e.clientX - r.left) / r.width * 100).toFixed(1)}%`);
-      el.style.setProperty('--spot-y', `${((e.clientY - r.top) / r.height * 100).toFixed(1)}%`);
+      const t = e.target as HTMLElement;
+      const el = t?.closest?.(sel) as HTMLElement | null;
+      if (el !== spotEl && spotEl) {
+        spotEl.style.setProperty('--spot-x', '-200%');
+        spotEl.style.setProperty('--spot-y', '-200%');
+      }
+      spotEl = el;
+      if (el) {
+        const r = el.getBoundingClientRect();
+        if (r.width && r.height) {
+          el.style.setProperty('--spot-x', `${((e.clientX - r.left) / r.width * 100).toFixed(1)}%`);
+          el.style.setProperty('--spot-y', `${((e.clientY - r.top) / r.height * 100).toFixed(1)}%`);
+        }
+      }
+      const m = t?.closest?.(magSel) as HTMLElement | null;
+      if (m !== magEl) { clearMag(); magEl = m; }
+      if (m) {
+        const r = m.getBoundingClientRect();
+        if (r.width && r.height) {
+          const dx = (e.clientX - (r.left + r.width / 2)) / r.width;
+          const dy = (e.clientY - (r.top + r.height / 2)) / r.height;
+          m.style.setProperty('--mag-x', `${(dx * 7).toFixed(1)}px`);
+          m.style.setProperty('--mag-y', `${(dy * 5).toFixed(1)}px`);
+        }
+      }
     };
     const onMove = (e: PointerEvent) => {
       last = e; if (!raf) raf = requestAnimationFrame(apply);
     };
     document.addEventListener('pointermove', onMove, { passive: true });
+    document.addEventListener('pointerleave', () => { clearMag(); if (spotEl) { spotEl.style.setProperty('--spot-x', '-200%'); spotEl.style.setProperty('--spot-y', '-200%'); spotEl = null; } });
     return () => {
       document.removeEventListener('pointermove', onMove);
+      document.removeEventListener('pointerleave', clearMag);
       if (raf) cancelAnimationFrame(raf);
     };
   }, []);

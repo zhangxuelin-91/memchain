@@ -1,0 +1,17 @@
+import {readFileSync} from 'fs';
+const g=readFileSync('app/src/styles/glass.css','utf8');
+const app=readFileSync('app/src/App.tsx','utf8');
+const seg=g.slice(g.indexOf('0.4.48 全覆盖'),g.indexOf('0.4.22 SLC'));
+let pass=0,fail=0;const ok=(n,c)=>c?pass++:(fail++,console.log('FAIL',n));
+ok('high saturate',seg.includes('saturate(1.95)')&&!seg.includes('saturate(1.4)'));
+ok('spotlight layer',seg.includes('radial-gradient(260px circle at var(--spot-x,-200%)'));
+ok('border glow light',seg.includes('0 0 22px -8px rgba(10,132,255,.45)'));
+ok('border glow dark',seg.includes('0 0 24px -8px rgba(64,156,255,.55)'));
+ok('outer shadow',seg.includes('0 18px 42px -14px')&&seg.includes('0 20px 46px -14px'));
+ok('coverage sessrow',seg.includes('.sessrow')&&!seg.includes('.sess-row'));
+ok('coverage settings/team/console',seg.includes('.preset-card')&&seg.includes('.team-discover')&&seg.includes('#graphBar .gt')&&seg.includes('.set-main'));
+ok('magnetic css',seg.includes('translate(var(--mag-x,0px),var(--mag-y,0px))')&&seg.includes('cubic-bezier(.2,.9,.3,1.45)'));
+ok('magnetic app',app.includes("magSel")&&app.includes("'--mag-x'")&&app.includes("'-200%'"));
+ok('no red glow/no brightness',!seg.includes('brightness(')&&!seg.includes('255,80')&&!seg.includes('coral'));
+ok('mask blur',seg.includes('.mask,.mc-dlg,.drawer-mask,.team-overlay'));
+console.log(`${pass} passed, ${fail} failed`);process.exit(fail?1:0);
