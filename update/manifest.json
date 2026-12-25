@@ -5,7 +5,7 @@
   "notes": "团队重构房间码找房右划邀请上帝视角+光束重做（含core需装新版）",
   "installer": {
     "version": "0.4.22",
-    "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.4.22/忆链 MemChain_0.4.22_x64-setup.exe",
+    "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.4.22/MemChain_0.4.22_x64-setup.exe",
     "notes": "0.4.22 团队重构光束 安装包（Windows x64）",
     "sha256": "32ce79c725f29c99f64745bc039507994a36b09b99b279e5d0956e0abc701358"
   }
