@@ -1,0 +1,112 @@
+name: 构建忆链 MemChain Windows 安装包
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+# tag 推送时要建 Release 并上传资产（旧版只传 artifact，
+# Release 资产靠人工改名上传，manifest installer.url 指的
+# MemChain_<版本>_x64-setup.exe 与 Tauri 产物名对不上）
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: 五处版本一致校验（漏升一处直接失败，防更新死循环）
+        shell: pwsh
+        run: |
+          $conf = Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json
+          $version = $conf.version
+          if (-not $version) { throw "tauri.conf.json 缺 version" }
+          $checks = @{
+            "src-tauri/Cargo.toml" = "version = `"$version`""
+            "app/package.json" = "`"version`": `"$version`""
+            "package.json" = "`"version`": `"$version`""
+            "sidecar/server.mjs" = "const VERSION = '$version';"
+          }
+          foreach ($rel in $checks.Keys) {
+            $text = Get-Content $rel -Raw
+            if (-not $text.Contains($checks[$rel])) {
+              throw "$rel 版本与 tauri.conf.json $version 不一致，先统一五处版本再出包"
+            }
+          }
+          if ($env:GITHUB_REF -like "refs/tags/*") {
+            $tag = $env:GITHUB_REF.Substring(10)
+            if ($tag -ne "v$version") {
+              throw "tag $tag 与软件版本 v$version 不一致，拒绝出包（资产名/manifest 会对不上）"
+            }
+          }
+          "MEMCHAIN_VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "版本校验通过: $version"
+      - uses: actions/setup-node@v4
+        with: { node-version: 24 }
+      - name: 下载内置 Node 运行时（随软件打包，用户不用装）
+        shell: pwsh
+        run: |
+          $v = "v24.11.0"
+          Invoke-WebRequest "https://nodejs.org/dist/$v/node-$v-win-x64.zip" -OutFile node.zip
+          Expand-Archive node.zip -DestinationPath node-dist
+          New-Item -ItemType Directory -Force src-tauri/node | Out-Null
+          Copy-Item "node-dist/node-$v-win-x64/node.exe" src-tauri/node/node.exe
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            src-tauri -> target
+            . -> target
+      - name: 构建 Rust 核心（文件/执行/沙箱，随软件打包）
+        run: cargo build --release --manifest-path memchain-core/Cargo.toml
+      - name: 核查 core 二进制落点（tauri.conf resources 指 ../target/release）
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "target/release/memchain-core.exe")) {
+            throw "target/release/memchain-core.exe 不存在，安装包会缺 core"
+          }
+          Get-Item "target/release/memchain-core.exe" | Format-List Name, Length
+      - name: 构建 React 前端（frontend-dist，React 已切默认）
+        working-directory: app
+        run: |
+          npm install
+          npm run build
+      - run: npm install
+      - run: npm run build
+      - name: 资产改名 MemChain_<版本>_x64-setup.exe 并算 sha256
+        shell: pwsh
+        run: |
+          $setup = Get-ChildItem "src-tauri/target/release/bundle/nsis/*-setup.exe" |
+            Select-Object -First 1
+          if (-not $setup) { throw "NSIS 安装包产物不存在" }
+          $name = "MemChain_$env:MEMCHAIN_VERSION`_x64-setup.exe"
+          New-Item -ItemType Directory -Force release-assets | Out-Null
+          Copy-Item $setup.FullName "release-assets/$name"
+          $sha = (Get-FileHash "release-assets/$name" -Algorithm SHA256).Hash.ToLower()
+          "$sha  $name" | Out-File "release-assets/$name.sha256" -Encoding ascii
+          "INSTALLER_NAME=$name" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "INSTALLER_SHA256=$sha" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "资产: $name"
+          Write-Host "sha256: $sha"
+          "### 安装包资产" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          "- 文件: $name" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          "- sha256: $sha" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+      - uses: actions/upload-artifact@v4
+        with:
+          name: 忆链MemChain-安装包
+          path: release-assets/*
+      - name: 建 Release 并上传资产（仅 tag 推送）
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = "Continue"
+          $tag = "v$env:MEMCHAIN_VERSION"
+          $notes = "忆链 MemChain $env:MEMCHAIN_VERSION Windows 安装包。`n`nsha256: $env:INSTALLER_SHA256`n`n覆盖安装数据保留；软件内大改弹窗点「立即更新」会自动下载静默安装并重启。"
+          gh release view $tag --json tagName 2>$null | Out-Null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag "release-assets/$env:INSTALLER_NAME" "release-assets/$env:INSTALLER_NAME.sha256" --clobber
+          } else {
+            gh release create $tag "release-assets/$env:INSTALLER_NAME" "release-assets/$env:INSTALLER_NAME.sha256" --title "忆链 MemChain $env:MEMCHAIN_VERSION" --notes $notes
+          }
+          if ($LASTEXITCODE -ne 0) { throw "Release 上传失败" }
+          Write-Host "Release $tag 资产已上传: $env:INSTALLER_NAME"
