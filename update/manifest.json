@@ -1,8 +1,8 @@
 {
-  "version": "0.4.38",
-  "packageUrl": "package-0.4.38.json",
-  "sha256": "550306ad2484bb22265e804dfd7d7731317f40fa40767c9b462f32d70e1a9c24",
-  "notes": "真磨砂对照修正浮层透底",
+  "version": "0.4.40",
+  "packageUrl": "package-0.4.40.json",
+  "sha256": "6e5cd0a89229b217b858fbb31434f6cb9062a70b0d55a2c6d8baa14b6ee0dde7",
+  "notes": "黑夜济职社区风格隐隐线条",
   "installer": {
     "version": "0.4.31",
     "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.4.31/MemChain_0.4.31_x64-setup.exe",

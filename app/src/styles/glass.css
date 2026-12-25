@@ -2119,11 +2119,10 @@ body{background:
   radial-gradient(520px 420px at 22% 96%,rgba(169,204,255,.20),transparent 64%),
   linear-gradient(180deg,#eef2f8,#e2e9f2)}
 html[data-theme="dark"] body{background:
-  radial-gradient(820px 560px at 14% -14%,rgba(232,127,109,.30),transparent 62%),
-  radial-gradient(760px 600px at 104% 106%,rgba(94,162,255,.20),transparent 62%),
-  radial-gradient(620px 460px at 78% 8%,rgba(246,193,119,.14),transparent 64%),
-  radial-gradient(120% 90% at 50% -18%,#2a251f 0%,#1d1915 48%,#141210 80%),
-  linear-gradient(180deg,#1a1713,#12100e)}
+  radial-gradient(1100px 620px at 78% -10%,rgba(211,211,211,.13),transparent 60%),
+  radial-gradient(900px 560px at 8% 18%,rgba(240,240,240,.09),transparent 60%),
+  radial-gradient(1000px 700px at 50% 115%,rgba(240,240,240,.07),transparent 62%),
+  linear-gradient(180deg,#07090b,#050607 40%,#040506)}
 
 /* ---------- 0.4.20 布局样式冲突收敛（Avery：冲突很大，仔细研究） ----------
  * 三路审计结论：2676 条规则、412 个选择器重复、692 组同属性冲突。
@@ -2319,7 +2318,10 @@ html[data-theme="dark"] .ctxbar .ctx-head{
  * 浮层再加 SVG 位移折射（#mc-lens，App.tsx 注入，Chromium 实测
  * 背景在玻璃下真实弯曲）。环境光场在 body（见上），玻璃才有物可透。
  * 名单扩到结构面/浮层/卡片/控件/助手气泡/团队/插件/设置行；
- * 列表行不逐个（滚动性能），行靠 hover/选中玻璃态。 */
+ * 列表行不逐个（滚动性能），行靠 hover/选中玻璃态。
+ * 0.4.39 隐隐线条修正（Avery 截图 image-c300ce4a）：四边 rim
+ * （border+上下左右 inset）叠成发丝框线，删侧/底 inset，
+ * 边框与顶光减半，只留弱顶边镜面，玻璃靠透底分层不靠描线。 */
 header,.ctxbar,.composer .box,.composer-box,#right,#rightTabs,
 .rail-bar,.left-panel,.goalbar,.goalplan,.deliver-strip,.slash,#approvalBar,
 .ask-card,.ctxmenu,.ava-menu,.dsh-menu,.at-menu,.deliver-menu,
@@ -2342,11 +2344,8 @@ header,.ctxbar,.composer .box,.composer-box,#right,#rightTabs,
       color-mix(in srgb,var(--panel) 38%,transparent))!important;
   -webkit-backdrop-filter:blur(24px) saturate(1.65) brightness(1.04);
   backdrop-filter:blur(24px) saturate(1.65) brightness(1.04);
-  border:1px solid rgba(255,255,255,.55)!important;
-  box-shadow:inset 0 1px 0 rgba(255,255,255,.85),
-    inset 1px 0 0 rgba(255,255,255,.35),
-    inset 0 -1px 0 rgba(20,25,34,.08),
-    inset -1px 0 0 rgba(20,25,34,.05)!important}
+  border:1px solid rgba(255,255,255,.38)!important;
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.50)!important}
 html[data-theme="dark"] header,
 html[data-theme="dark"] .ctxbar,
 html[data-theme="dark"] .composer .box,
@@ -2428,19 +2427,12 @@ html[data-theme="dark"] .tagchip,
 html[data-theme="dark"] .mc-select,
 html[data-theme="dark"] .team-tabs,
 html[data-theme="dark"] .plug-tabs{
-  background-image:
-    radial-gradient(120% 100% at 50% -30%,rgba(255,244,230,.14),transparent 58%),
-    linear-gradient(115deg,rgba(255,244,230,.07),transparent 42%),
-    linear-gradient(180deg,
-      color-mix(in srgb,var(--panel) 60%,transparent),
-      color-mix(in srgb,var(--panel) 44%,transparent))!important;
-  -webkit-backdrop-filter:blur(24px) saturate(1.6) brightness(1.05);
-  backdrop-filter:blur(24px) saturate(1.6) brightness(1.05);
-  border:1px solid rgba(255,244,230,.16)!important;
-  box-shadow:inset 0 1px 0 rgba(255,244,230,.26),
-    inset 1px 0 0 rgba(255,244,230,.10),
-    inset 0 -1px 0 rgba(0,0,0,.42),
-    inset -1px 0 0 rgba(0,0,0,.30)!important}
+  background-image:linear-gradient(135deg,rgba(255,255,255,.10),
+    rgba(255,255,255,.03) 45%,rgba(255,255,255,.06))!important;
+  -webkit-backdrop-filter:blur(14px) saturate(.92);
+  backdrop-filter:blur(14px) saturate(.92);
+  border:1px solid rgba(255,255,255,.09)!important;
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.14)!important}
 /* 浮层液态折射：菜单/下拉/弹窗/搜索下拉/抽屉/语义框半透更低 +
  * SVG 位移让下层内容在玻璃边缘弯曲（参考图帖子榜磨砂的进阶），
  * 不支持 url() 的引擎整条 backdrop 失效风险用 @supports 隔离，
@@ -2454,15 +2446,15 @@ html[data-theme="dark"] .top-search .ts-drop,html[data-theme="dark"] .model-pop,
 html[data-theme="dark"] .team-ctx-menu,html[data-theme="dark"] .team-drawer,
 html[data-theme="dark"] .toast{
   background-image:
-    radial-gradient(120% 100% at 50% -30%,rgba(255,244,230,.08),transparent 58%),
+    radial-gradient(120% 100% at 50% -30%,rgba(255,255,255,.08),transparent 58%),
     linear-gradient(180deg,
-      color-mix(in srgb,#38312a 48%,transparent),
-      color-mix(in srgb,#26211c 36%,transparent))!important;
+      color-mix(in srgb,#14181c 52%,transparent),
+      color-mix(in srgb,#0a0c0e 40%,transparent))!important;
   -webkit-backdrop-filter:blur(30px) saturate(1.75) brightness(1.03);
   backdrop-filter:blur(30px) saturate(1.75) brightness(1.03);
-  border:1px solid rgba(255,244,230,.20)!important;border-radius:18px;
-  box-shadow:inset 0 1px 0 rgba(255,244,230,.30),
-    inset 0 -1px 0 rgba(0,0,0,.40),0 18px 44px rgba(0,0,0,.44)!important}
+  border:1px solid rgba(255,255,255,.13)!important;border-radius:18px;
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.18),
+    0 18px 44px rgba(0,0,0,.44)!important}
 .ctxmenu,.ava-menu,.dsh-menu,.at-menu,.deliver-menu,.plug-add-menu,
 .perm-menu,.turn-panel,.mc-select-menu,.modal,.top-search .ts-drop,
 .model-pop,.team-ctx-menu,.team-drawer,.toast{
@@ -2475,11 +2467,8 @@ html[data-theme="dark"] .toast{
       color-mix(in srgb,var(--panel) 28%,transparent))!important;
   -webkit-backdrop-filter:blur(30px) saturate(1.8) brightness(1.03);
   backdrop-filter:blur(30px) saturate(1.8) brightness(1.03);
-  border:1px solid rgba(255,255,255,.62)!important;border-radius:18px;
-  box-shadow:inset 0 1px 0 rgba(255,255,255,.78),
-    inset 1px 0 0 rgba(255,255,255,.34),
-    inset 0 -1px 0 rgba(20,25,34,.10),
-    inset -1px 0 0 rgba(20,25,34,.06),
+  border:1px solid rgba(255,255,255,.45)!important;border-radius:18px;
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.55),
     0 18px 44px rgba(20,25,34,.16)!important}
 @supports (backdrop-filter:url(#mc-lens)){
   .ctxmenu,.ava-menu,.dsh-menu,.at-menu,.deliver-menu,.plug-add-menu,
@@ -2520,8 +2509,8 @@ html[data-theme="dark"] .graph-composer{
   background-image:
     radial-gradient(120% 100% at 50% -30%,rgba(255,255,255,.08),transparent 58%),
     linear-gradient(180deg,
-      color-mix(in srgb,#38312a 58%,transparent),
-      color-mix(in srgb,#26211c 46%,transparent))!important;
+      color-mix(in srgb,#14181c 58%,transparent),
+      color-mix(in srgb,#0a0c0e 46%,transparent))!important;
   -webkit-backdrop-filter:blur(28px) saturate(1.6) brightness(1.05);
   backdrop-filter:blur(28px) saturate(1.6) brightness(1.05)}
 .graph-composer .gc-label{font-size:11.5px;font-weight:650;
