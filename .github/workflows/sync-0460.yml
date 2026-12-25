@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
   push:
     branches: [tmp-0.4.60]
-    paths: [memchain-repo.zip]
+  
 permissions:
   contents: write
 jobs:
