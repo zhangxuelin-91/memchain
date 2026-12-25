@@ -6,7 +6,7 @@ permissions:
   contents: write
 jobs:
   sync:
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
         with:
@@ -17,9 +17,11 @@ jobs:
           set -e
           test -f memchain-repo.zip
           rm -rf /tmp/x && mkdir -p /tmp/x
-          ditto -x -k memchain-repo.zip /tmp/x
+          unzip -q memchain-repo.zip -d /tmp/x
           SRC=/tmp/x/memchain
           test -d "$SRC"
+          find "$SRC" -name '__MACOSX' -type d -prune -exec rm -rf {} +
+          find "$SRC" -name '.DS_Store' -delete
           python3 -c "import json; v=json.load(open('/tmp/x/memchain/update/manifest.json'))['version']; assert v=='0.4.59', v; print('zip version', v)"
           git fetch origin main
           git checkout -B main origin/main
