@@ -4,9 +4,9 @@
   "sha256": "9e1f55a29253525c3d1f5aca29108069fe94cac3346f3b1133d08ee386e2419a",
   "notes": "未完成夜攻：唱歌按谱/密钥总览/双机模拟/MCP工具环/知识库438/深扫清冗余",
   "installer": {
-    "version": "0.4.31",
-    "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.4.31/MemChain_0.4.31_x64-setup.exe",
-    "notes": "0.4.31 更新与记忆引擎断连根治，请装此版",
-    "sha256": "63322a1cf68da7776d7301c81c60fa75bf18861f7f6f1cc4bebc897940713560"
+    "version": "0.4.63",
+    "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.4.63/MemChain_0.4.63_x64-setup.exe",
+    "notes": "0.4.63 夜攻收尾，请装此版",
+    "sha256": "40878344d9cc04cd7229e256f23c2ad2d305605da58d9a0ce622a016c2072410"
   }
 }
