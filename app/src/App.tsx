@@ -556,7 +556,7 @@ export default function App() {
     const SEL = '.icon-btn,.pill,.chip-btn,.btn-line,.tool-btn,'
       + '.left-panel .new-btn,.team-deco button,.rail-bar button,'
       + '.tabs button,.team-tabs button,.plug-tabs button,.ts-chip,'
-      + '.tagchip,.cfg-btn,.deliver-open,.switch,.dsh-switch,.mp-seg-btn,'
+      + '.tagchip,.cfg-btn,.deliver-open,.switch,.dsh-switch,.mp-seg-btn,.effort-slider,'
       + '.mp-opt,.sessrow,.plug-nav button,.set-nav button,.preset-card,'
       + '.role-card,.ask-opt,.mc-opt,.node .card,.plug-row,.plug-card,'
       + '.team-slot,.team-info-card,.deliver-card,.msg .body,.set-row,'

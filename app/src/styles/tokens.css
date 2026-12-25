@@ -20,7 +20,8 @@
  * 参考 Linear 明度台阶 + Claude 暖中性 + 单一强调色克制）：
  * 浅色=珍珠银白底+冰蓝灰台阶+墨蓝黑字，珊瑚橙只作点缀（光束/焦点）；
  * 深色=暖石墨台阶+奶油字+原橙强调，蓝只留用户气泡。60 中性/30 台阶/10 强调。 */
-:root{--bg:#e8edf4;--panel:#f8fafc;--panel2:#edf2f8;--ink:#141922;--ink2:#46536a;--muted:#66738a;--line:#d3dce9;--line2:#bcc9dc;--chip:#e0e8f2;--accent:#141922;--on-accent:#ffffff;--hover:#e6edf6;--shadow:0 12px 40px rgba(20,25,34,.10),0 2px 8px rgba(20,25,34,.06);--radius:16px}
+/* 0.4.59 Avery 去蓝底纹：浅色冰蓝灰台阶改珍珠中性灰，蓝只留选中/气泡/光束 */
+:root{--bg:#e9e9e9;--panel:#f8f8f8;--panel2:#efefef;--ink:#161616;--ink2:#4a4a4a;--muted:#6e6e6e;--line:#d9d9d9;--line2:#c4c4c4;--chip:#e4e4e4;--accent:#161616;--on-accent:#ffffff;--hover:#eaeaea;--shadow:0 12px 40px rgba(0,0,0,.10),0 2px 8px rgba(0,0,0,.06);--radius:16px}
 /* 黑夜 0.4.41 仿哲风壁纸 haowallpaper（Avery 截图+链接，像素采样）：
  * 外底 #191919、面板 #333~#3a、内井 #121212~#1b、选中 #555、
  * 主字 #f2f2f2/次 #c9c9c9/弱 #929292、线白 8%。层级靠明度台阶

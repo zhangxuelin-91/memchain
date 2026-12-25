@@ -12,5 +12,5 @@ ok('switch active stretch',g.includes('.switch:active::after,.dsh-switch:active:
 ok('magnetic transform glow vars',seg.includes('transform:translate(var(--mag-x),var(--mag-y))')&&seg.includes('at var(--glow-x,50%) var(--glow-y,50%)'));
 ok('app delegation fine pointer reduced motion',a.includes("matchMedia('(pointer:fine)')")&&a.includes('prefers-reduced-motion: reduce')&&a.includes("requestAnimationFrame(apply)"));
 ok('magnetic all sizes scaled 0455',a.includes('r.width <= 220 && r.height <= 64')&&a.includes('(dx * (small ? 9 : 7))'));
-ok('ambient dreamy subtle',g.includes('rgba(196,181,253,.24)')&&g.includes('rgba(112,96,180,.22)'));
+ok('ambient neutral no blue tint 0459',!g.includes('rgba(196,181,253')&&!g.includes('rgba(112,96,180'));
 console.log(`${pass} passed, ${fail} failed`);process.exit(fail?1:0);

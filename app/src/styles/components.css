@@ -91,7 +91,7 @@ table.grid th{background:var(--chip);font-weight:750}
 .mc-btns button{flex:1;padding:12px;border-radius:11px;font-size:14px;font-weight:700}
 .mc-cancel{border:1.5px solid var(--line);background:var(--panel)}
 .mc-ok{background:linear-gradient(180deg,rgba(94,162,255,.88),rgba(10,132,255,.82));color:#fff;border:1px solid rgba(125,180,255,.55)}
-.mc-danger{background:linear-gradient(180deg,rgba(255,105,97,.85),rgba(198,47,59,.85));color:#fff;border:1px solid rgba(255,150,140,.5)}
+.mc-danger{background:linear-gradient(180deg,rgba(255,105,97,.85),rgba(198,47,59,.85))!important;color:#fff!important;border:1px solid rgba(255,150,140,.5)}
 .mc-card{width:min(420px,94vw);background:var(--panel);border-radius:18px;padding:24px;box-shadow:0 24px 70px rgba(0,0,0,.28);animation:rise .25s ease;max-height:92dvh;overflow-y:auto}
 @media (max-width:720px){
   .mc-dlg{align-items:end;padding:0 0 env(safe-area-inset-bottom)}
@@ -109,7 +109,7 @@ table.grid th{background:var(--chip);font-weight:750}
 .mask{position:fixed;inset:0;background:rgba(10,10,12,.45);backdrop-filter:blur(6px);display:none;place-items:center;z-index:300!important;padding:18px}
 /* v30: 自绘弹窗，告别浏览器原生 alert/prompt/confirm */
 .mc-dlg{position:fixed;inset:0;z-index:400!important;background:rgba(10,10,12,.45);backdrop-filter:blur(6px);display:grid;place-items:center;padding:18px}
-.toast{position:fixed!important;left:50%!important;bottom:auto!important;transform:translate(-50%,-14px)!important;background:var(--ink);color:var(--bg);padding:13px 20px;border-radius:16px;font-size:14px;font-weight:650;opacity:0;pointer-events:none;transition:.35s cubic-bezier(.2,.8,.25,1);z-index:10000!important;box-shadow:0 18px 50px rgba(0,0,0,.32);max-width:min(92vw,540px);text-align:center;right:auto!important;top:calc(env(safe-area-inset-top,0px) + 14px)!important;width:max-content;white-space:normal;word-break:break-word;line-height:1.55}
+.toast{position:fixed!important;left:50%!important;bottom:auto!important;transform:translate(-50%,-14px)!important;background:var(--ink);color:var(--bg);padding:13px 20px;border-radius:16px;font-size:14px;font-weight:650;opacity:0;pointer-events:none;transition:.35s cubic-bezier(.2,.8,.25,1);z-index:10000!important;box-shadow:0 18px 50px rgba(0,0,0,.32);max-width:min(92vw,540px);text-align:center;right:auto!important;top:calc(env(safe-area-inset-top,0px) + 76px)!important;width:max-content;white-space:normal;word-break:break-word;line-height:1.55}
 .toast.show{opacity:1!important;transform:translate(-50%,0)!important}
 #authMsg{display:none;margin-top:14px;padding:11px 13px;border-radius:12px;background:var(--chip);border:1px solid var(--line);font-size:13px;line-height:1.6}
 #authMsg.show{display:block}

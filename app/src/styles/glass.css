@@ -199,8 +199,8 @@ main{gap:10px;padding:10px;height:calc(100dvh - 70px)}
  * 对话/输入框/图标栏（Avery 截图）。控制台是全屏页不是浮层：
  * 底、顶栏、右侧栏全部实底，玻璃只留卡片层。 */
 #graphWrap{background:
-  radial-gradient(820px 560px at 14% -14%,rgba(10,132,255,.16),transparent 62%),
-  radial-gradient(760px 600px at 104% 106%,rgba(94,162,255,.12),transparent 62%),
+  radial-gradient(820px 560px at 14% -14%,rgba(255,255,255,.10),transparent 62%),
+  radial-gradient(760px 600px at 104% 106%,rgba(255,255,255,.05),transparent 62%),
   var(--bg)!important;opacity:1;isolation:isolate}
 #graphBar{background:var(--panel)!important;
   -webkit-backdrop-filter:none;backdrop-filter:none}
@@ -417,8 +417,8 @@ html[data-theme="dark"] header{background:linear-gradient(155deg,
 .stat{min-height:74px;padding:10px 6px;display:flex;flex-direction:column;
   align-items:center;justify-content:center;gap:4px;border-radius:16px}
 .stat b{font-size:20px;line-height:1.1;white-space:nowrap}
-.stat.stat-layers b{font-size:12.5px;letter-spacing:.2px}
-.stat span{font-size:11px;line-height:1.25;text-align:center}
+.stat.stat-layers b{font-size:11.5px;letter-spacing:0}
+.stat span{font-size:10.5px;line-height:1.25;text-align:center;white-space:nowrap}
 /* 右下语义修改：纵向整行，不横排截断 */
 #tabMemory .graph-composer,.graph-composer{display:grid!important;
   grid-template-columns:1fr auto;gap:8px;align-items:center;padding:12px}
@@ -862,9 +862,9 @@ input,select,textarea,.goalbar,.goalplan,.deliver-strip,.tagchip,.chip,
 #center{position:relative}
 #center>.ctxbar{position:absolute;top:0;left:0;right:0;z-index:6}
 #stream{padding-top:104px;
-  -webkit-mask-image:linear-gradient(to bottom,transparent 0,#000 104px,
+  -webkit-mask-image:linear-gradient(to bottom,rgba(0,0,0,.45) 0,#000 104px,
     #000 calc(100% - 18px),transparent 100%);
-  mask-image:linear-gradient(to bottom,transparent 0,#000 104px,
+  mask-image:linear-gradient(to bottom,rgba(0,0,0,.45) 0,#000 104px,
     #000 calc(100% - 18px),transparent 100%)}
 /* 右栏页签悬浮，记忆/文件/轨迹内容滚到页签下面被磨砂 */
 #right{position:relative}
@@ -954,7 +954,7 @@ html[data-theme="dark"] .ctxbar .ctx-head{
   margin:0;line-height:1.15}
 .team-page-head p{margin:5px 0 0;color:var(--muted);font-size:13px}
 .team-room-code{flex:none;padding:9px 16px;border-radius:99px;
-  background:var(--ink);color:var(--on-accent);font-size:13px;
+  color:var(--ink);font-size:13px;
   font-weight:700;letter-spacing:1px}
 .team-room-code b{font-size:16px;letter-spacing:3px;margin-left:4px}
 .team-stats{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));
@@ -2110,11 +2110,13 @@ html[data-theme="dark"] .ctxbar .ctx-head{
 /* 0.4.37 环境光场：液态玻璃需要有细节的背景才看得见折射/磨砂
  * （旧版纯炭灰底+近实面板，blur 无物可糊=玻璃没做）。浅色冰蓝
  * 光晕+右下珊瑚微光，暗色原橙暖光+左下冰蓝互补微光，克制不花。 */
+/* 0.4.59 Avery：界面蓝色底纹去除。环境晕改中性明暗（白/灰），
+ * 玻璃透的是明暗台阶不是蓝紫色晕；选中蓝 tint/蓝气泡/光束保留。 */
 body{background:
   radial-gradient(900px 620px at 12% -10%,rgba(255,255,255,.72),transparent 62%),
-  radial-gradient(760px 560px at 104% 4%,rgba(168,196,255,.30),transparent 64%),
-  radial-gradient(820px 600px at 108% 112%,rgba(196,181,253,.24),transparent 62%),
-  linear-gradient(180deg,#e9eef5,#dfe8f2)}
+  radial-gradient(760px 560px at 104% 4%,rgba(255,255,255,.38),transparent 64%),
+  radial-gradient(820px 600px at 108% 112%,rgba(0,0,0,.06),transparent 62%),
+  linear-gradient(180deg,#eeeeee,#e3e3e3)}
 /* 0.4.42 黑夜环境光场（仿 haowallpaper：炭灰底+内容色晕，
  * 不用白光池洗白）：珊瑚暖光左上、青蓝冷光右上、紫光右下，
  * 玻璃透出的是色晕不是灰白。 */
@@ -2123,10 +2125,10 @@ body{background:
  * 选中 #555，内井近黑。光影=明度台阶+1px顶高光+柔投影，
  * 无白透层（白霜）、无彩色极光、无 brightness 提亮。 */
 html[data-theme="dark"] body{background:
-  radial-gradient(900px 620px at 88% -12%,rgba(86,126,196,.32),transparent 62%),
-  radial-gradient(760px 560px at 4% 108%,rgba(112,96,180,.22),transparent 64%),
-  radial-gradient(820px 600px at 0% 112%,rgba(64,72,88,.16),transparent 62%),
-  linear-gradient(180deg,#2a2c30,#1d1e21 55%,#232529)}
+  radial-gradient(900px 620px at 88% -12%,rgba(255,255,255,.10),transparent 62%),
+  radial-gradient(760px 560px at 4% 108%,rgba(255,255,255,.05),transparent 64%),
+  radial-gradient(820px 600px at 0% 112%,rgba(0,0,0,.28),transparent 62%),
+  linear-gradient(180deg,#2b2b2b,#1c1c1c 55%,#222222)}
 
 /* ---------- 0.4.20 布局样式冲突收敛（Avery：冲突很大，仔细研究） ----------
  * 三路审计结论：2676 条规则、412 个选择器重复、692 组同属性冲突。
@@ -2156,9 +2158,9 @@ main{grid-template-columns:min(var(--lw,336px),34vw)
 .composer .plan-card{max-height:30vh;overflow-y:auto}
 #approvalBar{max-height:26vh;overflow-y:auto}
 /* 右栏统计三卡窄栏不裁 */
-.stats{grid-template-columns:repeat(3,minmax(0,1fr))}
+.stats{grid-template-columns:minmax(0,.8fr) minmax(0,1.45fr) minmax(0,1.1fr)}
 .stat{min-width:0}
-.stat b{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.stat b{max-width:100%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 /* SLC 图例不换行撑高盖消息 */
 .ctxbar .legend{flex-wrap:nowrap;overflow:hidden;white-space:nowrap}
 /* 空状态 hero 高度链修复：真居中 */
@@ -2282,8 +2284,8 @@ html[data-theme="dark"] .switch:not(.on),html[data-theme="dark"] .dsh-switch:not
   radial-gradient(circle at 34% 28%,#fff 0 18%,
     rgba(255,255,255,.95) 42%,#e3efff 100%)}
 .switch.on:active::after,.dsh-switch.on:active::after{left:16px}
-.switch:hover,.dsh-switch:hover{border-color:rgba(10,132,255,.55)!important;
-  box-shadow:0 0 14px rgba(47,123,255,.35),inset 0 1px 0 rgba(255,255,255,.45)!important}
+.switch:hover,.dsh-switch:hover{border-color:rgba(255,255,255,.75)!important;
+  box-shadow:0 0 14px rgba(255,255,255,.55),0 0 4px rgba(0,0,0,.18),inset 0 1px 0 rgba(255,255,255,.45)!important}
 .switch:disabled,.dsh-switch:disabled{opacity:.35;cursor:not-allowed}
 @media (prefers-reduced-motion:reduce){
   .switch,.dsh-switch,.switch::after,.dsh-switch::after{transition:none}}
@@ -2433,6 +2435,19 @@ html[data-theme="dark"] .plug-tabs{
   backdrop-filter:blur(20px) saturate(1.95);
   border:1px solid rgba(255,255,255,.12)!important;
   box-shadow:none!important}
+/* SLC 上下文长条柔和模糊（0.4.59 Avery 截图 image-97814a6b：
+ * 这一部分加入柔和模糊，轻微看到滚动的部件）。长条本就
+ * absolute 悬浮在对话流上、单层 backdrop，但 alpha .42/.40
+ * 偏实，且 #stream 顶部 mask 全透明把滚到条下的消息先抹掉，
+ * blur 无物可糊。改：长条降透（浅 .30/暗 .28）+ blur(28px)
+ * 低饱和哑光（去蓝底纹口径），mask 顶部只压到 45% 不抹除，
+ * 滚动部件轻微透上来被糊开；文字/光束在条内层保持清晰。 */
+.ctxbar{background-color:rgba(248,248,248,.30)!important;
+  -webkit-backdrop-filter:blur(28px) saturate(1.15);
+  backdrop-filter:blur(28px) saturate(1.15)}
+html[data-theme="dark"] .ctxbar{background-color:rgba(34,34,34,.28)!important;
+  -webkit-backdrop-filter:blur(28px) saturate(1.15);
+  backdrop-filter:blur(28px) saturate(1.15)}
 /* 浮层液态折射：菜单/下拉/弹窗/搜索下拉/抽屉/语义框半透更低 +
  * SVG 位移让下层内容在玻璃边缘弯曲（参考图帖子榜磨砂的进阶），
  * 不支持 url() 的引擎整条 backdrop 失效风险用 @supports 隔离，
@@ -2562,7 +2577,7 @@ html[data-theme="dark"] .team-discover,html[data-theme="dark"] .team-invite,html
 .team-god-winfoot .chip-btn,.ctxmenu button,.ava-menu button,.dsh-menu button,.at-menu button,
 .deliver-menu button,.plug-add-menu button,.perm-menu button,
 .mc-select-menu .mc-opt,.model-pop button,.team-ctx-menu button,
-.team-assign-menu button,.composer .box .chip-btn,.composer .box .attach-chip,.composer .box .model-btn,.goalbar button,.deliver-strip .deliver-card,.ask-card .ask-opt,.msg .body .ask-card,.msg .body .md-code,.team-drawer .team-drawer-row,.team-drawer .team-discover,.installer-card .installer-notes,.installer-card .mc-cancel,.deliver-viewer .deliver-viewer-bar,.deliver-viewer-bar button,.domain-modal .domain-card,.panel-modal .hub-row,.panel-modal .free-card,.modal .provider-card,.modal .domain-card,.team-drawer .team-drawer-tabs button,.modal .acct-card,.modal .balance-card,.modal .preset-card,.modal .role-card,.modal .field input,.modal .field select,.modal .field textarea,.modal .mp-field input,.modal .mp-field select,.modal .model-cfg input,.modal .model-cfg select,.mc-card .field input,.mc-card .mc-cancel,#graphBar .gt,#graphBar .chip-btn,.setnav button,.turn-panel .turn-item,.tabs button,.team-tabs button,.plug-tabs button,#rightTabs button{
+.team-assign-menu button,.composer .box .chip-btn,.composer .box .attach-chip,.composer .box .model-btn,.goalbar button,.deliver-strip .deliver-card,.ask-card .ask-opt,.msg .body .ask-card,.msg .body .md-code,.team-drawer .team-drawer-row,.team-drawer .team-discover,.installer-card .installer-notes,.installer-card .mc-cancel,.deliver-viewer .deliver-viewer-bar,.deliver-viewer-bar button,.domain-modal .domain-card,.panel-modal .hub-row,.panel-modal .free-card,.modal .provider-card,.modal .domain-card,.team-drawer .team-drawer-tabs button,.modal .acct-card,.modal .balance-card,.modal .preset-card,.modal .role-card,.modal .field input,.modal .field select,.modal .field textarea,.modal .mp-field input,.modal .mp-field select,.modal .model-cfg input,.modal .model-cfg select,.mc-card .field input,.mc-card .mc-cancel,#graphBar .gt,#graphBar .chip-btn,.setnav button,.turn-panel .turn-item,.tabs button,.team-tabs button,.plug-tabs button,#rightTabs button,header .icon-btn,.rail-bar .rail-btn,.left-panel .sessrow,.left-panel .navrow,.plug-head .plug-refresh,.team-page-head .team-room-code{
   background-image:none!important;
   background-color:rgba(255,255,255,.30)!important;
   -webkit-backdrop-filter:none!important;backdrop-filter:none!important;
@@ -2586,7 +2601,7 @@ html[data-theme="dark"] .perm-menu button,
 html[data-theme="dark"] .mc-select-menu .mc-opt,
 html[data-theme="dark"] .model-pop button,
 html[data-theme="dark"] .team-ctx-menu button,
-html[data-theme="dark"] .team-assign-menu button,html[data-theme="dark"] .composer .box .chip-btn,html[data-theme="dark"] .composer .box .attach-chip,html[data-theme="dark"] .composer .box .model-btn,html[data-theme="dark"] .goalbar button,html[data-theme="dark"] .deliver-strip .deliver-card,html[data-theme="dark"] .ask-card .ask-opt,html[data-theme="dark"] .msg .body .ask-card,html[data-theme="dark"] .msg .body .md-code,html[data-theme="dark"] .team-drawer .team-drawer-row,html[data-theme="dark"] .team-drawer .team-discover,html[data-theme="dark"] .installer-card .installer-notes,html[data-theme="dark"] .installer-card .mc-cancel,html[data-theme="dark"] .deliver-viewer .deliver-viewer-bar,html[data-theme="dark"] .deliver-viewer-bar button,html[data-theme="dark"] .domain-modal .domain-card,html[data-theme="dark"] .panel-modal .hub-row,html[data-theme="dark"] .panel-modal .free-card,html[data-theme="dark"] .modal .provider-card,html[data-theme="dark"] .modal .domain-card,html[data-theme="dark"] .team-drawer .team-drawer-tabs button,html[data-theme="dark"] .modal .acct-card,html[data-theme="dark"] .modal .balance-card,html[data-theme="dark"] .modal .preset-card,html[data-theme="dark"] .modal .role-card,html[data-theme="dark"] .modal .field input,html[data-theme="dark"] .modal .field select,html[data-theme="dark"] .modal .field textarea,html[data-theme="dark"] .modal .mp-field input,html[data-theme="dark"] .modal .mp-field select,html[data-theme="dark"] .modal .model-cfg input,html[data-theme="dark"] .modal .model-cfg select,html[data-theme="dark"] .mc-card .field input,html[data-theme="dark"] .mc-card .mc-cancel,html[data-theme="dark"] #graphBar .gt,html[data-theme="dark"] #graphBar .chip-btn,html[data-theme="dark"] .setnav button,html[data-theme="dark"] .turn-panel .turn-item,html[data-theme="dark"] .tabs button,html[data-theme="dark"] .team-tabs button,html[data-theme="dark"] .plug-tabs button,html[data-theme="dark"] #rightTabs button{
+html[data-theme="dark"] .team-assign-menu button,html[data-theme="dark"] .composer .box .chip-btn,html[data-theme="dark"] .composer .box .attach-chip,html[data-theme="dark"] .composer .box .model-btn,html[data-theme="dark"] .goalbar button,html[data-theme="dark"] .deliver-strip .deliver-card,html[data-theme="dark"] .ask-card .ask-opt,html[data-theme="dark"] .msg .body .ask-card,html[data-theme="dark"] .msg .body .md-code,html[data-theme="dark"] .team-drawer .team-drawer-row,html[data-theme="dark"] .team-drawer .team-discover,html[data-theme="dark"] .installer-card .installer-notes,html[data-theme="dark"] .installer-card .mc-cancel,html[data-theme="dark"] .deliver-viewer .deliver-viewer-bar,html[data-theme="dark"] .deliver-viewer-bar button,html[data-theme="dark"] .domain-modal .domain-card,html[data-theme="dark"] .panel-modal .hub-row,html[data-theme="dark"] .panel-modal .free-card,html[data-theme="dark"] .modal .provider-card,html[data-theme="dark"] .modal .domain-card,html[data-theme="dark"] .team-drawer .team-drawer-tabs button,html[data-theme="dark"] .modal .acct-card,html[data-theme="dark"] .modal .balance-card,html[data-theme="dark"] .modal .preset-card,html[data-theme="dark"] .modal .role-card,html[data-theme="dark"] .modal .field input,html[data-theme="dark"] .modal .field select,html[data-theme="dark"] .modal .field textarea,html[data-theme="dark"] .modal .mp-field input,html[data-theme="dark"] .modal .mp-field select,html[data-theme="dark"] .modal .model-cfg input,html[data-theme="dark"] .modal .model-cfg select,html[data-theme="dark"] .mc-card .field input,html[data-theme="dark"] .mc-card .mc-cancel,html[data-theme="dark"] #graphBar .gt,html[data-theme="dark"] #graphBar .chip-btn,html[data-theme="dark"] .setnav button,html[data-theme="dark"] .turn-panel .turn-item,html[data-theme="dark"] .tabs button,html[data-theme="dark"] .team-tabs button,html[data-theme="dark"] .plug-tabs button,html[data-theme="dark"] #rightTabs button,html[data-theme="dark"] header .icon-btn,html[data-theme="dark"] .rail-bar .rail-btn,html[data-theme="dark"] .left-panel .sessrow,html[data-theme="dark"] .left-panel .navrow,html[data-theme="dark"] .plug-head .plug-refresh,html[data-theme="dark"] .team-page-head .team-room-code{
   background-image:none!important;
   background-color:rgba(255,255,255,.055)!important;
   -webkit-backdrop-filter:none!important;backdrop-filter:none!important;
@@ -2674,8 +2689,16 @@ html[data-theme="dark"] .team-deco button.on{
  * 成为 backdrop root，内层 blur 只糊到父层平灰=实底中性灰板。
  * 统一口径与主界面一致：外壳/分区容器完全透明无 backdrop，
  * 只叶子面（卡片/行/页签/输入/语义框）一层高斯半透，透的是
- * body 中性明暗与滚过的内容。 */
-html[data-theme] :is(#right,.plug-page-wrap,.team-page-wrap,.plug-sec,.team-sec,header,.rail-bar,.left-panel,.plug-head,.team-page-head,
+ * body 中性明暗与滚过的内容。
+ * 0.4.58 Avery 截图 image-4dc8a3c6「背景模糊没了」：0.4.57 把
+ * header/.rail-bar/.left-panel/.plug-head/.team-page-head 也并入
+ * 透明名单是误伤——它们不是分区容器，是粘顶页头/顶栏/deco 栏
+ * 本体这块浮面，背景模糊没了标题就与滚到下面的座位卡叠字。
+ * 五者移出透明名单，恢复上方弱玻璃面（半透+blur(20px) 高饱和）
+ * 一层高斯；内层按钮/行/房间码已进嵌套薄 tint 名单无 backdrop，
+ * 不回到祖先 backdrop root 叠透。搜索条/新建按钮是粘顶叶子面，
+ * 保留各自强高斯。 */
+html[data-theme] :is(#right,.plug-page-wrap,.team-page-wrap,.plug-sec,.team-sec,
 .set-nav,.set-main,.side-page,#graphSide,.console-side,
 .mp-seg,.mp-modeseg,.team-mod,.detail-head,.mp-form,.setnav,
 .team-chat,.plug-client,.plug-expand,.team-god-win,
@@ -2714,13 +2737,13 @@ html[data-theme="dark"] .model-pop .mp-seg-btn:not(.sel){
 .mp-seg button.on,.mp-modeseg button.on,#setMask .prov button.sel,
 .team-god-sesslist button.on,.team-god-layouts button.on,.domain-card.on,.team-drawer-tabs button.on,#sideTabs button.on,.mem-msg.on,.team-god-picker button.on,.slash button.sel,.turn-item.active{
   background-image:radial-gradient(130px 90px at var(--glow-x,50%) var(--glow-y,0%),
-    rgba(165,205,255,.38),transparent 68%),
+    rgba(255,255,255,.34),transparent 68%),
     linear-gradient(180deg,rgba(125,180,255,.20),rgba(10,132,255,.14))!important;
   background-color:rgba(10,132,255,.16)!important;
   color:var(--ink)!important;
   border:1px solid rgba(10,132,255,.40)!important;
-  box-shadow:inset 0 1px 0 rgba(255,255,255,.55),
-    0 6px 18px rgba(47,123,255,.16)!important}
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.65),
+    0 6px 18px rgba(0,0,0,.14)!important}
 html[data-theme="dark"] .model-pop .mp-opt.sel,
 html[data-theme="dark"] .model-pop .mp-seg-btn.sel,
 html[data-theme="dark"] .perm-menu .dsh-row.sel,
@@ -2744,12 +2767,12 @@ html[data-theme="dark"] #setMask .prov button.sel,
 html[data-theme="dark"] .team-god-sesslist button.on,
 html[data-theme="dark"] .team-god-layouts button.on,html[data-theme="dark"] .domain-card.on,html[data-theme="dark"] .team-drawer-tabs button.on,html[data-theme="dark"] #sideTabs button.on,html[data-theme="dark"] .mem-msg.on,html[data-theme="dark"] .team-god-picker button.on,html[data-theme="dark"] .slash button.sel,html[data-theme="dark"] .turn-item.active{
   background-image:radial-gradient(130px 90px at var(--glow-x,50%) var(--glow-y,0%),
-    rgba(125,180,255,.34),transparent 68%),
+    rgba(255,255,255,.26),transparent 68%),
     linear-gradient(180deg,rgba(94,162,255,.24),rgba(10,132,255,.16))!important;
   background-color:rgba(10,132,255,.22)!important;
   border-color:rgba(100,210,255,.42)!important;
-  box-shadow:inset 0 1px 0 rgba(255,255,255,.28),
-    0 6px 20px rgba(47,123,255,.22)!important}
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.34),
+    0 6px 20px rgba(255,255,255,.16)!important}
 .model-pop .mp-check{color:#0a84ff;font-weight:800}
 html[data-theme="dark"] .model-pop .mp-check{color:#64d2ff}
 /* 磁吸+柔光：--mag-x/y 与 --glow-x/y 由 App 委托写入，
@@ -2757,7 +2780,7 @@ html[data-theme="dark"] .model-pop .mp-check{color:#64d2ff}
 .icon-btn,.pill,.chip-btn,.btn-line,.tool-btn,.left-panel .new-btn,
 .team-deco button,.rail-bar button,.tabs button,.team-tabs button,
 .plug-tabs button,.ts-chip,.tagchip,.cfg-btn,.deliver-open,
-.switch,.dsh-switch,.mp-seg-btn{
+.switch,.dsh-switch,.mp-seg-btn,.effort-slider{
   --mag-x:0px;--mag-y:0px;
   transform:translate(var(--mag-x),var(--mag-y));
   transition:transform .38s cubic-bezier(.22,1.4,.36,1),
@@ -2777,23 +2800,24 @@ html[data-theme="dark"] .model-pop .mp-check{color:#64d2ff}
     box-shadow .3s ease}
 .icon-btn:hover,.pill:hover,.chip-btn:hover,.btn-line:hover,
 .tool-btn:hover,.ts-chip:hover,.tagchip:hover,.cfg-btn:hover,
-.deliver-open:hover,.mp-seg-btn:hover,.mp-opt:hover,.sessrow:hover,
+.deliver-open:hover,.mp-seg-btn:hover,.effort-slider:hover,.mp-opt:hover,.sessrow:hover,
 .plug-nav button:hover,.set-nav button:hover,.preset-card:hover,
 .role-card:hover,.ask-opt:hover,.mc-opt:hover,.node .card:hover,
 .plug-row:hover,.plug-card:hover,.team-slot:hover,.deliver-card:hover,
 .msg .body:hover,.set-row:hover,.hub-row:hover,.file-row:hover,
 .task-item:hover,.traj-row:hover,.multi-agent:hover,
 .plug-add-menu button:hover,.mc-cancel:hover,.model-btn:hover,.plug-add:hover,.plug-add-chev:hover,.team-ready-btn:hover,.team-god-winbtns button:hover,.team-god-layouts button:hover,.team-god-sesslist button:hover,.team-drawer-tabs button:hover,.domain-card:hover,.provider-card:hover,.acct-card:hover,.balance-card:hover,.kb-card:hover,.free-card:hover,.mirror-card:hover,.stat:hover,.detail-card:hover,.hint-item:hover,.mk-item:hover,.log-item:hover,.member:hover,.team-drawer-row:hover,.tool-card:hover,.plan-card:hover,.multi-node:hover,.v39-row:hover,.turn-item:hover,.cat-chip:hover,.dsh-row:hover,.hub-tabs button:hover,.mp-seg button:hover,.mp-modeseg button:hover,.setnav button:hover,.prov button:hover,.lan button:hover,.crumb button:hover,.deliver-viewer-bar button:hover,.goalbar button:hover,.slash button:hover,.ava-menu button:hover,.team-ctx-menu button:hover,.team-assign-menu button:hover,.rail-btn:hover,.add-card:hover,.invite-code:hover,.appr-btns button:hover,.tabs button:hover,.team-tabs button:hover,.plug-tabs button:hover,#rightTabs button:hover,#sideTabs button:hover,.goalplan-head:hover,.team-info-card:hover,.ctxmenu button:hover,.left-panel .new-btn:hover{
+  /* 0.4.59 Avery：吸附光换白色试试。浅色白光+灰描边才看得见 */
   background-image:radial-gradient(190px 130px at var(--glow-x,50%) var(--glow-y,50%),
-    rgba(150,198,255,.52),rgba(125,180,255,.18) 46%,transparent 72%)!important;
-  border-color:rgba(10,132,255,.52)!important;
-  box-shadow:inset 0 1px 0 rgba(255,255,255,.60),
-    0 8px 26px rgba(47,123,255,.26)!important}
+    rgba(255,255,255,.78),rgba(255,255,255,.30) 46%,transparent 72%)!important;
+  border-color:rgba(0,0,0,.30)!important;
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.85),
+    0 8px 26px rgba(0,0,0,.16)!important}
 html[data-theme="dark"] .icon-btn:hover,html[data-theme="dark"] .pill:hover,
 html[data-theme="dark"] .chip-btn:hover,html[data-theme="dark"] .btn-line:hover,
 html[data-theme="dark"] .tool-btn:hover,html[data-theme="dark"] .ts-chip:hover,
 html[data-theme="dark"] .tagchip:hover,html[data-theme="dark"] .cfg-btn:hover,
-html[data-theme="dark"] .deliver-open:hover,
+html[data-theme="dark"] .deliver-open:hover,html[data-theme="dark"] .effort-slider:hover,
 html[data-theme="dark"] .mp-seg-btn:hover,html[data-theme="dark"] .mp-opt:hover,
 html[data-theme="dark"] .sessrow:hover,html[data-theme="dark"] .plug-nav button:hover,
 html[data-theme="dark"] .set-nav button:hover,
@@ -2807,10 +2831,10 @@ html[data-theme="dark"] .file-row:hover,html[data-theme="dark"] .task-item:hover
 html[data-theme="dark"] .traj-row:hover,html[data-theme="dark"] .multi-agent:hover,
 html[data-theme="dark"] .plug-add-menu button:hover,html[data-theme="dark"] .mc-cancel:hover,html[data-theme="dark"] .model-btn:hover,html[data-theme="dark"] .plug-add:hover,html[data-theme="dark"] .plug-add-chev:hover,html[data-theme="dark"] .team-ready-btn:hover,html[data-theme="dark"] .team-god-winbtns button:hover,html[data-theme="dark"] .team-god-layouts button:hover,html[data-theme="dark"] .team-god-sesslist button:hover,html[data-theme="dark"] .team-drawer-tabs button:hover,html[data-theme="dark"] .domain-card:hover,html[data-theme="dark"] .provider-card:hover,html[data-theme="dark"] .acct-card:hover,html[data-theme="dark"] .balance-card:hover,html[data-theme="dark"] .kb-card:hover,html[data-theme="dark"] .free-card:hover,html[data-theme="dark"] .mirror-card:hover,html[data-theme="dark"] .stat:hover,html[data-theme="dark"] .detail-card:hover,html[data-theme="dark"] .hint-item:hover,html[data-theme="dark"] .mk-item:hover,html[data-theme="dark"] .log-item:hover,html[data-theme="dark"] .member:hover,html[data-theme="dark"] .team-drawer-row:hover,html[data-theme="dark"] .tool-card:hover,html[data-theme="dark"] .plan-card:hover,html[data-theme="dark"] .multi-node:hover,html[data-theme="dark"] .v39-row:hover,html[data-theme="dark"] .turn-item:hover,html[data-theme="dark"] .cat-chip:hover,html[data-theme="dark"] .dsh-row:hover,html[data-theme="dark"] .hub-tabs button:hover,html[data-theme="dark"] .mp-seg button:hover,html[data-theme="dark"] .mp-modeseg button:hover,html[data-theme="dark"] .setnav button:hover,html[data-theme="dark"] .prov button:hover,html[data-theme="dark"] .lan button:hover,html[data-theme="dark"] .crumb button:hover,html[data-theme="dark"] .deliver-viewer-bar button:hover,html[data-theme="dark"] .goalbar button:hover,html[data-theme="dark"] .slash button:hover,html[data-theme="dark"] .ava-menu button:hover,html[data-theme="dark"] .team-ctx-menu button:hover,html[data-theme="dark"] .team-assign-menu button:hover,html[data-theme="dark"] .rail-btn:hover,html[data-theme="dark"] .add-card:hover,html[data-theme="dark"] .invite-code:hover,html[data-theme="dark"] .appr-btns button:hover,html[data-theme="dark"] .tabs button:hover,html[data-theme="dark"] .team-tabs button:hover,html[data-theme="dark"] .plug-tabs button:hover,html[data-theme="dark"] #rightTabs button:hover,html[data-theme="dark"] #sideTabs button:hover,html[data-theme="dark"] .goalplan-head:hover,html[data-theme="dark"] .team-info-card:hover,html[data-theme="dark"] .ctxmenu button:hover,html[data-theme="dark"] .left-panel .new-btn:hover{
   background-image:radial-gradient(190px 130px at var(--glow-x,50%) var(--glow-y,50%),
-    rgba(125,190,255,.48),rgba(94,162,255,.16) 46%,transparent 72%)!important;
-  border-color:rgba(100,210,255,.55)!important;
-  box-shadow:inset 0 1px 0 rgba(255,255,255,.34),
-    0 8px 28px rgba(47,123,255,.32)!important}
+    rgba(255,255,255,.50),rgba(255,255,255,.16) 46%,transparent 72%)!important;
+  border-color:rgba(255,255,255,.58)!important;
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.40),
+    0 8px 28px rgba(255,255,255,.20)!important}
 .icon-btn:active,.pill:active,.chip-btn:active,.btn-line:active,
 .tool-btn:active,.ts-chip:active,.tagchip:active,.cfg-btn:active,
 .deliver-open:active,.mp-seg-btn:active{
@@ -2859,19 +2883,19 @@ html[data-theme="dark"] .ts-drop-portal .ts-id{
 .ts-drop-portal .ts-chip.on{
   background-image:none!important;
   background-color:rgba(20,25,34,.10)!important;color:var(--ink)!important;
-  border:1px solid rgba(10,132,255,.55)!important;
-  box-shadow:inset 0 1px 0 rgba(255,255,255,.55),
-    0 0 14px rgba(47,123,255,.30)!important}
+  border:1px solid rgba(0,0,0,.34)!important;
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.75),
+    0 0 14px rgba(255,255,255,.65),0 2px 10px rgba(0,0,0,.14)!important}
 html[data-theme="dark"] .ts-drop-portal .ts-chip.on{
   background-color:rgba(255,255,255,.14)!important;
-  border-color:rgba(100,210,255,.55)!important;
-  box-shadow:inset 0 1px 0 rgba(255,255,255,.30),
-    0 0 16px rgba(47,123,255,.38)!important}
+  border-color:rgba(255,255,255,.60)!important;
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.34),
+    0 0 16px rgba(255,255,255,.34)!important}
 .ts-drop-portal .ts-hit.cur{
   background-image:radial-gradient(190px 130px at var(--glow-x,50%) var(--glow-y,50%),
-    rgba(125,190,255,.34),transparent 72%)!important;
-  border-color:rgba(10,132,255,.45)!important;
-  box-shadow:0 0 16px rgba(47,123,255,.24)!important}
+    rgba(255,255,255,.42),transparent 72%)!important;
+  border-color:rgba(255,255,255,.55)!important;
+  box-shadow:0 0 16px rgba(255,255,255,.28)!important}
 @media (prefers-reduced-transparency:reduce){
   .ts-drop-portal{background-image:none!important;
     background-color:var(--panel)!important;
@@ -2891,7 +2915,7 @@ html[data-theme="dark"] .node .card{
 .icon-btn,.pill,.chip-btn,.btn-line,.tool-btn,.left-panel .new-btn,
 .team-deco button,.rail-bar button,.tabs button,.team-tabs button,
 .plug-tabs button,.ts-chip,.tagchip,.cfg-btn,.deliver-open,
-.switch,.dsh-switch,.mp-seg-btn,.mp-opt,.sessrow,.plug-nav button,
+.switch,.dsh-switch,.mp-seg-btn,.effort-slider,.mp-opt,.sessrow,.plug-nav button,
 .set-nav button,.preset-card,.role-card,.ask-opt,.mc-opt,.node .card,
 .plug-row,.plug-card,.team-slot,.team-info-card,.deliver-card,
 .msg .body,.set-row,.hub-row,.file-row,.task-item,.traj-row,
@@ -2965,7 +2989,7 @@ html[data-theme="dark"] .graph-composer .mc-select{
   border-color:rgba(255,255,255,.12)!important;
   box-shadow:none!important}
 .graph-composer button{border-radius:12px;
-  background:rgba(10,132,255,.88);color:#fff;
+  background:rgba(0,102,230,.92)!important;color:#fff!important;
   border:1px solid rgba(10,132,255,.5);box-shadow:none}
 .graph-composer .mc-select:focus-visible{
   outline:2px solid rgba(10,132,255,.65);outline-offset:1px}

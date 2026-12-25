@@ -5,9 +5,11 @@ const app = readFileSync(new URL('../app/src/App.tsx', import.meta.url), 'utf8')
 const comp = readFileSync(new URL('../app/src/styles/components.css', import.meta.url), 'utf8');
 let pass = 0, fail = 0;
 const t = (name, ok) => { ok ? pass++ : fail++; console.log((ok ? '✓' : '✗') + ' ' + name); };
-// 容器透明（顶栏/图标栏/左栏/页头不再吃内层 blur）
-t('header/rail/left/plug-head/team-head 容器透明',
-  /:is\(#right,[^)]*header,\.rail-bar,\.left-panel,\.plug-head,\.team-page-head,/.test(glass));
+// 容器透明（分区容器不吃内层 blur；0.4.58 Avery「背景模糊没了」
+// 后 header/rail/left/plug-head/team-head 移出透明名单恢复弱玻璃面）
+t('分区容器透明且页头/栏不在透明名单',
+  /:is\(#right,\.plug-page-wrap,\.team-page-wrap,\.plug-sec,\.team-sec,/.test(glass)
+  && !/:is\(#right,[^)]*header,\.rail-bar,\.left-panel,\.plug-head,\.team-page-head,/.test(glass));
 // 嵌套薄 tint：玻璃容器内叶子无 backdrop
 for (const sel of ['.composer .box .chip-btn', '.deliver-strip .deliver-card',
   '.ask-card .ask-opt', '.msg .body .ask-card', '.team-drawer .team-drawer-row',

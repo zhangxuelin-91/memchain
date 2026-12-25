@@ -22,7 +22,7 @@
 .node b em.ghost{background:var(--chip);color:var(--ink2)}
 .node p{font-size:12.5px;color:var(--ink2);line-height:1.65;margin-top:5px}
 .node .meta{font-size:11px;color:var(--muted);margin-top:7px;display:flex;gap:10px;flex-wrap:wrap}
-.stats{display:grid;grid-template-columns:1fr 1fr 1fr;gap:9px;margin-top:4px}
+.stats{display:grid;grid-template-columns:.8fr 1.45fr 1.1fr;gap:8px;margin-top:4px}
 .stat{border:1px solid var(--line);border-radius:14px;padding:12px 10px;text-align:center;background:var(--panel2)}
 .stat b{font-size:19px;font-weight:900;display:block}
 .stat span{font-size:11px;color:var(--muted)}

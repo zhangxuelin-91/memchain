@@ -62,7 +62,7 @@ export default function RightPanel(p: RightPanelProps) {
               <b>{p.nodes.length ? `L1 ${count('L1')} · L2 ${count('L2')} · L3 ${count('L3')}` : '—'}</b>
               <span>SLC 分层</span>
             </div>
-            <div className="stat"><b>{p.slcLabel ?? '—'}</b><span>SLC 占用 / 1M 预算</span></div>
+            <div className="stat"><b>{p.slcLabel ?? '—'}</b><span>占用 / 1M 预算</span></div>
           </div>
           <p style={{
             color: 'var(--ink)', fontSize: 12.5, fontWeight: 600,

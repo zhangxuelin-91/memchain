@@ -10,12 +10,12 @@ ok('menu outside click includes portal',pp.includes("closest('.plug-add-wrap,.pl
 ok('floating lower alpha strong gaussian dark',g.includes('background-color:rgba(44,44,44,.40)!important')&&g.includes('blur(32px) saturate(2.1)'));
 ok('floating lower alpha light',g.includes('background-color:rgba(248,250,252,.42)!important'));
 ok('tag card gaussian dark',g.includes('html[data-theme="dark"] .node .card{\n  background-color:rgba(64,64,64,.17)!important')&&g.includes('blur(24px) saturate(2.1)'));
-ok('ambient color stronger',g.includes('rgba(86,126,196,.32)')&&g.includes('rgba(112,96,180,.22)'));
+ok('ambient neutral no blue tint 0459',!g.includes('rgba(86,126,196')&&!g.includes('rgba(168,196,255')&&g.includes('linear-gradient(180deg,#2b2b2b,#1c1c1c'));
 ok('magnetic main cards rows transform',g.includes('.node .card,.plug-row,.plug-card,')&&g.includes('.msg .body,.set-row,'));
 ok('app sel main interface',a.includes('.node .card,.plug-row,.plug-card,')&&a.includes('.team-slot,.team-info-card,.deliver-card,.msg .body,.set-row,'));
 ok('magnetic all sizes scaled',a.includes('(dx * (small ? 9 : 7))')&&a.includes('(dy * (small ? 7 : 6))'));
-ok('glow brighter wider light',g.includes('radial-gradient(190px 130px')&&g.includes('rgba(150,198,255,.52)'));
-ok('glow brighter dark',g.includes('rgba(125,190,255,.48)')&&g.includes('rgba(100,210,255,.55)!important'));
+ok('glow white wider light 0459',g.includes('radial-gradient(190px 130px')&&g.includes('rgba(255,255,255,.78)'));
+ok('glow white dark 0459',g.includes('rgba(255,255,255,.50),rgba(255,255,255,.16)')&&g.includes('border-color:rgba(255,255,255,.58)!important'));
 ok('hover covers cards',g.includes('.node .card:hover,')&&g.includes('html[data-theme="dark"] .node .card:hover'));
 ok('reduced motion covers cards',g.includes('.model-pop button,.btn,') && g.includes('{transform:none;transition:none}'));
 console.log(`${pass} passed, ${fail} failed`);process.exit(fail?1:0);

@@ -202,6 +202,19 @@ export default function Composer(p: ComposerProps) {
   const permRef = useRef<HTMLButtonElement>(null);
   const modelRef = useRef<HTMLButtonElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
+  // 推理等级科幻进度条（0.4.59 Avery：换成进度条那种科幻
+  // 进度条，类似 ChatGPT 推理强度滑杆）：轨道+填充+刻度+
+  // 水珠滑块，点按/拖动/方向键切档，档位数据流不变。
+  const effortIdx = Math.max(0, EFFORTS.findIndex((e) => e.id === p.effort));
+  const effortPick = (idx: number) => {
+    const e = EFFORTS[Math.max(0, Math.min(EFFORTS.length - 1, idx))];
+    if (e && e.id !== p.effort) p.onEffortChange?.(e.id);
+  };
+  const effortFromPointer = (ev: React.PointerEvent<HTMLDivElement>) => {
+    const r = ev.currentTarget.getBoundingClientRect();
+    const ratio = r.width ? (ev.clientX - r.left) / r.width : 0;
+    effortPick(Math.round(ratio * (EFFORTS.length - 1)));
+  };
   // 弹层定位：锚点上方/下方按剩余空间翻转，左右钳制在视口内
   const [menuPos, setMenuPos] = useState<React.CSSProperties>({});
   const placeMenu = (kind: 'perm' | 'model') => {
@@ -1118,15 +1131,54 @@ export default function Composer(p: ComposerProps) {
             ))}
           </div>
           <div className="mp-sec">推理等级</div>
-          <div className="mp-seg" role="radiogroup" aria-label="推理等级">
-            {EFFORTS.map((e) => (
-              <button
-                key={e.id} type="button" role="radio"
-                aria-checked={e.id === p.effort}
-                className={`mp-seg-btn${e.id === p.effort ? ' sel' : ''}`}
-                onClick={() => p.onEffortChange?.(e.id)}
-              >{e.label}{e.id === 'medium' ? ' · 默认' : ''}</button>
-            ))}
+          <div className="effort-wrap">
+            <div
+              className="effort-slider" role="slider" tabIndex={0}
+              aria-label="推理等级" aria-valuemin={0}
+              aria-valuemax={EFFORTS.length - 1} aria-valuenow={effortIdx}
+              aria-valuetext={EFFORTS[effortIdx]?.label}
+              style={{ '--effort-p': `${(effortIdx / (EFFORTS.length - 1)) * 100}%` } as React.CSSProperties}
+              onPointerDown={(ev) => {
+                ev.currentTarget.setPointerCapture(ev.pointerId);
+                effortFromPointer(ev);
+              }}
+              onPointerMove={(ev) => {
+                if (ev.buttons & 1) effortFromPointer(ev);
+              }}
+              onKeyDown={(ev) => {
+                if (ev.key === 'ArrowRight' || ev.key === 'ArrowUp') {
+                  ev.preventDefault(); effortPick(effortIdx + 1);
+                } else if (ev.key === 'ArrowLeft' || ev.key === 'ArrowDown') {
+                  ev.preventDefault(); effortPick(effortIdx - 1);
+                } else if (ev.key === 'Home') {
+                  ev.preventDefault(); effortPick(0);
+                } else if (ev.key === 'End') {
+                  ev.preventDefault(); effortPick(EFFORTS.length - 1);
+                }
+              }}
+            >
+              <span className="effort-track" aria-hidden="true">
+                <span className="effort-fill" />
+                {EFFORTS.map((e, i) => (
+                  <i
+                    key={e.id}
+                    className={`effort-tick${i <= effortIdx ? ' on' : ''}`}
+                    style={{ left: `${(i / (EFFORTS.length - 1)) * 100}%` }}
+                  />
+                ))}
+                <span className="effort-thumb" />
+              </span>
+            </div>
+            <div className="effort-labels">
+              {EFFORTS.map((e, i) => (
+                <button
+                  key={e.id} type="button"
+                  aria-pressed={e.id === p.effort}
+                  className={e.id === p.effort ? 'sel' : ''}
+                  onClick={() => effortPick(i)}
+                >{e.label}{e.id === 'medium' ? ' · 默认' : ''}</button>
+              ))}
+            </div>
           </div>
           {p.onToggleMulti && (
             <button
