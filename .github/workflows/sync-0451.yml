@@ -1,0 +1,36 @@
+name: sync-0451
+on:
+  push:
+    branches: [tmp-0.4.51]
+permissions:
+  contents: write
+jobs:
+  sync:
+    if: "!contains(github.event.head_commit.message, '[skip-sync]')"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: tmp-0.4.51
+          fetch-depth: 0
+      - name: unzip and sync to main
+        run: |
+          set -e
+          ls -la memchain-repo.zip
+          rm -rf /tmp/unz && mkdir -p /tmp/unz
+          unzip -q memchain-repo.zip -d /tmp/unz
+          echo "--- top ---"; ls -la /tmp/unz; ls -la /tmp/unz/memchain | head -n 50
+          grep -m1 '"version"' /tmp/unz/memchain/package.json
+          grep -m1 '0.4.51' /tmp/unz/memchain/update/manifest.json
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git fetch origin main
+          git checkout -B main origin/main
+          rsync -a --delete --exclude '.git/' --exclude 'memchain-repo.zip' /tmp/unz/memchain/ ./
+          rm -f memchain-repo.zip
+          rm -f .github/workflows/sync-*.yml
+          git add -A
+          git status --short | head -n 100
+          if git diff --cached --quiet; then echo "no changes"; exit 0; fi
+          git commit -m "0.4.51 统一液态"
+          git push origin main
