@@ -1,0 +1,39 @@
+name: sync-0452
+on:
+  push:
+    branches: [tmp-0.4.52]
+permissions:
+  contents: write
+jobs:
+  sync:
+    if: ${{ !contains(github.event.head_commit.message, '[skip-sync]') }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+      - name: unpack and sync to main
+        run: |
+          set -e
+          git fetch origin tmp-0.4.52
+          git show origin/tmp-0.4.52:memchain-repo.zip > /tmp/repo.zip
+          ls -lh /tmp/repo.zip
+          rm -rf /tmp/unz && mkdir -p /tmp/unz
+          unzip -q /tmp/repo.zip -d /tmp/unz
+          echo "--- top ---"; ls -la /tmp/unz
+          SRC=/tmp/unz/memchain
+          test -d "$SRC"
+          ls "$SRC" | head -50
+          grep -m1 version "$SRC/update/manifest.json" || true
+          rsync -a --delete --exclude '.git' --exclude 'memchain-repo.zip' "$SRC/" ./
+          rm -f memchain-repo.zip
+          rm -f .github/workflows/sync-*.yml
+          git config user.name github-actions[bot]
+          git config user.email 41898282+github-actions[bot]@users.noreply.github.com
+          git add -A
+          git status --short | head -100
+          if git diff --cached --quiet; then echo "no changes"; exit 0; fi
+          git commit -m "0.4.52 组件半透"
+          git push origin main
+          git log -1 --oneline
