@@ -20,6 +20,10 @@ jobs:
           unzip -q memchain-repo.zip -d /tmp/unzip
           ls /tmp/unzip
           test -d /tmp/unzip/memchain
+          echo '===NEW BUILD WINDOWS==='
+          cat /tmp/unzip/memchain/.github/workflows/build-windows.yml || true
+          echo '===END BUILD WINDOWS==='
+          diff -ru .github /tmp/unzip/memchain/.github || true
           python3 - <<'PY'
           import json
           def v(p):
@@ -31,7 +35,6 @@ jobs:
           assert cur<new, (cur,new)
           PY
           rsync -a --delete --exclude='.git/' --exclude='.github/' /tmp/unzip/memchain/ ./
-          if [ -d /tmp/unzip/memchain/.github ]; then mkdir -p .github && cp -a /tmp/unzip/memchain/.github/. .github/; fi
           rm -f memchain-repo.zip .github/workflows/sync-0463.yml
           grep -m1 '"version"' package.json
           git config user.name "github-actions[bot]"
