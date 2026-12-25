@@ -1,7 +1,7 @@
 // 交付文件卡（仿截图）：图标 + 文件名 + 说明 + 右侧打开方式下拉。
 // 文件只收当前对话（含子对话）交付的产物：助手消息提到的路径 +
 // 工作区里本对话期间新产生的文件。对话底部展示，右栏「文件」同源。
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import * as api from '../lib/api';
 import { fmtSize } from '../lib/compose';
@@ -109,10 +109,35 @@ async function scanWorkspace(
   return out.sort((a, b) => (b.mtime ?? 0) - (a.mtime ?? 0)).slice(0, 60);
 }
 
+/** 三处 hook 实例（底部条/右栏/插件页）共享同一份在途/
+ * 已完成请求（0.4.19 P0 单例化）：同 key 只真扫/真校验/
+ * 真拉子消息一次，旧版三份各跑一遍。key 含全部输入
+ * （含生成结束 epoch），输入变自然换 key 重跑；缓存只留
+ * 最近几条，失败即逐出可重试。 */
+const sharedPromises = new Map<string, Promise<unknown>>();
+function sharedOnce<T>(key: string, run: () => Promise<T>): Promise<T> {
+  const hit = sharedPromises.get(key) as Promise<T> | undefined;
+  if (hit) return hit;
+  const p = run();
+  sharedPromises.set(key, p);
+  p.catch(() => {
+    if (sharedPromises.get(key) === p) sharedPromises.delete(key);
+  });
+  while (sharedPromises.size > 24) {
+    const oldest = sharedPromises.keys().next().value as string;
+    if (oldest === key) break;
+    sharedPromises.delete(oldest);
+  }
+  return p;
+}
+const EMPTY_DELIVERABLES: Deliverable[] = [];
+
 /** 当前对话交付产物：消息提取（含子对话按需拉消息）+
  * 工作区限深扫描并入；消息路径做存在校验，幻觉/已删路径
- * 不出死卡（目录列不出时保留，不误杀权限外真文件）。 */
-export function useDeliverables(): Deliverable[] {
+ * 不出死卡（目录列不出时保留，不误杀权限外真文件）。
+ * enabled=false（插件页/右栏 hidden 保活）时不提取不扫描
+ * 不校验（0.4.19），显形再跑，提取走逐消息缓存秒回。 */
+export function useDeliverables(enabled = true): Deliverable[] {
   const s = useAppStore();
   const session = useActiveSession();
   const [extra, setExtra] = useState<Deliverable[]>([]);
@@ -130,26 +155,41 @@ export function useDeliverables(): Deliverable[] {
   const workPath = session?.workPath || s.health?.workspace || '';
   const msgCount = session?.messages.length ?? 0;
   const updated = session?.updated ?? 0;
-  const subtree = subtreeIds(s.sessions, rootId);
+  // 生成结束重扫+重校验（0.4.19）：回复完成时 msgCount
+  // 不变（流式尾条原地补齐），旧版扫描/校验 effect 不重跑，
+  // 生成期间写出的文件不出卡、提到但当时不存在被撤的卡
+  // 不回来。busy/generatingId 下降沿递增 epoch 进依赖与
+  // 共享缓存 key，强制重扫重校验。
+  const genActive = s.busy || !!s.generatingId;
+  const [genEpoch, setGenEpoch] = useState(0);
+  const prevGenRef = useRef(genActive);
+  useEffect(() => {
+    if (prevGenRef.current && !genActive) setGenEpoch((e) => e + 1);
+    prevGenRef.current = genActive;
+  }, [genActive]);
+  const subtree = useMemo(
+    () => subtreeIds(s.sessions, rootId), [s.sessions, rootId]);
   const subtreeKey = subtree.join('|');
   // 子对话懒加载未拉过消息时其交付全漏：按需拉（上限 20 个），
   // 只存本地不写 store，拉不到的跳过不报错打扰。
-  const needChild = s.sessions
+  const needChild = useMemo(() => s.sessions
     .filter((x) => x.id !== rootId && subtree.includes(x.id)
       && !x.loaded && x.messages.length === 0
       && (childMsgs[x.id]?.updated ?? -1) < (x.updated || 0))
-    .map((x) => ({ id: x.id, updated: x.updated || 0 })).slice(0, 20);
+    .map((x) => ({ id: x.id, updated: x.updated || 0 })).slice(0, 20),
+  [s.sessions, rootId, subtree, childMsgs]);
   const needKey = needChild.map((x) => `${x.id}@${x.updated}`).join('|');
   useEffect(() => {
-    if (!needKey || s.conn !== 'online') return;
+    if (!enabled || !needKey || s.conn !== 'online') return;
     let alive = true;
     const wanted = needKey.split('|').map((t) => {
       const at = t.lastIndexOf('@');
       return { id: t.slice(0, at), updated: Number(t.slice(at + 1)) || 0 };
     });
-    Promise.allSettled(wanted.map(async ({ id, updated }) => ({
-      id, updated, messages: await api.listMessages(id),
-    }))).then((rs) => {
+    sharedOnce(`child:${needKey}`, () => Promise.allSettled(
+      wanted.map(async ({ id, updated }) => ({
+        id, updated, messages: await api.listMessages(id),
+      })))).then((rs) => {
       if (!alive) return;
       setChildMsgs((prev) => {
         const next = { ...prev };
@@ -168,10 +208,17 @@ export function useDeliverables(): Deliverable[] {
     });
     return () => { alive = false; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [needKey, s.conn]);
+  }, [enabled, needKey, s.conn]);
+  // 只在换对话/换工作路径时清扫描结果；msgCount/生成结束
+  // 重扫不清，免得卡片先消失再回来闪烁。
+  const scanIdentityRef = useRef('');
   useEffect(() => {
-    setExtra([]);
-    if (!rootId || s.conn !== 'online' || !created) return;
+    const identity = `${rootId}|${created}|${workPath}`;
+    if (scanIdentityRef.current !== identity) {
+      scanIdentityRef.current = identity;
+      setExtra([]);
+    }
+    if (!enabled || !rootId || s.conn !== 'online' || !created) return;
     let alive = true;
     const inSubtree = new Set(subtreeKey.split('|'));
     const others = s.sessions.filter((x) => !inSubtree.has(x.id)
@@ -182,33 +229,44 @@ export function useDeliverables(): Deliverable[] {
     // 存续窗：创建到最后活动 +10 分钟宽限（长任务写文件在
     // 回复落库前）；旧对话重开时今天别处改的文件不串进来。
     const until = Math.max(updated, created) + 600_000;
-    scanWorkspace(workPath, created, until, ambiguous)
+    const scanKey = `scan:${rootId}|${created}|${workPath}|${msgCount}`
+      + `|${genEpoch}|${until}|`
+      + others.map((x) => `${x.id}:${x.created}:${x.updated || 0}`).join(',');
+    sharedOnce(scanKey, () => scanWorkspace(workPath, created, until, ambiguous))
       .then((fresh) => { if (alive) setExtra(fresh); })
       .catch(() => { /* 读不到就只显示消息里提到的，不报错打扰 */ });
     return () => { alive = false; };
-    // msgCount 变化（新回复交付文件）时重扫
+    // msgCount 变化（新回复交付文件）/生成结束（genEpoch）时重扫
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [rootId, created, workPath, s.conn, msgCount]);
+  }, [enabled, rootId, created, workPath, s.conn, msgCount, genEpoch]);
   // store 里已加载的消息是真源，缓存只补未加载的子对话，
   // 不许旧缓存盖掉后来加载到的新消息。
-  const effective = s.sessions.map((x) => (!x.loaded
+  const effective = useMemo(() => s.sessions.map((x) => (!x.loaded
     && x.messages.length === 0 && childMsgs[x.id]
-    ? { ...x, messages: childMsgs[x.id].msgs } : x));
-  const baseAll = deliverablesOf(effective, rootId);
-  const baseKey = baseAll.map((d) => canonicalPathKey(d.path)).join('|');
+    ? { ...x, messages: childMsgs[x.id].msgs } : x)),
+  [s.sessions, childMsgs]);
+  // 提取 useMemo + 逐消息 WeakMap 缓存（0.4.19）：旧版
+  // baseAll 每渲染全量重跑，store 任意变化三处实例各扫
+  // 一遍全历史。hidden 保活实例 enabled=false 不提取。
+  const baseAll = useMemo(
+    () => (enabled ? deliverablesOf(effective, rootId) : EMPTY_DELIVERABLES),
+    [enabled, effective, rootId]);
+  const baseKey = useMemo(
+    () => baseAll.map((d) => canonicalPathKey(d.path)).join('|'), [baseAll]);
   // 存在校验：按父目录批量列（≤16 个目录），列得清且文件
   // 不在其中才撤卡；列失败（权限外/相对家目录/断线）保留。
   useEffect(() => {
-    if (!baseKey || s.conn !== 'online') return;
+    if (!enabled || !baseKey || s.conn !== 'online') return;
     let alive = true;
     const dirs = [...new Set([
       ...(workPath ? [workPath] : []),
       ...baseAll.map((d) => parentDirOf(d.path, workPath)),
     ])].slice(0, 16);
-    Promise.all(dirs.map(async (dir) => {
-      try { return { dir, d: await api.listFiles(dir || undefined) }; }
-      catch { return { dir, d: null }; }
-    })).then((listings) => {
+    sharedOnce(`verify:${baseKey}|${workPath}|${genEpoch}`, () =>
+      Promise.all(dirs.map(async (dir) => {
+        try { return { dir, d: await api.listFiles(dir || undefined) }; }
+        catch { return { dir, d: null }; }
+      }))).then((listings) => {
       if (!alive) return;
       const byDir = new Map(listings.map((x) => [x.dir, x.d]));
       const keep = new Set<string>();
@@ -240,17 +298,21 @@ export function useDeliverables(): Deliverable[] {
       setVerified({ key: baseKey, keep, meta });
     }).catch(() => { /* 校验失败保留原卡，不误杀 */ });
     return () => { alive = false; };
+    // genEpoch：生成结束重校验（当时不存在被撤的卡回来）
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [baseKey, workPath, s.conn]);
-  const base = verified && verified.key === baseKey
+  }, [enabled, baseKey, workPath, s.conn, genEpoch]);
+  const base = useMemo(() => (verified && verified.key === baseKey
     ? baseAll
       .filter((d) => verified.keep.has(canonicalPathKey(d.path)))
       .map((d) => {
         const m = verified.meta.get(canonicalPathKey(d.path));
         return m ? { ...d, size: d.size ?? m.size } : d;
       })
-    : baseAll;
-  return mergeDeliverables(base, extra);
+    : baseAll), [verified, baseKey, baseAll]);
+  const merged = useMemo(
+    () => (enabled ? mergeDeliverables(base, extra) : EMPTY_DELIVERABLES),
+    [enabled, base, extra]);
+  return merged;
 }
 
 type OpenWay = 'view' | 'download' | 'copy' | 'mention';
@@ -263,6 +325,9 @@ const WAYS: { id: OpenWay; label: string }[] = [
 
 // 扩展名分类表在 lib/deliverables 单一真源（提取/扫描/路由共用）
 const extOf = (name: string) => {
+  // .env.local 等白名单点文件按文本预览（0.4.19）：旧版
+  // 把 local 当扩展名落元信息卡。
+  if (isNoExtDeliverable(name)) return '';
   const tar = /\.(tar\.(?:gz|bz2|xz))$/i.exec(name);
   if (tar) return tar[1].toLowerCase();
   const dot = name.lastIndexOf('.');
@@ -1237,13 +1302,21 @@ export function DeliverableCard({ file, onMention }: {
 export function DeliverableStrip({ onMention }: {
   onMention?: (relPath: string) => void;
 }) {
+  const s = useAppStore();
+  const session = useActiveSession();
+  const workPath = session?.workPath || s.health?.workspace || '';
   const files = useDeliverables();
   if (!files.length) return null;
   return (
     <div className="deliver-strip" aria-label="本对话交付文件">
       <div className="deliver-strip-title">交付文件（{files.length}）</div>
       {files.slice(0, 6).map((f) => (
-        <DeliverableCard key={f.path} file={f} onMention={onMention} />
+        // key 带 sessionId+workPath+canonical（与右栏同口径，
+        // 0.4.19）：旧版只 path，切对话同名文件复用卡片组件，
+        // viewer/轮询串到上一个对话的文件。
+        <DeliverableCard
+          key={`${session?.id ?? ''}\u0000${workPath}\u0000${canonicalPathKey(f.path)}`}
+          file={f} onMention={onMention} />
       ))}
       {files.length > 6 && (
         <p className="mp-intro">还有 {files.length - 6} 个，在右栏「文件」里看全部</p>

@@ -325,6 +325,17 @@ fn render_item_capped(
     }
     if hit.temporal.as_deref() == Some("superseded") {
         line.push_str("（旧版，已被新版取代）");
+    } else if !hit.superseded_facts.is_empty() {
+        // 部分失效：整节点仍有现行事实，只标注失效的那几项
+        line.push_str(&format!(
+            "（其中{}已被新版取代）",
+            hit.superseded_facts.join("、")
+        ));
+    }
+    match hit.temporal.as_deref() {
+        Some("prev") => line.push_str("（上一版）"),
+        Some("oldest") => line.push_str("（最初版）"),
+        _ => {}
     }
     if !hit.shared_keys.is_empty() {
         line.push_str(&format!("（关联：{}）", hit.shared_keys.join("、")));
@@ -605,6 +616,7 @@ mod tests {
             vec: 0.0,
             vec_src: "local".to_string(),
             temporal: None,
+            superseded_facts: Vec::new(),
             chain_hop: None,
             correction: None,
             mistake_blocked: None,

@@ -49,6 +49,11 @@ pub struct TeamRoom {
     pub token_hashes: BTreeMap<String, String>,
     /// 被队长踢出的 memberId 黑名单（同 id 不得凭邀请码重入）。
     pub banned: Vec<String>,
+    /// 退出墓碑（memberId -> 退出时令牌哈希，哈希可空）：
+    /// 队员 leave 后在途长轮询/心跳的自动补 join 命中墓碑
+    /// 回 team_left，不把人拉回房间占席位；用户手动 join
+    /// 带 explicitJoin 才清墓碑重入（0.4.19）。
+    pub departed: Vec<(String, String)>,
     pub seq: u64,
     pub events: Vec<TeamEvent>,
 }
@@ -170,6 +175,72 @@ impl TeamRooms {
         }
         false
     }
+    /// 退出墓碑命中判定：memberId 在墓碑且令牌口径对得上
+    /// （存档哈希为空、或呈现哈希与存档相等、或没呈现
+    /// 哈希的旧客户端按 id 命中）。呈现了不同哈希的是
+    /// 换机/重装的新身份，不是 leave 前在途的那台机器，
+    /// 不挡（手动 join 本来也只凭邀请码，墓碑防的是
+    /// 自动补 join 复活，不是身份认证）。
+    pub fn is_departed(
+        &self,
+        code: &str,
+        member_id: &str,
+        presented_hash: Option<&str>,
+    ) -> bool {
+        let member_id = member_id.trim();
+        if member_id.is_empty() {
+            return false;
+        }
+        let Some(room) = self.rooms.get(code) else { return false };
+        if room.members.iter().any(|m| m == member_id) {
+            return false;
+        }
+        room.departed.iter().any(|(id, hash)| {
+            id == member_id
+                && (hash.is_empty()
+                    || match presented_hash.filter(|h| !h.is_empty()) {
+                        Some(h) => constant_time_eq(hash.as_bytes(), h.as_bytes()),
+                        None => true,
+                    })
+        })
+    }
+    /// 记退出墓碑（leave/kick 副作用）：先摘同 id 旧墓碑
+    /// 再追加，上限 64 条防反复进出撑爆落盘（最旧先淘汰，
+    /// 淘汰的只是防复活窗口过期，不影响名单/黑名单）。
+    fn mark_departed(room: &mut TeamRoom, member_id: &str, token_hash: String) {
+        room.departed.retain(|(id, _)| id != member_id);
+        room.departed.push((member_id.to_string(), token_hash));
+        if room.departed.len() > 64 {
+            let excess = room.departed.len() - 64;
+            room.departed.drain(..excess);
+        }
+    }
+    /// 成员主动退出：移出名单、撤销令牌并记墓碑（令牌
+    /// 哈希在撤销前取走，自动补 join 靠它认在途机器）。
+    pub fn leave_member(&mut self, code: &str, member_id: &str) -> bool {
+        let member_id = member_id.trim();
+        if member_id.is_empty() {
+            return false;
+        }
+        if let Some(r) = self.rooms.get_mut(code) {
+            let hash = r.token_hashes.remove(member_id).unwrap_or_default();
+            let before = r.members.len();
+            r.members.retain(|m| m != member_id);
+            Self::mark_departed(r, member_id, hash);
+            return r.members.len() != before;
+        }
+        false
+    }
+    /// 清退出墓碑（用户手动 explicitJoin 成功重入时）。
+    pub fn clear_departed(&mut self, code: &str, member_id: &str) -> bool {
+        let member_id = member_id.trim();
+        if let Some(r) = self.rooms.get_mut(code) {
+            let before = r.departed.len();
+            r.departed.retain(|(id, _)| id != member_id);
+            return r.departed.len() != before;
+        }
+        false
+    }
     pub fn is_banned(&self, code: &str, member_id: &str) -> bool {
         let member_id = member_id.trim();
         !member_id.is_empty()
@@ -211,10 +282,13 @@ impl TeamRooms {
         if let Some(r) = self.rooms.get_mut(code) {
             let before = r.members.len();
             r.members.retain(|m| m != member_id);
-            r.token_hashes.remove(member_id);
+            let hash = r.token_hashes.remove(member_id).unwrap_or_default();
             if !r.banned.iter().any(|m| m == member_id) {
                 r.banned.push(member_id.to_string());
             }
+            // 同步记墓碑：unban 只摘黑名单，在途心跳的自动
+            // 补 join 仍被墓碑挡住，必须手动 join 才重入
+            Self::mark_departed(r, member_id, hash);
             return r.members.len() != before;
         }
         false
@@ -321,6 +395,23 @@ impl TeamRooms {
             members.push(id);
         }
         room.members = members;
+        // 墓碑清洗：id 合法、不在名单/黑名单（在册者墓碑
+        // 是脏数据，留着会在他下次 leave 前误挡补 join）、
+        // 同 id 只留最后一条，上限同 mark_departed
+        let mut departed: Vec<(String, String)> = Vec::new();
+        for (id, hash) in room.departed.drain(..) {
+            // 黑名单者的墓碑保留：unban 后自动补 join 仍挡
+            if !is_valid_member_id(&id) || room.members.contains(&id) {
+                continue;
+            }
+            departed.retain(|(x, _)| x != &id);
+            departed.push((id, hash));
+        }
+        if departed.len() > 64 {
+            let excess = departed.len() - 64;
+            departed.drain(..excess);
+        }
+        room.departed = departed;
         room.token_hashes
             .retain(|id, hash| !hash.is_empty() && room.members.contains(id));
         room.events.sort_by_key(|e| e.seq);
@@ -350,6 +441,7 @@ impl TeamRooms {
                         members: Vec::new(),
                         token_hashes: BTreeMap::new(),
                         banned: Vec::new(),
+                        departed: Vec::new(),
                         seq: 0,
                         events: Vec::new(),
                     },
@@ -1091,6 +1183,7 @@ mod tests {
             ],
             token_hashes,
             banned: vec!["bad".into(), "bad".into()],
+            departed: vec![("m1".into(), "hash-a".into()), ("gone".into(), "hash-g".into())],
             seq: 2, // 小于最大事件 seq（落盘截断）
             events: vec![ev(5, "chat"), ev(3, "join"), ev(5, "chat")],
         };
@@ -1186,6 +1279,7 @@ mod tests {
             members: vec!["m1".into()],
             token_hashes: BTreeMap::new(),
             banned: Vec::new(),
+            departed: Vec::new(),
             seq: 3,
             events: vec![
                 TeamEvent {
@@ -1428,5 +1522,36 @@ mod tests {
         rooms.restore_room_checkpoint(&code, prev);
         assert!(rooms.contains(&code));
         assert!(rooms.room_checkpoint("000000").is_none());
+    }
+
+    #[test]
+    fn leave_tombstone_blocks_auto_rejoin_until_explicit() {
+        // 队员 leave 后在途长轮询/心跳自动补 join 命中
+        // 墓碑（同令牌哈希）被挡；换哈希的新身份不挡；
+        // 手动 explicitJoin 清墓碑后可重入（0.4.19）
+        let mut rooms = TeamRooms::new();
+        let code = rooms.create(93, 1_000);
+        rooms.join(&code, "m1", 1_100).unwrap();
+        rooms.set_token_hash(&code, "m1", "hash-a".into());
+        assert!(rooms.leave_member(&code, "m1"));
+        assert!(!rooms.is_member(&code, "m1"));
+        assert!(rooms.token_hash(&code, "m1").is_none(), "令牌撤销");
+        assert!(rooms.is_departed(&code, "m1", Some("hash-a")),
+            "同哈希自动补 join 命中墓碑");
+        assert!(rooms.is_departed(&code, "m1", None),
+            "旧客户端无哈希按 id 命中");
+        assert!(!rooms.is_departed(&code, "m1", Some("hash-new")),
+            "换机新哈希不挡");
+        assert!(!rooms.is_departed(&code, "m2", Some("hash-a")));
+        assert!(rooms.clear_departed(&code, "m1"), "手动 join 清墓碑");
+        assert!(!rooms.is_departed(&code, "m1", Some("hash-a")));
+        rooms.join(&code, "m1", 1_200).unwrap();
+        assert!(rooms.is_member(&code, "m1"));
+        // kick 同步记墓碑：unban 后自动补 join 仍挡
+        rooms.set_token_hash(&code, "m1", "hash-b".into());
+        assert!(rooms.ban_member(&code, "m1"));
+        assert!(rooms.unban_member(&code, "m1"));
+        assert!(rooms.is_departed(&code, "m1", Some("hash-b")),
+            "unban 不清墓碑，须手动重入");
     }
 }

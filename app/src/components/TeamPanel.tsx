@@ -23,7 +23,8 @@ import {
   sanitizeTransferIntent, shouldImportBoundProgress,
   snapshotCheapSignature, transferIdempotencyKey,
   buildTransferReplay, reconcileChat, reduceTeamEvents,
-  sanitizeFriends, saveFriends,
+  sanitizeFriends, saveFriends, sessionHasMoreProgress,
+  unfinishedDescendants,
   type TeamChatMsg, type TeamFriend, type TeamTask, type TeamTaskStatus,
   type TransferIntent,
 } from '../lib/teamCollab';
@@ -321,6 +322,18 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
     ? [...new Set(s.team?.members ?? [])]
     : [...new Set([...(s.team?.members ?? []), ...collab.members])];
   const cursorRef = useRef(0);
+  // 退出进行中标记（0.4.19）：leave 前先停同步循环/
+  // 心跳/自动快照，在途长轮询与心跳不再自动补 join
+  // 把已退出的人拉回房间；leave 失败清标记恢复同步
+  const leavingRef = useRef(false);
+  // leave 失败后重启同步循环的代次（长轮询已因
+  // leavingRef 退出，roomKey 不变 effect 不会自重启）
+  const [syncEpoch, setSyncEpoch] = useState(0);
+  // Sidebar 右键改派/接管两阶段连带：发布阶段 prepare
+  // 的子任务清单暂存，父事件 push 后 Sidebar 再触发推
+  const cascadePreparedRef = useRef(new Map<string, {
+    subs: TeamTask[]; warnings: string[];
+  }>());
   const eventsRef = useRef<TeamEvent[]>([]);
   const roomKeyRef = useRef('');
   const handledTransferRef = useRef('');
@@ -472,7 +485,12 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
     const extraSessions = kind === 'snapshot'
       ? mergeHandoverExtras(
         loadHandoverExtras(code), incomingExtras,
-        Object.fromEntries(now0.sessions.map((x) => [x.id, x.updated])))
+        // 本机版传对话本体按内容判包含（条数+末条），
+        // 不比跨机 updated 时钟；未加载对话不参与判定，
+        // extra 保留继续并入（0.4.19）
+        Object.fromEntries(now0.sessions
+          .filter((x) => x.loaded)
+          .map((x) => [x.id, x])))
       : incomingExtras;
     if (kind === 'snapshot') saveHandoverExtras(code, extraSessions);
     const now = useAppStore.getState();
@@ -667,22 +685,26 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
   };
 
   /** 推一条协同事件：队长走本机房间，队员经本机 sidecar 回推队长机 */
-  const pushEvent = async (
+  const pushEventDetailed = async (
     type: string, payload: unknown, clientEventId?: string,
-  ): Promise<number> => {
+  ): Promise<api.TeamPushResult> => {
     const team = useAppStore.getState().team;
     if (!team) throw new Error('还没加入房间');
     if (team.role === 'captain') {
-      return api.teamPush({
+      return api.teamPushDetailed({
         code: team.code, type, payload, memberId: CAPTAIN_ID, clientEventId,
       });
     }
     if (!team.captainUrl || !team.memberId) throw new Error('还没加入房间');
-    return api.teamPushRemote({
+    return api.teamPushRemoteDetailed({
       captainUrl: team.captainUrl, code: team.code,
       memberId: team.memberId, type, payload, clientEventId,
     });
   };
+  const pushEvent = async (
+    type: string, payload: unknown, clientEventId?: string,
+  ): Promise<number> => (await pushEventDetailed(
+    type, payload, clientEventId)).seq;
 
   /** 应用一次拉取结果：增量合并（seq 去重），truncated 全量替换 */
   const applyPull = (
@@ -740,10 +762,12 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
   };
 
   /** 被踢/房间撤销确认后退出房间态（最小版，0.4.12） */
-  const exitRoomState = (reason: 'team_banned' | 'team_room_gone' | 'team_token_invalid') => {
+  const exitRoomState = (reason: 'team_banned' | 'team_room_gone' | 'team_token_invalid' | 'team_left') => {
     const msg = reason === 'team_banned'
       ? '你已被队长移出这个团队，已退出房间'
-      : reason === 'team_token_invalid'
+      : reason === 'team_left'
+        ? '你已退出这个团队，已退出房间。想回来在加入页手动重新加入'
+        : reason === 'team_token_invalid'
         ? '成员令牌不对，已退出房间。队长换 IP 时本会自动轮换令牌；还进不去就在加入页点「换一个成员标识」再加入，或让队长把你移出后重新邀请'
         : '房间已不存在（队长已退出或重建房间），已退出房间';
     useAppStore.getState().setTeam(null);
@@ -791,6 +815,7 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
     }
     const loop = async () => {
       while (!stopped) {
+        if (leavingRef.current) return;
         const team = useAppStore.getState().team;
         if (!team) return;
         try {
@@ -801,14 +826,14 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
               captainUrl: team.captainUrl ?? '', code: team.code,
               since, memberId: team.memberId ?? 'member', wait: 20_000,
             });
-          if (stopped) return;
+          if (stopped || leavingRef.current) return;
           // 期间已切换房间：旧响应不盖新房间
           if (roomKeyRef.current !== roomKey) return;
           if (!applyPull(r, since === 0, roomKey)) return;
           setSyncLive(true);
           backoff = 1000;
         } catch (e) {
-          if (stopped) return;
+          if (stopped || leavingRef.current) return;
           setSyncLive(false);
           // 被踢/房间不存在：连续两次命中提示并退出
           // 房间态，不再无限重连（0.4.12）
@@ -829,13 +854,15 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
     };
     void loop();
     return () => { stopped = true; };
-    // roomKey 变化才重启循环；applyPull 只用 ref 与 getState
+    // roomKey 变化才重启循环（syncEpoch 为 leave 失败
+    // 后的手动重启）；applyPull 只用 ref 与 getState
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [roomKey, offline]);
+  }, [roomKey, offline, syncEpoch]);
 
   // 资料发布：昵称/当前模型/多智能体模型变化防抖合并，
   // 内容不变不发（签名比对），队友在成员资料里看到各自模型。
   const profileDebounce = useRef(debounceLatest(() => {
+    if (leavingRef.current) return;
     const st = useAppStore.getState();
     if (!st.team) return;
     const profile = {
@@ -876,6 +903,7 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
     if (!roomKey || offline) return;
     const iv = setInterval(() => {
       setNowTick(Date.now());
+      if (leavingRef.current) return;
       const st = useAppStore.getState();
       if (!st.team) return;
       const sentAt = Date.now();
@@ -913,7 +941,7 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
     if (!roomKey || offline || !syncLive || collab.dissolved) return;
     let stopped = false;
     const tick = () => {
-      if (stopped || autoSnapBusyRef.current) return;
+      if (stopped || leavingRef.current || autoSnapBusyRef.current) return;
       if (Date.now() - autoSnapAtRef.current < 20_000) return;
       const team = useAppStore.getState().team;
       if (!team) return;
@@ -1020,8 +1048,31 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
         taskId?: string; sessionId?: string;
         publishSessionIds?: string[];
         onPublishDone?: (err?: string) => void;
+        cascadeTaskId?: string; cascadeTo?: string;
+        cascadePush?: { taskId: string; to: string;
+          mode: 'reassign' | 'takeover' };
+        onCascadeDone?: (err?: string, n?: number,
+          warnings?: string[]) => void;
       }>).detail;
       if (d?.taskId && d?.sessionId) bindTaskSession(d.taskId, d.sessionId);
+      // Sidebar 父事件已 push：推连带子任务事件（发布
+      // 阶段已 prepare 清单+交接快照，0.4.19）
+      if (d?.cascadePush && d.onCascadeDone) {
+        const { taskId, to, mode } = d.cascadePush;
+        void (async () => {
+          const prepared = cascadePreparedRef.current.get(taskId);
+          cascadePreparedRef.current.delete(taskId);
+          const subs = prepared?.subs ?? await (async () => {
+            const st = reduceTeamEvents(eventsRef.current);
+            const parent = st.tasks.find((t) => t.id === taskId);
+            return parent
+              ? (await prepareCascade(parent, to)).subs : [];
+          })();
+          const n = await pushCascade(subs, to, mode);
+          d.onCascadeDone?.(undefined, n, prepared?.warnings ?? []);
+        })().catch((err) => d.onCascadeDone?.(errText(err)));
+        return;
+      }
       // Sidebar 右键分配前强制发布含该对话的快照：发布
       // 成功才回调放行分配事件，队员拿到的是内容不是
       // 只有标题；失败回调错误、Sidebar 中止分配。
@@ -1042,11 +1093,23 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
           .filter((t) => d.publishSessionIds!.includes(t.childSessionId))
           .map((t) => handoverSession(t, st.memberSnapshots,
             useAppStore.getState().sessions
-              .find((x) => x.id === t.childSessionId)?.updated ?? 0))
+              .find((x) => x.id === t.childSessionId) ?? null))
           .filter((x): x is TeamSnapshotSession => !!x);
-        void publish(team.code, 'snapshot', false, d.publishSessionIds, extras)
-          .then(() => d.onPublishDone?.())
-          .catch((err) => d.onPublishDone?.(errText(err)));
+        void (async () => {
+          await publish(team.code, 'snapshot', false,
+            d.publishSessionIds, extras);
+          // 右键改派/接管连带子任务：先发布子任务交接
+          // 快照并暂存清单，父事件后 Sidebar 触发推
+          if (d.cascadeTaskId && d.cascadeTo) {
+            const parent = st.tasks.find(
+              (t) => t.id === d.cascadeTaskId);
+            if (parent) {
+              cascadePreparedRef.current.set(d.cascadeTaskId,
+                await prepareCascade(parent, d.cascadeTo));
+            }
+          }
+          d.onPublishDone?.();
+        })().catch((err) => d.onPublishDone?.(errText(err)));
       }
     };
     window.addEventListener(TEAM_ASSIGN_EVENT, onAssign);
@@ -1280,7 +1343,16 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
   const friendOfPeer = (peer: TeamDiscoverPeer) => {
     const url = peerUrl(peer);
     return friends.find((f) => (peer.id && f.memberId === peer.id)
-      || (url && f.address === url && !f.memberId));
+      || (url && f.address === url && !f.memberId)
+      // 好友重装换 peer.id（0.4.19）：同地址旧绑定 peer
+      // 已不新鲜（不在发现名单/过期）时认作同一好友，
+      // addPeerFriend 刷新 memberId，不再新建被去重吞掉；
+      // 旧 peer 还新鲜在别处时不认，防地址被占劫持绑定
+      || (url && f.address === url && f.memberId
+        && f.memberId !== peer.id
+        && !peers.some((x) => x.id === f.memberId
+          && isPeerFresh(
+            { id: x.id, url: '', lastSeen: x.lastSeen }, nowTick))));
   };
   const isSelfPeer = (peer: TeamDiscoverPeer) => {
     // 本机发现身份为准（core discover self）；旧核心无 self
@@ -1340,24 +1412,45 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
   };
   /** 改派/接管前强制发布含任务对话的快照（同分配）：
    * 新接手的人 ensureTaskSession 按 childSessionId 从
-   * 快照导入内容；发布失败中止改派，不只交接标题。 */
-  const publishTaskSnapshot = async (task: TeamTask) => {
+   * 快照导入内容；发布失败中止改派，不只交接标题。
+   * ids 与 extra 皆空但任务带 childSessionId 时明确
+   * 回警告（内容不在队长手里，只能交接标题，上一位
+   * 上线发布后重新改派可补），不假报内容已同步。 */
+  const publishTaskSnapshot = async (
+    task: TeamTask,
+  ): Promise<string> => {
     const team = useAppStore.getState().team;
-    if (!team || team.role !== 'captain') return;
+    if (!team || team.role !== 'captain') return '';
+    // 读最新状态（Sidebar 右键经事件回调进来时闭包是
+    // 首渲染的，collab/s.sessions 会过期）
+    const sessionsNow = useAppStore.getState().sessions;
+    let boundId = '';
+    try {
+      boundId = (JSON.parse(localStorage.getItem(
+        'memchain-team-task-sessions') || '{}') as
+        Record<string, string>)[task.id] ?? '';
+    } catch { boundId = ''; }
     const ids = [
-      effectiveTaskSessions[task.id] ?? task.childSessionId,
+      boundId || task.childSessionId,
       task.parentSessionId,
-    ].filter((id) => id && s.sessions.some((x) => x.id === id));
+    ].filter((id) => id && sessionsNow.some((x) => x.id === id));
     // member->member 改派交接：上一位进度只在他自己的
     // member-snapshot 里（新指派人拿不到他人快照），队长
-    // 把任务对话一条摘进队长快照（handoverSession），
-    // 不然新指派人导入的是队长本机没动过的旧版。
-    const extra = handoverSession(task, collab.memberSnapshots,
-      s.sessions.find((x) => x.id === task.childSessionId)?.updated ?? 0);
+    // 把任务对话一条摘进队长快照（handoverSession，内容
+    // 口径判包含不比跨机时钟），不然新指派人导入的是
+    // 队长本机没动过的旧版。
+    const extra = handoverSession(task,
+      reduceTeamEvents(eventsRef.current).memberSnapshots,
+      sessionsNow.find((x) => x.id === task.childSessionId) ?? null);
     if (ids.length || extra) {
       await publish(team.code, 'snapshot', false, ids,
         extra ? [extra] : []);
+      return '';
     }
+    return task.childSessionId
+      ? '注意：任务对话内容不在队长快照里（上一位还没发布过），'
+        + '这次只交接了标题；等上一位上线发布后再改派一次可补交接内容'
+      : '';
   };
   /** 发布快照耗时，push 前按最新事件流复检（0.4.17）：
    * 期间任务完成/目标退出/接管对象上线时中止，不发
@@ -1371,10 +1464,50 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
       ? (team.members ?? []) : st.members;
     return { st, team, roster, task: st.tasks.find((t) => t.id === taskId) };
   };
+  /** 改派/接管连带未完成子任务（0.4.19）：父任务换人后
+   * 子任务还挂在上一位名下，新接手看不到分工、上一位
+   * 已失去父任务也推不动。逐条摘交接 extra 发布后
+   * reassign/takeover 到同一人；只连带指派为上一位
+   * （或已不在房间的幽灵指派）的子任务，第三人正在做
+   * 的子任务不抢。回连带条数与警告。 */
+  // 先发布全部子任务交接快照（失败在父任务 push 前
+  // 中止，不留父已改派子没交接的半截），父 push 后
+  // 再逐条推子任务事件
+  const prepareCascade = async (
+    parent: TeamTask, to: string,
+  ): Promise<{ subs: TeamTask[]; warnings: string[] }> => {
+    const fresh = freshTaskForPush(parent.id);
+    const prevAssignee = fresh.task?.assignee ?? parent.assignee;
+    const subs = unfinishedDescendants(fresh.st.tasks, parent.id)
+      .filter((t) => t.assignee !== to
+        && (t.assignee === prevAssignee || !t.assignee
+          || (t.assignee !== CAPTAIN_ID
+            && !fresh.roster.includes(t.assignee))));
+    const warnings: string[] = [];
+    for (const sub of subs) {
+      const w = await publishTaskSnapshot(sub);
+      if (w) warnings.push(`子任务「${sub.title}」${w}`);
+    }
+    return { subs, warnings };
+  };
+  const pushCascade = async (
+    subs: TeamTask[], to: string, mode: 'reassign' | 'takeover',
+  ): Promise<number> => {
+    let n = 0;
+    for (const sub of subs) {
+      if (mode === 'reassign') {
+        await pushEvent('reassign', { taskId: sub.id, assignee: to });
+      } else {
+        await pushEvent('takeover', { taskId: sub.id });
+      }
+      n++;
+    }
+    return n;
+  };
   const reassignTask = async (task: TeamTask, to: string) => {
     if (collab.dissolved) { s.showNotice('房间已解散，重新开房后才能操作'); return; }
     try {
-      await publishTaskSnapshot(task);
+      const warning = await publishTaskSnapshot(task);
       const fresh = freshTaskForPush(task.id);
       if (!fresh.task) throw new Error('任务已不在当前房间，改派中止');
       if (fresh.st.dissolved) throw new Error('房间已解散，改派中止');
@@ -1384,14 +1517,21 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
       if (to !== CAPTAIN_ID && !fresh.roster.includes(to)) {
         throw new Error('指派的队员已不在房间，改派中止，重新选人');
       }
+      const cascade = await prepareCascade(fresh.task, to);
       await pushEvent('reassign', { taskId: task.id, assignee: to });
-      s.showNotice(`已改派给 ${displayName(fresh.st.profiles, to)}，任务对话内容已同步`);
+      const cascadeN = await pushCascade(cascade.subs, to, 'reassign');
+      s.showNotice(
+        `已改派给 ${displayName(fresh.st.profiles, to)}`
+        + (cascadeN ? `，连带 ${cascadeN} 个未完成子任务一起改派` : '')
+        + (warning ? `。${warning}` : '，任务对话内容已同步')
+        + (cascade.warnings.length
+          ? `。${cascade.warnings.join('；')}` : ''));
     } catch (e) { setError(`改派没同步出去：${errText(e)}`); }
   };
   const takeoverTask = async (task: TeamTask) => {
     if (collab.dissolved) { s.showNotice('房间已解散，重新开房后才能操作'); return; }
     try {
-      await publishTaskSnapshot(task);
+      const warning = await publishTaskSnapshot(task);
       const fresh = freshTaskForPush(task.id);
       if (!fresh.task) throw new Error('任务已不在当前房间，接管中止');
       if (fresh.st.dissolved) throw new Error('房间已解散，接管中止');
@@ -1406,8 +1546,16 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
           Date.now(), clockOffsetRef.current)) {
         throw new Error('队员刚已上线，接管中止，不抢活');
       }
+      const cascade = await prepareCascade(fresh.task, CAPTAIN_ID);
       await pushEvent('takeover', { taskId: task.id });
-      s.showNotice('已接管离线队员的任务，指派改回队长');
+      const cascadeN = await pushCascade(
+        cascade.subs, CAPTAIN_ID, 'takeover');
+      s.showNotice(
+        '已接管离线队员的任务，指派改回队长'
+        + (cascadeN ? `，连带 ${cascadeN} 个未完成子任务一起接管` : '')
+        + (warning ? `。${warning}` : '')
+        + (cascade.warnings.length
+          ? `。${cascade.warnings.join('；')}` : ''));
     } catch (e) { setError(`接管没同步出去：${errText(e)}`); }
   };
 
@@ -1476,7 +1624,11 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
         try { localStorage.setItem('memchain-team-member', memberId); }
         catch { /* 存不下时本次会话内仍由 team 状态保存 */ }
       }
-      const r = await api.teamMirror({ captainUrl: url, code, since: 0, memberId });
+      // 手动加入带 explicitJoin 清退出墓碑（0.4.19）；
+      // 同步循环的自动 mirror 不带，leave 后不复活
+      const r = await api.teamMirror({
+        captainUrl: url, code, since: 0, memberId, explicitJoin: true,
+      });
       rosterRoomRef.current = `member|${url}|${code}`;
       goneStreakRef.current = 0;
       s.setTeam({
@@ -1615,12 +1767,40 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
           throw new Error('指派的队员已不在房间，分派中止，重新选人');
         }
       }
-      await pushEvent('task', {
+      const pushed = await pushEventDetailed('task', {
         taskId, title: sentTitle, assignee,
         parentSessionId: parent?.id ?? '',
         parentSessionTitle: parent?.title ?? '',
         childSessionId: childId, at: Date.now(),
       }, taskId);
+      if (pushed.deduped) {
+        // 撞幂等键假成功（0.4.19）：事件没新入列，房间
+        // 里是旧任务。拉最新事件复检 assignee，不同就
+        // 改发 reassign 到本次指派人，复检不到就报错，
+        // 不乐观更新假报已分派。
+        const teamNow = useAppStore.getState().team;
+        if (teamNow?.role === 'captain') {
+          const r = await api.teamPull(
+            teamNow.code, cursorRef.current).catch(() => null);
+          if (r) applyPull(r, false,
+            `captain||${teamNow.code}`);
+        }
+        const existing = freshTaskForPush(taskId).task;
+        if (!existing) {
+          throw new Error(
+            '分派撞了幂等键且房间里查不到原任务，没分派成功，刷新后再试');
+        }
+        if (existing.status === 'done') {
+          throw new Error('这个子对话的任务已完成，不能再分派');
+        }
+        if (existing.assignee !== assignee) {
+          if (!assignee) {
+            throw new Error(
+              `这个子对话已分派给 ${displayName(collab.profiles, existing.assignee) || '未指派'}，改派在任务列表里选人`);
+          }
+          await pushEvent('reassign', { taskId, assignee });
+        }
+      }
       setTaskTitle((cur) => (cur.trim() === sentTitle ? '' : cur));
       setExistingChildId('');
       s.showNotice(assignee
@@ -1678,6 +1858,27 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
     if (!title) return;
     setError(null);
     try {
+      // push 前复检父任务仍归本人（0.4.19）：父任务已被
+      // 改派/接管/解散时归约层会丢弃 subtask 事件，旧版
+      // 照样报「子任务已建」假成功、子对话成孤儿
+      const checkParent = () => {
+        const fresh = freshTaskForPush(task.id);
+        if (!fresh.task) {
+          throw new Error('父任务已不在当前房间，子任务没建');
+        }
+        if (fresh.st.dissolved) {
+          throw new Error('房间已解散，子任务没建');
+        }
+        if (fresh.task.assignee !== myId) {
+          throw new Error(fresh.task.assignee
+            ? '父任务刚已改派给别人，子任务没建（建了也会被房间丢弃）'
+            : '父任务还没指派给任何人，先认领/等队长指派再建子任务');
+        }
+        if (fresh.task.status === 'done') {
+          throw new Error('父任务已完成，不再建子任务');
+        }
+      };
+      checkParent();
       let parentLocal = effectiveTaskSessions[task.id];
       if (!parentLocal
         || !s.sessions.some((x) => x.id === parentLocal)) {
@@ -1696,14 +1897,30 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
       };
       bindTaskSession(subId, childId);
       await s.refreshSessions();
+      checkParent();
       await pushEvent('subtask', {
         subId, parentTaskId: task.id, title, assignee: myId,
         childSessionId: childId, at: Date.now(),
       }, subId);
+      // 立即发布含子对话的快照（0.4.19）：旧版只靠自动
+      // 快照，队长改派/接管父任务时子任务对话内容还没
+      // 到队长手里，交接只有标题。发布失败不回滚事件，
+      // 明说内容待自动快照补发。
+      let snapNote = '';
+      const teamNow = useAppStore.getState().team;
+      if (teamNow) {
+        try {
+          await publish(teamNow.code,
+            teamNow.role === 'captain' ? 'snapshot' : 'member-snapshot',
+            false, [childId, parentLocal]);
+        } catch {
+          snapNote = '；子对话内容快照没发出去，自动快照会补发';
+        }
+      }
       subtaskDraftRef.current = null;
       setSubtaskTitle('');
       setSubtaskFor(null);
-      s.showNotice('子任务已建，子对话已在本机创建');
+      s.showNotice(`子任务已建，子对话已在本机创建${snapNote}`);
     } catch (e) {
       setError(`子任务没建起来：${errText(e)}。再点「建子任务」会复用已建子对话重试，不会重复建。`);
     }
@@ -1736,8 +1953,10 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
         .flatMap((snap) => snap.sessions);
       const memberPick = pickTaskSnapshotSession(memberSessions, task)
         ?? undefined;
+      // 内容判新旧（条数+末条包含），不比跨机 updated：
+      // 时钟偏差时旧版会选到进度少的那份（0.4.19）
       snapSession = memberPick && captainExact
-        ? (memberPick.updated > captainExact.updated
+        ? (sessionHasMoreProgress(memberPick, captainExact)
           || captainExact.messages.length === 0
           ? memberPick : captainExact)
         : memberPick ?? captainExact;
@@ -1752,6 +1971,8 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
         snapshotUpdated: snapSession.updated,
         snapshotMessages: snapSession.messages.length,
         importedUpdated: alreadyImported ? snapSession.updated : 0,
+        boundSession: boundSession.loaded ? boundSession : null,
+        snapshotSession: snapSession,
       })) return bound;
       // 有更新进度：走下面导入新副本改绑（旧副本保留不删）
     }
@@ -2020,6 +2241,11 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
     // 退出删房失败也假报已退。带超时，失败保留房间态
     // 与确认按钮重试；房间已不存在/已被移出视为已退。
     void run(async () => {
+      // 先停同步循环/心跳/自动快照再发 leave（0.4.19）：
+      // 在途长轮询与心跳的自动补 join 会把已退出的人
+      // 拉回房间占席位；队长机另有退出墓碑兜底
+      leavingRef.current = true;
+      setSyncLive(false);
       try {
         await Promise.race([
           pushEvent('leave', {}),
@@ -2028,11 +2254,17 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
         ]);
       } catch (e) {
         if (!api.teamGoneReason(e)) {
+          // 退出失败恢复同步循环（roomKey 未变，靠心跳/
+          // 长轮询 effect 依赖不变不会自重启，手动刷新
+          // 一轮并清标记让后续心跳继续）
+          leavingRef.current = false;
+          setSyncEpoch((n) => n + 1);
           setError(`退出没同步到队长机：${errText(e)}。`
             + '你还在房间里，确认同一 WiFi 后点「确认退出」重试。');
           return;
         }
       }
+      leavingRef.current = false;
       s.setTeam(null);
       setEvents([]);
       eventsRef.current = [];

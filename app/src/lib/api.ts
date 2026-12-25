@@ -1913,10 +1913,12 @@ export async function setPluginEnabled(
  * 即提示并退出房间态，不再无限重连/心跳。 */
 export function teamGoneReason(
   e: unknown,
-): 'team_banned' | 'team_room_gone' | 'team_token_invalid' | null {
+): 'team_banned' | 'team_room_gone' | 'team_token_invalid' | 'team_left' | null {
   if (e instanceof ApiError) {
     if (e.reason === 'team_banned' || e.reason === 'team_room_gone'
-      || e.reason === 'team_token_invalid') return e.reason;
+      || e.reason === 'team_token_invalid' || e.reason === 'team_left') {
+      return e.reason;
+    }
     if (e.status === 403 && /已被队长移出|已被移出/.test(e.message))
       return 'team_banned';
     if (e.status === 403 && /成员令牌不对/.test(e.message))
@@ -1937,26 +1939,37 @@ function mustPersisted(d: { persisted?: boolean }): void {
 }
 
 /** 队长侧：向本机房间推事件（快照/任务分派），成员拉取时带 payload */
-export async function teamPush(args: {
+export interface TeamPushResult { seq: number; deduped: boolean }
+/** 带 deduped 回传的 push（0.4.19）：分配撞幂等键时
+ * deduped=true 表示事件没新入列、房间里是旧事件，
+ * 调用方须复检 assignee 再决定改派/报错，不能把
+ * 撞键当分派成功乐观更新。 */
+export async function teamPushDetailed(args: {
   code: string; type: string; payload: unknown; memberId?: string;
   clientEventId?: string;
-}): Promise<number> {
+}): Promise<TeamPushResult> {
   // 同内容在途去重：分派任务连按回车/双击只推一条事件
   let payloadKey = '';
   try { payloadKey = JSON.stringify(args.payload) ?? ''; } catch { payloadKey = ''; }
   return dedupeInflight(
     `team-push:${args.code}:${args.type}:${payloadKey}`,
     async () => {
-      const d = await post<{ seq: number; persisted?: boolean }>(
+      const d = await post<{ seq: number; persisted?: boolean; deduped?: boolean }>(
         '/api/team/push', {
           code: args.code, type: args.type, payload: args.payload,
           memberId: args.memberId || 'captain',
           clientEventId: args.clientEventId || undefined,
         });
       mustPersisted(d);
-      return num(d.seq);
+      return { seq: num(d.seq), deduped: d.deduped === true };
     },
   );
+}
+export async function teamPush(args: {
+  code: string; type: string; payload: unknown; memberId?: string;
+  clientEventId?: string;
+}): Promise<number> {
+  return (await teamPushDetailed(args)).seq;
 }
 
 /**
@@ -1968,12 +1981,15 @@ export async function teamMirror(args: {
   captainUrl: string; code: string; since?: number; memberId: string;
   /** 长轮询挂起毫秒（增量同步用，队长机有新事件立刻返回） */
   wait?: number;
+  /** 用户手动加入（清队长机退出墓碑）；同步循环绝不带，
+   * leave 后自动补 join 命中墓碑回 team_left 不复活 */
+  explicitJoin?: boolean;
 }): Promise<TeamPull> {
   const wait = Math.min(25_000, Math.max(0, Math.trunc(args.wait ?? 0)));
   const d = await post<TeamPull>('/api/team/mirror', {
     captainUrl: mustCaptainUrl(args.captainUrl),
     code: args.code.trim(), since: args.since ?? 0, memberId: args.memberId,
-    wait,
+    wait, explicitJoin: args.explicitJoin === true || undefined,
   }, wait + 20_000);
   return {
     seq: num(d.seq), members: (d.members ?? []).map(str),
@@ -1984,11 +2000,11 @@ export async function teamMirror(args: {
 
 /** 成员侧回推队长机：聊天/资料/任务状态/子任务/队员快照/
  * 转让接任。经本机 sidecar 代理，队长机按成员白名单把关。 */
-export async function teamPushRemote(args: {
+export async function teamPushRemoteDetailed(args: {
   captainUrl: string; code: string; memberId: string;
   type: string; payload: unknown; clientEventId?: string;
-}): Promise<number> {
-  const d = await post<{ seq: number; persisted?: boolean }>(
+}): Promise<TeamPushResult> {
+  const d = await post<{ seq: number; persisted?: boolean; deduped?: boolean }>(
     '/api/team/push-remote', {
       captainUrl: mustCaptainUrl(args.captainUrl),
       code: args.code.trim(), memberId: args.memberId,
@@ -1996,7 +2012,13 @@ export async function teamPushRemote(args: {
       clientEventId: args.clientEventId || undefined,
     });
   mustPersisted(d);
-  return num(d.seq);
+  return { seq: num(d.seq), deduped: d.deduped === true };
+}
+export async function teamPushRemote(args: {
+  captainUrl: string; code: string; memberId: string;
+  type: string; payload: unknown; clientEventId?: string;
+}): Promise<number> {
+  return (await teamPushRemoteDetailed(args)).seq;
 }
 
 // ---------- 多对话记忆共享（单文件 v39：Ctrl+G 规整，sidecar kv 落组） ----------

@@ -22,6 +22,13 @@ pub struct AttrValue {
     /// 硬未确认（问句/假设）：定版断言也不豁免；软未确认
     /// （草案/暂定）被定版/以此为准/已确认豁免。
     pub hard_tentative: bool,
+    /// 本对所在子句带更新表述（改为/以此为准…）：同毫秒
+    /// 胜负只认本子句标记，不认整节点其它子句的标记
+    /// （负责人改为X 不许劫持同节点预算的胜负，审计 0.4.18）。
+    pub update_marker: bool,
+    /// 本对所在子句（或紧邻纯断言子句）带定版/确认断言：
+    /// 只豁免本对的软 tentative，不豁免其它子句的草案对。
+    pub finalized: bool,
 }
 
 /// 文档索引项。
@@ -276,11 +283,27 @@ fn clean_subject_segment(seg: &str) -> String {
 
 /// 属性原始串内含「主体<的>属性」时主体就取该的之前
 /// （命中位置就近绑定：两主体同属性时第二处不再错绑第一主体）。
+/// 主体候选实为前一事实子句（会议地点定在报告厅/预算定为
+/// 三千元）：定在/定为类子句不作下一属性主体，拒绝后走
+/// 实体就近绑定真主体（审计 0.4.18）。
+fn is_clause_subject(s: &str) -> bool {
+    [
+        "定在", "定为", "设在", "安排在", "位于", "改为", "改成", "更新为",
+        "调整为", "恢复为", "换成", "暂定为", "草案定为",
+    ]
+    .iter()
+    .any(|v| s.contains(v))
+}
+
 fn subject_from_attr_raw(raw: &str) -> String {
     match raw.rfind('的') {
         Some(at) if at > 0 => {
             let subject = clean_subject_segment(&raw[..at]);
-            if js_len(&subject) >= 2 { subject } else { String::new() }
+            if js_len(&subject) >= 2 && !is_clause_subject(&subject) {
+                subject
+            } else {
+                String::new()
+            }
         }
         _ => String::new(),
     }
@@ -305,7 +328,9 @@ fn subject_of_at(body: &str, attr: &str, limit: usize) -> String {
             }
             {
                 let subject = clean_subject_segment(&body[..byte_at]);
-                let valid = if needle.starts_with('的') {
+                let valid = if is_clause_subject(&subject) {
+                    false
+                } else if needle.starts_with('的') {
                     !subject.is_empty()
                 } else {
                     // 逗号主体须像专名：2-12 字且不含动词/虚词尾巴；
@@ -440,16 +465,23 @@ fn subject_of_at(body: &str, attr: &str, limit: usize) -> String {
     String::new()
 }
 
-/// 命中所在句是否为问句/草案/假设/暂定等未确认表述。
-/// 已确认/定版/以此为准等断言标记在场时，草案提及不算未确认
-/// （「草案已确认，预算是2000元」是确认值）；问句/假设标记
-/// 不被断言标记豁免（「如果改为2000元…」仍是假设）。
-/// (tentative, hard)：hard=问句/假设（定版不豁免），
-/// 软=草案/暂定（同句定版断言豁免，跨句定版由检索层豁免）。
-pub(crate) fn tentative_kind_at(body: &str, pos_chars: usize) -> (bool, bool) {
+/// 子句级标记判定（审计 0.4.18）：tentative/update/finalized
+/// 只认本对所在子句（逗号/句号等分隔），不认整节点其它子句
+/// ——负责人改为X 不劫持预算胜负、负责人已经确认 不豁免草案
+/// 预算、草案子句不污染同句负责人对。紧邻的纯断言子句
+/// （以此为准/已经确认/最新决定…，无属性主体）绑回本对；
+/// 前置语境子句（草案里/如果按草案）与后置纯未确认子句
+/// （待确认）绑 tentative。返回 (tentative, hard, update, finalized)：
+/// hard=问句/假设（定版不豁免），软 tentative 被本对 finalized 豁免。
+pub(crate) fn pair_flags_at(body: &str, pos_chars: usize) -> (bool, bool, bool, bool) {
     let chars: Vec<char> = body.chars().collect();
-    let pos = pos_chars.min(chars.len().saturating_sub(1));
-    let is_delim = |c: char| matches!(c, '。' | '；' | '！' | '？' | '!' | '?' | ';' | '\n');
+    if chars.is_empty() {
+        return (false, false, false, false);
+    }
+    let pos = pos_chars.min(chars.len() - 1);
+    let is_delim = |c: char| {
+        matches!(c, '，' | ',' | '。' | '；' | ';' | '、' | '！' | '？' | '!' | '?' | '\n')
+    };
     let mut start = pos;
     while start > 0 && !is_delim(chars[start - 1]) {
         start -= 1;
@@ -458,28 +490,92 @@ pub(crate) fn tentative_kind_at(body: &str, pos_chars: usize) -> (bool, bool) {
     while end < chars.len() && !is_delim(chars[end]) {
         end += 1;
     }
-    let sent: String = chars[start..end].iter().collect();
+    let clause: String = chars[start..end].iter().collect();
+    // 紧邻子句（前/后各一段）
+    let prev_clause: String = if start >= 2 {
+        let mut ps = start - 1;
+        while ps > 0 && !is_delim(chars[ps - 1]) {
+            ps -= 1;
+        }
+        chars[ps..start - 1].iter().collect()
+    } else {
+        String::new()
+    };
+    let next_clause: String = if end < chars.len() {
+        let mut ne = end + 1;
+        while ne < chars.len() && !is_delim(chars[ne]) {
+            ne += 1;
+        }
+        chars[end + 1..ne].iter().collect()
+    } else {
+        String::new()
+    };
+    const ASSERTION_MARKERS: &[&str] = &[
+        "以此为准", "最新决定", "最终决定", "已经确认", "正式确认", "确认通过",
+        "已确认", "正式确定", "已经确定", "已定版", "定版", "拍板", "重新定", "改定",
+    ];
+    // 纯断言子句：去掉断言标记后只剩虚词（负责人已经确认
+    // 剩负责人，不是纯断言，不绑回上一对）
+    let pure_assertion = |seg: &str| -> bool {
+        if seg.is_empty() || js_len(seg) > 14 {
+            return false;
+        }
+        let mut rest = seg.to_string();
+        let mut hit = false;
+        for m in ASSERTION_MARKERS {
+            if rest.contains(m) {
+                hit = true;
+                rest = rest.replace(m, "");
+            }
+        }
+        hit && rest
+            .chars()
+            .all(|c| "就这么了的吧啊嗯好行按此执行".contains(c))
+            && crate::has_final_assertion(seg)
+    };
+    let adjacent_assertion = pure_assertion(&prev_clause) || pure_assertion(&next_clause);
+    let finalized = crate::has_final_assertion(&clause) || adjacent_assertion;
+    let update = crate::has_update_marker(&clause) || adjacent_assertion;
     let question = (end < chars.len() && matches!(chars[end], '？' | '?'))
         || ["吗", "是不是", "是否", "有没有", "能不能", "要不要", "会不会"]
             .iter()
-            .any(|w| sent.contains(w));
-    let hypothetical = ["如果", "假如", "要是", "万一", "假设", "假使", "倘若", "拟如果"]
-        .iter()
-        .any(|w| sent.contains(w));
-    if question || hypothetical {
-        return (true, true);
-    }
-    let draft = [
+            .any(|w| clause.contains(w));
+    const HYPO: &[&str] = &["如果", "假如", "要是", "万一", "假设", "假使", "倘若", "拟如果"];
+    const DRAFT: &[&str] = &[
         "草案", "草稿", "备选", "暂定", "拟定", "待确认", "未确认", "还没确认",
         "尚未确认", "初步方案", "意向方案", "待定",
-    ]
-    .iter()
-    .any(|w| sent.contains(w));
-    if !draft {
-        return (false, false);
+    ];
+    let has_assignment = |seg: &str| {
+        seg.contains('是')
+            || crate::UPDATE_VERBS.iter().any(|v| seg.contains(v))
+            || seg.contains("定为")
+            || seg.contains("定在")
+    };
+    // 前置语境子句：草案里/如果按草案（无赋值）绑本对
+    let prev_context = js_len(&prev_clause) <= 12
+        && !has_assignment(&prev_clause)
+        && (HYPO.iter().any(|w| prev_clause.contains(w))
+            || DRAFT.iter().any(|w| prev_clause.contains(w)));
+    let hypothetical = HYPO.iter().any(|w| clause.contains(w))
+        || (prev_context && HYPO.iter().any(|w| prev_clause.contains(w)));
+    if question || hypothetical {
+        return (true, true, update, finalized);
     }
-    let soft = !crate::has_final_assertion(&sent);
-    (soft, false)
+    // 后置纯未确认子句：待确认/尚未确认（去标记只剩虚词）
+    let next_tentative = {
+        let mut rest = next_clause.clone();
+        let mut hit = false;
+        for m in DRAFT {
+            if rest.contains(m) {
+                hit = true;
+                rest = rest.replace(m, "");
+            }
+        }
+        hit && js_len(&next_clause) <= 10
+            && rest.chars().all(|c| "了的吧啊嗯".contains(c))
+    };
+    let draft = DRAFT.iter().any(|w| clause.contains(w)) || prev_context || next_tentative;
+    (draft && !finalized, false, update, finalized)
 }
 
 
@@ -722,14 +818,50 @@ pub(crate) fn canon_value(raw: &str) -> String {
     }
 }
 
+/// 属性名粘连的未确认词（预算暂定为→预算暂、预算草案定为
+/// →预算草案、暂定预算）：剥离后才进同一冲突组，未确认
+/// 语义由 tentative 标记承载（审计 0.4.18）。
+const ATTR_TENTATIVE_WORDS: &[&str] = &["暂定", "草案", "草稿", "拟定", "待定", "暂"];
+
+fn attr_has_tentative_word(raw: &str) -> bool {
+    let last = raw.split('的').last().unwrap_or(raw);
+    ATTR_TENTATIVE_WORDS
+        .iter()
+        .any(|w| last.ends_with(w) || last.starts_with(w))
+        && js_len(last) > 2
+}
+
 fn clean_attr(a: &str) -> String {
-    let last = a.split('的').last().unwrap_or(a);
-    for suf in ["方面", "最终", "明确", "定"] {
-        if let Some(rest) = last.strip_suffix(suf) {
-            return rest.to_string();
+    let mut last = a.split('的').last().unwrap_or(a).to_string();
+    loop {
+        let mut stripped = false;
+        for suf in ["方面", "最终", "明确", "定"]
+            .iter()
+            .chain(ATTR_TENTATIVE_WORDS.iter())
+        {
+            if let Some(rest) = last.strip_suffix(suf) {
+                if js_len(rest) >= 2 {
+                    last = rest.to_string();
+                    stripped = true;
+                    break;
+                }
+            }
+        }
+        if !stripped {
+            for pre in ATTR_TENTATIVE_WORDS {
+                if let Some(rest) = last.strip_prefix(pre) {
+                    if js_len(rest) >= 2 {
+                        last = rest.to_string();
+                        stripped = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if !stripped {
+            return last;
         }
     }
-    last.to_string()
 }
 
 /// 「不是X，是Y / 不是X而是Y」折叠为「是Y」（X 限同句短段）。
@@ -1006,7 +1138,9 @@ pub(crate) fn extract_pairs(body: &str) -> Vec<AttrValue> {
                     };
                     let (attr, subject) = split_subject_attr(attr, subject);
                     let value: String = chars[val_start..val_end].iter().collect();
-                    let (tentative, hard_tentative) = tentative_kind_at(&norm, i);
+                    let (tentative, hard_tentative, update_marker, finalized) = pair_flags_at(&norm, i);
+                    let tentative = tentative
+                        || (attr_has_tentative_word(&raw_attr) && !finalized);
                     let values = if ["负责人", "主理人", "牵头人"].contains(&attr.as_str()) {
                         split_co_leads(&value).unwrap_or_else(|| vec![value])
                     } else {
@@ -1019,6 +1153,8 @@ pub(crate) fn extract_pairs(body: &str) -> Vec<AttrValue> {
                             value,
                             tentative,
                             hard_tentative,
+                            update_marker,
+                            finalized,
                         });
                     }
                     matched_end = Some(val_end);
@@ -1052,7 +1188,9 @@ pub(crate) fn extract_pairs(body: &str) -> Vec<AttrValue> {
                     };
                     let (attr, subject) = split_subject_attr(attr, subject);
                     let value: String = chars[val_start..val_end].iter().collect();
-                    let (tentative, hard_tentative) = tentative_kind_at(body, i);
+                    let (tentative, hard_tentative, update_marker, finalized) = pair_flags_at(body, i);
+                    let tentative = tentative
+                        || (attr_has_tentative_word(&raw_attr) && !finalized);
                     let values = if ["负责人", "主理人", "牵头人"].contains(&attr.as_str()) {
                         split_co_leads(&value).unwrap_or_else(|| vec![value])
                     } else {
@@ -1065,6 +1203,8 @@ pub(crate) fn extract_pairs(body: &str) -> Vec<AttrValue> {
                             value,
                             tentative,
                             hard_tentative,
+                            update_marker,
+                            finalized,
                         });
                     }
                     matched_end = Some(val_end);
@@ -1087,7 +1227,7 @@ pub(crate) fn extract_pairs(body: &str) -> Vec<AttrValue> {
         }
         let pos = body[..byte_at.min(body.len())].chars().count();
         let subject = subject_of_at(body, attr, pos + attr.chars().count());
-        let (tentative, hard_tentative) = tentative_kind_at(body, pos);
+        let (tentative, hard_tentative, update_marker, finalized) = pair_flags_at(body, pos);
         if !pairs.iter().any(|p| {
             p.attr == attr && p.value == value && p.subject == subject
                 && p.tentative == tentative
@@ -1098,6 +1238,8 @@ pub(crate) fn extract_pairs(body: &str) -> Vec<AttrValue> {
                 value,
                 tentative,
                 hard_tentative,
+                update_marker,
+                finalized,
             });
         }
     };
@@ -1182,9 +1324,9 @@ pub(crate) fn extract_pairs(body: &str) -> Vec<AttrValue> {
             let after = &body[at + marker.len()..];
             // 会议/活动/考试只认「定在」类（会议是周五不是地点）
             let prefixes: &[&str] = if ["会议", "活动", "考试"].contains(&marker) {
-                &["定在", "设在", "安排在", "位于", "改在", "改到", "换成", "改回", "换回", "调回", "恢复到"]
+                &["暂定在", "拟定在", "定在", "设在", "安排在", "位于", "改在", "改到", "换成", "改回", "换回", "调回", "恢复到"]
             } else {
-                &["定在", "设在", "安排在", "位于", "改在", "改到", "换成", "改为", "定为", "改回", "换回", "调回", "恢复到", "恢复为", "是", "为", "：", ":"]
+                &["暂定在", "拟定在", "定在", "设在", "安排在", "位于", "改在", "改到", "换成", "改为", "定为", "改回", "换回", "调回", "恢复到", "恢复为", "是", "为", "：", ":"]
             };
             if let Some(val) = prefixes.iter().find_map(|p| after.strip_prefix(p)) {
                 let mut value: String = val
@@ -1235,6 +1377,28 @@ pub(crate) fn extract_pairs(body: &str) -> Vec<AttrValue> {
         if js_len(&val) >= 2 {
             push_pair(&mut pairs, "地点", val, at);
         }
+    }
+    pairs
+}
+
+/// 属性-值对内容缓存：SLC/intent 全库失效判定逐节点抽对，
+/// 正文不变不重抽（与 doc_entry_cached 同口径，上限整清）。
+pub(crate) fn extract_pairs_cached(body: &str) -> Vec<AttrValue> {
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<HashMap<String, Vec<AttrValue>>>> = OnceLock::new();
+    const CAP: usize = 8192;
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(map) = cache.lock() {
+        if let Some(hit) = map.get(body) {
+            return hit.clone();
+        }
+    }
+    let pairs = extract_pairs(body);
+    if let Ok(mut map) = cache.lock() {
+        if map.len() >= CAP {
+            map.clear();
+        }
+        map.insert(body.to_string(), pairs.clone());
     }
     pairs
 }

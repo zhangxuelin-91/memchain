@@ -1,13 +1,11 @@
 {
-  "version": "0.4.18",
-  "packageUrl": "package-0.4.18.json",
-  "sha256": "853f31d3f6b2d9cb5350fb6be88e02e2e2b41315d8154d8331dd4d73579a0aa4",
-  "notes": "去组件外围模糊矩形，磨砂做回本体，手电筒光束不裁",
+  "version": "0.4.19",
+  "packageUrl": "package-0.4.19.json",
+  "sha256": "048b2a0e850f10977d594997e24be7c172a8e7fcf5a69f9655df12b79a85fc3b",
+  "notes": "0.4.19 团队墓碑记忆事实级交付缓存磨砂去光晕",
   "installer": {
-    "version": "0.4.17",
-    "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.4.17/忆链 MemChain_0.4.17_x64-setup.exe",
-    "notes": "0.4.17 团队记忆预览（含core需装新版）",
-    "sha256": "24d2510cdfa9e8b3426ed7bc62388036df07d726032dee32caf51ad3b83219b5",
-    "size": 34391672
+    "version": "0.4.19",
+    "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.4.19/MemChain_0.4.19_x64-setup.exe",
+    "notes": "0.4.19 团队记忆（含core需装新版）"
   }
 }

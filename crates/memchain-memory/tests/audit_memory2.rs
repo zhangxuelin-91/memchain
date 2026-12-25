@@ -231,7 +231,7 @@ fn pack_relevance_floor() {
     p0.score = 95.0;
     let mk = |n: Node, rank: f64| SearchHit {
         node: n, rank, bm25: rank, vec: 0.0, vec_src: "local".into(),
-        temporal: None, chain_hop: None, correction: None, mistake_blocked: None,
+        temporal: None, superseded_facts: Vec::new(), chain_hop: None, correction: None, mistake_blocked: None,
         anchor_id: None, shared_keys: Vec::new(),
     };
     let hits = vec![mk(rel, 10.0), mk(p0, 1.0)];

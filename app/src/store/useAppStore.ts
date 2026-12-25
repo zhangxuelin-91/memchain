@@ -18,6 +18,7 @@ import { scrubVerbatimText } from '../lib/paths';
 import { roleById, sanitizeDomains } from '../lib/domains';
 import { isProjectDemand } from '../lib/goalPlan';
 import { askNotifyPermission, notifyDone } from '../lib/notify';
+import { processDeliveries } from '../lib/deliverFile';
 import {
   fallbackOrder, loadFallbackSlots, loadHealth, recordHealth, shouldFailover,
 } from '../lib/freeModels';
@@ -1069,6 +1070,32 @@ export const useAppStore = create<AppState>()((set, get) => {
               reply = '（模型没有返回内容，检查模型配置后重试）';
             }
             flush(reply);
+          }
+          // 文件真交付：deliver 块（或「不能发附件」救援）真写进
+          // 本对话工作路径，消息换成文档卡标记再落库（刷新还在）；
+          // 写失败在回复里明示原因并保留内容，不出假卡。
+          if (reply.trim() && !reply.startsWith('调用失败')) {
+            try {
+              const dir = get().sessions.find((x) => x.id === sid)?.workPath
+                || get().health?.workspace || '';
+              const delivered = await processDeliveries(reply, dir, {
+                writeText: (path, content) => api.writeFile(path, content),
+                writeBase64: (path, b64) => api.writeFileBase64(path, b64),
+              });
+              if (delivered.text !== reply) {
+                reply = delivered.text;
+                patchLocal(sid, (s) => ({
+                  ...s,
+                  messages: s.messages.map((msg, i) =>
+                    i === s.messages.length - 1 ? { ...msg, text: reply } : msg),
+                }));
+              }
+              if (delivered.files.length) {
+                showNotice(`已交付 ${delivered.files.map((f) => f.name).join('、')}`);
+              }
+            } catch (e) {
+              showNotice(`文件交付处理失败：${errText(e)}`);
+            }
           }
           if (get().prefs.notifyDone && reply.trim() && !reply.startsWith('调用失败')) {
             notifyDone('忆链已完成', reply.replace(/\s+/g, ' ').slice(0, 100));

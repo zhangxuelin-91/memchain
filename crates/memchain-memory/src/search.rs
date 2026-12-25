@@ -7,7 +7,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
-use crate::doc::{doc_entry_cached, DocEntry};
+use crate::doc::{doc_entry_cached, AttrValue, DocEntry};
 use crate::query::{
     canon_attr_group, has_draft_marker, has_phase_suffix, has_subunit_suffix,
     in_syn_table, parse_query,
@@ -77,6 +77,11 @@ pub struct SearchHit {
     pub vec: f64,
     pub vec_src: String,
     pub temporal: Option<String>,
+    /// 本节点已失效的事实属性（事实级失效，审计 0.4.18）：
+    /// 多事实节点任一事实落败只列该属性，整节点 temporal
+    /// 仍可为 None/latest；全部事实失效才 temporal=superseded。
+    /// 渲染为「其中X已被新版取代」。
+    pub superseded_facts: Vec<String>,
     pub chain_hop: Option<i64>,
     pub correction: Option<Correction>,
     pub mistake_blocked: Option<Correction>,
@@ -95,6 +100,7 @@ impl SearchHit {
             vec,
             vec_src: vec_src.to_string(),
             temporal: None,
+            superseded_facts: Vec::new(),
             chain_hop: None,
             correction: None,
             mistake_blocked: None,
@@ -161,6 +167,7 @@ pub fn clamp_limit(limit: f64) -> usize {
     }
 }
 
+#[derive(Clone)]
 struct CohortItem {
     id: String,
     /// 规范化后的值（canon_value）：同值异写不算冲突。
@@ -168,6 +175,8 @@ struct CohortItem {
     created: i64,
     /// 问句/草案/假设/暂定等未确认表述：不许取代已确认值。
     tentative: bool,
+    /// 硬未确认（问句/假设）：不是事实，不计入事实级失效账。
+    hard_tentative: bool,
     /// 正文带更新表述（改为/以此为准…）：同毫秒批量提炼时
     /// created 分不出新旧，更新版靠它胜出。
     update_marker: bool,
@@ -246,6 +255,9 @@ struct Corpus {
     cohorts: HashMap<String, Vec<CohortItem>>,
     /// 裸词干 -> 类别分组键集（裸主体归组解析，build/查共用）。
     stem_groups: HashMap<String, HashSet<String>>,
+    /// 节点 -> 事实键集（subject|attr，硬未确认对不计）：
+    /// 事实级失效判定（全部失效才整节点 superseded）。
+    node_fact_keys: HashMap<String, Vec<String>>,
     by_id: HashMap<String, usize>,
     children_of: HashMap<String, Vec<String>>,
 }
@@ -294,6 +306,109 @@ fn resolve_subject_key_with(
     subject_group_key(subject)
 }
 
+#[derive(Default)]
+struct CohortData {
+    cohorts: HashMap<String, Vec<CohortItem>>,
+    stem_groups: HashMap<String, HashSet<String>>,
+    node_fact_keys: HashMap<String, Vec<String>>,
+}
+
+/// 时序冲突分组构建（检索与 SLC/intent 失效判定共用同一口径）：
+/// 无主体对该属性语料单主体时归入该主体组、多主体自成一组；
+/// 裸词干主体同词干单类别组时并入、多类别自成一组不猜。
+fn build_cohorts(nodes: &[&Node], pairs_list: &[&[AttrValue]]) -> CohortData {
+    let mut cohorts: HashMap<String, Vec<CohortItem>> = HashMap::new();
+    let mut subjectless: HashMap<String, Vec<CohortItem>> = HashMap::new();
+    let mut subjects_by_attr: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut groups_by_stem: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut node_fact_keys: HashMap<String, Vec<String>> = HashMap::new();
+    let push_fact_key = |node_fact_keys: &mut HashMap<String, Vec<String>>,
+                             id: &str,
+                             key: &str,
+                             hard: bool| {
+        if hard {
+            return;
+        }
+        let keys = node_fact_keys.entry(id.to_string()).or_default();
+        if !keys.iter().any(|k| k == key) {
+            keys.push(key.to_string());
+        }
+    };
+    for pairs in pairs_list {
+        for p in *pairs {
+            if subject_class(p.subject.trim()).is_some() {
+                groups_by_stem
+                    .entry(subject_stem(&p.subject).to_string())
+                    .or_default()
+                    .insert(subject_group_key(&p.subject));
+            }
+        }
+    }
+    for (node_idx, (n, pairs)) in nodes.iter().zip(pairs_list.iter()).enumerate() {
+        // 标题定版断言豁免全节点软 tentative；正文定版只认
+        // 本对子句（p.finalized），不跨子句豁免（审计 0.4.18）
+        let title_finalized = crate::has_title_final_assertion(&n.title);
+        for (pair_idx, p) in pairs.iter().enumerate() {
+            let finalized = p.finalized || title_finalized;
+            let item = CohortItem {
+                id: n.id.clone(),
+                value: crate::doc::canon_value(&p.value),
+                created: n.created,
+                tentative: p.hard_tentative
+                    || (!finalized
+                        && (p.tentative
+                            || has_draft_marker(&p.subject)
+                            || has_draft_marker(&n.title)
+                            || has_draft_marker(&n.kind))),
+                hard_tentative: p.hard_tentative,
+                // 更新标记绑本对子句，不认整节点其它子句
+                update_marker: p.update_marker,
+                seq: node_idx * 1000 + pair_idx,
+            };
+            if p.subject.is_empty() || js_len(&p.subject) < 2 {
+                subjectless
+                    .entry(canon_attr_group(&p.attr).to_string())
+                    .or_default()
+                    .push(item);
+                continue;
+            }
+            // 属性按窄同义归一分组：预算/经费同组，人数/规模、
+            // 时间/日期、预算/费用异属性不并组互相取代。
+            let subject = resolve_subject_key_with(&p.subject, &groups_by_stem);
+            subjects_by_attr
+                .entry(canon_attr_group(&p.attr).to_string())
+                .or_default()
+                .insert(subject.clone());
+            let key = format!("{}|{}", subject, canon_attr_group(&p.attr));
+            push_fact_key(&mut node_fact_keys, &n.id, &key, p.hard_tentative);
+            cohorts.entry(key).or_default().push(item);
+        }
+    }
+    for (attr, items) in subjectless {
+        let key = match subjects_by_attr.get(&attr) {
+            Some(subjects) if subjects.len() == 1 => {
+                format!("{}|{}", subjects.iter().next().unwrap(), attr)
+            }
+            _ => format!("|{attr}"),
+        };
+        for item in &items {
+            push_fact_key(&mut node_fact_keys, &item.id, &key, item.hard_tentative);
+        }
+        cohorts.entry(key).or_default().extend(items);
+    }
+    // 同毫秒平述更新靠传入序/句序定新旧，冲突组不因无时间差
+    // 无更新标记就整组丢弃（旧版最新版不标 latest、旧版不降权）
+    cohorts.retain(|_, list| {
+        let values: HashSet<&str> = list.iter().map(|x| x.value.as_str()).collect();
+        values.len() >= 2
+    });
+    CohortData {
+        cohorts,
+        stem_groups: groups_by_stem,
+        node_fact_keys,
+    }
+}
+
 fn build_corpus(nodes: &[Node], mode: SearchMode) -> Corpus {
     let entries: Vec<Arc<DocEntry>> = nodes.iter().map(doc_entry_cached).collect();
     let mut df: HashMap<String, usize> = HashMap::new();
@@ -317,88 +432,19 @@ fn build_corpus(nodes: &[Node], mode: SearchMode) -> Corpus {
         len_sum += e.len;
         len_legacy_sum += e.len_legacy;
     }
-    let mut cohorts: HashMap<String, Vec<CohortItem>> = HashMap::new();
-    // 无主体对（预算改为2000元）先按属性收集：该属性在语料里
-    // 只有一个主体时归入该主体组（无主体更新取代旧版）；多主体
-    // 时自成一组，不许误取代任一主体；双方都无主体同组互比。
-    let mut subjectless: HashMap<String, Vec<CohortItem>> = HashMap::new();
-    let mut subjects_by_attr: HashMap<String, HashSet<String>> = HashMap::new();
-    // 裸词干主体（青岚）归组：语料里同词干只有一个类别组时
-    // 并入该组；多类别并存（青岚计划+青岚系统）时自成一组，
-    // 不许猜它指哪一个。
-    let mut groups_by_stem: HashMap<String, HashSet<String>> = HashMap::new();
-    if mode != SearchMode::Bm25 {
-        for e in &entries {
-            for p in &e.pairs {
-                if subject_class(p.subject.trim()).is_some() {
-                    groups_by_stem
-                        .entry(subject_stem(&p.subject).to_string())
-                        .or_default()
-                        .insert(subject_group_key(&p.subject));
-                }
-            }
-        }
-    }
-    let resolve_subject_key = |subject: &str| -> String {
-        resolve_subject_key_with(subject, &groups_by_stem)
+    let cohort_data = if mode == SearchMode::Bm25 {
+        CohortData::default()
+    } else {
+        let refs: Vec<&Node> = nodes.iter().collect();
+        let pairs_list: Vec<&[AttrValue]> =
+            entries.iter().map(|e| e.pairs.as_slice()).collect();
+        build_cohorts(&refs, &pairs_list)
     };
-    for (node_idx, (n, e)) in nodes.iter().zip(entries.iter()).enumerate() {
-        if mode == SearchMode::Bm25 {
-            break; // 时序分组只有 hybrid 用
-        }
-        // 定版/以此为准/已确认豁免草案标题与软 tentative：
-        // 草案标题的定版更新不许被 tentative 永久压住
-        let finalized = crate::has_final_assertion(&n.body)
-            || crate::has_final_assertion(&n.title);
-        for (pair_idx, p) in e.pairs.iter().enumerate() {
-            let item = CohortItem {
-                id: n.id.clone(),
-                value: crate::doc::canon_value(&p.value),
-                created: n.created,
-                tentative: p.hard_tentative
-                    || (!finalized
-                        && (p.tentative
-                            || has_draft_marker(&p.subject)
-                            || has_draft_marker(&n.title)
-                            || has_draft_marker(&n.kind))),
-                update_marker: crate::has_update_marker(&n.body),
-                seq: node_idx * 1000 + pair_idx,
-            };
-            if p.subject.is_empty() || js_len(&p.subject) < 2 {
-                subjectless
-                    .entry(canon_attr_group(&p.attr).to_string())
-                    .or_default()
-                    .push(item);
-                continue;
-            }
-            // 属性按窄同义归一分组：预算/经费同组，人数/规模、
-            // 时间/日期、预算/费用异属性不并组互相取代。
-            let subject = resolve_subject_key(&p.subject);
-            subjects_by_attr
-                .entry(canon_attr_group(&p.attr).to_string())
-                .or_default()
-                .insert(subject.clone());
-            cohorts
-                .entry(format!("{}|{}", subject, canon_attr_group(&p.attr)))
-                .or_default()
-                .push(item);
-        }
-    }
-    for (attr, items) in subjectless {
-        let key = match subjects_by_attr.get(&attr) {
-            Some(subjects) if subjects.len() == 1 => {
-                format!("{}|{}", subjects.iter().next().unwrap(), attr)
-            }
-            _ => format!("|{attr}"),
-        };
-        cohorts.entry(key).or_default().extend(items);
-    }
-    // 同毫秒平述更新靠传入序/句序定新旧，冲突组不因无时间差
-    // 无更新标记就整组丢弃（旧版最新版不标 latest、旧版不降权）
-    cohorts.retain(|_, list| {
-        let values: HashSet<&str> = list.iter().map(|x| x.value.as_str()).collect();
-        values.len() >= 2
-    });
+    let (cohorts, groups_by_stem, node_fact_keys) = (
+        cohort_data.cohorts,
+        cohort_data.stem_groups,
+        cohort_data.node_fact_keys,
+    );
     // by_id/children_of 只有 hybrid 因果链扩张用，bm25 跳过
     let by_id: HashMap<String, usize> = if mode == SearchMode::Bm25 {
         HashMap::new()
@@ -439,6 +485,7 @@ fn build_corpus(nodes: &[Node], mode: SearchMode) -> Corpus {
         df_legacy,
         cohorts,
         stem_groups: groups_by_stem,
+        node_fact_keys,
         by_id,
         children_of,
     }
@@ -579,18 +626,19 @@ pub fn apply_mistakes(
     apply_mistakes_inner(q, scored, nodes, mistakes, session_ids, None)
 }
 
-/// topk 版（search_memory 热路径）：拦截扫描只覆盖可能进最终
-/// TopK 的前段（纠正节点定位/注入仍全表按 id 查），大结果集
-/// ×多记错不做全笛卡尔扫描。预计算：每条记错的信号/属性对/
-/// 归一文本、每条命中的归一正文/属性对/二元组只算一遍，
-/// 旧版每对 (记错,命中) 重抽对+重归一+重分词。
+/// limit 版（search_memory 热路径）：拦截扫描先覆盖可能进
+/// 最终 TopK 的前段（max(limit*8,128)），首窗旧说法被拦截
+/// 降权后窗外节点可能升进 TopK 时补扫下一窗，直到 TopK
+/// 名额已被窗内更高分节点占满（截断漏拦，审计 0.4.18）。
+/// 纠正节点定位/注入仍全表按 id 查。预计算：每条记错的
+/// 信号/属性对/有效主体、每窗命中的归一正文/属性对只算一遍。
 fn apply_mistakes_inner(
     q: &str,
     mut scored: Vec<SearchHit>,
     nodes: &[Node],
     mistakes: &[Mistake],
     session_ids: Option<&HashSet<String>>,
-    topk: Option<usize>,
+    limit: Option<usize>,
 ) -> Vec<SearchHit> {
     let node_by_id: HashMap<&str, &Node> = nodes.iter().map(|n| (n.id.as_str(), n)).collect();
     let all: Vec<&Mistake> = mistakes
@@ -612,11 +660,168 @@ fn apply_mistakes_inner(
     if all.is_empty() {
         return scored;
     }
+    // 有效主体（审计 0.4.18）：wrong 对无主体时依次从 correct
+    // 同属性对、绑定 node_id 节点、session 语料主体唯一性继承；
+    // 语料多主体不可判定时 ambiguous——不跨主体拦任何一家
+    // （旧版 wp 无主体时守卫放行，白鹭同值被青岚记错误拦）。
+    #[derive(Clone, Default)]
+    struct PairSubjects {
+        subjects: Vec<String>,
+        ambiguous: bool,
+    }
+    let dedup_subjects = |subjects: Vec<String>| -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for s in subjects {
+            if js_len(&s) >= 2
+                && !out.iter().any(|o| subject_group_key(o) == subject_group_key(&s))
+            {
+                out.push(s);
+            }
+        }
+        out
+    };
+    // session 语料属性对（仅无绑定无主体记错需要时才抽，走缓存；
+    // 懒构建，带主体记错的热路径不付全语料抽对成本）
+    let session_pairs: std::cell::RefCell<Option<Vec<(&Node, Vec<AttrValue>)>>> =
+        std::cell::RefCell::new(None);
+    let resolve_subjects = |pair: &AttrValue,
+                            other_pairs: &[AttrValue],
+                            m: &Mistake|
+     -> PairSubjects {
+        if js_len(&pair.subject) >= 2 {
+            return PairSubjects {
+                subjects: vec![pair.subject.clone()],
+                ambiguous: false,
+            };
+        }
+        // correct/wrong 另一侧同属性对带主体
+        let from_other: Vec<String> = other_pairs
+            .iter()
+            .filter(|p| canon_attr_group(&p.attr) == canon_attr_group(&pair.attr))
+            .map(|p| p.subject.clone())
+            .collect();
+        let from_other = dedup_subjects(from_other);
+        if !from_other.is_empty() {
+            return PairSubjects {
+                subjects: from_other,
+                ambiguous: false,
+            };
+        }
+        // 绑定节点继承：同属性对主体优先（值与 correct 对得上
+        // 的更优先），无同属性对时取绑定节点全部主体
+        if let Some(bound) = m
+            .node_id
+            .as_ref()
+            .and_then(|nid| node_by_id.get(nid.as_str()))
+        {
+            let bound_pairs = crate::doc::extract_pairs_cached(&bound.body);
+            let correct_values: Vec<String> = other_pairs
+                .iter()
+                .filter(|p| canon_attr_group(&p.attr) == canon_attr_group(&pair.attr))
+                .map(|p| crate::doc::canon_value(&p.value))
+                .collect();
+            let same_attr: Vec<&AttrValue> = bound_pairs
+                .iter()
+                .filter(|p| canon_attr_group(&p.attr) == canon_attr_group(&pair.attr))
+                .collect();
+            let value_matched: Vec<String> = same_attr
+                .iter()
+                .filter(|p| {
+                    correct_values.contains(&crate::doc::canon_value(&p.value))
+                        || crate::doc::canon_value(&p.value)
+                            == crate::doc::canon_value(&pair.value)
+                })
+                .map(|p| p.subject.clone())
+                .collect();
+            let value_matched = dedup_subjects(value_matched);
+            if !value_matched.is_empty() {
+                return PairSubjects {
+                    subjects: value_matched,
+                    ambiguous: false,
+                };
+            }
+            let same_attr_subjects =
+                dedup_subjects(same_attr.iter().map(|p| p.subject.clone()).collect());
+            if !same_attr_subjects.is_empty() {
+                return PairSubjects {
+                    subjects: same_attr_subjects,
+                    ambiguous: false,
+                };
+            }
+            let all_subjects =
+                dedup_subjects(bound_pairs.iter().map(|p| p.subject.clone()).collect());
+            if !all_subjects.is_empty() {
+                return PairSubjects {
+                    subjects: all_subjects,
+                    ambiguous: false,
+                };
+            }
+        }
+        // 无绑定：session 语料同属性主体唯一性收窄
+        let in_session = |n: &Node| match &m.session_id {
+            Some(sid) => &n.session_id == sid,
+            None => true,
+        };
+        {
+            let mut slot = session_pairs.borrow_mut();
+            if slot.is_none() {
+                *slot = Some(
+                    nodes
+                        .iter()
+                        .map(|n| (n, crate::doc::extract_pairs_cached(&n.body)))
+                        .collect(),
+                );
+            }
+        }
+        let session_pairs = session_pairs.borrow();
+        let session_pairs = session_pairs.as_ref().unwrap();
+        let mut subjects: Vec<String> = session_pairs
+            .iter()
+            .filter(|(n, _)| in_session(n))
+            .flat_map(|(_, pairs)| pairs.iter())
+            .filter(|p| canon_attr_group(&p.attr) == canon_attr_group(&pair.attr))
+            .map(|p| p.subject.clone())
+            .collect();
+        if subjects.is_empty() && m.session_id.is_some() {
+            // 语料节点未带 session 归属时传入集即作用域语料
+            subjects = session_pairs
+                .iter()
+                .flat_map(|(_, pairs)| pairs.iter())
+                .filter(|p| canon_attr_group(&p.attr) == canon_attr_group(&pair.attr))
+                .map(|p| p.subject.clone())
+                .collect();
+        }
+        let subjects = dedup_subjects(subjects);
+        // 兼容聚类（青岚 vs 青岚计划同簇）：单簇才收窄
+        let mut clusters: Vec<Vec<String>> = Vec::new();
+        for s in subjects {
+            match clusters
+                .iter_mut()
+                .find(|c| c.iter().any(|o| subjects_compatible(o, &s)))
+            {
+                Some(c) => c.push(s),
+                None => clusters.push(vec![s]),
+            }
+        }
+        match clusters.len() {
+            0 => PairSubjects::default(),
+            1 => PairSubjects {
+                subjects: clusters.into_iter().next().unwrap(),
+                ambiguous: false,
+            },
+            _ => PairSubjects {
+                subjects: Vec::new(),
+                ambiguous: true,
+            },
+        }
+    };
     struct MistakePrep {
         strong: Vec<String>,
         weak: Vec<String>,
-        wrong_pairs: Vec<crate::doc::AttrValue>,
-        correct_pairs: Vec<crate::doc::AttrValue>,
+        wrong_pairs: Vec<AttrValue>,
+        correct_pairs: Vec<AttrValue>,
+        wrong_subjects: Vec<PairSubjects>,
+        correct_subjects: Vec<PairSubjects>,
         wrong_norm: String,
         correct_norm: String,
         wrong_head: String,
@@ -627,11 +832,23 @@ fn apply_mistakes_inner(
         .map(|m| {
             let (strong, weak) = mistake_signals(m);
             let wrong_norm = norm_text(&m.wrong);
+            let wrong_pairs = crate::doc::extract_pairs_cached(&m.wrong);
+            let correct_pairs = crate::doc::extract_pairs_cached(&m.correct);
+            let wrong_subjects = wrong_pairs
+                .iter()
+                .map(|p| resolve_subjects(p, &correct_pairs, m))
+                .collect();
+            let correct_subjects = correct_pairs
+                .iter()
+                .map(|p| resolve_subjects(p, &wrong_pairs, m))
+                .collect();
             MistakePrep {
                 strong,
                 weak,
-                wrong_pairs: crate::doc::extract_pairs(&m.wrong),
-                correct_pairs: crate::doc::extract_pairs(&m.correct),
+                wrong_pairs,
+                correct_pairs,
+                wrong_subjects,
+                correct_subjects,
                 wrong_head: wrong_norm.chars().take(24).collect(),
                 wrong_norm,
                 correct_norm: norm_text(&m.correct),
@@ -642,11 +859,48 @@ fn apply_mistakes_inner(
             }
         })
         .collect();
-    // 记错传递闭包（审计缺陷 10）：1000→2000→3000 两条记错，
-    // 问 1000 必须给最终值 3000，拦截标注也指向最终值，
-    // 中间值节点同样拦截。链的连接：下一条 wrong 与本条
-    // correct 同属性同值 / 逐字包含 / 独有强信号全在 correct 里。
+    // 记错传递闭包：1000→2000→3000 两条记错，问 1000 必须给
+    // 最终值 3000，拦截标注也指向最终值，中间值节点同样拦截。
+    // 连接须主体兼容（审计 0.4.18）：只比 attr+value 会把青岚
+    // 链串到白鹭分支；主体不可判定（ambiguous）不连。
+    let union_subjects = |sets: &[PairSubjects]| -> (Vec<String>, bool) {
+        let mut subjects = Vec::new();
+        let mut ambiguous = false;
+        for ps in sets {
+            subjects.extend(ps.subjects.iter().cloned());
+            ambiguous |= ps.ambiguous;
+        }
+        (dedup_subjects(subjects), ambiguous)
+    };
+    let link_subject_ok = |from: usize, next: usize| -> bool {
+        let (from_subjs, from_amb) = union_subjects(&preps[from].correct_subjects);
+        let (next_subjs, next_amb) = union_subjects(&preps[next].wrong_subjects);
+        if !from_subjs.is_empty() && !next_subjs.is_empty() {
+            from_subjs
+                .iter()
+                .any(|a| next_subjs.iter().any(|b| subjects_compatible(a, b)))
+        } else {
+            !from_amb && !next_amb
+        }
+    };
+    let link_strength = |from: usize, next: usize| -> u8 {
+        let (from_subjs, _) = union_subjects(&preps[from].correct_subjects);
+        let (next_subjs, _) = union_subjects(&preps[next].wrong_subjects);
+        if !from_subjs.is_empty()
+            && !next_subjs.is_empty()
+            && from_subjs
+                .iter()
+                .any(|a| next_subjs.iter().any(|b| subjects_compatible(a, b)))
+        {
+            2 // 同主体明确
+        } else {
+            1 // 主体未知但不冲突
+        }
+    };
     let link = |from: usize, next: usize| -> bool {
+        if !link_subject_ok(from, next) {
+            return false;
+        }
         let (cn, wn) = (&preps[from].correct_norm, &preps[next].wrong_norm);
         if js_len(wn) >= 4 && (cn.contains(wn.as_str()) || wn.contains(cn.as_str())) {
             return true;
@@ -664,19 +918,29 @@ fn apply_mistakes_inner(
         let strong = &preps[next].strong;
         strong.len() >= 2 && strong.iter().all(|v| contains_value(cn, v))
     };
-    // resolved[mi] = 链尾记错下标（最终 correct/节点/来源取它）
+    // resolved[mi] = 链尾记错下标（最终 correct/节点/来源取它；
+    // correction 与 mistake_blocked 共用同一链尾）。分支确定性
+    // 选择：同主体优先 → created 最新 → id 字典序，与传入序无关。
     let resolved: Vec<usize> = (0..all.len())
         .map(|mi| {
             let mut cur = mi;
             let mut seen: HashSet<&str> = HashSet::from([all[cur].id.as_str()]);
             loop {
-                let next = (0..all.len()).find(|&n| {
-                    !seen.contains(all[n].id.as_str())
-                        && all[n].created >= all[cur].created
-                        && link(cur, n)
+                let mut candidates: Vec<usize> = (0..all.len())
+                    .filter(|&n| {
+                        !seen.contains(all[n].id.as_str())
+                            && all[n].created >= all[cur].created
+                            && link(cur, n)
+                    })
+                    .collect();
+                candidates.sort_by(|&a, &b| {
+                    link_strength(cur, b)
+                        .cmp(&link_strength(cur, a))
+                        .then_with(|| all[b].created.cmp(&all[a].created))
+                        .then_with(|| all[a].id.cmp(&all[b].id))
                 });
-                match next {
-                    Some(n) => {
+                match candidates.first() {
+                    Some(&n) => {
                         seen.insert(all[n].id.as_str());
                         cur = n;
                     }
@@ -688,29 +952,19 @@ fn apply_mistakes_inner(
         .collect();
     let q_norm = norm_text(q);
     let historical = is_historical_query(q);
-    // 命中预计算只覆盖拦截扫描段
-    let scan_len = topk.map_or(scored.len(), |k| k.min(scored.len()));
-    struct HitPrep {
-        body_norm: String,
-        body_pairs: Vec<crate::doc::AttrValue>,
-        bigrams: HashSet<String>,
-    }
-    let hit_preps: Vec<HitPrep> = scored[..scan_len]
+    let query_hits_wrong: Vec<bool> = preps
         .iter()
-        .map(|x| {
-            let chars: Vec<char> = x.node.body.chars().collect();
-            HitPrep {
-                body_norm: norm_text(&x.node.body),
-                body_pairs: crate::doc::extract_pairs(&x.node.body),
-                bigrams: chars
-                    .windows(2)
-                    .map(|w| w.iter().collect::<String>())
-                    .collect(),
-            }
+        .map(|prep| {
+            prep.strong.iter().any(|v| contains_value(&q_norm, v))
+                || (!prep.weak.is_empty() && prep.weak.iter().all(|t| q.contains(t.as_str())))
         })
         .collect();
+    struct HitPrep {
+        body_norm: String,
+        body_pairs: Vec<AttrValue>,
+        bigrams: HashSet<String>,
+    }
     let tok_in_body = |prep: &HitPrep, body: &str, t: &str| -> bool {
-        // 二字词走二元组集（与 body.contains 等价），其余子串查
         if t.chars().count() == 2 {
             prep.bigrams.contains(t)
         } else {
@@ -723,158 +977,219 @@ fn apply_mistakes_inner(
                 body[..at].ends_with("不是") || body[..at].ends_with("并非")
             })
     };
+    // 主体守卫：命中对主体与记错有效主体兼容才算错误说法；
+    // ambiguous（多主体不可判定）只拦无主体命中；全无主体
+    // 信息时按全局纠正处理。
+    let subject_allows = |ps: &PairSubjects, bp_subject: &str| -> bool {
+        if js_len(bp_subject) < 2 {
+            return true;
+        }
+        if !ps.subjects.is_empty() {
+            ps.subjects
+                .iter()
+                .any(|s| subjects_compatible(s, bp_subject))
+        } else {
+            !ps.ambiguous
+        }
+    };
     let mut inject: Vec<SearchHit> = Vec::new();
     // 同一节点被多条记错命中时只处理一次：拦截降权/纠正加权/
     // 注入都不叠加（两条记错曾把纠正分翻倍、拦截分压到 1.4%）。
     let mut blocked_once: HashSet<String> = HashSet::new();
     let mut corrected_once: HashSet<String> = HashSet::new();
-    for (mi, m) in all.iter().enumerate() {
-        let fin = resolved[mi];
-        let (final_correct, final_node, final_source) = (
-            &all[fin].correct,
-            &all[fin].node_id,
-            &all[fin].source,
-        );
-        let prep = &preps[mi];
-        let (strong, weak) = (&prep.strong, &prep.weak);
-        // 查询是否在问错误说法：独有值/实体出现，或独有弱二元组
-        // 至少 1 个且全覆盖（旧版要求 >=3 个，人名纠正永不触发）
-        let strong_hit = strong.iter().any(|v| contains_value(&q_norm, v));
-        let weak_hit = !weak.is_empty()
-            && weak.iter().all(|t| q.contains(t.as_str()));
-        let query_hits_wrong = strong_hit || weak_hit;
-        let wrong_pairs = &prep.wrong_pairs;
-        let correct_pairs = &preps[fin].correct_pairs;
-        for (hi, x) in scored.iter_mut().take(scan_len).enumerate() {
-            if Some(&x.node.id) == final_node.as_ref() || blocked_once.contains(&x.node.id) {
-                continue;
-            }
-            let hp = &hit_preps[hi];
-            let body = &x.node.body;
-            // 含错误判定：属性槽位同属性同旧值（负责人=李四）最准，
-            // 单纯提及旧人名不误伤；数字/英文独有值+词面重合次之；
-            // 无槽位时整句/高重合兜底。被否定提及（不是李四）不算。
-            let pair_wrong = wrong_pairs.iter().any(|wp| {
-                !correct_pairs.iter().any(|cp| {
-                    canon_attr_group(&cp.attr) == canon_attr_group(&wp.attr)
-                        && crate::doc::canon_value(&cp.value)
-                            == crate::doc::canon_value(&wp.value)
-                }) && !negated_in(body, &wp.value)
-                    && hp.body_pairs.iter().any(|bp| {
-                        // 主体守卫：同属性同值但主体不同（白鹭计划预算
-                        // 2000 vs 青岚计划记错）不是错误说法，不许跨
-                        // 主体误拦；任一方无主体才按全局纠正处理。
-                        !(js_len(&wp.subject) >= 2
-                            && js_len(&bp.subject) >= 2
-                            && !subjects_compatible(&wp.subject, &bp.subject))
-                            && canon_attr_group(&bp.attr) == canon_attr_group(&wp.attr)
-                            && (bp.value == wp.value
-                                || bp.value.starts_with(&wp.value)
-                                || crate::doc::canon_value(&bp.value)
-                                    == crate::doc::canon_value(&wp.value))
-                    })
-            });
-            // 主体冲突：记错带主体、命中同属性对全是别的主体
-            // （白鹭计划预算2000 vs 青岚记错）时，数字强信号/
-            // 词面重合旁路也不许误拦——同值不同主体是两件事。
-            let subject_conflict = wrong_pairs.iter().any(|wp| {
-                js_len(&wp.subject) >= 2
-                    && hp.body_pairs.iter().any(|bp| {
-                        canon_attr_group(&bp.attr) == canon_attr_group(&wp.attr)
-                            && js_len(&bp.subject) >= 2
-                            && !subjects_compatible(&bp.subject, &wp.subject)
-                    })
-                    && !hp.body_pairs.iter().any(|bp| {
-                        canon_attr_group(&bp.attr) == canon_attr_group(&wp.attr)
-                            && (js_len(&bp.subject) < 2
-                                || subjects_compatible(&bp.subject, &wp.subject))
-                    })
-            });
-            let contains_wrong = if subject_conflict {
-                false
-            } else if pair_wrong {
-                true
-            } else {
-                let strong_in_body: Vec<&String> = strong
-                    .iter()
-                    .filter(|v| contains_value(&hp.body_norm, v))
-                    .collect();
-                let weak_all = !weak.is_empty()
-                    && weak.iter().all(|t| tok_in_body(hp, body, t));
-                let ascii_candidate = strong_in_body
-                    .iter()
-                    .any(|v| v.is_ascii() && js_len(v) >= 3);
-                let overlap = if ascii_candidate || !strong_in_body.is_empty() || weak_all {
-                    if prep.wrong_toks.is_empty() {
-                        0.0
-                    } else {
-                        prep.wrong_toks
-                            .iter()
-                            .filter(|t| tok_in_body(hp, body, t))
-                            .count() as f64
-                            / prep.wrong_toks.len() as f64
+    if !historical {
+        // 拦截扫描分窗 + 补扫：窗外节点仍可能升进 TopK 时继续
+        let window = limit
+            .map(|k| (k.max(1) * 8).max(128))
+            .unwrap_or_else(|| scored.len().max(1));
+        let mut scan_start = 0usize;
+        let mut scan_end = window.min(scored.len());
+        loop {
+            let hit_preps: Vec<HitPrep> = scored[scan_start..scan_end]
+                .iter()
+                .map(|x| {
+                    let chars: Vec<char> = x.node.body.chars().collect();
+                    HitPrep {
+                        body_norm: norm_text(&x.node.body),
+                        body_pairs: crate::doc::extract_pairs_cached(&x.node.body),
+                        bigrams: chars
+                            .windows(2)
+                            .map(|w| w.iter().collect::<String>())
+                            .collect(),
                     }
-                } else {
-                    0.0
-                };
-                let ascii_strong_wrong = ascii_candidate && overlap >= 0.15;
-                let sentence_wrong = js_len(&prep.wrong_norm) >= 6
-                    && (hp.body_norm.contains(&prep.wrong_norm)
-                        || hp.body_norm.contains(&prep.wrong_head))
-                    && !strong.iter().any(|v| negated_in(body, v));
-                let overlap_wrong = overlap >= 0.85
-                    && (strong_in_body.iter().any(|v| !negated_in(body, v)) || weak_all);
-                ascii_strong_wrong || sentence_wrong || overlap_wrong
-            };
-            // 泛问（负责人是谁）也拦截旧版，不只问错说法时才拦；
-            // 查历史时旧版正是所求，不拦不注入纠正
-            if contains_wrong && !historical {
-                x.rank = round3(x.rank * 0.12);
-                x.mistake_blocked = Some(Correction {
-                    wrong: m.wrong.clone(),
-                    correct: final_correct.clone(),
-                    source: None,
-                });
-                blocked_once.insert(x.node.id.clone());
+                })
+                .collect();
+            for (mi, m) in all.iter().enumerate() {
+                let fin = resolved[mi];
+                let (final_correct, final_node) = (&all[fin].correct, &all[fin].node_id);
+                let prep = &preps[mi];
+                let (strong, weak) = (&prep.strong, &prep.weak);
+                let wrong_pairs = &prep.wrong_pairs;
+                let correct_pairs = &preps[fin].correct_pairs;
+                for (offset, x) in scored[scan_start..scan_end].iter_mut().enumerate() {
+                    if Some(&x.node.id) == final_node.as_ref()
+                        || blocked_once.contains(&x.node.id)
+                    {
+                        continue;
+                    }
+                    let hp = &hit_preps[offset];
+                    let body = &x.node.body;
+                    // 含错误判定：属性槽位同属性同旧值最准；数字/
+                    // 英文独有值+词面重合次之；无槽位整句/高重合
+                    // 兜底。被否定提及（不是李四）不算。
+                    let pair_wrong = wrong_pairs.iter().enumerate().any(|(wi, wp)| {
+                        !correct_pairs.iter().any(|cp| {
+                            canon_attr_group(&cp.attr) == canon_attr_group(&wp.attr)
+                                && crate::doc::canon_value(&cp.value)
+                                    == crate::doc::canon_value(&wp.value)
+                        }) && !negated_in(body, &wp.value)
+                            && hp.body_pairs.iter().any(|bp| {
+                                subject_allows(&prep.wrong_subjects[wi], &bp.subject)
+                                    && canon_attr_group(&bp.attr)
+                                        == canon_attr_group(&wp.attr)
+                                    && (bp.value == wp.value
+                                        || bp.value.starts_with(&wp.value)
+                                        || crate::doc::canon_value(&bp.value)
+                                            == crate::doc::canon_value(&wp.value))
+                            })
+                    });
+                    // 主体冲突：同属性命中对全是别的主体（或记错
+                    // 主体不可判定而命中带主体）时，强信号/词面
+                    // 重合旁路也不许误拦——同值不同主体是两件事。
+                    let subject_conflict = !pair_wrong
+                        && wrong_pairs.iter().enumerate().any(|(wi, wp)| {
+                            let ps = &prep.wrong_subjects[wi];
+                            (ps.ambiguous || !ps.subjects.is_empty())
+                                && hp.body_pairs.iter().any(|bp| {
+                                    canon_attr_group(&bp.attr)
+                                        == canon_attr_group(&wp.attr)
+                                        && js_len(&bp.subject) >= 2
+                                        && !subject_allows(ps, &bp.subject)
+                                })
+                                && !hp.body_pairs.iter().any(|bp| {
+                                    canon_attr_group(&bp.attr)
+                                        == canon_attr_group(&wp.attr)
+                                        && subject_allows(ps, &bp.subject)
+                                })
+                        });
+                    let contains_wrong = if pair_wrong {
+                        true
+                    } else if subject_conflict {
+                        false
+                    } else {
+                        let strong_in_body: Vec<&String> = strong
+                            .iter()
+                            .filter(|v| contains_value(&hp.body_norm, v))
+                            .collect();
+                        let weak_all = !weak.is_empty()
+                            && weak.iter().all(|t| tok_in_body(hp, body, t));
+                        let ascii_candidate = strong_in_body
+                            .iter()
+                            .any(|v| v.is_ascii() && js_len(v) >= 3);
+                        let overlap = if ascii_candidate
+                            || !strong_in_body.is_empty()
+                            || weak_all
+                        {
+                            if prep.wrong_toks.is_empty() {
+                                0.0
+                            } else {
+                                prep.wrong_toks
+                                    .iter()
+                                    .filter(|t| tok_in_body(hp, body, t))
+                                    .count() as f64
+                                    / prep.wrong_toks.len() as f64
+                            }
+                        } else {
+                            0.0
+                        };
+                        let ascii_strong_wrong = ascii_candidate && overlap >= 0.15;
+                        let sentence_wrong = js_len(&prep.wrong_norm) >= 6
+                            && (hp.body_norm.contains(&prep.wrong_norm)
+                                || hp.body_norm.contains(&prep.wrong_head))
+                            && !strong.iter().any(|v| negated_in(body, v));
+                        let overlap_wrong = overlap >= 0.85
+                            && (strong_in_body.iter().any(|v| !negated_in(body, v))
+                                || weak_all);
+                        ascii_strong_wrong || sentence_wrong || overlap_wrong
+                    };
+                    if contains_wrong {
+                        x.rank = round3(x.rank * 0.12);
+                        x.mistake_blocked = Some(Correction {
+                            wrong: m.wrong.clone(),
+                            correct: final_correct.clone(),
+                            source: None,
+                        });
+                        blocked_once.insert(x.node.id.clone());
+                    }
+                }
             }
-        }
-        if !query_hits_wrong || historical {
-            continue;
+            if scan_end >= scored.len() {
+                break;
+            }
+            // 补扫判据：窗内已有 limit 条分高于窗外最高分，
+            // 窗外节点不可能升进 TopK，才停；否则补扫下一窗
+            let topk = limit.unwrap_or(usize::MAX);
+            let max_unscanned = scored[scan_end..]
+                .iter()
+                .map(|x| x.rank)
+                .fold(f64::MIN, f64::max);
+            let above = scored[..scan_end]
+                .iter()
+                .filter(|x| x.rank > max_unscanned)
+                .count();
+            if above >= topk {
+                break;
+            }
+            scan_start = scan_end;
+            scan_end = (scan_end + window).min(scored.len());
         }
         // 纠正后节点优先：已在结果中则加权标注；不在则从语料注入
-        let corr_node_id = final_node
-            .as_ref()
-            .filter(|nid| node_by_id.contains_key(nid.as_str()))
-            .or(m.node_id.as_ref());
-        let corr_idx = corr_node_id
-            .and_then(|nid| scored.iter().rposition(|x| &x.node.id == nid));
-        if let Some(idx) = corr_idx {
-            if corrected_once.insert(scored[idx].node.id.clone()) {
-                let corr = &mut scored[idx];
-                corr.rank = round3(corr.rank * 1.8 + 2.0);
-                corr.correction = Some(Correction {
-                    wrong: m.wrong.clone(),
-                    correct: final_correct.clone(),
-                    source: Some(final_source.clone()),
-                });
+        for (mi, m) in all.iter().enumerate() {
+            if !query_hits_wrong[mi] {
+                continue;
             }
-        } else if let Some(n) = corr_node_id
-            .and_then(|nid| node_by_id.get(nid.as_str()))
-        {
-            if corrected_once.insert(n.id.clone()) && !inject.iter().any(|h| h.node.id == n.id) {
-                let mut hit = SearchHit::bare(
-                    (*n).clone(),
-                    scored.first().map(|x| x.rank).unwrap_or(1.0) + 2.0,
-                    0.0,
-                    0.0,
-                    "mistake-book",
-                );
-                hit.correction = Some(Correction {
-                    wrong: m.wrong.clone(),
-                    correct: final_correct.clone(),
-                    source: Some(final_source.clone()),
-                });
-                inject.push(hit);
+            let fin = resolved[mi];
+            let (final_correct, final_node, final_source) = (
+                &all[fin].correct,
+                &all[fin].node_id,
+                &all[fin].source,
+            );
+            let corr_node_id = final_node
+                .as_ref()
+                .filter(|nid| node_by_id.contains_key(nid.as_str()))
+                .or(m.node_id.as_ref());
+            let corr_idx = corr_node_id
+                .and_then(|nid| scored.iter().rposition(|x| &x.node.id == nid));
+            if let Some(idx) = corr_idx {
+                if corrected_once.insert(scored[idx].node.id.clone()) {
+                    let corr = &mut scored[idx];
+                    corr.rank = round3(corr.rank * 1.8 + 2.0);
+                    corr.correction = Some(Correction {
+                        wrong: m.wrong.clone(),
+                        correct: final_correct.clone(),
+                        source: Some(final_source.clone()),
+                    });
+                }
+            } else if let Some(n) =
+                corr_node_id.and_then(|nid| node_by_id.get(nid.as_str()))
+            {
+                if corrected_once.insert(n.id.clone())
+                    && !inject.iter().any(|h| h.node.id == n.id)
+                {
+                    let mut hit = SearchHit::bare(
+                        (*n).clone(),
+                        scored.first().map(|x| x.rank).unwrap_or(1.0) + 2.0,
+                        0.0,
+                        0.0,
+                        "mistake-book",
+                    );
+                    hit.correction = Some(Correction {
+                        wrong: m.wrong.clone(),
+                        correct: final_correct.clone(),
+                        source: Some(final_source.clone()),
+                    });
+                    inject.push(hit);
+                }
             }
         }
     }
@@ -898,25 +1213,31 @@ fn apply_mistakes_inner(
     scored
 }
 
-/// 历史意图：明说原来/最初/旧版…时查旧版；但「不要原来的数，
-/// 现在多少」是否定旧版不是查旧版，标记前紧贴否定词时不算
-/// （审计实测误判 oldest）。
-fn is_historical_query(q: &str) -> bool {
-    [
-        "上一版", "改之前", "上一次", "上次", "上回", "先前", "此前", "旧值",
-        "原来", "最初", "旧版", "旧的", "历史", "曾经", "以前", "原先",
-    ]
-    .iter()
-    .any(|marker| {
+/// 历史意图模式（审计 0.4.18）：「上一版/上次/改之前」问的是
+/// 现值前一不同值版本（Prev），「原来/最初」问最早版（Oldest）；
+/// 旧版一律取最旧，上一版问法答错版本、现值还被标 superseded。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HistMode {
+    Prev,
+    Oldest,
+}
+
+/// 历史意图判定：否定旧版（不要原来的数/旧版作废，现在多少）
+/// 不是查历史；上次说的…现在多少是续聊查现值。Prev 标记
+/// （更具体）优先于 Oldest 标记；先前/此前/旧版/以前等
+/// 模糊旧版说法按 Prev（紧邻的上一版）理解。
+fn historical_mode(q: &str) -> Option<HistMode> {
+    const PREV: &[&str] = &[
+        "上一版", "前一版", "改之前", "变更之前", "修改之前", "更新之前",
+        "调整之前", "上一次", "上次", "上回", "先前", "此前", "旧值",
+        "旧版", "旧的", "历史", "曾经", "以前", "原先",
+    ];
+    const OLDEST: &[&str] = &["原来", "最初", "最早", "起初", "一开始", "初始版"];
+    let marker_live = |marker: &str| -> bool {
         q.match_indices(marker).any(|(at, _)| {
             let before = &q[..at];
             let after = &q[at + marker.len()..];
-            // 否定在标记前（不要原来的数）或紧跟标记后
-            // （旧版作废/以前的不要了，现在多少）都不是查
-            // 历史；旧版只看标记前，这类问法误判 oldest
-            // 把作废旧值当答案放大。
-            // 上次说的/定的…现在多少是续聊查现值，不是查历史
-            !((marker == &"上次" || marker == &"上回" || marker == &"上一次")
+            !((marker == "上次" || marker == "上回" || marker == "上一次")
                 && (q.contains("现在") || q.contains("目前") || q.contains("如今")))
                 && !["不要", "不是", "不用", "别用", "别看", "勿用", "非"]
                     .iter()
@@ -924,46 +1245,60 @@ fn is_historical_query(q: &str) -> bool {
                 && !{
                     // 标记所在小句（逗号前）里带作废/不要：
                     // 「旧版预算作废了，…」「以前的预算不要了，…」
-                    let clause = after.split(['，', ',', '；', ';', '。'])
-                        .next().unwrap_or("");
+                    let clause = after
+                        .split(['，', ',', '；', ';', '。'])
+                        .next()
+                        .unwrap_or("");
                     clause.chars().count() <= 14
                         && ["作废", "不要", "不用", "已废", "废弃", "过时", "不算", "无效"]
-                            .iter().any(|neg| clause.contains(neg))
+                            .iter()
+                            .any(|neg| clause.contains(neg))
                 }
         })
-    })
+    };
+    if PREV.iter().any(|m| marker_live(m)) {
+        Some(HistMode::Prev)
+    } else if OLDEST.iter().any(|m| marker_live(m)) {
+        Some(HistMode::Oldest)
+    } else {
+        None
+    }
 }
 
-/// 时序冲突组胜者：时间优先；同刻以更新表述定新旧（批量提炼
-/// 同毫秒时传入顺序不可靠，旧版排前面曾误判 latest）。
-/// historical 时反过来取最早版。
-fn cohort_winner<'a>(
-    list: &'a [CohortItem],
-    historical: bool,
-    seek_tentative: bool,
-) -> Option<&'a CohortItem> {
-    // 问句/草案/假设不时序取代已确认：有已确认值时胜者只从
-    // 已确认里选（哪怕草案更新）；用户明问草案时反过来只看草案。
-    let pool: Vec<&CohortItem> = if seek_tentative && list.iter().any(|x| x.tentative) {
+fn is_historical_query(q: &str) -> bool {
+    historical_mode(q).is_some()
+}
+
+/// 胜者候选池：问句/草案/假设不时序取代已确认，有已确认值时
+/// 只从已确认里选；用户明问草案时反过来只看草案。
+fn cohort_pool<'a>(list: &'a [CohortItem], seek_tentative: bool) -> Vec<&'a CohortItem> {
+    if seek_tentative && list.iter().any(|x| x.tentative) {
         list.iter().filter(|x| x.tentative).collect()
     } else if list.iter().any(|x| !x.tentative) {
         list.iter().filter(|x| !x.tentative).collect()
     } else {
         list.iter().collect()
-    };
-    pool.into_iter().reduce(|a, x| {
-        // 同刻：更新标记定新旧；都无标记的平述更新靠传入序/
-        // 句序（后传入/后句为新版），历史问法取最早传入者
+    }
+}
+
+/// 时序冲突组胜者：时间优先；同刻以本对子句更新表述定新旧；
+/// 同刻平述靠传入序/句序。oldest 时反过来取最早版。
+fn cohort_winner<'a>(
+    list: &'a [CohortItem],
+    oldest: bool,
+    seek_tentative: bool,
+) -> Option<&'a CohortItem> {
+    cohort_pool(list, seek_tentative).into_iter().reduce(|a, x| {
         // 同值重复的胜者身份按 id 定死（结果不随传入序漂移）；
         // 异值平述才靠传入序定新旧
         let seq_tie = if x.value == a.value {
             x.id < a.id
-        } else if historical {
+        } else if oldest {
             x.seq < a.seq
         } else {
             x.seq > a.seq
         };
-        let x_wins = if historical {
+        let x_wins = if oldest {
             x.created < a.created
                 || (x.created == a.created && !x.update_marker && a.update_marker)
                 || (x.created == a.created
@@ -984,39 +1319,124 @@ fn cohort_winner<'a>(
     })
 }
 
-/// 当前口径下已被取代的节点 id 集（Zep/Graphiti 双时态失效：
-/// 旧边失效不删除）。胜者同值旧节点不算失效（值仍是当前值）；
-/// 节点在任一冲突组落败即入集。查历史时不使用本集。
-/// 节点集里已被新版取代的 id（intent 关联事实排除旧版用）。
-pub(crate) fn superseded_node_ids(nodes: &[Node]) -> HashSet<String> {
-    superseded_ids(&build_corpus(nodes, SearchMode::Hybrid))
+/// 胜者值集（共同负责人多值同为现值）：胜者节点同刻的全部值。
+fn winner_values<'a>(list: &'a [CohortItem], winner: &CohortItem) -> HashSet<&'a str> {
+    list.iter()
+        .filter(|x| x.id == winner.id && x.created == winner.created)
+        .map(|x| x.value.as_str())
+        .collect()
 }
 
-fn superseded_ids(corpus: &Corpus) -> HashSet<String> {
-    let mut out = HashSet::new();
-    for list in corpus.cohorts.values() {
-        if let Some(winner) = cohort_winner(list, false, false) {
-            // 胜者值集（共同负责人多值）：任一值在集内不失效
-            let winner_values: HashSet<&str> = list
-                .iter()
-                .filter(|x| x.id == winner.id && x.created == winner.created)
-                .map(|x| x.value.as_str())
+/// 历史目标版：Prev = 现值前一不同值版本中最新者（A→B→A 的
+/// 上一版是 B）；Oldest = 最早版。无不同值版本时 None。
+fn cohort_historical_target<'a>(
+    list: &'a [CohortItem],
+    mode: HistMode,
+    seek_tentative: bool,
+) -> Option<&'a CohortItem> {
+    match mode {
+        HistMode::Oldest => cohort_winner(list, true, seek_tentative),
+        HistMode::Prev => {
+            let current = cohort_winner(list, false, seek_tentative)?;
+            let current_values = winner_values(list, current);
+            let rest: Vec<CohortItem> = cohort_pool(list, seek_tentative)
+                .into_iter()
+                .filter(|x| !current_values.contains(x.value.as_str()))
+                .cloned()
                 .collect();
-            // 节点在本组有任一现值就不整节点失效
-            let mut current_ids: HashSet<&str> = HashSet::new();
-            for item in list {
-                if winner_values.contains(item.value.as_str()) {
-                    current_ids.insert(item.id.as_str());
-                }
+            if rest.is_empty() {
+                return None;
             }
+            // rest 是克隆集，胜者身份回映射到原 list 同 id/值/时刻项
+            let picked = cohort_winner(&rest, false, false)?;
+            list.iter().find(|x| {
+                x.id == picked.id && x.value == picked.value && x.created == picked.created
+                    && x.seq == picked.seq
+            })
+        }
+    }
+}
+
+/// 事实级失效状态（审计 0.4.18）：失效粒度是 (node, subject|attr)
+/// 事实而非整节点。多事实节点任一事实落败只进 partial 标注，
+/// 全部事实失效才进 fully（整节点 superseded/邻居与 intent
+/// 排除/SLC 沉底都只认 fully；存在任一现行事实对即有资格）。
+#[derive(Default)]
+pub(crate) struct FactStatus {
+    pub fully: HashSet<String>,
+    /// 节点 -> 已失效事实属性名（去重排序，渲染标注用）
+    pub partial: HashMap<String, Vec<String>>,
+}
+
+fn fact_status(cohorts: &HashMap<String, Vec<CohortItem>>,
+               node_fact_keys: &HashMap<String, Vec<String>>) -> FactStatus {
+    // (node, fact_key) 现行 / 失效
+    let mut current_facts: HashSet<(&str, &str)> = HashSet::new();
+    let mut stale_facts: HashSet<(&str, &str)> = HashSet::new();
+    for (key, list) in cohorts {
+        if let Some(winner) = cohort_winner(list, false, false) {
+            let values = winner_values(list, winner);
             for item in list {
-                if item.id != winner.id && !current_ids.contains(item.id.as_str()) {
-                    out.insert(item.id.clone());
+                if item.hard_tentative {
+                    continue;
+                }
+                if values.contains(item.value.as_str()) {
+                    current_facts.insert((item.id.as_str(), key.as_str()));
+                } else {
+                    stale_facts.insert((item.id.as_str(), key.as_str()));
                 }
             }
         }
     }
-    out
+    let mut status = FactStatus::default();
+    for (node_id, keys) in node_fact_keys {
+        if keys.is_empty() {
+            continue;
+        }
+        let mut stale_attrs: Vec<String> = Vec::new();
+        let mut all_stale = true;
+        for key in keys {
+            let stale = stale_facts.contains(&(node_id.as_str(), key.as_str()));
+            let current = current_facts.contains(&(node_id.as_str(), key.as_str()))
+                || !stale; // 不在冲突组/同值组 = 现行事实
+            if stale {
+                let attr = key.rsplit('|').next().unwrap_or(key).to_string();
+                if !stale_attrs.contains(&attr) {
+                    stale_attrs.push(attr);
+                }
+            }
+            if current {
+                all_stale = false;
+            }
+        }
+        if !stale_attrs.is_empty() {
+            stale_attrs.sort();
+            status.partial.insert(node_id.clone(), stale_attrs);
+            if all_stale {
+                status.fully.insert(node_id.clone());
+            }
+        }
+    }
+    status
+}
+
+/// 节点集事实级失效状态（SLC/intent 共用；pairs 走内容缓存，
+/// 不建检索 df/向量）。
+pub(crate) fn fact_status_of(nodes: &[&Node]) -> FactStatus {
+    let pairs_owned: Vec<Vec<AttrValue>> = nodes
+        .iter()
+        .map(|n| crate::doc::extract_pairs_cached(&n.body))
+        .collect();
+    let pairs_list: Vec<&[AttrValue]> =
+        pairs_owned.iter().map(|p| p.as_slice()).collect();
+    let data = build_cohorts(nodes, &pairs_list);
+    fact_status(&data.cohorts, &data.node_fact_keys)
+}
+
+/// 全部事实已被新版取代的节点 id 集（intent 关联事实排除用；
+/// 部分失效节点有现行事实，不入集）。
+pub(crate) fn superseded_node_ids(nodes: &[Node]) -> HashSet<String> {
+    fact_status_of(&nodes.iter().collect::<Vec<_>>()).fully
 }
 
 /// 命中确定性排序：分高优先，同分新者优先，再同 id 字典序。
@@ -1041,6 +1461,7 @@ fn offer_neighbor(
     shared_keys: Vec<String>,
     in_scored: &HashSet<String>,
     superseded: &HashSet<String>,
+    partial_facts: &HashMap<String, Vec<String>>,
 ) {
     if rank <= 0.0 || in_scored.contains(&node.id) || superseded.contains(&node.id) {
         return;
@@ -1056,6 +1477,7 @@ fn offer_neighbor(
         }
         None => {
             let mut hit = SearchHit::bare(node.clone(), rank, 0.0, 0.0, "graph-neighbor");
+            hit.superseded_facts = partial_facts.get(&node.id).cloned().unwrap_or_default();
             hit.anchor_id = Some(anchor_id.to_string());
             hit.shared_keys = shared_keys;
             extra.push(hit);
@@ -1078,15 +1500,19 @@ pub fn search_memory(
         return Vec::new();
     }
     let corpus = build_corpus(nodes, opts.mode);
-    let historical = is_historical_query(&q);
-    // 已被新版取代的节点集：不只查该属性时才失效——泛问时旧值
-    // 节点靠词面重复压过新版、摘要注入又不带旧版标注，是旧事实
-    // 回流污染（探针实测）。查历史时旧版正是所求，不失效。
-    let superseded: HashSet<String> = if opts.mode == SearchMode::Bm25 || historical {
-        HashSet::new()
-    } else {
-        superseded_ids(&corpus)
-    };
+    let hist_mode = historical_mode(&q);
+    let historical = hist_mode.is_some();
+    // 事实级失效：fully=全部事实失效（整节点 superseded/邻居
+    // 与锚点排除），partial=部分事实失效（只标注失效属性，
+    // 仍有现行事实可答/可作邻居）。查历史时旧版正是所求，
+    // 不失效、不标注部分失效。
+    let (superseded, partial_facts): (HashSet<String>, HashMap<String, Vec<String>>) =
+        if opts.mode == SearchMode::Bm25 || historical {
+            (HashSet::new(), HashMap::new())
+        } else {
+            let status = fact_status(&corpus.cohorts, &corpus.node_fact_keys);
+            (status.fully, status.partial)
+        };
     let n_docs = nodes.len() as f64;
     let (k1, b) = (1.5f64, 0.75f64);
     let idf_of = |df: &HashMap<String, usize>, t: &str| -> f64 {
@@ -1277,9 +1703,10 @@ pub fn search_memory(
                 let mut joint = 0.0f64;
                 let (mut draft_subject, mut phase_subject) = (false, false);
                 let (mut subject_exact, mut subject_mismatch) = (false, false);
-                let finalized = crate::has_final_assertion(&n.body)
-                    || crate::has_final_assertion(&n.title);
+                let title_finalized = crate::has_title_final_assertion(&n.title);
                 for p in &e.pairs {
+                    // 定版豁免绑本对子句/标题，不认整节点其它子句
+                    let finalized = p.finalized || title_finalized;
                     if p.tentative && !seek_tentative && !finalized {
                         draft_subject = true;
                     }
@@ -1385,11 +1812,14 @@ pub fn search_memory(
                 {
                     rank = 0.0;
                 }
-                // 时序取代：本节点属于查询所问冲突组时胜出版放大、落败版压低
-                let mut temporal: Option<&str> = None;
-                // 所问属性在本节点是现值（无冲突组/同值）：多事实
-                // 节点不因另一属性被取代而整节点标 superseded
+                // 时序取代（事实级）：所问事实的胜出/目标版放大；
+                // 所问事实失效才整节点标 superseded，部分失效
+                // 只带 superseded_facts 标注（审计 0.4.18）
+                let mut target_temporal: Option<&str> = None;
                 let mut queried_current = false;
+                let mut queried_stale = false;
+                let mut queried_latest = false;
+                let mut queried_latest_demote = false;
                 for p in &e.pairs {
                     let subjectless = js_len(&p.subject) < 2;
                     if !subjectless && !query_mentions_subject(&pq.clean, &p.subject) {
@@ -1466,53 +1896,88 @@ pub fn search_memory(
                             continue;
                         }
                     };
-                    let winner = cohort_winner(list, historical, seek_tentative);
-                    if let Some(winner) = winner {
-                        // 胜者值集：共同负责人多值同为现值
-                        let winner_values: HashSet<&str> = list
-                            .iter()
-                            .filter(|x| x.id == winner.id && x.created == winner.created)
-                            .map(|x| x.value.as_str())
-                            .collect();
-                        if winner.id == n.id
-                            && winner_values
-                                .contains(crate::doc::canon_value(&p.value).as_str())
+                    let current_winner = cohort_winner(list, false, seek_tentative);
+                    if let Some(current_winner) = current_winner {
+                        let current_values = winner_values(list, current_winner);
+                        let (target, target_label) = match hist_mode {
+                            None => (Some(current_winner), "latest"),
+                            Some(HistMode::Prev) => (
+                                cohort_historical_target(list, HistMode::Prev, seek_tentative),
+                                "prev",
+                            ),
+                            Some(HistMode::Oldest) => (
+                                cohort_historical_target(list, HistMode::Oldest, seek_tentative),
+                                "oldest",
+                            ),
+                        };
+                        let value = crate::doc::canon_value(&p.value);
+                        let target_values: HashSet<&str> = target
+                            .map(|t| winner_values(list, t))
+                            .unwrap_or_default();
+                        if target.map_or(false, |t| t.id == n.id)
+                            && target_values.contains(value.as_str())
                         {
-                            temporal =
-                                Some(if historical { "oldest" } else { "latest" });
-                            break;
-                        } else if winner_values
-                            .contains(crate::doc::canon_value(&p.value).as_str())
-                        {
-                            // 同值异写/共同值不是旧版，不标 superseded
+                            target_temporal = Some(target_label);
                             queried_current = true;
-                            continue;
-                        } else if winner.id != n.id {
-                            // 不立即 break：同节点另一对可能是现值
-                            // （共同负责人/多事实），扫完再定
-                            temporal = Some("superseded");
-                            continue;
+                        } else if target_values.contains(value.as_str()) {
+                            // 与目标版同值（重复记录）不是旧版
+                            queried_current = true;
+                        } else if hist_mode.is_some()
+                            && current_winner.id == n.id
+                            && current_values.contains(value.as_str())
+                        {
+                            // 历史模式现值标 latest，不标 superseded
+                            queried_latest = true;
+                            queried_latest_demote = target.is_some();
+                        } else if current_values.contains(value.as_str()) {
+                            queried_current = true;
+                        } else {
+                            queried_stale = true;
                         }
-                        queried_current = true;
                     }
                 }
-                if temporal == Some("superseded") && queried_current {
-                    temporal = None;
+                let mut temporal: Option<&str> = None;
+                if let Some(label) = target_temporal {
+                    temporal = Some(label);
+                    rank *= 1.9;
+                    if queried_stale {
+                        rank *= 0.85; // 另一所问事实已失效，温和压低
+                    }
+                } else if queried_stale && !queried_current && !queried_latest {
+                    temporal = Some("superseded");
+                    rank *= 0.32;
+                } else if queried_stale {
+                    if queried_latest {
+                        temporal = Some("latest");
+                    }
+                    rank *= 0.85;
+                } else if queried_latest {
+                    temporal = Some("latest");
+                    if queried_latest_demote {
+                        rank *= 0.55; // 查历史时现值让位于目标版
+                    }
                 }
-                match temporal {
-                    Some("latest") | Some("oldest") => rank *= 1.9,
-                    Some("superseded") => rank *= 0.32,
-                    _ => {}
-                }
-                // 未问该属性但本节点已失效：标注旧版并温和降权，
-                // 摘要注入带「旧版，已被新版取代」，不裸奔污染
-                if temporal.is_none() && !queried_current && superseded.contains(&n.id) {
+                // 未问该属性但全部事实已失效：标注旧版并温和降权，
+                // 摘要注入带「旧版，已被新版取代」，不裸奔污染。
+                // 部分失效不整节点标注，只带失效属性并轻微降权。
+                if temporal.is_none()
+                    && !queried_current
+                    && !queried_latest
+                    && superseded.contains(&n.id)
+                {
                     temporal = Some("superseded");
                     rank *= 0.55;
+                } else if temporal.is_none()
+                    && !queried_current
+                    && partial_facts.contains_key(&n.id)
+                {
+                    rank *= 0.92;
                 }
                 let mut hit =
                     SearchHit::bare(n.clone(), round3(rank), round3(s), round3(vec), vec_src);
                 hit.temporal = temporal.map(|t| t.to_string());
+                hit.superseded_facts =
+                    partial_facts.get(&n.id).cloned().unwrap_or_default();
                 hit
             })
             .collect::<Vec<SearchHit>>();
@@ -1529,7 +1994,11 @@ pub fn search_memory(
         for h in hits.iter_mut().filter(|h| h.rank > 0.0) {
             let age_days = (newest_hit - h.node.created).max(0) as f64 / 86_400_000.0;
             let fresh = 0.5f64.powf(age_days / 45.0);
-            let rec = if historical { 1.0 - fresh } else { fresh };
+            let rec = match hist_mode {
+                Some(HistMode::Oldest) => 1.0 - fresh,
+                Some(HistMode::Prev) => 0.5, // 上一版不靠新近度排序
+                None => fresh,
+            };
             h.rank = round3(h.rank * (1.0 + (rec - 0.5) * 0.08));
         }
         hits
@@ -1759,6 +2228,7 @@ pub fn search_memory(
                             shared_keys,
                             &in_scored,
                             &superseded,
+                            &partial_facts,
                         );
                     }
                 }
@@ -1804,6 +2274,7 @@ pub fn search_memory(
                             shared_keys,
                             &in_scored,
                             &superseded,
+                            &partial_facts,
                         );
                     }
                 }
@@ -1973,9 +2444,14 @@ pub fn search_memory(
                             });
                             // rank 按离锚点跳数衰减，与返回顺序一致
                             hit.chain_hop = Some(hop);
-                            // 链上旧版事实标注失效（链序保留，值不裸奔）
+                            // 链上旧版事实标注失效（链序保留，值不裸奔）：
+                            // 全失效整节点标 superseded，部分失效带属性
                             if hit.temporal.is_none() && superseded.contains(id) {
                                 hit.temporal = Some("superseded".to_string());
+                            }
+                            if hit.superseded_facts.is_empty() {
+                                hit.superseded_facts =
+                                    partial_facts.get(id).cloned().unwrap_or_default();
                             }
                             hit.rank =
                                 round3(anchor.rank * 0.98f64.powi(hop.unsigned_abs() as i32));
@@ -2027,7 +2503,7 @@ pub fn search_memory(
             nodes,
             mistakes,
             opts.session_ids.as_ref(),
-            Some((limit.max(1) * 8).max(128)),
+            Some(limit),
         );
     }
     scored.truncate(limit);

@@ -145,9 +145,20 @@ pub(crate) fn has_update_marker(body: &str) -> bool {
 /// 定版/确认断言：草案标题/草案提及被定版更新豁免，不许
 /// tentative 永久压住定版版（审计 0.4.17）。
 pub(crate) const FINAL_ASSERTION_MARKERS: &[&str] = &[
-    "定版", "以此为准", "已确认", "正式确认", "确认通过", "拍板",
-    "已经确定", "正式确定", "已定版", "最终决定", "正式发布", "核定为",
+    "定版", "以此为准", "已确认", "已经确认", "正式确认", "确认通过", "拍板",
+    "已经确定", "正式确定", "已定版", "最终决定", "最新决定", "正式发布", "核定为",
 ];
+
+/// 标题定版断言：强标记（定版/以此为准/最新决定…）在标题
+/// 即豁免；弱确认词（已确认）只在短标题才算——标题是正文
+/// 前缀时「…负责人已经确认」不许豁免同节点草案对。
+pub(crate) fn has_title_final_assertion(title: &str) -> bool {
+    const STRONG: &[&str] = &[
+        "定版", "以此为准", "最新决定", "最终决定", "正式发布", "核定为", "拍板",
+    ];
+    STRONG.iter().any(|m| title.contains(m))
+        || (js_len(title) <= 12 && has_final_assertion(title))
+}
 
 pub(crate) fn has_final_assertion(text: &str) -> bool {
     // 否定守卫：尚未确认通过/未定版/还没确认不是定版断言

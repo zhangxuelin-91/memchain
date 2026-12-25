@@ -2434,6 +2434,12 @@ fn parse_chat_scope(b: &Json) -> Result<Option<(Vec<String>, Vec<String>)>, Stri
     Ok(Some((names("mcp")?, names("skills")?)))
 }
 
+/// 文件真交付规范（0.4.19）：聊天无工具环时模型总说「不能
+/// 发附件、你自己跑命令保存」——宿主其实能落盘。注入协议：
+/// deliver 块内容由宿主真写进工作区并渲染文档卡，docx/
+/// xlsx/pptx/pdf 由宿主把文本转成真文件。
+const DELIVER_SPEC: &str = "【文件交付】你能交付真文件：宿主会把你输出的 deliver 代码块内容真写进用户工作区，并在对话里渲染成可预览/下载的文档卡。用户要求创建/生成/修改/导出文档或文件（txt/docx/xlsx/pptx/pdf/md/csv/html/代码等）时，必须用 deliver 块交付，格式：\n````deliver filename=\"文件名.docx\" desc=\"一句话说明\"\n文件正文内容\n````\n规则：1) 严禁用「我不能直接发附件/只能给你正文和命令/由你保存为文件」等话术，严禁给 shell/python 命令让用户自己生成文件；2) txt/md/csv/代码正文原样落盘（用户对字数/换行/编码有口径时正文严格按口径，不要多加换行或解释）；3) docx 正文用 Markdown 式 # 标题、- 列表、|表格|，宿主转真 Word；xlsx 正文用 CSV 或 Markdown 表格；pptx 每页用 ## 页标题开头、下面 - 要点；pdf 正文纯文本逐行；4) 一次可多个 deliver 块（最多 6 个）；5) deliver 块外只写简短说明（文件已交付、改了什么），不要把正文再复制一遍到块外；6) 用户只要聊天回答、没要文件时不要硬塞 deliver 块；7) 历史里 [[交付文件|...]] 是宿主落盘后生成的标记，你不要自己输出这种标记，要交付新文件仍用 deliver 块。";
+
 /// 作用域注入文本：已启用 Skill 的 SKILL.md 正文（截断）+
 /// 已启用 MCP 服务器名单。名单对不上真实配置（服务器没添加/
 /// Skill 没检测到）直接报错明说，不让开关假生效、模型瞎编。
@@ -2858,8 +2864,8 @@ pub(crate) fn handle_chat_send(req: &Json, emit: &mut dyn FnMut(Json)) -> Json {
                       }
                     }
                     {
-                        let ask = "【多询问用户】需求有歧义且会影响结果时，先问清再动手：一次最多 3 个问题，每题给 2-4 个可选项。提问时在回复末尾附一个 ask 代码块，格式：```ask\n{\"questions\":[{\"q\":\"问题\",\"options\":[\"选项一\",\"选项二\"]}]}\n```，界面会渲染成可点按钮。能自己查证/推断的不要问；小事直接做并说明假设。";
-                        let mut injected = vec![ChatMessage::new("system", ask.to_string())];
+                        let ask = format!("{DELIVER_SPEC}\n\n") + "【多询问用户】需求有歧义且会影响结果时，先问清再动手：一次最多 3 个问题，每题给 2-4 个可选项。提问时在回复末尾附一个 ask 代码块，格式：```ask\n{\"questions\":[{\"q\":\"问题\",\"options\":[\"选项一\",\"选项二\"]}]}\n```，界面会渲染成可点按钮。能自己查证/推断的不要问；小事直接做并说明假设。";
+                        let mut injected = vec![ChatMessage::new("system", ask)];
                         injected.extend(messages.clone());
                         messages = injected;
                     }
@@ -3086,7 +3092,7 @@ pub(crate) fn handle_multi_send(req: &Json) -> Json {
                 }
                 }
             }
-            format!("{block}{task}\n\n【多询问用户】需求有歧义且会影响结果时，主智能体结论末尾附 ask 代码块（最多 3 题、每题 2-4 选项，格式同单聊），界面渲染可点按钮；能查证的不要问。")
+            format!("{block}{task}\n\n{DELIVER_SPEC}\n\n【多询问用户】需求有歧义且会影响结果时，主智能体结论末尾附 ask 代码块（最多 3 题、每题 2-4 选项，格式同单聊），界面渲染可点按钮；能查证的不要问。")
         };
         let caller = memchain_agent::DirectoryCaller::new(configs);
         match memchain_agent::execute_multi_with_progress(
@@ -4007,7 +4013,11 @@ pub(crate) fn handle_team_mirror(req: &Json) -> Json {
         },
         None => (None, None, None),
     };
-    match memchain_team::remote::mirror_wait(&base, &code, member_id.as_deref(), token.as_deref(), hash.as_deref(), old_hash.as_deref(), &since, wait_ms) {
+    // 手动加入标记（清退出墓碑）：同步循环不带，自动
+    // 补 join 命中墓碑回 team_left 不复活（0.4.19）
+    let explicit_join = matches!(
+        b.get("explicitJoin"), Some(crate::Json::Bool(true)));
+    match memchain_team::remote::mirror_wait_explicit(&base, &code, member_id.as_deref(), token.as_deref(), hash.as_deref(), old_hash.as_deref(), &since, wait_ms, explicit_join) {
         Ok(d) => {
             // 旧队长机签发的令牌落盘（按返回 memberId，
             // 入参缺失时也不丢）；落盘失败报错不假成功

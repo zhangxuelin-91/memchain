@@ -783,7 +783,6 @@ export const MAX_TEAM_FRIENDS = 100;
 export function sanitizeFriends(raw: unknown): TeamFriend[] {
   if (!Array.isArray(raw)) return [];
   const out: TeamFriend[] = [];
-  const seen = new Set<string>();
   const seenIds = new Set<string>();
   for (const item of raw) {
     if (!item || typeof item !== 'object') continue;
@@ -798,14 +797,28 @@ export function sanitizeFriends(raw: unknown): TeamFriend[] {
     const address = rawAddress
       ? (normalizeCaptainUrl(rawAddress) ?? '') : '';
     const memberId = str(f.memberId);
-    const keys = [
-      memberId ? `m:${memberId}` : '',
-      // 地址只在无 memberId 时作去重键：同机两个账号地址相同
-      // 但 memberId 不同，是两位好友不能合并
-      address && !memberId ? `a:${address}` : '',
-      `n:${name}\0${address}`,
-    ].filter(Boolean);
-    if (keys.some((k) => seen.has(k))) continue;
+    // 同 memberId 重复：保留先到者（旧口径，改名/换地址
+    // 走附近列表刷新路径，不靠清洗合并）
+    if (memberId && out.some((x) => x.memberId === memberId)) continue;
+    // 同昵称+同地址重新添加（好友重装换 peer.id，0.4.19）：
+    // 后到者带新 memberId 时刷新旧条目的绑定，不再被
+    // 昵称+地址去重吞掉、旧 peer.id 永远绑着邀请不到；
+    // 后到者无 memberId 时旧绑定保留（已绑定胜未绑定）。
+    const sameNameAddr = address
+      ? out.find((x) => x.name === name && x.address === address)
+      : undefined;
+    if (sameNameAddr) {
+      if (memberId && sameNameAddr.memberId !== memberId) {
+        sameNameAddr.memberId = memberId;
+      }
+      continue;
+    }
+    // 同地址无 memberId 重复（手动添加两次）：去重；
+    // 同地址不同昵称+不同 memberId 是同机两位好友，保留
+    if (!memberId && address
+      && out.some((x) => x.address === address && !x.memberId)) {
+      continue;
+    }
     // id 冲突重生成（0.4.17）：重复 id 会让删除/探活/
     // 在线态串到另一位好友（React key 与按 id 更新都撞）
     let id = str(f.id);
@@ -815,7 +828,6 @@ export function sanitizeFriends(raw: unknown): TeamFriend[] {
       while (seenIds.has(id)) { n++; id = `friend-${n}-${name}`; }
     }
     seenIds.add(id);
-    keys.forEach((k) => seen.add(k));
     out.push({ id, name, address, memberId });
     if (out.length >= MAX_TEAM_FRIENDS) break;
   }
@@ -960,6 +972,65 @@ export function snapshotCheapSignature(
   ]);
 }
 
+/** 父任务的未完成子任务后代（改派/接管连带交接用）：
+ * 递归收集 parentTaskId 链下 status!=done 的任务，
+ * 按 seq 序（父先于子）返回。已完成子任务不连带，
+ * 其归属保留完成者。 */
+export function unfinishedDescendants(
+  tasks: TeamTask[], parentTaskId: string,
+): TeamTask[] {
+  const out: TeamTask[] = [];
+  const seen = new Set<string>([parentTaskId]);
+  const walk = (pid: string) => {
+    for (const t of tasks) {
+      if (t.parentTaskId !== pid || seen.has(t.id)) continue;
+      seen.add(t.id);
+      if (t.status !== 'done') out.push(t);
+      walk(t.id);
+    }
+  };
+  walk(parentTaskId);
+  return out.sort((a, b) => a.seq - b.seq);
+}
+
+/** 对话进度内容判新旧（0.4.19）：updated 是各机本地时钟，
+ * 两机时钟偏差几分钟时跨机比 updated 会把真进度判旧丢掉。
+ * 改按内容包含判：条数不少于对方且包含对方末条
+ * （role+正文）即已包含对方进度；都不包含时条数多者
+ * 进度多，条数相同才退回 updated 只作同机/同内容平局
+ * 参考，不再单独决定丢弃。 */
+export interface SessionProgressLike {
+  updated: number;
+  messages: { role: string; text: string }[];
+}
+const tailKey = (s: SessionProgressLike): string => {
+  const m = s.messages[s.messages.length - 1];
+  return m ? `${m.role}\0${m.text}` : '';
+};
+/** a 是否已包含 b 的进度（b 末条在 a 里且 a 条数不少于 b；
+ * 快照截断 slice 后条数封顶，末条包含是主判据）。 */
+export function sessionContainsProgress(
+  a: SessionProgressLike, b: SessionProgressLike,
+): boolean {
+  if (!b.messages.length) return true;
+  if (!a.messages.length) return false;
+  const tail = tailKey(b);
+  return a.messages.length >= b.messages.length
+    && a.messages.some((m) => `${m.role}\0${m.text}` === tail);
+}
+/** a 的进度是否多于 b（内容口径，不靠跨机时钟）。 */
+export function sessionHasMoreProgress(
+  a: SessionProgressLike, b: SessionProgressLike,
+): boolean {
+  if (sessionContainsProgress(a, b)
+    && !sessionContainsProgress(b, a)) return true;
+  if (sessionContainsProgress(b, a)) return false;
+  if (a.messages.length !== b.messages.length) {
+    return a.messages.length > b.messages.length;
+  }
+  return tailKey(a) !== tailKey(b) && a.updated > b.updated;
+}
+
 /** 交接候选挑选（改派摘片段与 ensureTaskSession 共用）：
  * id 精确命中的候选里选最新且有消息的一份（旧版 find 取
  * 第一份，可能是空/旧副本，进度被空对话盖掉）；无精确
@@ -978,15 +1049,15 @@ export function pickTaskSnapshotSession(
   const titleMatches = sessions.filter((x) =>
     x.title === task.title && x.messages.length > 0
     && x.id !== task.childSessionId);
+  // 内容判新旧（条数+末条包含），不比跨机 updated 时钟
   const latest = (list: TeamSnapshotSession[]) => list.reduce(
-    (best, x) => (!best || x.updated > best.updated
-      || (x.updated === best.updated
-        && x.messages.length > best.messages.length) ? x : best),
+    (best, x) => (!best || sessionHasMoreProgress(x, best) ? x : best),
     null as TeamSnapshotSession | null);
   const exactBest = latest(exactWithMsgs);
   const titleBest = titleMatches.length === 1 ? titleMatches[0] : null;
   const found = exactBest && titleBest
-    ? (titleBest.updated > exactBest.updated ? titleBest : exactBest)
+    ? (sessionHasMoreProgress(titleBest, exactBest)
+      ? titleBest : exactBest)
     : exactBest ?? titleBest;
   if (!found) return null;
   const nodeByKey = new Map<string, TeamSnapshotSession['nodes'][number]>();
@@ -1005,43 +1076,63 @@ export function pickTaskSnapshotSession(
  * id remap 回任务 childSessionId 并入队长快照，新指派人
  * ensureTaskSession 按 id 直接导入上一位进度。只摘任务
  * 对话一条，不转发上一位的整份工作区。候选口径见
- * pickTaskSnapshotSession；比队长本机版旧/一样新时不摘
- * （队长版已是最新）。 */
+ * pickTaskSnapshotSession；队长本机版已包含其进度
+ * （条数+末条，内容口径不比跨机 updated）时不摘。
+ * 第三参传本机对话本体走内容判定；传数字是旧签名
+ * 兼容（只有 updated 时退回旧比较）。 */
 export function handoverSession(
   task: Pick<TeamTask, 'title' | 'assignee' | 'childSessionId'>,
   memberSnapshots: Record<string, TeamSnapshot>,
-  captainSessionUpdated = 0,
+  captainSession: number | SessionProgressLike | null = 0,
 ): TeamSnapshotSession | null {
   const prev = task.assignee;
   if (!prev || prev === CAPTAIN_ID || !task.childSessionId) return null;
   const sessions = memberSnapshots[prev]?.sessions ?? [];
   const found = pickTaskSnapshotSession(sessions, task);
-  if (!found || found.updated <= captainSessionUpdated) return null;
+  if (!found) return null;
+  if (typeof captainSession === 'number') {
+    if (found.updated <= captainSession) return null;
+  } else if (captainSession
+    && sessionContainsProgress(captainSession, found)) {
+    return null;
+  }
   return { ...found, id: task.childSessionId, title: task.title };
 }
 
 /** 交接片段持久并入：改派时摘的 extra 只进当次快照的话，
  * 下一轮自动快照（不带 extra）就把队长镜像覆盖回本机旧
  * 版，新指派人还没导入进度就没了。extra 注册表按对话 id
- * 保留最新一份、每次队长快照发布都并入，直到队长本机版
- * 更新超过 extra（进度已回流本机）才摘除。 */
+ * 保留进度最多的一份、每次队长快照发布都并入，直到
+ * 队长本机版已包含 extra 末条（进度已回流本机，内容
+ * 口径不比跨机 updated）才摘除。localById 传本机对话
+ * 本体走内容判定；传数字是旧签名兼容。 */
 export const MAX_HANDOVER_EXTRAS = 20;
 export function mergeHandoverExtras(
   existing: TeamSnapshotSession[],
   incoming: TeamSnapshotSession[],
-  localUpdatedById: Record<string, number> = {},
+  localById: Record<string, number | SessionProgressLike> = {},
 ): TeamSnapshotSession[] {
   const byId = new Map<string, TeamSnapshotSession>();
   for (const extra of [...existing, ...incoming]) {
     if (!extra?.id || !Array.isArray(extra.messages)
       || extra.messages.length === 0) continue;
     const prev = byId.get(extra.id);
-    if (!prev || extra.updated >= prev.updated) byId.set(extra.id, extra);
+    // 内容判新旧：条数更多或包含对方末条才替换；同条数
+    // 末条不同是分叉/旧版重发，保留已有不被旧 extra 盖
+    if (!prev || sessionHasMoreProgress(extra, prev)
+      || extra.messages.length > prev.messages.length) {
+      byId.set(extra.id, extra);
+    }
   }
   return [...byId.values()]
-    .filter((extra) => extra.updated
-      > (localUpdatedById[extra.id] ?? 0))
-    .sort((a, b) => b.updated - a.updated)
+    .filter((extra) => {
+      const local = localById[extra.id];
+      if (local === undefined) return true;
+      if (typeof local === 'number') return extra.updated > local;
+      return !sessionContainsProgress(local, extra);
+    })
+    .sort((a, b) => b.messages.length - a.messages.length
+      || b.updated - a.updated)
     .slice(0, MAX_HANDOVER_EXTRAS);
 }
 /** localStorage 恢复的 extra 清洗：形状不对的条目丢弃，
@@ -1074,9 +1165,22 @@ export function shouldImportBoundProgress(args: {
   snapshotUpdated: number;
   snapshotMessages: number;
   importedUpdated?: number;
+  /** 内容口径（0.4.19）：本机绑定版与快照版消息本体，
+   * 给了就按条数+末条包含判，不比跨机 updated */
+  boundSession?: SessionProgressLike | null;
+  snapshotSession?: SessionProgressLike | null;
 }): boolean {
-  return args.snapshotMessages > 0
-    && args.snapshotUpdated > args.boundUpdated
+  if (args.snapshotMessages <= 0) return false;
+  if (args.boundSession && args.snapshotSession) {
+    if (sessionContainsProgress(args.boundSession, args.snapshotSession)) {
+      return false;
+    }
+    // 快照条数不少于本机且末条不同 = 交接新进度；
+    // 本机条数更多（自己已继续做）不覆盖
+    return args.snapshotSession.messages.length
+      >= args.boundSession.messages.length;
+  }
+  return args.snapshotUpdated > args.boundUpdated
     && args.snapshotUpdated > (args.importedUpdated ?? 0);
 }
 

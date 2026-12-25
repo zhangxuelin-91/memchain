@@ -381,6 +381,7 @@ fn injection_bucket_rank_before_priority() {
         vec: 0.0,
         vec_src: "local".into(),
         temporal: None,
+        superseded_facts: Vec::new(),
         chain_hop: None,
         correction: None,
         mistake_blocked: None,
@@ -405,6 +406,7 @@ fn injection_correction_annotation_truncated_not_dropped() {
         vec: 0.0,
         vec_src: "local".into(),
         temporal: None,
+        superseded_facts: Vec::new(),
         chain_hop: None,
         correction: Some(Correction {
             wrong: "预算2000元".into(),

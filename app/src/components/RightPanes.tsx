@@ -23,7 +23,9 @@ export function FilesPane({ onMentionFile }: {
 }) {
   const s = useAppStore();
   const session = useActiveSession();
-  const files = useDeliverables();
+  // 右栏文件页 hidden 保活时不跑提取扫描（0.4.19），
+  // 切到文件页签再跑（逐消息缓存命中，秒回）。
+  const files = useDeliverables(s.rightTab === 'files');
   const workPath = session?.workPath || s.health?.workspace || '';
   if (!session) {
     return (

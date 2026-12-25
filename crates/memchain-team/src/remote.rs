@@ -52,7 +52,8 @@ impl RemoteError {
     fn from_body(v: &Value, fallback: &str) -> Self {
         let reason = v.get("reason").and_then(Value::as_str)
             .filter(|r| !r.is_empty()).map(str::to_string);
-        let status = if reason.as_deref() == Some("team_banned") { 403 } else { 502 };
+        let status = if matches!(reason.as_deref(),
+            Some("team_banned") | Some("team_left")) { 403 } else { 502 };
         let rotation_nonce = v.get("rotationNonce").and_then(Value::as_str)
             .filter(|r| !r.is_empty()).map(str::to_string);
         RemoteError { reason, rotation_nonce, ..RemoteError::new(status, hint_of(v, fallback)) }
@@ -178,13 +179,19 @@ fn seq_reset(d: &Value, since: &str) -> bool {
 /// 鉴权，哈希本身不是凭据）。兼容旧队长机：旧版忽略
 /// 哈希字段、已在册成员无明文回 team_token_invalid，
 /// 此时才带明文重试一次（新成员旧版照常签发回传）。
-fn join_captain(base: &str, code: &str, member_id: Option<&str>, member_token: Option<&str>, member_token_hash: Option<&str>, rotation_old_hash: Option<&str>) -> Result<Value, RemoteError> {
+fn join_captain(base: &str, code: &str, member_id: Option<&str>, member_token: Option<&str>, member_token_hash: Option<&str>, rotation_old_hash: Option<&str>, explicit_join: bool) -> Result<Value, RemoteError> {
     let token = member_token.filter(|s| !s.is_empty());
     let hash = member_token_hash.filter(|s| !s.is_empty());
     let attempt = |with_plaintext: bool,
                    proof: Option<(&str, &str)>|
      -> Result<Value, RemoteError> {
         let mut join_body = json!({ "code": code });
+        // explicitJoin 只在用户手动加入时带（清队长机退出
+        // 墓碑）；自动补 join 绝不带，leave 后在途同步命中
+        // 墓碑回 team_left 不复活占席（0.4.19）
+        if explicit_join {
+            join_body["explicitJoin"] = json!(true);
+        }
         if let Some(mid) = member_id.filter(|s| !s.is_empty()) {
             join_body["memberId"] = json!(mid);
         }
@@ -295,6 +302,24 @@ pub fn mirror_wait(
     since: &str,
     wait_ms: u64,
 ) -> Result<Value, RemoteError> {
+    mirror_wait_explicit(captain_url, code, member_id, member_token,
+        member_token_hash, rotation_old_hash, since, wait_ms, false)
+}
+
+/// mirror 长轮询 + 手动加入标记：`explicit_join` 只给
+/// 用户点「加入房间」的首轮 join（清退出墓碑），同步
+/// 循环/补 join 一律 false。
+pub fn mirror_wait_explicit(
+    captain_url: &str,
+    code: &str,
+    member_id: Option<&str>,
+    member_token: Option<&str>,
+    member_token_hash: Option<&str>,
+    rotation_old_hash: Option<&str>,
+    since: &str,
+    wait_ms: u64,
+    explicit_join: bool,
+) -> Result<Value, RemoteError> {
     let wait_ms = wait_ms.min(25_000);
     let base = captain_url.trim_end_matches('/');
     // 已同步过（since>0）说明早已 join：跳过每轮重复 join
@@ -339,7 +364,7 @@ pub fn mirror_wait(
         }
     };
     if since_n <= 0.0 {
-        let joined = join_captain(base, code, member_id, member_token, member_token_hash, rotation_old_hash)?;
+        let joined = join_captain(base, code, member_id, member_token, member_token_hash, rotation_old_hash, explicit_join)?;
         absorb_join(&joined, &mut effective_member, &mut effective_token, &mut issued_token, &mut issued_id);
         join_member = Some(joined);
     }
@@ -354,7 +379,8 @@ pub fn mirror_wait(
         .with_issued(issued_token.as_deref(), issued_id.as_deref()))?;
     if !ok_flag(&d) && since_n > 0.0 {
         // 队长重启/房间重建后成员表可能没我：补 join 后全量重拉
-        let joined = join_captain(base, code, member_id, member_token, member_token_hash, rotation_old_hash)
+        // 补 join 是自动同步行为，永不带 explicitJoin
+        let joined = join_captain(base, code, member_id, member_token, member_token_hash, rotation_old_hash, false)
             .map_err(|e| e.with_issued(issued_token.as_deref(), issued_id.as_deref()))?;
         absorb_join(&joined, &mut effective_member, &mut effective_token, &mut issued_token, &mut issued_id);
         join_member = Some(joined);
@@ -380,7 +406,7 @@ pub fn mirror_wait(
             .and_then(Value::as_array)
             .map(|a| a.iter().any(|m| m.as_str() == Some(mid.as_str())));
         if listed == Some(false) {
-            let joined = join_captain(base, code, Some(&mid), effective_token.as_deref(), member_token_hash, rotation_old_hash)
+            let joined = join_captain(base, code, Some(&mid), effective_token.as_deref(), member_token_hash, rotation_old_hash, false)
                 .map_err(|e| e.with_issued(issued_token.as_deref(), issued_id.as_deref()))?;
             absorb_join(&joined, &mut effective_member, &mut effective_token, &mut issued_token, &mut issued_id);
             join_member = Some(joined);
@@ -473,7 +499,7 @@ pub fn push_remote(
         // 队长恢复旧状态/重启丢了我的成员记录：补 join 后
         // 原样重发一次（clientEventId 不变，队长侧幂等去重，
         // 不会重复入列），不用队员手动退出重加。
-        let joined = join_captain(base, code, Some(member_id), member_token, member_token_hash, rotation_old_hash)?;
+        let joined = join_captain(base, code, Some(member_id), member_token, member_token_hash, rotation_old_hash, false)?;
         let issued = joined.get("memberToken").and_then(Value::as_str)
             .filter(|t| !t.is_empty()).map(str::to_string);
         if let Some(t) = issued.as_deref() {
@@ -782,6 +808,43 @@ mod tests {
         let err = mirror_wait(&base, "123456", Some("m1"), None, None, None, "0", 0).unwrap_err();
         assert_eq!(err.status, 403);
         assert_eq!(err.reason.as_deref(), Some("team_banned"));
+    }
+
+    #[test]
+    fn auto_rejoin_after_leave_hits_tombstone_team_left() {
+        // leave 后在途长轮询：pull 名单没我 -> 自动补 join
+        // 命中队长机墓碑回 team_left，不复活占席（0.4.19）；
+        // 补 join 不带 explicitJoin
+        let (base, seen) = mock_captain(vec![
+            ("/api/team/pull", r#"{"ok":true,"seq":5,"members":["m2"],"events":[]}"#),
+            ("/api/team/join", r#"{"ok":false,"reason":"team_left","hint":"你已退出这个团队，手动重新加入才会回来"}"#),
+        ]);
+        let err = mirror_wait(&base, "123456", Some("m1"), Some("tok"),
+            None, None, "5", 0).unwrap_err();
+        assert_eq!(err.status, 403);
+        assert_eq!(err.reason.as_deref(), Some("team_left"));
+        let seen = seen.lock().unwrap();
+        assert!(!seen[1].contains("explicitJoin"),
+            "自动补 join 不带 explicitJoin: {}", seen[1]);
+        // 在途心跳 push：不在团队 -> 自动补 join 同样被挡
+        let (base2, seen2) = mock_captain(vec![
+            ("/api/team/push", r#"{"ok":false,"hint":"你还不在这个团队里，先凭邀请码加入再发送"}"#),
+            ("/api/team/join", r#"{"ok":false,"reason":"team_left","hint":"你已退出这个团队，手动重新加入才会回来"}"#),
+        ]);
+        let err = push_remote(&base2, "123456", "m1", Some("tok"), None,
+            None, "profile", r#"{"name":"甲"}"#, None).unwrap_err();
+        assert_eq!(err.reason.as_deref(), Some("team_left"));
+        assert!(!seen2.lock().unwrap()[1].contains("explicitJoin"));
+        // 用户手动加入才带 explicitJoin 清墓碑
+        let (base3, seen3) = mock_captain(vec![
+            ("/api/team/join", r#"{"ok":true,"memberId":"m1","members":["m1"],"seq":6}"#),
+            ("/api/team/pull", r#"{"ok":true,"seq":6,"members":["m1"],"events":[]}"#),
+        ]);
+        let out = mirror_wait_explicit(&base3, "123456", Some("m1"),
+            Some("tok"), None, None, "0", 0, true).unwrap();
+        assert_eq!(out["seq"], 6);
+        assert!(seen3.lock().unwrap()[0].contains(r#""explicitJoin":true"#),
+            "手动 join 带 explicitJoin");
     }
 
     #[test]

@@ -24,7 +24,8 @@
 //! 三个入口：
 //! - [`plan_budget_layers`]：全量预算感知分层（替代固定数量）。
 //!   L1/L2 容量 = 预算 × 份额（默认 50%/35%，余量留 L3 索引与
-//!   增长水位），按价值序（优先级→新近→高分→id）逐条放，
+//!   增长水位），按价值序（全部事实失效沉底→优先级→新近→
+//!   高分→id；部分失效有现行事实不沉底）逐条放，
 //!   放不下该层的跳过试后面的小条（与 `pack_injection` 同口径，
 //!   不因一条过大堵死全队）；全程维护「已放形态 + 未放节点 L3
 //!   保底 ≤ 预算」不变量，故只要全 L3 装得下，结果总量恒不超
@@ -34,7 +35,8 @@
 //!   `changed=0`，不会来回翻层抖动；预算放大时旧 L3 的高价值
 //!   节点可升回 L1（双向联动，不只降级）。
 //! - [`plan_slc_demotion`]：超预算时的增量降级计划（rebalance
-//!   本体）。严格三相位：1 清 RAG 片段→L3（可由检索再生）
+//!   本体）。严格相位：0 全部事实已失效节点→L3（旧版先清，
+//!   不先动现行）1 清 RAG 片段→L3（可由检索再生）
 //!   2 TAG 的 L1 远端→L2 3 原 L2→L3（快照层级，本轮刚压下的
 //!   不二次压缩）；相位内 P3 先、旧先、低分先。触发线为预算
 //!   本身，降到目标水位（默认预算 90%）即停——迟滞避免刚压完
@@ -193,6 +195,13 @@ fn current_tokens(nodes: &[&Node]) -> u64 {
         .fold(0u64, u64::saturating_add)
 }
 
+/// 全部事实已被新版取代的节点 id（与检索同一事实级口径，
+/// search::fact_status_of）：SLC 价值序沉底/降级 phase0 用。
+/// 部分失效节点有现行事实，不入集、不沉底。
+fn fully_superseded_ids(uniq: &[&Node]) -> HashSet<String> {
+    crate::search::fact_status_of(uniq).fully
+}
+
 /// 一条节点的分层结果（assignments 与输入去重后同序，调用方
 /// 可直接整批落库）。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -230,7 +239,8 @@ pub struct SlcLayerPlan {
 
 /// 全量预算感知分层：容量随预算缩放，价值序决定谁占浅层。
 ///
-/// 价值序：优先级 P0→P3、同级新近优先（created 大者先）、
+/// 价值序：全部事实失效沉底、优先级 P0→P3、同级新近优先
+/// （created 大者先）、
 /// 高分优先、id 字典序兜底（全序、确定性，与输入顺序无关）。
 /// 先放 L1（容量 = 预算×L1 份额，最高价值一条可突破份额），
 /// 再放 L2（容量 = 预算×L2 份额），余下 L3；每一步都守
@@ -254,12 +264,25 @@ pub fn plan_budget_layers(nodes: &[Node], config: &SlcBudgetConfig) -> SlcLayerP
 
     let mut layer_of: Vec<SlcLayer> = vec![SlcLayer::L3; uniq.len()];
     if total_l3 <= budget {
-        // 价值序下标
+        // 价值序下标：全部事实失效沉底（不占 L1/L2 抢现行
+        // 事实的位置），其余按优先级→新近→高分→id
+        // 全员 L1 都装得下时价值序无关，不付抽对成本
+        let total_l1: u64 = forms.iter().map(|f| f[0]).fold(0, u64::saturating_add);
+        let fully = if total_l1 <= config.l1_cap() && total_l1 <= budget {
+            HashSet::new()
+        } else {
+            fully_superseded_ids(&uniq)
+        };
         let mut order: Vec<usize> = (0..uniq.len()).collect();
         order.sort_by(|&a, &b| {
-            priority(uniq[a])
-                .rank()
-                .cmp(&priority(uniq[b]).rank())
+            fully
+                .contains(&uniq[a].id)
+                .cmp(&fully.contains(&uniq[b].id))
+                .then_with(|| {
+                    priority(uniq[a])
+                        .rank()
+                        .cmp(&priority(uniq[b]).rank())
+                })
                 .then_with(|| uniq[b].created.cmp(&uniq[a].created))
                 .then_with(|| uniq[b].score.total_cmp(&uniq[a].score))
                 .then_with(|| uniq[a].id.cmp(&uniq[b].id))
@@ -368,7 +391,7 @@ pub fn plan_budget_layers(nodes: &[Node], config: &SlcBudgetConfig) -> SlcLayerP
     plan
 }
 
-/// 单步降级动作（phase 1/2/3 严格有序，见模块头）。
+/// 单步降级动作（phase 0/1/2/3 严格有序，见模块头）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SlcDemotion {
     pub id: String,
@@ -380,7 +403,7 @@ pub struct SlcDemotion {
 }
 
 /// 增量降级计划。`satisfied` = 降级后回到预算内；
-/// `reached_target` = 降到目标水位（迟滞线）以内。三相位耗尽
+/// `reached_target` = 降到目标水位（迟滞线）以内。相位耗尽
 /// 仍超预算时 `satisfied=false`、`overflow_tokens` 为超出量，
 /// L3 的 TAG 主干永不回收、不删节点。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -397,7 +420,7 @@ pub struct SlcDemotionPlan {
 }
 
 /// 超预算增量降级（rebalance 本体）：未超预算零动作；超预算按
-/// 「清 RAG→L3 / TAG L1→L2 / 原 L2→L3」三相位逐条降，降到
+/// 「全失效→L3 / 清 RAG→L3 / TAG L1→L2 / 原 L2→L3」相位逐条降，降到
 /// 目标水位即停（不多降）。相位内 P3 先、层深先、旧先、低分
 /// 先、id 兜底——优先级压过层深，保证 P0 不先于 P3 被动。
 pub fn plan_slc_demotion(nodes: &[Node], config: &SlcBudgetConfig) -> SlcDemotionPlan {
@@ -420,13 +443,27 @@ pub fn plan_slc_demotion(nodes: &[Node], config: &SlcBudgetConfig) -> SlcDemotio
         return plan;
     }
 
-    // (相位, 目标层, 候选谓词)：层级取快照，本轮刚压下的不二次压缩
-    let phases: [(u8, SlcLayer, fn(&Node, SlcLayer) -> bool); 3] = [
-        (1, SlcLayer::L3, |n, l| !is_tag(n) && l != SlcLayer::L3),
-        (2, SlcLayer::L2, |n, l| is_tag(n) && l == SlcLayer::L1),
-        (3, SlcLayer::L3, |n, l| is_tag(n) && l == SlcLayer::L2),
+    // 相位 0 先清全部事实已失效节点（旧版不占浅层、先于
+    // 现行被压）；1/2/3 同旧三相位。层级取快照，本轮已
+    // 动作节点不二次压缩（acted 排除）。
+    let fully = fully_superseded_ids(&uniq);
+    let phases: [(u8, SlcLayer); 4] = [
+        (0, SlcLayer::L3),
+        (1, SlcLayer::L3),
+        (2, SlcLayer::L2),
+        (3, SlcLayer::L3),
     ];
-    for (phase, to, eligible) in phases {
+    let mut acted: HashSet<&str> = HashSet::new();
+    for (phase, to) in phases {
+        let eligible = |n: &Node, l: SlcLayer| -> bool {
+            !acted.contains(n.id.as_str())
+                && match phase {
+                    0 => fully.contains(&n.id) && l != SlcLayer::L3,
+                    1 => !is_tag(n) && l != SlcLayer::L3,
+                    2 => is_tag(n) && l == SlcLayer::L1,
+                    _ => is_tag(n) && l == SlcLayer::L2,
+                }
+        };
         let mut cand: Vec<&Node> = uniq
             .iter()
             .copied()
@@ -452,6 +489,7 @@ pub fn plan_slc_demotion(nodes: &[Node], config: &SlcBudgetConfig) -> SlcDemotio
                 continue; // 零节省不改层，避免无谓落库
             }
             plan.tokens_after = plan.tokens_after.saturating_sub(saved);
+            acted.insert(node.id.as_str());
             plan.actions.push(SlcDemotion {
                 id: node.id.clone(),
                 from,

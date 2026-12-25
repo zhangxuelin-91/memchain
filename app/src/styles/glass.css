@@ -2078,3 +2078,93 @@ html[data-theme="dark"] .ctxbar .ctx-head{
     background-image:none!important;background-color:var(--panel)!important;
     -webkit-backdrop-filter:none;backdrop-filter:none}
 }
+
+/* ---------- 0.4.19 模糊矩形残留深挖：外投影光晕就是那圈框 ----------
+ * 0.4.18 删了外围磨砂垫带后 Avery 仍说"还是有"。真实渲染复核：
+ * 垫带确实没了，剩下的是每个玻璃组件的大外投影
+ * （大外投影）在组件四周糊出一圈
+ * 灰色矩形光晕，SLC 条/顶栏/输入框/右栏/菜单全都有，看起来就是
+ * "模糊的矩形包裹着"。磨砂在组件本体，外面不许再有任何一圈东西：
+ * 外投影全部去掉，只留本体内的镜面高光内边；分离感靠本体
+ * backdrop 高斯模糊+细玻璃线，不靠影子。--glass-shadow 令牌
+ * 同步收成近乎无影，引用它的卡片/弹窗一并干净。
+ * 另两处同屏脏源一并清：光束旧版带深色墨楔+一条直达屏边的
+ * 横线（白底上像划痕），改纯白光锥+羽化遮罩，矩形盒边不露；
+ * body 背景斜纹带太显脏，删斜纹只留柔和环境光斑供本体模糊。 */
+:root{--glass-shadow:0 1px 3px rgba(16,16,19,.04)}
+html[data-theme="dark"]{--glass-shadow:0 1px 3px rgba(0,0,0,.22)}
+header,.ctxbar,.composer .box,.composer-box,#right,#rightTabs,
+.rail-bar,.left-panel,.goalbar,.deliver-strip,.slash,#approvalBar,
+.ask-card,.ctxmenu,.ava-menu,.dsh-menu,.at-menu,.deliver-menu,
+.plug-add-menu,.perm-menu,.turn-panel,.mc-select-menu,
+.top-search .ts-bar,.top-search .ts-drop,#graphBar,.graph-composer,
+.plug-head,.team-page-head,.left-panel .new-btn{
+  box-shadow:inset 0 1px 0 var(--glass-hi),
+    inset 1px 0 0 color-mix(in srgb,#fff 20%,transparent),
+    inset 0 -1px 0 color-mix(in srgb,var(--ink) 6%,transparent)!important}
+html[data-theme="dark"] header,html[data-theme="dark"] .ctxbar,
+html[data-theme="dark"] .composer .box,html[data-theme="dark"] .composer-box,
+html[data-theme="dark"] #right,html[data-theme="dark"] #rightTabs,
+html[data-theme="dark"] .rail-bar,html[data-theme="dark"] .left-panel,
+html[data-theme="dark"] .goalbar,html[data-theme="dark"] .deliver-strip,
+html[data-theme="dark"] .slash,html[data-theme="dark"] .ask-card,
+html[data-theme="dark"] .ctxmenu,html[data-theme="dark"] .dsh-menu,
+html[data-theme="dark"] .mc-select-menu,
+html[data-theme="dark"] .top-search .ts-bar,
+html[data-theme="dark"] .top-search .ts-drop,
+html[data-theme="dark"] #graphBar,html[data-theme="dark"] .graph-composer,
+html[data-theme="dark"] .plug-head,html[data-theme="dark"] .team-page-head{
+  box-shadow:inset 0 1px 0 var(--glass-hi),
+    inset 0 -1px 0 color-mix(in srgb,#fff 5%,transparent)!important}
+/* 光束是光，不是墨：白光锥向左漫射，羽化遮罩吃掉盒边，
+ * 超出 SLC 条的部分完整露出来且不带灰楔/横线 */
+.ctxbar .ctx-head{height:52px;
+  background:radial-gradient(ellipse 72% 36% at 100% 50%,
+    rgba(255,255,255,.98) 0%,
+    rgba(255,255,255,.55) 30%,
+    color-mix(in srgb,var(--ink) 7%,transparent) 58%,
+    transparent 80%);
+  -webkit-mask-image:radial-gradient(ellipse 78% 62% at 100% 50%,#000 55%,transparent 98%);
+  mask-image:radial-gradient(ellipse 78% 62% at 100% 50%,#000 55%,transparent 98%)}
+html[data-theme="dark"] .ctxbar .ctx-head{
+  background:radial-gradient(ellipse 72% 36% at 100% 50%,
+    rgba(255,255,255,.98) 0%,rgba(255,255,255,.42) 30%,
+    rgba(255,255,255,.14) 58%,transparent 80%)}
+.ctxbar .ctx-head::before{height:1.5px;
+  background:linear-gradient(90deg,transparent,
+    rgba(255,255,255,.65) 55%,#fff);
+  -webkit-mask-image:linear-gradient(90deg,transparent,#000 45%);
+  mask-image:linear-gradient(90deg,transparent,#000 45%)}
+.ctxbar .ctx-head::after{
+  box-shadow:0 0 8px 2px rgba(255,255,255,.85),
+    0 0 22px 8px color-mix(in srgb,var(--ink) 10%,transparent)}
+/* 背景去斜纹：只留柔和光斑，组件本体 backdrop 糊光斑成磨砂，
+ * 屏上不再有斜带脏纹 */
+body{background:
+  radial-gradient(420px 300px at 4% 12%,
+    color-mix(in srgb,var(--ink) 13%,transparent),transparent 62%),
+  radial-gradient(360px 420px at 10% 46%,
+    color-mix(in srgb,#fff 50%,transparent),transparent 64%),
+  radial-gradient(460px 340px at 2% 82%,
+    color-mix(in srgb,var(--ink) 10%,transparent),transparent 62%),
+  radial-gradient(520px 380px at 30% 104%,
+    color-mix(in srgb,var(--ink) 7%,transparent),transparent 64%),
+  radial-gradient(900px 600px at 12% -10%,
+    color-mix(in srgb,var(--ink) 6%,transparent),transparent 60%),
+  radial-gradient(800px 560px at 105% 110%,
+    color-mix(in srgb,var(--ink) 5%,transparent),transparent 60%),
+  var(--bg)}
+html[data-theme="dark"] body{background:
+  radial-gradient(420px 300px at 4% 12%,
+    color-mix(in srgb,#fff 11%,transparent),transparent 62%),
+  radial-gradient(360px 420px at 10% 46%,
+    color-mix(in srgb,#000 38%,transparent),transparent 64%),
+  radial-gradient(460px 340px at 2% 82%,
+    color-mix(in srgb,#fff 8%,transparent),transparent 62%),
+  radial-gradient(520px 380px at 30% 104%,
+    color-mix(in srgb,#fff 5%,transparent),transparent 64%),
+  radial-gradient(900px 600px at 12% -10%,
+    color-mix(in srgb,#fff 5%,transparent),transparent 60%),
+  radial-gradient(800px 560px at 105% 110%,
+    color-mix(in srgb,#fff 4%,transparent),transparent 60%),
+  var(--bg)}

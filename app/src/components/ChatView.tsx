@@ -10,6 +10,8 @@ import {
 } from '../lib/compose';
 import * as api from '../lib/api';
 import { scrubVerbatimText } from '../lib/paths';
+import { extractDeliverMarkers } from '../lib/deliverFile';
+import { DeliverableCard } from './Deliverables';
 
 // 图片附件回读缓存：同一路径只读一次（刷新/切会话不重复拉）
 const imageCache = new Map<string, Promise<string>>();
@@ -69,10 +71,35 @@ function parseAsk(text: string): { clean: string; asks: AskQ[]; notes: string[] 
   // 一行的 ```——选项字符串里含 ```（同行）不再提前截断 JSON。
   // 未闭合块（生成已结束仍没闭合）不裸露半截 JSON，明示格式
   // 不完整；流式中由 stripUnclosedAsk 先摘掉，不出提示。
-  const OPEN_RE = /^\s*```ask(?=$|\s|\{)(?:\s+json)?\s*(.*)$/;
+  // 只认顶层 ```ask（0.4.19）：跟踪外层围栏（```/````/~~~
+  // 及长度），````markdown 内嵌的 ```ask 示例、~~~ 块内、
+  // 4 空格/Tab 缩进（缩进代码块）的 ask 都不是真卡，原文
+  // 保留且不占 identity 序号。开围栏缩进 ≤3（CommonMark），
+  // 反引号围栏的 info 含反引号不是围栏（```code``` 同行
+  // 代码段不误入围栏态吞掉后面的真 ask）。
+  const OPEN_RE = /^ {0,3}```ask(?=$|\s|\{)(?:\s+json)?\s*(.*)$/;
+  const FENCE_RE = /^ {0,3}(`{3,}|~{3,})(.*)$/;
+  let fenceCh = ''; // ''=不在外层围栏内
+  let fenceLen = 0;
   for (let i = 0; i < lines.length; i++) {
+    if (fenceCh) {
+      cleanLines.push(lines[i]);
+      const close = FENCE_RE.exec(lines[i]);
+      if (close && close[1][0] === fenceCh
+        && close[1].length >= fenceLen && !close[2].trim()) {
+        fenceCh = '';
+      }
+      continue;
+    }
     const open = OPEN_RE.exec(lines[i]);
-    if (!open) { cleanLines.push(lines[i]); continue; }
+    if (!open) {
+      const f = FENCE_RE.exec(lines[i]);
+      if (f && !(f[1][0] === '`' && f[2].includes('`'))) {
+        fenceCh = f[1][0]; fenceLen = f[1].length;
+      }
+      cleanLines.push(lines[i]);
+      continue;
+    }
     const rawLines = [lines[i]];
     const bodyLines: string[] = [];
     let closed = false;
@@ -250,11 +277,22 @@ function MessageBody({ text, onAsk, busy, askEnabled = false,
       if (await onAsk?.(msg)) setAnswered(true);
     } finally { setSubmitting(false); }
   };
-  const { head, folds } = splitMessageBlocks(clean);
+  // 文件真交付卡：标记行渲染成真文档卡（可预览/选打开方式，
+  // 同底部交付条）；原始 deliver 块（流式未落盘）不裸露正文。
+  const deliver = askEnabled
+    ? extractDeliverMarkers(clean)
+    : { clean, files: [], pending: false };
+  const { head, folds } = splitMessageBlocks(deliver.clean);
   const { text: headText, images } = extractImageAttachments(head);
   return (
     <div className="body">
       {headText && <Markdown text={headText} />}
+      {deliver.files.map((f) => (
+        <DeliverableCard key={f.path} file={f} />
+      ))}
+      {deliver.pending && (
+        <p className="pv-live">正在生成交付文件…</p>
+      )}
       {images.map((im) => <MessageImage key={im.path} image={im} />)}
       {folds.map((f, i) => (
         <details className="msg-fold" key={i}>
@@ -435,14 +473,33 @@ function decodeAskAnswer(text: string): DecodedAskAnswer | null {
 function stripUnclosedAsk(text: string): string {
   const lines = text.split('\n');
   let openAt = -1;
+  // 与 parseAsk 同口径（0.4.19）：外层围栏内/缩进 ≥4 的
+  // ```ask 示例不算开块，不把示例后面的正文整段隐藏。
+  let fenceCh = '';
+  let fenceLen = 0;
   for (let i = 0; i < lines.length; i++) {
-    if (/^\s*```ask(?=$|\s|\{)(?:\s+json)?\s*(.*)$/.test(lines[i])) {
-      const head = lines[i].replace(/^\s*```ask(?:\s+json)?\s*/, '').trim();
+    if (openAt >= 0) {
+      if (lines[i].trimEnd().endsWith('```')) {
+        // 独占一行或 }``` 内联收尾都算闭合（选项字符串行尾
+        // 是引号/逗号，不会以围栏结尾）
+        openAt = -1;
+      }
+      continue;
+    }
+    if (fenceCh) {
+      const close = /^ {0,3}(`{3,}|~{3,})\s*$/.exec(lines[i]);
+      if (close && close[1][0] === fenceCh
+        && close[1].length >= fenceLen) fenceCh = '';
+      continue;
+    }
+    if (/^ {0,3}```ask(?=$|\s|\{)(?:\s+json)?\s*(.*)$/.test(lines[i])) {
+      const head = lines[i].replace(/^ {0,3}```ask(?:\s+json)?\s*/, '').trim();
       openAt = head.endsWith('```') && head.length > 3 ? -1 : i;
-    } else if (openAt >= 0 && lines[i].trimEnd().endsWith('```')) {
-      // 独占一行或 }``` 内联收尾都算闭合（选项字符串行尾
-      // 是引号/逗号，不会以围栏结尾）
-      openAt = -1;
+      continue;
+    }
+    const f = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(lines[i]);
+    if (f && !(f[1][0] === '`' && f[2].includes('`'))) {
+      fenceCh = f[1][0]; fenceLen = f[1].length;
     }
   }
   return openAt < 0 ? text : lines.slice(0, openAt).join('\n').trimEnd();

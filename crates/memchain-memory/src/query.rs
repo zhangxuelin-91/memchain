@@ -131,6 +131,24 @@ pub fn canon_attr(a: &str) -> &str {
 /// 人数/规模、时间/日期、预算/费用等异属性并成一组互相
 /// 取代（审计 0.4.17）；会议时间/开会时间同组不拆。
 pub(crate) fn canon_attr_group(a: &str) -> &str {
+    // 属性名粘连未确认词的防线（预算暂/预算草案/暂定预算）：
+    // doc 层已剥离，这里再剥一层保证冲突组不拆（审计 0.4.18）
+    let mut a = a;
+    loop {
+        let mut stripped = false;
+        for w in ["暂定", "草案", "草稿", "拟定", "待定", "暂"] {
+            if let Some(rest) = a.strip_suffix(w).or_else(|| a.strip_prefix(w)) {
+                if js_len(rest) >= 2 {
+                    a = rest;
+                    stripped = true;
+                    break;
+                }
+            }
+        }
+        if !stripped {
+            break;
+        }
+    }
     match a {
         "经费" | "经费额度" => "预算",
         "主理人" | "牵头人" => "负责人",

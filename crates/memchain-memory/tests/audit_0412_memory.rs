@@ -156,6 +156,7 @@ fn pack_for_query_keeps_answer_sentence_and_empty_correct() {
         vec: 0.0,
         vec_src: "local".into(),
         temporal: None,
+        superseded_facts: Vec::new(),
         chain_hop: None,
         correction: None,
         mistake_blocked: None,

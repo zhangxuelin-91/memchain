@@ -64,7 +64,10 @@ export const NO_EXT_NAMES = ['README', 'LICENSE', 'LICENCE',
 export function isNoExtDeliverable(name: string): boolean {
   const base = fileNameOf(name);
   return NO_EXT_NAMES.includes(base)
-    || /^LICEN[CS]E-[\w.-]+$/.test(base);
+    || /^LICEN[CS]E-[\w.-]+$/.test(base)
+    // .env.local/.env.production 是完整文件名（0.4.19）：
+    // 旧版被截成 out/.env 出错卡，全名认、按文本预览。
+    || /^\.env(?:\.[\w-]+)+$/.test(base);
 }
 
 // 路径段字符（0.4.17）：Unicode 字母/组合记号/数字类，韩文、
@@ -72,28 +75,38 @@ export function isNoExtDeliverable(name: string): boolean {
 // &（R&D报告.pdf）、—（报告—终版.pdf）、·（报告·终版.pdf），
 // 及 ()+#[] 与全角括号。含 SEG 的正则必须带 u 标志。
 const SEG = String.raw`[\p{L}\p{M}\p{N}_.+\-#()\[\]（）【】@&—·]`;
+// 扩展名收尾断言（0.4.19）：旧版只靠 \b，a.pdf.bak 截成
+// a.pdf、out/.env.local 截成 out/.env 出错文件卡。扩展名后
+// 紧跟词字符/连字符、或 .词（下一段后缀）都不算收尾；
+// 句末句号 a.pdf.（点后无词）仍认。report.pdf.exe 靠 SEG*
+// 贪婪吃到 report.pdf 再匹配 .exe，不回退成 report.pdf。
+const EXT_END = String.raw`(?![\w-])(?!\.[\w-])`;
 const PATH_RE = new RegExp(
   String.raw`(?:[A-Za-z]:[\\/]|\\\\|~[\\/]|\.{1,2}[\\/]|${SEG}+[\\/])`
-  + String.raw`(?:${SEG}+[\\/])*${SEG}*\.(?:${EXT})\b`
-  + String.raw`|${SEG}*\.(?:${EXT})\b`,
+  + String.raw`(?:${SEG}+[\\/])*${SEG}*\.(?:${EXT})${EXT_END}`
+  + String.raw`|${SEG}*\.(?:${EXT})${EXT_END}`,
   'giu',
 );
 // 带空格路径（裸写无引号）：目录锚定的尽量整段认
 // （out/我的 报告 终版.pdf）；裸文件名带空格只认含汉字或
 // 数字字母混排的（报告 8A.pdf），英文散文「the report.pdf」
 // 不把 the 吞进文件名，退回裸扫 report.pdf。
-const SPACE_CHUNK = String.raw`[^\s\\/，。；：、"'` + '`' + String.raw`<>|]+`;
+// SPACE_CHUNK 限长 128（0.4.19）：旧版无上限，长 token
+// （base64/压缩代码）上每起点整段回溯二次复杂度冻数秒。
+const SPACE_CHUNK = String.raw`[^\s\\/，。；：、"'` + '`' + String.raw`<>|]{1,128}`;
 const SPACE_PATH_RE = new RegExp(
   String.raw`(?:[A-Za-z]:[\\/]|\\\\|~[\\/]|\.{1,2}[\\/]|${SEG}+[\\/])`
   + String.raw`(?:${SPACE_CHUNK}[\\/])*${SPACE_CHUNK}`
-  + String.raw`(?: +${SPACE_CHUNK}){1,3}\.(?:${EXT})\b`
-  + String.raw`|${SPACE_CHUNK}(?: +${SPACE_CHUNK}){1,3}\.(?:${EXT})\b`,
+  + String.raw`(?: +${SPACE_CHUNK}){1,3}\.(?:${EXT})${EXT_END}`
+  + String.raw`|${SPACE_CHUNK}(?: +${SPACE_CHUNK}){1,3}\.(?:${EXT})${EXT_END}`,
   'giu',
 );
 const NO_EXT_RE = new RegExp(
   String.raw`(?<![\p{L}\p{M}\p{N}_-])`
   + String.raw`(?:[A-Za-z]:[\\/]|\\\\|~[\\/]|\.{1,2}[\\/]|${SEG}+[\\/])?`
-  + String.raw`(?:${NO_EXT_NAMES.map((n) => n.replace(/\./g, '\\.')).join('|')}`
+  // .env.local 全名优先于 .env（0.4.19），不截断
+  + String.raw`(?:\.env(?:\.[\w-]+)+`
+  + String.raw`|${NO_EXT_NAMES.map((n) => n.replace(/\./g, '\\.')).join('|')}`
   + String.raw`|LICEN[CS]E-[\w.-]+)(?![\w-])(?!\.[\w])`,
   'gu',
 );
@@ -234,7 +247,13 @@ export function extractPaths(text: string): string[] {
   // 先提取带明确边界的路径并把原文片段遮掉，再扫裸路径：
   // 否则「[报告](报告%208A.pdf)」解码出真卡后，裸扫还会从
   // %20 后面截出「8A.pdf」假卡；尖括号/引号空格路径同理。
-  let rest = text;
+  // 超长 SEG 连段先遮（0.4.19 切窗）：base64/hex/压缩代码
+  // 一类无分隔长 token 不是路径段（真实段 ≤255 字节），
+  // 不遮则 PATH_RE 在其上逐起点回溯二次复杂度冻数秒。
+  // 中文正文有标点断段、空格路径有空格断段，都不受影响。
+  let rest = text.replace(
+    /[\p{L}\p{M}\p{N}_.+\-#()\[\]（）【】@&—·]{1025,}/gu,
+    (w) => ' '.repeat(w.length));
   const mask = (
     re: RegExp, take: (m: RegExpMatchArray) => string,
     valid?: (candidate: string) => boolean,
@@ -250,31 +269,36 @@ export function extractPaths(text: string): string[] {
   };
   // Markdown 链接：<空格路径> / "空格路径" / '空格路径' /
   // 裸目标（可带 "标题"）；目标先解码再去重（cleanPath 内）。
+  // 各 mask 量词限长（0.4.19）：无上限时超长行上回溯二次
+  // 复杂度；真实链接/路径远在限内。扩展名收尾同 EXT_END，
+  // a.pdf.bak 不截成 a.pdf。
   mask(
-    /\[[^\]]*\]\(\s*(?:<([^>]*)>|"([^"]*)"|'([^']*)'|([^\s)]+)(?:\s+"[^"]*")?)\s*\)/g,
+    /\[[^\]]{0,256}\]\(\s*(?:<([^>]{0,1024})>|"([^"]{0,1024})"|'([^']{0,1024})'|([^\s)]{1,1024})(?:\s+"[^"]{0,256}")?)\s*\)/g,
     (m) => m[1] ?? m[2] ?? m[3] ?? m[4] ?? '',
   );
   // sandbox:// / file:// 显式本地链接：空格路径也整段认到扩展名
   // 为止（file:///C:/My Docs/报告(1).pdf），句读标点截断防吞正文
   mask(
     new RegExp(
-      String.raw`(?:sandbox|file):\/\/[^\n，。；：、]*?\.(?:${EXT})\b`,
+      String.raw`(?:sandbox|file):\/\/[^\n，。；：、]{0,1024}?\.(?:${EXT})${EXT_END}`,
       'gi'),
     (m) => m[0],
   );
-  mask(/(?:sandbox|file):\/\/[^\s]+/gi, (m) => m[0]);
+  mask(/(?:sandbox|file):\/\/[^\s]{1,2048}/gi, (m) => m[0]);
   // 引号/反引号包住的空格路径（裸扫会截成尾巴假卡）
-  mask(new RegExp(String.raw`[\`"']([^\`"'\n]*\s[^\`"'\n]*\.(?:${EXT}))[\`"']`, 'gi'),
+  mask(new RegExp(
+    String.raw`[\`"']([^\`"'\n]{0,512}\s[^\`"'\n]{0,512}\.(?:${EXT})${EXT_END})[\`"']`,
+    'gi'),
     (m) => m[1]);
   // URL 编码的裸路径 token：整体解码提取，不让裸扫截片段
-  mask(/[^\s`"'<>()[\],，。；：、]*%[0-9A-Fa-f]{2}[^\s`"'<>()[\],，。；：、]*/g, (m) => m[0]);
+  mask(/[^\s`"'<>()[\],，。；：、]{0,512}%[0-9A-Fa-f]{2}[^\s`"'<>()[\],，。；：、]{0,512}/g, (m) => m[0]);
   // 网址整体遮掉：example.com/a.pdf 不是本机交付文件
   rest = rest.replace(/https?:\/\/[^\s)\]]+/gi,
     (w) => ' '.repeat(w.length));
   // 盘符/UNC/~/ 锚定的空格路径整段认到扩展名
   // （C:\My Docs\报告.pdf），句读标点截断防吞正文
   mask(new RegExp(
-    String.raw`(?:[A-Za-z]:[\\/]|\\\\|~[\\/])[^\n，。；：、]*?\.(?:${EXT})\b`,
+    String.raw`(?:[A-Za-z]:[\\/]|\\\\|~[\\/])[^\n，。；：、]{0,1024}?\.(?:${EXT})${EXT_END}`,
     'gi'), (m) => m[0]);
   // 裸写空格路径：目录锚定整认；裸名须含汉字或数字字母混排块，
   // 英文散文不吞词。候选可能连吞一串空格分隔的文件
@@ -284,7 +308,7 @@ export function extractPaths(text: string): string[] {
     '导出', '保存', '创建', '修改', '打开', '查看', '检查', '发送',
     '上传', '下载', '这是', '那是', '文件', '路径', '位于', '放在',
     '输出', '产出', '本地', '这里', '那里', '附件', '另见', '详见',
-    '参见', '版本']);
+    '参见', '版本', '已生成', '已完成', '见']);
   const extTail = new RegExp(String.raw`\.(?:${EXT})$`, 'i');
   rest = rest.replace(SPACE_PATH_RE, (whole) => {
     const segments: string[][] = [];
@@ -327,6 +351,21 @@ export function extractPaths(text: string): string[] {
   return out;
 }
 
+/** 逐消息提取缓存（0.4.19 P0）：旧版每渲染对全历史每条
+ * 消息重跑 extractPaths，三处 hook（底部条/右栏/插件页
+ * 保活）各一份，长对话流式每 chunk 冻。WeakMap 按消息
+ * 对象缓存：历史消息对象引用稳定全命中；流式尾条每 chunk
+ * 是新对象（store map 替换）自然失效只重扫尾条；同对象
+ * text 被改也靠 text 比对失效。返回数组只读，勿改。 */
+const extractCache = new WeakMap<object, { text: string; paths: string[] }>();
+export function extractPathsOfMessage(m: { text: string }): string[] {
+  const hit = extractCache.get(m);
+  if (hit && hit.text === m.text) return hit.paths;
+  const paths = extractPaths(m.text);
+  extractCache.set(m, { text: m.text, paths });
+  return paths;
+}
+
 /** 当前对话 + 全部子孙对话的交付文件（助手消息来源）。
  * 去重按 canonical 全路径；裸文件名只在已有同名全路径卡时
  * 才视为同一交付（两遍扫，顺序无关），同名不同目录都保留。 */
@@ -342,7 +381,7 @@ export function deliverablesOf(
     if (!s) continue;
     for (const m of s.messages) {
       if (m.role !== 'assistant') continue;
-      for (const p of extractPaths(m.text)) {
+      for (const p of extractPathsOfMessage(m)) {
         const key = canonicalPathKey(p);
         if (have.has(key)) continue;
         have.add(key);

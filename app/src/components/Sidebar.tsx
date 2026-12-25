@@ -379,7 +379,10 @@ export default function Sidebar({
    * 快照（发布逻辑单份在 TeamPanel）：成功才放行分配
    * 事件，队员 ensureTaskSession 按 childSessionId 从
    * 快照导入内容；失败/超时中止，不只交接标题。 */
-  const requestTeamPublish = (sessionIds: string[]) =>
+  const requestTeamPublish = (
+    sessionIds: string[],
+    cascade?: { taskId: string; to: string },
+  ) =>
     new Promise<void>((resolve, reject) => {
       const timer = setTimeout(
         () => reject(new Error('团队页发布镜像超时，打开团队页后重试分配')),
@@ -387,10 +390,34 @@ export default function Sidebar({
       window.dispatchEvent(new CustomEvent(TEAM_ASSIGN_EVENT, {
         detail: {
           publishSessionIds: sessionIds.filter(Boolean),
+          // 改派/接管连带未完成子任务（0.4.19）：发布
+          // 阶段 TeamPanel 先备子任务交接快照+清单
+          cascadeTaskId: cascade?.taskId,
+          cascadeTo: cascade?.to,
           onPublishDone: (err?: string) => {
             clearTimeout(timer);
             if (err) reject(new Error(`镜像没发出去：${err}`));
             else resolve();
+          },
+        },
+      }));
+    });
+  /** 父事件 push 后触发 TeamPanel 推连带子任务事件 */
+  const requestTeamCascade = (
+    taskId: string, to: string, mode: 'reassign' | 'takeover',
+  ) => new Promise<{ n: number; warnings: string[] }>(
+    (resolve, reject) => {
+      const timer = setTimeout(
+        () => reject(new Error('子任务连带同步超时，打开团队页确认')),
+        20_000);
+      window.dispatchEvent(new CustomEvent(TEAM_ASSIGN_EVENT, {
+        detail: {
+          cascadePush: { taskId, to, mode },
+          onCascadeDone: (err?: string, n?: number,
+            warnings?: string[]) => {
+            clearTimeout(timer);
+            if (err) reject(new Error(err));
+            else resolve({ n: n ?? 0, warnings: warnings ?? [] });
           },
         },
       }));
@@ -409,6 +436,7 @@ export default function Sidebar({
     }
     assignBusyRef.current = true;
     setAssignBusyId(member.id);
+    let cascadeNote = '';
     try {
       if (onAssignToMember) {
         await onAssignToMember(session.id, member.id);
@@ -434,7 +462,8 @@ export default function Sidebar({
         // taskId 与对话确定性绑定（同 TeamPanel）：响应丢失
         // 重点/面板与右键各分一次都落同一任务，core 幂等去重
         const taskId = existingTaskId || `task-${session.id}`;
-        await requestTeamPublish([session.id, parent?.id ?? '']);
+        await requestTeamPublish([session.id, parent?.id ?? ''],
+          { taskId, to: member.id });
         // 发布后复检（0.4.17）：期间任务完成/目标退出/
         // 房间解散/换房时中止，不发归约忽略的改派还
         // 乐观更新头像假报成功
@@ -454,7 +483,7 @@ export default function Sidebar({
             throw new Error('指派的队员已不在房间，分配中止，重新选人');
           }
         }
-        await api.teamPush(existingTaskId ? {
+        const pushed = await api.teamPushDetailed(existingTaskId ? {
           code: team.code, type: 'reassign', memberId: 'captain',
           payload: { taskId, assignee: member.id, at: Date.now() },
         } : {
@@ -468,6 +497,35 @@ export default function Sidebar({
             childSessionId: session.id, at: Date.now(),
           },
         });
+        if (pushed.deduped && !existingTaskId) {
+          // 撞幂等键假成功（0.4.19）：房间里已有同任务，
+          // 复检当前 assignee，不同就改发 reassign，
+          // 查不到就不乐观更新头像假报已分配
+          const cur = freshTeamSide()?.taskSessions[session.id];
+          if (!cur || cur.taskId !== taskId) {
+            throw new Error(
+              '分配撞了幂等键且查不到原任务，没分配成功，刷新后再试');
+          }
+          if (cur.status === 'done') {
+            throw new Error('这个对话的任务已完成，不能再分配');
+          }
+          if (cur.assigneeId !== member.id) {
+            await api.teamPush({
+              code: team.code, type: 'reassign', memberId: 'captain',
+              payload: { taskId, assignee: member.id, at: Date.now() },
+            });
+          }
+        }
+        // 父事件已落地，连带失败只警告不报分配失败
+        try {
+          const cascade = await requestTeamCascade(
+            taskId, member.id, 'reassign');
+          if (cascade.n) {
+            cascadeNote = `，连带 ${cascade.n} 个未完成子任务一起改派`;
+          }
+        } catch {
+          cascadeNote = '；子任务连带没同步，打开团队页在任务列表确认';
+        }
         try {
           const raw = JSON.parse(
             localStorage.getItem('memchain-team-task-sessions') || '{}');
@@ -498,9 +556,9 @@ export default function Sidebar({
           return next;
         });
       }
-      store.showNotice(teamSide?.taskSessions[session.id]
+      store.showNotice((teamSide?.taskSessions[session.id]
         ? `已改派给 ${member.name}，状态保留`
-        : `已分配给 ${member.name}，对方实时可见`);
+        : `已分配给 ${member.name}，对方实时可见`) + cascadeNote);
       setAssignMenu(null);
       closeAppCtxMenu();
     } catch (err) {
@@ -531,7 +589,8 @@ export default function Sidebar({
       if (!team || team.role !== 'captain') {
         throw new Error('只有队长能接管，确认已创建房间');
       }
-      await requestTeamPublish([assignMenu.sessionId]);
+      await requestTeamPublish([assignMenu.sessionId],
+        { taskId: presence.taskId, to: 'captain' });
       // 发布后复检（0.4.17）：期间任务完成/指派变化/
       // 队员上线/解散换房时中止，不抢活不假报接管
       {
@@ -558,6 +617,9 @@ export default function Sidebar({
         code: team.code, type: 'takeover', memberId: 'captain',
         payload: { taskId: presence.taskId, at: Date.now() },
       });
+      const cascade = await requestTeamCascade(
+        presence.taskId, 'captain', 'takeover')
+        .catch(() => ({ n: 0, warnings: [] as string[] }));
       setTeamSideLocal((prev) => {
         if (!prev || prev.code !== team.code) return prev;
         const next: TeamSidebarState = {
@@ -577,7 +639,9 @@ export default function Sidebar({
         return next;
       });
       store.showNotice(
-        `已接管 ${presence.assigneeName} 的离线任务，指派改回队长`);
+        `已接管 ${presence.assigneeName} 的离线任务，指派改回队长`
+        + (cascade.n
+          ? `，连带 ${cascade.n} 个未完成子任务一起接管` : ''));
       setAssignMenu(null);
       closeAppCtxMenu();
     } catch (err) {

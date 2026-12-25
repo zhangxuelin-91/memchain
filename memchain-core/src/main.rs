@@ -3877,7 +3877,14 @@ fn team_state_line<'a>(
             if i > 0 { out.push(','); }
             out.push_str(&esc(m));
         }
-        out.push_str("],\"seq\":");
+        out.push_str("],\"departed\":{");
+        for (i, (k, v)) in room.departed.iter().enumerate() {
+            if i > 0 { out.push(','); }
+            out.push_str(&esc(k));
+            out.push(':');
+            out.push_str(&esc(v));
+        }
+        out.push_str("},\"seq\":");
         out.push_str(&room.seq.to_string());
         out.push_str(",\"events\":[");
         for (i, ev) in room.events.iter().enumerate() {
@@ -4139,6 +4146,10 @@ fn team_restore(store: &Store, db_path: &str) {
                     _ => None,
                 }).unwrap_or_default(),
                 banned: room.get("banned").and_then(|v| v.as_arr()).map(|a| a.iter().filter_map(|m| m.as_str().map(str::to_string)).collect()).unwrap_or_default(),
+                departed: room.get("departed").and_then(|v| match v {
+                    Json::Obj(pairs) => Some(pairs.iter().filter_map(|(k, v)| v.as_str().map(|x| (k.clone(), x.to_string()))).collect()),
+                    _ => None,
+                }).unwrap_or_default(),
                 seq: room.get("seq").and_then(|v| v.as_f64()).unwrap_or(0.0) as u64,
                 events,
             },
@@ -4344,6 +4355,10 @@ fn handle_team_join(req: &Json) -> Json {
     // 哈希；无 proof/错 proof 一律不替换（防凭邀请码接管）。
     let rotation_proof = pick_str_or_empty(req, &b, "memberTokenProof");
     let rotation_nonce = pick_str_or_empty(req, &b, "memberTokenNonce");
+    // 手动加入标记：只有用户点「加入房间」才带，清退出
+    // 墓碑；自动补 join（长轮询/心跳）不带，命中墓碑回
+    // team_left 不复活（0.4.19）
+    let explicit_join = matches!(pick(req, &b, "explicitJoin"), Some(Json::Bool(true)));
     team_with_store(req, |store| {
         // 成员令牌：新成员 join 时队长机签发（只回一次、只存哈希）；
         // 已在名单内重连必须带对令牌，防凭邀请码冒充他人 memberId。
@@ -4357,6 +4372,19 @@ fn handle_team_join(req: &Json) -> Json {
             let mut rooms = team_rooms().lock().unwrap_or_else(|e| e.into_inner());
             if rooms.is_banned(&code, &member_id) {
                 return err_reason(403, "team_banned", "你已被队长移出这个团队，不能再加入");
+            }
+            if !explicit_join && !rooms.is_member(&code, &member_id) {
+                // 退出墓碑：呈现哈希 = 自生成哈希或明文哈希，
+                // 与 leave 时存档比对认在途机器
+                let presented_hash_or_token = presented_hash.clone()
+                    .or_else(|| (!presented.is_empty())
+                        .then(|| team_token_hash(&presented)));
+                if rooms.is_departed(
+                    &code, &member_id, presented_hash_or_token.as_deref())
+                {
+                    return err_reason(403, "team_left",
+                        "你已退出这个团队，手动重新加入才会回来");
+                }
             }
             if rooms.contains(&code) && rooms.is_member(&code, &member_id) {
                 match rooms.token_hash(&code, &member_id) {
@@ -4428,6 +4456,12 @@ fn handle_team_join(req: &Json) -> Json {
                 }
             }
             let out = rooms.join(&code, &member_id, memchain_storage::now_ms());
+            if out.is_some() {
+                // 重入成功清墓碑（手动 explicitJoin 或换哈希
+                // 新身份）；落盘失败回滚走 remove_member，
+                // 墓碑已清也无妨——重试 join 是手动行为
+                rooms.clear_departed(&code, &member_id);
+            }
             if out.is_some() && issued.is_none() && rooms.token_hash(&code, &member_id).is_none() {
                 match &presented_hash {
                     Some(h) => { rooms.set_token_hash(&code, &member_id, h.clone()); hash_stored = true; }
@@ -4593,6 +4627,18 @@ fn handle_team_push(req: &Json) -> Json {
                 return err_reason(403, "team_banned", "你已被队长移出这个团队");
             }
             let presented = pick_str_or_empty(req, &b, "memberToken");
+            // 已退出墓碑：在途心跳直接回 team_left，成员机
+            // 据此退出房间态，不再补 join 复活（0.4.19）
+            if team_rooms()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_departed(&code, &member,
+                    (!presented.is_empty())
+                        .then(|| team_token_hash(&presented)).as_deref())
+            {
+                return err_reason(403, "team_left",
+                    "你已退出这个团队，手动重新加入才会回来");
+            }
             let is_member = team_rooms()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -4686,9 +4732,11 @@ fn handle_team_push(req: &Json) -> Json {
                         .unwrap_or_else(|e| e.into_inner())
                         .remove_room(&code);
                 } else if !deduped && kind == "leave" {
+                    // 记退出墓碑（0.4.19）：在途长轮询/心跳的
+                    // 自动补 join 命中墓碑回 team_left，不把
+                    // 已退出的人拉回房间占席位
                     let mut rooms = team_rooms().lock().unwrap_or_else(|e| e.into_inner());
-                    rooms.remove_member(&code, &member);
-                    rooms.clear_token(&code, &member);
+                    rooms.leave_member(&code, &member);
                 } else if !deduped && kind == "kick" && member == memchain_team::collab::CAPTAIN_ID && !remote {
                     if let Some(who) = pick(req, &b, "payload")
                         .and_then(|x| x.get("memberId")).and_then(|x| x.as_str()) {
@@ -4765,12 +4813,19 @@ fn handle_team_pull(req: &Json) -> Json {
             let ok_auth = team_rooms().lock().unwrap_or_else(|e| e.into_inner())
                 .authorize_member(&code, &mid, &team_token_hash(&presented));
             if !ok_auth {
-                let banned = team_rooms()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .is_banned(&code, &mid);
+                let (banned, departed) = {
+                    let rooms = team_rooms()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    (rooms.is_banned(&code, &mid),
+                     rooms.is_departed(&code, &mid,
+                        (!presented.is_empty())
+                            .then(|| team_token_hash(&presented)).as_deref()))
+                };
                 return if banned {
                     err_reason(403, "team_banned", "你已被队长移出这个团队")
+                } else if departed {
+                    err_reason(403, "team_left", "你已退出这个团队，手动重新加入才会回来")
                 } else {
                     err_reason(403, "team_token_invalid", "成员令牌不对或不在这个团队，先重新加入再同步")
                 };
@@ -9049,9 +9104,9 @@ mod tests {
             r#""op":"team.push","body":{{"code":"{code_a}","type":"unban","memberId":"captain","payload":{{"memberId":"m1"}}}}"#
         ))));
         let v = call(format!(
-            r#""op":"team.join","body":{{"code":"{code_a}","memberId":"m1","memberTokenHash":"{hash}"}}"#
+            r#""op":"team.join","body":{{"code":"{code_a}","memberId":"m1","memberTokenHash":"{hash}","explicitJoin":true}}"#
         ));
-        assert!(is_ok(&v), "unban 后凭哈希重入：{v:?}");
+        assert!(is_ok(&v), "unban 后手动凭哈希重入：{v:?}");
         // 建新房淘汰旧房
         let v = call(r#""op":"team.create","body":{"force":true}"#.into());
         let code_b = v.get("code").unwrap().as_str().unwrap().to_string();
@@ -9135,8 +9190,16 @@ mod tests {
         ))));
         let v = call(kick);
         assert_eq!(v.get("deduped"), Some(&Json::Bool(true)), "{v:?}");
+        // unban 后自动补 join 命中墓碑回 team_left（0.4.19），
+        // 手动 explicitJoin 才重入
         let v = call(format!(
             r#""op":"team.join","body":{{"code":"{code}","memberId":"m1","memberTokenHash":"{hash}"}}"#
+        ));
+        assert!(!is_ok(&v), "自动补 join 被墓碑挡：{v:?}");
+        assert_eq!(v.get("reason").and_then(|x| x.as_str()),
+            Some("team_left"), "{v:?}");
+        let v = call(format!(
+            r#""op":"team.join","body":{{"code":"{code}","memberId":"m1","memberTokenHash":"{hash}","explicitJoin":true}}"#
         ));
         assert!(is_ok(&v), "deduped kick 重试不得重拉黑：{v:?}");
         // leave 带幂等键 -> 重入 -> 原 leave 重试不得再踢出
@@ -9144,10 +9207,17 @@ mod tests {
             r#""op":"team.push","body":{{"code":"{code}","type":"leave","memberId":"m1","clientEventId":"leave-1","payload":{{}}}}"#
         );
         assert!(is_ok(&call(leave.clone())));
+        // leave 后在途自动补 join 命中墓碑不复活（0.4.19）
         let v = call(format!(
             r#""op":"team.join","body":{{"code":"{code}","memberId":"m1","memberTokenHash":"{hash}"}}"#
         ));
-        assert!(is_ok(&v), "leave 后重入：{v:?}");
+        assert!(!is_ok(&v), "leave 后自动补 join 被挡：{v:?}");
+        assert_eq!(v.get("reason").and_then(|x| x.as_str()),
+            Some("team_left"), "{v:?}");
+        let v = call(format!(
+            r#""op":"team.join","body":{{"code":"{code}","memberId":"m1","memberTokenHash":"{hash}","explicitJoin":true}}"#
+        ));
+        assert!(is_ok(&v), "leave 后手动重入：{v:?}");
         let v = call(leave);
         assert_eq!(v.get("deduped"), Some(&Json::Bool(true)), "{v:?}");
         let v = call(format!(r#""op":"team.pull","body":{{"code":"{code}","since":0}}"#));

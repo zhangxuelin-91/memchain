@@ -134,7 +134,7 @@ export default function PluginsPanel({ page = false }: { page?: boolean }) {
         </div>
         {nav}
         <div hidden={tab !== 'builtin'}>
-        <BuiltinSection />
+        <BuiltinSection active={tab === 'builtin'} />
         <section className="plug-sec">
           <div className="plug-sec-head"><h2>功能开关</h2>
             <span className="plug-sec-note">拨动立即生效，不用保存</span>
@@ -182,10 +182,12 @@ export default function PluginsPanel({ page = false }: { page?: boolean }) {
 // 展开真面板（领域网格、团队房间、多智能体、记错本、SLC
 // 分层占用），语音行是真开关。不开设置弹窗、不摆假入口。
 type BuiltinId = 'memory' | 'mistakes' | 'domains' | 'team' | 'multi';
-function BuiltinSection() {
+function BuiltinSection({ active = true }: { active?: boolean }) {
   const s = useAppStore();
   const session = useActiveSession();
-  const files = useDeliverables();
+  // 插件页 hidden 保活/非内置分区时不跑交付提取扫描
+  // （0.4.19）：旧版保活实例与底部条/右栏各扫一遍全历史。
+  const files = useDeliverables(active && s.panel === 'plugins');
   const [open, setOpen] = useState<BuiltinId | null>(null);
   const nodes = session?.nodes ?? [];
   const mistakes = nodes.filter((n) => n.mistake || n.kind.includes('记错'));
