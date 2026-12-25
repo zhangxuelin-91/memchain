@@ -1,0 +1,37 @@
+name: sync-0456
+on:
+  push:
+    branches: [tmp-0.4.56]
+    paths: ['.github/workflows/sync-0456.yml']
+permissions:
+  contents: write
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+      - name: fetch zip from tmp branch
+        run: |
+          git fetch origin tmp-0.4.56
+          git checkout origin/tmp-0.4.56 -- memchain-repo.zip
+      - name: unzip and sync root
+        run: |
+          mkdir -p /tmp/unz
+          unzip -q -o memchain-repo.zip -d /tmp/unz
+          ls /tmp/unz
+          test -d /tmp/unz/memchain
+          rsync -a --delete --exclude='.git/' --exclude='memchain-repo.zip' --exclude='.github/workflows/sync-0456.yml' /tmp/unz/memchain/ ./
+          rm -f memchain-repo.zip .github/workflows/sync-0456.yml
+          grep -m1 '"version"' package.json || true
+          git status --short | head -n 100
+      - name: commit and push main
+        run: |
+          git config user.name "zhangxuelin-91"
+          git config user.email "zhangxuelin-91@users.noreply.github.com"
+          git add -A
+          if git diff --cached --quiet; then echo "no changes"; exit 0; fi
+          git commit -m "0.4.56 搜索哑光"
+          git push origin main
