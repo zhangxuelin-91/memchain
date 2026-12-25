@@ -1,0 +1,43 @@
+name: sync-0457
+on:
+  push:
+    branches: [tmp-0.4.57]
+    paths: ['.github/workflows/sync-0457.yml']
+permissions:
+  contents: write
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: tmp-0.4.57
+          fetch-depth: 0
+      - name: sync to main
+        run: |
+          set -e
+          cp memchain-repo.zip /tmp/repo.zip
+          git fetch origin main
+          git checkout -B main origin/main
+          CUR=$(python3 -c "import json;print(json.load(open('package.json'))['version'])")
+          echo "remote main version: $CUR"
+          HIGHEST=$(printf '%s\n%s\n' "$CUR" "0.4.57" | sort -V | tail -1)
+          if [ "$CUR" != "0.4.57" ] && [ "$HIGHEST" = "$CUR" ]; then echo "remote main $CUR is higher than 0.4.57, abort"; exit 1; fi
+          rm -rf /tmp/unzip && mkdir -p /tmp/unzip
+          unzip -q /tmp/repo.zip -d /tmp/unzip
+          ls /tmp/unzip
+          SRC=/tmp/unzip/memchain
+          test -d "$SRC"
+          NEW=$(python3 -c "import json;print(json.load(open('/tmp/unzip/memchain/package.json'))['version'])")
+          echo "zip version: $NEW"
+          test "$NEW" = "0.4.57"
+          rsync -a --delete --exclude '.git/' "$SRC/" ./
+          rm -f memchain-repo.zip
+          grep -r "0.4.57" update/ || { echo "hot update manifest missing 0.4.57"; ls -la update/; exit 1; }
+          git config user.name "zhangxuelin-91"
+          git config user.email "zhangxuelin-91@users.noreply.github.com"
+          git add -A
+          git status --short
+          if git diff --cached --quiet; then echo "no changes"; exit 0; fi
+          git commit -m "0.4.57 全界面审计"
+          git push origin main
