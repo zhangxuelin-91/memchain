@@ -23,12 +23,29 @@ const goal = require2(`${outDir}/goalPlan.js`);
 const deliv = require2(`${outDir}/deliverables.js`);
 const types = require2(`${outDir}/types.js`);
 
-// 不是每个对话都有最终目标
-check('小游戏是项目型需求', goal.isProjectDemand('我要做一个小游戏，贪吃蛇那种'));
-check('开发应用是项目型需求', goal.isProjectDemand('帮我开发一个题库网站'));
-check('普通问答不是项目型', !goal.isProjectDemand('今天天气怎么样'));
-check('闲聊不是项目型', !goal.isProjectDemand('你好，在吗'));
-check('解释问题不是项目型', !goal.isProjectDemand('什么是 SLC 三级缓存'));
+// 不是每个对话都有最终目标：非常复杂、多阶段才拆分布
+check('小游戏是复杂需求', goal.isComplexDemand('我要做一个小游戏，贪吃蛇那种'));
+check('开发应用是复杂需求', goal.isComplexDemand('帮我开发一个题库网站'));
+check('普通问答不拆分布', !goal.isComplexDemand('今天天气怎么样'));
+check('闲聊不拆分布', !goal.isComplexDemand('你好，在吗'));
+check('解释问题不拆分布', !goal.isComplexDemand('什么是 SLC 三级缓存'));
+check('1+1不拆分布', !goal.isComplexDemand('1+1等于几'));
+check('简单文档不拆分布', !goal.isComplexDemand('帮我写个文档，把这段话整理一下'));
+check('简单页面不拆分布', !goal.isComplexDemand('帮我做一个简单页面'));
+check('简单脚本不拆分布', !goal.isComplexDemand('帮我写个脚本批量改文件名'));
+check('提问怎么做网站不拆分布', !goal.isComplexDemand('怎么做一个网站'));
+check('详细多约束报告拆分布', goal.isComplexDemand(
+  '帮我写一份调研报告，要求包含市场数据、竞品对比和图表引用，同时分章节给出结论与建议，最后验收交付'));
+check('明说拆任务拆分布', goal.isComplexDemand('这个项目请拆成任务分布一步步推进'));
+check('简单目标不拆任务', goal.decomposeGoal('1+1等于', '1+1等于几').length === 0);
+check('旧自动简单目标不显示分布',
+  !goal.shouldShowGoalPlan('1+1等于', true, ['1+1等于几']));
+check('自动简单目标不被后来复杂话题套分布',
+  !goal.shouldShowGoalPlan('1+1等于', true, ['1+1等于几', '帮我开发一个题库网站']));
+check('自动复杂目标显示分布',
+  goal.shouldShowGoalPlan('帮我开发一个题库网站', true, ['帮我开发一个题库网站']));
+check('手动简单目标不拆分布',
+  !goal.shouldShowGoalPlan('把这段话整理好', false, ['把这段话整理好']));
 
 // 任务分布：多任务 + 最后一项完成最终目标
 const tasks = goal.decomposeGoal('做一个贪吃蛇小游戏', '我要做一个小游戏');
@@ -83,8 +100,10 @@ check('文件卡打开方式下拉四种',
 check('目标条可展开勾选',
   read('app/src/components/GoalPlanBar.tsx').includes('aria-expanded')
   && read('app/src/components/GoalPlanBar.tsx').includes('type="checkbox"'));
-check('普通对话不自动设目标',
-  read('app/src/store/useAppStore.ts').includes('isProjectDemand(seed)'));
+check('简单对话不自动设目标',
+  read('app/src/store/useAppStore.ts').includes('isComplexDemand(seed)'));
+check('目标条按复杂门槛显示',
+  read('app/src/components/GoalPlanBar.tsx').includes('shouldShowGoalPlan'));
 
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);

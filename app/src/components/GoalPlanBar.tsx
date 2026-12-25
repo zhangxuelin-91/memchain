@@ -1,8 +1,11 @@
-// 目标任务分布条（仿 DSH）：只有项目型需求/手动目标才出现，
-// 普通对话没有最终目标条。点开展开任务分布，逐个勾选，
+// 目标任务分布条（仿 DSH）：只有非常复杂、多阶段的需求才拆分布，
+// 简单任务不出现。手动设的简单目标只显示目标本身、不拆任务；
+// 旧版给简单任务落库的自动目标直接隐藏。点开展开任务分布，逐个勾选，
 // 最后一项是完成最终目标；进度与展开状态按对话存本机。
 import { useEffect, useMemo, useState } from 'react';
-import { decomposeGoal, findProjectDemand } from '../lib/goalPlan';
+import {
+  decomposeGoal, findComplexDemand, goalMatchesDemand, shouldShowGoalPlan,
+} from '../lib/goalPlan';
 import { IconChevronD, IconChevronR, IconScope } from './icons';
 
 const DONE_KEY = 'memchain-goal-tasks-done';
@@ -22,14 +25,18 @@ export default function GoalPlanBar({ sessionId, goal, goalAuto, userTexts, onSe
   sessionId?: string | null;
   goal?: string;
   goalAuto?: boolean;
-  /** 本对话用户消息（判断是否项目型需求、按需求拆任务） */
+  /** 本对话用户消息（判断是否非常复杂的需求、按需求拆任务） */
   userTexts: string[];
   onSetGoal?: () => void;
   onDispatch?: (task: string) => void;
 }) {
-  const demand = useMemo(() => findProjectDemand(userTexts), [userTexts]);
-  // 没目标、或目标不是项目型需求派生的普通问答：不出现目标条
-  const show = !!goal && (!goalAuto || !!demand);
+  const demand = useMemo(() => findComplexDemand(userTexts), [userTexts]);
+  // goalAuto 只看本机手动名单，重装后手动目标会被误判自动；
+  // 目标不是从用户消息派生的，按手动目标对待（简单目标只显示本身）
+  const effectiveAuto = !!goalAuto && !!goal
+    && userTexts.some((t) => goalMatchesDemand(goal, t));
+  // 非常复杂才拆分布；简单自动目标（旧版落库的 1+1 之类）不出现
+  const show = shouldShowGoalPlan(goal ?? '', effectiveAuto, userTexts);
   const tasks = useMemo(
     () => (show ? decomposeGoal(goal ?? '', demand) : []),
     [show, goal, demand],
@@ -45,7 +52,19 @@ export default function GoalPlanBar({ sessionId, goal, goalAuto, userTexts, onSe
     setDone(Array.isArray(v) ? v.map(String) : []);
   }, [storeKey]);
 
-  if (!show || !tasks.length) return null;
+  if (!show || !tasks.length) {
+    // 手动设的简单目标：只显示目标本身，不强行拆任务分布
+    if (goal && !effectiveAuto) {
+      return (
+        <div className="goalbar has-goal" id="goalBar">
+          <span className="ic-inline">{IconScope}</span>
+          <span>最终目标：<b>{goal}</b></span>
+          <button type="button" onClick={onSetGoal}>修改目标</button>
+        </div>
+      );
+    }
+    return null;
+  }
   const doneCount = tasks.filter((t) => done.includes(t.id)).length;
   const toggleOpen = () => {
     const next = !open;
@@ -71,13 +90,13 @@ export default function GoalPlanBar({ sessionId, goal, goalAuto, userTexts, onSe
       <button
         type="button" className="goalplan-head" onClick={toggleOpen}
         aria-expanded={open}
-        title={goalAuto
+        title={effectiveAuto
           ? '按你的需求拆的任务分布，点开逐个推进；最后一项完成最终目标'
           : '手动设定的目标，已拆成任务分布，点开逐个推进'}
       >
         <span className="ic-inline">{IconScope}</span>
         <span className="goalplan-goal">
-          最终目标：{goal}{goalAuto ? '（自动）' : ''}
+          最终目标：{goal}{effectiveAuto ? '（自动）' : ''}
         </span>
         <span className="goalplan-progress">
           {doneCount}/{tasks.length} 个任务

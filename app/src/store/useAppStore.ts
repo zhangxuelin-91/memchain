@@ -17,7 +17,7 @@ import { DEFAULT_PREFS } from '../lib/types';
 import { scrubVerbatimText } from '../lib/paths';
 import { checkMove, type MovePosition } from '../lib/sessionTree';
 import { roleById, sanitizeDomains } from '../lib/domains';
-import { isProjectDemand } from '../lib/goalPlan';
+import { findComplexDemand, isComplexDemand } from '../lib/goalPlan';
 import { askNotifyPermission, notifyDone } from '../lib/notify';
 import { processDeliveries } from '../lib/deliverFile';
 import {
@@ -61,7 +61,7 @@ const lsJson = <T,>(k: string): T | null => {
   } catch { return null; }
 };
 
-// 目标条自动设定：没手动设过目标的项目型对话，从首条实质用户消息
+// 目标条自动设定：没手动设过目标的复杂需求对话，从该需求
 // 派生一句目标落库；手动设定/清除过的对话记在本机名单里，
 // 自动逻辑永不覆盖、也不在清除后偷偷填回。
 const GOAL_MANUAL_KEY = 'memchain-goal-manual';
@@ -402,7 +402,7 @@ export const useAppStore = create<AppState>()((set, get) => {
           && !messages.some((y) => y.created === x.created && y.text === x.text));
         return { ...s, messages: [...messages, ...localNew], nodes, loaded: true };
       });
-      // 老对话没目标：打开即按首条消息自动补目标条
+      // 老对话没目标：打开即按复杂需求自动补目标条
       maybeAutoGoal(id);
     })().finally(() => { if (loadInflight.get(id) === p) loadInflight.delete(id); });
     loadInflight.set(id, p);
@@ -413,16 +413,19 @@ export const useAppStore = create<AppState>()((set, get) => {
     api.getSlc().then((slc) => set({ slc })).catch(() => { /* 条形图降级为空 */ });
   };
 
-  /** 目标条自动设定：无目标且没手动管过的对话，从首条实质
-   *  用户消息派生目标并落库；失败撤回本地值不假装已设 */
+  /** 目标条自动设定：无目标且没手动管过的对话，从非常复杂的
+   *  需求派生目标并落库；失败撤回本地值不假装已设 */
   const maybeAutoGoal = (sid: string, seedText?: string) => {
     const sess = get().sessions.find((s) => s.id === sid);
     if (!sess || sess.goal.trim() || isGoalManual(sid)) return;
+    // 打开老对话时扫全部用户消息找复杂需求（首条简单、后来转复杂也算）；
+    // 发送时只看本条，简单任务永不自动设目标
     const seed = seedText
-      ?? sess.messages.find((m) => m.role === 'user')?.text ?? '';
-    // 不是每个对话都有最终目标：只有项目型需求才自动设目标并拆任务，
-    // 普通问答/闲聊不设目标条
-    if (!isProjectDemand(seed)) return;
+      ?? findComplexDemand(
+        sess.messages.filter((m) => m.role === 'user').map((m) => m.text));
+    // 不是每个对话都有最终目标：只有非常复杂、多阶段的需求才自动
+    // 设目标并拆任务，普通问答/单步任务不设目标条
+    if (!isComplexDemand(seed)) return;
     const goal = deriveGoal(seed);
     if (!goal) return;
     patchLocal(sid, (s) => (s.goal.trim() ? s : { ...s, goal }));
@@ -905,7 +908,7 @@ export const useAppStore = create<AppState>()((set, get) => {
             throw e;
           }
           accept(true);
-          // 目标条自动设定：首条实质消息即派生（手动管过的不碰）
+          // 目标条自动设定：非常复杂的需求才派生（手动管过的不碰）
           maybeAutoGoal(sid, text);
           const titled = get().sessions.find((s) => s.id === sid);
           if (titled && titled.title !== '新对话') {

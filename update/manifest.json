@@ -1,11 +1,12 @@
 {
-  "version": "0.4.32",
-  "packageUrl": "package-0.4.32.json",
-  "sha256": "87a750fb0666cf4590839b518e235e7e176d5c12301203e363d7b78ee7587844",
-  "notes": "0.4.32 团队布局对齐页头与协作信息等长",
+  "version": "0.4.33",
+  "packageUrl": "package-0.4.33.json",
+  "sha256": "edd96a9ee8d37079ce0f7d5bbf72f28a9edc975b3f8209256c1a6893dd811fe2",
+  "notes": "0.4.33 目标分布只给非常复杂的需求",
   "installer": {
     "version": "0.4.31",
     "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.4.31/MemChain_0.4.31_x64-setup.exe",
+    "sha256": "63322a1cf68da7776d7301c81c60fa75bf18861f7f6f1cc4bebc897940713560",
     "notes": "0.4.31 更新与记忆引擎断连根治，请装此版"
   }
 }
