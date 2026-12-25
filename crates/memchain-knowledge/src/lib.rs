@@ -10,6 +10,7 @@
 mod entries_a;
 mod entries_b;
 mod entries_c;
+mod entries_d;
 
 use std::sync::RwLock;
 
@@ -98,6 +99,10 @@ pub const DOMAINS: &[Domain] = &[
     Domain { id: "hardware", name: "硬件嵌入式", desc: "单片机、电路、物联网" },
     Domain { id: "ops", name: "运维云计算", desc: "Linux、容器、网络与监控" },
     Domain { id: "media", name: "自媒体创作", desc: "短视频、文案、账号运营" },
+    Domain { id: "law", name: "法律常识", desc: "合同、劳动、消费与维权常识" },
+    Domain { id: "health", name: "医学健康常识", desc: "常见症状、用药、体检与急救常识" },
+    Domain { id: "finance", name: "金融理财", desc: "储蓄、保险、投资与防诈骗" },
+    Domain { id: "history", name: "历史地理", desc: "中外历史脉络与地理判读" },
 ];
 
 pub fn domain_by_id(id: &str) -> Option<&'static Domain> {
@@ -105,7 +110,7 @@ pub fn domain_by_id(id: &str) -> Option<&'static Domain> {
 }
 
 pub fn all_entries() -> impl Iterator<Item = &'static Entry> {
-    entries_a::ENTRIES_A.iter().chain(entries_b::ENTRIES_B.iter()).chain(entries_c::ENTRIES_C.iter())
+    entries_a::ENTRIES_A.iter().chain(entries_b::ENTRIES_B.iter()).chain(entries_c::ENTRIES_C.iter()).chain(entries_d::ENTRIES_D.iter())
 }
 
 pub fn entry_count(domain: &str) -> usize {
@@ -248,7 +253,7 @@ mod tests {
 
     #[test]
     fn domains_have_entries() {
-        assert_eq!(DOMAINS.len(), 12);
+        assert_eq!(DOMAINS.len(), 16);
         for d in DOMAINS {
             assert!(entry_count(d.id) >= 10, "领域 {} 条目太少: {}", d.id, entry_count(d.id));
         }

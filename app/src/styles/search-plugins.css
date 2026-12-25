@@ -86,7 +86,7 @@
  * 230px 装不下说明文字（折行压字）；改 Portal 固定定位
  * 脱离 plug-head 的 backdrop root（祖先 backdrop 让菜单
  * blur 只糊页头平灰、下层文字锐利透上来），宽 340。 */
-.plug-add-menu{position:fixed;z-index:120;
+.plug-add-menu{position:fixed;z-index:120;max-height:calc(100dvh - 16px);overflow-y:auto;overscroll-behavior:contain;
   width:min(340px,calc(100vw - 32px));padding:8px;border:1px solid var(--line2);border-radius:14px;
   background:color-mix(in srgb,var(--panel) 97%,transparent);
   -webkit-backdrop-filter:blur(18px) saturate(1.5);

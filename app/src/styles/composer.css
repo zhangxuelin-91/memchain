@@ -173,8 +173,19 @@ html[data-theme="dark"] .effort-thumb{border-color:rgba(255,255,255,.55)}
   .effort-fill,.effort-thumb{transition:none}}
 .mp-multi{margin-top:2px}
 
-/* 0.4.60 引用区 */
-.quote-bar{display:flex;align-items:center;gap:9px;margin:0 2px 8px;
+/* 引用篮：多引用逐条成栏，篮头可清空；高斯半透单层 */
+.quote-basket{margin:0 2px 8px;display:flex;flex-direction:column;gap:6px;
+  max-height:168px;overflow-y:auto;overscroll-behavior:contain}
+.quote-basket-head{display:flex;align-items:center;gap:9px;
+  font-size:11.5px;font-weight:800;color:var(--muted);padding:0 4px}
+.quote-basket-head span{flex:1;min-width:0}
+.quote-basket-head button{flex:none;border:none;background:none;
+  color:var(--muted);font:inherit;font-size:11.5px;font-weight:800;
+  cursor:pointer;padding:3px 8px;border-radius:8px}
+.quote-basket-head button:hover{color:var(--ink);
+  background:color-mix(in srgb,var(--ink) 9%,transparent);
+  box-shadow:0 0 14px rgba(255,255,255,.45)}
+.quote-bar{display:flex;align-items:center;gap:9px;margin:0;
   padding:8px 12px;border-radius:13px;color:var(--ink);
   background:color-mix(in srgb,var(--panel) 70%,transparent);
   border:1px solid var(--glass-line,var(--line));
@@ -188,4 +199,5 @@ html[data-theme="dark"] .effort-thumb{border-color:rgba(255,255,255,.55)}
 .quote-bar button{flex:none;border:none;background:none;color:var(--muted);
   cursor:pointer;display:grid;place-items:center;padding:4px;border-radius:8px}
 .quote-bar button:hover{color:var(--ink);
-  background:color-mix(in srgb,var(--ink) 9%,transparent)}
+  background:color-mix(in srgb,var(--ink) 9%,transparent);
+  box-shadow:0 0 14px rgba(255,255,255,.45)}

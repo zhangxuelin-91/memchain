@@ -13,7 +13,7 @@ import RightPanel from './components/RightPanel';
 import ChainConsole, { NodeTableModal } from './components/ChainConsole';
 import {
   IconChain, IconChevronD, IconChild, IconClose, IconCopy,
-  IconEdit, IconExternal, IconFolder, IconLayout, IconMenu, IconScope,
+  IconEdit, IconExternal, IconFile, IconFolder, IconLayout, IconMenu, IconScope,
   IconSearch, IconShare, IconSort, IconStar, IconTable, IconTheme, IconTrash,
 } from './components/icons';
 import * as api from './lib/api';
@@ -35,6 +35,11 @@ import Splash from './components/Splash';
 import VoiceSettings from './components/VoiceSettings';
 import FamilyDock from './components/FamilyDock';
 import { speakText, stopSpeaking } from './lib/tts';
+import {
+  applyOverlays, composeWithQuotes, downloadExport, EXPORT_FORMATS,
+  loadFavorites, makeQuote, messageKey, saveFavorites, saveOverlay,
+  type ExportFormat, type FavoriteItem, type QuoteItem,
+} from './lib/messageTools';
 import { domainName, roleById } from './lib/domains';
 import memchainIcon from './assets/memchain-icon.png';
 import {
@@ -528,10 +533,162 @@ export default function App() {
   const [bulkDelete, setBulkDelete] = useState(false);
   const [insertRequest, setInsertRequest] = useState<
     { text: string; nonce: number } | null>(null);
-  // 引用区（0.4.60）：选区工具条/气泡横拖引用进输入框上方，
-  // 发送时拼【引用：…】块随消息落库，模型能看到引用上下文
-  const [quote, setQuote] = useState<
-    { text: string; role: 'user' | 'assistant' } | null>(null);
+  // 引用篮：选区/气泡横拖/右击回复/多选/收藏夹引用进输入框上方，
+  // 逐条可删可清空；发送拼多个【引用：来源·谁说的】块+用途说明
+  const [quotes, setQuotes] = useState<QuoteItem[]>([]);
+  const addQuotes = (items: QuoteItem[]) => {
+    if (!items.length) return;
+    setQuotes((prev) => {
+      const seen = new Set(prev.map((q) => q.id));
+      const fresh = items.filter((q) => !seen.has(q.id));
+      if (!fresh.length) {
+        s.showNotice('这条已经在引用篮里了，不用重复引用');
+        return prev;
+      }
+      const next = [...prev, ...fresh].slice(0, 12);
+      if (prev.length + fresh.length > 12) {
+        s.showNotice('引用篮最多 12 条，已保留前 12 条，删掉几条再加');
+      } else {
+        s.showNotice(`已加入引用篮（共 ${next.length} 条），写下想问的再发送`);
+      }
+      return next;
+    });
+  };
+  // 收藏夹（localStorage 持久）+ AI 回复修正 overlay 版本号
+  const [favorites, setFavorites] = useState<FavoriteItem[]>(() => loadFavorites());
+  const [overlayVer, setOverlayVer] = useState(0);
+  const [jumpRequest, setJumpRequest] = useState<
+    { index: number; nonce: number } | null>(null);
+  const [exportDlg, setExportDlg] = useState<
+    { sessionId: string; includeChildren: boolean } | null>(null);
+  const [exportBusy, setExportBusy] = useState(false);
+  const displayMessages = applyOverlays(session?.messages ?? [], session?.id ?? null);
+  void overlayVer; // overlay 保存后 bump 触发重渲染套用修正版
+  const toggleFavoriteAt = (index: number) => {
+    const m = displayMessages[index];
+    if (!m?.text.trim() || !session) return;
+    const key = messageKey(session.id, index, m);
+    setFavorites((prev) => {
+      const exists = prev.some((f) => f.key === key);
+      const next = exists
+        ? prev.filter((f) => f.key !== key)
+        : [...prev, {
+          key, sessionId: session.id, sessionTitle: session.title,
+          index, created: m.created, role: m.role,
+          text: m.text.trim().slice(0, 8000), savedAt: Date.now(),
+        }];
+      saveFavorites(next);
+      s.showNotice(exists ? '已取消收藏' : '已收藏，右栏收藏夹可浏览/跳转');
+      return next;
+    });
+  };
+  const favoriteMany = (indices: number[]) => {
+    if (!session) return;
+    setFavorites((prev) => {
+      const seen = new Set(prev.map((f) => f.key));
+      const fresh: FavoriteItem[] = [];
+      for (const index of indices) {
+        const m = displayMessages[index];
+        if (!m?.text.trim()) continue;
+        const key = messageKey(session.id, index, m);
+        if (seen.has(key)) continue;
+        seen.add(key);
+        fresh.push({
+          key, sessionId: session.id, sessionTitle: session.title,
+          index, created: m.created, role: m.role,
+          text: m.text.trim().slice(0, 8000), savedAt: Date.now(),
+        });
+      }
+      const next = [...prev, ...fresh];
+      saveFavorites(next);
+      s.showNotice(fresh.length
+        ? `已收藏 ${fresh.length} 条，右栏收藏夹可浏览`
+        : '所选都已经收藏过了');
+      return next;
+    });
+  };
+  const editAssistantAt = (index: number, text: string) => {
+    const m = session?.messages[index];
+    if (!session || !m || m.role !== 'assistant') return;
+    const original = displayMessages[index]?.text ?? m.text;
+    const sessionId = session.id;
+    // 先 overlay 即时显示（与落库版一致时 applyOverlays 无差），
+    // 再走 core messages.patch 真落库；离线/旧 core 失败时
+    // overlay 作兜底并走旧记错节点路径。core 改动需新安装包
+    // 才在实机生效，旧包自动走兜底不丢修正。
+    saveOverlay({
+      key: messageKey(sessionId, index, m),
+      sessionId, index, created: m.created,
+      text, editedAt: Date.now(),
+    });
+    setOverlayVer((v) => v + 1);
+    void (async () => {
+      try {
+        const r = await api.patchMessage(sessionId, index, text, m.created);
+        s.showNotice(r.mistakeError
+          ? `已保存修正并落库（${r.mistakeError}）`
+          : '已保存修正并落库：旧说法已进记错本，后续上下文以修正版为准');
+      } catch {
+        s.showNotice('已保存修正（本机 overlay 兜底）：连上新版本地服务后显示与上下文仍以修正版为准');
+        if (s.conn === 'online' && original.trim() !== text.trim()) {
+          void s.createNode({
+            title: `修正：${text.replace(/\s+/g, ' ').slice(0, 36)}`,
+            body: `原回复：${original.slice(0, 1500)}\n\n修正版：${text.slice(0, 1500)}`,
+            kind: '记错（已纠正）',
+          });
+        }
+      }
+    })();
+  };
+  /** 整对话导出：逐会话拉消息（未加载走 listMessages），层级标题拼装 */
+  const exportConversation = async (
+    rootId: string, includeChildren: boolean, format: ExportFormat,
+  ) => {
+    if (exportBusy) return;
+    const root = s.sessions.find((x) => x.id === rootId);
+    if (!root) { s.showNotice('这个对话不存在了，没法导出'); return; }
+    setExportBusy(true);
+    try {
+      const ids = includeChildren ? subtreeIds(s.sessions, rootId) : [rootId];
+      const idSet = new Set(ids);
+      // DFS 前序（父在子前），深度按 parent 链相对根算
+      const ordered: { id: string; depth: number }[] = [];
+      const walk = (id: string, depth: number, seen: Set<string>) => {
+        if (seen.has(id) || !idSet.has(id)) return;
+        seen.add(id);
+        ordered.push({ id, depth });
+        for (const c of s.sessions.filter((x) => x.parent === id)) {
+          walk(c.id, depth + 1, seen);
+        }
+      };
+      walk(rootId, 0, new Set());
+      const sections = [];
+      let total = 0;
+      for (const { id, depth } of ordered) {
+        const sess = s.sessions.find((x) => x.id === id);
+        if (!sess) continue;
+        let msgs = sess.loaded ? sess.messages : null;
+        if (!msgs) {
+          try { msgs = await api.listMessages(id); }
+          catch (e) {
+            s.showNotice(`导出中止：「${sess.title}」消息拉取失败（${
+              e instanceof Error ? e.message : String(e)}），连上本地服务再试`);
+            return;
+          }
+        }
+        const applied = applyOverlays(msgs, id);
+        total += applied.length;
+        sections.push({ title: sess.title, depth, messages: applied });
+      }
+      const base = includeChildren && ordered.length > 1
+        ? `${root.title}-含子对话` : root.title;
+      const file = downloadExport(base, sections, format);
+      setExportDlg(null);
+      s.showNotice(`已创建文档 ${file}（${ordered.length} 个对话 · ${total} 条消息）`);
+    } catch (e) {
+      s.showNotice(`导出失败：${e instanceof Error ? e.message : String(e)}`);
+    } finally { setExportBusy(false); }
+  };
   const lastReadRef = useRef('');
   // 自动朗读：回复完成（busy 落下）且开关开时读最新一条，只读一次
   useEffect(() => {
@@ -961,6 +1118,7 @@ export default function App() {
     if (deleteId) { setDeleteId(null); return; }
     if (textDlg) { setTextDlg(null); return; }
     if (scopeDlg) { setScopeDlg(null); return; }
+    if (exportDlg && !exportBusy) { setExportDlg(null); return; }
     if (sharePanel) { setSharePanel(null); return; }
     if (tableId) { setTableId(null); return; }
     if (ctxMenu) { closeCtxMenu(); return; }
@@ -1362,18 +1520,24 @@ export default function App() {
           />
           <ChatView
             key={session?.id ?? 'none'}
-            messages={session?.messages ?? []}
+            messages={displayMessages}
             sessionId={session?.id ?? null}
+            sessionTitle={session?.title ?? '当前对话'}
+            consoleOpen={s.consoleOpen}
+            favoriteKeys={new Set(favorites.map((f) => f.key))}
+            onToggleFavorite={toggleFavoriteAt}
+            onFavoriteMany={favoriteMany}
+            onEditAssistant={editAssistantAt}
+            jumpRequest={jumpRequest}
             typing={s.busy && !!session && s.generatingId === session.id}
             busy={s.busy}
             ctx={ctx}
             onAsk={(a) => s.sendMessage(a)}
-            onQuote={(text, role) => {
-              setQuote({ text, role });
-              s.showNotice('已引用到输入框上方，写下想问的再发送');
-            }}
-            onExplain={(text) => {
-              setQuote({ text, role: 'assistant' });
+            onQuote={(item) => addQuotes([item])}
+            onQuoteMany={(items) => addQuotes(items)}
+            onExplain={(item) => {
+              // 解释用真实 role（选用户的话就标我说的，不写死忆链）
+              addQuotes([item]);
               setInsertRequest({ text: '解释一下这段：', nonce: Date.now() });
             }}
             onSaveMemory={(text) => {
@@ -1390,7 +1554,7 @@ export default function App() {
               rate: s.prefs.ttsRate, pitch: s.prefs.ttsPitch,
             }}
             onMessageAction={(i, action) => {
-              const msgs = session?.messages ?? [];
+              const msgs = displayMessages;
               if (action === 'edit') {
                 setInsertRequest({
                   text: msgs[i]?.text
@@ -1454,14 +1618,14 @@ export default function App() {
             effort={s.effort}
             busy={s.busy}
             onStop={s.stopGeneration}
-            quote={quote}
-            onClearQuote={() => setQuote(null)}
+            quotes={quotes}
+            onRemoveQuote={(id) =>
+              setQuotes((prev) => prev.filter((q) => q.id !== id))}
+            onClearQuotes={() => setQuotes([])}
             onSend={async (text, attachments) => {
-              const full = quote
-                ? `${text || '请看我引用的这段。'}\n\n【引用：${quote.role === 'user' ? '我之前说的话' : '忆链之前说的话'}】\n${quote.text}`
-                : text;
+              const full = composeWithQuotes(text, quotes);
               const ok = await s.sendMessage(full, attachments);
-              if (ok !== false) setQuote(null);
+              if (ok !== false) setQuotes([]);
               return ok;
             }}
             onRollback={s.rollbackLast}
@@ -1514,6 +1678,7 @@ export default function App() {
           tab={s.rightTab}
           activeId={s.activeId}
           nodes={nodes}
+          messages={displayMessages}
           models={s.models}
           selectedNodeId={s.selectedNodeId}
           slcLabel={s.slc ? fmtTok(slcUsed(s.slc)) : undefined}
@@ -1549,6 +1714,26 @@ export default function App() {
           onMentionFile={(rel) => {
             setInsertRequest({ text: `@文件：${rel} `, nonce: Date.now() });
             s.showNotice(`已把 @文件：${rel} 放进输入框，发送时展开文件内容`);
+          }}
+          favorites={favorites}
+          onOpenFavorite={(fav) => {
+            if (!fav.sessionId) return;
+            s.setPanel(null); s.setConsoleOpen(false);
+            void s.selectSession(fav.sessionId).then(() => {
+              setJumpRequest({ index: fav.index, nonce: Date.now() });
+            });
+          }}
+          onQuoteFavorite={(fav) => addQuotes([makeQuote({
+            text: fav.text, role: fav.role, messageId: fav.index,
+            sessionId: fav.sessionId, sourceTitle: fav.sessionTitle,
+          })])}
+          onRemoveFavorite={(fav) => {
+            setFavorites((prev) => {
+              const next = prev.filter((f) => f.key !== fav.key);
+              saveFavorites(next);
+              return next;
+            });
+            s.showNotice('已取消收藏');
           }}
         />
           </>)}
@@ -1733,12 +1918,58 @@ export default function App() {
                 .catch((e: unknown) => s.showNotice(
                   `排序刷新失败：${e instanceof Error ? e.message : String(e)}`));
             }}><span className="ic">{IconSort}</span>自动排序（实验）</button>
+            <hr />
+            <button onClick={() => {
+              closeCtxMenu();
+              setExportDlg({ sessionId: menuSession.id, includeChildren: true });
+            }}>
+              <span className="ic">{IconFile}</span>创建文档（含子对话）...
+            </button>
+            <button onClick={() => {
+              closeCtxMenu();
+              setExportDlg({ sessionId: menuSession.id, includeChildren: false });
+            }}>
+              <span className="ic">{IconFile}</span>创建文档（不含子对话）...
+            </button>
             <button className="danger" onClick={() => { closeCtxMenu(); setDeleteId(menuSession.id); }}>
               <span className="ic">{IconTrash}</span>彻底删除对话（删除所有产物）
             </button>
           </div>
         </>
       )}
+
+      {exportDlg && (() => {
+        const root = s.sessions.find((x) => x.id === exportDlg.sessionId);
+        const count = exportDlg.includeChildren
+          ? subtreeIds(s.sessions, exportDlg.sessionId).length : 1;
+        return (
+          <div className="mc-dlg" onClick={() => !exportBusy && setExportDlg(null)}>
+            <div className="mc-card" role="dialog" aria-modal="true"
+              aria-label="创建文档" onClick={(e) => e.stopPropagation()}>
+              <h3>创建文档{exportDlg.includeChildren ? '（含子对话）' : '（不含子对话）'}</h3>
+              <p style={{ color: 'var(--muted)', fontSize: 12.5, lineHeight: 1.7 }}>
+                「{root?.title ?? '对话'}」{exportDlg.includeChildren
+                  ? `及全部子孙共 ${count} 个对话` : '本对话'}，
+                逐会话拉消息按层级标题拼装，选格式生成真文件下载。
+              </p>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                {EXPORT_FORMATS.map((f) => (
+                  <button key={f.id} type="button" className="btn btn-line"
+                    disabled={exportBusy}
+                    onClick={() => void exportConversation(
+                      exportDlg.sessionId, exportDlg.includeChildren, f.id)}>
+                    {exportBusy ? '正在生成…' : f.label}
+                  </button>
+                ))}
+              </div>
+              <div className="mc-btns">
+                <button type="button" className="mc-cancel" disabled={exportBusy}
+                  onClick={() => setExportDlg(null)}>取消</button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
 
       {textDlg && (
         <div className="mc-dlg" onClick={() => setTextDlg(null)}>

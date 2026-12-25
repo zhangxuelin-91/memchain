@@ -20,6 +20,7 @@ import { roleById, sanitizeDomains } from '../lib/domains';
 import { findComplexDemand, isComplexDemand } from '../lib/goalPlan';
 import { askNotifyPermission, notifyDone } from '../lib/notify';
 import { processDeliveries } from '../lib/deliverFile';
+import { applyOverlays } from '../lib/messageTools';
 import {
   fallbackOrder, loadFallbackSlots, loadHealth, recordHealth, shouldFailover,
 } from '../lib/freeModels';
@@ -585,7 +586,7 @@ export const useAppStore = create<AppState>()((set, get) => {
         const msgs = target?.loaded
           ? target.messages
           : await api.listMessages(item.ref).catch(() => []);
-        const body = msgs.slice(-12)
+        const body = applyOverlays(msgs, item.ref).slice(-12)
           .map((m) => `${m.role === 'user' ? '我' : '忆链'}：${m.text.slice(0, 800)}`)
           .join('\n');
         blocks.push({
@@ -965,7 +966,8 @@ export const useAppStore = create<AppState>()((set, get) => {
                 { role: 'assistant', text: '', meta: slot, created: Date.now() }],
             }));
             const history: api.ChatTurn[] =
-              (get().sessions.find((s) => s.id === sid)?.messages ?? [])
+              applyOverlays(
+                get().sessions.find((s) => s.id === sid)?.messages ?? [], sid)
                 .slice(0, -1)
                 .filter((m) => m.text.trim() && m.meta !== '未接入模型'
                   && !m.text.startsWith('调用失败：'))

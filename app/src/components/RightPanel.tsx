@@ -4,15 +4,20 @@
 // 修改框永远贴底可见，不随节点列表滚走、内容少时也不悬在半空。
 // 文件 = 本对话交付产物；轨迹 = RightPanes 真数据页签。
 import { useState } from 'react';
-import { RIGHT_TABS, type MemoryNode, type ModelOption, type RightTab } from '../lib/types';
+import {
+  RIGHT_TABS, type MemoryNode, type Message, type ModelOption, type RightTab,
+} from '../lib/types';
 import { MemoryTree, SemanticEditBox } from './ChainConsole';
 import { FilesPane, TrajectoryPane } from './RightPanes';
+import type { FavoriteItem } from '../lib/messageTools';
 
 export interface ScopeItem { name: string; desc: string; on: boolean }
 export interface RightPanelProps {
   tab: RightTab;
   activeId?: string | null;
   nodes: MemoryNode[];
+  /** 本对话消息（token 用量汇总/健康度用） */
+  messages?: Message[];
   models: ModelOption[];
   selectedNodeId?: string | null;
   scope?: ScopeItem[];
@@ -25,6 +30,11 @@ export interface RightPanelProps {
   onScopeToggle?: (name: string, on: boolean) => void;
   /** 文件页「引用到对话」：把 @文件：相对路径 插入输入框 */
   onMentionFile?: (relPath: string) => void;
+  /** 收藏夹（跨会话，localStorage 持久）：浏览/跳转/引用/移除 */
+  favorites?: FavoriteItem[];
+  onOpenFavorite?: (fav: FavoriteItem) => void;
+  onQuoteFavorite?: (fav: FavoriteItem) => void;
+  onRemoveFavorite?: (fav: FavoriteItem) => void;
 }
 
 export default function RightPanel(p: RightPanelProps) {
@@ -36,6 +46,68 @@ export default function RightPanel(p: RightPanelProps) {
         : n.score >= 40 ? 'P2' : 'P3';
   const priorityCount = (level: string) =>
     p.nodes.filter((n) => priorityOf(n) === level).length;
+  // 本对话 token 用量汇总：聚合每条 usage 真值，估算条数
+  // 单独标注；无 usage 的旧消息按字数粗估并明说估算。
+  const msgs = p.messages ?? [];
+  const usageRows = msgs.filter((m) => m.usage);
+  const tokPrompt = usageRows.reduce((a, m) => a + (m.usage?.prompt ?? 0), 0);
+  const tokReply = usageRows.reduce((a, m) => a + (m.usage?.reply ?? 0), 0);
+  const tokTotal = usageRows.reduce((a, m) => a + (m.usage?.total ?? 0), 0);
+  const tokEstimated = usageRows.filter((m) => m.usage?.estimated).length;
+  const tokMissing = msgs.length - usageRows.length;
+  const fmtTok = (n: number) => (n >= 10000
+    ? `${(n / 10000).toFixed(1)}万` : String(n));
+  // 对话健康度 + 记忆周报（创意功能）：近 7 天新节点、
+  // 高优先占比、记错数、热门 TAG；健康分只作参考口径写清。
+  const weekAgo = Date.now() - 7 * 24 * 3600 * 1000;
+  const weekNodes = p.nodes.filter((n) => n.created >= weekAgo);
+  const mistakeCount = p.nodes.filter(
+    (n) => n.mistake || n.kind.includes('记错')).length;
+  const tagFreq = new Map<string, number>();
+  for (const n of weekNodes) {
+    for (const tg of n.tags) tagFreq.set(tg, (tagFreq.get(tg) ?? 0) + 1);
+  }
+  const topTags = [...tagFreq.entries()]
+    .sort((a, b) => b[1] - a[1]).slice(0, 5);
+  const highShare = p.nodes.length
+    ? (priorityCount('P0') + priorityCount('P1')) / p.nodes.length : 0;
+  const healthScore = Math.round(Math.min(100, Math.max(0,
+    40 + highShare * 40 + Math.min(20, weekNodes.length * 2)
+    - mistakeCount * 3)));
+  const [copied, setCopied] = useState(false);
+  // 待办提取（创意功能 0.4.61）：从本对话消息与记忆节点里
+  // 抽含待办信号的句子，去重封顶 12 条；勾选仅本机本次
+  // 会话状态，复制为清单文本可粘贴到任何地方。
+  const [todoDone, setTodoDone] = useState<Set<string>>(new Set());
+  const [todoCopied, setTodoCopied] = useState(false);
+  const TODO_RE = /(待办|TODO|记得|别忘了|需要|要做|下一步|明天|今晚|截止|deadline|跟进|确认一下)/i;
+  const todoItems: string[] = [];
+  const seenTodo = new Set<string>();
+  const pushTodo = (raw: string) => {
+    for (const seg of raw.split(/[。；;\n]/)) {
+      const s = seg.trim().replace(/^[-*•\d.、\s]+/, '');
+      if (s.length < 4 || s.length > 90 || !TODO_RE.test(s)) continue;
+      const k = s.slice(0, 40);
+      if (seenTodo.has(k)) continue;
+      seenTodo.add(k); todoItems.push(s);
+      if (todoItems.length >= 12) return;
+    }
+  };
+  for (const m of msgs) { pushTodo(m.text); if (todoItems.length >= 12) break; }
+  if (todoItems.length < 12) for (const n of p.nodes) {
+    pushTodo(`${n.title} ${n.body ?? ''}`); if (todoItems.length >= 12) break;
+  }
+  const weeklyReport = [
+    `记忆周报（近 7 天）`,
+    `新记忆节点 ${weekNodes.length} 个（全对话共 ${p.nodes.length} 个）`,
+    `高优先级 P0/P1 占比 ${Math.round(highShare * 100)}%，记错 ${mistakeCount} 条`,
+    topTags.length
+      ? `热门 TAG：${topTags.map(([tg, c]) => `${tg}×${c}`).join('、')}`
+      : '热门 TAG：本周暂无新节点',
+    `本对话 token：输入 ${tokPrompt} · 输出 ${tokReply} · 合计 ${tokTotal}`
+      + (tokEstimated ? `（含 ${tokEstimated} 条估算）` : ''),
+    ...weekNodes.slice(-8).map((n) => `- [${n.kind}] ${n.title}`),
+  ].join('\n');
   // 页签常驻挂载（打开过才挂）：切页签不丢文件位置/
   // 语义修改指令；没打开过的页签不预加载不轮询
   const [visited, setVisited] = useState<Set<RightTab>>(() => new Set([p.tab]));
@@ -75,6 +147,37 @@ export default function RightPanel(p: RightPanelProps) {
             记忆只提炼关键点、过滤废话，不记对话原文；
             上下文压力大时低优先级先降级丢弃，P0/P1 优先保留。
           </p>
+          <p style={{
+            color: 'var(--ink)', fontSize: 12.5, fontWeight: 600,
+            margin: '4px 0',
+          }}>
+            本对话 token 用量：输入 {fmtTok(tokPrompt)} · 输出 {fmtTok(tokReply)}
+            {' '}· 合计 {fmtTok(tokTotal)}
+            {usageRows.length
+              ? `（${usageRows.length} 条有记录${tokEstimated
+                ? `，其中 ${tokEstimated} 条为估算` : '，均为模型真值'}`
+                + `${tokMissing ? `；${tokMissing} 条旧消息无记录未计入` : ''}）`
+              : '（暂无 usage 记录，发一轮后这里汇总）'}
+          </p>
+          <div className="sec-title">记忆周报 · 对话健康度</div>
+          <p className="mp-intro" style={{ marginBottom: 4 }}>
+            健康度 {healthScore}/100（高优先占比、近 7 天新节点、
+            记错数综合，仅作参考）· 近 7 天新节点 {weekNodes.length} 个
+            · 记错 {mistakeCount} 条
+            {topTags.length
+              ? ` · 热门 TAG ${topTags.map(([tg, c]) => `${tg}×${c}`).join('、')}`
+              : ''}
+          </p>
+          <div className="plug-expand-actions" style={{ marginBottom: 8 }}>
+            <button type="button" className="btn-line"
+              onClick={() => {
+                void navigator.clipboard?.writeText(weeklyReport)
+                  .then(() => { setCopied(true); setTimeout(() => setCopied(false), 2000); })
+                  .catch(() => setCopied(false));
+              }}>
+              {copied ? '周报已复制' : '复制记忆周报'}
+            </button>
+          </div>
           <div className="sec-title">TAG 因果链</div>
           <MemoryTree nodes={p.nodes} selectedId={p.selectedNodeId} onSelect={p.onSelectNode} />
           {p.scope && p.scope.length > 0 && (
@@ -94,6 +197,69 @@ export default function RightPanel(p: RightPanelProps) {
                 ))}
               </div>
             </>
+          )}
+          <div className="sec-title">待办提取（{todoItems.length}）</div>
+          {todoItems.length ? (
+            <>
+              <div className="fav-list">
+                {todoItems.map((item) => (
+                  <label className="fav-item" key={item}
+                    style={{ cursor: 'pointer', alignItems: 'flex-start' }}>
+                    <input type="checkbox" checked={todoDone.has(item)}
+                      aria-label={`标记完成：${item}`}
+                      onChange={() => setTodoDone((prev) => {
+                        const next = new Set(prev);
+                        if (next.has(item)) next.delete(item); else next.add(item);
+                        return next;
+                      })} />
+                    <span style={todoDone.has(item)
+                      ? { textDecoration: 'line-through', opacity: 0.55 } : undefined}>
+                      {item}
+                    </span>
+                  </label>
+                ))}
+              </div>
+              <div className="plug-expand-actions" style={{ marginBottom: 8 }}>
+                <button type="button" className="btn-line"
+                  onClick={() => {
+                    const text = todoItems.map((i) =>
+                      `${todoDone.has(i) ? '[x]' : '[ ]'} ${i}`).join('\n');
+                    void navigator.clipboard?.writeText(text)
+                      .then(() => { setTodoCopied(true); setTimeout(() => setTodoCopied(false), 2000); })
+                      .catch(() => setTodoCopied(false));
+                  }}>
+                  {todoCopied ? '待办已复制' : '复制待办清单'}
+                </button>
+              </div>
+            </>
+          ) : (
+            <p className="mp-intro">本对话暂未抽到待办：消息或记忆里出现「记得 / 待办 / 下一步 / 截止」等说法时，会自动汇到这里可勾选复制。</p>
+          )}
+          <div className="sec-title">收藏夹（{p.favorites?.length ?? 0}）</div>
+          {p.favorites?.length ? (
+            <div className="fav-list">
+              {[...p.favorites].reverse().slice(0, 60).map((f) => (
+                <div className="fav-item" key={f.key}>
+                  <button type="button" className="fav-main"
+                    title="跳到这条收藏所在对话位置"
+                    onClick={() => p.onOpenFavorite?.(f)}>
+                    <b>★ {f.sessionTitle || '对话'} · {f.role === 'user' ? '我说的' : '忆链说的'}</b>
+                    <span>{f.text.replace(/\s+/g, ' ').slice(0, 120)}</span>
+                  </button>
+                  <span className="fav-acts">
+                    <button type="button" title="引用进引用篮"
+                      onClick={() => p.onQuoteFavorite?.(f)}>引用</button>
+                    <button type="button" title="取消收藏"
+                      onClick={() => p.onRemoveFavorite?.(f)}>移除</button>
+                  </span>
+                </div>
+              ))}
+              {p.favorites.length > 60 && (
+                <p className="mp-intro">只列最近 60 条，共 {p.favorites.length} 条收藏</p>
+              )}
+            </div>
+          ) : (
+            <p className="mp-intro">还没有收藏：右击任意气泡选「收藏」，或多选后「收藏所选」，收藏会出现在这里，点一条跳回原对话。</p>
           )}
           </div>
           <SemanticEditBox key={p.activeId ?? 'none'}

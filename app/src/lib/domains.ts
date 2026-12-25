@@ -20,6 +20,10 @@ export const DOMAINS: DomainInfo[] = [
   { id: 'hardware', name: '硬件嵌入式', desc: '单片机、电路、物联网' },
   { id: 'ops', name: '运维云计算', desc: 'Linux、容器、网络与监控' },
   { id: 'media', name: '自媒体创作', desc: '短视频、文案、账号运营' },
+  { id: 'law', name: '法律常识', desc: '合同、劳动、消费与维权常识' },
+  { id: 'health', name: '医学健康常识', desc: '常见症状、用药、体检与急救常识' },
+  { id: 'finance', name: '金融理财', desc: '储蓄、保险、投资与防诈骗' },
+  { id: 'history', name: '历史地理', desc: '中外历史脉络与地理判读' },
 ];
 
 export const MAX_DOMAINS = 2;

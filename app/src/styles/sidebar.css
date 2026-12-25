@@ -145,7 +145,7 @@ html[data-rail="1"] .resize-h-l{display:none}
 .team-ava-name{color:var(--muted)}
 /* 右键「分配给队员」子菜单：贴 App 右键菜单侧边，磨砂玻璃同配方
  * （glass-strong + blur24/saturate1.7 + 高光内描边 + glass-shadow） */
-.team-assign-menu{position:fixed;z-index:251;width:216px;padding:6px;
+.team-assign-menu{position:fixed;z-index:251;width:min(216px,calc(100vw - 16px));max-height:calc(100dvh - 16px);overflow-y:auto;overscroll-behavior:contain;padding:6px;
   border-radius:16px;color:var(--ink);
   background:var(--glass-strong,var(--panel));
   border:1px solid var(--glass-line,var(--line));

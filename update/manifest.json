@@ -1,8 +1,8 @@
 {
-  "version": "0.4.60",
-  "packageUrl": "package-0.4.60.json",
-  "sha256": "6d9d32caaf15f9d1298d04a1fb70320837c114066de80052490a10c6d63d9797",
-  "notes": "选区工具条引用复制朗读解释存记忆、气泡横拖引用、家族小列表、语音朗读与右上开关、token用量实时、选对话列表收回新建不被裁",
+  "version": "0.4.61",
+  "packageUrl": "package-0.4.61.json",
+  "sha256": "caa7f9adb0d69ba949d1449c0c0910cd97d773adc70010158ed56c1b6ca04289",
+  "notes": "引用篮收藏夹多选导出待办提取菜单钳位DSH精选；热更新可达：前端引用篮/收藏/多选/导出/周报/待办/菜单钳位/DSH目录/控制台空白；需新安装包才生效：core消息patch落库/TAG提炼门槛/引用定向检索/知识库静态310条（installer仍沿用0.4.31，装0.4.31不会带入本版core）",
   "installer": {
     "version": "0.4.31",
     "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.4.31/MemChain_0.4.31_x64-setup.exe",

@@ -249,6 +249,13 @@ pub fn is_filler_sentence(s: &str) -> bool {
     if contains_any(t, META) && !has_strong_signal(t) {
         return true;
     }
+    // 导语句（方案如下。/安排如下：）本身无事实，后面的
+    // 内容句才是记忆点；含数字/日期的导语不算废话。
+    if (core.ends_with("如下") || core.ends_with("如下所示"))
+        && !has_number_fact(t)
+    {
+        return true;
+    }
     // 短寒暄带称呼（雪梨早上好呀）无事实信号即废话
     if js_len(t) <= 12
         && contains_any(t, &["早上好", "晚上好", "晚安", "你好", "在吗"])
@@ -292,11 +299,13 @@ pub fn worth_remembering(text: &str, role: &str, score: i64, breakthrough: bool)
     if breakthrough || has_strong_signal(&eff) {
         return true;
     }
-    if score >= 42 {
+    // 精简门（2026-12-25）：42→52，无强信号的中等分闲谈/
+    // 复述不建节点；强信号/突破/用户数字日期事实仍留。
+    if score >= 52 {
         return true;
     }
     // 用户亲口说的带数字/日期事实，哪怕分不高也留（个人事实）
-    role == "user" && score >= 40 && (has_number_fact(&eff) || contains_any(&eff, DATE_WORDS))
+    role == "user" && score >= 46 && (has_number_fact(&eff) || contains_any(&eff, DATE_WORDS))
 }
 
 #[cfg(test)]

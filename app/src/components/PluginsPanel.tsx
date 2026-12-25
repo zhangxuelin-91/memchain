@@ -55,7 +55,7 @@ export default function PluginsPanel({ page = false }: { page?: boolean }) {
   const toggleAddMenu = () => {
     if (!addMenu) {
       const r = addWrapRef.current?.getBoundingClientRect();
-      if (r) setAddPos({ top: r.bottom + 6, right: Math.max(12, innerWidth - r.right) });
+      if (r) setAddPos({ top: Math.max(8, Math.min(r.bottom + 6, Math.max(8, innerHeight - 8 - Math.min(320, innerHeight - 16)))), right: Math.max(12, Math.min(innerWidth - r.right, Math.max(12, innerWidth - 352))) });
     }
     setAddMenu((v) => !v);
   };
@@ -151,7 +151,8 @@ export default function PluginsPanel({ page = false }: { page?: boolean }) {
         </div>
         {nav}
         <div hidden={tab !== 'builtin'}>
-        <BuiltinSection active={tab === 'builtin'} />
+        <BuiltinSection active={tab === 'builtin'}
+          onGoDiscover={() => fire('discover')} />
         <section className="plug-sec">
           <div className="plug-sec-head"><h2>功能开关</h2>
             <span className="plug-sec-note">拨动立即生效，不用保存</span>
@@ -198,8 +199,10 @@ export default function PluginsPanel({ page = false }: { page?: boolean }) {
 // 动作要么真跳转（链式控制台全屏 / 右栏页签），要么页内
 // 展开真面板（领域网格、团队房间、多智能体、记错本、SLC
 // 分层占用），语音行是真开关。不开设置弹窗、不摆假入口。
-type BuiltinId = 'memory' | 'mistakes' | 'domains' | 'team' | 'multi';
-function BuiltinSection({ active = true }: { active?: boolean }) {
+type BuiltinId = 'memory' | 'mistakes' | 'domains' | 'team' | 'multi' | 'dshhot';
+function BuiltinSection({ active = true, onGoDiscover }: {
+  active?: boolean; onGoDiscover?: () => void;
+}) {
   const s = useAppStore();
   const session = useActiveSession();
   // 插件页 hidden 保活/非内置分区时不跑交付提取扫描
@@ -356,6 +359,26 @@ function BuiltinSection({ active = true }: { active?: boolean }) {
           className={`switch${s.prefs.voiceInput ? ' on' : ''}`}
           onClick={() => s.setPref('voiceInput', !s.prefs.voiceInput)} />
       </div>
+      {row('dshhot', IconPlugin, 'DSH 热门精选',
+        '社区热门 DSH 插件目录（来源：阿里云开发者社区 2026-12-19 盘点与 dshfind 总榜）：能一键安装的在发现页真下载校验，与忆链原生能力重叠的标注并可跳转。',
+        `${DSH_HOT.length} 个 · ${DSH_HOT.filter((d) => d.native).length} 个已原生具备`,
+        () => toggle('dshhot'))}
+      {open === 'dshhot' && (
+        <div className="plug-expand">
+          {DSH_HOT.map((d) => (
+            <div className="plug-mistake" key={d.name}>
+              <b>{d.name}</b>
+              <p>{d.desc}{d.native ? `（忆链已原生具备：${d.native}）` : ''}
+                {d.note ? ` ${d.note}` : ''}</p>
+            </div>
+          ))}
+          <div className="plug-expand-actions">
+            <button className="btn-line" onClick={() => onGoDiscover?.()}>
+              去发现页一键安装
+            </button>
+          </div>
+        </div>
+      )}
       {row(null, IconFile, '文件交付',
         '当前对话（含子对话）交付的文件在右栏「文件」和对话底部横条，点开选打开方式。',
         session ? `当前对话 ${files.length} 个文件` : '未选对话',
@@ -375,6 +398,30 @@ const BUILTIN_PLUGINS = [
   { name: 'memchain-memory', desc: '忆链记忆引擎：TAG+RAG+SLC 链式记忆、会话树、控制台（内置 bundle）', cat: '记忆' },
   { name: 'memchain-team', desc: '局域网团队协作：队长权威、邀请码、成员镜像（内置 bundle）', cat: 'Workflow' },
 ];
+// DSH 热门精选（2026-12-25）：来源阿里云开发者社区
+// 2026-12-19 盘点与 dshfind 总榜；星数为社区盘点口径
+// （约数、会变，以仓库页为准）。spec 为已核实的 npm 包名
+// 或 GitHub owner/repo，走现有 DSH bundle 真导入（下载→
+// 校验 dsh.bundle→落盘登记），装不了后端如实报错。
+// native = 忆链已原生具备的对应能力（可跳转，不必重复装）。
+interface DshHot {
+  name: string; desc: string; cat: string; stars: string;
+  repo: string; kind: 'npm' | 'git'; spec: string;
+  native?: string; jump?: 'console' | 'memory' | 'files';
+  note?: string;
+}
+const DSH_HOT: DshHot[] = [
+  { name: 'dsh-market', desc: '插件市场本体：分类浏览、搜索、一键安装社区插件', cat: 'Infrastructure', stars: '约 1.3 万星', repo: 'https://github.com/dsh-market/dsh-market', kind: 'npm', spec: 'dshmarket', note: 'npm 包名是 dshmarket（少一个短横线）。忆链发现页已能浏览安装，装它多一层市场界面。' },
+  { name: 'modlens', desc: '视觉 OCR：给纯文本模型装眼睛，截图转结构化证据', cat: 'Tools', stars: '约 5.1 千星', repo: 'https://github.com/liustack/modlens', kind: 'npm', spec: '@liustack/modlens', note: '装后需自配视觉模型 Key 才能工作。' },
+  { name: 'dsh-at-file', desc: '输入框 @ 引用工作区文件进上下文', cat: 'Tools', stars: '约 0.5 千星', repo: 'https://github.com/omdsh-dev/dsh-at-file', kind: 'git', spec: 'omdsh-dev/dsh-at-file', native: '@文件引用（输入框 @ 选文件、右栏文件页引用到对话）', jump: 'files', note: '上游 README 已说明官方新版内置同类能力；忆链原生已有，一般不必装。' },
+  { name: 'dsh-web-search-pro', desc: '聚合搜索：多引擎+平台来源、持久缓存、证据包', cat: 'Web', stars: '社区热门', repo: 'https://github.com/anweat/dsh-web-search-pro', kind: 'npm', spec: 'dsh-web-search-pro', note: '部分来源需自备 Key；装后工具在作用域内启用。' },
+  { name: 'OpenViking 长期记忆', desc: '跨会话长期记忆与上下文数据库（viking:// 分层）', cat: '记忆', stars: '约 4.2 万星', repo: 'https://github.com/volcengine/OpenViking', kind: 'npm', spec: '@openviking/dsh-memory-plugin', native: 'TAG+RAG+SLC 分层记忆与链式控制台', jump: 'console', note: '需另行部署 OpenViking 服务端并配连接；忆链原生记忆已覆盖日常需求。' },
+  { name: 'dsh-cost-meter', desc: '费用监控：会话/轮次费用、token 与额度看板', cat: 'Tools', stars: '社区热门', repo: 'https://github.com/Han-1413141/dsh-cost-meter', kind: 'git', spec: 'Han-1413141/dsh-cost-meter', native: '每条消息 token 用量 + 右栏本对话 token 汇总', jump: 'memory', note: '忆链原生显示用量；费用金额需模型单价，装它可看估算费用。' },
+  { name: 'dsh-session-library', desc: '会话知识库：可搜索分页的会话库、回收站与归档', cat: 'Workflow', stars: '社区热门', repo: 'https://github.com/Huakira/dsh-session-library', kind: 'npm', spec: '@huakirax/dsh-session-library', note: '忆链已有会话树与顶栏记忆搜索；装它多一个归档/回收站视图。' },
+  { name: 'dsh-web-all', desc: 'Web 控制台全家桶：界面增强与工作台组件', cat: 'Web', stars: '约 6.4 千星', repo: 'https://github.com/zhu1090093659/dsh-web', kind: 'npm', spec: 'dsh-web-all', note: '界面类插件在忆链里以插件界面打开，不会替换忆链壳；与现有界面重叠较多。' },
+  { name: 'dsh-better-sidebar', desc: '侧栏工作台：文件、终端、任务等侧边面板', cat: 'Workflow', stars: '约 5.2 千星', repo: 'https://github.com/omdsh-dev/DSH-better-sidebar', kind: 'git', spec: 'omdsh-dev/DSH-better-sidebar', native: '右栏记忆/文件/轨迹三页签', jump: 'memory', note: '忆链右栏已覆盖主要用途；装后在插件界面使用。' },
+  { name: 'dsh-context', desc: '上下文面板：组成、时间线、token 与费用洞察', cat: 'Tools', stars: '约 5.6 千星', repo: 'https://github.com/bowenliang123/dsh-context', kind: 'npm', spec: 'dsh-context', native: 'SLC 分层占用 + 右栏 token 汇总 + 链式控制台', jump: 'console', note: '忆链原生已有占用与用量；装它多逐请求上下文明细。' },
+];
 const DISCOVER = [
   { name: 'dsh-marketplace', desc: 'DSH 社区插件市场：浏览、搜索并一键安装社区插件', cat: 'Infrastructure', src: 'npm' },
   { name: '@dsh-electron/dsh-plugin-git', desc: 'Git 面板：仓库状态、提交与分支可视化', cat: 'Tools', src: 'npm' },
@@ -387,6 +434,7 @@ function PluginsTab({ signal, pluginIndex }: {
   signal?: PageSignal; pluginIndex?: boolean;
 }) {
   const showNotice = useAppStore((st) => st.showNotice);
+  const appStore = useAppStore();
   const [sub, setSub] = useState<'installed' | 'discover' | 'add'>('installed');
   const [plugins, setPlugins] = useState<PluginInfo[] | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -804,6 +852,62 @@ function PluginsTab({ signal, pluginIndex }: {
 
       {sub === 'discover' && (
         <>
+          <div className="sec-title">DSH 热门精选</div>
+          <p className="mp-intro">
+            来源：阿里云开发者社区 2026-12-19 盘点与 dshfind 总榜；
+            星数为社区盘点约数（会变，以仓库页为准）。安装走真下载
+            校验 dsh.bundle 后落盘，失败如实报错；标注「已原生具备」
+            的忆链自带对应功能，可直接跳转使用，不必重复装。
+          </p>
+          {DSH_HOT
+            .filter((d) => (cat === '全部' || d.cat === cat)
+              && matchQ(d.name, d.desc))
+            .map((d) => (
+              <div className="plug-card" key={d.name}>
+                <div style={{ display: 'flex', alignItems: 'flex-start', gap: 11 }}>
+                  <div style={{ flex: 1, minWidth: 0 }}>
+                    <b>{d.name}</b>
+                    <p>{d.desc}</p>
+                    {d.native && (
+                      <p>忆链已原生具备：{d.native}</p>
+                    )}
+                    {d.note && <p>{d.note}</p>}
+                    <div className="plug-meta">
+                      <span className="src-badge">{d.kind === 'npm' ? `npm ${d.spec}` : `GitHub ${d.spec}`}</span>
+                      <span className="src-badge">{d.cat}</span>
+                      <span className="src-badge">{d.stars}</span>
+                      <button type="button" className="chip-btn"
+                        onClick={() => window.open(d.repo, '_blank', 'noopener')}>
+                        来源仓库
+                      </button>
+                      {d.jump && (
+                        <button type="button" className="chip-btn"
+                          onClick={() => {
+                            if (d.jump === 'console') appStore.setConsoleOpen(true);
+                            else {
+                              appStore.setRightTab(d.jump === 'files' ? 'files' : 'memory');
+                              appStore.setPanel(null);
+                            }
+                          }}>
+                          打开忆链原生功能
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                  <button
+                    className="chip-btn"
+                    disabled={busy || installedNames.has(d.spec)
+                      || installedNames.has(d.name)}
+                    title={installedNames.has(d.spec) || installedNames.has(d.name)
+                      ? '已安装，在「已安装」里启停或卸载' : undefined}
+                    onClick={() => void installFrom(d.kind, d.spec, d.cat)}
+                  >{installedNames.has(d.spec) || installedNames.has(d.name)
+                    ? '已安装'
+                    : installing === d.spec ? '下载安装中…' : '安装'}</button>
+                </div>
+              </div>
+            ))}
+          <div className="sec-title">社区发现</div>
           {DISCOVER
             .filter((d) => (cat === '全部' || d.cat === cat) && matchQ(d.name, d.desc))
             .map((d) => (

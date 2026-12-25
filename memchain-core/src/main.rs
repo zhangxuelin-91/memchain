@@ -1420,10 +1420,46 @@ fn record_edit_mistake(
     new_body: &str,
     source: &str,
 ) -> Result<Option<StoreMistake>, Json> {
-    if norm_text(&node.body) == norm_text(new_body) {
+    record_text_edit_mistake(
+        store,
+        Some(node.id.clone()),
+        Some(node.session_id.clone()),
+        &node.body,
+        new_body,
+        source,
+    )
+}
+
+/// 改单条消息文本记错：旧说法进记错本 + 墓碑防提炼复活
+/// （与节点编辑同一机制，node_id 为空不挂假节点）。
+pub(crate) fn record_message_edit_mistake(
+    store: &Store,
+    session_id: &str,
+    old_text: &str,
+    new_text: &str,
+) -> Result<Option<StoreMistake>, Json> {
+    record_text_edit_mistake(
+        store,
+        None,
+        Some(session_id.to_string()),
+        old_text,
+        new_text,
+        "修改AI回复",
+    )
+}
+
+fn record_text_edit_mistake(
+    store: &Store,
+    node_id: Option<String>,
+    session_id: Option<String>,
+    old_body: &str,
+    new_body: &str,
+    source: &str,
+) -> Result<Option<StoreMistake>, Json> {
+    if norm_text(old_body) == norm_text(new_body) {
         return Ok(None);
     }
-    let old_s = split_sentences(&node.body);
+    let old_s = split_sentences(old_body);
     let new_s = split_sentences(new_body);
     let new_norm: HashSet<String> = new_s.iter().map(|x| norm_text(x)).collect();
     let old_norm: HashSet<String> = old_s.iter().map(|x| norm_text(x)).collect();
@@ -1438,12 +1474,12 @@ fn record_edit_mistake(
     if wrong.is_empty() {
         return Ok(None);
     }
-    // 原总结整文记墓碑（被删句由 record_mistake 逐句记）
-    add_tombstones(store, Some(&node.session_id), &[node.body.as_str()]);
+    // 原文整文记墓碑（被删句由 record_mistake 逐句记）
+    add_tombstones(store, session_id.as_deref(), &[old_body]);
     record_mistake(
         store,
-        Some(node.id.clone()),
-        Some(node.session_id.clone()),
+        node_id,
+        session_id,
         &wrong.iter().map(|s| s.as_str()).collect::<String>(),
         &correct.iter().map(|s| s.as_str()).collect::<String>(),
         source,
@@ -7053,6 +7089,7 @@ fn handle_with_events(req: &Json, emit: &mut dyn FnMut(Json)) -> Json {
                         "team.mirror",
                         "team.pushRemote",
                         "messages.truncate",
+                        "messages.patch",
                         "nodes.create",
                         "plugins.patch",
                         "update.check",
@@ -7171,6 +7208,7 @@ fn handle_with_events(req: &Json, emit: &mut dyn FnMut(Json)) -> Json {
         "team.pingFriend" => routes::handle_team_ping_friend(req),
         "team.identity" => routes::handle_team_identity(req),
         "messages.truncate" => routes::handle_messages_truncate(req),
+        "messages.patch" => routes::handle_messages_patch(req),
         "nodes.create" => routes::handle_nodes_create(req),
         "plugins.patch" => routes::handle_plugins_patch(req),
         "update.check" => routes::handle_update_check(req),

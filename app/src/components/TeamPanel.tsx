@@ -47,6 +47,51 @@ const displayName = (
   profiles: Record<string, { name: string }>, id: string,
 ) => profiles[id]?.name || (id === CAPTAIN_ID ? '队长' : id);
 
+/** 镜像会话树形排序：父在子前 DFS，带深度与是否末子
+ * （连接线 ├/└ 用）；父不在快照里的按根处理并标注。 */
+export interface SnapTreeRow {
+  sess: TeamSnapshotSession; depth: number; last: boolean;
+  orphan: boolean;
+}
+export function orderSnapTree(
+  sessions: TeamSnapshotSession[],
+): SnapTreeRow[] {
+  const ids = new Set(sessions.map((x) => x.id));
+  const children = new Map<string, TeamSnapshotSession[]>();
+  const roots: TeamSnapshotSession[] = [];
+  for (const sess of sessions) {
+    if (sess.parent && ids.has(sess.parent) && sess.parent !== sess.id) {
+      const arr = children.get(sess.parent) ?? [];
+      arr.push(sess);
+      children.set(sess.parent, arr);
+    } else {
+      roots.push(sess);
+    }
+  }
+  const out: SnapTreeRow[] = [];
+  const seen = new Set<string>();
+  const walk = (sess: TeamSnapshotSession, depth: number, last: boolean) => {
+    if (seen.has(sess.id)) return;
+    seen.add(sess.id);
+    out.push({
+      sess, depth, last,
+      orphan: !!sess.parent && !ids.has(sess.parent),
+    });
+    const kids = children.get(sess.id) ?? [];
+    kids.forEach((k, i) => walk(k, depth + 1, i === kids.length - 1));
+  };
+  roots.forEach((r, i) => walk(r, 0, i === roots.length - 1));
+  // 环/遗漏兜底：没走到的按根补上，不丢会话
+  for (const sess of sessions) {
+    if (!seen.has(sess.id)) walk(sess, 0, true);
+  }
+  return out;
+}
+export const snapDepthLabel = (depth: number, orphan: boolean): string =>
+  orphan ? '父对话不在镜像内'
+    : depth === 0 ? '根对话' : depth === 1 ? '子对话'
+      : depth === 2 ? '孙对话' : `${depth} 级子对话`;
+
 /** 历史队员（本机记录见过的成员）：进房/资料出现即记，
  * 队长「添加队员」抽屉里可再邀请。memberId 是房间成员
  * id（与发现 peer.id 不同套，在线判定如实标注来源）。 */
@@ -1399,24 +1444,48 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
     if (!scope) return;
     const sig = `${scope.seq}|${scope.skills.join(',')}|${scope.mcp.join(',')}`;
     const mine = collab.tasks.filter((x) => x.assignee === myId);
-    let appliedNow = 0;
-    for (const task of mine) {
-      const sessionId = effectiveTaskSessions[task.id];
-      if (!sessionId) continue;
-      const key = `${sessionId}|${sig}`;
-      if (appliedScopeRef.current.has(key)) continue;
-      appliedScopeRef.current.add(key);
-      s.setScope(sessionId, 'skills', scope.skills);
-      if (scope.mcp.length) s.setScope(sessionId, 'mcp', scope.mcp);
-      appliedNow++;
+    const pending = mine
+      .map((task) => effectiveTaskSessions[task.id])
+      .filter((sessionId): sessionId is string => !!sessionId)
+      .filter((sessionId) => {
+        const key = `${sessionId}|${sig}`;
+        if (appliedScopeRef.current.has(key)) return false;
+        appliedScopeRef.current.add(key);
+        return true;
+      });
+    if (pending.length) {
+      // 预检：队长选的 Skill 本机可能没有。先 detectSkills
+      // 核对，缺的明说并跳过（不整轮报错），有的正常启用；
+      // 预检本身失败则全量应用，core 发送时再降级跳过。
+      void (async () => {
+        let usable = scope.skills;
+        let missing: string[] = [];
+        if (scope.skills.length) {
+          try {
+            const r = await api.detectSkills();
+            const have = new Set(r.skills.map((sk) => sk.name));
+            usable = scope.skills.filter((n) => have.has(n));
+            missing = scope.skills.filter((n) => !have.has(n));
+          } catch { /* 预检失败不挡应用，core 降级兜底 */ }
+        }
+        for (const sessionId of pending) {
+          s.setScope(sessionId, 'skills', usable);
+          if (scope.mcp.length) s.setScope(sessionId, 'mcp', scope.mcp);
+        }
+        if (promptedScopeRef.current !== sig) {
+          promptedScopeRef.current = sig;
+          s.showNotice(
+            `队长已为你设置 Skill 作用域（${usable.join('、') || '未启用'}），`
+            + `已作用到你的 ${pending.length} 个任务对话`
+            + (missing.length
+              ? `；本机缺 Skill「${missing.join('、')}」已跳过未启用，`
+                + '到插件 → Skill 导入同名 Skill 后让队长重发作用域即可'
+              : '（子对话父级范围更小时以父级上限为准）'));
+        }
+      })();
+      return;
     }
-    if (appliedNow && promptedScopeRef.current !== sig) {
-      promptedScopeRef.current = sig;
-      s.showNotice(
-        `队长已为你设置 Skill 作用域（${scope.skills.join('、') || '未启用'}），`
-        + `已作用到你的 ${appliedNow} 个任务对话`
-        + '（子对话父级范围更小时以父级上限为准）');
-    } else if (!mine.length && promptedScopeRef.current !== sig) {
+    if (!mine.length && promptedScopeRef.current !== sig) {
       promptedScopeRef.current = sig;
       s.showNotice(
         `队长已为你设置 Skill 作用域（${scope.skills.join('、') || '未启用'}），`
@@ -3366,7 +3435,7 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
           <button className="chip-btn"
             onClick={() => setSkillEdit(null)}>关闭</button>
         </div>
-        <p className="mp-intro">勾选的 Skill 会在对方任务对话里启用
+        <p className="mp-intro">勾选的 Skill 会在对方任务对话里启用；对方本机缺同名 Skill 时会自动跳过并提示他，不会整轮报错
           （对方子对话父级范围更小时以父级上限为准）。
           已选 {skillEdit.selected.length} 个。</p>
         <input className="team-input team-drawer-search"
@@ -3619,9 +3688,16 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
     };
     const renderSnapSessions = (
       snap: TeamSnapshot, ownerLabel: string, importable: boolean,
-    ) => snap.sessions.map((sess) => (
-      <div className="plug-card" key={`${ownerLabel}-${sess.id}`}>
-        <b>{sess.title}</b>
+    ) => orderSnapTree(snap.sessions).map(({ sess, depth, last, orphan }) => (
+      <div className="plug-card" key={`${ownerLabel}-${sess.id}`}
+        style={{
+          marginLeft: depth * 22,
+          borderLeft: depth ? '2px solid var(--line, rgba(128,128,128,.35))' : undefined,
+        }}>
+        <b>{depth ? `${last ? '└─ ' : '├─ '}` : ''}{sess.title}</b>
+        <span className="src-badge" style={{ marginLeft: 8 }}>
+          {snapDepthLabel(depth, orphan)}
+        </span>
         <p>
           {sess.messages.length} 条消息 · {sess.nodes.length} 个记忆节点
           {sess.goal ? ` · 目标：${sess.goal}` : ''}
@@ -3933,13 +4009,16 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
                       </header>
                       <div className="team-god-clone">
                         <aside className="team-god-sesslist">
-                          {(snap?.sessions ?? []).map((x) => (
+                          {orderSnapTree(snap?.sessions ?? [])
+                            .map(({ sess: x, depth, last, orphan }) => (
                             <button key={x.id}
                               className={sess?.id === x.id ? 'on' : ''}
+                              style={{ marginLeft: depth * 16, textAlign: 'left' }}
+                              title={snapDepthLabel(depth, orphan)}
                               onClick={() => setGodSess(
                                 (prev) => ({ ...prev, [id]: x.id }))}>
-                              <b>{x.title}</b>
-                              <small>{x.messages.length} 条 · {x.nodes.length} 节点</small>
+                              <b>{depth ? `${last ? '└─ ' : '├─ '}` : ''}{x.title}</b>
+                              <small>{snapDepthLabel(depth, orphan)} · {x.messages.length} 条 · {x.nodes.length} 节点</small>
                             </button>
                           ))}
                           {!snap && <p>还没发布工作区快照</p>}

@@ -1,6 +1,6 @@
 # 忆链 MemChain Agent 关键技术与功能点
 
-> 版本跟进：本文与软件版本同步维护，当前对应 **0.4.59**（2026-12-25）。
+> 版本跟进：本文与软件版本同步维护，当前对应 **0.4.61**（2026-12-25）。
 > 每次发版必须同步更新本文「版本跟进」与受影响条目；知识类内容另走
 > `update/knowledge-pack.json` 在线包，推 GitHub 后软件自动同步，
 > 不等发版（见 §5 实时更新）。
@@ -195,3 +195,4 @@ MCP 真工具调用环、真 embedding 默认化、双时态落库、
 - 0.4.43 黑夜去白霜真光影（Avery「所有组件跟铺了层白霜、光影一个都没有、加阴影和发光」+GitHub 主流液态玻璃调研）：病根主配方 --panel #3a 以 72% 高 alpha 铺满且 background-image 不清下层实底、嵌套收敛平灰，frost 令牌 brightness(1.1) 提亮雾，.team-chat 双重 html 笔误吃浅色白配方，焦点光圈被 !important 压死。原规则内改：主名单深炭低 alpha（#26262b 58%→#141416 46%）+background-color:transparent 清实底+聚光珊瑚 .22/冷光 .08+顶边镜面/内底暗影/双层投影/珊瑚外发光；浮层同族聚光+发光；frost 暗色令牌改 panel2/bg 低 alpha 删 brightness；设置/控制台例外段降底加聚光；团队汇总/行卡降底；聚光选择器扩到 header/#right/rail/left-panel/气泡/菜单等；焦点光圈恢复 !important。纯前端热更新，installer 沿用 0.4.31。
 - 0.4.44 iOS 26 Liquid Glass 分层（Avery「要有 iOS26 光影、红色光影不好看、去 GitHub 查设计、全面分析有的地方加光影难看不协调」）：审计结论难看根源是玻璃+珊瑚光加到几乎所有层级（约110选择器同配方珊瑚聚光+彩色发光+大投影），违反 Apple HIG 两层模型（玻璃只属导航/控制浮层、内容层标准材质、永不玻璃叠玻璃、tint 克制；GitHub 参考 axot/agent-skills liquid-glass、farkasseb/liquid-glass-skill）。原大名单内重构三档：强玻璃=输入/SLC/搜索/菜单/弹窗/toast/页签（中性白镜面高光+blur20 saturate1.8+顶边rim+柔投影），弱玻璃=顶栏/侧栏/页头（更不透明、无外投影无聚光），内容层=卡片/行/气泡/chip/设置行/团队表格（分组实底+发丝线、无backdrop无发光）；珊瑚聚光/外发光/四色环境光/噪声假折射 feTurbulence 全删，tint 改 iOS 系统蓝 #0a84ff 单色（含 SLC 光束/轨道/开屏），指针高光只挂功能层。契约 tests/ios26-liquid-glass-0444-contract.mjs 18/18。纯前端热更新，installer 沿用 0.4.31。
 - 0.4.45 气泡水珠统一液态玻璃（Avery 截图 image-9f1a5b73「光效难看、液态全部统一气泡水珠、假」）：否掉 0.4.44 内容实底分层，全部组件同一水珠光学（穹顶椭圆高光+底部聚光+四边 rim+内侧上下光晕+低 alpha 透环境极光，只分 tint 深浅）；环境光场暗色蓝/青/紫极光加强供折射，团队汇总卡/deco/行 td 同水珠（td 纵向穹顶跨列连续防逐格假），圆角放大显饱满，头像球面高光。契约 tests/droplet-glass-0445-contract.mjs 12/12，headless 真渲染团队页昼夜自检。纯前端热更新，installer 沿用 0.4.31。
+- 0.4.61 收尾：引用篮（上限12/去重/用途说明拼块/core引用定向检索标注相关）、收藏夹跳转引用移除、微信式多选（长按550ms/拖选/批量收藏引用导出）、整对话含子对话导出 md/docx/txt/html、AI回复修改 core messages.patch 真落库+记错沉淀、TAG提炼门槛瘦身、知识库静态310条（16领域，entries_d新增124含法律/健康/金融/历史）+在线包60条、DSH热门精选目录、团队镜像树形、控制台单击空白恢复、光束无头点、菜单出界四处钳位、记忆周报/健康度/待办提取。热更新可达前端部分；core部分（patch/TAG门槛/引用检索/310条）需新安装包，manifest installer仍沿用0.4.31含sha256，装0.4.31不带入本版core。根package.json由0.4.25同步0.4.61。契约closeout-0461 29/29，cargo memory/knowledge/storage 203过1忽略，前端build过，headless昼夜主界面/右栏渲染过（无sidecar离线提示预期，控制台全屏未探针打开）。

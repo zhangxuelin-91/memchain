@@ -66,7 +66,7 @@ html[data-theme="dark"] .track .l3{background:repeating-linear-gradient(45deg,#3
 /* v38: 长对话不卡——消息区只渲染最近 120 条的容器提示 */
 .thread .more-hint{text-align:center;color:var(--muted);font-size:12px;padding:10px}
 /* v45: 对话气泡 用户右/Agent 左，深浅色区分 */
-.msg{margin:0 0 22px;animation:rise .45s cubic-bezier(.2,.8,.25,1);display:flex;flex-direction:column;align-items:flex-start}
+.msg{position:relative;margin:0 0 22px;animation:rise .45s cubic-bezier(.2,.8,.25,1);display:flex;flex-direction:column;align-items:flex-start}
 .msg.user{align-items:flex-end}
 .msg .who{display:flex;align-items:center;gap:9px;margin-bottom:6px;padding:0 4px}
 .msg.user .who{flex-direction:row-reverse}
@@ -156,6 +156,60 @@ html[data-theme="dark"] .track .l3{background:repeating-linear-gradient(45deg,#3
   0 0 0 1.5px rgba(255,255,255,.55),0 0 22px rgba(255,255,255,.35)}
 .msg-usage{font-size:11px;color:var(--muted);padding:2px 6px 0;
   font-variant-numeric:tabular-nums}
+/* 消息右击菜单/收藏标记/微信式多选/修改回复：高斯半透单层，
+ * 选中蓝 tint，悬停吸附白光 */
+.msg-menu{width:230px;z-index:400}
+.msg-marks{display:flex;gap:6px;padding:0 4px 4px;flex-wrap:wrap}
+.msg.user .msg-marks{flex-direction:row-reverse}
+.msg-fav-mark,.msg-edit-mark{font-size:11px;font-weight:800;
+  padding:2px 9px;border-radius:99px;color:var(--ink);
+  background:color-mix(in srgb,#2f7bff 18%,transparent);
+  border:1px solid color-mix(in srgb,#2f7bff 45%,transparent)}
+.msg-edit-mark{background:color-mix(in srgb,var(--ink) 8%,transparent);
+  border-color:var(--line)}
+.msg.multi-mode{cursor:pointer;padding-left:34px}
+#thread .msg.multi-mode .body,#thread .msg.multi-mode .body *{
+  -webkit-user-select:none!important;user-select:none!important}
+.msg.user.multi-mode{padding-left:0;padding-right:34px}
+.msg-check{position:absolute;left:2px;top:14px;width:22px;height:22px;
+  display:grid;place-items:center;border-radius:50%;font-size:13px;
+  font-weight:900;color:#fff;border:1.5px solid var(--line2);
+  background:color-mix(in srgb,var(--panel) 70%,transparent);
+  -webkit-backdrop-filter:blur(16px);backdrop-filter:blur(16px)}
+.msg.user .msg-check{left:auto;right:2px}
+.msg-check.on{background:#2f7bff;border-color:#2f7bff;
+  box-shadow:0 0 14px rgba(255,255,255,.55),0 4px 14px rgba(47,123,255,.45)}
+.msg.multi-on .body{outline:2px solid color-mix(in srgb,#2f7bff 65%,transparent);
+  outline-offset:2px;
+  box-shadow:0 0 0 4px color-mix(in srgb,#2f7bff 16%,transparent),
+    0 10px 28px rgba(47,123,255,.20)}
+.multi-bar{position:absolute;left:50%;bottom:12px;transform:translateX(-50%);
+  z-index:60;display:flex;align-items:center;gap:4px;flex-wrap:wrap;
+  justify-content:center;max-width:calc(100% - 24px);padding:7px 9px;
+  border-radius:16px;color:var(--ink);
+  background:color-mix(in srgb,var(--panel) 72%,transparent);
+  border:1px solid var(--glass-line,var(--line));
+  -webkit-backdrop-filter:blur(24px) saturate(1.4);
+  backdrop-filter:blur(24px) saturate(1.4);
+  box-shadow:0 16px 40px rgba(0,0,0,.22),inset 0 1px 0 rgba(255,255,255,.35);
+  animation:rise .16s ease}
+.multi-count{font-size:12.5px;font-weight:850;padding:0 7px;white-space:nowrap}
+.multi-bar button{border:none;background:none;color:var(--ink);font:inherit;
+  font-size:13px;font-weight:700;padding:7px 11px;border-radius:10px;
+  cursor:pointer;white-space:nowrap}
+.multi-bar button:hover:not(:disabled){
+  background:color-mix(in srgb,#2f7bff 16%,transparent);
+  box-shadow:0 0 14px rgba(255,255,255,.45)}
+.multi-bar button:disabled{opacity:.42;cursor:default}
+.msg-edit-card{width:min(640px,92vw)}
+.msg-edit-card textarea{width:100%;box-sizing:border-box;resize:vertical;
+  padding:12px 14px;border:1.5px solid var(--line);border-radius:13px;
+  background:var(--panel2);color:var(--ink);font:inherit;
+  font-size:13.5px;line-height:1.7;outline:none}
+.msg-edit-card textarea:focus{border-color:#2f7bff;
+  box-shadow:0 0 0 3px color-mix(in srgb,#2f7bff 18%,transparent)}
+.msg-edit-note{color:var(--muted);font-size:12.5px;line-height:1.7;
+  margin:0 0 12px}
 #center{position:relative}
 .family-dock{position:absolute;left:14px;top:10px;z-index:30;
   display:flex;flex-direction:column;align-items:flex-start;gap:6px}

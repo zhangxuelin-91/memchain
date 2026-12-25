@@ -535,6 +535,72 @@ pub fn tombstone_hash(text: &str) -> String {
     format!("{h:016x}")
 }
 
+/// 同主题近义抑制：新正文与已有正文 token 包含度 ≥0.55
+/// 且 Jaccard ≥0.30 判复述。守卫：双方数字串集合互有
+/// 独有（值更新）或实体集互有独有（换人/换项目）时
+/// 不抑制——那是新事实不是复述。
+pub fn same_topic_suppress(old: &str, new: &str) -> bool {
+    let toks = |t: &str| -> HashSet<String> {
+        tokenize(t).into_iter().filter(|x| js_len(x) > 1).collect()
+    };
+    let (a, b) = (toks(old), toks(new));
+    if a.len() < 4 || b.len() < 4 {
+        return false;
+    }
+    let inter = a.iter().filter(|x| b.contains(*x)).count();
+    let containment = inter as f64 / a.len().min(b.len()) as f64;
+    let jaccard = inter as f64 / (a.len() + b.len() - inter) as f64;
+    // 短复述句（收到，预算已改为四千元）对长更正句
+    // Jaccard 天然低：包含度 ≥0.65 时放宽 Jaccard。
+    if !((containment >= 0.55 && jaccard >= 0.30)
+        || (containment >= 0.65 && jaccard >= 0.15))
+    {
+        return false;
+    }
+    // 数字值守卫：中文数字串/阿拉伯数字互有独有 = 值变了
+    let nums = |t: &str| -> HashSet<String> {
+        let mut out = HashSet::new();
+        let chars: Vec<char> = t.chars().collect();
+        let mut i = 0;
+        while i < chars.len() {
+            let is_num = chars[i].is_ascii_digit()
+                || "零一二三四五六七八九十百千万亿两".contains(chars[i]);
+            if is_num {
+                let start = i;
+                while i < chars.len()
+                    && (chars[i].is_ascii_digit()
+                        || chars[i] == '.'
+                        || "零一二三四五六七八九十百千万亿两".contains(chars[i]))
+                {
+                    i += 1;
+                }
+                if i - start >= 2 {
+                    out.insert(chars[start..i].iter().collect::<String>());
+                }
+            } else {
+                i += 1;
+            }
+        }
+        out
+    };
+    let (na, nb) = (nums(old), nums(new));
+    if !na.is_empty() && !nb.is_empty()
+        && na.iter().any(|x| !nb.contains(x))
+        && nb.iter().any(|x| !na.contains(x))
+    {
+        return false;
+    }
+    // 实体守卫：专名互有独有 = 换了人/项目/地点
+    let ea: HashSet<String> = entity_keys(old).into_iter().collect();
+    let eb: HashSet<String> = entity_keys(new).into_iter().collect();
+    if ea.iter().any(|x| !eb.contains(x))
+        && eb.iter().any(|x| !ea.contains(x))
+    {
+        return false;
+    }
+    true
+}
+
 /// 带抑制的提炼：`suppressed_hashes` 为墓碑哈希集（原总结/
 /// 被删句），`wrong_bodies` 为记错本 wrong 原文（并入去重
 /// 基准，近重复也抑制）。更正句消息的总结不含被否定旧句，
@@ -602,11 +668,13 @@ pub fn extract_nodes_suppressed(
         // 一条消息不只 1 节点 3 句：总结没装下的强信号句拆
         // 残差节点，事实不因 Top3 截断丢失（审计缺陷 2）。
         // 残差收强信号/更正/属性-值句，普通句仍只进总结，
-        // 防长回答节点爆炸；单消息封顶 12 节点，封顶按重要性取舍。
+        // 防长回答节点爆炸；精简口径（2026-12-25）：单消息
+        // 总结 + 至多 3 残差，封顶按重要性取舍（更正 >
+        // 属性-值 > 强信号，同级分高者先），原文仍在对话里。
         let mut candidates = vec![sum];
         // 残差候选先全收再按重要性选：封顶时丢普通句，
         // 不按出现顺序把后面的更正/属性值事实截掉
-        let mut residual: Vec<(usize, usize, String)> = Vec::new();
+        let mut residual: Vec<(usize, i64, usize, String)> = Vec::new();
         for (idx, sent) in crate::text::informative_sentences(text).into_iter().enumerate() {
             // head 误杀守卫：与总结句同前 20 字模板但尾巴不同
             // 是新事实，只整句已在总结里（或头尾都在）才跳过
@@ -623,22 +691,51 @@ pub fn extract_nodes_suppressed(
             }
             let rank = if crate::text::is_correction_sentence(&sent) {
                 0
-            } else if crate::priority::has_strong_signal(&sent) {
-                1
             } else if has_attr_value_sentence(&sent) {
+                1
+            } else if crate::priority::has_strong_signal(&sent) {
                 2
             } else {
                 continue;
             };
-            residual.push((rank, idx, sent));
+            let sent_score = summarize_node(&sent, &m.role).score;
+            residual.push((rank, sent_score, idx, sent));
         }
-        residual.sort_by_key(|(rank, idx, _)| (*rank, *idx));
-        // 单消息封顶 12 节点（旧 6 丢多事实长消息的后半事实）
-        residual.truncate(11);
-        residual.sort_by_key(|(_, idx, _)| *idx);
-        for (_, _, sent) in residual {
-            candidates.push(summarize_node(&sent, &m.role));
+        residual.sort_by(|a, b| {
+            a.0.cmp(&b.0).then(b.1.cmp(&a.1)).then(a.2.cmp(&b.2))
+        });
+        // 精简封顶：总结 + ≤3 残差节点（旧 12 节点让一条
+        // 长答刷屏 TAG 链）。残差句不直接丢：按重要性取
+        // 至多 12 句，分组并入 ≤3 个残差节点正文，节点数
+        // 精简但多事实不丢（审计封顶丢事实口径保留）。
+        residual.truncate(12);
+        if !residual.is_empty() {
+            let groups = residual.len().min(3);
+            let per = residual.len().div_ceil(groups);
+            for chunk in residual.chunks(per) {
+                let mut ordered: Vec<&(usize, i64, usize, String)> =
+                    chunk.iter().collect();
+                ordered.sort_by_key(|x| x.2);
+                let body: String = ordered
+                    .iter()
+                    .map(|x| x.3.as_str())
+                    .collect::<Vec<_>>()
+                    .join("");
+                let body: String = body.chars().take(900).collect();
+                let first = summarize_node(&ordered[0].3, &m.role);
+                candidates.push(crate::text::Summary {
+                    title: first.title,
+                    body,
+                    breakthrough: ordered.iter().any(|x| {
+                        summarize_node(&x.3, &m.role).breakthrough
+                    }),
+                    score: chunk.iter().map(|x| x.1).max().unwrap_or(0),
+                });
+            }
         }
+        // 同主题抑制只跨消息：本消息总结/残差互为同主题
+        // 不抑制（残差尾巴新事实会被总结吞掉，审计口径）
+        let pre_bodies = bodies.clone();
         for sum in candidates {
             if suppressed_hashes.contains(&tombstone_hash(&sum.body)) {
                 continue;
@@ -649,6 +746,20 @@ pub fn extract_nodes_suppressed(
                 continue;
             }
             if !sum.breakthrough && bodies.iter().any(|b| near_dup(b, &sum.body)) {
+                continue;
+            }
+            // 跨消息同主题近义合并/抑制（2026-12-25 精简）：
+            // 复述已记决定（助理确认、换说法重复）不新建节点；
+            // 更正句、数字值更新、实体冲突绝不抑制（见
+            // same_topic_suppress 守卫）。bodies 含本批已建
+            // 节点与已有节点，跨消息天然覆盖。
+            // 用户更正豁免（新值优先）；助理复述更正不豁免，
+            // 与已记更正同主题即抑制，避免一事两节点。
+            if !sum.breakthrough
+                && !(m.role == "user"
+                    && crate::text::is_correction_sentence(&sum.body))
+                && pre_bodies.iter().any(|b| same_topic_suppress(b, &sum.body))
+            {
                 continue;
             }
             // 突破只豁免已有节点去重，不豁免记错本 wrong 抑制
@@ -893,7 +1004,8 @@ mod tests {
             999,
         );
         assert!(nodes.is_empty(), "闲谈不应建节点：{nodes:?}");
-        // 有信息量的语义事实建 RAG 点，优先级 P2
+        // 精简门 42→52（2026-12-25）：无强信号的中等分
+        // 讲解不再建节点（通用知识走知识库，不占 TAG 链）
         let nodes = extract_nodes(
             &[msg(
                 "assistant",
@@ -903,9 +1015,18 @@ mod tests {
             &[],
             999,
         );
+        assert!(nodes.is_empty(), "中等分讲解应被精简门过滤：{nodes:?}");
+        // 带结论/强信号的语义事实仍建节点
+        let nodes = extract_nodes(
+            &[msg(
+                "assistant",
+                "结论是向量检索必须用余弦相似度衡量语义接近，维度越高表达越细但成本上升，召回率和延迟之间要权衡，方案已验证通过。",
+                100,
+            )],
+            &[],
+            999,
+        );
         assert_eq!(nodes.len(), 1, "{nodes:?}");
-        assert_eq!(nodes[0].kind, "RAG 语义点", "score={}", nodes[0].score);
-        assert!(nodes[0].score < 55);
     }
 
     #[test]

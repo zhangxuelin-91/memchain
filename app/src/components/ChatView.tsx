@@ -15,6 +15,10 @@ import { extractDeliverMarkers } from '../lib/deliverFile';
 import { DeliverableCard } from './Deliverables';
 import { copyText } from '../lib/ui';
 import { speakText, stopSpeaking } from '../lib/tts';
+import {
+  downloadExport, loadOverlays, makeQuote, messageKey,
+  type ExportFormat, type QuoteItem,
+} from '../lib/messageTools';
 
 // 图片附件回读缓存：同一路径只读一次（刷新/切会话不重复拉）
 const imageCache = new Map<string, Promise<string>>();
@@ -636,6 +640,19 @@ export interface ChatViewProps {
   messages: Message[];
   /** 当前对话 id，ask 身份/落库键的一部分 */
   sessionId?: string | null;
+  /** 当前对话标题（引用来源/导出文件名） */
+  sessionTitle?: string;
+  /** 控制台打开时隐藏光束与选区/右击浮层，不混入控制台 */
+  consoleOpen?: boolean;
+  /** 已收藏消息键集（messageKey），气泡标记用 */
+  favoriteKeys?: ReadonlySet<string>;
+  onToggleFavorite?: (index: number) => void;
+  /** 批量收藏（多选操作条） */
+  onFavoriteMany?: (indices: number[]) => void;
+  /** 修改 AI 回复保存（overlay + 记错节点，App 层落） */
+  onEditAssistant?: (index: number, text: string) => void;
+  /** 收藏夹跳转定位 */
+  jumpRequest?: { index: number; nonce: number } | null;
   /** 全局生成中（任一对话）：ask 提交禁用，typing 只管本对话打字点 */
   busy?: boolean;
   /** SLC 三级占比 0..1 与文案，如 ctxLabel="0 / 1M"（真数据由 /api/memory/slc 换算） */
@@ -643,10 +660,11 @@ export interface ChatViewProps {
   typing?: boolean;
   onMessageAction?: (index: number, action: 'copy' | 'retry' | 'edit' | 'export') => void;
   onAsk?: (answer: string) => Promise<boolean>;
-  /** 引用进输入框（选区工具条/气泡横拖，0.4.60） */
-  onQuote?: (text: string, role: 'user' | 'assistant') => void;
-  /** 选区「解释」：引用+预填追问 */
-  onExplain?: (text: string) => void;
+  /** 引用进引用篮（选区工具条/气泡横拖/右击回复/多选批量） */
+  onQuote?: (item: QuoteItem) => void;
+  onQuoteMany?: (items: QuoteItem[]) => void;
+  /** 选区「解释」：引用（真实 role）+预填追问 */
+  onExplain?: (item: QuoteItem) => void;
   /** 选区「存记忆」：真建记忆节点 */
   onSaveMemory?: (text: string) => void;
   onNotice?: (text: string) => void;
@@ -654,7 +672,7 @@ export interface ChatViewProps {
   tts?: { enabled: boolean; voice: string; rate: number; pitch: number };
 }
 
-export default function ChatView({ messages, sessionId = null, busy, ctx, typing = false, onMessageAction, onAsk, onQuote, onExplain, onSaveMemory, onNotice, tts }: ChatViewProps) {
+export default function ChatView({ messages, sessionId = null, sessionTitle = '当前对话', consoleOpen = false, favoriteKeys, onToggleFavorite, onFavoriteMany, onEditAssistant, jumpRequest, busy, ctx, typing = false, onMessageAction, onAsk, onQuote, onQuoteMany, onExplain, onSaveMemory, onNotice, tts }: ChatViewProps) {
   const pct = (v: number) => `${Math.max(0, Math.min(1, v)) * 100}%`;
   // SLC 光束 Portal 到 body 固定层（0.4.24）：光束向左拖尾伸出
   // SLC 卡片是设计本意，但在中栏层叠里会被左栏 deco 盖住/切掉
@@ -666,6 +684,8 @@ export default function ChatView({ messages, sessionId = null, busy, ctx, typing
     (ctx?.l1 ?? 0) + (ctx?.l2 ?? 0) + (ctx?.l3 ?? 0)));
   const ctxTotalRef = useRef(ctxTotal);
   ctxTotalRef.current = ctxTotal;
+  const consoleOpenRef = useRef(consoleOpen);
+  consoleOpenRef.current = consoleOpen;
   useEffect(() => {
     let raf = 0;
     let last = '';
@@ -674,6 +694,11 @@ export default function ChatView({ messages, sessionId = null, busy, ctx, typing
       const track = trackRef.current;
       const beam = beamRef.current;
       if (!track || !beam) return;
+      // 控制台打开时光束不显示（z60 高于控制台 z55，曾混入）
+      if (consoleOpenRef.current) {
+        if (last !== 'hide') { beam.style.opacity = '0'; last = 'hide'; }
+        return;
+      }
       const r = track.getBoundingClientRect();
       if (r.width < 10 || r.bottom < 0 || r.top > innerHeight) {
         if (last !== 'hide') { beam.style.opacity = '0'; last = 'hide'; }
@@ -765,20 +790,61 @@ export default function ChatView({ messages, sessionId = null, busy, ctx, typing
   // ask 卡身份/已答认领全对话统一算（同内容序号+最近未认领）
   const askCards = useMemo(
     () => resolveAskCards(messages, sessionId), [messages, sessionId]);
+  // 已修正标记键集（messages 变化即重算，编辑保存后立即生效）
+  const overlayKeys = useMemo(
+    () => new Set(loadOverlays()
+      .filter((o) => o.sessionId === sessionId).map((o) => o.key)),
+    [messages, sessionId]);
 
-  // 选区工具条（0.4.60）：选中对话文字自动弹出引用/复制/朗读/
-  // 解释/存记忆，不用右击；定位跟随选区并钳制不出界，点外/Esc/
-  // 滚动收起。气泡横拖引用：横向拖过阈值才触发（防误触/不抢
-  // 文字选择：纵向为主或已有选区时不接管），松手回弹。
+  // 选区工具条：选中对话文字自动弹出引用/复制/朗读/解释/存记忆；
+  // Esc/点外/滚动收起。气泡横拖引用：横向拖过阈值才触发。
+  // 右击菜单/微信式多选/长按进多选/修改 AI 回复同在此段。
   const [selBar, setSelBar] = useState<{
-    text: string; role: 'user' | 'assistant'; x: number; y: number;
+    text: string; role: 'user' | 'assistant'; idx: number;
+    x: number; y: number;
   } | null>(null);
+  const [msgMenu, setMsgMenu] = useState<{
+    idx: number; x: number; y: number;
+  } | null>(null);
+  const [multiMode, setMultiMode] = useState(false);
+  const [multiSel, setMultiSel] = useState<ReadonlySet<number>>(new Set());
+  const [editDlg, setEditDlg] = useState<{ idx: number; text: string } | null>(null);
   const [speakingIdx, setSpeakingIdx] = useState(-1);
   const dragRef = useRef<{
     idx: number; x0: number; y0: number; active: boolean;
   } | null>(null);
   const [dragX, setDragX] = useState<{ idx: number; dx: number } | null>(null);
-  useEffect(() => () => stopSpeaking(), [sessionId]);
+  const longPressRef = useRef<number | undefined>(undefined);
+  const multiDragRef = useRef<{ value: boolean } | null>(null);
+  useEffect(() => () => {
+    stopSpeaking();
+    window.clearTimeout(longPressRef.current);
+  }, [sessionId]);
+  // 切会话/开控制台：浮层与多选不残留到别处
+  useEffect(() => {
+    setSelBar(null); setMsgMenu(null); setEditDlg(null);
+    setMultiMode(false); setMultiSel(new Set());
+  }, [sessionId]);
+  useEffect(() => {
+    if (consoleOpen) { setSelBar(null); setMsgMenu(null); }
+  }, [consoleOpen]);
+  // 收藏夹跳转
+  const jumpNonceRef = useRef(0);
+  useEffect(() => {
+    if (!jumpRequest || jumpRequest.nonce === jumpNonceRef.current) return;
+    jumpNonceRef.current = jumpRequest.nonce;
+    jumpToTurn(jumpRequest.index);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [jumpRequest]);
+  const quoteOf = (idx: number, text?: string): QuoteItem | null => {
+    const m = messages[idx];
+    const t = (text ?? m?.text ?? '').trim();
+    if (!m || !t) return null;
+    return makeQuote({
+      text: t, role: m.role, messageId: idx,
+      sessionId, sourceTitle: sessionTitle,
+    });
+  };
   const speakMsg = (idx: number, text: string) => {
     if (speakingIdx === idx) { stopSpeaking(); setSpeakingIdx(-1); return; }
     if (tts && !tts.enabled) {
@@ -793,37 +859,134 @@ export default function ChatView({ messages, sessionId = null, busy, ctx, typing
     });
   };
   const onStreamMouseUp = () => {
-    // 等选区落定再读（mouseup 当帧 selection 可能还没更新）
+    if (multiMode) { multiDragRef.current = null; return; }
     requestAnimationFrame(() => {
       const sel = window.getSelection();
       const text = sel?.toString().trim() ?? '';
       if (!sel || sel.isCollapsed || text.length < 2) { setSelBar(null); return; }
-      const anchor = sel.anchorNode?.parentElement?.closest('.msg');
+      const anchor = sel.anchorNode?.parentElement?.closest<HTMLElement>('.msg');
       if (!anchor || !streamRef.current?.contains(anchor)) { setSelBar(null); return; }
       const rect = sel.getRangeAt(0).getBoundingClientRect();
-      const role = anchor.classList.contains('user') ? 'user' : 'assistant';
+      const idx = Number(anchor.dataset.msgIndex ?? -1);
+      const role = messages[idx]?.role
+        ?? (anchor.classList.contains('user') ? 'user' : 'assistant');
       setSelBar({
-        text: text.slice(0, 4000), role: role as 'user' | 'assistant',
+        text: text.slice(0, 4000), role, idx,
         x: Math.max(8, Math.min(rect.left + rect.width / 2 - 150, innerWidth - 308)),
         y: Math.max(8, rect.top - 52),
       });
     });
   };
   const closeSelBar = () => setSelBar(null);
+  // 选区条/右击菜单 Esc + 点外关闭（捕获阶段，先于 App 全局 Esc）
+  useEffect(() => {
+    if (!selBar && !msgMenu) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      e.preventDefault(); e.stopPropagation();
+      setSelBar(null); setMsgMenu(null);
+    };
+    const onDown = (e: PointerEvent) => {
+      const el = e.target as HTMLElement;
+      if (el.closest('.sel-bar,.msg-menu')) return;
+      setSelBar(null); setMsgMenu(null);
+    };
+    document.addEventListener('keydown', onKey, true);
+    document.addEventListener('pointerdown', onDown, true);
+    return () => {
+      document.removeEventListener('keydown', onKey, true);
+      document.removeEventListener('pointerdown', onDown, true);
+    };
+  }, [selBar, msgMenu]);
+  // 多选 Esc 退出（编辑框打开时先关编辑框）
+  useEffect(() => {
+    if (!multiMode && !editDlg) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      e.preventDefault(); e.stopPropagation();
+      if (editDlg) setEditDlg(null);
+      else { setMultiMode(false); setMultiSel(new Set()); }
+    };
+    document.addEventListener('keydown', onKey, true);
+    return () => document.removeEventListener('keydown', onKey, true);
+  }, [multiMode, editDlg]);
+  const enterMulti = (idx: number) => {
+    setMultiMode(true);
+    setMultiSel(new Set([idx]));
+    setMsgMenu(null); setSelBar(null);
+    window.getSelection()?.removeAllRanges();
+    onNotice?.('已进入多选：点选或按住拖过气泡批量选，底部操作条打包/导出/引用/收藏');
+  };
+  const exitMulti = () => { setMultiMode(false); setMultiSel(new Set()); };
+  const toggleMulti = (idx: number, value?: boolean) => {
+    setMultiSel((prev) => {
+      const next = new Set(prev);
+      const on = value ?? !next.has(idx);
+      if (on) next.add(idx); else next.delete(idx);
+      return next;
+    });
+  };
+  const exportSelected = (format: ExportFormat, pack = false) => {
+    const idxs = [...multiSel].sort((a, b) => a - b);
+    if (!idxs.length) { onNotice?.('先选至少一条消息再导出'); return; }
+    const name = pack
+      ? `${sessionTitle}-会话打包` : `${sessionTitle}-所选${idxs.length}条`;
+    try {
+      const file = downloadExport(name, [{
+        title: sessionTitle, depth: 0,
+        messages: idxs.map((i) => messages[i]).filter(Boolean),
+      }], format);
+      onNotice?.(`已生成真文件 ${file}（${idxs.length} 条）`);
+    } catch (e) {
+      onNotice?.(`导出失败：${e instanceof Error ? e.message : String(e)}`);
+    }
+  };
   const bubblePointer = (idx: number) => ({
+    onContextMenu: (e: React.MouseEvent) => {
+      const el = e.target as HTMLElement;
+      if (el.closest('input,textarea,[contenteditable="true"]')) return;
+      if (!messages[idx]?.text.trim()) return;
+      e.preventDefault(); e.stopPropagation();
+      setSelBar(null);
+      setMsgMenu({
+        idx,
+        x: Math.max(8, Math.min(e.clientX, innerWidth - 238)),
+        y: Math.max(8, Math.min(e.clientY, innerHeight - 348)),
+      });
+    },
     onPointerDown: (e: React.PointerEvent) => {
       if (e.button !== 0) return;
       const el = e.target as HTMLElement;
       if (el.closest('button,input,textarea,a,details,summary,.ask-card,.deliver-card')) return;
+      if (multiMode) {
+        const value = !multiSel.has(idx);
+        multiDragRef.current = { value };
+        toggleMulti(idx, value);
+        return;
+      }
       dragRef.current = { idx, x0: e.clientX, y0: e.clientY, active: false };
+      // 长按 550ms 进多选（移动/松手取消，不抢横拖引用与选字）
+      window.clearTimeout(longPressRef.current);
+      longPressRef.current = window.setTimeout(() => {
+        if (dragRef.current?.idx === idx && !dragRef.current.active) {
+          dragRef.current = null; setDragX(null);
+          enterMulti(idx);
+        }
+      }, 550);
+    },
+    onPointerEnter: (e: React.PointerEvent) => {
+      // 多选拖选：按住拖过气泡批量同值选中/取消
+      if (multiMode && multiDragRef.current && e.buttons & 1) {
+        toggleMulti(idx, multiDragRef.current.value);
+      }
     },
     onPointerMove: (e: React.PointerEvent) => {
       const d = dragRef.current;
       if (!d || d.idx !== idx) return;
       const dx = e.clientX - d.x0;
       const dy = e.clientY - d.y0;
+      if (Math.hypot(dx, dy) > 10) window.clearTimeout(longPressRef.current);
       if (!d.active) {
-        // 横向明显大于纵向且过 14px 才接管；否则是选字/滚动，放行
         if (Math.abs(dx) < 14 || Math.abs(dx) < Math.abs(dy) * 1.6) return;
         if (window.getSelection()?.toString().trim()) { dragRef.current = null; return; }
         d.active = true;
@@ -832,20 +995,26 @@ export default function ChatView({ messages, sessionId = null, busy, ctx, typing
       setDragX({ idx, dx: Math.max(-72, Math.min(72, dx * 0.55)) });
     },
     onPointerUp: (e: React.PointerEvent) => {
+      window.clearTimeout(longPressRef.current);
+      multiDragRef.current = null;
       const d = dragRef.current;
       dragRef.current = null;
       setDragX(null);
       if (!d || d.idx !== idx || !d.active) return;
       const dx = e.clientX - d.x0;
       if (Math.abs(dx) >= 56) {
-        const m = messages[idx];
-        if (m?.text.trim()) {
-          onQuote?.(m.text.trim().slice(0, 4000), m.role);
+        const q = quoteOf(idx);
+        if (q) {
+          onQuote?.(q);
           window.getSelection()?.removeAllRanges();
         }
       }
     },
-    onPointerCancel: () => { dragRef.current = null; setDragX(null); },
+    onPointerCancel: () => {
+      window.clearTimeout(longPressRef.current);
+      multiDragRef.current = null;
+      dragRef.current = null; setDragX(null);
+    },
   });
 
   // 新消息/流式增量：仅当用户贴在底部附近时跟随滚动
@@ -874,7 +1043,6 @@ export default function ChatView({ messages, sessionId = null, busy, ctx, typing
         {createPortal(
           <div className="ctx-beam" ref={beamRef} aria-hidden="true">
             <i className="ctx-beam-core" />
-            <i className="ctx-beam-dot" />
           </div>,
           document.body,
         )}
@@ -921,11 +1089,24 @@ export default function ChatView({ messages, sessionId = null, busy, ctx, typing
             const i = messages.length - Math.min(messages.length, showCount) + j;
             return (
             <div key={i} data-msg-index={i}
-              className={`msg${m.role === 'user' ? ' user' : ''}${dragX?.idx === i ? ' drag-quote' : ''}`}
+              className={`msg${m.role === 'user' ? ' user' : ''}${dragX?.idx === i ? ' drag-quote' : ''}${multiMode ? ' multi-mode' : ''}${multiSel.has(i) ? ' multi-on' : ''}${favoriteKeys?.has(messageKey(sessionId, i, m)) ? ' fav' : ''}`}
               style={dragX?.idx === i
                 ? { transform: `translateX(${dragX.dx}px)` } : undefined}
-              title="横向拖动这条可引用到输入框"
+              title={multiMode ? '点选/拖选这条' : '横向拖动引用 · 右击菜单 · 长按多选'}
               {...bubblePointer(i)}>
+              {multiMode && (
+                <span className={`msg-check${multiSel.has(i) ? ' on' : ''}`}
+                  aria-hidden="true">{multiSel.has(i) ? '✓' : ''}</span>
+              )}
+              {(favoriteKeys?.has(messageKey(sessionId, i, m))
+                || (m.role === 'assistant' && overlayKeys.has(messageKey(sessionId, i, m)))) && (
+                <div className="msg-marks">
+                  {favoriteKeys?.has(messageKey(sessionId, i, m))
+                    && <span className="msg-fav-mark" title="已收藏，右栏收藏夹可浏览">★ 已收藏</span>}
+                  {m.role === 'assistant' && overlayKeys.has(messageKey(sessionId, i, m))
+                    && <span className="msg-edit-mark" title="这条回复已被你修正，后续上下文以修正版为准">已修正</span>}
+                </div>
+              )}
               {m.text
                 ? (() => {
                     // 已答判定：后续用户消息有答案行 = 已答（回填
@@ -964,9 +1145,13 @@ export default function ChatView({ messages, sessionId = null, busy, ctx, typing
                   {`（入 ${m.usage.prompt.toLocaleString()} / 出 ${m.usage.reply.toLocaleString()}）`}
                 </div>
               )}
-              {onMessageAction && m.text && (
+              {onMessageAction && m.text && !multiMode && (
                 <div className="msg-actions">
-                  <button onClick={() => onQuote?.(m.text.trim().slice(0, 4000), m.role)}>引用</button>
+                  <button onClick={() => { const q = quoteOf(i); if (q) onQuote?.(q); }}>引用</button>
+                  <button onClick={() => onToggleFavorite?.(i)}>
+                    {favoriteKeys?.has(messageKey(sessionId, i, m)) ? '取消收藏' : '收藏'}
+                  </button>
+                  <button onClick={() => enterMulti(i)}>多选</button>
                   {m.role === 'assistant' && (
                     <button onClick={() => speakMsg(i, m.text)}>
                       {speakingIdx === i ? '停止朗读' : '朗读'}
@@ -1034,13 +1219,48 @@ export default function ChatView({ messages, sessionId = null, busy, ctx, typing
           </div>
         </nav>
       )}
+      {multiMode && (
+        <div className="multi-bar" role="toolbar" aria-label="多选操作">
+          <span className="multi-count">已选 {multiSel.size} 条</span>
+          <button type="button" disabled={!multiSel.size}
+            onClick={() => exportSelected('html', true)}>打包会话文档</button>
+          <button type="button" disabled={!multiSel.size}
+            onClick={() => exportSelected('docx')}>Word</button>
+          <button type="button" disabled={!multiSel.size}
+            onClick={() => exportSelected('md')}>MD</button>
+          <button type="button" disabled={!multiSel.size}
+            onClick={() => exportSelected('txt')}>TXT</button>
+          <button type="button" disabled={!multiSel.size}
+            onClick={() => exportSelected('html')}>HTML</button>
+          <button type="button" disabled={!multiSel.size} onClick={() => {
+            const items = [...multiSel].sort((a, b) => a - b)
+              .map((i) => quoteOf(i)).filter((q): q is QuoteItem => !!q);
+            if (items.length) onQuoteMany?.(items);
+            exitMulti();
+          }}>引用所选</button>
+          <button type="button" disabled={!multiSel.size} onClick={() => {
+            onFavoriteMany?.([...multiSel].sort((a, b) => a - b));
+            exitMulti();
+          }}>收藏所选</button>
+          <button type="button" onClick={() => {
+            const all = messages.map((m, i) => (m.text.trim() ? i : -1))
+              .filter((i) => i >= 0);
+            setMultiSel(new Set(
+              multiSel.size === all.length ? [] : all));
+          }}>{multiSel.size === messages.filter((m) => m.text.trim()).length
+            ? '取消全选' : '全选'}</button>
+          <button type="button" onClick={exitMulti}>取消多选</button>
+        </div>
+      )}
       </div>
-      {selBar && createPortal(
+      {selBar && !consoleOpen && createPortal(
         <div className="sel-bar" role="toolbar" aria-label="选中文字操作"
           style={{ left: selBar.x, top: selBar.y }}
           onMouseDown={(e) => e.preventDefault()}>
           <button type="button" onClick={() => {
-            onQuote?.(selBar.text, selBar.role); closeSelBar();
+            const q = quoteOf(selBar.idx, selBar.text);
+            if (q) onQuote?.(q);
+            closeSelBar();
             window.getSelection()?.removeAllRanges();
           }}>引用</button>
           <button type="button" onClick={() => {
@@ -1052,13 +1272,86 @@ export default function ChatView({ messages, sessionId = null, busy, ctx, typing
             speakMsg(-2, selBar.text); closeSelBar();
           }}>朗读</button>
           <button type="button" onClick={() => {
-            onExplain?.(selBar.text); closeSelBar();
+            const q = quoteOf(selBar.idx, selBar.text);
+            if (q) onExplain?.(q);
+            closeSelBar();
             window.getSelection()?.removeAllRanges();
           }}>解释</button>
           <button type="button" onClick={() => {
             onSaveMemory?.(selBar.text); closeSelBar();
             window.getSelection()?.removeAllRanges();
           }}>存记忆</button>
+        </div>,
+        document.body,
+      )}
+      {msgMenu && !consoleOpen && messages[msgMenu.idx] && createPortal(
+        <div className="ctxmenu show msg-menu" role="menu" aria-label="消息操作"
+          style={{ left: msgMenu.x, top: msgMenu.y }}>
+          {(() => {
+            const i = msgMenu.idx;
+            const m = messages[i];
+            const fav = favoriteKeys?.has(messageKey(sessionId, i, m));
+            const close = () => setMsgMenu(null);
+            return (<>
+              <button type="button" onClick={() => { close(); onToggleFavorite?.(i); }}>
+                {fav ? '★ 取消收藏' : '☆ 收藏'}
+              </button>
+              <button type="button" onClick={() => {
+                close();
+                const q = quoteOf(i);
+                if (q) onQuote?.(q);
+              }}>回复（引用整条）</button>
+              <button type="button" onClick={() => {
+                close();
+                void copyText(m.text).then((ok) => onNotice?.(
+                  ok ? '已复制这条消息' : '复制失败，手动选中文字复制吧'));
+              }}>复制</button>
+              {m.role === 'assistant' && (
+                <button type="button" onClick={() => { close(); speakMsg(i, m.text); }}>
+                  {speakingIdx === i ? '停止朗读' : '朗读'}
+                </button>
+              )}
+              {m.role === 'assistant' && (
+                <button type="button" onClick={() => {
+                  close(); setEditDlg({ idx: i, text: m.text });
+                }}>修改 AI 回复</button>
+              )}
+              <button type="button" onClick={() => {
+                close();
+                onSaveMemory?.(m.text.trim().slice(0, 4000));
+              }}>存为记忆点</button>
+              <hr />
+              <button type="button" onClick={() => enterMulti(i)}>多选</button>
+            </>);
+          })()}
+        </div>,
+        document.body,
+      )}
+      {editDlg && createPortal(
+        <div className="mc-dlg" onClick={() => setEditDlg(null)}>
+          <div className="mc-card msg-edit-card" role="dialog" aria-modal="true"
+            aria-label="修改 AI 回复" onClick={(e) => e.stopPropagation()}>
+            <h3>修改 AI 回复</h3>
+            <p className="msg-edit-note">
+              保存后本机立即显示修正版，后续发送的上下文也以修正版为准，
+              并沉淀一条「记错（已纠正）」记忆点；原始落库消息不删
+              （core 还没有消息 patch 接口，下一块补真落库）。
+            </p>
+            <textarea autoFocus rows={10} value={editDlg.text}
+              aria-label="修正后的回复文本"
+              onChange={(e) => setEditDlg({ ...editDlg, text: e.target.value })} />
+            <div className="mc-btns">
+              <button type="button" className="mc-cancel"
+                onClick={() => setEditDlg(null)}>取消</button>
+              <button type="button" className="mc-ok"
+                disabled={!editDlg.text.trim()}
+                title={!editDlg.text.trim() ? '修正版不能为空' : undefined}
+                onClick={() => {
+                  onEditAssistant?.(editDlg.idx, editDlg.text.trim());
+                  setEditDlg(null);
+                }}>保存修正</button>
+            </div>
+          </div>
         </div>,
         document.body,
       )}

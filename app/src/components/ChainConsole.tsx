@@ -816,8 +816,8 @@ const NodeCard = memo(function NodeCard(props: {
 type LayoutMode = 'dagre-tb' | 'dagre-lr' | 'tree-lr' | 'tree-tb';
 
 export function GraphCanvas({
-  nodes, selectedId, onSelect, multiSelectedIds, replayVisibleIds, active = true,
-  sessionId,
+  nodes, selectedId, onSelect, onClearSelection, multiSelectedIds,
+  replayVisibleIds, active = true, sessionId,
 }: {
   nodes: MemoryNode[];
   /** 节点拖拽位置按会话持久化 */
@@ -825,6 +825,8 @@ export function GraphCanvas({
   selectedId?: string | null;
   /** shift=true 为 Shift+点击多选（键盘 Enter 恒为单选） */
   onSelect?: (id: string, opts?: { shift: boolean }) => void;
+  /** 单击空白：清选中/多选，全部节点恢复发光 */
+  onClearSelection?: () => void;
   multiSelectedIds?: ReadonlySet<string>;
   /** 回放模式：只渲染已显现节点（布局仍按全集算，位置不跳）；null=正常 */
   replayVisibleIds?: ReadonlySet<string> | null;
@@ -1148,6 +1150,7 @@ export function GraphCanvas({
         });
       }
       if (!d.moved && d.nodeId) onSelect?.(d.nodeId, { shift: e.shiftKey });
+      else if (!d.moved && !d.nodeId) onClearSelection?.();
       dragRef.current = null;
     } else if (d.pinch) {
       // 双指松一指：以剩余手指为新起点继续平移，不跳
@@ -1357,7 +1360,7 @@ export function GraphCanvas({
             onClick={() => saveOffsets({})}>复位节点</button>
         )}
         <span className="graph-hint">
-          拖节点移动子树 · 滚轮平移 · Ctrl+滚轮缩放 · 点节点看祖先链 · Shift+点击多选 · 双击折叠/展开
+          拖节点移动子树 · 滚轮平移 · Ctrl+滚轮缩放 · 点节点看祖先链 · Shift+点击多选 · 单击空白恢复全部 · 双击折叠/展开
         </span>
       </div>
       <div
@@ -1406,7 +1409,7 @@ export interface ChainConsoleProps {
   goal?: string;
   onBack?: () => void;
   onNotice?: (text: string) => void;
-  onSelectNode?: (id: string) => void;
+  onSelectNode?: (id: string | null) => void;
   onSemanticEdit?: SemanticEditBoxProps['onSubmit'];
   onExportSnapshot?: () => void;
   onCreateNode?: (args: {
@@ -1524,6 +1527,13 @@ export default function ChainConsole(p: ChainConsoleProps) {
     setSideTab('detail');
     setConfirmDelete(false);
     setEditError(null);
+  };
+  /** 单击画布空白：清选中与多选，全部节点恢复发光 */
+  const clearSelection = () => {
+    setMultiIds([]);
+    setConfirmDelete(false);
+    setEditError(null);
+    p.onSelectNode?.(null);
   };
   /** 图谱点选：Shift+点击多选（再点已选节点取消它），普通点击单选 */
   const selectFromGraph = (id: string, opts?: { shift: boolean }) => {
@@ -1867,7 +1877,8 @@ export default function ChainConsole(p: ChainConsoleProps) {
       <div id="graphBody">
         <GraphCanvas
           nodes={p.nodes} selectedId={p.selectedId} sessionId={p.sessionId}
-          onSelect={selectFromGraph} multiSelectedIds={multiSet}
+          onSelect={selectFromGraph} onClearSelection={clearSelection}
+          multiSelectedIds={multiSet}
           replayVisibleIds={replayVisibleIds}
           active={p.open !== false}
         />
@@ -1883,7 +1894,8 @@ export default function ChainConsole(p: ChainConsoleProps) {
             ))}
           </div>
           {sideTab === 'detail' && (
-            <div className="side-page on">
+            <div className="side-page on side-page-detail">
+              <div className="side-scroll">
               {validMultiIds.length > 1 ? (
                 <div>
                   <div className="multi-head">
@@ -2024,14 +2036,15 @@ export default function ChainConsole(p: ChainConsoleProps) {
                 </div>
               ) : (
                 <div className="detail-empty">
-                  <b>点击节点或连线</b>
-                  <span>按住 Shift 点击可多选</span>
+                  <b>点击节点看详情</b>
+                  <span>Shift+点击多选 · 单击画布空白恢复全部发光</span>
                 </div>
               )}
               <div className="sec-title">TAG 因果链</div>
               <MemoryTree
                 nodes={p.nodes} selectedId={p.selectedId} onSelect={selectNode}
               />
+              </div>
               <SemanticEditBox
                 key={p.sessionId ?? 'none'}
                 models={p.models} onSubmit={p.onSemanticEdit}

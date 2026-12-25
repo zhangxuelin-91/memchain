@@ -269,3 +269,89 @@ mod tests {
         assert_eq!(packed.last().unwrap().text, big);
     }
 }
+
+/// 引用块解析（引用篮/选区引用协议）：`【引用：来源】\n正文`
+/// 逐块拆出，块外文本为用户提问。`【引用：用途说明】` 是
+/// 拼装说明不是引用内容，跳过。无引用块时 ask=原文。
+pub fn split_quote_blocks(text: &str) -> (String, Vec<String>) {
+    let mut ask_parts: Vec<String> = Vec::new();
+    let mut quotes: Vec<String> = Vec::new();
+    let mut rest = text;
+    loop {
+        let Some(start) = rest.find("【引用：") else {
+            ask_parts.push(rest.to_string());
+            break;
+        };
+        ask_parts.push(rest[..start].to_string());
+        let after = &rest[start + "【引用：".len()..];
+        let Some(head_end) = after.find('】') else {
+            ask_parts.push(rest[start..].to_string());
+            break;
+        };
+        let head = &after[..head_end];
+        let body_start = head_end + '】'.len_utf8();
+        let body_and_rest = &after[body_start..];
+        // 块正文到下一个引用/附件块或文末
+        let next = ["\n【引用：", "\n【附件："]
+            .iter()
+            .filter_map(|m| body_and_rest.find(m))
+            .min()
+            .unwrap_or(body_and_rest.len());
+        let body = body_and_rest[..next].trim();
+        if head.trim() != "用途说明" && !body.is_empty() {
+            quotes.push(body.to_string());
+        }
+        rest = &body_and_rest[next..];
+        if rest.is_empty() {
+            break;
+        }
+    }
+    let ask = ask_parts.join("\n").trim().to_string();
+    (if ask.is_empty() { text.trim().to_string() } else { ask }, quotes)
+}
+
+/// 引用定向检索 query：提问全文在前（主权重），引用文本
+/// 单独截断参与（每条 ≤400 字、总 ≤1200 字），长引用不
+/// 淹没提问；无引用时原样返回。返回 (query, 引用条数)。
+pub fn quote_aware_query(content: &str) -> (String, usize) {
+    let (ask, quotes) = split_quote_blocks(content);
+    if quotes.is_empty() {
+        return (content.to_string(), 0);
+    }
+    let ask_q: String = ask.chars().take(800).collect();
+    let mut budget = 1200usize;
+    let mut parts: Vec<String> = vec![ask_q];
+    for q in &quotes {
+        if budget == 0 {
+            break;
+        }
+        let take = budget.min(400);
+        let piece: String = q.chars().take(take).collect();
+        budget -= piece.chars().count();
+        parts.push(piece);
+    }
+    (parts.join("\n"), quotes.len())
+}
+
+/// 命中是否与引用相关：标题+正文与引用文本共享 ≥3 个
+/// 不同中文二元组（或共享实体专名），注入时标注用。
+pub fn quote_related(title: &str, body: &str, quotes: &[String]) -> bool {
+    if quotes.is_empty() {
+        return false;
+    }
+    let bigrams = |t: &str| -> std::collections::HashSet<String> {
+        let zh: Vec<char> = t
+            .chars()
+            .filter(|c| ('\u{4e00}'..='\u{9fff}').contains(c))
+            .collect();
+        zh.windows(2).map(|w| w.iter().collect()).collect()
+    };
+    let hit = bigrams(&format!("{title}{body}"));
+    quotes.iter().any(|q| {
+        let qb = bigrams(q);
+        qb.iter().filter(|b| hit.contains(*b)).count() >= 3
+            || entity_keys(q)
+                .iter()
+                .any(|e| title.contains(e.as_str()) || body.contains(e.as_str()))
+    })
+}

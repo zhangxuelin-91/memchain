@@ -43,7 +43,10 @@ mod slc;
 mod text;
 mod tree_scope;
 
-pub use context::{expand_continuation_query, is_continuation_query, pack_history, HistoryTurn};
+pub use context::{
+    expand_continuation_query, is_continuation_query, pack_history, quote_aware_query,
+    quote_related, split_quote_blocks, HistoryTurn,
+};
 pub use layers::{
     intent_keys_of, is_generic_intent_key, node_layers, pack_injection, pack_injection_for_query,
     parse_key_list,

@@ -1119,6 +1119,48 @@ impl Store {
         Ok((removed, total - removed))
     }
 
+    /// 改单条消息文本（消息 patch op）：按插入序下标定位，
+    /// `expected_created` 给定时校验落库时间防下标漂移改错条
+    /// （回退重发后 created 不同）。只改 text，role/meta/
+    /// created 原样保留；刷新会话 updated。返回改前行，
+    /// 下标越界/created 不符返回 None（不改）。
+    pub fn patch_message(
+        &self,
+        session_id: &str,
+        index: usize,
+        expected_created: Option<i64>,
+        text: &str,
+        updated_ms: i64,
+    ) -> Result<Option<Message>> {
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        let old: Option<Message> = tx
+            .query_row(
+                &format!(
+                    "SELECT {MESSAGE_COLS} FROM messages WHERE session_id=?1 ORDER BY id LIMIT 1 OFFSET ?2"
+                ),
+                params![session_id, index as i64],
+                message_from_row,
+            )
+            .optional()?;
+        let Some(old) = old else { return Ok(None) };
+        if let Some(c) = expected_created {
+            if c != 0 && c != old.created {
+                return Ok(None);
+            }
+        }
+        tx.execute(
+            "UPDATE messages SET text=?1 WHERE id=?2",
+            params![text, old.id],
+        )?;
+        tx.execute(
+            "UPDATE sessions SET updated=?1 WHERE id=?2",
+            params![updated_ms, session_id],
+        )?;
+        tx.commit()?;
+        Ok(Some(old))
+    }
+
     /// 删除会话全部消息，返回删除条数（状态同步重灌前清理）。
     pub fn delete_messages_of_session(&self, session_id: &str) -> Result<usize> {
         Ok(self.lock().execute(
@@ -2436,6 +2478,35 @@ mod tests {
         );
         assert!(store.delete_account("a@example.com").unwrap());
         assert!(!store.account_exists("a@example.com").unwrap());
+    }
+
+    #[test]
+    fn patch_message_by_index_keeps_meta_created() {
+        let store = Store::open_in_memory().unwrap();
+        store.upsert_session(&session("s1", "对话", 100, 100)).unwrap();
+        store.append_message("s1", "user", "问题原文", "", 110).unwrap();
+        store
+            .append_message("s1", "assistant", "旧回复说法", "{\"usage\":1}", 120)
+            .unwrap();
+        // created 不符（下标漂移）不改
+        assert!(store
+            .patch_message("s1", 1, Some(999), "新回复", 200)
+            .unwrap()
+            .is_none());
+        assert_eq!(store.list_messages("s1").unwrap()[1].text, "旧回复说法");
+        // 正常改：回改前行，meta/created/role 保留
+        let old = store
+            .patch_message("s1", 1, Some(120), "新回复说法", 210)
+            .unwrap()
+            .unwrap();
+        assert_eq!(old.text, "旧回复说法");
+        let msgs = store.list_messages("s1").unwrap();
+        assert_eq!(msgs[1].text, "新回复说法");
+        assert_eq!(msgs[1].meta, "{\"usage\":1}");
+        assert_eq!(msgs[1].created, 120);
+        assert_eq!(msgs[1].role, "assistant");
+        // 越界不改
+        assert!(store.patch_message("s1", 9, None, "x", 220).unwrap().is_none());
     }
 
     #[test]

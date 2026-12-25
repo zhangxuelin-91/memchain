@@ -13,6 +13,7 @@ import {
 import { MENTION_PREFIX, type Attachment, type MentionItem } from '../lib/types';
 import { IconChain, IconChevronD, IconClose, IconFile, IconWand } from './icons';
 import { useEscape } from '../lib/ui';
+import type { QuoteItem } from '../lib/messageTools';
 import GoalPlanBar from './GoalPlanBar';
 
 export interface ComposerProps {
@@ -43,9 +44,11 @@ export interface ComposerProps {
   onLoadFileMentions?: () => Promise<MentionItem[]>;
   /** 外部插入文本（如右栏文件页「引用」），nonce 变化时插入光标处 */
   insertRequest?: { text: string; nonce: number } | null;
-  /** 引用区（0.4.60）：选区/气泡拖引用进这里，发送时随消息带上 */
-  quote?: { text: string; role: 'user' | 'assistant' } | null;
-  onClearQuote?: () => void;
+  /** 引用篮：选区/气泡拖/右击回复/多选批量引用进这里，逐条可删，
+   * 发送时拼多个【引用：来源·谁说的】块随消息带上 */
+  quotes?: QuoteItem[];
+  onRemoveQuote?: (id: string) => void;
+  onClearQuotes?: () => void;
   onPermissionChange?: (mode: PermissionMode) => void;
   onModelChange?: (id: string) => void;
   onEffortChange?: (effort: EffortLevel) => void;
@@ -659,7 +662,7 @@ export default function Composer(p: ComposerProps) {
       p.onNotice?.('上一条还在生成，等它回完再发（输入已保留）');
       return;
     }
-    if (!v && attachments.length === 0 && !p.quote) {
+    if (!v && attachments.length === 0 && !(p.quotes?.length)) {
       p.onNotice?.('先输入内容或加附件，再发送');
       inputRef.current?.focus();
       return;
@@ -856,14 +859,22 @@ export default function Composer(p: ComposerProps) {
             ? '确认还原（覆盖改动）' : '还原原文'}</button>
         </div>
       )}
-      {p.quote && (
-        <div className="quote-bar" role="note" aria-label="已引用内容">
-          <span className="quote-tag">
-            引用{p.quote.role === 'user' ? '我的' : '忆链的'}话
-          </span>
-          <span className="quote-text" title={p.quote.text}>{p.quote.text}</span>
-          <button type="button" aria-label="取消引用"
-            onClick={() => p.onClearQuote?.()}>{IconClose}</button>
+      {!!p.quotes?.length && (
+        <div className="quote-basket" role="note" aria-label="引用篮">
+          <div className="quote-basket-head">
+            <span>引用篮 · {p.quotes.length} 条（发送时带上，忆链会联想相关记忆）</span>
+            <button type="button" onClick={() => p.onClearQuotes?.()}>清空</button>
+          </div>
+          {p.quotes.map((q) => (
+            <div className="quote-bar" key={q.id}>
+              <span className="quote-tag">
+                {q.sourceTitle || '当前对话'} · {q.role === 'user' ? '我说的' : '忆链说的'}
+              </span>
+              <span className="quote-text" title={q.text}>{q.text}</span>
+              <button type="button" aria-label="移除这条引用"
+                onClick={() => p.onRemoveQuote?.(q.id)}>{IconClose}</button>
+            </div>
+          ))}
         </div>
       )}
       <div

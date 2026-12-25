@@ -491,6 +491,22 @@ export async function listMessages(sessionId: string): Promise<Message[]> {
   return (d.messages ?? []).map(toMessage);
 }
 
+/** 改单条消息文本真落库（core messages.patch）：只改 text，
+ * 旧说法由 core 进记错本+墓碑。旧 core/离线会抛错，
+ * 调用方降级 overlay 兜底。 */
+export async function patchMessage(
+  sessionId: string, index: number, text: string, created?: number,
+): Promise<{ mistake: boolean; mistakeError?: string }> {
+  const d = await api<{ mistake?: unknown; mistakeError?: string }>(
+    `/api/sessions/${encodeURIComponent(sessionId)}/messages`,
+    {
+      method: 'PATCH',
+      body: JSON.stringify({ index, text, created }),
+    },
+  );
+  return { mistake: !!d.mistake, mistakeError: d.mistakeError };
+}
+
 export async function postMessage(
   sessionId: string, role: Message['role'], text: string, meta = '',
 ): Promise<void> {

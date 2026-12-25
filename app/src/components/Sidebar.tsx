@@ -553,7 +553,7 @@ export default function Sidebar({
     const x = menuX + 276 + width <= innerWidth - 8
       ? menuX + 276 : Math.max(8, menuX - width - 4);
     const estH = 64 + Math.max(1, members.length) * 44;
-    const y = Math.max(8, Math.min(e.clientY, innerHeight - estH - 8));
+    const y = Math.max(8, Math.min(e.clientY, Math.max(8, innerHeight - Math.min(estH, innerHeight - 16) - 8)));
     setAssignMenu({ sessionId, x, y });
   };
   const closeAppCtxMenu = () => {
@@ -1114,7 +1114,10 @@ export default function Sidebar({
           <div
             className={`sess-drag-ghost${drag.ok ? '' : ' invalid'}`}
             style={{
-              left: drag.x + 14, top: drag.y - 16,
+              left: Math.max(8, Math.min(drag.x + 14,
+                Math.max(8, innerWidth - Math.min(drag.w, 240) - 8))),
+              top: Math.max(8, Math.min(drag.y - 16,
+                Math.max(8, innerHeight - 64))),
               width: Math.min(drag.w, 240),
             }}
           >
@@ -1212,7 +1215,7 @@ export default function Sidebar({
             onContextMenu={(e) => { e.preventDefault(); setAvaMenu(false); }}
           />
           <div className="ava-menu" role="menu" ref={avaMenuRef}
-            style={{ left: 76, bottom: 76 }}>
+            style={{ left: 'max(12px, min(76px, calc(100vw - 264px)))', bottom: 76 }}>
             <div className="head"><b>{accountEmail}</b></div>
             {accountEmail && (
               <button onClick={() => { setAvaMenu(false); onAvatarAction?.('logout'); }}>

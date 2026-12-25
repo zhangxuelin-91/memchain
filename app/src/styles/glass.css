@@ -2955,8 +2955,8 @@ header,.ctxbar,.composer .box,.composer-box,#right,#rightTabs,
 #tabMemory .right-scroll{padding-bottom:176px}
 #tabMemory .graph-composer{position:absolute!important;left:10px;right:10px;
   bottom:10px;margin-top:0;z-index:8;border-radius:20px}
-#graphSide .side-page{padding-bottom:176px}
-.side-page .graph-composer{position:sticky;bottom:10px;z-index:8}
+#graphSide .side-page:not(.side-page-detail){padding-bottom:176px}
+.side-page-detail .graph-composer{position:static;flex:none;z-index:8}
 #tabMemory .graph-composer,.side-page .graph-composer,.graph-composer{
   background-image:none!important;
   background-color:rgba(248,250,252,.34)!important;
@@ -3096,89 +3096,42 @@ html[data-theme="dark"] .ctxbar .ctx-head::after{
  * 调 z-index/overflow 都在别人家的层叠上下文里打转。改法：光束
  * Portal 到 body 固定层（ChatView rAF 跟随轨道坐标），物理上不
  * 在任何栏内，伸出卡片压过左栏完整露出。形状：手电筒锥向左
- * 拖尾——外锥 conic 软边张开 + 内锥更亮 + 中轴亮芯 + 头点，
+ * 拖尾——外锥 conic 软边张开 + 内锥更亮 + 中轴亮芯（无头点），
  * 尾端径向羽化到全透明，没有被切的硬边。 */
-.ctx-beam{position:fixed;z-index:60;width:280px;height:280px;
-  transform:translate(-100%,-50%);pointer-events:none;opacity:0}
-.ctx-beam::before,.ctx-beam::after{content:"";position:absolute;inset:0;
-  -webkit-mask-image:radial-gradient(ellipse 104% 46% at 100% 50%,#000 48%,transparent 90%);
-  mask-image:radial-gradient(ellipse 104% 46% at 100% 50%,#000 48%,transparent 90%)}
-.ctx-beam::before{background:conic-gradient(from 0deg at 100% 50%,
-  transparent 0deg 244deg,rgba(59,139,255,.52) 260deg,
-  rgba(37,110,255,.88) 270deg,rgba(59,139,255,.52) 280deg,
-  transparent 296deg 360deg)}
-.ctx-beam::after{background:conic-gradient(from 0deg at 100% 50%,
-  transparent 0deg 256deg,rgba(125,180,255,.72) 264deg,
-  rgba(170,210,255,.98) 270deg,rgba(125,180,255,.72) 276deg,
-  transparent 284deg 360deg)}
-html[data-theme="dark"] .ctx-beam::before{background:conic-gradient(from 0deg at 100% 50%,
-  transparent 0deg 244deg,rgba(94,162,255,.52) 260deg,
-  rgba(94,162,255,.88) 270deg,rgba(94,162,255,.52) 280deg,
-  transparent 296deg 360deg)}
-html[data-theme="dark"] .ctx-beam::after{background:conic-gradient(from 0deg at 100% 50%,
-  transparent 0deg 256deg,rgba(169,204,255,.72) 264deg,
-  rgba(191,219,255,.98) 270deg,rgba(169,204,255,.72) 276deg,
-  transparent 284deg 360deg)}
-.ctx-beam-core{position:absolute;right:0;top:50%;width:88%;height:3px;
-  transform:translateY(-50%);border-radius:99px;
-  background:linear-gradient(90deg,transparent,rgba(94,162,255,.65) 46%,#cfe5ff 86%,#fff);
-  filter:drop-shadow(0 0 6px rgba(37,110,255,.95))}
-.ctx-beam-dot{position:absolute;right:0;top:50%;width:14px;height:14px;
-  transform:translate(50%,-50%);border-radius:50%;
-  border:1.5px solid rgba(255,255,255,.98);
-  background:radial-gradient(circle,#fff 0 22%,#6db1ff 48%,#0b4fd6 100%);
-  box-shadow:0 0 12px 4px rgba(59,139,255,.95),
-    0 0 34px 14px rgba(37,110,255,.45)}
-html[data-theme="dark"] .ctx-beam-dot{
-  box-shadow:0 0 12px 4px rgba(125,180,255,.98),
-    0 0 36px 15px rgba(64,140,255,.55)}
-/* 旧 ctx-head 不再渲染，规则留作历史层叠无害 */
-
-/* ---------- 光束收小+暖橙（Avery 2026-12-25，未升版） ----------
- * Avery：光束太大少 50%、光晕中心难看、蓝色换与界面互补色；
- * 补充：黑色界面保持原来的橙色（暗色=原鲑鱼珊瑚橙 --pop 系
- * #0a84ff/#409cff/#64d2ff 不换），浅色用同橙系加深的陶土珊瑚
- * （白底互补暖色、避俗金）。盒 280→140，锥角收窄、alpha 降，
- * 中心头点 14→9px 小白芯细环、光晕半径同步减半，小而精致。
- * 轨道/图例同色系同步（浅陶土/暗原橙）。Portal 固定层不变，
- * 140 盒尾端羽化，不被切。 */
-/* 0.4.28 光束随百分比扩大：0% 36px 不遮左栏，100% 140px */
-.ctx-beam{width:calc(36px + 104px*var(--p,0));
-  height:calc(36px + 104px*var(--p,0));
+/* SLC 光束：Portal body 固定层手电筒锥向左拖尾，无头点小白点；
+ * 尺寸随占用 60+220*p 长高覆盖，锥面提亮不发黑，尾端羽化无硬边；
+ * 控制台打开时 ChatView rAF 隐藏，不混入控制台。 */
+.ctx-beam{position:fixed;z-index:60;
+  width:calc(60px + 220px*var(--p,0));
+  height:calc(60px + 220px*var(--p,0));
+  transform:translate(-100%,-50%);pointer-events:none;opacity:0;
   transition:width .45s ease,height .45s ease}
-.ctx-beam::before,.ctx-beam::after{
-  -webkit-mask-image:radial-gradient(ellipse 104% 42% at 100% 50%,#000 46%,transparent 90%);
-  mask-image:radial-gradient(ellipse 104% 42% at 100% 50%,#000 46%,transparent 90%)}
+.ctx-beam::before,.ctx-beam::after{content:"";position:absolute;inset:0;
+  -webkit-mask-image:radial-gradient(ellipse 110% 52% at 100% 50%,#000 52%,transparent 94%);
+  mask-image:radial-gradient(ellipse 110% 52% at 100% 50%,#000 52%,transparent 94%)}
 .ctx-beam::before{background:conic-gradient(from 0deg at 100% 50%,
-  transparent 0deg 248deg,rgba(10,132,255,.30) 262deg,
-  rgba(0,96,223,.58) 270deg,rgba(10,132,255,.30) 278deg,
+  transparent 0deg 246deg,rgba(64,156,255,.46) 261deg,
+  rgba(10,132,255,.78) 270deg,rgba(64,156,255,.46) 279deg,
   transparent 292deg 360deg)}
 .ctx-beam::after{background:conic-gradient(from 0deg at 100% 50%,
-  transparent 0deg 258deg,rgba(100,210,255,.55) 265deg,
-  rgba(207,234,255,.92) 270deg,rgba(100,210,255,.55) 275deg,
+  transparent 0deg 256deg,rgba(125,211,252,.72) 264deg,
+  rgba(224,242,254,.98) 270deg,rgba(125,211,252,.72) 276deg,
   transparent 282deg 360deg)}
 html[data-theme="dark"] .ctx-beam::before{background:conic-gradient(from 0deg at 100% 50%,
-  transparent 0deg 248deg,rgba(10,132,255,.34) 262deg,
-  rgba(10,132,255,.62) 270deg,rgba(10,132,255,.34) 278deg,
+  transparent 0deg 246deg,rgba(64,156,255,.52) 261deg,
+  rgba(64,156,255,.84) 270deg,rgba(64,156,255,.52) 279deg,
   transparent 292deg 360deg)}
 html[data-theme="dark"] .ctx-beam::after{background:conic-gradient(from 0deg at 100% 50%,
-  transparent 0deg 258deg,rgba(169,220,255,.60) 265deg,
-  rgba(227,242,255,.95) 270deg,rgba(169,220,255,.60) 275deg,
+  transparent 0deg 256deg,rgba(169,220,255,.78) 264deg,
+  rgba(240,249,255,.99) 270deg,rgba(169,220,255,.78) 276deg,
   transparent 282deg 360deg)}
-.ctx-beam-core{width:86%;height:2px;
-  background:linear-gradient(90deg,transparent,rgba(10,132,255,.55) 46%,#ffd9c9 86%,#fff);
-  filter:drop-shadow(0 0 4px rgba(0,96,223,.75))}
+.ctx-beam-core{position:absolute;right:0;top:50%;width:92%;height:3px;
+  transform:translateY(-50%);border-radius:99px;
+  background:linear-gradient(90deg,transparent,rgba(100,210,255,.72) 42%,#e0f2fe 82%,#fff);
+  filter:drop-shadow(0 0 7px rgba(64,156,255,.85))}
 html[data-theme="dark"] .ctx-beam-core{
-  background:linear-gradient(90deg,transparent,rgba(10,132,255,.60) 46%,#e3f2ff 86%,#fff);
-  filter:drop-shadow(0 0 4px rgba(10,132,255,.80))}
-.ctx-beam-dot{width:9px;height:9px;border:1px solid rgba(255,255,255,.95);
-  background:radial-gradient(circle,#fff 0 18%,#64d2ff 45%,#0060df 100%);
-  box-shadow:0 0 7px 2px rgba(10,132,255,.85),
-    0 0 16px 5px rgba(10,132,255,.32)}
-html[data-theme="dark"] .ctx-beam-dot{
-  background:radial-gradient(circle,#fff 0 18%,#64d2ff 45%,#0a84ff 100%);
-  box-shadow:0 0 7px 2px rgba(100,210,255,.90),
-    0 0 17px 6px rgba(64,156,255,.38)}
+  background:linear-gradient(90deg,transparent,rgba(125,211,252,.78) 42%,#f0f9ff 82%,#fff);
+  filter:drop-shadow(0 0 8px rgba(100,210,255,.90))}
 /* 轨道/图例同步：浅色陶土珊瑚，暗色恢复原橙 */
 .ctxbar .track{
   background:linear-gradient(90deg,rgba(10,132,255,.16),rgba(10,132,255,.08));
