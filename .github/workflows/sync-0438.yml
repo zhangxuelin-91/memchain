@@ -1,0 +1,25 @@
+name: sync-0438
+on:
+  push:
+    branches: [tmp-0.4.38]
+permissions:
+  contents: write
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: tmp-0.4.38
+          fetch-depth: 0
+      - run: |
+          set -e
+          unzip -q memchain-repo.zip -d /tmp/unzip
+          git config user.name github-actions
+          git config user.email github-actions@github.com
+          git checkout main
+          rsync -a --delete --exclude .git /tmp/unzip/memchain/ ./
+          rm -f memchain-repo.zip .github/workflows/sync-0438.yml
+          git add -A
+          git commit -m "0.4.38 真磨砂"
+          git push origin main
