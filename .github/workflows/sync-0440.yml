@@ -1,0 +1,25 @@
+name: sync-0440
+on:
+  push:
+    branches: [tmp-0.4.40]
+permissions:
+  contents: write
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Unzip and push to main
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          cp memchain-repo.zip /tmp/repo.zip
+          rm -rf app crates dist-starter docs frontend memchain-core sidecar src-tauri tests update memchain-repo.zip .github/workflows/sync-0440.yml
+          unzip -o -q /tmp/repo.zip
+          if [ -d memchain ]; then cp -a memchain/. .; rm -rf memchain; fi
+          rm -f memchain-repo.zip .github/workflows/sync-0440.yml
+          git add -A
+          git commit -m "0.4.40 黑夜济职风格" || echo "no changes"
+          git push origin HEAD:main
