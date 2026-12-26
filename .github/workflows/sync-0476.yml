@@ -7,7 +7,7 @@ permissions:
   contents: write
 jobs:
   sync:
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
         with:
@@ -36,7 +36,7 @@ jobs:
           print(m)
           assert m['version']=='0.4.76', m
           assert m['installer_version']=='0.4.63', m
-          assert m['package']=='package-0.4.76.json', m
+          assert 'package-0.4.76.json' in m.get('packageUrl',''), m
           PY
           git checkout -B main origin/main
           rsync -a --delete --exclude='.git' --exclude='memchain-repo.zip' --exclude='.github/workflows/sync-0476.yml' /tmp/unz/memchain/ ./
