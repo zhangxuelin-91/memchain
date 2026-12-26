@@ -62,7 +62,15 @@ button:disabled{opacity:.55;cursor:not-allowed}
 /* 团队房间整页（游戏房间/五排） */
 /* 团队布局按参考图 image-8f487ea3：外留白 18、模块圆角 20、
  * 卡间 14、标题 20/副文 12.5、列表行高约 52 的紧凑排版 */
-.team-page-wrap{flex:1;min-width:0;overflow-y:auto;padding:18px}
+.team-page-wrap{flex:1;min-width:0;min-height:0;overflow-y:auto;padding:18px}
+/* 0.4.74 Avery：左侧 deco 固定、滚动条在中间窗口。房内整页
+ * 不再整页滚动：页头/公告/邀请固定，左 deco 撑满固定，
+ * 只有中间主列独立滚动；大厅/离线仍整页滚。 */
+.team-page-wrap:has(>.team-inroom){overflow:hidden;
+  display:flex;flex-direction:column}
+.team-inroom{display:flex;flex-direction:column;flex:1;min-height:0}
+.team-inroom>.team-page-head,.team-inroom>.team-announce,
+.team-inroom>.form-err,.team-inroom>.team-invites{flex:none}
 .team-page-head{display:flex;align-items:center;gap:16px;margin-bottom:14px;padding:18px 20px;border-radius:20px}
 .team-page-head h1{font-size:22px;line-height:1.15;margin:0;letter-spacing:0}
 .team-page-head p{color:var(--muted);margin:4px 0 0;font-size:13px}
@@ -115,8 +123,8 @@ button:disabled{opacity:.55;cursor:not-allowed}
  * 玻璃质感只在组件本体（glass-chip 面 + 高光内描边，
  * 浮层本体 backdrop blur），无外围模糊矩形、无大投影；
  * 黑白线性，在线绿点沿用既有口径。 */
-.team-refactor-layout{display:flex;gap:16px;align-items:flex-start;
-  min-height:calc(100dvh - 230px)} /* 0.4.28 deco居中需layout撑满可视高 */
+.team-refactor-layout{display:flex;gap:16px;align-items:stretch;
+  flex:1;min-height:0} /* 0.4.74 deco 固定撑满、中间窗独立滚动 */
 /* 0.4.32 布局对齐（Avery截图）：页头原1240居中、席位原1240在
  * 主列内居中、协作信息填满主列，三套口径左边缘各偏各的。
  * 房内页头/公告/横幅左移 deco 列宽（82+14间隙），与主列同左
@@ -126,17 +134,22 @@ button:disabled{opacity:.55;cursor:not-allowed}
 .team-page-wrap .team-inroom>.team-announce,
 .team-inroom>.form-err,.team-inroom>.team-invites{
   margin-left:172px;max-width:none}
-.team-refactor-main{flex:1;min-width:0}
-.team-deco{position:sticky;top:50%;transform:translateY(-50%);flex:none;display:flex;
+.team-refactor-main{flex:1;min-width:0;min-height:0;overflow-y:auto;
+  overscroll-behavior:contain;scrollbar-gutter:stable;padding-right:2px}
+/* 0.4.74 Avery：deco 固定不动（不随中间滚动、不被内容顶走），
+ * 高度撑满 layout；窗口太矮装不下九类时栏内自己滚（藏滚动条）。
+ * 0.4.72 的 sticky 贴顶随整页滚仍会动，改 flex 固定列。 */
+.team-deco{flex:none;align-self:stretch;display:flex;
+  overflow-y:auto;scrollbar-width:none;overscroll-behavior:contain;
   flex-direction:column;gap:4px;padding:10px;border-radius:24px;width:156px;
-  box-sizing:border-box;overflow:visible;
+  box-sizing:border-box;
   background-image:linear-gradient(165deg,color-mix(in srgb,var(--panel) 92%,#fff 8%),var(--panel2));
   border:none;
   box-shadow:inset 0 1px 0 var(--glass-hi,transparent),
     0 16px 36px color-mix(in srgb,#000 34%,transparent),0 2px 8px color-mix(in srgb,#000 24%,transparent);
   backdrop-filter:blur(20px) saturate(1.15);
   -webkit-backdrop-filter:blur(14px) saturate(1.2)}
-.team-deco button{display:flex;flex-direction:column;align-items:flex-start;
+.team-deco button{flex:none;display:flex;flex-direction:column;align-items:flex-start;
   gap:2px;padding:9px 12px;border:none;border-radius:16px;min-height:48px;justify-content:center;
   background:transparent;color:var(--muted);font:inherit;font-size:13px;
   font-weight:650;cursor:pointer;width:100%;box-sizing:border-box;text-align:left}
@@ -152,8 +165,9 @@ button:disabled{opacity:.55;cursor:not-allowed}
   .team-page-wrap .team-inroom>.team-announce,
   .team-inroom>.form-err,.team-inroom>.team-invites{margin-left:0}
   .team-refactor-layout{flex-direction:column}
-  .team-deco{position:static;transform:none;flex-direction:row;width:100%;
-    box-sizing:border-box;overflow-x:auto}
+  /* 窄屏 deco 横排固定顶部，中间窗在它下面独立滚动 */
+  .team-deco{flex:none;flex-direction:row;width:100%;
+    box-sizing:border-box;overflow-x:auto;overflow-y:hidden}
   .team-deco button{flex:none;width:auto;align-items:center}
   .team-deco button small{display:none}
 }
@@ -361,7 +375,9 @@ body.mc-tauri .team-drawer{padding-top:52px}
    分配蓝 / Skill 紫 / 模型青 / 完成绿 / 系统琥珀 / 警告玫红。
    默认暗色界面下彩面更跳；日间同色保证可读。 */
 .team-alerts{position:fixed;top:calc(env(safe-area-inset-top,0px) + 18px);left:50%;transform:translateX(-50%);z-index:11000;display:flex;flex-direction:column;gap:10px;width:min(92vw,460px);pointer-events:none}
-.team-alert{pointer-events:auto;border-radius:18px;padding:14px 16px;color:#fff;box-shadow:0 18px 50px rgba(0,0,0,.38),inset 0 1px 0 rgba(255,255,255,.35);animation:team-alert-in .35s cubic-bezier(.2,.9,.3,1.2)}
+.team-alert{pointer-events:auto;border-radius:18px;padding:14px 16px;color:#fff;/* 0.4.72 Avery：消息弹窗加阴影，黑色模式白色外发光；昼色柔和投影，暗色白光晕+深影托起彩面 */
+box-shadow:0 22px 55px rgba(15,23,42,.34),0 4px 14px rgba(15,23,42,.20),inset 0 1px 0 rgba(255,255,255,.35);animation:team-alert-in .35s cubic-bezier(.2,.9,.3,1.2)}
+html[data-theme="dark"] .team-alert{box-shadow:0 0 0 1px rgba(255,255,255,.28),0 0 26px rgba(255,255,255,.42),0 0 64px rgba(255,255,255,.20),0 24px 60px rgba(0,0,0,.62),inset 0 1px 0 rgba(255,255,255,.4)}
 @keyframes team-alert-in{from{opacity:0;transform:translateY(-14px) scale(.97)}to{opacity:1;transform:none}}
 .team-alert b{font-size:15px;display:block}
 .team-alert p{margin:5px 0 0;font-size:13px;line-height:1.55;color:rgba(255,255,255,.94)}
@@ -428,7 +444,8 @@ body.mc-tauri .team-drawer{padding-top:52px}
 .team-alert-ghost{background:rgba(255,255,255,.22);color:#fff;border:none;border-radius:999px;padding:7px 14px;font-weight:650;cursor:pointer}
 .team-alert-ok:hover,.team-alert-ghost:hover{filter:brightness(1.07)}
 .team-invite-mask{position:fixed;inset:0;z-index:12000;display:flex;align-items:center;justify-content:center;background:rgba(10,12,20,.45);backdrop-filter:blur(10px) saturate(1.3)}
-.team-invite-card{width:min(92vw,440px);border-radius:26px;padding:34px 32px 28px;text-align:center;color:#fff;background:linear-gradient(160deg,#2563eb,#7c3aed 70%,#c026d3);box-shadow:0 30px 90px rgba(37,99,235,.5),inset 0 1px 0 rgba(255,255,255,.4);animation:team-alert-in .4s cubic-bezier(.2,.9,.3,1.2)}
+.team-invite-card{width:min(92vw,440px);border-radius:26px;padding:34px 32px 28px;text-align:center;color:#fff;background:linear-gradient(160deg,#2563eb,#7c3aed 70%,#c026d3);box-shadow:0 34px 95px rgba(30,41,82,.42),0 8px 24px rgba(30,41,82,.26),inset 0 1px 0 rgba(255,255,255,.4);animation:team-alert-in .4s cubic-bezier(.2,.9,.3,1.2)}
+html[data-theme="dark"] .team-invite-card{box-shadow:0 0 0 1px rgba(255,255,255,.3),0 0 34px rgba(255,255,255,.46),0 0 90px rgba(255,255,255,.22),0 36px 100px rgba(0,0,0,.66),inset 0 1px 0 rgba(255,255,255,.45)}
 .team-invite-ava{width:72px;height:72px;margin:0 auto 16px;border-radius:50%;display:flex;align-items:center;justify-content:center;font-size:30px;font-weight:800;background:rgba(255,255,255,.24);box-shadow:inset 0 1px 0 rgba(255,255,255,.5)}
 .team-invite-card h2{margin:0;font-size:24px}
 .team-invite-card p{margin:12px 0 0;font-size:14px;line-height:1.65;color:rgba(255,255,255,.94)}
@@ -439,3 +456,76 @@ body.mc-tauri .team-drawer{padding-top:52px}
 .team-invite-ok:hover,.team-invite-ghost:hover{filter:brightness(1.07)}
 .team-assign-badge{display:inline-block;margin-left:6px;padding:1px 8px;border-radius:999px;font-size:11px;font-weight:750;color:#fff;background:linear-gradient(90deg,#2563eb,#0ea5e9);vertical-align:1px}
 @media (prefers-reduced-motion:reduce){.team-alert,.team-invite-card{animation:none}}
+
+/* 0.4.72 Avery：分配对话层级树选择器——父子孙缩进展开，
+   不平铺下拉；无边框，选中蓝 tint 面+柔光，昼夜同步。 */
+.team-assign-tree{border-radius:18px;padding:10px;max-height:320px;
+  overflow-y:auto;background:var(--glass-chip,var(--panel2));
+  box-shadow:inset 0 1px 0 var(--glass-hi,transparent)}
+.team-assign-search{width:100%;box-sizing:border-box;margin:0 0 8px}
+.team-assign-row{display:flex;align-items:center;gap:6px;width:100%;
+  box-sizing:border-box;border:none;background:transparent;cursor:pointer;
+  font:inherit;font-size:13.5px;font-weight:600;color:var(--ink2);
+  padding:8px 10px;border-radius:12px;text-align:left}
+.team-assign-row:hover{background:color-mix(in srgb,var(--ink) 7%,transparent);color:var(--ink)}
+.team-assign-row.on{color:var(--ink);
+  background:linear-gradient(160deg,rgba(94,162,255,.36),rgba(94,162,255,.15));
+  box-shadow:inset 0 1px 0 var(--glass-hi,transparent),0 6px 18px rgba(59,130,246,.28)}
+.team-assign-row.ancestor{opacity:.62;font-weight:550}
+.team-assign-toggle{flex:none;width:20px;height:20px;border:none;cursor:pointer;
+  background:transparent;color:var(--muted);font:inherit;font-size:11px;
+  display:flex;align-items:center;justify-content:center;border-radius:7px;padding:0}
+.team-assign-toggle:hover{background:color-mix(in srgb,var(--ink) 10%,transparent);color:var(--ink)}
+.team-assign-toggle.leaf{cursor:default;opacity:.45}
+.team-assign-title{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.team-assign-count{flex:none;font-size:11px;font-weight:700;color:var(--muted);
+  padding:1px 8px;border-radius:999px;
+  background:color-mix(in srgb,var(--ink) 8%,transparent)}
+.team-assign-row.on .team-assign-count{color:var(--ink)}
+.team-assign-mode{display:flex;gap:8px;margin-top:8px;flex-wrap:wrap}
+.team-assign-empty{color:var(--muted);font-size:13px;padding:10px}
+/* 0.4.73 分类坐中间整页 + 微信电脑版式聊天：左列表右聊天，
+ * 无边框、选中蓝 tint 面、昼夜靠变量同步 */
+.team-cat-page{min-width:0}
+.team-wx{display:flex;gap:14px;align-items:stretch;min-height:560px}
+.team-wx-list{flex:none;width:280px;display:flex;flex-direction:column;gap:6px;
+  padding:12px;border-radius:20px;background:var(--glass-chip,var(--panel2));
+  box-shadow:inset 0 1px 0 var(--glass-hi,transparent);overflow-y:auto}
+.team-wx-me{display:flex;align-items:center;gap:10px;padding:6px 4px 12px}
+.team-wx-me b{display:block;font-size:14px}
+.team-wx-me small{display:block;color:var(--muted);font-size:11.5px;margin-top:2px}
+.team-my-card{padding:14px;border-radius:18px;margin-bottom:14px;
+  background:var(--glass-chip,var(--panel2));
+  box-shadow:inset 0 1px 0 var(--glass-hi,transparent)}
+.team-wx-row{display:flex;align-items:center;gap:10px;width:100%;text-align:left;
+  padding:10px;border:none;border-radius:16px;background:transparent;
+  color:var(--ink);font:inherit;cursor:pointer;box-sizing:border-box}
+.team-wx-row:hover{background:color-mix(in srgb,var(--ink) 7%,transparent)}
+.team-wx-row.on{background:linear-gradient(180deg,
+  color-mix(in srgb,#3b82f6 34%,var(--panel)),
+  color-mix(in srgb,#3b82f6 20%,var(--panel2)));
+  box-shadow:inset 0 1px 0 var(--glass-hi,transparent),
+    0 6px 18px color-mix(in srgb,#3b82f6 28%,transparent)}
+.team-wx-row b{display:flex;align-items:center;gap:6px;font-size:13.5px}
+.team-wx-row small{display:block;color:var(--muted);font-size:11.5px;margin-top:2px;
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.team-wx-row time{flex:none;color:var(--muted);font-size:11px}
+.team-wx-pane{flex:1;min-width:0;display:flex;flex-direction:column;gap:10px;
+  padding:14px;border-radius:20px;background:var(--glass-chip,var(--panel2));
+  box-shadow:inset 0 1px 0 var(--glass-hi,transparent)}
+.team-wx-head{display:flex;align-items:center;gap:8px}
+.team-wx-head b{font-size:15px}
+.team-wx-head small{color:var(--muted);font-size:11.5px}
+.team-wx-msgs{flex:1;max-height:none!important;min-height:320px}
+.team-wx-send{display:flex;gap:8px}
+.team-wx-send .team-input{margin-top:0;flex:1;min-width:0}
+.team-profile-card{display:flex;align-items:flex-start;gap:12px;padding:14px;
+  border-radius:18px;background:var(--glass,var(--panel));
+  box-shadow:inset 0 1px 0 var(--glass-hi,transparent),
+    0 10px 28px color-mix(in srgb,#000 26%,transparent)}
+.team-profile-card b{display:block;font-size:14px}
+.team-profile-card small{display:block;color:var(--muted);font-size:11.5px;margin-top:2px}
+@media(max-width:860px){
+  .team-wx{flex-direction:column}
+  .team-wx-list{width:auto;max-height:300px}
+}

@@ -1,8 +1,8 @@
 {
-  "version": "0.4.71",
-  "packageUrl": "package-0.4.71.json",
-  "sha256": "2ceb5326977d4681a1b24c0cc28969406204db324a05fe364a586a9ca9287197",
-  "notes": "队长分配模型中转，房间左deco分类",
+  "version": "0.4.74",
+  "packageUrl": "package-0.4.74.json",
+  "sha256": "eb485401505faf2529e1e68885a1229111f4df4ae55e7a1e580639dcf4477feb",
+  "notes": "团队左deco固定中间窗滚动",
   "installer": {
     "version": "0.4.63",
     "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.4.63/MemChain_0.4.63_x64-setup.exe",
