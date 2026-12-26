@@ -1,0 +1,47 @@
+name: tmp-sync-0477
+on:
+  push:
+    branches: [tmp-sync-0.4.77]
+permissions:
+  contents: write
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Sync zip root to main
+        run: |
+          set -euo pipefail
+          git fetch origin main
+          if ! git merge-base --is-ancestor origin/main HEAD; then echo 'main advanced beyond branch base, abort'; exit 1; fi
+          git show origin/main:update/manifest.json > /tmp/remote-manifest.json
+          rm -rf /tmp/extract && mkdir -p /tmp/extract
+          unzip -q memchain-repo.zip -d /tmp/extract
+          ls -la /tmp/extract
+          test -d /tmp/extract/memchain
+          python3 - <<'PY'
+          import json,sys
+          remote=json.load(open('/tmp/remote-manifest.json'))
+          new=json.load(open('/tmp/extract/memchain/update/manifest.json'))
+          print('remote',remote)
+          print('new',new)
+          def v(s): return tuple(int(x) for x in s.split('.'))
+          if v(remote['version'])>v('0.4.77'): print('remote higher, abort'); sys.exit(1)
+          if new.get('version')!='0.4.77': print('new version mismatch'); sys.exit(1)
+          if new.get('installer')!='0.4.63': print('installer mismatch'); sys.exit(1)
+          for p in ['package.json','src-tauri/tauri.conf.json']:
+              d=json.load(open('/tmp/extract/memchain/'+p)); print(p,d.get('version'))
+              if d.get('version')!='0.4.77': print('version mismatch',p); sys.exit(1)
+          PY
+          rsync -a --delete --exclude=.git /tmp/extract/memchain/ ./
+          test ! -e memchain-repo.zip
+          test ! -e .github/workflows/tmp-sync-0477.yml
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -A
+          git status --short
+          git diff --cached --stat
+          git commit -m '0.4.77 回退0.4.72内容'
+          git push origin HEAD:main
