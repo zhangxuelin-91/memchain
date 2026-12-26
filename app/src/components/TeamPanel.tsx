@@ -4943,10 +4943,10 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
               ['msg', '消息', `聊天 ${chatMsgs.length} · 好友 · 申请`, IconStar],
             ] as const).map(([cat, label, desc, icon]) => {
               const on = cat === 'home'
-                ? (teamView === 'home' || teamView === 'info') && !teamDrawer
+                ? teamView === 'home' && !teamDrawer
                 : cat === 'work'
-                  ? teamView === 'god' || teamDrawer === 'assign' || teamDrawer === 'tasks'
-                  : teamDrawer === 'chat' || teamDrawer === 'friends';
+                  ? teamDrawer === 'assign' || teamDrawer === 'tasks'
+                  : teamDrawer === 'chat';
               return (
                 <button key={cat} className={on ? 'on' : ''} aria-pressed={on} title={`${label} · ${desc}`} aria-label={label}
                   onClick={() => {
