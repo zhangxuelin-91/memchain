@@ -1,0 +1,38 @@
+name: tmp sync 0.4.96
+on:
+  push:
+    branches: [tmp-0.4.96]
+    paths: ['.github/workflows/tmp-sync-0.4.96.yml']
+permissions:
+  contents: write
+  actions: write
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+      - name: sync zip to main and tag
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euxo pipefail
+          curl -fL -H "Authorization: Bearer $GH_TOKEN" -o /tmp/repo.zip "https://raw.githubusercontent.com/zhangxuelin-91/memchain/tmp-0.4.96/memchain-repo-0.4.96.zip"
+          rm -rf /tmp/extract && mkdir -p /tmp/extract
+          unzip -q /tmp/repo.zip -d /tmp/extract
+          test -d /tmp/extract/memchain
+          grep -R '0.4.96' /tmp/extract/memchain/src-tauri/tauri.conf.json /tmp/extract/memchain/package.json
+          rsync -a --delete --exclude '.git' /tmp/extract/memchain/ ./
+          rm -f memchain-repo-0.4.96.zip .github/workflows/tmp-sync-0.4.96.yml
+          git config user.name 'zhangxuelin-91'
+          git config user.email 'zhangxuelin-91@users.noreply.github.com'
+          git add -A
+          git status --short
+          git commit -m '0.4.96 图片分析思索流程'
+          git push origin HEAD:main
+          git tag v0.4.96
+          git push origin v0.4.96
+          gh workflow run build-windows.yml --ref v0.4.96
