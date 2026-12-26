@@ -256,13 +256,8 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
   // 队长为队友选模型面板（可用列表来自对方 profile 上报）
   const [modelEdit, setModelEdit] = useState<
     { memberId: string; manual: string } | null>(null);
-  // 接管二次确认（在线队员）：key=member:id / task:id，
-  // 15 秒内再点一次才真接管，不用浏览器原生弹窗
-  const [takeoverConfirm, setTakeoverConfirm] = useState<
-    { key: string; at: number } | null>(null);
-  const takeoverArmed = (key: string) => !!takeoverConfirm
-    && takeoverConfirm.key === key
-    && Date.now() - takeoverConfirm.at < 15_000;
+  // 接管握手：在线队员发 takeover-request 等对方弹窗
+  // 同意/拒绝（不再队长单方二次确认就接管），离线直接接管
   // 队长添加队员抽屉 + 搜索；0.4.70 左侧 deco 三页签
   // 好友/历史/附近分开切换，不再三段堆叠在一个地方
   const [addDrawerOpen, setAddDrawerOpen] = useState(false);
@@ -2607,26 +2602,43 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
       cascadeN, warning, warnings: cascade.warnings, skipped: false,
     };
   };
-  /** 单条接管入口（任务卡）：在线先二次确认再接管。 */
+  /** 发接管请求（在线队员）：对方弹窗同意后队长端自动执行
+   * 真接管（见下方握手 effect），拒绝则明说不接管。已有
+   * 同任务待回执请求不重复发。 */
+  const requestTakeover = async (memberId: string, tasks: TeamTask[]) => {
+    const pending = Object.values(collab.takeoverRequests).find(
+      (r) => r.status === 'pending' && r.toMemberId === memberId
+        && r.taskIds.some((id) => tasks.some((x) => x.id === id))
+        && (!r.expiresAt || r.expiresAt > Date.now()));
+    if (pending) {
+      s.showNotice(
+        `接管请求已发给 ${nameOf(memberId)}，等他弹窗同意/拒绝，不用重复发`);
+      return;
+    }
+    await pushEvent('takeover-request', {
+      requestId: uid('tk'),
+      toMemberId: memberId,
+      taskIds: tasks.map((x) => x.id),
+      taskTitles: tasks.map((x) => x.title),
+      expiresAt: Date.now() + 10 * 60_000,
+    });
+    s.showNotice(
+      `接管请求已发给 ${nameOf(memberId)}（${tasks.length} 个任务），`
+      + '他弹窗同意后自动接管，拒绝则不接管');
+  };
+  /** 单条接管入口（任务卡）：在线发请求等同意，离线直接接管。 */
   const takeoverOne = async (task: TeamTask) => {
     const online = !!task.assignee && task.assignee !== CAPTAIN_ID
       && isOnline(collab.profiles, task.assignee,
         nowTick, clockOffsetMs);
-    const key = `task:${task.id}`;
-    if (online && !takeoverArmed(key)) {
-      setTakeoverConfirm({ key, at: Date.now() });
-      s.showNotice(
-        `${nameOf(task.assignee)} 还在线：再点一次「确认接管」`
-        + '就会接管他的这条任务并通知他');
-      return;
-    }
-    setTakeoverConfirm(null);
-    try { await takeoverTask(task); }
-    catch (e) { setError(`接管没同步出去：${errText(e)}`); }
+    try {
+      if (online) await requestTakeover(task.assignee, [task]);
+      else await takeoverTask(task);
+    } catch (e) { setError(`接管没同步出去：${errText(e)}`); }
   };
-  /** 上帝窗/右击接管某队员全部未完成任务：在线二次确认，
-   * 逐条接管（连带子任务已接管的跳过不误报），汇总提示
-   * + 队伍聊天通知全队。 */
+  /** 上帝窗/右击接管某队员全部未完成任务：在线发请求等
+   * 对方弹窗同意，离线逐条直接接管（连带子任务已接管的
+   * 跳过不误报），汇总提示 + 队伍聊天通知全队。 */
   const takeoverMember = async (id: string) => {
     if (s.team?.role !== 'captain') {
       s.showNotice('只有队长能接管队员任务'); return;
@@ -2641,15 +2653,12 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
     }
     const online = isOnline(
       collab.profiles, id, nowTick, clockOffsetMs);
-    const key = `member:${id}`;
-    if (online && !takeoverArmed(key)) {
-      setTakeoverConfirm({ key, at: Date.now() });
-      s.showNotice(
-        `${nameOf(id)} 还在线，他有 ${mine.length} 个未完成任务：`
-        + '再点一次「确认接管」就会全部接管并通知他');
+    if (online) {
+      // 在线：发接管请求，对方弹窗同意后自动全部接管
+      try { await requestTakeover(id, mine); }
+      catch (e) { setError(`接管请求没发出去：${errText(e)}`); }
       return;
     }
-    setTakeoverConfirm(null);
     let done = 0; let cascadeN = 0;
     const errors: string[] = []; const warnings: string[] = [];
     for (const task of mine) {
@@ -2682,6 +2691,97 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
     if (errors.length && done > 0) {
       setError(`部分任务接管失败：${errors.join('；')}`);
     }
+  };
+
+  // 接管握手队长端：对方同意 -> 自动执行真接管；拒绝 ->
+  // 明说不接管。已处理 requestId 落 localStorage（按房间
+  // 码），刷新/重挂不重复执行；执行前先标记，失败明说
+  // 可重新发请求，不静默重试。
+  const takeoverHandledRef = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    if (s.team?.role !== 'captain' || collab.dissolved) return;
+    const storeKey = `memchain-team-takeover-handled:${s.team.code}`;
+    let handled: string[] = [];
+    try {
+      handled = JSON.parse(localStorage.getItem(storeKey) || '[]');
+    } catch { handled = []; }
+    const handledSet = new Set(handled);
+    for (const req of Object.values(collab.takeoverRequests)) {
+      if (req.status === 'pending' || handledSet.has(req.requestId)
+        || takeoverHandledRef.current.has(req.requestId)) continue;
+      takeoverHandledRef.current.add(req.requestId);
+      handledSet.add(req.requestId);
+      try {
+        localStorage.setItem(storeKey,
+          JSON.stringify([...handledSet].slice(-100)));
+      } catch { /* 本会话 ref 仍防重复 */ }
+      if (req.status === 'refused') {
+        pushTeamToast('warn', '对方拒绝了接管',
+          `${nameOf(req.toMemberId)} 拒绝接管`
+          + `「${req.taskTitles.join('、') || '任务'}」，任务仍归他。`);
+        continue;
+      }
+      // 同意但请求已过期很久（对方迟回/队长久未上线）：
+      // 不凭旧同意接管，重新发请求确认
+      if (req.expiresAt && Date.now() > req.expiresAt + 5 * 60_000) {
+        pushTeamToast('warn', '接管同意已过期',
+          `${nameOf(req.toMemberId)} 的同意回执太晚（请求已过期），`
+          + '未执行接管，需要时重新发请求。');
+        continue;
+      }
+      void (async () => {
+        let done = 0; const errors: string[] = [];
+        for (const taskId of req.taskIds) {
+          const task = collab.tasks.find((x) => x.id === taskId);
+          if (!task || task.status === 'done'
+            || task.assignee !== req.toMemberId) continue;
+          try {
+            const r = await takeoverTask(task, { quiet: true });
+            if (!r.skipped) done++;
+          } catch (e) { errors.push(errText(e)); }
+        }
+        if (done > 0) {
+          void pushEvent('chat', {
+            id: uid('chat'),
+            text: `${nameOf(req.toMemberId)} 已同意接管，队长已接管 `
+              + `${done} 个任务，指派改回队长。`,
+          }).catch(() => {});
+          pushTeamToast('done', '接管完成',
+            `${nameOf(req.toMemberId)} 已同意，已接管 ${done} 个任务。`);
+        } else {
+          pushTeamToast('warn', '同意了但没接管成',
+            errors.length
+              ? `接管失败：${errors.join('；')}，可重新发请求。`
+              : '任务指派已变化或已完成，未执行接管。');
+        }
+      })();
+    }
+    // collab 变化时对账即可（takeoverTask/pushEvent 读最新状态）
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [collab.takeoverRequests, s.team?.role, s.team?.code, collab.dissolved]);
+
+  // 接管握手队员端：待我回执的请求（未过期）弹窗同意/拒绝
+  const [takeoverResponding, setTakeoverResponding] = useState(false);
+  const pendingTakeoverForMe = s.team?.role === 'member'
+    ? Object.values(collab.takeoverRequests)
+      .filter((r) => r.status === 'pending' && r.toMemberId === myId
+        && (!r.expiresAt
+          || r.expiresAt > nowTick + clockOffsetMs))
+      .sort((a, b) => a.seq - b.seq)[0]
+    : undefined;
+  const respondTakeover = async (accept: boolean) => {
+    if (!pendingTakeoverForMe || takeoverResponding) return;
+    setTakeoverResponding(true);
+    try {
+      await pushEvent('takeover-response', {
+        requestId: pendingTakeoverForMe.requestId, accept,
+      });
+      s.showNotice(accept
+        ? '已同意接管，队长会接手这些任务'
+        : '已拒绝接管，任务仍归你');
+    } catch (e) {
+      setError(`接管回执没发出去：${errText(e)}，再点一次重试`);
+    } finally { setTakeoverResponding(false); }
   };
 
   const createImpl = async () => {
@@ -4068,7 +4168,7 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
             void takeoverMember(ctxTarget);
           }}>
             接管他的全部任务
-            <small>在线需再确认，接管后通知他</small>
+            <small>在线发请求等他弹窗同意，离线直接接管</small>
           </button>
         )}
         {ctxIsCaptain && ctxTarget !== CAPTAIN_ID && (
@@ -4568,6 +4668,33 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
           ))}
         </div>
       ) : null}
+      {pendingTakeoverForMe && (
+        <div className="team-invite-mask" role="presentation">
+          <div className="team-invite-card" role="alertdialog"
+            aria-modal="true" aria-label="接管请求">
+            <div className="team-invite-ava" aria-hidden="true">
+              {nameOf(CAPTAIN_ID).slice(0, 1).toUpperCase()}
+            </div>
+            <h2>队长请求接管你的任务</h2>
+            <p>
+              队长想接管你 {pendingTakeoverForMe.taskIds.length} 个任务：
+              <b>{pendingTakeoverForMe.taskTitles.join('、')
+                || pendingTakeoverForMe.taskIds.join('、')}</b>
+              。同意后指派改回队长、由队长继续；拒绝则任务仍归你。
+            </p>
+            <div className="team-invite-btns">
+              <button className="team-invite-ok"
+                disabled={takeoverResponding}
+                onClick={() => void respondTakeover(true)}>
+                同意接管</button>
+              <button className="team-invite-ghost"
+                disabled={takeoverResponding}
+                onClick={() => void respondTakeover(false)}>
+                拒绝</button>
+            </div>
+          </div>
+        </div>
+      )}
       {centerInvite && (
         <div className="team-invite-mask" role="presentation"
           onClick={() => setHiddenInviteIds(
@@ -4795,8 +4922,10 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
               && t.assignee !== CAPTAIN_ID && (
               <button className="chip-btn"
                 onClick={() => void takeoverOne(t)}>
-                {takeoverArmed(`task:${t.id}`)
-                  ? '他还在线，确认接管？' : '接管任务'}</button>
+                {Object.values(collab.takeoverRequests).some(
+                  (r) => r.status === 'pending'
+                    && r.taskIds.includes(t.id))
+                  ? '已请求接管，等对方同意' : '接管任务'}</button>
             )}
             {team.role === 'captain' && t.status !== 'done' && (
               <McSelect aria-label={`改派任务 ${t.title}`}
@@ -5124,8 +5253,7 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
           };
           const takeoverWin = (id: string) => {
             if (id === myId) { s.setPanel(null); return; }
-            // 在线也可接管：takeoverMember 内二次确认后
-            // 全部接管并通知，不再以「不抢活」挡死
+            // 在线发接管请求等对方弹窗同意；离线直接全部接管
             void takeoverMember(id);
           };
           const winIds = godFocus && allIds.includes(godFocus)
@@ -5194,8 +5322,10 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
                           <button className="take" disabled={busy}
                             onClick={() => takeoverWin(id)}>
                             {id === myId ? '回我的对话'
-                              : takeoverArmed(`member:${id}`)
-                                ? '他还在线，确认接管全部？'
+                              : Object.values(collab.takeoverRequests).some(
+                                (r) => r.status === 'pending'
+                                  && r.toMemberId === id)
+                                ? '已请求接管，等对方同意'
                                 : '接管控制'}</button>
                         </span>
                       </header>
@@ -5235,7 +5365,7 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
                           </div>
                           <div className="team-god-composer" aria-hidden="true">
                             <span>{online
-                              ? '投屏只读 · 接管需二次确认，接管后通知他'
+                              ? '投屏只读 · 点接管控制发请求，对方弹窗同意后接管'
                               : '离线投屏 · 点接管控制接手全部任务'}</span>
                           </div>
                         </div>

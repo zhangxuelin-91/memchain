@@ -139,9 +139,6 @@ export default function Sidebar({
   const [assignMenu, setAssignMenu] = useState<
     { sessionId: string; x: number; y: number } | null>(null);
   const [assignBusyId, setAssignBusyId] = useState<string | null>(null);
-  // 接管在线队员二次确认（sessionId+时刻，15 秒内再点才接管）
-  const [takeoverArm, setTakeoverArm] = useState<
-    { sessionId: string; at: number } | null>(null);
   const assignBusyRef = useRef(false);
   // 对话拖拽调层级：PS 图层面板式（Avery 2026-12-25「类似于
   // ps 那样」，不要底部大投放区）。指针拖动浮起一行跟随光标，
@@ -753,8 +750,8 @@ export default function Sidebar({
     }
   };
 
-  /** 队长接管队员的会话：离线直接接管，在线先二次确认
-   * （同团队页任务卡），指派改回队长、状态保留并通知对方。 */
+  /** 队长接管队员的会话：离线直接接管；在线发接管请求，
+   * 对方弹窗同意后团队页自动执行真接管（同团队页任务卡）。 */
   const takeoverSession = async () => {
     if (!assignMenu || assignBusyRef.current) return;
     const presence = teamSide?.code === useAppStore.getState().team?.code
@@ -764,17 +761,6 @@ export default function Sidebar({
     const assigneeOnline = !!presence.assigneeId
       && presence.assigneeId !== 'captain'
       && presenceOnline(presence.assigneeLastSeen, Date.now());
-    if (assigneeOnline && !(takeoverArm
-      && takeoverArm.sessionId === assignMenu.sessionId
-      && Date.now() - takeoverArm.at < 15_000)) {
-      setTakeoverArm(
-        { sessionId: assignMenu.sessionId, at: Date.now() });
-      store.showNotice(
-        `${presence.assigneeName} 还在线：再点一次「确认接管」`
-        + '就会接管这条任务并通知他');
-      return;
-    }
-    setTakeoverArm(null);
     if (teamSide?.dissolved) {
       store.showNotice('房间已解散，重新开房后再接管');
       return;
@@ -785,6 +771,27 @@ export default function Sidebar({
       const team = store.team;
       if (!team || team.role !== 'captain') {
         throw new Error('只有队长能接管，确认已创建房间');
+      }
+      if (assigneeOnline) {
+        await api.teamPush({
+          code: team.code, type: 'takeover-request',
+          memberId: 'captain',
+          payload: {
+            requestId: `tk-${Date.now().toString(36)}-`
+              + Math.random().toString(36).slice(2, 8),
+            toMemberId: presence.assigneeId,
+            taskIds: [presence.taskId],
+            taskTitles: [sessions.find(
+              (x) => x.id === assignMenu.sessionId)?.title ?? '任务'],
+            expiresAt: Date.now() + 10 * 60_000,
+          },
+        });
+        store.showNotice(
+          `接管请求已发给 ${presence.assigneeName}，`
+          + '他弹窗同意后自动接管，拒绝则不接管');
+        setAssignMenu(null);
+        closeAppCtxMenu();
+        return;
       }
       await requestTeamPublish([assignMenu.sessionId],
         { taskId: presence.taskId, to: 'captain' });
@@ -805,7 +812,7 @@ export default function Sidebar({
         if (cur && cur.assigneeId !== presence.assigneeId) {
           throw new Error('任务指派刚已变化，接管中止，刷新后再看');
         }
-        // 在线也可接管（已二次确认），不再以刚上线中止
+        // 离线直接接管路径（在线已走请求-同意握手）
       }
       await api.teamPush({
         code: team.code, type: 'takeover', memberId: 'captain',
@@ -1147,9 +1154,6 @@ export default function Sidebar({
               && cur.assigneeId !== 'captain'
               && cur.assigneeId !== teamSide?.myId
               && cur.status !== 'done';
-            const armed = !!takeoverArm
-              && takeoverArm.sessionId === assignMenu.sessionId
-              && Date.now() - takeoverArm.at < 15_000;
             return cur?.assigneeId ? (
               <>
                 <p className="team-assign-empty">
@@ -1159,10 +1163,10 @@ export default function Sidebar({
                 </p>
                 {curTakeable && !teamSide?.dissolved && (
                   <button role="menuitem" disabled={!!assignBusyId}
-                    title="接管队员的任务，指派改回队长并通知他"
+                    title="在线发请求等对方弹窗同意，离线直接接管"
                     onClick={() => void takeoverSession()}>
                     <span className="team-assign-name">
-                      {armed ? '他还在线，确认接管？' : '接管任务'}</span>
+                      {curOffline ? '接管任务（离线直接接管）' : '请求接管任务'}</span>
                     <span className="team-assign-state">
                       {assignBusyId === 'takeover' ? '接管中…' : '队长接手'}
                     </span>

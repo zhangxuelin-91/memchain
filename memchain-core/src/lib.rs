@@ -13,6 +13,7 @@
 //! exec 30s/120s 超时与 200KB 输出上限、SLC `from_end<=4/<=12` 分层），
 //! 并额外拦截符号链接逃逸。sidecar 与 frontend 不受本 crate 影响。
 
+pub mod archive;
 pub mod error;
 pub mod exec;
 pub mod policy;

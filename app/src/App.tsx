@@ -46,7 +46,7 @@ import {
   isGoalManual, scopeCap, shareGroupOf, subtreeIds, useActiveSession,
   useAppStore,
 } from './store/useAppStore';
-import { isTauri, startResize, winAct } from './lib/window';
+import { installBlankWindowDrag, isTauri, startResize, winAct } from './lib/window';
 import {
   PERMISSION_DESC, PERMISSION_LABELS,
   type PermissionMode, type SettingsSection, type SlcStatus,
@@ -1004,6 +1004,9 @@ export default function App() {
   useEffect(() => {
     if (isTauri()) document.body.classList.add('mc-tauri');
   }, []);
+  // 任意空白处拖动窗口（顶栏即时拖动之外补全局空白区，
+  // 按钮/输入/选字不误拖，见 lib/window.ts）
+  useEffect(() => installBlankWindowDrag(s.showNotice), []); // eslint-disable-line react-hooks/exhaustive-deps
   // 软件感：禁网页右键菜单/拖图/F5 刷新；自有右键菜单保留，输入框内保留原生菜单
   useEffect(() => {
     const onCtx = (e: MouseEvent) => {

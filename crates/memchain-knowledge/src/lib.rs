@@ -16,8 +16,10 @@ mod entries_f;
 mod entries_g;
 mod entries_h;
 mod entries_i;
+mod entries_j;
 
-use std::sync::RwLock;
+use std::collections::HashSet;
+use std::sync::{OnceLock, RwLock};
 
 /// 在线知识包条目（实时更新拉取，合并进检索；与静态条目同权）
 #[derive(Debug, Clone)]
@@ -141,7 +143,7 @@ pub fn domain_by_id(id: &str) -> Option<&'static Domain> {
 }
 
 pub fn all_entries() -> impl Iterator<Item = &'static Entry> {
-    entries_a::ENTRIES_A.iter().chain(entries_b::ENTRIES_B.iter()).chain(entries_c::ENTRIES_C.iter()).chain(entries_d::ENTRIES_D.iter()).chain(entries_e::ENTRIES_E.iter()).chain(entries_f::ENTRIES_F.iter()).chain(entries_g::ENTRIES_G.iter()).chain(entries_h::ENTRIES_H.iter()).chain(entries_i::ENTRIES_I.iter())
+    entries_a::ENTRIES_A.iter().chain(entries_b::ENTRIES_B.iter()).chain(entries_c::ENTRIES_C.iter()).chain(entries_d::ENTRIES_D.iter()).chain(entries_e::ENTRIES_E.iter()).chain(entries_f::ENTRIES_F.iter()).chain(entries_g::ENTRIES_G.iter()).chain(entries_h::ENTRIES_H.iter()).chain(entries_i::ENTRIES_I.iter()).chain(entries_j::ENTRIES_J.iter())
 }
 
 pub fn entry_count(domain: &str) -> usize {
@@ -221,6 +223,72 @@ fn score(title0: &str, keywords0: &str, body0: &str, steps0: &str, terms: &[Stri
     s
 }
 
+/// 静态条目预计算小写索引：search 不再每条目重复 to_lowercase 分配，
+/// 关键词精确命中走集合查找。首次检索时 OnceLock 构建一次，常驻内存
+/// 约为静态文本小写副本一份。在线包（PACK）仍动态走 score()。
+struct IndexedEntry {
+    entry: &'static Entry,
+    title: String,
+    keywords: String,
+    body: String,
+    steps: String,
+    /// 小写关键词集合（精确命中判定）
+    kw_set: HashSet<String>,
+    /// 小写关键词原序列表（整句短语加权，保序与旧实现分数一致）
+    kw_tokens: Vec<String>,
+}
+
+static INDEX: OnceLock<Vec<IndexedEntry>> = OnceLock::new();
+
+fn index() -> &'static [IndexedEntry] {
+    INDEX.get_or_init(|| {
+        all_entries()
+            .map(|e| {
+                let keywords = e.keywords.to_lowercase();
+                let kw_tokens: Vec<String> =
+                    keywords.split_whitespace().map(str::to_string).collect();
+                let kw_set: HashSet<String> = kw_tokens.iter().cloned().collect();
+                IndexedEntry {
+                    entry: e,
+                    title: e.title.to_lowercase(),
+                    keywords,
+                    body: e.body.to_lowercase(),
+                    steps: e.steps.to_lowercase(),
+                    kw_set,
+                    kw_tokens,
+                }
+            })
+            .collect()
+    })
+}
+
+/// 与 score() 完全同权重的索引版打分（等价性由单测对照旧实现验证）。
+fn score_indexed(ix: &IndexedEntry, terms: &[String], raw_lower: &str) -> f64 {
+    let mut s = 0.0f64;
+    for t in terms {
+        if ix.kw_set.contains(t.as_str()) {
+            s += 6.0;
+        } else if ix.keywords.contains(t.as_str()) {
+            s += 3.0;
+        }
+        if ix.title.contains(t.as_str()) {
+            s += 4.0;
+        }
+        if ix.body.contains(t.as_str()) {
+            s += 1.0;
+        }
+        if ix.steps.contains(t.as_str()) {
+            s += 0.6;
+        }
+    }
+    for k in &ix.kw_tokens {
+        if k.len() >= 3 && raw_lower.contains(k.as_str()) {
+            s += 5.0;
+        }
+    }
+    s
+}
+
 #[derive(Debug, Clone)]
 pub struct Hit {
     pub domain: String, pub title: String, pub body: String, pub steps: String,
@@ -234,19 +302,35 @@ pub fn search(domains: &[&str], query: &str, limit: usize) -> Vec<Hit> {
         return Vec::new();
     }
     let raw_lower = query.to_lowercase();
-    let mut hits: Vec<Hit> = all_entries()
-        .filter(|e| domains.is_empty() || domains.contains(&e.domain))
-        .map(|e| Hit { domain: e.domain.into(), title: e.title.into(), body: e.body.into(), steps: e.steps.into(), score: score(e.title, e.keywords, e.body, e.steps, &terms, &raw_lower) })
-        .filter(|h| h.score > 0.0)
-        .collect();
-    for e in PACK.read().unwrap().iter() {
+    // 先只收集 (分数, 来源引用)，排序截断后才构造 Hit，避免为
+    // 全部命中条目克隆正文。顺序与旧实现一致（静态在前、在线包
+    // 在后），sort_by 为稳定排序，同分次序不变。
+    enum Src<'a> {
+        Static(&'static Entry),
+        Pack(&'a OwnedEntry),
+    }
+    let pack = PACK.read().unwrap();
+    let mut scored: Vec<(f64, Src)> = Vec::new();
+    for ix in index() {
+        let e = ix.entry;
+        if !(domains.is_empty() || domains.contains(&e.domain)) { continue; }
+        let sc = score_indexed(ix, &terms, &raw_lower);
+        if sc > 0.0 { scored.push((sc, Src::Static(e))); }
+    }
+    for e in pack.iter() {
         if !(domains.is_empty() || domains.contains(&e.domain.as_str())) { continue; }
         let sc = score(&e.title, &e.keywords, &e.body, &e.steps, &terms, &raw_lower);
-        if sc > 0.0 { hits.push(Hit { domain: e.domain.clone(), title: e.title.clone(), body: e.body.clone(), steps: e.steps.clone(), score: sc }); }
+        if sc > 0.0 { scored.push((sc, Src::Pack(e))); }
     }
-    hits.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
-    hits.truncate(limit.max(1));
-    hits
+    scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+    scored.truncate(limit.max(1));
+    scored
+        .into_iter()
+        .map(|(score, src)| match src {
+            Src::Static(e) => Hit { domain: e.domain.into(), title: e.title.into(), body: e.body.into(), steps: e.steps.into(), score },
+            Src::Pack(e) => Hit { domain: e.domain.clone(), title: e.title.clone(), body: e.body.clone(), steps: e.steps.clone(), score },
+        })
+        .collect()
 }
 
 /// 生成注入 system 的知识块；无命中返回 None（不硬塞无关知识）。
@@ -327,9 +411,10 @@ mod tests {
     }
     #[test]
     fn static_library_size_floor() {
-        // 扩充包 I 后静态条目 691 条（651+40），16 领域每域 ≥29。
+        // 扩充包 J 后静态条目 731 条（691+40，CTF/security 原理向
+        // + 举一反三方法论 3 条），16 领域每域 ≥29。
         // 只数静态条目，不含在线包，避免与 pack 测试并发互相影响。
-        assert!(all_entries().count()  >= 691, "静态条目 {}", all_entries().count());
+        assert!(all_entries().count()  >= 731, "静态条目 {}", all_entries().count());
         for d in DOMAINS {
             let n = all_entries().filter(|e| e.domain == d.id).count();
             assert!(n >= 29, "领域 {} 静态条目太少: {}", d.id, n);
@@ -339,6 +424,10 @@ mod tests {
         assert!(search(&["ctf"], "MT19937 624 个输出 克隆", 5).iter().any(|h| h.title.contains("MT19937")));
         assert!(search(&["health"], "AED 心肺复苏 按压", 5).iter().any(|h| h.title.contains("AED")));
         assert!(search(&["ops"], "inode 耗尽 小文件", 5).iter().any(|h| h.title.contains("inode")));
+        // 扩充包 J 抽查：原理条目 + 举一反三方法论可检索
+        assert!(search(&["ctf"], "CTR 密钥流重用 异或", 5).iter().any(|h| h.title.contains("CTR")));
+        assert!(search(&["ctf"], "举一反三 跨类迁移 原语", 5).iter().any(|h| h.title.contains("跨类迁移")));
+        assert!(search(&["security"], "蜜罐 欺骗防御 诱饵", 5).iter().any(|h| h.title.contains("蜜罐")));
     }
 
     #[test]
@@ -361,6 +450,30 @@ mod tests {
             if search(&[d], q, 5).iter().any(|h| h.title.contains(want)) { hit += 1; }
         }
         assert!(hit >= 8, "检索抽测命中 {hit}/10");
+    }
+
+    #[test]
+    fn indexed_search_matches_brute_force() {
+        // 索引版与旧 score() 全量打分逐条对照（限 ctf/security，
+        // 避开 pack 测试的 coding 条目并发污染）
+        for q in ["SQL注入 怎么拿 flag", "ECDSA nonce 重用", "堆利用 tcache", "异常登录 处置"] {
+            let terms = query_terms(q);
+            let raw = q.to_lowercase();
+            let mut want: Vec<(f64, &str)> = all_entries()
+                .filter(|e| ["ctf", "security"].contains(&e.domain))
+                .map(|e| (score(e.title, e.keywords, e.body, e.steps, &terms, &raw), e.title))
+                .filter(|(s, _)| *s > 0.0)
+                .collect();
+            want.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+            want.truncate(6);
+            let got = search(&["ctf", "security"], q, 6);
+            assert_eq!(got.len(), want.len(), "query {q}");
+            for (g, (ws, wt)) in got.iter().zip(&want) {
+                assert_eq!(&g.title, wt, "query {q}");
+                assert!((g.score - ws).abs() < 1e-9, "query {q} {} vs {ws}", g.score);
+            }
+        }
+        assert_eq!(index().len(), all_entries().count());
     }
 
     #[test]

@@ -260,11 +260,17 @@ pub fn execute_multi_with_progress(
         }
     }
     let subs: Vec<&Slot> = slots.iter().skip(1).filter_map(|s| s.as_ref()).collect();
-    // auto 按任务选：多方向/多部分可并行拆的走分方向，其余商讨（此前 auto 恒商讨、Split 不可达）
+    // auto 按任务选：默认分工并行执行（主拆解、三智能体并行
+    // 带工具干活、主合并），不再默认只商讨；任务明确要求
+    // 商讨/讨论/辩论/评审才走商讨。显式 mode 原样尊重。
     let auto_mode;
     let mode = if mode == "auto" {
-        let split_kw = ["分别", "分方向", "多个方面", "从不同角度", "并行", "各负责", "拆成", "分工"];
-        auto_mode = if split_kw.iter().any(|k| task.contains(k)) { "split" } else { "discuss" };
+        let discuss_kw = ["商讨", "讨论", "辩论", "评审", "挑刺", "头脑风暴", "征求意见"];
+        auto_mode = if discuss_kw.iter().any(|k| task.contains(k)) {
+            "discuss"
+        } else {
+            "execute"
+        };
         auto_mode
     } else { mode };
     let (mode, _plan) = plan_multi(slots, mode);
@@ -299,6 +305,130 @@ pub fn execute_multi_with_progress(
                 mode,
                 steps: Vec::new(),
                 final_text: text,
+            })
+        }
+        MultiMode::Execute => {
+            // 分工执行：主拆成 workers 份（主+副全员），三路
+            // 并行执行各自子任务（caller 带工具环时真跑工具、
+            // 真产出文件/结果），主最后合并校验。不再只是
+            // 商讨出结论。
+            let workers: Vec<(&Slot, String)> = std::iter::once((main, "主智能体".to_string()))
+                .chain(subs.iter().enumerate().map(|(i, s)| (*s, format!("副智能体 {}", i + 1))))
+                .collect();
+            let plan_text = call(
+                main,
+                "主智能体",
+                "拆解",
+                &format!(
+                    "你是主智能体，把任务拆成互不重叠、能并行独立执行的子任务，恰好 {} 个（主+副共 {} 位智能体并行执行，你自己也领一份），每行一个，只输出子任务列表。拆分要避免多人改同一文件：写文件类子任务各自写不同路径，汇总时再合并。",
+                    workers.len(),
+                    workers.len()
+                ),
+                task,
+            )?;
+            let mut steps = vec![StepResult {
+                agent: "主智能体".to_string(),
+                phase: "拆解".to_string(),
+                text: plan_text.clone(),
+            }];
+            on_step(&steps[0]);
+            let parts = split_plan_parts(&plan_text);
+            let results: Vec<Result<StepResult, AgentError>> =
+                std::thread::scope(|scope| {
+                    let handles: Vec<_> = workers
+                        .iter()
+                        .enumerate()
+                        .map(|(i, (slot, agent))| {
+                            let part = if i + 1 == workers.len()
+                                && parts.len() > workers.len()
+                            {
+                                parts[i..].join("\n")
+                            } else {
+                                parts
+                                    .get(i)
+                                    .or_else(|| parts.first())
+                                    .cloned()
+                                    .unwrap_or_else(|| task.to_string())
+                            };
+                            let user = format!(
+                                "总任务：{task}\n\n分工清单（共 {} 份，你是第 {} 份）：\n{plan_text}\n\n你的子任务：{part}\n\n直接执行你的子任务并给出具体产出（有工具就真用工具读文件/解压/写文件/跑命令验证，不要只给方案）。不要做别人的子任务，不要改别人负责的文件；产出里写清做了什么、文件路径、验证结果。",
+                                workers.len(),
+                                i + 1
+                            );
+                            let agent = agent.clone();
+                            scope.spawn(move || {
+                                call(
+                                    slot,
+                                    &agent,
+                                    "并行执行",
+                                    "你是并行执行智能体，只完成分给你的子任务，给出可合并的具体产出与证据。",
+                                    &user,
+                                )
+                                .map(|text| StepResult {
+                                    agent,
+                                    phase: "并行执行".to_string(),
+                                    text,
+                                })
+                            })
+                        })
+                        .collect();
+                    handles
+                        .into_iter()
+                        .map(|h| {
+                            h.join().unwrap_or_else(|_| {
+                                Err(AgentError::Call {
+                                    agent: "智能体".to_string(),
+                                    phase: "并行执行".to_string(),
+                                    message: "执行线程异常退出".to_string(),
+                                })
+                            })
+                        })
+                        .collect()
+                });
+            let mut done = Vec::with_capacity(results.len());
+            let mut first_err: Option<AgentError> = None;
+            let mut any_ok = false;
+            for (i, r) in results.into_iter().enumerate() {
+                match r {
+                    Ok(step) => {
+                        any_ok = true;
+                        done.push(step);
+                    }
+                    Err(e) => {
+                        done.push(StepResult {
+                            agent: workers[i].1.clone(),
+                            phase: "并行执行".to_string(),
+                            text: format!("（本子任务调用失败，未产出结果：{e}）"),
+                        });
+                        if first_err.is_none() {
+                            first_err = Some(e);
+                        }
+                    }
+                }
+            }
+            if !any_ok {
+                return Err(first_err.expect("全部执行失败必有首个错误"));
+            }
+            for step in &done {
+                on_step(step);
+            }
+            steps.extend(done.iter().cloned());
+            let joined = done
+                .iter()
+                .map(|d| format!("【{} 的产出】\n{}", d.agent, d.text))
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            let final_text = call(
+                main,
+                "主智能体",
+                "合并校验",
+                "你是主智能体，合并各智能体并行执行的产出，给出最终交付：逐份核对产出是否真完成子任务（有工具就抽查文件/结果），缺失或失败的子任务如实说明并尽量补齐，不要把没做的说成做了。",
+                &format!("任务：{task}\n\n分工清单：\n{plan_text}\n\n{joined}"),
+            )?;
+            Ok(MultiOutcome {
+                mode,
+                steps,
+                final_text,
             })
         }
         MultiMode::Split => {
@@ -638,7 +768,7 @@ mod tests {
         let out = execute_multi_with_progress(
             &mock,
             &slots(&["main / m0", "sub1 / m1", "sub2 / m2"]),
-            "auto",
+            "discuss",
             1800,
             "做方案",
             &mut |s| seen.push(format!("{}:{}", s.agent, s.phase)),
@@ -752,6 +882,65 @@ mod tests {
         .unwrap();
         assert_eq!(out.steps.len(), 2);
         assert_eq!(out.steps[1].phase, "商讨停止");
+    }
+
+    #[test]
+    fn execute_three_workers_parallel_and_auto_default() {
+        // auto 默认分工执行：主拆 3 份，主+两副三路并行执行
+        // （各睡 300ms，总耗时明显小于串行 900ms），主合并。
+        let mock = MockCaller::new(|slot, system, user| {
+            if system.contains("拆成") {
+                assert!(system.contains("恰好 3 个"), "{system}");
+                Ok("子任务甲\n子任务乙\n子任务丙".into())
+            } else if system.contains("合并各智能体") {
+                Ok(format!("合并交付[{user}]"))
+            } else {
+                assert!(system.contains("并行执行智能体"), "{system}");
+                std::thread::sleep(Duration::from_millis(300));
+                Ok(format!("{}产出", slot.provider_id))
+            }
+        });
+        let start = Instant::now();
+        let out = execute_multi(
+            &mock,
+            &slots(&["main / m0", "sub1 / m1", "sub2 / m2"]),
+            "auto",
+            1800,
+            "把附件解压并分析",
+        )
+        .unwrap();
+        let elapsed = start.elapsed();
+        assert_eq!(out.mode, MultiMode::Execute);
+        assert_eq!(out.steps.len(), 4, "{:?}", out.steps);
+        assert_eq!(out.steps[0].phase, "拆解");
+        assert!(out.steps[1..].iter().all(|s| s.phase == "并行执行"));
+        // 主智能体自己也领一份并行执行，不只是拆解汇总
+        assert_eq!(out.steps[1].agent, "主智能体");
+        assert_eq!(out.steps[1].text, "main产出");
+        assert!(out.final_text.contains("main产出")
+            && out.final_text.contains("sub1产出")
+            && out.final_text.contains("sub2产出"));
+        assert!(
+            elapsed < Duration::from_millis(800),
+            "三智能体应并行执行，实际 {elapsed:?}"
+        );
+        // 明确商讨才走商讨
+        let mock = MockCaller::new(|_, system, _| {
+            if system.contains("综合商讨") {
+                Ok("裁决".into())
+            } else {
+                Ok("【收敛】同意".into())
+            }
+        });
+        let out = execute_multi(
+            &mock,
+            &slots(&["main / m0", "sub1 / m1"]),
+            "auto",
+            1800,
+            "商讨一下这个方案",
+        )
+        .unwrap();
+        assert_eq!(out.mode, MultiMode::Discuss);
     }
 
     #[test]

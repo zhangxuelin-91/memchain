@@ -8,15 +8,27 @@ import { IconBot, IconCheck, IconClock } from './icons';
 
 const ROLES = ['主智能体', '副智能体 1', '副智能体 2'];
 const ROLE_DESC = [
-  '拆解任务、裁决分歧、汇总最终结论',
-  '提出方案，尽量具体可执行',
-  '挑刺反驳，指出漏洞并给修正',
+  '拆解任务、领一份并行执行、合并校验',
+  '领一份子任务并行执行（带工具真干活）',
+  '领一份子任务并行执行（带工具真干活）',
 ];
+const MODES = [
+  { v: 'auto', label: '自动', desc: '默认分工并行执行；任务里明确说商讨/讨论才商讨' },
+  { v: 'execute', label: '分工执行', desc: '主拆解后三智能体并行带工具执行，主合并校验' },
+  { v: 'discuss', label: '商讨', desc: '副商讨挑刺、主裁决（按商讨时长）' },
+] as const;
 
 export default function MultiPanel() {
   const s = useAppStore();
   const multi = s.multi;
   const setSlot = (i: number, slot: string) => {
+    if (i === 0) {
+      // 主智能体与对话主模型一致，不可在此单独切换
+      s.showNotice(s.modelId
+        ? `主智能体模型与对话主模型一致（${s.modelId}），不可单独切换；要换主模型先切对话模型`
+        : '还没选对话主模型：先在输入框下方选模型，主智能体自动跟随');
+      return;
+    }
     // 0.4.78 Avery：每模型一智能体，模型可重复选
     const slots = [...multi.slots] as typeof multi.slots;
     slots[i] = slot;
@@ -28,20 +40,20 @@ export default function MultiPanel() {
     s.setMulti({ ...multi, slots });
     if (slot) {
       s.showNotice(multi.enabled
-        ? `${ROLES[i]}已换模型，下一次发送按新配置商讨`
+        ? `${ROLES[i]}已换模型，下一次发送按新配置协同`
         : `${ROLES[i]}模型已选好，开启协同后生效`);
     } else {
-      s.showNotice(`${ROLES[i]}模型已清空，这个智能体不再参与商讨`);
+      s.showNotice(`${ROLES[i]}模型已清空，这个智能体不再参与协同`);
     }
   };
   const toggle = () => {
-    if (!multi.enabled && !multi.slots[0]) {
-      s.showNotice('先给主智能体选一个模型，再开启多智能体协同');
+    if (!multi.enabled && !s.modelId) {
+      s.showNotice('先选对话主模型（主智能体自动跟随），再开启多智能体协同');
       return;
     }
     s.setMulti({ ...multi, enabled: !multi.enabled });
     s.showNotice(!multi.enabled
-      ? '多智能体协同已启用：发送消息将走主+副商讨'
+      ? '多智能体协同已启用：发送将走主拆解、三路并行执行、主合并'
       : '多智能体协同已关闭：恢复单模型对话');
   };
 
@@ -56,8 +68,9 @@ export default function MultiPanel() {
         <span className="multi-node">{IconBot}</span>
       </div>
       <p className="mp-intro multi-intro">
-        最多 3 个模型协同：副智能体商讨或分方向推理，主智能体汇总结论，
-        协作方式按任务自动。开启后从输入框发送即走多智能体。
+        最多 3 个模型协同：主智能体拆解任务，主+副三路并行带工具
+        执行各自子任务，主合并校验交付；明确商讨时才走商讨挑刺。
+        开启后从输入框发送即走多智能体。
       </p>
       <div className="multi-summary">
         <span>{multi.enabled ? '协同已开启' : '协同未开启'}</span>
@@ -98,14 +111,18 @@ export default function MultiPanel() {
           <label>
             <span className="multi-agent-badge">{i === 0 ? '主' : `副 ${i}`}</span>
             <span className="multi-agent-name">{role}</span>
-            <span className="multi-agent-desc">{ROLE_DESC[i]}</span>
+            <span className="multi-agent-desc">
+              {i === 0
+                ? '与对话主模型一致，不可单独切换（切对话模型自动跟随）'
+                : ROLE_DESC[i]}</span>
             {multi.slots[i] && (
               <span className="multi-agent-ok ic-inline">{IconCheck} 已配置</span>
             )}
           </label>
           <McSelect
             aria-label={`${role}模型`}
-            value={multi.slots[i]} disabled={s.models.length === 0}
+            value={i === 0 ? (s.modelId ?? '') : multi.slots[i]}
+            disabled={s.models.length === 0 || i === 0}
             onChange={(v) => setSlot(i, v)}
             options={[
               { value: '', label: i === 0 ? '未选（必填）' : '未选（可不配）' },
@@ -121,8 +138,25 @@ export default function MultiPanel() {
         </div>
       ))}
       <div className="mp-field">
+        <label>协作方式</label>
+        <div className="multi-presets" role="radiogroup" aria-label="协作方式">
+          {MODES.map((m) => (
+            <button key={m.v} type="button" role="radio"
+              aria-checked={(multi.mode ?? 'auto') === m.v}
+              className={`chip-btn${(multi.mode ?? 'auto') === m.v ? ' sel' : ''}`}
+              onClick={() => {
+                s.setMulti({ ...multi, mode: m.v });
+                s.showNotice(`协作方式已设为「${m.label}」：${m.desc}`);
+              }}>{m.label}</button>
+          ))}
+        </div>
+        <p className="mp-intro" style={{ marginTop: 6 }}>
+          {MODES.find((m) => m.v === (multi.mode ?? 'auto'))?.desc}
+        </p>
+      </div>
+      <div className="mp-field">
         <label style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline' }}>
-          <span>商讨时长</span>
+          <span>商讨时长（仅商讨方式）</span>
           <span>{multi.durationMin} 分钟</span>
         </label>
         <input
@@ -157,7 +191,7 @@ export default function MultiPanel() {
         </p>
       </div>
       <p className="mp-intro">
-        只配主智能体时直接完成任务；配了副智能体才商讨。
+        只配主智能体时直接完成任务；配了副智能体才分工并行。
         防幻觉、收敛等机制后台默认开启，不用手动管。
         配置保存在本机，改完即时生效。
       </p>

@@ -129,7 +129,7 @@ function persistDrafts() {
           copy.truncated = true;
         }
         return copy;
-      }).filter((a) => a.kind !== 'image' || !!a.dataUrl),
+      }).filter((a) => (a.kind !== 'image' && a.kind !== 'file') || !!a.dataUrl),
     });
     let entries = [...drafts.entries()]
       .filter(([, d]) => d.text || d.attachments.length)
@@ -917,7 +917,7 @@ export default function Composer(p: ComposerProps) {
             inputRef.current = el;
             if (el) { el.style.height = 'auto'; el.style.height = `${Math.min(el.scrollHeight, 144)}px`; }
           }}
-          placeholder="发消息给忆链… 输入 / 查看命令，@ 引用会话/记忆/文件，可粘贴或拖入附件"
+          placeholder="发消息给忆链… 输入 / 查看命令，@ 引用会话/记忆/文件，可粘贴或拖入任意文件附件（zip 等）"
           onChange={(e) => {
             setText(e.target.value);
             setSlashIndex(0);
@@ -1006,7 +1006,6 @@ export default function Composer(p: ComposerProps) {
         />
         <input
           ref={fileInputRef} type="file" multiple hidden
-          accept="image/*,.txt,.md,.markdown,.json,.csv,.log,.xml,.yaml,.yml,.toml,.ini,.html,.css,.js,.mjs,.ts,.tsx,.jsx,.py,.rs,.go,.java,.c,.h,.cpp,.sh,.sql,.vue,.php,.rb"
           onChange={(e) => {
             if (e.target.files) void addFiles(e.target.files);
             e.target.value = '';
@@ -1025,7 +1024,7 @@ export default function Composer(p: ComposerProps) {
           </button>
           <button
             className="chip-btn" id="attachBtn" type="button" disabled={attaching}
-            title="附加文本文件或图片（也可粘贴/拖入）"
+            title="附加任意文件（文本/图片/zip 等，也可粘贴或拖入；文件落工作区给模型用工具处理）"
             onClick={() => fileInputRef.current?.click()}
           >{attaching ? '读取附件中…'
             : `＋ 附件${attachments.length ? ` ${attachments.length}` : ''}`}</button>

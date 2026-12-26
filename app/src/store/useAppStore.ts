@@ -183,6 +183,7 @@ function loadMulti(): MultiConfig {
     slots: [slots[0] ?? '', slots[1] ?? '', slots[2] ?? ''],
     // 旧配置的 rounds（商讨轮数）已废弃、直接忽略；时长缺省 30 分钟
     durationMin: Math.min(120, Math.max(1, Math.trunc(Number(m?.durationMin)) || 30)),
+    mode: m?.mode === 'execute' || m?.mode === 'discuss' ? m.mode : 'auto',
   };
 }
 
@@ -649,7 +650,12 @@ export const useAppStore = create<AppState>()((set, get) => {
       ? lsGet(LS.effort) : 'medium') as EffortLevel,
     accountEmail: lsGet(LS.account),
     panel: null,
-    multi: loadMulti(),
+    multi: (() => {
+      const m = loadMulti();
+      // 主智能体模型与对话主模型一致：旧配置不一致以对话为准
+      return { ...m, slots: [lsGet(LS.model) ?? '', m.slots[1], m.slots[2]] as typeof m.slots,
+        enabled: m.enabled && !!lsGet(LS.model) };
+    })(),
     team: lsJson<TeamState>(LS.team),
     teamDissolved: lsJson<{ dissolved?: boolean }>('memchain-team-dissolved')?.dissolved === true,
     teamTaskSessionIds: lsJson<{ ids?: string[] }>('memchain-team-dissolved')?.ids ?? [],
@@ -743,6 +749,8 @@ export const useAppStore = create<AppState>()((set, get) => {
       if (modelId !== cur) lsSet(LS.model, modelId);
       const multi = get().multi;
       const slots = multi.slots.map((sl) => (sl && models.some((m) => m.id === sl) ? sl : null)) as typeof multi.slots;
+      // 主智能体与对话主模型一致，不一致以对话模型为准
+      slots[0] = modelId ?? '';
       const multiFixed = slots.some((sl, i) => sl !== multi.slots[i]) ? { ...multi, slots, enabled: multi.enabled && !!slots[0] } : multi;
       if (multiFixed !== multi) { lsSet(LS.multi, JSON.stringify(multiFixed)); showNotice('多智能体里有模型已被删除，已清掉失效槽位'); }
       set({ providers, models, modelId, multi: multiFixed });
@@ -754,8 +762,21 @@ export const useAppStore = create<AppState>()((set, get) => {
     },
     setPanel: (panel) => set({ panel }),
     setMulti: (multi) => {
-      lsSet(LS.multi, JSON.stringify(multi));
-      set({ multi });
+      // 主智能体模型与对话主模型一致，不可单独切换：想换
+      // 主模型去切对话模型，这里选其他只提醒不生效
+      const main = get().modelId ?? '';
+      if ((multi.slots[0] ?? '') !== main) {
+        showNotice(main
+          ? `主智能体模型与对话主模型一致（${main}），不可单独切换；要换主模型先切对话模型`
+          : '还没选对话主模型：先在输入框下方选模型，主智能体自动跟随，不可单独切换');
+      }
+      const fixed = {
+        ...multi,
+        slots: [main, multi.slots[1] ?? '', multi.slots[2] ?? ''] as typeof multi.slots,
+        enabled: multi.enabled && !!main,
+      };
+      lsSet(LS.multi, JSON.stringify(fixed));
+      set({ multi: fixed });
     },
     setTeam: (team) => {
       lsSet(LS.team, team ? JSON.stringify(team) : null);
@@ -856,39 +877,48 @@ export const useAppStore = create<AppState>()((set, get) => {
             showNotice(`引用展开失败，按原文发送：${errText(e)}`);
             return [] as MentionBlock[];
           });
-          // 图片附件先存工作区 attachments/（标记带相对路径，
-          // 刷新后回读重显）；存不下不挡发送，标记退回纯文字并明说
+          // 附件先存工作区 attachments/ 再拼消息：图片标记带
+          // 路径刷新回读；任意文件（zip 等）路径给模型用工具
+          // 解压/读；文本附件路径一并进标记。存不下不挡发送，
+          // 标记如实写没存下（模型不会假装能读）。
           const ws = get().health?.workspace;
           if (ws) {
             for (const a of attachments) {
-              if (a.kind !== 'image' || !a.dataUrl) continue;
-              const safe = a.name.replace(/[\\/:*?"<>|]/g, '_');
+              const safe = a.name.replace(/[\\/:*?"<>|]/g, '_') || '附件';
               const rel = `attachments/${Date.now()}-${safe}`;
               try {
-                const saved = await api.writeFileBase64(`${ws}/${rel}`, a.dataUrl);
-                // 旧 core 不认 dataBase64 会写出空文件回 bytes=0，
-                // 不能把假路径写进标记（刷新后是张坏图）
-                if (!saved.bytes) throw new Error('核心版本太旧，不支持图片落盘');
-                a.savedPath = rel;
+                if ((a.kind === 'image' || a.kind === 'file') && a.dataUrl) {
+                  const saved = await api.writeFileBase64(
+                    `${ws}/${rel}`, a.dataUrl);
+                  // 旧 core 不认 dataBase64 会写出空文件回
+                  // bytes=0；任意文件还须字节数与原文件一致，
+                  // 不能把假/残路径写进标记让模型读坏包
+                  if (!saved.bytes) {
+                    throw new Error('核心版本太旧，不支持附件落盘');
+                  }
+                  if (a.kind === 'file' && saved.bytes !== a.size) {
+                    throw new Error(
+                      `落盘字节数对不上（${saved.bytes}/${a.size}）`);
+                  }
+                  a.savedPath = rel;
+                } else if (a.kind === 'text' && a.content != null) {
+                  await api.writeFile(`${ws}/${rel}`, a.content);
+                  a.savedPath = rel;
+                }
               } catch (e) {
-                showNotice(
-                  `图片「${a.name}」没存进工作区（${errText(e)}），本轮照常发给模型，刷新后只剩文字标记`);
+                showNotice(a.kind === 'image'
+                  ? `图片「${a.name}」没存进工作区（${errText(e)}），本轮照常发给模型，刷新后只剩文字标记`
+                  : a.kind === 'file'
+                    ? `文件「${a.name}」没存进工作区（${errText(e)}），模型本轮读不到它，检查权限档后重发`
+                    : `附件「${a.name}」没存进工作区（${errText(e)}），内容已随消息发送`);
               }
             }
+          } else if (attachments.some((a) => a.kind === 'file')) {
+            showNotice('还没读到工作区路径，文件附件本轮没落盘，模型读不到它');
           }
           const sendText = composeStoredText(
             text || '（见附件）', attachments, mentionBlocks);
           const userMeta = '刚刚';
-          // 文本附件另存工作区 attachments/（右栏文件页可见）；存不下不挡发送
-          if (ws) {
-            for (const a of attachments) {
-              if (a.kind !== 'text' || a.content == null) continue;
-              const safe = a.name.replace(/[\\/:*?"<>|]/g, '_');
-              api.writeFile(`${ws}/attachments/${Date.now()}-${safe}`, a.content)
-                .catch((e) => showNotice(
-                  `附件「${a.name}」没存进工作区（${errText(e)}），内容已随消息发送`));
-            }
-          }
 
           // 3) 用户消息上屏 + 落库（extract 读 messages 表，必须先落）
           const userMsg = {
@@ -926,12 +956,15 @@ export const useAppStore = create<AppState>()((set, get) => {
             replyMeta = '多智能体协同';
             patchLocal(sid, (s) => ({
               ...s, messages: [...s.messages,
-                { role: 'assistant', text: '多智能体商讨中…', meta: replyMeta, created: Date.now() }],
+                { role: 'assistant', text: '多智能体分工执行中（主拆解、三路并行、主合并）…', meta: replyMeta, created: Date.now() }],
             }));
             try {
               const m = get().multi;
               const r = await api.runMulti({
-                slots: m.slots.filter(Boolean), task: sendText, durationMin: m.durationMin,
+                slots: [get().modelId ?? m.slots[0], m.slots[1], m.slots[2]]
+                  .filter(Boolean) as string[],
+                task: sendText, durationMin: m.durationMin,
+                mode: m.mode ?? 'auto',
                 signal: abort.signal, domains: get().domains, role: get().role ?? undefined, sessionId: sid,
               });
               reply = [
@@ -942,7 +975,7 @@ export const useAppStore = create<AppState>()((set, get) => {
             } catch (e) {
               if (abort.signal.aborted) {
                 reply = '已停止生成。';
-                showNotice('已停止多智能体商讨');
+                showNotice('已停止多智能体协同');
               } else {
                 reply = `调用失败：${errText(e)}\n消息已保存在本机对话中，修好配置后重新发送即可。`;
                 showNotice('多智能体调用失败，原因已写在回复里');
@@ -1729,7 +1762,15 @@ export const useAppStore = create<AppState>()((set, get) => {
     },
     setModel: (modelId) => {
       lsSet(LS.model, modelId);
-      set({ modelId });
+      // 对话主模型切换 -> 多智能体主智能体同步跟随
+      const multi = get().multi;
+      const fixed = {
+        ...multi,
+        slots: [modelId ?? '', multi.slots[1], multi.slots[2]] as typeof multi.slots,
+        enabled: multi.enabled && !!modelId,
+      };
+      lsSet(LS.multi, JSON.stringify(fixed));
+      set({ modelId, multi: fixed });
     },
     // 推理强度随 chat 发送（low/high 转 reasoning_effort，
     // medium 默认不附加参数，见 api.chatStream）

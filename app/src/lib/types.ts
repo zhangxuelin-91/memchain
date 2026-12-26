@@ -219,6 +219,10 @@ export interface MultiConfig {
   /** 商讨时长（分钟，1–120，默认 30）：商讨按情况进行不按轮数，
    * 到时或各方收敛（无新增分歧）提前停，主智能体汇总 */
   durationMin: number;
+  /** 协作方式：auto=按任务自动（默认分工并行执行，明确商讨才商讨）；
+   *  execute=主拆解后三智能体并行带工具执行再合并；
+   *  discuss=副商讨挑刺、主裁决。旧配置缺省 auto。 */
+  mode?: 'auto' | 'execute' | 'discuss';
 }
 
 /** 团队协作状态（本机保存；房间本身在队长机 sidecar 内存里，重启即失效） */
@@ -239,21 +243,23 @@ export interface TeamState {
 /** 左栏三个入口面板 */
 export type SidePanel = 'team' | 'plugins' | 'multi';
 
-/** 附件（Composer 选择/粘贴/拖拽）：文本类读入 content，图片类读入 dataUrl */
+/** 附件（Composer 选择/粘贴/拖拽）：文本类读入 content，图片类读入
+ *  dataUrl，其余任意文件（zip/docx/exe…）kind=file，dataUrl 存
+ *  base64，发送时落工作区 attachments/ 并把路径给模型用工具处理 */
 export interface Attachment {
   id: string;
   name: string;
   size: number;
   /** 文件修改时间，附件判重用（同名同大小不同文件不误判） */
   mtime?: number;
-  kind: 'text' | 'image';
+  kind: 'text' | 'image' | 'file';
   /** 文本附件正文（截断后），发送时拼进消息并存入工作区 attachments/ */
   content?: string;
   truncated?: boolean;
   /** 图片 data URL，本轮随消息发给模型；发送时另存工作区
    *  attachments/，落库标记带 savedPath，刷新后按路径回读重显 */
   dataUrl?: string;
-  /** 图片已存入工作区的相对路径（attachments/…），发送时填 */
+  /** 已存入工作区的相对路径（attachments/…），发送时填（图片/任意文件/文本） */
   savedPath?: string;
 }
 

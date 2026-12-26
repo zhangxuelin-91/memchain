@@ -37,6 +37,9 @@ pub enum MultiMode {
     Discuss,
     /// 分方向并行：主拆解 → 副并行 → 主汇总。
     Split,
+    /// 分工执行：主拆解 → 主+副全部并行执行各自子任务
+    /// （调用方 caller 带工具环时真跑工具产出）→ 主合并校验。
+    Execute,
 }
 
 impl MultiMode {
@@ -45,6 +48,7 @@ impl MultiMode {
             MultiMode::Single => "single",
             MultiMode::Discuss => "discuss",
             MultiMode::Split => "split",
+            MultiMode::Execute => "execute",
         }
     }
 }
@@ -83,6 +87,31 @@ pub fn plan_multi(slots: &[Option<Slot>], mode: &str) -> (MultiMode, Vec<PlanSte
                 role: String::new(),
             }],
         );
+    }
+    if mode == "execute" {
+        let mut steps = vec![PlanStep {
+            agent: "主智能体".to_string(),
+            phase: "拆解".to_string(),
+            role: String::new(),
+        }];
+        steps.push(PlanStep {
+            agent: "主智能体".to_string(),
+            phase: "并行执行".to_string(),
+            role: String::new(),
+        });
+        for i in 0..subs.len() {
+            steps.push(PlanStep {
+                agent: format!("副智能体 {}", i + 1),
+                phase: "并行执行".to_string(),
+                role: String::new(),
+            });
+        }
+        steps.push(PlanStep {
+            agent: "主智能体".to_string(),
+            phase: "合并校验".to_string(),
+            role: String::new(),
+        });
+        return (MultiMode::Execute, steps);
     }
     if mode == "split" {
         let mut steps = vec![PlanStep {

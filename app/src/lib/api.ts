@@ -1865,6 +1865,8 @@ export interface MultiResult {
  * 到时或各方收敛（无新增分歧）提前停，主智能体汇总。 */
 export async function runMulti(args: {
   slots: string[]; task: string; durationMin: number; signal?: AbortSignal; role?: string; sessionId?: string;
+  /** auto=默认分工并行执行（明确商讨才商讨）；execute/discuss 显式指定 */
+  mode?: 'auto' | 'execute' | 'discuss';
   /** 使用领域：知识库注入多智能体商讨推理链 */
   domains?: string[];
 }): Promise<MultiResult> {
@@ -1881,7 +1883,7 @@ export async function runMulti(args: {
         // 无停止信号时按商讨时长 + 汇总余量自管超时；
         // 带 signal 时停止权归调用方，不叠加计时
         timeoutMs: args.signal ? undefined : durationMin * 60_000 + 300_000,
-        body: JSON.stringify({ slots, task: args.task, durationMin, mode: 'auto', ...(args.domains?.length ? { domains: args.domains } : {}), ...(args.role ? { role: args.role } : {}), ...(args.sessionId ? { sessionId: args.sessionId } : {}) }),
+        body: JSON.stringify({ slots, task: args.task, durationMin, mode: args.mode ?? 'auto', ...(args.domains?.length ? { domains: args.domains } : {}), ...(args.role ? { role: args.role } : {}), ...(args.sessionId ? { sessionId: args.sessionId } : {}) }),
       });
       return { mode: str(d.mode), steps: d.steps ?? [], final: str(d.final) };
   };

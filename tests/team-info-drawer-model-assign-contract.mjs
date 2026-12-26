@@ -32,19 +32,22 @@ ok('右击指派/备注/skill/转让/选模型/接管',
     '为他选模型', '接管他的全部任务'].every((x) => team.includes(x)));
 ok('上帝窗小入口', team.includes('为他选模型')
   && team.includes('指派任务') && team.includes('接管控制'));
-// 接管：在线二次确认、不再不抢活挡死、批量跳过连带、通知
-ok('接管在线确认', team.includes('他还在线，确认接管全部？')
-  && team.includes('takeoverArmed'));
+// 接管：在线请求-同意握手（对方弹窗同意/拒绝）、离线直接
+// 接管、批量跳过连带、通知
+ok('接管在线握手', team.includes('队长请求接管你的任务')
+  && team.includes("pushEvent('takeover-request'")
+  && team.includes("pushEvent('takeover-response'"));
 ok('无不抢活挡死', !team.includes('还在线，不抢活')
   && !sidebar.includes('接管中止，不抢活'));
 ok('批量接管汇总+聊天通知', team.includes('takeoverMember')
   && team.includes('已通知对方') && team.includes('skipped'));
 ok('接管定向通知队员', team.includes('fromMemberId')
   && team.includes('队长已接管你的任务'));
-ok('左栏接管在线确认', sidebar.includes('他还在线，确认接管？'));
+ok('左栏接管在线握手', sidebar.includes('takeover-request')
+  && sidebar.includes('请求接管任务'));
 // 选模型：后端队长专属 + profile 上报 + 本地应用
 ok('core 队长专属', rust.includes('"model-assign"')
-  && rust.includes('CAPTAIN_KINDS: [&str; 13]'));
+  && rust.includes('CAPTAIN_KINDS: [&str; 14]'));
 ok('rooms 剪枝 model-assign', rooms.includes('\\"model-assign\\"'));
 ok('core 入口测试', core.includes('远程 model-assign 拒'));
 ok('profile 上报可用模型', team.includes('availableModels: localAvailableModels()')

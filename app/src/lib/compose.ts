@@ -5,6 +5,7 @@ import { MENTION_PREFIX, type Attachment, type MentionItem } from './types';
 export const ATTACH_TEXT_MAX = 200_000;   // 单个文本附件读入上限（字符）
 export const ATTACH_IMAGE_MAX = 4_000_000; // 图片 data URL 上限（字节，约）
 export const ATTACH_COUNT_MAX = 6;
+export const ATTACH_FILE_MAX = 20_000_000; // 任意文件附件上限（与 core 落盘上限一致）
 
 const TEXT_EXT = new Set([
   'txt', 'md', 'markdown', 'json', 'csv', 'tsv', 'log', 'xml', 'yaml', 'yml',
@@ -14,40 +15,67 @@ const TEXT_EXT = new Set([
   'dart', 'lua', 'pl', 'r', 'env', 'gitignore', 'dockerfile',
 ]);
 
-export function attachmentKind(file: File): 'text' | 'image' | null {
+export function attachmentKind(file: File): 'text' | 'image' | 'file' {
   if (file.type.startsWith('image/')) return 'image';
   if (file.type.startsWith('text/') || file.type === 'application/json'
     || file.type === 'application/xml') return 'text';
   const ext = file.name.split('.').pop()?.toLowerCase() ?? '';
   if (TEXT_EXT.has(ext) || !file.name.includes('.')) return 'text';
-  return null;
+  // zip/docx/pdf/exe 等任意文件：落工作区给路径，模型用工具处理
+  return 'file';
 }
+
+const readAsDataUrl = (file: File): Promise<string> =>
+  new Promise((resolve, reject) => {
+    const r = new FileReader();
+    r.onload = () => resolve(String(r.result));
+    r.onerror = () => reject(new Error(`附件「${file.name}」没读出来`));
+    r.readAsDataURL(file);
+  });
 
 let attSeq = 0;
 /** 读一个附件文件；不支持/超限抛中文原因（界面原样提示，不假装已附加） */
 export async function readAttachment(file: File): Promise<Attachment> {
   const kind = attachmentKind(file);
-  if (!kind) {
-    throw new Error(`「${file.name}」暂不支持：附件只支持文本类文件与图片`);
-  }
   const id = `att-${Date.now().toString(36)}-${attSeq++}`;
-  if (kind === 'image') {
-    if (file.size > ATTACH_IMAGE_MAX) {
-      throw new Error(`图片「${file.name}」超过 4MB，先压缩再附加`);
+  if (kind === 'image' && file.size > ATTACH_IMAGE_MAX) {
+    // 大图不拒绝：按任意文件落工作区给路径（不走多模态直发）
+    if (file.size > ATTACH_FILE_MAX) {
+      throw new Error(
+        `文件「${file.name}」${fmtSize(file.size)} 超过附件上限 20MB，先压缩或拆分再附加`);
     }
-    const dataUrl = await new Promise<string>((resolve, reject) => {
-      const r = new FileReader();
-      r.onload = () => resolve(String(r.result));
-      r.onerror = () => reject(new Error(`图片「${file.name}」没读出来`));
-      r.readAsDataURL(file);
-    });
+    const dataUrl = await readAsDataUrl(file);
+    return {
+      id, name: file.name, size: file.size, mtime: file.lastModified,
+      kind: 'file', dataUrl,
+    };
+  }
+  if (kind === 'image') {
+    const dataUrl = await readAsDataUrl(file);
+    return { id, name: file.name, size: file.size, mtime: file.lastModified, kind, dataUrl };
+  }
+  if (kind === 'file') {
+    if (file.size > ATTACH_FILE_MAX) {
+      throw new Error(
+        `文件「${file.name}」${fmtSize(file.size)} 超过附件上限 20MB，先压缩或拆分再附加`);
+    }
+    const dataUrl = await readAsDataUrl(file);
     return { id, name: file.name, size: file.size, mtime: file.lastModified, kind, dataUrl };
   }
   // 只读上限附近字节：几百 MB 文本文件不全量进内存再截断。
   // 按字节多读 4 倍给多字节字符留量，字符口径仍卡 ATTACH_TEXT_MAX
   const raw = await file.slice(0, ATTACH_TEXT_MAX * 4).text();
   if (raw.includes('\0')) {
-    throw new Error(`「${file.name}」像是二进制文件，附件只支持文本类文件与图片`);
+    // 扩展名像文本但实为二进制：按任意文件落工作区，不拒绝
+    if (file.size > ATTACH_FILE_MAX) {
+      throw new Error(
+        `文件「${file.name}」${fmtSize(file.size)} 超过附件上限 20MB，先压缩或拆分再附加`);
+    }
+    const dataUrl = await readAsDataUrl(file);
+    return {
+      id, name: file.name, size: file.size, mtime: file.lastModified,
+      kind: 'file', dataUrl,
+    };
   }
   const truncated = raw.length > ATTACH_TEXT_MAX
     || file.size > ATTACH_TEXT_MAX * 4;
@@ -111,13 +139,25 @@ export function composeStoredText(
       parts.push(a.savedPath
         ? `【图片附件：${a.name}（${fmtSize(a.size)}）· ${a.savedPath}】`
         : `【图片附件：${a.name}（${fmtSize(a.size)}）】`);
+    } else if (a.kind === 'file') {
+      // 任意文件附件：正文不进消息（二进制），落工作区路径给
+      // 模型，压缩包用 extract_archive 解、普通文件 read_file/
+      // run_command 处理；没存下如实明说，不假装模型能读
+      parts.push(a.savedPath
+        ? `【附件：${a.name}（${fmtSize(a.size)} · ${a.savedPath}）】\n`
+          + `文件已落工作区，路径 ${a.savedPath}。需要内容时先用工具处理：`
+          + '压缩包（zip/tar/tgz）用 extract_archive 解压后读解出文件，'
+          + '文本/代码用 read_file，二进制用 run_command 剖析，不要声称读不了附件。'
+        : `【附件：${a.name}（${fmtSize(a.size)}）】\n`
+          + '（这个文件没能存进工作区，模型本轮读不到它的内容；'
+          + '请如实说明，并请用户检查权限档/工作区后重新发送。）');
     } else {
       // 围栏比正文里最长反引号串再长一截，避免提前闭合
       const longest = Math.max(0, ...[...(a.content ?? '')
         .matchAll(/`+/g)].map((m) => m[0].length));
       const fence = '`'.repeat(Math.max(3, longest + 1));
       parts.push(
-        `【附件：${a.name}（${fmtSize(a.size)}${a.truncated ? '，已截断到 200K 字符' : ''}）】\n`
+        `【附件：${a.name}（${fmtSize(a.size)}${a.truncated ? '，已截断到 200K 字符' : ''}${a.savedPath ? ` · ${a.savedPath}` : ''}）】\n`
         + `${fence}\n${a.content ?? ''}\n${fence}`,
       );
     }

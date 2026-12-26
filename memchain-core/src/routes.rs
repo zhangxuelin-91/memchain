@@ -3518,7 +3518,7 @@ pub(crate) fn handle_chat_send(req: &Json, emit: &mut dyn FnMut(Json)) -> Json {
         };
         if let Some(sb) = &sandbox {
             messages.insert(0, ChatMessage::new("system", format!(
-                "【本机工具】你运行在用户电脑上，可用 list_dir/read_file/write_file/run_command/http_request/env_check 真读本机文件、管理电脑、访问授权目标。【CTF 工作流】先 recon 摸清目标/附件，再分类 web/crypto/pwn/reverse/forensics/misc，写脚本验证假设，证据优先、绝不编造 flag，拿到后按题目 flag 格式校验并给出复现步骤。工具缺失先 env_check，明示安装命令不假装可用。只打比赛/授权目标，不要声称读不了本机文件。工作区：{}；当前权限档：{}（view 仅可查看、workspace 限工作区内修改、full 完全权限），越界会被拒绝并回错误，按错误调整或请用户切权限档。用户上传的附件：【附件：】块内已含正文；【图片附件：…· 路径】的路径可用 read_file/list_dir 核对。需要文件内容时先调用工具再回答。",
+                "【本机工具】你运行在用户电脑上，可用 list_dir/read_file/write_file/run_command/http_request/env_check/extract_archive 真读本机文件、管理电脑、访问授权目标。【CTF 工作流】先 recon 摸清目标/附件，再分类 web/crypto/pwn/reverse/forensics/misc，写脚本验证假设，证据优先、绝不编造 flag，拿到后按题目 flag 格式校验并给出复现步骤。先 env_check 看工具清单，优先用专用工具（Web:nmap/ffuf/sqlmap，二进制:file/checksec/strings/readelf/gdb/pwntools，逆向:ghidra/r2/jadx/apktool，取证:binwalk/exiftool/tshark/foremost，密码:hashcat/john）不要手搓解析器/扫描器；工具缺失明示安装命令、经用户同意可 run_command 安装，装不上才脚本兜底并说明，不假装可用。只打比赛/授权目标，不要声称读不了本机文件。工作区：{}；当前权限档：{}（view 仅可查看、workspace 限工作区内修改、full 完全权限），越界会被拒绝并回错误，按错误调整或请用户切权限档。用户上传的附件：【附件：】块内已含正文；【图片附件：…· 路径】的路径可用 read_file/list_dir 核对；【附件：…· attachments/路径】是任意文件附件（zip 等），已落工作区，压缩包先 extract_archive 解压再读，普通文件用 read_file/run_command 处理，不要声称读不了附件。需要文件内容时先调用工具再回答。",
                 strip_verbatim_str(&ctx.workspace), chat_perm_mode)));
             let mut tools = builtin_tools();
             if let Some(r) = &registry {
@@ -3662,7 +3662,7 @@ pub(crate) fn handle_chat_send(req: &Json, emit: &mut dyn FnMut(Json)) -> Json {
 /// CTF 解题方法论注入块（playbook 提炼）：0.4.91 起无手动
 /// 开关，题目相关自动判定命中才注入。工作流、工具优先、
 /// 证据校验、速度/token 纪律、多智能体与局域网协同口径。
-const CTF_METHOD_BLOCK: &str = "【CTF 解题方法论·自动注入】只打比赛/授权目标，唯一目标是最短回路拿到并验证 flag，不做漂亮工程。60秒分诊：Web先看响应原文/头/注释/JS/robots/OpenAPI/源码泄露(.phps,/source,备份)，入口不止登录框，注册/找回/排序/导出/上传/回调/JSON键/Cookie/JWT/序列化token都查；Pwn先file/checksec/strings/协议，记canary/PIE/libc/seccomp/对齐/输出通道；Reverse先找壳/overlay/VM，盯输入/校验/成功分支/常量表，不先读全逻辑；Misc先找承载数据的结构信道(文件尾/QR/嵌套包/EXIF/PDF结构/协议流量)，一次只验一个信道。证据账本四栏随做随写：已确认事实(带状态码/长度/哈希/偏移/输出)、已否定假设及原因、下一步最小实验(只改一个变量)、时间盒(单路10-15分钟无新信号换入口→数据源→验证方式→利用原语)。五硬规矩：先做oracle能区分成败再扩大(布尔/时间/长度/截图字节基线)；先局部后全局不一次塞满payload；先验flag来源再提交(环境变量/flag文件/题面可能是诱饵，中间口令与候选flag分开记)；先记录PID/端口/路径再清理，实例重建先读/proc/1/cmdline与启动脚本；报错先确认是谁返回的。过滤是字符串逃逸靠语义：分清过滤层(字符还是语义、哪一层解码)，试等价构造(注释符/Tab/拼接/变量子串/编码/多参数拼回)。本地通远端断先查环境差异：libc/loader、栈对齐(win+5)、seccomp(execve不通转ORW)、TLS/SNI、输入换行、连接生命周期、stdout是否关闭。算法题逐字节对齐变换(截断/模运算/字节序/填充)，不把标准算法当题目算法，先用原程序做输入输出oracle。工具优先：env_check先行，缺失明示安装命令；最小脚本验证，失败改一处。速度/token：少废话直给结论与下一步，长输出摘要落文件后grep/head定向取，不重复同命令。协同：多智能体主裁决副挑错并行试假设；局域网组队共享已确认事实/已排除假设/flag证据简短结论。交付：证据链入口→原语→执行/泄露→flag来源→字符串，独立路径二次验证，去空白核格式；拿不到报事实与卡点，绝不编flag。";
+const CTF_METHOD_BLOCK: &str = "【CTF 解题方法论·自动注入】只打比赛/授权目标，唯一目标是最短回路拿到并验证 flag，不做漂亮工程。60秒分诊：Web先看响应原文/头/注释/JS/robots/OpenAPI/源码泄露(.phps,/source,备份)，入口不止登录框，注册/找回/排序/导出/上传/回调/JSON键/Cookie/JWT/序列化token都查；Pwn先file/checksec/strings/协议，记canary/PIE/libc/seccomp/对齐/输出通道；Reverse先找壳/overlay/VM，盯输入/校验/成功分支/常量表，不先读全逻辑；Misc先找承载数据的结构信道(文件尾/QR/嵌套包/EXIF/PDF结构/协议流量)，一次只验一个信道。证据账本四栏随做随写：已确认事实(带状态码/长度/哈希/偏移/输出)、已否定假设及原因、下一步最小实验(只改一个变量)、时间盒(单路10-15分钟无新信号换入口→数据源→验证方式→利用原语)。五硬规矩：先做oracle能区分成败再扩大(布尔/时间/长度/截图字节基线)；先局部后全局不一次塞满payload；先验flag来源再提交(环境变量/flag文件/题面可能是诱饵，中间口令与候选flag分开记)；先记录PID/端口/路径再清理，实例重建先读/proc/1/cmdline与启动脚本；报错先确认是谁返回的。过滤是字符串逃逸靠语义：分清过滤层(字符还是语义、哪一层解码)，试等价构造(注释符/Tab/拼接/变量子串/编码/多参数拼回)。本地通远端断先查环境差异：libc/loader、栈对齐(win+5)、seccomp(execve不通转ORW)、TLS/SNI、输入换行、连接生命周期、stdout是否关闭。算法题逐字节对齐变换(截断/模运算/字节序/填充)，不把标准算法当题目算法，先用原程序做输入输出oracle。工具优先：env_check先行，缺失明示安装命令；最小脚本验证，失败改一处。速度/token：少废话直给结论与下一步，长输出摘要落文件后grep/head定向取，不重复同命令。协同：多智能体主裁决副挑错并行试假设；局域网组队共享已确认事实/已排除假设/flag证据简短结论。举一反三：认原语不认题型，卡住时把问题抽象成原语（谁信任谁、哪层解析不一致、状态哪里非原子）跨类找同构打法，改一个约束（保护开关、过滤、oracle 有无）重推备用路线，弱原语两两组合成链，工具按侦察→验证→求解→利用分段串联。交付：证据链入口→原语→执行/泄露→flag来源→字符串，独立路径二次验证，去空白核格式；拿不到报事实与卡点，绝不编flag。";
 
 /// 0.4.89 工具结果 token 效率：重复结果只回注一次；
 /// 超过 8000 字的结果全文落工作区 .memchain/tool-outputs/，
@@ -3719,13 +3719,17 @@ fn builtin_tools() -> Vec<serde_json::Value> {
                 "body":{"type":"string","description":"请求体，可选"},
                 "timeout_ms":{"type":"integer","description":"超时毫秒，上限30000"}}),
             vec!["url"]),
-        f("env_check", "自检本机 CTF 工具链是否可用，缺失给出安装命令",
+        f("env_check", "自检本机 CTF 工具/环境清单（通用/Web/Pwn二进制/Reverse/Crypto/Forensics/网络/Python库分组），缺失逐个给安装命令；做 CTF/二进制分析/取证前先调它，优先用清单里的专用工具，不要手搓解析器",
             serde_json::json!({}), vec![]),
+        f("extract_archive", "解压压缩包附件（zip/tar/tar.gz/tgz/gz）到工作区目录，返回解出文件清单；附件 savedPath 是压缩包时先用它解压再读内容，按权限档把关（view 拒绝）",
+            serde_json::json!({"path":{"type":"string","description":"压缩包路径（附件 savedPath 或工作区相对路径）"},
+                "dest":{"type":"string","description":"解压目标目录，可选，缺省 attachments/extracted/<包名>"}}),
+            vec!["path"]),
     ]
 }
 
 fn is_builtin_tool(name: &str) -> bool {
-    matches!(name, "list_dir" | "read_file" | "write_file" | "run_command" | "http_request" | "env_check")
+    matches!(name, "list_dir" | "read_file" | "write_file" | "run_command" | "http_request" | "env_check" | "extract_archive")
 }
 
 fn execute_builtin_tool(
@@ -3823,44 +3827,353 @@ fn execute_builtin_tool(
             }
         }
         "env_check" => {
-            // 0.4.90 环境自检扩展：逐工具可用性+缺失安装指引
-            // （Windows winget / Linux 包管理器 / pip），不假装可用。
-            let tools: &[(&str, &str)] = &[
-                ("python3", "winget install Python.Python.3.12"), ("python", "winget install Python.Python.3.12"),
-                ("pip", "python -m ensurepip"), ("node", "winget install OpenJS.NodeJS"),
-                ("nmap", "winget install Insecure.Nmap"), ("sqlmap", "pip install sqlmap"),
-                ("ghidra", "winget install NationalSecurityAgency.Ghidra"), ("gdb", "winget install GNU.GDB 或 WSL apt install gdb"),
-                ("r2", "winget install radareorg.radare2"), ("binwalk", "pip install binwalk"),
-                ("exiftool", "winget install OliverBetz.ExifTool"), ("tshark", "winget install WiresharkFoundation.Wireshark"),
-                ("john", "WSL apt install john"), ("hashcat", "winget install hashcat.hashcat"),
-                ("curl", "系统自带或 winget install cURL.cURL"), ("openssl", "winget install ShiningLight.OpenSSL"),
-                ("socat", "WSL apt install socat"), ("nc", "WSL apt install netcat-openbsd"),
-                ("checksec", "pip install checksec.py"), ("strings", "WSL apt install binutils"),
-                ("file", "WSL apt install file"), ("unzip", "WSL apt install unzip"),
-                ("java", "winget install Microsoft.OpenJDK.21"), ("php", "winget install PHP.PHP"),
-                ("docker", "winget install Docker.DockerDesktop"), ("wsl", "wsl --install"),
+            // CTF 工具/环境清单：按领域分组批量探测（一次
+            // shell 探全部命令、一次 python 探全部模块，不逐
+            // 工具起进程），缺失逐个给安装命令，不假装可用。
+            // AI 调用说明随清单一起回：优先专用工具不手搓。
+            let groups: &[(&str, &[(&str, &str)])] = &[
+                ("通用/附件", &[
+                    ("python3", "winget install Python.Python.3.12"),
+                    ("python", "winget install Python.Python.3.12"),
+                    ("pip", "python -m ensurepip"),
+                    ("node", "winget install OpenJS.NodeJS"),
+                    ("git", "winget install Git.Git"),
+                    ("curl", "系统自带或 winget install cURL.cURL"),
+                    ("wget", "winget install JernejSimoncic.Wget 或 WSL apt install wget"),
+                    ("openssl", "winget install ShiningLight.OpenSSL"),
+                    ("7z", "winget install 7zip.7zip"),
+                    ("unzip", "WSL apt install unzip（Windows 可用 7z 代替）"),
+                    ("tar", "系统自带（Windows 10+ tar.exe）"),
+                    ("file", "WSL apt install file"),
+                    ("strings", "WSL apt install binutils"),
+                    ("xxd", "WSL apt install xxd"),
+                    ("jq", "winget install jqlang.jq"),
+                    ("rg", "winget install BurntSushi.ripgrep.MSVC"),
+                    ("docker", "winget install Docker.DockerDesktop"),
+                    ("wsl", "wsl --install"),
+                ]),
+                ("Web", &[
+                    ("nmap", "winget install Insecure.Nmap"),
+                    ("sqlmap", "pip install sqlmap"),
+                    ("ffuf", "winget install ffuf.ffuf 或 go install github.com/ffuf/ffuf/v2@latest"),
+                    ("gobuster", "go install github.com/OJ/gobuster/v3@latest 或 WSL apt install gobuster"),
+                    ("dirsearch", "pip install dirsearch"),
+                    ("nikto", "WSL apt install nikto"),
+                    ("hydra", "WSL apt install hydra"),
+                    ("nuclei", "go install github.com/projectdiscovery/nuclei/v3/cmd/nuclei@latest"),
+                    ("httpx", "go install github.com/projectdiscovery/httpx/cmd/httpx@latest"),
+                    ("php", "winget install PHP.PHP"),
+                    ("java", "winget install Microsoft.OpenJDK.21"),
+                ]),
+                ("Pwn/二进制", &[
+                    ("gdb", "WSL apt install gdb（Windows 调试用 x64dbg）"),
+                    ("checksec", "pip install checksec.py"),
+                    ("ROPgadget", "pip install ROPgadget"),
+                    ("ropper", "pip install ropper"),
+                    ("one_gadget", "gem install one_gadget（需 ruby，WSL 推荐）"),
+                    ("patchelf", "WSL apt install patchelf"),
+                    ("objdump", "WSL apt install binutils"),
+                    ("readelf", "WSL apt install binutils"),
+                    ("nm", "WSL apt install binutils"),
+                    ("ltrace", "WSL apt install ltrace"),
+                    ("strace", "WSL apt install strace"),
+                    ("qemu-x86_64", "WSL apt install qemu-user"),
+                    ("qemu-aarch64", "WSL apt install qemu-user"),
+                    ("upx", "winget install UPX.UPX 或 WSL apt install upx-ucl"),
+                    ("r2", "winget install radareorg.radare2"),
+                    ("ghidra", "winget install NationalSecurityAgency.Ghidra"),
+                ]),
+                ("Reverse/移动", &[
+                    ("jadx", "winget install skylot.jadx"),
+                    ("apktool", "winget install iBotPeaches.Apktool 或官网下载 jar"),
+                    ("frida", "pip install frida-tools"),
+                    ("dotnet", "winget install Microsoft.DotNet.SDK.8"),
+                    ("ilspycmd", "dotnet tool install -g ilspycmd"),
+                ]),
+                ("Crypto", &[
+                    ("hashcat", "winget install hashcat.hashcat"),
+                    ("john", "WSL apt install john"),
+                    ("hashid", "pip install hashid"),
+                    ("gp", "WSL apt install pari-gp"),
+                    ("sage", "WSL apt install sagemath（体积大，按需装）"),
+                    ("yafu", "官网下载或 WSL 编译（大数分解）"),
+                ]),
+                ("Forensics/Misc", &[
+                    ("binwalk", "pip install binwalk"),
+                    ("foremost", "WSL apt install foremost"),
+                    ("exiftool", "winget install OliverBetz.ExifTool"),
+                    ("tshark", "winget install WiresharkFoundation.Wireshark"),
+                    ("vol", "pip install volatility3（命令 vol）"),
+                    ("steghide", "WSL apt install steghide"),
+                    ("zsteg", "gem install zsteg（需 ruby）"),
+                    ("pngcheck", "WSL apt install pngcheck"),
+                    ("ffmpeg", "winget install Gyan.FFmpeg"),
+                    ("convert", "winget install ImageMagick.ImageMagick"),
+                    ("zbarimg", "WSL apt install zbar-tools"),
+                    ("pdftotext", "winget install oschwartz10612.Poppler 或 WSL apt install poppler-utils"),
+                    ("olevba", "pip install oletools"),
+                ]),
+                ("网络", &[
+                    ("socat", "WSL apt install socat"),
+                    ("nc", "WSL apt install netcat-openbsd"),
+                    ("ncat", "随 nmap 安装（winget install Insecure.Nmap）"),
+                    ("tcpdump", "WSL apt install tcpdump"),
+                    ("ssh", "系统自带 OpenSSH 客户端"),
+                ]),
             ];
-            let mut lines = Vec::new();
-            for (tool, hint) in tools {
-                let ok = sb.exec(&format!("command -v {tool} || where {tool}"), None,
-                    Some(std::time::Duration::from_millis(3000)))
-                    .map(|o| o.code == Some(0)).unwrap_or(false);
-                lines.push(if ok { format!("{tool}: 可用") }
-                    else { format!("{tool}: 缺失，安装: {hint}") });
+            let all_tools: Vec<&str> = groups
+                .iter()
+                .flat_map(|(_, ts)| ts.iter().map(|(n, _)| *n))
+                .collect();
+            // 一次批量探测：unix 用 command -v 循环，Windows
+            // 用 where 循环；输出 OK/MISS 标记逐行回收
+            #[cfg(windows)]
+            let probe = format!(
+                "for %t in ({}) do @where %t >nul 2>nul && echo OK %t || echo MISS %t",
+                all_tools.join(" ")
+            );
+            #[cfg(not(windows))]
+            let probe = format!(
+                "for t in {}; do command -v $t >/dev/null 2>&1 && echo \"OK $t\" || echo \"MISS $t\"; done",
+                all_tools.join(" ")
+            );
+            let probe_out = sb
+                .exec(&probe, None, Some(std::time::Duration::from_millis(15_000)))
+                .map(|o| o.stdout)
+                .unwrap_or_default();
+            let available: std::collections::HashSet<&str> = probe_out
+                .lines()
+                .filter_map(|l| l.trim().strip_prefix("OK "))
+                .collect();
+            let mut lines = vec![
+                "【CTF 工具/环境清单】优先用专用工具，不要手搓解析器/扫描器：Web 先 nmap/ffuf/sqlmap，二进制先 file/checksec/strings/readelf 再 gdb/pwntools，逆向 ghidra/r2/jadx/apktool，取证 binwalk/exiftool/tshark/foremost/vol，密码 hashcat/john，附件压缩包先 extract_archive。工具缺失时先把下面安装命令给用户、经同意可用 run_command 安装（pip/winget），装不上才写脚本兜底并说明。".to_string(),
+            ];
+            for (group, tools) in groups {
+                lines.push(format!("— {group} —"));
+                for (tool, hint) in *tools {
+                    if available.contains(tool) {
+                        lines.push(format!("{tool}: 可用"));
+                    } else {
+                        lines.push(format!("{tool}: 缺失，安装: {hint}"));
+                    }
+                }
             }
-            for (modname, pkg) in [("pwn","pwntools"),("z3","z3-solver"),("Crypto","pycryptodome"),
-                ("requests","requests"),("sympy","sympy"),("gmpy2","gmpy2"),("angr","angr"),("PIL","Pillow")] {
-                let ok = sb.exec(&format!("python3 -c \"import {modname}\" || python -c \"import {modname}\""),
-                    None, Some(std::time::Duration::from_millis(8000)))
-                    .map(|o| o.code == Some(0)).unwrap_or(false);
-                lines.push(if ok { format!("python {pkg}: 可用") }
-                    else { format!("python {pkg}: 缺失，安装: pip install {pkg}") });
+            // python 模块一次探完
+            let modules: &[(&str, &str)] = &[
+                ("pwn", "pwntools"), ("z3", "z3-solver"),
+                ("Crypto", "pycryptodome"), ("requests", "requests"),
+                ("sympy", "sympy"), ("gmpy2", "gmpy2"),
+                ("angr", "angr"), ("PIL", "Pillow"),
+                ("capstone", "capstone"), ("keystone", "keystone-engine"),
+                ("unicorn", "unicorn"), ("frida", "frida"),
+                ("scapy", "scapy"), ("impacket", "impacket"),
+                ("oletools", "oletools"), ("volatility3", "volatility3"),
+            ];
+            let py_probe = format!(
+                "import importlib.util as u; mods={:?}; print('\\n'.join(('OK ' if u.find_spec(m) else 'MISS ')+m for m in mods))",
+                modules.iter().map(|(m, _)| *m).collect::<Vec<_>>()
+            );
+            let py_out = sb
+                .exec(
+                    &format!(
+                        "python3 -c \"{py_probe}\" || python -c \"{py_probe}\""
+                    ),
+                    None,
+                    Some(std::time::Duration::from_millis(15_000)),
+                )
+                .map(|o| o.stdout)
+                .unwrap_or_default();
+            let py_ok: std::collections::HashSet<&str> = py_out
+                .lines()
+                .filter_map(|l| l.trim().strip_prefix("OK "))
+                .collect();
+            lines.push("— Python 库 —".to_string());
+            for (modname, pkg) in modules {
+                if py_ok.contains(modname) {
+                    lines.push(format!("python {pkg}: 可用"));
+                } else {
+                    lines.push(format!(
+                        "python {pkg}: 缺失，安装: pip install {pkg}"
+                    ));
+                }
             }
-            lines.push("一键装齐 python 库: pip install pwntools z3-solver pycryptodome requests sympy gmpy2 Pillow sqlmap checksec.py".into());
-            lines.push("内置脚本库用法: 无需预装模板，解题时用 write_file 把最小脚本写进工作区 .memchain/scripts/ 再 run_command 执行，脚本留档可复现；常用骨架: pwntools remote/process、requests 会话、z3 约束、Crypto 解密、angr 符号执行，按题现写现验。".into());
-            (lines.join("\n"), false)
+            lines.push("一键装齐常用 python 库: pip install pwntools z3-solver pycryptodome requests sympy gmpy2 Pillow capstone keystone-engine unicorn sqlmap checksec.py ROPgadget ropper binwalk oletools".into());
+            lines.push("脚本兜底用法: 专用工具缺失且装不上时，用 write_file 把最小脚本写进工作区 .memchain/scripts/ 再 run_command 执行，脚本留档可复现；常用骨架 pwntools remote/process、requests 会话、z3 约束、Crypto 解密、angr 符号执行，按题现写现验。".into());
+            (cap(lines.join("\n")), false)
+        }
+        "extract_archive" => {
+            let path = get("path");
+            if path.is_empty() {
+                return ("缺 path：给压缩包路径（附件 savedPath）".into(), true);
+            }
+            let dest = {
+                let d = get("dest");
+                if !d.is_empty() { d } else {
+                    let stem = Path::new(&path).file_stem()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "archive".into());
+                    // .tar.gz 的 file_stem 只剥 .gz，再剥一层 .tar
+                    let stem = stem.strip_suffix(".tar").unwrap_or(&stem).to_string();
+                    format!("attachments/extracted/{stem}")
+                }
+            };
+            match memchain_core::archive::extract_archive(
+                sb, Path::new(&path), Path::new(&dest)) {
+                Ok(r) => {
+                    let list = r.files.iter()
+                        .map(|(n, sz)| format!("{n}（{sz} 字节）"))
+                        .collect::<Vec<_>>().join("\n");
+                    (cap(format!(
+                        "已解压到 {}，共 {} 个文件、{} 字节：\n{list}\n用 list_dir/read_file 读解出的文件。",
+                        strip_verbatim_str(&r.dest.to_string_lossy()),
+                        r.files.len(), r.total_bytes)), false)
+                }
+                Err(e) => (format!("解压失败：{e}"), true),
+            }
         }
         _ => (format!("未知内置工具 {name}"), true),
+    }
+}
+
+/// 多智能体工具环 caller：与单聊同一套内置工具+沙箱口径，
+/// 每位智能体（主/副）调用时独立跑工具环（并行线程各自
+/// 一份 seen 集）；提供商不支持 function calling 且尚未
+/// 执行任何工具时回退纯文本调用，不假装工具可用。
+struct MultiToolCaller {
+    configs: HashMap<String, ProviderConfig>,
+    clients: Mutex<HashMap<String, OpenAiClient>>,
+    sandbox: Option<Sandbox>,
+    perm: String,
+}
+
+impl MultiToolCaller {
+    fn new(
+        configs: Vec<ProviderConfig>,
+        sandbox: Option<Sandbox>,
+        perm: String,
+    ) -> Self {
+        Self {
+            configs: configs
+                .into_iter()
+                .map(|c| (c.provider_id.clone(), c))
+                .collect(),
+            clients: Mutex::new(HashMap::new()),
+            sandbox,
+            perm,
+        }
+    }
+
+    fn client_for(&self, provider_id: &str) -> Result<OpenAiClient, String> {
+        if let Some(c) = self.clients.lock().unwrap().get(provider_id) {
+            return Ok(c.clone());
+        }
+        let cfg = self.configs.get(provider_id).ok_or_else(|| {
+            format!("提供商 {provider_id} 未配置：先到设置 → 模型添加")
+        })?;
+        let client = OpenAiClient::new(cfg).map_err(|e| e.to_string())?;
+        self.clients
+            .lock()
+            .unwrap()
+            .insert(provider_id.to_string(), client.clone());
+        Ok(client)
+    }
+}
+
+impl memchain_agent::AgentCaller for MultiToolCaller {
+    fn call(
+        &self,
+        slot: &memchain_agent::Slot,
+        system: &str,
+        user: &str,
+    ) -> Result<String, String> {
+        let client = self.client_for(&slot.provider_id)?;
+        let opts = ChatOptions::default();
+        // 拆解步只输出清单，不挂工具免得主智能体先自己干完
+        let want_tools = self.sandbox.is_some()
+            && !system.contains("只输出子任务列表");
+        if !want_tools {
+            let messages =
+                vec![ChatMessage::system(system), ChatMessage::user(user)];
+            return client
+                .chat_complete(&slot.model, &messages, &opts)
+                .map(|c| c.text)
+                .map_err(|e| e.to_string());
+        }
+        let sb = self.sandbox.as_ref().expect("want_tools 已查沙箱");
+        let tool_system = format!(
+            "{system}\n【本机工具】你运行在用户电脑上，可用 list_dir/read_file/write_file/run_command/http_request/env_check/extract_archive 真读本机文件、解压附件压缩包、管理电脑。工作区：{}；当前权限档：{}（view 仅可查看、workspace 限工作区内修改、full 完全权限），越界会被拒绝并回错误。附件路径在任务文本的【附件：…· 路径】标记里，压缩包先 extract_archive 解压再读。并行分工时只做自己子任务、只写自己负责的文件，避免与同伴冲突。需要文件内容时先调用工具再回答，不要声称读不了本机文件。CTF/二进制/取证类子任务先 env_check，优先专用工具（nmap/sqlmap/gdb/pwntools/ghidra/binwalk/exiftool/hashcat 等）不手搓，缺失给安装命令。",
+            strip_verbatim_str(&sb.workspace().to_string_lossy()),
+            self.perm
+        );
+        let mut messages =
+            vec![ChatMessage::system(tool_system), ChatMessage::user(user)];
+        let tools = builtin_tools();
+        let mut seen: HashSet<u64> = HashSet::new();
+        let mut executed_any = false;
+        // 并行三路各自工具环，轮次上限 12 防单路烧穿
+        for _round in 0..12 {
+            let completion = match client.chat_complete_with_tools(
+                &slot.model,
+                &messages,
+                &opts,
+                &tools,
+            ) {
+                Ok(c) => c,
+                Err(e) => {
+                    if !executed_any {
+                        // 提供商不支持工具：回退纯文本并明说
+                        let plain = vec![
+                            ChatMessage::system(format!(
+                                "{system}\n【本机工具不可用】当前模型/提供商不支持 function calling，本步不能调用本机工具；需要读文件时如实说明，不要编造文件内容。"
+                            )),
+                            ChatMessage::user(user),
+                        ];
+                        return client
+                            .chat_complete(&slot.model, &plain, &opts)
+                            .map(|c| c.text)
+                            .map_err(|e2| e2.to_string());
+                    }
+                    return Err(e.to_string());
+                }
+            };
+            if completion.tool_calls.is_empty() {
+                return Ok(completion.text);
+            }
+            let calls = completion.tool_calls.clone();
+            messages.push(ChatMessage::assistant_tool_calls(
+                completion.text.clone(),
+                &calls,
+            ));
+            for call in &calls {
+                executed_any = true;
+                let (text, is_error) = if is_builtin_tool(&call.name) {
+                    execute_builtin_tool(sb, &call.name, &call.arguments)
+                } else {
+                    (
+                        format!("工具「{}」不在本轮工具列表内，未执行", call.name),
+                        true,
+                    )
+                };
+                let text =
+                    summarize_tool_result(sb, &call.name, text, &mut seen);
+                messages.push(ChatMessage::tool_result(
+                    call.id.clone(),
+                    if is_error {
+                        format!("工具执行出错：{text}")
+                    } else {
+                        text
+                    },
+                ));
+            }
+        }
+        messages.push(ChatMessage::new(
+            "system",
+            "工具调用轮次已达上限（12 轮），不要再调用工具，基于已拿到的工具结果直接给出本步产出；信息不足就如实说明缺什么。",
+        ));
+        client
+            .chat_complete(&slot.model, &messages, &opts)
+            .map(|c| c.text)
+            .map_err(|e| e.to_string())
     }
 }
 
@@ -4004,7 +4317,15 @@ pub(crate) fn handle_multi_send(req: &Json) -> Json {
             }
             format!("{block}{task}\n\n{DELIVER_SPEC}\n\n【多询问用户】需求有歧义且会影响结果时，主智能体结论末尾附 ask 代码块（最多 3 题、每题 2-4 选项，格式同单聊），界面渲染可点按钮；能查证的不要问。")
         };
-        let caller = memchain_agent::DirectoryCaller::new(configs);
+        // 多智能体带工具环：主拆解/三路并行执行/合并校验每步
+        // 都能真用内置工具（读附件、解压、写文件、跑命令），
+        // 沙箱按当前权限档把关；沙箱建不起来退回纯文本商讨，
+        // 不假装工具可用（系统提示不带工具说明）。
+        let (sandbox, perm) = match sandbox_for(store, &ctx.workspace) {
+            Ok((sb, mode)) => (Some(sb), mode),
+            Err(_) => (None, perm_mode(store)),
+        };
+        let caller = MultiToolCaller::new(configs, sandbox, perm);
         match memchain_agent::execute_multi_with_progress(
             &caller,
             &slots,
@@ -4280,10 +4601,13 @@ pub(crate) fn handle_files_write(req: &Json) -> Json {
                 .unwrap_or(data.as_str());
             let bytes = match memchain_model::b64::decode(raw) {
                 Ok(bytes) => bytes,
-                Err(e) => return http_err(403, format!("图片数据损坏：{e}")),
+                Err(e) => return http_err(403, format!("附件数据损坏：{e}")),
             };
-            if bytes.len() > 8_000_000 {
-                return http_err(403, "文件太大，base64 写入上限 8MB");
+            // 附件任意文件（zip 等）落盘上限 20MB：base64 约
+            // 26.7M 字符，仍在 sidecar 请求体 30M 上限内；
+            // 回读上限仍 8MB（预览口径不变）。
+            if bytes.len() > 20_000_000 {
+                return http_err(403, "文件太大，附件落盘上限 20MB");
             }
             return match sb.write_bytes(Path::new(&path), &bytes) {
                 Ok(written) => http_ok(vec![
@@ -4712,9 +5036,25 @@ fn team_token_legacy_keys(base: &str, code: &str, member: &str) -> Vec<String> {
 fn team_token_index_key(code: &str, member: &str) -> String {
     format!("team-member-token-index:{code}|{member}")
 }
+/// 队长改房间码后的轮换兜底索引：令牌格与 code 索引都
+/// 按房间码分格，改码后前端切新码、新格自生成新令牌，
+/// code 索引查不到旧令牌就没法算 proof、被队长机拒
+/// team_token_invalid（四机模拟实测）。另按队长地址+
+/// memberId 存最近确认令牌作兜底：同队长换码/换房都
+/// 能找到旧令牌算 proof；索引令牌永不送明文，proof
+/// 绑定 nonce+房间码+新哈希，假房/同队长另一间房拿
+/// 到也换不了令牌（队长机按存档哈希验，异房必对不上）。
+fn team_token_captain_index_key(base: &str, member: &str) -> String {
+    let captain = memchain_team::normalize_captain_url(base)
+        .unwrap_or_else(|| base.trim().trim_end_matches('/').to_lowercase());
+    format!("team-member-token-captain-index:{captain}|{member}")
+}
 fn team_token_load_index(req: &Json, code: &str, member: &str) -> Option<String> {
     if member.is_empty() || code.is_empty() { return None; }
-    let key = team_token_index_key(code, member);
+    team_token_load_index_key(req, &team_token_index_key(code, member))
+}
+fn team_token_load_index_key(req: &Json, key: &str) -> Option<String> {
+    let key = key.to_string();
     let found = with_store(req, |store| {
         match store.kv_get(&key) {
             Ok(Some(v)) if !v.is_empty() => s(v),
@@ -4780,13 +5120,16 @@ fn team_token_save_indexed(
     if member.is_empty() || token.is_empty() { return Ok(()); }
     let key = team_token_kv_key(base, code, member);
     let index_key = team_token_index_key(code, member);
+    let captain_index_key = team_token_captain_index_key(base, member);
     let legacy = team_token_legacy_keys(base, code, member);
     let t = token.to_string();
     let saved = with_store(req, |store| {
         if store.kv_set(&key, &t).is_err() {
             return Json::Bool(false);
         }
-        if write_index && store.kv_set(&index_key, &t).is_err() {
+        if write_index && (store.kv_set(&index_key, &t).is_err()
+            || store.kv_set(&captain_index_key, &t).is_err())
+        {
             return Json::Bool(false);
         }
         // 旧键迁移后删除：留着无 base 旧键会让同码另一
@@ -4800,7 +5143,10 @@ fn team_token_save_indexed(
         let mut mem = team_token_memory()
             .lock().unwrap_or_else(|e| e.into_inner());
         mem.remove(&key);
-        if write_index { mem.remove(&index_key); }
+        if write_index {
+            mem.remove(&index_key);
+            mem.remove(&captain_index_key);
+        }
         Ok(())
     } else {
         let mut mem = team_token_memory()
@@ -4808,6 +5154,7 @@ fn team_token_save_indexed(
         mem.insert(key, token.to_string());
         if write_index {
             mem.insert(index_key, token.to_string());
+            mem.insert(captain_index_key, token.to_string());
         }
         Err(http_err_reason(
             500,
@@ -4827,7 +5174,11 @@ fn team_token_save_indexed(
 fn team_token_ensure(
     req: &Json, base: &str, code: &str, member: &str,
 ) -> Result<(String, String, Option<String>), Json> {
-    let index_token = team_token_load_index(req, code, member);
+    // code 索引优先；查不到再走队长索引兜底（改房间码
+    // 后新码无索引，靠它找到旧令牌算轮换 proof）
+    let index_token = team_token_load_index(req, code, member)
+        .or_else(|| team_token_load_index_key(
+            req, &team_token_captain_index_key(base, member)));
     let token = match team_token_load(req, base, code, member) {
         Some((t, needs_save)) => {
             if needs_save {
@@ -4853,6 +5204,22 @@ fn team_token_ensure(
         .filter(|old| old != &token)
         .map(|old| memchain_update::sha256_hex(old.as_bytes()));
     Ok((token, hash, old_hash))
+}
+/// 队长改房间码迁移令牌格：mirror/push 成功响应 code
+/// 是队长当前码，与请求码不同即改码别名期——把已确认
+/// 令牌同步存到新码格，前端切新码后直接命中同一令牌，
+/// 不必走轮换。迁移失败不挡本次成功（队长索引兜底
+/// 还能算 proof 自愈），只记内存由 save 内部处理。
+fn team_token_migrate_code(
+    req: &Json, base: &str, from_code: &str,
+    resp: &serde_json::Value, member: &str, token: &str,
+) {
+    let Some(resp_code) = resp.get("code").and_then(|v| v.as_str())
+        .and_then(memchain_team::normalize_room_code)
+    else { return };
+    if resp_code != from_code && !member.is_empty() && !token.is_empty() {
+        let _ = team_token_save(req, base, &resp_code, member, token);
+    }
 }
 /// remote 错误 -> HTTP 错误：reason 原样透传（被踢等），
 /// Err 携带的新令牌先落盘（落盘失败改回落盘错误，
@@ -5011,6 +5378,7 @@ pub(crate) fn handle_team_mirror(req: &Json) -> Json {
                 if let Err(e) = team_token_save(req, &base, &code, m, t) {
                     return e;
                 }
+                team_token_migrate_code(req, &base, &code, &d, m, t);
             }
             let mut pairs = vec![];
             // code 是队长机当前码（改名别名期内凭旧码同步
@@ -5071,6 +5439,9 @@ pub(crate) fn handle_team_push_remote(req: &Json) -> Json {
             {
                 // push 成功即令牌已确认，索引跟上（同 mirror）
                 return e;
+            } else {
+                team_token_migrate_code(
+                    req, &base, &code, &d, &member_id, &token);
             }
             // persisted 透传（0.4.12）：false 时 api 抛错
             // 重试，不把没落盘的事件当已发送

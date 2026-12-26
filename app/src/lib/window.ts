@@ -55,3 +55,76 @@ export const startResize = (dir: string): void => {
       console.error('[memchain] 窗口边缘缩放失败：', e);
     });
 };
+
+/** 任意空白处拖动窗口：顶栏已有即时拖动（App header），这里补
+ *  全局空白区——左栏/右栏/聊天区/面板的空白 padding 按住移动
+ *  >5px 即 start_dragging。按钮/输入/链接/菜单/会话行/消息
+ *  气泡/输入框/缩放边/滚动条/带文字的内容（选字）一律不拖；
+ *  先等移动阈值再启动原生拖拽，单纯点击空白（关菜单/取消
+ *  选择）不受影响。返回卸载函数。 */
+const NO_DRAG_SELECTOR = [
+  'button', 'input', 'textarea', 'select', 'a', 'label',
+  '[contenteditable="true"]', '[data-no-window-drag]',
+  '[role="button"]', '[role="menu"]', '[role="menuitem"]',
+  '[role="switch"]', '[role="slider"]', '[role="tab"]',
+  '[role="option"]', '[role="checkbox"]', '[role="radio"]',
+  '#mcTraffic', '.mc-rsz', '.resize-h', '.sessrow', '.msg',
+  '.composer .box', '.top-search', 'canvas', 'svg', 'img',
+  'video', 'audio', 'pre', 'code', 'table',
+].join(',');
+
+export function isBlankDragTarget(el: HTMLElement): boolean {
+  if (el.closest(NO_DRAG_SELECTOR)) return false;
+  // 带直接文字的元素是内容（选字/阅读），不是空白
+  for (const node of el.childNodes) {
+    if (node.nodeType === 3 && (node.textContent ?? '').trim()) return false;
+  }
+  const cursor = getComputedStyle(el).cursor;
+  if (['pointer', 'grab', 'grabbing', 'col-resize', 'row-resize',
+    'text', 'move', 'ew-resize', 'ns-resize'].includes(cursor)) return false;
+  return true;
+}
+
+export function installBlankWindowDrag(
+  onNotice?: (text: string) => void,
+): () => void {
+  if (!isTauri()) return () => {};
+  let pending: { x: number; y: number } | null = null;
+  const cleanup = () => {
+    pending = null;
+    document.removeEventListener('mousemove', onMove, true);
+    document.removeEventListener('mouseup', cleanup, true);
+  };
+  const onMove = (e: MouseEvent) => {
+    if (!pending) return;
+    if (!(e.buttons & 1)) { cleanup(); return; }
+    if (Math.hypot(e.clientX - pending.x, e.clientY - pending.y) < 5) return;
+    // 已开始选字就不抢拖窗
+    if (window.getSelection()?.toString()) { cleanup(); return; }
+    cleanup();
+    const inv = invoke();
+    inv?.('plugin:window|start_dragging', { label: 'main' })
+      .catch((err: unknown) => {
+        console.error('[memchain] 空白处拖动窗口失败：', err);
+        onNotice?.('拖动窗口失败：窗口控制没响应，可先用系统窗口按钮操作；若一直如此，重启忆链后再试。');
+      });
+  };
+  const onDown = (e: MouseEvent) => {
+    // 顶栏已处理（preventDefault）不重复启动；右键/修饰键不拖
+    if (e.defaultPrevented || e.button !== 0
+      || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+    const el = e.target as HTMLElement;
+    if (!el || el === document.documentElement) return;
+    // 滚动条上按下不拖窗
+    if (e.offsetX > el.clientWidth || e.offsetY > el.clientHeight) return;
+    if (!isBlankDragTarget(el)) return;
+    pending = { x: e.clientX, y: e.clientY };
+    document.addEventListener('mousemove', onMove, true);
+    document.addEventListener('mouseup', cleanup, true);
+  };
+  document.addEventListener('mousedown', onDown);
+  return () => {
+    cleanup();
+    document.removeEventListener('mousedown', onDown);
+  };
+}

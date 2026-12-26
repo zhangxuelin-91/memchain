@@ -172,6 +172,19 @@ export interface TeamCollabState {
   skillScopes: Record<string, TeamSkillScope>;
   /** memberId -> 队长指定的模型 */
   modelAssigns: Record<string, TeamModelAssign>;
+  /** 接管握手 requestId -> 请求（队长请求、对方同意/拒绝，
+   * 与 Rust collab 同口径；同意后队长端才真发 takeover） */
+  takeoverRequests: Record<string, TeamTakeoverRequest>;
+}
+export interface TeamTakeoverRequest {
+  requestId: string;
+  toMemberId: string;
+  taskIds: string[];
+  taskTitles: string[];
+  status: 'pending' | 'accepted' | 'refused';
+  seq: number;
+  /** 过期时刻（队长机毫秒戳，0=不设） */
+  expiresAt: number;
 }
 export const MAX_TEAM_SLOTS = 5;
 
@@ -365,6 +378,7 @@ export function reduceTeamEvents(events: TeamEvent[]): TeamCollabState {
     transferAccept: null, lastSeq: 0,
     ready: {}, dissolved: false, announcement: '',
     roomCode: '', skillScopes: {}, modelAssigns: {},
+    takeoverRequests: {},
   };
   const taskById = new Map<string, TeamTask>();
   const chatIds = new Set<string>();
@@ -584,6 +598,32 @@ export function reduceTeamEvents(events: TeamEvent[]): TeamCollabState {
       case 'announce':
         if (from === CAPTAIN_ID) st.announcement = str(p.text);
         break;
+      case 'takeover-request': {
+        // 只有队长能发；目标真实成员、任务非空封顶、同 id
+        // 重发不覆盖已定局（与 Rust 同口径）
+        if (from !== CAPTAIN_ID) break;
+        const requestId = str(p.requestId);
+        const to = str(p.toMemberId);
+        const taskIds = asNameList(p.taskIds, 50);
+        if (!requestId || to === CAPTAIN_ID || !isKnownMember(to)
+          || !taskIds.length || st.takeoverRequests[requestId]) break;
+        st.takeoverRequests[requestId] = {
+          requestId, toMemberId: to, taskIds,
+          taskTitles: (Array.isArray(p.taskTitles) ? p.taskTitles : [])
+            .map((x) => String(x ?? '').slice(0, 120)).slice(0, 50),
+          status: 'pending', seq: ev.seq,
+          expiresAt: typeof p.expiresAt === 'number' ? p.expiresAt : 0,
+        };
+        break;
+      }
+      case 'takeover-response': {
+        // 只有被请求队员本人回执有效，首个回执定局
+        const req = st.takeoverRequests[str(p.requestId)];
+        if (req && req.status === 'pending' && req.toMemberId === from) {
+          req.status = p.accept === true ? 'accepted' : 'refused';
+        }
+        break;
+      }
       case 'takeover': {
         if (from !== CAPTAIN_ID) break;
         const task = taskById.get(str(p.taskId));

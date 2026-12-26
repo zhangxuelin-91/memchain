@@ -432,7 +432,10 @@ pub fn mirror_wait_explicit(
         }
     }
     let mut out = serde_json::Map::new();
-    for k in ["seq", "events", "members", "truncated", "banned"] {
+    // code 必须透传：队长改房间码别名期内凭旧码 pull 回
+    // 当前新码，前端靠它迁移本地码、成员 core 靠它迁移
+    // 令牌格；此前丢弃导致切新码后令牌对不上被拒
+    for k in ["code", "seq", "events", "members", "truncated", "banned"] {
         if let Some(v) = d.get(k) {
             out.insert(k.to_string(), v.clone());
         }

@@ -143,7 +143,7 @@ const dataDir = resolve(dunce(process.env.MEMCHAIN_DATA_DIR) || join(here, '..',
 const dbPath = join(dataDir, 'memchain.db');
 const credPath = join(dataDir, 'credentials.json');
 const port = +(process.env.MEMCHAIN_PORT || 17890);
-const VERSION = '0.4.91';
+const VERSION = '0.4.92';
 // 默认工作区：壳传 MEMCHAIN_WORKSPACE=AppData/workspace 并预创建；
 // 无壳直跑时回退应用根 workspace。目录建不出来（被同名文件占、权限、
 // 只读安装目录）时退到数据目录下 workspace 再退用户目录，宁可换个
@@ -450,7 +450,12 @@ async function coreData(op, payload = {}, opts = {}) {
       hint: 'Rust 核心版本太旧，不支持这批功能：请安装最新版忆链安装包（热更新换不了核心组件）' } };
     return { status: r.status || 500,
       body: { ok: false, hint: scrubVerbatimText(r.hint || r.error || '操作失败'),
-        ...(r.reason ? { reason: r.reason } : {}) } };
+        ...(r.reason ? { reason: r.reason } : {}),
+        // 令牌轮换一次性 nonce 必须透传：丢掉它成员机
+        // 算不出 proof，队长换 IP/改房间码后成员被拒
+        // team_token_invalid 且无法自愈（四机模拟实测）
+        ...(typeof r.rotationNonce === 'string' && r.rotationNonce
+          ? { rotationNonce: r.rotationNonce } : {}) } };
   }
   return { status: 200, body: scrubBodyPaths(r) };
 }

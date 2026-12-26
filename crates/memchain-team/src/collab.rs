@@ -27,7 +27,7 @@ pub const SMALL_EVENT_MAX_BYTES: usize = 16_384;
 /// 这里再挡空白填充把单条事件撑到 MB 级。
 pub const CHAT_PAYLOAD_MAX_BYTES: usize = 65_536;
 /// 远程（局域网成员机）可推的事件类型白名单。
-pub const REMOTE_KINDS: [&str; 8] = [
+pub const REMOTE_KINDS: [&str; 9] = [
     "chat",
     "profile",
     "task-status",
@@ -36,15 +36,20 @@ pub const REMOTE_KINDS: [&str; 8] = [
     "transfer-accept",
     "ready",
     "leave",
+    // 接管同意/拒绝回执：只有被请求队员本人能发（归约层
+    // 按 requestId 对人，冒名回执不生效）
+    "takeover-response",
 ];
 /// 队长专属类型：远程一律拒绝（防成员伪造分派/镜像/转让/
 /// 技能作用域/改房间码）。skill-scope 是队长给对话定的
 /// Skill/MCP 作用域，room-code 是改名通知（真值走
 /// team.changeCode 落事件），成员伪造任一都会把全队带偏。
-pub const CAPTAIN_KINDS: [&str; 13] = [
+pub const CAPTAIN_KINDS: [&str; 14] = [
     "snapshot", "task", "transfer", "dissolve", "reopen",
     "takeover", "reassign", "kick", "unban", "announce",
     "skill-scope", "room-code", "model-assign",
+    // 接管请求：队长发、对方弹窗同意/拒绝后才真接管
+    "takeover-request",
 ];
 /// profile 上报的可用模型列表上限（前端 teamCollab
 /// MAX_AVAILABLE_MODELS 同数值）：profile payload 有
@@ -134,6 +139,7 @@ pub fn authorize_push(
         && matches!(
             kind,
             "profile" | "subtask" | "task-status" | "transfer-accept" | "ready" | "leave"
+                | "takeover-response"
         )
         || kind == "profile")
         && payload_bytes > SMALL_EVENT_MAX_BYTES
@@ -143,7 +149,7 @@ pub fn authorize_push(
     // skill-scope/room-code：远程已在上面按队长专属拒绝，
     // 本地队长推也要卡 64KB（同小事件防灌爆口径放宽一档，
     // 作用域名单比资料/公告长）。
-    if matches!(kind, "skill-scope" | "room-code" | "model-assign")
+    if matches!(kind, "skill-scope" | "room-code" | "model-assign" | "takeover-request")
         && payload_bytes > CAPTAIN_SCOPE_EVENT_MAX_BYTES
     {
         return Err(format!("{kind} 事件内容太大，已拒绝"));
@@ -246,7 +252,26 @@ pub struct CollabState {
     /// model 空=撤销指定（model-assign 事件，每人最新胜）。
     pub model_assigns: BTreeMap<String, (String, u64)>,
     pub transfer_accept: Option<TransferAccept>,
+    /// 接管握手 requestId -> 请求（队长请求、对方同意/拒绝；
+    /// 前端 teamCollab 同口径镜像，同意后队长端才发 takeover）
+    pub takeover_requests: BTreeMap<String, TakeoverRequest>,
     pub last_seq: u64,
+}
+
+/// 一次接管请求-同意握手。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TakeoverRequest {
+    pub request_id: String,
+    /// 被请求队员（只有他本人回执有效）
+    pub to_member_id: String,
+    pub task_ids: Vec<String>,
+    pub task_titles: Vec<String>,
+    /// pending / accepted / refused（首个有效回执定局）
+    pub status: String,
+    pub seq: u64,
+    /// 过期时刻（队长机毫秒戳，0=不设）；过期未回执前端
+    /// 不再弹窗、队长端不再执行
+    pub expires_at: i64,
 }
 
 fn pstr(p: &Value, key: &str) -> String {
@@ -613,6 +638,77 @@ pub fn reduce_events(events: &[CollabEvent]) -> CollabState {
             "announce" => {
                 if member == CAPTAIN_ID {
                     st.announcement = pstr(p, "text");
+                }
+            }
+            "takeover-request" => {
+                // 只有队长能发请求；目标须真实成员、任务清单
+                // 非空封顶；同 requestId 重发不覆盖已定局状态
+                if member == CAPTAIN_ID {
+                    let request_id = pstr(p, "requestId");
+                    let to = pstr(p, "toMemberId");
+                    let task_ids: Vec<String> = p
+                        .get("taskIds")
+                        .and_then(Value::as_array)
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(Value::as_str)
+                                .map(|s| s.trim().to_string())
+                                .filter(|s| !s.is_empty())
+                                .take(50)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    if !request_id.is_empty()
+                        && to != CAPTAIN_ID
+                        && is_known_member(&st, &to, &ever_profile, &departed)
+                        && !task_ids.is_empty()
+                        && !st.takeover_requests.contains_key(&request_id)
+                    {
+                        let task_titles: Vec<String> = p
+                            .get("taskTitles")
+                            .and_then(Value::as_array)
+                            .map(|a| {
+                                a.iter()
+                                    .filter_map(Value::as_str)
+                                    .map(|s| s.chars().take(120).collect())
+                                    .take(50)
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        st.takeover_requests.insert(
+                            request_id.clone(),
+                            TakeoverRequest {
+                                request_id,
+                                to_member_id: to,
+                                task_ids,
+                                task_titles,
+                                status: "pending".into(),
+                                seq: ev.seq,
+                                expires_at: p
+                                    .get("expiresAt")
+                                    .and_then(Value::as_i64)
+                                    .unwrap_or(0),
+                            },
+                        );
+                    }
+                }
+            }
+            "takeover-response" => {
+                // 只有被请求队员本人回执有效，首个回执定局
+                // （同意后又拒绝不翻案，队长可能已执行）
+                let request_id = pstr(p, "requestId");
+                if let Some(req) = st.takeover_requests.get_mut(&request_id) {
+                    if req.status == "pending" && req.to_member_id == member {
+                        req.status = if p
+                            .get("accept")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false)
+                        {
+                            "accepted".into()
+                        } else {
+                            "refused".into()
+                        };
+                    }
                 }
             }
             "takeover" => {
@@ -1229,6 +1325,39 @@ mod tests {
         log2.push(ev(8, "task-status", "m2", json!({"taskId":"t1","status":"done"})));
         log2.push(ev(9, "reassign", "captain", json!({"taskId":"t1","assignee":"m1"})));
         assert_eq!(reduce_events(&log2).tasks["t1"].assignee, "m2");
+    }
+
+    #[test]
+    fn takeover_handshake_request_response() {
+        // 队长请求 -> 被请求队员同意定局；冒名回执/队员伪造
+        // 请求/同意后翻案都不生效
+        let log = vec![
+            ev(1, "join", "m1", json!(null)),
+            ev(2, "join", "m2", json!(null)),
+            ev(3, "task", "captain", json!({"taskId":"t1","title":"活","assignee":"m1"})),
+            ev(4, "takeover-request", "m2", json!({"requestId":"r0","toMemberId":"m1","taskIds":["t1"]})),
+            ev(5, "takeover-request", "captain", json!({"requestId":"r1","toMemberId":"m1","taskIds":["t1"],"taskTitles":["活"],"expiresAt":999})),
+            ev(6, "takeover-response", "m2", json!({"requestId":"r1","accept":true})),
+            ev(7, "takeover-response", "m1", json!({"requestId":"r1","accept":true})),
+            ev(8, "takeover-response", "m1", json!({"requestId":"r1","accept":false})),
+        ];
+        let st = reduce_events(&log);
+        assert!(!st.takeover_requests.contains_key("r0"), "队员伪造请求不生效");
+        let r = &st.takeover_requests["r1"];
+        assert_eq!(r.status, "accepted");
+        assert_eq!(r.task_ids, vec!["t1".to_string()]);
+        assert_eq!(r.expires_at, 999);
+        // 拒绝路径
+        let log2 = vec![
+            ev(1, "join", "m1", json!(null)),
+            ev(2, "takeover-request", "captain", json!({"requestId":"r2","toMemberId":"m1","taskIds":["t9"]})),
+            ev(3, "takeover-response", "m1", json!({"requestId":"r2","accept":false})),
+        ];
+        assert_eq!(reduce_events(&log2).takeover_requests["r2"].status, "refused");
+        // 权限矩阵：远程可发回执、不可发请求；本地队长可发请求
+        assert!(authorize_push("takeover-response", true, true, "m1", 100, None).is_ok());
+        assert!(authorize_push("takeover-request", true, true, "m1", 100, None).is_err());
+        assert!(authorize_push("takeover-request", false, false, "captain", 100, None).is_ok());
     }
 
     #[test]
