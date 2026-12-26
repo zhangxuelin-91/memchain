@@ -489,10 +489,17 @@ html[data-theme="dark"] .team-invite-card{box-shadow:0 0 0 1px rgba(255,255,255,
 /* 0.4.79 Avery：deco 只图标、手电筒左照、导航不模糊、弹窗去顶 dock */
 .team-deco{width:64px!important;backdrop-filter:none!important;-webkit-backdrop-filter:none!important;background:transparent!important;box-shadow:none!important;z-index:30}
 .team-deco>button{align-items:center!important;padding:14px 6px!important;position:relative;overflow:visible}
-.team-deco>button.on::before{content:"";position:absolute;right:-4px;top:18%;height:64%;width:5px;border-radius:99px;background:#fff;box-shadow:-18px 0 28px 8px rgba(255,255,255,.55),-4px 0 12px rgba(255,255,255,.8)}
-html[data-theme="light"] .team-deco>button.on::before{background:#f59e0b;box-shadow:-18px 0 28px 8px rgba(245,158,11,.5)}
-.team-deco-info span{display:none}
+html[data-theme="light"] .team-deco-info span{display:none}
 .team-deco-info button{align-items:center;text-align:center}
 .team-drawer{animation:team-slide-left .24s ease-out!important;backdrop-filter:none!important;-webkit-backdrop-filter:none!important}
 @keyframes team-slide-left{from{transform:translateX(48px);opacity:.35}to{transform:none;opacity:1}}
 .team-drawer-head{display:none!important}
+/* 0.4.80 Avery：左侧团队 deco 固定，怎么滑都不动 */
+.team-deco{position:sticky!important;top:84px!important;align-self:flex-start!important;max-height:calc(100vh - 100px);overflow:visible;flex:none!important}
+/* 0.4.81 Avery：deco 垂直居中固定、不被模糊、可切换、图标放大、弹窗顶 dock 去除 */
+.team-deco{position:sticky!important;top:50vh!important;transform:translateY(-50%)!important;z-index:999!important;backdrop-filter:none!important;-webkit-backdrop-filter:none!important;filter:none!important;pointer-events:auto!important}
+.team-deco>button,.team-deco-info button{font-size:22px!important;min-height:56px}
+.team-deco svg{width:28px!important;height:28px!important}
+.team-drawer-tabs{display:none!important}
+.team-overlay{z-index:40}
+.team-deco{position:sticky!important;overflow:visible!important}

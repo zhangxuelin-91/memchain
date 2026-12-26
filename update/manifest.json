@@ -1,8 +1,8 @@
 {
-  "version": "0.4.79",
-  "packageUrl": "package-0.4.79.json",
-  "sha256": "a8c2daabb3dfc64ce44dafb95cc40716e18b93ab359ce08b018efc08bd27e7ef",
-  "notes": "deco只图标手电筒左照导航不模糊去顶dock",
+  "version": "0.4.82",
+  "packageUrl": "package-0.4.82.json",
+  "sha256": "1a023e35c56ff4feb83d469342dd151ea5fd67f9e9eb1092940db6ca8cf548b9",
+  "notes": "手电筒恢复原nav-beam",
   "installer": {
     "version": "0.4.63",
     "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.4.63/MemChain_0.4.63_x64-setup.exe",
