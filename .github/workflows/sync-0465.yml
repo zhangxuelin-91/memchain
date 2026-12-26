@@ -33,8 +33,8 @@ jobs:
               sys.exit('remote main already >= 0.4.65, abort')
           if new['version'] != '0.4.65':
               sys.exit('zip version is not 0.4.65, abort')
-          if new.get('installer_version') != '0.4.63':
-              sys.exit('installer_version is not 0.4.63, abort')
+          if (new.get('installer') or {}).get('version') != '0.4.63':
+              sys.exit('installer version is not 0.4.63, abort')
           PY
           rsync -a --delete --exclude='.git/' --exclude='.github/' /tmp/unz/memchain/ ./
           rm -f memchain-repo.zip .github/workflows/sync-0465.yml
