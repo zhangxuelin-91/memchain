@@ -1,0 +1,41 @@
+name: sync 0484
+on:
+  push:
+    branches: [tmp-0.4.84]
+    paths: [.github/workflows/sync-0484.yml]
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: sync-0484
+  cancel-in-progress: false
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: sync zip to main
+        run: |
+          set -euo pipefail
+          git fetch origin main tmp-0.4.84
+          git checkout -B main origin/main
+          python3 -c "import json; v=tuple(map(int,json.load(open('update/manifest.json'))['version'].split('.'))); print('remote',v); assert v < (0,4,84), 'remote not lower than 0.4.84, stop'"
+          git checkout origin/tmp-0.4.84 -- memchain-repo.zip
+          rm -rf /tmp/unz && mkdir -p /tmp/unz
+          unzip -q -o memchain-repo.zip -d /tmp/unz
+          ls -la /tmp/unz
+          if [ -d /tmp/unz/memchain ]; then SRC=/tmp/unz/memchain; elif [ -f /tmp/unz/update/manifest.json ]; then SRC=/tmp/unz; else echo 'unexpected zip layout'; find /tmp/unz -maxdepth 2 | head -50; exit 1; fi
+          echo "SRC=$SRC"
+          python3 -c "import json,sys; m=json.load(open(sys.argv[1])); print(m); assert m['version']=='0.4.84', m" "$SRC/update/manifest.json"
+          test -f "$SRC/.github/workflows/build-windows.yml"
+          rsync -a --delete --exclude=.git --exclude=memchain-repo.zip --exclude=.github/workflows/sync-0484.yml "$SRC"/ ./
+          rm -f memchain-repo.zip .github/workflows/sync-0484.yml
+          git status --porcelain | head -100
+          git add -A
+          if git diff --cached --quiet; then echo 'no changes'; exit 0; fi
+          git config user.name 'zhangxuelin-91'
+          git config user.email 'zhangxuelin-91@users.noreply.github.com'
+          git commit -m '0.4.84 内置本机工具真agent'
+          git push origin main
