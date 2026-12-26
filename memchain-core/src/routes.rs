@@ -3207,7 +3207,9 @@ pub(crate) fn handle_chat_send(req: &Json, emit: &mut dyn FnMut(Json)) -> Json {
     // spawn MCP 服务器（最长 10s/台）不能占着 store 全局锁
     let mut effective_scope: Option<memchain_skills::EffectiveScope> = None;
     let mut mcp_configs: Vec<memchain_skills::McpServerConfig> = Vec::new();
+    let mut chat_perm_mode = String::from("workspace");
     let prepared = with_store(req, |store| {
+        chat_perm_mode = perm_mode(store);
         // 作用域注入排在记忆注入之前（开关决定本会话能用什么）。
         // 后端强制执行：生效名单 = 请求自报名单 ∩ 最近已记录
         // 祖先上限（只缩不扩），越界剔除并在注入里明说；
@@ -3455,120 +3457,119 @@ pub(crate) fn handle_chat_send(req: &Json, emit: &mut dyn FnMut(Json)) -> Json {
             ],
         )
     };
-    // MCP 真工具环：作用域内有 MCP 服务器时，先连服务器发现
-    // 工具（只连作用域内的，越界服务器不 spawn），带工具表
-    // 非流式轮次让模型报调用 -> 注册表真执行（作用域外工具
-    // 名拒绝）-> 结果以 tool 消息回注 -> 直到模型给出正文。
-    // 连接/发现失败 phase=pre 人话报错，不假装工具可用；
-    // 轮次上限 8，超限后转普通流式让模型基于已有结果收尾。
-    if let Some(eff) = &effective_scope {
-        if !eff.scope.mcp.is_empty() {
-            let client_version = if !ctx.code_version.is_empty() {
-                ctx.code_version.clone()
-            } else if !ctx.shell_version.is_empty() {
-                ctx.shell_version.clone()
-            } else {
-                "memchain".to_string()
-            };
-            let mut registry = match memchain_skills::McpToolRegistry::connect_scoped(
-                &mcp_configs,
-                &eff.scope,
-                &client_version,
-            ) {
-                Ok(r) => r,
-                Err(hint) => return pre_err(502, hint),
-            };
-            if registry.is_empty() {
-                // 服务器连上了但没暴露工具：明说，不让模型瞎编调用
-                messages.insert(
-                    0,
-                    ChatMessage::new(
-                        "system",
-                        format!(
-                            "【MCP 工具】作用域内服务器（{}）已连接但没有暴露任何工具，本轮不能调用工具；需要工具时如实说明。",
-                            eff.scope.mcp.join("、")
-                        ),
-                    ),
-                );
-            } else {
-                let tools = registry.openai_tools();
-                for _round in 0..8 {
-                    let completion = match client.chat_complete_with_tools(
-                        &model, &messages, &opts, &tools,
-                    ) {
-                        Ok(c) => c,
-                        Err(e) => {
-                            return stream_err(e.upstream_status() as i64, e.to_string())
-                        }
-                    };
-                    if let Some(u) = &completion.usage {
-                        emit(Json::Obj(vec![
-                            ("ok".into(), Json::Bool(true)),
-                            ("event".into(), s("usage")),
-                            ("usage".into(), usage_json(&Some(u.clone()))),
-                        ]));
-                    }
-                    if completion.tool_calls.is_empty() {
-                        if completion.text.trim().is_empty() {
-                            return stream_err(
-                                502,
-                                "模型返回了空回复（没有正文），检查模型或稍后重试"
-                                    .to_string(),
-                            );
-                        }
-                        emit(Json::Obj(vec![
-                            ("ok".into(), Json::Bool(true)),
-                            ("event".into(), s("delta")),
-                            ("content".into(), s(completion.text)),
-                            (
-                                "reasoningContent".into(),
-                                s(completion.reasoning_content),
-                            ),
-                        ]));
-                        return http_ok(vec![("phase".into(), s("stream"))]);
-                    }
-                    if !completion.reasoning_content.is_empty() {
-                        emit(Json::Obj(vec![
-                            ("ok".into(), Json::Bool(true)),
-                            ("event".into(), s("delta")),
-                            ("content".into(), s("")),
-                            (
-                                "reasoningContent".into(),
-                                s(completion.reasoning_content.clone()),
-                            ),
-                        ]));
-                    }
-                    let calls = completion.tool_calls.clone();
-                    messages.push(ChatMessage::assistant_tool_calls(
-                        completion.text.clone(),
-                        &calls,
-                    ));
-                    for call in &calls {
-                        emit(Json::Obj(vec![
-                            ("ok".into(), Json::Bool(true)),
-                            ("event".into(), s("delta")),
-                            ("content".into(), s("")),
-                            (
-                                "reasoningContent".into(),
-                                s(format!("正在调用 MCP 工具 {}…\n", call.name)),
-                            ),
-                        ]));
-                        let outcome = registry.execute(&call.name, &call.arguments);
-                        let result_text = if outcome.is_error {
-                            format!("工具执行出错：{}", outcome.text)
-                        } else {
-                            outcome.text
-                        };
-                        messages.push(ChatMessage::tool_result(
-                            call.id.clone(),
-                            result_text,
-                        ));
-                    }
+    // 0.4.84 工具环：内置本机工具（list_dir/read_file/
+    // write_file/run_command）始终挂载，与 MCP 工具合并；
+    // 无 MCP 也走工具环，模型能真读本机文件/附件路径、管理
+    // 电脑。执行经 Sandbox 按权限档把关。提供商不支持
+    // function calling 时首轮报错且未执行任何工具，回退普通
+    // 流式（不假装工具可用，系统提示会明示）。
+    {
+        let mut registry: Option<memchain_skills::McpToolRegistry> = None;
+        if let Some(eff) = &effective_scope {
+            if !eff.scope.mcp.is_empty() {
+                let client_version = if !ctx.code_version.is_empty() {
+                    ctx.code_version.clone()
+                } else if !ctx.shell_version.is_empty() {
+                    ctx.shell_version.clone()
+                } else {
+                    "memchain".to_string()
+                };
+                match memchain_skills::McpToolRegistry::connect_scoped(
+                    &mcp_configs, &eff.scope, &client_version,
+                ) {
+                    Ok(r) => registry = Some(r),
+                    Err(hint) => return pre_err(502, hint),
                 }
-                messages.push(ChatMessage::new(
-                    "system",
-                    "工具调用轮次已达上限（8 轮），不要再调用工具，基于已拿到的工具结果直接给出最终回答；信息不足就如实说明缺什么。",
-                ));
+            }
+        }
+        let sandbox = if ctx.workspace.is_empty() {
+            None
+        } else {
+            PermissionMode::parse(&chat_perm_mode).ok()
+                .and_then(|m| Sandbox::new(m, &ctx.workspace).ok())
+        };
+        if let Some(sb) = &sandbox {
+            messages.insert(0, ChatMessage::new("system", format!(
+                "【本机工具】你运行在用户电脑上，可用 list_dir/read_file/write_file/run_command 真读本机文件、管理电脑，不要声称读不了本机文件。工作区：{}；当前权限档：{}（view 仅可查看、workspace 限工作区内修改、full 完全权限），越界会被拒绝并回错误，按错误调整或请用户切权限档。用户上传的附件：【附件：】块内已含正文；【图片附件：…· 路径】的路径可用 read_file/list_dir 核对。需要文件内容时先调用工具再回答。",
+                strip_verbatim_str(&ctx.workspace), chat_perm_mode)));
+            let mut tools = builtin_tools();
+            if let Some(r) = &registry {
+                tools.extend(r.openai_tools());
+            }
+            let mut executed_any = false;
+            let mut fallback_stream = false;
+            for _round in 0..8 {
+                let completion = match client.chat_complete_with_tools(
+                    &model, &messages, &opts, &tools,
+                ) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        if !executed_any {
+                            fallback_stream = true;
+                            break;
+                        }
+                        return stream_err(e.upstream_status() as i64, e.to_string());
+                    }
+                };
+                if let Some(u) = &completion.usage {
+                    emit(Json::Obj(vec![
+                        ("ok".into(), Json::Bool(true)),
+                        ("event".into(), s("usage")),
+                        ("usage".into(), usage_json(&Some(u.clone()))),
+                    ]));
+                }
+                if completion.tool_calls.is_empty() {
+                    if completion.text.trim().is_empty() {
+                        return stream_err(502,
+                            "模型返回了空回复（没有正文），检查模型或稍后重试".to_string());
+                    }
+                    emit(Json::Obj(vec![
+                        ("ok".into(), Json::Bool(true)),
+                        ("event".into(), s("delta")),
+                        ("content".into(), s(completion.text)),
+                        ("reasoningContent".into(), s(completion.reasoning_content)),
+                    ]));
+                    return http_ok(vec![("phase".into(), s("stream"))]);
+                }
+                if !completion.reasoning_content.is_empty() {
+                    emit(Json::Obj(vec![
+                        ("ok".into(), Json::Bool(true)),
+                        ("event".into(), s("delta")),
+                        ("content".into(), s("")),
+                        ("reasoningContent".into(),
+                            s(completion.reasoning_content.clone())),
+                    ]));
+                }
+                let calls = completion.tool_calls.clone();
+                messages.push(ChatMessage::assistant_tool_calls(
+                    completion.text.clone(), &calls));
+                for call in &calls {
+                    emit(Json::Obj(vec![
+                        ("ok".into(), Json::Bool(true)),
+                        ("event".into(), s("delta")),
+                        ("content".into(), s("")),
+                        ("reasoningContent".into(),
+                            s(format!("正在调用工具 {}…\n", call.name))),
+                    ]));
+                    executed_any = true;
+                    let (text, is_error) = if is_builtin_tool(&call.name) {
+                        execute_builtin_tool(sb, &call.name, &call.arguments)
+                    } else if let Some(r) = registry.as_mut() {
+                        let o = r.execute(&call.name, &call.arguments);
+                        (o.text, o.is_error)
+                    } else {
+                        (format!("工具「{}」不在本轮工具列表内，未执行", call.name), true)
+                    };
+                    messages.push(ChatMessage::tool_result(call.id.clone(),
+                        if is_error { format!("工具执行出错：{text}") } else { text }));
+                }
+            }
+            if !fallback_stream {
+                messages.push(ChatMessage::new("system",
+                    "工具调用轮次已达上限（8 轮），不要再调用工具，基于已拿到的工具结果直接给出最终回答；信息不足就如实说明缺什么。"));
+            } else {
+                messages.insert(0, ChatMessage::new("system",
+                    "【本机工具不可用】当前模型/提供商不支持 function calling，本轮不能调用本机工具；需要读文件时如实说明，并请用户换支持工具调用的模型或把内容粘贴/上传附件。"));
             }
         }
     }
@@ -3619,6 +3620,104 @@ pub(crate) fn handle_chat_send(req: &Json, emit: &mut dyn FnMut(Json)) -> Json {
         );
     }
     http_ok(vec![("phase".into(), s("stream"))])
+}
+
+
+/// 0.4.84 内置本机工具：list_dir/read_file/write_file/run_command，
+/// 与 MCP 工具合并挂入 chat 工具环，无 MCP 也走。执行一律经
+/// Sandbox 按现有权限档把关（view 只读、workspace 限工作区、
+/// full 放行），结果回注模型。core 改动，需新安装包生效。
+fn builtin_tools() -> Vec<serde_json::Value> {
+    let f = |name: &str, desc: &str, props: serde_json::Value, req: Vec<&str>| {
+        serde_json::json!({"type":"function","function":{"name":name,"description":desc,
+            "parameters":{"type":"object","properties":props,"required":req}}})
+    };
+    vec![
+        f("list_dir", "列出本机目录内容（相对路径以工作区为基准，缺省工作区根）",
+            serde_json::json!({"path":{"type":"string","description":"目录路径，可选"}}), vec![]),
+        f("read_file", "读取本机文本文件内容（附件 savedPath、用户给的路径都用它读）",
+            serde_json::json!({"path":{"type":"string","description":"文件路径"}}), vec!["path"]),
+        f("write_file", "写入本机文本文件（自动建父目录，按权限档把关）",
+            serde_json::json!({"path":{"type":"string"},"content":{"type":"string"}}),
+            vec!["path", "content"]),
+        f("run_command", "在本机执行 shell 命令管理电脑（按权限档把关，view 档拒绝）",
+            serde_json::json!({"command":{"type":"string"},
+                "cwd":{"type":"string","description":"工作目录，可选"},
+                "timeout_ms":{"type":"integer","description":"超时毫秒，可选，上限120000"}}),
+            vec!["command"]),
+    ]
+}
+
+fn is_builtin_tool(name: &str) -> bool {
+    matches!(name, "list_dir" | "read_file" | "write_file" | "run_command")
+}
+
+fn execute_builtin_tool(
+    sb: &Sandbox,
+    name: &str,
+    arguments_json: &str,
+) -> (String, bool) {
+    let args: serde_json::Value = if arguments_json.trim().is_empty() {
+        serde_json::json!({})
+    } else {
+        match serde_json::from_str(arguments_json) {
+            Ok(v) => v,
+            Err(e) => return (format!("工具参数不是合法 JSON（{e}），未执行"), true),
+        }
+    };
+    let get = |k: &str| args.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let cap = |mut s: String| {
+        if s.chars().count() > 60_000 {
+            s = s.chars().take(60_000).collect();
+            s.push_str("\n…（结果过长已截断）");
+        }
+        s
+    };
+    match name {
+        "list_dir" => {
+            let path = get("path");
+            match sb.list_dir(if path.is_empty() { None } else { Some(Path::new(&path)) }) {
+                Ok(entries) => (cap(entries.iter().map(|e| format!(
+                    "{}{} {} 字节", e.name, if e.is_dir { "/" } else { "" }, e.size))
+                    .collect::<Vec<_>>().join("\n")), false),
+                Err(e) => (format!("列目录失败：{e}"), true),
+            }
+        }
+        "read_file" => match sb.read_head(Path::new(&get("path")), 200_000) {
+            Ok(h) => {
+                let valid = match std::str::from_utf8(&h.bytes) {
+                    Ok(_) => h.bytes.len(),
+                    Err(e) => e.valid_up_to(),
+                };
+                if valid == 0 && !h.bytes.is_empty() {
+                    return ("文件不是文本（或编码不支持），无法以文本读取".into(), true);
+                }
+                let mut text = String::from_utf8_lossy(&h.bytes[..valid]).into_owned();
+                if h.truncated {
+                    text.push_str(&format!("\n…（文件共 {} 字节，只读前 {} 字节）", h.total, valid));
+                }
+                (cap(text), false)
+            }
+            Err(e) => (format!("读文件失败：{e}"), true),
+        },
+        "write_file" => match sb.write_file(Path::new(&get("path")), &get("content")) {
+            Ok(n) => (format!("已写入 {}（{n} 字节）", get("path")), false),
+            Err(e) => (format!("写文件失败：{e}"), true),
+        },
+        "run_command" => {
+            let cwd = get("cwd");
+            let timeout = args.get("timeout_ms").and_then(|v| v.as_u64())
+                .map(|ms| std::time::Duration::from_millis(ms.min(120_000)));
+            match sb.exec(&get("command"),
+                if cwd.is_empty() { None } else { Some(Path::new(&cwd)) }, timeout) {
+                Ok(out) => (cap(format!("退出码 {:?}{}\nstdout:\n{}\nstderr:\n{}",
+                    out.code, if out.timed_out { "（超时）" } else { "" },
+                    out.stdout, out.stderr)), out.code != Some(0)),
+                Err(e) => (format!("命令未执行：{e}"), true),
+            }
+        }
+        _ => (format!("未知内置工具 {name}"), true),
+    }
 }
 
 pub(crate) fn handle_multi_send(req: &Json) -> Json {

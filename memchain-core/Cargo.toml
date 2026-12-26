@@ -26,6 +26,7 @@ memchain-model = { path = "../crates/memchain-model" }
 memchain-agent = { path = "../crates/memchain-agent" }
 memchain-skills = { path = "../crates/memchain-skills" }
 memchain-knowledge = { path = "../crates/memchain-knowledge" }
+serde_json = "1"
 
 # 集成测试（tests/）专用：起 core 二进制走 JSON 行协议断言，
 # 依赖版本均已在 workspace Cargo.lock 中（其它 crate 在用），不新增传递依赖。

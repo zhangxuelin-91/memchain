@@ -1,8 +1,8 @@
 {
-  "version": "0.4.83",
-  "packageUrl": "package-0.4.83.json",
-  "sha256": "8f7819fb189106c1da28ab162ed159abab59a03b97ab0ef1988379f8375348d7",
-  "notes": "deco真固定点击有效布局对齐",
+  "version": "0.4.84",
+  "packageUrl": "package-0.4.84.json",
+  "sha256": "b4a34ff21d33c3249f6902ee81a7c9952edd8ca79d26c008df0f613bf6271334",
+  "notes": "内置本机工具真agent需新安装包",
   "installer": {
     "version": "0.4.63",
     "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.4.63/MemChain_0.4.63_x64-setup.exe",
