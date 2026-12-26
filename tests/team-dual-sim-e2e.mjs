@@ -15,7 +15,7 @@ import { mkdtempSync, rmSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-const ROOT = process.env.HOME + '/workspace/agent-memory-app/memchain';
+const ROOT = new URL('..', import.meta.url).pathname.replace(/\/$/, '');
 const CORE = process.env.MEMCHAIN_CORE_BIN
   || (existsSync(join(ROOT, 'target/release/memchain-core'))
     ? join(ROOT, 'target/release/memchain-core')

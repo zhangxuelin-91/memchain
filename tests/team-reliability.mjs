@@ -11,7 +11,7 @@ import { mkdtempSync, rmSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-const ROOT = process.env.HOME + '/workspace/agent-memory-app/memchain';
+const ROOT = new URL('..', import.meta.url).pathname.replace(/\/$/, '');
 const CORE = process.env.MEMCHAIN_CORE_BIN
   || join(ROOT, 'target/release/memchain-core');
 let pass = 0, fail = 0;
@@ -63,7 +63,23 @@ const post = async (path, body, signal) => {
     body: JSON.stringify(body),
     signal,
   });
-  return { status: r.status, body: await r.json().catch(() => ({})) };
+  const text = await r.text();
+  // /api/multi 自 0.4.98 起回 SSE：解析 multi_result 帧，
+  // 与旧 JSON 形 {final} 对齐断言口径
+  if ((r.headers.get('content-type') || '').includes('event-stream')) {
+    let result = {};
+    for (const line of text.split('\n')) {
+      if (!line.startsWith('data:')) continue;
+      try {
+        const j = JSON.parse(line.slice(5).trim());
+        if (j.multi_result) result = j.multi_result;
+      } catch { /* [DONE]/坏帧 */ }
+    }
+    return { status: r.status, body: result };
+  }
+  let parsed = {};
+  try { parsed = JSON.parse(text); } catch { /* 非 JSON */ }
+  return { status: r.status, body: parsed };
 };
 const get = async (path) => {
   const r = await fetch(base + path);

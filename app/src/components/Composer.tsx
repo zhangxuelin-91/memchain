@@ -55,6 +55,7 @@ export interface ComposerProps {
   /** 语音识别状态/失败提示 */
   onNotice?: (text: string) => void;
   onSetGoal?: () => void;
+  onClearGoal?: () => void;
   /** 语音转写参数（上下文热词）：会话 id + 标题/最近消息拼的上下文 */
   voiceEnabled?: boolean;
   voiceSessionId?: string | null;
@@ -739,7 +740,7 @@ export default function Composer(p: ComposerProps) {
     <div className={`composer${voice.recording ? ' recording' : ''}`}>
       <GoalPlanBar
         sessionId={p.sessionId} goal={p.goal} goalAuto={p.goalAuto}
-        userTexts={p.userTexts ?? []} onSetGoal={p.onSetGoal}
+        userTexts={p.userTexts ?? []} onSetGoal={p.onSetGoal} onClearGoal={p.onClearGoal}
         onDispatch={(task) => void p.onSend?.(task, [])}
       />
       {planOn && (

@@ -307,7 +307,16 @@ div.traj-row:hover{border-color:var(--line)}
 
 /* 交付文件卡（仿截图）：图标+文件名+说明+右侧打开方式下拉 */
 .deliver-strip{width:100%;max-width:none;margin:0;padding:0 clamp(14px,2.2vw,28px) 10px;box-sizing:border-box}
-.deliver-strip-title{font-size:12px;font-weight:800;color:var(--muted);margin:2px 0 8px}
+.deliver-strip-head{display:flex;align-items:center;gap:8px;margin:2px 0 8px}
+.deliver-strip.collapsed .deliver-strip-head{margin-bottom:2px}
+.deliver-strip-title{display:inline-flex;align-items:center;gap:5px;border:none;background:none;padding:4px 6px;margin-left:-6px;border-radius:8px;font-size:12px;font-weight:800;color:var(--muted);cursor:pointer}
+.deliver-strip-title:hover{background:var(--chip);color:var(--ink)}
+.deliver-strip-chev{display:grid;place-items:center;transition:transform .18s ease}
+.deliver-strip-chev svg{width:14px;height:14px}
+.deliver-strip.collapsed .deliver-strip-chev{transform:rotate(-90deg)}
+.deliver-strip-close{margin-left:auto;flex:none;border:none;background:none;width:26px;height:26px;border-radius:8px;display:grid;place-items:center;color:var(--muted);cursor:pointer}
+.deliver-strip-close:hover{background:var(--chip);color:var(--ink)}
+.deliver-strip-close svg{width:14px;height:14px}
 .deliver-card{position:relative;display:flex;align-items:center;gap:14px;border:1px solid var(--line);border-radius:16px;background:var(--panel);padding:14px 16px;margin-bottom:10px}
 .deliver-ic{flex:none;width:44px;height:44px;border-radius:12px;background:var(--chip);display:grid;place-items:center;color:var(--ink2)}
 .deliver-ic svg{width:22px;height:22px}

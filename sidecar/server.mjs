@@ -148,7 +148,7 @@ const dataDir = resolve(dunce(process.env.MEMCHAIN_DATA_DIR) || join(here, '..',
 const dbPath = join(dataDir, 'memchain.db');
 const credPath = join(dataDir, 'credentials.json');
 const port = +(process.env.MEMCHAIN_PORT || 17890);
-const VERSION = '0.5.1';
+const VERSION = '0.5.4';
 // 默认工作区：壳传 MEMCHAIN_WORKSPACE=AppData/workspace 并预创建；
 // 无壳直跑时回退应用根 workspace。目录建不出来（被同名文件占、权限、
 // 只读安装目录）时退到数据目录下 workspace 再退用户目录，宁可换个
@@ -247,6 +247,24 @@ const channels = {
   // 生成回复/多智能体长 op 不再堵成员 join/push/pull（审计 P0）。
   teamRoom: { proc: null, buf: '', waiters: [], chain: Promise.resolve() },
 };
+// 停止/超时杀整棵进程树：只杀 core 直系，run_command 的
+// shell/工具子进程还活着继续烧 CPU/改文件（Avery 实机停止慢）。
+function killCoreTree(c) {
+  if (!c || c.killed) return;
+  const pid = c.pid;
+  try {
+    if (process.platform === 'win32' && pid) {
+      spawn('taskkill', ['/T', '/F', '/PID', String(pid)],
+        { stdio: 'ignore', windowsHide: true }).on('error', () => {});
+    } else if (pid) {
+      // 先递归杀后代（工具自成进程组，组杀够不着），再杀 core
+      spawn('sh', ['-c',
+        'kill_tree(){ for p in $(pgrep -P "$1" 2>/dev/null); do kill_tree "$p"; done; kill -KILL "$1" 2>/dev/null; }; kill_tree "$1"',
+        'sh', String(pid)], { stdio: 'ignore' }).on('error', () => {});
+    }
+  } catch { /* 兜底直系杀 */ }
+  try { c.kill(); } catch {}
+}
 function ensureCore(ch, channel = 'main') {
   if (ch.proc && !ch.proc.killed) return ch.proc;
   const bin = coreBin(); if (!bin) return null;
@@ -305,14 +323,19 @@ function callCore(reqObj, timeoutMs, onEvent, channel = 'main', opts = {}) {
   let queueTimer = null, execTimer = null;
   let settleResolve; let settleReject;
   const clearTimers = () => { clearTimeout(queueTimer); clearTimeout(execTimer); };
+  let onAbort = null;
+  const detachAbort = () => {
+    if (onAbort && opts.signal) opts.signal.removeEventListener('abort', onAbort);
+    onAbort = null;
+  };
   const p = new Promise((resolve2, reject) => {
     settleResolve = v => {
       if (settled) return;
-      settled = true; clearTimers(); resolve2(v);
+      settled = true; clearTimers(); detachAbort(); resolve2(v);
     };
     settleReject = e => {
       if (settled) return;
-      settled = true; clearTimers(); reject(e);
+      settled = true; clearTimers(); detachAbort(); reject(e);
     };
   });
   const armExec = ms => {
@@ -322,19 +345,34 @@ function callCore(reqObj, timeoutMs, onEvent, channel = 'main', opts = {}) {
       const c = waiter?.proc;
       ch.waiters = ch.waiters.filter(w => w !== waiter);
       if (c) {
-        try { c.kill(); } catch {}
+        killCoreTree(c);
         if (ch.proc === c) ch.proc = null;
       }
       settleReject(new Error('Rust 核心响应超时'));
     }, ms);
     if (waiter) waiter.timer = execTimer;
   };
+  if (opts.signal) {
+    onAbort = () => {
+      if (settled) return;
+      const c = waiter?.proc;
+      if (waiter) ch.waiters = ch.waiters.filter(w => w !== waiter);
+      if (started && c) {
+        killCoreTree(c);
+        if (ch.proc === c) ch.proc = null;
+      }
+      const e = new Error('已停止生成'); e.name = 'AbortError';
+      settleReject(e);
+    };
+    if (opts.signal.aborted) queueMicrotask(onAbort);
+    else opts.signal.addEventListener('abort', onAbort, { once: true });
+  }
   queueTimer = setTimeout(() => {
     if (settled || started) return;
     settleReject(new Error('Rust 核心响应超时（排队等待超时，该请求未执行）'));
   }, queueLimit);
   const run = () => {
-    if (settled) return; // 排队已超时：跳过执行，队列继续
+    if (settled) return; // 排队已超时/已停止：跳过执行，队列继续
     started = true;
     clearTimeout(queueTimer);
     const c = ensureCore(ch, channel);
@@ -446,7 +484,8 @@ async function coreData(op, payload = {}, opts = {}) {
   try {
     r = await callCore({ ...clean, ...ctx }, opts.timeout, opts.onEvent, opts.channel, opts);
   } catch (e) {
-    const reason = /排队等待超时/.test(e.message) ? 'core_queue_timeout'
+    const reason = e.name === 'AbortError' ? 'aborted'
+      : /排队等待超时/.test(e.message) ? 'core_queue_timeout'
       : /响应超时/.test(e.message) ? 'core_timeout' : 'core_exited';
     return { status: 502, body: { ok: false, reason,
       hint: scrubVerbatimText('Rust 核心响应异常：' + e.message) } };
@@ -1080,6 +1119,8 @@ async function relayChatRoute(req, res, b, remoteIp) {
     return json(res, 503, { ok: false, reason: 'core_outdated',
       hint: '队长机核心组件未就绪，分配模型暂时不可用：让队长更新忆链后再试' }), true;
   relayInflight.set(grant.id, running + 1);
+  const clientCtl = new AbortController();
+  res.once('close', () => { if (!res.writableEnded) clientCtl.abort(); });
   let headersSent = false;
   let streamFailed = false;
   let usage = null;
@@ -1116,7 +1157,7 @@ async function relayChatRoute(req, res, b, remoteIp) {
           usage = ev.usage;
           sse({ choices: [], usage: ev.usage });
         }
-      }, 'model', { idleMs: 180000, queueTimeoutMs: 120000 });
+      }, 'model', { idleMs: 180000, queueTimeoutMs: 120000, signal: clientCtl.signal });
     const out = r && r.body ? r.body : r;
     if (!r.ok || (out && out.ok === false)) {
       const hint = scrubVerbatimText(
@@ -1459,10 +1500,12 @@ async function relayMemberChat(req, res, b) {
   if (!hit)
     return json(res, 403, { ok: false, reason: 'relay_revoked',
       hint: '这个队员智能体授权已失效或还没同意：重新右击对话组成超级智能体申请，或切回自己的模型' });
+  const clientCtl = new AbortController();
+  res.once('close', () => { if (!res.writableEnded) clientCtl.abort(); });
   let upstream;
   try {
     upstream = await fetch(`${hit.captainUrl}/api/team/model-relay-chat`, {
-      signal: AbortSignal.timeout(180000),
+      signal: AbortSignal.any([clientCtl.signal, AbortSignal.timeout(180000)]),
       method: 'POST',
       headers: { 'content-type': 'application/json', 'x-memchain-client': '1' },
       body: JSON.stringify({
@@ -1499,7 +1542,7 @@ async function relayMemberChat(req, res, b) {
 // 超级智能体多路并行（0.4.98）：slots 含 team-super 时
 // sidecar 编排——自己模型走本机 core、队员智能体经队员机
 // 中转，全部并行执行同一任务，主智能体汇总裁决。
-async function superSlotCall(slot, task, b) {
+async function superSlotCall(slot, task, b, signal) {
   const prompt = `你是超级智能体的一路。独立完成下面任务，给出证据与结论，不要等其他路。\n\n${task}`;
   if (slot.startsWith('team-super / ')) {
     const st = loadRelayState();
@@ -1513,7 +1556,8 @@ async function superSlotCall(slot, task, b) {
       headers: { 'content-type': 'application/json', 'x-memchain-client': '1' },
       body: JSON.stringify({ token: hit.token,
         messages: [{ role: 'user', content: prompt }] }),
-      signal: AbortSignal.timeout(180000),
+      signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(180000)])
+        : AbortSignal.timeout(180000),
     });
     const text = await r.text();
     if (!r.ok) throw new Error(`队员智能体调用失败 HTTP ${r.status}`);
@@ -1534,13 +1578,13 @@ async function superSlotCall(slot, task, b) {
     workspace: workspaceRoot, codeVersion: VERSION,
     nodePath: process.execPath }, 600000,
     ev => { if (ev.event === 'delta') out += ev.content || ''; },
-    'model', { idleMs: 180000, queueTimeoutMs: 120000 });
+    'model', { idleMs: 180000, queueTimeoutMs: 120000, signal });
   const body = r && r.body ? r.body : r;
   if (!r.ok || (body && body.ok === false))
     throw new Error((body && body.hint) || r.hint || '本机模型调用失败');
   return out;
 }
-async function superMultiCompute(b, onEvent = () => {}) {
+async function superMultiCompute(b, onEvent = () => {}, signal) {
   const slots = (Array.isArray(b.slots) ? b.slots : [])
     .map(x => String(x || '').trim()).filter(Boolean).slice(0, 12);
   const task = String(b.task || '').slice(0, 60000);
@@ -1548,10 +1592,10 @@ async function superMultiCompute(b, onEvent = () => {}) {
   const settled = await Promise.allSettled(
     slots.map((slot, i) => { const t0 = Date.now();
       onEvent({ event: 'progress', kind: 'lane-start', agent: `路${i + 1}`, text: `路${i + 1} ${slot} 开始执行` });
-      // 0.5.1 心跳：长路每 15 秒报已用时，不再无声转圈
+      // 0.5.4 心跳：长路每 15 秒报已用时，不再无声转圈
       const hb = setInterval(() => onEvent({ event: 'progress', kind: 'thinking', agent: `路${i + 1}`,
         text: `路${i + 1} 执行中 · 已 ${Math.round((Date.now() - t0) / 1000)}s` }), 15000);
-      return superSlotCall(slot, task, b).then(v => { clearInterval(hb);
+      return superSlotCall(slot, task, b, signal).then(v => { clearInterval(hb);
         onEvent({ event: 'progress', kind: 'lane-done', agent: `路${i + 1}`,
           text: `路${i + 1} 完成（${Math.round((Date.now() - t0) / 1000)}s）` }); return v; },
         e => { clearInterval(hb);
@@ -1564,14 +1608,18 @@ async function superMultiCompute(b, onEvent = () => {}) {
     text: r.status === 'fulfilled' ? r.value
       : `这一路失败：${scrubVerbatimText(r.reason?.message || '未知错误')}`,
   }));
+  if (signal?.aborted) { const e = new Error('已停止生成'); e.name = 'AbortError'; throw e; }
   const okSteps = steps.filter((x, i) => settled[i].status === 'fulfilled');
   let final = okSteps.map(x => x.text).join('\n\n');
   if (okSteps.length > 1) {
     try {
       final = await superSlotCall(slots[0],
         `汇总裁决下面 ${okSteps.length} 路并行结果，冲突以证据为准，给最终结论。\n\n任务：${task}\n\n`
-        + okSteps.map((x, i) => `【路${i + 1}】\n${x.text}`).join('\n\n'), b);
-    } catch { /* 汇总失败保留各路原文，不假装 */ }
+        + okSteps.map((x, i) => `【路${i + 1}】\n${x.text}`).join('\n\n'), b, signal);
+    } catch (e) {
+      if (signal?.aborted) throw e;
+      /* 汇总失败保留各路原文，不假装 */
+    }
   }
   onEvent({ event: 'progress', kind: 'multi-done', text: '各路完成，主智能体已汇总' });
   return { ok: true, mode: 'super', steps, final };
@@ -2267,21 +2315,26 @@ const server = createServer({ maxHeaderSize: 65536 }, async (req, res) => {
       const mb = await bodyJson(req);
       // 0.4.98 多智能体进度 SSE：每路完成即推事件，不再转圈干等
       res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-store', connection: 'keep-alive' });
-      const sse = o => res.write('data: ' + JSON.stringify(o) + '\n\n');
+      const clientCtl = new AbortController();
+      res.once('close', () => { if (!res.writableEnded) clientCtl.abort(); });
+      const sse = o => { if (!res.writableEnded && !res.destroyed) res.write('data: ' + JSON.stringify(o) + '\n\n'); };
       sse({ memchain_event: { event: 'progress', kind: 'multi-start', text: '多智能体已启动，各路并行执行中' } });
       try {
         let out;
         if (Array.isArray(mb.slots) && mb.slots.some(x => String(x).startsWith('team-super / '))) {
-          out = await superMultiCompute(mb, ev => sse({ memchain_event: ev }));
+          out = await superMultiCompute(mb, ev => sse({ memchain_event: ev }), clientCtl.signal);
         } else {
           const r = await callCore({ body: mb, op: 'multi.send', dbPath, credPath, dataDir, appRoot, workspace: workspaceRoot, codeVersion: VERSION, nodePath: process.execPath }, 2100000,
-            ev => { if (ev.event === 'progress' || ev.event === 'tool') sse({ memchain_event: ev }); }, 'multi', { idleMs: 1800000 });
+            ev => { if (ev.event === 'progress' || ev.event === 'tool') sse({ memchain_event: ev }); }, 'multi', { idleMs: 1800000, signal: clientCtl.signal });
           out = r && r.body ? r.body : r;
           if (!r.ok || (out && out.ok === false)) throw new Error(scrubVerbatimText((out && out.hint) || r.hint || r.error || '多智能体调用失败'));
         }
         sse({ multi_result: out });
-      } catch (e) { sse({ error: { message: scrubVerbatimText(e.message) } }); }
-      res.write('data: [DONE]\n\n'); return res.end();
+      } catch (e) {
+        if (!clientCtl.signal.aborted) sse({ error: { message: scrubVerbatimText(e.message) } });
+      }
+      if (!res.writableEnded && !res.destroyed) { res.write('data: [DONE]\n\n'); return res.end(); }
+      return;
     }
     if (await dispatchRoute(req, res, path, method, url)) return;
 
@@ -2299,13 +2352,16 @@ const server = createServer({ maxHeaderSize: 65536 }, async (req, res) => {
         hint: 'Rust 核心组件版本太旧或未就绪，不支持模型对话：请安装最新版忆链安装包后重试（热更新换不了核心组件，本版需重装一次）' });
       let headersSent = false;
       let streamFailed = false;
+      const clientCtl = new AbortController();
+      res.once('close', () => { if (!res.writableEnded) clientCtl.abort(); });
       const ensureSse = () => {
-        if (headersSent) return;
+        if (headersSent || res.writableEnded || res.destroyed) return;
         headersSent = true;
         res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8',
           'cache-control': 'no-store', connection: 'keep-alive' });
       };
-      const sse = obj => { ensureSse(); res.write('data: ' + JSON.stringify(obj) + '\n\n'); };
+      const sse = obj => { ensureSse();
+        if (!res.writableEnded && !res.destroyed) res.write('data: ' + JSON.stringify(obj) + '\n\n'); };
       try {
         const r = await callCore({ body: b, op: 'chat.send', dbPath, credPath, dataDir, appRoot,
           workspace: workspaceRoot, codeVersion: VERSION, nodePath: process.execPath,
@@ -2321,7 +2377,7 @@ const server = createServer({ maxHeaderSize: 65536 }, async (req, res) => {
             // 0.4.98 思索进度/工具事件透传，前端实时流程面板
             if (ev.event === 'progress' || ev.event === 'tool')
               sse({ memchain_event: ev }); },
-          'main', { idleMs: 180000, queueTimeoutMs: 120000 });
+          'main', { idleMs: 180000, queueTimeoutMs: 120000, signal: clientCtl.signal });
         const out = r && r.body ? r.body : r;
         if (!r.ok || (out && out.ok === false)) {
           const hint = scrubVerbatimText((out && out.hint) || r.hint || r.error || '模型调用失败');
@@ -2337,12 +2393,14 @@ const server = createServer({ maxHeaderSize: 65536 }, async (req, res) => {
             ...(typeof out?.status === 'number' ? { status: out.status } : {}) });
         }
       } catch (e) {
+        if (clientCtl.signal.aborted) return;
         if (!headersSent)
           return json(res, 502, { ok: false, reason: 'core_error',
             hint: scrubVerbatimText('Rust 核心响应异常：' + e.message) });
         streamFailed = true;
         sse({ error: { message: scrubVerbatimText(e.message) } });
       }
+      if (clientCtl.signal.aborted) return;
       ensureSse();
       // 出错后不再补 [DONE]：[DONE] 是正常终局标记，补了会让
       // 只看终局的客户端把失败当完整回复。错误事件已如实发出，

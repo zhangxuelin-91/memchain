@@ -27,6 +27,7 @@ import {
 import {
   estimateTokens, loadOutbox, queueOutbox, recordUsage, removeOutbox,
 } from '../lib/agentTools';
+import { reportTokens } from '../lib/tokRate';
 
 const LS = {
   theme: 'memchain-theme',
@@ -341,7 +342,11 @@ let reloadPromise: Promise<void> | null = null;
 const inflight = new Set<string>();
 /** 当前生成的中止控制器（停止生成按钮用）；无生成时 null */
 const chatAborts = new Map<string, AbortController>();
-const generatingSids = new Set<string>();
+const generatingSids = new Map<string, AbortController>();
+/** 每轮生成的所有权记录：停止时同步收尾，旧轮迟到回调不得碰新一轮。 */
+const chatGenerations = new Map<AbortController, {
+  key: string; sid?: string; assistant: boolean; meta?: string;
+}>();
 const loadInflight = new Map<string, Promise<void>>();
 
 export const useAppStore = create<AppState>()((set, get) => {
@@ -849,6 +854,12 @@ export const useAppStore = create<AppState>()((set, get) => {
       const abort = new AbortController();
       let busyKey = st.activeId ?? '__new__';
       chatAborts.set(busyKey, abort);
+      chatGenerations.set(abort, { key: busyKey, assistant: false });
+      const throwIfStopped = () => {
+        if (abort.signal.aborted) {
+          const e = new Error('已停止生成'); e.name = 'AbortError'; throw e;
+        }
+      };
       set((s2) => ({ busy: true, busyIds: [...new Set([...s2.busyIds, busyKey])] }));
       // 受理确认与整轮生成解耦：用户消息落库即 true，落库前失败即 false
       let accept!: (ok: boolean) => void;
@@ -866,17 +877,21 @@ export const useAppStore = create<AppState>()((set, get) => {
             await loadSessionData(sess.id);
             sess = get().sessions.find((s) => s.id === sess?.id) ?? sess;
           }
+          throwIfStopped();
           const sid = sess.id;
           if (busyKey !== sid) { chatAborts.delete(busyKey); chatAborts.set(sid, abort); }
-          busyKey = sid; generatingSids.add(sid);
+          busyKey = sid; generatingSids.set(sid, abort);
+          const genRec = chatGenerations.get(abort);
+          if (genRec) { genRec.key = sid; genRec.sid = sid; }
           set((s2) => ({ busyIds: [...new Set([...s2.busyIds.filter((x) => x !== '__new__'), sid])],
-            generatingId: sid, generatingIds: [...generatingSids] }));
+            generatingId: sid, generatingIds: [...generatingSids.keys()] }));
           const slot = get().multi.enabled ? get().multi.slots[0] : get().modelId;
 
           // 2) 优化在输入框内完成（停顿自动优化、可改可还原，Composer 负责）；
           //    发送只发输入框当前内容，不在发送时/发送后偷偷改（单文件 v53 口径）
           //    附件与 @引用在此展开拼进全文落库（展示层折叠），模型/记忆看全文
           const mentionBlocks = await expandMentions(text, sid).catch((e) => {
+            throwIfStopped();
             showNotice(`引用展开失败，按原文发送：${errText(e)}`);
             return [] as MentionBlock[];
           });
@@ -919,6 +934,7 @@ export const useAppStore = create<AppState>()((set, get) => {
           } else if (attachments.some((a) => a.kind === 'file')) {
             showNotice('还没读到工作区路径，文件附件本轮没落盘，模型读不到它');
           }
+          throwIfStopped();
           const sendText = composeStoredText(
             text || '（见附件）', attachments, mentionBlocks);
           const userMeta = '刚刚';
@@ -943,6 +959,7 @@ export const useAppStore = create<AppState>()((set, get) => {
             }));
             throw e;
           }
+          throwIfStopped();
           accept(true);
           // 目标条自动设定：非常复杂的需求才派生（手动管过的不碰）
           maybeAutoGoal(sid, text);
@@ -958,6 +975,8 @@ export const useAppStore = create<AppState>()((set, get) => {
           if (get().multi.enabled) {
             replyMeta = '多智能体协同';
             const multiStart = Date.now();
+            const genRecM = chatGenerations.get(abort);
+            if (genRecM) { genRecM.assistant = true; genRecM.meta = replyMeta; }
             patchLocal(sid, (s) => ({
               ...s, messages: [...s.messages,
                 { role: 'assistant', text: '多智能体分工执行中…', meta: replyMeta, created: Date.now(),
@@ -974,10 +993,15 @@ export const useAppStore = create<AppState>()((set, get) => {
                 task: sendText, durationMin: m.durationMin,
                 mode: m.mode ?? 'auto',
                 signal: abort.signal, domains: get().domains, role: get().role ?? undefined, sessionId: sid,
-                onEvent: (text, kind) => patchLocal(sid, (s) => ({ ...s, messages: s.messages.map((msg, i) =>
+                onEvent: (text, kind) => { if (abort.signal.aborted) return; patchLocal(sid, (s) => ({ ...s, messages: s.messages.map((msg, i) =>
                   i === s.messages.length - 1 && msg.trace
-                    ? { ...msg, trace: { ...msg.trace, events: [...msg.trace.events.slice(-199), { kind: kind ?? 'info', at: Date.now(), text }] } } : msg) })),
+                    ? { ...msg, trace: { ...msg.trace, events: [...msg.trace.events.slice(-199), { kind: kind ?? 'info', at: Date.now(), text }] } } : msg) })); },
               });
+              // 多路结果整段到达：按全程平均速率报入滑窗，
+              // 显示的是真平均 tok/s，不是一次性尖峰
+              reportTokens(Math.round(
+                estimateTokens(r.steps.map((x) => x.text).join('') + r.final)
+                / Math.max(1, (Date.now() - multiStart) / 1000) * 3));
               reply = [
                 ...r.steps.map((x) => `【${x.agent} · ${x.phase}】\n${x.text}`),
                 `【主智能体结论】\n${r.final}`,
@@ -986,13 +1010,12 @@ export const useAppStore = create<AppState>()((set, get) => {
             } catch (e) {
               if (abort.signal.aborted) {
                 reply = '已停止生成。';
-                showNotice('已停止多智能体协同');
               } else {
                 reply = `调用失败：${errText(e)}\n消息已保存在本机对话中，修好配置后重新发送即可。`;
                 showNotice('多智能体调用失败，原因已写在回复里');
               }
             }
-            patchLocal(sid, (s) => ({
+            if (!abort.signal.aborted) patchLocal(sid, (s) => ({
               ...s,
               messages: s.messages.map((msg, i) =>
                 i === s.messages.length - 1 ? { ...msg, text: reply,
@@ -1027,6 +1050,8 @@ export const useAppStore = create<AppState>()((set, get) => {
               }
             }
             const traceStart = Date.now();
+            const genRecC = chatGenerations.get(abort);
+            if (genRecC) { genRecC.assistant = true; genRecC.meta = slot; }
             patchLocal(sid, (s) => ({
               ...s, messages: [...s.messages,
                 { role: 'assistant', text: '', meta: slot, created: Date.now(),
@@ -1066,7 +1091,10 @@ export const useAppStore = create<AppState>()((set, get) => {
             // 模型 usage 真值末帧到达即换真值定格；无真值全程标注估算
             const promptEst = estimateTokens(sendText);
             let realUsage = null as api.ChatUsage | null;
-            const pushTrace = (kind: string, text: string) => patchLocal(sid, (s) => ({
+            const pushTrace = (kind: string, text: string) => {
+              if (abort.signal.aborted) return;
+              if (kind === 'reasoning') reportTokens(estimateTokens(text));
+              patchLocal(sid, (s) => ({
               ...s, messages: s.messages.map((m, i) => {
                 const tr = m.trace;
                 if (i !== s.messages.length - 1 || !tr) return m;
@@ -1079,8 +1107,15 @@ export const useAppStore = create<AppState>()((set, get) => {
                     { kind, text: text.slice(0, 400), at: Date.now() }];
                 return { ...m, trace: { ...tr, events } };
               }),
-            }));
-            const flush = (full: string) => patchLocal(sid, (s) => ({
+            })); };
+            let prevReplyEst = 0;
+            const flush = (full: string) => {
+              if (abort.signal.aborted) return;
+              // 0.5.4 实时 tok/s：回复估算增量报聚合计数
+              const est = estimateTokens(full);
+              if (est > prevReplyEst) reportTokens(est - prevReplyEst);
+              prevReplyEst = Math.max(prevReplyEst, est);
+              patchLocal(sid, (s) => ({
               ...s,
               messages: s.messages.map((m, i) =>
                 i === s.messages.length - 1 ? {
@@ -1094,7 +1129,7 @@ export const useAppStore = create<AppState>()((set, get) => {
                       estimated: true,
                     },
                 } : m),
-            }));
+            })); };
             // 作用域开关真消费：当前会话生效名单随 chat 发后端
             // （core 校验+注入）；旧 core 不消费时明说降级不假装
             const scope = effectiveScope(get().sessions, get().scopes, sid);
@@ -1117,6 +1152,7 @@ export const useAppStore = create<AppState>()((set, get) => {
                   effort: get().effort, signal: abort.signal,
                   domains: get().domains, role: get().role ?? undefined,
                     onDelta: (_d, full) => {
+                    if (abort.signal.aborted) return;
                     const now = Date.now();
                     if (now - lastFlush > 60) { lastFlush = now; flush(full); }
                   },
@@ -1178,7 +1214,6 @@ export const useAppStore = create<AppState>()((set, get) => {
                 reply = partial?.trim()
                   ? `${partial.replace(/\s+$/, '')}\n\n（已停止生成）`
                   : '（已停止生成）';
-                showNotice('已停止生成，已收到的部分已保留');
               } else if (partial?.trim()) {
                 reply = `${partial.replace(/\s+$/, '')}\n\n（回复中断：${errText(e)}）`;
                 showNotice('回复中途中断，已收到的部分已保留，原因附在回复下方');
@@ -1194,6 +1229,7 @@ export const useAppStore = create<AppState>()((set, get) => {
               i === s.messages.length - 1 && m.trace
                 ? { ...m, trace: { ...m.trace, endedAt: Date.now() } } : m) }));
           }
+          if (abort.signal.aborted) return;
           // 文件真交付：deliver 块（或「不能发附件」救援）真写进
           // 本对话工作路径，消息换成文档卡标记再落库（刷新还在）；
           // 写失败在回复里明示原因并保留内容，不出假卡。
@@ -1243,14 +1279,19 @@ export const useAppStore = create<AppState>()((set, get) => {
           }
         } catch (e) {
           accept(false);
-          showNotice(`发送失败，输入已保留：${errText(e)}`);
+          if (!abort.signal.aborted) showNotice(`发送失败，输入已保留：${errText(e)}`);
         } finally {
-          if (chatAborts.get(busyKey) === abort) chatAborts.delete(busyKey);
-          generatingSids.delete(busyKey);
-          set((s2) => { const busyIds = s2.busyIds.filter((x) => x !== busyKey);
-            return { busy: busyIds.length > 0, busyIds,
-              generatingId: [...generatingSids][0] ?? null,
-              generatingIds: [...generatingSids] }; });
+          chatGenerations.delete(abort);
+          const ownsBusy = chatAborts.get(busyKey) === abort;
+          if (ownsBusy) chatAborts.delete(busyKey);
+          if (generatingSids.get(busyKey) === abort) generatingSids.delete(busyKey);
+          // 停止后用户已发新一轮：旧轮 finally 不得清新轮 busy
+          if (ownsBusy || !chatAborts.has(busyKey)) {
+            set((s2) => { const busyIds = s2.busyIds.filter((x) => x !== busyKey);
+              return { busy: busyIds.length > 0, busyIds,
+                generatingId: [...generatingSids.keys()][0] ?? null,
+                generatingIds: [...generatingSids.keys()] }; });
+          }
         }
       })();
       return accepted;
@@ -1258,8 +1299,57 @@ export const useAppStore = create<AppState>()((set, get) => {
 
     stopGeneration: () => {
       const id = get().activeId;
-      const ctl = id ? chatAborts.get(id) : undefined;
-      if (ctl) { ctl.abort(); showNotice('正在停止这个对话的生成…'); }
+      const ctl = (id ? chatAborts.get(id) : undefined) ?? chatAborts.get('__new__');
+      if (!ctl) {
+        // 无在途控制器但 busy 残留：直接清，UI 不许卡死
+        if (id && get().busyIds.includes(id)) {
+          generatingSids.delete(id);
+          set((s2) => { const busyIds = s2.busyIds.filter((x) => x !== id);
+            return { busy: busyIds.length > 0, busyIds,
+              generatingId: [...generatingSids.keys()][0] ?? null,
+              generatingIds: [...generatingSids.keys()] }; });
+          showNotice('已停止生成');
+        }
+        return;
+      }
+      const rec = chatGenerations.get(ctl);
+      const sid = rec?.sid ?? id ?? undefined;
+      // 1) 先同步收尾可见消息 + 立即恢复 UI，不等网络/落库/提炼
+      let stoppedText = '';
+      let stoppedMeta = rec?.meta ?? '已停止生成';
+      if (sid && rec?.assistant) {
+        patchLocal(sid, (s) => {
+          const idx = s.messages.map((m) => m.role).lastIndexOf('assistant');
+          if (idx < 0) return s;
+          const msg = s.messages[idx];
+          stoppedMeta = msg.meta || stoppedMeta;
+          const base = msg.text === '多智能体分工执行中…' ? '' : msg.text.replace(/\s+$/, '');
+          stoppedText = base.includes('（已停止生成）') ? base
+            : base ? `${base}\n\n（已停止生成）` : '（已停止生成）';
+          const messages = [...s.messages];
+          messages[idx] = { ...msg, text: stoppedText,
+            trace: msg.trace ? { ...msg.trace, endedAt: Date.now(),
+              events: [...msg.trace.events.slice(-199),
+                { kind: 'info', at: Date.now(), text: '用户已停止生成' }] } : msg.trace };
+          return { ...s, messages };
+        });
+      }
+      for (const [k, v] of [...chatAborts]) if (v === ctl) chatAborts.delete(k);
+      if (sid && generatingSids.get(sid) === ctl) generatingSids.delete(sid);
+      set((s2) => {
+        const busyIds = s2.busyIds.filter((x) => x !== sid && x !== rec?.key && x !== '__new__');
+        return { busy: busyIds.length > 0, busyIds,
+          generatingId: [...generatingSids.keys()][0] ?? null,
+          generatingIds: [...generatingSids.keys()] };
+      });
+      // 2) 再中止流：fetch 断开 → sidecar 杀 core 进程树（工具一并停）
+      ctl.abort();
+      showNotice('已停止生成，已收到的部分已保留');
+      // 3) 部分回复后台落库，不阻塞 UI；失败明示
+      if (sid && stoppedText) {
+        void api.postMessage(sid, 'assistant', stoppedText, stoppedMeta)
+          .catch((e) => showNotice(`已停止，但部分回复没能落库：${errText(e)}`));
+      }
     },
 
     semanticEdit: async (instruction, slot) => {

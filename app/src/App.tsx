@@ -1778,6 +1778,7 @@ export default function App() {
               if (!session) { s.showNotice('先新建或选中一个对话，再设定目标。'); return; }
               openTextDlg({ kind: 'goal', initial: session.goal ?? '' });
             }}
+            onClearGoal={() => { void s.setGoal(''); }}
             onPermissionChange={s.setPermission}
             onModelChange={(id) => { s.setModel(id); s.showNotice(`已切换模型：${id}`); }}
             onEffortChange={s.setEffort}

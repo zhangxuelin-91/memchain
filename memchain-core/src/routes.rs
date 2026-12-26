@@ -5569,6 +5569,34 @@ pub(crate) fn handle_team_push_remote(req: &Json) -> Json {
     if base.is_empty() || code.is_empty() || member_id.is_empty() || kind.is_empty() {
         return http_err(400, "缺队长机地址、邀请码、成员标识或事件类型");
     }
+    // 成员机转发前先按远程白名单自检：队长专属类型（task/
+    // skill-scope/model-assign 等）本机就拒绝，不转发。队长机
+    // 按来源 IP 判 remote 仍是真值防线（绕过本机直连队长机
+    // 照样被拒）；这里堵的是同机双实例/队长机与成员同机时
+    // 来源回环被当本地、伪造队长事件直达房间日志的口子
+    // （2026-12-26 比赛实验实测 skill-scope 伪造被接受）。
+    // is_member 传 true 只做类型/体积判定，成员身份由队长机验。
+    let payload_bytes = pick(req, &b, "payload")
+        .map(|v| v.to_line().len())
+        .unwrap_or(0);
+    let text_chars = if kind == "chat" || kind == "announce" {
+        pick(req, &b, "payload")
+            .and_then(|p| p.get("text"))
+            .and_then(|t| t.as_str())
+            .map(|t| t.trim().chars().count())
+    } else {
+        None
+    };
+    if let Err(hint) = memchain_team::collab::authorize_push(
+        &kind,
+        true,
+        true,
+        &member_id,
+        payload_bytes,
+        text_chars,
+    ) {
+        return http_err(403, &hint);
+    }
     let payload_json = match pick(req, &b, "payload") {
         Some(v) => v.to_line(),
         None => "null".to_string(),

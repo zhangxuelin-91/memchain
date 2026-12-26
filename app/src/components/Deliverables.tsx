@@ -1310,7 +1310,8 @@ export function DeliverableCard({ file, onMention }: {
   );
 }
 
-/** 对话底部交付区：有交付文件才出现，没有不占地方 */
+/** 对话底部交付区：有交付文件才出现；可收起/关闭，
+ * 关闭只藏底部条（右栏「文件」保留全部），新文件到达自动再出现。 */
 export function DeliverableStrip({ onMention }: {
   onMention?: (relPath: string) => void;
 }) {
@@ -1318,21 +1319,41 @@ export function DeliverableStrip({ onMention }: {
   const session = useActiveSession();
   const workPath = session?.workPath || s.health?.workspace || '';
   const files = useDeliverables();
+  const sid = session?.id ?? '';
+  const signature = files.map((f) => canonicalPathKey(f.path)).join('\u0000');
+  const [collapsed, setCollapsed] = useState(false);
+  const [dismissed, setDismissed] = useState('');
+  useEffect(() => { setCollapsed(false); }, [sid]);
   if (!files.length) return null;
+  if (dismissed === `${sid}\u0000${signature}`) return null;
   return (
-    <div className="deliver-strip" aria-label="本对话交付文件">
-      <div className="deliver-strip-title">交付文件（{files.length}）</div>
-      {files.slice(0, 6).map((f) => (
-        // key 带 sessionId+workPath+canonical（与右栏同口径，
-        // 0.4.19）：旧版只 path，切对话同名文件复用卡片组件，
-        // viewer/轮询串到上一个对话的文件。
-        <DeliverableCard
-          key={`${session?.id ?? ''}\u0000${workPath}\u0000${canonicalPathKey(f.path)}`}
-          file={f} onMention={onMention} />
-      ))}
-      {files.length > 6 && (
-        <p className="mp-intro">还有 {files.length - 6} 个，在右栏「文件」里看全部</p>
-      )}
+    <div className={`deliver-strip${collapsed ? ' collapsed' : ''}`}
+      aria-label="本对话交付文件">
+      <div className="deliver-strip-head">
+        <button type="button" className="deliver-strip-title"
+          aria-expanded={!collapsed}
+          title={collapsed ? '展开交付文件' : '收起交付文件'}
+          onClick={() => setCollapsed((v) => !v)}>
+          <span className="deliver-strip-chev">{IconChevronD}</span>
+          交付文件（{files.length}）
+        </button>
+        <button type="button" className="deliver-strip-close"
+          aria-label="关闭交付文件条（右栏文件仍保留）"
+          title="关闭（右栏「文件」仍保留全部）"
+          onClick={() => setDismissed(`${sid}\u0000${signature}`)}>
+          {IconClose}
+        </button>
+      </div>
+      {!collapsed && (<>
+        {files.slice(0, 6).map((f) => (
+          <DeliverableCard
+            key={`${session?.id ?? ''}\u0000${workPath}\u0000${canonicalPathKey(f.path)}`}
+            file={f} onMention={onMention} />
+        ))}
+        {files.length > 6 && (
+          <p className="mp-intro">还有 {files.length - 6} 个，在右栏「文件」里看全部</p>
+        )}
+      </>)}
     </div>
   );
 }

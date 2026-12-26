@@ -842,6 +842,27 @@ export function createChatSseParser(
  * 明说降级，health.chatTools 表示真工具环可用） */
 export interface ChatScope { mcp: string[]; skills: string[] }
 
+/** 读流与停止信号赛跑：WebView 里 fetch abort 偶有迟滞，
+ * 停止必须立刻返回，不能等下一帧/工具跑完。 */
+async function readWithAbort(
+  reader: ReadableStreamDefaultReader<Uint8Array>, signal?: AbortSignal,
+): Promise<ReadableStreamReadResult<Uint8Array>> {
+  if (!signal) return reader.read();
+  if (signal.aborted) {
+    void reader.cancel().catch(() => {});
+    const e = new Error('已停止生成'); e.name = 'AbortError'; throw e;
+  }
+  return Promise.race([
+    reader.read(),
+    new Promise<never>((_resolve, reject) => {
+      signal.addEventListener('abort', () => {
+        void reader.cancel().catch(() => {});
+        const e = new Error('已停止生成'); e.name = 'AbortError'; reject(e);
+      }, { once: true });
+    }),
+  ]);
+}
+
 export async function chatStream(args: {
   slot: string; sessionId: string; messages: ChatTurn[];
   scope?: ChatScope;
@@ -928,7 +949,7 @@ export async function chatStream(args: {
   const parser = createChatSseParser(args.onDelta, args.onUsage, args.onEvent);
   try {
     for (;;) {
-      const { done, value } = await reader.read();
+      const { done, value } = await readWithAbort(reader, args.signal);
       if (done) break;
       parser.push(dec.decode(value, { stream: true }));
       if (parser.done) {
@@ -1964,7 +1985,7 @@ export async function runMulti(args: {
       if (!r.ok || !r.body) throw new ApiError(`多智能体请求失败 ${r.status}`, r.status);
       const reader = r.body.getReader(); const dec = new TextDecoder();
       let buf = ''; let result: MultiResult | null = null;
-      for (;;) { const { done, value } = await reader.read(); if (done) break;
+      for (;;) { const { done, value } = await readWithAbort(reader, args.signal); if (done) break;
         buf += dec.decode(value, { stream: true });
         let i; while ((i = buf.indexOf('\n\n')) >= 0) { const frame = buf.slice(0, i); buf = buf.slice(i + 2);
           const line = frame.split('\n').find((x) => x.startsWith('data:')); if (!line) continue;
@@ -1980,8 +2001,11 @@ export async function runMulti(args: {
       return { mode: str(d.mode), steps: d.steps ?? [], final: str(d.final) };
   };
   // 带停止信号时不去重：停掉后同任务重发必须真重跑
-  return args.signal ? run()
-    : dedupeInflight(`multi:${slots.join('|')}:${args.task}`, run);
+  try { return await run(); } catch (e) {
+    if (args.signal?.aborted || (e instanceof Error && e.name === 'AbortError'))
+      throw new ApiError('已停止生成', 0, 'aborted');
+    throw e;
+  }
 }
 
 // ---------- 更新（关于页：检查/应用/通道/更新源，sidecar 已有接口） ----------

@@ -14,6 +14,7 @@ import { scrubVerbatimText } from '../lib/paths';
 import { extractDeliverMarkers } from '../lib/deliverFile';
 import { DeliverableCard } from './Deliverables';
 import { copyText } from '../lib/ui';
+import { useTokRate } from '../lib/tokRate';
 import { speakText, stopSpeaking } from '../lib/tts';
 import {
   downloadExport, loadOverlays, makeQuote, messageKey,
@@ -722,6 +723,7 @@ function TracePanel({ trace, live }: {
 
 export default function ChatView({ messages, sessionId = null, sessionTitle = '当前对话', consoleOpen = false, favoriteKeys, onToggleFavorite, onFavoriteMany, onEditAssistant, jumpRequest, busy, ctx, typing = false, onMessageAction, onAsk, onQuote, onQuoteMany, onExplain, onSaveMemory, onNotice, onExportDocument, tts }: ChatViewProps) {
   const pct = (v: number) => `${Math.max(0, Math.min(1, v)) * 100}%`;
+  const tokRate = useTokRate();
   // SLC 光束 Portal 到 body 固定层（0.4.24）：光束向左拖尾伸出
   // SLC 卡片是设计本意，但在中栏层叠里会被左栏 deco 盖住/切掉
   // （Avery 两次截图「还是被切了」）。挂 body 后物理上不在任何
@@ -782,6 +784,7 @@ export default function ChatView({ messages, sessionId = null, sessionTitle = '�
       .filter((_, i) => messages[i].role === 'user' && messages[i].text),
     [messages]);
   const [railOpen, setRailOpen] = useState(false);
+  const [railMoving, setRailMoving] = useState(false);
   const [activeTurn, setActiveTurn] = useState(-1);
   const panelRef = useRef<HTMLDivElement>(null);
   const flashRef = useRef<number | undefined>(undefined);
@@ -1101,7 +1104,9 @@ export default function ChatView({ messages, sessionId = null, sessionTitle = '�
       <div className="ctxbar">
         <div className="row">
           <span>上下文 · <b>SLC 三级缓存</b></span>
-          <span>{ctx?.label ?? '0 / 1M'}</span>
+          <span className="ctx-rate" title="所有对话/多智能体各路聚合生成速率（估算）">
+            {tokRate > 0 ? `≈ ${tokRate} tok/s · ` : ''}{ctx?.label ?? '0 / 1M'}
+          </span>
         </div>
         <div className="track" ref={trackRef}>
           <div className="track-clip">
@@ -1136,9 +1141,10 @@ export default function ChatView({ messages, sessionId = null, sessionTitle = '�
           stickRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 120;
           syncActiveTurn();
           el.classList.add('is-scrolling');
+          setRailMoving(true);
           window.clearTimeout(scrollHideRef.current);
           scrollHideRef.current = window.setTimeout(
-            () => el.classList.remove('is-scrolling'), 900);
+            () => { el.classList.remove('is-scrolling'); setRailMoving(false); }, 900);
         }}
       >
         <div className="thread" id="thread">
@@ -1256,7 +1262,7 @@ export default function ChatView({ messages, sessionId = null, sessionTitle = '�
       </div>
       {turns.length > 0 && (
         <nav
-          className={`turn-rail${railOpen ? ' open' : ''}`}
+          className={`turn-rail${railOpen ? ' open' : ''}${railMoving ? ' moving' : ''}`}
           aria-label="对话目录"
           onMouseEnter={() => setRailOpen(true)}
           onMouseLeave={() => setRailOpen(false)}
@@ -1267,8 +1273,8 @@ export default function ChatView({ messages, sessionId = null, sessionTitle = '�
         >
           <div
             className="turn-ticks"
-            style={turns.length > 28
-              ? { height: 'min(62vh, 560px)', justifyContent: 'space-between', gap: Math.max(2, Math.min(13, (560 - turns.length * 2) / Math.max(1, turns.length - 1))) }
+            style={turns.length > 18
+              ? { height: 'min(36vh, 320px)', justifyContent: 'space-between', gap: Math.max(2, Math.min(13, (320 - turns.length * 2) / Math.max(1, turns.length - 1))) }
               : undefined}
           >
             {turns.map((t) => (

@@ -1,8 +1,8 @@
 {
-  "version": "0.5.1",
-  "packageUrl": "package-0.5.1.json",
-  "sha256": "581ca191d2cf7fbd16efc3428773d28d77096286f235b4b75d670f365ded608e",
-  "notes": "查错审计修复",
+  "version": "0.5.4",
+  "packageUrl": "package-0.5.4.json",
+  "sha256": "1ed8ce9d6dc1d69477c95b7a1f0fe2f4c50481b85baadc1994aba38378bc9ed2",
+  "notes": "SLC实时tok/s刻度条目标管理",
   "installer": {
     "version": "0.4.63",
     "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.4.63/MemChain_0.4.63_x64-setup.exe",

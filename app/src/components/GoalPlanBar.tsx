@@ -10,6 +10,7 @@ import { IconChevronD, IconChevronR, IconScope } from './icons';
 
 const DONE_KEY = 'memchain-goal-tasks-done';
 const OPEN_KEY = 'memchain-goal-plan-open';
+const REMOVED_KEY = 'memchain-goal-tasks-removed';
 
 function loadMap(key: string): Record<string, unknown> {
   try {
@@ -21,13 +22,15 @@ function saveMap(key: string, map: Record<string, unknown>) {
   try { localStorage.setItem(key, JSON.stringify(map)); } catch { /* 存不了不挡 */ }
 }
 
-export default function GoalPlanBar({ sessionId, goal, goalAuto, userTexts, onSetGoal, onDispatch }: {
+export default function GoalPlanBar({ sessionId, goal, goalAuto, userTexts, onSetGoal, onClearGoal, onDispatch }: {
   sessionId?: string | null;
   goal?: string;
   goalAuto?: boolean;
   /** 本对话用户消息（判断是否非常复杂的需求、按需求拆任务） */
   userTexts: string[];
   onSetGoal?: () => void;
+  /** 移除目标（连同任务分布一起删，0.5.4 Avery） */
+  onClearGoal?: () => void;
   onDispatch?: (task: string) => void;
 }) {
   const demand = useMemo(() => findComplexDemand(userTexts), [userTexts]);
@@ -44,12 +47,15 @@ export default function GoalPlanBar({ sessionId, goal, goalAuto, userTexts, onSe
   const storeKey = `${sessionId ?? 'none'}|${goal ?? ''}`;
   const [open, setOpen] = useState(false);
   const [done, setDone] = useState<string[]>([]);
+  const [removed, setRemoved] = useState<string[]>([]);
   useEffect(() => {
     const openMap = loadMap(OPEN_KEY);
     setOpen(openMap[storeKey] === true);
     const doneMap = loadMap(DONE_KEY);
     const v = doneMap[storeKey];
     setDone(Array.isArray(v) ? v.map(String) : []);
+    const rv = loadMap(REMOVED_KEY)[storeKey];
+    setRemoved(Array.isArray(rv) ? rv.map(String) : []);
   }, [storeKey]);
 
   if (!show || !tasks.length) {
@@ -60,6 +66,9 @@ export default function GoalPlanBar({ sessionId, goal, goalAuto, userTexts, onSe
           <span className="ic-inline">{IconScope}</span>
           <span>最终目标：<b>{goal}</b></span>
           <button type="button" onClick={onSetGoal}>修改目标</button>
+          {onClearGoal && (
+            <button type="button" title="移除这个目标" onClick={onClearGoal}>移除</button>
+          )}
         </div>
       );
     }
@@ -85,6 +94,24 @@ export default function GoalPlanBar({ sessionId, goal, goalAuto, userTexts, onSe
     saveMap(DONE_KEY, map);
   };
 
+  const visibleTasks = tasks.filter((x) => !removed.includes(x.id));
+  const removeTask = (id: string) => {
+    const next = [...removed, id];
+    setRemoved(next);
+    const map = loadMap(REMOVED_KEY);
+    map[storeKey] = next;
+    saveMap(REMOVED_KEY, map);
+  };
+  const clearAll = () => {
+    for (const key of [DONE_KEY, OPEN_KEY, REMOVED_KEY]) {
+      const map = loadMap(key);
+      delete map[storeKey];
+      saveMap(key, map);
+    }
+    setDone([]); setRemoved([]); setOpen(false);
+    onClearGoal?.();
+  };
+
   return (
     <div className="goalplan" id="goalBar">
       <button
@@ -99,16 +126,20 @@ export default function GoalPlanBar({ sessionId, goal, goalAuto, userTexts, onSe
           最终目标：{goal}{effectiveAuto ? '（自动）' : ''}
         </span>
         <span className="goalplan-progress">
-          {doneCount}/{tasks.length} 个任务
+          {doneCount}/{visibleTasks.length} 个任务
         </span>
         <span className="ic-inline">{open ? IconChevronD : IconChevronR}</span>
       </button>
       <button type="button" className="goalplan-edit" onClick={onSetGoal}>
         修改目标
       </button>
+      {onClearGoal && (
+        <button type="button" className="goalplan-edit" title="删除目标和全部任务"
+          onClick={clearAll}>全部删除</button>
+      )}
       {open && (
         <ol className="goalplan-tasks">
-          {tasks.map((t, i) => {
+          {visibleTasks.map((t, i) => {
             const isDone = done.includes(t.id);
             return (
               <li key={t.id} className={`${isDone ? 'done' : ''}${t.final ? ' final' : ''}`}>
@@ -123,6 +154,8 @@ export default function GoalPlanBar({ sessionId, goal, goalAuto, userTexts, onSe
                     <small>{t.detail}</small>
                   </span>
                 </label>
+                <button type="button" className="chip-btn goalplan-run"
+                  title="移除这个任务" onClick={() => removeTask(t.id)}>移除</button>
                 {!isDone && onDispatch && (
                   <button type="button" className="chip-btn goalplan-run"
                     title="把这个任务派给 Agent 执行"
