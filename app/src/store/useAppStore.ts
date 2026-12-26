@@ -41,7 +41,6 @@ const LS = {
   collapsed: 'memchain-collapsed',
   domains: 'memchain-domains',
   role: 'memchain-role',
-  security: 'memchain-security-sessions',
 };
 const lsGet = (k: string): string | null => {
   try { return localStorage.getItem(k); } catch { return null; }
@@ -218,9 +217,6 @@ export interface AppState {
   /** 已选模型 slot「providerId / model」，null=未接入 */
   modelId: string | null;
   effort: EffortLevel;
-  /** 0.4.89 安全/CTF 模式：对话级开关（sessionId→开），本机保存 */
-  securitySessions: Record<string, boolean>;
-  toggleSecurity: (sessionId: string) => void;
   /** 已登录账号邮箱（账号在 sidecar SQLite；登录标记记在本机，null=未登录） */
   accountEmail: string | null;
   /** 左栏入口面板（团队/插件/多智能体），null=未打开 */
@@ -652,16 +648,6 @@ export const useAppStore = create<AppState>()((set, get) => {
     effort: (['minimal', 'low', 'medium', 'high', 'xhigh'].includes(lsGet(LS.effort) ?? '')
       ? lsGet(LS.effort) : 'medium') as EffortLevel,
     accountEmail: lsGet(LS.account),
-    securitySessions: lsJson<Record<string, boolean>>(LS.security) ?? {},
-    toggleSecurity: (sessionId) => {
-      const next = { ...get().securitySessions };
-      if (next[sessionId]) delete next[sessionId]; else next[sessionId] = true;
-      lsSet(LS.security, JSON.stringify(next));
-      set({ securitySessions: next });
-      showNotice(next[sessionId]
-        ? '安全/CTF 模式已开启：工具优先、证据校验、速度优先，知识检索带 CTF/安全领域'
-        : '安全/CTF 模式已关闭，恢复普通对话');
-    },
     panel: null,
     multi: loadMulti(),
     team: lsJson<TeamState>(LS.team),
@@ -947,7 +933,6 @@ export const useAppStore = create<AppState>()((set, get) => {
               const r = await api.runMulti({
                 slots: m.slots.filter(Boolean), task: sendText, durationMin: m.durationMin,
                 signal: abort.signal, domains: get().domains, role: get().role ?? undefined, sessionId: sid,
-                securityMode: !!get().securitySessions[sid],
               });
               reply = [
                 ...r.steps.map((x) => `【${x.agent} · ${x.phase}】\n${x.text}`),
@@ -1043,8 +1028,7 @@ export const useAppStore = create<AppState>()((set, get) => {
                   slot: curSlot, sessionId: sid, messages: history, scope,
                   effort: get().effort, signal: abort.signal,
                   domains: get().domains, role: get().role ?? undefined,
-                  securityMode: !!get().securitySessions[sid],
-                  onDelta: (_d, full) => {
+                    onDelta: (_d, full) => {
                     const now = Date.now();
                     if (now - lastFlush > 60) { lastFlush = now; flush(full); }
                   },

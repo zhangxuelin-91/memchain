@@ -3095,7 +3095,7 @@ pub(crate) fn handle_knowledge_search(req: &Json) -> Json {
             .iter()
             .filter_map(|v| v.as_str().map(|x| x.to_string()))
             .filter(|id| memchain_knowledge::domain_by_id(id).is_some())
-            .take(4)
+            .take(8)
             .collect(),
         _ => Vec::new(),
     };
@@ -3202,10 +3202,21 @@ pub(crate) fn handle_chat_send(req: &Json, emit: &mut dyn FnMut(Json)) -> Json {
             }
         },
     };
-    // 0.4.89 安全/CTF 模式（对话级开关随请求发）：开启注入
-    // CTF 工作流+工具优先+证据校验+速度优先，知识检索强制
-    // 带 ctf/security 领域；关闭即恢复普通对话，不残留。
-    let security_mode = matches!(b.get("securityMode"), Some(Json::Bool(true)));
+    // 0.4.91 去掉手动安全/CTF 开关：题目相关自动判定，
+    // 命中才注入 CTF 方法论并扩 ctf/security 领域检索；
+    // 用户已选 ctf 领域也算命中。不命中零注入。
+    let ctf_auto = {
+        let last_user_text = raw_messages.iter().rev()
+            .find(|m| m.get("role").and_then(|v| v.as_str()) == Some("user"))
+            .map(|m| match m.get("content") {
+                Some(Json::Str(s)) => s.clone(),
+                Some(v) if truthy(v) => js_string(v),
+                _ => String::new(),
+            }).unwrap_or_default();
+        let picked_ctf = matches!(b.get("domains"), Some(Json::Arr(items))
+            if items.iter().any(|v| v.as_str() == Some("ctf")));
+        picked_ctf || memchain_knowledge::ctf_related(&last_user_text)
+    };
     let mut resolved_client: Option<OpenAiClient> = None;
     // 作用域生效名单与 MCP 配置在 with_store 内算好带出：
     // spawn MCP 服务器（最长 10s/台）不能占着 store 全局锁
@@ -3358,7 +3369,7 @@ pub(crate) fn handle_chat_send(req: &Json, emit: &mut dyn FnMut(Json)) -> Json {
             }
         }
 
-        // 领域知识注入：用户选的 2 个领域内按本轮问题检索行业条目，
+        // 领域知识注入：用户多选领域（上限 8）内按本轮问题检索，
         // 与长期记忆并列注入；无命中不硬塞。domains 非法值忽略。
         {
             let mut domains: Vec<String> = match b.get("domains") {
@@ -3366,11 +3377,11 @@ pub(crate) fn handle_chat_send(req: &Json, emit: &mut dyn FnMut(Json)) -> Json {
                     .iter()
                     .filter_map(|v| v.as_str().map(|x| x.to_string()))
                     .filter(|id| memchain_knowledge::domain_by_id(id).is_some())
-                    .take(4)
+                    .take(8)
                     .collect(),
                 _ => Vec::new(),
             };
-            if security_mode {
+            if ctf_auto {
                 for d in ["ctf", "security"] {
                     if !domains.iter().any(|x| x == d) {
                         domains.push(d.to_string());
@@ -3412,9 +3423,9 @@ pub(crate) fn handle_chat_send(req: &Json, emit: &mut dyn FnMut(Json)) -> Json {
                         injected.extend(messages.clone());
                         messages = injected;
                     }
-                    if security_mode {
+                    if ctf_auto {
                         let mut injected = vec![ChatMessage::new(
-                            "system", SECURITY_MODE_BLOCK.to_string())];
+                            "system", CTF_METHOD_BLOCK.to_string())];
                         injected.extend(messages.clone());
                         messages = injected;
                     }
@@ -3648,9 +3659,10 @@ pub(crate) fn handle_chat_send(req: &Json, emit: &mut dyn FnMut(Json)) -> Json {
 /// 与 MCP 工具合并挂入 chat 工具环，无 MCP 也走。执行一律经
 /// Sandbox 按现有权限档把关（view 只读、workspace 限工作区、
 /// full 放行），结果回注模型。core 改动，需新安装包生效。
-/// 0.4.89 安全/CTF 模式注入块：工作流、工具优先、证据
-/// 校验、速度/token 纪律、多智能体与局域网协同共享口径。
-const SECURITY_MODE_BLOCK: &str = "【安全/CTF 模式】只打比赛/授权目标，唯一目标是最短回路拿到并验证 flag，不做漂亮工程。60秒分诊：Web先看响应原文/头/注释/JS/robots/OpenAPI/源码泄露(.phps,/source,备份)，入口不止登录框，注册/找回/排序/导出/上传/回调/JSON键/Cookie/JWT/序列化token都查；Pwn先file/checksec/strings/协议，记canary/PIE/libc/seccomp/对齐/输出通道；Reverse先找壳/overlay/VM，盯输入/校验/成功分支/常量表，不先读全逻辑；Misc先找承载数据的结构信道(文件尾/QR/嵌套包/EXIF/PDF结构/协议流量)，一次只验一个信道。证据账本四栏随做随写：已确认事实(带状态码/长度/哈希/偏移/输出)、已否定假设及原因、下一步最小实验(只改一个变量)、时间盒(单路10-15分钟无新信号换入口→数据源→验证方式→利用原语)。五硬规矩：先做oracle能区分成败再扩大(布尔/时间/长度/截图字节基线)；先局部后全局不一次塞满payload；先验flag来源再提交(环境变量/flag文件/题面可能是诱饵，中间口令与候选flag分开记)；先记录PID/端口/路径再清理，实例重建先读/proc/1/cmdline与启动脚本；报错先确认是谁返回的。过滤是字符串逃逸靠语义：分清过滤层(字符还是语义、哪一层解码)，试等价构造(注释符/Tab/拼接/变量子串/编码/多参数拼回)。本地通远端断先查环境差异：libc/loader、栈对齐(win+5)、seccomp(execve不通转ORW)、TLS/SNI、输入换行、连接生命周期、stdout是否关闭。算法题逐字节对齐变换(截断/模运算/字节序/填充)，不把标准算法当题目算法，先用原程序做输入输出oracle。工具优先：env_check先行，缺失明示安装命令；最小脚本验证，失败改一处。速度/token：少废话直给结论与下一步，长输出摘要落文件后grep/head定向取，不重复同命令。协同：多智能体主裁决副挑错并行试假设；局域网组队共享已确认事实/已排除假设/flag证据简短结论。交付：证据链入口→原语→执行/泄露→flag来源→字符串，独立路径二次验证，去空白核格式；拿不到报事实与卡点，绝不编flag。";
+/// CTF 解题方法论注入块（playbook 提炼）：0.4.91 起无手动
+/// 开关，题目相关自动判定命中才注入。工作流、工具优先、
+/// 证据校验、速度/token 纪律、多智能体与局域网协同口径。
+const CTF_METHOD_BLOCK: &str = "【CTF 解题方法论·自动注入】只打比赛/授权目标，唯一目标是最短回路拿到并验证 flag，不做漂亮工程。60秒分诊：Web先看响应原文/头/注释/JS/robots/OpenAPI/源码泄露(.phps,/source,备份)，入口不止登录框，注册/找回/排序/导出/上传/回调/JSON键/Cookie/JWT/序列化token都查；Pwn先file/checksec/strings/协议，记canary/PIE/libc/seccomp/对齐/输出通道；Reverse先找壳/overlay/VM，盯输入/校验/成功分支/常量表，不先读全逻辑；Misc先找承载数据的结构信道(文件尾/QR/嵌套包/EXIF/PDF结构/协议流量)，一次只验一个信道。证据账本四栏随做随写：已确认事实(带状态码/长度/哈希/偏移/输出)、已否定假设及原因、下一步最小实验(只改一个变量)、时间盒(单路10-15分钟无新信号换入口→数据源→验证方式→利用原语)。五硬规矩：先做oracle能区分成败再扩大(布尔/时间/长度/截图字节基线)；先局部后全局不一次塞满payload；先验flag来源再提交(环境变量/flag文件/题面可能是诱饵，中间口令与候选flag分开记)；先记录PID/端口/路径再清理，实例重建先读/proc/1/cmdline与启动脚本；报错先确认是谁返回的。过滤是字符串逃逸靠语义：分清过滤层(字符还是语义、哪一层解码)，试等价构造(注释符/Tab/拼接/变量子串/编码/多参数拼回)。本地通远端断先查环境差异：libc/loader、栈对齐(win+5)、seccomp(execve不通转ORW)、TLS/SNI、输入换行、连接生命周期、stdout是否关闭。算法题逐字节对齐变换(截断/模运算/字节序/填充)，不把标准算法当题目算法，先用原程序做输入输出oracle。工具优先：env_check先行，缺失明示安装命令；最小脚本验证，失败改一处。速度/token：少废话直给结论与下一步，长输出摘要落文件后grep/head定向取，不重复同命令。协同：多智能体主裁决副挑错并行试假设；局域网组队共享已确认事实/已排除假设/flag证据简短结论。交付：证据链入口→原语→执行/泄露→flag来源→字符串，独立路径二次验证，去空白核格式；拿不到报事实与卡点，绝不编flag。";
 
 /// 0.4.89 工具结果 token 效率：重复结果只回注一次；
 /// 超过 8000 字的结果全文落工作区 .memchain/tool-outputs/，
@@ -3875,7 +3887,6 @@ pub(crate) fn handle_multi_send(req: &Json) -> Json {
     // 领域知识服务推理链：商讨/分方向前先注入行业条目+推理脚手架，
     // 副智能体挑错、主智能体裁决时有同一套方法论与检查清单可依，
     // 弥补单模型（DeepSeek 等）领域行话与验证习惯的短板。
-    let security_mode = matches!(b.get("securityMode"), Some(Json::Bool(true)));
     let task = {
         let mut domains: Vec<String> = match b.get("domains") {
             Some(Json::Arr(items)) => items
@@ -3886,7 +3897,9 @@ pub(crate) fn handle_multi_send(req: &Json) -> Json {
                 .collect(),
             _ => Vec::new(),
         };
-        if security_mode {
+        let ctf_auto = domains.iter().any(|x| x == "ctf")
+            || memchain_knowledge::ctf_related(&task_raw);
+        if ctf_auto {
             for d in ["ctf", "security"] {
                 if !domains.iter().any(|x| x == d) {
                     domains.push(d.to_string());
@@ -3894,8 +3907,8 @@ pub(crate) fn handle_multi_send(req: &Json) -> Json {
             }
         }
         let refs: Vec<&str> = domains.iter().map(|x| x.as_str()).collect();
-        let role_prefix = if security_mode {
-            format!("{SECURITY_MODE_BLOCK}\n")
+        let role_prefix = if ctf_auto {
+            format!("{CTF_METHOD_BLOCK}\n")
         } else { String::new() } + &b.get("role").and_then(|v| v.as_str())
             .and_then(memchain_knowledge::role_block)
             .map(|r| format!("{r}\n")).unwrap_or_default();

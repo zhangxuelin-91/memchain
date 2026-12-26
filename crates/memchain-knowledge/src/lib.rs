@@ -15,6 +15,7 @@ mod entries_e;
 mod entries_f;
 mod entries_g;
 mod entries_h;
+mod entries_i;
 
 use std::sync::RwLock;
 
@@ -109,12 +110,38 @@ pub const DOMAINS: &[Domain] = &[
     Domain { id: "history", name: "历史地理", desc: "中外历史脉络与地理判读" },
 ];
 
+
+/// 0.4.91 题目相关自动判定（替代手动安全/CTF 开关）：强信号
+/// 单命中即算，弱信号需两个不同词共现，防普通编程对话误注入
+/// CTF 方法论。命中后调用方扩 ctf/security 领域检索并注入
+/// 方法论块；不命中零注入，推理本身不受模式限制。
+pub fn ctf_related(query: &str) -> bool {
+    let q = query.to_lowercase();
+    const STRONG: &[&str] = &[
+        "ctf", "flag{", "拿flag", "拿 flag", "flag格式", "pwn题", "web题",
+        "crypto题", "reverse题", "misc题", "逆向题", "取证题", "隐写",
+        "sql注入", "sql 注入", "ssti", "xxe", "ssrf", "ret2", "checksec",
+        "ghidra", "shellcode", "反序列化", "比赛题", "靶机", "writeup",
+        "渗透测试", "漏洞利用", "提权", "canary", "rop链", "堆利用",
+        "jwt伪造", "文件上传漏洞", "命令注入", "格式化字符串漏洞",
+        "padding oracle", "填充预言", "pyjail", "沙箱逃逸", "流量取证",
+        "内存取证", "强网杯", "长城杯", "挑战杯", "解题思路", "这道题",
+    ];
+    if STRONG.iter().any(|k| q.contains(k)) { return true; }
+    const WEAK: &[&str] = &[
+        "flag", "漏洞", "注入", "绕过", "payload", "逆向", "解密",
+        "加密题", "取证", "爆破", "越权", "上传", "反弹", "getshell",
+        "xss", "csrf", "jwt", "rsa", "ecc", "oracle", "exp脚本",
+    ];
+    WEAK.iter().filter(|k| q.contains(*k)).count() >= 2
+}
+
 pub fn domain_by_id(id: &str) -> Option<&'static Domain> {
     DOMAINS.iter().find(|d| d.id == id)
 }
 
 pub fn all_entries() -> impl Iterator<Item = &'static Entry> {
-    entries_a::ENTRIES_A.iter().chain(entries_b::ENTRIES_B.iter()).chain(entries_c::ENTRIES_C.iter()).chain(entries_d::ENTRIES_D.iter()).chain(entries_e::ENTRIES_E.iter()).chain(entries_f::ENTRIES_F.iter()).chain(entries_g::ENTRIES_G.iter()).chain(entries_h::ENTRIES_H.iter())
+    entries_a::ENTRIES_A.iter().chain(entries_b::ENTRIES_B.iter()).chain(entries_c::ENTRIES_C.iter()).chain(entries_d::ENTRIES_D.iter()).chain(entries_e::ENTRIES_E.iter()).chain(entries_f::ENTRIES_F.iter()).chain(entries_g::ENTRIES_G.iter()).chain(entries_h::ENTRIES_H.iter()).chain(entries_i::ENTRIES_I.iter())
 }
 
 pub fn entry_count(domain: &str) -> usize {
@@ -264,6 +291,16 @@ mod tests {
     }
 
     #[test]
+    fn ctf_related_auto_detect() {
+        assert!(ctf_related("这道 CTF web题 怎么拿flag"));
+        assert!(ctf_related("checksec 看到 canary 开了"));
+        assert!(ctf_related("JWT 绕过 payload 怎么构造"));
+        assert!(!ctf_related("帮我写一个 React 组件"));
+        assert!(!ctf_related("flag 参数默认值设多少"));
+        assert!(!ctf_related("今天天气怎么样"));
+    }
+
+    #[test]
     fn search_scoped_to_domains() {
         let hits = search(&["ctf"], "SQL注入 怎么拿 flag", 5);
         assert!(!hits.is_empty());
@@ -290,15 +327,16 @@ mod tests {
     }
     #[test]
     fn static_library_size_floor() {
-        // 扩充包 F 后静态条目 566 条（438+128），16 领域每域 ≥29。
+        // 扩充包 I 后静态条目 691 条（651+40），16 领域每域 ≥29。
         // 只数静态条目，不含在线包，避免与 pack 测试并发互相影响。
-        assert!(all_entries().count() >= 566, "静态条目 {}", all_entries().count());
+        assert!(all_entries().count()  >= 691, "静态条目 {}", all_entries().count());
         for d in DOMAINS {
             let n = all_entries().filter(|e| e.domain == d.id).count();
             assert!(n >= 29, "领域 {} 静态条目太少: {}", d.id, n);
         }
         // 新条目可被检索命中（抽查跨领域）
         assert!(search(&["ctf"], "ECDSA nonce 重用 私钥", 5).iter().any(|h| h.title.contains("ECDSA")));
+        assert!(search(&["ctf"], "MT19937 624 个输出 克隆", 5).iter().any(|h| h.title.contains("MT19937")));
         assert!(search(&["health"], "AED 心肺复苏 按压", 5).iter().any(|h| h.title.contains("AED")));
         assert!(search(&["ops"], "inode 耗尽 小文件", 5).iter().any(|h| h.title.contains("inode")));
     }

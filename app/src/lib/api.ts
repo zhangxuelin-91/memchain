@@ -817,8 +817,6 @@ export async function chatStream(args: {
   /** 使用领域 id（知识库检索注入范围，最多 8 个） */
   domains?: string[];
   role?: string;
-  /** 0.4.89 安全/CTF 模式（对话级）：后端注入工作流+ctf/security 知识 */
-  securityMode?: boolean;
   onDelta: (delta: string, full: string) => void;
   /** 模型 usage 真值回调（末帧到达）；没回调=上游没给，界面估算标注 */
   onUsage?: (u: ChatUsage) => void;
@@ -839,7 +837,7 @@ export async function chatStream(args: {
             : args.effort === 'xhigh' ? 'high' : args.effort } : {}),
         ...(args.useMemory === false ? { useMemory: false } : {}),
         ...(args.domains?.length ? { domains: args.domains } : {}),
-        ...(args.role ? { role: args.role } : {}), ...(args.securityMode ? { securityMode: true } : {}), ...(args.sessionId ? { sessionId: args.sessionId } : {}),
+        ...(args.role ? { role: args.role } : {}), ...(args.sessionId ? { sessionId: args.sessionId } : {}),
       }),
       signal: args.signal,
     });
@@ -1866,7 +1864,7 @@ export interface MultiResult {
  * 商讨按情况进行、不按轮数：durationMin 为商讨时长（分钟），
  * 到时或各方收敛（无新增分歧）提前停，主智能体汇总。 */
 export async function runMulti(args: {
-  slots: string[]; task: string; durationMin: number; signal?: AbortSignal; role?: string; sessionId?: string; securityMode?: boolean;
+  slots: string[]; task: string; durationMin: number; signal?: AbortSignal; role?: string; sessionId?: string;
   /** 使用领域：知识库注入多智能体商讨推理链 */
   domains?: string[];
 }): Promise<MultiResult> {
@@ -1883,7 +1881,7 @@ export async function runMulti(args: {
         // 无停止信号时按商讨时长 + 汇总余量自管超时；
         // 带 signal 时停止权归调用方，不叠加计时
         timeoutMs: args.signal ? undefined : durationMin * 60_000 + 300_000,
-        body: JSON.stringify({ slots, task: args.task, durationMin, mode: 'auto', ...(args.domains?.length ? { domains: args.domains } : {}), ...(args.role ? { role: args.role } : {}), ...(args.securityMode ? { securityMode: true } : {}), ...(args.sessionId ? { sessionId: args.sessionId } : {}) }),
+        body: JSON.stringify({ slots, task: args.task, durationMin, mode: 'auto', ...(args.domains?.length ? { domains: args.domains } : {}), ...(args.role ? { role: args.role } : {}), ...(args.sessionId ? { sessionId: args.sessionId } : {}) }),
       });
       return { mode: str(d.mode), steps: d.steps ?? [], final: str(d.final) };
   };

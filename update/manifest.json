@@ -1,8 +1,8 @@
 {
-  "version": "0.4.90",
-  "packageUrl": "package-0.4.90.json",
-  "sha256": "9ea27f0bfffbe34d0a0024c68d1af1adcb58c98a207a2fa26491a3953f2d0377",
-  "notes": "playbook融入领域多选环境自检",
+  "version": "0.4.91",
+  "packageUrl": "package-0.4.91.json",
+  "sha256": "51c4666aab0cf8393bb78fe1ee01fdc5e292cd6eff481f69fee0d8718dad60e6",
+  "notes": "去CTF开关自动注入扩知识库",
   "installer": {
     "version": "0.4.63",
     "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.4.63/MemChain_0.4.63_x64-setup.exe",
