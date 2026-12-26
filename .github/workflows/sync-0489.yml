@@ -1,0 +1,36 @@
+name: sync-0489
+on:
+  push:
+    branches: [tmp-0.4.89]
+    paths: ['.github/workflows/sync-0489.yml']
+permissions:
+  contents: write
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+      - name: Sync zip to main
+        run: |
+          set -e
+          python3 -c "import json; v=json.load(open('package.json'))['version']; c=tuple(map(int,v.split('.'))); print('remote',v); assert c<=(0,4,89), 'remote higher than 0.4.89'"
+          git fetch origin tmp-0.4.89
+          git checkout origin/tmp-0.4.89 -- memchain-repo-0.4.89.zip
+          ls -lh memchain-repo-0.4.89.zip
+          rm -rf /tmp/unz && mkdir -p /tmp/unz
+          python3 -c "import zipfile; zipfile.ZipFile('memchain-repo-0.4.89.zip').extractall('/tmp/unz')"
+          find /tmp/unz -maxdepth 2 | head -50
+          test -d /tmp/unz/memchain
+          grep -q '"version": "0.4.89"' /tmp/unz/memchain/src-tauri/tauri.conf.json
+          rsync -a --delete --exclude '.git/' /tmp/unz/memchain/ ./
+          rm -f memchain-repo-0.4.89.zip memchain-repo.zip
+          rm -f .github/workflows/sync-0489.yml
+          git config user.name "zhangxuelin-91"
+          git config user.email "zhangxuelin-91@users.noreply.github.com"
+          git add -A
+          git status --short
+          git commit -m "0.4.89 安全CTF模式"
+          git push origin HEAD:main
