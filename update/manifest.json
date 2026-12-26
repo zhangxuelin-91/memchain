@@ -1,12 +1,12 @@
 {
-  "version": "0.5.8",
-  "packageUrl": "package-0.5.8.json",
-  "sha256": "ba4453c35e14391e7273c5879af408ff6ff1ca6fc5f4e168dc755b48195bd33d",
-  "notes": "合并round3/profile/failover/wp/strategy/smart/narration/toolkit，超级智能体多成员模型共享",
+  "version": "0.5.9",
+  "packageUrl": "package-0.5.9.json",
+  "sha256": "833ca7580b20007ef1d18d41fbc8017fbcb8a44cf684c8a87da9052accbf13e2",
+  "notes": "回填0.5.8安装包",
   "installer": {
-    "version": "0.5.5",
-    "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.5.5/MemChain_0.5.5_x64-setup.exe",
-    "notes": "0.5.5 查错批次合并，请装此版",
-    "sha256": "593a9804403afafcc802f15c132572bd36287a20ee32ce59af05087ffccf2ea7"
+    "version": "0.5.8",
+    "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.5.8/MemChain_0.5.8_x64-setup.exe",
+    "notes": "0.5.8 合并批次，请装此版",
+    "sha256": "6bd857e31b1eeb9bb80daa41ac4b33259fbce3f50b67d1f60f25478ec7fd6935"
   }
 }
