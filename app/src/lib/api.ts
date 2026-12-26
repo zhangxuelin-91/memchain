@@ -1703,6 +1703,60 @@ export async function teamFriendRemove(peerId: string): Promise<void> {
   await post('/api/team/friend-remove', { peerId });
 }
 
+// ---- 队长分配模型中转（0.4.71，sidecar 传输层）----
+// 队长选自己已配置模型分配给没配模型的队友：队友确认后
+// 对话经队长机中转，密钥只留在队长机，队友只见模型名与
+// 来源「队长分配」。slot 口径「team-relay / 模型名」。
+export const TEAM_RELAY_SLOT_PREFIX = 'team-relay / ';
+export interface TeamRelayGrant {
+  id: string; roomCode: string; memberId: string;
+  memberName: string; providerName: string; model: string;
+  status: 'pending' | 'accepted' | 'revoked' | 'declined';
+  usage: { calls: number; prompt: number; reply: number;
+    total: number; lastAt: number };
+  createdAt: number; acceptedAt: number;
+}
+export interface TeamRelayIncoming {
+  id: string; roomCode: string; captainName: string;
+  providerName: string; model: string;
+  status: 'pending' | 'accepted' | 'revoked' | 'declined';
+  at: number;
+}
+export interface TeamRelayState {
+  grants: TeamRelayGrant[]; incoming: TeamRelayIncoming[];
+}
+export async function teamModelRelayState(): Promise<TeamRelayState> {
+  const d = await api<TeamRelayState>('/api/team/model-relay-state',
+    { timeoutMs: 8_000 });
+  return {
+    grants: Array.isArray(d.grants) ? d.grants : [],
+    incoming: Array.isArray(d.incoming) ? d.incoming : [],
+  };
+}
+export async function teamModelRelayGrantSend(args: {
+  roomCode: string; memberId: string; memberName: string;
+  toUrl: string; captainUrl: string; captainName: string;
+  providerId: string; providerName: string; model: string;
+}): Promise<TeamRelayGrant> {
+  const d = await post<{ grant: TeamRelayGrant }>(
+    '/api/team/model-relay-grant-send', {
+      ...args,
+      toUrl: mustCaptainUrl(args.toUrl),
+      captainUrl: mustCaptainUrl(args.captainUrl),
+    }, 15_000);
+  return d.grant;
+}
+export async function teamModelRelayGrantRevoke(
+  id: string,
+): Promise<{ grant: TeamRelayGrant; warn?: string }> {
+  return post('/api/team/model-relay-grant-revoke', { id }, 15_000);
+}
+export async function teamModelRelayOfferDecide(args: {
+  id: string; accept: boolean;
+}): Promise<{ status: string; incoming: TeamRelayIncoming }> {
+  return post('/api/team/model-relay-offer-decide', args, 15_000);
+}
+
 /** 好友探活：经本机 core 探对方忆链 sidecar（不走错码 pull，
  * 不触发对方邀请码限速）。地址非法抛错、连不上回 false。 */
 export async function teamPingFriend(address: string): Promise<boolean> {

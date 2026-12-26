@@ -842,6 +842,7 @@ export default function App() {
         // 横排导航保持向下光锥；方向类挂在光束层上。
         beam.className = box.classList.contains('rail-bar')
           || box.classList.contains('team-add-tabs')
+          || box.classList.contains('team-deco')
           ? 'nav-beam beam-left' : 'nav-beam';
         beam.setAttribute('aria-hidden', 'true');
         box.appendChild(beam);

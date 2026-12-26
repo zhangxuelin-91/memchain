@@ -17,6 +17,7 @@ import { fileURLToPath } from 'node:url';
 import { dirname, join, resolve, relative, isAbsolute } from 'node:path';
 import { homedir, networkInterfaces } from 'node:os';
 import { spawn } from 'node:child_process';
+import { randomBytes, createHash, timingSafeEqual } from 'node:crypto';
 
 // [winpath:start] Windows 路径纯字符串规范化（旧 core 兼容垫片）
 // 逻辑真值与单测在 Rust memchain-core sandbox::relativize_to_workspace
@@ -124,7 +125,15 @@ function isLanAllowedRequest(method, path) {
     || (method === 'POST' && path === '/api/team/friend-request')
     || (method === 'POST' && path === '/api/team/friend-accepted')
     || (method === 'POST' && path === '/api/team/friend-declined')
-    || (method === 'POST' && path === '/api/team/friend-dm');
+    || (method === 'POST' && path === '/api/team/friend-dm')
+    // 队长分配模型中转（0.4.71）：授权投递/接受回执/撤销
+    // 通知/中转调用，令牌校验与限流在 [model-relay] 段；
+    // 密钥不出队长机，队友只持中转令牌
+    || (method === 'POST' && path === '/api/team/model-relay-offer')
+    || (method === 'POST' && path === '/api/team/model-relay-accept')
+    || (method === 'POST' && path === '/api/team/model-relay-decline')
+    || (method === 'POST' && path === '/api/team/model-relay-revoke-notice')
+    || (method === 'POST' && path === '/api/team/model-relay-chat');
 }
 // [lan:end]
 const here = dunce(dirname(fileURLToPath(import.meta.url)));
@@ -134,7 +143,7 @@ const dataDir = resolve(dunce(process.env.MEMCHAIN_DATA_DIR) || join(here, '..',
 const dbPath = join(dataDir, 'memchain.db');
 const credPath = join(dataDir, 'credentials.json');
 const port = +(process.env.MEMCHAIN_PORT || 17890);
-const VERSION = '0.4.70';
+const VERSION = '0.4.71';
 // 默认工作区：壳传 MEMCHAIN_WORKSPACE=AppData/workspace 并预创建；
 // 无壳直跑时回退应用根 workspace。目录建不出来（被同名文件占、权限、
 // 只读安装目录）时退到数据目录下 workspace 再退用户目录，宁可换个
@@ -935,6 +944,417 @@ async function friendRoute(req, res, path, method, url) {
 }
 // [friends:end]
 
+// [model-relay:start] 队长分配模型中转（0.4.71 Avery「队友
+// 没有模型配置，我可以指定分配模型给他们用」）。队长选自己
+// 已配置的提供商+模型分配给队友：授权令牌直达队友机（不走
+// 房间事件流，全房可见会泄令牌），队友顶部青色弹窗确认后，
+// 其对话经队长机中转调用——密钥只留在队长机 credentials，
+// 队友机只存中转令牌与模型名，绝不下发密钥。队长可撤销/
+// 更换，撤销后中转直拒明示失效；用量记队长侧。放 sidecar
+// 同好友系统口径：热更新含 sidecar，0.4.63 机器热更新即用，
+// 后续迁 Rust core 协议不变。状态 data/team-model-relay.json
+// 原子写。安全：仅房内成员（队长端界面只对房间成员发起+
+// 授权绑定 roomCode/memberId）、令牌 sha256 存队长侧、按 IP
+// 限流+单授权并发上限、目标只许局域网、队长离线明示。
+// 隐私：中转不带队友 sessionId/scope，队长 core 以
+// useMemory=false 调用，队长记忆不注入队友回复、队友对话
+// 不落队长库（只记用量计数）。
+const relayFile = join(dataDir, 'team-model-relay.json');
+let relayState = null;
+function loadRelayState() {
+  if (relayState) return relayState;
+  let raw = {};
+  try { raw = JSON.parse(readFileSync(relayFile, 'utf8')); } catch { raw = {}; }
+  const arr = v => (Array.isArray(v) ? v : []);
+  relayState = {
+    grants: arr(raw.grants).filter(g => g && typeof g.id === 'string'),
+    incoming: arr(raw.incoming).filter(g => g && typeof g.id === 'string'),
+  };
+  return relayState;
+}
+function saveRelayState() {
+  try {
+    const tmp = `${relayFile}.tmp`;
+    writeFileSync(tmp, JSON.stringify(loadRelayState()));
+    renameSync(tmp, relayFile);
+  } catch (e) {
+    console.error('模型中转状态保存失败（本会话内存仍生效）：', e.message);
+  }
+}
+const relayHash = token => createHash('sha256')
+  .update(String(token || '')).digest('hex');
+const relayTokenOk = (grant, token) => {
+  if (!grant || typeof token !== 'string' || token.length < 32) return false;
+  const a = Buffer.from(relayHash(token));
+  const b = Buffer.from(String(grant.tokenHash || ''));
+  return a.length === b.length && timingSafeEqual(a, b);
+};
+const relayName = (v, dflt) => String(v || '')
+  .replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, 80) || dflt;
+const relayPublicGrant = g => ({
+  id: g.id, roomCode: g.roomCode, memberId: g.memberId,
+  memberName: g.memberName, providerName: g.providerName,
+  model: g.model, status: g.status, usage: g.usage,
+  createdAt: g.createdAt, acceptedAt: g.acceptedAt || 0,
+});
+const relayPublicIncoming = g => ({
+  id: g.id, roomCode: g.roomCode, captainName: g.captainName,
+  providerName: g.providerName, model: g.model,
+  status: g.status, at: g.at,
+});
+const relayInflight = new Map(); // grantId -> 并发数
+async function relayDeliver(toUrl, path, payload, timeoutMs = 8000) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    const r = await fetch(`${toUrl}${path}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-memchain-client': '1' },
+      body: JSON.stringify(payload),
+      signal: ctrl.signal,
+    });
+    let body = {};
+    try { body = await r.json(); } catch { body = {}; }
+    if (!r.ok || body.ok === false) {
+      const e = new Error(body.hint
+        || (r.status === 404
+          ? '对方忆链版本太旧，还不支持队长分配模型，让他更新到最新版再试'
+          : `对方忆链没收下（HTTP ${r.status}），确认对方已打开忆链、连同一 WiFi 后重试`));
+      e.status = 502;
+      throw e;
+    }
+    return body;
+  } catch (e) {
+    if (e.status) throw e;
+    const err = new Error('连不上对方忆链：确认对方已打开忆链、和你连同一 WiFi，'
+      + '地址没变（换了 WiFi 地址会变，从附近列表重新认准）');
+    err.status = 502;
+    throw err;
+  } finally { clearTimeout(timer); }
+}
+// 队长机中转调用：校验授权后以队长自己的 slot 调 core
+// chat.send 流式回 SSE（同 /api/chat 帧格式），密钥在 core
+// 按队长 credentials 读取，全程不出队长机。
+async function relayChatRoute(req, res, b, remoteIp) {
+  const st = loadRelayState();
+  if (!friendRateOk(remoteIp, 'relay-chat', 30))
+    return json(res, 429, { ok: false, hint: '队长分配模型调用太频繁，稍后再试' }), true;
+  const grant = st.grants.find(g => relayTokenOk(g, b.token));
+  if (!grant)
+    return json(res, 403, { ok: false, reason: 'relay_invalid',
+      hint: '队长分配的模型授权无效或已被撤销：让队长重新分配，或在设置里配自己的模型' }), true;
+  if (grant.status === 'revoked')
+    return json(res, 403, { ok: false, reason: 'relay_revoked',
+      hint: '队长已撤销分配给你的模型，这个模型已失效：让队长重新分配，或切回自己的模型' }), true;
+  if (grant.status !== 'accepted')
+    return json(res, 403, { ok: false, reason: 'relay_pending',
+      hint: '队长分配的模型还没确认接受：先在顶部弹窗点接受再用' }), true;
+  const running = relayInflight.get(grant.id) || 0;
+  if (running >= 2)
+    return json(res, 429, { ok: false,
+      hint: '队长分配模型同时跑的对话太多，等当前回复完再发' }), true;
+  const messages = (Array.isArray(b.messages) ? b.messages : [])
+    .filter(m => m && ['user', 'assistant'].includes(m.role)
+      && (typeof m.content === 'string' || Array.isArray(m.content)))
+    .slice(-40)
+    .map(m => ({ role: m.role, content: typeof m.content === 'string'
+      ? m.content.slice(0, 60000) : m.content }));
+  if (!messages.length)
+    return json(res, 400, { ok: false, hint: '对话内容为空' }), true;
+  if (!coreBin())
+    return json(res, 503, { ok: false, reason: 'core_outdated',
+      hint: '队长机核心组件未就绪，分配模型暂时不可用：让队长更新忆链后再试' }), true;
+  relayInflight.set(grant.id, running + 1);
+  let headersSent = false;
+  let streamFailed = false;
+  let usage = null;
+  let replyChars = 0;
+  const ensureSse = () => {
+    if (headersSent) return;
+    headersSent = true;
+    res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8',
+      'cache-control': 'no-store', connection: 'keep-alive' });
+  };
+  const sse = obj => { ensureSse(); res.write('data: ' + JSON.stringify(obj) + '\n\n'); };
+  try {
+    const body = {
+      slot: grant.slot, messages,
+      sessionId: `team-relay-${grant.id}`,
+      useMemory: false,
+      ...( ['low', 'high'].includes(b.effort) ? { effort: b.effort } : {}),
+      ...(Array.isArray(b.domains) && b.domains.length
+        ? { domains: b.domains.slice(0, 2).map(x => String(x).slice(0, 40)) } : {}),
+      ...(typeof b.role === 'string' && b.role
+        ? { role: b.role.slice(0, 40) } : {}),
+    };
+    const r = await callCore({ body, op: 'chat.send', dbPath, credPath,
+      dataDir, appRoot, workspace: workspaceRoot, codeVersion: VERSION,
+      nodePath: process.execPath },
+      600000, ev => {
+        if (ev.event === 'delta' && (ev.content || ev.reasoningContent)) {
+          replyChars += String(ev.content || '').length;
+          sse({ choices: [{ delta: { content: ev.content || '',
+            ...(ev.reasoningContent
+              ? { reasoning_content: ev.reasoningContent } : {}) } }] });
+        }
+        if (ev.event === 'usage' && ev.usage) {
+          usage = ev.usage;
+          sse({ choices: [], usage: ev.usage });
+        }
+      }, 'model', { idleMs: 180000, queueTimeoutMs: 120000 });
+    const out = r && r.body ? r.body : r;
+    if (!r.ok || (out && out.ok === false)) {
+      const hint = scrubVerbatimText(
+        (out && out.hint) || r.hint || r.error || '队长分配模型调用失败');
+      if (!headersSent)
+        return json(res, r.httpStatus || r.status || 502,
+          { ok: false, hint: `队长分配模型调用失败：${hint}` }), true;
+      streamFailed = true;
+      sse({ error: { message: `队长分配模型调用失败：${hint}` } });
+    } else {
+      // 用量记队长侧：上游 usage 真值优先，没有按字数估算标注
+      const promptChars = messages.reduce((n, m) => n
+        + (typeof m.content === 'string' ? m.content.length : 0), 0);
+      const u = grant.usage || (grant.usage =
+        { calls: 0, prompt: 0, reply: 0, total: 0, lastAt: 0 });
+      u.calls += 1;
+      u.prompt += usage?.prompt_tokens ?? Math.ceil(promptChars / 2);
+      u.reply += usage?.completion_tokens ?? Math.ceil(replyChars / 2);
+      u.total += usage?.total_tokens
+        ?? (Math.ceil(promptChars / 2) + Math.ceil(replyChars / 2));
+      u.lastAt = Date.now();
+      saveRelayState();
+    }
+  } catch (e) {
+    if (!headersSent)
+      return json(res, 502, { ok: false,
+        hint: '队长机模型调用异常：' + scrubVerbatimText(e.message) }), true;
+    streamFailed = true;
+    sse({ error: { message: scrubVerbatimText(e.message) } });
+  } finally {
+    relayInflight.set(grant.id,
+      Math.max(0, (relayInflight.get(grant.id) || 1) - 1));
+  }
+  ensureSse();
+  if (!streamFailed) res.write('data: [DONE]\n\n');
+  res.end();
+  return true;
+}
+async function relayRoute(req, res, path, method, url) {
+  const st = loadRelayState();
+  const remoteIp = String(req.socket.remoteAddress || '')
+    .replace(/^::ffff:/i, '');
+  const local = isLoopbackRemote(req.socket.remoteAddress);
+  if (method === 'GET' && path === '/api/team/model-relay-state' && local) {
+    json(res, 200, { ok: true,
+      grants: st.grants.map(relayPublicGrant),
+      incoming: st.incoming.map(relayPublicIncoming) });
+    return true;
+  }
+  if (method !== 'POST') return false;
+  const RELAY_PATHS = [
+    '/api/team/model-relay-offer', '/api/team/model-relay-accept',
+    '/api/team/model-relay-decline', '/api/team/model-relay-revoke-notice',
+    '/api/team/model-relay-chat',
+    '/api/team/model-relay-grant-send', '/api/team/model-relay-grant-revoke',
+    '/api/team/model-relay-offer-decide',
+  ];
+  if (!RELAY_PATHS.includes(path)) return false;
+  const b = await bodyJson(req, path === '/api/team/model-relay-chat'
+    ? 3e7 : 65536);
+  // ---- 局域网收件/中转 ----
+  if (path === '/api/team/model-relay-offer') {
+    if (!friendRateOk(remoteIp, 'relay-offer', 10))
+      return json(res, 429, { ok: false, hint: '模型分配太频繁，稍后再试' }), true;
+    const id = relayName(b.id, '');
+    const token = String(b.token || '');
+    const captainUrl = friendLanUrl(b.captainUrl);
+    if (!id || token.length < 32 || !captainUrl || !relayName(b.model, ''))
+      return json(res, 400, { ok: false, hint: '队长分配模型信息不对，已拒绝' }), true;
+    // 同房新分配覆盖旧的待确认/已接受（队长更换模型）
+    st.incoming = st.incoming.filter(g =>
+      !(g.roomCode === relayName(b.roomCode, '') && g.status !== 'declined'));
+    st.incoming.push({
+      id, roomCode: relayName(b.roomCode, ''),
+      captainName: relayName(b.captainName, '队长'),
+      captainUrl, providerName: relayName(b.providerName, ''),
+      model: relayName(b.model, ''), token,
+      status: 'pending', at: Date.now(),
+    });
+    if (st.incoming.length > 20) st.incoming.splice(0, st.incoming.length - 20);
+    saveRelayState();
+    return json(res, 200, { ok: true }), true;
+  }
+  if (path === '/api/team/model-relay-accept'
+      || path === '/api/team/model-relay-decline') {
+    const grant = st.grants.find(g => g.id === b.id
+      && relayTokenOk(g, b.token));
+    if (!grant)
+      return json(res, 403, { ok: false, hint: '模型分配授权对不上，已忽略' }), true;
+    if (grant.status === 'revoked')
+      return json(res, 403, { ok: false,
+        hint: '这份模型分配已被队长撤销' }), true;
+    grant.status = path.endsWith('accept') ? 'accepted' : 'declined';
+    if (grant.status === 'accepted') grant.acceptedAt = Date.now();
+    saveRelayState();
+    return json(res, 200, { ok: true, status: grant.status }), true;
+  }
+  if (path === '/api/team/model-relay-revoke-notice') {
+    const hit = st.incoming.find(g => g.id === b.id
+      && relayHash(g.token) === String(b.tokenHash || ''));
+    if (hit) {
+      hit.status = 'revoked';
+      saveRelayState();
+    }
+    return json(res, 200, { ok: true, known: !!hit }), true;
+  }
+  if (path === '/api/team/model-relay-chat')
+    return relayChatRoute(req, res, b, remoteIp);
+  // ---- 本机操作 ----
+  if (!local)
+    return json(res, 403, { ok: false, hint: '模型分配操作只能在本机进行' }), true;
+  if (path === '/api/team/model-relay-grant-send') {
+    const toUrl = friendLanUrl(b.toUrl);
+    const captainUrl = friendLanUrl(b.captainUrl);
+    const providerId = relayName(b.providerId, '');
+    const model = relayName(b.model, '');
+    if (!toUrl)
+      return json(res, 400, { ok: false,
+        hint: '没认准这位队友的局域网地址：确认他打开忆链、连同一 WiFi，从附近列表刷新后再分配' }), true;
+    if (!captainUrl)
+      return json(res, 400, { ok: false,
+        hint: '没拿到队长机局域网地址：确认本机连了 WiFi 后重试' }), true;
+    if (!providerId || !model || !relayName(b.memberId, ''))
+      return json(res, 400, { ok: false, hint: '先选一个你已配置的模型再分配' }), true;
+    // 同房同队员旧授权先撤销（更换模型），旧令牌立即失效
+    for (const g of st.grants) {
+      if (g.roomCode === relayName(b.roomCode, '')
+          && g.memberId === relayName(b.memberId, '')
+          && g.status !== 'revoked' && g.status !== 'declined') {
+        g.status = 'revoked';
+      }
+    }
+    const token = randomBytes(24).toString('hex');
+    const grant = {
+      id: `relay-${Date.now().toString(36)}${randomBytes(4).toString('hex')}`,
+      roomCode: relayName(b.roomCode, ''),
+      memberId: relayName(b.memberId, ''),
+      memberName: relayName(b.memberName, '队友'),
+      providerId, providerName: relayName(b.providerName, providerId),
+      model, slot: `${providerId} / ${model}`,
+      tokenHash: relayHash(token), toUrl,
+      status: 'pending',
+      usage: { calls: 0, prompt: 0, reply: 0, total: 0, lastAt: 0 },
+      createdAt: Date.now(), acceptedAt: 0,
+    };
+    st.grants.push(grant);
+    if (st.grants.length > 50) st.grants.splice(0, st.grants.length - 50);
+    saveRelayState();
+    try {
+      await relayDeliver(toUrl, '/api/team/model-relay-offer', {
+        id: grant.id, roomCode: grant.roomCode,
+        captainName: relayName(b.captainName, '队长'),
+        captainUrl, providerName: grant.providerName,
+        model: grant.model, token,
+      });
+    } catch (e) {
+      grant.status = 'revoked';
+      saveRelayState();
+      throw e;
+    }
+    return json(res, 200, { ok: true, grant: relayPublicGrant(grant) }), true;
+  }
+  if (path === '/api/team/model-relay-grant-revoke') {
+    const grant = st.grants.find(g => g.id === b.id);
+    if (!grant)
+      return json(res, 404, { ok: false, hint: '这份模型分配已不存在，刷新再看' }), true;
+    // 先本地撤销立即失效，再尽力通知队友（通知不到中转
+    // 也已直拒，队友下次调用会明示失效）
+    grant.status = 'revoked';
+    saveRelayState();
+    let warn = '';
+    if (grant.toUrl) {
+      try {
+        await relayDeliver(grant.toUrl,
+          '/api/team/model-relay-revoke-notice',
+          { id: grant.id, tokenHash: grant.tokenHash }, 4000);
+      } catch { warn = '已撤销并立即失效；没通知到对方，他下次用时会明示失效'; }
+    }
+    return json(res, 200, { ok: true, grant: relayPublicGrant(grant),
+      ...(warn ? { warn } : {}) }), true;
+  }
+  if (path === '/api/team/model-relay-offer-decide') {
+    const hit = st.incoming.find(g => g.id === b.id);
+    if (!hit)
+      return json(res, 404, { ok: false,
+        hint: '这份模型分配已处理或已过期，刷新团队页再看' }), true;
+    if (hit.status === 'revoked')
+      return json(res, 403, { ok: false,
+        hint: '队长已撤销这份模型分配，已失效' }), true;
+    if (b.accept) {
+      // 先通知队长机确认，队长离线明示不假装已接受
+      await relayDeliver(hit.captainUrl, '/api/team/model-relay-accept',
+        { id: hit.id, token: hit.token });
+      hit.status = 'accepted';
+    } else {
+      hit.status = 'declined';
+      try {
+        await relayDeliver(hit.captainUrl, '/api/team/model-relay-decline',
+          { id: hit.id, token: hit.token }, 4000);
+      } catch { /* 已本地拒绝，队长侧待确认自然过期 */ }
+    }
+    saveRelayState();
+    return json(res, 200, { ok: true, status: hit.status,
+      incoming: relayPublicIncoming(hit) }), true;
+  }
+  return false;
+}
+// 队友侧 /api/chat 中转转发：slot「team-relay / 模型名」走
+// 队长机中转，SSE 原样透传；无已接受授权/队长离线明示。
+async function relayMemberChat(req, res, b) {
+  const st = loadRelayState();
+  const hit = st.incoming.find(g => g.status === 'accepted');
+  if (!hit)
+    return json(res, 403, { ok: false, reason: 'relay_revoked',
+      hint: '队长分配的模型已失效或还没接受：让队长重新分配，或在输入框切回自己的模型' });
+  let upstream;
+  try {
+    upstream = await fetch(`${hit.captainUrl}/api/team/model-relay-chat`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-memchain-client': '1' },
+      body: JSON.stringify({
+        token: hit.token, messages: b.messages,
+        ...(b.effort ? { effort: b.effort } : {}),
+        ...(b.domains ? { domains: b.domains } : {}),
+        ...(b.role ? { role: b.role } : {}),
+      }),
+    });
+  } catch {
+    return json(res, 502, { ok: false, reason: 'relay_captain_offline',
+      hint: '队长离线或不在同一 WiFi，队长分配的模型暂时不可用：等队长打开忆链，或切回自己的模型' });
+  }
+  const ctype = upstream.headers.get('content-type') || '';
+  if (!upstream.ok || ctype.includes('application/json')) {
+    let body = {};
+    try { body = await upstream.json(); } catch { body = {}; }
+    if (body.reason === 'relay_revoked' || body.reason === 'relay_invalid') {
+      hit.status = 'revoked';
+      saveRelayState();
+    }
+    return json(res, upstream.status || 502, { ok: false,
+      reason: body.reason || 'relay_failed',
+      hint: body.hint || `队长分配模型调用失败（HTTP ${upstream.status}）` });
+  }
+  res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8',
+    'cache-control': 'no-store', connection: 'keep-alive' });
+  try {
+    for await (const chunk of upstream.body) res.write(chunk);
+  } catch { /* 队长机中途断开，前端以断流明示 */ }
+  return res.end();
+}
+// [model-relay:end]
+
+
 // ---------- 数据驱动路由表 ----------
 // [method, pattern, core op, payload?, opts?]：pattern 中 :name 为单段
 // 捕获 [^/]+，捕获名即 payload 键名。payload 省略={}，'body'={body:解析
@@ -1612,6 +2032,9 @@ const server = createServer({ maxHeaderSize: 65536 }, async (req, res) => {
     // 好友系统 sidecar 自理（不经 core）：core 启动恢复期
     // 申请/私信收件也不丢，排在 startupDone 门禁之前
     if (await friendRoute(req, res, path, method, url)) return;
+    // 队长分配模型中转 sidecar 自理（同好友口径，不经 core
+    // 路由表；中转调用内部再调 core chat.send 用队长密钥）
+    if (await relayRoute(req, res, path, method, url)) return;
 
     if (!startupDone && path.startsWith('/api/'))
       return json(res, 503, { ok: false, reason: 'starting',
@@ -1621,6 +2044,10 @@ const server = createServer({ maxHeaderSize: 65536 }, async (req, res) => {
     // --- 模型对话（流式 SSE 转发） ---
     if (path === '/api/chat' && method === 'POST') {
       const b = await bodyJson(req);
+      // 队长分配模型：slot「team-relay / 模型名」经队长机
+      // 中转（密钥不出队长机），不走本机 core
+      if (typeof b.slot === 'string' && b.slot.startsWith('team-relay / '))
+        return relayMemberChat(req, res, b);
       stripReserved(b); // chat 直转发不经 coreData，保留键同样先剥
       normalizeCorePayload('chat.send', { body: b }); // path/cwd/workPath 剥 verbatim 前缀
       if (!coreBin()) return json(res, 503, { ok: false, reason: 'core_outdated',

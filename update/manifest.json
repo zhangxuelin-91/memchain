@@ -1,8 +1,8 @@
 {
-  "version": "0.4.70",
-  "packageUrl": "package-0.4.70.json",
-  "sha256": "b5e970dba8826a2836d7727ff212d09d77e18c96d937ba4407b8c6bba9d7a72e",
-  "notes": "好友系统：抽屉左deco三页签、好友申请同意、局域网私信",
+  "version": "0.4.71",
+  "packageUrl": "package-0.4.71.json",
+  "sha256": "2ceb5326977d4681a1b24c0cc28969406204db324a05fe364a586a9ca9287197",
+  "notes": "队长分配模型中转，房间左deco分类",
   "installer": {
     "version": "0.4.63",
     "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.4.63/MemChain_0.4.63_x64-setup.exe",

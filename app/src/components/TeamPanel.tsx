@@ -282,6 +282,13 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
   const friendStateSigRef = useRef('');
   const seenFriendReqRef = useRef<Set<string> | null>(null);
   const seenUnreadRef = useRef<Record<string, number> | null>(null);
+  // 队长分配模型中转（0.4.71）：授权/收到的分配状态真源
+  // sidecar，5 秒轮询；待确认顶部青色弹窗，接受后模型进
+  // 输入框模型列表（来源队长分配），撤销明示失效切回自己
+  const [relayState, setRelayState] = useState<api.TeamRelayState | null>(
+    null);
+  const relaySigRef = useRef('');
+  const relaySeenRef = useRef<Set<string> | null>(null);
   // 头像右击菜单（定位光标）/ 备注编辑 / Skill 作用域面板
   const [ctxMenu, setCtxMenu] = useState<
     { id: string; x: number; y: number } | null>(null);
@@ -1425,6 +1432,66 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
     // pushTeamToast 只用 setState/ref
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [offline]);
+  // 队长分配模型轮询（0.4.71）：新分配顶部青色 sticky
+  // 弹窗确认（接受/拒绝）；已接受的模型注入输入框模型
+  // 列表并可直接选；被撤销时从列表摘除、正在用则明示
+  // 失效并切回自己的第一个模型（没有自己的则未选）。
+  useEffect(() => {
+    if (offline) return;
+    let stopped = false;
+    let unsupported = false;
+    const tick = async () => {
+      if (stopped || unsupported || document.hidden) return;
+      try {
+        const st = await api.teamModelRelayState();
+        if (stopped) return;
+        const sig = JSON.stringify(st);
+        if (sig !== relaySigRef.current) {
+          relaySigRef.current = sig;
+          setRelayState(st);
+        }
+        // 已接受注入模型列表 / 已撤销摘除
+        const accepted = st.incoming.find((g) => g.status === 'accepted');
+        const store = useAppStore.getState();
+        const relaySlot = accepted
+          ? `${api.TEAM_RELAY_SLOT_PREFIX}${accepted.model}` : '';
+        const hasRelay = store.models.some(
+          (m) => m.id.startsWith(api.TEAM_RELAY_SLOT_PREFIX));
+        if (accepted && !store.models.some((m) => m.id === relaySlot)) {
+          useAppStore.setState({
+            models: [...store.models.filter(
+              (m) => !m.id.startsWith(api.TEAM_RELAY_SLOT_PREFIX)), {
+              id: relaySlot, name: accepted.model,
+              provider: '队长分配', providerId: 'team-relay',
+              model: accepted.model,
+            }],
+          });
+        } else if (!accepted && hasRelay) {
+          const own = store.models.filter(
+            (m) => !m.id.startsWith(api.TEAM_RELAY_SLOT_PREFIX));
+          const wasUsing = (store.modelId ?? '')
+            .startsWith(api.TEAM_RELAY_SLOT_PREFIX);
+          useAppStore.setState({ models: own });
+          if (wasUsing) {
+            store.setModel(own[0]?.id ?? null);
+            pushTeamToast('warn', '队长分配的模型已失效',
+              own.length
+                ? `已切回你自己的模型「${own[0].id}」`
+                : '你还没有自己的模型，到设置 → 模型添加，或让队长重新分配');
+          }
+        }
+      } catch (e) {
+        if (e instanceof api.ApiError && e.status === 404) {
+          unsupported = true;
+        }
+      }
+    };
+    void tick();
+    const iv = setInterval(() => void tick(), 5_000);
+    return () => { stopped = true; clearInterval(iv); };
+    // pushTeamToast/decideRelayOffer 只用 setState/ref
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [offline]);
   // Sidebar 右键「分配给队员」成功后广播绑定：任务 -> 本机对话，
   // 左栏头像与解散变灰据此对上（Sidebar 已先落 localStorage，
   // 这里同步进本组件 state，免得下一次发布把绑定冲掉）。
@@ -2192,6 +2259,85 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
         : `已撤销为 ${nameOf(memberId)} 指定的模型`);
     } catch (e) {
       setError(`选模型没同步出去：${errText(e)}`);
+    }
+  };
+  /** 队友确认队长分配模型：接受后注入模型列表并切到它；
+   * 拒绝本地明示。队长离线接受会失败明说，不假装。 */
+  const decideRelayOffer = async (id: string, accept: boolean) => {
+    try {
+      const r = await api.teamModelRelayOfferDecide({ id, accept });
+      relaySigRef.current = '';
+      if (accept) {
+        const slot = `${api.TEAM_RELAY_SLOT_PREFIX}${r.incoming.model}`;
+        const store = useAppStore.getState();
+        if (!store.models.some((m) => m.id === slot)) {
+          useAppStore.setState({
+            models: [...store.models.filter(
+              (m) => !m.id.startsWith(api.TEAM_RELAY_SLOT_PREFIX)), {
+              id: slot, name: r.incoming.model, provider: '队长分配',
+              providerId: 'team-relay', model: r.incoming.model,
+            }],
+          });
+        }
+        store.setModel(slot);
+        pushTeamToast('model', '队长分配模型已生效',
+          `模型「${r.incoming.model}」已切换，对话经队长机中转；`
+          + '你自己的模型照常可在输入框切回');
+      } else {
+        s.showNotice('已拒绝队长分配的模型');
+      }
+    } catch (e) {
+      s.showNotice(`处理模型分配失败：${errText(e)}`);
+    }
+  };
+  /** 队长分配自己的模型给队友（中转）：地址解析同加好友
+   * （好友地址/附近唯一同名），解析不到明说不猜。 */
+  const grantRelayModel = async (
+    memberId: string, providerId: string,
+    providerName: string, model: string,
+  ) => {
+    const name = origName(memberId);
+    const friend = friends.find((f) => f.name === name && f.address);
+    const sameName = peers.filter((x) => x.name === name
+      && !isSelfPeer(x)
+      && isPeerFresh({ id: x.id, url: '', lastSeen: x.lastSeen }, nowTick));
+    const toUrl = friend?.address
+      || (sameName.length === 1 ? peerUrl(sameName[0]) : '');
+    if (!toUrl) {
+      s.showNotice(sameName.length > 1
+        ? `附近有多个叫「${name}」的，分不清哪个是他：到添加队员的「附近」页签认准地址、加为好友后再分配`
+        : `没认准「${name}」的局域网地址：确认他打开忆链、连同一 WiFi 后再分配（或先加他为好友）`);
+      return;
+    }
+    const captainUrl = lan.status === 'ok'
+      ? (lan.info.addresses[0]?.url ?? '') : '';
+    if (!captainUrl) {
+      s.showNotice('没拿到队长机局域网地址：确认本机连了 WiFi，刷新地址后再分配');
+      return;
+    }
+    try {
+      await api.teamModelRelayGrantSend({
+        roomCode: s.team?.code ?? '', memberId,
+        memberName: name, toUrl, captainUrl,
+        captainName: myDisplayName(),
+        providerId, providerName, model,
+      });
+      relaySigRef.current = '';
+      setModelEdit(null);
+      s.showNotice(`已把你的模型「${model}」分配给 ${name}`
+        + '，对方顶部弹窗确认后经你的电脑中转使用，密钥不下发');
+    } catch (e) {
+      setError(`分配模型没发出去：${errText(e)}`);
+    }
+  };
+  const revokeRelayGrant = async (id: string, memberName: string) => {
+    try {
+      const r = await api.teamModelRelayGrantRevoke(id);
+      relaySigRef.current = '';
+      s.showNotice(r.warn
+        || `已撤销分配给 ${memberName} 的模型，立即失效`);
+    } catch (e) {
+      setError(`撤销分配失败：${errText(e)}`);
     }
   };
   const gotoGod = (id: string, section?: 'usage' | 'console') => {
@@ -3905,8 +4051,8 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
             setModelEdit({ memberId: ctxTarget, manual: '' });
             setCtxMenu(null);
           }}>
-            为他选模型
-            <small>从他上报的可用模型里选，本地有才切换</small>
+            分配模型
+            <small>选你自己的模型给他中转用，或选他本机的</small>
           </button>
         )}
         {ctxIsCaptain && ctxTarget !== CAPTAIN_ID && (
@@ -4065,8 +4211,8 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
           aria-label="为队友选模型"
           onClick={(e) => e.stopPropagation()}>
           <div className="team-drawer-head">
-            <b>为 {nameOf(modelEdit.memberId)} 选模型</b>
-            <span>对方本地有这个模型会自动切换</span>
+            <b>为 {nameOf(modelEdit.memberId)} 分配模型</b>
+            <span>你的模型中转给他用，或选他本机的</span>
             <button className="chip-btn"
               onClick={() => setModelEdit(null)}>关闭</button>
           </div>
@@ -4074,6 +4220,54 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
             他现在用：{prof?.model || '未选'}
             {assigned ? ` · 你已指定：${assigned}` : ''}
           </p>
+          {/* 队长分配自己的模型中转（0.4.71）：他没配模型
+              也能用，密钥只留在队长机 */}
+          <p className="mp-intro"><b>分配你的模型给他用（中转）</b>
+            <br />他确认后对话经你的电脑调用，密钥不下发；
+            你离线时他不可用，可随时撤销。</p>
+          {(() => {
+            const grant = relayState?.grants.find(
+              (g) => g.memberId === modelEdit.memberId
+                && g.roomCode === (s.team?.code ?? '')
+                && (g.status === 'pending' || g.status === 'accepted'));
+            return grant ? (
+              <div className="team-drawer-row">
+                <div style={{ flex: 1, minWidth: 0 }}>
+                  <b>{grant.model}</b>
+                  <small>{grant.status === 'accepted'
+                    ? `已接受 · 已用 ${grant.usage.calls} 次`
+                      + ` · 约 ${grant.usage.total} tokens`
+                    : '等他顶部弹窗确认'}</small>
+                </div>
+                <button className="chip-btn"
+                  onClick={() => void revokeRelayGrant(
+                    grant.id, nameOf(modelEdit.memberId))}>
+                  撤销分配</button>
+              </div>
+            ) : null;
+          })()}
+          {s.models.filter(
+            (m) => !m.id.startsWith(api.TEAM_RELAY_SLOT_PREFIX),
+          ).length === 0 ? (
+            <p className="mp-intro" role="status">
+              你还没配置模型：到设置 → 模型添加提供商后，
+              这里就能把你的模型分配给他。</p>
+          ) : s.models.filter(
+            (m) => !m.id.startsWith(api.TEAM_RELAY_SLOT_PREFIX),
+          ).map((m) => (
+            <div className="team-drawer-row" key={`relay-${m.id}`}>
+              <div style={{ flex: 1, minWidth: 0 }}>
+                <b>{m.name}</b>
+                <small>{m.provider || m.providerId} · 你的模型，中转给他</small>
+              </div>
+              <button className="chip-btn"
+                onClick={() => void grantRelayModel(
+                  modelEdit.memberId, m.providerId ?? '',
+                  m.provider ?? '', m.model ?? m.name)}>
+                分配给他</button>
+            </div>
+          ))}
+          <p className="mp-intro"><b>或选他本机的模型</b></p>
           {avail.length === 0 ? (
             <p className="mp-intro" role="status">
               他还没上报可用模型列表（旧版本，或还没打开过
@@ -4306,8 +4500,31 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
     (inv) => !hiddenInviteIds.has(inv.id));
   const alertsBlock = createPortal(
     <>
-      {teamToasts.length > 0 || skillConfirm ? (
+      {teamToasts.length > 0 || skillConfirm
+        || (relayState?.incoming ?? []).some(
+          (g) => g.status === 'pending') ? (
         <div className="team-alerts" aria-live="polite">
+          {(relayState?.incoming ?? [])
+            .filter((g) => g.status === 'pending').map((g) => (
+            <div key={g.id} className="team-alert kind-model"
+              role="alertdialog" aria-label="队长分配模型确认">
+              <b>{g.captainName} 分配了模型给你</b>
+              <p>
+                模型「{g.model}」（{g.providerName || '队长提供商'}）
+                经队长机中转使用，密钥不下发到你电脑。
+                接受后你的对话可直接用它，队长离线时不可用，
+                你自己的模型照常可切回。
+              </p>
+              <div className="team-alert-btns">
+                <button className="team-alert-ok"
+                  onClick={() => void decideRelayOffer(g.id, true)}>
+                  接受并使用</button>
+                <button className="team-alert-ghost"
+                  onClick={() => void decideRelayOffer(g.id, false)}>
+                  拒绝</button>
+              </div>
+            </div>
+          ))}
           {skillConfirm && (
             <div className="team-alert kind-skill" role="alertdialog"
               aria-label="队长分配 Skill 确认">
@@ -4593,20 +4810,48 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
           </div>
         )}
         <div className="team-refactor-layout">
-          <nav className="team-deco" aria-label="团队视图切换">
+          {/* 0.4.71 Avery：房间界面繁琐，左侧 deco 分类
+              导航一页一类不堆叠，每类一句说明新手能玩懂 */}
+          <nav className="team-deco" aria-label="团队分类导航">
             {([
-              ['home', '主页组队', IconTeam],
-              ['info', '协作信息', IconLayout],
-              ['god', '上帝视角', IconScope],
-            ] as const).map(([view, label, icon]) => (
-              <button key={view}
-                className={teamView === view ? 'on' : ''}
-                aria-pressed={teamView === view}
-                onClick={() => setTeamView(view)}>
-                <span className="ic-inline">{icon}</span>
-                <span>{label}</span>
-              </button>
-            ))}
+              ['home', '房间', '席位 · 准备 · 码', IconTeam],
+              ...(team.role === 'captain'
+                ? [['assign', '分派', '拆任务给队员', IconScope]] as const
+                : []),
+              ['tasks', `任务${collab.tasks.length
+                ? `（${collab.tasks.length}）` : ''}`,
+                '看进度 · 标完成', IconCheck],
+              ['chat', '队伍聊天', '全队打字聊天', IconTeam],
+              ['info', '协作信息', '模型 · 用量 · 状态', IconLayout],
+              ['god', '上帝视角', '看队友对话流程', IconScope],
+              ['friends', '好友', '申请 · 私信 · 邀请', IconStar],
+              ['room', '房间设置', '公告 · 资料 · 镜像', IconLayout],
+              ['flow', '动态', '房间发生了什么', IconCheck],
+            ] as const).map(([cat, label, desc, icon]) => {
+              const isView = cat === 'home' || cat === 'info'
+                || cat === 'god';
+              const on = isView
+                ? teamView === cat && !teamDrawer
+                : teamDrawer === cat;
+              return (
+                <button key={cat} className={on ? 'on' : ''}
+                  aria-pressed={on}
+                  onClick={() => {
+                    if (isView) {
+                      setTeamView(cat as 'home' | 'info' | 'god');
+                      setTeamDrawer(null);
+                    } else {
+                      setTeamDrawer(cat as typeof teamDrawer);
+                    }
+                  }}>
+                  <span className="team-deco-row">
+                    <span className="ic-inline">{icon}</span>
+                    <span>{label}</span>
+                  </span>
+                  <small>{desc}</small>
+                </button>
+              );
+            })}
           </nav>
           <div className="team-refactor-main">
         {teamView === 'info' && (<>
@@ -4669,6 +4914,19 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
                       {collab.modelAssigns[id]?.model
                         && collab.modelAssigns[id].model !== prof?.model
                         && <small>队长指定 {collab.modelAssigns[id].model}（待生效）</small>}
+                      {(() => {
+                        const grant = relayState?.grants.find(
+                          (g) => g.memberId === id
+                            && (g.status === 'pending'
+                              || g.status === 'accepted'));
+                        return grant ? (
+                          <small>队长分配 {grant.model}
+                            {grant.status === 'accepted'
+                              ? ` · 已用 ${grant.usage.calls} 次`
+                                + ` · 约 ${grant.usage.total} tokens`
+                              : ' · 等他确认'}</small>
+                        ) : null;
+                      })()}
                       {prof && prof.multiModels.filter(Boolean).length > 1
                         && <small>多智能体 {prof.multiModels.filter(Boolean).join(' / ')}</small>}
                       {!prof && <small>资料未同步</small>}
@@ -4677,7 +4935,7 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
                           onClick={(e) => {
                             e.stopPropagation();
                             setModelEdit({ memberId: id, manual: '' });
-                          }}>为他选模型</button>
+                          }}>分配模型</button>
                       )}</td>
                     <td><div className="team-viz-bar" role="img"
                         aria-label={`任务完成 ${pct}%`}>
@@ -4888,7 +5146,7 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
                         {team.role === 'captain' && id !== CAPTAIN_ID && (<>
                           <button className="chip-btn" onClick={() =>
                             setModelEdit({ memberId: id, manual: '' })}>
-                            为他选模型</button>
+                            分配模型</button>
                           <button className="chip-btn"
                             onClick={() => gotoAssign(id)}>
                             指派任务</button>
@@ -5053,28 +5311,6 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
           </>)}
         </div>
         </section>
-        <div className="team-home-actions" aria-label="协作入口">
-          {team.role === 'captain' && (
-            <button className="chip-btn"
-              onClick={() => setTeamDrawer('assign')}>
-              分派任务 / 转让</button>
-          )}
-          <button className="chip-btn"
-            onClick={() => setTeamDrawer('tasks')}>
-            团队任务（{collab.tasks.length}）</button>
-          <button className="chip-btn"
-            onClick={() => setTeamDrawer('chat')}>队伍聊天</button>
-          <button className="chip-btn"
-            onClick={() => setTeamDrawer('room')}>房间 / 公告</button>
-          <button className="chip-btn"
-            onClick={() => setTeamDrawer('friends')}>好友</button>
-          <button className="chip-btn"
-            onClick={() => setTeamDrawer('profile')}>我的资料</button>
-          <button className="chip-btn"
-            onClick={() => setTeamDrawer('mirror')}>镜像</button>
-          <button className="chip-btn"
-            onClick={() => setTeamDrawer('flow')}>动态</button>
-        </div>
         </>)}
           </div>
         </div>
