@@ -7199,7 +7199,7 @@ fn handle_with_events(req: &Json, emit: &mut dyn FnMut(Json)) -> Json {
         "knowledge.search" => routes::handle_knowledge_search(req),
         "knowledge.sync" => routes::handle_knowledge_sync(req),
         "knowledge.status" => routes::handle_knowledge_status(req),
-        "multi.send" => routes::handle_multi_send(req),
+        "multi.send" => routes::handle_multi_send(req, emit),
         "perm.get" => routes::handle_perm_get(req),
         "perm.put" => routes::handle_perm_put(req),
         "files.list" => routes::handle_files_list(req),

@@ -17,6 +17,7 @@ mod entries_g;
 mod entries_h;
 mod entries_i;
 mod entries_j;
+mod entries_k;
 
 use std::collections::HashSet;
 use std::sync::{OnceLock, RwLock};
@@ -143,7 +144,7 @@ pub fn domain_by_id(id: &str) -> Option<&'static Domain> {
 }
 
 pub fn all_entries() -> impl Iterator<Item = &'static Entry> {
-    entries_a::ENTRIES_A.iter().chain(entries_b::ENTRIES_B.iter()).chain(entries_c::ENTRIES_C.iter()).chain(entries_d::ENTRIES_D.iter()).chain(entries_e::ENTRIES_E.iter()).chain(entries_f::ENTRIES_F.iter()).chain(entries_g::ENTRIES_G.iter()).chain(entries_h::ENTRIES_H.iter()).chain(entries_i::ENTRIES_I.iter()).chain(entries_j::ENTRIES_J.iter())
+    entries_a::ENTRIES_A.iter().chain(entries_b::ENTRIES_B.iter()).chain(entries_c::ENTRIES_C.iter()).chain(entries_d::ENTRIES_D.iter()).chain(entries_e::ENTRIES_E.iter()).chain(entries_f::ENTRIES_F.iter()).chain(entries_g::ENTRIES_G.iter()).chain(entries_h::ENTRIES_H.iter()).chain(entries_i::ENTRIES_I.iter()).chain(entries_j::ENTRIES_J.iter()).chain(entries_k::ENTRIES_K.iter())
 }
 
 pub fn entry_count(domain: &str) -> usize {

@@ -4295,7 +4295,7 @@ impl memchain_agent::AgentCaller for MultiToolCaller {
     }
 }
 
-pub(crate) fn handle_multi_send(req: &Json) -> Json {
+pub(crate) fn handle_multi_send(req: &Json, emit: &mut dyn FnMut(Json)) -> Json {
     let ctx = ctx_of(req);
     let b = body_of(req);
     let slots: Vec<Option<memchain_agent::Slot>> = match b.get("slots") {
@@ -4444,13 +4444,20 @@ pub(crate) fn handle_multi_send(req: &Json) -> Json {
             Err(_) => (None, perm_mode(store)),
         };
         let caller = MultiToolCaller::new(configs, sandbox, perm);
+        emit(Json::Obj(vec![("event".into(), s("progress")), ("kind".into(), s("multi-start")), ("text".into(), s("多智能体已启动：主拆解、三路并行、主合并"))]));
         match memchain_agent::execute_multi_with_progress(
             &caller,
             &slots,
             &mode,
             duration_secs,
             &task,
-            &mut |_| {},
+            &mut |step| {
+                emit(Json::Obj(vec![
+                    ("event".into(), s("progress")),
+                    ("kind".into(), s("multi-step")),
+                    ("text".into(), s(format!("{} · {} 完成", step.agent, step.phase))),
+                ]));
+            },
         ) {
             Ok(out) => http_ok(vec![
                 ("mode".into(), s(out.mode.as_str())),

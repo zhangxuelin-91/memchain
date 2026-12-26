@@ -1947,6 +1947,7 @@ export async function runMulti(args: {
   mode?: 'auto' | 'execute' | 'discuss';
   /** 使用领域：知识库注入多智能体商讨推理链 */
   domains?: string[];
+  onEvent?: (text: string) => void;
 }): Promise<MultiResult> {
   // 模型可重复（同一模型配多个智能体是允许的）；只去空白。
   // 时长夹到 1..120 分钟（缺省 30）；同任务在途重复提交只跑一次
@@ -1956,13 +1957,26 @@ export async function runMulti(args: {
   }
   const durationMin = Math.min(120, Math.max(1, Math.trunc(args.durationMin) || 30));
   const run = async () => {
-      const d = await api<MultiResult>('/api/multi', {
-        method: 'POST', signal: args.signal,
-        // 无停止信号时按商讨时长 + 汇总余量自管超时；
-        // 带 signal 时停止权归调用方，不叠加计时
-        timeoutMs: args.signal ? undefined : durationMin * 60_000 + 300_000,
-        body: JSON.stringify({ slots, task: args.task, durationMin, mode: args.mode ?? 'auto', ...(args.domains?.length ? { domains: args.domains } : {}), ...(args.role ? { role: args.role } : {}), ...(args.sessionId ? { sessionId: args.sessionId } : {}) }),
-      });
+      // 0.4.97 SSE 进度：每路事件实时回调，终局 multi_result
+      const r = await fetch('/api/multi', { method: 'POST', signal: args.signal,
+        headers: headers({ method: 'POST' }),
+        body: JSON.stringify({ slots, task: args.task, durationMin, mode: args.mode ?? 'auto', ...(args.domains?.length ? { domains: args.domains } : {}), ...(args.role ? { role: args.role } : {}), ...(args.sessionId ? { sessionId: args.sessionId } : {}) }) });
+      if (!r.ok || !r.body) throw new ApiError(`多智能体请求失败 ${r.status}`, r.status);
+      const reader = r.body.getReader(); const dec = new TextDecoder();
+      let buf = ''; let result: MultiResult | null = null;
+      for (;;) { const { done, value } = await reader.read(); if (done) break;
+        buf += dec.decode(value, { stream: true });
+        let i; while ((i = buf.indexOf('\n\n')) >= 0) { const frame = buf.slice(0, i); buf = buf.slice(i + 2);
+          const line = frame.split('\n').find((x) => x.startsWith('data:')); if (!line) continue;
+          const data = line.slice(5).trim(); if (data === '[DONE]') continue;
+          try { const j = JSON.parse(data);
+            if (j.memchain_event?.text) args.onEvent?.(String(j.memchain_event.text));
+            if (j.multi_result) result = j.multi_result;
+            if (j.error?.message) throw new ApiError(String(j.error.message), 0);
+          } catch (e) { if (e instanceof ApiError) throw e; }
+        } }
+      if (!result) throw new ApiError('多智能体没有返回结果（连接中断）', 0);
+      const d = result as MultiResult;
       return { mode: str(d.mode), steps: d.steps ?? [], final: str(d.final) };
   };
   // 带停止信号时不去重：停掉后同任务重发必须真重跑

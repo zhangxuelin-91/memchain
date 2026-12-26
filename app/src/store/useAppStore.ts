@@ -954,9 +954,11 @@ export const useAppStore = create<AppState>()((set, get) => {
           let replyMeta: string;
           if (get().multi.enabled) {
             replyMeta = '多智能体协同';
+            const multiStart = Date.now();
             patchLocal(sid, (s) => ({
               ...s, messages: [...s.messages,
-                { role: 'assistant', text: '多智能体分工执行中（主拆解、三路并行、主合并）…', meta: replyMeta, created: Date.now() }],
+                { role: 'assistant', text: '多智能体分工执行中…', meta: replyMeta, created: Date.now(),
+                  trace: { startedAt: multiStart, events: [{ kind: 'info', at: multiStart, text: '多智能体启动：主拆解、各路并行、主合并' }] } }],
             }));
             try {
               const m = get().multi;
@@ -969,6 +971,9 @@ export const useAppStore = create<AppState>()((set, get) => {
                 task: sendText, durationMin: m.durationMin,
                 mode: m.mode ?? 'auto',
                 signal: abort.signal, domains: get().domains, role: get().role ?? undefined, sessionId: sid,
+                onEvent: (text) => patchLocal(sid, (s) => ({ ...s, messages: s.messages.map((msg, i) =>
+                  i === s.messages.length - 1 && msg.trace
+                    ? { ...msg, trace: { ...msg.trace, events: [...msg.trace.events, { kind: 'info', at: Date.now(), text }] } } : msg) })),
               });
               reply = [
                 ...r.steps.map((x) => `【${x.agent} · ${x.phase}】\n${x.text}`),
@@ -987,7 +992,8 @@ export const useAppStore = create<AppState>()((set, get) => {
             patchLocal(sid, (s) => ({
               ...s,
               messages: s.messages.map((msg, i) =>
-                i === s.messages.length - 1 ? { ...msg, text: reply } : msg),
+                i === s.messages.length - 1 ? { ...msg, text: reply,
+                  trace: msg.trace ? { ...msg.trace, endedAt: Date.now() } : msg.trace } : msg),
             }));
           } else if (!slot) {
             reply = '消息已保存在本机对话中。还没接入模型：到设置 → 模型添加提供商，'
