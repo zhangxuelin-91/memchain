@@ -22,7 +22,7 @@ jobs:
           import json
           cur=json.load(open('/tmp/cur.json'))
           v=tuple(map(int,cur['version'].split('.')))
-          print('remote main version',cur['version'],'installer',cur.get('installer_version'))
+          print('remote main',cur)
           assert v < (0,4,76), f"remote main {cur['version']} >= 0.4.76, abort no downgrade"
           PY
           rm -rf /tmp/unz && mkdir -p /tmp/unz
@@ -35,12 +35,12 @@ jobs:
           m=json.load(open('/tmp/unz/memchain/update/manifest.json'))
           print(m)
           assert m['version']=='0.4.76', m
-          assert m['installer_version']=='0.4.63', m
+          assert m['installer']['version']=='0.4.63', m
           assert 'package-0.4.76.json' in m.get('packageUrl',''), m
           PY
           git checkout -B main origin/main
-          rsync -a --delete --exclude='.git' --exclude='memchain-repo.zip' --exclude='.github/workflows/sync-0476.yml' /tmp/unz/memchain/ ./
-          rm -f memchain-repo.zip .github/workflows/sync-0476.yml
+          rsync -a --delete --exclude='.git' --exclude='memchain-repo.zip' --exclude='.github/workflows/sync-0476.yml' --exclude='.github/workflows/sync-0476b.yml' /tmp/unz/memchain/ ./
+          rm -f memchain-repo.zip .github/workflows/sync-0476.yml .github/workflows/sync-0476b.yml
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           git add -A
