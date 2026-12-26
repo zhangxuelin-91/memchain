@@ -411,7 +411,7 @@ impl<C: AgentCaller> AgentCaller for FailoverCaller<C> {
             let attempt_slot = &chain[chain_keys.iter().position(|k| k == key).unwrap()];
             let tool_ran = std::sync::atomic::AtomicBool::new(false);
             let wrapped = |kind: &str, text: &str| {
-                if kind == "tool-start" || kind == "tool-done" {
+                if kind == "tool-start" || kind == "tool-done" || kind == "tool-result" {
                     tool_ran.store(true, std::sync::atomic::Ordering::SeqCst);
                 }
                 on_event(kind, text);

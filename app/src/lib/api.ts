@@ -465,7 +465,8 @@ export function toProvider(row: Row): Provider {
 /** 提供商 → Composer 模型选项；id 即 /api/chat 的 slot「providerId / model」 */
 /** 视觉能力三态（与 Rust vision::classify_model / sidecar
  *  vision.mjs 同口径）：明确纯文本先否决，明确视觉词才认，
- *  其余 unknown 不猜——unknown 不当视觉用，走本地识图层。 */
+ *  其余 unknown 不猜——unknown 不当视觉用，走本地画像层
+ *  （识图引擎未落地时只有画像，未真识图）。 */
 export function classifyModel(model: string): 'vision' | 'text-only' | 'unknown' {
   const m = model.toLowerCase();
   if (/(deepseek-chat|deepseek-reasoner|deepseek-v3|deepseek-r1|text-embedding|embedding|whisper|tts|rerank)/.test(m))
@@ -480,7 +481,9 @@ export function isVisionModel(model: string): boolean {
   return classifyModel(model) === 'vision';
 }
 
-/** 本地识图层：画像 + RapidOCR/Florence 默认包结构化证据。
+/** 本地画像层：当前只有图像画像结构化证据，未真识图。
+ * RapidOCR runner/权重未落地、Florence-2-large 可选下载
+ * 未默认装，引擎真就绪后才有 OCR/场景证据，不提前宣称。
  *  旧 sidecar 无此接口会抛错，调用方降级明示，不假装分析。 */
 export interface VisionAnalyzeResult {
   render: string;
@@ -1774,11 +1777,15 @@ export async function teamDiscover(name = ''): Promise<{
  * 旧核心无此接口回 503，调用方退回复制邀请。 */
 export async function teamInviteSend(args: {
   toUrl: string; fromName: string; captainUrl: string; code: string;
-}): Promise<void> {
-  await post('/api/team/invite-send', {
-    toUrl: mustCaptainUrl(args.toUrl), fromName: args.fromName,
-    captainUrl: mustCaptainUrl(args.captainUrl), code: args.code.trim(),
-  });
+  expectedPeerId?: string;
+}): Promise<{ acked: boolean; queued: boolean; hint: string }> {
+  const d = await post<{ acked?: boolean; queued?: boolean; hint?: string }>(
+    '/api/team/invite-send', {
+      toUrl: mustCaptainUrl(args.toUrl), fromName: args.fromName,
+      captainUrl: mustCaptainUrl(args.captainUrl), code: args.code.trim(),
+      expectedPeerId: args.expectedPeerId || undefined,
+    });
+  return { acked: d.acked === true, queued: d.queued === true, hint: str(d.hint) };
 }
 
 /** 本机待处理直邀列表（过期 core 已清）。 */
@@ -1967,11 +1974,12 @@ export async function teamSuperAgentDecide(args: {
 
 /** 好友探活：经本机 core 探对方忆链 sidecar（不走错码 pull，
  * 不触发对方邀请码限速）。地址非法抛错、连不上回 false。 */
-export async function teamPingFriend(address: string): Promise<boolean> {
-  const d = await post<{ online?: boolean }>('/api/team/ping-friend', {
-    address: mustCaptainUrl(address),
-  });
-  return d.online === true;
+export async function teamPingFriend(address: string): Promise<{
+  online: boolean; identityId: string;
+}> {
+  const d = await post<{ online?: boolean; identityId?: string }>(
+    '/api/team/ping-friend', { address: mustCaptainUrl(address) });
+  return { online: d.online === true, identityId: str(d.identityId) };
 }
 
 export async function teamCreate(
@@ -2187,6 +2195,23 @@ export function parseBoardRender(text: string): BoardSnapshot | null {
 /** 主+副商讨/分方向（sidecar 编排，mode=auto 按有无副智能体决定）。
  * 商讨按情况进行、不按轮数：durationMin 为商讨时长（分钟），
  * 到时或各方收敛（无新增分歧）提前停，主智能体汇总。 */
+export interface DowngradeProposal {
+  id: string;
+  breakthroughPct: number;
+  reasons: string[];
+  options: { id: string; label: string }[];
+  waitMs: number;
+}
+/** 降级提议四选项回传：用户点才执行；超时 sidecar 默认继续 */
+export async function downgradeDecide(id: string, choice: string): Promise<boolean> {
+  try {
+    const r = await fetch('/api/multi/downgrade-decide', {
+      method: 'POST', headers: headers({ method: 'POST' }),
+      body: JSON.stringify({ id, choice }),
+    });
+    return r.ok;
+  } catch { return false; }
+}
 export async function runMulti(args: {
   slots: string[]; task: string; durationMin: number; signal?: AbortSignal; role?: string; sessionId?: string;
   /** 人注入 Hint（逐条入黑板首轮吸收）与输出 token 预算熔断 */
@@ -2204,6 +2229,8 @@ export async function runMulti(args: {
     narration?: import('./narration').NarrationSnapshot) => void;
   /** 黑板快照实时回调（kind=board，不进 trace 文本流） */
   onBoard?: (board: BoardSnapshot) => void;
+  /** 降级提议弹窗（多信号全满足才发）：四选项+突破度，用户点才执行 */
+  onDowngradeProposal?: (p: DowngradeProposal) => void;
 }): Promise<MultiResult> {
   // 模型可重复（同一模型配多个智能体是允许的）；只去空白。
   // 时长夹到 1..120 分钟（缺省 30）；同任务在途重复提交只跑一次
@@ -2259,6 +2286,16 @@ export async function runMulti(args: {
               const prev = lanePrev.get(lane) ?? 0;
               if (tokens > prev) reportTokens(tokens - prev);
               lanePrev.set(lane, Math.max(prev, tokens));
+            } else if (j.memchain_event?.kind === 'downgrade-proposal') {
+              const e = j.memchain_event;
+              args.onDowngradeProposal?.({
+                id: String(e.id ?? ''),
+                breakthroughPct: Number(e.breakthroughPct) || 0,
+                reasons: Array.isArray(e.reasons) ? e.reasons.map(String) : [],
+                options: Array.isArray(e.options) ? e.options : [],
+                waitMs: Number(e.waitMs) || 60000,
+              });
+              if (e.text) args.onEvent?.(String(e.text), 'downgrade-proposal', '', undefined);
             } else if (j.memchain_event?.text) args.onEvent?.(String(j.memchain_event.text), String(j.memchain_event.kind ?? 'info'), String(j.memchain_event.agent ?? ''), j.memchain_event.narration);
             if (j.multi_result) result = j.multi_result;
             if (j.error?.message) throw new ApiError(String(j.error.message), 0);

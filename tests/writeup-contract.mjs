@@ -72,6 +72,7 @@ check('被证伪事实离开猜测段', !sec(wp, 'open').includes('猜测密钥'
 // 4 拿到 flag：默认只写形态，全文不出现在任何段
 b.ingest(`FACT: 真密钥爆破得明文 ${FLAG}，本地复现验证一致 | 证据：$ python3 solve.py 输出明文，往返验证通过`, 'explore1');
 b.complete(0, 'explore1');
+b.recordToolEvent({ source: 'explore1', name: 'run_command', output: `solve.py 输出 ${FLAG} 往返验证通过` });
 b.ingest(`GOAL[F1,F4]: 已解出 ${FLAG}`, 'explore1');
 wp = wpAt(snaps.length - 1);
 const md = renderWriteupMarkdown('xor 入门', wp);

@@ -1,6 +1,8 @@
 // 识图层 JS 镜像（与 Rust crates/memchain-agent/src/vision.rs
-// 同口径）：默认装 RapidOCR 两个模型（PP-OCRv6 small det+rec）
-// + Florence-2-large；Qwen2.5-VL-7B 只作替补按需下载不默认装。
+// 同口径）：规划默认装 RapidOCR 两个模型（PP-OCRv6 small
+// det+rec），但 runner/权重尚未落地，用户实际只有图像画像、
+// 未真识图，不得宣称默认包已就绪。Florence-2-large 可选
+// 下载不默认装；Qwen2.5-VL-7B 只作替补按需下载不默认装。
 // 本地引擎以子进程 JSON 协议接入（二开插件点）：
 //   MEMCHAIN_RAPIDOCR_CMD / MEMCHAIN_FLORENCE_CMD = runner 可执行
 //   路径（无 shell），stdin 收图片字节，stdout 回 JSON：
@@ -20,8 +22,8 @@ export const VISION_DEFAULT_BUNDLE = [
     defaultInstall: true, approxBytes: 21234383, license: 'Apache-2.0',
     sourceUrl: 'https://github.com/RapidAI/RapidOCR',
     sha256: '6f327246b50388f3c176ae304bd95767ea6dc0c9ae92153ef8cbe210b3c14884' },
-  { id: 'florence-2-large', role: 'caption/目标/区域（英文标签为主）',
-    defaultInstall: true, approxBytes: 1550000000, license: 'MIT',
+  { id: 'florence-2-large', role: '可选下载：caption/目标/区域（英文标签为主）',
+    defaultInstall: false, approxBytes: 1550000000, license: 'MIT',
     sourceUrl: 'https://huggingface.co/microsoft/Florence-2-large',
     sha256: null }, // 打包钉版校验后填入，未钉版安装器拒绝下载
 ];
@@ -55,12 +57,13 @@ export function planVisionRoute({ current, localBundleReady,
     return { route: 'direct-vision', steps: ['profile', 'direct-vision'],
       needsDownloadConsent: false, note: '当前模型支持图片，原图直发' };
   if (localBundleReady)
-    return { route: 'local-default', steps: ['profile', 'rapidocr', 'florence-2'],
-      needsDownloadConsent: false, note: '本地默认包识图，图片不出本机' };
+    return { route: 'local-default', steps: ['profile', 'rapidocr'],
+      needsDownloadConsent: false,
+      note: '本地识图引擎已就绪（RapidOCR；Florence 可选装后才参与），图片不出本机' };
   if (cloudVisionCandidates > 0)
     return { route: 'cloud-vision-fallback',
       steps: ['profile', 'rapidocr?', 'cloud-vision-chain'],
-      needsDownloadConsent: false, note: '本地默认包未就绪，用已配置视觉模型替补' };
+      needsDownloadConsent: false, note: '本地识图引擎未就绪（只有图像画像），用已配置视觉模型替补' };
   if (qwenInstalled)
     return { route: 'cloud-vision-fallback', steps: ['profile', 'qwen2.5-vl-7b-local'],
       needsDownloadConsent: false, note: '用已按需下载的 Qwen2.5-VL-7B 本地替补' };
@@ -226,7 +229,7 @@ export function profileImage(buf) {
 // ---------- 本地引擎 runner 适配（二开插件点） ----------
 function runEngine(cmd, bytes, timeoutMs) {
   return new Promise((resolve, reject) => {
-    if (!cmd) return reject(new Error('默认包未就绪'));
+    if (!cmd) return reject(new Error('本地识图引擎未就绪（runner/权重未落地），只有图像画像'));
     const child = spawn(cmd, [], { shell: false, windowsHide: true });
     const chunks = []; let size = 0; let done = false;
     const timer = setTimeout(() => {
@@ -240,7 +243,8 @@ function runEngine(cmd, bytes, timeoutMs) {
     });
     child.on('error', e => {
       if (!done) { done = true; clearTimeout(timer);
-        reject(new Error(e.code === 'ENOENT' ? '默认包未就绪' : e.message)); }
+        reject(new Error(e.code === 'ENOENT'
+          ? '本地识图引擎未就绪（runner/权重未落地），只有图像画像' : e.message)); }
     });
     child.on('close', code => {
       if (done) return; done = true; clearTimeout(timer);
@@ -285,7 +289,7 @@ export function florenceAdapter(env = process.env, timeoutMs = 60000) {
   };
 }
 
-// ---------- 编排（RapidOCR 与 Florence 并行互校） ----------
+// ---------- 编排（RapidOCR 与可选装 Florence 并行互校） ----------
 const normText = s => String(s).toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
 function textSimilarity(a, b) {
   const [x, y] = [normText(a), normText(b)];
@@ -308,7 +312,10 @@ export async function analyzeVision(bytes, {
   const uncertainty = [...profile.warnings];
   const runStage = async (name, fn, unavailableMsg) => {
     if (!fn) {
-      stages.push({ name, status: 'unavailable', elapsedMs: 0, detail: '默认包未就绪' });
+      stages.push({ name, status: 'unavailable', elapsedMs: 0,
+        detail: name === 'florence-2'
+          ? 'Florence 可选下载未装，场景未真识别'
+          : '本地识图引擎未就绪（runner/权重未落地），只有图像画像' });
       uncertainty.push(unavailableMsg);
       return null;
     }
@@ -331,7 +338,7 @@ export async function analyzeVision(bytes, {
     runStage('rapidocr', ocr, 'RapidOCR 未就绪，图中文字未真识别'),
     need === 'text'
       ? Promise.resolve(null)
-      : runStage('florence-2', scene, 'Florence-2 未就绪，场景未真识别'),
+      : runStage('florence-2', scene, 'Florence-2 可选下载未装，场景未真识别'),
   ]);
   if (ocrOut && sceneOut?.ocrText?.trim()) {
     const rapid = ocrOut.lines.map(l => l.text).join('\n');

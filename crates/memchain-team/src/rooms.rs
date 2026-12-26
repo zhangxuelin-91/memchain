@@ -845,7 +845,10 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 ///   每创建者 [`MAX_SUBTASKS_PER_MEMBER`] 条，只留最新。
 /// 例外：解散前每人最新 profile 额外保留（解散期心跳只
 /// 更新 at、昵称冻结在解散前那份，只留全局最新会把冻结
-/// 昵称换成解散期改的名；前端 merge 同口径）。
+/// 昵称换成解散期改的名；前端 merge 同口径）。接管/改派
+/// 前每人最新 profile 同样额外保留：归约同意门控按事件
+/// 时点前的心跳判在线，只留全局最新时历史拒绝会因心跳
+/// 被剪翻案（在线未同意的接管事后生效）。
 fn prune_superseded_snapshots(events: &mut Vec<TeamEvent>) {
     let mut keep_before_dissolve: Vec<usize> = Vec::new();
     {
@@ -887,6 +890,37 @@ fn prune_superseded_snapshots(events: &mut Vec<TeamEvent>) {
             }
         }
     }
+    // 接管/改派前每人最新 profile（同意门控时序锚点，
+    // 前端 merge keepBeforeTakeover 同口径）
+    let mut keep_before_takeover: Vec<usize> = Vec::new();
+    {
+        let mut latest_profile: Vec<(Option<&str>, usize)> = Vec::new();
+        for (i, ev) in events.iter().enumerate() {
+            match ev.kind_json.as_str() {
+                "\"profile\"" => {
+                    let key = ev.member_id_json.as_deref();
+                    if let Some(slot) =
+                        latest_profile.iter_mut().find(|(k, _)| *k == key)
+                    {
+                        slot.1 = i;
+                    } else {
+                        latest_profile.push((key, i));
+                    }
+                }
+                "\"takeover\"" | "\"reassign\""
+                    if ev.member_id_json.as_deref()
+                        == Some("\"captain\"") =>
+                {
+                    for (_, idx) in &latest_profile {
+                        if !keep_before_takeover.contains(idx) {
+                            keep_before_takeover.push(*idx);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
     // 每人最早 join：认人时序锚点（见函数头）
     let mut first_join: Vec<usize> = Vec::new();
     {
@@ -914,7 +948,10 @@ fn prune_superseded_snapshots(events: &mut Vec<TeamEvent>) {
             "\"snapshot\"" | "\"member-snapshot\"" | "\"profile\""
             | "\"ready\"" => {
                 let key = (kind, member);
-                if seen.contains(&key) && !keep_before_dissolve.contains(&i) {
+                if seen.contains(&key)
+                    && !keep_before_dissolve.contains(&i)
+                    && !keep_before_takeover.contains(&i)
+                {
                     keep[i] = false;
                 } else {
                     seen.push(key);

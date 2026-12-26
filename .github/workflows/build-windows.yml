@@ -41,6 +41,8 @@ jobs:
           Write-Host "版本校验通过: $version"
       - uses: actions/setup-node@v4
         with: { node-version: 24 }
+      - name: 打包清单与静态CRT契约断言（漏打包模块/丢crt-static直接失败）
+        run: node tests/core-crash-fixE-contract.mjs
       - name: 下载内置 Node 运行时（随软件打包，用户不用装）
         shell: pwsh
         run: |
@@ -52,6 +54,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
+          key: crt-static-v1
           workspaces: |
             src-tauri -> target
             . -> target
@@ -64,6 +67,23 @@ jobs:
             throw "target/release/memchain-core.exe 不存在，安装包会缺 core"
           }
           Get-Item "target/release/memchain-core.exe" | Format-List Name, Length
+      - name: core 不得依赖 VC++ 运行时 DLL（静态CRT断言，防0xC0000135）
+        shell: pwsh
+        run: |
+          # 2026-12-27 实机 0.6.0：core 动态链接 VC 运行时，用户机缺
+          # VCRUNTIME140*.dll 以 0xC0000135 秒退、建房失败。静态 CRT
+          # 配置在 .cargo/config.toml，这里对产物真值断言兜底：
+          # dumpbin 找不到或查出 VC 运行时依赖都直接失败，不发坏包。
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products * -property installationPath
+          $dumpbin = Get-ChildItem "$vs\VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe" |
+            Select-Object -First 1
+          if (-not $dumpbin) { throw "找不到 dumpbin，无法断言 core 的 DLL 依赖，拒绝出包" }
+          $deps = & $dumpbin.FullName /dependents "target/release/memchain-core.exe"
+          Write-Host ($deps -join "`n")
+          $bad = $deps | Select-String -Pattern 'VCRUNTIME140|MSVCP140|CONCRT140|api-ms-win-crt'
+          if ($bad) { throw "memchain-core.exe 仍依赖 VC++ 运行时 DLL（静态CRT没生效）: $bad" }
+          Write-Host "core DLL 依赖断言通过：无 VC++ 运行时依赖"
       - name: 构建 React 前端（frontend-dist，React 已切默认）
         working-directory: app
         run: |
@@ -71,6 +91,25 @@ jobs:
           npm run build
       - run: npm install
       - run: npm run build
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
+      - name: 壳不得依赖 VC++ 运行时 DLL（静态CRT断言）
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products * -property installationPath
+          $dumpbin = Get-ChildItem "$vs\VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe" |
+            Select-Object -First 1
+          if (-not $dumpbin) { throw "找不到 dumpbin，无法断言壳的 DLL 依赖，拒绝出包" }
+          $shellExe = Get-ChildItem "src-tauri/target/release/*.exe" |
+            Where-Object { $_.Name -notmatch 'setup|installer' } |
+            Select-Object -First 1
+          if (-not $shellExe) { throw "壳 exe 产物不存在" }
+          $deps = & $dumpbin.FullName /dependents $shellExe.FullName
+          Write-Host ($deps -join "`n")
+          $bad = $deps | Select-String -Pattern 'VCRUNTIME140|MSVCP140|CONCRT140|api-ms-win-crt'
+          if ($bad) { throw "壳 $($shellExe.Name) 仍依赖 VC++ 运行时 DLL（静态CRT没生效）: $bad" }
+          Write-Host "壳 DLL 依赖断言通过：无 VC++ 运行时依赖"
       - name: 资产改名 MemChain_<版本>_x64-setup.exe 并算 sha256
         shell: pwsh
         run: |

@@ -16,7 +16,7 @@ import { createNarrator } from './narration.mjs';
 import { evidenceChainWp, salvagePartial } from './innovation.mjs';
 import { isDegraded, runWithFailover, sanitizeLaneState } from './failover.mjs';
 import { analyzeVision, florenceAdapter, rapidOcrAdapter, renderVisionForModel, visionBoardLines } from './vision.mjs';
-import { classifyDifficulty, planLanes, escalateAfterBootstrap, makeLaneTracker, summaryPrompt, earlyStopSaved, laneSpecialty, specialtyScore, verifyPrompt } from './efficiency.mjs';
+import { classifyDifficulty, planLanes, escalateAfterBootstrap, makeLaneTracker, summaryPrompt, earlyStopSaved, laneSpecialty, specialtyScore, verifyPrompt, arbitrateInjection, knowledgeSummaryBlock, assessDowngrade, INJECTION_PRIORITY } from './efficiency.mjs';
 import { planAttachment, attachmentPlanText, attachmentsFromTask, speculativePrefetch, planMemoryWarmup } from './pipeline.mjs';
 import { readFile, mkdir } from 'node:fs/promises';
 import { existsSync, statSync, readFileSync, writeFileSync, renameSync } from 'node:fs';
@@ -156,7 +156,7 @@ const dataDir = resolve(dunce(process.env.MEMCHAIN_DATA_DIR) || join(here, '..',
 const dbPath = join(dataDir, 'memchain.db');
 const credPath = join(dataDir, 'credentials.json');
 const port = +(process.env.MEMCHAIN_PORT || 17890);
-const VERSION = '0.6.1';
+const VERSION = '0.6.2';
 // 默认工作区：壳传 MEMCHAIN_WORKSPACE=AppData/workspace 并预创建；
 // 无壳直跑时回退应用根 workspace。目录建不出来（被同名文件占、权限、
 // 只读安装目录）时退到数据目录下 workspace 再退用户目录，宁可换个
@@ -216,6 +216,50 @@ async function bodyJson(req, maxChars = 3e7) {
 // 三路串行）同在 aux：health 排队超时，壳看门狗连续判死
 // 杀整棵进程树，Rust 记忆引擎断连、更新 tick 一并被杀，
 // 重启后知识同步再堵——更新永远落不了地（0.4.27 实机）。
+// [corecrash:start] core 崩溃诊断与自动重启熔断（纯函数，单测抽取本段）
+// 2026-12-27 实机 0.6.0 建房失败：core 退出码 3221225781
+// （0xC0000135 STATUS_DLL_NOT_FOUND）——进程连 main 都没进就被
+// Windows 加载器杀掉，最常见是缺 VC++ 运行时 DLL。此前报错只甩
+// 退出码+「下次请求自动重启」：缺 DLL 时重启多少次都一样，是假恢复。
+// 口径：确定性加载失败（缺 DLL/入口点/映像损坏）立刻熔断、不反复
+// 拉起，报错写明最可能缺什么+出路；瞬时崩溃仍下次请求自动重启，
+// 但连续快速失败达上限同样熔断并明示已自动重启几次仍失败。
+// 熔断不是永久：冷却后允许再试（用户装好运行时不用重启忆链），
+// core 二进制被替换（重装/修复包，mtime/size 变）立即解除。
+const CORE_EXIT_DIAGNOSES = {
+  3221225781: { kind: 'dll_missing', deterministic: true,
+    hint: 'Rust 核心起不来：这台电脑缺它要用的系统组件（Windows 退出码 0xC0000135，缺 DLL），最常见是缺微软 VC++ 运行时 VCRUNTIME140.dll / VCRUNTIME140_1.dll / MSVCP140.dll。出路二选一：①安装微软官方「VC++ 2015-2022 x64 运行时」后重试；②重装带静态运行时修复的最新版忆链安装包（装完不用再装 VC++）。自动重启补不回缺失的 DLL，已停止反复拉起。' },
+  3221225785: { kind: 'entrypoint_missing', deterministic: true,
+    hint: 'Rust 核心起不来：系统组件版本太旧、缺它要用的函数入口（Windows 退出码 0xC0000139），最常见是 VC++ 运行时版本过旧。出路：安装微软官方「VC++ 2015-2022 x64 运行时」最新版，或重装带静态运行时修复的最新版忆链安装包。自动重启解决不了版本问题，已停止反复拉起。' },
+  3221225595: { kind: 'bad_image', deterministic: true,
+    hint: 'Rust 核心起不来：核心程序文件损坏或与这台电脑架构不匹配（Windows 退出码 0xC000007B）。出路：重新下载并重装最新版忆链安装包（覆盖安装，数据保留）；还不行把忆链加入杀毒软件信任后再装。已停止反复拉起。' },
+  3221225477: { kind: 'access_violation', deterministic: false,
+    hint: 'Rust 核心崩溃了（Windows 退出码 0xC0000005，访问冲突）。下次请求会自动重启核心；若反复出现请重装最新版忆链安装包并把启动日志发给维护者。' },
+};
+function coreExitDiagnosis(code) {
+  if (typeof code === 'number' && CORE_EXIT_DIAGNOSES[code])
+    return { code, ...CORE_EXIT_DIAGNOSES[code] };
+  return { code: code ?? null, kind: 'exited', deterministic: false,
+    hint: 'Rust 核心进程已退出（code ' + code + '），下次请求自动重启' };
+}
+// 熔断判定：diag=本次退出诊断，fastFails=含本次的连续快速失败数
+// （启动后没成功应答过任何请求就退出）。返回冷却毫秒，0=不熔断。
+const CORE_FAST_FAIL_LIMIT = 3;
+const CORE_DETERMINISTIC_COOLDOWN_MS = 60000;
+const CORE_FAST_FAIL_COOLDOWN_MS = 30000;
+function coreBreakerCooldownMs(diag, fastFails) {
+  if (diag && diag.deterministic) return CORE_DETERMINISTIC_COOLDOWN_MS;
+  if (fastFails >= CORE_FAST_FAIL_LIMIT) return CORE_FAST_FAIL_COOLDOWN_MS;
+  return 0;
+}
+function coreBrokenHint(diag, fastFails) {
+  if (diag && diag.deterministic) return diag.hint;
+  return 'Rust 核心自动重启已连续失败 ' + fastFails
+    + ' 次（每次刚启动就退出），已暂停自动拉起 30 秒防空转。'
+    + '请先重装最新版忆链安装包；还不行把启动日志发给维护者。'
+    + (diag ? '最近一次：' + diag.hint : '');
+}
+// [corecrash:end]
 function coreBin() {
   const exe = process.platform === 'win32' ? 'memchain-core.exe' : 'memchain-core';
   // 显式指定 MEMCHAIN_CORE_BIN 即权威：指错就如实无核心，不悄悄换别的二进制
@@ -304,7 +348,9 @@ function trackResponseGeneration(res) {
 // 停止/超时杀整棵进程树：只杀 core 直系，run_command 的
 // shell/工具子进程还活着继续烧 CPU/改文件（Avery 实机停止慢）。
 function killCoreTree(c) {
-  if (!c || c.killed) return;
+  if (!c) return;
+  c.__mcIntentional = true; // 主动杀（超时/停止）：不计崩溃熔断
+  if (c.killed) return;
   const pid = c.pid;
   try {
     if (process.platform === 'win32' && pid) {
@@ -319,15 +365,25 @@ function killCoreTree(c) {
   } catch { /* 兜底直系杀 */ }
   try { c.kill(); } catch {}
 }
+function coreBinStamp(bin) {
+  try { const st = statSync(bin); return st.mtimeMs + ':' + st.size; }
+  catch { return ''; }
+}
 function ensureCore(ch, channel = 'main') {
   if (ch.proc && !ch.proc.killed) return ch.proc;
   const bin = coreBin(); if (!bin) return null;
+  if (ch.brokenUntil && Date.now() < ch.brokenUntil) {
+    // core 文件被替换（重装修复包）立即解除熔断，不等冷却
+    if (coreBinStamp(bin) === ch.brokenStamp) return null;
+    ch.brokenUntil = 0; ch.fastFails = 0; ch.brokenHint = '';
+  }
   // 发现信标只由 aux 进程广播：多通道各广播一份且昵称/指纹
   // 只更新到 aux，其余进程占位名信标会让好友可见性闪烁
   const c = spawn(bin, [], { env: { ...process.env,
     MEMCHAIN_DISCOVERY: channel === 'aux'
       ? (process.env.MEMCHAIN_DISCOVERY ?? '1') : '0' } });
   ch.proc = c; ch.buf = '';
+  c.__mcSpawnedAt = Date.now(); c.__mcServed = false;
   c.stdout.setEncoding('utf8');
   c.stdout.on('data', d => {
     if (ch.proc !== c) return; // 旧代进程迟到输出不串给新请求
@@ -342,7 +398,9 @@ function ensureCore(ch, channel = 'main') {
         if (w.onEvent) w.onEvent(parsed);
         continue; // 事件行不消费 waiter，真终局还在后面
       }
-      ch.waiters.shift(); clearTimeout(w.timer); w.resolve(parsed);
+      ch.waiters.shift(); clearTimeout(w.timer);
+      c.__mcServed = true; ch.fastFails = 0;
+      w.resolve(parsed);
     }
   });
   let died = false;
@@ -356,7 +414,25 @@ function ensureCore(ch, channel = 'main') {
   c.on('error', die);
   c.stdin.on('error', die);
   c.stdout.on('error', die);
-  c.on('close', code => die(new Error('Rust 核心进程已退出（code '+code+'，下次请求自动重启）'+(ch.lastErr?'：'+ch.lastErr.trim().slice(-500):''))));
+  c.on('close', code => {
+    const diag = coreExitDiagnosis(code);
+    if (!c.__mcIntentional) {
+      const fast = !c.__mcServed
+        && Date.now() - (c.__mcSpawnedAt || 0) < 10000;
+      ch.fastFails = fast ? (ch.fastFails || 0) + 1 : 0;
+      const cooldown = coreBreakerCooldownMs(diag, ch.fastFails);
+      if (cooldown > 0) {
+        ch.brokenUntil = Date.now() + cooldown;
+        ch.brokenStamp = coreBinStamp(coreBin() || '');
+        ch.brokenHint = coreBrokenHint(diag, ch.fastFails);
+        console.error('Rust 核心通道 ' + channel + ' 熔断：' + ch.brokenHint);
+      }
+    }
+    const tail = ch.lastErr ? '：' + ch.lastErr.trim().slice(-500) : '';
+    const e = new Error(diag.hint + (diag.deterministic ? '' : tail));
+    e.coreExitKind = diag.kind; e.coreExitCode = code;
+    die(e);
+  });
   let errTail=''; c.stderr.setEncoding('utf8'); c.stderr.on('data', d=>{ errTail=(errTail+d).slice(-2000); ch.lastErr=errTail; });
   return c;
 }
@@ -433,7 +509,11 @@ function callCore(reqObj, timeoutMs, onEvent, channel = 'main', opts = {}) {
     started = true;
     clearTimeout(queueTimer);
     const c = ensureCore(ch, channel);
-    if (!c) { settleReject(new Error('no core')); return p; }
+    if (!c) {
+      const e = new Error(ch.brokenHint || 'no core');
+      if (ch.brokenHint) e.coreExitKind = 'core_broken';
+      settleReject(e); return p;
+    }
     const wrappedOnEvent = onEvent || opts.idleMs ? ev => {
       if (opts.idleMs) armExec(opts.idleMs);
       if (onEvent) onEvent(ev);
@@ -542,10 +622,17 @@ async function coreData(op, payload = {}, opts = {}) {
     r = await callCore({ ...clean, ...ctx }, opts.timeout, opts.onEvent, opts.channel, opts);
   } catch (e) {
     const reason = e.name === 'AbortError' ? 'aborted'
+      : e.coreExitKind === 'dll_missing' ? 'core_dll_missing'
+      : e.coreExitKind === 'entrypoint_missing' ? 'core_runtime_outdated'
+      : e.coreExitKind === 'bad_image' ? 'core_bad_image'
+      : e.coreExitKind === 'core_broken' ? 'core_broken'
       : /排队等待超时/.test(e.message) ? 'core_queue_timeout'
       : /响应超时/.test(e.message) ? 'core_timeout' : 'core_exited';
+    // 已是人话诊断（缺 DLL/熔断等）原样回，不再套「响应异常」吓人前缀
+    const human = e.coreExitKind && e.coreExitKind !== 'exited';
     return { status: 502, body: { ok: false, reason,
-      hint: scrubVerbatimText('Rust 核心响应异常：' + e.message) } };
+      hint: scrubVerbatimText(human ? e.message
+        : 'Rust 核心响应异常：' + e.message) } };
   }
   if (!r.ok) {
     if (/未知 op/.test(r.error || '')) return { status: 503, body: { ok: false, reason: 'core_outdated',
@@ -634,6 +721,7 @@ function killAllCores() {
   // 退出/重启前先杀全部 core 子进程：忙碌 core 不读 stdin
   // EOF，留孤儿会与新 sidecar 的 core 抢 DB/端口/快照
   for (const ch of Object.values(channels)) {
+    if (ch.proc) ch.proc.__mcIntentional = true;
     try { ch.proc?.kill(); } catch {}
     ch.proc = null;
   }
@@ -1762,7 +1850,10 @@ async function superSlotCall(slot, prompt, b, signal, onDelta, laneIdx = 0, onTo
   const r = await callCore({ body: { slot, messages: [{ role: 'user', content: prompt }],
       sessionId: `super-multi-${Date.now().toString(36)}-${laneIdx}`, useMemory: false,
       ...(effortOf(b) ? { effort: effortOf(b) } : {}),
-      ...(Array.isArray(b.domains) ? { domains: b.domains } : {}) },
+      // 修复C：知识摘要已一次性注入任务（全路同等），本机路
+      // 不再每路每轮带 domains 重复注入全文；摘要没注入成
+      // （检索失败）才回落旧口径并已明示事件
+      ...(Array.isArray(b.domains) && !b.kbSummaryInjected ? { domains: b.domains } : {}) },
     op: 'chat.send', dbPath, credPath, dataDir, appRoot,
     workspace: workspaceRoot, codeVersion: VERSION,
     nodePath: process.execPath }, 600000,
@@ -1789,10 +1880,14 @@ async function superSlotCall(slot, prompt, b, signal, onDelta, laneIdx = 0, onTo
   return out;
 }
 // Cairn 协议/方法论/三路提示词在 super-board.mjs（与 Rust 同口径）
+// 降级提议待决登记：弹窗四选项用户点才执行；无 UI/超时
+// 默认继续原流程（不自动降级/停下）。decide 接口本机专用
+// （LAN 门禁已拦非本机 /api/*，见 [lan] 段）。
+const pendingDowngrade = new Map();
 async function superMultiCompute(b, onEvent = () => {}, signal) {
   const allSlots = (Array.isArray(b.slots) ? b.slots : [])
     .map(x => String(x || '').trim()).filter(Boolean).slice(0, 12);
-  const task = String(b.task || '').slice(0, 60000);
+  let task = String(b.task || '').slice(0, 60000);
   if (!allSlots.length || !task) throw new Error('超级智能体还没选模型或任务为空');
   // 难度路由（第5轮）：并发只在能提高时开。简单题单路
   // bootstrap 直解、命中不开多路，未命中升级三路；中等
@@ -1825,6 +1920,11 @@ async function superMultiCompute(b, onEvent = () => {}, signal) {
     barrenTimeoutMs: Math.max(0, Math.trunc(Number(b.laneBarrenTimeoutMs)) || 240000),
   });
   const abortedSpent = [];
+  // 降级多信号账：每轮结束记带证据事实数，尾部连续无增长
+  // 轮数=零突破轮数；窗口内有新事实绝不提议
+  const factRounds = [];
+  const noteFactRound = () => factRounds.push(
+    board.snapshot().facts.filter(f => f.id > 0 && f.evidence && !f.refuted).length);
   // 事实即时上板：新 fact 一产出就推 board-fact 事件（与
   // 控制台实时同源）并唤醒空闲路立即领新意图不空转
   let boardWaiters = [];
@@ -1834,6 +1934,31 @@ async function superMultiCompute(b, onEvent = () => {}, signal) {
     const t = setTimeout(r, ms); boardWaiters.push(() => { clearTimeout(t); r(); });
   });
   let verifierRan = false, verifierRefuted = 0;
+  // 修复C 知识库去重增量：只检索一次 top3 摘要注入任务头，
+  // 本机路与队友路（提示词同带任务）同等可见；后续轮次只带
+  // 黑板增量事实。旧口径本机路每路每轮注入 3600 字全文、
+  // 队友路零注入，各路上下文不对等且重复烧 token。
+  if (Array.isArray(b.domains) && b.domains.length) {
+    try {
+      const kr = await coreData('knowledge.search',
+        { domains: b.domains.slice(0, 8), q: task.slice(0, 2000), limit: 3 },
+        { channel: 'read', timeout: 5000 });
+      const hits = kr?.body?.hits || [];
+      const summary = knowledgeSummaryBlock(hits, 1200);
+      if (summary) {
+        const arb = arbitrateInjection([
+          { name: '知识库摘要', priority: INJECTION_PRIORITY.knowledge, text: summary },
+        ], 1200);
+        task = `${arb.blocks[0].text}\n\n${task}`;
+        b = { ...b, kbSummaryInjected: true };
+        onEvent({ event: 'progress', kind: 'knowledge-inject',
+          text: `知识库 top${Math.min(3, hits.length)} 摘要已一次性注入全路（含队友路同等摘要，${arb.totalChars} 字），后续轮次只带增量事实不重复注入` });
+      }
+    } catch {
+      onEvent({ event: 'progress', kind: 'knowledge-inject',
+        text: '知识库摘要检索失败：本机路回落逐路注入，队友路本轮无知识注入（已明示，不假装同等）' });
+    }
+  }
   onEvent({ event: 'progress', kind: 'efficiency-route',
     text: `效率路由：${lanePlan.reason}（预计收益：${difficulty.expectedGain}）` });
   // 黑板变化即推结构化 board 事件（复用 /api/multi SSE 的
@@ -1991,6 +2116,16 @@ async function superMultiCompute(b, onEvent = () => {}, signal) {
     // 复盘能还原每路跑过什么命令（此前只上屏不入轨迹）
     if (ev.event === 'tool')
       board.logTrace(label, kind, detail.slice(0, 220));
+    // 真实工具事件入黑板（假 flag 门控）：只认运行时工具
+    // 完成/出错帧，模型正文造不出。core 对全文预扫描的
+    // flags/verified/outputHash 透传（result 摘要截 300 字
+    // 不漏中段 flag）；旧队友机帧无预扫描字段时黑板按
+    // result 摘要兜底扫描。
+    if (ev.event === 'tool' && (ev.phase === 'done' || ev.phase === 'error'))
+      board.recordToolEvent({ source: `路${i + 1}`, name: ev.name,
+        output: ev.result || '', flags: ev.flags,
+        verified: ev.verified, hash: ev.outputHash,
+        isError: ev.phase === 'error' });
   };
   const runLane = async (i, prompt, phase) => {
     const t0 = Date.now();
@@ -2099,6 +2234,10 @@ async function superMultiCompute(b, onEvent = () => {}, signal) {
         chain: foChains[i], state: foStates[i], health: foHealth,
         call: attempt,
         onEvent: ev => {
+          // 刚切替补/换回：清 barren+1 轮宽限，旧模型账不摘新路
+          if (ev.kind === 'lane-failover'
+            && /切换替补|换回主模型/.test(ev.text || ''))
+            laneTracker.noteFailover(i);
           if (ev.slot) foActual[i] = foStates[i].active;
           labels[i] = foLabel(i);
           label = `路${i + 1} ${labels[i]}`;
@@ -2231,6 +2370,7 @@ async function superMultiCompute(b, onEvent = () => {}, signal) {
       return v;
     })));
   if (graceTimer) clearTimeout(graceTimer);
+  noteFactRound();
   // 简单题 bootstrap 未命中才升级三路：只补跑新增路
   // explore，不重跑首路；命中 GOAL 其余路根本没开。
   if (!board.goal && !signal?.aborted && slots.length < allSlots.length) {
@@ -2402,6 +2542,7 @@ async function superMultiCompute(b, onEvent = () => {}, signal) {
       return out;
     }));
     if (followGrace) clearTimeout(followGrace);
+    noteFactRound();
     for (const r of follow)
       if (r.status === 'fulfilled') steps.push(...r.value);
     if (board.goal || signal?.aborted || budgetStopped
@@ -2409,11 +2550,103 @@ async function superMultiCompute(b, onEvent = () => {}, signal) {
     }
   }
   if (signal?.aborted) { const e = new Error('已停止生成'); e.name = 'AbortError'; throw e; }
+  // ---- 降级提议检查点（修复C）：多信号全满足才弹窗 ----
+  let downgradeStop = false;
+  let downgradeChoice = '';
+  if (!board.goal && !budgetStopped && !signal?.aborted) {
+    let roundsSince = 0;
+    for (let k = factRounds.length - 1; k > 0; k--) {
+      if (factRounds[k] > factRounds[k - 1]) break;
+      roundsSince++;
+    }
+    const snap = board.snapshot();
+    const evidenced = snap.facts.filter(f => f.id > 0 && f.evidence && !f.refuted).length;
+    const totalIntents = Math.max(1, snap.intents.length);
+    const doneIntents = snap.intents.filter(x => x.done).length;
+    const breakthroughPct = Math.min(90, Math.round(
+      (evidenced / Math.max(1, evidenced + snap.intents.filter(x => !x.done && !x.eliminated).length)) * 60
+      + (doneIntents / totalIntents) * 40));
+    const dup = board.stats.dupIntentBlocked + board.stats.dupFactBlocked;
+    const assess = assessDowngrade({
+      roundsSinceNewFact: roundsSince,
+      newFactsInWindow: factRounds.length > 1
+        ? Math.max(0, factRounds[factRounds.length - 1] - factRounds[factRounds.length - 2]) : evidenced,
+      dupBlocked: dup,
+      repeatRatio: dup / Math.max(1, dup + board.facts.length - 1),
+      refuted: snap.facts.filter(f => f.refuted).length,
+      eliminated: snap.intents.filter(x => x.eliminated).length,
+      breakthroughPct,
+    });
+    if (assess.propose) {
+      const id = `dg-${Date.now().toString(36)}${randomBytes(3).toString('hex')}`;
+      const waitMs = Math.min(300000, Math.max(1000,
+        Math.trunc(Number(b.downgradeWaitMs)) || 60000));
+      onEvent({ event: 'progress', kind: 'downgrade-proposal', id,
+        breakthroughPct: assess.breakthroughPct, reasons: assess.reasons,
+        options: assess.options, waitMs,
+        text: `降级提议（突破度约 ${assess.breakthroughPct}%）：${assess.reasons.join('；')}。请选择：继续全力赌一把 / 降路省钱 / 换思路 / 停下（${Math.round(waitMs / 1000)}s 未选默认继续）` });
+      downgradeChoice = await new Promise(resolveChoice => {
+        const timer = setTimeout(() => {
+          pendingDowngrade.delete(id); resolveChoice('continue');
+        }, waitMs);
+        pendingDowngrade.set(id, choice => {
+          clearTimeout(timer); pendingDowngrade.delete(id);
+          resolveChoice(choice);
+        });
+        if (signal) signal.addEventListener('abort', () => {
+          clearTimeout(timer); pendingDowngrade.delete(id);
+          resolveChoice('continue');
+        }, { once: true });
+      });
+      onEvent({ event: 'progress', kind: 'downgrade-decided',
+        choice: downgradeChoice, breakthroughPct: assess.breakthroughPct,
+        text: downgradeChoice === 'continue'
+          ? '降级提议未选/无 UI：默认继续原流程，不自动降级'
+          : `已按你的选择执行：${assess.options.find(o => o.id === downgradeChoice)?.label || downgradeChoice}（突破度约 ${assess.breakthroughPct}%）` });
+      try {
+        if (downgradeChoice === 'stop') {
+          downgradeStop = true;
+        } else if (downgradeChoice === 'pivot') {
+          board.addHint('换思路：放弃当前重复/跑偏方向，先列与已有事实矛盾之处，选一个此前未试的入口或数据源验证', 'human');
+          const rl = healthyLane();
+          const rt = await runLane(rl,
+            reasonPrompt(task, board.renderCompact(), board.takePendingHints(`路${rl + 1}`)),
+            'reason重规划（换思路）');
+          steps.push({ agent: steps[rl].agent, phase: '换思路重规划', text: rt });
+          const it = board.claimBest(`路${rl + 1}`, () => 0);
+          if (it && !board.goal) {
+            const text = await runLane(rl,
+              explorePrompt(it, board.renderCompact(), board.takePendingHints(`路${rl + 1}`)),
+              `换思路跟进 I${it.id}`);
+            board.complete(it.id, `路${rl + 1}`);
+            steps.push({ agent: steps[rl].agent, phase: `换思路跟进 I${it.id}`, text });
+          }
+        } else if (downgradeChoice === 'continue-all-in') {
+          const alive = slots.map((_, i) => i).filter(i => !laneTracker.isPruned(i));
+          const extra = await Promise.allSettled(alive.map(i => runLane(i,
+            explorePrompt({ id: '-', text: '全力赌一把：选最有希望的方向做最小可证伪探针，产出带证据事实' },
+              board.renderCompact(), board.takePendingHints(`路${i + 1}`)),
+            '全力跟进')));
+          extra.forEach((r, k) => {
+            if (r.status === 'fulfilled')
+              steps.push({ agent: steps[alive[k]].agent, phase: '全力跟进', text: r.value });
+          });
+        }
+        // reduce-lanes：不再开新轮次，直接单路汇总省钱（下方汇总即单路）
+      } catch (e) {
+        if (signal?.aborted) throw e;
+        onEvent({ event: 'progress', kind: 'thinking',
+          text: `降级选择执行失败（${scrubVerbatimText(e.message)}），保留已有黑板继续汇总` });
+      }
+    }
+  }
   const okEntries = steps.map((x, i) => ({ x, i })).filter(({ i }) =>
     i >= settled.length || settled[i].status === 'fulfilled');
   const okSteps = okEntries.map(e => e.x);
   let final;
-  if (board.goal) {
+  if (downgradeStop && !board.goal) {
+    final = `已按你的选择停下（降级提议）。以下为已有进展与黑板，未再开汇总调用：\n\n${okSteps.map(x => x.text).join('\n\n')}\n\n${board.render()}\n${board.renderTrace()}`;
+  } else if (board.goal) {
     final = `目标已由 ${board.goal.who} 达成：${board.goal.text}\n\n${evidenceChainWp(board.snapshot())}\n\n${board.render()}\n${board.renderTrace()}`;
   } else {
     final = okSteps.map(x => x.text).join('\n\n')
@@ -2521,6 +2754,7 @@ async function superMultiCompute(b, onEvent = () => {}, signal) {
     newFacts: board.facts.length - 1,
     verifier: { ran: verifierRan, refuted: verifierRefuted },
     specialties: slots.map((_, i) => laneSpecialty(labels[i], i).label),
+    downgradeChoice: downgradeChoice || null,
   };
   steps.push({ agent: '效率', phase: 'efficiency',
     text: `难度 ${efficiency.difficulty}（${efficiency.signals.join('、') || '无硬信号'}）；`
@@ -2653,7 +2887,7 @@ const ROUTES = [
   ['POST', '/api/team/invite', 'team.inviteReceive', 'body', { channel: 'aux', outdatedWhat: '好友直邀' }],
   ['GET', '/api/team/invites', 'team.invites', undefined, { channel: 'aux', outdatedWhat: '好友直邀' }],
   ['POST', '/api/team/invites/dismiss', 'team.inviteDismiss', 'body', { channel: 'aux', outdatedWhat: '好友直邀' }],
-  ['POST', '/api/team/invite-send', 'team.inviteSend', 'body', { timeout: 15000, channel: 'teamSend', outdatedWhat: '好友直邀' }],
+  ['POST', '/api/team/invite-send', 'team.inviteSend', 'body', { timeout: 30000, channel: 'teamSend', outdatedWhat: '好友直邀' }],
   ['POST', '/api/team/ping-friend', 'team.pingFriend', 'body', { timeout: 10000, channel: 'teamSend', outdatedWhat: '好友探活' }],
   ['GET', '/api/team/identity', 'team.identity', undefined, { channel: 'aux', outdatedWhat: '好友身份确认' }],
   // 局域网好友自动发现：core 启动后 UDP 广播信标+监听收集
@@ -3076,6 +3310,18 @@ async function dispatchRoute(req, res, path, method, url) {
       return true;
     }
     if (r.op === 'team.create' || r.op === 'team.changeCode') {
+      // 建房前核心健康检查：teamRoom 通道进程没在跑时先真探活一次，
+      // core 缺 DLL/熔断在此就人话报错，不进建房流程留半成品房间
+      // 状态/缓存。进程已在跑说明刚应答过，不额外往返拖慢建房。
+      const roomProc = channels.teamRoom.proc;
+      if (!roomProc || roomProc.killed) {
+        const probe = await coreData('app.health', {},
+          { timeout: 20000, channel: 'teamRoom' });
+        if (probe.status !== 200) {
+          json(res, probe.status, probe.body);
+          return true;
+        }
+      }
       const out = await coreRoute(res, r.op, payload, r.opts);
       if (out && out.ok !== false && typeof out.code === 'string' && out.code) {
         const code = normalizeTeamCode(out.code);
@@ -3230,6 +3476,17 @@ const server = createServer({ maxHeaderSize: 65536 }, async (req, res) => {
     if (!startupDone && path.startsWith('/api/'))
       return json(res, 503, { ok: false, reason: 'starting',
         hint: '忆链正在启动恢复，请稍候几秒再试' });
+    if (path === '/api/multi/downgrade-decide' && method === 'POST') {
+      const db = await bodyJson(req);
+      const resolveChoice = pendingDowngrade.get(String(db.id || ''));
+      const choice = ['continue-all-in', 'reduce-lanes', 'pivot', 'stop']
+        .includes(db.choice) ? db.choice : '';
+      if (!resolveChoice || !choice)
+        return json(res, 404, { ok: false,
+          hint: '这个降级提议已超时或不存在，已默认继续' });
+      resolveChoice(choice);
+      return json(res, 200, { ok: true, choice });
+    }
     if (path === '/api/multi' && method === 'POST') {
       const mb = await bodyJson(req);
       // 在途去重必须在本 SSE 路由做：0.4.98 起 /api/multi
@@ -3286,8 +3543,9 @@ const server = createServer({ maxHeaderSize: 65536 }, async (req, res) => {
       return;
     }
     // 识图层（本机接口，LAN 门禁已拦非本机）：无视觉模型时
-    // 画像 + RapidOCR/Florence 默认包（runner 未就绪如实标
-    // unavailable）出结构化证据；不接触模型密钥、不出本机。
+    // 只有图像画像（RapidOCR runner/权重未落地、Florence
+    // 可选下载未默认装；引擎未就绪如实标 unavailable）
+    // 出结构化证据；不接触模型密钥、不出本机。
     if (path === '/api/vision/analyze' && method === 'POST') {
       const b = await bodyJson(req, 48e6);
       const raw = typeof b.dataUrl === 'string' ? b.dataUrl
@@ -3298,9 +3556,12 @@ const server = createServer({ maxHeaderSize: 65536 }, async (req, res) => {
       if (!bytes.length || bytes.length > 32 * 1024 * 1024)
         return json(res, 400, { ok: false, hint: '图片为空或超过 32MB，先压缩再发' });
       const need = ['text', 'scene', 'auto'].includes(b.need) ? b.need : 'auto';
+      const ocr = rapidOcrAdapter();
+      const scene = florenceAdapter();
       const ev = await analyzeVision(bytes, {
-        need, route: 'local-default',
-        ocr: rapidOcrAdapter(), scene: florenceAdapter(),
+        // 无本地引擎时如实标 profile-only，不宣称本地识图
+        need, route: (ocr || scene) ? 'local-default' : 'profile-only',
+        ocr, scene,
       });
       return json(res, 200, { ok: true, evidence: ev,
         render: renderVisionForModel(ev), boardLines: visionBoardLines(ev) });

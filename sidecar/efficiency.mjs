@@ -108,7 +108,7 @@ export function makeLaneTracker({ barrenRounds = 2,
   const lanes = new Map();
   const get = i => {
     if (!lanes.has(i))
-      lanes.set(i, { rounds: 0, facts: 0, barren: 0, weakEvidence: 0, pruned: false, reason: '' });
+      lanes.set(i, { rounds: 0, facts: 0, barren: 0, weakEvidence: 0, pruned: false, reason: '', grace: 0 });
     return lanes.get(i);
   };
   return {
@@ -120,6 +120,9 @@ export function makeLaneTracker({ barrenRounds = 2,
       // 投机分支剪枝：有 fact 但连续无证据 = 证据弱分支早剪
       if (evidencedFacts !== null)
         s.weakEvidence = evidencedFacts > 0 ? 0 : s.weakEvidence + 1;
+      // 刚切替补宽限 1 轮：本轮不剪（新模型还没机会产出），
+      // 宽限轮仍记 barren，下轮起恢复正常剪枝判定
+      if (s.grace > 0) { s.grace--; return s; }
       if (s.weakEvidence >= barrenRounds && newFacts > 0) {
         s.pruned = true;
         s.reason = `连续 ${s.weakEvidence} 轮事实无证据，证据弱分支剪枝`;
@@ -133,6 +136,14 @@ export function makeLaneTracker({ barrenRounds = 2,
       return s;
     },
     isPruned(i) { return !!lanes.get(i)?.pruned; },
+    // 切替补/换回主模型：旧模型的 barren/弱证据账不继承给
+    // 新模型（审计：刚切替补带 barren 被摘），清零+1 轮宽限
+    noteFailover(i) {
+      const s = get(i);
+      s.barren = 0; s.weakEvidence = 0; s.grace = 1;
+      if (s.pruned) { s.pruned = false; s.reason = '切替补放回，宽限 1 轮'; }
+      return s;
+    },
     prunedList() {
       return [...lanes.entries()].filter(([, s]) => s.pruned)
         .map(([i, s]) => ({ lane: i, reason: s.reason, facts: s.facts }));
@@ -228,4 +239,100 @@ export function discussShown(transcript, cap = 8000) {
   return t.slice(0, 2000)
     + `\n…（商讨中段 ${t.length - 8000} 字省略，结论在尾部）…\n`
     + t.slice(-6000);
+}
+
+// ---- 注入总预算仲裁（修复C）----
+// 此前记忆 3200+前沿 800+知识库 3600+规格各管上限、没人管
+// 总和；超级多路知识库每本机路每轮重复注入、队友路零注入。
+// 口径与 Rust routes.rs arbitrate_injection 同值同义（契约
+// 测试锁常量）：总上限 7000 字，优先级 规格(1)>记忆(2)>
+// 前沿(3)>知识库(4)，超限从低优先级先截，截断明示不静默。
+export const INJECTION_TOTAL_CAP = 7000;
+export const INJECTION_PRIORITY = { spec: 1, memory: 2, frontier: 3, knowledge: 4 };
+export function arbitrateInjection(blocks, totalCap = INJECTION_TOTAL_CAP) {
+  const cap = Math.max(0, Math.trunc(totalCap) || 0);
+  const items = (blocks || []).filter(b => b && String(b.text || '').trim())
+    .map((b, idx) => ({ name: String(b.name || '注入'), priority: b.priority ?? 9,
+      text: String(b.text), idx }));
+  let total = items.reduce((n, b) => n + b.text.length, 0);
+  const cuts = [];
+  // 低优先级先截：同优先级后加入的先截
+  const order = [...items].sort((a, b) => b.priority - a.priority || b.idx - a.idx);
+  for (const b of order) {
+    if (total <= cap) break;
+    const over = total - cap;
+    if (b.text.length <= over) {
+      cuts.push(`${b.name}整块省略（${b.text.length}字）`);
+      total -= b.text.length; b.text = '';
+    } else {
+      const suffix = `\n…（注入总预算 ${cap} 字，${b.name}已截断 ${over} 字，低优先级先截）`;
+      const keep = Math.max(0, b.text.length - over - suffix.length);
+      b.text = b.text.slice(0, keep) + suffix;
+      cuts.push(`${b.name}截断 ${over} 字`);
+      total = cap;
+    }
+  }
+  const kept = items.filter(b => b.text)
+    .sort((a, b) => a.priority - b.priority || a.idx - b.idx);
+  return { blocks: kept.map(b => ({ name: b.name, priority: b.priority, text: b.text })),
+    totalChars: kept.reduce((n, b) => n + b.text.length, 0),
+    cap, cuts,
+    note: cuts.length
+      ? `注入总预算仲裁：总上限 ${cap} 字，${cuts.join('；')}（优先级 规格>记忆>前沿>知识库）`
+      : '' };
+}
+// 知识库摘要块：top 2-3 条只带标题+方法要点+步骤首句，
+// 超级多路只注入一次进任务（本机路与队友路同等可见），
+// 后续轮次只带黑板增量事实，不再每路每轮重复注入全文。
+export function knowledgeSummaryBlock(hits, capChars = 1200) {
+  const top = (hits || []).slice(0, 3);
+  if (!top.length) return '';
+  const lines = top.map(h => {
+    const body = String(h.body || '').replace(/\s+/g, ' ').slice(0, 220);
+    const steps = String(h.steps || '').replace(/\s+/g, ' ').slice(0, 160);
+    return `- ${String(h.title || '条目')}：${body}${steps ? ` 步骤：${steps}` : ''}`;
+  });
+  let out = `【领域知识库摘要·全路同等注入一次】下面 top${top.length} 条方法论各路（含队友路）都看得到，后续轮次只带黑板增量事实、不重复注入本块；按条目方法推导并自检，不要逐字复述：\n${lines.join('\n')}`;
+  if (out.length > capChars) {
+    const suffix = '\n…（知识库摘要已按预算截断）';
+    out = out.slice(0, Math.max(0, capChars - suffix.length)) + suffix;
+  }
+  return out;
+}
+
+// ---- 降级提议防误触发（修复C）----
+// 多信号全满足才提议：零突破（连续>=3 轮无新带证据事实且
+// 突破度低）+ 重复（重复意图/事实拦截多或重复率过半）+
+// 跑偏（有事实被证伪/意图被淘汰）。窗口内有新事实绝不提议
+// （1h 才突破的长任务不误杀）。提议只弹窗四选项，用户点
+// 才执行；无 UI/超时默认继续原流程，不自动降级/停下。
+export const DOWNGRADE_OPTIONS = [
+  { id: 'continue-all-in', label: '继续全力赌一把' },
+  { id: 'reduce-lanes', label: '降路省钱' },
+  { id: 'pivot', label: '换思路' },
+  { id: 'stop', label: '停下' },
+];
+export function assessDowngrade({ roundsSinceNewFact = 0, newFactsInWindow = 0,
+  dupBlocked = 0, repeatRatio = 0, refuted = 0, eliminated = 0,
+  breakthroughPct = 0 } = {}) {
+  const pct = Math.max(0, Math.min(100, Math.round(breakthroughPct) || 0));
+  const signals = {
+    zeroBreakthrough: roundsSinceNewFact >= 3 && pct < 40,
+    repeated: dupBlocked >= 2 || repeatRatio >= 0.5,
+    offTrack: refuted >= 1 || eliminated >= 1,
+    hasNewFact: newFactsInWindow > 0,
+  };
+  const propose = !signals.hasNewFact && signals.zeroBreakthrough
+    && signals.repeated && signals.offTrack;
+  const reasons = [];
+  if (signals.zeroBreakthrough)
+    reasons.push(`连续 ${roundsSinceNewFact} 轮无新带证据事实，突破度约 ${pct}%`);
+  if (signals.repeated)
+    reasons.push(`重复方向被拦截 ${dupBlocked} 次${repeatRatio >= 0.5 ? `、重复率约 ${Math.round(repeatRatio * 100)}%` : ''}`);
+  if (signals.offTrack)
+    reasons.push(`跑偏信号：事实被证伪 ${refuted} 条、意图被淘汰 ${eliminated} 条`);
+  if (signals.hasNewFact)
+    reasons.push(`窗口内有 ${newFactsInWindow} 条新事实，不提议降级`);
+  return { propose, signals, reasons, breakthroughPct: pct,
+    options: DOWNGRADE_OPTIONS, defaultChoice: 'continue' };
 }

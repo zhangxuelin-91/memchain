@@ -419,6 +419,7 @@ fn call_inner(
     user: &str,
     stop: Option<&StopSignal>,
     lane_cancel: Option<&std::sync::atomic::AtomicBool>,
+    board: Option<&SharedBlackboard>,
 ) -> Result<String, AgentError> {
     emit(agent, phase, "lane-start",
         format!("{agent} · {phase} 开始（{}）", slot.model));
@@ -476,6 +477,22 @@ fn call_inner(
                 }
                 let m = cur_model.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 emit_rate(agent, phase, &m, false);
+            }
+            // 真实工具事件帧（运行时 caller 对全文预扫描后发）：
+            // tool-result\t名\t出错0/1\t验证成功0/1\t哈希\tflag,flag\t摘要
+            // 入黑板作 GOAL 早停门控凭据，模型正文造不出此帧。
+            "tool-result" => {
+                if let Some(board) = board {
+                    let f: Vec<&str> = text.splitn(6, '\t').collect();
+                    if f.len() >= 5 {
+                        board.record_tool_event_scanned(agent, f[0],
+                            f[4].split(',').filter(|x| !x.is_empty())
+                                .map(|x| x.to_string()).collect(),
+                            f[2] == "1", f[3],
+                            f.get(5).copied().unwrap_or(""),
+                            f[1] == "1");
+                    }
+                }
             }
             _ => emit(agent, phase, kind, format!("{agent} · {text}")),
         }
@@ -712,7 +729,7 @@ pub fn execute_multi_with_events_budget(
         emit("主智能体", "阶段耗时", "profile", profiler.waterfall());
     };
     let call = |slot: &Slot, agent: &str, phase: &str, system: &str, user: &str| {
-        call_inner(&profiler, caller, &tracker, &emit, &emit_rate, slot, agent, phase, system, user, None, None)
+        call_inner(&profiler, caller, &tracker, &emit, &emit_rate, slot, agent, phase, system, user, None, None, None)
     };
     // 主路规划 token 单独计量：拆解/reason 前后差值累计，
     // 超预算明示并停 reason（汇总不受限、占比另报）。
@@ -824,12 +841,14 @@ pub fn execute_multi_with_events_budget(
                 format!("主路分诊/拆意图 · 规划 token 约 0/{planning_budget}（占比上限 20%）· 进行中"));
             let plan_before = main_tokens_now(&tracker);
             let boot_t0 = profiler.elapsed_ms();
-            let (plan_text, bootstrap_failed) = match call(
+            let (plan_text, bootstrap_failed) = match call_inner(
+                &profiler, caller, &tracker, &emit, &emit_rate,
                 main,
                 "主智能体",
                 "规划中（拆解）",
                 &format!("{}\n{}", bootstrap_prompt(task, workers.len()), preflight.render()),
                 "开始：只分诊定性并拆 INTENT，不解题。",
+                None, None, Some(&board),
             ) {
                 Ok(t) => (t, false),
                 Err(e) => {
@@ -1021,7 +1040,7 @@ pub fn execute_multi_with_events_budget(
                                             slot, &agent, "reason重规划（纠偏）",
                                             &reason_prompt(task, &compact, &hints),
                                             "只看新增事实判目标、纠偏、补意图；无新意图只写一句。",
-                                            Some(stop), Some(&lane_cancels[wi]));
+                                            Some(stop), Some(&lane_cancels[wi]), Some(board));
                                         let after = tracker.lock()
                                             .unwrap_or_else(|e| e.into_inner()).lane_tokens(&agent);
                                         main_plan_tokens.fetch_add(after.saturating_sub(before),
@@ -1087,7 +1106,7 @@ pub fn execute_multi_with_events_budget(
                                                     slot, &agent, "reason重规划（纠偏）",
                                                     &reason_prompt(task, &compact, &hints),
                                                     "只看新增事实判目标、纠偏、补意图（与 explore 重叠）；无新意图只写一句。",
-                                                    Some(stop), Some(&lane_cancels[wi]));
+                                                    Some(stop), Some(&lane_cancels[wi]), Some(board));
                                                 let after = tracker.lock()
                                                     .unwrap_or_else(|e| e.into_inner()).lane_tokens(&agent);
                                                 main_plan_tokens.fetch_add(after.saturating_sub(before),
@@ -1169,7 +1188,7 @@ pub fn execute_multi_with_events_budget(
                                     let r = call_inner(profiler, caller, tracker, emit, emit_rate,
                                         slot, &agent, "并行执行",
                                         "你是并行执行智能体（explore/Executor），只完成你认领的子任务，给出可合并的具体产出与证据。",
-                                        &user, Some(stop), Some(&lane_cancels[wi]));
+                                        &user, Some(stop), Some(&lane_cancels[wi]), Some(board));
                                     hb_done.store(true, std::sync::atomic::Ordering::SeqCst);
                                     let _ = hb.join();
                                     r
@@ -1416,7 +1435,7 @@ pub fn execute_multi_with_events_budget(
                             let r = call_inner(profiler, caller, tracker, emit, emit_rate,
                                 slot, &agent, "分方向推理",
                                 "你是副智能体，只完成分给你的子方向，给出具体结果。",
-                                &user, None, Some(&lane_cancels[i]))
+                                &user, None, Some(&lane_cancels[i]), None)
                             .map(|text| StepResult {
                                 agent,
                                 phase: "分方向推理".to_string(),
@@ -1605,7 +1624,7 @@ pub fn execute_multi_with_events_budget(
                                     i + 1
                                 ),
                                 &format!("任务：{task}\n\n已有商讨：\n{shown}\n\n第 {r} 轮，请发言（商讨按情况进行，到设定时长或各方收敛即停）。"),
-                                None, Some(&lane_cancels[i]));
+                                None, Some(&lane_cancels[i]), None);
                             *lane_call_since[i].lock()
                                 .unwrap_or_else(|e| e.into_inner()) = None;
                             match res {
@@ -1826,6 +1845,24 @@ mod tests {
                 user.to_string(),
             ));
             (self.responder)(slot, system, user)
+        }
+        fn call_progress(&self, slot: &Slot, system: &str, user: &str,
+            on_event: &(dyn Fn(&str, &str) + Sync)) -> Result<String, String> {
+            let text = self.call(slot, system, user)?;
+            // 模拟运行时工具环：模型写 GOAL 前真工具已产出
+            // 含同一 flag 的输出（门控凭据帧，非模型自述）
+            if text.contains("GOAL") {
+                let flags: Vec<String> =
+                    crate::blackboard::scan_flags(&text).iter()
+                        .map(|f| f.strip_suffix("（疑似诱饵）")
+                            .unwrap_or(f).to_string()).collect();
+                if !flags.is_empty() {
+                    on_event("tool-result", &format!(
+                        "run_command\t0\t1\t{}\t{}\tmock tool output",
+                        crate::tool_output_hash(&text), flags.join(",")));
+                }
+            }
+            Ok(text)
         }
     }
 

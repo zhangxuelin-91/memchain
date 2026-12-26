@@ -13,7 +13,8 @@ pub mod tools;
 pub mod verify;
 pub mod vision;
 pub use blackboard::{
-    bootstrap_prompt, explore_prompt, reason_prompt, summary_prompt, Blackboard, SharedBlackboard, StopSignal,
+    bootstrap_prompt, explore_prompt, reason_prompt, summary_prompt, tool_output_hash,
+    tool_output_verified, Blackboard, SharedBlackboard, StopSignal, ToolEvent,
     BOARD_PROTOCOL, METHODOLOGY,
 };
 pub use failover::{

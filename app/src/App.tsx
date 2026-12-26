@@ -2051,6 +2051,27 @@ export default function App() {
         {settingsChildren}
       </SettingsModal>
 
+      {/* 降级提议弹窗：多信号全满足才出现，四选项用户点才执行，
+          超时自动关（sidecar 默认继续），带突破度与触发原因 */}
+      {s.downgradeProposal && (
+        <div className="mc-dlg" role="dialog" aria-modal="true" aria-label="降级提议">
+          <div className="mc-card v39-modal" onClick={(e) => e.stopPropagation()}>
+            <h3>进展卡住，要调整吗？（突破度约 {s.downgradeProposal.breakthroughPct}%）</h3>
+            <p style={{ color: 'var(--muted)', fontSize: 12.5, lineHeight: 1.7 }}>
+              {s.downgradeProposal.reasons.join('；')}。
+              不选将在 {Math.round(s.downgradeProposal.waitMs / 1000)} 秒后默认继续，不会自动降级或停下。
+            </p>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+              {s.downgradeProposal.options.map((o) => (
+                <button key={o.id} className="btn" type="button"
+                  onClick={() => s.decideDowngrade(o.id)}>
+                  {o.label}{o.id === 'stop' ? `（带突破度 ${s.downgradeProposal!.breakthroughPct}% 交付已有进展）` : ''}
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
       {visitedPanels.has('multi') && multiPhase !== 'closed' && (
         <div
           className={`mask show multi-mask phase-${multiPhase}`}

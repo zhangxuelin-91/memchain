@@ -26,6 +26,7 @@ pub mod collab;
 pub mod discover;
 pub mod invite;
 pub mod lan;
+pub mod presence;
 pub mod remote;
 pub mod rooms;
 pub mod super_lane;
@@ -37,8 +38,13 @@ pub use discover::{
     DISCOVERY_PORT, MAX_PEERS, MAX_PEERS_PER_ADDRESS, PEER_EVICT_PROTECT_MS, PEER_TTL_MS,
 };
 pub use invite::{
-    is_lan_url, validate_invite, InviteInbox, TeamInvite, INVITE_RATE_MAX,
-    INVITE_RATE_WINDOW_MS, INVITE_TTL_MS, MAX_INVITES, MAX_INVITES_PER_IP,
+    is_lan_url, outbox_backoff_ms, validate_invite, InviteInbox, InviteOutbox, InviteReceipt,
+    OutboxInvite, TeamInvite, INVITE_RATE_MAX, INVITE_RATE_WINDOW_MS, INVITE_TTL_MS, MAX_INVITES,
+    MAX_INVITES_PER_IP, OUTBOX_MAX, OUTBOX_MAX_ATTEMPTS,
+};
+pub use presence::{
+    presence_verdict, PresenceSignals, PresenceState, PresenceVerdict, ACK_FRESH_MS,
+    BEACON_FRESH_MS, HTTP_FRESH_MS, OFFLINE_GRACE_MS, PROFILE_FRESH_MS,
 };
 pub use lan::{
     is_private_ipv4, is_virtual_adapter_name, normalize_captain_url, rank_lan_addresses,

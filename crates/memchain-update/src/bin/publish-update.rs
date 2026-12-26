@@ -718,6 +718,9 @@ mod tests {
             // 全挂）；其余版本文件缺失跳过。
             std::fs::write(dir.join("sidecar/server.mjs"), SIDECAR_FIXTURE).unwrap();
             std::fs::write(dir.join("sidecar/super-board.mjs"), "// board").unwrap();
+            for f in ["strategy", "efficiency", "failover", "narration", "innovation", "pipeline", "vision"] {
+                std::fs::write(dir.join(format!("sidecar/{f}.mjs")), "// x").unwrap();
+            }
             if let Some(m) = local_manifest {
                 std::fs::write(dir.join("update/manifest.json"), m.to_string()).unwrap();
             }
@@ -936,7 +939,7 @@ mod tests {
         let pkg: Value = serde_json::from_str(&pkg_text).unwrap();
         assert_eq!(pkg["version"], "0.3.35");
         let files = pkg["files"].as_object().unwrap();
-        assert_eq!(files.len(), 4);
+        assert_eq!(files.len(), 11);
         // base64("console.log(1)") 与逐文件 sha
         assert_eq!(
             files["frontend-dist/assets/app.js"]["content"],

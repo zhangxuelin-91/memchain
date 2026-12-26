@@ -281,6 +281,8 @@ export interface AppState {
   notice: string | null;
   /** 排队等着显示的 toast（不含当前条），按先后顺序逐条显示 */
   noticeQueue: string[];
+  /** 降级提议弹窗（null=无）：四选项+突破度，超时自动关默认继续 */
+  downgradeProposal: api.DowngradeProposal | null;
   // UI 状态
   theme: 'light' | 'dark';
   rightTab: RightTab;
@@ -403,6 +405,8 @@ export interface AppState {
   exportWriteup: (filename: string, markdown: string) =>
     Promise<string | null>;
   showNotice: (text: string) => void;
+  setDowngradeProposal: (p: api.DowngradeProposal | null) => void;
+  decideDowngrade: (choice: string) => void;
   /** 关掉当前 toast（点击或到时），队列里下一条顶上 */
   dismissNotice: () => void;
   setActive: (id: string | null) => void;
@@ -906,6 +910,15 @@ export const useAppStore = create<AppState>()((set, get) => {
     generatingId: null,
     generatingIds: [],
     notice: null,
+    downgradeProposal: null,
+    setDowngradeProposal: (p) => set({ downgradeProposal: p }),
+    decideDowngrade: (choice) => {
+      const p = get().downgradeProposal;
+      set({ downgradeProposal: null });
+      if (p) void api.downgradeDecide(p.id, choice).then((ok) => {
+        if (!ok) get().showNotice('降级提议已超时，已默认继续');
+      });
+    },
     noticeQueue: [],
     boards: {},
     exportWriteup: async (filename, markdown) => {
@@ -1407,6 +1420,15 @@ export const useAppStore = create<AppState>()((set, get) => {
                 })(),
                 // 黑板快照实时进控制台节点（不进 trace）；已确认
                 // 事实留存，降级续跑时随任务带过去不丢进展
+                onDowngradeProposal: (p) => {
+                  if (abort.signal.aborted) return;
+                  get().setDowngradeProposal(p);
+                  // 超时未选：关弹窗，sidecar 同步默认继续
+                  setTimeout(() => {
+                    if (get().downgradeProposal?.id === p.id)
+                      get().setDowngradeProposal(null);
+                  }, p.waitMs);
+                },
                 onBoard: (b) => {
                   if (b.facts.length > 1) {
                     boardFacts = b.facts.slice(1).slice(-20)
@@ -1519,7 +1541,7 @@ export const useAppStore = create<AppState>()((set, get) => {
                   visionSlot = vm.id;
                   showNotice(`当前模型不支持图片，已自动用视觉模型 ${vm.id} 分析本轮图片`);
                 } else {
-                  showNotice('当前无视觉模型，本轮走本地识图层（RapidOCR + Florence-2-large 默认包）；默认包未就绪时只有图像画像并明示。Qwen2.5-VL-7B 只作替补按需下载，不默认装。');
+                  showNotice('当前无视觉模型，本地识图引擎（RapidOCR）尚未就绪：本轮只有图像画像，未真识图，不能据此描述图片内容。Florence-2-large 为可选下载、未默认装；配置一个视觉模型即可真分析图片。');
                 }
               }
             }
@@ -1551,7 +1573,8 @@ export const useAppStore = create<AppState>()((set, get) => {
             const images = visionSlot
               ? attachments.filter((a) => a.kind === 'image' && a.dataUrl) : [];
             if (!visionSlot && imgAtts.length && history.length) {
-              // 本地识图层：结构化证据喂文本模型（图片不出本机）；
+              // 本地画像层：结构化证据喂文本模型（图片不出本机）；
+              // 本地识图引擎 runner/权重未落地，实际只有画像，
               // 失败/旧 sidecar 明示未真识图，不假装分析
               const renders: string[] = [];
               for (const a of imgAtts.slice(0, 4)) {

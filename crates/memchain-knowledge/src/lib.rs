@@ -336,9 +336,21 @@ pub fn search(domains: &[&str], query: &str, limit: usize) -> Vec<Hit> {
 }
 
 /// 生成注入 system 的知识块；无命中返回 None（不硬塞无关知识）。
-/// 预算控制：最多 4 条、总长约 2400 字，避免挤占上下文。
+/// 修复C：top 3 条、总长封顶 2400 字（旧注释 2400 代码 3600
+/// 且取 6 条）；总预算仲裁在调用方 routes.rs 再按优先级截。
 pub fn injection_block(domains: &[&str], query: &str) -> Option<String> {
-    let hits = search(domains, query, 6);
+    injection_block_capped(domains, query, 2400, 3)
+}
+
+/// 带预算上限的知识块：max_chars 为整块封顶（含标题），
+/// top_n 钳制 1..=3。截断在条目边界并明示，不静默砍半句。
+pub fn injection_block_capped(
+    domains: &[&str],
+    query: &str,
+    max_chars: usize,
+    top_n: usize,
+) -> Option<String> {
+    let hits = search(domains, query, top_n.clamp(1, 3));
     if hits.is_empty() {
         return None;
     }
@@ -354,12 +366,24 @@ pub fn injection_block(domains: &[&str], query: &str) -> Option<String> {
             format!("（{}）", names.join("、"))
         }
     );
+    let mut omitted = 0usize;
     for h in &hits {
         let chunk = format!("\n## {}\n{}\n步骤：{}\n", h.title, h.body, h.steps);
-        if out.chars().count() + chunk.chars().count() > 3600 && out.len() > 200 {
-            break;
+        if out.chars().count() + chunk.chars().count() > max_chars {
+            omitted += 1;
+            continue;
         }
         out.push_str(&chunk);
+    }
+    if omitted > 0 {
+        out.push_str(&format!(
+            "\n…（知识库 top{} 中 {omitted} 条因注入预算 {max_chars} 字省略）\n",
+            hits.len()
+        ));
+    }
+    // 标题本身超预算（极小 cap）时硬封顶，保证调用方总账成立
+    if out.chars().count() > max_chars {
+        out = out.chars().take(max_chars).collect();
     }
     Some(out)
 }
@@ -391,6 +415,17 @@ mod tests {
         let hits = search(&["ctf"], "SQL注入 怎么拿 flag", 5);
         assert!(!hits.is_empty());
         assert!(hits.iter().all(|h| h.domain == "ctf"));
+    }
+
+    #[test]
+    fn injection_top3_and_cap() {
+        let b = injection_block(&["ctf", "security"], "SQL注入 flag 绕过 上传")
+            .expect("应有注入");
+        assert!(b.chars().count() <= 2400, "整块封顶 2400: {}", b.chars().count());
+        assert!(b.matches("\n## ").count() <= 3, "top3: {b}");
+        let small = injection_block_capped(&["coding"], "代码 性能 优化", 300, 3)
+            .expect("应有注入");
+        assert!(small.chars().count() <= 300);
     }
 
     #[test]

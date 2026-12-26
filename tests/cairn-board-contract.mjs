@@ -53,6 +53,7 @@ b.ingest('GOAL[F0]: flag{guess}', 'explore1');
 check('只引 origin 不算支撑', b.goal === null);
 b.ingest('FACT: 真变换是异或 0x3c | 证据：远端校验 correct，独立复现一致', 'explore2');
 const support = b.facts.length - 1;
+b.recordToolEvent({ source: 'explore2', name: 'run_command', output: 'checker correct flag{real}' });
 b.ingest(`GOAL[F${support}]: flag{real}`, 'explore2');
 check('引用支撑 fact 达成', b.goal?.text === 'flag{real}'
   && b.goalRefs.join() === String(support));

@@ -48,6 +48,7 @@ function runGuarded() {
     && b.intents.some(i => i.source === 'verify'));
   b.ingest('FACT: 真flag校验通过 | 证据：curl返回correct 独立复现一致 flag{real_123}', '路2');
   const realId = b.facts.length - 1;
+  b.recordToolEvent({ source: '路2', name: 'http_request', output: 'correct flag{real_123}' });
   b.ingest(`GOAL[F${realId}]: flag{real_123}`, '路2');
   check('真flag三查通过', b.goal?.text === 'flag{real_123}');
   check('flag候选入板', b.flagCandidates.length >= 2);

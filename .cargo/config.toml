@@ -1,0 +1,15 @@
+# Windows MSVC 目标静态链接 CRT（/MT）：core 与壳都不再依赖用户机上的
+# VC++ 运行时（VCRUNTIME140.dll / VCRUNTIME140_1.dll / MSVCP140.dll）。
+# 2026-12-27 实机 0.6.0 建房失败：core 以 3221225781（0xC0000135
+# STATUS_DLL_NOT_FOUND）秒退——此前全仓无 crt-static 配置，CI 用
+# windows-latest 自带新版 VC 运行时构建、动态链接，用户机缺/旧运行时
+# 即起不来，且自动重启对缺 DLL 无效。cc 编译的 C 依赖（bundled
+# SQLite / ring / QuickJS）会随 crt-static 切 /MT，与 Rust 侧一致；
+# 若某依赖仍 /MD，链接期直接报错、出包失败，不会悄悄发坏包。
+# 本文件在仓库根：workspace core 与 src-tauri 壳（独立 Cargo.toml）
+# 向上查找 cargo config 时都会命中。CI 另有 dumpbin 依赖断言兜底。
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[target.aarch64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

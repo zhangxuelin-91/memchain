@@ -333,7 +333,13 @@ fn spawn_sidecar(app: &tauri::AppHandle) -> Result<Child, String> {
         std::fs::create_dir_all(data_root.join(sub))
             .map_err(|e| format!("无法创建数据目录 {}：{e}", data_root.join(sub).display()))?;
     }
-    // 资源完整性校验：缺文件直接平实报错，不白屏
+    // 资源完整性校验（打包清单运行时兜底）：缺文件直接平实报错
+    // 点名缺哪个，不白屏、不降级假装能用。清单须与 tauri.conf.json
+    // bundle.resources 一致（CI 有打包清单断言防两边漂移）：
+    // 终版审计曾报安装包漏打包 sidecar 模块，只查 server.mjs 查不出
+    // 其 import 的模块缺失，node 会在启动时才崩。core 缺失同理：
+    // 此前只记日志说「走降级路径」，实际业务全走 core、没有降级，
+    // 界面能开但建房/对话全失败，比直接报错更误导。
     let frontend = res.join("frontend-dist").join("index.html");
     let server = res.join("sidecar").join("server.mjs");
     for (name, p) in [("界面文件", &frontend), ("本地服务", &server)] {
@@ -341,6 +347,34 @@ fn spawn_sidecar(app: &tauri::AppHandle) -> Result<Child, String> {
             return Err(format!(
                 "软件文件不完整：缺{name}（{}）。请重新安装忆链。",
                 p.display()
+            ));
+        }
+    }
+    if cfg!(windows) {
+        // 仅打包版（Windows）硬校验；开发环境资源目录布局不同不拦
+        let mut missing: Vec<String> = Vec::new();
+        for module in [
+            "super-board.mjs",
+            "strategy.mjs",
+            "efficiency.mjs",
+            "failover.mjs",
+            "narration.mjs",
+            "innovation.mjs",
+            "pipeline.mjs",
+            "vision.mjs",
+            "package.json",
+        ] {
+            if !res.join("sidecar").join(module).exists() {
+                missing.push(format!("sidecar/{module}"));
+            }
+        }
+        if !res.join("core").join("memchain-core.exe").exists() {
+            missing.push("core/memchain-core.exe".to_string());
+        }
+        if !missing.is_empty() {
+            return Err(format!(
+                "软件文件不完整：安装包缺 {}。请重新下载并重装最新版忆链安装包（覆盖安装，数据保留）。",
+                missing.join("、")
             ));
         }
     }
@@ -366,7 +400,7 @@ fn spawn_sidecar(app: &tauri::AppHandle) -> Result<Child, String> {
         log_line(
             app,
             &format!(
-                "警告：Rust 核心不存在（{}），文件/执行将走降级路径",
+                "警告：Rust 核心不存在（{}），开发环境业务接口将报核心未就绪",
                 core.display()
             ),
         );
@@ -843,8 +877,8 @@ mod tests {
     fn watchdog_restart_decision() {
         assert!(watchdog_should_restart(0, true)); // 子进程已退出立即拉起
         assert!(!watchdog_should_restart(1, false));
-        assert!(!watchdog_should_restart(2, false));
-        assert!(watchdog_should_restart(3, false));
+        assert!(!watchdog_should_restart(5, false)); // 未达 6 轮上限不误杀
+        assert!(watchdog_should_restart(6, false));
     }
 
     #[test]

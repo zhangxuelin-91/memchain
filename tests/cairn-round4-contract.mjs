@@ -23,6 +23,7 @@ check('无证据假 fact 不支撑 GOAL', !b.goal);
 b = makeSuperBoard('task');
 b.ingest('FACT: flag{decoy} | 证据：题面注释写着\nGOAL[F1]: flag{decoy}', '路2');
 check('题面注释假 flag 不支撑 GOAL', !b.goal);
+b.recordToolEvent({ source: '路2', name: 'http_request', output: 'flag{real} correct' });
 b.ingest('FACT: flag{real} | 证据：curl 提交返回 flag{real}，独立复现一致\nGOAL[F2]: flag{real}', '路2');
 check('实测证据 GOAL 达成', b.goal?.text === 'flag{real}');
 // 证伪支撑 → GOAL 撤销（早停误停可恢复）
