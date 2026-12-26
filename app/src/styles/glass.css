@@ -3356,3 +3356,26 @@ html[data-theme="dark"] .msg.user .md a{color:#06265c}
 /* 蓝气泡内引用/代码块底不走玻璃青底，回到蓝系半透白 */
 .msg.user .md blockquote,.msg.user .md-code pre{
   background:rgba(255,255,255,.25)!important}
+
+/* 0.4.68 Avery 实机：打开插件/团队页鼠标只能移动、单击
+ * 右击无反应。根源组合：磁吸每帧写变量 + 行/卡
+ * transition:transform 每帧重启永不落定 + 逐行逐卡
+ * backdrop-filter 在 WebView2 整页重绘饱和，点击排队。
+ * 修法：跟随期 .mag-live 关 transform 过渡直接跟手
+ * （离开摘类弹簧回弹保留）；插件/团队页内行/卡改薄
+ * tint 无逐行 blur（页头/导航玻璃面保留，容器透明
+ * 叶子一层口径不变，行面仍半透透底）；离屏模块
+ * content-visibility 跳过渲染。 */
+.mag-live{transition:background-color .25s ease,
+  border-color .25s ease,box-shadow .3s ease!important}
+.plug-page-wrap .plug-row,.plug-page-wrap .plug-card,
+.plug-page-wrap .dsh-row,.plug-page-wrap .hub-row,
+.plug-page-wrap .add-card,.plug-page-wrap .kb-card,
+.plug-page-wrap .free-card,.team-page-wrap .team-slot,
+.team-page-wrap .member,.team-page-wrap .task-item,
+.team-page-wrap .team-drawer-row,.team-page-wrap .mirror-card,
+.team-page-wrap .team-info-card,.team-page-wrap .v39-row,
+.team-page-wrap .tool-card,.team-page-wrap .plan-card{
+  -webkit-backdrop-filter:none!important;backdrop-filter:none!important}
+.plug-sec,.team-mod{content-visibility:auto;
+  contain-intrinsic-size:auto 320px}

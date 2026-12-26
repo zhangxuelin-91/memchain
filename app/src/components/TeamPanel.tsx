@@ -351,6 +351,7 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
   const [discoverHint, setDiscoverHint] = useState('');
   const [discoverAt, setDiscoverAt] = useState(0);
   const discoverBusyRef = useRef(false);
+  const peersSigRef = useRef('');
   const discoverUnsupportedRef = useRef(false);
   const discoverAtRef = useRef(0);
   const discoverBoxRef = useRef<HTMLDivElement>(null);
@@ -363,12 +364,20 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
       const { peers: list, hint, self } = await api.teamDiscover(
         useAppStore.getState().team?.name
         || localStorage.getItem('memchain-team-nickname') || '');
-      setDiscoverHint(hint);
-      setDiscoverSelf(self);
+      // 0.4.68：5 秒轮询每轮无条件 setPeers/setDiscoverAt
+      // 触发整页（近五千行组件）重渲染，插件/团队页点击
+      // 排队卡死感。名单签名未变不写状态，只更新 ref 时间。
+      const sig = JSON.stringify(list);
+      const changed = sig !== peersSigRef.current;
+      peersSigRef.current = sig;
+      if (changed || manual) {
+        setDiscoverHint(hint);
+        setDiscoverSelf(self);
+        setPeers(list);
+        setDiscoverAt(Date.now());
+      }
       discoverUnsupportedRef.current = false;
       discoverAtRef.current = Date.now();
-      setPeers(list);
-      setDiscoverAt(discoverAtRef.current);
       setDiscoverErr('');
       setDiscoverState('ok');
     } catch (e) {
@@ -1102,7 +1111,14 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
   // 好友/附近在线点也要实时变灰，不能只靠进房后的心跳
   // 10 秒刷新（大厅 nowTick 冻结会一直显示「在线」）。
   useEffect(() => {
-    const iv = setInterval(() => setNowTick(Date.now()), 5_000);
+    // 0.4.68：团队页常驻挂载，隐藏时也每 5 秒整页重渲染
+    // 纯浪费主线程；不在团队页/窗口隐藏时不跳时钟，回页
+    // 下一跳即刷新在线点。
+    const iv = setInterval(() => {
+      if (document.hidden) return;
+      if (useAppStore.getState().panel !== 'team') return;
+      setNowTick(Date.now());
+    }, 5_000);
     return () => clearInterval(iv);
   }, []);
   // 在线心跳：每 10 秒发资料（队友据此判在线/离线），

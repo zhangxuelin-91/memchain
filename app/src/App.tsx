@@ -756,10 +756,20 @@ export default function App() {
     let cur: HTMLElement | null = null;
     let raf = 0;
     let last: PointerEvent | null = null;
+    // 0.4.68 Avery 实机：插件/团队页鼠标只能移动、单击右击
+    // 无反应。根源之一：磁吸每帧写 --mag/--glow，而行/卡
+    // transition:transform .42s 每帧被重启、永不落定，叠加
+    // 逐行 backdrop-filter 在 WebView2 里整页重绘饱和，点击
+    // 排队像死机。修：跟随期挂 .mag-live 关 transform
+    // transition 直接跟手（离开摘类弹簧回弹），值未变不写
+    // 样式，大卡只柔光不位移（位移触发大面积 backdrop 重绘）。
+    let lastKey = '';
     const reset = (el: HTMLElement | null) => {
       if (!el) return;
+      el.classList.remove('mag-live');
       el.style.setProperty('--mag-x', '0px');
       el.style.setProperty('--mag-y', '0px');
+      lastKey = '';
     };
     const apply = () => {
       raf = 0;
@@ -767,17 +777,28 @@ export default function App() {
       if (!e) return;
       const el = (e.target as HTMLElement | null)?.closest?.(SEL) as
         HTMLElement | null;
-      if (el !== cur) { reset(cur); cur = el; }
+      if (el !== cur) {
+        reset(cur); cur = el;
+        if (cur) cur.classList.add('mag-live');
+      }
       if (!el) return;
       const r = el.getBoundingClientRect();
       if (!r.width || !r.height) return;
       const dx = (e.clientX - r.left) / r.width - 0.5;
       const dy = (e.clientY - r.top) / r.height - 0.5;
-      el.style.setProperty('--glow-x', `${((dx + 0.5) * 100).toFixed(1)}%`);
-      el.style.setProperty('--glow-y', `${((dy + 0.5) * 100).toFixed(1)}%`);
       const small = r.width <= 220 && r.height <= 64;
-      el.style.setProperty('--mag-x', `${(dx * (small ? 9 : 7)).toFixed(2)}px`);
-      el.style.setProperty('--mag-y', `${(dy * (small ? 7 : 6)).toFixed(2)}px`);
+      const big = r.width > 420 || r.height > 180;
+      const gx = Math.round((dx + 0.5) * 100);
+      const gy = Math.round((dy + 0.5) * 100);
+      const mx = big ? 0 : Math.round(dx * (small ? 9 : 7) * 2) / 2;
+      const my = big ? 0 : Math.round(dy * (small ? 7 : 6) * 2) / 2;
+      const key = `${gx}|${gy}|${mx}|${my}`;
+      if (key === lastKey) return;
+      lastKey = key;
+      el.style.setProperty('--glow-x', `${gx}%`);
+      el.style.setProperty('--glow-y', `${gy}%`);
+      el.style.setProperty('--mag-x', `${mx}px`);
+      el.style.setProperty('--mag-y', `${my}px`);
     };
     const move = (e: PointerEvent) => {
       last = e;
@@ -865,29 +886,37 @@ export default function App() {
     const mo = new MutationObserver((ms) => {
       // 只关心导航容器内 class 变化与新节点挂载；光束层自身
       // style 写入不触发（未监听 style），防自激循环。
+      // 0.4.68：旧写法对全 body 每个 childList 变更都跑
+      // t.querySelector(NAV) 扫子树，团队/插件页轮询重渲染
+      // 变更成百上千时主线程被观察者吃满、点击排队。改只
+      // 看新增节点本身是否导航容器/含导航容器（新增子树小）。
       for (const m of ms) {
         const t = m.target as HTMLElement;
-        // 只认导航按钮选中 class 变化与导航容器新挂载；容器内
-        // 其他 class 抖动（hover/磁吸态等）不触发重定位防闪烁
-        if (m.type === 'attributes'
-          && t.tagName === 'BUTTON' && t.closest?.(NAV)) { queue(); return; }
-        if (m.type === 'childList'
-          && (t.matches?.(NAV) || t.querySelector?.(NAV))) { queue(); return; }
+        if (m.type === 'attributes') {
+          if (t.tagName === 'BUTTON' && t.closest?.(NAV)) { queue(); return; }
+          continue;
+        }
+        for (const n of m.addedNodes) {
+          if (n.nodeType !== 1) continue;
+          const el = n as HTMLElement;
+          if (el.matches?.(NAV) || el.querySelector?.(NAV)) { queue(); return; }
+        }
       }
     });
     mo.observe(document.body, {
       subtree: true, childList: true,
       attributes: true, attributeFilter: ['class', 'hidden'],
     });
-    const ro = new ResizeObserver(queue);
-    ro.observe(document.body);
+    // 0.4.68：去掉 ResizeObserver(document.body)——body 尺寸
+    // 任何变化都全量 placeAll 量 8 个导航强制布局；窗口
+    // resize + 挂载/class 变更已足够重定位。
     addEventListener('resize', queue);
     queue();
     // 字体/图标晚到会改按钮尺寸，首秒再补定位两次
     const t1 = setTimeout(queue, 350);
     const t2 = setTimeout(queue, 1200);
     return () => {
-      mo.disconnect(); ro.disconnect();
+      mo.disconnect();
       removeEventListener('resize', queue);
       if (raf) cancelAnimationFrame(raf);
       clearTimeout(t1); clearTimeout(t2);

@@ -1,8 +1,8 @@
 {
-  "version": "0.4.67",
-  "packageUrl": "package-0.4.67.json",
-  "sha256": "b327b73de3a0096af5be35fc9d4949aaefd50b53e9c55074ded88be9f0ae6e0f",
-  "notes": "白天光束暖阳金对比色/控制台右侧deco改主页右栏同风格",
+  "version": "0.4.68",
+  "packageUrl": "package-0.4.68.json",
+  "sha256": "4477329314f870c9fce64163246fab050e029268f4dc2e7b56ddd7c31ac4e059",
+  "notes": "插件团队页鼠标卡死修复：磁吸跟随免过渡重启、行卡去逐行模糊、观察者廉价化、团队轮询去重",
   "installer": {
     "version": "0.4.63",
     "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.4.63/MemChain_0.4.63_x64-setup.exe",
