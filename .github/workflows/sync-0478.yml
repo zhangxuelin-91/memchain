@@ -18,7 +18,7 @@ jobs:
           unzip -q -o memchain-repo.zip -d /tmp/pkg
           ls /tmp/pkg
           test -d /tmp/pkg/memchain
-          python3 -c "import json; m=json.load(open('/tmp/pkg/memchain/update/manifest.json')); print(m); assert m['version']=='0.4.78', m; assert m['installer_version']=='0.4.63', m"
+          python3 -c "import json; m=json.load(open('/tmp/pkg/memchain/update/manifest.json')); print(m); assert m['version']=='0.4.78', m; assert m['installer']['version']=='0.4.63', m"
           rsync -a --delete --exclude .git --exclude .github --exclude memchain-repo.zip /tmp/pkg/memchain/ ./
           rm -f memchain-repo.zip .github/workflows/sync-0478.yml
           cat update/manifest.json
