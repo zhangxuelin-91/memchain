@@ -472,6 +472,12 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
   };
   const [announceText, setAnnounceText] = useState('');
   const [existingChildId, setExistingChildId] = useState('');
+  // 0.4.72 Avery：分配对话层级树选择（父子孙展开勾选，
+  // 不平铺下拉）；pick=树上选中行，映射到 parent/existing
+  const [assignPickId, setAssignPickId] = useState('');
+  const [assignSearch, setAssignSearch] = useState('');
+  const [assignCollapsed, setAssignCollapsed] = useState<Set<string>>(
+    () => new Set());
   const [nowTick, setNowTick] = useState(Date.now());
   const [openMirrorId, setOpenMirrorId] = useState<string | null>(null);
   const [openMemberSnap, setOpenMemberSnap] = useState<string | null>(null);
@@ -4051,8 +4057,8 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
             setModelEdit({ memberId: ctxTarget, manual: '' });
             setCtxMenu(null);
           }}>
-            为他选模型
-            <small>从他上报的可用模型里选，本地有才切换</small>
+            分配模型
+            <small>选你自己的模型给他中转用，或选他本机的</small>
           </button>
         )}
         {ctxIsCaptain && ctxTarget !== CAPTAIN_ID && (
@@ -4211,8 +4217,8 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
           aria-label="为队友选模型"
           onClick={(e) => e.stopPropagation()}>
           <div className="team-drawer-head">
-            <b>为 {nameOf(modelEdit.memberId)} 选模型</b>
-            <span>对方本地有这个模型会自动切换</span>
+            <b>为 {nameOf(modelEdit.memberId)} 分配模型</b>
+            <span>你的模型中转给他用，或选他本机的</span>
             <button className="chip-btn"
               onClick={() => setModelEdit(null)}>关闭</button>
           </div>
@@ -4599,6 +4605,124 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
         </div>
       )}
     </>, document.body);
+  // 0.4.72 分配对话层级树：缩进+展开折叠+子对话数+
+  // 搜索保留祖先路径；选中子对话默认分这个对话，可切
+  // 「在其下新建子对话」，选中根对话在其下新建。
+  const renderAssignTree = () => {
+    const live = s.sessions.filter((x) => !x.archived);
+    const byId = new Map(live.map((x) => [x.id, x]));
+    const kids = new Map<string, typeof live>();
+    const roots: typeof live = [];
+    for (const x of live) {
+      if (x.parent && byId.has(x.parent)) {
+        const arr = kids.get(x.parent) ?? [];
+        arr.push(x); kids.set(x.parent, arr);
+      } else roots.push(x);
+    }
+    const q = assignSearch.trim().toLowerCase();
+    const match = new Set<string>();
+    if (q) {
+      for (const x of live) {
+        if (!x.title.toLowerCase().includes(q)) continue;
+        let cur: typeof x | undefined = x;
+        while (cur && !match.has(cur.id)) {
+          match.add(cur.id);
+          cur = cur.parent ? byId.get(cur.parent) : undefined;
+        }
+      }
+    }
+    const pickId = assignPickId || s.activeId || '';
+    const pick = byId.get(pickId);
+    const rows: React.ReactNode[] = [];
+    const walk = (list: typeof live, depth: number,
+      path: string[]) => {
+      for (const x of list) {
+        if (q && !match.has(x.id)) continue;
+        const childList = kids.get(x.id) ?? [];
+        const collapsed = !q && assignCollapsed.has(x.id);
+        const isMatch = !q || x.title.toLowerCase().includes(q);
+        rows.push(
+          <div key={x.id} style={{ marginLeft: depth * 20 }}>
+            <div className={`team-assign-row${x.id === pickId ? ' on' : ''}`
+              + `${q && !isMatch ? ' ancestor' : ''}`}
+              role="button" tabIndex={0} aria-pressed={x.id === pickId}
+              title={[...path, x.title].join(' / ')}
+              onClick={() => {
+                setAssignPickId(x.id);
+                if (x.parent && byId.has(x.parent)) {
+                  setParentSessionId(x.parent);
+                  setExistingChildId(x.id);
+                } else {
+                  setParentSessionId(x.id);
+                  setExistingChildId('');
+                }
+              }}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault();
+                  (e.currentTarget as HTMLElement).click();
+                }
+              }}>
+              {childList.length > 0 ? (
+                <button type="button" className="team-assign-toggle"
+                  aria-label={collapsed ? `展开 ${x.title}` : `折叠 ${x.title}`}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setAssignCollapsed((prev) => {
+                      const next = new Set(prev);
+                      if (next.has(x.id)) next.delete(x.id);
+                      else next.add(x.id);
+                      return next;
+                    });
+                  }}>{collapsed ? '▶' : '▼'}</button>
+              ) : <span className="team-assign-toggle leaf">·</span>}
+              <span className="team-assign-title">{x.title}</span>
+              {childList.length > 0 && (
+                <span className="team-assign-count">
+                  {childList.length} 个子对话</span>)}
+            </div>
+          </div>);
+        if (!collapsed) walk(childList, depth + 1, [...path, x.title]);
+      }
+    };
+    walk(roots, 0, []);
+    const pickIsChild = !!(pick?.parent && byId.has(pick.parent));
+    return (<>
+      <input className="team-input team-assign-search"
+        value={assignSearch} placeholder="搜索对话（保留层级路径）"
+        aria-label="搜索要分配的对话"
+        onChange={(e) => setAssignSearch(e.target.value)} />
+      <div className="team-assign-tree" role="tree"
+        aria-label="按层级选择要分配的对话">
+        {rows.length ? rows
+          : <p className="team-assign-empty">没有匹配的对话，换个关键词。</p>}
+      </div>
+      {pick && (
+        <p className="mp-intro" style={{ marginTop: 8 }}>
+          {existingChildId
+            ? `把已有子对话「${pick.title}」分给队友`
+              + `（父对话「${byId.get(pick.parent!)?.title ?? ''}」）`
+            : `在「${pick.title}」下新建子对话分派`}
+        </p>)}
+      {pickIsChild && (
+        <div className="team-assign-mode">
+          <button type="button"
+            className={`chip-btn${existingChildId ? ' on' : ''}`}
+            aria-pressed={!!existingChildId}
+            onClick={() => {
+              setParentSessionId(pick!.parent!);
+              setExistingChildId(pick!.id);
+            }}>分这个对话</button>
+          <button type="button"
+            className={`chip-btn${existingChildId ? '' : ' on'}`}
+            aria-pressed={!existingChildId}
+            onClick={() => {
+              setParentSessionId(pick!.id);
+              setExistingChildId('');
+            }}>在其下新建子对话</button>
+        </div>)}
+    </>);
+  };
   const overlays = <>{alertsBlock}{addDrawer}{friendPanel}{ctxMenuBlock}{remarkBlock}{skillBlock}{modelBlock}</>;
 
 
@@ -4810,20 +4934,48 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
           </div>
         )}
         <div className="team-refactor-layout">
-          <nav className="team-deco" aria-label="团队视图切换">
+          {/* 0.4.71 Avery：房间界面繁琐，左侧 deco 分类
+              导航一页一类不堆叠，每类一句说明新手能玩懂 */}
+          <nav className="team-deco" aria-label="团队分类导航">
             {([
-              ['home', '主页组队', IconTeam],
-              ['info', '协作信息', IconLayout],
-              ['god', '上帝视角', IconScope],
-            ] as const).map(([view, label, icon]) => (
-              <button key={view}
-                className={teamView === view ? 'on' : ''}
-                aria-pressed={teamView === view}
-                onClick={() => setTeamView(view)}>
-                <span className="ic-inline">{icon}</span>
-                <span>{label}</span>
-              </button>
-            ))}
+              ['home', '房间', '席位 · 准备 · 码', IconTeam],
+              ...(team.role === 'captain'
+                ? [['assign', '分派', '拆任务给队员', IconScope]] as const
+                : []),
+              ['tasks', `任务${collab.tasks.length
+                ? `（${collab.tasks.length}）` : ''}`,
+                '看进度 · 标完成', IconCheck],
+              ['chat', '队伍聊天', '全队打字聊天', IconTeam],
+              ['info', '协作信息', '模型 · 用量 · 状态', IconLayout],
+              ['god', '上帝视角', '看队友对话流程', IconScope],
+              ['friends', '好友', '申请 · 私信 · 邀请', IconStar],
+              ['room', '房间设置', '公告 · 资料 · 镜像', IconLayout],
+              ['flow', '动态', '房间发生了什么', IconCheck],
+            ] as const).map(([cat, label, desc, icon]) => {
+              const isView = cat === 'home' || cat === 'info'
+                || cat === 'god';
+              const on = isView
+                ? teamView === cat && !teamDrawer
+                : teamDrawer === cat;
+              return (
+                <button key={cat} className={on ? 'on' : ''}
+                  aria-pressed={on}
+                  onClick={() => {
+                    if (isView) {
+                      setTeamView(cat as 'home' | 'info' | 'god');
+                      setTeamDrawer(null);
+                    } else {
+                      setTeamDrawer(cat as typeof teamDrawer);
+                    }
+                  }}>
+                  <span className="team-deco-row">
+                    <span className="ic-inline">{icon}</span>
+                    <span>{label}</span>
+                  </span>
+                  <small>{desc}</small>
+                </button>
+              );
+            })}
           </nav>
           <div className="team-refactor-main">
         {teamView === 'info' && (<>
@@ -4886,6 +5038,19 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
                       {collab.modelAssigns[id]?.model
                         && collab.modelAssigns[id].model !== prof?.model
                         && <small>队长指定 {collab.modelAssigns[id].model}（待生效）</small>}
+                      {(() => {
+                        const grant = relayState?.grants.find(
+                          (g) => g.memberId === id
+                            && (g.status === 'pending'
+                              || g.status === 'accepted'));
+                        return grant ? (
+                          <small>队长分配 {grant.model}
+                            {grant.status === 'accepted'
+                              ? ` · 已用 ${grant.usage.calls} 次`
+                                + ` · 约 ${grant.usage.total} tokens`
+                              : ' · 等他确认'}</small>
+                        ) : null;
+                      })()}
                       {prof && prof.multiModels.filter(Boolean).length > 1
                         && <small>多智能体 {prof.multiModels.filter(Boolean).join(' / ')}</small>}
                       {!prof && <small>资料未同步</small>}
@@ -4894,7 +5059,7 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
                           onClick={(e) => {
                             e.stopPropagation();
                             setModelEdit({ memberId: id, manual: '' });
-                          }}>为他选模型</button>
+                          }}>分配模型</button>
                       )}</td>
                     <td><div className="team-viz-bar" role="img"
                         aria-label={`任务完成 ${pct}%`}>
@@ -5105,7 +5270,7 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
                         {team.role === 'captain' && id !== CAPTAIN_ID && (<>
                           <button className="chip-btn" onClick={() =>
                             setModelEdit({ memberId: id, manual: '' })}>
-                            为他选模型</button>
+                            分配模型</button>
                           <button className="chip-btn"
                             onClick={() => gotoAssign(id)}>
                             指派任务</button>
@@ -5270,28 +5435,6 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
           </>)}
         </div>
         </section>
-        <div className="team-home-actions" aria-label="协作入口">
-          {team.role === 'captain' && (
-            <button className="chip-btn"
-              onClick={() => setTeamDrawer('assign')}>
-              分派任务 / 转让</button>
-          )}
-          <button className="chip-btn"
-            onClick={() => setTeamDrawer('tasks')}>
-            团队任务（{collab.tasks.length}）</button>
-          <button className="chip-btn"
-            onClick={() => setTeamDrawer('chat')}>队伍聊天</button>
-          <button className="chip-btn"
-            onClick={() => setTeamDrawer('room')}>房间 / 公告</button>
-          <button className="chip-btn"
-            onClick={() => setTeamDrawer('friends')}>好友</button>
-          <button className="chip-btn"
-            onClick={() => setTeamDrawer('profile')}>我的资料</button>
-          <button className="chip-btn"
-            onClick={() => setTeamDrawer('mirror')}>镜像</button>
-          <button className="chip-btn"
-            onClick={() => setTeamDrawer('flow')}>动态</button>
-        </div>
         </>)}
           </div>
         </div>
@@ -5337,14 +5480,8 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
             <p className="mp-intro">队员继承子对话内容、用自己的模型做，
               只能控制自己的任务；头像右击可预选队员到这里。</p>
             <div className="mp-field">
-              <label>主对话</label>
-              <McSelect
-                aria-label="要拆分的主对话"
-                value={parentSessionId || s.activeId || ''}
-                onChange={(v) => { setParentSessionId(v); setExistingChildId(''); }}
-                options={s.sessions.filter((x) => !x.archived)
-                  .map((x) => ({ value: x.id, label: x.title }))}
-              />
+              <label>选要分配的对话（按层级）</label>
+              {renderAssignTree()}
             </div>
             <div className="mp-field">
               <label>指派给</label>
@@ -5357,18 +5494,6 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
                   ...memberIds.map((m) => ({
                     value: m, label: nameOf(m),
                   })),
-                ]}
-              />
-            </div>
-            <div className="mp-field">
-              <label>把已有子对话分给队友（可选）</label>
-              <McSelect aria-label="已有子对话" value={existingChildId}
-                onChange={setExistingChildId}
-                options={[
-                  { value: '', label: '新建子对话分派' },
-                  ...s.sessions.filter((x) => x.parent
-                    && x.parent === (parentSessionId || s.activeId))
-                    .map((x) => ({ value: x.id, label: x.title })),
                 ]}
               />
             </div>

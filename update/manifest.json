@@ -1,8 +1,8 @@
 {
-  "version": "0.4.76",
-  "packageUrl": "package-0.4.76.json",
-  "sha256": "caab1f57d60da33954bcf62f6c04c0046047e801a095b4c9eb84bf720b316379",
-  "notes": "紧急还原团队页布局到0.4.70稳定形态",
+  "version": "0.4.77",
+  "packageUrl": "package-0.4.77.json",
+  "sha256": "8a1a186b93cd269894472f310821e7e40c0d1c586f6e554d15542a2fb47a43de",
+  "notes": "回退到0.4.72内容，布局塌陷前最近版",
   "installer": {
     "version": "0.4.63",
     "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.4.63/MemChain_0.4.63_x64-setup.exe",
