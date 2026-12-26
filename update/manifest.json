@@ -1,12 +1,12 @@
 {
-  "version": "0.6.0",
-  "packageUrl": "package-0.6.0.json",
-  "sha256": "eb1ed0f7dc5f491532a922e48601c15e28a37589fea38d5cec9ad4d9c891b52a",
-  "notes": "0.6.0 合并后续patch，需装0.6.0安装包",
+  "version": "0.6.1",
+  "packageUrl": "package-0.6.1.json",
+  "sha256": "0b5e272e2be92d5cd711436de636b5bb32ee3bb8a2e3238b132ac3fe353f7a95",
+  "notes": "0.6.1 回填0.6.0安装包，需装0.6.0安装包",
   "installer": {
-    "version": "0.5.8",
-    "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.5.8/MemChain_0.5.8_x64-setup.exe",
-    "notes": "0.5.8 合并批次，请装此版",
-    "sha256": "6bd857e31b1eeb9bb80daa41ac4b33259fbce3f50b67d1f60f25478ec7fd6935"
+    "version": "0.6.0",
+    "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.6.0/MemChain_0.6.0_x64-setup.exe",
+    "notes": "0.6.0 合并批次，请装此版",
+    "sha256": "aa8f5022dc8443d926f3b569d3763233cf9513361309850ce6434dc43ecc93b8"
   }
 }
