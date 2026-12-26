@@ -4948,16 +4948,16 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
                   ? teamView === 'god' || teamDrawer === 'assign' || teamDrawer === 'tasks'
                   : teamDrawer === 'chat' || teamDrawer === 'friends';
               return (
-                <button key={cat} className={on ? 'on' : ''} aria-pressed={on}
+                <button key={cat} className={on ? 'on' : ''} aria-pressed={on} title={`${label} · ${desc}`} aria-label={label}
                   onClick={() => {
                     if (cat === 'home') { setTeamView('home'); setTeamDrawer(null); }
                     else if (cat === 'work') setTeamDrawer(team.role === 'captain' ? 'assign' : 'tasks');
                     else setTeamDrawer('chat');
                   }}>
                   <span className="team-deco-row">
-                    <span className="ic-inline">{icon}</span><span>{label}</span>
+                    <span className="ic-inline">{icon}</span>
                   </span>
-                  <small>{desc}</small>
+                  
                 </button>
               );
             })}
@@ -4965,11 +4965,11 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
               <span>在线 {[CAPTAIN_ID, ...memberIds].filter((id) => id === myId || isOnline(collab.profiles, id, nowTick, clockOffsetMs)).length}/{memberIds.length + 1}</span>
               <span>任务完成 {collab.tasks.filter((x) => x.status === 'done').length}/{collab.tasks.length}</span>
               <span>{syncLive ? '实时同步' : '同步重连中'}</span>
-              <button onClick={() => { setTeamView('info'); setTeamDrawer(null); }}>协作信息</button>
-              <button onClick={() => { setTeamView('god'); setTeamDrawer(null); }}>上帝视角</button>
-              <button onClick={() => setTeamDrawer('room')}>房间设置</button>
-              <button onClick={() => setTeamDrawer('flow')}>动态</button>
-              <button onClick={() => setTeamDrawer('friends')}>好友申请/私信</button>
+              <button onClick={() => { setTeamView('info'); setTeamDrawer(null); }} title="协作信息">◈</button>
+              <button onClick={() => { setTeamView('god'); setTeamDrawer(null); }} title="上帝视角">◎</button>
+              <button onClick={() => setTeamDrawer('room')} title="房间设置">⚙</button>
+              <button onClick={() => setTeamDrawer('flow')} title="动态">↻</button>
+              <button onClick={() => setTeamDrawer('friends')} title="好友申请/私信">☆</button>
             </div>
           </nav>
           <div className="team-refactor-main">

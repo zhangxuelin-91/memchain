@@ -1,8 +1,8 @@
 {
-  "version": "0.4.78",
-  "packageUrl": "package-0.4.78.json",
-  "sha256": "99a6e94a0c02e769f4b8019976fec6eab77fa1a6ef07fde2d4bde15f2ab5d87e",
-  "notes": "三deco合并准备彩色微信双栏多智能体可重复",
+  "version": "0.4.79",
+  "packageUrl": "package-0.4.79.json",
+  "sha256": "a8c2daabb3dfc64ce44dafb95cc40716e18b93ab359ce08b018efc08bd27e7ef",
+  "notes": "deco只图标手电筒左照导航不模糊去顶dock",
   "installer": {
     "version": "0.4.63",
     "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.4.63/MemChain_0.4.63_x64-setup.exe",
