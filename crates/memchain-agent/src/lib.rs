@@ -2,7 +2,9 @@
 //! 对齐 sidecar `/api/multi`）+ 编排执行（第二阶段，[`execute`]：
 //! 商讨/分方向并行/单智能体，注入式 [`AgentCaller`] 便于 mock 测试）。
 
+pub mod blackboard;
 pub mod execute;
+pub use blackboard::{Blackboard, BOARD_PROTOCOL};
 
 pub use execute::{
     execute_multi, execute_multi_with_events, execute_multi_with_progress, ProgressEvent, split_plan_parts, AgentCaller, AgentError,

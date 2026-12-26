@@ -148,7 +148,7 @@ const dataDir = resolve(dunce(process.env.MEMCHAIN_DATA_DIR) || join(here, '..',
 const dbPath = join(dataDir, 'memchain.db');
 const credPath = join(dataDir, 'credentials.json');
 const port = +(process.env.MEMCHAIN_PORT || 17890);
-const VERSION = '0.4.99';
+const VERSION = '0.5.0';
 // 默认工作区：壳传 MEMCHAIN_WORKSPACE=AppData/workspace 并预创建；
 // 无壳直跑时回退应用根 workspace。目录建不出来（被同名文件占、权限、
 // 只读安装目录）时退到数据目录下 workspace 再退用户目录，宁可换个
@@ -1531,7 +1531,7 @@ async function superMultiCompute(b, onEvent = () => {}) {
   const settled = await Promise.allSettled(
     slots.map((slot, i) => { const t0 = Date.now();
       onEvent({ event: 'progress', kind: 'lane-start', agent: `路${i + 1}`, text: `路${i + 1} ${slot} 开始执行` });
-      // 0.4.99 心跳：长路每 15 秒报已用时，不再无声转圈
+      // 0.5.0 心跳：长路每 15 秒报已用时，不再无声转圈
       const hb = setInterval(() => onEvent({ event: 'progress', kind: 'thinking', agent: `路${i + 1}`,
         text: `路${i + 1} 执行中 · 已 ${Math.round((Date.now() - t0) / 1000)}s` }), 15000);
       return superSlotCall(slot, task, b).then(v => { clearInterval(hb);

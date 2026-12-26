@@ -19,7 +19,7 @@ pub const CONVERGED_MARK: &str = "【收敛】";
 
 use memchain_model::{ChatMessage, ChatOptions, ModelError, OpenAiClient, ProviderConfig};
 
-use crate::{plan_multi, MultiMode, Slot};
+use crate::{plan_multi, Blackboard, MultiMode, Slot, BOARD_PROTOCOL};
 
 /// 一步的执行结果（sidecar steps 的 agent/phase/text 口径）。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -419,6 +419,10 @@ pub fn execute_multi_with_events(
                 text: plan_text.clone(),
             }];
             on_step(&steps[0]);
+            let mut board = Blackboard::new(task);
+            board.ingest(&plan_text, "主智能体拆解");
+            for part in split_plan_parts(&plan_text) { board.add_intent(&part, vec![0], "主智能体拆解"); }
+            emit("主智能体", "黑板", "board", board.render());
             let parts = split_plan_parts(&plan_text);
             let results: Vec<Result<StepResult, AgentError>> =
                 std::thread::scope(|scope| {
@@ -438,9 +442,10 @@ pub fn execute_multi_with_events(
                                     .unwrap_or_else(|| task.to_string())
                             };
                             let user = format!(
-                                "总任务：{task}\n\n分工清单（共 {} 份，你是第 {} 份）：\n{plan_text}\n\n你的子任务：{part}\n\n直接执行你的子任务并给出具体产出（有工具就真用工具读文件/解压/写文件/跑命令验证，不要只给方案）。不要做别人的子任务，不要改别人负责的文件；产出里写清做了什么、文件路径、验证结果。",
+                                "总任务：{task}\n\n分工清单（共 {} 份，你是第 {} 份）：\n{plan_text}\n\n你的子任务：{part}\n\n直接执行你的子任务并给出具体产出（有工具就真用工具读文件/解压/写文件/跑命令验证，不要只给方案）。不要做别人的子任务，不要改别人负责的文件；产出里写清做了什么、文件路径、验证结果。{BOARD_PROTOCOL}",
                                 workers.len(),
-                                i + 1
+                                i + 1,
+                                BOARD_PROTOCOL = BOARD_PROTOCOL
                             );
                             let agent = agent.clone();
                             scope.spawn(move || {
@@ -497,9 +502,12 @@ pub fn execute_multi_with_events(
                 return Err(first_err.expect("全部执行失败必有首个错误"));
             }
             for step in &done {
+                board.ingest(&step.text, &step.agent);
                 on_step(step);
             }
+            emit("主智能体", "黑板", "board", board.render());
             steps.extend(done.iter().cloned());
+            steps.push(StepResult { agent: "黑板".to_string(), phase: "fact-intent".to_string(), text: board.render() });
             let joined = done
                 .iter()
                 .map(|d| format!("【{} 的产出】\n{}", d.agent, d.text))
@@ -509,8 +517,8 @@ pub fn execute_multi_with_events(
                 main,
                 "主智能体",
                 "合并校验",
-                "你是主智能体，合并各智能体并行执行的产出，给出最终交付：逐份核对产出是否真完成子任务（有工具就抽查文件/结果），缺失或失败的子任务如实说明并尽量补齐，不要把没做的说成做了。",
-                &format!("任务：{task}\n\n分工清单：\n{plan_text}\n\n{joined}"),
+                "你是主智能体，按黑板裁决：只采纳存活意图与已确认事实，已淘汰意图不得复活，矛盾以实测事实为准；合并各产出给出最终交付，缺失如实说明。",
+                &format!("任务：{task}\n\n{}\n分工清单：\n{plan_text}\n\n{joined}", board.render()),
             )?;
             Ok(MultiOutcome {
                 mode,
@@ -979,7 +987,7 @@ mod tests {
             if system.contains("拆成") {
                 assert!(system.contains("恰好 3 个"), "{system}");
                 Ok("子任务甲\n子任务乙\n子任务丙".into())
-            } else if system.contains("合并各智能体") {
+            } else if system.contains("按黑板裁决") {
                 Ok(format!("合并交付[{user}]"))
             } else {
                 assert!(system.contains("并行执行智能体"), "{system}");
@@ -998,9 +1006,10 @@ mod tests {
         .unwrap();
         let elapsed = start.elapsed();
         assert_eq!(out.mode, MultiMode::Execute);
-        assert_eq!(out.steps.len(), 4, "{:?}", out.steps);
+        assert_eq!(out.steps.len(), 5, "{:?}", out.steps);
         assert_eq!(out.steps[0].phase, "拆解");
-        assert!(out.steps[1..].iter().all(|s| s.phase == "并行执行"));
+        assert!(out.steps[1..4].iter().all(|s| s.phase == "并行执行"));
+        assert_eq!(out.steps[4].phase, "fact-intent");
         // 主智能体自己也领一份并行执行，不只是拆解汇总
         assert_eq!(out.steps[1].agent, "主智能体");
         assert_eq!(out.steps[1].text, "main产出");
