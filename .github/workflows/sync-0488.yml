@@ -7,7 +7,7 @@ permissions:
   contents: write
 jobs:
   sync:
-    runs-on: ubuntu-latest
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
         with:
@@ -18,7 +18,7 @@ jobs:
           set -euo pipefail
           CUR=$(grep -o '"version": "[0-9.]*"' src-tauri/tauri.conf.json | head -1 | grep -o '[0-9.]*')
           echo "remote version: $CUR"
-          if [ "$(printf '%s\n%s\n' "0.4.88" "$CUR" | sort -V | tail -1)" != "0.4.88" ]; then echo "remote higher than 0.4.88, abort"; exit 1; fi
+          python3 -c "import sys; c=tuple(map(int,'$CUR'.split('.'))); sys.exit(0 if c<=(0,4,88) else 1)" || { echo "remote higher than 0.4.88, abort"; exit 1; }
           git fetch origin tmp-0.4.88
           git checkout origin/tmp-0.4.88 -- memchain-repo.zip
           rm -rf /tmp/unpack && mkdir -p /tmp/unpack
