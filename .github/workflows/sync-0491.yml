@@ -1,0 +1,50 @@
+name: Sync 0.4.91
+on:
+  push:
+    branches: [tmp-0.4.91]
+    paths: ['.github/workflows/sync-0491.yml']
+permissions:
+  contents: write
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          path: repo
+          fetch-depth: 0
+      - uses: actions/checkout@v4
+        with:
+          ref: tmp-0.4.91
+          path: tmp-src
+      - name: Guard and sync
+        working-directory: repo
+        run: |
+          set -e
+          python3 - <<'PY'
+          import json
+          cur=json.load(open('package.json'))['version']
+          def t(v): return tuple(int(x) for x in v.split('.'))
+          print('remote main version',cur)
+          assert t(cur) <= t('0.4.91'), 'remote higher than 0.4.91, stop'
+          PY
+          if git rev-parse v0.4.91 >/dev/null 2>&1; then echo 'tag v0.4.91 already exists'; exit 1; fi
+          mkdir -p /tmp/unzip && unzip -q ../tmp-src/memchain-repo-0.4.91.zip -d /tmp/unzip
+          ls /tmp/unzip
+          test -d /tmp/unzip/memchain
+          python3 - <<'PY'
+          import json
+          v=json.load(open('/tmp/unzip/memchain/package.json'))['version']
+          print('zip version',v)
+          assert v=='0.4.91', v
+          PY
+          rsync -a --delete --exclude=.git --exclude=memchain-repo-0.4.91.zip /tmp/unzip/memchain/ ./
+          rm -f .github/workflows/sync-0491.yml
+          git config user.name zhangxuelin-91
+          git config user.email zhangxuelin-91@users.noreply.github.com
+          git add -A
+          git status --short | head -100
+          git commit -m '0.4.91 去CTF开关自动判定'
+          git tag v0.4.91
+          git push origin main v0.4.91
