@@ -1,8 +1,8 @@
 {
-  "version": "0.4.65",
-  "packageUrl": "package-0.4.65.json",
-  "sha256": "54b01ba367ed76a09c05d97500ee7847e275bc049d6e08405c8986843e4250b6",
-  "notes": "去边框/抽屉避圆点/菜单行呼吸",
+  "version": "0.4.67",
+  "packageUrl": "package-0.4.67.json",
+  "sha256": "b327b73de3a0096af5be35fc9d4949aaefd50b53e9c55074ded88be9f0ae6e0f",
+  "notes": "白天光束暖阳金对比色/控制台右侧deco改主页右栏同风格",
   "installer": {
     "version": "0.4.63",
     "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.4.63/MemChain_0.4.63_x64-setup.exe",

@@ -47,8 +47,8 @@ ok('在线包标题不重复', new Set(titles).size === titles.length);
 ok('静态扩充包 F 存在', existsSync(new URL('../crates/memchain-knowledge/src/entries_f.rs', import.meta.url)));
 const composer = read('app/src/components/Composer.tsx');
 const composerCss = read('app/src/styles/composer.css');
-ok('昼色光束冰蓝', glass.includes('html:not([data-theme="dark"]) .nav-beam{')
-  && glass.includes('rgba(94,162,255,.42)'));
+ok('昼色光束暖阳金(0.4.67 Avery 改令)', glass.includes('html:not([data-theme="dark"]) .nav-beam{')
+  && glass.includes('rgba(255,186,84,.50)'));
 ok('夜色光束白光保留', glass.includes('html[data-theme="dark"] .nav-beam{'));
 ok('昼色吸附冰蓝', glass.includes('rgba(160,205,255,.55)'));
 ok('推理五档', ['minimal','low','medium','high','xhigh'].every((x)=>composer.includes(`id: '${x}'`)));

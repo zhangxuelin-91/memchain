@@ -214,13 +214,20 @@ const MIME: Record<ExportFormat, string> = {
   docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
 };
 
+/** 生成真文件字节（落盘进右栏「文件」与浏览器下载共用同一真源） */
+export function buildExportFile(
+  baseName: string, sections: ExportSection[], format: ExportFormat,
+): { filename: string; bytes: Uint8Array } {
+  const filename = sanitizeFilename(`${baseName}.${format}`);
+  const content = buildExportContent(baseName, sections, format);
+  return { filename, bytes: buildDeliverBytes(filename, content) };
+}
+
 /** 生成真文件并下载，返回实际文件名 */
 export function downloadExport(
   baseName: string, sections: ExportSection[], format: ExportFormat,
 ): string {
-  const filename = sanitizeFilename(`${baseName}.${format}`);
-  const content = buildExportContent(baseName, sections, format);
-  const bytes = buildDeliverBytes(filename, content);
+  const { filename, bytes } = buildExportFile(baseName, sections, format);
   downloadBlob(new Blob([bytes as BlobPart], { type: MIME[format] }), filename);
   return filename;
 }

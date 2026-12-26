@@ -27,7 +27,7 @@
 #approvalBar p{font-size:13px;color:var(--muted);margin:7px 0 13px;line-height:1.7}
 .appr-btns{display:flex;gap:9px;flex-wrap:wrap}
 .appr-btns button{padding:10px 17px;border-radius:11px;font-weight:750;font-size:13px;border:1px solid transparent}
-.appr-btns .allow{background:linear-gradient(180deg,rgba(94,162,255,.88),rgba(10,132,255,.82))!important;color:#fff!important;border-color:rgba(125,180,255,.55)!important}
+.appr-btns .allow{background:linear-gradient(180deg,rgba(64,140,255,.95),rgba(0,102,204,.95))!important;color:#fff!important;border-color:rgba(125,180,255,.55)!important}
 @media (max-width:720px){
   #stream,.composer,.ctxbar{padding-left:14px;padding-right:14px}
 }

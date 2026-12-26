@@ -324,7 +324,7 @@ html[data-theme="dark"] header{background:radial-gradient(120% 100% at 50% -30%,
   box-shadow:inset 0 1px 0 var(--glass-hi);transition:border-color .15s,background .15s}
 .mc-select:hover:not(:disabled){background:var(--glass-strong)}
 .mc-select.open{border-color:color-mix(in srgb,var(--ink) 45%,transparent)}
-.mc-select:disabled{opacity:.45;cursor:not-allowed}
+.mc-select:disabled{opacity:.62;cursor:not-allowed}
 .mc-select-label{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .mc-select-chev{flex:none;color:var(--muted);transition:transform .18s}
 .mc-select.open .mc-select-chev{transform:rotate(180deg)}
@@ -350,7 +350,7 @@ html[data-theme="dark"] header{background:radial-gradient(120% 100% at 50% -30%,
 .mc-opt.active{background:color-mix(in srgb,var(--ink) 8%,transparent)}
 .mc-opt.sel{background:var(--ink);color:var(--on-accent);font-weight:650}
 .mc-opt.sel.active{background:var(--ink)}
-.mc-opt:disabled{opacity:.4;cursor:not-allowed}
+.mc-opt:disabled{opacity:.58;cursor:not-allowed}
 .mc-opt-empty{padding:10px 11px;font-size:13px;color:var(--muted)}
 
 /* 0.3.82 全量审计修复 */
@@ -2832,22 +2832,28 @@ html[data-theme="dark"] .nav-beam{
 html[data-theme="dark"] .nav-beam::before{
   box-shadow:0 0 9px 3px rgba(255,255,255,.65),
     0 0 22px 6px rgba(190,216,255,.40)}
-/* 浅色：光锥降 alpha 防洗字，亮条加灰描边在浅底立得住 */
+/* 浅色暖阳金光束（0.4.67 Avery 截图 image-4473a6e3：昼色
+ * 冰蓝光锥照在选中蓝面上同色糊成一片、无光影对比）。选中面
+ * 是冰蓝，光源改暖阳金/琥珀——蓝与橙黄近互补，冷暖拉开；
+ * 锥芯暖白（照亮处更亮发白）、两侧琥珀渐隐、纵向口部最亮
+ * 向下羽化，明暗渐变出体积感。亮条金芯+琥珀辉光在蓝面上
+ * 立得住。吸附柔光与推理滑杆昼色仍冰蓝（选中系统本色），
+ * 暖光只作光源，与蓝面冷暖协调不打架。alpha 克制不洗字。 */
 html:not([data-theme="dark"]) .nav-beam{
   background:
-    linear-gradient(90deg,transparent 0%,rgba(125,180,255,.12) 22%,
-      rgba(125,180,255,.38) 50%,rgba(125,180,255,.12) 78%,transparent 100%),
-    linear-gradient(180deg,rgba(94,162,255,.42) 0%,
-      rgba(125,180,255,.22) 36%,rgba(160,205,255,.08) 70%,
+    linear-gradient(90deg,transparent 0%,rgba(255,170,60,.16) 22%,
+      rgba(255,240,205,.52) 50%,rgba(255,170,60,.16) 78%,transparent 100%),
+    linear-gradient(180deg,rgba(255,186,84,.50) 0%,
+      rgba(255,205,120,.28) 36%,rgba(255,226,170,.10) 70%,
       transparent 100%);
 }
 html:not([data-theme="dark"]) .nav-beam::before{
-  background:linear-gradient(90deg,#7db4ff,#2f7bff,#7db4ff);
-  box-shadow:0 0 10px 3px rgba(47,123,255,.45),
-    0 4px 16px 4px rgba(125,180,255,.35)}
+  background:linear-gradient(90deg,#ffd98a,#ff9f2e,#ffd98a);
+  box-shadow:0 0 10px 3px rgba(255,159,46,.50),
+    0 4px 16px 4px rgba(255,190,90,.40)}
 html:not([data-theme="dark"]) .nav-beam::after{
   background:radial-gradient(ellipse at 50% 0%,
-    rgba(125,180,255,.50),transparent 72%)}
+    rgba(255,214,140,.60),transparent 72%)}
 /* 左侧 deco 光束从右往左照（Avery 0.4.64）：光源亮条在选中
  * 项右缘竖排，光锥向左张开罩住图标，不再往下照。几何由
  * App 给 beam-left 类并加宽 16px，超出 rail 不裁。 */
@@ -2873,18 +2879,19 @@ html[data-theme="dark"] .nav-beam.beam-left{
     linear-gradient(270deg,rgba(255,255,255,.40) 0%,
       rgba(205,226,255,.22) 34%,rgba(180,212,255,.09) 68%,
       transparent 100%)}
+/* 左侧 deco 横光昼色同步暖阳金（0.4.67 同上口径） */
 html:not([data-theme="dark"]) .nav-beam.beam-left{
   background:
-    linear-gradient(0deg,transparent 0%,rgba(125,180,255,.12) 22%,
-      rgba(125,180,255,.38) 50%,rgba(125,180,255,.12) 78%,transparent 100%),
-    linear-gradient(270deg,rgba(94,162,255,.42) 0%,
-      rgba(125,180,255,.22) 36%,rgba(160,205,255,.08) 70%,
+    linear-gradient(0deg,transparent 0%,rgba(255,170,60,.16) 22%,
+      rgba(255,240,205,.52) 50%,rgba(255,170,60,.16) 78%,transparent 100%),
+    linear-gradient(270deg,rgba(255,186,84,.50) 0%,
+      rgba(255,205,120,.28) 36%,rgba(255,226,170,.10) 70%,
       transparent 100%)}
 html:not([data-theme="dark"]) .nav-beam.beam-left::before{
-  background:linear-gradient(180deg,#7db4ff,#2f7bff,#7db4ff)}
+  background:linear-gradient(180deg,#ffd98a,#ff9f2e,#ffd98a)}
 html:not([data-theme="dark"]) .nav-beam.beam-left::after{
   background:radial-gradient(ellipse at 100% 50%,
-    rgba(125,180,255,.50),transparent 72%)}
+    rgba(255,214,140,.60),transparent 72%)}
 /* 未选中导航项灰色（参考图口径）：只压导航类容器内按钮，
  * 选中项保持 ink 全亮被光锥照亮；hover 恢复半亮 */
 .rail-bar .rail-btn:not(.active),#rightTabs button:not(.sel),
@@ -2929,7 +2936,9 @@ html:not([data-theme="dark"]) .nav-beam.beam-left::after{
 .task-item:hover,.traj-row:hover,.multi-agent:hover,
 .plug-add-menu button:hover,.mc-cancel:hover,.model-btn:hover,.plug-add:hover,.plug-add-chev:hover,.team-ready-btn:hover,.team-god-winbtns button:hover,.team-god-layouts button:hover,.team-god-sesslist button:hover,.team-drawer-tabs button:hover,.domain-card:hover,.provider-card:hover,.acct-card:hover,.balance-card:hover,.kb-card:hover,.free-card:hover,.mirror-card:hover,.stat:hover,.detail-card:hover,.hint-item:hover,.mk-item:hover,.log-item:hover,.member:hover,.team-drawer-row:hover,.tool-card:hover,.plan-card:hover,.multi-node:hover,.v39-row:hover,.turn-item:hover,.cat-chip:hover,.dsh-row:hover,.hub-tabs button:hover,.mp-seg button:hover,.mp-modeseg button:hover,.setnav button:hover,.prov button:hover,.lan button:hover,.crumb button:hover,.deliver-viewer-bar button:hover,.goalbar button:hover,.slash button:hover,.ava-menu button:hover,.team-ctx-menu button:hover,.team-assign-menu button:hover,.rail-btn:hover,.add-card:hover,.invite-code:hover,.appr-btns button:hover,.tabs button:hover,.team-tabs button:hover,.plug-tabs button:hover,#rightTabs button:hover,#sideTabs button:hover,.goalplan-head:hover,.left-panel .new-btn:hover{
   /* 0.4.64 昼色吸附光冰蓝：白光在珍珠白底消失，冰蓝与选中
-   * 蓝 tint/光束/滑杆同源，柔和可见不刺眼；夜色白光保留 */
+   * 蓝 tint/滑杆同源，柔和可见不刺眼；夜色白光保留。
+   * 0.4.67 起导航光束昼色改暖阳金作光源与蓝面冷暖对比，
+   * 吸附光仍冰蓝（指针柔光非光源），两者不打架。 */
   background-image:radial-gradient(190px 130px at var(--glow-x,50%) var(--glow-y,50%),
     rgba(160,205,255,.55),rgba(160,205,255,.20) 46%,transparent 72%)!important;
   border-color:rgba(47,123,255,.45)!important;
@@ -3077,7 +3086,7 @@ header,.ctxbar,.composer .box,.composer-box,#right,#rightTabs,
 #tabMemory .right-scroll{padding-bottom:176px}
 #tabMemory .graph-composer{position:absolute!important;left:10px;right:10px;
   bottom:10px;margin-top:0;z-index:8;border-radius:20px}
-#graphSide .side-page:not(.side-page-detail){padding-bottom:176px}
+#graphSide .side-page:not(.side-page-detail){padding-bottom:24px}
 .side-page-detail .graph-composer{position:static;flex:none;z-index:8}
 #tabMemory .graph-composer,.side-page .graph-composer,.graph-composer{
   background-image:none!important;
@@ -3096,9 +3105,14 @@ html[data-theme="dark"] .graph-composer{
   border:none!important;
   box-shadow:none!important}
 .graph-composer .gc-label{font-size:11.5px;font-weight:650;
-  letter-spacing:0;color:var(--muted);line-height:1.45}
+  letter-spacing:0;color:var(--ink2);line-height:1.45}
 .graph-composer input,.graph-composer select,
 .graph-composer .mc-select{
+  /* 0.4.66 Avery 截图 image-7c3c4b2c：下拉白字压浅面。根源是
+   * 下方提交钮 .graph-composer button 的 color:#fff!important
+   * 误伤同为 button 的 McSelect（其底面被本规则提成浅色）。
+   * 修：提交钮规则收窄为直属 >button，下拉/输入字色恒 ink。 */
+  color:var(--ink)!important;
   -webkit-backdrop-filter:none!important;backdrop-filter:none!important;
   background:rgba(255,255,255,.34)!important;
   border:1px solid var(--glass-line)!important;border-radius:12px;
@@ -3110,7 +3124,7 @@ html[data-theme="dark"] .graph-composer .mc-select{
   background:rgba(255,255,255,.05)!important;
   border-color:rgba(255,255,255,.12)!important;
   box-shadow:none!important}
-.graph-composer button{border-radius:12px;
+.graph-composer>button{border-radius:12px;
   background:rgba(0,102,230,.92)!important;color:#fff!important;
   border:1px solid rgba(10,132,255,.5);box-shadow:none}
 .graph-composer .mc-select:focus-visible{

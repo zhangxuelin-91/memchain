@@ -17,7 +17,7 @@ import { copyText } from '../lib/ui';
 import { speakText, stopSpeaking } from '../lib/tts';
 import {
   downloadExport, loadOverlays, makeQuote, messageKey,
-  type ExportFormat, type QuoteItem,
+  type ExportFormat, type ExportSection, type QuoteItem,
 } from '../lib/messageTools';
 
 // 图片附件回读缓存：同一路径只读一次（刷新/切会话不重复拉）
@@ -668,11 +668,16 @@ export interface ChatViewProps {
   /** 选区「存记忆」：真建记忆节点 */
   onSaveMemory?: (text: string) => void;
   onNotice?: (text: string) => void;
+  /** 多选创建文档：App 层真落盘进工作区并出交付卡（右栏文件同源）；
+   *  未提供时回退浏览器下载 */
+  onExportDocument?: (
+    name: string, sections: ExportSection[], format: ExportFormat,
+  ) => Promise<string>;
   /** 朗读设置（右上开关/设置→通用同源） */
   tts?: { enabled: boolean; voice: string; rate: number; pitch: number };
 }
 
-export default function ChatView({ messages, sessionId = null, sessionTitle = '当前对话', consoleOpen = false, favoriteKeys, onToggleFavorite, onFavoriteMany, onEditAssistant, jumpRequest, busy, ctx, typing = false, onMessageAction, onAsk, onQuote, onQuoteMany, onExplain, onSaveMemory, onNotice, tts }: ChatViewProps) {
+export default function ChatView({ messages, sessionId = null, sessionTitle = '当前对话', consoleOpen = false, favoriteKeys, onToggleFavorite, onFavoriteMany, onEditAssistant, jumpRequest, busy, ctx, typing = false, onMessageAction, onAsk, onQuote, onQuoteMany, onExplain, onSaveMemory, onNotice, onExportDocument, tts }: ChatViewProps) {
   const pct = (v: number) => `${Math.max(0, Math.min(1, v)) * 100}%`;
   // SLC 光束 Portal 到 body 固定层（0.4.24）：光束向左拖尾伸出
   // SLC 卡片是设计本意，但在中栏层叠里会被左栏 deco 盖住/切掉
@@ -918,6 +923,12 @@ export default function ChatView({ messages, sessionId = null, sessionTitle = '�
     onNotice?.('已进入多选：点选或按住拖过气泡批量选，底部操作条打包/导出/引用/收藏');
   };
   const exitMulti = () => { setMultiMode(false); setMultiSel(new Set()); };
+  // Avery 0.4.66 bug：取消全部选中后悬浮操作条还留着。选中数
+  // 归零（取消全选/逐个取消/拖选取消）即退出多选，操作条随
+  // multiMode 一起消失，状态单一真源不残留。
+  useEffect(() => {
+    if (multiMode && multiSel.size === 0) setMultiMode(false);
+  }, [multiMode, multiSel]);
   const toggleMulti = (idx: number, value?: boolean) => {
     setMultiSel((prev) => {
       const next = new Set(prev);
@@ -926,19 +937,25 @@ export default function ChatView({ messages, sessionId = null, sessionTitle = '�
       return next;
     });
   };
-  const exportSelected = (format: ExportFormat, pack = false) => {
+  const exportSelected = async (format: ExportFormat, pack = false) => {
     const idxs = [...multiSel].sort((a, b) => a - b);
     if (!idxs.length) { onNotice?.('先选至少一条消息再导出'); return; }
     const name = pack
       ? `${sessionTitle}-会话打包` : `${sessionTitle}-所选${idxs.length}条`;
+    const sections = [{
+      title: sessionTitle, depth: 0,
+      messages: idxs.map((i) => messages[i]).filter(Boolean),
+    }];
     try {
-      const file = downloadExport(name, [{
-        title: sessionTitle, depth: 0,
-        messages: idxs.map((i) => messages[i]).filter(Boolean),
-      }], format);
-      onNotice?.(`已生成真文件 ${file}（${idxs.length} 条）`);
+      // Avery 0.4.66：创建的文档存进右侧 deco「文件」——App 层
+      // 真落盘工作区+交付标记，右栏文件/底部交付条同源可见可预览
+      const file = onExportDocument
+        ? await onExportDocument(name, sections, format)
+        : downloadExport(name, sections, format);
+      onNotice?.(`已创建文档 ${file}（${idxs.length} 条，右侧「文件」里可预览）`);
+      exitMulti();
     } catch (e) {
-      onNotice?.(`导出失败：${e instanceof Error ? e.message : String(e)}`);
+      onNotice?.(`创建文档失败：${e instanceof Error ? e.message : String(e)}`);
     }
   };
   const bubblePointer = (idx: number) => ({
@@ -1262,6 +1279,11 @@ export default function ChatView({ messages, sessionId = null, sessionTitle = '�
               multiSel.size === all.length ? [] : all));
           }}>{multiSel.size === messages.filter((m) => m.text.trim()).length
             ? '取消全选' : '全选'}</button>
+          <button type="button" onClick={() => {
+            const all = messages.map((m, i) => (m.text.trim() ? i : -1))
+              .filter((i) => i >= 0);
+            setMultiSel(new Set(all.filter((i) => !multiSel.has(i))));
+          }}>反选</button>
           <button type="button" onClick={exitMulti}>取消多选</button>
         </div>
       )}

@@ -40,7 +40,7 @@ ok('容器 overflow visible 不裁光束',
   glass.includes('#sideTabs,.team-drawer-tabs{position:relative;overflow:visible}'));
 ok('rightTabs 原 overflow hidden 已改', !glass.includes('#rightTabs{position:relative;overflow:hidden'));
 ok('plug-nav 顶部留光束位', glass.includes('gap:10px;margin:8px 0 18px'));
-ok('sideTabs 顶部留光束位', consoleCss.includes('#sideTabs{display:flex;border-bottom:1px solid var(--line);flex:none;padding-top:8px}'));
+ok('sideTabs 玻璃药丸槽留光束位', consoleCss.includes('margin:12px 14px 6px;padding:4px;border-radius:16px;'));
 ok('reduced-motion 关滑动', glass.includes('@media (prefers-reduced-motion:reduce){\n  .nav-beam{transition:opacity .01s linear}}'));
 ok('选中蓝 tint 本体保留', glass.includes('.tabs button.sel,#rightTabs button.sel,.team-tabs button.on'));
 

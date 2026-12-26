@@ -6,6 +6,10 @@
 *{margin:0;padding:0;box-sizing:border-box;-webkit-tap-highlight-color:transparent}
 html,body,#root{height:100%}
 button{font:inherit;color:inherit;background:none;border:none;cursor:pointer}
+/* 0.4.66 对比度：输入/文本域字色恒 ink（防容器白字规则误伤），
+ * 占位符用 muted 且不叠浏览器默认半透明，昼夜都可读 */
+input,textarea,select{color:var(--ink)}
+input::placeholder,textarea::placeholder{color:var(--muted);opacity:1}
 /* 滚动条（黑白，随主题反转）：平时极细淡线，鼠标移到滚动区域时
  * 加宽变深，压到滑块本身纯黑/纯白；滚动中（.is-scrolling，停滚
  * 约 0.9s 后由 ChatView/Sidebar 摘掉）与键盘聚焦时同样短暂显示。

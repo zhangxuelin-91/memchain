@@ -35,9 +35,10 @@ import Splash from './components/Splash';
 import VoiceSettings from './components/VoiceSettings';
 import { speakText, stopSpeaking } from './lib/tts';
 import {
-  applyOverlays, composeWithQuotes, downloadExport, EXPORT_FORMATS,
-  loadFavorites, makeQuote, messageKey, saveFavorites, saveOverlay,
-  type ExportFormat, type FavoriteItem, type QuoteItem,
+  applyOverlays, buildExportFile, composeWithQuotes, downloadExport,
+  EXPORT_FORMATS, loadFavorites, makeQuote, messageKey, saveFavorites,
+  saveOverlay, type ExportFormat, type ExportSection,
+  type FavoriteItem, type QuoteItem,
 } from './lib/messageTools';
 import { domainName, roleById } from './lib/domains';
 import memchainIcon from './assets/memchain-icon.png';
@@ -599,6 +600,42 @@ export default function App() {
       }
     })();
   };
+  /** 创建文档真落盘（Avery 0.4.66）：写进本对话工作路径，
+   *  再落一条交付标记消息——右栏 deco「文件」与底部交付条
+   *  同源提取，立即可见可预览，刷新还在。落盘失败抛错明说，
+   *  不出假卡；无工作路径/未连服务时回退浏览器下载并明说。 */
+  const exportDocumentToFiles = async (
+    name: string, sections: ExportSection[], format: ExportFormat,
+    sess = session,
+  ): Promise<string> => {
+    const { filename, bytes } = buildExportFile(name, sections, format);
+    const dir = sess?.workPath || s.health?.workspace || '';
+    if (!sess || !dir || s.conn !== 'online') {
+      downloadExport(name, sections, format);
+      s.showNotice('本地服务/工作路径未就绪，已改为浏览器下载，未存进右侧「文件」');
+      return filename;
+    }
+    let b64 = '';
+    for (let i = 0; i < bytes.length; i += 0x8000) {
+      b64 += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+    }
+    const path = `${dir.replace(/[\\/]+$/, '')}/${filename}`;
+    await api.writeFileBase64(path, btoa(b64));
+    const total = sections.reduce((n, x) => n + x.messages.length, 0);
+    const marker = `已创建文档（${total} 条消息）\n[[交付文件|${encodeURIComponent(filename)}|${encodeURIComponent('多选/对话创建的文档')}|${encodeURIComponent(path)}]]`;
+    await api.postMessage(sess.id, 'assistant', marker);
+    useAppStore.setState((st) => ({
+      sessions: st.sessions.map((x) => (x.id === sess.id
+        ? {
+          ...x, updated: Date.now(),
+          messages: [...x.messages, {
+            role: 'assistant' as const, text: marker, created: Date.now(),
+          }],
+        }
+        : x)),
+    }));
+    return filename;
+  };
   /** 整对话导出：逐会话拉消息（未加载走 listMessages），层级标题拼装 */
   const exportConversation = async (
     rootId: string, includeChildren: boolean, format: ExportFormat,
@@ -641,9 +678,9 @@ export default function App() {
       }
       const base = includeChildren && ordered.length > 1
         ? `${root.title}-含子对话` : root.title;
-      const file = downloadExport(base, sections, format);
+      const file = await exportDocumentToFiles(base, sections, format, root);
       setExportDlg(null);
-      s.showNotice(`已创建文档 ${file}（${ordered.length} 个对话 · ${total} 条消息）`);
+      s.showNotice(`已创建文档 ${file}（${ordered.length} 个对话 · ${total} 条消息，右侧「文件」可预览）`);
     } catch (e) {
       s.showNotice(`导出失败：${e instanceof Error ? e.message : String(e)}`);
     } finally { setExportBusy(false); }
@@ -1598,6 +1635,8 @@ export default function App() {
               });
             }}
             onNotice={s.showNotice}
+            onExportDocument={(name, sections, format) =>
+              exportDocumentToFiles(name, sections, format)}
             tts={{
               enabled: s.prefs.readAloud, voice: s.prefs.ttsVoice,
               rate: s.prefs.ttsRate, pitch: s.prefs.ttsPitch,
