@@ -1,0 +1,41 @@
+name: Sync 0.4.92
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: tmp-0.4.92
+          fetch-depth: 0
+      - name: Sync zip to main and tag
+        run: |
+          set -euo pipefail
+          git fetch origin main --tags
+          git checkout -B main origin/main
+          CURRENT=$(python3 -c "import json;print(json.load(open('package.json'))['version'])")
+          echo "remote main version: $CURRENT"
+          if [ "$(printf '%s\n%s\n' "$CURRENT" "0.4.92" | sort -V | tail -n1)" != "0.4.92" ]; then echo "remote higher than 0.4.92, stop"; exit 1; fi
+          if git rev-parse "v0.4.92" >/dev/null 2>&1; then echo "tag v0.4.92 already exists"; exit 1; fi
+          git checkout origin/tmp-0.4.92 -- memchain-repo-0.4.92.zip
+          rm -rf /tmp/extract && mkdir -p /tmp/extract
+          unzip -q memchain-repo-0.4.92.zip -d /tmp/extract
+          SRC=/tmp/extract/memchain
+          test -d "$SRC"
+          NEW=$(python3 -c "import json;print(json.load(open('/tmp/extract/memchain/package.json'))['version'])")
+          echo "zip version: $NEW"
+          test "$NEW" = "0.4.92"
+          rm -f memchain-repo-0.4.92.zip
+          rsync -a --delete --exclude .git "$SRC/" ./
+          git config user.name "zhangxuelin-91"
+          git config user.email "zhangxuelin-91@users.noreply.github.com"
+          git add -A
+          git status --short
+          git diff --cached --stat
+          git commit -m "0.4.92 附件协同接管"
+          git tag v0.4.92
+          git push origin main
+          git push origin v0.4.92
