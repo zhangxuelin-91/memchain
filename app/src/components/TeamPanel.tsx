@@ -248,8 +248,8 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
   const [godZoom, setGodZoom] = useState(1);
   const [godFocus, setGodFocus] = useState('');
   const [godSess, setGodSess] = useState<Record<string, string>>({});
-  // 0.4.73 分类内容坐中间窗口整页（Avery：点 deco 不要
-  // 右边弹窗敷衍）；teamDrawer 只是分类页状态，不再是抽屉
+  // 协作抽屉：分派/任务/聊天/房间/好友/资料/镜像/动态都收
+  // 进抽屉（主页按钮/右击/上帝窗入口），协作信息页只留表格
   const [teamDrawer, setTeamDrawer] = useState<
     'assign' | 'tasks' | 'chat' | 'room' | 'friends'
     | 'profile' | 'mirror' | 'flow' | null>(null);
@@ -275,10 +275,6 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
   const [friendTab, setFriendTab] = useState<'friends' | 'requests' | 'dm'>(
     'friends');
   const [dmPeerId, setDmPeerId] = useState('');
-  // 0.4.73 微信式聊天：chatPeer='' 队伍群聊，否则好友私信；
-  // profilePeer 好友资料卡（备注/在线/邀请）
-  const [chatPeer, setChatPeer] = useState('');
-  const [profilePeer, setProfilePeer] = useState('');
   const [dmText, setDmText] = useState('');
   const [dmList, setDmList] = useState<api.TeamFriendState['dms']>([]);
   const [friendState, setFriendState] = useState<api.TeamFriendState | null>(
@@ -476,12 +472,6 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
   };
   const [announceText, setAnnounceText] = useState('');
   const [existingChildId, setExistingChildId] = useState('');
-  // 0.4.72 Avery：分配对话层级树选择（父子孙展开勾选，
-  // 不平铺下拉）；pick=树上选中行，映射到 parent/existing
-  const [assignPickId, setAssignPickId] = useState('');
-  const [assignSearch, setAssignSearch] = useState('');
-  const [assignCollapsed, setAssignCollapsed] = useState<Set<string>>(
-    () => new Set());
   const [nowTick, setNowTick] = useState(Date.now());
   const [openMirrorId, setOpenMirrorId] = useState<string | null>(null);
   const [openMemberSnap, setOpenMemberSnap] = useState<string | null>(null);
@@ -1400,8 +1390,7 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
                   onAction: () => {
                     useAppStore.getState().setPanel('team');
                     setFriendTab('requests');
-                    if (useAppStore.getState().team) setTeamDrawer('friends');
-                    else setFriendPanelOpen(true);
+                    setFriendPanelOpen(true);
                   },
                 });
             }
@@ -1423,9 +1412,7 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
                     useAppStore.getState().setPanel('team');
                     setDmPeerId(pid);
                     setFriendTab('dm');
-                    if (useAppStore.getState().team) {
-                      setChatPeer(pid); setTeamDrawer('chat');
-                    } else setFriendPanelOpen(true);
+                    setFriendPanelOpen(true);
                   },
                 });
             }
@@ -2134,13 +2121,7 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
   const openDm = (peerId: string) => {
     setDmPeerId(peerId);
     setFriendTab('dm');
-    // 房内私信坐中间聊天页（微信式左列表右聊天），大厅才用面板
-    if (s.team) {
-      setChatPeer(peerId);
-      setTeamDrawer('chat');
-      setFriendPanelOpen(false);
-      setAddDrawerOpen(false);
-    } else setFriendPanelOpen(true);
+    setFriendPanelOpen(true);
     void (async () => {
       await refreshFriendState(peerId);
       try { await api.teamFriendDmRead(peerId); } catch { /* 下轮轮询再清 */ }
@@ -2170,7 +2151,7 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
   };
   // 私信窗口打开时 3 秒刷新线程并清未读（对方回复实时可见）
   useEffect(() => {
-    if ((!friendPanelOpen && teamDrawer !== 'chat') || !dmPeerId) return;
+    if (!friendPanelOpen || friendTab !== 'dm' || !dmPeerId) return;
     const tick = () => {
       void refreshFriendState(dmPeerId).then(() => {
         void api.teamFriendDmRead(dmPeerId).catch(() => { /* 下轮再清 */ });
@@ -2181,7 +2162,7 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
     return () => clearInterval(iv);
     // refreshFriendState 只用 setState/ref
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [friendPanelOpen, friendTab, dmPeerId, teamDrawer]);
+  }, [friendPanelOpen, friendTab, dmPeerId]);
   /** 房间成员加好友：地址解析——队长目标用队长机地址，
    * 其他成员用附近发现唯一同名 peer；解析不到明说，不猜。 */
   const addMemberFriend = (memberId: string) => {
@@ -2232,6 +2213,8 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
     { enabled: friendPanelOpen, capture: true });
   useEscape(() => setSkillEdit(null),
     { enabled: !!skillEdit, capture: true });
+  useEscape(() => setTeamDrawer(null),
+    { enabled: !!teamDrawer, capture: true });
   useEscape(() => setModelEdit(null),
     { enabled: !!modelEdit, capture: true });
 
@@ -2246,7 +2229,7 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
     s.showNotice(v ? `备注已设为「${v}」（只存本机）` : '备注已清除');
   };
 
-  /** 菜单「指派分配对话」：预选队员、开中间分派页
+  /** 菜单「指派分配对话」：预选队员、开协作抽屉分派页
    * 聚焦任务输入。队员继承子对话内容、用自己的模型做。 */
   const gotoAssign = (id: string) => {
     setAssignee(id);
@@ -3665,8 +3648,7 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
         onClick={() => {
           setFriendTab((friendState?.requestsIn.length ?? 0) > 0
             ? 'requests' : 'friends');
-          if (s.team) setTeamDrawer('friends');
-          else setFriendPanelOpen(true);
+          setFriendPanelOpen(true);
           void refreshFriendState();
         }}>
         好友
@@ -4069,8 +4051,8 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
             setModelEdit({ memberId: ctxTarget, manual: '' });
             setCtxMenu(null);
           }}>
-            分配模型
-            <small>选你自己的模型给他中转用，或选他本机的</small>
+            为他选模型
+            <small>从他上报的可用模型里选，本地有才切换</small>
           </button>
         )}
         {ctxIsCaptain && ctxTarget !== CAPTAIN_ID && (
@@ -4229,8 +4211,8 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
           aria-label="为队友选模型"
           onClick={(e) => e.stopPropagation()}>
           <div className="team-drawer-head">
-            <b>为 {nameOf(modelEdit.memberId)} 分配模型</b>
-            <span>你的模型中转给他用，或选他本机的</span>
+            <b>为 {nameOf(modelEdit.memberId)} 选模型</b>
+            <span>对方本地有这个模型会自动切换</span>
             <button className="chip-btn"
               onClick={() => setModelEdit(null)}>关闭</button>
           </div>
@@ -4617,124 +4599,6 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
         </div>
       )}
     </>, document.body);
-  // 0.4.72 分配对话层级树：缩进+展开折叠+子对话数+
-  // 搜索保留祖先路径；选中子对话默认分这个对话，可切
-  // 「在其下新建子对话」，选中根对话在其下新建。
-  const renderAssignTree = () => {
-    const live = s.sessions.filter((x) => !x.archived);
-    const byId = new Map(live.map((x) => [x.id, x]));
-    const kids = new Map<string, typeof live>();
-    const roots: typeof live = [];
-    for (const x of live) {
-      if (x.parent && byId.has(x.parent)) {
-        const arr = kids.get(x.parent) ?? [];
-        arr.push(x); kids.set(x.parent, arr);
-      } else roots.push(x);
-    }
-    const q = assignSearch.trim().toLowerCase();
-    const match = new Set<string>();
-    if (q) {
-      for (const x of live) {
-        if (!x.title.toLowerCase().includes(q)) continue;
-        let cur: typeof x | undefined = x;
-        while (cur && !match.has(cur.id)) {
-          match.add(cur.id);
-          cur = cur.parent ? byId.get(cur.parent) : undefined;
-        }
-      }
-    }
-    const pickId = assignPickId || s.activeId || '';
-    const pick = byId.get(pickId);
-    const rows: React.ReactNode[] = [];
-    const walk = (list: typeof live, depth: number,
-      path: string[]) => {
-      for (const x of list) {
-        if (q && !match.has(x.id)) continue;
-        const childList = kids.get(x.id) ?? [];
-        const collapsed = !q && assignCollapsed.has(x.id);
-        const isMatch = !q || x.title.toLowerCase().includes(q);
-        rows.push(
-          <div key={x.id} style={{ marginLeft: depth * 20 }}>
-            <div className={`team-assign-row${x.id === pickId ? ' on' : ''}`
-              + `${q && !isMatch ? ' ancestor' : ''}`}
-              role="button" tabIndex={0} aria-pressed={x.id === pickId}
-              title={[...path, x.title].join(' / ')}
-              onClick={() => {
-                setAssignPickId(x.id);
-                if (x.parent && byId.has(x.parent)) {
-                  setParentSessionId(x.parent);
-                  setExistingChildId(x.id);
-                } else {
-                  setParentSessionId(x.id);
-                  setExistingChildId('');
-                }
-              }}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' || e.key === ' ') {
-                  e.preventDefault();
-                  (e.currentTarget as HTMLElement).click();
-                }
-              }}>
-              {childList.length > 0 ? (
-                <button type="button" className="team-assign-toggle"
-                  aria-label={collapsed ? `展开 ${x.title}` : `折叠 ${x.title}`}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    setAssignCollapsed((prev) => {
-                      const next = new Set(prev);
-                      if (next.has(x.id)) next.delete(x.id);
-                      else next.add(x.id);
-                      return next;
-                    });
-                  }}>{collapsed ? '▶' : '▼'}</button>
-              ) : <span className="team-assign-toggle leaf">·</span>}
-              <span className="team-assign-title">{x.title}</span>
-              {childList.length > 0 && (
-                <span className="team-assign-count">
-                  {childList.length} 个子对话</span>)}
-            </div>
-          </div>);
-        if (!collapsed) walk(childList, depth + 1, [...path, x.title]);
-      }
-    };
-    walk(roots, 0, []);
-    const pickIsChild = !!(pick?.parent && byId.has(pick.parent));
-    return (<>
-      <input className="team-input team-assign-search"
-        value={assignSearch} placeholder="搜索对话（保留层级路径）"
-        aria-label="搜索要分配的对话"
-        onChange={(e) => setAssignSearch(e.target.value)} />
-      <div className="team-assign-tree" role="tree"
-        aria-label="按层级选择要分配的对话">
-        {rows.length ? rows
-          : <p className="team-assign-empty">没有匹配的对话，换个关键词。</p>}
-      </div>
-      {pick && (
-        <p className="mp-intro" style={{ marginTop: 8 }}>
-          {existingChildId
-            ? `把已有子对话「${pick.title}」分给队友`
-              + `（父对话「${byId.get(pick.parent!)?.title ?? ''}」）`
-            : `在「${pick.title}」下新建子对话分派`}
-        </p>)}
-      {pickIsChild && (
-        <div className="team-assign-mode">
-          <button type="button"
-            className={`chip-btn${existingChildId ? ' on' : ''}`}
-            aria-pressed={!!existingChildId}
-            onClick={() => {
-              setParentSessionId(pick!.parent!);
-              setExistingChildId(pick!.id);
-            }}>分这个对话</button>
-          <button type="button"
-            className={`chip-btn${existingChildId ? '' : ' on'}`}
-            aria-pressed={!existingChildId}
-            onClick={() => {
-              setParentSessionId(pick!.id);
-              setExistingChildId('');
-            }}>在其下新建子对话</button>
-        </div>)}
-    </>);
-  };
   const overlays = <>{alertsBlock}{addDrawer}{friendPanel}{ctxMenuBlock}{remarkBlock}{skillBlock}{modelBlock}</>;
 
 
@@ -4946,51 +4810,23 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
           </div>
         )}
         <div className="team-refactor-layout">
-          {/* 0.4.71 Avery：房间界面繁琐，左侧 deco 分类
-              导航一页一类不堆叠，每类一句说明新手能玩懂 */}
-          <nav className="team-deco" aria-label="团队分类导航">
+          <nav className="team-deco" aria-label="团队视图切换">
             {([
-              ['home', '房间', '席位 · 准备 · 码', IconTeam],
-              ...(team.role === 'captain'
-                ? [['assign', '分派', '拆任务给队员', IconScope]] as const
-                : []),
-              ['tasks', `任务${collab.tasks.length
-                ? `（${collab.tasks.length}）` : ''}`,
-                '看进度 · 标完成', IconCheck],
-              ['chat', '队伍聊天', '全队打字聊天', IconTeam],
-              ['info', '协作信息', '模型 · 用量 · 状态', IconLayout],
-              ['god', '上帝视角', '看队友对话流程', IconScope],
-              ['friends', '好友', '申请 · 私信 · 邀请', IconStar],
-              ['room', '房间设置', '公告 · 资料 · 镜像', IconLayout],
-              ['flow', '动态', '房间发生了什么', IconCheck],
-            ] as const).map(([cat, label, desc, icon]) => {
-              const isView = cat === 'home' || cat === 'info'
-                || cat === 'god';
-              const on = isView
-                ? teamView === cat && !teamDrawer
-                : teamDrawer === cat;
-              return (
-                <button key={cat} className={on ? 'on' : ''}
-                  aria-pressed={on}
-                  onClick={() => {
-                    if (isView) {
-                      setTeamView(cat as 'home' | 'info' | 'god');
-                      setTeamDrawer(null);
-                    } else {
-                      setTeamDrawer(cat as typeof teamDrawer);
-                    }
-                  }}>
-                  <span className="team-deco-row">
-                    <span className="ic-inline">{icon}</span>
-                    <span>{label}</span>
-                  </span>
-                  <small>{desc}</small>
-                </button>
-              );
-            })}
+              ['home', '主页组队', IconTeam],
+              ['info', '协作信息', IconLayout],
+              ['god', '上帝视角', IconScope],
+            ] as const).map(([view, label, icon]) => (
+              <button key={view}
+                className={teamView === view ? 'on' : ''}
+                aria-pressed={teamView === view}
+                onClick={() => setTeamView(view)}>
+                <span className="ic-inline">{icon}</span>
+                <span>{label}</span>
+              </button>
+            ))}
           </nav>
           <div className="team-refactor-main">
-        {!teamDrawer && teamView === 'info' && (<>
+        {teamView === 'info' && (<>
           <section className="team-mod" aria-label="协作信息">
             <h2 className="team-mod-t">协作信息
               <span className="team-board-sub">
@@ -5050,19 +4886,6 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
                       {collab.modelAssigns[id]?.model
                         && collab.modelAssigns[id].model !== prof?.model
                         && <small>队长指定 {collab.modelAssigns[id].model}（待生效）</small>}
-                      {(() => {
-                        const grant = relayState?.grants.find(
-                          (g) => g.memberId === id
-                            && (g.status === 'pending'
-                              || g.status === 'accepted'));
-                        return grant ? (
-                          <small>队长分配 {grant.model}
-                            {grant.status === 'accepted'
-                              ? ` · 已用 ${grant.usage.calls} 次`
-                                + ` · 约 ${grant.usage.total} tokens`
-                              : ' · 等他确认'}</small>
-                        ) : null;
-                      })()}
                       {prof && prof.multiModels.filter(Boolean).length > 1
                         && <small>多智能体 {prof.multiModels.filter(Boolean).join(' / ')}</small>}
                       {!prof && <small>资料未同步</small>}
@@ -5071,7 +4894,7 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
                           onClick={(e) => {
                             e.stopPropagation();
                             setModelEdit({ memberId: id, manual: '' });
-                          }}>分配模型</button>
+                          }}>为他选模型</button>
                       )}</td>
                     <td><div className="team-viz-bar" role="img"
                         aria-label={`任务完成 ${pct}%`}>
@@ -5117,7 +4940,7 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
             </div>
           </section>
         </>)}
-        {!teamDrawer && teamView === 'god' && (() => {
+        {teamView === 'god' && (() => {
           const allIds = [CAPTAIN_ID, ...memberIds];
           const ordered = [...godOrder.filter((id) => allIds.includes(id)),
             ...allIds.filter((id) => !godOrder.includes(id))];
@@ -5282,7 +5105,7 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
                         {team.role === 'captain' && id !== CAPTAIN_ID && (<>
                           <button className="chip-btn" onClick={() =>
                             setModelEdit({ memberId: id, manual: '' })}>
-                            分配模型</button>
+                            为他选模型</button>
                           <button className="chip-btn"
                             onClick={() => gotoAssign(id)}>
                             指派任务</button>
@@ -5302,7 +5125,7 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
             </section>
           );
         })()}
-        {!teamDrawer && teamView === 'home' && (<>
+        {teamView === 'home' && (<>
         <section className="team-mod team-mod-seats">
           <div className="team-seats-head">
             <h2 className="team-mod-t">房间席位（{memberIds.length + 1}/{MAX_TEAM_SLOTS} 五排）
@@ -5447,9 +5270,63 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
           </>)}
         </div>
         </section>
+        <div className="team-home-actions" aria-label="协作入口">
+          {team.role === 'captain' && (
+            <button className="chip-btn"
+              onClick={() => setTeamDrawer('assign')}>
+              分派任务 / 转让</button>
+          )}
+          <button className="chip-btn"
+            onClick={() => setTeamDrawer('tasks')}>
+            团队任务（{collab.tasks.length}）</button>
+          <button className="chip-btn"
+            onClick={() => setTeamDrawer('chat')}>队伍聊天</button>
+          <button className="chip-btn"
+            onClick={() => setTeamDrawer('room')}>房间 / 公告</button>
+          <button className="chip-btn"
+            onClick={() => setTeamDrawer('friends')}>好友</button>
+          <button className="chip-btn"
+            onClick={() => setTeamDrawer('profile')}>我的资料</button>
+          <button className="chip-btn"
+            onClick={() => setTeamDrawer('mirror')}>镜像</button>
+          <button className="chip-btn"
+            onClick={() => setTeamDrawer('flow')}>动态</button>
+        </div>
         </>)}
+          </div>
+        </div>
         {teamDrawer && (
-          <div className="team-cat-page">
+          <div className="team-overlay" role="presentation"
+            onClick={() => setTeamDrawer(null)}>
+            <aside className="team-drawer wide" role="dialog"
+              aria-label="协作抽屉"
+              onClick={(e) => e.stopPropagation()}>
+              <div className="team-drawer-head">
+                <b>协作</b>
+                <span>分派 / 任务 / 聊天 / 房间都在这里，协作信息页只看表格</span>
+                <button className="chip-btn"
+                  onClick={() => setTeamDrawer(null)}>关闭</button>
+              </div>
+              <div className="team-drawer-tabs" role="tablist"
+                aria-label="协作抽屉页签">
+                {([
+                  ...(team.role === 'captain'
+                    ? [['assign', '分派/转让']] as const : []),
+                  ['tasks', `任务（${collab.tasks.length}）`],
+                  ['chat', '队伍聊天'],
+                  ['room', '房间/公告'],
+                  ['friends', '好友'],
+                  ['profile', '我的资料'],
+                  ['mirror', '镜像'],
+                  ['flow', '动态'],
+                ] as const).map(([tab, label]) => (
+                  <button key={tab} role="tab"
+                    aria-selected={teamDrawer === tab}
+                    className={teamDrawer === tab ? 'on' : ''}
+                    onClick={() => setTeamDrawer(tab)}>
+                    {label}</button>
+                ))}
+              </div>
               {teamDrawer === 'assign' && (<>
               {team.role !== 'captain' && (
                 <p className="mp-intro">只有队长能分派任务和转让队长。</p>
@@ -5460,8 +5337,14 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
             <p className="mp-intro">队员继承子对话内容、用自己的模型做，
               只能控制自己的任务；头像右击可预选队员到这里。</p>
             <div className="mp-field">
-              <label>选要分配的对话（按层级）</label>
-              {renderAssignTree()}
+              <label>主对话</label>
+              <McSelect
+                aria-label="要拆分的主对话"
+                value={parentSessionId || s.activeId || ''}
+                onChange={(v) => { setParentSessionId(v); setExistingChildId(''); }}
+                options={s.sessions.filter((x) => !x.archived)
+                  .map((x) => ({ value: x.id, label: x.title }))}
+              />
             </div>
             <div className="mp-field">
               <label>指派给</label>
@@ -5474,6 +5357,18 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
                   ...memberIds.map((m) => ({
                     value: m, label: nameOf(m),
                   })),
+                ]}
+              />
+            </div>
+            <div className="mp-field">
+              <label>把已有子对话分给队友（可选）</label>
+              <McSelect aria-label="已有子对话" value={existingChildId}
+                onChange={setExistingChildId}
+                options={[
+                  { value: '', label: '新建子对话分派' },
+                  ...s.sessions.filter((x) => x.parent
+                    && x.parent === (parentSessionId || s.activeId))
+                    .map((x) => ({ value: x.id, label: x.title })),
                 ]}
               />
             </div>
@@ -5525,145 +5420,51 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
         </section>
               </>)}
               {teamDrawer === 'chat' && (<>
-        {/* 0.4.73 微信电脑版式：左会话/好友列表，右聊天窗 */}
-        <section className="team-mod team-wx" aria-label="聊天">
-          <div className="team-wx-list">
-            <div className="team-wx-me">
-              <div className="ava guest">{(team.name || '我').slice(0, 1).toUpperCase()}</div>
-              <div style={{ flex: 1, minWidth: 0 }}>
-                <b>{team.name || '我的昵称未设置'}</b>
-                <small>{team.role === 'captain' ? '队长' : '队员'} · 房间 {team.code}</small>
-              </div>
-              <button className="chip-btn"
-                onClick={() => setTeamDrawer('room')}>我的资料</button>
+        <section className="team-mod">
+        <h2 className="team-mod-t">队伍聊天</h2>
+        <div className="team-chat">
+          {chatMsgs.length === 0 && (
+            <p className="mp-intro">还没有消息，打个招呼开始协同。</p>
+          )}
+          {chatMsgs.map((m) => (
+            <div
+              key={m.id}
+              className={`team-chat-msg${m.from === myId ? ' mine' : ''}`}
+            >
+              <b>{nameOf(m.from)}
+                {remarks[m.from] && remarks[m.from] !== origName(m.from)
+                  ? `（${origName(m.from)}）` : ''}
+                {m.from === myId ? '（我）' : ''}
+                {' '}{m.at ? new Date(m.at).toLocaleTimeString('zh-CN') : ''}
+                {m.pending ? ' · 发送中…' : ''}
+                {m.failed ? ' · 没发出去' : ''}</b>
+              <p>{m.text}</p>
+              {m.failed && (
+                <button
+                  className="chip-btn"
+                  onClick={() => void sendChat(m)}
+                >重试</button>
+              )}
             </div>
-            <button type="button"
-              className={`team-wx-row${!chatPeer ? ' on' : ''}`}
-              aria-pressed={!chatPeer}
-              onClick={() => setChatPeer('')}>
-              <div className="ava guest">队</div>
-              <div style={{ flex: 1, minWidth: 0 }}>
-                <b>队伍群聊</b>
-                <small>{chatMsgs.length
-                  ? `${nameOf(chatMsgs[chatMsgs.length - 1].from)}：${chatMsgs[chatMsgs.length - 1].text}`
-                  : '全队打字聊天'}</small>
-              </div>
-              {chatMsgs.length > 0 && <time>{new Date(chatMsgs[chatMsgs.length - 1].at).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })}</time>}
-            </button>
-            {friends.filter((f) => f.memberId).map((f) => {
-              const last = friendState?.lastDm[f.memberId];
-              const unread = friendState?.unread[f.memberId] ?? 0;
-              const online = isFriendOnline(f, peerRefs(), friendOnline[f.id], nowTick);
-              return (
-                <button type="button" key={f.id}
-                  className={`team-wx-row${chatPeer === f.memberId ? ' on' : ''}`}
-                  aria-pressed={chatPeer === f.memberId}
-                  onClick={() => openDm(f.memberId)}>
-                  <div className="ava guest team-peer-ava">
-                    {f.name.slice(0, 1).toUpperCase()}
-                    <i className={`team-peer-dot${online ? ' on' : ''}`} />
-                  </div>
-                  <div style={{ flex: 1, minWidth: 0 }}>
-                    <b>{remarks[f.memberId] || f.name}
-                      {unread > 0 && <i className="team-friend-badge">{unread}</i>}</b>
-                    <small>{last ? `${last.from === 'me' ? '我：' : ''}${last.text}`
-                      : online ? '在线，点开私信' : '离线，点开看历史'}</small>
-                  </div>
-                  {last && <time>{new Date(last.at).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })}</time>}
-                </button>
-              );
-            })}
-            {friends.filter((f) => f.memberId).length === 0 && (
-              <p className="mp-intro">还没有可私信的好友：到「好友」分类加好友，同意后出现在这里。</p>
-            )}
-          </div>
-          <div className="team-wx-pane">
-            {!chatPeer ? (<>
-              <div className="team-wx-head"><b>队伍群聊</b>
-                <small>{memberIds.length + 1} 人 · 实时同步</small></div>
-              <div className="team-chat team-wx-msgs">
-                {chatMsgs.length === 0 && (
-                  <p className="mp-intro">还没有消息，打个招呼开始协同。</p>)}
-                {chatMsgs.map((m) => (
-                  <div key={m.id}
-                    className={`team-chat-msg${m.from === myId ? ' mine' : ''}`}>
-                    <b>{nameOf(m.from)}{m.from === myId ? '（我）' : ''}
-                      {' '}{m.at ? new Date(m.at).toLocaleTimeString('zh-CN') : ''}
-                      {m.pending ? ' · 发送中…' : ''}{m.failed ? ' · 没发出去' : ''}</b>
-                    <p>{m.text}</p>
-                    {m.failed && (
-                      <button className="chip-btn"
-                        onClick={() => void sendChat(m)}>重试</button>)}
-                  </div>
-                ))}
-              </div>
-              <div className="team-wx-send">
-                <input className="team-input" value={chatText} maxLength={2000}
-                  placeholder="发给全队…"
-                  onChange={(e) => setChatText(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter' && !e.nativeEvent.isComposing) void sendChat();
-                  }} />
-                <button className="btn primary" disabled={!chatText.trim()}
-                  onClick={() => void sendChat()}>发送</button>
-              </div>
-            </>) : (() => {
-              const f = friends.find((x) => x.memberId === chatPeer);
-              const online = f ? isFriendOnline(f, peerRefs(), friendOnline[f.id], nowTick) : false;
-              return (<>
-                <div className="team-wx-head">
-                  <b>{remarks[chatPeer] || f?.name || '好友'}</b>
-                  <small>{online ? '在线' : '离线'} · 局域网私信</small>
-                  <button className="chip-btn" style={{ marginLeft: 'auto' }}
-                    onClick={() => setProfilePeer(profilePeer === chatPeer ? '' : chatPeer)}>
-                    朋友资料</button>
-                </div>
-                {profilePeer === chatPeer && f && (
-                  <div className="team-profile-card">
-                    <div className="ava guest team-peer-ava">
-                      {f.name.slice(0, 1).toUpperCase()}
-                      <i className={`team-peer-dot${online ? ' on' : ''}`} />
-                    </div>
-                    <div style={{ flex: 1, minWidth: 0 }}>
-                      <b>{f.name}</b>
-                      <small>{online ? '在线' : '离线'} · 已是好友 · {f.address || '没填地址'}</small>
-                      <input className="team-input" style={{ marginTop: 8 }}
-                        defaultValue={remarks[chatPeer] ?? ''}
-                        placeholder="设置备注（只有你能看到）"
-                        aria-label="好友备注"
-                        onBlur={(e) => saveRemark(chatPeer, e.target.value)}
-                        onKeyDown={(e) => {
-                          if (e.key === 'Enter') (e.target as HTMLInputElement).blur();
-                        }} />
-                    </div>
-                    <button className="chip-btn"
-                      onClick={() => void inviteFriend(f)}>邀请进房</button>
-                  </div>
-                )}
-                <div className="team-dm-list team-wx-msgs">
-                  {(dmList ?? []).length === 0 && (
-                    <p className="mp-intro">还没有私信记录，发一条打个招呼吧。</p>)}
-                  {(dmList ?? []).map((m) => (
-                    <div key={m.id}
-                      className={`team-dm-msg${m.from === 'me' ? ' mine' : ''}`}>
-                      <p>{m.text}</p>
-                      <small>{new Date(m.at).toLocaleString('zh-CN')}</small>
-                    </div>
-                  ))}
-                </div>
-                <div className="team-wx-send">
-                  <input className="team-input" value={dmText} maxLength={2000}
-                    placeholder={`给 ${f?.name ?? '好友'} 发私信（同一 WiFi）`}
-                    onChange={(e) => setDmText(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter' && !e.nativeEvent.isComposing) void sendDm();
-                    }} />
-                  <button className="btn primary" disabled={!dmText.trim()}
-                    onClick={() => void sendDm()}>发送</button>
-                </div>
-              </>);
-            })()}
-          </div>
+          ))}
+        </div>
+        <div style={{ display: 'flex', gap: 8, marginTop: 8 }}>
+          <input
+            className="team-input" style={{ marginTop: 0, flex: 1, minWidth: 0 }}
+            value={chatText} maxLength={2000} placeholder="发给全队…"
+            onChange={(e) => setChatText(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                void sendChat();
+              }
+            }}
+          />
+          <button
+            className="btn primary" disabled={!chatText.trim()}
+            onClick={() => void sendChat()}
+          >发送</button>
+        </div>
+
         </section>
               </>)}
               {teamDrawer === 'room' && (<>
@@ -5747,56 +5548,10 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
               </>)}
               {teamDrawer === 'friends' && (<>
         <section className="team-mod">
-          <div className="team-wx-me team-my-card">
-            <div className="ava guest">{(team.name || '我').slice(0, 1).toUpperCase()}</div>
-            <div style={{ flex: 1, minWidth: 0 }}>
-              <b>我的</b>
-              <small>{team.role === 'captain' ? '队长' : '队员'} · 房间 {team.code} · 昵称队友可见</small>
-              <input className="team-input" style={{ marginTop: 8 }}
-                value={team.name ?? ''} placeholder="我的昵称（队友可见）"
-                aria-label="我的昵称"
-                onChange={(e) => {
-                  s.setTeam({ ...team, name: e.target.value });
-                  try {
-                    localStorage.setItem('memchain-team-nickname', e.target.value);
-                  } catch { /* 存不下只影响下次发现昵称 */ }
-                }} />
-            </div>
-            <button className="chip-btn"
-              onClick={() => s.setPanel('multi')}>
-              我的多智能体{s.multi.enabled ? '（已开启）' : ''}</button>
-          </div>
-          {(friendState?.requestsIn.length ?? 0) > 0 && (<>
-            <h2 className="team-mod-t">好友申请</h2>
-            {friendState?.requestsIn.map((r) => (
-              <div className="team-drawer-row" key={r.id}>
-                <div className="ava guest team-peer-ava">
-                  {r.fromName.slice(0, 1).toUpperCase()}</div>
-                <div style={{ flex: 1, minWidth: 0 }}>
-                  <b>{r.fromName} 想加你为好友</b>
-                  <small>{r.address} · {new Date(r.at).toLocaleString('zh-CN')}</small>
-                </div>
-                <button className="chip-btn"
-                  onClick={() => void decideFriendRequest(r.id, true)}>同意</button>
-                <button className="chip-btn"
-                  onClick={() => void decideFriendRequest(r.id, false)}>拒绝</button>
-              </div>
-            ))}
-          </>)}
-          {friendState?.requestsOut.map((r) => (
-            <div className="team-drawer-row" key={r.toPeerId}>
-              <div className="ava guest team-peer-ava">
-                {r.toName.slice(0, 1).toUpperCase()}</div>
-              <div style={{ flex: 1, minWidth: 0 }}>
-                <b>已向 {r.toName} 发出申请</b>
-                <small>等待对方同意 · {r.address}</small>
-              </div>
-            </div>
-          ))}
         {friendsBlock}
         </section>
               </>)}
-              {(teamDrawer === 'room' || teamDrawer === 'profile') && (<>
+              {teamDrawer === 'profile' && (<>
         <section className="team-mod">
           <h2 className="team-mod-t">我的资料</h2>
         <div style={{ display: 'flex', gap: 8, marginTop: 10 }}>
@@ -5822,7 +5577,7 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
 
         </section>
               </>)}
-              {(teamDrawer === 'room' || teamDrawer === 'mirror') && (<>
+              {teamDrawer === 'mirror' && (<>
         <section className="team-mod">
         {team.role === 'captain' && (
           <>
@@ -5904,10 +5659,9 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
         </div>
         </section>
               </>)}
+            </aside>
           </div>
         )}
-          </div>
-        </div>
         <p className="mp-intro team-sync-line">
           上次同步 {new Date(team.updatedAt).toLocaleTimeString('zh-CN')} ·
           房间保存在队长机本地，队长重启软件后自动恢复、邀请码不变。
