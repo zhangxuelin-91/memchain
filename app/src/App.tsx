@@ -1299,10 +1299,10 @@ export default function App() {
         </div>
         <div className="set-group">使用领域</div>
         <div className="set-row">
-          <div className="info"><b>我的领域（选 2 个）</b>
+          <div className="info"><b>我的领域（可多选）</b>
             <p>{s.domains.length
               ? `当前：${s.domains.map(domainName).join('、')}。对话时会从对应行业知识库检索相关条目注入，让回答更懂行`
-              : '还没选领域：选 2 个后，对话会带上对应行业知识库'}</p></div>
+              : '还没选领域：选好后，对话会带上对应行业知识库'}</p></div>
         </div>
         <DomainGrid value={s.domains} onChange={s.setDomains} />
         <div className="set-group">角色</div>

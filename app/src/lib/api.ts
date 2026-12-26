@@ -814,7 +814,7 @@ export async function chatStream(args: {
   effort?: 'minimal' | 'low' | 'medium' | 'high' | 'xhigh';
   /** false 时不注入长期记忆（模型对比隔离，避免记忆污染对比） */
   useMemory?: boolean;
-  /** 使用领域 id（知识库检索注入范围，最多 2 个） */
+  /** 使用领域 id（知识库检索注入范围，最多 8 个） */
   domains?: string[];
   role?: string;
   /** 0.4.89 安全/CTF 模式（对话级）：后端注入工作流+ctf/security 知识 */

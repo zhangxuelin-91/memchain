@@ -239,7 +239,7 @@ export interface AppState {
   descendantSummaryOff: string[];
   /** 本机偏好（设置六页对应行，sendKey 真生效） */
   prefs: AppPrefs;
-  /** 使用领域（最多 2 个，知识库注入范围；本机保存） */
+  /** 使用领域（最多 8 个，知识库注入范围；本机保存） */
   domains: string[];
   /** 是否已完成首次领域选择（跳过也算完成，不再弹引导） */
   domainsChosen: boolean;
@@ -1557,7 +1557,7 @@ export const useAppStore = create<AppState>()((set, get) => {
       }
       const uniq = [...new Set(ids)];
       if (uniq.length < 2) {
-        showNotice('至少选 2 个对话才能开启记忆共享（Ctrl/Shift 多选后按 Ctrl+G）');
+        showNotice('至少多选对话才能开启记忆共享（Ctrl/Shift 多选后按 Ctrl+G）');
         return null;
       }
       if (get().conn !== 'online') {

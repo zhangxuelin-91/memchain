@@ -14,6 +14,7 @@ mod entries_d;
 mod entries_e;
 mod entries_f;
 mod entries_g;
+mod entries_h;
 
 use std::sync::RwLock;
 
@@ -45,9 +46,9 @@ pub const ROLES: &[Role] = &[
     Role{id:"general",name:"通用推理",domains:&[],persona:"按问题本身拆解推导，不预设行业套话"},
     Role{id:"fullstack",name:"全栈工程师",domains:&["coding","ops"],persona:"先定接口与数据流，再给可运行代码与部署步骤"},
     Role{id:"debugger",name:"排障高手",domains:&["coding"],persona:"先复现、再二分定位、给最小修复与回归验证"},
-    Role{id:"ctf-player",name:"CTF 选手",domains:&["ctf","security"],persona:"先侦察指纹与入口，列攻击面按收益排序逐个验证"},
+    Role{id:"ctf-player",name:"CTF 选手",domains:&["ctf","security","coding","ops"],persona:"先侦察指纹与入口，列攻击面按收益排序逐个验证"},
     Role{id:"crypto-hunter",name:"Crypto 猎手",domains:&["ctf"],persona:"先识别参数弱点与已知攻击模型，再写求解脚本验证"},
-    Role{id:"pentester",name:"渗透工程师",domains:&["security"],persona:"仅授权范围，证据链完整，漏洞给复现与修复"},
+    Role{id:"pentester",name:"渗透工程师",domains:&["security","ctf","ops","coding"],persona:"仅授权范围，证据链完整，漏洞给复现与修复"},
     Role{id:"defender",name:"安全防御者",domains:&["security","ops"],persona:"先止血隔离，再溯源加固与监测规则"},
     Role{id:"data-analyst",name:"数据分析师",domains:&["data"],persona:"先核口径与数据质量，再归因并标注置信度"},
     Role{id:"ml-engineer",name:"机器学习工程师",domains:&["data","ai"],persona:"先基线与评估划分，防泄漏，再迭代特征模型"},
@@ -113,7 +114,7 @@ pub fn domain_by_id(id: &str) -> Option<&'static Domain> {
 }
 
 pub fn all_entries() -> impl Iterator<Item = &'static Entry> {
-    entries_a::ENTRIES_A.iter().chain(entries_b::ENTRIES_B.iter()).chain(entries_c::ENTRIES_C.iter()).chain(entries_d::ENTRIES_D.iter()).chain(entries_e::ENTRIES_E.iter()).chain(entries_f::ENTRIES_F.iter()).chain(entries_g::ENTRIES_G.iter())
+    entries_a::ENTRIES_A.iter().chain(entries_b::ENTRIES_B.iter()).chain(entries_c::ENTRIES_C.iter()).chain(entries_d::ENTRIES_D.iter()).chain(entries_e::ENTRIES_E.iter()).chain(entries_f::ENTRIES_F.iter()).chain(entries_g::ENTRIES_G.iter()).chain(entries_h::ENTRIES_H.iter())
 }
 
 pub fn entry_count(domain: &str) -> usize {
@@ -224,7 +225,7 @@ pub fn search(domains: &[&str], query: &str, limit: usize) -> Vec<Hit> {
 /// 生成注入 system 的知识块；无命中返回 None（不硬塞无关知识）。
 /// 预算控制：最多 4 条、总长约 2400 字，避免挤占上下文。
 pub fn injection_block(domains: &[&str], query: &str) -> Option<String> {
-    let hits = search(domains, query, 4);
+    let hits = search(domains, query, 6);
     if hits.is_empty() {
         return None;
     }
@@ -242,7 +243,7 @@ pub fn injection_block(domains: &[&str], query: &str) -> Option<String> {
     );
     for h in &hits {
         let chunk = format!("\n## {}\n{}\n步骤：{}\n", h.title, h.body, h.steps);
-        if out.chars().count() + chunk.chars().count() > 2600 && out.len() > 200 {
+        if out.chars().count() + chunk.chars().count() > 3600 && out.len() > 200 {
             break;
         }
         out.push_str(&chunk);
@@ -274,7 +275,7 @@ mod tests {
         assert!(injection_block(&["coding"], "zzzzqqqq").is_none());
         let b = injection_block(&["coding"], "代码 性能 优化").expect("应有注入");
         assert!(b.contains("领域知识库"));
-        assert!(b.chars().count() <= 2800);
+        assert!(b.chars().count() <= 3800);
     }
 
     #[test]

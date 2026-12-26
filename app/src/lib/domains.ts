@@ -1,5 +1,5 @@
 // 使用领域目录（与 Rust memchain-knowledge DOMAINS 同步；
-// 条目真源在 Rust 知识包，前端只存用户选的 2 个领域 id，
+// 条目真源在 Rust 知识包，前端只存用户多选领域 id，
 // 发送时随请求带给 core 做知识检索注入）。
 export interface DomainInfo {
   id: string;
@@ -26,7 +26,7 @@ export const DOMAINS: DomainInfo[] = [
   { id: 'history', name: '历史地理', desc: '中外历史脉络与地理判读' },
 ];
 
-export const MAX_DOMAINS = 2;
+export const MAX_DOMAINS = 8;
 
 export const isDomainId = (id: string): boolean =>
   DOMAINS.some((d) => d.id === id);
@@ -34,7 +34,7 @@ export const isDomainId = (id: string): boolean =>
 export const domainName = (id: string): string =>
   DOMAINS.find((d) => d.id === id)?.name ?? id;
 
-/** 清洗持久化选择：只留合法 id、去重、最多 2 个 */
+/** 清洗持久化选择：只留合法 id、去重、最多 8 个 */
 export function sanitizeDomains(raw: unknown): string[] {
   if (!Array.isArray(raw)) return [];
   const out: string[] = [];
@@ -52,9 +52,9 @@ export const ROLES: RoleInfo[] = [
   { id: 'general', name: '通用推理', desc: '不预设行业，按问题本身拆解推导', domains: [] },
   { id: 'fullstack', name: '全栈工程师', desc: '前后端、接口、部署一手包办', domains: ['coding', 'ops'] },
   { id: 'debugger', name: '排障高手', desc: '定位 bug、看日志、给最小修复', domains: ['coding'] },
-  { id: 'ctf-player', name: 'CTF 选手', desc: 'Web/Pwn/Crypto 全方向拿 flag', domains: ['ctf', 'security'] },
+  { id: 'ctf-player', name: 'CTF 选手', desc: 'Web/Pwn/Crypto 全方向拿 flag', domains: ['ctf', 'security', 'coding', 'ops'] },
   { id: 'crypto-hunter', name: 'Crypto 猎手', desc: 'RSA、格、椭圆曲线专项', domains: ['ctf'] },
-  { id: 'pentester', name: '渗透工程师', desc: '授权测试、漏洞验证与报告', domains: ['security'] },
+  { id: 'pentester', name: '渗透工程师', desc: '授权测试、漏洞验证与报告', domains: ['security', 'ctf', 'ops', 'coding'] },
   { id: 'defender', name: '安全防御者', desc: '加固、监测、应急响应', domains: ['security', 'ops'] },
   { id: 'data-analyst', name: '数据分析师', desc: 'SQL、指标、归因与可视化', domains: ['data'] },
   { id: 'ml-engineer', name: '机器学习工程师', desc: '建模、特征、评估与上线', domains: ['data', 'ai'] },

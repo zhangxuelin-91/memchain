@@ -315,7 +315,7 @@ function BuiltinSection({ active = true, onGoDiscover }: {
         </div>
       )}
       {row('domains', IconScope, '领域知识库',
-        '选最多 2 个领域，对话时从对应行业知识库检索条目注入推理链。',
+        '可多选领域（最多 8 个），对话时从对应行业知识库检索条目注入推理链。',
         s.domains.length
           ? `已选 ${s.domains.map(domainName).join('、')}` : '未选领域',
         () => toggle('domains'))}

@@ -3650,7 +3650,7 @@ pub(crate) fn handle_chat_send(req: &Json, emit: &mut dyn FnMut(Json)) -> Json {
 /// full 放行），结果回注模型。core 改动，需新安装包生效。
 /// 0.4.89 安全/CTF 模式注入块：工作流、工具优先、证据
 /// 校验、速度/token 纪律、多智能体与局域网协同共享口径。
-const SECURITY_MODE_BLOCK: &str = "【安全/CTF 模式已开启】你是竞赛解题 agent，只打比赛/授权目标。工作流：1 recon 先摸目标与附件（文件类型、服务指纹、入口、参数流向）；2 分类 web/crypto/pwn/reverse/forensics/misc 并按收益排序假设；3 工具优先：能用 list_dir/read_file/run_command/http_request/env_check 验证的不要空想，先 env_check 确认工具链，缺失明示安装命令；4 写最小脚本验证假设，失败看报错改一处再试，不整段重写；5 证据校验：flag 必须来自真实输出并按题目格式校验，绝不编造，拿不到就报已确认事实与卡点。速度与 token 纪律：少废话、直给结论与下一步；长输出已被摘要并落文件，需要细节用 run_command 对该文件 grep/head 定向取，不要整文件重读；同一命令不要重复执行。协同：多智能体时主智能体裁决、副智能体挑错与并行试不同假设；局域网组队时把已确认事实、已排除假设、flag 证据写成可共享的简短结论，方便队长分配与队友接力；模式状态随对话共享说明，队友接手先看结论再动手。";
+const SECURITY_MODE_BLOCK: &str = "【安全/CTF 模式】只打比赛/授权目标，唯一目标是最短回路拿到并验证 flag，不做漂亮工程。60秒分诊：Web先看响应原文/头/注释/JS/robots/OpenAPI/源码泄露(.phps,/source,备份)，入口不止登录框，注册/找回/排序/导出/上传/回调/JSON键/Cookie/JWT/序列化token都查；Pwn先file/checksec/strings/协议，记canary/PIE/libc/seccomp/对齐/输出通道；Reverse先找壳/overlay/VM，盯输入/校验/成功分支/常量表，不先读全逻辑；Misc先找承载数据的结构信道(文件尾/QR/嵌套包/EXIF/PDF结构/协议流量)，一次只验一个信道。证据账本四栏随做随写：已确认事实(带状态码/长度/哈希/偏移/输出)、已否定假设及原因、下一步最小实验(只改一个变量)、时间盒(单路10-15分钟无新信号换入口→数据源→验证方式→利用原语)。五硬规矩：先做oracle能区分成败再扩大(布尔/时间/长度/截图字节基线)；先局部后全局不一次塞满payload；先验flag来源再提交(环境变量/flag文件/题面可能是诱饵，中间口令与候选flag分开记)；先记录PID/端口/路径再清理，实例重建先读/proc/1/cmdline与启动脚本；报错先确认是谁返回的。过滤是字符串逃逸靠语义：分清过滤层(字符还是语义、哪一层解码)，试等价构造(注释符/Tab/拼接/变量子串/编码/多参数拼回)。本地通远端断先查环境差异：libc/loader、栈对齐(win+5)、seccomp(execve不通转ORW)、TLS/SNI、输入换行、连接生命周期、stdout是否关闭。算法题逐字节对齐变换(截断/模运算/字节序/填充)，不把标准算法当题目算法，先用原程序做输入输出oracle。工具优先：env_check先行，缺失明示安装命令；最小脚本验证，失败改一处。速度/token：少废话直给结论与下一步，长输出摘要落文件后grep/head定向取，不重复同命令。协同：多智能体主裁决副挑错并行试假设；局域网组队共享已确认事实/已排除假设/flag证据简短结论。交付：证据链入口→原语→执行/泄露→flag来源→字符串，独立路径二次验证，去空白核格式；拿不到报事实与卡点，绝不编flag。";
 
 /// 0.4.89 工具结果 token 效率：重复结果只回注一次；
 /// 超过 8000 字的结果全文落工作区 .memchain/tool-outputs/，
@@ -3811,19 +3811,41 @@ fn execute_builtin_tool(
             }
         }
         "env_check" => {
-            let tools = ["python3","python","pip","nmap","sqlmap","ghidra","gdb","radare2","r2","binwalk","exiftool","tshark","john","hashcat","curl","openssl","socat","nc"];
+            // 0.4.90 环境自检扩展：逐工具可用性+缺失安装指引
+            // （Windows winget / Linux 包管理器 / pip），不假装可用。
+            let tools: &[(&str, &str)] = &[
+                ("python3", "winget install Python.Python.3.12"), ("python", "winget install Python.Python.3.12"),
+                ("pip", "python -m ensurepip"), ("node", "winget install OpenJS.NodeJS"),
+                ("nmap", "winget install Insecure.Nmap"), ("sqlmap", "pip install sqlmap"),
+                ("ghidra", "winget install NationalSecurityAgency.Ghidra"), ("gdb", "winget install GNU.GDB 或 WSL apt install gdb"),
+                ("r2", "winget install radareorg.radare2"), ("binwalk", "pip install binwalk"),
+                ("exiftool", "winget install OliverBetz.ExifTool"), ("tshark", "winget install WiresharkFoundation.Wireshark"),
+                ("john", "WSL apt install john"), ("hashcat", "winget install hashcat.hashcat"),
+                ("curl", "系统自带或 winget install cURL.cURL"), ("openssl", "winget install ShiningLight.OpenSSL"),
+                ("socat", "WSL apt install socat"), ("nc", "WSL apt install netcat-openbsd"),
+                ("checksec", "pip install checksec.py"), ("strings", "WSL apt install binutils"),
+                ("file", "WSL apt install file"), ("unzip", "WSL apt install unzip"),
+                ("java", "winget install Microsoft.OpenJDK.21"), ("php", "winget install PHP.PHP"),
+                ("docker", "winget install Docker.DockerDesktop"), ("wsl", "wsl --install"),
+            ];
             let mut lines = Vec::new();
-            for tool in tools {
+            for (tool, hint) in tools {
                 let ok = sb.exec(&format!("command -v {tool} || where {tool}"), None,
                     Some(std::time::Duration::from_millis(3000)))
                     .map(|o| o.code == Some(0)).unwrap_or(false);
-                lines.push(format!("{tool}: {}", if ok { "可用" } else { "缺失" }));
+                lines.push(if ok { format!("{tool}: 可用") }
+                    else { format!("{tool}: 缺失，安装: {hint}") });
             }
-            let py = sb.exec("python3 -c \"import pwn,z3,Crypto;print('pwntools/z3/pycryptodome 可用')\" || python -c \"import pwn,z3,Crypto;print('pwntools/z3/pycryptodome 可用')\"",
-                None, Some(std::time::Duration::from_millis(8000)));
-            lines.push(match py { Ok(o) if o.code == Some(0) => o.stdout.trim().to_string(),
-                _ => "pwntools/z3/pycryptodome: 缺失，安装: pip install pwntools z3-solver pycryptodome".into() });
-            lines.push("缺失工具安装参考: pip install pwntools z3-solver pycryptodome requests; 系统包管理器装 nmap/sqlmap/ghidra/gdb/binwalk".into());
+            for (modname, pkg) in [("pwn","pwntools"),("z3","z3-solver"),("Crypto","pycryptodome"),
+                ("requests","requests"),("sympy","sympy"),("gmpy2","gmpy2"),("angr","angr"),("PIL","Pillow")] {
+                let ok = sb.exec(&format!("python3 -c \"import {modname}\" || python -c \"import {modname}\""),
+                    None, Some(std::time::Duration::from_millis(8000)))
+                    .map(|o| o.code == Some(0)).unwrap_or(false);
+                lines.push(if ok { format!("python {pkg}: 可用") }
+                    else { format!("python {pkg}: 缺失，安装: pip install {pkg}") });
+            }
+            lines.push("一键装齐 python 库: pip install pwntools z3-solver pycryptodome requests sympy gmpy2 Pillow sqlmap checksec.py".into());
+            lines.push("内置脚本库用法: 无需预装模板，解题时用 write_file 把最小脚本写进工作区 .memchain/scripts/ 再 run_command 执行，脚本留档可复现；常用骨架: pwntools remote/process、requests 会话、z3 约束、Crypto 解密、angr 符号执行，按题现写现验。".into());
             (lines.join("\n"), false)
         }
         _ => (format!("未知内置工具 {name}"), true),
@@ -3860,7 +3882,7 @@ pub(crate) fn handle_multi_send(req: &Json) -> Json {
                 .iter()
                 .filter_map(|v| v.as_str().map(|x| x.to_string()))
                 .filter(|id| memchain_knowledge::domain_by_id(id).is_some())
-                .take(4)
+                .take(8)
                 .collect(),
             _ => Vec::new(),
         };
