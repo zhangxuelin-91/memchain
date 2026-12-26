@@ -29,8 +29,7 @@ jobs:
           m=json.load(open('/tmp/unz/memchain/update/manifest.json'))
           print(m)
           assert m['version']=='0.4.75', m
-          assert m.get('installer_version')=='0.4.63', m
-          assert m.get('installer')=='0.4.63', m
+          assert m['installer']['version']=='0.4.63', m
           PY
           rsync -a --delete --exclude='.git/' --exclude='memchain-repo.zip' /tmp/unz/memchain/ ./
           rm -f memchain-repo.zip
@@ -40,8 +39,7 @@ jobs:
           import json
           m=json.load(open('update/manifest.json'))
           assert m['version']=='0.4.75'
-          assert m.get('installer_version')=='0.4.63'
-          assert m.get('installer')=='0.4.63'
+          assert m['installer']['version']=='0.4.63'
           PY
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
