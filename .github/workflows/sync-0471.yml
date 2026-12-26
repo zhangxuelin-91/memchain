@@ -25,11 +25,11 @@ jobs:
           unzip -q /tmp/memchain-repo.zip -d /tmp/unz
           ls /tmp/unz
           test -d /tmp/unz/memchain
-          python3 -c "import json; m=json.load(open('/tmp/unz/memchain/update/manifest.json')); print(m); assert m['version']=='0.4.71' and m['installerVersion']=='0.4.63'"
+          python3 -c "import json; m=json.load(open('/tmp/unz/memchain/update/manifest.json')); print(m); assert m['version']=='0.4.71' and m['installer']['version']=='0.4.63'"
           git checkout -B main origin/main
           rsync -a --delete --exclude .git --exclude .github --exclude data --exclude target --exclude node_modules --exclude .env --exclude '*.key' /tmp/unz/memchain/ ./
           rm -f memchain-repo.zip
-          python3 -c "import json,os; m=json.load(open('update/manifest.json')); assert m['version']=='0.4.71' and m['installerVersion']=='0.4.63'; pkg=m['packageUrl'].rsplit('/',1)[-1]; print('package',pkg); assert os.path.isfile('update/'+pkg)"
+          python3 -c "import json,os; m=json.load(open('update/manifest.json')); assert m['version']=='0.4.71' and m['installer']['version']=='0.4.63'; pkg=m['packageUrl'].rsplit('/',1)[-1]; print('package',pkg); assert os.path.isfile('update/'+pkg)"
           git add -A
           git status --short
           if git diff --cached --quiet; then echo 'no changes'; exit 0; fi
