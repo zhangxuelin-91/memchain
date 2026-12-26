@@ -804,47 +804,67 @@ export default function App() {
     // 无反应。根源之一：磁吸每帧写 --mag/--glow，而行/卡
     // transition:transform .42s 每帧被重启、永不落定，叠加
     // 逐行 backdrop-filter 在 WebView2 里整页重绘饱和，点击
-    // 排队像死机。修：跟随期挂 .mag-live 关 transform
-    // transition 直接跟手（离开摘类弹簧回弹），值未变不写
-    // 样式，大卡只柔光不位移（位移触发大面积 backdrop 重绘）。
+    // 排队像死机。修：跟随期挂 .mag-live 关 transition 直接
+    // 跟手（离开摘类弹簧回弹），值未变不写样式，大卡不位移。
+    // 0.6.3 光晕卡顿：液态玻璃（backdrop 高斯）全保留，只砍
+    // 逐帧重绘——①大元素（气泡/大卡）光晕静态居中不再跟随
+    // 指针逐帧改 background-image 逼整面 backdrop 重糊，hover
+    // 柔光与玻璃面都在；②同 target 不重跑近百选择器 closest；
+    // ③rect 缓存 200ms 不逐帧量布局；④只写真变了的变量；
+    // ⑤滚动/失焦/切后台立即复位，不让光晕在滚动中追赶重绘。
     let lastKey = '';
+    let lastTarget: EventTarget | null = null;
+    let rect: DOMRect | null = null;
+    let rectAt = 0;
     const reset = (el: HTMLElement | null) => {
       if (!el) return;
       el.classList.remove('mag-live');
       el.style.setProperty('--mag-x', '0px');
       el.style.setProperty('--mag-y', '0px');
       lastKey = '';
+      rect = null;
     };
     const apply = () => {
       raf = 0;
       const e = last;
       if (!e) return;
-      const el = (e.target as HTMLElement | null)?.closest?.(SEL) as
-        HTMLElement | null;
+      // 同一 target 节点内移动（绝大多数帧）直接复用 cur，
+      // 不重跑近百个选择器的 closest 匹配
+      const el = e.target === lastTarget && cur
+        ? cur
+        : (e.target as HTMLElement | null)?.closest?.(SEL) as
+          HTMLElement | null;
+      lastTarget = e.target;
       if (el !== cur) {
         reset(cur); cur = el;
         if (cur) cur.classList.add('mag-live');
       }
       if (!el) return;
-      const r = el.getBoundingClientRect();
+      const now = performance.now();
+      if (!rect || now - rectAt > 200) {
+        rect = el.getBoundingClientRect();
+        rectAt = now;
+      }
+      const r = rect;
       if (!r.width || !r.height) return;
       const dx = (e.clientX - r.left) / r.width - 0.5;
       const dy = (e.clientY - r.top) / r.height - 0.5;
       const small = r.width <= 220 && r.height <= 64;
       const big = r.width > 420 || r.height > 180;
-      // 柔光坐标量化到 5% 步进：逐 1% 写变量会让大面积
-      // backdrop-filter 表面每帧重绘（白色闪烁杂质来源之一）
-      const gx = Math.round((dx + 0.5) * 20) * 5;
-      const gy = Math.round((dy + 0.5) * 20) * 5;
+      // 大元素光晕静态居中（只写一次，key 恒定后续帧全跳过）；
+      // 小控件柔光量化 5% 步进跟随，面积小重绘便宜
+      const gx = big ? 50 : Math.round((dx + 0.5) * 20) * 5;
+      const gy = big ? 50 : Math.round((dy + 0.5) * 20) * 5;
       const mx = big ? 0 : Math.round(dx * (small ? 9 : 7) * 2) / 2;
       const my = big ? 0 : Math.round(dy * (small ? 7 : 6) * 2) / 2;
       const key = `${gx}|${gy}|${mx}|${my}`;
       if (key === lastKey) return;
+      const prev = lastKey ? lastKey.split('|').map(Number) : [];
       lastKey = key;
-      el.style.setProperty('--glow-x', `${gx}%`);
-      el.style.setProperty('--glow-y', `${gy}%`);
-      el.style.setProperty('--mag-x', `${mx}px`);
-      el.style.setProperty('--mag-y', `${my}px`);
+      if (prev[0] !== gx) el.style.setProperty('--glow-x', `${gx}%`);
+      if (prev[1] !== gy) el.style.setProperty('--glow-y', `${gy}%`);
+      if (prev[2] !== mx) el.style.setProperty('--mag-x', `${mx}px`);
+      if (prev[3] !== my) el.style.setProperty('--mag-y', `${my}px`);
     };
     const move = (e: PointerEvent) => {
       last = e;
@@ -852,14 +872,23 @@ export default function App() {
     };
     const out = (e: PointerEvent) => {
       if (cur && !cur.contains(e.relatedTarget as Node | null)) {
-        reset(cur); cur = null;
+        reset(cur); cur = null; lastTarget = null;
       }
     };
+    const drop = () => { reset(cur); cur = null; lastTarget = null; };
     addEventListener('pointermove', move, { passive: true });
     addEventListener('pointerout', out, { passive: true });
+    addEventListener('pointercancel', drop, { passive: true });
+    addEventListener('scroll', drop, { passive: true, capture: true });
+    addEventListener('blur', drop);
+    document.addEventListener('visibilitychange', drop);
     return () => {
       removeEventListener('pointermove', move);
       removeEventListener('pointerout', out);
+      removeEventListener('pointercancel', drop);
+      removeEventListener('scroll', drop, { capture: true });
+      removeEventListener('blur', drop);
+      document.removeEventListener('visibilitychange', drop);
       if (raf) cancelAnimationFrame(raf);
       reset(cur);
     };

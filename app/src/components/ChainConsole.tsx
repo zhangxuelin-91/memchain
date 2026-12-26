@@ -14,6 +14,50 @@ import { errText, useEscape } from '../lib/ui';
 import McSelect from './McSelect';
 import NarrationPanel from './NarrationPanel';
 import type { TraceEventLike } from '../lib/narration';
+import { laneRateSnapshot, laneRateSubscribe } from '../lib/laneRate';
+import { useTokRate } from '../lib/tokRate';
+
+/** 控制台 token 实时汇总（0.6.3）：多智能体/超级智能体各路
+ * 聚合 tok/s + 总 token 直接挂控制台顶栏，不必切回对话看
+ * 流程面板/SLC 条（控制台打开时两者都被盖住）。独立组件
+ * 自订阅 laneRate 总线 + 250ms 窗口刷新，只重渲染这一小
+ * 块，不拖整张图谱重绘；无多路帧时退回全局 tok/s（单聊）。
+ * 聚合恒等于各路之和（laneRate 口径），估算明示 ≈。 */
+function ConsoleTokenSummary() {
+  const [, setTick] = useState(0);
+  const tokRate = useTokRate();
+  useEffect(() => laneRateSubscribe(() => setTick((x) => x + 1)), []);
+  useEffect(() => {
+    const t = window.setInterval(() => setTick((x) => x + 1), 250);
+    return () => window.clearInterval(t);
+  }, []);
+  const snap = laneRateSnapshot();
+  const fmt = (v: number) => (v >= 100 ? String(Math.round(v)) : v.toFixed(1));
+  const style = {
+    fontSize: 12.5, color: 'var(--muted)', whiteSpace: 'nowrap',
+    fontVariantNumeric: 'tabular-nums',
+  } as const;
+  if (snap.lanes.length) {
+    const active = snap.lanes.filter((l) => !l.done).length;
+    return (
+      <span className="console-token-sum" style={style}
+        title={`5s 窗口 ${fmt(snap.aggRate5s)} tok/s · 已用 ${snap.elapsedSecs.toFixed(0)}s${snap.estimated ? ' · 含估算' : ' · usage真值'}`}>
+        聚合 {snap.estimated ? '≈' : ''}{fmt(snap.aggRate1s)} tok/s
+        {' · 共 '}{snap.totalTokens} token
+        {' · '}{active}/{snap.lanes.length} 路
+      </span>
+    );
+  }
+  if (tokRate > 0) {
+    return (
+      <span className="console-token-sum" style={style}
+        title="所有对话/多智能体各路聚合生成速率（估算）">
+        ≈ {tokRate} tok/s
+      </span>
+    );
+  }
+  return null;
+}
 
 /** 图例横排：与节点 9 色一一对应 */
 export function KindLegend() {
@@ -1795,6 +1839,7 @@ export default function ChainConsole(p: ChainConsoleProps) {
         <span style={{ fontSize: 12.5, color: 'var(--muted)', whiteSpace: 'nowrap' }}>
           {factCount} 个事实 · {intentCount} 个意图 · 共 {p.nodes.length} 节点
         </span>
+        {p.open !== false && <ConsoleTokenSummary />}
         <span style={{ flex: 1 }} />
         <button
           className={`chip-btn${replayStep !== null ? ' on' : ''}`}

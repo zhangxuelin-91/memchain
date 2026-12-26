@@ -40,6 +40,38 @@ export function narrationSignature(events: TraceEventLike[]): string {
 const clip = (s: string, n: number) =>
   s.length > n ? `${s.slice(0, n - 1)}…` : s;
 
+/** 工具错误人话（与 sidecar narration.mjs 同口径镜像）。 */
+export function humanizeToolError(text: string): string {
+  const raw = clip(String(text || '').replace(/\s+/g, ' ').trim(), 60);
+  const rules: [RegExp, string][] = [
+    [/enoent|no such file|文件不存在|找不到文件|路径不存在/i,
+      '要找的文件/路径不存在，正在换路径重新定位'],
+    [/eacces|eperm|permission denied|access denied|权限不足|拒绝访问/i,
+      '没权限碰这个位置，正在换目录或等权限档调整'],
+    [/timed? ?out|etimedout|超时/i, '这步等太久超时了，正在缩小范围或拆小步重试'],
+    [/command not found|not recognized as|未安装|找不到命令/i,
+      '要用的工具没装，正在给安装命令或换等价工具'],
+    [/econnrefused|connection refused|连接被拒绝|连不上|无法连接/i,
+      '连不上目标服务，正在查端口和服务是否开着'],
+    [/\b401\b|\b403\b|unauthorized|forbidden|密钥.*(无效|错误)|鉴权失败/i,
+      '密钥或权限被对方拒绝，正在换可用凭据或路线'],
+    [/\b429\b|rate.?limit|限流|too many requests/i, '被限流了，正在等一等或换一路继续'],
+    [/module not found|no module named|importerror|cannot find module|缺.*(库|依赖|模块)/i,
+      '缺依赖库，正在装依赖或改用已有库'],
+    [/syntaxerror|syntax error|语法错误|parse error|解析失败/i,
+      '脚本/数据格式有错，正在改了再跑'],
+    [/校验不通过|验证失败|incorrect|wrong|不正确/i,
+      '验证没通过，说明假设不对，正在换假设'],
+  ];
+  for (const [re, human] of rules)
+    if (re.test(text)) return raw ? `${human}（原文：${raw}）` : human;
+  return raw ? `这步没跑通，正在看输出换办法（原文：${raw}）`
+    : '这步没跑通，正在换办法绕过去';
+}
+
+const factKeyOf = (s: string) => s.toLowerCase()
+  .replace(/[\s，。；：、,.!?！？|｜\-—_]+/g, '');
+
 /** 旧 trace 兜底推导：阶段/各路/事实/卡点/预计剩余本地模板。 */
 export function deriveNarration(
   events: TraceEventLike[],
@@ -68,7 +100,7 @@ export function deriveNarration(
     else if (/入口|定位|已确认/.test(t)) stageIdx = Math.max(stageIdx, 1);
     if (/汇总|裁决/.test(t)) stageIdx = Math.max(stageIdx, 4);
     const fm = t.match(/(?:FACT:|事实[:：]|新事实[:：])\s*([^\n|]+)/);
-    if (fm && !facts.some((f) => f.text === fm[1].trim())) {
+    if (fm && !facts.some((f) => factKeyOf(f.text) === factKeyOf(fm[1].trim()))) {
       facts.push({ text: clip(fm[1].trim(), 120) });
       stageIdx = Math.max(stageIdx, 1);
     }
@@ -81,8 +113,8 @@ export function deriveNarration(
         : /写|write/i.test(t) ? '正在写脚本/文件、把想法落成可跑的东西'
         : '正在跑命令实测、看真实输出';
     } else if (e.kind === 'tool-error' || e.kind === 'lane-failed') {
-      stuck = clip(t, 70);
-      lane(laneName ?? '主路').doing = '这步出错，正在换办法绕过去';
+      stuck = humanizeToolError(t);
+      lane(laneName ?? '主路').doing = stuck;
     } else if (e.kind === 'lane-done') {
       const l = lane(laneName ?? '主路');
       l.state = '完成'; l.doing = '本轮跑完，产出已回黑板';
@@ -117,8 +149,17 @@ export function deriveNarration(
 
 /** 历史播报时间线（回看）：结构化播报原文逐条；无则空。 */
 export function narrationTimeline(events: TraceEventLike[]) {
-  return events.filter((e) => e.kind === 'narration')
-    .map((e) => ({ at: e.at, text: e.text, stage: e.narration?.stage ?? '' }));
+  // 播报去重：相邻同文/同签名只留一条，时间线不刷屏
+  const out: { at: number; text: string; stage: string }[] = [];
+  let lastKey = '';
+  for (const e of events) {
+    if (e.kind !== 'narration') continue;
+    const key = e.narration?.signature || e.text;
+    if (key === lastKey) continue;
+    lastKey = key;
+    out.push({ at: e.at, text: e.text, stage: e.narration?.stage ?? '' });
+  }
+  return out;
 }
 
 /** V17 阶段进度（0..100）：阶段序号为主、ETA 轮次微调，

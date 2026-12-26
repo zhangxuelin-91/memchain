@@ -3379,8 +3379,12 @@ html[data-theme="dark"] .msg.user .md a{color:#06265c}
  * tint 无逐行 blur（页头/导航玻璃面保留，容器透明
  * 叶子一层口径不变，行面仍半透透底）；离屏模块
  * content-visibility 跳过渲染。 */
-.mag-live{transition:background-color .25s ease,
-  border-color .25s ease,box-shadow .3s ease!important}
+/* 0.6.3 光晕卡顿：跟随期连 background/border/box-shadow
+ * 过渡一并关掉——hover 阴影动画帧与指针重绘叠加是卡顿
+ * 来源之一；离开摘类后基础 transition 恢复，弹簧回弹与
+ * 阴影淡出照旧。will-change 只挂跟随期单个元素升合成层，
+ * transform 走合成器不重绘；液态玻璃 backdrop 全保留。 */
+.mag-live{transition:none!important;will-change:transform}
 .plug-page-wrap .plug-row,.plug-page-wrap .plug-card,
 .plug-page-wrap .dsh-row,.plug-page-wrap .hub-row,
 .plug-page-wrap .add-card,.plug-page-wrap .kb-card,

@@ -17,7 +17,10 @@ pub mod sse;
 pub mod types;
 pub mod voice;
 
-pub use client::{HttpRequestSpec, OpenAiClient, ProviderConfig, ResolvedProvider};
+pub use client::{
+    chat_timeout_for, HttpRequestSpec, OpenAiClient, ProviderConfig, ResolvedProvider,
+    STREAM_IDLE_TIMEOUT,
+};
 pub use effort::{apply_reasoning_effort, EffortOutcome, ReasoningEffort};
 pub use error::ModelError;
 pub use mail::{send_mail, smtp_dialogue, MailError, MailMessage, SmtpConfig};

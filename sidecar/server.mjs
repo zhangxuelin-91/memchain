@@ -156,7 +156,7 @@ const dataDir = resolve(dunce(process.env.MEMCHAIN_DATA_DIR) || join(here, '..',
 const dbPath = join(dataDir, 'memchain.db');
 const credPath = join(dataDir, 'credentials.json');
 const port = +(process.env.MEMCHAIN_PORT || 17890);
-const VERSION = '0.6.2';
+const VERSION = '0.6.4';
 // 默认工作区：壳传 MEMCHAIN_WORKSPACE=AppData/workspace 并预创建；
 // 无壳直跑时回退应用根 workspace。目录建不出来（被同名文件占、权限、
 // 只读安装目录）时退到数据目录下 workspace 再退用户目录，宁可换个
@@ -1324,7 +1324,7 @@ async function relayChatRoute(req, res, b, remoteIp) {
       }, grant.id ? laneChannel(`relay${[...String(grant.id)]
         .reduce((a, c) => (a * 31 + c.charCodeAt(0)) >>> 0, 7) % 4}`)
         : pickChatChannel(),
-      { idleMs: 180000, queueTimeoutMs: 120000, signal: clientCtl.signal });
+      { idleMs: 1800000, queueTimeoutMs: 120000, signal: clientCtl.signal });
     const out = r && r.body ? r.body : r;
     if (!r.ok || (out && out.ok === false)) {
       const hint = scrubVerbatimText(
@@ -1719,7 +1719,7 @@ async function relayMemberChat(req, res, b) {
   let upstream;
   try {
     upstream = await fetch(`${hit.captainUrl}/api/team/model-relay-chat`, {
-      signal: AbortSignal.any([clientCtl.signal, AbortSignal.timeout(180000)]),
+      signal: clientCtl.signal, // 0.6.4 长推理无硬停：只认用户停止断开
       method: 'POST',
       headers: { 'content-type': 'application/json', 'x-memchain-client': '1' },
       body: JSON.stringify({
@@ -1799,8 +1799,9 @@ async function superSlotCall(slot, prompt, b, signal, onDelta, laneIdx = 0, onTo
       body: JSON.stringify({ token: hit.token,
         messages: [{ role: 'user', content: prompt }],
         ...(effortOf(b) ? { effort: effortOf(b) } : {}) }),
-      signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(180000)])
-        : AbortSignal.timeout(180000),
+      // 0.6.4 长推理无硬停：队员路只认早停/用户停止信号，
+      // 不再 180s 硬超时掐慢路
+      signal,
     });
     if (!r.ok) {
       // 队员机 JSON 错误带 hint 人话，不吞成状态码
@@ -1873,7 +1874,7 @@ async function superSlotCall(slot, prompt, b, signal, onDelta, laneIdx = 0, onTo
     // 超级每路独立 core 通道真并行；汇总路无专属道，
     // 走 chat 池挑最闲通道，不排队等某一路的通道
     laneIdx == null ? pickChatChannel() : laneChannel(`super${laneIdx}`),
-    { idleMs: 180000, queueTimeoutMs: 120000, signal });
+    { idleMs: 1800000, queueTimeoutMs: 120000, signal });
   const body = r && r.body ? r.body : r;
   if (!r.ok || (body && body.ok === false))
     throw new Error((body && body.hint) || r.hint || '本机模型调用失败');
@@ -1913,7 +1914,8 @@ async function superMultiCompute(b, onEvent = () => {}, signal) {
   const foStates = foChains.map((chain, i) =>
     sanitizeLaneState(b.failover?.states?.[i], chain));
   const foActual = allSlots.map((slot, i) => foStates[i].active || slot);
-  const foLabel = i => foActual[i] === allSlots[i] ? baseLabels[i]
+  const foLabel = i => i >= allSlots.length ? `${baseLabels[0]}·周期纠偏`
+    : foActual[i] === allSlots[i] ? baseLabels[i]
     : `${superLaneLabel(foActual[i])}（替补中${isDegraded(allSlots[i], foActual[i]) ? '·降级' : ''}）`;
   const laneTracker = makeLaneTracker({
     barrenRounds: Math.max(1, Math.trunc(Number(b.laneBarrenRounds)) || 2),
@@ -2081,7 +2083,8 @@ async function superMultiCompute(b, onEvent = () => {}, signal) {
     const now = Date.now();
     if (!force && now - m.lastEmit < 200) return;
     m.lastEmit = now;
-    onEvent({ event: 'progress', kind: 'lane-rate', agent: `路${i + 1}`,
+    onEvent({ event: 'progress', kind: 'lane-rate',
+      agent: i >= allSlots.length ? '主智能体（周期纠偏）' : `路${i + 1}`,
       model: foLabel(i), phase: m.phase,
       tokens: m.base + (m.callReal ?? m.callEst), estimated: m.callReal === null && m.baseEstimated,
       reasoningTokens: m.reasoning, toolMs: m.toolMs, modelMs: m.modelMs,
@@ -2127,7 +2130,10 @@ async function superMultiCompute(b, onEvent = () => {}, signal) {
         verified: ev.verified, hash: ev.outputHash,
         isError: ev.phase === 'error' });
   };
+  let runningLanes = 0;
   const runLane = async (i, prompt, phase) => {
+    runningLanes++;
+    try {
     const t0 = Date.now();
     meters[i].promptEst += estimateTokensJs(prompt);
     const factsBefore = board.facts.filter(f => f.source === `路${i + 1}`).length;
@@ -2298,7 +2304,90 @@ async function superMultiCompute(b, onEvent = () => {}, signal) {
       if (cancelled) return budgetStopped ? '（token 预算熔断，本路已停，用已有黑板交付）' : graceAborted && !goalStopped ? '（慢路宽限超时，已放弃本路，用已完成路汇总）' : '（目标已达成，本路已取消早停）';
       throw e;
     }
+    } finally { runningLanes--; }
   };
+  // 主智能体周期纠偏：explore 并行期间每隔 correctionIntervalMs
+  // （默认 90s，0=禁用）主路模型读黑板纠偏补意图，不再只等
+  // 无可认领才 reason。独立计量（meters 末位），不抢 explore
+  // 路的账；无新事实且无人跑不烧，有路跑但无新事实=停滞照纠。
+  const correctionSteps = [];
+  let correctionTimer = null;
+  let correctionInFlight = null;
+  {
+    const correctionMs = b.correctionIntervalMs === 0 ? 0
+      : Math.min(1800000, Math.max(1000,
+        Math.trunc(Number(b.correctionIntervalMs)) || 90000));
+    if (correctionMs > 0 && allSlots.length >= 2) {
+      const ci = meters.length;
+      meters.push({ base: 0, callEst: 0, callReal: null, lastEmit: 0,
+        promptEst: 0, reasoning: 0, toolMs: 0, modelMs: 0, toolSince: 0,
+        phase: '周期纠偏待命' });
+      let factsAtCorrection = board.facts.length;
+      let correcting = false;
+      correctionTimer = setInterval(() => {
+        if (correcting || board.goal || budgetStopped || signal?.aborted) return;
+        const newFacts = board.facts.length - factsAtCorrection;
+        if (newFacts <= 0 && runningLanes === 0) return;
+        if (planningBudget && planningTokens >= planningBudget) {
+          onEvent({ event: 'progress', kind: 'thinking',
+            text: '规划 token 已达预算，本周期跳过纠偏（explore 继续）' });
+          return;
+        }
+        correcting = true;
+        factsAtCorrection = board.facts.length;
+        onEvent({ event: 'progress', kind: 'planning',
+          agent: `路1 ${labels[0]}`,
+          text: `主智能体周期纠偏（新 fact ${Math.max(0, newFacts)} 条 · 在跑 ${runningLanes} 路）· 读黑板判跑偏补意图` });
+        meters[ci].phase = '周期纠偏';
+        emitRate(ci, false, false, true);
+        let lineBuf = '';
+        correctionInFlight = superSlotCall(allSlots[0],
+          reasonPrompt(task, board.renderCompact(),
+            board.takePendingHints('周期纠偏')), b, signal,
+          (delta, usage, reasoningOnly) => {
+            if (delta) {
+              const dn = estimateTokensJs(delta);
+              meters[ci].callEst += dn;
+              planningTokens += dn;
+              if (reasoningOnly) meters[ci].reasoning += dn;
+              else {
+                lineBuf += delta;
+                let nl;
+                while ((nl = lineBuf.indexOf('\n')) >= 0) {
+                  board.ingestLine(lineBuf.slice(0, nl), '周期纠偏');
+                  lineBuf = lineBuf.slice(nl + 1);
+                  if (board.goal) stopOthers(0);
+                }
+              }
+            }
+            if (usage) {
+              const n = Number(usage.completion_tokens ?? usage.reply
+                ?? usage.output_tokens);
+              if (Number.isFinite(n) && n > 0) meters[ci].callReal = n;
+            }
+            emitRate(ci);
+          }, null, null)
+          .then(text => {
+            if (lineBuf) board.ingestLine(lineBuf, '周期纠偏');
+            if (board.goal) stopOthers(0);
+            correctionSteps.push({ agent: `路1 ${labels[0]}`,
+              phase: '周期纠偏', text });
+            wakeBoard();
+          })
+          .catch(() => { /* 纠偏失败不拖垮 explore，下周期再试 */ })
+          .finally(() => {
+            meters[ci].base += meters[ci].callReal ?? meters[ci].callEst;
+            meters[ci].baseEstimated = meters[ci].baseEstimated
+              || meters[ci].callReal === null;
+            meters[ci].callEst = 0; meters[ci].callReal = null;
+            meters[ci].phase = '周期纠偏待命';
+            factsAtCorrection = board.facts.length;
+            correcting = false;
+            emitRate(ci, false, false, true);
+          });
+      }, correctionMs);
+    }
+  }
   // 首轮：首路 bootstrap 分诊拆意图写关键事实入板，其余路
   // explore 独立探索（异构 Executor 分工）；其余路只等首批
   // 信号入板（见 bootstrapWaitMs），不串行等首路跑完。
@@ -2640,6 +2729,9 @@ async function superMultiCompute(b, onEvent = () => {}, signal) {
       }
     }
   }
+  if (correctionTimer) clearInterval(correctionTimer);
+  if (correctionInFlight) await correctionInFlight.catch(() => {});
+  steps.push(...correctionSteps);
   const okEntries = steps.map((x, i) => ({ x, i })).filter(({ i }) =>
     i >= settled.length || settled[i].status === 'fulfilled');
   const okSteps = okEntries.map(e => e.x);
@@ -3622,7 +3714,7 @@ const server = createServer({ maxHeaderSize: 65536 }, async (req, res) => {
           b.sessionId ? laneChannel(`chat${[...String(b.sessionId)]
             .reduce((a, c) => (a * 31 + c.charCodeAt(0)) >>> 0, 7) % 4}`)
             : pickChatChannel(),
-          { idleMs: 180000, queueTimeoutMs: 120000, signal: clientCtl.signal });
+          { idleMs: 1800000, queueTimeoutMs: 120000, signal: clientCtl.signal });
         const out = r && r.body ? r.body : r;
         if (!r.ok || (out && out.ok === false)) {
           const hint = scrubVerbatimText((out && out.hint) || r.hint || r.error || '模型调用失败');

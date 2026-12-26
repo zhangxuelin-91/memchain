@@ -10,10 +10,13 @@ use std::fmt;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-/// 商讨安全上限：最多轮数（防到时/收敛都不触发时无限烧钱）。
+/// 旧商讨轮数硬上限（0.6.4 已废：改新颖度自适应续跑+
+/// 停滞收尾，见 continuation）。保留常量仅作历史口径，
+/// 不再作为停止条件。
 pub const MAX_DISCUSS_ROUNDS: usize = 20;
-/// 商讨安全上限：商讨记录字符数上限（触顶停并在步骤里明说）。
-pub const MAX_DISCUSS_TRANSCRIPT_CHARS: usize = 120_000;
+/// 商讨记录压缩线（0.6.4：超线就地压缩继续，不再触顶停）。
+pub const MAX_DISCUSS_TRANSCRIPT_CHARS: usize =
+    crate::continuation::DISCUSS_COMPACT_CHARS;
 /// 副智能体收敛约定标记：同意已有结论且无新增分歧时以此开头。
 pub const CONVERGED_MARK: &str = "【收敛】";
 /// 商讨记录瘦身：超 8000 字只带头 2000 + 尾 6000（中段
@@ -54,6 +57,19 @@ pub fn straggler_grace() -> Duration {
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())
         .unwrap_or(180_000)
+        .min(1_800_000);
+    Duration::from_millis(ms)
+}
+
+/// 主智能体周期纠偏间隔：explore 并行期间主智能体每隔
+/// 这么久读一次黑板纠偏（判跑偏/补意图/淘汰矛盾意图），
+/// 不再只等无可认领时才 reason。环境变量
+/// MEMCHAIN_CORRECTION_INTERVAL_MS 可调（0=禁用），默认 90s。
+pub fn correction_interval() -> Duration {
+    let ms = std::env::var("MEMCHAIN_CORRECTION_INTERVAL_MS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(90_000)
         .min(1_800_000);
     Duration::from_millis(ms)
 }
@@ -358,9 +374,9 @@ impl AgentCaller for DirectoryCaller {
 /// `mode` 为 auto/discuss/split/single（auto 默认商讨）；
 /// `duration_secs` 商讨时长预算（秒）：商讨按情况进行、不按
 /// 固定轮数，至少商讨 1 轮，之后每轮结束检查——已用时长
-/// >= duration_secs 到时停、存活副全部以【收敛】开头则收敛停，
-/// 另有安全上限（[`MAX_DISCUSS_ROUNDS`] 轮 /
-/// [`MAX_DISCUSS_TRANSCRIPT_CHARS`] 字符）防无限商讨。
+/// >= duration_secs 到软检查点：最近发言仍有新颖度则自适应
+/// 延长续跑（无轮数硬上限），存活副全部以【收敛】开头则
+/// 收敛停，连续低新颖度停滞收尾；记录超线就地压缩不断。
 /// duration_secs=0 时商讨 1 轮即停。分方向/单智能体不受时长影响。
 pub fn execute_multi(
     caller: &dyn AgentCaller,
@@ -610,6 +626,21 @@ pub fn execute_multi_with_events_budget(
     on_event: &(dyn Fn(&ProgressEvent) + Sync),
     token_budget: u64,
 ) -> Result<MultiOutcome, AgentError> {
+    execute_multi_impl(caller, slots, mode, duration_secs, task,
+        on_event, token_budget, correction_interval())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_multi_impl(
+    caller: &dyn AgentCaller,
+    slots: &[Option<Slot>],
+    mode: &str,
+    duration_secs: u64,
+    task: &str,
+    on_event: &(dyn Fn(&ProgressEvent) + Sync),
+    token_budget: u64,
+    correction: Duration,
+) -> Result<MultiOutcome, AgentError> {
     let started_all = Instant::now();
     let emit = |agent: &str, phase: &str, kind: &str, text: String| {
         on_event(&ProgressEvent::plain(
@@ -628,7 +659,7 @@ pub fn execute_multi_with_events_budget(
         on_event(&ev);
     };
     // 聚合速率表：各路 token 事件汇入同一 tracker，lane-rate
-    // 事件带本路与聚合（=各路之和）快照，面板实时显示。
+    // 事件带本路与聚合（共同窗口真算）快照，面板实时显示。
     let tracker = std::sync::Mutex::new(RateTracker::new());
     let rate_emit_at = std::sync::Mutex::new(HashMap::<String, Instant>::new());
     let emit_rate = |agent: &str, phase: &str, model: &str, force: bool| {
@@ -825,7 +856,10 @@ pub fn execute_multi_with_events_budget(
             // 自动选路时调用方用 guard::TierPlan::max_lanes。
             let preflight = crate::guard::build_preflight(task, &[]);
             let tier_plan = preflight.tier.plan();
-            let max_replans = tier_plan.refine_rounds.max(1) + 1;
+            // 0.6.4 自适应续跑：重规划次数不是硬上限，新 fact
+            // 持续产出时动态延长（见空闲路重规划裁决）
+            let max_replans = std::sync::atomic::AtomicUsize::new(
+                tier_plan.refine_rounds.max(1) + 1);
             // 黑板先建：bootstrap（主路）失败降级为兜底 intent
             // 由其余路 explore，黑板/Hint 不丢、不整轮报错
             // （单路时 explore 再试一次主路，失败才报错）。
@@ -933,7 +967,111 @@ pub fn execute_multi_with_events_budget(
             let lane_pruned: Vec<std::sync::atomic::AtomicBool> =
                 workers.iter().map(|_| std::sync::atomic::AtomicBool::new(false)).collect();
             let grace = straggler_grace();
+            let correction_done = std::sync::atomic::AtomicBool::new(false);
             let per_worker: Vec<Vec<StepResult>> = std::thread::scope(|scope| {
+                // 主智能体周期纠偏线程：explore 并行跑时周期
+                // 读黑板纠偏补意图（独立计量路，不与主路 explore
+                // 抢同一速率账）；无新事实且无人认领中不烧，
+                // 有路在跑但无新事实 = 停滞，照样纠偏换路线。
+                let correction_handle = {
+                    let board = &board;
+                    let stop = &stop;
+                    let correction_done = &correction_done;
+                    let replan_lock = &replan_lock;
+                    let facts_baseline = &facts_baseline;
+                    let claim_cap = &claim_cap;
+                    let main_plan_tokens = &main_plan_tokens;
+                    let tracker = &tracker;
+                    let emit = &emit;
+                    let emit_rate = &emit_rate;
+                    let emit_board = &emit_board;
+                    let profiler = &profiler;
+                    let workers_len = workers.len();
+                    scope.spawn(move || {
+                        let mut steps: Vec<StepResult> = Vec::new();
+                        let interval = correction;
+                        if interval.is_zero() || workers_len < 2 {
+                            return steps;
+                        }
+                        let agent = "主智能体（周期纠偏）";
+                        let mut last = Instant::now();
+                        let mut facts_at = board.fact_count();
+                        loop {
+                            std::thread::sleep(
+                                (interval / 4).clamp(Duration::from_millis(10),
+                                    Duration::from_millis(250)));
+                            if correction_done.load(std::sync::atomic::Ordering::SeqCst)
+                                || stop.stopped() || board.goal().is_some() {
+                                break;
+                            }
+                            if last.elapsed() < interval {
+                                continue;
+                            }
+                            let new_facts = board.fact_count().saturating_sub(facts_at);
+                            let active = board.active_claims(now_ms(), CLAIM_LEASE_MS);
+                            last = Instant::now();
+                            if new_facts == 0 && active == 0 {
+                                continue; // 没人在跑且无新事实，工人自会收尾
+                            }
+                            if main_plan_tokens.load(std::sync::atomic::Ordering::SeqCst)
+                                >= main_plan_budget().min(planning_budget) {
+                                emit("主智能体", "周期纠偏", "thinking",
+                                    "规划 token 已达预算，本周期跳过纠偏（explore 继续）".to_string());
+                                continue;
+                            }
+                            let Ok(_guard) = replan_lock.try_lock() else {
+                                continue; // 正在重规划，下周期再纠
+                            };
+                            if correction_done.load(std::sync::atomic::Ordering::SeqCst)
+                                || stop.stopped() || board.goal().is_some() {
+                                break;
+                            }
+                            emit("主智能体", "周期纠偏", "planning", format!(
+                                "主智能体周期纠偏（新 fact {new_facts} 条 · 在跑认领 {active}）· 读黑板判跑偏补意图"));
+                            let hints = board.take_pending_hints(agent);
+                            let before = tracker.lock()
+                                .unwrap_or_else(|e| e.into_inner()).lane_tokens(agent);
+                            let compact = profiler.timed(Stage::Board, agent,
+                                || board.render_compact());
+                            let rt = call_inner(profiler, caller, tracker, emit, emit_rate,
+                                main, agent, "周期纠偏",
+                                &reason_prompt(task, &compact, &hints),
+                                "周期纠偏：只判跑偏、淘汰矛盾意图、补新意图；无新意图只写一句。",
+                                Some(stop), None, Some(board));
+                            let after = tracker.lock()
+                                .unwrap_or_else(|e| e.into_inner()).lane_tokens(agent);
+                            main_plan_tokens.fetch_add(after.saturating_sub(before),
+                                std::sync::atomic::Ordering::SeqCst);
+                            match rt {
+                                Ok(text) => {
+                                    board.ingest(&text, "reason");
+                                    facts_at = board.fact_count();
+                                    facts_baseline.store(board.fact_count(),
+                                        std::sync::atomic::Ordering::SeqCst);
+                                    emit_board(agent, board);
+                                    steps.push(StepResult {
+                                        agent: "主智能体".to_string(),
+                                        phase: "周期纠偏".to_string(),
+                                        text,
+                                    });
+                                    if board.claimable() > 0 {
+                                        claim_cap.fetch_add(workers_len * 3,
+                                            std::sync::atomic::Ordering::SeqCst);
+                                    }
+                                    if let Some((who, goal)) = board.goal() {
+                                        stop.stop(&format!("{who} 命中目标：{goal}"));
+                                        break;
+                                    }
+                                }
+                                Err(_) => {
+                                    // 纠偏失败不拖垮 explore，下周期再试
+                                    facts_at = board.fact_count();
+                                }
+                            }
+                        }
+                        steps
+                    })
+                };
                 let handles: Vec<_> = workers
                     .iter()
                     .enumerate()
@@ -946,6 +1084,7 @@ pub fn execute_multi_with_events_budget(
                         let first_err = &first_err;
                         let any_ok = &any_ok;
                         let replans = &replans;
+                        let max_replans = &max_replans;
                         let facts_baseline = &facts_baseline;
                         let replan_lock = &replan_lock;
                         let budget_warned = &budget_warned;
@@ -987,7 +1126,18 @@ pub fn execute_multi_with_events_budget(
                                 }
                                 if claims_taken.load(std::sync::atomic::Ordering::SeqCst)
                                     >= claim_cap.load(std::sync::atomic::Ordering::SeqCst) {
-                                    break;
+                                    // 0.6.4 自适应续跑：还有可认领
+                                    // intent 说明探索仍在产出新
+                                    // 路线，延长认领额度继续，
+                                    // 不硬停；无可认领才退出
+                                    if board.claimable() > 0 && board.goal().is_none() {
+                                        claim_cap.fetch_add(workers_ref.len() * 3,
+                                            std::sync::atomic::Ordering::SeqCst);
+                                        emit(&agent, "自适应续跑", "thinking",
+                                            "仍有新 intent 可认领，延长探索额度继续（无硬停）".to_string());
+                                    } else {
+                                        break;
+                                    }
                                 }
                                 let Some(intent_id) = board.claim_next(&agent, now_ms(), CLAIM_LEASE_MS) else {
                                     let active = board.active_claims(now_ms(), CLAIM_LEASE_MS);
@@ -995,8 +1145,21 @@ pub fn execute_multi_with_events_budget(
                                         // 无人在跑：有新 fact 才
                                         // reason（不每轮全量思考），
                                         // 空闲路直接重规划不等齐
+                                        // 新 fact 持续产出（>=3 条）
+                                        // 时重规划额度自适应延长，
+                                        // 不因次数到顶丢弃新事实
+                                        if replans.load(std::sync::atomic::Ordering::SeqCst)
+                                                >= max_replans.load(std::sync::atomic::Ordering::SeqCst)
+                                            && board.fact_count() >= facts_baseline
+                                                .load(std::sync::atomic::Ordering::SeqCst) + 3 {
+                                            max_replans.fetch_add(1,
+                                                std::sync::atomic::Ordering::SeqCst);
+                                            emit(&agent, "自适应续跑", "thinking",
+                                                "新 fact 持续产出，延长重规划额度继续（无硬停）".to_string());
+                                        }
                                         let want_replan = board.goal().is_none()
-                                            && replans.load(std::sync::atomic::Ordering::SeqCst) < max_replans
+                                            && replans.load(std::sync::atomic::Ordering::SeqCst)
+                                            < max_replans.load(std::sync::atomic::Ordering::SeqCst)
                                             && board.fact_count()
                                                 > facts_baseline.load(std::sync::atomic::Ordering::SeqCst);
                                         if !want_replan { break; }
@@ -1017,7 +1180,8 @@ pub fn execute_multi_with_events_budget(
                                             continue;
                                         };
                                         // 抢到锁后复查（别的路可能已重规划）
-                                        if replans.load(std::sync::atomic::Ordering::SeqCst) >= max_replans
+                                        if replans.load(std::sync::atomic::Ordering::SeqCst)
+                                            >= max_replans.load(std::sync::atomic::Ordering::SeqCst)
                                             || board.fact_count()
                                                 <= facts_baseline.load(std::sync::atomic::Ordering::SeqCst)
                                             || board.claimable() > 0 {
@@ -1084,13 +1248,15 @@ pub fn execute_multi_with_events_budget(
                                     // 规划预算门控共用，不另起计数）
                                     if wi == 0 && !stop.stopped()
                                         && board.goal().is_none()
-                                        && replans.load(std::sync::atomic::Ordering::SeqCst) < max_replans
+                                        && replans.load(std::sync::atomic::Ordering::SeqCst)
+                                            < max_replans.load(std::sync::atomic::Ordering::SeqCst)
                                         && board.fact_count()
                                             > facts_baseline.load(std::sync::atomic::Ordering::SeqCst)
                                         && main_plan_tokens.load(std::sync::atomic::Ordering::SeqCst)
                                             < main_plan_budget().min(planning_budget) {
                                         if let Ok(_guard) = replan_lock.try_lock() {
-                                            if replans.load(std::sync::atomic::Ordering::SeqCst) < max_replans
+                                            if replans.load(std::sync::atomic::Ordering::SeqCst)
+                                            < max_replans.load(std::sync::atomic::Ordering::SeqCst)
                                                 && board.fact_count()
                                                     > facts_baseline.load(std::sync::atomic::Ordering::SeqCst)
                                                 && board.claimable() == 0 {
@@ -1265,10 +1431,13 @@ pub fn execute_multi_with_events_budget(
                         })
                     })
                     .collect();
-                handles
+                let mut out: Vec<Vec<StepResult>> = handles
                     .into_iter()
                     .map(|h| h.join().unwrap_or_default())
-                    .collect()
+                    .collect();
+                correction_done.store(true, std::sync::atomic::Ordering::SeqCst);
+                out.push(correction_handle.join().unwrap_or_default());
+                out
             });
             let done: Vec<StepResult> = per_worker.into_iter().flatten().collect();
             if !any_ok.load(std::sync::atomic::Ordering::SeqCst) {
@@ -1539,6 +1708,14 @@ pub fn execute_multi_with_events_budget(
                 subs.iter().map(|_| std::sync::atomic::AtomicBool::new(false)).collect();
             let lane_call_since: Vec<std::sync::Mutex<Option<Instant>>> =
                 subs.iter().map(|_| std::sync::Mutex::new(None)).collect();
+            // 0.6.4 自适应续跑共享态：软截止可延长、新颖度
+            // 全局已见词集、停滞标记（无轮数/记录硬停）
+            let deadline_secs = std::sync::atomic::AtomicU64::new(duration_secs);
+            let extensions = std::sync::atomic::AtomicUsize::new(0);
+            let seen_tokens = std::sync::Mutex::new(std::collections::HashSet::new());
+            let recent_novelty = std::sync::Mutex::new(1.0f64);
+            let extend_lock = std::sync::Mutex::new(());
+            let discuss_stalled = std::sync::atomic::AtomicBool::new(false);
             // (lane, round, step, converged, failed)
             type LaneOut = (usize, Vec<(usize, StepResult, bool, bool)>, Option<AgentError>);
             let per_lane: Vec<LaneOut> = std::thread::scope(|scope| {
@@ -1549,7 +1726,9 @@ pub fn execute_multi_with_events_budget(
                         if finished >= subs.len() { break; }
                         if grace > Duration::ZERO {
                             let overtime = started.elapsed()
-                                >= Duration::from_secs(duration_secs) + grace
+                                >= Duration::from_secs(
+                                    deadline_secs.load(std::sync::atomic::Ordering::SeqCst))
+                                    + grace
                                 && duration_secs > 0;
                             for i in 0..subs.len() {
                                 if lane_finished[i].load(std::sync::atomic::Ordering::SeqCst) {
@@ -1580,6 +1759,12 @@ pub fn execute_multi_with_events_budget(
                     let lane_pruned = &lane_pruned;
                     let lane_finished = &lane_finished;
                     let lane_call_since = &lane_call_since;
+                    let deadline_secs = &deadline_secs;
+                    let extensions = &extensions;
+                    let seen_tokens = &seen_tokens;
+                    let recent_novelty = &recent_novelty;
+                    let extend_lock = &extend_lock;
+                    let discuss_stalled = &discuss_stalled;
                     let tracker = &tracker;
                     let emit = &emit;
                     let emit_rate = &emit_rate;
@@ -1593,14 +1778,53 @@ pub fn execute_multi_with_events_budget(
                         };
                         let mut my: Vec<(usize, StepResult, bool, bool)> = Vec::new();
                         let mut my_err: Option<AgentError> = None;
-                        for r in 1..=MAX_DISCUSS_ROUNDS {
-                            // 至少发言 1 轮；之后到时/记录触顶不再开新轮
-                            if r > 1 && started.elapsed() >= Duration::from_secs(duration_secs) {
-                                break;
+                        let mut stall_rounds = 0usize;
+                        let mut r = 0usize;
+                        loop {
+                            r += 1;
+                            // 至少发言 1 轮；之后到软截止先裁决
+                            // 自适应续跑：最近发言仍有新颖度就
+                            // 延长截止继续（无轮数硬上限），
+                            // 无新意才停。延长只由一路执行。
+                            if r > 1 && started.elapsed() >= Duration::from_secs(
+                                deadline_secs.load(std::sync::atomic::Ordering::SeqCst)) {
+                                let extended = {
+                                    let _g = extend_lock.lock()
+                                        .unwrap_or_else(|e| e.into_inner());
+                                    if started.elapsed() < Duration::from_secs(
+                                        deadline_secs.load(std::sync::atomic::Ordering::SeqCst)) {
+                                        true // 别的路刚延长过
+                                    } else {
+                                        let novelty = *recent_novelty.lock()
+                                            .unwrap_or_else(|e| e.into_inner());
+                                        match crate::continuation::discuss_extension_secs(
+                                            duration_secs, novelty) {
+                                            Some(ext) => {
+                                                deadline_secs.fetch_add(ext,
+                                                    std::sync::atomic::Ordering::SeqCst);
+                                                let n = extensions.fetch_add(1,
+                                                    std::sync::atomic::Ordering::SeqCst) + 1;
+                                                emit("主智能体", "自适应续跑", "thinking",
+                                                    format!("商讨到设定时长仍有新进展（新颖度 {novelty:.2}），自适应续跑第 {n} 次 +{ext}s，无硬停"));
+                                                true
+                                            }
+                                            None => false,
+                                        }
+                                    }
+                                };
+                                if !extended { break; }
                             }
-                            if transcript.lock().unwrap_or_else(|e| e.into_inner())
-                                .chars().count() >= MAX_DISCUSS_TRANSCRIPT_CHARS {
-                                break;
+                            // 记录超线就地压缩继续，不触顶停
+                            {
+                                let mut tr = transcript.lock()
+                                    .unwrap_or_else(|e| e.into_inner());
+                                let (compacted, changed) =
+                                    crate::continuation::compact_transcript(&tr);
+                                if changed {
+                                    *tr = compacted;
+                                    emit("主智能体", "记录压缩", "thinking",
+                                        "商讨记录超线已自适应压缩（头尾保留），继续商讨不断".to_string());
+                                }
                             }
                             let shown = {
                                 let t = transcript.lock()
@@ -1640,6 +1864,31 @@ pub fn execute_multi_with_events_budget(
                                         step.text.clone());
                                     my.push((r, step, converged, false));
                                     if converged { break; }
+                                    // 新颖度/停滞：复读无新意连续
+                                    // 达标该路收尾（防原地打转烧
+                                    // token），有新意清零续跑
+                                    let novelty = {
+                                        let mut seen = seen_tokens.lock()
+                                            .unwrap_or_else(|e| e.into_inner());
+                                        let n = crate::continuation::novelty_ratio(
+                                            &my.last().unwrap().1.text, &seen);
+                                        crate::continuation::absorb_tokens(
+                                            &my.last().unwrap().1.text, &mut seen);
+                                        n
+                                    };
+                                    *recent_novelty.lock()
+                                        .unwrap_or_else(|e| e.into_inner()) = novelty;
+                                    if novelty < crate::continuation::DISCUSS_NOVELTY_MIN {
+                                        stall_rounds += 1;
+                                        if stall_rounds
+                                            >= crate::continuation::DISCUSS_STALL_ROUNDS {
+                                            discuss_stalled.store(true,
+                                                std::sync::atomic::Ordering::SeqCst);
+                                            break;
+                                        }
+                                    } else {
+                                        stall_rounds = 0;
+                                    }
                                 }
                                 Err(e) => {
                                     let pruned = lane_pruned[i]
@@ -1698,26 +1947,28 @@ pub fn execute_multi_with_events_budget(
                 let alive: Vec<_> = last.values().filter(|(_, f)| !f).collect();
                 !alive.is_empty() && alive.iter().all(|(c, _)| *c)
             };
-            let hit_cap = indexed.iter().any(|(r, _, _, _, _)| *r >= MAX_DISCUSS_ROUNDS)
-                || transcript.lock().unwrap_or_else(|e| e.into_inner())
-                    .chars().count() >= MAX_DISCUSS_TRANSCRIPT_CHARS;
+            let ext_n = extensions.load(std::sync::atomic::Ordering::SeqCst);
+            let stalled = discuss_stalled.load(std::sync::atomic::Ordering::SeqCst);
             let mut steps: Vec<StepResult> = indexed.into_iter()
                 .map(|(_, _, step, _, _)| step).collect();
             if !any_ok {
                 return Err(first_err.map(|(_, e)| e)
                     .expect("全部副失败必有首个错误"));
             }
+            let ext_note = if ext_n > 0 {
+                format!("（期间自适应续跑 {ext_n} 次）")
+            } else { String::new() };
             let stop_reason = if all_converged {
-                "各方已收敛（无新增分歧），提前停止商讨".to_string()
-            } else if hit_cap {
-                format!("已达安全上限（最多 {MAX_DISCUSS_ROUNDS} 轮 / 商讨记录 {MAX_DISCUSS_TRANSCRIPT_CHARS} 字符），提前停止商讨，防无限商讨")
+                format!("各方已收敛（无新增分歧），提前停止商讨{ext_note}")
+            } else if stalled {
+                format!("发言连续无新意（停滞），自适应收尾停止商讨{ext_note}")
             } else if lane_pruned.iter()
                 .any(|f| f.load(std::sync::atomic::Ordering::SeqCst)) {
-                format!("长尾剪枝：慢路超过宽限 {}s 未回已放弃，用已有商讨裁决", grace.as_secs())
+                format!("长尾剪枝：慢路超过宽限 {}s 未回已放弃，用已有商讨裁决{ext_note}", grace.as_secs())
             } else {
-                format!("已到设定商讨时长（{duration_secs} 秒），停止商讨")
+                format!("已到设定商讨时长（{duration_secs} 秒）且无新进展，停止商讨{ext_note}")
             };
-            if hit_cap && !all_converged {
+            if stalled && !all_converged {
                 let step = StepResult {
                     agent: "主智能体".to_string(),
                     phase: "商讨停止".to_string(),
@@ -1968,8 +2219,10 @@ mod tests {
     }
 
     #[test]
-    fn discuss_safety_cap_rounds_and_transcript() {
-        // 永不收敛 + 时长给足：20 轮安全上限触顶停，步骤里明说
+    fn discuss_no_hard_cap_stall_and_compaction() {
+        // 0.6.4 无硬停：永不收敛但复读无新意 → 停滞收尾
+        // （首轮新颖 + 连续 3 轮低新颖 = 4 步 + 停止步），
+        // 不再跑满旧 20 轮上限
         let mock = MockCaller::new(|_, system, _| {
             if system.contains("综合商讨") {
                 Ok("裁决".into())
@@ -1985,18 +2238,15 @@ mod tests {
             "t",
         )
         .unwrap();
-        assert_eq!(out.steps.len(), MAX_DISCUSS_ROUNDS + 1);
+        assert_eq!(out.steps.len(), 5, "{:?}", out.steps.iter().map(|s| &s.phase).collect::<Vec<_>>());
         let stop = out.steps.last().unwrap();
         assert_eq!(stop.phase, "商讨停止");
-        assert!(stop.text.contains("安全上限"), "{}", stop.text);
+        assert!(stop.text.contains("停滞"), "{}", stop.text);
         let calls = mock.calls.lock().unwrap();
-        assert!(calls
-            .last()
-            .unwrap()
-            .2
-            .contains("商讨停止原因：已达安全上限"));
+        assert!(calls.last().unwrap().2.contains("商讨停止原因：发言连续无新意"));
         drop(calls);
-        // 单轮发言超记录长度上限：首轮结束即触顶停
+        // 单轮发言超记录压缩线：就地压缩继续（不触顶停），
+        // 复读停滞后收尾；步数 > 旧口径的 2 步证明续跑过
         let mock = MockCaller::new(|_, system, _| {
             if system.contains("综合商讨") {
                 Ok("裁决".into())
@@ -2012,8 +2262,43 @@ mod tests {
             "t",
         )
         .unwrap();
-        assert_eq!(out.steps.len(), 2);
-        assert_eq!(out.steps[1].phase, "商讨停止");
+        assert_eq!(out.steps.len(), 5);
+        assert_eq!(out.steps[4].phase, "商讨停止");
+    }
+
+    #[test]
+    fn discuss_adaptive_extension_past_soft_deadline() {
+        // 设定时长 1s，每轮发言都有新词且慢：到时自适应
+        // 续跑越过软截止，第 4 轮收敛才停（旧口径到时硬停）
+        let counter = std::sync::atomic::AtomicUsize::new(0);
+        let mock = MockCaller::new(move |_, system, _| {
+            if system.contains("综合商讨") {
+                Ok("裁决".into())
+            } else {
+                std::thread::sleep(Duration::from_millis(600));
+                let n = counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if n >= 3 {
+                    Ok("【收敛】同意".into())
+                } else {
+                    Ok(format!("alpha{n} bravo{n} charlie{n} delta{n} echo{n} foxtrot{n}"))
+                }
+            }
+        });
+        let start = Instant::now();
+        let out = execute_multi(
+            &mock,
+            &slots(&["main / m0", "sub1 / m1"]),
+            "discuss",
+            1,
+            "t",
+        )
+        .unwrap();
+        assert!(start.elapsed() > Duration::from_secs(2),
+            "应续跑越过 1s 软截止: {:?}", start.elapsed());
+        assert_eq!(out.steps.len(), 4, "{:?}", out.steps);
+        let calls = mock.calls.lock().unwrap();
+        assert!(calls.last().unwrap().2.contains("自适应续跑"),
+            "{}", calls.last().unwrap().2);
     }
 
     #[test]
@@ -2119,6 +2404,40 @@ mod tests {
         assert!(board_step.text.contains("支撑 F10"), "GOAL 支撑引用入板");
         assert!(board_step.text.contains("清单·题型"), "preflight 清单首批 fact 入板");
         assert!(out.final_text.contains("护栏检查"), "终检段附交付");
+    }
+
+    #[test]
+    fn main_agent_periodic_correction_during_explore() {
+        // explore 慢跑 800ms，纠偏间隔 200ms：主智能体应
+        // 在 explore 未结束时周期读黑板纠偏（旧口径只等无
+        // 可认领才 reason，慢路期间主智能体不纠偏）
+        let mock = MockCaller::new(|_, system, user| {
+            if system.contains("只规划不解题") {
+                Ok("FACT: 入口在 chall.py | 证据：ls 命中\nINTENT[F1]: 慢方向深挖".into())
+            } else if system.contains("Planner/reason") && user.contains("周期纠偏") {
+                Ok("INTENT[F1]: 纠偏补的并行方向".into())
+            } else if system.contains("Planner/reason") {
+                Ok("无新意图".into())
+            } else if system.contains("explore/Executor") {
+                if user.contains("慢方向") {
+                    std::thread::sleep(Duration::from_millis(800));
+                    Ok("FACT: 慢方向产出 | 证据：跑通".into())
+                } else {
+                    Ok("FACT: 纠偏方向产出 | 证据：跑通".into())
+                }
+            } else {
+                Ok("合并结论".into())
+            }
+        });
+        let out = execute_multi_impl(&mock,
+            &slots(&["main / m0", "sub1 / m1"]),
+            "execute", 1800, "解题", &|_| {}, 1_500_000,
+            Duration::from_millis(200)).unwrap();
+        assert!(out.steps.iter().any(|s| s.phase == "周期纠偏"),
+            "应有周期纠偏步: {:?}", out.steps.iter().map(|s| &s.phase).collect::<Vec<_>>());
+        let calls = mock.calls.lock().unwrap();
+        assert!(calls.iter().any(|(_, s, u)| s.contains("Planner/reason")
+            && u.contains("周期纠偏")), "纠偏调用应带周期纠偏口径");
     }
 
     #[test]

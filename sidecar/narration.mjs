@@ -44,6 +44,41 @@ export function humanizeTool(name, detail = '') {
   return name ? `正在用「${clip(name, 24)}」处理这一步` : '正在处理这一步';
 }
 
+// 工具错误 → 人话：说清卡在哪、正在怎么绕，原文只留短摘
+// 要（不把英文堆栈/errno 原样甩给用户）。category 供去重：
+// 同一路同一类错误重复出现只报一次。
+const TOOL_ERROR_RULES = [
+  ['not-found', /enoent|no such file|not found.*(file|path)|文件不存在|找不到文件|路径不存在/i,
+    '要找的文件/路径不存在，正在换路径重新定位'],
+  ['permission', /eacces|eperm|permission denied|access denied|权限不足|拒绝访问|越界.*拒绝/i,
+    '没权限碰这个位置，正在换目录或等权限档调整'],
+  ['timeout', /timed? ?out|etimedout|超时/i,
+    '这步等太久超时了，正在缩小范围或拆小步重试'],
+  ['no-tool', /command not found|not recognized as|未安装|找不到命令|no such command/i,
+    '要用的工具没装，正在给安装命令或换等价工具'],
+  ['conn', /econnrefused|connection refused|连接被拒绝|连不上|无法连接|econnreset/i,
+    '连不上目标服务，正在查端口和服务是否开着'],
+  ['auth', /\b401\b|\b403\b|unauthorized|forbidden|密钥.*(无效|错误)|鉴权失败/i,
+    '密钥或权限被对方拒绝，正在换可用凭据或路线'],
+  ['rate', /\b429\b|rate.?limit|限流|too many requests/i,
+    '被限流了，正在等一等或换一路继续'],
+  ['dep', /module not found|no module named|importerror|cannot find module|缺.*(库|依赖|模块)/i,
+    '缺依赖库，正在装依赖或改用已有库'],
+  ['syntax', /syntaxerror|syntax error|语法错误|parse error|解析失败/i,
+    '脚本/数据格式有错，正在改了再跑'],
+  ['verify', /校验不通过|验证失败|incorrect|wrong|不正确/i,
+    '验证没通过，说明假设不对，正在换假设'],
+];
+export function humanizeToolError(name, detail = '') {
+  const raw = clip(detail || name || '', 60);
+  const hay = `${name || ''} ${detail || ''}`;
+  for (const [category, re, human] of TOOL_ERROR_RULES)
+    if (re.test(hay)) return { category, text: raw ? `${human}（原文：${raw}）` : human };
+  return { category: 'generic',
+    text: raw ? `这步没跑通，正在看输出换办法（原文：${raw}）`
+      : '这步没跑通，正在换办法绕过去' };
+}
+
 // 文本关键词 → 阶段信号（fact/intent/工具细节里出现即推进）
 const STAGE_SIGNALS = [
   ['验证', /校验|验证|远端.*(correct|通过)|flag\s*\{|拿到\s*flag|目标达成|复现成功/i],
@@ -116,6 +151,10 @@ export function createNarrator(opts = {}) {
   let doneAll = false;
   const facts = [];        // {text, evidence, source}
   const seenRejected = new Set();   // 全量快照重复帧去重
+  const seenToolErrors = new Set(); // 同路同类工具错误只报一次
+  const seenFactKeys = new Set();   // 事实近重复去重（归一化）
+  let lastHeadline = '';            // 同 headline 连发去重
+  let lastHeadlineAt = 0;
   const seenEliminated = new Set(); // 同上（淘汰只报一次）
   const aliveIntents = []; // {id?, text, claimedBy}
   const history = [];      // 已发播报（时间线回看）
@@ -216,7 +255,12 @@ export function createNarrator(opts = {}) {
       snap.next, snap.stuck, snap.eta.text,
       ...snap.lanes.map(l => `${l.label}|${l.state}|${l.doing}`)].join('§');
     if (!force && sig === lastSig) return null;
+    // 播报去重：同一 headline 30 秒内连发（工具重试/心跳
+    // 抖动只改细节）不重复刷屏，状态已静默更新进快照
+    if (!force && headline && headline === lastHeadline
+      && now() - lastHeadlineAt < 30000) return null;
     lastSig = sig;
+    if (headline) { lastHeadline = headline; lastHeadlineAt = now(); }
     snap.signature = sig;
     history.push(snap);
     return { event: 'progress', kind: 'narration',
@@ -255,7 +299,8 @@ export function createNarrator(opts = {}) {
           || aliveIntents.find(i => !i.claimedBy);
         if (it) it.claimedBy = ev.agent;
         scanStage(intentText);
-        headline = `${l.role}认领了新方向`; progress(); break;
+        headline = intentText ? `${l.role}认领了新方向「${clip(intentText, 30)}」`
+          : `${l.role}认领了新方向`; progress(); break;
       }
       case 'tool-start': {
         const l = ensureLane(ev.agent);
@@ -267,16 +312,24 @@ export function createNarrator(opts = {}) {
       }
       case 'tool-done': {
         const l = ensureLane(ev.agent);
+        for (const k of [...seenToolErrors])
+          if (k.startsWith(`${ev.agent}|`)) seenToolErrors.delete(k);
         l.doing = '刚拿到工具结果，正在判断说明了什么';
         scanStage(ev.detail);
         headline = `${l.role}一步实测完成`; progress(); break;
       }
       case 'tool-error': {
         const l = ensureLane(ev.agent);
-        l.doing = '这步工具出错，正在换办法绕过去';
-        stuck = `${l.role}工具出错：${clip(ev.detail || ev.name, 50)}`;
+        const human = humanizeToolError(ev.name, ev.detail);
+        l.doing = human.text;
+        stuck = `${l.role}工具出错：${human.text}`;
         stuckSince = now();
-        headline = `${l.role}碰到工具错误`; break;
+        // 同路同类错误重复（重试连环失败）只报第一次，
+        // 后续静默更新卡点，不刷屏
+        const ekey = `${ev.agent}|${human.category}`;
+        if (seenToolErrors.has(ekey)) return null;
+        seenToolErrors.add(ekey);
+        headline = `${l.role}碰到工具错误：${human.text.split('，')[0]}`; break;
       }
       case 'board': {
         const b = ev.board || {};
@@ -284,7 +337,10 @@ export function createNarrator(opts = {}) {
         for (const f of b.facts || []) {
           // 全量快照含 F0 题面（id 0），不是确认事实，不计数
           if (f.id === 0) continue;
-          if (f.text && !facts.some(x => x.text === f.text)) {
+          const factKey = String(f.text || '').toLowerCase()
+            .replace(/[\s，。；：、,.!?！？|｜\-—_]+/g, '');
+          if (f.text && factKey && !seenFactKeys.has(factKey)) {
+            seenFactKeys.add(factKey);
             facts.push({ text: clip(f.text, 120), evidence: f.evidence || null,
               source: f.source || ev.agent || '' });
             scanStage(f.text);
@@ -361,7 +417,8 @@ export function createNarrator(opts = {}) {
       case 'lane-failed': {
         const l = ensureLane(ev.agent);
         l.state = '失败'; l.doing = '这一路失败，其余路继续，不拖全队';
-        stuck = `${l.role}失败：${clip(ev.text, 56)}`; stuckSince = now();
+        stuck = `${l.role}失败：${humanizeToolError('', ev.text).text}`;
+        stuckSince = now();
         headline = `${l.role}失败，其余路继续`; break;
       }
       case 'summary-start': {

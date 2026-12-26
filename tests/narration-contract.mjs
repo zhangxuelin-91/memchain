@@ -4,7 +4,7 @@
 // 本地模板生成零模型 token：引擎无任何模型调用，纯事件驱动。
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { createNarrator, normalizeEvent, humanizeTool }
+import { createNarrator, normalizeEvent, humanizeTool, humanizeToolError }
   from '../sidecar/narration.mjs';
 
 let clock = 1_000_000;
@@ -165,6 +165,43 @@ assert.ok(!/#[0-9a-f]{3,8}\b/i.test(narrCss.replace(/rgba\([^)]*\)/g, '')),
   '播报样式黑白：无彩色 hex');
 assert.match(server, /createNarrator/, 'sidecar 本地叙述引擎');
 assert.match(server, /kind: 'board'/, '黑板增量事件喂叙述引擎');
+
+// 13) 播报去重 + 工具错误人话
+{
+  const n2 = createNarrator({ now, lanes: ['路1 主路', '路2 副'] });
+  const err = (result) => n2.push({ event: 'tool', phase: 'error',
+    agent: '路2 副', name: 'exec', result });
+  const f1 = err('ENOENT: no such file or directory, open /tmp/a.zip');
+  assert.ok(f1 && /文件\/路径不存在/.test(f1.text), `工具错误人话: ${f1?.text}`);
+  assert.ok(!/ENOENT: no such file or directory, open/.test(
+    f1.text.replace(/（原文：[^）]*）/g, '')), '原文只留短摘要不整段甩');
+  tick(1000);
+  assert.equal(err('ENOENT: no such file or directory, open /tmp/b.zip'), null,
+    '同路同类工具错误重复只报一次');
+  tick(1000);
+  const f2 = err('Connection refused 127.0.0.1:8080');
+  assert.ok(f2 && /连不上目标服务/.test(f2.text), '换类错误照常播报');
+  assert.match(humanizeToolError('exec', 'bash: nmap: command not found').text,
+    /工具没装/);
+  assert.match(humanizeToolError('exec', 'ModuleNotFoundError: No module named z3').text,
+    /缺依赖库/);
+  // 事实近重复（标点/空格差异）不重复计数播报
+  const bf = (text) => n2.push({ event: 'progress', kind: 'board',
+    agent: '路2 副', text: '黑板', board: {
+      facts: [{ id: 5, text, evidence: 'e', source: '路2' }],
+      intents: [], eliminated: [], rejected: [], goal: null } });
+  tick(31000);
+  assert.ok(bf('端口是 18080，已确认'));
+  tick(1000);
+  assert.equal(bf('端口是18080 已确认。'), null, '事实近重复去重');
+  // 同 headline 30 秒内连发去重
+  const n3 = createNarrator({ now, lanes: ['路1 主路'] });
+  const start = () => n3.push({ event: 'progress', kind: 'lane-start',
+    agent: '路1 主路', text: '开始bootstrap' });
+  assert.ok(start());
+  tick(1000);
+  assert.equal(start(), null, '同 headline 连发去重不刷屏');
+}
 
 console.log(`narration-contract ok: ${hist.length} 条播报，阶段序列 ${hist.map((h) => h.stage).join('→')}`);
 for (const h of hist) console.log(`  [${h.stage}] ${h.text}`);

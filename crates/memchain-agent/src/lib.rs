@@ -3,6 +3,7 @@
 //! 商讨/分方向并行/单智能体，注入式 [`AgentCaller`] 便于 mock 测试）。
 
 pub mod blackboard;
+pub mod continuation;
 pub mod profile;
 pub mod execute;
 pub mod failover;
@@ -10,6 +11,7 @@ pub mod guard;
 pub mod rate;
 pub mod speed;
 pub mod tools;
+pub mod top2;
 pub mod verify;
 pub mod vision;
 pub use blackboard::{
@@ -30,6 +32,12 @@ pub use guard::{
     Verdict,
 };
 pub use profile::{Profiler, Stage};
+pub use top2::{
+    apply_observer, distill_lessons, has_profile, humanize_error, observe, pin_profile,
+    pipeline_repair, pipeline_validate, rtk_compress, run_pipeline, Compressed, Lesson,
+    ObserverHint, ObserverStats, PipelineOutcome, StageLog, TargetProfile, ToolCall,
+    PROFILE_TAG,
+};
 pub use rate::{estimate_tokens, LaneRate, RateSnapshot, RateTracker};
 pub use vision::{
     analyze as analyze_vision, classify_model, ingest_into_board as ingest_vision_into_board,
@@ -39,6 +47,11 @@ pub use vision::{
     QWEN_FALLBACK as VISION_QWEN_FALLBACK,
 };
 
+pub use continuation::{
+    absorb_tokens, compact_transcript, discuss_extension_secs, novelty_ratio,
+    ContinueDecision, ToolContinuation, DISCUSS_COMPACT_CHARS, DISCUSS_NOVELTY_MIN,
+    DISCUSS_STALL_ROUNDS,
+};
 pub use execute::{
     execute_multi, execute_multi_with_events, execute_multi_with_events_budget, execute_multi_with_progress, ProgressEvent, split_plan_parts, AgentCaller, AgentError, LANE_CANCELLED, MAX_LANES,
     DirectoryCaller, ModelCaller, MultiOutcome, StepResult, CONVERGED_MARK, MAX_DISCUSS_ROUNDS,

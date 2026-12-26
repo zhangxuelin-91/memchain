@@ -3666,7 +3666,15 @@ pub(crate) fn handle_chat_send(req: &Json, emit: &mut (dyn FnMut(Json) + Send)) 
             // 长结果摘要+落文件（summarize_tool_result）
             let mut seen_results: HashSet<u64> = HashSet::new();
             let mut tool_cache: HashMap<String, String> = HashMap::new();
-            for _round in 0..30 {
+            // 0.6.4 长推理自适应续跑无硬停：旧 30 轮硬上限
+            // 改检查点——窗内有新唯一工具结果就续跑下一窗
+            // （窗长 30→45→60，总轮数无上限），连续两窗零
+            // 进展才收尾。用户停止仍由断流即时生效。
+            let mut continuation = memchain_agent::ToolContinuation::new();
+            let mut result_hashes: HashSet<u64> = HashSet::new();
+            let mut wrap_up_reason: Option<String> = None;
+            let mut _round = 0usize;
+            'tool_loop: loop {
                 // 0.4.95 详细流程：每轮先发进度事件，前端实时
                 // 显示思索秒数+第几轮，不再等整轮结束才蹦字
                 emit(Json::Obj(vec![
@@ -3674,7 +3682,12 @@ pub(crate) fn handle_chat_send(req: &Json, emit: &mut (dyn FnMut(Json) + Send)) 
                     ("event".into(), s("progress")),
                     ("phase".into(), s("thinking")),
                     ("round".into(), Json::Num((_round + 1).to_string())),
-                    ("text".into(), s(format!("第 {} 轮 · 模型思索中", _round + 1))),
+                    ("text".into(), s(if continuation.extensions() > 0 {
+                        format!("第 {} 轮 · 自适应续跑第 {} 段 · 模型思索中",
+                            _round + 1, continuation.extensions())
+                    } else {
+                        format!("第 {} 轮 · 模型思索中", _round + 1)
+                    })),
                 ]));
                 let completion = match client.chat_complete_with_tools(
                     &model, &messages, &opts, &tools,
@@ -3769,6 +3782,8 @@ pub(crate) fn handle_chat_send(req: &Json, emit: &mut (dyn FnMut(Json) + Send)) 
                         });
                     for (i, r) in done { results[i] = Some(r); }
                 }
+                let mut round_new_results = 0usize;
+                let mut round_successes = 0usize;
                 for (i, call) in calls.iter().enumerate() {
                     let cache_key = tool_call_key(&call.name, &call.arguments);
                     let (text, is_error) = match results[i].take() {
@@ -3803,6 +3818,15 @@ pub(crate) fn handle_chat_send(req: &Json, emit: &mut (dyn FnMut(Json) + Send)) 
                             memchain_agent::tool_output_hash(&text))),
                         ("round".into(), Json::Num((_round + 1).to_string())),
                     ]));
+                    if !is_error { round_successes += 1; }
+                    {
+                        use std::hash::{Hash, Hasher};
+                        let mut h = std::collections::hash_map::DefaultHasher::new();
+                        text.hash(&mut h);
+                        if result_hashes.insert(h.finish()) {
+                            round_new_results += 1;
+                        }
+                    }
                     if let Some(k) = &cache_key {
                         tool_cache.entry(k.clone()).or_insert_with(|| text.clone());
                     }
@@ -3810,10 +3834,36 @@ pub(crate) fn handle_chat_send(req: &Json, emit: &mut (dyn FnMut(Json) + Send)) 
                     messages.push(ChatMessage::tool_result(call.id.clone(),
                         if is_error { format!("工具执行出错：{text}") } else { text }));
                 }
+                _round += 1;
+                match continuation.record_round(round_new_results, round_successes) {
+                    Some(memchain_agent::ContinueDecision::Extend { window, extensions }) => {
+                        emit(Json::Obj(vec![
+                            ("ok".into(), Json::Bool(true)),
+                            ("event".into(), s("progress")),
+                            ("phase".into(), s("continuation")),
+                            ("round".into(), Json::Num(_round.to_string())),
+                            ("text".into(), s(format!(
+                                "长推理自适应续跑第 {extensions} 段（已跑 {_round} 轮仍有新进展，续跑窗 {window} 轮，无总轮数硬停）"))),
+                        ]));
+                        // 检查点提示只保留最新一条（替换旧的，
+                        // 不随续跑段数堆积上下文）
+                        messages.retain(|m| !m.content.starts_with("【续跑检查点】"));
+                        messages.push(ChatMessage::new("system", format!(
+                            "【续跑检查点】已跑 {_round} 轮且仍有新进展，系统已自适应续跑（第 {extensions} 段）。不要重复已做过的调用；先在心里核对已确认事实与未验假设，沿最有希望的路线继续，能收尾就直接给最终回答。")));
+                    }
+                    Some(memchain_agent::ContinueDecision::WrapUpNoProgress { stall_windows }) => {
+                        wrap_up_reason = Some(format!(
+                            "连续 {stall_windows} 个检查窗没有新工具结果（原地打转），自适应收尾"));
+                        break 'tool_loop;
+                    }
+                    None => {}
+                }
             }
             if !fallback_stream {
-                messages.push(ChatMessage::new("system",
-                    "工具调用轮次已达上限（30 轮），不要再调用工具，基于已拿到的工具结果直接给出最终回答；信息不足就如实说明缺什么。"));
+                if let Some(reason) = &wrap_up_reason {
+                    messages.push(ChatMessage::new("system", format!(
+                        "工具环{reason}：不要再调用工具，基于已拿到的工具结果直接给出最终回答；信息不足就如实说明缺什么、下一步该换什么路线。")));
+                }
             } else {
                 messages.insert(0, ChatMessage::new("system",
                     "【本机工具不可用】当前模型/提供商不支持 function calling，本轮不能调用本机工具；需要读文件时如实说明，并请用户换支持工具调用的模型或把内容粘贴/上传附件。"));
@@ -4778,9 +4828,16 @@ impl memchain_agent::AgentCaller for MultiToolCaller {
             vec![ChatMessage::system(tool_system), ChatMessage::user(user)];
         let tools = builtin_tools();
         let mut executed_any = false;
-        // 各路各自工具环并行，轮次上限 12 防单路烧穿
-        // （bootstrap 标记封顶更低，见 round_cap）
-        for _round in 0..round_cap {
+        // 0.6.4 自适应续跑无硬停：各路工具环首窗 12 轮改
+        // 检查点，有新唯一结果续跑下一窗、连续两窗零进展
+        // 收尾；bootstrap 限轮是规划步防独跑，保留硬封顶
+        let bootstrap_capped = system.contains("【bootstrap限轮:");
+        let mut continuation = memchain_agent::ToolContinuation::with_first_window(round_cap);
+        let mut result_hashes: HashSet<u64> = HashSet::new();
+        let mut wrap_up_reason: Option<String> = None;
+        let mut _round = 0usize;
+        'lane_loop: loop {
+            if bootstrap_capped && _round >= round_cap { break; }
             if cancel.load(std::sync::atomic::Ordering::SeqCst) {
                 return Err(memchain_agent::LANE_CANCELLED.to_string());
             }
@@ -4914,7 +4971,16 @@ impl memchain_agent::AgentCaller for MultiToolCaller {
                         }))
                     .collect()
             });
+            let mut round_new_results = 0usize;
+            let mut round_successes = 0usize;
             for (call, (text, is_error, scan_text)) in calls.iter().zip(results) {
+                if !is_error { round_successes += 1; }
+                {
+                    use std::hash::{Hash, Hasher};
+                    let mut h = std::collections::hash_map::DefaultHasher::new();
+                    scan_text.hash(&mut h);
+                    if result_hashes.insert(h.finish()) { round_new_results += 1; }
+                }
                 // 真实工具事件帧入黑板（假 flag 门控凭据）：
                 // 全文预扫描 flag/验证成功/哈希，摘要只展示
                 let flags: Vec<String> =
@@ -4943,10 +5009,32 @@ impl memchain_agent::AgentCaller for MultiToolCaller {
                     if is_error { format!("工具执行出错：{text}") } else { text },
                 ));
             }
+            _round += 1;
+            if !bootstrap_capped {
+                match continuation.record_round(round_new_results, round_successes) {
+                    Some(memchain_agent::ContinueDecision::Extend { window, extensions }) => {
+                        on_event("thinking", &format!(
+                            "长推理自适应续跑第 {extensions} 段（已跑 {_round} 轮仍有新进展，续跑窗 {window} 轮，无硬停）"));
+                        messages.retain(|m| !m.content.starts_with("【续跑检查点】"));
+                        messages.push(ChatMessage::new("system", format!(
+                            "【续跑检查点】已跑 {_round} 轮且仍有新进展，系统已自适应续跑（第 {extensions} 段）。不要重复已做过的调用，沿最有希望的路线继续，能收尾就直接给本步产出。")));
+                    }
+                    Some(memchain_agent::ContinueDecision::WrapUpNoProgress { stall_windows }) => {
+                        wrap_up_reason = Some(format!(
+                            "连续 {stall_windows} 个检查窗没有新工具结果（原地打转），自适应收尾"));
+                        break 'lane_loop;
+                    }
+                    None => {}
+                }
+            }
         }
         messages.push(ChatMessage::new(
             "system",
-            "工具调用轮次已达上限，不要再调用工具，基于已拿到的工具结果直接给出本步产出；信息不足就如实说明缺什么。",
+            match &wrap_up_reason {
+                Some(reason) => format!(
+                    "工具环{reason}：不要再调用工具，基于已拿到的工具结果直接给出本步产出；信息不足就如实说明缺什么。"),
+                None => "规划步轮次已到（bootstrap 限轮），不要再调用工具，基于已拿到的工具结果直接给出本步产出；信息不足就如实说明缺什么。".to_string(),
+            },
         ));
         let model_started = std::time::Instant::now();
         let c = client

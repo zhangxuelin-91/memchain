@@ -1,5 +1,7 @@
 //! 聚合 token 速率表（并行效率）：每路流式统计输出 token 与
-//! tok/s（1s/5s 滑动窗口），聚合 = 各路之和。
+//! tok/s（1s/5s 滑动窗口）。聚合速率真算：各路窗口内
+//! token 增量之和 ÷ 共同窗口时长（不是各路速率相加——
+//! 年轻路分母小、速率虚高，相加会把聚合报大）。
 //!
 //! 计数口径：厂商 usage 真值优先；无 usage 时按字符估算并
 //! 标注 estimated。流式估算增量先记 provisional，末帧 usage
@@ -69,6 +71,15 @@ impl Lane {
     fn estimated(&self) -> bool {
         self.est_tokens > 0 || self.provisional_est > 0
     }
+    /// 窗口内 token 增量（插值口径，见 rate 注释）。
+    fn window_delta(&self, now: Instant, window: Duration) -> f64 {
+        let total = self.total();
+        if total == 0 {
+            return 0.0;
+        }
+        let from = now.checked_sub(window).unwrap_or(self.started);
+        (total as f64 - interp_tokens(&self.samples, from)).max(0.0)
+    }
     fn rate(&self, now: Instant, window: Duration) -> f64 {
         let total = self.total();
         if total == 0 {
@@ -82,12 +93,11 @@ impl Lane {
         // 等待时长摊开（生成本就发生在这段时间里），1s/5s
         // 口径一致，不再虚报尖峰。
         let from = now.checked_sub(window).unwrap_or(self.started);
-        let base_total = interp_tokens(&self.samples, from);
         let span = now.duration_since(from.max(self.started)).as_secs_f64();
         if span < 0.05 {
             return 0.0;
         }
-        ((total as f64 - base_total).max(0.0)) / span
+        self.window_delta(now, window) / span
     }
 }
 
@@ -134,8 +144,8 @@ pub struct LaneRate {
     pub model_ms: u64,
 }
 
-/// 聚合快照：聚合速率恒等于各路速率之和、总 token 恒等于
-/// 各路之和（同一采样时刻计算，不双计）。
+/// 聚合快照：总 token 恒等于各路之和；聚合速率 = 各路
+/// 窗口增量和 ÷ 共同窗口时长（真算，不双计、不虚高）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct RateSnapshot {
     pub lanes: Vec<LaneRate>,
@@ -342,10 +352,23 @@ impl RateTracker {
                 model_ms: l.model_ms,
             })
             .collect();
+        // 聚合真算：各路窗口增量和 ÷ 共同窗口时长。共同
+        // 窗口从 tracker 起点钳制（整场刚开始时分母用实际
+        // 年龄，不拿满窗稀释；年轻路增量全额计入分子）。
+        let agg = |window: Duration| -> f64 {
+            let from = now.checked_sub(window).unwrap_or(self.started);
+            let span = now.duration_since(from.max(self.started)).as_secs_f64();
+            if span < 0.05 { return 0.0; }
+            let delta: f64 = self.order.iter()
+                .filter_map(|id| self.lanes.get(id))
+                .map(|l| l.window_delta(now, window))
+                .sum();
+            delta / span
+        };
         RateSnapshot {
             total_tokens: lanes.iter().map(|l| l.tokens).sum(),
-            agg_rate_1s: lanes.iter().map(|l| l.rate_1s).sum(),
-            agg_rate_5s: lanes.iter().map(|l| l.rate_5s).sum(),
+            agg_rate_1s: agg(Duration::from_secs(1)),
+            agg_rate_5s: agg(Duration::from_secs(5)),
             elapsed_secs: now.duration_since(self.started).as_secs_f64(),
             estimated: lanes.iter().any(|l| l.estimated),
             lanes,
@@ -388,6 +411,24 @@ mod tests {
         );
         // 5s 窗口：路龄 2s，分母用实际年龄，仍约 100/路
         assert!((snap.agg_rate_5s - 300.0).abs() < 15.0, "{snap:?}");
+    }
+
+    #[test]
+    fn aggregate_uses_common_window_not_sum_of_lane_rates() {
+        // 年轻路虚高防线：老路 10s 无产出，新路最后 1s 产
+        // 100 token。5s 聚合真值 = 100/5 = 20 tok/s；旧口径
+        // 各路速率相加 = 新路 100/1 = 100，虚高 5 倍。
+        let t0 = Instant::now();
+        let mut tr = RateTracker::at(t0);
+        tr.begin_call_at("老路", "m", t0);
+        tr.begin_call_at("新路", "m", t0 + Duration::from_secs(9));
+        tr.record_est_delta_at("新路", "m", 100, t0 + Duration::from_secs(10));
+        let snap = tr.snapshot_at(t0 + Duration::from_secs(10));
+        assert!((snap.agg_rate_5s - 20.0).abs() < 1.0, "{snap:?}");
+        assert!((snap.agg_rate_1s - 100.0).abs() < 5.0, "{snap:?}");
+        let lane_sum: f64 = snap.lanes.iter().map(|l| l.rate_5s).sum();
+        assert!(lane_sum > snap.agg_rate_5s * 2.0,
+            "各路速率和应明显高于真聚合: sum={lane_sum} agg={}", snap.agg_rate_5s);
     }
 
     #[test]

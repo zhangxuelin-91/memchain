@@ -1,8 +1,8 @@
 {
-  "version": "0.6.2",
-  "packageUrl": "package-0.6.2.json",
-  "sha256": "18d284ab00a09fe544fe89024be26a73d1c402371c018029a030b6ddd0e45d77",
-  "notes": "0.6.2 P0五路合并 需装0.6.2安装包",
+  "version": "0.6.4",
+  "packageUrl": "package-0.6.4.json",
+  "sha256": "4b632196b91a45d26381a36578bfcaac2a3962f1aafcadaa90ac7425c5034d3b",
+  "notes": "0.6.4 长推理自适应续跑无硬停+主智能体周期纠偏+聚合速率真算+播报去重工具错误人话 需装0.6.4安装包",
   "installer": {
     "version": "0.6.0",
     "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.6.0/MemChain_0.6.0_x64-setup.exe",

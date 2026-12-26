@@ -1,5 +1,6 @@
 // 聚合 token 速率表（并行效率）：每路累计输出 token 采样，
-// 本地算 1s/5s 窗口 tok/s，聚合恒等于各路之和（不双计）。
+// 本地算 1s/5s 窗口 tok/s。聚合真算：各路窗口增量和 ÷
+// 共同窗口时长（不是各路速率相加，年轻路分母小会虚高）。
 // 数据来源：后端 lane-rate 事件（Rust 多智能体 / sidecar
 // 超级智能体），usage 真值优先、无则估算并标注 estimated。
 // 独立模块 + 事件总线：速率表组件自订阅，不进全局 store，
@@ -59,6 +60,9 @@ interface LaneState {
   done: boolean;
   failed: boolean;
   startedAt: number;
+  /** 速率窗口起点：聚合 reset 时刻（首帧 token 是 reset 后
+   * 这段时间生成的，分母从首帧算会虚高，如 12 路报 666） */
+  rateFrom: number;
   doneAt: number | null;
   phase: string;
   reasoningTokens: number;
@@ -67,15 +71,13 @@ interface LaneState {
   samples: { t: number; tokens: number }[];
 }
 
-function windowRate(l: LaneState, now: number, windowMs: number): number {
+function windowDelta(l: LaneState, now: number, windowMs: number): number {
   if (l.tokens <= 0) return 0;
   // 窗口起点累计线性插值：非流式工具环 usage 整轮 lump
   // 到账，旧口径（一笔 5760 落进 5s 窗口报 1152 tok/s、
   // 1s 只剩 133）虚报尖峰且双口径打架；插值按 lump 跨越
   // 的等待时长摊开，与 Rust rate.rs 同口径。
-  const from = Math.max(now - windowMs, l.startedAt);
-  const span = (now - from) / 1000;
-  if (span < 0.05) return 0;
+  const from = Math.max(now - windowMs, l.rateFrom);
   let baseTokens = 0;
   const sm = l.samples;
   if (sm.length && from <= sm[0].t) baseTokens = sm[0].tokens;
@@ -91,7 +93,14 @@ function windowRate(l: LaneState, now: number, windowMs: number): number {
       }
     }
   }
-  return Math.max(0, l.tokens - baseTokens) / span;
+  return Math.max(0, l.tokens - baseTokens);
+}
+
+function windowRate(l: LaneState, now: number, windowMs: number): number {
+  const from = Math.max(now - windowMs, l.rateFrom);
+  const span = (now - from) / 1000;
+  if (span < 0.05) return 0;
+  return windowDelta(l, now, windowMs) / span;
 }
 
 /** 纯聚合器（可单测）：喂每路累计 token，吐速率表快照。 */
@@ -116,7 +125,8 @@ export class LaneRateAggregator {
       l = {
         lane: frame.lane, model: frame.model ?? '', tokens: 0,
         estimated: false, hasReal: false, done: false, failed: false,
-        startedAt: now, doneAt: null, phase: '',
+        startedAt: now, rateFrom: this.startedAt ?? now,
+        doneAt: null, phase: '',
         reasoningTokens: 0, toolMs: 0, modelMs: 0,
         samples: [{ t: now, tokens: 0 }],
       };
@@ -176,11 +186,23 @@ export class LaneRateAggregator {
         toolSecs: l.toolMs / 1000,
         modelSecs: l.modelMs / 1000,
       }));
+    // 聚合真算：增量和 ÷ 共同窗口（从聚合起点钳制）
+    const agg = (windowMs: number): number => {
+      const from = Math.max(now - windowMs, this.startedAt ?? now);
+      const span = (now - from) / 1000;
+      if (span < 0.05) return 0;
+      let delta = 0;
+      for (const id of this.order) {
+        const l = this.lanes.get(id);
+        if (l) delta += windowDelta(l, now, windowMs);
+      }
+      return delta / span;
+    };
     return {
       lanes,
       totalTokens: lanes.reduce((a, l) => a + l.tokens, 0),
-      aggRate1s: lanes.reduce((a, l) => a + l.rate1s, 0),
-      aggRate5s: lanes.reduce((a, l) => a + l.rate5s, 0),
+      aggRate1s: agg(1000),
+      aggRate5s: agg(5000),
       elapsedSecs: this.startedAt === null
         ? 0 : Math.max(0, (now - this.startedAt) / 1000),
       estimated: lanes.some((l) => l.estimated),

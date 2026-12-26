@@ -54,7 +54,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
-          key: crt-static-v1
           workspaces: |
             src-tauri -> target
             . -> target
@@ -91,8 +90,6 @@ jobs:
           npm run build
       - run: npm install
       - run: npm run build
-        env:
-          RUSTFLAGS: -C target-feature=+crt-static
       - name: 壳不得依赖 VC++ 运行时 DLL（静态CRT断言）
         shell: pwsh
         run: |

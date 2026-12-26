@@ -1,6 +1,9 @@
 //! OpenAI 兼容阻塞式客户端（reqwest + rustls）。
 //!
-//! 超时口径与 sidecar 一致：非流式对话 120s、流式 180s、拉模型/embedding 20s。
+//! 超时口径（0.6.4 长推理自适应无硬停）：对话按推理档
+//! 自适应（极低/低 180s、中/未选 600s、高 1200s、极高
+//! 2700s），流式同口径（旧固定 180s 硬掐长推理）；
+//! 拉模型/embedding 20s 不变。
 //! 阻塞 API：调用方须在阻塞线程里用（Tauri 侧 `spawn_blocking`），
 //! 不要在 async 运行时的工作线程上直接调用。
 
@@ -23,8 +26,24 @@ use crate::voice::{
 };
 use crate::{base_url_of, is_local_base};
 
-pub const CHAT_TIMEOUT: Duration = Duration::from_secs(120);
-pub const STREAM_TIMEOUT: Duration = Duration::from_secs(180);
+/// 旧固定对话超时（0.6.4 起仅作低档下限口径，实际按
+/// 推理档自适应，见 [`chat_timeout_for`]）。
+pub const CHAT_TIMEOUT: Duration = Duration::from_secs(180);
+/// 流式最长档超时（极高推理档）：与 chat_timeout_for
+/// 同口径按档自适应，不再固定 180s 硬掐长推理。
+pub const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(2700);
+pub const STREAM_TIMEOUT: Duration = STREAM_IDLE_TIMEOUT;
+
+/// 对话超时按推理档自适应：档越高允许静默思考越久。
+pub fn chat_timeout_for(opts: &ChatOptions) -> Duration {
+    use crate::ReasoningEffort::*;
+    Duration::from_secs(match opts.reasoning_effort {
+        Some(Minimal) | Some(Low) => 180,
+        Some(Medium) | None => 600,
+        Some(High) => 1200,
+        Some(XHigh) => 2700,
+    })
+}
 pub const MODELS_TIMEOUT: Duration = Duration::from_secs(20);
 pub const EMBEDDING_TIMEOUT: Duration = Duration::from_secs(20);
 pub const TRANSCRIBE_TIMEOUT: Duration = Duration::from_secs(60);
@@ -295,7 +314,7 @@ impl OpenAiClient {
         opts: &ChatOptions,
     ) -> Result<ChatCompletion, ModelError> {
         let spec = self.provider.chat_request(model, messages, false, opts);
-        let text = self.send_text(&spec, CHAT_TIMEOUT, "模型接口连接失败", "模型接口", 300)?;
+        let text = self.send_text(&spec, chat_timeout_for(opts), "模型接口连接失败", "模型接口", 300)?;
         parse_chat_completion(&text)
     }
 
@@ -310,7 +329,7 @@ impl OpenAiClient {
         tools: &[serde_json::Value],
     ) -> Result<ChatCompletion, ModelError> {
         let spec = self.provider.chat_tools_request(model, messages, opts, tools);
-        let text = self.send_text(&spec, CHAT_TIMEOUT, "模型接口连接失败", "模型接口", 300)?;
+        let text = self.send_text(&spec, chat_timeout_for(opts), "模型接口连接失败", "模型接口", 300)?;
         parse_chat_completion(&text)
     }
 
@@ -324,7 +343,7 @@ impl OpenAiClient {
         opts: &ChatOptions,
     ) -> Result<ChatStream, ModelError> {
         let spec = self.provider.chat_request(model, messages, true, opts);
-        let mut resp = self.send(&spec, STREAM_TIMEOUT, "模型接口连接失败")?;
+        let mut resp = self.send(&spec, chat_timeout_for(opts), "模型接口连接失败")?;
         let status = resp.status().as_u16();
         if !(200..300).contains(&status) {
             let retry_after = Self::retry_after_secs(&resp);
@@ -667,6 +686,21 @@ mod tests {
         // Debug 不漏密钥
         let cfg = ProviderConfig::new("deepseek", "", Some("sk-secret-value".into()));
         assert!(!format!("{cfg:?}").contains("sk-secret-value"));
+    }
+
+    #[test]
+    fn chat_timeout_adapts_to_reasoning_effort() {
+        // 0.6.4 长推理无硬停：档越高静默思考额度越长，
+        // 流式只有读空闲上限、无总时限
+        let at = |e| chat_timeout_for(&ChatOptions {
+            reasoning_effort: e, ..ChatOptions::default() }).as_secs();
+        assert_eq!(at(Some(crate::ReasoningEffort::Minimal)), 180);
+        assert_eq!(at(Some(crate::ReasoningEffort::Low)), 180);
+        assert_eq!(at(Some(crate::ReasoningEffort::Medium)), 600);
+        assert_eq!(at(None), 600);
+        assert_eq!(at(Some(crate::ReasoningEffort::High)), 1200);
+        assert_eq!(at(Some(crate::ReasoningEffort::XHigh)), 2700);
+        assert_eq!(STREAM_IDLE_TIMEOUT.as_secs(), 2700);
     }
 
     #[test]

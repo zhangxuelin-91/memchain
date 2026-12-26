@@ -127,6 +127,12 @@ pub struct Blackboard {
     pub tool_events: Vec<ToolEvent>,
     /// 已警告长推理无证据的来源（每来源只警告一次）
     warned_long: std::collections::BTreeSet<String>,
+    /// Observer 旁路纠偏计数（top2，前二二创）：连续无新
+    /// fact / 无工具事件轮数、上轮工具事件与重复拦截累计。
+    obs_rounds_without_fact: usize,
+    obs_rounds_without_tool: usize,
+    obs_last_tool_events: usize,
+    obs_last_dup_blocked: usize,
     /// 假设枚举（guard）：带证据等级，未验清单 render 可见。
     pub hypotheses: Vec<crate::guard::Hypothesis>,
     /// 失败账本（guard Reflexion）：同签重复拦截换假设。
@@ -634,6 +640,25 @@ impl Blackboard {
                 }
             }
         }
+        // Observer 旁路纠偏（top2）：每轮 ingest 后确定性观测，
+        // 只写 HINT 不停路不降级；正常产 fact 时零触发零打扰。
+        if nf == 0 { self.obs_rounds_without_fact += 1; }
+        else { self.obs_rounds_without_fact = 0; }
+        if self.tool_events.len() == self.obs_last_tool_events {
+            self.obs_rounds_without_tool += 1;
+        } else {
+            self.obs_rounds_without_tool = 0;
+            self.obs_last_tool_events = self.tool_events.len();
+        }
+        let dup_now = self.dup_intent_blocked.saturating_sub(self.obs_last_dup_blocked);
+        self.obs_last_dup_blocked = self.dup_intent_blocked;
+        let stats = crate::top2::ObserverStats {
+            round: 0,
+            rounds_without_fact: self.obs_rounds_without_fact,
+            rounds_without_tool: self.obs_rounds_without_tool,
+            dup_intents_this_round: dup_now,
+        };
+        crate::top2::apply_observer(self, &stats);
         (nf, ni)
     }
     /// 意图调用失败计数：失败 2 次淘汰，返回是否已淘汰
