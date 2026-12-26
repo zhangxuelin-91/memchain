@@ -1,0 +1,38 @@
+name: tmp-sync-0486
+on:
+  push:
+    branches: ['tmp-0.4.86']
+    paths: ['.github/workflows/sync-0486.yml']
+permissions:
+  contents: write
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: tmp-0.4.86
+          fetch-depth: 0
+      - name: Unpack and sync to main
+        run: |
+          set -eux
+          git fetch origin main
+          git show origin/main:src-tauri/tauri.conf.json > /tmp/remote.json
+          python3 - <<'PY'
+          import json
+          v=json.load(open('/tmp/remote.json'))['version']
+          print('remote version',v)
+          assert tuple(map(int,v.split('.'))) < (0,4,86), 'remote higher/equal, stop'
+          PY
+          rm -rf /tmp/unpack && mkdir -p /tmp/unpack
+          unzip -q memchain-repo.zip -d /tmp/unpack
+          test -d /tmp/unpack/memchain
+          grep -m1 '"version": "0.4.86"' /tmp/unpack/memchain/src-tauri/tauri.conf.json
+          git checkout -B main origin/main
+          rsync -a --delete --exclude='.git/' /tmp/unpack/memchain/ ./
+          git config user.name 'zhangxuelin-91'
+          git config user.email 'zhangxuelin-91@users.noreply.github.com'
+          git add -A
+          git status --short | head -100
+          git commit -m '0.4.86 导航重构真agent'
+          git push origin main
