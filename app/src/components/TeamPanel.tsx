@@ -4961,13 +4961,11 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
                 </button>
               );
             })}
-            <div className="team-deco-info">
-              <button onClick={() => { setTeamView('info'); setTeamDrawer(null); }} title="协作信息">◈</button>
-              <button onClick={() => { setTeamView('god'); setTeamDrawer(null); }} title="上帝视角">◎</button>
-              <button onClick={() => setTeamDrawer('room')} title="房间设置">⚙</button>
-              <button onClick={() => setTeamDrawer('flow')} title="动态">↻</button>
-              <button onClick={() => setTeamDrawer('friends')} title="好友申请/私信">☆</button>
-            </div>
+            <button className={teamView === 'info' && !teamDrawer ? 'on' : ''} onClick={() => { setTeamView('info'); setTeamDrawer(null); }} title="协作信息">◈</button>
+            <button className={teamView === 'god' && !teamDrawer ? 'on' : ''} onClick={() => { setTeamView('god'); setTeamDrawer(null); }} title="上帝视角">◎</button>
+            <button className={teamDrawer === 'room' ? 'on' : ''} onClick={() => setTeamDrawer('room')} title="房间设置">⚙</button>
+            <button className={teamDrawer === 'flow' ? 'on' : ''} onClick={() => setTeamDrawer('flow')} title="动态">↻</button>
+            <button className={teamDrawer === 'friends' ? 'on' : ''} onClick={() => setTeamDrawer('friends')} title="好友申请/私信">☆</button>
           </nav>
           <div className="team-refactor-main">
         {teamView === 'info' && (<>

@@ -1,8 +1,8 @@
 {
-  "version": "0.4.85",
-  "packageUrl": "package-0.4.85.json",
-  "sha256": "d3ec486df8597f4381ac89dba23005448b5306ab58a00b33e6073d2aa5bed679",
-  "notes": "deco重做去竖排文字",
+  "version": "0.4.86",
+  "packageUrl": "package-0.4.86.json",
+  "sha256": "76d5a0aa2f4db4b64fc937f4cf7700dfdecfe92ce8f7c753cb2f93a7eb2760d6",
+  "notes": "导航跳转重构去文字选中态",
   "installer": {
     "version": "0.4.63",
     "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.4.63/MemChain_0.4.63_x64-setup.exe",
