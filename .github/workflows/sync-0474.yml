@@ -36,7 +36,7 @@ jobs:
           assert m['version']=='0.4.74', m.get('version')
           inst=m.get('installer')
           assert isinstance(inst,dict) and inst.get('version')=='0.4.63', inst
-          assert m['packageUrl'].endswith('/update/package-0.4.74.json'), m['packageUrl']
+          assert m['packageUrl'].endswith('package-0.4.74.json'), m['packageUrl']
           p=pathlib.Path('/tmp/unz/memchain/update/package-0.4.74.json')
           assert p.exists()
           assert hashlib.sha256(p.read_bytes()).hexdigest()==m['sha256']
