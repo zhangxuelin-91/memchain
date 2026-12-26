@@ -1,0 +1,51 @@
+name: sync 0.4.74
+on:
+  push:
+    branches: [tmp-0.4.74]
+    paths: ['.github/workflows/sync-0474.yml']
+permissions:
+  contents: write
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Unzip and sync to main
+        run: |
+          set -euxo pipefail
+          cp memchain-repo.zip /tmp/memchain-repo.zip
+          git fetch origin main
+          git show origin/main:update/manifest.json > /tmp/main-manifest.json
+          python3 - <<'PY'
+          import json
+          def v(s): return tuple(int(x) for x in s.split('.'))
+          cur=json.load(open('/tmp/main-manifest.json'))['version']
+          print('remote main version',cur)
+          assert v(cur) < v('0.4.74'), 'remote main already >= 0.4.74, abort'
+          PY
+          git checkout -B main origin/main
+          rm -rf /tmp/unz && mkdir -p /tmp/unz
+          unzip -q /tmp/memchain-repo.zip -d /tmp/unz
+          test -d /tmp/unz/memchain
+          python3 - <<'PY'
+          import json,hashlib,pathlib
+          m=json.load(open('/tmp/unz/memchain/update/manifest.json'))
+          print(m)
+          assert m['version']=='0.4.74', m.get('version')
+          inst=m.get('installer')
+          assert isinstance(inst,dict) and inst.get('version')=='0.4.63', inst
+          assert m['packageUrl'].endswith('/update/package-0.4.74.json'), m['packageUrl']
+          p=pathlib.Path('/tmp/unz/memchain/update/package-0.4.74.json')
+          assert p.exists()
+          assert hashlib.sha256(p.read_bytes()).hexdigest()==m['sha256']
+          PY
+          rsync -a --delete --exclude '.git/' /tmp/unz/memchain/ ./
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -A
+          git status --short
+          if git diff --cached --quiet; then echo 'no changes'; exit 0; fi
+          git commit -m '0.4.74 左deco固定中间滚动'
+          git push origin main
