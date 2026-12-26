@@ -5,6 +5,7 @@
 // 只传变化。镜像只读展示，导入才落本机。设计见
 // docs/team-collab-design.md。
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import * as api from '../lib/api';
 import {
   TEAM_ASSIGN_EVENT, TEAM_SIDEBAR_EVENT, TEAM_SIDEBAR_KEY,
@@ -262,9 +263,25 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
   const takeoverArmed = (key: string) => !!takeoverConfirm
     && takeoverConfirm.key === key
     && Date.now() - takeoverConfirm.at < 15_000;
-  // 队长添加队员抽屉 + 搜索
+  // 队长添加队员抽屉 + 搜索；0.4.70 左侧 deco 三页签
+  // 好友/历史/附近分开切换，不再三段堆叠在一个地方
   const [addDrawerOpen, setAddDrawerOpen] = useState(false);
   const [drawerQuery, setDrawerQuery] = useState('');
+  const [addTab, setAddTab] = useState<'friends' | 'history' | 'nearby'>(
+    'friends');
+  // 好友系统（0.4.70）：右上好友按钮开面板（好友/申请/
+  // 私信），状态真源 sidecar team-friends.json，5 秒轮询
+  const [friendPanelOpen, setFriendPanelOpen] = useState(false);
+  const [friendTab, setFriendTab] = useState<'friends' | 'requests' | 'dm'>(
+    'friends');
+  const [dmPeerId, setDmPeerId] = useState('');
+  const [dmText, setDmText] = useState('');
+  const [dmList, setDmList] = useState<api.TeamFriendState['dms']>([]);
+  const [friendState, setFriendState] = useState<api.TeamFriendState | null>(
+    null);
+  const friendStateSigRef = useRef('');
+  const seenFriendReqRef = useRef<Set<string> | null>(null);
+  const seenUnreadRef = useRef<Record<string, number> | null>(null);
   // 头像右击菜单（定位光标）/ 备注编辑 / Skill 作用域面板
   const [ctxMenu, setCtxMenu] = useState<
     { id: string; x: number; y: number } | null>(null);
@@ -342,6 +359,58 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
   // 团队页横幅接受/忽略（接受才 join，不自动进房）
   const [invites, setInvites] = useState<TeamInvite[]>([]);
   const seenInviteIdsRef = useRef<Set<string>>(new Set());
+  // 0.4.69 Avery：邀请大弹窗居中（稍后只本会话隐藏，
+  // 忽略才删收件）；小消息顶部彩色弹窗按类型分色，
+  // 确认类不自动消失防误触。常驻挂载+Portal 到 body，
+  // 不在团队页也能收到/确认/自动跳转。
+  const [hiddenInviteIds, setHiddenInviteIds] = useState<Set<string>>(
+    () => new Set());
+  type TeamToastKind = 'assign' | 'skill' | 'model' | 'done'
+    | 'system' | 'warn' | 'friend';
+  interface TeamToast {
+    id: number; kind: TeamToastKind; title: string; body: string;
+    sticky?: boolean;
+    actionLabel?: string; onAction?: () => void;
+  }
+  const [teamToasts, setTeamToasts] = useState<TeamToast[]>([]);
+  const teamToastIdRef = useRef(0);
+  const pushTeamToast = (
+    kind: TeamToastKind, title: string, body: string,
+    opts?: { sticky?: boolean; actionLabel?: string;
+      onAction?: () => void },
+  ) => {
+    const id = ++teamToastIdRef.current;
+    setTeamToasts((prev) => [...prev.slice(-3),
+      { id, kind, title, body, ...opts }]);
+    if (!opts?.sticky) {
+      setTimeout(() => setTeamToasts(
+        (prev) => prev.filter((x) => x.id !== id)), 9000);
+    }
+  };
+  const dismissTeamToast = (id: number) => setTeamToasts(
+    (prev) => prev.filter((x) => x.id !== id));
+  // 队长 Skill 需我确认才生效（0.4.69）：决定按签名落
+  // localStorage，拒绝后同签名不再弹，队长重发新签名再确认
+  const [skillConfirm, setSkillConfirm] = useState<{
+    sig: string; skills: string[]; mcp: string[];
+  } | null>(null);
+  const [skillDecisionTick, setSkillDecisionTick] = useState(0);
+  const skillDecision = (sig: string): string => {
+    try {
+      const m = JSON.parse(localStorage.getItem(
+        'memchain-team-skill-decisions') || '{}');
+      return typeof m[sig] === 'string' ? m[sig] : '';
+    } catch { return ''; }
+  };
+  const saveSkillDecision = (sig: string, v: string) => {
+    try {
+      const m = JSON.parse(localStorage.getItem(
+        'memchain-team-skill-decisions') || '{}');
+      m[sig] = v;
+      localStorage.setItem(
+        'memchain-team-skill-decisions', JSON.stringify(m));
+    } catch { /* 本会话 state 仍生效 */ }
+  };
   // 局域网搜索（GET /api/team/discover）：附近好友自动列出、轮询刷新；
   // 旧核心无此接口时停轮询优雅提示，手动刷新可重探（更新核心后）。
   const [peers, setPeers] = useState<TeamDiscoverPeer[]>([]);
@@ -1246,13 +1315,8 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
         const list = await api.teamInvites();
         if (stopped) return;
         setInvites(list);
-        for (const inv of list) {
-          if (!seenInviteIdsRef.current.has(inv.id)) {
-            seenInviteIdsRef.current.add(inv.id);
-            useAppStore.getState().showNotice(
-              `${inv.fromName} 邀请你组队（房间码 ${inv.code}），到团队协作页点「接受邀请」进房`);
-          }
-        }
+        for (const inv of list) seenInviteIdsRef.current.add(inv.id);
+        // 新邀请走居中大弹窗（alertsBlock），不再顶部小字提示
         // 已过期/已处理的 id 不再占已见集合，重发同房间能再提醒
         const live = new Set(list.map((i) => i.id));
         seenInviteIdsRef.current = new Set(
@@ -1264,6 +1328,102 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
     void tick();
     const iv = setInterval(() => void tick(), 5_000);
     return () => { stopped = true; clearInterval(iv); };
+  }, [offline]);
+  // 好友状态轮询（0.4.70）：申请/私信未读 5 秒一轮，不在
+  // 团队页也收；新申请/新私信顶部彩色小弹窗（首轮只记
+  // 基线不刷屏）；sidecar 好友合并进本地好友名单（邀请/
+  // 在线判定共用一份），签名不变不写状态防整页重渲染。
+  useEffect(() => {
+    if (offline) return;
+    let stopped = false;
+    let unsupported = false;
+    const tick = async () => {
+      if (stopped || unsupported || document.hidden) return;
+      try {
+        const st = await api.teamFriendsState();
+        if (stopped) return;
+        const sig = JSON.stringify(st);
+        if (sig !== friendStateSigRef.current) {
+          friendStateSigRef.current = sig;
+          setFriendState(st);
+        }
+        // 合并 sidecar 好友到本地名单
+        if (st.friends.length) {
+          setFriends((prev) => {
+            let changed = false;
+            const next = [...prev];
+            for (const sf of st.friends) {
+              const hit = next.find((f) => f.memberId === sf.peerId);
+              if (!hit) {
+                next.push({
+                  id: uid('friend'), name: sf.name,
+                  address: sf.address, memberId: sf.peerId,
+                });
+                changed = true;
+              } else if (sf.address && hit.address !== sf.address) {
+                next[next.indexOf(hit)] = { ...hit, address: sf.address };
+                changed = true;
+              }
+            }
+            if (changed) saveFriends(sanitizeFriends(next));
+            return changed ? sanitizeFriends(next) : prev;
+          });
+        }
+        // 新申请弹窗（确认类 sticky，点开好友面板处理）
+        const reqIds = new Set(st.requestsIn.map((r) => r.id));
+        if (seenFriendReqRef.current === null) {
+          seenFriendReqRef.current = reqIds;
+        } else {
+          for (const r of st.requestsIn) {
+            if (!seenFriendReqRef.current.has(r.id)) {
+              pushTeamToast('friend', `${r.fromName} 想加你为好友`,
+                '同意后可以局域网私信、直接邀请进房。',
+                {
+                  sticky: true, actionLabel: '查看申请',
+                  onAction: () => {
+                    useAppStore.getState().setPanel('team');
+                    setFriendTab('requests');
+                    setFriendPanelOpen(true);
+                  },
+                });
+            }
+          }
+          seenFriendReqRef.current = reqIds;
+        }
+        // 新私信未读弹窗（正在看该私信不弹）
+        if (seenUnreadRef.current === null) {
+          seenUnreadRef.current = st.unread;
+        } else {
+          for (const [pid, n] of Object.entries(st.unread)) {
+            if (n > (seenUnreadRef.current[pid] ?? 0)) {
+              const f = st.friends.find((x) => x.peerId === pid);
+              pushTeamToast('friend', `${f?.name ?? '好友'} 发来私信`,
+                st.lastDm[pid]?.text ?? '',
+                {
+                  actionLabel: '查看私信',
+                  onAction: () => {
+                    useAppStore.getState().setPanel('team');
+                    setDmPeerId(pid);
+                    setFriendTab('dm');
+                    setFriendPanelOpen(true);
+                  },
+                });
+            }
+          }
+          seenUnreadRef.current = st.unread;
+        }
+      } catch (e) {
+        // 旧 sidecar 无好友接口：停轮询，界面点好友时明说
+        if (e instanceof api.ApiError && e.status === 404) {
+          unsupported = true;
+        }
+      }
+    };
+    void tick();
+    const iv = setInterval(() => void tick(), 5_000);
+    return () => { stopped = true; clearInterval(iv); };
+    // pushTeamToast 只用 setState/ref
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [offline]);
   // Sidebar 右键「分配给队员」成功后广播绑定：任务 -> 本机对话，
   // 左栏头像与解散变灰据此对上（Sidebar 已先落 localStorage，
@@ -1459,6 +1619,15 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
     const scope = collab.skillScopes[myId];
     if (!scope) return;
     const sig = `${scope.seq}|${scope.skills.join(',')}|${scope.mcp.join(',')}`;
+    // 0.4.69：队长分配 Skill 需我确认才生效，顶部小弹窗
+    // 接受/拒绝；拒绝同签名不再弹也不应用
+    const decision = skillDecision(sig);
+    if (decision === 'rejected') return;
+    if (decision !== 'accepted') {
+      setSkillConfirm((prev) => (prev?.sig === sig ? prev
+        : { sig, skills: scope.skills, mcp: scope.mcp }));
+      return;
+    }
     const mine = collab.tasks.filter((x) => x.assignee === myId);
     const pending = mine
       .map((task) => effectiveTaskSessions[task.id])
@@ -1485,14 +1654,18 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
           } catch { /* 预检失败不挡应用，core 降级兜底 */ }
         }
         for (const sessionId of pending) {
-          s.setScope(sessionId, 'skills', usable);
+          // 队长 Skill 与我自己的 Skill 并存（并集），
+          // 不覆盖我右键对话自己定的作用域
+          const own = useAppStore.getState().scopes[sessionId]?.skills ?? [];
+          s.setScope(sessionId, 'skills',
+            [...new Set([...usable, ...own])]);
           if (scope.mcp.length) s.setScope(sessionId, 'mcp', scope.mcp);
         }
         if (promptedScopeRef.current !== sig) {
           promptedScopeRef.current = sig;
-          s.showNotice(
-            `队长已为你设置 Skill 作用域（${usable.join('、') || '未启用'}），`
-            + `已作用到你的 ${pending.length} 个任务对话`
+          pushTeamToast('skill', '队长 Skill 已生效',
+            `队长分配的 Skill（${usable.join('、') || '未启用'}）`
+            + `已作用到你的 ${pending.length} 个任务对话，你自己的 Skill 照常可用`
             + (missing.length
               ? `；本机缺 Skill「${missing.join('、')}」已跳过未启用，`
                 + '到插件 → Skill 导入同名 Skill 后让队长重发作用域即可'
@@ -1503,13 +1676,13 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
     }
     if (!mine.length && promptedScopeRef.current !== sig) {
       promptedScopeRef.current = sig;
-      s.showNotice(
-        `队长已为你设置 Skill 作用域（${scope.skills.join('、') || '未启用'}），`
-        + '分派到你的任务对话后自动生效');
+      pushTeamToast('skill', '队长 Skill 已接受',
+        `队长分配的 Skill（${scope.skills.join('、') || '未启用'}）`
+        + '已确认，分派到你的任务对话后自动生效，你自己的 Skill 照常可用');
     }
     // s 每次渲染新对象，靠 scope/任务/绑定变化触发
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [collab.skillScopes, collab.tasks, effectiveTaskSessions, myId]);
+  }, [collab.skillScopes, collab.tasks, effectiveTaskSessions, myId, skillDecisionTick]);
 
   // 队长为我选模型（model-assign）：本地有该模型才真切换
   // （全局 modelId + 多智能体主槽位，任务对话同走全局模型），
@@ -1562,8 +1735,8 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
         'memchain-team-model-assign-applied', appliedKey);
     } catch { /* 下次启动再应用一次同模型无害 */ }
     promptedModelAssignRef.current = appliedKey;
-    s.showNotice(
-      `队长已为你选模型「${assign.model}」，已切换`
+    pushTeamToast('model', '队长已为你选模型',
+      `模型「${assign.model}」已切换`
       + '（任务对话与全局模型生效）');
     // s 每次渲染新对象，靠指定/模型列表变化触发
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -1681,12 +1854,20 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
     if (friends.length >= MAX_TEAM_FRIENDS) {
       s.showNotice(`好友已满 ${MAX_TEAM_FRIENDS} 位，先删一位再添加`); return;
     }
+    if (address) {
+      // 有地址走真申请（0.4.70）：对方同意后自动进好友
+      // 名单，不再单方面添加冒充好友
+      void sendFriendRequest(address, '', name);
+      setFriendName(''); setFriendAddr('');
+      return;
+    }
     const next = sanitizeFriends([...friends, {
       id: uid('friend'), name, address, memberId: '',
     }]);
     setFriends(next); saveFriends(next);
     setFriendName(''); setFriendAddr('');
-    s.showNotice(`好友「${name}」已添加，上线后点邀请即可`);
+    s.showNotice(`好友「${name}」已添加（没填地址，邀请靠复制发送；`
+      + '填地址可发好友申请，同意后能私信）');
   };
   const peerUrl = (peer: TeamDiscoverPeer) => api.normalizeCaptainUrl(
     peer.address.includes('://') ? peer.address
@@ -1803,14 +1984,139 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
     if (friends.length >= MAX_TEAM_FRIENDS) {
       s.showNotice(`好友已满 ${MAX_TEAM_FRIENDS} 位，先删一位再添加`); return;
     }
+    if (!invite) {
+      // 加好友走真申请（0.4.70 游戏式）：对方弹窗同意后
+      // 双向好友、可私信；不再单方面添加
+      await sendFriendRequest(
+        peerUrl(peer), peer.id, peer.name || peer.address);
+      return;
+    }
     const friend: TeamFriend = {
       id: uid('friend'), name: peer.name || peer.address,
       address: peerUrl(peer), memberId: peer.id,
     };
     const next = sanitizeFriends([...friends, friend]);
     setFriends(next); saveFriends(next);
-    if (invite) await inviteFriend(friend);
-    else s.showNotice(`好友「${friend.name}」已添加，上线后点邀请即可`);
+    await inviteFriend(friend);
+  };
+  // ---- 好友系统操作（0.4.70） ----
+  const myDisplayName = () => s.team?.name
+    || localStorage.getItem('memchain-team-nickname') || '队友';
+  const refreshFriendState = async (peerId?: string) => {
+    try {
+      const st = await api.teamFriendsState(peerId);
+      friendStateSigRef.current = JSON.stringify(
+        { ...st, dms: undefined });
+      setFriendState(st);
+      if (peerId) setDmList(st.dms ?? []);
+      return st;
+    } catch { return null; }
+  };
+  const sendFriendRequest = async (
+    toUrl: string, toPeerId: string, toName: string,
+  ) => {
+    if (!toUrl) {
+      s.showNotice('没记到对方的局域网地址：确认对方打开忆链、'
+        + '连同一 WiFi，从附近列表里再加');
+      return;
+    }
+    try {
+      const r = await api.teamFriendRequestSend({
+        toUrl, toPeerId, toName,
+        fromName: myDisplayName(), myPeerId: discoverSelf?.id || '',
+      });
+      if (r.already) s.showNotice(`「${toName}」已经是你的好友了`);
+      else if (r.mutual) {
+        s.showNotice(`你和「${toName}」互加成功，已是好友，可以私信了`);
+      } else {
+        s.showNotice(`好友申请已发给「${toName}」，对方同意后`
+          + '就能私信、直接邀请进房');
+      }
+      void refreshFriendState();
+    } catch (e) {
+      s.showNotice(`好友申请没发出去：${errText(e)}`);
+    }
+  };
+  const decideFriendRequest = async (id: string, accept: boolean) => {
+    try {
+      const r = await api.teamFriendRequestDecide({
+        id, accept, myPeerId: discoverSelf?.id || '',
+        myName: myDisplayName(),
+      });
+      s.showNotice(r.warn || (accept
+        ? `已同意「${r.name}」的好友申请，可以私信了`
+        : `已拒绝「${r.name}」的好友申请`));
+      void refreshFriendState();
+    } catch (e) {
+      s.showNotice(`处理好友申请失败：${errText(e)}`);
+    }
+  };
+  const openDm = (peerId: string) => {
+    setDmPeerId(peerId);
+    setFriendTab('dm');
+    setFriendPanelOpen(true);
+    void (async () => {
+      await refreshFriendState(peerId);
+      try { await api.teamFriendDmRead(peerId); } catch { /* 下轮轮询再清 */ }
+      void refreshFriendState(peerId);
+    })();
+  };
+  const sendDm = async () => {
+    const text = dmText.trim();
+    if (!text || !dmPeerId) return;
+    const f = friends.find((x) => x.memberId === dmPeerId);
+    // 附近发现有更新地址就用新地址（好友换 IP 不用重加）
+    const peer = peers.find((p) => p.id === dmPeerId
+      && isPeerFresh({ id: p.id, url: '', lastSeen: p.lastSeen }, nowTick));
+    try {
+      await api.teamFriendDmSend({
+        peerId: dmPeerId,
+        address: peer ? peerUrl(peer) : (f?.address || ''),
+        text, fromName: myDisplayName(),
+        myPeerId: discoverSelf?.id || '',
+      });
+      setDmText('');
+      void refreshFriendState(dmPeerId);
+    } catch (e) {
+      // 发送失败保留输入内容，明说原因，不假装已发送
+      s.showNotice(`私信没发出去：${errText(e)}`);
+    }
+  };
+  // 私信窗口打开时 3 秒刷新线程并清未读（对方回复实时可见）
+  useEffect(() => {
+    if (!friendPanelOpen || friendTab !== 'dm' || !dmPeerId) return;
+    const tick = () => {
+      void refreshFriendState(dmPeerId).then(() => {
+        void api.teamFriendDmRead(dmPeerId).catch(() => { /* 下轮再清 */ });
+      });
+    };
+    tick();
+    const iv = setInterval(tick, 3_000);
+    return () => clearInterval(iv);
+    // refreshFriendState 只用 setState/ref
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [friendPanelOpen, friendTab, dmPeerId]);
+  /** 房间成员加好友：地址解析——队长目标用队长机地址，
+   * 其他成员用附近发现唯一同名 peer；解析不到明说，不猜。 */
+  const addMemberFriend = (memberId: string) => {
+    const name = origName(memberId);
+    const existing = friends.find((f) => f.name === name && f.memberId);
+    if (existing) { openDm(existing.memberId); return; }
+    if (memberId === CAPTAIN_ID && s.team?.captainUrl) {
+      const peer = peers.find((p) => p.name === name && !isSelfPeer(p));
+      void sendFriendRequest(s.team.captainUrl, peer?.id ?? '', name);
+      return;
+    }
+    const sameName = peers.filter((p) => p.name === name
+      && !isSelfPeer(p)
+      && isPeerFresh({ id: p.id, url: '', lastSeen: p.lastSeen }, nowTick));
+    if (sameName.length === 1) {
+      void sendFriendRequest(peerUrl(sameName[0]), sameName[0].id, name);
+      return;
+    }
+    s.showNotice(sameName.length > 1
+      ? `附近有多个叫「${name}」的，分不清哪个是他：到添加队员的「附近」页签里认准地址再加`
+      : `没在附近发现「${name}」的地址：确认他打开忆链、连同一 WiFi 后再右击加好友`);
   };
   const peerSeenLabel = (peer: TeamDiscoverPeer) => {
     if (!peer.lastSeen) return '刚刚发现';
@@ -1836,6 +2142,8 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
     { enabled: !!ctxMenu || !!remarkEdit, capture: true });
   useEscape(() => setAddDrawerOpen(false),
     { enabled: addDrawerOpen, capture: true });
+  useEscape(() => setFriendPanelOpen(false),
+    { enabled: friendPanelOpen, capture: true });
   useEscape(() => setSkillEdit(null),
     { enabled: !!skillEdit, capture: true });
   useEscape(() => setTeamDrawer(null),
@@ -2393,6 +2701,7 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
       await api.teamInviteDismiss(inv.id).catch(() => {});
       setInvites((prev) => prev.filter((x) => x.id !== inv.id));
       s.showNotice('你已经在这个房间里了');
+      s.setPanel('team');
       return;
     }
     if (team) {
@@ -2405,6 +2714,10 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
     if (ok) {
       await api.teamInviteDismiss(inv.id).catch(() => {});
       setInvites((prev) => prev.filter((x) => x.id !== inv.id));
+      // 接受组队邀请自动跳转房间（0.4.69 Avery）
+      s.setPanel('team');
+      pushTeamToast('done', '已进入房间',
+        `已加入 ${inv.fromName} 的房间（房间码 ${inv.code}）`);
     }
   };
   const dismissInvite = async (inv: TeamInvite) => {
@@ -2776,6 +3089,145 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
     }
   };
 
+  // ---- 0.4.69 分配到达自动化（Avery）----
+  // 队长分配对话：自动导入进我的对话列表（左栏带
+  // 「队长分配」标记），顶部蓝色小弹窗确认，接受自动
+  // 跳转该对话（草稿按对话保存，切走不丢，Composer 口径）。
+  const seenAssignRef = useRef<Set<string>>((() => {
+    try {
+      return new Set(JSON.parse(localStorage.getItem(
+        'memchain-team-seen-assign') || '[]'));
+    } catch { return new Set<string>(); }
+  })());
+  const assignImportingRef = useRef<Set<string>>(new Set());
+  const openAssignedTask = async (task: TeamTask) => {
+    try {
+      const localId = await ensureTaskSession(task);
+      s.setPanel(null);
+      await s.selectSession(localId);
+    } catch (e) {
+      pushTeamToast('warn', '分配对话还没同步到',
+        `${errText(e)}；等几秒再点，或让队长改派一次强制同步`,
+        { sticky: true, actionLabel: '重试打开',
+          onAction: () => void openAssignedTask(task) });
+    }
+  };
+  useEffect(() => {
+    if (!s.team || s.team.role !== 'member' || !myId) return;
+    const mine = collab.tasks.filter(
+      (x) => x.assignee === myId && x.status !== 'done');
+    const mineIds = new Set(mine.map((x) => x.id));
+    // 任务离开我（改派走）后摘掉已见，再分配回来会再提醒
+    let seenChanged = false;
+    for (const id of [...seenAssignRef.current]) {
+      if (!mineIds.has(id)) {
+        seenAssignRef.current.delete(id); seenChanged = true;
+      }
+    }
+    for (const task of mine) {
+      const bound = effectiveTaskSessions[task.id];
+      if (!bound && !assignImportingRef.current.has(task.id)) {
+        assignImportingRef.current.add(task.id);
+        void ensureTaskSession(task)
+          .catch(() => { /* 快照未到：下轮 collab 变化重试 */ })
+          .finally(() => assignImportingRef.current.delete(task.id));
+      }
+      if (!seenAssignRef.current.has(task.id)) {
+        seenAssignRef.current.add(task.id); seenChanged = true;
+        pushTeamToast('assign', '队长分配了对话给你',
+          `「${task.title}」已进你的对话列表（带队长分配标记）`,
+          { sticky: true, actionLabel: '接受并打开',
+            onAction: () => void openAssignedTask(task) });
+      }
+    }
+    if (seenChanged) {
+      try {
+        localStorage.setItem('memchain-team-seen-assign',
+          JSON.stringify([...seenAssignRef.current]));
+      } catch { /* 本会话已见集合仍生效 */ }
+    }
+    // ensure/open 闭包随渲染更新，靠任务/绑定变化触发
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [collab.tasks, effectiveTaskSessions, myId, s.team?.code]);
+
+  // Skill 确认接受/拒绝：接受后作用域生效（effect 按
+  // 决定重跑）并自动跳转我的任务对话；无任务跳房间页
+  const acceptSkillConfirm = () => {
+    if (!skillConfirm) return;
+    saveSkillDecision(skillConfirm.sig, 'accepted');
+    setSkillConfirm(null);
+    setSkillDecisionTick((n) => n + 1);
+    const mine = collab.tasks.find(
+      (x) => x.assignee === myId && x.status !== 'done');
+    if (mine) void openAssignedTask(mine);
+    else s.setPanel('team');
+  };
+  const rejectSkillConfirm = () => {
+    if (!skillConfirm) return;
+    saveSkillDecision(skillConfirm.sig, 'rejected');
+    setSkillConfirm(null);
+    setSkillDecisionTick((n) => n + 1);
+    pushTeamToast('system', '已拒绝队长 Skill',
+      '这次分配的 Skill 不会启用，你自己的 Skill 照常可用；队长重新分配时会再确认');
+  };
+
+  // 其他自动化小通知（不打断）：任务完成（队长侧）、
+  // 队员上线/离线、房间解散/重开。首帧只记基线不弹。
+  const autoPrevRef = useRef<{
+    status: Record<string, string>; online: Record<string, boolean>;
+    dissolved: boolean | null;
+  }>({ status: {}, online: {}, dissolved: null });
+  useEffect(() => {
+    if (!s.team) return;
+    const prev = autoPrevRef.current;
+    const first = prev.dissolved === null;
+    if (!first && s.team.role === 'captain') {
+      for (const task of collab.tasks) {
+        if (prev.status[task.id] && prev.status[task.id] !== 'done'
+          && task.status === 'done' && task.assignee !== myId) {
+          pushTeamToast('done', '任务已完成',
+            `${nameOf(task.assignee)} 完成了「${task.title}」`,
+            { actionLabel: '去房间看',
+              onAction: () => s.setPanel('team') });
+        }
+      }
+    }
+    if (!first) {
+      for (const id of rosterMembers) {
+        if (!id || id === myId) continue;
+        const on = id === CAPTAIN_ID
+          ? true
+          : isOnline(collab.profiles, id, nowTick, clockOffsetMs);
+        if (prev.online[id] !== undefined && prev.online[id] !== on) {
+          pushTeamToast(on ? 'done' : 'system',
+            on ? '队员上线' : '队员离线',
+            `${nameOf(id)} ${on ? '已上线，可以分配任务了' : '已离线，任务可接管或改派'}`);
+        }
+        prev.online[id] = on;
+      }
+      if (prev.dissolved !== collab.dissolved) {
+        pushTeamToast(collab.dissolved ? 'warn' : 'done',
+          collab.dissolved ? '房间已解散' : '房间已重开',
+          collab.dissolved
+            ? '团队任务对话已变灰，内容保留在本机'
+            : '可以继续组队分配了',
+          { actionLabel: '去房间看', onAction: () => s.setPanel('team') });
+      }
+    } else {
+      for (const id of rosterMembers) {
+        if (id && id !== myId) {
+          prev.online[id] = id === CAPTAIN_ID
+            || isOnline(collab.profiles, id, nowTick, clockOffsetMs);
+        }
+      }
+    }
+    prev.status = Object.fromEntries(
+      collab.tasks.map((x) => [x.id, x.status]));
+    prev.dissolved = collab.dissolved;
+    // nowTick 每 5 秒一跳只在团队页；在线判定随 profiles 变
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [collab.tasks, collab.profiles, collab.dissolved, s.team?.code]);
+
   /** 队长转让：发 transfer 事件，等对方接任广播新房间 */
   const transferCaptain = async () => {
     if (!transferTo) return;
@@ -3031,6 +3483,9 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
       + '旧任务指派不会跟随，队长需重新分派');
   };
 
+  const friendBadge = (friendState?.requestsIn.length ?? 0)
+    + Object.values(friendState?.unread ?? {})
+      .reduce((a, n) => a + n, 0);
   const pageHead = page ? (
     <div className="team-page-head">
       <div className="team-head-main">
@@ -3041,6 +3496,20 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
       {s.team && (
         <span className="team-room-code">房间码 <b>{s.team.code}</b></span>
       )}
+      <button className="team-friend-btn"
+        aria-label={friendBadge
+          ? `好友，${friendBadge} 条待处理` : '好友'}
+        onClick={() => {
+          setFriendTab((friendState?.requestsIn.length ?? 0) > 0
+            ? 'requests' : 'friends');
+          setFriendPanelOpen(true);
+          void refreshFriendState();
+        }}>
+        好友
+        {friendBadge > 0 && (
+          <i className="team-friend-badge">{friendBadge}</i>
+        )}
+      </button>
     </div>
   ) : null;
   const invitesBlock = invites.length > 0 && (
@@ -3086,6 +3555,10 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
           </div>
           <button className="chip-btn" onClick={() => void pingFriend(f)}>
             看上线没</button>
+          {f.memberId && (
+            <button className="chip-btn"
+              onClick={() => openDm(f.memberId)}>私信</button>
+          )}
           {s.team && (
             <button className="chip-btn" onClick={() => void inviteFriend(f)}>
               邀请进房</button>
@@ -3099,6 +3572,11 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
             setFriendDeleteId(null);
             const next = friends.filter((x) => x.id !== f.id);
             setFriends(next); saveFriends(next);
+            if (f.memberId) {
+              void api.teamFriendRemove(f.memberId)
+                .then(() => refreshFriendState())
+                .catch(() => { /* 本地已删，sidecar 下轮对账 */ });
+            }
             s.showNotice(`已删除好友 ${f.name}`);
           }}>{friendDeleteId === f.id ? '确认删除' : '删除'}</button>
         </div>
@@ -3199,6 +3677,7 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
     key: string; name: string; remark?: string; sub: string;
     online: boolean; onlineLabel: string;
     inviteLabel: string; onInvite: () => void; disabled?: boolean;
+    extraLabel?: string; onExtra?: () => void; extraDisabled?: boolean;
   }) => (
     <div className="team-drawer-row" key={args.key}>
       <div className="ava guest team-peer-ava">
@@ -3213,6 +3692,10 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
         </b>
         <small>{args.onlineLabel} · {args.sub}</small>
       </div>
+      {args.extraLabel && (
+        <button className="chip-btn" disabled={args.extraDisabled}
+          onClick={args.onExtra}>{args.extraLabel}</button>
+      )}
       <button className="chip-btn" disabled={args.disabled}
         onClick={args.onInvite}>{args.inviteLabel}</button>
     </div>
@@ -3220,11 +3703,12 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
   const addDrawer = addDrawerOpen && (
     <div className="team-overlay" role="presentation"
       onClick={() => setAddDrawerOpen(false)}>
-      <aside className="team-drawer" role="dialog" aria-label="添加队员"
+      <aside className="team-drawer team-add-drawer" role="dialog"
+        aria-label="添加队员"
         onClick={(e) => e.stopPropagation()}>
         <div className="team-drawer-head">
           <b>添加队员</b>
-          <span>附近 / 历史 / 好友，点邀请直接进房</span>
+          <span>左侧切换好友 / 历史 / 附近，点邀请直接进房</span>
           <button className="chip-btn"
             disabled={discoverState === 'loading'}
             onClick={() => void loadDiscover(true)}>
@@ -3232,105 +3716,142 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
           <button className="chip-btn"
             onClick={() => setAddDrawerOpen(false)}>关闭</button>
         </div>
-        <input className="team-input team-drawer-search" autoFocus
-          value={drawerQuery} placeholder="搜索名字 / 备注 / 地址"
-          onChange={(e) => setDrawerQuery(e.target.value)} />
-        <h3 className="team-drawer-group">附近队员（同一 WiFi）</h3>
-        {peers.filter((peer) => !isSelfPeer(peer)
-          && drawerMatch(peer.name, remarks[peer.id] ?? '',
-            peer.address)).map((peer) => {
-          const online = isPeerFresh(
-            { id: peer.id, url: '', lastSeen: peer.lastSeen }, nowTick);
-          return drawerRow({
-            key: `peer-${peer.id || peerUrl(peer)}`,
-            name: peer.name, remark: remarks[peer.id],
-            sub: `${peer.address}${peer.port ? `:${peer.port}` : ''}`
-              + `${friendOfPeer(peer) ? ' · 已是好友' : ''}`
-              + `${peer.roomHash ? ' · 已开房' : ''}`,
-            online,
-            onlineLabel: online ? '在线（附近发现）' : '离线（发现信息过期）',
-            inviteLabel: '直接邀请',
-            onInvite: () => void addPeerFriend(peer, true),
-          });
-        })}
-        {peers.filter((peer) => !isSelfPeer(peer)).length === 0 && (
-          <p className="mp-intro">附近暂未发现队员：确认对方连同一个
-            WiFi 并打开忆链，这里每 5 秒自动再搜。</p>
-        )}
-        <h3 className="team-drawer-group">历史队员</h3>
-        {history.filter((h) => drawerMatch(
-          h.name, remarks[h.memberId] ?? '')).map((h) => {
-          // 在线判定如实标注来源：附近发现 peer.id 对上，
-          // 或好友探活；都没有就是没发现，不冒充在线
-          const peerById = peers.find((peer) => peer.id === h.memberId
-            && isPeerFresh(
-              { id: peer.id, url: '', lastSeen: peer.lastSeen }, nowTick));
-          // 房间 memberId 与发现 peer.id 是两套 id，id 对不上
-          // 时退回唯一同名附近队员（界面标注同名，用户点
-          // 邀请前能看到地址）；同名多个不猜。
-          const sameNamePeers = peers.filter((peer) => peer.name === h.name
-            && !isSelfPeer(peer) && isPeerFresh(
-              { id: peer.id, url: '', lastSeen: peer.lastSeen }, nowTick));
-          const peerMatch = peerById
-            ?? (sameNamePeers.length === 1 ? sameNamePeers[0] : undefined);
-          const friendMatch = friends.find(
-            (f) => f.memberId === h.memberId)
-            ?? (friends.filter((f) => f.name === h.name).length === 1
-              ? friends.find((f) => f.name === h.name) : undefined);
-          const friendOn = !!friendMatch && isFriendOnline(
-            friendMatch, peerRefs(), friendOnline[friendMatch.id], nowTick);
-          const inRoom = rosterMembers.includes(h.memberId);
-          const online = !!peerMatch || friendOn
-            || (inRoom && isOnline(
-              collab.profiles, h.memberId, nowTick, clockOffsetMs));
-          return drawerRow({
-            key: `hist-${h.memberId}`,
-            name: h.name, remark: remarks[h.memberId],
-            sub: `上次见 ${new Date(h.at).toLocaleString('zh-CN')}`,
-            online,
-            onlineLabel: inRoom
-              ? (online ? '已在房中 · 在线（资料心跳）' : '已在房中 · 离线')
-              : peerById ? '在线（附近发现）'
-              : peerMatch ? '在线（附近同名发现）'
-              : friendOn ? '在线（好友探活）'
-              : '离线（未在附近发现）',
-            inviteLabel: inRoom ? '已在房中'
-              : peerMatch || friendMatch ? '直接邀请' : '复制邀请',
-            disabled: inRoom,
-            onInvite: () => {
-              if (peerMatch) void addPeerFriend(peerMatch, true);
-              else if (friendMatch) void inviteFriend(friendMatch);
-              else {
-                void copyText(inviteText()).then((ok) => s.showNotice(
-                  ok ? `邀请已复制，发给 ${remarks[h.memberId] || h.name} 即可`
-                    : `复制失败，房间码 ${s.team?.code ?? ''} 手动发给对方`));
-              }
-            },
-          });
-        })}
-        {history.length === 0 && (
-          <p className="mp-intro">还没有历史队员：队员进过房后
-            会自动记在这里，下次一键再邀。</p>
-        )}
-        <h3 className="team-drawer-group">好友</h3>
-        {friends.filter((f) => drawerMatch(
-          f.name, remarks[f.memberId] ?? '', f.address)).map((f) => {
-          const online = isFriendOnline(
-            f, peerRefs(), friendOnline[f.id], nowTick);
-          return drawerRow({
-            key: `friend-${f.id}`,
-            name: f.name, remark: remarks[f.memberId],
-            sub: f.address || '没填地址（邀请靠复制发送）',
-            online,
-            onlineLabel: online ? '在线' : '离线',
-            inviteLabel: '直接邀请',
-            onInvite: () => void inviteFriend(f),
-          });
-        })}
-        {friends.length === 0 && (
-          <p className="mp-intro">还没有好友：在好友抽屉添加，
-            或从附近队员直接邀请（会自动加为好友）。</p>
-        )}
+        <div className="team-add-body">
+          <nav className="team-add-tabs" aria-label="添加队员分类">
+            <button className={addTab === 'friends' ? 'on' : ''}
+              onClick={() => setAddTab('friends')}>
+              好友<small>{friends.length}</small></button>
+            <button className={addTab === 'history' ? 'on' : ''}
+              onClick={() => setAddTab('history')}>
+              历史<small>{history.length}</small></button>
+            <button className={addTab === 'nearby' ? 'on' : ''}
+              onClick={() => setAddTab('nearby')}>
+              附近<small>{peers.filter((x) => !isSelfPeer(x)).length}</small>
+            </button>
+          </nav>
+          <div className="team-add-main">
+            <input className="team-input team-drawer-search" autoFocus
+              value={drawerQuery}
+              placeholder={addTab === 'friends' ? '搜索好友名字 / 地址'
+                : addTab === 'history' ? '搜索历史队员名字'
+                : '搜索附近名字 / 地址'}
+              onChange={(e) => setDrawerQuery(e.target.value)} />
+            {addTab === 'friends' && (<>
+              {friends.filter((f) => drawerMatch(
+                f.name, remarks[f.memberId] ?? '', f.address)).map((f) => {
+                const online = isFriendOnline(
+                  f, peerRefs(), friendOnline[f.id], nowTick);
+                return drawerRow({
+                  key: `friend-${f.id}`,
+                  name: f.name, remark: remarks[f.memberId],
+                  sub: f.address || '没填地址（邀请靠复制发送）',
+                  online,
+                  onlineLabel: online ? '在线' : '离线',
+                  inviteLabel: '直接邀请',
+                  onInvite: () => void inviteFriend(f),
+                  extraLabel: f.memberId ? '私信' : undefined,
+                  onExtra: f.memberId
+                    ? () => { setAddDrawerOpen(false); openDm(f.memberId); }
+                    : undefined,
+                });
+              })}
+              {friends.length === 0 && (
+                <p className="mp-intro">还没有好友：到「附近」页签
+                  给同一 WiFi 的队友发好友申请，对方同意后出现在这里，
+                  还能私信。</p>
+              )}
+            </>)}
+            {addTab === 'history' && (<>
+              {history.filter((h) => drawerMatch(
+                h.name, remarks[h.memberId] ?? '')).map((h) => {
+                const peerById = peers.find((peer) => peer.id === h.memberId
+                  && isPeerFresh(
+                    { id: peer.id, url: '', lastSeen: peer.lastSeen }, nowTick));
+                const sameNamePeers = peers.filter((peer) => peer.name === h.name
+                  && !isSelfPeer(peer) && isPeerFresh(
+                    { id: peer.id, url: '', lastSeen: peer.lastSeen }, nowTick));
+                const peerMatch = peerById
+                  ?? (sameNamePeers.length === 1 ? sameNamePeers[0] : undefined);
+                const friendMatch = friends.find(
+                  (f) => f.memberId === h.memberId)
+                  ?? (friends.filter((f) => f.name === h.name).length === 1
+                    ? friends.find((f) => f.name === h.name) : undefined);
+                const friendOn = !!friendMatch && isFriendOnline(
+                  friendMatch, peerRefs(), friendOnline[friendMatch.id], nowTick);
+                const inRoom = rosterMembers.includes(h.memberId);
+                const online = !!peerMatch || friendOn
+                  || (inRoom && isOnline(
+                    collab.profiles, h.memberId, nowTick, clockOffsetMs));
+                return drawerRow({
+                  key: `hist-${h.memberId}`,
+                  name: h.name, remark: remarks[h.memberId],
+                  sub: `上次见 ${new Date(h.at).toLocaleString('zh-CN')}`,
+                  online,
+                  onlineLabel: inRoom
+                    ? (online ? '已在房中 · 在线（资料心跳）' : '已在房中 · 离线')
+                    : peerById ? '在线（附近发现）'
+                    : peerMatch ? '在线（附近同名发现）'
+                    : friendOn ? '在线（好友探活）'
+                    : '离线（未在附近发现）',
+                  inviteLabel: inRoom ? '已在房中'
+                    : peerMatch || friendMatch ? '直接邀请' : '复制邀请',
+                  disabled: inRoom,
+                  onInvite: () => {
+                    if (peerMatch) void addPeerFriend(peerMatch, true);
+                    else if (friendMatch) void inviteFriend(friendMatch);
+                    else {
+                      void copyText(inviteText()).then((ok) => s.showNotice(
+                        ok ? `邀请已复制，发给 ${remarks[h.memberId] || h.name} 即可`
+                          : `复制失败，房间码 ${s.team?.code ?? ''} 手动发给对方`));
+                    }
+                  },
+                });
+              })}
+              {history.length === 0 && (
+                <p className="mp-intro">还没有历史队员：队员进过房后
+                  会自动记在这里，下次一键再邀。</p>
+              )}
+            </>)}
+            {addTab === 'nearby' && (<>
+              {peers.filter((peer) => !isSelfPeer(peer)
+                && drawerMatch(peer.name, remarks[peer.id] ?? '',
+                  peer.address)).map((peer) => {
+                const online = isPeerFresh(
+                  { id: peer.id, url: '', lastSeen: peer.lastSeen }, nowTick);
+                const existing = friendOfPeer(peer);
+                const pending = friendState?.requestsOut
+                  .some((r) => r.toPeerId === peer.id);
+                return drawerRow({
+                  key: `peer-${peer.id || peerUrl(peer)}`,
+                  name: peer.name, remark: remarks[peer.id],
+                  sub: `${peer.address}${peer.port ? `:${peer.port}` : ''}`
+                    + `${existing ? ' · 已是好友' : pending ? ' · 申请待同意' : ''}`
+                    + `${peer.roomHash ? ' · 已开房' : ''}`,
+                  online,
+                  onlineLabel: online ? '在线（附近发现）' : '离线（发现信息过期）',
+                  inviteLabel: '直接邀请',
+                  onInvite: () => void addPeerFriend(peer, true),
+                  extraLabel: existing ? '私信'
+                    : pending ? '已申请' : '加好友',
+                  extraDisabled: !!pending && !existing,
+                  onExtra: () => {
+                    if (existing?.memberId) {
+                      setAddDrawerOpen(false);
+                      openDm(existing.memberId);
+                    } else if (!pending) {
+                      void sendFriendRequest(
+                        peerUrl(peer), peer.id, peer.name || peer.address);
+                    }
+                  },
+                });
+              })}
+              {peers.filter((peer) => !isSelfPeer(peer)).length === 0 && (
+                <p className="mp-intro">附近暂未发现队员：确认对方连同一个
+                  WiFi 并打开忆链，这里每 5 秒自动再搜。</p>
+              )}
+            </>)}
+          </div>
+        </div>
       </aside>
     </div>
   );
@@ -3406,6 +3927,16 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
           }}>
             转让队长给他…
             <small>在抽屉里确认转让</small>
+          </button>
+        )}
+        {ctxTarget !== myId && (
+          <button role="menuitem" onClick={() => {
+            setCtxMenu(null);
+            addMemberFriend(ctxTarget);
+          }}>
+            {friends.some((f) => f.name === origName(ctxTarget)
+              && f.memberId) ? '私信' : '加好友'}
+            <small>对方同意后可局域网私信、直接邀请进房</small>
           </button>
         )}
         <button role="menuitem" onClick={() => {
@@ -3592,7 +4123,266 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
       </div>
     );
   })();
-  const overlays = <>{addDrawer}{ctxMenuBlock}{remarkBlock}{skillBlock}{modelBlock}</>;
+  // ---- 好友面板（0.4.70）：好友列表在线状态 / 申请同意
+  // 拒绝 / 局域网私信（历史保留、未读红点）
+  const dmFriend = friends.find((f) => f.memberId === dmPeerId)
+    ?? friendState?.friends.find((f) => f.peerId === dmPeerId);
+  const friendPanel = friendPanelOpen && (
+    <div className="team-overlay" role="presentation"
+      onClick={() => setFriendPanelOpen(false)}>
+      <aside className="team-drawer team-friend-panel" role="dialog"
+        aria-label="好友"
+        onClick={(e) => e.stopPropagation()}>
+        <div className="team-drawer-head">
+          <b>好友</b>
+          <span>局域网好友：申请同意后可私信、直接邀请进房</span>
+          <button className="chip-btn"
+            onClick={() => void refreshFriendState(
+              friendTab === 'dm' ? dmPeerId : undefined)}>刷新</button>
+          <button className="chip-btn"
+            onClick={() => setFriendPanelOpen(false)}>关闭</button>
+        </div>
+        <div className="team-drawer-tabs" role="tablist" aria-label="好友分类">
+          <button role="tab"
+            className={friendTab === 'friends' ? 'on' : ''}
+            onClick={() => setFriendTab('friends')}>
+            好友（{friends.length}）</button>
+          <button role="tab"
+            className={friendTab === 'requests' ? 'on' : ''}
+            onClick={() => setFriendTab('requests')}>
+            申请{friendState?.requestsIn.length
+              ? `（${friendState.requestsIn.length}）` : ''}</button>
+          <button role="tab"
+            className={friendTab === 'dm' ? 'on' : ''}
+            onClick={() => setFriendTab('dm')}>
+            私信{Object.values(friendState?.unread ?? {})
+              .reduce((a, n) => a + n, 0) > 0
+              ? `（${Object.values(friendState?.unread ?? {})
+                .reduce((a, n) => a + n, 0)}）` : ''}</button>
+        </div>
+        {friendTab === 'friends' && (<>
+          {friends.length === 0 && (
+            <p className="mp-intro">还没有好友：打开添加队员抽屉的
+              「附近」页签，给同一 WiFi 的队友发好友申请；或在房间里
+              右击队员加好友。对方同意后出现在这里。</p>
+          )}
+          {friends.map((f) => {
+            const online = isFriendOnline(
+              f, peerRefs(), friendOnline[f.id], nowTick);
+            const unread = f.memberId
+              ? (friendState?.unread[f.memberId] ?? 0) : 0;
+            return (
+              <div className="team-drawer-row" key={f.id}>
+                <div className="ava guest team-peer-ava">
+                  {f.name.slice(0, 1).toUpperCase()}
+                  <i className={`team-peer-dot${online ? ' on' : ''}`}
+                    title={online ? '在线' : '离线'} />
+                </div>
+                <div style={{ flex: 1, minWidth: 0 }}>
+                  <b>{f.name}{unread > 0 ? ` · ${unread} 条未读` : ''}</b>
+                  <small>{online ? '在线' : '离线'} · {f.address
+                    || '没填地址（邀请靠复制发送）'}</small>
+                </div>
+                {f.memberId && (
+                  <button className="chip-btn"
+                    onClick={() => openDm(f.memberId)}>私信</button>
+                )}
+                {s.team && (
+                  <button className="chip-btn"
+                    onClick={() => void inviteFriend(f)}>邀请进房</button>
+                )}
+              </div>
+            );
+          })}
+        </>)}
+        {friendTab === 'requests' && (<>
+          {(friendState?.requestsIn.length ?? 0) === 0
+            && (friendState?.requestsOut.length ?? 0) === 0 && (
+            <p className="mp-intro">没有待处理的好友申请。别人加你时
+              这里会出现，同意后就能私信。</p>
+          )}
+          {friendState?.requestsIn.map((r) => (
+            <div className="team-drawer-row" key={r.id}>
+              <div className="ava guest team-peer-ava">
+                {r.fromName.slice(0, 1).toUpperCase()}
+              </div>
+              <div style={{ flex: 1, minWidth: 0 }}>
+                <b>{r.fromName} 想加你为好友</b>
+                <small>{r.address} · {new Date(r.at)
+                  .toLocaleString('zh-CN')}</small>
+              </div>
+              <button className="chip-btn"
+                onClick={() => void decideFriendRequest(r.id, true)}>
+                同意</button>
+              <button className="chip-btn"
+                onClick={() => void decideFriendRequest(r.id, false)}>
+                拒绝</button>
+            </div>
+          ))}
+          {friendState?.requestsOut.map((r) => (
+            <div className="team-drawer-row" key={r.toPeerId}>
+              <div className="ava guest team-peer-ava">
+                {r.toName.slice(0, 1).toUpperCase()}
+              </div>
+              <div style={{ flex: 1, minWidth: 0 }}>
+                <b>已向 {r.toName} 发出申请</b>
+                <small>等待对方同意 · {r.address}</small>
+              </div>
+            </div>
+          ))}
+        </>)}
+        {friendTab === 'dm' && (dmPeerId ? (<>
+          <div className="team-dm-head">
+            <button className="chip-btn"
+              onClick={() => { setDmPeerId(''); setDmList([]); }}>
+              返回</button>
+            <b>{dmFriend?.name ?? '好友'}</b>
+            <small>局域网私信，历史保存在本机</small>
+          </div>
+          <div className="team-dm-list">
+            {(dmList ?? []).length === 0 && (
+              <p className="mp-intro">还没有私信记录，发一条打个招呼吧。</p>
+            )}
+            {(dmList ?? []).map((m) => (
+              <div key={m.id}
+                className={`team-dm-msg${m.from === 'me' ? ' mine' : ''}`}>
+                <p>{m.text}</p>
+                <small>{new Date(m.at).toLocaleString('zh-CN')}</small>
+              </div>
+            ))}
+          </div>
+          <div className="team-dm-send">
+            <input className="team-input" value={dmText} maxLength={2000}
+              placeholder={`给 ${dmFriend?.name ?? '好友'} 发私信（同一 WiFi）`}
+              onChange={(e) => setDmText(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                  void sendDm();
+                }
+              }} />
+            <button className="btn primary" disabled={!dmText.trim()}
+              onClick={() => void sendDm()}>发送</button>
+          </div>
+        </>) : (<>
+          {friends.filter((f) => f.memberId).length === 0 && (
+            <p className="mp-intro">还没有可私信的好友：先加好友，
+              对方同意后这里能聊天。</p>
+          )}
+          {friends.filter((f) => f.memberId).map((f) => {
+            const last = friendState?.lastDm[f.memberId];
+            const unread = friendState?.unread[f.memberId] ?? 0;
+            const online = isFriendOnline(
+              f, peerRefs(), friendOnline[f.id], nowTick);
+            return (
+              <div className="team-drawer-row team-dm-row" key={f.id}
+                role="button" tabIndex={0}
+                onClick={() => openDm(f.memberId)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') openDm(f.memberId);
+                }}>
+                <div className="ava guest team-peer-ava">
+                  {f.name.slice(0, 1).toUpperCase()}
+                  <i className={`team-peer-dot${online ? ' on' : ''}`} />
+                </div>
+                <div style={{ flex: 1, minWidth: 0 }}>
+                  <b>{f.name}{unread > 0 ? ` · ${unread} 条未读` : ''}</b>
+                  <small>{last
+                    ? `${last.from === 'me' ? '我：' : ''}${last.text}`
+                    : online ? '在线，点开私信' : '离线，点开看历史'}</small>
+                </div>
+              </div>
+            );
+          })}
+        </>))}
+      </aside>
+    </div>
+  );
+  // 0.4.69 弹窗层（Portal 到 body，常驻挂载不在团队页
+  // 也可见）：邀请居中大弹窗；小消息顶部彩色弹窗按
+  // 类型分色（分配蓝/Skill 紫/模型青/完成绿/系统琥珀/
+  // 警告玫红），昼夜同为饱和彩面白字，不用黑色面；
+  // Skill 确认 sticky 带接受/拒绝，不自动消失防误触。
+  const centerInvite = invites.find(
+    (inv) => !hiddenInviteIds.has(inv.id));
+  const alertsBlock = createPortal(
+    <>
+      {teamToasts.length > 0 || skillConfirm ? (
+        <div className="team-alerts" aria-live="polite">
+          {skillConfirm && (
+            <div className="team-alert kind-skill" role="alertdialog"
+              aria-label="队长分配 Skill 确认">
+              <b>队长分配了 Skill 给你</b>
+              <p>
+                {skillConfirm.skills.join('、') || '未启用 Skill'}
+                {skillConfirm.mcp.length
+                  ? ` · MCP ${skillConfirm.mcp.join('、')}` : ''}
+                。接受后在你的任务对话生效，你自己的 Skill 照常可用。
+              </p>
+              <div className="team-alert-btns">
+                <button className="team-alert-ok"
+                  onClick={acceptSkillConfirm}>接受并打开任务</button>
+                <button className="team-alert-ghost"
+                  onClick={rejectSkillConfirm}>拒绝</button>
+              </div>
+            </div>
+          )}
+          {teamToasts.map((x) => (
+            <div key={x.id} className={`team-alert kind-${x.kind}`}
+              role="status">
+              <b>{x.title}</b>
+              <p>{x.body}</p>
+              <div className="team-alert-btns">
+                {x.actionLabel && (
+                  <button className="team-alert-ok" onClick={() => {
+                    dismissTeamToast(x.id); x.onAction?.();
+                  }}>{x.actionLabel}</button>
+                )}
+                <button className="team-alert-ghost"
+                  onClick={() => dismissTeamToast(x.id)}>
+                  {x.sticky ? '稍后' : '知道了'}</button>
+              </div>
+            </div>
+          ))}
+        </div>
+      ) : null}
+      {centerInvite && (
+        <div className="team-invite-mask" role="presentation"
+          onClick={() => setHiddenInviteIds(
+            (prev) => new Set(prev).add(centerInvite.id))}>
+          <div className="team-invite-card" role="alertdialog"
+            aria-modal="true" aria-label="组队邀请"
+            onClick={(e) => e.stopPropagation()}>
+            <div className="team-invite-ava" aria-hidden="true">
+              {centerInvite.fromName.slice(0, 1).toUpperCase()}
+            </div>
+            <h2>{centerInvite.fromName} 邀请你组队</h2>
+            <p>
+              房间码 <b>{centerInvite.code}</b> · 五排局域网协同，
+              各用各的模型，队长分配对话与 Skill 给你。
+            </p>
+            {s.team && s.team.code !== centerInvite.code && (
+              <p className="team-invite-warn">
+                你已在另一个房间，先退出当前房间再接受邀请。
+              </p>
+            )}
+            <div className="team-invite-btns">
+              <button className="team-invite-ok" disabled={busy}
+                onClick={() => void run(
+                  () => acceptInvite(centerInvite), '进房中…')}>
+                接受邀请进房</button>
+              <button className="team-invite-ghost" onClick={() => {
+                setHiddenInviteIds(
+                  (prev) => new Set(prev).add(centerInvite.id));
+              }}>稍后</button>
+              <button className="team-invite-ghost"
+                onClick={() => void dismissInvite(centerInvite)}>
+                忽略</button>
+            </div>
+          </div>
+        </div>
+      )}
+    </>, document.body);
+  const overlays = <>{alertsBlock}{addDrawer}{friendPanel}{ctxMenuBlock}{remarkBlock}{skillBlock}{modelBlock}</>;
 
 
   if (offline) {

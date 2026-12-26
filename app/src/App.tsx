@@ -829,7 +829,7 @@ export default function App() {
   // pointer-events none 不挡点击，reduced-motion 由 CSS 关滑动。
   useEffect(() => {
     const NAV = '.rail-bar,#rightTabs,.team-tabs,.plug-tabs,.plug-nav,'
-      + '#setNav,#sideTabs,.team-drawer-tabs';
+      + '#setNav,#sideTabs,.team-drawer-tabs,.team-add-tabs';
     const SEL = ':scope > button.active,:scope > button.sel,'
       + ':scope > button.on';
     let raf = 0;
@@ -841,6 +841,7 @@ export default function App() {
         // 左侧 deco（图标栏）光束从右往左照（Avery 0.4.64），
         // 横排导航保持向下光锥；方向类挂在光束层上。
         beam.className = box.classList.contains('rail-bar')
+          || box.classList.contains('team-add-tabs')
           ? 'nav-beam beam-left' : 'nav-beam';
         beam.setAttribute('aria-hidden', 'true');
         box.appendChild(beam);
@@ -861,7 +862,8 @@ export default function App() {
       // opacity，transition 被反复重启、光束在原地闪烁重绘。
       // 改为几何未变绝不写样式；首次挂载关 transition 直接
       // 落位，不从左上角滑入闪过屏幕。
-      const left = box.classList.contains('rail-bar');
+      const left = box.classList.contains('rail-bar')
+        || box.classList.contains('team-add-tabs');
       const w = sel.offsetWidth + (left ? 16 : 0);
       const h = sel.offsetHeight + 10;
       const x = sel.offsetLeft - (left ? 8 : 0);

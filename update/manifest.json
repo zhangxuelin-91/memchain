@@ -1,8 +1,8 @@
 {
-  "version": "0.4.68",
-  "packageUrl": "package-0.4.68.json",
-  "sha256": "4477329314f870c9fce64163246fab050e029268f4dc2e7b56ddd7c31ac4e059",
-  "notes": "插件团队页鼠标卡死修复：磁吸跟随免过渡重启、行卡去逐行模糊、观察者廉价化、团队轮询去重",
+  "version": "0.4.70",
+  "packageUrl": "package-0.4.70.json",
+  "sha256": "b5e970dba8826a2836d7727ff212d09d77e18c96d937ba4407b8c6bba9d7a72e",
+  "notes": "好友系统：抽屉左deco三页签、好友申请同意、局域网私信",
   "installer": {
     "version": "0.4.63",
     "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.4.63/MemChain_0.4.63_x64-setup.exe",

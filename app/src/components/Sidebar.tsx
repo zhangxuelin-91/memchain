@@ -1060,6 +1060,11 @@ export default function Sidebar({
                     : s.title || '未命名对话'}
                   {generatingId === s.id && <span className="fold-count" title="正在生成回复">生成中…</span>}
                   {folded && <span className="fold-count">{kids} 个子对话</span>}
+                  {presence && teamSide?.role === 'member'
+                    && presence.assigneeId === teamSide.myId && (
+                    <span className="team-assign-badge"
+                      title="队长分配给你的对话">队长分配</span>
+                  )}
                   {shareBadgeOf?.(s.id) && (
                     <span className="share-badge" title={shareBadgeOf(s.id)?.title}>
                       {IconShare} {shareBadgeOf(s.id)?.label}

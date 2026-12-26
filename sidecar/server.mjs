@@ -12,7 +12,7 @@
 // 与环境变量里，core 按需读取，sidecar 不接触、不回显。
 import { createServer } from 'node:http';
 import { readFile, mkdir } from 'node:fs/promises';
-import { existsSync, statSync } from 'node:fs';
+import { existsSync, statSync, readFileSync, writeFileSync, renameSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join, resolve, relative, isAbsolute } from 'node:path';
 import { homedir, networkInterfaces } from 'node:os';
@@ -118,7 +118,13 @@ function isLanAllowedRequest(method, path) {
     // 局域网地址+房间码、去重过期，接受才走 join）
     || (method === 'POST' && path === '/api/team/invite')
     // 直邀前身份确认：只回信标本就公开的发现 id/port
-    || (method === 'GET' && path === '/api/team/identity');
+    || (method === 'GET' && path === '/api/team/identity')
+    // 好友系统（0.4.70）：申请/同意/拒绝/私信收件，校验与
+    // 限流在 [friends] 段；私信只收已同意好友，未同意直拒
+    || (method === 'POST' && path === '/api/team/friend-request')
+    || (method === 'POST' && path === '/api/team/friend-accepted')
+    || (method === 'POST' && path === '/api/team/friend-declined')
+    || (method === 'POST' && path === '/api/team/friend-dm');
 }
 // [lan:end]
 const here = dunce(dirname(fileURLToPath(import.meta.url)));
@@ -128,7 +134,7 @@ const dataDir = resolve(dunce(process.env.MEMCHAIN_DATA_DIR) || join(here, '..',
 const dbPath = join(dataDir, 'memchain.db');
 const credPath = join(dataDir, 'credentials.json');
 const port = +(process.env.MEMCHAIN_PORT || 17890);
-const VERSION = '0.4.68';
+const VERSION = '0.4.70';
 // 默认工作区：壳传 MEMCHAIN_WORKSPACE=AppData/workspace 并预创建；
 // 无壳直跑时回退应用根 workspace。目录建不出来（被同名文件占、权限、
 // 只读安装目录）时退到数据目录下 workspace 再退用户目录，宁可换个
@@ -583,6 +589,351 @@ function startUpdateLoop(initialDelayMs, disabled) {
   updateLoopOn = true;
   scheduleUpdateTick(initialDelayMs);
 }
+
+// [friends:start] 好友系统传输层（0.4.70 Avery 游戏式好友）
+// 申请→对方弹窗确认→同意双向好友→局域网私信。放 sidecar
+// 是因为热更新包含 sidecar/server.mjs，装 0.4.63 的机器
+// 热更新即可用，不等 core 安装包；后续随 JS 清零迁 Rust
+// core（协议字段不变）。状态落 data/team-friends.json
+// （申请/好友/私信历史保留，重启不丢），原子写 tmp+rename。
+// 身份：peerId 优先用前端传的发现 id（discover self），与
+// 附近发现/好友在线判定同套 id；发现不可用时用本机持久 id。
+// 防骚扰：申请同 peer 去重、上限、按 IP 限流；同意通知只认
+// 我发过申请的 peer（防冒名塞好友）；私信只收已同意好友。
+const friendsFile = join(dataDir, 'team-friends.json');
+let friendState = null;
+function loadFriendState() {
+  if (friendState) return friendState;
+  let raw = {};
+  try { raw = JSON.parse(readFileSync(friendsFile, 'utf8')); } catch { raw = {}; }
+  const arr = v => (Array.isArray(v) ? v : []);
+  friendState = {
+    selfId: typeof raw.selfId === 'string' && raw.selfId
+      ? raw.selfId
+      : `peer-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}`,
+    friends: arr(raw.friends).filter(f => f && typeof f.peerId === 'string'),
+    requestsIn: arr(raw.requestsIn).filter(r => r && typeof r.fromPeerId === 'string'),
+    requestsOut: arr(raw.requestsOut).filter(r => r && typeof r.toPeerId === 'string'),
+    dms: raw.dms && typeof raw.dms === 'object' && !Array.isArray(raw.dms)
+      ? raw.dms : {},
+  };
+  return friendState;
+}
+function saveFriendState() {
+  try {
+    const tmp = `${friendsFile}.tmp`;
+    writeFileSync(tmp, JSON.stringify(loadFriendState()));
+    renameSync(tmp, friendsFile);
+  } catch (e) {
+    console.error('好友状态保存失败（本会话内存仍生效）：', e.message);
+  }
+}
+const friendPeerIdOk = v => typeof v === 'string'
+  && /^[A-Za-z0-9_-]{4,80}$/.test(v);
+const friendName = v => String(v || '').replace(/[\u0000-\u001f\u007f]/g, '')
+  .trim().slice(0, 32) || '队友';
+const friendPort = v => {
+  const n = Math.trunc(+v);
+  return n >= 1 && n <= 65535 ? n : 17890;
+};
+// 目标地址只许局域网（同直邀 is_lan_url 口径）：防好友发送
+// 被当 SSRF 跳板打公网。回环放行（同机双实例模拟）。
+function friendLanUrl(v) {
+  let u;
+  try { u = new URL(String(v || '')); } catch { return null; }
+  if (u.protocol !== 'http:') return null;
+  const host = u.hostname.toLowerCase();
+  const o = parseIpv4(host);
+  const lan = host === 'localhost' || host === '::1'
+    || host.endsWith('.local')
+    || (!!o && (o[0] === 10 || o[0] === 127
+      || (o[0] === 172 && o[1] >= 16 && o[1] <= 31)
+      || (o[0] === 192 && o[1] === 168)
+      || (o[0] === 169 && o[1] === 254)));
+  if (!lan) return null;
+  return `http://${host.includes(':') ? `[${host}]` : host}:${friendPort(u.port || 17890)}`;
+}
+const friendRate = new Map(); // ip|kind -> [at...]
+function friendRateOk(ip, kind, max) {
+  const key = `${ip}|${kind}`;
+  const now = Date.now();
+  const list = (friendRate.get(key) || []).filter(at => now - at < 60_000);
+  if (list.length >= max) { friendRate.set(key, list); return false; }
+  list.push(now);
+  friendRate.set(key, list);
+  return true;
+}
+async function friendDeliver(toUrl, path, payload) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 6000);
+  try {
+    const r = await fetch(`${toUrl}${path}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-memchain-client': '1' },
+      body: JSON.stringify(payload),
+      signal: ctrl.signal,
+    });
+    let body = {};
+    try { body = await r.json(); } catch { body = {}; }
+    if (!r.ok || body.ok === false) {
+      const e = new Error(body.hint
+        || (r.status === 404
+          ? '对方忆链版本太旧，还不支持好友申请/私信，让他更新到最新版再试'
+          : `对方忆链没收下（HTTP ${r.status}），确认对方已打开忆链、连同一 WiFi 后重试`));
+      e.status = 502;
+      throw e;
+    }
+    return body;
+  } catch (e) {
+    if (e.status) throw e;
+    const err = new Error('连不上对方忆链：确认对方已打开忆链、和你连同一 WiFi，'
+      + '地址没变（换了 WiFi 地址会变，从附近列表重新发）');
+    err.status = 502;
+    throw err;
+  } finally { clearTimeout(timer); }
+}
+function friendSelfId(claimed) {
+  const st = loadFriendState();
+  if (friendPeerIdOk(claimed) && claimed !== st.selfId) {
+    st.selfId = claimed;
+    saveFriendState();
+  }
+  return st.selfId;
+}
+function friendUpsert(peerId, name, address) {
+  const st = loadFriendState();
+  const hit = st.friends.find(f => f.peerId === peerId);
+  if (hit) {
+    if (name) hit.name = name;
+    if (address) hit.address = address;
+    return hit;
+  }
+  const f = { peerId, name: name || '队友', address: address || '', at: Date.now() };
+  st.friends.push(f);
+  return f;
+}
+// 本机接口（只限本机，LAN 门禁不放行）+ 局域网收件接口。
+// 命中回 true；坏 JSON 上抛外层 catch 回人话。
+async function friendRoute(req, res, path, method, url) {
+  const st = loadFriendState();
+  const remoteIp = String(req.socket.remoteAddress || '')
+    .replace(/^::ffff:/i, '');
+  const local = isLoopbackRemote(req.socket.remoteAddress);
+  if (method === 'GET' && path === '/api/team/friends-state' && local) {
+    const peerId = url.searchParams.get('peerId') || '';
+    const unread = {};
+    const lastDm = {};
+    for (const [pid, list] of Object.entries(st.dms)) {
+      if (!Array.isArray(list)) continue;
+      const n = list.filter(m => m && m.from === 'peer' && !m.read).length;
+      if (n) unread[pid] = n;
+      const last = list[list.length - 1];
+      if (last) lastDm[pid] = { text: last.text, at: last.at, from: last.from };
+    }
+    json(res, 200, {
+      ok: true, selfId: st.selfId, friends: st.friends,
+      requestsIn: st.requestsIn, requestsOut: st.requestsOut,
+      unread, lastDm,
+      ...(peerId ? { dms: Array.isArray(st.dms[peerId]) ? st.dms[peerId] : [] } : {}),
+    });
+    return true;
+  }
+  if (method !== 'POST') return false;
+  const FRIEND_PATHS = [
+    '/api/team/friend-request', '/api/team/friend-accepted',
+    '/api/team/friend-declined', '/api/team/friend-dm',
+    '/api/team/friend-request-send', '/api/team/friend-request-decide',
+    '/api/team/friend-dm-send', '/api/team/friend-dm-read',
+    '/api/team/friend-remove',
+  ];
+  if (!FRIEND_PATHS.includes(path)) return false;
+  const b = await bodyJson(req, 65536);
+  // ---- 局域网收件 ----
+  if (path === '/api/team/friend-request') {
+    if (!friendRateOk(remoteIp, 'req', 10))
+      return json(res, 429, { ok: false, hint: '好友申请太频繁，稍后再试' }), true;
+    if (!friendPeerIdOk(b.fromPeerId))
+      return json(res, 400, { ok: false, hint: '好友申请身份不对，已拒绝' }), true;
+    if (b.fromPeerId === st.selfId)
+      return json(res, 400, { ok: false, hint: '不能加自己为好友' }), true;
+    const address = friendLanUrl(`http://${remoteIp}:${friendPort(b.port)}`)
+      || '';
+    if (st.friends.some(f => f.peerId === b.fromPeerId)) {
+      friendUpsert(b.fromPeerId, friendName(b.fromName), address);
+      saveFriendState();
+      return json(res, 200, { ok: true, already: true }), true;
+    }
+    // 我也向他发过申请：双方互加直接成好友（游戏式互加）
+    const mutual = st.requestsOut.findIndex(r => r.toPeerId === b.fromPeerId);
+    if (mutual >= 0) {
+      st.requestsOut.splice(mutual, 1);
+      friendUpsert(b.fromPeerId, friendName(b.fromName), address);
+      saveFriendState();
+      return json(res, 200, { ok: true, mutual: true }), true;
+    }
+    const hit = st.requestsIn.find(r => r.fromPeerId === b.fromPeerId);
+    if (hit) {
+      hit.fromName = friendName(b.fromName);
+      hit.address = address || hit.address;
+      hit.at = Date.now();
+    } else {
+      if (st.requestsIn.length >= 50) st.requestsIn.shift();
+      st.requestsIn.push({
+        id: `freq-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`,
+        fromPeerId: b.fromPeerId, fromName: friendName(b.fromName),
+        address, at: Date.now(),
+      });
+    }
+    saveFriendState();
+    return json(res, 200, { ok: true }), true;
+  }
+  if (path === '/api/team/friend-accepted'
+      || path === '/api/team/friend-declined') {
+    if (!friendPeerIdOk(b.fromPeerId))
+      return json(res, 400, { ok: false, hint: '好友回执身份不对，已拒绝' }), true;
+    const idx = st.requestsOut.findIndex(r => r.toPeerId === b.fromPeerId);
+    if (idx < 0)
+      return json(res, 403, { ok: false,
+        hint: '没有向这位发过好友申请，回执已忽略' }), true;
+    const [out] = st.requestsOut.splice(idx, 1);
+    if (path === '/api/team/friend-accepted') {
+      const address = friendLanUrl(
+        `http://${remoteIp}:${friendPort(b.port)}`) || out.address;
+      friendUpsert(b.fromPeerId, friendName(b.fromName), address);
+    }
+    saveFriendState();
+    return json(res, 200, { ok: true }), true;
+  }
+  if (path === '/api/team/friend-dm') {
+    if (!friendRateOk(remoteIp, 'dm', 60))
+      return json(res, 429, { ok: false, hint: '私信太频繁，稍后再发' }), true;
+    const text = String(b.text || '').trim().slice(0, 2000);
+    if (!text)
+      return json(res, 400, { ok: false, hint: '私信内容为空' }), true;
+    const friend = st.friends.find(f => f.peerId === b.fromPeerId);
+    if (!friend)
+      return json(res, 403, { ok: false,
+        hint: '还不是好友，先加好友对方同意后才能私信' }), true;
+    const address = friendLanUrl(`http://${remoteIp}:${friendPort(b.port)}`);
+    if (address) friend.address = address;
+    if (b.fromName) friend.name = friendName(b.fromName);
+    const list = Array.isArray(st.dms[friend.peerId])
+      ? st.dms[friend.peerId] : (st.dms[friend.peerId] = []);
+    list.push({
+      id: `dm-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`,
+      from: 'peer', text, at: Date.now(), read: false,
+    });
+    if (list.length > 500) list.splice(0, list.length - 500);
+    saveFriendState();
+    return json(res, 200, { ok: true }), true;
+  }
+  // ---- 本机操作（LAN 门禁已挡非本机，这里再确认） ----
+  if (!local)
+    return json(res, 403, { ok: false, hint: '好友操作只能在本机进行' }), true;
+  if (path === '/api/team/friend-request-send') {
+    const toUrl = friendLanUrl(b.toUrl);
+    if (!toUrl)
+      return json(res, 400, { ok: false,
+        hint: '好友地址不对（应为局域网地址，如 http://192.168.1.8:17890）' }), true;
+    const myId = friendSelfId(b.myPeerId);
+    const toPeerId = friendPeerIdOk(b.toPeerId) ? b.toPeerId : '';
+    if (toPeerId && toPeerId === myId)
+      return json(res, 400, { ok: false, hint: '不能加自己为好友' }), true;
+    if (toPeerId && st.friends.some(f => f.peerId === toPeerId))
+      return json(res, 200, { ok: true, already: true }), true;
+    const out = await friendDeliver(toUrl, '/api/team/friend-request', {
+      fromPeerId: myId, fromName: friendName(b.fromName), port,
+    });
+    if (out.already || out.mutual) {
+      if (toPeerId) friendUpsert(toPeerId, friendName(b.toName), toUrl);
+      st.requestsOut = st.requestsOut.filter(r => r.toPeerId !== toPeerId);
+      saveFriendState();
+      return json(res, 200, { ok: true, already: !!out.already,
+        mutual: !!out.mutual }), true;
+    }
+    if (toPeerId && !st.requestsOut.some(r => r.toPeerId === toPeerId)) {
+      st.requestsOut.push({
+        toPeerId, toName: friendName(b.toName), address: toUrl,
+        at: Date.now(),
+      });
+      saveFriendState();
+    }
+    return json(res, 200, { ok: true, pending: true }), true;
+  }
+  if (path === '/api/team/friend-request-decide') {
+    const idx = st.requestsIn.findIndex(r => r.id === b.id);
+    if (idx < 0)
+      return json(res, 404, { ok: false,
+        hint: '这条好友申请已处理或已过期，刷新好友面板再看' }), true;
+    const [reqIn] = st.requestsIn.splice(idx, 1);
+    const myId = friendSelfId(b.myPeerId);
+    let warn = '';
+    if (b.accept) {
+      friendUpsert(reqIn.fromPeerId, reqIn.fromName, reqIn.address);
+    }
+    saveFriendState();
+    if (reqIn.address) {
+      try {
+        await friendDeliver(reqIn.address,
+          b.accept ? '/api/team/friend-accepted' : '/api/team/friend-declined',
+          { fromPeerId: myId, fromName: friendName(b.myName), port });
+      } catch (e) {
+        warn = b.accept
+          ? `已同意，但没通知到对方（${e.message}）。对方那边可能还显示等待同意，让他重新发一次申请或从附近再加你。`
+          : '';
+      }
+    } else if (b.accept) {
+      warn = '已同意，但没记到对方地址，没法通知对方；让对方从附近列表再加你一次即可互通。';
+    }
+    return json(res, 200, { ok: true, accepted: !!b.accept,
+      peerId: reqIn.fromPeerId, name: reqIn.fromName,
+      address: reqIn.address, ...(warn ? { warn } : {}) }), true;
+  }
+  if (path === '/api/team/friend-dm-send') {
+    const text = String(b.text || '').trim().slice(0, 2000);
+    if (!text)
+      return json(res, 400, { ok: false, hint: '私信内容为空' }), true;
+    const friend = st.friends.find(f => f.peerId === b.peerId);
+    if (!friend)
+      return json(res, 403, { ok: false,
+        hint: '还不是好友（或好友记录已删），先加好友对方同意后才能私信' }), true;
+    const toUrl = friendLanUrl(b.address) || friendLanUrl(friend.address);
+    if (!toUrl)
+      return json(res, 400, { ok: false,
+        hint: '没记到这位好友的局域网地址：让他打开忆链连同一 WiFi，从附近列表刷新后再发' }), true;
+    const myId = friendSelfId(b.myPeerId);
+    await friendDeliver(toUrl, '/api/team/friend-dm', {
+      fromPeerId: myId, fromName: friendName(b.fromName), text, port,
+    });
+    friend.address = toUrl;
+    const list = Array.isArray(st.dms[friend.peerId])
+      ? st.dms[friend.peerId] : (st.dms[friend.peerId] = []);
+    const msg = {
+      id: `dm-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`,
+      from: 'me', text, at: Date.now(), read: true,
+    };
+    list.push(msg);
+    if (list.length > 500) list.splice(0, list.length - 500);
+    saveFriendState();
+    return json(res, 200, { ok: true, msg }), true;
+  }
+  if (path === '/api/team/friend-dm-read') {
+    const list = st.dms[b.peerId];
+    if (Array.isArray(list)) {
+      for (const m of list) if (m && m.from === 'peer') m.read = true;
+      saveFriendState();
+    }
+    return json(res, 200, { ok: true }), true;
+  }
+  if (path === '/api/team/friend-remove') {
+    st.friends = st.friends.filter(f => f.peerId !== b.peerId);
+    st.requestsOut = st.requestsOut.filter(r => r.toPeerId !== b.peerId);
+    saveFriendState();
+    return json(res, 200, { ok: true }), true;
+  }
+  return false;
+}
+// [friends:end]
 
 // ---------- 数据驱动路由表 ----------
 // [method, pattern, core op, payload?, opts?]：pattern 中 :name 为单段
@@ -1257,6 +1608,10 @@ const server = createServer({ maxHeaderSize: 65536 }, async (req, res) => {
           ? '核心组件较旧，地址未按物理/虚拟网卡排序：优先选 WLAN/以太网那个；装最新版安装包后自动排序。'
           : '没找到局域网地址：确认队长机已连 WiFi/网线，或在队长机运行 ipconfig 看 IPv4 地址手动填写。' });
     }
+
+    // 好友系统 sidecar 自理（不经 core）：core 启动恢复期
+    // 申请/私信收件也不丢，排在 startupDone 门禁之前
+    if (await friendRoute(req, res, path, method, url)) return;
 
     if (!startupDone && path.startsWith('/api/'))
       return json(res, 503, { ok: false, reason: 'starting',

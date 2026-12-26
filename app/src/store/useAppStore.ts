@@ -637,7 +637,7 @@ export const useAppStore = create<AppState>()((set, get) => {
     generatingId: null,
     notice: null,
     noticeQueue: [],
-    theme: lsGet(LS.theme) === 'dark' ? 'dark' : 'light',
+    theme: lsGet(LS.theme) === 'light' ? 'light' : 'dark', // 0.4.69 Avery：默认黑色界面，已选日间的用户不被覆盖
     rightTab: 'memory',
     consoleOpen: false,
     selectedNodeId: null,

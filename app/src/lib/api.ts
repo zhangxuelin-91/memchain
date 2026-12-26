@@ -1634,6 +1634,75 @@ export async function teamInviteDismiss(id: string): Promise<void> {
   await post('/api/team/invites/dismiss', { id });
 }
 
+// ---- 好友系统（0.4.70，sidecar 传输层）：申请/同意/私信 ----
+// peerId 与发现 id 同套；旧 sidecar 无此接口回 404，界面明说
+// 更新后可用，不假装已发送。
+export interface TeamFriendState {
+  selfId: string;
+  friends: { peerId: string; name: string; address: string; at: number }[];
+  requestsIn: { id: string; fromPeerId: string; fromName: string;
+    address: string; at: number }[];
+  requestsOut: { toPeerId: string; toName: string; address: string;
+    at: number }[];
+  unread: Record<string, number>;
+  lastDm: Record<string, { text: string; at: number; from: string }>;
+  dms?: { id: string; from: 'me' | 'peer'; text: string; at: number;
+    read: boolean }[];
+}
+export async function teamFriendsState(
+  peerId?: string,
+): Promise<TeamFriendState> {
+  const d = await api<TeamFriendState>(
+    `/api/team/friends-state${peerId
+      ? `?peerId=${encodeURIComponent(peerId)}` : ''}`,
+    { timeoutMs: 8_000 });
+  return {
+    selfId: str(d.selfId),
+    friends: Array.isArray(d.friends) ? d.friends : [],
+    requestsIn: Array.isArray(d.requestsIn) ? d.requestsIn : [],
+    requestsOut: Array.isArray(d.requestsOut) ? d.requestsOut : [],
+    unread: d.unread && typeof d.unread === 'object' ? d.unread : {},
+    lastDm: d.lastDm && typeof d.lastDm === 'object' ? d.lastDm : {},
+    dms: Array.isArray(d.dms) ? d.dms : undefined,
+  };
+}
+export async function teamFriendRequestSend(args: {
+  toUrl: string; toPeerId?: string; toName: string;
+  fromName: string; myPeerId?: string;
+}): Promise<{ already?: boolean; mutual?: boolean; pending?: boolean }> {
+  return post('/api/team/friend-request-send', {
+    toUrl: mustCaptainUrl(args.toUrl), toPeerId: args.toPeerId || '',
+    toName: args.toName, fromName: args.fromName,
+    myPeerId: args.myPeerId || '',
+  }, 15_000);
+}
+export async function teamFriendRequestDecide(args: {
+  id: string; accept: boolean; myPeerId?: string; myName: string;
+}): Promise<{ accepted: boolean; peerId: string; name: string;
+  address: string; warn?: string }> {
+  return post('/api/team/friend-request-decide', {
+    id: args.id, accept: args.accept,
+    myPeerId: args.myPeerId || '', myName: args.myName,
+  }, 15_000);
+}
+export async function teamFriendDmSend(args: {
+  peerId: string; address?: string; text: string;
+  fromName: string; myPeerId?: string;
+}): Promise<void> {
+  await post('/api/team/friend-dm-send', {
+    peerId: args.peerId,
+    address: args.address ? mustCaptainUrl(args.address) : '',
+    text: args.text, fromName: args.fromName,
+    myPeerId: args.myPeerId || '',
+  }, 15_000);
+}
+export async function teamFriendDmRead(peerId: string): Promise<void> {
+  await post('/api/team/friend-dm-read', { peerId });
+}
+export async function teamFriendRemove(peerId: string): Promise<void> {
+  await post('/api/team/friend-remove', { peerId });
+}
+
 /** 好友探活：经本机 core 探对方忆链 sidecar（不走错码 pull，
  * 不触发对方邀请码限速）。地址非法抛错、连不上回 false。 */
 export async function teamPingFriend(address: string): Promise<boolean> {
