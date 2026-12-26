@@ -508,3 +508,6 @@ html[data-theme="light"] .team-deco-info span{display:none}
 .team-refactor-layout{margin-left:80px}
 .team-inroom>.team-page-head,.team-page-wrap .team-inroom>.team-announce,.team-inroom>.form-err,.team-inroom>.team-invites{margin-left:80px!important}
 @media(max-width:760px){.team-deco{position:static!important;transform:none!important;width:100%!important}.team-refactor-layout{margin-left:0}.team-inroom>.team-page-head{margin-left:0!important}}
+
+.team-deco-info span{display:none!important}
+.team-deco{padding:10px 6px!important}
