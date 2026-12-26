@@ -5,7 +5,7 @@
 pub mod execute;
 
 pub use execute::{
-    execute_multi, execute_multi_with_progress, split_plan_parts, AgentCaller, AgentError,
+    execute_multi, execute_multi_with_events, execute_multi_with_progress, ProgressEvent, split_plan_parts, AgentCaller, AgentError,
     DirectoryCaller, ModelCaller, MultiOutcome, StepResult, CONVERGED_MARK, MAX_DISCUSS_ROUNDS,
     MAX_DISCUSS_TRANSCRIPT_CHARS,
 };

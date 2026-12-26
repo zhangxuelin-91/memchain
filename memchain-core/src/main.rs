@@ -6532,7 +6532,7 @@ fn handle_plugin_load(req: &Json) -> Json {
     }
 }
 
-fn handle_chat_complete(req: &Json, emit: &mut dyn FnMut(Json)) -> Json {
+fn handle_chat_complete(req: &Json, emit: &mut (dyn FnMut(Json) + Send)) -> Json {
     let op = "chat.complete";
     let body = body_of(req);
     let id = op_id(req, &body);
@@ -6685,7 +6685,7 @@ fn handle_chat_complete(req: &Json, emit: &mut dyn FnMut(Json)) -> Json {
     ok(with_op_id(pairs, op, &id))
 }
 
-fn handle_multi_run(req: &Json, emit: &mut dyn FnMut(Json)) -> Json {
+fn handle_multi_run(req: &Json, emit: &mut (dyn FnMut(Json) + Send)) -> Json {
     let op = "multi.run";
     let body = body_of(req);
     let id = op_id(req, &body);
@@ -6952,7 +6952,7 @@ fn handle_mail_send(req: &Json) -> Json {
 
 /// 处理一请求：终局响应一行返回；流式 op（chat.complete/multi.run
 /// 带 stream:true）的中间事件行经 emit 逐行发出（调用方负责写+flush）。
-fn handle_with_events(req: &Json, emit: &mut dyn FnMut(Json)) -> Json {
+fn handle_with_events(req: &Json, emit: &mut (dyn FnMut(Json) + Send)) -> Json {
     let op = match req_str(req, "op") {
         Ok(op) => op,
         Err(e) => return e,
@@ -7372,11 +7372,27 @@ fn handle_with_events(req: &Json, emit: &mut dyn FnMut(Json)) -> Json {
 }
 
 /// 解析并处理一行请求：事件行经 emit 发出，返回终局响应。
-fn process_line(line: &str, emit: &mut dyn FnMut(Json)) -> Json {
-    match Parser::parse(line) {
-        Ok(req @ Json::Obj(_)) => handle_with_events(&req, emit),
-        Ok(_) => err("请求必须是 JSON 对象"),
-        Err(e) => err(e),
+fn process_line(line: &str, emit: &mut (dyn FnMut(Json) + Send)) -> Json {
+    // 守护：单请求 panic 不杀核心进程，返回明示错误后继续服务
+    let emit_cell = std::cell::RefCell::new(emit);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        match Parser::parse(line) {
+            Ok(req @ Json::Obj(_)) => {
+                let mut e = emit_cell.borrow_mut();
+                handle_with_events(&req, &mut **e)
+            }
+            Ok(_) => err("请求必须是 JSON 对象"),
+            Err(e) => err(e),
+        }
+    }));
+    match result {
+        Ok(v) => v,
+        Err(payload) => {
+            let msg = payload.downcast_ref::<&str>().map(|s| s.to_string())
+                .or_else(|| payload.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "未知 panic".into());
+            err(format!("核心内部异常已拦截（进程未退出，可重试）：{msg}"))
+        }
     }
 }
 
@@ -7422,8 +7438,8 @@ fn main() {
     routes::start_team_discovery();
 
     let stdin = io::stdin();
-    let stdout = io::stdout();
-    let mut out = BufWriter::new(stdout.lock());
+    // Stdout 本体 Send（lock 守卫不是）：emit 需跨线程回调
+    let mut out = BufWriter::new(io::stdout());
     for line in stdin.lock().lines() {
         let line = match line {
             Ok(l) => l,

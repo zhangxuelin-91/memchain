@@ -1947,7 +1947,7 @@ export async function runMulti(args: {
   mode?: 'auto' | 'execute' | 'discuss';
   /** 使用领域：知识库注入多智能体商讨推理链 */
   domains?: string[];
-  onEvent?: (text: string) => void;
+  onEvent?: (text: string, kind?: string) => void;
 }): Promise<MultiResult> {
   // 模型可重复（同一模型配多个智能体是允许的）；只去空白。
   // 时长夹到 1..120 分钟（缺省 30）；同任务在途重复提交只跑一次
@@ -1970,7 +1970,7 @@ export async function runMulti(args: {
           const line = frame.split('\n').find((x) => x.startsWith('data:')); if (!line) continue;
           const data = line.slice(5).trim(); if (data === '[DONE]') continue;
           try { const j = JSON.parse(data);
-            if (j.memchain_event?.text) args.onEvent?.(String(j.memchain_event.text));
+            if (j.memchain_event?.text) args.onEvent?.(String(j.memchain_event.text), String(j.memchain_event.kind ?? 'info'));
             if (j.multi_result) result = j.multi_result;
             if (j.error?.message) throw new ApiError(String(j.error.message), 0);
           } catch (e) { if (e instanceof ApiError) throw e; }

@@ -134,7 +134,7 @@ function isLanAllowedRequest(method, path) {
     || (method === 'POST' && path === '/api/team/model-relay-decline')
     || (method === 'POST' && path === '/api/team/model-relay-revoke-notice')
     || (method === 'POST' && path === '/api/team/model-relay-chat')
-    // 超级智能体（0.4.97）：队长申请用队员模型，队员弹窗
+    // 超级智能体（0.4.98）：队长申请用队员模型，队员弹窗
     // 同意后授权回队长机，调用经队员机中转密钥不出队员机
     || (method === 'POST' && path === '/api/team/super-agent-request')
     || (method === 'POST' && path === '/api/team/super-agent-grant')
@@ -148,7 +148,7 @@ const dataDir = resolve(dunce(process.env.MEMCHAIN_DATA_DIR) || join(here, '..',
 const dbPath = join(dataDir, 'memchain.db');
 const credPath = join(dataDir, 'credentials.json');
 const port = +(process.env.MEMCHAIN_PORT || 17890);
-const VERSION = '0.4.97';
+const VERSION = '0.4.99';
 // 默认工作区：壳传 MEMCHAIN_WORKSPACE=AppData/workspace 并预创建；
 // 无壳直跑时回退应用根 workspace。目录建不出来（被同名文件占、权限、
 // 只读安装目录）时退到数据目录下 workspace 再退用户目录，宁可换个
@@ -284,8 +284,8 @@ function ensureCore(ch, channel = 'main') {
   c.on('error', die);
   c.stdin.on('error', die);
   c.stdout.on('error', die);
-  c.on('close', () => die(new Error('Rust 核心进程已退出')));
-  c.stderr.on('data', () => {});
+  c.on('close', code => die(new Error('Rust 核心进程已退出（code '+code+'，下次请求自动重启）'+(ch.lastErr?'：'+ch.lastErr.trim().slice(-500):''))));
+  let errTail=''; c.stderr.setEncoding('utf8'); c.stderr.on('data', d=>{ errTail=(errTail+d).slice(-2000); ch.lastErr=errTail; });
   return c;
 }
 // 排队与执行分开计时：排队超时（还没轮到）直接拒绝且不
@@ -1230,7 +1230,7 @@ async function relayRoute(req, res, path, method, url) {
   }
   if (path === '/api/team/model-relay-chat')
     return relayChatRoute(req, res, b, remoteIp);
-  // ---- 超级智能体局域网收件（0.4.97）----
+  // ---- 超级智能体局域网收件（0.4.98）----
   if (path === '/api/team/super-agent-request') {
     if (!friendRateOk(remoteIp, 'super-request', 10))
       return json(res, 429, { ok: false, hint: '超级智能体申请太频繁，稍后再试' }), true;
@@ -1371,7 +1371,7 @@ async function relayRoute(req, res, path, method, url) {
     return json(res, 200, { ok: true, status: hit.status,
       incoming: relayPublicIncoming(hit) }), true;
   }
-  // ---- 超级智能体本机操作（0.4.97）----
+  // ---- 超级智能体本机操作（0.4.98）----
   if (path === '/api/team/super-agent-request-send') {
     const toUrl = friendLanUrl(b.toUrl);
     const captainUrl = friendLanUrl(b.captainUrl);
@@ -1482,7 +1482,7 @@ async function relayMemberChat(req, res, b) {
   return res.end();
 }
 
-// 超级智能体多路并行（0.4.97）：slots 含 team-super 时
+// 超级智能体多路并行（0.4.98）：slots 含 team-super 时
 // sidecar 编排——自己模型走本机 core、队员智能体经队员机
 // 中转，全部并行执行同一任务，主智能体汇总裁决。
 async function superSlotCall(slot, task, b) {
@@ -1529,9 +1529,17 @@ async function superMultiCompute(b, onEvent = () => {}) {
   const task = String(b.task || '').slice(0, 60000);
   if (!slots.length || !task) throw new Error('超级智能体还没选模型或任务为空');
   const settled = await Promise.allSettled(
-    slots.map((slot, i) => { onEvent({ event: 'progress', kind: 'multi-lane', text: `路${i + 1} ${slot} 开始执行` });
-      return superSlotCall(slot, task, b).then(v => { onEvent({ event: 'progress', kind: 'multi-lane', text: `路${i + 1} 完成` }); return v; },
-        e => { onEvent({ event: 'progress', kind: 'multi-lane', text: `路${i + 1} 失败：${e.message}` }); throw e; }); }));
+    slots.map((slot, i) => { const t0 = Date.now();
+      onEvent({ event: 'progress', kind: 'lane-start', agent: `路${i + 1}`, text: `路${i + 1} ${slot} 开始执行` });
+      // 0.4.99 心跳：长路每 15 秒报已用时，不再无声转圈
+      const hb = setInterval(() => onEvent({ event: 'progress', kind: 'thinking', agent: `路${i + 1}`,
+        text: `路${i + 1} 执行中 · 已 ${Math.round((Date.now() - t0) / 1000)}s` }), 15000);
+      return superSlotCall(slot, task, b).then(v => { clearInterval(hb);
+        onEvent({ event: 'progress', kind: 'lane-done', agent: `路${i + 1}`,
+          text: `路${i + 1} 完成（${Math.round((Date.now() - t0) / 1000)}s）` }); return v; },
+        e => { clearInterval(hb);
+          onEvent({ event: 'progress', kind: 'lane-failed', agent: `路${i + 1}`,
+            text: `路${i + 1} 失败（${Math.round((Date.now() - t0) / 1000)}s）：${e.message}` }); throw e; }); }));
   const steps = settled.map((r, i) => ({
     agent: slots[i].startsWith('team-super / ')
       ? `队员智能体${i + 1}` : `智能体${i + 1}`,
@@ -2240,7 +2248,7 @@ const server = createServer({ maxHeaderSize: 65536 }, async (req, res) => {
         hint: '忆链正在启动恢复，请稍候几秒再试' });
     if (path === '/api/multi' && method === 'POST') {
       const mb = await bodyJson(req);
-      // 0.4.97 多智能体进度 SSE：每路完成即推事件，不再转圈干等
+      // 0.4.98 多智能体进度 SSE：每路完成即推事件，不再转圈干等
       res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-store', connection: 'keep-alive' });
       const sse = o => res.write('data: ' + JSON.stringify(o) + '\n\n');
       sse({ memchain_event: { event: 'progress', kind: 'multi-start', text: '多智能体已启动，各路并行执行中' } });
@@ -2293,7 +2301,7 @@ const server = createServer({ maxHeaderSize: 65536 }, async (req, res) => {
             // OpenAI 形 usage 帧，前端定格真值；旧 core 不发则前端估算标注
             if (ev.event === 'usage' && ev.usage)
               sse({ choices: [], usage: ev.usage });
-            // 0.4.97 思索进度/工具事件透传，前端实时流程面板
+            // 0.4.98 思索进度/工具事件透传，前端实时流程面板
             if (ev.event === 'progress' || ev.event === 'tool')
               sse({ memchain_event: ev }); },
           'main', { idleMs: 180000, queueTimeoutMs: 120000 });

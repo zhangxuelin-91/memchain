@@ -971,9 +971,9 @@ export const useAppStore = create<AppState>()((set, get) => {
                 task: sendText, durationMin: m.durationMin,
                 mode: m.mode ?? 'auto',
                 signal: abort.signal, domains: get().domains, role: get().role ?? undefined, sessionId: sid,
-                onEvent: (text) => patchLocal(sid, (s) => ({ ...s, messages: s.messages.map((msg, i) =>
+                onEvent: (text, kind) => patchLocal(sid, (s) => ({ ...s, messages: s.messages.map((msg, i) =>
                   i === s.messages.length - 1 && msg.trace
-                    ? { ...msg, trace: { ...msg.trace, events: [...msg.trace.events, { kind: 'info', at: Date.now(), text }] } } : msg) })),
+                    ? { ...msg, trace: { ...msg.trace, events: [...msg.trace.events.slice(-199), { kind: kind ?? 'info', at: Date.now(), text }] } } : msg) })),
               });
               reply = [
                 ...r.steps.map((x) => `【${x.agent} · ${x.phase}】\n${x.text}`),

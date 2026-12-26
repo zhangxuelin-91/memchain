@@ -29,6 +29,18 @@ pub struct StepResult {
     pub text: String,
 }
 
+/// 细粒度进度事件（0.4.99）：每路开始/工具/完成实时回调，
+/// 前端 trace 面板逐条展示，不再只在整步完成后蹦一条。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProgressEvent {
+    pub agent: String,
+    pub phase: String,
+    /// lane-start | lane-done | lane-failed | tool-start | tool-done | thinking
+    pub kind: String,
+    pub text: String,
+    pub elapsed_secs: u64,
+}
+
 /// 编排结果（sidecar `{mode, steps, final}` 口径）。
 /// 注意 single 模式 steps 为空、只有 final（与 sidecar 一致；
 /// plan_multi 的单步计划只是决策口径，不进结果）。
@@ -91,6 +103,17 @@ impl std::error::Error for AgentError {}
 /// 须 `Sync`：分方向模式会多线程并行调用副智能体。
 pub trait AgentCaller: Sync {
     fn call(&self, slot: &Slot, system: &str, user: &str) -> Result<String, String>;
+    /// 带细粒度事件的调用：工具环 caller 覆盖它，逐工具回调
+    /// (kind, text)；默认退回普通 call（无路内事件，如实）。
+    fn call_progress(
+        &self,
+        slot: &Slot,
+        system: &str,
+        user: &str,
+        _on_event: &(dyn Fn(&str, &str) + Sync),
+    ) -> Result<String, String> {
+        self.call(slot, system, user)
+    }
 }
 
 /// 闭包直接当 caller（简单场景/测试）。
@@ -215,8 +238,7 @@ pub fn execute_multi(
     execute_multi_with_progress(caller, slots, mode, duration_secs, task, &mut |_| {})
 }
 
-/// 同 [`execute_multi`]，每完成一步回调 `on_step`（UI 实时展示用）。
-/// 分方向的副智能体并行执行，回调在全部完成后按副序号顺序触发。
+/// 同 [`execute_multi`]，每完成一步回调 `on_step`。
 pub fn execute_multi_with_progress(
     caller: &dyn AgentCaller,
     slots: &[Option<Slot>],
@@ -225,6 +247,51 @@ pub fn execute_multi_with_progress(
     task: &str,
     on_step: &mut dyn FnMut(&StepResult),
 ) -> Result<MultiOutcome, AgentError> {
+    // 旧回调非 Sync：先收集完成步，结束后顺序回调
+    let done = std::sync::Mutex::new(Vec::new());
+    let out = execute_multi_with_events(caller, slots, mode, duration_secs, task, &|ev| {
+        if ev.kind == "step-done" {
+            if let Ok(mut v) = done.lock() {
+                v.push(StepResult {
+                    agent: ev.agent.clone(),
+                    phase: ev.phase.clone(),
+                    text: ev.text.clone(),
+                });
+            }
+        }
+    });
+    if let Ok(v) = done.lock() {
+        for step in v.iter() { on_step(step); }
+    }
+    out
+}
+
+/// 细粒度事件版（0.4.99）：每路开始即回调、路内工具事件
+/// 透传、完成/失败带耗时与产出摘要。回调须 Sync：并行路
+/// 在各自线程直接回调，事件真实时到达，不等全部路结束。
+pub fn execute_multi_with_events(
+    caller: &dyn AgentCaller,
+    slots: &[Option<Slot>],
+    mode: &str,
+    duration_secs: u64,
+    task: &str,
+    on_event: &(dyn Fn(&ProgressEvent) + Sync),
+) -> Result<MultiOutcome, AgentError> {
+    let started_all = Instant::now();
+    let emit = |agent: &str, phase: &str, kind: &str, text: String| {
+        on_event(&ProgressEvent {
+            agent: agent.to_string(),
+            phase: phase.to_string(),
+            kind: kind.to_string(),
+            text,
+            elapsed_secs: started_all.elapsed().as_secs(),
+        });
+    };
+    let on_step = |step: &StepResult| {
+        // 旧 on_step 语义：只报步骤（拆解/各路/商讨），
+        // 不含合并/裁决终局步
+        emit(&step.agent, &step.phase, "step-done", step.text.clone());
+    };
     let main = slots
         .first()
         .and_then(|s| s.as_ref())
@@ -276,8 +343,14 @@ pub fn execute_multi_with_progress(
     let (mode, _plan) = plan_multi(slots, mode);
 
     let call = |slot: &Slot, agent: &str, phase: &str, system: &str, user: &str| {
-        caller
-            .call(slot, system, user)
+        emit(agent, phase, "lane-start",
+            format!("{agent} · {phase} 开始（{}）", slot.model));
+        let lane_started = Instant::now();
+        let lane_events = |kind: &str, text: &str| {
+            emit(agent, phase, kind, format!("{agent} · {text}"));
+        };
+        let r = caller
+            .call_progress(slot, system, user, &lane_events)
             .and_then(|text| {
                 if text.trim().is_empty() {
                     Err("模型返回了空回复（没有正文）".to_string())
@@ -289,7 +362,21 @@ pub fn execute_multi_with_progress(
                 agent: agent.to_string(),
                 phase: phase.to_string(),
                 message,
-            })
+            });
+        match &r {
+            Ok(text) => {
+                let summary: String = text.lines()
+                    .find(|l| !l.trim().is_empty()).unwrap_or("")
+                    .chars().take(80).collect();
+                emit(agent, phase, "lane-done", format!(
+                    "{agent} · {phase} 完成（{}s）{summary}",
+                    lane_started.elapsed().as_secs()));
+            }
+            Err(e) => emit(agent, phase, "lane-failed", format!(
+                "{agent} · {phase} 失败（{}s）：{e}",
+                lane_started.elapsed().as_secs())),
+        }
+        r
     };
 
     match mode {
