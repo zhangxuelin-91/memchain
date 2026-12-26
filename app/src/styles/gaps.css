@@ -262,7 +262,11 @@ div.traj-row:hover{border-color:var(--line)}
 /* ---------- 反人类排查（0.3.41 后） ---------- */
 /* toast/表单错误可选中复制：报错要能抄下来排查，
  * 不被全局 user-select:none 锁死 */
-:root:root body .toast,:root:root body .form-err{
+:root:root body .toast,:root:root body .form-err,
+:root:root body .team-chat-msg,:root:root body .team-chat-msg *,
+:root:root body .mirror-msg,:root:root body .mirror-msg *,
+:root:root body .team-god-msg,:root:root body .team-god-msg *,
+:root:root body .trace-ev,:root:root body .trace-ev *{
   -webkit-user-select:text!important;user-select:text!important}
 /* 窗口圆点视觉 14px 不变，点击面扩到约 26px 不易误点 */
 .mc-dot{position:relative}

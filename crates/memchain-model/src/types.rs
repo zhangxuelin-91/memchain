@@ -4,6 +4,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::effort::ReasoningEffort;
 use crate::error::{excerpt, ModelError};
 
 /// 模型报出的一次工具调用（OpenAI function calling 口径）。
@@ -117,9 +118,11 @@ pub struct ChatOptions {
     /// 流式时请求上游在末尾带 usage（`stream_options.include_usage`）。
     /// 部分兼容接口不支持该字段，默认关。
     pub include_usage: bool,
-    /// 推理强度（`reasoning_effort`，low/high）：界面选低/高才带，
-    /// 默认中不带，兼容不认该字段的提供商。
-    pub reasoning_effort: Option<&'static str>,
+    /// 推理等级滑杆五档。None = 调用方没选（内部调用），不发
+    /// 任何推理参数；Some 时由 client 层按厂商/模型映射成真
+    /// 参数（见 [`crate::effort`]），中档也显式发，不再省略
+    /// 冒充默认、极低/极高不再压成低/高。
+    pub reasoning_effort: Option<ReasoningEffort>,
 }
 
 impl ChatOptions {
@@ -213,9 +216,9 @@ pub fn build_chat_body(
     if let Some(m) = opts.max_tokens {
         body["max_tokens"] = json!(m);
     }
-    if let Some(e) = opts.reasoning_effort {
-        body["reasoning_effort"] = json!(e);
-    }
+    // 推理等级不在这里无差别塞 reasoning_effort：各厂商参数
+    // 形制不同（thinking_budget/thinking 对象/reasoning 对象
+    // 等），由 client 层拿到提供商后经 effort 模块映射。
     if stream && opts.include_usage {
         body["stream_options"] = json!({ "include_usage": true });
     }
@@ -541,13 +544,14 @@ mod tests {
             temperature: Some(0.7),
             max_tokens: Some(512),
             include_usage: true,
-            reasoning_effort: Some("high"),
+            reasoning_effort: Some(ReasoningEffort::High),
         };
         let body = build_chat_body("m", &msgs, true, &opts);
         assert_eq!(body["temperature"], 0.7);
         assert_eq!(body["max_tokens"], 512);
         assert_eq!(body["stream_options"]["include_usage"], true);
-        assert_eq!(body["reasoning_effort"], "high");
+        // 推理参数由 client 层按厂商映射，纯构建层不塞假字段。
+        assert!(body.get("reasoning_effort").is_none());
         // 非流式不带 stream_options
         let body = build_chat_body("m", &msgs, false, &opts);
         assert!(body.get("stream_options").is_none());

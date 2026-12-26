@@ -1,6 +1,6 @@
 // 0.5.3 停止立即中断 + 交付条收起/关闭契约
 import { readFileSync } from 'node:fs';
-const ROOT = process.env.HOME + '/workspace/agent-memory-app/memchain';
+const ROOT = new URL('..', import.meta.url).pathname.replace(/\/$/, '');
 const read = (p) => readFileSync(`${ROOT}/${p}`, 'utf8');
 let pass = 0, fail = 0;
 const check = (name, ok) => { console.log(`${ok ? 'PASS' : 'FAIL'}  ${name}`); ok ? pass++ : fail++; };
@@ -11,7 +11,8 @@ const strip = read('app/src/components/Deliverables.tsx');
 check('停止同步清 busy/generating 不等落库提炼',
   store.includes("showNotice('已停止生成，已收到的部分已保留')")
   && store.includes('void api.postMessage(sid, \'assistant\', stoppedText, stoppedMeta)')
-  && store.includes('if (abort.signal.aborted) return;\n          // 文件真交付'));
+  && store.includes('if (abort.signal.aborted) return;')
+  && store.includes('genRecT.tail = true'));
 check('旧轮 finally 不清新轮 busy（所有权）',
   store.includes('generatingSids.get(busyKey) === abort')
   && store.includes('ownsBusy || !chatAborts.has(busyKey)'));

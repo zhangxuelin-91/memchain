@@ -8,6 +8,7 @@
 .hero h1{font-size:34px;font-weight:900;letter-spacing:-.5px;margin-top:22px}
 .hero h1 .gray{color:var(--ink2)}
 .hero p{color:var(--muted);font-size:14px;margin-top:10px;letter-spacing:1px}
+.hero .hero-hint{font-size:12.5px;letter-spacing:0}
 /* ---------- 中栏：对话 ---------- */
 .ctxbar{padding:12px clamp(14px,2.2vw,28px) 4px}
 .ctxbar .row{display:flex;justify-content:space-between;font-size:11.5px;color:var(--muted);margin-bottom:7px}
@@ -40,7 +41,10 @@ html[data-theme="dark"] .track .l3{background:repeating-linear-gradient(45deg,#3
 .branch::before,.branch::after{content:"";flex:1;height:1px;background:var(--line2)}
 .branch button{padding:6px 14px;border:1px solid var(--line2);border-radius:99px;background:var(--panel);font-size:12px;font-weight:700;transition:.2s}
 .branch button:hover{border-color:var(--ink)}
-.typing{display:inline-flex;gap:5px;padding-left:37px}
+.typing{display:inline-flex;align-items:center;gap:5px;padding-left:37px}
+.typing-secs{font-size:12px;color:var(--muted);margin-left:6px}
+.back-to-bottom{position:absolute;right:18px;bottom:14px;z-index:26;padding:7px 14px;border-radius:99px;border:1px solid var(--line2);background:var(--panel);color:var(--ink);font-size:12.5px;font-weight:700;box-shadow:var(--shadow);cursor:pointer}
+.back-to-bottom:hover{border-color:var(--ink)}
 .typing i{width:7px;height:7px;border-radius:50%;background:var(--muted);animation:blink 1.1s infinite}
 .typing i:nth-child(2){animation-delay:.18s}
 .typing i:nth-child(3){animation-delay:.36s}

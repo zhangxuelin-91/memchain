@@ -121,7 +121,7 @@ pub fn extract_archive(
         .map(|n| n.to_string_lossy().to_lowercase())
         .unwrap_or_default();
     if bytes.starts_with(b"PK\x03\x04") || bytes.starts_with(b"PK\x05\x06") {
-        extract_zip(&bytes, &mut sink)?;
+        walk_zip(&bytes, &|_| true, &mut |name, data| sink.put(name, data))?;
     } else if bytes.starts_with(&[0x1f, 0x8b]) {
         // gzip：.tar.gz/.tgz 内层是 tar；.gz 单文件剥 .gz 落盘
         let mut dec = flate2::read::GzDecoder::new(&bytes[..]);
@@ -285,7 +285,7 @@ fn u32le(b: &[u8], off: usize) -> u32 {
     u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
 }
 
-fn crc32(data: &[u8]) -> u32 {
+pub(crate) fn crc32(data: &[u8]) -> u32 {
     let mut table = [0u32; 256];
     for (i, slot) in table.iter_mut().enumerate() {
         let mut c = i as u32;
@@ -301,7 +301,44 @@ fn crc32(data: &[u8]) -> u32 {
     crc ^ 0xFFFF_FFFF
 }
 
-fn extract_zip(bytes: &[u8], sink: &mut Sink) -> Result<(), String> {
+/// 只读内存里取 zip 条目（Office 文档抽文本用，见 doctext）：
+/// `want` 命中的条目才解压（嵌入图片等大条目不进内存），
+/// 单条目/总量封顶防炸弹，口径与解压一致（加密/链接/CRC）。
+pub fn read_zip_entries(
+    bytes: &[u8],
+    want: &dyn Fn(&str) -> bool,
+    max_entry: u64,
+    max_total: u64,
+) -> Result<Vec<(String, Vec<u8>)>, String> {
+    let mut out: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut total: u64 = 0;
+    walk_zip(bytes, want, &mut |name, data| {
+        if data.len() as u64 > max_entry {
+            return Err(format!(
+                "条目 {name} 解压后超过 {}MB，已拒绝读取",
+                max_entry / 1_000_000
+            ));
+        }
+        total = total.saturating_add(data.len() as u64);
+        if total > max_total {
+            return Err(format!(
+                "文档内部条目解压总量超过 {}MB（疑似压缩炸弹），已停止",
+                max_total / 1_000_000
+            ));
+        }
+        out.push((name.to_string(), data.to_vec()));
+        Ok(())
+    })?;
+    Ok(out)
+}
+
+/// 遍历 zip 中央目录：`want(name)` 为假的条目只校验目录
+/// 结构、不解压数据；命中的解压+CRC 校验后回调。
+fn walk_zip(
+    bytes: &[u8],
+    want: &dyn Fn(&str) -> bool,
+    on_entry: &mut dyn FnMut(&str, &[u8]) -> Result<(), String>,
+) -> Result<(), String> {
     // 找 EOCD（尾部扫描，注释最长 64KB）
     let scan = bytes.len().min(65_557);
     let tail = &bytes[bytes.len() - scan..];
@@ -347,6 +384,9 @@ fn extract_zip(bytes: &[u8], sink: &mut Sink) -> Result<(), String> {
         off = name_end + extra_len + comment_len;
         if name.ends_with('/') {
             continue; // 目录条目，落文件时自动建父目录
+        }
+        if !want(&name) {
+            continue; // 不需要的条目不解压（Office 嵌入媒体等）
         }
         if flags & 0x1 != 0 {
             return Err(format!("条目 {name} 已加密，内置解压不支持加密 zip"));
@@ -401,7 +441,7 @@ fn extract_zip(bytes: &[u8], sink: &mut Sink) -> Result<(), String> {
         if crc32(&data) != crc {
             return Err(format!("条目 {name} CRC 校验失败，包可能损坏"));
         }
-        sink.put(&name, &data)?;
+        on_entry(&name, &data)?;
     }
     Ok(())
 }

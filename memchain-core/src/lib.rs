@@ -14,6 +14,7 @@
 //! 并额外拦截符号链接逃逸。sidecar 与 frontend 不受本 crate 影响。
 
 pub mod archive;
+pub mod doctext;
 pub mod error;
 pub mod exec;
 pub mod policy;

@@ -158,14 +158,18 @@ html[data-theme="dark"] #graphSide #sideTabs button:hover:not(.on){
 /* v34: 右栏只留 记忆/文件/预览/轨迹/任务 */
 #rightTabs button[data-tab="terminal"],#rightTabs button[data-tab="browser"]{display:none!important}
 .node .src{font-size:11px;color:var(--muted)}
-/* 只有对话/记忆正文与输入框可选中复制，其余界面文字不可选。
+/* 只有对话/记忆正文、团队聊天/镜像/上帝视角消息正文与输入框
+   可选中复制（队友输出/flag 要能抄），其余界面文字不可选。
    注意：此选择器列表必须自带声明块，曾因缺声明与下方
    #graphLegend 合并成一条规则，把图例的 flex 布局套到消息
    气泡和全部输入框上。 */
 :root:root body .msg .body,:root:root body .msg .body *,
 :root:root body #memBody,:root:root body #memTitle,:root:root body .mem-body,
-:root:root body pre,:root:root body code,:root:root body .code
-{-webkit-user-select:text!important;user-select:text!important}
+:root:root body pre,:root:root body code,:root:root body .code,
+:root:root body .team-chat-msg p,:root:root body .team-chat-msg p *,
+:root:root body .mirror-msg p,:root:root body .mirror-msg p *,
+:root:root body .team-god-msg p,:root:root body .team-god-msg p *
+{-webkit-user-select:text!important;user-select:text!important;cursor:text}
 /* v45: 节点颜色图例横排进控制台上方标题栏 */
 #graphLegend{position:static!important;left:16px;bottom:86px;background:none;border:none;border-radius:16px;box-shadow:none;padding:2px 2px 0;z-index:6;font-size:12px;line-height:1.5;transform:none!important;display:flex!important;flex-wrap:wrap;align-items:center;gap:5px 14px;flex-basis:100%;order:20}
 #graphLegend .lg-item{display:inline-flex;align-items:center;gap:6px;white-space:nowrap}

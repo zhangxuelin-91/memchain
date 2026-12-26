@@ -7,6 +7,7 @@ import {
 } from '../lib/types';
 import { pickTranscribeSlot, useVoiceInput } from '../lib/voice';
 import { optimizePrompt } from '../lib/api';
+import { effortNote } from '../lib/effort';
 import {
   ATTACH_COUNT_MAX, fmtSize, readAttachment,
 } from '../lib/compose';
@@ -280,8 +281,8 @@ export default function Composer(p: ComposerProps) {
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [menu]);
-  const modelName = p.models.find((m) => m.id === p.modelId)?.name
-    ?? slotModelName(p.modelId);
+  const currentModel = p.models.find((m) => m.id === p.modelId);
+  const modelName = currentModel?.name ?? slotModelName(p.modelId);
   const voiceBaseRef = useRef('');
   const waveRef = useRef<HTMLCanvasElement>(null);
   const voiceRef = useRef<{ recording: boolean; transcribing: boolean;
@@ -618,8 +619,11 @@ export default function Composer(p: ComposerProps) {
   }, [insertNonce]);
 
   const [sending, setSending] = useState(false);
+  // 同步守卫：useState 在双击/连按回车的同一 tick 里还是
+  // 旧值，只靠它会真发两遍；ref 同步置位才拦得住。
+  const sendingRef = useRef(false);
   const doSend = async () => {
-    if (sending) return;
+    if (sendingRef.current) return;
     if (voice.recording || voice.transcribing) { p.onNotice?.('还在录音/转写，等文字落框再发送'); return; }
     if (attaching) { p.onNotice?.('附件还在读取，等读完再发送'); return; }
     if (optimizing) { p.onNotice?.('提示词还在优化，等优化完确认后再发送'); return; }
@@ -627,6 +631,7 @@ export default function Composer(p: ComposerProps) {
     const snapshotText = text;
     const snapshotAtt = attachments;
     const sendKey = draftKeyRef.current;
+    sendingRef.current = true;
     setSending(true);
     try {
       const accepted = await p.onSend?.(snapshotText.trim(), snapshotAtt);
@@ -653,11 +658,11 @@ export default function Composer(p: ComposerProps) {
     } catch (e) {
       setGate(null); setGateSnap(null);
       p.onNotice?.(`发送失败，输入已保留：${e instanceof Error ? e.message : String(e)}`);
-    } finally { setSending(false); }
+    } finally { sendingRef.current = false; setSending(false); }
   };
   const send = () => {
     const v = text.trim();
-    if (sending) return;
+    if (sendingRef.current) return;
     if (gate) {
       p.onNotice?.('先批准或拒绝上方卡片，再发送');
       return;
@@ -1205,6 +1210,12 @@ export default function Composer(p: ComposerProps) {
                   onClick={() => effortPick(i)}
                 >{e.label}{e.id === 'medium' ? ' · 默认' : ''}</button>
               ))}
+            </div>
+            {/* 实际参数标注：厂商档位不足/模型不支持时明说，
+                滑杆不装支持（映射表见 lib/effort.ts） */}
+            <div className="effort-note">
+              {effortNote(currentModel?.providerId, currentModel?.model ?? currentModel?.name, p.effort)}
+              {p.multiOn ? '；多智能体每一路同带此等级' : ''}
             </div>
           </div>
           {p.onToggleMulti && (

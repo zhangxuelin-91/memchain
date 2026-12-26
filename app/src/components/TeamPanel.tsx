@@ -29,7 +29,7 @@ import {
   type TeamChatMsg, type TeamFriend, type TeamTask, type TeamTaskStatus,
   type TeamUsage, type TransferIntent,
 } from '../lib/teamCollab';
-import { useAppStore } from '../store/useAppStore';
+import { selectedSuperSlots, useAppStore } from '../store/useAppStore';
 import {
   IconCheck, IconLayout, IconScope, IconStar,
   IconTeam,
@@ -139,6 +139,30 @@ type LanState =
   | { status: 'loading' }
   | { status: 'ok'; info: api.TeamLanInfo }
   | { status: 'error'; message: string };
+
+/** 镜像/上帝视角只读消息：默认截断预览，超长可展开看全，
+ * 复制按钮始终复制全文（flag/队友输出不用先展开再拖选）。 */
+function MirrorMsgText({ text, limit, showNotice }: {
+  text: string; limit: number; showNotice: (msg: string) => void;
+}) {
+  const [expanded, setExpanded] = useState(false);
+  const over = text.length > limit;
+  return (<>
+    <p>{over && !expanded
+      ? `${text.slice(0, limit)}…（只预览前 ${limit} 字）` : text}</p>
+    <span style={{ display: 'inline-flex', gap: 6, marginTop: 4 }}>
+      {over && (
+        <button className="chip-btn"
+          onClick={() => setExpanded(!expanded)}>
+          {expanded ? '收起' : `展开全文（${text.length} 字）`}</button>
+      )}
+      <button className="chip-btn" onClick={() => {
+        void copyText(text).then((ok) => showNotice(
+          ok ? '已复制这条消息全文' : '复制失败，拖选文字手动复制'));
+      }}>复制</button>
+    </span>
+  </>);
+}
 
 /** 队长机局域网地址块：可复制地址 + 同一 WiFi 提示；查不到
  * 如实给 ipconfig 手查指引，不编地址。code 有值时（已建房）
@@ -336,7 +360,14 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
   }, [needLan, offline]);
   useEscape(() => setConfirmLeave(false),
     { enabled: confirmLeave, capture: true });
-  const [error, setError] = useState<string | null>(null);
+  const [error, setErrorState] = useState<string | null>(null);
+  // 失败反馈双写：页尾 form-err 在抽屉/超级面板打开时被遮罩盖住，
+  // 只写那里等于点了没反应；同步弹顶部 toast（showNotice 自带
+  // 连续去重，与随后同文案 showNotice 不会重复弹）。
+  const setError = (msg: string | null) => {
+    setErrorState(msg);
+    if (msg) s.showNotice(msg);
+  };
   const [events, setEvents] = useState<TeamEvent[]>([]);
   const [taskTitle, setTaskTitle] = useState('');
   const [assignee, setAssignee] = useState('');
@@ -1471,8 +1502,9 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
         }));
         const curSuper = store.models.filter(
           (m) => m.providerId === 'team-super');
-        if (JSON.stringify(curSuper.map((m) => m.id))
-          !== JSON.stringify(superModels.map((m) => m.id))) {
+        // 全字段比对：同 id 换队友名/模型/作用对话也要同步，
+        // 只比 id 会让标签与 sessionId 停在旧值
+        if (JSON.stringify(curSuper) !== JSON.stringify(superModels)) {
           useAppStore.setState({
             models: [...store.models.filter(
               (m) => m.providerId !== 'team-super'), ...superModels],
@@ -2439,6 +2471,20 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
         ? `已同意：你的模型「${mine?.model}」经你电脑中转给 ${req.captainName} 用，密钥不出你电脑`
         : '已拒绝超级智能体申请');
     } catch (e) { s.showNotice(`处理超级智能体申请失败：${errText(e)}`); }
+  };
+  // 撤销一路超级智能体（队长撤队员 / 队员撤自己授权同路）：
+  // 本机立即失效+通知对方，勾选名单同步摘除，状态强制刷新
+  const revokeSuper = async (id: string, busyKey: string) => {
+    if (superBusy) return;
+    setSuperBusy(busyKey);
+    try {
+      const r = await api.teamSuperAgentRevoke(id);
+      relaySigRef.current = '';
+      s.dropSuperSlot(`${api.TEAM_SUPER_SLOT_PREFIX}${id}`);
+      s.showNotice(r.warn || '已撤销这个队员智能体，立即失效');
+    } catch (e) {
+      s.showNotice(`撤销失败：${errText(e)}`);
+    } finally { setSuperBusy(''); }
   };
   const gotoGod = (id: string, section?: 'usage' | 'console') => {
     setGodMemberId(id);
@@ -4972,8 +5018,25 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
     </>);
   };
 
-  // 超级智能体面板（0.4.94）：右击对话入口；申请队员
-  // 模型 + 自己多智能体共同解题，状态逐人显示
+  // 超级智能体面板：右击对话指定后，逐人申请；已同意的
+  // 队友可勾选/取消，发送只用勾选路（没勾不参与）。
+  const superOthers = [CAPTAIN_ID, ...rosterMembers]
+    .filter((id) => id !== myId);
+  const superAcceptedSlots = superPanel
+    ? (relayState?.superOutgoing ?? [])
+      .filter((r) => r.status === 'accepted'
+        && r.sessionId === superPanel.sessionId)
+      .map((r) => `${api.TEAM_SUPER_SLOT_PREFIX}${r.id}`)
+    : [];
+  const superPicked = superPanel
+    ? selectedSuperSlots(s.superSelection, superPanel.sessionId,
+      superAcceptedSlots) : [];
+  const superGranted = (relayState?.superRequests ?? [])
+    .filter((r) => r.status === 'accepted');
+  const gotoTeamPage = () => {
+    setSuperPanel(null);
+    s.setPanel('team');
+  };
   const superBlock = superPanel && createPortal(
     <div className="team-overlay center" role="presentation"
       onClick={() => setSuperPanel(null)}>
@@ -4983,69 +5046,119 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
         <b>组成超级智能体 · {superPanel.sessionTitle}</b>
         <p className="mp-intro">
           申请队员的智能体作用到这个对话：对方弹窗同意后，
-          他的模型进入你的模型列表（来源「超级智能体」），
-          经他电脑中转、密钥不出他电脑。开启你的多智能体后，
-          发送时你的三路 + 已同意的队员智能体全部并行解题，
-          主智能体汇总裁决。
+          勾选谁、发送时就用谁的模型并行解题，没勾的不参与；
+          经他电脑中转、密钥不出他电脑。勾选会同时开启你的
+          多智能体（本机三路 + 勾选队友），主智能体汇总裁决。
+          {superAcceptedSlots.length > 0
+            ? `当前已勾选 ${superPicked.length}/${superAcceptedSlots.length} 路队友。`
+            : ''}
         </p>
         {!s.team ? (
-          <p className="mp-intro">还没组队：先到团队协作建房/加入，
-            队员进来后右击对话再组成超级智能体。</p>
+          <div className="super-empty">
+            <p className="mp-intro">还没组队：先到团队协作建房或加入房间，
+              队员进来后右击对话再组成超级智能体。</p>
+            <button type="button" className="btn primary"
+              onClick={gotoTeamPage}>
+              <span className="ic">{IconTeam}</span>
+              去团队协作建房/加入</button>
+          </div>
+        ) : superOthers.length === 0 ? (
+          <div className="super-empty">
+            <p className="mp-intro">房间里还没有其他队员：
+              先去团队页邀请队员进来，再回来申请组成超级智能体。</p>
+            <button type="button" className="btn primary"
+              onClick={gotoTeamPage}>
+              <span className="ic">{IconTeam}</span>
+              去团队页邀请队员</button>
+          </div>
         ) : (
           <div className="team-skill-list">
-            {[CAPTAIN_ID, ...rosterMembers]
-              .filter((id) => id !== myId).map((id) => {
+            {superOthers.map((id) => {
               const out = [...(relayState?.superOutgoing ?? [])]
                 .reverse().find((r) => r.memberId === id
                   && r.sessionId === superPanel.sessionId);
               const online = isOnline(
                 collab.profiles, id, nowTick, clockOffsetMs);
+              const slot = out
+                ? `${api.TEAM_SUPER_SLOT_PREFIX}${out.id}` : '';
+              const picked = !!slot && superPicked.includes(slot);
               return (
                 <div className="team-drawer-row" key={id}>
-                  <span>
+                  <span style={{ flex: 1, minWidth: 0 }}>
                     <b>{nameOf(id)}</b>
                     <small>{online ? '在线' : '离线'}
-                      {collab.profiles[id]?.model
-                        ? ` · 模型 ${collab.profiles[id].model}` : ''}
+                      {out?.status === 'accepted' && out.model
+                        ? ` · 模型 ${out.model}`
+                        : collab.profiles[id]?.model
+                          ? ` · 模型 ${collab.profiles[id].model}` : ''}
                       {out ? ` · ${out.status === 'accepted'
-                        ? `已同意（${out.model}）`
+                        ? (picked ? '已勾选，发送时参与' : '已同意，未勾选不参与')
                         : out.status === 'pending' ? '已申请，等他同意'
                         : out.status === 'declined' ? '已拒绝，可再申请'
                         : '申请失败，可重试'}` : ''}</small>
                   </span>
-                  {out?.status === 'accepted' ? (
-                    <button className="chip-btn" disabled={superBusy === id}
-                      onClick={() => void api.teamSuperAgentRevoke(out.id)
-                        .then(() => s.showNotice('已撤销这个队员智能体，立即失效'))
-                        .catch((e) => s.showNotice(`撤销失败：${e instanceof Error ? e.message : String(e)}`))}>
-                      撤销</button>
-                  ) : (
-                  <button className="chip-btn"
+                  {out?.status === 'accepted' ? (<>
+                    <button type="button"
+                      className={`chip-btn super-check${picked ? ' on' : ''}`}
+                      aria-pressed={picked}
+                      title={picked
+                        ? '取消勾选：发送时不用这一路'
+                        : '勾选：发送时用这一路并行'}
+                      onClick={() => s.toggleSuperSlot(
+                        superPanel.sessionId, slot,
+                        superAcceptedSlots)}>
+                      <span className="ic">{IconCheck}</span>
+                      {picked ? '已勾选' : '勾选'}</button>
+                    <button type="button" className="chip-btn"
+                      disabled={superBusy === id}
+                      onClick={() => void revokeSuper(out.id, id)}>
+                      {superBusy === id ? '撤销中…' : '撤销'}</button>
+                  </>) : (
+                  <button type="button" className="chip-btn"
                     disabled={!online || superBusy === id
                       || out?.status === 'pending'}
                     onClick={() => void sendSuperRequest(id)}>
                     {out?.status === 'pending' ? '等待同意'
-                      : '申请加入'}</button>)}
+                      : superBusy === id ? '申请中…' : '申请加入'}</button>)}
                 </div>
               );
             })}
-            {[CAPTAIN_ID, ...rosterMembers]
-              .filter((id) => id !== myId).length === 0 && (
-              <p className="mp-intro">房间里还没有其他队员，
-                邀请队员进来后再申请。</p>)}
+          </div>
+        )}
+        {superGranted.length > 0 && (
+          <div className="team-skill-list">
+            <p className="mp-intro">你已授权给队友的超级智能体
+              （你的模型经你电脑中转，撤销立即失效）：</p>
+            {superGranted.map((r) => (
+              <div className="team-drawer-row" key={r.id}>
+                <span style={{ flex: 1, minWidth: 0 }}>
+                  <b>{r.captainName}</b>
+                  <small>作用于对话「{r.sessionTitle}」</small>
+                </span>
+                <button type="button" className="chip-btn"
+                  disabled={superBusy === r.id}
+                  onClick={() => void revokeSuper(r.id, r.id)}>
+                  {superBusy === r.id ? '撤销中…' : '撤销授权'}</button>
+              </div>
+            ))}
           </div>
         )}
         <div className="team-remark-foot">
-          <button className="btn-line"
+          <button type="button" className="btn-line"
             onClick={() => {
               const store = useAppStore.getState();
               store.setMulti({ ...store.multi, enabled: true });
               s.showNotice(store.multi.slots[0] || store.modelId
-                ? '你的多智能体已开启：回对话发送即与队员智能体并行'
+                ? '你的多智能体已开启：回对话发送即与勾选队友并行'
                 : '先在输入框选一个自己的模型，多智能体主智能体才有模型');
             }}>开启我的多智能体</button>
-          <button className="btn primary"
-            onClick={() => setSuperPanel(null)}>完成，回对话</button>
+          <button type="button" className="btn primary"
+            onClick={() => {
+              const targetId = superPanel.sessionId;
+              setSuperPanel(null);
+              s.setPanel(null);
+              void s.selectSession(targetId);
+            }}>完成，回对话</button>
         </div>
       </div>
     </div>, document.body);
@@ -5215,8 +5328,8 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
             {sess.messages.map((m, i) => (
               <div key={i} className={`mirror-msg${m.role === 'user' ? ' user' : ''}`}>
                 <b>{m.role === 'user' ? ownerLabel : '忆链'}</b>
-                <p>{m.text.slice(0, 600)}
-                {m.text.length > 600 ? '…（只预览前 600 字）' : ''}</p>
+                <MirrorMsgText text={m.text} limit={600}
+                  showNotice={s.showNotice} />
               </div>
             ))}
           </div>
@@ -5554,10 +5667,10 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
                           </div>
                           <div className="team-god-msgs">
                             {(sess?.messages ?? []).map((m, i) => (
-                              <div key={i}
+                              <div key={`${sess?.id ?? ''}-${i}`}
                                 className={`team-god-msg ${m.role}`}>
-                                <p>{m.text.slice(0, 1200)}
-                                  {m.text.length > 1200 ? '…' : ''}</p>
+                                <MirrorMsgText text={m.text} limit={1200}
+                                  showNotice={s.showNotice} />
                               </div>
                             ))}
                             {sess && sess.messages.length === 0

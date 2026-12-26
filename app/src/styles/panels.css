@@ -225,6 +225,14 @@ body.mc-tauri .team-drawer{padding-top:52px}
   -webkit-backdrop-filter:blur(18px) saturate(1.25)}
 .team-remark-foot{display:flex;justify-content:flex-end;gap:8px;margin-top:14px}
 .team-skill-list{display:flex;flex-direction:column;gap:6px;margin-top:10px}
+/* 超级智能体：没组队/无队员空状态 + 勾选钮（黑白线性） */
+.super-empty{display:flex;flex-direction:column;align-items:flex-start;gap:10px;margin-top:10px}
+.super-empty .btn{display:inline-flex;align-items:center;gap:6px}
+.super-empty .ic{display:grid;place-items:center}
+.super-empty .ic svg{width:15px;height:15px}
+.super-check .ic{display:grid;place-items:center;opacity:.25}
+.super-check .ic svg{width:13px;height:13px}
+.super-check.on .ic{opacity:1}
 .team-skill-row{display:flex;gap:10px;align-items:flex-start;padding:9px 11px;
   border:1px solid var(--glass-line,var(--line));border-radius:13px;
   background:var(--glass-chip,var(--panel2));cursor:pointer}
@@ -493,14 +501,12 @@ html[data-theme="light"] .team-deco-info span{display:none}
 .team-deco-info button{align-items:center;text-align:center}
 .team-drawer{animation:team-slide-left .24s ease-out!important;backdrop-filter:none!important;-webkit-backdrop-filter:none!important}
 @keyframes team-slide-left{from{transform:translateX(48px);opacity:.35}to{transform:none;opacity:1}}
-.team-drawer-head{display:none!important}
 /* 0.4.80 Avery：左侧团队 deco 固定，怎么滑都不动 */
 .team-deco{position:sticky!important;top:84px!important;align-self:flex-start!important;max-height:calc(100vh - 100px);overflow:visible;flex:none!important}
 /* 0.4.81 Avery：deco 垂直居中固定、不被模糊、可切换、图标放大、弹窗顶 dock 去除 */
 .team-deco{position:sticky!important;top:50vh!important;transform:translateY(-50%)!important;z-index:999!important;backdrop-filter:none!important;-webkit-backdrop-filter:none!important;filter:none!important;pointer-events:auto!important}
 .team-deco>button,.team-deco-info button{font-size:22px!important;min-height:56px}
 .team-deco svg{width:28px!important;height:28px!important}
-.team-drawer-tabs{display:none!important}
 .team-overlay{z-index:40}
 .team-deco{position:sticky!important;overflow:visible!important}
 /* 0.4.83 Avery：deco 真固定垂直居中、点击有效、布局对齐 */

@@ -1,6 +1,7 @@
 // 领域选择：首次进入引导（多选）+ 设置→通用里改选共用。
 // 黑白线性风，无彩色图标；选满 2 个后其余禁用，点已选取消。
 import { useState } from 'react';
+import { useEscape } from '../lib/ui';
 import { DOMAINS, MAX_DOMAINS, ROLES } from '../lib/domains';
 
 export function DomainGrid(p: {
@@ -43,6 +44,7 @@ export default function DomainOnboarding(p: {
   onDone: (ids: string[]) => void;
 }) {
   const [picked, setPicked] = useState<string[]>([]);
+  useEscape(() => p.onDone([])); // Esc = 先跳过，不挡路
   return (
     <div className="mask show domain-mask" role="dialog" aria-modal="true"
       aria-label="选择使用领域">

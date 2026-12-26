@@ -6098,9 +6098,25 @@ fn handle_mcp_servers_put(req: &Json) -> Json {
 use memchain_agent::{execute_multi_with_progress, parse_slot, DirectoryCaller, Slot};
 use memchain_model::voice::{correct_voice_text, voice_hotwords};
 use memchain_model::{
-    send_mail, ChatMessage, ChatOptions, MailMessage, OpenAiClient, ProviderConfig, SmtpConfig,
-    Usage,
+    send_mail, ChatMessage, ChatOptions, MailMessage, OpenAiClient, ProviderConfig,
+    ReasoningEffort, SmtpConfig, Usage,
 };
+
+/// 推理等级五档解析（chat.complete/multi.run 与 routes 的
+/// chat.send/multi.send 同口径）：缺失不发，非法值报错。
+fn parse_effort_op(req: &Json, body: &Json) -> Result<Option<ReasoningEffort>, String> {
+    match pick(req, body, "effort") {
+        None | Some(Json::Null) => Ok(None),
+        Some(v) => v
+            .as_str()
+            .and_then(ReasoningEffort::parse)
+            .map(Some)
+            .ok_or_else(|| {
+                "推理强度 effort 应为 minimal/low/medium/high/xhigh，在模型菜单里重新选择"
+                    .to_string()
+            }),
+    }
+}
 
 /// 新 op 的请求 id（字符串/数字才回显，其余忽略）。
 fn op_id(req: &Json, body: &Json) -> Option<Json> {
@@ -6585,7 +6601,10 @@ fn handle_chat_complete(req: &Json, emit: &mut (dyn FnMut(Json) + Send)) -> Json
             .filter(|n| *n > 0.0)
             .map(|n| n as u32),
         include_usage: pick_bool(req, &body, "includeUsage").unwrap_or(false),
-        reasoning_effort: None,
+        reasoning_effort: match parse_effort_op(req, &body) {
+            Ok(v) => v,
+            Err(hint) => return err_op(op, &id, 400, None, None, hint),
+        },
     };
     let client = match client_for(req, &body, &provider_id) {
         Ok(c) => c,
@@ -6758,7 +6777,17 @@ fn handle_multi_run(req: &Json, emit: &mut (dyn FnMut(Json) + Send)) -> Json {
                 .collect()
         }
     };
-    let caller = DirectoryCaller::new(configs);
+    let effort = match parse_effort_op(req, &body) {
+        Ok(v) => v,
+        Err(hint) => return err_op(op, &id, 400, None, None, hint),
+    };
+    let caller = DirectoryCaller::with_options(
+        configs,
+        ChatOptions {
+            reasoning_effort: effort,
+            ..ChatOptions::default()
+        },
+    );
     let stream = pick_bool(req, &body, "stream").unwrap_or(false);
     let mut on_step = |step: &memchain_agent::StepResult| {
         if stream {

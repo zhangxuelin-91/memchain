@@ -35,6 +35,7 @@ const LS = {
   effort: 'memchain-effort',
   account: 'memchain-account-email',
   multi: 'memchain-multi',
+  superSelection: 'memchain-super-selection',
   team: 'memchain-team',
   scopes: 'memchain-scopes',
   prefs: 'memchain-prefs',
@@ -176,6 +177,41 @@ export function shareGroupOf(
       && subtreeIds(sessions, g.rootId).includes(id)));
 }
 
+/**
+ * 超级智能体勾选（按对话）：sessionId → 已勾选的队员 slot
+ * 名单。没有记录 = 还没明确勾选过，默认已同意的全部参与
+ * （面板里显示为全勾）；一旦勾/取消过就以记录为准——
+ * 取消到空名单就是一路队友都不用，后来新同意的队友也不
+ * 自动加入，必须回面板勾选。发送只用勾选路。
+ */
+export type SuperSelection = Record<string, string[]>;
+function loadSuperSelection(): SuperSelection {
+  const raw = lsJson<Record<string, unknown>>(LS.superSelection);
+  const out: SuperSelection = {};
+  if (!raw || typeof raw !== 'object') return out;
+  for (const [id, v] of Object.entries(raw)) {
+    if (Array.isArray(v)) {
+      out[id] = [...new Set(v.map(String).filter(Boolean))];
+    }
+  }
+  return out;
+}
+/** 该对话实际参与发送的队员 slot：勾选记录与已同意名单取交集 */
+export function selectedSuperSlots(
+  selection: SuperSelection, sessionId: string, acceptedSlots: string[],
+): string[] {
+  const picked = selection[sessionId];
+  if (!picked) return [...acceptedSlots];
+  return acceptedSlots.filter((slot) => picked.includes(slot));
+}
+/** 模型列表里作用到该对话的已同意队员 slot */
+export function acceptedSuperSlots(
+  models: ModelOption[], sessionId: string,
+): string[] {
+  return models.filter((m) => m.providerId === 'team-super'
+    && m.sessionId === sessionId).map((m) => m.id);
+}
+
 function loadMulti(): MultiConfig {
   const m = lsJson<Partial<MultiConfig>>(LS.multi);
   const slots = Array.isArray(m?.slots) ? m.slots.map((x) => String(x || '')) : [];
@@ -225,6 +261,8 @@ export interface AppState {
   /** 左栏入口面板（团队/插件/多智能体），null=未打开 */
   panel: SidePanel | null;
   multi: MultiConfig;
+  /** 超级智能体按对话勾选的队员 slot（见 selectedSuperSlots） */
+  superSelection: SuperSelection;
   team: TeamState | null;
   /** 房间已解散：团队任务对话变灰（TeamPanel 同步） */
   teamDissolved: boolean;
@@ -255,6 +293,12 @@ export interface AppState {
   setAccount: (email: string | null) => void;
   setPanel: (panel: SidePanel | null) => void;
   setMulti: (multi: MultiConfig) => void;
+  /** 勾选/取消一路队友智能体；acceptedSlots 为该对话当前
+   * 已同意名单（无记录时以全勾为基线再切换） */
+  toggleSuperSlot: (
+    sessionId: string, slot: string, acceptedSlots: string[]) => void;
+  /** 撤销/失效后把该 slot 从所有对话勾选里摘掉 */
+  dropSuperSlot: (slot: string) => void;
   setTeam: (team: TeamState | null) => void;
   selectSession: (id: string) => Promise<void>;
   newSession: () => Promise<void>;
@@ -346,6 +390,8 @@ const generatingSids = new Map<string, AbortController>();
 /** 每轮生成的所有权记录：停止时同步收尾，旧轮迟到回调不得碰新一轮。 */
 const chatGenerations = new Map<AbortController, {
   key: string; sid?: string; assistant: boolean; meta?: string;
+  /** 已进入交付/落库尾段：停止不再另行落库，尾段只落一次 */
+  tail?: boolean;
 }>();
 const loadInflight = new Map<string, Promise<void>>();
 
@@ -501,7 +547,12 @@ export const useAppStore = create<AppState>()((set, get) => {
         const active = merged.find((s) => s.id === curActive)
           ?? merged.find((s) => !s.archived) ?? merged[0] ?? null;
         set({
-          sessions: merged, providers, models: api.modelsOf(providers),
+          sessions: merged, providers,
+          // 保留团队注入的超级/中转模型：全量重拉抹掉后要等
+          // TeamPanel 5 秒轮询才回来，期间发送会静默丢队友路
+          models: [...api.modelsOf(providers), ...get().models.filter(
+            (m) => m.providerId === 'team-super'
+              || m.providerId === 'team-relay')],
           permission, modelId, activeId: active?.id ?? null, loading: false,
         });
         refreshSlc();
@@ -668,6 +719,7 @@ export const useAppStore = create<AppState>()((set, get) => {
     teamDissolved: lsJson<{ dissolved?: boolean }>('memchain-team-dissolved')?.dissolved === true,
     teamTaskSessionIds: lsJson<{ ids?: string[] }>('memchain-team-dissolved')?.ids ?? [],
     setTeamRoomState: (dissolved, ids) => set({ teamDissolved: dissolved, teamTaskSessionIds: ids }),
+    superSelection: loadSuperSelection(),
     scopes: loadScopes(),
     shareGroups: [],
     descendantSummaryOff: [],
@@ -751,7 +803,10 @@ export const useAppStore = create<AppState>()((set, get) => {
 
     refreshProviders: async () => {
       const providers = await api.listProviders();
-      const models = api.modelsOf(providers);
+      // 同 reloadOnline：团队注入模型不被提供商刷新抹掉
+      const models = [...api.modelsOf(providers), ...get().models.filter(
+        (m) => m.providerId === 'team-super'
+          || m.providerId === 'team-relay')];
       const cur = get().modelId;
       const modelId = cur && models.some((m) => m.id === cur) ? cur : null;
       if (modelId !== cur) lsSet(LS.model, modelId);
@@ -785,6 +840,35 @@ export const useAppStore = create<AppState>()((set, get) => {
       };
       lsSet(LS.multi, JSON.stringify(fixed));
       set({ multi: fixed });
+    },
+    toggleSuperSlot: (sessionId, slot, acceptedSlots) => {
+      const cur = selectedSuperSlots(
+        get().superSelection, sessionId, acceptedSlots);
+      const next = cur.includes(slot)
+        ? cur.filter((x) => x !== slot) : [...cur, slot];
+      const superSelection = { ...get().superSelection,
+        [sessionId]: next };
+      lsSet(LS.superSelection, JSON.stringify(superSelection));
+      set({ superSelection });
+      // 勾上队友路即开启多智能体（有本机主模型时）：发送时
+      // 本机三路 + 勾选队友并行；没本机模型也能只跑队友路
+      if (next.includes(slot) && !get().multi.enabled
+        && get().modelId) {
+        get().setMulti({ ...get().multi, enabled: true });
+      }
+    },
+    dropSuperSlot: (slot) => {
+      const prev = get().superSelection;
+      let changed = false;
+      const superSelection: SuperSelection = {};
+      for (const [id, slots] of Object.entries(prev)) {
+        const kept = slots.filter((x) => x !== slot);
+        if (kept.length !== slots.length) changed = true;
+        superSelection[id] = kept;
+      }
+      if (!changed) return;
+      lsSet(LS.superSelection, JSON.stringify(superSelection));
+      set({ superSelection });
     },
     setTeam: (team) => {
       lsSet(LS.team, team ? JSON.stringify(team) : null);
@@ -831,7 +915,11 @@ export const useAppStore = create<AppState>()((set, get) => {
       const text = raw.trim();
       if (!text && attachments.length === 0) return Promise.resolve(false);
       const st = get();
-      if (st.activeId && st.busyIds.includes(st.activeId)) {
+      // 双击/连按去重：同对话在途直接拒；无 activeId 的
+      // 新对话首发以 __new__ 占位，第二次同步调用同样拒
+      // （原守卫只看 activeId，新对话双击会建两条会话）。
+      if ((st.activeId && st.busyIds.includes(st.activeId))
+        || (!st.activeId && st.busyIds.includes('__new__'))) {
         showNotice('这个对话上一条还在生成，等它回完再发；其他对话可正常发送。');
         return Promise.resolve(false);
       }
@@ -847,7 +935,10 @@ export const useAppStore = create<AppState>()((set, get) => {
         showNotice('本地服务未连接，带附件的消息先保留输入，连上后再发送。');
         return Promise.resolve(false);
       }
-      if (st.multi.enabled && !st.multi.slots[0]) {
+      const pickedSupers = st.activeId
+        ? selectedSuperSlots(st.superSelection, st.activeId,
+          acceptedSuperSlots(st.models, st.activeId)) : [];
+      if (st.multi.enabled && !st.multi.slots[0] && !pickedSupers.length) {
         showNotice('多智能体已开启但主智能体还没选模型：左侧「多智能体协同」里先选（输入已保留）。');
         return Promise.resolve(false);
       }
@@ -885,7 +976,8 @@ export const useAppStore = create<AppState>()((set, get) => {
           if (genRec) { genRec.key = sid; genRec.sid = sid; }
           set((s2) => ({ busyIds: [...new Set([...s2.busyIds.filter((x) => x !== '__new__'), sid])],
             generatingId: sid, generatingIds: [...generatingSids.keys()] }));
-          const slot = get().multi.enabled ? get().multi.slots[0] : get().modelId;
+          const slot = (get().multi.enabled
+            ? get().multi.slots[0] : '') || get().modelId;
 
           // 2) 优化在输入框内完成（停顿自动优化、可改可还原，Composer 负责）；
           //    发送只发输入框当前内容，不在发送时/发送后偷偷改（单文件 v53 口径）
@@ -972,26 +1064,39 @@ export const useAppStore = create<AppState>()((set, get) => {
           //    有模型真流式，错误原因写进回复
           let reply: string;
           let replyMeta: string;
-          if (get().multi.enabled) {
-            replyMeta = '多智能体协同';
+          // 超级智能体：只用右键面板里勾选的队友路，没勾的
+          // 已同意队友不参与；勾了队友即使没开本机多智能体
+          // 也走多路并行（只跑勾选路）。
+          const pickedSupers = selectedSuperSlots(
+            get().superSelection, sid,
+            acceptedSuperSlots(get().models, sid));
+          const ownSlots = get().multi.enabled
+            ? [get().modelId ?? get().multi.slots[0],
+              get().multi.slots[1], get().multi.slots[2]]
+              .filter((x): x is string => !!x
+                && !pickedSupers.includes(x)
+                && !x.startsWith('team-super / '))
+            : [];
+          const multiSlots = [...ownSlots, ...pickedSupers];
+          if (multiSlots.length) {
+            replyMeta = pickedSupers.length
+              ? '超级智能体协同' : '多智能体协同';
             const multiStart = Date.now();
             const genRecM = chatGenerations.get(abort);
             if (genRecM) { genRecM.assistant = true; genRecM.meta = replyMeta; }
+            const laneNames = multiSlots.map((slot) =>
+              get().models.find((x) => x.id === slot)?.name ?? slot);
             patchLocal(sid, (s) => ({
               ...s, messages: [...s.messages,
                 { role: 'assistant', text: '多智能体分工执行中…', meta: replyMeta, created: Date.now(),
-                  trace: { startedAt: multiStart, events: [{ kind: 'info', at: multiStart, text: '多智能体启动：主拆解、各路并行、主合并' }] } }],
+                  trace: { startedAt: multiStart, events: [{ kind: 'info', at: multiStart, text: `多智能体启动：${laneNames.join('、')} 各路并行、主合并` }] } }],
             }));
             try {
               const m = get().multi;
               const r = await api.runMulti({
-                slots: [get().modelId ?? m.slots[0], m.slots[1], m.slots[2],
-                  // 超级智能体：已同意的队员模型一并并行
-                  ...get().models.filter(
-                    (x) => x.providerId === 'team-super' && x.sessionId === sid).map((x) => x.id)]
-                  .filter(Boolean) as string[],
+                slots: multiSlots,
                 task: sendText, durationMin: m.durationMin,
-                mode: m.mode ?? 'auto',
+                mode: m.mode ?? 'auto', effort: get().effort,
                 signal: abort.signal, domains: get().domains, role: get().role ?? undefined, sessionId: sid,
                 onEvent: (text, kind) => { if (abort.signal.aborted) return; patchLocal(sid, (s) => ({ ...s, messages: s.messages.map((msg, i) =>
                   i === s.messages.length - 1 && msg.trace
@@ -1025,6 +1130,8 @@ export const useAppStore = create<AppState>()((set, get) => {
             reply = '消息已保存在本机对话中。还没接入模型：到设置 → 模型添加提供商，'
               + '再在输入框下方选一个模型，就能真回复；记忆提炼照常进行。';
             replyMeta = '未接入模型';
+            const genRecN = chatGenerations.get(abort);
+            if (genRecN) { genRecN.assistant = true; genRecN.meta = replyMeta; }
             patchLocal(sid, (s) => ({
               ...s, messages: [...s.messages,
                 { role: 'assistant', text: reply, meta: replyMeta, created: Date.now() }],
@@ -1225,11 +1332,16 @@ export const useAppStore = create<AppState>()((set, get) => {
               reply = '（模型没有返回内容，检查模型配置后重试）';
             }
             flush(reply);
-            patchLocal(sid, (s) => ({ ...s, messages: s.messages.map((m, i) =>
+            if (!abort.signal.aborted) patchLocal(sid, (s) => ({ ...s, messages: s.messages.map((m, i) =>
               i === s.messages.length - 1 && m.trace
                 ? { ...m, trace: { ...m.trace, endedAt: Date.now() } } : m) }));
           }
           if (abort.signal.aborted) return;
+          // 进入尾段与上面的中止检查同 tick：此后停止只清
+          // UI，交付/落库由尾段完成且只落一次，不与停止的
+          // 部分回复落库重复，旧轮也不再 patch 新轮消息。
+          const genRecT = chatGenerations.get(abort);
+          if (genRecT) genRecT.tail = true;
           // 文件真交付：deliver 块（或「不能发附件」救援）真写进
           // 本对话工作路径，消息换成文档卡标记再落库（刷新还在）；
           // 写失败在回复里明示原因并保留内容，不出假卡。
@@ -1243,20 +1355,22 @@ export const useAppStore = create<AppState>()((set, get) => {
               });
               if (delivered.text !== reply) {
                 reply = delivered.text;
-                patchLocal(sid, (s) => ({
+                if (!abort.signal.aborted) patchLocal(sid, (s) => ({
                   ...s,
                   messages: s.messages.map((msg, i) =>
                     i === s.messages.length - 1 ? { ...msg, text: reply } : msg),
                 }));
               }
-              if (delivered.files.length) {
+              if (delivered.files.length && !abort.signal.aborted) {
                 showNotice(`已交付 ${delivered.files.map((f) => f.name).join('、')}`);
               }
             } catch (e) {
-              showNotice(`文件交付处理失败：${errText(e)}`);
+              if (!abort.signal.aborted) {
+                showNotice(`文件交付处理失败：${errText(e)}`);
+              }
             }
           }
-          if (get().prefs.notifyDone && reply.trim() && !reply.startsWith('调用失败')) {
+          if (!abort.signal.aborted && get().prefs.notifyDone && reply.trim() && !reply.startsWith('调用失败')) {
             notifyDone('忆链已完成', reply.replace(/\s+/g, ' ').slice(0, 100));
             showNotice('已完成 ✓');
           }
@@ -1266,6 +1380,7 @@ export const useAppStore = create<AppState>()((set, get) => {
           // 5) 记忆沉淀：提炼落库后刷新右栏节点与 SLC 条
           // 设置→连接器「自动沉淀记忆点」关闭时不自动提炼（手动压缩仍可用）
           try {
+            if (abort.signal.aborted) return;
             if (get().prefs.memoryWrite) await api.extractMemory(sid);
             const nodes = await api.listNodes(sid);
             patchLocal(sid, (s) => ({ ...s, nodes }));
@@ -1317,7 +1432,7 @@ export const useAppStore = create<AppState>()((set, get) => {
       // 1) 先同步收尾可见消息 + 立即恢复 UI，不等网络/落库/提炼
       let stoppedText = '';
       let stoppedMeta = rec?.meta ?? '已停止生成';
-      if (sid && rec?.assistant) {
+      if (sid && rec?.assistant && !rec.tail) {
         patchLocal(sid, (s) => {
           const idx = s.messages.map((m) => m.role).lastIndexOf('assistant');
           if (idx < 0) return s;
@@ -1923,12 +2038,12 @@ export const useAppStore = create<AppState>()((set, get) => {
       lsSet(LS.multi, JSON.stringify(fixed));
       set({ modelId, multi: fixed });
     },
-    // 推理强度随 chat 发送（low/high 转 reasoning_effort，
-    // medium 默认不附加参数，见 api.chatStream）
+    // 推理等级五档随 chat/multi 发送（含中档），core 按
+    // 厂商/模型映射真参数（见 lib/effort.ts 标注口径）
     setEffort: (effort) => {
       lsSet(LS.effort, effort);
       set({ effort });
-      showNotice(effort !== 'medium' && get().health?.chatScope !== true
+      showNotice(get().health && get().health?.chatScope !== true
         ? '推理强度已保存，但当前核心版本太旧、这次不会传给模型；安装最新版忆链后生效。'
         : `推理强度：${{ minimal: '极低', low: '低', medium: '中（默认）', high: '高', xhigh: '极高' }[effort]}，下一次发送生效`);
     },

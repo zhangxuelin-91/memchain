@@ -13,6 +13,7 @@ import * as api from '../lib/api';
 import { scrubVerbatimText } from '../lib/paths';
 import { extractDeliverMarkers } from '../lib/deliverFile';
 import { DeliverableCard } from './Deliverables';
+import LaneRateTable from './LaneRateTable';
 import { copyText } from '../lib/ui';
 import { useTokRate } from '../lib/tokRate';
 import { speakText, stopSpeaking } from '../lib/tts';
@@ -678,6 +679,26 @@ export interface ChatViewProps {
   tts?: { enabled: boolean; voice: string; rate: number; pitch: number };
 }
 
+/** 无 trace 时的等待指示：带已等秒数，久等明说下一步，不让人对着三点猜卡死 */
+function TypingDots() {
+  const [secs, setSecs] = useState(0);
+  useEffect(() => {
+    const t0 = Date.now();
+    const t = window.setInterval(
+      () => setSecs(Math.floor((Date.now() - t0) / 1000)), 500);
+    return () => window.clearInterval(t);
+  }, []);
+  return (
+    <div className="typing" role="status" aria-live="polite">
+      <i /><i /><i />
+      <span className="typing-secs">
+        {secs > 0 ? `已等 ${secs} 秒` : '正在连接模型…'}
+        {secs >= 30 ? ' · 还没首字，可点停止后重试或换模型' : ''}
+      </span>
+    </div>
+  );
+}
+
 /** 思索/工具流程面板（0.4.95）：实时秒数+逐条事件，
  *  生成中展开、完成折叠成一行耗时（点开回看） */
 function TracePanel({ trace, live }: {
@@ -705,6 +726,7 @@ function TracePanel({ trace, live }: {
           ? `正在深度思索 ${secs} 秒${toolCount ? ` · 已调用工具 ${toolCount} 次` : ''}${last ? ` · ${last.text.slice(0, 60)}` : ''}`
           : `思索 ${secs} 秒${toolCount ? ` · 工具 ${toolCount} 次` : ''} · ${show ? '收起' : '展开'}流程`}
       </button>
+      {show && <LaneRateTable live={live} />}
       {show && (
         <div className="trace-events">
           {trace.events.map((e, i) => (
@@ -770,6 +792,7 @@ export default function ChatView({ messages, sessionId = null, sessionTitle = '�
   const [showCount, setShowCount] = useState(120);
   const streamRef = useRef<HTMLDivElement>(null);
   const stickRef = useRef(true);
+  const [awayFromBottom, setAwayFromBottom] = useState(false);
   // 滚动中短暂显示滚动条（.is-scrolling，base.css）：停滚 0.9s 后摘掉，
   // 触屏/键盘滚动没有 hover 也能看见自己滚到哪了
   const scrollHideRef = useRef<number | undefined>(undefined);
@@ -1139,6 +1162,7 @@ export default function ChatView({ messages, sessionId = null, sessionTitle = '�
           closeSelBar();
           const el = e.currentTarget;
           stickRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 120;
+          setAwayFromBottom(!stickRef.current);
           syncActiveTurn();
           el.classList.add('is-scrolling');
           setRailMoving(true);
@@ -1152,6 +1176,7 @@ export default function ChatView({ messages, sessionId = null, sessionTitle = '�
             <div className="hero">
               <h1>Mem<span className="gray">Cha<span className="idot">ı</span>n</span></h1>
               <p>忆链 · 换模型，不换记忆</p>
+              <p className="hero-hint">在下方输入题目，或把附件/图片拖进来；Ctrl+N 新对话 · Ctrl+K 搜索</p>
             </div>
           )}
           {messages.length > showCount && (
@@ -1218,7 +1243,7 @@ export default function ChatView({ messages, sessionId = null, sessionTitle = '�
                         onAsk={m.role === 'assistant' ? onAsk : undefined} />
                     );
                   })()
-                : m.trace ? null : <div className="typing"><i /><i /><i /></div>}
+                : m.trace ? null : <TypingDots />}
               {m.role === 'assistant' && m.usage && (
                 <div className="msg-usage" title={m.usage.estimated
                   ? '模型没返回 usage，本地估算（中文约1.6字/token）'
@@ -1253,13 +1278,23 @@ export default function ChatView({ messages, sessionId = null, sessionTitle = '�
             </div>
             );
           })}
-          {typing && (
+          {typing && messages[messages.length - 1]?.role !== 'assistant' && (
             <div className="msg">
-              <div className="typing"><i /><i /><i /></div>
+              <TypingDots />
             </div>
           )}
         </div>
       </div>
+      {awayFromBottom && (
+        <button type="button" className="back-to-bottom"
+          title="回到最新消息（你上翻看历史时新回复不会把你拽走）"
+          onClick={() => {
+            const el = streamRef.current;
+            if (el) el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
+            stickRef.current = true;
+            setAwayFromBottom(false);
+          }}>↓ 回到最新</button>
+      )}
       {turns.length > 0 && (
         <nav
           className={`turn-rail${railOpen ? ' open' : ''}${railMoving ? ' moving' : ''}`}

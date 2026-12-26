@@ -163,6 +163,7 @@
 .effort-labels button:first-child{text-align:left}
 .effort-labels button:last-child{text-align:right}
 .effort-labels button.sel{color:#1c5fd6;font-weight:800}
+.effort-note{margin-top:2px;font-size:11px;line-height:1.45;color:var(--muted)}
 html[data-theme="dark"] .effort-track{background:rgba(255,255,255,.14);
   box-shadow:inset 0 1px 3px rgba(0,0,0,.55)}
 html[data-theme="dark"] .effort-fill{

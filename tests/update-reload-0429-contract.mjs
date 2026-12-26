@@ -8,7 +8,7 @@ const manifest = JSON.parse(read('update/manifest.json'));
 let pass = 0, fail = 0;
 const ok = (n, c) => { c ? pass++ : (fail++, console.log('FAIL', n)); };
 ok('status轮询比current', app.includes('ev.current !== uiVer'));
-ok('不在生成中才reload', app.includes('!useAppStore.getState().generatingId'));
+ok('不在生成中才reload', app.includes('useAppStore.getState().busyIds.length === 0'));
 ok('publish同版合并sha', publish.includes('同版 installer 合并 sha'));
 ok('manifest installer有sha', /^[0-9a-f]{64}$/.test(manifest.installer?.sha256 ?? ''));
 ok('版本两处一致', read('sidecar/server.mjs').includes(

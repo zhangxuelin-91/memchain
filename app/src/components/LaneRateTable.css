@@ -1,0 +1,14 @@
+/* 聚合 token 速率表：黑白线性、跟随主题变量，无 !important */
+.lane-rate{margin:6px 0 2px 3px;padding:8px 10px;border:1px solid var(--border,rgba(128,128,128,.3));border-radius:10px;display:flex;flex-direction:column;gap:4px;font-variant-numeric:tabular-nums}
+.lane-rate-head{display:flex;align-items:center;gap:7px;color:var(--text);font-weight:600}
+.lane-rate-sub{opacity:.65;font-weight:400}
+.lane-rate-row{display:flex;align-items:center;gap:8px;line-height:1.5}
+.lane-rate-dot{width:7px;height:7px;border-radius:50%;flex:none;border:1px solid currentColor;background:transparent}
+.lane-rate-dot.live{background:currentColor;animation:laneRatePulse 1.1s ease-in-out infinite}
+.lane-rate-dot.done{background:currentColor;opacity:.45}
+.lane-rate-dot.failed{background:transparent;opacity:.45}
+@keyframes laneRatePulse{50%{opacity:.3}}
+@media (prefers-reduced-motion:reduce){.lane-rate-dot.live{animation:none}}
+.lane-rate-name{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--text)}
+.lane-rate-model{opacity:.65}
+.lane-rate-num{flex:none;text-align:right}

@@ -1,0 +1,27 @@
+// 修复员F：比赛/心态小项契约（相对路径，测本副本）
+import { readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
+const read = (p) => readFileSync(join(ROOT, p), 'utf8');
+let pass = 0, fail = 0;
+const check = (n, ok) => { console.log(`${ok ? 'PASS' : 'FAIL'}  ${n}`); ok ? pass++ : fail++; };
+const app = read('app/src/App.tsx');
+const chat = read('app/src/components/ChatView.tsx');
+const goal = read('app/src/components/GoalPlanBar.tsx');
+const api = read('app/src/lib/api.ts');
+const gaps = read('app/src/styles/gaps.css');
+check('假更新显形 engineMismatch', app.includes('engineMismatch') && app.includes('热更新换不了引擎'));
+check('关于页显示引擎版本', app.includes('引擎/安装包'));
+check('输入框里 Ctrl 快捷键不死键', app.includes('typing && !e.ctrlKey && !e.metaKey'));
+check('目标可清除', (goal.includes('清除目标')||goal.includes('全部删除')) && app.includes('onClearGoal') && app.includes("s.setGoal('')"));
+check('等待带秒数', chat.includes('已等 ${secs} 秒') && chat.includes('TypingDots'));
+check('上翻不拽走+回到底部', chat.includes('back-to-bottom') && chat.includes('回到最新'));
+check('空状态有引导', chat.includes('hero-hint'));
+check('团队/镜像/上帝视角文本可选', gaps.includes('.team-chat-msg') && gaps.includes('.mirror-msg') && gaps.includes('.team-god-msg'));
+check('报错人话:上下文太长', api.includes('上下文太长装不下'));
+check('报错人话:安全策略/过载/图片/400', api.includes('安全策略拦下') && api.includes('服务过载') && api.includes('看不了图片') && api.includes('请求被对方拒绝（400）'));
+check('领域引导 Esc 跳过', read('app/src/components/DomainPicker.tsx').includes('useEscape(() => p.onDone([]))'));
+check('无原生 alert', !/\balert\(/.test(app + chat + goal));
+console.log(`\n${pass} pass, ${fail} fail`);
+process.exit(fail ? 1 : 0);

@@ -12,6 +12,7 @@ import type {
 import { scrubVerbatimText } from './paths';
 import type { MovePosition } from './sessionTree';
 import { isValidTeamCode, normalizeCaptainUrl, normalizeTeamCode } from './teamCollab';
+import { laneRatePush, laneRateReset } from './laneRate';
 
 export class ApiError extends Error {
   status: number;
@@ -223,6 +224,21 @@ export function humanizeError(raw: string, status?: number): string {
   }
   if (status === 429 || /rate limit|too many requests|quota|insufficient.*balance|billing/.test(low)) {
     return wrap('被限流或额度不足：等一会儿再试，或检查提供商账户额度');
+  }
+  if (/context.*(length|window|limit)|maximum context|too many tokens|prompt is too long|input.*too long/.test(low)) {
+    return wrap('上下文太长装不下：开子对话分段做，或先压缩上下文到记忆再继续');
+  }
+  if (/content.*(policy|filter)|safety|moderation|refused/.test(low)) {
+    return wrap('被模型安全策略拦下：换个说法、去掉敏感片段，或换一个模型再试');
+  }
+  if (/overloaded|service unavailable|temporarily unavailable/.test(low) || status === 529) {
+    return wrap('对方服务过载：等几十秒再试，或切备用模型');
+  }
+  if (/image.*(not support|unsupported|invalid)|does not support image|vision.*not/.test(low)) {
+    return wrap('这个模型看不了图片：切到视觉模型再发，或先把图转成文字描述');
+  }
+  if (status === 400 || /invalid request|invalid_request|bad request/.test(low)) {
+    return wrap('请求被对方拒绝（400）：多半是模型不支持当前参数/附件格式，换模型或去掉附件再试');
   }
   if (/model.*(not found|does not exist|not exist)|no such model|unknown model/.test(low)) {
     return wrap('这个模型不存在或账号无权用：到设置 → 模型重新拉取模型列表再选');
@@ -866,8 +882,8 @@ async function readWithAbort(
 export async function chatStream(args: {
   slot: string; sessionId: string; messages: ChatTurn[];
   scope?: ChatScope;
-  /** 推理强度：low/high 随请求发后端转 reasoning_effort；
-   * medium 为默认不附加参数（兼容不认该字段的提供商） */
+  /** 推理等级五档原样发后端（含中档），core 按厂商/模型
+   * 映射成真参数；不再把极低/极高压成低/高、中档省略 */
   effort?: 'minimal' | 'low' | 'medium' | 'high' | 'xhigh';
   /** false 时不注入长期记忆（模型对比隔离，避免记忆污染对比） */
   useMemory?: boolean;
@@ -889,11 +905,7 @@ export async function chatStream(args: {
       body: JSON.stringify({
         slot: args.slot, sessionId: args.sessionId, messages: args.messages,
         ...(args.scope ? { scope: args.scope } : {}),
-        // 旧 core 只认 low/high：极低/极高先映射到 low/high
-        // 保功能不报错，新 core 原生透传 minimal/xhigh
-        ...(args.effort && args.effort !== 'medium'
-          ? { effort: args.effort === 'minimal' ? 'low'
-            : args.effort === 'xhigh' ? 'high' : args.effort } : {}),
+        ...(args.effort ? { effort: args.effort } : {}),
         ...(args.useMemory === false ? { useMemory: false } : {}),
         ...(args.domains?.length ? { domains: args.domains } : {}),
         ...(args.role ? { role: args.role } : {}), ...(args.sessionId ? { sessionId: args.sessionId } : {}),
@@ -1968,7 +1980,9 @@ export async function runMulti(args: {
   mode?: 'auto' | 'execute' | 'discuss';
   /** 使用领域：知识库注入多智能体商讨推理链 */
   domains?: string[];
-  onEvent?: (text: string, kind?: string) => void;
+  /** 推理等级五档：主/副每一路都带，与普通对话同口径 */
+  effort?: 'minimal' | 'low' | 'medium' | 'high' | 'xhigh';
+  onEvent?: (text: string, kind?: string, agent?: string) => void;
 }): Promise<MultiResult> {
   // 模型可重复（同一模型配多个智能体是允许的）；只去空白。
   // 时长夹到 1..120 分钟（缺省 30）；同任务在途重复提交只跑一次
@@ -1979,10 +1993,16 @@ export async function runMulti(args: {
   const durationMin = Math.min(120, Math.max(1, Math.trunc(args.durationMin) || 30));
   const run = async () => {
       // 0.4.97 SSE 进度：每路事件实时回调，终局 multi_result
+      laneRateReset();
       const r = await fetch('/api/multi', { method: 'POST', signal: args.signal,
         headers: headers({ method: 'POST' }),
-        body: JSON.stringify({ slots, task: args.task, durationMin, mode: args.mode ?? 'auto', ...(args.domains?.length ? { domains: args.domains } : {}), ...(args.role ? { role: args.role } : {}), ...(args.sessionId ? { sessionId: args.sessionId } : {}) }) });
-      if (!r.ok || !r.body) throw new ApiError(`多智能体请求失败 ${r.status}`, r.status);
+        body: JSON.stringify({ slots, task: args.task, durationMin, mode: args.mode ?? 'auto', ...(args.effort ? { effort: args.effort } : {}), ...(args.domains?.length ? { domains: args.domains } : {}), ...(args.role ? { role: args.role } : {}), ...(args.sessionId ? { sessionId: args.sessionId } : {}) }) });
+      if (!r.ok || !r.body) {
+        // 409 去重等 JSON 错误带 hint 人话，不吞成状态码
+        let hint = '';
+        try { hint = str((await r.clone().json())?.hint); } catch { /* 非 JSON */ }
+        throw new ApiError(hint || `多智能体请求失败 ${r.status}`, r.status);
+      }
       const reader = r.body.getReader(); const dec = new TextDecoder();
       let buf = ''; let result: MultiResult | null = null;
       for (;;) { const { done, value } = await readWithAbort(reader, args.signal); if (done) break;
@@ -1991,7 +2011,13 @@ export async function runMulti(args: {
           const line = frame.split('\n').find((x) => x.startsWith('data:')); if (!line) continue;
           const data = line.slice(5).trim(); if (data === '[DONE]') continue;
           try { const j = JSON.parse(data);
-            if (j.memchain_event?.text) args.onEvent?.(String(j.memchain_event.text), String(j.memchain_event.kind ?? 'info'));
+            // 聚合速率表：lane-rate 帧推总线（不进 trace 文本流防刷屏）
+            if (j.memchain_event?.kind === 'lane-rate') {
+              const e = j.memchain_event;
+              laneRatePush({ lane: String(e.agent ?? ''), model: String(e.model ?? ''),
+                tokens: Number(e.tokens) || 0, estimated: !!e.estimated,
+                done: !!e.done, failed: !!e.failed });
+            } else if (j.memchain_event?.text) args.onEvent?.(String(j.memchain_event.text), String(j.memchain_event.kind ?? 'info'), String(j.memchain_event.agent ?? ''));
             if (j.multi_result) result = j.multi_result;
             if (j.error?.message) throw new ApiError(String(j.error.message), 0);
           } catch (e) { if (e instanceof ApiError) throw e; }
@@ -2566,6 +2592,10 @@ export async function knowledgeStatus(): Promise<{ version: string; entries: num
   return r.json();
 }
 
-export async function teamSuperAgentRevoke(id: string): Promise<void> {
-  await post('/api/team/super-agent-revoke', { id }, 15_000);
+export async function teamSuperAgentRevoke(
+  id: string,
+): Promise<{ warn?: string }> {
+  const d = await post<{ warn?: string }>(
+    '/api/team/super-agent-revoke', { id }, 15_000);
+  return { warn: typeof d.warn === 'string' ? d.warn : undefined };
 }

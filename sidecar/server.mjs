@@ -11,6 +11,7 @@
 // 密钥纪律：API key/SMTP 授权码只在 data/credentials.json（0600）
 // 与环境变量里，core 按需读取，sidecar 不接触、不回显。
 import { createServer } from 'node:http';
+import { bootstrapPrompt, estimateTokensJs, explorePrompt, makeSuperBoard, reasonPrompt } from './super-board.mjs';
 import { readFile, mkdir } from 'node:fs/promises';
 import { existsSync, statSync, readFileSync, writeFileSync, renameSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
@@ -138,7 +139,8 @@ function isLanAllowedRequest(method, path) {
     // 同意后授权回队长机，调用经队员机中转密钥不出队员机
     || (method === 'POST' && path === '/api/team/super-agent-request')
     || (method === 'POST' && path === '/api/team/super-agent-grant')
-    || (method === 'POST' && path === '/api/team/super-agent-decline');
+    || (method === 'POST' && path === '/api/team/super-agent-decline')
+    || (method === 'POST' && path === '/api/team/super-agent-revoke-notice');
 }
 // [lan:end]
 const here = dunce(dirname(fileURLToPath(import.meta.url)));
@@ -148,7 +150,7 @@ const dataDir = resolve(dunce(process.env.MEMCHAIN_DATA_DIR) || join(here, '..',
 const dbPath = join(dataDir, 'memchain.db');
 const credPath = join(dataDir, 'credentials.json');
 const port = +(process.env.MEMCHAIN_PORT || 17890);
-const VERSION = '0.5.4';
+const VERSION = '0.5.5';
 // 默认工作区：壳传 MEMCHAIN_WORKSPACE=AppData/workspace 并预创建；
 // 无壳直跑时回退应用根 workspace。目录建不出来（被同名文件占、权限、
 // 只读安装目录）时退到数据目录下 workspace 再退用户目录，宁可换个
@@ -246,7 +248,53 @@ const channels = {
   // 内存，全部房间 op 必须同进程防分叉；独立于 main 后队长
   // 生成回复/多智能体长 op 不再堵成员 join/push/pull（审计 P0）。
   teamRoom: { proc: null, buf: '', waiters: [], chain: Promise.resolve() },
+  // chat0-2：对话生成池。busy 按对话解锁后，不同对话的
+  // chat.send 必须真并行，不能再全排 main 串行队列等
+  // 120 秒排队超时（0.5.1 只解了前端 busy，后端仍串行）。
+  // 无会话 id 的对话/超级汇总路走此池挑最闲；有会话的
+  // 对话按会话哈希分道保序、超级每路独立道（laneChannel）。
+  // 进程按需拉起，DB 为 WAL+busy_timeout，多进程同库安全。
+  chat0: { proc: null, buf: '', waiters: [], chain: Promise.resolve(), active: 0 },
+  chat1: { proc: null, buf: '', waiters: [], chain: Promise.resolve(), active: 0 },
+  chat2: { proc: null, buf: '', waiters: [], chain: Promise.resolve(), active: 0 },
+  // multi0-1：多智能体池。单 multi 通道时第二个对话的多
+  // 智能体只能排队，60 秒排队超时直接失败；两池真并行。
+  multi0: { proc: null, buf: '', waiters: [], chain: Promise.resolve(), active: 0 },
+  multi1: { proc: null, buf: '', waiters: [], chain: Promise.resolve(), active: 0 },
 };
+const CHAT_POOL = ['chat0', 'chat1', 'chat2'];
+function pickChatChannel() {
+  return CHAT_POOL.reduce((best, name) =>
+    (channels[name].active ?? 0) < (channels[best].active ?? 0)
+      ? name : best, CHAT_POOL[0]);
+}
+const MULTI_POOL = ['multi0', 'multi1'];
+function pickMultiChannel() {
+  return MULTI_POOL.reduce((best, name) =>
+    (channels[name].active ?? 0) < (channels[best].active ?? 0)
+      ? name : best, MULTI_POOL[0]);
+}
+// 在途生成计数：热更新落地/自动轮需要重启 sidecar 时，
+// 有生成在跑就延迟重启，生成全部结束再重启——只拦前端
+// reload 不够，restartSelf 杀全部 core 照样打断生成。
+let activeGenerations = 0;
+let pendingRestart = false;
+function endGeneration() {
+  activeGenerations = Math.max(0, activeGenerations - 1);
+  if (pendingRestart && activeGenerations === 0) {
+    pendingRestart = false;
+    restartSelf();
+  }
+}
+// 一次生成 HTTP 响应计一路：finish/close 任一先到即结束
+// （停止断开也算结束，待重启随即执行不干等）。
+function trackResponseGeneration(res) {
+  activeGenerations += 1;
+  let done = false;
+  const end = () => { if (!done) { done = true; endGeneration(); } };
+  res.once('finish', end);
+  res.once('close', end);
+}
 // 停止/超时杀整棵进程树：只杀 core 直系，run_command 的
 // shell/工具子进程还活着继续烧 CPU/改文件（Avery 实机停止慢）。
 function killCoreTree(c) {
@@ -315,6 +363,7 @@ function ensureCore(ch, channel = 'main') {
 // 同通道串行、waiters FIFO、事件行不占终局。
 function callCore(reqObj, timeoutMs, onEvent, channel = 'main', opts = {}) {
   const ch = channels[channel];
+  ch.active = (ch.active ?? 0) + 1;
   const limit = timeoutMs ?? 40000;
   const queueLimit = opts.queueTimeoutMs ?? limit;
   let started = false;
@@ -331,11 +380,13 @@ function callCore(reqObj, timeoutMs, onEvent, channel = 'main', opts = {}) {
   const p = new Promise((resolve2, reject) => {
     settleResolve = v => {
       if (settled) return;
-      settled = true; clearTimers(); detachAbort(); resolve2(v);
+      settled = true; ch.active = Math.max(0, (ch.active ?? 1) - 1);
+      clearTimers(); detachAbort(); resolve2(v);
     };
     settleReject = e => {
       if (settled) return;
-      settled = true; clearTimers(); detachAbort(); reject(e);
+      settled = true; ch.active = Math.max(0, (ch.active ?? 1) - 1);
+      clearTimers(); detachAbort(); reject(e);
     };
   });
   const armExec = ms => {
@@ -582,6 +633,14 @@ function killAllCores() {
   }
 }
 function restartSelf() {
+  // 热更新不打断生成：有在途生成时只记待重启，最后一轮
+  // 生成结束由 endGeneration 触发真重启（前端届时靠
+  // health 版本变化/更新轮询自动 reload 进新版）。
+  if (activeGenerations > 0) {
+    pendingRestart = true;
+    console.log(`更新已落地，${activeGenerations} 路生成中，延迟重启不打断`);
+    return;
+  }
   killAllCores();
   // 壳监管模式：直接退出，由壳看门狗拉起新版（避免自重启进程与壳监管冲突/双进程占端口）
   if (process.env.MEMCHAIN_SUPERVISED === '1') { setTimeout(() => process.exit(75), 300); return; }
@@ -597,6 +656,8 @@ function restartSelf() {
 // ---------- 热更新自动轮（逻辑在 core update.tick，这里只定时） ----------
 let tickBusy = false, tickQueued = false, manualUpdateBusy = false;
 async function runUpdateTick() {
+  // 已落地待重启：不再跑新一轮抓取/落地，等生成结束重启
+  if (pendingRestart) return 30000;
   if (tickBusy || manualUpdateBusy) { tickQueued = true; return null; }
   tickBusy = true;
   try {
@@ -1086,6 +1147,11 @@ async function relayDeliver(toUrl, path, payload, timeoutMs = 8000) {
     throw err;
   } finally { clearTimeout(timer); }
 }
+// 推理等级五档白名单（中转/超级智能体路共用）：五档原样
+// 透传给 core 按厂商映射，不再只放行 low/high 压掉极低/
+// 中/极高；非法值不透传（core 侧还会再校验）。
+const EFFORT_LEVELS = ['minimal', 'low', 'medium', 'high', 'xhigh'];
+const effortOf = b => (EFFORT_LEVELS.includes(b?.effort) ? b.effort : null);
 // 队长机中转调用：校验授权后以队长自己的 slot 调 core
 // chat.send 流式回 SSE（同 /api/chat 帧格式），密钥在 core
 // 按队长 credentials 读取，全程不出队长机。
@@ -1137,7 +1203,7 @@ async function relayChatRoute(req, res, b, remoteIp) {
       slot: grant.slot, messages,
       sessionId: `team-relay-${grant.id}`,
       useMemory: false,
-      ...( ['low', 'high'].includes(b.effort) ? { effort: b.effort } : {}),
+      ...(effortOf(b) ? { effort: effortOf(b) } : {}),
       ...(Array.isArray(b.domains) && b.domains.length
         ? { domains: b.domains.slice(0, 2).map(x => String(x).slice(0, 40)) } : {}),
       ...(typeof b.role === 'string' && b.role
@@ -1157,7 +1223,10 @@ async function relayChatRoute(req, res, b, remoteIp) {
           usage = ev.usage;
           sse({ choices: [], usage: ev.usage });
         }
-      }, 'model', { idleMs: 180000, queueTimeoutMs: 120000, signal: clientCtl.signal });
+      }, grant.id ? laneChannel(`relay${[...String(grant.id)]
+        .reduce((a, c) => (a * 31 + c.charCodeAt(0)) >>> 0, 7) % 4}`)
+        : pickChatChannel(),
+      { idleMs: 180000, queueTimeoutMs: 120000, signal: clientCtl.signal });
     const out = r && r.body ? r.body : r;
     if (!r.ok || (out && out.ok === false)) {
       const hint = scrubVerbatimText(
@@ -1218,7 +1287,8 @@ async function relayRoute(req, res, path, method, url) {
     '/api/team/model-relay-offer-decide',
     '/api/team/super-agent-request', '/api/team/super-agent-grant',
     '/api/team/super-agent-decline', '/api/team/super-agent-request-send',
-    '/api/team/super-agent-decide',
+    '/api/team/super-agent-decide', '/api/team/super-agent-revoke',
+    '/api/team/super-agent-revoke-notice',
   ];
   if (!RELAY_PATHS.includes(path)) return false;
   const b = await bodyJson(req, path === '/api/team/model-relay-chat'
@@ -1269,8 +1339,10 @@ async function relayRoute(req, res, path, method, url) {
     }
     return json(res, 200, { ok: true, known: !!hit }), true;
   }
-  if (path === '/api/team/model-relay-chat')
+  if (path === '/api/team/model-relay-chat') {
+    trackResponseGeneration(res);
     return relayChatRoute(req, res, b, remoteIp);
+  }
   // ---- 超级智能体局域网收件（0.4.98）----
   if (path === '/api/team/super-agent-request') {
     if (!friendRateOk(remoteIp, 'super-request', 10))
@@ -1314,6 +1386,32 @@ async function relayRoute(req, res, path, method, url) {
     const out = st.superOutgoing.find(r => r.id === relayName(b.id, ''));
     if (out) { out.status = 'declined'; saveRelayState(); }
     return json(res, 200, { ok: true, known: !!out }), true;
+  }
+  if (path === '/api/team/super-agent-revoke-notice') {
+    // 对方撤销通知：必须对上授权令牌哈希才生效，局域网
+    // 陌生人凭 id 猜测撤不掉别人的超级智能体。队员侧收到
+    // → 本机 grant 失效+申请置 declined；队长侧收到 →
+    // incoming 失效+发出记录置 declined。
+    const id = relayName(b.id, '');
+    const hash = String(b.tokenHash || '');
+    const grant = st.grants.find(g => g.id === id && g.kind === 'super'
+      && g.tokenHash === hash);
+    const inc = st.incoming.find(g => g.id === id && g.kind === 'super'
+      && relayHash(g.token) === hash);
+    if (!grant && !inc)
+      return json(res, 403, { ok: false, hint: '超级智能体撤销通知对不上，已忽略' }), true;
+    if (grant) {
+      grant.status = 'revoked';
+      const req = st.superRequests.find(r => r.id === id);
+      if (req) req.status = 'declined';
+    }
+    if (inc) {
+      inc.status = 'revoked';
+      const out = st.superOutgoing.find(r => r.id === id);
+      if (out) out.status = 'declined';
+    }
+    saveRelayState();
+    return json(res, 200, { ok: true }), true;
   }
   // ---- 本机操作 ----
   if (!local)
@@ -1478,13 +1576,31 @@ async function relayRoute(req, res, path, method, url) {
     const inc = st.incoming.find(g => g.id === id && g.kind === 'super');
     const grant = st.grants.find(g => g.id === id && g.kind === 'super');
     const out = st.superOutgoing.find(r => r.id === id);
-    if (!inc && !grant && !out)
+    const req = st.superRequests.find(r => r.id === id);
+    if (!inc && !grant && !out && !req)
       return json(res, 404, { ok: false, hint: '这份超级智能体授权已不存在' }), true;
+    // 先本地撤销立即失效，再尽力通知对方同步失效；
+    // 通知不到明示 warn，不假装对方已知道。
+    const peerUrl = inc?.captainUrl || grant?.toUrl || '';
+    const tokenHash = inc ? relayHash(inc.token)
+      : grant ? grant.tokenHash : '';
     if (inc) inc.status = 'revoked';
     if (grant) grant.status = 'revoked';
     if (out) out.status = 'declined';
+    if (req) req.status = 'declined';
     saveRelayState();
-    return json(res, 200, { ok: true, hint: '已撤销，立即失效' }), true;
+    let warn = '';
+    if (peerUrl && tokenHash) {
+      try {
+        await relayDeliver(peerUrl,
+          '/api/team/super-agent-revoke-notice',
+          { id, tokenHash }, 4000);
+      } catch {
+        warn = '已在本机撤销并立即失效；没通知到对方，他那边下次调用时会明示失效';
+      }
+    }
+    return json(res, 200, { ok: true,
+      hint: '已撤销，立即失效', ...(warn ? { warn } : {}) }), true;
   }
   return false;
 }
@@ -1510,7 +1626,7 @@ async function relayMemberChat(req, res, b) {
       headers: { 'content-type': 'application/json', 'x-memchain-client': '1' },
       body: JSON.stringify({
         token: hit.token, messages: b.messages,
-        ...(b.effort ? { effort: b.effort } : {}),
+        ...(effortOf(b) ? { effort: effortOf(b) } : {}),
         ...(b.domains ? { domains: b.domains } : {}),
         ...(b.role ? { role: b.role } : {}),
       }),
@@ -1539,11 +1655,39 @@ async function relayMemberChat(req, res, b) {
   return res.end();
 }
 
-// 超级智能体多路并行（0.4.98）：slots 含 team-super 时
-// sidecar 编排——自己模型走本机 core、队员智能体经队员机
-// 中转，全部并行执行同一任务，主智能体汇总裁决。
-async function superSlotCall(slot, task, b, signal) {
-  const prompt = `你是超级智能体的一路。独立完成下面任务，给出证据与结论，不要等其他路。\n\n${task}`;
+// 超级智能体多路真并行：slots 含 team-super 时 sidecar 编排——
+// 自己模型走本机 core（每路独立 core 通道，不再挤 'model'
+// 单通道串行排队）、队员智能体经队员机中转流式逐块到达
+// （不再 r.text() 整段缓冲），全部同一时刻发出。黑板
+// fact-intent：首轮各路并行探索并逐行追加 FACT/INTENT，
+// GOAL 命中立即早停其余路（AbortController 真断流）；
+// 首轮后未认领 intent 由各路 claim 认领跟进（防双认领+
+// 心跳续租+超时释放），新 fact 下一轮可见。聚合速率表：
+// 每路累计 token（usage 真值优先、无则字符估算标注）以
+// lane-rate 事件实时推送。
+// 动态 core 通道：每路一个独立 core 进程通道，路与路之间
+// 不排队；同路后续调用（汇总/跟进）复用同通道保序。
+function laneChannel(name) {
+  if (!channels[name])
+    channels[name] = { proc: null, buf: '', waiters: [], chain: Promise.resolve() };
+  return name;
+}
+// 每路标签：队友路用授权真值「队友名 · 模型名」，本机路
+// 用 slot「本机 · provider / model」；进度/步骤/汇总全程
+// 同一标签，不再只报「路N」认不出是谁在跑。
+function superLaneLabel(slot) {
+  if (slot.startsWith('team-super / ')) {
+    const hit = loadRelayState().incoming.find(
+      g => g.id === slot.slice(13).trim() && g.kind === 'super'
+        && g.status === 'accepted');
+    if (!hit) return '队员智能体 · 授权已失效';
+    const who = hit.memberName || hit.captainName || '队员';
+    return hit.model ? `${who} · ${hit.model}` : who;
+  }
+  return `本机 · ${slot}`;
+}
+async function superSlotCall(slot, prompt, b, signal, onDelta, laneIdx = 0) {
+  const emitDelta = onDelta || (() => {});
   if (slot.startsWith('team-super / ')) {
     const st = loadRelayState();
     const hit = st.incoming.find(g => g.id === slot.slice(13).trim()
@@ -1555,72 +1699,287 @@ async function superSlotCall(slot, task, b, signal) {
       method: 'POST',
       headers: { 'content-type': 'application/json', 'x-memchain-client': '1' },
       body: JSON.stringify({ token: hit.token,
-        messages: [{ role: 'user', content: prompt }] }),
+        messages: [{ role: 'user', content: prompt }],
+        ...(effortOf(b) ? { effort: effortOf(b) } : {}) }),
       signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(180000)])
         : AbortSignal.timeout(180000),
     });
-    const text = await r.text();
-    if (!r.ok) throw new Error(`队员智能体调用失败 HTTP ${r.status}`);
-    let out = '';
-    for (const line of text.split('\n')) {
-      if (!line.startsWith('data:')) continue;
-      const d = line.slice(5).trim();
-      if (!d || d === '[DONE]') continue;
-      try { out += JSON.parse(d).choices?.[0]?.delta?.content || ''; } catch { /* 跳过坏帧 */ }
+    if (!r.ok) {
+      // 队员机 JSON 错误带 hint 人话，不吞成状态码
+      let hint = '';
+      try { hint = JSON.parse(await r.text()).hint || ''; }
+      catch { /* 非 JSON 错误体 */ }
+      throw new Error(hint
+        ? `队员智能体调用失败：${scrubVerbatimText(hint)}`
+        : `队员智能体调用失败 HTTP ${r.status}`);
     }
+    if (!r.body) throw new Error(`队员智能体调用失败 HTTP ${r.status}`);
+    // 流式逐块解析：各路输出交错到达、面板同时增长
+    const reader = r.body.getReader();
+    const dec = new TextDecoder();
+    let buf = ''; let out = '';
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      let i;
+      while ((i = buf.indexOf('\n')) >= 0) {
+        const line = buf.slice(0, i).trim(); buf = buf.slice(i + 1);
+        if (!line.startsWith('data:')) continue;
+        const d = line.slice(5).trim();
+        if (!d || d === '[DONE]') continue;
+        try {
+          const j = JSON.parse(d);
+          const delta = j.choices?.[0]?.delta?.content || '';
+          if (delta) { out += delta; emitDelta(delta, null); }
+          if (j.usage) emitDelta('', j.usage);
+          if (j.error?.message) throw new Error(scrubVerbatimText(j.error.message));
+        } catch (e) {
+          if (e instanceof SyntaxError) continue; // 跳过坏帧
+          throw e;
+        }
+      }
+    }
+    if (!out.trim()) throw new Error('队员智能体没有返回内容');
     return out;
   }
   let out = '';
   const r = await callCore({ body: { slot, messages: [{ role: 'user', content: prompt }],
-      sessionId: `super-multi-${Date.now().toString(36)}`, useMemory: false,
+      sessionId: `super-multi-${Date.now().toString(36)}-${laneIdx}`, useMemory: false,
+      ...(effortOf(b) ? { effort: effortOf(b) } : {}),
       ...(Array.isArray(b.domains) ? { domains: b.domains } : {}) },
     op: 'chat.send', dbPath, credPath, dataDir, appRoot,
     workspace: workspaceRoot, codeVersion: VERSION,
     nodePath: process.execPath }, 600000,
-    ev => { if (ev.event === 'delta') out += ev.content || ''; },
-    'model', { idleMs: 180000, queueTimeoutMs: 120000, signal });
+    ev => {
+      if (ev.event === 'delta' && ev.content) {
+        out += ev.content; emitDelta(ev.content, null);
+      }
+      if (ev.event === 'usage' && ev.usage) emitDelta('', ev.usage);
+    },
+    // 超级每路独立 core 通道真并行；汇总路无专属道，
+    // 走 chat 池挑最闲通道，不排队等某一路的通道
+    laneIdx == null ? pickChatChannel() : laneChannel(`super${laneIdx}`),
+    { idleMs: 180000, queueTimeoutMs: 120000, signal });
   const body = r && r.body ? r.body : r;
   if (!r.ok || (body && body.ok === false))
     throw new Error((body && body.hint) || r.hint || '本机模型调用失败');
   return out;
 }
+// Cairn 协议/方法论/三路提示词在 super-board.mjs（与 Rust 同口径）
 async function superMultiCompute(b, onEvent = () => {}, signal) {
   const slots = (Array.isArray(b.slots) ? b.slots : [])
     .map(x => String(x || '').trim()).filter(Boolean).slice(0, 12);
   const task = String(b.task || '').slice(0, 60000);
   if (!slots.length || !task) throw new Error('超级智能体还没选模型或任务为空');
-  const settled = await Promise.allSettled(
-    slots.map((slot, i) => { const t0 = Date.now();
-      onEvent({ event: 'progress', kind: 'lane-start', agent: `路${i + 1}`, text: `路${i + 1} ${slot} 开始执行` });
-      // 0.5.4 心跳：长路每 15 秒报已用时，不再无声转圈
-      const hb = setInterval(() => onEvent({ event: 'progress', kind: 'thinking', agent: `路${i + 1}`,
-        text: `路${i + 1} 执行中 · 已 ${Math.round((Date.now() - t0) / 1000)}s` }), 15000);
-      return superSlotCall(slot, task, b, signal).then(v => { clearInterval(hb);
-        onEvent({ event: 'progress', kind: 'lane-done', agent: `路${i + 1}`,
-          text: `路${i + 1} 完成（${Math.round((Date.now() - t0) / 1000)}s）` }); return v; },
-        e => { clearInterval(hb);
-          onEvent({ event: 'progress', kind: 'lane-failed', agent: `路${i + 1}`,
-            text: `路${i + 1} 失败（${Math.round((Date.now() - t0) / 1000)}s）：${e.message}` }); throw e; }); }));
+  const labels = slots.map(superLaneLabel);
+  const board = makeSuperBoard(task);
+  // 人注入 Hint：请求 hints 数组 + 任务文本 HINT: 行，待吸收
+  for (const h of (Array.isArray(b.hints) ? b.hints : []))
+    board.addHint(String(h || ''), 'human');
+  for (const line of task.split('\n')) {
+    const l = line.trim();
+    if (/^hint:/i.test(l) || l.startsWith('提示：')) board.ingest(l, 'human');
+  }
+  const laneCtl = slots.map(() => new AbortController());
+  const laneSignal = i => signal
+    ? AbortSignal.any([signal, laneCtl[i].signal]) : laneCtl[i].signal;
+  let goalStopped = false;
+  let graceAborted = false;
+  const stopOthers = except => {
+    if (goalStopped) return;
+    goalStopped = true;
+    laneCtl.forEach((c, i) => { if (i !== except) c.abort(); });
+  };
+  // 每路计量：估算累计，usage 真值到达即覆盖（不双计）
+  const meters = slots.map(() => ({ base: 0, callEst: 0, callReal: null, lastEmit: 0 }));
+  const emitRate = (i, done = false, failed = false, force = false) => {
+    const m = meters[i];
+    const now = Date.now();
+    if (!force && now - m.lastEmit < 200) return;
+    m.lastEmit = now;
+    onEvent({ event: 'progress', kind: 'lane-rate', agent: `路${i + 1}`,
+      model: labels[i],
+      tokens: m.base + (m.callReal ?? m.callEst), estimated: m.callReal === null && m.baseEstimated,
+      done, failed, text: `路${i + 1} 速率` });
+  };
+  const runLane = async (i, prompt, phase) => {
+    const t0 = Date.now();
+    const label = `路${i + 1} ${labels[i]}`;
+    onEvent({ event: 'progress', kind: 'lane-start', agent: label,
+      text: `${label} 开始${phase}` });
+    emitRate(i, false, false, true);
+    const hb = setInterval(() => onEvent({ event: 'progress', kind: 'thinking',
+      agent: label,
+      text: `${label} 执行中 · 已 ${Math.round((Date.now() - t0) / 1000)}s` }), 15000);
+    let lineBuf = '';
+    try {
+      const text = await superSlotCall(slots[i], prompt, b, laneSignal(i),
+        (delta, usage) => {
+          if (delta) {
+            meters[i].callEst += estimateTokensJs(delta);
+            // 逐行喂黑板：GOAL 一出现立即早停其余路
+            lineBuf += delta;
+            let nl;
+            while ((nl = lineBuf.indexOf('\n')) >= 0) {
+              board.ingestLine(lineBuf.slice(0, nl), `路${i + 1}`);
+              lineBuf = lineBuf.slice(nl + 1);
+              if (board.goal) stopOthers(i);
+            }
+          }
+          if (usage) {
+            const n = Number(usage.completion_tokens ?? usage.reply
+              ?? usage.output_tokens);
+            if (Number.isFinite(n) && n > 0) meters[i].callReal = n;
+          }
+          emitRate(i);
+        }, i);
+      if (lineBuf) board.ingestLine(lineBuf, `路${i + 1}`);
+      board.ingest(text, `路${i + 1}`);
+      if (board.goal) stopOthers(i);
+      clearInterval(hb);
+      meters[i].base += meters[i].callReal ?? meters[i].callEst;
+      meters[i].baseEstimated = meters[i].baseEstimated || meters[i].callReal === null;
+      meters[i].callEst = 0; meters[i].callReal = null;
+      emitRate(i, true, false, true);
+      onEvent({ event: 'progress', kind: 'lane-done', agent: label,
+        text: `${label} 完成（${Math.round((Date.now() - t0) / 1000)}s）` });
+      return text;
+    } catch (e) {
+      clearInterval(hb);
+      meters[i].base += meters[i].callReal ?? meters[i].callEst;
+      meters[i].baseEstimated = meters[i].baseEstimated || meters[i].callReal === null;
+      meters[i].callEst = 0; meters[i].callReal = null;
+      const cancelled = (goalStopped || graceAborted) && !signal?.aborted;
+      emitRate(i, true, !cancelled, true);
+      onEvent({ event: 'progress',
+        kind: cancelled ? 'lane-done' : 'lane-failed', agent: label,
+        text: cancelled
+          ? (graceAborted && !goalStopped ? `${label} 慢路宽限超时，已放弃该路` : `${label} 已早停（目标已由其他路达成）`)
+          : `${label} 失败（${Math.round((Date.now() - t0) / 1000)}s）：${e.message}` });
+      if (cancelled) return graceAborted && !goalStopped ? '（慢路宽限超时，已放弃本路，用已完成路汇总）' : '（目标已达成，本路已取消早停）';
+      throw e;
+    }
+  };
+  // 首轮：全部路同一时刻发出并行（map 不 await 逐路）；
+  // 首路 bootstrap 直解写关键事实入板，其余路 explore
+  // 独立探索（异构 Executor 分工），不串行等首路。
+  const prompt0 = i => i === 0
+    ? bootstrapPrompt(task)
+    : explorePrompt(task, { id: '-', text: '独立探索：先分诊定性，选一条与首路不同的假设验证' },
+        board.render(), []);
+  let doneOk = 0;
+  let graceTimer = null;
+  const graceMs = Math.min(1800000, Math.max(0,
+    Math.trunc(Number(b.stragglerGraceMs)) || 180000));
+  const settled = await Promise.allSettled(slots.map((slot, i) =>
+    runLane(i, prompt0(i), i === 0 ? 'bootstrap' : 'explore').then(v => {
+      // 多数路已完成：慢路宽限期后放弃，不阻塞汇总（明示）
+      if (++doneOk >= Math.ceil(slots.length / 2) && !graceTimer
+        && doneOk < slots.length && graceMs > 0) {
+        graceTimer = setTimeout(() => {
+          graceAborted = true;
+          onEvent({ event: 'progress', kind: 'thinking',
+            text: `多数路已完成，慢路超过宽限 ${Math.round(graceMs / 1000)}s 未回，已放弃慢路用已完成路汇总` });
+          laneCtl.forEach(c => c.abort());
+        }, graceMs);
+      }
+      return v;
+    })));
+  if (graceTimer) clearTimeout(graceTimer);
   const steps = settled.map((r, i) => ({
-    agent: slots[i].startsWith('team-super / ')
-      ? `队员智能体${i + 1}` : `智能体${i + 1}`,
+    agent: `路${i + 1} ${labels[i]}`,
     phase: r.status === 'fulfilled' ? '并行执行' : '失败',
     text: r.status === 'fulfilled' ? r.value
       : `这一路失败：${scrubVerbatimText(r.reason?.message || '未知错误')}`,
   }));
   if (signal?.aborted) { const e = new Error('已停止生成'); e.name = 'AbortError'; throw e; }
-  const okSteps = steps.filter((x, i) => settled[i].status === 'fulfilled');
-  let final = okSteps.map(x => x.text).join('\n\n');
-  if (okSteps.length > 1) {
-    try {
-      final = await superSlotCall(slots[0],
-        `汇总裁决下面 ${okSteps.length} 路并行结果，冲突以证据为准，给最终结论。\n\n任务：${task}\n\n`
-        + okSteps.map((x, i) => `【路${i + 1}】\n${x.text}`).join('\n\n'), b, signal);
-    } catch (e) {
-      if (signal?.aborted) throw e;
-      /* 汇总失败保留各路原文，不假装 */
+  // 跟进轮（D-CIPHER Planner 动态反馈）：无可认领 intent
+  // 但已有新 fact 时，首路 reason 读全图重规划提新 intent
+  // （上限 2 次）；有 intent 各路 claim 认领并行 explore，
+  // 新 fact 下一轮可见。无新 fact 不白烧 reason 调用。
+  if (!board.goal) {
+    const claimCap = slots.length * 3;
+    let claims = 0;
+    let replans = 0;
+    for (;;) {
+    if (!board.goal && !signal?.aborted && board.claimable() === 0
+      && board.facts.length > 1 && replans < 2) {
+      replans++;
+      try {
+        const rt = await runLane(0,
+          reasonPrompt(task, board.render(), board.takePendingHints('路1')),
+          'reason重规划');
+        steps.push({ agent: steps[0].agent, phase: 'reason重规划', text: rt });
+      } catch { break; }
+    }
+    if (board.goal || signal?.aborted || board.claimable() === 0) break;
+    const follow = await Promise.allSettled(slots.map(async (slot, i) => {
+      const out = [];
+      for (;;) {
+        if (board.goal || signal?.aborted || claims >= claimCap) break;
+        const it = board.claimNext(`路${i + 1}`);
+        if (!it) {
+          if (board.activeClaims() === 0) break;
+          await new Promise(r => setTimeout(r, 100));
+          continue;
+        }
+        claims++;
+        const hb = setInterval(() => board.heartbeat(it.id, `路${i + 1}`), 15000);
+        try {
+          const laneT0 = Date.now();
+          const text = await runLane(i,
+            explorePrompt(task, it, board.render(),
+              board.takePendingHints(`路${i + 1}`)),
+            `跟进 I${it.id}`);
+          board.logTrace(`路${i + 1}`, 'explore',
+            `I${it.id} 产出 ${text.length} 字`, Date.now() - laneT0);
+          board.complete(it.id, `路${i + 1}`);
+          out.push({ agent: steps[i].agent, phase: `跟进 I${it.id}`, text });
+        } catch (e) {
+          board.release(it.id, `路${i + 1}`);
+          out.push({ agent: steps[i].agent, phase: `跟进 I${it.id}`,
+            text: `（本意图调用失败，已释放认领：${scrubVerbatimText(e.message)}）` });
+          break;
+        } finally { clearInterval(hb); }
+      }
+      return out;
+    }));
+    for (const r of follow)
+      if (r.status === 'fulfilled') steps.push(...r.value);
+    if (board.goal || claims >= claimCap) break;
     }
   }
+  if (signal?.aborted) { const e = new Error('已停止生成'); e.name = 'AbortError'; throw e; }
+  const okEntries = steps.map((x, i) => ({ x, i })).filter(({ i }) =>
+    i >= settled.length || settled[i].status === 'fulfilled');
+  const okSteps = okEntries.map(e => e.x);
+  let final;
+  if (board.goal) {
+    final = `目标已由 ${board.goal.who} 达成：${board.goal.text}\n\n${board.render()}\n${board.renderTrace()}`;
+  } else {
+    final = okSteps.map(x => x.text).join('\n\n');
+    if (okSteps.length > 1) {
+      try {
+        onEvent({ event: 'progress', kind: 'thinking',
+          agent: `路1 ${labels[0]}`,
+          text: `路1 ${labels[0]} 汇总裁决 ${okSteps.length} 路结果中` });
+        final = await superSlotCall(slots[0],
+          `汇总裁决下面 ${okSteps.length} 路并行结果，冲突以证据为准，给最终结论。\n\n任务：${task}\n\n${board.render()}\n`
+          + okEntries.map(({ x, i }) => i < settled.length
+            ? `【路${i + 1} ${labels[i]}】\n${x.text}`
+            : `【${x.agent}】\n${x.text}`).join('\n\n'),
+          b, signal, null, null);
+      } catch (e) {
+        if (signal?.aborted) throw e;
+        onEvent({ event: 'progress', kind: 'lane-failed',
+          agent: `路1 ${labels[0]}`,
+          text: `汇总失败（${scrubVerbatimText(e.message)}），保留各路原文` });
+      }
+    }
+  }
+  steps.push({ agent: '黑板', phase: 'fact-intent',
+    text: `${board.render()}\n${board.renderTrace()}` });
   onEvent({ event: 'progress', kind: 'multi-done', text: '各路完成，主智能体已汇总' });
   return { ok: true, mode: 'super', steps, final };
 }
@@ -1789,6 +2148,8 @@ const multiInflight = new Map(); // fingerprint -> token
 function multiFingerprint(body) {
   const b = body && typeof body === 'object' ? body : {};
   return JSON.stringify({
+    // 带 sessionId：同对话双击去重，不同对话同任务可并行
+    sessionId: String(b.sessionId || ''),
     slots: Array.isArray(b.slots) ? b.slots.map(x => String(x).trim()) : [],
     task: String(b.task || '').trim(),
     mode: String(b.mode || 'auto'),
@@ -2313,7 +2674,22 @@ const server = createServer({ maxHeaderSize: 65536 }, async (req, res) => {
         hint: '忆链正在启动恢复，请稍候几秒再试' });
     if (path === '/api/multi' && method === 'POST') {
       const mb = await bodyJson(req);
-      // 0.4.98 多智能体进度 SSE：每路完成即推事件，不再转圈干等
+      // 在途去重必须在本 SSE 路由做：0.4.98 起 /api/multi
+      // 先于 dispatchRoute 命中，dispatch 里的指纹去重与
+      // 动态超时成了死代码，双击同任务真跑两遍。
+      const fp = multiFingerprint(mb);
+      if (multiInflight.has(fp)) {
+        return json(res, 409, { ok: false, reason: 'multi_duplicate',
+          hint: '相同的多智能体任务还在运行中，不要重复提交，等它跑完再试' });
+      }
+      const fpToken = {};
+      multiInflight.set(fp, fpToken);
+      const releaseFp = () => {
+        if (multiInflight.get(fp) === fpToken) multiInflight.delete(fp);
+      };
+      // 停止（客户端断开）即释放指纹，同任务重发真重跑
+      res.once('close', () => { if (!res.writableEnded) releaseFp(); });
+      trackResponseGeneration(res);
       res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-store', connection: 'keep-alive' });
       const clientCtl = new AbortController();
       res.once('close', () => { if (!res.writableEnded) clientCtl.abort(); });
@@ -2324,15 +2700,18 @@ const server = createServer({ maxHeaderSize: 65536 }, async (req, res) => {
         if (Array.isArray(mb.slots) && mb.slots.some(x => String(x).startsWith('team-super / '))) {
           out = await superMultiCompute(mb, ev => sse({ memchain_event: ev }), clientCtl.signal);
         } else {
-          const r = await callCore({ body: mb, op: 'multi.send', dbPath, credPath, dataDir, appRoot, workspace: workspaceRoot, codeVersion: VERSION, nodePath: process.execPath }, 2100000,
-            ev => { if (ev.event === 'progress' || ev.event === 'tool') sse({ memchain_event: ev }); }, 'multi', { idleMs: 1800000, signal: clientCtl.signal });
+          // 商讨超时随设定时长放宽（默认 30 分钟 + 5 分钟
+          // 裁决余量），不被固定 35 分钟掐掉长商讨
+          const mins = Math.min(120, Math.max(1, Math.trunc(+mb.durationMin) || 30));
+          const r = await callCore({ body: mb, op: 'multi.send', dbPath, credPath, dataDir, appRoot, workspace: workspaceRoot, codeVersion: VERSION, nodePath: process.execPath }, mins * 60000 + 300000,
+            ev => { if (ev.event === 'progress' || ev.event === 'tool') sse({ memchain_event: ev }); }, pickMultiChannel(), { idleMs: 1800000, queueTimeoutMs: 60000, signal: clientCtl.signal });
           out = r && r.body ? r.body : r;
           if (!r.ok || (out && out.ok === false)) throw new Error(scrubVerbatimText((out && out.hint) || r.hint || r.error || '多智能体调用失败'));
         }
         sse({ multi_result: out });
       } catch (e) {
         if (!clientCtl.signal.aborted) sse({ error: { message: scrubVerbatimText(e.message) } });
-      }
+      } finally { releaseFp(); }
       if (!res.writableEnded && !res.destroyed) { res.write('data: [DONE]\n\n'); return res.end(); }
       return;
     }
@@ -2340,6 +2719,7 @@ const server = createServer({ maxHeaderSize: 65536 }, async (req, res) => {
 
     // --- 模型对话（流式 SSE 转发） ---
     if (path === '/api/chat' && method === 'POST') {
+      trackResponseGeneration(res);
       const b = await bodyJson(req);
       // 队长分配模型：slot「team-relay / 模型名」经队长机
       // 中转（密钥不出队长机），不走本机 core
@@ -2377,7 +2757,13 @@ const server = createServer({ maxHeaderSize: 65536 }, async (req, res) => {
             // 0.4.98 思索进度/工具事件透传，前端实时流程面板
             if (ev.event === 'progress' || ev.event === 'tool')
               sse({ memchain_event: ev }); },
-          'main', { idleMs: 180000, queueTimeoutMs: 120000, signal: clientCtl.signal });
+          // 生成中其他对话可发：chat 按会话哈希分 4 条 core
+          // 通道并行（同会话保序、异会话不排队），不再全挤
+          // main 单通道串行；无会话 id 时走 chat 池挑最闲。
+          b.sessionId ? laneChannel(`chat${[...String(b.sessionId)]
+            .reduce((a, c) => (a * 31 + c.charCodeAt(0)) >>> 0, 7) % 4}`)
+            : pickChatChannel(),
+          { idleMs: 180000, queueTimeoutMs: 120000, signal: clientCtl.signal });
         const out = r && r.body ? r.body : r;
         if (!r.ok || (out && out.ok === false)) {
           const hint = scrubVerbatimText((out && out.hint) || r.hint || r.error || '模型调用失败');

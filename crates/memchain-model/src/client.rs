@@ -9,6 +9,7 @@ use std::fmt;
 use std::io::Read;
 use std::time::Duration;
 
+use crate::effort::apply_reasoning_effort;
 use crate::error::{http_error, transport_error, ModelError};
 use crate::sse::SseParser;
 use crate::types::{
@@ -67,6 +68,7 @@ impl ProviderConfig {
             )));
         }
         Ok(ResolvedProvider {
+            provider_id: self.provider_id.clone(),
             base_url: base,
             api_key: self.api_key.clone(),
         })
@@ -86,6 +88,9 @@ impl fmt::Debug for ProviderConfig {
 /// 校验通过的连接参数（地址已解析、密钥按需存在）。
 #[derive(Clone)]
 pub struct ResolvedProvider {
+    /// 配置里的提供商 id（推理等级按厂商映射时用；自定义
+    /// 地址指向已知厂商时 effort 模块也会按域名识别）。
+    pub provider_id: String,
     pub base_url: String,
     pub api_key: Option<String>,
 }
@@ -93,6 +98,7 @@ pub struct ResolvedProvider {
 impl fmt::Debug for ResolvedProvider {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ResolvedProvider")
+            .field("provider_id", &self.provider_id)
             .field("base_url", &self.base_url)
             .field("api_key", &self.api_key.as_ref().map(|_| "…（已设置）"))
             .finish()
@@ -155,8 +161,19 @@ impl ResolvedProvider {
         stream: bool,
         opts: &ChatOptions,
     ) -> HttpRequestSpec {
-        let body = build_chat_body(model, messages, stream, opts).to_string();
-        self.spec("POST", "/chat/completions", Some(body))
+        let mut body = build_chat_body(model, messages, stream, opts);
+        // 推理等级按厂商/模型映射成真参数（普通流式与工具环
+        // 共用此路，多智能体每路也经此发出）。
+        if let Some(effort) = opts.reasoning_effort {
+            apply_reasoning_effort(
+                &mut body,
+                &self.provider_id,
+                &self.base_url,
+                model,
+                effort,
+            );
+        }
+        self.spec("POST", "/chat/completions", Some(body.to_string()))
     }
 
     /// 带工具表的非流式对话请求（MCP 工具环轮次）。
@@ -167,8 +184,17 @@ impl ResolvedProvider {
         opts: &ChatOptions,
         tools: &[serde_json::Value],
     ) -> HttpRequestSpec {
-        let body = build_chat_body_with_tools(model, messages, opts, tools).to_string();
-        self.spec("POST", "/chat/completions", Some(body))
+        let mut body = build_chat_body_with_tools(model, messages, opts, tools);
+        if let Some(effort) = opts.reasoning_effort {
+            apply_reasoning_effort(
+                &mut body,
+                &self.provider_id,
+                &self.base_url,
+                model,
+                effort,
+            );
+        }
+        self.spec("POST", "/chat/completions", Some(body.to_string()))
     }
 
     pub fn models_request(&self) -> HttpRequestSpec {
@@ -634,6 +660,7 @@ mod tests {
     #[test]
     fn request_spec_shape_and_redaction() {
         let provider = ResolvedProvider {
+            provider_id: "deepseek".into(),
             base_url: "https://api.deepseek.com/v1".into(),
             api_key: Some("sk-secret-value".into()),
         };
@@ -661,6 +688,36 @@ mod tests {
             provider.embedding_request("m", &["x"]).url,
             "https://api.deepseek.com/v1/embeddings"
         );
+        // 推理等级经 client 层按厂商映射：DeepSeek 极高→max、
+        // 中档显式发 high（不再省略/压档）；工具环同路。
+        for (effort, want) in [
+            (crate::ReasoningEffort::Minimal, "none"),
+            (crate::ReasoningEffort::Medium, "high"),
+            (crate::ReasoningEffort::XHigh, "max"),
+        ] {
+            let opts = ChatOptions {
+                reasoning_effort: Some(effort),
+                ..ChatOptions::default()
+            };
+            let spec = provider.chat_request(
+                "deepseek-v4-flash",
+                &[ChatMessage::user("hi")],
+                false,
+                &opts,
+            );
+            let body: serde_json::Value =
+                serde_json::from_str(spec.body.as_deref().unwrap()).unwrap();
+            assert_eq!(body["reasoning_effort"], want, "{effort:?}");
+            let spec = provider.chat_tools_request(
+                "deepseek-v4-flash",
+                &[ChatMessage::user("hi")],
+                &opts,
+                &[],
+            );
+            let body: serde_json::Value =
+                serde_json::from_str(spec.body.as_deref().unwrap()).unwrap();
+            assert_eq!(body["reasoning_effort"], want, "工具环 {effort:?}");
+        }
     }
 
     #[test]

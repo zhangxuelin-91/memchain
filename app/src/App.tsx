@@ -20,7 +20,7 @@ import * as api from './lib/api';
 import SettingsModal from './components/SettingsModal';
 import InstallerUpdateDialog from './components/InstallerUpdateDialog';
 import {
-  parseInstallerStatus, readDismissedInstaller, rememberDismissedInstaller,
+  compareVersions, parseInstallerStatus, readDismissedInstaller, rememberDismissedInstaller,
   shouldShowInstaller, type InstallerInfo,
 } from './lib/installerUpdate';
 import ProviderSettings from './components/ProviderSettings';
@@ -64,6 +64,21 @@ const fmtTok = (n: number) =>
   n < 1000 ? `${Math.round(n)}`
     : n < 1_000_000 ? `${(n / 1000).toFixed(1).replace(/\.0$/, '')}K`
     : `${(n / 1_000_000).toFixed(2).replace(/0$/, '')}M`;
+
+/** 假更新显形：界面/服务版本（热更新可抬）与壳/引擎版本脱钩时明说，
+ * 不让显示新版冒充引擎已更新。shellVersion 缺失（浏览器预览）不判。 */
+function engineMismatch(h: { version?: string; shellVersion?: string; core?: boolean; chatTools?: boolean } | null | undefined): string {
+  if (!h?.version) return '';
+  const shell = h.shellVersion ?? '';
+  if (shell && compareVersions(shell, h.version) < 0) {
+    return `注意：界面/服务已是 ${h.version}，但安装包引擎还是 ${shell}，`
+      + '新工具/记忆等引擎功能可能缺席——热更新换不了引擎，需装新版安装包。';
+  }
+  if (h.core && h.chatTools !== true) {
+    return '注意：当前引擎版本较旧（缺工具环能力位），工具调用等新功能可能不可用，需装新版安装包。';
+  }
+  return '';
+}
 
 const RESIZE_DIRS = ['n', 's', 'e', 'w', 'ne', 'nw', 'se', 'sw'] as const;
 const RESIZE_NAME: Record<string, string> = {
@@ -318,6 +333,9 @@ function UpdateRows() {
         try {
           await api.applyUpdate();
           if (useAppStore.getState().busyIds.length) {
+            // 关掉进度框：不关会卡在 applyBusy 禁用态关不掉
+            setApplyBusy(false);
+            setConfirm(null);
             s.showNotice('更新已落地，正在生成中不打断；生成完自动进新版');
           } else window.location.reload();
         } catch (e) {
@@ -440,6 +458,8 @@ function UpdateRows() {
                   api.applyUpdate()
                     .then(() => {
                       if (useAppStore.getState().busyIds.length) {
+                        setApplyBusy(false);
+                        setConfirm(null);
                         s.showNotice('更新已落地，正在生成中不打断；生成完自动进新版');
                       } else window.location.reload();
                     })
@@ -1218,7 +1238,9 @@ export default function App() {
       if (e.key === 'Escape' && selectedIds.length) {
         setSelectedIds([]); setBulkMenu(null); return;
       }
-      if (typing) return;
+      // 输入框里 Ctrl/Cmd 组合键照常生效（Ctrl+N/1/2/3/G），
+      // 只有无修饰键的按键才让给打字——否则比赛手在输入框里按快捷键全是死键
+      if (typing && !e.ctrlKey && !e.metaKey) return;
       const k = e.key.toLowerCase();
       if ((e.ctrlKey || e.metaKey) && !e.altKey && k === 'g') {
         e.preventDefault();
@@ -1356,7 +1378,7 @@ export default function App() {
         <div className="set-row">
           <div className="info"><b>本地服务</b>
             <p>{s.conn === 'online'
-              ? `已连接 · 版本 ${s.health?.version ?? ''} · 记忆引擎 ${s.health?.core ? 'Rust 核心' : 'JS（Rust 核心未就绪）'}`
+              ? `已连接 · 版本 ${s.health?.version ?? ''} · 记忆引擎 ${s.health?.core ? 'Rust 核心' : 'JS（Rust 核心未就绪）'}${engineMismatch(s.health) ? ` · ${engineMismatch(s.health)}` : ''}`
               : s.conn === 'checking' ? '正在连接…'
               : '未连接：确认忆链本地服务已启动，或点右侧重新检测（不刷新页面，草稿不丢）'}</p></div><button className="btn-line" disabled={s.conn === 'checking'} onClick={() => void s.reconnect()}>{s.conn === 'checking' ? '检测中…' : '重新检测'}</button>
         </div>
@@ -1438,7 +1460,9 @@ export default function App() {
           <p>换模型，不换记忆 · TAG + RAG + SLC 分层记忆</p></div></div>
         <div className="set-row"><div className="info"><b>版本</b>
           <p>{s.health?.version ?? '本地服务未连接，读不到版本'}
-            {s.health?.channel ? ` · ${s.health.channel === 'debug' ? '调试' : '正式'}通道` : ''}</p></div></div>
+            {s.health?.channel ? ` · ${s.health.channel === 'debug' ? '调试' : '正式'}通道` : ''}
+            {s.health?.shellVersion ? ` · 引擎/安装包 ${s.health.shellVersion}` : ''}
+            {engineMismatch(s.health) ? <><br />{engineMismatch(s.health)}</> : null}</p></div></div>
         <div className="set-row"><div className="info"><b>记忆引擎</b>
           <p>{s.conn !== 'online' ? '未连接'
             : s.health?.core ? 'Rust 核心可用' : 'JS 引擎（Rust 核心未就绪时自动降级）'}</p></div></div>

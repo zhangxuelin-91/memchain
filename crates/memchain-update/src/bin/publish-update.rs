@@ -487,6 +487,7 @@ fn run_publish(
         .map(|f| format!("frontend-dist/{}", rel_of(f)))
         .collect();
     rels.push("sidecar/server.mjs".to_string());
+    rels.push("sidecar/super-board.mjs".to_string());
     // 0.3.99 发布侧白名单校验：包里有 core 不放行的文件
     // （如 0.3.90 起 omni-doc-viewer 的 pdf.worker .mjs）
     // 必须当场拦下——旧版照常发包，用户端下载 11MB 后
@@ -708,6 +709,7 @@ mod tests {
             // 同版才过校验（旧 fixture 只写注释致 9 个测试
             // 全挂）；其余版本文件缺失跳过。
             std::fs::write(dir.join("sidecar/server.mjs"), SIDECAR_FIXTURE).unwrap();
+            std::fs::write(dir.join("sidecar/super-board.mjs"), "// board").unwrap();
             if let Some(m) = local_manifest {
                 std::fs::write(dir.join("update/manifest.json"), m.to_string()).unwrap();
             }
@@ -926,7 +928,7 @@ mod tests {
         let pkg: Value = serde_json::from_str(&pkg_text).unwrap();
         assert_eq!(pkg["version"], "0.3.35");
         let files = pkg["files"].as_object().unwrap();
-        assert_eq!(files.len(), 3);
+        assert_eq!(files.len(), 4);
         // base64("console.log(1)") 与逐文件 sha
         assert_eq!(
             files["frontend-dist/assets/app.js"]["content"],

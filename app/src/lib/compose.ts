@@ -147,6 +147,8 @@ export function composeStoredText(
         ? `【附件：${a.name}（${fmtSize(a.size)} · ${a.savedPath}）】\n`
           + `文件已落工作区，路径 ${a.savedPath}。需要内容时先用工具处理：`
           + '压缩包（zip/tar/tgz）用 extract_archive 解压后读解出文件，'
+          + 'docx/xlsx/pptx/pdf 正文已由宿主自动抽取进上下文（【文档正文抽取】块），'
+          + '需要后段用 read_file 读附件路径抽全文，'
           + '文本/代码用 read_file，二进制用 run_command 剖析，不要声称读不了附件。'
         : `【附件：${a.name}（${fmtSize(a.size)}）】\n`
           + '（这个文件没能存进工作区，模型本轮读不到它的内容；'

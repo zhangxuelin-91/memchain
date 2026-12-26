@@ -9,6 +9,7 @@
 
 pub mod b64;
 pub mod client;
+pub mod effort;
 pub mod error;
 pub mod mail;
 pub mod probe;
@@ -17,6 +18,7 @@ pub mod types;
 pub mod voice;
 
 pub use client::{HttpRequestSpec, OpenAiClient, ProviderConfig, ResolvedProvider};
+pub use effort::{apply_reasoning_effort, EffortOutcome, ReasoningEffort};
 pub use error::ModelError;
 pub use mail::{send_mail, smtp_dialogue, MailError, MailMessage, SmtpConfig};
 pub use probe::{probe_models, ProbeOutcome};
