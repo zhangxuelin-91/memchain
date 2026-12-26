@@ -14,7 +14,7 @@ import ChainConsole, { NodeTableModal } from './components/ChainConsole';
 import {
   IconChain, IconChild, IconClose, IconCopy,
   IconEdit, IconExternal, IconFile, IconFolder, IconLayout, IconMenu, IconScope,
-  IconSearch, IconShare, IconSort, IconStar, IconTable, IconTheme, IconTrash,
+  IconSearch, IconShare, IconSort, IconStar, IconTable, IconTeam, IconTheme, IconTrash,
 } from './components/icons';
 import * as api from './lib/api';
 import SettingsModal from './components/SettingsModal';
@@ -1983,6 +1983,16 @@ export default function App() {
               closeCtxMenu();
               void s.newChildSession(menuSession.id);
             }}><span className="ic">{IconChild}</span>新建子对话</button>
+            <button onClick={() => {
+              closeCtxMenu();
+              window.dispatchEvent(new CustomEvent(
+                'memchain-super-agent', { detail: {
+                  sessionId: menuSession.id,
+                  sessionTitle: menuSession.title,
+                } }));
+            }}><span className="ic">{IconTeam}</span>组成超级智能体
+              <small>申请队员智能体 + 自己多智能体共同解题</small>
+            </button>
             {(menuTreeIds.length > 1 || menuTreeGroup) && (
               <button onClick={() => {
                 closeCtxMenu();

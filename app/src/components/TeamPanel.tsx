@@ -282,6 +282,11 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
   // 输入框模型列表（来源队长分配），撤销明示失效切回自己
   const [relayState, setRelayState] = useState<api.TeamRelayState | null>(
     null);
+  // 超级智能体（0.4.94）：右击对话入口开面板，申请队员
+  // 模型作用到该对话；状态真源 relayState.superOutgoing
+  const [superPanel, setSuperPanel] = useState<
+    { sessionId: string; sessionTitle: string } | null>(null);
+  const [superBusy, setSuperBusy] = useState('');
   const relaySigRef = useRef('');
   const relaySeenRef = useRef<Set<string> | null>(null);
   // 头像右击菜单（定位光标）/ 备注编辑 / Skill 作用域面板
@@ -1452,8 +1457,27 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
           setRelayState(st);
         }
         // 已接受注入模型列表 / 已撤销摘除
-        const accepted = st.incoming.find((g) => g.status === 'accepted');
         const store = useAppStore.getState();
+        const accepted = st.incoming.find(
+          (g) => g.status === 'accepted' && g.kind !== 'super');
+        // 超级智能体：已同意的队员模型逐个注入模型列表
+        const supers = st.incoming.filter(
+          (g) => g.status === 'accepted' && g.kind === 'super');
+        const superModels = supers.map((g) => ({
+          id: `${api.TEAM_SUPER_SLOT_PREFIX}${g.id}`,
+          name: `${g.memberName || g.captainName} · ${g.model}`,
+          provider: '超级智能体', providerId: 'team-super',
+          model: g.model,
+        }));
+        const curSuper = store.models.filter(
+          (m) => m.providerId === 'team-super');
+        if (JSON.stringify(curSuper.map((m) => m.id))
+          !== JSON.stringify(superModels.map((m) => m.id))) {
+          useAppStore.setState({
+            models: [...store.models.filter(
+              (m) => m.providerId !== 'team-super'), ...superModels],
+          });
+        }
         const relaySlot = accepted
           ? `${api.TEAM_RELAY_SLOT_PREFIX}${accepted.model}` : '';
         const hasRelay = store.models.some(
@@ -2341,6 +2365,81 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
       setError(`撤销分配失败：${errText(e)}`);
     }
   };
+  useEffect(() => {
+    const onSuper = (e: Event) => {
+      const d = (e as CustomEvent<{ sessionId?: string;
+        sessionTitle?: string }>).detail;
+      if (d?.sessionId) setSuperPanel({
+        sessionId: d.sessionId, sessionTitle: d.sessionTitle || '对话' });
+    };
+    window.addEventListener('memchain-super-agent', onSuper);
+    return () => window.removeEventListener('memchain-super-agent', onSuper);
+  }, []);
+  const memberLanUrl = (memberId: string): string => {
+    if (memberId === CAPTAIN_ID && s.team?.captainUrl)
+      return s.team.captainUrl;
+    const name = origName(memberId);
+    const friend = friends.find((f) => f.name === name && f.address);
+    const sameName = peers.filter((x) => x.name === name
+      && !isSelfPeer(x)
+      && isPeerFresh({ id: x.id, url: '', lastSeen: x.lastSeen }, nowTick));
+    return friend?.address
+      || (sameName.length === 1 ? peerUrl(sameName[0]) : '');
+  };
+  const sendSuperRequest = async (memberId: string) => {
+    if (!superPanel || !s.team) return;
+    const toUrl = memberLanUrl(memberId);
+    const captainUrl = lan.status === 'ok'
+      ? (lan.info.addresses[0]?.url ?? '') : '';
+    if (!toUrl || !captainUrl) {
+      s.showNotice(!toUrl
+        ? `没认准「${nameOf(memberId)}」的局域网地址：确认他打开忆链、连同一 WiFi，或先加他为好友`
+        : '没拿到本机局域网地址：确认连了 WiFi 后重试');
+      return;
+    }
+    setSuperBusy(memberId);
+    try {
+      await api.teamSuperAgentRequestSend({
+        roomCode: s.team.code, memberId,
+        memberName: origName(memberId), toUrl, captainUrl,
+        captainName: myDisplayName(),
+        sessionId: superPanel.sessionId,
+        sessionTitle: superPanel.sessionTitle,
+      });
+      relaySigRef.current = '';
+      s.showNotice(`已向 ${nameOf(memberId)} 申请组成超级智能体，等他弹窗同意`);
+    } catch (e) { setError(`超级智能体申请没发出去：${errText(e)}`); }
+    finally { setSuperBusy(''); }
+  };
+  const decideSuperRequest = async (
+    req: api.SuperAgentRequest, accept: boolean,
+  ) => {
+    const store = useAppStore.getState();
+    const mine = store.models.find((m) => m.id === store.modelId)
+      ?? store.models.find((m) => m.providerId !== 'team-relay'
+        && m.providerId !== 'team-super');
+    const memberUrl = lan.status === 'ok'
+      ? (lan.info.addresses[0]?.url ?? '') : '';
+    if (accept && (!mine || !memberUrl)) {
+      s.showNotice(!mine
+        ? '你还没配置自己的模型：到设置 → 模型添加后再同意'
+        : '没拿到本机局域网地址：确认连了 WiFi 后再同意');
+      return;
+    }
+    try {
+      await api.teamSuperAgentDecide({
+        id: req.id, accept,
+        ...(accept && mine ? {
+          providerId: mine.providerId, providerName: mine.provider,
+          model: mine.model, memberUrl,
+        } : {}),
+      });
+      relaySigRef.current = '';
+      s.showNotice(accept
+        ? `已同意：你的模型「${mine?.model}」经你电脑中转给 ${req.captainName} 用，密钥不出你电脑`
+        : '已拒绝超级智能体申请');
+    } catch (e) { s.showNotice(`处理超级智能体申请失败：${errText(e)}`); }
+  };
   const gotoGod = (id: string, section?: 'usage' | 'console') => {
     setGodMemberId(id);
     setGodOrder((prev) => [id, ...prev.filter((x) => x !== id)]);
@@ -3103,7 +3202,7 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
       setTaskTitle((cur) => (cur.trim() === sentTitle ? '' : cur));
       setExistingChildId('');
       s.showNotice(assignee
-        ? `已分派给 ${nameOf(assignee)}，对方实时可见`
+        ? `已分派给 ${nameOf(assignee)}，已提示开多智能体并行、结论汇总队长`
         : '任务已分派（未指派，队员可认领）');
     } catch (e) {
       setError(`分派失败：${errText(e)}`);
@@ -3387,7 +3486,7 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
       if (!seenAssignRef.current.has(task.id)) {
         seenAssignRef.current.add(task.id); seenChanged = true;
         pushTeamToast('assign', '队长分配了对话给你',
-          `「${task.title}」已进你的对话列表（带队长分配标记）`,
+          `「${task.title}」已进你的对话列表。建议开多智能体三路并行，结论汇总给队长`,
           { sticky: true, actionLabel: '接受并打开',
             onAction: () => void openAssignedTask(task) });
       }
@@ -4607,11 +4706,33 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
   const alertsBlock = createPortal(
     <>
       {teamToasts.length > 0 || skillConfirm
+        || (relayState?.superRequests ?? []).some(
+          (g) => g.status === 'pending')
         || (relayState?.incoming ?? []).some(
-          (g) => g.status === 'pending') ? (
+          (g) => g.status === 'pending' && g.kind !== 'super') ? (
         <div className="team-alerts" aria-live="polite">
-          {(relayState?.incoming ?? [])
+          {(relayState?.superRequests ?? [])
             .filter((g) => g.status === 'pending').map((g) => (
+            <div key={g.id} className="team-alert kind-model"
+              role="alertdialog" aria-label="超级智能体申请">
+              <b>{g.captainName} 申请组成超级智能体</b>
+              <p>
+                想用你的模型作用到对话「{g.sessionTitle}」共同解题。
+                同意后经你电脑中转调用，密钥不出你电脑，
+                用量记在你这边；拒绝则不用你的模型。
+              </p>
+              <div className="team-alert-btns">
+                <button className="team-alert-ok"
+                  onClick={() => void decideSuperRequest(g, true)}>
+                  同意，用我的模型</button>
+                <button className="team-alert-ghost"
+                  onClick={() => void decideSuperRequest(g, false)}>
+                  拒绝</button>
+              </div>
+            </div>
+          ))}
+          {(relayState?.incoming ?? [])
+            .filter((g) => g.status === 'pending' && g.kind !== 'super').map((g) => (
             <div key={g.id} className="team-alert kind-model"
               role="alertdialog" aria-label="队长分配模型确认">
               <b>{g.captainName} 分配了模型给你</b>
@@ -4850,7 +4971,81 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
         </div>)}
     </>);
   };
-  const overlays = <>{alertsBlock}{addDrawer}{friendPanel}{ctxMenuBlock}{remarkBlock}{skillBlock}{modelBlock}</>;
+
+  // 超级智能体面板（0.4.94）：右击对话入口；申请队员
+  // 模型 + 自己多智能体共同解题，状态逐人显示
+  const superBlock = superPanel && createPortal(
+    <div className="team-overlay center" role="presentation"
+      onClick={() => setSuperPanel(null)}>
+      <div className="team-remark-box" role="dialog"
+        aria-label="组成超级智能体" style={{ width: 460, maxWidth: '92vw' }}
+        onClick={(e) => e.stopPropagation()}>
+        <b>组成超级智能体 · {superPanel.sessionTitle}</b>
+        <p className="mp-intro">
+          申请队员的智能体作用到这个对话：对方弹窗同意后，
+          他的模型进入你的模型列表（来源「超级智能体」），
+          经他电脑中转、密钥不出他电脑。开启你的多智能体后，
+          发送时你的三路 + 已同意的队员智能体全部并行解题，
+          主智能体汇总裁决。
+        </p>
+        {!s.team ? (
+          <p className="mp-intro">还没组队：先到团队协作建房/加入，
+            队员进来后右击对话再组成超级智能体。</p>
+        ) : (
+          <div className="team-skill-list">
+            {[CAPTAIN_ID, ...rosterMembers]
+              .filter((id) => id !== myId).map((id) => {
+              const out = [...(relayState?.superOutgoing ?? [])]
+                .reverse().find((r) => r.memberId === id
+                  && r.sessionId === superPanel.sessionId);
+              const online = isOnline(
+                collab.profiles, id, nowTick, clockOffsetMs);
+              return (
+                <div className="team-drawer-row" key={id}>
+                  <span>
+                    <b>{nameOf(id)}</b>
+                    <small>{online ? '在线' : '离线'}
+                      {collab.profiles[id]?.model
+                        ? ` · 模型 ${collab.profiles[id].model}` : ''}
+                      {out ? ` · ${out.status === 'accepted'
+                        ? `已同意（${out.model}）`
+                        : out.status === 'pending' ? '已申请，等他同意'
+                        : out.status === 'declined' ? '已拒绝，可再申请'
+                        : '申请失败，可重试'}` : ''}</small>
+                  </span>
+                  <button className="chip-btn"
+                    disabled={!online || superBusy === id
+                      || out?.status === 'pending'
+                      || out?.status === 'accepted'}
+                    onClick={() => void sendSuperRequest(id)}>
+                    {out?.status === 'accepted' ? '已加入'
+                      : out?.status === 'pending' ? '等待同意'
+                      : '申请加入'}</button>
+                </div>
+              );
+            })}
+            {[CAPTAIN_ID, ...rosterMembers]
+              .filter((id) => id !== myId).length === 0 && (
+              <p className="mp-intro">房间里还没有其他队员，
+                邀请队员进来后再申请。</p>)}
+          </div>
+        )}
+        <div className="team-remark-foot">
+          <button className="btn-line"
+            onClick={() => {
+              const store = useAppStore.getState();
+              store.setMulti({ ...store.multi, enabled: true });
+              s.showNotice(store.multi.slots[0] || store.modelId
+                ? '你的多智能体已开启：回对话发送即与队员智能体并行'
+                : '先在输入框选一个自己的模型，多智能体主智能体才有模型');
+            }}>开启我的多智能体</button>
+          <button className="btn primary"
+            onClick={() => setSuperPanel(null)}>完成，回对话</button>
+        </div>
+      </div>
+    </div>, document.body);
+
+  const overlays = <>{alertsBlock}{addDrawer}{friendPanel}{ctxMenuBlock}{remarkBlock}{skillBlock}{modelBlock}{superBlock}</>;
 
 
   if (offline) {
@@ -5597,8 +5792,7 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
         {team.role === 'captain' && (
         <section className="team-mod" data-team-assign>
             <h2 className="team-mod-t">拆分主对话分派</h2>
-            <p className="mp-intro">队员继承子对话内容、用自己的模型做，
-              只能控制自己的任务；头像右击可预选队员到这里。</p>
+            <p className="mp-intro">队员继承子对话内容、用自己的模型做，只能控制自己的任务。超级智能体打法：四人各开三智能体并行，结论汇总队长裁决；头像右击可预选队员。</p>
             <div className="mp-field">
               <label>选要分配的对话（按层级）</label>
               {renderAssignTree()}

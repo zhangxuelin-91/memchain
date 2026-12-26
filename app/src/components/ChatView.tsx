@@ -677,6 +677,49 @@ export interface ChatViewProps {
   tts?: { enabled: boolean; voice: string; rate: number; pitch: number };
 }
 
+/** 思索/工具流程面板（0.4.95）：实时秒数+逐条事件，
+ *  生成中展开、完成折叠成一行耗时（点开回看） */
+function TracePanel({ trace, live }: {
+  trace: NonNullable<Message['trace']>; live: boolean;
+}) {
+  const [, setTick] = useState(0);
+  const [open, setOpen] = useState(false);
+  useEffect(() => {
+    if (!live) return;
+    const t = window.setInterval(() => setTick((x) => x + 1), 500);
+    return () => window.clearInterval(t);
+  }, [live]);
+  const secs = Math.max(0, Math.round(
+    ((trace.endedAt ?? Date.now()) - trace.startedAt) / 1000));
+  const toolCount = trace.events.filter((e) => e.kind === 'tool-start').length;
+  const last = trace.events[trace.events.length - 1];
+  const show = live || open;
+  return (
+    <div className={`trace-panel${live ? ' live' : ''}`}>
+      <button type="button" className="trace-head"
+        onClick={() => setOpen((o) => !o)}
+        title={show ? '收起流程' : '展开流程'}>
+        <span className="trace-dot" aria-hidden="true" />
+        {live
+          ? `正在深度思索 ${secs} 秒${toolCount ? ` · 已调用工具 ${toolCount} 次` : ''}${last ? ` · ${last.text.slice(0, 60)}` : ''}`
+          : `思索 ${secs} 秒${toolCount ? ` · 工具 ${toolCount} 次` : ''} · ${show ? '收起' : '展开'}流程`}
+      </button>
+      {show && (
+        <div className="trace-events">
+          {trace.events.map((e, i) => (
+            <div key={i} className={`trace-ev k-${e.kind}`}>
+              <span className="trace-t">
+                {Math.max(0, Math.round((e.at - trace.startedAt) / 1000))}s
+              </span>
+              <span>{e.text}</span>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
 export default function ChatView({ messages, sessionId = null, sessionTitle = '当前对话', consoleOpen = false, favoriteKeys, onToggleFavorite, onFavoriteMany, onEditAssistant, jumpRequest, busy, ctx, typing = false, onMessageAction, onAsk, onQuote, onQuoteMany, onExplain, onSaveMemory, onNotice, onExportDocument, tts }: ChatViewProps) {
   const pct = (v: number) => `${Math.max(0, Math.min(1, v)) * 100}%`;
   // SLC 光束 Portal 到 body 固定层（0.4.24）：光束向左拖尾伸出
@@ -1137,6 +1180,10 @@ export default function ChatView({ messages, sessionId = null, sessionTitle = '�
                     && <span className="msg-edit-mark" title="这条回复已被你修正，后续上下文以修正版为准">已修正</span>}
                 </div>
               )}
+              {m.role === 'assistant' && m.trace && (
+                <TracePanel trace={m.trace}
+                  live={!!typing && i === messages.length - 1 && !m.trace.endedAt} />
+              )}
               {m.text
                 ? (() => {
                     // 已答判定：后续用户消息有答案行 = 已答（回填
@@ -1165,7 +1212,7 @@ export default function ChatView({ messages, sessionId = null, sessionTitle = '�
                         onAsk={m.role === 'assistant' ? onAsk : undefined} />
                     );
                   })()
-                : <div className="typing"><i /><i /><i /></div>}
+                : m.trace ? null : <div className="typing"><i /><i /><i /></div>}
               {m.role === 'assistant' && m.usage && (
                 <div className="msg-usage" title={m.usage.estimated
                   ? '模型没返回 usage，本地估算（中文约1.6字/token）'

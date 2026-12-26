@@ -388,6 +388,12 @@ export function toProvider(row: Row): Provider {
 }
 
 /** 提供商 → Composer 模型选项；id 即 /api/chat 的 slot「providerId / model」 */
+/** 视觉模型识别（modlens 思路：纯文本模型给图片装眼睛——
+ *  优先把图片轮路由到已配置的视觉模型；认不出不猜） */
+export function isVisionModel(model: string): boolean {
+  const m = model.toLowerCase();
+  return /(vision|vl[-_]?\d|qwen.*vl|glm-4v|gpt-4o|gpt-4\.1|gpt-5|claude|gemini|doubao.*(vision|seed)|kimi|moonshot|step-1v|yi-vision|llava|minicpm-v|internvl|pixtral|llama.*vision|grok)/.test(m);
+}
 export function modelsOf(providers: Provider[]): ModelOption[] {
   return providers.flatMap((p) =>
     p.models.map((m) => ({
@@ -713,9 +719,14 @@ function deltaText(v: unknown): string {
   return '';
 }
 
+export interface ChatTraceEvent {
+  kind: 'thinking' | 'tool-start' | 'tool-done' | 'tool-error' | 'reasoning' | 'info';
+  text: string; at: number;
+}
 export function createChatSseParser(
   onDelta: (delta: string, full: string) => void,
   onUsage?: (u: ChatUsage) => void,
+  onEvent?: (e: ChatTraceEvent) => void,
 ): ChatSseParser {
   let buf = '';
   let full = '';
@@ -745,9 +756,34 @@ export function createChatSseParser(
       fail(hintOf(j) || '模型调用失败（上游返回错误）',
         typeof j.status === 'number' ? j.status : 502);
     }
+    // 0.4.95 core 进度/工具事件（memchain_event 帧）
+    const me = j.memchain_event as Record<string, unknown> | undefined;
+    if (me && onEvent) {
+      const now = Date.now();
+      if (me.event === 'progress') {
+        onEvent({ kind: 'thinking', text: String(me.text ?? '思索中'), at: now });
+      } else if (me.event === 'tool') {
+        const name = String(me.name ?? '工具');
+        if (me.phase === 'start') {
+          onEvent({ kind: 'tool-start', at: now,
+            text: `调用 ${name}${me.args ? ` · ${String(me.args).slice(0, 160)}` : ''}` });
+        } else {
+          onEvent({ kind: me.phase === 'error' ? 'tool-error' : 'tool-done', at: now,
+            text: `${name} ${me.phase === 'error' ? '出错' : '完成'}${me.result ? ` · ${String(me.result).replace(/\s+/g, ' ').slice(0, 200)}` : ''}` });
+        }
+      }
+      return;
+    }
     const choices = j.choices as
-      | { delta?: { content?: unknown }; message?: { content?: unknown } }[]
+      | { delta?: { content?: unknown; reasoning_content?: unknown };
+          message?: { content?: unknown } }[]
       | undefined;
+    // 思考流（reasoning_content）进流程面板，不混正文——
+    // 旧版直接丢弃，用户只看到三点干等
+    const rc = choices?.[0]?.delta?.reasoning_content;
+    if (typeof rc === 'string' && rc && onEvent) {
+      onEvent({ kind: 'reasoning', text: rc, at: Date.now() });
+    }
     emit(deltaText(choices?.[0]?.delta?.content)
       || deltaText(choices?.[0]?.message?.content));
     const u = parseUsage(j.usage);
@@ -820,6 +856,8 @@ export async function chatStream(args: {
   onDelta: (delta: string, full: string) => void;
   /** 模型 usage 真值回调（末帧到达）；没回调=上游没给，界面估算标注 */
   onUsage?: (u: ChatUsage) => void;
+  /** 思索/工具流程事件（0.4.95 实时面板） */
+  onEvent?: (e: ChatTraceEvent) => void;
   signal?: AbortSignal;
 }): Promise<string> {
   let r: Response;
@@ -887,7 +925,7 @@ export async function chatStream(args: {
 
   const reader = r.body.getReader();
   const dec = new TextDecoder();
-  const parser = createChatSseParser(args.onDelta, args.onUsage);
+  const parser = createChatSseParser(args.onDelta, args.onUsage, args.onEvent);
   try {
     for (;;) {
       const { done, value } = await reader.read();
@@ -1720,17 +1758,34 @@ export interface TeamRelayIncoming {
   id: string; roomCode: string; captainName: string;
   providerName: string; model: string;
   status: 'pending' | 'accepted' | 'revoked' | 'declined';
-  at: number;
+  at: number; kind?: 'relay' | 'super'; memberName?: string;
+  sessionId?: string; sessionTitle?: string;
+}
+export interface SuperAgentRequest {
+  id: string; roomCode: string; captainName: string;
+  sessionId: string; sessionTitle: string;
+  status: 'pending' | 'accepted' | 'declined'; at: number;
+}
+export interface SuperAgentOutgoing {
+  id: string; roomCode: string; memberId: string;
+  memberName: string; sessionId: string; sessionTitle: string;
+  status: 'pending' | 'accepted' | 'declined' | 'failed';
+  model: string; at: number;
 }
 export interface TeamRelayState {
   grants: TeamRelayGrant[]; incoming: TeamRelayIncoming[];
+  superRequests: SuperAgentRequest[];
+  superOutgoing: SuperAgentOutgoing[];
 }
+export const TEAM_SUPER_SLOT_PREFIX = 'team-super / ';
 export async function teamModelRelayState(): Promise<TeamRelayState> {
   const d = await api<TeamRelayState>('/api/team/model-relay-state',
     { timeoutMs: 8_000 });
   return {
     grants: Array.isArray(d.grants) ? d.grants : [],
     incoming: Array.isArray(d.incoming) ? d.incoming : [],
+    superRequests: Array.isArray(d.superRequests) ? d.superRequests : [],
+    superOutgoing: Array.isArray(d.superOutgoing) ? d.superOutgoing : [],
   };
 }
 export async function teamModelRelayGrantSend(args: {
@@ -1755,6 +1810,29 @@ export async function teamModelRelayOfferDecide(args: {
   id: string; accept: boolean;
 }): Promise<{ status: string; incoming: TeamRelayIncoming }> {
   return post('/api/team/model-relay-offer-decide', args, 15_000);
+}
+// 超级智能体（0.4.94）：右击对话申请用队员模型，队员弹窗
+// 同意后模型进队长模型列表，经队员机中转密钥不出队员机
+export async function teamSuperAgentRequestSend(args: {
+  roomCode: string; memberId: string; memberName: string;
+  toUrl: string; captainUrl: string; captainName: string;
+  sessionId: string; sessionTitle: string;
+}): Promise<SuperAgentOutgoing> {
+  const d = await post<{ request: SuperAgentOutgoing }>(
+    '/api/team/super-agent-request-send', {
+      ...args, toUrl: mustCaptainUrl(args.toUrl),
+      captainUrl: mustCaptainUrl(args.captainUrl),
+    }, 15_000);
+  return d.request;
+}
+export async function teamSuperAgentDecide(args: {
+  id: string; accept: boolean; providerId?: string;
+  providerName?: string; model?: string; memberUrl?: string;
+}): Promise<{ status: string; model?: string }> {
+  return post('/api/team/super-agent-decide', {
+    ...args,
+    ...(args.memberUrl ? { memberUrl: mustCaptainUrl(args.memberUrl) } : {}),
+  }, 15_000);
 }
 
 /** 好友探活：经本机 core 探对方忆链 sidecar（不走错码 pull，

@@ -4,6 +4,9 @@ export interface Message {
   role: 'user' | 'assistant'; text: string; meta?: string;
   /** 本条 token 用量（0.4.60）：模型 usage 真值或本地估算（estimated 标注） */
   usage?: { prompt: number; reply: number; total: number; estimated: boolean };
+  /** 思索/工具流程（0.4.95）：实时计时+事件流，本地展示 */
+  trace?: { startedAt: number; endedAt?: number;
+    events: { kind: string; text: string; at: number }[] };
   /** sidecar messages.created（毫秒），本地乐观插入时为 Date.now() */
   created?: number;
 }

@@ -1,8 +1,8 @@
 {
-  "version": "0.4.92",
-  "packageUrl": "package-0.4.92.json",
-  "sha256": "3072550aa6248a306258f40ed2c2b7b5aca0a52688c38d876727077a690808a0",
-  "notes": "知识扩充检索加速四机协同附件任意多智能体执行",
+  "version": "0.4.96",
+  "packageUrl": "package-0.4.96.json",
+  "sha256": "6d9cc9a263bda799153a7cb702501212a469b737496a9ef5a53aebd8f54eb9b9",
+  "notes": "read_image视觉证据+图片分片修复+思索流程",
   "installer": {
     "version": "0.4.63",
     "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.4.63/MemChain_0.4.63_x64-setup.exe",

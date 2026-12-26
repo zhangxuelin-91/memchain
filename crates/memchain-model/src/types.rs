@@ -28,6 +28,11 @@ pub struct ChatMessage {
     pub tool_calls: Vec<ToolCallWire>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
+    /// 图片分片（data URL 或 http URL）：非空时 build_chat_body
+    /// 把 content 拼成多模态 part 数组。0.4.96 前图片分片在
+    /// core 解析层被剥掉，视觉模型也看不到图。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub image_urls: Vec<String>,
 }
 
 /// tool_calls 的线格式（OpenAI：{id,type:"function",
@@ -68,6 +73,7 @@ impl ChatMessage {
             content: content.into(),
             tool_calls: Vec::new(),
             tool_call_id: None,
+            image_urls: Vec::new(),
         }
     }
     /// assistant 报工具调用的消息（回注下一轮时原样带上，
@@ -78,6 +84,7 @@ impl ChatMessage {
             content: content.into(),
             tool_calls: calls.iter().map(ToolCallWire::from).collect(),
             tool_call_id: None,
+            image_urls: Vec::new(),
         }
     }
     /// 工具执行结果消息（role=tool，tool_call_id 对应调用）。
@@ -87,6 +94,7 @@ impl ChatMessage {
             content: content.into(),
             tool_calls: Vec::new(),
             tool_call_id: Some(tool_call_id.into()),
+            image_urls: Vec::new(),
         }
     }
     pub fn system(content: impl Into<String>) -> Self {
@@ -183,6 +191,22 @@ pub fn build_chat_body(
         "messages": messages,
         "stream": stream,
     });
+    // 多模态：带图消息 content 改 part 数组（text+image_url）
+    if let Some(arr) = body["messages"].as_array_mut() {
+        for (i, m) in messages.iter().enumerate() {
+            if !m.image_urls.is_empty() {
+                let mut parts = Vec::new();
+                if !m.content.is_empty() {
+                    parts.push(json!({"type":"text","text":m.content}));
+                }
+                for u in &m.image_urls {
+                    parts.push(json!({"type":"image_url","image_url":{"url":u}}));
+                }
+                arr[i]["content"] = Value::Array(parts);
+                if let Some(o) = arr[i].as_object_mut() { o.remove("image_urls"); }
+            }
+        }
+    }
     if let Some(t) = opts.temperature {
         body["temperature"] = json!(t);
     }

@@ -2549,7 +2549,16 @@ fn parse_chat_messages(b: &Json) -> Vec<ChatMessage> {
                     Some(v) if truthy(v) => js_string(v),
                     _ => String::new(),
                 };
-                ChatMessage::new(role, content)
+                let mut msg = ChatMessage::new(role, content);
+                if let Some(Json::Arr(parts)) = m.get("content") {
+                    msg.image_urls = parts.iter()
+                        .filter_map(|p| p.get("image_url")
+                            .and_then(|x| x.get("url"))
+                            .and_then(|u| u.as_str())
+                            .map(|u| u.to_string()))
+                        .collect();
+                }
+                msg
             })
             .collect(),
         _ => Vec::new(),
@@ -3223,8 +3232,22 @@ pub(crate) fn handle_chat_send(req: &Json, emit: &mut dyn FnMut(Json)) -> Json {
     let mut effective_scope: Option<memchain_skills::EffectiveScope> = None;
     let mut mcp_configs: Vec<memchain_skills::McpServerConfig> = Vec::new();
     let mut chat_perm_mode = String::from("workspace");
+    // 视觉引擎候选（read_image 多源 failover）：已配置
+    // 提供商中的视觉模型，with_store 内算好带出
+    let mut vision_candidates: Vec<(String, String, String)> = Vec::new();
     let prepared = with_store(req, |store| {
         chat_perm_mode = perm_mode(store);
+        if let Ok(providers) = store.list_providers() {
+            for p in providers {
+                let models: Vec<String> = serde_json::from_str(&p.models)
+                    .unwrap_or_default();
+                for m in models {
+                    if is_vision_model_name(&m) {
+                        vision_candidates.push((p.id.clone(), p.base_url.clone(), m));
+                    }
+                }
+            }
+        }
         // 作用域注入排在记忆注入之前（开关决定本会话能用什么）。
         // 后端强制执行：生效名单 = 请求自报名单 ∩ 最近已记录
         // 祖先上限（只缩不扩），越界剔除并在注入里明说；
@@ -3518,7 +3541,7 @@ pub(crate) fn handle_chat_send(req: &Json, emit: &mut dyn FnMut(Json)) -> Json {
         };
         if let Some(sb) = &sandbox {
             messages.insert(0, ChatMessage::new("system", format!(
-                "【本机工具】你运行在用户电脑上，可用 list_dir/read_file/write_file/run_command/http_request/env_check/extract_archive 真读本机文件、管理电脑、访问授权目标。【CTF 工作流】先 recon 摸清目标/附件，再分类 web/crypto/pwn/reverse/forensics/misc，写脚本验证假设，证据优先、绝不编造 flag，拿到后按题目 flag 格式校验并给出复现步骤。先 env_check 看工具清单，优先用专用工具（Web:nmap/ffuf/sqlmap，二进制:file/checksec/strings/readelf/gdb/pwntools，逆向:ghidra/r2/jadx/apktool，取证:binwalk/exiftool/tshark/foremost，密码:hashcat/john）不要手搓解析器/扫描器；工具缺失明示安装命令、经用户同意可 run_command 安装，装不上才脚本兜底并说明，不假装可用。只打比赛/授权目标，不要声称读不了本机文件。工作区：{}；当前权限档：{}（view 仅可查看、workspace 限工作区内修改、full 完全权限），越界会被拒绝并回错误，按错误调整或请用户切权限档。用户上传的附件：【附件：】块内已含正文；【图片附件：…· 路径】的路径可用 read_file/list_dir 核对；【附件：…· attachments/路径】是任意文件附件（zip 等），已落工作区，压缩包先 extract_archive 解压再读，普通文件用 read_file/run_command 处理，不要声称读不了附件。需要文件内容时先调用工具再回答。",
+                "【本机工具】你运行在用户电脑上，可用 list_dir/read_file/write_file/run_command/http_request/env_check/extract_archive/read_image 真读本机文件、管理电脑、访问授权目标；图片/截图用 read_image 转结构化证据再推理，不要声称看不了图。【CTF 工作流】先 recon 摸清目标/附件，再分类 web/crypto/pwn/reverse/forensics/misc，写脚本验证假设，证据优先、绝不编造 flag，拿到后按题目 flag 格式校验并给出复现步骤。先 env_check 看工具清单，优先用专用工具（Web:nmap/ffuf/sqlmap，二进制:file/checksec/strings/readelf/gdb/pwntools，逆向:ghidra/r2/jadx/apktool，取证:binwalk/exiftool/tshark/foremost，密码:hashcat/john）不要手搓解析器/扫描器；工具缺失明示安装命令、经用户同意可 run_command 安装，装不上才脚本兜底并说明，不假装可用。只打比赛/授权目标，不要声称读不了本机文件。工作区：{}；当前权限档：{}（view 仅可查看、workspace 限工作区内修改、full 完全权限），越界会被拒绝并回错误，按错误调整或请用户切权限档。用户上传的附件：【附件：】块内已含正文；【图片附件：…· 路径】的路径可用 read_file/list_dir 核对；【附件：…· attachments/路径】是任意文件附件（zip 等），已落工作区，压缩包先 extract_archive 解压再读，普通文件用 read_file/run_command 处理，不要声称读不了附件。需要文件内容时先调用工具再回答。",
                 strip_verbatim_str(&ctx.workspace), chat_perm_mode)));
             let mut tools = builtin_tools();
             if let Some(r) = &registry {
@@ -3530,6 +3553,15 @@ pub(crate) fn handle_chat_send(req: &Json, emit: &mut dyn FnMut(Json)) -> Json {
             // 长结果摘要+落文件（summarize_tool_result）
             let mut seen_results: HashSet<u64> = HashSet::new();
             for _round in 0..30 {
+                // 0.4.95 详细流程：每轮先发进度事件，前端实时
+                // 显示思索秒数+第几轮，不再等整轮结束才蹦字
+                emit(Json::Obj(vec![
+                    ("ok".into(), Json::Bool(true)),
+                    ("event".into(), s("progress")),
+                    ("phase".into(), s("thinking")),
+                    ("round".into(), Json::Num((_round + 1).to_string())),
+                    ("text".into(), s(format!("第 {} 轮 · 模型思索中", _round + 1))),
+                ]));
                 let completion = match client.chat_complete_with_tools(
                     &model, &messages, &opts, &tools,
                 ) {
@@ -3575,22 +3607,37 @@ pub(crate) fn handle_chat_send(req: &Json, emit: &mut dyn FnMut(Json)) -> Json {
                 messages.push(ChatMessage::assistant_tool_calls(
                     completion.text.clone(), &calls));
                 for call in &calls {
+                    // 0.4.95 工具事件流：调用什么+参数摘要先发，
+                    // 执行完再发结果摘要，前端逐条实时上屏
+                    let arg_sum: String = call.arguments.chars().take(240).collect();
                     emit(Json::Obj(vec![
                         ("ok".into(), Json::Bool(true)),
-                        ("event".into(), s("delta")),
-                        ("content".into(), s("")),
-                        ("reasoningContent".into(),
-                            s(format!("正在调用工具 {}…\n", call.name))),
+                        ("event".into(), s("tool")),
+                        ("phase".into(), s("start")),
+                        ("name".into(), s(call.name.clone())),
+                        ("args".into(), s(arg_sum)),
+                        ("round".into(), Json::Num((_round + 1).to_string())),
                     ]));
                     executed_any = true;
                     let (text, is_error) = if is_builtin_tool(&call.name) {
-                        execute_builtin_tool(sb, &call.name, &call.arguments)
+                        execute_builtin_tool_v(sb, &call.name, &call.arguments,
+                            Some(&VisionCtx { cred_path: ctx.cred_path.clone(),
+                                candidates: vision_candidates.clone() }))
                     } else if let Some(r) = registry.as_mut() {
                         let o = r.execute(&call.name, &call.arguments);
                         (o.text, o.is_error)
                     } else {
                         (format!("工具「{}」不在本轮工具列表内，未执行", call.name), true)
                     };
+                    let res_sum: String = text.chars().take(300).collect();
+                    emit(Json::Obj(vec![
+                        ("ok".into(), Json::Bool(true)),
+                        ("event".into(), s("tool")),
+                        ("phase".into(), s(if is_error { "error" } else { "done" })),
+                        ("name".into(), s(call.name.clone())),
+                        ("result".into(), s(res_sum)),
+                        ("round".into(), Json::Num((_round + 1).to_string())),
+                    ]));
                     let text = summarize_tool_result(sb, &call.name, text, &mut seen_results);
                     messages.push(ChatMessage::tool_result(call.id.clone(),
                         if is_error { format!("工具执行出错：{text}") } else { text }));
@@ -3662,7 +3709,7 @@ pub(crate) fn handle_chat_send(req: &Json, emit: &mut dyn FnMut(Json)) -> Json {
 /// CTF 解题方法论注入块（playbook 提炼）：0.4.91 起无手动
 /// 开关，题目相关自动判定命中才注入。工作流、工具优先、
 /// 证据校验、速度/token 纪律、多智能体与局域网协同口径。
-const CTF_METHOD_BLOCK: &str = "【CTF 解题方法论·自动注入】只打比赛/授权目标，唯一目标是最短回路拿到并验证 flag，不做漂亮工程。60秒分诊：Web先看响应原文/头/注释/JS/robots/OpenAPI/源码泄露(.phps,/source,备份)，入口不止登录框，注册/找回/排序/导出/上传/回调/JSON键/Cookie/JWT/序列化token都查；Pwn先file/checksec/strings/协议，记canary/PIE/libc/seccomp/对齐/输出通道；Reverse先找壳/overlay/VM，盯输入/校验/成功分支/常量表，不先读全逻辑；Misc先找承载数据的结构信道(文件尾/QR/嵌套包/EXIF/PDF结构/协议流量)，一次只验一个信道。证据账本四栏随做随写：已确认事实(带状态码/长度/哈希/偏移/输出)、已否定假设及原因、下一步最小实验(只改一个变量)、时间盒(单路10-15分钟无新信号换入口→数据源→验证方式→利用原语)。五硬规矩：先做oracle能区分成败再扩大(布尔/时间/长度/截图字节基线)；先局部后全局不一次塞满payload；先验flag来源再提交(环境变量/flag文件/题面可能是诱饵，中间口令与候选flag分开记)；先记录PID/端口/路径再清理，实例重建先读/proc/1/cmdline与启动脚本；报错先确认是谁返回的。过滤是字符串逃逸靠语义：分清过滤层(字符还是语义、哪一层解码)，试等价构造(注释符/Tab/拼接/变量子串/编码/多参数拼回)。本地通远端断先查环境差异：libc/loader、栈对齐(win+5)、seccomp(execve不通转ORW)、TLS/SNI、输入换行、连接生命周期、stdout是否关闭。算法题逐字节对齐变换(截断/模运算/字节序/填充)，不把标准算法当题目算法，先用原程序做输入输出oracle。工具优先：env_check先行，缺失明示安装命令；最小脚本验证，失败改一处。速度/token：少废话直给结论与下一步，长输出摘要落文件后grep/head定向取，不重复同命令。协同：多智能体主裁决副挑错并行试假设；局域网组队共享已确认事实/已排除假设/flag证据简短结论。举一反三：认原语不认题型，卡住时把问题抽象成原语（谁信任谁、哪层解析不一致、状态哪里非原子）跨类找同构打法，改一个约束（保护开关、过滤、oracle 有无）重推备用路线，弱原语两两组合成链，工具按侦察→验证→求解→利用分段串联。交付：证据链入口→原语→执行/泄露→flag来源→字符串，独立路径二次验证，去空白核格式；拿不到报事实与卡点，绝不编flag。";
+const CTF_METHOD_BLOCK: &str = "【CTF 解题方法论·自动注入】只打比赛/授权目标，唯一目标是最短回路拿到并验证 flag，不做漂亮工程。60秒分诊：Web先看响应原文/头/注释/JS/robots/OpenAPI/源码泄露(.phps,/source,备份)，入口不止登录框，注册/找回/排序/导出/上传/回调/JSON键/Cookie/JWT/序列化token都查；Pwn先file/checksec/strings/协议，记canary/PIE/libc/seccomp/对齐/输出通道；Reverse先找壳/overlay/VM，盯输入/校验/成功分支/常量表，不先读全逻辑；Misc先找承载数据的结构信道(文件尾/QR/嵌套包/EXIF/PDF结构/协议流量)，一次只验一个信道。证据账本四栏随做随写：已确认事实(带状态码/长度/哈希/偏移/输出)、已否定假设及原因、下一步最小实验(只改一个变量)、时间盒(单路10-15分钟无新信号换入口→数据源→验证方式→利用原语)。五硬规矩：先做oracle能区分成败再扩大(布尔/时间/长度/截图字节基线)；先局部后全局不一次塞满payload；先验flag来源再提交(环境变量/flag文件/题面可能是诱饵，中间口令与候选flag分开记)；先记录PID/端口/路径再清理，实例重建先读/proc/1/cmdline与启动脚本；报错先确认是谁返回的。过滤是字符串逃逸靠语义：分清过滤层(字符还是语义、哪一层解码)，试等价构造(注释符/Tab/拼接/变量子串/编码/多参数拼回)。本地通远端断先查环境差异：libc/loader、栈对齐(win+5)、seccomp(execve不通转ORW)、TLS/SNI、输入换行、连接生命周期、stdout是否关闭。算法题逐字节对齐变换(截断/模运算/字节序/填充)，不把标准算法当题目算法，先用原程序做输入输出oracle。工具优先：env_check先行，缺失明示安装命令；最小脚本验证，失败改一处。速度/token：少废话直给结论与下一步，长输出摘要落文件后grep/head定向取，不重复同命令。协同·超级智能体：主动组合知识库+Skill+工具创新方案，先按题目分析列2-3条候选路线按命中率/成本选最佳，不等用户指挥；组队四人各开三智能体并行（共12路），队长按题拆分、队员各自三路并行试不同假设，工具调用能并行就并行（独立探针/脚本/检索同批发出，不串行等），结论汇总队长裁决，共享已确认事实/已排除假设/flag证据简短结论，避免四人重复同一路。举一反三：认原语不认题型，卡住时把问题抽象成原语（谁信任谁、哪层解析不一致、状态哪里非原子）跨类找同构打法，改一个约束（保护开关、过滤、oracle 有无）重推备用路线，弱原语两两组合成链，工具按侦察→验证→求解→利用分段串联。交付：证据链入口→原语→执行/泄露→flag来源→字符串，独立路径二次验证，去空白核格式；拿不到报事实与卡点，绝不编flag。";
 
 /// 0.4.89 工具结果 token 效率：重复结果只回注一次；
 /// 超过 8000 字的结果全文落工作区 .memchain/tool-outputs/，
@@ -3721,6 +3768,10 @@ fn builtin_tools() -> Vec<serde_json::Value> {
             vec!["url"]),
         f("env_check", "自检本机 CTF 工具/环境清单（通用/Web/Pwn二进制/Reverse/Crypto/Forensics/网络/Python库分组），缺失逐个给安装命令；做 CTF/二进制分析/取证前先调它，优先用清单里的专用工具，不要手搓解析器",
             serde_json::json!({}), vec![]),
+        f("read_image", "分析本机图片（截图/题目图/附件图片路径）：内置视觉引擎转结构化证据（文字转录/布局/实体关系/关键数值），纯文本模型靠它看图；多视觉源自动 failover，无视觉模型时返回配置指引",
+            serde_json::json!({"path":{"type":"string","description":"图片路径（附件 savedPath 或工作区相对路径）"},
+                "question":{"type":"string","description":"想问图片什么，可选"}}),
+            vec!["path"]),
         f("extract_archive", "解压压缩包附件（zip/tar/tar.gz/tgz/gz）到工作区目录，返回解出文件清单；附件 savedPath 是压缩包时先用它解压再读内容，按权限档把关（view 拒绝）",
             serde_json::json!({"path":{"type":"string","description":"压缩包路径（附件 savedPath 或工作区相对路径）"},
                 "dest":{"type":"string","description":"解压目标目录，可选，缺省 attachments/extracted/<包名>"}}),
@@ -3729,13 +3780,79 @@ fn builtin_tools() -> Vec<serde_json::Value> {
 }
 
 fn is_builtin_tool(name: &str) -> bool {
-    matches!(name, "list_dir" | "read_file" | "write_file" | "run_command" | "http_request" | "env_check" | "extract_archive")
+    matches!(name, "list_dir" | "read_file" | "write_file" | "run_command" | "http_request" | "env_check" | "extract_archive" | "read_image")
+}
+
+/// 视觉引擎候选（modlens 思路内置版）：已配置提供商里
+/// 的视觉模型，多源 failover；密钥只在本机拼客户端用。
+pub(crate) struct VisionCtx {
+    pub cred_path: String,
+    /// (provider_id, base_url, model)
+    pub candidates: Vec<(String, String, String)>,
+}
+fn is_vision_model_name(m: &str) -> bool {
+    let m = m.to_lowercase();
+    ["vision","qwen2-vl","qwen2.5-vl","qwen-vl","glm-4v","gpt-4o","gpt-4.1",
+     "gpt-5","claude","gemini","doubao-seed","kimi","moonshot","step-1v",
+     "llava","minicpm-v","internvl","pixtral","grok","vl-"]
+        .iter().any(|k| m.contains(k)) || m.contains("-vl")
+}
+fn read_image_tool(sb: &Sandbox, vision: Option<&VisionCtx>,
+                   path: &str, question: &str) -> (String, bool) {
+    let Some(v) = vision.filter(|v| !v.candidates.is_empty()) else {
+        return ("无可用视觉模型：到设置 → 模型添加视觉模型（如 Qwen-VL/GLM-4V/GPT-4o/Gemini/Claude），或插件页装 modlens 并配视觉 Key 后重试；不要假装已看图。".into(), true);
+    };
+    let head = match sb.read_head(Path::new(path), 8_000_000) {
+        Ok(h) => h, Err(e) => return (format!("读图片失败：{e}"), true),
+    };
+    if head.truncated {
+        return ("图片超过 8MB，请压缩/裁剪后重试".into(), true);
+    }
+    let mime = match Path::new(path).extension()
+        .and_then(|e| e.to_str()).unwrap_or("").to_lowercase().as_str() {
+        "jpg" | "jpeg" => "image/jpeg", "webp" => "image/webp",
+        "gif" => "image/gif", "bmp" => "image/bmp", _ => "image/png",
+    };
+    use base64::Engine;
+    let data_url = format!("data:{mime};base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(&head.bytes));
+    let prompt = format!(
+        "把这张图片转成结构化证据，供纯文本模型推理：1)全部文字逐字转录；2)布局/区域划分；3)实体与关系（谁指向谁、数值、状态、报错原文）；4)不确定处标注。{}",
+        if question.is_empty() { String::new() }
+        else { format!("重点回答：{question}") });
+    let mut msg = ChatMessage::user(prompt);
+    msg.image_urls = vec![data_url];
+    let mut errs = Vec::new();
+    for (pid, base, model) in &v.candidates {
+        let key = provider_key(&v.cred_path, pid);
+        let cfg = ProviderConfig::new(pid.clone(), base.clone(),
+            if key.is_empty() { None } else { Some(key) });
+        let client = match OpenAiClient::new(&cfg) {
+            Ok(c) => c, Err(e) => { errs.push(format!("{pid}/{model}: {e}")); continue; }
+        };
+        match client.chat_complete(model, &[msg.clone()], &ChatOptions::default()) {
+            Ok(c) if !c.text.trim().is_empty() =>
+                return (format!("【视觉证据 · {pid}/{model}】\n{}", c.text), false),
+            Ok(_) => errs.push(format!("{pid}/{model}: 空回复")),
+            Err(e) => errs.push(format!("{pid}/{model}: {e}")),
+        }
+    }
+    (format!("视觉引擎全部失败（{}），检查视觉模型配置/Key 后重试，不要假装已看图。",
+        errs.join("；")), true)
 }
 
 fn execute_builtin_tool(
     sb: &Sandbox,
     name: &str,
     arguments_json: &str,
+) -> (String, bool) {
+    execute_builtin_tool_v(sb, name, arguments_json, None)
+}
+fn execute_builtin_tool_v(
+    sb: &Sandbox,
+    name: &str,
+    arguments_json: &str,
+    vision: Option<&VisionCtx>,
 ) -> (String, bool) {
     let args: serde_json::Value = if arguments_json.trim().is_empty() {
         serde_json::json!({})
@@ -3754,6 +3871,7 @@ fn execute_builtin_tool(
         s
     };
     match name {
+        "read_image" => read_image_tool(sb, vision, &get("path"), &get("question")),
         "list_dir" => {
             let path = get("path");
             match sb.list_dir(if path.is_empty() { None } else { Some(Path::new(&path)) }) {

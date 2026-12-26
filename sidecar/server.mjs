@@ -133,7 +133,12 @@ function isLanAllowedRequest(method, path) {
     || (method === 'POST' && path === '/api/team/model-relay-accept')
     || (method === 'POST' && path === '/api/team/model-relay-decline')
     || (method === 'POST' && path === '/api/team/model-relay-revoke-notice')
-    || (method === 'POST' && path === '/api/team/model-relay-chat');
+    || (method === 'POST' && path === '/api/team/model-relay-chat')
+    // 超级智能体（0.4.96）：队长申请用队员模型，队员弹窗
+    // 同意后授权回队长机，调用经队员机中转密钥不出队员机
+    || (method === 'POST' && path === '/api/team/super-agent-request')
+    || (method === 'POST' && path === '/api/team/super-agent-grant')
+    || (method === 'POST' && path === '/api/team/super-agent-decline');
 }
 // [lan:end]
 const here = dunce(dirname(fileURLToPath(import.meta.url)));
@@ -143,7 +148,7 @@ const dataDir = resolve(dunce(process.env.MEMCHAIN_DATA_DIR) || join(here, '..',
 const dbPath = join(dataDir, 'memchain.db');
 const credPath = join(dataDir, 'credentials.json');
 const port = +(process.env.MEMCHAIN_PORT || 17890);
-const VERSION = '0.4.92';
+const VERSION = '0.4.96';
 // 默认工作区：壳传 MEMCHAIN_WORKSPACE=AppData/workspace 并预创建；
 // 无壳直跑时回退应用根 workspace。目录建不出来（被同名文件占、权限、
 // 只读安装目录）时退到数据目录下 workspace 再退用户目录，宁可换个
@@ -181,6 +186,7 @@ function json(res, code, obj) {
   } catch { /* 前端已断连，响应无处可送 */ }
 }
 async function bodyJson(req, maxChars = 3e7) {
+  if (req.__bodyCache !== undefined) return req.__bodyCache;
   const chunks = []; let bytes = 0;
   for await (const c of req) {
     chunks.push(c); bytes += c.length;
@@ -191,7 +197,7 @@ async function bodyJson(req, maxChars = 3e7) {
     }
   }
   const b = Buffer.concat(chunks).toString('utf8');
-  if(!b) return {}; try { return JSON.parse(b); } catch { const e=new Error('请求内容格式不对，请刷新界面后重试'); e.status=400; throw e; }
+  if(!b) return (req.__bodyCache = {}); try { return (req.__bodyCache = JSON.parse(b)); } catch { const e=new Error('请求内容格式不对，请刷新界面后重试'); e.status=400; throw e; }
 }
 
 // ---------- Rust 核心（memchain-core）长驻通道 ----------
@@ -974,6 +980,8 @@ function loadRelayState() {
   relayState = {
     grants: arr(raw.grants).filter(g => g && typeof g.id === 'string'),
     incoming: arr(raw.incoming).filter(g => g && typeof g.id === 'string'),
+    superRequests: arr(raw.superRequests).filter(g => g && typeof g.id === 'string'),
+    superOutgoing: arr(raw.superOutgoing).filter(g => g && typeof g.id === 'string'),
   };
   return relayState;
 }
@@ -1005,7 +1013,9 @@ const relayPublicGrant = g => ({
 const relayPublicIncoming = g => ({
   id: g.id, roomCode: g.roomCode, captainName: g.captainName,
   providerName: g.providerName, model: g.model,
-  status: g.status, at: g.at,
+  status: g.status, at: g.at, kind: g.kind || 'relay',
+  memberName: g.memberName || '', sessionId: g.sessionId || '',
+  sessionTitle: g.sessionTitle || '',
 });
 const relayInflight = new Map(); // grantId -> 并发数
 async function relayDeliver(toUrl, path, payload, timeoutMs = 8000) {
@@ -1153,7 +1163,9 @@ async function relayRoute(req, res, path, method, url) {
   if (method === 'GET' && path === '/api/team/model-relay-state' && local) {
     json(res, 200, { ok: true,
       grants: st.grants.map(relayPublicGrant),
-      incoming: st.incoming.map(relayPublicIncoming) });
+      incoming: st.incoming.map(relayPublicIncoming),
+      superRequests: st.superRequests,
+      superOutgoing: st.superOutgoing });
     return true;
   }
   if (method !== 'POST') return false;
@@ -1163,6 +1175,9 @@ async function relayRoute(req, res, path, method, url) {
     '/api/team/model-relay-chat',
     '/api/team/model-relay-grant-send', '/api/team/model-relay-grant-revoke',
     '/api/team/model-relay-offer-decide',
+    '/api/team/super-agent-request', '/api/team/super-agent-grant',
+    '/api/team/super-agent-decline', '/api/team/super-agent-request-send',
+    '/api/team/super-agent-decide',
   ];
   if (!RELAY_PATHS.includes(path)) return false;
   const b = await bodyJson(req, path === '/api/team/model-relay-chat'
@@ -1215,6 +1230,50 @@ async function relayRoute(req, res, path, method, url) {
   }
   if (path === '/api/team/model-relay-chat')
     return relayChatRoute(req, res, b, remoteIp);
+  // ---- 超级智能体局域网收件（0.4.96）----
+  if (path === '/api/team/super-agent-request') {
+    if (!friendRateOk(remoteIp, 'super-request', 10))
+      return json(res, 429, { ok: false, hint: '超级智能体申请太频繁，稍后再试' }), true;
+    const id = relayName(b.id, '');
+    const captainUrl = friendLanUrl(b.captainUrl);
+    if (!id || !captainUrl)
+      return json(res, 400, { ok: false, hint: '超级智能体申请信息不对，已拒绝' }), true;
+    st.superRequests = st.superRequests.filter(r => r.id !== id);
+    st.superRequests.push({
+      id, roomCode: relayName(b.roomCode, ''),
+      captainName: relayName(b.captainName, '队长'), captainUrl,
+      sessionId: relayName(b.sessionId, ''),
+      sessionTitle: relayName(b.sessionTitle, '对话'),
+      status: 'pending', at: Date.now(),
+    });
+    if (st.superRequests.length > 20) st.superRequests.splice(0, st.superRequests.length - 20);
+    saveRelayState();
+    return json(res, 200, { ok: true }), true;
+  }
+  if (path === '/api/team/super-agent-grant') {
+    const id = relayName(b.id, '');
+    const token = String(b.token || '');
+    const hostUrl = friendLanUrl(b.memberUrl);
+    const out = st.superOutgoing.find(r => r.id === id);
+    if (!id || token.length < 32 || !hostUrl || !out)
+      return json(res, 400, { ok: false, hint: '超级智能体授权对不上，已拒绝' }), true;
+    st.incoming = st.incoming.filter(g => g.id !== id);
+    st.incoming.push({
+      id, roomCode: out.roomCode, captainName: out.memberName,
+      captainUrl: hostUrl, providerName: relayName(b.providerName, ''),
+      model: relayName(b.model, ''), token, status: 'accepted',
+      at: Date.now(), kind: 'super', memberName: out.memberName,
+      sessionId: out.sessionId, sessionTitle: out.sessionTitle,
+    });
+    out.status = 'accepted'; out.model = relayName(b.model, '');
+    saveRelayState();
+    return json(res, 200, { ok: true }), true;
+  }
+  if (path === '/api/team/super-agent-decline') {
+    const out = st.superOutgoing.find(r => r.id === relayName(b.id, ''));
+    if (out) { out.status = 'declined'; saveRelayState(); }
+    return json(res, 200, { ok: true, known: !!out }), true;
+  }
   // ---- 本机操作 ----
   if (!local)
     return json(res, 403, { ok: false, hint: '模型分配操作只能在本机进行' }), true;
@@ -1312,16 +1371,81 @@ async function relayRoute(req, res, path, method, url) {
     return json(res, 200, { ok: true, status: hit.status,
       incoming: relayPublicIncoming(hit) }), true;
   }
+  // ---- 超级智能体本机操作（0.4.96）----
+  if (path === '/api/team/super-agent-request-send') {
+    const toUrl = friendLanUrl(b.toUrl);
+    const captainUrl = friendLanUrl(b.captainUrl);
+    if (!toUrl || !captainUrl || !relayName(b.memberId, ''))
+      return json(res, 400, { ok: false,
+        hint: '没认准队员或本机局域网地址：确认同一 WiFi、对方打开忆链后重试' }), true;
+    const id = `super-${Date.now().toString(36)}${randomBytes(4).toString('hex')}`;
+    const out = {
+      id, roomCode: relayName(b.roomCode, ''),
+      memberId: relayName(b.memberId, ''),
+      memberName: relayName(b.memberName, '队员'),
+      sessionId: relayName(b.sessionId, ''),
+      sessionTitle: relayName(b.sessionTitle, '对话'),
+      status: 'pending', model: '', at: Date.now(),
+    };
+    st.superOutgoing.push(out);
+    if (st.superOutgoing.length > 30) st.superOutgoing.splice(0, st.superOutgoing.length - 30);
+    saveRelayState();
+    try {
+      await relayDeliver(toUrl, '/api/team/super-agent-request', {
+        id, roomCode: out.roomCode, captainName: relayName(b.captainName, '队长'),
+        captainUrl, sessionId: out.sessionId, sessionTitle: out.sessionTitle,
+      });
+    } catch (e) { out.status = 'failed'; saveRelayState(); throw e; }
+    return json(res, 200, { ok: true, request: out }), true;
+  }
+  if (path === '/api/team/super-agent-decide') {
+    const hit = st.superRequests.find(r => r.id === b.id);
+    if (!hit)
+      return json(res, 404, { ok: false, hint: '这份超级智能体申请已处理或已过期' }), true;
+    if (!b.accept) {
+      hit.status = 'declined'; saveRelayState();
+      try { await relayDeliver(hit.captainUrl, '/api/team/super-agent-decline', { id: hit.id }, 4000); } catch { /* 本地已拒绝 */ }
+      return json(res, 200, { ok: true, status: 'declined' }), true;
+    }
+    const providerId = relayName(b.providerId, '');
+    const model = relayName(b.model, '');
+    const memberUrl = friendLanUrl(b.memberUrl);
+    if (!providerId || !model || !memberUrl)
+      return json(res, 400, { ok: false, hint: '先选一个你已配置的模型再同意，密钥只留在你电脑' }), true;
+    const token = randomBytes(24).toString('hex');
+    const grant = {
+      id: hit.id, roomCode: hit.roomCode, memberId: 'captain',
+      memberName: hit.captainName, providerId,
+      providerName: relayName(b.providerName, providerId), model,
+      slot: `${providerId} / ${model}`, tokenHash: relayHash(token),
+      toUrl: hit.captainUrl, status: 'accepted', kind: 'super',
+      usage: { calls: 0, prompt: 0, reply: 0, total: 0, lastAt: 0 },
+      createdAt: Date.now(), acceptedAt: Date.now(),
+    };
+    st.grants = st.grants.filter(g => g.id !== hit.id);
+    st.grants.push(grant);
+    hit.status = 'accepted'; saveRelayState();
+    try {
+      await relayDeliver(hit.captainUrl, '/api/team/super-agent-grant', {
+        id: hit.id, token, memberUrl, providerName: grant.providerName, model,
+      });
+    } catch (e) { grant.status = 'revoked'; hit.status = 'pending'; saveRelayState(); throw e; }
+    return json(res, 200, { ok: true, status: 'accepted', model }), true;
+  }
   return false;
 }
 // 队友侧 /api/chat 中转转发：slot「team-relay / 模型名」走
 // 队长机中转，SSE 原样透传；无已接受授权/队长离线明示。
 async function relayMemberChat(req, res, b) {
   const st = loadRelayState();
-  const hit = st.incoming.find(g => g.status === 'accepted');
+  const superId = typeof b.slot === 'string' && b.slot.startsWith('team-super / ')
+    ? b.slot.slice('team-super / '.length).trim() : '';
+  const hit = superId
+    ? st.incoming.find(g => g.id === superId && g.status === 'accepted')
+    : st.incoming.find(g => g.status === 'accepted' && g.kind !== 'super');
   if (!hit)
     return json(res, 403, { ok: false, reason: 'relay_revoked',
-      hint: '队长分配的模型已失效或还没接受：让队长重新分配，或在输入框切回自己的模型' });
+      hint: '这个队员智能体授权已失效或还没同意：重新右击对话组成超级智能体申请，或切回自己的模型' });
   let upstream;
   try {
     upstream = await fetch(`${hit.captainUrl}/api/team/model-relay-chat`, {
@@ -1336,7 +1460,7 @@ async function relayMemberChat(req, res, b) {
     });
   } catch {
     return json(res, 502, { ok: false, reason: 'relay_captain_offline',
-      hint: '队长离线或不在同一 WiFi，队长分配的模型暂时不可用：等队长打开忆链，或切回自己的模型' });
+      hint: '对方离线或不在同一 WiFi，这个智能体暂时不可用：等对方打开忆链，或切回自己的模型' });
   }
   const ctype = upstream.headers.get('content-type') || '';
   if (!upstream.ok || ctype.includes('application/json')) {
@@ -1356,6 +1480,74 @@ async function relayMemberChat(req, res, b) {
     for await (const chunk of upstream.body) res.write(chunk);
   } catch { /* 队长机中途断开，前端以断流明示 */ }
   return res.end();
+}
+
+// 超级智能体多路并行（0.4.96）：slots 含 team-super 时
+// sidecar 编排——自己模型走本机 core、队员智能体经队员机
+// 中转，全部并行执行同一任务，主智能体汇总裁决。
+async function superSlotCall(slot, task, b) {
+  const prompt = `你是超级智能体的一路。独立完成下面任务，给出证据与结论，不要等其他路。\n\n${task}`;
+  if (slot.startsWith('team-super / ')) {
+    const st = loadRelayState();
+    const hit = st.incoming.find(g => g.id === slot.slice(13).trim()
+      && g.status === 'accepted');
+    if (!hit) throw new Error('队员智能体授权已失效');
+    const r = await fetch(`${hit.captainUrl}/api/team/model-relay-chat`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-memchain-client': '1' },
+      body: JSON.stringify({ token: hit.token,
+        messages: [{ role: 'user', content: prompt }] }),
+    });
+    const text = await r.text();
+    if (!r.ok) throw new Error(`队员智能体调用失败 HTTP ${r.status}`);
+    let out = '';
+    for (const line of text.split('\n')) {
+      if (!line.startsWith('data:')) continue;
+      const d = line.slice(5).trim();
+      if (!d || d === '[DONE]') continue;
+      try { out += JSON.parse(d).choices?.[0]?.delta?.content || ''; } catch { /* 跳过坏帧 */ }
+    }
+    return out;
+  }
+  let out = '';
+  const r = await callCore({ body: { slot, messages: [{ role: 'user', content: prompt }],
+      sessionId: `super-multi-${Date.now().toString(36)}`, useMemory: false,
+      ...(Array.isArray(b.domains) ? { domains: b.domains } : {}) },
+    op: 'chat.send', dbPath, credPath, dataDir, appRoot,
+    workspace: workspaceRoot, codeVersion: VERSION,
+    nodePath: process.execPath }, 600000,
+    ev => { if (ev.event === 'delta') out += ev.content || ''; },
+    'model', { idleMs: 180000, queueTimeoutMs: 120000 });
+  const body = r && r.body ? r.body : r;
+  if (!r.ok || (body && body.ok === false))
+    throw new Error((body && body.hint) || r.hint || '本机模型调用失败');
+  return out;
+}
+async function superMultiRoute(req, res, b) {
+  const slots = (Array.isArray(b.slots) ? b.slots : [])
+    .map(x => String(x || '').trim()).filter(Boolean).slice(0, 12);
+  const task = String(b.task || '').slice(0, 60000);
+  if (!slots.length || !task)
+    return json(res, 400, { ok: false, hint: '超级智能体还没选模型或任务为空' });
+  const settled = await Promise.allSettled(
+    slots.map(slot => superSlotCall(slot, task, b)));
+  const steps = settled.map((r, i) => ({
+    agent: slots[i].startsWith('team-super / ')
+      ? `队员智能体${i + 1}` : `智能体${i + 1}`,
+    phase: r.status === 'fulfilled' ? '并行执行' : '失败',
+    text: r.status === 'fulfilled' ? r.value
+      : `这一路失败：${scrubVerbatimText(r.reason?.message || '未知错误')}`,
+  }));
+  const okSteps = steps.filter((x, i) => settled[i].status === 'fulfilled');
+  let final = okSteps.map(x => x.text).join('\n\n');
+  if (okSteps.length > 1) {
+    try {
+      final = await superSlotCall(slots[0],
+        `汇总裁决下面 ${okSteps.length} 路并行结果，冲突以证据为准，给最终结论。\n\n任务：${task}\n\n`
+        + okSteps.map((x, i) => `【路${i + 1}】\n${x.text}`).join('\n\n'), b);
+    } catch { /* 汇总失败保留各路原文，不假装 */ }
+  }
+  return json(res, 200, { ok: true, mode: 'super', steps, final });
 }
 // [model-relay:end]
 
@@ -2044,6 +2236,12 @@ const server = createServer({ maxHeaderSize: 65536 }, async (req, res) => {
     if (!startupDone && path.startsWith('/api/'))
       return json(res, 503, { ok: false, reason: 'starting',
         hint: '忆链正在启动恢复，请稍候几秒再试' });
+    if (path === '/api/multi' && method === 'POST') {
+      const mb = await bodyJson(req);
+      if (Array.isArray(mb.slots)
+        && mb.slots.some(x => String(x).startsWith('team-super / ')))
+        return superMultiRoute(req, res, mb);
+    }
     if (await dispatchRoute(req, res, path, method, url)) return;
 
     // --- 模型对话（流式 SSE 转发） ---
@@ -2051,7 +2249,8 @@ const server = createServer({ maxHeaderSize: 65536 }, async (req, res) => {
       const b = await bodyJson(req);
       // 队长分配模型：slot「team-relay / 模型名」经队长机
       // 中转（密钥不出队长机），不走本机 core
-      if (typeof b.slot === 'string' && b.slot.startsWith('team-relay / '))
+      if (typeof b.slot === 'string' && (b.slot.startsWith('team-relay / ')
+        || b.slot.startsWith('team-super / ')))
         return relayMemberChat(req, res, b);
       stripReserved(b); // chat 直转发不经 coreData，保留键同样先剥
       normalizeCorePayload('chat.send', { body: b }); // path/cwd/workPath 剥 verbatim 前缀
@@ -2077,7 +2276,10 @@ const server = createServer({ maxHeaderSize: 65536 }, async (req, res) => {
             // token usage 真值透传（0.4.60）：core 末帧 usage 事件转
             // OpenAI 形 usage 帧，前端定格真值；旧 core 不发则前端估算标注
             if (ev.event === 'usage' && ev.usage)
-              sse({ choices: [], usage: ev.usage }); },
+              sse({ choices: [], usage: ev.usage });
+            // 0.4.96 思索进度/工具事件透传，前端实时流程面板
+            if (ev.event === 'progress' || ev.event === 'tool')
+              sse({ memchain_event: ev }); },
           'main', { idleMs: 180000, queueTimeoutMs: 120000 });
         const out = r && r.body ? r.body : r;
         if (!r.ok || (out && out.ok === false)) {

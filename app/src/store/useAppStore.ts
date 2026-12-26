@@ -961,7 +961,10 @@ export const useAppStore = create<AppState>()((set, get) => {
             try {
               const m = get().multi;
               const r = await api.runMulti({
-                slots: [get().modelId ?? m.slots[0], m.slots[1], m.slots[2]]
+                slots: [get().modelId ?? m.slots[0], m.slots[1], m.slots[2],
+                  // 超级智能体：已同意的队员模型一并并行
+                  ...get().models.filter(
+                    (x) => x.providerId === 'team-super').map((x) => x.id)]
                   .filter(Boolean) as string[],
                 task: sendText, durationMin: m.durationMin,
                 mode: m.mode ?? 'auto',
@@ -996,9 +999,33 @@ export const useAppStore = create<AppState>()((set, get) => {
             }));
           } else {
             replyMeta = slot;
+            // 0.4.95 图片轮路由：当前模型非视觉时自动切已配置
+            // 视觉模型（modlens 思路）；没有视觉模型明示配置入口，
+            // 图片不硬塞文本模型（会被忽略/报错，假装分析）
+            const imgAtts = attachments.filter((a) => a.kind === 'image' && a.dataUrl);
+            let visionSlot: string | null = null;
+            if (imgAtts.length) {
+              const cur = get().models.find((m) => m.id === slot);
+              if (cur && slot && api.isVisionModel(cur.model ?? cur.id)) visionSlot = slot;
+              else {
+                const vm = get().models.find((m) => api.isVisionModel(m.model ?? m.id));
+                if (vm) {
+                  visionSlot = vm.id;
+                  showNotice(`当前模型不支持图片，已自动用视觉模型 ${vm.id} 分析本轮图片`);
+                } else {
+                  showNotice('还没配置视觉模型，图片本轮无法真分析：到设置 → 模型添加视觉模型（如 Qwen-VL/GLM-4V/GPT-4o/Gemini），或在插件页装 modlens 并配视觉 Key。图片已落工作区，路径在消息标记里。');
+                }
+              }
+            }
+            const traceStart = Date.now();
             patchLocal(sid, (s) => ({
               ...s, messages: [...s.messages,
-                { role: 'assistant', text: '', meta: slot, created: Date.now() }],
+                { role: 'assistant', text: '', meta: slot, created: Date.now(),
+                  trace: { startedAt: traceStart, events: [
+                    { kind: 'info', at: traceStart,
+                      text: imgAtts.length
+                        ? (visionSlot ? `图片 ${imgAtts.length} 张 → 视觉模型 ${visionSlot}` : `图片 ${imgAtts.length} 张 · 无视觉模型，未真分析`)
+                        : '开始思索' }] } }],
             }));
             const history: api.ChatTurn[] =
               applyOverlays(
@@ -1010,7 +1037,12 @@ export const useAppStore = create<AppState>()((set, get) => {
                 .map((m) => ({ role: m.role, content: m.text }));
             // 图片附件：单独一条多模态消息放在正文之前——sidecar 记忆检索
             // 取最后一条用户消息的文本，正文保持纯文本才不丢记忆召回
-            const images = attachments.filter((a) => a.kind === 'image' && a.dataUrl);
+            const images = visionSlot
+              ? attachments.filter((a) => a.kind === 'image' && a.dataUrl) : [];
+            if (!visionSlot && imgAtts.length && history.length) {
+              history[history.length - 1] = { ...history[history.length - 1],
+                content: `${history[history.length - 1].content}\n【系统说明】用户发了图片但当前无视觉模型，你看不到图片内容，不要假装分析；请如实说明并引导配置视觉模型/modlens。` };
+            }
             if (images.length && history.length) {
               history.splice(history.length - 1, 0, {
                 role: 'user',
@@ -1025,6 +1057,20 @@ export const useAppStore = create<AppState>()((set, get) => {
             // 模型 usage 真值末帧到达即换真值定格；无真值全程标注估算
             const promptEst = estimateTokens(sendText);
             let realUsage = null as api.ChatUsage | null;
+            const pushTrace = (kind: string, text: string) => patchLocal(sid, (s) => ({
+              ...s, messages: s.messages.map((m, i) => {
+                const tr = m.trace;
+                if (i !== s.messages.length - 1 || !tr) return m;
+                // reasoning 碎片合并进上一条，避免刷屏
+                const events = kind === 'reasoning'
+                  && tr.events[tr.events.length - 1]?.kind === 'reasoning'
+                  ? tr.events.map((e, j) => j === tr.events.length - 1
+                    ? { ...e, text: (e.text + text).slice(-600) } : e)
+                  : [...tr.events.slice(-79),
+                    { kind, text: text.slice(0, 400), at: Date.now() }];
+                return { ...m, trace: { ...tr, events } };
+              }),
+            }));
             const flush = (full: string) => patchLocal(sid, (s) => ({
               ...s,
               messages: s.messages.map((m, i) =>
@@ -1050,7 +1096,7 @@ export const useAppStore = create<AppState>()((set, get) => {
             // 多源容灾：主模型限流/故障且无部分回复时，按健康分切备用
             // 模型重试（用户自有 key）；已出字不切换，避免两段回复拼接。
             const chain = fallbackOrder(
-              slot, loadFallbackSlots(), get().models.map((m) => m.id), loadHealth());
+              visionSlot ?? slot, loadFallbackSlots(), get().models.map((m) => m.id), loadHealth());
             let lastErr: unknown = null;
             reply = '';
             for (let ci = 0; ci < chain.length; ci++) {
@@ -1066,6 +1112,7 @@ export const useAppStore = create<AppState>()((set, get) => {
                     if (now - lastFlush > 60) { lastFlush = now; flush(full); }
                   },
                   onUsage: (u) => { realUsage = u; },
+                  onEvent: (e) => pushTrace(e.kind, e.text),
                 });
                 if (!reply.trim() && ci < chain.length - 1) {
                   // 空/纯空白回复也是故障：记健康失败并切备用，不当成功落库
@@ -1134,6 +1181,9 @@ export const useAppStore = create<AppState>()((set, get) => {
               reply = '（模型没有返回内容，检查模型配置后重试）';
             }
             flush(reply);
+            patchLocal(sid, (s) => ({ ...s, messages: s.messages.map((m, i) =>
+              i === s.messages.length - 1 && m.trace
+                ? { ...m, trace: { ...m.trace, endedAt: Date.now() } } : m) }));
           }
           // 文件真交付：deliver 块（或「不能发附件」救援）真写进
           // 本对话工作路径，消息换成文档卡标记再落库（刷新还在）；
