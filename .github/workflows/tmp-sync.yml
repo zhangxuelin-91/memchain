@@ -1,0 +1,25 @@
+name: tmp-sync
+on: workflow_dispatch
+permissions:
+  contents: write
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: sync zip to root
+        run: |
+          set -e
+          rm -rf /tmp/x && mkdir -p /tmp/x
+          unzip -q memchain-repo-0.5.8.zip -d /tmp/x
+          SRC=$(find /tmp/x -maxdepth 2 -name package.json -printf '%h\n' | head -1)
+          echo "SRC=$SRC"
+          ls "$SRC" | head -30
+          rsync -a --delete --exclude '.git' --exclude 'memchain-repo-0.5.8.zip' --exclude '.github/workflows/tmp-sync.yml' "$SRC"/ ./
+          rm -f memchain-repo-0.5.8.zip .github/workflows/tmp-sync.yml
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git status --short | head -100
+          git commit -m "0.5.8 剩余合并" || echo "nothing to commit"
+          git push origin HEAD:main
