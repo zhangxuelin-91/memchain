@@ -16,7 +16,8 @@ pub mod manifest;
 pub mod plan;
 
 pub use exec::{
-    apply_update, download_installer, download_installer_progress, download_package, fetch_candidates, installer_file_name,
+    apply_update, download_installer, download_installer_progress, download_package, fetch_candidates,
+    fetch_candidates_repair, installer_file_name,
     launch_installer, launch_installer_silent, plain_update_error, relaunch_script, prune_old_backups, recover_journal, resolve_url,
     restore_from_backup, rollback_update, smoke_test_sidecar, write_file_atomic, ApplyGate,
     ApplyOptions, ApplyOutcome, BackupMetaFile, Candidate, Fetcher, InstallerOutcome,
@@ -31,8 +32,9 @@ pub use manifest::{
     FRONTEND_DIST_PREFIX,
 };
 pub use plan::{
-    candidate_threshold, check_manual_apply, decide, is_backing_off, needs_reinstall, note_failure,
-    parse_custom_sources, rank_candidates, rollback_pin, should_stop_after_source, Channel,
+    candidate_threshold, check_manual_apply, decide, decide_repair, is_backing_off,
+    is_repair_candidate, needs_reinstall, note_failure, parse_custom_sources,
+    rank_candidates, rank_candidates_repair, rollback_pin, should_stop_after_source, Channel,
     FailedMemo, UpdateDecision,
 };
 
@@ -69,7 +71,23 @@ pub fn cmp_ver(a: &str, b: &str) -> Ordering {
 /// 是否有可用更新：manifest 版本高于当前，且未被回滚钉住
 /// （ignore 版本 >= manifest 时不自动装回，与 sidecar 口径一致）。
 pub fn has_update(manifest_version: &str, current: &str, ignore_version: Option<&str>) -> bool {
-    if cmp_ver(manifest_version, current) != Ordering::Greater {
+    has_update_repair(manifest_version, "", current, "", ignore_version)
+}
+
+/// has_update + 同版修复包（manifest 与当前同版、包 sha 与
+/// 已装 sha 已知且不同 → 有更新；已装 sha 未知不判防循环）。
+pub fn has_update_repair(
+    manifest_version: &str,
+    manifest_sha: &str,
+    current: &str,
+    installed_sha: &str,
+    ignore_version: Option<&str>,
+) -> bool {
+    let repair = cmp_ver(manifest_version, current) == Ordering::Equal
+        && !installed_sha.is_empty()
+        && !manifest_sha.is_empty()
+        && manifest_sha != installed_sha;
+    if cmp_ver(manifest_version, current) != Ordering::Greater && !repair {
         return false;
     }
     match ignore_version {

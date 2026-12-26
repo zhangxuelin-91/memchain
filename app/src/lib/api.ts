@@ -65,6 +65,10 @@ let connProbing = false;
 let connAttempt = 0;
 let connListenersWired = false;
 let connProbe: (() => Promise<Health>) | null = null;
+// 可达证据序号：任一请求成功即递增。探活失败若发生在更新的
+// 可达证据之后（探活在途时别的请求已成功），是过期结果，
+// 不许把刚恢复的 online 又打回 offline（第9轮断线恢复竞态）。
+let connEvidenceSeq = 0;
 let connInitialMs = 1000;
 let connMaxMs = 30_000;
 
@@ -105,14 +109,20 @@ function scheduleProbe(delayMs?: number): void {
 async function probeConnection(): Promise<void> {
   if (connProbing) return;
   connProbing = true;
+  const seqAtStart = connEvidenceSeq;
   try {
     const h = await (connProbe ?? (() => health(4500)))();
     connAttempt = 0;
     emitConn('online', h);
   } catch {
+    connProbing = false;
+    if (connEvidenceSeq !== seqAtStart && connState === 'online') {
+      // 探活在途期间已有请求成功证明服务在：过期失败丢弃，
+      // 不打回 offline、不叠加退避轮询
+      return;
+    }
     connAttempt += 1;
     emitConn('offline');
-    connProbing = false;
     scheduleProbe();
     return;
   }
@@ -162,6 +172,7 @@ function noteNetworkFailure(): void {
 
 /** 任一请求成功证明 sidecar 已回：离线态下即恢复并广播 */
 function noteReachable(healthInfo?: Health): void {
+  connEvidenceSeq += 1;
   if (connState !== 'offline') {
     if (connState === 'unknown') connState = 'online';
     return;
@@ -452,11 +463,41 @@ export function toProvider(row: Row): Provider {
 }
 
 /** 提供商 → Composer 模型选项；id 即 /api/chat 的 slot「providerId / model」 */
-/** 视觉模型识别（modlens 思路：纯文本模型给图片装眼睛——
- *  优先把图片轮路由到已配置的视觉模型；认不出不猜） */
-export function isVisionModel(model: string): boolean {
+/** 视觉能力三态（与 Rust vision::classify_model / sidecar
+ *  vision.mjs 同口径）：明确纯文本先否决，明确视觉词才认，
+ *  其余 unknown 不猜——unknown 不当视觉用，走本地识图层。 */
+export function classifyModel(model: string): 'vision' | 'text-only' | 'unknown' {
   const m = model.toLowerCase();
-  return /(vision|vl[-_]?\d|qwen.*vl|glm-4v|glm-4\.[56]v|omni|gpt-4o|gpt-4\.1|gpt-5|claude|gemini|doubao.*(vision|seed)|kimi|moonshot|step-1v|yi-vision|llava|minicpm-v|internvl|pixtral|llama.*vision|grok)/.test(m);
+  if (/(deepseek-chat|deepseek-reasoner|deepseek-v3|deepseek-r1|text-embedding|embedding|whisper|tts|rerank)/.test(m))
+    return 'text-only';
+  if (/(vision|qwen2\.5-vl|qwen2-vl|qwen-vl|qwen3-vl|qvq|glm-4v|glm-4\.[56]v|gpt-4o|gpt-4\.1|gpt-5|claude|gemini|doubao-seed|doubao-vision|kimi|moonshot|step-1v|yi-vision|llava|minicpm-v|internvl|pixtral|llama-?3\.2-vision|florence-2|grok-2-vision|grok-4|omni)/.test(m))
+    return 'vision';
+  const vlForm = m.split(/[^a-z0-9]+/).some((t) =>
+    t === 'vl' || (t.endsWith('vl') && t.length <= 8 && /[a-z]/.test(t)));
+  return vlForm ? 'vision' : 'unknown';
+}
+export function isVisionModel(model: string): boolean {
+  return classifyModel(model) === 'vision';
+}
+
+/** 本地识图层：画像 + RapidOCR/Florence 默认包结构化证据。
+ *  旧 sidecar 无此接口会抛错，调用方降级明示，不假装分析。 */
+export interface VisionAnalyzeResult {
+  render: string;
+  boardLines: string[];
+  evidence: {
+    totalMs: number;
+    uncertainty: string[];
+    stages: { name: string; status: string; elapsedMs: number }[];
+    ocr: { engine: string; lines: unknown[] } | null;
+    scene: { engine: string; caption: string } | null;
+  };
+}
+export async function analyzeVisionLocal(
+  dataUrl: string,
+): Promise<VisionAnalyzeResult> {
+  return post<VisionAnalyzeResult>('/api/vision/analyze',
+    { dataUrl, need: 'auto' }, 120_000);
 }
 export function modelsOf(providers: Provider[]): ModelOption[] {
   return providers.flatMap((p) =>
@@ -489,9 +530,10 @@ export async function health(timeoutMs = 4500): Promise<Health> {
     noteReachable(h);
     return h;
   } catch (e) {
-    // health 超时中止也算断连证据：启动退避重连（探活内部调用
-    // 时 scheduleProbe 因在途探活自动去重，不会叠加轮询）
-    noteNetworkFailure();
+    // health 超时中止也算断连证据：启动退避重连。探活在途时
+    // 不在此判离线——探活的 catch 统一裁决（期间有更新的可达
+    // 证据则丢弃过期失败，见 probeConnection），防刚恢复又被打回
+    if (!connProbing) noteNetworkFailure();
     throw e;
   } finally {
     clearTimeout(t);

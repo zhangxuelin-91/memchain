@@ -31,6 +31,7 @@
 //!   内容变签名必变，不吃旧索引。
 
 mod context;
+mod gate;
 mod doc;
 mod extract;
 mod intent;
@@ -179,3 +180,5 @@ pub(crate) fn has_final_assertion(text: &str) -> bool {
 pub(crate) fn round3(x: f64) -> f64 {
     (x * 1000.0).round() / 1000.0
 }
+
+pub use gate::{gate_recall, GateConfig, GateDecision};

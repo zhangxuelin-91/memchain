@@ -25,6 +25,34 @@ pub const PROBE_OK_N: u32 = 2;
 pub const COOLDOWN_BASE_MS: u64 = 60_000;
 pub const COOLDOWN_CAP_MS: u64 = 600_000;
 pub const MAX_SUBSTITUTES: usize = 6;
+/// Retry-After 尊重上限：厂商说等多久就等多久，封顶 1 小时防假头锁死。
+pub const RETRY_AFTER_CAP_MS: u64 = 3_600_000;
+
+/// 从错误文本解析 Retry-After（core 把响应头拼进错误串
+/// 「（Retry-After: 120s）」；也认 retry_after_ms / retry-after: 120）。
+/// 无/畸形返回 0。限流冷却取 max(退避, Retry-After)，不提前撞限流。
+pub fn parse_retry_after_ms(message: &str) -> u64 {
+    let lower = message.to_lowercase();
+    for marker in ["retry-after", "retry_after", "retry after"] {
+        let Some(i) = lower.find(marker) else { continue };
+        let rest = &lower[i + marker.len()..];
+        let rest = rest.strip_prefix("-ms").or_else(|| rest.strip_prefix("_ms"))
+            .unwrap_or(rest);
+        let is_ms = rest.len() != lower[i + marker.len()..].len();
+        let rest = rest.trim_start();
+        let Some(rest) = rest.strip_prefix(':').or_else(|| rest.strip_prefix('='))
+        else { continue };
+        let rest = rest.trim_start();
+        let num: String = rest.chars()
+            .take_while(|c| c.is_ascii_digit() || *c == '.').collect();
+        let Ok(n) = num.parse::<f64>() else { continue };
+        if !n.is_finite() || n <= 0.0 { continue; }
+        let unit_ms = is_ms || rest[num.len()..].trim_start().starts_with("ms");
+        let ms = if unit_ms { n } else { n * 1000.0 };
+        return (ms.round() as u64).min(RETRY_AFTER_CAP_MS);
+    }
+    0
+}
 
 pub fn now_ms() -> u64 {
     SystemTime::now()
@@ -55,21 +83,31 @@ pub fn classify_error(message: &str) -> &'static str {
         _ => {}
     }
     let m = message.to_lowercase();
-    if m.contains("限流") || m.contains("rate limit") || m.contains("too many requests") {
+    if m.contains("限流") || m.contains("rate limit") || m.contains("rate_limit")
+        || m.contains("too many requests") || m.contains(" 429") {
         "rate_limit"
-    } else if m.contains("空回复") || m.contains("没有返回内容") {
+    } else if m.contains("空回复") || m.contains("没有返回内容")
+        || m.contains("no content") {
         "empty"
-    } else if m.contains("超时") || m.contains("timed out") || m.contains("timeout") {
+    } else if m.contains("超时") || m.contains("timed out")
+        || m.contains("timeout") || m.contains("etimedout") {
         "timeout"
-    } else if m.contains("连接失败") || m.contains("连接中断") || m.contains("fetch failed") {
+    } else if m.contains("连接失败") || m.contains("连接中断")
+        || m.contains("fetch failed") || m.contains("econn")
+        || m.contains("enotfound") || m.contains("network")
+        || m.contains("socket") || m.contains("dns") {
         "network"
-    } else if m.contains("未配置") || m.contains("没有可用密钥") || m.contains("无密钥") {
+    } else if m.contains("未配置") || m.contains("没有可用密钥")
+        || m.contains("无密钥") || m.contains("未添加") {
         "config"
-    } else if m.contains("密钥") || m.contains("unauthorized") {
+    } else if m.contains("密钥") || m.contains("unauthorized")
+        || m.contains("invalid api key") {
         "auth"
-    } else if m.contains("额度") || m.contains("余额") || m.contains("insufficient") {
+    } else if m.contains("额度") || m.contains("余额")
+        || m.contains("insufficient") || m.contains("quota") {
         "quota"
-    } else if m.contains("已停止") || m.contains("aborted") {
+    } else if m.contains("已停止") || m.contains("aborted")
+        || m.contains("cancelled") {
         "aborted"
     } else {
         "unknown"
@@ -121,13 +159,15 @@ pub fn category_label(category: &str) -> &'static str {
 /// 能力档位粗分（名字启发式，只用于「降级」标注，不参与选路）。
 pub fn capability_tier(slot: &str) -> u8 {
     let m = slot.to_lowercase();
-    let small = ["mini", "flash", "lite", "nano", "small", "tiny", ":free"]
+    let small = ["mini", "flash", "lite", "nano", "small", "tiny", ":free", "free"]
         .iter()
-        .any(|k| m.contains(k));
+        .any(|k| m.contains(k))
+        || ["-1b", "-2b", "-3b", "-4b", "-7b", "-8b", "/7b", "/8b"]
+            .iter().any(|k| m.contains(k));
     if small {
         return 1;
     }
-    let big = ["max", "ultra", "opus", "reasoner"]
+    let big = ["max", "ultra", "opus", "reasoner", "pro", "o1", "o3", "o4"]
         .iter()
         .any(|k| m.contains(k));
     if big {
@@ -209,22 +249,46 @@ impl LaneState {
 
 /// 本轮尝试顺序：正常主选在前；替补中冷却未满走 active 在前、
 /// 主选垫底（全替补挂时最后手段真试）；冷却已满主选试探在前。
-pub fn attempt_order(chain: &[String], st: &LaneState, now: u64) -> (Vec<String>, bool) {
+pub fn attempt_order(
+    chain: &[String],
+    st: &LaneState,
+    now: u64,
+    health: Option<&HashMap<String, ModelHealth>>,
+) -> (Vec<String>, bool) {
     let primary = &chain[0];
+    // 健康度排序：替补里健康冷却中的排到温暖替补之后（仍保留
+    // 作最后手段真试）；主选位置不变（试探/垫底口径不被健康账改）
+    let warm_first = |slots: Vec<String>| -> Vec<String> {
+        let Some(health) = health else { return slots };
+        let cooling = |x: &String| {
+            health.get(x).map(|h| h.cooldown_until > now).unwrap_or(false)
+        };
+        let warm: Vec<String> = slots.iter().filter(|x| !cooling(x)).cloned().collect();
+        if warm.is_empty() {
+            slots
+        } else {
+            let mut out = warm;
+            out.extend(slots.into_iter().filter(|x| cooling(x)));
+            out
+        }
+    };
     if &st.active == primary || !chain.contains(&st.active) {
-        return (chain.to_vec(), false);
+        let mut order = vec![primary.clone()];
+        order.extend(warm_first(chain[1..].to_vec()));
+        return (order, false);
     }
     let idx = chain.iter().position(|c| c == &st.active).unwrap();
     let mut rest: Vec<String> = chain[idx + 1..].to_vec();
     rest.extend_from_slice(&chain[1..idx]);
+    let mut subs = vec![st.active.clone()];
+    subs.extend(rest);
     if now < st.cooldown_until {
-        let mut order = vec![st.active.clone()];
-        order.extend(rest);
+        let mut order = warm_first(subs);
         order.push(primary.clone());
         (order, false)
     } else {
-        let mut order = vec![primary.clone(), st.active.clone()];
-        order.extend(rest);
+        let mut order = vec![primary.clone()];
+        order.extend(warm_first(subs));
         (order, true)
     }
 }
@@ -245,7 +309,7 @@ pub struct FailoverBook {
 }
 
 impl FailoverBook {
-    fn record(&mut self, slot: &str, ok: bool, ms: u64, category: &str, error: &str, now: u64) {
+    fn record(&mut self, slot: &str, ok: bool, ms: u64, category: &str, error: &str, now: u64, retry_after_ms: u64) {
         let h = self.health.entry(slot.to_string()).or_default();
         if ms > 0 {
             h.latency_ema_ms = if h.latency_ema_ms > 0 {
@@ -268,8 +332,9 @@ impl FailoverBook {
             h.last_category = category.to_string();
             *h.categories.entry(category.to_string()).or_insert(0) += 1;
             h.last_error = error.chars().take(160).collect();
-            h.cooldown_until =
-                now + (15_000u64 << (h.streak - 1).min(4)).min(300_000);
+            h.cooldown_until = now
+                + (15_000u64 << (h.streak - 1).min(4)).min(300_000)
+                    .max(retry_after_ms.min(RETRY_AFTER_CAP_MS));
         }
     }
 }
@@ -325,7 +390,7 @@ impl<C: AgentCaller> AgentCaller for FailoverCaller<C> {
                 .clone()
                 .sanitized(&chain_keys);
             book.states.insert(primary.clone(), st.clone());
-            attempt_order(&chain_keys, &st, now_ms())
+            attempt_order(&chain_keys, &st, now_ms(), Some(&book.health))
         };
         if probing {
             let probe_ok = self.lock().states[&primary].probe_ok;
@@ -367,7 +432,7 @@ impl<C: AgentCaller> AgentCaller for FailoverCaller<C> {
             match result {
                 Ok(text) => {
                     let mut book = self.lock();
-                    book.record(key, true, ms, "", "", now);
+                    book.record(key, true, ms, "", "", now, 0);
                     let st = book.states.get_mut(&primary).unwrap();
                     if key == &primary {
                         if st.active != primary {
@@ -411,16 +476,23 @@ impl<C: AgentCaller> AgentCaller for FailoverCaller<C> {
                 }
                 Err(e) => {
                     let category = classify_error(&e);
+                    let retry_after_ms = parse_retry_after_ms(&e);
+                    // 停止/参数问题不是模型故障：不记健康账、不罚
+                    // 主选冷却，试探中停止不清已攒的 probe_ok
+                    let penalize = category != "aborted"
+                        && category != "bad_request";
                     let mut book = self.lock();
-                    if category != "aborted" {
-                        book.record(key, false, ms, category, &e, now);
+                    if penalize {
+                        book.record(key, false, ms, category, &e, now, retry_after_ms);
                     }
                     failures.push(format!("{key}（{}）", category_label(category)));
-                    if key == &primary {
+                    if key == &primary && penalize && failover_worthy(category) {
                         let st = book.states.get_mut(&primary).unwrap();
                         st.primary_fails += 1;
                         st.probe_ok = 0;
-                        st.cooldown_until = now + cooldown_for(st.primary_fails);
+                        let cool = cooldown_for(st.primary_fails)
+                            .max(retry_after_ms);
+                        st.cooldown_until = now + cool;
                         if st.active != primary {
                             on_event(
                                 "lane-failover",
@@ -428,7 +500,7 @@ impl<C: AgentCaller> AgentCaller for FailoverCaller<C> {
                                     "主模型 {primary} 仍不可用（{}），继续用替补 {}，{}s 后再试探",
                                     category_label(category),
                                     st.active,
-                                    cooldown_for(st.primary_fails) / 1000
+                                    cool / 1000
                                 ),
                             );
                         }
@@ -583,6 +655,68 @@ mod tests {
         assert!(events.contains("切换替补") && events.contains("降级"));
         assert!(events.contains("换回主模型"));
         let _ = Ordering::SeqCst;
+    }
+
+    #[test]
+    fn stop_and_bad_request_do_not_penalize_primary() {
+        // 第9轮：用户停止/参数问题不是模型故障，不罚主选冷却、
+        // 不记健康账，下一轮仍走主选（旧口径停止后被迫走替补）
+        for err in [LANE_CANCELLED, "模型接口 400：bad request"] {
+            let mut queues = HashMap::new();
+            queues.insert("p1 / main-model".to_string(),
+                vec![Err(err.into()), Ok("FACT: 下一轮主选".into())]);
+            queues.insert("p2 / mini-flash".to_string(),
+                vec![Ok("FACT: 不该切替补".into())]);
+            let c = caller(Script {
+                queues: Mutex::new(queues), calls: Mutex::new(Vec::new()) });
+            let main = slot("p1 / main-model");
+            assert!(c.call(&main, "", "").is_err());
+            {
+                let book = c.lock();
+                let st = &book.states["p1 / main-model"];
+                assert_eq!(st.active, "p1 / main-model");
+                assert_eq!(st.primary_fails, 0);
+                assert_eq!(st.cooldown_until, 0);
+                assert!(book.health.get("p1 / main-model")
+                    .map(|h| h.fail == 0).unwrap_or(true));
+            }
+            assert!(c.call(&main, "", "").unwrap().contains("下一轮主选"));
+        }
+    }
+
+    #[test]
+    fn retry_after_extends_cooldown() {
+        assert_eq!(parse_retry_after_ms("模型接口 429：x（Retry-After: 120s）"), 120_000);
+        assert_eq!(parse_retry_after_ms("retry_after_ms=90500"), 90_500);
+        assert_eq!(parse_retry_after_ms("Retry-After: 99999s"), RETRY_AFTER_CAP_MS);
+        assert_eq!(parse_retry_after_ms("没有这个头"), 0);
+        let mut queues = HashMap::new();
+        queues.insert("p1 / main-model".to_string(), vec![
+            Err("模型接口 429：限流（Retry-After: 900s）".into())]);
+        queues.insert("p2 / mini-flash".to_string(),
+            vec![Ok("FACT: 替补".into())]);
+        let c = caller(Script {
+            queues: Mutex::new(queues), calls: Mutex::new(Vec::new()) });
+        assert!(c.call(&slot("p1 / main-model"), "", "").unwrap().contains("替补"));
+        let book = c.lock();
+        // 退避本应 60s，Retry-After 900s 优先，不提前撞限流
+        assert!(book.states["p1 / main-model"].cooldown_until
+            >= now_ms() + 890_000);
+        assert!(book.health["p1 / main-model"].cooldown_until
+            >= now_ms() + 890_000);
+    }
+
+    #[test]
+    fn health_cooling_substitute_demoted() {
+        let chain: Vec<String> = ["p1 / main", "p2 / sub-a", "p3 / sub-b"]
+            .iter().map(|x| x.to_string()).collect();
+        let mut health = HashMap::new();
+        health.insert("p2 / sub-a".to_string(), ModelHealth {
+            cooldown_until: 10_000, ..Default::default() });
+        let st = LaneState::blank("p1 / main");
+        let (order, probing) = attempt_order(&chain, &st, 5_000, Some(&health));
+        assert!(!probing);
+        assert_eq!(order, vec!["p1 / main", "p3 / sub-b", "p2 / sub-a"]);
     }
 
     #[test]

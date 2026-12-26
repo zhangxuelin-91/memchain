@@ -4,7 +4,8 @@
 // intent 产 fact 回板；intent 无 fact 引用拒绝、GOAL 无支撑
 // fact 引用不算达成、证伪/纠错自动淘汰矛盾 intent、Hint
 // 人注入待吸收、fact 只追加带证据、全轨迹可复盘。
-import { triageTask, orderIntents, scanFlags, verifyGoalTriple, labelMemoryHint, longReasoningWarning, memoryRelevant } from './strategy.mjs';
+import { triageTask, scanFlags, verifyGoalTriple, labelMemoryHint, longReasoningWarning } from './strategy.mjs';
+import { scoreMemoryHint, rankHypotheses, hypothesisScore, factGraph, verificationCouncil } from './pipeline.mjs';
 export { triageTask, scanFlags, verifyGoalTriple, labelMemoryHint };
 export function estimateTokensJs(text) {
   if (!text) return 0;
@@ -90,6 +91,7 @@ export function makeSuperBoard(task, onChange = null) {
     triage: { type: triage.type, difficulty: triage.difficulty,
       toolchain: triage.toolchain, solving: triage.solving },
     flagCandidates: flagCandidates.map(c => ({ ...c })),
+    graph: factGraph(facts, intents, refuted, corrected).summary,
   });
   const notify = () => {
     if (!onChange) return;
@@ -256,6 +258,18 @@ export function makeSuperBoard(task, onChange = null) {
         notify();
         return;
       }
+      // 验证合议：三查过后加权票，临界不硬拒也不放行，
+      // 补独立复现意图（多源/证据强度不足时最常见）
+      const council = verificationCouncil(body,
+        support.map(id => facts[id]), task);
+      if (council.verdict !== 'accept') {
+        rejected.push(`[${source}] GOAL 合议${council.verdict === 'recheck' ? '临界' : '未过'}（${council.reason}，缺${council.missing.join('/')}）：${body}`);
+        log(source, 'goal-council', `${council.reason} ${body.slice(0, 80)}`);
+        if (council.verdict === 'recheck' && support.length)
+          addIntent(`独立复现核对结论（换一路/换工具复算，补合议缺项 ${council.missing.join('/')}）：${body}[成本:低]`, support, 'verify');
+        notify();
+        return;
+      }
       if (!goal) {
         goal = { who: source, text: body };
         goalRefs = support;
@@ -343,7 +357,8 @@ export function makeSuperBoard(task, onChange = null) {
     get triage() { return triage; },
     get flagCandidates() { return flagCandidates; },
     addMemoryHint(text, source = 'memory') {
-      if (!memoryRelevant(text, task)) { log('memory', 'hint-rejected', `低相关不注入：${String(text).slice(0, 60)}`); return false; }
+      const gate = scoreMemoryHint(text, task);
+      if (!gate.pass) { log('memory', 'hint-rejected', `门控v2不注入（${gate.reason}）：${String(text).slice(0, 60)}`); return false; }
       addHint(labelMemoryHint(text, source), 'memory'); notify(); return true;
     },
     // 同方向失败2次淘汰换路（failIntent 计数 + 教训 hint）
@@ -383,7 +398,7 @@ export function makeSuperBoard(task, onChange = null) {
     logTrace(actor, action, detail, elapsedMs = 0) { log(actor, action, detail, elapsedMs); },
     claimNext(worker, leaseMs = 90000) {
       const now = Date.now();
-      for (const it of orderIntents(intents, facts)) {
+      for (const it of rankHypotheses(intents, facts, intentSimilarity)) {
         if (it.done || it.eliminated) continue;
         if (!it.claimedBy || it.claimedBy === worker
           || now - it.heartbeat > leaseMs) {
@@ -399,17 +414,27 @@ export function makeSuperBoard(task, onChange = null) {
     // 调用方注入词表），同分取最早；无匹配分退回顺序认领
     claimBest(worker, scoreFn, leaseMs = 90000) {
       const now = Date.now();
-      let best = null, bestScore = -1;
+      // 假设锦标赛并入认领：专长分主导（×2），锦标赛分
+      // （证据/支撑/成本）与对在跑意图的多样性惩罚作
+      // 次级排序——同专长时先验有证据的便宜假设，不与
+      // 其他路在跑方向近重复扎堆。
+      const running = intents.filter(x => !x.done && !x.eliminated
+        && x.claimedBy && x.claimedBy !== worker
+        && now - x.heartbeat <= leaseMs);
+      let best = null, bestScore = -Infinity, bestSpec = 0;
       for (const it of intents) {
         if (it.done || it.eliminated) continue;
         if (it.claimedBy && it.claimedBy !== worker
           && now - it.heartbeat <= leaseMs) continue;
-        const sc = scoreFn ? scoreFn(it.text) : 0;
-        if (sc > bestScore) { best = it; bestScore = sc; }
+        const spec = scoreFn ? scoreFn(it.text) : 0;
+        let sc = spec * 2 + hypothesisScore(it, facts) * 0.3
+          - it.id * 0.001;
+        for (const r of running) sc -= intentSimilarity(it.text, r.text) * 3;
+        if (sc > bestScore) { best = it; bestScore = sc; bestSpec = spec; }
       }
       if (!best) return null;
       best.claimedBy = worker; best.heartbeat = now;
-      log(worker, 'claim', `I${best.id}（专长分 ${bestScore}）`);
+      log(worker, 'claim', `I${best.id}（专长分 ${bestSpec}，锦标赛分 ${bestScore.toFixed(2)}）`);
       notify();
       return best;
     },
@@ -506,7 +531,9 @@ export function makeSuperBoard(task, onChange = null) {
       if (folded) s += `（中段无证据事实折叠 ${folded} 条，钉住分诊/带证据/最近事实防忘上下文）\n`;
       if (flagCandidates.length)
         s += `flag候选（扫描工具/事实输出）：${flagCandidates.map(c => c.value + (c.suspect ? '（疑似诱饵）' : '')).join('、')}\n`;
-      s += '存活意图（按验证成本排序认领）：\n';
+      if (facts.length > 1)
+        s += factGraph(facts, intents, refuted, corrected).summary + '\n';
+      s += '存活意图（假设锦标赛排序认领：证据/支撑/成本/多样性）：\n';
       for (const it of intents) {
         if (it.eliminated || it.done) continue;
         const refs = it.refs.map(r => `F${r}`).join(',');

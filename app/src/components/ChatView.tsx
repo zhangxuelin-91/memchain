@@ -1,7 +1,7 @@
 // 中栏对话流：SLC 上下文条 + 消息气泡（用户右 / Agent 左，单文件 v45 L5432）。
 // 无消息时脱敏空状态 hero（无演示内容）。流式回复逐字上屏并跟随滚动；
 // 用户上翻看历史时不强拉到底部。
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { type Message } from '../lib/types';
 import { Markdown } from '../lib/markdown';
@@ -15,7 +15,7 @@ import { extractDeliverMarkers } from '../lib/deliverFile';
 import { DeliverableCard } from './Deliverables';
 import LaneRateTable from './LaneRateTable';
 import NarrationPanel from './NarrationPanel';
-import { copyText } from '../lib/ui';
+import { copyText, errText } from '../lib/ui';
 import { useTokRate } from '../lib/tokRate';
 import { speakText, stopSpeaking } from '../lib/tts';
 import {
@@ -797,6 +797,16 @@ export default function ChatView({ messages, sessionId = null, sessionTitle = '�
   const [showCount, setShowCount] = useState(120);
   const streamRef = useRef<HTMLDivElement>(null);
   const stickRef = useRef(true);
+  // 「显示更早」锚定（第6轮滚动跳位）：上方 prepend 120 条后
+  // scrollTop 不变=正在看的内容被顶下去一屏。记展开前
+  // scrollHeight，渲染后按高度差补 scrollTop，视口不动。
+  const prependAnchorRef = useRef<number | null>(null);
+  useLayoutEffect(() => {
+    const el = streamRef.current;
+    if (!el || prependAnchorRef.current === null) return;
+    el.scrollTop += el.scrollHeight - prependAnchorRef.current;
+    prependAnchorRef.current = null;
+  }, [showCount]);
   const [awayFromBottom, setAwayFromBottom] = useState(false);
   // 滚动中短暂显示滚动条（.is-scrolling，base.css）：停滚 0.9s 后摘掉，
   // 触屏/键盘滚动没有 hover 也能看见自己滚到哪了
@@ -894,6 +904,7 @@ export default function ChatView({ messages, sessionId = null, sessionTitle = '�
   } | null>(null);
   const [dragX, setDragX] = useState<{ idx: number; dx: number } | null>(null);
   const longPressRef = useRef<number | undefined>(undefined);
+  const jumpNonceRef = useRef(0);
   const multiDragRef = useRef<{ value: boolean } | null>(null);
   useEffect(() => () => {
     stopSpeaking();
@@ -903,12 +914,23 @@ export default function ChatView({ messages, sessionId = null, sessionTitle = '�
   useEffect(() => {
     setSelBar(null); setMsgMenu(null); setEditDlg(null);
     setMultiMode(false); setMultiSel(new Set());
-  }, [sessionId]);
+    // 切会话重置渲染窗口并贴底（第6轮）：旧版 showCount/stick
+    // 跨会话残留——上一会话展开过 240 条、或上翻阅读中切过来，
+    // 新会话打开在半截历史处。收藏跳转（jumpRequest 新 nonce）
+    // 时让下方跳转 effect 定位，这里不抢滚动。
+    setShowCount(120);
+    if (!jumpRequest || jumpRequest.nonce === jumpNonceRef.current) {
+      stickRef.current = true;
+      requestAnimationFrame(() => {
+        const el = streamRef.current;
+        if (el && stickRef.current) el.scrollTop = el.scrollHeight;
+      });
+    }
+  }, [sessionId]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => {
     if (consoleOpen) { setSelBar(null); setMsgMenu(null); }
   }, [consoleOpen]);
   // 收藏夹跳转
-  const jumpNonceRef = useRef(0);
   useEffect(() => {
     if (!jumpRequest || jumpRequest.nonce === jumpNonceRef.current) return;
     jumpNonceRef.current = jumpRequest.nonce;
@@ -962,7 +984,7 @@ export default function ChatView({ messages, sessionId = null, sessionTitle = '�
     if (!selBar && !msgMenu) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== 'Escape') return;
-      e.preventDefault(); e.stopPropagation();
+      e.preventDefault(); e.stopImmediatePropagation();
       setSelBar(null); setMsgMenu(null);
     };
     const onDown = (e: PointerEvent) => {
@@ -982,7 +1004,7 @@ export default function ChatView({ messages, sessionId = null, sessionTitle = '�
     if (!multiMode && !editDlg) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== 'Escape') return;
-      e.preventDefault(); e.stopPropagation();
+      e.preventDefault(); e.stopImmediatePropagation();
       if (editDlg) setEditDlg(null);
       else { setMultiMode(false); setMultiSel(new Set()); }
     };
@@ -1029,7 +1051,7 @@ export default function ChatView({ messages, sessionId = null, sessionTitle = '�
       onNotice?.(`已创建文档 ${file}（${idxs.length} 条，右侧「文件」里可预览）`);
       exitMulti();
     } catch (e) {
-      onNotice?.(`创建文档失败：${e instanceof Error ? e.message : String(e)}`);
+      onNotice?.(`创建文档失败：${errText(e)}`);
     }
   };
   const bubblePointer = (idx: number) => ({
@@ -1190,7 +1212,11 @@ export default function ChatView({ messages, sessionId = null, sessionTitle = '�
               <button
                 type="button" className="chip-btn"
                 style={{ marginLeft: 8 }}
-                onClick={() => setShowCount((n) => n + 120)}
+                onClick={() => {
+                  prependAnchorRef.current =
+                    streamRef.current?.scrollHeight ?? null;
+                  setShowCount((n) => n + 120);
+                }}
               >显示更早 120 条</button>
             </div>
           )}

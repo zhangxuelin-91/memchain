@@ -93,14 +93,54 @@ pub(crate) fn upstream_reason(body: &str, max_chars: usize) -> String {
 
 /// 非 2xx → ModelError。`context` 是 sidecar 各处的前缀口径：
 /// 对话「模型接口」、拉模型「拉取失败」、embedding「embedding 接口」。
+#[allow(dead_code)] // 无 Retry-After 的旧入口，单测与回退路径保留
 pub(crate) fn http_error(context: &str, status: u16, body: &str, max_chars: usize) -> ModelError {
+    http_error_retry(context, status, body, max_chars, None)
+}
+
+/// 带 Retry-After 的非 2xx 映射（第9轮限流）：响应头秒数优先，
+/// 其次正文 error.retry_after / retry_after_ms；拼进错误串
+/// 「（Retry-After: Ns）」供替补层解析冷却，不提前撞限流。
+/// 封顶 3600s，畸形/HTTP-date 形态忽略不猜。
+pub(crate) fn http_error_retry(
+    context: &str,
+    status: u16,
+    body: &str,
+    max_chars: usize,
+    retry_after_secs: Option<u64>,
+) -> ModelError {
     let reason = upstream_reason(body, max_chars);
-    let message = if reason.is_empty() {
+    let mut message = if reason.is_empty() {
         format!("{context} {status}")
     } else {
         format!("{context} {status}：{reason}")
     };
+    let secs = retry_after_secs
+        .filter(|v| *v > 0)
+        .or_else(|| body_retry_after_secs(body));
+    if let Some(secs) = secs {
+        message.push_str(&format!("（Retry-After: {}s）", secs.min(3600)));
+    }
     ModelError::Http { status, message }
+}
+
+fn body_retry_after_secs(body: &str) -> Option<u64> {
+    let v = serde_json::from_str::<serde_json::Value>(body).ok()?;
+    let err = v.get("error");
+    let pick = |o: Option<&serde_json::Value>, k: &str| {
+        o.and_then(|x| x.get(k)).and_then(|x| x.as_f64())
+    };
+    if let Some(ms) = pick(err, "retry_after_ms").or_else(|| pick(Some(&v), "retry_after_ms")) {
+        if ms > 0.0 {
+            return Some(((ms / 1000.0).ceil() as u64).max(1));
+        }
+    }
+    let secs = pick(err, "retry_after").or_else(|| pick(Some(&v), "retry_after"))?;
+    if secs > 0.0 {
+        Some((secs.ceil() as u64).max(1))
+    } else {
+        None
+    }
 }
 
 /// reqwest 错误 → ModelError。`context` 如「模型接口连接失败」；
@@ -158,6 +198,27 @@ mod tests {
         // 空正文只留状态码
         let e = http_error("模型接口", 500, "", 300);
         assert_eq!(e.to_string(), "模型接口 500");
+    }
+
+    #[test]
+    fn http_error_carries_retry_after() {
+        // 响应头优先
+        let e = http_error_retry(
+            "模型接口", 429,
+            r#"{"error":{"message":"slow down","retry_after":5}}"#, 300, Some(120));
+        assert_eq!(
+            e.to_string(),
+            "模型接口 429：slow down（Retry-After: 120s）");
+        // 无头时读正文 retry_after_ms
+        let e = http_error(
+            "模型接口", 429,
+            r#"{"error":{"message":"slow down","retry_after_ms":90500}}"#, 300);
+        assert!(e.to_string().contains("Retry-After: 91s"), "{e}");
+        // 封顶 3600、零/负忽略
+        let e = http_error_retry("模型接口", 429, "", 300, Some(99999));
+        assert!(e.to_string().contains("Retry-After: 3600s"), "{e}");
+        let e = http_error_retry("模型接口", 429, "", 300, Some(0));
+        assert_eq!(e.to_string(), "模型接口 429");
     }
 
     #[test]

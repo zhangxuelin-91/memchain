@@ -2,6 +2,12 @@
 <html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>忆链 MemChain</title>
+<script>
+// 同 app/index.html 预绘制口径：夜间用户启动页不再先亮后黑。
+try{var t=localStorage.getItem('memchain-theme')==='light'?'light':'dark';
+document.documentElement.dataset.theme=t;}catch(e){
+document.documentElement.dataset.theme='dark';}
+</script>
 <style>
 *{box-sizing:border-box;margin:0;padding:0}
 body{font-family:"Microsoft YaHei","PingFang SC",system-ui,sans-serif;background:#f4f4f6;color:#111;min-height:100vh;display:flex;align-items:center;justify-content:center;overflow:hidden;user-select:none;-webkit-user-select:none}
@@ -31,6 +37,15 @@ body::before{content:"";position:fixed;inset:0;background:radial-gradient(720px 
 .mc-dot{width:14px;height:14px;border-radius:50%;border:none;padding:0;display:grid;place-items:center;font-size:10px;color:rgba(0,0,0,.55);cursor:pointer}
 .mc-dot span{opacity:0;font-weight:800}#mcTraffic:hover .mc-dot span{opacity:1}
 .red{background:#ff5f57}.yellow{background:#febc2e}.green{background:#28c840}
+html[data-theme="dark"] body{background:#2e2e2e;color:#f2f2f2}
+html[data-theme="dark"] body::before{background:radial-gradient(720px 460px at 18% 8%,rgba(255,255,255,.10),transparent 60%),radial-gradient(640px 420px at 86% 88%,rgba(240,151,138,.16),transparent 62%)}
+html[data-theme="dark"] .orbit{border-color:rgba(255,255,255,.16)}
+html[data-theme="dark"] .p{background:#f2f2f2}
+html[data-theme="dark"] .word div{color:#ababab}
+html[data-theme="dark"] .bar{background:rgba(255,255,255,.16)}
+html[data-theme="dark"] #errbox{background:rgba(56,56,56,.78);border-color:rgba(255,255,255,.14)}
+html[data-theme="dark"] #errbox .log{color:#ababab}
+html[data-theme="dark"] #retry{background:#f2f2f2;color:#1a1a1a}
 @media (prefers-reduced-motion:reduce){.orbit,.m,.p,.bar i{animation:none}.p{opacity:.8;transform:translate(var(--tx),var(--ty))}}
 </style></head>
 <body data-tauri-drag-region>

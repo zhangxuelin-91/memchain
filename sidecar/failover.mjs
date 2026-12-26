@@ -22,10 +22,28 @@
 // 拼接、工具副作用重跑；部分产出保留、错误明示。
 // 全链都挂：抛错逐个列明每个 slot 的失败类别，不假装成功。
 
+import { jitteredCooldown } from './innovation.mjs';
+
 export const PROBE_OK_N = 2;
 export const COOLDOWN_BASE_MS = 60_000;
 export const COOLDOWN_CAP_MS = 600_000;
 export const MAX_SUBSTITUTES = 6;
+/** Retry-After 尊重上限：厂商说等多久就等多久，封顶 1 小时防假头锁死 */
+export const RETRY_AFTER_CAP_MS = 3_600_000;
+
+/** 从错误文本解析 Retry-After（core 把响应头拼进错误串
+ * 「（Retry-After: 120s）」；也认 retry_after_ms / retry-after: 120）。
+ * 无/畸形返回 0。限流冷却取 max(退避, Retry-After)，不提前撞限流。 */
+export function parseRetryAfterMs(message = '') {
+  const m = String(message || '');
+  let hit = m.match(/retry[-_ ]?after([-_ ]?ms)?\s*[:=]\s*(\d+(?:\.\d+)?)\s*(ms|s|秒)?/i);
+  if (!hit) return 0;
+  const n = Number(hit[2]);
+  if (!Number.isFinite(n) || n <= 0) return 0;
+  const unit = (hit[3] || '').toLowerCase();
+  const ms = (unit === 'ms' || hit[1]) ? n : n * 1000;
+  return Math.min(RETRY_AFTER_CAP_MS, Math.round(ms));
+}
 
 export const CATEGORY_LABEL = {
   rate_limit: '限流', auth: '密钥/权限', quota: '额度不足',
@@ -98,7 +116,7 @@ export function blankHealth(slot) {
 }
 
 /** 记一笔健康账（原地改 health[slot] 并返回它） */
-export function recordHealth(health, slot, ok, { ms = 0, category = '', error = '', now = Date.now() } = {}) {
+export function recordHealth(health, slot, ok, { ms = 0, category = '', error = '', now = Date.now(), retryAfterMs = 0 } = {}) {
   const h = health[slot] ?? (health[slot] = blankHealth(slot));
   if (ms > 0) h.latencyEmaMs = h.latencyEmaMs
     ? Math.round(h.latencyEmaMs * 0.7 + ms * 0.3) : Math.round(ms);
@@ -113,7 +131,9 @@ export function recordHealth(health, slot, ok, { ms = 0, category = '', error = 
     h.lastError = String(error || '').slice(0, 160);
     // 单模型熔断冷却（与旧账本同口径 15s 起翻倍、300s 封顶）：
     // 只影响健康分展示与同链排序提示，不单独决定选路（选路看 laneState）
-    h.cooldownUntil = now + Math.min(300_000, 15_000 * 2 ** Math.min(4, h.streak - 1));
+    h.cooldownUntil = now + Math.max(
+      Math.min(300_000, 15_000 * 2 ** Math.min(4, h.streak - 1)),
+      Math.min(RETRY_AFTER_CAP_MS, retryAfterMs || 0));
   }
   return h;
 }
@@ -144,19 +164,29 @@ export function sanitizeLaneState(raw, chain) {
  *   （全替补都挂时主选作最后手段真试一次，不直接报错放弃）
  * - 替补中且冷却已满：主选试探在前 → active → 其余替补
  */
-export function attemptOrder(chain, st, now = Date.now()) {
+export function attemptOrder(chain, st, now = Date.now(), health = null) {
   const primary = chain[0];
+  // 健康度排序：替补里健康冷却中的排到温暖替补之后（仍保留
+  // 作最后手段真试）；主选位置不变（试探/垫底口径不被健康账改）
+  const warmFirst = (slots) => {
+    if (!health) return slots;
+    const cooling = (x) => (health[x]?.cooldownUntil || 0) > now;
+    const warm = slots.filter((x) => !cooling(x));
+    return warm.length ? [...warm, ...slots.filter(cooling)] : slots;
+  };
   if (!st || st.active === primary || !chain.includes(st.active))
-    return { order: [...chain], probing: false };
+    return { order: [primary, ...warmFirst(chain.slice(1))], probing: false };
   const idx = chain.indexOf(st.active);
   const rest = [...chain.slice(idx + 1), ...chain.slice(1, idx)];
   if (now < (st.cooldownUntil || 0))
-    return { order: [st.active, ...rest, primary], probing: false };
-  return { order: [primary, st.active, ...rest], probing: true };
+    return { order: [...warmFirst([st.active, ...rest]), primary], probing: false };
+  return { order: [primary, ...warmFirst([st.active, ...rest])], probing: true };
 }
 
-const cooldownFor = fails =>
-  Math.min(COOLDOWN_CAP_MS, COOLDOWN_BASE_MS * 2 ** Math.max(0, fails - 1));
+// V16：确定性抖动退避（多路同挂错开试探）+ Retry-After 优先
+const cooldownFor = (fails, slot = '', errMsg = '') =>
+  Math.max(jitteredCooldown(slot, fails, COOLDOWN_BASE_MS, COOLDOWN_CAP_MS),
+    Math.min(COOLDOWN_CAP_MS, parseRetryAfterMs(errMsg)));
 
 /**
  * 带替补执行一轮：call(slot) 返回文本或抛错（err 可带 .status/.reason/
@@ -172,7 +202,7 @@ export async function runWithFailover({ chain, state = {}, health = {}, call, on
   Object.assign(state, st); // 调用方持有同一对象看得到更新
   const emit = (kind, text, slot, category = '') =>
     onEvent?.({ kind, text, slot, category, at: now() });
-  const { order, probing } = attemptOrder(clean, st, now());
+  const { order, probing } = attemptOrder(clean, st, now(), health);
   if (probing)
     emit('lane-failover', `主模型 ${primary} 冷却期满，试探恢复（需连续成功 ${PROBE_OK_N} 次才换回，当前 ${st.probeOk}/${PROBE_OK_N}）`, primary);
   const failures = [];
@@ -203,28 +233,34 @@ export async function runWithFailover({ chain, state = {}, health = {}, call, on
           `已切换替补模型 ${slot}${isDegraded(primary, slot) ? '（能力弱于主模型，降级运行）' : ''}，后续轮次继续用替补，主模型恢复后自动换回`,
           slot);
       }
+      Object.assign(state, st); // V16 状态回写防续跑丢冷却
       return { text, slot, degraded: isDegraded(primary, slot) };
     } catch (e) {
       const category = e?.category
         || classifyError(e?.status, e?.message, e?.reason);
-      if (category !== 'aborted')
+      const retryAfterMs = Math.max(
+        Number(e?.retryAfterMs) || 0, parseRetryAfterMs(e?.message));
+      // 停止/参数问题不是模型故障：不记健康账、不罚主选冷却
+      // （旧口径用户点停止也把主选打进冷却，下一轮被迫走替补；
+      // 试探中停止不清已攒的 probeOk）
+      const penalize = category !== 'aborted' && category !== 'bad_request';
+      if (penalize)
         recordHealth(health, slot, false,
-          { ms: now() - t0, category, error: e?.message, now: now() });
+          { ms: now() - t0, category, error: e?.message, now: now(), retryAfterMs });
       failures.push(`${slot}（${CATEGORY_LABEL[category] || category}）`);
-      if (slot === primary && st.active !== primary) {
-        // 试探/垫底主选又失败：冷却翻倍，继续走替补不中断
+      if (slot === primary && penalize && failoverWorthy(category)) {
         st.primaryFails += 1; st.probeOk = 0;
-        st.cooldownUntil = now() + cooldownFor(st.primaryFails);
-        emit('lane-failover',
-          `主模型 ${primary} 仍不可用（${CATEGORY_LABEL[category]}），继续用替补 ${st.active}，${Math.round(cooldownFor(st.primaryFails) / 1000)}s 后再试探`,
-          primary, category);
-      } else if (slot === primary) {
-        st.primaryFails += 1;
-        st.cooldownUntil = now() + cooldownFor(st.primaryFails);
+        const cool = Math.max(cooldownFor(st.primaryFails), retryAfterMs);
+        st.cooldownUntil = now() + cool;
+        if (st.active !== primary)
+          emit('lane-failover',
+            `主模型 ${primary} 仍不可用（${CATEGORY_LABEL[category]}），继续用替补 ${st.active}，${Math.round(cool / 1000)}s 后再试探`,
+            primary, category);
       }
       const canSwitch = i < order.length - 1 && !e?.partial
         && failoverWorthy(category);
       if (!canSwitch) {
+        Object.assign(state, st);
         if (e?.partial) throw e; // 部分产出已入黑板，上层保留明示
         // 不值得切换的错误（参数问题等）原样抛，不吞具体原因
         if (failures.length > 1 || failoverWorthy(category))

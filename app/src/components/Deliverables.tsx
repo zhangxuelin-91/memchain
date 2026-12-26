@@ -703,10 +703,13 @@ export function DeliverableCard({ file, onMention }: {
   useEffect(() => {
     if (!viewer) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') closeViewer();
+      if (e.key !== 'Escape') return;
+      // 只关预览，不连带 App Esc 关面板/抽屉（第6轮）
+      e.preventDefault(); e.stopImmediatePropagation();
+      closeViewer();
     };
-    document.addEventListener('keydown', onKey);
-    return () => document.removeEventListener('keydown', onKey);
+    document.addEventListener('keydown', onKey, true);
+    return () => document.removeEventListener('keydown', onKey, true);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [viewer]);
 

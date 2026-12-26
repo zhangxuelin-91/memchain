@@ -10,7 +10,7 @@ use std::io::Read;
 use std::time::Duration;
 
 use crate::effort::apply_reasoning_effort;
-use crate::error::{http_error, transport_error, ModelError};
+use crate::error::{http_error_retry, transport_error, ModelError};
 use crate::sse::SseParser;
 use crate::types::{
     build_chat_body, build_chat_body_with_tools, build_embedding_body, parse_chat_chunk,
@@ -257,6 +257,14 @@ impl OpenAiClient {
 
     /// 发请求并读完整正文；非 2xx 按上下文映射错误
     /// （`err_context`/`err_excerpt` 对齐 sidecar 各处前缀与截断长度）。
+    fn retry_after_secs(resp: &reqwest::blocking::Response) -> Option<u64> {
+        resp.headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|v| *v > 0)
+    }
+
     fn send_text(
         &self,
         spec: &HttpRequestSpec,
@@ -267,12 +275,14 @@ impl OpenAiClient {
     ) -> Result<String, ModelError> {
         let mut resp = self.send(spec, timeout, conn_context)?;
         let status = resp.status().as_u16();
+        let retry_after = Self::retry_after_secs(&resp);
         let mut bytes = Vec::new();
         resp.read_to_end(&mut bytes)
             .map_err(|e| ModelError::Transport(format!("{conn_context}：读取响应失败（{e}）")))?;
         let text = String::from_utf8_lossy(&bytes).into_owned();
         if !(200..300).contains(&status) {
-            return Err(http_error(err_context, status, &text, err_excerpt));
+            return Err(http_error_retry(
+                err_context, status, &text, err_excerpt, retry_after));
         }
         Ok(text)
     }
@@ -317,10 +327,12 @@ impl OpenAiClient {
         let mut resp = self.send(&spec, STREAM_TIMEOUT, "模型接口连接失败")?;
         let status = resp.status().as_u16();
         if !(200..300).contains(&status) {
+            let retry_after = Self::retry_after_secs(&resp);
             let mut bytes = Vec::new();
             let _ = resp.read_to_end(&mut bytes);
             let text = String::from_utf8_lossy(&bytes);
-            return Err(http_error("模型接口", status, &text, 300));
+            return Err(http_error_retry(
+                "模型接口", status, &text, 300, retry_after));
         }
         Ok(ChatStream {
             resp,

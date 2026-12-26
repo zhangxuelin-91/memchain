@@ -35,8 +35,8 @@ import {
 } from '../lib/teamCollab';
 import { selectedSuperSlots, useAppStore } from '../store/useAppStore';
 import {
-  IconCheck, IconLayout, IconScope, IconStar,
-  IconTeam,
+  IconCheck, IconGear, IconLayout, IconRefresh, IconScope,
+  IconStar, IconTable, IconTeam, IconUser,
 } from './icons';
 import { copyText, useEscape, errText } from '../lib/ui';
 import McSelect from './McSelect';
@@ -2474,18 +2474,22 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
     e.stopPropagation();
     setCtxMenu({ id, x: e.clientX, y: e.clientY });
   };
-  useEscape(() => { setCtxMenu(null); setRemarkEdit(null); },
-    { enabled: !!ctxMenu || !!remarkEdit, capture: true });
-  useEscape(() => setAddDrawerOpen(false),
-    { enabled: addDrawerOpen, capture: true });
-  useEscape(() => setFriendPanelOpen(false),
-    { enabled: friendPanelOpen, capture: true });
-  useEscape(() => setSkillEdit(null),
-    { enabled: !!skillEdit, capture: true });
-  useEscape(() => setTeamDrawer(null),
-    { enabled: !!teamDrawer, capture: true });
-  useEscape(() => setModelEdit(null),
-    { enabled: !!modelEdit, capture: true });
+  // 一次 Esc 只关最上层（第6轮）：旧写法六个 capture 监听
+  // 同挂 document，stopPropagation 拦不住同节点监听，开着
+  // 抽屉+编辑框按一次 Esc 全关。合并一条链按层级关：
+  // 右击菜单/备注 > 模型/Skill 编辑 > 添加/好友抽屉 > 团队抽屉。
+  useEscape(() => {
+    if (ctxMenu || remarkEdit) { setCtxMenu(null); setRemarkEdit(null); return; }
+    if (modelEdit) { setModelEdit(null); return; }
+    if (skillEdit) { setSkillEdit(null); return; }
+    if (addDrawerOpen) { setAddDrawerOpen(false); return; }
+    if (friendPanelOpen) { setFriendPanelOpen(false); return; }
+    if (teamDrawer) setTeamDrawer(null);
+  }, {
+    enabled: !!(ctxMenu || remarkEdit || modelEdit || skillEdit
+      || addDrawerOpen || friendPanelOpen || teamDrawer),
+    capture: true,
+  });
 
   const saveRemark = (id: string, value: string) => {
     const next = { ...remarks };
@@ -5723,11 +5727,11 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
                 </button>
               );
             })}
-            <button className={teamView === 'info' && !teamDrawer ? 'on' : ''} onClick={() => { setTeamView('info'); setTeamDrawer(null); }} title="协作信息">◈</button>
-            <button className={teamView === 'god' && !teamDrawer ? 'on' : ''} onClick={() => { setTeamView('god'); setTeamDrawer(null); }} title="上帝视角">◎</button>
-            <button className={teamDrawer === 'room' ? 'on' : ''} onClick={() => setTeamDrawer('room')} title="房间设置">⚙</button>
-            <button className={teamDrawer === 'flow' ? 'on' : ''} onClick={() => setTeamDrawer('flow')} title="动态">↻</button>
-            <button className={teamDrawer === 'friends' ? 'on' : ''} onClick={() => setTeamDrawer('friends')} title="好友申请/私信">☆</button>
+            <button className={teamView === 'info' && !teamDrawer ? 'on' : ''} aria-pressed={teamView === 'info' && !teamDrawer} aria-label="协作信息" onClick={() => { setTeamView('info'); setTeamDrawer(null); }} title="协作信息">{IconTable}</button>
+            <button className={teamView === 'god' && !teamDrawer ? 'on' : ''} aria-pressed={teamView === 'god' && !teamDrawer} aria-label="上帝视角" onClick={() => { setTeamView('god'); setTeamDrawer(null); }} title="上帝视角">{IconLayout}</button>
+            <button className={teamDrawer === 'room' ? 'on' : ''} aria-pressed={teamDrawer === 'room'} aria-label="房间设置" onClick={() => setTeamDrawer('room')} title="房间设置">{IconGear}</button>
+            <button className={teamDrawer === 'flow' ? 'on' : ''} aria-pressed={teamDrawer === 'flow'} aria-label="动态" onClick={() => setTeamDrawer('flow')} title="动态">{IconRefresh}</button>
+            <button className={teamDrawer === 'friends' ? 'on' : ''} aria-pressed={teamDrawer === 'friends'} aria-label="好友申请/私信" onClick={() => setTeamDrawer('friends')} title="好友申请/私信">{IconUser}</button>
           </nav>
           <div className="team-refactor-main">
         {teamView === 'info' && (<>

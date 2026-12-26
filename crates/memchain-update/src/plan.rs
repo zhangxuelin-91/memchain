@@ -217,11 +217,40 @@ pub fn candidate_threshold<'a>(current: &'a str, ignore_version: Option<&'a str>
 /// version+sha 去重（保先到者）、版本降序；一路都没有新版时
 /// 返回见过的最高版单个（供界面展示最新版）；输入为空返回空。
 pub fn rank_candidates(manifests: Vec<Manifest>, threshold: &str) -> Vec<Manifest> {
+    rank_candidates_repair(manifests, threshold, threshold, "")
+}
+
+/// 同版修复包判定（第9轮假更新显形）：manifest 与当前同版、
+/// 包 sha 与已装包 sha 已知且不同 = 发布方原地修包，应装；
+/// 已装 sha 未知（存量安装未记录）不判，避免每轮重装同版循环。
+pub fn is_repair_candidate(
+    manifest: &Manifest,
+    current: &str,
+    installed_sha: &str,
+) -> bool {
+    cmp_ver(&manifest.version, current) == Ordering::Equal
+        && !installed_sha.is_empty()
+        && !manifest.memo_sha256().is_empty()
+        && manifest.memo_sha256() != installed_sha
+}
+
+/// rank_candidates + 同版修复包：同版 sha 不同的候选也进
+/// 候选表（排在更高版本之后）；回滚钉住版不被修复包绕过
+/// （threshold 高于 current 时同版修复不进表）。
+pub fn rank_candidates_repair(
+    manifests: Vec<Manifest>,
+    current: &str,
+    threshold: &str,
+    installed_sha: &str,
+) -> Vec<Manifest> {
     let mut candidates: Vec<Manifest> = Vec::new();
     let mut seen: Vec<String> = Vec::new();
     let mut best: Option<Manifest> = None;
     for m in manifests {
-        if cmp_ver(&m.version, threshold) == Ordering::Greater {
+        if cmp_ver(&m.version, threshold) == Ordering::Greater
+            || (cmp_ver(threshold, current) == Ordering::Equal
+                && is_repair_candidate(&m, current, installed_sha))
+        {
             let key = m.candidate_key();
             if !seen.contains(&key) {
                 seen.push(key);
@@ -293,10 +322,28 @@ pub fn decide(
     memos: &[FailedMemo],
     now_ms: i64,
 ) -> UpdateDecision {
+    decide_repair(manifest, current, shell_version, ignore_version, memos, now_ms, "")
+}
+
+/// decide + 同版修复包：同版 sha 不同（已装 sha 已知）按
+/// Install 走（仍受钉版/退避 memo 约束），不再报「已是最新」
+/// 让修复包永远落不了地。
+#[allow(clippy::too_many_arguments)]
+pub fn decide_repair(
+    manifest: &Manifest,
+    current: &str,
+    shell_version: &str,
+    ignore_version: Option<&str>,
+    memos: &[FailedMemo],
+    now_ms: i64,
+    installed_sha: &str,
+) -> UpdateDecision {
     if needs_reinstall(manifest, shell_version) {
         return UpdateDecision::NeedsReinstall;
     }
-    if cmp_ver(&manifest.version, current) != Ordering::Greater {
+    if cmp_ver(&manifest.version, current) != Ordering::Greater
+        && !is_repair_candidate(manifest, current, installed_sha)
+    {
         return UpdateDecision::UpToDate;
     }
     if let Some(ignore) = ignore_version {
@@ -577,6 +624,33 @@ mod tests {
         assert_eq!(ranked[0].version, "0.3.26");
         // 空输入空输出
         assert!(rank_candidates(vec![], "0.3.26").is_empty());
+    }
+
+    #[test]
+    fn same_version_repair_package_installs() {
+        // 同版修包：已装 sha 已知且不同 → Install；未知/相同 → UpToDate
+        let m = manifest("0.5.9", SHA_B);
+        assert_eq!(
+            decide_repair(&m, "0.5.9", "0.5.9", None, &[], T0, SHA_A),
+            UpdateDecision::Install);
+        assert_eq!(
+            decide_repair(&m, "0.5.9", "0.5.9", None, &[], T0, SHA_B),
+            UpdateDecision::UpToDate);
+        assert_eq!(
+            decide_repair(&m, "0.5.9", "0.5.9", None, &[], T0, ""),
+            UpdateDecision::UpToDate);
+        // 回滚钉住更高版时修复包不绕过钉版
+        assert_eq!(
+            decide_repair(&m, "0.5.9", "0.5.9", Some("0.6.0"), &[], T0, SHA_A),
+            UpdateDecision::PinnedByRollback);
+        // rank：修复包进候选表；钉版阈值更高时不进
+        let ranked = rank_candidates_repair(
+            vec![manifest("0.5.9", SHA_B)], "0.5.9", "0.5.9", SHA_A);
+        assert_eq!(ranked.len(), 1);
+        assert_eq!(ranked[0].sha256.as_deref(), Some(SHA_B));
+        let ranked = rank_candidates_repair(
+            vec![manifest("0.5.9", SHA_B)], "0.5.9", "0.6.0", SHA_A);
+        assert_eq!(ranked.len(), 1); // 仅作最高版展示，decide 仍钉住
     }
 
     #[test]

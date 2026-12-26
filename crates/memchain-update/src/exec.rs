@@ -31,7 +31,7 @@ use crate::manifest::{
     check_package_version, is_allowed_update_file, is_valid_semver, is_valid_sha256_hex,
     parse_manifest, sha256_hex, verify_sha256, InstallerInfo, Manifest, FRONTEND_DIST_PREFIX,
 };
-use crate::{cmp_ver, rank_candidates};
+use crate::{cmp_ver, is_repair_candidate, rank_candidates_repair};
 use std::cmp::Ordering;
 
 /// 执行层错误：`status` 对齐 sidecar Error.status（400 坏包拒绝、
@@ -254,6 +254,18 @@ pub fn fetch_candidates<F: Fetcher + Send + Sync + 'static>(
     sources: &[String],
     threshold: &str,
 ) -> ExecResult<Vec<Candidate>> {
+    fetch_candidates_repair(fetcher, sources, threshold, threshold, "")
+}
+
+/// fetch_candidates + 同版修复包（current/installed_sha 见
+/// plan::is_repair_candidate；同版 sha 不同也算候选触发竞速收尾）。
+pub fn fetch_candidates_repair<F: Fetcher + Send + Sync + 'static>(
+    fetcher: &Arc<F>,
+    sources: &[String],
+    current: &str,
+    threshold: &str,
+    installed_sha: &str,
+) -> ExecResult<Vec<Candidate>> {
     if sources.is_empty() {
         return Ok(Vec::new());
     }
@@ -308,7 +320,8 @@ pub fn fetch_candidates<F: Fetcher + Send + Sync + 'static>(
                             fresh_responded = true;
                         }
                         if grace_until.is_none()
-                            && cmp_ver(&m.version, threshold) == Ordering::Greater
+                            && (cmp_ver(&m.version, threshold) == Ordering::Greater
+                                || is_repair_candidate(&m, current, installed_sha))
                         {
                             grace_until =
                                 Some(Instant::now() + Duration::from_millis(700));
@@ -333,11 +346,14 @@ pub fn fetch_candidates<F: Fetcher + Send + Sync + 'static>(
         src_by_key.entry(m.candidate_key()).or_insert(src);
         manifests.push(m);
     }
-    let ranked = rank_candidates(manifests, threshold);
+    let ranked = rank_candidates_repair(manifests, current, threshold, installed_sha);
     if !fresh_responded
         && ranked
             .first()
-            .map(|m| cmp_ver(&m.version, threshold) != Ordering::Greater)
+            .map(|m| {
+                cmp_ver(&m.version, threshold) != Ordering::Greater
+                    && !is_repair_candidate(m, current, installed_sha)
+            })
             .unwrap_or(true)
     {
         return Err(UpdateExecError::failed(

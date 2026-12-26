@@ -9,6 +9,7 @@ import { createPortal } from 'react-dom';
 import * as api from '../lib/api';
 import type { Session } from '../lib/types';
 import { IconClose, IconSearch } from './icons';
+import { errText } from '../lib/ui';
 
 type Scope = 'all' | 'current' | 'id';
 
@@ -76,7 +77,7 @@ export default function TopSearch({ sessions, activeId, online, onOpen }: {
         .catch((e: unknown) => {
           if (seqRef.current !== seq) return;
           setHits([]);
-          setError(`搜索失败：${e instanceof Error ? e.message : String(e)}`);
+          setError(`搜索失败：${errText(e)}`);
         })
         .finally(() => { if (seqRef.current === seq) setBusy(false); });
     }, 180);

@@ -7,8 +7,13 @@ const publish = read('crates/memchain-update/src/bin/publish-update.rs');
 const manifest = JSON.parse(read('update/manifest.json'));
 let pass = 0, fail = 0;
 const ok = (n, c) => { c ? pass++ : (fail++, console.log('FAIL', n)); };
-ok('status轮询比current', app.includes('ev.current !== uiVer'));
-ok('不在生成中才reload', app.includes('useAppStore.getState().busyIds.length === 0'));
+ok('status轮询走maybeHotReload', app.includes('maybeHotReload(ev.current)'));
+ok('生成中/输入中/弹窗推迟reload不打断',
+  app.includes('shouldDeferReload({')
+  && app.includes('busyCount: useAppStore.getState().busyIds.length'));
+ok('reload前不预写ui-version冒充已更新',
+  !app.includes("sessionStorage.setItem('memchain-ui-version', ev.current)")
+  && app.includes('markPendingReload'));
 ok('publish同版合并sha', publish.includes('同版 installer 合并 sha'));
 ok('manifest installer有sha', /^[0-9a-f]{64}$/.test(manifest.installer?.sha256 ?? ''));
 ok('版本两处一致', read('sidecar/server.mjs').includes(

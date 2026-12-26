@@ -13,8 +13,11 @@
 import { createServer } from 'node:http';
 import { bootstrapPrompt, estimateTokensJs, explorePrompt, makeSuperBoard, reasonPrompt } from './super-board.mjs';
 import { createNarrator } from './narration.mjs';
+import { evidenceChainWp, salvagePartial } from './innovation.mjs';
 import { isDegraded, runWithFailover, sanitizeLaneState } from './failover.mjs';
+import { analyzeVision, florenceAdapter, rapidOcrAdapter, renderVisionForModel, visionBoardLines } from './vision.mjs';
 import { classifyDifficulty, planLanes, escalateAfterBootstrap, makeLaneTracker, summaryPrompt, earlyStopSaved, laneSpecialty, specialtyScore, verifyPrompt } from './efficiency.mjs';
+import { planAttachment, attachmentPlanText, attachmentsFromTask, speculativePrefetch, planMemoryWarmup } from './pipeline.mjs';
 import { readFile, mkdir } from 'node:fs/promises';
 import { existsSync, statSync, readFileSync, writeFileSync, renameSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
@@ -153,7 +156,7 @@ const dataDir = resolve(dunce(process.env.MEMCHAIN_DATA_DIR) || join(here, '..',
 const dbPath = join(dataDir, 'memchain.db');
 const credPath = join(dataDir, 'credentials.json');
 const port = +(process.env.MEMCHAIN_PORT || 17890);
-const VERSION = '0.5.9';
+const VERSION = '0.6.0';
 // 默认工作区：壳传 MEMCHAIN_WORKSPACE=AppData/workspace 并预创建；
 // 无壳直跑时回退应用根 workspace。目录建不出来（被同名文件占、权限、
 // 只读安装目录）时退到数据目录下 workspace 再退用户目录，宁可换个
@@ -1849,8 +1852,58 @@ async function superMultiCompute(b, onEvent = () => {}, signal) {
   for (const h of (Array.isArray(b.hints) ? b.hints : []))
     board.addHint(String(h || ''), 'human');
   // 记忆复用同类题：召回经验进 hint 并标注来源防误套
+  // （门控 v2 在黑板内：套话重叠不注入，防误召带偏）
   for (const h of (Array.isArray(b.memoryHints) ? b.memoryHints : []))
     board.addMemoryHint(String(h || ''), 'memory');
+  // 附件预检+投机预取（第8轮/创新）：确定性计划先入板，
+  // 首路不用现猜第一步工具；贵动作只排队标注不预跑。
+  const attList = (Array.isArray(b.attachments) && b.attachments.length)
+    ? b.attachments.map(a => ({ name: String(a?.name || a?.path || a || ''),
+        path: String(a?.path || a?.savedPath || ''), size: Number(a?.size) || 0 }))
+    : attachmentsFromTask(task);
+  const attPlans = attList.filter(a => a.name).map(a => planAttachment(a.name, a.size));
+  if (attPlans.length) {
+    board.addHint(attachmentPlanText(attPlans), 'attach-plan');
+    onEvent({ event: 'progress', kind: 'attach-plan',
+      text: `附件预检：${attPlans.map(x => `${x.name}=${x.kind}→${x.firstTool}`).join('；')}` });
+  }
+  const prefetch = speculativePrefetch(task, attList);
+  if (prefetch.length)
+    board.logTrace('board', 'speculative-prefetch',
+      prefetch.map(x => `${x.tool}${x.queued ? '(排队)' : ''}:${x.why}`).join('；'));
+  // 记忆预热：带 sessionId 才查（隔离门，缺失不全库），
+  // 与后续准备并行；首轮提示前最多等 400ms，超时转跟进
+  // 轮 hint 注入，不串行拖首路。结果过门控 v2 才入板。
+  let warmupDone = null;
+  if (b.sessionId && b.useMemory !== false) {
+    const queries = planMemoryWarmup(task);
+    if (queries.length) {
+      const tWarm = Date.now();
+      warmupDone = (async () => {
+        let added = 0, rejected = 0;
+        for (const q of queries.slice(0, 2)) {
+          try {
+            const r = await coreData('memory.searchSession',
+              { q, sessionId: String(b.sessionId), limit: 5 },
+              { channel: 'read', timeout: 5000 });
+            const results = r?.body?.results || [];
+            for (const hit of results.slice(0, 3)) {
+              // 任务文本已含该记忆（前端已注入）不重复烧 token
+              if (hit.title && task.includes(String(hit.title).slice(0, 24))) continue;
+              const text = [hit.title, hit.body].filter(Boolean).join('：').slice(0, 400);
+              if (text && board.addMemoryHint(text, 'warmup')) added++;
+              else if (text) rejected++;
+            }
+          } catch { /* 预热失败不挡主链，黑板轨迹留痕 */ }
+        }
+        board.logTrace('board', 'memory-warmup',
+          `查询 ${queries.length} 条，注入 ${added}，门控拒 ${rejected}，耗时 ${Date.now() - tWarm}ms`);
+        onEvent({ event: 'progress', kind: 'memory-warmup',
+          text: `记忆预热：注入 ${added} 条，门控拒 ${rejected} 条（${Date.now() - tWarm}ms）` });
+        return added;
+      })();
+    }
+  }
   onEvent({ event: 'progress', kind: 'triage',
     text: `分诊：${board.triage.type}/${board.triage.difficulty} 工具链 ${board.triage.toolchain}` });
   for (const line of task.split('\n')) {
@@ -2030,6 +2083,12 @@ async function superMultiCompute(b, onEvent = () => {}, signal) {
           if (ev?.event === 'tool') produced = true;
           toolEv(ev);
         }).catch(e => {
+          // V16 打捞：完整协议行流式时已入板；断线尾行不完整
+          // 明示丢弃，半截事实不入板污染（此前静默丢失无记录）
+          const salv = salvagePartial(lineBuf + '\n');
+          if (lineBuf.trim())
+            board.logTrace(`路${i + 1}`, 'salvage',
+              `断线尾行丢弃「${lineBuf.trim().slice(0, 80)}」，完整行已入板 ${salv.lines.length} 条`);
           // 已出正文（事实可能已入黑板）不切换，避免拼接/重复入板
           if (produced) e.partial = true;
           if (signal?.aborted || laneCtl[i].signal.aborted) e.reason = 'aborted';
@@ -2106,6 +2165,11 @@ async function superMultiCompute(b, onEvent = () => {}, signal) {
   // 信号入板（见 bootstrapWaitMs），不串行等首路跑完。
   // Hint 首轮全体可见：bootstrap 显式带、explore 经提示尾部
   // 带；提示词快照建好后统一标记吸收，不重复注入。
+  // 预热竞速：本地检索通常毫秒级，等它进首轮；超 400ms
+  // 不等，完成后自动进跟进轮待吸收 hint。
+  if (warmupDone)
+    await Promise.race([warmupDone,
+      new Promise(r => setTimeout(r, 400))]);
   const hint0 = board.takePendingHints('首轮全体');
   const prompt0 = i => i === 0
     ? bootstrapPrompt(task, hint0)
@@ -2125,11 +2189,16 @@ async function superMultiCompute(b, onEvent = () => {}, signal) {
     ? Math.min(30000, Math.max(0,
       b.bootstrapWaitMs === undefined ? 10000
         : Math.trunc(Number(b.bootstrapWaitMs)) || 0)) : 0;
+  let bootstrapDone = false;
   const lanePromises = slots.map((slot, i) => (async () => {
     if (i > 0 && bootstrapWaitMs > 0 && !board.goal) {
       const sig0 = board.signalCount;
       const tEnd = Date.now() + bootstrapWaitMs;
+      // 首路已结束（成功/失败）立即放行其余路：旧口径只等
+      // 黑板信号变化，首路没写 FACT/INTENT 就干等满 10s，
+      // 超级多路假并发（其余路 10s 后才发出）
       while (Date.now() < tEnd && board.signalCount === sig0
+        && !bootstrapDone
         && !board.goal && !signal?.aborted && !budgetStopped)
         await waitBoard(Math.min(500, Math.max(1, tEnd - Date.now())));
       if (board.signalCount !== sig0)
@@ -2137,7 +2206,15 @@ async function superMultiCompute(b, onEvent = () => {}, signal) {
           `首轮带 bootstrap 首批事实入场（黑板信号 ${sig0}→${board.signalCount}）`);
     }
     if (board.goal && i > 0) return '（目标已由首路达成，本路未启动早停）';
-    return runLane(i, prompt0(i), i === 0 ? 'bootstrap' : 'explore');
+    if (i === 0) {
+      try {
+        return await runLane(i, prompt0(i), 'bootstrap');
+      } finally {
+        bootstrapDone = true;
+        wakeBoard();
+      }
+    }
+    return runLane(i, prompt0(i), 'explore');
   })());
   let settled = await Promise.allSettled(lanePromises.map((pr, i) =>
     pr.then(v => {
@@ -2337,7 +2414,7 @@ async function superMultiCompute(b, onEvent = () => {}, signal) {
   const okSteps = okEntries.map(e => e.x);
   let final;
   if (board.goal) {
-    final = `目标已由 ${board.goal.who} 达成：${board.goal.text}\n\n${board.render()}\n${board.renderTrace()}`;
+    final = `目标已由 ${board.goal.who} 达成：${board.goal.text}\n\n${evidenceChainWp(board.snapshot())}\n\n${board.render()}\n${board.renderTrace()}`;
   } else {
     final = okSteps.map(x => x.text).join('\n\n')
       + (budgetStopped ? `\n\n（token 预算熔断：累计约 ${totalTokens()} 触顶 ${tokenBudget}，未再开汇总调用，以上为各路原文与黑板）\n${board.render()}` : '');
@@ -3207,6 +3284,26 @@ const server = createServer({ maxHeaderSize: 65536 }, async (req, res) => {
       } finally { releaseFp(); }
       if (!res.writableEnded && !res.destroyed) { res.write('data: [DONE]\n\n'); return res.end(); }
       return;
+    }
+    // 识图层（本机接口，LAN 门禁已拦非本机）：无视觉模型时
+    // 画像 + RapidOCR/Florence 默认包（runner 未就绪如实标
+    // unavailable）出结构化证据；不接触模型密钥、不出本机。
+    if (path === '/api/vision/analyze' && method === 'POST') {
+      const b = await bodyJson(req, 48e6);
+      const raw = typeof b.dataUrl === 'string' ? b.dataUrl
+        : typeof b.base64 === 'string' ? b.base64 : '';
+      const b64 = raw.includes(',') ? raw.slice(raw.indexOf(',') + 1) : raw;
+      if (!b64) return json(res, 400, { ok: false, hint: '没有收到图片数据' });
+      const bytes = Buffer.from(b64, 'base64');
+      if (!bytes.length || bytes.length > 32 * 1024 * 1024)
+        return json(res, 400, { ok: false, hint: '图片为空或超过 32MB，先压缩再发' });
+      const need = ['text', 'scene', 'auto'].includes(b.need) ? b.need : 'auto';
+      const ev = await analyzeVision(bytes, {
+        need, route: 'local-default',
+        ocr: rapidOcrAdapter(), scene: florenceAdapter(),
+      });
+      return json(res, 200, { ok: true, evidence: ev,
+        render: renderVisionForModel(ev), boardLines: visionBoardLines(ev) });
     }
     if (await dispatchRoute(req, res, path, method, url)) return;
 

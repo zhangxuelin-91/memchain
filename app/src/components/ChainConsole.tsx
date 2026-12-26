@@ -10,7 +10,7 @@ import { IconChain, IconClose, IconDoc, IconScope } from './icons';
 import WriteupPanel from './WriteupPanel';
 import type { Message } from '../lib/types';
 import type { BoardSnapshot } from '../lib/api';
-import { useEscape } from '../lib/ui';
+import { errText, useEscape } from '../lib/ui';
 import McSelect from './McSelect';
 import NarrationPanel from './NarrationPanel';
 import type { TraceEventLike } from '../lib/narration';
@@ -264,7 +264,7 @@ export function SemanticEditBox({
       if ((await onSubmit?.(v, modelId === '__local__' ? null : modelId || null)) !== false) setText('');
       else setError('语义修改没成功，指令保留在框里，改一下再试。');
     } catch (e) {
-      setError(`语义修改没成功：${e instanceof Error ? e.message : String(e)}，指令已保留。`);
+      setError(`语义修改没成功：${errText(e)}，指令已保留。`);
     } finally { setBusy(false); }
   };
   return (
@@ -1515,7 +1515,29 @@ export default function ChainConsole(p: ChainConsoleProps) {
   // 节点编辑草稿按节点存：改到一半点别的节点再回来，
   // 未保存改动还在，不无声丢弃（保存成功后清该节点草稿）
   type NodeDraft = { id: string; title: string; body: string; kind: string };
-  const [editDrafts, setEditDrafts] = useState<Record<string, NodeDraft>>({});
+  // 节点编辑草稿落 localStorage（第9轮）：崩溃/重启后未保存
+  // 改动还在，不只活在组件 state 里。封顶最近 50 条防膨胀。
+  const [editDrafts, setEditDrafts] = useState<Record<string, NodeDraft>>(() => {
+    try {
+      const raw = JSON.parse(
+        localStorage.getItem('memchain-node-drafts-v1') || '{}') as
+        Record<string, NodeDraft>;
+      const out: Record<string, NodeDraft> = {};
+      for (const [k, v] of Object.entries(raw)) {
+        if (v && typeof v.id === 'string' && typeof v.title === 'string'
+          && typeof v.body === 'string' && typeof v.kind === 'string')
+          out[k] = v;
+      }
+      return out;
+    } catch { return {}; }
+  });
+  useEffect(() => {
+    try {
+      const entries = Object.entries(editDrafts).slice(-50);
+      localStorage.setItem('memchain-node-drafts-v1',
+        JSON.stringify(Object.fromEntries(entries)));
+    } catch { /* 存不了只影响重启恢复 */ }
+  }, [editDrafts]);
   const draftKey = (id: string) => `${p.sessionId ?? ''}:${id}`;
   const setEdit = (d: NodeDraft) =>
     setEditDrafts((prev) => ({ ...prev, [draftKey(d.id)]: d }));
@@ -1710,7 +1732,7 @@ export default function ChainConsole(p: ChainConsoleProps) {
     try {
       localStorage.setItem(snapshotKey(p.sessionId), JSON.stringify(snap));
     } catch (e) {
-      p.onNotice?.(`快照没存上：${e instanceof Error ? e.message : String(e)}`);
+      p.onNotice?.(`快照没存上：${errText(e)}`);
       return;
     }
     setSnapshotInfo({ savedAt: snap.savedAt, count: snap.nodes.length });

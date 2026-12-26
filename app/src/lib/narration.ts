@@ -120,3 +120,24 @@ export function narrationTimeline(events: TraceEventLike[]) {
   return events.filter((e) => e.kind === 'narration')
     .map((e) => ({ at: e.at, text: e.text, stage: e.narration?.stage ?? '' }));
 }
+
+/** V17 阶段进度（0..100）：阶段序号为主、ETA 轮次微调，
+ *  完成恒 100；只作可视进度不冒充真实完成率。 */
+export function stageProgress(snap: NarrationSnapshot): number {
+  if (snap.stageIdx >= NARRATION_STAGES.length - 1) return 100;
+  const base = snap.stageIdx / (NARRATION_STAGES.length - 1) * 100;
+  const etaBonus = Math.max(0, 8 - (snap.eta?.hi ?? 4) * 2);
+  return Math.min(96, Math.round(base + etaBonus));
+}
+/** V17 证据置信文案：有结构化 confidence 用之，无则按事实证据算。 */
+export function confidenceText(snap: NarrationSnapshot): string {
+  const c = (snap as { confidence?: { text?: string } }).confidence;
+  if (c?.text) return c.text;
+  if (!snap.factCount) return '尚无确认事实，播报仅为计划';
+  const backed = snap.facts.filter((f) => f.evidence).length;
+  return `带证据事实 ${backed}/${snap.facts.length}（最近事实口径）`;
+}
+export function elapsedText(ms: number): string {
+  const s = Math.max(0, Math.round(ms / 1000));
+  return s < 60 ? `${s}s` : `${Math.floor(s / 60)}m${String(s % 60).padStart(2, '0')}s`;
+}

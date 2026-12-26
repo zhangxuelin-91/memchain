@@ -2,7 +2,7 @@
 // ChainConsole 全屏覆盖，SettingsModal 弹窗。数据走 zustand 真数据主链路
 // （store/useAppStore → lib/api → sidecar），黑白 UI 与窗口圆点保持原样。
 import { useEffect, useRef, useState } from 'react';
-import { copyText, downloadBlob, hasDirtyDrafts, useEscape } from './lib/ui';
+import { copyText, downloadBlob, errText, hasDirtyDrafts, useEscape } from './lib/ui';
 import { scrubVerbatimText } from './lib/paths';
 import TrafficLights from './components/TrafficLights';
 import Sidebar from './components/Sidebar';
@@ -23,6 +23,11 @@ import {
   compareVersions, parseInstallerStatus, readDismissedInstaller, rememberDismissedInstaller,
   shouldShowInstaller, type InstallerInfo,
 } from './lib/installerUpdate';
+import {
+  decodeReloadPending, encodeReloadPending, fakeUpdateNotice,
+  formatReloadAttempts, parseReloadAttempts, reloadDecision,
+  markPendingReload, reloadOutcome, shouldDeferReload, uiSignature,
+} from './lib/hotUpdate';
 import ProviderSettings from './components/ProviderSettings';
 import AccountSettings from './components/AccountSettings';
 import PluginsPanel from './components/PluginsPanel';
@@ -67,12 +72,20 @@ const fmtTok = (n: number) =>
 
 /** 假更新显形：界面/服务版本（热更新可抬）与壳/引擎版本脱钩时明说，
  * 不让显示新版冒充引擎已更新。shellVersion 缺失（浏览器预览）不判。 */
-function engineMismatch(h: { version?: string; shellVersion?: string; core?: boolean; chatTools?: boolean } | null | undefined): string {
+function engineMismatch(h: { version?: string; shellVersion?: string; codeVersion?: string; core?: boolean; chatTools?: boolean } | null | undefined): string {
   if (!h?.version) return '';
   const shell = h.shellVersion ?? '';
   if (shell && compareVersions(shell, h.version) < 0) {
     return `注意：界面/服务已是 ${h.version}，但安装包引擎还是 ${shell}，`
       + '新工具/记忆等引擎功能可能缺席——热更新换不了引擎，需装新版安装包。';
+  }
+  if (shell && compareVersions(shell, h.version) > 0) {
+    return `注意：安装包引擎已是 ${shell}，但界面/服务还是 ${h.version}，`
+      + '热更新包未同步到新版——这不是已更新到最新，检查更新或重启忆链。';
+  }
+  if (h.codeVersion && compareVersions(h.codeVersion, h.version) !== 0) {
+    return `注意：显示版本 ${h.version} 与运行代码 ${h.codeVersion} 不一致，`
+      + '更新可能未真正落地，重启忆链后以运行代码版本为准。';
   }
   if (h.core && h.chatTools !== true) {
     return '注意：当前引擎版本较旧（缺工具环能力位），工具调用等新功能可能不可用，需装新版安装包。';
@@ -134,7 +147,7 @@ function ScopePanel({ kind, sessionId, title, onClose }: {
       })));
     load.then(setItems).catch((e: unknown) => {
       setItems([]);
-      setError(`候选列表拉取失败（${e instanceof Error ? e.message : String(e)}），`
+      setError(`候选列表拉取失败（${errText(e)}），`
         + '已启用项仍可关闭，也可手动添加名称。');
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -292,7 +305,7 @@ function UpdateRows() {
       refreshBackup();
     } catch (e) {
       s.showNotice(`回滚没成功，还停留在当前版本：${
-        e instanceof Error ? e.message : String(e)}`);
+        errText(e)}`);
     } finally { setRollbackBusy(false); }
   };
   const saveRepo = () => {
@@ -309,7 +322,7 @@ function UpdateRows() {
         s.showNotice('更新源已保存，正在检查新版');
       })
       .catch((e: unknown) => s.showNotice(
-        `更新源没保存：${e instanceof Error ? e.message : String(e)}`))
+        `更新源没保存：${errText(e)}`))
       .finally(() => setRepoBusy(false));
   };
   useEscape(() => setConfirm(null), { enabled: confirm !== null && !applyBusy, capture: true });
@@ -337,17 +350,22 @@ function UpdateRows() {
             setApplyBusy(false);
             setConfirm(null);
             s.showNotice('更新已落地，正在生成中不打断；生成完自动进新版');
-          } else window.location.reload();
+          } else {
+            // 不预写 ui-version：落 pending+资产签名，reload 后
+            // 签名变了才算真更新，没生效按尝试次数明示假更新
+            markPendingReload(d.latest ?? '');
+            window.location.reload();
+          }
         } catch (e) {
           setApplyBusy(false);
           setConfirm(null);
           s.showNotice(
-            `更新失败：${e instanceof Error ? e.message : String(e)}`);
+            `更新失败：${errText(e)}`);
         }
       } else s.showNotice(d.hint || `已是最新版 ${d.current}`);
     } catch (e) {
       s.showNotice(s.conn === 'online'
-        ? `检查更新失败：${e instanceof Error ? e.message : String(e)}`
+        ? `检查更新失败：${errText(e)}`
         : '本地服务未连接，连上后再检查更新');
     } finally { setBusy(false); refreshBackup(); }
   };
@@ -461,12 +479,15 @@ function UpdateRows() {
                         setApplyBusy(false);
                         setConfirm(null);
                         s.showNotice('更新已落地，正在生成中不打断；生成完自动进新版');
-                      } else window.location.reload();
+                      } else {
+                        markPendingReload(confirm ?? '');
+                        window.location.reload();
+                      }
                     })
                     .catch((e: unknown) => {
                       setApplyBusy(false);
                       s.showNotice(
-                        `更新失败：${e instanceof Error ? e.message : String(e)}`);
+                        `更新失败：${errText(e)}`);
                     });
                 }}
               >{applyBusy ? '更新中…' : '现在更新'}</button>
@@ -691,7 +712,7 @@ export default function App() {
           try { msgs = await api.listMessages(id); }
           catch (e) {
             s.showNotice(`导出中止：「${sess.title}」消息拉取失败（${
-              e instanceof Error ? e.message : String(e)}），连上本地服务再试`);
+              errText(e)}），连上本地服务再试`);
             return;
           }
         }
@@ -705,7 +726,7 @@ export default function App() {
       setExportDlg(null);
       s.showNotice(`已创建文档 ${file}（${ordered.length} 个对话 · ${total} 条消息，右侧「文件」可预览）`);
     } catch (e) {
-      s.showNotice(`导出失败：${e instanceof Error ? e.message : String(e)}`);
+      s.showNotice(`导出失败：${errText(e)}`);
     } finally { setExportBusy(false); }
   };
   const lastReadRef = useRef('');
@@ -858,6 +879,7 @@ export default function App() {
     const SEL = ':scope > button.active,:scope > button.sel,'
       + ':scope > button.on';
     let raf = 0;
+    let ro: ResizeObserver | null = null;
     const place = (box: HTMLElement) => {
       let beam = box.querySelector<HTMLElement>(':scope > .nav-beam');
       const fresh = !beam;
@@ -917,7 +939,13 @@ export default function App() {
     };
     const placeAll = () => {
       raf = 0;
-      document.querySelectorAll<HTMLElement>(NAV).forEach(place);
+      document.querySelectorAll<HTMLElement>(NAV).forEach((box) => {
+        // 后开的设置/抽屉容器也要进 ResizeObserver（第6轮）：
+        // 只观察首帧容器时，新容器尺寸变（抽屉动画/窄屏换行）
+        // 光束不对位。observe 同一元素重复调用是规范 no-op。
+        ro?.observe(box);
+        place(box);
+      });
     };
     const queue = () => { if (!raf) raf = requestAnimationFrame(placeAll); };
     const mo = new MutationObserver((ms) => {
@@ -955,7 +983,7 @@ export default function App() {
     // resize + 挂载/class 变更已足够重定位。
     // 只观察导航容器本身尺寸（左栏折叠/抽屉开合/窄屏换行时
     // 容器变宽高但窗口没 resize），回调只 queue 一帧
-    const ro = typeof ResizeObserver !== 'undefined'
+    ro = typeof ResizeObserver !== 'undefined'
       ? new ResizeObserver(queue) : null;
     document.querySelectorAll<HTMLElement>(NAV)
       .forEach((b) => ro?.observe(b));
@@ -1030,17 +1058,14 @@ export default function App() {
   }, [s.panel]);
   useEffect(() => {
     if (!drawer) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setDrawer(null);
-    };
+    // Esc 关抽屉由下方 useEscape 链统一管（排在菜单/面板之后）：
+    // 这里再挂一个监听会一次 Esc 同时关菜单+抽屉（第6轮）
     const onResize = () => {
       if (drawer === 'left' && innerWidth > 720) setDrawer(null);
       if (drawer === 'right' && innerWidth > 1080) setDrawer(null);
     };
-    document.addEventListener('keydown', onKey);
     addEventListener('resize', onResize);
     return () => {
-      document.removeEventListener('keydown', onKey);
       removeEventListener('resize', onResize);
     };
   }, [drawer]);
@@ -1165,16 +1190,62 @@ export default function App() {
     addEventListener('mousemove', move);
     addEventListener('mouseup', up);
   };
-  // 热更新自动落地后界面自动进新版：health 版本变化且不在生成中就 reload
-  useEffect(() => {
-    const v = s.health?.version;
-    if (!v) return;
+  // 热更新落地后界面进新版（第9轮）：生成中/正在输入/弹窗开着
+  // 推迟不打断；reload 前不预写 ui-version（没生效不冒充已更新），
+  // 只记尝试次数，2 次仍旧版明示假更新不无限刷新。
+  const uiSigNow = () => uiSignature([
+    ...[...document.querySelectorAll('script[src]')]
+      .map((el) => (el as HTMLScriptElement).src),
+    ...[...document.querySelectorAll('link[rel="stylesheet"][href]')]
+      .map((el) => (el as HTMLLinkElement).href),
+  ]);
+  const maybeHotReload = (landed: string | null | undefined): boolean => {
+    if (!landed) return false;
     const seen = sessionStorage.getItem('memchain-ui-version');
-    if (!seen) { sessionStorage.setItem('memchain-ui-version', v); return; }
-    if (seen !== v && s.busyIds.length === 0) {
-      sessionStorage.setItem('memchain-ui-version', v);
-      window.location.reload();
+    if (!seen) { sessionStorage.setItem('memchain-ui-version', landed); return false; }
+    // reload 后裁决：资产签名变了才算真进新版并记 seen；
+    // 签名没变是旧界面没换掉，按尝试次数重试/明示假更新
+    const pending = decodeReloadPending(
+      sessionStorage.getItem('memchain-ui-reload-pending'));
+    const outcome = reloadOutcome(pending, landed, uiSigNow());
+    if (outcome === 'landed') {
+      sessionStorage.setItem('memchain-ui-version', landed);
+      sessionStorage.removeItem('memchain-ui-reload-pending');
+      sessionStorage.removeItem('memchain-ui-reload-attempt');
+      sessionStorage.removeItem('memchain-ui-reload-giveup');
+      return false;
     }
+    if (seen === landed && outcome !== 'stale') return false;
+    const att = parseReloadAttempts(
+      sessionStorage.getItem('memchain-ui-reload-attempt'));
+    const attempts = att.version === landed ? att.count : 0;
+    const decision = reloadDecision(
+      outcome === 'stale' ? seen : seen, landed, attempts);
+    if (decision === 'giveup') {
+      if (sessionStorage.getItem('memchain-ui-reload-giveup') !== landed) {
+        sessionStorage.setItem('memchain-ui-reload-giveup', landed);
+        useAppStore.getState().showNotice(fakeUpdateNotice(seen, landed));
+      }
+      return true;
+    }
+    if (decision !== 'reload') return false;
+    const el = document.activeElement as HTMLElement | null;
+    if (shouldDeferReload({
+      busyCount: useAppStore.getState().busyIds.length,
+      activeTag: el?.tagName ?? '',
+      activeEditable: !!el?.isContentEditable,
+      dialogOpen: !!document.querySelector('.mc-dlg'),
+    })) return true; // 推迟：下一轮轮询再判，不打断输入/生成/弹窗
+    sessionStorage.setItem('memchain-ui-reload-attempt',
+      formatReloadAttempts(landed, attempts + 1));
+    sessionStorage.setItem('memchain-ui-reload-pending',
+      encodeReloadPending({ version: landed, sig: uiSigNow() }));
+    window.location.reload();
+    return true;
+  };
+  useEffect(() => {
+    maybeHotReload(s.health?.version);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [s.health?.version, s.busyIds]);
   // 更新事件轮询：启动即查、之后每分钟——小更新事件 toast 一次；
   // 大改 needsReinstall 时弹更新窗口（稍后本会话不再弹同版本）
@@ -1187,13 +1258,7 @@ export default function App() {
         // 热更新已落地（kv current 已是新版）但界面还是旧版：
         // sidecar 重启重连没触发 health 变化时靠这里兜底 reload，
         // 否则更新装上了界面永远旧版（Avery 0.4.28 没效果）。
-        const uiVer = sessionStorage.getItem('memchain-ui-version');
-        if (ev.current && uiVer && ev.current !== uiVer
-          && useAppStore.getState().busyIds.length === 0) {
-          sessionStorage.setItem('memchain-ui-version', ev.current);
-          window.location.reload();
-          return;
-        }
+        if (maybeHotReload(ev.current)) return;
         const inst = parseInstallerStatus(ev);
         if (shouldShowInstaller(inst, installerDismissed) && inst.installer) {
           setInstallerDlg({
@@ -2115,7 +2180,7 @@ export default function App() {
               void s.refreshSessions()
                 .then(() => s.showNotice('已按最近更新排序'))
                 .catch((e: unknown) => s.showNotice(
-                  `排序刷新失败：${e instanceof Error ? e.message : String(e)}`));
+                  `排序刷新失败：${errText(e)}`));
             }}><span className="ic">{IconSort}</span>自动排序（实验）</button>
             <hr />
             <button onClick={() => {
@@ -2414,7 +2479,11 @@ export default function App() {
           : undefined}
         style={s.notice
           ? { pointerEvents: 'auto', cursor: 'pointer' } : undefined}
-        onClick={s.notice ? s.dismissNotice : undefined}
+        onClick={s.notice ? () => {
+          // 正在选字复制报错时点击不误关 toast（第6轮）
+          if (window.getSelection()?.toString().trim()) return;
+          s.dismissNotice();
+        } : undefined}
       >
         {s.notice ?? ''}
         {s.notice && s.noticeQueue.length > 0 && (

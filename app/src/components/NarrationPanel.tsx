@@ -5,6 +5,7 @@
 import { memo, useMemo, useState } from 'react';
 import {
   deriveNarration, narrationSignature, narrationTimeline,
+  stageProgress, confidenceText, elapsedText,
   NARRATION_STAGES, type TraceEventLike,
 } from '../lib/narration';
 
@@ -31,6 +32,16 @@ function NarrationPanelInner({ events, live, startedAt }: {
           </span>
         ))}
         <span className="narr-eta">{snap.eta.text}</span>
+      </div>
+      <div className="narr-progress" role="progressbar"
+        aria-valuenow={stageProgress(snap)} aria-valuemin={0}
+        aria-valuemax={100} aria-label="阶段进度">
+        <span style={{ width: `${stageProgress(snap)}%` }} />
+      </div>
+      <div className="narr-meta">
+        <span>{confidenceText(snap)}</span>
+        <span>已用时 {elapsedText(snap.elapsedMs || (snap.at - t0))}</span>
+        <span>第 {snap.round} 轮</span>
       </div>
       <p className="narr-text">{snap.text}</p>
       <div className="narr-lanes">

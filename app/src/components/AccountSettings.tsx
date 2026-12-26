@@ -412,7 +412,9 @@ export default function AccountSettings() {
                 onClick={() => {
                   try {
                     Object.keys(localStorage)
-                      .filter((k) => k.startsWith('memchain-') && k !== 'memchain-drafts-v1')
+                      .filter((k) => k.startsWith('memchain-') && k !== 'memchain-drafts-v1'
+                      && k !== 'memchain-draft-current-v1'
+                      && k !== 'memchain-node-drafts-v1')
                       .forEach((k) => localStorage.removeItem(k));
                   } catch { /* 存取不了也照样刷新 */ }
                   location.reload();

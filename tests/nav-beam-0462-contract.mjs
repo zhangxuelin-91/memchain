@@ -40,7 +40,7 @@ ok('浅色光锥防洗字', glass.includes('html:not([data-theme="dark"]) .nav-b
 ok('未选中灰色', glass.includes('.rail-bar .rail-btn:not(.active)')
   && glass.includes('#rightTabs button:not(.sel)'));
 ok('容器 overflow visible 不裁光束',
-  glass.includes('#sideTabs,.team-drawer-tabs{position:relative;overflow:visible}'));
+  glass.includes('#sideTabs,.team-drawer-tabs,.team-add-tabs,.team-deco{position:relative;overflow:visible}'));
 ok('rightTabs 原 overflow hidden 已改', !glass.includes('#rightTabs{position:relative;overflow:hidden'));
 ok('plug-nav 顶部留光束位', glass.includes('gap:10px;margin:8px 0 18px'));
 ok('sideTabs 玻璃药丸槽留光束位', consoleCss.includes('margin:12px 14px 6px;padding:4px;border-radius:16px;'));

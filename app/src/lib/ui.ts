@@ -77,7 +77,10 @@ export function useEscape(
       if (e.key !== 'Escape') return;
       if (capture) {
         e.preventDefault();
-        e.stopPropagation();
+        // stopPropagation 拦不住同一 document 上后注册的监听：
+        // 多个 capture 弹层同开时一次 Esc 会全关。capture 的
+        // 语义就是「我是最上层」，须 stopImmediatePropagation。
+        e.stopImmediatePropagation();
       }
       handlerRef.current();
     };

@@ -14,6 +14,8 @@
 // 反模式规避：不做纯自省式播报（无外部反馈的自评不进播报，
 // 模型自述仅摘已有产出首句且标注自述）。
 
+import { narrationConfidence } from './innovation.mjs';
+
 export const STAGES = ['侦察', '定位', '利用', '验证', '汇总', '完成'];
 // 各阶段预计剩余轮次区间（估算口径：首轮侦察+跟进轮+汇总）
 const STAGE_ETA = {
@@ -201,6 +203,8 @@ export function createNarrator(opts = {}) {
       lanes: laneList, facts: facts.slice(-5), factCount: facts.length,
       intents: aliveIntents.slice(-5).map(i => ({ text: i.text, claimedBy: i.claimedBy || null })),
       next: nextStep, stuck, eta: e, goal: goalText,
+      confidence: narrationConfidence({ facts: facts.map((f, i) => ({
+        id: i + 1, text: f.text, evidence: f.evidence })) }),
       elapsedMs: now() - startedAt, at: now(), text,
     };
   };

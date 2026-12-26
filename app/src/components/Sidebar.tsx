@@ -341,7 +341,7 @@ export default function Sidebar({
     return () => clearInterval(iv);
   }, [hasTeamPresence]);
   // 分配子菜单：点菜单外/Esc/窗口变化即关（App 右键菜单同关）
-  useEscape(() => setAssignMenu(null), { enabled: !!assignMenu });
+  useEscape(() => setAssignMenu(null), { enabled: !!assignMenu, capture: true });
   useEffect(() => {
     if (!assignMenu) return;
     const onDown = (e: MouseEvent) => {

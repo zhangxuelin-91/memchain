@@ -8,14 +8,19 @@ pub mod execute;
 pub mod failover;
 pub mod guard;
 pub mod rate;
+pub mod speed;
+pub mod tools;
+pub mod verify;
+pub mod vision;
 pub use blackboard::{
     bootstrap_prompt, explore_prompt, reason_prompt, summary_prompt, Blackboard, SharedBlackboard, StopSignal,
     BOARD_PROTOCOL, METHODOLOGY,
 };
 pub use failover::{
     attempt_order, capability_tier, category_label, classify_error, failover_worthy,
-    health_score, is_degraded, now_ms, slot_key, FailoverBook, FailoverCaller, LaneState,
-    ModelHealth, COOLDOWN_BASE_MS, COOLDOWN_CAP_MS, MAX_SUBSTITUTES, PROBE_OK_N,
+    health_score, is_degraded, now_ms, parse_retry_after_ms, slot_key, FailoverBook,
+    FailoverCaller, LaneState, ModelHealth, COOLDOWN_BASE_MS, COOLDOWN_CAP_MS,
+    MAX_SUBSTITUTES, PROBE_OK_N, RETRY_AFTER_CAP_MS,
 };
 pub use guard::{
     boundary_cases, build_preflight, check_output, classify_tier, extract_flags,
@@ -25,6 +30,13 @@ pub use guard::{
 };
 pub use profile::{Profiler, Stage};
 pub use rate::{estimate_tokens, LaneRate, RateSnapshot, RateTracker};
+pub use vision::{
+    analyze as analyze_vision, classify_model, ingest_into_board as ingest_vision_into_board,
+    plan_route as plan_vision_route, profile_image, render_for_model as render_vision_for_model,
+    to_json as vision_to_json, Capability, ImageProfile, Need as VisionNeed,
+    Route as VisionRoute, VisionEvidence, DEFAULT_BUNDLE as VISION_DEFAULT_BUNDLE,
+    QWEN_FALLBACK as VISION_QWEN_FALLBACK,
+};
 
 pub use execute::{
     execute_multi, execute_multi_with_events, execute_multi_with_events_budget, execute_multi_with_progress, ProgressEvent, split_plan_parts, AgentCaller, AgentError, LANE_CANCELLED, MAX_LANES,
@@ -232,3 +244,7 @@ mod tests {
         assert!(steps.is_empty());
     }
 }
+
+pub use speed::{content_key, plan_schedule, ResultCache, Schedule, Step};
+pub use tools::{builtin_tools, recommend_tools, run_tool, shannon_entropy, tools_by_tag, ToolOutcome, ToolSpec};
+pub use verify::{gate_flags, triple_check_flag, Checklist, ChecklistItem, ItemState, TripleCheck};

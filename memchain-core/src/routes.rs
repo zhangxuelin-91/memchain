@@ -7191,7 +7191,12 @@ fn fetch_candidates_ctx(
         memchain_update::ReqwestFetcher::new()
             .map_err(|e| memchain_update::plain_update_error(&e, None))?,
     );
-    memchain_update::fetch_candidates(&fetcher, &sources, &threshold).map_err(|e| e.message)
+    // 已装包 sha（apply 成功时记录）：同版修复包靠它判定，
+    // 未记录（存量安装）不判同版更新防重装循环
+    let installed_sha = kv(store, "update-installed-sha");
+    memchain_update::fetch_candidates_repair(
+        &fetcher, &sources, &current, &threshold, &installed_sha)
+        .map_err(|e| e.message)
 }
 
 fn pkg_from_json(body: &Json) -> Result<memchain_update::UpdatePackage, (i64, String)> {
@@ -7247,6 +7252,7 @@ fn apply_package_ctx(
     ctx: &Ctx,
     pkg: &memchain_update::UpdatePackage,
     allow_downgrade: bool,
+    manifest_sha: Option<&str>,
 ) -> Result<AppliedUpdate, (i64, String)> {
     let current = cur_version(store, &ctx.code_version);
     let targets = memchain_update::UpdateTargets::from_app_root(Path::new(&ctx.app_root));
@@ -7280,6 +7286,10 @@ fn apply_package_ctx(
     let backup_dir = out.backup_dir.to_string_lossy().to_string();
     kv_set(store, "prev-app-version", &out.prev_version);
     kv_set(store, "app-version", &out.version);
+    // 记录已装包 sha：同版修复包判定依据；直传包无 manifest
+    // sha 时清掉，不拿旧 sha 误判同版修复
+    kv_set(store, "update-installed-sha",
+        manifest_sha.filter(|v| !v.is_empty()).unwrap_or(""));
     kv_set(store, "last-backup", &backup_dir);
     if out.need_restart {
         let pending = Json::Obj(vec![
@@ -7369,9 +7379,11 @@ pub(crate) fn handle_update_check(req: &Json) -> Json {
             && manifest
                 .as_ref()
                 .map(|m| {
-                    memchain_update::has_update(
+                    memchain_update::has_update_repair(
                         &m.manifest.version,
+                        m.manifest.sha256.as_deref().unwrap_or(""),
                         &current,
+                        &kv(store, "update-installed-sha"),
                         if ignore.is_empty() {
                             None
                         } else {
@@ -7432,7 +7444,7 @@ pub(crate) fn handle_update_apply_route(req: &Json) -> Json {
     let ctx = ctx_of(req);
     let b = body_of(req);
     with_store(req, |store| {
-        let pkg = if b.get("fromUrl").map(truthy).unwrap_or(false) {
+        let (pkg, pkg_sha) = if b.get("fromUrl").map(truthy).unwrap_or(false) {
             let candidates = match fetch_candidates_ctx(store, &ctx.code_version) {
                 Ok(c) => c,
                 Err(message) => return http_err(500, message),
@@ -7487,10 +7499,12 @@ pub(crate) fn handle_update_apply_route(req: &Json) -> Json {
                 Err(e) => return http_err(500, e),
             };
             let mut downloaded = None;
+            let mut downloaded_sha: Option<String> = None;
             let mut last_err: Option<String> = None;
             for cand in &candidates {
                 match memchain_update::download_package(&fetcher, cand) {
                     Ok(pkg) => {
+                        downloaded_sha = cand.manifest.sha256.clone();
                         downloaded = Some(pkg);
                         break;
                     }
@@ -7498,7 +7512,7 @@ pub(crate) fn handle_update_apply_route(req: &Json) -> Json {
                 }
             }
             match downloaded {
-                Some(pkg) => pkg,
+                Some(pkg) => (pkg, downloaded_sha),
                 None => {
                     return http_err(
                         500,
@@ -7508,12 +7522,12 @@ pub(crate) fn handle_update_apply_route(req: &Json) -> Json {
             }
         } else {
             match pkg_from_json(&b) {
-                Ok(pkg) => pkg,
+                Ok(pkg) => (pkg, None),
                 Err((status, hint)) => return http_err(status, hint),
             }
         };
         let allow_downgrade = b.get("allowDowngrade").map(truthy).unwrap_or(false);
-        match apply_package_ctx(store, &ctx, &pkg, allow_downgrade) {
+        match apply_package_ctx(store, &ctx, &pkg, allow_downgrade, pkg_sha.as_deref()) {
             Ok(applied) => {
                 // 手动更新是用户明确意图：成功后解除钉版与 memo
                 kv_set(store, "update-ignore-version", "");
@@ -7574,6 +7588,7 @@ pub(crate) fn handle_update_rollback_route(req: &Json) -> Json {
                     out.ignore_version.as_deref().unwrap_or(""),
                 );
                 kv_set(store, "app-version", &out.version);
+                kv_set(store, "update-installed-sha", "");
                 kv_set(store, "prev-app-version", "");
                 kv_set(store, "last-backup", "");
                 kv_set(store, "update-pending", "");
@@ -7809,9 +7824,14 @@ pub(crate) fn handle_update_tick(req: &Json) -> Json {
                 return Ok(None);
             }
             let current = cur_version(store, &ctx.code_version);
-            if memchain_update::cmp_ver(&first.manifest.version, &current)
-                != std::cmp::Ordering::Greater
-            {
+            let installed_sha = kv(store, "update-installed-sha");
+            let installable = |m: &memchain_update::Manifest| {
+                memchain_update::cmp_ver(&m.version, &current)
+                    == std::cmp::Ordering::Greater
+                    || memchain_update::is_repair_candidate(
+                        m, &current, &installed_sha)
+            };
+            if !installable(&first.manifest) {
                 *update_fail_count()
                     .lock()
                     .unwrap_or_else(|e| e.into_inner()) = 0;
@@ -7836,9 +7856,7 @@ pub(crate) fn handle_update_tick(req: &Json) -> Json {
             let mut last_err: Option<String> = None;
             let mut tried = false;
             for cand in &candidates {
-                if memchain_update::cmp_ver(&cand.manifest.version, &current)
-                    != std::cmp::Ordering::Greater
-                {
+                if !installable(&cand.manifest) {
                     continue;
                 }
                 if memchain_update::is_backing_off(&memos, &cand.manifest, now) {
@@ -7850,7 +7868,7 @@ pub(crate) fn handle_update_tick(req: &Json) -> Json {
                 // 到 10 分钟一试；只有落地失败才记坏版本
                 match memchain_update::download_package(&fetcher, cand) {
                     Err(e) => last_err = Some(e.message),
-                    Ok(pkg) => match apply_package_ctx(store, &ctx, &pkg, false) {
+                    Ok(pkg) => match apply_package_ctx(store, &ctx, &pkg, false, cand.manifest.sha256.as_deref()) {
                         Ok(applied) => return Ok(Some(applied)),
                         Err((_, hint)) => {
                             note_update_failure(store, &cand.manifest, &hint);

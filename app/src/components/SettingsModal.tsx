@@ -108,6 +108,9 @@ export default function SettingsModal(p: SettingsModalProps) {
         return;
       }
       if (document.querySelector('#setMask .mc-dlg')) return;
+      // McSelect 下拉开着时 Esc 先关下拉（其监听注册序不保证
+      // 在后），设置层本帧让行不关
+      if (document.querySelector('.mc-select-menu')) return;
       const el = document.activeElement as HTMLElement | null;
       if (el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA'
         || el.tagName === 'SELECT' || el.isContentEditable)) {

@@ -243,6 +243,9 @@ html[data-theme="dark"] .track .l3{background:repeating-linear-gradient(45deg,#3
 .narr-stage.on{background:var(--text);color:var(--panel);border-color:var(--text);font-weight:600}
 .narr-eta{margin-left:auto;color:var(--muted)}
 .narr-text{margin:0 0 8px}
+.narr-progress{height:4px;border-radius:999px;background:var(--border,rgba(128,128,128,.25));overflow:hidden;margin-bottom:6px}
+.narr-progress>span{display:block;height:100%;background:var(--text);border-radius:999px;transition:width .4s ease}
+.narr-meta{display:flex;gap:12px;flex-wrap:wrap;color:var(--muted);margin-bottom:6px;font-variant-numeric:tabular-nums}
 .narr-lanes{display:flex;flex-direction:column;gap:3px;margin-bottom:6px}
 .narr-lane{display:flex;gap:7px;flex-wrap:wrap;align-items:baseline}
 .narr-lane-label{color:var(--muted)}

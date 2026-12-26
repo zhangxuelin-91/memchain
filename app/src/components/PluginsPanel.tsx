@@ -66,13 +66,18 @@ export default function PluginsPanel({ page = false }: { page?: boolean }) {
     const onDown = (e: PointerEvent) => {
       if (!(e.target as Element).closest('.plug-add-wrap,.plug-add-menu')) setAddMenu(false);
     };
-    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') setAddMenu(false); };
+    // capture+stopImmediate：只关添加菜单，不连带 App 的 Esc 关整页
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      e.preventDefault(); e.stopImmediatePropagation();
+      setAddMenu(false);
+    };
     const onScroll = () => setAddMenu(false);
     document.addEventListener('pointerdown', onDown);
-    document.addEventListener('keydown', onKey);
+    document.addEventListener('keydown', onKey, true);
     addEventListener('resize', onScroll);
     document.addEventListener('scroll', onScroll, true);
-    return () => { document.removeEventListener('pointerdown', onDown); document.removeEventListener('keydown', onKey); removeEventListener('resize', onScroll); document.removeEventListener('scroll', onScroll, true); };
+    return () => { document.removeEventListener('pointerdown', onDown); document.removeEventListener('keydown', onKey, true); removeEventListener('resize', onScroll); document.removeEventListener('scroll', onScroll, true); };
   }, [addMenu]);
   // 0.3.95 插件页分区：一级导航一次只看一区（内置功能/外部插件/
   // Skill/MCP），不再内置+开关+已安装三段长堆、两层页签叠着看。

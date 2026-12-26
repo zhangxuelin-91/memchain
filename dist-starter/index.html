@@ -1,6 +1,17 @@
 <!doctype html><html lang="zh-CN"><head><meta charset="UTF-8"/>
 <meta name="viewport" content="width=device-width,initial-scale=1"/>
-<title>忆链 MemChain</title>  <script type="module" crossorigin src="./assets/index-BOtLDMcZ.js"></script>
-  <link rel="stylesheet" crossorigin href="./assets/index-CHm-S5v9.css">
+<title>忆链 MemChain</title>
+<script>
+// 预绘制主题（第6轮白闪修）：CSS/JS  bundle 到达前先按本机
+// 已存昼夜（默认黑，同 useAppStore 口径）定底色，夜间启动
+// 不再先闪一帧白。只读 memchain-theme，不写任何状态。
+try{var t=localStorage.getItem('memchain-theme')==='light'?'light':'dark';
+document.documentElement.dataset.theme=t;
+document.documentElement.style.background=t==='dark'?'#2e2e2e':'#e9e9e9';
+document.documentElement.style.colorScheme=t;}catch(e){
+document.documentElement.dataset.theme='dark';
+document.documentElement.style.background='#2e2e2e';}
+</script>  <script type="module" crossorigin src="./assets/index-BluAKHhg.js"></script>
+  <link rel="stylesheet" crossorigin href="./assets/index-Dzi_hIWx.css">
 </head>
 <body><div id="root"></div></body></html>

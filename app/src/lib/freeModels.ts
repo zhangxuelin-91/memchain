@@ -219,7 +219,7 @@ export function saveHealth(all: Record<string, ModelHealth>): void {
 /** 原地记一笔健康账（替补引擎用，调用方统一 saveHealth） */
 export function recordHealthInto(
   all: Record<string, ModelHealth>, slot: string, ok: boolean,
-  opts: { ms?: number; category?: string; error?: string; now?: number } = {},
+  opts: { ms?: number; category?: string; error?: string; now?: number; retryAfterMs?: number } = {},
 ): ModelHealth {
   const cur: ModelHealth = all[slot] ?? {
     slot, ok: 0, fail: 0, lastOkAt: 0, lastFailAt: 0, cooldownUntil: 0,
@@ -243,8 +243,9 @@ export function recordHealthInto(
     cur.lastError = redactSecrets(opts.error ?? '').slice(0, 160);
     const prev = cur.streak ?? (cur.cooldownUntil > now ? 1 : 0);
     cur.streak = prev + 1;
-    cur.cooldownUntil = now
-      + Math.min(300_000, 15_000 * 2 ** Math.min(4, cur.streak - 1));
+    cur.cooldownUntil = now + Math.max(
+      Math.min(300_000, 15_000 * 2 ** Math.min(4, cur.streak - 1)),
+      Math.min(RETRY_AFTER_CAP_MS, opts.retryAfterMs ?? 0));
   }
   all[slot] = cur;
   return cur;
@@ -339,6 +340,20 @@ export const PROBE_OK_N = 2;
 export const COOLDOWN_BASE_MS = 60_000;
 export const COOLDOWN_CAP_MS = 600_000;
 export const MAX_SUBSTITUTES = 6;
+/** Retry-After 尊重上限：厂商说等多久就等多久，封顶 1 小时防假头锁死 */
+export const RETRY_AFTER_CAP_MS = 3_600_000;
+
+/** 从错误文本解析 Retry-After（core 把响应头拼进错误串
+ * 「（Retry-After: 120s）」；也认 retry_after_ms / retry-after: 120） */
+export function parseRetryAfterMs(message = ''): number {
+  const hit = String(message || '').match(
+    /retry[-_ ]?after([-_ ]?ms)?\s*[:=]\s*(\d+(?:\.\d+)?)\s*(ms|s|秒)?/i);
+  if (!hit) return 0;
+  const n = Number(hit[2]);
+  if (!Number.isFinite(n) || n <= 0) return 0;
+  const ms = ((hit[3] || '').toLowerCase() === 'ms' || hit[1]) ? n : n * 1000;
+  return Math.min(RETRY_AFTER_CAP_MS, Math.round(ms));
+}
 
 export const CATEGORY_LABEL: Record<string, string> = {
   rate_limit: '限流', auth: '密钥/权限', quota: '额度不足',
@@ -473,15 +488,24 @@ export function saveLaneStates(states: LaneStates): void {
 /** 本轮尝试顺序（与 JS/Rust 镜像同口径） */
 export function attemptOrder(
   chain: string[], st: LaneState, now = Date.now(),
+  health?: Record<string, ModelHealth> | null,
 ): { order: string[]; probing: boolean } {
   const primary = chain[0];
+  // 健康度排序：替补里健康冷却中的排到温暖替补之后（仍保留
+  // 作最后手段真试）；主选位置不变（试探/垫底口径不被健康账改）
+  const warmFirst = (slots: string[]): string[] => {
+    if (!health) return slots;
+    const cooling = (x: string) => (health[x]?.cooldownUntil ?? 0) > now;
+    const warm = slots.filter((x) => !cooling(x));
+    return warm.length ? [...warm, ...slots.filter(cooling)] : slots;
+  };
   if (st.active === primary || !chain.includes(st.active))
-    return { order: [...chain], probing: false };
+    return { order: [primary, ...warmFirst(chain.slice(1))], probing: false };
   const idx = chain.indexOf(st.active);
   const rest = [...chain.slice(idx + 1), ...chain.slice(1, idx)];
   if (now < st.cooldownUntil)
-    return { order: [st.active, ...rest, primary], probing: false };
-  return { order: [primary, st.active, ...rest], probing: true };
+    return { order: [...warmFirst([st.active, ...rest]), primary], probing: false };
+  return { order: [primary, ...warmFirst([st.active, ...rest])], probing: true };
 }
 
 const cooldownFor = (fails: number) => Math.min(
@@ -518,7 +542,7 @@ export async function runWithFailover(args: {
   if (!chain.includes(st.active)) Object.assign(st, blankLaneState(primary));
   const emit = (text: string, slot: string, category = '') =>
     args.onEvent?.({ kind: 'lane-failover', text, slot, category, at: now() });
-  const { order, probing } = attemptOrder(chain, st, now());
+  const { order, probing } = attemptOrder(chain, st, now(), args.health);
   if (probing)
     emit(`主模型 ${primary} 冷却期满，试探恢复（需连续成功 ${PROBE_OK_N} 次才换回，当前 ${st.probeOk}/${PROBE_OK_N}）`, primary);
   const failures: string[] = [];
@@ -559,17 +583,23 @@ export async function runWithFailover(args: {
         ?? classifyError(err?.status, err?.message ?? '', err?.reason);
       // 本机 sidecar 断连（reason=network）不是模型故障：不记账不切换
       const localDown = err?.reason === 'network';
-      if (category !== 'aborted' && !localDown)
+      const retryAfterMs = parseRetryAfterMs(err?.message ?? '');
+      // 停止/参数问题不是模型故障：不记健康账、不罚主选冷却，
+      // 试探中停止不清已攒的 probeOk
+      const penalize = category !== 'aborted'
+        && category !== 'bad_request' && !localDown;
+      if (penalize)
         recordHealthInto(args.health, slot, false,
-          { ms: now() - t0, category, error: err?.message ?? '', now: now() });
-      if (category !== 'aborted' && !localDown)
+          { ms: now() - t0, category, error: err?.message ?? '', now: now(), retryAfterMs });
+      if (penalize)
         args.onAttempt?.(slot, false, now() - t0, category);
       failures.push(`${slot}（${CATEGORY_LABEL[category] ?? category}）`);
-      if (slot === primary && category !== 'aborted' && !localDown) {
+      if (slot === primary && penalize && failoverWorthy(category)) {
         st.primaryFails += 1; st.probeOk = 0;
-        st.cooldownUntil = now() + cooldownFor(st.primaryFails);
+        const cool = Math.max(cooldownFor(st.primaryFails), retryAfterMs);
+        st.cooldownUntil = now() + cool;
         if (st.active !== primary)
-          emit(`主模型 ${primary} 仍不可用（${CATEGORY_LABEL[category]}），继续用替补 ${st.active}，${Math.round(cooldownFor(st.primaryFails) / 1000)}s 后再试探`, primary, category);
+          emit(`主模型 ${primary} 仍不可用（${CATEGORY_LABEL[category]}），继续用替补 ${st.active}，${Math.round(cool / 1000)}s 后再试探`, primary, category);
       }
       const hasPartial = err?.partial === true
         || (typeof err?.partial === 'string' && err.partial.trim().length > 0);

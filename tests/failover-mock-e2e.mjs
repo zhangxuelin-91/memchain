@@ -81,7 +81,9 @@ assert(!calls.slice(callsBefore).some((c) => c.includes(MAIN)),
 r = await round('第4轮 冷却期满试探主模型超时', 70_000);
 assert.equal(r.slot, SUB, '试探失败同轮回替补不中断');
 assert.equal(state.primaryFails, 2);
-assert(state.cooldownUntil >= clock + 110_000, '冷却翻倍到 120s');
+assert(state.cooldownUntil >= clock + 85_000
+  && state.cooldownUntil <= clock + 155_000,
+  '冷却翻倍到约120s（V16 抖动±25% 区间）');
 
 r = await round('第5轮 翻倍冷却期内', 20_000);
 assert.equal(r.slot, SUB);

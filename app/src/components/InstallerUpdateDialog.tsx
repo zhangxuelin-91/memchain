@@ -6,7 +6,7 @@
 // （按版本记，见 lib/installerUpdate）。黑白风格复用 mc-dlg/mc-card。
 import { useEffect, useRef, useState } from 'react';
 import * as api from '../lib/api';
-import { useEscape } from '../lib/ui';
+import { errText, useEscape } from '../lib/ui';
 import type { InstallerInfo } from '../lib/installerUpdate';
 
 const PHASE_TEXT: Record<string, string> = {
@@ -77,7 +77,7 @@ export default function InstallerUpdateDialog({ installer, current, onLater, onN
       }
     } catch (e) {
       // 后端下载失败/路由未接通：兜底打开下载页，弹窗保留可重试
-      const msg = e instanceof Error ? e.message : String(e);
+      const msg = errText(e);
       const opened = window.open(installer.url, '_blank', 'noopener');
       setFailed(opened
         ? `自动下载没成功（${msg}），已为你打开下载页，下载后双击安装即可，数据保留。`

@@ -73,7 +73,11 @@ export default function McSelect(p: Props) {
       setOpen(false);
     };
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') { setOpen(false); btnRef.current?.focus(); }
+      if (e.key === 'Escape') {
+        // 只关下拉：不让设置弹窗的 capture Esc 同帧把整层关掉
+        e.preventDefault(); e.stopImmediatePropagation();
+        setOpen(false); btnRef.current?.focus();
+      }
       else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
         e.preventDefault();
         setActive((a) => {

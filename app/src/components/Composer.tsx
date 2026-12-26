@@ -14,9 +14,12 @@ import {
 } from '../lib/compose';
 import { MENTION_PREFIX, type Attachment, type MentionItem } from '../lib/types';
 import { IconChain, IconChevronD, IconClose, IconFile, IconWand } from './icons';
-import { useEscape } from '../lib/ui';
+import { errText, useEscape } from '../lib/ui';
 import type { QuoteItem } from '../lib/messageTools';
 import GoalPlanBar from './GoalPlanBar';
+import {
+  CRASH_DRAFT_KEY, decodeCrashDraft, encodeCrashDraft, mergeCrashDraft,
+} from '../lib/draftCrash';
 
 export interface ComposerProps {
   sessionId?: string | null;
@@ -103,21 +106,28 @@ type Draft = { text: string; attachments: Attachment[] };
 const DRAFTS_KEY = 'memchain-drafts-v1';
 const DRAFT_BUDGET = 1_800_000; // 全部草稿序列化上限（字符）
 function loadDrafts(): Map<string, Draft> {
+  const out = new Map<string, Draft>();
   try {
     const raw = localStorage.getItem(DRAFTS_KEY);
-    if (!raw) return new Map();
-    const obj = JSON.parse(raw) as Record<string, Draft>;
-    const out = new Map<string, Draft>();
-    for (const [k, v] of Object.entries(obj)) {
-      if (v && typeof v.text === 'string') {
-        out.set(k, {
-          text: v.text,
-          attachments: Array.isArray(v.attachments) ? v.attachments : [],
-        });
+    if (raw) {
+      const obj = JSON.parse(raw) as Record<string, Draft>;
+      for (const [k, v] of Object.entries(obj)) {
+        if (v && typeof v.text === 'string') {
+          out.set(k, {
+            text: v.text,
+            attachments: Array.isArray(v.attachments) ? v.attachments : [],
+          });
+        }
       }
     }
-    return out;
-  } catch { return new Map(); }
+  } catch { /* 全量草稿损坏：靠崩溃小键救当前草稿，不全丢 */ }
+  // 崩溃小键合并：进程被杀时防抖未落盘的最后输入以小键为准
+  try {
+    mergeCrashDraft(out,
+      decodeCrashDraft(localStorage.getItem(CRASH_DRAFT_KEY)),
+      (text) => ({ text, attachments: [] }));
+  } catch { /* 存取不了不挡启动 */ }
+  return out;
 }
 const drafts = loadDrafts();
 function persistDrafts() {
@@ -175,6 +185,12 @@ function setDraft(key: string, d: Draft) {
   drafts.delete(key);
   if (d.text || d.attachments.length) drafts.set(key, d);
   else drafts.delete(key);
+  // 崩溃小键同步落盘（只文本、封顶）：全量落盘有 300ms 防抖，
+  // 进程崩溃/被杀时最后几字靠小键恢复，不等防抖
+  try {
+    const enc = encodeCrashDraft(key, d.text, Date.now());
+    if (enc) localStorage.setItem(CRASH_DRAFT_KEY, enc);
+  } catch { /* 配额满靠全量防抖落盘兜底 */ }
   // 打字每字全量序列化会卡：300ms 防抖落盘，关窗/切后台 flush
   if (persistTimer) clearTimeout(persistTimer);
   persistTimer = setTimeout(flushDrafts, 300);
@@ -268,7 +284,7 @@ export default function Composer(p: ComposerProps) {
     };
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
-        e.preventDefault(); e.stopPropagation(); setMenu(null);
+        e.preventDefault(); e.stopImmediatePropagation(); setMenu(null);
         // Esc 关闭后焦点回锚点按钮，键盘用户不丢位置
         (menu === 'perm' ? permRef : modelRef).current?.focus();
       }
@@ -378,7 +394,7 @@ export default function Composer(p: ComposerProps) {
       })
       .catch((e: unknown) => {
         p.onNotice?.(
-          `优化失败，原文保留在输入框：${e instanceof Error ? e.message : String(e)}`);
+          `优化失败，原文保留在输入框：${errText(e)}`);
         refocus();
       })
       .finally(() => { optimizingRef.current = false; setOptimizing(false); });
@@ -570,7 +586,7 @@ export default function Composer(p: ComposerProps) {
       }
       seen.add(batchKey);
       try { added.push(await readAttachment(f)); }
-      catch (e) { p.onNotice?.(e instanceof Error ? e.message : String(e)); }
+      catch (e) { p.onNotice?.(errText(e)); }
     }
     if (list.length > room) {
       p.onNotice?.(`附件最多 ${ATTACH_COUNT_MAX} 个，多出的 ${list.length - room} 个没加。`);
@@ -668,7 +684,7 @@ export default function Composer(p: ComposerProps) {
       else { setGate(null); setGateSnap(null); }
     } catch (e) {
       setGate(null); setGateSnap(null);
-      p.onNotice?.(`发送失败，输入已保留：${e instanceof Error ? e.message : String(e)}`);
+      p.onNotice?.(`发送失败，输入已保留：${errText(e)}`);
     } finally { sendingRef.current = false; setSending(false); }
   };
   const send = () => {

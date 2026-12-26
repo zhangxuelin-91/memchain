@@ -30,6 +30,7 @@ import {
 } from '../lib/agentTools';
 import { reportTokens } from '../lib/tokRate';
 import { laneRateReset } from '../lib/laneRate';
+import { planDegrade } from '../lib/degradePlan';
 
 const LS = {
   theme: 'memchain-theme',
@@ -422,6 +423,8 @@ let noticeTimer: ReturnType<typeof setTimeout> | null = null;
 let connWired = false;
 /** 恢复重拉在途去重：订阅回调与窗口事件同发只跑一轮 */
 let reloadPromise: Promise<void> | null = null;
+/** 重拉在途时又断又连：排队补跑一轮，不拿断连前的数据冒充已恢复 */
+let reloadQueued: { health?: Health } | null = null;
 /** 新建/子对话/压缩/共享/语义修改防重复提交（双击、连按快捷键） */
 const inflight = new Set<string>();
 /** 当前生成的中止控制器（停止生成按钮用）；无生成时 null */
@@ -690,8 +693,20 @@ export const useAppStore = create<AppState>()((set, get) => {
         const ok = await get().sendMessage(item.text);
         if (!ok) break;
         removeOutbox(item.id);
-        // 等本轮生成结束再发下一条，不并发串话
-        while (item.sessionId && get().busyIds.includes(item.sessionId)) await new Promise((r) => setTimeout(r, 300));
+        // 等本轮生成结束再发下一条，不并发串话。无 sessionId
+        // 的条目发送后落进新会话，等待目标取当前 activeId；
+        // busy 残留但已不在 generating（停止后残留）超 5s 不死等，
+        // 断连即停（剩余条目留在发件箱，下次恢复续发）
+        const waitSid = item.sessionId ?? get().activeId;
+        let staleSince = 0;
+        while (waitSid && get().busyIds.includes(waitSid)
+          && get().conn === 'online') {
+          if (!get().generatingIds.includes(waitSid)) {
+            if (!staleSince) staleSince = Date.now();
+            else if (Date.now() - staleSince > 5000) break;
+          } else staleSince = 0;
+          await new Promise((r) => setTimeout(r, 300));
+        }
       }
       if (skipped) {
         showNotice(`离线发件箱有 ${skipped} 条消息的原对话已删除，已丢弃（没发进其他对话）`);
@@ -706,7 +721,12 @@ export const useAppStore = create<AppState>()((set, get) => {
    * 正在生成回复时不强刷当前会话消息，免得盖掉流式中的回复。
    */
   const reloadOnline = (health?: Health): Promise<void> => {
-    if (reloadPromise) return reloadPromise;
+    if (reloadPromise) {
+      // 在途重拉期间又发生恢复事件：旧一轮可能读的是断连前
+      // 数据/已失败，排队在本轮结束后补跑，不静默丢恢复
+      reloadQueued = { health };
+      return reloadPromise;
+    }
     reloadPromise = (async () => {
       try {
         const h = health ?? await api.health();
@@ -760,6 +780,11 @@ export const useAppStore = create<AppState>()((set, get) => {
         }
       } finally {
         reloadPromise = null;
+        if (reloadQueued) {
+          const q = reloadQueued;
+          reloadQueued = null;
+          if (get().conn === 'online') void reloadOnline(q.health);
+        }
       }
     })();
     return reloadPromise;
@@ -1319,35 +1344,39 @@ export const useAppStore = create<AppState>()((set, get) => {
                 { role: 'assistant', text: '多智能体分工执行中…', meta: replyMeta, created: Date.now(),
                   trace: { startedAt: multiStart, events: [{ kind: 'info', at: multiStart, text: `多智能体启动：${laneNames.join('、')} 各路并行、主合并` }] } }],
             }));
-            try {
+            // 降级路线（第9轮）：超级整轮失败 → 本机三路 → 单路
+            // 逐级续跑（planDegrade 判定）；工具已执行/已停止/
+            // 断连不重试防副作用重跑。已确认黑板事实随降级任务
+            // 带过去，不丢进展。
+            let toolRan = false;
+            let boardFacts = '';
+            const degradeNotes: string[] = [];
+            type LaneEntry = { slot: string; lane: number | null };
+            const attemptMulti = async (
+              entries: LaneEntry[], taskText: string,
+            ) => {
               const m = get().multi;
-              // 模型替补：本机配置路按设置里的每路替补链，队友路
-              // （pickedSupers，可多于三路）无本地替补（掉线明示）；
-              // 状态/健康账前端持久化真源
               const foChainsCfg = loadChains();
               const foStates = loadLaneStates();
-              const ownCount = ownSlots.length;
-              const foChains = multiSlots.map((slot, i) => i < ownCount
-                ? foChainsCfg.multi[ownLanes[i].lane].filter((x) => x !== slot
+              const foChains = entries.map((en) => en.lane !== null
+                ? foChainsCfg.multi[en.lane].filter((x) => x !== en.slot
                   && get().models.some((mm) => mm.id === x))
                 : []);
               const r = await api.runMulti({
-                slots: multiSlots,
+                slots: entries.map((en) => en.slot),
                 chains: foChains,
                 failover: {
-                  states: multiSlots.map((_, i) =>
-                    i < ownCount ? foStates.multi[ownLanes[i].lane] : null),
+                  states: entries.map((en) =>
+                    en.lane !== null ? foStates.multi[en.lane] : null),
                   health: loadHealth() as Record<string, unknown>,
                 },
-                task: sendText, durationMin: m.durationMin,
+                task: taskText, durationMin: m.durationMin,
                 mode: m.mode ?? 'auto', effort: get().effort,
                 hints: (m.hint ?? '').split('\n').map((x) => x.trim()).filter(Boolean),
                 tokenBudget: (m.tokenBudgetWan ?? 150) * 10000,
                 signal: abort.signal, domains: get().domains, role: get().role ?? undefined, sessionId: sid,
-                // 阶段剖析 UI 砍臃肿：此前每个进度事件都全量
-                // patchLocal（map 全部消息+重渲染）+快照检查，
-                // 工具 68 次×2 事件+黑板全图事件时主线程抖动；
-                // 现 200ms 批处理合并一帧，终局事件立即刷。
+                // 进度事件 200ms 批处理合并一帧，终局事件立即刷，
+                // 防每事件全量 patchLocal 主线程抖动
                 onEvent: (() => {
                   let queue: { kind: string; at: number; text: string;
                     narration?: import('../lib/narration').NarrationSnapshot }[] = [];
@@ -1365,6 +1394,8 @@ export const useAppStore = create<AppState>()((set, get) => {
                   };
                   return (text: string, kind?: string, _agent?: string,
                     narration?: import('../lib/narration').NarrationSnapshot) => {
+                    if (kind?.startsWith('tool') || text.includes('调用工具'))
+                      toolRan = true;
                     if (abort.signal.aborted) return;
                     queue.push({ kind: kind ?? 'info', at: Date.now(), text,
                       ...(narration ? { narration } : {}) });
@@ -1374,28 +1405,74 @@ export const useAppStore = create<AppState>()((set, get) => {
                     } else if (!timer) timer = setTimeout(flush, 200);
                   };
                 })(),
-                // 黑板快照实时进控制台节点（不进 trace）
-                onBoard: (b) => { if (!abort.signal.aborted) applyBoard(sid, String(multiStart), b); },
+                // 黑板快照实时进控制台节点（不进 trace）；已确认
+                // 事实留存，降级续跑时随任务带过去不丢进展
+                onBoard: (b) => {
+                  if (b.facts.length > 1) {
+                    boardFacts = b.facts.slice(1).slice(-20)
+                      .map((f) => `F${f.id} ${f.text}`).join('\n');
+                  }
+                  if (!abort.signal.aborted) applyBoard(sid, String(multiStart), b);
+                },
               });
-              // SLC 聚合 tok/s 已由 lane-rate 帧实时报入
-              // （api.runMulti），与速率表同源，不再事后补报平均
-              // 替补账本回传持久化；实际模型与主选不同明示替补/降级
               if (r.failover) {
                 const states = loadLaneStates();
                 r.failover.states.forEach((st, i) => {
-                  if (i < ownCount && st)
-                    states.multi[ownLanes[i].lane] = st as never;
+                  const lane = entries[i]?.lane;
+                  if (lane !== null && lane !== undefined && st)
+                    states.multi[lane] = st as never;
                 });
                 saveLaneStates(states);
                 if (r.failover.health) saveHealth(r.failover.health as never);
                 const subs = r.failover.actual
-                  .map((actual, i) => actual && actual !== multiSlots[i]
-                    ? `路${i + 1} 替补中${isDegraded(multiSlots[i], actual) ? '·降级' : ''}（${actual}）`
+                  .map((actual, i) => actual && actual !== entries[i]?.slot
+                    ? `路${i + 1} 替补中${isDegraded(entries[i].slot, actual) ? '·降级' : ''}（${actual}）`
                     : null)
                   .filter(Boolean);
                 if (subs.length) showNotice(subs.join('；'));
               }
+              return r;
+            };
+            try {
+              let entries: LaneEntry[] = [
+                ...ownLanes,
+                ...pickedSupers.map((slot) => ({ slot, lane: null })),
+              ];
+              let stages: ReturnType<typeof planDegrade> | null = null;
+              let r: Awaited<ReturnType<typeof attemptMulti>> | null = null;
+              for (;;) {
+                try {
+                  r = await attemptMulti(entries, degradeNotes.length
+                    && boardFacts
+                    ? `${sendText}\n\n【降级续跑：上一轮已确认事实，不要重做已完成部分】\n${boardFacts}`
+                    : sendText);
+                  break;
+                } catch (e) {
+                  if (abort.signal.aborted) throw e;
+                  if (stages === null) {
+                    stages = planDegrade({
+                      ownSlots, superSlots: pickedSupers,
+                      toolRan, aborted: abort.signal.aborted,
+                      connOnline: get().conn === 'online',
+                      errorText: errText(e),
+                      errorReason: (e as api.ApiError)?.reason,
+                    });
+                  }
+                  const next = toolRan ? undefined : stages.shift();
+                  if (!next) throw e;
+                  degradeNotes.push(
+                    `${next.label}（上一阶段失败：${errText(e).slice(0, 120)}）`);
+                  showNotice(degradeNotes[degradeNotes.length - 1]);
+                  entries = next.kind === 'own'
+                    ? [...ownLanes]
+                    : ownLanes.length
+                      ? [ownLanes[0]]
+                      : [{ slot: next.slots[0], lane: null }];
+                }
+              }
               reply = [
+                ...(degradeNotes.length
+                  ? [`【降级续跑】\n${degradeNotes.join('\n')}`] : []),
                 ...r.steps.map((x) => `【${x.agent} · ${x.phase}】\n${x.text}`),
                 `【主智能体结论】\n${r.final}`,
               ].join('\n\n');
@@ -1404,7 +1481,9 @@ export const useAppStore = create<AppState>()((set, get) => {
               if (abort.signal.aborted) {
                 reply = '已停止生成。';
               } else {
-                reply = `调用失败：${errText(e)}\n消息已保存在本机对话中，修好配置后重新发送即可。`;
+                reply = `调用失败：${errText(e)}\n消息已保存在本机对话中，修好配置后重新发送即可。`
+                  + (toolRan
+                    ? '\n（本轮工具已执行，为防副作用重跑未自动降级重试）' : '');
                 showNotice('多智能体调用失败，原因已写在回复里');
               }
             }
@@ -1440,7 +1519,7 @@ export const useAppStore = create<AppState>()((set, get) => {
                   visionSlot = vm.id;
                   showNotice(`当前模型不支持图片，已自动用视觉模型 ${vm.id} 分析本轮图片`);
                 } else {
-                  showNotice('还没配置视觉模型，图片本轮无法真分析：到设置 → 模型添加视觉模型（如 Qwen-VL/GLM-4V/GPT-4o/Gemini），或在插件页装 modlens 并配视觉 Key。图片已落工作区，路径在消息标记里。');
+                  showNotice('当前无视觉模型，本轮走本地识图层（RapidOCR + Florence-2-large 默认包）；默认包未就绪时只有图像画像并明示。Qwen2.5-VL-7B 只作替补按需下载，不默认装。');
                 }
               }
             }
@@ -1472,8 +1551,19 @@ export const useAppStore = create<AppState>()((set, get) => {
             const images = visionSlot
               ? attachments.filter((a) => a.kind === 'image' && a.dataUrl) : [];
             if (!visionSlot && imgAtts.length && history.length) {
+              // 本地识图层：结构化证据喂文本模型（图片不出本机）；
+              // 失败/旧 sidecar 明示未真识图，不假装分析
+              const renders: string[] = [];
+              for (const a of imgAtts.slice(0, 4)) {
+                try {
+                  const r = await api.analyzeVisionLocal(a.dataUrl as string);
+                  renders.push(r.render);
+                } catch {
+                  renders.push('【识图证据】本地识图层不可用（旧版本或服务未就绪），未真识图，不得描述图片内容。');
+                }
+              }
               history[history.length - 1] = { ...history[history.length - 1],
-                content: `${history[history.length - 1].content}\n【系统说明】用户发了图片但当前无视觉模型，你看不到图片内容，不要假装分析；请如实说明并引导配置视觉模型/modlens。` };
+                content: `${history[history.length - 1].content}\n${renders.join('\n')}` };
             }
             if (images.length && history.length) {
               history.splice(history.length - 1, 0, {
@@ -1548,8 +1638,18 @@ export const useAppStore = create<AppState>()((set, get) => {
             // 成功 2 次才换回（滞回防抖）。状态/健康账持久化本机。
             const primarySlot = visionSlot ?? slot;
             const configured = new Set(get().models.map((m) => m.id));
-            const chain = [primarySlot, ...loadChains().chat
-              .filter((x) => x !== primarySlot && configured.has(x))];
+            // 图片轮替补链只留视觉模型：替补到文本模型会把图片
+            // 硬塞过去被忽略/报错，还假装分析（识图层护栏）
+            const visionIds = new Set(get().models
+              .filter((m) => api.isVisionModel(m.model ?? m.id))
+              .map((m) => m.id));
+            const chain = imgAtts.length && visionSlot
+              ? [...new Set([primarySlot,
+                  ...[...visionIds].filter((x) => x !== primarySlot),
+                  ...loadChains().chat.filter((x) =>
+                    x !== primarySlot && configured.has(x) && visionIds.has(x))])]
+              : [primarySlot, ...loadChains().chat
+                  .filter((x) => x !== primarySlot && configured.has(x))];
             const laneStates = loadLaneStates();
             const chatState = sanitizeLaneState(laneStates.chat, chain);
             const health = loadHealth();

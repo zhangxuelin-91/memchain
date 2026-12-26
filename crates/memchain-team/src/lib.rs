@@ -28,6 +28,7 @@ pub mod invite;
 pub mod lan;
 pub mod remote;
 pub mod rooms;
+pub mod super_lane;
 pub mod token;
 
 pub use discover::{
@@ -1179,3 +1180,5 @@ mod room_tests {
         assert!(reg.create_room_with_code(" 654321 ", "cap", 2_000).is_ok());
     }
 }
+
+pub use super_lane::{aggregate, takeover_allowed, AggregateVerdict, LaneMeter, LeaseBook, LeaseState, ModelLease};

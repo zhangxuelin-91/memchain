@@ -488,6 +488,14 @@ fn run_publish(
         .collect();
     rels.push("sidecar/server.mjs".to_string());
     rels.push("sidecar/super-board.mjs".to_string());
+    rels.push("sidecar/strategy.mjs".to_string());
+    rels.push("sidecar/efficiency.mjs".to_string());
+    rels.push("sidecar/failover.mjs".to_string());
+    rels.push("sidecar/narration.mjs".to_string());
+    rels.push("sidecar/innovation.mjs".to_string());
+    rels.push("sidecar/pipeline.mjs".to_string());
+    rels.push("sidecar/vision.mjs".to_string());
+
     // 0.3.99 发布侧白名单校验：包里有 core 不放行的文件
     // （如 0.3.90 起 omni-doc-viewer 的 pdf.worker .mjs）
     // 必须当场拦下——旧版照常发包，用户端下载 11MB 后

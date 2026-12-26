@@ -2303,7 +2303,7 @@ html[data-theme="dark"] .switch:not(.on),html[data-theme="dark"] .dsh-switch:not
   .switch,.dsh-switch,.switch::after,.dsh-switch::after{transition:none}}
 
 /* 7) z-index 收敛：下拉不盖 toast/窗口圆点，菜单群统一档 */
-.mc-select-menu{z-index:900}
+.mc-select-menu{z-index:350}
 .toast{z-index:950!important}
 .deliver-menu{z-index:900}
 
@@ -2805,7 +2805,7 @@ html[data-theme="dark"] .model-pop .mp-check{color:#64d2ff}
  * 浅色：白光锥在浅底不可见，改柔和暖白光+顶条墨白描边
  * （亮条带灰描边与投影），alpha 更低不洗字。 */
 .rail-bar,#rightTabs,.team-tabs,.plug-tabs,.plug-nav,#setNav,
-#sideTabs,.team-drawer-tabs{position:relative;overflow:visible}
+#sideTabs,.team-drawer-tabs,.team-add-tabs,.team-deco{position:relative;overflow:visible}
 .nav-beam{position:absolute;left:0;top:0;z-index:3;pointer-events:none;
   opacity:0;border-radius:14px;
   transition:transform .45s cubic-bezier(.22,1.4,.36,1),

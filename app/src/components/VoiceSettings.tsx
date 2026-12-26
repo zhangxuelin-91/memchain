@@ -8,6 +8,7 @@ import {
   testTtsCustom, ttsCustomGap,
 } from '../lib/tts';
 import McSelect from './McSelect';
+import { errText } from '../lib/ui';
 import SingSettings from './SingSettings';
 
 export default function VoiceSettings() {
@@ -118,7 +119,7 @@ export default function VoiceSettings() {
                 text: `语音引擎连通：返回 ${Math.round(r.bytes / 1024)} KB 音频，耗时 ${r.latencyMs}ms。朗读会优先用它。`,
               }))
               .catch((e: unknown) => setTtsTest({
-                text: e instanceof Error ? e.message : String(e), bad: true,
+                text: `语音引擎没测通：${errText(e)}。朗读会回退系统语音，检查地址/模型/密钥后再测。`, bad: true,
               }))
               .finally(() => setTtsBusy(false));
           }}>{ttsBusy ? '测试中…' : '测试语音引擎连接'}</button>

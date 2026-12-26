@@ -266,7 +266,12 @@ div.traj-row:hover{border-color:var(--line)}
 :root:root body .team-chat-msg,:root:root body .team-chat-msg *,
 :root:root body .mirror-msg,:root:root body .mirror-msg *,
 :root:root body .team-god-msg,:root:root body .team-god-msg *,
-:root:root body .trace-ev,:root:root body .trace-ev *{
+:root:root body .trace-ev,:root:root body .trace-ev *,
+:root:root body .deliver-viewer .pv-archive,
+:root:root body .deliver-viewer .pv-archive *,
+:root:root body .installer-notes,:root:root body .installer-notes *,
+:root:root body .team-info-table,:root:root body .team-info-table *,
+:root:root body .node-detail,:root:root body .node-detail *{
   -webkit-user-select:text!important;user-select:text!important}
 /* 窗口圆点视觉 14px 不变，点击面扩到约 26px 不易误点 */
 .mc-dot{position:relative}

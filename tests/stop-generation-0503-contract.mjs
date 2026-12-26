@@ -10,7 +10,7 @@ const side = read('sidecar/server.mjs');
 const strip = read('app/src/components/Deliverables.tsx');
 check('停止同步清 busy/generating 不等落库提炼',
   store.includes("showNotice('已停止生成，已收到的部分已保留')")
-  && store.includes('void api.postMessage(sid, \'assistant\', stoppedText, stoppedMeta)')
+  && store.includes('void api.postMessage(sid, \'assistant\', stoppedText,')
   && store.includes('if (abort.signal.aborted) return;')
   && store.includes('genRecT.tail = true'));
 check('旧轮 finally 不清新轮 busy（所有权）',
@@ -26,8 +26,8 @@ check('sidecar 客户端断开杀 core 进程树（工具一并停）',
   && side.includes("spawn('taskkill', ['/T', '/F', '/PID'")
   && (side.match(/signal: clientCtl\.signal/g) || []).length >= 3);
 check('超级智能体各路带停止信号',
-  side.includes('superMultiCompute(mb, ev => sse({ memchain_event: ev }), clientCtl.signal)')
-  && side.includes('AbortSignal.any([signal, AbortSignal.timeout(180000)])'));
+  side.includes('superMultiCompute(mb, ev => { sse({ memchain_event: ev }); narrate(ev); }, clientCtl.signal)')
+  && side.includes('AbortSignal.any([signal, laneCtl[i].signal])'));
 check('交付条可收起/关闭且新文件再出现',
   strip.includes('deliver-strip-close') && strip.includes('aria-expanded={!collapsed}')
   && strip.includes('dismissed === `${sid}\\u0000${signature}`'));
