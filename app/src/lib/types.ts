@@ -6,7 +6,10 @@ export interface Message {
   usage?: { prompt: number; reply: number; total: number; estimated: boolean };
   /** 思索/工具流程（0.4.95）：实时计时+事件流，本地展示 */
   trace?: { startedAt: number; endedAt?: number;
-    events: { kind: string; text: string; at: number }[] };
+    events: { kind: string; text: string; at: number;
+      /** 过程播报结构化快照（kind='narration' 时有；对话与
+       *  控制台同源渲染，历史播报文本逐条保留可回看） */
+      narration?: import('./narration').NarrationSnapshot }[] };
   /** sidecar messages.created（毫秒），本地乐观插入时为 Date.now() */
   created?: number;
 }
@@ -316,6 +319,11 @@ export interface TeamSnapshotSession {
   id: string; title: string; goal: string; parent: string | null;
   updated: number;
   messages: { role: 'user' | 'assistant'; text: string; meta?: string }[];
+  /** 任务对话附件本体（第3轮）：分配/改派/接管时随快照走，
+   * 导入落回接收方工作区同 attachments/ 路径。旧版缺席。 */
+  files?: { path: string; name: string; size: number; dataUrl: string }[];
+  /** 太大没随快照走的附件名（明说，不假装已交接） */
+  filesOmitted?: string[];
   nodes: {
     id: string; title: string; body: string; kind: string;
     tags: string[]; keys: string[]; score: number; layer: string;

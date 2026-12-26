@@ -2,7 +2,8 @@
 // Muse 式图标栏+悬停展开 / 语义修改固定右栏底部。
 import { existsSync, readFileSync } from 'node:fs';
 
-const ROOT = process.env.HOME + '/workspace/agent-memory-app/memchain';
+const ROOT = process.env.MEMCHAIN_ROOT
+  || process.env.HOME + '/workspace/agent-memory-app/memchain';
 const read = (p) => readFileSync(`${ROOT}/${p}`, 'utf8');
 let pass = 0, fail = 0;
 const check = (name, ok) => {
@@ -37,8 +38,8 @@ check('App 无工具箱入口/快捷键', !app.includes('hubOpen')
   && !app.includes('AgentHub'));
 check('搜索下拉无工具箱按钮', !search.includes('onOpenHub')
   && !search.includes('智能体工具箱（'));
-check('备用模型勾选在模型设置', provider.includes('备用模型（多源容灾）')
-  && provider.includes('saveFallbackSlots'));
+check('模型替补链在模型设置', provider.includes('模型替补链（掉线自动切换）')
+  && provider.includes('saveChains'));
 
 // 拖窗与搜索不冲突：搜索整块排除在拖窗外
 check('拖窗排除搜索区', app.includes(".top-search')) return"));

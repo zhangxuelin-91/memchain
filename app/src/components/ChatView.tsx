@@ -14,6 +14,7 @@ import { scrubVerbatimText } from '../lib/paths';
 import { extractDeliverMarkers } from '../lib/deliverFile';
 import { DeliverableCard } from './Deliverables';
 import LaneRateTable from './LaneRateTable';
+import NarrationPanel from './NarrationPanel';
 import { copyText } from '../lib/ui';
 import { useTokRate } from '../lib/tokRate';
 import { speakText, stopSpeaking } from '../lib/tts';
@@ -726,10 +727,14 @@ function TracePanel({ trace, live }: {
           ? `正在深度思索 ${secs} 秒${toolCount ? ` · 已调用工具 ${toolCount} 次` : ''}${last ? ` · ${last.text.slice(0, 60)}` : ''}`
           : `思索 ${secs} 秒${toolCount ? ` · 工具 ${toolCount} 次` : ''} · ${show ? '收起' : '展开'}流程`}
       </button>
+      {show && (
+        <NarrationPanel events={trace.events} live={live}
+          startedAt={trace.startedAt} />
+      )}
       {show && <LaneRateTable live={live} />}
       {show && (
         <div className="trace-events">
-          {trace.events.map((e, i) => (
+          {trace.events.filter((e) => e.kind !== 'narration').map((e, i) => (
             <div key={i} className={`trace-ev k-${e.kind}`}>
               <span className="trace-t">
                 {Math.max(0, Math.round((e.at - trace.startedAt) / 1000))}s

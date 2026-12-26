@@ -29,10 +29,11 @@ pub fn discuss_shown(transcript: &str) -> String {
 
 use memchain_model::{ChatMessage, ChatOptions, ModelError, OpenAiClient, ProviderConfig};
 
+use crate::profile::{Profiler, Stage};
 use crate::rate::{estimate_tokens, RateTracker};
 use crate::{
-    bootstrap_prompt, explore_prompt, plan_multi, reason_prompt, Blackboard, MultiMode,
-    SharedBlackboard, Slot, StopSignal,
+    bootstrap_prompt, explore_prompt, plan_multi, reason_prompt, summary_prompt, Blackboard,
+    MultiMode, SharedBlackboard, Slot, StopSignal,
 };
 
 /// 并行路数上限（主+副+超级智能体队员）：12 路验收 + 余量。
@@ -406,6 +407,7 @@ pub fn execute_multi_with_progress(
 /// 短锁记账，不护调用本身。
 #[allow(clippy::too_many_arguments)]
 fn call_inner(
+    profiler: &Profiler,
     caller: &dyn AgentCaller,
     tracker: &std::sync::Mutex<RateTracker>,
     emit: &(dyn Fn(&str, &str, &str, String) + Sync),
@@ -430,25 +432,50 @@ fn call_inner(
         tr.lane_tokens(agent)
     };
     emit_rate(agent, phase, &slot.model, true);
+    // 实际模型（替补切换时 wrapper 发 lane-model 更新，速率表
+    // 显示真正在跑的模型+替补/降级标注，不冒充主模型）
+    let cur_model = std::sync::Mutex::new(slot.model.clone());
     let lane_events = |kind: &str, text: &str| {
         match kind {
+            "lane-model" => {
+                *cur_model.lock().unwrap_or_else(|e| e.into_inner()) = text.to_string();
+                emit_rate(agent, phase, text, true);
+            }
+            // 阶段剖析细分事件（caller 报入，不上屏刷 trace）：
+            // profile-tool=工具本体ms、profile-model=一轮API、
+            // profile-ttft=流式首字ms
+            "profile-tool" => {
+                profiler.count("tool_calls", 1);
+                if let Ok(ms) = text.trim().parse::<u64>() {
+                    profiler.record(Stage::Tool, agent, profiler.elapsed_ms(), ms, 0);
+                }
+            }
+            "profile-model" => profiler.count("model_rounds", 1),
+            "profile-ttft" => {
+                profiler.count("ttft_count", 1);
+                if let Ok(ms) = text.trim().parse::<u64>() {
+                    profiler.count("ttft_ms_sum", ms);
+                }
+            }
             "token-est" | "token-est-final" | "token-usage" | "token-usage-total"
             | "reasoning-est" | "reasoning-usage" | "tool-time" | "model-time" => {
                 if let Ok(n) = text.trim().parse::<u64>() {
+                    let m = cur_model.lock().unwrap_or_else(|e| e.into_inner()).clone();
                     let mut tr = tracker.lock().unwrap_or_else(|e| e.into_inner());
                     match kind {
-                        "token-est" => tr.record_est_delta(agent, &slot.model, n),
-                        "token-est-final" => tr.record_est_final(agent, &slot.model, n),
-                        "token-usage" => tr.record_usage_delta(agent, &slot.model, n),
-                        "token-usage-total" => tr.record_usage_total(agent, &slot.model, n),
+                        "token-est" => tr.record_est_delta(agent, &m, n),
+                        "token-est-final" => tr.record_est_final(agent, &m, n),
+                        "token-usage" => tr.record_usage_delta(agent, &m, n),
+                        "token-usage-total" => tr.record_usage_total(agent, &m, n),
                         // 推理 token 是总 token 的子集，单列不双加
                         "reasoning-est" | "reasoning-usage" =>
-                            tr.record_reasoning(agent, &slot.model, n),
-                        "tool-time" => tr.record_tool_ms(agent, &slot.model, n),
-                        _ => tr.record_model_ms(agent, &slot.model, n),
+                            tr.record_reasoning(agent, &m, n),
+                        "tool-time" => tr.record_tool_ms(agent, &m, n),
+                        _ => tr.record_model_ms(agent, &m, n),
                     }
                 }
-                emit_rate(agent, phase, &slot.model, false);
+                let m = cur_model.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                emit_rate(agent, phase, &m, false);
             }
             _ => emit(agent, phase, kind, format!("{agent} · {text}")),
         }
@@ -506,6 +533,11 @@ fn call_inner(
                 call_started.elapsed().as_millis() as u64);
         }
     }
+    // 阶段剖析：整步 span（提示 token 估算入账，瀑布表用）
+    profiler.record(Stage::from_phase(phase), agent,
+        profiler.elapsed_ms().saturating_sub(lane_started.elapsed().as_millis() as u64),
+        lane_started.elapsed().as_millis() as u64,
+        estimate_tokens(system) + estimate_tokens(user));
     match &r {
         Ok(text) => {
             {
@@ -567,10 +599,12 @@ pub fn execute_multi_with_events_budget(
             agent, phase, kind, text, started_all.elapsed().as_secs(),
         ));
     };
-    // 黑板事件带结构化快照（text 渲染文本保留兼容旧前端）
+    // 黑板事件带结构化快照（控制台节点用）；text 只推增量
+    // 摘要（阶段剖析：全图 render 每 ingest 推前端重渲染+
+    // 落快照是主线程抖动源，全图在终局 steps/快照里）
     let emit_board = |agent: &str, board: &SharedBlackboard| {
         let mut ev = ProgressEvent::plain(
-            agent, "黑板", "board", board.render(),
+            agent, "黑板", "board", board.delta_summary(),
             started_all.elapsed().as_secs(),
         );
         ev.board = Some(board.snapshot());
@@ -672,8 +706,13 @@ pub fn execute_multi_with_events_budget(
     }
     let (mode, _plan) = plan_multi(slots, mode);
 
+    // 阶段耗时剖析：全程记账，终局 profile 事件吐瀑布表
+    let profiler = Profiler::new();
+    let emit_profile = |profiler: &Profiler| {
+        emit("主智能体", "阶段耗时", "profile", profiler.waterfall());
+    };
     let call = |slot: &Slot, agent: &str, phase: &str, system: &str, user: &str| {
-        call_inner(caller, &tracker, &emit, &emit_rate, slot, agent, phase, system, user, None, None)
+        call_inner(&profiler, caller, &tracker, &emit, &emit_rate, slot, agent, phase, system, user, None, None)
     };
     // 主路规划 token 单独计量：拆解/reason 前后差值累计，
     // 超预算明示并停 reason（汇总不受限、占比另报）。
@@ -761,10 +800,20 @@ pub fn execute_multi_with_events_budget(
             let planning_budget: u64 = if token_budget > 0 {
                 token_budget / 5
             } else { 300_000 };
+            // 聪明护栏 preflight：解题前考虑清单（题型/附件/
+            // 工具链/验证方式/flag 形态）seed 成黑板首批 fact，
+            // 缺项明示；清单非结论证据。阶梯档位定护栏强度
+            // （精修轮/双路复核/假设下限），路数尊重调用方
+            // 已选槽位（超级智能体显式多路不被护栏砍掉），
+            // 自动选路时调用方用 guard::TierPlan::max_lanes。
+            let preflight = crate::guard::build_preflight(task, &[]);
+            let tier_plan = preflight.tier.plan();
+            let max_replans = tier_plan.refine_rounds.max(1) + 1;
             // 黑板先建：bootstrap（主路）失败降级为兜底 intent
             // 由其余路 explore，黑板/Hint 不丢、不整轮报错
             // （单路时 explore 再试一次主路，失败才报错）。
             let board = SharedBlackboard::new(task);
+            board.seed_preflight(&preflight);
             for line in task.lines() {
                 let l = line.trim();
                 if l.to_ascii_lowercase().starts_with("hint:") || l.starts_with("提示：") {
@@ -774,11 +823,12 @@ pub fn execute_multi_with_events_budget(
             emit("主智能体", "拆解", "planning",
                 format!("主路分诊/拆意图 · 规划 token 约 0/{planning_budget}（占比上限 20%）· 进行中"));
             let plan_before = main_tokens_now(&tracker);
+            let boot_t0 = profiler.elapsed_ms();
             let (plan_text, bootstrap_failed) = match call(
                 main,
                 "主智能体",
                 "规划中（拆解）",
-                &bootstrap_prompt(task, workers.len()),
+                &format!("{}\n{}", bootstrap_prompt(task, workers.len()), preflight.render()),
                 "开始：只分诊定性并拆 INTENT，不解题。",
             ) {
                 Ok(t) => (t, false),
@@ -788,6 +838,13 @@ pub fn execute_multi_with_events_budget(
                     (format!("（bootstrap 失败，已降级：{e}）"), true)
                 }
             };
+            // bootstrap 独跑期其余路全空等：记栅栏空等 lane·秒
+            if workers.len() > 1 {
+                profiler.record(Stage::BarrierIdle,
+                    &format!("副路×{}(bootstrap期)", workers.len() - 1), boot_t0,
+                    profiler.elapsed_ms().saturating_sub(boot_t0)
+                        * (workers.len() as u64 - 1), 0);
+            }
             main_plan_tokens.fetch_add(
                 main_tokens_now(&tracker).saturating_sub(plan_before),
                 std::sync::atomic::Ordering::SeqCst);
@@ -809,10 +866,13 @@ pub fn execute_multi_with_events_budget(
                     text: format!("{}\n{}", board.render(), board.render_trace()),
                 });
                 report_main_share(&tracker);
+                emit_profile(&profiler);
                 return Ok(MultiOutcome {
                     mode,
                     steps,
-                    final_text: format!("目标已由 {who} 达成：{goal}\n\n{}", board.render()),
+                    final_text: format!("目标已由 {who} 达成：{goal}\n\n{}{}",
+                        board.render(),
+                        guard_final_section(&board, &preflight, &goal)),
                 });
             }
             let parts: Vec<String> = split_plan_parts(&plan_text)
@@ -879,6 +939,7 @@ pub fn execute_multi_with_events_budget(
                         let emit = &emit;
                         let emit_rate = &emit_rate;
                         let main_plan_tokens = &main_plan_tokens;
+                        let profiler = &profiler;
                         scope.spawn(move || {
                             let mut my_steps: Vec<StepResult> = Vec::new();
                             let mut idle_since: Option<Instant> = None;
@@ -916,7 +977,7 @@ pub fn execute_multi_with_events_budget(
                                         // reason（不每轮全量思考），
                                         // 空闲路直接重规划不等齐
                                         let want_replan = board.goal().is_none()
-                                            && replans.load(std::sync::atomic::Ordering::SeqCst) < 2
+                                            && replans.load(std::sync::atomic::Ordering::SeqCst) < max_replans
                                             && board.fact_count()
                                                 > facts_baseline.load(std::sync::atomic::Ordering::SeqCst);
                                         if !want_replan { break; }
@@ -937,7 +998,7 @@ pub fn execute_multi_with_events_budget(
                                             continue;
                                         };
                                         // 抢到锁后复查（别的路可能已重规划）
-                                        if replans.load(std::sync::atomic::Ordering::SeqCst) >= 2
+                                        if replans.load(std::sync::atomic::Ordering::SeqCst) >= max_replans
                                             || board.fact_count()
                                                 <= facts_baseline.load(std::sync::atomic::Ordering::SeqCst)
                                             || board.claimable() > 0 {
@@ -954,9 +1015,11 @@ pub fn execute_multi_with_events_budget(
                                         let hints = board.take_pending_hints(&agent);
                                         let before = tracker.lock()
                                             .unwrap_or_else(|e| e.into_inner()).lane_tokens(&agent);
-                                        let rt = call_inner(caller, tracker, emit, emit_rate,
+                                        let compact = profiler.timed(Stage::Board, &agent,
+                                            || board.render_compact());
+                                        let rt = call_inner(profiler, caller, tracker, emit, emit_rate,
                                             slot, &agent, "reason重规划（纠偏）",
-                                            &reason_prompt(task, &board.render_compact(), &hints),
+                                            &reason_prompt(task, &compact, &hints),
                                             "只看新增事实判目标、纠偏、补意图；无新意图只写一句。",
                                             Some(stop), Some(&lane_cancels[wi]));
                                         let after = tracker.lock()
@@ -994,6 +1057,65 @@ pub fn execute_multi_with_events_budget(
                                         }
                                     }
                                     // 还有路在跑：空闲等待 + 长尾剪枝
+                                    // 主路空等时做 reason 重叠重规划
+                                    // （阶段剖析砍栅栏：旧口径 reason
+                                    // 等全部 explore join 后主独跑；
+                                    // 现有新 fact 即触发，与现有
+                                    // replans/facts_baseline/replan_lock/
+                                    // 规划预算门控共用，不另起计数）
+                                    if wi == 0 && !stop.stopped()
+                                        && board.goal().is_none()
+                                        && replans.load(std::sync::atomic::Ordering::SeqCst) < max_replans
+                                        && board.fact_count()
+                                            > facts_baseline.load(std::sync::atomic::Ordering::SeqCst)
+                                        && main_plan_tokens.load(std::sync::atomic::Ordering::SeqCst)
+                                            < main_plan_budget().min(planning_budget) {
+                                        if let Ok(_guard) = replan_lock.try_lock() {
+                                            if replans.load(std::sync::atomic::Ordering::SeqCst) < max_replans
+                                                && board.fact_count()
+                                                    > facts_baseline.load(std::sync::atomic::Ordering::SeqCst)
+                                                && board.claimable() == 0 {
+                                                replans.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                                facts_baseline.store(board.fact_count(),
+                                                    std::sync::atomic::Ordering::SeqCst);
+                                                let hints = board.take_pending_hints(&agent);
+                                                let compact = profiler.timed(Stage::Board, &agent,
+                                                    || board.render_compact());
+                                                let before = tracker.lock()
+                                                    .unwrap_or_else(|e| e.into_inner()).lane_tokens(&agent);
+                                                let rt = call_inner(profiler, caller, tracker, emit, emit_rate,
+                                                    slot, &agent, "reason重规划（纠偏）",
+                                                    &reason_prompt(task, &compact, &hints),
+                                                    "只看新增事实判目标、纠偏、补意图（与 explore 重叠）；无新意图只写一句。",
+                                                    Some(stop), Some(&lane_cancels[wi]));
+                                                let after = tracker.lock()
+                                                    .unwrap_or_else(|e| e.into_inner()).lane_tokens(&agent);
+                                                main_plan_tokens.fetch_add(after.saturating_sub(before),
+                                                    std::sync::atomic::Ordering::SeqCst);
+                                                if let Ok(text) = rt {
+                                                    board.ingest(&text, "reason");
+                                                    facts_baseline.store(board.fact_count(),
+                                                        std::sync::atomic::Ordering::SeqCst);
+                                                    emit_board(&agent, &board);
+                                                    my_steps.push(StepResult {
+                                                        agent: agent.clone(),
+                                                        phase: "reason重规划".to_string(),
+                                                        text,
+                                                    });
+                                                    if let Some((who, goal)) = board.goal() {
+                                                        stop.stop(&format!("{who} 命中目标：{goal}"));
+                                                    } else if board.claimable() > 0 {
+                                                        claim_cap.fetch_add(workers_ref.len() * 3,
+                                                            std::sync::atomic::Ordering::SeqCst);
+                                                    }
+                                                }
+                                                // 重叠 reason 失败不拖垮 explore，
+                                                // active==0 兜底 reason 仍在
+                                                idle_since = None;
+                                                continue;
+                                            }
+                                        }
+                                    }
                                     let since = *idle_since.get_or_insert_with(Instant::now);
                                     if grace > Duration::ZERO
                                         && any_ok.load(std::sync::atomic::Ordering::SeqCst)
@@ -1014,6 +1136,8 @@ pub fn execute_multi_with_events_budget(
                                             break;
                                         }
                                     }
+                                    profiler.record(Stage::BarrierIdle, &agent,
+                                        profiler.elapsed_ms(), 25, 0);
                                     std::thread::sleep(Duration::from_millis(25));
                                     continue;
                                 };
@@ -1024,8 +1148,10 @@ pub fn execute_multi_with_events_budget(
                                 let part = board.intent_text(intent_id)
                                     .unwrap_or_else(|| task.to_string());
                                 let hints = board.take_pending_hints(&agent);
+                                let compact = profiler.timed(Stage::Board, &agent,
+                                    || board.render_compact());
                                 let user = explore_prompt(
-                                    intent_id, &part, &board.render_compact(), &hints);
+                                    intent_id, &part, &compact, &hints);
                                 let lane_t0 = Instant::now();
                                 let hb_done = std::sync::atomic::AtomicBool::new(false);
                                 let result = std::thread::scope(|inner| {
@@ -1040,7 +1166,7 @@ pub fn execute_multi_with_events_budget(
                                             }
                                         }
                                     });
-                                    let r = call_inner(caller, tracker, emit, emit_rate,
+                                    let r = call_inner(profiler, caller, tracker, emit, emit_rate,
                                         slot, &agent, "并行执行",
                                         "你是并行执行智能体（explore/Executor），只完成你认领的子任务，给出可合并的具体产出与证据。",
                                         &user, Some(stop), Some(&lane_cancels[wi]));
@@ -1087,10 +1213,19 @@ pub fn execute_multi_with_events_budget(
                                             });
                                             break;
                                         }
+                                        // Reflexion：失败短教训写板；
+                                        // 同一失败重复达上限则淘汰
+                                        // 该 intent 强制换假设不恋战。
                                         // 本路失败释放 intent，其他路可
                                         // 再认领补做；同一意图失败 2 次
                                         // 淘汰（毒意图防反复烧，round4）
-                                        let eliminated = board.fail_intent(intent_id, &agent);
+                                        let (_, switch) = board.record_failure(&part, &e.to_string());
+                                        let mut eliminated = board.note_intent_failure(intent_id, &agent);
+                                        if switch && !eliminated {
+                                            board.eliminate(intent_id,
+                                                "同一失败重复达上限，换假设（Reflexion）");
+                                            eliminated = true;
+                                        }
                                         emit_board(&agent, &board);
                                         my_steps.push(StepResult {
                                             agent: agent.clone(),
@@ -1128,10 +1263,13 @@ pub fn execute_multi_with_events_budget(
             steps.push(StepResult { agent: "黑板".to_string(), phase: "fact-intent".to_string(), text: format!("{}\n{}", board.render(), board.render_trace()) });
             if let Some((who, goal)) = board.goal() {
                 report_main_share(&tracker);
+                emit_profile(&profiler);
                 return Ok(MultiOutcome {
                     mode,
                     steps,
-                    final_text: format!("目标已由 {who} 达成：{goal}\n\n{}", board.render()),
+                    final_text: format!("目标已由 {who} 达成：{goal}\n\n{}{}",
+                        board.render(),
+                        guard_final_section(&board, &preflight, &goal)),
                 });
             }
             // 汇总输入去重：紧凑黑板（事实全量）+ 各路原文
@@ -1168,19 +1306,28 @@ pub fn execute_multi_with_events_budget(
             let final_text = if over_budget {
                 format!("{}\n各路产出：\n{joined}", board.render())
             } else {
+                // 汇总瘦身（阶段剖析）：紧凑黑板+每路 FACT 行/
+                // 结论尾巴（summary_prompt），不再紧凑黑板+各路
+                // 截断原文双份；【汇总无工具】走流式+推理降档
+                let step_texts: Vec<(String, String)> = done.iter()
+                    .map(|d| (d.agent.clone(), d.text.clone())).collect();
+                let compact = profiler.timed(Stage::Board, "主智能体",
+                    || board.render_compact());
                 call(
                     main,
                     "主智能体",
                     "合并汇总中",
-                    "你是主智能体，职责只限裁决冲突/汇总，不重新解题、不复述过程；按黑板裁决：只采纳存活意图与已确认事实，已淘汰意图不得复活，矛盾以实测事实为准；给出最终交付，缺失如实说明。",
-                    &format!("{}\n各路产出：\n{joined}", board.render_compact()),
+                    "【汇总无工具】你是主智能体，职责只限裁决冲突/汇总，不重新解题、不复述过程；按黑板裁决合并各产出给出最终交付。",
+                    &summary_prompt(&compact, &step_texts),
                 )?
             };
+            let guard_section = guard_final_section(&board, &preflight, &final_text);
             report_main_share(&tracker);
+            emit_profile(&profiler);
             Ok(MultiOutcome {
                 mode,
                 steps,
-                final_text,
+                final_text: format!("{final_text}{guard_section}"),
             })
         }
         MultiMode::Split => {
@@ -1263,9 +1410,10 @@ pub fn execute_multi_with_events_budget(
                         let tracker = &tracker;
                         let emit = &emit;
                         let emit_rate = &emit_rate;
+                        let profiler = &profiler;
                         scope.spawn(move || {
                             let agent = format!("副智能体 {}", i + 1);
-                            let r = call_inner(caller, tracker, emit, emit_rate,
+                            let r = call_inner(profiler, caller, tracker, emit, emit_rate,
                                 slot, &agent, "分方向推理",
                                 "你是副智能体，只完成分给你的子方向，给出具体结果。",
                                 &user, None, Some(&lane_cancels[i]))
@@ -1340,10 +1488,11 @@ pub fn execute_multi_with_events_budget(
                 main,
                 "主智能体",
                 "汇总中",
-                "你是主智能体，汇总各子方向结果，给出最终交付，说明取舍理由。不要重做各路推理。",
+                "【汇总无工具】你是主智能体，汇总各子方向结果，给出最终交付，说明取舍理由。不要重做各路推理。",
                 &format!("任务：{task}\n\n{joined}"),
             )?;
             report_main_share(&tracker);
+            emit_profile(&profiler);
             Ok(MultiOutcome {
                 mode,
                 steps,
@@ -1415,6 +1564,7 @@ pub fn execute_multi_with_events_budget(
                     let tracker = &tracker;
                     let emit = &emit;
                     let emit_rate = &emit_rate;
+                    let profiler = &profiler;
                     scope.spawn(move || {
                         let agent = format!("副智能体 {}", i + 1);
                         let role = if i == 0 {
@@ -1448,7 +1598,7 @@ pub fn execute_multi_with_events_budget(
                             let phase = format!("商讨第 {r} 轮（按情况）");
                             *lane_call_since[i].lock()
                                 .unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
-                            let res = call_inner(caller, tracker, emit, emit_rate,
+                            let res = call_inner(profiler, caller, tracker, emit, emit_rate,
                                 slot, &agent, &phase,
                                 &format!(
                                     "你是副智能体 {}，与同伴商讨。你的职责：{role}。结论要有依据，不要空话。商讨按情况进行，不按固定轮数：若你同意已有结论且无新增漏洞/分歧，回复必须以【收敛】开头（可简述同意点）；只要还有新增分歧、漏洞或方案，就正常发言、不要以【收敛】开头。",
@@ -1571,12 +1721,13 @@ pub fn execute_multi_with_events_budget(
                 main,
                 "主智能体",
                 "汇总中（裁决）",
-                "你是主智能体，综合商讨给出最终结论，说明采纳与否决的理由。不要重做各路推理。",
+                "【汇总无工具】你是主智能体，综合商讨给出最终结论，说明采纳与否决的理由。不要重做各路推理。",
                 &format!(
                     "任务：{task}\n\n商讨记录：{shown_transcript}\n\n商讨停止原因：{stop_reason}。请汇总给出最终结论。"
                 ),
             )?;
             report_main_share(&tracker);
+            emit_profile(&profiler);
             Ok(MultiOutcome {
                 mode,
                 steps,
@@ -1588,6 +1739,38 @@ pub fn execute_multi_with_events_budget(
 
 /// 拆解结果切子方向：逐行剥掉列表前缀（`-`/`*`/数字/`.`/`、`/空白），
 /// 去空行。与 sidecar 正则 `/^[-*\d.、\s]+/` 口径一致。
+/// 护栏终检段：完整性检查（flag 形态/结论引用）+ 未验
+/// 假设/假设缺口明示，附在最终交付后（具体问题清单，
+/// 不是空泛「已检查」）。简单档只查完整性不加负担。
+fn guard_final_section(
+    board: &SharedBlackboard,
+    preflight: &crate::guard::Preflight,
+    final_text: &str,
+) -> String {
+    let snap = board.snapshot();
+    let spec = crate::guard::OutputSpec {
+        expected_files: Vec::new(),
+        required_params: Vec::new(),
+        require_citation: true,
+        expect_flag: preflight.flag_shape.is_some()
+            || preflight.missing.iter().any(|m| m.contains("flag 形态")),
+    };
+    let mut issues = crate::guard::check_output(final_text, &spec, Some(&snap));
+    if let Some(gap) = crate::guard::hypothesis_gap(&snap.hypotheses, &preflight.tier.plan()) {
+        if preflight.tier != crate::guard::Tier::Simple {
+            issues.push(gap);
+        }
+    }
+    let unv = crate::guard::unverified(&snap.hypotheses).len();
+    if issues.is_empty() {
+        format!("\n【护栏检查】完整性通过（{}档，缺项 {}，未验假设 {}）",
+                preflight.tier.as_str(), preflight.missing.len(), unv)
+    } else {
+        format!("\n【护栏检查】具体问题（勿当已确认）：{}\n（{}档，缺项 {}，未验假设 {}）",
+                issues.join("；"), preflight.tier.as_str(), preflight.missing.len(), unv)
+    }
+}
+
 pub fn split_plan_parts(plan: &str) -> Vec<String> {
     plan.lines()
         .map(|line| {
@@ -1865,13 +2048,13 @@ mod tests {
         let mock = MockCaller::new(|_, system, user| {
             if system.contains("只规划不解题") {
                 assert!(system.contains("分诊") && system.contains("防投毒"));
-                Ok("FACT: 入口在 chall.py | 证据：grep 命中 transform\nINTENT[F1]: 还原变换".into())
+                Ok("FACT: 入口在 chall.py | 证据：grep 命中 transform\nINTENT[F8]: 还原变换".into())
             } else if system.contains("Planner/reason") {
-                assert!(system.contains("F2"), "reason 读全图应看到 explore 新 fact: {system}");
-                Ok("INTENT[F2]: 用逆变换解 flag".into())
+                assert!(system.contains("F9"), "reason 读全图应看到 explore 新 fact: {system}");
+                Ok("INTENT[F9]: 用逆变换解 flag".into())
             } else if system.contains("explore/Executor") {
                 if user.contains("用逆变换解 flag") {
-                    Ok("FACT: 远端校验 correct | 证据：提交返回 correct\nGOAL[F2]: flag{cairn}".into())
+                    Ok("FACT: 远端校验 correct | 证据：提交返回 correct，独立复现一致\nGOAL[F10]: flag{cairn}".into())
                 } else if user.contains("还原变换") {
                     Ok("FACT: 变换是异或 0x3c | 证据：本地往返验证一致".into())
                 } else {
@@ -1896,7 +2079,41 @@ mod tests {
         assert!(board_step.text.contains("已由"), "Hint 应被吸收: {}", board_step.text);
         assert!(board_step.text.contains("轨迹复盘") && board_step.text.contains("explore"),
             "轨迹应可复盘");
-        assert!(board_step.text.contains("支撑 F2"), "GOAL 支撑引用入板");
+        assert!(board_step.text.contains("支撑 F10"), "GOAL 支撑引用入板");
+        assert!(board_step.text.contains("清单·题型"), "preflight 清单首批 fact 入板");
+        assert!(out.final_text.contains("护栏检查"), "终检段附交付");
+    }
+
+    #[test]
+    fn profile_event_waterfall_emitted() {
+        // 阶段剖析终局必须吐 profile 瀑布事件（bootstrap/
+        // explore/汇总/栅栏空等入账），且 board 事件是增量摘要
+        let mock = MockCaller::new(|_, system, user| {
+            if system.contains("bootstrap限轮") {
+                Ok("FACT: 入口 | 证据：ls\nINTENT[F1]: 方向甲\nINTENT[F1]: 方向乙".into())
+            } else if system.contains("汇总无工具") {
+                assert!(user.contains("入口") && user.contains("FACT: 方向产出"), "汇总带 FACT 行: {user}");
+                Ok("合并结论".into())
+            } else if system.contains("explore/Executor") {
+                Ok("FACT: 方向产出 | 证据：跑通".into())
+            } else { Ok("无".into()) }
+        });
+        let events = std::sync::Mutex::new(Vec::new());
+        let out = execute_multi_with_events(&mock,
+            &slots(&["main / m0", "sub1 / m1", "sub2 / m2"]),
+            "execute", 1800, "任务", &|ev| {
+                events.lock().unwrap().push((ev.kind.clone(), ev.text.clone()));
+            }).unwrap();
+        assert!(out.final_text.starts_with("合并结论")
+            && out.final_text.contains("护栏检查"), "{}", out.final_text);
+        let evs = events.lock().unwrap();
+        let profile = evs.iter().find(|(k, _)| k == "profile")
+            .expect("必须有 profile 瀑布事件");
+        assert!(profile.1.contains("bootstrap拆解") && profile.1.contains("explore并行")
+            && profile.1.contains("汇总裁决") && profile.1.contains("栅栏空等"),
+            "{}", profile.1);
+        assert!(evs.iter().filter(|(k, _)| k == "board")
+            .all(|(_, t)| t.contains("黑板更新")), "board 事件应为增量摘要");
     }
 
     #[test]

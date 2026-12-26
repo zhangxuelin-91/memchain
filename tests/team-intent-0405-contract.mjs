@@ -5,7 +5,7 @@ ok('auto snapshot',r('app/src/components/TeamPanel.tsx').includes('自动快照'
 ok('member snapshot dedup',r('memchain-core/src/main.rs').includes('kind == "member-snapshot"'));
 ok('reassign rust+ts',r('crates/memchain-team/src/collab.rs').includes('"reassign"')&&r('app/src/lib/teamCollab.ts').includes("case 'reassign'"));
 ok('sidebar reassign same task',r('app/src/components/Sidebar.tsx').includes('existingTaskId'));
-ok('heartbeat app resident',r('app/src/App.tsx').includes('team-page-wrap')&&r('app/src/lib/teamCollab.ts').includes('HEARTBEAT_MS = 10_000'));
+ok('heartbeat app resident',r('app/src/App.tsx').includes('team-page-wrap')&&r('app/src/lib/teamCollab.ts').includes('HEARTBEAT_MS = 5_000'));
 ok('intent frontier',r('crates/memchain-memory/src/intent.rs').includes('intent_frontier')&&r('memchain-core/src/routes.rs').includes('未完成工作意图前沿'));
 ok('shared keys explain',r('crates/memchain-memory/src/search.rs').includes('shared_keys')&&r('memchain-core/src/main.rs').includes('sharedKeys'));
 ok('sem keys regen',r('memchain-core/src/routes.rs').includes('extract_sem_keys'));

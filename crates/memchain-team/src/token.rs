@@ -23,7 +23,7 @@
 /// SHA-256（FIPS 180-4）纯实现：team crate 不引加密
 /// 依赖，只为轮换 proof 与旧令牌哈希计算；core 侧
 /// memchain-update::sha256_hex 同算法，测试向量对齐。
-pub fn sha256_hex(data: &[u8]) -> String {
+pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
     const K: [u32; 64] = [
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b,
         0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01,
@@ -98,7 +98,57 @@ pub fn sha256_hex(data: &[u8]) -> String {
             *slot = slot.wrapping_add(v);
         }
     }
-    h.iter().map(|v| format!("{v:08x}")).collect()
+    let mut out = [0u8; 32];
+    for (i, v) in h.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&v.to_be_bytes());
+    }
+    out
+}
+
+pub fn sha256_hex(data: &[u8]) -> String {
+    sha256_bytes(data).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
+    let mut block = [0u8; 64];
+    if key.len() > 64 {
+        block[..32].copy_from_slice(&sha256_bytes(key));
+    } else {
+        block[..key.len()].copy_from_slice(key);
+    }
+    let mut inner: Vec<u8> = block.iter().map(|b| b ^ 0x36).collect();
+    inner.extend_from_slice(msg);
+    let inner_hash = sha256_bytes(&inner);
+    let mut outer: Vec<u8> = block.iter().map(|b| b ^ 0x5c).collect();
+    outer.extend_from_slice(&inner_hash);
+    sha256_bytes(&outer)
+}
+
+/// PBKDF2-HMAC-SHA256（RFC 2898），只取首块 32 字节内。
+/// 房间码指纹用它做慢哈希：6 位数字码裸 sha256 指纹被
+/// 局域网抓包后可离线秒破全空间（90 万次哈希），慢哈希
+/// 把离线猜测成本抬到每码 5 万轮 HMAC；合法找房只算
+/// 一次（前端 crypto.subtle deriveBits 同口径）。
+pub fn pbkdf2_sha256_hex(
+    password: &[u8],
+    salt: &[u8],
+    iterations: u32,
+    out_len: usize,
+) -> String {
+    let mut msg = salt.to_vec();
+    msg.extend_from_slice(&1u32.to_be_bytes());
+    let mut u = hmac_sha256(password, &msg);
+    let mut t = u;
+    for _ in 1..iterations.max(1) {
+        u = hmac_sha256(password, &u);
+        for i in 0..32 {
+            t[i] ^= u[i];
+        }
+    }
+    t[..out_len.min(32)]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 /// 轮换 proof：旧哈希作秘密、绑定 nonce/房间/成员/新哈希。
@@ -164,6 +214,15 @@ mod tests {
             sha256_hex(&vec![b'a'; 1_000_000]),
             "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"
         );
+    }
+
+    #[test]
+    fn pbkdf2_known_vectors() {
+        assert_eq!(pbkdf2_sha256_hex(b"password", b"salt", 1, 32),
+            "120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b");
+        assert_eq!(pbkdf2_sha256_hex(b"password", b"salt", 4096, 32),
+            "c5e478d59288c841aa530db6845c4c8d962893a001ce4e11a4963873aa98134a");
+        assert_eq!(pbkdf2_sha256_hex(b"password", b"salt", 4096, 8).len(), 16);
     }
 
     #[test]

@@ -45,6 +45,17 @@ impl TeamCodeRateLimiter {
     /// 记一次错码（房间不存在/邀请码不对）。窗口过期先清零
     /// 再计数；满限即封禁并把窗口重置点推到解封时刻，
     /// 封禁期内不再累计（封禁判定在 handler 入口先行）。
+    /// 成功 join 清零（第3轮）：正常成员先填错几次再填对，
+    /// 旧错码计数不该继续累积把他封掉；只清未封禁条目，
+    /// 封禁中不因一次成功（封禁期请求根本进不来）解封。
+    pub fn note_success(&mut self, ip: &str, now_ms: i64) {
+        if let Some(e) = self.entries.get(ip) {
+            if e.blocked_until <= now_ms {
+                self.entries.remove(ip);
+            }
+        }
+    }
+
     pub fn note_failure(&mut self, ip: &str, now_ms: i64) {
         let e = self.entries.entry(ip.to_string()).or_default();
         if now_ms >= e.reset_at {

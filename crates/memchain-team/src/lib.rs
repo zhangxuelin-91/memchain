@@ -45,7 +45,8 @@ pub use lan::{
 };
 pub use remote::RemoteError;
 pub use token::{
-    sha256_hex, token_rotation_proof, verify_token_rotation_proof,
+    pbkdf2_sha256_hex, sha256_hex, token_rotation_proof,
+    verify_token_rotation_proof,
 };
 pub use rooms::{
     TeamEvent, TeamJoinOutcome, TeamPullOutcome, TeamPushResult, TeamRoom, TeamRooms,
@@ -130,15 +131,29 @@ pub fn normalize_code(input: &str) -> Option<String> {
     normalize_room_code(input)
 }
 
-/// 房间码指纹（找房间用）：规范形房间码的 sha256 hex 前
-/// 16 位。队长信标只广播这个指纹，找房者本地算同式比对，
-/// 不广播房间码原文。输入先 normalize，大小写/首尾空白
+/// 房间码指纹慢哈希轮数（第3轮）：裸 sha256 指纹对
+/// 6 位数字码等于明文——局域网抓到信标后 90 万次哈希
+/// 秒破。PBKDF2 5 万轮把离线全空间成本抬到约 450 亿
+/// 轮 HMAC；合法找房只算一次（队长侧按码缓存、队员
+/// 前端 deriveBits 约几十毫秒）。
+pub const ROOM_CODE_HASH_ITERATIONS: u32 = 50_000;
+/// 房间码指纹（找房间用）：PBKDF2-HMAC-SHA256(规范形码,
+/// salt="memchain-room-find-v2", 5 万轮) 前 8 字节 hex。
+/// 队长信标只广播这个指纹，找房者本地算同式比对，不
+/// 广播房间码原文。输入先 normalize，大小写/首尾空白
 /// 不影响结果；不合法输入按 trim+大写原文哈希（调用方
 /// 应只对合法码用，这里不 panic 也不回空串冒充无房）。
+/// 旧版裸 sha256 指纹与新版不互认：跨版本按码查找不到
+/// 时手动填地址+码加入不受影响（界面版本提示覆盖）。
 pub fn room_code_hash(code: &str) -> String {
     let normalized = normalize_room_code(code)
         .unwrap_or_else(|| code.trim().to_ascii_uppercase());
-    sha256_hex(normalized.as_bytes())[..16].to_string()
+    pbkdf2_sha256_hex(
+        normalized.as_bytes(),
+        b"memchain-room-find-v2",
+        ROOM_CODE_HASH_ITERATIONS,
+        8,
+    )
 }
 
 #[cfg(test)]
@@ -198,15 +213,18 @@ mod tests {
 
     #[test]
     fn room_code_hash_contract() {
-        // sha256("TEAM-2026") 前 16 位 hex（与前端同式：
-        // 规范形原文哈希，无前缀无盐）
+        // PBKDF2 慢哈希前 16 位 hex（与前端 deriveBits 同式）
         let h = room_code_hash("TEAM-2026");
         assert_eq!(h.len(), 16);
         assert!(h.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
-        assert_eq!(h, sha256_hex(b"TEAM-2026")[..16]);
+        assert_eq!(h, pbkdf2_sha256_hex(
+            b"TEAM-2026", b"memchain-room-find-v2",
+            ROOM_CODE_HASH_ITERATIONS, 8));
+        // 不是裸 sha256：6 位码指纹不能离线秒破
+        assert_ne!(h, sha256_hex(b"TEAM-2026")[..16]);
+        assert_ne!(room_code_hash("483920"), sha256_hex(b"483920")[..16]);
         // 输入先 normalize：大小写/首尾空白同指纹
         assert_eq!(room_code_hash(" team-2026 "), h);
-        assert_eq!(room_code_hash("483920"), sha256_hex(b"483920")[..16]);
         assert_ne!(room_code_hash("TEAM-2027"), h);
     }
 }

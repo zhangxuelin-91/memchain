@@ -23,9 +23,14 @@ pub const MEMBER_SNAPSHOT_MAX_BYTES: usize = 2_000_000;
 /// 已很宽裕；不设限时成员机可灌 MB 级 profile 事件把房间
 /// 日志与队长落盘撑爆，聊天/任务被裁剪丢失。
 pub const SMALL_EVENT_MAX_BYTES: usize = 16_384;
-/// 聊天 payload 上限：正文另有 CHAT_MAX_CHARS 字数上限，
-/// 这里再挡空白填充把单条事件撑到 MB 级。
-pub const CHAT_PAYLOAD_MAX_BYTES: usize = 65_536;
+/// 聊天 payload 上限（第3轮放宽到 256KB 容图片/小文件
+/// 附件 base64）：正文另有 CHAT_MAX_CHARS 字数上限，附件
+/// 本体另有 CHAT_ATTACHMENT_MAX_BYTES；再大就走分配对话
+/// 附件/文件分享，不灌房间日志与每次全量落盘。
+pub const CHAT_PAYLOAD_MAX_BYTES: usize = 262_144;
+/// 聊天附件本体上限（原始字节）：图片前端先压缩到此内，
+/// 文件超限明说改走任务对话附件。
+pub const CHAT_ATTACHMENT_MAX_BYTES: usize = 180_000;
 /// 远程（局域网成员机）可推的事件类型白名单。
 pub const REMOTE_KINDS: [&str; 9] = [
     "chat",
@@ -90,6 +95,23 @@ pub fn authorize_push(
     payload_bytes: usize,
     text_chars: Option<usize>,
 ) -> Result<(), String> {
+    authorize_push_ex(kind, remote, is_member, member_id,
+        payload_bytes, text_chars, false)
+}
+
+/// 带聊天附件标记的 push 判定：纯图片/文件聊天正文可空，
+/// 但附件必须先过 sanitize_chat_attachment 形状校验
+/// （调用方算 has_attachment 时已验，畸形附件按无附件拒）。
+#[allow(clippy::too_many_arguments)]
+pub fn authorize_push_ex(
+    kind: &str,
+    remote: bool,
+    is_member: bool,
+    member_id: &str,
+    payload_bytes: usize,
+    text_chars: Option<usize>,
+    has_attachment: bool,
+) -> Result<(), String> {
     if remote {
         // 标识先 trim 再比队长：归约层与前端镜像都按 trim 后的
         // memberId 认人，" captain" 这类带空白的标识若在这里放行，
@@ -114,10 +136,13 @@ pub fn authorize_push(
     if kind == "chat" || kind == "announce" {
         let label = if kind == "chat" { "聊天" } else { "公告" };
         match text_chars {
-            Some(n) if n <= CHAT_MAX_CHARS && (n > 0 || !remote) => {}
+            Some(n) if n <= CHAT_MAX_CHARS
+                && (n > 0 || !remote || (kind == "chat" && has_attachment)) => {}
             // 本地空文本不拒（转让重放旧事件不能因空公告整场
-            // 接任失败），只卡体积上限；远程空聊天照旧拒。
+            // 接任失败），只卡体积上限；远程空聊天照旧拒，
+            // 纯附件聊天（正文空+合法附件）放行。
             Some(0) | None if !remote => {}
+            Some(0) | None if kind == "chat" && has_attachment => {}
             Some(0) | None => return Err(format!("{label}内容不能为空")),
             Some(_) => return Err(format!("单条{label}最长 {CHAT_MAX_CHARS} 字")),
         }
@@ -126,7 +151,7 @@ pub fn authorize_push(
         return Err("工作区快照太大（超过 2MB），先归档一些旧对话再发布".into());
     }
     if kind == "chat" && payload_bytes > CHAT_PAYLOAD_MAX_BYTES {
-        return Err(format!("单条聊天最长 {CHAT_MAX_CHARS} 字"));
+        return Err("聊天附件太大（图片/文件上限约 180KB），压缩后再发或走任务对话附件".into());
     }
     if kind == "announce" && payload_bytes > SMALL_EVENT_MAX_BYTES {
         return Err(format!("单条公告最长 {CHAT_MAX_CHARS} 字"));
@@ -177,7 +202,66 @@ pub struct Profile {
     /// 本机可用模型 slot 列表（profile 上报，供队长为
     /// 队友选模型；旧版队员缺席为空，队长端明说不猜）。
     pub available_models: Vec<String>,
+    /// 对方软件版本（profile 自报，跨版本提示用；旧版缺席为空）
+    pub version: String,
+    /// 正在生成（usage.busy，队长看谁在跑模型）
+    pub busy: bool,
     pub at: i64,
+}
+
+/// 队伍聊天附件（第3轮）：图片/小文件 base64 随事件走，
+/// 形状校验见 sanitize_chat_attachment。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatAttachment {
+    pub name: String,
+    /// image / file
+    pub kind: String,
+    pub size: usize,
+    pub data_url: String,
+}
+
+/// 聊天附件清洗：kind 只认 image/file，dataUrl 必须是
+/// base64 data URL（图片限常见图片 mime，防 data:text/html
+/// 之类在渲染层被当页面），本体与声明 size 都封顶。
+/// 不合形回 None（按无附件处理，纯附件聊天随之被拒）。
+pub fn sanitize_chat_attachment(p: &Value) -> Option<ChatAttachment> {
+    let a = p.get("attachment")?;
+    let kind = a.get("kind")?.as_str()?.trim().to_string();
+    if kind != "image" && kind != "file" {
+        return None;
+    }
+    let data_url = a.get("dataUrl")?.as_str()?.trim().to_string();
+    if data_url.len() > CHAT_ATTACHMENT_MAX_BYTES * 4 / 3 + 128 {
+        return None;
+    }
+    let (meta, b64) = data_url.split_once(";base64,")?;
+    if b64.is_empty()
+        || !b64.bytes().all(|c| c.is_ascii_alphanumeric()
+            || matches!(c, b'+' | b'/' | b'='))
+    {
+        return None;
+    }
+    if kind == "image"
+        && !matches!(meta, "data:image/png" | "data:image/jpeg"
+            | "data:image/jpg" | "data:image/gif" | "data:image/webp")
+    {
+        return None;
+    }
+    if kind == "file" && !meta.starts_with("data:") {
+        return None;
+    }
+    let size = a.get("size").and_then(Value::as_u64).unwrap_or(0) as usize;
+    if size > CHAT_ATTACHMENT_MAX_BYTES {
+        return None;
+    }
+    let name: String = a.get("name").and_then(Value::as_str).unwrap_or("")
+        .trim().chars().filter(|c| !c.is_control()).take(120).collect();
+    Some(ChatAttachment {
+        name: if name.is_empty() { "附件".into() } else { name },
+        kind,
+        size,
+        data_url,
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -187,6 +271,7 @@ pub struct ChatMsg {
     pub id: String,
     pub from: String,
     pub text: String,
+    pub attachment: Option<ChatAttachment>,
     pub at: i64,
 }
 
@@ -391,6 +476,12 @@ pub fn reduce_events(events: &[CollabEvent]) -> CollabState {
                                     available_models: parse_available_models(
                                         &ev.payload,
                                     ),
+                                    version: crate::sanitize_version(
+                                        &pstr(&ev.payload, "version")),
+                                    busy: ev.payload.get("usage")
+                                        .and_then(|u| u.get("busy"))
+                                        .and_then(Value::as_bool)
+                                        .unwrap_or(false),
                                     at: ev.at,
                                 },
                             );
@@ -444,6 +535,11 @@ pub fn reduce_events(events: &[CollabEvent]) -> CollabState {
                         model: pstr(p, "model"),
                         multi_models: multi,
                         available_models: available,
+                        version: crate::sanitize_version(&pstr(p, "version")),
+                        busy: p.get("usage")
+                            .and_then(|u| u.get("busy"))
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false),
                         at: ev.at,
                     },
                 );
@@ -455,7 +551,10 @@ pub fn reduce_events(events: &[CollabEvent]) -> CollabState {
                     .unwrap_or("")
                     .trim()
                     .to_string();
-                if text.is_empty() || member.is_empty() {
+                let attachment = sanitize_chat_attachment(p);
+                if (text.is_empty() && attachment.is_none())
+                    || member.is_empty()
+                {
                     continue;
                 }
                 let id = {
@@ -478,6 +577,7 @@ pub fn reduce_events(events: &[CollabEvent]) -> CollabState {
                     id,
                     from: member.to_string(),
                     text,
+                    attachment,
                     at: ev.at,
                 });
             }
@@ -967,6 +1067,10 @@ mod tests {
         assert!(authorize_push("join", true, true, "m1", 30, None).is_err());
         // 大小上限
         assert!(authorize_push("chat", true, true, "m1", 30, Some(0)).is_err());
+        // 纯附件聊天正文可空；超限 payload 拒
+        assert!(authorize_push_ex("chat", true, true, "m1", 5000, Some(0), true).is_ok());
+        assert!(authorize_push_ex("chat", true, true, "m1",
+            CHAT_PAYLOAD_MAX_BYTES + 1, Some(0), true).is_err());
         assert!(authorize_push("chat", true, true, "m1", 30, Some(CHAT_MAX_CHARS + 1)).is_err());
         assert!(authorize_push(
             "member-snapshot",
@@ -1423,6 +1527,44 @@ mod tests {
         assert_eq!(st.tasks["t1"].child_session_id, "c1");
         assert_eq!(st.tasks["t1"].assignee, "m1", "先分派者保留控制权");
         assert_eq!(st.tasks["s1"].child_session_id, "c2");
+    }
+
+    #[test]
+    #[test]
+    fn chat_attachment_sanitize_and_reduce() {
+        let ok = serde_json::json!({"text": "", "attachment": {
+            "name": "截图.png", "kind": "image", "size": 3,
+            "dataUrl": "data:image/png;base64,AQID"}});
+        let a = sanitize_chat_attachment(&ok).expect("合法图片附件");
+        assert_eq!(a.name, "截图.png");
+        // html data URL / 非 base64 / 超限声明一律不认
+        for bad in [
+            serde_json::json!({"attachment": {"name": "x", "kind": "image",
+                "size": 3, "dataUrl": "data:text/html;base64,PHNjcmlwdD4="}}),
+            serde_json::json!({"attachment": {"name": "x", "kind": "file",
+                "size": 3, "dataUrl": "https://evil.example/x"}}),
+            serde_json::json!({"attachment": {"name": "x", "kind": "file",
+                "size": 999_999, "dataUrl": "data:application/octet-stream;base64,AQID"}}),
+        ] {
+            assert!(sanitize_chat_attachment(&bad).is_none(), "{bad}");
+        }
+        // 纯附件聊天进归约，profile 版本/生成中进归约
+        let events = vec![
+            CollabEvent { seq: 1, kind: "profile".into(),
+                member_id: "m1".into(), at: 10,
+                payload: serde_json::json!({"name": "一", "version": "0.5.5",
+                    "usage": {"busy": true}}) },
+            CollabEvent { seq: 2, kind: "chat".into(),
+                member_id: "m1".into(), at: 11,
+                payload: serde_json::json!({"id": "c1", "text": "",
+                    "attachment": {"name": "截图.png", "kind": "image",
+                        "size": 3, "dataUrl": "data:image/png;base64,AQID"}}) },
+        ];
+        let st = reduce_events(&events);
+        assert_eq!(st.chat.len(), 1);
+        assert_eq!(st.chat[0].attachment.as_ref().unwrap().name, "截图.png");
+        assert_eq!(st.profiles["m1"].version, "0.5.5");
+        assert!(st.profiles["m1"].busy);
     }
 
     #[test]

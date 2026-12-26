@@ -61,7 +61,9 @@ export default function LaneRateTable({ live }: { live: boolean }) {
           <span className="lane-rate-name">
             {l.lane}
             {labelOf(l.model) && (
-              <span className="lane-rate-model"> · {labelOf(l.model)}</span>
+              <span className={`lane-rate-model${l.model.includes('替补中') ? ' sub' : ''}`}>
+                {' '}· {labelOf(l.model)}
+              </span>
             )}
           </span>
           <span className="lane-rate-num">{fmtRate(l.rate1s)} tok/s</span>

@@ -22,7 +22,8 @@ import { askNotifyPermission, notifyDone } from '../lib/notify';
 import { processDeliveries } from '../lib/deliverFile';
 import { applyOverlays } from '../lib/messageTools';
 import {
-  fallbackOrder, loadFallbackSlots, loadHealth, recordHealth, shouldFailover,
+  isDegraded, loadChains, loadHealth, loadLaneStates, runWithFailover,
+  sanitizeLaneState, saveHealth, saveLaneStates,
 } from '../lib/freeModels';
 import {
   estimateTokens, loadOutbox, queueOutbox, recordUsage, removeOutbox,
@@ -395,6 +396,11 @@ export interface AppState {
   addFeedback: (text: string) => void;
   /** /compact：把当前对话提炼进记忆节点并刷新右栏 */
   compactMemory: () => Promise<void>;
+  /** 每会话最新黑板快照（board 事件实时写入，WP 生成同源） */
+  boards: Record<string, api.BoardSnapshot>;
+  /** WP 导出：走交付协议真落盘并在对话出文档卡；失败明示回 null */
+  exportWriteup: (filename: string, markdown: string) =>
+    Promise<string | null>;
   showNotice: (text: string) => void;
   /** 关掉当前 toast（点击或到时），队列里下一条顶上 */
   dismissNotice: () => void;
@@ -528,6 +534,7 @@ export const useAppStore = create<AppState>()((set, get) => {
       return; // 签名不变不 setState：不闪烁、不丢滚动/选中
     }
     boardTemp.set(sid, { run, seq: b.seq, sig, nodes, seen });
+    set((st) => ({ boards: { ...st.boards, [sid]: b } }));
     patchLocal(sid, (s) => ({
       ...s,
       nodes: [...s.nodes.filter((n) => !n.id.startsWith('board:')), ...nodes],
@@ -875,6 +882,39 @@ export const useAppStore = create<AppState>()((set, get) => {
     generatingIds: [],
     notice: null,
     noticeQueue: [],
+    boards: {},
+    exportWriteup: async (filename, markdown) => {
+      const sid = get().activeId;
+      if (!sid) { showNotice('还没有打开会话，先打开一个对话再导出 WP。'); return null; }
+      const dir = get().sessions.find((x) => x.id === sid)?.workPath
+        || get().health?.workspace || '';
+      // 走交付协议：deliver 块真落盘（md 原样、docx 宿主转真
+      // OOXML），消息换文档卡标记；四反引号围栏容正文三反引号。
+      const safe = markdown.replace(/````/g, '```');
+      const reply = 'WP 已生成并导出：\n\n'
+        + '````deliver filename="' + filename + '" desc="WP 自动生成"\n'
+        + safe + '\n````';
+      try {
+        const delivered = await processDeliveries(reply, dir, {
+          writeText: (path, content) => api.writeFile(path, content),
+          writeBase64: (path, b64) => api.writeFileBase64(path, b64),
+        });
+        if (!delivered.files.length) {
+          showNotice('WP 没能落盘，原因已写进对话消息（多半是权限，'
+            + '切到「工作区内修改」后重试）');
+        }
+        patchLocal(sid, (s) => ({ ...s, messages: [...s.messages,
+          { role: 'assistant', text: delivered.text, created: Date.now() }] }));
+        await api.postMessage(sid, 'assistant', delivered.text)
+          .catch((e) => showNotice(`WP 导出消息没能落库：${errText(e)}`));
+        const f = delivered.files[0];
+        if (f) showNotice(`WP 已导出：${f.path}`);
+        return f ? f.path : null;
+      } catch (e) {
+        showNotice(`WP 导出失败：${errText(e)}`);
+        return null;
+      }
+    },
     theme: lsGet(LS.theme) === 'light' ? 'light' : 'dark', // 0.4.69 Avery：默认黑色界面，已选日间的用户不被覆盖
     rightTab: 'memory',
     consoleOpen: false,
@@ -1255,13 +1295,16 @@ export const useAppStore = create<AppState>()((set, get) => {
               get().superSelection, sid,
               acceptedSuperSlots(get().models, sid))
             : [];
-          const ownSlots = get().multi.enabled
+          // 带配置路号（主/副1/副2），替补链按路号对齐不串路
+          const ownLanes = get().multi.enabled
             ? [get().modelId ?? get().multi.slots[0],
               get().multi.slots[1], get().multi.slots[2]]
-              .filter((x): x is string => !!x
-                && !pickedSupers.includes(x)
-                && !x.startsWith('team-super / '))
+              .map((slot, lane) => ({ slot, lane }))
+              .filter((x): x is { slot: string; lane: number } => !!x.slot
+                && !pickedSupers.includes(x.slot)
+                && !x.slot.startsWith('team-super / '))
             : [];
+          const ownSlots = ownLanes.map((x) => x.slot);
           const multiSlots = [...ownSlots, ...pickedSupers];
           if (multiSlots.length) {
             replyMeta = pickedSupers.length
@@ -1278,26 +1321,80 @@ export const useAppStore = create<AppState>()((set, get) => {
             }));
             try {
               const m = get().multi;
+              // 模型替补：本机配置路按设置里的每路替补链，队友路
+              // （pickedSupers，可多于三路）无本地替补（掉线明示）；
+              // 状态/健康账前端持久化真源
+              const foChainsCfg = loadChains();
+              const foStates = loadLaneStates();
+              const ownCount = ownSlots.length;
+              const foChains = multiSlots.map((slot, i) => i < ownCount
+                ? foChainsCfg.multi[ownLanes[i].lane].filter((x) => x !== slot
+                  && get().models.some((mm) => mm.id === x))
+                : []);
               const r = await api.runMulti({
                 slots: multiSlots,
+                chains: foChains,
+                failover: {
+                  states: multiSlots.map((_, i) =>
+                    i < ownCount ? foStates.multi[ownLanes[i].lane] : null),
+                  health: loadHealth() as Record<string, unknown>,
+                },
                 task: sendText, durationMin: m.durationMin,
                 mode: m.mode ?? 'auto', effort: get().effort,
                 hints: (m.hint ?? '').split('\n').map((x) => x.trim()).filter(Boolean),
                 tokenBudget: (m.tokenBudgetWan ?? 150) * 10000,
                 signal: abort.signal, domains: get().domains, role: get().role ?? undefined, sessionId: sid,
-                onEvent: (text, kind) => { if (abort.signal.aborted) return; patchLocal(sid, (s) => ({ ...s, messages: s.messages.map((msg, i) =>
-                  i === s.messages.length - 1 && msg.trace
-                    ? { ...msg, trace: { ...msg.trace, events: [...msg.trace.events.slice(-199), { kind: kind ?? 'info', at: Date.now(), text }] } } : msg) }));
-                  // 多路进度快照（节流写）：生成途中刷新后回看流程
-                  const liveMsg = get().sessions.find((x) => x.id === sid)
-                    ?.messages.at(-1);
-                  if (liveMsg?.trace) snapshotLiveTrace(sid, liveMsg.trace);
-                },
+                // 阶段剖析 UI 砍臃肿：此前每个进度事件都全量
+                // patchLocal（map 全部消息+重渲染）+快照检查，
+                // 工具 68 次×2 事件+黑板全图事件时主线程抖动；
+                // 现 200ms 批处理合并一帧，终局事件立即刷。
+                onEvent: (() => {
+                  let queue: { kind: string; at: number; text: string;
+                    narration?: import('../lib/narration').NarrationSnapshot }[] = [];
+                  let timer: ReturnType<typeof setTimeout> | null = null;
+                  const flush = () => {
+                    timer = null;
+                    if (!queue.length || abort.signal.aborted) { queue = []; return; }
+                    const batch = queue; queue = [];
+                    patchLocal(sid, (s) => ({ ...s, messages: s.messages.map((msg, i) =>
+                      i === s.messages.length - 1 && msg.trace
+                        ? { ...msg, trace: { ...msg.trace, events: [...msg.trace.events, ...batch].slice(-200) } } : msg) }));
+                    const liveMsg = get().sessions.find((x) => x.id === sid)
+                      ?.messages.at(-1);
+                    if (liveMsg?.trace) snapshotLiveTrace(sid, liveMsg.trace);
+                  };
+                  return (text: string, kind?: string, _agent?: string,
+                    narration?: import('../lib/narration').NarrationSnapshot) => {
+                    if (abort.signal.aborted) return;
+                    queue.push({ kind: kind ?? 'info', at: Date.now(), text,
+                      ...(narration ? { narration } : {}) });
+                    if (kind === 'profile' || kind === 'multi-done') {
+                      if (timer) clearTimeout(timer);
+                      flush();
+                    } else if (!timer) timer = setTimeout(flush, 200);
+                  };
+                })(),
                 // 黑板快照实时进控制台节点（不进 trace）
                 onBoard: (b) => { if (!abort.signal.aborted) applyBoard(sid, String(multiStart), b); },
               });
               // SLC 聚合 tok/s 已由 lane-rate 帧实时报入
               // （api.runMulti），与速率表同源，不再事后补报平均
+              // 替补账本回传持久化；实际模型与主选不同明示替补/降级
+              if (r.failover) {
+                const states = loadLaneStates();
+                r.failover.states.forEach((st, i) => {
+                  if (i < ownCount && st)
+                    states.multi[ownLanes[i].lane] = st as never;
+                });
+                saveLaneStates(states);
+                if (r.failover.health) saveHealth(r.failover.health as never);
+                const subs = r.failover.actual
+                  .map((actual, i) => actual && actual !== multiSlots[i]
+                    ? `路${i + 1} 替补中${isDegraded(multiSlots[i], actual) ? '·降级' : ''}（${actual}）`
+                    : null)
+                  .filter(Boolean);
+                if (subs.length) showNotice(subs.join('；'));
+              }
               reply = [
                 ...r.steps.map((x) => `【${x.agent} · ${x.phase}】\n${x.text}`),
                 `【主智能体结论】\n${r.final}`,
@@ -1398,7 +1495,8 @@ export const useAppStore = create<AppState>()((set, get) => {
                 ?.messages.at(-1);
               if (m?.trace) snapshotLiveTrace(sid, m.trace);
             };
-            const pushTrace = (kind: string, text: string) => {
+            const pushTrace = (kind: string, text: string,
+              narration?: import('../lib/narration').NarrationSnapshot) => {
               if (abort.signal.aborted) return;
               if (kind === 'reasoning') reportTokens(estimateTokens(text));
               patchLocal(sid, (s) => ({
@@ -1411,7 +1509,8 @@ export const useAppStore = create<AppState>()((set, get) => {
                   ? tr.events.map((e, j) => j === tr.events.length - 1
                     ? { ...e, text: (e.text + text).slice(-600) } : e)
                   : [...tr.events.slice(-79),
-                    { kind, text: text.slice(0, 400), at: Date.now() }];
+                    { kind, text: text.slice(0, 400), at: Date.now(),
+                      ...(narration ? { narration } : {}) }];
                 return { ...m, trace: { ...tr, events } };
               }),
             })); snapTrace(); };
@@ -1444,73 +1543,68 @@ export const useAppStore = create<AppState>()((set, get) => {
               && get().health?.chatScope !== true) {
               showNotice('当前核心版本太旧，本会话 MCP/Skill 作用域这次未生效（消息照常发送）；安装最新版忆链后开关才真正生效。');
             }
-            // 多源容灾：主模型限流/故障且无部分回复时，按健康分切备用
-            // 模型重试（用户自有 key）；已出字不切换，避免两段回复拼接。
-            const chain = fallbackOrder(
-              visionSlot ?? slot, loadFallbackSlots(), get().models.map((m) => m.id), loadHealth());
+            // 模型替补：主选掉线同轮切替补继续（已出字不切换防
+            // 拼接），后续轮粘性走替补，主选冷却期满试探、连续
+            // 成功 2 次才换回（滞回防抖）。状态/健康账持久化本机。
+            const primarySlot = visionSlot ?? slot;
+            const configured = new Set(get().models.map((m) => m.id));
+            const chain = [primarySlot, ...loadChains().chat
+              .filter((x) => x !== primarySlot && configured.has(x))];
+            const laneStates = loadLaneStates();
+            const chatState = sanitizeLaneState(laneStates.chat, chain);
+            const health = loadHealth();
             let lastErr: unknown = null;
             reply = '';
-            for (let ci = 0; ci < chain.length; ci++) {
-              const curSlot = chain[ci];
-              const t0 = Date.now();
-              try {
-                reply = await api.chatStream({
+            try {
+              const r = await runWithFailover({
+                chain, state: chatState, health,
+                call: (curSlot) => api.chatStream({
                   slot: curSlot, sessionId: sid, messages: history, scope,
                   effort: get().effort, signal: abort.signal,
                   domains: get().domains, role: get().role ?? undefined,
-                    onDelta: (_d, full) => {
+                  onDelta: (_d, full) => {
                     if (abort.signal.aborted) return;
                     const now = Date.now();
                     if (now - lastFlush > 60) { lastFlush = now; flush(full); }
                   },
                   onUsage: (u) => { realUsage = u; },
-                  onEvent: (e) => pushTrace(e.kind, e.text),
-                });
-                if (!reply.trim() && ci < chain.length - 1) {
-                  // 空/纯空白回复也是故障：记健康失败并切备用，不当成功落库
-                  recordHealth(curSlot, false, '模型返回空回复');
+                  onEvent: (e) => pushTrace(e.kind, e.text, e.narration),
+                }),
+                onEvent: (ev) => {
+                  pushTrace(ev.kind, ev.text);
+                  flush(`（${ev.text}）`);
+                  showNotice(ev.text);
+                },
+                onAttempt: (curSlot, ok, ms) => {
+                  if (ok) return; // 成功用量拿到正文后统一记
                   recordUsage({
                     at: Date.now(), slot: curSlot, sessionId: sid,
-                    promptTokens: estimateTokens(sendText), replyTokens: 0,
-                    ms: Date.now() - t0, ok: false,
+                    promptTokens: estimateTokens(sendText),
+                    replyTokens: 0, ms, ok: false,
                   });
-                  flush(`（${curSlot} 返回空回复，正在切换备用模型…）`);
-                  continue;
-                }
-                recordHealth(curSlot, true);
-                recordUsage({
-                  at: Date.now(), slot: curSlot, sessionId: sid,
-                  promptTokens: (realUsage as api.ChatUsage | null)?.prompt ?? promptEst,
-                  replyTokens: (realUsage as api.ChatUsage | null)?.reply ?? estimateTokens(reply),
-                  ms: Date.now() - t0, ok: true,
-                });
-                if (curSlot !== slot) {
-                  replyMeta = curSlot;
-                  showNotice(`主模型不可用，已自动切换备用模型：${curSlot}`);
-                }
-                lastErr = null;
-                break;
-              } catch (e) {
-                lastErr = e;
-                const reason = e instanceof api.ApiError ? e.reason : undefined;
-                // 主动停止/本机 sidecar 断连不是模型故障：不记健康失败，
-                // 免得停一次生成就把主模型打进熔断冷却
-                if (reason !== 'aborted' && reason !== 'network') {
-                  recordHealth(curSlot, false, errText(e));
-                  recordUsage({
-                    at: Date.now(), slot: curSlot, sessionId: sid,
-                    promptTokens: estimateTokens(sendText), replyTokens: 0,
-                    ms: Date.now() - t0, ok: false,
-                  });
-                }
-                const partial = e instanceof api.ApiError ? e.partial : undefined;
-                const canSwitch = ci < chain.length - 1 && !partial?.trim()
-                  && shouldFailover(
-                    e instanceof api.ApiError ? e.status : undefined,
-                    e instanceof api.ApiError ? e.reason : undefined);
-                if (!canSwitch) break;
-                flush(`（${curSlot} 不可用，正在切换备用模型…）`);
+                },
+              });
+              reply = r.text;
+              recordUsage({
+                at: Date.now(), slot: r.slot, sessionId: sid,
+                promptTokens: (realUsage as api.ChatUsage | null)?.prompt
+                  ?? promptEst,
+                replyTokens: (realUsage as api.ChatUsage | null)?.reply
+                  ?? estimateTokens(reply),
+                ms: Date.now() - traceStart, ok: true,
+              });
+              if (r.slot !== slot) {
+                replyMeta = r.slot;
+                showNotice(r.degraded
+                  ? `替补中·降级：本轮由 ${r.slot} 回复（能力弱于主模型）`
+                  : `替补中：本轮由 ${r.slot} 回复`);
               }
+            } catch (e) {
+              lastErr = e;
+            } finally {
+              laneStates.chat = chatState;
+              saveLaneStates(laneStates);
+              saveHealth(health);
             }
             if (lastErr) {
               const e = lastErr;

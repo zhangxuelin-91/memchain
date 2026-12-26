@@ -44,6 +44,11 @@ use crate::is_private_ipv4;
 /// 发现信标固定 UDP 端口（与 sidecar HTTP 17890 同尾号好记；
 /// 47890 不在常见服务占用之列）。
 pub const DISCOVERY_PORT: u16 = 47890;
+/// 组播组（第3轮）：广播在部分校园网/AP 上被过滤、且
+/// 同机回环单播只投递给一个监听者；组播信标与广播
+/// 并行发送，任一通路到达即可发现。加入失败不影响
+/// 广播通路（best-effort）。
+pub const DISCOVERY_MULTICAST: Ipv4Addr = Ipv4Addr::new(239, 255, 77, 77);
 /// 信标广播周期：3s 一条，好友上线最迟约 3s 被看见，
 /// 局域网流量可忽略（每条约百字节）。
 pub const BEACON_INTERVAL_MS: u64 = 3_000;
@@ -367,6 +372,18 @@ impl PeerTable {
         // 同地址同端口的旧 id 让位（对方换了实例/重装）
         self.peers
             .retain(|id, p| id == &beacon.id || p.address != address || p.port != beacon.port);
+        // 地址不回退到回环（第3轮）：同机双实例同时收到
+        // 对方局域网广播（真地址）与回环信标（127.0.0.1），
+        // 后到回环把地址覆盖成 127 后，邀请地址抄给手机/
+        // 队友必连不上。已有私有地址时回环信标只刷新
+        // 昵称/指纹/时刻，不改地址。
+        let address = match self.peers.get(&beacon.id) {
+            Some(old) if loopback && is_private_ipv4(&old.address) => {
+                old.address.clone()
+            }
+            _ => address.to_string(),
+        };
+        let address = address.as_str();
         if !self.peers.contains_key(&beacon.id) {
             // 按源 IP 限新 id（0.4.17）：单机洪泛伪造 id
             // 只占自己名额；已在表条目刷新不受限。
@@ -468,6 +485,12 @@ struct Inner {
     hint: String,
     started: bool,
     disabled: bool,
+    /// 立即广播请求（discover 被调用/房间指纹变化时置位，
+    /// 主循环下一拍即发，不等 3 秒周期——找房延迟大头）
+    announce_now: bool,
+    /// 信标连续发送失败计数（防火墙/网络限制时 send_to
+    /// 直接报错；全目标失败才累计，任一成功清零）
+    send_failures: u32,
 }
 
 /// 进程级发现服务：广播+监听后台线程 + peer 表。
@@ -588,8 +611,20 @@ impl DiscoveryService {
     /// 服务，discover 请求所在进程设置即可（其信标带指纹，
     /// 对端 peer 表按 id 去重以最新信标为准）。
     pub fn set_room_hash(&self, room_hash: Option<String>) {
-        self.lock().room_hash =
-            sanitize_room_hash(room_hash.as_deref());
+        let mut inner = self.lock();
+        let next = sanitize_room_hash(room_hash.as_deref());
+        if inner.room_hash != next {
+            inner.room_hash = next;
+            // 开房/改码/解散后立刻广播新指纹，队员按码
+            // 查找不用等下一个 3 秒周期
+            inner.announce_now = true;
+        }
+    }
+
+    /// 请求主循环立即广播一条信标（discover 接口被调用
+    /// 时：对方正在找人，本机马上自报家门）。
+    pub fn announce_now(&self) {
+        self.lock().announce_now = true;
     }
 
     /// 当前快照（清过期后回好友列表 + 本机信息）。
@@ -654,6 +689,10 @@ fn bind_discovery_socket() -> std::io::Result<UdpSocket> {
     ))]
     socket.set_reuse_port(true)?;
     socket.set_broadcast(true)?;
+    // 组播 best-effort：加入失败（网卡不支持/策略禁止）
+    // 不拖垮广播发现
+    let _ = socket.join_multicast_v4(&DISCOVERY_MULTICAST, &Ipv4Addr::UNSPECIFIED);
+    let _ = socket.set_multicast_loop_v4(true);
     socket.bind(&socket2::SockAddr::from(std::net::SocketAddrV4::new(
         Ipv4Addr::UNSPECIFIED,
         DISCOVERY_PORT,
@@ -690,8 +729,11 @@ fn run_loop(inner: Arc<Mutex<Inner>>) {
                 continue;
             }
         };
-        // 首条立即发，之后每 BEACON_INTERVAL_MS 一条
+        // 首条立即发，之后每 BEACON_INTERVAL_MS 一条；
+        // 启动突发 3 条（0/0.4/1.2s）抗丢包，刚开软件
+        // 的队友不用等满一个周期才被看见
         let mut last_beacon = Instant::now() - Duration::from_millis(BEACON_INTERVAL_MS);
+        let mut burst_left = 2u32;
         let mut buf = [0u8; 2048];
         loop {
             // 运行中被禁用：停广播停收录（socket 保持绑定，
@@ -700,8 +742,27 @@ fn run_loop(inner: Arc<Mutex<Inner>>) {
                 std::thread::sleep(Duration::from_millis(400));
                 continue;
             }
-            if last_beacon.elapsed() >= Duration::from_millis(BEACON_INTERVAL_MS) {
-                last_beacon = Instant::now();
+            let announce = {
+                let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
+                let a = guard.announce_now;
+                guard.announce_now = false;
+                a
+            };
+            // announce 限频：discover 轮询 3 秒一轮正好与
+            // 信标周期同频；手动狂点刷新也不能把信标刷成
+            // 洪泛，距上条不足 800ms 的立即广播请求忽略
+            if (announce
+                && last_beacon.elapsed() >= Duration::from_millis(800))
+                || last_beacon.elapsed() >= Duration::from_millis(BEACON_INTERVAL_MS)
+            {
+                last_beacon = if burst_left > 0 {
+                    burst_left -= 1;
+                    // 突发期把下条提前到 400ms 后
+                    Instant::now()
+                        - Duration::from_millis(BEACON_INTERVAL_MS - 400)
+                } else {
+                    Instant::now()
+                };
                 let (beacon, directed) = {
                     let guard = inner.lock().unwrap_or_else(|e| e.into_inner());
                     let beacon = guard
@@ -713,9 +774,37 @@ fn run_loop(inner: Arc<Mutex<Inner>>) {
                 };
                 if let Some(beacon) = beacon {
                     let payload = beacon.encode();
-                    let _ = socket.send_to(&payload, (Ipv4Addr::BROADCAST, DISCOVERY_PORT));
+                    let mut sent_any = socket
+                        .send_to(&payload, (Ipv4Addr::BROADCAST, DISCOVERY_PORT))
+                        .is_ok();
+                    sent_any |= socket
+                        .send_to(&payload, (DISCOVERY_MULTICAST, DISCOVERY_PORT))
+                        .is_ok();
                     for addr in directed {
-                        let _ = socket.send_to(&payload, (addr, DISCOVERY_PORT));
+                        sent_any |= socket
+                            .send_to(&payload, (addr, DISCOVERY_PORT))
+                            .is_ok();
+                    }
+                    // 发送失败如实进 hint（第3轮）：旧版
+                    // send_to 错误全吞，防火墙挡住时界面只
+                    // 说「附近暂无好友」，用户无从排查。
+                    {
+                        let mut guard =
+                            inner.lock().unwrap_or_else(|e| e.into_inner());
+                        if sent_any {
+                            if guard.send_failures >= 3
+                                && guard.hint.contains("信标发不出去")
+                            {
+                                guard.hint = String::new();
+                            }
+                            guard.send_failures = 0;
+                        } else {
+                            guard.send_failures =
+                                guard.send_failures.saturating_add(1);
+                            if guard.send_failures >= 3 && !guard.disabled {
+                                guard.hint = "局域网发现信标发不出去（可能被防火墙或网络限制挡住）：Windows 弹窗时选「允许访问」并勾专用网络；仍不行就手动填队长地址加入".to_string();
+                            }
+                        }
                     }
                     // 同机回环一份：同一台电脑开两个忆链实例
                     // （双账号/联调）时广播源地址可能是虚拟网卡
@@ -1116,6 +1205,33 @@ mod tests {
         // 保护窗过后最旧可淘汰、新人可入
         assert!(full.observe(&beacon("newbie", "新人", 17890),
             "192.168.9.9", 10_000 + PEER_EVICT_PROTECT_MS + 1, "self1"));
+    }
+
+    #[test]
+    fn peer_address_not_downgraded_to_loopback() {
+        // 同机双实例：先收到局域网广播（真地址），后到
+        // 回环信标只刷新时刻不把地址改成 127.0.0.1
+        let mut table = PeerTable::new();
+        assert!(table.observe(&beacon("p1", "队长", 17890),
+            "192.168.1.5", 1_000, "self1"));
+        assert!(table.observe(&beacon("p1", "队长", 17890),
+            "127.0.0.1", 2_000, "self1"));
+        let snap = table.snapshot(2_000);
+        assert_eq!(snap[0].address, "192.168.1.5");
+        assert_eq!(snap[0].last_seen_ms, 2_000);
+        // 只有回环时照常收录（同机联调）
+        let mut t2 = PeerTable::new();
+        assert!(t2.observe(&beacon("p2", "x", 18090), "127.0.0.1", 1_000, "s"));
+        assert_eq!(t2.snapshot(1_000)[0].address, "127.0.0.1");
+        // announce_now / 指纹变化置立即广播标记
+        let service = DiscoveryService {
+            inner: Arc::new(Mutex::new(Inner::default())),
+        };
+        service.announce_now();
+        assert!(service.lock().announce_now);
+        service.lock().announce_now = false;
+        service.set_room_hash(Some(crate::room_code_hash("371524")));
+        assert!(service.lock().announce_now, "指纹变化立即广播");
     }
 
     #[test]

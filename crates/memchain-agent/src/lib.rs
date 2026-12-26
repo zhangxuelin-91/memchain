@@ -3,12 +3,27 @@
 //! 商讨/分方向并行/单智能体，注入式 [`AgentCaller`] 便于 mock 测试）。
 
 pub mod blackboard;
+pub mod profile;
 pub mod execute;
+pub mod failover;
+pub mod guard;
 pub mod rate;
 pub use blackboard::{
-    bootstrap_prompt, explore_prompt, reason_prompt, Blackboard, SharedBlackboard, StopSignal,
+    bootstrap_prompt, explore_prompt, reason_prompt, summary_prompt, Blackboard, SharedBlackboard, StopSignal,
     BOARD_PROTOCOL, METHODOLOGY,
 };
+pub use failover::{
+    attempt_order, capability_tier, category_label, classify_error, failover_worthy,
+    health_score, is_degraded, now_ms, slot_key, FailoverBook, FailoverCaller, LaneState,
+    ModelHealth, COOLDOWN_BASE_MS, COOLDOWN_CAP_MS, MAX_SUBSTITUTES, PROBE_OK_N,
+};
+pub use guard::{
+    boundary_cases, build_preflight, check_output, classify_tier, extract_flags,
+    hypothesis_gap, parse_hypotheses, unverified, verify_claim, EvidenceLevel,
+    FailureLedger, Hypothesis, OutputSpec, Preflight, RefineBudget, Tier, TierPlan,
+    Verdict,
+};
+pub use profile::{Profiler, Stage};
 pub use rate::{estimate_tokens, LaneRate, RateSnapshot, RateTracker};
 
 pub use execute::{

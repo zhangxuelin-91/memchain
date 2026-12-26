@@ -5,6 +5,9 @@
 import { useAppStore } from '../store/useAppStore';
 import McSelect from './McSelect';
 import { IconBot, IconCheck, IconClock } from './icons';
+import {
+  isDegraded, loadChains, loadLaneStates,
+} from '../lib/freeModels';
 
 const ROLES = ['主智能体', '副智能体 1', '副智能体 2'];
 const ROLE_DESC = [
@@ -119,6 +122,22 @@ export default function MultiPanel() {
               <span className="multi-agent-ok ic-inline">{IconCheck} 已配置</span>
             )}
           </label>
+          {(() => {
+            const primary = i === 0 ? s.modelId : multi.slots[i] || null;
+            const chain = loadChains().multi[i];
+            const st = loadLaneStates().multi[i];
+            const onSub = primary && st?.active && st.active !== primary;
+            return (
+              <p className="mp-intro" style={{ margin: '4px 0 0' }}>
+                {chain.length
+                  ? `替补链：${chain.join(' → ')}`
+                  : '替补链未配（设置 → 模型里配，掉线自动切换）'}
+                {onSub
+                  ? ` · 替补中${isDegraded(primary, st.active) ? '·降级' : ''}：${st.active}`
+                  : ''}
+              </p>
+            );
+          })()}
           <McSelect
             aria-label={`${role}模型`}
             value={i === 0 ? (s.modelId ?? '') : multi.slots[i]}

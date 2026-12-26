@@ -26,7 +26,10 @@ import {
   snapshotCheapSignature, transferIdempotencyKey,
   buildTransferReplay, reconcileChat, reduceTeamEvents,
   sanitizeFriends, saveFriends, sessionHasMoreProgress,
-  unfinishedDescendants,
+  unfinishedDescendants, extractSnapshotFilePaths, isSafeTeamFilePath,
+  sanitizeChatAttachment, CHAT_ATTACHMENT_MAX_BYTES,
+  SNAPSHOT_FILE_MAX_BYTES, SNAPSHOT_FILES_TOTAL_MAX_BYTES,
+  type TeamChatAttachment,
   type TeamChatMsg, type TeamFriend, type TeamTask, type TeamTaskStatus,
   type TeamUsage, type TransferIntent,
 } from '../lib/teamCollab';
@@ -118,22 +121,41 @@ const loadRemarks = (): Record<string, string> => {
       .map(([k, v]) => [k, (v as string).trim().slice(0, 32)]));
   } catch { return {}; }
 };
-/** 房间码指纹：sha256(normalize 码) hex 前 16（与后端
- * discover peers.roomHash 同口径）。crypto.subtle 只在
- * 安全上下文可用（127.0.0.1/localhost 可用）；不可用回
- * null，界面明说改手动填地址，不假装查找。 */
+/** 房间码指纹（第3轮慢哈希）：PBKDF2-HMAC-SHA256
+ * (normalize 码, salt=memchain-room-find-v2, 5 万轮) 前
+ * 8 字节 hex，与后端 room_code_hash 同口径。裸 sha256
+ * 指纹对 6 位码等于明文（抓包离线秒破），慢哈希把
+ * 离线猜测成本抬高；合法查找只算一次约几十毫秒。
+ * crypto.subtle 只在安全上下文可用（127.0.0.1/localhost
+ * 可用）；不可用回 null，界面明说改手动填地址。 */
 const roomCodeHash = async (code: string): Promise<string | null> => {
   try {
     if (!globalThis.crypto?.subtle) return null;
-    const buf = await crypto.subtle.digest(
-      'SHA-256', new TextEncoder().encode(normalizeTeamCode(code)));
+    const key = await crypto.subtle.importKey(
+      'raw', new TextEncoder().encode(normalizeTeamCode(code)),
+      'PBKDF2', false, ['deriveBits']);
+    const buf = await crypto.subtle.deriveBits({
+      name: 'PBKDF2', hash: 'SHA-256',
+      salt: new TextEncoder().encode('memchain-room-find-v2'),
+      iterations: 50_000,
+    }, key, 64);
     return [...new Uint8Array(buf)]
-      .map((b) => b.toString(16).padStart(2, '0')).join('').slice(0, 16);
+      .map((b) => b.toString(16).padStart(2, '0')).join('');
   } catch { return null; }
+};
+/** 版本比较（跨版本提示）：major.minor 不同即提示，
+ * patch 不同不打扰；任一读不到回 false 不猜。 */
+const versionMismatch = (mine: string, theirs: string): boolean => {
+  const parse = (v: string) => {
+    const m = /^v?(\d+)\.(\d+)\.(\d+)/.exec(v.trim());
+    return m ? [Number(m[1]), Number(m[2])] : null;
+  };
+  const a = parse(mine); const b = parse(theirs);
+  return !!a && !!b && (a[0] !== b[0] || a[1] !== b[1]);
 };
 const usageLine = (u: TeamUsage | undefined): string => (u
   ? `对话 ${u.sessions} · 消息 ${u.messages} · 记忆节点 ${u.nodes}`
-    + ` · 已加载字数 ${u.chars}`
+    + ` · 已加载字数 ${u.chars}${u.busy ? ' · 生成中' : ''}`
   : '用量未同步（旧版队员或还没发心跳）');
 
 type LanState =
@@ -292,6 +314,8 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
   const s = useAppStore(useShallow((st) => ({
     conn: st.conn,
     panel: st.panel,
+    healthVersion: st.health?.version ?? '',
+    busyCount: st.busyIds.length,
     team: st.team,
     sessions: st.panel === 'team' ? st.sessions : EMPTY_SESSIONS,
     sessionIdsKey: st.sessions.map((x) => x.id).join('\0'),
@@ -433,6 +457,8 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
   const [subtaskFor, setSubtaskFor] = useState<string | null>(null);
   const [subtaskTitle, setSubtaskTitle] = useState('');
   const [chatText, setChatText] = useState('');
+  const [chatAttachment, setChatAttachment] =
+    useState<TeamChatAttachment | null>(null);
   const [pendingChat, setPendingChat] = useState<TeamChatMsg[]>([]);
   // 本房间内新建的任务绑定（事件还没回流时也算当前房；
   // 换房清空，旧房绑定不串到新房，0.4.12）
@@ -571,6 +597,13 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
   const [openMirrorId, setOpenMirrorId] = useState<string | null>(null);
   const [openMemberSnap, setOpenMemberSnap] = useState<string | null>(null);
   const [syncLive, setSyncLive] = useState(false);
+  // 队长掉线暂停提示（第3轮）：连续同步失败次数与上次
+  // 成功时刻；≥3 次成员端明说协同已暂停（不自动转让
+  // 建房——队长可能只是重启，自动建房会把全队劈成两间
+  // 同码房；队长回来自动重连、事件不丢）。
+  const [syncFailStreak, setSyncFailStreak] = useState(0);
+  const [syncOkAt, setSyncOkAt] = useState(0);
+  const [captainVersion, setCaptainVersion] = useState('');
   // 权威黑名单（pull banned 下发；缓存直回缺席时沿用上次）
   const [bannedIds, setBannedIds] = useState<string[]>([]);
   // 本机任务 -> 本机子对话映射（队员在自己任务下建子对话分工）
@@ -692,7 +725,7 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
   const handledTransferRef = useRef('');
   const profileSigRef = useRef('');
   const profileRetryRef = useRef(0);
-  // 自动快照：内容签名不变不发、发送中不重入、两次至少隔 10 秒
+  // 自动快照：内容签名不变不发、发送中不重入、两次至少隔 4 秒
   const autoSnapSigRef = useRef('');
   const autoSnapCheapRef = useRef('');
   const autoSnapBusyRef = useRef(false);
@@ -911,7 +944,7 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
     // 廉价签名先行：入选对话元数据没变就跳过，不读未加载
     // 对话、不组装全量快照（旧版每 15 秒检查都把 50 个
     // 对话全量读一遍+stringify 签名，内容没变也卡主线程）。
-    // skipped 同样更新 autoSnapAt，下轮检查推迟满 10 秒。
+    // skipped 同样更新 autoSnapAt，下轮检查推迟满 4 秒。
     const cheapSig = snapshotCheapSignature(kind, [
       ...sessions.map((x) => ({
         id: x.id, title: x.title, goal: x.goal, parent: x.parent,
@@ -970,6 +1003,40 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
       if (at >= 0) snapSessions[at] = extra;
       else snapSessions.unshift(extra);
     }
+    // 任务对话附件随快照（第3轮）：must 对话消息标记里
+    // 的 attachments/… 小文件本体 base64 一并发布，队员
+    // 导入落回自己工作区同路径；超限/读不到的记
+    // filesOmitted 明说，不假装已交接。非 must 对话不带
+    // （隐私+体积，投屏只看文字）。
+    {
+      const ws = useAppStore.getState().health?.workspace;
+      let filesTotal = 0;
+      for (const sess of snapSessions) {
+        if (!must.has(sess.id) || sess.files?.length) continue;
+        const paths = extractSnapshotFilePaths(sess.messages);
+        if (!paths.length) continue;
+        const files: NonNullable<TeamSnapshotSession['files']> = [];
+        const omitted: string[] = [];
+        for (const path of paths) {
+          const name = path.split('/').pop() ?? path;
+          if (!ws) { omitted.push(name); continue; }
+          try {
+            const dataUrl = await api.readFileDataUrl(`${ws}/${path}`);
+            const size = Math.round(
+              (dataUrl.split(',')[1]?.length ?? 0) * 3 / 4);
+            if (size > SNAPSHOT_FILE_MAX_BYTES
+              || filesTotal + size > SNAPSHOT_FILES_TOTAL_MAX_BYTES) {
+              omitted.push(name);
+              continue;
+            }
+            filesTotal += size;
+            files.push({ path, name, size, dataUrl });
+          } catch { omitted.push(name); }
+        }
+        if (files.length) sess.files = files;
+        if (omitted.length) sess.filesOmitted = omitted;
+      }
+    }
     const snapshot: TeamSnapshot = {
       kind: 'snapshot', at: Date.now(), sessions: snapSessions,
     };
@@ -1010,7 +1077,7 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
       throw new Error('任务对话没能进快照，分配中止（不交接只有标题的任务）');
     }
     // 签名在截断后算：旧版签全量、发截断版，被截掉的
-    // 尾部对话一变签名就变，自动发布每 10 秒重发同一份
+    // 尾部对话一变签名就变，自动发布每 4 秒重发同一份
     // 截断快照，白占局域网与房间日志。
     const sig = JSON.stringify({ ...snapshot, at: 0 });
     if (auto && sig === autoSnapSigRef.current) {
@@ -1052,8 +1119,11 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
       nodes += sess.nodes.length;
       for (const m of sess.messages) chars += m.text.length;
     }
-    return { sessions: sessions.length, messages, nodes, chars };
+    return { sessions: sessions.length, messages, nodes, chars,
+      busy: useAppStore.getState().busyIds.length > 0 };
   };
+  const myVersion = (): string =>
+    useAppStore.getState().health?.version ?? '';
 
   /** 推一条协同事件：队长走本机房间，队员经本机 sidecar 回推队长机 */
   const pushEventDetailed = async (
@@ -1257,10 +1327,14 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
           if (roomKeyRef.current !== roomKey) return;
           if (!applyPull(r, since === 0, roomKey)) return;
           setSyncLive(true);
+          setSyncFailStreak(0);
+          setSyncOkAt(Date.now());
+          if (r.captainVersion) setCaptainVersion(r.captainVersion);
           backoff = 1000;
         } catch (e) {
           if (stopped || leavingRef.current) return;
           setSyncLive(false);
+          setSyncFailStreak((n) => Math.min(n + 1, 99));
           // 被踢/房间不存在：连续两次命中提示并退出
           // 房间态，不再无限重连（0.4.12）
           const gone = api.teamGoneReason(e);
@@ -1302,7 +1376,7 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
       model: st.modelId ?? '',
       multiModels: [...st.multi.slots],
       availableModels: localAvailableModels(),
-      usage: localUsage(),
+      usage: localUsage(), version: myVersion(),
     };
     const sig = profileSignature(profile);
     if (sig === profileSigRef.current) return;
@@ -1322,7 +1396,8 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
   }, 800));
   useEffect(() => {
     if (roomKey && syncLive) profileDebounce.current.call();
-  }, [roomKey, syncLive, s.modelId, s.multi, s.team?.name, s.models]);
+  }, [roomKey, syncLive, s.modelId, s.multi, s.team?.name, s.models,
+    s.busyCount]);
   // 本页时钟 5 秒一跳：大厅（没进房）时邀请过期倒计时、
   // 好友/附近在线点也要实时变灰，不能只靠进房后的心跳
   // 10 秒刷新（大厅 nowTick 冻结会一直显示「在线」）。
@@ -1355,7 +1430,7 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
           || (st.team.role === 'captain' ? '队长' : st.team.memberId || ''),
         model: st.modelId ?? '', multiModels: [...st.multi.slots],
         availableModels: localAvailableModels(),
-        usage: localUsage(),
+        usage: localUsage(), version: myVersion(),
       }).then((seq) => {
         if (typeof seq !== 'number' || seq <= 0) return;
         const ackAt = Date.now();
@@ -1378,19 +1453,28 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
     // pushEvent 只用 getState，roomKey 变化重启即可
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [roomKey, offline]);
-  // 自动快照：进房/对话变化后自动发布工作区，队长看队员、
-  // 队员看队长都不用手动点发布。5 秒检查、两次发布至少
-  // 隔 10 秒（旧版 15 秒 tick+20 秒门控相位错开，实际
-  // 镜像延迟可达约 30 秒，投屏看队友进度明显滞后）；
-  // 内容签名不变不发（publish 廉价签名先行，空转便宜），
-  // 解散/离线不发，失败下轮重试不弹错打扰聊天；
-  // 手动发布按钮保留作立即刷新。
+  // 自动快照（第3轮压延迟）：对话一变就排一次发布
+  // （store 订阅触发、1.2 秒合并窗），两次发布至少隔
+  // 4 秒（队员快照限流 20/分=3 秒一发，4 秒留余量；
+  // 旧版 5 秒 tick+10 秒门控镜像延迟上限约 15 秒，
+  // 现上限约 5.2 秒）。内容签名不变不发（publish 廉价
+  // 签名先行），2 秒兜底 tick 防订阅漏触发，解散/离线
+  // 不发，失败下轮重试；手动发布按钮保留作立即刷新。
+  // 增量 delta 快照未做：旧版归约会把 delta 当全量丢
+  // 对话，跨版本不安全，先用提频+长轮询即时唤醒。
   useEffect(() => {
     if (!roomKey || offline || !syncLive || collab.dissolved) return;
     let stopped = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
     const tick = () => {
       if (stopped || leavingRef.current || autoSnapBusyRef.current) return;
-      if (Date.now() - autoSnapAtRef.current < 10_000) return;
+      const wait = 4_000 - (Date.now() - autoSnapAtRef.current);
+      if (wait > 0) {
+        if (!timer) {
+          timer = setTimeout(() => { timer = null; tick(); }, wait);
+        }
+        return;
+      }
       const team = useAppStore.getState().team;
       if (!team) return;
       autoSnapBusyRef.current = true;
@@ -1399,14 +1483,30 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
         .catch(() => { /* 下轮自动重试 */ })
         .finally(() => { autoSnapBusyRef.current = false; });
     };
-    const first = setTimeout(tick, 3_000);
-    const iv = setInterval(tick, 5_000);
-    return () => { stopped = true; clearTimeout(first); clearInterval(iv); };
+    const schedule = () => {
+      if (timer) return;
+      timer = setTimeout(() => { timer = null; tick(); }, 1_200);
+    };
+    let lastSessions = useAppStore.getState().sessions;
+    const unsub = useAppStore.subscribe((st) => {
+      if (st.sessions !== lastSessions) {
+        lastSessions = st.sessions;
+        schedule();
+      }
+    });
+    const first = setTimeout(tick, 1_500);
+    const iv = setInterval(tick, 2_000);
+    return () => {
+      stopped = true; unsub();
+      clearTimeout(first); clearInterval(iv);
+      if (timer) clearTimeout(timer);
+    };
     // publish 只用 getState/ref，房间/同步状态变化重启即可
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [roomKey, offline, syncLive, collab.dissolved]);
-  // 局域网搜索轮询：5 秒一轮（信标 3 秒、peer 过期 15 秒，
-  // 15 秒轮询会让好友在线点闪烁消失），页面隐藏时跳过；
+  // 局域网搜索轮询（第3轮 5s→3s）：信标 3 秒+发现请求
+  // 触发对方立即广播，队友上线约 3 秒内可见；页面隐藏
+  // 时跳过；
   // 团队页不在前台也继续搜，好友上线状态与直邀不依赖开着
   // 团队页。旧核心不支持时 loadDiscover 内部停轮询。
   useEffect(() => {
@@ -1415,7 +1515,7 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
     const iv = setInterval(() => {
       if (document.hidden) return;
       void loadDiscover();
-    }, 5_000);
+    }, 3_000);
     const onFocus = () => { void loadDiscover(); };
     window.addEventListener('focus', onFocus);
     document.addEventListener('visibilitychange', onFocus);
@@ -3145,7 +3245,7 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
     }
   };
   const join = () => run(async () => { await joinImpl(); }, '连接中…');
-  /** 只填房间码查找加入：算 sha256 前 16 与附近 peers 的
+  /** 只填房间码查找加入：算慢哈希指纹与附近 peers 的
    * roomHash 匹配，匹配到队长地址自动 join。找不到明说
    * 同 WiFi/队长已开房，手动地址+码入口保留在下方。 */
   const findAndJoin = async () => {
@@ -3369,10 +3469,65 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
   };
   const assignTask = () => run(assignTaskImpl, '分派中…');
 
+  /** 聊天附件选择（第3轮）：图片先压到上限内（最长边
+   * 1280、JPEG），文件超 180KB 明说改走任务对话附件。 */
+  const pickChatAttachment = async (file: File) => {
+    try {
+      let attachment: TeamChatAttachment;
+      if (file.type.startsWith('image/')) {
+        const url = URL.createObjectURL(file);
+        try {
+          const img = await new Promise<HTMLImageElement>((res, rej) => {
+            const el = new Image();
+            el.onload = () => res(el);
+            el.onerror = () => rej(new Error('图片读不出来'));
+            el.src = url;
+          });
+          const scale = Math.min(1, 1280 / Math.max(img.width, img.height));
+          const canvas = document.createElement('canvas');
+          canvas.width = Math.max(1, Math.round(img.width * scale));
+          canvas.height = Math.max(1, Math.round(img.height * scale));
+          canvas.getContext('2d')?.drawImage(img, 0, 0,
+            canvas.width, canvas.height);
+          let dataUrl = canvas.toDataURL('image/jpeg', 0.82);
+          if (dataUrl.length > CHAT_ATTACHMENT_MAX_BYTES * 4 / 3) {
+            dataUrl = canvas.toDataURL('image/jpeg', 0.6);
+          }
+          const size = Math.round(dataUrl.length * 3 / 4);
+          if (size > CHAT_ATTACHMENT_MAX_BYTES) {
+            throw new Error('图片压缩后仍超过 180KB，裁小一点再发');
+          }
+          attachment = { name: file.name, kind: 'image', size, dataUrl };
+        } finally { URL.revokeObjectURL(url); }
+      } else {
+        if (file.size > CHAT_ATTACHMENT_MAX_BYTES) {
+          throw new Error(
+            `文件 ${(file.size / 1024).toFixed(0)}KB 超过聊天附件上限 180KB，`
+            + '大文件放进任务对话附件随分配走，或压缩后再发');
+        }
+        const dataUrl = await new Promise<string>((res, rej) => {
+          const reader = new FileReader();
+          reader.onload = () => res(String(reader.result ?? ''));
+          reader.onerror = () => rej(new Error('文件读不出来'));
+          reader.readAsDataURL(file);
+        });
+        attachment = { name: file.name, kind: 'file',
+          size: file.size, dataUrl };
+      }
+      if (!sanitizeChatAttachment(attachment)) {
+        throw new Error('这个附件格式队伍聊天不支持，换图片或普通文件再试');
+      }
+      setChatAttachment(attachment);
+    } catch (e) {
+      setError(errText(e));
+    }
+  };
+
   /** 队伍聊天：本地回显先上屏，事件回流按 id 对账；失败保留可重试 */
   const sendChat = async (retry?: TeamChatMsg) => {
     const text = (retry?.text ?? chatText).trim();
-    if (!text || !s.team) return;
+    const attachment = retry?.attachment ?? chatAttachment ?? undefined;
+    if ((!text && !attachment) || !s.team) return;
     // 同文本在途防重复（连按回车）；重试走原 id 不受此限
     if (!retry) {
       if (sendingChatRef.current.has(text)) return;
@@ -3381,14 +3536,16 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
     const msg: TeamChatMsg = retry
       ? { ...retry, pending: true, failed: false }
       : {
-        seq: 0, id: uid('chat'), from: myId, text,
+        seq: 0, id: uid('chat'), from: myId, text, attachment,
         at: Date.now(), pending: true,
       };
     setPendingChat((prev) => [
       ...prev.filter((m) => m.id !== msg.id), msg]);
-    if (!retry) setChatText('');
+    if (!retry) { setChatText(''); setChatAttachment(null); }
     try {
-      await pushEvent('chat', { id: msg.id, text }, msg.id);
+      await pushEvent('chat',
+        { id: msg.id, text, ...(attachment ? { attachment } : {}) },
+        msg.id);
       // 成功后等长轮询回流对账移除 pending；队长本机回流同样走事件
     } catch (e) {
       setPendingChat((prev) => prev.map(
@@ -3922,6 +4079,27 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
         importProgress.current.set(importKey, prog);
         if (snap.goal) await api.patchSession(created.id, { goal: snap.goal });
       }
+      // 附件本体落回本机工作区同路径（第3轮）：路径先过
+      // 安全校验防快照伪造 ../ 写出工作区；写失败不挡
+      // 对话导入，完成后明说哪些没落下。
+      const fileNotes: string[] = [];
+      if (snap.files?.length) {
+        const ws = useAppStore.getState().health?.workspace;
+        for (const f of snap.files) {
+          if (!ws || !isSafeTeamFilePath(f.path) || !f.dataUrl) {
+            fileNotes.push(f.name || f.path);
+            continue;
+          }
+          try {
+            const saved = await api.writeFileBase64(
+              `${ws}/${f.path}`, f.dataUrl);
+            if (!saved.bytes) fileNotes.push(f.name || f.path);
+          } catch { fileNotes.push(f.name || f.path); }
+        }
+      }
+      if (snap.filesOmitted?.length) {
+        fileNotes.push(...snap.filesOmitted.map((n) => `${n}（太大未随快照）`));
+      }
       for (; prog.msgIndex < snap.messages.length; prog.msgIndex++) {
         const m = snap.messages[prog.msgIndex];
         await api.postMessage(prog.sessionId, m.role, m.text, m.meta ?? '团队镜像');
@@ -3946,7 +4124,7 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
         localStorage.setItem('memchain-team-imported-map',
           JSON.stringify(Object.fromEntries(keys.map((k) => [k, map[k]]))));
       } catch { /* 映射存不下只影响子对话挂父级 */ }
-      s.showNotice(`「${snap.title}」已导入本机（${snap.messages.length} 条消息、${snap.nodes.length} 个记忆节点）`);
+      s.showNotice(`「${snap.title}」已导入本机（${snap.messages.length} 条消息、${snap.nodes.length} 个记忆节点${snap.files?.length ? `、${snap.files.length - fileNotes.filter((n) => !n.includes('太大')).length} 个附件` : ''}）${fileNotes.length ? `；附件没落下：${fileNotes.join('、')}，让对方压缩后重发或改派一次` : ''}`);
       return prog.sessionId;
     } catch (e) {
       // 进度保留：再点导入从断点续，不新建半截对话
@@ -4146,7 +4324,7 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
         )}
         {discoverState === 'ok' && peers.length === 0 && (
           <p className="mp-intro">
-{discoverHint || '附近暂未发现好友：确认对方和你连同一个 WiFi、已打开忆链，这里每 5 秒自动再搜。'}
+{discoverHint || '附近暂未发现好友：确认对方和你连同一个 WiFi、已打开忆链；Windows 首次弹窗请选「允许访问」并勾专用网络，校园网/访客 WiFi 可能隔离设备互访（换手机热点大家连同一个）。这里每 3 秒自动再搜，也可以手动填队长地址加入。'}
           </p>
         )}
         {peers.map((peer) => {
@@ -4163,7 +4341,7 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
               </div>
               <div style={{ flex: 1, minWidth: 0 }}>
                 <b>{peer.name}{self ? '（本机）' : ''}
-                  {peer.version ? ` · v${peer.version.replace(/^v/i, '')}` : ''}</b>
+                  {peer.version ? ` · v${peer.version.replace(/^v/i, '')}` : ''}{peer.version && versionMismatch(s.healthVersion, peer.version) ? ' · 版本不一致，建议全队更新到同一版' : ''}</b>
                 <small>{peer.address}{peer.port ? `:${peer.port}` : ''}
                   {' · '}{peerSeenLabel(peer)}
                   {existing ? ' · 已是好友' : ''}</small>
@@ -4186,7 +4364,7 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
         {discoverAt > 0 && discoverState === 'ok' && (
           <p className="mp-intro team-discover-at">
             上次搜索 {new Date(discoverAt).toLocaleTimeString('zh-CN')}
-            ，每 5 秒自动刷新{discoverErr ? `（最近一次失败：${discoverErr}，名单为上次结果）` : ''}
+            ，每 3 秒自动刷新{discoverErr ? `（最近一次失败：${discoverErr}，名单为上次结果）` : ''}
           </p>
         )}
       </div>
@@ -5603,11 +5781,19 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
                       <span><b>{nameOf(id)}{id === myId ? '（我）' : ''}
                         {id === CAPTAIN_ID ? ' · 队长' : ''}</b>
                         {remarks[id] && remarks[id] !== origName(id)
-                          && <small>原名 {origName(id)}</small>}</span>
+                          && <small>原名 {origName(id)}</small>}
+                        {(id === myId ? s.healthVersion : prof?.version)
+                          && <small>v{(id === myId ? s.healthVersion
+                            : prof?.version ?? '').replace(/^v/i, '')}
+                            {versionMismatch(s.healthVersion,
+                              id === myId ? s.healthVersion
+                                : prof?.version ?? '')
+                              ? ' · 版本不一致' : ''}</small>}</span>
                     </div></td>
                     <td><span className={`team-state${online ? ' on' : ''}`}>
                       {online ? '在线' : '离线'}</span>
-                      <small>{ready ? '已准备' : '未准备'}</small></td>
+                      <small>{ready ? '已准备' : '未准备'}
+                        {usage?.busy ? ' · 生成中' : ''}</small></td>
                     <td><b>{prof?.model || '未选'}</b>
                       {collab.modelAssigns[id]?.model
                         && collab.modelAssigns[id].model !== prof?.model
@@ -6129,7 +6315,19 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
                 {' '}{m.at ? new Date(m.at).toLocaleTimeString('zh-CN') : ''}
                 {m.pending ? ' · 发送中…' : ''}
                 {m.failed ? ' · 没发出去' : ''}</b>
-              <p>{m.text}</p>
+              {m.text && <p>{m.text}</p>}
+              {m.attachment?.kind === 'image' && (
+                <img src={m.attachment.dataUrl} alt={m.attachment.name}
+                  style={{ maxWidth: 260, maxHeight: 200,
+                    borderRadius: 8, display: 'block', marginTop: 4 }} />
+              )}
+              {m.attachment?.kind === 'file' && (
+                <p><a href={m.attachment.dataUrl}
+                  download={m.attachment.name}>
+                  {m.attachment.name}
+                  （{(m.attachment.size / 1024).toFixed(1)}KB，点此下载）
+                </a></p>
+              )}
               {m.failed && (
                 <button
                   className="chip-btn"
@@ -6139,7 +6337,24 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
             </div>
           ))}
         </StickScroll>
+        {chatAttachment && (
+          <p className="mp-intro">
+            待发附件：{chatAttachment.name}
+            （{(chatAttachment.size / 1024).toFixed(1)}KB）
+            {' '}<button className="chip-btn"
+              onClick={() => setChatAttachment(null)}>移除</button>
+          </p>
+        )}
         <div style={{ display: 'flex', gap: 8, marginTop: 8 }}>
+          <label className="btn-line" style={{ cursor: 'pointer' }}>
+            图片/文件
+            <input type="file" style={{ display: 'none' }}
+              onChange={(e) => {
+                const f = e.target.files?.[0];
+                e.target.value = '';
+                if (f) void pickChatAttachment(f);
+              }} />
+          </label>
           <input
             className="team-input" style={{ marginTop: 0, flex: 1, minWidth: 0 }}
             value={chatText} maxLength={2000} placeholder="发给全队…"
@@ -6151,7 +6366,8 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
             }}
           />
           <button
-            className="btn primary" disabled={!chatText.trim()}
+            className="btn primary"
+            disabled={!chatText.trim() && !chatAttachment}
             onClick={() => void sendChat()}
           >发送</button>
         </div></div></div>
@@ -6187,6 +6403,26 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
             : `你是成员，队长机 ${team.captainUrl}。任务、聊天与队长镜像实时同步。`}
           {' '}{syncLive ? '● 实时同步中' : '○ 同步重连中…'}
         </p>
+        {team.role !== 'captain' && !syncLive && syncFailStreak >= 3 && (
+          <p className="mp-intro" role="alert">
+            队长机连接中断，协同已暂停：聊天、任务状态和投屏暂时
+            不会同步，你的本地对话可以继续做；队长回来会自动
+            重连、事件不丢。先确认和队长连同一个 WiFi、队长已
+            打开忆链{syncOkAt ? `（上次同步 ${new Date(syncOkAt).toLocaleTimeString('zh-CN')}）` : ''}。
+            不要自己另建房间，队长长时间回不来再让队长转让或全队
+            约好换一台机建房重新加入。
+            {' '}<button className="chip-btn"
+              onClick={() => setSyncEpoch((n) => n + 1)}>立即重试</button>
+          </p>
+        )}
+        {captainVersion && versionMismatch(s.healthVersion, captainVersion) && (
+          <p className="mp-intro" role="status">
+            版本不一致：队长机 v{captainVersion.replace(/^v/i, '')}，
+            本机 v{s.healthVersion.replace(/^v/i, '') || '未知'}。
+            比赛前全队更新到同一版；旧版按房间码查找、聊天附件
+            等新功能可能对不上，手动填地址加入不受影响。
+          </p>
+        )}
         <div className="invite-code">
           <span style={{ color: 'var(--muted)', fontSize: 12, fontWeight: 700 }}>房间码</span>
           <b>{team.code}</b>

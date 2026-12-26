@@ -1852,6 +1852,10 @@ export default function App() {
         <RightPanel
           tab={s.rightTab}
           activeId={s.activeId}
+          sessionTitle={session?.title}
+          board={s.activeId ? s.boards[s.activeId] ?? null : null}
+          onExportWriteup={s.exportWriteup}
+          onNotice={s.showNotice}
           nodes={nodes}
           messages={displayMessages}
           models={s.models}
@@ -1923,6 +1927,16 @@ export default function App() {
           selectedId={s.selectedNodeId}
           sessionTitle={session?.title}
           goal={session?.goal}
+          narrationEvents={[...(session?.messages ?? [])].reverse()
+            .find((m) => m.role === 'assistant' && m.trace?.events.length)
+            ?.trace?.events ?? []}
+          narrationStartedAt={[...(session?.messages ?? [])].reverse()
+            .find((m) => m.role === 'assistant' && m.trace?.events.length)
+            ?.trace?.startedAt}
+          narrationLive={!!session && s.generatingIds.includes(session.id)}
+          board={s.activeId ? s.boards[s.activeId] ?? null : null}
+          messages={displayMessages}
+          onExportWriteup={s.exportWriteup}
           onBack={() => s.setConsoleOpen(false)}
           onSelectNode={s.selectNode}
           onSemanticEdit={s.semanticEdit}

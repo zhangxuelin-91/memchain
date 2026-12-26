@@ -234,3 +234,26 @@ html[data-theme="dark"] .track .l3{background:repeating-linear-gradient(45deg,#3
 .trace-ev.k-tool-start{color:var(--text)}
 .trace-ev.k-tool-error{color:#e06c5b}
 .trace-ev.k-reasoning{opacity:.8}
+
+/* 过程播报（人话阶段叙述）：黑白风格，只用中性主题变量 */
+.narr-panel{margin:6px 0 8px;padding:10px 12px;border:1px solid var(--border,rgba(128,128,128,.3));border-radius:10px;color:var(--text);font-size:12.5px;line-height:1.6}
+.narr-stages{display:flex;align-items:center;gap:4px;flex-wrap:wrap;margin-bottom:6px}
+.narr-stage{padding:1px 8px;border:1px solid var(--border,rgba(128,128,128,.3));border-radius:999px;color:var(--muted)}
+.narr-stage.done{color:var(--text)}
+.narr-stage.on{background:var(--text);color:var(--panel);border-color:var(--text);font-weight:600}
+.narr-eta{margin-left:auto;color:var(--muted)}
+.narr-text{margin:0 0 8px}
+.narr-lanes{display:flex;flex-direction:column;gap:3px;margin-bottom:6px}
+.narr-lane{display:flex;gap:7px;flex-wrap:wrap;align-items:baseline}
+.narr-lane-label{color:var(--muted)}
+.narr-lane-state{border:1px solid var(--border,rgba(128,128,128,.3));border-radius:999px;padding:0 7px}
+.narr-facts{margin-bottom:6px}
+.narr-fact{padding-left:10px}
+.narr-ev{color:var(--muted);margin-left:6px}
+.narr-next,.narr-stuck{display:flex;gap:7px;margin-top:3px}
+.narr-stuck{font-weight:600}
+.narr-history-btn{background:none;border:0;color:var(--muted);cursor:pointer;padding:4px 0 0;font:inherit;text-align:left}
+.narr-timeline{margin-top:6px;padding-left:12px;border-left:1px solid var(--border,rgba(128,128,128,.3));display:flex;flex-direction:column;gap:5px;max-height:320px;overflow:auto}
+.narr-tl-item{display:flex;gap:7px;line-height:1.55;word-break:break-word}
+.narr-tl-t{flex:none;color:var(--muted);font-variant-numeric:tabular-nums;min-width:34px}
+.narr-tl-stage{flex:none;border:1px solid var(--border,rgba(128,128,128,.3));border-radius:999px;padding:0 7px;height:fit-content}

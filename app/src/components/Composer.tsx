@@ -8,6 +8,7 @@ import {
 import { pickTranscribeSlot, useVoiceInput } from '../lib/voice';
 import { optimizePrompt } from '../lib/api';
 import { effortNote } from '../lib/effort';
+import { isDegraded, loadLaneStates } from '../lib/freeModels';
 import {
   ATTACH_COUNT_MAX, fmtSize, readAttachment,
 } from '../lib/compose';
@@ -286,6 +287,13 @@ export default function Composer(p: ComposerProps) {
   }, [menu]);
   const currentModel = p.models.find((m) => m.id === p.modelId);
   const modelName = currentModel?.name ?? slotModelName(p.modelId);
+  // 模型替补：单聊实际在跑替补时胶囊明示（替补中·降级+实际模型）
+  const chatState = loadLaneStates().chat;
+  const subActive = p.modelId && chatState?.active
+    && chatState.active !== p.modelId ? chatState.active : null;
+  const subLabel = subActive
+    ? `替补中${isDegraded(p.modelId!, subActive) ? '·降级' : ''} ${slotModelName(subActive)}`
+    : null;
   const voiceBaseRef = useRef('');
   const waveRef = useRef<HTMLCanvasElement>(null);
   const voiceRef = useRef<{ recording: boolean; transcribing: boolean;
@@ -1054,10 +1062,10 @@ export default function Composer(p: ComposerProps) {
           ><span className="opt-t" style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>{IconWand}{optimizing ? '优化中…' : '优化'}</span></button>
           <button
             ref={modelRef} className="model-btn" id="modelBtn"
-            title={`${modelName} · 推理强度${EFFORTS.find((e) => e.id === p.effort)?.label ?? ''}，点击切换模型/推理等级`}
+            title={`${modelName}${subLabel ? `（${subLabel}，主模型恢复后自动换回）` : ''} · 推理强度${EFFORTS.find((e) => e.id === p.effort)?.label ?? ''}，点击切换模型/推理等级`}
             aria-haspopup="menu" aria-expanded={menu === 'model'}
             onClick={() => openMenu('model')}
-          ><span className="model-btn-name">{modelName}</span><span className="model-btn-effort">· {EFFORTS.find((e) => e.id === p.effort)?.label} {IconChevronD}</span></button>
+          ><span className="model-btn-name">{modelName}{subLabel ? ` · ${subLabel}` : ''}</span><span className="model-btn-effort">· {EFFORTS.find((e) => e.id === p.effort)?.label} {IconChevronD}</span></button>
           {voice.recording && (
             <div id="voiceWave" aria-live="polite">
               <span className="vw-dot" />

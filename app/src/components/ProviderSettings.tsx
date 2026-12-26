@@ -9,9 +9,10 @@ import { CATALOG_BASE, CATALOG_IDS, slotModelName, type Provider } from '../lib/
 import { useAppStore } from '../store/useAppStore';
 import { errText, useDirtyGuard, useEscape } from '../lib/ui';
 import {
-  FREE_PRESETS, defaultPickedModels, extractApiKey, healthScore,
-  loadFallbackSlots, loadHealth, saveFallbackSlots,
-  type FreeProviderPreset,
+  CATEGORY_LABEL, FREE_PRESETS, MAX_SUBSTITUTES, defaultPickedModels,
+  extractApiKey, healthScore, isDegraded, loadChains, loadHealth,
+  loadLaneStates, saveChains,
+  type FailoverChains, type FreeProviderPreset,
 } from '../lib/freeModels';
 import McSelect from './McSelect';
 import EmbeddingSettings from './EmbeddingSettings';
@@ -69,17 +70,15 @@ export default function ProviderSettings() {
   const [showKey, setShowKey] = useState(false);
   const [busy, setBusy] = useState<'save' | 'fetch' | 'test' | 'delete' | null>(null);
   const [conn, setConn] = useState<{ text: string; bad?: boolean } | null>(null);
-  // 备用模型（多源容灾）：原智能体工具箱里的勾选，工具箱去掉后
-  // 挪到这里，故障链逻辑不变（store 发送时读同一份存储）
-  const [fallbacks, setFallbacks] = useState<string[]>(loadFallbackSlots);
-  const toggleFallback = (slot: string) => {
-    if (!fallbacks.includes(slot) && fallbacks.length >= 6) {
-      s.showNotice('备用模型最多 6 个，先取消一个再勾');
-      return;
-    }
-    const next = fallbacks.includes(slot)
-      ? fallbacks.filter((x) => x !== slot) : [...fallbacks, slot];
-    setFallbacks(next); saveFallbackSlots(next);
+  // 模型替补链：单聊 + 多智能体每路（主/副1/副2）各一条，
+  // 替补按顺序尝试；主选掉线自动切、恢复冷却+试探后换回。
+  const [chains, setChains] = useState<FailoverChains>(loadChains);
+  const updateChain = (lane: 'chat' | 0 | 1 | 2, next: string[]) => {
+    const all: FailoverChains = lane === 'chat'
+      ? { ...chains, chat: next }
+      : { ...chains, multi: chains.multi.map((c, i) =>
+          i === lane ? next : c) as FailoverChains['multi'] };
+    setChains(all); saveChains(all);
   };
   const lastSig = useRef('');
   // 同步防重复 + 请求序号：busy state 异步双击能进两次；
@@ -735,21 +734,122 @@ export default function ProviderSettings() {
           <p className="mp-intro">点一家：自动打开官网领 key 页，你登录创建并复制 key，切回软件会自动填入、测试连接、拉取模型，最后点保存。key 是你自己的、只存本机。多源容灾：添加多家后在下方勾选备用模型，主模型限流/故障自动切换。免费额度由各提供商提供，可能调整。</p>
         </>
       )}
-      {!form && !offline && s.models.length > 1 && (
-        <>
-          <div className="mp-sec">备用模型（多源容灾）</div>
-          <p className="mp-intro">勾选最多 6 个备用：当前模型限流/故障时自动切换到健康分高的备用，回复里会说明切了哪个。</p>
-          {s.models.map((m) => (
-            <label key={m.id} className="mp-fallback-row">
-              <input type="checkbox" checked={fallbacks.includes(m.id)}
-                disabled={m.id === s.modelId}
-                onChange={() => toggleFallback(m.id)} />
-              <span>{m.id}{m.id === s.modelId ? '（当前模型）' : ''}</span>
-              <em>健康 {healthScore(loadHealth()[m.id])}</em>
-            </label>
-          ))}
-        </>
-      )}
+      {!form && !offline && s.models.length > 1 && (() => {
+        const health = loadHealth();
+        const states = loadLaneStates();
+        const lanes: {
+          key: 'chat' | 0 | 1 | 2; title: string;
+          primary: string | null; chain: string[];
+          state: typeof states.chat;
+        }[] = [
+          { key: 'chat', title: '单聊', primary: s.modelId,
+            chain: chains.chat, state: states.chat },
+          { key: 0, title: '多智能体 · 主智能体', primary: s.modelId,
+            chain: chains.multi[0], state: states.multi[0] },
+          { key: 1, title: '多智能体 · 副智能体 1',
+            primary: s.multi.slots[1] || null,
+            chain: chains.multi[1], state: states.multi[1] },
+          { key: 2, title: '多智能体 · 副智能体 2',
+            primary: s.multi.slots[2] || null,
+            chain: chains.multi[2], state: states.multi[2] },
+        ];
+        const healthText = (slot: string) => {
+          const h = health[slot];
+          if (!h || h.ok + h.fail === 0) return `健康 ${healthScore(h)} · 未测过`;
+          const rate = Math.round((h.ok / (h.ok + h.fail)) * 100);
+          const lat = h.latencyEmaMs
+            ? ` · 延迟 ${(h.latencyEmaMs / 1000).toFixed(1)}s` : '';
+          const cat = h.lastCategory
+            ? ` · 最近失败 ${CATEGORY_LABEL[h.lastCategory] ?? h.lastCategory}`
+            : '';
+          return `健康 ${healthScore(h)} · 成功率 ${rate}%${lat}${cat}`;
+        };
+        return (
+          <>
+            <div className="mp-sec">模型替补链（掉线自动切换）</div>
+            <p className="mp-intro">
+              每路按顺序配替补（最多 {MAX_SUBSTITUTES} 个）：主模型限流/掉线/超时
+              同轮自动切替补继续，后续轮次走替补；主模型冷却期满后试探，
+              连续成功 2 次才换回，不来回抖。替补能力弱于主模型时标「降级」。
+            </p>
+            {lanes.map((lane) => {
+              const active = lane.state?.active;
+              const onSub = !!(lane.primary && active
+                && active !== lane.primary);
+              const cooling = onSub && lane.state
+                && lane.state.cooldownUntil > Date.now()
+                ? Math.ceil((lane.state.cooldownUntil - Date.now()) / 1000)
+                : 0;
+              const addable = s.models.filter((m) =>
+                m.id !== lane.primary && !lane.chain.includes(m.id));
+              return (
+                <div key={String(lane.key)} className="mp-chain">
+                  <div className="mp-chain-head">
+                    <b>{lane.title}</b>
+                    <span>
+                      主选 {lane.primary ?? '未选'}
+                      {onSub && (
+                        <em className="mp-chain-sub">
+                          替补中{isDegraded(lane.primary!, active!)
+                            ? '·降级' : ''}：{active}
+                          {cooling ? `（主模型冷却 ${cooling}s 后试探）`
+                            : '（主模型待试探恢复）'}
+                        </em>
+                      )}
+                    </span>
+                  </div>
+                  {lane.primary && (
+                    <div className="mp-fallback-row">
+                      <span>{lane.primary}（主选）</span>
+                      <em>{healthText(lane.primary)}</em>
+                    </div>
+                  )}
+                  {lane.chain.map((slot, i) => (
+                    <div key={slot} className="mp-fallback-row">
+                      <span>{i + 1}. {slot}
+                        {lane.primary && isDegraded(lane.primary, slot)
+                          ? '（弱于主选，替补时降级）' : ''}</span>
+                      <em>{healthText(slot)}</em>
+                      <button className="btn-line sm" aria-label="上移替补"
+                        disabled={i === 0}
+                        onClick={() => {
+                          const next = [...lane.chain];
+                          [next[i - 1], next[i]] = [next[i], next[i - 1]];
+                          updateChain(lane.key, next);
+                        }}>↑</button>
+                      <button className="btn-line sm" aria-label="下移替补"
+                        disabled={i === lane.chain.length - 1}
+                        onClick={() => {
+                          const next = [...lane.chain];
+                          [next[i + 1], next[i]] = [next[i], next[i + 1]];
+                          updateChain(lane.key, next);
+                        }}>↓</button>
+                      <button className="btn-line sm" aria-label="移除替补"
+                        onClick={() => updateChain(lane.key,
+                          lane.chain.filter((x) => x !== slot))}>✕</button>
+                    </div>
+                  ))}
+                  {lane.chain.length < MAX_SUBSTITUTES
+                    && addable.length > 0 && (
+                    <McSelect
+                      aria-label={`${lane.title}添加替补`}
+                      value=""
+                      placeholder="＋ 添加替补模型（按添加顺序尝试）"
+                      options={addable.map((m) => ({
+                        value: m.id,
+                        label: `${m.id} · ${healthText(m.id)}`,
+                      }))}
+                      onChange={(v) => {
+                        if (v) updateChain(lane.key, [...lane.chain, v]);
+                      }}
+                    />
+                  )}
+                </div>
+              );
+            })}
+          </>
+        );
+      })()}
       {!form && !offline && (
         <div className="mp-addbar">
           <button onClick={() => openForm('catalog')}>＋ 第三方模型提供商</button>

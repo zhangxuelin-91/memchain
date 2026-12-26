@@ -18,6 +18,7 @@ pub mod doctext;
 pub mod error;
 pub mod exec;
 pub mod policy;
+pub mod recon;
 pub mod sandbox;
 pub mod schedule;
 pub mod slc;

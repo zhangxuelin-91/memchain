@@ -91,3 +91,4 @@ export const IconCheck = mk(13, <path d="M4.5 12.5 9.5 17.5 19.5 6.5" />);
 export const IconClock = mk(14, <><circle cx="12" cy="12" r="8.5" /><path d="M12 7.5V12l3 2" /></>);
 export const IconMic = mk(14, <><rect x="9" y="3" width="6" height="11" rx="3" /><path d="M5.5 11a6.5 6.5 0 0 0 13 0M12 17.5V21M8.5 21h7" /></>);
 export const IconShield = mk(14, <><path d="M12 3.5 5 6v5.5c0 4.5 3 7.6 7 9 4-1.4 7-4.5 7-9V6z" /><path d="m9 11.8 2.2 2.2L15.5 9.5" /></>);
+export const IconDoc = mk(14, <><path d="M6 3.5h8L19 8v12.5H6z" /><path d="M14 3.5V8h5" /><path d="M9 12.5h6M9 16h6" /></>);

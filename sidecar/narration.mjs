@@ -1,0 +1,408 @@
+// 过程播报叙述引擎（本地模板生成，零模型 token）：吃黑板事件
+// （fact/intent/淘汰/证伪/目标/被拒）、工具事件、各路状态事件，
+// 产出人话播报——当前阶段（侦察/定位/利用/验证/汇总）、每路
+// 正在做什么、已产出什么事实、下一步打算、卡在哪、预计剩余
+// （阶段/轮次估算，标注估算）。模型自述摘要有则用（调用方从
+// 已有产出里摘一句传入，不额外调模型），无则模板兜底。
+// 签名门控：播报内容签名不变不重复发（心跳只涨秒数不刷屏、
+// 界面不闪烁）；历史播报只追加，时间线可回看。
+// 文献依据（忆链文献优化报告-20261227）：§3 ReAct 工具锚定
+// ——播报只报工具/黑板实测事实、无证据明示缺证据；§5 推理
+// 预算分配——叙述本地模板生成不额外烧模型 token；§7 过程
+// 验证——目标达成播报须带支撑事实核对；§8 D-CIPHER/EnIGMA/
+// HackSynth 全轨迹+反馈摘要——历史播报时间线即轨迹摘要回看。
+// 反模式规避：不做纯自省式播报（无外部反馈的自评不进播报，
+// 模型自述仅摘已有产出首句且标注自述）。
+
+export const STAGES = ['侦察', '定位', '利用', '验证', '汇总', '完成'];
+// 各阶段预计剩余轮次区间（估算口径：首轮侦察+跟进轮+汇总）
+const STAGE_ETA = {
+  '侦察': [3, 5], '定位': [2, 4], '利用': [1, 3],
+  '验证': [1, 1], '汇总': [0, 1], '完成': [0, 0],
+};
+const clip = (s, n) => {
+  const t = String(s ?? '').replace(/\s+/g, ' ').trim();
+  return t.length > n ? `${t.slice(0, n - 1)}…` : t;
+};
+
+// 工具名/参数 → 人话动作（不是只列工具名/文件名：说清在干什么、
+// 为什么）。顺序敏感：先具体后泛化。
+const TOOL_VERBS = [
+  [/unzip|解压|extract|7z|tar/i, '正在解开附件、看里面有什么'],
+  [/grep|search|搜索|查找|find/i, '正在搜关键线索、缩小范围'],
+  [/read|cat|open|读|查看|list|ls|dir|列/i, '正在读内容、摸清结构'],
+  [/write|edit|写|保存/i, '正在写脚本/文件、把想法落成可跑的东西'],
+  [/exec|run|shell|command|bash|python|运行|执行|命令/i, '正在跑命令实测、看真实输出'],
+  [/fetch|http|request|网络|请求|curl/i, '正在请求远端、拿真实响应'],
+  [/download|下载/i, '正在下载需要的东西'],
+];
+export function humanizeTool(name, detail = '') {
+  const hay = `${name || ''} ${detail || ''}`;
+  for (const [re, verb] of TOOL_VERBS) if (re.test(hay)) return verb;
+  return name ? `正在用「${clip(name, 24)}」处理这一步` : '正在处理这一步';
+}
+
+// 文本关键词 → 阶段信号（fact/intent/工具细节里出现即推进）
+const STAGE_SIGNALS = [
+  ['验证', /校验|验证|远端.*(correct|通过)|flag\s*\{|拿到\s*flag|目标达成|复现成功/i],
+  ['利用', /payload|利用|构造|绕过|注入|求逆|解密|还原.*(变换|算法)|exp\b|脚本.*(跑|运行)/i],
+  ['定位', /入口|定位|变换函数|漏洞点|关键(函数|常量|参数)|已确认.*(在|是)/i],
+];
+
+export function laneRoleOf(label, index) {
+  if (index === 0 || /主路|主智能体|bootstrap|reason|汇总/.test(label || ''))
+    return '主路';
+  if (/队友|队员|team/i.test(label || '')) return '队友路';
+  return '副路';
+}
+
+/** 把 core/sidecar 各种事件形状归一成叙述引擎事件。 */
+export function normalizeEvent(ev) {
+  if (!ev || typeof ev !== 'object') return null;
+  if (ev.event === 'tool') {
+    return {
+      type: ev.phase === 'start' ? 'tool-start'
+        : ev.phase === 'error' ? 'tool-error' : 'tool-done',
+      agent: ev.agent || '', name: ev.name || '',
+      detail: String(ev.args || ev.result || ''),
+      summary: ev.summary || '',
+    };
+  }
+  const kind = String(ev.kind || '');
+  const text = String(ev.text || '');
+  const agent = String(ev.agent || '');
+  if (kind === 'board' && ev.board) return { type: 'board', agent, board: ev.board, text };
+  if (kind === 'claim') return { type: 'claim', agent, intent: ev.intent || text };
+  if (kind === 'lane-start') return { type: 'lane-start', agent, phase: ev.phase || text, text };
+  if (kind === 'lane-done') return { type: 'lane-done', agent, text, summary: ev.summary || '' };
+  if (kind === 'lane-failed') return { type: 'lane-failed', agent, text };
+  if (kind === 'multi-done' || kind === 'done') return { type: 'done', agent, text };
+  if (kind === 'multi-start') return { type: 'start', agent, text };
+  if (kind === 'tool-start' || kind === 'tool-done' || kind === 'tool-error') {
+    // sidecar laneToolEvent 已拼成「路名 · 调用工具 X · 参数」
+    const m = text.match(/(?:调用工具|工具完成|工具出错)\s*([^\s·]*)\s*(?:·\s*(.*))?$/);
+    return { type: kind, agent, name: m?.[1] || '', detail: m?.[2] || text, text };
+  }
+  if (/汇总|裁决/.test(text) && kind === 'thinking')
+    return { type: 'summary-start', agent, text };
+  // 进度文本里带黑板协议行（core 多路路径无结构化 board 帧时兜底解析）
+  const facts = [...text.matchAll(/(?:FACT:|事实[:：])\s*([^\n|]+)/g)]
+    .map(m => ({ text: m[1].trim(), source: agent }));
+  const intents = [...text.matchAll(/INTENT(?:\[[^\]]*\])?[:：]\s*([^\n]+)/g)]
+    .map(m => ({ text: m[1].trim(), source: agent }));
+  const goal = text.match(/GOAL(?:\[[^\]]*\])?[:：]\s*([^\n]+)/);
+  if (facts.length || intents.length || goal)
+    return { type: 'board', agent, text,
+      board: { facts, intents, goal: goal ? { text: goal[1].trim(), who: agent } : null } };
+  if (kind === 'thinking' || kind === 'info' || text)
+    return { type: 'thinking', agent, text, summary: ev.summary || '' };
+  return null;
+}
+
+export function createNarrator(opts = {}) {
+  const now = opts.now || (() => Date.now());
+  const stuckMs = opts.stuckMs ?? 45000;
+  const startedAt = now();
+  let stageIdx = 0;
+  let round = 1;
+  let lastProgressAt = startedAt;
+  let stuck = '';
+  let stuckSince = 0;
+  let nextStep = '先摸清题面和附件里有什么，再定方向';
+  let goalText = '';
+  let summarizing = false;
+  let doneAll = false;
+  const facts = [];        // {text, evidence, source}
+  const seenRejected = new Set();   // 全量快照重复帧去重
+  const seenEliminated = new Set(); // 同上（淘汰只报一次）
+  const aliveIntents = []; // {id?, text, claimedBy}
+  const history = [];      // 已发播报（时间线回看）
+  let lastSig = '';
+  const lanes = new Map(); // label -> {label, role, state, doing, since}
+  const laneOrder = [];
+  const ensureLane = (label) => {
+    const key = label || '主路';
+    if (!lanes.has(key)) {
+      const role = laneRoleOf(key, laneOrder.length);
+      lanes.set(key, {
+        label: key, role,
+        state: role === '主路' ? '规划中' : '待命',
+        doing: role === '主路' ? '正在看题面、拆方向' : '等主路分方向',
+        since: now(),
+      });
+      laneOrder.push(key);
+    }
+    return lanes.get(key);
+  };
+  (opts.lanes || []).forEach(ensureLane);
+  if (!laneOrder.length) ensureLane('主路');
+
+  const bumpStage = (name, why) => {
+    const i = STAGES.indexOf(name);
+    if (i > stageIdx) { stageIdx = i; return why || ''; }
+    return '';
+  };
+  const scanStage = (text) => {
+    for (const [name, re] of STAGE_SIGNALS)
+      if (re.test(text || '')) return bumpStage(name);
+    return '';
+  };
+  const eta = () => {
+    const stage = STAGES[stageIdx];
+    let [lo, hi] = STAGE_ETA[stage];
+    // 存活意图多 → 还要多跑跟进轮；全被认领且有事实 → 接近收尾
+    const open = aliveIntents.filter(i => !i.claimedBy).length;
+    if (stage !== '完成' && stage !== '汇总' && open > 2) { lo += 1; hi += 1; }
+    if (stuck && stage !== '完成') hi += 1; // 卡住时上界放宽，不假装快好
+    const text = stage === '完成' ? '已完成'
+      : hi === 0 ? '马上收尾（估算）'
+      : `预计剩余约 ${lo === hi ? lo : `${lo}-${hi}`} 轮（估算）`;
+    return { lo, hi, text };
+  };
+  const refreshNext = () => {
+    if (doneAll || goalText) { nextStep = goalText ? '核对结论和证据，然后交付' : '汇总各路结果后交付'; return; }
+    if (summarizing) { nextStep = '主路汇总裁决各路结果，冲突以证据为准'; return; }
+    const open = aliveIntents.find(i => !i.claimedBy);
+    if (open) { nextStep = `下一步打算推进方向「${clip(open.text, 42)}」`; return; }
+    if (aliveIntents.length)
+      { nextStep = '等各路把认领的方向跑出事实，主路再读全图定下一步'; return; }
+    if (facts.length)
+      { nextStep = '主路读黑板全图，基于已有事实提新的探索方向'; return; }
+    nextStep = '先摸清题面和附件里有什么，再定方向';
+  };
+  const snapshot = (headline) => {
+    refreshNext();
+    const e = eta();
+    const laneList = laneOrder.map(k => ({ ...lanes.get(k) }));
+    const main = laneList.find(l => l.role === '主路');
+    // 主路状态口径：规划中/等事实/汇总（执行中/完成/失败除外）
+    // 主路本轮完成但整题未完 = 等各路回事实/规划下一步，
+    // 不能显示「完成」误导用户以为解完了
+    if (main && !doneAll && main.state === '完成') {
+      main.state = summarizing ? '汇总'
+        : aliveIntents.some(i => i.claimedBy) ? '等事实' : '规划中';
+      if (main.state === '等事实')
+        main.doing = '等各路回事实，再读全图定下一步';
+    } else if (main && !doneAll
+      && !['执行中', '失败'].includes(main.state))
+      main.state = summarizing ? '汇总'
+        : facts.length && aliveIntents.some(i => i.claimedBy) ? '等事实' : '规划中';
+    const factText = facts.length
+      ? `已确认 ${facts.length} 条事实，最新：${clip(facts[facts.length - 1].text, 60)}`
+      : '还没有确认的事实';
+    const laneText = laneList.map(l =>
+      `${l.role}（${clip(l.label, 26)}）${l.state}：${clip(l.doing, 46)}`).join('；');
+    const text = clip(
+      `【${STAGES[stageIdx]}阶段·第${round}轮】${headline ? `${headline}。` : ''}`
+      + `${laneText}。${factText}。${nextStep.startsWith('下一步') ? nextStep : `下一步：${nextStep}`}。`
+      + `${stuck ? `卡点：${clip(stuck, 60)}。` : ''}${e.text}。`, 380);
+    return {
+      stage: STAGES[stageIdx], stageIdx, round, headline: headline || '',
+      lanes: laneList, facts: facts.slice(-5), factCount: facts.length,
+      intents: aliveIntents.slice(-5).map(i => ({ text: i.text, claimedBy: i.claimedBy || null })),
+      next: nextStep, stuck, eta: e, goal: goalText,
+      elapsedMs: now() - startedAt, at: now(), text,
+    };
+  };
+  const emit = (headline, force = false) => {
+    const snap = snapshot(headline);
+    // 签名门控：阶段/各路状态与在做事/事实数/下一步/卡点/预计
+    // 任一不变就不重发——心跳秒数、重复 thinking 不刷屏不闪烁
+    const sig = [snap.stage, snap.round, snap.headline, snap.factCount,
+      snap.next, snap.stuck, snap.eta.text,
+      ...snap.lanes.map(l => `${l.label}|${l.state}|${l.doing}`)].join('§');
+    if (!force && sig === lastSig) return null;
+    lastSig = sig;
+    snap.signature = sig;
+    history.push(snap);
+    return { event: 'progress', kind: 'narration',
+      agent: snap.lanes[0]?.label || '主路', text: snap.text, narration: snap };
+  };
+  const progress = () => { lastProgressAt = now(); if (stuckSince && stuck.startsWith('长时间')) { stuck = ''; stuckSince = 0; } };
+
+  /** 吃一个归一事件，返回播报帧或 null（签名未变）。 */
+  const push = (raw) => {
+    const ev = raw?.type ? raw : normalizeEvent(raw);
+    if (!ev) return null;
+    let headline = '';
+    let force = false;
+    switch (ev.type) {
+      case 'start':
+        headline = '开始解题，各路并行推进'; force = true; break;
+      case 'lane-start': {
+        const l = ensureLane(ev.agent);
+        l.state = '执行中'; l.since = now();
+        l.doing = /bootstrap/.test(ev.phase || '')
+          ? '先尝试直解，同时把关键事实写上黑板'
+          : /reason|重规划/.test(ev.phase || '')
+            ? '读黑板全图、按各路反馈重新规划方向'
+            : /跟进/.test(ev.phase || '')
+              ? `推进认领的方向（${clip(ev.phase, 20)}）`
+              : '独立探索一条假设、找能区分成败的证据';
+        if (/reason|重规划/.test(ev.phase || '')) round += 1;
+        headline = `${l.role}开跑`; progress(); break;
+      }
+      case 'claim': {
+        const l = ensureLane(ev.agent);
+        l.state = '执行中';
+        const intentText = clip(String(ev.intent || '').replace(/^跟进\s*I\d+\s*/, ''), 60);
+        l.doing = intentText ? `推进方向「${intentText}」` : '推进认领的方向';
+        const it = aliveIntents.find(i => i.text === intentText)
+          || aliveIntents.find(i => !i.claimedBy);
+        if (it) it.claimedBy = ev.agent;
+        scanStage(intentText);
+        headline = `${l.role}认领了新方向`; progress(); break;
+      }
+      case 'tool-start': {
+        const l = ensureLane(ev.agent);
+        l.state = '执行中';
+        // 模型自述摘要有则用，无则工具模板兜底（不额外烧 token）
+        l.doing = ev.summary ? clip(ev.summary, 60) : humanizeTool(ev.name, ev.detail);
+        scanStage(`${ev.name} ${ev.detail}`);
+        headline = `${l.role}${l.doing}`; progress(); break;
+      }
+      case 'tool-done': {
+        const l = ensureLane(ev.agent);
+        l.doing = '刚拿到工具结果，正在判断说明了什么';
+        scanStage(ev.detail);
+        headline = `${l.role}一步实测完成`; progress(); break;
+      }
+      case 'tool-error': {
+        const l = ensureLane(ev.agent);
+        l.doing = '这步工具出错，正在换办法绕过去';
+        stuck = `${l.role}工具出错：${clip(ev.detail || ev.name, 50)}`;
+        stuckSince = now();
+        headline = `${l.role}碰到工具错误`; break;
+      }
+      case 'board': {
+        const b = ev.board || {};
+        const src = ensureLane(ev.agent || b.facts?.[0]?.source || '主路');
+        for (const f of b.facts || []) {
+          // 全量快照含 F0 题面（id 0），不是确认事实，不计数
+          if (f.id === 0) continue;
+          if (f.text && !facts.some(x => x.text === f.text)) {
+            facts.push({ text: clip(f.text, 120), evidence: f.evidence || null,
+              source: f.source || ev.agent || '' });
+            scanStage(f.text);
+            headline = `新事实入板：${clip(f.text, 56)}`;
+            if (stageIdx === 0) bumpStage('定位');
+            progress();
+          }
+        }
+        for (const it of b.intents || []) {
+          // 全量快照：已淘汰/已完成意图不进存活表，认领状态同步
+          if (!it.text || it.eliminated || it.done) {
+            const j = aliveIntents.findIndex(x =>
+              (it.id != null && x.id === it.id) || x.text === it.text);
+            if (j >= 0) aliveIntents.splice(j, 1);
+            continue;
+          }
+          const cur = aliveIntents.find(x => x.text === it.text);
+          if (!cur) {
+            aliveIntents.push({ id: it.id, text: clip(it.text, 90),
+              claimedBy: it.claimedBy || null });
+            if (!headline) headline = `主路提出新方向：${clip(it.text, 50)}`;
+            // 意图只是计划、还没开跑：不推进阶段，认领执行时再推进
+            progress();
+          } else if (it.claimedBy && !cur.claimedBy) {
+            cur.claimedBy = it.claimedBy;
+          }
+        }
+        // 淘汰：增量帧 b.eliminated 与全量快照 intents[].eliminated
+        // 两种形状都认，同一淘汰只报一次（快照每帧重复带）
+        const elimList = [...(b.eliminated || []),
+          ...(b.intents || []).filter(x => x.eliminated)
+            .map(x => ({ id: x.id, text: x.text, reason: x.eliminated }))];
+        for (const el of elimList) {
+          const ekey = `${el.id ?? ''}|${el.text || ''}|${el.reason || ''}`;
+          if (seenEliminated.has(ekey)) continue;
+          seenEliminated.add(ekey);
+          const i = aliveIntents.findIndex(x =>
+            (el.id != null && x.id === el.id) || x.text === el.text);
+          if (i >= 0) aliveIntents.splice(i, 1);
+          stuck = `方向被淘汰：${clip(el.reason || el.text || '', 54)}`;
+          stuckSince = now();
+          // 利用阶段方向被证伪 → 退回定位重找入口（明说，不假装推进）
+          if (stageIdx === STAGES.indexOf('利用')) stageIdx = STAGES.indexOf('定位');
+          headline = '一条方向被证据淘汰，换方向继续';
+        }
+        for (const r of b.rejected || []) {
+          if (seenRejected.has(r)) continue; // 快照累计列表去重
+          seenRejected.add(r);
+          stuck = `有产出被黑板拒绝（无引用/无支撑）：${clip(r, 44)}`;
+          stuckSince = now();
+          headline = '一条无依据的产出被拦下，不算数';
+        }
+        if (b.goal?.text && clip(b.goal.text, 80) !== goalText) {
+          goalText = clip(b.goal.text, 80);
+          bumpStage('验证');
+          src.state = '执行中'; src.doing = '已拿到目标结论，正在核对支撑证据';
+          headline = `目标达成：${goalText}`; progress(); force = true;
+        }
+        if (!headline) return null;
+        break;
+      }
+      case 'lane-done': {
+        const l = ensureLane(ev.agent);
+        if (/早停|宽限/.test(ev.text || '')) {
+          l.state = '已停'; l.doing = clip(ev.text, 56);
+        } else {
+          l.state = '完成';
+          l.doing = ev.summary
+            ? `本轮自述：${clip(ev.summary, 56)}`
+            : '本轮跑完，产出已回黑板，等下一步安排';
+        }
+        headline = `${l.role}本轮完成`; progress(); break;
+      }
+      case 'lane-failed': {
+        const l = ensureLane(ev.agent);
+        l.state = '失败'; l.doing = '这一路失败，其余路继续，不拖全队';
+        stuck = `${l.role}失败：${clip(ev.text, 56)}`; stuckSince = now();
+        headline = `${l.role}失败，其余路继续`; break;
+      }
+      case 'summary-start': {
+        summarizing = true; bumpStage('汇总');
+        const l = ensureLane(ev.agent || laneOrder[0]);
+        l.state = '汇总'; l.doing = '汇总各路结果、按证据裁决冲突';
+        headline = '各路结果齐了，主路开始汇总'; progress(); break;
+      }
+      case 'done': {
+        doneAll = true; bumpStage('完成');
+        for (const l of lanes.values())
+          if (['执行中', '规划中', '等事实', '汇总'].includes(l.state))
+            { l.state = '完成'; l.doing = '已收尾'; }
+        headline = goalText ? '解题完成，结论有事实支撑' : '本轮结束，主路已汇总';
+        force = true; break;
+      }
+      case 'thinking': {
+        // 心跳/思索：只在长时间无新事实/工具进展时报卡点，
+        // 其余签名不变被门控吞掉，不刷屏
+        if (ev.summary) {
+          const l = ensureLane(ev.agent);
+          if (l.doing !== clip(ev.summary, 60)) {
+            l.doing = clip(ev.summary, 60);
+            headline = `${l.role}更新了自述进展`;
+            break;
+          }
+        }
+        const idle = now() - lastProgressAt;
+        if (!doneAll && idle > stuckMs && !stuck.startsWith('长时间')) {
+          stuck = `长时间没有新事实（已 ${Math.round(idle / 1000)} 秒），可能卡在模型推理或工具等待`;
+          stuckSince = now();
+          headline = '进展停滞，正在等这一路出结果';
+          break;
+        }
+        return null;
+      }
+      default: return null;
+    }
+    return emit(headline, force);
+  };
+
+  return {
+    push,
+    snapshot: () => snapshot(''),
+    history: () => [...history],
+    get stage() { return STAGES[stageIdx]; },
+  };
+}

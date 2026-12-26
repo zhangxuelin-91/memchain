@@ -1,0 +1,122 @@
+// 过程播报前端类型与兜底推导：结构化播报由 sidecar 本地叙述
+// 引擎生成（零模型 token），对话进度流与链式控制台读同一份
+// trace 播报事件（同源）；旧 trace 无结构化播报时，按工具/路
+// 事件本地模板推导一份快照兜底，不让用户只看到文件/工具名。
+
+export interface NarrationLane {
+  label: string; role: string; state: string; doing: string;
+}
+export interface NarrationSnapshot {
+  stage: string; stageIdx: number; round: number; headline: string;
+  lanes: NarrationLane[];
+  facts: { text: string; evidence?: string | null; source?: string }[];
+  factCount: number;
+  intents: { text: string; claimedBy?: string | null }[];
+  next: string; stuck: string;
+  eta: { lo: number; hi: number; text: string };
+  goal: string; elapsedMs: number; at: number; text: string;
+  signature?: string;
+}
+export interface TraceEventLike {
+  kind: string; text: string; at: number;
+  narration?: NarrationSnapshot;
+}
+
+export const NARRATION_STAGES = ['侦察', '定位', '利用', '验证', '汇总', '完成'];
+
+/** 播报签名：内容不变签名不变，面板据此门控不重渲染/不闪烁。 */
+export function narrationSignature(events: TraceEventLike[]): string {
+  const narr = events.filter((e) => e.kind === 'narration');
+  const last = narr[narr.length - 1];
+  if (last?.narration?.signature)
+    return `${narr.length}:${last.narration.signature}`;
+  if (last) return `${narr.length}:${last.at}:${last.text}`;
+  // 无结构化播报：用事件尾部签名，推导结果随事件变化才更新
+  const tail = events.slice(-12)
+    .map((e) => `${e.kind}|${e.text}`).join('§');
+  return `derive:${events.length}:${tail}`;
+}
+
+const clip = (s: string, n: number) =>
+  s.length > n ? `${s.slice(0, n - 1)}…` : s;
+
+/** 旧 trace 兜底推导：阶段/各路/事实/卡点/预计剩余本地模板。 */
+export function deriveNarration(
+  events: TraceEventLike[],
+): NarrationSnapshot | null {
+  const narr = events.filter((e) => e.kind === 'narration' && e.narration);
+  if (narr.length) return narr[narr.length - 1].narration ?? null;
+  if (!events.length) return null;
+  let stageIdx = 0;
+  let stuck = '';
+  const facts: NarrationSnapshot['facts'] = [];
+  const laneMap = new Map<string, NarrationLane>();
+  const lane = (label: string) => {
+    const key = label || '主路';
+    if (!laneMap.has(key)) {
+      const role = laneMap.size === 0 || /主/.test(key) ? '主路'
+        : /队友|队员/.test(key) ? '队友路' : '副路';
+      laneMap.set(key, { label: key, role, state: '执行中', doing: '正在推进' });
+    }
+    return laneMap.get(key)!;
+  };
+  for (const e of events) {
+    const t = e.text;
+    const laneName = t.match(/^(路\d+[^·：]*|主路|主智能体)/)?.[1]?.trim();
+    if (/校验|验证|flag\s*\{|目标达成/.test(t)) stageIdx = Math.max(stageIdx, 3);
+    else if (/payload|利用|构造|绕过|求逆|解密/.test(t)) stageIdx = Math.max(stageIdx, 2);
+    else if (/入口|定位|已确认/.test(t)) stageIdx = Math.max(stageIdx, 1);
+    if (/汇总|裁决/.test(t)) stageIdx = Math.max(stageIdx, 4);
+    const fm = t.match(/(?:FACT:|事实[:：]|新事实[:：])\s*([^\n|]+)/);
+    if (fm && !facts.some((f) => f.text === fm[1].trim())) {
+      facts.push({ text: clip(fm[1].trim(), 120) });
+      stageIdx = Math.max(stageIdx, 1);
+    }
+    if (e.kind === 'tool-start') {
+      const l = lane(laneName ?? '主路');
+      l.state = '执行中';
+      l.doing = /解压|unzip/i.test(t) ? '正在解开附件、看里面有什么'
+        : /grep|search|搜索/i.test(t) ? '正在搜关键线索、缩小范围'
+        : /读|read|cat/i.test(t) ? '正在读内容、摸清结构'
+        : /写|write/i.test(t) ? '正在写脚本/文件、把想法落成可跑的东西'
+        : '正在跑命令实测、看真实输出';
+    } else if (e.kind === 'tool-error' || e.kind === 'lane-failed') {
+      stuck = clip(t, 70);
+      lane(laneName ?? '主路').doing = '这步出错，正在换办法绕过去';
+    } else if (e.kind === 'lane-done') {
+      const l = lane(laneName ?? '主路');
+      l.state = '完成'; l.doing = '本轮跑完，产出已回黑板';
+    } else if (e.kind === 'lane-start') {
+      const l = lane(laneName ?? '主路');
+      l.state = '执行中'; l.doing = '独立探索一条假设、找证据';
+    }
+  }
+  if (!laneMap.size) lane('主路');
+  const stage = NARRATION_STAGES[stageIdx];
+  const etaMap: Record<string, [number, number]> = {
+    '侦察': [3, 5], '定位': [2, 4], '利用': [1, 3],
+    '验证': [1, 1], '汇总': [0, 1], '完成': [0, 0],
+  };
+  const [lo, hi] = etaMap[stage];
+  const next = stageIdx >= 4 ? '主路汇总裁决各路结果'
+    : facts.length ? '基于已有事实推进下一步方向，跑出新事实再重规划'
+    : '先摸清题面和附件里有什么，再定方向';
+  const etaText = `预计剩余约 ${lo === hi ? lo : `${lo}-${hi}`} 轮（估算）`;
+  const lanes = [...laneMap.values()];
+  const text = clip(`【${stage}阶段】`
+    + lanes.map((l) => `${l.role}（${clip(l.label, 26)}）${l.state}：${l.doing}`).join('；')
+    + `。${facts.length ? `已确认 ${facts.length} 条事实，最新：${clip(facts[facts.length - 1].text, 60)}` : '还没有确认的事实'}。`
+    + `下一步：${next}。${stuck ? `卡点：${stuck}。` : ''}${etaText}。`, 380);
+  return {
+    stage, stageIdx, round: 1, headline: '', lanes,
+    facts: facts.slice(-5), factCount: facts.length, intents: [],
+    next, stuck, eta: { lo, hi, text: etaText }, goal: '',
+    elapsedMs: 0, at: events[events.length - 1]?.at ?? 0, text,
+  };
+}
+
+/** 历史播报时间线（回看）：结构化播报原文逐条；无则空。 */
+export function narrationTimeline(events: TraceEventLike[]) {
+  return events.filter((e) => e.kind === 'narration')
+    .map((e) => ({ at: e.at, text: e.text, stage: e.narration?.stage ?? '' }));
+}

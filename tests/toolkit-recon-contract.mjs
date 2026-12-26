@@ -1,0 +1,21 @@
+// 内置工具轮契约：recon_file 内置侦察接线 + 多成员超级不限3路
+import { readFileSync } from 'node:fs';
+const read = (p) => readFileSync(new URL('../' + p, import.meta.url), 'utf8');
+let pass = 0, fail = 0;
+const check = (n, ok) => { console.log(`${ok ? 'PASS' : 'FAIL'}  ${n}`); ok ? pass++ : fail++; };
+const routes = read('memchain-core/src/routes.rs');
+const recon = read('memchain-core/src/recon.rs');
+const store = read('app/src/store/useAppStore.ts');
+const rooms = read('crates/memchain-team/src/rooms.rs');
+check('recon_file 工具定义', routes.includes('f("recon_file"'));
+check('recon_file 内置名单', routes.includes('"read_image" | "recon_file"'));
+check('recon_file 执行臂16MB画像', routes.includes('recon::recon_report') && routes.includes('16_000_000'));
+check('提示词引导先画像', routes.includes('先 recon_file 内置画像'));
+check('魔数/熵/字符串/内嵌/保护位', ['魔数定型', '熵', '内嵌签名偏移', '保护: PIE='].every((k) => recon.includes(k)));
+check('毫秒延迟实测用例', recon.includes('recon_latency_ms'));
+check('env_check 重工具探测保留', routes.includes('"env_check" =>') && routes.includes('sagemath'));
+check('自己3路+勾选队友路拼接', store.includes('const multiSlots = [...ownSlots, ...pickedSupers]'));
+check('勾选交集无3路截断', !/selectedSuperSlots[\s\S]{0,300}slice\(0, ?3\)/.test(store));
+check('房间五排上限', rooms.includes('五排上限'));
+console.log(`\n${pass} pass, ${fail} fail`);
+process.exit(fail ? 1 : 0);

@@ -15,14 +15,15 @@ const panel = readFileSync(new URL('../app/src/components/MultiPanel.tsx', impor
 // 弱模型格式乱：编号/加粗/引用块/全角冒号 FACT 入板
 let b = makeSuperBoard('task flag{decoy}');
 b.ingest('**FACT:** 加粗 | 证据：x=1\n1. FACT: 编号 | 证据：y=2\n> FACT: 引用 | 证据：z=3\nFACT：全角 | 证据：w=4', '路2');
-check('格式乱 FACT 全入板', b.facts.length === 5, `${b.facts.length}`);
+check('格式乱 FACT 全入板', b.facts.length === 6, // F0+F1分诊+4条FACT
+   `${b.facts.length}`);
 // 无证据/诱饵证据 GOAL 拒；实测证据 GOAL 过
-b.ingest('FACT: flag{guess}\nGOAL[F5]: flag{guess}', '路2');
+b.ingest('FACT: flag{guess}\nGOAL[F6]: flag{guess}', '路2');
 check('无证据假 fact 不支撑 GOAL', !b.goal);
 b = makeSuperBoard('task');
 b.ingest('FACT: flag{decoy} | 证据：题面注释写着\nGOAL[F1]: flag{decoy}', '路2');
 check('题面注释假 flag 不支撑 GOAL', !b.goal);
-b.ingest('FACT: flag{real} | 证据：curl 提交返回 flag{real}\nGOAL[F2]: flag{real}', '路2');
+b.ingest('FACT: flag{real} | 证据：curl 提交返回 flag{real}，独立复现一致\nGOAL[F2]: flag{real}', '路2');
 check('实测证据 GOAL 达成', b.goal?.text === 'flag{real}');
 // 证伪支撑 → GOAL 撤销（早停误停可恢复）
 b.ingest('REFUTE F2: 复现失败', '路3');

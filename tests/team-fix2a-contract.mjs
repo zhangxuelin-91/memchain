@@ -24,9 +24,9 @@ ok('applyPull 名单/seq 不变不 setTeam', team.includes(
 ok('心跳时钟门控', team.includes("panel === 'team'\n        || pendingTakeoverRef.current"));
 ok('邀请轮询签名门控', team.includes(
   'JSON.stringify(prev) === JSON.stringify(list) ? prev : list'));
-ok('镜像发布 5 秒检查 10 秒门控', team.includes(
-  'Date.now() - autoSnapAtRef.current < 10_000')
-  && team.includes('const iv = setInterval(tick, 5_000);'));
+ok('镜像发布变化触发 4 秒门控（第3轮）', team.includes(
+  'const wait = 4_000')
+  && team.includes('useAppStore.subscribe'));
 ok('MirrorMsgText memo', team.includes('const MirrorMsgText = memo('));
 ok('投屏贴底滚动', team.includes('<StickScroll className="team-god-msgs"'));
 ok('聊天贴底滚动+复合 key', team.includes(

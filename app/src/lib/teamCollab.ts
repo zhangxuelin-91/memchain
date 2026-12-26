@@ -85,6 +85,8 @@ export function normalizeCaptainUrl(input: string): string | null {
  * 不冒充全量，界面标注「已加载」）。旧队员缺席=未同步。 */
 export interface TeamUsage {
   sessions: number; messages: number; nodes: number; chars: number;
+  /** 正在生成（第3轮 profile 自报，队长看谁在跑模型） */
+  busy?: boolean;
 }
 export interface TeamProfile {
   name: string;
@@ -96,6 +98,9 @@ export interface TeamProfile {
    * 旧版队员缺席=还没上报，队长端明说不猜） */
   availableModels: string[];
   usage?: TeamUsage;
+  /** 对方软件版本（第3轮 profile 自报；旧版缺席为空串，
+   * 跨版本提示据此，不猜） */
+  version: string;
   at: number;
 }
 /** 队长为队员指定的模型（model-assign 事件，只认队长发的、
@@ -110,11 +115,48 @@ export interface TeamSkillScope {
   skills: string[]; mcp: string[]; seq: number;
 }
 
+/** 队伍聊天附件（第3轮）：图片/小文件 base64 随事件走，
+ * 上限与 Rust collab CHAT_ATTACHMENT_MAX_BYTES 同数值。 */
+export interface TeamChatAttachment {
+  name: string; kind: 'image' | 'file'; size: number; dataUrl: string;
+}
+export const CHAT_ATTACHMENT_MAX_BYTES = 180_000;
+/** 聊天附件清洗（与 Rust sanitize_chat_attachment 同口径）：
+ * 图片限常见 mime 的 base64 data URL，文件限 base64 data
+ * URL，本体/声明大小封顶；不合形回 undefined。 */
+export function sanitizeChatAttachment(
+  v: unknown,
+): TeamChatAttachment | undefined {
+  const a = obj(v);
+  const kind = str(a.kind);
+  if (kind !== 'image' && kind !== 'file') return undefined;
+  const dataUrl = typeof a.dataUrl === 'string' ? a.dataUrl.trim() : '';
+  if (!dataUrl || dataUrl.length > CHAT_ATTACHMENT_MAX_BYTES * 4 / 3 + 128) {
+    return undefined;
+  }
+  const at = dataUrl.indexOf(';base64,');
+  if (at < 0) return undefined;
+  const meta = dataUrl.slice(0, at);
+  const b64 = dataUrl.slice(at + 8);
+  if (!b64 || !/^[A-Za-z0-9+/=]+$/.test(b64)) return undefined;
+  if (kind === 'image' && !['data:image/png', 'data:image/jpeg',
+    'data:image/jpg', 'data:image/gif', 'data:image/webp'].includes(meta)) {
+    return undefined;
+  }
+  if (kind === 'file' && !meta.startsWith('data:')) return undefined;
+  const size = typeof a.size === 'number' && Number.isFinite(a.size)
+    ? Math.trunc(a.size) : 0;
+  if (size < 0 || size > CHAT_ATTACHMENT_MAX_BYTES) return undefined;
+  const name = str(a.name).replace(/[\u0000-\u001f\u007f]/g, '')
+    .slice(0, 120) || '附件';
+  return { name, kind, size, dataUrl };
+}
 export interface TeamChatMsg {
   seq: number;
   id: string;
   from: string;
   text: string;
+  attachment?: TeamChatAttachment;
   at: number;
   /** 本地回显待确认（事件回流对账后消失） */
   pending?: boolean;
@@ -351,7 +393,8 @@ const asUsage = (v: unknown): TeamUsage | undefined => {
   const nodes = n(u.nodes); const chars = n(u.chars);
   return sessions === null || messages === null
     || nodes === null || chars === null
-    ? undefined : { sessions, messages, nodes, chars };
+    ? undefined : { sessions, messages, nodes, chars,
+      busy: u.busy === true };
 };
 const asNameList = (v: unknown, cap = 200): string[] => (Array.isArray(v)
   ? [...new Set(v.map((x) => str(x).slice(0, 160)).filter(Boolean))]
@@ -429,7 +472,8 @@ export function reduceTeamEvents(events: TeamEvent[]): TeamCollabState {
               multiModels: [],
               availableModels: asNameList(
                 pp.availableModels, MAX_AVAILABLE_MODELS),
-              usage: asUsage(pp.usage), at: atMs,
+              usage: asUsage(pp.usage),
+              version: str(pp.version).slice(0, 32), at: atMs,
             };
           }
         }
@@ -457,20 +501,22 @@ export function reduceTeamEvents(events: TeamEvent[]): TeamCollabState {
               ? asNameList(p.availableModels, MAX_AVAILABLE_MODELS)
               : (st.profiles[from]?.availableModels ?? []),
             usage: asUsage(p.usage),
+            version: str(p.version).slice(0, 32),
             at,
           };
         }
         break;
       case 'chat': {
         const text = str(p.text);
-        if (!text || !from) break;
+        const attachment = sanitizeChatAttachment(p.attachment);
+        if ((!text && !attachment) || !from) break;
         const id = str(p.id) || `seq-${ev.seq}`;
         // 重发对账按 (发送者, clientEventId) 去重（同 Rust）：
         // 只按 id 时两名队员撞 id 后到的一条会被静默吞掉
         const dedupKey = `${from}\0${id}`;
         if (chatIds.has(dedupKey)) break;
         chatIds.add(dedupKey);
-        st.chat.push({ seq: ev.seq, id, from, text, at });
+        st.chat.push({ seq: ev.seq, id, from, text, attachment, at });
         break;
       }
       case 'task':
@@ -942,10 +988,12 @@ export function debounceLatest<T extends unknown[]>(
 /** 资料签名：昵称/模型/多智能体任一变化才重新发布。 */
 export function profileSignature(p: {
   name: string; model: string; multiModels: string[];
-  availableModels?: string[];
+  availableModels?: string[]; version?: string;
+  usage?: { busy?: boolean };
 }): string {
   return JSON.stringify(
-    [p.name, p.model, p.multiModels, p.availableModels ?? []]);
+    [p.name, p.model, p.multiModels, p.availableModels ?? [],
+      p.version ?? '', p.usage?.busy === true]);
 }
 
 export const TASK_STATUS_LABEL: Record<TeamTaskStatus, string> = {
@@ -1025,8 +1073,10 @@ export function saveFriends(friends: TeamFriend[]) {
       JSON.stringify(sanitizeFriends(friends)));
   } catch { /* 本机存不下时本次会话仍可用 */ }
 }
-/** 心跳间隔：上提到 App 常驻后 10 秒一次，绿点更快变灰。 */
-export const HEARTBEAT_MS = 10_000;
+/** 心跳间隔（第3轮 10s→5s）：用量/生成中/在线判定
+ * 延迟减半；profile 事件每人只留最新、落盘 30 秒防抖，
+ * 队长机限流 profile 30/分留足余量。 */
+export const HEARTBEAT_MS = 5_000;
 /** 在线判定：资料心跳 35 秒内（容忍两次心跳丢失）。
  * lastSeen 是队长机时钟（事件 at 由队长机打戳），now 是
  * 本机时钟：两机时钟差几分钟时不校正就全员恒离线/恒在线。
@@ -1152,6 +1202,36 @@ export function snapshotCheapSignature(
     ]),
   ]);
 }
+
+/** 任务对话附件随快照（第3轮）：消息标记里的
+ * attachments/… 路径提取 + 路径安全校验。分配/改派/
+ * 接管时发布方把小附件本体 base64 塞进快照 session.files，
+ * 接收方导入时落回自己工作区同路径，模型读附件不再
+ * 读到不存在的队长机路径。 */
+export function extractSnapshotFilePaths(
+  messages: { text: string }[],
+): string[] {
+  const out: string[] = [];
+  const re = /(attachments\/[A-Za-z0-9._\-\u4e00-\u9fff]+(?:\.[A-Za-z0-9]+)?)/g;
+  for (const m of messages) {
+    for (const hit of m.text.matchAll(re)) {
+      const path = hit[1].replace(/[）)。，,；;]+$/, '');
+      if (isSafeTeamFilePath(path) && !out.includes(path)) out.push(path);
+    }
+  }
+  return out.slice(0, 20);
+}
+export function isSafeTeamFilePath(path: string): boolean {
+  return path.startsWith('attachments/')
+    && !path.includes('..')
+    && !path.includes('\\')
+    && !path.startsWith('/')
+    && path.length <= 240
+    && !/[\u0000-\u001f]/.test(path);
+}
+/** 快照附件单文件/总量上限（base64 前原始字节估算） */
+export const SNAPSHOT_FILE_MAX_BYTES = 512_000;
+export const SNAPSHOT_FILES_TOTAL_MAX_BYTES = 1_500_000;
 
 /** 父任务的未完成子任务后代（改派/接管连带交接用）：
  * 递归收集 parentTaskId 链下 status!=done 的任务，

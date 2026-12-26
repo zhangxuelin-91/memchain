@@ -178,7 +178,8 @@ fn fast_slow_concurrency_mock() {
     }
     assert!(wall < Duration::from_secs(2), "慢路剪枝墙钟 {wall:?}");
     assert!(out.steps.iter().any(|s| s.text.contains("长尾剪枝")));
-    assert_eq!(out.final_text, "合并交付");
+    assert!(out.final_text.starts_with("合并交付")
+        && out.final_text.contains("护栏检查"), "{}", out.final_text);
     let share = evs.iter().find(|(_, e)| e.text.contains("主智能体 token"))
         .expect("主路占比上报");
     println!("分工 {}", share.1.text);

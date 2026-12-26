@@ -32,9 +32,9 @@ const check = (name, ok, detail = '') => {
   check('完成后不可再认领', b2.claimNext('路4', 50) === null
     || b2.claimNext('路4', 50)?.id !== a.id);
   // fact 追加下一轮可见 + GOAL 只记首个
-  b2.ingest('FACT: 入口在 chall.py | 证据：grep 命中\nGOAL[F1]: flag{x}', '路1');
+  b2.ingest('FACT: 入口在 chall.py | 证据：grep 命中，独立复现校验一致\nGOAL[F1]: flag{real_x}', '路1');
   b2.ingest('GOAL: flag{y}', '路2'); // 无支撑被拒，不覆盖首个
-  check('GOAL 首个生效', b2.goal?.text === 'flag{x}');
+  check('GOAL 首个生效', b2.goal?.text === 'flag{real_x}');
   check('render 带新 fact 与目标', b2.render().includes('chall.py')
     && b2.render().includes('目标已达成'));
 }

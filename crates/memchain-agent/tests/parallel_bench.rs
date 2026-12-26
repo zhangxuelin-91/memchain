@@ -164,7 +164,12 @@ fn goal_early_stop_cancels_other_lanes() {
             }
             if slot.provider_id == "fast" {
                 std::thread::sleep(Duration::from_millis(50));
-                return Ok("FACT: 已解出并验证 | 证据：本地校验 correct\nGOAL[F1]: flag{demo}".into());
+                // GOAL 支撑须引用本行 FACT（带证据）：其 id 为
+                // 黑板现有最大 F 编号 +1（preflight 清单占首批）
+                let next = memchain_agent::guard::parse_fact_refs(_user)
+                    .into_iter().max().unwrap_or(0) + 1;
+                return Ok(format!(
+                    "FACT: 已解出并验证 | 证据：本地校验 correct\nGOAL[F{next}]: flag{{demo}}"));
             }
             std::thread::sleep(Duration::from_secs(3));
             Ok("慢路产出".into())
@@ -233,7 +238,7 @@ fn slow_lane_failure_does_not_block_others() {
         .collect();
     let t0 = Instant::now();
     let out = execute_multi_with_events(&FlakyMock, &slots, "auto", 60, "题", &|_| {}).unwrap();
-    assert_eq!(out.final_text, "合并结论");
+    assert!(out.final_text.contains("合并结论"), "{}", out.final_text); // 终检段附后
     assert!(t0.elapsed() < Duration::from_millis(1500));
     // 失败路的 intent 被其他路再认领补做或明示失败，不静默丢
     assert!(

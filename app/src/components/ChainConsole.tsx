@@ -6,9 +6,14 @@ import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   KIND_COLOR, kindClass, type MemoryNode, type ModelOption, type NodeKind,
 } from '../lib/types';
-import { IconChain, IconClose, IconScope } from './icons';
+import { IconChain, IconClose, IconDoc, IconScope } from './icons';
+import WriteupPanel from './WriteupPanel';
+import type { Message } from '../lib/types';
+import type { BoardSnapshot } from '../lib/api';
 import { useEscape } from '../lib/ui';
 import McSelect from './McSelect';
+import NarrationPanel from './NarrationPanel';
+import type { TraceEventLike } from '../lib/narration';
 
 /** 图例横排：与节点 9 色一一对应 */
 export function KindLegend() {
@@ -1412,6 +1417,15 @@ export interface ChainConsoleProps {
   onSelectNode?: (id: string | null) => void;
   onSemanticEdit?: SemanticEditBoxProps['onSubmit'];
   onExportSnapshot?: () => void;
+  /** 过程播报事件（与对话进度流同一 trace 源，同步渲染） */
+  narrationEvents?: TraceEventLike[];
+  narrationStartedAt?: number;
+  narrationLive?: boolean;
+  /** WP 生成：最新黑板快照 + 本对话消息轨迹 + 导出落盘 */
+  board?: BoardSnapshot | null;
+  messages?: Message[];
+  onExportWriteup?: (filename: string, markdown: string) =>
+    Promise<string | null>;
   onCreateNode?: (args: {
     title: string; body?: string; kind?: string; parent?: string | null;
   }) => Promise<boolean>;
@@ -1454,8 +1468,9 @@ function readChainSnapshot(sessionId: string): ChainSnapshot | null {
 
 export default function ChainConsole(p: ChainConsoleProps) {
   const [tableOpen, setTableOpen] = useState(false);
+  const [wpOpen, setWpOpen] = useState(false);
   const [sideTab, setSideTab] = useState<
-    'detail' | 'hints' | 'mistakes' | 'log'>('detail');
+    'detail' | 'narration' | 'hints' | 'mistakes' | 'log'>('detail');
   const [hintText, setHintText] = useState('');
   const hintInputRef = useRef<HTMLInputElement>(null);
   const [busy, setBusy] = useState(false);
@@ -1496,7 +1511,7 @@ export default function ChainConsole(p: ChainConsoleProps) {
       return;
     }
     p.onBack?.();
-  }, { enabled: p.open !== false && !tableOpen, capture: true });
+  }, { enabled: p.open !== false && !tableOpen && !wpOpen, capture: true });
   // 节点编辑草稿按节点存：改到一半点别的节点再回来，
   // 未保存改动还在，不无声丢弃（保存成功后清该节点草稿）
   type NodeDraft = { id: string; title: string; body: string; kind: string };
@@ -1843,6 +1858,12 @@ export default function ChainConsole(p: ChainConsoleProps) {
         >Complete</button>
         <button className="chip-btn" onClick={() => setTableOpen(true)}>纵横表</button>
         <button
+          className={`chip-btn${wpOpen ? ' on' : ''}`}
+          aria-pressed={wpOpen}
+          title="基于黑板事实/意图/轨迹自动生成 WP（writeup），随生成实时更新，可编辑导出"
+          onClick={() => setWpOpen((v) => !v)}
+        >{IconDoc} WP</button>
+        <button
           className="chip-btn" title="导出本会话记忆节点快照（JSON 文件）"
           onClick={p.onExportSnapshot}
         >导出</button>
@@ -1874,6 +1895,16 @@ export default function ChainConsole(p: ChainConsoleProps) {
           </div>
         )}
       </div>
+      {wpOpen ? (
+        <div id="graphBody" className="wp-graph-body">
+          <WriteupPanel
+            sessionId={p.sessionId} title={p.sessionTitle}
+            board={p.board} nodes={p.nodes} messages={p.messages}
+            onExport={p.onExportWriteup} onNotice={p.onNotice}
+            onClose={() => setWpOpen(false)}
+          />
+        </div>
+      ) : (
       <div id="graphBody">
         <GraphCanvas
           nodes={p.nodes} selectedId={p.selectedId} sessionId={p.sessionId}
@@ -1884,7 +1915,8 @@ export default function ChainConsole(p: ChainConsoleProps) {
         />
         <div id="graphSide">
           <div id="sideTabs">
-            {([['detail', '详情'], ['hints', `提示 ${hints.length}`],
+            {([['detail', '详情'], ['narration', '过程播报'],
+              ['hints', `提示 ${hints.length}`],
               ['mistakes', `记错本 ${mistakes.length}`],
               ['log', '日志']] as const).map(([id, label]) => (
               <button
@@ -2054,6 +2086,21 @@ export default function ChainConsole(p: ChainConsoleProps) {
               />
             </div>
           )}
+          {sideTab === 'narration' && (
+            <div className="side-page on">
+              {(p.narrationEvents?.length ?? 0) > 0 ? (
+                <NarrationPanel events={p.narrationEvents ?? []}
+                  live={p.narrationLive}
+                  startedAt={p.narrationStartedAt} />
+              ) : (
+                <div className="empty">暂无过程播报<br />
+                  <span style={{ fontSize: 12 }}>
+                    发起解题/多智能体后，这里与对话进度流同步播报
+                    当前阶段、各路在做什么、已产出的事实和卡点
+                  </span></div>
+              )}
+            </div>
+          )}
           {sideTab === 'hints' && (
             <div className="side-page on">
               {hints.length === 0 && (
@@ -2144,6 +2191,7 @@ export default function ChainConsole(p: ChainConsoleProps) {
           )}
         </div>
       </div>
+      )}
     </div>
     {tableOpen && p.open !== false && (
       <NodeTableModal nodes={p.nodes} onClose={() => setTableOpen(false)} />

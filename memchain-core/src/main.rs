@@ -3957,6 +3957,28 @@ fn team_rate_limit_reply(req: &Json, body: &Json) -> Option<Json> {
     })
 }
 
+/// 队长机版本（跨版本提示）：sidecar 注入 codeVersion，
+/// 缺失回退 shellVersion，都没有回空串（旧版不猜）。
+fn team_captain_version(req: &Json) -> String {
+    ctx_str(req, "codeVersion")
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| ctx_str(req, "shellVersion"))
+        .map(|v| memchain_team::sanitize_version(&v))
+        .unwrap_or_default()
+}
+
+/// 成功 join 清错码计数（同 policy note_success 口径）。
+fn note_team_code_success(req: &Json, body: &Json) {
+    let ip = team_remote_ip(req, body);
+    if ip.is_empty() {
+        return;
+    }
+    team_code_limiter()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .note_success(&ip, memchain_storage::now_ms());
+}
+
 /// 错码（房间不存在/邀请码不对）记一次失败。
 fn note_team_code_failure(req: &Json, body: &Json) {
     let ip = team_remote_ip(req, body);
@@ -4950,8 +4972,11 @@ fn handle_team_join(req: &Json) -> Json {
                         }
                     }
                 }
+                note_team_code_success(req, &b);
                 let mut pairs = vec![
                     ("code".into(), Json::Str(code.clone())),
+                    ("captainVersion".into(),
+                        Json::Str(team_captain_version(req))),
                     ("memberId".into(), Json::Str(member_id.clone())),
                     ("members".into(), Json::Arr(out.members.into_iter().map(Json::Str).collect())),
                     ("seq".into(), Json::Num(out.seq.to_string())),
@@ -5064,6 +5089,21 @@ fn handle_team_push(req: &Json) -> Json {
         } else {
             None
         };
+        // 聊天附件合法性（第3轮）：形状过 sanitize 才算
+        // 有附件，纯附件聊天正文可空；畸形附件按无附件拒
+        let has_chat_attachment = kind == "chat"
+            && pick(req, &b, "payload")
+                .map(|p| {
+                    // core Json 与 serde_json 互转只为复用
+                    // collab 清洗真值（附件 ≤256KB，代价可控）
+                    serde_json::from_str::<serde_json::Value>(
+                        &p.to_line())
+                        .ok()
+                        .map(|v| memchain_team::collab::sanitize_chat_attachment(&v)
+                            .is_some())
+                        .unwrap_or(false)
+                })
+                .unwrap_or(false);
         if remote {
             // 被踢拉黑结构化 reason：成员机据此提示并退出
             // 房间态，不再无限重试心跳（0.4.12）
@@ -5091,23 +5131,25 @@ fn handle_team_push(req: &Json) -> Json {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .authorize_member(&code, &member, &team_token_hash(&presented));
-            if let Err(hint) = memchain_team::collab::authorize_push(
+            if let Err(hint) = memchain_team::collab::authorize_push_ex(
                 &kind,
                 true,
                 is_member,
                 &member,
                 payload_bytes,
                 text_chars,
+                has_chat_attachment,
             ) {
                 return err_status(403, hint);
             }
-        } else if let Err(hint) = memchain_team::collab::authorize_push(
+        } else if let Err(hint) = memchain_team::collab::authorize_push_ex(
             &kind,
             false,
             false,
             &member,
             payload_bytes,
             text_chars,
+            has_chat_attachment,
         ) {
             return err_status(403, hint);
         }
@@ -5129,8 +5171,10 @@ fn handle_team_push(req: &Json) -> Json {
         let max_per_minute = if remote {
             Some(match kind.as_str() {
                 "chat" => 60,
-                "profile" => 20,
-                "member-snapshot" => 12,
+                // 心跳 5 秒一轮=12/分 + 资料变化防抖，30 留余量
+                "profile" => 30,
+                // 自动快照门控 4 秒=15/分，20 留手动发布余量
+                "member-snapshot" => 20,
                 _ => 30,
             })
         } else {
@@ -5345,6 +5389,8 @@ fn handle_team_pull(req: &Json) -> Json {
             .collect();
         ok(vec![
             ("code".into(), Json::Str(code.clone())),
+            ("captainVersion".into(),
+                Json::Str(team_captain_version(req))),
             ("seq".into(), Json::Num(out.seq.to_string())),
             (
                 "members".into(),

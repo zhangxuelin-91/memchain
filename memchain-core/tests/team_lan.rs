@@ -146,11 +146,18 @@ impl Sidecar {
         let repo = repo_root();
         let app = root.join("app");
         std::fs::create_dir_all(app.join("sidecar")).unwrap();
-        std::fs::copy(
-            repo.join("sidecar/server.mjs"),
-            app.join("sidecar/server.mjs"),
-        )
-        .unwrap();
+        // sidecar 是多文件模块（server.mjs import
+        // ./super-board.mjs）：只拷 server.mjs 时 node
+        // 启动即 ERR_MODULE_NOT_FOUND，lan-address 永远
+        // 连不上（第3轮实测）。同目录 .mjs 全拷。
+        for entry in std::fs::read_dir(repo.join("sidecar")).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name();
+            if name.to_string_lossy().ends_with(".mjs") {
+                std::fs::copy(entry.path(), app.join("sidecar").join(&name))
+                    .unwrap();
+            }
+        }
         let mut cmd = Command::new("node");
         cmd.arg(app.join("sidecar/server.mjs"))
             .current_dir(&app)

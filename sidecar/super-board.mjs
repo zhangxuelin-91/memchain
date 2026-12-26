@@ -4,6 +4,8 @@
 // intent 产 fact 回板；intent 无 fact 引用拒绝、GOAL 无支撑
 // fact 引用不算达成、证伪/纠错自动淘汰矛盾 intent、Hint
 // 人注入待吸收、fact 只追加带证据、全轨迹可复盘。
+import { triageTask, orderIntents, scanFlags, verifyGoalTriple, labelMemoryHint, longReasoningWarning, memoryRelevant } from './strategy.mjs';
+export { triageTask, scanFlags, verifyGoalTriple, labelMemoryHint };
 export function estimateTokensJs(text) {
   if (!text) return 0;
   const cjk = (text.match(/[一-鿿぀-ヿ가-힯]/g) || []).length;
@@ -18,7 +20,7 @@ export function bootstrapPrompt(task, hints = []) {
   // 稳定前缀在前（方法论+协议各路各轮不变，缓存友好），
   // 任务拼尾部；职责只分诊/拆意图/纠偏（简单题一步可达
   // 才直解 GOAL，难度路由单路时不另开多路）。
-  return `${METHODOLOGY}${BOARD_PROTOCOL}\n你是超级智能体首路（bootstrap/Planner）：职责边界：你只做分诊/拆意图/纠偏，不完整解题、不长推理（防跑偏靠黑板护栏不靠主路全量思考）；先快速分诊，前几行就把已确认的关键事实逐行写 FACT 入板（其余路等你的首批事实入板后并行，别憋到最后才写），一步可达目标才直解写 GOAL，否则逐行写 INTENT[F编号]: 可并行探索的意图交给各路执行（必须引用你刚写的事实，实在无事实可引才引用 F0 题面）。${hintText}\n\n${task}`;
+  return `${METHODOLOGY}${BOARD_PROTOCOL}\n你是超级智能体首路（bootstrap/Planner）：职责边界：你只做分诊/拆意图/纠偏，不完整解题、不长推理（防跑偏靠黑板护栏不靠主路全量思考）；先快速分诊，前几行就把已确认的关键事实逐行写 FACT 入板（其余路等你的首批事实入板后并行，别憋到最后才写），一步可达目标才直解写 GOAL，否则逐行写 INTENT[F编号]: 意图[成本:低/中/高]交给各路执行（必须引用你刚写的事实，实在无事实可引才引用 F0 题面；分诊已入板，先验最便宜的假设）。${hintText}\n\n${task}`;
 }
 export function reasonPrompt(task, boardRender, hints = []) {
   const hintText = hints.length ? `\n人注入 Hint（本轮必须吸收）：\n${hints.join('\n')}` : '';
@@ -57,6 +59,9 @@ export function explorePrompt(intent, boardRender, hints = []) {
 export function makeSuperBoard(task, onChange = null) {
   const facts = [{ id: 0, text: task, source: 'origin', evidence: null }];
   const intents = [];
+  const triage = triageTask(task);
+  const flagCandidates = [];
+  const warnedLong = new Set();
   const hints = [];
   const refuted = new Set();
   const corrected = new Map();
@@ -82,6 +87,9 @@ export function makeSuperBoard(task, onChange = null) {
       absorbedBy: h.absorbedBy ?? null })),
     goal: goal ? { who: goal.who, text: goal.text, refs: [...goalRefs] } : null,
     rejected: [...rejected],
+    triage: { type: triage.type, difficulty: triage.difficulty,
+      toolchain: triage.toolchain, solving: triage.solving },
+    flagCandidates: flagCandidates.map(c => ({ ...c })),
   });
   const notify = () => {
     if (!onChange) return;
@@ -113,7 +121,9 @@ export function makeSuperBoard(task, onChange = null) {
   const factSupports = id =>
     id !== 0 && id < facts.length && !refuted.has(id) && !corrected.has(id);
   const addFact = (text, source, evidence = null) => {
-    const t = String(text).trim().slice(0, 2000);
+    // F0 题面不截断（同 Rust），其余 fact 截 2000
+    const t = facts.length === 0 ? String(text).trim()
+      : String(text).trim().slice(0, 2000);
     const dup = facts.find(f => f.id !== 0 && normKey(f.text) === normKey(t));
     if (dup) {
       stats.dupFactBlocked++;
@@ -177,6 +187,11 @@ export function makeSuperBoard(task, onChange = null) {
       log(source, 'intent-rejected', t);
       return null;
     }
+    // 拆解意图入板后分诊探针被覆盖，避免重复 recon 烧一路
+    if (source !== 'triage' && source !== 'verify')
+      for (const x of intents)
+        if (x.source === 'triage' && !x.eliminated && !x.done && !x.claimedBy)
+          eliminate(x.id, '分诊探针已被拆解意图覆盖');
     const id = intents.length;
     intents.push({ id, text: t, refs: valid, source,
       eliminated: null, claimedBy: null, heartbeat: 0, done: false, doneBy: null, fails: 0 });
@@ -201,6 +216,11 @@ export function makeSuperBoard(task, onChange = null) {
     }
     return { refs: [], body: r.replace(/^[:：]\s*/, '').trim() };
   };
+  // 分诊先行：解题类任务首批 fact/intent 入板（确定性，不等模型）
+  if (triage.solving) {
+    const fid = addFact(triage.text, 'triage', `题面信号判定，工具链 ${triage.toolchain}`);
+    addIntent(`${triage.probe}[成本:低]`, [fid], 'triage');
+  }
   const ingestLine = (line, source) => {
     // 格式容错（弱模型）：编号/引用块/加粗/全角冒号都认；
     // 但代码围栏内、引用块里的 GOAL 是示例/转述，不触发早停。
@@ -215,11 +235,25 @@ export function makeSuperBoard(task, onChange = null) {
     if ((m = l.match(/^(?:GOAL|目标达成)\s*(.*)$/i))) {
       const { refs, body } = parseBracket(m[1]);
       const support = refs.filter(factSupportsGoal);
-      if (quoted || !body || !support.length
+      if (quoted || !body || !refs.some(factSupports)
         || /示例|例子|不要当真|占位|placeholder|xxx|<[^>]*flag[^>]*>/i.test(body)) {
         rejected.push(`[${source}] GOAL 无带实测证据的支撑 fact 被拒（须 GOAL[F编号]: 结论，支撑 FACT 须有工具/复现证据，题面注释 flag 不算）：${body.slice(0, 120)}`);
         log(source, 'goal-rejected', body.slice(0, 120));
         notify(); // 提前 return 也要发帧，否则被拒节点等下一变化才上板
+        return;
+      }
+      // 证据门控未过但引用真实 fact：同样走三查拒绝+验证意图，
+      // 不让假 flag 只留一条被拒记录就没人复核
+      const existing = refs.filter(factSupports);
+      const triple = verifyGoalTriple(body,
+        (support.length ? support : existing).map(id => facts[id]), task);
+      if (!support.length && existing.length) triple.pass = false;
+      if (!triple.pass && (support.length || existing.length)) {
+        if (!triple.missing.length) triple.missing.push('来源');
+        rejected.push(`[${source}] GOAL 三查未过（缺${triple.missing.join('/')}）：${body}`);
+        log(source, 'goal-rejected', `三查缺${triple.missing.join('/')} ${body}`);
+        addIntent(`独立复现核对结论形态/来源/复现（必须跑工具/回读/复算，纯自评不采纳）：${body}[成本:低]`, support.length ? support : existing, 'verify');
+        notify();
         return;
       }
       if (!goal) {
@@ -242,6 +276,10 @@ export function makeSuperBoard(task, onChange = null) {
       const em = body.match(/^(.*?)\s*[|（(]\s*证据[:：]\s*(.+?)[）)]?\s*$/);
       if (em) { body = em[1].trim(); evidence = em[2].trim(); }
       const fid = addFact(body, source, evidence);
+      for (const c of scanFlags(`${body} ${evidence || ''}`))
+        if (!flagCandidates.some(x => x.value === c.value)) {
+          flagCandidates.push(c); log(source, 'flag-candidate', `${c.value}${c.suspect ? '（疑似诱饵）' : ''}`);
+        }
       // 纠错/证伪触发须与 F 编号相邻且非否定句，防
       // 「尚未证伪 F1」误杀事实与整片意图
       const neg = /未证伪|尚未证伪|不能证伪|未纠错|不否定|未排除|未否定/.test(body);
@@ -276,6 +314,21 @@ export function makeSuperBoard(task, onChange = null) {
     }
     notify();
   };
+  const failIntentInternal = (id, worker, withHint) => {
+    const it = intents[id];
+    if (!it || it.done || it.eliminated) return false;
+    it.fails = (it.fails || 0) + 1;
+    it.claimedBy = null;
+    log(worker, 'intent-failed', `I${id} 第 ${it.fails} 次失败`);
+    if (it.fails >= 2) {
+      eliminate(id, '调用连续失败 2 次，淘汰防反复烧调用');
+      if (withHint)
+        addHint(`教训：I${id}「${it.text.slice(0, 60)}」已失败2次淘汰，换假设勿重试同方向`, 'guard');
+      notify(); return true;
+    }
+    notify();
+    return false;
+  };
   return {
     get goal() { return goal; },
     get goalRefs() { return goalRefs; },
@@ -287,7 +340,17 @@ export function makeSuperBoard(task, onChange = null) {
     // bootstrap 首信号计数（首批 fact/intent/goal 入板即变）
     get signalCount() { return facts.length + intents.length + (goal ? 1 : 0); },
     get trace() { return trace; },
+    get triage() { return triage; },
+    get flagCandidates() { return flagCandidates; },
+    addMemoryHint(text, source = 'memory') {
+      if (!memoryRelevant(text, task)) { log('memory', 'hint-rejected', `低相关不注入：${String(text).slice(0, 60)}`); return false; }
+      addHint(labelMemoryHint(text, source), 'memory'); notify(); return true;
+    },
+    // 同方向失败2次淘汰换路（failIntent 计数 + 教训 hint）
+    noteIntentFailure(id, worker) { return failIntentInternal(id, worker, true); },
     ingest(text, source) {
+      const w = longReasoningWarning(text);
+      if (w && !warnedLong.has(source)) { warnedLong.add(source); addHint(w, 'guard'); }
       for (const line of String(text).split('\n')) ingestLine(line, source);
     },
     ingestLine,
@@ -320,7 +383,7 @@ export function makeSuperBoard(task, onChange = null) {
     logTrace(actor, action, detail, elapsedMs = 0) { log(actor, action, detail, elapsedMs); },
     claimNext(worker, leaseMs = 90000) {
       const now = Date.now();
-      for (const it of intents) {
+      for (const it of orderIntents(intents, facts)) {
         if (it.done || it.eliminated) continue;
         if (!it.claimedBy || it.claimedBy === worker
           || now - it.heartbeat > leaseMs) {
@@ -367,16 +430,7 @@ export function makeSuperBoard(task, onChange = null) {
     },
     // 意图调用失败计数：同一意图失败 2 次淘汰（毒意图
     // 不被各路轮流重认领烧光认领上限），返回是否已淘汰
-    failIntent(id, worker) {
-      const it = intents[id];
-      if (!it || it.done || it.eliminated) return false;
-      it.fails = (it.fails || 0) + 1;
-      it.claimedBy = null;
-      log(worker, 'intent-failed', `I${id} 第 ${it.fails} 次失败`);
-      if (it.fails >= 2) { eliminate(id, '调用连续失败 2 次，淘汰防反复烧调用'); notify(); return true; }
-      notify();
-      return false;
-    },
+    failIntent(id, worker) { return failIntentInternal(id, worker, false); },
     release(id, worker) {
       const it = intents[id];
       if (it && it.claimedBy === worker && !it.done) {
@@ -424,19 +478,35 @@ export function makeSuperBoard(task, onChange = null) {
     // 同口径）：事实全量、存活意图全列、淘汰/完成折叠一行
     // id、已吸收 hint 与被拒行不进提示；reason/合并读 render。
     renderCompact() {
+      // 与 Rust render_compact 同口径封顶（阶段剖析砍臃肿）：
+      // 证据截 180 字、F0 超 2400 字带头尾、旧事实折叠 80 字
+      const referenced = new Set(intents
+        .filter(i => !i.eliminated && !i.done).flatMap(i => i.refs));
+      const recentFrom = Math.max(0, facts.length - 16);
+      const cap = (t, n) => t.length <= n ? t : t.slice(0, n) + '…';
       let s = '【黑板 fact-intent】\n事实（F0 为总任务题面；不可变，只追加）：\n';
+      // 关键事实钉住：事实多时折叠中段无证据 fact，分诊/带证据/最近6条永留
+      const pinned = new Set([0, 1, ...facts.filter(f => f.evidence).map(f => f.id),
+        ...facts.slice(-6).map(f => f.id)]);
+      const fold = facts.length > 12;
+      let folded = 0;
       for (const f of facts) {
+        if (fold && !pinned.has(f.id)) { folded++; continue; }
         const mark = refuted.has(f.id) ? '（已证伪）'
           : corrected.has(f.id) ? `（已被 F${corrected.get(f.id)} 纠错）` : '';
-        // 紧凑版证据截 180 字：工具原文长证据每路每轮重复
-        // 进提示是浪费，全文在 render 全图/轨迹里可查
-        const evRaw = f.evidence && f.evidence.length > 180
-          ? f.evidence.slice(0, 180) + '…' : f.evidence;
-        const ev = evRaw ? ` | 证据：${evRaw}`
+        const ev = f.evidence ? ` | 证据：${cap(f.evidence, 180)}`
           : f.id === 0 ? '' : '（缺证据）';
-        s += `F${f.id} [${f.source}] ${f.text}${mark}${ev}\n`;
+        let text = f.text;
+        if (f.id === 0 && text.length > 2400)
+          text = text.slice(0, 1600) + '\n…（F0 中段注入块已折叠，全文见 bootstrap）…\n' + text.slice(-800);
+        else if (facts.length > 24 && f.id !== 0 && f.id < recentFrom && !referenced.has(f.id))
+          text = cap(text, 80);
+        s += `F${f.id} [${f.source}] ${text}${mark}${ev}\n`;
       }
-      s += '存活意图（引用事实，并行探索）：\n';
+      if (folded) s += `（中段无证据事实折叠 ${folded} 条，钉住分诊/带证据/最近事实防忘上下文）\n`;
+      if (flagCandidates.length)
+        s += `flag候选（扫描工具/事实输出）：${flagCandidates.map(c => c.value + (c.suspect ? '（疑似诱饵）' : '')).join('、')}\n`;
+      s += '存活意图（按验证成本排序认领）：\n';
       for (const it of intents) {
         if (it.eliminated || it.done) continue;
         const refs = it.refs.map(r => `F${r}`).join(',');

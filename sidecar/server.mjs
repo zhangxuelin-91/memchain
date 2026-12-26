@@ -12,6 +12,8 @@
 // 与环境变量里，core 按需读取，sidecar 不接触、不回显。
 import { createServer } from 'node:http';
 import { bootstrapPrompt, estimateTokensJs, explorePrompt, makeSuperBoard, reasonPrompt } from './super-board.mjs';
+import { createNarrator } from './narration.mjs';
+import { isDegraded, runWithFailover, sanitizeLaneState } from './failover.mjs';
 import { classifyDifficulty, planLanes, escalateAfterBootstrap, makeLaneTracker, summaryPrompt, earlyStopSaved, laneSpecialty, specialtyScore, verifyPrompt } from './efficiency.mjs';
 import { readFile, mkdir } from 'node:fs/promises';
 import { existsSync, statSync, readFileSync, writeFileSync, renameSync } from 'node:fs';
@@ -151,7 +153,7 @@ const dataDir = resolve(dunce(process.env.MEMCHAIN_DATA_DIR) || join(here, '..',
 const dbPath = join(dataDir, 'memchain.db');
 const credPath = join(dataDir, 'credentials.json');
 const port = +(process.env.MEMCHAIN_PORT || 17890);
-const VERSION = '0.5.7';
+const VERSION = '0.5.8';
 // 默认工作区：壳传 MEMCHAIN_WORKSPACE=AppData/workspace 并预创建；
 // 无壳直跑时回退应用根 workspace。目录建不出来（被同名文件占、权限、
 // 只读安装目录）时退到数据目录下 workspace 再退用户目录，宁可换个
@@ -1797,7 +1799,24 @@ async function superMultiCompute(b, onEvent = () => {}, signal) {
   const lanePlan = planLanes(allSlots.length, difficulty,
     { force: b.forceLanes === true });
   let slots = allSlots.slice(0, lanePlan.lanes);
-  const labels = allSlots.map(superLaneLabel);
+  const baseLabels = allSlots.map(superLaneLabel);
+  const labels = [...baseLabels];
+  // 模型替补：chains[i]=第 i 路替补 slot 顺序（主选即
+  // allSlots[i]，与难度路由/escalate 扩路同索引不串位），
+  // failover={states:[每路状态],health:{slot:健康账}} 前端
+  // 持久化回传。队友路无本地替补配置时链长 1，掉线明示
+  // 失败不假装；路数不设三槽上限（allSlots 上限 12 不变）。
+  const foChains = allSlots.map((slot, i) => [slot,
+    ...(Array.isArray(b.chains?.[i]) ? b.chains[i] : [])
+      .map(x => String(x || '').trim())
+      .filter(x => x && x !== slot && !x.startsWith('team-super / '))]);
+  const foHealth = (b.failover?.health && typeof b.failover.health === 'object'
+    && !Array.isArray(b.failover.health)) ? b.failover.health : {};
+  const foStates = foChains.map((chain, i) =>
+    sanitizeLaneState(b.failover?.states?.[i], chain));
+  const foActual = allSlots.map((slot, i) => foStates[i].active || slot);
+  const foLabel = i => foActual[i] === allSlots[i] ? baseLabels[i]
+    : `${superLaneLabel(foActual[i])}（替补中${isDegraded(allSlots[i], foActual[i]) ? '·降级' : ''}）`;
   const laneTracker = makeLaneTracker({
     barrenRounds: Math.max(1, Math.trunc(Number(b.laneBarrenRounds)) || 2),
     barrenTimeoutMs: Math.max(0, Math.trunc(Number(b.laneBarrenTimeoutMs)) || 240000),
@@ -1819,6 +1838,8 @@ async function superMultiCompute(b, onEvent = () => {}, signal) {
   // 节点实时进右栏/Alt 全屏，不再等整轮结束拼 steps 才可见。
   // fact/intent 增长同时唤醒空闲路立即领新意图。
   let lastBoardSignal = 1;
+  // board 全量快照帧同时喂前端控制台（onBoard）与路由层叙述
+  // 引擎（narration.mjs 按快照去重/滤 F0），不再另发增量帧
   const board = makeSuperBoard(task, snap => {
     onEvent({ event: 'progress', kind: 'board', agent: '黑板', text: '', board: snap });
     const sig = snap.facts.length + snap.intents.length;
@@ -1827,6 +1848,11 @@ async function superMultiCompute(b, onEvent = () => {}, signal) {
   // 人注入 Hint：请求 hints 数组 + 任务文本 HINT: 行，待吸收
   for (const h of (Array.isArray(b.hints) ? b.hints : []))
     board.addHint(String(h || ''), 'human');
+  // 记忆复用同类题：召回经验进 hint 并标注来源防误套
+  for (const h of (Array.isArray(b.memoryHints) ? b.memoryHints : []))
+    board.addMemoryHint(String(h || ''), 'memory');
+  onEvent({ event: 'progress', kind: 'triage',
+    text: `分诊：${board.triage.type}/${board.triage.difficulty} 工具链 ${board.triage.toolchain}` });
   for (const line of task.split('\n')) {
     const l = line.trim();
     if (/^hint:/i.test(l) || l.startsWith('提示：')) board.ingest(l, 'human');
@@ -1878,7 +1904,7 @@ async function superMultiCompute(b, onEvent = () => {}, signal) {
     if (!force && now - m.lastEmit < 200) return;
     m.lastEmit = now;
     onEvent({ event: 'progress', kind: 'lane-rate', agent: `路${i + 1}`,
-      model: labels[i], phase: m.phase,
+      model: foLabel(i), phase: m.phase,
       tokens: m.base + (m.callReal ?? m.callEst), estimated: m.callReal === null && m.baseEstimated,
       reasoningTokens: m.reasoning, toolMs: m.toolMs, modelMs: m.modelMs,
       done, failed, text: `路${i + 1} 速率` });
@@ -1917,7 +1943,7 @@ async function superMultiCompute(b, onEvent = () => {}, signal) {
     const t0 = Date.now();
     meters[i].promptEst += estimateTokensJs(prompt);
     const factsBefore = board.facts.filter(f => f.source === `路${i + 1}`).length;
-    const label = `路${i + 1} ${labels[i]}`;
+    let label = `路${i + 1} ${labels[i]}`;
     onEvent({ event: 'progress', kind: 'lane-start', agent: label,
       text: `${label} 开始${phase}` });
     if (phase === 'bootstrap' || phase.startsWith('reason重规划'))
@@ -1928,8 +1954,12 @@ async function superMultiCompute(b, onEvent = () => {}, signal) {
       agent: label,
       text: `${label} 执行中 · 已 ${Math.round((Date.now() - t0) / 1000)}s` }), 15000);
     let lineBuf = '';
+    let produced = false;
     try {
-      const text = await superSlotCall(slots[i], prompt, b, laneSignal(i),
+      const attempt = async slot => {
+        lineBuf = ''; produced = false;
+        const toolEv = laneToolEvent(i, label);
+        return superSlotCall(slot, prompt, b, laneSignal(i),
         (delta, usage, reasoningOnly) => {
           const isPlanning = phase === 'bootstrap'
             || phase.startsWith('reason重规划');
@@ -1943,6 +1973,7 @@ async function superMultiCompute(b, onEvent = () => {}, signal) {
             return;
           }
           if (delta) {
+            produced = true;
             const dn = estimateTokensJs(delta);
             meters[i].callEst += dn;
             if (isPlanning) planningTokens += dn;
@@ -1994,7 +2025,31 @@ async function superMultiCompute(b, onEvent = () => {}, signal) {
             laneCtl[i].abort();
           }
           emitRate(i);
-        }, i, laneToolEvent(i, label));
+        }, i, ev => {
+          // 工具已执行后失败不切换，避免副作用重跑
+          if (ev?.event === 'tool') produced = true;
+          toolEv(ev);
+        }).catch(e => {
+          // 已出正文（事实可能已入黑板）不切换，避免拼接/重复入板
+          if (produced) e.partial = true;
+          if (signal?.aborted || laneCtl[i].signal.aborted) e.reason = 'aborted';
+          throw e;
+        });
+      };
+      const { text, slot: usedSlot } = await runWithFailover({
+        chain: foChains[i], state: foStates[i], health: foHealth,
+        call: attempt,
+        onEvent: ev => {
+          if (ev.slot) foActual[i] = foStates[i].active;
+          labels[i] = foLabel(i);
+          label = `路${i + 1} ${labels[i]}`;
+          onEvent({ event: 'progress', kind: ev.kind,
+            agent: label,
+            text: `路${i + 1} ${ev.text}` });
+          emitRate(i, false, false, true);
+        },
+      });
+      foActual[i] = usedSlot; labels[i] = foLabel(i); label = `路${i + 1} ${labels[i]}`;
       // 流式逐行已入板、尾行在此补入；不再整段重 ingest
       // （旧写法被拒行/轨迹双份，渲染进提示白烧 token）
       if (lineBuf) board.ingestLine(lineBuf, `路${i + 1}`);
@@ -2014,7 +2069,11 @@ async function superMultiCompute(b, onEvent = () => {}, signal) {
       if (tr.pruned) onEvent({ event: 'progress', kind: 'lane-pruned',
         agent: label, text: `${label} 弱路摘除：${tr.reason}，后续意图释放给其他路` });
       emitRate(i, false, false, true);
+      const selfSummary = String(text || '').split('\n')
+        .map(x => x.trim())
+        .find(x => x && !/^(FACT:|INTENT|GOAL|HINT:|ELIMINATE|REFUTE|事实[:：]|意图|目标达成)/i.test(x));
       onEvent({ event: 'progress', kind: 'lane-done', agent: label,
+        ...(selfSummary ? { summary: selfSummary.slice(0, 80) } : {}),
         text: `${label} 完成（${Math.round((Date.now() - t0) / 1000)}s）` });
       return text;
     } catch (e) {
@@ -2233,6 +2292,9 @@ async function superMultiCompute(b, onEvent = () => {}, signal) {
           continue;
         }
         claims++;
+        onEvent({ event: 'progress', kind: 'claim',
+          agent: `路${i + 1} ${labels[i]}`, intent: it.text,
+          text: `路${i + 1} 认领方向：${it.text}` });
         const hb = setInterval(() => board.heartbeat(it.id, `路${i + 1}`), 15000);
         try {
           const laneT0 = Date.now();
@@ -2245,7 +2307,7 @@ async function superMultiCompute(b, onEvent = () => {}, signal) {
           board.complete(it.id, `路${i + 1}`);
           out.push({ agent: steps[i].agent, phase: `跟进 I${it.id}`, text });
         } catch (e) {
-          const dead = board.failIntent(it.id, `路${i + 1}`);
+          const dead = board.noteIntentFailure(it.id, `路${i + 1}`); // 同方向失败2次淘汰换路
           out.push({ agent: steps[i].agent, phase: `跟进 I${it.id}`,
             text: `（本意图调用失败，${dead ? '已失败2次淘汰' : '已释放认领供其他路补做'}：${scrubVerbatimText(e.message)}）` });
           break;
@@ -2301,10 +2363,17 @@ async function superMultiCompute(b, onEvent = () => {}, signal) {
             agent: i < settled.length ? `路${i + 1} ${labels[i]}` : x.agent,
             text: trimStep(x.text) })));
         meters[sl].promptEst += estimateTokensJs(sumPrompt);
-        final = await superSlotCall(slots[sl], sumPrompt,
+        let sumProduced = false;
+        const sumResult = await runWithFailover({
+          chain: foChains[sl], state: foStates[sl], health: foHealth,
+          call: slot => {
+            sumProduced = false;
+            const toolEv = laneToolEvent(sl, `路${sl + 1} ${labels[sl]} 汇总`);
+            return superSlotCall(slot, sumPrompt,
           b, signal,
           (delta, usage, reasoningOnly) => {
             if (delta) {
+              if (!reasoningOnly) sumProduced = true;
               const n = estimateTokensJs(delta);
               meters[sl].base += n;
               meters[sl].baseEstimated = true;
@@ -2320,7 +2389,26 @@ async function superMultiCompute(b, onEvent = () => {}, signal) {
             }
             emitRate(sl);
           }, null,
-          laneToolEvent(sl, `路${sl + 1} ${labels[sl]} 汇总`));
+          ev => {
+            if (ev?.event === 'tool') sumProduced = true;
+            toolEv(ev);
+          }).catch(e => {
+            if (sumProduced) e.partial = true;
+            if (signal?.aborted) e.reason = 'aborted';
+            throw e;
+          });
+          },
+          onEvent: ev => {
+            if (ev.slot) foActual[sl] = foStates[sl].active;
+            labels[sl] = foLabel(sl);
+            onEvent({ event: 'progress', kind: ev.kind,
+              agent: `路${sl + 1} ${labels[sl]}`,
+              text: `路${sl + 1} 汇总 ${ev.text}` });
+            emitRate(sl, false, false, true);
+          },
+        });
+        final = sumResult.text;
+        foActual[sl] = sumResult.slot; labels[sl] = foLabel(sl);
         meters[sl].modelMs += Date.now() - sumT0;
         emitRate(sl, false, false, true);
       } catch (e) {
@@ -2369,7 +2457,9 @@ async function superMultiCompute(b, onEvent = () => {}, signal) {
   onEvent({ event: 'progress', kind: 'multi-done', text: '各路完成，主智能体已汇总' });
   // 终局统一标 done（带各路最终失败标记），速率表定格
   slots.forEach((_, i) => emitRate(i, true, !!meters[i].failed, true));
-  return { ok: true, mode: 'super', steps, final, efficiency };
+  // 替补状态/健康账回传前端持久化（下一轮粘性走替补、恢复滞回换回）
+  return { ok: true, mode: 'super', steps, final, efficiency,
+    failover: { states: foStates, health: foHealth, actual: foActual } };
 }
 // [model-relay:end]
 
@@ -2712,6 +2802,7 @@ function cachedTeamPull(code, since) {
     // code 是当前房间码：凭旧码长轮询缓存直回也带新码，
     // 成员据此更新本地记录（同 core pull 响应口径）
     ok: true, code: c.code || code, seq: c.seq, members: c.members,
+    captainVersion: c.captainVersion || undefined,
     banned: Array.isArray(c.banned) ? c.banned : [],
     events, truncated: false,
   };
@@ -2776,6 +2867,8 @@ async function teamLongPull(req, res, payload) {
         c = { seq: 0, members: [], banned: [], events: [] };
       c.seq = Math.max(c.seq, out.seq);
       if (typeof out.code === 'string' && out.code) c.code = out.code;
+      if (typeof out.captainVersion === 'string' && out.captainVersion)
+        c.captainVersion = out.captainVersion;
       if (Array.isArray(out.members)) c.members = out.members;
       if (Array.isArray(out.banned)) c.banned = out.banned;
       setTeamCache(code, c);
@@ -3083,19 +3176,31 @@ const server = createServer({ maxHeaderSize: 65536 }, async (req, res) => {
       res.once('close', () => { if (!res.writableEnded) clientCtl.abort(); });
       const sse = o => { if (!res.writableEnded && !res.destroyed) res.write('data: ' + JSON.stringify(o) + '\n\n'); };
       sse({ memchain_event: { event: 'progress', kind: 'multi-start', text: '多智能体已启动，各路并行执行中' } });
+      // 过程播报同源：所有进度/工具/黑板帧先过本地叙述引擎，
+      // 播报帧与原始帧同流发出；对话进度流与控制台读同一播报源
+      const narrator = createNarrator({
+        lanes: (Array.isArray(mb.slots) ? mb.slots : [])
+          .map((slot, i) => `路${i + 1} ${superLaneLabel(String(slot))}`),
+      });
+      const narrate = (ev) => {
+        const frame = narrator.push(ev);
+        if (frame) sse({ memchain_event: frame });
+      };
+      narrate({ event: 'progress', kind: 'multi-start', text: '多智能体已启动' });
       try {
         let out;
         if (Array.isArray(mb.slots) && mb.slots.some(x => String(x).startsWith('team-super / '))) {
-          out = await superMultiCompute(mb, ev => sse({ memchain_event: ev }), clientCtl.signal);
+          out = await superMultiCompute(mb, ev => { sse({ memchain_event: ev }); narrate(ev); }, clientCtl.signal);
         } else {
           // 商讨超时随设定时长放宽（默认 30 分钟 + 5 分钟
           // 裁决余量），不被固定 35 分钟掐掉长商讨
           const mins = Math.min(120, Math.max(1, Math.trunc(+mb.durationMin) || 30));
           const r = await callCore({ body: mb, op: 'multi.send', dbPath, credPath, dataDir, appRoot, workspace: workspaceRoot, codeVersion: VERSION, nodePath: process.execPath }, mins * 60000 + 300000,
-            ev => { if (ev.event === 'progress' || ev.event === 'tool') sse({ memchain_event: ev }); }, pickMultiChannel(), { idleMs: 1800000, queueTimeoutMs: 60000, signal: clientCtl.signal });
+            ev => { if (ev.event === 'progress' || ev.event === 'tool') { sse({ memchain_event: ev }); narrate(ev); } }, pickMultiChannel(), { idleMs: 1800000, queueTimeoutMs: 60000, signal: clientCtl.signal });
           out = r && r.body ? r.body : r;
           if (!r.ok || (out && out.ok === false)) throw new Error(scrubVerbatimText((out && out.hint) || r.hint || r.error || '多智能体调用失败'));
         }
+        narrate({ event: 'progress', kind: 'multi-done', text: '各路完成，主智能体已汇总' });
         sse({ multi_result: out });
       } catch (e) {
         if (!clientCtl.signal.aborted) sse({ error: { message: scrubVerbatimText(e.message) } });
@@ -3130,6 +3235,13 @@ const server = createServer({ maxHeaderSize: 65536 }, async (req, res) => {
       };
       const sse = obj => { ensureSse();
         if (!res.writableEnded && !res.destroyed) res.write('data: ' + JSON.stringify(obj) + '\n\n'); };
+      // 单路过程播报：与多路同一叙述引擎（主路一栏），工具/进度
+      // 帧生成人话阶段播报，对话与控制台同源回看
+      const chatNarrator = createNarrator({ lanes: ['主路'] });
+      const narrateChat = (ev) => {
+        const frame = chatNarrator.push(ev);
+        if (frame) sse({ memchain_event: frame });
+      };
       try {
         const r = await callCore({ body: b, op: 'chat.send', dbPath, credPath, dataDir, appRoot,
           workspace: workspaceRoot, codeVersion: VERSION, nodePath: process.execPath,
@@ -3143,8 +3255,9 @@ const server = createServer({ maxHeaderSize: 65536 }, async (req, res) => {
             if (ev.event === 'usage' && ev.usage)
               sse({ choices: [], usage: ev.usage });
             // 0.4.98 思索进度/工具事件透传，前端实时流程面板
-            if (ev.event === 'progress' || ev.event === 'tool')
-              sse({ memchain_event: ev }); },
+            if (ev.event === 'progress' || ev.event === 'tool') {
+              sse({ memchain_event: ev }); narrateChat(ev);
+            } },
           // 生成中其他对话可发：chat 按会话哈希分 4 条 core
           // 通道并行（同会话保序、异会话不排队），不再全挤
           // main 单通道串行；无会话 id 时走 chat 池挑最闲。

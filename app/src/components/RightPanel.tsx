@@ -8,6 +8,9 @@ import {
   RIGHT_TABS, type MemoryNode, type Message, type ModelOption, type RightTab,
 } from '../lib/types';
 import { MemoryTree, SemanticEditBox } from './ChainConsole';
+import WriteupPanel from './WriteupPanel';
+import { IconDoc } from './icons';
+import type { BoardSnapshot } from '../lib/api';
 import { FilesPane, TrajectoryPane } from './RightPanes';
 import type { FavoriteItem } from '../lib/messageTools';
 
@@ -35,6 +38,12 @@ export interface RightPanelProps {
   onOpenFavorite?: (fav: FavoriteItem) => void;
   onQuoteFavorite?: (fav: FavoriteItem) => void;
   onRemoveFavorite?: (fav: FavoriteItem) => void;
+  /** WP 生成：会话标题 + 最新黑板快照 + 导出落盘 */
+  sessionTitle?: string;
+  board?: BoardSnapshot | null;
+  onExportWriteup?: (filename: string, markdown: string) =>
+    Promise<string | null>;
+  onNotice?: (text: string) => void;
 }
 
 export default function RightPanel(p: RightPanelProps) {
@@ -75,6 +84,7 @@ export default function RightPanel(p: RightPanelProps) {
     40 + highShare * 40 + Math.min(20, weekNodes.length * 2)
     - mistakeCount * 3)));
   const [copied, setCopied] = useState(false);
+  const [wpOpen, setWpOpen] = useState(false);
   // 待办提取（创意功能 0.4.61）：从本对话消息与记忆节点里
   // 抽含待办信号的句子，去重封顶 12 条；勾选仅本机本次
   // 会话状态，复制为清单文本可粘贴到任何地方。
@@ -127,7 +137,22 @@ export default function RightPanel(p: RightPanelProps) {
       {visited.has('memory') && (
         <div id="tabMemory" className="right-page right-page-flex" hidden={p.tab !== 'memory'}>
           <div className="right-scroll">
-          <h3>链式记忆控制台 <span className="live"><i />实时</span></h3>
+          <h3>链式记忆控制台 <span className="live"><i />实时</span>
+            <button
+              type="button" className={`chip-btn wp-entry${wpOpen ? ' on' : ''}`}
+              aria-pressed={wpOpen}
+              title="基于黑板事实/意图/轨迹自动生成 WP（writeup），随生成实时更新，可编辑导出"
+              onClick={() => setWpOpen((v) => !v)}
+            >{IconDoc} WP</button>
+          </h3>
+          {wpOpen && (
+            <WriteupPanel
+              sessionId={p.activeId} title={p.sessionTitle}
+              board={p.board} nodes={p.nodes} messages={msgs}
+              onExport={p.onExportWriteup} onNotice={p.onNotice}
+              onClose={() => setWpOpen(false)}
+            />
+          )}
           <div className="stats" style={{ marginTop: 16 }}>
             <div className="stat"><b>{p.nodes.length}</b><span>记忆节点</span></div>
             <div className="stat stat-layers">

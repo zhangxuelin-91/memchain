@@ -18,26 +18,26 @@ const b = makeSuperBoard('解题拿 flag');
 // 1 bootstrap 首路直解写关键事实入板
 b.ingest('FACT: 入口在 chall.py 变换函数 | 证据：grep 命中 def transform 第3行', 'bootstrap');
 check('bootstrap 关键 fact 入板带证据',
-  b.facts.length === 2 && b.facts[1].evidence.includes('grep'));
+  b.facts.length === 3 && b.facts[1].source === 'triage' && b.facts[2].evidence.includes('grep'));
 // 2 reason 读全图提带引用 intent；无引用拒绝
 const rp = reasonPrompt('解题拿 flag', b.render(), []);
 check('reason 提示读全图+方法论骨架',
   rp.includes('F1') && rp.includes('分诊') && rp.includes('防投毒'));
-b.ingest('INTENT[F1]: 还原变换求逆\nINTENT: 无引用乱试', 'reason');
-check('无引用 intent 被拒', b.intents.length === 1
+b.ingest('INTENT[F2]: 还原变换求逆\nINTENT: 无引用乱试', 'reason');
+check('无引用 intent 被拒', b.intents.length === 2 && !!b.intents[0].eliminated
   && b.rejected.some(r => r.includes('无 fact 引用')));
-check('带引用 intent 入板', b.intents[0].refs.join() === '1');
+check('带引用 intent 入板', b.intents[1].refs.join() === '2');
 // 3 explore 认领 intent 产新 fact 带证据回板
 const it = b.claimNext('explore1');
-check('explore 认领 intent', it?.id === 0);
+check('explore 认领 intent', it?.id === 1);
 check('双认领被拒', b.claimNext('explore2') === null);
 b.ingest('FACT: 变换是逐字节异或 0x5a | 证据：本地往返验证一致', 'explore1');
-b.complete(0, 'explore1');
-check('explore 新 fact 回板', b.facts.length === 3);
+b.complete(1, 'explore1');
+check('explore 新 fact 回板', b.facts.length === 4);
 // 4 矛盾意图淘汰：支撑 fact 证伪 → 自动淘汰不再认领
-b.ingest('INTENT[F2]: 按异或 0x5a 直接解 flag', 'reason');
-b.ingest('REFUTE F2: 远端校验不通过，0x5a 是诱饵', 'explore2');
-check('矛盾 intent 自动淘汰', !!b.intents[1].eliminated);
+b.ingest('INTENT[F3]: 按异或 0x5a 直接解 flag', 'reason');
+b.ingest('REFUTE F3: 远端校验不通过，0x5a 是诱饵', 'explore2');
+check('矛盾 intent 自动淘汰', !!b.intents[2].eliminated);
 check('淘汰后不可认领', b.claimNext('explore3') === null);
 // 5 Hint 人注入下一轮吸收
 b.addHint('看看常量表第二组', 'human');
@@ -51,7 +51,7 @@ b.ingest('GOAL: flag{guess}', 'explore1');
 check('无支撑 GOAL 被拒', b.goal === null);
 b.ingest('GOAL[F0]: flag{guess}', 'explore1');
 check('只引 origin 不算支撑', b.goal === null);
-b.ingest('FACT: 真变换是异或 0x3c | 证据：远端校验 correct', 'explore2');
+b.ingest('FACT: 真变换是异或 0x3c | 证据：远端校验 correct，独立复现一致', 'explore2');
 const support = b.facts.length - 1;
 b.ingest(`GOAL[F${support}]: flag{real}`, 'explore2');
 check('引用支撑 fact 达成', b.goal?.text === 'flag{real}'

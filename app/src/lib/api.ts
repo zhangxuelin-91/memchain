@@ -387,8 +387,12 @@ export function encodeTraceMeta(
     const slim = {
       startedAt: trace.startedAt,
       endedAt: trace.endedAt ?? Date.now(),
-      events: trace.events.slice(-80).map((e) => ({
+      // 历史播报文本逐条保留（时间线回看）；结构化快照只留
+      // 最新一条，meta 不无限膨胀，刷新后仍能渲染当前播报
+      events: trace.events.slice(-80).map((e, i, arr) => ({
         kind: e.kind, at: e.at, text: e.text.slice(0, 400),
+        ...(e.narration && i === arr.map((x) => !!x.narration).lastIndexOf(true)
+          ? { narration: e.narration } : {}),
       })),
     };
     return meta + TRACE_MARK + JSON.stringify(slim);
@@ -780,8 +784,9 @@ function deltaText(v: unknown): string {
 }
 
 export interface ChatTraceEvent {
-  kind: 'thinking' | 'tool-start' | 'tool-done' | 'tool-error' | 'reasoning' | 'info';
+  kind: 'thinking' | 'tool-start' | 'tool-done' | 'tool-error' | 'reasoning' | 'info' | 'narration';
   text: string; at: number;
+  narration?: import('./narration').NarrationSnapshot;
 }
 export function createChatSseParser(
   onDelta: (delta: string, full: string) => void,
@@ -820,7 +825,13 @@ export function createChatSseParser(
     const me = j.memchain_event as Record<string, unknown> | undefined;
     if (me && onEvent) {
       const now = Date.now();
-      if (me.event === 'progress') {
+      if (me.event === 'progress' && me.kind === 'narration') {
+        // 过程播报帧：人话阶段叙述+结构化快照，进 trace 同源渲染
+        onEvent({ kind: 'narration', text: String(me.text ?? ''), at: now,
+          narration: me.narration as ChatTraceEvent['narration'] });
+      } else if (me.event === 'progress' && me.kind === 'board') {
+        // 黑板原始增量帧只喂叙述引擎，播报帧随后到，不重复进 trace
+      } else if (me.event === 'progress') {
         onEvent({ kind: 'thinking', text: String(me.text ?? '思索中'), at: now });
       } else if (me.event === 'tool') {
         const name = String(me.name ?? '工具');
@@ -1963,6 +1974,9 @@ export interface TeamPull {
   /** 被队长移出名单（队长 unban 入口；旧核心/缓存直回
    * 可能缺席，缺席时界面沿用上次名单不清空） */
   banned?: string[];
+  /** 队长机版本（第3轮 pull/join 下发；旧核心缺席，
+   * 跨版本提示据此） */
+  captainVersion?: string;
   events: TeamEvent[];
   /** since 之前的事件已被裁剪/序号重置：须全量重同步 */
   truncated?: boolean;
@@ -1982,6 +1996,7 @@ export async function teamPull(
     seq: num(d.seq), members: (d.members ?? []).map(str),
     code: d.code ? normalizeTeamCode(str(d.code)) : undefined,
     banned: Array.isArray(d.banned) ? d.banned.map(str) : undefined,
+    captainVersion: str(d.captainVersion) || undefined,
     events: d.events ?? [], truncated: !!d.truncated,
   };
 }
@@ -2003,6 +2018,7 @@ export async function teamSyncFrom(args: {
     seq: num(d.seq), members: (d.members ?? []).map(str),
     code: d.code ? normalizeTeamCode(str(d.code)) : undefined,
     banned: Array.isArray(d.banned) ? d.banned.map(str) : undefined,
+    captainVersion: str(d.captainVersion) || undefined,
     events: d.events ?? [], truncated: !!d.truncated,
   };
 }
@@ -2013,6 +2029,12 @@ export interface MultiResult {
   mode: string;
   steps: { agent: string; phase: string; text: string }[];
   final: string;
+  /** 模型替补账本回传（每路状态/健康/实际模型），前端持久化 */
+  failover?: {
+    states: unknown[];
+    health: Record<string, unknown>;
+    actual: (string | null)[];
+  };
 }
 /** 黑板结构化快照（sidecar super-board / Rust board 事件同口径；
  * seq 单调递增，0=渲染文本解析的兜底快照无序号） */
@@ -2133,7 +2155,11 @@ export async function runMulti(args: {
   domains?: string[];
   /** 推理等级五档：主/副每一路都带，与普通对话同口径 */
   effort?: 'minimal' | 'low' | 'medium' | 'high' | 'xhigh';
-  onEvent?: (text: string, kind?: string, agent?: string) => void;
+  /** 每路替补链（与 slots 对齐，只含替补顺序）+ 替补状态/健康账 */
+  chains?: string[][];
+  failover?: { states: unknown[]; health: Record<string, unknown> };
+  onEvent?: (text: string, kind?: string, agent?: string,
+    narration?: import('./narration').NarrationSnapshot) => void;
   /** 黑板快照实时回调（kind=board，不进 trace 文本流） */
   onBoard?: (board: BoardSnapshot) => void;
 }): Promise<MultiResult> {
@@ -2152,7 +2178,7 @@ export async function runMulti(args: {
       const lanePrev = new Map<string, number>();
       const r = await fetch('/api/multi', { method: 'POST', signal: args.signal,
         headers: headers({ method: 'POST' }),
-        body: JSON.stringify({ slots, task: args.task, durationMin, mode: args.mode ?? 'auto', ...(args.hints?.length ? { hints: args.hints } : {}), ...(args.tokenBudget !== undefined ? { tokenBudget: args.tokenBudget } : {}), ...(args.effort ? { effort: args.effort } : {}), ...(args.domains?.length ? { domains: args.domains } : {}), ...(args.role ? { role: args.role } : {}), ...(args.sessionId ? { sessionId: args.sessionId } : {}) }) });
+        body: JSON.stringify({ slots, task: args.task, durationMin, mode: args.mode ?? 'auto', ...(args.chains ? { chains: args.chains } : {}), ...(args.failover ? { failover: args.failover } : {}), ...(args.hints?.length ? { hints: args.hints } : {}), ...(args.tokenBudget !== undefined ? { tokenBudget: args.tokenBudget } : {}), ...(args.effort ? { effort: args.effort } : {}), ...(args.domains?.length ? { domains: args.domains } : {}), ...(args.role ? { role: args.role } : {}), ...(args.sessionId ? { sessionId: args.sessionId } : {}) }) });
       if (!r.ok || !r.body) {
         // 409 去重等 JSON 错误带 hint 人话，不吞成状态码
         let hint = '';
@@ -2191,14 +2217,15 @@ export async function runMulti(args: {
               const prev = lanePrev.get(lane) ?? 0;
               if (tokens > prev) reportTokens(tokens - prev);
               lanePrev.set(lane, Math.max(prev, tokens));
-            } else if (j.memchain_event?.text) args.onEvent?.(String(j.memchain_event.text), String(j.memchain_event.kind ?? 'info'), String(j.memchain_event.agent ?? ''));
+            } else if (j.memchain_event?.text) args.onEvent?.(String(j.memchain_event.text), String(j.memchain_event.kind ?? 'info'), String(j.memchain_event.agent ?? ''), j.memchain_event.narration);
             if (j.multi_result) result = j.multi_result;
             if (j.error?.message) throw new ApiError(String(j.error.message), 0);
           } catch (e) { if (e instanceof ApiError) throw e; }
         } }
       if (!result) throw new ApiError('多智能体没有返回结果（连接中断）', 0);
       const d = result as MultiResult;
-      return { mode: str(d.mode), steps: d.steps ?? [], final: str(d.final) };
+      return { mode: str(d.mode), steps: d.steps ?? [], final: str(d.final),
+        ...(d.failover ? { failover: d.failover } : {}) };
   };
   // 带停止信号时不去重：停掉后同任务重发必须真重跑
   try { return await run(); } catch (e) {
@@ -2605,6 +2632,7 @@ export async function teamMirror(args: {
     seq: num(d.seq), members: (d.members ?? []).map(str),
     code: d.code ? normalizeTeamCode(str(d.code)) : undefined,
     banned: Array.isArray(d.banned) ? d.banned.map(str) : undefined,
+    captainVersion: str(d.captainVersion) || undefined,
     events: d.events ?? [], truncated: !!d.truncated,
   };
 }

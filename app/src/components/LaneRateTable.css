@@ -12,3 +12,4 @@
 .lane-rate-name{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--text)}
 .lane-rate-model{opacity:.65}
 .lane-rate-num{flex:none;text-align:right}
+.lane-rate-model.sub{opacity:1;font-weight:600}
