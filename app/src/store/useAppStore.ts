@@ -645,7 +645,7 @@ export const useAppStore = create<AppState>()((set, get) => {
     settingsSection: 'general',
     permission: 'workspace',
     modelId: lsGet(LS.model),
-    effort: (['low', 'medium', 'high'].includes(lsGet(LS.effort) ?? '')
+    effort: (['minimal', 'low', 'medium', 'high', 'xhigh'].includes(lsGet(LS.effort) ?? '')
       ? lsGet(LS.effort) : 'medium') as EffortLevel,
     accountEmail: lsGet(LS.account),
     panel: null,
@@ -1738,7 +1738,7 @@ export const useAppStore = create<AppState>()((set, get) => {
       set({ effort });
       showNotice(effort !== 'medium' && get().health?.chatScope !== true
         ? '推理强度已保存，但当前核心版本太旧、这次不会传给模型；安装最新版忆链后生效。'
-        : `推理强度：${effort === 'low' ? '低' : effort === 'high' ? '高' : '中（默认）'}，下一次发送生效`);
+        : `推理强度：${{ minimal: '极低', low: '低', medium: '中（默认）', high: '高', xhigh: '极高' }[effort]}，下一次发送生效`);
     },
   };
 });

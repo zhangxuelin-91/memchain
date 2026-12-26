@@ -26,7 +26,7 @@ t('浅色 token 中性灰', tokens.includes('--bg:#e9e9e9') && !tokens.includes(
 t('选中蓝 tint 本体保留', glass.includes('background-color:rgba(10,132,255,.16)!important')
   && glass.includes('background-color:rgba(10,132,255,.22)!important'));
 // ③ 吸附光白色（浅/暗 hover、开关、搜索）
-t('hover 白光浅色', glass.includes('rgba(255,255,255,.78),rgba(255,255,255,.30)'));
+t('hover 昼色冰蓝光（0.4.64）', glass.includes('rgba(160,205,255,.55),rgba(160,205,255,.20)'));
 t('hover 白光暗色', glass.includes('rgba(255,255,255,.50),rgba(255,255,255,.16)')
   && glass.includes('border-color:rgba(255,255,255,.58)!important'));
 t('开关 hover 白光', glass.includes('.switch:hover,.dsh-switch:hover{border-color:rgba(255,255,255,.75)!important'));
@@ -40,7 +40,7 @@ t('档位标签保留默认', composer.includes("e.id === 'medium' ? ' · 默认
   && composer.includes('effort-labels'));
 t('填充刻度滑块样式', composerCss.includes('.effort-fill') && composerCss.includes('.effort-tick')
   && composerCss.includes('.effort-thumb'));
-t('滑杆无蓝填充', !/\.effort-(fill|thumb|track)\{[^}]*132,255/.test(composerCss));
+t('滑杆昼色冰蓝填充（0.4.64）', composerCss.includes('linear-gradient(90deg,#8fc2ff,#2f7bff)'));
 t('滑杆进吸附名单', app.includes('.effort-slider,') && glass.includes('.effort-slider:hover'));
 t('SLC长条柔模糊降透', glass.includes('.ctxbar{background-color:rgba(248,248,248,.30)!important')
   && glass.includes('html[data-theme="dark"] .ctxbar{background-color:rgba(34,34,34,.28)!important'));

@@ -134,7 +134,7 @@ export interface ModelOption {
   id: string; name: string; provider?: string;
   providerId?: string; model?: string;
 }
-export type EffortLevel = 'low' | 'medium' | 'high';
+export type EffortLevel = 'minimal' | 'low' | 'medium' | 'high' | 'xhigh';
 
 /** slot「providerId / model」→ 模型名（顶栏/输入框显示口径，单文件同） */
 export function slotModelName(slot: string | null | undefined): string {

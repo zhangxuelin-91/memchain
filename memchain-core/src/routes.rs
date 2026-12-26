@@ -3189,13 +3189,15 @@ pub(crate) fn handle_chat_send(req: &Json, emit: &mut dyn FnMut(Json)) -> Json {
     let reasoning_effort: Option<&'static str> = match b.get("effort") {
         None | Some(Json::Null) => None,
         Some(v) => match v.as_str() {
+            Some("minimal") => Some("minimal"),
             Some("low") => Some("low"),
             Some("high") => Some("high"),
+            Some("xhigh") => Some("xhigh"),
             Some("medium") => None,
             _ => {
                 return pre_err(
                     400,
-                    "推理强度 effort 应为 low/medium/high，在模型菜单里重新选择".to_string(),
+                    "推理强度 effort 应为 minimal/low/medium/high/xhigh，在模型菜单里重新选择".to_string(),
                 )
             }
         },

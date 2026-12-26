@@ -14,7 +14,6 @@ const api = read('app/src/lib/api.ts');
 const store = read('app/src/store/useAppStore.ts');
 const sidecar = read('sidecar/server.mjs');
 const routes = read('memchain-core/src/routes.rs');
-const family = read('app/src/components/FamilyDock.tsx');
 const voiceSet = read('app/src/components/VoiceSettings.tsx')
   + read('app/src/components/SingSettings.tsx');
 
@@ -30,10 +29,9 @@ ok('引用随消息落库模型可见', app.includes('s.sendMessage(full, attach
 ok('选对话列表收回', sidebar.includes('applyPanel(false)'));
 ok('新建按钮移出滚动区', sidebar.includes('new-btn-wrap')
   && sidebar.indexOf('new-btn-wrap') < sidebar.indexOf('className="scroll"'));
-ok('家族只含父子孙', family.includes('familyOf')
-  && family.includes('root.parent'));
-ok('家族悬浮不占中间', read('app/src/styles/chat.css')
-  .includes('.family-dock{position:absolute'));
+// 0.4.64 Avery 取消会话家族：入口与样式全删
+ok('会话家族已取消', !app.includes('FamilyDock')
+  && !read('app/src/styles/chat.css').includes('.family-dock'));
 ok('朗读系统兜底', tts.includes('speechSynthesis')
   && tts.includes('voiceschanged'));
 ok('自定义引擎失败回退明说', tts.includes('已改用系统语音朗读'));

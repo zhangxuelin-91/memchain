@@ -706,13 +706,13 @@ export default function ChatView({ messages, sessionId = null, sessionTitle = '�
       }
       const headX = r.left + Math.max(16, Math.min(r.width - 16,
         ctxTotalRef.current * r.width));
-      const key = `${headX.toFixed(1)}|${(r.top + r.height / 2).toFixed(1)}|${ctxTotalRef.current.toFixed(3)}`;
+      const key = `${Math.round(headX)}|${Math.round(r.top + r.height / 2)}|${ctxTotalRef.current.toFixed(3)}`;
       if (key === last) return;
       last = key;
       beam.style.opacity = String(0.65 + 0.35 * ctxTotalRef.current);
       beam.style.setProperty('--p', ctxTotalRef.current.toFixed(3));
-      beam.style.left = `${headX}px`;
-      beam.style.top = `${r.top + r.height / 2}px`;
+      beam.style.left = `${Math.round(headX)}px`;
+      beam.style.top = `${Math.round(r.top + r.height / 2)}px`;
     };
     raf = requestAnimationFrame(place);
     return () => cancelAnimationFrame(raf);
@@ -956,6 +956,13 @@ export default function ChatView({ messages, sessionId = null, sessionTitle = '�
     },
     onPointerDown: (e: React.PointerEvent) => {
       if (e.button !== 0) return;
+      // Avery 0.4.64：按住 Ctrl（Mac 为 Cmd）拖动 = 原生选字
+      // 复制，不触发横拖引用/长按多选，两者不再打架
+      if (e.ctrlKey || e.metaKey) {
+        dragRef.current = null; setDragX(null);
+        window.clearTimeout(longPressRef.current);
+        return;
+      }
       const el = e.target as HTMLElement;
       if (el.closest('button,input,textarea,a,details,summary,.ask-card,.deliver-card')) return;
       if (multiMode) {
@@ -981,6 +988,12 @@ export default function ChatView({ messages, sessionId = null, sessionTitle = '�
       }
     },
     onPointerMove: (e: React.PointerEvent) => {
+      // 拖动中途按下 Ctrl 立刻让位给选字，取消引用拖
+      if (e.ctrlKey || e.metaKey) {
+        if (dragRef.current) { dragRef.current = null; setDragX(null); }
+        window.clearTimeout(longPressRef.current);
+        return;
+      }
       const d = dragRef.current;
       if (!d || d.idx !== idx) return;
       const dx = e.clientX - d.x0;
@@ -1092,7 +1105,7 @@ export default function ChatView({ messages, sessionId = null, sessionTitle = '�
               className={`msg${m.role === 'user' ? ' user' : ''}${dragX?.idx === i ? ' drag-quote' : ''}${multiMode ? ' multi-mode' : ''}${multiSel.has(i) ? ' multi-on' : ''}${favoriteKeys?.has(messageKey(sessionId, i, m)) ? ' fav' : ''}`}
               style={dragX?.idx === i
                 ? { transform: `translateX(${dragX.dx}px)` } : undefined}
-              title={multiMode ? '点选/拖选这条' : '横向拖动引用 · 右击菜单 · 长按多选'}
+              title={multiMode ? '点选/拖选这条' : '横向拖动引用 · 按住 Ctrl 拖动选字复制 · 右击菜单 · 长按多选'}
               {...bubblePointer(i)}>
               {multiMode && (
                 <span className={`msg-check${multiSel.has(i) ? ' on' : ''}`}

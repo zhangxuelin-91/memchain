@@ -85,8 +85,11 @@ const MIC = (
     <path d="M5.5 11a6.5 6.5 0 0 0 13 0" /><path d="M12 17.5V21" /><path d="M8 21h8" />
   </svg>
 );
+// 0.4.64 五档（Codex 口径 minimal/low/medium/high/xhigh）
 const EFFORTS: { id: EffortLevel; label: string }[] = [
-  { id: 'low', label: '低' }, { id: 'medium', label: '中' }, { id: 'high', label: '高' },
+  { id: 'minimal', label: '极低' }, { id: 'low', label: '低' },
+  { id: 'medium', label: '中' }, { id: 'high', label: '高' },
+  { id: 'xhigh', label: '极高' },
 ];
 
 // 草稿按对话隔离并持久化：切对话存下当前草稿、恢复目标对话草稿，

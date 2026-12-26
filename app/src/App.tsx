@@ -33,7 +33,6 @@ import MultiPanel from './components/MultiPanel';
 import { DomainGrid, FirstRun, RoleGrid } from './components/DomainPicker';
 import Splash from './components/Splash';
 import VoiceSettings from './components/VoiceSettings';
-import FamilyDock from './components/FamilyDock';
 import { speakText, stopSpeaking } from './lib/tts';
 import {
   applyOverlays, composeWithQuotes, downloadExport, EXPORT_FORMATS,
@@ -778,25 +777,48 @@ export default function App() {
     let raf = 0;
     const place = (box: HTMLElement) => {
       let beam = box.querySelector<HTMLElement>(':scope > .nav-beam');
+      const fresh = !beam;
       if (!beam) {
         beam = document.createElement('span');
-        beam.className = 'nav-beam';
+        // 左侧 deco（图标栏）光束从右往左照（Avery 0.4.64），
+        // 横排导航保持向下光锥；方向类挂在光束层上。
+        beam.className = box.classList.contains('rail-bar')
+          ? 'nav-beam beam-left' : 'nav-beam';
         beam.setAttribute('aria-hidden', 'true');
         box.appendChild(beam);
       }
       const sel = box.querySelector<HTMLElement>(SEL);
       if (!sel || !sel.offsetWidth) {
-        beam.style.opacity = '0';
+        if (beam.dataset.key !== 'hide') {
+          beam.dataset.key = 'hide';
+          beam.style.opacity = '0';
+        }
         return;
       }
       // offsetLeft/Top 相对 offsetParent；容器需 position:relative
       // （CSS 已给），按钮磁吸 transform 不影响 offset 读数，
       // 光束不跟磁吸抖动，只跟选中项走。
-      beam.style.width = `${sel.offsetWidth}px`;
-      beam.style.height = `${sel.offsetHeight + 10}px`;
-      beam.style.transform =
-        `translate(${sel.offsetLeft}px,${sel.offsetTop - 7}px)`;
+      // 0.4.64 白闪根源：MutationObserver 对导航内任意 class
+      // 变化都重跑 place 并无条件重写 width/height/transform/
+      // opacity，transition 被反复重启、光束在原地闪烁重绘。
+      // 改为几何未变绝不写样式；首次挂载关 transition 直接
+      // 落位，不从左上角滑入闪过屏幕。
+      const left = box.classList.contains('rail-bar');
+      const w = sel.offsetWidth + (left ? 16 : 0);
+      const h = sel.offsetHeight + 10;
+      const x = sel.offsetLeft - (left ? 8 : 0);
+      const y = sel.offsetTop - 7;
+      const key = `${x}|${y}|${w}|${h}`;
+      if (beam.dataset.key === key) return;
+      beam.dataset.key = key;
+      if (fresh) beam.style.transition = 'none';
+      beam.style.width = `${w}px`;
+      beam.style.height = `${h}px`;
+      beam.style.transform = `translate(${x}px,${y}px)`;
       beam.style.opacity = '1';
+      if (fresh) {
+        requestAnimationFrame(() => { beam.style.transition = ''; });
+      }
     };
     const placeAll = () => {
       raf = 0;
@@ -808,7 +830,12 @@ export default function App() {
       // style 写入不触发（未监听 style），防自激循环。
       for (const m of ms) {
         const t = m.target as HTMLElement;
-        if (t.closest?.(NAV) || t.querySelector?.(NAV)) { queue(); return; }
+        // 只认导航按钮选中 class 变化与导航容器新挂载；容器内
+        // 其他 class 抖动（hover/磁吸态等）不触发重定位防闪烁
+        if (m.type === 'attributes'
+          && t.tagName === 'BUTTON' && t.closest?.(NAV)) { queue(); return; }
+        if (m.type === 'childList'
+          && (t.matches?.(NAV) || t.querySelector?.(NAV))) { queue(); return; }
       }
     });
     mo.observe(document.body, {
@@ -1540,11 +1567,6 @@ export default function App() {
         {s.panel !== 'plugins' && (<>
           {s.panel !== 'team' && (<>
         <section id="center">
-          <FamilyDock
-            sessions={s.sessions}
-            activeId={s.activeId}
-            onSelect={(id) => { setDrawer(null); s.setPanel(null); void s.selectSession(id); }}
-          />
           <ChatView
             key={session?.id ?? 'none'}
             messages={displayMessages}

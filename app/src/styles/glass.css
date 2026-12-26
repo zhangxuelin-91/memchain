@@ -2807,14 +2807,12 @@ html[data-theme="dark"] .model-pop .mp-check{color:#64d2ff}
       transparent 100%);
   -webkit-clip-path:polygon(33% 6px,67% 6px,94% 100%,6% 100%);
   clip-path:polygon(33% 6px,67% 6px,94% 100%,6% 100%);
-  -webkit-mask-image:linear-gradient(180deg,#000 55%,transparent 98%);
-  mask-image:linear-gradient(180deg,#000 55%,transparent 98%);
-  filter:drop-shadow(0 6px 14px rgba(160,196,255,.30))}
+}
 /* 顶部亮条：光源本体，亮白小条+辉光，超出项顶完整露出 */
-.nav-beam::before{content:"";position:absolute;left:33%;right:33%;top:2px;
+.nav-beam::before{content:"";position:absolute;left:33%;right:33%;top:8px;
   height:4px;border-radius:99px;background:#fff;
-  box-shadow:0 0 10px 3px rgba(255,255,255,.85),
-    0 0 26px 8px rgba(190,216,255,.55)}
+  box-shadow:0 0 8px 2px rgba(255,255,255,.55),
+    0 0 18px 5px rgba(190,216,255,.32)}
 /* 口部聚光：亮条正下方一团柔光，锥面不生硬 */
 .nav-beam::after{content:"";position:absolute;left:24%;right:24%;top:4px;
   height:26px;border-radius:50%;
@@ -2827,23 +2825,63 @@ html[data-theme="dark"] .nav-beam{
     linear-gradient(180deg,rgba(255,255,255,.40) 0%,
       rgba(205,226,255,.22) 34%,rgba(180,212,255,.09) 68%,
       transparent 100%);
-  filter:drop-shadow(0 8px 18px rgba(170,204,255,.38))}
+}
 html[data-theme="dark"] .nav-beam::before{
-  box-shadow:0 0 12px 4px rgba(255,255,255,.95),
-    0 0 32px 10px rgba(190,216,255,.65)}
+  box-shadow:0 0 9px 3px rgba(255,255,255,.65),
+    0 0 22px 6px rgba(190,216,255,.40)}
 /* 浅色：光锥降 alpha 防洗字，亮条加灰描边在浅底立得住 */
 html:not([data-theme="dark"]) .nav-beam{
   background:
-    linear-gradient(90deg,transparent 0%,rgba(255,255,255,.10) 22%,
-      rgba(255,255,255,.34) 50%,rgba(255,255,255,.10) 78%,transparent 100%),
-    linear-gradient(180deg,rgba(255,255,255,.46) 0%,
-      rgba(255,248,230,.24) 36%,rgba(255,244,214,.09) 70%,
+    linear-gradient(90deg,transparent 0%,rgba(125,180,255,.12) 22%,
+      rgba(125,180,255,.38) 50%,rgba(125,180,255,.12) 78%,transparent 100%),
+    linear-gradient(180deg,rgba(94,162,255,.42) 0%,
+      rgba(125,180,255,.22) 36%,rgba(160,205,255,.08) 70%,
       transparent 100%);
-  filter:drop-shadow(0 6px 14px rgba(120,110,80,.24))}
+}
 html:not([data-theme="dark"]) .nav-beam::before{
-  box-shadow:0 0 0 1px rgba(20,25,34,.22),
-    0 0 10px 3px rgba(255,255,255,.95),
-    0 4px 16px 4px rgba(255,240,200,.65)}
+  background:linear-gradient(90deg,#7db4ff,#2f7bff,#7db4ff);
+  box-shadow:0 0 10px 3px rgba(47,123,255,.45),
+    0 4px 16px 4px rgba(125,180,255,.35)}
+html:not([data-theme="dark"]) .nav-beam::after{
+  background:radial-gradient(ellipse at 50% 0%,
+    rgba(125,180,255,.50),transparent 72%)}
+/* 左侧 deco 光束从右往左照（Avery 0.4.64）：光源亮条在选中
+ * 项右缘竖排，光锥向左张开罩住图标，不再往下照。几何由
+ * App 给 beam-left 类并加宽 16px，超出 rail 不裁。 */
+.nav-beam.beam-left{
+  background:
+    linear-gradient(0deg,transparent 0%,rgba(255,255,255,.06) 22%,
+      rgba(255,255,255,.20) 50%,rgba(255,255,255,.06) 78%,transparent 100%),
+    linear-gradient(270deg,rgba(255,255,255,.34) 0%,
+      rgba(210,228,255,.18) 34%,rgba(190,216,255,.07) 68%,
+      transparent 100%);
+  -webkit-clip-path:polygon(calc(100% - 6px) 33%,calc(100% - 6px) 67%,0 94%,0 6%);
+  clip-path:polygon(calc(100% - 6px) 33%,calc(100% - 6px) 67%,0 94%,0 6%)}
+.nav-beam.beam-left::before{left:auto;right:9px;top:33%;bottom:33%;
+  width:4px;height:auto}
+.nav-beam.beam-left::after{left:auto;right:4px;top:24%;bottom:24%;
+  width:26px;height:auto;
+  background:radial-gradient(ellipse at 100% 50%,
+    rgba(255,255,255,.50),transparent 72%)}
+html[data-theme="dark"] .nav-beam.beam-left{
+  background:
+    linear-gradient(0deg,transparent 0%,rgba(255,255,255,.08) 22%,
+      rgba(255,255,255,.26) 50%,rgba(255,255,255,.08) 78%,transparent 100%),
+    linear-gradient(270deg,rgba(255,255,255,.40) 0%,
+      rgba(205,226,255,.22) 34%,rgba(180,212,255,.09) 68%,
+      transparent 100%)}
+html:not([data-theme="dark"]) .nav-beam.beam-left{
+  background:
+    linear-gradient(0deg,transparent 0%,rgba(125,180,255,.12) 22%,
+      rgba(125,180,255,.38) 50%,rgba(125,180,255,.12) 78%,transparent 100%),
+    linear-gradient(270deg,rgba(94,162,255,.42) 0%,
+      rgba(125,180,255,.22) 36%,rgba(160,205,255,.08) 70%,
+      transparent 100%)}
+html:not([data-theme="dark"]) .nav-beam.beam-left::before{
+  background:linear-gradient(180deg,#7db4ff,#2f7bff,#7db4ff)}
+html:not([data-theme="dark"]) .nav-beam.beam-left::after{
+  background:radial-gradient(ellipse at 100% 50%,
+    rgba(125,180,255,.50),transparent 72%)}
 /* 未选中导航项灰色（参考图口径）：只压导航类容器内按钮，
  * 选中项保持 ink 全亮被光锥照亮；hover 恢复半亮 */
 .rail-bar .rail-btn:not(.active),#rightTabs button:not(.sel),
@@ -2887,12 +2925,13 @@ html:not([data-theme="dark"]) .nav-beam::before{
 .msg .body:hover,.set-row:hover,.hub-row:hover,.file-row:hover,
 .task-item:hover,.traj-row:hover,.multi-agent:hover,
 .plug-add-menu button:hover,.mc-cancel:hover,.model-btn:hover,.plug-add:hover,.plug-add-chev:hover,.team-ready-btn:hover,.team-god-winbtns button:hover,.team-god-layouts button:hover,.team-god-sesslist button:hover,.team-drawer-tabs button:hover,.domain-card:hover,.provider-card:hover,.acct-card:hover,.balance-card:hover,.kb-card:hover,.free-card:hover,.mirror-card:hover,.stat:hover,.detail-card:hover,.hint-item:hover,.mk-item:hover,.log-item:hover,.member:hover,.team-drawer-row:hover,.tool-card:hover,.plan-card:hover,.multi-node:hover,.v39-row:hover,.turn-item:hover,.cat-chip:hover,.dsh-row:hover,.hub-tabs button:hover,.mp-seg button:hover,.mp-modeseg button:hover,.setnav button:hover,.prov button:hover,.lan button:hover,.crumb button:hover,.deliver-viewer-bar button:hover,.goalbar button:hover,.slash button:hover,.ava-menu button:hover,.team-ctx-menu button:hover,.team-assign-menu button:hover,.rail-btn:hover,.add-card:hover,.invite-code:hover,.appr-btns button:hover,.tabs button:hover,.team-tabs button:hover,.plug-tabs button:hover,#rightTabs button:hover,#sideTabs button:hover,.goalplan-head:hover,.left-panel .new-btn:hover{
-  /* 0.4.59 Avery：吸附光换白色试试。浅色白光+灰描边才看得见 */
+  /* 0.4.64 昼色吸附光冰蓝：白光在珍珠白底消失，冰蓝与选中
+   * 蓝 tint/光束/滑杆同源，柔和可见不刺眼；夜色白光保留 */
   background-image:radial-gradient(190px 130px at var(--glow-x,50%) var(--glow-y,50%),
-    rgba(255,255,255,.78),rgba(255,255,255,.30) 46%,transparent 72%)!important;
-  border-color:rgba(0,0,0,.30)!important;
+    rgba(160,205,255,.55),rgba(160,205,255,.20) 46%,transparent 72%)!important;
+  border-color:rgba(47,123,255,.45)!important;
   box-shadow:inset 0 1px 0 rgba(255,255,255,.85),
-    0 8px 26px rgba(0,0,0,.16)!important}
+    0 8px 26px rgba(47,123,255,.18)!important}
 html[data-theme="dark"] .icon-btn:hover,html[data-theme="dark"] .pill:hover,
 html[data-theme="dark"] .chip-btn:hover,html[data-theme="dark"] .btn-line:hover,
 html[data-theme="dark"] .tool-btn:hover,html[data-theme="dark"] .ts-chip:hover,
@@ -3207,11 +3246,9 @@ html[data-theme="dark"] .ctx-beam::after{background:conic-gradient(from 0deg at 
   transparent 282deg 360deg)}
 .ctx-beam-core{position:absolute;right:0;top:50%;width:92%;height:3px;
   transform:translateY(-50%);border-radius:99px;
-  background:linear-gradient(90deg,transparent,rgba(100,210,255,.72) 42%,#e0f2fe 82%,#fff);
-  filter:drop-shadow(0 0 7px rgba(64,156,255,.85))}
+  background:linear-gradient(90deg,transparent,rgba(100,210,255,.55) 42%,#e0f2fe 82%,#fff)}
 html[data-theme="dark"] .ctx-beam-core{
-  background:linear-gradient(90deg,transparent,rgba(125,211,252,.78) 42%,#f0f9ff 82%,#fff);
-  filter:drop-shadow(0 0 8px rgba(100,210,255,.90))}
+  background:linear-gradient(90deg,transparent,rgba(125,211,252,.60) 42%,#f0f9ff 82%,#fff)}
 /* 轨道/图例同步：浅色陶土珊瑚，暗色恢复原橙 */
 .ctxbar .track{
   background:linear-gradient(90deg,rgba(10,132,255,.16),rgba(10,132,255,.08));

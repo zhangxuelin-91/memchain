@@ -12,6 +12,7 @@ mod entries_b;
 mod entries_c;
 mod entries_d;
 mod entries_e;
+mod entries_f;
 
 use std::sync::RwLock;
 
@@ -111,7 +112,7 @@ pub fn domain_by_id(id: &str) -> Option<&'static Domain> {
 }
 
 pub fn all_entries() -> impl Iterator<Item = &'static Entry> {
-    entries_a::ENTRIES_A.iter().chain(entries_b::ENTRIES_B.iter()).chain(entries_c::ENTRIES_C.iter()).chain(entries_d::ENTRIES_D.iter()).chain(entries_e::ENTRIES_E.iter())
+    entries_a::ENTRIES_A.iter().chain(entries_b::ENTRIES_B.iter()).chain(entries_c::ENTRIES_C.iter()).chain(entries_d::ENTRIES_D.iter()).chain(entries_e::ENTRIES_E.iter()).chain(entries_f::ENTRIES_F.iter())
 }
 
 pub fn entry_count(domain: &str) -> usize {
@@ -287,17 +288,39 @@ mod tests {
     }
     #[test]
     fn static_library_size_floor() {
-        // 扩充包 E 后静态条目 438 条（310+128），16 领域每域 ≥21。
+        // 扩充包 F 后静态条目 566 条（438+128），16 领域每域 ≥29。
         // 只数静态条目，不含在线包，避免与 pack 测试并发互相影响。
-        assert!(all_entries().count() >= 438, "静态条目 {}", all_entries().count());
+        assert!(all_entries().count() >= 566, "静态条目 {}", all_entries().count());
         for d in DOMAINS {
             let n = all_entries().filter(|e| e.domain == d.id).count();
-            assert!(n >= 21, "领域 {} 静态条目太少: {}", d.id, n);
+            assert!(n >= 29, "领域 {} 静态条目太少: {}", d.id, n);
         }
         // 新条目可被检索命中（抽查跨领域）
         assert!(search(&["ctf"], "ECDSA nonce 重用 私钥", 5).iter().any(|h| h.title.contains("ECDSA")));
         assert!(search(&["health"], "AED 心肺复苏 按压", 5).iter().any(|h| h.title.contains("AED")));
         assert!(search(&["ops"], "inode 耗尽 小文件", 5).iter().any(|h| h.title.contains("inode")));
+    }
+
+    #[test]
+    fn retrieval_hit_rate_sample() {
+        // 0.4.64 检索抽测：跨领域真实问法，前 5 应命中目标条目
+        let cases: &[(&str, &str, &str)] = &[
+            ("coding", "浏览器自动化 选择器 等待 超时", "浏览器自动化"),
+            ("ctf", "GraphQL 内省 越权 怎么测", "GraphQL"),
+            ("security", "Passkey 无密码认证 怎么落地", "Passkey"),
+            ("ai", "智能体循环 终止 预算护栏", "循环终止"),
+            ("ops", "混沌工程 故障注入 怎么演练", "混沌工程"),
+            ("law", "电子合同 签署效力", "电子合同"),
+            ("health", "AED 心肺复苏 按压频率", "AED"),
+            ("finance", "应急金 存几个月", "应急"),
+            ("data", "贝叶斯更新 先验 后验", "贝叶斯"),
+            ("study", "条件概率 基率 误判", "基率"),
+        ];
+        let mut hit = 0;
+        for (d, q, want) in cases {
+            if search(&[d], q, 5).iter().any(|h| h.title.contains(want)) { hit += 1; }
+        }
+        assert!(hit >= 8, "检索抽测命中 {hit}/10");
     }
 
     #[test]

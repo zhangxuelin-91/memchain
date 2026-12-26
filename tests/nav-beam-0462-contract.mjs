@@ -15,10 +15,10 @@ for (const nav of ['.rail-bar', '#rightTabs', '.team-tabs', '.plug-tabs',
   '.plug-nav', '#setNav', '#sideTabs', '.team-drawer-tabs']) {
   ok(`导航容器 ${nav}`, app.includes(nav) && glass.includes(nav));
 }
-ok('光束层创建与 aria-hidden', app.includes("beam.className = 'nav-beam'")
+ok('光束层创建与 aria-hidden', app.includes("'nav-beam beam-left'")
   && app.includes("setAttribute('aria-hidden', 'true')"));
 ok('选中项量测定位', app.includes('sel.offsetLeft')
-  && app.includes('sel.offsetTop - 7') && app.includes('sel.offsetWidth'));
+  && app.includes('sel.offsetTop - 7') && app.includes('sel.offsetWidth + (left ? 16 : 0)'));
 ok('无选中淡出', app.includes("beam.style.opacity = '0'"));
 ok('MutationObserver 跟随 class', app.includes('MutationObserver')
   && app.includes("attributeFilter: ['class', 'hidden']"));
@@ -29,7 +29,7 @@ ok('卸载清理光束层', app.includes("querySelectorAll('.nav-beam')"));
 ok('光束层绝对定位不挡点击', /\.nav-beam\{position:absolute[^}]*pointer-events:none/.test(glass));
 ok('梯形 clip-path 光锥', glass.includes('clip-path:polygon(33% 6px,67% 6px,94% 100%,6% 100%)'));
 ok('顶部亮条辉光', glass.includes('.nav-beam::before')
-  && glass.includes('0 0 10px 3px rgba(255,255,255,.85)'));
+  && glass.includes('0 0 8px 2px rgba(255,255,255,.55)'));
 ok('口部聚光', glass.includes('.nav-beam::after'));
 ok('滑动弹簧曲线', glass.includes('transition:transform .45s cubic-bezier(.22,1.4,.36,1)'));
 ok('暗色光锥加强', glass.includes('html[data-theme="dark"] .nav-beam'));

@@ -1,8 +1,8 @@
 {
-  "version": "0.4.63",
-  "packageUrl": "package-0.4.63.json",
-  "sha256": "9e1f55a29253525c3d1f5aca29108069fe94cac3346f3b1133d08ee386e2419a",
-  "notes": "未完成夜攻：唱歌按谱/密钥总览/双机模拟/MCP工具环/知识库438/深扫清冗余",
+  "version": "0.4.64",
+  "packageUrl": "package-0.4.64.json",
+  "sha256": "e2fafef74be9ef6b53d4a5ef231d9f341d31272660ec76f67372cba2d12e6cd7",
+  "notes": "白闪杂质修复/左侧光束右往左/昼色冰蓝/Ctrl选字/取消家族/推理五档/知识库扩容",
   "installer": {
     "version": "0.4.63",
     "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.4.63/MemChain_0.4.63_x64-setup.exe",

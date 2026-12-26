@@ -811,7 +811,7 @@ export async function chatStream(args: {
   scope?: ChatScope;
   /** 推理强度：low/high 随请求发后端转 reasoning_effort；
    * medium 为默认不附加参数（兼容不认该字段的提供商） */
-  effort?: 'low' | 'medium' | 'high';
+  effort?: 'minimal' | 'low' | 'medium' | 'high' | 'xhigh';
   /** false 时不注入长期记忆（模型对比隔离，避免记忆污染对比） */
   useMemory?: boolean;
   /** 使用领域 id（知识库检索注入范围，最多 2 个） */
@@ -830,8 +830,11 @@ export async function chatStream(args: {
       body: JSON.stringify({
         slot: args.slot, sessionId: args.sessionId, messages: args.messages,
         ...(args.scope ? { scope: args.scope } : {}),
+        // 旧 core 只认 low/high：极低/极高先映射到 low/high
+        // 保功能不报错，新 core 原生透传 minimal/xhigh
         ...(args.effort && args.effort !== 'medium'
-          ? { effort: args.effort } : {}),
+          ? { effort: args.effort === 'minimal' ? 'low'
+            : args.effort === 'xhigh' ? 'high' : args.effort } : {}),
         ...(args.useMemory === false ? { useMemory: false } : {}),
         ...(args.domains?.length ? { domains: args.domains } : {}),
         ...(args.role ? { role: args.role } : {}), ...(args.sessionId ? { sessionId: args.sessionId } : {}),
