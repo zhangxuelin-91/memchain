@@ -8,9 +8,9 @@ const css = read('app/src/styles/glass.css');
 const sidebar = read('app/src/components/Sidebar.tsx');
 check('席位模块横跨顶部', team.includes('team-mod team-mod-seats')
   && team.indexOf('team-mod-seats') < team.indexOf('team-grid'));
-check('双栏模块网格', team.includes('team-grid')
-  && (team.match(/team-col/g) || []).length >= 2
-  && css.includes('grid-template-columns:minmax(300px,5fr) minmax(340px,7fr)'));
+check('双栏模块网格', team.includes('team-grid team-grid-lobby')
+  && css.includes('grid-template-columns:minmax(300px,5fr) minmax(340px,7fr)')
+  && css.includes('.team-grid-lobby{grid-template-columns:minmax(340px,7fr) minmax(300px,5fr)}'));
 check('左栏房间好友资料', team.includes('>房间</h2>')
   && team.includes('好友（{friends.length}）') && team.includes('>我的资料</h2>'));
 check('右栏分派任务聊天流程镜像',

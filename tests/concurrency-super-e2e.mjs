@@ -247,7 +247,7 @@ try {
   const sup = await post(captain, '/api/multi', {
     slots: ['fake / lane-own-1', 'fake / lane-own-2',
       'team-super / super-1', 'team-super / super-2'],
-    task: 'LANE 超级任务', durationMin: 30, sessionId: 'sess-super',
+    task: 'LANE 逆向 chall.elf 拿 flag 破解变换校验', durationMin: 30, sessionId: 'sess-super', // 难题才全路（第5轮难度路由）
   });
   const supWall = Date.now() - tSuper;
   const lanes = readLog().slice(before)

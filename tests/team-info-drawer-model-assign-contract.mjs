@@ -14,8 +14,8 @@ const rust = read('crates/memchain-team/src/collab.rs');
 const rooms = read('crates/memchain-team/src/rooms.rs');
 const core = read('memchain-core/src/main.rs');
 // 信息页只留详细表格
-const info = team.slice(team.indexOf("{teamView === 'info'"),
-  team.indexOf("{teamView === 'god'"));
+const info = team.slice(team.indexOf("{teamView === 'info' && (<>"),
+  team.indexOf("{teamView === 'god' && (() =>"));
 ok('信息页有表格', info.includes('team-info-table')
   && info.includes('team-info-summary'));
 ok('信息页无下半模块',
@@ -25,12 +25,12 @@ for (const tab of ['assign', 'tasks', 'chat', 'room', 'friends',
   'profile', 'mirror', 'flow']) {
   ok(`抽屉页签 ${tab}`, team.includes(`teamDrawer === '${tab}'`));
 }
-ok('主页协作入口', team.includes('team-home-actions')
+ok('主页协作入口', team.includes('team-home-code')
   && team.includes("setTeamDrawer('assign')"));
 ok('右击指派/备注/skill/转让/选模型/接管',
   ['指派分配对话', '设置备注', 'Skill 作用域', '转让队长给他',
-    '为他选模型', '接管他的全部任务'].every((x) => team.includes(x)));
-ok('上帝窗小入口', team.includes('为他选模型')
+    '分配模型', '接管他的全部任务'].every((x) => team.includes(x)));
+ok('上帝窗小入口', team.includes('分配模型')
   && team.includes('指派任务') && team.includes('接管控制'));
 // 接管：在线请求-同意握手（对方弹窗同意/拒绝）、离线直接
 // 接管、批量跳过连带、通知

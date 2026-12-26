@@ -66,16 +66,33 @@ check('方法论骨架 <200 字', METHODOLOGY.length < 200, `${METHODOLOGY.lengt
 for (const kw of ['分诊', '可证伪', '工具证据优先', '防投毒', '无证据乱试'])
   check(`方法论含 ${kw}`, METHODOLOGY.includes(kw));
 for (const [name, p] of [['bootstrap', bootstrapPrompt('t')],
-  ['reason', reasonPrompt('t', '板')], ['explore', explorePrompt('t', { id: 0, text: '做' }, '板')]])
+  ['reason', reasonPrompt('t', '板')], ['explore', explorePrompt({ id: 0, text: '做' }, '板')]])
   check(`${name} 提示注入方法论+协议`,
     p.includes(METHODOLOGY) && p.includes(BOARD_PROTOCOL));
 // sidecar 接线：首路 bootstrap、reason 重规划、hint 注入
 const side = readFileSync(new URL('../sidecar/server.mjs', import.meta.url), 'utf8');
-check('超级路首路 bootstrap', side.includes('bootstrapPrompt(task)'));
+check('超级路首路 bootstrap', side.includes('bootstrapPrompt(task, hint0)'));
 check('超级路 reason 重规划', side.includes("'reason重规划'")
-  && side.includes('reasonPrompt(task, board.render()'));
+  && side.includes('reasonPrompt(task, board.renderCompact()'));
 check('超级路 hint 注入', side.includes('board.addHint') && side.includes('takePendingHints'));
 check('超级路轨迹落步', side.includes('board.renderTrace()'));
+
+// 紧凑渲染省 token：淘汰/被拒折叠、存活与事实全在、explore 不重复塞 task
+{
+  const b2 = makeSuperBoard('总任务题面XYZ');
+  b2.ingest('FACT: 入口 a.py | 证据：grep\nINTENT[F1]: 活方向\nINTENT[F1]: 死方向\nINTENT: 无引用被拒', 'bootstrap');
+  b2.ingest('ELIMINATE I1: 与实测矛盾的长理由', 'reason');
+  const c = b2.renderCompact();
+  check('紧凑渲染折叠淘汰/被拒', c.includes('活方向') && c.includes('已淘汰意图（勿复活）：I1')
+    && !c.includes('死方向') && !c.includes('长理由') && !c.includes('被拒')
+    && c.length < b2.render().length, `${c.length} vs ${b2.render().length}`);
+  const ep = explorePrompt({ id: 0, text: '活方向' }, c, []);
+  check('explore 提示 task 只出现一次（F0）',
+    ep.split('总任务题面XYZ').length - 1 === 1);
+  // REFUTE F0 不证伪题面
+  b2.ingest('REFUTE F0: 乱证伪', 'x');
+  check('REFUTE F0 被护栏挡住', !b2.renderCompact().includes('F0 [origin] 总任务题面XYZ（已证伪）'));
+}
 
 console.log(`\n${pass} pass, ${fail} fail`);
 process.exit(fail ? 1 : 0);

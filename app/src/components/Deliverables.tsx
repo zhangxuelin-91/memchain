@@ -1323,7 +1323,17 @@ export function DeliverableStrip({ onMention }: {
   const signature = files.map((f) => canonicalPathKey(f.path)).join('\u0000');
   const [collapsed, setCollapsed] = useState(false);
   const [dismissed, setDismissed] = useState('');
-  useEffect(() => { setCollapsed(false); }, [sid]);
+  const prevCountRef = useRef(files.length);
+  useEffect(() => {
+    setCollapsed(false);
+    prevCountRef.current = files.length;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sid]);
+  useEffect(() => {
+    // 收起后新交付文件到达自动展开，不让新产物藏在收起条里
+    if (files.length > prevCountRef.current) setCollapsed(false);
+    prevCountRef.current = files.length;
+  }, [files.length]);
   if (!files.length) return null;
   if (dismissed === `${sid}\u0000${signature}`) return null;
   return (

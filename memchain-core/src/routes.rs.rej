@@ -1,0 +1,14 @@
+--- memchain-core/src/routes.rs
++++ memchain-core/src/routes.rs
+@@ -4800,6 +4852,11 @@ pub(crate) fn handle_multi_send(req: &Json, emit: &mut (dyn FnMut(Json) + Send))
+                         ("estimated".into(), Json::Bool(ev.estimated)),
+                         ("done".into(), Json::Bool(ev.done)),
+                         ("failed".into(), Json::Bool(ev.failed)),
++                        // 结构化黑板快照（kind=board 时非 null）
++                        ("board".into(), match &ev.board {
++                            Some(b) => board_json(b),
++                            None => Json::Null,
++                        }),
+                     ]));
+                 }
+             },

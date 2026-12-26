@@ -226,6 +226,12 @@ export interface MultiConfig {
    *  execute=主拆解后三智能体并行带工具执行再合并；
    *  discuss=副商讨挑刺、主裁决。旧配置缺省 auto。 */
   mode?: 'auto' | 'execute' | 'discuss';
+  /** 人注入 Hint（每行一条）：发送时随请求入黑板，首轮
+   * 全体路可见并必须吸收；空=不注入。旧配置缺省空。 */
+  hint?: string;
+  /** 输出 token 预算熔断（万 token，0=不限）：触顶停全部
+   * 路用已有黑板交付。旧配置缺省 150（=150 万）。 */
+  tokenBudgetWan?: number;
 }
 
 /** 团队协作状态（本机保存；房间本身在队长机 sidecar 内存里，重启即失效） */

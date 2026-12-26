@@ -23,12 +23,13 @@ impl AgentCaller for MockLane {
         &self,
         slot: &Slot,
         system: &str,
-        user: &str,
+        _user: &str,
         on_event: &(dyn Fn(&str, &str) + Sync),
     ) -> Result<String, String> {
-        if system.contains("拆成") {
-            // 任务文本带 lanes=N，拆 N 份
-            let n: usize = user
+        if system.contains("只规划不解题") {
+            // 任务文本带 lanes=N（在 system 的任务段里，
+            // user 不再重复塞 task），拆 N 份
+            let n: usize = system
                 .split("lanes=")
                 .nth(1)
                 .and_then(|s| s.chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse().ok())
@@ -158,7 +159,7 @@ fn goal_early_stop_cancels_other_lanes() {
             _user: &str,
             _on_event: &(dyn Fn(&str, &str) + Sync),
         ) -> Result<String, String> {
-            if system.contains("拆成") {
+            if system.contains("只规划不解题") {
                 return Ok("方向甲\n方向乙\n方向丙".into());
             }
             if slot.provider_id == "fast" {
@@ -210,7 +211,7 @@ fn slow_lane_failure_does_not_block_others() {
     struct FlakyMock;
     impl AgentCaller for FlakyMock {
         fn call(&self, slot: &Slot, system: &str, _user: &str) -> Result<String, String> {
-            if system.contains("拆成") {
+            if system.contains("只规划不解题") {
                 return Ok("甲\n乙\n丙".into());
             }
             if system.contains("按黑板裁决") {

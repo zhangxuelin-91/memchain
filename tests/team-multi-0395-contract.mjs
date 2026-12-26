@@ -32,7 +32,7 @@ check('模块标题正式化',css.includes('.team-mod-t::before')
   &&css.includes('.team-mod::before'));
 check('聊天气泡左右分',css.includes('.team-chat-msg.mine'));
 check('协作流程时间线',css.includes('.team-flow::before'));
-check('房间码徽章',css.includes('background:var(--ink);color:var(--on-accent);font-size:13px'));
+check('房间码徽章',css.includes('.team-room-code{flex:none;padding:9px 16px;border-radius:99px;'));
 check('插件一级导航四区',plug.includes('plug-nav')&&plug.includes("'builtin', '内置功能'")&&plug.includes("'plugins', '外部插件'"));
 check('插件一次看一区',plug.includes("hidden={tab !== 'builtin'}")&&plug.includes("hidden={tab === 'builtin'}"));
 check('插件工具栏同行',plug.includes('plug-toolbar')&&plug.includes('plug-search'));
@@ -46,8 +46,8 @@ check('SLC右栏气泡毛玻璃',css.includes('.ctxbar,#right,#rightTabs,.msg .b
 check('控制台卡片语义框毛玻璃',css.includes('#graphSide .detail-card')
   &&css.includes('#graphSide .log-item')&&css.includes('.graph-composer{background:var(--frost-strong)'));
 const types=read('app/src/lib/types.ts');
-check('控制台节点颜色鲜艳',types.includes('#00b894')&&types.includes('#d946ef')
-  &&read('app/src/styles/console.css').includes('var(--kind,#888) 38%'));
+check('控制台节点颜色鲜艳',read('app/src/styles/tokens.css').includes('--kind-origin:#0e9f8a')
+  &&read('app/src/styles/console.css').includes('var(--kind-origin) 42%'));
 const vers=['package.json','app/package.json','src-tauri/tauri.conf.json'].map(p=>JSON.parse(read(p)).version);
 check('版本号五处统一',vers.every(v=>v===vers[0])
   &&read('src-tauri/Cargo.toml').includes('version = "'+vers[0]+'"')

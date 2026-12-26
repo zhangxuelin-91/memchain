@@ -1,0 +1,33 @@
+--- sidecar/server.mjs
++++ sidecar/server.mjs
+@@ -1773,7 +1773,11 @@ async function superMultiCompute(b, onEvent = () => {}, signal) {
+   const task = String(b.task || '').slice(0, 60000);
+   if (!slots.length || !task) throw new Error('超级智能体还没选模型或任务为空');
+   const labels = slots.map(superLaneLabel);
+-  const board = makeSuperBoard(task);
++  // 黑板变化即推结构化 board 事件（复用 /api/multi SSE 的
++  // memchain_event 通道，kind=board 不进 trace）；前端转临时
++  // 节点实时进右栏/Alt 全屏，不再等整轮结束拼 steps 才可见。
++  const board = makeSuperBoard(task, snap =>
++    onEvent({ event: 'progress', kind: 'board', agent: '黑板', text: '', board: snap }));
+   // 人注入 Hint：请求 hints 数组 + 任务文本 HINT: 行，待吸收
+   for (const h of (Array.isArray(b.hints) ? b.hints : []))
+     board.addHint(String(h || ''), 'human');
+@@ -1781,6 +1785,8 @@ async function superMultiCompute(b, onEvent = () => {}, signal) {
+     const l = line.trim();
+     if (/^hint:/i.test(l) || l.startsWith('提示：')) board.ingest(l, 'human');
+   }
++  // 初始快照：F0 题面 + 人注入 Hint 立即上控制台，不等首路产出
++  board.emitNow();
+   const laneCtl = slots.map(() => new AbortController());
+   const laneSignal = i => signal
+     ? AbortSignal.any([signal, laneCtl[i].signal]) : laneCtl[i].signal;
+@@ -1980,6 +1986,8 @@ async function superMultiCompute(b, onEvent = () => {}, signal) {
+   }
+   steps.push({ agent: '黑板', phase: 'fact-intent',
+     text: `${board.render()}\n${board.renderTrace()}` });
++  // 终局快照：complete/release 等尾部状态变化校准一次
++  board.emitNow();
+   onEvent({ event: 'progress', kind: 'multi-done', text: '各路完成，主智能体已汇总' });
+   return { ok: true, mode: 'super', steps, final };
+ }

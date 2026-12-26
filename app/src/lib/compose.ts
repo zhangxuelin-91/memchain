@@ -15,11 +15,21 @@ const TEXT_EXT = new Set([
   'dart', 'lua', 'pl', 'r', 'env', 'gitignore', 'dockerfile',
 ]);
 
+// 只有视觉模型普遍认的图片格式才直发多模态；svg/heic/heif/
+// avif/tiff 直发会被上游拒（还报英文错），改按任意文件落
+// 工作区，模型用 read_image/run_command 处理并如实说明。
+const VISION_IMAGE_MIME = new Set([
+  'image/png', 'image/jpeg', 'image/webp', 'image/gif',
+]);
+const VISION_IMAGE_EXT = new Set(['png', 'jpg', 'jpeg', 'webp', 'gif']);
+
 export function attachmentKind(file: File): 'text' | 'image' | 'file' {
-  if (file.type.startsWith('image/')) return 'image';
+  const ext = file.name.split('.').pop()?.toLowerCase() ?? '';
+  if (VISION_IMAGE_MIME.has(file.type)
+    || (!file.type && VISION_IMAGE_EXT.has(ext))) return 'image';
+  if (file.type.startsWith('image/')) return 'file';
   if (file.type.startsWith('text/') || file.type === 'application/json'
     || file.type === 'application/xml') return 'text';
-  const ext = file.name.split('.').pop()?.toLowerCase() ?? '';
   if (TEXT_EXT.has(ext) || !file.name.includes('.')) return 'text';
   // zip/docx/pdf/exe 等任意文件：落工作区给路径，模型用工具处理
   return 'file';
@@ -36,6 +46,11 @@ const readAsDataUrl = (file: File): Promise<string> =>
 let attSeq = 0;
 /** 读一个附件文件；不支持/超限抛中文原因（界面原样提示，不假装已附加） */
 export async function readAttachment(file: File): Promise<Attachment> {
+  if (file.size === 0) {
+    // 拖入文件夹时浏览器给的也是 0 字节 File，不明示会变成
+    // 一个空附件假装附加成功、模型什么也读不到
+    throw new Error(`「${file.name}」是空文件（或拖入的是文件夹）：文件夹请先压缩成 zip 再附加`);
+  }
   const kind = attachmentKind(file);
   const id = `att-${Date.now().toString(36)}-${attSeq++}`;
   if (kind === 'image' && file.size > ATTACH_IMAGE_MAX) {
@@ -64,7 +79,26 @@ export async function readAttachment(file: File): Promise<Attachment> {
   }
   // 只读上限附近字节：几百 MB 文本文件不全量进内存再截断。
   // 按字节多读 4 倍给多字节字符留量，字符口径仍卡 ATTACH_TEXT_MAX
-  const raw = await file.slice(0, ATTACH_TEXT_MAX * 4).text();
+  // 编码识别：Windows 记事本 UTF-16、中文 GBK 文本按 UTF-8
+  // 硬读会满屏替换符/NUL 还静默发给模型，先按 BOM/替换符
+  // 密度选解码，选不准也比乱码强。
+  const bytes = new Uint8Array(
+    await file.slice(0, ATTACH_TEXT_MAX * 4).arrayBuffer());
+  let raw: string;
+  if (bytes[0] === 0xff && bytes[1] === 0xfe) {
+    raw = new TextDecoder('utf-16le').decode(bytes.subarray(2));
+  } else if (bytes[0] === 0xfe && bytes[1] === 0xff) {
+    raw = new TextDecoder('utf-16be').decode(bytes.subarray(2));
+  } else {
+    raw = new TextDecoder('utf-8').decode(bytes);
+    const bad = (raw.match(/\uFFFD/g) ?? []).length;
+    if (bad >= 3) {
+      try {
+        const gb = new TextDecoder('gb18030').decode(bytes);
+        if ((gb.match(/\uFFFD/g) ?? []).length < bad / 2) raw = gb;
+      } catch { /* 无 gb18030 解码器就保留 UTF-8 结果 */ }
+    }
+  }
   if (raw.includes('\0')) {
     // 扩展名像文本但实为二进制：按任意文件落工作区，不拒绝
     if (file.size > ATTACH_FILE_MAX) {
@@ -146,7 +180,7 @@ export function composeStoredText(
       parts.push(a.savedPath
         ? `【附件：${a.name}（${fmtSize(a.size)} · ${a.savedPath}）】\n`
           + `文件已落工作区，路径 ${a.savedPath}。需要内容时先用工具处理：`
-          + '压缩包（zip/tar/tgz）用 extract_archive 解压后读解出文件，'
+          + '压缩包（zip/tar/tgz/7z/rar）用 extract_archive 解压后读解出文件，'
           + 'docx/xlsx/pptx/pdf 正文已由宿主自动抽取进上下文（【文档正文抽取】块），'
           + '需要后段用 read_file 读附件路径抽全文，'
           + '文本/代码用 read_file，二进制用 run_command 剖析，不要声称读不了附件。'

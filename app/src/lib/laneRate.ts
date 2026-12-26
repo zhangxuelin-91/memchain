@@ -14,6 +14,14 @@ export interface LaneRateFrame {
   done?: boolean;
   failed?: boolean;
   at?: number;
+  /** 当前阶段（规划中/等事实/汇总中/商讨第N轮…） */
+  phase?: string;
+  /** 推理 token（总 token 的子集） */
+  reasoningTokens?: number;
+  /** 工具执行累计耗时 ms（与模型等待分开） */
+  toolMs?: number;
+  /** 模型调用累计耗时 ms */
+  modelMs?: number;
 }
 
 export interface LaneRateRow {
@@ -26,6 +34,10 @@ export interface LaneRateRow {
   estimated: boolean;
   done: boolean;
   failed: boolean;
+  phase: string;
+  reasoningTokens: number;
+  toolSecs: number;
+  modelSecs: number;
 }
 
 export interface LaneRateSnapshot {
@@ -47,23 +59,38 @@ interface LaneState {
   done: boolean;
   failed: boolean;
   startedAt: number;
+  doneAt: number | null;
+  phase: string;
+  reasoningTokens: number;
+  toolMs: number;
+  modelMs: number;
   samples: { t: number; tokens: number }[];
 }
 
 function windowRate(l: LaneState, now: number, windowMs: number): number {
   if (l.tokens <= 0) return 0;
-  const from = now - windowMs;
-  let baseT = l.startedAt;
+  // 窗口起点累计线性插值：非流式工具环 usage 整轮 lump
+  // 到账，旧口径（一笔 5760 落进 5s 窗口报 1152 tok/s、
+  // 1s 只剩 133）虚报尖峰且双口径打架；插值按 lump 跨越
+  // 的等待时长摊开，与 Rust rate.rs 同口径。
+  const from = Math.max(now - windowMs, l.startedAt);
+  const span = (now - from) / 1000;
+  if (span < 0.05) return 0;
   let baseTokens = 0;
-  for (let i = l.samples.length - 1; i >= 0; i--) {
-    if (l.samples[i].t <= from) {
-      baseT = l.samples[i].t;
-      baseTokens = l.samples[i].tokens;
-      break;
+  const sm = l.samples;
+  if (sm.length && from <= sm[0].t) baseTokens = sm[0].tokens;
+  else {
+    baseTokens = l.tokens;
+    for (let i = 0; i + 1 < sm.length; i++) {
+      if (from <= sm[i + 1].t) {
+        const dt = sm[i + 1].t - sm[i].t;
+        baseTokens = dt <= 0 ? sm[i + 1].tokens
+          : sm[i].tokens + (sm[i + 1].tokens - sm[i].tokens)
+            * ((from - sm[i].t) / dt);
+        break;
+      }
     }
   }
-  const span = Math.min(windowMs, now - baseT) / 1000;
-  if (span < 0.05) return 0;
   return Math.max(0, l.tokens - baseTokens) / span;
 }
 
@@ -84,11 +111,14 @@ export class LaneRateAggregator {
     if (this.startedAt === null) this.startedAt = now;
     let l = this.lanes.get(frame.lane);
     if (!l) {
-      const born = this.startedAt ?? now;
+      // 路龄从本路首帧算（旧口径全路共用聚合起点，副2
+      // 显示 696s 其实是整场墙钟、不是本路耗时）
       l = {
         lane: frame.lane, model: frame.model ?? '', tokens: 0,
         estimated: false, hasReal: false, done: false, failed: false,
-        startedAt: born, samples: [{ t: born, tokens: 0 }],
+        startedAt: now, doneAt: null, phase: '',
+        reasoningTokens: 0, toolMs: 0, modelMs: 0,
+        samples: [{ t: now, tokens: 0 }],
       };
       this.lanes.set(frame.lane, l);
       this.order.push(frame.lane);
@@ -103,8 +133,19 @@ export class LaneRateAggregator {
     // usage 真值定格后，迟到的估算帧不把标注翻回去
     if (frame.estimated === false) { l.estimated = false; l.hasReal = true; }
     else if (frame.estimated === true && !l.hasReal) l.estimated = true;
-    if (frame.done !== undefined) l.done = frame.done;
+    if (frame.done !== undefined) {
+      // done 冻结路龄；新一轮调用 done=false 解冻继续计
+      if (frame.done && !l.done) l.doneAt = now;
+      if (!frame.done) l.doneAt = null;
+      l.done = frame.done;
+    }
     if (frame.failed !== undefined) l.failed = frame.failed;
+    if (frame.phase) l.phase = frame.phase;
+    if (frame.reasoningTokens !== undefined) {
+      l.reasoningTokens = Math.max(l.reasoningTokens, frame.reasoningTokens);
+    }
+    if (frame.toolMs !== undefined) l.toolMs = Math.max(l.toolMs, frame.toolMs);
+    if (frame.modelMs !== undefined) l.modelMs = Math.max(l.modelMs, frame.modelMs);
     const last = l.samples[l.samples.length - 1];
     if (!last || last.tokens !== l.tokens || now - last.t >= 250) {
       l.samples.push({ t: now, tokens: l.tokens });
@@ -125,10 +166,15 @@ export class LaneRateAggregator {
         tokens: l.tokens,
         rate1s: windowRate(l, now, 1000),
         rate5s: windowRate(l, now, 5000),
-        elapsedSecs: Math.max(0, (now - l.startedAt) / 1000),
+        elapsedSecs: Math.max(0,
+          ((l.done && l.doneAt !== null ? l.doneAt : now) - l.startedAt) / 1000),
         estimated: l.estimated,
         done: l.done,
         failed: l.failed,
+        phase: l.phase,
+        reasoningTokens: l.reasoningTokens,
+        toolSecs: l.toolMs / 1000,
+        modelSecs: l.modelMs / 1000,
       }));
     return {
       lanes,

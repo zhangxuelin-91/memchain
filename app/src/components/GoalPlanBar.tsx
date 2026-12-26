@@ -74,7 +74,9 @@ export default function GoalPlanBar({ sessionId, goal, goalAuto, userTexts, onSe
     }
     return null;
   }
-  const doneCount = tasks.filter((t) => done.includes(t.id)).length;
+  const visibleTasks = tasks.filter((x) => !removed.includes(x.id));
+  // 进度只数可见任务：已移除的勾选不能让进度超过分母（3/2）
+  const doneCount = visibleTasks.filter((t) => done.includes(t.id)).length;
   const toggleOpen = () => {
     const next = !open;
     setOpen(next);
@@ -94,12 +96,18 @@ export default function GoalPlanBar({ sessionId, goal, goalAuto, userTexts, onSe
     saveMap(DONE_KEY, map);
   };
 
-  const visibleTasks = tasks.filter((x) => !removed.includes(x.id));
   const removeTask = (id: string) => {
     const next = [...removed, id];
     setRemoved(next);
     const map = loadMap(REMOVED_KEY);
     map[storeKey] = next;
+    saveMap(REMOVED_KEY, map);
+  };
+  const restoreRemoved = () => {
+    // 全部移除后要有回头路，不必删整个目标才能恢复任务
+    setRemoved([]);
+    const map = loadMap(REMOVED_KEY);
+    delete map[storeKey];
     saveMap(REMOVED_KEY, map);
   };
   const clearAll = () => {
@@ -133,6 +141,10 @@ export default function GoalPlanBar({ sessionId, goal, goalAuto, userTexts, onSe
       <button type="button" className="goalplan-edit" onClick={onSetGoal}>
         修改目标
       </button>
+      {removed.length > 0 && (
+        <button type="button" className="goalplan-edit" title="把移除的任务恢复回来"
+          onClick={restoreRemoved}>恢复任务</button>
+      )}
       {onClearGoal && (
         <button type="button" className="goalplan-edit" title="删除目标和全部任务"
           onClick={clearAll}>全部删除</button>

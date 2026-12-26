@@ -169,6 +169,9 @@ if (typeof window !== 'undefined') {
   });
 }
 function setDraft(key: string, d: Draft) {
+  // 刷新插入序：persistDrafts 超预算从最旧开始丢，当前正在
+  // 编辑的草稿不能因为键是早建的就被当最旧丢掉
+  drafts.delete(key);
   if (d.text || d.attachments.length) drafts.set(key, d);
   else drafts.delete(key);
   // 打字每字全量序列化会卡：300ms 防抖落盘，关窗/切后台 flush

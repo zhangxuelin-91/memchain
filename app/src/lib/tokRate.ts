@@ -15,22 +15,34 @@ export function reportTokens(n: number): void {
   const now = Date.now();
   samples.push({ t: now, cum });
   const cut = now - WINDOW_MS - 1000;
-  while (samples.length > 2 && samples[0].t < cut) samples.shift();
+  // 保留一个窗口外基线样本供插值（lump 跨度可达数分钟）
+  while (samples.length > 2 && samples[1].t < cut) samples.shift();
 }
 
 /** 最近窗口聚合速率 tok/s；停生成后随窗口滑出自然归零 */
 export function currentTokRate(now = Date.now()): number {
-  const from = now - WINDOW_MS;
-  // 窗口起点前最后一个样本作基线；没有则用最早样本
-  let base = samples[0];
-  for (const s of samples) {
-    if (s.t <= from) base = s;
-    else break;
-  }
-  if (!base || cum <= base.cum) return 0;
-  const span = Math.min(WINDOW_MS, now - base.t);
+  // 窗口起点累计线性插值（与 laneRate/rate.rs 同口径）：
+  // 缓冲整段 flush 的 lump 不再按 3s 窗口虚报 500 tok/s，
+  // 按其跨越的等待时长摊开。
+  if (!samples.length) return 0;
+  const from = Math.max(now - WINDOW_MS, samples[0].t);
+  const span = now - from;
   if (span < 300) return 0;
-  return ((cum - base.cum) / span) * 1000;
+  let baseCum = cum;
+  if (from <= samples[0].t) baseCum = samples[0].cum;
+  else {
+    for (let i = 0; i + 1 < samples.length; i++) {
+      if (from <= samples[i + 1].t) {
+        const dt = samples[i + 1].t - samples[i].t;
+        baseCum = dt <= 0 ? samples[i + 1].cum
+          : samples[i].cum + (samples[i + 1].cum - samples[i].cum)
+            * ((from - samples[i].t) / dt);
+        break;
+      }
+    }
+  }
+  if (cum <= baseCum) return 0;
+  return ((cum - baseCum) / span) * 1000;
 }
 
 /** 界面订阅：250ms 刷新一次速率（无生成时归零后停刷） */

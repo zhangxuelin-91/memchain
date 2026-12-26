@@ -1266,6 +1266,17 @@ export default function ChatView({ messages, sessionId = null, sessionTitle = '�
                     </button>
                   )}
                   <button onClick={() => onMessageAction(i, 'copy')}>复制</button>
+                  {(() => {
+                    // 比赛交 flag：整条复制要自己挑，识别到
+                    // xxx{...} 形态给一键只复制 flag 本身
+                    const flag = m.text.match(
+                      /[A-Za-z][A-Za-z0-9_]{1,30}\{[^}\s]{1,200}\}/)?.[0];
+                    return flag ? (
+                      <button onClick={() => void copyText(flag).then((ok) =>
+                        onNotice?.(ok ? `已复制 flag：${flag}`
+                          : '复制失败，手动选中文字复制吧'))}>复制 flag</button>
+                    ) : null;
+                  })()}
                   {m.role === 'user' && (
                     <button onClick={() => onMessageAction(i, 'edit')}>编辑重发</button>
                   )}

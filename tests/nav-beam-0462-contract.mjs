@@ -17,8 +17,11 @@ for (const nav of ['.rail-bar', '#rightTabs', '.team-tabs', '.plug-tabs',
 }
 ok('光束层创建与 aria-hidden', app.includes("'nav-beam beam-left'")
   && app.includes("setAttribute('aria-hidden', 'true')"));
+// 批次2 C路对位修正：横排顶边在项顶上方12px、竖排右伸12px，亮条落在项外
 ok('选中项量测定位', app.includes('sel.offsetLeft')
-  && app.includes('sel.offsetTop - 7') && app.includes('sel.offsetWidth + (left ? 16 : 0)'));
+  && app.includes('sel.offsetTop - (left ? 0 : 12)')
+  && app.includes('sel.offsetWidth + (left ? 12 : 0)')
+  && app.includes("box.id === 'setNav'"));
 ok('无选中淡出', app.includes("beam.style.opacity = '0'"));
 ok('MutationObserver 跟随 class', app.includes('MutationObserver')
   && app.includes("attributeFilter: ['class', 'hidden']"));

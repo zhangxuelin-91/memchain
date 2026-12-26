@@ -168,7 +168,7 @@ ok(invite.includes('MAX_INVITES_PER_IP'), '收件箱每 IP 上限');
 // 5 源码口径：面板复检/must/守卫/leave/换标识
 ok(panel.includes('freshTaskForPush')
   && panel.includes('任务刚已完成，不能改派')
-  && panel.includes('他还在线，确认接管全部？'),
+  && panel.includes("pushEvent('takeover-request'"),
 '改派/接管发布后复检');
 ok(panel.includes('队员 must 只取当前房')
   && panel.includes('清失效绑定'), '队员快照 must 当前房+清失效绑定');
@@ -184,7 +184,7 @@ ok(panel.includes('resetMemberId')
   && panel.includes('换一个成员标识再加入'), '换成员标识入口');
 ok(sidebar.includes('freshTeamSide')
   && sidebar.includes('任务刚已完成，不能改派')
-  && sidebar.includes('他还在线，确认接管？'),
+  && sidebar.includes("type: 'takeover-request'"),
 '右键分配/接管发布后复检');
 
 console.log(`team-0417 contract: ${n} checks passed`);

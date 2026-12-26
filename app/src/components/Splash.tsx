@@ -21,7 +21,12 @@ export default function Splash(p: { leaving: boolean }) {
     const draw = (now: number) => {
       const dpr = Math.min(2, devicePixelRatio || 1);
       const w = cv.clientWidth, h = cv.clientHeight;
-      if (cv.width !== w * dpr) { cv.width = w * dpr; cv.height = h * dpr; }
+      // 画布像素宽高取整后比较：w*dpr 非整数时旧写法每帧
+      // 都判定尺寸变了、重置画布（清空重绘=白色闪烁+卡顿）
+      const pw = Math.round(w * dpr), ph = Math.round(h * dpr);
+      if (cv.width !== pw || cv.height !== ph) {
+        cv.width = pw; cv.height = ph;
+      }
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       ctx.clearRect(0, 0, w, h);
       const cx = w / 2, cy = h / 2 - 30;

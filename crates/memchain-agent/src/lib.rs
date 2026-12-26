@@ -12,7 +12,7 @@ pub use blackboard::{
 pub use rate::{estimate_tokens, LaneRate, RateSnapshot, RateTracker};
 
 pub use execute::{
-    execute_multi, execute_multi_with_events, execute_multi_with_progress, ProgressEvent, split_plan_parts, AgentCaller, AgentError, LANE_CANCELLED, MAX_LANES,
+    execute_multi, execute_multi_with_events, execute_multi_with_events_budget, execute_multi_with_progress, ProgressEvent, split_plan_parts, AgentCaller, AgentError, LANE_CANCELLED, MAX_LANES,
     DirectoryCaller, ModelCaller, MultiOutcome, StepResult, CONVERGED_MARK, MAX_DISCUSS_ROUNDS,
     MAX_DISCUSS_TRANSCRIPT_CHARS,
 };

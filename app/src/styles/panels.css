@@ -507,10 +507,13 @@ html[data-theme="light"] .team-deco-info span{display:none}
 .team-deco{position:sticky!important;top:50vh!important;transform:translateY(-50%)!important;z-index:999!important;backdrop-filter:none!important;-webkit-backdrop-filter:none!important;filter:none!important;pointer-events:auto!important}
 .team-deco>button,.team-deco-info button{font-size:22px!important;min-height:56px}
 .team-deco svg{width:28px!important;height:28px!important}
-.team-overlay{z-index:40}
+/* 抽屉遮罩恢复原层级 90：末段残留覆盖成 40 后，fixed
+   deco(z200) 浮在添加队员/好友抽屉之上且可点穿，弹窗挡路/
+   层级错乱。deco 降到 60：仍压内容、低于抽屉遮罩与弹窗。 */
+.team-overlay{z-index:90}
 .team-deco{position:sticky!important;overflow:visible!important}
 /* 0.4.83 Avery：deco 真固定垂直居中、点击有效、布局对齐 */
-.team-deco{position:fixed!important;left:88px;top:50%!important;transform:translateY(-50%)!important;z-index:200!important;width:64px!important;pointer-events:auto!important}
+.team-deco{position:fixed!important;left:88px;top:50%!important;transform:translateY(-50%)!important;z-index:60!important;width:64px!important;pointer-events:auto!important}
 .team-refactor-layout{margin-left:80px}
 .team-inroom>.team-page-head,.team-page-wrap .team-inroom>.team-announce,.team-inroom>.form-err,.team-inroom>.team-invites{margin-left:80px!important}
 @media(max-width:760px){.team-deco{position:static!important;transform:none!important;width:100%!important}.team-refactor-layout{margin-left:0}.team-inroom>.team-page-head{margin-left:0!important}}

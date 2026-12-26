@@ -47,10 +47,10 @@ export default function LaneRateTable({ live }: { live: boolean }) {
       <div className="lane-rate-head">
         {IconGauge}
         <span>
-          聚合 {fmtRate(snap.aggRate1s)} tok/s
+          聚合 {snap.estimated ? '≈' : ''}{fmtRate(snap.aggRate1s)} tok/s
           <span className="lane-rate-sub">
             （5s 窗口 {fmtRate(snap.aggRate5s)} tok/s · 共 {snap.totalTokens} token
-            {snap.estimated ? ' · 含估算' : ''} · 已用 {snap.elapsedSecs.toFixed(0)}s）
+            {snap.estimated ? ' · 含估算' : ' · usage真值'} · 已用 {snap.elapsedSecs.toFixed(0)}s）
           </span>
         </span>
       </div>
@@ -70,9 +70,12 @@ export default function LaneRateTable({ live }: { live: boolean }) {
           </span>
           <span className="lane-rate-num">
             {l.tokens} token{l.estimated ? '（估算）' : ''}
+            {l.reasoningTokens > 0 ? ` · 推理${l.reasoningTokens}` : ''}
           </span>
           <span className="lane-rate-num lane-rate-sub">
-            {l.done ? (l.failed ? '失败' : '完成') : `${l.elapsedSecs.toFixed(0)}s`}
+            {l.phase ? `${l.phase} · ` : ''}
+            模型{l.modelSecs.toFixed(0)}s/工具{l.toolSecs.toFixed(0)}s
+            {' · '}{l.done ? (l.failed ? '失败' : '完成') : `${l.elapsedSecs.toFixed(0)}s`}
           </span>
         </div>
       ))}

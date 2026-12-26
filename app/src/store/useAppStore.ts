@@ -9,7 +9,7 @@ import {
   composeStoredText, findMentions, type MentionBlock,
 } from '../lib/compose';
 import type {
-  Attachment, EffortLevel, Health, MentionItem, ModelOption, MultiConfig,
+  Attachment, EffortLevel, Health, MemoryNode, MentionItem, ModelOption, MultiConfig,
   AppPrefs, PermissionMode, Provider, RightTab, Session, SettingsSection,
   ShareGroup, SidePanel, SlcStatus, TeamState,
 } from '../lib/types';
@@ -28,6 +28,7 @@ import {
   estimateTokens, loadOutbox, queueOutbox, recordUsage, removeOutbox,
 } from '../lib/agentTools';
 import { reportTokens } from '../lib/tokRate';
+import { laneRateReset } from '../lib/laneRate';
 
 const LS = {
   theme: 'memchain-theme',
@@ -60,6 +61,39 @@ const lsJson = <T,>(k: string): T | null => {
     return v ? (JSON.parse(v) as T) : null;
   } catch { return null; }
 };
+
+/** 生成中 trace 快照（刷新恢复）：多智能体/单路生成途中刷新
+ * 页面，fetch 已断、回复不会再来，但已走的流程不能无声
+ * 消失——事件推进时节流写 localStorage，加载会话时若快照
+ * 比最后一条落库消息新，补一条「被刷新打断」占位消息带
+ * trace 回看；正常完成/停止落库后清快照。 */
+const LIVE_TRACE_KEY = 'memchain-live-trace';
+let liveTraceAt = 0;
+function snapshotLiveTrace(sid: string, trace: unknown): void {
+  const now = Date.now();
+  if (now - liveTraceAt < 800) return;
+  liveTraceAt = now;
+  lsSet(LIVE_TRACE_KEY, JSON.stringify({ sid, at: now, trace }));
+}
+function clearLiveTrace(sid: string): void {
+  const v = lsJson<{ sid?: string }>(LIVE_TRACE_KEY);
+  if (v?.sid === sid) lsSet(LIVE_TRACE_KEY, null);
+}
+function takeLiveTrace(sid: string, afterCreated: number):
+  { startedAt: number; endedAt: number;
+    events: { kind: string; text: string; at: number }[] } | null {
+  const v = lsJson<{ sid?: string; at?: number; trace?: {
+    startedAt: number;
+    events: { kind: string; text: string; at: number }[];
+  } }>(LIVE_TRACE_KEY);
+  if (!v || v.sid !== sid || !v.trace?.events?.length) return null;
+  if ((v.at ?? 0) <= afterCreated) { clearLiveTrace(sid); return null; }
+  clearLiveTrace(sid);
+  return { startedAt: v.trace.startedAt, endedAt: v.at ?? Date.now(),
+    events: [...v.trace.events.slice(-79),
+      { kind: 'info', at: v.at ?? Date.now(),
+        text: '生成途中页面刷新，已收到的流程保留在此，重新发送即可继续' }] };
+}
 
 // 目标条自动设定：没手动设过目标的复杂需求对话，从该需求
 // 派生一句目标落库；手动设定/清除过的对话记在本机名单里，
@@ -400,6 +434,140 @@ export const useAppStore = create<AppState>()((set, get) => {
     set((st) => ({
       sessions: st.sessions.map((s) => (s.id === id ? fn(s) : s)),
     }));
+  // ---- 控制台实时性：黑板临时节点 + 生成期节点增量拉取 ----
+  // 黑板 fact/intent 转稳定 ID 临时 MemoryNode（board: 前缀）
+  // 合并进 session.nodes，右栏与 Alt 全屏同源自动实时；签名
+  // 不变不 setState，防闪烁/丢滚动与选中。生成结束 extract+
+  // listNodes 校准：真提炼完成临时节点退场去重，没开自动
+  // 沉淀则保留作本轮记录。单路生成期高频签名门控拉取兜底
+  // （core 中途落的节点不等结束才可见）。
+  const boardTemp = new Map<string, {
+    run: string; seq: number; sig: string;
+    nodes: MemoryNode[]; seen: Map<string, number>;
+  }>();
+  const clipTitle = (t: string) => (t.length > 36 ? `${t.slice(0, 36)}…` : t);
+  const boardNodesOf = (
+    run: string, b: api.BoardSnapshot, seen: Map<string, number>,
+  ): MemoryNode[] => {
+    const mk = (id: string, n: Omit<MemoryNode, 'id' | 'created'>): MemoryNode => {
+      if (!seen.has(id)) seen.set(id, Date.now());
+      return { ...n, id, created: seen.get(id) as number };
+    };
+    const fid = (i: number) => `board:${run}:F${i}`;
+    const out: MemoryNode[] = [];
+    for (const f of b.facts) {
+      const bad = !!f.refuted || f.correctedBy != null;
+      out.push(mk(fid(f.id), {
+        title: `F${f.id} ${clipTitle(f.text)}`,
+        body: [f.text,
+          f.evidence ? `证据：${f.evidence}` : (f.id === 0 ? '' : '（缺证据）'),
+          `来源：${f.source}`,
+          f.refuted ? '状态：已证伪' : '',
+          f.correctedBy != null ? `状态：已被 F${f.correctedBy} 纠错` : '',
+        ].filter(Boolean).join('\n'),
+        kind: f.id === 0 ? '起点' : bad ? '记错（已纠正）' : 'TAG 关键点',
+        tags: ['黑板', f.source, ...(f.refuted ? ['已证伪'] : [])],
+        keys: [`F${f.id}`], score: 1, layer: 'L1',
+        parent: f.id === 0 ? null : fid(0), source: '黑板 fact',
+      }));
+    }
+    for (const it of b.intents) {
+      const state = it.eliminated ? `已淘汰：${it.eliminated}`
+        : it.done ? `已完成${it.doneBy ? `：${it.doneBy}` : ''}`
+        : it.claimedBy ? `认领中：${it.claimedBy}` : '待认领';
+      out.push(mk(`board:${run}:I${it.id}`, {
+        title: `I${it.id} ${clipTitle(it.text)}`,
+        body: [it.text,
+          `引用：${it.refs.map((r) => `F${r}`).join(',') || '无'}`,
+          `来源：${it.source}`, `状态：${state}`].join('\n'),
+        kind: it.eliminated ? '记错（已纠正）' : 'Intent 方向',
+        tags: ['黑板', it.source, state.split('：')[0]],
+        keys: [`I${it.id}`], score: 1, layer: 'L1',
+        parent: it.refs.length ? fid(it.refs[0]) : fid(0),
+        source: '黑板 intent',
+      }));
+    }
+    for (const h of b.hints) {
+      out.push(mk(`board:${run}:H${h.id}`, {
+        title: `Hint ${clipTitle(h.text)}`,
+        body: [h.text, `来源：${h.source}`,
+          h.absorbedBy ? `状态：已由 ${h.absorbedBy} 吸收` : '状态：待吸收'].join('\n'),
+        kind: 'Hint 提示', tags: ['黑板', h.source], keys: [],
+        score: 1, layer: 'L1', parent: fid(0), source: '黑板 hint',
+      }));
+    }
+    b.rejected.slice(-20).forEach((r, i) => {
+      out.push(mk(`board:${run}:R${i}`, {
+        title: `被拒 ${clipTitle(r)}`, body: r,
+        kind: '记错（已纠正）', tags: ['黑板', '被拒'], keys: [],
+        score: 1, layer: 'L1', parent: fid(0), source: '黑板 rejected',
+      }));
+    });
+    if (b.goal) {
+      out.push(mk(`board:${run}:GOAL`, {
+        title: `目标达成 ${clipTitle(b.goal.text)}`,
+        body: [b.goal.text, `达成者：${b.goal.who}`,
+          `支撑：${b.goal.refs.map((r) => `F${r}`).join(',')}`].join('\n'),
+        kind: '目标', tags: ['黑板', b.goal.who], keys: [],
+        score: 1, layer: 'L1',
+        parent: b.goal.refs.length ? fid(b.goal.refs[0]) : fid(0),
+        source: '黑板 goal',
+      }));
+    }
+    return out;
+  };
+  const applyBoard = (sid: string, run: string, b: api.BoardSnapshot) => {
+    const prev = boardTemp.get(sid);
+    // 同轮旧序号快照（乱序/重发）直接丢；seq=0 文本兜底靠签名门控
+    if (prev && prev.run === run && b.seq > 0 && b.seq <= prev.seq) return;
+    const seen = prev && prev.run === run ? prev.seen : new Map<string, number>();
+    const nodes = boardNodesOf(run, b, seen);
+    const sig = JSON.stringify(nodes.map((n) => [n.id, n.title, n.body, n.kind, n.parent]));
+    if (prev && prev.run === run && prev.sig === sig) {
+      prev.seq = Math.max(prev.seq, b.seq);
+      return; // 签名不变不 setState：不闪烁、不丢滚动/选中
+    }
+    boardTemp.set(sid, { run, seq: b.seq, sig, nodes, seen });
+    patchLocal(sid, (s) => ({
+      ...s,
+      nodes: [...s.nodes.filter((n) => !n.id.startsWith('board:')), ...nodes],
+    }));
+  };
+  /** 真节点与临时黑板节点合并；dropTemp=校准完成临时退场 */
+  const mergeRealNodes = (
+    sid: string, real: MemoryNode[], dropTemp: boolean,
+  ): MemoryNode[] => {
+    if (dropTemp) { boardTemp.delete(sid); return real; }
+    const t = boardTemp.get(sid);
+    return t
+      ? [...real.filter((n) => !n.id.startsWith('board:')), ...t.nodes]
+      : real;
+  };
+  const nodesSig = (ns: MemoryNode[]) => ns.map((n) => {
+    let h = 0;
+    for (let i = 0; i < n.body.length; i++) h = ((h << 5) - h + n.body.charCodeAt(i)) | 0;
+    return `${n.id}|${n.title}|${n.body.length}|${h}`;
+  }).join(';');
+  /** 生成期节点增量拉取兜底：2s 一拉、签名不变不 setState、
+   * 在途不叠加、停止即停；失败静默（结束校准兜底）。 */
+  const startNodePoll = (sid: string, signal: AbortSignal) => {
+    let flying = false;
+    const timer = setInterval(() => {
+      if (signal.aborted || flying) return;
+      flying = true;
+      api.listNodes(sid).then((real) => {
+        if (signal.aborted) return;
+        const cur = get().sessions.find((s) => s.id === sid);
+        if (!cur) return;
+        const curReal = cur.nodes.filter((n) => !n.id.startsWith('board:'));
+        if (nodesSig(curReal) === nodesSig(real)) return;
+        const nodes = mergeRealNodes(sid, real, false);
+        patchLocal(sid, (s) => ({ ...s, nodes }));
+      }).catch(() => { /* 静默 */ }).finally(() => { flying = false; });
+    }, 2000);
+    return () => clearInterval(timer);
+  };
+
 
   // toast 队列：新提示不再覆盖还没读完的当前条，排队逐条显示；
   // 当前+排队上限 5 条，超了丢最旧的排队条（当前条不丢）；
@@ -451,7 +619,17 @@ export const useAppStore = create<AppState>()((set, get) => {
         const maxFetched = messages.reduce((m, x) => Math.max(m, x.created || 0), 0);
         const localNew = s.messages.filter((x) => (x.created || 0) > maxFetched
           && !messages.some((y) => y.created === x.created && y.text === x.text));
-        return { ...s, messages: [...messages, ...localNew], nodes, loaded: true };
+        const merged = [...messages, ...localNew];
+        // 生成途中刷新：补回被打断的 trace 占位（只补一次，
+        // takeLiveTrace 已清快照；本地已有同轮消息不重复补）
+        const liveTrace = localNew.length ? null
+          : takeLiveTrace(id, maxFetched);
+        if (liveTrace) merged.push({
+          role: 'assistant', text: '（上次生成被页面刷新打断）',
+          meta: '生成中断', created: liveTrace.endedAt,
+          trace: liveTrace,
+        });
+        return { ...s, messages: merged, nodes, loaded: true };
       });
       // 老对话没目标：打开即按复杂需求自动补目标条
       maybeAutoGoal(id);
@@ -955,6 +1133,7 @@ export const useAppStore = create<AppState>()((set, get) => {
       // 受理确认与整轮生成解耦：用户消息落库即 true，落库前失败即 false
       let accept!: (ok: boolean) => void;
       const accepted = new Promise<boolean>((r) => { accept = r; });
+      let stopNodePoll: (() => void) | null = null;
       void (async () => {
         try {
           // 1) 确保会话存在并已加载历史
@@ -976,6 +1155,8 @@ export const useAppStore = create<AppState>()((set, get) => {
           if (genRec) { genRec.key = sid; genRec.sid = sid; }
           set((s2) => ({ busyIds: [...new Set([...s2.busyIds.filter((x) => x !== '__new__'), sid])],
             generatingId: sid, generatingIds: [...generatingSids.keys()] }));
+          // 生成期节点实时兜底（单路/多路同开，签名门控）
+          stopNodePoll = startNodePoll(sid, abort.signal);
           const slot = (get().multi.enabled
             ? get().multi.slots[0] : '') || get().modelId;
 
@@ -995,7 +1176,9 @@ export const useAppStore = create<AppState>()((set, get) => {
           if (ws) {
             for (const a of attachments) {
               const safe = a.name.replace(/[\\/:*?"<>|]/g, '_') || '附件';
-              const rel = `attachments/${Date.now()}-${safe}`;
+              // 带附件 id：同名不同内容附件同毫秒落盘不互相覆盖，
+              // 否则两个 savedPath 指向同一文件、模型读错包
+              const rel = `attachments/${Date.now()}-${a.id}-${safe}`;
               try {
                 if ((a.kind === 'image' || a.kind === 'file') && a.dataUrl) {
                   const saved = await api.writeFileBase64(
@@ -1064,12 +1247,14 @@ export const useAppStore = create<AppState>()((set, get) => {
           //    有模型真流式，错误原因写进回复
           let reply: string;
           let replyMeta: string;
-          // 超级智能体：只用右键面板里勾选的队友路，没勾的
-          // 已同意队友不参与；勾了队友即使没开本机多智能体
-          // 也走多路并行（只跑勾选路）。
-          const pickedSupers = selectedSuperSlots(
-            get().superSelection, sid,
-            acceptedSuperSlots(get().models, sid));
+          // 超级智能体：只用勾选的队友路，且多智能体开关是总闸
+          // ——关掉时界面明说「发送走单模型」，队友路不能还在
+          // 后台参与（默认全勾时尤其会劫持普通单聊）。
+          const pickedSupers = get().multi.enabled
+            ? selectedSuperSlots(
+              get().superSelection, sid,
+              acceptedSuperSlots(get().models, sid))
+            : [];
           const ownSlots = get().multi.enabled
             ? [get().modelId ?? get().multi.slots[0],
               get().multi.slots[1], get().multi.slots[2]]
@@ -1097,16 +1282,22 @@ export const useAppStore = create<AppState>()((set, get) => {
                 slots: multiSlots,
                 task: sendText, durationMin: m.durationMin,
                 mode: m.mode ?? 'auto', effort: get().effort,
+                hints: (m.hint ?? '').split('\n').map((x) => x.trim()).filter(Boolean),
+                tokenBudget: (m.tokenBudgetWan ?? 150) * 10000,
                 signal: abort.signal, domains: get().domains, role: get().role ?? undefined, sessionId: sid,
                 onEvent: (text, kind) => { if (abort.signal.aborted) return; patchLocal(sid, (s) => ({ ...s, messages: s.messages.map((msg, i) =>
                   i === s.messages.length - 1 && msg.trace
-                    ? { ...msg, trace: { ...msg.trace, events: [...msg.trace.events.slice(-199), { kind: kind ?? 'info', at: Date.now(), text }] } } : msg) })); },
+                    ? { ...msg, trace: { ...msg.trace, events: [...msg.trace.events.slice(-199), { kind: kind ?? 'info', at: Date.now(), text }] } } : msg) }));
+                  // 多路进度快照（节流写）：生成途中刷新后回看流程
+                  const liveMsg = get().sessions.find((x) => x.id === sid)
+                    ?.messages.at(-1);
+                  if (liveMsg?.trace) snapshotLiveTrace(sid, liveMsg.trace);
+                },
+                // 黑板快照实时进控制台节点（不进 trace）
+                onBoard: (b) => { if (!abort.signal.aborted) applyBoard(sid, String(multiStart), b); },
               });
-              // 多路结果整段到达：按全程平均速率报入滑窗，
-              // 显示的是真平均 tok/s，不是一次性尖峰
-              reportTokens(Math.round(
-                estimateTokens(r.steps.map((x) => x.text).join('') + r.final)
-                / Math.max(1, (Date.now() - multiStart) / 1000) * 3));
+              // SLC 聚合 tok/s 已由 lane-rate 帧实时报入
+              // （api.runMulti），与速率表同源，不再事后补报平均
               reply = [
                 ...r.steps.map((x) => `【${x.agent} · ${x.phase}】\n${x.text}`),
                 `【主智能体结论】\n${r.final}`,
@@ -1158,6 +1349,9 @@ export const useAppStore = create<AppState>()((set, get) => {
             }
             const traceStart = Date.now();
             const genRecC = chatGenerations.get(abort);
+            // 速率表是全局单例：单聊开始先清上一轮多智能体的
+            // 残留行，不让旧各路速率串进这条单聊的流程面板
+            laneRateReset();
             if (genRecC) { genRecC.assistant = true; genRecC.meta = slot; }
             patchLocal(sid, (s) => ({
               ...s, messages: [...s.messages,
@@ -1198,6 +1392,12 @@ export const useAppStore = create<AppState>()((set, get) => {
             // 模型 usage 真值末帧到达即换真值定格；无真值全程标注估算
             const promptEst = estimateTokens(sendText);
             let realUsage = null as api.ChatUsage | null;
+            // 单路 trace 快照与多路同口径（节流，见 snapshotLiveTrace）
+            const snapTrace = () => {
+              const m = get().sessions.find((x) => x.id === sid)
+                ?.messages.at(-1);
+              if (m?.trace) snapshotLiveTrace(sid, m.trace);
+            };
             const pushTrace = (kind: string, text: string) => {
               if (abort.signal.aborted) return;
               if (kind === 'reasoning') reportTokens(estimateTokens(text));
@@ -1214,7 +1414,7 @@ export const useAppStore = create<AppState>()((set, get) => {
                     { kind, text: text.slice(0, 400), at: Date.now() }];
                 return { ...m, trace: { ...tr, events } };
               }),
-            })); };
+            })); snapTrace(); };
             let prevReplyEst = 0;
             const flush = (full: string) => {
               if (abort.signal.aborted) return;
@@ -1374,15 +1574,24 @@ export const useAppStore = create<AppState>()((set, get) => {
             notifyDone('忆链已完成', reply.replace(/\s+/g, ' ').slice(0, 100));
             showNotice('已完成 ✓');
           }
-          await api.postMessage(sid, 'assistant', reply, replyMeta)
+          // trace 随回复 meta 落库（刷新不丢）；落库后清生成中快照
+          const finalTrace = get().sessions.find((x) => x.id === sid)
+            ?.messages.at(-1)?.trace;
+          await api.postMessage(sid, 'assistant', reply,
+            api.encodeTraceMeta(replyMeta, finalTrace))
             .catch((e) => showNotice(`回复没能落库：${errText(e)}`));
+          clearLiveTrace(sid);
 
           // 5) 记忆沉淀：提炼落库后刷新右栏节点与 SLC 条
           // 设置→连接器「自动沉淀记忆点」关闭时不自动提炼（手动压缩仍可用）
           try {
             if (abort.signal.aborted) return;
-            if (get().prefs.memoryWrite) await api.extractMemory(sid);
-            const nodes = await api.listNodes(sid);
+            const wrote = get().prefs.memoryWrite;
+            if (wrote) await api.extractMemory(sid);
+            const real = await api.listNodes(sid);
+            // 校准去重：真提炼完成临时黑板节点退场、真节点为
+            // 准；没开自动沉淀则保留黑板节点作本轮记录不消失
+            const nodes = mergeRealNodes(sid, real, wrote);
             patchLocal(sid, (s) => ({ ...s, nodes }));
             refreshSlc();
           api.listShareState()
@@ -1396,6 +1605,7 @@ export const useAppStore = create<AppState>()((set, get) => {
           accept(false);
           if (!abort.signal.aborted) showNotice(`发送失败，输入已保留：${errText(e)}`);
         } finally {
+          stopNodePoll?.();
           chatGenerations.delete(abort);
           const ownsBusy = chatAborts.get(busyKey) === abort;
           if (ownsBusy) chatAborts.delete(busyKey);
@@ -1462,8 +1672,12 @@ export const useAppStore = create<AppState>()((set, get) => {
       showNotice('已停止生成，已收到的部分已保留');
       // 3) 部分回复后台落库，不阻塞 UI；失败明示
       if (sid && stoppedText) {
-        void api.postMessage(sid, 'assistant', stoppedText, stoppedMeta)
+        const stoppedTrace = get().sessions.find((x) => x.id === sid)
+          ?.messages.at(-1)?.trace;
+        void api.postMessage(sid, 'assistant', stoppedText,
+          api.encodeTraceMeta(stoppedMeta, stoppedTrace))
           .catch((e) => showNotice(`已停止，但部分回复没能落库：${errText(e)}`));
+        clearLiveTrace(sid);
       }
     },
 

@@ -2817,7 +2817,7 @@ html[data-theme="dark"] .model-pop .mp-check{color:#64d2ff}
   clip-path:polygon(33% 6px,67% 6px,94% 100%,6% 100%);
 }
 /* 顶部亮条：光源本体，亮白小条+辉光，超出项顶完整露出 */
-.nav-beam::before{content:"";position:absolute;left:33%;right:33%;top:8px;
+.nav-beam::before{content:"";position:absolute;left:33%;right:33%;top:4px;
   height:4px;border-radius:99px;background:#fff;
   box-shadow:0 0 8px 2px rgba(255,255,255,.55),
     0 0 18px 5px rgba(190,216,255,.32)}
@@ -2871,7 +2871,7 @@ html:not([data-theme="dark"]) .nav-beam::after{
       transparent 100%);
   -webkit-clip-path:polygon(calc(100% - 6px) 33%,calc(100% - 6px) 67%,0 94%,0 6%);
   clip-path:polygon(calc(100% - 6px) 33%,calc(100% - 6px) 67%,0 94%,0 6%)}
-.nav-beam.beam-left::before{left:auto;right:9px;top:33%;bottom:33%;
+.nav-beam.beam-left::before{left:auto;right:4px;top:33%;bottom:33%;
   width:4px;height:auto}
 .nav-beam.beam-left::after{left:auto;right:4px;top:24%;bottom:24%;
   width:26px;height:auto;
@@ -2902,7 +2902,8 @@ html:not([data-theme="dark"]) .nav-beam.beam-left::after{
 .rail-bar .rail-btn:not(.active),#rightTabs button:not(.sel),
 .team-tabs button:not(.on),.plug-tabs button:not(.on),
 .plug-nav button:not(.on),#setNav button:not(.on),
-#sideTabs button:not(.on),.team-drawer-tabs button:not(.on){
+#sideTabs button:not(.on),.team-drawer-tabs button:not(.on),
+.team-add-tabs button:not(.on),.team-deco button:not(.on){
   color:var(--muted)}
 @media (prefers-reduced-motion:reduce){
   .nav-beam{transition:opacity .01s linear}}

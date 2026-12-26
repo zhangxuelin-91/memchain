@@ -51,6 +51,13 @@ struct Lane {
     call_has_usage: bool,
     done: bool,
     failed: bool,
+    /// 推理 token（completion 的子集，usage 明细真值优先、
+    /// 无明细时按 reasoning_content 估算；不另加进总 token）。
+    reasoning_tokens: u64,
+    /// 工具执行累计耗时（ms，与模型等待分开记）。
+    tool_ms: u64,
+    /// 模型调用累计耗时（ms，含首字等待与生成）。
+    model_ms: u64,
     /// (时刻, 累计总 token) 采样，滑动窗口算速率。
     samples: Vec<(Instant, u64)>,
 }
@@ -67,20 +74,45 @@ impl Lane {
         if total == 0 {
             return 0.0;
         }
+        // 窗口起点累计用相邻采样线性插值：非流式工具环的
+        // usage 是整轮结束才一笔 lump 到账，旧口径取窗口前
+        // 最后一个采样作基线、分母钳到窗口长，一笔 5760 的
+        // lump 落在 5s 窗口内就报 1152 tok/s、1s 窗口却只剩
+        // 133——同一笔账两个数。插值把 lump 按其实际跨越的
+        // 等待时长摊开（生成本就发生在这段时间里），1s/5s
+        // 口径一致，不再虚报尖峰。
         let from = now.checked_sub(window).unwrap_or(self.started);
-        // 窗口起点累计：取 <=from 的最后一个采样；无则从 0 起
-        // （路比窗口年轻时分母用实际年龄，不虚报速率）。
-        let (base_t, base_total) = match self.samples.iter().rev().find(|(t, _)| *t <= from) {
-            Some((t, v)) => (*t, *v),
-            None => (self.started, 0),
-        };
-        let span = now.duration_since(base_t).as_secs_f64();
+        let base_total = interp_tokens(&self.samples, from);
+        let span = now.duration_since(from.max(self.started)).as_secs_f64();
         if span < 0.05 {
             return 0.0;
         }
-        let denom = span.min(window.as_secs_f64());
-        (total.saturating_sub(base_total)) as f64 / denom
+        ((total as f64 - base_total).max(0.0)) / span
     }
+}
+
+/// 采样序列在时刻 t 的累计 token（线性插值；t 早于首采样
+/// 取首值、晚于末采样取末值）。
+fn interp_tokens(samples: &[(Instant, u64)], t: Instant) -> f64 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    if t <= samples[0].0 {
+        return samples[0].1 as f64;
+    }
+    for w in samples.windows(2) {
+        let (t0, v0) = w[0];
+        let (t1, v1) = w[1];
+        if t <= t1 {
+            let span = t1.duration_since(t0).as_secs_f64();
+            if span <= 0.0 {
+                return v1 as f64;
+            }
+            let f = t.duration_since(t0).as_secs_f64() / span;
+            return v0 as f64 + (v1 as f64 - v0 as f64) * f;
+        }
+    }
+    samples[samples.len() - 1].1 as f64
 }
 
 /// 一路的速率快照（前端速率表一行）。
@@ -96,6 +128,10 @@ pub struct LaneRate {
     pub estimated: bool,
     pub done: bool,
     pub failed: bool,
+    /// 推理 token（总 token 的子集）。
+    pub reasoning_tokens: u64,
+    pub tool_ms: u64,
+    pub model_ms: u64,
 }
 
 /// 聚合快照：聚合速率恒等于各路速率之和、总 token 恒等于
@@ -151,6 +187,9 @@ impl RateTracker {
                     call_has_usage: false,
                     done: false,
                     failed: false,
+                    reasoning_tokens: 0,
+                    tool_ms: 0,
+                    model_ms: 0,
                     samples: vec![(now, 0)],
                 },
             );
@@ -240,6 +279,29 @@ impl RateTracker {
         l.samples.push((now, t));
     }
 
+    /// 预注册一路（主智能体等尚未调用的路先上速率表，
+    /// 状态由调用方以 phase 明示，不再等第一次调用才出现）。
+    pub fn register_lane(&mut self, lane: &str, model: &str) {
+        let now = Instant::now();
+        let l = self.lane_mut(lane, model, now);
+        l.done = false;
+        l.failed = false;
+    }
+
+    pub fn record_reasoning(&mut self, lane: &str, model: &str, delta: u64) {
+        if delta == 0 { return; }
+        let now = Instant::now();
+        self.lane_mut(lane, model, now).reasoning_tokens += delta;
+    }
+    pub fn record_tool_ms(&mut self, lane: &str, model: &str, ms: u64) {
+        let now = Instant::now();
+        self.lane_mut(lane, model, now).tool_ms += ms;
+    }
+    pub fn record_model_ms(&mut self, lane: &str, model: &str, ms: u64) {
+        let now = Instant::now();
+        self.lane_mut(lane, model, now).model_ms += ms;
+    }
+
     pub fn lane_tokens(&self, lane: &str) -> u64 {
         self.lanes.get(lane).map(|l| l.total()).unwrap_or(0)
     }
@@ -275,6 +337,9 @@ impl RateTracker {
                 estimated: l.estimated(),
                 done: l.done,
                 failed: l.failed,
+                reasoning_tokens: l.reasoning_tokens,
+                tool_ms: l.tool_ms,
+                model_ms: l.model_ms,
             })
             .collect();
         RateSnapshot {
@@ -353,6 +418,21 @@ mod tests {
         assert_eq!(l2.tokens, 33);
         assert!(l2.estimated && l2.done);
         assert_eq!(snap.total_tokens, 173);
+    }
+
+    #[test]
+    fn lump_usage_does_not_spike_window_rate() {
+        // 非流式工具环：一轮等 60s 后 usage 一笔 5760 到账。
+        // 旧口径 5s 窗口报 5760/5=1152 tok/s 虚报尖峰；
+        // 插值口径按 60s 摊开约 96 tok/s，1s/5s 一致。
+        let t0 = Instant::now();
+        let mut tr = RateTracker::at(t0);
+        tr.begin_call_at("路", "m", t0);
+        tr.record_usage_delta_at("路", "m", 5760, t0 + Duration::from_secs(60));
+        let snap = tr.snapshot_at(t0 + Duration::from_secs(64));
+        let l = &snap.lanes[0];
+        assert!(l.rate_5s < 200.0, "5s 不虚报尖峰: {l:?}");
+        assert!((l.rate_1s - l.rate_5s).abs() < 30.0, "1s/5s 口径一致: {l:?}");
     }
 
     #[test]

@@ -4,8 +4,9 @@
 // seq 事件日志：长轮询增量拉取（有新事件立刻唤醒）、本地回显、
 // 只传变化。镜像只读展示，导入才落本机。设计见
 // docs/team-collab-design.md。
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
+import { useShallow } from 'zustand/shallow';
 import * as api from '../lib/api';
 import {
   TEAM_ASSIGN_EVENT, TEAM_SIDEBAR_EVENT, TEAM_SIDEBAR_KEY,
@@ -141,8 +142,10 @@ type LanState =
   | { status: 'error'; message: string };
 
 /** 镜像/上帝视角只读消息：默认截断预览，超长可展开看全，
- * 复制按钮始终复制全文（flag/队友输出不用先展开再拖选）。 */
-function MirrorMsgText({ text, limit, showNotice }: {
+ * 复制按钮始终复制全文（flag/队友输出不用先展开再拖选）。
+ * memo：投屏四窗每轮同步重渲染时，未变消息不重建 DOM
+ * （showNotice 是 store 稳定动作，text/limit 不变即跳过）。 */
+const MirrorMsgText = memo(function MirrorMsgText({ text, limit, showNotice }: {
   text: string; limit: number; showNotice: (msg: string) => void;
 }) {
   const [expanded, setExpanded] = useState(false);
@@ -162,6 +165,30 @@ function MirrorMsgText({ text, limit, showNotice }: {
       }}>复制</button>
     </span>
   </>);
+});
+
+/** 贴底滚动容器（投屏消息/队伍聊天）：用户在底部附近时
+ * 新消息自动滚到底；用户翻上去看旧消息时不抢滚动位置。
+ * sig 变化（条数/末条长度）触发检查，首帧直接到底。 */
+function StickScroll({ className, sig, children }: {
+  className: string; sig: string; children: React.ReactNode;
+}) {
+  const ref = useRef<HTMLDivElement>(null);
+  const stickRef = useRef(true);
+  useEffect(() => {
+    const el = ref.current;
+    if (el && stickRef.current) el.scrollTop = el.scrollHeight;
+  }, [sig]);
+  return (
+    <div className={className} ref={ref}
+      onScroll={(e) => {
+        const el = e.currentTarget;
+        stickRef.current =
+          el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+      }}>
+      {children}
+    </div>
+  );
 }
 
 /** 队长机局域网地址块：可复制地址 + 同一 WiFi 提示；查不到
@@ -253,8 +280,39 @@ function LanAddressBlock({ lan, code, onRefresh, showNotice }: {
   );
 }
 
+const EMPTY_SESSIONS: never[] = [];
+
 export default function TeamPanel({ page = false }: { page?: boolean }) {
-  const s = useAppStore();
+  // 选择器订阅（fix2-A）：团队页常驻挂载，旧版整 store 订阅
+  // 让主对话流式每跳 token 都整页（投屏四窗+聊天+任务）
+  // 重渲染，自己对话卡、镜像闪。只订阅本页真用字段；
+  // sessions 仅团队页可见时订阅（后台路径读 getState 真值，
+  // 见 ensureTaskSession/effectiveTaskSessions），流式更新
+  // 不再牵动本页。sessionIdsKey 只随对话增删变，绑定对账用。
+  const s = useAppStore(useShallow((st) => ({
+    conn: st.conn,
+    panel: st.panel,
+    team: st.team,
+    sessions: st.panel === 'team' ? st.sessions : EMPTY_SESSIONS,
+    sessionIdsKey: st.sessions.map((x) => x.id).join('\0'),
+    activeId: st.activeId,
+    models: st.models,
+    modelId: st.modelId,
+    multi: st.multi,
+    superSelection: st.superSelection,
+    showNotice: st.showNotice,
+    setPanel: st.setPanel,
+    setTeam: st.setTeam,
+    refreshSessions: st.refreshSessions,
+    selectSession: st.selectSession,
+    setTeamRoomState: st.setTeamRoomState,
+    setScope: st.setScope,
+    toggleSuperSlot: st.toggleSuperSlot,
+    dropSuperSlot: st.dropSuperSlot,
+    setMulti: st.setMulti,
+    setModel: st.setModel,
+    setConsoleOpen: st.setConsoleOpen,
+  })));
   const offline = s.conn !== 'online';
   const [tab, setTab] = useState<'create' | 'join'>('create');
   const [captainUrl, setCaptainUrl] = useState('');
@@ -533,6 +591,29 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
     });
   };
   const collab = useMemo(() => reduceTeamEvents(events), [events]);
+  // 上帝视角「我的窗口」快照：只在投屏视图组装、按
+  // sessions 身份 memo。旧版渲染 IIFE 内每帧全量重映射
+  // 全部对话消息/节点且 at=Date.now() 页脚时间每跳闪烁；
+  // at 改最新对话 updated，顺序同发布口径（新→旧前 50，父链不易被截断成孤儿）。
+  const myGodSnap = useMemo<TeamSnapshot | null>(() => {
+    if (teamView !== 'god' || s.panel !== 'team') return null;
+    const sessions = s.sessions.filter((x) => !x.archived)
+      .sort((a, b) => b.updated - a.updated).slice(0, 50)
+      .map((x) => ({
+        id: x.id, title: x.title, goal: x.goal,
+        parent: x.parent, updated: x.updated,
+        messages: x.messages.map((m) => ({
+          role: m.role, text: m.text, meta: m.meta })),
+        nodes: x.nodes.map((n) => ({
+          id: n.id, title: n.title, body: n.body,
+          kind: n.kind, tags: n.tags, keys: n.keys,
+          score: n.score, layer: n.layer, parent: n.parent })),
+      }));
+    return {
+      kind: 'snapshot' as const,
+      at: sessions[0]?.updated ?? 0, sessions,
+    };
+  }, [teamView, s.panel, s.sessions]);
   // 备注优先显示名（本机备注，memchain-team-remarks）：
   // 席位/看板/聊天/卡片/菜单贯穿，原名在备注时小字保留
   const origName = (id: string): string =>
@@ -542,7 +623,10 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
   // 本机真实存在时以事件为准（清 localStorage/换机后左栏
   // 头像、接管、打开子对话仍对得上，不靠本机缓存单点）。
   const effectiveTaskSessions = useMemo(() => {
-    const localIds = new Set(s.sessions.map((x) => x.id));
+    // 后台也算（左栏头像/自动导入）：只认 id 集合，不订阅
+    // sessions 本体，流式 token 不触发重算
+    const localIds = new Set(
+      s.sessionIdsKey ? s.sessionIdsKey.split('\0') : []);
     // 跨房间绑定过滤（0.4.12）：只认当前房任务或本房
     // 新建绑定的 taskId，旧房 taskSessions 不串进来
     // （否则左栏头像/改派都指着旧房任务）。
@@ -558,14 +642,14 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
       }
     }
     return out;
-  }, [taskSessions, collab.tasks, s.sessions]);
+  }, [taskSessions, collab.tasks, s.sessionIdsKey]);
   // 清失效绑定（0.4.17）：事件已拉到且对话列表已加载
   // 时，任务不在当前房/对话已删的绑定从 state 与
   // localStorage 一起清，不让旧房绑定长期占 must/头像。
   useEffect(() => {
-    if (!events.length || !s.sessions.length) return;
+    if (!events.length || !s.sessionIdsKey) return;
     const currentTaskIds = new Set(collab.tasks.map((t) => t.id));
-    const localIds = new Set(s.sessions.map((x) => x.id));
+    const localIds = new Set(s.sessionIdsKey.split('\0'));
     setTaskSessions((prev) => {
       const valid = Object.entries(prev).filter(([taskId, sessionId]) =>
         (currentTaskIds.has(taskId)
@@ -579,9 +663,9 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
       } catch { /* state 已清，下次发布再清 localStorage */ }
       return cleaned;
     });
-    // collab.tasks/sessions 变化时对账即可
+    // collab.tasks/对话增删变化时对账即可
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [collab.tasks, s.sessions, events.length]);
+  }, [collab.tasks, s.sessionIdsKey, events.length]);
   const myId = s.team?.role === 'captain' ? CAPTAIN_ID : (s.team?.memberId ?? '');
   const roomKey = s.team
     ? `${s.team.role}|${s.team.captainUrl ?? ''}|${s.team.code}` : '';
@@ -608,7 +692,7 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
   const handledTransferRef = useRef('');
   const profileSigRef = useRef('');
   const profileRetryRef = useRef(0);
-  // 自动快照：内容签名不变不发、发送中不重入、两次至少隔 20 秒
+  // 自动快照：内容签名不变不发、发送中不重入、两次至少隔 10 秒
   const autoSnapSigRef = useRef('');
   const autoSnapCheapRef = useRef('');
   const autoSnapBusyRef = useRef(false);
@@ -631,6 +715,10 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
   const heartbeatProbeRef = useRef<{
     seq: number; sentAt: number; ackAt: number;
   } | null>(null);
+  // 待我回执的接管请求在场标记：不在团队页时心跳时钟
+  // 本可停跳（防整页重渲染），但接管弹窗过期判定靠时钟，
+  // 有待回执请求时照常跳，弹窗到期自动消失不挂死。
+  const pendingTakeoverRef = useRef(false);
   // 聊天在途文本集合：连按回车/双击发送时输入框状态还没
   // 清空，同一句会以不同 id 发两次；同文本在途只发一次。
   const sendingChatRef = useRef(new Set<string>());
@@ -823,7 +911,7 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
     // 廉价签名先行：入选对话元数据没变就跳过，不读未加载
     // 对话、不组装全量快照（旧版每 15 秒检查都把 50 个
     // 对话全量读一遍+stringify 签名，内容没变也卡主线程）。
-    // skipped 同样更新 autoSnapAt，下轮检查推迟满 20 秒。
+    // skipped 同样更新 autoSnapAt，下轮检查推迟满 10 秒。
     const cheapSig = snapshotCheapSignature(kind, [
       ...sessions.map((x) => ({
         id: x.id, title: x.title, goal: x.goal, parent: x.parent,
@@ -922,7 +1010,7 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
       throw new Error('任务对话没能进快照，分配中止（不交接只有标题的任务）');
     }
     // 签名在截断后算：旧版签全量、发截断版，被截掉的
-    // 尾部对话一变签名就变，自动发布每 20 秒重发同一份
+    // 尾部对话一变签名就变，自动发布每 10 秒重发同一份
     // 截断快照，白占局域网与房间日志。
     const sig = JSON.stringify({ ...snapshot, at: 0 });
     if (auto && sig === autoSnapSigRef.current) {
@@ -1055,20 +1143,32 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
       }
     }
     eventsRef.current = merged.events;
-    if (r.banned) setBannedIds(r.banned);
+    const bannedNow = r.banned;
+    if (bannedNow) setBannedIds((prev) => (
+      JSON.stringify(prev) === JSON.stringify(bannedNow)
+        ? prev : bannedNow));
     cursorRef.current = Math.max(merged.cursor, reset ? 0 : cursorRef.current);
     if (r.truncated) cursorRef.current = merged.cursor;
-    setEvents(merged.events);
+    // 无新事件（长轮询超时回空/心跳剪枝后内容等价）不写
+    // 状态：旧版每轮 setEvents+setTeam(updatedAt) 整页重
+    // 渲染，投屏四窗跟着闪、主对话被牵连。added=0 且非
+    // reset/truncated 时 merged 与现事件集等价（已剪枝）。
+    if (merged.added > 0 || reset || r.truncated) {
+      setEvents(merged.events);
+    }
     const team = useAppStore.getState().team;
     if (team) {
       const codeNow = migratedCode || team.code;
       rosterRoomRef.current =
         `${team.role}|${team.captainUrl ?? ''}|${codeNow}`;
       goneStreakRef.current = 0;
-      useAppStore.getState().setTeam({
-        ...team, code: codeNow,
-        members: r.members, seq: r.seq, updatedAt: Date.now(),
-      });
+      if (migratedCode || team.seq !== r.seq
+        || JSON.stringify(team.members) !== JSON.stringify(r.members)) {
+        useAppStore.getState().setTeam({
+          ...team, code: codeNow,
+          members: r.members, seq: r.seq, updatedAt: Date.now(),
+        });
+      }
       if (migratedCode) {
         useAppStore.getState().showNotice(
           `队长已把房间码改成 ${migratedCode}，你已自动迁移、不用重新加入`
@@ -1079,8 +1179,11 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
     const confirmed = new Set(
       reducedPull.chat
         .map((m) => `${m.from}\0${m.id}`));
-    setPendingChat((prev) => prev.filter(
-      (m) => !confirmed.has(`${m.from}\0${m.id}`)));
+    setPendingChat((prev) => {
+      const next = prev.filter(
+        (m) => !confirmed.has(`${m.from}\0${m.id}`));
+      return next.length === prev.length ? prev : next;
+    });
     return true;
   };
 
@@ -1239,7 +1342,10 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
   useEffect(() => {
     if (!roomKey || offline) return;
     const iv = setInterval(() => {
-      setNowTick(Date.now());
+      // 时钟只在团队页可见/有接管待回执时跳：旧版无条件
+      // 每 10 秒整页重渲染，人在主对话也被牵连卡顿
+      if (useAppStore.getState().panel === 'team'
+        || pendingTakeoverRef.current) setNowTick(Date.now());
       if (leavingRef.current) return;
       const st = useAppStore.getState();
       if (!st.team) return;
@@ -1273,15 +1379,18 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [roomKey, offline]);
   // 自动快照：进房/对话变化后自动发布工作区，队长看队员、
-  // 队员看队长都不用手动点发布。15 秒检查一次，内容签名
-  // 不变不发（publish 内比对），解散/离线不发，失败下轮重试
-  // 不弹错打扰聊天；手动发布按钮保留作立即刷新。
+  // 队员看队长都不用手动点发布。5 秒检查、两次发布至少
+  // 隔 10 秒（旧版 15 秒 tick+20 秒门控相位错开，实际
+  // 镜像延迟可达约 30 秒，投屏看队友进度明显滞后）；
+  // 内容签名不变不发（publish 廉价签名先行，空转便宜），
+  // 解散/离线不发，失败下轮重试不弹错打扰聊天；
+  // 手动发布按钮保留作立即刷新。
   useEffect(() => {
     if (!roomKey || offline || !syncLive || collab.dissolved) return;
     let stopped = false;
     const tick = () => {
       if (stopped || leavingRef.current || autoSnapBusyRef.current) return;
-      if (Date.now() - autoSnapAtRef.current < 20_000) return;
+      if (Date.now() - autoSnapAtRef.current < 10_000) return;
       const team = useAppStore.getState().team;
       if (!team) return;
       autoSnapBusyRef.current = true;
@@ -1291,7 +1400,7 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
         .finally(() => { autoSnapBusyRef.current = false; });
     };
     const first = setTimeout(tick, 3_000);
-    const iv = setInterval(tick, 15_000);
+    const iv = setInterval(tick, 5_000);
     return () => { stopped = true; clearTimeout(first); clearInterval(iv); };
     // publish 只用 getState/ref，房间/同步状态变化重启即可
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -1358,7 +1467,10 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
       try {
         const list = await api.teamInvites();
         if (stopped) return;
-        setInvites(list);
+        // 签名不变不写状态：旧版每 5 秒无条件 setInvites
+        // 新数组，隐藏页也整页重渲染牵连主对话
+        setInvites((prev) => (
+          JSON.stringify(prev) === JSON.stringify(list) ? prev : list));
         for (const inv of list) seenInviteIdsRef.current.add(inv.id);
         // 新邀请走居中大弹窗（alertsBlock），不再顶部小字提示
         // 已过期/已处理的 id 不再占已见集合，重发同房间能再提醒
@@ -2914,6 +3026,7 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
           || r.expiresAt > nowTick + clockOffsetMs))
       .sort((a, b) => a.seq - b.seq)[0]
     : undefined;
+  pendingTakeoverRef.current = !!pendingTakeoverForMe;
   const respondTakeover = async (accept: boolean) => {
     if (!pendingTakeoverForMe || takeoverResponding) return;
     setTakeoverResponding(true);
@@ -3173,11 +3286,11 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
     const sentTitle = taskTitle.trim();
     setError(null);
     try {
-      const parent = s.sessions.find(
+      const parent = useAppStore.getState().sessions.find(
         (x) => x.id === (parentSessionId || s.activeId));
       let childId = '';
       if (assignee && assignee !== CAPTAIN_ID && !rosterMembers.includes(assignee)) throw new Error('指派的队员已不在房间，重新选人');
-      if (existingChildId && s.sessions.find((x) => x.id === existingChildId)?.parent === parent?.id) {
+      if (existingChildId && useAppStore.getState().sessions.find((x) => x.id === existingChildId)?.parent === parent?.id) {
         childId = existingChildId;
       } else if (parent) {
         const child = await api.createSession(sentTitle, parent.id);
@@ -3325,13 +3438,13 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
       checkParent();
       let parentLocal = effectiveTaskSessions[task.id];
       if (!parentLocal
-        || !s.sessions.some((x) => x.id === parentLocal)) {
+        || !useAppStore.getState().sessions.some((x) => x.id === parentLocal)) {
         parentLocal = await ensureTaskSession(task);
       }
       const draft = subtaskDraftRef.current;
       const reuse = draft && draft.parentTaskId === task.id
         && draft.title === title
-        && s.sessions.some((x) => x.id === draft.childId)
+        && useAppStore.getState().sessions.some((x) => x.id === draft.childId)
         ? draft : null;
       const childId = reuse?.childId
         ?? (await api.createSession(title, parentLocal)).id;
@@ -3376,11 +3489,23 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
    * 不再只建一个同名空对话——分配/改派/接管交接的是
    * 内容。快照里还没有该对话时报错等同步，不建空对话
    * 冒充已交接（建了绑定后快照到了也不会再导入）。
-   * 无 childSessionId 的旧任务才新建子对话挂主对话下。 */
-  const ensureTaskSession = async (task: TeamTask): Promise<string> => {
+   * 无 childSessionId 的旧任务才新建子对话挂主对话下。
+   * 同任务并发调用合并为一次（自动导入与用户点「接受
+   * 并打开」/开始任务并发时，旧版两路都见无绑定、各导入
+   * 一份重复对话）。 */
+  const ensureInFlightRef = useRef(new Map<string, Promise<string>>());
+  const ensureTaskSession = (task: TeamTask): Promise<string> => {
+    const flying = ensureInFlightRef.current.get(task.id);
+    if (flying) return flying;
+    const p = ensureTaskSessionImpl(task)
+      .finally(() => ensureInFlightRef.current.delete(task.id));
+    ensureInFlightRef.current.set(task.id, p);
+    return p;
+  };
+  const ensureTaskSessionImpl = async (task: TeamTask): Promise<string> => {
     const bound = effectiveTaskSessions[task.id];
     const boundSession = bound
-      ? s.sessions.find((x) => x.id === bound) : undefined;
+      ? useAppStore.getState().sessions.find((x) => x.id === bound) : undefined;
     // 候选进度先挑好（队长快照精确版 vs 队员快照交接版，
     // 选最新有消息、节点并集，见 pickTaskSnapshotSession）：
     // 已绑定不再短路——改派交接的新进度比本机绑定版新时
@@ -3425,7 +3550,7 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
       const parentTask = collab.tasks.find((t) => t.id === task.parentTaskId);
       if (parentTask) parentLocalId = await ensureTaskSession(parentTask);
     } else if (task.parentSessionId
-      && s.sessions.some((x) => x.id === task.parentSessionId)) {
+      && useAppStore.getState().sessions.some((x) => x.id === task.parentSessionId)) {
       parentLocalId = task.parentSessionId;
     } else if (task.parentSessionId && collab.captainSnapshot) {
       const snap = collab.captainSnapshot.sessions
@@ -3745,8 +3870,25 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
 
   /** 成员把镜像对话导入本机：新会话 + 消息 + 记忆节点（父链
    * 重映射）。回本机会话 id（任务子对话挂父级用）；已导入
-   * 过回持久映射里的 id，映射丢失/对话已删回 null 不冒充。 */
-  const importMirrorImpl = async (
+   * 过回持久映射里的 id，映射丢失/对话已删回 null 不冒充。
+   * 同 importKey 并发合并：旧版两路并发都在 createSession
+   * 前查不到进度、各建一份重复对话。 */
+  const importInFlightRef = useRef(
+    new Map<string, Promise<string | null>>());
+  const importMirrorImpl = (
+    snap: TeamSnapshotSession,
+    opts?: { parentLocalId?: string; title?: string },
+  ): Promise<string | null> => {
+    const key = `${s.team?.captainUrl ?? ''}|${s.team?.code ?? ''}`
+      + `|${snap.id}|${snap.updated}`;
+    const flying = importInFlightRef.current.get(key);
+    if (flying) return flying;
+    const p = importMirrorOnce(snap, opts)
+      .finally(() => importInFlightRef.current.delete(key));
+    importInFlightRef.current.set(key, p);
+    return p;
+  };
+  const importMirrorOnce = async (
     snap: TeamSnapshotSession,
     opts?: { parentLocalId?: string; title?: string },
   ): Promise<string | null> => {
@@ -5048,7 +5190,7 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
           申请队员的智能体作用到这个对话：对方弹窗同意后，
           勾选谁、发送时就用谁的模型并行解题，没勾的不参与；
           经他电脑中转、密钥不出他电脑。勾选会同时开启你的
-          多智能体（本机三路 + 勾选队友），主智能体汇总裁决。
+          多智能体（本机三路 + 勾选队友），主智能体汇总裁决。难度路由：简单题只跑首路、未命中升级三路、难题才全路并行（达不到提速的路数默认不开，预计收益发送时明示）；弱路无新事实自动摘除。
           {superAcceptedSlots.length > 0
             ? `当前已勾选 ${superPicked.length}/${superAcceptedSlots.length} 路队友。`
             : ''}
@@ -5542,21 +5684,11 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
           const ordered = [...godOrder.filter((id) => allIds.includes(id)),
             ...allIds.filter((id) => !godOrder.includes(id))];
           const snapOf = (id: string): TeamSnapshot | null => (
-            id === CAPTAIN_ID ? snapshot
-            : id === myId ? {
-              kind: 'snapshot' as const, at: Date.now(),
-              sessions: s.sessions.filter((x) => !x.archived)
-                .slice(0, 20).map((x) => ({
-                  id: x.id, title: x.title, goal: x.goal,
-                  parent: x.parent, updated: x.updated,
-                  messages: x.messages.map((m) => ({
-                    role: m.role, text: m.text, meta: m.meta })),
-                  nodes: x.nodes.map((n) => ({
-                    id: n.id, title: n.title, body: n.body,
-                    kind: n.kind, tags: n.tags, keys: n.keys,
-                    score: n.score, layer: n.layer, parent: n.parent })),
-                })),
-            } : collab.memberSnapshots[id] ?? null);
+            // 本人窗口走本机实时组装（队长也不等自己发布的
+            // 快照回流），队长窗口（队员视角）走发布快照
+            id === myId ? myGodSnap
+            : id === CAPTAIN_ID ? snapshot
+            : collab.memberSnapshots[id] ?? null);
           const moveWin = (id: string, dir: -1 | 1) => {
             const cur = [...ordered];
             const i = cur.indexOf(id); const j = i + dir;
@@ -5632,6 +5764,7 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
                           <button onClick={() => setGodFocus(
                             godFocus === id ? '' : id)}>
                             {godFocus === id ? '还原' : '放大'}</button>
+                          {(id === myId || team.role === 'captain') && (
                           <button className="take" disabled={busy}
                             onClick={() => takeoverWin(id)}>
                             {id === myId ? '回我的对话'
@@ -5640,6 +5773,7 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
                                   && r.toMemberId === id)
                                 ? '已请求接管，等对方同意'
                                 : '接管控制'}</button>
+                          )}
                         </span>
                       </header>
                       <div className="team-god-clone">
@@ -5665,7 +5799,8 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
                             {sess ? sess.title : '暂无对话'}
                             {sess?.goal ? <small>目标：{sess.goal}</small> : null}
                           </div>
-                          <div className="team-god-msgs">
+                          <StickScroll className="team-god-msgs"
+                            sig={`${sess?.id ?? ''}:${sess?.messages.length ?? 0}:${sess?.messages[sess.messages.length - 1]?.text.length ?? 0}`}>
                             {(sess?.messages ?? []).map((m, i) => (
                               <div key={`${sess?.id ?? ''}-${i}`}
                                 className={`team-god-msg ${m.role}`}>
@@ -5675,7 +5810,7 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
                             ))}
                             {sess && sess.messages.length === 0
                               && <p className="mp-intro">暂无消息</p>}
-                          </div>
+                          </StickScroll>
                           <div className="team-god-composer" aria-hidden="true">
                             <span>{online
                               ? '投屏只读 · 点接管控制发请求，对方弹窗同意后接管'
@@ -5978,13 +6113,13 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
               </>)}
               {teamDrawer === 'chat' && (<>
         <section className="team-mod">
-        <h2 className="team-mod-t">消息</h2><div className="team-wx"><div className="team-wx-list"><button className="on">队伍群聊<small>{chatMsgs.length} 条</small></button><button onClick={() => setTeamDrawer('friends')}>好友私信<small>申请 · 私信</small></button></div><div className="team-wx-main"><div className="team-chat">
+        <h2 className="team-mod-t">消息</h2><div className="team-wx"><div className="team-wx-list"><button className="on" aria-pressed="true" onClick={() => setTeamDrawer('chat')}>队伍群聊<small>{chatMsgs.length} 条</small></button><button onClick={() => setTeamDrawer('friends')}>好友私信<small>申请 · 私信</small></button></div><div className="team-wx-main"><StickScroll className="team-chat" sig={`${chatMsgs.length}:${chatMsgs[chatMsgs.length - 1]?.id ?? ''}`}>
           {chatMsgs.length === 0 && (
             <p className="mp-intro">还没有消息，打个招呼开始协同。</p>
           )}
           {chatMsgs.map((m) => (
             <div
-              key={m.id}
+              key={`${m.from}:${m.id}`}
               className={`team-chat-msg${m.from === myId ? ' mine' : ''}`}
             >
               <b>{nameOf(m.from)}
@@ -6003,7 +6138,7 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
               )}
             </div>
           ))}
-        </div>
+        </StickScroll>
         <div style={{ display: 'flex', gap: 8, marginTop: 8 }}>
           <input
             className="team-input" style={{ marginTop: 0, flex: 1, minWidth: 0 }}

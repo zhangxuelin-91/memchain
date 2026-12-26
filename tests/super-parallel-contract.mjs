@@ -47,13 +47,13 @@ check('队员路流式逐块（无整段 r.text 缓冲）',
   side.includes('r.body.getReader()') && !side.includes('const text = await r.text()'));
 check('本机路每路独立 core 通道', side.includes("laneChannel(`super${laneIdx}`)"));
 check('chat 按会话分通道池', side.includes("laneChannel(`chat${"));
-check('首轮全部路 map 并行发出', side.includes('Promise.allSettled(slots.map((slot, i) =>'));
+check('首轮 bootstrap 限时等首信号后全部路并行', side.includes('bootstrapWaitMs') && side.includes('Promise.allSettled(lanePromises.map'));
 check('GOAL 早停 AbortController', side.includes('stopOthers(i)')
   && side.includes('laneCtl.forEach'));
 check('lane-rate 速率事件', side.includes("kind: 'lane-rate'"));
 check('慢路宽限放弃明示', side.includes('stragglerGraceMs')
   && side.includes('已放弃慢路'));
-check('跟进轮 claim 认领', side.includes('board.claimNext(`路${i + 1}`)'));
+check('跟进轮 claim 认领', side.includes('board.claimBest'));
 
 console.log(`\n${pass} pass, ${fail} fail`);
 process.exit(fail ? 1 : 0);

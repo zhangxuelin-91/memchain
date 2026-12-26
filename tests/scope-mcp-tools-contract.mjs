@@ -35,7 +35,7 @@ ok('core scope op 分发', main.includes('"scope.set" => routes::handle_scope_se
 ok('health chatTools', routes.includes('("chatTools".into(), Json::Bool(true))'));
 ok('chat 生效名单取交集', routes.includes('memchain_skills::effective_scope(&requested, cap.as_ref())'));
 ok('工具环注册表连接', routes.includes('McpToolRegistry::connect_scoped'));
-ok('工具环真调用回注', routes.includes('registry.execute(&call.name, &call.arguments)')
+ok('工具环真调用回注', routes.includes('r.execute(&call.name, &call.arguments)')
   && routes.includes('ChatMessage::tool_result'));
 ok('不再明说不能调用 MCP', !routes.includes('当前聊天通道还没有 MCP 工具调用能力'));
 ok('注册表只连作用域内', mcp.includes('pub fn connect_scoped')

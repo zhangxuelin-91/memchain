@@ -452,8 +452,11 @@ try {
     laneEvents.filter((e) => e.kind === 'lane-start').length === 3
     && laneEvents.filter((e) => e.kind === 'lane-done').length === 3,
     JSON.stringify(laneEvents.map((e) => `${e.kind}:${e.agent}:${e.text}`)).slice(0, 400));
-  check('超级', '汇总 steps=3 且 final 非空不重复',
-    multiResult?.steps?.length === 3 && !!multiResult?.final,
+  // Cairn 黑板架构：steps = 3 路 + 1 黑板 fact-intent 步
+  check('超级', '汇总 steps=3路+黑板 且 final 非空不重复',
+    multiResult?.steps?.length === 4
+    && multiResult.steps.filter((x) => x.phase === 'fact-intent').length === 1
+    && !!multiResult?.final,
     `steps=${multiResult?.steps?.map((s) => s.agent)} final=${String(multiResult?.final).slice(0, 120)}`);
   // 被选队友离线：一路失败不拖死全队
   await killSidecar('m2');
@@ -464,7 +467,9 @@ try {
   const offResult = superOffline.events.find((e) => e.multi_result)?.multi_result;
   check('超级', '一路队友离线：该路失败明示、其余完成、仍有汇总',
     offEvents.some((e) => e.kind === 'lane-failed')
-    && offResult?.steps?.length === 3 && !!offResult?.final,
+    && offResult?.steps?.some((x) => x.phase === '失败')
+    && offResult?.steps?.some((x) => x.phase === 'fact-intent')
+    && !!offResult?.final,
     `events=${JSON.stringify(offEvents.map((e) => e.kind))} steps=${JSON.stringify(offResult?.steps?.map((s) => s.phase))}`);
   url.m2 = await startSidecar('m2');
   // 未同意直接用 team-super 槽位应被拒

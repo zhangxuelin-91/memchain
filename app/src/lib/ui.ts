@@ -4,8 +4,24 @@ export { scrubVerbatimText } from './paths';
 import { scrubVerbatimText } from './paths';
 /** 统一错误文案：Error 取 message、其余 String 化，再剥 verbatim 路径前缀。
  * 各组件原各写一份同名 errText（九处），收敛到此单一真源。 */
-export const errText = (e: unknown): string =>
-  scrubVerbatimText(e instanceof Error ? e.message : String(e));
+export const errText = (e: unknown): string => {
+  const raw = scrubVerbatimText(
+    e instanceof Error ? e.message : String(e)).trim();
+  if (!raw) return '出了点问题，稍后再试';
+  if (/[\u4e00-\u9fff]/.test(raw)) return raw;
+  // 非 ApiError 的英文天书（fetch/浏览器层）先给中文下一步，
+  // 原文保留括号内供排查；ApiError 已在 api.ts humanize 过
+  const low = raw.toLowerCase();
+  const wrap = (zh: string) => `${zh}（原文：${raw.slice(0, 120)}）`;
+  if (/failed to fetch|network|load failed/.test(low)) {
+    return wrap('连不上本地服务，正在自动重连，稍后再试');
+  }
+  if (/abort|timeout|timed out/.test(low)) return wrap('请求超时，稍后再试');
+  if (/permission|denied|not allowed/.test(low)) {
+    return wrap('没有权限做这一步，检查权限档位或系统授权');
+  }
+  return wrap('出了点问题，稍后再试');
+};
 // 剪贴板 API 在非安全上下文/旧 WebView 里可能不存在，
 // navigator.clipboard?.writeText(...) 会静默什么都不做——
 // 这里统一走「API → 隐藏 textarea 兜底」，成败如实返回。

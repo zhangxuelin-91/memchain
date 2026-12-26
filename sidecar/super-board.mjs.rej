@@ -1,0 +1,59 @@
+--- sidecar/super-board.mjs
++++ sidecar/super-board.mjs
+@@ -40,6 +45,31 @@ export function makeSuperBoard(task) {
+   const trace = [];
+   let goal = null;
+   let goalRefs = [];
++  let seq = 0;
++  let lastSig = '';
++  const snapshot = () => ({
++    seq,
++    facts: facts.map(f => ({ id: f.id, text: f.text, source: f.source,
++      evidence: f.evidence ?? null, refuted: refuted.has(f.id),
++      correctedBy: corrected.has(f.id) ? corrected.get(f.id) : null })),
++    intents: intents.map(it => ({ id: it.id, text: it.text,
++      refs: [...it.refs], source: it.source,
++      eliminated: it.eliminated ?? null, claimedBy: it.claimedBy ?? null,
++      done: !!it.done, doneBy: it.doneBy ?? null })),
++    hints: hints.map((h, i) => ({ id: i, text: h.text, source: h.source,
++      absorbedBy: h.absorbedBy ?? null })),
++    goal: goal ? { who: goal.who, text: goal.text, refs: [...goalRefs] } : null,
++    rejected: [...rejected],
++  });
++  const notify = () => {
++    if (!onChange) return;
++    const snap = snapshot();
++    const sig = JSON.stringify({ ...snap, seq: 0 });
++    if (sig === lastSig) return;
++    lastSig = sig;
++    snap.seq = ++seq;
++    try { onChange(snap); } catch { /* 前端推送失败不挡黑板推进 */ }
++  };
+   const log = (actor, action, detail, elapsedMs = 0) =>
+     trace.push({ actor, action, detail, elapsedMs });
+   const factSupports = id =>
+@@ -113,6 +143,7 @@ export function makeSuperBoard(task) {
+       if (!body || !support.length) {
+         rejected.push(`[${source}] GOAL 无支撑 fact 引用被拒（须 GOAL[F编号]: 结论）：${body}`);
+         log(source, 'goal-rejected', body);
++        notify(); // 提前 return 也要发帧，否则被拒节点等下一变化才上板
+         return;
+       }
+       if (!goal) {
+@@ -223,11 +268,15 @@ export function makeSuperBoard(task) {
+       if (it && !it.done) {
+         it.done = true; it.doneBy = worker; it.claimedBy = null;
+         log(worker, 'complete', `I${id}`);
++        notify();
+       }
+     },
+     release(id, worker) {
+       const it = intents[id];
+-      if (it && it.claimedBy === worker && !it.done) it.claimedBy = null;
++      if (it && it.claimedBy === worker && !it.done) {
++        it.claimedBy = null;
++        notify();
++      }
+     },
+     activeClaims(leaseMs = 90000) {
+       const now = Date.now();

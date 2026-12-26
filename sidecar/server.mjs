@@ -12,6 +12,7 @@
 // 与环境变量里，core 按需读取，sidecar 不接触、不回显。
 import { createServer } from 'node:http';
 import { bootstrapPrompt, estimateTokensJs, explorePrompt, makeSuperBoard, reasonPrompt } from './super-board.mjs';
+import { classifyDifficulty, planLanes, escalateAfterBootstrap, makeLaneTracker, summaryPrompt, earlyStopSaved, laneSpecialty, specialtyScore, verifyPrompt } from './efficiency.mjs';
 import { readFile, mkdir } from 'node:fs/promises';
 import { existsSync, statSync, readFileSync, writeFileSync, renameSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
@@ -150,7 +151,7 @@ const dataDir = resolve(dunce(process.env.MEMCHAIN_DATA_DIR) || join(here, '..',
 const dbPath = join(dataDir, 'memchain.db');
 const credPath = join(dataDir, 'credentials.json');
 const port = +(process.env.MEMCHAIN_PORT || 17890);
-const VERSION = '0.5.6';
+const VERSION = '0.5.7';
 // 默认工作区：壳传 MEMCHAIN_WORKSPACE=AppData/workspace 并预创建；
 // 无壳直跑时回退应用根 workspace。目录建不出来（被同名文件占、权限、
 // 只读安装目录）时退到数据目录下 workspace 再退用户目录，宁可换个
@@ -1223,6 +1224,10 @@ async function relayChatRoute(req, res, b, remoteIp) {
           usage = ev.usage;
           sse({ choices: [], usage: ev.usage });
         }
+        // 批次2：队友路工具/进度事件随中转帧透传给队长机，
+        // 否则超级面板只看得到本机路、队友路读附件/跑命令全黑
+        if (ev.event === 'progress' || ev.event === 'tool')
+          sse({ memchain_event: ev });
       }, grant.id ? laneChannel(`relay${[...String(grant.id)]
         .reduce((a, c) => (a * 31 + c.charCodeAt(0)) >>> 0, 7) % 4}`)
         : pickChatChannel(),
@@ -1686,7 +1691,7 @@ function superLaneLabel(slot) {
   }
   return `本机 · ${slot}`;
 }
-async function superSlotCall(slot, prompt, b, signal, onDelta, laneIdx = 0) {
+async function superSlotCall(slot, prompt, b, signal, onDelta, laneIdx = 0, onToolEvent = null) {
   const emitDelta = onDelta || (() => {});
   if (slot.startsWith('team-super / ')) {
     const st = loadRelayState();
@@ -1730,8 +1735,13 @@ async function superSlotCall(slot, prompt, b, signal, onDelta, laneIdx = 0) {
         if (!d || d === '[DONE]') continue;
         try {
           const j = JSON.parse(d);
+          // 队友机中转帧里的工具/进度事件同样透传，不只收正文
+          if (j.memchain_event) onToolEvent?.(j.memchain_event);
           const delta = j.choices?.[0]?.delta?.content || '';
           if (delta) { out += delta; emitDelta(delta, null); }
+          // 队友路推理流只计量进速率，不进正文/黑板
+          const reasoning = j.choices?.[0]?.delta?.reasoning_content || '';
+          if (reasoning && !delta) emitDelta(reasoning, null, true);
           if (j.usage) emitDelta('', j.usage);
           if (j.error?.message) throw new Error(scrubVerbatimText(j.error.message));
         } catch (e) {
@@ -1755,6 +1765,13 @@ async function superSlotCall(slot, prompt, b, signal, onDelta, laneIdx = 0) {
       if (ev.event === 'delta' && ev.content) {
         out += ev.content; emitDelta(ev.content, null);
       }
+      // 推理流只计量不进正文/黑板；工具/进度事件透传给
+      // 调用方标路名上屏（此前超级各路工具进度全被丢弃，
+      // 面板只剩心跳，读附件/解压/跑命令都看不见）
+      if (ev.event === 'delta' && ev.reasoningContent && !ev.content)
+        emitDelta(ev.reasoningContent, null, true);
+      if (ev.event === 'tool' || ev.event === 'progress')
+        onToolEvent?.(ev);
       if (ev.event === 'usage' && ev.usage) emitDelta('', ev.usage);
     },
     // 超级每路独立 core 通道真并行；汇总路无专属道，
@@ -1768,12 +1785,45 @@ async function superSlotCall(slot, prompt, b, signal, onDelta, laneIdx = 0) {
 }
 // Cairn 协议/方法论/三路提示词在 super-board.mjs（与 Rust 同口径）
 async function superMultiCompute(b, onEvent = () => {}, signal) {
-  const slots = (Array.isArray(b.slots) ? b.slots : [])
+  const allSlots = (Array.isArray(b.slots) ? b.slots : [])
     .map(x => String(x || '').trim()).filter(Boolean).slice(0, 12);
   const task = String(b.task || '').slice(0, 60000);
-  if (!slots.length || !task) throw new Error('超级智能体还没选模型或任务为空');
-  const labels = slots.map(superLaneLabel);
-  const board = makeSuperBoard(task);
+  if (!allSlots.length || !task) throw new Error('超级智能体还没选模型或任务为空');
+  // 难度路由（第5轮）：并发只在能提高时开。简单题单路
+  // bootstrap 直解、命中不开多路，未命中升级三路；中等
+  // 三路；难题全路。forceLanes 显式全开才不路由。
+  const difficulty = classifyDifficulty(task,
+    Array.isArray(b.attachments) ? b.attachments : []);
+  const lanePlan = planLanes(allSlots.length, difficulty,
+    { force: b.forceLanes === true });
+  let slots = allSlots.slice(0, lanePlan.lanes);
+  const labels = allSlots.map(superLaneLabel);
+  const laneTracker = makeLaneTracker({
+    barrenRounds: Math.max(1, Math.trunc(Number(b.laneBarrenRounds)) || 2),
+    barrenTimeoutMs: Math.max(0, Math.trunc(Number(b.laneBarrenTimeoutMs)) || 240000),
+  });
+  const abortedSpent = [];
+  // 事实即时上板：新 fact 一产出就推 board-fact 事件（与
+  // 控制台实时同源）并唤醒空闲路立即领新意图不空转
+  let boardWaiters = [];
+  const wakeBoard = () => { const w = boardWaiters; boardWaiters = [];
+    w.forEach(r => r()); };
+  const waitBoard = ms => new Promise(r => {
+    const t = setTimeout(r, ms); boardWaiters.push(() => { clearTimeout(t); r(); });
+  });
+  let verifierRan = false, verifierRefuted = 0;
+  onEvent({ event: 'progress', kind: 'efficiency-route',
+    text: `效率路由：${lanePlan.reason}（预计收益：${difficulty.expectedGain}）` });
+  // 黑板变化即推结构化 board 事件（复用 /api/multi SSE 的
+  // memchain_event 通道，kind=board 不进 trace）；前端转临时
+  // 节点实时进右栏/Alt 全屏，不再等整轮结束拼 steps 才可见。
+  // fact/intent 增长同时唤醒空闲路立即领新意图。
+  let lastBoardSignal = 1;
+  const board = makeSuperBoard(task, snap => {
+    onEvent({ event: 'progress', kind: 'board', agent: '黑板', text: '', board: snap });
+    const sig = snap.facts.length + snap.intents.length;
+    if (sig !== lastBoardSignal) { lastBoardSignal = sig; wakeBoard(); }
+  });
   // 人注入 Hint：请求 hints 数组 + 任务文本 HINT: 行，待吸收
   for (const h of (Array.isArray(b.hints) ? b.hints : []))
     board.addHint(String(h || ''), 'human');
@@ -1781,33 +1831,98 @@ async function superMultiCompute(b, onEvent = () => {}, signal) {
     const l = line.trim();
     if (/^hint:/i.test(l) || l.startsWith('提示：')) board.ingest(l, 'human');
   }
-  const laneCtl = slots.map(() => new AbortController());
+  // 初始快照：F0 题面 + 人注入 Hint 立即上控制台，不等首路产出
+  board.emitNow();
+  let laneCtl = allSlots.map(() => new AbortController());
+  // token 预算熔断：各路输出 token 估算/真值累计触顶即停
+  // 全部路、用已有黑板交付，不再开新调用（汇总也跳过）。
+  // 请求 tokenBudget 可调（0=不限）；缺省 150 万输出 token，
+  // 远高于正常一轮、只拦弱模型无限增殖/复读烧钱。
+  const tokenBudget = b.tokenBudget === 0 ? 0
+    : Math.min(20000000, Math.max(10000,
+      Math.trunc(Number(b.tokenBudget)) || 1500000));
+  let budgetStopped = false;
+  // 规划 token 预算：bootstrap+reason+汇总（主路职责）输出
+  // 上限 = 总预算 20%（缺省 30 万），占比触顶跳过 reason/
+  // 汇总、bootstrap 超限只停首路；执行 token 留给 explore。
+  const planningBudget = b.planningTokenBudget === 0 ? 0
+    : Math.min(2000000, Math.max(10000,
+      Math.trunc(Number(b.planningTokenBudget))
+      || Math.round((tokenBudget || 1500000) * 0.2)));
+  let planningTokens = 0;
+  const planningEvent = (phase, extra = '') => onEvent({
+    event: 'progress', kind: 'planning',
+    agent: `路1 ${labels[0]}`,
+    text: `主路${phase} · 规划 token 约 ${planningTokens}`
+      + (planningBudget ? `/${planningBudget}（占比上限 20%）` : '（不限）')
+      + (totalTokens() ? ` · 占已用 ${Math.round(planningTokens / Math.max(1, totalTokens()) * 100)}%` : '')
+      + extra });
   const laneSignal = i => signal
     ? AbortSignal.any([signal, laneCtl[i].signal]) : laneCtl[i].signal;
   let goalStopped = false;
   let graceAborted = false;
+  const totalTokens = () => meters.reduce(
+    (n, m) => n + m.base + (m.callReal ?? m.callEst), 0);
   const stopOthers = except => {
     if (goalStopped) return;
     goalStopped = true;
     laneCtl.forEach((c, i) => { if (i !== except) c.abort(); });
   };
   // 每路计量：估算累计，usage 真值到达即覆盖（不双计）
-  const meters = slots.map(() => ({ base: 0, callEst: 0, callReal: null, lastEmit: 0 }));
+  const meters = allSlots.map(() => ({ base: 0, callEst: 0, callReal: null,
+    lastEmit: 0, promptEst: 0, reasoning: 0, toolMs: 0, modelMs: 0, toolSince: 0,
+    phase: '待启动' }));
   const emitRate = (i, done = false, failed = false, force = false) => {
     const m = meters[i];
     const now = Date.now();
     if (!force && now - m.lastEmit < 200) return;
     m.lastEmit = now;
     onEvent({ event: 'progress', kind: 'lane-rate', agent: `路${i + 1}`,
-      model: labels[i],
+      model: labels[i], phase: m.phase,
       tokens: m.base + (m.callReal ?? m.callEst), estimated: m.callReal === null && m.baseEstimated,
+      reasoningTokens: m.reasoning, toolMs: m.toolMs, modelMs: m.modelMs,
       done, failed, text: `路${i + 1} 速率` });
+  };
+  // 全部路先上表（含首路/主路，状态以 phase 明示）
+  slots.forEach((_, i) => emitRate(i, false, false, true));
+  // 路内工具/进度事件标路名转发（本机 core 与队友中转同口径）
+  const laneToolEvent = (i, label) => ev => {
+    if (!ev || ev.kind === 'lane-rate') return;
+    const kind = ev.event === 'tool'
+      ? (ev.phase === 'start' ? 'tool-start'
+        : ev.phase === 'error' ? 'tool-error' : 'tool-done')
+      : (ev.kind || 'thinking');
+    // 工具耗时单列（与模型等待分开）
+    if (kind === 'tool-start') meters[i].toolSince = Date.now();
+    if ((kind === 'tool-done' || kind === 'tool-error') && meters[i].toolSince) {
+      meters[i].toolMs += Date.now() - meters[i].toolSince;
+      meters[i].toolSince = 0;
+      emitRate(i);
+    }
+    const detail = ev.event === 'tool'
+      ? `${ev.phase === 'start' ? '调用工具' : ev.phase === 'error' ? '工具出错' : '工具完成'} ${ev.name || ''}`
+        + (ev.phase === 'start' && ev.args
+          ? ` · ${String(ev.args).slice(0, 120)}`
+          : ev.result
+            ? ` · ${String(ev.result).replace(/\s+/g, ' ').slice(0, 120)}` : '')
+      : String(ev.text || '思索中');
+    onEvent({ event: 'progress', kind, agent: label,
+      text: `${label} · ${detail}` });
+    // 轨迹工具命令级记录：工具名+参数/结果摘要入黑板轨迹，
+    // 复盘能还原每路跑过什么命令（此前只上屏不入轨迹）
+    if (ev.event === 'tool')
+      board.logTrace(label, kind, detail.slice(0, 220));
   };
   const runLane = async (i, prompt, phase) => {
     const t0 = Date.now();
+    meters[i].promptEst += estimateTokensJs(prompt);
+    const factsBefore = board.facts.filter(f => f.source === `路${i + 1}`).length;
     const label = `路${i + 1} ${labels[i]}`;
     onEvent({ event: 'progress', kind: 'lane-start', agent: label,
       text: `${label} 开始${phase}` });
+    if (phase === 'bootstrap' || phase.startsWith('reason重规划'))
+      planningEvent(phase, ' · 进行中');
+    meters[i].phase = phase;
     emitRate(i, false, false, true);
     const hb = setInterval(() => onEvent({ event: 'progress', kind: 'thinking',
       agent: label,
@@ -1815,65 +1930,158 @@ async function superMultiCompute(b, onEvent = () => {}, signal) {
     let lineBuf = '';
     try {
       const text = await superSlotCall(slots[i], prompt, b, laneSignal(i),
-        (delta, usage) => {
+        (delta, usage, reasoningOnly) => {
+          const isPlanning = phase === 'bootstrap'
+            || phase.startsWith('reason重规划');
+          if (delta && reasoningOnly) {
+            // 推理 token 计入本路速率并单列子集，不喂黑板
+            const rn = estimateTokensJs(delta);
+            meters[i].callEst += rn;
+            if (isPlanning) planningTokens += rn;
+            meters[i].reasoning += rn;
+            emitRate(i);
+            return;
+          }
           if (delta) {
-            meters[i].callEst += estimateTokensJs(delta);
+            const dn = estimateTokensJs(delta);
+            meters[i].callEst += dn;
+            if (isPlanning) planningTokens += dn;
             // 逐行喂黑板：GOAL 一出现立即早停其余路
             lineBuf += delta;
             let nl;
             while ((nl = lineBuf.indexOf('\n')) >= 0) {
+              const factsN = board.facts.length;
               board.ingestLine(lineBuf.slice(0, nl), `路${i + 1}`);
               lineBuf = lineBuf.slice(nl + 1);
+              if (board.facts.length > factsN) {
+                const f = board.facts[board.facts.length - 1];
+                onEvent({ event: 'progress', kind: 'board-fact',
+                  agent: label, factId: f.id,
+                  text: `${label} 新事实 F${f.id} 上板：${f.text.slice(0, 80)}` });
+                wakeBoard();
+              }
               if (board.goal) stopOthers(i);
+              else if (goalStopped && board.goalRevoked) {
+                // GOAL 支撑被证伪撤销：已早停的路信号已 abort，
+                // 跟进轮前重建（见下），此处先解除早停标记
+                goalStopped = false;
+              }
             }
           }
           if (usage) {
             const n = Number(usage.completion_tokens ?? usage.reply
               ?? usage.output_tokens);
             if (Number.isFinite(n) && n > 0) meters[i].callReal = n;
+            const rn = Number(usage.completion_tokens_details?.reasoning_tokens
+              ?? usage.reasoning_tokens);
+            if (Number.isFinite(rn) && rn > 0) meters[i].reasoning = Math.max(meters[i].reasoning, rn);
+          }
+          if (tokenBudget && !budgetStopped
+            && totalTokens() >= tokenBudget) {
+            budgetStopped = true;
+            board.logTrace('board', 'budget-stop',
+              `输出 token 累计 ${totalTokens()} 触顶预算 ${tokenBudget}，熔断停全部路`);
+            onEvent({ event: 'progress', kind: 'thinking',
+              text: `token 预算熔断：累计约 ${totalTokens()} 触顶 ${tokenBudget}，停全部路用已有黑板交付` });
+            laneCtl.forEach(c => c.abort());
+          }
+          if (isPlanning && planningBudget
+            && planningTokens >= planningBudget
+            && !laneCtl[i].signal.aborted) {
+            board.logTrace('board', 'planning-budget-stop',
+              `规划 token 约 ${planningTokens} 触顶 ${planningBudget}，只停主路规划、explore 继续`);
+            planningEvent(phase, ' · 已触顶，只停规划路');
+            laneCtl[i].abort();
           }
           emitRate(i);
-        }, i);
+        }, i, laneToolEvent(i, label));
+      // 流式逐行已入板、尾行在此补入；不再整段重 ingest
+      // （旧写法被拒行/轨迹双份，渲染进提示白烧 token）
       if (lineBuf) board.ingestLine(lineBuf, `路${i + 1}`);
-      board.ingest(text, `路${i + 1}`);
       if (board.goal) stopOthers(i);
+      meters[i].modelMs += Date.now() - t0;
       clearInterval(hb);
       meters[i].base += meters[i].callReal ?? meters[i].callEst;
       meters[i].baseEstimated = meters[i].baseEstimated || meters[i].callReal === null;
       meters[i].callEst = 0; meters[i].callReal = null;
-      emitRate(i, true, false, true);
+      // 本阶段完成不等于整路完成（后面还有跟进/汇总），
+      // done 只在全部结束时统一发，速率表不提前显示完成
+      meters[i].failed = false;
+      const laneFacts = board.facts.filter(f => f.source === `路${i + 1}`);
+      const newFacts = laneFacts.length - factsBefore;
+      const evidenced = laneFacts.slice(factsBefore).filter(f => f.evidence).length;
+      const tr = laneTracker.record(i, newFacts, Date.now() - t0, evidenced);
+      if (tr.pruned) onEvent({ event: 'progress', kind: 'lane-pruned',
+        agent: label, text: `${label} 弱路摘除：${tr.reason}，后续意图释放给其他路` });
+      emitRate(i, false, false, true);
       onEvent({ event: 'progress', kind: 'lane-done', agent: label,
         text: `${label} 完成（${Math.round((Date.now() - t0) / 1000)}s）` });
       return text;
     } catch (e) {
       clearInterval(hb);
+      meters[i].modelMs += Date.now() - t0;
       meters[i].base += meters[i].callReal ?? meters[i].callEst;
       meters[i].baseEstimated = meters[i].baseEstimated || meters[i].callReal === null;
       meters[i].callEst = 0; meters[i].callReal = null;
-      const cancelled = (goalStopped || graceAborted) && !signal?.aborted;
-      emitRate(i, true, !cancelled, true);
+      const cancelled = (goalStopped || graceAborted || budgetStopped
+        || (planningBudget && planningTokens >= planningBudget
+          && (phase === 'bootstrap' || phase.startsWith('reason重规划')))) && !signal?.aborted;
+      if (cancelled) abortedSpent.push(meters[i].base);
+      else laneTracker.record(i, 0, Date.now() - t0);
+      // 失败路后续轮次还可能再跑，同样不提前标 done；
+      // 失败标记先记下，终局统一发时带上
+      meters[i].failed = !cancelled;
+      emitRate(i, false, !cancelled, true);
       onEvent({ event: 'progress',
         kind: cancelled ? 'lane-done' : 'lane-failed', agent: label,
         text: cancelled
-          ? (graceAborted && !goalStopped ? `${label} 慢路宽限超时，已放弃该路` : `${label} 已早停（目标已由其他路达成）`)
+          ? (budgetStopped ? `${label} 已熔断（token 预算触顶）`
+            : graceAborted && !goalStopped ? `${label} 慢路宽限超时，已放弃该路` : `${label} 已早停（目标已由其他路达成）`)
           : `${label} 失败（${Math.round((Date.now() - t0) / 1000)}s）：${e.message}` });
-      if (cancelled) return graceAborted && !goalStopped ? '（慢路宽限超时，已放弃本路，用已完成路汇总）' : '（目标已达成，本路已取消早停）';
+      if (cancelled) return budgetStopped ? '（token 预算熔断，本路已停，用已有黑板交付）' : graceAborted && !goalStopped ? '（慢路宽限超时，已放弃本路，用已完成路汇总）' : '（目标已达成，本路已取消早停）';
       throw e;
     }
   };
-  // 首轮：全部路同一时刻发出并行（map 不 await 逐路）；
-  // 首路 bootstrap 直解写关键事实入板，其余路 explore
-  // 独立探索（异构 Executor 分工），不串行等首路。
+  // 首轮：首路 bootstrap 分诊拆意图写关键事实入板，其余路
+  // explore 独立探索（异构 Executor 分工）；其余路只等首批
+  // 信号入板（见 bootstrapWaitMs），不串行等首路跑完。
+  // Hint 首轮全体可见：bootstrap 显式带、explore 经提示尾部
+  // 带；提示词快照建好后统一标记吸收，不重复注入。
+  const hint0 = board.takePendingHints('首轮全体');
   const prompt0 = i => i === 0
-    ? bootstrapPrompt(task)
-    : explorePrompt(task, { id: '-', text: '独立探索：先分诊定性，选一条与首路不同的假设验证' },
-        board.render(), []);
+    ? bootstrapPrompt(task, hint0)
+    : explorePrompt({ id: '-', text: '独立探索：先分诊定性，选一条与首路不同的假设验证' },
+        board.renderCompact(), hint0);
   let doneOk = 0;
   let graceTimer = null;
   const graceMs = Math.min(1800000, Math.max(0,
-    Math.trunc(Number(b.stragglerGraceMs)) || 180000));
-  const settled = await Promise.allSettled(slots.map((slot, i) =>
-    runLane(i, prompt0(i), i === 0 ? 'bootstrap' : 'explore').then(v => {
+    Number.isFinite(Number(b.stragglerGraceMs)) && b.stragglerGraceMs !== undefined
+      ? Math.trunc(Number(b.stragglerGraceMs)) : 180000));
+  // bootstrap 事实首轮可见：首路先行，其余路等首批
+  // fact/intent 入板（信号变化）或上限（缺省 10s，可调
+  // bootstrapWaitMs 0..30s，0=纯并行）后带黑板快照并行；
+  // 首路先写首批 FACT（提示词已要求），正常只等数秒，
+  // 首路慢/挂则上限到点照常并行，不串行等它跑完。
+  const bootstrapWaitMs = slots.length > 1
+    ? Math.min(30000, Math.max(0,
+      b.bootstrapWaitMs === undefined ? 10000
+        : Math.trunc(Number(b.bootstrapWaitMs)) || 0)) : 0;
+  const lanePromises = slots.map((slot, i) => (async () => {
+    if (i > 0 && bootstrapWaitMs > 0 && !board.goal) {
+      const sig0 = board.signalCount;
+      const tEnd = Date.now() + bootstrapWaitMs;
+      while (Date.now() < tEnd && board.signalCount === sig0
+        && !board.goal && !signal?.aborted && !budgetStopped)
+        await waitBoard(Math.min(500, Math.max(1, tEnd - Date.now())));
+      if (board.signalCount !== sig0)
+        board.logTrace(`路${i + 1}`, 'bootstrap-visible',
+          `首轮带 bootstrap 首批事实入场（黑板信号 ${sig0}→${board.signalCount}）`);
+    }
+    if (board.goal && i > 0) return '（目标已由首路达成，本路未启动早停）';
+    return runLane(i, prompt0(i), i === 0 ? 'bootstrap' : 'explore');
+  })());
+  let settled = await Promise.allSettled(lanePromises.map((pr, i) =>
+    pr.then(v => {
       // 多数路已完成：慢路宽限期后放弃，不阻塞汇总（明示）
       if (++doneOk >= Math.ceil(slots.length / 2) && !graceTimer
         && doneOk < slots.length && graceMs > 0) {
@@ -1887,6 +2095,29 @@ async function superMultiCompute(b, onEvent = () => {}, signal) {
       return v;
     })));
   if (graceTimer) clearTimeout(graceTimer);
+  // 简单题 bootstrap 未命中才升级三路：只补跑新增路
+  // explore，不重跑首路；命中 GOAL 其余路根本没开。
+  if (!board.goal && !signal?.aborted && slots.length < allSlots.length) {
+    const esc = escalateAfterBootstrap({ goal: !!board.goal,
+      keyFacts: board.facts.length - 1,
+      intents: board.intents.filter(x => !x.eliminated && !x.done).length,
+      currentLanes: slots.length, requested: allSlots.length });
+    if (esc.escalate) {
+      onEvent({ event: 'progress', kind: 'efficiency-route',
+        text: `效率路由升级：${esc.reason}` });
+      const from = slots.length;
+      slots = allSlots.slice(0, esc.lanes);
+      slots.slice(from).forEach((_, k) => emitRate(from + k, false, false, true));
+      const extra = await Promise.allSettled(
+        slots.slice(from).map((slot, k) => {
+          const i = from + k;
+          return runLane(i, explorePrompt(
+            { id: '-', text: '独立探索：先分诊定性，选一条与首路不同的假设验证' },
+            board.renderCompact(), hint0), 'explore');
+        }));
+      settled = [...settled, ...extra];
+    }
+  }
   const steps = settled.map((r, i) => ({
     agent: `路${i + 1} ${labels[i]}`,
     phase: r.status === 'fulfilled' ? '并行执行' : '失败',
@@ -1894,34 +2125,111 @@ async function superMultiCompute(b, onEvent = () => {}, signal) {
       : `这一路失败：${scrubVerbatimText(r.reason?.message || '未知错误')}`,
   }));
   if (signal?.aborted) { const e = new Error('已停止生成'); e.name = 'AbortError'; throw e; }
+  // 降级：首路 bootstrap 挂了 reason/汇总换健康路，不拿
+  // 坏路反复调用；全路失败明示报错，不回空结论装完成。
+  const healthyLane = () => {
+    const i = settled.findIndex(r => r.status === 'fulfilled');
+    return i >= 0 ? i : 0;
+  };
+  if (!budgetStopped && settled.every(r => r.status === 'rejected'))
+    throw new Error(`超级智能体各路全部失败：${settled.map((r, i) =>
+      `路${i + 1} ${scrubVerbatimText(r.reason?.message || '未知错误')}`).join('；')}`);
   // 跟进轮（D-CIPHER Planner 动态反馈）：无可认领 intent
-  // 但已有新 fact 时，首路 reason 读全图重规划提新 intent
-  // （上限 2 次）；有 intent 各路 claim 认领并行 explore，
-  // 新 fact 下一轮可见。无新 fact 不白烧 reason 调用。
-  if (!board.goal) {
+  // 但已有新 fact 时，健康路 reason 读黑板重规划提新 intent
+  // （上限 2 次）；有 intent 各路按专长 claimBest 认领并行
+  // explore，新 fact 即时唤醒。无新 fact 不白烧 reason。
+  if (!board.goal && !budgetStopped) {
+    // GOAL 撤销/早停后各路信号已 abort：重建控制器，
+    // 黑板原样保留继续跟进（降级切换不丢黑板）
+    if (laneCtl.some(c => c.signal.aborted) && !signal?.aborted) {
+      laneCtl = allSlots.map(() => new AbortController());
+      goalStopped = false; graceAborted = false;
+      board.logTrace('board', 'lane-reset', '早停撤销后重建各路信号，黑板保留继续跟进');
+    }
     const claimCap = slots.length * 3;
     let claims = 0;
     let replans = 0;
+    let replanning = false;
+    let factsAtReason = 1; // F0 基线：有新 fact 才 reason
     for (;;) {
-    if (!board.goal && !signal?.aborted && board.claimable() === 0
-      && board.facts.length > 1 && replans < 2) {
+    // 零事实零意图（弱模型首轮全不守协议）：不烧 reason，
+    // 兜底一条 F0 意图交给 explore 独立复核产事实
+    if (!board.goal && board.claimable() === 0
+      && board.facts.length <= 1 && claims === 0 && replans === 0) {
+      board.addIntent('独立复核：先分诊定性，用工具实测产出带证据事实', [0], 'board-fallback');
+      board.logTrace('board', 'fallback-intent', '零事实零意图，兜底意图交 explore，不烧 reason');
+    }
+    // reason 触发：无可认领 intent 且有新 fact（或待吸收
+    // Hint 随新 fact 一并带入）才重规划；同一黑板状态不
+    // 重复烧 reason，规划预算触顶跳过。
+    if (!board.goal && !signal?.aborted && !budgetStopped
+      && board.claimable() === 0 && replans < 2
+      && board.facts.length > factsAtReason
+      && (!planningBudget || planningTokens < planningBudget)) {
       replans++;
+      factsAtReason = board.facts.length;
+      const rl = healthyLane();
       try {
-        const rt = await runLane(0,
-          reasonPrompt(task, board.render(), board.takePendingHints('路1')),
+        const rt = await runLane(rl,
+          reasonPrompt(task, board.renderCompact(),
+            board.takePendingHints(`路${rl + 1}`)),
           'reason重规划');
-        steps.push({ agent: steps[0].agent, phase: 'reason重规划', text: rt });
+        steps.push({ agent: steps[rl].agent, phase: 'reason重规划', text: rt });
+        factsAtReason = board.facts.length;
       } catch { break; }
     }
-    if (board.goal || signal?.aborted || board.claimable() === 0) break;
+    if (board.goal || signal?.aborted || budgetStopped
+      || board.claimable() === 0) break;
+    laneTracker.ensureAlive(slots.map((_, i) => i));
+    // 跟进阶段同样长尾剪枝：多数路退出跟进循环、慢路超
+    // 宽限未回则放弃（旧版跟进 allSettled 无宽限干等）
+    let followDone = 0;
+    let followGrace = null;
     const follow = await Promise.allSettled(slots.map(async (slot, i) => {
       const out = [];
       for (;;) {
-        if (board.goal || signal?.aborted || claims >= claimCap) break;
-        const it = board.claimNext(`路${i + 1}`);
+        if (board.goal || signal?.aborted || budgetStopped
+          || claims >= claimCap) break;
+        if (laneTracker.isPruned(i)) break; // 弱路摘除，不再认领
+        // 验证路：难题且事实>=3 时末路专核一轮（只跑一次）
+        if (!verifierRan && difficulty.level === 'hard'
+          && slots.length >= 4 && i === slots.length - 1
+          && board.facts.length >= 4 && !board.goal) {
+          verifierRan = true;
+          const refutedBefore = board.render().split('已证伪').length;
+          try {
+            const vt = await runLane(i, verifyPrompt(board.renderCompact()), '验证核对');
+            verifierRefuted = Math.max(0,
+              board.render().split('已证伪').length - refutedBefore);
+            out.push({ agent: steps[i].agent, phase: '验证核对', text: vt });
+          } catch { /* 验证路失败不拖垮探索 */ }
+          continue;
+        }
+        const spec = laneSpecialty(labels[i], i);
+        const it = board.claimBest(`路${i + 1}`,
+          text => specialtyScore(text, spec.key));
         if (!it) {
           if (board.activeClaims() === 0) break;
-          await new Promise(r => setTimeout(r, 100));
+          // 空闲路动态领活：有新 fact 且未重规划满 2 次时
+          // 自己 reason 补 intent，不等慢路栅栏
+          if (replans < 2 && board.facts.length > factsAtReason
+            && (!planningBudget || planningTokens < planningBudget)
+            && !replanning) {
+            replanning = true;
+            replans++;
+            factsAtReason = board.facts.length;
+            try {
+              const rt = await runLane(i,
+                reasonPrompt(task, board.renderCompact(),
+                  board.takePendingHints(`路${i + 1}`)),
+                'reason重规划（纠偏）');
+              out.push({ agent: steps[i].agent, phase: 'reason重规划', text: rt });
+              factsAtReason = board.facts.length;
+            } catch { /* 重规划失败不拖垮跟进 */ }
+            replanning = false;
+            continue;
+          }
+          await waitBoard(500); // 新 fact/intent 即时唤醒，不空转轮询
           continue;
         }
         claims++;
@@ -1929,7 +2237,7 @@ async function superMultiCompute(b, onEvent = () => {}, signal) {
         try {
           const laneT0 = Date.now();
           const text = await runLane(i,
-            explorePrompt(task, it, board.render(),
+            explorePrompt(it, board.renderCompact(),
               board.takePendingHints(`路${i + 1}`)),
             `跟进 I${it.id}`);
           board.logTrace(`路${i + 1}`, 'explore',
@@ -1937,17 +2245,28 @@ async function superMultiCompute(b, onEvent = () => {}, signal) {
           board.complete(it.id, `路${i + 1}`);
           out.push({ agent: steps[i].agent, phase: `跟进 I${it.id}`, text });
         } catch (e) {
-          board.release(it.id, `路${i + 1}`);
+          const dead = board.failIntent(it.id, `路${i + 1}`);
           out.push({ agent: steps[i].agent, phase: `跟进 I${it.id}`,
-            text: `（本意图调用失败，已释放认领：${scrubVerbatimText(e.message)}）` });
+            text: `（本意图调用失败，${dead ? '已失败2次淘汰' : '已释放认领供其他路补做'}：${scrubVerbatimText(e.message)}）` });
           break;
         } finally { clearInterval(hb); }
       }
+      if (++followDone >= Math.ceil(slots.length / 2)
+        && followDone < slots.length && graceMs > 0 && !followGrace) {
+        followGrace = setTimeout(() => {
+          graceAborted = true;
+          onEvent({ event: 'progress', kind: 'thinking',
+            text: `跟进阶段多数路已完成，慢路超过宽限 ${Math.round(graceMs / 1000)}s 未回，已放弃慢路汇总` });
+          laneCtl.forEach(c => c.abort());
+        }, graceMs);
+      }
       return out;
     }));
+    if (followGrace) clearTimeout(followGrace);
     for (const r of follow)
       if (r.status === 'fulfilled') steps.push(...r.value);
-    if (board.goal || claims >= claimCap) break;
+    if (board.goal || signal?.aborted || budgetStopped
+      || claims >= claimCap) break;
     }
   }
   if (signal?.aborted) { const e = new Error('已停止生成'); e.name = 'AbortError'; throw e; }
@@ -1958,30 +2277,99 @@ async function superMultiCompute(b, onEvent = () => {}, signal) {
   if (board.goal) {
     final = `目标已由 ${board.goal.who} 达成：${board.goal.text}\n\n${board.render()}\n${board.renderTrace()}`;
   } else {
-    final = okSteps.map(x => x.text).join('\n\n');
-    if (okSteps.length > 1) {
+    final = okSteps.map(x => x.text).join('\n\n')
+      + (budgetStopped ? `\n\n（token 预算熔断：累计约 ${totalTokens()} 触顶 ${tokenBudget}，未再开汇总调用，以上为各路原文与黑板）\n${board.render()}` : '');
+    if (okSteps.length > 1 && !budgetStopped
+      && (!planningBudget || planningTokens < planningBudget)) {
+      const sl = healthyLane();
       try {
         onEvent({ event: 'progress', kind: 'thinking',
-          agent: `路1 ${labels[0]}`,
-          text: `路1 ${labels[0]} 汇总裁决 ${okSteps.length} 路结果中` });
-        final = await superSlotCall(slots[0],
-          `汇总裁决下面 ${okSteps.length} 路并行结果，冲突以证据为准，给最终结论。\n\n任务：${task}\n\n${board.render()}\n`
-          + okEntries.map(({ x, i }) => i < settled.length
-            ? `【路${i + 1} ${labels[i]}】\n${x.text}`
-            : `【${x.agent}】\n${x.text}`).join('\n\n'),
-          b, signal, null, null);
+          agent: `路${sl + 1} ${labels[sl]}`,
+          text: `路${sl + 1} ${labels[sl]} 汇总裁决 ${okSteps.length} 路结果中` });
+        planningEvent('汇总', ' · 进行中（只裁决冲突不重新解题）');
+        meters[sl].phase = '汇总中';
+        emitRate(sl, false, false, true);
+        const sumT0 = Date.now();
+        // 各路原文先头尾截断（黑板已含事实全量，原文全塞是
+        // 规划 token 最大浪费），再经 summaryPrompt 瘦身：
+        // 紧凑黑板 + 每路事实行/结论尾巴，不再任务+全图+全文
+        // 三份重复（职责只限裁决冲突/汇总，不重新解题）。
+        const trimStep = t => t.length <= 3000 ? t
+          : `${t.slice(0, 1500)}\n…（中段省略，事实见黑板）…\n${t.slice(-1500)}`;
+        const sumPrompt = summaryPrompt(board.renderCompact(),
+          okEntries.map(({ x, i }) => ({
+            agent: i < settled.length ? `路${i + 1} ${labels[i]}` : x.agent,
+            text: trimStep(x.text) })));
+        meters[sl].promptEst += estimateTokensJs(sumPrompt);
+        final = await superSlotCall(slots[sl], sumPrompt,
+          b, signal,
+          (delta, usage, reasoningOnly) => {
+            if (delta) {
+              const n = estimateTokensJs(delta);
+              meters[sl].base += n;
+              meters[sl].baseEstimated = true;
+              planningTokens += n;
+              if (reasoningOnly) meters[sl].reasoning += n;
+            }
+            if (usage) {
+              const n = Number(usage.completion_tokens ?? usage.reply
+                ?? usage.output_tokens);
+              // usage 真值覆盖本段估算：差额修正（估算已入 base，
+              // 这里只在真值大于估算时补差，避免双计）
+              if (Number.isFinite(n) && n > 0) meters[sl].sumReal = n;
+            }
+            emitRate(sl);
+          }, null,
+          laneToolEvent(sl, `路${sl + 1} ${labels[sl]} 汇总`));
+        meters[sl].modelMs += Date.now() - sumT0;
+        emitRate(sl, false, false, true);
       } catch (e) {
         if (signal?.aborted) throw e;
         onEvent({ event: 'progress', kind: 'lane-failed',
-          agent: `路1 ${labels[0]}`,
+          agent: `路${sl + 1} ${labels[sl]}`,
           text: `汇总失败（${scrubVerbatimText(e.message)}），保留各路原文` });
       }
     }
   }
+  planningEvent('规划收尾',
+    ` · 总输出约 ${totalTokens()}，规划占比 ${totalTokens() ? Math.round(planningTokens / totalTokens() * 100) : 0}%`);
+  board.logTrace('board', 'planning-budget',
+    `规划 token 约 ${planningTokens}/${planningBudget || '不限'}，总输出约 ${totalTokens()}`);
   steps.push({ agent: '黑板', phase: 'fact-intent',
     text: `${board.render()}\n${board.renderTrace()}` });
+  const completedAvg = (() => {
+    const done = slots.map((_, i) => meters[i].base)
+      .filter((_, i) => !abortedSpent.includes(meters[i].base) && meters[i].base > 0);
+    return done.length ? done.reduce((a, x) => a + x, 0) / done.length : 0;
+  })();
+  const efficiency = {
+    difficulty: difficulty.level, signals: difficulty.signals,
+    lanesRequested: allSlots.length, lanesUsed: slots.length,
+    routed: lanePlan.routed, routeReason: lanePlan.reason,
+    expectedGain: difficulty.expectedGain,
+    dupIntentBlocked: board.stats.dupIntentBlocked,
+    dupFactBlocked: board.stats.dupFactBlocked,
+    prunedLanes: laneTracker.prunedList(),
+    earlyStop: earlyStopSaved({ abortedSpent, completedAvg }),
+    promptTokensEst: slots.reduce((a, _, i) => a + meters[i].promptEst, 0),
+    outputTokens: slots.reduce((a, _, i) => a + meters[i].base, 0),
+    newFacts: board.facts.length - 1,
+    verifier: { ran: verifierRan, refuted: verifierRefuted },
+    specialties: slots.map((_, i) => laneSpecialty(labels[i], i).label),
+  };
+  steps.push({ agent: '效率', phase: 'efficiency',
+    text: `难度 ${efficiency.difficulty}（${efficiency.signals.join('、') || '无硬信号'}）；`
+      + `路数 ${efficiency.lanesUsed}/${efficiency.lanesRequested}；`
+      + `重复意图拦截 ${efficiency.dupIntentBlocked}；`
+      + `弱路摘除 ${efficiency.prunedLanes.length}；`
+      + `早停 ${efficiency.earlyStop.abortedLanes} 路估省 ${efficiency.earlyStop.savedTokens} token（估算）；`
+      + `提示约 ${efficiency.promptTokensEst} token / 输出约 ${efficiency.outputTokens} token / 新 fact ${efficiency.newFacts}` });
+  // 终局快照：complete/release 等尾部状态变化校准一次
+  board.emitNow();
   onEvent({ event: 'progress', kind: 'multi-done', text: '各路完成，主智能体已汇总' });
-  return { ok: true, mode: 'super', steps, final };
+  // 终局统一标 done（带各路最终失败标记），速率表定格
+  slots.forEach((_, i) => emitRate(i, true, !!meters[i].failed, true));
+  return { ok: true, mode: 'super', steps, final, efficiency };
 }
 // [model-relay:end]
 

@@ -143,11 +143,27 @@ pub struct Usage {
     pub completion_tokens: Option<u64>,
     #[serde(default)]
     pub total_tokens: Option<u64>,
+    /// 推理 token 明细（completion 的子集）：厂商形制不一，
+    /// from_value 统一归一到这里；缺明细为 None（不编造）。
+    #[serde(default, skip_serializing)]
+    pub reasoning_tokens: Option<u64>,
 }
 
 impl Usage {
     pub(crate) fn from_value(v: &Value) -> Option<Usage> {
-        serde_json::from_value(v.clone()).ok()
+        let mut u: Usage = serde_json::from_value(v.clone()).ok()?;
+        // DeepSeek/OpenAI: completion_tokens_details.reasoning_tokens
+        // 部分厂商顶层 reasoning_tokens / reasoning_content_tokens
+        u.reasoning_tokens = v
+            .get("completion_tokens_details")
+            .and_then(|d| d.get("reasoning_tokens"))
+            .and_then(|n| n.as_u64())
+            .or_else(|| v.get("reasoning_tokens").and_then(|n| n.as_u64()))
+            .or_else(|| {
+                v.get("reasoning_content_tokens")
+                    .and_then(|n| n.as_u64())
+            });
+        Some(u)
     }
 }
 

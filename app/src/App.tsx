@@ -811,8 +811,10 @@ export default function App() {
       const dy = (e.clientY - r.top) / r.height - 0.5;
       const small = r.width <= 220 && r.height <= 64;
       const big = r.width > 420 || r.height > 180;
-      const gx = Math.round((dx + 0.5) * 100);
-      const gy = Math.round((dy + 0.5) * 100);
+      // 柔光坐标量化到 5% 步进：逐 1% 写变量会让大面积
+      // backdrop-filter 表面每帧重绘（白色闪烁杂质来源之一）
+      const gx = Math.round((dx + 0.5) * 20) * 5;
+      const gy = Math.round((dy + 0.5) * 20) * 5;
       const mx = big ? 0 : Math.round(dx * (small ? 9 : 7) * 2) / 2;
       const my = big ? 0 : Math.round(dy * (small ? 7 : 6) * 2) / 2;
       const key = `${gx}|${gy}|${mx}|${my}`;
@@ -866,6 +868,7 @@ export default function App() {
         beam.className = box.classList.contains('rail-bar')
           || box.classList.contains('team-add-tabs')
           || box.classList.contains('team-deco')
+          || box.id === 'setNav'
           ? 'nav-beam beam-left' : 'nav-beam';
         beam.setAttribute('aria-hidden', 'true');
         box.appendChild(beam);
@@ -886,13 +889,20 @@ export default function App() {
       // opacity，transition 被反复重启、光束在原地闪烁重绘。
       // 改为几何未变绝不写样式；首次挂载关 transition 直接
       // 落位，不从左上角滑入闪过屏幕。
+      // 竖排导航（图标栏/团队 deco/添加页签/设置左导航）光束
+      // 从右往左照；几何与选中项严格对位：横排光束宽=项宽、
+      // 顶边在项顶上方 12px（亮条落在项顶外）；竖排高=项高、
+      // 右边伸出项右 12px（亮条落在项右外）。旧几何横排
+      // y-7+亮条 top8 使亮条压进项内 1px、竖排 x-8/w+16 使
+      // 亮条压进项内 5px，看着就是光束没对准选中项。
       const left = box.classList.contains('rail-bar')
         || box.classList.contains('team-add-tabs')
-        || box.classList.contains('team-deco');
-      const w = sel.offsetWidth + (left ? 16 : 0);
-      const h = sel.offsetHeight + 10;
-      const x = sel.offsetLeft - (left ? 8 : 0);
-      const y = sel.offsetTop - 7;
+        || box.classList.contains('team-deco')
+        || box.id === 'setNav';
+      const w = sel.offsetWidth + (left ? 12 : 0);
+      const h = sel.offsetHeight + (left ? 0 : 12);
+      const x = sel.offsetLeft;
+      const y = sel.offsetTop - (left ? 0 : 12);
       const key = `${x}|${y}|${w}|${h}`;
       if (beam.dataset.key === key) return;
       beam.dataset.key = key;
@@ -920,7 +930,13 @@ export default function App() {
       for (const m of ms) {
         const t = m.target as HTMLElement;
         if (m.type === 'attributes') {
-          if (t.tagName === 'BUTTON' && t.closest?.(NAV)) { queue(); return; }
+          // hidden 变化（常驻面板/抽屉显隐）也要重定位：隐藏时
+          // 量到 0 宽光束被藏，显形后若无按钮 class 变化就
+          // 一直不回来（团队/插件页光束消失根因之一）
+          if (m.attributeName === 'hidden'
+            || (t.tagName === 'BUTTON' && t.closest?.(NAV))) {
+            queue(); return;
+          }
           continue;
         }
         for (const n of m.addedNodes) {
@@ -937,6 +953,12 @@ export default function App() {
     // 0.4.68：去掉 ResizeObserver(document.body)——body 尺寸
     // 任何变化都全量 placeAll 量 8 个导航强制布局；窗口
     // resize + 挂载/class 变更已足够重定位。
+    // 只观察导航容器本身尺寸（左栏折叠/抽屉开合/窄屏换行时
+    // 容器变宽高但窗口没 resize），回调只 queue 一帧
+    const ro = typeof ResizeObserver !== 'undefined'
+      ? new ResizeObserver(queue) : null;
+    document.querySelectorAll<HTMLElement>(NAV)
+      .forEach((b) => ro?.observe(b));
     addEventListener('resize', queue);
     queue();
     // 字体/图标晚到会改按钮尺寸，首秒再补定位两次
@@ -944,6 +966,7 @@ export default function App() {
     const t2 = setTimeout(queue, 1200);
     return () => {
       mo.disconnect();
+      ro?.disconnect();
       removeEventListener('resize', queue);
       if (raf) cancelAnimationFrame(raf);
       clearTimeout(t1); clearTimeout(t2);

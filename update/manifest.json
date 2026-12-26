@@ -1,8 +1,8 @@
 {
-  "version": "0.5.6",
-  "packageUrl": "package-0.5.6.json",
-  "sha256": "b9ea5cbfe030a705b0792fd1ac255c1ed4a7af1f5e14d19f2cefc363304ee726",
-  "notes": "回填0.5.5安装包",
+  "version": "0.5.7",
+  "packageUrl": "package-0.5.7.json",
+  "sha256": "f269e751321f4fc9369cbd24ce6f7c0d1f41fe6f08b4e14caba51c1553827972",
+  "notes": "批次2并发防跑偏效率控制台实时合并",
   "installer": {
     "version": "0.5.5",
     "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.5.5/MemChain_0.5.5_x64-setup.exe",

@@ -190,6 +190,47 @@ export default function MultiPanel() {
           （无新增分歧）就提前停，主智能体汇总结论。
         </p>
       </div>
+      <div className="mp-field">
+        <label>Hint 人工提示（可选，每行一条）</label>
+        <textarea
+          aria-label="Hint 人工提示"
+          rows={2}
+          placeholder="如：先看 /admin 接口；flag 在附件第二层"
+          value={multi.hint ?? ''}
+          onChange={(e) => s.setMulti({ ...multi, hint: e.target.value })}
+          style={{ width: '100%', resize: 'vertical' }}
+        />
+        <p className="mp-intro" style={{ marginTop: 6 }}>
+          发送时入黑板，首轮全体智能体可见并必须吸收；留空不注入。
+        </p>
+      </div>
+      <div className="mp-field">
+        <label style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline' }}>
+          <span>输出 token 预算熔断</span>
+          <span>{(multi.tokenBudgetWan ?? 150) === 0
+            ? '不限' : `${multi.tokenBudgetWan ?? 150} 万 token`}</span>
+        </label>
+        <input
+          type="range" min={0} max={500} step={10}
+          aria-label="输出 token 预算（万）"
+          value={multi.tokenBudgetWan ?? 150}
+          style={{
+            padding: 0, border: 'none', background: 'transparent',
+            accentColor: 'var(--ink)', cursor: 'pointer',
+          }}
+          onChange={(e) => s.setMulti(
+            { ...multi, tokenBudgetWan: Number(e.target.value) })}
+        />
+        <p className="mp-intro" style={{ marginTop: 6 }}>
+          各路输出累计触顶即停全部路、用已有黑板交付，防弱模型无限增殖烧钱；0 为不限。
+        </p>
+      </div>
+      <p className="mp-intro">
+        效率路由默认开：简单题单路直解（多路不提速只烧 token，
+        默认不开），中等题三路分工（墙钟约 1/3），难题才全路
+        并行投机探索、证据弱的路自动剪枝、命中目标其余路早停。
+        预计收益随题面难度在发送时明示。
+      </p>
       <p className="mp-intro">
         只配主智能体时直接完成任务；配了副智能体才分工并行。
         防幻觉、收敛等机制后台默认开启，不用手动管。

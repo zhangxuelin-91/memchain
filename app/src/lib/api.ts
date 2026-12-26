@@ -13,6 +13,7 @@ import { scrubVerbatimText } from './paths';
 import type { MovePosition } from './sessionTree';
 import { isValidTeamCode, normalizeCaptainUrl, normalizeTeamCode } from './teamCollab';
 import { laneRatePush, laneRateReset } from './laneRate';
+import { reportTokens } from './tokRate';
 
 export class ApiError extends Error {
   status: number;
@@ -237,11 +238,19 @@ export function humanizeError(raw: string, status?: number): string {
   if (/image.*(not support|unsupported|invalid)|does not support image|vision.*not/.test(low)) {
     return wrap('这个模型看不了图片：切到视觉模型再发，或先把图转成文字描述');
   }
-  if (status === 400 || /invalid request|invalid_request|bad request/.test(low)) {
-    return wrap('请求被对方拒绝（400）：多半是模型不支持当前参数/附件格式，换模型或去掉附件再试');
-  }
+  // 模型不存在/不支持工具常以 400 返回，必须排在泛化 400 前，
+  // 否则比赛时只看到「请求被拒绝」不知道换模型还是改参数
   if (/model.*(not found|does not exist|not exist)|no such model|unknown model/.test(low)) {
     return wrap('这个模型不存在或账号无权用：到设置 → 模型重新拉取模型列表再选');
+  }
+  if (/function call|tool_choice|tools.*(not support|unsupported)|does not support tools/.test(low)) {
+    return wrap('这个模型不支持工具调用：换支持 function calling 的模型，或关掉多智能体用单聊');
+  }
+  if (/unsupported parameter|unknown parameter|unrecognized.*parameter/.test(low)) {
+    return wrap('模型不认当前某个参数：换模型或调低推理等级再试');
+  }
+  if (status === 400 || /invalid request|invalid_request|bad request/.test(low)) {
+    return wrap('请求被对方拒绝（400）：多半是模型不支持当前参数/附件格式，换模型或去掉附件再试');
   }
   if (/timeout|timed out|deadline/.test(low)) {
     return wrap('请求超时：网络或上游太慢，稍后再试');
@@ -365,11 +374,46 @@ export function toSession(row: Row): Session {
   };
 }
 
+/** trace 持久化：后端 messages 表只有 role/text/meta，思索/
+ * 工具流程编码进 meta 尾段随回复一起落库，刷新/重开对话
+ * 后 toMessage 解回，不再刷新即丢。事件封顶 80 条、单条
+ * 文本截 400 字，meta 不无限膨胀；旧消息无标记原样。 */
+const TRACE_MARK = '\n@@memchain-trace@@';
+export function encodeTraceMeta(
+  meta: string, trace?: Message['trace'],
+): string {
+  if (!trace || !trace.events.length) return meta;
+  try {
+    const slim = {
+      startedAt: trace.startedAt,
+      endedAt: trace.endedAt ?? Date.now(),
+      events: trace.events.slice(-80).map((e) => ({
+        kind: e.kind, at: e.at, text: e.text.slice(0, 400),
+      })),
+    };
+    return meta + TRACE_MARK + JSON.stringify(slim);
+  } catch { return meta; }
+}
+function decodeTraceMeta(meta: string): {
+  meta: string; trace?: Message['trace'];
+} {
+  const i = meta.indexOf(TRACE_MARK);
+  if (i < 0) return { meta };
+  try {
+    const t = JSON.parse(meta.slice(i + TRACE_MARK.length)) as
+      Message['trace'];
+    if (!t || !Array.isArray(t.events)) return { meta: meta.slice(0, i) };
+    return { meta: meta.slice(0, i), trace: t };
+  } catch { return { meta: meta.slice(0, i) }; }
+}
+
 export function toMessage(row: Row): Message {
+  const { meta, trace } = decodeTraceMeta(str(row.meta));
   return {
     role: row.role === 'assistant' ? 'assistant' : 'user',
     text: str(row.text),
-    meta: str(row.meta) || undefined,
+    meta: meta || undefined,
+    trace,
     created: num(row.created) || undefined,
   };
 }
@@ -408,7 +452,7 @@ export function toProvider(row: Row): Provider {
  *  优先把图片轮路由到已配置的视觉模型；认不出不猜） */
 export function isVisionModel(model: string): boolean {
   const m = model.toLowerCase();
-  return /(vision|vl[-_]?\d|qwen.*vl|glm-4v|gpt-4o|gpt-4\.1|gpt-5|claude|gemini|doubao.*(vision|seed)|kimi|moonshot|step-1v|yi-vision|llava|minicpm-v|internvl|pixtral|llama.*vision|grok)/.test(m);
+  return /(vision|vl[-_]?\d|qwen.*vl|glm-4v|glm-4\.[56]v|omni|gpt-4o|gpt-4\.1|gpt-5|claude|gemini|doubao.*(vision|seed)|kimi|moonshot|step-1v|yi-vision|llava|minicpm-v|internvl|pixtral|llama.*vision|grok)/.test(m);
 }
 export function modelsOf(providers: Provider[]): ModelOption[] {
   return providers.flatMap((p) =>
@@ -1970,12 +2014,119 @@ export interface MultiResult {
   steps: { agent: string; phase: string; text: string }[];
   final: string;
 }
+/** 黑板结构化快照（sidecar super-board / Rust board 事件同口径；
+ * seq 单调递增，0=渲染文本解析的兜底快照无序号） */
+export interface BoardFact {
+  id: number; text: string; source: string; evidence: string | null;
+  refuted?: boolean; correctedBy?: number | null;
+}
+export interface BoardIntent {
+  id: number; text: string; refs: number[]; source: string;
+  eliminated: string | null; claimedBy: string | null;
+  done: boolean; doneBy: string | null;
+}
+export interface BoardHint {
+  id: number; text: string; source: string; absorbedBy: string | null;
+}
+export interface BoardSnapshot {
+  seq: number; facts: BoardFact[]; intents: BoardIntent[];
+  hints: BoardHint[]; rejected: string[];
+  goal: { who: string; text: string; refs: number[] } | null;
+}
+
+/** 结构化 board 字段清洗：形状不对返回 null，调用方走文本兜底 */
+export function normalizeBoard(raw: unknown): BoardSnapshot | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const r = raw as Record<string, unknown>;
+  if (!Array.isArray(r.facts) || !Array.isArray(r.intents)) return null;
+  const numArr = (v: unknown) => (Array.isArray(v) ? v.map(Number).filter(Number.isFinite) : []);
+  const optStr = (v: unknown) => (v == null ? null : String(v));
+  const g = r.goal as Record<string, unknown> | null | undefined;
+  return {
+    seq: Number(r.seq) || 0,
+    facts: (r.facts as Record<string, unknown>[]).map((f) => ({
+      id: Number(f.id) || 0, text: str(f.text), source: str(f.source),
+      evidence: optStr(f.evidence), refuted: !!f.refuted,
+      correctedBy: f.correctedBy == null ? null : Number(f.correctedBy),
+    })),
+    intents: (r.intents as Record<string, unknown>[]).map((it) => ({
+      id: Number(it.id) || 0, text: str(it.text), refs: numArr(it.refs),
+      source: str(it.source), eliminated: optStr(it.eliminated),
+      claimedBy: optStr(it.claimedBy), done: !!it.done,
+      doneBy: optStr(it.doneBy),
+    })),
+    hints: (Array.isArray(r.hints) ? r.hints as Record<string, unknown>[] : [])
+      .map((h, i) => ({
+        id: Number(h.id ?? i) || 0, text: str(h.text),
+        source: str(h.source), absorbedBy: optStr(h.absorbedBy),
+      })),
+    rejected: Array.isArray(r.rejected) ? r.rejected.map(str) : [],
+    goal: g && typeof g === 'object'
+      ? { who: str(g.who), text: str(g.text), refs: numArr(g.refs) } : null,
+  };
+}
+
+/** 旧 core / Rust 未带结构化字段时，解析 board 事件的 render
+ * 文本（JS 与 Rust render 同格式）兜底成快照；正文恰以状态
+ * 后缀结尾会被误剥，结构化字段到达后自动以结构化为准。 */
+export function parseBoardRender(text: string): BoardSnapshot | null {
+  if (!text || !text.includes('【黑板 fact-intent】')) return null;
+  const facts: BoardFact[] = []; const intents: BoardIntent[] = [];
+  const hints: BoardHint[] = []; const rejected: string[] = [];
+  let goal: BoardSnapshot['goal'] = null;
+  let section = '';
+  for (const line of text.split('\n')) {
+    if (line === '提示：') { section = 'hint'; continue; }
+    if (line.startsWith('被拒（')) { section = 'rejected'; continue; }
+    let m: RegExpMatchArray | null;
+    if ((m = line.match(/^F(\d+) \[([^\]]*)\] (.*)$/))) {
+      let body = m[3]; let evidence: string | null = null;
+      const ev = body.match(/^(.*) \| 证据：(.*)$/);
+      if (ev) { body = ev[1]; evidence = ev[2]; }
+      let refuted = false; let correctedBy: number | null = null;
+      const cm = body.match(/^(.*)（已被 F(\d+) 纠错）$/);
+      if (cm) { body = cm[1]; correctedBy = Number(cm[2]); }
+      if (body.endsWith('（已证伪）')) { refuted = true; body = body.slice(0, -5); }
+      if (body.endsWith('（缺证据）')) body = body.slice(0, -5);
+      facts.push({ id: Number(m[1]), text: body, source: m[2], evidence, refuted, correctedBy });
+    } else if ((m = line.match(/^I(\d+) \[([^\]→]*)→([^\]]*)\] (.*)$/))) {
+      let body = m[4];
+      let eliminated: string | null = null; let claimedBy: string | null = null;
+      let done = false; let doneBy: string | null = null;
+      let sm: RegExpMatchArray | null;
+      if ((sm = body.match(/^(.*)（已淘汰：(.*)）$/))) { body = sm[1]; eliminated = sm[2]; }
+      else if ((sm = body.match(/^(.*)（已完成：(.*)）$/))) { body = sm[1]; done = true; doneBy = sm[2] || null; }
+      else if ((sm = body.match(/^(.*)（认领中：(.*)）$/))) { body = sm[1]; claimedBy = sm[2]; }
+      intents.push({
+        id: Number(m[1]), text: body, source: m[2],
+        refs: m[3].split(',').map((x) => Number(x.replace(/^F/i, ''))).filter(Number.isFinite),
+        eliminated, claimedBy, done, doneBy,
+      });
+    } else if ((m = line.match(/^目标已达成（([^，]*)，支撑 ([^）]*)）：(.*)$/))) {
+      goal = { who: m[1], text: m[3],
+        refs: m[2].split(',').map((x) => Number(x.replace(/^F/i, ''))).filter(Number.isFinite) };
+    } else if (section === 'hint' && (m = line.match(/^- \[([^\]]*)\] (.*)$/))) {
+      let body = m[2]; let absorbedBy: string | null = null;
+      const am = body.match(/^(.*)（已由 (.*) 吸收）$/);
+      if (am) { body = am[1]; absorbedBy = am[2]; }
+      if (body.endsWith('（待吸收，下一轮必须吸收）')) body = body.slice(0, -13);
+      hints.push({ id: hints.length, text: body, source: m[1], absorbedBy });
+    } else if (section === 'rejected' && line.startsWith('- ')) {
+      rejected.push(line.slice(2));
+    }
+  }
+  if (!facts.length && !intents.length) return null;
+  return { seq: 0, facts, intents, hints, rejected, goal };
+}
+
 
 /** 主+副商讨/分方向（sidecar 编排，mode=auto 按有无副智能体决定）。
  * 商讨按情况进行、不按轮数：durationMin 为商讨时长（分钟），
  * 到时或各方收敛（无新增分歧）提前停，主智能体汇总。 */
 export async function runMulti(args: {
   slots: string[]; task: string; durationMin: number; signal?: AbortSignal; role?: string; sessionId?: string;
+  /** 人注入 Hint（逐条入黑板首轮吸收）与输出 token 预算熔断 */
+  hints?: string[]; tokenBudget?: number;
   /** auto=默认分工并行执行（明确商讨才商讨）；execute/discuss 显式指定 */
   mode?: 'auto' | 'execute' | 'discuss';
   /** 使用领域：知识库注入多智能体商讨推理链 */
@@ -1983,6 +2134,8 @@ export async function runMulti(args: {
   /** 推理等级五档：主/副每一路都带，与普通对话同口径 */
   effort?: 'minimal' | 'low' | 'medium' | 'high' | 'xhigh';
   onEvent?: (text: string, kind?: string, agent?: string) => void;
+  /** 黑板快照实时回调（kind=board，不进 trace 文本流） */
+  onBoard?: (board: BoardSnapshot) => void;
 }): Promise<MultiResult> {
   // 模型可重复（同一模型配多个智能体是允许的）；只去空白。
   // 时长夹到 1..120 分钟（缺省 30）；同任务在途重复提交只跑一次
@@ -1994,9 +2147,12 @@ export async function runMulti(args: {
   const run = async () => {
       // 0.4.97 SSE 进度：每路事件实时回调，终局 multi_result
       laneRateReset();
+      // SLC 条聚合 tok/s：lane-rate 累计帧的增量实时报入，
+      // 多路并行时顶部数字是各路之和，不等全部跑完才跳
+      const lanePrev = new Map<string, number>();
       const r = await fetch('/api/multi', { method: 'POST', signal: args.signal,
         headers: headers({ method: 'POST' }),
-        body: JSON.stringify({ slots, task: args.task, durationMin, mode: args.mode ?? 'auto', ...(args.effort ? { effort: args.effort } : {}), ...(args.domains?.length ? { domains: args.domains } : {}), ...(args.role ? { role: args.role } : {}), ...(args.sessionId ? { sessionId: args.sessionId } : {}) }) });
+        body: JSON.stringify({ slots, task: args.task, durationMin, mode: args.mode ?? 'auto', ...(args.hints?.length ? { hints: args.hints } : {}), ...(args.tokenBudget !== undefined ? { tokenBudget: args.tokenBudget } : {}), ...(args.effort ? { effort: args.effort } : {}), ...(args.domains?.length ? { domains: args.domains } : {}), ...(args.role ? { role: args.role } : {}), ...(args.sessionId ? { sessionId: args.sessionId } : {}) }) });
       if (!r.ok || !r.body) {
         // 409 去重等 JSON 错误带 hint 人话，不吞成状态码
         let hint = '';
@@ -2011,12 +2167,30 @@ export async function runMulti(args: {
           const line = frame.split('\n').find((x) => x.startsWith('data:')); if (!line) continue;
           const data = line.slice(5).trim(); if (data === '[DONE]') continue;
           try { const j = JSON.parse(data);
-            // 聚合速率表：lane-rate 帧推总线（不进 trace 文本流防刷屏）
-            if (j.memchain_event?.kind === 'lane-rate') {
+            // 黑板快照：结构化 board 优先，旧 core 只有 render
+            // 文本时解析兜底；不进 trace，控制台节点实时更新
+            if (j.memchain_event?.kind === 'board') {
               const e = j.memchain_event;
-              laneRatePush({ lane: String(e.agent ?? ''), model: String(e.model ?? ''),
-                tokens: Number(e.tokens) || 0, estimated: !!e.estimated,
-                done: !!e.done, failed: !!e.failed });
+              const b = normalizeBoard(e.board)
+                ?? parseBoardRender(String(e.text ?? ''));
+              if (b) args.onBoard?.(b);
+            // 聚合速率表：lane-rate 帧推总线（不进 trace 文本流防刷屏）
+            } else if (j.memchain_event?.kind === 'lane-rate') {
+              const e = j.memchain_event;
+              const lane = String(e.agent ?? '');
+              const tokens = Number(e.tokens) || 0;
+              laneRatePush({ lane, model: String(e.model ?? ''),
+                tokens, estimated: !!e.estimated,
+                done: !!e.done, failed: !!e.failed,
+                phase: String(e.phase ?? ''),
+                reasoningTokens: Number(e.reasoningTokens) || 0,
+                toolMs: Number(e.toolMs) || 0,
+                modelMs: Number(e.modelMs) || 0 });
+              // 同一份增量报 SLC 条聚合：顶部 tok/s 与速率表
+              // 同源实时（不再结束后闪一个事后平均双口径）
+              const prev = lanePrev.get(lane) ?? 0;
+              if (tokens > prev) reportTokens(tokens - prev);
+              lanePrev.set(lane, Math.max(prev, tokens));
             } else if (j.memchain_event?.text) args.onEvent?.(String(j.memchain_event.text), String(j.memchain_event.kind ?? 'info'), String(j.memchain_event.agent ?? ''));
             if (j.multi_result) result = j.multi_result;
             if (j.error?.message) throw new ApiError(String(j.error.message), 0);

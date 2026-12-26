@@ -20,7 +20,8 @@ check('无记录默认全勾/有记录只用勾选',
   store.includes('if (!picked) return [...acceptedSlots];')
   && store.includes('acceptedSlots.filter((slot) => picked.includes(slot))'));
 check('发送只用勾选队友路',
-  store.includes('const pickedSupers = selectedSuperSlots(')
+  store.includes('const pickedSupers = get().multi.enabled')
+  && store.includes('? selectedSuperSlots(')
   && store.includes('const multiSlots = [...ownSlots, ...pickedSupers];')
   && !store.includes("x.providerId === 'team-super' && x.sessionId === sid).map"));
 check('面板勾选钮可取消', team.includes('super-check')
@@ -34,7 +35,7 @@ check('无队员提示+跳转邀请', team.includes('房间里还没有其他队
 check('每路进度队友名+模型名', side.includes('function superLaneLabel(slot)')
   && side.includes('`${who} · ${hit.model}`')
   && side.includes('agent: label')
-  && side.includes('【路${i + 1} ${labels[i]}】'));
+  && side.includes('agent: i < settled.length ? `路${i + 1} ${labels[i]}`')); // 第5轮汇总瘦身后标签在 summaryPrompt 步名
 check('步骤标签带队友模型', side.includes('agent: `路${i + 1} ${labels[i]}`'));
 
 // 真并发：chat 池 + 超级本机路走池 + 中转走池
