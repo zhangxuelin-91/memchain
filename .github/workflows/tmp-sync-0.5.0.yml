@@ -1,0 +1,49 @@
+name: tmp-sync-0.5.0
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+      - name: Unzip memchain and sync root
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, pathlib, sys
+          def ver(p):
+              return tuple(int(x) for x in json.loads(pathlib.Path(p).read_text())['version'].split('-')[0].split('.'))
+          for p in ['package.json','update/manifest.json']:
+              if pathlib.Path(p).exists():
+                  v=ver(p); print('remote',p,v)
+                  if v>(0,5,0): sys.exit('remote version higher than 0.5.0, stop')
+          PY
+          test -f memchain-repo-0.5.0.zip
+          rm -rf /tmp/pkg && mkdir -p /tmp/pkg
+          unzip -q memchain-repo-0.5.0.zip -d /tmp/pkg
+          test -d /tmp/pkg/memchain
+          python3 - <<'PY'
+          import json, pathlib
+          for p in ['/tmp/pkg/memchain/package.json','/tmp/pkg/memchain/update/manifest.json']:
+              d=json.loads(pathlib.Path(p).read_text()); print(p,d)
+              assert d['version']=='0.5.0', (p,d.get('version'))
+          PY
+          if [ -f /tmp/pkg/memchain/.github/workflows/build-windows.yml ]; then
+            rsync -a --delete --exclude '.git/' --exclude 'memchain-repo-0.5.0.zip' /tmp/pkg/memchain/ ./
+          else
+            rsync -a --delete --exclude '.git/' --exclude '.github/' --exclude 'memchain-repo-0.5.0.zip' /tmp/pkg/memchain/ ./
+          fi
+          rm -f memchain-repo-0.5.0.zip .github/workflows/tmp-sync-0.5.0.yml
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git status --short
+          git diff --cached --stat
+          git commit -m "0.5.0 fact-intent黑板"
+          git push origin HEAD:main
