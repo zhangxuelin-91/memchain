@@ -1,0 +1,33 @@
+name: sync-0490
+on:
+  push:
+    branches: [tmp-0.4.90]
+    paths: ['.github/workflows/sync-0490.yml']
+permissions:
+  contents: write
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+      - name: sync zip to main and tag
+        run: |
+          set -eux
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git fetch origin tmp-0.4.90
+          git show origin/tmp-0.4.90:memchain-repo-0.4.90.zip > /tmp/repo.zip
+          rm -rf /tmp/x && mkdir -p /tmp/x
+          unzip -q /tmp/repo.zip -d /tmp/x
+          ls /tmp/x
+          ls /tmp/x/memchain | head -50
+          rsync -a --delete --exclude='.git/' /tmp/x/memchain/ ./
+          git status --short | head -100
+          git add -A
+          git commit -m "0.4.90 CTF playbook" || echo "no changes"
+          git tag v0.4.90
+          git push origin main
+          git push origin v0.4.90
