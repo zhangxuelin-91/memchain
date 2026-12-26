@@ -586,6 +586,7 @@ dependencies = [
  "memchain-storage",
  "memchain-team",
  "memchain-update",
+ "reqwest",
  "rusqlite",
  "serde_json",
  "sha2",

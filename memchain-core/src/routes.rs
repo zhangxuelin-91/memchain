@@ -3490,7 +3490,7 @@ pub(crate) fn handle_chat_send(req: &Json, emit: &mut dyn FnMut(Json)) -> Json {
         };
         if let Some(sb) = &sandbox {
             messages.insert(0, ChatMessage::new("system", format!(
-                "【本机工具】你运行在用户电脑上，可用 list_dir/read_file/write_file/run_command 真读本机文件、管理电脑，不要声称读不了本机文件。工作区：{}；当前权限档：{}（view 仅可查看、workspace 限工作区内修改、full 完全权限），越界会被拒绝并回错误，按错误调整或请用户切权限档。用户上传的附件：【附件：】块内已含正文；【图片附件：…· 路径】的路径可用 read_file/list_dir 核对。需要文件内容时先调用工具再回答。",
+                "【本机工具】你运行在用户电脑上，可用 list_dir/read_file/write_file/run_command/http_request/env_check 真读本机文件、管理电脑、访问授权目标。【CTF 工作流】先 recon 摸清目标/附件，再分类 web/crypto/pwn/reverse/forensics/misc，写脚本验证假设，证据优先、绝不编造 flag，拿到后按题目 flag 格式校验并给出复现步骤。工具缺失先 env_check，明示安装命令不假装可用。只打比赛/授权目标，不要声称读不了本机文件。工作区：{}；当前权限档：{}（view 仅可查看、workspace 限工作区内修改、full 完全权限），越界会被拒绝并回错误，按错误调整或请用户切权限档。用户上传的附件：【附件：】块内已含正文；【图片附件：…· 路径】的路径可用 read_file/list_dir 核对。需要文件内容时先调用工具再回答。",
                 strip_verbatim_str(&ctx.workspace), chat_perm_mode)));
             let mut tools = builtin_tools();
             if let Some(r) = &registry {
@@ -3498,7 +3498,7 @@ pub(crate) fn handle_chat_send(req: &Json, emit: &mut dyn FnMut(Json)) -> Json {
             }
             let mut executed_any = false;
             let mut fallback_stream = false;
-            for _round in 0..8 {
+            for _round in 0..30 {
                 let completion = match client.chat_complete_with_tools(
                     &model, &messages, &opts, &tools,
                 ) {
@@ -3566,7 +3566,7 @@ pub(crate) fn handle_chat_send(req: &Json, emit: &mut dyn FnMut(Json)) -> Json {
             }
             if !fallback_stream {
                 messages.push(ChatMessage::new("system",
-                    "工具调用轮次已达上限（8 轮），不要再调用工具，基于已拿到的工具结果直接给出最终回答；信息不足就如实说明缺什么。"));
+                    "工具调用轮次已达上限（30 轮），不要再调用工具，基于已拿到的工具结果直接给出最终回答；信息不足就如实说明缺什么。"));
             } else {
                 messages.insert(0, ChatMessage::new("system",
                     "【本机工具不可用】当前模型/提供商不支持 function calling，本轮不能调用本机工具；需要读文件时如实说明，并请用户换支持工具调用的模型或把内容粘贴/上传附件。"));
@@ -3645,11 +3645,19 @@ fn builtin_tools() -> Vec<serde_json::Value> {
                 "cwd":{"type":"string","description":"工作目录，可选"},
                 "timeout_ms":{"type":"integer","description":"超时毫秒，可选，上限120000"}}),
             vec!["command"]),
+        f("http_request", "对授权目标发 HTTP 请求（CTF/渗透 recon 与验证）",
+            serde_json::json!({"url":{"type":"string"},"method":{"type":"string","description":"GET/POST/PUT/DELETE 等，缺省 GET"},
+                "headers":{"type":"object","description":"请求头键值，可选"},
+                "body":{"type":"string","description":"请求体，可选"},
+                "timeout_ms":{"type":"integer","description":"超时毫秒，上限30000"}}),
+            vec!["url"]),
+        f("env_check", "自检本机 CTF 工具链是否可用，缺失给出安装命令",
+            serde_json::json!({}), vec![]),
     ]
 }
 
 fn is_builtin_tool(name: &str) -> bool {
-    matches!(name, "list_dir" | "read_file" | "write_file" | "run_command")
+    matches!(name, "list_dir" | "read_file" | "write_file" | "run_command" | "http_request" | "env_check")
 }
 
 fn execute_builtin_tool(
@@ -3715,6 +3723,52 @@ fn execute_builtin_tool(
                     out.stdout, out.stderr)), out.code != Some(0)),
                 Err(e) => (format!("命令未执行：{e}"), true),
             }
+        }
+        "http_request" => {
+            let url = get("url");
+            if !(url.starts_with("http://") || url.starts_with("https://")) {
+                return ("url 必须是 http/https".into(), true);
+            }
+            let method = { let m = get("method"); if m.is_empty() { "GET".into() } else { m.to_uppercase() } };
+            let timeout = args.get("timeout_ms").and_then(|v| v.as_u64()).unwrap_or(15000).min(30000);
+            let client = match reqwest::blocking::Client::builder()
+                .timeout(std::time::Duration::from_millis(timeout))
+                .danger_accept_invalid_certs(true).build() {
+                Ok(c) => c, Err(e) => return (format!("HTTP 客户端建不起来：{e}"), true),
+            };
+            let mut req = client.request(
+                reqwest::Method::from_bytes(method.as_bytes()).unwrap_or(reqwest::Method::GET), &url);
+            if let Some(h) = args.get("headers").and_then(|v| v.as_object()) {
+                for (k, v) in h { if let Some(v) = v.as_str() { req = req.header(k, v); } }
+            }
+            let body = get("body");
+            if !body.is_empty() { req = req.body(body); }
+            match req.send() {
+                Ok(resp) => {
+                    let status = resp.status().as_u16();
+                    let headers: Vec<String> = resp.headers().iter()
+                        .map(|(k, v)| format!("{k}: {}", v.to_str().unwrap_or("<binary>"))).collect();
+                    let text = resp.text().unwrap_or_default();
+                    (cap(format!("HTTP {status}\n{}\n\n{}", headers.join("\n"), text)), false)
+                }
+                Err(e) => (format!("请求失败：{e}"), true),
+            }
+        }
+        "env_check" => {
+            let tools = ["python3","python","pip","nmap","sqlmap","ghidra","gdb","radare2","r2","binwalk","exiftool","tshark","john","hashcat","curl","openssl","socat","nc"];
+            let mut lines = Vec::new();
+            for tool in tools {
+                let ok = sb.exec(&format!("command -v {tool} || where {tool}"), None,
+                    Some(std::time::Duration::from_millis(3000)))
+                    .map(|o| o.code == Some(0)).unwrap_or(false);
+                lines.push(format!("{tool}: {}", if ok { "可用" } else { "缺失" }));
+            }
+            let py = sb.exec("python3 -c \"import pwn,z3,Crypto;print('pwntools/z3/pycryptodome 可用')\" || python -c \"import pwn,z3,Crypto;print('pwntools/z3/pycryptodome 可用')\"",
+                None, Some(std::time::Duration::from_millis(8000)));
+            lines.push(match py { Ok(o) if o.code == Some(0) => o.stdout.trim().to_string(),
+                _ => "pwntools/z3/pycryptodome: 缺失，安装: pip install pwntools z3-solver pycryptodome".into() });
+            lines.push("缺失工具安装参考: pip install pwntools z3-solver pycryptodome requests; 系统包管理器装 nmap/sqlmap/ghidra/gdb/binwalk".into());
+            (lines.join("\n"), false)
         }
         _ => (format!("未知内置工具 {name}"), true),
     }
