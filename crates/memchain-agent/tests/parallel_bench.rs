@@ -164,6 +164,9 @@ fn goal_early_stop_cancels_other_lanes() {
             }
             if slot.provider_id == "fast" {
                 std::thread::sleep(Duration::from_millis(50));
+                // 模拟运行时真工具输出含 flag（GOAL 门控凭据）
+                _on_event("tool-result",
+                    "run_command\t0\t1\t0123456789abcdef\tflag{demo}\tflag{demo}");
                 // GOAL 支撑须引用本行 FACT（带证据）：其 id 为
                 // 黑板现有最大 F 编号 +1（preflight 清单占首批）
                 let next = memchain_agent::guard::parse_fact_refs(_user)

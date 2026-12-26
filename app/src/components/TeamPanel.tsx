@@ -28,6 +28,7 @@ import {
   sanitizeFriends, saveFriends, sessionHasMoreProgress,
   unfinishedDescendants, extractSnapshotFilePaths, isSafeTeamFilePath,
   sanitizeChatAttachment, CHAT_ATTACHMENT_MAX_BYTES,
+  takeoverGateReason,
   SNAPSHOT_FILE_MAX_BYTES, SNAPSHOT_FILES_TOTAL_MAX_BYTES,
   type TeamChatAttachment,
   type TeamChatMsg, type TeamFriend, type TeamTask, type TeamTaskStatus,
@@ -339,8 +340,18 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
   })));
   const offline = s.conn !== 'online';
   const [tab, setTab] = useState<'create' | 'join'>('create');
-  const [captainUrl, setCaptainUrl] = useState('');
-  const [joinCode, setJoinCode] = useState('');
+  const [captainUrl, setCaptainUrl] = useState(() => {
+    try {
+      return JSON.parse(localStorage.getItem('memchain-team-last-join')
+        || '{}').url || '';
+    } catch { return ''; }
+  });
+  const [joinCode, setJoinCode] = useState(() => {
+    try {
+      return JSON.parse(localStorage.getItem('memchain-team-last-join')
+        || '{}').code || '';
+    } catch { return ''; }
+  });
   // 自定义房间码：建房可选填、房内队长可改（4-12 位大写）
   const [desiredCode, setDesiredCode] = useState('');
   const [changeCodeText, setChangeCodeText] = useState('');
@@ -475,7 +486,7 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
   const [friendAddr, setFriendAddr] = useState('');
   // 探活结果带时刻：60 秒后过期不再冒充在线（发现名单优先）
   const [friendOnline, setFriendOnline] = useState<
-    Record<string, { online: boolean; at: number }>>({});
+    Record<string, { online: boolean; at: number; identityId?: string }>>({});
   const [discoverSelf, setDiscoverSelf] = useState<api.TeamDiscoverSelf | null>(null);
   // 好友直邀收件箱：轮询 core 列表，新邀请弹一次通知，
   // 团队页横幅接受/忽略（接受才 join，不自动进房）
@@ -2213,24 +2224,25 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
     id: peer.id, url: peerUrl(peer), lastSeen: peer.lastSeen,
   }));
   const pingFriend = async (f: TeamFriend) => {
-    // 已绑定好友只认 peer.id 对上的机器（防 DHCP 地址被
-    // 别人占了还探活出「在线」）；没发现就不探旧地址。
+    // 检索不到信标也探上次已知/手填地址（HTTP 直连不依赖
+    // UDP 广播）；已绑定好友回 identity id 核对，地址被
+    // DHCP 换人时探活成功也不算他在线。
     const target = friendInviteAddress(f, peerRefs());
     if (!target) {
-      s.showNotice(f.memberId
-        ? `没在附近发现 ${f.name}（可能没开忆链或不在同一 WiFi）`
-        : '这位好友没填地址，先复制邀请发给他');
+      s.showNotice('这位好友没填地址，先填他的局域网 IP:端口或复制邀请发给他');
       return;
     }
-    // 经本机 core 真探活（认忆链 sidecar 门禁标记），不再用
-    // no-cors fetch 冒充：任意 HTTP 服务都会让旧探活误报在线
-    let ok = false;
-    try { ok = await api.teamPingFriend(target); } catch { ok = false; }
+    let ok = false; let identityId = '';
+    try {
+      const r = await api.teamPingFriend(target);
+      identityId = r.identityId;
+      ok = r.online && (!f.memberId || identityId === f.memberId);
+    } catch { ok = false; }
     setFriendOnline((prev) => ({
-      ...prev, [f.id]: { online: ok, at: Date.now() },
+      ...prev, [f.id]: { online: ok, at: Date.now(), identityId },
     }));
     s.showNotice(ok ? `${f.name} 在线（忆链已打开），可以邀请`
-      : `${f.name} 没检测到上线（地址不可达或没开忆链）`);
+      : `${f.name} 没检测到上线（地址不可达、没开忆链或地址已换人）`);
   };
   /** 邀请好友进房：好友在线且有地址时直发到对方忆链收件箱
    * （对方点接受进房）；直发失败/离线退回复制邀请文本。 */
@@ -2241,9 +2253,9 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
     const captainUrl = s.team.role === 'member'
       ? (s.team.captainUrl ?? '')
       : lan.status === 'ok' ? (lan.info.addresses[0]?.url ?? '') : '';
-    // 已绑定好友直邀只发当前发现的同 id 机器，旧地址可能
-    // 已被 DHCP 分给陌生人，房间码不能直达陌生人收件箱；
-    // 没发现时退回复制邀请由用户手动发。
+    // 优先当前发现地址；检索不到退回上次已知地址直连，
+    // core 发码前核 identity id，换人拒发；送不到落发件箱
+    // 排队自动重试，不再一抖就只剩复制邀请。
     const inviteAddr = friendInviteAddress(f, peerRefs(), nowTick);
     if (inviteAddr && captainUrl) {
       try {
@@ -2252,7 +2264,7 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
         // 地址上若是真忆链但不是好友本人，身份对不上不
         // 直发）。api.teamInviteSend 签名不带此字段，走
         // 通用 api 直达同一路由。
-        await api.api('/api/team/invite-send', {
+        const r = await api.api('/api/team/invite-send', {
           method: 'POST',
           body: JSON.stringify({
             toUrl: inviteAddr,
@@ -2261,15 +2273,44 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
             captainUrl, code: s.team.code,
             expectedPeerId: f.memberId || undefined,
           }),
-          timeoutMs: 15_000,
-        });
-        s.showNotice(`邀请已直接发到 ${f.name} 的忆链，对方点「接受邀请」即可进房`);
+          timeoutMs: 30_000,
+        }) as { acked?: boolean; queued?: boolean; hint?: string };
+        s.showNotice(r.queued
+          ? (r.hint || `邀请已排队，${f.name} 上线/网络恢复后自动发到`)
+          : `邀请已直接发到 ${f.name} 的忆链（对方已确认收到），点「接受邀请」即可进房`);
         return;
       } catch { /* 身份对不上/对方旧版/离线：退回复制邀请 */ }
     }
     const ok = await copyText(inviteText());
     s.showNotice(ok ? `邀请已复制，发给 ${f.name} 即可进房`
       : `复制失败，房间码 ${s.team.code} 手动发给 ${f.name}`);
+  };
+  /** 手动 IP:端口直邀（修复D）：检索不到好友时填对方地址
+   * 直接发邀请，不依赖 UDP 广播/发现列表；送不到自动排队。 */
+  const manualInviteByAddress = async () => {
+    if (!s.team) { s.showNotice('先创建或加入房间，再邀请好友'); return; }
+    const toUrl = api.normalizeCaptainUrl(friendAddr);
+    if (!toUrl) {
+      s.showNotice('填好友的局域网地址，如 192.168.1.8 或 192.168.1.8:17890');
+      return;
+    }
+    const captainUrl = s.team.role === 'member'
+      ? (s.team.captainUrl ?? '')
+      : lan.status === 'ok' ? (lan.info.addresses[0]?.url ?? '') : '';
+    if (!captainUrl) { s.showNotice('还没检测到本机局域网地址，稍后再试'); return; }
+    try {
+      const r = await api.teamInviteSend({
+        toUrl,
+        fromName: s.team.name
+          || localStorage.getItem('memchain-team-nickname') || '队友',
+        captainUrl, code: s.team.code,
+      });
+      s.showNotice(r.queued
+        ? (r.hint || '邀请已排队，对方上线/网络恢复后自动发到')
+        : '邀请已直接发到对方忆链（对方已确认收到），点「接受邀请」即可进房');
+    } catch (e) {
+      s.showNotice(`直邀没发出去：${errText(e)}，可复制邀请手动发`);
+    }
   };
   const friendOfPeer = (peer: TeamDiscoverPeer) => {
     const url = peerUrl(peer);
@@ -2905,6 +2946,15 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
       if (to !== CAPTAIN_ID && !fresh.roster.includes(to)) {
         throw new Error('指派的队员已不在房间，改派中止，重新选人');
       }
+      // 同意门控预检（归约层同口径）：原指派人在线未同意时
+      // 改派给任何人（含队长本人）都会被归约拒绝，先明示
+      // 取消，不 push 后假报已改派
+      const gate = takeoverGateReason(fresh.st, fresh.task, to,
+        Date.now() + clockOffsetRef.current);
+      if (gate) {
+        throw new Error(`${gate}；改派已取消，可用「接管任务」`
+          + '发请求等对方同意，或等对方离线后再改派');
+      }
       const cascade = await prepareCascade(fresh.task, to);
       await pushEvent('reassign', { taskId: task.id, assignee: to });
       const cascadeN = await pushCascade(cascade.subs, to, 'reassign');
@@ -2916,8 +2966,10 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
           ? `。${cascade.warnings.join('；')}` : ''));
     } catch (e) { setError(`改派没同步出去：${errText(e)}`); }
   };
-  /** 接管单条任务（队长）：在线队员也可接管（调用方先做
-   * 二次确认），不再以「不抢活」挡死。quiet 时不弹单条
+  /** 接管单条任务（队长）：在线队员须先经接管请求同意
+   * （握手 effect 在同意后调用本函数），离线直接接管；
+   * 同意门控预检与归约层同口径，在线未同意明示拒绝不
+   * push 假成功。quiet 时不弹单条
    * 提示（批量接管汇总一条），失败抛错由调用方汇总。
    * 已被连带接管/已完成回 skipped，批量循环不误报。 */
   const takeoverTask = async (
@@ -2939,6 +2991,9 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
     if (fresh.task.assignee !== task.assignee) {
       throw new Error('任务指派刚已变化，接管中止，刷新后再看');
     }
+    const gate = takeoverGateReason(fresh.st, fresh.task,
+      CAPTAIN_ID, Date.now() + clockOffsetRef.current);
+    if (gate) throw new Error(`${gate}；接管已取消`);
     const fromMemberId = fresh.task.assignee;
     const online = !!fromMemberId && isOnline(
       fresh.st.profiles, fromMemberId,
@@ -3218,9 +3273,25 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
       }
       // 手动加入带 explicitJoin 清退出墓碑（0.4.19）；
       // 同步循环的自动 mirror 不带，leave 后不复活
-      const r = await api.teamMirror({
-        captainUrl: url, code, since: 0, memberId, explicitJoin: true,
-      });
+      // 手动直连加入带重试（修复D）：网络波动/队长机刚启动
+      // 时瞬时失败退避重试，同一 memberId 不重复进名单
+      let r: Awaited<ReturnType<typeof api.teamMirror>> | null = null;
+      let lastErr: unknown = null;
+      for (let attempt = 0; attempt < 3 && !r; attempt += 1) {
+        if (attempt > 0) {
+          await new Promise((res) => setTimeout(res, attempt * 1200));
+        }
+        try {
+          r = await api.teamMirror({
+            captainUrl: url, code, since: 0, memberId, explicitJoin: true,
+          });
+        } catch (e) { lastErr = e; }
+      }
+      if (!r) throw lastErr instanceof Error ? lastErr : new Error('连接失败');
+      try {
+        localStorage.setItem('memchain-team-last-join',
+          JSON.stringify({ url, code }));
+      } catch { /* 预填只是便利 */ }
       // 用旧码别名进房时 pull.code 是当前码，直接落新码
       const codeNow = r.code && isValidTeamCode(r.code) ? r.code : code;
       rosterRoomRef.current = `member|${url}|${codeNow}`;
@@ -3446,7 +3517,8 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
           if (r) applyPull(r, false,
             `captain||${teamNow.code}`);
         }
-        const existing = freshTaskForPush(taskId).task;
+        const freshExisting = freshTaskForPush(taskId);
+        const existing = freshExisting.task;
         if (!existing) {
           throw new Error(
             '分派撞了幂等键且房间里查不到原任务，没分派成功，刷新后再试');
@@ -3458,6 +3530,14 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
           if (!assignee) {
             throw new Error(
               `这个子对话已分派给 ${nameOf(existing.assignee) || '未指派'}，改派在任务列表里选人`);
+          }
+          // 同意门控（归约层同口径）：原指派人在线未同意时
+          // 改派不生效，明示中止不假报已分派
+          const gate = takeoverGateReason(freshExisting.st,
+            existing, assignee, Date.now() + clockOffsetRef.current);
+          if (gate) {
+            throw new Error(`${gate}；这个子对话仍归`
+              + `${nameOf(existing.assignee)}，未改派`);
           }
           await pushEvent('reassign', { taskId, assignee });
         }
@@ -4384,6 +4464,9 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
           }} />
         <button className="btn-line" disabled={!friendName.trim()}
           onClick={addFriend}>添加好友</button>
+        <button className="btn-line" disabled={!friendAddr.trim() || !s.team}
+          title="检索不到好友时，填对方 IP:端口直接发邀请（不依赖局域网搜索）"
+          onClick={() => void manualInviteByAddress()}>按地址直邀进房</button>
       </div>
     </div>
   );

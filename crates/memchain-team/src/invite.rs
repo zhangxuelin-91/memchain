@@ -2,16 +2,18 @@
 //! 房间邀请发到对方忆链（POST /api/team/invite，LAN 门禁只
 //! 放行这一入口），对方界面弹出「接受/忽略」，接受才凭
 //! 地址+邀请码走既有 join——邀请本身不构成加入凭据、不自动
-//! 进房。收件箱只在内存（重启即清，邀请本就 5 分钟过期）：
+//! 进房。收件箱/发件箱可序列化落 kv（修复D：退出重进/重启
+//! 后未过期邀请与未送达重试队列恢复，不再内存即清）：
 //! 去重（同队长地址+邀请码只留最新）、上限、过期清理都在
 //! 这里，core 路由只做形状转发，口径可单测。
 
 use crate::lan::{is_private_ipv4, normalize_captain_url};
 use crate::{normalize_room_code, sanitize_name};
 
-/// 邀请有效期：5 分钟。队长发完好友没及时看就过期重发，
+/// 邀请有效期：15 分钟（修复D 由 5 分钟放宽：网络波动/退出
+/// 重进/重启恢复都要窗口；仍过期清理，不无限躺）。队长发完好友没及时看就过期重发，
 /// 不让旧邀请在收件箱里躺到房间早已解散还被点开。
-pub const INVITE_TTL_MS: i64 = 5 * 60 * 1000;
+pub const INVITE_TTL_MS: i64 = 15 * 60 * 1000;
 /// 收件箱上限：局域网里任何人都能发邀请，灌爆时淘汰最旧。
 pub const MAX_INVITES: usize = 20;
 /// 同一来源 IP 直邀限流：1 分钟最多 6 条。直邀入口对
@@ -164,7 +166,7 @@ impl InviteInbox {
     /// 重发延长有效期、更新昵称），超上限淘汰最旧。回
     /// 是否新邀请（界面据此只对新邀请弹一次通知）。
     /// 来源为空（本机直调）不限流。
-    pub fn receive(&mut self, invite: TeamInvite, now: i64) -> Result<bool, String> {
+    pub fn receive(&mut self, invite: TeamInvite, now: i64) -> Result<InviteReceipt, String> {
         self.hits
             .retain(|(_, at)| now - at < INVITE_RATE_WINDOW_MS);
         if !invite.source_ip.is_empty() {
@@ -225,7 +227,13 @@ impl InviteInbox {
                 .unwrap_or(0);
             self.invites.remove(at);
         }
-        Ok(is_new)
+        Ok(InviteReceipt {
+            invite_id: self.invites.last().map(|i| i.id.clone()).unwrap_or_default(),
+            is_new,
+            deduped: !is_new,
+            expires_at: self.invites.last().map(|i| i.expires_at).unwrap_or(now),
+            received_at: now,
+        })
     }
 
     /// 当前未过期邀请（新到在前，界面直接渲染）。
@@ -240,6 +248,137 @@ impl InviteInbox {
         let before = self.invites.len();
         self.invites.retain(|i| i.id != id);
         self.invites.len() != before
+    }
+}
+
+/// 收件回执（修复D）：发送方凭 invite_id 对账确认真送达，
+/// 重试同一邀请回 deduped=true 仍算送达（幂等），界面据
+/// is_new 只弹一次通知。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InviteReceipt {
+    pub invite_id: String,
+    pub is_new: bool,
+    pub deduped: bool,
+    pub expires_at: i64,
+    pub received_at: i64,
+}
+
+impl InviteInbox {
+    /// 序列化落 kv（只存未过期邀请本体；限流 hits 不落盘，
+    /// 重启后限流窗口重置可接受，邀请本身不丢才是重点）。
+    pub fn to_json(&mut self, now: i64) -> String {
+        self.prune(now);
+        let arr: Vec<serde_json::Value> = self.invites.iter().map(|i| serde_json::json!({
+            "id": i.id, "fromName": i.from_name, "captainUrl": i.captain_url,
+            "code": i.code, "at": i.at, "expiresAt": i.expires_at,
+            "sourceIp": i.source_ip, "hostMismatch": i.host_mismatch,
+        })).collect();
+        serde_json::json!({"v":1,"invites":arr}).to_string()
+    }
+    /// 从 kv 恢复：逐条重新校验（坏条目丢弃不整箱报废），
+    /// 过期丢弃、同 id 只留过期最晚一条、上限截断。
+    pub fn from_json(raw: &str, now: i64) -> InviteInbox {
+        let mut inbox = InviteInbox::new();
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(raw) else { return inbox };
+        let Some(arr) = v.get("invites").and_then(|x| x.as_array()) else { return inbox };
+        for item in arr {
+            let g = |k: &str| item.get(k).and_then(|x| x.as_str()).unwrap_or("");
+            let at = item.get("at").and_then(|x| x.as_i64()).unwrap_or(now);
+            let expires = item.get("expiresAt").and_then(|x| x.as_i64()).unwrap_or(0);
+            if expires <= now { continue; }
+            let Ok(mut inv) = validate_invite(g("fromName"), g("captainUrl"), g("code"), g("sourceIp"), at) else { continue };
+            inv.expires_at = expires;
+            inv.host_mismatch = item.get("hostMismatch").and_then(|x| x.as_bool()).unwrap_or(inv.host_mismatch);
+            if let Some(prev) = inbox.invites.iter_mut().find(|i| i.id == inv.id) {
+                if inv.expires_at > prev.expires_at { *prev = inv; }
+            } else { inbox.invites.push(inv); }
+        }
+        inbox.invites.sort_by_key(|i| i.at);
+        while inbox.invites.len() > MAX_INVITES { inbox.invites.remove(0); }
+        inbox
+    }
+}
+
+/// 发件箱一条待送达邀请（修复D）：发送失败/对方离线/网络
+/// 波动时落 kv，之后轮询/重启恢复自动重试，收到回执才删。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutboxInvite {
+    pub to_url: String,
+    pub from_name: String,
+    pub captain_url: String,
+    pub code: String,
+    pub expected_peer_id: String,
+    pub attempts: u32,
+    pub created_at: i64,
+    pub next_retry_at: i64,
+    pub last_error: String,
+}
+pub const OUTBOX_MAX_ATTEMPTS: u32 = 12;
+pub const OUTBOX_MAX: usize = 20;
+/// 退避表（毫秒）：快重试扛抖动，慢重试等对方上线/网络恢复。
+pub fn outbox_backoff_ms(attempts: u32) -> i64 {
+    match attempts { 0|1 => 1_000, 2 => 3_000, 3 => 8_000, 4 => 20_000, 5 => 45_000, _ => 90_000 }
+}
+#[derive(Debug, Default)]
+pub struct InviteOutbox { pub entries: Vec<OutboxInvite> }
+impl InviteOutbox {
+    pub fn new() -> Self { Self::default() }
+    fn key(e: &OutboxInvite) -> String { format!("{}|{}|{}", e.to_url, e.captain_url, e.code) }
+    /// 入队去重：同目标同房间只留一条（刷新昵称/身份绑定）。
+    pub fn enqueue(&mut self, mut e: OutboxInvite, now: i64) {
+        if let Some(prev) = self.entries.iter_mut().find(|x| Self::key(x) == Self::key(&e)) {
+            prev.from_name = e.from_name; prev.expected_peer_id = e.expected_peer_id;
+            prev.next_retry_at = prev.next_retry_at.min(e.next_retry_at);
+            return;
+        }
+        e.created_at = if e.created_at > 0 { e.created_at } else { now };
+        self.entries.push(e);
+        while self.entries.len() > OUTBOX_MAX { self.entries.remove(0); }
+    }
+    pub fn remove(&mut self, to_url: &str, captain_url: &str, code: &str) {
+        self.entries.retain(|e| !(e.to_url == to_url && e.captain_url == captain_url && e.code == code));
+    }
+    /// 到期可重试条目（超次数/超 TTL 窗口的先清掉）。
+    pub fn due(&mut self, now: i64) -> Vec<OutboxInvite> {
+        self.entries.retain(|e| e.attempts < OUTBOX_MAX_ATTEMPTS && now - e.created_at < INVITE_TTL_MS);
+        self.entries.iter().filter(|e| e.next_retry_at <= now).cloned().collect()
+    }
+    pub fn mark_failed(&mut self, to_url: &str, captain_url: &str, code: &str, err: &str, now: i64) {
+        if let Some(e) = self.entries.iter_mut().find(|e| e.to_url == to_url && e.captain_url == captain_url && e.code == code) {
+            e.attempts += 1; e.last_error = err.chars().take(200).collect();
+            e.next_retry_at = now + outbox_backoff_ms(e.attempts);
+        }
+        self.entries.retain(|e| e.attempts < OUTBOX_MAX_ATTEMPTS);
+    }
+    pub fn to_json(&self) -> String {
+        let arr: Vec<serde_json::Value> = self.entries.iter().map(|e| serde_json::json!({
+            "toUrl":e.to_url,"fromName":e.from_name,"captainUrl":e.captain_url,"code":e.code,
+            "expectedPeerId":e.expected_peer_id,"attempts":e.attempts,"createdAt":e.created_at,
+            "nextRetryAt":e.next_retry_at,"lastError":e.last_error})).collect();
+        serde_json::json!({"v":1,"entries":arr}).to_string()
+    }
+    pub fn from_json(raw: &str, now: i64) -> InviteOutbox {
+        let mut out = InviteOutbox::new();
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(raw) else { return out };
+        let Some(arr) = v.get("entries").and_then(|x| x.as_array()) else { return out };
+        for item in arr {
+            let g = |k: &str| item.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
+            let created = item.get("createdAt").and_then(|x| x.as_i64()).unwrap_or(now);
+            if now - created >= INVITE_TTL_MS { continue; }
+            // 恢复时逐条校验地址/码，坏条目不复活
+            if validate_invite(&g("fromName"), &g("captainUrl"), &g("code"), "", now).is_err()
+                || !is_lan_url(&g("toUrl")) { continue; }
+            out.enqueue(OutboxInvite {
+                to_url: g("toUrl"), from_name: g("fromName"), captain_url: g("captainUrl"),
+                code: normalize_room_code(&g("code")).unwrap_or_else(|| g("code")),
+                expected_peer_id: g("expectedPeerId"),
+                attempts: item.get("attempts").and_then(|x| x.as_u64()).unwrap_or(0) as u32,
+                created_at: created,
+                next_retry_at: item.get("nextRetryAt").and_then(|x| x.as_i64()).unwrap_or(now),
+                last_error: g("lastError"),
+            }, now);
+        }
+        out
     }
 }
 
@@ -316,9 +455,9 @@ mod tests {
     #[test]
     fn inbox_dedupe_expiry_cap_dismiss() {
         let mut inbox = InviteInbox::new();
-        assert!(inbox.receive(invite("甲", "192.168.1.8", "111111", 0), 0).unwrap());
+        assert!(inbox.receive(invite("甲", "192.168.1.8", "111111", 0), 0).unwrap().is_new);
         // 同房间重发：刷新同一条、不算新邀请
-        assert!(!inbox.receive(invite("甲", "192.168.1.8", "111111", 60_000), 60_000).unwrap());
+        let r=inbox.receive(invite("甲", "192.168.1.8", "111111", 60_000), 60_000).unwrap(); assert!(!r.is_new && r.deduped);
         assert_eq!(inbox.list(60_000).len(), 1);
         assert_eq!(inbox.list(60_000)[0].expires_at, 60_000 + INVITE_TTL_MS);
         // 过期自动清
@@ -349,7 +488,7 @@ mod tests {
         let mut inbox = InviteInbox::new();
         let real = validate_invite("真队长", "192.168.1.8", "111111",
             "192.168.1.8", 0).unwrap();
-        assert!(inbox.receive(real, 0).unwrap());
+        assert!(inbox.receive(real, 0).unwrap().is_new);
         for i in 0..10 {
             // 绕开每分钟限流用间隔时刻，验的是占格上限
             let at = (i as i64 + 1) * INVITE_RATE_WINDOW_MS;
@@ -374,5 +513,41 @@ mod tests {
         let codes: Vec<String> = inbox2.list(2 * INVITE_RATE_WINDOW_MS)
             .iter().map(|i| i.code.clone()).collect();
         assert_eq!(codes, ["300003", "300002"]);
+    }
+
+    #[test]
+    fn inbox_persist_restore_dedupe_expiry() {
+        let mut inbox = InviteInbox::new();
+        inbox.receive(invite("甲", "192.168.1.8", "111111", 0), 0).unwrap();
+        let raw = inbox.to_json(0);
+        // 退出重进：新进程从 kv 恢复，未过期邀请还在
+        let mut restored = InviteInbox::from_json(&raw, 60_000);
+        assert_eq!(restored.list(60_000).len(), 1);
+        assert_eq!(restored.list(60_000)[0].code, "111111");
+        // 过期后恢复为空；坏数据不整箱报废
+        assert!(InviteInbox::from_json(&raw, INVITE_TTL_MS + 1).list(INVITE_TTL_MS + 1).is_empty());
+        assert!(InviteInbox::from_json("garbage", 0).list(0).is_empty());
+        assert!(InviteInbox::from_json(r#"{"invites":[{"captainUrl":"http://8.8.8.8","code":"111111","expiresAt":999999999}]}"#, 0).list(0).is_empty());
+    }
+    #[test]
+    fn outbox_dedupe_backoff_restore() {
+        let mut out = InviteOutbox::new();
+        let e = OutboxInvite { to_url: "http://192.168.1.9:17890".into(), from_name: "甲".into(),
+            captain_url: "http://192.168.1.8:17890".into(), code: "111111".into(),
+            expected_peer_id: "peer-1".into(), attempts: 0, created_at: 0, next_retry_at: 0, last_error: String::new() };
+        out.enqueue(e.clone(), 0); out.enqueue(e, 0);
+        assert_eq!(out.entries.len(), 1, "同目标同房间去重");
+        assert_eq!(out.due(0).len(), 1);
+        out.mark_failed("http://192.168.1.9:17890", "http://192.168.1.8:17890", "111111", "连不上", 0);
+        assert!(out.due(0).is_empty(), "退避期内不重试");
+        assert_eq!(out.due(outbox_backoff_ms(1)).len(), 1);
+        let raw = out.to_json();
+        let mut restored = InviteOutbox::from_json(&raw, 1_000);
+        assert_eq!(restored.entries.len(), 1);
+        assert_eq!(restored.entries[0].expected_peer_id, "peer-1");
+        restored.remove("http://192.168.1.9:17890", "http://192.168.1.8:17890", "111111");
+        assert!(restored.entries.is_empty());
+        // 超 TTL 窗口不恢复
+        assert!(InviteOutbox::from_json(&raw, INVITE_TTL_MS + 1).entries.is_empty());
     }
 }

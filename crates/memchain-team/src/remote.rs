@@ -545,10 +545,21 @@ pub fn send_invite(
 /// 是真忆链但不是好友本人」与地址被 DHCP 换人；自写
 /// 服务冒充 identity 仍挡不住（无密钥体系），界面据此
 /// 失败退回复制邀请由用户手动发，不假装已验明正身。
-pub fn verify_peer_identity(
+/// 身份核对三态（修复D）：旧版把「连不上/超时」与「身份
+/// 不符」都回 false，网络一抖就误报身份对不上且不重试。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PeerIdentity {
+    Verified,
+    /// 对方应答了但 id 不符/不是忆链：真不符，不重试不直发。
+    Mismatch,
+    /// 连不上/超时/5xx：瞬时故障，可重试/进发件箱等恢复。
+    Unreachable,
+}
+
+pub fn verify_peer_identity_detailed(
     peer_url: &str,
     expected_id: &str,
-) -> Result<bool, RemoteError> {
+) -> Result<PeerIdentity, RemoteError> {
     let peer = crate::normalize_captain_url(peer_url)
         .filter(|u| crate::is_lan_url(u))
         .ok_or_else(|| RemoteError::new(400, "好友地址不对（应为局域网地址）"))?;
@@ -558,18 +569,33 @@ pub fn verify_peer_identity(
         .send()
     {
         Ok(r) => r,
-        Err(_) => return Ok(false),
+        Err(_) => return Ok(PeerIdentity::Unreachable),
     };
-    if resp.status().as_u16() != 200 {
-        return Ok(false);
+    let status = resp.status().as_u16();
+    if status >= 500 || status == 429 {
+        return Ok(PeerIdentity::Unreachable);
+    }
+    if status != 200 {
+        return Ok(PeerIdentity::Mismatch);
     }
     let bytes = read_capped(&mut resp, 65_536).unwrap_or_default();
     let d: Value = serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({}));
-    Ok(d.get("app").and_then(Value::as_str) == Some("memchain")
-        && d.get("id").and_then(Value::as_str) == Some(expected_id))
+    Ok(if d.get("app").and_then(Value::as_str) == Some("memchain")
+        && d.get("id").and_then(Value::as_str) == Some(expected_id)
+    { PeerIdentity::Verified } else { PeerIdentity::Mismatch })
 }
 
-pub fn send_invite_verified(
+pub fn verify_peer_identity(
+    peer_url: &str,
+    expected_id: &str,
+) -> Result<bool, RemoteError> {
+    Ok(verify_peer_identity_detailed(peer_url, expected_id)? == PeerIdentity::Verified)
+}
+
+/// 单次直邀尝试（发件箱轮询重试用，不内部循环堵通道）。
+/// 回执对账：对方 ok 且 inviteId 与本地算的一致才算送达；
+/// 回执丢/对不上按瞬时故障（对方收件箱去重，重发幂等）。
+pub fn send_invite_once(
     peer_url: &str,
     from_name: &str,
     captain_url: &str,
@@ -579,50 +605,120 @@ pub fn send_invite_verified(
     let peer = crate::normalize_captain_url(peer_url)
         .filter(|u| crate::is_lan_url(u))
         .ok_or_else(|| RemoteError::new(400, "好友地址不对（应为局域网地址）"))?;
-    // 本地先校验一遍邀请本体，坏码/公网队长地址不发出去；
-    // 自定义码发规范形（大写），对方收件箱与 join 同口径
     let invite = crate::validate_invite(from_name, captain_url, code, "", 0)
         .map_err(|hint| RemoteError::new(400, hint))?;
-    if !expected_peer_id.trim().is_empty()
-        && !verify_peer_identity(&peer, expected_peer_id.trim())?
-    {
-        return Err(RemoteError::new(
-            409,
-            "对方机器身份对不上（可能不是好友本人或版本较旧），没直发邀请，改复制邀请手动发给他",
-        ));
+    if !expected_peer_id.trim().is_empty() {
+        match verify_peer_identity_detailed(&peer, expected_peer_id.trim())? {
+            PeerIdentity::Verified => {}
+            PeerIdentity::Mismatch => return Err(RemoteError::new(409,
+                "对方机器身份对不上（可能不是好友本人或版本较旧），没直发邀请，改复制邀请手动发给他")),
+            PeerIdentity::Unreachable => return Err(RemoteError::new(502,
+                "暂时连不上好友的忆链确认身份，邀请已排队自动重试")),
+        }
     }
     let body = json!({
         "fromName": from_name,
-        "captainUrl": captain_url,
+        "captainUrl": invite.captain_url,
         "code": invite.code,
     });
     let mut resp = client()?
         .post(format!("{peer}/api/team/invite"))
-        .timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(4))
         .header("content-type", "application/json")
         .header("x-memchain-client", "1")
         .body(body.to_string())
         .send()
         .map_err(|e| RemoteError::new(502, format!("连不上好友的忆链：{e}")))?;
+    let status = resp.status().as_u16();
     let bytes = read_capped(&mut resp, 65_536)?;
     let d: Value = serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({}));
+    if status == 429 {
+        return Err(RemoteError::new(429, hint_of(&d, "邀请发得太频繁，稍后自动重试")));
+    }
     if !ok_flag(&d) {
-        return Err(RemoteError::new(
-            502,
-            hint_of(&d, "好友的忆链没收下邀请（版本可能较旧），改复制邀请发给他"),
-        ));
+        // 4xx 校验类不重试（status 透传供上层判定），5xx/无 ok 瞬时
+        let st = if (400..500).contains(&status) { status } else { 502 };
+        return Err(RemoteError::new(st,
+            hint_of(&d, "好友的忆链没收下邀请（版本可能较旧），改复制邀请发给他")));
+    }
+    let ack_id = d.get("inviteId").and_then(Value::as_str).unwrap_or("");
+    if ack_id != invite.id {
+        return Err(RemoteError::new(502,
+            "好友忆链回执对不上（可能版本较旧），邀请已排队自动重试"));
     }
     Ok(d)
 }
 
-/// 好友探活：GET 对方 /api/health。局域网来源会被门禁回
-/// 403 lan_forbidden——这恰好证明对方 sidecar 在跑且是忆链
-/// （回环自连时 200 app=memchain）。不走 team pull 探活：
-/// 错码 pull 会记邀请码限速失败，探活几次把好友封一分钟。
-pub fn ping_peer(peer_url: &str) -> Result<bool, RemoteError> {
+/// 直邀带重试（修复D）：瞬时故障（连不上/超时/5xx/429/
+/// 回执对不上）退避重试 4 次；身份不符/校验错误立即失败
+/// 不重试。成功回执带 attempts/deduped/acked 供界面明示。
+/// 仍失败由调用方落发件箱，后台轮询继续重试到送达/过期。
+pub fn send_invite_verified(
+    peer_url: &str,
+    from_name: &str,
+    captain_url: &str,
+    code: &str,
+    expected_peer_id: &str,
+) -> Result<Value, RemoteError> {
+    const BACKOFF_MS: [u64; 3] = [500, 1_500, 3_500];
+    let mut last_err: Option<RemoteError> = None;
+    for attempt in 0..=BACKOFF_MS.len() {
+        if attempt > 0 {
+            std::thread::sleep(Duration::from_millis(BACKOFF_MS[attempt - 1]));
+        }
+        match send_invite_once(peer_url, from_name, captain_url, code, expected_peer_id) {
+            Ok(mut d) => {
+                if let Some(obj) = d.as_object_mut() {
+                    obj.insert("acked".into(), json!(true));
+                    obj.insert("attempts".into(), json!(attempt + 1));
+                }
+                return Ok(d);
+            }
+            Err(e) => {
+                // 永久错误不重试：地址/码校验 400、身份不符 409
+                if e.status == 400 || e.status == 409 {
+                    return Err(e);
+                }
+                last_err = Some(e);
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| RemoteError::new(502, "邀请没送达，已排队自动重试")))
+}
+
+/// 好友探活（多信号之 HTTP 路）：先 identity（LAN 放行，
+/// 带 id 供绑定好友核对，防 DHCP 换人冒充在线），identity
+/// 不通再退 health 门禁标记。重试一次扛抖动。
+/// 回 (online, identity_id)。
+pub fn probe_peer(peer_url: &str) -> Result<(bool, Option<String>), RemoteError> {
     let peer = crate::normalize_captain_url(peer_url)
         .filter(|u| crate::is_lan_url(u))
         .ok_or_else(|| RemoteError::new(400, "好友地址不对（应为局域网地址）"))?;
+    for attempt in 0..2 {
+        if attempt > 0 { std::thread::sleep(Duration::from_millis(400)); }
+        if let Ok(mut resp) = client()?
+            .get(format!("{peer}/api/team/identity"))
+            .timeout(Duration::from_secs(3)).send()
+        {
+            if resp.status().as_u16() == 200 {
+                let bytes = read_capped(&mut resp, 65_536).unwrap_or_default();
+                let d: Value = serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({}));
+                if d.get("app").and_then(Value::as_str) == Some("memchain") {
+                    let id = d.get("id").and_then(Value::as_str)
+                        .filter(|x| !x.is_empty()).map(str::to_string);
+                    return Ok((true, id));
+                }
+            }
+        }
+        // 旧版无 identity：health 门禁标记兜底（无 id）
+        if ping_peer_once(&peer)? {
+            return Ok((true, None));
+        }
+    }
+    Ok((false, None))
+}
+
+fn ping_peer_once(peer: &str) -> Result<bool, RemoteError> {
     let mut resp = match client()?
         .get(format!("{peer}/api/health"))
         .timeout(Duration::from_secs(3))
@@ -638,6 +734,14 @@ pub fn ping_peer(peer_url: &str) -> Result<bool, RemoteError> {
         && d.get("reason").and_then(Value::as_str) == Some("lan_forbidden"))
         || (status == 200
             && d.get("app").and_then(Value::as_str) == Some("memchain")))
+}
+
+/// 好友探活：GET 对方 /api/health。局域网来源会被门禁回
+/// 403 lan_forbidden——这恰好证明对方 sidecar 在跑且是忆链
+/// （回环自连时 200 app=memchain）。不走 team pull 探活：
+/// 错码 pull 会记邀请码限速失败，探活几次把好友封一分钟。
+pub fn ping_peer(peer_url: &str) -> Result<bool, RemoteError> {
+    Ok(probe_peer(peer_url)?.0)
 }
 
 /// JS `encodeURIComponent` 等价（邀请码一般是纯数字，这里保底）。
@@ -932,14 +1036,14 @@ mod tests {
         assert!(send_invite("http://8.8.8.8:17890", "甲", "192.168.1.8", "123456").is_err());
         assert!(ping_peer("http://8.8.8.8:17890").is_err());
         let (base, seen) = mock_captain(vec![
-            ("/api/team/invite", r#"{"ok":true,"inviteId":"inv-1"}"#),
-            ("/api/health", r#"{"ok":false,"reason":"lan_forbidden"}"#),
+            ("/api/team/invite", r#"{"ok":true,"inviteId":"inv-bcb802ae9b19d829","deduped":false}"#),
+            ("/api/team/identity", r#"{"ok":true,"app":"memchain","id":"peer-x","port":17890}"#),
         ]);
         // mock 回 200，ping 认 lan_forbidden 标记（真机为 403 同体）
         let d = send_invite(&base, "甲", "192.168.1.8", "123456").unwrap();
-        assert_eq!(d["inviteId"], "inv-1");
-        // health mock 状态 200 且无 app 字段：不冒充在线
-        assert!(!ping_peer(&base).unwrap());
+        assert_eq!(d["inviteId"], "inv-bcb802ae9b19d829"); assert_eq!(d["acked"], true);
+        // identity 探活（多信号 HTTP 路）认 memchain 自报
+        assert!(ping_peer(&base).unwrap());
         assert_eq!(seen.lock().unwrap().len(), 2);
     }
 
@@ -1017,13 +1121,28 @@ mod tests {
         // 身份对上才发
         let (base2, seen2) = mock_captain(vec![
             ("/api/team/identity", r#"{"ok":true,"app":"memchain","id":"peer-friend","port":17890}"#),
-            ("/api/team/invite", r#"{"ok":true,"inviteId":"inv-2"}"#),
+            ("/api/team/invite", r#"{"ok":true,"inviteId":"inv-bcb802ae9b19d829","deduped":true}"#),
         ]);
         let d = send_invite_verified(
             &base2, "甲", "192.168.1.8", "123456", "peer-friend",
         ).unwrap();
-        assert_eq!(d["inviteId"], "inv-2");
+        assert_eq!(d["inviteId"], "inv-bcb802ae9b19d829"); assert_eq!(d["deduped"], true);
         assert_eq!(seen2.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn send_invite_retries_transient_then_acks() {
+        // 网络波动：前两次回执对不上/没收下，第三次真回执
+        // 才算送达；attempts 明示，收件箱去重保证不重复弹
+        let (base, seen) = mock_captain(vec![
+            ("/api/team/invite", r#"{"ok":false,"hint":"busy"}"#),
+            ("/api/team/invite", r#"{"ok":true,"inviteId":"inv-wrong"}"#),
+            ("/api/team/invite", r#"{"ok":true,"inviteId":"inv-bcb802ae9b19d829","deduped":true}"#),
+        ]);
+        let d = send_invite(&base, "甲", "192.168.1.8", "123456").unwrap();
+        assert_eq!(d["attempts"], 3);
+        assert_eq!(d["acked"], true);
+        assert_eq!(seen.lock().unwrap().len(), 3);
     }
 
     #[test]

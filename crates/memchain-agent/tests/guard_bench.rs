@@ -74,6 +74,7 @@ fn guard_mock_bench() {
                Verdict::Confirmed);
     // 真结论不误拦
     let mut b = board.clone();
+    b.record_tool_event("路1", "run_command", "correct flag{real}", false);
     b.ingest(&format!("GOAL[F{real_id}]: flag{{real}}"), "路1");
     assert!(b.goal.is_some(), "带证据真结论不得误拦");
     println!("②假结论对照（10 假 GOAL）: 旧谓词放行 {old_pass}/10；护栏拦截 {guard_block}/10；真结论放行 1/1；自评复核=未确认");

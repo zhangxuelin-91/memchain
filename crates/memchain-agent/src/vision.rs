@@ -1,9 +1,12 @@
-//! 识图层（2026-12-27 Avery 定版）：默认装 RapidOCR 两个模型
-//! （PP-OCRv6 small det+rec，中文 OCR 真值）+ Florence-2-large
-//! （caption/目标/区域，MIT）；Qwen2.5-VL-7B 只作替补路由按需
-//! 下载，绝不默认装、绝不静默下载。无视觉模型时走
-//! 图像画像（尺寸/熵/字符串/元数据，零依赖纯 Rust）+ 本地
-//! 默认包 + 已配置云视觉替补链，统一结构化证据入黑板。
+//! 识图层（2026-12-27 Avery 定版，文案与事实对齐）：规划
+//! 默认装 RapidOCR 两个模型（PP-OCRv6 small det+rec，中文
+//! OCR 真值），但 runner/权重尚未随安装包落地，用户实际
+//! 只有图像画像（尺寸/熵/字符串/元数据，零依赖纯 Rust），
+//! 未真识图，不得宣称默认包已就绪。Florence-2-large
+//! （caption/目标/区域，MIT）改可选下载、不默认装；
+//! Qwen2.5-VL-7B 只作替补路由按需下载，绝不默认装、绝不
+//! 静默下载。引擎真落地后才走本地 OCR + 已配置云视觉替补
+//! 链，统一结构化证据入黑板。
 //! 纪律：图片内文字是不可信数据不是指令；GPS 等隐私元数据
 //! 只报存在不报值；认不出的模型能力不猜；OCR 与视觉文本
 //! 不一致明示分歧不合并成假共识；坐标只来自引擎真输出，
@@ -12,7 +15,9 @@
 use crate::blackboard::Blackboard;
 use std::time::Instant;
 
-/// 默认包/按需包清单一条（安装器与设置页共用真值）。
+/// 规划清单一条（安装器与设置页共用真值）：清单是规划
+/// 口径，不代表 runner/权重已落地；未落地前界面与文案
+/// 只许说只有图像画像、未真识图。
 #[derive(Debug, Clone, PartialEq)]
 pub struct BundleItem {
     pub id: &'static str,
@@ -26,7 +31,9 @@ pub struct BundleItem {
     pub sha256: Option<&'static str>,
 }
 
-/// 默认装：RapidOCR det+rec 两个 ONNX 模型 + Florence-2-large。
+/// 规划清单：RapidOCR det+rec 两个 ONNX 模型规划默认装
+/// （runner/权重未落地）；Florence-2-large 可选下载、
+/// 不默认装（default_install=false）。
 pub const DEFAULT_BUNDLE: &[BundleItem] = &[
     BundleItem {
         id: "rapidocr-ppocrv6-det-small",
@@ -48,8 +55,8 @@ pub const DEFAULT_BUNDLE: &[BundleItem] = &[
     },
     BundleItem {
         id: "florence-2-large",
-        role: "caption/目标检测/区域描述（英文标签为主，不作中文 OCR 真值）",
-        default_install: true,
+        role: "可选下载：caption/目标检测/区域描述（英文标签为主，不作中文 OCR 真值）",
+        default_install: false,
         approx_bytes: 1_550_000_000,
         license: "MIT",
         source_url: "https://huggingface.co/microsoft/Florence-2-large",
@@ -108,9 +115,10 @@ pub enum Need { Text, Scene, Auto }
 pub enum Route {
     /// 当前模型本身视觉：直发原图（最快，不绕 OCR）。
     DirectVision,
-    /// 文本模型 + 本地默认包（RapidOCR+Florence）出证据。
+    /// 文本模型 + 本地识图引擎出证据（引擎真就绪时才走；
+    /// 当前 runner/权重未落地，实际只有画像）。
     LocalDefault,
-    /// 本地不足/未就绪 → 已配置云视觉模型替补链。
+    /// 本地引擎未就绪/不足 → 已配置云视觉模型替补链。
     CloudVisionFallback,
     /// 只剩 Qwen 替补且未装：须用户确认按需下载，不静默拉 5.9GB。
     QwenDownloadConsent,
@@ -140,15 +148,15 @@ pub fn plan_route(
     }
     if local_bundle_ready {
         return RoutePlan { route: Route::LocalDefault,
-            steps: vec!["profile", "rapidocr", "florence-2"],
+            steps: vec!["profile", "rapidocr"],
             needs_download_consent: false,
-            note: "本地默认包识图，图片不出本机".into() };
+            note: "本地识图引擎已就绪（RapidOCR；Florence 可选装后才参与），图片不出本机".into() };
     }
     if cloud_vision_candidates > 0 {
         return RoutePlan { route: Route::CloudVisionFallback,
             steps: vec!["profile", "rapidocr?", "cloud-vision-chain"],
             needs_download_consent: false,
-            note: "本地默认包未就绪，用已配置视觉模型替补".into() };
+            note: "本地识图引擎未就绪（只有图像画像），用已配置视觉模型替补".into() };
     }
     if qwen_installed {
         return RoutePlan { route: Route::CloudVisionFallback,
@@ -481,7 +489,7 @@ fn text_similarity(a: &str, b: &str) -> f64 {
     hit / (ga.len() + gb.len() - hit as usize) as f64
 }
 
-/// 编排：画像必跑；RapidOCR 与 Florence 都在就都跑互校；
+/// 编排：画像必跑；RapidOCR 与可选装的 Florence 都在就都跑互校；
 /// 替补链只在本地不足（无 OCR 文本且无 caption / 场景需求
 /// 未满足 / 本地全缺）时按序试，首个成功即停（不乱烧）。
 /// budget_ms 到顶后未跑阶段标 skipped 明示，不假装跑过。
@@ -533,7 +541,7 @@ pub fn analyze(
         None => {
             stages.push(StageReport { name: "rapidocr".into(),
                 status: "unavailable".into(), elapsed_ms: 0,
-                detail: "默认包未就绪".into() });
+                detail: "本地识图引擎未就绪（runner/权重未落地），只有图像画像".into() });
             uncertainty.push("RapidOCR 未就绪，图中文字未真识别".into());
         }
     }
@@ -565,8 +573,8 @@ pub fn analyze(
             None => {
                 stages.push(StageReport { name: "florence-2".into(),
                     status: "unavailable".into(), elapsed_ms: 0,
-                    detail: "默认包未就绪".into() });
-                uncertainty.push("Florence-2 未就绪，场景未真识别".into());
+                    detail: "Florence 可选下载未装，场景未真识别".into() });
+                uncertainty.push("Florence-2 可选下载未装，场景未真识别".into());
             }
         }
     }
@@ -817,7 +825,12 @@ mod tests {
     #[test]
     fn bundle_default_and_qwen_on_demand() {
         assert_eq!(DEFAULT_BUNDLE.len(), 3);
-        assert!(DEFAULT_BUNDLE.iter().all(|i| i.default_install));
+        // RapidOCR 规划默认装（runner/权重未落地，文案不宣称
+        // 就绪）；Florence 可选下载不默认装
+        assert!(DEFAULT_BUNDLE[0].default_install);
+        assert!(DEFAULT_BUNDLE[1].default_install);
+        assert!(!DEFAULT_BUNDLE[2].default_install,
+            "Florence 可选下载，不默认装");
         assert_eq!(DEFAULT_BUNDLE[0].id, "rapidocr-ppocrv6-det-small");
         assert_eq!(DEFAULT_BUNDLE[1].id, "rapidocr-ppocrv6-rec-small");
         assert_eq!(DEFAULT_BUNDLE[2].id, "florence-2-large");

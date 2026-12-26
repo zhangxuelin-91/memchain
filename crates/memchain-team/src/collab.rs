@@ -65,6 +65,15 @@ pub const MAX_AVAILABLE_MODELS: usize = 60;
 /// 64KB 已很宽裕；远程已被 CAPTAIN_KINDS 拒，这里防队长
 /// 本机误推 MB 级作用域灌爆房间日志与每次全量落盘。
 pub const CAPTAIN_SCOPE_EVENT_MAX_BYTES: usize = 65_536;
+/// 在线判定窗（毫秒）：资料心跳在此窗内算在线，与前端
+/// teamCollab isOnlineAt 同数值（容忍两次心跳丢失）。
+pub const ONLINE_WINDOW_MS: i64 = 35_000;
+/// 接管同意过期宽限（毫秒）：请求过期后此窗内回执的同意
+/// 仍可执行（与前端握手 effect 同数值），再旧须重新请求，
+/// 不凭陈旧同意抢活。
+pub const TAKEOVER_CONSENT_GRACE_MS: i64 = 5 * 60_000;
+/// 归约层拒绝记录保留上限（条）：只留最近，防刷事件撑爆视图。
+pub const MAX_TAKEOVER_REJECTIONS: usize = 50;
 /// 五排上限：队长 + 最多 4 名队员。
 pub const MAX_TEAM_MEMBERS: usize = 4;
 /// memberId 上限（字符）：本机生成约 20 字符，128 已很宽裕；
@@ -340,6 +349,9 @@ pub struct CollabState {
     /// 接管握手 requestId -> 请求（队长请求、对方同意/拒绝；
     /// 前端 teamCollab 同口径镜像，同意后队长端才发 takeover）
     pub takeover_requests: BTreeMap<String, TakeoverRequest>,
+    /// 归约层拒绝的接管/改派（最近若干条）：在线未同意时
+    /// 事件不生效且在此明示原因，界面/队长不假报成功。
+    pub takeover_rejections: Vec<TakeoverRejection>,
     pub last_seq: u64,
 }
 
@@ -357,6 +369,19 @@ pub struct TakeoverRequest {
     /// 过期时刻（队长机毫秒戳，0=不设）；过期未回执前端
     /// 不再弹窗、队长端不再执行
     pub expires_at: i64,
+}
+
+/// 一次被归约层拒绝的接管/改派（原因人话明示）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TakeoverRejection {
+    pub seq: u64,
+    /// takeover / reassign
+    pub kind: String,
+    pub task_id: String,
+    /// 原指派人（被接管/被改派走任务的人）
+    pub from_member_id: String,
+    pub to_member_id: String,
+    pub reason: String,
 }
 
 fn pstr(p: &Value, key: &str) -> String {
@@ -420,6 +445,87 @@ fn parse_available_models(p: &Value) -> Vec<String> {
         }
     }
     out
+}
+
+/// 接管/改派同意门控（归约层真值，前端 teamCollab
+/// takeoverGateReason 同口径）：任务原指派人为空/队长本人/
+/// 与目标相同则无人被抢，直接放行；否则须原指派人已同意
+/// （accepted 请求覆盖该任务或其祖先任务——连带子任务随
+/// 父任务同意一起交接，且同意未过期超宽限）或原指派人
+/// 离线（无心跳/心跳置零/超出在线窗/已退出被踢）。在线
+/// 未同意返回 Err(人话原因)，调用方不改指派并记录拒绝。
+/// 判定只用事件时点之前的资料心跳（归约时序状态），剪枝
+/// 保留接管/改派前最新心跳（rooms/前端 merge 同例外），
+/// 历史拒绝不因心跳被剪而翻案。
+fn takeover_gate(
+    st: &CollabState,
+    task: &CollabTask,
+    to: &str,
+    ev_at: i64,
+    departed: &HashSet<String>,
+) -> Result<(), String> {
+    let owner = task.assignee.as_str();
+    if owner.is_empty() || owner == CAPTAIN_ID || owner == to {
+        return Ok(());
+    }
+    // 同意覆盖：请求任务清单含本任务或其任一祖先
+    let consented = st.takeover_requests.values().any(|r| {
+        r.status == "accepted"
+            && r.to_member_id == owner
+            && !(r.expires_at > 0
+                && ev_at > r.expires_at + TAKEOVER_CONSENT_GRACE_MS)
+            && {
+                let mut cur = Some(task);
+                let mut seen: HashSet<&str> = HashSet::new();
+                let mut hit = false;
+                while let Some(t) = cur {
+                    if !seen.insert(t.id.as_str()) { break; }
+                    if r.task_ids.iter().any(|id| id == &t.id) {
+                        hit = true;
+                        break;
+                    }
+                    cur = if t.parent_task_id.is_empty() {
+                        None
+                    } else {
+                        st.tasks.get(&t.parent_task_id)
+                    };
+                }
+                hit
+            }
+    });
+    let heartbeat = st.profiles.get(owner).map(|p| p.at).unwrap_or(0);
+    let age = ev_at - heartbeat;
+    // 与前端 isOnlineAt 同口径：心跳在 ±在线窗内才算在线；
+    // 已退出/被踢者即使资料残留也不算在线
+    let online = !departed.contains(owner)
+        && heartbeat > 0
+        && age < ONLINE_WINDOW_MS
+        && age > -ONLINE_WINDOW_MS;
+    let (allowed, reason) = crate::super_lane::takeover_allowed(
+        online, consented, age, ONLINE_WINDOW_MS);
+    if allowed { Ok(()) } else { Err(reason) }
+}
+
+/// 记录一次归约层拒绝（封顶保留最近若干条）。
+fn record_rejection(
+    st: &mut CollabState,
+    seq: u64,
+    kind: &str,
+    task: &CollabTask,
+    to: &str,
+    reason: String,
+) {
+    st.takeover_rejections.push(TakeoverRejection {
+        seq,
+        kind: kind.to_string(),
+        task_id: task.id.clone(),
+        from_member_id: task.assignee.clone(),
+        to_member_id: to.to_string(),
+        reason,
+    });
+    if st.takeover_rejections.len() > MAX_TAKEOVER_REJECTIONS {
+        st.takeover_rejections.remove(0);
+    }
 }
 
 /// 归约事件集合：先按 seq 去重排序再逐条应用，乱序/重复到达
@@ -812,15 +918,25 @@ pub fn reduce_events(events: &[CollabEvent]) -> CollabState {
                 }
             }
             "takeover" => {
-                // 队长接管离线队员的任务：指派改回队长。
-                // 已完成任务不接管（与 reassign 同口径）：
-                // 原实现照改 assignee，完成者被抹掉、界面
-                // 显示队长干的活，状态虽没复活归属已错。
+                // 队长接管队员任务：指派改回队长。同意门控下沉
+                // 归约层：原指派人在线未同意则不生效并记录拒绝
+                // 原因（UI 绕过/直推事件也不能抢活）；已同意或
+                // 离线才放行。已完成任务不接管（与 reassign 同
+                // 口径）：照改 assignee 会抹掉完成者归属。
                 if member == CAPTAIN_ID {
                     let task_id = pstr(p, "taskId");
-                    if let Some(task) = st.tasks.get_mut(&task_id) {
+                    if let Some(task) = st.tasks.get(&task_id).cloned() {
                         if task.status != "done" {
-                            task.assignee = CAPTAIN_ID.into();
+                            match takeover_gate(&st, &task, CAPTAIN_ID, ev.at, &departed) {
+                                Ok(()) => {
+                                    if let Some(t) = st.tasks.get_mut(&task_id) {
+                                        t.assignee = CAPTAIN_ID.into();
+                                    }
+                                }
+                                Err(reason) => record_rejection(
+                                    &mut st, ev.seq, "takeover", &task,
+                                    CAPTAIN_ID, reason),
+                            }
                         }
                     }
                 }
@@ -828,15 +944,27 @@ pub fn reduce_events(events: &[CollabEvent]) -> CollabState {
             "reassign" => {
                 // 队长改派已有任务给另一队员（不新建任务、状态
                 // 保留）；已完成任务不改派，目标必须是房间成员
-                // 或队长本人，防改派给不存在的人任务消失。
+                // 或队长本人，防改派给不存在的人任务消失。同意
+                // 门控与 takeover 同口径：改派给队长本人不是
+                // 旁路，原指派人在线未同意时改派给任何人都不
+                // 生效并记录拒绝原因。
                 if member == CAPTAIN_ID {
                     let task_id = pstr(p, "taskId");
                     let to = pstr(p, "assignee");
                     let valid = to == CAPTAIN_ID || is_known_member(&st, &to, &ever_profile, &departed);
                     if valid {
-                        if let Some(task) = st.tasks.get_mut(&task_id) {
+                        if let Some(task) = st.tasks.get(&task_id).cloned() {
                             if task.status != "done" {
-                                task.assignee = to;
+                                match takeover_gate(&st, &task, &to, ev.at, &departed) {
+                                    Ok(()) => {
+                                        if let Some(t) = st.tasks.get_mut(&task_id) {
+                                            t.assignee = to;
+                                        }
+                                    }
+                                    Err(reason) => record_rejection(
+                                        &mut st, ev.seq, "reassign", &task,
+                                        &to, reason),
+                                }
                             }
                         }
                     }
@@ -1462,6 +1590,109 @@ mod tests {
         assert!(authorize_push("takeover-response", true, true, "m1", 100, None).is_ok());
         assert!(authorize_push("takeover-request", true, true, "m1", 100, None).is_err());
         assert!(authorize_push("takeover-request", false, false, "captain", 100, None).is_ok());
+    }
+
+    fn ev_at(seq: u64, kind: &str, member: &str, payload: Value, at: i64)
+        -> CollabEvent
+    {
+        CollabEvent { seq, kind: kind.into(), member_id: member.into(), payload, at }
+    }
+
+    /// 接管同意下沉归约层：在线未同意拒（takeover 与改派给
+    /// 队长本人/第三人同口径，旁路堵死）、已同意过、离线过；
+    /// 拒绝记录原因不假成功。心跳 at=100_000，事件时点按
+    /// 在线窗 35s 内/外取。
+    #[test]
+    fn takeover_gate_consent_offline_and_captain_bypass() {
+        let base = vec![
+            ev_at(1, "join", "m1", json!(null), 90_000),
+            ev_at(2, "join", "m2", json!(null), 90_000),
+            ev_at(3, "profile", "m1", json!({"name":"小明","model":"p / m"}), 100_000),
+            ev_at(4, "profile", "m2", json!({"name":"小红","model":"p / m"}), 100_000),
+            ev_at(5, "task", "captain", json!({"taskId":"t1","title":"活","assignee":"m1"}), 100_000),
+        ];
+        // 在线未同意：takeover 拒，指派不变，拒绝原因明示
+        let mut log = base.clone();
+        log.push(ev_at(6, "takeover", "captain", json!({"taskId":"t1"}), 110_000));
+        let st = reduce_events(&log);
+        assert_eq!(st.tasks["t1"].assignee, "m1", "在线未同意不可接管");
+        assert_eq!(st.takeover_rejections.len(), 1);
+        assert_eq!(st.takeover_rejections[0].kind, "takeover");
+        assert!(st.takeover_rejections[0].reason.contains("未同意"),
+            "拒绝原因明示: {}", st.takeover_rejections[0].reason);
+        // 队长自派旁路：reassign 给队长本人同样拒
+        let mut log = base.clone();
+        log.push(ev_at(6, "reassign", "captain",
+            json!({"taskId":"t1","assignee":"captain"}), 110_000));
+        let st = reduce_events(&log);
+        assert_eq!(st.tasks["t1"].assignee, "m1", "reassign 给队长本人不是旁路");
+        assert_eq!(st.takeover_rejections[0].kind, "reassign");
+        assert_eq!(st.takeover_rejections[0].to_member_id, "captain");
+        // 改派给第三人同样拒（原指派人在线未同意）
+        let mut log = base.clone();
+        log.push(ev_at(6, "reassign", "captain",
+            json!({"taskId":"t1","assignee":"m2"}), 110_000));
+        assert_eq!(reduce_events(&log).tasks["t1"].assignee, "m1",
+            "在线未同意不可改派给第三人");
+        // 已同意：请求+本人同意后 takeover 放行（含连带子任务
+        // 随父任务同意交接）；拒绝回执不放行
+        let mut log = base.clone();
+        log.push(ev_at(6, "subtask", "m1",
+            json!({"subId":"s1","parentTaskId":"t1","title":"子活"}), 101_000));
+        log.push(ev_at(7, "takeover-request", "captain",
+            json!({"requestId":"r1","toMemberId":"m1","taskIds":["t1"],"expiresAt":700_000}), 102_000));
+        log.push(ev_at(8, "takeover-response", "m1",
+            json!({"requestId":"r1","accept":true}), 103_000));
+        log.push(ev_at(9, "takeover", "captain", json!({"taskId":"t1"}), 110_000));
+        log.push(ev_at(10, "takeover", "captain", json!({"taskId":"s1"}), 110_000));
+        let st = reduce_events(&log);
+        assert_eq!(st.tasks["t1"].assignee, "captain", "已同意可接管");
+        assert_eq!(st.tasks["s1"].assignee, "captain", "连带子任务随父同意交接");
+        assert!(st.takeover_rejections.is_empty());
+        let mut log = base.clone();
+        log.push(ev_at(6, "takeover-request", "captain",
+            json!({"requestId":"r1","toMemberId":"m1","taskIds":["t1"],"expiresAt":700_000}), 102_000));
+        log.push(ev_at(7, "takeover-response", "m1",
+            json!({"requestId":"r1","accept":false}), 103_000));
+        log.push(ev_at(8, "takeover", "captain", json!({"taskId":"t1"}), 110_000));
+        assert_eq!(reduce_events(&log).tasks["t1"].assignee, "m1",
+            "已拒绝不可接管");
+        // 同意过期超宽限：不凭陈旧同意接管
+        let mut log = base.clone();
+        log.push(ev_at(6, "takeover-request", "captain",
+            json!({"requestId":"r1","toMemberId":"m1","taskIds":["t1"],"expiresAt":105_000}), 102_000));
+        log.push(ev_at(7, "takeover-response", "m1",
+            json!({"requestId":"r1","accept":true}), 103_000));
+        log.push(ev_at(8, "profile", "m1",
+            json!({"name":"小明","model":"p / m"}), 500_000));
+        log.push(ev_at(9, "takeover", "captain", json!({"taskId":"t1"}), 510_000));
+        assert_eq!(reduce_events(&log).tasks["t1"].assignee, "m1",
+            "同意过期超宽限不可接管");
+        // 离线：心跳超出在线窗，takeover 与改派给队长都放行
+        let mut log = base.clone();
+        log.push(ev_at(6, "takeover", "captain", json!({"taskId":"t1"}), 200_000));
+        let st = reduce_events(&log);
+        assert_eq!(st.tasks["t1"].assignee, "captain", "离线可接管");
+        assert!(st.takeover_rejections.is_empty());
+        let mut log = base.clone();
+        log.push(ev_at(6, "reassign", "captain",
+            json!({"taskId":"t1","assignee":"captain"}), 200_000));
+        assert_eq!(reduce_events(&log).tasks["t1"].assignee, "captain",
+            "离线改派给队长放行");
+        // 退出即离线：leave 后心跳置零，立即放行
+        let mut log = base.clone();
+        log.push(ev_at(6, "leave", "m1", json!({}), 105_000));
+        log.push(ev_at(7, "takeover", "captain", json!({"taskId":"t1"}), 110_000));
+        assert_eq!(reduce_events(&log).tasks["t1"].assignee, "captain",
+            "已退出可接管");
+        // 队长自己的任务/未指派任务改派不受门控
+        let mut log = base.clone();
+        log.push(ev_at(6, "task", "captain",
+            json!({"taskId":"t2","title":"队长活","assignee":"captain"}), 100_000));
+        log.push(ev_at(7, "reassign", "captain",
+            json!({"taskId":"t2","assignee":"m2"}), 110_000));
+        assert_eq!(reduce_events(&log).tasks["t2"].assignee, "m2",
+            "队长自己任务改派自由");
     }
 
     #[test]

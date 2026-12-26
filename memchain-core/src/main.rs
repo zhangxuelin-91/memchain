@@ -8761,12 +8761,21 @@ mod tests {
             r#"{{"op":"multi.run","stream":true,"mode":"discuss","durationSecs":0,"task":"做方案","slots":["custom / m0","custom / m1","custom / m2"],"providers":[{{"id":"custom","baseUrl":"{base}","apiKey":"sk-multi"}}]}}"#
         ));
         assert_eq!(lines.len(), 3, "2 条 step + done：{lines:?}");
+        // 副智能体并行执行，step 到达顺序不确定：按集合断言
         assert_eq!(lines[0].get("event").unwrap().as_str().unwrap(), "step");
-        assert_eq!(
-            lines[0].get("agent").unwrap().as_str().unwrap(),
-            "副智能体 1"
-        );
-        assert_eq!(lines[1].get("text").unwrap().as_str().unwrap(), "漏洞乙");
+        assert_eq!(lines[1].get("event").unwrap().as_str().unwrap(), "step");
+        let mut agents: Vec<&str> = lines[..2]
+            .iter()
+            .map(|l| l.get("agent").unwrap().as_str().unwrap())
+            .collect();
+        agents.sort();
+        assert_eq!(agents, vec!["副智能体 1", "副智能体 2"]);
+        let mut texts: Vec<&str> = lines[..2]
+            .iter()
+            .map(|l| l.get("text").unwrap().as_str().unwrap())
+            .collect();
+        texts.sort();
+        assert_eq!(texts, vec!["方案甲", "漏洞乙"]);
         let done = &lines[2];
         assert_eq!(done.get("mode").unwrap().as_str().unwrap(), "discuss");
         assert_eq!(done.get("final").unwrap().as_str().unwrap(), "裁决丙");

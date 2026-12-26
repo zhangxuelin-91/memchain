@@ -25,9 +25,13 @@ function pngFixture() {
 }
 const img = pngFixture();
 
-// 定版清单：默认 2 个 RapidOCR + Florence，Qwen 不默认
+// 规划清单：RapidOCR 2 个规划默认装（runner/权重未落地，
+// 文案只许说只有画像）；Florence 可选下载不默认，Qwen 不默认
 assert.equal(VISION_DEFAULT_BUNDLE.length, 3);
-assert.ok(VISION_DEFAULT_BUNDLE.every(i => i.defaultInstall));
+assert.ok(VISION_DEFAULT_BUNDLE[0].defaultInstall);
+assert.ok(VISION_DEFAULT_BUNDLE[1].defaultInstall);
+assert.equal(VISION_DEFAULT_BUNDLE[2].defaultInstall, false,
+  'Florence 可选下载，不默认装');
 assert.match(VISION_DEFAULT_BUNDLE[0].id, /rapidocr.*det/);
 assert.match(VISION_DEFAULT_BUNDLE[1].id, /rapidocr.*rec/);
 assert.equal(VISION_DEFAULT_BUNDLE[2].id, 'florence-2-large');

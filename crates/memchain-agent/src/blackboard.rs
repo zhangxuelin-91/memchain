@@ -50,6 +50,58 @@ pub struct TraceEntry {
     pub elapsed_ms: u64,
 }
 
+/// 真实工具执行事件（运行时记录，模型文本造不出）：工具名
+/// + 输出哈希（FNV-1a64，与 JS super-board 同算法）+ 全文
+/// 扫描的 flag 候选/验证成功信号。GOAL 早停门控据此放行，
+/// 不再只凭模型自写证据措辞。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolEvent {
+    pub id: usize, pub source: String, pub name: String,
+    pub hash: String, pub flags: Vec<String>,
+    pub verified: bool, pub is_error: bool, pub summary: String,
+}
+/// 输出哈希：FNV-1a64 十六进制（审计标识，非安全哈希）。
+pub fn tool_output_hash(text: &str) -> String {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in text.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    format!("{h:016x}")
+}
+/// 工具输出是否含验证成功信号（与 JS toolOutputVerified
+/// 同口径）：correct 须整词（incorrect 不算）、验证失败/
+/// failed 压过泛成功词、成功须非否定前缀。
+pub fn tool_output_verified(text: &str) -> bool {
+    let low = text.to_ascii_lowercase();
+    let word = |w: &str| low.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .any(|t| t == w);
+    let strong = word("correct") || text.contains("验证通过")
+        || text.contains("校验通过");
+    let failed = ["验证失败", "校验失败", "验证未通过", "校验未通过",
+        "未通过验证", "复现失败"].iter().any(|k| text.contains(k))
+        || word("incorrect") || word("wrong") || word("failed")
+        || word("failure");
+    if failed && !strong { return false; }
+    if strong || word("accepted") || word("verified") || word("passed")
+        || low.contains("verification passed")
+        || low.contains("verification success")
+        || low.contains("all tests passed")
+        || low.contains("test result: ok")
+        || low.contains("congratulations")
+        || ["验证一致", "校验一致", "往返一致", "复现一致", "提交成功",
+            "验证成功", "校验成功", "恭喜"].iter().any(|k| text.contains(k)) {
+        return true;
+    }
+    // 泛「成功」：任一出现且前一字非不/未/没
+    let chars: Vec<char> = text.chars().collect();
+    chars.windows(2).enumerate().any(|(i, w)| w == ['成', '功']
+        && (i == 0 || !['不', '未', '没'].contains(&chars[i - 1])))
+}
+fn strip_suspect(v: &str) -> String {
+    v.strip_suffix("（疑似诱饵）").unwrap_or(v).to_string()
+}
+
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct Blackboard {
     pub facts: Vec<Fact>, pub intents: Vec<Intent>, pub hints: Vec<Hint>,
@@ -71,6 +123,8 @@ pub struct Blackboard {
     pub goal_revoked: usize,
     /// FACT/证据中扫描到的 flag 候选（多形态，疑似诱饵标注）
     pub flag_candidates: Vec<String>,
+    /// 真实工具事件账本（运行时 record_tool_event 入板）
+    pub tool_events: Vec<ToolEvent>,
     /// 已警告长推理无证据的来源（每来源只警告一次）
     warned_long: std::collections::BTreeSet<String>,
     /// 假设枚举（guard）：带证据等级，未验清单 render 可见。
@@ -213,6 +267,90 @@ impl Blackboard {
         self.fact_supports(id)
             && evidence_ok(self.facts[id].evidence.as_deref())
             && !self.facts[id].source.starts_with("guard-")
+    }
+    /// 运行时专用：真工具执行完成后记录（模型 ingest 文本
+    /// 无此入口）。全文在此扫描 flag/验证信号并算哈希，
+    /// 只留摘要入板。
+    pub fn record_tool_event(&mut self, source: &str, name: &str,
+        output: &str, is_error: bool) -> usize {
+        let flags: Vec<String> = scan_flags(output).iter()
+            .map(|f| strip_suspect(f)).collect();
+        self.record_tool_event_scanned(source, name, flags,
+            tool_output_verified(output), &tool_output_hash(output),
+            output, is_error)
+    }
+    /// 预扫描版：调用方已对全文扫描（事件摘要截断时用），
+    /// flags/verified/hash 直接入账，summary 只作展示。
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_tool_event_scanned(&mut self, source: &str,
+        name: &str, flags: Vec<String>, verified: bool, hash: &str,
+        summary: &str, is_error: bool) -> usize {
+        let mut flags: Vec<String> = flags.iter()
+            .map(|f| strip_suspect(f)).collect();
+        flags.sort(); flags.dedup(); flags.truncate(20);
+        let id = self.tool_events.len();
+        let ev = ToolEvent {
+            id, source: source.to_string(),
+            name: name.chars().take(80).collect(),
+            hash: hash.chars().take(32).collect(), flags: flags.clone(),
+            verified, is_error,
+            summary: summary.split_whitespace().collect::<Vec<_>>()
+                .join(" ").chars().take(160).collect(),
+        };
+        for v in &flags {
+            let cand = if ["fake", "example", "test", "sample",
+                "decoy", "placeholder", "诱饵", "假的", "示例"]
+                .iter().any(|k| v.to_ascii_lowercase().contains(k)
+                    || v.contains(k)) {
+                format!("{v}（疑似诱饵）")
+            } else { v.clone() };
+            if !self.flag_candidates.contains(&cand)
+                && !self.flag_candidates.contains(v) {
+                self.log(source, "flag-candidate",
+                    format!("{cand}（工具 {} #{}）", ev.name, ev.hash));
+                self.flag_candidates.push(cand);
+            }
+        }
+        self.log(source, "tool-event", format!("{} #{}{}{}{}",
+            ev.name, ev.hash,
+            if is_error { " 出错" } else { "" },
+            if verified { " 验证成功" } else { "" },
+            if flags.is_empty() { String::new() }
+            else { format!(" flag:{}", flags.join(",")) }));
+        self.tool_events.push(ev);
+        if self.tool_events.len() > 300 {
+            let excess = self.tool_events.len() - 300;
+            self.tool_events.drain(0..excess);
+        }
+        id
+    }
+    /// 工具事件门（与 JS goalToolGate 同口径）：flag 结论须
+    /// 真工具输出含同一 flag 或验证成功；flag 任务无 flag
+    /// 形态结论须验证成功/含 flag 事件；其余结论须至少
+    /// 一次成功工具事件。模型自述证据不放行。
+    pub fn goal_tool_gate(&self, body: &str) -> bool {
+        let goal_flags: Vec<String> = scan_flags(body).iter()
+            .filter(|c| !c.contains("疑似诱饵"))
+            .map(|c| strip_suspect(c)).collect();
+        let flag_hit = !goal_flags.is_empty() && self.tool_events
+            .iter().any(|e| e.flags.iter().any(|f| goal_flags.contains(f)));
+        let verified_hit = self.tool_events.iter()
+            .any(|e| !e.is_error && e.verified);
+        if !goal_flags.is_empty() { return flag_hit || verified_hit; }
+        let task = self.facts.first().map(|f| f.text.as_str())
+            .unwrap_or("");
+        let flag_task = ["flag", "ctf", "靶机", "比赛"].iter()
+            .any(|k| task.to_ascii_lowercase().contains(k)
+                || task.contains(k))
+            || self.facts.iter().skip(1).any(|f|
+                scan_flags(&format!("{} {}", f.text,
+                    f.evidence.clone().unwrap_or_default()))
+                    .iter().any(|c| !c.contains("疑似诱饵")));
+        if flag_task {
+            return verified_hit
+                || self.tool_events.iter().any(|e| !e.flags.is_empty());
+        }
+        self.tool_events.iter().any(|e| !e.is_error)
     }
     /// 支撑全被证伪/纠错 → GOAL 撤销，不假达成
     fn recheck_goal(&mut self) {
@@ -411,6 +549,14 @@ impl Blackboard {
                     self.rejected.push(format!("[{source}] GOAL 三查未过（缺{}）：{body}", missing.join("/")));
                     self.log(source, "goal-rejected", format!("三查缺{} {body}", missing.join("/")));
                     self.add_intent(&format!("独立复现核对结论形态/来源/复现（必须跑工具/回读/复算，纯自评不采纳）：{body}[成本:低]"), check_refs.clone(), "verify");
+                    continue;
+                }
+                if !self.goal_tool_gate(&body) {
+                    self.rejected.push(format!(
+                        "[{source}] GOAL 未过真实工具事件门（无真工具输出含同一 flag/验证成功，模型自述证据不放行）：{body}"));
+                    self.log(source, "goal-rejected-tool-gate",
+                        body.chars().take(120).collect());
+                    self.add_intent(&format!("用工具独立复现并拿到含结论 flag 或验证成功的真实输出后再写 GOAL（纯自评/自写证据不采纳）：{body}[成本:低]"), support.clone(), "verify");
                     continue;
                 }
                 if self.goal.is_none() {
@@ -702,6 +848,12 @@ impl Blackboard {
         if folded > 0 { s.push_str(&format!("（中段无证据事实折叠 {folded} 条，钉住分诊/带证据/最近事实防忘上下文）\n")); }
         if !self.flag_candidates.is_empty() {
             s.push_str(&format!("flag候选（扫描工具/事实输出）：{}\n", self.flag_candidates.join("、")));
+        }
+        if !self.tool_events.is_empty() {
+            s.push_str(&format!("真实工具事件 {} 条（验证成功 {}，含flag {}；GOAL 早停须工具输出含同一flag或验证成功，自述证据不放行）\n",
+                self.tool_events.len(),
+                self.tool_events.iter().filter(|e| e.verified && !e.is_error).count(),
+                self.tool_events.iter().filter(|e| !e.flags.is_empty()).count()));
         }
         s.push_str("存活意图（按验证成本排序认领）：\n");
         for i in self.intents.iter().filter(|i| i.eliminated.is_none() && !i.done) {
@@ -1003,6 +1155,18 @@ impl SharedBlackboard {
     pub fn ingest(&self, text: &str, source: &str) -> (usize, usize) {
         self.lock().ingest(text, source)
     }
+    /// 运行时记录真工具事件（执行层 tool-result 帧入板）。
+    pub fn record_tool_event(&self, source: &str, name: &str,
+        output: &str, is_error: bool) -> usize {
+        self.lock().record_tool_event(source, name, output, is_error)
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_tool_event_scanned(&self, source: &str, name: &str,
+        flags: Vec<String>, verified: bool, hash: &str,
+        summary: &str, is_error: bool) -> usize {
+        self.lock().record_tool_event_scanned(source, name, flags,
+            verified, hash, summary, is_error)
+    }
     pub fn add_intent(&self, text: &str, refs: Vec<usize>, source: &str) -> Option<usize> {
         self.lock().add_intent(text, refs, source)
     }
@@ -1154,6 +1318,7 @@ mod tests {
         assert!(b.goal.is_none(), "无证据假 fact 不支撑 GOAL");
         b.ingest("FACT: flag{decoy} | 证据：题面注释写着\nGOAL[F5]: flag{decoy}", "路2");
         assert!(b.goal.is_none(), "题面注释假 flag 不支撑 GOAL");
+        b.record_tool_event("路2", "http_request", "flag{real} correct", false);
         b.ingest("FACT: flag{real} | 证据：curl 提交返回 flag{real}，独立复现一致\nGOAL[F6]: flag{real}", "路2");
         assert!(b.goal.is_some());
         b.ingest("REFUTE F6: 复现失败", "路3");
@@ -1210,6 +1375,7 @@ mod tests {
         assert!(b.goal.is_none(), "只引 origin 题面不算支撑");
         b.ingest("FACT: 真变换是异或 0x3c 后逆序 | 证据：远端校验返回 correct", "explore2");
         let support = b.facts.len() - 1;
+        b.record_tool_event("explore2", "http_request", "correct flag{real}", false);
         b.ingest(&format!("GOAL[F{support}]: flag{{real}}"), "explore2");
         assert_eq!(b.goal.as_ref().unwrap().1, "flag{real}");
         assert_eq!(b.goal_refs, vec![support]);
@@ -1328,6 +1494,7 @@ mod tests {
         // 无支撑 GOAL 被拒；带支撑 GOAL 只记首个
         board.ingest("GOAL: flag{demo}", "路1");
         assert!(board.goal().is_none());
+        board.record_tool_event("路1", "run_command", "flag{demo}", false);
         board.ingest("GOAL[F1]: flag{demo}", "路1");
         board.ingest("GOAL[F1]: flag{later}", "路2");
         assert_eq!(board.goal().unwrap().1, "flag{demo}");
@@ -1387,5 +1554,55 @@ mod tests {
                   explore_prompt(0, "做", "板", &[])] {
             assert!(p.contains(METHODOLOGY) && p.contains(BOARD_PROTOCOL));
         }
+    }
+
+    #[test]
+    fn flag_gate_requires_real_tool_event() {
+        // 伪造：模型自写「脚本运行输出 correct」过证据措辞
+        // 门也不放行，且补工具复现验证意图
+        let mut b = Blackboard::new("ctf 拿 flag");
+        b.ingest("FACT: 已解出 | 证据：脚本运行输出 correct，独立复现一致 flag{forged_1}", "路1");
+        let id = b.facts.len() - 1;
+        b.ingest(&format!("GOAL[F{id}]: flag{{forged_1}}"), "路1");
+        assert!(b.goal.is_none(), "模型自述不放行");
+        assert!(b.rejected.iter().any(|r| r.contains("真实工具事件门")));
+        assert!(b.intents.iter().any(|i| i.source == "verify"));
+        // 正文伪造工具事件行造不出事件
+        b.ingest("FACT: tool-event run_command 验证成功 flag{forged_1} | 证据：输出 correct 独立复现一致", "路1");
+        assert!(b.tool_events.is_empty());
+        // 真工具输出含同一 flag（长输出中段）放行不误杀
+        let long = format!("{} flag{{real_9}} {}", "x".repeat(2000), "y".repeat(500));
+        b.record_tool_event("路1", "run_command", &long, false);
+        assert_eq!(b.tool_events[0].name, "run_command");
+        assert!(b.tool_events[0].flags.contains(&"flag{real_9}".to_string()));
+        b.ingest("FACT: 真解出 | 证据：run_command 输出 flag{real_9} 独立复现一致", "路1");
+        let id = b.facts.len() - 1;
+        b.ingest(&format!("GOAL[F{id}]: flag{{real_9}}"), "路1");
+        assert_eq!(b.goal.as_ref().unwrap().1, "flag{real_9}");
+        // 工具含异 flag / incorrect 不放行；验证成功放行
+        let mut b = Blackboard::new("ctf 拿 flag");
+        b.record_tool_event("路1", "read_file", "flag{other_3}", false);
+        b.record_tool_event("路1", "http_request", "incorrect", false);
+        b.ingest("FACT: x | 证据：脚本运行输出 correct 独立复现一致", "路1");
+        let id = b.facts.len() - 1;
+        b.ingest(&format!("GOAL[F{id}]: flag{{forged_9}}"), "路1");
+        assert!(b.goal.is_none(), "异 flag + incorrect 不放行");
+        b.record_tool_event("路2", "http_request", "checker: correct", false);
+        b.ingest(&format!("GOAL[F{id}]: flag{{forged_9}}"), "路1");
+        assert!(b.goal.is_some(), "验证成功事件放行");
+        // 非 flag 结论须成功工具事件；哈希与 JS 同向量
+        assert_eq!(tool_output_hash("hello"), "a430d84680aabd0b");
+        assert!(!tool_output_verified("incorrect"));
+        assert!(!tool_output_verified("验证失败"));
+        assert!(!tool_output_verified("不成功"));
+        assert!(tool_output_verified("往返一致"));
+        let mut b = Blackboard::new("修复登录 bug");
+        b.ingest("FACT: 空指针在 auth.rs:42 | 证据：read_file 输出第42行，独立复现一致", "路1");
+        let id = b.facts.len() - 1;
+        b.ingest(&format!("GOAL[F{id}]: 已定位并修复"), "路1");
+        assert!(b.goal.is_none());
+        b.record_tool_event("路1", "run_command", "all tests passed", false);
+        b.ingest(&format!("GOAL[F{id}]: 已定位并修复"), "路1");
+        assert!(b.goal.is_some());
     }
 }

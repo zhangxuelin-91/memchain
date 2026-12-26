@@ -222,5 +222,53 @@ check('资料签名', sigA === sigB && sigA !== sigC);
     pend?.captainMemberId === 'member-old', JSON.stringify(pend));
 }
 
+// 接管同意下沉归约层（与 Rust collab 同口径）：在线未同意
+// 拒、已同意过、离线过、队长自派旁路拒；拒绝记录原因。
+{
+  const evAt = (seq, type, memberId, payload, at) =>
+    ({ seq, type, memberId, payload, at });
+  const base = [
+    evAt(1, 'join', 'm1', null, 90_000),
+    evAt(2, 'join', 'm2', null, 90_000),
+    evAt(3, 'profile', 'm1', { name: '小明', model: 'p / m' }, 100_000),
+    evAt(4, 'profile', 'm2', { name: '小红', model: 'p / m' }, 100_000),
+    evAt(5, 'task', 'captain', { taskId: 't1', title: '活', assignee: 'm1' }, 100_000),
+  ];
+  const assignee = (st) => st.tasks.find((x) => x.id === 't1').assignee;
+  let st = tc.reduceTeamEvents([...base,
+    evAt(6, 'takeover', 'captain', { taskId: 't1' }, 110_000)]);
+  check('在线未同意接管拒', assignee(st) === 'm1'
+    && st.takeoverRejections.length === 1
+    && st.takeoverRejections[0].reason.includes('未同意'),
+    JSON.stringify(st.takeoverRejections));
+  st = tc.reduceTeamEvents([...base,
+    evAt(6, 'reassign', 'captain', { taskId: 't1', assignee: 'captain' }, 110_000)]);
+  check('队长自派旁路拒', assignee(st) === 'm1'
+    && st.takeoverRejections[0]?.kind === 'reassign');
+  st = tc.reduceTeamEvents([...base,
+    evAt(6, 'reassign', 'captain', { taskId: 't1', assignee: 'm2' }, 110_000)]);
+  check('在线未同意改派第三人拒', assignee(st) === 'm1');
+  st = tc.reduceTeamEvents([...base,
+    evAt(6, 'takeover-request', 'captain',
+      { requestId: 'r1', toMemberId: 'm1', taskIds: ['t1'], expiresAt: 700_000 }, 102_000),
+    evAt(7, 'takeover-response', 'm1', { requestId: 'r1', accept: true }, 103_000),
+    evAt(8, 'takeover', 'captain', { taskId: 't1' }, 110_000)]);
+  check('已同意接管过', assignee(st) === 'captain'
+    && st.takeoverRejections.length === 0);
+  st = tc.reduceTeamEvents([...base,
+    evAt(6, 'takeover', 'captain', { taskId: 't1' }, 200_000)]);
+  check('离线接管过', assignee(st) === 'captain');
+  // 剪枝不翻案：在线未同意的接管事件后心跳更新，merge
+  // 保留接管前心跳，归约仍拒绝（不因剪枝事后生效）
+  const log = [...base,
+    evAt(6, 'takeover', 'captain', { taskId: 't1' }, 110_000),
+    evAt(7, 'profile', 'm1', { name: '小明', model: 'p / m' }, 500_000)];
+  const merged = tc.mergeTeamEvents([], log);
+  st = tc.reduceTeamEvents(merged.events);
+  check('剪枝后历史拒绝不翻案', assignee(st) === 'm1'
+    && merged.events.some((e) => e.seq === 3),
+    merged.events.map((e) => e.seq).join());
+}
+
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);

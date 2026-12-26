@@ -7,6 +7,14 @@ import type {
 } from './types';
 
 export const CAPTAIN_ID = 'captain';
+/** 在线判定窗（毫秒）：资料心跳在此窗内算在线（Rust collab
+ * ONLINE_WINDOW_MS 同数值，容忍两次心跳丢失）。 */
+export const ONLINE_WINDOW_MS = 35_000;
+/** 接管同意过期宽限（毫秒）：请求过期后此窗内回执的同意
+ * 仍可执行（Rust TAKEOVER_CONSENT_GRACE_MS 同数值）。 */
+export const TAKEOVER_CONSENT_GRACE_MS = 5 * 60_000;
+/** 归约层拒绝记录保留上限（条，同 Rust）。 */
+export const MAX_TAKEOVER_REJECTIONS = 50;
 
 /** 房间码规范化：去空白转大写（自定义码 4-12 位字母/
  * 数字/连字符；旧 6 位数字码是其子集，兼容存量房间）。
@@ -217,6 +225,18 @@ export interface TeamCollabState {
   /** 接管握手 requestId -> 请求（队长请求、对方同意/拒绝，
    * 与 Rust collab 同口径；同意后队长端才真发 takeover） */
   takeoverRequests: Record<string, TeamTakeoverRequest>;
+  /** 归约层拒绝的接管/改派（最近若干条，同 Rust）：在线
+   * 未同意时事件不生效且在此明示原因，不假报成功。 */
+  takeoverRejections: TeamTakeoverRejection[];
+}
+export interface TeamTakeoverRejection {
+  seq: number;
+  kind: 'takeover' | 'reassign';
+  taskId: string;
+  /** 原指派人（被接管/被改派走任务的人） */
+  fromMemberId: string;
+  toMemberId: string;
+  reason: string;
 }
 export interface TeamTakeoverRequest {
   requestId: string;
@@ -304,6 +324,23 @@ export function mergeTeamEvents(
       if (latestAnnounceAt >= 0) keepBeforeDissolve.add(latestAnnounceAt);
     }
   }
+  // 接管/改派前每人最新 profile 额外保留（同 rooms）：归约
+  // 同意门控按事件时点前的心跳判在线，只留全局最新时历史
+  // 拒绝会因心跳被剪翻案（在线未同意的接管事后生效）。
+  const keepBeforeTakeover = new Set<number>();
+  {
+    const latestProfileAt = new Map<string, number>();
+    for (let i = 0; i < sorted.length; i++) {
+      const e = sorted[i];
+      if (e.type === 'profile') latestProfileAt.set(str(e.memberId), i);
+      else if ((e.type === 'takeover' || e.type === 'reassign')
+        && str(e.memberId) === CAPTAIN_ID) {
+        for (const idx of latestProfileAt.values()) {
+          keepBeforeTakeover.add(idx);
+        }
+      }
+    }
+  }
   // 每人最早 join：isKnownMember 时序认人锚点（同 rooms）
   const firstJoin = new Set<number>();
   {
@@ -326,7 +363,8 @@ export function mergeTeamEvents(
     if (e.type === 'snapshot' || e.type === 'member-snapshot'
       || e.type === 'profile' || e.type === 'ready') {
       const key = `${e.type}\0${from}`;
-      if (seenLatest.has(key) && !keepBeforeDissolve.has(i)) keep[i] = false;
+      if (seenLatest.has(key) && !keepBeforeDissolve.has(i)
+        && !keepBeforeTakeover.has(i)) keep[i] = false;
       else seenLatest.add(key);
     } else if (e.type === 'join' || e.type === 'leave') {
       // 每人最新 join、最新 leave + 最早 join（同 rooms）：
@@ -404,6 +442,45 @@ const asNameList = (v: unknown, cap = 200): string[] => (Array.isArray(v)
  * payload 有 16KB 上限，列表封顶防心跳被拒、在线点全灰。 */
 export const MAX_AVAILABLE_MODELS = 60;
 
+/** 接管/改派同意门控（与 Rust collab takeover_gate 同口径）：
+ * 原指派人为空/队长本人/与目标相同直接放行；否则须已同意
+ * （accepted 请求覆盖该任务或其祖先——连带子任务随父任务
+ * 同意交接，且同意未过期超宽限）或离线（无心跳/置零/超出
+ * 在线窗/已退出）。放行返回 null，拒绝返回人话原因。atMs
+ * 为队长机时钟时点（归约传事件 at，界面预检传校正后 now）。
+ * 界面 push 前先问它，拒绝明示不假报成功；归约层再验一遍，
+ * 绕过界面直推事件同样不生效。 */
+export function takeoverGateReason(
+  st: TeamCollabState, task: TeamTask, to: string, atMs: number,
+  departed?: Set<string>,
+): string | null {
+  const owner = task.assignee;
+  if (!owner || owner === CAPTAIN_ID || owner === to) return null;
+  const byId = new Map(st.tasks.map((t) => [t.id, t]));
+  const consented = Object.values(st.takeoverRequests).some((r) => {
+    if (r.status !== 'accepted' || r.toMemberId !== owner) return false;
+    if (r.expiresAt > 0 && atMs > r.expiresAt + TAKEOVER_CONSENT_GRACE_MS) {
+      return false;
+    }
+    let cur: TeamTask | undefined = task;
+    const seen = new Set<string>();
+    while (cur && !seen.has(cur.id)) {
+      seen.add(cur.id);
+      if (r.taskIds.includes(cur.id)) return true;
+      cur = cur.parentTaskId ? byId.get(cur.parentTaskId) : undefined;
+    }
+    return false;
+  });
+  if (consented) return null;
+  const heartbeat = st.profiles[owner]?.at ?? 0;
+  const age = atMs - heartbeat;
+  const online = !(departed?.has(owner)) && heartbeat > 0
+    && age < ONLINE_WINDOW_MS && age > -ONLINE_WINDOW_MS;
+  // 与 Rust super_lane takeover_allowed 同判定/同文案
+  return online
+    ? '对方在线且未同意：不可接管，先发接管请求等同意' : null;
+}
+
 /** 事件集合 -> 协同视图（与 Rust reduce_events 同规则）。 */
 export function reduceTeamEvents(events: TeamEvent[]): TeamCollabState {
   // 同 seq 冲突确定性收敛（同 Rust）：只按 seq 排序时
@@ -421,7 +498,7 @@ export function reduceTeamEvents(events: TeamEvent[]): TeamCollabState {
     transferAccept: null, lastSeq: 0,
     ready: {}, dissolved: false, announcement: '',
     roomCode: '', skillScopes: {}, modelAssigns: {},
-    takeoverRequests: {},
+    takeoverRequests: {}, takeoverRejections: [],
   };
   const taskById = new Map<string, TeamTask>();
   const chatIds = new Set<string>();
@@ -674,21 +751,49 @@ export function reduceTeamEvents(events: TeamEvent[]): TeamCollabState {
         if (from !== CAPTAIN_ID) break;
         const task = taskById.get(str(p.taskId));
         // 已完成任务不接管（同 Rust）：照改 assignee 会抹掉
-        // 完成者归属
+        // 完成者归属。同意门控下沉归约层（同 Rust）：原指派
+        // 人在线未同意不生效并记录拒绝原因，不假成功。
         if (task && task.status !== 'done') {
-          task.assignee = CAPTAIN_ID;
+          const reason = takeoverGateReason(
+            st, task, CAPTAIN_ID, ev.at ?? 0, departed);
+          if (reason) {
+            st.takeoverRejections.push({
+              seq: ev.seq, kind: 'takeover', taskId: task.id,
+              fromMemberId: task.assignee, toMemberId: CAPTAIN_ID,
+              reason,
+            });
+            if (st.takeoverRejections.length > MAX_TAKEOVER_REJECTIONS) {
+              st.takeoverRejections.shift();
+            }
+          } else {
+            task.assignee = CAPTAIN_ID;
+          }
         }
         break;
       }
       case 'reassign': {
         // 队长改派已有任务（同 Rust 口径）：状态保留、已完成
-        // 不改派、目标须为房间成员或队长本人
+        // 不改派、目标须为房间成员或队长本人。同意门控与
+        // takeover 同口径：改派给队长本人不是旁路，原指派人
+        // 在线未同意时改派给任何人都不生效并记录拒绝原因。
         if (from !== CAPTAIN_ID) break;
         const task = taskById.get(str(p.taskId));
         const to = str(p.assignee);
         if (task && task.status !== 'done'
           && (to === CAPTAIN_ID || isKnownMember(to))) {
-          task.assignee = to;
+          const reason = takeoverGateReason(
+            st, task, to, ev.at ?? 0, departed);
+          if (reason) {
+            st.takeoverRejections.push({
+              seq: ev.seq, kind: 'reassign', taskId: task.id,
+              fromMemberId: task.assignee, toMemberId: to, reason,
+            });
+            if (st.takeoverRejections.length > MAX_TAKEOVER_REJECTIONS) {
+              st.takeoverRejections.shift();
+            }
+          } else {
+            task.assignee = to;
+          }
         }
         break;
       }
@@ -1088,7 +1193,7 @@ export function isOnlineAt(
   lastSeen: number, now = Date.now(), clockOffsetMs = 0,
 ): boolean {
   const age = (now + clockOffsetMs) - lastSeen;
-  return lastSeen > 0 && age < 35_000 && age > -35_000;
+  return lastSeen > 0 && age < ONLINE_WINDOW_MS && age > -ONLINE_WINDOW_MS;
 }
 export function isOnline(
   profiles: Record<string, TeamProfile>, id: string, now = Date.now(),
@@ -1159,21 +1264,53 @@ export function friendPeer(
   }
   return fresh.find((p) => p.url && p.url === friend.address) ?? null;
 }
+/** 在线多信号校准（修复D，Rust presence 同规则镜像）：
+ * 信标/HTTP探活/资料心跳/邀请回执任一新鲜即在线；曾在线
+ * 者信号过期 75s 内 suspect 仍按在线呈现防抖，不误判离线。 */
+export interface PresenceSignals {
+  beaconAt?: number; httpAt?: number; profileAt?: number; ackAt?: number;
+}
+export function presenceVerdict(
+  sig: PresenceSignals, prevOnline = false, now = Date.now(),
+): { online: boolean; state: 'online' | 'suspect' | 'offline'; via: string } {
+  const rows: [number, number, string][] = [
+    [sig.beaconAt ?? 0, 20_000, 'beacon'], [sig.httpAt ?? 0, 60_000, 'http'],
+    [sig.profileAt ?? 0, 45_000, 'profile'], [sig.ackAt ?? 0, 60_000, 'ack'],
+  ];
+  for (const [at, win, via] of rows) {
+    if (at > 0 && now - at <= win && now - at >= -win) {
+      return { online: true, state: 'online', via };
+    }
+  }
+  const newest = Math.max(0, ...rows.map((r) => r[0]));
+  if (prevOnline && newest > 0 && now - newest <= 75_000 && now - newest >= -75_000) {
+    return { online: true, state: 'suspect', via: 'grace' };
+  }
+  return { online: false, state: 'offline', via: 'none' };
+}
 export function isFriendOnline(
   friend: TeamFriend, peers: FriendPeerRef[],
-  ping?: { online: boolean; at: number } | null, now = Date.now(),
+  ping?: { online: boolean; at: number; identityId?: string } | null,
+  now = Date.now(), prevOnline = false,
 ): boolean {
-  if (friendPeer(friend, peers, now)) return true;
-  // ping 只探地址：已绑定好友 ping 到陌生人机器不能算他在线
-  if (friend.memberId) return false;
-  return !!ping?.online && now - ping.at < 60_000;
+  const peer = friendPeer(friend, peers, now);
+  // HTTP 探活信号：已绑定好友须 identity id 对上才算（防
+  // DHCP 换人）；未绑定按地址探活算。检索不到信标时靠它。
+  const httpOk = !!ping?.online
+    && (!friend.memberId || (!!ping.identityId && ping.identityId === friend.memberId));
+  return presenceVerdict({
+    beaconAt: peer?.lastSeen || (peer ? now : 0),
+    httpAt: httpOk ? ping!.at : 0,
+  }, prevOnline, now).online;
 }
-/** 直邀地址：已绑定只用当前发现的同 id 机器地址（没发现
- * 就不直发、退回复制邀请，绝不发旧地址）；未绑定用手填地址。 */
+/** 直邀地址（修复D）：优先当前发现的同 id 机器；检索不到
+ * 时退回上次已知地址直连——core 发码前核对 identity id，
+ * 地址已被 DHCP 换人会身份不符拒发，不靠信标才敢发。
+ * 未绑定用手填地址（手动 IP:端口直连不依赖 UDP 广播）。 */
 export function friendInviteAddress(
   friend: TeamFriend, peers: FriendPeerRef[], now = Date.now(),
 ): string {
-  if (friend.memberId) return friendPeer(friend, peers, now)?.url ?? '';
+  if (friend.memberId) return friendPeer(friend, peers, now)?.url || friend.address || '';
   return friend.address;
 }
 
