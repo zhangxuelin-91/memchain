@@ -2541,3 +2541,7 @@ export async function knowledgeStatus(): Promise<{ version: string; entries: num
   if (!r.ok) throw new ApiError('知识库状态读取失败', r.status);
   return r.json();
 }
+
+export async function teamSuperAgentRevoke(id: string): Promise<void> {
+  await post('/api/team/super-agent-revoke', { id }, 15_000);
+}

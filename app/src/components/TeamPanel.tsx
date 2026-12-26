@@ -1467,7 +1467,7 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
           id: `${api.TEAM_SUPER_SLOT_PREFIX}${g.id}`,
           name: `${g.memberName || g.captainName} · ${g.model}`,
           provider: '超级智能体', providerId: 'team-super',
-          model: g.model,
+          model: g.model, sessionId: g.sessionId,
         }));
         const curSuper = store.models.filter(
           (m) => m.providerId === 'team-super');
@@ -5013,14 +5013,19 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
                         : out.status === 'declined' ? '已拒绝，可再申请'
                         : '申请失败，可重试'}` : ''}</small>
                   </span>
+                  {out?.status === 'accepted' ? (
+                    <button className="chip-btn" disabled={superBusy === id}
+                      onClick={() => void api.teamSuperAgentRevoke(out.id)
+                        .then(() => s.showNotice('已撤销这个队员智能体，立即失效'))
+                        .catch((e) => s.showNotice(`撤销失败：${e instanceof Error ? e.message : String(e)}`))}>
+                      撤销</button>
+                  ) : (
                   <button className="chip-btn"
                     disabled={!online || superBusy === id
-                      || out?.status === 'pending'
-                      || out?.status === 'accepted'}
+                      || out?.status === 'pending'}
                     onClick={() => void sendSuperRequest(id)}>
-                    {out?.status === 'accepted' ? '已加入'
-                      : out?.status === 'pending' ? '等待同意'
-                      : '申请加入'}</button>
+                    {out?.status === 'pending' ? '等待同意'
+                      : '申请加入'}</button>)}
                 </div>
               );
             })}

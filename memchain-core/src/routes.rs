@@ -25,7 +25,7 @@ use crate::{
     js_slice, js_slice_last, js_string, js_trim, mistake_to_json, ok, pick, pick_str,
     pick_str_or_empty, record_edit_mistake, record_message_edit_mistake,
     resolve_slot, store_err,
-    store_node_to_json, to_arr, truthy, update_gate, usage_json, with_store, Json, Parser,
+    store_node_to_json, to_arr, truthy, update_gate, usage_json, with_store, with_store_result, Json, Parser,
 };
 use memchain_core::{strip_verbatim_str, PermissionMode, Sandbox};
 use memchain_memory::{
@@ -4395,7 +4395,9 @@ pub(crate) fn handle_multi_send(req: &Json, emit: &mut (dyn FnMut(Json) + Send))
             (mins.clamp(1.0, 120.0) as u64) * 60
         }
     };
-    with_store(req, |store| {
+    // 0.5.1：只在全局 Store 锁内做配置/记忆/沙箱准备，
+    // 长耗时多智能体执行移到锁外，不堵其他对话/请求。
+    let prep = with_store_result(req, |store| {
         let mut configs: Vec<ProviderConfig> = Vec::new();
         for slot in slots.iter().flatten() {
             if configs.iter().any(|c| c.provider_id == slot.provider_id) {
@@ -4405,7 +4407,7 @@ pub(crate) fn handle_multi_send(req: &Json, emit: &mut (dyn FnMut(Json) + Send))
             let (provider, _, _) = match resolve_provider(store, &ctx.cred_path, &slot.provider_id)
             {
                 Ok(v) => v,
-                Err(e) => return e,
+                Err(e) => return Err(e),
             };
             let key = provider_key(&ctx.cred_path, &slot.provider_id);
             configs.push(ProviderConfig::new(
@@ -4464,6 +4466,10 @@ pub(crate) fn handle_multi_send(req: &Json, emit: &mut (dyn FnMut(Json) + Send))
             Ok((sb, mode)) => (Some(sb), mode),
             Err(_) => (None, perm_mode(store)),
         };
+        Ok((configs, task, sandbox, perm))
+    });
+    let (configs, task, sandbox, perm) = match prep { Ok(v) => v, Err(e) => return e };
+    {
         let caller = MultiToolCaller::new(configs, sandbox, perm);
         emit(Json::Obj(vec![("event".into(), s("progress")), ("kind".into(), s("multi-start")), ("text".into(), s("多智能体已启动：主拆解、三路并行、主合并"))]));
         // 0.4.99 细粒度事件：每路开始/工具/完成实时透传，
@@ -4509,7 +4515,7 @@ pub(crate) fn handle_multi_send(req: &Json, emit: &mut (dyn FnMut(Json) + Send))
             ]),
             Err(e) => http_err(e.status_code() as i64, e.to_string()),
         }
-    })
+    }
 }
 
 // ---------- 权限档 / 本地文件 / 执行命令 ----------

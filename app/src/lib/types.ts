@@ -135,7 +135,7 @@ export const SETTINGS_SECTIONS: { id: SettingsSection; label: string }[] = [
  */
 export interface ModelOption {
   id: string; name: string; provider?: string;
-  providerId?: string; model?: string;
+  providerId?: string; model?: string; sessionId?: string;
 }
 export type EffortLevel = 'minimal' | 'low' | 'medium' | 'high' | 'xhigh';
 

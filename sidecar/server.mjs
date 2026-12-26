@@ -148,7 +148,7 @@ const dataDir = resolve(dunce(process.env.MEMCHAIN_DATA_DIR) || join(here, '..',
 const dbPath = join(dataDir, 'memchain.db');
 const credPath = join(dataDir, 'credentials.json');
 const port = +(process.env.MEMCHAIN_PORT || 17890);
-const VERSION = '0.5.0';
+const VERSION = '0.5.1';
 // 默认工作区：壳传 MEMCHAIN_WORKSPACE=AppData/workspace 并预创建；
 // 无壳直跑时回退应用根 workspace。目录建不出来（被同名文件占、权限、
 // 只读安装目录）时退到数据目录下 workspace 再退用户目录，宁可换个
@@ -1432,6 +1432,19 @@ async function relayRoute(req, res, path, method, url) {
     } catch (e) { grant.status = 'revoked'; hit.status = 'pending'; saveRelayState(); throw e; }
     return json(res, 200, { ok: true, status: 'accepted', model }), true;
   }
+  if (path === '/api/team/super-agent-revoke') {
+    const id = relayName(b.id, '');
+    const inc = st.incoming.find(g => g.id === id && g.kind === 'super');
+    const grant = st.grants.find(g => g.id === id && g.kind === 'super');
+    const out = st.superOutgoing.find(r => r.id === id);
+    if (!inc && !grant && !out)
+      return json(res, 404, { ok: false, hint: '这份超级智能体授权已不存在' }), true;
+    if (inc) inc.status = 'revoked';
+    if (grant) grant.status = 'revoked';
+    if (out) out.status = 'declined';
+    saveRelayState();
+    return json(res, 200, { ok: true, hint: '已撤销，立即失效' }), true;
+  }
   return false;
 }
 // 队友侧 /api/chat 中转转发：slot「team-relay / 模型名」走
@@ -1449,6 +1462,7 @@ async function relayMemberChat(req, res, b) {
   let upstream;
   try {
     upstream = await fetch(`${hit.captainUrl}/api/team/model-relay-chat`, {
+      signal: AbortSignal.timeout(180000),
       method: 'POST',
       headers: { 'content-type': 'application/json', 'x-memchain-client': '1' },
       body: JSON.stringify({
@@ -1492,11 +1506,14 @@ async function superSlotCall(slot, task, b) {
     const hit = st.incoming.find(g => g.id === slot.slice(13).trim()
       && g.status === 'accepted');
     if (!hit) throw new Error('队员智能体授权已失效');
+    if (hit.sessionId && b.sessionId && hit.sessionId !== b.sessionId)
+      throw new Error('这个队员智能体只作用于申请的那个对话');
     const r = await fetch(`${hit.captainUrl}/api/team/model-relay-chat`, {
       method: 'POST',
       headers: { 'content-type': 'application/json', 'x-memchain-client': '1' },
       body: JSON.stringify({ token: hit.token,
         messages: [{ role: 'user', content: prompt }] }),
+      signal: AbortSignal.timeout(180000),
     });
     const text = await r.text();
     if (!r.ok) throw new Error(`队员智能体调用失败 HTTP ${r.status}`);
@@ -1531,7 +1548,7 @@ async function superMultiCompute(b, onEvent = () => {}) {
   const settled = await Promise.allSettled(
     slots.map((slot, i) => { const t0 = Date.now();
       onEvent({ event: 'progress', kind: 'lane-start', agent: `路${i + 1}`, text: `路${i + 1} ${slot} 开始执行` });
-      // 0.5.0 心跳：长路每 15 秒报已用时，不再无声转圈
+      // 0.5.1 心跳：长路每 15 秒报已用时，不再无声转圈
       const hb = setInterval(() => onEvent({ event: 'progress', kind: 'thinking', agent: `路${i + 1}`,
         text: `路${i + 1} 执行中 · 已 ${Math.round((Date.now() - t0) / 1000)}s` }), 15000);
       return superSlotCall(slot, task, b).then(v => { clearInterval(hb);

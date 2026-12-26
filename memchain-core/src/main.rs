@@ -1226,9 +1226,14 @@ fn gen_id(prefix: &str) -> String {
 
 /// 按 dbPath 缓存 Store 并执行；dbPath 缺失/打开失败回带状态码错误。
 fn with_store(req: &Json, f: impl FnOnce(&Store) -> Json) -> Json {
+    match with_store_result(req, |s| Ok::<Json, Json>(f(s))) {
+        Ok(v) | Err(v) => v,
+    }
+}
+fn with_store_result<T>(req: &Json, f: impl FnOnce(&Store) -> Result<T, Json>) -> Result<T, Json> {
     let db_path = match opt_str(req, "dbPath") {
         Ok(Some(p)) if !p.is_empty() => p.to_string(),
-        _ => return err("缺 dbPath（数据路由需要 sidecar 传数据库路径）"),
+        _ => return Err(err("缺 dbPath（数据路由需要 sidecar 传数据库路径）")),
     };
     static CACHE: OnceLock<Mutex<Option<(String, Store)>>> = OnceLock::new();
     let mut guard = CACHE
@@ -1238,7 +1243,7 @@ fn with_store(req: &Json, f: impl FnOnce(&Store) -> Json) -> Json {
     if guard.as_ref().map(|(p, _)| p != &db_path).unwrap_or(true) {
         match Store::open(&db_path) {
             Ok(s) => *guard = Some((db_path, s)),
-            Err(e) => return err_status(500, format!("数据库打开失败：{e}")),
+            Err(e) => return Err(err_status(500, format!("数据库打开失败：{e}"))),
         }
     }
     f(&guard.as_ref().unwrap().1)

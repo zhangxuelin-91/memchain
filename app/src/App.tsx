@@ -317,7 +317,9 @@ function UpdateRows() {
         setApplyBusy(true);
         try {
           await api.applyUpdate();
-          window.location.reload();
+          if (useAppStore.getState().busyIds.length) {
+            s.showNotice('更新已落地，正在生成中不打断；生成完自动进新版');
+          } else window.location.reload();
         } catch (e) {
           setApplyBusy(false);
           setConfirm(null);
@@ -437,8 +439,9 @@ function UpdateRows() {
                   setApplyBusy(true);
                   api.applyUpdate()
                     .then(() => {
-                      // 热更新落地后自动重启界面进新版，不让用户手动刷新
-                      window.location.reload();
+                      if (useAppStore.getState().busyIds.length) {
+                        s.showNotice('更新已落地，正在生成中不打断；生成完自动进新版');
+                      } else window.location.reload();
                     })
                     .catch((e: unknown) => {
                       setApplyBusy(false);
@@ -1125,11 +1128,11 @@ export default function App() {
     if (!v) return;
     const seen = sessionStorage.getItem('memchain-ui-version');
     if (!seen) { sessionStorage.setItem('memchain-ui-version', v); return; }
-    if (seen !== v && !s.generatingId) {
+    if (seen !== v && s.busyIds.length === 0) {
       sessionStorage.setItem('memchain-ui-version', v);
       window.location.reload();
     }
-  }, [s.health?.version, s.generatingId]);
+  }, [s.health?.version, s.busyIds]);
   // 更新事件轮询：启动即查、之后每分钟——小更新事件 toast 一次；
   // 大改 needsReinstall 时弹更新窗口（稍后本会话不再弹同版本）
   useEffect(() => {
@@ -1143,7 +1146,7 @@ export default function App() {
         // 否则更新装上了界面永远旧版（Avery 0.4.28 没效果）。
         const uiVer = sessionStorage.getItem('memchain-ui-version');
         if (ev.current && uiVer && ev.current !== uiVer
-          && !useAppStore.getState().generatingId) {
+          && useAppStore.getState().busyIds.length === 0) {
           sessionStorage.setItem('memchain-ui-version', ev.current);
           window.location.reload();
           return;
@@ -1651,8 +1654,8 @@ export default function App() {
             onFavoriteMany={favoriteMany}
             onEditAssistant={editAssistantAt}
             jumpRequest={jumpRequest}
-            typing={s.busy && !!session && s.generatingId === session.id}
-            busy={s.busy}
+            typing={!!session && s.generatingIds.includes(session.id)}
+            busy={!!session && s.busyIds.includes(session.id)}
             ctx={ctx}
             onAsk={(a) => s.sendMessage(a)}
             onQuote={(item) => addQuotes([item])}
@@ -1740,7 +1743,7 @@ export default function App() {
             models={s.models}
             modelId={s.modelId}
             effort={s.effort}
-            busy={s.busy}
+            busy={!!session && s.busyIds.includes(session.id)}
             onStop={s.stopGeneration}
             quotes={quotes}
             onRemoveQuote={(id) =>

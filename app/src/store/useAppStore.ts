@@ -201,8 +201,9 @@ export interface AppState {
   loading: boolean;
   /** 正在生成回复（流式中或降级处理中） */
   busy: boolean;
-  /** 正在生成的对话 id（左栏标识/切对话提示用） */
+  busyIds: string[];
   generatingId: string | null;
+  generatingIds: string[];
   /** 当前 toast 文案（自绘 .toast，不用浏览器原生弹窗）；null=无提示 */
   notice: string | null;
   /** 排队等着显示的 toast（不含当前条），按先后顺序逐条显示 */
@@ -339,8 +340,8 @@ let reloadPromise: Promise<void> | null = null;
 /** 新建/子对话/压缩/共享/语义修改防重复提交（双击、连按快捷键） */
 const inflight = new Set<string>();
 /** 当前生成的中止控制器（停止生成按钮用）；无生成时 null */
-let chatAbort: AbortController | null = null;
-let generatingSid: string | null = null;
+const chatAborts = new Map<string, AbortController>();
+const generatingSids = new Set<string>();
 const loadInflight = new Map<string, Promise<void>>();
 
 export const useAppStore = create<AppState>()((set, get) => {
@@ -435,7 +436,7 @@ export const useAppStore = create<AppState>()((set, get) => {
 
   let outboxFlushing = false;
   const flushOutbox = async () => {
-    if (outboxFlushing || get().conn !== 'online' || get().busy) return;
+    if (outboxFlushing || get().conn !== 'online') return;
     const items = loadOutbox();
     if (!items.length) return;
     outboxFlushing = true;
@@ -454,7 +455,7 @@ export const useAppStore = create<AppState>()((set, get) => {
         if (!ok) break;
         removeOutbox(item.id);
         // 等本轮生成结束再发下一条，不并发串话
-        while (get().busy) await new Promise((r) => setTimeout(r, 300));
+        while (item.sessionId && get().busyIds.includes(item.sessionId)) await new Promise((r) => setTimeout(r, 300));
       }
       if (skipped) {
         showNotice(`离线发件箱有 ${skipped} 条消息的原对话已删除，已丢弃（没发进其他对话）`);
@@ -508,7 +509,7 @@ export const useAppStore = create<AppState>()((set, get) => {
           .then(({ groups, descendantSummaryOff }) =>
             set({ shareGroups: groups, descendantSummaryOff }))
           .catch(() => { /* 共享组读不到不挡主链路 */ });
-        if (active && !get().busy) await loadSessionData(active.id, true);
+        if (active && !get().busyIds.includes(active.id)) await loadSessionData(active.id, true);
         void flushOutbox();
       } catch (e) {
         set({ loading: false });
@@ -635,7 +636,9 @@ export const useAppStore = create<AppState>()((set, get) => {
     slc: null,
     loading: false,
     busy: false,
+    busyIds: [],
     generatingId: null,
+    generatingIds: [],
     notice: null,
     noticeQueue: [],
     theme: lsGet(LS.theme) === 'light' ? 'light' : 'dark', // 0.4.69 Avery：默认黑色界面，已选日间的用户不被覆盖
@@ -823,11 +826,8 @@ export const useAppStore = create<AppState>()((set, get) => {
       const text = raw.trim();
       if (!text && attachments.length === 0) return Promise.resolve(false);
       const st = get();
-      if (st.busy) {
-        const gt = st.sessions.find((x) => x.id === st.generatingId)?.title;
-        showNotice(gt && st.generatingId !== st.activeId
-          ? `「${gt}」还在生成，点左栏那个对话可跳回去看；等它回完再发。`
-          : '上一条还在生成，等它回完再发。');
+      if (st.activeId && st.busyIds.includes(st.activeId)) {
+        showNotice('这个对话上一条还在生成，等它回完再发；其他对话可正常发送。');
         return Promise.resolve(false);
       }
       if (st.conn !== 'online') {
@@ -846,9 +846,10 @@ export const useAppStore = create<AppState>()((set, get) => {
         showNotice('多智能体已开启但主智能体还没选模型：左侧「多智能体协同」里先选（输入已保留）。');
         return Promise.resolve(false);
       }
-      set({ busy: true });
-      chatAbort = new AbortController();
-      const abort = chatAbort;
+      const abort = new AbortController();
+      let busyKey = st.activeId ?? '__new__';
+      chatAborts.set(busyKey, abort);
+      set((s2) => ({ busy: true, busyIds: [...new Set([...s2.busyIds, busyKey])] }));
       // 受理确认与整轮生成解耦：用户消息落库即 true，落库前失败即 false
       let accept!: (ok: boolean) => void;
       const accepted = new Promise<boolean>((r) => { accept = r; });
@@ -866,8 +867,10 @@ export const useAppStore = create<AppState>()((set, get) => {
             sess = get().sessions.find((s) => s.id === sess?.id) ?? sess;
           }
           const sid = sess.id;
-          generatingSid = sid;
-          set({ generatingId: sid });
+          if (busyKey !== sid) { chatAborts.delete(busyKey); chatAborts.set(sid, abort); }
+          busyKey = sid; generatingSids.add(sid);
+          set((s2) => ({ busyIds: [...new Set([...s2.busyIds.filter((x) => x !== '__new__'), sid])],
+            generatingId: sid, generatingIds: [...generatingSids] }));
           const slot = get().multi.enabled ? get().multi.slots[0] : get().modelId;
 
           // 2) 优化在输入框内完成（停顿自动优化、可改可还原，Composer 负责）；
@@ -966,7 +969,7 @@ export const useAppStore = create<AppState>()((set, get) => {
                 slots: [get().modelId ?? m.slots[0], m.slots[1], m.slots[2],
                   // 超级智能体：已同意的队员模型一并并行
                   ...get().models.filter(
-                    (x) => x.providerId === 'team-super').map((x) => x.id)]
+                    (x) => x.providerId === 'team-super' && x.sessionId === sid).map((x) => x.id)]
                   .filter(Boolean) as string[],
                 task: sendText, durationMin: m.durationMin,
                 mode: m.mode ?? 'auto',
@@ -1242,19 +1245,21 @@ export const useAppStore = create<AppState>()((set, get) => {
           accept(false);
           showNotice(`发送失败，输入已保留：${errText(e)}`);
         } finally {
-          if (chatAbort === abort) chatAbort = null;
-          generatingSid = null;
-          set({ busy: false, generatingId: null });
+          if (chatAborts.get(busyKey) === abort) chatAborts.delete(busyKey);
+          generatingSids.delete(busyKey);
+          set((s2) => { const busyIds = s2.busyIds.filter((x) => x !== busyKey);
+            return { busy: busyIds.length > 0, busyIds,
+              generatingId: [...generatingSids][0] ?? null,
+              generatingIds: [...generatingSids] }; });
         }
       })();
       return accepted;
     },
 
     stopGeneration: () => {
-      if (chatAbort) {
-        chatAbort.abort();
-        showNotice('正在停止生成…');
-      }
+      const id = get().activeId;
+      const ctl = id ? chatAborts.get(id) : undefined;
+      if (ctl) { ctl.abort(); showNotice('正在停止这个对话的生成…'); }
     },
 
     semanticEdit: async (instruction, slot) => {
@@ -1289,7 +1294,7 @@ export const useAppStore = create<AppState>()((set, get) => {
 
     rollbackLast: async () => {
       const st = get();
-      if (st.busy) { showNotice('正在生成，等它回完再回退。'); return null; }
+      if (st.activeId && st.busyIds.includes(st.activeId)) { showNotice('这个对话正在生成，等它回完再回退。'); return null; }
       const sess = st.sessions.find((s) => s.id === st.activeId);
       if (!sess || st.conn !== 'online') {
         showNotice('没有可回退的对话（先选中对话并连上本地服务）。');
@@ -1430,7 +1435,7 @@ export const useAppStore = create<AppState>()((set, get) => {
     },
 
     removeSession: async (id) => {
-      if (get().busy && generatingSid === id) {
+      if (generatingSids.has(id)) {
         showNotice('这个对话正在生成，先点停止再删除');
         return false;
       }

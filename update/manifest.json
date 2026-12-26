@@ -1,8 +1,8 @@
 {
-  "version": "0.5.0",
-  "packageUrl": "package-0.5.0.json",
-  "sha256": "415105471969d87c9e2fda848f7955f17c5b7bd6685a7094ddab6252531c3730",
-  "notes": "fact-intent黑板",
+  "version": "0.5.1",
+  "packageUrl": "package-0.5.1.json",
+  "sha256": "581ca191d2cf7fbd16efc3428773d28d77096286f235b4b75d670f365ded608e",
+  "notes": "查错审计修复",
   "installer": {
     "version": "0.4.63",
     "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.4.63/MemChain_0.4.63_x64-setup.exe",
