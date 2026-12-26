@@ -30,7 +30,7 @@ jobs:
           def v(s): return tuple(int(x) for x in s.split('.'))
           if v(remote['version'])>v('0.4.77'): print('remote higher, abort'); sys.exit(1)
           if new.get('version')!='0.4.77': print('new version mismatch'); sys.exit(1)
-          if new.get('installer')!='0.4.63': print('installer mismatch'); sys.exit(1)
+          if new.get('installer',{}).get('version')!='0.4.63': print('installer mismatch'); sys.exit(1)
           for p in ['package.json','src-tauri/tauri.conf.json']:
               d=json.load(open('/tmp/extract/memchain/'+p)); print(p,d.get('version'))
               if d.get('version')!='0.4.77': print('version mismatch',p); sys.exit(1)
