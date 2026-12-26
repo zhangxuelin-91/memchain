@@ -1,8 +1,8 @@
 {
-  "version": "0.4.88",
-  "packageUrl": "package-0.4.88.json",
-  "sha256": "030be0b99ec370a706b88ddc4ed35bcc7cf9fc820690e9753ffaccd1c543e81a",
-  "notes": "CTF比赛版http工具30轮环境自检需新安装包",
+  "version": "0.4.89",
+  "packageUrl": "package-0.4.89.json",
+  "sha256": "f723155e8fff94bd6c34295a16756ce8ca77bb65510cb5eeb029f879a32ce592",
+  "notes": "安全CTF模式+知识库扩充+token效率",
   "installer": {
     "version": "0.4.63",
     "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.4.63/MemChain_0.4.63_x64-setup.exe",

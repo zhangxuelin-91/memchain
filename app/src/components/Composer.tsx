@@ -26,6 +26,9 @@ export interface ComposerProps {
   /** 多智能体协同开关（模型菜单里切换，与左栏面板同状态） */
   multiOn?: boolean;
   onToggleMulti?: () => void;
+  /** 0.4.89 安全/CTF 模式（对话级，模型菜单里切换） */
+  securityOn?: boolean;
+  onToggleSecurity?: () => void;
   permission: PermissionMode;
   models: ModelOption[];
   modelId: string | null;
@@ -1218,6 +1221,19 @@ export default function Composer(p: ComposerProps) {
                 <span className="mp-opt-sub">主智能体 + 两位副智能体商讨</span>
               </span>
               <span className={`switch${p.multiOn ? ' on' : ''}`} aria-hidden="true" />
+            </button>
+          )}
+          {p.onToggleSecurity && (
+            <button
+              type="button" className="mp-opt mp-multi" role="switch"
+              aria-checked={!!p.securityOn}
+              onClick={() => p.onToggleSecurity?.()}
+            >
+              <span className="mp-opt-main">
+                <span className="mp-opt-name">安全/CTF 模式</span>
+                <span className="mp-opt-sub">工具优先 · 证据校验 · 速度优先（本对话）</span>
+              </span>
+              <span className={`switch${p.securityOn ? ' on' : ''}`} aria-hidden="true" />
             </button>
           )}
         </div>

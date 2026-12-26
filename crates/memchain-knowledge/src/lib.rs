@@ -13,6 +13,7 @@ mod entries_c;
 mod entries_d;
 mod entries_e;
 mod entries_f;
+mod entries_g;
 
 use std::sync::RwLock;
 
@@ -112,7 +113,7 @@ pub fn domain_by_id(id: &str) -> Option<&'static Domain> {
 }
 
 pub fn all_entries() -> impl Iterator<Item = &'static Entry> {
-    entries_a::ENTRIES_A.iter().chain(entries_b::ENTRIES_B.iter()).chain(entries_c::ENTRIES_C.iter()).chain(entries_d::ENTRIES_D.iter()).chain(entries_e::ENTRIES_E.iter()).chain(entries_f::ENTRIES_F.iter())
+    entries_a::ENTRIES_A.iter().chain(entries_b::ENTRIES_B.iter()).chain(entries_c::ENTRIES_C.iter()).chain(entries_d::ENTRIES_D.iter()).chain(entries_e::ENTRIES_E.iter()).chain(entries_f::ENTRIES_F.iter()).chain(entries_g::ENTRIES_G.iter())
 }
 
 pub fn entry_count(domain: &str) -> usize {

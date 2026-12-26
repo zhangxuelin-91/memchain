@@ -3202,6 +3202,10 @@ pub(crate) fn handle_chat_send(req: &Json, emit: &mut dyn FnMut(Json)) -> Json {
             }
         },
     };
+    // 0.4.89 安全/CTF 模式（对话级开关随请求发）：开启注入
+    // CTF 工作流+工具优先+证据校验+速度优先，知识检索强制
+    // 带 ctf/security 领域；关闭即恢复普通对话，不残留。
+    let security_mode = matches!(b.get("securityMode"), Some(Json::Bool(true)));
     let mut resolved_client: Option<OpenAiClient> = None;
     // 作用域生效名单与 MCP 配置在 with_store 内算好带出：
     // spawn MCP 服务器（最长 10s/台）不能占着 store 全局锁
@@ -3357,7 +3361,7 @@ pub(crate) fn handle_chat_send(req: &Json, emit: &mut dyn FnMut(Json)) -> Json {
         // 领域知识注入：用户选的 2 个领域内按本轮问题检索行业条目，
         // 与长期记忆并列注入；无命中不硬塞。domains 非法值忽略。
         {
-            let domains: Vec<String> = match b.get("domains") {
+            let mut domains: Vec<String> = match b.get("domains") {
                 Some(Json::Arr(items)) => items
                     .iter()
                     .filter_map(|v| v.as_str().map(|x| x.to_string()))
@@ -3366,6 +3370,13 @@ pub(crate) fn handle_chat_send(req: &Json, emit: &mut dyn FnMut(Json)) -> Json {
                     .collect(),
                 _ => Vec::new(),
             };
+            if security_mode {
+                for d in ["ctf", "security"] {
+                    if !domains.iter().any(|x| x == d) {
+                        domains.push(d.to_string());
+                    }
+                }
+            }
             {
                 let last_user = raw_messages
                     .iter()
@@ -3398,6 +3409,12 @@ pub(crate) fn handle_chat_send(req: &Json, emit: &mut dyn FnMut(Json)) -> Json {
                     if let Some(rb) = b.get("role").and_then(|v| v.as_str())
                         .and_then(memchain_knowledge::role_block) {
                         let mut injected = vec![ChatMessage::new("system", rb)];
+                        injected.extend(messages.clone());
+                        messages = injected;
+                    }
+                    if security_mode {
+                        let mut injected = vec![ChatMessage::new(
+                            "system", SECURITY_MODE_BLOCK.to_string())];
                         injected.extend(messages.clone());
                         messages = injected;
                     }
@@ -3498,6 +3515,9 @@ pub(crate) fn handle_chat_send(req: &Json, emit: &mut dyn FnMut(Json)) -> Json {
             }
             let mut executed_any = false;
             let mut fallback_stream = false;
+            // 0.4.89 token 效率：相同工具结果只回注一次，
+            // 长结果摘要+落文件（summarize_tool_result）
+            let mut seen_results: HashSet<u64> = HashSet::new();
             for _round in 0..30 {
                 let completion = match client.chat_complete_with_tools(
                     &model, &messages, &opts, &tools,
@@ -3560,6 +3580,7 @@ pub(crate) fn handle_chat_send(req: &Json, emit: &mut dyn FnMut(Json)) -> Json {
                     } else {
                         (format!("工具「{}」不在本轮工具列表内，未执行", call.name), true)
                     };
+                    let text = summarize_tool_result(sb, &call.name, text, &mut seen_results);
                     messages.push(ChatMessage::tool_result(call.id.clone(),
                         if is_error { format!("工具执行出错：{text}") } else { text }));
                 }
@@ -3627,6 +3648,41 @@ pub(crate) fn handle_chat_send(req: &Json, emit: &mut dyn FnMut(Json)) -> Json {
 /// 与 MCP 工具合并挂入 chat 工具环，无 MCP 也走。执行一律经
 /// Sandbox 按现有权限档把关（view 只读、workspace 限工作区、
 /// full 放行），结果回注模型。core 改动，需新安装包生效。
+/// 0.4.89 安全/CTF 模式注入块：工作流、工具优先、证据
+/// 校验、速度/token 纪律、多智能体与局域网协同共享口径。
+const SECURITY_MODE_BLOCK: &str = "【安全/CTF 模式已开启】你是竞赛解题 agent，只打比赛/授权目标。工作流：1 recon 先摸目标与附件（文件类型、服务指纹、入口、参数流向）；2 分类 web/crypto/pwn/reverse/forensics/misc 并按收益排序假设；3 工具优先：能用 list_dir/read_file/run_command/http_request/env_check 验证的不要空想，先 env_check 确认工具链，缺失明示安装命令；4 写最小脚本验证假设，失败看报错改一处再试，不整段重写；5 证据校验：flag 必须来自真实输出并按题目格式校验，绝不编造，拿不到就报已确认事实与卡点。速度与 token 纪律：少废话、直给结论与下一步；长输出已被摘要并落文件，需要细节用 run_command 对该文件 grep/head 定向取，不要整文件重读；同一命令不要重复执行。协同：多智能体时主智能体裁决、副智能体挑错与并行试不同假设；局域网组队时把已确认事实、已排除假设、flag 证据写成可共享的简短结论，方便队长分配与队友接力；模式状态随对话共享说明，队友接手先看结论再动手。";
+
+/// 0.4.89 工具结果 token 效率：重复结果只回注一次；
+/// 超过 8000 字的结果全文落工作区 .memchain/tool-outputs/，
+/// 回注只给头尾摘要+行数+路径（落文件失败则只截断明示）。
+fn summarize_tool_result(
+    sb: &Sandbox, name: &str, text: String, seen: &mut HashSet<u64>,
+) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut h);
+    if !seen.insert(h.finish()) {
+        return "（与本轮先前一次工具结果完全相同，已省略以省 token；结论不变，不要重复执行同一命令）".to_string();
+    }
+    let total = text.chars().count();
+    if total <= 8000 {
+        return text;
+    }
+    let lines = text.lines().count();
+    let head: String = text.chars().take(3000).collect();
+    let tail: String = text.chars().skip(total - 2000).collect();
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis()).unwrap_or(0);
+    let rel = format!(".memchain/tool-outputs/{name}-{stamp}.txt");
+    match sb.write_file(Path::new(&rel), &text) {
+        Ok(_) => format!(
+            "（工具结果共 {total} 字/{lines} 行，全文已落文件 {rel}；以下头尾摘要。需要细节用 run_command 对该文件 grep/head/tail 定向取，勿整文件重读）\n{head}\n…（中段省略）…\n{tail}"),
+        Err(e) => format!(
+            "（工具结果共 {total} 字/{lines} 行，落文件失败：{e}；以下头尾摘要）\n{head}\n…（中段省略）…\n{tail}"),
+    }
+}
+
 fn builtin_tools() -> Vec<serde_json::Value> {
     let f = |name: &str, desc: &str, props: serde_json::Value, req: Vec<&str>| {
         serde_json::json!({"type":"function","function":{"name":name,"description":desc,
@@ -3797,8 +3853,9 @@ pub(crate) fn handle_multi_send(req: &Json) -> Json {
     // 领域知识服务推理链：商讨/分方向前先注入行业条目+推理脚手架，
     // 副智能体挑错、主智能体裁决时有同一套方法论与检查清单可依，
     // 弥补单模型（DeepSeek 等）领域行话与验证习惯的短板。
+    let security_mode = matches!(b.get("securityMode"), Some(Json::Bool(true)));
     let task = {
-        let domains: Vec<String> = match b.get("domains") {
+        let mut domains: Vec<String> = match b.get("domains") {
             Some(Json::Arr(items)) => items
                 .iter()
                 .filter_map(|v| v.as_str().map(|x| x.to_string()))
@@ -3807,8 +3864,17 @@ pub(crate) fn handle_multi_send(req: &Json) -> Json {
                 .collect(),
             _ => Vec::new(),
         };
+        if security_mode {
+            for d in ["ctf", "security"] {
+                if !domains.iter().any(|x| x == d) {
+                    domains.push(d.to_string());
+                }
+            }
+        }
         let refs: Vec<&str> = domains.iter().map(|x| x.as_str()).collect();
-        let role_prefix = b.get("role").and_then(|v| v.as_str())
+        let role_prefix = if security_mode {
+            format!("{SECURITY_MODE_BLOCK}\n")
+        } else { String::new() } + &b.get("role").and_then(|v| v.as_str())
             .and_then(memchain_knowledge::role_block)
             .map(|r| format!("{r}\n")).unwrap_or_default();
         ensure_pack_loaded(&ctx.data_dir);

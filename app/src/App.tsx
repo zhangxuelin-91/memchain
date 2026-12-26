@@ -1737,6 +1737,8 @@ export default function App() {
             models={s.models}
             modelId={s.modelId}
             effort={s.effort}
+            securityOn={!!(session && s.securitySessions[session.id])}
+            onToggleSecurity={() => { if (session) s.toggleSecurity(session.id); else s.showNotice('先打开或新建一个对话，再开安全/CTF 模式'); }}
             busy={s.busy}
             onStop={s.stopGeneration}
             quotes={quotes}
