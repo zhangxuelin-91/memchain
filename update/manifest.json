@@ -1,8 +1,8 @@
 {
-  "version": "0.4.77",
-  "packageUrl": "package-0.4.77.json",
-  "sha256": "8a1a186b93cd269894472f310821e7e40c0d1c586f6e554d15542a2fb47a43de",
-  "notes": "回退到0.4.72内容，布局塌陷前最近版",
+  "version": "0.4.78",
+  "packageUrl": "package-0.4.78.json",
+  "sha256": "99a6e94a0c02e769f4b8019976fec6eab77fa1a6ef07fde2d4bde15f2ab5d87e",
+  "notes": "三deco合并准备彩色微信双栏多智能体可重复",
   "installer": {
     "version": "0.4.63",
     "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.4.63/MemChain_0.4.63_x64-setup.exe",

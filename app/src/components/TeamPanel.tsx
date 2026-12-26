@@ -4938,44 +4938,39 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
               导航一页一类不堆叠，每类一句说明新手能玩懂 */}
           <nav className="team-deco" aria-label="团队分类导航">
             {([
-              ['home', '房间', '席位 · 准备 · 码', IconTeam],
-              ...(team.role === 'captain'
-                ? [['assign', '分派', '拆任务给队员', IconScope]] as const
-                : []),
-              ['tasks', `任务${collab.tasks.length
-                ? `（${collab.tasks.length}）` : ''}`,
-                '看进度 · 标完成', IconCheck],
-              ['chat', '队伍聊天', '全队打字聊天', IconTeam],
-              ['info', '协作信息', '模型 · 用量 · 状态', IconLayout],
-              ['god', '上帝视角', '看队友对话流程', IconScope],
-              ['friends', '好友', '申请 · 私信 · 邀请', IconStar],
-              ['room', '房间设置', '公告 · 资料 · 镜像', IconLayout],
-              ['flow', '动态', '房间发生了什么', IconCheck],
+              ['home', '房间', `席位 · 准备 ${readyCount}/${memberIds.length + 1} · 码`, IconTeam],
+              ['work', '协作', `任务 ${collab.tasks.length} · 分派 · 视角`, IconScope],
+              ['msg', '消息', `聊天 ${chatMsgs.length} · 好友 · 申请`, IconStar],
             ] as const).map(([cat, label, desc, icon]) => {
-              const isView = cat === 'home' || cat === 'info'
-                || cat === 'god';
-              const on = isView
-                ? teamView === cat && !teamDrawer
-                : teamDrawer === cat;
+              const on = cat === 'home'
+                ? (teamView === 'home' || teamView === 'info') && !teamDrawer
+                : cat === 'work'
+                  ? teamView === 'god' || teamDrawer === 'assign' || teamDrawer === 'tasks'
+                  : teamDrawer === 'chat' || teamDrawer === 'friends';
               return (
-                <button key={cat} className={on ? 'on' : ''}
-                  aria-pressed={on}
+                <button key={cat} className={on ? 'on' : ''} aria-pressed={on}
                   onClick={() => {
-                    if (isView) {
-                      setTeamView(cat as 'home' | 'info' | 'god');
-                      setTeamDrawer(null);
-                    } else {
-                      setTeamDrawer(cat as typeof teamDrawer);
-                    }
+                    if (cat === 'home') { setTeamView('home'); setTeamDrawer(null); }
+                    else if (cat === 'work') setTeamDrawer(team.role === 'captain' ? 'assign' : 'tasks');
+                    else setTeamDrawer('chat');
                   }}>
                   <span className="team-deco-row">
-                    <span className="ic-inline">{icon}</span>
-                    <span>{label}</span>
+                    <span className="ic-inline">{icon}</span><span>{label}</span>
                   </span>
                   <small>{desc}</small>
                 </button>
               );
             })}
+            <div className="team-deco-info">
+              <span>在线 {[CAPTAIN_ID, ...memberIds].filter((id) => id === myId || isOnline(collab.profiles, id, nowTick, clockOffsetMs)).length}/{memberIds.length + 1}</span>
+              <span>任务完成 {collab.tasks.filter((x) => x.status === 'done').length}/{collab.tasks.length}</span>
+              <span>{syncLive ? '实时同步' : '同步重连中'}</span>
+              <button onClick={() => { setTeamView('info'); setTeamDrawer(null); }}>协作信息</button>
+              <button onClick={() => { setTeamView('god'); setTeamDrawer(null); }}>上帝视角</button>
+              <button onClick={() => setTeamDrawer('room')}>房间设置</button>
+              <button onClick={() => setTeamDrawer('flow')}>动态</button>
+              <button onClick={() => setTeamDrawer('friends')}>好友申请/私信</button>
+            </div>
           </nav>
           <div className="team-refactor-main">
         {teamView === 'info' && (<>
@@ -5546,8 +5541,7 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
               </>)}
               {teamDrawer === 'chat' && (<>
         <section className="team-mod">
-        <h2 className="team-mod-t">队伍聊天</h2>
-        <div className="team-chat">
+        <h2 className="team-mod-t">消息</h2><div className="team-wx"><div className="team-wx-list"><button className="on">队伍群聊<small>{chatMsgs.length} 条</small></button><button onClick={() => setTeamDrawer('friends')}>好友私信<small>申请 · 私信</small></button></div><div className="team-wx-main"><div className="team-chat">
           {chatMsgs.length === 0 && (
             <p className="mp-intro">还没有消息，打个招呼开始协同。</p>
           )}
@@ -5588,8 +5582,7 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
             className="btn primary" disabled={!chatText.trim()}
             onClick={() => void sendChat()}
           >发送</button>
-        </div>
-
+        </div></div></div>
         </section>
               </>)}
               {teamDrawer === 'room' && (<>

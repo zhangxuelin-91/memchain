@@ -1720,8 +1720,8 @@ export default function App() {
               const next = !s.multi.enabled;
               if (next) {
                 const slots = s.multi.slots.filter(Boolean);
-                if (!slots.length || new Set(slots).size !== slots.length) {
-                  s.showNotice(!slots.length ? '先到左栏「多智能体协同」给主智能体选模型' : '多智能体有重复模型，先在弹窗里改成不同模型');
+                if (!slots.length) {
+                  s.showNotice('先到左栏「多智能体协同」给主智能体选模型');
                   s.setPanel('multi'); return;
                 }
               }
