@@ -465,7 +465,7 @@ html[data-theme="dark"] #setMask .modal{background:radial-gradient(120% 100% at 
 .set-nav button.on{background:var(--ink);color:var(--on-accent);font-weight:700;
   box-shadow:0 4px 14px rgba(16,16,19,.18)}
 /* 行卡实底：panel2 + 细边，不再半透明叠灰 */
-#setMask .set-row{background:var(--panel2);border:1px solid var(--line);
+#setMask .set-row{background:var(--panel2);border:1px solid transparent;
   box-shadow:none;-webkit-backdrop-filter:blur(16px) saturate(1.95);backdrop-filter:blur(16px) saturate(1.95)}
 #setMask .mp-card,#setMask .provider-card,#setMask .acct-card,
 #setMask .balance-card,#setMask .mp-form,#setMask .mp-mode,
@@ -2385,7 +2385,7 @@ html[data-theme="dark"] .ctxbar .ctx-head{
   background-color:rgba(248,250,252,.42)!important;
   -webkit-backdrop-filter:blur(24px) saturate(1.95);
   backdrop-filter:blur(24px) saturate(1.95);
-  border:1px solid rgba(20,25,34,.10)!important;
+  border:none!important;
   box-shadow:none!important}
 html[data-theme="dark"] .ctxbar,
 html[data-theme="dark"] .composer .box,
@@ -2433,7 +2433,7 @@ html[data-theme="dark"] .plug-tabs{
   background-color:rgba(38,38,38,.40)!important;
   -webkit-backdrop-filter:blur(20px) saturate(1.95);
   backdrop-filter:blur(20px) saturate(1.95);
-  border:1px solid rgba(255,255,255,.12)!important;
+  border:none!important;
   box-shadow:none!important}
 /* SLC 上下文长条柔和模糊（0.4.59 Avery 截图 image-97814a6b：
  * 这一部分加入柔和模糊，轻微看到滚动的部件）。长条本就
@@ -2464,7 +2464,7 @@ html[data-theme="dark"] .toast{
   background-color:rgba(44,44,44,.40)!important;
   -webkit-backdrop-filter:blur(32px) saturate(2.1);
   backdrop-filter:blur(32px) saturate(2.1);
-  border:1px solid rgba(255,255,255,.12)!important;border-radius:22px;
+  border:none!important;border-radius:22px;
   box-shadow:none!important}
 /* 弱玻璃：贴边结构面（顶栏/侧栏/页头）更不透明，
  * 同高斯高饱和+描边发光+聚光（0.4.48 Avery 全覆盖）。 */
@@ -2473,7 +2473,7 @@ header,#right,.rail-bar,.left-panel,.plug-head,.team-page-head{
   background-color:rgba(248,250,252,.46)!important;
   -webkit-backdrop-filter:blur(20px) saturate(1.95);
   backdrop-filter:blur(20px) saturate(1.95);
-  border:1px solid rgba(20,25,34,.10)!important;
+  border:none!important;
   box-shadow:none!important}
 html[data-theme="dark"] header,html[data-theme="dark"] #right,
 html[data-theme="dark"] .rail-bar,html[data-theme="dark"] .left-panel,
@@ -2482,7 +2482,7 @@ html[data-theme="dark"] .plug-head,html[data-theme="dark"] .team-page-head{
   background-color:rgba(48,48,48,.42)!important;
   -webkit-backdrop-filter:blur(20px) saturate(1.95);
   backdrop-filter:blur(20px) saturate(1.95);
-  border:1px solid rgba(255,255,255,.12)!important;
+  border:none!important;
   box-shadow:none!important}
 /* 内容层（0.4.48 Avery：很多地方没加，全覆盖）：卡片/行/
  * 气泡/控件同高斯半透高饱和+描边发光+聚光。 */
@@ -2501,7 +2501,7 @@ html[data-theme="dark"] .plug-head,html[data-theme="dark"] .team-page-head{
   background-color:rgba(248,250,252,.30)!important;
   -webkit-backdrop-filter:blur(16px) saturate(1.95);
   backdrop-filter:blur(16px) saturate(1.95);
-  border:1px solid rgba(20,25,34,.10)!important;
+  border:none!important;
   box-shadow:none!important}
 html[data-theme="dark"] .mc-card,html[data-theme="dark"] .plug-nav button,html[data-theme="dark"] .plug-status,html[data-theme="dark"] .plug-exp,html[data-theme="dark"] .scope .row,html[data-theme="dark"] .rail-btn,html[data-theme="dark"] .set-nav button,
 html[data-theme="dark"] .role-card,
@@ -2561,7 +2561,7 @@ html[data-theme="dark"] .team-discover,html[data-theme="dark"] .team-invite,html
   background-color:rgba(64,64,64,.26)!important;
   -webkit-backdrop-filter:blur(20px) saturate(1.95);
   backdrop-filter:blur(20px) saturate(1.95);
-  border:1px solid rgba(255,255,255,.12)!important;
+  border:none!important;
   box-shadow:none!important}
 /* 嵌套玻璃去叠透（0.4.52 Avery 截图：TAG 卡/插件菜单/多智能体
  * 弹窗很多组件没半透高斯）。病根：弹窗/菜单本体已是一层高斯
@@ -2581,7 +2581,7 @@ html[data-theme="dark"] .team-discover,html[data-theme="dark"] .team-invite,html
   background-image:none!important;
   background-color:rgba(255,255,255,.30)!important;
   -webkit-backdrop-filter:none!important;backdrop-filter:none!important;
-  border:1px solid rgba(20,25,34,.10)!important;box-shadow:none!important}
+  border:none!important;box-shadow:none!important}
 html[data-theme="dark"] .modal :is(.multi-agent,.multi-node,.set-row,
 .mp-card,.pill,.btn-line,.mc-select,.multi-summary span,
 .multi-presets button,.empty),
@@ -2605,14 +2605,17 @@ html[data-theme="dark"] .team-assign-menu button,html[data-theme="dark"] .compos
   background-image:none!important;
   background-color:rgba(255,255,255,.055)!important;
   -webkit-backdrop-filter:none!important;backdrop-filter:none!important;
-  border:1px solid rgba(255,255,255,.12)!important;box-shadow:none!important}
-.ctxmenu button,.ava-menu button,.dsh-menu button,.at-menu button,
-.deliver-menu button,.plug-add-menu button,.perm-menu button,
-.mc-select-menu .mc-opt,.model-pop button,.team-ctx-menu button,
-.team-assign-menu button,.team-god-winbtns button,
-.team-god-layouts button,.team-god-sesslist button{
+  border:none!important;box-shadow:none!important}
+/* 0.4.65 菜单行无胶囊面：html[data-theme] 提特异性压过暗色嵌套 tint */
+html[data-theme] .ctxmenu button,html[data-theme] .ava-menu button,
+html[data-theme] .dsh-menu button,html[data-theme] .at-menu button,
+html[data-theme] .deliver-menu button,html[data-theme] .plug-add-menu button,
+html[data-theme] .perm-menu button,html[data-theme] .mc-select-menu .mc-opt,
+html[data-theme] .model-pop button,html[data-theme] .team-ctx-menu button,
+html[data-theme] .team-assign-menu button,html[data-theme] .team-god-winbtns button,
+html[data-theme] .team-god-layouts button,html[data-theme] .team-god-sesslist button{
   background-color:transparent!important;
-  border-color:transparent!important}
+  border:none!important;box-shadow:none!important}
 .ctxmenu button:hover,.ava-menu button:hover,.dsh-menu button:hover,
 .at-menu button:hover,.deliver-menu button:hover,
 .plug-add-menu button:hover,.perm-menu button:hover,
@@ -2681,7 +2684,7 @@ html[data-theme="dark"] .team-deco button.on{
   background-color:rgba(248,250,252,.42)!important;
   -webkit-backdrop-filter:blur(32px) saturate(2.1);
   backdrop-filter:blur(32px) saturate(2.1);
-  border:1px solid rgba(20,25,34,.10)!important;border-radius:22px;
+  border:none!important;border-radius:22px;
   box-shadow:none!important}
 /* 容器不做玻璃（0.4.51 Avery：界面不统一、右下没液态感）：
  * 病根是容器+卡片+控件三层半透叠加（右栏 .60×语义 .42、
@@ -2710,9 +2713,9 @@ html[data-theme] :is(#right,.plug-page-wrap,.team-page-wrap,.plug-sec,.team-sec,
   backdrop-filter:none!important;
   background-color:rgba(127,140,160,.14)!important}
 .mask,.mc-dlg,.drawer-mask,.team-overlay{
-  background-color:rgba(10,14,22,.38)!important;
-  -webkit-backdrop-filter:blur(14px) saturate(1.9);
-  backdrop-filter:blur(14px) saturate(1.9)}
+  background-color:rgba(10,14,22,.20)!important;
+  -webkit-backdrop-filter:blur(10px) saturate(1.35);
+  backdrop-filter:blur(10px) saturate(1.35)}
 /* 选中态系统 + 柔光吸附（0.4.54 Avery 截图 image-b118b6dd：
  * 选中背景与高斯模糊不统一、很多界面冲突；开关/按钮按大肥鱼
  * 与济职社区的吸附+柔光梦幻动效，但别糊成一团）。
@@ -2723,10 +2726,10 @@ html[data-theme] :is(#right,.plug-page-wrap,.team-page-wrap,.plug-sec,.team-sec,
   background-color:transparent!important;border-color:transparent!important}
 .model-pop .mp-seg-btn:not(.sel){
   background-color:rgba(255,255,255,.22)!important;
-  border:1px solid rgba(20,25,34,.08)!important;box-shadow:none!important}
+  border:none!important;box-shadow:none!important}
 html[data-theme="dark"] .model-pop .mp-seg-btn:not(.sel){
   background-color:rgba(255,255,255,.045)!important;
-  border-color:rgba(255,255,255,.10)!important}
+  border-color:transparent!important}
 .model-pop .mp-opt.sel,.model-pop .mp-seg-btn.sel,
 .perm-menu .dsh-row.sel,.mc-select-menu .mc-opt.sel,
 .tabs button.sel,#rightTabs button.sel,.team-tabs button.on,
@@ -2741,7 +2744,7 @@ html[data-theme="dark"] .model-pop .mp-seg-btn:not(.sel){
     linear-gradient(180deg,rgba(125,180,255,.20),rgba(10,132,255,.14))!important;
   background-color:rgba(10,132,255,.16)!important;
   color:var(--ink)!important;
-  border:1px solid rgba(10,132,255,.40)!important;
+  border:1px solid transparent!important;
   box-shadow:inset 0 1px 0 rgba(255,255,255,.65),
     0 6px 18px rgba(0,0,0,.14)!important}
 html[data-theme="dark"] .model-pop .mp-opt.sel,
@@ -2976,7 +2979,7 @@ html[data-theme="dark"] .plug-add-menu button:hover,html[data-theme="dark"] .mc-
   box-shadow:0 18px 44px rgba(0,0,0,.22)!important}
 html[data-theme="dark"] .ts-drop-portal{
   background-color:rgba(22,22,22,.62)!important;
-  border-color:rgba(255,255,255,.10)!important;
+  border-color:transparent!important;
   box-shadow:0 18px 44px rgba(0,0,0,.45)!important}
 html[data-theme="dark"] .top-search .ts-bar{
   background-color:rgba(22,22,22,.55)!important;
@@ -2992,12 +2995,12 @@ html[data-theme="dark"] .ts-drop-portal .ts-foot{
   background-image:none!important;
   background-color:rgba(255,255,255,.32)!important;
   -webkit-backdrop-filter:none!important;backdrop-filter:none!important;
-  border:1px solid rgba(20,25,34,.10)!important;box-shadow:none!important}
+  border:none!important;box-shadow:none!important}
 html[data-theme="dark"] .ts-drop-portal .ts-chip:not(.on),
 html[data-theme="dark"] .ts-drop-portal .ts-hit,
 html[data-theme="dark"] .ts-drop-portal .ts-id{
   background-color:rgba(255,255,255,.05)!important;
-  border-color:rgba(255,255,255,.10)!important}
+  border-color:transparent!important}
 /* 选中哑光灰面+蓝描边光，不再蓝填充泛蓝；吸附光蓝色保留 */
 .ts-drop-portal .ts-chip.on{
   background-image:none!important;
@@ -3081,7 +3084,7 @@ header,.ctxbar,.composer .box,.composer-box,#right,#rightTabs,
   background-color:rgba(248,250,252,.34)!important;
   -webkit-backdrop-filter:blur(36px) saturate(2.1);
   backdrop-filter:blur(36px) saturate(2.1);
-  border:1px solid rgba(20,25,34,.10)!important;
+  border:none!important;
   box-shadow:none!important}
 html[data-theme="dark"] #tabMemory .graph-composer,
 html[data-theme="dark"] .side-page .graph-composer,
@@ -3090,7 +3093,7 @@ html[data-theme="dark"] .graph-composer{
   background-color:rgba(38,38,38,.30)!important;
   -webkit-backdrop-filter:blur(36px) saturate(2.1);
   backdrop-filter:blur(36px) saturate(2.1);
-  border:1px solid rgba(255,255,255,.12)!important;
+  border:none!important;
   box-shadow:none!important}
 .graph-composer .gc-label{font-size:11.5px;font-weight:650;
   letter-spacing:0;color:var(--muted);line-height:1.45}

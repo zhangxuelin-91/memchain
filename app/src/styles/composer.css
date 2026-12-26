@@ -5,8 +5,8 @@
 
 /* 输入区 */
 .composer{padding:6px clamp(14px,2.2vw,28px) 10px;margin-top:auto}
-.composer .box{width:100%;max-width:none;margin:0 auto;background:var(--panel);border:1.5px solid var(--line2);border-radius:18px;box-shadow:var(--shadow);padding:10px 14px 8px;transition:border-color .2s}
-.composer .box:focus-within{border-color:var(--ink)}
+.composer .box{width:100%;max-width:none;margin:0 auto;background:var(--panel);border:1px solid transparent;border-radius:18px;box-shadow:var(--shadow);padding:10px 14px 8px;transition:border-color .2s}
+.composer .box:focus-within{box-shadow:0 0 0 3px rgba(47,123,255,.22),var(--shadow)}
 .composer textarea{width:100%;border:none;outline:none;resize:none;background:none;color:var(--ink);font:inherit;font-size:15px;line-height:1.45;max-height:144px}
 .send{margin-left:auto;width:40px;height:40px;border-radius:50%;background:var(--accent);color:var(--on-accent);display:grid;place-items:center;font-size:17px;transition:.2s;flex:none}
 .send:hover{transform:scale(1.07)}
@@ -14,19 +14,19 @@
 .goalbar{width:100%;max-width:none;margin:0 auto 10px;display:flex;align-items:center;gap:10px;padding:10px 14px;border:1px dashed var(--line2);border-radius:14px;font-size:13px;color:var(--ink2);background:var(--panel)}
 .goalbar b{color:var(--ink)}
 .goalbar button{margin-left:auto;font-size:12.5px;font-weight:700;padding:6px 12px;border:1px solid var(--line);border-radius:99px;background:var(--panel2)}
-.slash{width:100%;max-width:none;margin:0 auto 8px;background:var(--panel);border:1.5px solid var(--line2);border-radius:16px;box-shadow:var(--shadow);overflow:hidden;display:none}
+.slash{width:100%;max-width:none;margin:0 auto 8px;background:var(--panel);border:1px solid transparent;border-radius:16px;box-shadow:var(--shadow);overflow:hidden;display:none}
 .slash.show{display:block}
 .slash button{display:flex;width:100%;align-items:center;gap:12px;padding:12px 16px;text-align:left;font-size:13.5px;transition:.15s}
 .slash button:hover,.slash button.sel{background:var(--hover)}
 .slash code{font-family:ui-monospace,Consolas,monospace;font-weight:700;font-size:13px;min-width:96px}
 .slash span{color:var(--muted);font-size:12.5px}
 .hint-item,.log-item{border:1px solid var(--line);border-radius:13px;background:var(--panel);padding:12px 14px;margin-bottom:10px;font-size:13px}
-#approvalBar{display:none;border:1.5px solid var(--ink);border-radius:18px;padding:16px;margin:0 auto 12px;width:100%;max-width:none;background:var(--panel);box-shadow:var(--shadow)}
+#approvalBar{display:none;border:1px solid transparent;border-radius:18px;padding:16px;margin:0 auto 12px;width:100%;max-width:none;background:var(--panel);box-shadow:var(--shadow)}
 #approvalBar.show{display:block;animation:rise .25s}
 #approvalBar h4{font-size:14px;font-weight:850}
 #approvalBar p{font-size:13px;color:var(--muted);margin:7px 0 13px;line-height:1.7}
 .appr-btns{display:flex;gap:9px;flex-wrap:wrap}
-.appr-btns button{padding:10px 17px;border-radius:11px;font-weight:750;font-size:13px;border:1.5px solid var(--line)}
+.appr-btns button{padding:10px 17px;border-radius:11px;font-weight:750;font-size:13px;border:1px solid transparent}
 .appr-btns .allow{background:linear-gradient(180deg,rgba(94,162,255,.88),rgba(10,132,255,.82))!important;color:#fff!important;border-color:rgba(125,180,255,.55)!important}
 @media (max-width:720px){
   #stream,.composer,.ctxbar{padding-left:14px;padding-right:14px}
@@ -34,10 +34,10 @@
 #planBtn,#skillBtn,#goalBtn{display:none!important}
 #goalBar{display:flex;opacity:.75}
 #goalBar.has-goal{opacity:1}
-.perm-sel{padding:7px 10px;border:1.5px solid var(--line);border-radius:99px;background:var(--panel);color:var(--ink);font:inherit;font-size:12.5px;font-weight:650;cursor:pointer}
+.perm-sel{padding:7px 10px;border:1px solid transparent;border-radius:99px;background:var(--panel);color:var(--ink);font:inherit;font-size:12.5px;font-weight:650;cursor:pointer}
 /* v21: 对话框只留附件/权限/模型下拉；DSH 式模型配置页 */
 #memToggle,#mcpBtn,#modelPill{display:none!important}
-.model-sel{padding:7px 10px;border:1.5px solid var(--line);border-radius:99px;background:var(--panel);color:var(--ink);font:inherit;font-size:12.5px;font-weight:650;cursor:pointer;max-width:190px}
+.model-sel{padding:7px 10px;border:1px solid transparent;border-radius:99px;background:var(--panel);color:var(--ink);font:inherit;font-size:12.5px;font-weight:650;cursor:pointer;max-width:190px}
 /* v23: 模型选择弹层（左模型 右推理强度）+ 拉取模型 */
 #modelSel,#effortSel{display:none!important}
 .model-pop{position:fixed;z-index:120;background:var(--panel);border:1px solid var(--line);border-radius:16px;box-shadow:0 18px 50px rgba(0,0,0,.22);display:flex;overflow:hidden}
@@ -55,7 +55,7 @@
 .model-btn{padding:7px 12px;border:none;border-radius:99px;background:transparent;font-size:13.5px;font-weight:600;cursor:pointer;max-width:210px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .model-btn:hover{background:var(--hover)}
 /* v37: 权限菜单往上弹 */
-.perm-menu{position:fixed;z-index:140;width:260px;background:var(--panel);border:1px solid var(--line);border-radius:16px;box-shadow:0 18px 50px rgba(0,0,0,.22);padding:8px}
+.perm-menu{position:fixed;z-index:140;width:260px;background:var(--panel);border:none;border-radius:16px;box-shadow:0 18px 50px rgba(0,0,0,.22);padding:8px}
 .perm-menu .dsh-row{width:100%;text-align:left}
 .perm-menu .dsh-row.sel{background:var(--hover)}
 .perm-menu small{display:block;color:var(--muted);font-size:11.5px;margin-top:2px}
@@ -115,7 +115,7 @@
 @media (prefers-reduced-motion:reduce){.model-pop.mp-rows{animation:none}}
 .mp-sec{font-size:11.5px;font-weight:600;color:var(--muted);letter-spacing:.04em;padding:8px 10px 4px}
 .mp-list{display:flex;flex-direction:column;max-height:264px;overflow-y:auto}
-.mp-opt{display:flex;align-items:center;gap:10px;width:100%;text-align:left;padding:9px 10px;border-radius:10px;background:transparent;border:0;cursor:pointer;color:var(--ink);transition:background .12s}
+.mp-opt{display:flex;align-items:center;gap:10px;width:100%;text-align:left;padding:11px 12px;margin:2px 0;border-radius:12px;background:transparent;border:0;cursor:pointer;color:var(--ink);transition:background .12s}
 .mp-opt:hover{background:var(--chip)}
 .mp-opt.sel{background:var(--chip)}
 .mp-opt-main{flex:1;min-width:0;display:flex;flex-direction:column;gap:1px}
@@ -133,7 +133,8 @@
 /* 0.4.64 推理等级五档滑杆（Codex/ChatGPT 刻度滑杆口径）：
  * 珍珠轨道+冰蓝填充（与选中蓝 tint 同源，白天不消失不刺眼）
  * +五刻度圆点+白滑块蓝环；夜色填充银白。去斜纹杂质。 */
-.effort-wrap{margin:2px 2px 4px;padding:8px 12px 4px;border-radius:14px}
+/* 0.4.65 Avery 图1：推理等级盒去边框，标签/滑杆融入模型浮层面 */
+.effort-wrap{margin:2px 2px 4px;padding:8px 12px 4px;border:none;background:transparent}
 .effort-slider{position:relative;height:30px;cursor:pointer;outline:none;
   touch-action:none;border-radius:10px}
 .effort-slider:focus-visible{box-shadow:0 0 0 2px rgba(47,123,255,.55)}

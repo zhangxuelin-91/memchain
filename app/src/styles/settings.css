@@ -18,15 +18,15 @@
 .set-main h3{font-size:16px;font-weight:850;margin-bottom:4px}
 .set-main .desc{font-size:12.5px;color:var(--muted);line-height:1.7;margin-bottom:18px}
 .set-group{font-size:11px;font-weight:850;letter-spacing:1.5px;color:var(--muted);margin:22px 0 8px}
-.set-row{display:flex;align-items:center;gap:16px;padding:14px 2px;border-bottom:1px solid var(--line);font-size:14px}
+.set-row{display:flex;align-items:center;gap:16px;padding:14px 2px;border-bottom:1px solid transparent;font-size:14px}
 .set-row .info{flex:1;min-width:0}
 .set-row b{font-weight:650;font-size:13.5px}
 .set-row p{font-size:12px;color:var(--muted);margin-top:3px;line-height:1.6}
-.set-row select,.set-row input[type=number],.set-row input[type=text],.set-row input[type=password]{padding:10px 12px;border:1.5px solid var(--line);border-radius:11px;background:var(--panel2);color:var(--ink);font:inherit;font-size:13px;outline:none;max-width:220px}
-.provider-card{border:1px solid var(--line);border-radius:16px;padding:16px;margin-bottom:12px;background:var(--panel)}
+.set-row select,.set-row input[type=number],.set-row input[type=text],.set-row input[type=password]{padding:10px 12px;border:1px solid transparent;border-radius:11px;background:var(--panel2);color:var(--ink);font:inherit;font-size:13px;outline:none;max-width:220px}
+.provider-card{border:1px solid transparent;border-radius:16px;padding:16px;margin-bottom:12px;background:var(--panel)}
 .preset-grid{display:grid;grid-template-columns:1fr 1fr;gap:11px}
-.preset-card{border:1.5px solid var(--line);border-radius:16px;padding:16px;cursor:pointer;transition:.15s}
-.preset-card.on{border-color:var(--ink);box-shadow:0 4px 16px rgba(0,0,0,.08)}
+.preset-card{border:1px solid transparent;border-radius:16px;padding:16px;cursor:pointer;transition:.15s}
+.preset-card.on{border-color:transparent;box-shadow:0 4px 16px rgba(0,0,0,.08)}
 .preset-card b{font-size:14px}
 .preset-card p{font-size:12px;color:var(--muted);margin-top:6px;line-height:1.65}
 @media (max-width:720px){
@@ -35,18 +35,19 @@
 .set-topbar .sp{flex:1}
 .cfg-btn:hover{border-color:var(--ink)}
 .set-close:hover{background:var(--hover)}
-.balance-card{border:1px solid var(--line);border-radius:18px;padding:20px;background:var(--panel)}
+.balance-card{border:1px solid transparent;border-radius:18px;padding:20px;background:var(--panel)}
 .balance-row{display:flex;align-items:center;justify-content:space-between;padding-bottom:16px;border-bottom:1px solid var(--line)}
 .balance-row b{font-size:14px}
 .balance-foot{display:flex;align-items:center;gap:11px;padding-top:16px}
 .balance-foot .more{flex:1;color:var(--muted);font-size:13px}
 /* 设置弹窗严格按 DSH 原生截图 */
 #setMask{padding:14px}
+body.mc-tauri #setMask{padding-top:48px}
 .set-topbar{display:flex;align-items:center;gap:8px;margin-bottom:14px;justify-content:flex-end}
-.cfg-btn{padding:7px 13px;border:1px solid var(--line);border-radius:8px;font-size:12.5px;font-weight:500;background:var(--panel);color:var(--ink2)}
+.cfg-btn{padding:7px 13px;border:1px solid transparent;border-radius:8px;font-size:12.5px;font-weight:500;background:var(--panel);color:var(--ink2)}
 .set-close{width:30px;height:30px;border-radius:8px;font-size:15px;color:var(--muted)}
-.acct-card,.balance-card{border:1px solid var(--line);border-radius:14px;padding:18px 20px;background:var(--panel)}
-.acct-card{border:1px solid var(--line);border-radius:18px;padding:20px;display:flex;align-items:center;gap:15px;margin-bottom:14px;background:var(--panel)}
+.acct-card,.balance-card{border:1px solid transparent;border-radius:14px;padding:18px 20px;background:var(--panel)}
+.acct-card{border:1px solid transparent;border-radius:18px;padding:20px;display:flex;align-items:center;gap:15px;margin-bottom:14px;background:var(--panel)}
 .acct-ava{width:42px;height:42px;border-radius:50%;background:var(--ink);color:var(--on-accent);display:flex;align-items:center;justify-content:center;font-weight:850;font-size:15px;flex:none}
 .balance-num{font-size:19px;font-weight:700}
 .provider-card,.preset-card{border-radius:14px}

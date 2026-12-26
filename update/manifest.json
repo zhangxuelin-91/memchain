@@ -1,8 +1,8 @@
 {
-  "version": "0.4.64",
-  "packageUrl": "package-0.4.64.json",
-  "sha256": "e2fafef74be9ef6b53d4a5ef231d9f341d31272660ec76f67372cba2d12e6cd7",
-  "notes": "白闪杂质修复/左侧光束右往左/昼色冰蓝/Ctrl选字/取消家族/推理五档/知识库扩容",
+  "version": "0.4.65",
+  "packageUrl": "package-0.4.65.json",
+  "sha256": "54b01ba367ed76a09c05d97500ee7847e275bc049d6e08405c8986843e4250b6",
+  "notes": "去边框/抽屉避圆点/菜单行呼吸",
   "installer": {
     "version": "0.4.63",
     "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.4.63/MemChain_0.4.63_x64-setup.exe",

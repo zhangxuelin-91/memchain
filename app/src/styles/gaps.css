@@ -130,7 +130,7 @@
 
 /* ---------- 切默认补齐：头像菜单/共享面板/图标内联 ---------- */
 .ava-menu button{display:flex;align-items:center;gap:9px;width:100%;
-  padding:9px 12px;border:none;background:none;border-radius:10px;
+  padding:11px 12px;margin:2px 0;border:none;background:none;border-radius:12px;
   font:inherit;font-size:13.5px;font-weight:550;color:var(--ink);
   text-align:left;cursor:pointer}
 .ava-menu button:hover{background:var(--hover)}
@@ -320,7 +320,7 @@ div.traj-row:hover{border-color:var(--line)}
 .deliver-open-arrow{width:30px;border-left:1px solid var(--line)}
 .deliver-open-main:hover,.deliver-open-arrow:hover{background:var(--chip)}
 .deliver-menu{position:absolute;right:0;top:calc(100% + 6px);z-index:60;min-width:168px;display:flex;flex-direction:column;border:1px solid var(--line);border-radius:12px;background:var(--panel);box-shadow:var(--shadow);padding:6px}
-.deliver-menu button{border:none;background:none;text-align:left;font-size:13px;color:var(--ink);padding:9px 10px;border-radius:8px;cursor:pointer}
+.deliver-menu button{border:none;background:none;text-align:left;font-size:13px;color:var(--ink);padding:11px 12px;margin:2px 0;border-radius:12px;cursor:pointer}
 .deliver-menu button:hover{background:var(--chip)}
 .deliver-viewer{position:fixed;inset:4% 6%;z-index:200;border:1px solid var(--line);border-radius:18px;background:var(--panel);box-shadow:var(--shadow);display:flex;flex-direction:column;padding:14px;overflow:auto}
 .deliver-viewer-bar{display:flex;align-items:center;gap:10px;margin-bottom:12px}

@@ -52,7 +52,7 @@ html[data-theme="dark"] .track .l3{background:repeating-linear-gradient(45deg,#3
 .team-hero p{font-size:12.5px;color:var(--muted);margin-top:6px;line-height:1.7}
 .tool-card{border:1px solid var(--line);border-radius:13px;padding:12px 14px;margin-top:10px;background:var(--panel2);font-size:12.5px}
 .tool-card summary{cursor:pointer;font-weight:700}
-.plan-card{border:1.5px solid var(--ink);border-radius:16px;padding:16px;background:var(--panel)}
+.plan-card{border:1px solid transparent;border-radius:16px;padding:16px;background:var(--panel)}
 .plan-card ol{margin:11px 0 11px 19px;font-size:13px;line-height:2}
 @media (max-width:720px){
   .msg .body,.memref{padding-left:0}
@@ -173,7 +173,7 @@ html[data-theme="dark"] .track .l3{background:repeating-linear-gradient(45deg,#3
 .msg.user.multi-mode{padding-left:0;padding-right:34px}
 .msg-check{position:absolute;left:2px;top:14px;width:22px;height:22px;
   display:grid;place-items:center;border-radius:50%;font-size:13px;
-  font-weight:900;color:#fff;border:1.5px solid var(--line2);
+  font-weight:900;color:#fff;border:1px solid transparent;
   background:color-mix(in srgb,var(--panel) 70%,transparent);
   -webkit-backdrop-filter:blur(16px);backdrop-filter:blur(16px)}
 .msg.user .msg-check{left:auto;right:2px}
@@ -203,7 +203,7 @@ html[data-theme="dark"] .track .l3{background:repeating-linear-gradient(45deg,#3
 .multi-bar button:disabled{opacity:.42;cursor:default}
 .msg-edit-card{width:min(640px,92vw)}
 .msg-edit-card textarea{width:100%;box-sizing:border-box;resize:vertical;
-  padding:12px 14px;border:1.5px solid var(--line);border-radius:13px;
+  padding:12px 14px;border:1px solid transparent;border-radius:13px;
   background:var(--panel2);color:var(--ink);font:inherit;
   font-size:13.5px;line-height:1.7;outline:none}
 .msg-edit-card textarea:focus{border-color:#2f7bff;
