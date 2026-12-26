@@ -68,6 +68,10 @@ button:disabled{opacity:.55;cursor:not-allowed}
  * 只有中间主列独立滚动；大厅/离线仍整页滚。 */
 .team-page-wrap:has(>.team-inroom){overflow:hidden;
   display:flex;flex-direction:column}
+/* 0.4.75 紧急：团队页常驻挂载靠 hidden 隐藏，上面 display:flex
+ * 覆盖了 UA 的 [hidden] display:none，房内切回主页时团队页仍
+ * 占 grid 2/-1 把中间栏挤到第二行整页塌陷。hidden 必须赢。 */
+.team-page-wrap[hidden]{display:none!important}
 .team-inroom{display:flex;flex-direction:column;flex:1;min-height:0}
 .team-inroom>.team-page-head,.team-inroom>.team-announce,
 .team-inroom>.form-err,.team-inroom>.team-invites{flex:none}
