@@ -1,0 +1,27 @@
+name: tmp-sync
+on: workflow_dispatch
+permissions:
+  contents: write
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+      - name: Unzip and sync to root
+        run: |
+          set -e
+          unzip -q memchain-repo-0.5.5.zip -d /tmp/unz
+          ls -la /tmp/unz
+          test -d /tmp/unz/memchain
+          rsync -a --delete --exclude '.git' --exclude 'memchain-repo-0.5.5.zip' --exclude '.github/workflows/tmp-sync.yml' /tmp/unz/memchain/ ./
+          rm -f memchain-repo-0.5.5.zip .github/workflows/tmp-sync.yml
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git status --short | head -n 200
+          git diff --cached --stat | tail -n 50
+          git commit -m "0.5.5 超级Cairn合并"
+          git push origin main
