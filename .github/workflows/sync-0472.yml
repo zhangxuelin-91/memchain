@@ -1,0 +1,54 @@
+name: sync-0472
+on:
+  push:
+    branches: [tmp-0.4.72]
+    paths: ['.github/workflows/sync-0472.yml']
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+      - name: Guard remote version
+        run: |
+          python3 - <<'PY'
+          import json,sys
+          m=json.load(open('update/manifest.json'))
+          print('remote main manifest',m.get('version'),m.get('installer'))
+          v=tuple(int(x) for x in m['version'].split('.'))
+          if v>(0,4,72):
+              print('REMOTE HIGHER THAN 0.4.72, ABORT NO DOWNGRADE'); sys.exit(1)
+          PY
+      - name: Unzip and sync root
+        run: |
+          git fetch origin tmp-0.4.72
+          git checkout origin/tmp-0.4.72 -- memchain-repo.zip
+          rm -rf /tmp/unz && mkdir -p /tmp/unz
+          unzip -q memchain-repo.zip -d /tmp/unz
+          ls /tmp/unz
+          test -f /tmp/unz/memchain/update/manifest.json
+          python3 - <<'PY'
+          import json
+          m=json.load(open('/tmp/unz/memchain/update/manifest.json'))
+          print('zip manifest',m)
+          assert m['version']=='0.4.72', m
+          assert m['installer']['version']=='0.4.63', m
+          assert 'memchain-hot-0.4.72.zip' in m['packageUrl'], m
+          PY
+          rm -f memchain-repo.zip
+          rsync -a --delete --exclude '.git/' --exclude 'memchain-repo.zip' --exclude '.github/workflows/sync-0472.yml' /tmp/unz/memchain/ ./
+          rm -f memchain-repo.zip .github/workflows/sync-0472.yml
+          git status --short
+      - name: Commit and push main
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -A
+          if git diff --cached --quiet; then echo 'no changes'; exit 0; fi
+          git commit -m '0.4.72 弹窗发光分配层级树'
+          git push origin main
