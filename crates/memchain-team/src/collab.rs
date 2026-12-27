@@ -211,6 +211,11 @@ pub struct Profile {
     /// 本机可用模型 slot 列表（profile 上报，供队长为
     /// 队友选模型；旧版队员缺席为空，队长端明说不猜）。
     pub available_models: Vec<String>,
+    /// 本机局域网地址（profile 自报，超级/中转申请直发；
+    /// 只认私网，旧版缺席为空）
+    pub lan_url: String,
+    /// UDP 发现身份 id（profile 自报，旧版缺席为空）
+    pub peer_id: String,
     /// 对方软件版本（profile 自报，跨版本提示用；旧版缺席为空）
     pub version: String,
     /// 正在生成（usage.busy，队长看谁在跑模型）
@@ -447,6 +452,39 @@ fn parse_available_models(p: &Value) -> Vec<String> {
     out
 }
 
+/// profile.lanUrl 清洗（前端 sanitizeProfileLanUrl 同口径）：
+/// 只认私网/回环 IPv4 http(s) 地址，公网/畸形回空。
+fn parse_profile_lan_url(p: &Value) -> String {
+    let raw = pstr(p, "lanUrl");
+    let rest = raw.strip_prefix("http://")
+        .or_else(|| raw.strip_prefix("https://"));
+    let Some(rest) = rest else { return String::new() };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((h, pt)) => (h, pt),
+        None => (authority, "17890"),
+    };
+    if port.parse::<u32>().map(|v| v == 0 || v > 65535).unwrap_or(true) {
+        return String::new();
+    }
+    let parts: Vec<&str> = host.split('.').collect();
+    if parts.len() != 4 { return String::new(); }
+    let mut nums = [0u32; 4];
+    for (i, part) in parts.iter().enumerate() {
+        match part.parse::<u32>() {
+            Ok(v) if v <= 255 && part.len() <= 3 => nums[i] = v,
+            _ => return String::new(),
+        }
+    }
+    let (a, b) = (nums[0], nums[1]);
+    let priv_net = a == 10 || a == 127
+        || (a == 172 && (16..=31).contains(&b))
+        || (a == 192 && b == 168)
+        || (a == 169 && b == 254)
+        || (a == 100 && (64..=127).contains(&b));
+    if priv_net { raw } else { String::new() }
+}
+
 /// 接管/改派同意门控（归约层真值，前端 teamCollab
 /// takeoverGateReason 同口径）：任务原指派人为空/队长本人/
 /// 与目标相同则无人被抢，直接放行；否则须原指派人已同意
@@ -582,6 +620,10 @@ pub fn reduce_events(events: &[CollabEvent]) -> CollabState {
                                     available_models: parse_available_models(
                                         &ev.payload,
                                     ),
+                                    lan_url: parse_profile_lan_url(
+                                        &ev.payload),
+                                    peer_id: pstr(&ev.payload, "peerId")
+                                        .chars().take(128).collect(),
                                     version: crate::sanitize_version(
                                         &pstr(&ev.payload, "version")),
                                     busy: ev.payload.get("usage")
@@ -641,6 +683,23 @@ pub fn reduce_events(events: &[CollabEvent]) -> CollabState {
                         model: pstr(p, "model"),
                         multi_models: multi,
                         available_models: available,
+                        lan_url: {
+                            let u = parse_profile_lan_url(p);
+                            if u.is_empty() {
+                                st.profiles.get(member)
+                                    .map(|old| old.lan_url.clone())
+                                    .unwrap_or_default()
+                            } else { u }
+                        },
+                        peer_id: {
+                            let id: String = pstr(p, "peerId")
+                                .chars().take(128).collect();
+                            if id.is_empty() {
+                                st.profiles.get(member)
+                                    .map(|old| old.peer_id.clone())
+                                    .unwrap_or_default()
+                            } else { id }
+                        },
                         version: crate::sanitize_version(&pstr(p, "version")),
                         busy: p.get("usage")
                             .and_then(|u| u.get("busy"))

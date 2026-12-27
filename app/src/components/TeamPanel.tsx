@@ -444,8 +444,11 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
       lanBusyRef.current = false;
     }
   };
-  // 队长（含建房前预览）才需要本机地址；成员填的是队长的，不检测
-  const needLan = !s.team || s.team.role === 'captain';
+  // 全员检测本机地址：成员心跳要上报 lanUrl 供队长直发
+  // 超级/中转申请，同意超级时也要 memberUrl。旧口径成员
+  // 不检测，重启后以成员身份进房 lan 永远 loading，
+  // 申请靠 UDP 昵称猜、同意报没拿到本机地址。
+  const needLan = true;
   useEffect(() => {
     if (needLan && !offline) void loadLan();
     // 只在挂载/身份变化时检测，手动刷新走按钮
@@ -1395,6 +1398,9 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
       model: st.modelId ?? '',
       multiModels: [...st.multi.slots],
       availableModels: localAvailableModels(),
+      lanUrl: lan.status === 'ok'
+        ? (lan.info.addresses[0]?.url ?? '') : '',
+      peerId: discoverSelf?.id || '',
       usage: localUsage(), version: myVersion(),
     };
     const sig = profileSignature(profile);
@@ -1449,6 +1455,9 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
           || (st.team.role === 'captain' ? '队长' : st.team.memberId || ''),
         model: st.modelId ?? '', multiModels: [...st.multi.slots],
         availableModels: localAvailableModels(),
+        lanUrl: lan.status === 'ok'
+          ? (lan.info.addresses[0]?.url ?? '') : '',
+        peerId: discoverSelf?.id || '',
         usage: localUsage(), version: myVersion(),
       }).then((seq) => {
         if (typeof seq !== 'number' || seq <= 0) return;
@@ -2648,11 +2657,15 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
     providerName: string, model: string,
   ) => {
     const name = origName(memberId);
+    const prof = collab.profiles[memberId];
     const friend = friends.find((f) => f.name === name && f.address);
-    const sameName = peers.filter((x) => x.name === name
-      && !isSelfPeer(x)
-      && isPeerFresh({ id: x.id, url: '', lastSeen: x.lastSeen }, nowTick));
-    const toUrl = friend?.address
+    const fresh = (x: TeamDiscoverPeer) => !isSelfPeer(x)
+      && isPeerFresh({ id: x.id, url: '', lastSeen: x.lastSeen }, nowTick);
+    const byId = prof?.peerId
+      ? peers.filter((x) => x.id === prof.peerId && fresh(x)) : [];
+    const sameName = peers.filter((x) => x.name === name && fresh(x));
+    const toUrl = prof?.lanUrl || friend?.address
+      || (byId.length === 1 ? peerUrl(byId[0]) : '')
       || (sameName.length === 1 ? peerUrl(sameName[0]) : '');
     if (!toUrl) {
       s.showNotice(sameName.length > 1
@@ -2704,13 +2717,22 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
   const memberLanUrl = (memberId: string): string => {
     if (memberId === CAPTAIN_ID && s.team?.captainUrl)
       return s.team.captainUrl;
+    // 首选 profile 心跳自报地址：房间内在线即有，不依赖
+    // UDP 广播（交换机/AP 隔离挡发现）也不靠昵称对人
+    // （昵称未设时 profile 名 member-xxx 与信标主机名
+    // 永远对不上，旧口径必报没认准地址）。
+    const prof = collab.profiles[memberId];
+    if (prof?.lanUrl) return prof.lanUrl;
     const name = origName(memberId);
     const friend = friends.find((f) => f.name === name && f.address);
-    const sameName = peers.filter((x) => x.name === name
-      && !isSelfPeer(x)
-      && isPeerFresh({ id: x.id, url: '', lastSeen: x.lastSeen }, nowTick));
-    return friend?.address
-      || (sameName.length === 1 ? peerUrl(sameName[0]) : '');
+    if (friend?.address) return friend.address;
+    const fresh = (x: TeamDiscoverPeer) => !isSelfPeer(x)
+      && isPeerFresh({ id: x.id, url: '', lastSeen: x.lastSeen }, nowTick);
+    const byId = prof?.peerId
+      ? peers.filter((x) => x.id === prof.peerId && fresh(x)) : [];
+    if (byId.length === 1) return peerUrl(byId[0]);
+    const sameName = peers.filter((x) => x.name === name && fresh(x));
+    return sameName.length === 1 ? peerUrl(sameName[0]) : '';
   };
   const sendSuperRequest = async (memberId: string) => {
     if (!superPanel || !s.team) return;
@@ -2744,8 +2766,16 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
     const mine = store.models.find((m) => m.id === store.modelId)
       ?? store.models.find((m) => m.providerId !== 'team-relay'
         && m.providerId !== 'team-super');
-    const memberUrl = lan.status === 'ok'
+    let memberUrl = lan.status === 'ok'
       ? (lan.info.addresses[0]?.url ?? '') : '';
+    if (accept && mine && !memberUrl) {
+      // 成员 lan 可能还没检测完：现查一次，不直接拒绝同意
+      try {
+        const info = await api.teamLanAddress();
+        memberUrl = info.addresses[0]?.url ?? '';
+        if (memberUrl) setLan({ status: 'ok', info });
+      } catch { /* 下面统一明示 */ }
+    }
     if (accept && (!mine || !memberUrl)) {
       s.showNotice(!mine
         ? '你还没配置自己的模型：到设置 → 模型添加后再同意'

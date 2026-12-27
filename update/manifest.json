@@ -1,8 +1,8 @@
 {
-  "version": "0.6.7",
-  "packageUrl": "package-0.6.7.json",
-  "sha256": "d0659c9c14fbd63c75c6b18feb0566a54def4e498d124d392f41cd6420d92bc3",
-  "notes": "热更新保会话不退对话",
+  "version": "0.6.8",
+  "packageUrl": "package-0.6.8.json",
+  "sha256": "8ee4a713a234beb6dd9d8214db21aafed63191ce50b1d46c8d8c6015a724d794",
+  "notes": "超级智能体局域网地址修复",
   "installer": {
     "version": "0.6.4",
     "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.6.4/MemChain_0.6.4_x64-setup.exe",

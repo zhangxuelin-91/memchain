@@ -88,6 +88,30 @@ export function normalizeCaptainUrl(input: string): string | null {
   return port === null ? `${scheme}://${host}` : `${scheme}://${host}:${port}`;
 }
 
+/** profile 自报局域网地址校验：只认私网/回环 IPv4 与 .local
+ * 主机名。超级/中转申请直发队友机靠它，不再靠 UDP 附近
+ * 列表按昵称猜（昵称未设时 profile 名是 member-xxx、信标
+ * 名是主机名，永远对不上——2026-12-27 比赛实机根因；
+ * 交换机/AP 隔离挡 UDP 时同理）。公网地址一律不认，
+ * 防 profile 伪造把申请发到外网。 */
+export function sanitizeProfileLanUrl(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  const url = normalizeCaptainUrl(raw);
+  if (!url) return '';
+  const host = url.replace(/^https?:\/\//, '').split(':')[0]
+    .replace(/^\[|\]$/g, '');
+  if (host.endsWith('.local')) return url;
+  const m = /^(\d+)\.(\d+)\.(\d+)\.(\d+)$/.exec(host);
+  if (!m) return '';
+  const [a, b] = [Number(m[1]), Number(m[2])];
+  const priv = a === 10 || a === 127
+    || (a === 172 && b >= 16 && b <= 31)
+    || (a === 192 && b === 168)
+    || (a === 169 && b === 254)
+    || (a === 100 && b >= 64 && b <= 127);
+  return priv ? url : '';
+}
+
 /** 队员用量（profile 心跳自报）：sessions 为本机对话总数，
  * messages/nodes/chars 只统计已加载对话（懒加载未拉的
  * 不冒充全量，界面标注「已加载」）。旧队员缺席=未同步。 */
@@ -105,6 +129,12 @@ export interface TeamProfile {
   /** 本机可用模型 slot 列表（profile 上报，供队长为队友选模型；
    * 旧版队员缺席=还没上报，队长端明说不猜） */
   availableModels: string[];
+  /** 本机局域网地址（profile 心跳自报，超级/中转申请直发
+   * 用；旧版缺席为空串，退回好友地址/附近发现） */
+  lanUrl: string;
+  /** UDP 发现身份 id（profile 自报，附近列表按 id 对人
+   * 不靠昵称；旧版缺席为空串） */
+  peerId: string;
   usage?: TeamUsage;
   /** 对方软件版本（第3轮 profile 自报；旧版缺席为空串，
    * 跨版本提示据此，不猜） */
@@ -569,6 +599,8 @@ export function reduceTeamEvents(events: TeamEvent[]): TeamCollabState {
               multiModels: [],
               availableModels: asNameList(
                 pp.availableModels, MAX_AVAILABLE_MODELS),
+              lanUrl: sanitizeProfileLanUrl(pp.lanUrl),
+              peerId: str(pp.peerId).slice(0, 128),
               usage: asUsage(pp.usage),
               version: str(pp.version).slice(0, 32), at: atMs,
             };
@@ -597,6 +629,10 @@ export function reduceTeamEvents(events: TeamEvent[]): TeamCollabState {
             availableModels: Array.isArray(p.availableModels)
               ? asNameList(p.availableModels, MAX_AVAILABLE_MODELS)
               : (st.profiles[from]?.availableModels ?? []),
+            lanUrl: sanitizeProfileLanUrl(p.lanUrl)
+              || (st.profiles[from]?.lanUrl ?? ''),
+            peerId: str(p.peerId).slice(0, 128)
+              || (st.profiles[from]?.peerId ?? ''),
             usage: asUsage(p.usage),
             version: str(p.version).slice(0, 32),
             at,
@@ -1114,11 +1150,13 @@ export function debounceLatest<T extends unknown[]>(
 export function profileSignature(p: {
   name: string; model: string; multiModels: string[];
   availableModels?: string[]; version?: string;
+  lanUrl?: string; peerId?: string;
   usage?: { busy?: boolean };
 }): string {
   return JSON.stringify(
     [p.name, p.model, p.multiModels, p.availableModels ?? [],
-      p.version ?? '', p.usage?.busy === true]);
+      p.version ?? '', p.lanUrl ?? '', p.peerId ?? '',
+      p.usage?.busy === true]);
 }
 
 export const TASK_STATUS_LABEL: Record<TeamTaskStatus, string> = {
