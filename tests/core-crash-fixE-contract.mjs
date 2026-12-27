@@ -22,7 +22,7 @@ const walk = (file) => {
     walk(join(dirname(file), m[1]));
 };
 walk('sidecar/server.mjs');
-const closure = [...seen].map((a) => a.slice(resolve(root).length + 1));
+const closure = [...seen].map((a) => a.slice(resolve(root).length + 1).split(String.fromCharCode(92)).join("/"));
 ok('sidecar闭包含9模块', closure.length === 9);
 const conf = JSON.parse(read('src-tauri/tauri.conf.json'));
 const resources = conf.bundle.resources;
