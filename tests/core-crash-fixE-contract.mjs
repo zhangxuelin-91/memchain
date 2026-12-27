@@ -5,7 +5,8 @@
 // ④ 壳运行时清单与打包清单一致、建房前探活接线
 import { readFileSync, existsSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
-const root = new URL('..', import.meta.url).pathname;
+import { fileURLToPath } from 'node:url';
+const root = fileURLToPath(new URL('../', import.meta.url));
 const read = (p) => readFileSync(root + p, 'utf8');
 let pass = 0, fail = 0;
 const ok = (n, c) => { c ? pass++ : (fail++, console.log('FAIL', n)); };
@@ -21,7 +22,7 @@ const walk = (file) => {
     walk(join(dirname(file), m[1]));
 };
 walk('sidecar/server.mjs');
-const closure = [...seen].map((a) => a.slice(resolve(root).length + 1));
+const closure = [...seen].map((a) => a.slice(resolve(root).length + 1).split(String.fromCharCode(92)).join('/')); 
 ok('sidecar闭包含9模块', closure.length === 9);
 const conf = JSON.parse(read('src-tauri/tauri.conf.json'));
 const resources = conf.bundle.resources;
