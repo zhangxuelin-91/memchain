@@ -28,7 +28,7 @@ import {
   sanitizeFriends, saveFriends, sessionHasMoreProgress,
   unfinishedDescendants, extractSnapshotFilePaths, isSafeTeamFilePath,
   sanitizeChatAttachment, CHAT_ATTACHMENT_MAX_BYTES,
-  takeoverGateReason,
+  assignableModels, takeoverGateReason,
   SNAPSHOT_FILE_MAX_BYTES, SNAPSHOT_FILES_TOTAL_MAX_BYTES,
   type TeamChatAttachment,
   type TeamChatMsg, type TeamFriend, type TeamTask, type TeamTaskStatus,
@@ -1374,9 +1374,17 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
   // 内容不变不发（签名比对），队友在成员资料里看到各自模型。
   /** 本机可用模型 slot 列表（profile 上报供队长选模型，
    * 封顶 60 防 profile payload 超 16KB 被拒）。 */
-  const localAvailableModels = (): string[] =>
-    [...new Set(useAppStore.getState().models.map((m) => m.id))]
-      .slice(0, 60);
+  const localAvailableModels = (): string[] => {
+    const st = useAppStore.getState();
+    // 当前/多智能体模型排最前：提供商模型表为空或超 60 个时，
+    // 旧口径只按表顺序截断，队长读不到他正在用的模型；
+    // 借来的中转/超级槽位不是本机模型，不上报。
+    return [...new Set([
+      st.modelId ?? '', ...st.multi.slots,
+      ...st.models.map((m) => m.id),
+    ].filter((m) => m && !m.startsWith(api.TEAM_RELAY_SLOT_PREFIX)
+      && !m.startsWith(api.TEAM_SUPER_SLOT_PREFIX)))].slice(0, 60);
+  };
   const profileDebounce = useRef(debounceLatest(() => {
     if (leavingRef.current) return;
     const st = useAppStore.getState();
@@ -2248,6 +2256,25 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
    * （对方点接受进房）；直发失败/离线退回复制邀请文本。 */
   const inviteFriend = async (f: TeamFriend) => {
     if (!s.team) { s.showNotice('先创建或加入房间，再邀请好友'); return; }
+    // 队长重新邀请=明确 readmit：他若在已移出名单（同名唯一
+    // 匹配），先解除移出再发邀请，否则他点接受仍被黑名单
+    // 挡下（踢后重进误封）。同名多人不猜，提示手动解除。
+    if (s.team.role === 'captain') {
+      const banned = [...new Set([...bannedIds, ...collab.banned])]
+        .filter((id) => !rosterMembers.includes(id));
+      const matched = banned.filter((id) => origName(id) === f.name);
+      if (matched.length === 1) {
+        const ok = await roomAction('unban',
+          { memberId: matched[0] },
+          `已解除移出 ${f.name}，邀请发出后他可重新加入`);
+        if (!ok) return;
+        setBannedIds((prev) => prev.filter((x) => x !== matched[0]));
+      } else if (matched.length > 1) {
+        s.showNotice(`已移出名单里有多个叫「${f.name}」的，`
+          + '先在房间席位下方认准人点「解除移出」再邀请');
+        return;
+      }
+    }
     if (collab.dissolved) { s.showNotice('房间已解散，重新开房后再邀请'); return; }
     if (new Set(rosterMembers).size >= MAX_TEAM_SLOTS - 1) { s.showNotice('五排已满员，有人退出后再邀请'); return; }
     const captainUrl = s.team.role === 'member'
@@ -2502,10 +2529,20 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
     if (diff < 3_600_000) return `${Math.floor(diff / 60_000)} 分钟前在线`;
     return `${new Date(peer.lastSeen).toLocaleTimeString('zh-CN')} 在线`;
   };
-  const roomAction = async (type: string, payload: unknown, msg: string) => {
-    if (collab.dissolved && !['reopen', 'unban'].includes(type)) { s.showNotice('房间已解散，重新开房后才能操作'); return; }
-    try { await pushEvent(type, payload); s.showNotice(msg); }
-    catch (e) { setError(`没同步出去：${errText(e)}`); }
+  const roomAction = async (
+    type: string, payload: unknown, msg: string,
+  ): Promise<boolean> => {
+    if (collab.dissolved && !['reopen', 'unban'].includes(type)) {
+      s.showNotice('房间已解散，重新开房后才能操作'); return false;
+    }
+    try { await pushEvent(type, payload); s.showNotice(msg); return true; }
+    catch (e) {
+      // 失败必须弹提示：只写页尾 error 时解除移出点了没反应、
+      // 队长以为已解封，队友重进仍被黑名单挡（误封）
+      setError(`没同步出去：${errText(e)}`);
+      s.showNotice(`没同步出去：${errText(e)}，再点一次重试`);
+      return false;
+    }
   };
 
   /** 头像右击菜单：定位光标，点外/Esc 关（渲染在页尾
@@ -3309,6 +3346,12 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
       s.showNotice('已加入房间并拉取队长镜像');
       return true;
     } catch (e) {
+      if (api.teamGoneReason(e) === 'team_banned') {
+        setError('你还在这个房间的已移出名单里，暂时进不去：'
+          + '让队长在团队页房间席位下方点「解除移出」，'
+          + '或队长重新邀请你（会自动解除），再点加入。');
+        return false;
+      }
       // 连不上核查清单：同 WiFi/队长建房/地址端口之外，
       // 最常见是队长机 Windows 防火墙没放行、校园网/访客
       // WiFi 的 AP 隔离挡设备互访——逐项明说，不让用户瞎试
@@ -4752,7 +4795,7 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
           <button role="menuitem" className="danger" onClick={() => {
             setCtxMenu(null);
             void roomAction('kick', { memberId: ctxTarget },
-              `已把 ${nameOf(ctxTarget)} 移出房间`);
+              `已把 ${nameOf(ctxTarget)} 移出房间，想让他回来在席位下方点解除移出或重新邀请他`);
           }}>移出房间</button>
         )}
       </div>
@@ -4860,7 +4903,8 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
   // 可手动填 slot，对方本地没有会明说未切换。
   const modelBlock = modelEdit && (() => {
     const prof = collab.profiles[modelEdit.memberId];
-    const avail = prof?.availableModels ?? [];
+    // 上报列表为空时退回他当前/多智能体模型，不读成没模型
+    const avail = assignableModels(prof);
     const assigned = collab.modelAssigns[modelEdit.memberId]?.model ?? '';
     return (
       <div className="team-overlay" role="presentation"
@@ -4928,17 +4972,24 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
           <p className="mp-intro"><b>或选他本机的模型</b></p>
           {avail.length === 0 ? (
             <p className="mp-intro" role="status">
-              他还没上报可用模型列表（旧版本，或还没打开过
-              团队页发心跳）。让他更新忆链并打开团队页后
-              这里会列出他本机的模型；也可以在下面手动填
-              模型 slot（提供商 / 模型），他本地没有会明说未切换。
+              {prof
+                ? '他已上报资料但本机还没配置自己的模型'
+                  + '（当前模型为空）：用上面的中转分配你的模型给他，'
+                  + '或让他先在设置 → 模型添加提供商。'
+                : '他还没上报可用模型列表（旧版本，或还没打开过'
+                  + '团队页发心跳）。让他更新忆链并打开团队页等'
+                  + '十秒心跳后这里会列出他本机的模型；也可以在'
+                  + '下面手动填模型 slot（提供商 / 模型），他本地'
+                  + '没有会明说未切换。'}
             </p>
           ) : avail.map((m) => (
             <div className="team-drawer-row" key={m}>
               <div style={{ flex: 1, minWidth: 0 }}>
                 <b>{m}</b>
                 <small>{m === prof?.model ? '他当前在用'
-                  : m === assigned ? '你已指定' : '他本机可用'}</small>
+                  : m === assigned ? '你已指定'
+                    : prof?.multiModels.includes(m)
+                      ? '他多智能体在用' : '他本机可用'}</small>
               </div>
               <button className="chip-btn"
                 disabled={m === assigned}
@@ -6191,7 +6242,7 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
               {team.role === 'captain' && id !== CAPTAIN_ID && (
                 <button className="chip-btn" onClick={() => void roomAction(
                   'kick', { memberId: id },
-                  `已把 ${nameOf(id)} 移出房间`)}>
+                  `已把 ${nameOf(id)} 移出房间，想让他回来在席位下方点解除移出或重新邀请他`)}>
                   移出</button>
               )}
             </div>
@@ -6215,9 +6266,14 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
                     {nameOf(id)}
                   </span>
                   <button className="chip-btn" onClick={() => {
-                    setBannedIds((prev) => prev.filter((x) => x !== id));
+                    // 成功才摘名单：乐观先摘时 push 失败名单消失、
+                    // 黑名单还在，队友重进被误封且无入口再解
                     void roomAction('unban', { memberId: id },
-                      `已解除移出 ${nameOf(id)}，对方凭邀请码可重新加入`);
+                      `已解除移出 ${nameOf(id)}，对方凭邀请码可重新加入`)
+                      .then((ok) => {
+                        if (ok) setBannedIds(
+                          (prev) => prev.filter((x) => x !== id));
+                      });
                   }}>解除移出</button>
                 </div>
               ))}

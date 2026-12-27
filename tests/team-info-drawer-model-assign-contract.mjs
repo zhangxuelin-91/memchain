@@ -56,6 +56,8 @@ ok('队员本地有才切换', team.includes('s.setModel(assign.model)')
   && team.includes('你本机没有') && team.includes('未切换'));
 ok('多智能体主槽位同步', team.includes('slots: [assign.model'));
 ok('没上报明说', team.includes('还没上报可用模型列表'));
+ok('分配面板合并兜底', team.includes('assignableModels(prof)')
+  && team.includes('st.modelId ?? \'\', ...st.multi.slots'));
 // TS 归约真跑
 const outDir = '/tmp/mc-team-model-assign/compiled';
 rmSync('/tmp/mc-team-model-assign', { recursive: true, force: true });
@@ -96,5 +98,24 @@ const replay = tc.buildTransferReplay(log, {
 ok('转让重放带指定模型', replay.some((e) =>
   e.type === 'model-assign' && e.memberId === 'captain'
   && e.payload.memberId === 'm1'));
+// 0.6.6：上报列表为空/被截断时，当前+多智能体模型仍可分配；
+// 借来的中转/超级槽位不列；无资料为空
+ok('空上报退回当前与槽位', tc.assignableModels({
+  model: 'ds / chat', multiModels: ['ds / chat', 'kimi / k2', ''],
+  availableModels: [],
+}).join() === 'ds / chat,kimi / k2');
+ok('合并去重排借用', tc.assignableModels({
+  model: 'team-relay / x', multiModels: ['team-super / y'],
+  availableModels: ['a / 1', 'a / 1', 'b / 2'],
+}).join() === 'a / 1,b / 2');
+ok('无资料为空', tc.assignableModels(undefined).length === 0);
+// 踢后重进误封：解除移出成功才摘名单、失败弹提示、队长
+// 重新邀请自动解除、被封加入给明确路径
+ok('解除移出成功才摘名单', team.includes('成功才摘名单')
+  && team.includes("roomAction('unban'"));
+ok('roomAction失败弹提示', team.includes('没同步出去：${errText(e)}，再点一次重试'));
+ok('重新邀请自动解除', team.includes('重新邀请=明确 readmit')
+  && team.includes('origName(id) === f.name'));
+ok('被封加入明确路径', team.includes('已移出名单里，暂时进不去'));
 console.log(`team-info-drawer-model-assign ${pass}/${pass + fail}`);
 process.exit(fail ? 1 : 0);

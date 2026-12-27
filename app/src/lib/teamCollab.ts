@@ -442,6 +442,26 @@ const asNameList = (v: unknown, cap = 200): string[] => (Array.isArray(v)
  * payload 有 16KB 上限，列表封顶防心跳被拒、在线点全灰。 */
 export const MAX_AVAILABLE_MODELS = 60;
 
+/** 队长可为队友指定的模型：上报列表 + 他当前模型 + 多智能体
+ * 槽位合并去重。只认 availableModels 时，队友提供商模型表
+ * 为空/未拉取、或列表被 60 上限截断在当前模型之前，分配
+ * 面板就读不到他明明在用的模型（0.6.6 紧急修）；当前/槽位
+ * 模型是他本机确有，优先排前。借来的中转/超级槽位不是他
+ * 本机模型，不列。 */
+export function assignableModels(
+  prof: Pick<TeamProfile, 'model' | 'multiModels' | 'availableModels'>
+    | undefined,
+): string[] {
+  if (!prof) return [];
+  const borrowed = (m: string) => m.startsWith('team-relay /')
+    || m.startsWith('team-super /');
+  return [...new Set(
+    [prof.model, ...prof.multiModels, ...prof.availableModels]
+      .map((m) => str(m).slice(0, 160))
+      .filter((m) => m && !borrowed(m)),
+  )].slice(0, MAX_AVAILABLE_MODELS);
+}
+
 /** 接管/改派同意门控（与 Rust collab takeover_gate 同口径）：
  * 原指派人为空/队长本人/与目标相同直接放行；否则须已同意
  * （accepted 请求覆盖该任务或其祖先——连带子任务随父任务
