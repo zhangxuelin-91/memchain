@@ -46,6 +46,7 @@ const LS = {
   collapsed: 'memchain-collapsed',
   domains: 'memchain-domains',
   role: 'memchain-role',
+  active: 'memchain-active-session',
 };
 const lsGet = (k: string): string | null => {
   try { return localStorage.getItem(k); } catch { return null; }
@@ -900,7 +901,9 @@ export const useAppStore = create<AppState>()((set, get) => {
     conn: 'checking',
     health: null,
     sessions: [],
-    activeId: null,
+    // 热更新 reload 后回到原对话：activeId 持久化恢复，
+    // reloadOnline 校验还在列表里才用，已删则回退首条
+    activeId: lsGet(LS.active),
     providers: [],
     models: [],
     slc: null,
@@ -2479,6 +2482,12 @@ export const useAppStore = create<AppState>()((set, get) => {
         : `推理强度：${{ minimal: '极低', low: '低', medium: '中（默认）', high: '高', xhigh: '极高' }[effort]}，下一次发送生效`);
     },
   };
+});
+
+// activeId 任何路径变更都落盘（选对话/新建/删除回退/发送建会话），
+// 热更新 reload 后恢复原对话，不退回第一条
+useAppStore.subscribe((s, prev) => {
+  if (s.activeId !== prev.activeId) lsSet(LS.active, s.activeId);
 });
 
 /** 当前会话（无则 null，界面走脱敏空状态） */

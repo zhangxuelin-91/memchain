@@ -124,3 +124,11 @@ export function markPendingReload(version: string): void {
       formatReloadAttempts(version, 1));
   } catch { /* sessionStorage 不可用时退回旧 reload 行为 */ }
 }
+
+/** reload 前快照当前对话 id（与 store 持久化同键，双保险：
+ * 订阅落盘若被浏览器节流，reload 前这一笔必落） */
+export function snapshotActiveSession(id: string | null | undefined): void {
+  try {
+    if (id) localStorage.setItem('memchain-active-session', id);
+  } catch { /* 存不了退回 store 订阅口径 */ }
+}

@@ -26,7 +26,7 @@ import {
 import {
   decodeReloadPending, encodeReloadPending, fakeUpdateNotice,
   formatReloadAttempts, parseReloadAttempts, reloadDecision,
-  markPendingReload, reloadOutcome, shouldDeferReload, uiSignature,
+  markPendingReload, reloadOutcome, shouldDeferReload, snapshotActiveSession, uiSignature,
 } from './lib/hotUpdate';
 import ProviderSettings from './components/ProviderSettings';
 import AccountSettings from './components/AccountSettings';
@@ -353,6 +353,7 @@ function UpdateRows() {
           } else {
             // 不预写 ui-version：落 pending+资产签名，reload 后
             // 签名变了才算真更新，没生效按尝试次数明示假更新
+            snapshotActiveSession(useAppStore.getState().activeId);
             markPendingReload(d.latest ?? '');
             window.location.reload();
           }
@@ -480,6 +481,7 @@ function UpdateRows() {
                         setConfirm(null);
                         s.showNotice('更新已落地，正在生成中不打断；生成完自动进新版');
                       } else {
+                        snapshotActiveSession(useAppStore.getState().activeId);
                         markPendingReload(confirm ?? '');
                         window.location.reload();
                       }
@@ -1269,6 +1271,7 @@ export default function App() {
       formatReloadAttempts(landed, attempts + 1));
     sessionStorage.setItem('memchain-ui-reload-pending',
       encodeReloadPending({ version: landed, sig: uiSigNow() }));
+    snapshotActiveSession(useAppStore.getState().activeId);
     window.location.reload();
     return true;
   };
