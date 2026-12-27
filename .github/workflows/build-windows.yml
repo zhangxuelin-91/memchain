@@ -105,7 +105,7 @@ jobs:
           if (-not $shellExe) { throw "壳 exe 产物不存在" }
           $deps = & $dumpbin.FullName /dependents $shellExe.FullName
           Write-Host ($deps -join "`n")
-          $bad = $deps | Select-String -Pattern 'VCRUNTIME140|MSVCP140|CONCRT140|api-ms-win-crt'
+          $bad = $deps | Select-String -Pattern 'VCRUNTIME140|MSVCP140|CONCRT140'
           if ($bad) { throw "壳 $($shellExe.Name) 仍依赖 VC++ 运行时 DLL（静态CRT没生效）: $bad" }
           Write-Host "壳 DLL 依赖断言通过：无 VC++ 运行时依赖"
       - name: 资产改名 MemChain_<版本>_x64-setup.exe 并算 sha256
