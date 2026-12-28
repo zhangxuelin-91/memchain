@@ -1043,6 +1043,41 @@ fn prune_superseded_snapshots(events: &mut Vec<TeamEvent>) {
                     }
                 }
             }
+            "\"super-request\"" | "\"super-response\""
+            | "\"super-revoke\"" => {
+                // 超级申请事件每申请每类只留最新（撤销按模型
+                // 分开留），与前端 merge 同口径，防申请/回执
+                // 灌窗口；落账去重在 sidecar
+                let (request_id, model_slot) = ev
+                    .payload_json
+                    .as_deref()
+                    .and_then(|raw| {
+                        serde_json::from_str::<serde_json::Value>(raw).ok()
+                    })
+                    .map(|v| {
+                        (
+                            v.get("requestId")
+                                .and_then(|x| x.as_str())
+                                .map(|x| x.trim().to_string())
+                                .unwrap_or_default(),
+                            v.get("modelSlot")
+                                .and_then(|x| x.as_str())
+                                .map(|x| x.trim().to_string())
+                                .unwrap_or_default(),
+                        )
+                    })
+                    .unwrap_or_default();
+                let seen_key = if kind == "\"super-revoke\"" {
+                    format!("{kind}:{request_id}:{model_slot}")
+                } else {
+                    format!("{kind}:{request_id}")
+                };
+                if skill_scope_seen.contains(&seen_key) {
+                    keep[i] = false;
+                } else {
+                    skill_scope_seen.push(seen_key);
+                }
+            }
             "\"subtask\"" => {
                 let parent = ev
                     .payload_json

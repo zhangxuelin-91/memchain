@@ -865,6 +865,7 @@ fn execute_multi_impl(
             // （单路时 explore 再试一次主路，失败才报错）。
             let board = SharedBlackboard::new(task);
             board.seed_preflight(&preflight);
+            board.seed_recon_tournament(task);
             for line in task.lines() {
                 let l = line.trim();
                 if l.to_ascii_lowercase().starts_with("hint:") || l.starts_with("提示：") {
@@ -937,12 +938,15 @@ fn execute_multi_impl(
                         && !l.starts_with("事实") && !l.starts_with("意图")
                 })
                 .collect();
-            if board.claimable() == 0 {
-                if bootstrap_failed || parts.is_empty() {
+            // bootstrap 拆分意图始终入板（与侦察锦标赛三路
+            // 并存，近重复由 add_intent 拦截）：只在无可认领
+            // 时入板会让 12 路只剩锦标赛 3 路、并行塌陷
+            if bootstrap_failed || parts.is_empty() {
+                if board.claimable() == 0 {
                     board.add_intent(task, vec![0], "bootstrap");
-                } else {
-                    for part in &parts { board.add_intent(part, vec![0], "bootstrap"); }
                 }
+            } else {
+                for part in &parts { board.add_intent(part, vec![0], "bootstrap"); }
             }
             emit_board("主智能体", &board);
             let stop = StopSignal::new();
@@ -1509,6 +1513,9 @@ fn execute_multi_impl(
                     &summary_prompt(&compact, &step_texts),
                 )?
             };
+            // 禁无证据判无解：终局结论过证据门控，证据不齐
+            // 改报未突破+换思路方向（与 sidecar 同口径）
+            let (final_text, _gate_hit) = board.guard_final(&final_text);
             let guard_section = guard_final_section(&board, &preflight, &final_text);
             report_main_share(&tracker);
             emit_profile(&profiler);
@@ -2370,13 +2377,13 @@ mod tests {
         let mock = MockCaller::new(|_, system, user| {
             if system.contains("只规划不解题") {
                 assert!(system.contains("分诊") && system.contains("防投毒"));
-                Ok("FACT: 入口在 chall.py | 证据：grep 命中 transform\nINTENT[F8]: 还原变换".into())
+                Ok("FACT: 入口在 chall.py | 证据：grep 命中 transform\nINTENT[F9]: 还原变换".into())
             } else if system.contains("Planner/reason") {
-                assert!(system.contains("F9"), "reason 读全图应看到 explore 新 fact: {system}");
-                Ok("INTENT[F9]: 用逆变换解 flag".into())
+                assert!(system.contains("F10"), "reason 读全图应看到 explore 新 fact: {system}");
+                Ok("INTENT[F10]: 用逆变换解 flag".into())
             } else if system.contains("explore/Executor") {
                 if user.contains("用逆变换解 flag") {
-                    Ok("FACT: 远端校验 correct | 证据：提交返回 correct，独立复现一致\nGOAL[F10]: flag{cairn}".into())
+                    Ok("FACT: 远端校验 correct | 证据：提交返回 correct，独立复现一致\nGOAL[F11]: flag{cairn}".into())
                 } else if user.contains("还原变换") {
                     Ok("FACT: 变换是异或 0x3c | 证据：本地往返验证一致".into())
                 } else {
@@ -2401,7 +2408,7 @@ mod tests {
         assert!(board_step.text.contains("已由"), "Hint 应被吸收: {}", board_step.text);
         assert!(board_step.text.contains("轨迹复盘") && board_step.text.contains("explore"),
             "轨迹应可复盘");
-        assert!(board_step.text.contains("支撑 F10"), "GOAL 支撑引用入板");
+        assert!(board_step.text.contains("支撑 F11"), "GOAL 支撑引用入板");
         assert!(board_step.text.contains("清单·题型"), "preflight 清单首批 fact 入板");
         assert!(out.final_text.contains("护栏检查"), "终检段附交付");
     }

@@ -17,6 +17,7 @@ import { evidenceChainWp, salvagePartial } from './innovation.mjs';
 import { isDegraded, runWithFailover, sanitizeLaneState } from './failover.mjs';
 import { analyzeVision, florenceAdapter, rapidOcrAdapter, renderVisionForModel, visionBoardLines } from './vision.mjs';
 import { classifyDifficulty, planLanes, escalateAfterBootstrap, makeLaneTracker, summaryPrompt, earlyStopSaved, laneSpecialty, specialtyScore, verifyPrompt, arbitrateInjection, knowledgeSummaryBlock, assessDowngrade, INJECTION_PRIORITY } from './efficiency.mjs';
+import { guardConclusion, shouldPivot } from './solution-gate.mjs';
 import { planAttachment, attachmentPlanText, attachmentsFromTask, speculativePrefetch, planMemoryWarmup } from './pipeline.mjs';
 import { readFile, mkdir } from 'node:fs/promises';
 import { existsSync, statSync, readFileSync, writeFileSync, renameSync } from 'node:fs';
@@ -24,7 +25,7 @@ import { fileURLToPath } from 'node:url';
 import { dirname, join, resolve, relative, isAbsolute } from 'node:path';
 import { homedir, networkInterfaces } from 'node:os';
 import { spawn } from 'node:child_process';
-import { randomBytes, createHash, timingSafeEqual } from 'node:crypto';
+import { randomBytes, createHash, timingSafeEqual, generateKeyPairSync, createPublicKey, createPrivateKey, diffieHellman, hkdfSync, createCipheriv, createDecipheriv } from 'node:crypto';
 
 // [winpath:start] Windows 路径纯字符串规范化（旧 core 兼容垫片）
 // 逻辑真值与单测在 Rust memchain-core sandbox::relativize_to_workspace
@@ -156,7 +157,7 @@ const dataDir = resolve(dunce(process.env.MEMCHAIN_DATA_DIR) || join(here, '..',
 const dbPath = join(dataDir, 'memchain.db');
 const credPath = join(dataDir, 'credentials.json');
 const port = +(process.env.MEMCHAIN_PORT || 17890);
-const VERSION = '0.6.8';
+const VERSION = '0.6.9';
 // 默认工作区：壳传 MEMCHAIN_WORKSPACE=AppData/workspace 并预创建；
 // 无壳直跑时回退应用根 workspace。目录建不出来（被同名文件占、权限、
 // 只读安装目录）时退到数据目录下 workspace 再退用户目录，宁可换个
@@ -1203,6 +1204,11 @@ const relayPublicGrant = g => ({
   memberName: g.memberName, providerName: g.providerName,
   model: g.model, status: g.status, usage: g.usage,
   createdAt: g.createdAt, acceptedAt: g.acceptedAt || 0,
+  kind: g.kind || 'relay',
+  models: Array.isArray(g.models) ? g.models : [],
+  revokedModels: Array.isArray(g.revokedModels)
+    ? g.revokedModels : [],
+  sessionId: g.sessionId || '', sessionTitle: g.sessionTitle || '',
 });
 const relayPublicIncoming = g => ({
   id: g.id, roomCode: g.roomCode, captainName: g.captainName,
@@ -1210,7 +1216,220 @@ const relayPublicIncoming = g => ({
   status: g.status, at: g.at, kind: g.kind || 'relay',
   memberName: g.memberName || '', sessionId: g.sessionId || '',
   sessionTitle: g.sessionTitle || '',
+  requestId: g.requestId || g.id, slot: g.slot || '',
+  memberId: g.memberId || '',
 });
+// 超级申请/发出记录公开形：私钥绝不下发前端（房间密封
+// 授权靠它解密，只存本机 relay 状态文件，同令牌口径）
+const superPublicRequest = r => ({
+  id: r.id, roomCode: r.roomCode, captainName: r.captainName,
+  requesterId: r.requesterId || '', sessionId: r.sessionId,
+  sessionTitle: r.sessionTitle, status: r.status, at: r.at,
+  models: Array.isArray(r.models) ? r.models : [],
+  via: r.via || 'direct',
+});
+const superPublicOutgoing = r => ({
+  id: r.id, roomCode: r.roomCode, memberId: r.memberId,
+  memberName: r.memberName, sessionId: r.sessionId,
+  sessionTitle: r.sessionTitle, status: r.status,
+  model: r.model || '', at: r.at,
+  models: Array.isArray(r.models) ? r.models : [],
+  grantedModels: Array.isArray(r.grantedModels)
+    ? r.grantedModels : [],
+  via: r.via || 'direct',
+});
+// ---- 进房申请全部模型（2026-12-28 Avery 新规则）----
+// 不用 IP 添加、不用先加好友：只要在同一房间，队长在超级
+// 面板按队友看到其 profile 上报的全部模型，一键申请全部
+// （或勾选子集）。申请经房间事件（super-request）传输，
+// 地址解析失败不再阻断；直发只作加速。成员同意后授权
+// 全部所选模型：grant 多模型、队长侧每模型一路 slot 并行
+// 勾选，中转调用带 modelSlot，队友机按授权列表校验，
+// 密钥不出队友机。授权令牌绝不明文进房间事件（全房可见）：
+// 申请带队长临时 X25519 公钥，同意回执（super-response）
+// 用它密封令牌+地址+模型清单，只有申请者私钥能解。
+const SUPER_MAX_MODELS = 60;
+const superSlotOk = v => {
+  const slot = String(v || '')
+    .replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, 160);
+  if (!slot || !slot.includes(' / ')) return '';
+  if (slot.startsWith('team-super / ')
+    || slot.startsWith('team-relay / ')) return '';
+  const [providerId, ...rest] = slot.split(' / ');
+  if (!providerId.trim() || !rest.join(' / ').trim()) return '';
+  return slot;
+};
+// 模型清单清洗（白名单形状）：字符串 slot 或对象，借来的
+// 中转/超级槽位不是本机模型一律剔除，去重封顶 60
+function sanitizeSuperModels(v) {
+  const out = []; const seen = new Set();
+  for (const item of (Array.isArray(v) ? v : [])) {
+    let slot = ''; let providerName = '';
+    if (typeof item === 'string') slot = superSlotOk(item);
+    else if (item && typeof item === 'object') {
+      slot = superSlotOk(item.slot
+        || (item.providerId && item.model
+          ? `${item.providerId} / ${item.model}` : ''));
+      providerName = relayName(item.providerName, '');
+    }
+    if (!slot || seen.has(slot)) continue;
+    seen.add(slot);
+    const at = slot.indexOf(' / ');
+    out.push({ slot, providerId: slot.slice(0, at),
+      providerName: providerName || slot.slice(0, at),
+      model: slot.slice(at + 3) });
+    if (out.length >= SUPER_MAX_MODELS) break;
+  }
+  return out;
+}
+const sanitizeRequestedSlots = v =>
+  sanitizeSuperModels(v).map(m => m.slot);
+function superKeyPair() {
+  const { publicKey, privateKey } = generateKeyPairSync('x25519');
+  const pubJwk = publicKey.export({ format: 'jwk' });
+  const privJwk = privateKey.export({ format: 'jwk' });
+  return { publicKey: pubJwk.x, privateKeyJwk: privJwk };
+}
+const superPubKeyObj = rawB64 => {
+  const x = String(rawB64 || '').trim();
+  if (!/^[A-Za-z0-9_-]{40,60}$/.test(x)) return null;
+  try {
+    return createPublicKey({ key: { kty: 'OKP', crv: 'X25519', x },
+      format: 'jwk' });
+  } catch { return null; }
+};
+function superSeal(recipientPublicKey, requestId, payload) {
+  const recipient = superPubKeyObj(recipientPublicKey);
+  if (!recipient) return null;
+  const eph = generateKeyPairSync('x25519');
+  const shared = diffieHellman(
+    { privateKey: eph.privateKey, publicKey: recipient });
+  const key = Buffer.from(hkdfSync('sha256', shared,
+    Buffer.from(String(requestId)), 'memchain-super-grant-v1', 32));
+  const iv = randomBytes(12);
+  const cipher = createCipheriv('aes-256-gcm', key, iv);
+  const ct = Buffer.concat([
+    cipher.update(JSON.stringify(payload), 'utf8'), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return { epk: eph.publicKey.export({ format: 'jwk' }).x,
+    iv: iv.toString('base64url'),
+    ct: Buffer.concat([ct, tag]).toString('base64url') };
+}
+function superUnseal(privateKeyJwk, requestId, sealed) {
+  try {
+    if (!privateKeyJwk || !sealed) return null;
+    const priv = createPrivateKey(
+      { key: privateKeyJwk, format: 'jwk' });
+    const ephPub = superPubKeyObj(sealed.epk);
+    if (!ephPub) return null;
+    const shared = diffieHellman(
+      { privateKey: priv, publicKey: ephPub });
+    const key = Buffer.from(hkdfSync('sha256', shared,
+      Buffer.from(String(requestId)), 'memchain-super-grant-v1', 32));
+    const raw = Buffer.from(String(sealed.ct || ''), 'base64url');
+    if (raw.length < 17) return null;
+    const decipher = createDecipheriv('aes-256-gcm', key,
+      Buffer.from(String(sealed.iv || ''), 'base64url'));
+    decipher.setAuthTag(raw.subarray(raw.length - 16));
+    const plain = Buffer.concat([
+      decipher.update(raw.subarray(0, raw.length - 16)),
+      decipher.final()]);
+    return JSON.parse(plain.toString('utf8'));
+  } catch { return null; }
+}
+// 超级申请落账（直发与房间事件共用）：同 id 已定局不复活
+// （拒绝后旧事件重放/直发重试不重新弹窗，再申请用新 id）
+function applySuperRequest(st, r) {
+  const existing = st.superRequests.find(x => x.id === r.id);
+  if (existing) {
+    if (existing.status === 'pending') Object.assign(existing, r,
+      { status: 'pending', at: existing.at });
+    return existing;
+  }
+  st.superRequests.push(r);
+  if (st.superRequests.length > 30)
+    st.superRequests.splice(0, st.superRequests.length - 30);
+  return r;
+}
+// 授权落账（申请者侧）：每模型一条 incoming（一路 slot），
+// 模型必须在申请清单内（申请清单为空=申请全部时以授权
+// 清单为准），清单外模型名一律剔除防伪造扩权
+function applySuperGrant(st, out, { token, memberUrl, models }) {
+  let list = sanitizeSuperModels(models);
+  if (Array.isArray(out.models) && out.models.length)
+    list = list.filter(m => out.models.includes(m.slot));
+  if (!list.length || !token || token.length < 32) return [];
+  st.incoming = st.incoming.filter(g =>
+    !(g.kind === 'super' && (g.requestId || g.id) === out.id));
+  const created = list.map((m, i) => ({
+    id: `${out.id}~${i}`, requestId: out.id,
+    roomCode: out.roomCode, captainName: out.memberName,
+    captainUrl: memberUrl || '', providerName: m.providerName,
+    model: m.model, slot: m.slot, token, status: 'accepted',
+    at: Date.now(), kind: 'super', memberName: out.memberName,
+    memberId: out.memberId, sessionId: out.sessionId,
+    sessionTitle: out.sessionTitle,
+  }));
+  st.incoming.push(...created);
+  out.status = 'accepted';
+  out.grantedModels = list.map(m => m.slot);
+  out.model = list[0].model;
+  return created;
+}
+function syncSuperOutgoing(st, requestId) {
+  const out = st.superOutgoing.find(r => r.id === requestId);
+  if (!out) return;
+  const alive = st.incoming.filter(g => g.kind === 'super'
+    && (g.requestId || g.id) === requestId && g.status === 'accepted');
+  out.grantedModels = alive.map(g => g.slot).filter(Boolean);
+  if (alive.length) {
+    out.status = 'accepted';
+    out.model = alive[0].model || out.model || '';
+  } else if (out.status === 'accepted') {
+    out.status = 'declined'; // 全部撤销/被撤：可再申请
+    out.model = '';
+  }
+}
+// 撤销落账（单模型或整队友）：fromId 有值时必须对上对方
+// memberId（房间事件发送者由 core 成员令牌鉴权，冒名撤销
+// 不生效）；直发通知已验令牌哈希时 fromId 传 null。
+function applySuperRevoke(st, { requestId, modelSlot = '', fromId = null }) {
+  const slot = superSlotOk(modelSlot);
+  let known = false;
+  const grant = st.grants.find(g => g.id === requestId
+    && g.kind === 'super');
+  if (grant && (fromId === null
+    || (grant.requesterId || grant.memberId) === fromId)) {
+    known = true;
+    if (slot) {
+      grant.revokedModels = [...new Set(
+        [...(grant.revokedModels || []), slot])];
+      const all = sanitizeSuperModels(grant.models || []);
+      if (all.length && all.every(
+        m => grant.revokedModels.includes(m.slot)))
+        grant.status = 'revoked';
+    } else {
+      grant.status = 'revoked';
+      grant.revokedModels = sanitizeSuperModels(grant.models || [])
+        .map(m => m.slot);
+    }
+    if (grant.status === 'revoked') {
+      const req = st.superRequests.find(r => r.id === requestId);
+      if (req && req.status === 'accepted') req.status = 'declined';
+    }
+  }
+  const incs = st.incoming.filter(g => g.kind === 'super'
+    && (g.requestId || g.id) === requestId
+    && (fromId === null || g.memberId === fromId
+      || (!g.memberId && fromId !== null)));
+  for (const inc of incs) {
+    if (!slot || inc.slot === slot) {
+      inc.status = 'revoked'; known = true;
+    }
+  }
+  if (incs.length) syncSuperOutgoing(st, requestId);
+  return known;
+}
 const relayInflight = new Map(); // grantId -> 并发数
 async function relayDeliver(toUrl, path, payload, timeoutMs = 8000) {
   const ctrl = new AbortController();
@@ -1251,7 +1470,7 @@ const effortOf = b => (EFFORT_LEVELS.includes(b?.effort) ? b.effort : null);
 // 按队长 credentials 读取，全程不出队长机。
 async function relayChatRoute(req, res, b, remoteIp) {
   const st = loadRelayState();
-  if (!friendRateOk(remoteIp, 'relay-chat', 30))
+  if (!friendRateOk(remoteIp, 'relay-chat', 120))
     return json(res, 429, { ok: false, hint: '队长分配模型调用太频繁，稍后再试' }), true;
   const grant = st.grants.find(g => relayTokenOk(g, b.token));
   if (!grant)
@@ -1263,10 +1482,39 @@ async function relayChatRoute(req, res, b, remoteIp) {
   if (grant.status !== 'accepted')
     return json(res, 403, { ok: false, reason: 'relay_pending',
       hint: '队长分配的模型还没确认接受：先在顶部弹窗点接受再用' }), true;
-  const running = relayInflight.get(grant.id) || 0;
+  // 多模型授权校验：调用带 modelSlot 时必须在授权列表内
+  // 且未被单模型撤销，伪造/未授权模型名直拒（密钥不出
+  // 授权方机器，模型选择权也只在授权范围内）。旧调用不带
+  // modelSlot 时用授权首模型（兼容旧队长机单模型）。
+  const grantModels = sanitizeSuperModels(
+    Array.isArray(grant.models) && grant.models.length
+      ? grant.models
+      : (grant.slot ? [grant.slot] : []));
+  const wantSlot = superSlotOk(b.modelSlot || b.model || '');
+  let useSlot = grant.slot;
+  if (wantSlot) {
+    const hitModel = grantModels.find(m => m.slot === wantSlot);
+    if (!hitModel)
+      return json(res, 403, { ok: false,
+        reason: 'super_model_not_granted',
+        hint: `模型「${wantSlot}」不在授权列表内，已拒绝：`
+          + '重新申请授权该模型，或换已授权模型' }), true;
+    if ((grant.revokedModels || []).includes(wantSlot))
+      return json(res, 403, { ok: false, reason: 'relay_revoked',
+        hint: `模型「${wantSlot}」的授权已被撤销，立即失效：`
+          + '重新申请，或换其他已授权模型' }), true;
+    useSlot = hitModel.slot;
+  } else if (b.modelSlot || b.model) {
+    return json(res, 403, { ok: false,
+      reason: 'super_model_not_granted',
+      hint: '模型标识不对，已拒绝：重新申请授权后再用' }), true;
+  }
+  // 并发上限按模型算：同一队友多模型并行各一路，不互相挤
+  const inflightKey = `${grant.id}\0${useSlot}`;
+  const running = relayInflight.get(inflightKey) || 0;
   if (running >= 2)
     return json(res, 429, { ok: false,
-      hint: '队长分配模型同时跑的对话太多，等当前回复完再发' }), true;
+      hint: '这个模型同时跑的对话太多，等当前回复完再发' }), true;
   const messages = (Array.isArray(b.messages) ? b.messages : [])
     .filter(m => m && ['user', 'assistant'].includes(m.role)
       && (typeof m.content === 'string' || Array.isArray(m.content)))
@@ -1278,7 +1526,7 @@ async function relayChatRoute(req, res, b, remoteIp) {
   if (!coreBin())
     return json(res, 503, { ok: false, reason: 'core_outdated',
       hint: '队长机核心组件未就绪，分配模型暂时不可用：让队长更新忆链后再试' }), true;
-  relayInflight.set(grant.id, running + 1);
+  relayInflight.set(inflightKey, running + 1);
   const clientCtl = new AbortController();
   res.once('close', () => { if (!res.writableEnded) clientCtl.abort(); });
   let headersSent = false;
@@ -1294,7 +1542,7 @@ async function relayChatRoute(req, res, b, remoteIp) {
   const sse = obj => { ensureSse(); res.write('data: ' + JSON.stringify(obj) + '\n\n'); };
   try {
     const body = {
-      slot: grant.slot, messages,
+      slot: useSlot, messages,
       sessionId: `team-relay-${grant.id}`,
       useMemory: false,
       ...(effortOf(b) ? { effort: effortOf(b) } : {}),
@@ -1355,8 +1603,8 @@ async function relayChatRoute(req, res, b, remoteIp) {
     streamFailed = true;
     sse({ error: { message: scrubVerbatimText(e.message) } });
   } finally {
-    relayInflight.set(grant.id,
-      Math.max(0, (relayInflight.get(grant.id) || 1) - 1));
+    relayInflight.set(inflightKey,
+      Math.max(0, (relayInflight.get(inflightKey) || 1) - 1));
   }
   ensureSse();
   if (!streamFailed) res.write('data: [DONE]\n\n');
@@ -1372,8 +1620,8 @@ async function relayRoute(req, res, path, method, url) {
     json(res, 200, { ok: true,
       grants: st.grants.map(relayPublicGrant),
       incoming: st.incoming.map(relayPublicIncoming),
-      superRequests: st.superRequests,
-      superOutgoing: st.superOutgoing });
+      superRequests: st.superRequests.map(superPublicRequest),
+      superOutgoing: st.superOutgoing.map(superPublicOutgoing) });
     return true;
   }
   if (method !== 'POST') return false;
@@ -1387,6 +1635,8 @@ async function relayRoute(req, res, path, method, url) {
     '/api/team/super-agent-decline', '/api/team/super-agent-request-send',
     '/api/team/super-agent-decide', '/api/team/super-agent-revoke',
     '/api/team/super-agent-revoke-notice',
+    '/api/team/super-agent-room-apply',
+    '/api/team/super-agent-request-failed',
   ];
   if (!RELAY_PATHS.includes(path)) return false;
   const b = await bodyJson(req, path === '/api/team/model-relay-chat'
@@ -1441,73 +1691,76 @@ async function relayRoute(req, res, path, method, url) {
     trackResponseGeneration(res);
     return relayChatRoute(req, res, b, remoteIp);
   }
-  // ---- 超级智能体局域网收件（0.4.98）----
+  // ---- 超级智能体局域网收件（直发加速路径；房间事件为
+  // 主路径，见 super-agent-room-apply。地址可缺席）----
   if (path === '/api/team/super-agent-request') {
-    if (!friendRateOk(remoteIp, 'super-request', 10))
+    if (!friendRateOk(remoteIp, 'super-request', 20))
       return json(res, 429, { ok: false, hint: '超级智能体申请太频繁，稍后再试' }), true;
     const id = relayName(b.id, '');
-    const captainUrl = friendLanUrl(b.captainUrl);
-    if (!id || !captainUrl)
+    if (!id)
       return json(res, 400, { ok: false, hint: '超级智能体申请信息不对，已拒绝' }), true;
-    st.superRequests = st.superRequests.filter(r => r.id !== id);
-    st.superRequests.push({
+    const req = applySuperRequest(st, {
       id, roomCode: relayName(b.roomCode, ''),
-      captainName: relayName(b.captainName, '队长'), captainUrl,
+      captainName: relayName(b.captainName, '队长'),
+      captainUrl: friendLanUrl(b.captainUrl) || '',
+      requesterId: relayName(b.requesterId, ''),
       sessionId: relayName(b.sessionId, ''),
       sessionTitle: relayName(b.sessionTitle, '对话'),
-      status: 'pending', at: Date.now(),
+      models: sanitizeRequestedSlots(b.models),
+      publicKey: superPubKeyObj(b.publicKey)
+        ? String(b.publicKey).trim() : '',
+      status: 'pending', at: Date.now(), via: 'direct',
     });
-    if (st.superRequests.length > 20) st.superRequests.splice(0, st.superRequests.length - 20);
     saveRelayState();
-    return json(res, 200, { ok: true }), true;
+    return json(res, 200, { ok: true, status: req.status }), true;
   }
   if (path === '/api/team/super-agent-grant') {
     const id = relayName(b.id, '');
     const token = String(b.token || '');
-    const hostUrl = friendLanUrl(b.memberUrl);
     const out = st.superOutgoing.find(r => r.id === id);
-    if (!id || token.length < 32 || !hostUrl || !out)
+    const models = sanitizeSuperModels(
+      Array.isArray(b.models) && b.models.length ? b.models
+        : (b.providerId && b.model
+          ? [{ providerId: relayName(b.providerId, ''),
+            providerName: relayName(b.providerName, ''),
+            model: relayName(b.model, '') }]
+          : (b.model ? [{ slot: superSlotOk(b.model)
+            || `super / ${relayName(b.model, '')}`,
+            providerName: relayName(b.providerName, ''),
+            model: relayName(b.model, '') }] : [])));
+    if (!id || token.length < 32 || !out || !models.length)
       return json(res, 400, { ok: false, hint: '超级智能体授权对不上，已拒绝' }), true;
-    st.incoming = st.incoming.filter(g => g.id !== id);
-    st.incoming.push({
-      id, roomCode: out.roomCode, captainName: out.memberName,
-      captainUrl: hostUrl, providerName: relayName(b.providerName, ''),
-      model: relayName(b.model, ''), token, status: 'accepted',
-      at: Date.now(), kind: 'super', memberName: out.memberName,
-      sessionId: out.sessionId, sessionTitle: out.sessionTitle,
-    });
-    out.status = 'accepted'; out.model = relayName(b.model, '');
+    const created = applySuperGrant(st, out, { token,
+      memberUrl: friendLanUrl(b.memberUrl) || '', models });
+    if (!created.length)
+      return json(res, 400, { ok: false,
+        hint: '授权模型不在申请清单内，已拒绝' }), true;
     saveRelayState();
-    return json(res, 200, { ok: true }), true;
+    return json(res, 200, { ok: true,
+      models: created.map(g => g.slot) }), true;
   }
   if (path === '/api/team/super-agent-decline') {
     const out = st.superOutgoing.find(r => r.id === relayName(b.id, ''));
-    if (out) { out.status = 'declined'; saveRelayState(); }
-    return json(res, 200, { ok: true, known: !!out }), true;
+    if (out && out.status === 'pending') {
+      out.status = 'declined'; saveRelayState();
+    }
+    return json(res, 200, { ok: true, known: !!out,
+      hint: '对方已拒绝，可再申请' }), true;
   }
   if (path === '/api/team/super-agent-revoke-notice') {
     // 对方撤销通知：必须对上授权令牌哈希才生效，局域网
-    // 陌生人凭 id 猜测撤不掉别人的超级智能体。队员侧收到
-    // → 本机 grant 失效+申请置 declined；队长侧收到 →
-    // incoming 失效+发出记录置 declined。
+    // 陌生人凭 id 猜测撤不掉别人的超级智能体。支持单模型
+    // （modelSlot）与整队友撤销，立即失效。
     const id = relayName(b.id, '');
     const hash = String(b.tokenHash || '');
     const grant = st.grants.find(g => g.id === id && g.kind === 'super'
       && g.tokenHash === hash);
-    const inc = st.incoming.find(g => g.id === id && g.kind === 'super'
-      && relayHash(g.token) === hash);
+    const inc = st.incoming.find(g => g.kind === 'super'
+      && (g.requestId || g.id) === id && relayHash(g.token) === hash);
     if (!grant && !inc)
       return json(res, 403, { ok: false, hint: '超级智能体撤销通知对不上，已忽略' }), true;
-    if (grant) {
-      grant.status = 'revoked';
-      const req = st.superRequests.find(r => r.id === id);
-      if (req) req.status = 'declined';
-    }
-    if (inc) {
-      inc.status = 'revoked';
-      const out = st.superOutgoing.find(r => r.id === id);
-      if (out) out.status = 'declined';
-    }
+    applySuperRevoke(st, { requestId: id,
+      modelSlot: b.modelSlot || '', fromId: null });
     saveRelayState();
     return json(res, 200, { ok: true }), true;
   }
@@ -1608,97 +1861,279 @@ async function relayRoute(req, res, path, method, url) {
     return json(res, 200, { ok: true, status: hit.status,
       incoming: relayPublicIncoming(hit) }), true;
   }
-  // ---- 超级智能体本机操作（0.4.98）----
+  // ---- 超级智能体本机操作（进房申请全部模型）----
   if (path === '/api/team/super-agent-request-send') {
-    const toUrl = friendLanUrl(b.toUrl);
-    const captainUrl = friendLanUrl(b.captainUrl);
-    if (!toUrl || !captainUrl || !relayName(b.memberId, ''))
+    // 地址可缺席：房间事件是主路径，直发只是加速。只要
+    // 对方在房间名单里就能申请，不用 IP 添加/先加好友。
+    const memberId = relayName(b.memberId, '');
+    if (!memberId)
       return json(res, 400, { ok: false,
-        hint: '没认准队员或本机局域网地址：确认同一 WiFi、对方打开忆链后重试' }), true;
+        hint: '先选一位房间里的队友再申请' }), true;
+    const toUrl = friendLanUrl(b.toUrl) || '';
+    const captainUrl = friendLanUrl(b.captainUrl) || '';
     const id = `super-${Date.now().toString(36)}${randomBytes(4).toString('hex')}`;
+    const keys = superKeyPair();
     const out = {
       id, roomCode: relayName(b.roomCode, ''),
-      memberId: relayName(b.memberId, ''),
-      memberName: relayName(b.memberName, '队员'),
+      memberId, memberName: relayName(b.memberName, '队员'),
+      requesterId: relayName(b.requesterId, ''),
       sessionId: relayName(b.sessionId, ''),
       sessionTitle: relayName(b.sessionTitle, '对话'),
+      models: sanitizeRequestedSlots(b.models),
+      grantedModels: [], publicKey: keys.publicKey,
+      privateKeyJwk: keys.privateKeyJwk,
       status: 'pending', model: '', at: Date.now(),
+      via: toUrl ? 'room+direct' : 'room',
     };
     st.superOutgoing.push(out);
     if (st.superOutgoing.length > 30) st.superOutgoing.splice(0, st.superOutgoing.length - 30);
     saveRelayState();
-    try {
-      await relayDeliver(toUrl, '/api/team/super-agent-request', {
-        id, roomCode: out.roomCode, captainName: relayName(b.captainName, '队长'),
-        captainUrl, sessionId: out.sessionId, sessionTitle: out.sessionTitle,
+    // 房间事件载荷：前端经 teamPush/teamPushRemote 发出，
+    // 对方前端收到生成本地申请弹窗。公钥在事件里，令牌
+    // 回执密封后只有本机私钥能解。
+    const roomPayload = {
+      requestId: id, toMemberId: memberId,
+      requesterName: relayName(b.captainName, '队长'),
+      captainUrl, sessionId: out.sessionId,
+      sessionTitle: out.sessionTitle, models: out.models,
+      publicKey: keys.publicKey,
+      expiresAt: Date.now() + 72 * 3600 * 1000,
+    };
+    let directDelivered = false; let warn = '';
+    if (toUrl) {
+      try {
+        await relayDeliver(toUrl, '/api/team/super-agent-request', {
+          id, roomCode: out.roomCode,
+          captainName: roomPayload.requesterName, captainUrl,
+          requesterId: out.requesterId, sessionId: out.sessionId,
+          sessionTitle: out.sessionTitle, models: out.models,
+          publicKey: keys.publicKey,
+        }, 4000);
+        directDelivered = true;
+      } catch {
+        warn = '直发没送到，改走房间事件申请（对方在房里就能收到）';
+      }
+    }
+    return json(res, 200, { ok: true,
+      request: superPublicOutgoing(out), roomPayload,
+      directDelivered, ...(warn ? { warn } : {}) }), true;
+  }
+  if (path === '/api/team/super-agent-request-failed') {
+    // 房间事件与直发都没送到：前端回报，申请置失败可重试
+    const out = st.superOutgoing.find(r => r.id === relayName(b.id, ''));
+    if (out && out.status === 'pending') {
+      out.status = 'failed'; saveRelayState();
+    }
+    return json(res, 200, { ok: true, known: !!out }), true;
+  }
+  if (path === '/api/team/super-agent-room-apply') {
+    // 房间事件落账：前端把 pull 到的 super-* 事件转发本机
+    // sidecar。只认发给我的、发送者对得上对方的事件；
+    // 发送者身份由队长机 core 按成员令牌鉴权（事件 memberId
+    // 不是 payload 自报），冒名申请/回执/撤销在此再验一遍。
+    const myId = relayName(b.myId, '');
+    const ev = b.event && typeof b.event === 'object' ? b.event : {};
+    const fromId = relayName(ev.memberId, '');
+    const p = ev.payload && typeof ev.payload === 'object'
+      ? ev.payload : {};
+    const toId = relayName(p.toMemberId, '');
+    if (!myId || !fromId || fromId === myId || toId !== myId)
+      return json(res, 200, { ok: true, known: false,
+        applied: false }), true;
+    const roomCode = relayName(b.roomCode, '');
+    if (ev.type === 'super-request') {
+      const id = relayName(p.requestId, '');
+      const expiresAt = Number(p.expiresAt) || 0;
+      if (!id || (expiresAt && expiresAt < Date.now()))
+        return json(res, 200, { ok: true, known: false,
+          applied: false, hint: '申请已过期，可让对方再申请' }), true;
+      const req = applySuperRequest(st, {
+        id, roomCode,
+        captainName: relayName(p.requesterName, '队长'),
+        captainUrl: friendLanUrl(p.captainUrl) || '',
+        requesterId: fromId,
+        sessionId: relayName(p.sessionId, ''),
+        sessionTitle: relayName(p.sessionTitle, '对话'),
+        models: sanitizeRequestedSlots(p.models),
+        publicKey: superPubKeyObj(p.publicKey)
+          ? String(p.publicKey).trim() : '',
+        status: 'pending', at: Date.now(), via: 'room',
       });
-    } catch (e) { out.status = 'failed'; saveRelayState(); throw e; }
-    return json(res, 200, { ok: true, request: out }), true;
+      saveRelayState();
+      return json(res, 200, { ok: true, known: true,
+        applied: req.status === 'pending',
+        status: req.status }), true;
+    }
+    if (ev.type === 'super-response') {
+      const id = relayName(p.requestId, '');
+      const out = st.superOutgoing.find(r => r.id === id);
+      if (!out || out.memberId !== fromId)
+        return json(res, 200, { ok: true, known: false,
+          applied: false }), true;
+      if (!p.accept) {
+        if (out.status === 'pending') out.status = 'declined';
+        saveRelayState();
+        return json(res, 200, { ok: true, known: true,
+          applied: true, status: out.status,
+          hint: '对方已拒绝，可再申请' }), true;
+      }
+      const opened = superUnseal(out.privateKeyJwk, id, p.sealed);
+      if (!opened)
+        return json(res, 200, { ok: true, known: true,
+          applied: false,
+          hint: '授权回执解不开（可能不是发给你的），已忽略' }), true;
+      const created = applySuperGrant(st, out, {
+        token: String(opened.token || ''),
+        memberUrl: friendLanUrl(opened.memberUrl)
+          || friendLanUrl(p.memberUrl)
+          || friendLanUrl(b.memberUrlHint) || '',
+        models: opened.models,
+      });
+      saveRelayState();
+      return json(res, 200, { ok: true, known: true,
+        applied: created.length > 0, status: out.status,
+        models: created.map(g => g.slot) }), true;
+    }
+    if (ev.type === 'super-revoke') {
+      const id = relayName(p.requestId, '');
+      const known = applySuperRevoke(st, { requestId: id,
+        modelSlot: p.modelSlot || '', fromId });
+      saveRelayState();
+      return json(res, 200, { ok: true, known,
+        applied: known }), true;
+    }
+    return json(res, 200, { ok: true, known: false,
+      applied: false }), true;
   }
   if (path === '/api/team/super-agent-decide') {
     const hit = st.superRequests.find(r => r.id === b.id);
     if (!hit)
       return json(res, 404, { ok: false, hint: '这份超级智能体申请已处理或已过期' }), true;
+    const roomBase = { requestId: hit.id,
+      toMemberId: hit.requesterId || '' };
     if (!b.accept) {
       hit.status = 'declined'; saveRelayState();
-      try { await relayDeliver(hit.captainUrl, '/api/team/super-agent-decline', { id: hit.id }, 4000); } catch { /* 本地已拒绝 */ }
-      return json(res, 200, { ok: true, status: 'declined' }), true;
+      let directDelivered = false;
+      if (hit.captainUrl) {
+        try {
+          await relayDeliver(hit.captainUrl,
+            '/api/team/super-agent-decline', { id: hit.id }, 4000);
+          directDelivered = true;
+        } catch { /* 房间事件回执兜底 */ }
+      }
+      return json(res, 200, { ok: true, status: 'declined',
+        directDelivered,
+        roomPayload: { ...roomBase, accept: false },
+        hint: '已拒绝，对方可再申请' }), true;
     }
-    const providerId = relayName(b.providerId, '');
-    const model = relayName(b.model, '');
-    const memberUrl = friendLanUrl(b.memberUrl);
-    if (!providerId || !model || !memberUrl)
-      return json(res, 400, { ok: false, hint: '先选一个你已配置的模型再同意，密钥只留在你电脑' }), true;
+    // 同意授权全部所选模型：前端传本机模型清单（已与申请
+    // 清单取交集），sidecar 再按申请清单白名单过滤，清单
+    // 外模型不授权。旧单模型字段兼容。
+    let models = sanitizeSuperModels(
+      Array.isArray(b.models) && b.models.length ? b.models
+        : (b.providerId && b.model
+          ? [{ providerId: relayName(b.providerId, ''),
+            providerName: relayName(b.providerName, ''),
+            model: relayName(b.model, '') }] : []));
+    if (Array.isArray(hit.models) && hit.models.length)
+      models = models.filter(m => hit.models.includes(m.slot));
+    if (!models.length)
+      return json(res, 400, { ok: false,
+        hint: '申请的模型你本机没有（或还没配置自己的模型）：'
+          + '到设置 → 模型添加后再同意，密钥只留在你电脑' }), true;
+    const memberUrl = friendLanUrl(b.memberUrl) || '';
     const token = randomBytes(24).toString('hex');
     const grant = {
-      id: hit.id, roomCode: hit.roomCode, memberId: 'captain',
-      memberName: hit.captainName, providerId,
-      providerName: relayName(b.providerName, providerId), model,
-      slot: `${providerId} / ${model}`, tokenHash: relayHash(token),
-      toUrl: hit.captainUrl, status: 'accepted', kind: 'super',
+      id: hit.id, roomCode: hit.roomCode,
+      memberId: hit.requesterId || 'captain',
+      requesterId: hit.requesterId || '',
+      memberName: hit.captainName,
+      providerId: models[0].providerId,
+      providerName: models[0].providerName, model: models[0].model,
+      slot: models[0].slot, models, revokedModels: [],
+      tokenHash: relayHash(token), toUrl: hit.captainUrl || '',
+      status: 'accepted', kind: 'super',
+      sessionId: hit.sessionId, sessionTitle: hit.sessionTitle,
       usage: { calls: 0, prompt: 0, reply: 0, total: 0, lastAt: 0 },
       createdAt: Date.now(), acceptedAt: Date.now(),
     };
     st.grants = st.grants.filter(g => g.id !== hit.id);
     st.grants.push(grant);
     hit.status = 'accepted'; saveRelayState();
-    try {
-      await relayDeliver(hit.captainUrl, '/api/team/super-agent-grant', {
-        id: hit.id, token, memberUrl, providerName: grant.providerName, model,
-      });
-    } catch (e) { grant.status = 'revoked'; hit.status = 'pending'; saveRelayState(); throw e; }
-    return json(res, 200, { ok: true, status: 'accepted', model }), true;
+    // 令牌密封进房间回执（只有申请者私钥能解）；直发加速
+    // 失败不回滚授权，房间路径独立可用
+    const sealed = hit.publicKey
+      ? superSeal(hit.publicKey, hit.id,
+        { token, memberUrl, models }) : null;
+    let directDelivered = false; let warn = '';
+    if (hit.captainUrl) {
+      try {
+        await relayDeliver(hit.captainUrl,
+          '/api/team/super-agent-grant', {
+            id: hit.id, token, memberUrl, models,
+            providerName: grant.providerName, model: grant.model,
+          }, 4000);
+        directDelivered = true;
+      } catch {
+        warn = '直发授权没送到，改走房间事件回执';
+      }
+    }
+    if (!memberUrl)
+      warn = (warn ? `${warn}；` : '')
+        + '没拿到本机局域网地址：对方调用时可能连不上，'
+        + '确认连了 WiFi 后让对方重新申请';
+    return json(res, 200, { ok: true, status: 'accepted',
+      model: grant.model, models: models.map(m => m.slot),
+      directDelivered,
+      roomPayload: { ...roomBase, accept: true, sealed,
+        memberUrl },
+      ...(warn ? { warn } : {}) }), true;
   }
   if (path === '/api/team/super-agent-revoke') {
+    // 撤销单模型（id=incoming 或带 modelSlot）或整队友
+    // （id=requestId 且 scope=all / 无 modelSlot）。本机先
+    // 撤销立即失效，再房间事件+直发双路通知对方。
     const id = relayName(b.id, '');
-    const inc = st.incoming.find(g => g.id === id && g.kind === 'super');
-    const grant = st.grants.find(g => g.id === id && g.kind === 'super');
-    const out = st.superOutgoing.find(r => r.id === id);
-    const req = st.superRequests.find(r => r.id === id);
-    if (!inc && !grant && !out && !req)
+    const incById = st.incoming.find(g => g.id === id
+      && g.kind === 'super');
+    const requestId = incById
+      ? (incById.requestId || incById.id) : id;
+    const grant = st.grants.find(g => g.id === requestId
+      && g.kind === 'super');
+    const out = st.superOutgoing.find(r => r.id === requestId);
+    const req = st.superRequests.find(r => r.id === requestId);
+    const incs = st.incoming.filter(g => g.kind === 'super'
+      && (g.requestId || g.id) === requestId);
+    if (!grant && !out && !req && !incs.length)
       return json(res, 404, { ok: false, hint: '这份超级智能体授权已不存在' }), true;
-    // 先本地撤销立即失效，再尽力通知对方同步失效；
-    // 通知不到明示 warn，不假装对方已知道。
-    const peerUrl = inc?.captainUrl || grant?.toUrl || '';
-    const tokenHash = inc ? relayHash(inc.token)
+    const modelSlot = b.scope === 'all' ? ''
+      : (superSlotOk(b.modelSlot) || incById?.slot || '');
+    const peerId = grant
+      ? (grant.requesterId || grant.memberId)
+      : (out?.memberId || incs[0]?.memberId || '');
+    const peerUrl = incs[0]?.captainUrl || grant?.toUrl || '';
+    const tokenHash = incs[0] ? relayHash(incs[0].token)
       : grant ? grant.tokenHash : '';
-    if (inc) inc.status = 'revoked';
-    if (grant) grant.status = 'revoked';
-    if (out) out.status = 'declined';
-    if (req) req.status = 'declined';
+    applySuperRevoke(st, { requestId, modelSlot, fromId: null });
+    if (req && !grant && req.status === 'pending')
+      req.status = 'declined';
     saveRelayState();
-    let warn = '';
+    let directDelivered = false;
     if (peerUrl && tokenHash) {
       try {
         await relayDeliver(peerUrl,
           '/api/team/super-agent-revoke-notice',
-          { id, tokenHash }, 4000);
-      } catch {
-        warn = '已在本机撤销并立即失效；没通知到对方，他那边下次调用时会明示失效';
-      }
+          { id: requestId, tokenHash, modelSlot }, 4000);
+        directDelivered = true;
+      } catch { /* 房间事件通知兜底 */ }
     }
     return json(res, 200, { ok: true,
-      hint: '已撤销，立即失效', ...(warn ? { warn } : {}) }), true;
+      hint: modelSlot
+        ? `已撤销模型「${modelSlot}」，立即失效`
+        : '已撤销全部模型授权，立即失效',
+      directDelivered,
+      roomPayload: { requestId, toMemberId: peerId,
+        modelSlot, scope: modelSlot ? 'model' : 'all' } }), true;
   }
   return false;
 }
@@ -1724,6 +2159,8 @@ async function relayMemberChat(req, res, b) {
       headers: { 'content-type': 'application/json', 'x-memchain-client': '1' },
       body: JSON.stringify({
         token: hit.token, messages: b.messages,
+        // 多模型授权：带模型标识，队友机按授权列表校验
+        ...(hit.slot ? { modelSlot: hit.slot } : {}),
         ...(effortOf(b) ? { effort: effortOf(b) } : {}),
         ...(b.domains ? { domains: b.domains } : {}),
         ...(b.role ? { role: b.role } : {}),
@@ -1737,8 +2174,11 @@ async function relayMemberChat(req, res, b) {
   if (!upstream.ok || ctype.includes('application/json')) {
     let body = {};
     try { body = await upstream.json(); } catch { body = {}; }
-    if (body.reason === 'relay_revoked' || body.reason === 'relay_invalid') {
+    if (body.reason === 'relay_revoked' || body.reason === 'relay_invalid'
+      || body.reason === 'super_model_not_granted') {
       hit.status = 'revoked';
+      if (hit.kind === 'super')
+        syncSuperOutgoing(st, hit.requestId || hit.id);
       saveRelayState();
     }
     return json(res, upstream.status || 502, { ok: false,
@@ -1797,6 +2237,7 @@ async function superSlotCall(slot, prompt, b, signal, onDelta, laneIdx = 0, onTo
       method: 'POST',
       headers: { 'content-type': 'application/json', 'x-memchain-client': '1' },
       body: JSON.stringify({ token: hit.token,
+        ...(hit.slot ? { modelSlot: hit.slot } : {}),
         messages: [{ role: 'user', content: prompt }],
         ...(effortOf(b) ? { effort: effortOf(b) } : {}) }),
       // 0.6.4 长推理无硬停：队员路只认早停/用户停止信号，
@@ -1925,6 +2366,8 @@ async function superMultiCompute(b, onEvent = () => {}, signal) {
   // 降级多信号账：每轮结束记带证据事实数，尾部连续无增长
   // 轮数=零突破轮数；窗口内有新事实绝不提议
   const factRounds = [];
+  let pivotRounds = 0; // 零突破换思路扩路轮数（上限2）
+  let conclusionGate = null;
   const noteFactRound = () => factRounds.push(
     board.snapshot().facts.filter(f => f.id > 0 && f.evidence && !f.refuted).length);
   // 事实即时上板：新 fact 一产出就推 board-fact 事件（与
@@ -1975,6 +2418,12 @@ async function superMultiCompute(b, onEvent = () => {}, signal) {
     const sig = snap.facts.length + snap.intents.length;
     if (sig !== lastBoardSignal) { lastBoardSignal = sig; wakeBoard(); }
   });
+  // 侦察画像先行+假设锦标赛开局播种（提速文献）
+  const reconSeed = board.seedReconTournament(
+    Array.isArray(b.attachments) ? b.attachments : []);
+  if (reconSeed)
+    onEvent({ event: 'progress', kind: 'recon',
+      text: reconSeed.text });
   // 人注入 Hint：请求 hints 数组 + 任务文本 HINT: 行，待吸收
   for (const h of (Array.isArray(b.hints) ? b.hints : []))
     board.addHint(String(h || ''), 'human');
@@ -2511,7 +2960,7 @@ async function superMultiCompute(b, onEvent = () => {}, signal) {
       goalStopped = false; graceAborted = false;
       board.logTrace('board', 'lane-reset', '早停撤销后重建各路信号，黑板保留继续跟进');
     }
-    const claimCap = slots.length * 3;
+    let claimCap = slots.length * 3;
     let claims = 0;
     let replans = 0;
     let replanning = false;
@@ -2542,6 +2991,32 @@ async function superMultiCompute(b, onEvent = () => {}, signal) {
         steps.push({ agent: steps[rl].agent, phase: 'reason重规划', text: rt });
         factsAtReason = board.facts.length;
       } catch { break; }
+    }
+    // Observer 纠偏（提速文献）：停滞/重复/证伪过高/空转
+    // 才写 Hint 纠偏，不抢执行决策、不独跑（规划薄执行厚）
+    const obsHints = board.observerCheck({
+      roundsNoNewFact: factRounds.length >= 3
+        && factRounds[factRounds.length - 1]
+          === factRounds[factRounds.length - 3] ? 2 : 0,
+      totalRounds: factRounds.length,
+      toolRounds: board.snapshot().toolEvents?.length ?? 0,
+    });
+    if (obsHints > 0)
+      onEvent({ event: 'progress', kind: 'observer',
+        text: `Observer 纠偏：写入 ${obsHints} 条纠偏 Hint（停滞/重复/空转触发）` });
+    // 零突破换思路扩路：无可认领意图且未达成时不收尾，
+    // 自动补出题人角度/假设锦标赛/换入口/复核前提四条
+    // 互斥意图继续并行（上限 2 轮，近重复自动拦截）
+    if (!board.goal && !signal?.aborted && !budgetStopped
+      && board.claimable() === 0
+      && shouldPivot({ goal: !!board.goal, claimable: 0,
+        evidencedRounds: factRounds, pivotRounds })) {
+      const added = board.addPivotIntents();
+      if (added > 0) {
+        pivotRounds++; claimCap += added;
+        onEvent({ event: 'progress', kind: 'pivot',
+          text: `零突破换思路扩路（第 ${pivotRounds} 轮）：新增 ${added} 条换思路方向并行验证，不判无解` });
+      }
     }
     if (board.goal || signal?.aborted || budgetStopped
       || board.claimable() === 0) break;
@@ -2634,6 +3109,20 @@ async function superMultiCompute(b, onEvent = () => {}, signal) {
     noteFactRound();
     for (const r of follow)
       if (r.status === 'fulfilled') steps.push(...r.value);
+    // 本轮零新带证据事实=零突破：换思路扩路再跑，不原地
+    // 重复同一方向、更不收尾判无解（上限 2 轮）
+    if (!board.goal && !signal?.aborted && !budgetStopped
+      && shouldPivot({ goal: !!board.goal,
+        claimable: board.claimable(),
+        evidencedRounds: factRounds, pivotRounds })) {
+      const added = board.addPivotIntents();
+      if (added > 0) {
+        pivotRounds++; claimCap += added;
+        onEvent({ event: 'progress', kind: 'pivot',
+          text: `零突破换思路扩路（第 ${pivotRounds} 轮）：新增 ${added} 条换思路方向并行验证，不判无解` });
+        continue;
+      }
+    }
     if (board.goal || signal?.aborted || budgetStopped
       || claims >= claimCap) break;
     }
@@ -2821,6 +3310,24 @@ async function superMultiCompute(b, onEvent = () => {}, signal) {
       }
     }
   }
+  // 结论证据门控（终局出口）：汇总判无解但穷尽清单+工具
+  // 证据不齐 → 改写未突破+缺项+下一步换思路，不把没找到
+  // 说成不存在；证据齐才附清单放行
+  if (!board.goal && final) {
+    const guarded = guardConclusion(final, board.snapshot());
+    conclusionGate = { intercepted: guarded.intercepted,
+      claim: guarded.claim?.phrase || null,
+      missing: guarded.assessment?.missing || [] };
+    if (guarded.intercepted) {
+      final = guarded.text;
+      board.logTrace('board', 'conclusion-gate',
+        `判无解拦截改报未突破，缺：${conclusionGate.missing.join('；')}`);
+      onEvent({ event: 'progress', kind: 'conclusion-gate',
+        text: '结论门控：证据不足不判无解，已改报未突破并列下一步换思路方向' });
+    } else if (guarded.claim) {
+      final = guarded.text;
+    }
+  }
   planningEvent('规划收尾',
     ` · 总输出约 ${totalTokens()}，规划占比 ${totalTokens() ? Math.round(planningTokens / totalTokens() * 100) : 0}%`);
   board.logTrace('board', 'planning-budget',
@@ -2847,6 +3354,7 @@ async function superMultiCompute(b, onEvent = () => {}, signal) {
     verifier: { ran: verifierRan, refuted: verifierRefuted },
     specialties: slots.map((_, i) => laneSpecialty(labels[i], i).label),
     downgradeChoice: downgradeChoice || null,
+    pivotRounds, conclusionGate,
   };
   steps.push({ agent: '效率', phase: 'efficiency',
     text: `难度 ${efficiency.difficulty}（${efficiency.signals.join('、') || '无硬信号'}）；`

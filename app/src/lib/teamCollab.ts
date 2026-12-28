@@ -258,6 +258,19 @@ export interface TeamCollabState {
   /** 归约层拒绝的接管/改派（最近若干条，同 Rust）：在线
    * 未同意时事件不生效且在此明示原因，不假报成功。 */
   takeoverRejections: TeamTakeoverRejection[];
+  /** 超级智能体房间申请 requestId -> 状态（super-request/
+   * response/revoke 事件归约；令牌密封回执不进归约视图，
+   * 落账走 sidecar room-apply） */
+  superRoom: Record<string, TeamSuperRoomRequest>;
+}
+export interface TeamSuperRoomRequest {
+  requestId: string;
+  fromMemberId: string;
+  toMemberId: string;
+  models: string[];
+  sessionId: string;
+  status: 'pending' | 'accepted' | 'declined' | 'revoked';
+  seq: number;
 }
 export interface TeamTakeoverRejection {
   seq: number;
@@ -445,6 +458,16 @@ export function mergeTeamEvents(
         subtaskByParent.set(parent, byParent + 1);
         subtaskByMember.set(from, byMember + 1);
       }
+    } else if (e.type === 'super-request'
+      || e.type === 'super-response' || e.type === 'super-revoke') {
+      // 超级申请事件每申请每类只留最新（撤销按模型分开留），
+      // 防申请/回执在事件集里无限堆积；落账去重在 sidecar
+      const pp = obj(e.payload);
+      const key = `${e.type}\0${str(pp.requestId)}`
+        + (e.type === 'super-revoke'
+          ? `\0${str(pp.modelSlot)}` : '');
+      if (seenLatest.has(key)) keep[i] = false;
+      else seenLatest.add(key);
     } else if (e.type === 'chat') {
       chatKept++;
       if (chatKept > MAX_TEAM_CHAT_EVENTS) keep[i] = false;
@@ -549,6 +572,7 @@ export function reduceTeamEvents(events: TeamEvent[]): TeamCollabState {
     ready: {}, dissolved: false, announcement: '',
     roomCode: '', skillScopes: {}, modelAssigns: {},
     takeoverRequests: {}, takeoverRejections: [],
+    superRoom: {},
   };
   const taskById = new Map<string, TeamTask>();
   const chatIds = new Set<string>();
@@ -616,6 +640,10 @@ export function reduceTeamEvents(events: TeamEvent[]): TeamCollabState {
       case 'join':
         if (from) departed.delete(from);
         if (from && !st.members.includes(from)) st.members.push(from);
+        // 被踢后手动凭码重进成功：黑名单同步摘除（同 Rust），
+        // 模型列表/申请资格随 profile 心跳恢复，不被旧黑
+        // 名单误挡；队长 unban 路径保留（只摘名单不拉回）
+        if (from) st.banned = st.banned.filter((m) => m !== from);
         break;
       case 'profile':
         if (from) {
@@ -920,6 +948,44 @@ export function reduceTeamEvents(events: TeamEvent[]): TeamCollabState {
         st.modelAssigns[who] = {
           model: str(p.model).slice(0, 160), seq: ev.seq,
         };
+        break;
+      }
+      case 'super-request': {
+        // 进房申请全部模型：申请者与目标都须是房里真实成员
+        // （队长或在册/有资料队员），同 id 重发不覆盖已定局
+        const requestId = str(p.requestId);
+        const to = str(p.toMemberId);
+        const known = (id: string) => id === CAPTAIN_ID
+          || isKnownMember(id);
+        if (!requestId || !from || from === to
+          || !known(from) || !known(to)
+          || st.superRoom[requestId]) break;
+        st.superRoom[requestId] = {
+          requestId, fromMemberId: from, toMemberId: to,
+          models: asNameList(p.models, MAX_AVAILABLE_MODELS),
+          sessionId: str(p.sessionId),
+          status: 'pending', seq: ev.seq,
+        };
+        break;
+      }
+      case 'super-response': {
+        // 只有被申请者本人回执有效，首个回执定局
+        const req = st.superRoom[str(p.requestId)];
+        if (req && req.status === 'pending'
+          && req.toMemberId === from) {
+          req.status = p.accept === true ? 'accepted' : 'declined';
+        }
+        break;
+      }
+      case 'super-revoke': {
+        // 撤销只认申请双方本人发出；整队友撤销置 revoked，
+        // 单模型撤销不改整体状态（其余模型仍授权）
+        const req = st.superRoom[str(p.requestId)];
+        if (req && (from === req.fromMemberId
+          || from === req.toMemberId)
+          && !str(p.modelSlot)) {
+          req.status = 'revoked';
+        }
         break;
       }
       default:

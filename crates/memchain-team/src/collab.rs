@@ -32,7 +32,7 @@ pub const CHAT_PAYLOAD_MAX_BYTES: usize = 262_144;
 /// 文件超限明说改走任务对话附件。
 pub const CHAT_ATTACHMENT_MAX_BYTES: usize = 180_000;
 /// 远程（局域网成员机）可推的事件类型白名单。
-pub const REMOTE_KINDS: [&str; 9] = [
+pub const REMOTE_KINDS: [&str; 12] = [
     "chat",
     "profile",
     "task-status",
@@ -44,6 +44,12 @@ pub const REMOTE_KINDS: [&str; 9] = [
     // 接管同意/拒绝回执：只有被请求队员本人能发（归约层
     // 按 requestId 对人，冒名回执不生效）
     "takeover-response",
+    // 超级智能体进房申请全部模型（2026-12-28）：只要在
+    // 同一房间就能申请队友全部模型，不用 IP 添加/先加
+    // 好友。申请/密封授权回执/撤销经房间事件传输，归约层
+    // 按 requestId 对人（只有被申请者回执、申请双方撤销
+    // 有效），令牌只在密封回执里、明文不进房间日志。
+    "super-request", "super-response", "super-revoke",
 ];
 /// 队长专属类型：远程一律拒绝（防成员伪造分派/镜像/转让/
 /// 技能作用域/改房间码）。skill-scope 是队长给对话定的
@@ -183,7 +189,8 @@ pub fn authorize_push_ex(
     // skill-scope/room-code：远程已在上面按队长专属拒绝，
     // 本地队长推也要卡 64KB（同小事件防灌爆口径放宽一档，
     // 作用域名单比资料/公告长）。
-    if matches!(kind, "skill-scope" | "room-code" | "model-assign" | "takeover-request")
+    if matches!(kind, "skill-scope" | "room-code" | "model-assign" | "takeover-request"
+        | "super-request" | "super-response" | "super-revoke")
         && payload_bytes > CAPTAIN_SCOPE_EVENT_MAX_BYTES
     {
         return Err(format!("{kind} 事件内容太大，已拒绝"));
@@ -357,7 +364,24 @@ pub struct CollabState {
     /// 归约层拒绝的接管/改派（最近若干条）：在线未同意时
     /// 事件不生效且在此明示原因，界面/队长不假报成功。
     pub takeover_rejections: Vec<TakeoverRejection>,
+    /// 超级智能体房间申请 requestId -> 状态（super-request/
+    /// response/revoke 归约；密封令牌不进归约视图）
+    pub super_room: BTreeMap<String, SuperRoomRequest>,
     pub last_seq: u64,
+}
+
+/// 一次超级智能体房间申请（进房申请全部模型）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SuperRoomRequest {
+    pub request_id: String,
+    pub from_member_id: String,
+    pub to_member_id: String,
+    /// 申请的模型 slot 清单（空=申请全部）
+    pub models: Vec<String>,
+    pub session_id: String,
+    /// pending / accepted / declined / revoked
+    pub status: String,
+    pub seq: u64,
 }
 
 /// 一次接管请求-同意握手。
@@ -650,6 +674,13 @@ pub fn reduce_events(events: &[CollabEvent]) -> CollabState {
                 departed.remove(member);
                 if !member.is_empty() && !st.members.iter().any(|m| m == member) {
                     st.members.push(member.to_string());
+                }
+                // 被踢后手动凭码重进成功：黑名单同步摘除，
+                // 模型列表/申请资格随 profile 心跳恢复，不被
+                // 旧黑名单误挡；队长 unban 路径保留（只摘
+                // 名单不自动拉回，见 unban 分支）
+                if !member.is_empty() {
+                    st.banned.retain(|m| m != member);
                 }
             }
             "profile" => {
@@ -1094,6 +1125,79 @@ pub fn reduce_events(events: &[CollabEvent]) -> CollabState {
                         let model: String =
                             pstr(p, "model").chars().take(160).collect();
                         st.model_assigns.insert(who, (model, ev.seq));
+                    }
+                }
+            }
+            "super-request" => {
+                // 进房申请全部模型：申请者与目标都须是房里
+                // 真实成员（队长或在册/有资料队员），同 id
+                // 重发不覆盖已定局（与前端 teamCollab 同口径）
+                let request_id = pstr(p, "requestId");
+                let to = pstr(p, "toMemberId");
+                let known = |id: &str| {
+                    id == CAPTAIN_ID
+                        || is_known_member(&st, id, &ever_profile, &departed)
+                };
+                if !request_id.is_empty()
+                    && !member.is_empty()
+                    && member != to
+                    && known(member)
+                    && known(&to)
+                    && !st.super_room.contains_key(&request_id)
+                {
+                    let models: Vec<String> = p
+                        .get("models")
+                        .and_then(Value::as_array)
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(Value::as_str)
+                                .map(|x| x.trim().chars().take(160).collect())
+                                .filter(|x: &String| !x.is_empty())
+                                .take(MAX_AVAILABLE_MODELS)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    st.super_room.insert(
+                        request_id.clone(),
+                        SuperRoomRequest {
+                            request_id,
+                            from_member_id: member.to_string(),
+                            to_member_id: to,
+                            models,
+                            session_id: pstr(p, "sessionId"),
+                            status: "pending".into(),
+                            seq: ev.seq,
+                        },
+                    );
+                }
+            }
+            "super-response" => {
+                // 只有被申请者本人回执有效，首个回执定局
+                let request_id = pstr(p, "requestId");
+                if let Some(req) = st.super_room.get_mut(&request_id) {
+                    if req.status == "pending" && req.to_member_id == member {
+                        req.status = if p
+                            .get("accept")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false)
+                        {
+                            "accepted".into()
+                        } else {
+                            "declined".into()
+                        };
+                    }
+                }
+            }
+            "super-revoke" => {
+                // 撤销只认申请双方本人发出；整队友撤销置
+                // revoked，单模型撤销不改整体状态
+                let request_id = pstr(p, "requestId");
+                if let Some(req) = st.super_room.get_mut(&request_id) {
+                    if (member == req.from_member_id
+                        || member == req.to_member_id)
+                        && pstr(p, "modelSlot").is_empty()
+                    {
+                        req.status = "revoked".into();
                     }
                 }
             }
@@ -1986,6 +2090,62 @@ mod tests {
         ];
         let st4 = reduce_events(&log4);
         assert_eq!(st4.pending_transfer_captain_id, "member-old");
+    }
+    #[test]
+    fn super_room_request_response_revoke_and_rejoin_unbans() {
+        // 进房申请全部模型：远程三类在白名单、payload 上限
+        for kind in ["super-request", "super-response", "super-revoke"] {
+            assert!(authorize_push(kind, true, true, "m1", 100, None).is_ok(),
+                "{kind} 远程成员可发");
+            assert!(authorize_push(kind, true, true, "m1", 70_000, None).is_err(),
+                "{kind} 超 64KB 拒");
+        }
+        let log = vec![
+            ev(1, "join", "m1", json!(null)),
+            ev(2, "profile", "m1", json!({"name":"小明","model":"a / m1",
+                "availableModels":["a / m1","b / m2"]})),
+            ev(3, "super-request", "captain",
+                json!({"requestId":"r1","toMemberId":"m1",
+                    "models":["a / m1","b / m2"],"sessionId":"s1"})),
+            // 房外人/伪造回执不生效
+            ev(4, "super-request", "outsider",
+                json!({"requestId":"rX","toMemberId":"m1","models":[]})),
+            ev(5, "super-response", "m2",
+                json!({"requestId":"r1","accept":true})),
+        ];
+        let st = reduce_events(&log);
+        assert_eq!(st.super_room.len(), 1, "房外申请不入归约");
+        assert_eq!(st.super_room["r1"].status, "pending",
+            "冒名回执不生效");
+        assert_eq!(st.super_room["r1"].models.len(), 2, "全部模型清单");
+        let mut log2 = log.clone();
+        log2.push(ev(6, "super-response", "m1",
+            json!({"requestId":"r1","accept":true})));
+        log2.push(ev(7, "super-revoke", "m2",
+            json!({"requestId":"r1"})));
+        assert_eq!(reduce_events(&log2).super_room["r1"].status,
+            "accepted", "本人同意生效、外人撤销无效");
+        log2.push(ev(8, "super-revoke", "m1",
+            json!({"requestId":"r1","modelSlot":"a / m1"})));
+        assert_eq!(reduce_events(&log2).super_room["r1"].status,
+            "accepted", "单模型撤销不改整体");
+        log2.push(ev(9, "super-revoke", "captain",
+            json!({"requestId":"r1"})));
+        assert_eq!(reduce_events(&log2).super_room["r1"].status,
+            "revoked", "整队友撤销生效");
+        // 被踢后手动重进 join 摘黑名单，模型资料恢复
+        let log3 = vec![
+            ev(1, "join", "m1", json!(null)),
+            ev(2, "kick", "captain", json!({"memberId":"m1"})),
+            ev(3, "join", "m1", json!(null)),
+            ev(4, "profile", "m1", json!({"name":"小明","model":"a / m1",
+                "availableModels":["a / m1","b / m2"]})),
+        ];
+        let st3 = reduce_events(&log3);
+        assert!(st3.banned.is_empty(), "重进摘黑名单");
+        assert!(st3.members.iter().any(|m| m == "m1"));
+        assert_eq!(st3.profiles["m1"].available_models.len(), 2,
+            "重进后全部模型恢复可见");
     }
     #[test]
     fn model_assign_captain_only_and_available_models() {

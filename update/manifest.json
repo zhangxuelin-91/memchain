@@ -1,8 +1,8 @@
 {
-  "version": "0.6.8",
-  "packageUrl": "package-0.6.8.json",
-  "sha256": "8ee4a713a234beb6dd9d8214db21aafed63191ce50b1d46c8d8c6015a724d794",
-  "notes": "超级智能体局域网地址修复",
+  "version": "0.6.9",
+  "packageUrl": "package-0.6.9.json",
+  "sha256": "9bae9f5f059951fe46fa4c9a35b8d0e8972a1357c4ae726d4bcc956725c732ec",
+  "notes": "进房申请队友全部模型组超级智能体",
   "installer": {
     "version": "0.6.4",
     "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.6.4/MemChain_0.6.4_x64-setup.exe",

@@ -9,6 +9,7 @@ pub mod execute;
 pub mod failover;
 pub mod guard;
 pub mod rate;
+pub mod solution_gate;
 pub mod speed;
 pub mod tools;
 pub mod top2;
@@ -37,6 +38,11 @@ pub use top2::{
     pipeline_repair, pipeline_validate, rtk_compress, run_pipeline, Compressed, Lesson,
     ObserverHint, ObserverStats, PipelineOutcome, StageLog, TargetProfile, ToolCall,
     PROFILE_TAG,
+};
+pub use solution_gate::{
+    assess_no_solution_evidence, detect_no_solution_claim,
+    guard_conclusion, observer_hints, pivot_intents, recon_profile,
+    should_pivot, summarize_tool_output, tournament_intents,
 };
 pub use rate::{estimate_tokens, LaneRate, RateSnapshot, RateTracker};
 pub use vision::{

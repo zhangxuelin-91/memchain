@@ -1,0 +1,348 @@
+//! 结论证据门控 + 提速文献机制（2026-12-28 Avery：明明
+//! 有解却说没有解、思路不明确；文献
+//! 忆链CTF解题提速文献-20261228）。通用机制不针对特定题，
+//! 与 sidecar/solution-gate.mjs 同口径：
+//! - 禁止无证据判无解：否定结论须穷尽方向清单+工具证据，
+//!   否则改报未突破并换思路；
+//! - 站出题人角度找关键点巧路、假设锦标赛小步验证、
+//!   零突破换思路扩路；
+//! - 侦察画像先行、Observer 纠偏、工具输出摘要先行。
+
+use crate::blackboard::{Fact, Intent, ToolEvent};
+use std::collections::BTreeSet;
+
+const NO_SOLUTION_PHRASES: &[&str] = &[
+    "无解", "没有解", "没有解法", "没有方法", "没有办法",
+    "没有flag", "没有答案", "不存在解", "不存在解法",
+    "不存在方法", "不存在办法", "不存在flag", "不存在答案",
+    "不可解", "无法解出", "无法破解", "无法求解", "无法完成",
+    "不能解出", "不可能解出", "不可能完成", "no solution",
+    "unsolvable", "impossible to solve", "there is no solution",
+    "there is no flag", "there is no answer",
+];
+const NEGATED: &[&str] = &[
+    "不是无解", "并非无解", "不等于无解", "不能断定无解",
+    "不能判定无解", "不能说无解", "不能认为无解", "没证据",
+    "未突破不等于", "not unsolvable", "isn't unsolvable",
+];
+
+/// 逐句识别整体判无解断言；否定之否定、示例假设句、
+/// 方向级排除（此路走不通）不算。
+pub fn detect_no_solution_claim(text: &str) -> Option<String> {
+    for seg in text.split(['。', '；', ';', '！', '!', '\n']) {
+        let s = seg.trim();
+        if s.is_empty() { continue; }
+        let low = s.to_ascii_lowercase();
+        if NEGATED.iter().any(|p| low.contains(p)) { continue; }
+        if ["示例", "例子", "例如", "假设", "如果", "假如", "example"]
+            .iter().any(|p| low.contains(p))
+            && !["结论", "因此", "所以", "最终"].iter().any(|p| s.contains(p)) {
+            continue;
+        }
+        if ["此路", "该方向", "这个方向", "该假设", "此假设", "这条路", "该入口"]
+            .iter().any(|p| s.contains(p))
+            && !["此题", "这道题", "整体", "全部", "所有方向", "题目本身"]
+                .iter().any(|p| s.contains(p)) {
+            continue;
+        }
+        for p in NO_SOLUTION_PHRASES {
+            if low.contains(p) { return Some((*p).to_string()); }
+        }
+    }
+    None
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NoSolutionAssessment {
+    pub allowed: bool,
+    pub missing: Vec<String>,
+    pub checklist: Vec<String>,
+}
+
+/// 穷尽证据评估：方向>=3 全有结局、带证据事实>=3、
+/// 真工具成功>=3、带理由淘汰>=1，四项全齐才许否定结论。
+pub fn assess_no_solution_evidence(
+    facts: &[Fact], intents: &[Intent], tool_events: &[ToolEvent],
+    refuted: &BTreeSet<usize>,
+) -> NoSolutionAssessment {
+    let evidenced = facts.iter()
+        .filter(|f| f.id != 0 && f.evidence.is_some()
+            && !refuted.contains(&f.id)).count();
+    let settled = intents.iter()
+        .filter(|i| i.done || i.eliminated.is_some()).count();
+    let alive = intents.len() - settled;
+    let elim_reason = intents.iter().filter(|i| i.eliminated
+        .as_ref().is_some_and(|r| r.chars().count() >= 4)).count();
+    let tool_ok = tool_events.iter().filter(|e| !e.is_error).count();
+    let checks = [
+        (intents.len() >= 3 && alive == 0,
+         format!("方向清单 {settled}/{} 已有结局{}", intents.len(),
+            if alive > 0 {
+                format!("，仍有 {alive} 条存活方向未试完")
+            } else { String::new() })),
+        (evidenced >= 3, format!("带证据事实 {evidenced} 条（须>=3）")),
+        (tool_ok >= 3, format!("真工具成功事件 {tool_ok} 次（须>=3）")),
+        (elim_reason >= 1,
+         format!("带理由淘汰/证伪方向 {elim_reason} 条（须>=1）")),
+    ];
+    let missing: Vec<String> = checks.iter()
+        .filter(|(ok, _)| !ok).map(|(_, d)| d.clone()).collect();
+    NoSolutionAssessment {
+        allowed: missing.is_empty(),
+        checklist: checks.iter().map(|(_, d)| d.clone()).collect(),
+        missing,
+    }
+}
+
+/// 零突破换思路四条互斥意图（出题人/锦标赛/换入口/复核）。
+pub fn pivot_intents(facts: &[Fact]) -> Vec<(String, Vec<usize>)> {
+    let ref_id = facts.iter().rev()
+        .find(|f| f.id != 0 && f.evidence.is_some())
+        .map(|f| f.id).unwrap_or(0);
+    [
+        "换思路·出题人角度：逐个问每个给定/异常/命名/数值/边界为什么这样设计，找设计者留的巧路关键点，先验最便宜的巧路不穷举[成本:低]",
+        "换思路·假设锦标赛：列至少 3 个互斥假设，按成本与可证伪性排序，各做能区分成败的最小探针，输者淘汰赢者深挖[成本:低]",
+        "换思路·换入口：换此前未试的入口/数据源/表示形式/工具再测同一目标，不重复已淘汰方向的同一做法[成本:中]",
+        "换思路·复核前提：重读题面约束查误读，复核已淘汰方向的前提是否被新事实推翻，矛盾之处优先验证[成本:低]",
+    ].iter().map(|t| (t.to_string(), vec![ref_id])).collect()
+}
+
+/// 结论门控：判无解且证据不齐改写未突破；证据齐附清单。
+pub fn guard_conclusion(
+    text: &str, facts: &[Fact], intents: &[Intent],
+    tool_events: &[ToolEvent], refuted: &BTreeSet<usize>,
+) -> (String, bool) {
+    if detect_no_solution_claim(text).is_none() {
+        return (text.to_string(), false);
+    }
+    let a = assess_no_solution_evidence(facts, intents, tool_events, refuted);
+    if a.allowed {
+        return (format!("{text}\n\n【否定结论证据清单（已穷尽）】\n{}",
+            a.checklist.iter().map(|c| format!("- {c}"))
+                .collect::<Vec<_>>().join("\n")), false);
+    }
+    let mut rewritten = text.to_string();
+    for p in NO_SOLUTION_PHRASES {
+        rewritten = rewritten.replace(p, "未突破");
+    }
+    let next = pivot_intents(facts).iter().enumerate()
+        .map(|(i, (t, _))| format!("{}. {}", i + 1,
+            t.split("[成本:").next().unwrap_or(t)))
+        .collect::<Vec<_>>().join("\n");
+    (format!("【结论门控】证据不足，不下否定结论：当前只能报\
+        「未突破」，继续换思路推进。\n缺的证据：{}。\n\
+        下一步换思路方向：\n{next}\n\n{rewritten}",
+        a.missing.join("；")), true)
+}
+
+pub fn should_pivot(goal: bool, claimable: usize,
+    evidenced_rounds: &[usize], pivot_rounds: usize) -> bool {
+    if goal || pivot_rounds >= 2 { return false; }
+    if claimable == 0 { return true; }
+    let n = evidenced_rounds.len();
+    n >= 2 && evidenced_rounds[n - 1] <= evidenced_rounds[n - 2]
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReconProfile {
+    pub category: String,
+    pub difficulty: String,
+    pub route: String,
+    pub text: String,
+}
+
+const CATEGORIES: &[(&str, &[&str], &str)] = &[
+    ("crypto", &["rsa", "aes", "des", "ecc", "加密", "解密", "密文",
+        "密钥", "哈希", "hash", "md5", "sha", "z3", "同余", "异或", "xor"],
+     "sage/z3/pycryptodome，先查参数弱点与已知攻击"),
+    ("pwn", &["pwn", "溢出", "overflow", "rop", "shellcode", "libc",
+        "格式化字符串", "checksec", "canary"],
+     "checksec/pwntools/gdb，先看保护位与可控输入"),
+    ("reverse", &["逆向", "反编译", "ida", "ghidra", "脱壳", "混淆",
+        "apk", "elf", "汇编"],
+     "ghidra/radare2/strings，先定位校验逻辑与关键常量"),
+    ("web", &["web", "sql注入", "xss", "ssrf", "http", "cookie",
+        "session", "jwt", "注入点"],
+     "curl/浏览器，先摸入口、参数与回显"),
+    ("forensics", &["取证", "流量", "pcap", "内存镜像", "隐写",
+        "stego", "压缩包"],
+     "binwalk/exiftool/strings/wireshark，先看元数据与隐藏层"),
+    ("misc", &["misc", "签到", "二维码", "qr", "摩斯", "brainfuck"],
+     "先识别编码/格式链，CyberChef 类工具逐层剥"),
+];
+
+/// 侦察画像先行：类别/难度/路由/工具链/子目标确定性定型。
+pub fn recon_profile(task: &str, attachments: &[String]) -> ReconProfile {
+    let low = task.to_ascii_lowercase();
+    let hits: Vec<_> = CATEGORIES.iter()
+        .filter(|(_, sigs, _)| sigs.iter().any(|s| low.contains(s)))
+        .collect();
+    let (category, toolchain) = hits.first()
+        .map(|(c, _, t)| (*c, *t))
+        .unwrap_or(("general", "先读题面与附件画像，再选现成工具，不手搓"));
+    let remote = ["nc ", "远程", "服务器", "端口", "http://", "https://"]
+        .iter().any(|s| low.contains(s));
+    let difficulty = if attachments.len() >= 3 || task.chars().count() > 3000 {
+        "hard"
+    } else if hits.len() >= 2 || remote || !attachments.is_empty() {
+        "medium"
+    } else { "easy" };
+    let route = match difficulty {
+        "easy" => "单路直解，命中不开多路",
+        "medium" => "三路异构并行（路线不同非复制）",
+        _ => "三路起步，零突破勾队友扩路",
+    };
+    let text = format!(
+        "侦察画像：类别={category}，难度={difficulty}，路由={route}，\
+         工具链={toolchain}{}；子目标：侦察定型→定位关键点→\
+         原语/探针验证→完整利用/求解→原程序或远程验证结论",
+        if remote { "，有远程入口" } else { "" });
+    ReconProfile { category: category.into(),
+        difficulty: difficulty.into(), route: route.into(), text }
+}
+
+/// 假设锦标赛开局三路（关键点巧路/常规正路/换入口）。
+pub fn tournament_intents(category: &str, fact_ref: usize)
+    -> Vec<(String, Vec<usize>)> {
+    [
+        format!("假设锦标赛A[成本:低]：站出题人角度找关键点巧路（{category} 题每个给定/异常/命名/数值为什么这样设计，先找一击命中的巧路；证伪条件：关键点探针无异常回显）"),
+        "假设锦标赛B[成本:中]：常规正路按子目标推进（侦察定型→定位→探针验证→求解；证伪条件：探针结果与正路预期矛盾）".into(),
+        "假设锦标赛C[成本:低]：换入口/数据源/工具复核（查隐藏文件/元数据/备用接口/现成库；证伪条件：入口清单穷尽无新信息）".into(),
+    ].into_iter().map(|t| (t, vec![fact_ref])).collect()
+}
+
+/// Observer 纠偏：停滞/重复/证伪过高/空转才写 Hint。
+pub fn observer_hints(facts: &[Fact], intents: &[Intent],
+    rounds_no_new_fact: usize, total_rounds: usize,
+    tool_rounds: usize) -> Vec<String> {
+    let mut hints = Vec::new();
+    let alive: Vec<_> = intents.iter()
+        .filter(|i| !i.done && i.eliminated.is_none()).collect();
+    let elim = intents.iter().filter(|i| i.eliminated.is_some()).count();
+    if rounds_no_new_fact >= 2 {
+        hints.push(format!("Observer纠偏：已 {rounds_no_new_fact} 轮无新带证据事实，强制换假设/换工具，不许同路死等，更不许无证据判无解"));
+    }
+    if intents.len() >= 4 && elim * 5 > intents.len() * 3 && alive.is_empty() {
+        hints.push("Observer纠偏：方向证伪率过高且无存活意图，复核前提是否误读题面/数据，补新假设再推进".into());
+    }
+    let mut seen: Vec<String> = Vec::new();
+    let mut dup = 0;
+    for i in &alive {
+        let k: String = i.text.chars()
+            .filter(|c| !"，。；：、 ".contains(*c)).take(40).collect();
+        if seen.contains(&k) { dup += 1; } else { seen.push(k); }
+    }
+    if dup > 0 {
+        hints.push(format!("Observer纠偏：{dup} 条存活意图近重复，合并后把算力让给互斥新方向"));
+    }
+    if total_rounds >= 2 && tool_rounds == 0
+        && !facts.iter().any(|f| f.id > 0 && f.evidence.is_some()) {
+        hints.push("Observer纠偏：多轮无工具证据空转，先真调工具拿第一条带证据事实，不许自编观察".into());
+    }
+    hints
+}
+
+/// 工具输出摘要先行（确定性）：去噪→关键行→首尾→硬预算，
+/// 丢弃行数明示+全文哈希。回 (摘要, 丢弃行数)。
+pub fn summarize_tool_output(text: &str, budget_chars: usize)
+    -> (String, usize) {
+    let lines: Vec<&str> = text.lines().collect();
+    if text.chars().count() <= budget_chars {
+        return (text.to_string(), 0);
+    }
+    let mut counts: Vec<(&str, usize)> = Vec::new();
+    let mut denoised: Vec<&str> = Vec::new();
+    for l in &lines {
+        let k = l.trim();
+        let n = match counts.iter_mut().find(|(x, _)| *x == k) {
+            Some(slot) => { slot.1 += 1; slot.1 }
+            None => { counts.push((k, 1)); 1 }
+        };
+        if !k.is_empty() && n > 2 { continue; }
+        denoised.push(l);
+    }
+    let key_re = ["flag{", "error", "fail", "exception", "traceback",
+        "offset", "address", "key", "secret", "success", "found",
+        "result", "结论", "命中", "失败", "错误"];
+    let mut picked: Vec<&str> = Vec::new();
+    for l in denoised.iter().take(12) {
+        if !picked.contains(l) { picked.push(l); }
+    }
+    for l in denoised.iter()
+        .filter(|l| {
+            let low = l.to_ascii_lowercase();
+            key_re.iter().any(|k| low.contains(k))
+        }).take(40) {
+        if !picked.contains(l) { picked.push(l); }
+    }
+    for l in denoised.iter().rev().take(12).collect::<Vec<_>>()
+        .into_iter().rev() {
+        if !picked.contains(l) { picked.push(l); }
+    }
+    let dropped = lines.len().saturating_sub(picked.len());
+    let note = format!("\n[工具输出已确定性摘要：原文 {} 行/{} 字，保留关键行 {} 行，丢弃 {dropped} 行，全文哈希 {}，需要原文按哈希/文件指针增量看]",
+        lines.len(), text.chars().count(), picked.len(),
+        crate::blackboard::tool_output_hash(text));
+    let mut out = picked.join("\n");
+    let note_len = note.chars().count();
+    if out.chars().count() + note_len > budget_chars {
+        out = out.chars().take(budget_chars.saturating_sub(note_len))
+            .collect();
+    }
+    (format!("{out}{note}"), dropped)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn fact(id: usize, ev: bool) -> Fact {
+        Fact { id, text: format!("f{id}"), source: "t".into(),
+            evidence: ev.then(|| "工具输出".into()) }
+    }
+    fn intent(id: usize, done: bool, elim: Option<&str>) -> Intent {
+        Intent { id, text: format!("方向{id}"), refs: vec![0],
+            source: "t".into(), eliminated: elim.map(str::to_string),
+            claimed_by: None, heartbeat_ms: 0, done,
+            done_by: None, fails: 0 }
+    }
+    #[test]
+    fn gate_blocks_fake_no_solution_and_pivots() {
+        assert!(detect_no_solution_claim("结论：此题无解").is_some());
+        assert!(detect_no_solution_claim("不是无解，还没试完").is_none());
+        assert!(detect_no_solution_claim("此路无解，换方向").is_none());
+        let facts = vec![fact(0, false), fact(1, true)];
+        let (out, hit) = guard_conclusion("此题无解，放弃",
+            &facts, &[], &[], &BTreeSet::new());
+        assert!(hit && out.contains("未突破") && !out.contains("无解，放弃"));
+        assert!(should_pivot(false, 0, &[1, 1], 0));
+        assert!(!should_pivot(true, 0, &[1, 1], 0));
+    }
+    #[test]
+    fn gate_allows_exhausted_negative() {
+        let facts: Vec<_> = (0..5).map(|i| fact(i, i > 0)).collect();
+        let intents = vec![intent(0, true, None),
+            intent(1, false, Some("探针证伪该方向")),
+            intent(2, true, None)];
+        let tools: Vec<_> = (0..3).map(|i| ToolEvent {
+            id: i, source: "t".into(), name: "x".into(),
+            hash: "h".into(), flags: vec![], verified: false,
+            is_error: false, summary: String::new() }).collect();
+        let a = assess_no_solution_evidence(
+            &facts, &intents, &tools, &BTreeSet::new());
+        assert!(a.allowed, "{:?}", a.missing);
+    }
+    #[test]
+    fn recon_tournament_observer_summary() {
+        let p = recon_profile("RSA 加密求 flag", &[]);
+        assert_eq!(p.category, "crypto");
+        assert_eq!(tournament_intents(&p.category, 1).len(), 3);
+        let hints = observer_hints(&[fact(0, false)], &[], 2, 3, 0);
+        assert!(hints.len() >= 2);
+        let long = (0..300).map(|i| format!("noise line {i}"))
+            .chain(["flag{keep_me}".into()])
+            .collect::<Vec<_>>().join("\n");
+        let (sum, dropped) = summarize_tool_output(&long, 800);
+        assert!(sum.contains("flag{keep_me}") && dropped > 0);
+        assert!(sum.chars().count() <= 800);
+    }
+}

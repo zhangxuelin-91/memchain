@@ -1890,6 +1890,9 @@ export interface TeamRelayGrant {
   usage: { calls: number; prompt: number; reply: number;
     total: number; lastAt: number };
   createdAt: number; acceptedAt: number;
+  kind?: 'relay' | 'super'; models?: SuperModelInfo[];
+  revokedModels?: string[]; sessionId?: string;
+  sessionTitle?: string;
 }
 export interface TeamRelayIncoming {
   id: string; roomCode: string; captainName: string;
@@ -1897,18 +1900,30 @@ export interface TeamRelayIncoming {
   status: 'pending' | 'accepted' | 'revoked' | 'declined';
   at: number; kind?: 'relay' | 'super'; memberName?: string;
   sessionId?: string; sessionTitle?: string;
+  /** 多模型授权：申请 id / 队友模型 slot / 队友 memberId */
+  requestId?: string; slot?: string; memberId?: string;
+}
+export interface SuperModelInfo {
+  slot: string; providerId: string; providerName: string;
+  model: string;
 }
 export interface SuperAgentRequest {
   id: string; roomCode: string; captainName: string;
   sessionId: string; sessionTitle: string;
   status: 'pending' | 'accepted' | 'declined'; at: number;
+  /** 申请者 memberId / 申请的全部模型 slot（空=申请全部） */
+  requesterId?: string; models?: string[]; via?: string;
 }
 export interface SuperAgentOutgoing {
   id: string; roomCode: string; memberId: string;
   memberName: string; sessionId: string; sessionTitle: string;
   status: 'pending' | 'accepted' | 'declined' | 'failed';
   model: string; at: number;
+  models?: string[]; grantedModels?: string[]; via?: string;
 }
+/** 房间事件载荷（super-request/response/revoke）：前端经
+ * teamPush/teamPushRemote 发出，令牌只在密封回执里 */
+export type SuperRoomPayload = Record<string, unknown>;
 export interface TeamRelayState {
   grants: TeamRelayGrant[]; incoming: TeamRelayIncoming[];
   superRequests: SuperAgentRequest[];
@@ -1948,27 +1963,52 @@ export async function teamModelRelayOfferDecide(args: {
 }): Promise<{ status: string; incoming: TeamRelayIncoming }> {
   return post('/api/team/model-relay-offer-decide', args, 15_000);
 }
-// 超级智能体（0.4.94）：右击对话申请用队员模型，队员弹窗
-// 同意后模型进队长模型列表，经队员机中转密钥不出队员机
+// 超级智能体进房申请全部模型（2026-12-28）：只要队友在
+// 房间里就能申请其全部模型（或勾选子集），不用 IP 添加/
+// 先加好友。申请经房间事件传输（roomPayload 由调用方
+// teamPush 发出），直发只是加速、地址可缺席；成员同意后
+// 每模型一路 slot 进模型列表，经队员机中转密钥不出队员机。
+const optCaptainUrl = (raw?: string): string =>
+  raw && normalizeCaptainUrl(raw) ? mustCaptainUrl(raw) : '';
 export async function teamSuperAgentRequestSend(args: {
   roomCode: string; memberId: string; memberName: string;
-  toUrl: string; captainUrl: string; captainName: string;
+  toUrl?: string; captainUrl?: string; captainName: string;
+  requesterId: string; models: string[];
   sessionId: string; sessionTitle: string;
-}): Promise<SuperAgentOutgoing> {
-  const d = await post<{ request: SuperAgentOutgoing }>(
-    '/api/team/super-agent-request-send', {
-      ...args, toUrl: mustCaptainUrl(args.toUrl),
-      captainUrl: mustCaptainUrl(args.captainUrl),
-    }, 15_000);
-  return d.request;
+}): Promise<{ request: SuperAgentOutgoing;
+  roomPayload: SuperRoomPayload; directDelivered: boolean;
+  warn?: string }> {
+  return post('/api/team/super-agent-request-send', {
+    ...args, toUrl: optCaptainUrl(args.toUrl),
+    captainUrl: optCaptainUrl(args.captainUrl),
+  }, 15_000);
+}
+export async function teamSuperAgentRequestFailed(
+  id: string,
+): Promise<void> {
+  await post('/api/team/super-agent-request-failed', { id }, 8_000);
+}
+/** 房间 super-* 事件落账到本机 sidecar（申请弹窗/密封
+ * 授权回执/撤销通知），发送者与目标在此再验一遍 */
+export async function teamSuperRoomApply(args: {
+  myId: string; roomCode: string; memberUrlHint?: string;
+  event: { type: string; memberId?: string; payload?: unknown };
+}): Promise<{ known: boolean; applied: boolean;
+  status?: string; models?: string[]; hint?: string }> {
+  return post('/api/team/super-agent-room-apply', {
+    ...args, memberUrlHint: optCaptainUrl(args.memberUrlHint),
+  }, 8_000);
 }
 export async function teamSuperAgentDecide(args: {
   id: string; accept: boolean; providerId?: string;
   providerName?: string; model?: string; memberUrl?: string;
-}): Promise<{ status: string; model?: string }> {
+  models?: SuperModelInfo[];
+}): Promise<{ status: string; model?: string;
+  models?: string[]; directDelivered?: boolean;
+  roomPayload?: SuperRoomPayload; warn?: string;
+  hint?: string }> {
   return post('/api/team/super-agent-decide', {
-    ...args,
-    ...(args.memberUrl ? { memberUrl: mustCaptainUrl(args.memberUrl) } : {}),
+    ...args, memberUrl: optCaptainUrl(args.memberUrl),
   }, 15_000);
 }
 
@@ -2874,9 +2914,11 @@ export async function knowledgeStatus(): Promise<{ version: string; entries: num
 }
 
 export async function teamSuperAgentRevoke(
-  id: string,
-): Promise<{ warn?: string }> {
-  const d = await post<{ warn?: string }>(
-    '/api/team/super-agent-revoke', { id }, 15_000);
-  return { warn: typeof d.warn === 'string' ? d.warn : undefined };
+  id: string, opts?: { modelSlot?: string;
+    scope?: 'model' | 'all' },
+): Promise<{ warn?: string; hint?: string;
+  directDelivered?: boolean;
+  roomPayload?: SuperRoomPayload }> {
+  return post('/api/team/super-agent-revoke',
+    { id, ...(opts ?? {}) }, 15_000);
 }

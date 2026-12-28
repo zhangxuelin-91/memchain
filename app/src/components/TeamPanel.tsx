@@ -404,6 +404,11 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
   const [superPanel, setSuperPanel] = useState<
     { sessionId: string; sessionTitle: string } | null>(null);
   const [superBusy, setSuperBusy] = useState('');
+  // 申请模型勾选：memberId -> 已勾 slot（缺席=默认全部勾选）
+  const [superModelPick, setSuperModelPick] = useState<
+    Record<string, string[]>>({});
+  // 已落账的房间 super 事件 seq（防重复 apply；换房清空）
+  const appliedSuperSeqRef = useRef<Set<number>>(new Set());
   const relaySigRef = useRef('');
   const relaySeenRef = useRef<Set<string> | null>(null);
   // 头像右击菜单（定位光标）/ 备注编辑 / Skill 作用域面板
@@ -1274,7 +1279,7 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
   /** 被踢/房间撤销确认后退出房间态（最小版，0.4.12） */
   const exitRoomState = (reason: 'team_banned' | 'team_room_gone' | 'team_token_invalid' | 'team_left') => {
     const msg = reason === 'team_banned'
-      ? '你已被队长移出这个团队，已退出房间'
+      ? '你已被队长移出这个团队，已退出房间。想回来凭房间码手动重新加入即可（不用等队长解除移出）'
       : reason === 'team_left'
         ? '你已退出这个团队，已退出房间。想回来在加入页手动重新加入'
         : reason === 'team_token_invalid'
@@ -2718,9 +2723,9 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
     if (memberId === CAPTAIN_ID && s.team?.captainUrl)
       return s.team.captainUrl;
     // 首选 profile 心跳自报地址：房间内在线即有，不依赖
-    // UDP 广播（交换机/AP 隔离挡发现）也不靠昵称对人
-    // （昵称未设时 profile 名 member-xxx 与信标主机名
-    // 永远对不上，旧口径必报没认准地址）。
+    // UDP 广播（交换机/AP 隔离挡发现）也不靠昵称对人。
+    // 地址只是直发加速，解析不到不再阻断申请（房间事件
+    // 主路径，2026-12-28 进房申请全部模型）。
     const prof = collab.profiles[memberId];
     if (prof?.lanUrl) return prof.lanUrl;
     const name = origName(memberId);
@@ -2734,28 +2739,95 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
     const sameName = peers.filter((x) => x.name === name && fresh(x));
     return sameName.length === 1 ? peerUrl(sameName[0]) : '';
   };
+  // 房间 super 事件落账：pull 到的申请/回执/撤销转发本机
+  // sidecar 生成本地弹窗/授权/失效。只认发给我的事件，
+  // sidecar 再验发送者对得上对方；已落账 seq 不重复处理，
+  // 换房清空（旧房事件不串新房）。
+  useEffect(() => {
+    appliedSuperSeqRef.current = new Set();
+  }, [roomKey]);
+  useEffect(() => {
+    if (!s.team || offline) return;
+    const team = s.team;
+    const mine = team.role === 'captain'
+      ? CAPTAIN_ID : (team.memberId ?? '');
+    if (!mine) return;
+    const fresh = events.filter((e) =>
+      (e.type === 'super-request' || e.type === 'super-response'
+        || e.type === 'super-revoke')
+      && !appliedSuperSeqRef.current.has(e.seq)
+      && (e.payload as { toMemberId?: string } | null)
+        ?.toMemberId === mine);
+    if (!fresh.length) return;
+    let stopped = false;
+    void (async () => {
+      for (const e of fresh) {
+        if (stopped) return;
+        try {
+          const fromId = e.memberId ?? '';
+          await api.teamSuperRoomApply({
+            myId: mine, roomCode: team.code,
+            memberUrlHint: memberLanUrl(fromId),
+            event: { type: e.type, memberId: fromId,
+              payload: e.payload },
+          });
+          appliedSuperSeqRef.current.add(e.seq);
+          relaySigRef.current = '';
+        } catch { /* 本机 sidecar 暂不可达，下轮事件变化重试 */ }
+      }
+    })();
+    return () => { stopped = true; };
+    // memberLanUrl 只读当前 profiles/peers 快照
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [events, s.team, offline]);
+  const pushSuperRoom = async (
+    type: string, payload: api.SuperRoomPayload | undefined,
+    clientEventId?: string,
+  ): Promise<boolean> => {
+    if (!payload) return false;
+    try {
+      await pushEvent(type, payload, clientEventId);
+      return true;
+    } catch { return false; }
+  };
   const sendSuperRequest = async (memberId: string) => {
     if (!superPanel || !s.team) return;
-    const toUrl = memberLanUrl(memberId);
-    const captainUrl = lan.status === 'ok'
-      ? (lan.info.addresses[0]?.url ?? '') : '';
-    if (!toUrl || !captainUrl) {
-      s.showNotice(!toUrl
-        ? `没认准「${nameOf(memberId)}」的局域网地址：确认他打开忆链、连同一 WiFi，或先加他为好友`
-        : '没拿到本机局域网地址：确认连了 WiFi 后重试');
+    const all = assignableModels(collab.profiles[memberId]);
+    const picked = superModelPick[memberId];
+    const models = picked
+      ? all.filter((m) => picked.includes(m)) : all;
+    if (all.length && !models.length) {
+      s.showNotice('先勾选至少一个模型再申请（默认全部勾选）');
       return;
     }
     setSuperBusy(memberId);
     try {
-      await api.teamSuperAgentRequestSend({
+      const r = await api.teamSuperAgentRequestSend({
         roomCode: s.team.code, memberId,
-        memberName: origName(memberId), toUrl, captainUrl,
+        memberName: origName(memberId),
+        toUrl: memberLanUrl(memberId),
+        captainUrl: lan.status === 'ok'
+          ? (lan.info.addresses[0]?.url ?? '') : '',
         captainName: myDisplayName(),
+        requesterId: myId, models,
         sessionId: superPanel.sessionId,
         sessionTitle: superPanel.sessionTitle,
       });
+      const roomOk = await pushSuperRoom(
+        'super-request', r.roomPayload, r.request.id);
       relaySigRef.current = '';
-      s.showNotice(`已向 ${nameOf(memberId)} 申请组成超级智能体，等他弹窗同意`);
+      if (!roomOk && !r.directDelivered) {
+        await api.teamSuperAgentRequestFailed(r.request.id)
+          .catch(() => undefined);
+        relaySigRef.current = '';
+        setError(`申请没发出去：房间事件与直发都没送到`
+          + `（确认你在房间里、队长机在线后重试）`);
+        return;
+      }
+      s.showNotice(`已向 ${nameOf(memberId)} 申请`
+        + (models.length ? ` ${models.length} 个模型` : '全部模型')
+        + `组成超级智能体，等他弹窗同意`
+        + (roomOk ? '（经房间送达，不用 IP 添加）' : '（直发送达）'));
     } catch (e) { setError(`超级智能体申请没发出去：${errText(e)}`); }
     finally { setSuperBusy(''); }
   };
@@ -2763,49 +2835,75 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
     req: api.SuperAgentRequest, accept: boolean,
   ) => {
     const store = useAppStore.getState();
-    const mine = store.models.find((m) => m.id === store.modelId)
-      ?? store.models.find((m) => m.providerId !== 'team-relay'
-        && m.providerId !== 'team-super');
+    const own = store.models.filter((m) =>
+      m.providerId !== 'team-relay' && m.providerId !== 'team-super');
+    // 授权全部所选模型：申请清单与本机模型取交集；申请
+    // 清单为空（对方还没读到你的列表）=授权本机全部模型
+    const wanted = req.models?.length
+      ? own.filter((m) => req.models!.includes(m.id)) : own;
+    // 成员 lan 可能还没检测完：同意时现查地址，查不到
+    // 也不阻断同意（房间回执先送达，地址可后补）
     let memberUrl = lan.status === 'ok'
       ? (lan.info.addresses[0]?.url ?? '') : '';
-    if (accept && mine && !memberUrl) {
-      // 成员 lan 可能还没检测完：现查一次，不直接拒绝同意
+    if (accept && wanted.length && !memberUrl) {
       try {
         const info = await api.teamLanAddress();
         memberUrl = info.addresses[0]?.url ?? '';
         if (memberUrl) setLan({ status: 'ok', info });
-      } catch { /* 下面统一明示 */ }
+      } catch { /* 地址缺席不阻断同意，sidecar 明示 warn */ }
     }
-    if (accept && (!mine || !memberUrl)) {
-      s.showNotice(!mine
-        ? '你还没配置自己的模型：到设置 → 模型添加后再同意'
-        : '没拿到本机局域网地址：确认连了 WiFi 后再同意');
+    if (accept && !wanted.length) {
+      s.showNotice('申请的模型你本机没有（或还没配置自己的模型）：'
+        + '到设置 → 模型添加后再同意');
       return;
     }
     try {
-      await api.teamSuperAgentDecide({
-        id: req.id, accept,
-        ...(accept && mine ? {
-          providerId: mine.providerId, providerName: mine.provider,
-          model: mine.model, memberUrl,
+      const r = await api.teamSuperAgentDecide({
+        id: req.id, accept, memberUrl,
+        ...(accept ? {
+          models: wanted.map((m) => ({
+            slot: m.id,
+            providerId: m.providerId
+              ?? m.id.split(' / ')[0] ?? '',
+            providerName: m.provider ?? m.providerId ?? '',
+            model: m.model
+              ?? m.id.slice(m.id.indexOf(' / ') + 3),
+          })),
         } : {}),
       });
+      const roomOk = await pushSuperRoom(
+        'super-response', r.roomPayload, `${req.id}-response`);
       relaySigRef.current = '';
-      s.showNotice(accept
-        ? `已同意：你的模型「${mine?.model}」经你电脑中转给 ${req.captainName} 用，密钥不出你电脑`
-        : '已拒绝超级智能体申请');
+      if (accept) {
+        s.showNotice(`已同意：你的 ${wanted.length} 个模型经你电脑`
+          + `中转给 ${req.captainName} 用，密钥不出你电脑`
+          + (!roomOk && !r.directDelivered
+            ? '。但回执没送到对方，让他重新申请一次' : '')
+          + (r.warn ? `（${r.warn}）` : ''));
+      } else {
+        s.showNotice('已拒绝超级智能体申请，对方可再申请');
+      }
     } catch (e) { s.showNotice(`处理超级智能体申请失败：${errText(e)}`); }
   };
-  // 撤销一路超级智能体（队长撤队员 / 队员撤自己授权同路）：
-  // 本机立即失效+通知对方，勾选名单同步摘除，状态强制刷新
-  const revokeSuper = async (id: string, busyKey: string) => {
+  // 撤销单模型/整队友（队长撤队员、队员撤自己授权同路）：
+  // 本机立即失效+房间事件与直发双路通知，勾选名单同步摘除
+  const revokeSuper = async (
+    id: string, busyKey: string,
+    opts?: { modelSlot?: string; scope?: 'model' | 'all' },
+  ) => {
     if (superBusy) return;
     setSuperBusy(busyKey);
     try {
-      const r = await api.teamSuperAgentRevoke(id);
+      const r = await api.teamSuperAgentRevoke(id, opts);
+      const roomOk = await pushSuperRoom(
+        'super-revoke', r.roomPayload,
+        `${String(r.roomPayload?.requestId ?? id)}-revoke-`
+        + `${opts?.modelSlot ?? opts?.scope ?? 'all'}`);
       relaySigRef.current = '';
       s.dropSuperSlot(`${api.TEAM_SUPER_SLOT_PREFIX}${id}`);
-      s.showNotice(r.warn || '已撤销这个队员智能体，立即失效');
+      s.showNotice((r.hint || '已撤销，立即失效')
+        + (!roomOk && !r.directDelivered
+          ? '；通知没送到对方，他下次调用时会明示失效' : ''));
     } catch (e) {
       s.showNotice(`撤销失败：${errText(e)}`);
     } finally { setSuperBusy(''); }
@@ -5251,14 +5349,17 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
               role="alertdialog" aria-label="超级智能体申请">
               <b>{g.captainName} 申请组成超级智能体</b>
               <p>
-                想用你的模型作用到对话「{g.sessionTitle}」共同解题。
-                同意后经你电脑中转调用，密钥不出你电脑，
-                用量记在你这边；拒绝则不用你的模型。
+                想用你的{g.models?.length
+                  ? ` ${g.models.length} 个模型（${g.models.join('、')}）`
+                  : '全部模型'}作用到对话「{g.sessionTitle}」共同解题。
+                同意后全部所选模型经你电脑中转调用，密钥不出你电脑，
+                用量记在你这边，可随时单模型或全部撤销；
+                拒绝则不用你的模型，对方可再申请。
               </p>
               <div className="team-alert-btns">
                 <button className="team-alert-ok"
                   onClick={() => void decideSuperRequest(g, true)}>
-                  同意，用我的模型</button>
+                  同意，授权全部所选模型</button>
                 <button className="team-alert-ghost"
                   onClick={() => void decideSuperRequest(g, false)}>
                   拒绝</button>
@@ -5506,21 +5607,24 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
     </>);
   };
 
-  // 超级智能体面板：右击对话指定后，逐人申请；已同意的
-  // 队友可勾选/取消，发送只用勾选路（没勾不参与）。
+  // 超级智能体面板（进房申请全部模型）：按队友列出其
+  // profile 上报的全部模型，默认全选一键申请全部（可逐
+  // 模型取消勾选只申请子集）；同意后每模型一路可勾选
+  // 并行、单模型撤销或整队友撤销。不用 IP 添加/先加好友，
+  // 只要在同一房间就能申请，申请经房间事件送达。
   const superOthers = [CAPTAIN_ID, ...rosterMembers]
     .filter((id) => id !== myId);
+  const superIncoming = (relayState?.incoming ?? [])
+    .filter((g) => g.status === 'accepted' && g.kind === 'super'
+      && (!superPanel || g.sessionId === superPanel.sessionId));
   const superAcceptedSlots = superPanel
-    ? (relayState?.superOutgoing ?? [])
-      .filter((r) => r.status === 'accepted'
-        && r.sessionId === superPanel.sessionId)
-      .map((r) => `${api.TEAM_SUPER_SLOT_PREFIX}${r.id}`)
-    : [];
+    ? superIncoming.map(
+      (g) => `${api.TEAM_SUPER_SLOT_PREFIX}${g.id}`) : [];
   const superPicked = superPanel
     ? selectedSuperSlots(s.superSelection, superPanel.sessionId,
       superAcceptedSlots) : [];
-  const superGranted = (relayState?.superRequests ?? [])
-    .filter((r) => r.status === 'accepted');
+  const superGranted = (relayState?.grants ?? [])
+    .filter((g) => g.status === 'accepted' && g.kind === 'super');
   const gotoTeamPage = () => {
     setSuperPanel(null);
     s.setPanel('team');
@@ -5529,16 +5633,20 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
     <div className="team-overlay center" role="presentation"
       onClick={() => setSuperPanel(null)}>
       <div className="team-remark-box" role="dialog"
-        aria-label="组成超级智能体" style={{ width: 460, maxWidth: '92vw' }}
+        aria-label="组成超级智能体"
+        style={{ width: 560, maxWidth: '94vw',
+          maxHeight: '86vh', overflowY: 'auto' }}
         onClick={(e) => e.stopPropagation()}>
         <b>组成超级智能体 · {superPanel.sessionTitle}</b>
         <p className="mp-intro">
-          申请队员的智能体作用到这个对话：对方弹窗同意后，
-          勾选谁、发送时就用谁的模型并行解题，没勾的不参与；
-          经他电脑中转、密钥不出他电脑。勾选会同时开启你的
-          多智能体（本机三路 + 勾选队友），主智能体汇总裁决。难度路由：简单题只跑首路、未命中升级三路、难题才全路并行（达不到提速的路数默认不开，预计收益发送时明示）；弱路无新事实自动摘除。
+          队友只要进入房间，他的全部模型就在下面列出，不用
+          IP 添加、不用先加好友：默认全选，一键申请全部
+          （也可取消勾选只申请子集），对方弹窗同意后每模型
+          一路、勾选谁发送时就用谁并行解题，经他电脑中转、
+          密钥不出他电脑。难度路由：简单题只跑首路、未命中
+          升级三路、难题才全路并行；弱路无新事实自动摘除。
           {superAcceptedSlots.length > 0
-            ? `当前已勾选 ${superPicked.length}/${superAcceptedSlots.length} 路队友。`
+            ? `当前已勾选 ${superPicked.length}/${superAcceptedSlots.length} 路。`
             : ''}
         </p>
         {!s.team ? (
@@ -5553,7 +5661,8 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
         ) : superOthers.length === 0 ? (
           <div className="super-empty">
             <p className="mp-intro">房间里还没有其他队员：
-              先去团队页邀请队员进来，再回来申请组成超级智能体。</p>
+              先去团队页邀请队员进来，他一进房全部模型就
+              能在这里申请。</p>
             <button type="button" className="btn primary"
               onClick={gotoTeamPage}>
               <span className="ic">{IconTeam}</span>
@@ -5567,47 +5676,114 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
                   && r.sessionId === superPanel.sessionId);
               const online = isOnline(
                 collab.profiles, id, nowTick, clockOffsetMs);
-              const slot = out
-                ? `${api.TEAM_SUPER_SLOT_PREFIX}${out.id}` : '';
-              const picked = !!slot && superPicked.includes(slot);
+              const allModels = assignableModels(
+                collab.profiles[id]);
+              const pickedModels = superModelPick[id]
+                ? allModels.filter(
+                  (m) => superModelPick[id].includes(m))
+                : allModels;
+              const grantedHere = superIncoming.filter(
+                (g) => g.memberId === id
+                  || (out && g.requestId === out.id));
+              const toggleModel = (slot: string) => {
+                const cur = superModelPick[id] ?? allModels;
+                setSuperModelPick((prev) => ({ ...prev,
+                  [id]: cur.includes(slot)
+                    ? cur.filter((m) => m !== slot)
+                    : [...cur, slot] }));
+              };
               return (
-                <div className="team-drawer-row" key={id}>
-                  <span style={{ flex: 1, minWidth: 0 }}>
-                    <b>{nameOf(id)}</b>
-                    <small>{online ? '在线' : '离线'}
-                      {out?.status === 'accepted' && out.model
-                        ? ` · 模型 ${out.model}`
-                        : collab.profiles[id]?.model
-                          ? ` · 模型 ${collab.profiles[id].model}` : ''}
-                      {out ? ` · ${out.status === 'accepted'
-                        ? (picked ? '已勾选，发送时参与' : '已同意，未勾选不参与')
-                        : out.status === 'pending' ? '已申请，等他同意'
-                        : out.status === 'declined' ? '已拒绝，可再申请'
-                        : '申请失败，可重试'}` : ''}</small>
-                  </span>
-                  {out?.status === 'accepted' ? (<>
-                    <button type="button"
-                      className={`chip-btn super-check${picked ? ' on' : ''}`}
-                      aria-pressed={picked}
-                      title={picked
-                        ? '取消勾选：发送时不用这一路'
-                        : '勾选：发送时用这一路并行'}
-                      onClick={() => s.toggleSuperSlot(
-                        superPanel.sessionId, slot,
-                        superAcceptedSlots)}>
-                      <span className="ic">{IconCheck}</span>
-                      {picked ? '已勾选' : '勾选'}</button>
+                <div key={id} style={{ marginBottom: 10 }}>
+                  <div className="team-drawer-row">
+                    <span style={{ flex: 1, minWidth: 0 }}>
+                      <b>{nameOf(id)}</b>
+                      <small>{online ? '在线' : '离线（申请先经房间送达，他回来能看到）'}
+                        {allModels.length
+                          ? ` · 全部模型 ${allModels.length} 个`
+                          : ' · 模型列表还没上报'}
+                        {out ? ` · ${out.status === 'accepted'
+                          ? `已授权 ${grantedHere.length} 个模型`
+                          : out.status === 'pending'
+                            ? '已申请，等他同意'
+                            : out.status === 'declined'
+                              ? '已拒绝，可再申请'
+                              : '申请失败，可重试'}` : ''}</small>
+                    </span>
+                    {grantedHere.length > 0 && (
+                      <button type="button" className="chip-btn"
+                        disabled={superBusy === id}
+                        onClick={() => void revokeSuper(
+                          out?.id ?? grantedHere[0].requestId
+                            ?? grantedHere[0].id,
+                          id, { scope: 'all' })}>
+                        撤销全部</button>)}
                     <button type="button" className="chip-btn"
-                      disabled={superBusy === id}
-                      onClick={() => void revokeSuper(out.id, id)}>
-                      {superBusy === id ? '撤销中…' : '撤销'}</button>
-                  </>) : (
-                  <button type="button" className="chip-btn"
-                    disabled={!online || superBusy === id
-                      || out?.status === 'pending'}
-                    onClick={() => void sendSuperRequest(id)}>
-                    {out?.status === 'pending' ? '等待同意'
-                      : superBusy === id ? '申请中…' : '申请加入'}</button>)}
+                      disabled={superBusy === id
+                        || out?.status === 'pending'}
+                      onClick={() => void sendSuperRequest(id)}>
+                      {out?.status === 'pending' ? '等待同意'
+                        : superBusy === id ? '申请中…'
+                        : allModels.length
+                          && pickedModels.length < allModels.length
+                          ? `申请所选 ${pickedModels.length} 个`
+                          : '一键申请全部模型'}</button>
+                  </div>
+                  {allModels.length === 0 ? (
+                    <p className="mp-intro" style={{ margin: '2px 0 6px 12px' }}>
+                      还没读到他的模型列表（对方打开团队页/心跳
+                      上报后自动显示）；也可以直接点申请全部，
+                      他同意时授权本机全部模型。</p>
+                  ) : allModels.map((slot) => {
+                    const granted = grantedHere.find(
+                      (g) => g.slot === slot);
+                    const laneSlot = granted
+                      ? `${api.TEAM_SUPER_SLOT_PREFIX}${granted.id}`
+                      : '';
+                    const picked = !!laneSlot
+                      && superPicked.includes(laneSlot);
+                    const applyPicked = pickedModels.includes(slot);
+                    return (
+                      <div className="team-drawer-row" key={slot}
+                        style={{ marginLeft: 12 }}>
+                        <span style={{ flex: 1, minWidth: 0 }}>
+                          <small>{slot}
+                            {granted
+                              ? (picked
+                                ? ' · 已授权，发送时参与'
+                                : ' · 已授权，未勾选不参与')
+                              : ''}</small>
+                        </span>
+                        {granted ? (<>
+                          <button type="button"
+                            className={`chip-btn super-check${picked ? ' on' : ''}`}
+                            aria-pressed={picked}
+                            title={picked
+                              ? '取消勾选：发送时不用这一路'
+                              : '勾选：发送时用这一路并行'}
+                            onClick={() => s.toggleSuperSlot(
+                              superPanel.sessionId, laneSlot,
+                              superAcceptedSlots)}>
+                            <span className="ic">{IconCheck}</span>
+                            {picked ? '已勾选' : '勾选'}</button>
+                          <button type="button" className="chip-btn"
+                            disabled={superBusy === granted.id}
+                            onClick={() => void revokeSuper(
+                              granted.id, granted.id,
+                              { modelSlot: slot })}>
+                            撤销此模型</button>
+                        </>) : (
+                          <button type="button"
+                            className={`chip-btn super-check${applyPicked ? ' on' : ''}`}
+                            aria-pressed={applyPicked}
+                            title={applyPicked
+                              ? '取消勾选：这次不申请这个模型'
+                              : '勾选：申请这个模型'}
+                            onClick={() => toggleModel(slot)}>
+                            <span className="ic">{IconCheck}</span>
+                            {applyPicked ? '申请' : '不申请'}</button>)}
+                      </div>
+                    );
+                  })}
                 </div>
               );
             })}
@@ -5615,18 +5791,40 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
         )}
         {superGranted.length > 0 && (
           <div className="team-skill-list">
-            <p className="mp-intro">你已授权给队友的超级智能体
-              （你的模型经你电脑中转，撤销立即失效）：</p>
-            {superGranted.map((r) => (
-              <div className="team-drawer-row" key={r.id}>
-                <span style={{ flex: 1, minWidth: 0 }}>
-                  <b>{r.captainName}</b>
-                  <small>作用于对话「{r.sessionTitle}」</small>
-                </span>
-                <button type="button" className="chip-btn"
-                  disabled={superBusy === r.id}
-                  onClick={() => void revokeSuper(r.id, r.id)}>
-                  {superBusy === r.id ? '撤销中…' : '撤销授权'}</button>
+            <p className="mp-intro">你已授权给队友的模型
+              （经你电脑中转，撤销立即失效）：</p>
+            {superGranted.map((g) => (
+              <div key={g.id} style={{ marginBottom: 8 }}>
+                <div className="team-drawer-row">
+                  <span style={{ flex: 1, minWidth: 0 }}>
+                    <b>{g.memberName}</b>
+                    <small>作用于对话「{g.sessionTitle}」
+                      · {(g.models ?? []).filter((m) =>
+                        !(g.revokedModels ?? [])
+                          .includes(m.slot)).length} 个模型</small>
+                  </span>
+                  <button type="button" className="chip-btn"
+                    disabled={superBusy === g.id}
+                    onClick={() => void revokeSuper(
+                      g.id, g.id, { scope: 'all' })}>
+                    撤销授权（全部）</button>
+                </div>
+                {(g.models ?? [])
+                  .filter((m) => !(g.revokedModels ?? [])
+                    .includes(m.slot))
+                  .map((m) => (
+                    <div className="team-drawer-row" key={m.slot}
+                      style={{ marginLeft: 12 }}>
+                      <span style={{ flex: 1, minWidth: 0 }}>
+                        <small>{m.slot}</small></span>
+                      <button type="button" className="chip-btn"
+                        disabled={superBusy === `${g.id}:${m.slot}`}
+                        onClick={() => void revokeSuper(
+                          g.id, `${g.id}:${m.slot}`,
+                          { modelSlot: m.slot })}>
+                        撤销此模型</button>
+                    </div>
+                  ))}
               </div>
             ))}
           </div>

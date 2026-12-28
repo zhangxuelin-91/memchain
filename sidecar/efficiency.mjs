@@ -181,7 +181,7 @@ export function clipStepForSummary(text, maxChars = 900) {
 export function summaryPrompt(boardCompact, steps) {
   const body = steps.map(s =>
     `【${s.agent}】\n${clipStepForSummary(s.text)}`).join('\n\n');
-  return `汇总裁决下面 ${steps.length} 路并行结果，冲突以黑板证据为准，给最终结论。任务在黑板 F0，不再重复。\n\n${boardCompact}\n${body}`;
+  return `汇总裁决下面 ${steps.length} 路并行结果，冲突以黑板证据为准，给最终结论。任务在黑板 F0，不再重复。结论证据门控：禁止无证据判无解——没找到只能报「未突破」并列已试方向/证据/下一步换思路（出题人角度找巧路、假设锦标赛小步验证、换入口、复核前提）；只有黑板已穷尽方向清单且有工具证据时才可下否定结论并附清单。思路要明确：结论先行，依据引事实编号。\n\n${boardCompact}\n${body}`;
 }
 
 // 早停省量估算：被早停路按已完成路平均 token 估未跑量

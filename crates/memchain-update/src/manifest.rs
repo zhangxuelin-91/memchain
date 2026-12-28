@@ -48,7 +48,7 @@ use sha2::{Digest, Sha256};
 /// 兼容旧包）。数据目录（SQLite/凭据/备份）永不在白名单内。
 /// React 构建产物走 [`FRONTEND_DIST_PREFIX`] 前缀白名单，
 /// 判定统一走 [`is_allowed_update_file`]。
-pub const ALLOWED_UPDATE_FILES: [&str; 10] = [
+pub const ALLOWED_UPDATE_FILES: [&str; 11] = [
     "frontend/index.html",
     "sidecar/server.mjs",
     "sidecar/super-board.mjs",
@@ -59,6 +59,7 @@ pub const ALLOWED_UPDATE_FILES: [&str; 10] = [
     "sidecar/innovation.mjs",
     "sidecar/pipeline.mjs",
     "sidecar/vision.mjs",
+    "sidecar/solution-gate.mjs",
 ];
 
 /// React 前端构建产物目录前缀：该前缀下安全相对路径的静态

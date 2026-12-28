@@ -4825,7 +4825,20 @@ fn handle_team_join(req: &Json) -> Json {
         let joined = {
             let mut rooms = team_rooms().lock().unwrap_or_else(|e| e.into_inner());
             if rooms.is_banned(&code, &member_id) {
-                return err_reason(403, "team_banned", "你已被队长移出这个团队，不能再加入");
+                // 被踢后手动凭房间码重新加入（explicitJoin
+                // 只在用户点加入时带）：摘黑名单+清墓碑放行，
+                // 模型列表/超级申请资格随心跳恢复，不被黑
+                // 名单误挡凭码重进；自动同步补 join 仍被挡
+                // （防被踢后在途心跳自动复活），队长 unban
+                // 路径保留。房间码本身是进房凭据，踢人是
+                // 移出不是永久封禁（2026-12-28 Avery 规则）。
+                if explicit_join {
+                    rooms.unban_member(&code, &member_id);
+                    rooms.clear_departed(&code, &member_id);
+                } else {
+                    return err_reason(403, "team_banned",
+                        "你已被队长移出这个团队，手动凭房间码重新加入才会回来");
+                }
             }
             if !explicit_join && !rooms.is_member(&code, &member_id) {
                 // 退出墓碑：呈现哈希 = 自生成哈希或明文哈希，
@@ -9722,6 +9735,29 @@ mod tests {
             r#""op":"team.join","body":{{"code":"{code_a}","memberId":"m1","memberTokenHash":"{hash}","explicitJoin":true}}"#
         ));
         assert!(is_ok(&v), "unban 后手动凭哈希重入：{v:?}");
+        // 被踢后不经 unban、手动凭码 explicitJoin 也可重进
+        // （2026-12-28：黑名单不误挡凭码重进，自动补 join
+        // 仍挡、unban 路径保留）；重进后 banned 名单摘除
+        assert!(is_ok(&call(format!(
+            r#""op":"team.push","body":{{"code":"{code_a}","type":"kick","memberId":"captain","payload":{{"memberId":"m1"}}}}"#
+        ))));
+        let v = call(format!(
+            r#""op":"team.join","body":{{"code":"{code_a}","memberId":"m1","memberToken":"tok-self"}}"#
+        ));
+        assert_eq!(v.get("reason").and_then(|x| x.as_str()),
+            Some("team_banned"), "自动补 join 仍被黑名单挡：{v:?}");
+        let v = call(format!(
+            r#""op":"team.join","body":{{"code":"{code_a}","memberId":"m1","memberTokenHash":"{hash}","explicitJoin":true}}"#
+        ));
+        assert!(is_ok(&v), "被踢后手动凭码重进：{v:?}");
+        let v = call(format!(
+            r#""op":"team.pull","body":{{"code":"{code_a}","since":0}}"#
+        ));
+        assert_eq!(
+            v.get("banned").unwrap().as_arr().unwrap(),
+            &Vec::<Json>::new(),
+            "重进后 banned 摘除：{v:?}"
+        );
         // 建新房淘汰旧房
         let v = call(r#""op":"team.create","body":{"force":true}"#.into());
         let code_b = v.get("code").unwrap().as_str().unwrap().to_string();
