@@ -71,7 +71,7 @@ jobs:
         shell: pwsh
         run: |
           cargo build --release --manifest-path memchain-core/Cargo.toml
-          $exe = "memchain-core/target/release/memchain-core.exe"
+          $exe = "target/release/memchain-core.exe"
           if (-not (Test-Path $exe)) { throw "core 产物缺失：$exe" }
           $bytes = [System.IO.File]::ReadAllBytes($exe)
           $text = [System.Text.Encoding]::ASCII.GetString($bytes)
@@ -92,7 +92,7 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force release-assets | Out-Null
-          $setup = Get-ChildItem "src-tauri/target/release/bundle/nsis/*-setup.exe" | Select-Object -First 1
+          $setup = Get-ChildItem "target/release/bundle/nsis/*-setup.exe" | Select-Object -First 1
           if (-not $setup) { throw "没找到 NSIS 安装包" }
           $dest = "release-assets/MemChain_$env:MEMCHAIN_VERSION`_x64-setup.exe"
           Copy-Item $setup.FullName $dest
