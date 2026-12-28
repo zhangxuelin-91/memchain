@@ -4,9 +4,9 @@
   "sha256": "f160f39a6a5bd4375a203332bc95475516ebcb652bce71d1952bc209c8f58e5f",
   "notes": "0.7.1：播报去模板真实推理+解题强制执行/中途共享/已验证早停+新建不卡+运行标识提示音+游戏房间删IP解封+右侧真实时+控制台实时成功链红线",
   "installer": {
-    "version": "0.7.0",
-    "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.7.0/MemChain_0.7.0_x64-setup.exe",
-    "notes": "0.7.0 安装包",
-    "sha256": "0389ddbc2279f573f2c48cb218e210f59da63eb2af0f95e79f16aac002960a43"
+    "version": "0.7.1",
+    "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.7.1/MemChain_0.7.1_x64-setup.exe",
+    "notes": "0.7.1 安装包",
+    "sha256": "8e1b45045f19b293edff9d29b4728b13e784d2fcb160e8afccad5a73bcf7cac4"
   }
 }
