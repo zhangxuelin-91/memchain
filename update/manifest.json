@@ -4,9 +4,9 @@
   "sha256": "b1c134c2d5f520b1a9677bd1c6209006cc7ca76954a4a0f9ab9651af5b0cbb26",
   "notes": "0.7.0：诊断日志+关键点进度+CTF迭代10代",
   "installer": {
-    "version": "0.6.4",
-    "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.6.4/MemChain_0.6.4_x64-setup.exe",
-    "notes": "0.6.4 长推理续跑+周期纠偏，请装此版",
-    "sha256": "491ad90e0323a852bf9a0a16d841f0895c09bf5e97b586bf63226ff5b6d70e10"
+    "version": "0.7.0",
+    "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.7.0/MemChain_0.7.0_x64-setup.exe",
+    "notes": "0.7.0 诊断日志+关键点进度+CTF迭代10代，请装此版",
+    "sha256": "0389ddbc2279f573f2c48cb218e210f59da63eb2af0f95e79f16aac002960a43"
   }
 }
