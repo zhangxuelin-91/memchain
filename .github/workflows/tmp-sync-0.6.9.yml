@@ -20,6 +20,8 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euxo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           ls -la
           sha256sum memchain-repo-0.6.9.zip
           rm -rf /tmp/unz && mkdir -p /tmp/unz
@@ -29,6 +31,10 @@ jobs:
           grep -m1 '"version"' /tmp/unz/memchain/src-tauri/tauri.conf.json
           grep -m1 '"version"' /tmp/unz/memchain/package.json
           cat /tmp/unz/memchain/update/manifest.json
+          cp /tmp/unz/memchain/.github/workflows/build-windows.yml ./build-windows-0.6.9.txt
+          git add build-windows-0.6.9.txt
+          git commit -m "tmp build workflow 0.6.9" || true
+          git push origin HEAD:tmp-0.6.9 || true
           git fetch origin main --tags
           git checkout -B main origin/main
           python3 - <<'PY'
@@ -43,11 +49,10 @@ jobs:
           PY
           if git rev-parse -q --verify refs/tags/v0.6.9 >/dev/null; then echo 'tag v0.6.9 already exists'; exit 1; fi
           rsync -a --delete --exclude .git/ /tmp/unz/memchain/ ./
-          rm -f memchain-repo-0.6.9.zip .github/workflows/tmp-sync-0.6.9.yml
+          rm -f memchain-repo-0.6.9.zip .github/workflows/tmp-sync-0.6.9.yml build-windows-0.6.9.txt
+          if ! git diff --quiet origin/main -- .github/workflows/build-windows.yml; then echo 'build-windows.yml differs from main; pre-update it on main first'; git diff origin/main -- .github/workflows/build-windows.yml; exit 1; fi
           git status --short
           git diff --stat
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add -A
           git status --short
           git commit -m "0.6.9 进房全模型"
