@@ -1,0 +1,50 @@
+name: sync-076
+on:
+  push:
+    branches: [tmp-0.7.6]
+  workflow_dispatch:
+permissions:
+  contents: write
+  actions: write
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Sync zip to main and tag
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euxo pipefail
+          test -f memchain-repo-0.7.6.zip
+          rm -rf /tmp/extract && mkdir -p /tmp/extract
+          unzip -q memchain-repo-0.7.6.zip -d /tmp/extract
+          ls -la /tmp/extract
+          SRC=/tmp/extract/memchain
+          test -d "$SRC"
+          python3 -c "import json; m=json.load(open('/tmp/extract/memchain/update/manifest.json')); p=json.load(open('/tmp/extract/memchain/package.json')); t=json.load(open('/tmp/extract/memchain/src-tauri/tauri.conf.json')); print(m,p.get('version'),t.get('version')); assert m['version']=='0.7.6'; assert p['version']=='0.7.6'; assert t['version']=='0.7.6'; assert m['notes'][0].startswith('0.7.6')"
+          git fetch origin main --tags
+          REMOTE_VER=$(git show origin/main:update/manifest.json | python3 -c "import json,sys; print(json.load(sys.stdin)['version'])")
+          echo "remote version: $REMOTE_VER"
+          python3 -c "import sys; v=tuple(map(int,'$REMOTE_VER'.split('.'))); assert v <= (0,7,6), 'remote higher than 0.7.6, stop'"
+          git checkout -B main origin/main
+          rm -rf /tmp/workflows-preserve && mkdir -p /tmp/workflows-preserve
+          cp -a .github/workflows/. /tmp/workflows-preserve/
+          rsync -a --delete --exclude='.git/' "$SRC/" ./
+          mkdir -p .github/workflows
+          rm -rf .github/workflows && mkdir -p .github/workflows
+          cp -a /tmp/workflows-preserve/. .github/workflows/
+          rm -f memchain-repo-0.7.6.zip .github/workflows/sync-076.yml
+          ls -la .github/workflows/
+          if [ ! -f update/notes.md ]; then printf '# 忆链 MemChain 0.7.6\n\n0.7.6 50代迭代。\n' > update/notes.md; fi
+          head -20 update/notes.md
+          git config user.name "zhangxuelin-91"
+          git config user.email "zhangxuelin-91@users.noreply.github.com"
+          git add -A
+          git status --short
+          git diff --cached --stat
+          if git diff --cached --quiet; then echo "no changes"; else git commit -m "0.7.6 50代迭代"; git push origin main; fi
+          if git rev-parse v0.7.6 >/dev/null 2>&1; then echo "tag exists"; else git tag -a v0.7.6 -m "v0.7.6"; git push origin v0.7.6; fi
+          gh workflow run build-windows.yml --ref v0.7.6 || gh workflow run "Build Windows Installer" --ref v0.7.6
