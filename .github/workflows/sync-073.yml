@@ -1,0 +1,30 @@
+name: sync-073
+on: workflow_dispatch
+permissions:
+  contents: write
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - name: Sync zip to root preserving workflows
+        run: |
+          set -eux
+          unzip -q memchain-repo-0.7.3.zip -d /tmp/pkg
+          ls -la /tmp/pkg
+          test -d /tmp/pkg/memchain
+          grep -R '0.7.3' /tmp/pkg/memchain/update/manifest.json || grep -R '0.7.3' /tmp/pkg/memchain/package.json || true
+          mkdir -p /tmp/workflows-backup
+          cp -a .github/workflows/. /tmp/workflows-backup/
+          rsync -a --delete --exclude '.git/' --exclude '.github/workflows/' --exclude 'memchain-repo-0.7.3.zip' /tmp/pkg/memchain/ ./
+          mkdir -p .github/workflows
+          rsync -a --delete /tmp/workflows-backup/ .github/workflows/
+          rm -f memchain-repo-0.7.3.zip
+          git config user.name 'zhangxuelin-91'
+          git config user.email 'zhangxuelin-91@users.noreply.github.com'
+          git add -A
+          git status --short
+          git commit -m '0.7.3 通用操作步骤可见'
+          git push origin main
