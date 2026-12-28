@@ -4,9 +4,9 @@
   "sha256": "9a21a98618dc9b5bd5bcb241c054079006ec900077a55b6620f57a2151ffaed9",
   "notes": "0.7.3：通用电脑操作不绑CTF+关键步骤实时可见部署分步进度+危险操作分档拦截确认",
   "installer": {
-    "version": "0.7.1",
-    "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.7.1/MemChain_0.7.1_x64-setup.exe",
-    "notes": "0.7.1 安装包（0.7.2/0.7.3 出包后回填）",
-    "sha256": "8e1b45045f19b293edff9d29b4728b13e784d2fcb160e8afccad5a73bcf7cac4"
+    "version": "0.7.3",
+    "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.7.3/MemChain_0.7.3_x64-setup.exe",
+    "notes": "0.7.3 安装包",
+    "sha256": "2fff5a071f1440c4f7fe3c719c042b84ca7b9ac2135ff8d97d2a2f7a347a7cd2"
   }
 }
