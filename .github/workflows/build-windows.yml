@@ -84,10 +84,10 @@ jobs:
           Copy-Item $exe src-tauri/memchain-core.exe -Force
       - name: Tauri 构建（NSIS 安装包，壳同样静态 CRT）
         shell: pwsh
-        working-directory: app
+        # tauri cli in root package.json
         env:
           RUSTFLAGS: "-C target-feature=+crt-static"
-        run: npx tauri build --config ../src-tauri/tauri.conf.json
+        run: npm install --no-audit --no-fund; npx tauri build --config src-tauri/tauri.conf.json
       - name: 收集并改名产物（与 manifest installer.url 对齐）
         shell: pwsh
         run: |
