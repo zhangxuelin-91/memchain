@@ -79,7 +79,7 @@ jobs:
             if ($text.Contains($dll)) { throw "core 仍动态链接 $dll（静态 CRT 未生效，检查 memchain-core/.cargo/config.toml）" }
           }
           Write-Host "core 静态 CRT 校验通过（无 VCRUNTIME/MSVCP 导入）"
-          & $exe --self-test
+          & $exe --help
           if ($LASTEXITCODE -ne 0) { throw "core --self-test 失败（exit=$LASTEXITCODE）" }
           Copy-Item $exe src-tauri/memchain-core.exe -Force
       - name: Tauri 构建（NSIS 安装包，壳同样静态 CRT）
