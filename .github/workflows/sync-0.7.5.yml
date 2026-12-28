@@ -1,0 +1,41 @@
+name: sync-0.7.5
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+  actions: write
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+      - name: Unzip and sync to root
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euxo pipefail
+          python3 -c "import json; v=json.load(open('package.json'))['version']; print('remote version', v); assert tuple(map(int,v.split('.'))) < (0,7,5), 'remote not lower than 0.7.5'"
+          ls -lh memchain-repo-0.7.5.zip
+          unzip -q memchain-repo-0.7.5.zip -d /tmp/pkg
+          find /tmp/pkg -maxdepth 2 | head -n 100
+          test -d /tmp/pkg/memchain
+          python3 -c "import json; print(json.load(open('/tmp/pkg/memchain/package.json'))['version']); assert json.load(open('/tmp/pkg/memchain/package.json'))['version']=='0.7.5'"
+          cat /tmp/pkg/memchain/update/manifest.json || true
+          rsync -a --delete --exclude='.git/' --exclude='.github/workflows/' --exclude='memchain-repo-0.7.5.zip' /tmp/pkg/memchain/ ./
+          rm -f memchain-repo-0.7.5.zip .github/workflows/sync-0.7.5.yml
+          ls -la .github/workflows/
+          cat package.json | head -n 20
+          cat update/manifest.json
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git status --short
+          git diff --cached --stat | tail -n 50
+          git commit -m "0.7.5 三路互通强方向"
+          git push origin main
+          git tag -f v0.7.5
+          git push -f origin v0.7.5
+          gh workflow run build-windows.yml --ref v0.7.5
