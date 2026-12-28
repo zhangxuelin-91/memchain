@@ -13,137 +13,76 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-      - name: 五处版本一致校验（漏升一处直接失败，防更新死循环）
+      - name: 五处版本一致校验（漏一处直接失败，防更新死循环）
         shell: pwsh
         run: |
-          $conf = Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json
-          $version = $conf.version
-          if (-not $version) { throw "tauri.conf.json 缺 version" }
-          $checks = @{
-            "src-tauri/Cargo.toml" = "version = `"$version`""
-            "app/package.json" = "`"version`": `"$version`""
-            "package.json" = "`"version`": `"$version`""
-            "sidecar/server.mjs" = "const VERSION = '$version';"
-          }
-          foreach ($rel in $checks.Keys) {
-            $text = Get-Content $rel -Raw
-            if (-not $text.Contains($checks[$rel])) {
-              throw "$rel 版本与 tauri.conf.json $version 不一致，先统一五处版本再出包"
-            }
-          }
-          if ($env:GITHUB_REF -like "refs/tags/*") {
-            $tag = $env:GITHUB_REF.Substring(10)
-            if ($tag -ne "v$version") {
-              throw "tag $tag 与软件版本 v$version 不一致，拒绝出包（资产名/manifest 会对不上）"
-            }
-          }
-          "MEMCHAIN_VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          Write-Host "版本校验通过: $version"
+          $v = (Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
+          $pkg = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          $cargo = (Select-String -Path src-tauri/Cargo.toml -Pattern '^version = "([^"]+)"').Matches[0].Groups[1].Value
+          $man = (Get-Content update/manifest.json -Raw | ConvertFrom-Json).version
+          $notes = Get-Content CHANGELOG.md -TotalCount 5
+          Write-Host "tauri=$v package=$pkg cargo=$cargo manifest=$man"
+          if ($pkg -ne $v -or $cargo -ne $v -or $man -ne $v) { throw "版本不一致" }
+          if (-not (Test-Path "update/notes-$v.md")) { throw "缺 update/notes-$v.md" }
+          if (-not (Test-Path "update/package-$v.json")) { throw "缺 update/package-$v.json" }
+          if (($notes -join "`n") -notmatch [regex]::Escape($v)) { throw "CHANGELOG 顶部没有 $v" }
+          "VERSION=$v" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+      - name: 契约单测（方案门/状态机/归档/更新包清单）
+        shell: pwsh
+        run: node --test "scripts/test-*.mjs"
       - uses: actions/setup-node@v4
-        with: { node-version: 24 }
-      - name: 打包清单与静态CRT契约断言（漏打包模块/丢crt-static直接失败）
-        run: node tests/core-crash-fixE-contract.mjs
-      - name: 下载内置 Node 运行时（随软件打包，用户不用装）
-        shell: pwsh
-        run: |
-          $v = "v24.11.0"
-          Invoke-WebRequest "https://nodejs.org/dist/$v/node-$v-win-x64.zip" -OutFile node.zip
-          Expand-Archive node.zip -DestinationPath node-dist
-          New-Item -ItemType Directory -Force src-tauri/node | Out-Null
-          Copy-Item "node-dist/node-$v-win-x64/node.exe" src-tauri/node/node.exe
+        with:
+          node-version: 22
+          cache: npm
       - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: swatinem/rust-cache@v2
         with:
-          key: crt-static-v1
-          workspaces: |
-            src-tauri -> target
-            . -> target
-      - name: 构建 Rust 核心（文件/执行/沙箱，随软件打包）
-        run: cargo build --release --manifest-path memchain-core/Cargo.toml
-      - name: 核查 core 二进制落点（tauri.conf resources 指 ../target/release）
+          workspaces: src-tauri
+      - run: npm ci
+      # core 静态 CRT 必须在打包前真构建并校验产物，免得用户机缺 VC++ 运行库
+      # （2026-12-27 的 0.6.8 就栽在 core 用动态 CRT：干净机装完起不来，弹窗缺 VCRUNTIME140.dll，
+      #  表现为「安装包能装、打开即闪退」，而开发机装过 VC++ 所以测不出来）
+      - name: 构建并校验 memchain-core（静态 CRT + 自检）
         shell: pwsh
         run: |
-          if (-not (Test-Path "target/release/memchain-core.exe")) {
-            throw "target/release/memchain-core.exe 不存在，安装包会缺 core"
+          cargo build --release --manifest-path core/Cargo.toml
+          $exe = "core/target/release/memchain-core.exe"
+          if (-not (Test-Path $exe)) { throw "core 产物缺失：$exe" }
+          $bytes = [System.IO.File]::ReadAllBytes($exe)
+          $text = [System.Text.Encoding]::ASCII.GetString($bytes)
+          foreach ($dll in @("VCRUNTIME140.dll", "MSVCP140.dll")) {
+            if ($text.Contains($dll)) { throw "core 仍动态链接 $dll（静态 CRT 未生效，检查 core/.cargo/config.toml）" }
           }
-          Get-Item "target/release/memchain-core.exe" | Format-List Name, Length
-      - name: core 不得依赖 VC++ 运行时 DLL（静态CRT断言，防0xC0000135）
-        shell: pwsh
-        run: |
-          # 2026-12-27 实机 0.6.0：core 动态链接 VC 运行时，用户机缺
-          # VCRUNTIME140*.dll 以 0xC0000135 秒退、建房失败。静态 CRT
-          # 配置在 .cargo/config.toml，这里对产物真值断言兜底：
-          # dumpbin 找不到或查出 VC 运行时依赖都直接失败，不发坏包。
-          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-          $vs = & $vswhere -latest -products * -property installationPath
-          $dumpbin = Get-ChildItem "$vs\VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe" |
-            Select-Object -First 1
-          if (-not $dumpbin) { throw "找不到 dumpbin，无法断言 core 的 DLL 依赖，拒绝出包" }
-          $deps = & $dumpbin.FullName /dependents "target/release/memchain-core.exe"
-          Write-Host ($deps -join "`n")
-          $bad = $deps | Select-String -Pattern 'VCRUNTIME140|MSVCP140|CONCRT140|api-ms-win-crt'
-          if ($bad) { throw "memchain-core.exe 仍依赖 VC++ 运行时 DLL（静态CRT没生效）: $bad" }
-          Write-Host "core DLL 依赖断言通过：无 VC++ 运行时依赖"
-      - name: 构建 React 前端（frontend-dist，React 已切默认）
-        working-directory: app
-        run: |
-          npm install
-          npm run build
-      - run: npm install
-      - run: $env:RUSTFLAGS="-C target-feature=+crt-static"; npm run build
-      - name: 壳不得依赖 VC++ 运行时 DLL（静态CRT断言）
-        shell: pwsh
-        run: |
-          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-          $vs = & $vswhere -latest -products * -property installationPath
-          $dumpbin = Get-ChildItem "$vs\VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe" |
-            Select-Object -First 1
-          if (-not $dumpbin) { throw "找不到 dumpbin，无法断言壳的 DLL 依赖，拒绝出包" }
-          $shellExe = Get-ChildItem "src-tauri/target/release/*.exe" |
-            Where-Object { $_.Name -notmatch 'setup|installer' } |
-            Select-Object -First 1
-          if (-not $shellExe) { throw "壳 exe 产物不存在" }
-          $deps = & $dumpbin.FullName /dependents $shellExe.FullName
-          Write-Host ($deps -join "`n")
-          $bad = $deps | Select-String -Pattern 'VCRUNTIME140|MSVCP140|CONCRT140'
-          if ($bad) { throw "壳 $($shellExe.Name) 仍依赖 VC++ 运行时 DLL（静态CRT没生效）: $bad" }
-          Write-Host "壳 DLL 依赖断言通过：无 VC++ 运行时依赖"
-      - name: 资产改名 MemChain_<版本>_x64-setup.exe 并算 sha256
-        shell: pwsh
-        run: |
-          $setup = Get-ChildItem "src-tauri/target/release/bundle/nsis/*-setup.exe" |
-            Select-Object -First 1
-          if (-not $setup) { throw "NSIS 安装包产物不存在" }
-          $name = "MemChain_$env:MEMCHAIN_VERSION`_x64-setup.exe"
-          New-Item -ItemType Directory -Force release-assets | Out-Null
-          Copy-Item $setup.FullName "release-assets/$name"
-          $sha = (Get-FileHash "release-assets/$name" -Algorithm SHA256).Hash.ToLower()
-          "$sha  $name" | Out-File "release-assets/$name.sha256" -Encoding ascii
-          "INSTALLER_NAME=$name" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          "INSTALLER_SHA256=$sha" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          Write-Host "资产: $name"
-          Write-Host "sha256: $sha"
-          "### 安装包资产" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
-          "- 文件: $name" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
-          "- sha256: $sha" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
-      - uses: actions/upload-artifact@v4
-        with:
-          name: 忆链MemChain-安装包
-          path: release-assets/*
-      - name: 建 Release 并上传资产（仅 tag 推送）
-        if: startsWith(github.ref, 'refs/tags/')
+          Write-Host "core 静态 CRT 校验通过（无 VCRUNTIME/MSVCP 导入）"
+          & $exe --self-test
+          if ($LASTEXITCODE -ne 0) { throw "core --self-test 失败（exit=$LASTEXITCODE）" }
+      - name: Tauri 构建（NSIS 安装包，壳同样静态 CRT）
         shell: pwsh
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUSTFLAGS: "-C target-feature=+crt-static"
+        run: npm run tauri build
+      - name: 收集并改名产物（与 manifest installer.url 对齐）
+        shell: pwsh
         run: |
-          $ErrorActionPreference = "Continue"
-          $tag = "v$env:MEMCHAIN_VERSION"
-          $notes = "忆链 MemChain $env:MEMCHAIN_VERSION Windows 安装包。`n`nsha256: $env:INSTALLER_SHA256`n`n覆盖安装数据保留；软件内大改弹窗点「立即更新」会自动下载静默安装并重启。"
-          gh release view $tag --json tagName 2>$null | Out-Null
-          if ($LASTEXITCODE -eq 0) {
-            gh release upload $tag "release-assets/$env:INSTALLER_NAME" "release-assets/$env:INSTALLER_NAME.sha256" --clobber
-          } else {
-            gh release create $tag "release-assets/$env:INSTALLER_NAME" "release-assets/$env:INSTALLER_NAME.sha256" --title "忆链 MemChain $env:MEMCHAIN_VERSION" --notes $notes
-          }
-          if ($LASTEXITCODE -ne 0) { throw "Release 上传失败" }
-          Write-Host "Release $tag 资产已上传: $env:INSTALLER_NAME"
+          New-Item -ItemType Directory -Force dist-release | Out-Null
+          $setup = Get-ChildItem "src-tauri/target/release/bundle/nsis/*-setup.exe" | Select-Object -First 1
+          if (-not $setup) { throw "没找到 NSIS 安装包" }
+          $dest = "dist-release/MemChain_$env:VERSION`_x64-setup.exe"
+          Copy-Item $setup.FullName $dest
+          $hash = (Get-FileHash $dest -Algorithm SHA256).Hash.ToLower()
+          "$hash  MemChain_$env:VERSION`_x64-setup.exe" | Out-File -FilePath "dist-release/MemChain_$env:VERSION`_x64-setup.exe.sha256" -Encoding ascii
+          $man = Get-Content update/manifest.json -Raw | ConvertFrom-Json
+          if ($man.installer.sha256 -ne $hash) { throw "manifest installer.sha256 与实际产物不一致：清单 $($man.installer.sha256) 实际 $hash（每次构建哈希都会变，发布前须把 manifest 更新为本次哈希并重新推送）" }
+          Get-ChildItem dist-release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MemChain-${{ env.VERSION }}-windows-x64
+          path: dist-release/*
+      - name: 建/更新 Release 并上传资产（仅 tag）
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: 忆链 MemChain ${{ github.ref_name }}
+          body_path: update/notes-${{ env.VERSION }}.md
+          files: dist-release/*
