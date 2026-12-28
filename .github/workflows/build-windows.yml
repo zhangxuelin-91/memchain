@@ -92,7 +92,7 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force release-assets | Out-Null
-          $setup = Get-ChildItem "target/release/bundle/nsis/*-setup.exe" | Select-Object -First 1
+          $setup = Get-ChildItem -Recurse -Filter "*-setup.exe" | Where-Object { $_.FullName -match 'bundle' } | Select-Object -First 1; Write-Host "setup: $($setup.FullName)"
           if (-not $setup) { throw "没找到 NSIS 安装包" }
           $dest = "release-assets/MemChain_$env:MEMCHAIN_VERSION`_x64-setup.exe"
           Copy-Item $setup.FullName $dest
