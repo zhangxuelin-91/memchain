@@ -236,8 +236,8 @@ export interface TeamCollabState {
     /** 旧队长自报 memberId（接任重放 remap captain 归属） */
     captainMemberId: string;
   } | null;
-  /** 已移出未解除的 memberId（队长 unban 入口；权威名单
-   * 另由 pull banned 下发，事件裁剪兜底） */
+  /** 旧版黑名单字段（0.7.1 起恒空）：踢人只移出不拉黑，
+   * 凭房间码可重进，无解封入口；保留兼容既有读取方 */
   banned: string[];
   transferAccept: {
     fromMemberId: string; captainUrl: string; code: string; seq: number;
@@ -640,10 +640,8 @@ export function reduceTeamEvents(events: TeamEvent[]): TeamCollabState {
       case 'join':
         if (from) departed.delete(from);
         if (from && !st.members.includes(from)) st.members.push(from);
-        // 被踢后手动凭码重进成功：黑名单同步摘除（同 Rust），
-        // 模型列表/申请资格随 profile 心跳恢复，不被旧黑
-        // 名单误挡；队长 unban 路径保留（只摘名单不拉回）
-        if (from) st.banned = st.banned.filter((m) => m !== from);
+        // 被踢后凭房间码重进：无黑名单拦截（同 Rust），
+        // 模型列表/超级申请资格随 profile 心跳恢复
         break;
       case 'profile':
         if (from) {
@@ -908,15 +906,11 @@ export function reduceTeamEvents(events: TeamEvent[]): TeamCollabState {
         delete st.memberSnapshots[who];
         delete st.skillScopes[who];
         delete st.modelAssigns[who];
-        if (who && !st.banned.includes(who)) st.banned.push(who);
+        // 0.7.1：kick 只移出不拉黑，凭房间码可重进
         break;
       }
       case 'unban': {
-        // 队长解除移出（同 Rust）：只摘黑名单不自动拉回
-        // 房间，对方凭邀请码重新 join
-        if (from !== CAPTAIN_ID) break;
-        const who = str(p.memberId);
-        st.banned = st.banned.filter((m) => m !== who);
+        // 旧客户端兼容：已无黑名单可解，无操作
         break;
       }
       case 'room-code': {
@@ -999,10 +993,10 @@ export function reduceTeamEvents(events: TeamEvent[]): TeamCollabState {
  * 不然接任即任务/聊天/公告全丢、全队进一间空房。按旧
  * seq 序重放 task/subtask/task-status/chat/announce +
  * 每人最新 profile（名字/模型立刻可见、isKnownMember
- * 认人）；join/unban/snapshot/ready/转让类不重放（成员
- * 重新 join、快照新队长发布、准备态重来）；已退出/被踢
- * 者在历史重放后补 leave/kick 收尾，不成幽灵成员、
- * 被踢者进新房黑名单。
+ * 认人）；join/snapshot/ready/转让类不重放（成员重新
+ * join、快照新队长发布、准备态重来）；已退出/被踢者在
+ * 历史重放后补 leave 收尾，不成幽灵成员（踢人不拉黑，
+ * 被踢者凭新房码同样可进）。
  * 归属 remap：旧房 'captain' 是旧队长 -> 其 memberId，
  * 接任者旧 memberId -> 新房 'captain'（任务指派/聊天
  * 发送者/资料都不串人）。clientEventId 确定性生成，
@@ -1029,18 +1023,14 @@ export function buildTransferReplay(
       latestProfileSeq.set(str(ev.memberId), ev.seq);
     }
   }
-  // 幽灵成员/banned 不带进新房：已退出/被踢者的最新 profile
-  // 若原样重放，at 变成重放时刻、isKnownMember 认他们还在
-  // 房里（可被改派/转让指名、绿点亮），被踢者还能凭新房码
-  // 重入。口径：profile 照重放保昵称（聊天历史显示名字），
-  // 历史事件重放完后补 leave（退出者）/kick（被踢者，core
-  // 副作用同时把他写进新房黑名单）收尾——顺序在最后，旧
-  // 改派/状态记录先按当时归属归约，最终状态才置离线/拉黑，
-  // 其任务随之可被认领、不锁在幽灵名下。
+  // 幽灵成员不带进新房：已退出/被踢者的最新 profile 若
+  // 原样重放，at 变成重放时刻、isKnownMember 认他们还在
+  // 房里（可被改派/转让指名、绿点亮）。口径：profile 照
+  // 重放保昵称（聊天历史显示名字），历史事件重放完后补
+  // leave 收尾（退出/被踢同口径，踢人不拉黑）——顺序在
+  // 最后，旧改派/状态记录先按当时归属归约，最终状态才
+  // 置离线，其任务随之可被认领、不锁在幽灵名下。
   const finalState = reduceTeamEvents(sorted);
-  const bannedIds = finalState.banned
-    .filter((id) => id && id !== CAPTAIN_ID
-      && id !== opts.newCaptainMemberId);
   const currentIds = new Set<string>([
     ...finalState.members,
     ...Object.entries(finalState.profiles)
@@ -1048,7 +1038,7 @@ export function buildTransferReplay(
   ]);
   const departedIds = Object.keys(finalState.profiles).filter((id) =>
     id && id !== CAPTAIN_ID && id !== opts.newCaptainMemberId
-    && !currentIds.has(id) && !bannedIds.includes(id));
+    && !currentIds.has(id));
   const out: TransferReplayEvent[] = [];
   for (const ev of sorted) {
     const from = str(ev.memberId);
@@ -1166,18 +1156,12 @@ export function buildTransferReplay(
   }
   // profile 先行：reassign/认领归约要 isKnownMember 认人，
   // 最新 profile 的原 seq 可能排在改派之后，先发才不丢；
-  // leave/kick 收尾最后（见上幽灵口径），确定性 id 重试
-  // 同房重放不重复入列、kick 副作用不重复触发。
-  const cleanup: TransferReplayEvent[] = [
-    ...departedIds.map((id) => ({
-      type: 'leave', memberId: remap(id), payload: {},
-      clientEventId: `replay-leave-${id}`,
-    })),
-    ...bannedIds.map((id) => ({
-      type: 'kick', memberId: CAPTAIN_ID, payload: { memberId: id },
-      clientEventId: `replay-kick-${id}`,
-    })),
-  ];
+  // leave 收尾最后（见上幽灵口径），确定性 id 重试同房
+  // 重放不重复入列。
+  const cleanup: TransferReplayEvent[] = departedIds.map((id) => ({
+    type: 'leave', memberId: remap(id), payload: {},
+    clientEventId: `replay-leave-${id}`,
+  }));
   return [
     ...out.filter((e) => e.type === 'profile'),
     ...out.filter((e) => e.type !== 'profile'),

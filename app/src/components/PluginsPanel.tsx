@@ -13,7 +13,8 @@ import * as api from '../lib/api';
 import { packFilesToTgz } from '../lib/pluginBundle';
 import type { McpServer, PluginInfo, SkillInfo } from '../lib/types';
 import { domainName } from '../lib/domains';
-import { useActiveSession, useAppStore } from '../store/useAppStore';
+import { useAppStore } from '../store/useAppStore';
+import { useShallow } from 'zustand/shallow';
 import { useDeliverables } from './Deliverables';
 import { DomainGrid } from './DomainPicker';
 import MultiPanel from './MultiPanel';
@@ -39,7 +40,12 @@ interface PageSignal { nonce: number; kind: 'refresh' | 'add' | 'discover'; mode
  * 语音=麦克风显隐、审批=发送前门控、插件索引=发现页显隐）。
  * 记忆预取等后端未开放手调的偏好不在这里冒充开关。 */
 export default function PluginsPanel({ page = false }: { page?: boolean }) {
-  const s = useAppStore();
+  // 选择器订阅（0.7.1）：插件页常驻挂载 hidden 保活，旧版
+  // 整 store 订阅让每次新建对话/流式 token 都整页重渲染，
+  // 是新建卡屏的同步重活之一。只订本页真用字段。
+  const s = useAppStore(useShallow((st) => ({
+    conn: st.conn, prefs: st.prefs, setPref: st.setPref,
+  })));
   const offline = s.conn !== 'online';
   const [tab, setTab] = useState<Tab>(page ? 'builtin' : 'plugins');
   const [signal, setSignal] = useState<PageSignal>({ nonce: 0, kind: 'refresh' });
@@ -206,8 +212,17 @@ type BuiltinId = 'memory' | 'mistakes' | 'domains' | 'team' | 'multi' | 'dshhot'
 function BuiltinSection({ active = true, onGoDiscover }: {
   active?: boolean; onGoDiscover?: () => void;
 }) {
-  const s = useAppStore();
-  const session = useActiveSession();
+  const s = useAppStore(useShallow((st) => ({
+    conn: st.conn, panel: st.panel, slc: st.slc, domains: st.domains,
+    setDomains: st.setDomains, team: st.team, multi: st.multi,
+    prefs: st.prefs, setPref: st.setPref,
+    setConsoleOpen: st.setConsoleOpen, setPanel: st.setPanel,
+    setRightTab: st.setRightTab,
+  })));
+  // 只在插件页可见时订当前对话：hidden 保活时新建对话/
+  // 流式更新不牵动本区重渲染（打开时 panel 变化即补订）
+  const session = useAppStore((st) => (st.panel === 'plugins'
+    ? st.sessions.find((x) => x.id === st.activeId) ?? null : null));
   // 插件页 hidden 保活/非内置分区时不跑交付提取扫描
   // （0.4.19）：旧版保活实例与底部条/右栏各扫一遍全历史。
   const files = useDeliverables(active && s.panel === 'plugins');
@@ -437,7 +452,6 @@ function PluginsTab({ signal, pluginIndex }: {
   signal?: PageSignal; pluginIndex?: boolean;
 }) {
   const showNotice = useAppStore((st) => st.showNotice);
-  const appStore = useAppStore();
   const [sub, setSub] = useState<'installed' | 'discover' | 'add'>('installed');
   const [plugins, setPlugins] = useState<PluginInfo[] | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -886,10 +900,10 @@ function PluginsTab({ signal, pluginIndex }: {
                       {d.jump && (
                         <button type="button" className="chip-btn"
                           onClick={() => {
-                            if (d.jump === 'console') appStore.setConsoleOpen(true);
+                            if (d.jump === 'console') useAppStore.getState().setConsoleOpen(true);
                             else {
-                              appStore.setRightTab(d.jump === 'files' ? 'files' : 'memory');
-                              appStore.setPanel(null);
+                              useAppStore.getState().setRightTab(d.jump === 'files' ? 'files' : 'memory');
+                              useAppStore.getState().setPanel(null);
                             }
                           }}>
                           打开忆链原生功能

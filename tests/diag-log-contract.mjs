@@ -98,7 +98,9 @@ ok('摘要结论数', () => {
   assert.equal(d.summary.pruneEvents, 3);
   assert.equal(d.summary.noSolutionEvents, 1);
   assert.equal(d.summary.errorEvents, 2); // trace 错误 + 前端错误
-  assert.equal(d.summary.tokens.total, 3000);
+  assert.equal(d.summary.tokens.laneTotal, d.summary.lanes.totalTokens);
+  assert.equal(d.summary.tokens.reply, d.summary.lanes.totalTokens);
+  assert.ok(d.summary.tokens.total >= d.summary.lanes.totalTokens);
   assert.equal(d.summary.lanes.count, 1);
   assert.equal(d.summary.lanes.rows[0].toolSecs, 46);
   assert.equal(d.summary.board.facts, 2);

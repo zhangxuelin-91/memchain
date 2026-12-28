@@ -18,7 +18,8 @@ import { errText, scrubVerbatimText } from '../lib/ui';
 import { checkMove, type MovePosition } from '../lib/sessionTree';
 import { roleById, sanitizeDomains } from '../lib/domains';
 import { findComplexDemand, isComplexDemand } from '../lib/goalPlan';
-import { askNotifyPermission, notifyDone } from '../lib/notify';
+import { askNotifyPermission, chime, notifyDone } from '../lib/notify';
+import { endMarkOf, type SessionRunMark } from '../lib/runState';
 import { processDeliveries } from '../lib/deliverFile';
 import { applyOverlays } from '../lib/messageTools';
 import {
@@ -281,6 +282,12 @@ export interface AppState {
   busyIds: string[];
   generatingId: string | null;
   generatingIds: string[];
+  /** 每对话上一轮结果标记（完成/停止/等你回答），左栏行标识用；
+   * 运行中由 generatingIds 驱动；点开对话/发新一轮清标记 */
+  runMarks: Record<string, SessionRunMark>;
+  /** 右栏实时刷新：拉当前对话节点+SLC 真值，签名不变不 setState；
+   * 成功回 true（数据已确认新鲜），离线/无对话回 false */
+  refreshRightLive: () => Promise<boolean>;
   /** 当前 toast 文案（自绘 .toast，不用浏览器原生弹窗）；null=无提示 */
   notice: string | null;
   /** 排队等着显示的 toast（不含当前条），按先后顺序逐条显示 */
@@ -449,6 +456,15 @@ const chatGenerations = new Map<AbortController, {
   tail?: boolean;
 }>();
 const loadInflight = new Map<string, Promise<void>>();
+/** 乐观新建对话（0.7.1）：点击当帧先上本地临时会话切过去，
+ * POST /api/sessions 后台跑、回来换真 id。旧版 await 接口才
+ * 切界面，main 通道被长 op 占着时点完像卡屏。临时 id 前缀
+ * __pending__:，发送会等它换真 id 再落库，删除会取消并
+ * 在真会话建好后静默删掉，不留幽灵对话。 */
+export const PENDING_SESSION_PREFIX = '__pending__:';
+const pendingSessions = new Map<string, {
+  promise: Promise<Session | null>; cancelled: boolean;
+}>();
 
 export const useAppStore = create<AppState>()((set, get) => {
   const patchLocal = (id: string, fn: (s: Session) => Session) =>
@@ -661,7 +677,102 @@ export const useAppStore = create<AppState>()((set, get) => {
   };
 
   const refreshSlc = () => {
-    api.getSlc().then((slc) => set({ slc })).catch(() => { /* 条形图降级为空 */ });
+    api.getSlc().then((slc) => {
+      // 签名不变不 setState：右栏轮询不牵动整页重渲染
+      if (JSON.stringify(get().slc) !== JSON.stringify(slc)) set({ slc });
+    }).catch(() => { /* 条形图降级为空 */ });
+  };
+
+  /** 上一轮结果标记 + 提示音（设置总开关 prefs.notifyDone，
+   * 默认开；完成/停止/提问三音可区分，见 lib/notify） */
+  const markRunEnd = (sid: string, mark: SessionRunMark | null) => {
+    if (!mark || !sid) return;
+    set((st) => ({ runMarks: { ...st.runMarks, [sid]: mark } }));
+    if (!get().prefs.notifyDone) return;
+    if (mark === 'asking') {
+      chime('asking');
+      showNotice('忆链在等你回答，点开对话选一下');
+    } else if (mark === 'stopped') {
+      chime('stopped');
+    }
+    // done 的音+系统通知走 notifyDone（调用处带回复摘要）
+  };
+  const clearRunMark = (sid: string | null) => {
+    if (!sid || !get().runMarks[sid]) return;
+    set((st) => {
+      const runMarks = { ...st.runMarks };
+      delete runMarks[sid];
+      return { runMarks };
+    });
+  };
+
+  /** 乐观新建：本地临时会话当帧上屏并切过去，接口后台换真 id。
+   * 换 id 时保留期间已打的消息/标题/作用域/标记，activeId
+   * 跟着换；失败撤下临时会话、切回原对话并明说。 */
+  const optimisticCreate = (parentId: string | null): Promise<Session | null> => {
+    const prevActive = get().activeId;
+    const tempId = `${PENDING_SESSION_PREFIX}${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const now = Date.now();
+    const temp: Session = {
+      id: tempId, title: '新对话', parent: parentId, pinned: false,
+      archived: false, created: now, updated: now, goal: '',
+      messages: [], nodes: [], loaded: true,
+    };
+    set((st) => ({
+      sessions: [temp, ...st.sessions], activeId: tempId,
+      selectedNodeId: null,
+    }));
+    window.dispatchEvent(new Event('memchain:new-session'));
+    const entry: { promise: Promise<Session | null>; cancelled: boolean } = {
+      cancelled: false, promise: Promise.resolve(null),
+    };
+    entry.promise = (async () => {
+        try {
+          const real = await api.createSession('新对话', parentId);
+          if (entry.cancelled) {
+            void api.deleteSession(real.id).catch(() => { /* 已删就算了 */ });
+            return null;
+          }
+          set((st) => {
+            const cur = st.sessions.find((x) => x.id === tempId);
+            const merged: Session = cur
+              ? { ...real, title: cur.title, goal: cur.goal,
+                messages: cur.messages, nodes: cur.nodes, loaded: true }
+              : real;
+            const scopes = { ...st.scopes };
+            if (scopes[tempId]) {
+              scopes[real.id] = scopes[tempId]; delete scopes[tempId];
+              lsSet(LS.scopes, JSON.stringify(scopes));
+            }
+            const runMarks = { ...st.runMarks };
+            if (runMarks[tempId]) {
+              runMarks[real.id] = runMarks[tempId]; delete runMarks[tempId];
+            }
+            return {
+              sessions: st.sessions.map((x) => (x.id === tempId ? merged : x)),
+              activeId: st.activeId === tempId ? real.id : st.activeId,
+              scopes, runMarks,
+            };
+          });
+          return get().sessions.find((x) => x.id === real.id) ?? real;
+        } catch (e) {
+          set((st) => ({
+            sessions: st.sessions.filter((x) => x.id !== tempId),
+            activeId: st.activeId === tempId
+              ? (st.sessions.some((x) => x.id === prevActive)
+                ? prevActive : null)
+              : st.activeId,
+          }));
+          if (!entry.cancelled) {
+            showNotice(`新建对话失败：${errText(e)}`);
+          }
+          return null;
+        } finally {
+          pendingSessions.delete(tempId);
+        }
+    })();
+    pendingSessions.set(tempId, entry);
+    return entry.promise;
   };
 
   /** 目标条自动设定：无目标且没手动管过的对话，从非常复杂的
@@ -919,6 +1030,30 @@ export const useAppStore = create<AppState>()((set, get) => {
     busyIds: [],
     generatingId: null,
     generatingIds: [],
+    runMarks: {},
+    refreshRightLive: async () => {
+      const sid = get().activeId;
+      if (get().conn !== 'online' || !sid
+        || sid.startsWith(PENDING_SESSION_PREFIX)) return false;
+      try {
+        const [real, slc] = await Promise.all([
+          api.listNodes(sid), api.getSlc(),
+        ]);
+        const cur = get().sessions.find((x) => x.id === sid);
+        if (cur) {
+          const curReal = cur.nodes.filter((n) => !n.id.startsWith('board:'));
+          if (nodesSig(curReal) !== nodesSig(real)) {
+            patchLocal(sid, (x) => ({
+              ...x, nodes: mergeRealNodes(sid, real, false),
+            }));
+          }
+        }
+        if (JSON.stringify(get().slc) !== JSON.stringify(slc)) set({ slc });
+        return true;
+      } catch {
+        return false; // 拉不到如实回 false，右栏显示未更新
+      }
+    },
     notice: null,
     downgradeProposal: null,
     setDowngradeProposal: (p) => set({ downgradeProposal: p }),
@@ -1220,6 +1355,8 @@ export const useAppStore = create<AppState>()((set, get) => {
 
     selectSession: async (id) => {
       set({ activeId: id, selectedNodeId: null });
+      clearRunMark(id); // 点开即已读，完成/停止/提问标记退场
+      if (id.startsWith(PENDING_SESSION_PREFIX)) return;
       if (get().conn !== 'online') return;
       try {
         await loadSessionData(id);
@@ -1229,28 +1366,18 @@ export const useAppStore = create<AppState>()((set, get) => {
     },
 
     newSession: async () => {
-      if (inflight.has('newSession')) return;
       if (get().conn !== 'online') {
         showNotice('本地服务未连接，新建对话需要先连上 sidecar。');
         return;
       }
-      const active = get().sessions.find((s) => s.id === get().activeId);
+      const active = get().sessions.find((x) => x.id === get().activeId);
       if (active?.loaded && active.messages.length === 0 && active.title === '新对话') {
-        // 已在空新对话：也广播清搜索/归档，让它在左栏可见
         window.dispatchEvent(new Event('memchain:new-session'));
         showNotice('已经在一条空的新对话里，直接发消息就行。');
         return;
       }
-      inflight.add('newSession');
-      try {
-        const s = await api.createSession();
-        set((st) => ({
-          sessions: [s, ...st.sessions], activeId: s.id, selectedNodeId: null,
-        }));
-        window.dispatchEvent(new Event('memchain:new-session'));
-      } catch (e) {
-        showNotice(`新建对话失败：${errText(e)}`);
-      } finally { inflight.delete('newSession'); }
+      // 乐观新建：当帧切到空对话，接口后台换真 id（不卡屏）
+      await optimisticCreate(null);
     },
 
     sendMessage: (raw, attachments = []) => {
@@ -1286,7 +1413,10 @@ export const useAppStore = create<AppState>()((set, get) => {
         return Promise.resolve(false);
       }
       const abort = new AbortController();
-      let busyKey = st.activeId ?? '__new__';
+      // 目标对话在调用当帧锁定：等乐观新建换真 id 期间用户
+      // 切走，消息也绝不串进别的对话
+      const targetId = st.activeId;
+      let busyKey = targetId ?? '__new__';
       chatAborts.set(busyKey, abort);
       chatGenerations.set(abort, { key: busyKey, assistant: false });
       const throwIfStopped = () => {
@@ -1301,8 +1431,18 @@ export const useAppStore = create<AppState>()((set, get) => {
       let stopNodePoll: (() => void) | null = null;
       void (async () => {
         try {
-          // 1) 确保会话存在并已加载历史
-          let sess = get().sessions.find((s) => s.id === get().activeId) ?? null;
+          // 1) 确保会话存在并已加载历史；乐观新建的临时会话
+          // 先等它换真 id 再落库（失败已明说，这里直接收尾）
+          let targetRealId = targetId;
+          if (targetId?.startsWith(PENDING_SESSION_PREFIX)) {
+            const real = await pendingSessions.get(targetId)?.promise;
+            if (!real) { accept(false); return; }
+            targetRealId = real.id;
+          }
+          let sess = targetRealId
+            ? get().sessions.find((x) => x.id === targetRealId) ?? null
+            : null;
+          clearRunMark(sess?.id ?? null); // 发新一轮，旧标记退场
           if (!sess) {
             sess = await api.createSession();
             set((s2) => ({
@@ -1318,7 +1458,7 @@ export const useAppStore = create<AppState>()((set, get) => {
           busyKey = sid; generatingSids.set(sid, abort);
           const genRec = chatGenerations.get(abort);
           if (genRec) { genRec.key = sid; genRec.sid = sid; }
-          set((s2) => ({ busyIds: [...new Set([...s2.busyIds.filter((x) => x !== '__new__'), sid])],
+          set((s2) => ({ busyIds: [...new Set([...s2.busyIds.filter((x) => x !== '__new__' && x !== busyKey), sid])],
             generatingId: sid, generatingIds: [...generatingSids.keys()] }));
           // 生成期节点实时兜底（单路/多路同开，签名门控）
           stopNodePoll = startNodePoll(sid, abort.signal);
@@ -1596,12 +1736,20 @@ export const useAppStore = create<AppState>()((set, get) => {
                 showNotice('多智能体调用失败，原因已写在回复里');
               }
             }
-            if (!abort.signal.aborted) patchLocal(sid, (s) => ({
-              ...s,
-              messages: s.messages.map((msg, i) =>
-                i === s.messages.length - 1 ? { ...msg, text: reply,
-                  trace: msg.trace ? { ...msg.trace, endedAt: Date.now() } : msg.trace } : msg),
-            }));
+            if (!abort.signal.aborted) {
+              const laneSnap = laneRateSnapshot();
+              patchLocal(sid, (s) => ({
+                ...s,
+                messages: s.messages.map((msg, i) =>
+                  i === s.messages.length - 1 ? { ...msg, text: reply,
+                    ...(laneSnap.totalTokens > 0 ? { usage: {
+                      prompt: 0, reply: laneSnap.totalTokens,
+                      total: laneSnap.totalTokens,
+                      estimated: laneSnap.estimated,
+                    } } : {}),
+                    trace: msg.trace ? { ...msg.trace, endedAt: Date.now() } : msg.trace } : msg),
+              }));
+            }
           } else if (!slot) {
             reply = '消息已保存在本机对话中。还没接入模型：到设置 → 模型添加提供商，'
               + '再在输入框下方选一个模型，就能真回复；记忆提炼照常进行。';
@@ -1874,9 +2022,13 @@ export const useAppStore = create<AppState>()((set, get) => {
               }
             }
           }
-          if (!abort.signal.aborted && get().prefs.notifyDone && reply.trim() && !reply.startsWith('调用失败')) {
-            notifyDone('忆链已完成', reply.replace(/\s+/g, ' ').slice(0, 100));
-            showNotice('已完成 ✓');
+          if (!abort.signal.aborted) {
+            const mark = endMarkOf({ stopped: false, reply });
+            markRunEnd(sid, mark);
+            if (mark === 'done' && get().prefs.notifyDone) {
+              notifyDone('忆链已完成', reply.replace(/\s+/g, ' ').slice(0, 100));
+              showNotice('已完成 ✓');
+            }
           }
           // trace 随回复 meta 落库（刷新不丢）；落库后清生成中快照
           const finalTrace = get().sessions.find((x) => x.id === sid)
@@ -1937,6 +2089,7 @@ export const useAppStore = create<AppState>()((set, get) => {
             return { busy: busyIds.length > 0, busyIds,
               generatingId: [...generatingSids.keys()][0] ?? null,
               generatingIds: [...generatingSids.keys()] }; });
+          markRunEnd(id, 'stopped');
           showNotice('已停止生成');
         }
         return;
@@ -1973,6 +2126,7 @@ export const useAppStore = create<AppState>()((set, get) => {
       });
       // 2) 再中止流：fetch 断开 → sidecar 杀 core 进程树（工具一并停）
       ctl.abort();
+      if (sid) markRunEnd(sid, 'stopped');
       showNotice('已停止生成，已收到的部分已保留');
       // 3) 部分回复后台落库，不阻塞 UI；失败明示
       if (sid && stoppedText) {
@@ -2158,6 +2312,18 @@ export const useAppStore = create<AppState>()((set, get) => {
     },
 
     removeSession: async (id) => {
+      const pending = pendingSessions.get(id);
+      if (pending) {
+        // 还没建好的乐观对话：取消并撤下，真会话建好后
+        // optimisticCreate 会静默删掉，不留幽灵
+        pending.cancelled = true;
+        const rest = get().sessions.filter((x) => x.id !== id);
+        set({ sessions: rest,
+          activeId: get().activeId === id ? (rest[0]?.id ?? null)
+            : get().activeId });
+        showNotice('对话已删除');
+        return true;
+      }
       if (generatingSids.has(id)) {
         showNotice('这个对话正在生成，先点停止再删除');
         return false;
@@ -2170,6 +2336,7 @@ export const useAppStore = create<AppState>()((set, get) => {
       }
       const rest = get().sessions.filter((s) => s.id !== id)
         .map((s) => (s.parent === id ? { ...s, parent: null } : s));
+      clearRunMark(id);
       set({ sessions: rest });
       // 同步清理本机残留：作用域/折叠记录不留已删会话
       if (get().scopes[id]) {
@@ -2195,42 +2362,40 @@ export const useAppStore = create<AppState>()((set, get) => {
     },
 
     newChildSession: async (parentId) => {
-      if (inflight.has('newChild')) return;
       if (get().conn !== 'online') {
         showNotice('本地服务未连接，新建子对话需要先连上 sidecar。');
         return;
       }
-      inflight.add('newChild');
+      if (parentId.startsWith(PENDING_SESSION_PREFIX)) {
+        const real = await pendingSessions.get(parentId)?.promise;
+        if (!real) return;
+        parentId = real.id;
+      }
+      // 新建子对话自动展开父级（折叠状态清掉父链）
       try {
-        const s = await api.createSession('新对话', parentId);
-        // 新建子对话自动展开父级（折叠状态清掉父链）
-        try {
-          const collapsed = lsJson<string[]>(LS.collapsed) ?? [];
-          const byId = new Map(get().sessions.map((x) => [x.id, x]));
-          let cur: string | null = parentId;
-          const drop = new Set<string>();
-          while (cur) { drop.add(cur); cur = byId.get(cur)?.parent ?? null; }
-          lsSet(LS.collapsed, JSON.stringify(collapsed.filter((id) => !drop.has(id))));
-          window.dispatchEvent(new Event('memchain:collapsed-changed'));
-        } catch { /* 折叠状态存不了不挡主链路 */ }
-        // 子对话继承父级显式作用域（之后只能缩小，见 setScope 上限）
-        const parentScope = get().scopes[parentId];
-        if (parentScope) {
-          const scopes = {
-            ...get().scopes,
-            [s.id]: { mcp: [...parentScope.mcp], skills: [...parentScope.skills] },
-          };
-          lsSet(LS.scopes, JSON.stringify(scopes));
-          set({ scopes });
-        }
-        set((st) => ({
-          sessions: [s, ...st.sessions], activeId: s.id, selectedNodeId: null,
-        }));
-        window.dispatchEvent(new Event('memchain:new-session'));
-        showNotice('子对话已创建，继承父会话记忆');
-      } catch (e) {
-        showNotice(`新建子对话失败：${errText(e)}`);
-      } finally { inflight.delete('newChild'); }
+        const collapsed = lsJson<string[]>(LS.collapsed) ?? [];
+        const byId = new Map(get().sessions.map((x) => [x.id, x]));
+        let cur: string | null = parentId;
+        const drop = new Set<string>();
+        while (cur) { drop.add(cur); cur = byId.get(cur)?.parent ?? null; }
+        lsSet(LS.collapsed, JSON.stringify(collapsed.filter((id) => !drop.has(id))));
+        window.dispatchEvent(new Event('memchain:collapsed-changed'));
+      } catch { /* 折叠状态存不了不挡主链路 */ }
+      // 乐观新建当帧切过去；子对话继承父级显式作用域先挂
+      // 临时 id，换真 id 时 optimisticCreate 一并迁移
+      const created = optimisticCreate(parentId);
+      const tempId = get().activeId;
+      const parentScope = get().scopes[parentId];
+      if (parentScope && tempId) {
+        const scopes = {
+          ...get().scopes,
+          [tempId]: { mcp: [...parentScope.mcp], skills: [...parentScope.skills] },
+        };
+        lsSet(LS.scopes, JSON.stringify(scopes));
+        set({ scopes });
+      }
+      const real = await created;
+      if (real) showNotice('子对话已创建，继承父会话记忆');
     },
 
     moveSession: async (id, targetId, position) => {

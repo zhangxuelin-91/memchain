@@ -47,7 +47,9 @@ pub struct TeamRoom {
     pub members: Vec<String>,
     /// 成员令牌哈希（memberId -> sha256 hex；明文只在 join 时回一次）。
     pub token_hashes: BTreeMap<String, String>,
-    /// 被队长踢出的 memberId 黑名单（同 id 不得凭邀请码重入）。
+    /// 旧版黑名单字段（0.7.1 起踢人不再拉黑）：仅为旧落盘
+    /// 反序列化兼容保留，restore 时清空、永不写入/拦截。
+    /// 踢后凭房间码显式加入即可重进，无解封流程。
     pub banned: Vec<String>,
     /// 退出墓碑（memberId -> 退出时令牌哈希，哈希可空）：
     /// 队员 leave 后在途长轮询/心跳的自动补 join 命中墓碑
@@ -217,9 +219,8 @@ impl TeamRooms {
 
     pub fn remove_member(&mut self, code: &str, member_id: &str) -> bool {
         // 与归约层同口径 trim 后认人（kick/leave payload 的
-        // memberId 带首尾空白时，视图已移出/拉黑，注册表
-        // 原样存 " m1 " 会让被踢者仍在名单、黑名单查不到、
-        // 落盘恢复时整条黑名单还被 is_valid_member_id 丢掉）
+        // memberId 带首尾空白时，视图已移出，注册表原样存
+        // " m1 " 会让被踢者仍在名单占席位）
         let member_id = member_id.trim();
         if member_id.is_empty() {
             return false;
@@ -266,7 +267,7 @@ impl TeamRooms {
     }
     /// 记退出墓碑（leave/kick 副作用）：先摘同 id 旧墓碑
     /// 再追加，上限 64 条防反复进出撑爆落盘（最旧先淘汰，
-    /// 淘汰的只是防复活窗口过期，不影响名单/黑名单）。
+    /// 淘汰的只是防自动复活窗口过期，不影响凭码重进）。
     fn mark_departed(room: &mut TeamRoom, member_id: &str, token_hash: String) {
         room.departed.retain(|(id, _)| id != member_id);
         room.departed.push((member_id.to_string(), token_hash));
@@ -301,10 +302,10 @@ impl TeamRooms {
         }
         false
     }
-    pub fn is_banned(&self, code: &str, member_id: &str) -> bool {
-        let member_id = member_id.trim();
-        !member_id.is_empty()
-            && self.rooms.get(code).map(|r| r.banned.iter().any(|m| m == member_id)).unwrap_or(false)
+    /// 兼容旧调用方：0.7.1 起无黑名单，恒 false（踢人
+    /// 不是封禁，凭房间码显式加入即可重进）。
+    pub fn is_banned(&self, _code: &str, _member_id: &str) -> bool {
+        false
     }
     pub fn token_hash(&self, code: &str, member_id: &str) -> Option<String> {
         self.rooms.get(code).and_then(|r| r.token_hashes.get(member_id).cloned())
@@ -321,10 +322,12 @@ impl TeamRooms {
             r.token_hashes.insert(member_id.to_string(), hash);
         }
     }
-    /// 远程成员鉴权：必须在名单内、未被踢、令牌哈希一致。
-    /// 旧房间无哈希时返回 false，由 join 迁移发令牌后再验。
+    /// 远程成员鉴权：必须在名单内且令牌哈希一致（被踢者
+    /// 已不在名单、令牌已撤销，自然过不了；凭码重进后
+    /// 新令牌生效）。旧房间无哈希时返回 false，由 join
+    /// 迁移发令牌后再验。
     pub fn authorize_member(&self, code: &str, member_id: &str, presented_hash: &str) -> bool {
-        if presented_hash.is_empty() || self.is_banned(code, member_id) { return false; }
+        if presented_hash.is_empty() { return false; }
         if !self.is_member(code, member_id) {
             return false;
         }
@@ -333,7 +336,10 @@ impl TeamRooms {
             None => false,
         }
     }
-    /// 踢人：移出名单、撤销令牌并拉黑同 memberId，防自动重入。
+    /// 踢人（0.7.1）：只移出名单、撤销令牌、记退出墓碑
+    /// 防在途心跳自动复活；不拉黑、无「是否允许再进」
+    /// 开关——对方凭房间码显式加入即可重进（新令牌新签）。
+    /// 函数名保留 ban_member 兼容既有调用方。
     pub fn ban_member(&mut self, code: &str, member_id: &str) -> bool {
         let member_id = member_id.trim();
         if member_id.is_empty() {
@@ -343,35 +349,20 @@ impl TeamRooms {
             let before = r.members.len();
             r.members.retain(|m| m != member_id);
             let hash = r.token_hashes.remove(member_id).unwrap_or_default();
-            if !r.banned.iter().any(|m| m == member_id) {
-                r.banned.push(member_id.to_string());
-            }
-            // 同步记墓碑：unban 只摘黑名单，在途心跳的自动
-            // 补 join 仍被墓碑挡住，必须手动 join 才重入
+            r.banned.clear();
             Self::mark_departed(r, member_id, hash);
             return r.members.len() != before;
         }
         false
     }
-    /// 解除移出（队长 unban）：只摘黑名单，不自动拉回
-    /// 名单、不恢复旧令牌（kick 时已撤销）——对方凭邀请
-    /// 码重新 join，自生成令牌哈希新签。回是否真的摘了。
-    pub fn unban_member(&mut self, code: &str, member_id: &str) -> bool {
-        let member_id = member_id.trim();
-        if member_id.is_empty() {
-            return false;
-        }
-        if let Some(r) = self.rooms.get_mut(code) {
-            let before = r.banned.len();
-            r.banned.retain(|m| m != member_id);
-            return r.banned.len() != before;
-        }
+    /// 兼容旧客户端的 unban 事件：已无黑名单可解，恒为
+    /// 无操作（新界面不再发 unban、无解封入口）。
+    pub fn unban_member(&mut self, _code: &str, _member_id: &str) -> bool {
         false
     }
-    /// 当前黑名单（pull 下发给队长界面做 unban 入口；
-    /// 事件窗口裁剪后 kick 事件可能已不在日志里）。
-    pub fn banned_members(&self, code: &str) -> Vec<String> {
-        self.rooms.get(code).map(|r| r.banned.clone()).unwrap_or_default()
+    /// 兼容旧 pull 字段：恒空（新界面不读已移出名单）。
+    pub fn banned_members(&self, _code: &str) -> Vec<String> {
+        Vec::new()
     }
     pub fn clear_token(&mut self, code: &str, member_id: &str) {
         if let Some(r) = self.rooms.get_mut(code) { r.token_hashes.remove(member_id.trim()); }
@@ -400,9 +391,9 @@ impl TeamRooms {
     }
 
     /// push 前房间快照（落盘失败回滚用，0.4.17）：克隆
-    /// 整房（成员/令牌/黑名单/seq/事件），persist 失败时
-    /// restore_room_checkpoint 原样放回，事件与 kick/leave/
-    /// unban 副作用一起撤销，不留「内存已生效、重启消失」
+    /// 整房（成员/令牌/墓碑/seq/事件），persist 失败时
+    /// restore_room_checkpoint 原样放回，事件与 kick/leave
+    /// 副作用一起撤销，不留「内存已生效、重启消失」
     /// 的半截状态。房不存在回 None。
     pub fn room_checkpoint(&self, code: &str) -> Option<TeamRoom> {
         self.rooms.get(code).cloned()
@@ -431,36 +422,25 @@ impl TeamRooms {
             return false;
         }
         // 持久化状态清洗（旧版落盘/损坏数据不能把房间带进
-        // 锁死状态）：名单去重并剔除空 id、队长标识与已被
-        // 踢者（占五排名额又进不来）；令牌哈希只保留在册
-        // 成员的非空值（空/幽灵哈希会让该 id 加入即被判
-        // 冒充、永久锁死）；事件按 seq 排序去重、seq 抬到
-        // 不小于最大事件 seq（否则下条 push 撞已有 seq，
-        // 归约按 seq 去重会吞事件）；事件流裁回窗口上限。
-        let mut banned: Vec<String> = Vec::new();
-        for id in room.banned.drain(..) {
-            if is_valid_member_id(&id) && !banned.contains(&id) {
-                banned.push(id);
-            }
-        }
-        room.banned = banned;
+        // 锁死状态）：名单去重并剔除空 id 与队长标识；
+        // 旧版黑名单一律清空（0.7.1 踢后凭码可重进，旧
+        // 落盘的 banned 不再拦截任何人）；令牌哈希只保留
+        // 在册成员的非空值；事件按 seq 排序去重、seq 抬到
+        // 不小于最大事件 seq；事件流裁回窗口上限。
+        room.banned.clear();
         let mut members: Vec<String> = Vec::new();
         for id in room.members.drain(..) {
-            if !is_valid_member_id(&id)
-                || room.banned.contains(&id)
-                || members.contains(&id)
-            {
+            if !is_valid_member_id(&id) || members.contains(&id) {
                 continue;
             }
             members.push(id);
         }
         room.members = members;
-        // 墓碑清洗：id 合法、不在名单/黑名单（在册者墓碑
-        // 是脏数据，留着会在他下次 leave 前误挡补 join）、
+        // 墓碑清洗：id 合法、不在名单（在册者墓碑是脏
+        // 数据，留着会在他下次 leave 前误挡补 join）、
         // 同 id 只留最后一条，上限同 mark_departed
         let mut departed: Vec<(String, String)> = Vec::new();
         for (id, hash) in room.departed.drain(..) {
-            // 黑名单者的墓碑保留：unban 后自动补 join 仍挡
             if !is_valid_member_id(&id) || room.members.contains(&id) {
                 continue;
             }
@@ -590,7 +570,6 @@ impl TeamRooms {
         if !is_valid_member_id(member_id) {
             return None;
         }
-        if self.is_banned(code, member_id) { return None; }
         let room = self.rooms.get_mut(code)?;
         // 五排上限兜底（core 已先行给出满员提示）：新成员
         // 超过队长+4 拒绝，已在册重连不受影响。
@@ -1339,7 +1318,7 @@ mod tests {
     }
 
     #[test]
-    fn member_token_and_kick_blacklist() {
+    fn member_token_and_kick_rejoin_with_code() {
         let mut rooms = TeamRooms::new();
         let code = rooms.create(21, 1_000);
         rooms.join(&code, "m1", 1_100).unwrap();
@@ -1349,18 +1328,15 @@ mod tests {
         assert!(!rooms.authorize_member(&code, "m2", "hash-a"), "借令牌冒名拒");
         assert!(rooms.ban_member(&code, "m1"));
         assert!(!rooms.is_member(&code, "m1"));
-        assert!(rooms.is_banned(&code, "m1"));
-        assert!(rooms.join(&code, "m1", 1_200).is_none(), "被踢不得自动重入");
-        assert!(!rooms.authorize_member(&code, "m1", "hash-a"), "踢后令牌失效");
-        assert_eq!(rooms.banned_members(&code), vec!["m1".to_string()]);
-        // 队长 unban 后可凭邀请码重入，旧令牌不恢复
-        assert!(rooms.unban_member(&code, "m1"));
-        assert!(!rooms.unban_member(&code, "m1"), "重复 unban 无操作");
+        // 0.7.1：踢人不是封禁——无黑名单、无解封流程，
+        // 凭房间码显式加入即可重进（墓碑只挡自动补 join，
+        // 由 core explicitJoin 口径判定，见墓碑单测）
         assert!(!rooms.is_banned(&code, "m1"));
         assert!(rooms.banned_members(&code).is_empty());
-        assert!(rooms.join(&code, "m1", 1_300).is_some(), "unban 后可重入");
+        assert!(!rooms.authorize_member(&code, "m1", "hash-a"), "踢后旧令牌失效");
+        assert!(!rooms.unban_member(&code, "m1"), "unban 已无操作");
+        assert!(rooms.join(&code, "m1", 1_300).is_some(), "踢后凭码可重进");
         assert!(rooms.token_hash(&code, "m1").is_none(), "旧令牌不恢复");
-        assert!(!rooms.unban_member("000000", "m1"), "房不存在 unban 无操作");
     }
 
     #[test]
@@ -1421,7 +1397,7 @@ mod tests {
         token_hashes.insert("bad".to_string(), "hash-b".to_string());
         let room = TeamRoom {
             created: 0,
-            // 重复/队长/被踢/空 id 混在名单里
+            // 重复/队长/旧黑名单/空 id 混在名单里
             members: vec![
                 "m1".into(), "m1".into(), "captain".into(), "bad".into(), "".into(), "m2".into(),
             ],
@@ -1435,7 +1411,8 @@ mod tests {
         };
         assert!(rooms.restore("123456".into(), room));
         let out = rooms.pull("123456", 0.0).unwrap();
-        assert_eq!(out.members, vec!["m1".to_string(), "m2".to_string()]);
+        // 旧落盘 banned 清空：bad 不再被黑名单剔除/拦截
+        assert_eq!(out.members, vec!["m1".to_string(), "bad".to_string(), "m2".to_string()]);
         assert_eq!(out.seq, 5, "seq 抬到最大事件 seq 防撞号");
         assert_eq!(
             out.events.iter().map(|e| e.seq).collect::<Vec<_>>(),
@@ -1445,8 +1422,8 @@ mod tests {
         assert!(rooms.authorize_member("123456", "m1", "hash-a"));
         assert!(rooms.token_hash("123456", "m2").is_none(), "空哈希剔除可迁移发令牌");
         assert!(rooms.token_hash("123456", "ghost").is_none());
-        assert!(rooms.is_banned("123456", "bad"));
-        assert!(!rooms.is_member("123456", "bad"), "被踢者不占名额");
+        assert!(!rooms.is_banned("123456", "bad"), "旧黑名单恢复时清空");
+        assert!(rooms.is_member("123456", "bad"));
         // 下条 push seq 不撞已有事件
         let seq = rooms.push("123456", "\"chat\"".into(), None, None, 9).unwrap();
         assert_eq!(seq, 6);
@@ -1623,23 +1600,18 @@ mod tests {
     }
 
     #[test]
-    fn ban_unban_remove_trim_member_id_like_reducer() {
+    fn kick_remove_trim_member_id_like_reducer() {
         // kick payload memberId 带首尾空白时归约层按 trim
-        // 认人（视图 banned=[m1]），注册表若原样存 " m1 "：
-        // 名单没移出、is_banned(m1)=false 被踢者照常在房/
-        // 重入，落盘恢复时 is_valid_member_id 还会把这条
-        // 黑名单整条丢掉。注册表须同口径 trim。
+        // 认人，注册表若原样存 " m1 " 名单没移出、被踢者
+        // 照常在房占席位。注册表须同口径 trim。
         let mut rooms = TeamRooms::new();
         let code = rooms.create(81, 1_000);
         rooms.join(&code, "m1", 1_100).unwrap();
         rooms.set_token_hash(&code, "m1", "hash-a".into());
         assert!(rooms.ban_member(&code, " m1 "));
         assert!(!rooms.is_member(&code, "m1"), "带空白 kick 也要移出名单");
-        assert!(rooms.is_banned(&code, "m1"));
-        assert_eq!(rooms.banned_members(&code), vec!["m1".to_string()]);
-        assert!(rooms.join(&code, "m1", 1_200).is_none(), "被踢不得重入");
-        assert!(rooms.unban_member(&code, " m1 "), "带空白 unban 同口径");
-        assert!(!rooms.is_banned(&code, "m1"));
+        assert!(!rooms.is_banned(&code, "m1"), "踢人不拉黑");
+        assert!(rooms.banned_members(&code).is_empty());
         // leave 副作用 remove_member 同理
         rooms.join(&code, "m1", 1_300).unwrap();
         assert!(rooms.remove_member(&code, " m1 "));
@@ -1754,10 +1726,9 @@ mod tests {
         rooms.push(&code, "\"kick\"".into(), Some("\"captain\"".into()),
             Some("{\"memberId\":\"m1\"}".into()), 1_200).unwrap();
         rooms.ban_member(&code, "m1");
-        assert!(rooms.is_banned(&code, "m1"));
+        assert!(!rooms.is_member(&code, "m1"));
         rooms.restore_room_checkpoint(&code, prev);
         assert!(rooms.is_member(&code, "m1"), "回滚恢复成员");
-        assert!(!rooms.is_banned(&code, "m1"), "回滚撤销黑名单");
         assert!(rooms.authorize_member(&code, "m1", "hash-a"),
             "回滚恢复令牌哈希");
         let out = rooms.pull(&code, 0.0).unwrap();
@@ -1795,12 +1766,15 @@ mod tests {
         assert!(!rooms.is_departed(&code, "m1", Some("hash-a")));
         rooms.join(&code, "m1", 1_200).unwrap();
         assert!(rooms.is_member(&code, "m1"));
-        // kick 同步记墓碑：unban 后自动补 join 仍挡
+        // kick 同步记墓碑：自动补 join 仍挡，凭码显式
+        // 加入（core explicitJoin 清墓碑）才重进
         rooms.set_token_hash(&code, "m1", "hash-b".into());
         assert!(rooms.ban_member(&code, "m1"));
-        assert!(rooms.unban_member(&code, "m1"));
         assert!(rooms.is_departed(&code, "m1", Some("hash-b")),
-            "unban 不清墓碑，须手动重入");
+            "踢后自动补 join 命中墓碑");
+        assert!(rooms.clear_departed(&code, "m1"));
+        assert!(rooms.join(&code, "m1", 1_300).is_some(),
+            "清墓碑后凭码重进");
     }
 
     #[test]

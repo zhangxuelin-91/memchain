@@ -27,6 +27,7 @@ export interface NarrationSnapshot {
   next: string; stuck: string;
   eta: { lo: number; hi: number; text: string };
   goal: string; elapsedMs: number; at: number; text: string;
+  totalTokens?: number;
   signature?: string;
 }
 export interface TraceEventLike {
@@ -173,17 +174,20 @@ export function deriveNarration(
   };
 }
 
-/** 历史播报时间线（回看）：结构化播报原文逐条；无则空。 */
+/** 历史播报时间线（回看，默认折叠）：只显关键点——每条
+ *  只留 headline/关键点头条；相同/近似全局去重。 */
 export function narrationTimeline(events: TraceEventLike[]) {
-  // 播报去重：相邻同文/同签名只留一条，时间线不刷屏
   const out: { at: number; text: string; stage: string }[] = [];
-  let lastKey = '';
+  const seen = new Set<string>();
   for (const e of events) {
     if (e.kind !== 'narration') continue;
-    const key = e.narration?.signature || e.text;
-    if (key === lastKey) continue;
-    lastKey = key;
-    out.push({ at: e.at, text: e.text, stage: e.narration?.stage ?? '' });
+    const snap = e.narration;
+    const keyText = snap?.headline || snap?.kpHeadline || e.text;
+    const key = keyText.toLowerCase().replace(/\d+(\.\d+)?/g, '#')
+      .replace(/[\s，。；：、,.!?！？|｜\-—_（）()【】\[\]]+/g, '');
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    out.push({ at: e.at, text: keyText, stage: snap?.stage ?? '' });
   }
   return out;
 }

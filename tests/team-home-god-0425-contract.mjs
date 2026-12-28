@@ -10,7 +10,7 @@ ok('加号开抽屉', team.includes('aria-label="添加队员"') && team.include
 ok('抽屉刷新按钮', team.includes("discoverState === 'loading' ? '刷新中…' : '刷新'"));
 // 锚点带 && (<> 避开左侧 deco 导航三元表达式的同名字符串
 const home = team.slice(team.indexOf("{teamView === 'home' && (<>"), team.indexOf('{teamDrawer && ('));
-ok('主页只有席位', home.includes('房间席位') && home.includes('team-home-code'));
+ok('主页游戏房间席位', home.includes('游戏房间 · 席位') && home.includes('team-home-code') && home.includes('team-room-actions'));
 ok('主页无杂项区块', !/分工看板|工作区镜像|拆分主对话分派|team-chat/.test(home) && home.includes('team-home-code') && home.includes('team-ready-btn'));
 const info = team.slice(team.indexOf("{teamView === 'info' && (<>"), team.indexOf("{teamView === 'god' && (() =>"));
 ok('协作信息表格', info.includes('team-info-table') && info.includes('<th>任务进度</th>'));

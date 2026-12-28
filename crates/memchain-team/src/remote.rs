@@ -19,7 +19,8 @@ pub struct RemoteError {
     /// 随错误响应丢弃，成员同 id 永久锁死（0.4.12）。
     pub member_token: Option<String>,
     pub member_id: Option<String>,
-    /// 队长机结构化原因（如 team_banned 被踢拉黑），
+    /// 队长机结构化原因（如 team_left 已不在房；旧队长机
+    /// 的 team_banned 仍透传兼容），
     /// 前端据此提示并退出房间态，不靠 hint 文案猜。
     pub reason: Option<String>,
     /// 队长机为令牌轮换现发的一次性 nonce（team_token_invalid
@@ -48,7 +49,7 @@ impl RemoteError {
         self
     }
     /// 队长机错误体 -> RemoteError：reason 原样透传；
-    /// 被踢拉黑回 403（前端识别），其余保持 502 口径。
+    /// 已不在房回 403（前端识别），其余保持 502 口径。
     fn from_body(v: &Value, fallback: &str) -> Self {
         let reason = v.get("reason").and_then(Value::as_str)
             .filter(|r| !r.is_empty()).map(str::to_string);

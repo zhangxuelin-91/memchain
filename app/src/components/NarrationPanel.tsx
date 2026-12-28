@@ -76,6 +76,9 @@ function NarrationPanelInner({ events, live, startedAt }: {
         <span>{snap.stage}阶段 · 第 {snap.round} 轮</span>
         <span>{confidenceText(snap)}</span>
         <span>已用时 {elapsedText(snap.elapsedMs || (snap.at - t0))}</span>
+        {!!snap.totalTokens && (
+          <span>累计输出约 {snap.totalTokens} token</span>
+        )}
         {live && <span>实时更新中</span>}
       </div>
       <button type="button" className="narr-history-btn"

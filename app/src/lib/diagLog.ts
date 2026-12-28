@@ -261,12 +261,22 @@ export function buildDiagLog(input: DiagInput): DiagLog {
     pruneEvents: byKind.prune ?? 0,
     noSolutionEvents: byKind['no-solution'] ?? 0,
     errorEvents: byKind.error ?? 0,
-    tokens: {
-      prompt: usage.reduce((a, m) => a + (m.usage?.prompt ?? 0), 0),
-      reply: usage.reduce((a, m) => a + (m.usage?.reply ?? 0), 0),
-      total: usage.reduce((a, m) => a + (m.usage?.total ?? 0), 0),
-      estimatedRows: usage.filter((m) => m.usage?.estimated).length,
-    },
+    // token 汇总与 lane 对齐（0.7.0 汇总 0 vs lane 69077）
+    tokens: (() => {
+      const prompt = usage.reduce((a, m) => a + (m.usage?.prompt ?? 0), 0);
+      const replyU = usage.reduce((a, m) => a + (m.usage?.reply ?? 0), 0);
+      const totalU = usage.reduce((a, m) => a + (m.usage?.total ?? 0), 0);
+      const laneTotal = lanes?.totalTokens ?? 0;
+      const fromLanes = laneTotal > replyU;
+      return {
+        prompt,
+        reply: fromLanes ? laneTotal : replyU,
+        total: Math.max(totalU, prompt + (fromLanes ? laneTotal : replyU)),
+        laneTotal,
+        source: fromLanes ? 'lanes（usage 缺失，以各路累计对齐）' : 'usage',
+        estimatedRows: usage.filter((m) => m.usage?.estimated).length,
+      };
+    })(),
     lanes: lanes ? {
       count: lanes.lanes.length,
       totalTokens: lanes.totalTokens,

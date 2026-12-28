@@ -507,6 +507,24 @@ fn call_inner(
                             f[2] == "1", f[3],
                             f.get(5).copied().unwrap_or(""),
                             f[1] == "1");
+                        // D2 事实中途共享：验证成功/flag 工具结果
+                        // 不等整段返回立即入板+广播（普通结果不
+                        // 入板防刷爆，只共享关键点）
+                        if f[1] != "1" && (f[2] == "1" || !f[4].is_empty()) {
+                            let summary: String = f.get(5).copied()
+                                .unwrap_or("").chars().take(90).collect();
+                            board.ingest_line(&format!(
+                                "FACT: {agent} 工具 {} {}：{summary} | 证据: 真工具输出{}",
+                                f[0],
+                                if f[2] == "1" { "验证成功" } else { "拿到 flag 候选" },
+                                if f[4].is_empty() { String::new() }
+                                else { format!("含 {}", f[4]) }),
+                                agent);
+                            emit(agent, phase, "thinking", format!(
+                                "中途事实共享：{agent} 工具 {} {}，已入黑板其余路可见（不等整段返回）",
+                                f[0],
+                                if f[2] == "1" { "验证成功" } else { "拿到 flag 候选" }));
+                        }
                     }
                 }
             }
@@ -710,18 +728,31 @@ fn execute_multi_impl(
         return Err(AgentError::EmptyTask);
     }
     let subs: Vec<&Slot> = slots.iter().skip(1).filter_map(|s| s.as_ref()).collect();
-    // auto 按任务选：默认分工并行执行（主拆解、各路并行
-    // 带工具干活、主合并），不再默认只商讨；任务明确要求
-    // 商讨/讨论/辩论/评审才走商讨。显式 mode 原样尊重。
+    // auto 按任务选：默认分工并行执行；明确商讨才走商讨。
+    // D1 解题强制执行：CTF/解题信号覆盖商讨（含 UI 持久化
+    // discuss，忘切不能让解题长期商讨——黑板/GOAL 早停/
+    // 周期纠偏全在执行模式）；真讨论无解题信号仍商讨。
+    let solving_signal = {
+        let t = task.to_ascii_lowercase();
+        ["flag", "ctf", "附件", "解题", "求解", "恢复密钥", "解密",
+         "靶机", "keystream", "spec+", "题目：", "题目:"]
+            .iter().any(|k| t.contains(k) || task.contains(k))
+    };
     let auto_mode;
     let mode = if mode == "auto" {
         let discuss_kw = ["商讨", "讨论", "辩论", "评审", "挑刺", "头脑风暴", "征求意见"];
-        auto_mode = if discuss_kw.iter().any(|k| task.contains(k)) {
+        auto_mode = if solving_signal {
+            "execute"
+        } else if discuss_kw.iter().any(|k| task.contains(k)) {
             "discuss"
         } else {
             "execute"
         };
         auto_mode
+    } else if mode == "discuss" && solving_signal {
+        emit("主智能体", "模式纠正", "thinking",
+            "检测到解题任务（flag/附件/解密等信号）：已从商讨切到执行模式（黑板共享+已验证解早停+主路纠偏），商讨只留给真讨论".to_string());
+        "execute"
     } else { mode };
     // 超额/空槽位在任何模型调用前拦截。重复模型只在商讨时拦
     // （防同一模型冒充多方商讨）；分工执行/竞速允许同模型
@@ -796,7 +827,7 @@ fn execute_multi_impl(
     }
     emit_rate("主智能体",
         match mode {
-            MultiMode::Discuss => "等事实（商讨中，待汇总）",
+            MultiMode::Discuss => "等事实（商讨中，周期纠偏+待汇总）",
             MultiMode::Single => "直接完成",
             _ => "规划中（拆解）",
         }, &main.model, true);
@@ -807,7 +838,7 @@ fn execute_multi_impl(
     }
     emit("主智能体", "规划", "thinking", match mode {
         MultiMode::Discuss =>
-            "主智能体等事实中：副智能体并行商讨，主不参与解题推理，收敛/到时后汇总裁决（规划 token 预算内）".to_string(),
+            "主智能体商讨纠偏中：副智能体并行商讨，主周期读商讨挑分歧/补漏洞（真调用、计入主路 token），收敛/到时后汇总裁决".to_string(),
         MultiMode::Single => "主智能体直接完成任务".to_string(),
         _ => "主智能体规划中：只分诊拆意图（不解题、不带工具），随后与副路同权并行执行，最后汇总".to_string(),
     });
@@ -1318,13 +1349,14 @@ fn execute_multi_impl(
                                         if claimed.len() == 1 && claimed[0] != agent {
                                             if let Some(slow) = workers_ref.iter()
                                                 .position(|(_, a)| a == &claimed[0]) {
-                                                lane_pruned[slow].store(true,
-                                                    std::sync::atomic::Ordering::SeqCst);
-                                                lane_cancels[slow].store(true,
-                                                    std::sync::atomic::Ordering::SeqCst);
-                                                emit("主智能体", "长尾剪枝", "thinking", format!(
-                                                    "其余路已完成、{} 独跑超过宽限 {}s 未回，已剪枝该路，用已完成事实汇总（不干等）",
-                                                    claimed[0], grace.as_secs()));
+                                                if !lane_pruned[slow].swap(true,
+                                                    std::sync::atomic::Ordering::SeqCst) {
+                                                    lane_cancels[slow].store(true,
+                                                        std::sync::atomic::Ordering::SeqCst);
+                                                    emit("主智能体", "长尾剪枝", "thinking", format!(
+                                                        "其余路已完成、{} 独跑超过宽限 {}s 未回，已剪枝该路，用已完成事实汇总（不干等）",
+                                                        claimed[0], grace.as_secs()));
+                                                }
                                             }
                                             break;
                                         }
@@ -1706,8 +1738,9 @@ fn execute_multi_impl(
             // 不等齐、无轮次栅栏），收敛的路先退出；只剩一
             // 路且其余已收敛/失败、该路当前发言超宽限未回
             // 则剪枝；到时后不再开新轮，在途发言超宽限剪枝。
-            // 主智能体等事实可见（已注册速率表），只在最后
-            // 汇总裁决，不参与解题推理。
+            // 主智能体不再假待命（0.7.0 主路 0 token 干等
+            // 1045s）：商讨期间周期纠偏真调用，最后汇总。
+            // 商讨同步上黑板：每轮发言成节点增量推控制台。
             let started = Instant::now();
             let transcript = std::sync::Mutex::new(String::new());
             let grace = straggler_grace();
@@ -1727,21 +1760,146 @@ fn execute_multi_impl(
             let recent_novelty = std::sync::Mutex::new(1.0f64);
             let extend_lock = std::sync::Mutex::new(());
             let discuss_stalled = std::sync::atomic::AtomicBool::new(false);
+            let discuss_board = SharedBlackboard::new(task);
+            for (i, _) in subs.iter().enumerate() {
+                discuss_board.add_intent(
+                    &format!("副智能体 {} 商讨发言：{}", i + 1,
+                        if i == 0 { "提出具体可执行方案" }
+                        else { "挑刺反驳、指出漏洞并给修正" }),
+                    vec![0], "discuss");
+            }
+            emit_board("主智能体", &discuss_board);
+            let discuss_done = std::sync::atomic::AtomicBool::new(false);
+            let solved_broadcast = std::sync::atomic::AtomicBool::new(false);
             // (lane, round, step, converged, failed)
             type LaneOut = (usize, Vec<(usize, StepResult, bool, bool)>, Option<AgentError>);
-            let per_lane: Vec<LaneOut> = std::thread::scope(|scope| {
-                let monitor = scope.spawn(|| {
+            let (per_lane, correction_steps): (Vec<LaneOut>, Vec<StepResult>) =
+            std::thread::scope(|scope| {
+                let correction_handle = {
+                    let transcript = &transcript;
+                    let lane_finished = &lane_finished;
+                    let discuss_board = &discuss_board;
+                    let discuss_done = &discuss_done;
+                    let main_plan_tokens = &main_plan_tokens;
+                    let tracker = &tracker;
+                    let emit = &emit;
+                    let emit_rate = &emit_rate;
+                    let emit_board = &emit_board;
+                    let profiler = &profiler;
+                    let subs_len = subs.len();
+                    scope.spawn(move || {
+                        let mut steps: Vec<StepResult> = Vec::new();
+                        if correction.is_zero() || subs_len < 2 {
+                            return steps;
+                        }
+                        let mut last = Instant::now();
+                        let mut seen_len = 0usize;
+                        loop {
+                            std::thread::sleep(
+                                (correction / 4).clamp(Duration::from_millis(10),
+                                    Duration::from_millis(250)));
+                            if discuss_done.load(std::sync::atomic::Ordering::SeqCst)
+                                || lane_finished.iter().all(|f|
+                                    f.load(std::sync::atomic::Ordering::SeqCst)) {
+                                break;
+                            }
+                            if last.elapsed() < correction { continue; }
+                            last = Instant::now();
+                            let shown = {
+                                let t = transcript.lock()
+                                    .unwrap_or_else(|e| e.into_inner());
+                                if t.len() <= seen_len { continue; }
+                                seen_len = t.len();
+                                discuss_shown(&t)
+                            };
+                            if main_plan_tokens.load(std::sync::atomic::Ordering::SeqCst)
+                                >= main_plan_budget() {
+                                emit("主智能体", "商讨纠偏", "thinking",
+                                    "规划 token 已达预算，本周期跳过商讨纠偏（商讨继续）".to_string());
+                                continue;
+                            }
+                            emit("主智能体", "商讨纠偏", "planning",
+                                "主智能体周期纠偏：读最新商讨挑分歧、补漏洞与新角度".to_string());
+                            let before = tracker.lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .lane_tokens("主智能体");
+                            let rt = call_inner(profiler, caller, tracker,
+                                emit, emit_rate, main, "主智能体", "商讨纠偏",
+                                "你是主智能体，商讨进行中周期纠偏：指出各方分歧与未验漏洞、补一个新角度或判据，不要提前汇总定论、不要复述已有发言。结论要有依据。",
+                                &format!("任务：{task}\n\n已有商讨：\n{shown}\n\n请给纠偏要点（分歧/漏洞/新角度）。"),
+                                None, Some(discuss_done), None);
+                            let after = tracker.lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .lane_tokens("主智能体");
+                            main_plan_tokens.fetch_add(
+                                after.saturating_sub(before),
+                                std::sync::atomic::Ordering::SeqCst);
+                            if let Ok(text) = rt {
+                                let first: String = text.lines()
+                                    .find(|l| !l.trim().is_empty())
+                                    .unwrap_or("").chars().take(90).collect();
+                                transcript.lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .push_str(&format!(
+                                        "\n【主智能体纠偏】{text}\n"));
+                                discuss_board.ingest_line(&format!(
+                                    "FACT: 主智能体纠偏：{first} | 证据: 纠偏原文已回写商讨记录"),
+                                    "主智能体");
+                                emit_board("主智能体", discuss_board);
+                                emit("主智能体", "商讨纠偏", "thinking",
+                                    format!("主智能体纠偏要点：{first}"));
+                                steps.push(StepResult {
+                                    agent: "主智能体".to_string(),
+                                    phase: "商讨纠偏".to_string(), text });
+                            }
+                        }
+                        steps
+                    })
+                };
+                let monitor = {
+                    let discuss_board = &discuss_board;
+                    let solved_broadcast = &solved_broadcast;
+                    let lane_finished = &lane_finished;
+                    let lane_cancels = &lane_cancels;
+                    let lane_pruned = &lane_pruned;
+                    let lane_call_since = &lane_call_since;
+                    let deadline_secs = &deadline_secs;
+                    let emit = &emit;
+                    let subs_len = subs.len();
+                    scope.spawn(move || {
                     loop {
                         let finished = lane_finished.iter()
                             .filter(|f| f.load(std::sync::atomic::Ordering::SeqCst)).count();
-                        if finished >= subs.len() { break; }
+                        if finished >= subs_len { break; }
+                        // D3 已验证解广播早停：真工具验证成功带
+                        // flag/黑板 goal → 秒级取消其余路，只报
+                        // 一次；未验证候选只入板不停路（防诱饵）
+                        if !solved_broadcast.load(std::sync::atomic::Ordering::SeqCst) {
+                            if let Some((who, what)) =
+                                discuss_board.verified_solution() {
+                                if !solved_broadcast.swap(true,
+                                    std::sync::atomic::Ordering::SeqCst) {
+                                    let winner = who.strip_prefix("副智能体 ")
+                                        .and_then(|x| x.trim().parse::<usize>().ok())
+                                        .map(|n| n - 1);
+                                    for (jj, c) in lane_cancels.iter().enumerate() {
+                                        if Some(jj) != winner {
+                                            c.store(true,
+                                                std::sync::atomic::Ordering::SeqCst);
+                                        }
+                                    }
+                                    emit("主智能体", "已验证解早停", "thinking",
+                                        format!("已验证解广播：{who} 已验证 {what}，其余路立即停止，主路复核汇总（不等宽限）"));
+                                }
+                            }
+                        }
                         if grace > Duration::ZERO {
                             let overtime = started.elapsed()
                                 >= Duration::from_secs(
                                     deadline_secs.load(std::sync::atomic::Ordering::SeqCst))
                                     + grace
                                 && duration_secs > 0;
-                            for i in 0..subs.len() {
+                            for i in 0..subs_len {
                                 if lane_finished[i].load(std::sync::atomic::Ordering::SeqCst) {
                                     continue;
                                 }
@@ -1749,10 +1907,10 @@ fn execute_multi_impl(
                                     .unwrap_or_else(|e| e.into_inner());
                                 let Some(since) = since else { continue };
                                 // 其余路全收敛/失败、只剩本路独跑超宽限
-                                let sole = subs.len() >= 2 && finished == subs.len() - 1;
-                                if (sole || overtime) && since.elapsed() >= grace {
-                                    lane_pruned[i].store(true,
-                                        std::sync::atomic::Ordering::SeqCst);
+                                let sole = subs_len >= 2 && finished == subs_len - 1;
+                                if (sole || overtime) && since.elapsed() >= grace
+                                    && !lane_pruned[i].swap(true,
+                                        std::sync::atomic::Ordering::SeqCst) {
                                     lane_cancels[i].store(true,
                                         std::sync::atomic::Ordering::SeqCst);
                                     emit("主智能体", "长尾剪枝", "thinking", format!(
@@ -1763,7 +1921,8 @@ fn execute_multi_impl(
                         }
                         std::thread::sleep(Duration::from_millis(10));
                     }
-                });
+                    })
+                };
                 let handles: Vec<_> = subs.iter().enumerate().map(|(i, slot)| {
                     let transcript = &transcript;
                     let lane_cancels = &lane_cancels;
@@ -1776,9 +1935,11 @@ fn execute_multi_impl(
                     let recent_novelty = &recent_novelty;
                     let extend_lock = &extend_lock;
                     let discuss_stalled = &discuss_stalled;
+                    let discuss_board = &discuss_board;
                     let tracker = &tracker;
                     let emit = &emit;
                     let emit_rate = &emit_rate;
+                    let emit_board = &emit_board;
                     let profiler = &profiler;
                     scope.spawn(move || {
                         let agent = format!("副智能体 {}", i + 1);
@@ -1859,7 +2020,8 @@ fn execute_multi_impl(
                                     i + 1
                                 ),
                                 &format!("任务：{task}\n\n已有商讨：\n{shown}\n\n第 {r} 轮，请发言（商讨按情况进行，到设定时长或各方收敛即停）。"),
-                                None, Some(&lane_cancels[i]), None);
+                                None, Some(&lane_cancels[i]),
+                                Some(discuss_board));
                             *lane_call_since[i].lock()
                                 .unwrap_or_else(|e| e.into_inner()) = None;
                             match res {
@@ -1869,6 +2031,14 @@ fn execute_multi_impl(
                                     transcript.lock()
                                         .unwrap_or_else(|e| e.into_inner())
                                         .push_str(&format!("\n{text}\n"));
+                                    discuss_board.ingest(&text, &agent);
+                                    let first: String = text.lines()
+                                        .find(|l| !l.trim().is_empty())
+                                        .unwrap_or("").chars().take(90).collect();
+                                    discuss_board.ingest_line(&format!(
+                                        "FACT: {agent} 商讨第 {r} 轮：{first} | 证据: 发言原文已入商讨记录"),
+                                        &agent);
+                                    emit_board(&agent, discuss_board);
                                     let step = StepResult {
                                         agent: agent.clone(), phase, text };
                                     emit(&step.agent, &step.phase, "step-done",
@@ -1931,8 +2101,10 @@ fn execute_multi_impl(
                 let out: Vec<LaneOut> = handles.into_iter()
                     .map(|h| h.join().unwrap_or((usize::MAX, Vec::new(), None)))
                     .collect();
+                discuss_done.store(true, std::sync::atomic::Ordering::SeqCst);
                 let _ = monitor.join();
-                out
+                let corr = correction_handle.join().unwrap_or_default();
+                (out, corr)
             });
             let mut indexed: Vec<(usize, usize, StepResult, bool, bool)> = Vec::new();
             let mut first_err: Option<(usize, AgentError)> = None;
@@ -1962,6 +2134,7 @@ fn execute_multi_impl(
             let stalled = discuss_stalled.load(std::sync::atomic::Ordering::SeqCst);
             let mut steps: Vec<StepResult> = indexed.into_iter()
                 .map(|(_, _, step, _, _)| step).collect();
+            steps.extend(correction_steps);
             if !any_ok {
                 return Err(first_err.map(|(_, e)| e)
                     .expect("全部副失败必有首个错误"));

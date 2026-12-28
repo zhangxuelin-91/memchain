@@ -344,9 +344,9 @@ pub struct CollabState {
     /// captainMemberId；接任重放时把旧房 'captain' 归属
     ///  remap 到这个 id，空=旧队长没报，归属保留 captain）。
     pub pending_transfer_captain_id: String,
-    /// 已被队长移出（kick）且未解除（unban）的 memberId：
-    /// 界面据此给队长「解除移出」入口，权威名单另由
-    /// rooms banned 经 pull 下发（事件窗口裁剪兜底）。
+    /// 旧版黑名单字段（0.7.1 起恒空）：踢人只移出、不
+    /// 拉黑，凭房间码可重进，无解封入口。保留字段兼容
+    /// 既有读取方，归约永不写入。
     pub banned: Vec<String>,
     /// 准备状态 memberId -> ready（游戏房间）。
     pub ready: BTreeMap<String, bool>,
@@ -675,13 +675,8 @@ pub fn reduce_events(events: &[CollabEvent]) -> CollabState {
                 if !member.is_empty() && !st.members.iter().any(|m| m == member) {
                     st.members.push(member.to_string());
                 }
-                // 被踢后手动凭码重进成功：黑名单同步摘除，
-                // 模型列表/申请资格随 profile 心跳恢复，不被
-                // 旧黑名单误挡；队长 unban 路径保留（只摘
-                // 名单不自动拉回，见 unban 分支）
-                if !member.is_empty() {
-                    st.banned.retain(|m| m != member);
-                }
+                // 被踢后凭房间码重进：无黑名单拦截，模型
+                // 列表/超级申请资格随 profile 心跳恢复
             }
             "profile" => {
                 if member.is_empty() {
@@ -1097,19 +1092,12 @@ pub fn reduce_events(events: &[CollabEvent]) -> CollabState {
                     }
                     st.member_snapshots.remove(&who);
                     st.model_assigns.remove(&who);
-                    if !who.is_empty() && !st.banned.iter().any(|m| m == &who) {
-                        st.banned.push(who);
-                    }
+                    // 0.7.1：kick 只移出不拉黑，凭码可重进
                 }
             }
             "unban" => {
-                // 队长解除移出：只摘黑名单不自动拉回房间，
-                // 对方凭邀请码重新 join（令牌已在 kick 时
-                // 撤销，重入走自生成哈希新签）。
-                if member == CAPTAIN_ID {
-                    let who = pstr(p, "memberId");
-                    st.banned.retain(|m| m != &who);
-                }
+                // 旧客户端兼容：已无黑名单可解，无操作
+                // （新界面不发 unban、无解封流程）。
             }
             "model-assign" => {
                 // 队长为队友选模型（远程已被 CAPTAIN_KINDS
@@ -2059,29 +2047,25 @@ mod tests {
     }
 
     #[test]
-    fn kick_unban_and_transfer_captain_id() {
+    fn kick_rejoin_and_transfer_captain_id() {
         let log = vec![
             ev(1, "join", "m1", json!(null)),
             ev(2, "join", "m2", json!(null)),
             ev(3, "profile", "m1", json!({"name":"小明","model":"p / m"})),
-            // 队员伪造 unban/kick：忽略
+            // 队员伪造 kick：忽略；旧 unban 事件无操作
             ev(4, "kick", "m2", json!({"memberId":"m1"})),
             ev(5, "kick", "captain", json!({"memberId":"m1"})),
             ev(6, "unban", "m2", json!({"memberId":"m1"})),
         ];
         let st = reduce_events(&log);
-        assert_eq!(st.banned, vec!["m1".to_string()], "kick 入黑名单、伪造 unban 不摘");
-        assert!(!st.members.iter().any(|m| m == "m1"));
+        assert!(st.banned.is_empty(), "0.7.1 kick 不拉黑");
+        assert!(!st.members.iter().any(|m| m == "m1"), "kick 移出席位");
+        // 凭房间码重进 join 直接回席位，无需任何解封
         let mut log2 = log.clone();
-        log2.push(ev(7, "unban", "captain", json!({"memberId":"m1"})));
+        log2.push(ev(7, "join", "m1", json!(null)));
         let st2 = reduce_events(&log2);
-        assert!(st2.banned.is_empty(), "队长 unban 摘黑名单");
-        assert!(!st2.members.iter().any(|m| m == "m1"), "unban 不自动拉回房间");
-        // 解散后 unban 仍可清理（同 kick 口径）
-        let mut log3 = log.clone();
-        log3.push(ev(7, "dissolve", "captain", json!(null)));
-        log3.push(ev(8, "unban", "captain", json!({"memberId":"m1"})));
-        assert!(reduce_events(&log3).banned.is_empty(), "解散后可 unban");
+        assert!(st2.members.iter().any(|m| m == "m1"), "踢后凭码重进");
+        assert!(st2.banned.is_empty());
         // transfer 带旧队长 memberId 供接任重放 remap
         let log4 = vec![
             ev(1, "join", "m2", json!(null)),
@@ -2092,7 +2076,7 @@ mod tests {
         assert_eq!(st4.pending_transfer_captain_id, "member-old");
     }
     #[test]
-    fn super_room_request_response_revoke_and_rejoin_unbans() {
+    fn super_room_request_response_revoke_and_rejoin() {
         // 进房申请全部模型：远程三类在白名单、payload 上限
         for kind in ["super-request", "super-response", "super-revoke"] {
             assert!(authorize_push(kind, true, true, "m1", 100, None).is_ok(),
@@ -2133,7 +2117,7 @@ mod tests {
             json!({"requestId":"r1"})));
         assert_eq!(reduce_events(&log2).super_room["r1"].status,
             "revoked", "整队友撤销生效");
-        // 被踢后手动重进 join 摘黑名单，模型资料恢复
+        // 被踢后凭码重进 join，模型资料恢复（无黑名单）
         let log3 = vec![
             ev(1, "join", "m1", json!(null)),
             ev(2, "kick", "captain", json!({"memberId":"m1"})),
@@ -2142,7 +2126,7 @@ mod tests {
                 "availableModels":["a / m1","b / m2"]})),
         ];
         let st3 = reduce_events(&log3);
-        assert!(st3.banned.is_empty(), "重进摘黑名单");
+        assert!(st3.banned.is_empty(), "踢人从不拉黑");
         assert!(st3.members.iter().any(|m| m == "m1"));
         assert_eq!(st3.profiles["m1"].available_models.len(), 2,
             "重进后全部模型恢复可见");

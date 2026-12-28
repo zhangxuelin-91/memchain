@@ -157,7 +157,7 @@ const dataDir = resolve(dunce(process.env.MEMCHAIN_DATA_DIR) || join(here, '..',
 const dbPath = join(dataDir, 'memchain.db');
 const credPath = join(dataDir, 'credentials.json');
 const port = +(process.env.MEMCHAIN_PORT || 17890);
-const VERSION = '0.7.0';
+const VERSION = '0.7.1';
 // 默认工作区：壳传 MEMCHAIN_WORKSPACE=AppData/workspace 并预创建；
 // 无壳直跑时回退应用根 workspace。目录建不出来（被同名文件占、权限、
 // 只读安装目录）时退到数据目录下 workspace 再退用户目录，宁可换个
@@ -2536,6 +2536,7 @@ async function superMultiCompute(b, onEvent = () => {}, signal) {
       agent: i >= allSlots.length ? '主智能体（周期纠偏）' : `路${i + 1}`,
       model: foLabel(i), phase: m.phase,
       tokens: m.base + (m.callReal ?? m.callEst), estimated: m.callReal === null && m.baseEstimated,
+      aggTokens: totalTokens(),
       reasoningTokens: m.reasoning, toolMs: m.toolMs, modelMs: m.modelMs,
       done, failed, text: `路${i + 1} 速率` });
   };
@@ -3400,7 +3401,11 @@ const ROUTES = [
   ['POST', '/api/auth/register', 'auth.register', 'body'],
   ['POST', '/api/auth/login', 'auth.login', 'body'],
   // 会话 / 消息（id/sessionId 统一解码，见 dispatchRoute）
-  ['GET', '/api/sessions', 'sessions.list', undefined, { channel: 'read' }], ['POST', '/api/sessions', 'sessions.create', 'body'],
+  ['GET', '/api/sessions', 'sessions.list', undefined, { channel: 'read' }], // sessions.create 是单行插入、无进程内状态，走 read 通道
+  // 不排 main 长 op（插件加载等最长 300s）后面——旧版点
+  // 新建对话要等 main 队列清空，像卡屏（0.7.1）。DB 为
+  // WAL+busy_timeout，多进程同库安全（同 read 速答口径）。
+  ['POST', '/api/sessions', 'sessions.create', 'body', { channel: 'read' }],
   ['PATCH', '/api/sessions/:id', 'sessions.patch', 'param+body'],
   ['DELETE', '/api/sessions/:id', 'sessions.delete', 'param'],
   ['GET', '/api/sessions/:sessionId/messages', 'messages.list', 'param', { channel: 'read' }],
@@ -3560,7 +3565,7 @@ const teamGen = new Map(); // code -> number
 // 长轮询被唤醒后直接回缓存增量，省掉第二次 core pull
 // （core pull 要恢复全部房间快照+查库，是 60ms 延迟大头）。
 // 缓存只作加速：since 早于缓存窗口或缓存缺失时回落 core 真值。
-const teamEventCache = new Map(); // code -> {code, seq, members, banned, events[], eventBytes[], bytes}
+const teamEventCache = new Map(); // code -> {code, seq, members, events[], eventBytes[], bytes}（banned 恒空兼容旧端）
 // 房间码规范形（同 core normalize_room_code：trim+大写，
 // 4-12 位字母/数字/连字符首尾非连字符）：缓存/waiter 键
 // 统一用规范形，成员凭旧码/小写码长轮询与队长新码推送
@@ -3617,11 +3622,10 @@ function cacheTeamEvent(code, event, members) {
   // 删目标、join 补入；只靠 join/pull 更新时被踢者会
   // 一直留在缓存成员表里直回给长轮询。
   else if (event.type === 'kick' && event.payload?.memberId) {
+    // 0.7.1 踢人只移出不拉黑：凭房间码可重进，无解封
     c.members = c.members.filter(m => m !== event.payload.memberId);
-    if (!c.banned.includes(event.payload.memberId))
-      c.banned = [...c.banned, event.payload.memberId];
-  } else if (event.type === 'unban' && event.payload?.memberId)
-    c.banned = c.banned.filter(m => m !== event.payload.memberId);
+    c.banned = [];
+  }
   else if (event.type === 'leave' && event.memberId)
     c.members = c.members.filter(m => m !== event.memberId);
   else if (event.type === 'join' && event.memberId
@@ -3781,7 +3785,7 @@ async function teamLongPull(req, res, payload) {
       if (typeof out.captainVersion === 'string' && out.captainVersion)
         c.captainVersion = out.captainVersion;
       if (Array.isArray(out.members)) c.members = out.members;
-      if (Array.isArray(out.banned)) c.banned = out.banned;
+      c.banned = []; // 旧 core 下发的黑名单不再沿用
       setTeamCache(code, c);
       // 当前码与请求码不同（改名别名）：同一缓存也挂到
       // 新码键下，队长本机按新码长轮询能直回增量

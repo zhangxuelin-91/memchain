@@ -1392,6 +1392,17 @@ impl SharedBlackboard {
     pub fn goal(&self) -> Option<(String, String)> {
         self.lock().goal.clone()
     }
+    /// 已验证解（D3 广播早停凭据）：黑板 goal，或真工具事件
+    /// 验证成功且带 flag（模型自述不算，防诱饵/假 flag）。
+    pub fn verified_solution(&self) -> Option<(String, String)> {
+        let b = self.lock();
+        if let Some((who, text)) = &b.goal {
+            return Some((who.clone(), text.clone()));
+        }
+        b.tool_events.iter().rev()
+            .find(|e| !e.is_error && e.verified && !e.flags.is_empty())
+            .map(|e| (e.source.clone(), e.flags.join(",")))
+    }
     pub fn log_trace(&self, actor: &str, action: &str, detail: &str, elapsed_ms: u64) {
         self.lock().log_trace(actor, action, detail, elapsed_ms)
     }

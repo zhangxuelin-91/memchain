@@ -4816,7 +4816,9 @@ fn handle_team_join(req: &Json) -> Json {
         let code = team_resolve_code(&code);
         // 成员令牌：新成员 join 时队长机签发（只回一次、只存哈希）；
         // 已在名单内重连必须带对令牌，防凭邀请码冒充他人 memberId。
-        // 旧房间无哈希时首次重连迁移签发。被踢黑名单直接拒。
+        // 旧房间无哈希时首次重连迁移签发。踢人不是封禁
+        // （0.7.1）：无黑名单/解封，凭房间码显式加入即重进；
+        // 自动补 join 由下方退出墓碑挡住防在途心跳复活。
         let mut issued: Option<String> = None;
         let mut hash_stored = false;
         // 轮换前的存档哈希：落盘失败回滚恢复它，不清令牌
@@ -4824,21 +4826,12 @@ fn handle_team_join(req: &Json) -> Json {
         let mut rotated_prev_hash: Option<String> = None;
         let joined = {
             let mut rooms = team_rooms().lock().unwrap_or_else(|e| e.into_inner());
-            if rooms.is_banned(&code, &member_id) {
-                // 被踢后手动凭房间码重新加入（explicitJoin
-                // 只在用户点加入时带）：摘黑名单+清墓碑放行，
-                // 模型列表/超级申请资格随心跳恢复，不被黑
-                // 名单误挡凭码重进；自动同步补 join 仍被挡
-                // （防被踢后在途心跳自动复活），队长 unban
-                // 路径保留。房间码本身是进房凭据，踢人是
-                // 移出不是永久封禁（2026-12-28 Avery 规则）。
-                if explicit_join {
-                    rooms.unban_member(&code, &member_id);
-                    rooms.clear_departed(&code, &member_id);
-                } else {
-                    return err_reason(403, "team_banned",
-                        "你已被队长移出这个团队，手动凭房间码重新加入才会回来");
-                }
+            if explicit_join {
+                // 凭房间码手动加入（explicitJoin 只在用户
+                // 点加入/接受邀请时带）：清退出墓碑放行，
+                // 被踢者同样直接重进，无解封步骤；模型列表/
+                // 超级申请资格随心跳恢复。
+                rooms.clear_departed(&code, &member_id);
             }
             if !explicit_join && !rooms.is_member(&code, &member_id) {
                 // 退出墓碑：呈现哈希 = 自生成哈希或明文哈希，
@@ -5118,18 +5111,10 @@ fn handle_team_push(req: &Json) -> Json {
                 })
                 .unwrap_or(false);
         if remote {
-            // 被踢拉黑结构化 reason：成员机据此提示并退出
-            // 房间态，不再无限重试心跳（0.4.12）
-            if team_rooms()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .is_banned(&code, &member)
-            {
-                return err_reason(403, "team_banned", "你已被队长移出这个团队");
-            }
             let presented = pick_str_or_empty(req, &b, "memberToken");
-            // 已退出墓碑：在途心跳直接回 team_left，成员机
-            // 据此退出房间态，不再补 join 复活（0.4.19）
+            // 退出/被踢墓碑：在途心跳直接回 team_left，
+            // 成员机据此退出房间态，不再补 join 复活；
+            // 凭房间码手动加入不受墓碑挡（0.7.1 无黑名单）
             if team_rooms()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -5170,7 +5155,8 @@ fn handle_team_push(req: &Json) -> Json {
             let rooms = team_rooms().lock().unwrap_or_else(|e| e.into_inner());
             // 解散后仍放行 profile 心跳（队长看谁在线决定重开）、
             // leave（队员退出释放名额，否则幽灵成员占五排到重开）
-            // 与 kick/unban（队长清理名单）；其余操作等重开。
+            // 与 kick（队长清理名单；unban 为旧客户端兼容
+            // 无操作）；其余操作等重开。
             if rooms.is_dissolved(&code)
                 && !matches!(kind.as_str(), "reopen" | "profile" | "leave" | "kick" | "unban")
             {
@@ -5194,7 +5180,7 @@ fn handle_team_push(req: &Json) -> Json {
             None
         };
         // push 前房间快照（0.4.17）：落盘失败整房回滚，
-        // 事件与 kick/leave/unban/队长删房副作用一起撤销
+        // 事件与 kick/leave/队长删房副作用一起撤销
         // 再报错，不留内存已生效重启消失的半截状态。
         // 无 store（CLI 调试纯内存口径）不快照。
         let prev_room = if store.is_some() {
@@ -5226,8 +5212,8 @@ fn handle_team_push(req: &Json) -> Json {
             ),
             memchain_team::TeamPushResult::Pushed(seq, deduped) => {
                 // 副作用只在首次入列时做（!deduped）：去重命中的
-                // 是网络重试，原副作用已做过；照做会在 unban 后
-                // 重踢、重入后重退、队长重建同码房后误删新房。
+                // 是网络重试，原副作用已做过；照做会在重入后
+                // 重踢/重退、队长重建同码房后误删新房。
                 if !deduped && kind == "leave" && member == memchain_team::collab::CAPTAIN_ID && !remote {
                     // 队长退出即撤销房间（0.4.12）：整房删除，
                     // 旧房不再永久留在落盘里；成员再同步得
@@ -5248,15 +5234,9 @@ fn handle_team_push(req: &Json) -> Json {
                         team_rooms().lock().unwrap_or_else(|e| e.into_inner())
                             .ban_member(&code, who);
                     }
-                } else if !deduped && kind == "unban" && member == memchain_team::collab::CAPTAIN_ID && !remote {
-                    // 解除移出：摘黑名单后对方凭邀请码可重入
-                    // （不自动拉回、旧令牌不恢复）
-                    if let Some(who) = pick(req, &b, "payload")
-                        .and_then(|x| x.get("memberId")).and_then(|x| x.as_str()) {
-                        team_rooms().lock().unwrap_or_else(|e| e.into_inner())
-                            .unban_member(&code, who);
-                    }
                 }
+                // unban：旧客户端兼容事件，已无黑名单可解，
+                // 无副作用（新界面不发、无解封流程）
                 // 去重命中也重试落盘（0.4.12）：原事件可能
                 // 正是上次 persisted=false 没存下的，假报
                 // true 会让重试方以为已落盘。persisted=false
@@ -5323,19 +5303,16 @@ fn handle_team_pull(req: &Json) -> Json {
             let ok_auth = team_rooms().lock().unwrap_or_else(|e| e.into_inner())
                 .authorize_member(&code, &mid, &team_token_hash(&presented));
             if !ok_auth {
-                let (banned, departed) = {
-                    let rooms = team_rooms()
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    (rooms.is_banned(&code, &mid),
-                     rooms.is_departed(&code, &mid,
+                // 被踢/退出者命中墓碑回 team_left 退出房间
+                // 态（凭房间码手动加入可重进，无黑名单）
+                let departed = team_rooms()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_departed(&code, &mid,
                         (!presented.is_empty())
-                            .then(|| team_token_hash(&presented)).as_deref()))
-                };
-                return if banned {
-                    err_reason(403, "team_banned", "你已被队长移出这个团队")
-                } else if departed {
-                    err_reason(403, "team_left", "你已退出这个团队，手动重新加入才会回来")
+                            .then(|| team_token_hash(&presented)).as_deref());
+                return if departed {
+                    err_reason(403, "team_left", "你已不在这个团队，凭房间码手动重新加入才会回来")
                 } else {
                     err_reason(403, "team_token_invalid", "成员令牌不对或不在这个团队，先重新加入再同步")
                 };
@@ -9663,7 +9640,7 @@ mod tests {
     }
 
     #[test]
-    fn team_0412_hash_join_evict_banned_and_restore_block() {
+    fn team_0412_hash_join_kick_rejoin_and_restore_block() {
         let _guard = DATA_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let root = TempDir::new("team-0412");
         let db = root.0.join("memchain.db");
@@ -9706,38 +9683,9 @@ mod tests {
         ));
         assert!(is_ok(&v), "哈希重连：{v:?}");
         assert_eq!(v.get("reconnected"), Some(&Json::Bool(true)));
-        // 被踢结构化 reason
-        assert!(is_ok(&call(format!(
-            r#""op":"team.push","body":{{"code":"{code_a}","type":"kick","memberId":"captain","payload":{{"memberId":"m1"}}}}"#
-        ))));
-        let v = call(format!(
-            r#""op":"team.join","body":{{"code":"{code_a}","memberId":"m1","memberToken":"tok-self"}}"#
-        ));
-        assert_eq!(v.get("reason").and_then(|x| x.as_str()), Some("team_banned"), "{v:?}");
-        // pull 下发 banned 名单（队长 unban 入口数据源）
-        let v = call(format!(
-            r#""op":"team.pull","body":{{"code":"{code_a}","since":0}}"#
-        ));
-        assert_eq!(
-            v.get("banned").unwrap().as_arr().unwrap(),
-            &vec![Json::Str("m1".into())],
-            "banned 下发：{v:?}"
-        );
-        // 队员伪造 unban（远程）拒；队长 unban 后可重入
-        let v = call(format!(
-            r#""op":"team.push","body":{{"code":"{code_a}","type":"unban","memberId":"m1","teamRemote":true,"memberToken":"tok-self","payload":{{"memberId":"m1"}}}}"#
-        ));
-        assert!(!is_ok(&v), "远程 unban 拒：{v:?}");
-        assert!(is_ok(&call(format!(
-            r#""op":"team.push","body":{{"code":"{code_a}","type":"unban","memberId":"captain","payload":{{"memberId":"m1"}}}}"#
-        ))));
-        let v = call(format!(
-            r#""op":"team.join","body":{{"code":"{code_a}","memberId":"m1","memberTokenHash":"{hash}","explicitJoin":true}}"#
-        ));
-        assert!(is_ok(&v), "unban 后手动凭哈希重入：{v:?}");
-        // 被踢后不经 unban、手动凭码 explicitJoin 也可重进
-        // （2026-12-28：黑名单不误挡凭码重进，自动补 join
-        // 仍挡、unban 路径保留）；重进后 banned 名单摘除
+        // 踢人不是封禁（0.7.1）：自动补 join 命中墓碑回
+        // team_left 不复活；凭房间码 explicitJoin 直接
+        // 重进，无黑名单、无解封步骤；banned 恒空兼容旧端
         assert!(is_ok(&call(format!(
             r#""op":"team.push","body":{{"code":"{code_a}","type":"kick","memberId":"captain","payload":{{"memberId":"m1"}}}}"#
         ))));
@@ -9745,19 +9693,25 @@ mod tests {
             r#""op":"team.join","body":{{"code":"{code_a}","memberId":"m1","memberToken":"tok-self"}}"#
         ));
         assert_eq!(v.get("reason").and_then(|x| x.as_str()),
-            Some("team_banned"), "自动补 join 仍被黑名单挡：{v:?}");
-        let v = call(format!(
-            r#""op":"team.join","body":{{"code":"{code_a}","memberId":"m1","memberTokenHash":"{hash}","explicitJoin":true}}"#
-        ));
-        assert!(is_ok(&v), "被踢后手动凭码重进：{v:?}");
+            Some("team_left"), "自动补 join 被墓碑挡：{v:?}");
         let v = call(format!(
             r#""op":"team.pull","body":{{"code":"{code_a}","since":0}}"#
         ));
         assert_eq!(
             v.get("banned").unwrap().as_arr().unwrap(),
             &Vec::<Json>::new(),
-            "重进后 banned 摘除：{v:?}"
+            "banned 恒空：{v:?}"
         );
+        // 队员伪造 unban（远程）仍拒（队长专属类型）；
+        // 队长旧 unban 事件无操作、不影响凭码重进
+        let v = call(format!(
+            r#""op":"team.push","body":{{"code":"{code_a}","type":"unban","memberId":"m1","teamRemote":true,"memberToken":"tok-self","payload":{{"memberId":"m1"}}}}"#
+        ));
+        assert!(!is_ok(&v), "远程 unban 拒：{v:?}");
+        let v = call(format!(
+            r#""op":"team.join","body":{{"code":"{code_a}","memberId":"m1","memberTokenHash":"{hash}","explicitJoin":true}}"#
+        ));
+        assert!(is_ok(&v), "被踢后凭房间码直接重进：{v:?}");
         // 建新房淘汰旧房
         let v = call(r#""op":"team.create","body":{"force":true}"#.into());
         let code_b = v.get("code").unwrap().as_str().unwrap().to_string();
@@ -9830,19 +9784,16 @@ mod tests {
             r#""op":"team.join","body":{{"code":"{code}","memberId":"m1","memberTokenHash":"{hash}"}}"#
         ));
         assert!(is_ok(&v), "{v:?}");
-        // kick 带幂等键 -> unban -> 原 kick 重试（deduped）
-        // 不得把已解除的人重新拉黑
+        // kick 带幂等键 -> 原 kick 重试（deduped）不得
+        // 重复副作用（踢人不拉黑，凭码可重进）
         let kick = format!(
             r#""op":"team.push","body":{{"code":"{code}","type":"kick","memberId":"captain","clientEventId":"kick-1","payload":{{"memberId":"m1"}}}}"#
         );
         assert!(is_ok(&call(kick.clone())));
-        assert!(is_ok(&call(format!(
-            r#""op":"team.push","body":{{"code":"{code}","type":"unban","memberId":"captain","payload":{{"memberId":"m1"}}}}"#
-        ))));
         let v = call(kick);
         assert_eq!(v.get("deduped"), Some(&Json::Bool(true)), "{v:?}");
-        // unban 后自动补 join 命中墓碑回 team_left（0.4.19），
-        // 手动 explicitJoin 才重入
+        // 踢后自动补 join 命中墓碑回 team_left，
+        // 手动 explicitJoin 凭码重入
         let v = call(format!(
             r#""op":"team.join","body":{{"code":"{code}","memberId":"m1","memberTokenHash":"{hash}"}}"#
         ));
@@ -9852,7 +9803,7 @@ mod tests {
         let v = call(format!(
             r#""op":"team.join","body":{{"code":"{code}","memberId":"m1","memberTokenHash":"{hash}","explicitJoin":true}}"#
         ));
-        assert!(is_ok(&v), "deduped kick 重试不得重拉黑：{v:?}");
+        assert!(is_ok(&v), "踢后凭码重进：{v:?}");
         // leave 带幂等键 -> 重入 -> 原 leave 重试不得再踢出
         let leave = format!(
             r#""op":"team.push","body":{{"code":"{code}","type":"leave","memberId":"m1","clientEventId":"leave-1","payload":{{}}}}"#

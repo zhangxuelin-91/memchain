@@ -3,7 +3,7 @@
 // 语义修改固定钉在右栏底部（0.3.64 Avery 规格）：上方内容自己滚动，
 // 修改框永远贴底可见，不随节点列表滚走、内容少时也不悬在半空。
 // 文件 = 本对话交付产物；轨迹 = RightPanes 真数据页签。
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   RIGHT_TABS, type MemoryNode, type Message, type ModelOption, type RightTab,
 } from '../lib/types';
@@ -13,6 +13,7 @@ import { IconDoc } from './icons';
 import type { BoardSnapshot } from '../lib/api';
 import { FilesPane, TrajectoryPane } from './RightPanes';
 import type { FavoriteItem } from '../lib/messageTools';
+import { useAppStore } from '../store/useAppStore';
 
 export interface ScopeItem { name: string; desc: string; on: boolean }
 export interface RightPanelProps {
@@ -86,6 +87,41 @@ export default function RightPanel(p: RightPanelProps) {
     40 + highShare * 40 + Math.min(20, weekNodes.length * 2)
     - mistakeCount * 3)));
   const [copied, setCopied] = useState(false);
+  // 右侧 deco 真实时（0.7.1）：旧版只有生成期节点轮询+
+  // 结束时刷 SLC，「实时」圆点是假动画，数据常停在旧值。
+  // 现在记忆页可见时每 4s 拉当前对话节点+SLC 真值（签名
+  // 不变 store 不 setState，不牵动整页），切对话/挂载立即
+  // 拉一次；标签显示最近一次成功确认的时间，拉不到明说
+  // 未更新，不冒充实时。页面隐藏时停拉，回来立即补拉。
+  const refreshRightLive = useAppStore((st) => st.refreshRightLive);
+  const conn = useAppStore((st) => st.conn);
+  const [liveAt, setLiveAt] = useState<number | null>(null);
+  const [liveOk, setLiveOk] = useState(false);
+  const liveBusy = useRef(false);
+  useEffect(() => {
+    if (p.tab !== 'memory') return;
+    let dead = false;
+    const tick = async () => {
+      if (liveBusy.current || document.visibilityState !== 'visible') return;
+      liveBusy.current = true;
+      const ok = await refreshRightLive().catch(() => false);
+      liveBusy.current = false;
+      if (dead) return;
+      setLiveOk(ok);
+      if (ok) setLiveAt(Date.now());
+    };
+    void tick();
+    const iv = setInterval(() => { void tick(); }, 4000);
+    const onVis = () => { void tick(); };
+    document.addEventListener('visibilitychange', onVis);
+    return () => {
+      dead = true; clearInterval(iv);
+      document.removeEventListener('visibilitychange', onVis);
+    };
+  }, [p.tab, p.activeId, conn, refreshRightLive]);
+  const liveLabel = conn !== 'online' ? '未连接'
+    : liveAt ? `实时 · 更新于 ${new Date(liveAt).toLocaleTimeString('zh-CN', { hour12: false })}${liveOk ? '' : '（刚拉失败）'}`
+    : '实时 · 读取中…';
   const [wpOpen, setWpOpen] = useState(false);
   // 待办提取（创意功能 0.4.61）：从本对话消息与记忆节点里
   // 抽含待办信号的句子，去重封顶 12 条；勾选仅本机本次
@@ -139,7 +175,9 @@ export default function RightPanel(p: RightPanelProps) {
       {visited.has('memory') && (
         <div id="tabMemory" className="right-page right-page-flex" hidden={p.tab !== 'memory'}>
           <div className="right-scroll">
-          <h3>链式记忆控制台 <span className="live"><i />实时</span>
+          <h3>链式记忆控制台 <span className={`live${liveOk && conn === 'online' ? '' : ' stale'}`}
+            title="每 4 秒拉当前对话记忆节点与 SLC 占用真值；显示的是最近一次成功确认的时间">
+            <i />{liveLabel}</span>
             <button
               type="button" className={`chip-btn wp-entry${wpOpen ? ' on' : ''}`}
               aria-pressed={wpOpen}

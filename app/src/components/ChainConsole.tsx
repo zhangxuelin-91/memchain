@@ -15,6 +15,7 @@ import McSelect from './McSelect';
 import NarrationPanel from './NarrationPanel';
 import type { TraceEventLike } from '../lib/narration';
 import { laneRateSnapshot, laneRateSubscribe } from '../lib/laneRate';
+import { successPathIds } from '../lib/successPath';
 import { useTokRate } from '../lib/tokRate';
 
 /** 控制台 token 实时汇总（0.6.3）：多智能体/超级智能体各路
@@ -120,6 +121,7 @@ export interface MemoryTreeProps {
   nodes: MemoryNode[];
   selectedId?: string | null;
   onSelect?: (id: string) => void;
+  successIds?: ReadonlySet<string>;
 }
 
 /** 子节点表 + 后代数（折叠徽标/图谱布局共用）。
@@ -179,7 +181,7 @@ function ancestorSet(nodes: MemoryNode[], id?: string | null): Set<string> {
 
 /** 树形记忆节点卡：关键点 + 语义键 + TAG 标签 + SLC 层级（不是对话原文）。
  * 可折叠子树，祖先链高亮，选中项的祖先自动展开。 */
-export function MemoryTree({ nodes, selectedId, onSelect }: MemoryTreeProps) {
+export function MemoryTree({ nodes, selectedId, onSelect, successIds }: MemoryTreeProps) {
   const rows = useMemo(() => flattenTree(nodes), [nodes]);
   const { kids, descCount } = useMemo(() => buildTree(nodes), [nodes]);
   const [collapsed, setCollapsed] = useState<ReadonlySet<string>>(new Set());
@@ -232,7 +234,7 @@ export function MemoryTree({ nodes, selectedId, onSelect }: MemoryTreeProps) {
           <div
             key={n.id} role="button" tabIndex={0} data-node-id={n.id}
             aria-label={`记忆节点 ${n.title}`}
-            className={`node${depth > 0 ? ' tree-kid' : ''}${n.id === selectedId ? ' sel' : ''}${path.has(n.id) && n.id !== selectedId ? ' on-path' : ''}`}
+            className={`node${depth > 0 ? ' tree-kid' : ''}${n.id === selectedId ? ' sel' : ''}${path.has(n.id) && n.id !== selectedId ? ' on-path' : ''}${successIds?.has(n.id) ? ' success' : ''}`}
             onClick={() => onSelect?.(n.id)}
             onKeyDown={(e) => {
               if (e.key === 'Enter' || e.key === ' ') {
@@ -732,7 +734,7 @@ export function layoutNodes(
   return new Map([...placed.values()].map((q) => [q.id, { x: q.cx, y: q.cy }]));
 }
 
-interface EdgeSpec { id: string; d: string; onPath: boolean; dim: boolean; color: string; width: number; cross?: boolean }
+interface EdgeSpec { id: string; d: string; onPath: boolean; dim: boolean; color: string; width: number; cross?: boolean; success?: boolean }
 
 /** 连线层 + 层级参考线：与卡片同坐标系，memo 后平移缩放不重绘 */
 const EdgeLayer = memo(function EdgeLayer({ edges, bounds, dir, maxDepth, guides: showGuides = true }: {
@@ -768,9 +770,9 @@ const EdgeLayer = memo(function EdgeLayer({ edges, bounds, dir, maxDepth, guides
       {edges.map((e) => (
         <path
           key={e.id}
-          className={`gedge${e.onPath ? ' on-path' : ''}${e.dim ? ' dim' : ''}${e.cross ? ' cross' : ''}`}
-          d={e.d} stroke={e.onPath ? undefined : e.color}
-          strokeWidth={e.onPath ? undefined : e.width}
+          className={`gedge${e.onPath ? ' on-path' : ''}${e.dim ? ' dim' : ''}${e.cross ? ' cross' : ''}${e.success ? ' success' : ''}`}
+          d={e.d} stroke={e.onPath || e.success ? undefined : e.color}
+          strokeWidth={e.onPath || e.success ? undefined : e.width}
         />
       ))}
     </svg>
@@ -786,6 +788,7 @@ const KIND_SHORT: Record<NodeKind, string> = {
 const NodeCard = memo(function NodeCard(props: {
   node: MemoryNode; tag: number; x: number; y: number; dir: 'lr' | 'tb';
   state: 'sel' | 'path' | 'dim' | 'plain';
+  success?: boolean;
   /** Shift 多选中的非主选节点（虚线边框与主选区分） */
   isMulti?: boolean;
   hasKids: boolean; isCollapsed: boolean; hiddenCount: number;
@@ -799,7 +802,7 @@ const NodeCard = memo(function NodeCard(props: {
   const color = KIND_COLOR[kind].c;
   return (
     <div
-      className={`tnode c-${kind} ${props.state}${props.isMulti ? ' multi' : ''}${props.compact ? ' pill' : ''}`}
+      className={`tnode c-${kind} ${props.state}${props.isMulti ? ' multi' : ''}${props.compact ? ' pill' : ''}${props.success ? ' success' : ''}`}
       data-node-id={n.id} role="button" tabIndex={0}
       aria-label={`记忆节点 ${n.title}`}
       title={n.title}
@@ -866,8 +869,9 @@ type LayoutMode = 'dagre-tb' | 'dagre-lr' | 'tree-lr' | 'tree-tb';
 
 export function GraphCanvas({
   nodes, selectedId, onSelect, onClearSelection, multiSelectedIds,
-  replayVisibleIds, active = true, sessionId,
+  replayVisibleIds, active = true, sessionId, successIds,
 }: {
+  successIds?: ReadonlySet<string>;
   nodes: MemoryNode[];
   /** 节点拖拽位置按会话持久化 */
   sessionId?: string | null;
@@ -1299,9 +1303,11 @@ export function GraphCanvas({
       }
       out.push({
         id: n.id, d, onPath,
+        success: !!successIds?.has(n.id) && !!successIds?.has(parentId),
         color: KIND_COLOR[kindClass(n)].c,
         width: isDagre ? 1.35 : 1.2 + Math.min(100, n.score ?? 50) / 55,
-        dim: (!!selectedId || !!multiSelectedIds?.size) && !onPath,
+        dim: (!!selectedId || !!multiSelectedIds?.size) && !onPath
+          && !(successIds?.has(n.id) && successIds?.has(parentId)),
       });
     }
     // Cairn 网状交叉边：共享 TAG/语义键的节点间语义关联细线
@@ -1349,7 +1355,7 @@ export function GraphCanvas({
       }
     }
     return out;
-  }, [layout, eff, dir, isDagre, path, selectedId, multiSelectedIds, replayVisibleIds, cull, renderedIds]);
+  }, [layout, eff, dir, isDagre, path, selectedId, multiSelectedIds, replayVisibleIds, cull, renderedIds, successIds]);
 
   if (!nodes.length) {
     return (
@@ -1432,6 +1438,7 @@ export function GraphCanvas({
               state={n.id === selectedId || multiSelectedIds?.has(n.id) ? 'sel'
                 : path.has(n.id) ? 'path'
                   : selectedId || multiSelectedIds?.size ? 'dim' : 'plain'}
+              success={!!successIds?.has(n.id)}
               isMulti={!!multiSelectedIds?.has(n.id) && n.id !== selectedId}
               hasKids={(layout.kids.get(n.id)?.length ?? 0) > 0}
               isCollapsed={collapsed.has(n.id)}
@@ -1589,6 +1596,8 @@ export default function ChainConsole(p: ChainConsoleProps) {
     setEditDrafts((prev) => ({ ...prev, [draftKey(d.id)]: d }));
   const sel = p.nodes.find((n) => n.id === p.selectedId) ?? null;
   const hints = p.nodes.filter((n) => n.kind.includes('Hint'));
+  const successIds = useMemo(
+    () => successPathIds(p.nodes, p.board), [p.nodes, p.board]);
   const mistakes = p.nodes.filter((n) => n.mistake || n.kind.includes('记错'));
   const tagOf = tagIndexMap(p.nodes);
   /** 点任意节点（图谱/树/Hints/记错本/Log）都同步切到详情页签看该节点 */
@@ -1983,6 +1992,7 @@ export default function ChainConsole(p: ChainConsoleProps) {
           onSelect={selectFromGraph} onClearSelection={clearSelection}
           multiSelectedIds={multiSet}
           replayVisibleIds={replayVisibleIds}
+          successIds={successIds}
           active={p.open !== false}
         />
         <div id="graphSide">
@@ -2147,6 +2157,7 @@ export default function ChainConsole(p: ChainConsoleProps) {
               <div className="sec-title">TAG 因果链</div>
               <MemoryTree
                 nodes={p.nodes} selectedId={p.selectedId} onSelect={selectNode}
+                successIds={successIds}
               />
               </div>
               <SemanticEditBox

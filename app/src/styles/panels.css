@@ -77,6 +77,42 @@ button:disabled{opacity:.55;cursor:not-allowed}
 .team-announce{border:1px solid var(--line);border-radius:12px;padding:10px 14px;background:var(--panel2);font-weight:650}
 .team-dissolved .team-slots,.team-dissolved .task-item{opacity:.45;filter:grayscale(1)}
 .sessrow.team-grey{opacity:.45;filter:grayscale(1)}
+/* 0.7.1 游戏大厅/房间：席位预览与快捷操作全 grid
+ * minmax(0,1fr) 防窄屏撑塌；hidden 守卫防 display:grid
+ * 盖掉 hidden 属性（视图切换不靠条件渲染时也不塌） */
+.team-lobby[hidden],.team-room-home[hidden],
+.team-lobby-seats[hidden],.team-room-actions[hidden],
+.team-advanced[hidden]{display:none!important}
+.team-lobby{margin-bottom:14px}
+.team-lobby-head{display:flex;align-items:baseline;gap:12px;flex-wrap:wrap}
+.team-lobby-head .team-mod-t{flex:none}
+.team-lobby-seats{display:grid;gap:14px;margin-top:12px;
+  grid-template-columns:repeat(5,minmax(0,1fr))}
+.team-lobby-seat{position:relative;border:1px dashed var(--line);
+  border-radius:20px;padding:16px 12px;text-align:center;
+  background:var(--panel2);display:flex;flex-direction:column;
+  align-items:center;gap:5px;min-width:0}
+.team-lobby-seat .ava{width:52px;height:52px;border-radius:50%;
+  display:flex;align-items:center;justify-content:center}
+.team-lobby-seat small{color:var(--muted);font-size:11.5px}
+.team-lobby-steps{display:grid;gap:10px;margin-top:12px;
+  grid-template-columns:repeat(4,minmax(0,1fr));
+  font-size:12.5px;color:var(--muted);line-height:1.6}
+.team-lobby-steps b{display:block;color:var(--ink);font-size:13px}
+.team-room-actions{display:grid;gap:8px;margin:10px 0 14px;
+  grid-template-columns:repeat(6,minmax(0,1fr))}
+.team-room-actions .chip-btn{min-width:0;white-space:nowrap;
+  overflow:hidden;text-overflow:ellipsis}
+.team-advanced{margin-top:10px}
+.team-advanced>summary{cursor:pointer;font-size:12.5px;
+  color:var(--muted);font-weight:650;padding:6px 0}
+@media(max-width:900px){
+  .team-lobby-seats{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .team-lobby-steps{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .team-room-actions{grid-template-columns:repeat(3,minmax(0,1fr))}}
+@media(max-width:560px){
+  .team-lobby-steps{grid-template-columns:minmax(0,1fr)}
+  .team-room-actions{grid-template-columns:repeat(2,minmax(0,1fr))}}
 .team-flow{max-height:180px;overflow-y:auto;border:1px solid var(--line);border-radius:12px;padding:8px 12px}
 
 /* 局域网搜索附近好友：玻璃卡同配方（glass-chip 面 + 高光内描边，

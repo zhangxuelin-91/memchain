@@ -1468,8 +1468,8 @@ export default function App() {
           }}>立即同步</button>
         </div>
         <div className="set-row">
-          <div className="info"><b>完成提示音与通知</b>
-            <p>回复完成时响提示音；窗口不在前台时弹系统通知</p></div>
+          <div className="info"><b>完成 / 停止 / 提问提示音</b>
+            <p>回复完成、被停止、忆链提问等你回答时各响一种可区分的提示音；窗口不在前台时完成还会弹系统通知。默认开启，可关</p></div>
           <button className="btn btn-line" onClick={() => s.setPref('notifyDone', !s.prefs.notifyDone)}>
             {s.prefs.notifyDone ? '已开启' : '已关闭'}
           </button>
@@ -1730,6 +1730,8 @@ export default function App() {
           greySessionIds={s.teamDissolved ? s.teamTaskSessionIds : []}
           drawerOpen={drawer === 'left'}
           generatingId={s.generatingId}
+          generatingIds={s.generatingIds}
+          runMarks={s.runMarks}
           onNew={() => { setDrawer(null); s.setPanel(null); void s.newSession(); }}
           onSelect={(id) => { setDrawer(null); s.setPanel(null); void s.selectSession(id); }}
           onOpenPanel={(panel) => { setDrawer(null); s.setPanel(panel); }}

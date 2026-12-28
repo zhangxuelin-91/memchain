@@ -20,9 +20,9 @@ check('智能体卡片徽章',multi.includes('multi-agent-badge')&&multi.include
 check('时长预设',multi.includes('multi-presets')&&multi.includes('[5, 15, 30, 60]'));
 // 团队正式化
 check('页头眉题',team.includes('TEAM COLLABORATION')&&css.includes('.team-eyebrow'));
-check('房内状态指标条',team.includes('team-stats')&&team.includes('在房成员')
+check('房内状态指标条',team.includes('team-info-summary')
   &&team.includes('任务完成'));
-check('大厅说明条',team.includes('team-stats lobby')&&team.includes('各用模型'));
+check('大厅五席位预览',team.includes('team-lobby-seats')&&team.includes('组队大厅'));
 check('准备进度条',team.includes('team-ready-progress')
   &&css.includes('.team-ready-progress i'));
 check('在线状态点',team.includes('team-presence')&&css.includes('.team-presence i.on'));

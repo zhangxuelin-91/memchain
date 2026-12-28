@@ -1,6 +1,7 @@
-// 团队协作（局域网组队 + 实时协同 + 工作区镜像）：队长在本机建房
-// 生成邀请码并定序全部事件（星型拓扑）；成员填队长机地址+邀请码
-// 加入。聊天/任务分派/子任务/状态/资料（所用模型）/队长转让都走
+// 团队协作（游戏房间式组队 + 实时协同 + 工作区镜像）：大厅开房/
+// 凭房间码经局域网检索进房（默认界面不出现地址，手动地址只在
+// 高级入口折叠里），房主定序全部事件（星型拓扑）。聊天/任务
+// 分派/子任务/状态/资料（所用模型）/队长转让都走
 // seq 事件日志：长轮询增量拉取（有新事件立刻唤醒）、本地回显、
 // 只传变化。镜像只读展示，导入才落本机。设计见
 // docs/team-collab-design.md。
@@ -127,8 +128,8 @@ const loadRemarks = (): Record<string, string> => {
  * 8 字节 hex，与后端 room_code_hash 同口径。裸 sha256
  * 指纹对 6 位码等于明文（抓包离线秒破），慢哈希把
  * 离线猜测成本抬高；合法查找只算一次约几十毫秒。
- * crypto.subtle 只在安全上下文可用（127.0.0.1/localhost
- * 可用）；不可用回 null，界面明说改手动填地址。 */
+ * crypto.subtle 只在安全上下文可用（本机安全上下文
+ * 可用）；不可用回 null，界面明说改用高级入口。 */
 const roomCodeHash = async (code: string): Promise<string | null> => {
   try {
     if (!globalThis.crypto?.subtle) return null;
@@ -210,95 +211,6 @@ function StickScroll({ className, sig, children }: {
           el.scrollHeight - el.scrollTop - el.clientHeight < 80;
       }}>
       {children}
-    </div>
-  );
-}
-
-/** 队长机局域网地址块：可复制地址 + 同一 WiFi 提示；查不到
- * 如实给 ipconfig 手查指引，不编地址。code 有值时（已建房）
- * 多一个「复制地址+邀请码」整段发给成员。 */
-function LanAddressBlock({ lan, code, onRefresh, showNotice }: {
-  lan: LanState;
-  code?: string;
-  onRefresh: () => void;
-  showNotice: (msg: string) => void;
-}) {
-  const copy = (text: string, okMsg: string) => {
-    void copyText(text).then((ok) => showNotice(
-      ok ? okMsg : `复制失败，手动记下：${text}`));
-  };
-  if (lan.status === 'loading') {
-    return <p className="mp-intro" role="status">正在检测本机局域网地址…</p>;
-  }
-  if (lan.status === 'error') {
-    return (
-      <div>
-        <div className="form-err" role="alert">
-          局域网地址没检测出来：{lan.message}。也可以按 Win+R 输入 cmd
-          回车，运行 ipconfig，看 WLAN/以太网下的 IPv4 地址，
-          拼成 http://该地址:17890 发给成员。
-        </div>
-        <button className="btn-line" onClick={onRefresh}>重新检测</button>
-      </div>
-    );
-  }
-  const { addresses, hint } = lan.info;
-  if (addresses.length === 0) {
-    return (
-      <div>
-        <div className="form-err" role="alert">
-          {hint || '没查到局域网地址：确认已连 WiFi 或网线后重新检测。'}
-        </div>
-        <button className="btn-line" onClick={onRefresh}>重新检测</button>
-      </div>
-    );
-  }
-  const [main, ...alternates] = addresses;
-  return (
-    <div>
-      <h2 className="team-mod-t team-mod-sub">队长机地址（发给成员）</h2>
-      <div className="invite-code">
-        <span style={{ color: 'var(--muted)', fontSize: 12, fontWeight: 700 }}>
-          地址
-        </span>
-        <b style={{ fontSize: 14, wordBreak: 'break-all' }}>{main.url}</b>
-        <button
-          className="btn-line"
-          onClick={() => copy(main.url, '队长机地址已复制')}
-        >复制</button>
-        {code && (
-          <button
-            className="btn-line"
-            onClick={() => copy(
-              `队长机地址：${main.url}\n邀请码：${code}\n`
-                + '（连同一个 WiFi，在忆链团队页「加入房间」填这两项）',
-              '地址+邀请码已复制，整段发给成员即可')}
-          >复制地址+邀请码</button>
-        )}
-      </div>
-      {main.virtual && (
-        <p className="mp-intro">
-          注意：只查到虚拟网卡（{main.name}）的地址，成员多半连不上。
-          先连上 WiFi 或网线，再点下方重新检测。
-        </p>
-      )}
-      {alternates.map((a) => (
-        <p className="mp-intro" key={a.url}>
-          备选 {a.url}（{a.name}{a.virtual ? '，虚拟网卡' : ''}）
-          {' '}
-          <button
-            className="chip-btn"
-            onClick={() => copy(a.url, '备选地址已复制')}
-          >复制</button>
-        </p>
-      ))}
-      <p className="mp-intro">
-        成员要和你连同一个 WiFi（同一局域网），在团队页「加入房间」
-        填上面地址和邀请码。成员第一次连不上时，你电脑可能弹 Windows
-        防火墙提示，选「允许访问」并勾选专用网络；校园网/访客 WiFi
-        可能隔离设备互访，连不上就改用手机热点，大家连同一个热点。
-      </p>
-      <button className="btn-line" onClick={onRefresh}>重新检测地址</button>
     </div>
   );
 }
@@ -623,8 +535,6 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
   const [syncFailStreak, setSyncFailStreak] = useState(0);
   const [syncOkAt, setSyncOkAt] = useState(0);
   const [captainVersion, setCaptainVersion] = useState('');
-  // 权威黑名单（pull banned 下发；缓存直回缺席时沿用上次）
-  const [bannedIds, setBannedIds] = useState<string[]>([]);
   // 本机任务 -> 本机子对话映射（队员在自己任务下建子对话分工）
   const [taskSessions, setTaskSessions] = useState<Record<string, string>>(() => {
     try {
@@ -1232,10 +1142,6 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
       }
     }
     eventsRef.current = merged.events;
-    const bannedNow = r.banned;
-    if (bannedNow) setBannedIds((prev) => (
-      JSON.stringify(prev) === JSON.stringify(bannedNow)
-        ? prev : bannedNow));
     cursorRef.current = Math.max(merged.cursor, reset ? 0 : cursorRef.current);
     if (r.truncated) cursorRef.current = merged.cursor;
     // 无新事件（长轮询超时回空/心跳剪枝后内容等价）不写
@@ -1278,12 +1184,10 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
 
   /** 被踢/房间撤销确认后退出房间态（最小版，0.4.12） */
   const exitRoomState = (reason: 'team_banned' | 'team_room_gone' | 'team_token_invalid' | 'team_left') => {
-    const msg = reason === 'team_banned'
-      ? '你已被队长移出这个团队，已退出房间。想回来凭房间码手动重新加入即可（不用等队长解除移出）'
-      : reason === 'team_left'
-        ? '你已退出这个团队，已退出房间。想回来在加入页手动重新加入'
-        : reason === 'team_token_invalid'
-        ? '成员令牌不对，已退出房间。队长换 IP 时本会自动轮换令牌；还进不去就在加入页点「换一个成员标识」再加入，或让队长把你移出后重新邀请'
+    const msg = reason === 'team_banned' || reason === 'team_left'
+      ? '你已不在这个房间。想回来凭房间码在加入页重新加入即可'
+      : reason === 'team_token_invalid'
+        ? '成员令牌不对，已退出房间。队长换网络时本会自动轮换令牌；还进不去就在加入页点「换一个成员标识」再加入，或让队长重新邀请你'
         : '房间已不存在（队长已退出或重建房间），已退出房间';
     useAppStore.getState().setTeam(null);
     setEvents([]);
@@ -1293,7 +1197,6 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
     rosterRoomRef.current = '';
     boundTaskIdsRef.current.clear();
     goneStreakRef.current = 0;
-    setBannedIds([]);
     autoSnapSigRef.current = '';
     autoSnapCheapRef.current = '';
     setPendingChat([]);
@@ -1324,7 +1227,6 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
       autoSnapSigRef.current = '';
       autoSnapCheapRef.current = '';
       setPendingChat([]);
-      setBannedIds([]);
       boundTaskIdsRef.current.clear();
       goneStreakRef.current = 0;
     }
@@ -2205,17 +2107,15 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [collab.transferAccept, s.team?.code]);
 
-  const inviteText = () => {
-    const addr = s.team?.role === 'member' ? (s.team.captainUrl ?? '')
-      : lan.status === 'ok' ? lan.info.addresses[0]?.url : '';
-    return `来忆链组队（五排房间）\n队长机地址：${addr || '（队长发你局域网地址）'}`
-      + `\n房间码：${s.team?.code ?? ''}\n连同一个 WiFi，打开忆链「团队协作」加入房间填这两项`;
-  };
+  const inviteText = () =>
+    `来忆链组队（五排房间）\n房间码：${s.team?.code ?? ''}`
+    + '\n连同一个 WiFi，打开忆链「团队协作」加入房间，'
+    + '只填房间码点「查找并加入」';
   const addFriend = () => {
     const name = friendName.trim();
     if (!name) return;
     const address = friendAddr.trim() ? (api.normalizeCaptainUrl(friendAddr) ?? '') : '';
-    if (friendAddr.trim() && !address) { s.showNotice('好友地址不对，填 IP 或 IP:端口，如 192.168.1.8'); return; }
+    if (friendAddr.trim() && !address) { s.showNotice('高级入口里填的好友地址不对，检查后再添加'); return; }
     if (friends.some((f) => (address && f.address === address && !f.memberId)
       || (f.name === name && f.address === address))) {
       s.showNotice('这位好友已经添加过了'); return;
@@ -2235,8 +2135,8 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
     }]);
     setFriends(next); saveFriends(next);
     setFriendName(''); setFriendAddr('');
-    s.showNotice(`好友「${name}」已添加（没填地址，邀请靠复制发送；`
-      + '填地址可发好友申请，同意后能私信）');
+    s.showNotice(`好友「${name}」已添加（邀请靠复制房间码发送；`
+      + '在附近列表里加好友可私信、直接邀请）');
   };
   const peerUrl = (peer: TeamDiscoverPeer) => api.normalizeCaptainUrl(
     peer.address.includes('://') ? peer.address
@@ -2251,7 +2151,7 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
     // DHCP 换人时探活成功也不算他在线。
     const target = friendInviteAddress(f, peerRefs());
     if (!target) {
-      s.showNotice('这位好友没填地址，先填他的局域网 IP:端口或复制邀请发给他');
+      s.showNotice('还没在附近发现这位好友，确认他打开忆链、连同一 WiFi，或复制邀请发给他');
       return;
     }
     let ok = false; let identityId = '';
@@ -2264,31 +2164,14 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
       ...prev, [f.id]: { online: ok, at: Date.now(), identityId },
     }));
     s.showNotice(ok ? `${f.name} 在线（忆链已打开），可以邀请`
-      : `${f.name} 没检测到上线（地址不可达、没开忆链或地址已换人）`);
+      : `${f.name} 没检测到上线（没开忆链或不在同一 WiFi）`);
   };
   /** 邀请好友进房：好友在线且有地址时直发到对方忆链收件箱
    * （对方点接受进房）；直发失败/离线退回复制邀请文本。 */
   const inviteFriend = async (f: TeamFriend) => {
     if (!s.team) { s.showNotice('先创建或加入房间，再邀请好友'); return; }
-    // 队长重新邀请=明确 readmit：他若在已移出名单（同名唯一
-    // 匹配），先解除移出再发邀请，否则他点接受仍被黑名单
-    // 挡下（踢后重进误封）。同名多人不猜，提示手动解除。
-    if (s.team.role === 'captain') {
-      const banned = [...new Set([...bannedIds, ...collab.banned])]
-        .filter((id) => !rosterMembers.includes(id));
-      const matched = banned.filter((id) => origName(id) === f.name);
-      if (matched.length === 1) {
-        const ok = await roomAction('unban',
-          { memberId: matched[0] },
-          `已解除移出 ${f.name}，邀请发出后他可重新加入`);
-        if (!ok) return;
-        setBannedIds((prev) => prev.filter((x) => x !== matched[0]));
-      } else if (matched.length > 1) {
-        s.showNotice(`已移出名单里有多个叫「${f.name}」的，`
-          + '先在房间席位下方认准人点「解除移出」再邀请');
-        return;
-      }
-    }
+    // 踢人不是封禁：重新邀请直接发，对方凭房间码/
+    // 接受邀请即可重进，无解封步骤
     if (collab.dissolved) { s.showNotice('房间已解散，重新开房后再邀请'); return; }
     if (new Set(rosterMembers).size >= MAX_TEAM_SLOTS - 1) { s.showNotice('五排已满员，有人退出后再邀请'); return; }
     const captainUrl = s.team.role === 'member'
@@ -2332,13 +2215,13 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
     if (!s.team) { s.showNotice('先创建或加入房间，再邀请好友'); return; }
     const toUrl = api.normalizeCaptainUrl(friendAddr);
     if (!toUrl) {
-      s.showNotice('填好友的局域网地址，如 192.168.1.8 或 192.168.1.8:17890');
+      s.showNotice('在高级入口里填好友的局域网地址后再直邀');
       return;
     }
     const captainUrl = s.team.role === 'member'
       ? (s.team.captainUrl ?? '')
       : lan.status === 'ok' ? (lan.info.addresses[0]?.url ?? '') : '';
-    if (!captainUrl) { s.showNotice('还没检测到本机局域网地址，稍后再试'); return; }
+    if (!captainUrl) { s.showNotice('还没连上局域网，确认连同一 WiFi 后稍后再试'); return; }
     try {
       const r = await api.teamInviteSend({
         toUrl,
@@ -2533,8 +2416,8 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
       return;
     }
     s.showNotice(sameName.length > 1
-      ? `附近有多个叫「${name}」的，分不清哪个是他：到添加队员的「附近」页签里认准地址再加`
-      : `没在附近发现「${name}」的地址：确认他打开忆链、连同一 WiFi 后再右击加好友`);
+      ? `附近有多个叫「${name}」的，分不清哪个是他：到添加队员的「附近」页签里认准人再加`
+      : `没在附近发现「${name}」：确认他打开忆链、连同一 WiFi 后再右击加好友`);
   };
   const peerSeenLabel = (peer: TeamDiscoverPeer) => {
     if (!peer.lastSeen) return '刚刚发现';
@@ -2546,13 +2429,13 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
   const roomAction = async (
     type: string, payload: unknown, msg: string,
   ): Promise<boolean> => {
-    if (collab.dissolved && !['reopen', 'unban'].includes(type)) {
+    if (collab.dissolved && type !== 'reopen') {
       s.showNotice('房间已解散，重新开房后才能操作'); return false;
     }
     try { await pushEvent(type, payload); s.showNotice(msg); return true; }
     catch (e) {
-      // 失败必须弹提示：只写页尾 error 时解除移出点了没反应、
-      // 队长以为已解封，队友重进仍被黑名单挡（误封）
+      // 失败必须弹提示：只写页尾 error 时抽屉打开会被
+      // 遮罩盖住，点了像没反应
       setError(`没同步出去：${errText(e)}`);
       s.showNotice(`没同步出去：${errText(e)}，再点一次重试`);
       return false;
@@ -2674,14 +2557,14 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
       || (sameName.length === 1 ? peerUrl(sameName[0]) : '');
     if (!toUrl) {
       s.showNotice(sameName.length > 1
-        ? `附近有多个叫「${name}」的，分不清哪个是他：到添加队员的「附近」页签认准地址、加为好友后再分配`
-        : `没认准「${name}」的局域网地址：确认他打开忆链、连同一 WiFi 后再分配（或先加他为好友）`);
+        ? `附近有多个叫「${name}」的，分不清哪个是他：到添加队员的「附近」页签认准人、加为好友后再分配`
+        : `没在附近认准「${name}」：确认他打开忆链、连同一 WiFi 后再分配（或先加他为好友）`);
       return;
     }
     const captainUrl = lan.status === 'ok'
       ? (lan.info.addresses[0]?.url ?? '') : '';
     if (!captainUrl) {
-      s.showNotice('没拿到队长机局域网地址：确认本机连了 WiFi，刷新地址后再分配');
+      s.showNotice('还没连上局域网：确认本机连了 WiFi 后再分配');
       return;
     }
     try {
@@ -2827,7 +2710,7 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
       s.showNotice(`已向 ${nameOf(memberId)} 申请`
         + (models.length ? ` ${models.length} 个模型` : '全部模型')
         + `组成超级智能体，等他弹窗同意`
-        + (roomOk ? '（经房间送达，不用 IP 添加）' : '（直发送达）'));
+        + (roomOk ? '（经房间送达）' : '（直发送达）'));
     } catch (e) { setError(`超级智能体申请没发出去：${errText(e)}`); }
     finally { setSuperBusy(''); }
   };
@@ -3410,12 +3293,12 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
   const create = () => run(createImpl, '建房中…');
 
   const joinImpl = async (override?: { url: string; code: string }) => {
-    // 只填 IP 或 IP:端口也认（规范化规则见 api.normalizeCaptainUrl，
+    // 高级入口手动地址也认（规范化见 api.normalizeCaptainUrl，
     // 真值在 Rust lan::normalize_captain_url）；直邀接受带参直达
     const url = api.normalizeCaptainUrl(override?.url ?? captainUrl);
     const code = normalizeTeamCode(override?.code ?? joinCode);
     if (!url) {
-      setError('填队长机地址，如 http://192.168.1.5:17890（队长电脑的局域网 IP + 端口，只填 IP 也行）；也可以只填房间码点「查找并加入」。');
+      setError('只填房间码点「查找并加入」即可；高级入口里手动加入时再填队长机地址。');
       return false;
     }
     if (!isValidTeamCode(code)) {
@@ -3474,17 +3357,11 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
       s.showNotice('已加入房间并拉取队长镜像');
       return true;
     } catch (e) {
-      if (api.teamGoneReason(e) === 'team_banned') {
-        setError('你还在这个房间的已移出名单里，暂时进不去：'
-          + '让队长在团队页房间席位下方点「解除移出」，'
-          + '或队长重新邀请你（会自动解除），再点加入。');
-        return false;
-      }
-      // 连不上核查清单：同 WiFi/队长建房/地址端口之外，
-      // 最常见是队长机 Windows 防火墙没放行、校园网/访客
-      // WiFi 的 AP 隔离挡设备互访——逐项明说，不让用户瞎试
-      setError(`没连上队长机：${errText(e)}。逐项核查：①和队长连同一个 WiFi；`
-        + '②队长已建房、地址和端口抄对（队长机地址块可整段复制）；'
+      // 连不上核查清单：同 WiFi/队长建房之外，最常见是
+      // 队长机 Windows 防火墙没放行、校园网/访客 WiFi 的
+      // AP 隔离挡设备互访——逐项明说，不让用户瞎试
+      setError(`没连上房间：${errText(e)}。逐项核查：①和队长连同一个 WiFi；`
+        + '②队长已开房、房间码没填错；'
         + '③队长电脑弹 Windows 防火墙提示时选「允许访问」并勾专用网络；'
         + '④校园网/访客 WiFi 可能有 AP 隔离挡设备互访，换手机热点大家连同一个再试。');
       return false;
@@ -3492,8 +3369,8 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
   };
   const join = () => run(async () => { await joinImpl(); }, '连接中…');
   /** 只填房间码查找加入：算慢哈希指纹与附近 peers 的
-   * roomHash 匹配，匹配到队长地址自动 join。找不到明说
-   * 同 WiFi/队长已开房，手动地址+码入口保留在下方。 */
+   * roomHash 匹配，匹配到房间自动 join。找不到明说
+   * 同 WiFi/队长已开房；手动地址只在高级入口折叠里。 */
   const findAndJoin = async () => {
     const code = normalizeTeamCode(joinCode);
     if (!isValidTeamCode(code)) {
@@ -3503,8 +3380,8 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
     setError(null);
     const hash = await roomCodeHash(code);
     if (!hash) {
-      setError('当前环境算不了房间码指纹（crypto.subtle 不可用，'
-        + '用 127.0.0.1 打开忆链可用），改用下方手动填队长机地址+房间码加入。');
+      setError('当前环境算不了房间码指纹，'
+        + '展开下方高级入口手动加入。');
       return;
     }
     let list = peers;
@@ -3521,13 +3398,13 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
     } catch (e) {
       if (api.isTeamDiscoverUnsupported(e)) {
         setError('当前核心版本还不支持按房间码查找（附近发现接口缺席），'
-          + '更新核心后可用；现在改用下方手动填队长机地址+房间码加入。');
+          + '更新核心后可用；现在展开下方高级入口手动加入。');
         return;
       }
       // 发现请求失败时退回上次名单匹配，没有再明说
       if (!list.length) {
         setError(`查找没连上本地服务（${errText(e)}），稍后再试，`
-          + '或用下方手动填队长机地址+房间码加入。');
+          + '或展开下方高级入口手动加入。');
         return;
       }
     }
@@ -3538,12 +3415,12 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
     if (!match) {
       setError('附近没找到这个房间码的房间：确认和队长连同一个 WiFi、'
         + '队长已开房且房间码没填错；校园网/访客 WiFi 的 AP 隔离会挡发现'
-        + '和互访，连不上就改用手机热点。也可以用下方手动填队长机地址+房间码加入。');
+        + '和互访，连不上就改用手机热点。也可以展开下方高级入口手动加入。');
       return;
     }
     const url = peerUrl(match);
     setCaptainUrl(url);
-    s.showNotice(`已找到队长机 ${url}，正在加入…`);
+    s.showNotice('已找到房间，正在加入…');
     await joinImpl({ url, code });
   };
   /** 接受好友直邀：已在同一房间直接清掉；在别的房间先退出
@@ -4451,7 +4328,7 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
       s.setTeam({ ...s.team, memberId });
     }
     setError(null);
-    s.showNotice('已换新的成员标识，填队长机地址和房间码重新加入；'
+    s.showNotice('已换新的成员标识，凭房间码重新加入；'
       + '旧任务指派不会跟随，队长需重新分派');
   };
 
@@ -4463,7 +4340,7 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
       <div className="team-head-main">
         <span className="team-eyebrow">TEAM COLLABORATION</span>
         <h1>团队协作</h1>
-        <p>游戏房间式组队 · 五排（队长+4）· 房间码进房 · 各用各的模型</p>
+        <p>游戏大厅 · 五排房间（房主+4）· 房间码进房 · 各用各的模型</p>
       </div>
       {s.team && (
         <span className="team-room-code">房间码 <b>{s.team.code}</b></span>
@@ -4490,7 +4367,7 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
         <div className="team-invite" key={inv.id}>
           <div style={{ flex: 1, minWidth: 0 }}>
             <b>{inv.fromName} 邀请你组队</b>
-            <small>房间码 {inv.code} · 队长机 {inv.captainUrl}
+            <small>房间码 {inv.code}
               {' · '}{Math.max(0, Math.ceil((inv.expiresAt - nowTick) / 60000))} 分钟内有效</small>
             {inv.hostMismatch && (
               <small role="alert" style={{ display: 'block' }}>
@@ -4523,7 +4400,7 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
           <div style={{ flex: 1, minWidth: 0 }}>
             <b>{f.name}
               {peerOnline ? ' · 在线' : ' · 离线'}</b>
-            <small>{f.address || '没填地址（邀请靠复制发送）'}</small>
+            <small>{peerOnline ? '在线，可直接邀请进房' : '离线，上线后可邀请'}</small>
           </div>
           <button className="chip-btn" onClick={() => void pingFriend(f)}>
             看上线没</button>
@@ -4579,7 +4456,7 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
         )}
         {discoverState === 'ok' && peers.length === 0 && (
           <p className="mp-intro">
-{discoverHint || '附近暂未发现好友：确认对方和你连同一个 WiFi、已打开忆链；Windows 首次弹窗请选「允许访问」并勾专用网络，校园网/访客 WiFi 可能隔离设备互访（换手机热点大家连同一个）。这里每 3 秒自动再搜，也可以手动填队长地址加入。'}
+{discoverHint || '附近暂未发现好友：确认对方和你连同一个 WiFi、已打开忆链；Windows 首次弹窗请选「允许访问」并勾专用网络，校园网/访客 WiFi 可能隔离设备互访（换手机热点大家连同一个）。这里每 3 秒自动再搜。'}
           </p>
         )}
         {peers.map((peer) => {
@@ -4597,9 +4474,8 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
               <div style={{ flex: 1, minWidth: 0 }}>
                 <b>{peer.name}{self ? '（本机）' : ''}
                   {peer.version ? ` · v${peer.version.replace(/^v/i, '')}` : ''}{peer.version && versionMismatch(s.healthVersion, peer.version) ? ' · 版本不一致，建议全队更新到同一版' : ''}</b>
-                <small>{peer.address}{peer.port ? `:${peer.port}` : ''}
-                  {' · '}{peerSeenLabel(peer)}
-                  {existing ? ' · 已是好友' : ''}</small>
+                <small>{peerSeenLabel(peer)}
+                  {existing ? ' · 已是好友' : ' · 同一 WiFi 附近'}</small>
               </div>
               {!self && !existing && (
                 <button className="chip-btn"
@@ -4626,25 +4502,34 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
       <div style={{ display: 'flex', gap: 8, marginTop: 8, flexWrap: 'wrap' }}>
         <input className="team-input" style={{ marginTop: 0, flex: 1, minWidth: 110 }}
           value={friendName} placeholder="好友昵称"
-          onChange={(e) => setFriendName(e.target.value)} />
-        <input className="team-input" style={{ marginTop: 0, flex: 2, minWidth: 160 }}
-          value={friendAddr} placeholder="好友地址（可选，如 192.168.1.8）"
-          onChange={(e) => setFriendAddr(e.target.value)}
+          onChange={(e) => setFriendName(e.target.value)}
           onKeyDown={(e) => {
             if (e.key === 'Enter' && !e.nativeEvent.isComposing) addFriend();
           }} />
         <button className="btn-line" disabled={!friendName.trim()}
           onClick={addFriend}>添加好友</button>
-        <button className="btn-line" disabled={!friendAddr.trim() || !s.team}
-          title="检索不到好友时，填对方 IP:端口直接发邀请（不依赖局域网搜索）"
-          onClick={() => void manualInviteByAddress()}>按地址直邀进房</button>
       </div>
+      <details className="team-advanced">
+        <summary>高级：按地址添加 / 直邀（附近检索不到时）</summary>
+        <div style={{ display: 'flex', gap: 8, marginTop: 8, flexWrap: 'wrap' }}>
+          <input className="team-input" style={{ marginTop: 0, flex: 2, minWidth: 160 }}
+            value={friendAddr} placeholder="好友局域网地址"
+            aria-label="好友局域网地址（高级）"
+            onChange={(e) => setFriendAddr(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && !e.nativeEvent.isComposing) addFriend();
+            }} />
+          <button className="btn-line" disabled={!friendAddr.trim() || !s.team}
+            title="检索不到好友时，填对方地址直接发邀请（不依赖局域网搜索）"
+            onClick={() => void manualInviteByAddress()}>按地址直邀进房</button>
+        </div>
+      </details>
     </div>
   );
 
   // ---- 队长添加队员抽屉：附近 / 历史 / 好友三组，搜索过滤，
   // 在线绿灰点实时（peers 5 秒轮询 + 好友探活 + 资料心跳
-  // 已在房成员不重复邀）。有地址直接邀请，无地址复制邀请。
+  // 已在房成员不重复邀）。在线直接邀请，离线复制邀请。
   const drawerQ = drawerQuery.trim().toLowerCase();
   const drawerMatch = (...fields: string[]) => !drawerQ
     || fields.some((f) => f.toLowerCase().includes(drawerQ));
@@ -4707,19 +4592,19 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
           <div className="team-add-main">
             <input className="team-input team-drawer-search" autoFocus
               value={drawerQuery}
-              placeholder={addTab === 'friends' ? '搜索好友名字 / 地址'
+              placeholder={addTab === 'friends' ? '搜索好友名字'
                 : addTab === 'history' ? '搜索历史队员名字'
-                : '搜索附近名字 / 地址'}
+                : '搜索附近名字'}
               onChange={(e) => setDrawerQuery(e.target.value)} />
             {addTab === 'friends' && (<>
               {friends.filter((f) => drawerMatch(
-                f.name, remarks[f.memberId] ?? '', f.address)).map((f) => {
+                f.name, remarks[f.memberId] ?? '')).map((f) => {
                 const online = isFriendOnline(
                   f, peerRefs(), friendOnline[f.id], nowTick);
                 return drawerRow({
                   key: `friend-${f.id}`,
                   name: f.name, remark: remarks[f.memberId],
-                  sub: f.address || '没填地址（邀请靠复制发送）',
+                  sub: online ? '可直接邀请进房' : '上线后可邀请',
                   online,
                   onlineLabel: online ? '在线' : '离线',
                   inviteLabel: '直接邀请',
@@ -4789,8 +4674,7 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
             </>)}
             {addTab === 'nearby' && (<>
               {peers.filter((peer) => !isSelfPeer(peer)
-                && drawerMatch(peer.name, remarks[peer.id] ?? '',
-                  peer.address)).map((peer) => {
+                && drawerMatch(peer.name, remarks[peer.id] ?? '')).map((peer) => {
                 const online = isPeerFresh(
                   { id: peer.id, url: '', lastSeen: peer.lastSeen }, nowTick);
                 const existing = friendOfPeer(peer);
@@ -4799,8 +4683,7 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
                 return drawerRow({
                   key: `peer-${peer.id || peerUrl(peer)}`,
                   name: peer.name, remark: remarks[peer.id],
-                  sub: `${peer.address}${peer.port ? `:${peer.port}` : ''}`
-                    + `${existing ? ' · 已是好友' : pending ? ' · 申请待同意' : ''}`
+                  sub: `同一 WiFi 附近${existing ? ' · 已是好友' : pending ? ' · 申请待同意' : ''}`
                     + `${peer.roomHash ? ' · 已开房' : ''}`,
                   online,
                   onlineLabel: online ? '在线（附近发现）' : '离线（发现信息过期）',
@@ -4923,7 +4806,7 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
           <button role="menuitem" className="danger" onClick={() => {
             setCtxMenu(null);
             void roomAction('kick', { memberId: ctxTarget },
-              `已把 ${nameOf(ctxTarget)} 移出房间，想让他回来在席位下方点解除移出或重新邀请他`);
+              `已把 ${nameOf(ctxTarget)} 移出房间，他凭房间码可重新加入`);
           }}>移出房间</button>
         )}
       </div>
@@ -5211,8 +5094,7 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
                 </div>
                 <div style={{ flex: 1, minWidth: 0 }}>
                   <b>{f.name}{unread > 0 ? ` · ${unread} 条未读` : ''}</b>
-                  <small>{online ? '在线' : '离线'} · {f.address
-                    || '没填地址（邀请靠复制发送）'}</small>
+                  <small>{online ? '在线，可直接邀请' : '离线，上线后可邀请'}</small>
                 </div>
                 {f.memberId && (
                   <button className="chip-btn"
@@ -5610,7 +5492,7 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
   // 超级智能体面板（进房申请全部模型）：按队友列出其
   // profile 上报的全部模型，默认全选一键申请全部（可逐
   // 模型取消勾选只申请子集）；同意后每模型一路可勾选
-  // 并行、单模型撤销或整队友撤销。不用 IP 添加/先加好友，
+  // 并行、单模型撤销或整队友撤销。不用填地址/先加好友，
   // 只要在同一房间就能申请，申请经房间事件送达。
   const superOthers = [CAPTAIN_ID, ...rosterMembers]
     .filter((id) => id !== myId);
@@ -5640,7 +5522,7 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
         <b>组成超级智能体 · {superPanel.sessionTitle}</b>
         <p className="mp-intro">
           队友只要进入房间，他的全部模型就在下面列出，不用
-          IP 添加、不用先加好友：默认全选，一键申请全部
+          填地址、不用先加好友：默认全选，一键申请全部
           （也可取消勾选只申请子集），对方弹窗同意后每模型
           一路、勾选谁发送时就用谁并行解题，经他电脑中转、
           密钥不出他电脑。难度路由：简单题只跑首路、未命中
@@ -5850,6 +5732,17 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
     </div>, document.body);
 
   const overlays = <>{alertsBlock}{addDrawer}{friendPanel}{ctxMenuBlock}{remarkBlock}{skillBlock}{modelBlock}{superBlock}</>;
+  // 房内直达超级申请：作用到当前对话（无当前对话取最近
+  // 一条；一条都没有明说先建对话，不假开空面板）
+  const openSuperFromRoom = () => {
+    const cur = s.sessions.find((x) => x.id === s.activeId)
+      ?? s.sessions.find((x) => !x.archived);
+    if (!cur) {
+      s.showNotice('先新建一个对话，再从房间里申请队友全部模型组成超级智能体');
+      return;
+    }
+    setSuperPanel({ sessionId: cur.id, sessionTitle: cur.title });
+  };
 
 
   if (offline) {
@@ -6411,10 +6304,40 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
           );
         })()}
         {teamView === 'home' && (<>
-        <section className="team-mod team-mod-seats">
+        <section className="team-mod team-mod-seats team-room-home"
+          aria-label="游戏房间">
           <div className="team-seats-head">
-            <h2 className="team-mod-t">房间席位（{memberIds.length + 1}/{MAX_TEAM_SLOTS} 五排）
+            <h2 className="team-mod-t">游戏房间 · 席位（{memberIds.length + 1}/{MAX_TEAM_SLOTS} 五排）
             {allReady ? ' · 全员已准备，可以开始分派' : ''}</h2>
+            <span className="team-board-sub">
+              房主 {nameOf(CAPTAIN_ID)} · 房间码 {team.code}
+              {' · '}准备 {readyCount}/{memberIds.length + 1}</span>
+          </div>
+          <div className="team-room-actions" role="group"
+            aria-label="房间快捷操作">
+            <button className="chip-btn" onClick={() => {
+              if (team.role === 'captain') {
+                setAddDrawerOpen(true);
+                void loadDiscover();
+              } else {
+                void copyText(inviteText()).then((ok) => s.showNotice(
+                  ok ? '邀请已复制，发给好友凭房间码进房'
+                    : `房间码 ${team.code}`));
+              }
+            }}>邀请好友</button>
+            <button className="chip-btn"
+              onClick={() => setTeamDrawer(
+                team.role === 'captain' ? 'assign' : 'tasks')}>
+              {team.role === 'captain' ? '分配子对话' : '团队任务'}</button>
+            <button className="chip-btn" onClick={openSuperFromRoom}>
+              超级申请 · 全模型</button>
+            <button className="chip-btn" onClick={() => {
+              setTeamView('god'); setTeamDrawer(null);
+            }}>镜像 / 接管</button>
+            <button className="chip-btn"
+              onClick={() => setTeamDrawer('chat')}>队聊</button>
+            <button className="chip-btn"
+              onClick={() => setTeamDrawer('friends')}>好友</button>
           </div>
         <div className="team-slots">
           {slots.map((id, i) => id === null ? (
@@ -6445,7 +6368,7 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
               key={id}>
               <span className="team-seat-no">P{i + 1}</span>
               {id === CAPTAIN_ID && (
-                <span className="team-badge host ic-inline">{IconStar} 队长</span>
+                <span className="team-badge host ic-inline">{IconStar} 房主 · 队长</span>
               )}
               <div className="ava team-ctx-ava" title="右击更多操作"
                 onContextMenu={(e) => openCtxMenu(e, id)}>
@@ -6470,43 +6393,12 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
               {team.role === 'captain' && id !== CAPTAIN_ID && (
                 <button className="chip-btn" onClick={() => void roomAction(
                   'kick', { memberId: id },
-                  `已把 ${nameOf(id)} 移出房间，想让他回来在席位下方点解除移出或重新邀请他`)}>
+                  `已把 ${nameOf(id)} 移出房间，他凭房间码可重新加入`)}>
                   移出</button>
               )}
             </div>
           ))}
         </div>
-        {team.role === 'captain'
-          && [...new Set([...bannedIds, ...collab.banned])]
-            .filter((id) => !memberIds.includes(id)).length > 0 && (
-          <div style={{ marginTop: 8 }}>
-            <p className="mp-intro">
-              已移出名单（解除后对方凭邀请码可重新加入）：
-            </p>
-            {[...new Set([...bannedIds, ...collab.banned])]
-              .filter((id) => !memberIds.includes(id))
-              .map((id) => (
-                <div key={id} style={{
-                  display: 'flex', gap: 8, alignItems: 'center',
-                  marginTop: 4,
-                }}>
-                  <span style={{ flex: 1, minWidth: 0 }}>
-                    {nameOf(id)}
-                  </span>
-                  <button className="chip-btn" onClick={() => {
-                    // 成功才摘名单：乐观先摘时 push 失败名单消失、
-                    // 黑名单还在，队友重进被误封且无入口再解
-                    void roomAction('unban', { memberId: id },
-                      `已解除移出 ${nameOf(id)}，对方凭邀请码可重新加入`)
-                      .then((ok) => {
-                        if (ok) setBannedIds(
-                          (prev) => prev.filter((x) => x !== id));
-                      });
-                  }}>解除移出</button>
-                </div>
-              ))}
-          </div>
-        )}
         <div className="team-ready-progress" aria-hidden="true">
           <i style={{ width: `${Math.round(
             readyCount / Math.max(1, memberIds.length + 1) * 100)}%` }} />
@@ -6770,8 +6662,8 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
           <h2 className="team-mod-t">房间</h2>
         <p className="mp-intro">
           {team.role === 'captain'
-            ? '你是队长（权威节点）：拆分主对话分派给队员，聊天与状态实时同步。'
-            : `你是成员，队长机 ${team.captainUrl}。任务、聊天与队长镜像实时同步。`}
+            ? '你是房主（队长）：拆分主对话分派给队员，聊天与状态实时同步。'
+            : '你是队员：任务、聊天与队长镜像实时同步。'}
           {' '}{syncLive ? '● 实时同步中' : '○ 同步重连中…'}
         </p>
         {team.role !== 'captain' && !syncLive && syncFailStreak >= 3 && (
@@ -6791,7 +6683,7 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
             版本不一致：队长机 v{captainVersion.replace(/^v/i, '')}，
             本机 v{s.healthVersion.replace(/^v/i, '') || '未知'}。
             比赛前全队更新到同一版；旧版按房间码查找、聊天附件
-            等新功能可能对不上，手动填地址加入不受影响。
+            等新功能可能对不上，凭房间码进房不受影响。
           </p>
         )}
         <div className="invite-code">
@@ -6828,12 +6720,11 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
           <p className="mp-intro">改码后队员自动迁移不用重新加入，
             旧码 10 分钟内仍可达；之后新邀请用新码。</p>
         )}
-        {team.role === 'captain' && (
-          <LanAddressBlock
-            lan={lan} code={team.code}
-            onRefresh={() => void loadLan()} showNotice={s.showNotice}
-          />
-        )}
+        <p className="mp-intro">
+          邀请好友：同一 WiFi 下把房间码发给他，他在加入页
+          只填房间码就能找到房间；或在席位空位点加号，
+          从好友 / 附近列表直接邀请。
+        </p>
         {collab.pendingTransfer && team.role === 'captain' && (
           <p className="mp-intro" style={{ marginTop: 12 }}>
             已请 {nameOf(collab.pendingTransfer.toMemberId)}
@@ -6946,7 +6837,7 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
               {' · '}{{ join: '进房', chat: '聊天', task: '分派任务',
                 subtask: '建子任务', 'task-status': '更新任务状态',
                 ready: '准备状态', dissolve: '解散房间', reopen: '重新开房',
-                takeover: '接管任务', reassign: '改派任务', kick: '移出队员', unban: '解除移出', announce: '发公告',
+                takeover: '接管任务', reassign: '改派任务', kick: '移出队员', announce: '发公告',
                 snapshot: '发布镜像', 'member-snapshot': '发布工作区',
                 profile: '更新资料/模型', transfer: '转让队长',
                 'room-code': '改房间码', 'skill-scope': '设置 Skill 作用域',
@@ -7002,24 +6893,42 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
       {pageHead}
       {overlays}
       {invitesBlock}
-      <div className="team-stats lobby" aria-label="组队说明">
-        <div className="team-stat"><b>五排</b><span>队长 + 4 名队员</span></div>
-        <div className="team-stat"><b>房间码</b><span>只填房间码也能找房进房</span></div>
-        <div className="team-stat"><b>各用模型</b><span>每人自己的模型与密钥</span></div>
-        <div className="team-stat"><b>局域网</b><span>队长机权威同步</span></div>
-      </div>
+      <section className="team-mod team-lobby" aria-label="组队大厅">
+        <div className="team-lobby-head">
+          <h2 className="team-mod-t">组队大厅</h2>
+          <span className="team-board-sub">
+            开房拿房间码 → 邀请好友 / 附近检索加入 →
+            全员准备 → 房主分配子对话</span>
+        </div>
+        <div className="team-lobby-seats" aria-label="五排席位预览">
+          {Array.from({ length: MAX_TEAM_SLOTS }, (_, i) => (
+            <div className="team-lobby-seat" key={i}>
+              <span className="team-seat-no">P{i + 1}</span>
+              <span className="ava guest">{i === 0 ? '主' : '+'}</span>
+              <b>{i === 0 ? '房主' : '空位'}</b>
+              <small>{i === 0 ? '开房后你坐这里' : '等待好友加入'}</small>
+            </div>
+          ))}
+        </div>
+        <div className="team-lobby-steps" aria-label="组队流程">
+          <span><b>1 开房 / 进房</b>只填房间码，局域网自动找房</span>
+          <span><b>2 邀请好友</b>好友上线直接邀，附近自动检索</span>
+          <span><b>3 准备</b>五席位点准备，房主看全员状态</span>
+          <span><b>4 协同</b>分配子对话 · 超级申请全模型 · 镜像接管 · 队聊</span>
+        </div>
+      </section>
       <div className="team-grid team-grid-lobby">
         <section className="team-mod">
           <h2 className="team-mod-t">开房 / 进房</h2>
           <p className="mp-intro">
-            游戏房间式组队：队长开房拿房间码，好友凭房间码进房（五排），
-            各用各的模型，队长把子对话分给队友，队友只能控制自己的任务。
+            房主开房拿房间码，好友凭房间码进房（五排），
+            各用各的模型，房主把子对话分给队友，队友只能控制自己的任务。
           </p>
       <div className="team-tabs">
         <button
           className={tab === 'create' ? 'on' : ''} disabled={busy}
           onClick={() => { setTab('create'); setError(null); }}
-        >创建房间（我是队长）</button>
+        >创建房间（我是房主）</button>
         <button
           className={tab === 'join' ? 'on' : ''} disabled={busy}
           onClick={() => { setTab('join'); setError(null); }}
@@ -7028,10 +6937,9 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
       {tab === 'create' ? (
         <>
           <p className="mp-intro">
-            在本机建房并发布工作区镜像。房间码可自定义（4-12 位
+            在本机开房并发布工作区镜像。房间码可自定义（4-12 位
             字母、数字或连字符，如 TEAM-01），不填随机生成；
-            成员和你连同一个 WiFi，只填房间码就能找到房间加入，
-            也可以填你的局域网地址（下面检测到的这个）+房间码。
+            好友和你连同一个 WiFi，只填房间码就能找到房间加入。
           </p>
           <div className="mp-field">
             <label>自定义房间码（可选）</label>
@@ -7048,10 +6956,6 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
               }}
             />
           </div>
-          <LanAddressBlock
-            lan={lan}
-            onRefresh={() => void loadLan()} showNotice={s.showNotice}
-          />
           {error && <div className="form-err" role="alert">{error}</div>}
           <button
             className="btn primary" style={{ width: '100%' }} disabled={busy}
@@ -7082,27 +6986,27 @@ export default function TeamPanel({ page = false }: { page?: boolean }) {
             className="btn primary" style={{ width: '100%' }} disabled={busy}
             onClick={() => void run(findAndJoin, '查找房间中…')}
           >{busy ? busyLabel : '查找并加入'}</button>
+          <details className="team-advanced">
+            <summary>高级：手动地址加入（查找不到时）</summary>
+            <div className="mp-field">
+              <label>队长机地址（高级）</label>
+              <input
+                value={captainUrl} placeholder="队长机局域网地址"
+                aria-label="队长机地址（高级）"
+                onChange={(e) => setCaptainUrl(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && !e.nativeEvent.isComposing) void join();
+                }}
+              />
+            </div>
+            <button
+              className="btn-line" style={{ width: '100%' }} disabled={busy}
+              onClick={() => void join()}
+            >{busy ? busyLabel : '手动地址加入'}</button>
+          </details>
           <p className="mp-intro" style={{ marginTop: 8 }}>
-            查找不到（不在同一 WiFi / 队长还没开房）时，
-            手动填队长机地址+房间码加入：
-          </p>
-          <div className="mp-field">
-            <label>队长机地址（手动）</label>
-            <input
-              value={captainUrl} placeholder="http://192.168.1.5:17890"
-              onChange={(e) => setCaptainUrl(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' && !e.nativeEvent.isComposing) void join();
-              }}
-            />
-          </div>
-          <button
-            className="btn-line" style={{ width: '100%' }} disabled={busy}
-            onClick={() => void join()}
-          >{busy ? busyLabel : '手动地址加入'}</button>
-          <p className="mp-intro" style={{ marginTop: 8 }}>
-            队长换了 IP 时令牌会自动轮换，不用换标识。
-            一直提示令牌不对（可能被移出/旧标识被占用）时：
+            队长换了网络时令牌会自动轮换，不用换标识。
+            一直提示令牌不对（旧标识被占用）时：
           </p>
           <button className="btn-line" disabled={busy}
             onClick={resetMemberId}>

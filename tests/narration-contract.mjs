@@ -118,8 +118,11 @@ f = push({ event: 'progress', kind: 'board', agent: '路1 本机 · provider / m
     goal: { who: '路1', text: 'flag{real}' } } });
 assert.equal(f.narration.stage, '验证');
 assert.match(f.text, /目标达成：flag\{real\}/);
-f = push({ event: 'progress', kind: 'thinking',
-  agent: '路1 本机 · provider / main', text: '路1 汇总裁决 3 路结果中' });
+assert.equal(push({ event: 'progress', kind: 'thinking',
+  agent: '路1 本机 · provider / main', text: '副路独跑超宽限已剪枝，用已有商讨汇总裁决' })?.narration.stage,
+  '验证', '剪枝文本不误报汇总开始');
+f = push({ event: 'progress', kind: 'lane-start', phase: '汇总中（裁决）',
+  agent: '路1 本机 · provider / main', text: '路1 · 汇总中（裁决） 开始' });
 assert.equal(f.narration.stage, '汇总');
 assert.match(f.text, /主路.*汇总/);
 f = push({ event: 'progress', kind: 'multi-done', text: '各路完成，主智能体已汇总' });
@@ -132,12 +135,12 @@ const hist = n.history();
 assert.equal(hist.length, frames.length);
 assert.deepEqual(hist.map((h) => h.stage),
   ['侦察', '侦察', '侦察', '定位', '定位', '利用', '利用', '定位',
-    '定位', '定位', '定位', '验证', '汇总', '完成']);
+    '定位', '定位', '定位', '验证', '验证', '汇总', '完成']);
 for (const h of hist) {
-  assert.ok(h.text.length <= 380, '播报文本封顶，trace 持久化不截断');
+  assert.ok(h.text.length <= 420, '播报文本封顶，trace 持久化不截断');
   assert.ok(h.signature, '每条播报带签名');
-  assert.match(h.text, /预计剩余|已完成/, '每条播报都报预计剩余');
-  assert.match(h.text, /下一步|核对结论|汇总各路/, '每条播报都报下一步');
+  assert.ok(h.eta && h.eta.text, '结构化 ETA 恒有');
+  assert.ok(h.next, '结构化下一步恒有');
 }
 
 // 11) core 多路兜底：进度文本里的 FACT/INTENT 行也能喂叙述

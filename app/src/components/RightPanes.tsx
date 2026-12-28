@@ -3,6 +3,10 @@
 // 轨迹 = 只记关键节点（突破/TAG/高分沉淀）+子对话，
 // 普通消息与低优先级节点过滤不列。
 import { useActiveSession, useAppStore } from '../store/useAppStore';
+import { useShallow } from 'zustand/shallow';
+import type { Session } from '../lib/types';
+
+const EMPTY_SESSIONS: Session[] = [];
 import { IconChain } from './icons';
 import { DeliverableCard, useDeliverables } from './Deliverables';
 import { canonicalPathKey } from '../lib/deliverables';
@@ -18,12 +22,16 @@ const fmtTime = (t?: number) => (t
 export function FilesPane({ onMentionFile }: {
   onMentionFile?: (relPath: string) => void;
 }) {
-  const s = useAppStore();
+  // 选择器订阅（0.7.1）：hidden 保活时整 store 订阅让每次
+  // 新建对话都重跑本页；只订页签与工作区路径
+  const s = useAppStore(useShallow((st) => ({
+    rightTab: st.rightTab, workspace: st.health?.workspace ?? '',
+  })));
   const session = useActiveSession();
   // 右栏文件页 hidden 保活时不跑提取扫描（0.4.19），
   // 切到文件页签再跑（逐消息缓存命中，秒回）。
   const files = useDeliverables(s.rightTab === 'files');
-  const workPath = session?.workPath || s.health?.workspace || '';
+  const workPath = session?.workPath || s.workspace || '';
   if (!session) {
     return (
       <div className="empty"><div className="ring-lg" />
@@ -87,7 +95,14 @@ const nodePriority = (n: { kind: string; score: number }): 'P0' | 'P1' =>
   (n.kind.includes('突破') || n.score >= 80) ? 'P0' : 'P1';
 
 export function TrajectoryPane() {
-  const s = useAppStore();
+  // 只在轨迹页签可见时订 sessions：hidden 保活时不重跑
+  // 子树扫描（旧版整 store 订阅+O(n²) 父链查找，新建对话
+  // 也跟着卡）；切到轨迹页签 rightTab 变化即补订真值
+  const s = useAppStore(useShallow((st) => ({
+    sessions: st.rightTab === 'trajectory' ? st.sessions : EMPTY_SESSIONS,
+    selectSession: st.selectSession, selectNode: st.selectNode,
+    setConsoleOpen: st.setConsoleOpen,
+  })));
   const session = useActiveSession();
   if (!session) {
     return (

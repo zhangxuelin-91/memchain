@@ -4,6 +4,10 @@
 // 正在做什么、已产出什么事实、下一步打算、卡在哪、预计剩余
 // （阶段/轮次估算，标注估算）。模型自述摘要有则用（调用方从
 // 已有产出里摘一句传入，不额外调模型），无则模板兜底。
+// 0.7.1 去模板化：播报正文只报增量真实内容（哪路验证哪个
+// 假设/刚拿到什么证据/工具真实输出要点/下一步为什么），不再
+// 每帧复读阶段+各路状态+事实数+ETA 全套模板；相同/近似
+// 事件（数字不同也算近似，如剪枝连发）全局只报一次。
 // 签名门控：播报内容签名不变不重复发（心跳只涨秒数不刷屏、
 // 界面不闪烁）；历史播报只追加，时间线可回看。
 // 文献依据（忆链文献优化报告-20261227）：§3 ReAct 工具锚定
@@ -111,6 +115,9 @@ export function normalizeEvent(ev) {
   const agent = String(ev.agent || '');
   if (kind === 'board' && ev.board) return { type: 'board', agent, board: ev.board, text };
   if (kind === 'claim') return { type: 'claim', agent, intent: ev.intent || text };
+  if (kind === 'lane-rate') return { type: 'lane-rate', agent,
+    tokens: Number(ev.tokens) || 0, phase: ev.phase || '',
+    aggTokens: Number(ev.aggTokens) || 0, text };
   if (kind === 'lane-start') return { type: 'lane-start', agent, phase: ev.phase || text, text };
   if (kind === 'lane-done') return { type: 'lane-done', agent, text, summary: ev.summary || '' };
   if (kind === 'lane-failed') return { type: 'lane-failed', agent, text };
@@ -121,7 +128,14 @@ export function normalizeEvent(ev) {
     const m = text.match(/(?:调用工具|工具完成|工具出错)\s*([^\s·]*)\s*(?:·\s*(.*))?$/);
     return { type: kind, agent, name: m?.[1] || '', detail: m?.[2] || text, text };
   }
-  if (/汇总|裁决/.test(text) && kind === 'thinking')
+  // 剪枝单独归类：monitor 连发同文时叙述层全局只报一次
+  // （0.7.0 剪枝 26 次重复 25 次，含「汇总裁决」还被误判
+  // summary-start，汇总模板又复读 8+5 次）
+  if (/剪枝|长尾放弃/.test(text) && kind !== 'board')
+    return { type: 'prune', agent, text };
+  // 汇总开始只认明确信号：lane-start 汇总阶段或「开始汇总」
+  // 明文；规划/剪枝/计量带「汇总/裁决」字样不算
+  if (kind === 'thinking' && /开始汇总|开始裁决/.test(text))
     return { type: 'summary-start', agent, text };
   // 进度文本里带黑板协议行（core 多路路径无结构化 board 帧时兜底解析）
   const facts = [...text.matchAll(/(?:FACT:|事实[:：])\s*([^\n|]+)/g)]
@@ -156,6 +170,11 @@ export function createNarrator(opts = {}) {
   const seenFactKeys = new Set();   // 事实近重复去重（归一化）
   let lastHeadline = '';            // 同 headline 连发去重
   let lastHeadlineAt = 0;
+  const seenHeadlineKeys = new Set(); // 近似 headline 全局去重（数字归一）
+  const seenPruneKeys = new Set();    // 剪枝只报一次
+  let lastEmitted = null;  // 上一帧增量基线
+  let totalTokens = 0;     // lane-rate 累计（与速率表同源）
+  let tokensAtEmit = 0;
   const seenEliminated = new Set(); // 同上（淘汰只报一次）
   const aliveIntents = []; // {id?, text, claimedBy}
   const eliminatedList = []; // 排除死路=进展关键点（外层可见）
@@ -164,15 +183,24 @@ export function createNarrator(opts = {}) {
   let lastSig = '';
   const lanes = new Map(); // label -> {label, role, state, doing, since}
   const laneOrder = [];
+  // 路名别名归一：初始路表「路1 模型名」，core 事件用
+  // 「主智能体/副智能体 N」，不归一面板双份路、播报翻倍
+  const resolveLabel = (label) => {
+    const t = String(label || '');
+    if (/^主智能体/.test(t) && laneOrder.length) return laneOrder[0];
+    const m = t.match(/^副智能体\s*(\d+)/);
+    if (m && laneOrder[Number(m[1])]) return laneOrder[Number(m[1])];
+    return t;
+  };
   const ensureLane = (label) => {
-    const key = label || '主路';
+    const key = resolveLabel(label) || '主路';
     if (!lanes.has(key)) {
       const role = laneRoleOf(key, laneOrder.length);
       lanes.set(key, {
         label: key, role,
         state: role === '主路' ? '规划中' : '待命',
         doing: role === '主路' ? '正在看题面、拆方向' : '等主路分方向',
-        since: now(),
+        since: now(), tokens: 0,
       });
       laneOrder.push(key);
     }
@@ -207,9 +235,9 @@ export function createNarrator(opts = {}) {
     if (doneAll || goalText) { nextStep = goalText ? '核对结论和证据，然后交付' : '汇总各路结果后交付'; return; }
     if (summarizing) { nextStep = '主路汇总裁决各路结果，冲突以证据为准'; return; }
     const open = aliveIntents.find(i => !i.claimedBy);
-    if (open) { nextStep = `下一步打算推进方向「${clip(open.text, 42)}」`; return; }
+    if (open) { nextStep = `下一步打算推进方向「${clip(open.text, 42)}」，因为它还没人认领、且能区分当前假设成败`; return; }
     if (aliveIntents.length)
-      { nextStep = '等各路把认领的方向跑出事实，主路再读全图定下一步'; return; }
+      { nextStep = '等各路把认领的方向跑出带证据事实，主路周期纠偏读全图判跑偏、再定下一步（不干等）'; return; }
     if (facts.length)
       { nextStep = '主路读黑板全图，基于已有事实提新的探索方向'; return; }
     nextStep = '先摸清题面和附件里有什么，再定方向';
@@ -231,17 +259,36 @@ export function createNarrator(opts = {}) {
       && !['执行中', '失败'].includes(main.state))
       main.state = summarizing ? '汇总'
         : facts.length && aliveIntents.some(i => i.claimedBy) ? '等事实' : '规划中';
-    const factText = facts.length
-      ? `已确认 ${facts.length} 条事实，最新：${clip(facts[facts.length - 1].text, 60)}`
-      : '还没有确认的事实';
-    const laneText = laneList.map(l =>
-      `${l.role}（${clip(l.label, 26)}）${l.state}：${clip(l.doing, 46)}`).join('；');
     const kp = deriveKeypoints({ facts, eliminated: eliminatedList,
       goal: goalText ? { text: goalText } : null, stageIdx });
-    const text = clip(
-      `【${STAGES[stageIdx]}阶段·第${round}轮】${kp.breakthrough && headline !== kp.headline ? `${kp.headline}。` : ''}${headline ? `${headline}。` : ''}`
-      + `${laneText}。${factText}。${nextStep.startsWith('下一步') ? nextStep : `下一步：${nextStep}`}。`
-      + `${stuck ? `卡点：${clip(stuck, 60)}。` : ''}${e.text}。`, 380);
+    // 增量正文（0.7.1 去模板）：只写本帧新发生的真实内容；
+    // 结构化字段仍全量给面板，正文不每帧复读全套模板
+    const prev = lastEmitted;
+    const changedLanes = laneList.filter(l =>
+      !prev || prev.lanes.get(l.label) !== `${l.state}|${l.doing}`);
+    const parts = [`【${STAGES[stageIdx]}阶段·第${round}轮】`];
+    if (kp.breakthrough && !headline.includes(kp.headline)
+      && (!prev || prev.breakthrough !== kp.headline))
+      parts.push(`${kp.headline}。`);
+    if (headline) parts.push(`${headline}。`);
+    const laneShow = prev ? changedLanes : laneList;
+    if (laneShow.length && !(headline && laneShow.length === 1
+      && headline.includes(laneShow[0].doing.slice(0, 12))))
+      parts.push(laneShow.map(l =>
+        `${l.role}（${clip(l.label, 26)}）${l.state}：${clip(l.doing, 60)}`)
+        .join('；') + '。');
+    if (!prev || prev.factCount !== facts.length)
+      parts.push(facts.length
+        ? `已确认 ${facts.length} 条事实，最新：${clip(facts[facts.length - 1].text, 70)}${facts[facts.length - 1].evidence ? `（证据：${clip(facts[facts.length - 1].evidence, 40)}）` : '（缺证据）'}。`
+        : '还没有确认的事实。');
+    if (totalTokens > 0 && totalTokens - tokensAtEmit >= 2000)
+      parts.push(`各路累计输出约 ${totalTokens} token。`);
+    if (!prev || prev.next !== nextStep)
+      parts.push(`${nextStep.startsWith('下一步') ? nextStep : `下一步：${nextStep}`}。`);
+    if (stuck && (!prev || prev.stuck !== stuck))
+      parts.push(`卡点：${clip(stuck, 70)}。`);
+    if (!prev || prev.stageIdx !== stageIdx) parts.push(`${e.text}。`);
+    const text = clip(parts.join(''), 420);
     return {
       stage: STAGES[stageIdx], stageIdx, round, headline: headline || '',
       lanes: laneList, facts: facts.slice(-5), factCount: facts.length,
@@ -250,6 +297,7 @@ export function createNarrator(opts = {}) {
       keypoints: kp.keypoints, breakthrough: kp.breakthrough,
       subgoals: kp.subgoals, progressPct: kp.progressPct,
       kpHeadline: kp.headline,
+      totalTokens,
       confidence: narrationConfidence({ facts: facts.map((f, i) => ({
         id: i + 1, text: f.text, evidence: f.evidence })) }),
       elapsedMs: now() - startedAt, at: now(), text,
@@ -269,7 +317,17 @@ export function createNarrator(opts = {}) {
     // 抖动只改细节）不重复刷屏，状态已静默更新进快照
     if (!force && headline && headline === lastHeadline
       && now() - lastHeadlineAt < 30000) return null;
+    // 近似 headline 全局去重：数字不同也算同一条，整场只报一次
+    const hKey = headline ? headline.toLowerCase()
+      .replace(/\d+(\.\d+)?/g, '#')
+      .replace(/[\s，。；：、,.!?！？|｜\-—_（）()【】\[\]]+/g, '') : '';
+    if (!force && hKey && seenHeadlineKeys.has(hKey)) return null;
+    if (hKey) seenHeadlineKeys.add(hKey);
     lastSig = sig;
+    lastEmitted = { stageIdx, factCount: facts.length, next: nextStep,
+      stuck, breakthrough: snap.kpHeadline || '',
+      lanes: new Map(snap.lanes.map(l => [l.label, `${l.state}|${l.doing}`])) };
+    tokensAtEmit = totalTokens;
     if (headline) { lastHeadline = headline; lastHeadlineAt = now(); }
     snap.signature = sig;
     history.push(snap);
@@ -289,6 +347,15 @@ export function createNarrator(opts = {}) {
         headline = '开始解题，各路并行推进'; force = true; break;
       case 'lane-start': {
         const l = ensureLane(ev.agent);
+        if (/汇总|裁决/.test(ev.phase || '') && !/商讨|等事实/.test(ev.phase || '')) {
+          if (summarizing) return null;
+          summarizing = true; bumpStage('汇总');
+          l.state = '汇总'; l.doing = '汇总各路结果、按证据裁决冲突（采纳/否决给理由）';
+          headline = facts.length
+            ? `主路开始汇总裁决：基于已确认 ${facts.length} 条事实核对各路结论`
+            : '主路开始汇总裁决：核对各路结论与已有证据';
+          progress(); break;
+        }
         l.state = '执行中'; l.since = now();
         l.doing = /bootstrap/.test(ev.phase || '')
           ? '先尝试直解，同时把关键事实写上黑板'
@@ -298,7 +365,11 @@ export function createNarrator(opts = {}) {
               ? `推进认领的方向（${clip(ev.phase, 20)}）`
               : '独立探索一条假设、找能区分成败的证据';
         if (/reason|重规划/.test(ev.phase || '')) round += 1;
-        headline = `${l.role}开跑`; progress(); break;
+        const phaseHint = clip(String(ev.phase || '')
+          .replace(/^.*?·\s*/, '').replace(/^路\d+\s*开始\s*/, '')
+          .replace(/开始（.*$/, '').trim(), 28);
+        headline = `${l.role}执行中${phaseHint ? `（${phaseHint}）` : ''}：${l.doing}`;
+        progress(); break;
       }
       case 'claim': {
         const l = ensureLane(ev.agent);
@@ -318,15 +389,25 @@ export function createNarrator(opts = {}) {
         // 模型自述摘要有则用，无则工具模板兜底（不额外烧 token）
         l.doing = ev.summary ? clip(ev.summary, 60) : humanizeTool(ev.name, ev.detail);
         scanStage(`${ev.name} ${ev.detail}`);
-        headline = `${l.role}${l.doing}`; progress(); break;
+        const argHint = clip(String(ev.detail || '')
+          .replace(/^[^·]*·\s*/, ''), 44);
+        headline = `${l.role}${l.doing}${argHint && !l.doing.includes(argHint.slice(0, 10)) ? `（${argHint}）` : ''}`;
+        progress(); break;
       }
       case 'tool-done': {
         const l = ensureLane(ev.agent);
         for (const k of [...seenToolErrors])
           if (k.startsWith(`${ev.agent}|`)) seenToolErrors.delete(k);
-        l.doing = '刚拿到工具结果，正在判断说明了什么';
+        const outHint = clip(String(ev.detail || '')
+          .replace(/^[^·]*·\s*/, ''), 64);
+        l.doing = outHint
+          ? `刚拿到工具结果「${outHint}」，正在判断说明了什么`
+          : '刚拿到工具结果（无输出摘要），正在判断说明了什么';
         scanStage(ev.detail);
-        headline = `${l.role}一步实测完成`; progress(); break;
+        headline = outHint
+          ? `${l.role}实测拿到：${outHint}`
+          : `${l.role}一步实测完成（工具无输出摘要）`;
+        progress(); break;
       }
       case 'tool-error': {
         const l = ensureLane(ev.agent);
@@ -395,14 +476,14 @@ export function createNarrator(opts = {}) {
           stuckSince = now();
           // 利用阶段方向被证伪 → 退回定位重找入口（明说，不假装推进）
           if (stageIdx === STAGES.indexOf('利用')) stageIdx = STAGES.indexOf('定位');
-          headline = '一条方向被证据淘汰，换方向继续';
+          headline = `方向「${clip(el.text || '', 36)}」被证据淘汰（${clip(el.reason || '与实测矛盾', 44)}），释放给其他假设`;
         }
         for (const r of b.rejected || []) {
           if (seenRejected.has(r)) continue; // 快照累计列表去重
           seenRejected.add(r);
           stuck = `有产出被黑板拒绝（无引用/无支撑）：${clip(r, 44)}`;
           stuckSince = now();
-          headline = '一条无依据的产出被拦下，不算数';
+          headline = `无依据产出被拦下不算数：${clip(r, 52)}`;
         }
         if (b.goal?.text && clip(b.goal.text, 80) !== goalText) {
           goalText = clip(b.goal.text, 80);
@@ -434,20 +515,54 @@ export function createNarrator(opts = {}) {
             ? `本轮自述：${clip(ev.summary, 56)}`
             : '本轮跑完，产出已回黑板，等下一步安排';
         }
-        headline = `${l.role}本轮完成`; progress(); break;
+        headline = ev.summary
+          ? `${l.role}本轮产出：${clip(ev.summary, 64)}`
+          : `${l.role}本轮完成${ev.text ? `（${clip(ev.text.replace(/^[^·]*·\s*/, ''), 44)}）` : ''}，产出已回黑板`;
+        progress(); break;
       }
       case 'lane-failed': {
         const l = ensureLane(ev.agent);
         l.state = '失败'; l.doing = '这一路失败，其余路继续，不拖全队';
         stuck = `${l.role}失败：${humanizeToolError('', ev.text).text}`;
         stuckSince = now();
-        headline = `${l.role}失败，其余路继续`; break;
+        headline = `${l.role}失败（${clip(humanizeToolError('', ev.text).text, 52)}），其余路继续不拖全队`; break;
       }
       case 'summary-start': {
+        if (summarizing) return null;
         summarizing = true; bumpStage('汇总');
         const l = ensureLane(ev.agent || laneOrder[0]);
-        l.state = '汇总'; l.doing = '汇总各路结果、按证据裁决冲突';
-        headline = '各路结果齐了，主路开始汇总'; progress(); break;
+        l.state = '汇总'; l.doing = '汇总各路结果、按证据裁决冲突（采纳/否决给理由）';
+        headline = facts.length
+          ? `主路开始汇总裁决：基于已确认 ${facts.length} 条事实核对各路结论`
+          : '主路开始汇总裁决：核对各路结论与已有证据';
+        progress(); break;
+      }
+      case 'prune': {
+        const pKey = `${ev.agent}|${String(ev.text || '').toLowerCase()
+          .replace(/\d+/g, '#').replace(/\s+/g, '')}`;
+        if (seenPruneKeys.has(pKey)) return null;
+        seenPruneKeys.add(pKey);
+        headline = clip(ev.text, 90);
+        stuck = clip(ev.text, 70); stuckSince = now();
+        break;
+      }
+      case 'lane-rate': {
+        const l = ensureLane(ev.agent);
+        l.tokens = Math.max(l.tokens || 0, ev.tokens || 0);
+        const sum = [...lanes.values()]
+          .reduce((a, x) => a + (x.tokens || 0), 0);
+        totalTokens = Math.max(totalTokens, sum, ev.aggTokens || 0);
+        if (ev.phase && /汇总|裁决/.test(ev.phase)
+          && !/商讨|等事实/.test(ev.phase) && !summarizing) {
+          summarizing = true; bumpStage('汇总');
+          l.state = '汇总';
+          l.doing = '汇总各路结果、按证据裁决冲突（采纳/否决给理由）';
+          headline = '主路开始汇总裁决：核对各路结论与已有证据';
+          progress(); break;
+        }
+        if (totalTokens - tokensAtEmit < 4000) return null;
+        headline = `各路累计输出约 ${totalTokens} token，仍在推进`;
+        break;
       }
       case 'done': {
         doneAll = true; bumpStage('完成');
@@ -458,6 +573,19 @@ export function createNarrator(opts = {}) {
         force = true; break;
       }
       case 'thinking': {
+        const tText = clip(ev.text || '', 96);
+        if (tText && !/执行中 · 已 \d+s|思索中$/.test(tText)
+          && /纠偏|Observer|换思路|续跑|预算|熔断|计量|规划|降级|压缩|停滞|收敛|认领|新事实|上板|模式纠正|中途事实共享|已验证解/.test(tText)) {
+          headline = tText;
+          if (/纠偏|重规划/.test(tText)) {
+            const l = ensureLane(ev.agent || laneOrder[0]);
+            if (l.role === '主路') {
+              l.state = '执行中';
+              l.doing = '周期纠偏：读黑板/商讨判跑偏、补漏洞与新方向';
+            }
+          }
+          progress(); break;
+        }
         // 心跳/思索：只在长时间无新事实/工具进展时报卡点，
         // 其余签名不变被门控吞掉，不刷屏
         if (ev.summary) {

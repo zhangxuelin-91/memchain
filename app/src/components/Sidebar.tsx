@@ -17,6 +17,7 @@ import {
   type MovePosition,
 } from '../lib/sessionTree';
 import { useAppStore } from '../store/useAppStore';
+import { RUN_MARK_LABEL, type SessionRunMark } from '../lib/runState';
 import {
   IconBot, IconChatBubble, IconChevronD, IconChevronR, IconGear, IconPlugin,
   IconShare, IconStar, IconTeam, IconUser,
@@ -62,6 +63,10 @@ export interface SidebarProps {
   /** 小屏抽屉打开态（≤720px 由 App 顶栏按钮/遮罩控制） */
   drawerOpen?: boolean;
   generatingId?: string | null;
+  /** 全部运行中对话 id（每行动态运行标识，0.7.1） */
+  generatingIds?: string[];
+  /** 每对话上一轮结果：已完成/已停止/等你回答 */
+  runMarks?: Record<string, SessionRunMark>;
   accountEmail?: string | null;
   onAvatarAction?: (action: 'login' | 'settings' | 'feedback' | 'logout') => void;
 }
@@ -111,7 +116,8 @@ export default function Sidebar({
   onNew, onSelect, onMoveSession, onOpenPanel, onOpenSettings,
   onContextMenu, onAltSelect,
   selectedIds = [], onSelectionChange, shareBadgeOf,
-  drawerOpen = false, generatingId = null, accountEmail = null, onAvatarAction,
+  drawerOpen = false, generatingId = null, generatingIds, runMarks = {},
+  accountEmail = null, onAvatarAction,
 }: SidebarProps) {
   // 对话列表面板：每次打开软件左侧默认折叠（只有图标栏），
   // 只有单击图标栏顶部对话气泡才展开成对话列表，再点收起；
@@ -1065,7 +1071,21 @@ export default function Sidebar({
                 }}>
                   {s.parent && depth === 0 ? `子对话 · ${s.title || '未命名对话'}`
                     : s.title || '未命名对话'}
-                  {generatingId === s.id && <span className="fold-count" title="正在生成回复">生成中…</span>}
+                  {(generatingIds ? generatingIds.includes(s.id)
+                    : generatingId === s.id) ? (
+                    <span className="run-badge running" title="正在生成回复">
+                      <i aria-hidden="true" />生成中
+                    </span>
+                  ) : runMarks[s.id] ? (
+                    <span className={`run-badge ${runMarks[s.id]}`}
+                      title={runMarks[s.id] === 'asking'
+                        ? '忆链问了问题，点开回答'
+                        : `上一轮${RUN_MARK_LABEL[runMarks[s.id]]}，点开查看`}>
+                      {runMarks[s.id] === 'done' ? '✓ '
+                        : runMarks[s.id] === 'stopped' ? '■ ' : '? '}
+                      {RUN_MARK_LABEL[runMarks[s.id]]}
+                    </span>
+                  ) : null}
                   {folded && <span className="fold-count">{kids} 个子对话</span>}
                   {presence && teamSide?.role === 'member'
                     && presence.assigneeId === teamSide.myId && (

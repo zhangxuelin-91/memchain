@@ -81,13 +81,14 @@ ok(!publishSeg.includes('catch(() => [])'), 'publish 不再把读失败当空');
 ok(publishSeg.includes('镜像未发布（保留旧镜像）'), 'publish 失败中止保留旧镜像');
 
 // 8 被踢无提示
-ok(main.includes('"team_banned"') && main.includes('"team_room_gone"'),
-  '被踢/房间不存在结构化 reason');
+ok(!main.includes('err_reason(403, "team_banned"')
+  && main.includes('"team_left"') && main.includes('"team_room_gone"'),
+  '0.7.1 踢后墓碑 team_left/房间不存在结构化 reason（无黑名单）');
 ok(remote.includes('from_body') && remote.includes('team_banned'),
   'remote 透传被踢 reason/403');
 ok(api.includes('teamGoneReason'), 'api 识别被踢/房间不存在');
 ok(panel.includes('goneStreakRef') && panel.includes('exitRoomState')
-  && panel.includes('你已被队长移出这个团队，已退出房间'),
+  && panel.includes('你已不在这个房间。想回来凭房间码'),
   '连续命中提示并退出房间态');
 
 console.log(`team-0412 ${n}/${n}`);

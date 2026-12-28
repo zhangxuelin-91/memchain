@@ -10,6 +10,7 @@
 #right h3{font-size:15px;font-weight:800;display:flex;align-items:center;gap:9px}
 #right h3 .live{margin-left:auto;font-size:11px;color:var(--muted);font-weight:650;display:flex;gap:6px;align-items:center}
 #right h3 .live i{width:7px;height:7px;border-radius:50%;background:var(--ink);animation:blink 1.6s infinite}
+#right h3 .live.stale i{animation:none;opacity:.35}
 .chain{margin-top:18px;position:relative}
 .chain::before{content:"";position:absolute;left:10px;top:14px;bottom:14px;width:2px;background:repeating-linear-gradient(var(--line2) 0 6px,transparent 6px 12px)}
 .node{position:relative;padding:0 0 14px 30px;cursor:pointer}
@@ -286,10 +287,14 @@ html[data-theme="dark"] #graphSide #sideTabs button:hover:not(.on){
 .gedge{stroke:var(--line2);stroke-width:1.6;fill:none;stroke-linecap:round;transition:opacity .18s}
 .gedge.on-path{stroke:var(--ink);stroke-width:2.6}
 .gedge.dim{opacity:.45}
+/* 成功链路：整条红线连通+节点发光（只在黑板 goal 确认后） */
+.gedge.success{stroke:#e5484d;stroke-width:3;opacity:1;filter:drop-shadow(0 0 5px rgba(229,72,77,.75))}
 .tnode{position:absolute;left:0;top:0;display:flex;align-items:center;gap:10px;padding:0 14px 0 13px;box-sizing:border-box;background:var(--panel);border:1px solid transparent;border-radius:14px;cursor:pointer;transition:border-color .15s,box-shadow .15s,opacity .18s;contain:layout style}
 .tnode:hover{border-color:var(--line2);box-shadow:0 3px 12px rgba(0,0,0,.08)}
 .tnode:focus-visible{outline:2px solid var(--ink);outline-offset:2px}
 .tnode.path{border-color:var(--ink)}
+.tnode.success{border-color:#e5484d;box-shadow:0 0 0 1.5px rgba(229,72,77,.65),0 0 18px rgba(229,72,77,.55)}
+.tnode.success .tnode-dot{border-color:#e5484d;background:#e5484d;box-shadow:0 0 10px rgba(229,72,77,.9)}
 .tnode.sel{border-color:var(--ink);border-width:2px;box-shadow:0 4px 16px rgba(0,0,0,.14)}
 .tnode.dim{opacity:.68}
 .tnode-dot{flex:none;width:13px;height:13px;border-radius:50%;border:2.6px solid var(--ink);box-sizing:border-box}
@@ -306,6 +311,8 @@ html[data-theme="dark"] #graphSide #sideTabs button:hover:not(.on){
 .tnode-toggle.collapsed{background:var(--ink);border-color:var(--ink);color:var(--bg)}
 /* 列表树：折叠按钮 + 祖先链高亮 */
 .node .node-title{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#chain .node.success .card{border-color:#e5484d;box-shadow:0 0 14px rgba(229,72,77,.45)}
+#chain .node.success .pt{background:#e5484d;border-color:#e5484d;box-shadow:0 0 9px rgba(229,72,77,.9)}
 .tree-toggle{flex:none;border:1px solid var(--line);background:var(--panel);color:var(--ink2);border-radius:99px;padding:2px 9px;font:inherit;font-size:11.5px;font-weight:800;cursor:pointer;transition:.15s}
 .tree-toggle:hover{border-color:var(--ink);color:var(--ink)}
 #chain .node.on-path .card{border-color:var(--ink)}
