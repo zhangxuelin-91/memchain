@@ -4,9 +4,9 @@
   "sha256": "461819ed77ebcc275ce3a7f8fb6b2dbe5685ae7d6ce29fb6757b402a3abf2a15",
   "notes": "0.7.5：三路关键点中途共享+Hint广播+取消真达+bootstrap并行+知识门控MMR中途重检+死路落库+播报真实事件+成功红线补链",
   "installer": {
-    "version": "0.7.4",
-    "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.7.4/MemChain_0.7.4_x64-setup.exe",
-    "notes": "0.7.4 安装包（0.7.5 出包后回填）",
-    "sha256": "40904f100455d41448577c0f8fc50bff89e3e417182be9552a5ac6b662d8b56c"
+    "version": "0.7.5",
+    "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.7.5/MemChain_0.7.5_x64-setup.exe",
+    "notes": "0.7.5 安装包",
+    "sha256": "f3fa3d8ede090e657c790337ed80817db38838f267bab28c1af4d6d370afbc43"
   }
 }
