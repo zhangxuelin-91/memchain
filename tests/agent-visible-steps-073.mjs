@@ -1,0 +1,28 @@
+// 0.7.3 通用电脑操作+关键步骤可见契约
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { dirname, join } from 'node:path';
+const root = join(dirname(fileURLToPath(import.meta.url)), '..');
+const read = (p) => readFileSync(join(root, p), 'utf8');
+let pass = 0, fail = 0;
+const ck = (name, ok) => { ok ? pass++ : fail++; console.log(`${ok ? '✓' : '✗'} ${name}`); };
+const routes = read('memchain-core/src/routes.rs');
+const exec = read('memchain-core/src/exec.rs');
+const api = read('app/src/lib/api.ts');
+const chat = read('app/src/components/ChatView.tsx');
+const sidecar = read('sidecar/server.mjs');
+ck('普通对话通用电脑操作不绑CTF', routes.includes('通用电脑操作') && routes.includes('不只解 CTF，普通对话同样可用'));
+ck('提示词含env_install部署', routes.includes('env_check/env_install'));
+ck('危险操作先确认提示', routes.includes('危险/不可逆操作（删文件'));
+ck('tool_step_human人话步骤', routes.includes('fn tool_step_human') && routes.includes('分步：检测→部署→复探验证'));
+ck('tool事件带step/why/risk/key', routes.includes('("step".into()') && routes.includes('("why".into()') && routes.includes('("risk".into()') && routes.includes('("key".into()'));
+ck('部署分步进度上屏', routes.includes('deploy-step') && routes.includes('部署进度'));
+ck('危险命令识别', exec.includes('pub fn destructive_command') && exec.includes('rm -rf /'));
+ck('危险命令分档拦截', exec.includes('危险/不可逆命令已拦截') && exec.includes('PermissionMode::Full'));
+ck('前端key步骤类型', api.includes('key?: boolean') && api.includes('me.key === true'));
+ck('前端步骤人话渲染', api.includes('▶ ${step}') && api.includes('结果：'));
+ck('关键步骤折叠外常显', chat.includes('trace-key-steps') && chat.includes('e.key'));
+ck('sidecar多路步骤同口径', sidecar.includes('ev.step'));
+ck('版本0.7.3', read('package.json').includes('"version": "0.7.3"') && sidecar.includes("VERSION = '0.7.3'"));
+console.log(`\n${pass}/${pass + fail}`);
+process.exit(fail ? 1 : 0);

@@ -736,6 +736,21 @@ function TracePanel({ trace, live }: {
       </button>
       <NarrationPanel events={trace.events} live={live}
         startedAt={trace.startedAt} />
+      {/* 0.7.3 关键步骤常显：写文件/执行/部署分步/危险/出错
+          不藏折叠里，用户全程看得到 agent 在电脑上干什么；
+          普通只读/思考仍 DSH 折叠 */}
+      {trace.events.some((e) => e.key) && (
+        <div className="trace-key-steps" aria-label="关键步骤">
+          {trace.events.filter((e) => e.key).slice(-8).map((e, i) => (
+            <div key={i} className={`trace-ev k-${e.kind} key-step`}>
+              <span className="trace-t">
+                {Math.max(0, Math.round((e.at - trace.startedAt) / 1000))}s
+              </span>
+              <span>{e.text}</span>
+            </div>
+          ))}
+        </div>
+      )}
       {show && <LaneRateTable live={live} />}
       {show && (
         <div className="trace-events">

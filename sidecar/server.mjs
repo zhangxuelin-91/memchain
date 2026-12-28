@@ -157,7 +157,7 @@ const dataDir = resolve(dunce(process.env.MEMCHAIN_DATA_DIR) || join(here, '..',
 const dbPath = join(dataDir, 'memchain.db');
 const credPath = join(dataDir, 'credentials.json');
 const port = +(process.env.MEMCHAIN_PORT || 17890);
-const VERSION = '0.7.2';
+const VERSION = '0.7.3';
 // 默认工作区：壳传 MEMCHAIN_WORKSPACE=AppData/workspace 并预创建；
 // 无壳直跑时回退应用根 workspace。目录建不出来（被同名文件占、权限、
 // 只读安装目录）时退到数据目录下 workspace 再退用户目录，宁可换个
@@ -2557,7 +2557,7 @@ async function superMultiCompute(b, onEvent = () => {}, signal) {
       emitRate(i);
     }
     const detail = ev.event === 'tool'
-      ? `${ev.phase === 'start' ? '调用工具' : ev.phase === 'error' ? '工具出错' : '工具完成'} ${ev.name || ''}`
+      ? `${ev.phase === 'start' ? '▶' : ev.phase === 'error' ? '✗' : '✓'} ${ev.step || `调用工具 ${ev.name || ''}`}${ev.why && ev.phase === 'start' ? `（${ev.why}）` : ''}${ev.risk && ev.risk !== '只读' ? ` [${ev.risk}]` : ''}`
         + (ev.phase === 'start' && ev.args
           ? ` · ${String(ev.args).slice(0, 120)}`
           : ev.result

@@ -234,6 +234,8 @@ html[data-theme="dark"] .track .l3{background:repeating-linear-gradient(45deg,#3
 .trace-ev.k-tool-start{color:var(--text)}
 .trace-ev.k-tool-error{color:#e06c5b}
 .trace-ev.k-reasoning{opacity:.8}
+.trace-key-steps{margin:6px 0 2px 3px;padding:6px 0 6px 12px;border-left:2px solid var(--accent,#7ab8ff);display:flex;flex-direction:column;gap:4px;font-size:12.5px}
+.trace-ev.key-step{color:var(--text)}
 
 /* 过程播报（人话阶段叙述）：黑白风格，只用中性主题变量 */
 .narr-panel{margin:6px 0 8px;padding:10px 12px;border:1px solid var(--border,rgba(128,128,128,.3));border-radius:10px;color:var(--text);font-size:12.5px;line-height:1.6}

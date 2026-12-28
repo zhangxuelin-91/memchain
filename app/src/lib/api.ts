@@ -831,6 +831,9 @@ function deltaText(v: unknown): string {
 export interface ChatTraceEvent {
   kind: 'thinking' | 'tool-start' | 'tool-done' | 'tool-error' | 'reasoning' | 'info' | 'narration';
   text: string; at: number;
+  /** 0.7.3 关键步骤/关键节点：折叠外常显（写文件/执行/
+   *  部署/危险/出错），普通只读步骤只进折叠流 */
+  key?: boolean;
   narration?: import('./narration').NarrationSnapshot;
 }
 export function createChatSseParser(
@@ -877,15 +880,22 @@ export function createChatSseParser(
       } else if (me.event === 'progress' && me.kind === 'board') {
         // 黑板原始增量帧只喂叙述引擎，播报帧随后到，不重复进 trace
       } else if (me.event === 'progress') {
-        onEvent({ kind: 'thinking', text: String(me.text ?? '思索中'), at: now });
+        onEvent({ kind: 'thinking', text: String(me.text ?? '思索中'), at: now,
+          key: me.key === true });
       } else if (me.event === 'tool') {
+        // 0.7.3 关键步骤人话：在做什么/为什么/风险/结果，
+        // 系统真实执行记录常显，不靠模型自述
         const name = String(me.name ?? '工具');
+        const step = String(me.step ?? `调用 ${name}`);
+        const why = me.why ? `（${String(me.why)}）` : '';
+        const risk = me.risk && me.risk !== '只读' ? ` [${String(me.risk)}]` : '';
         if (me.phase === 'start') {
-          onEvent({ kind: 'tool-start', at: now,
-            text: `调用 ${name}${me.args ? ` · ${String(me.args).slice(0, 160)}` : ''}` });
+          onEvent({ kind: 'tool-start', at: now, key: me.key === true,
+            text: `▶ ${step}${why}${risk}` });
         } else {
           onEvent({ kind: me.phase === 'error' ? 'tool-error' : 'tool-done', at: now,
-            text: `${name} ${me.phase === 'error' ? '出错' : '完成'}${me.result ? ` · ${String(me.result).replace(/\s+/g, ' ').slice(0, 200)}` : ''}` });
+            key: me.key === true || me.phase === 'error',
+            text: `${me.phase === 'error' ? '✗' : '✓'} ${step}${risk}${me.result ? ` · 结果：${String(me.result).replace(/\s+/g, ' ').slice(0, 200)}` : ''}` });
         }
       }
       return;

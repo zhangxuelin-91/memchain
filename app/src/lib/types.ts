@@ -6,7 +6,7 @@ export interface Message {
   usage?: { prompt: number; reply: number; total: number; estimated: boolean };
   /** 思索/工具流程（0.4.95）：实时计时+事件流，本地展示 */
   trace?: { startedAt: number; endedAt?: number;
-    events: { kind: string; text: string; at: number;
+    events: { kind: string; text: string; at: number; key?: boolean;
       /** 过程播报结构化快照（kind='narration' 时有；对话与
        *  控制台同源渲染，历史播报文本逐条保留可回看） */
       narration?: import('./narration').NarrationSnapshot }[] };

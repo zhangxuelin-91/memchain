@@ -1,12 +1,12 @@
 {
-  "version": "0.7.2",
-  "packageUrl": "package-0.7.2.json",
-  "sha256": "5386cf3fe9645f2aa806eeb31583d8c6e701fe8bdcc5a40c2b1c0c04b7dca99e",
-  "notes": "0.7.2：环境自检自动部署WSL路由缺什么部署什么+零突破换思路不停+禁判无解强化+关键点进展重复失败拦截",
+  "version": "0.7.3",
+  "packageUrl": "package-0.7.3.json",
+  "sha256": "9a21a98618dc9b5bd5bcb241c054079006ec900077a55b6620f57a2151ffaed9",
+  "notes": "0.7.3：通用电脑操作不绑CTF+关键步骤实时可见部署分步进度+危险操作分档拦截确认",
   "installer": {
-    "version": "0.7.2",
-    "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.7.2/MemChain_0.7.2_x64-setup.exe",
-    "notes": "0.7.2 安装包",
-    "sha256": "02f781bbd91110f7e328d1011ffad20d03dd963541b522bd88233f72216cd55b"
+    "version": "0.7.1",
+    "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.7.1/MemChain_0.7.1_x64-setup.exe",
+    "notes": "0.7.1 安装包（0.7.2/0.7.3 出包后回填）",
+    "sha256": "8e1b45045f19b293edff9d29b4728b13e784d2fcb160e8afccad5a73bcf7cac4"
   }
 }

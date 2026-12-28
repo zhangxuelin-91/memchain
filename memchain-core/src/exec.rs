@@ -37,6 +37,27 @@ impl ExecOutput {
     }
 }
 
+
+/// 0.7.3 危险/不可逆命令识别：删根目录/系统目录、格式化、
+/// 关机、改注册表、磁盘工具等。view/workspace 档直接拦截
+/// 并明示须切完全权限+对话确认；full 档放行但关键步骤
+/// 常显。普通删工作区文件不误拦。
+pub fn destructive_command(command: &str) -> bool {
+    let c = command.to_lowercase();
+    let pats = ["rm -rf /", "rm -rf ~", "rm -rf /*", "mkfs",
+        "dd if=", "shutdown", "reboot", "diskpart", "format c:",
+        "format d:", "reg delete", "bcdedit", "chmod -r 777 /",
+        "chown -r", ":(){", "del /s /q c:\\", "rd /s /q c:\\",
+        "remove-item -recurse -force c:\\", "cipher /w",
+        "vssadmin delete", "wbadmin delete"];
+    if pats.iter().any(|p| c.contains(p)) { return true; }
+    // rm -rf 指向系统目录
+    if c.contains("rm -rf") && ["/etc", "/usr", "/var", "/boot",
+        "/sys", "/proc", "c:\\windows", "c:\\program"]
+        .iter().any(|p| c.contains(p)) { return true; }
+    false
+}
+
 impl Sandbox {
     /// 在沙箱权限下执行 shell 命令。
     ///
@@ -56,6 +77,12 @@ impl Sandbox {
         if !self.mode().allows_exec() {
             return Err(CoreError::PermissionDenied(
                 "当前是「仅可查看」权限，不能执行命令".to_string(),
+            ));
+        }
+        if destructive_command(command)
+            && self.mode() != crate::sandbox::PermissionMode::Full {
+            return Err(CoreError::PermissionDenied(
+                "危险/不可逆命令已拦截：请先在对话里说明影响、用户确认后切「完全权限」再执行".to_string(),
             ));
         }
         // cwd 按「写」口径把关：Workspace 档限 workspace 内（含穿越/链接拦截）。
@@ -81,6 +108,12 @@ impl Sandbox {
         if !self.mode().allows_exec() {
             return Err(CoreError::PermissionDenied(
                 "当前是「仅可查看」权限，不能执行命令".to_string(),
+            ));
+        }
+        if destructive_command(command)
+            && self.mode() != crate::sandbox::PermissionMode::Full {
+            return Err(CoreError::PermissionDenied(
+                "危险/不可逆命令已拦截：请先在对话里说明影响、用户确认后切「完全权限」再执行".to_string(),
             ));
         }
         let cwd = self.resolve(cwd.unwrap_or(Path::new("")), true)?;
@@ -337,6 +370,18 @@ mod tests {
             started.elapsed() < Duration::from_secs(5),
             "超时后应迅速返回"
         );
+    }
+
+    #[test]
+    fn destructive_guard_073() {
+        assert!(super::destructive_command("rm -rf /"));
+        assert!(super::destructive_command("shutdown /s /t 0"));
+        assert!(!super::destructive_command("rm -rf ./build"));
+        assert!(!super::destructive_command("pip install requests"));
+        let root = TempDir::new("exec-danger");
+        let ws = sandbox(PermissionMode::Workspace, &root);
+        assert!(ws.exec("rm -rf /", None, None).is_err(),
+            "workspace 档危险命令须拦截");
     }
 
     #[cfg(not(windows))]

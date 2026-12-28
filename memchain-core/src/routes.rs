@@ -3654,7 +3654,7 @@ pub(crate) fn handle_chat_send(req: &Json, emit: &mut (dyn FnMut(Json) + Send)) 
                 last.content = expand_document_attachments(sb, &last.content);
             }
             messages.insert(0, ChatMessage::new("system", format!(
-                "【本机工具】你运行在用户电脑上，可用 list_dir/read_file/write_file/run_command/http_request/env_check/extract_archive/read_image/recon_file 真读本机文件、管理电脑、访问授权目标；附件/二进制先 recon_file 内置画像（定型/字符串/保护位/内嵌偏移）再深挖；图片/截图用 read_image 转结构化证据再推理，不要声称看不了图。【CTF 工作流】先 recon 摸清目标/附件，再分类 web/crypto/pwn/reverse/forensics/misc，写脚本验证假设，证据优先、绝不编造 flag，拿到后按题目 flag 格式校验并给出复现步骤。先 env_check 看工具清单，优先用专用工具（Web:nmap/ffuf/sqlmap，二进制:file/checksec/strings/readelf/gdb/pwntools，逆向:ghidra/r2/jadx/apktool，取证:binwalk/exiftool/tshark/foremost，密码:hashcat/john）不要手搓解析器/扫描器；工具缺失不要停下来问用户：env_install 直接自动部署（有 WSL 装进 WSL apt/pip、无 WSL 走 winget/本机 pip，缺什么部署什么），run_command shell=auto 自动路由 WSL/本机且缺工具自动部署后重试；部署失败明说替代才脚本兜底，不假装可用。只打比赛/授权目标，不要声称读不了本机文件。工作区：{}；当前权限档：{}（view 仅可查看、workspace 限工作区内修改、full 完全权限），越界会被拒绝并回错误，按错误调整或请用户切权限档。用户上传的附件：【附件：】块内已含正文；【图片附件：…· 路径】的路径可用 read_file/list_dir 核对；【附件：…· attachments/路径】是任意文件附件（zip 等），已落工作区，压缩包先 extract_archive 解压再读，docx/xlsx/pptx/pdf 附件正文已自动抽取进上下文（【文档正文抽取】块），需要后段用 read_file 读附件路径抽全文，普通文件用 read_file/run_command 处理，不要声称读不了附件。需要文件内容时先调用工具再回答。",
+                "【本机工具·通用电脑操作】你运行在用户电脑上，是真 agent：不只解 CTF，普通对话同样可用 list_dir/read_file/write_file/run_command/http_request/env_check/env_install/extract_archive/read_image/recon_file 控制电脑文件、整理/批量处理文件、跑脚本、查系统状态、部署软件与环境（缺什么部署什么：有 WSL 用 WSL、没有走本机 winget/pip，不必强装 WSL）、搭建项目并验证跑通。用户让你搞电脑上的事就直接动手做完给结果，不要只给教程、不要声称做不了。关键步骤系统会实时显示给用户（在做什么/为什么/结果），你也要在正文简述计划与结论。危险/不可逆操作（删文件、改系统配置、格式化、关机等）先在对话里说明影响并等用户确认再执行，权限档不够会被系统拦截。【CTF 工作流（仅解题时）】附件/二进制先 recon_file 内置画像再深挖；图片用 read_image；先 recon 摸清目标/附件，再分类 web/crypto/pwn/reverse/forensics/misc，写脚本验证假设，证据优先、绝不编造 flag，拿到后按题目 flag 格式校验并给出复现步骤。先 env_check 看工具清单，优先用专用工具（Web:nmap/ffuf/sqlmap，二进制:file/checksec/strings/readelf/gdb/pwntools，逆向:ghidra/r2/jadx/apktool，取证:binwalk/exiftool/tshark/foremost，密码:hashcat/john）不要手搓解析器/扫描器；工具缺失不要停下来问用户：env_install 直接自动部署（有 WSL 装进 WSL apt/pip、无 WSL 走 winget/本机 pip，缺什么部署什么），run_command shell=auto 自动路由 WSL/本机且缺工具自动部署后重试；部署失败明说替代才脚本兜底，不假装可用。只打比赛/授权目标，不要声称读不了本机文件。工作区：{}；当前权限档：{}（view 仅可查看、workspace 限工作区内修改、full 完全权限），越界会被拒绝并回错误，按错误调整或请用户切权限档。用户上传的附件：【附件：】块内已含正文；【图片附件：…· 路径】的路径可用 read_file/list_dir 核对；【附件：…· attachments/路径】是任意文件附件（zip 等），已落工作区，压缩包先 extract_archive 解压再读，docx/xlsx/pptx/pdf 附件正文已自动抽取进上下文（【文档正文抽取】块），需要后段用 read_file 读附件路径抽全文，普通文件用 read_file/run_command 处理，不要声称读不了附件。需要文件内容时先调用工具再回答。",
                 strip_verbatim_str(&ctx.workspace), chat_perm_mode)));
             let mut tools = builtin_tools();
             if let Some(r) = &registry {
@@ -3740,12 +3740,33 @@ pub(crate) fn handle_chat_send(req: &Json, emit: &mut (dyn FnMut(Json) + Send)) 
                 // start 事件先全发、done 逐条上屏。
                 for call in &calls {
                     let arg_sum: String = call.arguments.chars().take(240).collect();
+                    let (step, why, risk, key) =
+                        tool_step_human(&call.name, &call.arguments);
+                    // 部署类分步进度先上屏：检测→部署→复探，
+                    // 用户全程看得到在装什么、到哪一步
+                    if call.name == "env_install" || call.name == "env_check" {
+                        for (i, ph) in ["第1步 检测现状（本机/WSL 有什么缺什么）",
+                            "第2步 部署缺失项（缺什么补什么）",
+                            "第3步 复探验证（装好能用才算数）"].iter().enumerate() {
+                            emit(Json::Obj(vec![
+                                ("ok".into(), Json::Bool(true)),
+                                ("event".into(), s("progress")),
+                                ("kind".into(), s("deploy-step")),
+                                ("key".into(), Json::Bool(true)),
+                                ("text".into(), s(format!("部署进度 {}/3 · {ph}", i + 1))),
+                            ]));
+                        }
+                    }
                     emit(Json::Obj(vec![
                         ("ok".into(), Json::Bool(true)),
                         ("event".into(), s("tool")),
                         ("phase".into(), s("start")),
                         ("name".into(), s(call.name.clone())),
                         ("args".into(), s(arg_sum)),
+                        ("step".into(), s(step)),
+                        ("why".into(), s(why)),
+                        ("risk".into(), s(risk)),
+                        ("key".into(), Json::Bool(key)),
                         ("round".into(), Json::Num((_round + 1).to_string())),
                     ]));
                 }
@@ -3807,11 +3828,17 @@ pub(crate) fn handle_chat_send(req: &Json, emit: &mut (dyn FnMut(Json) + Send)) 
                         memchain_agent::blackboard::scan_flags(&text)
                             .iter().map(|f| s(f.strip_suffix("（疑似诱饵）")
                                 .unwrap_or(f).to_string())).collect();
+                    let (step, why, risk, key) =
+                        tool_step_human(&call.name, &call.arguments);
                     emit(Json::Obj(vec![
                         ("ok".into(), Json::Bool(true)),
                         ("event".into(), s("tool")),
                         ("phase".into(), s(if is_error { "error" } else { "done" })),
                         ("name".into(), s(call.name.clone())),
+                        ("step".into(), s(step)),
+                        ("why".into(), s(why)),
+                        ("risk".into(), s(risk)),
+                        ("key".into(), Json::Bool(key || is_error)),
                         ("result".into(), s(res_sum)),
                         ("flags".into(), Json::Arr(tool_flags)),
                         ("verified".into(), Json::Bool(
@@ -3942,6 +3969,70 @@ pub(crate) fn handle_chat_send(req: &Json, emit: &mut (dyn FnMut(Json) + Send)) 
     http_ok(vec![("phase".into(), s("stream"))])
 }
 
+
+
+/// 0.7.3 关键步骤人话化：每步工具操作生成「在做什么/
+/// 为什么/风险/是否关键节点」，前端折叠外常显关键步骤，
+/// 部署类分步（检测→部署→复探）逐条上屏。确定性生成，
+/// 不靠模型自述，用户看到的是系统真实执行记录。
+pub(crate) fn tool_step_human(name: &str, args_json: &str)
+    -> (String, String, &'static str, bool) {
+    let arg = |k: &str| -> String {
+        // 轻量取 JSON 字符串字段（args 为模型给的 JSON 文本）
+        let pat = format!("\"{k}\"");
+        let Some(i) = args_json.find(&pat) else { return String::new() };
+        let rest = &args_json[i + pat.len()..];
+        let Some(c) = rest.find(':') else { return String::new() };
+        let rest = rest[c + 1..].trim_start();
+        if let Some(r) = rest.strip_prefix('"') {
+            let mut out = String::new();
+            let mut esc = false;
+            for ch in r.chars() {
+                if esc { out.push(ch); esc = false; }
+                else if ch == '\\' { esc = true; }
+                else if ch == '"' { break; }
+                else { out.push(ch); }
+            }
+            return out.chars().take(120).collect();
+        }
+        String::new()
+    };
+    let clip = |s: &str| s.chars().take(100).collect::<String>();
+    match name {
+        "list_dir" => (format!("查看目录 {}", clip(&arg("path"))),
+            "先摸清文件结构再动手".into(), "只读", false),
+        "read_file" => (format!("读取文件 {}", clip(&arg("path"))),
+            "拿到真实内容再判断".into(), "只读", false),
+        "write_file" => (format!("写入文件 {}", clip(&arg("path"))),
+            "把成果落盘到用户电脑".into(), "写文件", true),
+        "run_command" => {
+            let cmd = arg("command");
+            let danger = memchain_core::exec::destructive_command(&cmd);
+            (format!("执行命令 {}", clip(&cmd)),
+             if danger { "危险/不可逆操作，按权限档把关".into() }
+             else { "在用户电脑上实测/部署/处理，拿真实输出".into() },
+             if danger { "危险" } else { "执行" }, true)
+        }
+        "env_check" => ("检测本机/WSL 环境与工具清单".into(),
+            "缺什么补什么，先查清再部署".into(), "只读", true),
+        "env_install" => {
+            let tools: String = args_json.chars().take(140).collect();
+            (format!("部署缺失工具/环境 {tools}"),
+             "分步：检测→部署→复探验证，装好才算数".into(),
+             "部署", true)
+        }
+        "extract_archive" => (format!("解压 {}", clip(&arg("path"))),
+            "解开看里面有什么".into(), "写文件", true),
+        "http_request" => (format!("请求 {}", clip(&arg("url"))),
+            "拿真实响应验证".into(), "网络", false),
+        "read_image" => ("识别图片内容".into(),
+            "转结构化证据再推理".into(), "只读", false),
+        "recon_file" => (format!("侦察文件 {}", clip(&arg("path"))),
+            "定型/字符串/保护位画像".into(), "只读", false),
+        other => (format!("调用工具 {other}"),
+            "执行这一步拿结果".into(), "执行", true),
+    }
+}
 
 /// 0.4.84 内置本机工具：list_dir/read_file/write_file/run_command，
 /// 与 MCP 工具合并挂入 chat 工具环，无 MCP 也走。执行一律经
@@ -5099,7 +5190,7 @@ impl memchain_agent::AgentCaller for MultiToolCaller {
         }
         let sb = self.sandbox.as_ref().expect("want_tools 已查沙箱");
         let tool_system = format!(
-            "{system}\n【本机工具】你运行在用户电脑上，可用 list_dir/read_file/write_file/run_command/http_request/env_check/extract_archive/read_image/recon_file 真读本机文件、解压附件压缩包、看图、侦察画像、管理电脑。图片/截图用 read_image 转结构化证据，不要声称看不了图；docx/xlsx/pptx/pdf 用 read_file 直接抽正文。工作区：{}；当前权限档：{}（view 仅可查看、workspace 限工作区内修改、full 完全权限），越界会被拒绝并回错误。附件路径在任务文本的【附件：…· 路径】标记里，压缩包先 extract_archive 解压再读，文档附件正文已自动抽取进任务文本（【文档正文抽取】块）。并行分工时只做自己子任务、只写自己负责的文件，避免与同伴冲突。需要文件内容时先调用工具再回答，不要声称读不了本机文件。CTF/二进制/取证类子任务先 env_check，优先专用工具（nmap/sqlmap/gdb/pwntools/ghidra/binwalk/exiftool/hashcat 等）不手搓，缺失 env_install 自动部署。",
+            "{system}\n【本机工具·通用电脑操作】你运行在用户电脑上，是真 agent：不只解 CTF，普通任务同样可用 list_dir/read_file/write_file/run_command/http_request/env_check/env_install/extract_archive/read_image/recon_file 控制电脑文件、整理文件、跑脚本、部署软件与环境（缺什么部署什么）、搭建项目验证跑通；关键步骤系统实时显示给用户；危险/不可逆操作先说明影响等用户确认。图片/截图用 read_image 转结构化证据，不要声称看不了图；docx/xlsx/pptx/pdf 用 read_file 直接抽正文。工作区：{}；当前权限档：{}（view 仅可查看、workspace 限工作区内修改、full 完全权限），越界会被拒绝并回错误。附件路径在任务文本的【附件：…· 路径】标记里，压缩包先 extract_archive 解压再读，文档附件正文已自动抽取进任务文本（【文档正文抽取】块）。并行分工时只做自己子任务、只写自己负责的文件，避免与同伴冲突。需要文件内容时先调用工具再回答，不要声称读不了本机文件。CTF/二进制/取证类子任务先 env_check，优先专用工具（nmap/sqlmap/gdb/pwntools/ghidra/binwalk/exiftool/hashcat 等）不手搓，缺失 env_install 自动部署。",
             strip_verbatim_str(&sb.workspace().to_string_lossy()),
             self.perm
         );
