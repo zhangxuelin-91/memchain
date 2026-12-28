@@ -9,6 +9,7 @@ pub mod execute;
 pub mod failover;
 pub mod guard;
 pub mod rate;
+pub mod setter;
 pub mod solution_gate;
 pub mod speed;
 pub mod tools;

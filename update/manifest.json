@@ -1,12 +1,12 @@
 {
-  "version": "0.7.5",
-  "packageUrl": "package-0.7.5.json",
-  "sha256": "461819ed77ebcc275ce3a7f8fb6b2dbe5685ae7d6ce29fb6757b402a3abf2a15",
-  "notes": "0.7.5：三路关键点中途共享+Hint广播+取消真达+bootstrap并行+知识门控MMR中途重检+死路落库+播报真实事件+成功红线补链",
+  "version": "0.7.6",
+  "packageUrl": "package-0.7.6.json",
+  "sha256": "c72dd4169bb310056531f7e2a9c62f21287ea8e344f8011bf149bb1b521f7b33",
+  "notes": "0.7.6：CTF迭代50代合并（出题人逆向先验+覆盖门控禁判无解+三车道竞速+可供性指纹）",
   "installer": {
     "version": "0.7.5",
     "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.7.5/MemChain_0.7.5_x64-setup.exe",
-    "notes": "0.7.5 安装包",
+    "notes": "0.7.5 安装包（0.7.6 出包后回填）",
     "sha256": "f3fa3d8ede090e657c790337ed80817db38838f267bab28c1af4d6d370afbc43"
   }
 }
