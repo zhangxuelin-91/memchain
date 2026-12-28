@@ -27,6 +27,11 @@ const NO_SOLUTION_PATTERNS = [
   /\bunsolvable\b/i,
   /\bimpossible to (?:solve|complete|obtain)\b/i,
   /\bthere is no (?:solution|flag|answer)\b/i,
+  // 0.7.2 扩充口语化放弃/停滞措辞（与 Rust 同口径）
+  /解不出来|做不出来|搞不定|没法解|没办法解|无法继续|没法继续/,
+  /只能放弃|建议放弃|放弃吧|到此为止|只能这样了/,
+  /求不出来|拿不到\s*flag|得不到\s*flag|无法得出|无从下手|束手无策/i,
+  /\b(?:cannot|can't) solve\b|\bgive up\b/i,
 ];
 const NEGATED_CLAIM = /不是无解|并非无解|不等于无解|不能(?:断定|判定|说|认为)(?:是)?无解|没(?:有)?证据(?:说|判|断定)?无解|不(?:能|许|要|可)(?:判|说|断定)(?:为)?无解|未突破不等于|not (?:unsolvable|impossible)|isn'?t unsolvable/i;
 
@@ -41,7 +46,7 @@ export function detectNoSolutionClaim(text) {
     if (/示例|例子|例如|假设|如果|假如|placeholder|example/i.test(s)
       && !/结论|因此|所以|最终/.test(s)) continue;
     // 方向级排除（此路/该假设走不通）是正常淘汰，不是整体判死
-    if (/(?:此路|该方向|这个方向|该假设|此假设|这条路|该入口)/.test(s)
+    if (/(?:此路|该方向|这个方向|该假设|此假设|这条路|该入口|放弃该|放弃这条|放弃此)/.test(s)
       && !/(?:此题|这道题|整体|全部|所有方向|题目本身)/.test(s)) continue;
     for (const re of NO_SOLUTION_PATTERNS) {
       const m = s.match(re);

@@ -26,6 +26,9 @@ pub const TOOL_WINDOW_FIRST: usize = 30;
 pub const TOOL_WINDOW_MAX: usize = 60;
 /// 连续零进展窗数达到此值才收尾（给一次换思路机会）。
 pub const TOOL_STALL_WINDOWS: usize = 2;
+/// 零突破换思路轮数上限：每轮注入互斥新假设继续跑，
+/// 换满仍零关键点才收尾本路报未突破（主路扩路接力）。
+pub const TOOL_PIVOT_ROUNDS: usize = 3;
 /// 商讨新颖度达标线：发言中新词占比 >= 此值算仍有进展。
 pub const DISCUSS_NOVELTY_MIN: f64 = 0.12;
 /// 商讨单路连续低新颖度轮数达到此值，该路停滞收尾。
@@ -39,7 +42,11 @@ pub const DISCUSS_COMPACT_KEEP: usize = 60_000;
 pub enum ContinueDecision {
     /// 自适应续跑：下一窗轮数与已续跑次数（第几次续跑）。
     Extend { window: usize, extensions: usize },
-    /// 无进展收尾（不是触顶）：连续零进展窗数。
+    /// 零突破换思路（0.7.2 不停不停）：连续零进展窗后不
+    /// 收尾，注入换思路方向继续跑；pivot_round 第几轮换路。
+    Pivot { pivot_round: usize, stall_windows: usize },
+    /// 换思路多轮仍零进展才收尾本路（报未突破+下一步，
+    /// 不是判无解）：连续零进展窗数。
     WrapUpNoProgress { stall_windows: usize },
 }
 
@@ -51,6 +58,8 @@ pub struct ToolContinuation {
     window_new_results: usize,
     window_successes: usize,
     stall_windows: usize,
+    pivot_rounds: usize,
+    window_keypoints: usize,
     extensions: usize,
     total_rounds: usize,
 }
@@ -67,6 +76,8 @@ impl ToolContinuation {
             window_new_results: 0,
             window_successes: 0,
             stall_windows: 0,
+            pivot_rounds: 0,
+            window_keypoints: 0,
             extensions: 0,
             total_rounds: 0,
         }
@@ -89,21 +100,40 @@ impl ToolContinuation {
         new_unique_results: usize,
         successes: usize,
     ) -> Option<ContinueDecision> {
+        self.record_round_ex(new_unique_results, successes, 0)
+    }
+
+    /// 带关键点信号的记录（D6 进展换货币）：keypoints=
+    /// 本轮新关键点数（已验证事实/flag 候选/假设证伪）。
+    /// 窗内有关键点才算真进展；只有工具新输出无关键点
+    /// 连续两窗触发换思路，不再无限续跑死路。
+    pub fn record_round_ex(
+        &mut self,
+        new_unique_results: usize,
+        successes: usize,
+        keypoints: usize,
+    ) -> Option<ContinueDecision> {
         self.total_rounds += 1;
         self.rounds_in_window += 1;
         self.window_new_results += new_unique_results;
         self.window_successes += successes;
+        self.window_keypoints += keypoints;
         if self.rounds_in_window < self.window {
             return None;
         }
         // 窗末检查点：有新唯一结果即进展（成功但全是重复
         // 结果不算——原地打转的典型形态）。
-        let progressed = self.window_new_results > 0;
+        // 真进展=有关键点，或新结果足够密（探索期侦察）；
+        // 稀疏新输出（每轮换个脚本跑出新报错）不算进展。
+        let progressed = self.window_keypoints > 0
+            || self.window_new_results * 3 >= self.window;
         self.rounds_in_window = 0;
         self.window_new_results = 0;
         self.window_successes = 0;
+        self.window_keypoints = 0;
         if progressed {
             self.stall_windows = 0;
+            self.pivot_rounds = 0;
             self.extensions += 1;
             // 窗长自适应放大：30 → 45 → 60 → 60…（长题
             // 检查点越来越稀，不频繁打断；总轮数无上限）
@@ -115,9 +145,21 @@ impl ToolContinuation {
         } else {
             self.stall_windows += 1;
             if self.stall_windows >= TOOL_STALL_WINDOWS {
-                Some(ContinueDecision::WrapUpNoProgress {
-                    stall_windows: self.stall_windows,
-                })
+                if self.pivot_rounds < TOOL_PIVOT_ROUNDS {
+                    // 不停不停：零突破换思路扩路继续，不收尾
+                    self.pivot_rounds += 1;
+                    self.stall_windows = 0;
+                    self.window = TOOL_WINDOW_FIRST;
+                    self.extensions += 1;
+                    Some(ContinueDecision::Pivot {
+                        pivot_round: self.pivot_rounds,
+                        stall_windows: TOOL_STALL_WINDOWS,
+                    })
+                } else {
+                    Some(ContinueDecision::WrapUpNoProgress {
+                        stall_windows: self.stall_windows,
+                    })
+                }
             } else {
                 // 首个零进展窗不硬停：给一窗换思路，窗长
                 // 收回首窗，尽快复检是否真停滞。
@@ -202,6 +244,60 @@ pub fn compact_transcript(transcript: &str) -> (String, bool) {
     )
 }
 
+/// 重复失败检测（BoxPwnr 式，D6/O4）：同签名命令/脚本
+/// 失败 >=3 次拦截提示换路，不许原地反复写同骨架脚本。
+#[derive(Debug, Default, Clone)]
+pub struct RepeatFailureTracker {
+    counts: std::collections::HashMap<String, usize>,
+    warned: std::collections::HashSet<String>,
+}
+
+impl RepeatFailureTracker {
+    pub fn new() -> Self { Self::default() }
+    /// 记录一次工具调用结果；失败签名累计到 3 返回换路
+    /// 提示（每签名只提示一次），成功清零该签名。
+    pub fn record(&mut self, signature: &str, is_error: bool) -> Option<String> {
+        let sig = normalize_signature(signature);
+        if sig.is_empty() { return None; }
+        if !is_error {
+            self.counts.remove(&sig);
+            return None;
+        }
+        let n = {
+            let e = self.counts.entry(sig.clone()).or_insert(0);
+            *e += 1;
+            *e
+        };
+        if n >= 3 && self.warned.insert(sig.clone()) {
+            Some(format!(
+                "【重复失败拦截】同一做法已失败 {n} 次（{sig}）：停这条路，换假设/换工具/换入口，先做能区分成败的最小探针，不许再写同骨架脚本重试；题有解，是这条路不对。"
+            ))
+        } else {
+            None
+        }
+    }
+}
+
+/// 签名归一：去数字/路径/空白差异，同骨架脚本同签名。
+pub fn normalize_signature(s: &str) -> String {
+    let mut out = String::new();
+    let mut last_space = true;
+    for ch in s.chars() {
+        if ch.is_ascii_digit() {
+            continue;
+        }
+        if ch.is_whitespace() {
+            if !last_space { out.push(' '); }
+            last_space = true;
+        } else {
+            out.push(ch.to_ascii_lowercase());
+            last_space = false;
+        }
+        if out.chars().count() >= 120 { break; }
+    }
+    out.trim().to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -237,9 +333,16 @@ mod tests {
         // 首窗零新结果（成功但全重复）→ 不硬停，给一窗换思路
         assert_eq!(run_window(&mut p, 30, 0),
             Some(ContinueDecision::Extend { window: 30, extensions: 1 }));
-        // 第二窗仍零进展 → 无进展收尾
-        assert_eq!(run_window(&mut p, 30, 0),
-            Some(ContinueDecision::WrapUpNoProgress { stall_windows: 2 }));
+        // 第二窗仍零进展 → 换思路继续（不停不停），不收尾
+        assert!(matches!(run_window(&mut p, 30, 0),
+            Some(ContinueDecision::Pivot { pivot_round: 1, .. })));
+        // 换思路 3 轮仍零关键点才收尾本路
+        let mut last = None;
+        for _ in 0..8 {
+            if let Some(d) = run_window(&mut p, 30, 0) { last = Some(d); }
+        }
+        assert!(matches!(last,
+            Some(ContinueDecision::WrapUpNoProgress { .. })), "{last:?}");
     }
 
     #[test]

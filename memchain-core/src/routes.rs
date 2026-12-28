@@ -3654,7 +3654,7 @@ pub(crate) fn handle_chat_send(req: &Json, emit: &mut (dyn FnMut(Json) + Send)) 
                 last.content = expand_document_attachments(sb, &last.content);
             }
             messages.insert(0, ChatMessage::new("system", format!(
-                "【本机工具】你运行在用户电脑上，可用 list_dir/read_file/write_file/run_command/http_request/env_check/extract_archive/read_image/recon_file 真读本机文件、管理电脑、访问授权目标；附件/二进制先 recon_file 内置画像（定型/字符串/保护位/内嵌偏移）再深挖；图片/截图用 read_image 转结构化证据再推理，不要声称看不了图。【CTF 工作流】先 recon 摸清目标/附件，再分类 web/crypto/pwn/reverse/forensics/misc，写脚本验证假设，证据优先、绝不编造 flag，拿到后按题目 flag 格式校验并给出复现步骤。先 env_check 看工具清单，优先用专用工具（Web:nmap/ffuf/sqlmap，二进制:file/checksec/strings/readelf/gdb/pwntools，逆向:ghidra/r2/jadx/apktool，取证:binwalk/exiftool/tshark/foremost，密码:hashcat/john）不要手搓解析器/扫描器；工具缺失明示安装命令、经用户同意可 run_command 安装，装不上才脚本兜底并说明，不假装可用。只打比赛/授权目标，不要声称读不了本机文件。工作区：{}；当前权限档：{}（view 仅可查看、workspace 限工作区内修改、full 完全权限），越界会被拒绝并回错误，按错误调整或请用户切权限档。用户上传的附件：【附件：】块内已含正文；【图片附件：…· 路径】的路径可用 read_file/list_dir 核对；【附件：…· attachments/路径】是任意文件附件（zip 等），已落工作区，压缩包先 extract_archive 解压再读，docx/xlsx/pptx/pdf 附件正文已自动抽取进上下文（【文档正文抽取】块），需要后段用 read_file 读附件路径抽全文，普通文件用 read_file/run_command 处理，不要声称读不了附件。需要文件内容时先调用工具再回答。",
+                "【本机工具】你运行在用户电脑上，可用 list_dir/read_file/write_file/run_command/http_request/env_check/extract_archive/read_image/recon_file 真读本机文件、管理电脑、访问授权目标；附件/二进制先 recon_file 内置画像（定型/字符串/保护位/内嵌偏移）再深挖；图片/截图用 read_image 转结构化证据再推理，不要声称看不了图。【CTF 工作流】先 recon 摸清目标/附件，再分类 web/crypto/pwn/reverse/forensics/misc，写脚本验证假设，证据优先、绝不编造 flag，拿到后按题目 flag 格式校验并给出复现步骤。先 env_check 看工具清单，优先用专用工具（Web:nmap/ffuf/sqlmap，二进制:file/checksec/strings/readelf/gdb/pwntools，逆向:ghidra/r2/jadx/apktool，取证:binwalk/exiftool/tshark/foremost，密码:hashcat/john）不要手搓解析器/扫描器；工具缺失不要停下来问用户：env_install 直接自动部署（有 WSL 装进 WSL apt/pip、无 WSL 走 winget/本机 pip，缺什么部署什么），run_command shell=auto 自动路由 WSL/本机且缺工具自动部署后重试；部署失败明说替代才脚本兜底，不假装可用。只打比赛/授权目标，不要声称读不了本机文件。工作区：{}；当前权限档：{}（view 仅可查看、workspace 限工作区内修改、full 完全权限），越界会被拒绝并回错误，按错误调整或请用户切权限档。用户上传的附件：【附件：】块内已含正文；【图片附件：…· 路径】的路径可用 read_file/list_dir 核对；【附件：…· attachments/路径】是任意文件附件（zip 等），已落工作区，压缩包先 extract_archive 解压再读，docx/xlsx/pptx/pdf 附件正文已自动抽取进上下文（【文档正文抽取】块），需要后段用 read_file 读附件路径抽全文，普通文件用 read_file/run_command 处理，不要声称读不了附件。需要文件内容时先调用工具再回答。",
                 strip_verbatim_str(&ctx.workspace), chat_perm_mode)));
             let mut tools = builtin_tools();
             if let Some(r) = &registry {
@@ -3671,6 +3671,7 @@ pub(crate) fn handle_chat_send(req: &Json, emit: &mut (dyn FnMut(Json) + Send)) 
             // （窗长 30→45→60，总轮数无上限），连续两窗零
             // 进展才收尾。用户停止仍由断流即时生效。
             let mut continuation = memchain_agent::ToolContinuation::new();
+            let mut repeat_failures = memchain_agent::RepeatFailureTracker::new();
             let mut result_hashes: HashSet<u64> = HashSet::new();
             let mut wrap_up_reason: Option<String> = None;
             let mut _round = 0usize;
@@ -3784,6 +3785,7 @@ pub(crate) fn handle_chat_send(req: &Json, emit: &mut (dyn FnMut(Json) + Send)) 
                 }
                 let mut round_new_results = 0usize;
                 let mut round_successes = 0usize;
+                let mut round_keypoints = 0usize;
                 for (i, call) in calls.iter().enumerate() {
                     let cache_key = tool_call_key(&call.name, &call.arguments);
                     let (text, is_error) = match results[i].take() {
@@ -3819,6 +3821,14 @@ pub(crate) fn handle_chat_send(req: &Json, emit: &mut (dyn FnMut(Json) + Send)) 
                         ("round".into(), Json::Num((_round + 1).to_string())),
                     ]));
                     if !is_error { round_successes += 1; }
+                    if !is_error && (memchain_agent::tool_output_verified(&text)
+                        || !memchain_agent::blackboard::scan_flags(&text).is_empty()) {
+                        round_keypoints += 1;
+                    }
+                    if let Some(warn) = repeat_failures.record(
+                        &format!("{} {}", call.name, call.arguments), is_error) {
+                        messages.push(ChatMessage::new("system", warn));
+                    }
                     {
                         use std::hash::{Hash, Hasher};
                         let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -3835,7 +3845,7 @@ pub(crate) fn handle_chat_send(req: &Json, emit: &mut (dyn FnMut(Json) + Send)) 
                         if is_error { format!("工具执行出错：{text}") } else { text }));
                 }
                 _round += 1;
-                match continuation.record_round(round_new_results, round_successes) {
+                match continuation.record_round_ex(round_new_results, round_successes, round_keypoints) {
                     Some(memchain_agent::ContinueDecision::Extend { window, extensions }) => {
                         emit(Json::Obj(vec![
                             ("ok".into(), Json::Bool(true)),
@@ -3851,9 +3861,22 @@ pub(crate) fn handle_chat_send(req: &Json, emit: &mut (dyn FnMut(Json) + Send)) 
                         messages.push(ChatMessage::new("system", format!(
                             "【续跑检查点】已跑 {_round} 轮且仍有新进展，系统已自适应续跑（第 {extensions} 段）。不要重复已做过的调用；先在心里核对已确认事实与未验假设，沿最有希望的路线继续，能收尾就直接给最终回答。")));
                     }
+                    Some(memchain_agent::ContinueDecision::Pivot { pivot_round, .. }) => {
+                        emit(Json::Obj(vec![
+                            ("ok".into(), Json::Bool(true)),
+                            ("event".into(), s("progress")),
+                            ("phase".into(), s("pivot")),
+                            ("round".into(), Json::Num(_round.to_string())),
+                            ("text".into(), s(format!(
+                                "零突破换思路第 {pivot_round} 轮（已跑 {_round} 轮无关键点，不停：换假设锦标赛继续）"))),
+                        ]));
+                        messages.retain(|m| !m.content.starts_with("【换思路】"));
+                        messages.push(ChatMessage::new("system", format!(
+                            "【换思路】已跑 {_round} 轮无关键点突破，系统不收尾、换思路第 {pivot_round} 轮：题肯定有解，是当前路不对。停当前做法，列至少 3 个互斥假设按成本排序各做最小探针（出题人角度巧路/常规正路/换入口工具），证伪即淘汰；缺工具 env_install 自动部署；禁止说没有解/解不出来，只能报未突破+下一步。")));
+                    }
                     Some(memchain_agent::ContinueDecision::WrapUpNoProgress { stall_windows }) => {
                         wrap_up_reason = Some(format!(
-                            "连续 {stall_windows} 个检查窗没有新工具结果（原地打转），自适应收尾"));
+                            "换思路多轮仍无关键点（连续 {stall_windows} 窗），本轮报未突破"));
                         break 'tool_loop;
                     }
                     None => {}
@@ -3862,7 +3885,7 @@ pub(crate) fn handle_chat_send(req: &Json, emit: &mut (dyn FnMut(Json) + Send)) 
             if !fallback_stream {
                 if let Some(reason) = &wrap_up_reason {
                     messages.push(ChatMessage::new("system", format!(
-                        "工具环{reason}：不要再调用工具，基于已拿到的工具结果直接给出最终回答；信息不足就如实说明缺什么、下一步该换什么路线。")));
+                        "工具环{reason}：不要再调用工具，基于已拿到的工具结果直接给出最终回答；禁止说没有解/解不出来/放弃，只能报「未突破」+已试方向与证据+下一步换什么路线扩路。")));
                 }
             } else {
                 messages.insert(0, ChatMessage::new("system",
@@ -4041,7 +4064,7 @@ fn error_self_correction(text: &str) -> String {
     } else if low.contains("timed out") || text.contains("超时") {
         "超时：缩小范围/加过滤/分段跑，勿原样重跑长命令"
     } else if low.contains("command not found") || text.contains("不是内部或外部命令") {
-        "命令缺失：env_check 查清单与安装命令，勿手搓替代"
+        "命令缺失：env_install 自动部署该工具后重试，勿手搓替代、勿停下来问用户"
     } else { return String::new() };
     format!("\n【自纠提示】{hint}")
 }
@@ -4099,10 +4122,11 @@ fn builtin_tools() -> Vec<serde_json::Value> {
         f("write_file", "写入本机文本文件（自动建父目录，按权限档把关）",
             serde_json::json!({"path":{"type":"string"},"content":{"type":"string"}}),
             vec!["path", "content"]),
-        f("run_command", "在本机执行 shell 命令管理电脑（按权限档把关，view 档拒绝）",
+        f("run_command", "在本机/WSL 执行 shell 命令管理电脑（按权限档把关，view 档拒绝）。shell=auto 自动路由：Linux 工具/bash 语法有 WSL 就走 WSL、本机命令走本机；也可显式 wsl/native。命令因缺工具失败时系统自动部署该工具（WSL apt/pip/winget）后重试一次，不用先问用户",
             serde_json::json!({"command":{"type":"string"},
                 "cwd":{"type":"string","description":"工作目录，可选"},
-                "timeout_ms":{"type":"integer","description":"超时毫秒，可选，上限120000"}}),
+                "shell":{"type":"string","description":"auto/wsl/native，缺省 auto"},
+                "timeout_ms":{"type":"integer","description":"超时毫秒，可选，上限600000"}}),
             vec!["command"]),
         f("http_request", "对授权目标发 HTTP 请求（CTF/渗透 recon 与验证）",
             serde_json::json!({"url":{"type":"string"},"method":{"type":"string","description":"GET/POST/PUT/DELETE 等，缺省 GET"},
@@ -4110,8 +4134,12 @@ fn builtin_tools() -> Vec<serde_json::Value> {
                 "body":{"type":"string","description":"请求体，可选"},
                 "timeout_ms":{"type":"integer","description":"超时毫秒，上限30000"}}),
             vec!["url"]),
-        f("env_check", "自检本机 CTF 工具/环境清单（通用/Web/Pwn二进制/Reverse/Crypto/Forensics/网络/Python库分组），缺失逐个给安装命令；做 CTF/二进制分析/取证前先调它，优先用清单里的专用工具，不要手搓解析器",
-            serde_json::json!({}), vec![]),
+        f("env_check", "自检本机+WSL 的 CTF 工具/环境清单（真探测 WSL 发行版与 WSL 内工具），缺失逐个给部署路；传 need=[工具名...] 时缺的直接自动部署（缺什么部署什么）再回报。做 CTF/二进制分析/取证前先调它，优先用清单里的专用工具，不要手搓解析器",
+            serde_json::json!({"need":{"type":"array","items":{"type":"string"},"description":"本次真正需要的工具/库名，缺失自动部署，可选"}}), vec![]),
+        f("env_install", "自动部署缺失工具/环境：有 WSL 装进 WSL（apt/pip 用户级），无 WSL 走 winget/本机 pip，装后复探验证，失败明说替代。缺工具不要停下来问用户，直接调它部署",
+            serde_json::json!({"tools":{"type":"array","items":{"type":"string"},"description":"要部署的工具/库名"},
+                "why":{"type":"string","description":"为什么需要，可选"}}),
+            vec!["tools"]),
         f("recon_file", "内置轻量侦察（确定性、秒回、无需装工具）：魔数定型/大小/sha256/熵/字符串/内嵌签名偏移（binwalk-lite）/ELF·PE保护位（checksec-lite）/图片尺寸/ZIP条目/pcap头。附件或二进制先用它画像再决定深挖工具，不要先手搓 file/strings 脚本",
             serde_json::json!({"path":{"type":"string","description":"文件路径（附件 savedPath 或工作区相对路径）"}}),
             vec!["path"]),
@@ -4127,7 +4155,7 @@ fn builtin_tools() -> Vec<serde_json::Value> {
 }
 
 fn is_builtin_tool(name: &str) -> bool {
-    matches!(name, "list_dir" | "read_file" | "write_file" | "run_command" | "http_request" | "env_check" | "extract_archive" | "read_image" | "recon_file")
+    matches!(name, "list_dir" | "read_file" | "write_file" | "run_command" | "http_request" | "env_check" | "env_install" | "extract_archive" | "read_image" | "recon_file")
 }
 
 /// 视觉引擎候选（modlens 思路内置版）：已配置提供商里
@@ -4200,6 +4228,150 @@ fn read_image_tool(sb: &Sandbox, vision: Option<&VisionCtx>,
     }
     (format!("视觉引擎全部失败（{}），检查视觉模型配置/Key 后重试，不要假装已看图。",
         errs.join("；")), true)
+}
+
+/// WSL 发行版探测（0.7.2）：Windows 宿主跑 `wsl.exe -l -v`
+/// 真探测（UTF-16 解码），结果进程内缓存；非 Windows 宿主
+/// 本机即 Linux，返回 None 走原生。探测失败=无 WSL 明示，
+/// 不假装有。
+fn detect_wsl_distro(sb: &Sandbox) -> Option<String> {
+    #[cfg(not(windows))]
+    {
+        let _ = sb;
+        None
+    }
+    #[cfg(windows)]
+    {
+        use std::sync::OnceLock;
+        static CACHE: OnceLock<Option<String>> = OnceLock::new();
+        CACHE
+            .get_or_init(|| {
+                let out = sb
+                    .exec(
+                        "wsl.exe -l -v",
+                        None,
+                        Some(std::time::Duration::from_millis(10_000)),
+                    )
+                    .ok()?;
+                // wsl 输出经 cmd 管道可能已转码；stdout 文本
+                // 直接解析，零字节残留先清掉。
+                let cleaned: String =
+                    out.stdout.chars().filter(|c| *c != '\0').collect();
+                let list = memchain_core::envdeploy::parse_wsl_list(&cleaned);
+                list.iter()
+                    .find(|(_, d)| *d)
+                    .or_else(|| list.first())
+                    .map(|(n, _)| n.clone())
+            })
+            .clone()
+    }
+}
+
+/// 自动部署一个缺失工具（0.7.2 缺什么部署什么）：按计划
+/// 真执行安装命令（WSL apt/pip、winget、本机 pip），
+/// 装前播报装什么为什么、装后复探验证、失败明说替代。
+/// 返回 (报告, 是否装上)。权限 view 由 exec 拒绝并明示。
+fn deploy_tool(sb: &Sandbox, tool: &str, why_needed: &str) -> (String, bool) {
+    let distro = detect_wsl_distro(sb);
+    let plan = memchain_core::envdeploy::plan_install(
+        tool,
+        distro.as_deref(),
+        true,
+    );
+    if plan.route == "none" || plan.command.is_empty() {
+        return (
+            format!(
+                "【自动部署】{tool} 无自动部署路：{}。替代：内置 recon_file 画像、python 脚本兜底，或装 WSL 后 apt 部署；不假装可用。",
+                plan.why
+            ),
+            false,
+        );
+    }
+    let route = if plan.route.starts_with("wsl") {
+        memchain_core::envdeploy::ShellRoute::Wsl
+    } else {
+        memchain_core::envdeploy::ShellRoute::Native
+    };
+    let head = format!(
+        "【自动部署】缺 {tool}（{why_needed}），正在部署：{}。命令：{}",
+        plan.why, plan.command
+    );
+    let out = sb.exec_routed(
+        &plan.command,
+        None,
+        Some(std::time::Duration::from_millis(600_000)),
+        route,
+        distro.as_deref(),
+    );
+    match out {
+        Err(e) => (
+            format!("{head}\n部署未执行：{e}。替代：切「工作区内修改/完全权限」后重试，或手动执行上面命令。"),
+            false,
+        ),
+        Ok(o) => {
+            if o.stdout.contains("MEMCHAIN_NEED_SUDO_PASSWORD") {
+                return (
+                    format!(
+                        "{head}\n部署卡在 WSL sudo 密码：请用户在 WSL 终端输一次密码（或给当前用户免密 sudo）后重试 env_install；期间先用内置 recon_file/python 脚本兜底，不假装已装。"
+                    ),
+                    false,
+                );
+            }
+            // 装后复探：WSL 路在 WSL 内 command -v，
+            // 本机路 where/command -v；python 库 import 探。
+            let probe_cmd = if memchain_core::envdeploy::py_package(tool).is_some()
+                && memchain_core::envdeploy::tool_spec(tool).is_none()
+            {
+                format!(
+                    "python3 -c \"import {tool}\" 2>/dev/null || python -c \"import {tool}\""
+                )
+            } else if route == memchain_core::envdeploy::ShellRoute::Wsl {
+                format!("command -v {tool}")
+            } else {
+                #[cfg(windows)]
+                {
+                    format!("where {tool}")
+                }
+                #[cfg(not(windows))]
+                {
+                    format!("command -v {tool}")
+                }
+            };
+            let ok = sb
+                .exec_routed(
+                    &probe_cmd,
+                    None,
+                    Some(std::time::Duration::from_millis(30_000)),
+                    route,
+                    distro.as_deref(),
+                )
+                .map(|p| p.code == Some(0))
+                .unwrap_or(false);
+            if ok {
+                (
+                    format!("{head}\n部署成功并复探可用：{tool}（{}）", plan.route),
+                    true,
+                )
+            } else {
+                let tail: String = format!("{}\n{}", o.stdout, o.stderr)
+                    .chars()
+                    .rev()
+                    .take(800)
+                    .collect::<String>()
+                    .chars()
+                    .rev()
+                    .collect();
+                (
+                    format!(
+                        "{head}\n部署未成功（退出码 {:?}{}），复探仍不可用。输出尾部：{tail}\n替代：换路重试（WSL apt↔pip↔winget）、查网络/代理，或内置 recon_file/python 脚本兜底；不假装已装。",
+                        o.code,
+                        if o.timed_out { "，超时" } else { "" }
+                    ),
+                    false,
+                )
+            }
+        }
+    }
 }
 
 fn execute_builtin_tool_v(
@@ -4285,11 +4457,45 @@ fn execute_builtin_tool_v(
         "run_command" => {
             let cwd = get("cwd");
             let timeout = args.get("timeout_ms").and_then(|v| v.as_u64())
-                .map(|ms| std::time::Duration::from_millis(ms.min(120_000)));
-            match sb.exec(&get("command"),
-                if cwd.is_empty() { None } else { Some(Path::new(&cwd)) }, timeout) {
+                .map(|ms| std::time::Duration::from_millis(ms.min(600_000)));
+            let command = get("command");
+            let distro = detect_wsl_distro(sb);
+            let want = memchain_core::envdeploy::ShellRoute::parse(&get("shell"));
+            let (route, route_why) = memchain_core::envdeploy::route_command(
+                &command, want, distro.as_deref());
+            let cwd_ref = if cwd.is_empty() { None } else { Some(Path::new(&cwd)) };
+            let run = |cmd: &str| sb.exec_routed(cmd, cwd_ref, timeout, route, distro.as_deref());
+            match run(&command) {
                 Ok(out) => {
-                    let body = format!("退出码 {:?}{}\nstdout:\n{}\nstderr:\n{}",
+                    let mut prefix = format!(
+                        "【路由 {}：{}】\n",
+                        if route == memchain_core::envdeploy::ShellRoute::Wsl {
+                            format!("WSL {}", distro.as_deref().unwrap_or(""))
+                        } else { "本机".to_string() },
+                        route_why
+                    );
+                    let mut out = out;
+                    // 缺工具自动部署后重试一次（0.7.2：缺环境
+                    // 不停下来问，缺什么部署什么再继续跑）
+                    if out.code != Some(0) {
+                        if let Some(missing) =
+                            memchain_core::envdeploy::missing_tool_from_output(
+                                &out.stdout, &out.stderr)
+                        {
+                            let (report, installed) = deploy_tool(
+                                sb, &missing,
+                                &format!("命令「{}」需要它", command.chars().take(80).collect::<String>()));
+                            prefix.push_str(&report);
+                            prefix.push('\n');
+                            if installed {
+                                if let Ok(retry) = run(&command) {
+                                    prefix.push_str("【部署后重试原命令】\n");
+                                    out = retry;
+                                }
+                            }
+                        }
+                    }
+                    let body = format!("{prefix}退出码 {:?}{}\nstdout:\n{}\nstderr:\n{}",
                         out.code, if out.timed_out { "（超时）" } else { "" },
                         out.stdout, out.stderr);
                     let fix = if out.code != Some(0) { error_self_correction(&body) } else { String::new() };
@@ -4297,6 +4503,24 @@ fn execute_builtin_tool_v(
                 }
                 Err(e) => (format!("命令未执行：{e}"), true),
             }
+        }
+        "env_install" => {
+            let tools: Vec<String> = args.get("tools")
+                .and_then(|v| v.as_array())
+                .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+                .unwrap_or_default();
+            if tools.is_empty() {
+                return ("env_install 缺 tools：给要部署的工具/库名数组".into(), true);
+            }
+            let why = { let w = get("why"); if w.is_empty() { "解题需要".to_string() } else { w } };
+            let mut lines = Vec::new();
+            let mut all_ok = true;
+            for tool in &tools {
+                let (report, ok) = deploy_tool(sb, tool, &why);
+                all_ok &= ok;
+                lines.push(report);
+            }
+            (cap(lines.join("\n")), !all_ok)
         }
         "http_request" => {
             let url = get("url");
@@ -4447,16 +4671,56 @@ fn execute_builtin_tool_v(
                 .lines()
                 .filter_map(|l| l.trim().strip_prefix("OK "))
                 .collect();
+            // WSL 内批量探测（0.7.2 真探测发行版+WSL 工具）
+            let distro = detect_wsl_distro(sb);
+            let wsl_available: std::collections::HashSet<String> =
+                if distro.is_some() {
+                    let wprobe = format!(
+                        "for t in {}; do command -v $t >/dev/null 2>&1 && echo \"OK $t\"; done",
+                        all_tools.join(" ")
+                    );
+                    sb.exec_routed(
+                        &wprobe,
+                        None,
+                        Some(std::time::Duration::from_millis(30_000)),
+                        memchain_core::envdeploy::ShellRoute::Wsl,
+                        distro.as_deref(),
+                    )
+                    .map(|o| {
+                        o.stdout
+                            .lines()
+                            .filter_map(|l| {
+                                l.trim().strip_prefix("OK ").map(str::to_string)
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default()
+                } else {
+                    Default::default()
+                };
             let mut lines = vec![
-                "【CTF 工具/环境清单】优先用专用工具，不要手搓解析器/扫描器：Web 先 nmap/ffuf/sqlmap，二进制先 file/checksec/strings/readelf 再 gdb/pwntools，逆向 ghidra/r2/jadx/apktool，取证 binwalk/exiftool/tshark/foremost/vol，密码 hashcat/john，附件压缩包先 extract_archive。工具缺失时先把下面安装命令给用户、经同意可用 run_command 安装（pip/winget），装不上才写脚本兜底并说明。".to_string(),
+                format!(
+                    "【CTF 工具/环境清单】{}优先用专用工具，不要手搓解析器/扫描器。工具缺失不要停下来问用户：env_install 直接自动部署（有 WSL 装 WSL apt/pip、无 WSL 走 winget/本机 pip），run_command 缺工具也会自动部署后重试；装不上才写脚本兜底并说明。",
+                    match &distro {
+                        Some(d) => format!("WSL 发行版 {d} 可用，Linux 工具优先走 WSL（run_command shell=auto 自动路由）。"),
+                        None => "未探测到 WSL 发行版，Linux 工具走本机 winget/pip 或内置兜底（装 WSL 后可 apt 部署更多工具）。".to_string(),
+                    }
+                ),
             ];
             for (group, tools) in groups {
                 lines.push(format!("— {group} —"));
                 for (tool, hint) in *tools {
                     if available.contains(tool) {
-                        lines.push(format!("{tool}: 可用"));
+                        lines.push(format!("{tool}: 可用（本机）"));
+                    } else if wsl_available.contains(*tool) {
+                        lines.push(format!("{tool}: 可用（WSL，run_command 自动路由）"));
                     } else {
-                        lines.push(format!("{tool}: 缺失，安装: {hint}"));
+                        let plan = memchain_core::envdeploy::plan_install(
+                            tool, distro.as_deref(), true);
+                        lines.push(format!(
+                            "{tool}: 缺失，自动部署路 {}（env_install 部署；参考 {hint}）",
+                            plan.route
+                        ));
                     }
                 }
             }
@@ -4499,8 +4763,23 @@ fn execute_builtin_tool_v(
                     ));
                 }
             }
-            lines.push("一键装齐常用 python 库: pip install pwntools z3-solver pycryptodome requests sympy gmpy2 Pillow capstone keystone-engine unicorn sqlmap checksec.py ROPgadget ropper binwalk oletools".into());
-            lines.push("脚本兜底用法: 专用工具缺失且装不上时，用 write_file 把最小脚本写进工作区 .memchain/scripts/ 再 run_command 执行，脚本留档可复现；常用骨架 pwntools remote/process、requests 会话、z3 约束、Crypto 解密、angr 符号执行，按题现写现验。".into());
+            lines.push("脚本兜底用法: 专用工具缺失且部署失败时，用 write_file 把最小脚本写进工作区 .memchain/scripts/ 再 run_command 执行，脚本留档可复现；常用骨架 pwntools remote/process、requests 会话、z3 约束、Crypto 解密、angr 符号执行，按题现写现验。".into());
+            // need=[...] 缺什么部署什么（只部署点名的，不全装）
+            let need: Vec<String> = args.get("need")
+                .and_then(|v| v.as_array())
+                .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+                .unwrap_or_default();
+            for tool in &need {
+                let have = available.contains(tool.as_str())
+                    || wsl_available.contains(tool)
+                    || py_ok.contains(tool.as_str());
+                if have {
+                    lines.push(format!("【need】{tool} 已可用，不部署"));
+                } else {
+                    let (report, _) = deploy_tool(sb, tool, "env_check need 点名需要");
+                    lines.push(report);
+                }
+            }
             (cap(lines.join("\n")), false)
         }
         "recon_file" => {
@@ -4820,7 +5099,7 @@ impl memchain_agent::AgentCaller for MultiToolCaller {
         }
         let sb = self.sandbox.as_ref().expect("want_tools 已查沙箱");
         let tool_system = format!(
-            "{system}\n【本机工具】你运行在用户电脑上，可用 list_dir/read_file/write_file/run_command/http_request/env_check/extract_archive/read_image/recon_file 真读本机文件、解压附件压缩包、看图、侦察画像、管理电脑。图片/截图用 read_image 转结构化证据，不要声称看不了图；docx/xlsx/pptx/pdf 用 read_file 直接抽正文。工作区：{}；当前权限档：{}（view 仅可查看、workspace 限工作区内修改、full 完全权限），越界会被拒绝并回错误。附件路径在任务文本的【附件：…· 路径】标记里，压缩包先 extract_archive 解压再读，文档附件正文已自动抽取进任务文本（【文档正文抽取】块）。并行分工时只做自己子任务、只写自己负责的文件，避免与同伴冲突。需要文件内容时先调用工具再回答，不要声称读不了本机文件。CTF/二进制/取证类子任务先 env_check，优先专用工具（nmap/sqlmap/gdb/pwntools/ghidra/binwalk/exiftool/hashcat 等）不手搓，缺失给安装命令。",
+            "{system}\n【本机工具】你运行在用户电脑上，可用 list_dir/read_file/write_file/run_command/http_request/env_check/extract_archive/read_image/recon_file 真读本机文件、解压附件压缩包、看图、侦察画像、管理电脑。图片/截图用 read_image 转结构化证据，不要声称看不了图；docx/xlsx/pptx/pdf 用 read_file 直接抽正文。工作区：{}；当前权限档：{}（view 仅可查看、workspace 限工作区内修改、full 完全权限），越界会被拒绝并回错误。附件路径在任务文本的【附件：…· 路径】标记里，压缩包先 extract_archive 解压再读，文档附件正文已自动抽取进任务文本（【文档正文抽取】块）。并行分工时只做自己子任务、只写自己负责的文件，避免与同伴冲突。需要文件内容时先调用工具再回答，不要声称读不了本机文件。CTF/二进制/取证类子任务先 env_check，优先专用工具（nmap/sqlmap/gdb/pwntools/ghidra/binwalk/exiftool/hashcat 等）不手搓，缺失 env_install 自动部署。",
             strip_verbatim_str(&sb.workspace().to_string_lossy()),
             self.perm
         );
@@ -4833,6 +5112,7 @@ impl memchain_agent::AgentCaller for MultiToolCaller {
         // 收尾；bootstrap 限轮是规划步防独跑，保留硬封顶
         let bootstrap_capped = system.contains("【bootstrap限轮:");
         let mut continuation = memchain_agent::ToolContinuation::with_first_window(round_cap);
+        let mut repeat_failures = memchain_agent::RepeatFailureTracker::new();
         let mut result_hashes: HashSet<u64> = HashSet::new();
         let mut wrap_up_reason: Option<String> = None;
         let mut _round = 0usize;
@@ -4973,8 +5253,17 @@ impl memchain_agent::AgentCaller for MultiToolCaller {
             });
             let mut round_new_results = 0usize;
             let mut round_successes = 0usize;
+            let mut round_keypoints = 0usize;
             for (call, (text, is_error, scan_text)) in calls.iter().zip(results) {
                 if !is_error { round_successes += 1; }
+                if !is_error && (memchain_agent::tool_output_verified(&scan_text)
+                    || !memchain_agent::blackboard::scan_flags(&scan_text).is_empty()) {
+                    round_keypoints += 1;
+                }
+                if let Some(warn) = repeat_failures.record(
+                    &format!("{} {}", call.name, call.arguments), is_error) {
+                    messages.push(ChatMessage::new("system", warn));
+                }
                 {
                     use std::hash::{Hash, Hasher};
                     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -5011,7 +5300,7 @@ impl memchain_agent::AgentCaller for MultiToolCaller {
             }
             _round += 1;
             if !bootstrap_capped {
-                match continuation.record_round(round_new_results, round_successes) {
+                match continuation.record_round_ex(round_new_results, round_successes, round_keypoints) {
                     Some(memchain_agent::ContinueDecision::Extend { window, extensions }) => {
                         on_event("thinking", &format!(
                             "长推理自适应续跑第 {extensions} 段（已跑 {_round} 轮仍有新进展，续跑窗 {window} 轮，无硬停）"));
@@ -5019,9 +5308,16 @@ impl memchain_agent::AgentCaller for MultiToolCaller {
                         messages.push(ChatMessage::new("system", format!(
                             "【续跑检查点】已跑 {_round} 轮且仍有新进展，系统已自适应续跑（第 {extensions} 段）。不要重复已做过的调用，沿最有希望的路线继续，能收尾就直接给本步产出。")));
                     }
+                    Some(memchain_agent::ContinueDecision::Pivot { pivot_round, .. }) => {
+                        on_event("thinking", &format!(
+                            "零突破换思路第 {pivot_round} 轮（已跑 {_round} 轮无关键点，不停：换假设继续）"));
+                        messages.retain(|m| !m.content.starts_with("【换思路】"));
+                        messages.push(ChatMessage::new("system", format!(
+                            "【换思路】已跑 {_round} 轮无关键点，系统不收尾、换思路第 {pivot_round} 轮：题肯定有解，是当前路不对。停当前做法，列互斥假设做最小探针证伪淘汰，缺工具 env_install 自动部署；禁止说没有解/解不出来，本步产出写 FACT/INTENT 换路方向。")));
+                    }
                     Some(memchain_agent::ContinueDecision::WrapUpNoProgress { stall_windows }) => {
                         wrap_up_reason = Some(format!(
-                            "连续 {stall_windows} 个检查窗没有新工具结果（原地打转），自适应收尾"));
+                            "换思路多轮仍无关键点（连续 {stall_windows} 窗），本路报未突破交主路扩路"));
                         break 'lane_loop;
                     }
                     None => {}
@@ -5032,7 +5328,7 @@ impl memchain_agent::AgentCaller for MultiToolCaller {
             "system",
             match &wrap_up_reason {
                 Some(reason) => format!(
-                    "工具环{reason}：不要再调用工具，基于已拿到的工具结果直接给出本步产出；信息不足就如实说明缺什么。"),
+                    "工具环{reason}：不要再调用工具，基于已拿到的工具结果直接给出本步产出；禁止说没有解/解不出来，只能报未突破+已试证据+下一步换路方向（FACT/INTENT）。"),
                 None => "规划步轮次已到（bootstrap 限轮），不要再调用工具，基于已拿到的工具结果直接给出本步产出；信息不足就如实说明缺什么。".to_string(),
             },
         ));

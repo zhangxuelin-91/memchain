@@ -13,9 +13,10 @@ use std::time::{Duration, Instant};
 use crate::error::{CoreError, CoreResult};
 use crate::sandbox::Sandbox;
 
-/// 默认超时 30s，上限 120s（与 sidecar 一致）。
+/// 默认超时 30s，上限 600s（0.7.2：自动部署 apt/pip/
+/// winget 常超 120s，上限放宽到 10 分钟，默认不变）。
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
-pub const MAX_TIMEOUT: Duration = Duration::from_secs(120);
+pub const MAX_TIMEOUT: Duration = Duration::from_secs(600);
 /// stdout/stderr 各自保留上限（字节），超出截断并标记（与 sidecar 一致）。
 pub const MAX_OUTPUT_BYTES: usize = 200_000;
 
@@ -59,8 +60,58 @@ impl Sandbox {
         }
         // cwd 按「写」口径把关：Workspace 档限 workspace 内（含穿越/链接拦截）。
         let cwd = self.resolve(cwd.unwrap_or(Path::new("")), true)?;
-        let timeout = timeout.unwrap_or(DEFAULT_TIMEOUT).min(MAX_TIMEOUT);
+        self.exec_resolved(command, &cwd, timeout)
+    }
 
+    /// 路由执行（0.7.2）：route=Wsl 且 Windows 宿主时经
+    /// `wsl.exe -d <distro> --cd <cwd> -- bash -lc` 在 WSL
+    /// 内跑（cwd 用 Windows 路径，wsl --cd 自动映射 /mnt）；
+    /// 非 Windows 宿主 WSL 即本机 sh。权限档与 exec 同口径。
+    pub fn exec_routed(
+        &self,
+        command: &str,
+        cwd: Option<&Path>,
+        timeout: Option<Duration>,
+        route: crate::envdeploy::ShellRoute,
+        wsl_distro: Option<&str>,
+    ) -> CoreResult<ExecOutput> {
+        if command.trim().is_empty() {
+            return Err(CoreError::InvalidInput("缺 command".to_string()));
+        }
+        if !self.mode().allows_exec() {
+            return Err(CoreError::PermissionDenied(
+                "当前是「仅可查看」权限，不能执行命令".to_string(),
+            ));
+        }
+        let cwd = self.resolve(cwd.unwrap_or(Path::new("")), true)?;
+        #[cfg(windows)]
+        let effective = if route == crate::envdeploy::ShellRoute::Wsl {
+            match wsl_distro {
+                Some(d) => crate::envdeploy::wsl_wrap(
+                    d,
+                    Some(&cwd.to_string_lossy()),
+                    command,
+                ),
+                None => command.to_string(),
+            }
+        } else {
+            command.to_string()
+        };
+        #[cfg(not(windows))]
+        let effective = {
+            let _ = (route, wsl_distro);
+            command.to_string()
+        };
+        self.exec_resolved(&effective, &cwd, timeout)
+    }
+
+    fn exec_resolved(
+        &self,
+        command: &str,
+        cwd: &Path,
+        timeout: Option<Duration>,
+    ) -> CoreResult<ExecOutput> {
+        let timeout = timeout.unwrap_or(DEFAULT_TIMEOUT).min(MAX_TIMEOUT);
         let mut cmd = shell_command(command);
         cmd.current_dir(&cwd)
             .stdin(Stdio::null())

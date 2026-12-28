@@ -1137,6 +1137,9 @@ fn execute_multi_impl(
                         scope.spawn(move || {
                             let mut my_steps: Vec<StepResult> = Vec::new();
                             let mut idle_since: Option<Instant> = None;
+                            // 剪枝不误杀有进展路（0.7.2）：宽限期内
+                            // 黑板有新事实=慢路还在推进，宽限重置
+                            let mut prune_fact_baseline = 0usize;
                             loop {
                                 if stop.stopped()
                                     || lane_pruned[wi].load(std::sync::atomic::Ordering::SeqCst) {
@@ -1341,6 +1344,11 @@ fn execute_multi_impl(
                                         }
                                     }
                                     let since = *idle_since.get_or_insert_with(Instant::now);
+                                    if board.fact_count() > prune_fact_baseline {
+                                        prune_fact_baseline = board.fact_count();
+                                        idle_since = Some(Instant::now());
+                                    }
+                                    let since = idle_since.unwrap_or(since);
                                     if grace > Duration::ZERO
                                         && any_ok.load(std::sync::atomic::Ordering::SeqCst)
                                         && active == 1

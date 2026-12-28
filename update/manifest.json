@@ -1,8 +1,8 @@
 {
-  "version": "0.7.1",
-  "packageUrl": "package-0.7.1.json",
-  "sha256": "f160f39a6a5bd4375a203332bc95475516ebcb652bce71d1952bc209c8f58e5f",
-  "notes": "0.7.1：播报去模板真实推理+解题强制执行/中途共享/已验证早停+新建不卡+运行标识提示音+游戏房间删IP解封+右侧真实时+控制台实时成功链红线",
+  "version": "0.7.2",
+  "packageUrl": "package-0.7.2.json",
+  "sha256": "5386cf3fe9645f2aa806eeb31583d8c6e701fe8bdcc5a40c2b1c0c04b7dca99e",
+  "notes": "0.7.2：环境自检自动部署WSL路由缺什么部署什么+零突破换思路不停+禁判无解强化+关键点进展重复失败拦截",
   "installer": {
     "version": "0.7.1",
     "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.7.1/MemChain_0.7.1_x64-setup.exe",

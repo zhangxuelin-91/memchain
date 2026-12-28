@@ -15,6 +15,7 @@
 
 pub mod archive;
 pub mod doctext;
+pub mod envdeploy;
 pub mod error;
 pub mod exec;
 pub mod policy;

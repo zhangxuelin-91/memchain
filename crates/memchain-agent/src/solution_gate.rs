@@ -16,7 +16,14 @@ const NO_SOLUTION_PHRASES: &[&str] = &[
     "没有flag", "没有答案", "不存在解", "不存在解法",
     "不存在方法", "不存在办法", "不存在flag", "不存在答案",
     "不可解", "无法解出", "无法破解", "无法求解", "无法完成",
-    "不能解出", "不可能解出", "不可能完成", "no solution",
+    "不能解出", "不可能解出", "不可能完成",
+    // 0.7.2 扩充：口语化放弃/停滞措辞同样拦（方向级
+    // 「放弃该方向」由方向豁免放行）
+    "解不出来", "做不出来", "搞不定", "没法解", "没办法解",
+    "无法继续", "没法继续", "只能放弃", "建议放弃", "放弃吧",
+    "到此为止", "只能这样了", "求不出来", "拿不到flag",
+    "得不到flag", "无法得出", "无从下手", "束手无策",
+    "no solution", "cannot solve", "can't solve", "give up",
     "unsolvable", "impossible to solve", "there is no solution",
     "there is no flag", "there is no answer",
 ];
@@ -39,7 +46,8 @@ pub fn detect_no_solution_claim(text: &str) -> Option<String> {
             && !["结论", "因此", "所以", "最终"].iter().any(|p| s.contains(p)) {
             continue;
         }
-        if ["此路", "该方向", "这个方向", "该假设", "此假设", "这条路", "该入口"]
+        if ["此路", "该方向", "这个方向", "该假设", "此假设", "这条路", "该入口",
+            "放弃该", "放弃这条", "放弃此"]
             .iter().any(|p| s.contains(p))
             && !["此题", "这道题", "整体", "全部", "所有方向", "题目本身"]
                 .iter().any(|p| s.contains(p)) {
