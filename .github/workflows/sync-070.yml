@@ -1,0 +1,41 @@
+name: Sync 0.7.0
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+  actions: write
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Sync zip to main, tag and dispatch Windows build
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          cp memchain-repo-0.7.0.zip /tmp/repo.zip
+          mkdir -p /tmp/extract
+          unzip -q /tmp/repo.zip -d /tmp/extract
+          test -d /tmp/extract/memchain
+          python3 -c 'import json; m=json.load(open("/tmp/extract/memchain/update/manifest.json")); p=json.load(open("/tmp/extract/memchain/package.json")); assert m["version"]=="0.7.0", m["version"]; assert p["version"]=="0.7.0", p["version"]; assert "0.7.0" in m["notes"][0], m["notes"][0]; print("zip manifest", m)'
+          git fetch origin main --tags
+          git show origin/main:update/manifest.json > /tmp/remote-manifest.json
+          python3 -c 'import json; v=json.load(open("/tmp/remote-manifest.json"))["version"]; t=tuple(int(x) for x in v.split(".")); assert t <= (0,7,0), v; print("remote version", v)'
+          git checkout -B main origin/main
+          cp -a .github/workflows /tmp/workflows-preserve
+          rsync -a --delete --exclude .git /tmp/extract/memchain/ ./
+          rm -rf .github/workflows
+          mkdir -p .github
+          cp -a /tmp/workflows-preserve .github/workflows
+          rm -f memchain-repo-0.7.0.zip .github/workflows/sync-070.yml
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git status --short
+          if git diff --cached --quiet; then echo "No changes to sync"; else git commit -m "0.7.0 诊断日志关键点迭代"; git push origin main; fi
+          if git rev-parse v0.7.0 >/dev/null 2>&1; then echo "Tag v0.7.0 already exists"; else git tag -a v0.7.0 -m "忆链 v0.7.0"; git push origin v0.7.0; fi
+          gh workflow run build-windows.yml --ref v0.7.0 -f release_tag=v0.7.0
+          echo "Dispatched Build Windows Installer for v0.7.0"
