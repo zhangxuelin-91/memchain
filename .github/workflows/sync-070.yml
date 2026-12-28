@@ -1,6 +1,7 @@
 name: Sync 0.7.0
 on:
-  workflow_dispatch:
+  push:
+    branches: [tmp-0.7.0]
 permissions:
   contents: write
   actions: write
