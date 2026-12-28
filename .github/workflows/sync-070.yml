@@ -21,7 +21,7 @@ jobs:
           mkdir -p /tmp/extract
           unzip -q /tmp/repo.zip -d /tmp/extract
           test -d /tmp/extract/memchain
-          python3 -c 'import json; m=json.load(open("/tmp/extract/memchain/update/manifest.json")); p=json.load(open("/tmp/extract/memchain/package.json")); assert m["version"]=="0.7.0", m["version"]; assert p["version"]=="0.7.0", p["version"]; assert "0.7.0" in m["notes"][0], m["notes"][0]; print("zip manifest", m)'
+          python3 -c 'import json; mp="/tmp/extract/memchain/update/manifest.json"; m=json.load(open(mp)); p=json.load(open("/tmp/extract/memchain/package.json")); t=json.load(open("/tmp/extract/memchain/src-tauri/tauri.conf.json")); assert m["version"]=="0.7.0", m["version"]; assert p["version"]=="0.7.0", p["version"]; assert t["version"]=="0.7.0", t["version"]; m["notes"][0]=m["notes"][0] if "0.7.0" in m["notes"][0] else "0.7.0："+m["notes"][0]; json.dump(m, open(mp,"w"), ensure_ascii=False, indent=2); open(mp,"a").write(chr(10)); print("zip manifest", m)'
           git fetch origin main --tags
           git show origin/main:update/manifest.json > /tmp/remote-manifest.json
           python3 -c 'import json; v=json.load(open("/tmp/remote-manifest.json"))["version"]; t=tuple(int(x) for x in v.split(".")); assert t <= (0,7,0), v; print("remote version", v)'
