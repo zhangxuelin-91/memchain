@@ -40,7 +40,7 @@ jobs:
           Invoke-WebRequest "https://nodejs.org/dist/$nodeVer/$zip" -OutFile $zip
           Expand-Archive $zip -DestinationPath node-dist -Force
           New-Item -ItemType Directory -Force sidecar/runtime | Out-Null
-          Copy-Item "node-dist/node-$nodeVer-win-x64/node.exe" sidecar/runtime/node.exe
+          Copy-Item "node-dist/node-$nodeVer-win-x64/node.exe" sidecar/runtime/node.exe; New-Item -ItemType Directory -Force src-tauri/node | Out-Null; Copy-Item "node-dist/node-$nodeVer-win-x64/node.exe" src-tauri/node/node.exe
           & sidecar/runtime/node.exe --version
       - name: 安装前端依赖并构建
         shell: pwsh
