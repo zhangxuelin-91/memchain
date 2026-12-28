@@ -4,9 +4,9 @@
   "sha256": "0740bdc49ad4cb44fa7beb46116f56e4698dd610d0c4ca56f4133fe3b6797770",
   "notes": "0.7.4：解题续聊强制执行黑板+剪枝去重关键点对冲+死循环拦截换假设+难度自适应路数+token对齐",
   "installer": {
-    "version": "0.7.3",
-    "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.7.3/MemChain_0.7.3_x64-setup.exe",
-    "notes": "0.7.3 安装包（0.7.4 出包后回填）",
-    "sha256": "2fff5a071f1440c4f7fe3c719c042b84ca7b9ac2135ff8d97d2a2f7a347a7cd2"
+    "version": "0.7.4",
+    "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.7.4/MemChain_0.7.4_x64-setup.exe",
+    "notes": "0.7.4 安装包",
+    "sha256": "40904f100455d41448577c0f8fc50bff89e3e417182be9552a5ac6b662d8b56c"
   }
 }
