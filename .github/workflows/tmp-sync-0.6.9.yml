@@ -63,3 +63,5 @@ jobs:
           gh workflow run build-windows.yml --ref v0.6.9
           sleep 8
           gh run list --workflow build-windows.yml --limit 5
+# v3 retrigger after main workflow update
+
