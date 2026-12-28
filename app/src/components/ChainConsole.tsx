@@ -15,7 +15,7 @@ import McSelect from './McSelect';
 import NarrationPanel from './NarrationPanel';
 import type { TraceEventLike } from '../lib/narration';
 import { laneRateSnapshot, laneRateSubscribe } from '../lib/laneRate';
-import { successPathIds } from '../lib/successPath';
+import { successLinks } from '../lib/successPath';
 import { useTokRate } from '../lib/tokRate';
 
 /** 控制台 token 实时汇总（0.6.3）：多智能体/超级智能体各路
@@ -187,16 +187,36 @@ export function MemoryTree({ nodes, selectedId, onSelect, successIds }: MemoryTr
   const [collapsed, setCollapsed] = useState<ReadonlySet<string>>(new Set());
   const path = useMemo(() => ancestorSet(nodes, selectedId), [nodes, selectedId]);
   const wrapRef = useRef<HTMLDivElement>(null);
-  // 选中项在折叠子树里时自动展开祖先，否则列表里找不到它
+  const successKeyRef = useRef('');
+  // 选中项在折叠子树里时自动展开祖先，否则列表里找不到它；
+  // 成功链节点同理（U3）：红线节点被折叠藏住等于断链
   useEffect(() => {
-    if (!selectedId) return;
+    const expand = new Set<string>();
+    for (const id of path) if (id !== selectedId) expand.add(id);
+    // 成功集变化时才展开祖先，不与用户手动折叠反复打架
+    const successKey = successIds?.size
+      ? [...successIds].sort().join('|') : '';
+    if (successKey && successKey !== successKeyRef.current) {
+      successKeyRef.current = successKey;
+      const byId2 = new Map(nodes.map((n) => [n.id, n]));
+      for (const id of successIds!) {
+        let cur = byId2.get(id)?.parent ?? null;
+        const seen = new Set<string>();
+        while (cur && !seen.has(cur)) {
+          seen.add(cur);
+          expand.add(cur);
+          cur = byId2.get(cur)?.parent ?? null;
+        }
+      }
+    }
+    if (!expand.size) return;
     setCollapsed((prev) => {
-      if (![...path].some((id) => id !== selectedId && prev.has(id))) return prev;
+      if (![...expand].some((id) => prev.has(id))) return prev;
       const next = new Set(prev);
-      for (const id of path) if (id !== selectedId) next.delete(id);
+      for (const id of expand) next.delete(id);
       return next;
     });
-  }, [selectedId, path]);
+  }, [selectedId, path, successIds, nodes]);
   if (rows.length === 0) {
     return (
       <div className="chain" id="chain">
@@ -869,9 +889,11 @@ type LayoutMode = 'dagre-tb' | 'dagre-lr' | 'tree-lr' | 'tree-tb';
 
 export function GraphCanvas({
   nodes, selectedId, onSelect, onClearSelection, multiSelectedIds,
-  replayVisibleIds, active = true, sessionId, successIds,
+  replayVisibleIds, active = true, sessionId, successIds, successEdges,
 }: {
   successIds?: ReadonlySet<string>;
+  /** 支撑→GOAL 虚拟红边（U3：GOAL parent 只挂首个支撑） */
+  successEdges?: { from: string; to: string }[];
   nodes: MemoryNode[];
   /** 节点拖拽位置按会话持久化 */
   sessionId?: string | null;
@@ -896,6 +918,32 @@ export function GraphCanvas({
   const viewRef = useRef(view);
   viewRef.current = view;
   const [collapsed, setCollapsed] = useState<ReadonlySet<string>>(new Set());
+  // 成功链节点被折叠藏住时展开其祖先，红线不断链（U3）；
+  // 成功集变化时才展开，不与用户手动折叠反复打架
+  const successKeyRef = useRef('');
+  useEffect(() => {
+    if (!successIds?.size) return;
+    const successKey = [...successIds].sort().join('|');
+    if (successKey === successKeyRef.current) return;
+    successKeyRef.current = successKey;
+    const byId2 = new Map(nodes.map((n) => [n.id, n]));
+    const expand = new Set<string>();
+    for (const id of successIds) {
+      let cur = byId2.get(id)?.parent ?? null;
+      const seen = new Set<string>();
+      while (cur && !seen.has(cur)) {
+        seen.add(cur);
+        expand.add(cur);
+        cur = byId2.get(cur)?.parent ?? null;
+      }
+    }
+    setCollapsed((prev) => {
+      if (![...expand].some((id) => prev.has(id))) return prev;
+      const next = new Set(prev);
+      for (const id of expand) next.delete(id);
+      return next;
+    });
+  }, [successIds, nodes]);
   const [size, setSize] = useState({ w: 0, h: 0 });
   const wrapRef = useRef<HTMLDivElement>(null);
   const layout = useMemo(
@@ -1310,6 +1358,47 @@ export function GraphCanvas({
           && !(successIds?.has(n.id) && successIds?.has(parentId)),
       });
     }
+    // 支撑→GOAL 虚拟红边（U3）：GOAL 树 parent 只挂第一个
+    // 支撑，其余支撑靠虚拟边连到 GOAL，成功红线整条连通
+    if (successEdges?.length) {
+      const visibleIds = new Set(layout.visible.map((n) => n.id));
+      for (const e of successEdges) {
+        if (!visibleIds.has(e.from) || !visibleIds.has(e.to)) continue;
+        if (replayVisibleIds
+          && (!replayVisibleIds.has(e.from) || !replayVisibleIds.has(e.to)))
+          continue;
+        if (cull && !renderedIds.has(e.from) && !renderedIds.has(e.to))
+          continue;
+        const a = eff.placed.get(e.from)!;
+        const b = eff.placed.get(e.to)!;
+        let d: string;
+        if (isDagre) {
+          if (dir === 'tb') {
+            const y0 = a.y + PILL_H; const y1 = b.y;
+            const my = Math.max(22, (y1 - y0) / 2);
+            d = `M${a.cx},${y0} C${a.cx},${y0 + my} ${b.cx},${y1 - my} ${b.cx},${y1}`;
+          } else {
+            const x0 = a.x + PILL_W; const x1 = b.x;
+            const mx = Math.max(26, (x1 - x0) / 2);
+            d = `M${x0},${a.cy} C${x0 + mx},${a.cy} ${x1 - mx},${b.cy} ${x1},${b.cy}`;
+          }
+        } else if (dir === 'lr') {
+          const x0 = a.x + CARD_W; const y0 = a.cy;
+          const x1 = b.x; const y1 = b.cy;
+          const mx = x0 + Math.max(18, (x1 - x0) / 2);
+          d = `M${x0},${y0} H${mx} V${y1} H${x1}`;
+        } else {
+          const x0 = a.cx; const y0 = a.y + CARD_H;
+          const x1 = b.cx; const y1 = b.y;
+          const my = y0 + Math.max(18, (y1 - y0) / 2);
+          d = `M${x0},${y0} V${my} H${x1} V${y1}`;
+        }
+        out.push({
+          id: `success-${e.from}-${e.to}`, d, onPath: false,
+          success: true, color: '#e5484d', width: 2, dim: false,
+        });
+      }
+    }
     // Cairn 网状交叉边：共享 TAG/语义键的节点间语义关联细线
     // （每节点最多 3 条、总量封顶，防糊成一团）
     if (isDagre) {
@@ -1355,7 +1444,7 @@ export function GraphCanvas({
       }
     }
     return out;
-  }, [layout, eff, dir, isDagre, path, selectedId, multiSelectedIds, replayVisibleIds, cull, renderedIds, successIds]);
+  }, [layout, eff, dir, isDagre, path, selectedId, multiSelectedIds, replayVisibleIds, cull, renderedIds, successIds, successEdges]);
 
   if (!nodes.length) {
     return (
@@ -1472,6 +1561,10 @@ export interface ChainConsoleProps {
   narrationEvents?: TraceEventLike[];
   narrationStartedAt?: number;
   narrationLive?: boolean;
+  /** U1 本轮绑定：轮次键/标签（本轮实时·上一轮）/等待首帧 */
+  narrationRoundKey?: string;
+  narrationRoundLabel?: string;
+  narrationWaiting?: boolean;
   /** WP 生成：最新黑板快照 + 本对话消息轨迹 + 导出落盘 */
   board?: BoardSnapshot | null;
   messages?: Message[];
@@ -1596,8 +1689,9 @@ export default function ChainConsole(p: ChainConsoleProps) {
     setEditDrafts((prev) => ({ ...prev, [draftKey(d.id)]: d }));
   const sel = p.nodes.find((n) => n.id === p.selectedId) ?? null;
   const hints = p.nodes.filter((n) => n.kind.includes('Hint'));
-  const successIds = useMemo(
-    () => successPathIds(p.nodes, p.board), [p.nodes, p.board]);
+  const success = useMemo(
+    () => successLinks(p.nodes, p.board), [p.nodes, p.board]);
+  const successIds = success.ids;
   const mistakes = p.nodes.filter((n) => n.mistake || n.kind.includes('记错'));
   const tagOf = tagIndexMap(p.nodes);
   /** 点任意节点（图谱/树/Hints/记错本/Log）都同步切到详情页签看该节点 */
@@ -1993,6 +2087,7 @@ export default function ChainConsole(p: ChainConsoleProps) {
           multiSelectedIds={multiSet}
           replayVisibleIds={replayVisibleIds}
           successIds={successIds}
+          successEdges={success.edges}
           active={p.open !== false}
         />
         <div id="graphSide">
@@ -2171,15 +2266,18 @@ export default function ChainConsole(p: ChainConsoleProps) {
           )}
           {sideTab === 'narration' && (
             <div className="side-page on">
-              {(p.narrationEvents?.length ?? 0) > 0 ? (
-                <NarrationPanel events={p.narrationEvents ?? []}
+              {(p.narrationEvents?.length ?? 0) > 0 || p.narrationWaiting ? (
+                <NarrationPanel key={p.narrationRoundKey ?? 'narration'}
+                  events={p.narrationEvents ?? []}
                   live={p.narrationLive}
+                  waiting={p.narrationWaiting}
+                  roundLabel={p.narrationRoundLabel}
                   startedAt={p.narrationStartedAt} />
               ) : (
                 <div className="empty">暂无过程播报<br />
                   <span style={{ fontSize: 12 }}>
-                    发起解题/多智能体后，这里与对话进度流同步播报
-                    当前阶段、各路在做什么、已产出的事实和卡点
+                    发起一轮后，这里与对话进度流同步播报
+                    各路真实状态、已产出的事实和卡点
                   </span></div>
               )}
             </div>

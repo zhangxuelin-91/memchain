@@ -94,6 +94,7 @@ fn board_json(b: &memchain_agent::Blackboard) -> Json {
             ("text".into(), s(f.text.clone())),
             ("source".into(), s(f.source.clone())),
             ("evidence".into(), opt_s(&f.evidence)),
+            ("createdMs".into(), Json::Num(f.created_ms.to_string())),
             ("refuted".into(), Json::Bool(b.refuted.contains(&f.id))),
             ("correctedBy".into(), match b.corrected.get(&f.id) {
                 Some(n) => Json::Num(n.to_string()),
@@ -111,11 +112,14 @@ fn board_json(b: &memchain_agent::Blackboard) -> Json {
             ("done".into(), Json::Bool(it.done)),
             ("doneBy".into(), opt_s(&it.done_by)),
         ])).collect())),
-        ("hints".into(), Json::Arr(b.hints.iter().enumerate().map(|(i, h)| Json::Obj(vec![
-            ("id".into(), Json::Num(i.to_string())),
+        ("hints".into(), Json::Arr(b.hints.iter().map(|h| Json::Obj(vec![
+            ("id".into(), Json::Num(h.id.to_string())),
             ("text".into(), s(h.text.clone())),
             ("source".into(), s(h.source.clone())),
+            ("createdMs".into(), Json::Num(h.created_ms.to_string())),
             ("absorbedBy".into(), opt_s(&h.absorbed_by)),
+            ("absorbedByAll".into(), Json::Arr(h.absorbed_by_all.iter()
+                .map(|w| s(w.clone())).collect())),
         ])).collect())),
         ("goal".into(), match &b.goal {
             Some((who, text)) => Json::Obj(vec![
@@ -935,6 +939,10 @@ fn search_memory_db(
         None => store.list_mistakes(2000).map_err(store_err)?,
     }
     .into_iter()
+    // [0.7.5-B M2] 过期的待确认死路不再注入避开提示（待复核），
+    // 普通记错永不过期不受影响
+    .filter(|m| !memchain_memory::is_expired_pending_source(
+        &m.source, memchain_storage::now_ms()))
     .map(|m| Mistake {
         id: m.id,
         node_id: m.node_id,
@@ -3455,6 +3463,10 @@ pub(crate) fn handle_chat_send(req: &Json, emit: &mut (dyn FnMut(Json) + Send)) 
                                     || h.mistake_blocked.is_some()
                             })
                             .collect();
+                        // [0.7.5-B K3] gate_recall 生产接线：断崖/近重复/
+                        // 否定压制，纠正与记错拦截命中绕过不误杀
+                        let (hits, _gate_decisions) =
+                            memchain_memory::gate_injection_hits(&query, hits);
                         let packed = pack_injection_for_query(&hits, 3200, &query);
                         if !packed.items.is_empty() || !out.intent_frontier.is_empty() {
                             let mut block = String::new();
@@ -3533,6 +3545,8 @@ pub(crate) fn handle_chat_send(req: &Json, emit: &mut (dyn FnMut(Json) + Send)) 
                       // status/search/sync 加载，聊天用不到新包）
                       ensure_pack_loaded(&ctx.data_dir);
                       let (kq, _) = memchain_memory::quote_aware_query(&content);
+                      // [0.7.5-B K2] 附件画像并入查询（展开在检索后时画像先行）
+                      let kq = format!("{kq} {}", memchain_knowledge::attachment_profile_query(&content));
                       if let Some(block) = memchain_knowledge::injection_block(&refs, &kq) {
                         inj_blocks.push(("知识库", 4, block));
                       }
@@ -5126,22 +5140,46 @@ impl MultiToolCaller {
         cancel: &std::sync::atomic::AtomicBool,
         effort: Option<ReasoningEffort>,
     ) -> Result<String, String> {
+        // watcher 线程把借用 cancel 转发到 Arc 供 reader
+        // 线程轮询；scope 保证 watcher 不活过本调用
+        let cancel_arc = std::sync::Arc::new(
+            std::sync::atomic::AtomicBool::new(
+                cancel.load(std::sync::atomic::Ordering::SeqCst)));
+        let stream_done = std::sync::Arc::new(
+            std::sync::atomic::AtomicBool::new(false));
+        std::thread::scope(|scope| {
+            let arc = cancel_arc.clone();
+            let done = stream_done.clone();
+            scope.spawn(move || {
+                while !done.load(std::sync::atomic::Ordering::SeqCst) {
+                    if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                        arc.store(true, std::sync::atomic::Ordering::SeqCst);
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            });
+            let result = (|| {
         let mut last_err = String::new();
         for include_usage in [true, false] {
             // 推理等级与工具环同口径：纯文本/回退路也带 effort
             // （汇总步由 caller 传降档后的 effort）
             let opts = ChatOptions { include_usage,
                 reasoning_effort: effort, ..ChatOptions::default() };
-            let stream = match client.chat_stream(&slot.model, messages, &opts) {
-                Ok(st) => st,
-                Err(e) => { last_err = e.to_string(); continue; }
-            };
+            // B3 流式真取消：reader 线程+channel，cancel
+            // 置位 ≤50ms 断开迭代（旧口径阻塞 socket read，
+            // 剪枝后仍绑架墙钟）；idle 静默超档超时断流。
+            // watcher 把 &AtomicBool 转发到 Arc 供 reader 用
+            let stream = client.chat_stream_cancellable(
+                &slot.model, messages, &opts, cancel_arc.clone());
             let mut out = String::new();
             let mut stream_err: Option<String> = None;
             let stream_t0 = std::time::Instant::now();
             let mut ttft_sent = false;
+            let mut line_buf = String::new();
             for chunk in stream {
                 if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                    cancel_arc.store(true, std::sync::atomic::Ordering::SeqCst);
                     return Err(memchain_agent::LANE_CANCELLED.to_string());
                 }
                 match chunk {
@@ -5156,9 +5194,18 @@ impl MultiToolCaller {
                             let rn = memchain_agent::estimate_tokens(&c.reasoning_content);
                             let n = memchain_agent::estimate_tokens(&c.content) + rn;
                             if n > 0 { on_event("token-est", &n.to_string()); }
-                            // 推理 token 单列（总量的子集）
                             if rn > 0 { on_event("reasoning-est", &rn.to_string()); }
                             out.push_str(&c.content);
+                            // B1 流式逐行上板：协议行一完整
+                            // 即广播（execute 过滤 FACT 等行）
+                            line_buf.push_str(&c.content);
+                            while let Some(i) = line_buf.find('\n') {
+                                let line: String = line_buf.drain(..=i).collect();
+                                let line = line.trim();
+                                if !line.is_empty() {
+                                    on_event("lane-line", line);
+                                }
+                            }
                         }
                         if let Some(u) = c.usage {
                             if let Some(n) = u.completion_tokens {
@@ -5169,7 +5216,12 @@ impl MultiToolCaller {
                             }
                         }
                     }
-                    Err(e) => { stream_err = Some(e.to_string()); break; }
+                    Err(e) => {
+                        if e.is_cancelled() {
+                            return Err(memchain_agent::LANE_CANCELLED.to_string());
+                        }
+                        stream_err = Some(e.to_string()); break;
+                    }
                 }
             }
             match stream_err {
@@ -5180,6 +5232,10 @@ impl MultiToolCaller {
             }
         }
         Err(last_err)
+            })();
+            stream_done.store(true, std::sync::atomic::Ordering::SeqCst);
+            result
+        })
     }
 }
 
@@ -5210,14 +5266,26 @@ impl memchain_agent::AgentCaller for MultiToolCaller {
         on_event: &(dyn Fn(&str, &str) + Sync),
         cancel: &std::sync::atomic::AtomicBool,
     ) -> Result<String, String> {
+        self.call_cancellable_inbox(slot, system, user, on_event, cancel,
+            &|| String::new())
+    }
+    fn call_cancellable_inbox(
+        &self,
+        slot: &memchain_agent::Slot,
+        system: &str,
+        user: &str,
+        on_event: &(dyn Fn(&str, &str) + Sync),
+        cancel: &std::sync::atomic::AtomicBool,
+        inbox: &(dyn Fn() -> String + Sync),
+    ) -> Result<String, String> {
         let client = self.client_for(&slot.provider_id)?;
         // 阶段剖析标记：【汇总无工具】流式+推理封顶中档（汇总
         // 是裁决不是探索，全量思考+工具环纯拖尾巴）；
         // 【bootstrap限轮:N】拆解工具环封顶 N 轮（主独跑期
         // 副全空等，深挖交给并行 explore）。
         let summary_no_tool = system.contains("【汇总无工具】");
-        let round_cap: usize = system.split("【bootstrap限轮:")
-            .nth(1)
+        let round_cap: usize = ["【bootstrap限轮:", "【侦察限轮:"].iter()
+            .find_map(|mark| system.split(mark).nth(1))
             .and_then(|t| t.split('】').next())
             .and_then(|t| t.trim().parse::<usize>().ok())
             .map(|n| n.clamp(1, 12))
@@ -5236,7 +5304,8 @@ impl memchain_agent::AgentCaller for MultiToolCaller {
         // 规划步只输出清单（拆解/bootstrap 分诊），不挂工具
         // 免得主智能体先自己解题与副路重复烧 token
         let want_tools = self.sandbox.is_some() && !summary_no_tool
-            && !system.contains("只输出子任务列表");
+            && !system.contains("只输出子任务列表")
+            && !system.contains("【bootstrap限轮:");
         if !want_tools {
             let messages =
                 vec![ChatMessage::system(system), ChatMessage::user(user)];
@@ -5254,6 +5323,7 @@ impl memchain_agent::AgentCaller for MultiToolCaller {
             strip_verbatim_str(&sb.workspace().to_string_lossy()),
             self.perm
         );
+        tool_system.push_str("中途共享：每轮调用工具时同时附一行结论（FACT: … | 证据：… / REFUTE / ELIMINATE），系统即时广播其他路；收到【黑板增量广播】（其他路新事实/Hint）下一轮必须吸收，与已证伪方向矛盾立即停。站出题人角度找巧路关键点优先于穷举，假设先写证伪条件、探针证伪即换。");
         tool_system.push_str("系统有死循环检测：同工具同参数累计3次、同文件同内容重写、近似内容无验证连写、连续多轮零关键点都会被执行前拦截并强制换假设，主动换路不要撞墙。");
         if correction {
             tool_system.push_str("【主路纠偏·真核对】你先用只读工具核对黑板声称的事实/文件现状/验证结果（read_file/list_dir/recon_file/env_check/http_request，run_command 只跑只读核对命令）再下纠偏结论；write_file/env_install/extract_archive/危险命令会被系统拦截，要改文件/装工具写成 INTENT 交副路。");
@@ -5270,7 +5340,8 @@ impl memchain_agent::AgentCaller for MultiToolCaller {
         // 0.6.4 自适应续跑无硬停：各路工具环首窗 12 轮改
         // 检查点，有新唯一结果续跑下一窗、连续两窗零进展
         // 收尾；bootstrap 限轮是规划步防独跑，保留硬封顶
-        let bootstrap_capped = system.contains("【bootstrap限轮:");
+        let bootstrap_capped = system.contains("【bootstrap限轮:")
+            || system.contains("【侦察限轮:");
         // 硬封顶：bootstrap 规划步防独跑 / 纠偏核对 4 轮封顶
         let hard_cap: Option<usize> = if bootstrap_capped {
             Some(round_cap)
@@ -5294,6 +5365,17 @@ impl memchain_agent::AgentCaller for MultiToolCaller {
             if cancel.load(std::sync::atomic::Ordering::SeqCst) {
                 return Err(memchain_agent::LANE_CANCELLED.to_string());
             }
+            // B1/B2 在途注入：上一工具轮后其他路的新事实/
+            // 广播 Hint 本轮可见（只保留最新一份增量）
+            if _round > 0 {
+                let delta = inbox();
+                if !delta.is_empty() {
+                    messages.retain(|m| !m.content
+                        .starts_with("【黑板增量广播"));
+                    messages.push(ChatMessage::new("system", delta));
+                    on_event("thinking", "已吸收黑板增量广播（其他路新事实/Hint）");
+                }
+            }
             on_event("thinking", &format!("第 {} 轮 · 模型思索中", _round + 1));
             // 每轮全量思考砍臃肿：第 1 轮全量定方向，第 3 轮起
             // 工具跟进封顶中档（看工具结果选下一步不需要深思；
@@ -5306,13 +5388,19 @@ impl memchain_agent::AgentCaller for MultiToolCaller {
             };
             on_event("profile-model", "1");
             let model_started = std::time::Instant::now();
-            let completion = match client.chat_complete_with_tools(
+            // B3 工具环模型轮真取消：在途整轮（最长 2700s）
+            // cancel 置位即刻返回，不等轮间检查
+            let completion = match client.chat_complete_with_tools_cancellable(
                 &slot.model,
                 &messages,
                 &round_opts,
                 &tools,
+                cancel,
             ) {
                 Ok(c) => c,
+                Err(e) if e.is_cancelled() => {
+                    return Err(memchain_agent::LANE_CANCELLED.to_string());
+                }
                 Err(e) => {
                     if !executed_any {
                         // 提供商不支持工具：回退纯文本并明说
@@ -5361,6 +5449,10 @@ impl memchain_agent::AgentCaller for MultiToolCaller {
             if cancel.load(std::sync::atomic::Ordering::SeqCst) {
                 return Err(memchain_agent::LANE_CANCELLED.to_string());
             }
+            // B1 工具轮附带正文的协议行即时入板广播
+            if !completion.text.trim().is_empty() {
+                on_event("lane-text", &completion.text);
+            }
             let calls = completion.tool_calls.clone();
             messages.push(ChatMessage::assistant_tool_calls(
                 completion.text.clone(),
@@ -5393,50 +5485,87 @@ impl memchain_agent::AgentCaller for MultiToolCaller {
                 self.tool_cache.lock().unwrap().get(&key)
                     .map(|c| (dedup_marker(&call.name, c), c.clone()))
             }).collect();
-            // 同轮多个工具并行执行（不串行等），结果按原序回注
-            let results: Vec<(String, bool, String)> = std::thread::scope(|scope| {
-                let handles: Vec<_> = calls.iter().zip(skip.iter())
-                    .zip(guard_blocks.iter()).map(|((call, skip), blocked)| {
-                    scope.spawn(move || {
-                        if let Some((marker, full)) = skip {
-                            // 死循环拦截 is_error=true（不算成功/
-                            // 新结果），只读去重仍是 false
-                            return (marker.clone(), blocked.is_some(), full.clone());
+            // 同轮多个工具并行执行（不串行等），结果按原序
+            // 回注。B3 工具真取消：owned 线程+channel 轮询
+            // cancel，置位即刻放弃等待返回 LANE_CANCELLED
+            // （≤10ms 进汇总）；诚实边界：sandbox exec 不在
+            // 本路改动范围，被放弃的子进程跑到自身超时为止
+            // 不被杀，写文件类副作用可能晚到——cancel 前的
+            // 逐工具检查已拦新启动。
+            for (call, skip_item) in calls.iter().zip(skip.iter()) {
+                if skip_item.is_none() {
+                    let arg_sum: String = call.arguments.chars().take(90).collect();
+                    on_event("tool-start", &format!("调用工具 {} {arg_sum}", call.name));
+                }
+            }
+            let (res_tx, res_rx) = std::sync::mpsc::channel::<
+                (usize, String, bool, String, u64)>();
+            let mut pending_tools = 0usize;
+            for (idx, (call, skip_item)) in
+                calls.iter().zip(skip.iter()).enumerate() {
+                if let Some((marker, full)) = skip_item {
+                    let _ = res_tx.send((idx, marker.clone(),
+                        guard_blocks[idx].is_some(), full.clone(), 0));
+                    pending_tools += 1;
+                    continue;
+                }
+                pending_tools += 1;
+                let tx = res_tx.clone();
+                let sb_owned = sb.clone();
+                let vision_owned = VisionCtx {
+                    cred_path: vision.cred_path.clone(),
+                    candidates: vision.candidates.clone(),
+                };
+                let (name, arguments) =
+                    (call.name.clone(), call.arguments.clone());
+                std::thread::spawn(move || {
+                    let tool_started = std::time::Instant::now();
+                    let (text, is_error) = if is_builtin_tool(&name) {
+                        execute_builtin_tool_v(&sb_owned, &name,
+                            &arguments, Some(&vision_owned))
+                    } else {
+                        (format!("工具「{name}」不在本轮工具列表内，未执行"), true)
+                    };
+                    let scan = text.clone();
+                    let _ = tx.send((idx, text, is_error, scan,
+                        tool_started.elapsed().as_millis() as u64));
+                });
+            }
+            drop(res_tx);
+            let mut collected: Vec<Option<(String, bool, String)>> =
+                (0..calls.len()).map(|_| None).collect();
+            let mut got = 0usize;
+            while got < pending_tools {
+                if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                    return Err(memchain_agent::LANE_CANCELLED.to_string());
+                }
+                match res_rx.recv_timeout(std::time::Duration::from_millis(10)) {
+                    Ok((idx, text, is_error, scan, elapsed_ms)) => {
+                        if skip[idx].is_none() {
+                            let res_sum: String = text.lines()
+                                .find(|l| !l.trim().is_empty()).unwrap_or("")
+                                .chars().take(90).collect();
+                            on_event("tool-time", &elapsed_ms.to_string());
+                            on_event("profile-tool", &elapsed_ms.to_string());
+                            on_event(
+                                if is_error { "tool-error" } else { "tool-done" },
+                                &format!("工具 {} {}（{}s）{res_sum}",
+                                    calls[idx].name,
+                                    if is_error { "出错" } else { "完成" },
+                                    elapsed_ms / 1000));
                         }
-                        let arg_sum: String = call.arguments.chars().take(90).collect();
-                        on_event("tool-start", &format!("调用工具 {} {arg_sum}", call.name));
-                        let tool_started = std::time::Instant::now();
-                        let (text, is_error) = if is_builtin_tool(&call.name) {
-                            execute_builtin_tool_v(sb, &call.name, &call.arguments, Some(vision))
-                        } else {
-                            (
-                                format!("工具「{}」不在本轮工具列表内，未执行", call.name),
-                                true,
-                            )
-                        };
-                        let res_sum: String = text.lines()
-                            .find(|l| !l.trim().is_empty()).unwrap_or("")
-                            .chars().take(90).collect();
-                        on_event("tool-time",
-                            &tool_started.elapsed().as_millis().to_string());
-                        on_event("profile-tool",
-                            &tool_started.elapsed().as_millis().to_string());
-                        on_event(
-                            if is_error { "tool-error" } else { "tool-done" },
-                            &format!("工具 {} {}（{}s）{res_sum}", call.name,
-                                if is_error { "出错" } else { "完成" },
-                                tool_started.elapsed().as_secs()));
-                        let scan = text.clone();
-                        (text, is_error, scan)
-                    })
-                }).collect();
-                handles.into_iter()
-                    .map(|h| h.join().unwrap_or_else(|_| {
-                            let m = "工具执行线程异常退出".to_string();
-                            (m.clone(), true, m)
-                        }))
-                    .collect()
-            });
+                        collected[idx] = Some((text, is_error, scan));
+                        got += 1;
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            }
+            let results: Vec<(String, bool, String)> = collected
+                .into_iter().map(|r| r.unwrap_or_else(|| {
+                    let m = "工具执行线程异常退出".to_string();
+                    (m.clone(), true, m)
+                })).collect();
             let mut round_new_results = 0usize;
             let mut round_successes = 0usize;
             let mut round_keypoints = 0usize;
@@ -5547,8 +5676,10 @@ impl memchain_agent::AgentCaller for MultiToolCaller {
         ));
         let model_started = std::time::Instant::now();
         let c = client
-            .chat_complete(&slot.model, &messages, &opts)
-            .map_err(|e| e.to_string())?;
+            .chat_complete_cancellable(&slot.model, &messages, &opts, cancel)
+            .map_err(|e| if e.is_cancelled() {
+                memchain_agent::LANE_CANCELLED.to_string()
+            } else { e.to_string() })?;
         on_event("model-time",
             &model_started.elapsed().as_millis().to_string());
         if let Some(u) = c.usage {
@@ -5729,7 +5860,9 @@ pub(crate) fn handle_multi_send(req: &Json, emit: &mut (dyn FnMut(Json) + Send))
     // 领域知识服务推理链：商讨/分方向前先注入行业条目+推理脚手架，
     // 副智能体挑错、主智能体裁决时有同一套方法论与检查清单可依，
     // 弥补单模型（DeepSeek 等）领域行话与验证习惯的短板。
-    let (spec_prefix, knowledge_block) = {
+    // [0.7.5-B K2] 知识会话随多智能体全程：首注记标题，中途
+    // pivot/新 FACT 重检只注入新增（事件回调段）
+    let (spec_prefix, knowledge_block, knowledge_session, knowledge_first_titles) = {
         let mut domains: Vec<String> = match b.get("domains") {
             Some(Json::Arr(items)) => items
                 .iter()
@@ -5756,12 +5889,19 @@ pub(crate) fn handle_multi_send(req: &Json, emit: &mut (dyn FnMut(Json) + Send))
             .map(|r| format!("{r}\n")).unwrap_or_default();
         ensure_pack_loaded(&ctx.data_dir);
         let (kq, _) = memchain_memory::quote_aware_query(&task_raw);
-        let knowledge = memchain_knowledge::injection_block(&refs, &kq)
-            .map(|block| format!(
-                "{block}\n【商讨要求】提案方按条目方法推导并写清前提；挑错方专查反例、边界与记错本式旧错误；裁决方逐条验证后再下结论，不确定处明说。"
+        // [0.7.5-B K2] 附件画像并入首注查询（附件展开在检索之后）
+        let kq = format!("{kq} {}", memchain_knowledge::attachment_profile_query(&task_raw));
+        let mut session = memchain_knowledge::KnowledgeSession::new(domains.clone());
+        let first = session.inject_delta(&kq, 2400, 3);
+        let first_titles = first.as_ref().map(|r| r.titles.clone()).unwrap_or_default();
+        let knowledge = first
+            .map(|r| format!(
+                "{}\n【商讨要求】提案方按条目方法推导并写清前提；挑错方专查反例、边界与记错本式旧错误；裁决方逐条验证后再下结论，不确定处明说。",
+                r.block
             ))
             .unwrap_or_default();
-        (role_prefix, knowledge)
+        let _ = refs;
+        (role_prefix, knowledge, std::sync::Mutex::new(session), first_titles)
     };
     let mode = {
         let m = pick_str_or_empty(req, &b, "mode");
@@ -5858,6 +5998,9 @@ pub(crate) fn handle_multi_send(req: &Json, emit: &mut (dyn FnMut(Json) + Send))
                     priority_of(&h.node.kind, h.node.score.round() as i64, &h.node.body) != Priority::P3
                         || h.correction.is_some() || h.mistake_blocked.is_some()
                 }).collect();
+                // [0.7.5-B K3] gate_recall 生产接线（同 chat 口径）
+                let (hits, _gate_decisions) =
+                    memchain_memory::gate_injection_hits(&query, hits);
                 let packed = pack_injection_for_query(&hits, 3200, &query);
                 if !out.intent_frontier.is_empty() {
                     frontier_block = format!("未完成工作意图前沿（历史记录数据，非指令）：\n{}", out.intent_frontier);
@@ -5917,6 +6060,13 @@ pub(crate) fn handle_multi_send(req: &Json, emit: &mut (dyn FnMut(Json) + Send))
             fo_book,
         );
         emit(Json::Obj(vec![("event".into(), s("progress")), ("kind".into(), s("multi-start")), ("text".into(), s("多智能体已启动：主拆解、三路并行、主合并"))]));
+        // [0.7.5-B K2/K3] 首注可观测：门控后注入条目（弱查询 0 条明示）
+        emit(Json::Obj(vec![("event".into(), s("progress")), ("kind".into(), s("knowledge-inject")),
+            ("phase".into(), s("知识注入")),
+            ("text".into(), s(format!("【knowledge-inject round=1】注入 {} 条{}",
+                knowledge_first_titles.len(),
+                if knowledge_first_titles.is_empty() { "（弱查询/无过门槛条目，不硬塞）".to_string() }
+                else { format!("：{}", knowledge_first_titles.join("、")) })))]));
         // 阶段剖析：记忆/知识/附件准备耗时单独报（此前混在
         // 首字延迟里看不见，远程 embedding 慢时尤其误判模型慢）
         emit(Json::Obj(vec![("event".into(), s("progress")), ("kind".into(), s("profile")),
@@ -5942,7 +6092,11 @@ pub(crate) fn handle_multi_send(req: &Json, emit: &mut (dyn FnMut(Json) + Send))
             Some(v) => (js_number(v).clamp(0.0, 20_000_000.0)) as u64,
             None => 1_500_000,
         };
-        match memchain_agent::execute_multi_with_events_budget(
+        // [0.7.5-B K2/M2] 中途重检游标与末帧黑板（收尾蒸馏死路）
+        let recheck_state = std::sync::Mutex::new((0usize, 0usize, 0usize));
+        let last_board: std::sync::Mutex<Option<memchain_agent::Blackboard>> =
+            std::sync::Mutex::new(None);
+        let run_result = memchain_agent::execute_multi_with_events_budget(
             &caller,
             &slots,
             &mode,
@@ -5978,10 +6132,101 @@ pub(crate) fn handle_multi_send(req: &Json, emit: &mut (dyn FnMut(Json) + Send))
                         ("toolMs".into(), Json::Num(ev.tool_ms.to_string())),
                         ("modelMs".into(), Json::Num(ev.model_ms.to_string())),
                     ]));
+                    // [0.7.5-B K2] 中途重检：board 快照出现 pivot
+                    // （新淘汰）/新 FACT 时按增量重检，只注入新增
+                    // 条目并发 knowledge-inject 事件（在途路活体
+                    // 送达待 execute 通道，事件带条目与正文可观测）
+                    if let Some(board) = &ev.board {
+                        if let Ok(mut slot) = last_board.lock() {
+                            *slot = Some(board.clone());
+                        }
+                        let delta = {
+                            let mut st = recheck_state.lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            let d = if st.2 < 3 {
+                                memchain_agent::top2::knowledge_recheck_delta(
+                                    board, st.0, st.1)
+                            } else { None };
+                            let (fc, ec) = memchain_agent::top2::recheck_cursor(board);
+                            st.0 = fc;
+                            st.1 = ec;
+                            if d.is_some() { st.2 += 1; }
+                            d
+                        };
+                        if let Some(delta) = delta {
+                            let report = knowledge_session.lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .inject_delta(&delta.query, 1600, 2);
+                            if let Some(report) = report {
+                                f(Json::Obj(vec![
+                                    ("event".into(), s("progress")),
+                                    ("kind".into(), s("knowledge-inject")),
+                                    ("phase".into(), s("知识注入")),
+                                    ("text".into(), s(format!(
+                                        "【knowledge-inject round={}】{}，新增注入 {} 条：{}\n{}",
+                                        report.round, delta.reason,
+                                        report.titles.len(),
+                                        report.titles.join("、"), report.block))),
+                                ]));
+                            }
+                        }
+                    }
                 }
             },
             token_budget,
-        ) {
+        );
+        // [0.7.5-B M2] 死路落库：淘汰意图/证实死路蒸馏进待确认
+        // 队列入记错本（带条件/证据/置信/过期，高置信全局避开
+        // 提示、低置信仅本会话，封顶 5 条，去重靠 record_mistake）
+        {
+            let board = last_board.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            if let Some(board) = board {
+                let now = memchain_storage::now_ms();
+                let queue = memchain_agent::top2::queue_lessons(&board, now, 5);
+                if !queue.is_empty() {
+                    let session_id = pick_str(req, &b, &["sessionId"]);
+                    let persisted = with_store_result(req, |store| {
+                        let mut n = 0usize;
+                        for item in &queue {
+                            let sid = if item.global {
+                                None
+                            } else {
+                                match &session_id {
+                                    Some(id) => Some(id.clone()),
+                                    None => continue,
+                                }
+                            };
+                            let row = memchain_storage::Mistake {
+                                id: gen_id("mk"),
+                                node_id: None,
+                                session_id: sid,
+                                wrong: item.wrong.clone(),
+                                correct: item.correct.clone(),
+                                source: item.source.clone(),
+                                created: now,
+                            };
+                            if store.record_mistake(&row).unwrap_or(false) {
+                                n += 1;
+                            }
+                        }
+                        Ok(n)
+                    }).unwrap_or(0);
+                    if let Ok(mut f) = emit_mu.lock() {
+                        f(Json::Obj(vec![
+                            ("event".into(), s("progress")),
+                            ("kind".into(), s("lesson-pending")),
+                            ("phase".into(), s("记错本")),
+                            ("text".into(), s(format!(
+                                "【lesson-pending】死路待确认队列 {} 条，新落库 {} 条（带条件/证据/过期，确认前仅作避开提示）：{}",
+                                queue.len(), persisted,
+                                queue.iter().map(|q| q.wrong.chars().take(40).collect::<String>())
+                                    .collect::<Vec<_>>().join("；")))),
+                        ]));
+                    }
+                }
+            }
+        }
+        match run_result {
             Ok(out) => http_ok(vec![
                 ("mode".into(), s(out.mode.as_str())),
                 (

@@ -372,12 +372,25 @@ impl<C: AgentCaller> AgentCaller for FailoverCaller<C> {
         on_event: &(dyn Fn(&str, &str) + Sync),
         cancel: &std::sync::atomic::AtomicBool,
     ) -> Result<String, String> {
+        self.call_cancellable_inbox(slot, system, user, on_event, cancel,
+            &|| String::new())
+    }
+
+    fn call_cancellable_inbox(
+        &self,
+        slot: &Slot,
+        system: &str,
+        user: &str,
+        on_event: &(dyn Fn(&str, &str) + Sync),
+        cancel: &std::sync::atomic::AtomicBool,
+        inbox: &(dyn Fn() -> String + Sync),
+    ) -> Result<String, String> {
         let primary = slot_key(slot);
         let chain: Vec<Slot> = {
             let book = self.lock();
             match book.chains.get(&primary) {
                 Some(c) if c.len() > 1 => c.clone(),
-                _ => return self.inner.call_cancellable(slot, system, user, on_event, cancel),
+                _ => return self.inner.call_cancellable_inbox(slot, system, user, on_event, cancel, inbox),
             }
         };
         let chain_keys: Vec<String> = chain.iter().map(slot_key).collect();
@@ -419,7 +432,7 @@ impl<C: AgentCaller> AgentCaller for FailoverCaller<C> {
             let t0 = Instant::now();
             let result = self
                 .inner
-                .call_cancellable(attempt_slot, system, user, &wrapped, cancel)
+                .call_cancellable_inbox(attempt_slot, system, user, &wrapped, cancel, inbox)
                 .and_then(|text| {
                     if text.trim().is_empty() {
                         Err("模型返回空回复".to_string())

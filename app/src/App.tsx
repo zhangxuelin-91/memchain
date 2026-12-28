@@ -4,6 +4,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { copyText, downloadBlob, errText, hasDirtyDrafts, useEscape } from './lib/ui';
 import { scrubVerbatimText } from './lib/paths';
+import { selectConsoleNarration } from './lib/narration';
 import TrafficLights from './components/TrafficLights';
 import Sidebar from './components/Sidebar';
 import ChatView from './components/ChatView';
@@ -504,6 +505,11 @@ function UpdateRows() {
 export default function App() {
   const s = useAppStore();
   const session = useActiveSession();
+  // 控制台播报绑定本轮（U1）：生成中只认本轮 trace，无帧
+  // 等待首帧；非生成中旧轮标上一轮，不拿上一轮冒充实时
+  const consoleNarration = selectConsoleNarration(
+    session?.messages ?? [],
+    !!session && s.generatingIds.includes(session.id));
   const nodes = (session?.nodes ?? []).filter((n) => !n.kind.includes('起点'));
   const [ctxMenu, setCtxMenu] = useState<{ id: string; x: number; y: number } | null>(null);
   const [textDlg, setTextDlg] = useState<TextDlg | null>(null);
@@ -2033,13 +2039,12 @@ export default function App() {
           selectedId={s.selectedNodeId}
           sessionTitle={session?.title}
           goal={session?.goal}
-          narrationEvents={[...(session?.messages ?? [])].reverse()
-            .find((m) => m.role === 'assistant' && m.trace?.events.length)
-            ?.trace?.events ?? []}
-          narrationStartedAt={[...(session?.messages ?? [])].reverse()
-            .find((m) => m.role === 'assistant' && m.trace?.events.length)
-            ?.trace?.startedAt}
-          narrationLive={!!session && s.generatingIds.includes(session.id)}
+          narrationEvents={consoleNarration.events}
+          narrationStartedAt={consoleNarration.startedAt}
+          narrationLive={consoleNarration.state === 'live'}
+          narrationWaiting={consoleNarration.state === 'waiting'}
+          narrationRoundKey={consoleNarration.roundKey}
+          narrationRoundLabel={consoleNarration.label}
           board={s.activeId ? s.boards[s.activeId] ?? null : null}
           messages={displayMessages}
           onExportWriteup={s.exportWriteup}

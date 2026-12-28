@@ -34,21 +34,30 @@ impl AgentCaller for MockLane {
                 .nth(1)
                 .and_then(|s| s.chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse().ok())
                 .unwrap_or(3);
+            // 主路规划本身耗时 D：副路侦察与之并行（B4），
+            // 墙钟不应叠加侦察时长
+            std::thread::sleep(D);
             return Ok((0..n).map(|i| format!("子任务{i}")).collect::<Vec<_>>().join("\n"));
         }
         if system.contains("按黑板裁决") {
             return Ok("合并结论".into());
         }
-        self.arrivals
-            .lock()
-            .unwrap()
-            .push((slot.provider_id.clone(), Instant::now()));
+        if system.contains("Planner/reason") {
+            // 重规划不计入并行结构测量（瞬时返回无新意图）
+            return Ok("无新意图".into());
+        }
+        if !system.contains("并行侦察") {
+            self.arrivals
+                .lock()
+                .unwrap()
+                .push((slot.provider_id.clone(), Instant::now()));
+        }
         // 流式：10 块 × 30ms，每块 10 token（估算计量）
         for _ in 0..10 {
             std::thread::sleep(D / 10);
             on_event("token-est", "10");
         }
-        Ok(format!("{}产出 FACT: {}已确认", slot.provider_id, slot.provider_id))
+        Ok(format!("{}产出 FACT: {}已确认 | 证据：实测输出 n=1", slot.provider_id, slot.provider_id))
     }
 }
 
@@ -111,15 +120,20 @@ fn parallel_efficiency_1_3_12_lanes() {
     }
     // 墙钟接近单路 D 而不是 N*D：与同机单路实测比（吸收
     // sleep 超调/CPU 争抢），串行 12 路应约 12 倍单路墙钟
-    assert!(wall3 < wall1 * 2, "3 路墙钟应接近单路，实际 {wall3:?} vs 单路 {wall1:?}");
-    assert!(wall12 < wall1 * 3, "12 路墙钟应接近单路不是 12 倍，实际 {wall12:?} vs 单路 {wall1:?}");
+    // 多路含规划+侦察并行期+执行期两阶段（单路直答只有
+    // 一阶段），口径改阶段数：3/12 路都应 <4D（串行
+    // 12 路为 12D），不与单路直答硬比倍数
+    assert!(wall3 < D * 4, "3 路墙钟应 <4D，实际 {wall3:?} vs 单路 {wall1:?}");
+    assert!(wall12 < D * 4, "12 路墙钟应 <4D 不是 12 倍，实际 {wall12:?} vs 单路 {wall1:?}");
     assert!(wall12 * 4 < D * 12, "12 路墙钟应远小于串行 12D，实际 {wall12:?}");
     // 到达 spread 小：同一时刻发出，不是逐路排队
     assert!(spread12 < Duration::from_millis(200), "12 路到达 spread {spread12:?}");
     // 聚合 token = 各路之和（每路 100，拆解/合并估算另计在主路：
     // 主路含拆解+合并估算，故聚合 >= 路数*100 且无数量级双计）
-    assert!(agg12 >= 1200 && agg12 < 1200 + 200, "agg12={agg12}");
-    assert!(agg3 >= 300 && agg3 < 300 + 200, "agg3={agg3}");
+    // 聚合含并行侦察 token（副路各 100）：12 路 = 执行
+    // 1200 + 侦察 1100 + 拆解/合并估算；无数量级双计
+    assert!(agg12 >= 2300 && agg12 < 2300 + 300, "agg12={agg12}");
+    assert!(agg3 >= 500 && agg3 < 500 + 300, "agg3={agg3}");
     // 流式交错：事件序列里至少 6 路交替出现（不是一路跑完再下一路）
     let mut seen: Vec<&String> = Vec::new();
     for a in &seq12 {

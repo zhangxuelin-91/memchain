@@ -295,6 +295,8 @@ fn score_indexed(ix: &IndexedEntry, terms: &[String], raw_lower: &str) -> f64 {
 pub struct Hit {
     pub domain: String, pub title: String, pub body: String, pub steps: String,
     pub score: f64,
+    /// 0.7.5-B K4：关键词串（MMR 主题相似度用；旧调用方可忽略）
+    pub keywords: String,
 }
 
 /// 在所选领域内检索；domains 为空 = 全部领域。只返回有命中的条目。
@@ -329,8 +331,8 @@ pub fn search(domains: &[&str], query: &str, limit: usize) -> Vec<Hit> {
     scored
         .into_iter()
         .map(|(score, src)| match src {
-            Src::Static(e) => Hit { domain: e.domain.into(), title: e.title.into(), body: e.body.into(), steps: e.steps.into(), score },
-            Src::Pack(e) => Hit { domain: e.domain.clone(), title: e.title.clone(), body: e.body.clone(), steps: e.steps.clone(), score },
+            Src::Static(e) => Hit { domain: e.domain.into(), title: e.title.into(), body: e.body.into(), steps: e.steps.into(), score, keywords: e.keywords.into() },
+            Src::Pack(e) => Hit { domain: e.domain.clone(), title: e.title.clone(), body: e.body.clone(), steps: e.steps.clone(), score, keywords: e.keywords.clone() },
         })
         .collect()
 }
@@ -344,13 +346,21 @@ pub fn injection_block(domains: &[&str], query: &str) -> Option<String> {
 
 /// 带预算上限的知识块：max_chars 为整块封顶（含标题），
 /// top_n 钳制 1..=3。截断在条目边界并明示，不静默砍半句。
+/// 0.7.5-B K3/K4：走门控检索（绝对门槛+相对断崖+MMR 去重），
+/// 弱查询返回 None（注入 0 条），强查询允许只注入 1-2 条，
+/// 不再为凑满 top3 硬塞弱相关/近重复条目。
 pub fn injection_block_capped(
     domains: &[&str],
     query: &str,
     max_chars: usize,
     top_n: usize,
 ) -> Option<String> {
-    let hits = search(domains, query, top_n.clamp(1, 3));
+    let hits = search_gated(domains, query, top_n.clamp(1, 3));
+    render_injection(domains, &hits, max_chars)
+}
+
+/// 把已选中的条目渲染成注入块（门控/增量会话共用）；空集 None。
+pub fn render_injection(domains: &[&str], hits: &[Hit], max_chars: usize) -> Option<String> {
     if hits.is_empty() {
         return None;
     }
@@ -367,7 +377,7 @@ pub fn injection_block_capped(
         }
     );
     let mut omitted = 0usize;
-    for h in &hits {
+    for h in hits {
         let chunk = format!("\n## {}\n{}\n步骤：{}\n", h.title, h.body, h.steps);
         if out.chars().count() + chunk.chars().count() > max_chars {
             omitted += 1;
@@ -386,6 +396,313 @@ pub fn injection_block_capped(
         out = out.chars().take(max_chars).collect();
     }
     Some(out)
+}
+
+// ---------- 0.7.5-B K3 注入门槛 + K4 MMR 去重 ----------
+//
+// 分数标定（0.7.4 静态库实测）：弱查询「继续刚才那个/然后呢」
+// top 分 ≤1.0（仅正文/步骤偶然含二元组）；真实单概念查询
+// （死锁/jwt/重构）top ≥16；强查询第二名互补条目多 ≥12，
+// 噪声尾巴 ≤4。绝对门槛取 6（约等于一个关键词精确命中，
+// 低于此只有正文偶然重叠）；独立强条目（≥12）不受相对
+// 断崖误杀；其余须达到 top 的 30% 才算同档相关。
+
+/// 绝对分数门槛：低于此不注入（弱查询注入 0 条）。
+pub const INJECT_MIN_SCORE: f64 = 6.0;
+/// 独立强条目线：达到此分不被相对断崖切除。
+pub const INJECT_STRONG_SCORE: f64 = 12.0;
+/// 相对断崖下限：非强条目须 ≥ top×此比例。
+pub const INJECT_FLOOR_RATIO: f64 = 0.30;
+/// MMR 硬去重：主题相似度（IDF 加权余弦）达到此值视为
+/// 同主题近重复，只留先选中的一条。
+/// 标定（静态库实测对）：同主题 Padding Oracle~AES-CBC 填充
+/// 预言机 0.263、文件上传~解析差异 0.308；互补 inode~磁盘满
+/// 0.231、RSA 共模~RSA 弱点 0.221、ECC nonce~CTR 重用 0.157。
+pub const MMR_DUP_SIM: f64 = 0.25;
+/// MMR 多样性惩罚权重：候选有效分 = 分数×(1-λ×与已选最大相似度)。
+pub const MMR_LAMBDA: f64 = 0.6;
+
+/// 一条候选的门控裁决（可观测：调用方可打日志/发事件）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct KnowledgeGateDecision {
+    pub title: String,
+    pub score: f64,
+    pub kept: bool,
+    pub reason: String,
+}
+
+/// 主题词集：标题+关键词分词（正文太长会稀释相似度）。
+fn theme_terms(title: &str, keywords: &str) -> HashSet<String> {
+    query_terms(&format!("{title} {keywords}")).into_iter().collect()
+}
+
+/// 静态库主题词文档频率（IDF 用；在线包条目借静态 DF 近似，
+/// 未见词按 df=1 的高 IDF 处理）。
+static THEME_DF: OnceLock<std::collections::HashMap<String, usize>> = OnceLock::new();
+fn theme_df() -> &'static std::collections::HashMap<String, usize> {
+    THEME_DF.get_or_init(|| {
+        let mut df: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+        for e in all_entries() {
+            for t in theme_terms(e.title, e.keywords) {
+                *df.entry(t).or_insert(0) += 1;
+            }
+        }
+        df
+    })
+}
+
+fn idf(term: &str) -> f64 {
+    let n = all_entries().count() as f64;
+    let df = theme_df().get(term).copied().unwrap_or(1) as f64;
+    ((n + 1.0) / (df + 1.0)).ln() + 0.1
+}
+
+/// IDF 加权余弦主题相似度：共享稀有词（填充/预言）权重高，
+/// 共享泛词（ctf/crypto）权重低，同主题近重复才判得准。
+fn theme_sim(a: &HashSet<String>, b: &HashSet<String>) -> f64 {
+    if a.is_empty() || b.is_empty() {
+        return 0.0;
+    }
+    let (small, big) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+    let mut num = 0.0f64;
+    for t in small {
+        if big.contains(t) {
+            let w = idf(t);
+            num += w * w;
+        }
+    }
+    if num == 0.0 {
+        return 0.0;
+    }
+    let norm = |s: &HashSet<String>| {
+        s.iter().map(|t| { let w = idf(t); w * w }).sum::<f64>().sqrt()
+    };
+    num / (norm(a) * norm(b)).max(f64::EPSILON)
+}
+
+/// 门控检索：绝对门槛 + 相对断崖 + MMR 去重，返回 0..=limit 条
+/// （limit 钳制 1..=3，注入场景口径；原始全量检索仍走 search）。
+pub fn search_gated(domains: &[&str], query: &str, limit: usize) -> Vec<Hit> {
+    search_gated_report(domains, query, limit, &HashSet::new()).0
+}
+
+/// 同 search_gated，另排除已注入标题集（K2 中途重检只注入新增）。
+pub fn search_gated_excluding(
+    domains: &[&str],
+    query: &str,
+    limit: usize,
+    exclude_titles: &HashSet<String>,
+) -> Vec<Hit> {
+    search_gated_report(domains, query, limit, exclude_titles).0
+}
+
+/// 门控检索 + 逐条裁决（保留/拦截理由，日志与事件可观测）。
+pub fn search_gated_report(
+    domains: &[&str],
+    query: &str,
+    limit: usize,
+    exclude_titles: &HashSet<String>,
+) -> (Vec<Hit>, Vec<KnowledgeGateDecision>) {
+    let limit = limit.clamp(1, 3);
+    // 候选池放大：MMR 淘汰近重复后要有互补条目可补位
+    let pool = search(domains, query, (limit * 5).clamp(6, 15));
+    let mut decisions: Vec<KnowledgeGateDecision> = Vec::new();
+    let mut cands: Vec<Hit> = Vec::new();
+    for h in pool {
+        if exclude_titles.contains(&h.title) {
+            decisions.push(KnowledgeGateDecision {
+                title: h.title.clone(), score: h.score, kept: false,
+                reason: "本轮已注入过：中途重检只注入新增".into(),
+            });
+            continue;
+        }
+        if h.score < INJECT_MIN_SCORE {
+            decisions.push(KnowledgeGateDecision {
+                title: h.title.clone(), score: h.score, kept: false,
+                reason: format!("低于绝对门槛 {:.1} < {:.1}：弱相关不注入", h.score, INJECT_MIN_SCORE),
+            });
+            continue;
+        }
+        cands.push(h);
+    }
+    if cands.is_empty() {
+        return (Vec::new(), decisions);
+    }
+    // 相对断崖：top 之后，非独立强条目且不足 top×30% 的整段切除
+    let top = cands[0].score;
+    let floor = top * INJECT_FLOOR_RATIO;
+    let mut tier: Vec<Hit> = Vec::new();
+    for (i, h) in cands.into_iter().enumerate() {
+        if i > 0 && h.score < floor && h.score < INJECT_STRONG_SCORE {
+            decisions.push(KnowledgeGateDecision {
+                title: h.title.clone(), score: h.score, kept: false,
+                reason: format!("相对断崖：{:.1} < top {:.1}×{:.2} 且非独立强条目", h.score, top, INJECT_FLOOR_RATIO),
+            });
+            continue;
+        }
+        tier.push(h);
+    }
+    // MMR 选择：同主题近重复硬跳过，其余按多样性惩罚后有效分选
+    let mut kept: Vec<Hit> = Vec::new();
+    let mut kept_terms: Vec<HashSet<String>> = Vec::new();
+    let mut rest: Vec<(Hit, HashSet<String>)> = tier
+        .into_iter()
+        .map(|h| {
+            let t = theme_terms(&h.title, &h.keywords);
+            (h, t)
+        })
+        .collect();
+    while kept.len() < limit && !rest.is_empty() {
+        let mut best: Option<(usize, f64, f64)> = None; // (下标, 有效分, 最大相似度)
+        let mut dup_idx: Vec<usize> = Vec::new();
+        for (i, (h, terms)) in rest.iter().enumerate() {
+            let max_sim = kept_terms
+                .iter()
+                .map(|k| theme_sim(terms, k))
+                .fold(0.0f64, f64::max);
+            if !kept.is_empty() && max_sim >= MMR_DUP_SIM {
+                dup_idx.push(i);
+                continue;
+            }
+            let eff = h.score * (1.0 - MMR_LAMBDA * max_sim);
+            if best.map_or(true, |(_, bv, _)| eff > bv) {
+                best = Some((i, eff, max_sim));
+            }
+        }
+        let best_title = best.map(|(i, _, _)| rest[i].0.title.clone());
+        // 近重复本轮淘汰并记裁决（不占名额，互补条目补位）
+        for i in dup_idx.into_iter().rev() {
+            let (h, _) = rest.remove(i);
+            decisions.push(KnowledgeGateDecision {
+                title: h.title.clone(), score: h.score, kept: false,
+                reason: "MMR 同主题近重复：只留一条，名额给互补条目".into(),
+            });
+        }
+        let Some(best_title) = best_title else { break };
+        let pick = rest
+            .iter()
+            .position(|(h, _)| h.title == best_title)
+            .unwrap_or(0);
+        let (h, terms) = rest.remove(pick);
+        decisions.push(KnowledgeGateDecision {
+            title: h.title.clone(), score: h.score, kept: true,
+            reason: "通过门槛+断崖+MMR：注入".into(),
+        });
+        kept.push(h);
+        kept_terms.push(terms);
+    }
+    (kept, decisions)
+}
+
+// ---------- 0.7.5-B K2 中途重检会话 + 附件画像 ----------
+
+/// 一次注入的报告（首注/重检共用；round 从 1 起）。
+#[derive(Debug, Clone)]
+pub struct InjectionReport {
+    pub round: usize,
+    pub titles: Vec<String>,
+    pub block: String,
+    pub decisions: Vec<KnowledgeGateDecision>,
+}
+
+/// 知识注入会话：记住已注入标题，中途 pivot/新 FACT 时按增量
+/// 查询重检，只注入新增条目（已注入的不重复塞）。调用方
+/// （routes 多智能体事件回调 / 后续 execute 活体 hint 通道）
+/// 在方向变化时调 inject_delta 并把 block 送进在途路或发事件。
+#[derive(Debug, Clone)]
+pub struct KnowledgeSession {
+    domains: Vec<String>,
+    seen_titles: HashSet<String>,
+    round: usize,
+}
+
+impl KnowledgeSession {
+    pub fn new(domains: Vec<String>) -> Self {
+        KnowledgeSession { domains, seen_titles: HashSet::new(), round: 0 }
+    }
+    pub fn seen_titles(&self) -> &HashSet<String> {
+        &self.seen_titles
+    }
+    pub fn rounds(&self) -> usize {
+        self.round
+    }
+    /// 按查询注入（首注传题面+附件画像，重检传增量事实/新方向）；
+    /// 无新增过门槛条目返回 None 且不计轮次。
+    pub fn inject_delta(
+        &mut self,
+        query: &str,
+        max_chars: usize,
+        top_n: usize,
+    ) -> Option<InjectionReport> {
+        let refs: Vec<&str> = self.domains.iter().map(|x| x.as_str()).collect();
+        let (hits, decisions) =
+            search_gated_report(&refs, query, top_n.clamp(1, 3), &self.seen_titles);
+        if hits.is_empty() {
+            return None;
+        }
+        let block = render_injection(&refs, &hits, max_chars)?;
+        self.round += 1;
+        let titles: Vec<String> = hits.iter().map(|h| h.title.clone()).collect();
+        for t in &titles {
+            self.seen_titles.insert(t.clone());
+        }
+        Some(InjectionReport { round: self.round, titles, block, decisions })
+    }
+}
+
+/// 附件画像查询串：从任务文本的附件标记/文档抽取块里提炼
+/// 文件名、扩展名类型提示与正文头部，并入知识检索查询——
+/// 附件展开在检索之后时，画像先行让首注就带上附件方向。
+/// 无附件返回空串。纯文本处理，不读文件。
+pub fn attachment_profile_query(text: &str) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let mut rest = text;
+    while let Some(p) = rest.find("【附件：").or_else(|| rest.find("【图片附件：")) {
+        let tail = &rest[p..];
+        let Some(close) = tail.find('】') else { break };
+        let marker = &tail[..close];
+        // 标记形态：【附件：名（大小 · attachments/路径）】/【图片附件：名 · 路径】
+        let name = marker
+            .trim_start_matches("【附件：")
+            .trim_start_matches("【图片附件：")
+            .split(['（', '·'])
+            .next()
+            .unwrap_or("")
+            .trim();
+        if !name.is_empty() {
+            parts.push(name.to_string());
+            if let Some(ext) = name.rsplit('.').next().filter(|e| e.len() <= 8 && *e != name) {
+                let hint = match ext.to_ascii_lowercase().as_str() {
+                    "elf" | "so" | "o" | "bin" => "ELF 二进制 逆向",
+                    "exe" | "dll" | "sys" => "PE 二进制 逆向",
+                    "apk" => "APK 安卓 逆向",
+                    "zip" | "rar" | "7z" | "tar" | "gz" => "压缩包 解压",
+                    "pcap" | "pcapng" | "cap" => "流量取证 pcap",
+                    "png" | "jpg" | "jpeg" | "gif" | "bmp" | "webp" => "图片 隐写",
+                    "wav" | "mp3" | "flac" => "音频 隐写",
+                    "pdf" | "docx" | "xlsx" | "pptx" => "文档",
+                    "py" => "python 脚本",
+                    "c" | "cpp" | "rs" | "go" | "java" | "js" => "源码 审计",
+                    "sql" | "db" | "sqlite" => "数据库",
+                    "log" | "txt" | "json" | "xml" | "csv" => "日志 数据",
+                    _ => "",
+                };
+                if !hint.is_empty() {
+                    parts.push(hint.to_string());
+                }
+            }
+        }
+        rest = &tail[close + '】'.len_utf8()..];
+        if parts.len() >= 12 {
+            break;
+        }
+    }
+    // 文档正文抽取块头部（已展开时）：前 400 字参与检索
+    if let Some(p) = text.find("【文档正文抽取") {
+        let head: String = text[p..].chars().skip(8).take(400).collect();
+        parts.push(head);
+    }
+    parts.join(" ")
 }
 
 #[cfg(test)]
@@ -520,5 +837,73 @@ mod tests {
             assert!(!e.title.is_empty() && e.body.chars().count() >= 60, "条目过短 {}", e.title);
             assert!(!e.keywords.is_empty() && !e.steps.is_empty());
         }
+    }
+
+    #[test]
+    fn gated_weak_query_injects_zero() {
+        // K3：续聊弱查询旧实现会硬注入噪声（计时侧信道等），
+        // 门控后注入 0 条；原始 search 仍可查（控制台检索不受影响）
+        for q in ["继续刚才那个", "继续", "然后呢", "帮我看看这个"] {
+            assert!(
+                search_gated(&["ctf", "security"], q, 3).is_empty(),
+                "弱查询 {q} 应注入 0 条"
+            );
+            assert!(injection_block(&["ctf", "security"], q).is_none(), "弱查询 {q}");
+        }
+        // 强查询不误杀：单概念与多词都注入，且允许只注 1-2 条
+        let one = search_gated(&["health"], "AED 心肺复苏 按压频率", 3);
+        assert_eq!(one.len(), 1, "断崖后只留真命中: {:?}", one.iter().map(|h| &h.title).collect::<Vec<_>>());
+        assert!(one[0].title.contains("心肺复苏"));
+        assert!(!search_gated(&["coding"], "死锁", 3).is_empty());
+        assert!(!search_gated(&["ctf"], "SQL注入 怎么拿 flag", 3).is_empty());
+        // 裁决可观测：弱查询每条拦截都有理由
+        let (kept, dec) = search_gated_report(&["ctf", "security"], "继续刚才那个", 3, &HashSet::new());
+        assert!(kept.is_empty() && dec.iter().all(|d| !d.kept && !d.reason.is_empty()));
+    }
+
+    #[test]
+    fn gated_mmr_dedups_same_theme() {
+        // K4：padding oracle 三条同主题旧实现占满 top3；
+        // MMR 后同主题只留 1 条，名额给互补条目
+        let hits = search_gated(&["ctf"], "padding oracle 填充预言 怎么打", 3);
+        let oracle_trio = ["Padding Oracle 逐字节解密", "Crypto 填充预言机", "Crypto AES-CBC 填充预言机"];
+        let trio_kept = hits.iter().filter(|h| oracle_trio.contains(&h.title.as_str())).count();
+        assert_eq!(trio_kept, 1, "同主题只留 1 条: {:?}", hits.iter().map(|h| &h.title).collect::<Vec<_>>());
+        assert!(hits.len() >= 2, "应有互补条目补位: {:?}", hits.iter().map(|h| &h.title).collect::<Vec<_>>());
+        // RSA 同主题簇同样只留一条量级（至多 2 条 RSA 标题）
+        let rsa = search_gated(&["ctf"], "RSA 共模攻击", 3);
+        assert!(!rsa.is_empty() && rsa.len() <= 3);
+    }
+
+    #[test]
+    fn session_delta_only_new_titles() {
+        // K2：首注后中途换方向重检，只注入新增、不重复已注入
+        let mut sess = KnowledgeSession::new(vec!["ctf".into(), "security".into()]);
+        let first = sess.inject_delta("SQL注入 怎么拿 flag", 2400, 3).expect("首注应有");
+        assert_eq!(first.round, 1);
+        // 同查询重检：已注入标题全部排除，无新增不计轮次
+        let again = sess.inject_delta("SQL注入 怎么拿 flag", 2400, 3);
+        if let Some(r) = &again {
+            assert!(r.titles.iter().all(|t| !first.titles.contains(t)), "重检不得重复注入");
+        }
+        // pivot 到新方向：注入新增且与首注不重叠
+        let pivot = sess.inject_delta("padding oracle 填充预言 CBC 解密", 2400, 3)
+            .expect("pivot 应有新增注入");
+        assert!(pivot.round >= 2);
+        assert!(pivot.titles.iter().all(|t| !first.titles.contains(t)));
+        // 弱增量不注入
+        assert!(sess.inject_delta("继续刚才那个", 2400, 3).is_none());
+    }
+
+    #[test]
+    fn attachment_profile_into_query() {
+        let task = "解这道题【附件：chall.elf（12 KB · attachments/chall.elf）】【附件：cap.pcap（1 MB · attachments/cap.pcap）】";
+        let prof = attachment_profile_query(task);
+        assert!(prof.contains("chall.elf") && prof.contains("ELF"), "{prof}");
+        assert!(prof.contains("流量取证"), "{prof}");
+        assert!(attachment_profile_query("没有附件的普通问题").is_empty());
+        // 画像并入查询后能命中二进制方向条目
+        let q = format!("解题 {prof}");
+        assert!(!search_gated(&["ctf"], &q, 3).is_empty());
     }
 }

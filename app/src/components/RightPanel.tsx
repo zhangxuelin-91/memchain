@@ -3,11 +3,12 @@
 // 语义修改固定钉在右栏底部（0.3.64 Avery 规格）：上方内容自己滚动，
 // 修改框永远贴底可见，不随节点列表滚走、内容少时也不悬在半空。
 // 文件 = 本对话交付产物；轨迹 = RightPanes 真数据页签。
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   RIGHT_TABS, type MemoryNode, type Message, type ModelOption, type RightTab,
 } from '../lib/types';
 import { MemoryTree, SemanticEditBox } from './ChainConsole';
+import { successPathIds } from '../lib/successPath';
 import WriteupPanel from './WriteupPanel';
 import { IconDoc } from './icons';
 import type { BoardSnapshot } from '../lib/api';
@@ -50,6 +51,10 @@ export interface RightPanelProps {
 }
 
 export default function RightPanel(p: RightPanelProps) {
+  // 成功红线与控制台同一集（U3：右栏树此前未传 successIds，
+  // 目标达成后右栏不发光）
+  const successIds = useMemo(
+    () => successPathIds(p.nodes, p.board), [p.nodes, p.board]);
   const count = (layer: string) => p.nodes.filter((n) => n.layer === layer).length;
   // 记忆优先级口径：P0 突破/关键，P1 TAG/重要，P2 语义，P3 低优先
   const priorityOf = (n: MemoryNode) =>
@@ -249,7 +254,7 @@ export default function RightPanel(p: RightPanelProps) {
             </button>
           </div>
           <div className="sec-title">TAG 因果链</div>
-          <MemoryTree nodes={p.nodes} selectedId={p.selectedNodeId} onSelect={p.onSelectNode} />
+          <MemoryTree nodes={p.nodes} selectedId={p.selectedNodeId} onSelect={p.onSelectNode} successIds={successIds} />
           {p.scope && p.scope.length > 0 && (
             <>
               <div className="sec-title">本会话作用域</div>

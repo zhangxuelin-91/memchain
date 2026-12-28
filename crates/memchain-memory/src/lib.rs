@@ -32,6 +32,7 @@
 
 mod context;
 mod gate;
+mod mistake_queue;
 mod doc;
 mod extract;
 mod intent;
@@ -181,4 +182,8 @@ pub(crate) fn round3(x: f64) -> f64 {
     (x * 1000.0).round() / 1000.0
 }
 
-pub use gate::{gate_recall, GateConfig, GateDecision};
+pub use gate::{gate_injection_hits, gate_recall, GateConfig, GateDecision};
+pub use mistake_queue::{
+    is_expired_pending_source, is_pending_source, parse_pending_source, pending_source,
+    PENDING_SOURCE_PREFIX,
+};

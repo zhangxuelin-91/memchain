@@ -88,6 +88,12 @@ export function makeSuperBoard(task, onChange = null) {
   const toolEvents = [];
   const warnedLong = new Set();
   const hints = [];
+  // Hint 广播（0.7.5 B2 sidecar 侧）：按路 cursor，每路各
+  // 收到每条 Hint 一次，不再首路吸收后其余路看不到；
+  // 「首轮全体」取走的已由调用方手动发给全体，记广播水位，
+  // 新路 cursor 从水位起，不重复注入首轮 Hint。
+  const hintCursors = new Map(); // worker -> 下一条 hint 下标
+  let hintBroadcastFloor = 0;
   const refuted = new Set();
   const corrected = new Map();
   const rejected = [];
@@ -109,7 +115,8 @@ export function makeSuperBoard(task, onChange = null) {
       eliminated: it.eliminated ?? null, claimedBy: it.claimedBy ?? null,
       done: !!it.done, doneBy: it.doneBy ?? null })),
     hints: hints.map((h, i) => ({ id: i, text: h.text, source: h.source,
-      absorbedBy: h.absorbedBy ?? null })),
+      absorbedBy: h.absorbedBy ?? null,
+      deliveredTo: [...(h.deliveredTo ?? [])] })),
     goal: goal ? { who: goal.who, text: goal.text, refs: [...goalRefs] } : null,
     rejected: [...rejected],
     triage: { type: triage.type, difficulty: triage.difficulty,
@@ -250,8 +257,9 @@ export function makeSuperBoard(task, onChange = null) {
   };
   const addHint = (text, source) => {
     const t = String(text).trim();
-    if (!t || hints.some(h => h.text === t && !h.absorbedBy)) return;
-    hints.push({ text: t, source, absorbedBy: null });
+    // 广播口径下同文只入板一次，否则每路重复收到同一 Hint
+    if (!t || hints.some(h => h.text === t)) return;
+    hints.push({ text: t, source, absorbedBy: null, deliveredTo: [] });
     log(source, 'hint', t);
   };
   const parseBracket = rest => {
@@ -555,15 +563,19 @@ export function makeSuperBoard(task, onChange = null) {
     },
     addHint: (...a) => { addHint(...a); notify(); },
     snapshot,
+    // 待吸收 = 还没有任何一路收到（诊断/契约口径不变）
     pendingHints() { return hints.filter(h => !h.absorbedBy); },
     takePendingHints(worker) {
+      const from = hintCursors.get(worker) ?? hintBroadcastFloor;
       const out = [];
-      for (const h of hints) {
-        if (!h.absorbedBy) {
-          h.absorbedBy = worker;
-          out.push(`[${h.source}] ${h.text}`);
-        }
+      for (let i = from; i < hints.length; i++) {
+        const h = hints[i];
+        if (!h.absorbedBy) h.absorbedBy = worker;
+        if (!h.deliveredTo.includes(worker)) h.deliveredTo.push(worker);
+        out.push(`[${h.source}] ${h.text}`);
       }
+      hintCursors.set(worker, hints.length);
+      if (worker === '首轮全体') hintBroadcastFloor = hints.length;
       if (out.length) log(worker, 'hint-absorbed', out.join('；'));
       notify();
       return out;

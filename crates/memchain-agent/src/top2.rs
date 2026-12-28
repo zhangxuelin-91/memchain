@@ -108,7 +108,7 @@ pub fn apply_observer(board: &mut Blackboard, stats: &ObserverStats) -> usize {
     for h in hints {
         let tag = format!("[observer:{}]", h.trigger);
         let pending_same = board.hints.iter().any(|x| {
-            x.source == "observer" && x.absorbed_by.is_none() && x.text.starts_with(&tag)
+            x.source == "observer" && x.text.starts_with(&tag)
         });
         if pending_same {
             continue;
@@ -492,6 +492,12 @@ pub struct Lesson {
     pub evidence: String,
     /// 恒为 true：蒸馏产物不自动生效。
     pub pending_confirmation: bool,
+    /// 0.7.5-B M2 置信度 0-100：被证伪事实 90、带证据淘汰 75、
+    /// 普通淘汰 55。≥70 才进全局待确认（避开提示），其余仅本会话。
+    pub confidence_pct: u8,
+    /// 0.7.5-B M2 过期天数：过期后不再注入避开提示，待复核，
+    /// 防假死路永久全局毒化（M3）。
+    pub ttl_days: u32,
 }
 
 /// 只蒸馏已证实死路：被淘汰意图（带原因）、被证伪事实。
@@ -506,11 +512,16 @@ pub fn distill_lessons(board: &Blackboard) -> Vec<Lesson> {
                 continue;
             }
             seen.push(key);
+            // 带证伪/工具证据的淘汰置信更高、过期更久
+            let evidenced = ["证伪", "验证失败", "工具", "证据", "复现失败", "证实", "实测"]
+                .iter().any(|k| reason.contains(k));
             out.push(Lesson {
                 condition: format!("意图方向「{}」", i.text),
                 dead_path: format!("已淘汰：{reason}"),
                 evidence: format!("黑板 I{}（引用 {:?}）", i.id, i.refs),
                 pending_confirmation: true,
+                confidence_pct: if evidenced { 75 } else { 55 },
+                ttl_days: if evidenced { 60 } else { 30 },
             });
         }
     }
@@ -526,10 +537,137 @@ pub fn distill_lessons(board: &Blackboard) -> Vec<Lesson> {
                 dead_path: "已被证伪，勿再作前提".to_string(),
                 evidence: format!("黑板 F{} 来源 {}", f.id, f.source),
                 pending_confirmation: true,
+                confidence_pct: 90,
+                ttl_days: 90,
             });
         }
     }
     out
+}
+
+/// 0.7.5-B M2 待确认队列条目：可直接落记错本的形态。
+/// 记错表无条件/置信/过期列，编码进 source
+/// （`distill-pending|conf=<n>|exp=<ms>`，消费端
+/// memchain-memory mistake_queue 解析过滤过期）与 correct
+/// 正文（条件+证据人话）。global=true 时 session_id 落 NULL
+/// 全局避开提示；false 仅本会话。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingLesson {
+    pub wrong: String,
+    pub correct: String,
+    pub source: String,
+    pub global: bool,
+    pub confidence_pct: u8,
+    pub expires_at_ms: i64,
+}
+
+/// 全局待确认置信线：低于此只进本会话队列。
+pub const LESSON_GLOBAL_MIN_CONF: u8 = 70;
+
+fn truncate_chars(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        s.chars().take(max).collect()
+    }
+}
+
+/// Lesson → 待确认队列条目（now_ms 由调用方给，纯函数可测）。
+pub fn lesson_to_pending(lesson: &Lesson, now_ms: i64) -> PendingLesson {
+    let expires_at_ms = now_ms + lesson.ttl_days as i64 * 86_400_000;
+    PendingLesson {
+        wrong: truncate_chars(
+            &format!("{}：{}", lesson.condition, lesson.dead_path), 300),
+        correct: truncate_chars(&format!(
+            "【待确认死路·置信{}%】条件：{}；证据：{}；在此条件下避开此路（{}天后过期复核，未确认前仅作避开提示，条件不符时不适用）",
+            lesson.confidence_pct, lesson.condition, lesson.evidence, lesson.ttl_days
+        ), 500),
+        source: format!(
+            "distill-pending|conf={}|exp={}", lesson.confidence_pct, expires_at_ms),
+        global: lesson.confidence_pct >= LESSON_GLOBAL_MIN_CONF,
+        confidence_pct: lesson.confidence_pct,
+        expires_at_ms,
+    }
+}
+
+/// 黑板 → 待确认队列：蒸馏后按置信降序、wrong 去重、封顶 cap
+/// 条（防一轮跑题刷爆记错本）。生产调用方：routes 多智能体
+/// 收尾时落库 + 发 lesson-pending 事件。
+pub fn queue_lessons(board: &Blackboard, now_ms: i64, cap: usize) -> Vec<PendingLesson> {
+    let mut lessons = distill_lessons(board);
+    lessons.sort_by(|a, b| b.confidence_pct.cmp(&a.confidence_pct));
+    let mut out: Vec<PendingLesson> = Vec::new();
+    for lesson in &lessons {
+        if out.len() >= cap {
+            break;
+        }
+        let pending = lesson_to_pending(lesson, now_ms);
+        if out.iter().any(|x| x.wrong == pending.wrong) {
+            continue;
+        }
+        out.push(pending);
+    }
+    out
+}
+
+// ---------- 6. 0.7.5-B K2 知识中途重检触发 ----------
+
+/// 中途重检增量：触发原因 + 增量查询串 + 新游标。
+/// 调用方（routes 事件回调 / 后续 execute 活体通道）拿 query
+/// 调 KnowledgeSession::inject_delta，只注入新增条目。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KnowledgeRecheck {
+    pub reason: String,
+    pub query: String,
+    pub fact_cursor: usize,
+    pub eliminated_cursor: usize,
+}
+
+/// 黑板游标（事实数, 已淘汰意图数），重检判定基线。
+pub fn recheck_cursor(board: &Blackboard) -> (usize, usize) {
+    (
+        board.facts.len(),
+        board.intents.iter().filter(|i| i.eliminated.is_some()).count(),
+    )
+}
+
+/// pivot/新 FACT 触发判定：新增淘汰（方向被证伪=pivot）立即
+/// 触发；新增事实 ≥3 条触发。增量查询 = 最新事实 + 新淘汰
+/// 意图与原因（截断防查询被长文本淹没）。未触发返回 None，
+/// 调用方仍应更新游标基线（recheck_cursor）。
+pub fn knowledge_recheck_delta(
+    board: &Blackboard,
+    prev_fact_cursor: usize,
+    prev_eliminated_cursor: usize,
+) -> Option<KnowledgeRecheck> {
+    let (fact_cursor, eliminated_cursor) = recheck_cursor(board);
+    let new_facts = fact_cursor.saturating_sub(prev_fact_cursor);
+    let new_eliminated = eliminated_cursor.saturating_sub(prev_eliminated_cursor);
+    if new_eliminated == 0 && new_facts < 3 {
+        return None;
+    }
+    let mut parts: Vec<String> = Vec::new();
+    for f in board.facts.iter().skip(prev_fact_cursor).rev().take(3) {
+        parts.push(truncate_chars(&f.text, 160));
+    }
+    if new_eliminated > 0 {
+        for i in board.intents.iter()
+            .filter(|i| i.eliminated.is_some()).rev().take(new_eliminated.min(2))
+        {
+            parts.push(truncate_chars(
+                &format!("{} {}", i.text, i.eliminated.as_deref().unwrap_or("")), 160));
+        }
+    }
+    Some(KnowledgeRecheck {
+        reason: if new_eliminated > 0 {
+            format!("pivot：新增淘汰意图 {new_eliminated} 条")
+        } else {
+            format!("新 FACT {new_facts} 条")
+        },
+        query: parts.join(" "),
+        fact_cursor,
+        eliminated_cursor,
+    })
 }
 
 #[cfg(test)]
@@ -638,5 +776,53 @@ mod tests {
         assert!(lessons.iter().all(|l| l.pending_confirmation));
         assert!(!lessons.iter().any(|l| l.condition.contains("活方向")));
         let _ = alive;
+    }
+
+    #[test]
+    fn queue_lessons_pending_with_condition_and_expiry() {
+        // M2：淘汰+证伪进待确认队列，带条件/证据/置信/过期，
+        // 高置信全局、低置信仅本会话，封顶不刷爆
+        let mut b = board_with_facts(3);
+        let dead_evidenced = b.add_intent("死方向甲", vec![1], "reason").unwrap();
+        b.eliminate(dead_evidenced, "工具实测证伪");
+        let dead_plain = b.add_intent("死方向乙", vec![1], "reason").unwrap();
+        b.eliminate(dead_plain, "收益太低");
+        b.refute_fact(2, "复现失败", "verify");
+        let now = 1_700_000_000_000i64;
+        let queue = queue_lessons(&b, now, 5);
+        assert_eq!(queue.len(), 3, "{queue:?}");
+        // 置信降序：证伪事实 90 在最前且全局
+        assert_eq!(queue[0].confidence_pct, 90);
+        assert!(queue[0].global);
+        assert_eq!(queue[0].expires_at_ms, now + 90 * 86_400_000);
+        assert!(queue[0].source.starts_with("distill-pending|conf=90|exp="));
+        assert!(queue[0].correct.contains("待确认死路") && queue[0].correct.contains("条件"));
+        let plain = queue.iter().find(|q| q.wrong.contains("死方向乙")).unwrap();
+        assert_eq!(plain.confidence_pct, 55);
+        assert!(!plain.global, "低置信不得全局");
+        // 封顶
+        assert_eq!(queue_lessons(&b, now, 1).len(), 1);
+    }
+
+    #[test]
+    fn knowledge_recheck_triggers_on_pivot_and_new_facts() {
+        // K2：新淘汰立即触发、新事实满 3 条触发、否则不触发
+        let mut b = board_with_facts(1);
+        let (fc, ec) = recheck_cursor(&b);
+        assert!(knowledge_recheck_delta(&b, fc, ec).is_none());
+        b.add_fact_evidence("新事实甲 padding oracle 可区分", "explore", Some("工具输出"));
+        let (fc2, ec2) = recheck_cursor(&b);
+        assert!(knowledge_recheck_delta(&b, fc, ec).is_none(), "1 条新事实不触发");
+        b.add_fact_evidence("新事实乙", "explore", Some("工具输出"));
+        b.add_fact_evidence("新事实丙", "explore", Some("工具输出"));
+        let delta = knowledge_recheck_delta(&b, fc, ec).expect("3 条新事实触发");
+        assert!(delta.query.contains("padding oracle"), "增量查询带新事实: {}", delta.query);
+        // pivot：淘汰意图立即触发
+        let (fc3, ec3) = recheck_cursor(&b);
+        let intent = b.add_intent("旧方向", vec![1], "reason").unwrap();
+        b.eliminate(intent, "证伪");
+        let pivot = knowledge_recheck_delta(&b, fc3, ec3).expect("淘汰触发");
+        assert!(pivot.reason.contains("pivot"));
+        let _ = (fc2, ec2);
     }
 }

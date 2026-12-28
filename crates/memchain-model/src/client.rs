@@ -342,8 +342,18 @@ impl OpenAiClient {
         messages: &[ChatMessage],
         opts: &ChatOptions,
     ) -> Result<ChatStream, ModelError> {
+        self.chat_stream_timeout(model, messages, opts, chat_timeout_for(opts))
+    }
+
+    fn chat_stream_timeout(
+        &self,
+        model: &str,
+        messages: &[ChatMessage],
+        opts: &ChatOptions,
+        total_timeout: Duration,
+    ) -> Result<ChatStream, ModelError> {
         let spec = self.provider.chat_request(model, messages, true, opts);
-        let mut resp = self.send(&spec, chat_timeout_for(opts), "模型接口连接失败")?;
+        let mut resp = self.send(&spec, total_timeout, "模型接口连接失败")?;
         let status = resp.status().as_u16();
         if !(200..300).contains(&status) {
             let retry_after = Self::retry_after_secs(&resp);
@@ -361,6 +371,106 @@ impl OpenAiClient {
             saw_terminal: false,
             saw_content: false,
         })
+    }
+
+    /// 可取消执行（0.7.5 B3）：请求在独立线程跑，cancel
+    /// 置位后 ≤10ms 返回 Cancelled，不等整段超时（600–
+    /// 2700s）。诚实边界：reqwest blocking 无 abort 句柄，
+    /// 底层 socket/上游生成被放弃而非真掐断，响应丢弃、
+    /// 线程在原超时后自灭；本路墙钟与汇总不再被绑架。
+    /// cancel 已置位时根本不发请求。
+    fn run_cancellable<T: Send + 'static>(
+        cancel: &std::sync::atomic::AtomicBool,
+        f: impl FnOnce() -> Result<T, ModelError> + Send + 'static,
+    ) -> Result<T, ModelError> {
+        use std::sync::atomic::Ordering;
+        if cancel.load(Ordering::SeqCst) {
+            return Err(ModelError::Cancelled);
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || { let _ = tx.send(f()); });
+        loop {
+            match rx.recv_timeout(Duration::from_millis(10)) {
+                Ok(r) => return r,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    if cancel.load(Ordering::SeqCst) {
+                        return Err(ModelError::Cancelled);
+                    }
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(ModelError::Transport(
+                        "模型接口连接失败：调用线程异常退出".to_string()));
+                }
+            }
+        }
+    }
+
+    /// 非流式对话可取消版（剪枝/早停真达在途调用）。
+    pub fn chat_complete_cancellable(
+        &self,
+        model: &str,
+        messages: &[ChatMessage],
+        opts: &ChatOptions,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<ChatCompletion, ModelError> {
+        let client = self.clone();
+        let (model, messages, opts) =
+            (model.to_string(), messages.to_vec(), opts.clone());
+        Self::run_cancellable(cancel, move || {
+            client.chat_complete(&model, &messages, &opts)
+        })
+    }
+
+    /// 工具环单轮可取消版：工具环非流式整轮最长绑架墙钟
+    /// 的一环，cancel 置位即刻返回。
+    pub fn chat_complete_with_tools_cancellable(
+        &self,
+        model: &str,
+        messages: &[ChatMessage],
+        opts: &ChatOptions,
+        tools: &[serde_json::Value],
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<ChatCompletion, ModelError> {
+        let client = self.clone();
+        let (model, messages, opts, tools) = (model.to_string(),
+            messages.to_vec(), opts.clone(), tools.to_vec());
+        Self::run_cancellable(cancel, move || {
+            client.chat_complete_with_tools(&model, &messages, &opts, &tools)
+        })
+    }
+
+    /// 流式可取消版：reader 线程逐 chunk 转 channel，迭代
+    /// 器 50ms 轮询 cancel 与 idle（无 chunk 静默超推理档
+    /// 超时判 idle 断流）；cancel 置位即刻产出 Cancelled
+    /// 而非阻塞在 socket read。总时长放宽（长流不被总
+    /// 超时掐），静默上限与旧总超时同口径。
+    pub fn chat_stream_cancellable(
+        &self,
+        model: &str,
+        messages: &[ChatMessage],
+        opts: &ChatOptions,
+        cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> CancellableChatStream {
+        let client = self.clone();
+        let (model, messages, opts) =
+            (model.to_string(), messages.to_vec(), opts.clone());
+        let idle = chat_timeout_for(&opts);
+        let (tx, rx) = std::sync::mpsc::sync_channel(64);
+        std::thread::spawn(move || {
+            match client.chat_stream_timeout(&model, &messages, &opts,
+                Duration::from_secs(7200)) {
+                Ok(stream) => {
+                    for chunk in stream {
+                        if tx.send(chunk).is_err() { break; }
+                    }
+                }
+                Err(e) => { let _ = tx.send(Err(e)); }
+            }
+        });
+        CancellableChatStream {
+            rx, cancel, idle,
+            last_chunk: std::time::Instant::now(), done: false,
+        }
     }
 
     /// 语音转写（sidecar transcribeWithProvider）：按提供商模型列表/
@@ -605,6 +715,48 @@ impl Iterator for ChatStream {
     }
 }
 
+/// 可取消流式迭代器（见 chat_stream_cancellable）。
+pub struct CancellableChatStream {
+    rx: std::sync::mpsc::Receiver<Result<ChatChunk, ModelError>>,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    idle: Duration,
+    last_chunk: std::time::Instant,
+    done: bool,
+}
+
+impl Iterator for CancellableChatStream {
+    type Item = Result<ChatChunk, ModelError>;
+    fn next(&mut self) -> Option<Self::Item> {
+        use std::sync::atomic::Ordering;
+        if self.done { return None; }
+        loop {
+            if self.cancel.load(Ordering::SeqCst) {
+                self.done = true;
+                return Some(Err(ModelError::Cancelled));
+            }
+            match self.rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(item) => {
+                    self.last_chunk = std::time::Instant::now();
+                    if item.is_err() { self.done = true; }
+                    return Some(item);
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    if self.last_chunk.elapsed() >= self.idle {
+                        self.done = true;
+                        return Some(Err(ModelError::Transport(format!(
+                            "模型接口连接失败：流式回复静默超过 {}s（idle 超时），请重试",
+                            self.idle.as_secs()))));
+                    }
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    self.done = true;
+                    return None;
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -686,6 +838,81 @@ mod tests {
         // Debug 不漏密钥
         let cfg = ProviderConfig::new("deepseek", "", Some("sk-secret-value".into()));
         assert!(!format!("{cfg:?}").contains("sk-secret-value"));
+    }
+
+    /// 慢服务器：收请求后睡 delay 再回复（取消测试用）。
+    fn slow_server(delay_ms: u64, body: String) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            let mut content_length = 0usize;
+            loop {
+                line.clear();
+                if reader.read_line(&mut line).unwrap() == 0 { break; }
+                if let Some(v) = line.to_ascii_lowercase()
+                    .strip_prefix("content-length:") {
+                    content_length = v.trim().parse().unwrap_or(0);
+                }
+                if line == "\r\n" { break; }
+            }
+            let mut buf = vec![0u8; content_length];
+            let _ = reader.read_exact(&mut buf);
+            thread::sleep(std::time::Duration::from_millis(delay_ms));
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{}",
+                body.len(), body);
+            let _ = stream.write_all(resp.as_bytes());
+        });
+        format!("http://{addr}/v1")
+    }
+
+    #[test]
+    fn cancellable_complete_returns_promptly_on_cancel() {
+        // B3：上游 10s 不回，cancel 后 ≤2s 返回 Cancelled，
+        // 不等整段超时绑架墙钟
+        let base = slow_server(10_000,
+            r#"{"choices":[{"message":{"content":"hi"}}]}"#.to_string());
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let t0 = std::time::Instant::now();
+        let client = client_for(&base);
+        let cancel_ref = &cancel;
+        let result = std::thread::scope(|scope| {
+            let h = scope.spawn(|| client.chat_complete_cancellable(
+                "m1", &[ChatMessage::user("hi")],
+                &ChatOptions::default(), cancel_ref));
+            thread::sleep(std::time::Duration::from_millis(150));
+            cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+            h.join().unwrap()
+        });
+        assert!(result.unwrap_err().is_cancelled());
+        assert!(t0.elapsed() < std::time::Duration::from_secs(2),
+            "取消应即刻返回，实际 {:?}", t0.elapsed());
+        // cancel 已置位不发请求直接取消
+        let r = client_for(&base).chat_complete_cancellable(
+            "m1", &[ChatMessage::user("hi")],
+            &ChatOptions::default(), &cancel);
+        assert!(r.unwrap_err().is_cancelled());
+    }
+
+    #[test]
+    fn cancellable_stream_cancel_and_chunks() {
+        // 流式：先收 chunk，cancel 后迭代器即刻产出
+        // Cancelled 而非阻塞 socket read
+        let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"你\"}}]}\n\n";
+        let base = slow_server(0, sse.to_string());
+        let cancel = std::sync::Arc::new(
+            std::sync::atomic::AtomicBool::new(true));
+        let mut stream = client_for(&base).chat_stream_cancellable(
+            "m1", &[ChatMessage::user("hi")],
+            &ChatOptions::default(), cancel);
+        let t0 = std::time::Instant::now();
+        let first = stream.next().unwrap();
+        assert!(first.unwrap_err().is_cancelled());
+        assert!(t0.elapsed() < std::time::Duration::from_secs(2));
+        assert!(stream.next().is_none());
     }
 
     #[test]

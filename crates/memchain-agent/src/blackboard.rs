@@ -17,6 +17,9 @@ pub struct Fact {
     pub id: usize,
     pub text: String,
     pub source: String,
+    /// 入板墙钟 ms（0.7.5 B1：中途共享延迟可测，诊断/trace
+    /// 据此算 fact 从产出到其他路可见的延迟）。
+    pub created_ms: u64,
     /// 证据（工具输出关键行/数值/路径等）；无证据 fact 渲染
     /// 时明示「缺证据」，不冒充已实测。
     pub evidence: Option<String>,
@@ -29,6 +32,8 @@ pub struct Intent {
     /// 心跳续租，租约过期（heartbeat + lease < now）可被再认领。
     pub claimed_by: Option<String>,
     pub heartbeat_ms: u64,
+    /// 本次认领起始 ms（产出率剪枝：认领后零关键点时长）。
+    pub claimed_at_ms: u64,
     pub done: bool,
     pub done_by: Option<String>,
     /// 调用失败次数：同一意图失败 2 次淘汰（毒意图防反复烧）
@@ -36,10 +41,15 @@ pub struct Intent {
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Hint {
+    pub id: usize,
     pub text: String,
     pub source: String,
-    /// 已被哪一路在下一轮 prompt 中吸收；None=待吸收。
+    pub created_ms: u64,
+    /// 首个吸收者（兼容旧快照口径）；None=尚无人吸收。
     pub absorbed_by: Option<String>,
+    /// 全部已吸收的路（0.7.5 B2 广播：一条 Hint 每路各
+    /// 吸收一次，不再被一路吸收后对其他路消失）。
+    pub absorbed_by_all: Vec<String>,
 }
 /// 轨迹一条：谁、什么动作、细节、耗时（毫秒，0=未计）。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,6 +58,14 @@ pub struct TraceEntry {
     pub action: String,
     pub detail: String,
     pub elapsed_ms: u64,
+    /// 发生墙钟 ms（入板/吸收延迟诊断）。
+    pub at_ms: u64,
+}
+/// 黑板墙钟 ms。
+pub fn board_now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64).unwrap_or(0)
 }
 
 /// 真实工具执行事件（运行时记录，模型文本造不出）：工具名
@@ -59,6 +77,7 @@ pub struct ToolEvent {
     pub id: usize, pub source: String, pub name: String,
     pub hash: String, pub flags: Vec<String>,
     pub verified: bool, pub is_error: bool, pub summary: String,
+    pub created_ms: u64,
 }
 /// 输出哈希：FNV-1a64 十六进制（审计标识，非安全哈希）。
 pub fn tool_output_hash(text: &str) -> String {
@@ -137,6 +156,9 @@ pub struct Blackboard {
     pub hypotheses: Vec<crate::guard::Hypothesis>,
     /// 失败账本（guard Reflexion）：同签重复拦截换假设。
     pub failures: crate::guard::FailureLedger,
+    /// 每路 Hint 广播 cursor（已吸收到第几条）：在途路下一
+    /// 轮只注入 cursor 之后的新 Hint，三路互不抢吸收。
+    pub hint_cursors: std::collections::HashMap<String, usize>,
 }
 
 /// 近重复归一键：去空白/标点/大小写（与 JS super-board 同口径）
@@ -306,14 +328,14 @@ impl Blackboard {
     fn log(&mut self, actor: &str, action: &str, detail: String) {
         self.trace.push(TraceEntry {
             actor: actor.to_string(), action: action.to_string(),
-            detail, elapsed_ms: 0,
+            detail, elapsed_ms: 0, at_ms: board_now_ms(),
         });
     }
     /// 外部（执行层）补轨迹：每路调用耗时/产出摘要落账。
     pub fn log_trace(&mut self, actor: &str, action: &str, detail: &str, elapsed_ms: u64) {
         self.trace.push(TraceEntry {
             actor: actor.to_string(), action: action.to_string(),
-            detail: detail.to_string(), elapsed_ms,
+            detail: detail.to_string(), elapsed_ms, at_ms: board_now_ms(),
         });
     }
     pub fn add_fact(&mut self, text: &str, source: &str) -> usize {
@@ -338,6 +360,7 @@ impl Blackboard {
         let id = self.facts.len();
         self.facts.push(Fact {
             id, text: t.clone(), source: source.to_string(),
+            created_ms: board_now_ms(),
             evidence: evidence.map(|e| e.trim().chars().take(500).collect::<String>())
                 .filter(|e: &String| !e.is_empty()),
         });
@@ -387,6 +410,7 @@ impl Blackboard {
             verified, is_error,
             summary: summary.split_whitespace().collect::<Vec<_>>()
                 .join(" ").chars().take(160).collect(),
+            created_ms: board_now_ms(),
         };
         for v in &flags {
             let cand = if ["fake", "example", "test", "sample",
@@ -526,7 +550,7 @@ impl Blackboard {
         let id = self.intents.len();
         self.intents.push(Intent {
             id, text: t.to_string(), refs: refs.clone(), source: source.to_string(),
-            eliminated: None, claimed_by: None, heartbeat_ms: 0, done: false, done_by: None, fails: 0,
+            eliminated: None, claimed_by: None, heartbeat_ms: 0, claimed_at_ms: 0, done: false, done_by: None, fails: 0,
         });
         self.log(source, "intent", format!("I{id}→{:?} {t}", refs));
         self.auto_eliminate_contradicted();
@@ -567,31 +591,62 @@ impl Blackboard {
         self.auto_eliminate_contradicted();
         self.recheck_goal();
     }
-    /// Hint 人注入：待吸收，下一轮 prompt 带入后标记吸收者。
+    /// Hint 注入（广播，0.7.5 B2）：入板即对全部路可见，
+    /// 每路按自己的 cursor 在下一轮各吸收一次，不再被先
+    /// 认领的一路吸收后消失。同文 120s 内去重防 observer
+    /// 连发（广播后「待吸收」不再是去重判据）。
     pub fn add_hint(&mut self, text: &str, source: &str) {
         let t = text.trim();
         if t.is_empty() { return; }
-        if self.hints.iter().any(|h| h.text == t && h.absorbed_by.is_none()) { return; }
+        let now = board_now_ms();
+        if self.hints.iter().any(|h| h.text == t
+            && now.saturating_sub(h.created_ms) < 120_000) { return; }
+        let id = self.hints.len();
         self.hints.push(Hint {
-            text: t.to_string(), source: source.to_string(), absorbed_by: None,
+            id, text: t.to_string(), source: source.to_string(),
+            created_ms: now, absorbed_by: None, absorbed_by_all: Vec::new(),
         });
         self.log(source, "hint", t.to_string());
     }
+    /// 尚无人吸收的 Hint（诊断口径；广播下不代表其他路
+    /// 看不到——每路可见性由各自 cursor 决定）。
     pub fn pending_hints(&self) -> Vec<&Hint> {
-        self.hints.iter().filter(|h| h.absorbed_by.is_none()).collect()
+        self.hints.iter().filter(|h| h.absorbed_by_all.is_empty()).collect()
     }
-    /// 下一轮吸收：取全部待吸收 hint 并标记吸收者，返回文本。
-    pub fn take_pending_hints(&mut self, worker: &str) -> Vec<String> {
+    /// 按路 cursor 取新 Hint 并标记本路已吸收，返回
+    /// (文本, 新 cursor)。同一条 Hint 三路各取一次；
+    /// 本路重复调用只拿增量，不重复注入。吸收延迟
+    /// （入板→本路吸收 ms）记 trace 可测。
+    pub fn hints_since(&mut self, worker: &str, cursor: usize)
+        -> (Vec<String>, usize) {
+        let from = cursor.min(self.hints.len());
+        let now = board_now_ms();
         let mut out = Vec::new();
-        for h in &mut self.hints {
+        let mut max_latency = 0u64;
+        for h in &mut self.hints[from..] {
+            if !h.absorbed_by_all.iter().any(|w| w == worker) {
+                h.absorbed_by_all.push(worker.to_string());
+            }
             if h.absorbed_by.is_none() {
                 h.absorbed_by = Some(worker.to_string());
-                out.push(format!("[{}] {}", h.source, h.text));
             }
+            max_latency = max_latency
+                .max(now.saturating_sub(h.created_ms));
+            out.push(format!("[{}] {}", h.source, h.text));
         }
         if !out.is_empty() {
-            self.log(worker, "hint-absorbed", out.join("；"));
+            self.log(worker, "hint-absorbed", format!(
+                "{}（广播吸收延迟≤{max_latency}ms）", out.join("；")));
         }
+        (out, self.hints.len())
+    }
+    /// 下一轮吸收（广播版）：cursor 存板内按路推进，旧
+    /// 调用点自动获得全路广播语义——先认领的路吸收后，
+    /// 在途/后认领的路下一轮仍各收到同一条。
+    pub fn take_pending_hints(&mut self, worker: &str) -> Vec<String> {
+        let cursor = self.hint_cursors.get(worker).copied().unwrap_or(0);
+        let (out, next) = self.hints_since(worker, cursor);
+        self.hint_cursors.insert(worker.to_string(), next);
         out
     }
     /// 解析一路产出行协议，返回新增 (fact, intent) 计数。
@@ -808,6 +863,9 @@ impl Blackboard {
             Some(_) => now_ms.saturating_sub(i.heartbeat_ms) > lease_ms,
         };
         if !free { return false; }
+        if i.claimed_by.as_deref() != Some(worker) {
+            i.claimed_at_ms = now_ms;
+        }
         i.claimed_by = Some(worker.to_string());
         i.heartbeat_ms = now_ms;
         self.log(worker, "claim", format!("I{id}"));
@@ -849,6 +907,85 @@ impl Blackboard {
         let tools = self.tool_events.iter().filter(|e| !e.is_error).count();
         facts + tools
     }
+    /// 某路关键点数（带证据 fact + 非出错工具事件，按
+    /// 来源）：产出率调度/剪枝的每路口径，不再只看全板。
+    pub fn key_points_by(&self, source: &str) -> usize {
+        self.facts.iter().filter(|f| f.id != 0 && f.source == source
+            && f.evidence.is_some() && !self.refuted.contains(&f.id)).count()
+            + self.tool_events.iter()
+                .filter(|e| e.source == source && !e.is_error).count()
+    }
+    /// 认领后产出的关键点数（fact/工具事件时间戳 >= 认领
+    /// 起始）：慢路剪枝判据，旧关键点不替本轮续命。
+    pub fn key_points_since(&self, source: &str, since_ms: u64) -> usize {
+        self.facts.iter().filter(|f| f.id != 0 && f.source == source
+            && f.evidence.is_some() && !self.refuted.contains(&f.id)
+            && f.created_ms >= since_ms).count()
+            + self.tool_events.iter().filter(|e| e.source == source
+                && !e.is_error && e.created_ms >= since_ms).count()
+    }
+    /// 长尾剪枝候选（0.7.5 产出率调度）：认领时长超宽限
+    /// 且认领后零关键点的路（不要求只剩一路，两慢路不再
+    /// 互相掩护）。返回 (路名, 认领时长ms)。调用方仍须
+    /// 有已完成产出兜底才真剪，不剪光全部探索。
+    pub fn prune_candidates(&self, now_ms: u64, grace_ms: u64)
+        -> Vec<(String, u64)> {
+        if grace_ms == 0 { return Vec::new(); }
+        let mut out: Vec<(String, u64)> = Vec::new();
+        for i in &self.intents {
+            if i.done || i.eliminated.is_some() { continue; }
+            let Some(w) = &i.claimed_by else { continue };
+            if i.claimed_at_ms == 0 { continue; }
+            let held = now_ms.saturating_sub(i.claimed_at_ms);
+            if held >= grace_ms
+                && self.key_points_since(w, i.claimed_at_ms) == 0
+                && !out.iter().any(|(x, _)| x == w) {
+                out.push((w.clone(), held));
+            }
+        }
+        out
+    }
+    /// 工具轮结论中途入板（0.7.5 B1）：普通关键点不再等
+    /// 整段返回——验证/flag、证伪/排除、候选缩小、带具体
+    /// 数值/路径/参数的工具结论即时成 FACT 广播，其他路
+    /// 下一工具轮经 facts_since/inbox 可见。无具体信号的
+    /// 泛泛输出不入板防刷爆；同文去重由 add_fact 兜底。
+    /// 返回新 fact id（未入板/已存在返回 None）。
+    pub fn ingest_tool_conclusion(&mut self, agent: &str, tool: &str,
+        summary: &str, is_error: bool, verified: bool,
+        flags: &[String]) -> Option<usize> {
+        let sum: String = summary.split_whitespace()
+            .collect::<Vec<_>>().join(" ").chars().take(180).collect();
+        if sum.chars().count() < 8 { return None; }
+        let low = sum.to_ascii_lowercase();
+        let refute = ["证伪", "排除", "否定", "不是", "不成立", "无此",
+            "不存在", "not found", "no such", "incorrect", "失败"]
+            .iter().any(|k| sum.contains(k) || low.contains(k));
+        let narrow = ["候选", "缩小", "只剩", "范围", "长度", "位数",
+            "参数", "轮数", "candidate", "remaining"]
+            .iter().any(|k| sum.contains(k) || low.contains(k));
+        let concrete = sum.chars().any(|c| c.is_ascii_digit())
+            && (sum.contains('=') || sum.contains(':') || sum.contains('/')
+                || sum.contains('.') || sum.contains('{'));
+        let kind = if verified { "验证成功" }
+            else if !flags.is_empty() { "拿到 flag 候选" }
+            else if refute { "证伪/排除" }
+            else if narrow { "候选缩小" }
+            else if concrete && !is_error { "工具结论" }
+            else { return None };
+        if is_error && kind == "工具结论" { return None; }
+        let before = self.facts.len();
+        let fid = self.add_fact_evidence(
+            &format!("{agent} 工具 {tool} {kind}：{sum}"), agent,
+            Some(&format!("真工具输出（{tool}{}）",
+                if flags.is_empty() { String::new() }
+                else { format!("含 {}", flags.join(",")) })));
+        if self.facts.len() > before {
+            self.log(agent, "mid-share", format!(
+                "F{fid} {kind} 入板@{}ms", self.facts[fid].created_ms));
+            Some(fid)
+        } else { None }
+    }
     /// 认领下一个可做 intent（存活、未完成、未被有效认领）；
     /// 无可认领返回 None。排序按信息增益（0.7.4）：引用事实
     /// 数（封顶防堆引用）+ 引用新近度 + 与已完成/已淘汰意图
@@ -860,6 +997,19 @@ impl Blackboard {
             .filter(|i| i.done || i.eliminated.is_some())
             .map(|i| i.text.as_str()).collect();
         let fact_total = self.facts.len().max(1) as f64;
+        // 关键点产出率调度（强方向）：强路（已产关键点）
+        // 扩到高成本竞速意图，弱路（做完>=2 意图仍零关键
+        // 点）降权高成本、先做低成本探针证伪。不改用户
+        // 模型配置，只调认领排序。
+        let worker_key = self.key_points_by(worker);
+        let worker_done = self.intents.iter()
+            .filter(|i| i.done_by.as_deref() == Some(worker)).count();
+        let rate_adj = |cost: usize| -> f64 {
+            if worker_key >= 2 && cost >= 3 { 3.0 }
+            else if worker_key == 0 && worker_done >= 2 && cost >= 3 { -6.0 }
+            else if worker_key == 0 && worker_done >= 2 && cost <= 1 { 2.0 }
+            else { 0.0 }
+        };
         let mut scored: Vec<(i64, usize)> = self.intents.iter()
             .filter(|i| !i.done && i.eliminated.is_none())
             .map(|i| {
@@ -876,7 +1026,8 @@ impl Blackboard {
                 let gain = refs * 2.0 + recency * 2.0 + novelty * 3.0
                     + evidence_level(&self.facts, &i.refs) as f64 * 1.5
                     - (intent_cost(&i.text) as f64 - 1.0) * 4.0
-                    - i.fails as f64 * 3.0;
+                    - i.fails as f64 * 3.0
+                    + rate_adj(intent_cost(&i.text));
                 // 定点化排序（避免 f64 Ord），同分 id 小者先
                 (-(gain * 100.0) as i64, i.id)
             }).collect();
@@ -960,9 +1111,11 @@ impl Blackboard {
         if !self.hints.is_empty() {
             s.push_str("提示：\n");
             for h in &self.hints {
-                match &h.absorbed_by {
-                    Some(w) => s.push_str(&format!("- [{}] {}（已由 {} 吸收）\n", h.source, h.text, w)),
-                    None => s.push_str(&format!("- [{}] {}（待吸收，下一轮必须吸收）\n", h.source, h.text)),
+                if h.absorbed_by_all.is_empty() {
+                    s.push_str(&format!("- [{}] {}（待吸收，下一轮必须吸收）\n", h.source, h.text));
+                } else {
+                    s.push_str(&format!("- [{}] {}（已由 {} 吸收，广播中其余路下一轮仍吸收）\n",
+                        h.source, h.text, h.absorbed_by_all.join("、")));
                 }
             }
         }
@@ -1071,9 +1224,9 @@ impl Blackboard {
             let refs = self.goal_refs.iter().map(|r| format!("F{r}")).collect::<Vec<_>>().join(",");
             s.push_str(&format!("目标已达成（{who}，支撑 {refs}）：{g}\n"));
         }
-        for h in self.hints.iter().filter(|h| h.absorbed_by.is_none()) {
-            s.push_str(&format!("提示（待吸收，下一轮必须吸收）：[{}] {}\n", h.source, h.text));
-        }
+        // Hint 不进紧凑渲染：广播 cursor 在认领/工具轮增量
+        // 注入（take_pending_hints/inbox），每路只收一次；
+        // 塞进 compact 会每轮重复烧 token 且吸收后消失。
         s
     }
     /// 全轨迹导出（复盘）：每条 actor/action/detail/耗时。
@@ -1283,7 +1436,7 @@ pub fn reason_prompt(task: &str, board_render: &str, hints: &[String]) -> String
         format!("\n任务：{task}")
     };
     format!(
-        "{METHODOLOGY}{BOARD_PROTOCOL}\n你是主智能体（Planner/reason）：职责只限纠偏/重规划，不解题、不复述各路产出、不长分析，只输出协议行最多 8 行；读黑板全图判目标、按 explore 新事实改计划。达成必须写 GOAL[F编号]: 结论引用支撑事实；未达成逐行写新的 INTENT[F编号]: 意图（必须引用已有事实，无引用被拒），与已证伪事实矛盾的意图写 ELIMINATE I编号: 理由；无新意图可提也必须提换思路意图（出题人角度/假设锦标赛/换入口/复核前提），不许判无解收尾。只纠偏与补意图，不重做各路已完成的推理，产出越短越好。{task_part}\n{board_render}{hint_text}"
+        "{METHODOLOGY}{BOARD_PROTOCOL}\n你是主智能体（Planner/reason）：职责只限纠偏/重规划，不解题、不复述各路产出、不长分析，只输出协议行最多 8 行；读黑板全图判目标、按 explore 新事实改计划。达成必须写 GOAL[F编号]: 结论引用支撑事实；未达成逐行写新的 INTENT[F编号]: 意图（必须引用已有事实，无引用被拒），与已证伪事实矛盾的意图写 ELIMINATE I编号: 理由；无新意图可提也必须提换思路意图（出题人角度巧路优先/假设锦标赛淘汰最弱假设/换入口/复核前提），不许判无解收尾。Hint 已广播全路，你写的 HINT 行每路下一轮都吸收，纠偏写具体方向不要泛喊。只纠偏与补意图，不重做各路已完成的推理，产出越短越好。{task_part}\n{board_render}{hint_text}"
     )
 }
 /// explore 认领提示（Executor）：只做认领 intent，产 fact 回板。
@@ -1294,7 +1447,7 @@ pub fn explore_prompt(intent_id: usize, intent_text: &str, board_render: &str, h
         format!("\n人注入 Hint（本轮必须吸收）：\n{}", hints.join("\n"))
     };
     format!(
-        "{METHODOLOGY}{BOARD_PROTOCOL}\n{board_render}你认领的子任务（I{intent_id}）：{intent_text}{hint_text}\n直接执行你认领的子任务并给出具体产出（有工具就真用工具读文件/解压/写文件/跑命令验证，工具输出只摘关键行/数值/结论进 FACT 证据，原文不全塞；不要只给方案）。不要做已被其他路认领的子任务，不要改别人负责的文件；产出写清做了什么、文件路径、验证结果，新事实带证据回板；探针失败只淘汰本假设写 ELIMINATE，不许扩大成整体判无解。"
+        "{METHODOLOGY}{BOARD_PROTOCOL}\n{board_render}你认领的子任务（I{intent_id}）：{intent_text}{hint_text}\n直接执行你认领的子任务并给出具体产出（有工具就真用工具读文件/解压/写文件/跑命令验证，工具输出只摘关键行/数值/结论进 FACT 证据，原文不全塞；不要只给方案）。先站出题人角度找巧路关键点（构造/参数/校验的刻意设计）再考虑穷举；假设锦标赛：先写最便宜可证伪假设的证伪条件，探针证伪即淘汰换下一条，不恋战。每轮工具调用同时附一行结论（FACT: … | 证据：… 或 REFUTE/ELIMINATE 行），系统即时广播其他路，不等你整段跑完；收到黑板增量广播（新事实/Hint）下一轮必须吸收、与已证伪方向矛盾立即停。不要做已被其他路认领的子任务，不要改别人负责的文件；产出写清做了什么、文件路径、验证结果，新事实带证据回板；探针失败只淘汰本假设写 ELIMINATE，不许扩大成整体判无解。"
     )
 }
 
@@ -1367,6 +1520,54 @@ impl SharedBlackboard {
     }
     pub fn take_pending_hints(&self, worker: &str) -> Vec<String> {
         self.lock().take_pending_hints(worker)
+    }
+    pub fn hints_since(&self, worker: &str, cursor: usize)
+        -> (Vec<String>, usize) {
+        self.lock().hints_since(worker, cursor)
+    }
+    pub fn ingest_tool_conclusion(&self, agent: &str, tool: &str,
+        summary: &str, is_error: bool, verified: bool,
+        flags: &[String]) -> Option<usize> {
+        self.lock().ingest_tool_conclusion(
+            agent, tool, summary, is_error, verified, flags)
+    }
+    pub fn key_points_by(&self, source: &str) -> usize {
+        self.lock().key_points_by(source)
+    }
+    pub fn prune_candidates(&self, now_ms: u64, grace_ms: u64)
+        -> Vec<(String, u64)> {
+        self.lock().prune_candidates(now_ms, grace_ms)
+    }
+    /// 在途路黑板增量收件箱（B1/B2）：cursor 之后其他路
+    /// 的新事实 + 本路未吸收 Hint，拼成下一工具轮注入文
+    /// 本；无增量返回空串。goal 已达成时明示立即收尾。
+    pub fn inbox_delta(&self, worker: &str, fact_cursor: usize)
+        -> (String, usize) {
+        let mut b = self.lock();
+        let (facts, next) = b.facts_since(fact_cursor);
+        let hints = b.take_pending_hints(worker);
+        let mut out = String::new();
+        let fresh: Vec<&Fact> = facts.iter()
+            .filter(|f| f.source != worker && f.id != 0).collect();
+        if !fresh.is_empty() || !hints.is_empty() {
+            out.push_str("【黑板增量广播·下一轮必须吸收】\n");
+            for f in fresh.iter().rev().take(8).rev() {
+                out.push_str(&format!("F{} [{}] {}{}\n", f.id, f.source,
+                    f.text.chars().take(200).collect::<String>(),
+                    if b.refuted.contains(&f.id) { "（已证伪，勿沿此方向）" } else { "" }));
+            }
+            for h in &hints {
+                out.push_str(&format!("Hint（广播全路）：{h}\n"));
+            }
+            out.push_str("与上述新事实/Hint 矛盾的当前做法立即停，换存活方向；不要重复其他路已证伪/已完成的探索。");
+        }
+        if let Some((who, goal)) = &b.goal {
+            if who != worker {
+                out.push_str(&format!(
+                    "\n【目标已由 {who} 达成：{goal}】立即收尾，不要再调用工具。"));
+            }
+        }
+        (out, next)
     }
     pub fn pending_hint_count(&self) -> usize {
         self.lock().pending_hints().len()
@@ -1788,7 +1989,10 @@ mod tests {
         b.add_hint("待吸收提示", "human");
         let c = b.render_compact();
         assert!(c.contains("F0") && c.contains("题面XYZ"), "F0 题面在板内");
-        assert!(c.contains("活方向") && c.contains("待吸收提示"));
+        assert!(c.contains("活方向"));
+        assert!(!c.contains("待吸收提示"),
+            "Hint 走广播 cursor 增量注入，不塞 compact 每轮重复");
+        assert_eq!(b.take_pending_hints("路1").len(), 1);
         assert!(c.contains("已淘汰意图（勿复活）：I1"));
         assert!(!c.contains("死方向") && !c.contains("长理由"), "淘汰意图正文/理由折叠");
         assert!(!c.contains("被拒"), "被拒行不进 explore 提示");
@@ -1887,5 +2091,89 @@ mod tests {
         assert_eq!(b.claim_next("路2", 2_000, 60_000), Some(novel),
             "新颖度高的全新方向先于已完成方向的近亲");
         assert_eq!(b.claim_next("路3", 2_000, 60_000), Some(cousin));
+    }
+
+    #[test]
+    fn b2_hint_broadcast_all_lanes_cursor() {
+        // B2：一条 Hint 三路各吸收一次，先吸收者不使其他
+        // 路消失；同路重复取只拿增量
+        let mut b = Blackboard::new("解题拿 flag");
+        b.add_hint("先看常量表第二组", "human");
+        let a = b.take_pending_hints("副智能体 1");
+        let c = b.take_pending_hints("副智能体 2");
+        let d = b.take_pending_hints("主智能体");
+        assert_eq!(a.len(), 1);
+        assert_eq!(c, a, "第二路仍收到同一 Hint（广播）");
+        assert_eq!(d, a, "第三路仍收到同一 Hint（广播）");
+        assert!(b.take_pending_hints("副智能体 1").is_empty(),
+            "同路 cursor 推进，不重复注入");
+        assert_eq!(b.hints[0].absorbed_by_all.len(), 3);
+        assert!(b.hints[0].created_ms > 0, "Hint 带入板时间戳");
+        // 新 Hint 只注入增量，三路下一轮都可见
+        b.add_hint("换入口复核前提", "observer");
+        assert_eq!(b.take_pending_hints("副智能体 1").len(), 1);
+        assert_eq!(b.take_pending_hints("副智能体 2").len(), 1);
+        // hints_since 显式 cursor 同口径
+        let (got, next) = b.hints_since("新路", 0);
+        assert_eq!(got.len(), 2);
+        assert_eq!(next, 2);
+        assert!(b.render().contains("广播中其余路下一轮仍吸收"));
+    }
+
+    #[test]
+    fn b1_tool_conclusion_mid_share_and_facts_since() {
+        // B1：普通工具结论/证伪/候选缩小中途入板，其他路
+        // facts_since 立即可见；泛泛无信号输出不入板
+        let board = SharedBlackboard::new("解题拿 flag");
+        let (_, cursor) = board.facts_since(0);
+        let fid = board.ingest_tool_conclusion("副智能体 1", "run_command",
+            "退出码 0 stdout: rounds=7 key_len=16", false, false, &[])
+            .expect("带具体参数的普通结论应中途入板");
+        let (fresh, _) = board.facts_since(cursor);
+        assert_eq!(fresh.len(), 1);
+        assert_eq!(fresh[0].id, fid);
+        assert!(fresh[0].created_ms > 0, "fact 带入板时间戳可测延迟");
+        assert!(fresh[0].text.contains("rounds=7"));
+        // 证伪类（出错探针）也是关键点
+        assert!(board.ingest_tool_conclusion("副智能体 2", "run_command",
+            "checker incorrect，异或假设不成立", true, false, &[]).is_some());
+        // 候选缩小
+        assert!(board.ingest_tool_conclusion("副智能体 1", "run_command",
+            "候选只剩 3 个，长度 16", false, false, &[]).is_some());
+        // 无具体信号不刷板；同文去重
+        assert!(board.ingest_tool_conclusion("副智能体 1", "list_dir",
+            "看了一下目录没什么特别的", false, false, &[]).is_none());
+        assert!(board.ingest_tool_conclusion("副智能体 1", "run_command",
+            "退出码 0 stdout: rounds=7 key_len=16", false, false, &[]).is_none(),
+            "同文结论去重不重复入板");
+        // inbox：其他路收到增量+广播 Hint，本路不收自己事实
+        board.add_hint("别走异或方向", "observer");
+        let (delta, _) = board.inbox_delta("副智能体 2", cursor);
+        assert!(delta.contains("rounds=7") && delta.contains("别走异或方向"),
+            "在途路下一轮收到新事实+Hint: {delta}");
+        let (own, _) = board.inbox_delta("副智能体 1", cursor);
+        assert!(!own.contains("rounds=7"), "不回灌本路自己的事实");
+    }
+
+    #[test]
+    fn prune_candidates_zero_keypoint_lane() {
+        // 产出率剪枝：认领超宽限零关键点是候选，有关键点
+        // 的路不剪；不要求只剩一路
+        let mut b = Blackboard::new("解题拿 flag");
+        let f1 = b.add_fact_evidence("入口已确认", "路1",
+            Some("工具输出 n=3"));
+        let i1 = b.add_intent("慢方向探索", vec![f1], "bootstrap").unwrap();
+        let i2 = b.add_intent("快方向探索", vec![f1], "bootstrap").unwrap();
+        assert!(b.claim(i1, "慢路", 1_000, 10_000_000));
+        assert!(b.claim(i2, "快路", 1_000, 10_000_000));
+        // 快路认领后产关键点（时间戳为真实 now >> 1000）
+        b.add_fact_evidence("变换轮数已确认", "快路",
+            Some("工具输出 rounds=7"));
+        let cands = b.prune_candidates(1_000 + 200_000, 180_000);
+        assert_eq!(cands.len(), 1);
+        assert_eq!(cands[0].0, "慢路");
+        assert!(b.prune_candidates(1_000 + 60_000, 180_000).is_empty(),
+            "未超宽限不剪");
+        assert_eq!(b.key_points_by("快路"), 1);
     }
 }

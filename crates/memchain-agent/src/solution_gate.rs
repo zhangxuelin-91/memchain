@@ -342,13 +342,13 @@ pub fn summarize_tool_output(text: &str, budget_chars: usize)
 mod tests {
     use super::*;
     fn fact(id: usize, ev: bool) -> Fact {
-        Fact { id, text: format!("f{id}"), source: "t".into(),
+        Fact { id, text: format!("f{id}"), source: "t".into(), created_ms: 0,
             evidence: ev.then(|| "工具输出".into()) }
     }
     fn intent(id: usize, done: bool, elim: Option<&str>) -> Intent {
         Intent { id, text: format!("方向{id}"), refs: vec![0],
             source: "t".into(), eliminated: elim.map(str::to_string),
-            claimed_by: None, heartbeat_ms: 0, done,
+            claimed_by: None, heartbeat_ms: 0, claimed_at_ms: 0, done,
             done_by: None, fails: 0 }
     }
     #[test]
@@ -372,7 +372,7 @@ mod tests {
         let tools: Vec<_> = (0..3).map(|i| ToolEvent {
             id: i, source: "t".into(), name: "x".into(),
             hash: "h".into(), flags: vec![], verified: false,
-            is_error: false, summary: String::new() }).collect();
+            is_error: false, summary: String::new(), created_ms: 0 }).collect();
         let a = assess_no_solution_evidence(
             &facts, &intents, &tools, &BTreeSet::new());
         assert!(a.allowed, "{:?}", a.missing);

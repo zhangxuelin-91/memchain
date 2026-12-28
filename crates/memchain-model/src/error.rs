@@ -18,6 +18,9 @@ pub enum ModelError {
     Transport(String),
     /// 上游返回了无法解析或结构不对的内容。
     Parse(String),
+    /// 调用方取消（剪枝/早停，0.7.5 B3）：在途调用被放弃，
+    /// 不是模型故障，不记健康账、不切替补。
+    Cancelled,
 }
 
 impl ModelError {
@@ -25,6 +28,7 @@ impl ModelError {
     pub fn status_code(&self) -> u16 {
         match self {
             ModelError::Config(_) => 400,
+            ModelError::Cancelled => 499,
             _ => 502,
         }
     }
@@ -35,6 +39,7 @@ impl ModelError {
     pub fn upstream_status(&self) -> u16 {
         match self {
             ModelError::Http { status, .. } => *status,
+            ModelError::Cancelled => 499,
             ModelError::Config(_) => 400,
             _ => 502,
         }
@@ -43,6 +48,9 @@ impl ModelError {
     /// 是否配置问题（UI 可引导用户去设置 → 模型修复）。
     pub fn is_config(&self) -> bool {
         matches!(self, ModelError::Config(_))
+    }
+    pub fn is_cancelled(&self) -> bool {
+        matches!(self, ModelError::Cancelled)
     }
 }
 
@@ -53,6 +61,7 @@ impl fmt::Display for ModelError {
                 f.write_str(m)
             }
             ModelError::Http { message, .. } => f.write_str(message),
+            ModelError::Cancelled => f.write_str("已取消（cancelled，剪枝/早停）"),
         }
     }
 }

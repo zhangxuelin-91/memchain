@@ -170,6 +170,26 @@ pub fn gate_recall(
     (kept, decisions)
 }
 
+/// 0.7.5-B K3 生产接线口：记忆注入前门控。纠正/记错拦截命中
+/// 是记错本刻意召回（避开提示），绕过门控永不拦截；其余候选
+/// 走 gate_recall（断崖/下限/近重复/否定压制），min_keep=1
+/// 允许只注入 1 条不凑数。返回保留集（rank 降序）+ 裁决。
+pub fn gate_injection_hits(
+    query: &str,
+    hits: Vec<SearchHit>,
+) -> (Vec<SearchHit>, Vec<GateDecision>) {
+    let (mut bypass, rest): (Vec<SearchHit>, Vec<SearchHit>) = hits
+        .into_iter()
+        .partition(|h| h.correction.is_some() || h.mistake_blocked.is_some());
+    let cfg = GateConfig { min_keep: 1, ..GateConfig::default() };
+    let (kept, decisions) = gate_recall(query, rest, &cfg);
+    bypass.extend(kept);
+    bypass.sort_by(|a, b| {
+        b.rank.partial_cmp(&a.rank).unwrap_or(std::cmp::Ordering::Equal)
+    });
+    (bypass, decisions)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -229,5 +249,23 @@ mod tests {
         assert!(k.is_empty() && d.is_empty());
         let (k, _) = gate_recall("房间码", vec![hit("a", "房间码设置", 1.0)], &GateConfig::default());
         assert_eq!(k.len(), 1);
+    }
+
+    #[test]
+    fn injection_gate_bypasses_correction_and_cuts_tail() {
+        let mut corr = hit("corr", "旧说法已被纠正", 0.5);
+        corr.correction = Some(crate::search::Correction {
+            wrong: "旧说法".into(), correct: "新说法".into(), source: Some("手动".into()),
+        });
+        let cands = vec![
+            hit("a", "团队协作房间码由队长设置", 10.0),
+            hit("noise", "食堂菜单更新通知", 1.0),
+            corr,
+        ];
+        let (kept, dec) = gate_injection_hits("团队协作房间码", cands);
+        let ids: Vec<&str> = kept.iter().map(|h| h.node.id.as_str()).collect();
+        assert!(ids.contains(&"a") && ids.contains(&"corr"), "纠正命中不得被门控拦截: {ids:?}");
+        assert!(!ids.contains(&"noise"), "断崖噪声尾巴应拦截: {ids:?}");
+        assert!(dec.iter().any(|d| d.node_id == "noise" && !d.kept));
     }
 }

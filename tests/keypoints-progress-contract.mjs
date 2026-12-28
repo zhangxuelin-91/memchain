@@ -70,8 +70,7 @@ let f = narrator.push({ kind: 'board', agent: '路1', board: {
     evidence: 'grep 命中第3行', source: '路1' }],
   intents: [], goal: null } });
 ok(f?.narration.breakthrough?.emoji === '🔥', '突破 🔥 进快照');
-ok(f.narration.subgoals.length === 5
-  && f.narration.progressPct === 40, '子目标五段+进度');
+ok(f.narration.subgoals === undefined && f.narration.progressPct === undefined, '0.7.5 无编造子目标/百分比');
 ok(/🔥 关键突破/.test(f.text), '播报文本带突破表情');
 // 无证据事实不触发突破
 const n2 = createNarrator({ now: () => clock, lanes: ['路1'] });
@@ -86,7 +85,7 @@ const panel = readFileSync(new URL(
 ok(panel.includes('narr-breakthrough')
   && panel.includes('narr-keypoints')
   && panel.includes('展开思考过程')
-  && panel.includes('narr-subgoals'), '面板三层结构');
+  && !panel.includes('narr-subgoals'), '面板无编造子目标层');
 const css = readFileSync(new URL(
   '../app/src/styles/chat.css', import.meta.url), 'utf8');
 ok(/\.narr-bt-text\{[^}]*text-shadow:[^}]*rgba\(255,40,40/.test(css),

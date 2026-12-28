@@ -70,10 +70,11 @@ assert.match(rs, /emit_board\(&agent, discuss_board\)/);
 assert.match(rs, /discuss_done\.store\(true/);
 // D1 解题强制执行
 assert.match(rs, /solving_signal/, 'D1 解题信号检测');
-assert.match(rs, /mode == "discuss" && solving_signal/, 'D1 覆盖持久化 discuss');
-assert.match(rs, /已从商讨切到执行模式/, 'D1 覆盖明示');
+assert.match(rs, /let solving = !signals\.is_empty\(\);\s+let pure_discuss_kw/, 'D1 解题信号判定');
+assert.match(rs, /let mode = if solving \{\s+"execute"/, 'D1 覆盖持久化 discuss 强制 execute');
+assert.match(rs, /mode来源：请求mode=/, 'D1 判定来源明示');
 // D2 中途共享 / D3 早停
-assert.match(rs, /中途事实共享/, 'D2 工具关键点中途入板广播');
+assert.match(rs, /ingest_tool_conclusion/, 'D2 工具关键点中途入板广播');
 assert.match(rs, /verified_solution\(\)/, 'D3 已验证解判定');
 assert.match(rs, /已验证解广播/, 'D3 广播早停');
 assert.match(rs, /solved_broadcast\.swap\(true/, 'D3 只广播一次');
@@ -84,15 +85,16 @@ const diag = read('app/src/lib/diagLog.ts');
 assert.match(diag, /laneTotal/);
 assert.match(diag, /usage 缺失，以各路累计对齐/);
 assert.match(read('app/src/store/useAppStore.ts'),
-  /laneSnap\.totalTokens > 0 \? \{ usage:/);
+  /laneTotal > 0 \? \{ usage:/);
 assert.match(read('sidecar/server.mjs'), /aggTokens: totalTokens\(\)/);
 
 const sp = read('app/src/lib/successPath.ts');
-assert.match(sp, /if \(!board\?\.goal && !goalNode\) return out;/);
+assert.match(sp, /if \(!board\?\.goal && !goalNode\)\s+return \{ ids: out/);
+assert.match(sp, /successLinks/, 'U3 虚拟红边补断链');
 assert.match(sp, /goal\?\.refs/);
 assert.match(sp, /记错/);
 const consoleTsx = read('app/src/components/ChainConsole.tsx');
-assert.match(consoleTsx, /successPathIds\(p\.nodes, p\.board\)/);
+assert.match(consoleTsx, /successLinks\(p\.nodes, p\.board\)/);
 assert.match(consoleTsx, /success: !!successIds\?\.has\(n\.id\)/);
 assert.match(consoleTsx, /success=\{!!successIds\?\.has\(n\.id\)\}/);
 const css = read('app/src/styles/console.css');

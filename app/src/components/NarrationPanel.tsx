@@ -1,19 +1,23 @@
-// 过程播报面板（2026-12-28 Avery 三层口径）：
-// 最外层只显示重要关键点如进度（子目标五段点亮+关键点
-// 清单），有突破在中间显示表情包+红色外发光文字，思考
-// 过程像 DSH 折叠展开（各路/事实/下一步/卡点/历史播报
-// 默认收起，点开回看）。对话进度流与链式控制台共用同一
-// 组件、同一份 trace 播报事件（同源同步）。签名门控：
-// 播报签名不变时 memo 直接跳过重渲染，不闪烁。
-import { memo, useMemo, useState } from 'react';
+// 过程播报面板（0.7.5 U1/U2 真实口径）：只显真实关键点
+// （带证据事实分级）、突破红光、各路真实状态/在做什么、
+// 已用时与卡点；无真实分母不显阶段五段/百分比/ETA。
+// 本轮无帧显「等待首帧」，旧轮带「上一轮」标，不冒充实时。
+// 思考过程折叠展开（各路/事实/下一步/卡点/历史播报默认
+// 收起）。对话进度流与链式控制台共用同一组件、同一份
+// trace 播报事件（同源同步）。签名门控：播报签名不变时
+// memo 直接跳过重渲染，不闪烁；live 已用时本地 1s tick。
+import { memo, useEffect, useMemo, useState } from 'react';
 import {
   deriveNarration, narrationSignature, narrationTimeline,
-  confidenceText, elapsedText,
-  NARRATION_STAGES, type TraceEventLike,
+  confidenceText, elapsedText, type TraceEventLike,
 } from '../lib/narration';
 
-function NarrationPanelInner({ events, live, startedAt }: {
+function NarrationPanelInner({ events, live, startedAt, roundLabel, waiting }: {
   events: TraceEventLike[]; live?: boolean; startedAt?: number;
+  /** 本轮实时 / 上一轮 / 等待首帧（U1 绑定本轮 id） */
+  roundLabel?: string;
+  /** 本轮已开始但尚无真实帧 */
+  waiting?: boolean;
 }) {
   const sig = narrationSignature(events);
   // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -22,32 +26,36 @@ function NarrationPanelInner({ events, live, startedAt }: {
   const timeline = useMemo(() => narrationTimeline(events), [sig]);
   const [showThink, setShowThink] = useState(false);
   const [showHistory, setShowHistory] = useState(false);
-  if (!snap) return null;
+  const [, setTick] = useState(0);
+  useEffect(() => {
+    if (!live && !waiting) return;
+    const t = window.setInterval(() => setTick((x) => x + 1), 1000);
+    return () => window.clearInterval(t);
+  }, [live, waiting]);
+  if (!snap) {
+    if (!live && !waiting) return null;
+    return (
+      <div className="narr-panel" role="status" aria-live="polite"
+        aria-label="过程播报等待首帧">
+        <div className="narr-kp-headline">
+          等待首帧：本轮尚无真实播报事件
+          {startedAt ? `（已用时 ${elapsedText(Date.now() - startedAt)}）` : ''}
+        </div>
+        {roundLabel && (
+          <div className="narr-meta"><span>{roundLabel}</span></div>
+        )}
+      </div>
+    );
+  }
   const t0 = startedAt ?? timeline[0]?.at ?? snap.at;
-  const subgoals = snap.subgoals ?? [];
   const keypoints = snap.keypoints ?? [];
   const bt = snap.breakthrough ?? null;
+  const elapsedMs = live
+    ? Math.max(0, Date.now() - t0)
+    : (snap.elapsedMs || Math.max(0, snap.at - t0));
   return (
     <div className="narr-panel" role="status" aria-live="polite"
-      aria-label="解题关键点进度">
-      {subgoals.length > 0 && (
-        <div className="narr-subgoals"
-          aria-label={`进度 ${snap.progressPct ?? 0}%`}>
-          {subgoals.map((g) => (
-            <span key={g.name} className={`narr-subgoal ${g.state}`}>
-              {g.state === 'done' ? '✓ ' : ''}{g.name}
-            </span>
-          ))}
-          <span className="narr-eta">
-            {snap.progressPct ?? 0}% · {snap.eta.text}
-          </span>
-        </div>
-      )}
-      <div className="narr-progress" role="progressbar"
-        aria-valuenow={snap.progressPct ?? 0} aria-valuemin={0}
-        aria-valuemax={100} aria-label="子目标进度">
-        <span style={{ width: `${snap.progressPct ?? 0}%` }} />
-      </div>
+      aria-label="关键点进度">
       {bt ? (
         <div className="narr-breakthrough" role="alert">
           <span className="narr-bt-emoji" aria-hidden="true">{bt.emoji}</span>
@@ -58,7 +66,7 @@ function NarrationPanelInner({ events, live, startedAt }: {
         </div>
       ) : (
         <div className="narr-kp-headline">
-          {snap.kpHeadline || '尚未突破：先侦察定型，找第一个关键点'}
+          {snap.kpHeadline || snap.headline || '暂无关键点'}
         </div>
       )}
       {keypoints.length > 0 && (
@@ -73,9 +81,10 @@ function NarrationPanelInner({ events, live, startedAt }: {
         </div>
       )}
       <div className="narr-meta">
-        <span>{snap.stage}阶段 · 第 {snap.round} 轮</span>
+        {roundLabel && <span>{roundLabel}</span>}
+        {snap.round > 1 && <span>第 {snap.round} 轮</span>}
         <span>{confidenceText(snap)}</span>
-        <span>已用时 {elapsedText(snap.elapsedMs || (snap.at - t0))}</span>
+        <span>已用时 {elapsedText(elapsedMs)}</span>
         {!!snap.totalTokens && (
           <span>累计输出约 {snap.totalTokens} token</span>
         )}
@@ -88,14 +97,6 @@ function NarrationPanelInner({ events, live, startedAt }: {
       </button>
       {showThink && (
         <div className="narr-think">
-          <div className="narr-stages" aria-label={`当前阶段：${snap.stage}`}>
-            {NARRATION_STAGES.map((s, i) => (
-              <span key={s}
-                className={`narr-stage${i === snap.stageIdx ? ' on' : ''}${i < snap.stageIdx ? ' done' : ''}`}>
-                {s}
-              </span>
-            ))}
-          </div>
           <p className="narr-text">{snap.text}</p>
           <div className="narr-lanes">
             {snap.lanes.map((l) => (
@@ -103,7 +104,9 @@ function NarrationPanelInner({ events, live, startedAt }: {
                 <b>{l.role}</b>
                 <span className="narr-lane-label">{l.label}</span>
                 <span className="narr-lane-state">{l.state}</span>
-                <span className="narr-lane-doing">{l.doing}</span>
+                {l.doing && (
+                  <span className="narr-lane-doing">{l.doing}</span>
+                )}
               </div>
             ))}
           </div>
@@ -120,7 +123,9 @@ function NarrationPanelInner({ events, live, startedAt }: {
               ))}
             </div>
           )}
-          <div className="narr-next"><b>下一步</b>{snap.next}</div>
+          {snap.next && (
+            <div className="narr-next"><b>下一步</b>{snap.next}</div>
+          )}
           {snap.stuck && (
             <div className="narr-stuck"><b>卡在哪</b>{snap.stuck}</div>
           )}
@@ -138,9 +143,6 @@ function NarrationPanelInner({ events, live, startedAt }: {
                       <span className="narr-tl-t">
                         {Math.max(0, Math.round((h.at - t0) / 1000))}s
                       </span>
-                      {h.stage && (
-                        <span className="narr-tl-stage">{h.stage}</span>
-                      )}
                       <span>{h.text}</span>
                     </div>
                   ))}
@@ -156,6 +158,8 @@ function NarrationPanelInner({ events, live, startedAt }: {
 
 const NarrationPanel = memo(NarrationPanelInner, (prev, next) =>
   prev.live === next.live
+  && prev.waiting === next.waiting
+  && prev.roundLabel === next.roundLabel
   && prev.startedAt === next.startedAt
   && narrationSignature(prev.events) === narrationSignature(next.events));
 export default NarrationPanel;

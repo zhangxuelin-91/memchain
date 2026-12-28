@@ -25,14 +25,11 @@ const push = (ev) => {
 // 1) 启动：侦察阶段、主路规划中、副路/队友路待命、预计剩余标注估算
 let f = push({ event: 'progress', kind: 'multi-start', text: '多智能体已启动' });
 assert.ok(f && f.kind === 'narration');
-assert.equal(f.narration.stage, '侦察');
-assert.match(f.text, /侦察阶段/);
-assert.match(f.text, /主路.*规划中/);
-assert.match(f.text, /副路.*待命/);
-assert.match(f.text, /队友路.*待命/);
-assert.match(f.text, /预计剩余约 3-5 轮（估算）/);
+assert.equal(f.narration.stage, undefined, '0.7.5 无编造阶段');
+assert.equal(f.narration.eta, undefined, '0.7.5 无编造ETA');
+assert.ok(f.narration.lanes.every(l=>l.state==='未开始'&&!l.doing), '无真实事件不编假状态');
+assert.ok(!/预计剩余|正在看题面|等主路分方向/.test(f.text));
 assert.match(f.text, /还没有确认的事实/);
-const etaRecon = f.narration.eta.hi;
 
 // 2) 签名门控：心跳 thinking 只涨秒数不重发（不刷屏不闪烁）
 tick(15000);
@@ -47,7 +44,7 @@ assert.equal(push({ event: 'progress', kind: 'thinking',
 f = push({ event: 'progress', kind: 'lane-start',
   agent: '路1 本机 · provider / main', text: '路1 开始bootstrap' });
 assert.match(f.text, /主路.*执行中/);
-assert.match(f.text, /直解/);
+assert.match(f.text, /bootstrap/);
 f = push({ event: 'tool', phase: 'start', agent: '路2 本机 · provider / sub',
   name: 'exec', args: 'unzip -l chall.zip' });
 assert.match(f.text, /解开附件/);
@@ -60,35 +57,28 @@ f = push({ event: 'progress', kind: 'board', agent: '路2 本机 · provider / s
     facts: [{ id: 1, text: '入口在 chall.py 变换函数', evidence: 'grep 命中第3行', source: '路2' }],
     intents: [{ id: 0, text: '还原变换求逆', source: '路1' }],
     eliminated: [], rejected: [], goal: null } });
-assert.equal(f.narration.stage, '定位');
 assert.match(f.text, /新事实入板：入口在 chall\.py/);
 assert.match(f.text, /已确认 1 条事实/);
 assert.match(f.text, /下一步打算推进方向「还原变换求逆」/);
-assert.ok(f.narration.eta.hi < etaRecon, '阶段推进预计剩余应收窄');
-assert.match(f.text, /预计剩余约 2-4 轮（估算）/);
+assert.ok(!/预计剩余/.test(f.text));
 
 // 5) 主路首轮完成（整题未完→等事实）→ 认领方向进利用阶段
 push({ event: 'progress', kind: 'lane-done',
   agent: '路1 本机 · provider / main', text: '路1 完成（20s）' });
 f = push({ event: 'progress', kind: 'claim', agent: '路3 队友甲 · model-x',
   intent: '还原变换求逆', text: '路3 认领方向：还原变换求逆' });
-assert.equal(f.narration.stage, '利用');
 assert.match(f.text, /队友路.*执行中.*还原变换求逆/);
-assert.match(f.text, /主路.*等事实/);
-assert.match(f.text, /预计剩余约 1-3 轮（估算）/);
+assert.ok(!/等事实|预计剩余/.test(f.text), '不编主路假状态/ETA');
 
 // 6) 卡点出现：工具出错 + 方向被淘汰退回定位 + 预计上界放宽
 f = push({ event: 'tool', phase: 'error', agent: '路3 队友甲 · model-x',
   name: 'exec', result: '远端校验不通过' });
 assert.match(f.text, /卡点：.*工具出错/);
 assert.ok(f.narration.stuck.includes('工具出错'));
-const etaStuck = f.narration.eta.hi;
 f = push({ event: 'progress', kind: 'board', agent: '路2 本机 · provider / sub',
   text: '黑板更新', board: { facts: [], intents: [], rejected: [], goal: null,
     eliminated: [{ id: 0, text: '还原变换求逆', reason: '0x5a 是诱饵常量，与实测矛盾' }] } });
-assert.equal(f.narration.stage, '定位', '利用方向被证伪应退回定位并明说');
 assert.match(f.text, /方向被淘汰/);
-assert.ok(etaStuck >= 3);
 
 // 7) 长时间无进展卡点（心跳跨阈值才报一次）
 tick(60000);
@@ -108,7 +98,7 @@ f = push({ event: 'progress', kind: 'lane-done',
 assert.match(f.text, /本轮自述：已确认真变换/);
 f = push({ event: 'progress', kind: 'lane-done',
   agent: '路3 队友甲 · model-x', text: '路3 完成（41s）' });
-assert.match(f.text, /本轮跑完，产出已回黑板/, '无自述走模板兜底');
+assert.match(f.text, /本轮完成/, '无自述只报真实完成事件');
 
 // 9) 目标达成 → 验证阶段；汇总 → 主路汇总；完成 → 预计已完成
 f = push({ event: 'progress', kind: 'board', agent: '路1 本机 · provider / main',
@@ -116,31 +106,27 @@ f = push({ event: 'progress', kind: 'board', agent: '路1 本机 · provider / m
     evidence: '校验响应 correct', source: '路1' }],
     intents: [], eliminated: [], rejected: [],
     goal: { who: '路1', text: 'flag{real}' } } });
-assert.equal(f.narration.stage, '验证');
 assert.match(f.text, /目标达成：flag\{real\}/);
-assert.equal(push({ event: 'progress', kind: 'thinking',
-  agent: '路1 本机 · provider / main', text: '副路独跑超宽限已剪枝，用已有商讨汇总裁决' })?.narration.stage,
-  '验证', '剪枝文本不误报汇总开始');
+{
+  const pf = push({ event: 'progress', kind: 'thinking',
+    agent: '路1 本机 · provider / main', text: '副路独跑超宽限已剪枝，用已有商讨汇总裁决' });
+  assert.ok(!pf || !/主路.*汇总中/.test(pf.text), '剪枝文本不误报主路汇总开始');
+}
 f = push({ event: 'progress', kind: 'lane-start', phase: '汇总中（裁决）',
   agent: '路1 本机 · provider / main', text: '路1 · 汇总中（裁决） 开始' });
-assert.equal(f.narration.stage, '汇总');
 assert.match(f.text, /主路.*汇总/);
 f = push({ event: 'progress', kind: 'multi-done', text: '各路完成，主智能体已汇总' });
-assert.equal(f.narration.stage, '完成');
-assert.match(f.text, /已完成/);
-assert.equal(f.narration.eta.hi, 0);
+assert.match(f.text, /本轮结束/);
+assert.equal(f.narration.eta, undefined);
 
 // 10) 历史播报时间线：只追加、阶段序列单调推进（淘汰退回除外）、可回看
 const hist = n.history();
 assert.equal(hist.length, frames.length);
-assert.deepEqual(hist.map((h) => h.stage),
-  ['侦察', '侦察', '侦察', '定位', '定位', '利用', '利用', '定位',
-    '定位', '定位', '定位', '验证', '验证', '汇总', '完成']);
+assert.ok(hist.every((h) => h.stage === undefined && h.eta === undefined), '历史无编造阶段/ETA');
 for (const h of hist) {
   assert.ok(h.text.length <= 420, '播报文本封顶，trace 持久化不截断');
   assert.ok(h.signature, '每条播报带签名');
-  assert.ok(h.eta && h.eta.text, '结构化 ETA 恒有');
-  assert.ok(h.next, '结构化下一步恒有');
+  assert.ok(!/预计剩余|正在看题面|等主路分方向/.test(h.text), '无模板假话');
 }
 
 // 11) core 多路兜底：进度文本里的 FACT/INTENT 行也能喂叙述
@@ -157,7 +143,7 @@ const panel = readFileSync(new URL('../app/src/components/NarrationPanel.tsx', i
 const css = readFileSync(new URL('../app/src/styles/chat.css', import.meta.url), 'utf8');
 const server = readFileSync(new URL('../sidecar/server.mjs', import.meta.url), 'utf8');
 assert.match(chat, /<NarrationPanel events=\{trace\.events\}/);
-assert.match(console_, /<NarrationPanel events=\{p\.narrationEvents/);
+assert.match(console_, /<NarrationPanel key=\{p\.narrationRoundKey/);
 assert.match(console_, /过程播报/);
 assert.match(panel, /narrationSignature\(prev\.events\) === narrationSignature\(next\.events\)/,
   '签名门控 memo 不闪烁');
@@ -210,5 +196,5 @@ assert.match(server, /kind: 'board'/, '黑板增量事件喂叙述引擎');
   assert.equal(start(), null, '同 headline 连发去重不刷屏');
 }
 
-console.log(`narration-contract ok: ${hist.length} 条播报，阶段序列 ${hist.map((h) => h.stage).join('→')}`);
-for (const h of hist) console.log(`  [${h.stage}] ${h.text}`);
+console.log(`narration-contract ok: ${hist.length} 条播报（真实事件，无阶段/ETA）`);
+for (const h of hist) console.log(`  ${h.text}`);
