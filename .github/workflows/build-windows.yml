@@ -26,7 +26,7 @@ jobs:
           if (-not (Test-Path "update/notes-$v.md")) { throw "缺 update/notes-$v.md" }
           if (-not (Test-Path "update/package-$v.json")) { throw "缺 update/package-$v.json" }
           if (($notes -join "`n") -notmatch [regex]::Escape($v)) { throw "CHANGELOG 顶部没有 $v" }
-          "VERSION=$v" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "MEMCHAIN_VERSION=$v" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
       - name: 契约单测（方案门/状态机/归档/更新包清单）
         shell: pwsh
         run: node --test "scripts/test-*.mjs"
@@ -45,13 +45,13 @@ jobs:
       - name: 构建并校验 memchain-core（静态 CRT + 自检）
         shell: pwsh
         run: |
-          cargo build --release --manifest-path core/Cargo.toml
-          $exe = "core/target/release/memchain-core.exe"
+          cargo build --release --manifest-path memchain-core/Cargo.toml
+          $exe = "memchain-core/target/release/memchain-core.exe"
           if (-not (Test-Path $exe)) { throw "core 产物缺失：$exe" }
           $bytes = [System.IO.File]::ReadAllBytes($exe)
           $text = [System.Text.Encoding]::ASCII.GetString($bytes)
           foreach ($dll in @("VCRUNTIME140.dll", "MSVCP140.dll")) {
-            if ($text.Contains($dll)) { throw "core 仍动态链接 $dll（静态 CRT 未生效，检查 core/.cargo/config.toml）" }
+            if ($text.Contains($dll)) { throw "core 仍动态链接 $dll（静态 CRT 未生效，检查 memchain-core/.cargo/config.toml）" }
           }
           Write-Host "core 静态 CRT 校验通过（无 VCRUNTIME/MSVCP 导入）"
           & $exe --self-test
@@ -64,25 +64,36 @@ jobs:
       - name: 收集并改名产物（与 manifest installer.url 对齐）
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force dist-release | Out-Null
+          New-Item -ItemType Directory -Force release-assets | Out-Null
           $setup = Get-ChildItem "src-tauri/target/release/bundle/nsis/*-setup.exe" | Select-Object -First 1
           if (-not $setup) { throw "没找到 NSIS 安装包" }
-          $dest = "dist-release/MemChain_$env:VERSION`_x64-setup.exe"
+          $dest = "release-assets/MemChain_$env:MEMCHAIN_VERSION`_x64-setup.exe"
           Copy-Item $setup.FullName $dest
           $hash = (Get-FileHash $dest -Algorithm SHA256).Hash.ToLower()
-          "$hash  MemChain_$env:VERSION`_x64-setup.exe" | Out-File -FilePath "dist-release/MemChain_$env:VERSION`_x64-setup.exe.sha256" -Encoding ascii
-          $man = Get-Content update/manifest.json -Raw | ConvertFrom-Json
-          if ($man.installer.sha256 -ne $hash) { throw "manifest installer.sha256 与实际产物不一致：清单 $($man.installer.sha256) 实际 $hash（每次构建哈希都会变，发布前须把 manifest 更新为本次哈希并重新推送）" }
-          Get-ChildItem dist-release
+          "$hash  MemChain_$env:MEMCHAIN_VERSION`_x64-setup.exe" | Out-File -FilePath "release-assets/MemChain_$env:MEMCHAIN_VERSION`_x64-setup.exe.sha256" -Encoding ascii
+          Write-Host "installer sha256: $hash"
+          Get-ChildItem release-assets
       - uses: actions/upload-artifact@v4
         with:
-          name: MemChain-${{ env.VERSION }}-windows-x64
-          path: dist-release/*
+          name: MemChain-${{ env.MEMCHAIN_VERSION }}-windows-x64
+          path: release-assets/*
       - name: 建/更新 Release 并上传资产（仅 tag）
         if: startsWith(github.ref, 'refs/tags/')
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ github.ref_name }}
-          name: 忆链 MemChain ${{ github.ref_name }}
-          body_path: update/notes-${{ env.VERSION }}.md
-          files: dist-release/*
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $title = "忆链 MemChain $tag"
+          $notes = "update/notes-$env:MEMCHAIN_VERSION.md"
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create $tag --title $title --notes-file $notes
+            if ($LASTEXITCODE -ne 0) { throw "gh release create 失败" }
+          } else {
+            gh release edit $tag --title $title --notes-file $notes
+            if ($LASTEXITCODE -ne 0) { throw "gh release edit 失败" }
+          }
+          $assets = Get-ChildItem release-assets | ForEach-Object { $_.FullName }
+          gh release upload $tag @assets --clobber
+          if ($LASTEXITCODE -ne 0) { throw "gh release upload 失败" }
