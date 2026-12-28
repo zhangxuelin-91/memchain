@@ -15,50 +15,17 @@ jobs:
         with:
           ref: tmp-0.6.9
           fetch-depth: 0
-      - name: Sync zip to main and tag
+      - name: Move tag to main head and dispatch build
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euxo pipefail
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          ls -la
-          sha256sum memchain-repo-0.6.9.zip
-          rm -rf /tmp/unz && mkdir -p /tmp/unz
-          unzip -q memchain-repo-0.6.9.zip -d /tmp/unz
-          ls -la /tmp/unz /tmp/unz/memchain
-          test -f /tmp/unz/memchain/.github/workflows/build-windows.yml
-          grep -m1 '"version"' /tmp/unz/memchain/src-tauri/tauri.conf.json
-          grep -m1 '"version"' /tmp/unz/memchain/package.json
-          cat /tmp/unz/memchain/update/manifest.json
-          git fetch origin main --tags
-          git checkout -B main origin/main
-          python3 - <<'PY'
-          import json
-          cur = json.load(open('update/manifest.json'))['version']
-          new = json.load(open('/tmp/unz/memchain/update/manifest.json'))['version']
-          print('remote main version:', cur, 'zip version:', new)
-          def t(v):
-              return tuple(int(x) for x in v.split('.'))
-          assert new == '0.6.9', new
-          assert t(cur) <= t(new), f'remote {cur} is higher than 0.6.9, stopping'
-          PY
-          if git rev-parse -q --verify refs/tags/v0.6.9 >/dev/null; then echo 'tag v0.6.9 already exists'; exit 1; fi
-          rsync -a --delete --exclude .git/ /tmp/unz/memchain/ ./
-          rm -f memchain-repo-0.6.9.zip .github/workflows/tmp-sync-0.6.9.yml build-windows-0.6.9.txt
-          echo 'workflow diff vs main (restoring main workflow for token push):'
-          git diff origin/main -- .github/workflows/build-windows.yml || true
-          git checkout origin/main -- .github/workflows/build-windows.yml
-          git status --short
-          git diff --stat
-          git add -A
-          git status --short
-          git commit -m "0.6.9 进房全模型"
-          git push origin main
-          git tag v0.6.9
-          git push origin v0.6.9
+          git fetch origin main --tags --force
+          git log -1 --oneline origin/main
+          git tag -f v0.6.9 origin/main
+          git push -f origin v0.6.9
           sleep 3
           gh workflow run build-windows.yml --ref v0.6.9
           sleep 8
           gh run list --workflow build-windows.yml --limit 5
-# v5
+# v6 retag
