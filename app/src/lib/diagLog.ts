@@ -8,6 +8,22 @@
 import type { BoardSnapshot } from './api';
 import type { LaneRateSnapshot } from './laneRate';
 import type { Health, Message, MemoryNode, TeamEvent } from './types';
+// 去重口径与 eventDedupe.ts / sidecar narration.mjs 镜像
+// （本文件被 node 契约直引，值导入无扩展名会解析失败）
+const normalizeDedupeText = (text: string): string =>
+  String(text || '').toLowerCase()
+    .replace(/\d+(\.\d+)?/g, '#')
+    .replace(/[\s，。；：、,.!?！？|｜\-—_（）()【】[\]·]+/g, '');
+const dedupeClassOf = (kind: string, text: string):
+  'prune' | 'summary' | null => {
+  if (kind === 'board' || kind === 'lane-rate'
+    || kind.startsWith('tool')) return null;
+  if (/剪枝|长尾放弃/.test(text)) return 'prune';
+  if (/开始汇总|开始裁决|汇总裁决|汇总中|主路汇总|主智能体汇总|汇总各路|裁决各路|汇总模板/.test(text)
+    && ['thinking', 'info', 'lane-start', 'narration', '']
+      .includes(kind)) return 'summary';
+  return null;
+};
 
 export const DIAG_SCHEMA = 'memchain-diag/1';
 const MAX_EVENTS = 5000;
@@ -117,6 +133,8 @@ export interface DiagTimelineEvent {
   at: number; /** 距上一事件毫秒（停滞分析用） */
   gapMs: number; kind: DiagEventKind; source: string; text: string;
   toolMs?: number;
+  /** 同文剪枝/汇总模板合并计数（总出现次数，含首条） */
+  count?: number; lastAt?: number;
 }
 
 export interface DiagInput {
@@ -134,6 +152,11 @@ export interface DiagInput {
   errors?: DiagError[];
   /** 协同事件没拉到的原因（明说，不假装没有） */
   teamNote?: string;
+  /** Rust core/代码版本（缺省从 health/trace 解析） */
+  coreVersion?: string;
+  /** mode 来源（缺省从 trace 的 mode 事件解析） */
+  requestedMode?: string; finalMode?: string;
+  modeSource?: string; solvingContext?: boolean;
 }
 
 export interface DiagLog {
@@ -164,6 +187,12 @@ export function buildDiagLog(input: DiagInput): DiagLog {
   // 轨迹事件（解题过程主线）
   let traceStart: number | null = null;
   let traceEnd: number | null = null;
+  // mode 来源/coreVersion 从 trace 解析兜底（持久化轨迹
+  // 里有 sidecar/前端写的 mode 事件，刷新后导出也不丢）
+  let modeInfo: { requestedMode?: string; finalMode?: string;
+    modeSource?: string; solvingContext?: boolean;
+    coreVersion?: string } = {};
+  let narrationTokens = 0;
   for (const m of messages) {
     if (!m.trace) continue;
     traceStart = traceStart == null
@@ -174,9 +203,26 @@ export function buildDiagLog(input: DiagInput): DiagLog {
     for (const e of m.trace.events) {
       const kind = classifyTraceEvent(e.kind, e.text);
       const toolMs = kind === 'tool' ? toolMsFromText(e.text) : null;
+      if (e.narration?.totalTokens) {
+        narrationTokens = Math.max(narrationTokens,
+          e.narration.totalTokens);
+      }
+      if (e.kind === 'mode' || e.text.startsWith('mode来源：')) {
+        const g = (re: RegExp) => e.text.match(re)?.[1];
+        modeInfo = {
+          requestedMode: g(/请求mode=(\S+)/) ?? modeInfo.requestedMode,
+          finalMode: g(/最终mode=(\S+)/) ?? modeInfo.finalMode,
+          modeSource: g(/来源=(\S+)/) ?? modeInfo.modeSource,
+          solvingContext: /solvingContext=true/.test(e.text)
+            ? true : modeInfo.solvingContext,
+          coreVersion: g(/coreVersion=(\S+)/) ?? modeInfo.coreVersion,
+        };
+      }
       timeline.push({
         at: e.at, gapMs: 0, kind, source: `trace:${e.kind}`,
         text: clip(e.text), ...(toolMs != null ? { toolMs } : {}),
+        ...((e.count ?? 1) > 1
+          ? { count: e.count, lastAt: e.lastAt ?? e.at } : {}),
       });
     }
   }
@@ -202,15 +248,45 @@ export function buildDiagLog(input: DiagInput): DiagLog {
     });
   }
   timeline.sort((a, b) => a.at - b.at);
-  for (let i = 1; i < timeline.length; i++) {
-    timeline[i].gapMs = Math.max(0, timeline[i].at - timeline[i - 1].at);
+  // 诊断层去重合并计数（0.7.4）：同文剪枝/汇总模板只留
+  // 一条、count 累加总出现次数（旧 trace 连发 357 条也
+  // 在导出时合并，不再刷满诊断）；其余事件原样。
+  const dedupedTimeline: DiagTimelineEvent[] = [];
+  const dedupeIndex = new Map<string, number>();
+  let dedupedAway = 0;
+  for (const e of timeline) {
+    const rawKind = e.source.startsWith('trace:')
+      ? e.source.slice(6) : '';
+    const cls = dedupeClassOf(rawKind, e.text);
+    const key = rawKind === 'mode'
+      ? `mode|${normalizeDedupeText(e.text)}`
+      : cls ? `${cls}|${normalizeDedupeText(e.text)}` : null;
+    const at = key ? dedupeIndex.get(key) : undefined;
+    if (key && at !== undefined) {
+      const prev = dedupedTimeline[at];
+      prev.count = (prev.count ?? 1) + (e.count ?? 1);
+      prev.lastAt = Math.max(prev.lastAt ?? prev.at, e.lastAt ?? e.at);
+      dedupedAway += e.count ?? 1;
+    } else {
+      if (key) dedupeIndex.set(key, dedupedTimeline.length);
+      dedupedTimeline.push(e);
+    }
   }
-  const truncated = timeline.length > MAX_EVENTS;
-  const kept = truncated ? timeline.slice(-MAX_EVENTS) : timeline;
+  for (let i = 1; i < dedupedTimeline.length; i++) {
+    dedupedTimeline[i].gapMs = Math.max(0,
+      dedupedTimeline[i].at - dedupedTimeline[i - 1].at);
+  }
+  const truncated = dedupedTimeline.length > MAX_EVENTS;
+  const kept = truncated
+    ? dedupedTimeline.slice(-MAX_EVENTS) : dedupedTimeline;
 
   // ---- summary：拿来先看这段，定位慢/笨/错在哪 ----
   const byKind: Record<string, number> = {};
-  for (const e of kept) byKind[e.kind] = (byKind[e.kind] ?? 0) + 1;
+  // 分类计数按合并 count 加权：pruneEvents 是总出现次数，
+  // timelineEvents 是去重后条数，两者都如实给
+  for (const e of kept) {
+    byKind[e.kind] = (byKind[e.kind] ?? 0) + (e.count ?? 1);
+  }
   const toolEvents = kept.filter((e) => e.kind === 'tool');
   const slowestTools = [...toolEvents]
     .filter((e) => e.toolMs != null)
@@ -224,7 +300,7 @@ export function buildDiagLog(input: DiagInput): DiagLog {
   const textCount = new Map<string, number>();
   for (const e of kept) {
     const k = e.text.slice(0, 120);
-    textCount.set(k, (textCount.get(k) ?? 0) + 1);
+    textCount.set(k, (textCount.get(k) ?? 0) + (e.count ?? 1));
   }
   const repeated = [...textCount.entries()]
     .filter(([, c]) => c >= 3).sort((a, b) => b[1] - a[1]).slice(0, 10)
@@ -245,12 +321,21 @@ export function buildDiagLog(input: DiagInput): DiagLog {
     version: input.version ?? input.health?.version ?? '未知',
     shellVersion: input.health?.shellVersion ?? null,
     core: input.health?.core ?? null,
+    coreVersion: input.coreVersion ?? input.health?.coreVersion
+      ?? input.health?.codeVersion ?? modeInfo.coreVersion ?? null,
+    requestedMode: input.requestedMode
+      ?? modeInfo.requestedMode ?? null,
+    finalMode: input.finalMode ?? modeInfo.finalMode ?? null,
+    modeSource: input.modeSource ?? modeInfo.modeSource ?? null,
+    solvingContext: input.solvingContext
+      ?? modeInfo.solvingContext ?? null,
     sessionId: input.sessionId ?? null,
     sessionTitle: clip(input.sessionTitle ?? '', 200),
     wallMs: traceStart != null && traceEnd != null
       ? traceEnd - traceStart : null,
     messages: messages.length,
     timelineEvents: kept.length,
+    timelineDedupedAway: dedupedAway,
     timelineTruncated: truncated,
     eventsByKind: byKind,
     toolCalls: toolEvents.length,
@@ -266,13 +351,18 @@ export function buildDiagLog(input: DiagInput): DiagLog {
       const prompt = usage.reduce((a, m) => a + (m.usage?.prompt ?? 0), 0);
       const replyU = usage.reduce((a, m) => a + (m.usage?.reply ?? 0), 0);
       const totalU = usage.reduce((a, m) => a + (m.usage?.total ?? 0), 0);
-      const laneTotal = lanes?.totalTokens ?? 0;
+      // 以 lane 为准：各路之和 / lane-rate aggTokens /
+      // 播报累计三口径取大，无 usage 时也不为 0
+      const laneTotal = Math.max(lanes?.totalTokens ?? 0,
+        lanes?.aggTokens ?? 0, narrationTokens);
       const fromLanes = laneTotal > replyU;
       return {
         prompt,
         reply: fromLanes ? laneTotal : replyU,
         total: Math.max(totalU, prompt + (fromLanes ? laneTotal : replyU)),
         laneTotal,
+        aggTokens: lanes?.aggTokens ?? 0,
+        narrationTokens,
         source: fromLanes ? 'lanes（usage 缺失，以各路累计对齐）' : 'usage',
         estimatedRows: usage.filter((m) => m.usage?.estimated).length,
       };

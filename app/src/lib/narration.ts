@@ -28,10 +28,14 @@ export interface NarrationSnapshot {
   eta: { lo: number; hi: number; text: string };
   goal: string; elapsedMs: number; at: number; text: string;
   totalTokens?: number;
+  /** 同文剪枝/汇总模板合并计数（sidecar 叙述层） */
+  repeatCounts?: { prune: number; summary: number;
+    suppressed: number };
   signature?: string;
 }
 export interface TraceEventLike {
   kind: string; text: string; at: number;
+  agent?: string; count?: number; lastAt?: number;
   narration?: NarrationSnapshot;
 }
 

@@ -27,7 +27,7 @@ use crate::{
     resolve_slot, store_err,
     store_node_to_json, to_arr, truthy, update_gate, usage_json, with_store, with_store_result, Json, Parser,
 };
-use memchain_core::{doctext, recon, strip_verbatim_str, PermissionMode, Sandbox};
+use memchain_core::{doctext, loopguard, recon, strip_verbatim_str, PermissionMode, Sandbox};
 use memchain_memory::{
     local_optimize_prompt, pack_injection_for_query, priority_of, render_intent_frontier_for_query,
     search_memory, Mistake, Node, Priority,
@@ -3654,7 +3654,7 @@ pub(crate) fn handle_chat_send(req: &Json, emit: &mut (dyn FnMut(Json) + Send)) 
                 last.content = expand_document_attachments(sb, &last.content);
             }
             messages.insert(0, ChatMessage::new("system", format!(
-                "【本机工具·通用电脑操作】你运行在用户电脑上，是真 agent：不只解 CTF，普通对话同样可用 list_dir/read_file/write_file/run_command/http_request/env_check/env_install/extract_archive/read_image/recon_file 控制电脑文件、整理/批量处理文件、跑脚本、查系统状态、部署软件与环境（缺什么部署什么：有 WSL 用 WSL、没有走本机 winget/pip，不必强装 WSL）、搭建项目并验证跑通。用户让你搞电脑上的事就直接动手做完给结果，不要只给教程、不要声称做不了。关键步骤系统会实时显示给用户（在做什么/为什么/结果），你也要在正文简述计划与结论。危险/不可逆操作（删文件、改系统配置、格式化、关机等）先在对话里说明影响并等用户确认再执行，权限档不够会被系统拦截。【CTF 工作流（仅解题时）】附件/二进制先 recon_file 内置画像再深挖；图片用 read_image；先 recon 摸清目标/附件，再分类 web/crypto/pwn/reverse/forensics/misc，写脚本验证假设，证据优先、绝不编造 flag，拿到后按题目 flag 格式校验并给出复现步骤。先 env_check 看工具清单，优先用专用工具（Web:nmap/ffuf/sqlmap，二进制:file/checksec/strings/readelf/gdb/pwntools，逆向:ghidra/r2/jadx/apktool，取证:binwalk/exiftool/tshark/foremost，密码:hashcat/john）不要手搓解析器/扫描器；工具缺失不要停下来问用户：env_install 直接自动部署（有 WSL 装进 WSL apt/pip、无 WSL 走 winget/本机 pip，缺什么部署什么），run_command shell=auto 自动路由 WSL/本机且缺工具自动部署后重试；部署失败明说替代才脚本兜底，不假装可用。只打比赛/授权目标，不要声称读不了本机文件。工作区：{}；当前权限档：{}（view 仅可查看、workspace 限工作区内修改、full 完全权限），越界会被拒绝并回错误，按错误调整或请用户切权限档。用户上传的附件：【附件：】块内已含正文；【图片附件：…· 路径】的路径可用 read_file/list_dir 核对；【附件：…· attachments/路径】是任意文件附件（zip 等），已落工作区，压缩包先 extract_archive 解压再读，docx/xlsx/pptx/pdf 附件正文已自动抽取进上下文（【文档正文抽取】块），需要后段用 read_file 读附件路径抽全文，普通文件用 read_file/run_command 处理，不要声称读不了附件。需要文件内容时先调用工具再回答。",
+                "【本机工具·通用电脑操作】你运行在用户电脑上，是真 agent：不只解 CTF，普通对话同样可用 list_dir/read_file/write_file/run_command/http_request/env_check/env_install/extract_archive/read_image/recon_file 控制电脑文件、整理/批量处理文件、跑脚本、查系统状态、部署软件与环境（缺什么部署什么：有 WSL 用 WSL、没有走本机 winget/pip，不必强装 WSL）、搭建项目并验证跑通。用户让你搞电脑上的事就直接动手做完给结果，不要只给教程、不要声称做不了。关键步骤系统会实时显示给用户（在做什么/为什么/结果），你也要在正文简述计划与结论。危险/不可逆操作（删文件、改系统配置、格式化、关机等）先在对话里说明影响并等用户确认再执行，权限档不够会被系统拦截。【CTF 工作流（仅解题时）】附件/二进制先 recon_file 内置画像再深挖；图片用 read_image；先 recon 摸清目标/附件，再分类 web/crypto/pwn/reverse/forensics/misc，写脚本验证假设，证据优先、绝不编造 flag，拿到后按题目 flag 格式校验并给出复现步骤。先 env_check 看工具清单，优先用专用工具（Web:nmap/ffuf/sqlmap，二进制:file/checksec/strings/readelf/gdb/pwntools，逆向:ghidra/r2/jadx/apktool，取证:binwalk/exiftool/tshark/foremost，密码:hashcat/john）不要手搓解析器/扫描器；工具缺失不要停下来问用户：env_install 直接自动部署（有 WSL 装进 WSL apt/pip、无 WSL 走 winget/本机 pip，缺什么部署什么），run_command shell=auto 自动路由 WSL/本机且缺工具自动部署后重试；部署失败明说替代才脚本兜底，不假装可用。只打比赛/授权目标，不要声称读不了本机文件。工作区：{}；当前权限档：{}（view 仅可查看、workspace 限工作区内修改、full 完全权限），越界会被拒绝并回错误，按错误调整或请用户切权限档。用户上传的附件：【附件：】块内已含正文；【图片附件：…· 路径】的路径可用 read_file/list_dir 核对；【附件：…· attachments/路径】是任意文件附件（zip 等），已落工作区，压缩包先 extract_archive 解压再读，docx/xlsx/pptx/pdf 附件正文已自动抽取进上下文（【文档正文抽取】块），需要后段用 read_file 读附件路径抽全文，普通文件用 read_file/run_command 处理，不要声称读不了附件。需要文件内容时先调用工具再回答。系统有死循环检测：同工具同参数累计3次、同文件同内容重写、近似内容无验证连写、连续多轮零关键点都会被执行前拦截并强制换假设，主动换路不要撞墙。",
                 strip_verbatim_str(&ctx.workspace), chat_perm_mode)));
             let mut tools = builtin_tools();
             if let Some(r) = &registry {
@@ -3671,6 +3671,10 @@ pub(crate) fn handle_chat_send(req: &Json, emit: &mut (dyn FnMut(Json) + Send)) 
             // （窗长 30→45→60，总轮数无上限），连续两窗零
             // 进展才收尾。用户停止仍由断流即时生效。
             let mut continuation = memchain_agent::ToolContinuation::new();
+            // 0.7.4 路C 死循环检测：同参3次/同文件同内容/
+            // 零关键点8轮强制换假设，执行前真拦截（loopguard）
+            let mut guard = loopguard::LoopGuard::new(
+                loopguard::ZERO_KEYPOINT_CAP_MAIN);
             let mut repeat_failures = memchain_agent::RepeatFailureTracker::new();
             let mut result_hashes: HashSet<u64> = HashSet::new();
             let mut wrap_up_reason: Option<String> = None;
@@ -3775,11 +3779,23 @@ pub(crate) fn handle_chat_send(req: &Json, emit: &mut (dyn FnMut(Json) + Send)) 
                     candidates: vision_candidates.clone() };
                 let mut results: Vec<Option<(String, bool)>> =
                     calls.iter().map(|_| None).collect();
-                // 只读工具跨轮去重：缓存命中不执行（并行批也跳过）
+                // 死循环执行前拦截：逐个记账（同批重复也累计），
+                // 被拦不执行、拦截指令作工具结果回注换路
+                let mut blocked_idx: HashSet<usize> = HashSet::new();
                 for (i, call) in calls.iter().enumerate() {
+                    if let Some(block) = guard.check_call(&call.name, &call.arguments) {
+                        results[i] = Some((block.message, true));
+                        blocked_idx.insert(i);
+                    }
+                }
+                // 只读工具跨轮去重：缓存命中不执行（并行批也跳过）
+                let mut not_executed: HashSet<usize> = blocked_idx.clone();
+                for (i, call) in calls.iter().enumerate() {
+                    if results[i].is_some() { continue; }
                     if let Some(cached) = tool_call_key(&call.name, &call.arguments)
                         .and_then(|k| tool_cache.get(&k)) {
                         results[i] = Some((dedup_marker(&call.name, cached), false));
+                        not_executed.insert(i);
                     }
                 }
                 let builtin_idx: Vec<usize> = calls.iter().enumerate()
@@ -3847,32 +3863,56 @@ pub(crate) fn handle_chat_send(req: &Json, emit: &mut (dyn FnMut(Json) + Send)) 
                             memchain_agent::tool_output_hash(&text))),
                         ("round".into(), Json::Num((_round + 1).to_string())),
                     ]));
-                    if !is_error { round_successes += 1; }
-                    if !is_error && (memchain_agent::tool_output_verified(&text)
+                    let executed = !not_executed.contains(&i);
+                    if executed && !is_error { round_successes += 1; }
+                    if executed && !is_error && (memchain_agent::tool_output_verified(&text)
                         || !memchain_agent::blackboard::scan_flags(&text).is_empty()) {
                         round_keypoints += 1;
                     }
-                    if let Some(warn) = repeat_failures.record(
-                        &format!("{} {}", call.name, call.arguments), is_error) {
-                        messages.push(ChatMessage::new("system", warn));
-                    }
-                    {
+                    if executed {
+                        if let Some(warn) = repeat_failures.record(
+                            &format!("{} {}", call.name, call.arguments), is_error) {
+                            messages.push(ChatMessage::new("system", warn));
+                        }
+                        guard.record_result(&call.name, &call.arguments, &text, is_error);
                         use std::hash::{Hash, Hasher};
                         let mut h = std::collections::hash_map::DefaultHasher::new();
                         text.hash(&mut h);
                         if result_hashes.insert(h.finish()) {
                             round_new_results += 1;
                         }
-                    }
-                    if let Some(k) = &cache_key {
-                        tool_cache.entry(k.clone()).or_insert_with(|| text.clone());
+                        if let Some(k) = &cache_key {
+                            tool_cache.entry(k.clone()).or_insert_with(|| text.clone());
+                        }
                     }
                     let text = summarize_tool_result(sb, &call.name, text, &mut seen_results);
                     messages.push(ChatMessage::tool_result(call.id.clone(),
                         if is_error { format!("工具执行出错：{text}") } else { text }));
                 }
                 _round += 1;
-                match continuation.record_round_ex(round_new_results, round_successes, round_keypoints) {
+                // 零关键点到限先强制换假设（不等 continuation
+                // 两窗）；本轮若正好收尾则不注入，免得指令与
+                // 收尾打架。continuation 同轮也 Pivot 时以
+                // guard 的强指令为准，不双注入。
+                let pivot_msg = guard.record_round(round_keypoints, round_new_results);
+                let decision = continuation.record_round_ex(
+                    round_new_results, round_successes, round_keypoints);
+                if !matches!(decision,
+                    Some(memchain_agent::ContinueDecision::WrapUpNoProgress { .. })) {
+                    if let Some(msg) = &pivot_msg {
+                        emit(Json::Obj(vec![
+                            ("ok".into(), Json::Bool(true)),
+                            ("event".into(), s("progress")),
+                            ("phase".into(), s("pivot")),
+                            ("round".into(), Json::Num(_round.to_string())),
+                            ("text".into(), s(format!(
+                                "死循环检测：连续 {} 轮零关键点，强制换假设（旧探针已拉黑）",
+                                loopguard::ZERO_KEYPOINT_CAP_MAIN))),
+                        ]));
+                        inject_pivot(&mut messages, msg.clone());
+                    }
+                }
+                match decision {
                     Some(memchain_agent::ContinueDecision::Extend { window, extensions }) => {
                         emit(Json::Obj(vec![
                             ("ok".into(), Json::Bool(true)),
@@ -3897,9 +3937,11 @@ pub(crate) fn handle_chat_send(req: &Json, emit: &mut (dyn FnMut(Json) + Send)) 
                             ("text".into(), s(format!(
                                 "零突破换思路第 {pivot_round} 轮（已跑 {_round} 轮无关键点，不停：换假设锦标赛继续）"))),
                         ]));
-                        messages.retain(|m| !m.content.starts_with("【换思路】"));
-                        messages.push(ChatMessage::new("system", format!(
-                            "【换思路】已跑 {_round} 轮无关键点突破，系统不收尾、换思路第 {pivot_round} 轮：题肯定有解，是当前路不对。停当前做法，列至少 3 个互斥假设按成本排序各做最小探针（出题人角度巧路/常规正路/换入口工具），证伪即淘汰；缺工具 env_install 自动部署；禁止说没有解/解不出来，只能报未突破+下一步。")));
+                        if pivot_msg.is_none() {
+                            messages.retain(|m| !m.content.starts_with("【换思路】"));
+                            messages.push(ChatMessage::new("system", format!(
+                                "【换思路】已跑 {_round} 轮无关键点突破，系统不收尾、换思路第 {pivot_round} 轮：题肯定有解，是当前路不对。停当前做法，列至少 3 个互斥假设按成本排序各做最小探针（出题人角度巧路/常规正路/换入口工具），证伪即淘汰；缺工具 env_install 自动部署；禁止说没有解/解不出来，只能报未突破+下一步。")));
+                        }
                     }
                     Some(memchain_agent::ContinueDecision::WrapUpNoProgress { stall_windows }) => {
                         wrap_up_reason = Some(format!(
@@ -4116,6 +4158,18 @@ fn tool_call_key(name: &str, arguments_json: &str) -> Option<String> {
     }
     let v: serde_json::Value = serde_json::from_str(arguments_json).ok()?;
     Some(format!("{name}:{v}")) // serde_json Map 默认键序规范化
+}
+/// 主路纠偏调用识别（agent crate reason_prompt/商讨纠偏
+/// 的系统提示标记）：纠偏真挂只读工具核对事实、4 轮封顶，
+/// 与 bootstrap 规划（只输出子任务列表、不挂工具）区分。
+fn is_main_correction_system(system: &str) -> bool {
+    system.contains("Planner/reason") || system.contains("周期纠偏")
+}
+
+/// 强制换假设注入：只保留最新一条，不随段数堆积上下文。
+fn inject_pivot(messages: &mut Vec<ChatMessage>, msg: String) {
+    messages.retain(|m| !m.content.starts_with("【死循环·强制换假设】"));
+    messages.push(ChatMessage::new("system", msg));
 }
 fn dedup_marker(name: &str, cached: &str) -> String {
     let head: String = cached.chars().take(500).collect();
@@ -5189,11 +5243,26 @@ impl memchain_agent::AgentCaller for MultiToolCaller {
             return self.call_streaming_effort(&client, slot, &messages, on_event, cancel, opts.reasoning_effort);
         }
         let sb = self.sandbox.as_ref().expect("want_tools 已查沙箱");
-        let tool_system = format!(
+        // 0.7.4 路C 主路纠偏真干活：纠偏调用真挂工具核对
+        // 黑板事实（只读核对、4 轮封顶），不再只喊话/也不
+        // 放任它跑满 12 轮解题与副路抢文件
+        let correction = is_main_correction_system(system);
+        // reason 纠偏收协议行；商讨纠偏收纠偏要点，口径不同
+        let correction_protocol = system.contains("Planner/reason");
+        let mut tool_system = format!(
             "{system}\n【本机工具·通用电脑操作】你运行在用户电脑上，是真 agent：不只解 CTF，普通任务同样可用 list_dir/read_file/write_file/run_command/http_request/env_check/env_install/extract_archive/read_image/recon_file 控制电脑文件、整理文件、跑脚本、部署软件与环境（缺什么部署什么）、搭建项目验证跑通；关键步骤系统实时显示给用户；危险/不可逆操作先说明影响等用户确认。图片/截图用 read_image 转结构化证据，不要声称看不了图；docx/xlsx/pptx/pdf 用 read_file 直接抽正文。工作区：{}；当前权限档：{}（view 仅可查看、workspace 限工作区内修改、full 完全权限），越界会被拒绝并回错误。附件路径在任务文本的【附件：…· 路径】标记里，压缩包先 extract_archive 解压再读，文档附件正文已自动抽取进任务文本（【文档正文抽取】块）。并行分工时只做自己子任务、只写自己负责的文件，避免与同伴冲突。需要文件内容时先调用工具再回答，不要声称读不了本机文件。CTF/二进制/取证类子任务先 env_check，优先专用工具（nmap/sqlmap/gdb/pwntools/ghidra/binwalk/exiftool/hashcat 等）不手搓，缺失 env_install 自动部署。",
             strip_verbatim_str(&sb.workspace().to_string_lossy()),
             self.perm
         );
+        tool_system.push_str("系统有死循环检测：同工具同参数累计3次、同文件同内容重写、近似内容无验证连写、连续多轮零关键点都会被执行前拦截并强制换假设，主动换路不要撞墙。");
+        if correction {
+            tool_system.push_str("【主路纠偏·真核对】你先用只读工具核对黑板声称的事实/文件现状/验证结果（read_file/list_dir/recon_file/env_check/http_request，run_command 只跑只读核对命令）再下纠偏结论；write_file/env_install/extract_archive/危险命令会被系统拦截，要改文件/装工具写成 INTENT 交副路。");
+            tool_system.push_str(if correction_protocol {
+                "核对完只输出纠偏协议行（INTENT/ELIMINATE/GOAL），最多 8 行。"
+            } else {
+                "核对完给纠偏要点（分歧/漏洞/新角度），不要提前汇总定论。"
+            });
+        }
         let mut messages =
             vec![ChatMessage::system(tool_system), ChatMessage::user(user)];
         let tools = builtin_tools();
@@ -5202,13 +5271,26 @@ impl memchain_agent::AgentCaller for MultiToolCaller {
         // 检查点，有新唯一结果续跑下一窗、连续两窗零进展
         // 收尾；bootstrap 限轮是规划步防独跑，保留硬封顶
         let bootstrap_capped = system.contains("【bootstrap限轮:");
+        // 硬封顶：bootstrap 规划步防独跑 / 纠偏核对 4 轮封顶
+        let hard_cap: Option<usize> = if bootstrap_capped {
+            Some(round_cap)
+        } else if correction {
+            Some(4)
+        } else {
+            None
+        };
         let mut continuation = memchain_agent::ToolContinuation::with_first_window(round_cap);
+        let mut guard = if correction {
+            loopguard::LoopGuard::correction(loopguard::ZERO_KEYPOINT_CAP_LANE)
+        } else {
+            loopguard::LoopGuard::new(loopguard::ZERO_KEYPOINT_CAP_LANE)
+        };
         let mut repeat_failures = memchain_agent::RepeatFailureTracker::new();
         let mut result_hashes: HashSet<u64> = HashSet::new();
         let mut wrap_up_reason: Option<String> = None;
         let mut _round = 0usize;
         'lane_loop: loop {
-            if bootstrap_capped && _round >= round_cap { break; }
+            if hard_cap.is_some_and(|cap| _round >= cap) { break; }
             if cancel.load(std::sync::atomic::Ordering::SeqCst) {
                 return Err(memchain_agent::LANE_CANCELLED.to_string());
             }
@@ -5287,12 +5369,22 @@ impl memchain_agent::AgentCaller for MultiToolCaller {
             // read_image 视觉上下文随并行工具线程共享（只读）
             let vision = &self.vision;
             executed_any = true;
+            // 死循环执行前拦截：并行执行前逐个记账（同批
+            // 同参/同文件同内容也累计），被拦不进执行线程
+            let guard_blocks: Vec<Option<String>> = calls.iter()
+                .map(|call| guard.check_call(&call.name, &call.arguments)
+                    .map(|b| b.message))
+                .collect();
             // 重复只读调用去重：跨轮缓存 + 同批重复只执行首个
             let mut batch_seen: HashSet<String> = HashSet::new();
             // skip 项 = (给模型的去重标记, 供门控扫描的全文)：
             // 缓存命中未再执行，但原结果全文仍是真工具输出，
             // flag 在标记 500 字外也不能漏扫误杀 GOAL
-            let skip: Vec<Option<(String, String)>> = calls.iter().map(|call| {
+            let skip: Vec<Option<(String, String)>> = calls.iter()
+                .zip(guard_blocks.iter()).map(|(call, blocked)| {
+                if let Some(msg) = blocked {
+                    return Some((msg.clone(), msg.clone()));
+                }
                 let key = tool_call_key(&call.name, &call.arguments)?;
                 if !batch_seen.insert(key.clone()) {
                     let m = dedup_marker(&call.name, "同批首个调用结果");
@@ -5303,10 +5395,13 @@ impl memchain_agent::AgentCaller for MultiToolCaller {
             }).collect();
             // 同轮多个工具并行执行（不串行等），结果按原序回注
             let results: Vec<(String, bool, String)> = std::thread::scope(|scope| {
-                let handles: Vec<_> = calls.iter().zip(skip.iter()).map(|(call, skip)| {
+                let handles: Vec<_> = calls.iter().zip(skip.iter())
+                    .zip(guard_blocks.iter()).map(|((call, skip), blocked)| {
                     scope.spawn(move || {
                         if let Some((marker, full)) = skip {
-                            return (marker.clone(), false, full.clone());
+                            // 死循环拦截 is_error=true（不算成功/
+                            // 新结果），只读去重仍是 false
+                            return (marker.clone(), blocked.is_some(), full.clone());
                         }
                         let arg_sum: String = call.arguments.chars().take(90).collect();
                         on_event("tool-start", &format!("调用工具 {} {arg_sum}", call.name));
@@ -5345,17 +5440,24 @@ impl memchain_agent::AgentCaller for MultiToolCaller {
             let mut round_new_results = 0usize;
             let mut round_successes = 0usize;
             let mut round_keypoints = 0usize;
-            for (call, (text, is_error, scan_text)) in calls.iter().zip(results) {
-                if !is_error { round_successes += 1; }
-                if !is_error && (memchain_agent::tool_output_verified(&scan_text)
+            for (idx, (call, (text, is_error, scan_text))) in
+                calls.iter().zip(results).enumerate() {
+                let executed = skip[idx].is_none();
+                if !executed && guard_blocks[idx].is_some() {
+                    on_event("tool-error", &format!(
+                        "工具 {} 死循环拦截未执行（换假设/换路）", call.name));
+                }
+                if executed && !is_error { round_successes += 1; }
+                if executed && !is_error && (memchain_agent::tool_output_verified(&scan_text)
                     || !memchain_agent::blackboard::scan_flags(&scan_text).is_empty()) {
                     round_keypoints += 1;
                 }
-                if let Some(warn) = repeat_failures.record(
-                    &format!("{} {}", call.name, call.arguments), is_error) {
-                    messages.push(ChatMessage::new("system", warn));
-                }
-                {
+                if executed {
+                    if let Some(warn) = repeat_failures.record(
+                        &format!("{} {}", call.name, call.arguments), is_error) {
+                        messages.push(ChatMessage::new("system", warn));
+                    }
+                    guard.record_result(&call.name, &call.arguments, &scan_text, is_error);
                     use std::hash::{Hash, Hasher};
                     let mut h = std::collections::hash_map::DefaultHasher::new();
                     scan_text.hash(&mut h);
@@ -5375,9 +5477,11 @@ impl memchain_agent::AgentCaller for MultiToolCaller {
                     memchain_agent::tool_output_verified(&scan_text) as u8,
                     memchain_agent::tool_output_hash(&scan_text),
                     flags.join(","), summary));
-                if let Some(k) = tool_call_key(&call.name, &call.arguments) {
-                    self.tool_cache.lock().unwrap()
-                        .entry(k).or_insert_with(|| text.clone());
+                if executed {
+                    if let Some(k) = tool_call_key(&call.name, &call.arguments) {
+                        self.tool_cache.lock().unwrap()
+                            .entry(k).or_insert_with(|| text.clone());
+                    }
                 }
                 let text = {
                     let mut seen = self.shared_seen.lock()
@@ -5390,8 +5494,22 @@ impl memchain_agent::AgentCaller for MultiToolCaller {
                 ));
             }
             _round += 1;
-            if !bootstrap_capped {
-                match continuation.record_round_ex(round_new_results, round_successes, round_keypoints) {
+            if hard_cap.is_none() {
+                // 零关键点 6 轮到限强制换假设（不等两窗），
+                // continuation 同轮 Pivot 时不双注入
+                let pivot_msg = guard.record_round(round_keypoints, round_new_results);
+                let decision = continuation.record_round_ex(
+                    round_new_results, round_successes, round_keypoints);
+                if !matches!(decision,
+                    Some(memchain_agent::ContinueDecision::WrapUpNoProgress { .. })) {
+                    if let Some(msg) = &pivot_msg {
+                        on_event("thinking", &format!(
+                            "死循环检测：连续 {} 轮零关键点，强制换假设（旧探针已拉黑）",
+                            loopguard::ZERO_KEYPOINT_CAP_LANE));
+                        inject_pivot(&mut messages, msg.clone());
+                    }
+                }
+                match decision {
                     Some(memchain_agent::ContinueDecision::Extend { window, extensions }) => {
                         on_event("thinking", &format!(
                             "长推理自适应续跑第 {extensions} 段（已跑 {_round} 轮仍有新进展，续跑窗 {window} 轮，无硬停）"));
@@ -5402,9 +5520,11 @@ impl memchain_agent::AgentCaller for MultiToolCaller {
                     Some(memchain_agent::ContinueDecision::Pivot { pivot_round, .. }) => {
                         on_event("thinking", &format!(
                             "零突破换思路第 {pivot_round} 轮（已跑 {_round} 轮无关键点，不停：换假设继续）"));
-                        messages.retain(|m| !m.content.starts_with("【换思路】"));
-                        messages.push(ChatMessage::new("system", format!(
-                            "【换思路】已跑 {_round} 轮无关键点，系统不收尾、换思路第 {pivot_round} 轮：题肯定有解，是当前路不对。停当前做法，列互斥假设做最小探针证伪淘汰，缺工具 env_install 自动部署；禁止说没有解/解不出来，本步产出写 FACT/INTENT 换路方向。")));
+                        if pivot_msg.is_none() {
+                            messages.retain(|m| !m.content.starts_with("【换思路】"));
+                            messages.push(ChatMessage::new("system", format!(
+                                "【换思路】已跑 {_round} 轮无关键点，系统不收尾、换思路第 {pivot_round} 轮：题肯定有解，是当前路不对。停当前做法，列互斥假设做最小探针证伪淘汰，缺工具 env_install 自动部署；禁止说没有解/解不出来，本步产出写 FACT/INTENT 换路方向。")));
+                        }
                     }
                     Some(memchain_agent::ContinueDecision::WrapUpNoProgress { stall_windows }) => {
                         wrap_up_reason = Some(format!(
@@ -5420,6 +5540,8 @@ impl memchain_agent::AgentCaller for MultiToolCaller {
             match &wrap_up_reason {
                 Some(reason) => format!(
                     "工具环{reason}：不要再调用工具，基于已拿到的工具结果直接给出本步产出；禁止说没有解/解不出来，只能报未突破+已试证据+下一步换路方向（FACT/INTENT）。"),
+                None if correction && correction_protocol => "纠偏核对轮次已到，不要再调用工具，基于已核对的事实只输出纠偏协议行（INTENT/ELIMINATE/GOAL），最多 8 行。".to_string(),
+                None if correction => "纠偏核对轮次已到，不要再调用工具，基于已核对的事实给纠偏要点（分歧/漏洞/新角度）。".to_string(),
                 None => "规划步轮次已到（bootstrap 限轮），不要再调用工具，基于已拿到的工具结果直接给出本步产出；信息不足就如实说明缺什么。".to_string(),
             },
         ));
@@ -9549,6 +9671,23 @@ mod tests {
         // 错误自纠
         assert!(error_self_correction("command not found: foo").contains("env_check"));
         assert!(error_self_correction("超时").contains("缩小范围"));
+    }
+
+    #[test]
+    fn loopguard_wiring_correction_detect_and_pivot_inject() {
+        // 主路纠偏识别：reason/商讨纠偏命中，bootstrap/普通路不命中
+        assert!(is_main_correction_system(
+            "你是主智能体（Planner/reason）：职责只限纠偏/重规划"));
+        assert!(is_main_correction_system("你是主智能体，商讨进行中周期纠偏：指出分歧"));
+        assert!(!is_main_correction_system(
+            "你是主智能体（Planner，只规划不解题）【bootstrap限轮:3】只输出子任务列表"));
+        assert!(!is_main_correction_system("你是并行执行智能体，只做自己子任务"));
+        // 强制换假设注入只留最新一条
+        let mut msgs = vec![ChatMessage::new("user", "题")];
+        inject_pivot(&mut msgs, "【死循环·强制换假设】第1次".into());
+        inject_pivot(&mut msgs, "【死循环·强制换假设】第2次".into());
+        assert_eq!(msgs.len(), 2);
+        assert!(msgs[1].content.contains("第2次"));
     }
 
     #[test]

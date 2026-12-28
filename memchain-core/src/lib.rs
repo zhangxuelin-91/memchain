@@ -18,6 +18,7 @@ pub mod doctext;
 pub mod envdeploy;
 pub mod error;
 pub mod exec;
+pub mod loopguard;
 pub mod policy;
 pub mod recon;
 pub mod sandbox;

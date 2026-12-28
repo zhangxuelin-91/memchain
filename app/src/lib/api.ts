@@ -402,6 +402,8 @@ export function encodeTraceMeta(
       // 最新一条，meta 不无限膨胀，刷新后仍能渲染当前播报
       events: trace.events.slice(-80).map((e, i, arr) => ({
         kind: e.kind, at: e.at, text: e.text.slice(0, 400),
+        ...(e.agent ? { agent: e.agent } : {}),
+        ...((e.count ?? 1) > 1 ? { count: e.count, lastAt: e.lastAt } : {}),
         ...(e.narration && i === arr.map((x) => !!x.narration).lastIndexOf(true)
           ? { narration: e.narration } : {}),
       })),
@@ -529,6 +531,7 @@ export async function health(timeoutMs = 4500): Promise<Health> {
       && (!/^\d+\.\d+\.\d+$/.test(h.version || '') || cmpV(h.codeVersion, h.version) > 0)) {
       h.version = h.codeVersion;
     }
+    if (!h.coreVersion) h.coreVersion = h.codeVersion || h.version;
     if (h.workspace) h.workspace = scrubVerbatimText(h.workspace);
     noteReachable(h);
     return h;
@@ -2127,6 +2130,12 @@ export async function teamSyncFrom(args: {
 
 export interface MultiResult {
   mode: string;
+  /** mode 来源留痕（0.7.4）：请求 mode / 最终 mode / 来源 */
+  requestedMode?: string; finalMode?: string; modeSource?: string;
+  solvingContext?: boolean; coreVersion?: string;
+  /** token 计量以 lane 累计为准（无 usage 时 aggTokens） */
+  usage?: { prompt: number; reply: number; total: number;
+    estimated: boolean; aggTokens?: number };
   steps: { agent: string; phase: string; text: string }[];
   final: string;
   /** 模型替补账本回传（每路状态/健康/实际模型），前端持久化 */
@@ -2268,6 +2277,9 @@ export async function runMulti(args: {
   hints?: string[]; tokenBudget?: number;
   /** auto=默认分工并行执行（明确商讨才商讨）；execute/discuss 显式指定 */
   mode?: 'auto' | 'execute' | 'discuss';
+  /** 会话解题上下文信号（附件/解题历史）：续聊「继续」
+   *  不丢解题语境，后端据此纠正商讨→执行并留痕 */
+  solvingContext?: boolean; solvingContextReasons?: string[];
   /** 使用领域：知识库注入多智能体商讨推理链 */
   domains?: string[];
   /** 推理等级五档：主/副每一路都带，与普通对话同口径 */
@@ -2295,9 +2307,11 @@ export async function runMulti(args: {
       // SLC 条聚合 tok/s：lane-rate 累计帧的增量实时报入，
       // 多路并行时顶部数字是各路之和，不等全部跑完才跳
       const lanePrev = new Map<string, number>();
+      let laneAggTokens = 0;
+      let laneEstimated = false;
       const r = await fetch('/api/multi', { method: 'POST', signal: args.signal,
         headers: headers({ method: 'POST' }),
-        body: JSON.stringify({ slots, task: args.task, durationMin, mode: args.mode ?? 'auto', ...(args.chains ? { chains: args.chains } : {}), ...(args.failover ? { failover: args.failover } : {}), ...(args.hints?.length ? { hints: args.hints } : {}), ...(args.tokenBudget !== undefined ? { tokenBudget: args.tokenBudget } : {}), ...(args.effort ? { effort: args.effort } : {}), ...(args.domains?.length ? { domains: args.domains } : {}), ...(args.role ? { role: args.role } : {}), ...(args.sessionId ? { sessionId: args.sessionId } : {}) }) });
+        body: JSON.stringify({ slots, task: args.task, durationMin, mode: args.mode ?? 'auto', ...(args.solvingContext !== undefined ? { solvingContext: args.solvingContext, solvingContextReasons: args.solvingContextReasons ?? [] } : {}), ...(args.chains ? { chains: args.chains } : {}), ...(args.failover ? { failover: args.failover } : {}), ...(args.hints?.length ? { hints: args.hints } : {}), ...(args.tokenBudget !== undefined ? { tokenBudget: args.tokenBudget } : {}), ...(args.effort ? { effort: args.effort } : {}), ...(args.domains?.length ? { domains: args.domains } : {}), ...(args.role ? { role: args.role } : {}), ...(args.sessionId ? { sessionId: args.sessionId } : {}) }) });
       if (!r.ok || !r.body) {
         // 409 去重等 JSON 错误带 hint 人话，不吞成状态码
         let hint = '';
@@ -2324,8 +2338,12 @@ export async function runMulti(args: {
               const e = j.memchain_event;
               const lane = String(e.agent ?? '');
               const tokens = Number(e.tokens) || 0;
+              laneAggTokens = Math.max(laneAggTokens,
+                Number(e.aggTokens) || 0);
+              if (e.estimated) laneEstimated = true;
               laneRatePush({ lane, model: String(e.model ?? ''),
                 tokens, estimated: !!e.estimated,
+                aggTokens: Number(e.aggTokens) || 0,
                 done: !!e.done, failed: !!e.failed,
                 phase: String(e.phase ?? ''),
                 reasoningTokens: Number(e.reasoningTokens) || 0,
@@ -2353,7 +2371,28 @@ export async function runMulti(args: {
         } }
       if (!result) throw new ApiError('多智能体没有返回结果（连接中断）', 0);
       const d = result as MultiResult;
+      // token 计量对齐：usage 以 lane 累计为准，无 usage
+      // 时用 lane-rate aggTokens/各路之和，不再汇总 0
+      const laneTotal = Math.max(laneAggTokens,
+        [...lanePrev.values()].reduce((a, n) => a + n, 0));
+      const du = d.usage;
+      const usage = laneTotal > (du?.reply ?? 0)
+        ? { prompt: du?.prompt ?? 0, reply: laneTotal,
+            total: Math.max(du?.total ?? 0, (du?.prompt ?? 0) + laneTotal),
+            estimated: du ? du.estimated : laneEstimated,
+            aggTokens: laneTotal }
+        : du ? { ...du, aggTokens: du.aggTokens ?? laneTotal }
+        : laneTotal > 0
+          ? { prompt: 0, reply: laneTotal, total: laneTotal,
+              estimated: laneEstimated, aggTokens: laneTotal }
+          : undefined;
       return { mode: str(d.mode), steps: d.steps ?? [], final: str(d.final),
+        requestedMode: d.requestedMode ?? args.mode ?? 'auto',
+        finalMode: d.finalMode ?? str(d.mode),
+        modeSource: d.modeSource ?? 'request',
+        solvingContext: d.solvingContext ?? args.solvingContext ?? false,
+        coreVersion: d.coreVersion,
+        ...(usage ? { usage } : {}),
         ...(d.failover ? { failover: d.failover } : {}) };
   };
   // 带停止信号时不去重：停掉后同任务重发必须真重跑

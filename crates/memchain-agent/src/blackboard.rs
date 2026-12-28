@@ -837,13 +837,51 @@ impl Blackboard {
         self.log(worker, "complete", format!("I{id}"));
         true
     }
-    /// 认领下一个可做 intent（存活、未完成、未被有效认领），
-    /// 按 id 顺序；无可认领返回 None。
+    /// 关键点计数（剪枝对冲/零关键点判定口径）：带证据的
+    /// 非 origin、未证伪 fact + 真工具事件（非出错）。普通
+    /// 无证据发言不算进展，慢路靠刷无证据文本骗不过剪枝；
+    /// 真产出关键点的路不被剪（execute 宽限随关键点重置）。
+    pub fn key_point_count(&self) -> usize {
+        let facts = self.facts.iter()
+            .filter(|f| f.id != 0 && f.evidence.is_some()
+                && !self.refuted.contains(&f.id))
+            .count();
+        let tools = self.tool_events.iter().filter(|e| !e.is_error).count();
+        facts + tools
+    }
+    /// 认领下一个可做 intent（存活、未完成、未被有效认领）；
+    /// 无可认领返回 None。排序按信息增益（0.7.4）：引用事实
+    /// 数（封顶防堆引用）+ 引用新近度 + 与已完成/已淘汰意图
+    /// 的文本新颖度 + 证据等级，减成本与失败次数——先做最
+    /// 可能产出新关键点的意图，不再只按成本/id 排队。成本
+    /// 仍是强惩罚（探针优先于爆破），同分按 id 稳定。
     pub fn claim_next(&mut self, worker: &str, now_ms: u64, lease_ms: u64) -> Option<usize> {
-        let mut ordered: Vec<(usize, i64, usize)> = self.intents.iter()
-            .map(|i| (intent_cost(&i.text), -evidence_level(&self.facts, &i.refs), i.id)).collect();
-        ordered.sort();
-        for (_, _, id) in ordered {
+        let done_texts: Vec<&str> = self.intents.iter()
+            .filter(|i| i.done || i.eliminated.is_some())
+            .map(|i| i.text.as_str()).collect();
+        let fact_total = self.facts.len().max(1) as f64;
+        let mut scored: Vec<(i64, usize)> = self.intents.iter()
+            .filter(|i| !i.done && i.eliminated.is_none())
+            .map(|i| {
+                let refs = i.refs.iter().filter(|r| **r != 0).count().min(4) as f64;
+                let recency = i.refs.iter().max().copied().unwrap_or(0) as f64
+                    / fact_total;
+                let novelty = if done_texts.is_empty() {
+                    1.0
+                } else {
+                    1.0 - done_texts.iter()
+                        .map(|t| intent_similarity(&i.text, t))
+                        .fold(0.0f64, f64::max)
+                };
+                let gain = refs * 2.0 + recency * 2.0 + novelty * 3.0
+                    + evidence_level(&self.facts, &i.refs) as f64 * 1.5
+                    - (intent_cost(&i.text) as f64 - 1.0) * 4.0
+                    - i.fails as f64 * 3.0;
+                // 定点化排序（避免 f64 Ord），同分 id 小者先
+                (-(gain * 100.0) as i64, i.id)
+            }).collect();
+        scored.sort();
+        for (_, id) in scored {
             if self.claim(id, worker, now_ms, lease_ms) { return Some(id); }
         }
         None
@@ -1383,6 +1421,10 @@ impl SharedBlackboard {
     pub fn fact_count(&self) -> usize {
         self.lock().facts.len()
     }
+    /// 关键点计数（带证据 fact + 真工具事件），剪枝对冲口径。
+    pub fn key_point_count(&self) -> usize {
+        self.lock().key_point_count()
+    }
     pub fn intent_text(&self, id: usize) -> Option<String> {
         self.lock().intents.get(id).map(|i| i.text.clone())
     }
@@ -1817,5 +1859,33 @@ mod tests {
         b.record_tool_event("路1", "run_command", "all tests passed", false);
         b.ingest(&format!("GOAL[F{id}]: 已定位并修复"), "路1");
         assert!(b.goal.is_some());
+    }
+    #[test]
+    fn claim_next_info_gain_and_key_points() {
+        // 0.7.4 信息增益排序：同成本下引用事实多且新近的
+        // 意图先认领；与已完成意图越不像（新颖度高）越先
+        let mut b = Blackboard::new("普通任务整理资料");
+        let f1 = b.add_fact_evidence("入口参数已确认", "路1", Some("工具输出 n=3"));
+        let f2 = b.add_fact_evidence("变换轮数已确认", "路1", Some("工具输出 rounds=7"));
+        let f3 = b.add_fact_evidence("校验值已确认", "路2", Some("工具输出 check=ok"));
+        assert_eq!(b.key_point_count(), 3, "带证据 fact 算关键点");
+        b.add_fact("无证据猜测一句", "路2");
+        assert_eq!(b.key_point_count(), 3, "无证据发言不算关键点");
+        let thin = b.add_intent("整理入口参数说明文档", vec![f1], "bootstrap").unwrap();
+        let rich = b.add_intent("结合三组参数还原完整变换链", vec![f1, f2, f3], "bootstrap").unwrap();
+        assert_eq!(b.claim_next("路1", 1_000, 60_000), Some(rich),
+            "引用事实多的意图信息增益高先认领");
+        assert_eq!(b.claim_next("路2", 1_000, 60_000), Some(thin));
+        // 新颖度：已完成方向的近亲排在全新方向之后
+        let mut b = Blackboard::new("普通任务整理资料");
+        let f1 = b.add_fact_evidence("基线已确认", "路1", Some("工具输出 base=1"));
+        let done = b.add_intent("分析变换函数的轮函数结构细节", vec![f1], "bootstrap").unwrap();
+        assert!(b.claim(done, "路1", 1_000, 60_000));
+        assert!(b.complete(done, "路1"));
+        let cousin = b.add_intent("分析变换函数的密钥扩展细节", vec![f1], "bootstrap").unwrap();
+        let novel = b.add_intent("核对远程服务端口与协议版本", vec![f1], "bootstrap").unwrap();
+        assert_eq!(b.claim_next("路2", 2_000, 60_000), Some(novel),
+            "新颖度高的全新方向先于已完成方向的近亲");
+        assert_eq!(b.claim_next("路3", 2_000, 60_000), Some(cousin));
     }
 }

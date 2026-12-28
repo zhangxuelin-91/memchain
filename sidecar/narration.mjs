@@ -91,6 +91,65 @@ const STAGE_SIGNALS = [
   ['定位', /入口|定位|变换函数|漏洞点|关键(函数|常量|参数)|已确认.*(在|是)/i],
 ];
 
+// ---------- 同文事件去重合并计数（0.7.4 路B） ----------
+// 0.7.3 实机：剪枝同文连发 357 次进诊断、汇总模板复读。
+// 三层同口径（sidecar narration / 前端 trace / 诊断导出）：
+// 只对剪枝与汇总模板两类模板事件去重，归一化数字/标点后
+// 同文只报一次，后续只累加计数，终局合并报 ×N；工具/黑板/
+// lane-rate 等真实增量事件永不抑制。
+export function normalizeDedupeText(text) {
+  return String(text || '').toLowerCase()
+    .replace(/\d+(\.\d+)?/g, '#')
+    .replace(/[\s，。；：、,.!?！？|｜\-—_（）()【】\[\]·]+/g, '');
+}
+const SUMMARY_TEMPLATE_RE =
+  /开始汇总|开始裁决|汇总裁决|汇总中|主路汇总|主智能体汇总|汇总各路|裁决各路|汇总模板/;
+/** 事件去重类别：'prune' | 'summary' | null（不去重） */
+export function dedupeClassOf(kind, text) {
+  const k = String(kind || '');
+  const t = String(text || '');
+  if (k === 'board' || k === 'lane-rate' || k.startsWith('tool')) return null;
+  if (/剪枝|长尾放弃/.test(t)) return 'prune';
+  if (SUMMARY_TEMPLATE_RE.test(t)
+    && ['thinking', 'info', 'lane-start', 'narration', ''].includes(k))
+    return 'summary';
+  return null;
+}
+/** 原始事件流去重器（server 转发层用）：首条放行、同文抑制计数。 */
+export function createEventDeduper() {
+  const seen = new Map(); // key -> {cls, count}
+  return {
+    /** 返回 true=抑制（重复），false=放行 */
+    check(ev) {
+      if (!ev || typeof ev !== 'object') return false;
+      const cls = dedupeClassOf(ev.kind, ev.text);
+      if (!cls) return false;
+      const key = `${cls}|${ev.agent || ''}|${normalizeDedupeText(ev.text)}`;
+      const hit = seen.get(key);
+      if (hit) { hit.count++; return true; }
+      seen.set(key, { cls, count: 1 });
+      return false;
+    },
+    /** 各类总出现次数（含首条）与被抑制条数 */
+    counts() {
+      const out = { prune: 0, summary: 0, suppressed: 0 };
+      for (const v of seen.values()) {
+        out[v.cls] += v.count;
+        out.suppressed += v.count - 1;
+      }
+      return out;
+    },
+    summaryText() {
+      const c = this.counts();
+      if (!c.suppressed) return '';
+      const parts = [];
+      if (c.prune > 1) parts.push(`剪枝×${c.prune}`);
+      if (c.summary > 1) parts.push(`汇总模板×${c.summary}`);
+      return `同文事件已合并计数：${parts.join('、')}（各只报一次，重复帧已抑制）`;
+    },
+  };
+}
+
 export function laneRoleOf(label, index) {
   if (index === 0 || /主路|主智能体|bootstrap|reason|汇总/.test(label || ''))
     return '主路';
@@ -137,6 +196,11 @@ export function normalizeEvent(ev) {
   // 明文；规划/剪枝/计量带「汇总/裁决」字样不算
   if (kind === 'thinking' && /开始汇总|开始裁决/.test(text))
     return { type: 'summary-start', agent, text };
+  // 汇总模板复读（「汇总裁决中」类状态句）：只计数不播报，
+  // 真汇总开始由 lane-start/summary-start 明文报一次
+  if ((kind === 'thinking' || kind === 'info')
+    && dedupeClassOf(kind, text) === 'summary')
+    return { type: 'summary-template', agent, text };
   // 进度文本里带黑板协议行（core 多路路径无结构化 board 帧时兜底解析）
   const facts = [...text.matchAll(/(?:FACT:|事实[:：])\s*([^\n|]+)/g)]
     .map(m => ({ text: m[1].trim(), source: agent }));
@@ -172,6 +236,9 @@ export function createNarrator(opts = {}) {
   let lastHeadlineAt = 0;
   const seenHeadlineKeys = new Set(); // 近似 headline 全局去重（数字归一）
   const seenPruneKeys = new Set();    // 剪枝只报一次
+  // 同文合并计数（0.7.4）：剪枝/汇总模板总出现次数进快照
+  // repeatCounts，终局播报合并报 ×N，不再连发进 trace/诊断
+  const repeatCounts = { prune: 0, summary: 0, suppressed: 0 };
   let lastEmitted = null;  // 上一帧增量基线
   let totalTokens = 0;     // lane-rate 累计（与速率表同源）
   let tokensAtEmit = 0;
@@ -298,6 +365,7 @@ export function createNarrator(opts = {}) {
       subgoals: kp.subgoals, progressPct: kp.progressPct,
       kpHeadline: kp.headline,
       totalTokens,
+      repeatCounts: { ...repeatCounts },
       confidence: narrationConfidence({ facts: facts.map((f, i) => ({
         id: i + 1, text: f.text, evidence: f.evidence })) }),
       elapsedMs: now() - startedAt, at: now(), text,
@@ -348,7 +416,8 @@ export function createNarrator(opts = {}) {
       case 'lane-start': {
         const l = ensureLane(ev.agent);
         if (/汇总|裁决/.test(ev.phase || '') && !/商讨|等事实/.test(ev.phase || '')) {
-          if (summarizing) return null;
+          repeatCounts.summary++;
+          if (summarizing) { repeatCounts.suppressed++; return null; }
           summarizing = true; bumpStage('汇总');
           l.state = '汇总'; l.doing = '汇总各路结果、按证据裁决冲突（采纳/否决给理由）';
           headline = facts.length
@@ -528,7 +597,8 @@ export function createNarrator(opts = {}) {
         headline = `${l.role}失败（${clip(humanizeToolError('', ev.text).text, 52)}），其余路继续不拖全队`; break;
       }
       case 'summary-start': {
-        if (summarizing) return null;
+        repeatCounts.summary++;
+        if (summarizing) { repeatCounts.suppressed++; return null; }
         summarizing = true; bumpStage('汇总');
         const l = ensureLane(ev.agent || laneOrder[0]);
         l.state = '汇总'; l.doing = '汇总各路结果、按证据裁决冲突（采纳/否决给理由）';
@@ -537,10 +607,15 @@ export function createNarrator(opts = {}) {
           : '主路开始汇总裁决：核对各路结论与已有证据';
         progress(); break;
       }
+      case 'summary-template': {
+        repeatCounts.summary++;
+        repeatCounts.suppressed++;
+        return null; // 只计数，终局合并报 ×N
+      }
       case 'prune': {
-        const pKey = `${ev.agent}|${String(ev.text || '').toLowerCase()
-          .replace(/\d+/g, '#').replace(/\s+/g, '')}`;
-        if (seenPruneKeys.has(pKey)) return null;
+        repeatCounts.prune++;
+        const pKey = `${ev.agent}|${normalizeDedupeText(ev.text)}`;
+        if (seenPruneKeys.has(pKey)) { repeatCounts.suppressed++; return null; }
         seenPruneKeys.add(pKey);
         headline = clip(ev.text, 90);
         stuck = clip(ev.text, 70); stuckSince = now();
@@ -570,6 +645,11 @@ export function createNarrator(opts = {}) {
           if (['执行中', '规划中', '等事实', '汇总'].includes(l.state))
             { l.state = '完成'; l.doing = '已收尾'; }
         headline = goalText ? '解题完成，结论有事实支撑' : '本轮结束，主路已汇总';
+        const merged = [];
+        if (repeatCounts.prune > 1) merged.push(`剪枝×${repeatCounts.prune}`);
+        if (repeatCounts.summary > 1) merged.push(`汇总模板×${repeatCounts.summary}`);
+        if (merged.length)
+          headline += `（同文已合并计数：${merged.join('、')}，各只报一次）`;
         force = true; break;
       }
       case 'thinking': {

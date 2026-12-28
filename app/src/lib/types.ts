@@ -7,6 +7,10 @@ export interface Message {
   /** 思索/工具流程（0.4.95）：实时计时+事件流，本地展示 */
   trace?: { startedAt: number; endedAt?: number;
     events: { kind: string; text: string; at: number; key?: boolean;
+      /** 发出该事件的路名（去重键/诊断归属） */
+      agent?: string;
+      /** 同文剪枝/汇总模板合并计数（>1 界面显 ×N） */
+      count?: number; lastAt?: number;
       /** 过程播报结构化快照（kind='narration' 时有；对话与
        *  控制台同源渲染，历史播报文本逐条保留可回看） */
       narration?: import('./narration').NarrationSnapshot }[] };
@@ -39,6 +43,8 @@ export interface Session {
 export interface Health {
   ok: boolean; version: string; core: boolean;
   app?: string; codeVersion?: string; shellVersion?: string; channel?: string;
+  /** Rust core/代码版本（诊断 coreVersion 字段来源） */
+  coreVersion?: string;
   mail?: boolean; workspace?: string;
   /** core 是否消费 chat 的 MCP/Skill scope（旧 core 无此字段，
    * 作用域开关在旧 core 上不生效，界面据此明说降级） */

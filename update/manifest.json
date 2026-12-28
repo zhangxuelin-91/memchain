@@ -1,12 +1,12 @@
 {
-  "version": "0.7.3",
-  "packageUrl": "package-0.7.3.json",
-  "sha256": "9a21a98618dc9b5bd5bcb241c054079006ec900077a55b6620f57a2151ffaed9",
-  "notes": "0.7.3：通用电脑操作不绑CTF+关键步骤实时可见部署分步进度+危险操作分档拦截确认",
+  "version": "0.7.4",
+  "packageUrl": "package-0.7.4.json",
+  "sha256": "0740bdc49ad4cb44fa7beb46116f56e4698dd610d0c4ca56f4133fe3b6797770",
+  "notes": "0.7.4：解题续聊强制执行黑板+剪枝去重关键点对冲+死循环拦截换假设+难度自适应路数+token对齐",
   "installer": {
     "version": "0.7.3",
     "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.7.3/MemChain_0.7.3_x64-setup.exe",
-    "notes": "0.7.3 安装包",
+    "notes": "0.7.3 安装包（0.7.4 出包后回填）",
     "sha256": "2fff5a071f1440c4f7fe3c719c042b84ca7b9ac2135ff8d97d2a2f7a347a7cd2"
   }
 }

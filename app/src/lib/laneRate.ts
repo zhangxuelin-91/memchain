@@ -23,6 +23,9 @@ export interface LaneRateFrame {
   toolMs?: number;
   /** 模型调用累计耗时 ms */
   modelMs?: number;
+  /** 后端各路累计总和（lane-rate 帧 aggTokens；单路帧
+   *  tokens 缺失/为 0 时以此为准，汇总不再 token=0） */
+  aggTokens?: number;
 }
 
 export interface LaneRateRow {
@@ -44,6 +47,8 @@ export interface LaneRateRow {
 export interface LaneRateSnapshot {
   lanes: LaneRateRow[];
   totalTokens: number;
+  /** 后端 aggTokens 累计（与 totalTokens 取大对齐） */
+  aggTokens: number;
   aggRate1s: number;
   aggRate5s: number;
   elapsedSecs: number;
@@ -105,17 +110,23 @@ function windowRate(l: LaneState, now: number, windowMs: number): number {
 
 /** 纯聚合器（可单测）：喂每路累计 token，吐速率表快照。 */
 export class LaneRateAggregator {
+  private aggTokens = 0;
   private lanes = new Map<string, LaneState>();
   private order: string[] = [];
   private startedAt: number | null = null;
 
   reset(now = Date.now()): void {
+    this.aggTokens = 0;
     this.lanes.clear();
     this.order = [];
     this.startedAt = now;
   }
 
   push(frame: LaneRateFrame): void {
+    if (frame.aggTokens !== undefined) {
+      this.aggTokens = Math.max(this.aggTokens,
+        Math.floor(frame.aggTokens) || 0);
+    }
     const now = frame.at ?? Date.now();
     if (this.startedAt === null) this.startedAt = now;
     let l = this.lanes.get(frame.lane);
@@ -200,7 +211,11 @@ export class LaneRateAggregator {
     };
     return {
       lanes,
-      totalTokens: lanes.reduce((a, l) => a + l.tokens, 0),
+      // token 计量对齐：各路之和与后端 aggTokens 取大，
+      // 任一口径有数汇总就不为 0（0.7.3 token=0 根因之一）
+      totalTokens: Math.max(
+        lanes.reduce((a, l) => a + l.tokens, 0), this.aggTokens),
+      aggTokens: this.aggTokens,
       aggRate1s: agg(1000),
       aggRate5s: agg(5000),
       elapsedSecs: this.startedAt === null

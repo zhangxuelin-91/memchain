@@ -759,7 +759,8 @@ function TracePanel({ trace, live }: {
               <span className="trace-t">
                 {Math.max(0, Math.round((e.at - trace.startedAt) / 1000))}s
               </span>
-              <span>{e.text}</span>
+              <span>{e.text}{(e.count ?? 1) > 1
+                ? `（同文合并 ×${e.count}）` : ''}</span>
             </div>
           ))}
         </div>

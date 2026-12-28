@@ -35,6 +35,8 @@ import {
   diagErrors, diagFilename, installDiagCapture, renderDiagLog,
 } from '../lib/diagLog';
 import { planDegrade } from '../lib/degradePlan';
+import { mergeTraceEvents } from '../lib/eventDedupe';
+import { solvingContextOf } from '../lib/solvingContext';
 
 const LS = {
   theme: 'memchain-theme',
@@ -1125,6 +1127,8 @@ export const useAppStore = create<AppState>()((set, get) => {
       }
       const json = renderDiagLog({
         health: get().health,
+        coreVersion: get().health?.coreVersion
+          ?? get().health?.codeVersion ?? get().health?.version,
         sessionId: sid,
         sessionTitle: session?.title ?? '',
         messages: session?.messages ?? [],
@@ -1579,10 +1583,40 @@ export const useAppStore = create<AppState>()((set, get) => {
             if (genRecM) { genRecM.assistant = true; genRecM.meta = replyMeta; }
             const laneNames = multiSlots.map((slot) =>
               get().models.find((x) => x.id === slot)?.name ?? slot);
+            // 会话解题上下文（0.7.4）：续聊「继续」不丢解题
+            // 信号——按 session 附件/解题历史判定，随 multi
+            // 请求带 solvingContext，mode 来源进 trace/诊断
+            const solving = solvingContextOf(
+              get().sessions.find((x) => x.id === sid)?.messages ?? [],
+              { attachmentCount: attachments.length,
+                hasBoard: !!get().boards[sid]
+                  && (get().boards[sid].facts.length > 1
+                    || get().boards[sid].intents.length > 0) });
+            const requestedMode = get().multi.mode ?? 'auto';
+            const coreVersion = get().health?.coreVersion
+              ?? get().health?.codeVersion
+              ?? get().health?.version ?? '未知';
+            // holder 对象：闭包内赋值不被 TS 窄化成 never
+            const multiMetaRef: { current: {
+              requestedMode?: string; finalMode?: string;
+              modeSource?: string; coreVersion?: string;
+              usage?: { prompt: number; reply: number;
+                total: number; estimated: boolean } } | null }
+              = { current: null };
             patchLocal(sid, (s) => ({
               ...s, messages: [...s.messages,
                 { role: 'assistant', text: '多智能体分工执行中…', meta: replyMeta, created: Date.now(),
-                  trace: { startedAt: multiStart, events: [{ kind: 'info', at: multiStart, text: `多智能体启动：${laneNames.join('、')} 各路并行、主合并` }] } }],
+                  trace: { startedAt: multiStart, events: [
+                    { kind: 'info', at: multiStart, text: `多智能体启动：${laneNames.join('、')} 各路并行、主合并` },
+                    { kind: 'mode', at: multiStart,
+                      text: `mode来源：请求mode=${requestedMode}`
+                        + ` 最终mode=${solving.active && requestedMode !== 'execute' ? 'execute' : requestedMode}`
+                        + ` 来源=${solving.active && requestedMode !== 'execute' ? 'solvingContext' : 'request'}`
+                        + ` solvingContext=${solving.active}`
+                        + (solving.reasons.length
+                          ? `（${solving.reasons.join('、')}）` : '')
+                        + ` coreVersion=${coreVersion}` },
+                  ] } }],
             }));
             // 降级路线（第9轮）：超级整轮失败 → 本机三路 → 单路
             // 逐级续跑（planDegrade 判定）；工具已执行/已停止/
@@ -1612,6 +1646,8 @@ export const useAppStore = create<AppState>()((set, get) => {
                 },
                 task: taskText, durationMin: m.durationMin,
                 mode: m.mode ?? 'auto', effort: get().effort,
+                solvingContext: solving.active,
+                solvingContextReasons: solving.reasons,
                 hints: (m.hint ?? '').split('\n').map((x) => x.trim()).filter(Boolean),
                 tokenBudget: (m.tokenBudgetWan ?? 150) * 10000,
                 signal: abort.signal, domains: get().domains, role: get().role ?? undefined, sessionId: sid,
@@ -1619,25 +1655,29 @@ export const useAppStore = create<AppState>()((set, get) => {
                 // 防每事件全量 patchLocal 主线程抖动
                 onEvent: (() => {
                   let queue: { kind: string; at: number; text: string;
+                    agent?: string;
                     narration?: import('../lib/narration').NarrationSnapshot }[] = [];
                   let timer: ReturnType<typeof setTimeout> | null = null;
                   const flush = () => {
                     timer = null;
                     if (!queue.length || abort.signal.aborted) { queue = []; return; }
                     const batch = queue; queue = [];
+                    // 前端 trace 层去重：同文剪枝/汇总模板
+                    // 合并计数（×N），不连发刷屏/进诊断
                     patchLocal(sid, (s) => ({ ...s, messages: s.messages.map((msg, i) =>
                       i === s.messages.length - 1 && msg.trace
-                        ? { ...msg, trace: { ...msg.trace, events: [...msg.trace.events, ...batch].slice(-200) } } : msg) }));
+                        ? { ...msg, trace: { ...msg.trace, events: mergeTraceEvents(msg.trace.events, batch).slice(-200) } } : msg) }));
                     const liveMsg = get().sessions.find((x) => x.id === sid)
                       ?.messages.at(-1);
                     if (liveMsg?.trace) snapshotLiveTrace(sid, liveMsg.trace);
                   };
-                  return (text: string, kind?: string, _agent?: string,
+                  return (text: string, kind?: string, agent?: string,
                     narration?: import('../lib/narration').NarrationSnapshot) => {
                     if (kind?.startsWith('tool') || text.includes('调用工具'))
                       toolRan = true;
                     if (abort.signal.aborted) return;
                     queue.push({ kind: kind ?? 'info', at: Date.now(), text,
+                      ...(agent ? { agent } : {}),
                       ...(narration ? { narration } : {}) });
                     if (kind === 'profile' || kind === 'multi-done') {
                       if (timer) clearTimeout(timer);
@@ -1664,6 +1704,9 @@ export const useAppStore = create<AppState>()((set, get) => {
                   if (!abort.signal.aborted) applyBoard(sid, String(multiStart), b);
                 },
               });
+              multiMetaRef.current = { requestedMode: r.requestedMode,
+                finalMode: r.finalMode, modeSource: r.modeSource,
+                coreVersion: r.coreVersion, usage: r.usage };
               if (r.failover) {
                 const states = loadLaneStates();
                 r.failover.states.forEach((st, i) => {
@@ -1738,16 +1781,36 @@ export const useAppStore = create<AppState>()((set, get) => {
             }
             if (!abort.signal.aborted) {
               const laneSnap = laneRateSnapshot();
+              const multiMeta = multiMetaRef.current;
+              // token 计量对齐：multi usage 与 lane 累计
+              // （含 aggTokens）取大写回消息，诊断以此为准
+              const laneTotal = Math.max(laneSnap.totalTokens,
+                laneSnap.aggTokens, multiMeta?.usage?.reply ?? 0);
+              const finalModeText = `mode来源：请求mode=${multiMeta?.requestedMode ?? requestedMode}`
+                + ` 最终mode=${multiMeta?.finalMode ?? requestedMode}`
+                + ` 来源=${multiMeta?.modeSource ?? 'request'}`
+                + ` solvingContext=${solving.active}`
+                + (solving.reasons.length
+                  ? `（${solving.reasons.join('、')}）` : '')
+                + ` coreVersion=${multiMeta?.coreVersion ?? coreVersion}`;
               patchLocal(sid, (s) => ({
                 ...s,
                 messages: s.messages.map((msg, i) =>
                   i === s.messages.length - 1 ? { ...msg, text: reply,
-                    ...(laneSnap.totalTokens > 0 ? { usage: {
-                      prompt: 0, reply: laneSnap.totalTokens,
-                      total: laneSnap.totalTokens,
-                      estimated: laneSnap.estimated,
+                    ...(laneTotal > 0 ? { usage: {
+                      prompt: multiMeta?.usage?.prompt ?? 0,
+                      reply: laneTotal,
+                      total: Math.max(multiMeta?.usage?.total ?? 0,
+                        (multiMeta?.usage?.prompt ?? 0) + laneTotal),
+                      estimated: multiMeta?.usage
+                        ? multiMeta.usage.estimated
+                        : laneSnap.estimated,
                     } } : {}),
-                    trace: msg.trace ? { ...msg.trace, endedAt: Date.now() } : msg.trace } : msg),
+                    trace: msg.trace ? { ...msg.trace,
+                      endedAt: Date.now(),
+                      events: mergeTraceEvents(msg.trace.events,
+                        [{ kind: 'mode', at: Date.now(),
+                          text: finalModeText }]) } : msg.trace } : msg),
               }));
             }
           } else if (!slot) {

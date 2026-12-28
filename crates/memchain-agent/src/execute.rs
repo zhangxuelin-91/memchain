@@ -93,6 +93,180 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// 纯讨论关键词：只有这些词且无解题信号时才商讨（auto 口径）。
+pub const PURE_DISCUSS_KW: &[&str] = &[
+    "商讨", "讨论", "辩论", "评审", "挑刺", "头脑风暴", "征求意见",
+];
+
+/// 解题信号判定（0.7.4 扩面）：返回命中的信号标签，空 =
+/// 非解题。0.7.3 实机折潮 EBBTIDE 仍商讨 board=null、续聊
+/// 「继续」无信号致 D1 失效——根因信号表太窄。现覆盖：
+/// crypto/类型：/题目类型/附件路径/zip/继续解/解出等强信号；
+/// 会话上下文标记（task 含历史上下文时，历史里的解题信号
+/// 一并判，强信号扫描本就覆盖全文）；裸续聊「继续/接着」
+/// 在无纯讨论词时按续解处理（「继续讨论」仍是真讨论）。
+/// 强信号压过一切讨论词：解题 100% 执行。
+pub fn solving_signals(task: &str) -> Vec<&'static str> {
+    let low = task.to_ascii_lowercase();
+    let has = |ks: &[&str]| ks.iter().any(|k| low.contains(k) || task.contains(k));
+    let mut out: Vec<&'static str> = Vec::new();
+    let strong: &[(&str, &[&str])] = &[
+        ("flag", &["flag"]),
+        ("ctf", &["ctf"]),
+        ("crypto", &["crypto", "密码学"]),
+        ("pwn", &["pwn"]),
+        ("逆向", &["逆向", "reverse"]),
+        ("取证", &["取证", "forensics", "隐写"]),
+        ("类型：", &["类型：", "类型:"]),
+        ("题目类型", &["题目类型", "题型：", "题型:"]),
+        ("题目", &["题目：", "题目:", "这道题", "题目是"]),
+        ("附件", &["附件"]),
+        ("zip", &["zip"]),
+        ("解题", &["解题"]),
+        ("求解", &["求解"]),
+        ("继续解", &["继续解", "接着解", "继续做这道", "接着做这道"]),
+        ("解出", &["解出"]),
+        ("解密", &["解密"]),
+        ("恢复密钥", &["恢复密钥"]),
+        ("靶机", &["靶机"]),
+        ("keystream", &["keystream"]),
+        ("spec+", &["spec+"]),
+    ];
+    for (label, needles) in strong {
+        if has(needles) { out.push(label); }
+    }
+    // 附件路径：真文件名/路径形态（附件路径：/x/y.zip、
+    // chall.py 等），不靠「附件」二字
+    if task.contains("附件路径")
+        || !crate::solution_gate::extract_attachments(task).is_empty() {
+        out.push("附件路径");
+    }
+    let history = has(&["历史上下文", "会话上下文", "历史对话",
+        "上下文标记", "【历史", "【上下文", "[历史", "[上下文",
+        "上一轮", "续聊"]);
+    let trimmed = task.trim();
+    let bare_continue = ["继续", "继续吧", "接着", "接着来",
+        "继续做", "接着做", "continue", "go on"]
+        .iter().any(|k| trimmed.eq_ignore_ascii_case(k))
+        || (trimmed.chars().count() <= 8
+            && (trimmed.starts_with("继续") || trimmed.starts_with("接着")));
+    if !out.is_empty() {
+        if history { out.push("会话上下文"); }
+        return out;
+    }
+    // 无强信号：历史上下文 + 续聊词 = 续解上一题；裸「继续」
+    // 无纯讨论词也按续解（续聊场景默认接着解，不进商讨）
+    let pure_discuss = PURE_DISCUSS_KW.iter().any(|k| task.contains(k));
+    if bare_continue && !pure_discuss {
+        if history { out.push("会话上下文"); }
+        out.push("续聊继续");
+        return out;
+    }
+    if history && (trimmed.contains("继续") || trimmed.contains("接着"))
+        && !pure_discuss {
+        out.push("会话上下文");
+        out.push("续聊继续");
+        return out;
+    }
+    out
+}
+
+/// 难度自适应路数上限（execute 口径）：按信号/长度/附件
+/// 计分——简单题单/双路（主+一副复核，不为简单题烧多路）、
+/// 中等题至多 4 路、难题全路（超级智能体显式多路不砍）。
+/// 返回值封顶 available，下限 1。
+pub fn adaptive_lane_cap(task: &str, signals: &[&str], available: usize) -> usize {
+    let attachments = crate::solution_gate::extract_attachments(task).len();
+    let tier = crate::guard::classify_tier(task, attachments);
+    let chars = task.chars().count();
+    let mut score: i32 = match tier {
+        crate::guard::Tier::Simple => 0,
+        crate::guard::Tier::Medium => 2,
+        crate::guard::Tier::Hard => 4,
+    };
+    if chars > 600 { score += 1; }
+    if chars > 2000 { score += 1; }
+    if attachments >= 1 { score += 1; }
+    if attachments >= 3 { score += 1; }
+    if signals.len() >= 3 { score += 1; }
+    let cap = if score >= 4 {
+        available
+    } else if score >= 2 {
+        4
+    } else {
+        2
+    };
+    cap.min(available).max(1)
+}
+
+/// emit 同文去重守卫（0.7.4）：thinking 类通知（剪枝/模式/
+/// 熔断等）同 agent+phase+text 只发一次。0.7.3 实机剪枝
+/// 同句 10ms 连发 357 次，单点 swap 守卫在某条路径未生效，
+/// 故 emit 层再加一层与调用点无关的去重。step-done/lane-*
+/// 是真进度不去重（同文多轮发言照常上屏）。
+#[derive(Default)]
+pub struct OnceEmit {
+    seen: std::sync::Mutex<std::collections::HashSet<(String, String, String)>>,
+}
+
+impl OnceEmit {
+    pub fn should_emit(&self, agent: &str, phase: &str, kind: &str, text: &str) -> bool {
+        if kind != "thinking" { return true; }
+        self.seen.lock().unwrap_or_else(|e| e.into_inner())
+            .insert((agent.to_string(), phase.to_string(), text.to_string()))
+    }
+}
+
+/// 同工具同参重复检测（execute 层能做的部分）：按签名计数，
+/// 第 3 次相同签名触发一次（返回次数），之后不再重复报。
+/// 工具环在 caller 内，execute 无法中途改模型下一轮参数，
+/// 触发后由调用方写黑板 Hint 强制换假设（下一轮 prompt
+/// 吸收）+ emit 明示，不静默看着它原地打转。
+#[derive(Default)]
+pub struct ToolRepeatGuard {
+    counts: std::collections::HashMap<String, usize>,
+}
+
+impl ToolRepeatGuard {
+    pub const THRESHOLD: usize = 3;
+    pub fn record(&mut self, signature: &str) -> Option<usize> {
+        let n = self.counts.entry(signature.to_string()).or_insert(0);
+        *n += 1;
+        if *n == Self::THRESHOLD { Some(*n) } else { None }
+    }
+}
+
+/// 长尾剪枝决策（关键点产出率对冲）：独跑/多数完成已超
+/// 宽限、且距上次进展（新关键点/新事实）也超宽限才剪；
+/// 有进展不剪。hedge_cap 为对冲总上限（弱进展信号如
+/// token 增长防无限续命），None = 真关键点进展不封顶。
+pub fn should_prune(
+    solo_elapsed: Duration,
+    since_progress: Duration,
+    grace: Duration,
+    hedge_cap_elapsed: Option<Duration>,
+) -> bool {
+    if grace.is_zero() || solo_elapsed < grace {
+        return false;
+    }
+    if let Some(cap) = hedge_cap_elapsed {
+        if cap >= grace.saturating_mul(2) {
+            return true;
+        }
+    }
+    since_progress >= grace
+}
+
+/// 零关键点轮次 streak 更新：本轮关键点零增长 streak+1，
+/// 连续 2 轮触发强制换假设注入并清零；有增长清零不触发。
+pub fn zero_keypoint_update(streak: usize, before: usize, after: usize) -> (usize, bool) {
+    if after > before {
+        return (0, false);
+    }
+    let next = streak + 1;
+    if next >= 2 { (0, true) } else { (next, false) }
+}
+
 /// 一步的执行结果（sidecar steps 的 agent/phase/text 口径）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StepResult {
@@ -452,6 +626,24 @@ fn call_inner(
     // 实际模型（替补切换时 wrapper 发 lane-model 更新，速率表
     // 显示真正在跑的模型+替补/降级标注，不冒充主模型）
     let cur_model = std::sync::Mutex::new(slot.model.clone());
+    // 死循环检测（execute 层）：同工具同参（tool-start 签名）
+    // /同工具同输出哈希（tool-result 帧）重复达阈值，写黑板
+    // Hint 强制换假设（下一轮 prompt 吸收）+ emit 明示；
+    // 工具环在 caller 内，本层不假装能改在途调用的参数
+    let tool_guard = std::sync::Mutex::new(ToolRepeatGuard::default());
+    let note_tool_repeat = |signature: &str, label: &str| {
+        let hit = tool_guard.lock().unwrap_or_else(|e| e.into_inner())
+            .record(signature);
+        if let Some(n) = hit {
+            emit(agent, phase, "thinking", format!(
+                "死循环检测：{agent} 同工具同参重复 {n} 次（{label}），已注入强制换假设：禁止再用相同工具相同参数，换工具/换参数/换假设，先写可证伪探针"));
+            if let Some(board) = board {
+                board.add_hint(&format!(
+                    "强制换假设：{agent} 同工具同参重复 {n} 次（{label}），禁止相同工具相同参数重试；换入口/换工具/换参数，先做能区分成败的最小探针，无新证据不重复"),
+                    "guard");
+            }
+        }
+    };
     let lane_events = |kind: &str, text: &str| {
         match kind {
             "lane-model" => {
@@ -498,8 +690,12 @@ fn call_inner(
             // tool-result\t名\t出错0/1\t验证成功0/1\t哈希\tflag,flag\t摘要
             // 入黑板作 GOAL 早停门控凭据，模型正文造不出此帧。
             "tool-result" => {
+                // 同工具同输出哈希重复 = 同参重跑的强信号
+                let f: Vec<&str> = text.splitn(6, '\t').collect();
+                if f.len() >= 4 && !f[3].is_empty() {
+                    note_tool_repeat(&format!("tool-result:{}:{}", f[0], f[3]), f[0]);
+                }
                 if let Some(board) = board {
-                    let f: Vec<&str> = text.splitn(6, '\t').collect();
                     if f.len() >= 5 {
                         board.record_tool_event_scanned(agent, f[0],
                             f[4].split(',').filter(|x| !x.is_empty())
@@ -527,6 +723,14 @@ fn call_inner(
                         }
                     }
                 }
+            }
+            "tool-start" => {
+                // 签名 = 工具名+参数文本（空白归一、截断防爆）
+                let sig: String = text.split_whitespace()
+                    .collect::<Vec<_>>().join(" ").chars().take(200).collect();
+                let label: String = sig.chars().take(60).collect();
+                note_tool_repeat(&format!("tool-start:{sig}"), &label);
+                emit(agent, phase, kind, format!("{agent} · {text}"));
             }
             _ => emit(agent, phase, kind, format!("{agent} · {text}")),
         }
@@ -660,7 +864,13 @@ fn execute_multi_impl(
     correction: Duration,
 ) -> Result<MultiOutcome, AgentError> {
     let started_all = Instant::now();
+    // emit 层同文去重（thinking 通知类）：剪枝同句连发在
+    // 这一层兜底截断，不依赖各调用点自己的 once 守卫
+    let once_emit = OnceEmit::default();
     let emit = |agent: &str, phase: &str, kind: &str, text: String| {
+        if !once_emit.should_emit(agent, phase, kind, &text) {
+            return;
+        }
         on_event(&ProgressEvent::plain(
             agent, phase, kind, text, started_all.elapsed().as_secs(),
         ));
@@ -728,32 +938,43 @@ fn execute_multi_impl(
         return Err(AgentError::EmptyTask);
     }
     let subs: Vec<&Slot> = slots.iter().skip(1).filter_map(|s| s.as_ref()).collect();
-    // auto 按任务选：默认分工并行执行；明确商讨才走商讨。
-    // D1 解题强制执行：CTF/解题信号覆盖商讨（含 UI 持久化
-    // discuss，忘切不能让解题长期商讨——黑板/GOAL 早停/
-    // 周期纠偏全在执行模式）；真讨论无解题信号仍商讨。
-    let solving_signal = {
-        let t = task.to_ascii_lowercase();
-        ["flag", "ctf", "附件", "解题", "求解", "恢复密钥", "解密",
-         "靶机", "keystream", "spec+", "题目：", "题目:"]
-            .iter().any(|k| t.contains(k) || task.contains(k))
-    };
+    // 模式判定（0.7.4）：解题信号（扩面见 solving_signals，
+    // 含 crypto/类型：/附件路径/zip/继续解/解出/会话上下文
+    // 标记/裸续聊「继续」）100% 执行，覆盖请求 mode（含 UI
+    // 持久化 discuss，忘切不能让解题长期商讨 board=null——
+    // 黑板/GOAL 早停/周期纠偏全在执行模式）；商讨只留给
+    // 纯讨论关键词且无解题信号（auto 口径；显式 discuss 且
+    // 无解题信号尊重请求）。判定来源全量 emit 可查。
+    let requested_mode = mode;
+    let signals = solving_signals(task);
+    let solving = !signals.is_empty();
+    let pure_discuss_kw: Vec<&str> = PURE_DISCUSS_KW.iter()
+        .filter(|k| task.contains(**k)).copied().collect();
     let auto_mode;
-    let mode = if mode == "auto" {
-        let discuss_kw = ["商讨", "讨论", "辩论", "评审", "挑刺", "头脑风暴", "征求意见"];
-        auto_mode = if solving_signal {
+    let mode = if solving {
+        "execute"
+    } else if mode == "auto" {
+        auto_mode = if pure_discuss_kw.is_empty() {
             "execute"
-        } else if discuss_kw.iter().any(|k| task.contains(k)) {
-            "discuss"
         } else {
-            "execute"
+            "discuss"
         };
         auto_mode
-    } else if mode == "discuss" && solving_signal {
-        emit("主智能体", "模式纠正", "thinking",
-            "检测到解题任务（flag/附件/解密等信号）：已从商讨切到执行模式（黑板共享+已验证解早停+主路纠偏），商讨只留给真讨论".to_string());
-        "execute"
     } else { mode };
+    // 难度自适应路数（解题 execute 口径，简单单/双路、难题
+    // 多路）；非解题显式 execute 尊重调用方已选槽位不截断
+    let lane_cap = if solving {
+        adaptive_lane_cap(task, &signals, subs.len() + 1)
+    } else {
+        subs.len() + 1
+    };
+    emit("主智能体", "模式判定", "thinking", format!(
+        "mode来源：请求mode={requested_mode} 解题信号=[{}] 纯讨论关键词=[{}] 最终mode={mode}{}",
+        signals.join(","),
+        pure_discuss_kw.join(","),
+        if mode == "execute" {
+            format!(" 路数上限={lane_cap}（可用 {} 路，难度自适应）", subs.len() + 1)
+        } else { String::new() }));
     // 超额/空槽位在任何模型调用前拦截。重复模型只在商讨时拦
     // （防同一模型冒充多方商讨）；分工执行/竞速允许同模型
     // 多路并行（超级智能体 12 路、队员同模型都靠它提速）。
@@ -783,7 +1004,13 @@ fn execute_multi_impl(
             }
         }
     }
+    let resolved_mode = mode;
     let (mode, _plan) = plan_multi(slots, mode);
+    if mode.as_str() != resolved_mode {
+        emit("主智能体", "模式判定", "thinking", format!(
+            "mode来源：plan 后最终mode={}（无副智能体时执行降为单路）",
+            mode.as_str()));
+    }
 
     // 阶段耗时剖析：全程记账，终局 profile 事件吐瀑布表
     let profiler = Profiler::new();
@@ -816,11 +1043,18 @@ fn execute_multi_impl(
     // 全部路先上速率表：主智能体从一开始就可见（规划中/
     // 等事实/汇总中以 phase 明示），不再商讨全程查无此人、
     // 到裁决才突然出现。单智能体只注册主路。
+    // execute 按难度路数上限注册（简单题多余副路不上表、
+    // 不假待启动）；商讨/分方向尊重显式槽位全注册
+    let effective_subs = if mode == MultiMode::Execute {
+        subs.len().min(lane_cap.saturating_sub(1))
+    } else {
+        subs.len()
+    };
     {
         let mut tr = tracker.lock().unwrap_or_else(|e| e.into_inner());
         tr.register_lane("主智能体", &main.model);
         if mode != MultiMode::Single {
-            for (i, s) in subs.iter().enumerate() {
+            for (i, s) in subs.iter().take(effective_subs).enumerate() {
                 tr.register_lane(&format!("副智能体 {}", i + 1), &s.model);
             }
         }
@@ -832,7 +1066,7 @@ fn execute_multi_impl(
             _ => "规划中（拆解）",
         }, &main.model, true);
     if mode != MultiMode::Single {
-        for (i, s) in subs.iter().enumerate() {
+        for (i, s) in subs.iter().take(effective_subs).enumerate() {
             emit_rate(&format!("副智能体 {}", i + 1), "待启动", &s.model, true);
         }
     }
@@ -866,8 +1100,11 @@ fn execute_multi_impl(
             // 立即早停其余路（cancel 真传 caller）。认领不到
             // intent 的路等在跑的路产出新 intent，无新 intent
             // 且无人认领中才退出——不静态分派、不重复劳动。
+            // 难度自适应路数：简单题单/双路、难题多路（上限
+            // 见模式判定 emit），多余槽位本轮不启动不烧 token
             let workers: Vec<(&Slot, String)> = std::iter::once((main, "主智能体".to_string()))
-                .chain(subs.iter().enumerate().map(|(i, s)| (*s, format!("副智能体 {}", i + 1))))
+                .chain(subs.iter().take(effective_subs).enumerate()
+                    .map(|(i, s)| (*s, format!("副智能体 {}", i + 1))))
                 .collect();
             // bootstrap 首路分诊拆 intent：写关键 FACT 入板，
             // 一步可达 GOAL[F..] 直接达成；否则提 INTENT[F..]
@@ -1137,9 +1374,14 @@ fn execute_multi_impl(
                         scope.spawn(move || {
                             let mut my_steps: Vec<StepResult> = Vec::new();
                             let mut idle_since: Option<Instant> = None;
-                            // 剪枝不误杀有进展路（0.7.2）：宽限期内
-                            // 黑板有新事实=慢路还在推进，宽限重置
-                            let mut prune_fact_baseline = 0usize;
+                            // 剪枝关键点产出率对冲（0.7.4）：宽限
+                            // 期内黑板有新关键点（带证据 fact/真
+                            // 工具事件）=慢路还在推进，宽限重置
+                            // 不剪；无新关键点且独跑超宽限才剪
+                            let mut prune_key_baseline = 0usize;
+                            // 零关键点轮次 streak：连续 2 轮零
+                            // 增长强制换假设注入（死循环防线）
+                            let mut zero_key_streak = 0usize;
                             loop {
                                 if stop.stopped()
                                     || lane_pruned[wi].load(std::sync::atomic::Ordering::SeqCst) {
@@ -1344,15 +1586,15 @@ fn execute_multi_impl(
                                         }
                                     }
                                     let since = *idle_since.get_or_insert_with(Instant::now);
-                                    if board.fact_count() > prune_fact_baseline {
-                                        prune_fact_baseline = board.fact_count();
+                                    if board.key_point_count() > prune_key_baseline {
+                                        prune_key_baseline = board.key_point_count();
                                         idle_since = Some(Instant::now());
                                     }
                                     let since = idle_since.unwrap_or(since);
-                                    if grace > Duration::ZERO
-                                        && any_ok.load(std::sync::atomic::Ordering::SeqCst)
+                                    if any_ok.load(std::sync::atomic::Ordering::SeqCst)
                                         && active == 1
-                                        && since.elapsed() >= grace {
+                                        && should_prune(since.elapsed(), since.elapsed(),
+                                            grace, None) {
                                         let claimed = board.claimed_agents(now_ms(), CLAIM_LEASE_MS);
                                         if claimed.len() == 1 && claimed[0] != agent {
                                             if let Some(slow) = workers_ref.iter()
@@ -1362,7 +1604,7 @@ fn execute_multi_impl(
                                                     lane_cancels[slow].store(true,
                                                         std::sync::atomic::Ordering::SeqCst);
                                                     emit("主智能体", "长尾剪枝", "thinking", format!(
-                                                        "其余路已完成、{} 独跑超过宽限 {}s 未回，已剪枝该路，用已完成事实汇总（不干等）",
+                                                        "其余路已完成、{} 独跑超过宽限 {}s 且无新关键点产出，已剪枝该路，用已完成事实汇总（不干等）",
                                                         claimed[0], grace.as_secs()));
                                                 }
                                             }
@@ -1385,6 +1627,7 @@ fn execute_multi_impl(
                                     || board.render_compact());
                                 let user = explore_prompt(
                                     intent_id, &part, &compact, &hints);
+                                let key_before = board.key_point_count();
                                 let lane_t0 = Instant::now();
                                 let hb_done = std::sync::atomic::AtomicBool::new(false);
                                 let result = std::thread::scope(|inner| {
@@ -1415,6 +1658,32 @@ fn execute_multi_impl(
                                             lane_t0.elapsed().as_millis() as u64);
                                         board.ingest(&text, &agent);
                                         board.complete(intent_id, &agent);
+                                        // 零关键点轮次强制换假设：
+                                        // 连续 2 轮全板关键点零增长
+                                        // = 原地打转，注入换假设
+                                        // Hint + 扩路意图，不恋战
+                                        let (streak, inject) = zero_keypoint_update(
+                                            zero_key_streak, key_before,
+                                            board.key_point_count());
+                                        zero_key_streak = streak;
+                                        // 别路还在跑时推迟注入：其产出
+                                        // 可能正在路上，不误判全板停滞
+                                        if inject
+                                            && board.active_claims(now_ms(), CLAIM_LEASE_MS) > 0 {
+                                            zero_key_streak = 1;
+                                        } else if inject && board.goal().is_none() {
+                                            board.add_hint(
+                                                "强制换假设：连续 2 轮零关键点产出，当前假设/入口作废；站出题人角度换巧路、换入口、复核前提，先做可证伪最小探针，不重复已证伪方向、不判无解",
+                                                "guard");
+                                            let added = board.add_pivot_intents();
+                                            if added > 0 {
+                                                claim_cap.fetch_add(
+                                                    workers_ref.len() * 3,
+                                                    std::sync::atomic::Ordering::SeqCst);
+                                            }
+                                            emit(&agent, "换假设", "thinking", format!(
+                                                "{agent} 连续 2 轮零关键点产出，已强制换假设注入并扩路 {added} 个意图（死循环防线）"));
+                                        }
                                         emit_board(&agent, &board);
                                         if let Some((who, goal)) = board.goal() {
                                             stop.stop(&format!("{who} 命中目标：{goal}"));
@@ -1603,17 +1872,31 @@ fn execute_multi_impl(
             let done_count = std::sync::atomic::AtomicUsize::new(0);
             let majority_at: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
             let results: Vec<Result<StepResult, AgentError>> = std::thread::scope(|scope| {
-                // 长尾监视：多数路完成起计宽限，超时剪枝未回路
+                // 长尾监视（250ms 轮询）：多数路完成起计宽限，
+                // 慢路仍有 token 进展则对冲不剪（弱进展信号
+                // 封顶 2 倍宽限防无限续命），无进展超宽限才剪；
+                // 剪枝只报一次（emit 层同文去重再兜一层）
                 let monitor = scope.spawn(|| {
+                    let mut last_tokens = 0u64;
+                    let mut last_progress = Instant::now();
                     loop {
                         let done = done_count.load(std::sync::atomic::Ordering::SeqCst);
                         if done >= subs.len() { break; }
-                        if grace > Duration::ZERO && subs.len() >= 2
+                        let tokens = tracker.lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .snapshot().total_tokens;
+                        if tokens > last_tokens {
+                            last_tokens = tokens;
+                            last_progress = Instant::now();
+                        }
+                        if subs.len() >= 2
                             && done >= subs.len().div_ceil(2) && done > 0 {
                             let at = *majority_at.lock()
                                 .unwrap_or_else(|e| e.into_inner())
                                 .get_or_insert_with(Instant::now);
-                            if at.elapsed() >= grace {
+                            if should_prune(at.elapsed(),
+                                last_progress.elapsed(), grace,
+                                Some(at.elapsed())) {
                                 for (i, c) in lane_cancels.iter().enumerate() {
                                     // 已完成的路 cancel 无副作用
                                     lane_pruned[i].store(true,
@@ -1621,12 +1904,12 @@ fn execute_multi_impl(
                                     c.store(true, std::sync::atomic::Ordering::SeqCst);
                                 }
                                 emit("主智能体", "长尾剪枝", "thinking", format!(
-                                    "多数路已完成，慢路超过宽限 {}s 未回，已剪枝慢路用已完成方向汇总",
+                                    "多数路已完成，慢路超过宽限 {}s 且无进展，已剪枝慢路用已完成方向汇总",
                                     grace.as_secs()));
                                 break;
                             }
                         }
-                        std::thread::sleep(Duration::from_millis(10));
+                        std::thread::sleep(Duration::from_millis(250));
                     }
                 });
                 let handles: Vec<_> = subs
@@ -1875,10 +2158,19 @@ fn execute_multi_impl(
                     let emit = &emit;
                     let subs_len = subs.len();
                     scope.spawn(move || {
+                    // 关键点产出对冲：商讨板有新关键点=还在
+                    // 推进不剪（封顶 2 倍宽限），无进展才剪
+                    let mut last_key_points = 0usize;
+                    let mut last_progress = Instant::now();
                     loop {
                         let finished = lane_finished.iter()
                             .filter(|f| f.load(std::sync::atomic::Ordering::SeqCst)).count();
                         if finished >= subs_len { break; }
+                        let key_points = discuss_board.key_point_count();
+                        if key_points > last_key_points {
+                            last_key_points = key_points;
+                            last_progress = Instant::now();
+                        }
                         // D3 已验证解广播早停：真工具验证成功带
                         // flag/黑板 goal → 秒级取消其余路，只报
                         // 一次；未验证候选只入板不停路（防诱饵）
@@ -1914,20 +2206,25 @@ fn execute_multi_impl(
                                 let since = *lane_call_since[i].lock()
                                     .unwrap_or_else(|e| e.into_inner());
                                 let Some(since) = since else { continue };
-                                // 其余路全收敛/失败、只剩本路独跑超宽限
+                                // 其余路全收敛/失败、只剩本路独跑
+                                // 超宽限且无新关键点才剪（有进展
+                                // 对冲不剪，封顶 2 倍宽限）
                                 let sole = subs_len >= 2 && finished == subs_len - 1;
-                                if (sole || overtime) && since.elapsed() >= grace
+                                if (sole || overtime)
+                                    && should_prune(since.elapsed(),
+                                        last_progress.elapsed(), grace,
+                                        Some(since.elapsed()))
                                     && !lane_pruned[i].swap(true,
                                         std::sync::atomic::Ordering::SeqCst) {
                                     lane_cancels[i].store(true,
                                         std::sync::atomic::Ordering::SeqCst);
                                     emit("主智能体", "长尾剪枝", "thinking", format!(
-                                        "副智能体 {} 独跑超过宽限 {}s 未回，已剪枝该路，用已有商讨汇总裁决",
+                                        "副智能体 {} 独跑超过宽限 {}s 且无新关键点，已剪枝该路，用已有商讨汇总裁决",
                                         i + 1, grace.as_secs()));
                                 }
                             }
                         }
-                        std::thread::sleep(Duration::from_millis(10));
+                        std::thread::sleep(Duration::from_millis(250));
                     }
                     })
                 };
@@ -2586,7 +2883,10 @@ mod tests {
             "解题拿 flag\nHINT: 先看常量表",
         )
         .unwrap();
-        assert!(out.final_text.contains("flag{cairn}"), "{}", out.final_text);
+        assert!(out.final_text.contains("flag{cairn}"), "{} steps={:?}",
+            out.final_text,
+            out.steps.iter().map(|s| format!("{}:{}:{}", s.agent, s.phase,
+                s.text.chars().take(60).collect::<String>())).collect::<Vec<_>>());
         assert!(out.steps.iter().any(|s| s.phase == "reason重规划"),
             "explore 反馈后必须 reason 重规划: {:?}", out.steps.iter().map(|s| &s.phase).collect::<Vec<_>>());
         let board_step = out.steps.iter().find(|s| s.phase == "fact-intent").unwrap();
@@ -3000,5 +3300,125 @@ mod tests {
         let caller = DirectoryCaller::new(vec![]);
         let e = execute_multi(&caller, &slots(&["ghost / m0"]), "auto", 1800, "t").unwrap_err();
         assert!(e.to_string().contains("提供商 ghost 未配置"), "{e}");
+    }
+
+    #[test]
+    fn solving_signals_expanded_and_mode_source() {
+        // 0.7.3 实机折潮形态：类型：crypto + 附件路径 zip，
+        // 请求 discuss 也必须 100% 执行且 mode 来源可查
+        let ebbtide = "折潮 EBBTIDE\n题目类型：crypto\n附件路径：/tmp/ebbtide.zip\n继续";
+        let sig = solving_signals(ebbtide);
+        for want in ["crypto", "题目类型", "附件路径", "zip"] {
+            assert!(sig.contains(&want), "信号应含 {want}: {sig:?}");
+        }
+        assert!(solving_signals("类型：web 靶机").contains(&"类型："));
+        assert!(solving_signals("帮我继续解这道").contains(&"继续解"));
+        assert!(solving_signals("把密钥解出来").contains(&"解出"));
+        // 续聊裸「继续」= 续解；带历史上下文标记同样判
+        assert!(solving_signals("继续").contains(&"续聊继续"));
+        let hist = "【历史上下文】上一轮在解 crypto 题\n继续";
+        let sig = solving_signals(hist);
+        assert!(sig.contains(&"crypto") && sig.contains(&"会话上下文"), "{sig:?}");
+        // 纯讨论无解题信号不误判；「继续讨论」仍是真讨论
+        assert!(solving_signals("商讨一下这个方案").is_empty());
+        assert!(solving_signals("继续讨论这个方案").is_empty());
+        assert!(solving_signals("评审一下架构").is_empty());
+
+        // 集成：请求 discuss + 解题信号 → Execute，事件带
+        // 请求mode/信号/最终mode；board 事件非空（不再 null）
+        let mock = MockCaller::new(|_, system, _| {
+            if system.contains("只规划不解题") {
+                Ok("FACT: 入口 | 证据：ls 命中\nINTENT[F1]: 还原变换".into())
+            } else if system.contains("汇总无工具") {
+                Ok("合并结论".into())
+            } else {
+                Ok("FACT: 变换已还原 | 证据：往返验证一致".into())
+            }
+        });
+        let events = std::sync::Mutex::new(Vec::new());
+        let out = execute_multi_with_events(&mock,
+            &slots(&["main / m0", "sub1 / m1"]),
+            "discuss", 1800, ebbtide, &|ev| {
+                events.lock().unwrap()
+                    .push((ev.kind.clone(), ev.text.clone(), ev.board.is_some()));
+            }).unwrap();
+        assert_eq!(out.mode, MultiMode::Execute, "解题 100% 执行");
+        let evs = events.lock().unwrap();
+        let mode_ev = evs.iter().find(|(_, t, _)| t.starts_with("mode来源"))
+            .expect("必须 emit mode 来源");
+        assert!(mode_ev.1.contains("请求mode=discuss")
+            && mode_ev.1.contains("crypto")
+            && mode_ev.1.contains("最终mode=execute"), "{}", mode_ev.1);
+        assert!(evs.iter().any(|(k, _, has_board)| k == "board" && *has_board),
+            "执行模式黑板事件必须带快照（board 非 null）");
+    }
+
+    #[test]
+    fn prune_once_hedge_and_repeat_guards() {
+        // emit 同文去重：thinking 同文只发一次，step-done 不去重
+        let once = OnceEmit::default();
+        assert!(once.should_emit("主智能体", "长尾剪枝", "thinking", "已剪枝"));
+        assert!(!once.should_emit("主智能体", "长尾剪枝", "thinking", "已剪枝"),
+            "同文通知第二次必须截断（357 连发防线）");
+        assert!(once.should_emit("主智能体", "长尾剪枝", "thinking", "另一句"));
+        assert!(once.should_emit("副智能体 1", "商讨第 1 轮", "step-done", "同文"));
+        assert!(once.should_emit("副智能体 1", "商讨第 1 轮", "step-done", "同文"));
+
+        // 剪枝对冲：有进展不剪、无进展超宽限剪、弱进展封顶
+        let g = Duration::from_secs(180);
+        assert!(!should_prune(g, Duration::from_secs(5), g, None),
+            "刚产出关键点不剪");
+        assert!(should_prune(g, g, g, None), "无新关键点独跑超宽限剪");
+        assert!(!should_prune(Duration::from_secs(60), g, g, None),
+            "独跑未超宽限不剪");
+        assert!(should_prune(g * 2, Duration::from_secs(5), g, Some(g * 2)),
+            "弱进展对冲封顶 2 倍宽限");
+        assert!(!should_prune(g, g, Duration::ZERO, None), "宽限 0 禁用剪枝");
+
+        // 同工具同参第 3 次触发一次，异签名独立
+        let mut guard = ToolRepeatGuard::default();
+        assert_eq!(guard.record("run_command:ls"), None);
+        assert_eq!(guard.record("run_command:ls"), None);
+        assert_eq!(guard.record("run_command:pwd"), None);
+        assert_eq!(guard.record("run_command:ls"), Some(3));
+        assert_eq!(guard.record("run_command:ls"), None, "只报一次不刷屏");
+
+        // 零关键点 streak：连续 2 轮注入，有增长清零
+        assert_eq!(zero_keypoint_update(0, 5, 5), (1, false));
+        assert_eq!(zero_keypoint_update(1, 5, 5), (0, true));
+        assert_eq!(zero_keypoint_update(1, 5, 6), (0, false));
+    }
+
+    #[test]
+    fn adaptive_lane_cap_by_difficulty() {
+        // 简单题双路封顶、中等放宽、难题全路
+        assert_eq!(adaptive_lane_cap("继续", &solving_signals("继续"), 5), 2);
+        assert_eq!(adaptive_lane_cap("把附件解压并分析",
+            &solving_signals("把附件解压并分析"), 3), 3);
+        let hard = format!("ctf crypto 逆向解密 flag 附件 a.zip b.py {}",
+            "题面细节 ".repeat(300));
+        assert_eq!(adaptive_lane_cap(&hard, &solving_signals(&hard), 12), 12,
+            "难题多路不砍超级智能体");
+        assert_eq!(adaptive_lane_cap("继续", &[], 1), 1, "下限 1 路");
+
+        // 集成：简单 execute 任务 3 槽位只启动 2 路
+        let mock = MockCaller::new(|_, system, _| {
+            if system.contains("只规划不解题") {
+                Ok("FACT: 入口 | 证据：ls\nINTENT[F1]: 方向甲\nINTENT[F1]: 方向乙".into())
+            } else if system.contains("汇总无工具") {
+                Ok("合并结论".into())
+            } else {
+                Ok("FACT: 方向产出 | 证据：跑通".into())
+            }
+        });
+        let out = execute_multi(&mock,
+            &slots(&["main / m0", "sub1 / m1", "sub2 / m2"]),
+            "execute", 1800, "继续").unwrap();
+        let mut agents: Vec<&str> = out.steps.iter()
+            .filter(|s| s.phase == "并行执行")
+            .map(|s| s.agent.as_str()).collect();
+        agents.sort();
+        agents.dedup();
+        assert_eq!(agents.len(), 2, "简单题只启动双路: {agents:?}");
     }
 }

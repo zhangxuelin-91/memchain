@@ -12,7 +12,7 @@
 // 与环境变量里，core 按需读取，sidecar 不接触、不回显。
 import { createServer } from 'node:http';
 import { bootstrapPrompt, estimateTokensJs, explorePrompt, makeSuperBoard, reasonPrompt } from './super-board.mjs';
-import { createNarrator } from './narration.mjs';
+import { createNarrator, createEventDeduper } from './narration.mjs';
 import { evidenceChainWp, salvagePartial } from './innovation.mjs';
 import { isDegraded, runWithFailover, sanitizeLaneState } from './failover.mjs';
 import { analyzeVision, florenceAdapter, rapidOcrAdapter, renderVisionForModel, visionBoardLines } from './vision.mjs';
@@ -157,7 +157,7 @@ const dataDir = resolve(dunce(process.env.MEMCHAIN_DATA_DIR) || join(here, '..',
 const dbPath = join(dataDir, 'memchain.db');
 const credPath = join(dataDir, 'credentials.json');
 const port = +(process.env.MEMCHAIN_PORT || 17890);
-const VERSION = '0.7.3';
+const VERSION = '0.7.4';
 // 默认工作区：壳传 MEMCHAIN_WORKSPACE=AppData/workspace 并预创建；
 // 无壳直跑时回退应用根 workspace。目录建不出来（被同名文件占、权限、
 // 只读安装目录）时退到数据目录下 workspace 再退用户目录，宁可换个
@@ -583,7 +583,7 @@ function normalizeCorePayload(op, payload) {
 // 同名字段能冒充真值改判定），口径同 winpath 段。更深层
 // 是用户数据（插件配置/状态镜像）原样不动。
 const RESERVED_KEYS = ['op', 'dbPath', 'credPath', 'dataDir', 'appRoot',
-  'workspace', 'codeVersion', 'shellVersion', 'nodePath'];
+  'workspace', 'codeVersion', 'coreVersion', 'shellVersion', 'nodePath'];
 const isPlainObj = v => !!v && typeof v === 'object' && !Array.isArray(v);
 function stripReserved(obj) {
   if (isPlainObj(obj)) for (const k of RESERVED_KEYS) delete obj[k];
@@ -614,8 +614,8 @@ async function coreData(op, payload = {}, opts = {}) {
   }
   // ctx 最后展开：同名字段以 sidecar 真值为准，payload 盖不掉
   const ctx = { op, dbPath, credPath, dataDir, appRoot,
-    workspace: workspaceRoot, codeVersion: VERSION, nodePath: process.execPath,
-    tzOffsetMin: -new Date().getTimezoneOffset(),
+    workspace: workspaceRoot, codeVersion: VERSION, coreVersion: VERSION,
+    nodePath: process.execPath, tzOffsetMin: -new Date().getTimezoneOffset(),
     ...(process.env.MEMCHAIN_SHELL_VERSION
       ? { shellVersion: process.env.MEMCHAIN_SHELL_VERSION } : {}) };
   let r;
@@ -694,11 +694,11 @@ async function healthBodyFast() {
     instance: process.env.MEMCHAIN_INSTANCE || '',
     workspace: workspaceRoot };
   if (!startupDone)
-    return { ...base, version: VERSION, codeVersion: VERSION,
+    return { ...base, version: VERSION, codeVersion: VERSION, coreVersion: VERSION,
       dbRecovered: null, updateSource: null, channel: null,
       mail: null, degraded: true, starting: true, core: !!coreBin() };
   if (!coreBin())
-    return { ...base, version: VERSION, codeVersion: VERSION,
+    return { ...base, version: VERSION, codeVersion: VERSION, coreVersion: VERSION,
       dbRecovered: null, updateSource: null, channel: null,
       mail: null, degraded: true, core: false };
   const refresh = refreshHealth();
@@ -706,14 +706,17 @@ async function healthBodyFast() {
   if (!fresh && !lastHealthBody)
     fresh = await Promise.race([refresh, delayMs(850).then(() => null)]);
   if (fresh)
-    return { ...fresh, ...base, core: true };
+    return { ...fresh, ...base, core: true,
+      coreVersion: fresh.coreVersion || fresh.codeVersion || VERSION };
   if (lastHealthBody) {
     const proc = channels.health.proc;
     return { ...lastHealthBody, ...base, degraded: true,
+      coreVersion: lastHealthBody.coreVersion
+        || lastHealthBody.codeVersion || VERSION,
       healthStaleMs: Date.now() - lastHealthAt,
       core: !!(proc && !proc.killed) };
   }
-  return { ...base, version: VERSION, codeVersion: VERSION,
+  return { ...base, version: VERSION, codeVersion: VERSION, coreVersion: VERSION,
     dbRecovered: null, updateSource: null, channel: null,
     mail: null, degraded: true, core: true };
 }
@@ -3370,7 +3373,18 @@ async function superMultiCompute(b, onEvent = () => {}, signal) {
   // 终局统一标 done（带各路最终失败标记），速率表定格
   slots.forEach((_, i) => emitRate(i, true, !!meters[i].failed, true));
   // 替补状态/健康账回传前端持久化（下一轮粘性走替补、恢复滞回换回）
+  // token 计量对齐（0.7.4）：usage 以各路累计为准回传，
+  // 前端/诊断不再出现 lane 有数、汇总 0
+  const laneTotal = totalTokens();
   return { ok: true, mode: 'super', steps, final, efficiency,
+    requestedMode: b.requestedMode || b.mode || 'auto',
+    finalMode: b.mode || 'execute',
+    modeSource: b.modeSource || 'request',
+    solvingContext: b.solvingContext === true,
+    coreVersion: VERSION,
+    usage: { prompt: efficiency.promptTokensEst || 0,
+      reply: laneTotal, total: (efficiency.promptTokensEst || 0) + laneTotal,
+      estimated: meters.some(m => m.baseEstimated), aggTokens: laneTotal },
     failover: { states: foStates, health: foHealth, actual: foActual } };
 }
 // [model-relay:end]
@@ -4093,6 +4107,34 @@ const server = createServer({ maxHeaderSize: 65536 }, async (req, res) => {
     }
     if (path === '/api/multi' && method === 'POST') {
       const mb = await bodyJson(req);
+      // 会话上下文信号（0.7.4 路B）：续聊「继续」本身无解题
+      // 信号，前端按 session 附件/解题历史带 solvingContext；
+      // sidecar 归一后随 body 进 core/super，并据此把商讨
+      // 纠正为执行（与 core D1 同口径），mode 来源全程留痕。
+      const requestedMode = ['auto', 'execute', 'discuss'].includes(mb.mode)
+        ? mb.mode : 'auto';
+      const solvingContext = mb.solvingContext === true
+        || mb.solvingContext?.active === true;
+      const solvingReasons = (Array.isArray(mb.solvingContextReasons)
+        ? mb.solvingContextReasons
+        : Array.isArray(mb.solvingContext?.reasons)
+          ? mb.solvingContext.reasons : [])
+        .map(x => String(x).slice(0, 60)).filter(Boolean).slice(0, 6);
+      mb.requestedMode = requestedMode;
+      mb.solvingContext = solvingContext;
+      mb.solvingContextReasons = solvingReasons;
+      if (solvingContext && requestedMode !== 'execute') {
+        mb.mode = 'execute';
+        mb.modeSource = 'solvingContext';
+      } else {
+        mb.mode = requestedMode;
+        mb.modeSource = 'request';
+      }
+      const modeTraceText = `mode来源：请求mode=${requestedMode}`
+        + ` 最终mode=${mb.mode} 来源=${mb.modeSource}`
+        + ` solvingContext=${solvingContext}`
+        + (solvingReasons.length ? `（${solvingReasons.join('、')}）` : '')
+        + ` coreVersion=${VERSION}`;
       // 在途去重必须在本 SSE 路由做：0.4.98 起 /api/multi
       // 先于 dispatchRoute 命中，dispatch 里的指纹去重与
       // 动态超时成了死代码，双击同任务真跑两遍。
@@ -4114,6 +4156,33 @@ const server = createServer({ maxHeaderSize: 65536 }, async (req, res) => {
       res.once('close', () => { if (!res.writableEnded) clientCtl.abort(); });
       const sse = o => { if (!res.writableEnded && !res.destroyed) res.write('data: ' + JSON.stringify(o) + '\n\n'); };
       sse({ memchain_event: { event: 'progress', kind: 'multi-start', text: '多智能体已启动，各路并行执行中' } });
+      // mode 来源进 trace（前端原样入轨迹、诊断可解析）
+      sse({ memchain_event: { event: 'progress', kind: 'mode',
+        text: modeTraceText, requestedMode, finalMode: mb.mode,
+        modeSource: mb.modeSource, solvingContext,
+        solvingContextReasons: solvingReasons, coreVersion: VERSION } });
+      // 原始帧去重（0.7.4）：剪枝/汇总模板同文只转发一次，
+      // 重复只计数、终局合并报 ×N（叙述层照常吃全量计数）
+      const rawDeduper = createEventDeduper();
+      // lane 累计计量：终局 usage 以 lane 为准（无 usage 时
+      // 用 lane-rate aggTokens，诊断不再 token=0）
+      let laneAggTokens = 0;
+      const laneTokens = new Map();
+      const forwardRaw = (ev) => {
+        if (ev?.kind === 'lane-rate') {
+          laneAggTokens = Math.max(laneAggTokens,
+            Number(ev.aggTokens) || 0);
+          if (ev.agent) laneTokens.set(String(ev.agent),
+            Math.max(laneTokens.get(String(ev.agent)) || 0,
+              Number(ev.tokens) || 0));
+        }
+        if (!rawDeduper.check(ev)) sse({ memchain_event: ev });
+      };
+      const flushDedupeSummary = () => {
+        const text = rawDeduper.summaryText();
+        if (text) sse({ memchain_event: { event: 'progress',
+          kind: 'dedupe', text, repeatCounts: rawDeduper.counts() } });
+      };
       // 过程播报同源：所有进度/工具/黑板帧先过本地叙述引擎，
       // 播报帧与原始帧同流发出；对话进度流与控制台读同一播报源
       const narrator = createNarrator({
@@ -4128,19 +4197,44 @@ const server = createServer({ maxHeaderSize: 65536 }, async (req, res) => {
       try {
         let out;
         if (Array.isArray(mb.slots) && mb.slots.some(x => String(x).startsWith('team-super / '))) {
-          out = await superMultiCompute(mb, ev => { sse({ memchain_event: ev }); narrate(ev); }, clientCtl.signal);
+          out = await superMultiCompute(mb, ev => { forwardRaw(ev); narrate(ev); }, clientCtl.signal);
         } else {
           // 商讨超时随设定时长放宽（默认 30 分钟 + 5 分钟
           // 裁决余量），不被固定 35 分钟掐掉长商讨
           const mins = Math.min(120, Math.max(1, Math.trunc(+mb.durationMin) || 30));
-          const r = await callCore({ body: mb, op: 'multi.send', dbPath, credPath, dataDir, appRoot, workspace: workspaceRoot, codeVersion: VERSION, nodePath: process.execPath }, mins * 60000 + 300000,
-            ev => { if (ev.event === 'progress' || ev.event === 'tool') { sse({ memchain_event: ev }); narrate(ev); } }, pickMultiChannel(), { idleMs: 1800000, queueTimeoutMs: 60000, signal: clientCtl.signal });
+          const r = await callCore({ body: mb, op: 'multi.send', dbPath, credPath, dataDir, appRoot, workspace: workspaceRoot, codeVersion: VERSION, coreVersion: VERSION, nodePath: process.execPath }, mins * 60000 + 300000,
+            ev => { if (ev.event === 'progress' || ev.event === 'tool') { forwardRaw(ev); narrate(ev); } }, pickMultiChannel(), { idleMs: 1800000, queueTimeoutMs: 60000, signal: clientCtl.signal });
           out = r && r.body ? r.body : r;
           if (!r.ok || (out && out.ok === false)) throw new Error(scrubVerbatimText((out && out.hint) || r.hint || r.error || '多智能体调用失败'));
         }
         narrate({ event: 'progress', kind: 'multi-done', text: '各路完成，主智能体已汇总' });
+        flushDedupeSummary();
+        // 终局标注 mode 来源/coreVersion + usage 以 lane 对齐
+        if (out && typeof out === 'object') {
+          out.requestedMode = out.requestedMode || requestedMode;
+          out.finalMode = out.finalMode || mb.mode;
+          out.modeSource = out.modeSource || mb.modeSource;
+          out.solvingContext = solvingContext;
+          out.coreVersion = out.coreVersion || VERSION;
+          const laneTotal = Math.max(laneAggTokens,
+            [...laneTokens.values()].reduce((a, n) => a + n, 0));
+          const u = out.usage && typeof out.usage === 'object'
+            ? out.usage : null;
+          const replyU = Number(u?.reply ?? u?.completion_tokens) || 0;
+          if (laneTotal > replyU) {
+            out.usage = { prompt: Number(u?.prompt) || 0,
+              reply: laneTotal,
+              total: Math.max(Number(u?.total) || 0,
+                (Number(u?.prompt) || 0) + laneTotal),
+              estimated: u?.estimated !== false,
+              aggTokens: laneTotal };
+          } else if (u && !u.aggTokens) {
+            out.usage = { ...u, aggTokens: laneTotal };
+          }
+        }
         sse({ multi_result: out });
       } catch (e) {
+        flushDedupeSummary();
         if (!clientCtl.signal.aborted) sse({ error: { message: scrubVerbatimText(e.message) } });
       } finally { releaseFp(); }
       if (!res.writableEnded && !res.destroyed) { res.write('data: [DONE]\n\n'); return res.end(); }
