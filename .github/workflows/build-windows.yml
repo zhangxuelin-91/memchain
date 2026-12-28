@@ -3,9 +3,6 @@ on:
   workflow_dispatch:
   push:
     tags: ["v*"]
-# tag 推送时要建 Release 并上传资产（旧版只传 artifact，
-# Release 资产靠人工改名上传，manifest installer.url 指的
-# MemChain_<版本>_x64-setup.exe 与 Tauri 产物名对不上）
 permissions:
   contents: write
 jobs:
@@ -17,28 +14,56 @@ jobs:
         shell: pwsh
         run: |
           $v = (Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
-          $pkg = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          $pkg = (Get-Content app/package.json -Raw | ConvertFrom-Json).version
           $cargo = (Select-String -Path src-tauri/Cargo.toml -Pattern '^version = "([^"]+)"').Matches[0].Groups[1].Value
           $man = (Get-Content update/manifest.json -Raw | ConvertFrom-Json).version
-          $notes = Get-Content CHANGELOG.md -TotalCount 5
+          $notes = Get-Content update/notes.md -TotalCount 5
           Write-Host "tauri=$v package=$pkg cargo=$cargo manifest=$man"
           if ($pkg -ne $v -or $cargo -ne $v -or $man -ne $v) { throw "版本不一致" }
-          if (-not (Test-Path "update/notes-$v.md")) { throw "缺 update/notes-$v.md" }
-          if (-not (Test-Path "update/package-$v.json")) { throw "缺 update/package-$v.json" }
-          if (($notes -join "`n") -notmatch [regex]::Escape($v)) { throw "CHANGELOG 顶部没有 $v" }
+          if (($notes -join "`n") -notmatch [regex]::Escape($v)) { throw "update/notes.md 顶部没有 $v" }
           "MEMCHAIN_VERSION=$v" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-      - name: 契约单测（方案门/状态机/归档/更新包清单）
-        shell: pwsh
-        run: node --test "scripts/test-*.mjs"
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: 24
           cache: npm
+          cache-dependency-path: app/package-lock.json
+      - name: 契约单测（方案门/状态机/归档/更新包清单）
+        shell: pwsh
+        run: node --test "tests/test-*.mjs"
+      # 随包 Node 运行时：从 nodejs.org 拉 win-x64 官方包，抽 node.exe 进 sidecar/runtime/
+      #（.gitignore 忽略，CI 现拉现用；版本须与本机验证过的一致，见 sidecar/README）
+      - name: 下载随包 Node 运行时
+        shell: pwsh
+        run: |
+          $nodeVer = "v24.18.1"
+          $zip = "node-$nodeVer-win-x64.zip"
+          Invoke-WebRequest "https://nodejs.org/dist/$nodeVer/$zip" -OutFile $zip
+          Expand-Archive $zip -DestinationPath node-dist -Force
+          New-Item -ItemType Directory -Force sidecar/runtime | Out-Null
+          Copy-Item "node-dist/node-$nodeVer-win-x64/node.exe" sidecar/runtime/node.exe
+          & sidecar/runtime/node.exe --version
+      - name: 安装前端依赖并构建
+        shell: pwsh
+        run: |
+          Push-Location app
+          npm ci
+          npm run build
+          Pop-Location
+      # sidecar 依赖：node_modules 不进 git（.gitignore），打包前必须现装，
+      # 否则安装包里 sidecar 起不来（缺 ws 等）
+      - name: 安装 sidecar 依赖
+        shell: pwsh
+        run: |
+          Push-Location sidecar
+          npm ci --omit=dev
+          Pop-Location
+          if (-not (Test-Path sidecar/node_modules/ws/package.json)) { throw "sidecar 依赖没装上" }
       - uses: dtolnay/rust-toolchain@stable
       - uses: swatinem/rust-cache@v2
         with:
-          workspaces: src-tauri
-      - run: npm ci
+          workspaces: |
+            src-tauri
+            memchain-core
       # core 静态 CRT 必须在打包前真构建并校验产物，免得用户机缺 VC++ 运行库
       # （2026-12-27 的 0.6.8 就栽在 core 用动态 CRT：干净机装完起不来，弹窗缺 VCRUNTIME140.dll，
       #  表现为「安装包能装、打开即闪退」，而开发机装过 VC++ 所以测不出来）
@@ -56,11 +81,13 @@ jobs:
           Write-Host "core 静态 CRT 校验通过（无 VCRUNTIME/MSVCP 导入）"
           & $exe --self-test
           if ($LASTEXITCODE -ne 0) { throw "core --self-test 失败（exit=$LASTEXITCODE）" }
+          Copy-Item $exe src-tauri/memchain-core.exe -Force
       - name: Tauri 构建（NSIS 安装包，壳同样静态 CRT）
         shell: pwsh
+        working-directory: app
         env:
           RUSTFLAGS: "-C target-feature=+crt-static"
-        run: npm run tauri build
+        run: npx tauri build --config ../src-tauri/tauri.conf.json
       - name: 收集并改名产物（与 manifest installer.url 对齐）
         shell: pwsh
         run: |
@@ -85,7 +112,7 @@ jobs:
         run: |
           $tag = $env:GITHUB_REF_NAME
           $title = "忆链 MemChain $tag"
-          $notes = "update/notes-$env:MEMCHAIN_VERSION.md"
+          $notes = "update/notes.md"
           gh release view $tag *> $null
           if ($LASTEXITCODE -ne 0) {
             gh release create $tag --title $title --notes-file $notes
