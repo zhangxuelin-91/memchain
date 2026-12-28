@@ -55,7 +55,7 @@ jobs:
         shell: pwsh
         run: |
           Push-Location sidecar
-          npm ci --omit=dev
+          npm install --omit=dev --no-audit --no-fund
           Pop-Location
           if (-not (Test-Path sidecar/node_modules/ws/package.json)) { throw "sidecar 依赖没装上" }
       - uses: dtolnay/rust-toolchain@stable
