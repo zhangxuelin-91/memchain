@@ -29,7 +29,10 @@ import {
   estimateTokens, loadOutbox, queueOutbox, recordUsage, removeOutbox,
 } from '../lib/agentTools';
 import { reportTokens } from '../lib/tokRate';
-import { laneRateReset } from '../lib/laneRate';
+import { laneRateReset, laneRateSnapshot } from '../lib/laneRate';
+import {
+  diagErrors, diagFilename, installDiagCapture, renderDiagLog,
+} from '../lib/diagLog';
 import { planDegrade } from '../lib/degradePlan';
 
 const LS = {
@@ -405,6 +408,10 @@ export interface AppState {
   /** WP 导出：走交付协议真落盘并在对话出文档卡；失败明示回 null */
   exportWriteup: (filename: string, markdown: string) =>
     Promise<string | null>;
+  /** 一键导出诊断日志（单文件 JSON，脱敏）：轨迹/黑板/路数
+   * token/工具耗时/剪枝判无解/协同申请授权/错误，测试完
+   * 发回优化用；失败明示回 null */
+  exportDiagLog: () => Promise<string | null>;
   showNotice: (text: string) => void;
   setDowngradeProposal: (p: api.DowngradeProposal | null) => void;
   decideDowngrade: (choice: string) => void;
@@ -956,6 +963,82 @@ export const useAppStore = create<AppState>()((set, get) => {
         return null;
       }
     },
+    exportDiagLog: async () => {
+      installDiagCapture();
+      const sid = get().activeId;
+      const session = get().sessions.find((x) => x.id === sid);
+      const dir = session?.workPath || get().health?.workspace || '';
+      // 协同事件尽力拉全量（队长机房间日志）；拉不到明说原因，
+      // 不假装没有协同事件。成员侧房间日志在队长机，本机拉
+      // 不到属正常，note 写清。
+      let teamEvents: Awaited<ReturnType<typeof api.teamPull>>['events'] = [];
+      let teamNote: string | undefined;
+      const team = get().team;
+      if (team?.code) {
+        try {
+          const pulled = await api.teamPull(team.code, 0);
+          teamEvents = pulled.events;
+          if (pulled.truncated) {
+            teamNote = '协同事件序号已裁剪，只带回现存部分';
+          }
+        } catch (e) {
+          teamNote = `协同事件没拉到（${errText(e)}）；`
+            + '成员侧房间日志在队长机，请队长导出或截图申请状态';
+        }
+      } else {
+        teamNote = '未组队，无协同事件';
+      }
+      const json = renderDiagLog({
+        health: get().health,
+        sessionId: sid,
+        sessionTitle: session?.title ?? '',
+        messages: session?.messages ?? [],
+        nodes: session?.nodes ?? [],
+        board: sid ? get().boards[sid] ?? null : null,
+        lanes: laneRateSnapshot(),
+        teamEvents,
+        teamRole: team?.role ?? null,
+        teamNote,
+        errors: diagErrors(),
+      });
+      const filename = diagFilename();
+      // 无会话也允许导出（协同/错误日志照样有用）：有会话走
+      // 交付协议出文档卡，无会话直接写工作区。
+      if (!sid) {
+        try {
+          const path = dir ? `${dir.replace(/[/\\]+$/, '')}/${filename}` : filename;
+          await api.writeFile(path, json);
+          showNotice(`诊断日志已导出：${path}（单文件，已脱敏）`);
+          return path;
+        } catch (e) {
+          showNotice(`诊断日志导出失败：${errText(e)}`);
+          return null;
+        }
+      }
+      const reply = '诊断日志已导出（单文件 JSON，已脱敏密钥）：\n\n'
+        + '````deliver filename="' + filename + '" desc="诊断日志"\n'
+        + json.replace(/````/g, '```') + '\n````';
+      try {
+        const delivered = await processDeliveries(reply, dir, {
+          writeText: (path, content) => api.writeFile(path, content),
+          writeBase64: (path, b64) => api.writeFileBase64(path, b64),
+        });
+        if (!delivered.files.length) {
+          showNotice('诊断日志没能落盘，多半是权限，切到'
+            + '「工作区内修改」后重试');
+          return null;
+        }
+        patchLocal(sid, (x) => ({ ...x, messages: [...x.messages,
+          { role: 'assistant', text: delivered.text, created: Date.now() }] }));
+        await api.postMessage(sid, 'assistant', delivered.text)
+          .catch((e) => showNotice(`诊断日志消息没能落库：${errText(e)}`));
+        showNotice(`诊断日志已导出：${delivered.files[0].path}（单文件，已脱敏）`);
+        return delivered.files[0].path;
+      } catch (e) {
+        showNotice(`诊断日志导出失败：${errText(e)}`);
+        return null;
+      }
+    },
     theme: lsGet(LS.theme) === 'light' ? 'light' : 'dark', // 0.4.69 Avery：默认黑色界面，已选日间的用户不被覆盖
     rightTab: 'memory',
     consoleOpen: false,
@@ -1002,6 +1085,7 @@ export const useAppStore = create<AppState>()((set, get) => {
     dismissNotice,
 
     init: () => {
+      installDiagCapture();
       if (initPromise) return initPromise;
       initPromise = (async () => {
         document.documentElement.dataset.theme = get().theme;

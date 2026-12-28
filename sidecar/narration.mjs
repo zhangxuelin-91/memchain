@@ -15,6 +15,7 @@
 // 模型自述仅摘已有产出首句且标注自述）。
 
 import { narrationConfidence } from './innovation.mjs';
+import { deriveKeypoints } from './keypoints.mjs';
 
 export const STAGES = ['侦察', '定位', '利用', '验证', '汇总', '完成'];
 // 各阶段预计剩余轮次区间（估算口径：首轮侦察+跟进轮+汇总）
@@ -157,6 +158,8 @@ export function createNarrator(opts = {}) {
   let lastHeadlineAt = 0;
   const seenEliminated = new Set(); // 同上（淘汰只报一次）
   const aliveIntents = []; // {id?, text, claimedBy}
+  const eliminatedList = []; // 排除死路=进展关键点（外层可见）
+  let lastBreakthroughKey = '';
   const history = [];      // 已发播报（时间线回看）
   let lastSig = '';
   const lanes = new Map(); // label -> {label, role, state, doing, since}
@@ -233,8 +236,10 @@ export function createNarrator(opts = {}) {
       : '还没有确认的事实';
     const laneText = laneList.map(l =>
       `${l.role}（${clip(l.label, 26)}）${l.state}：${clip(l.doing, 46)}`).join('；');
+    const kp = deriveKeypoints({ facts, eliminated: eliminatedList,
+      goal: goalText ? { text: goalText } : null, stageIdx });
     const text = clip(
-      `【${STAGES[stageIdx]}阶段·第${round}轮】${headline ? `${headline}。` : ''}`
+      `【${STAGES[stageIdx]}阶段·第${round}轮】${kp.breakthrough && headline !== kp.headline ? `${kp.headline}。` : ''}${headline ? `${headline}。` : ''}`
       + `${laneText}。${factText}。${nextStep.startsWith('下一步') ? nextStep : `下一步：${nextStep}`}。`
       + `${stuck ? `卡点：${clip(stuck, 60)}。` : ''}${e.text}。`, 380);
     return {
@@ -242,6 +247,9 @@ export function createNarrator(opts = {}) {
       lanes: laneList, facts: facts.slice(-5), factCount: facts.length,
       intents: aliveIntents.slice(-5).map(i => ({ text: i.text, claimedBy: i.claimedBy || null })),
       next: nextStep, stuck, eta: e, goal: goalText,
+      keypoints: kp.keypoints, breakthrough: kp.breakthrough,
+      subgoals: kp.subgoals, progressPct: kp.progressPct,
+      kpHeadline: kp.headline,
       confidence: narrationConfidence({ facts: facts.map((f, i) => ({
         id: i + 1, text: f.text, evidence: f.evidence })) }),
       elapsedMs: now() - startedAt, at: now(), text,
@@ -252,6 +260,8 @@ export function createNarrator(opts = {}) {
     // 签名门控：阶段/各路状态与在做事/事实数/下一步/卡点/预计
     // 任一不变就不重发——心跳秒数、重复 thinking 不刷屏不闪烁
     const sig = [snap.stage, snap.round, snap.headline, snap.factCount,
+      snap.breakthrough?.text || '', snap.progressPct,
+      snap.keypoints?.length || 0,
       snap.next, snap.stuck, snap.eta.text,
       ...snap.lanes.map(l => `${l.label}|${l.state}|${l.doing}`)].join('§');
     if (!force && sig === lastSig) return null;
@@ -341,7 +351,7 @@ export function createNarrator(opts = {}) {
             .replace(/[\s，。；：、,.!?！？|｜\-—_]+/g, '');
           if (f.text && factKey && !seenFactKeys.has(factKey)) {
             seenFactKeys.add(factKey);
-            facts.push({ text: clip(f.text, 120), evidence: f.evidence || null,
+            facts.push({ id: f.id ?? null, text: clip(f.text, 120), evidence: f.evidence || null,
               source: f.source || ev.agent || '' });
             scanStage(f.text);
             headline = `新事实入板：${clip(f.text, 56)}`;
@@ -377,6 +387,7 @@ export function createNarrator(opts = {}) {
           const ekey = `${el.id ?? ''}|${el.text || ''}|${el.reason || ''}`;
           if (seenEliminated.has(ekey)) continue;
           seenEliminated.add(ekey);
+          eliminatedList.push({ text: el.text || '', reason: el.reason || '' });
           const i = aliveIntents.findIndex(x =>
             (el.id != null && x.id === el.id) || x.text === el.text);
           if (i >= 0) aliveIntents.splice(i, 1);
@@ -398,6 +409,17 @@ export function createNarrator(opts = {}) {
           bumpStage('验证');
           src.state = '执行中'; src.doing = '已拿到目标结论，正在核对支撑证据';
           headline = `目标达成：${goalText}`; progress(); force = true;
+        }
+        // 新关键突破强制发帧（表情+红光中间显示），不被去重吞
+        const kpNow = deriveKeypoints({ facts,
+          eliminated: eliminatedList,
+          goal: goalText ? { text: goalText } : null, stageIdx });
+        const bk = kpNow.breakthrough
+          ? `${kpNow.breakthrough.title}|${kpNow.breakthrough.text}` : '';
+        if (bk && bk !== lastBreakthroughKey) {
+          lastBreakthroughKey = bk; force = true;
+          headline = headline && !headline.includes(kpNow.headline)
+            ? `${kpNow.headline}；${headline}` : kpNow.headline;
         }
         if (!headline) return null;
         break;

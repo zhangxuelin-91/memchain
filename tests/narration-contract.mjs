@@ -161,8 +161,12 @@ assert.match(panel, /narrationSignature\(prev\.events\) === narrationSignature\(
 assert.match(panel, /历史播报/, '历史时间线可回看');
 assert.ok(!/\balert\s*\(/.test(panel + chat + console_), '无原生 alert');
 const narrCss = css.slice(css.indexOf('.narr-panel'));
-assert.ok(!/#[0-9a-f]{3,8}\b/i.test(narrCss.replace(/rgba\([^)]*\)/g, '')),
-  '播报样式黑白：无彩色 hex');
+// 2026-12-28 Avery 指定：突破红色外发光为黑白 UI 唯一例外
+assert.ok(!/#[0-9a-f]{3,8}\b/i.test(narrCss
+  .replace(/rgba\([^)]*\)/g, '').replace(/#e02424/g, '')),
+  '播报样式黑白：除突破红光外无彩色 hex');
+assert.match(narrCss, /\.narr-bt-text\{[^}]*text-shadow/,
+  '突破红色外发光存在');
 assert.match(server, /createNarrator/, 'sidecar 本地叙述引擎');
 assert.match(server, /kind: 'board'/, '黑板增量事件喂叙述引擎');
 

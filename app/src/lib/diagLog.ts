@@ -1,0 +1,332 @@
+// 一键诊断日志（Avery 2026-12-28）：测试完把单个日志文件
+// 发回来优化，所以日志必须「拿来就能分析」——顶部 summary
+// 先给结论数（墙钟/路数/token/工具耗时/错误/剪枝/判无解/
+// 停滞/重复），下面是统一时间线 + 原始分段（轨迹/黑板/
+// 路数/协同/错误），全程脱敏密钥，单文件 JSON 导出。
+// 纯函数拼装（可单测），不调用模型、不联网。
+
+import type { BoardSnapshot } from './api';
+import type { LaneRateSnapshot } from './laneRate';
+import type { Health, Message, MemoryNode, TeamEvent } from './types';
+
+export const DIAG_SCHEMA = 'memchain-diag/1';
+const MAX_EVENTS = 5000;
+const MAX_TEXT = 2000;
+
+// ---------- 脱敏 ----------
+// 密钥永不进日志：字段名命中敏感词整值打码；文本里
+// sk-/Bearer/Authorization/flag 全文等形态就地打码。
+const SECRET_KEY_RE =
+  /(api[-_]?key|secret|token|password|passwd|authorization|credential|private[-_]?key|sealed|grant|auth[-_]?code|验证码|授权码|密钥|密码)/i;
+
+export function redactText(raw: string): string {
+  return String(raw ?? '')
+    .replace(/\b(sk-[A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{8,}|github_pat_[A-Za-z0-9_]{8,}|xox[baprs]-[A-Za-z0-9-]{8,}|AKIA[A-Z0-9]{12,})/g,
+      '«密钥已脱敏»')
+    .replace(/(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi, '$1«已脱敏»')
+    .replace(/((?:api[-_]?key|secret|token|password|passwd|authorization)\s*[:=]\s*)[^\s,;"']+/gi,
+      '$1«已脱敏»')
+    // flag 只留形态不留全文（与 WP 导出同口径）
+    .replace(/\b([A-Za-z][A-Za-z0-9_]{1,30})\{[^{}]{4,200}\}/g,
+      (m, p: string) => (/flag|ctf/i.test(p) ? `${p}{«已脱敏»}` : m))
+    // 邮箱只留域名，够判断发信通道、不暴露账号
+    .replace(/([A-Za-z0-9._%+-]{2})[A-Za-z0-9._%+-]*(@[A-Za-z0-9.-]+)/g,
+      '$1***$2');
+}
+
+export function redactValue(v: unknown, key = '', depth = 0): unknown {
+  if (SECRET_KEY_RE.test(key)) return '«已脱敏»';
+  if (typeof v === 'string') return redactText(v);
+  if (v == null || typeof v !== 'object') return v;
+  if (depth > 6) return '«过深已截断»';
+  if (Array.isArray(v)) {
+    return v.slice(0, 500).map((x) => redactValue(x, '', depth + 1));
+  }
+  const out: Record<string, unknown> = {};
+  for (const [k, val] of Object.entries(v as Record<string, unknown>)) {
+    out[k] = redactValue(val, k, depth + 1);
+  }
+  return out;
+}
+
+const clip = (s: string, n = MAX_TEXT): string => {
+  const t = redactText(s);
+  return t.length > n ? `${t.slice(0, n)}…«截断 ${t.length - n} 字»` : t;
+};
+
+// ---------- 本机错误环形缓冲 ----------
+// 前端未捕获错误/拒绝进环（上限 200 条），导出时带上；
+// 没装捕获时导出仍靠轨迹/协同事件，不假装全。
+export interface DiagError { at: number; kind: string; text: string }
+const errorRing: DiagError[] = [];
+export function recordDiagError(kind: string, text: string): void {
+  errorRing.push({ at: Date.now(), kind, text: clip(text, 1000) });
+  if (errorRing.length > 200) errorRing.splice(0, errorRing.length - 200);
+}
+export function diagErrors(): DiagError[] { return [...errorRing]; }
+let captureInstalled = false;
+export function installDiagCapture(): void {
+  if (captureInstalled || typeof window === 'undefined') return;
+  captureInstalled = true;
+  window.addEventListener('error', (e) => {
+    recordDiagError('window-error',
+      `${e.message || '未知错误'}${e.filename ? ` @${e.filename}:${e.lineno}` : ''}`);
+  });
+  window.addEventListener('unhandledrejection', (e) => {
+    const r = e.reason as { message?: string } | undefined;
+    recordDiagError('unhandled-rejection', r?.message ?? String(e.reason));
+  });
+}
+
+// ---------- 事件分类 ----------
+export type DiagEventKind =
+  | 'tool' | 'model' | 'prune' | 'no-solution' | 'error'
+  | 'board' | 'team' | 'narration' | 'other';
+
+export function classifyTraceEvent(kind: string, text: string): DiagEventKind {
+  const k = kind.toLowerCase();
+  const t = text;
+  if (/剪枝|长尾放弃|prune/i.test(t)) return 'prune';
+  if (/无解|没有解|判无解|未突破/.test(t)) return 'no-solution';
+  if (k.includes('error') || /出错|失败|超时|error|failed|timeout/i.test(t)) {
+    return 'error';
+  }
+  if (k.includes('tool') || /工具|run_command|recon|执行命令/.test(t)) {
+    return 'tool';
+  }
+  if (k.includes('board') || k.includes('fact') || k.includes('intent')) {
+    return 'board';
+  }
+  if (k.includes('narrat') || k.includes('播报')) return 'narration';
+  if (k.includes('model') || k.includes('lane') || /模型|商讨|推理/.test(t)) {
+    return 'model';
+  }
+  return 'other';
+}
+
+/** 从轨迹文本抽工具耗时（「工具 46s」「耗时 1.2s」「1234ms」） */
+export function toolMsFromText(text: string): number | null {
+  const ms = text.match(/(\d+(?:\.\d+)?)\s*ms\b/i);
+  if (ms) return Math.round(Number(ms[1]));
+  const s = text.match(/(?:工具|耗时|用时|took|elapsed)[^\d]{0,6}(\d+(?:\.\d+)?)\s*s\b/i);
+  if (s) return Math.round(Number(s[1]) * 1000);
+  return null;
+}
+
+export interface DiagTimelineEvent {
+  at: number; /** 距上一事件毫秒（停滞分析用） */
+  gapMs: number; kind: DiagEventKind; source: string; text: string;
+  toolMs?: number;
+}
+
+export interface DiagInput {
+  exportedAt?: number;
+  version?: string;
+  health?: Health | null;
+  sessionId?: string | null;
+  sessionTitle?: string;
+  messages?: Message[];
+  nodes?: MemoryNode[];
+  board?: BoardSnapshot | null;
+  lanes?: LaneRateSnapshot | null;
+  teamEvents?: TeamEvent[];
+  teamRole?: string | null;
+  errors?: DiagError[];
+  /** 协同事件没拉到的原因（明说，不假装没有） */
+  teamNote?: string;
+}
+
+export interface DiagLog {
+  schema: string;
+  exportedAt: string;
+  summary: Record<string, unknown>;
+  timeline: DiagTimelineEvent[];
+  board: unknown;
+  lanes: unknown;
+  team: { role: string | null; note?: string; events: unknown[] };
+  errors: DiagError[];
+  messages: unknown[];
+  nodes: { count: number; byKind: Record<string, number> };
+}
+
+export function diagFilename(now = new Date()): string {
+  const p = (n: number) => String(n).padStart(2, '0');
+  return `memchain-diag-${now.getFullYear()}${p(now.getMonth() + 1)}`
+    + `${p(now.getDate())}-${p(now.getHours())}${p(now.getMinutes())}`
+    + `${p(now.getSeconds())}.json`;
+}
+
+export function buildDiagLog(input: DiagInput): DiagLog {
+  const exportedAt = input.exportedAt ?? Date.now();
+  const messages = input.messages ?? [];
+  const timeline: DiagTimelineEvent[] = [];
+
+  // 轨迹事件（解题过程主线）
+  let traceStart: number | null = null;
+  let traceEnd: number | null = null;
+  for (const m of messages) {
+    if (!m.trace) continue;
+    traceStart = traceStart == null
+      ? m.trace.startedAt : Math.min(traceStart, m.trace.startedAt);
+    const end = m.trace.endedAt
+      ?? m.trace.events[m.trace.events.length - 1]?.at;
+    if (end) traceEnd = traceEnd == null ? end : Math.max(traceEnd, end);
+    for (const e of m.trace.events) {
+      const kind = classifyTraceEvent(e.kind, e.text);
+      const toolMs = kind === 'tool' ? toolMsFromText(e.text) : null;
+      timeline.push({
+        at: e.at, gapMs: 0, kind, source: `trace:${e.kind}`,
+        text: clip(e.text), ...(toolMs != null ? { toolMs } : {}),
+      });
+    }
+  }
+  // 协同事件（申请/授权/拒绝/撤销/踢人/接管全进时间线）
+  for (const e of input.teamEvents ?? []) {
+    const payload = e.payload && typeof e.payload === 'object'
+      ? Object.entries(e.payload as Record<string, unknown>)
+        .filter(([k]) => !SECRET_KEY_RE.test(k))
+        .slice(0, 8)
+        .map(([k, v]) => `${k}=${typeof v === 'string' ? v.slice(0, 80) : JSON.stringify(v)?.slice(0, 80)}`)
+        .join(' ')
+      : '';
+    timeline.push({
+      at: e.at ?? exportedAt, gapMs: 0, kind: 'team',
+      source: `team:${e.type}`,
+      text: clip(`${e.memberId ?? ''} ${payload}`.trim()),
+    });
+  }
+  for (const err of input.errors ?? []) {
+    timeline.push({
+      at: err.at, gapMs: 0, kind: 'error',
+      source: `frontend:${err.kind}`, text: clip(err.text),
+    });
+  }
+  timeline.sort((a, b) => a.at - b.at);
+  for (let i = 1; i < timeline.length; i++) {
+    timeline[i].gapMs = Math.max(0, timeline[i].at - timeline[i - 1].at);
+  }
+  const truncated = timeline.length > MAX_EVENTS;
+  const kept = truncated ? timeline.slice(-MAX_EVENTS) : timeline;
+
+  // ---- summary：拿来先看这段，定位慢/笨/错在哪 ----
+  const byKind: Record<string, number> = {};
+  for (const e of kept) byKind[e.kind] = (byKind[e.kind] ?? 0) + 1;
+  const toolEvents = kept.filter((e) => e.kind === 'tool');
+  const slowestTools = [...toolEvents]
+    .filter((e) => e.toolMs != null)
+    .sort((a, b) => (b.toolMs ?? 0) - (a.toolMs ?? 0))
+    .slice(0, 10)
+    .map((e) => ({ toolMs: e.toolMs, text: e.text.slice(0, 200) }));
+  const stalls = [...kept].sort((a, b) => b.gapMs - a.gapMs).slice(0, 10)
+    .filter((e) => e.gapMs > 0)
+    .map((e) => ({ gapMs: e.gapMs, before: e.text.slice(0, 200), kind: e.kind }));
+  // 重复事件（同文案多次出现 = 重复试/刷屏信号）
+  const textCount = new Map<string, number>();
+  for (const e of kept) {
+    const k = e.text.slice(0, 120);
+    textCount.set(k, (textCount.get(k) ?? 0) + 1);
+  }
+  const repeated = [...textCount.entries()]
+    .filter(([, c]) => c >= 3).sort((a, b) => b[1] - a[1]).slice(0, 10)
+    .map(([text, count]) => ({ count, text }));
+  const usage = messages.filter((m) => m.usage);
+  const board = input.board ?? null;
+  const lanes = input.lanes ?? null;
+  const teamByType: Record<string, number> = {};
+  for (const e of input.teamEvents ?? []) {
+    teamByType[e.type] = (teamByType[e.type] ?? 0) + 1;
+  }
+  const nodeByKind: Record<string, number> = {};
+  for (const n of input.nodes ?? []) {
+    nodeByKind[n.kind] = (nodeByKind[n.kind] ?? 0) + 1;
+  }
+
+  const summary: Record<string, unknown> = {
+    version: input.version ?? input.health?.version ?? '未知',
+    shellVersion: input.health?.shellVersion ?? null,
+    core: input.health?.core ?? null,
+    sessionId: input.sessionId ?? null,
+    sessionTitle: clip(input.sessionTitle ?? '', 200),
+    wallMs: traceStart != null && traceEnd != null
+      ? traceEnd - traceStart : null,
+    messages: messages.length,
+    timelineEvents: kept.length,
+    timelineTruncated: truncated,
+    eventsByKind: byKind,
+    toolCalls: toolEvents.length,
+    toolMsKnown: toolEvents.reduce((a, e) => a + (e.toolMs ?? 0), 0),
+    slowestTools,
+    stalls,
+    repeated,
+    pruneEvents: byKind.prune ?? 0,
+    noSolutionEvents: byKind['no-solution'] ?? 0,
+    errorEvents: byKind.error ?? 0,
+    tokens: {
+      prompt: usage.reduce((a, m) => a + (m.usage?.prompt ?? 0), 0),
+      reply: usage.reduce((a, m) => a + (m.usage?.reply ?? 0), 0),
+      total: usage.reduce((a, m) => a + (m.usage?.total ?? 0), 0),
+      estimatedRows: usage.filter((m) => m.usage?.estimated).length,
+    },
+    lanes: lanes ? {
+      count: lanes.lanes.length,
+      totalTokens: lanes.totalTokens,
+      aggRate5s: Math.round(lanes.aggRate5s),
+      elapsedSecs: Math.round(lanes.elapsedSecs),
+      rows: lanes.lanes.map((l) => ({
+        lane: l.lane, model: l.model, tokens: l.tokens,
+        reasoningTokens: l.reasoningTokens,
+        toolSecs: Math.round(l.toolSecs), modelSecs: Math.round(l.modelSecs),
+        elapsedSecs: Math.round(l.elapsedSecs),
+        done: l.done, failed: l.failed, phase: l.phase,
+        estimated: l.estimated,
+      })),
+    } : null,
+    board: board ? {
+      seq: board.seq,
+      facts: board.facts.length,
+      factsRefuted: board.facts.filter((f) => f.refuted).length,
+      intents: board.intents.length,
+      intentsDone: board.intents.filter((i) => i.done).length,
+      intentsEliminated: board.intents.filter((i) => i.eliminated).length,
+      hints: board.hints.length,
+      rejected: board.rejected.length,
+      goal: board.goal ? clip(board.goal.text, 300) : null,
+    } : null,
+    team: { role: input.teamRole ?? null, eventsByType: teamByType },
+    errors: (input.errors ?? []).length,
+    redacted: '密钥/token/密码/flag全文/邮箱账号已脱敏',
+  };
+
+  return {
+    schema: DIAG_SCHEMA,
+    exportedAt: new Date(exportedAt).toISOString(),
+    summary,
+    timeline: kept,
+    board: redactValue(board),
+    lanes: redactValue(lanes),
+    team: {
+      role: input.teamRole ?? null,
+      ...(input.teamNote ? { note: input.teamNote } : {}),
+      events: (input.teamEvents ?? []).slice(-1000).map((e) => ({
+        seq: e.seq, type: e.type, memberId: e.memberId ?? null,
+        at: e.at ?? null, payload: redactValue(e.payload ?? null),
+      })),
+    },
+    errors: input.errors ?? [],
+    messages: messages.map((m) => ({
+      role: m.role, created: m.created ?? null,
+      text: clip(m.text, 4000),
+      usage: m.usage ?? null,
+      trace: m.trace ? {
+        startedAt: m.trace.startedAt, endedAt: m.trace.endedAt ?? null,
+        wallMs: (m.trace.endedAt ?? m.trace.startedAt) - m.trace.startedAt,
+        events: m.trace.events.length,
+      } : null,
+    })),
+    nodes: { count: (input.nodes ?? []).length, byKind: nodeByKind },
+  };
+}
+
+export function renderDiagLog(input: DiagInput): string {
+  return JSON.stringify(buildDiagLog(input), null, 1);
+}

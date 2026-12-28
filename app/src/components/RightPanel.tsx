@@ -43,6 +43,8 @@ export interface RightPanelProps {
   board?: BoardSnapshot | null;
   onExportWriteup?: (filename: string, markdown: string) =>
     Promise<string | null>;
+  /** 一键导出诊断日志（单文件 JSON，脱敏） */
+  onExportDiag?: () => void;
   onNotice?: (text: string) => void;
 }
 
@@ -144,6 +146,11 @@ export default function RightPanel(p: RightPanelProps) {
               title="基于黑板事实/意图/轨迹自动生成 WP（writeup），随生成实时更新，可编辑导出"
               onClick={() => setWpOpen((v) => !v)}
             >{IconDoc} WP</button>
+            <button
+              type="button" className="chip-btn"
+              title="一键导出诊断日志：轨迹/黑板/工具耗时/路数token/剪枝判无解/协同/错误，单文件已脱敏，测试完发回优化"
+              onClick={() => p.onExportDiag?.()}
+            >诊断日志</button>
           </h3>
           {wpOpen && (
             <WriteupPanel

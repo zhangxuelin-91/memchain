@@ -260,3 +260,20 @@ html[data-theme="dark"] .track .l3{background:repeating-linear-gradient(45deg,#3
 .narr-tl-item{display:flex;gap:7px;line-height:1.55;word-break:break-word}
 .narr-tl-t{flex:none;color:var(--muted);font-variant-numeric:tabular-nums;min-width:34px}
 .narr-tl-stage{flex:none;border:1px solid var(--border,rgba(128,128,128,.3));border-radius:999px;padding:0 7px;height:fit-content}
+/* 关键点三层（2026-12-28）：外层子目标/关键点，中间突破
+   表情+红色外发光（Avery 指定色，黑白 UI 唯一例外），
+   内层思考折叠。 */
+.narr-subgoals{display:flex;align-items:center;gap:4px;flex-wrap:wrap;margin-bottom:6px}
+.narr-subgoal{padding:1px 8px;border:1px solid var(--border,rgba(128,128,128,.3));border-radius:999px;color:var(--muted)}
+.narr-subgoal.done{color:var(--text);font-weight:600}
+.narr-subgoal.active{background:var(--text);color:var(--panel);border-color:var(--text);font-weight:600}
+.narr-breakthrough{display:flex;align-items:center;justify-content:center;gap:8px;flex-wrap:wrap;text-align:center;margin:8px 0;padding:10px 12px;border-radius:10px}
+.narr-bt-emoji{font-size:26px;line-height:1;animation:narrBtPop .6s ease}
+.narr-bt-text{color:#e02424;font-weight:700;font-size:14.5px;text-shadow:0 0 6px rgba(255,40,40,.75),0 0 16px rgba(255,40,40,.55),0 0 32px rgba(255,40,40,.35)}
+.narr-bt-ev{color:var(--muted);font-size:12px}
+@keyframes narrBtPop{0%{transform:scale(.4)}60%{transform:scale(1.25)}100%{transform:scale(1)}}
+.narr-kp-headline{text-align:center;color:var(--muted);margin:6px 0}
+.narr-keypoints{display:flex;flex-direction:column;gap:3px;margin-bottom:6px}
+.narr-keypoint{display:flex;gap:7px;align-items:baseline;flex-wrap:wrap}
+.narr-keypoint.lv-breakthrough,.narr-keypoint.lv-goal{font-weight:600}
+.narr-think{margin-top:6px}

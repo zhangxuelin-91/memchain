@@ -6,6 +6,7 @@
 // 人注入待吸收、fact 只追加带证据、全轨迹可复盘。
 import { triageTask, scanFlags, verifyGoalTriple, labelMemoryHint, longReasoningWarning } from './strategy.mjs';
 import { scoreMemoryHint, rankHypotheses, hypothesisScore, factGraph, verificationCouncil } from './pipeline.mjs';
+import { isRacingPair } from './keypoints.mjs';
 import { detectNoSolutionClaim, assessNoSolutionEvidence, pivotIntents, reconProfile, tournamentIntents, observerHints, summarizeToolOutput } from './solution-gate.mjs';
 export { detectNoSolutionClaim, assessNoSolutionEvidence, pivotIntents, reconProfile, tournamentIntents, observerHints, summarizeToolOutput };
 export { triageTask, scanFlags, verifyGoalTriple, labelMemoryHint };
@@ -43,7 +44,7 @@ export function bootstrapPrompt(task, hints = []) {
   // 稳定前缀在前（方法论+协议各路各轮不变，缓存友好），
   // 任务拼尾部；职责只分诊/拆意图/纠偏（简单题一步可达
   // 才直解 GOAL，难度路由单路时不另开多路）。
-  return `${METHODOLOGY}${BOARD_PROTOCOL}\n你是超级智能体首路（bootstrap/Planner）：职责边界：你只做分诊/拆意图/纠偏，不完整解题、不长推理（防跑偏靠黑板护栏不靠主路全量思考）；先快速分诊，前几行就把已确认的关键事实逐行写 FACT 入板（其余路等你的首批事实入板后并行，别憋到最后才写），一步可达目标才直解写 GOAL，否则逐行写 INTENT[F编号]: 意图[成本:低/中/高]交给各路执行（必须引用你刚写的事实，实在无事实可引才引用 F0 题面；分诊已入板，先验最便宜的假设）。${hintText}\n\n${task}`;
+  return `${METHODOLOGY}${BOARD_PROTOCOL}\n你是超级智能体首路（bootstrap/Planner）：职责边界：你只做分诊/拆意图/纠偏，不完整解题、不长推理（防跑偏靠黑板护栏不靠主路全量思考）；先快速分诊，前几行就把已确认的关键事实逐行写 FACT 入板（其余路等你的首批事实入板后并行，别憋到最后才写），一步可达目标才直解写 GOAL，否则先逐行写至少 3 条 HYPOTHESIS[强/中/弱]: 假设（每条带证伪条件），再逐行写 INTENT[F编号]: 意图[成本:低/中/高]交给各路执行（必须引用你刚写的事实，实在无事实可引才引用 F0 题面；分诊已入板，先验最便宜的假设；路数多于路线时同一关键点可派异构方法竞速，意图标[竞速:方法]，先命中先停，不必互不重叠切分）。${hintText}\n\n${task}`;
 }
 export function reasonPrompt(task, boardRender, hints = []) {
   const hintText = hints.length ? `\n人注入 Hint（本轮必须吸收）：\n${hints.join('\n')}` : '';
@@ -209,9 +210,13 @@ export function makeSuperBoard(task, onChange = null) {
     if (!t) return null;
     // 数字不同不算近重复（方向1 vs 方向10 是不同意图）
     const nums = x => (x.match(/\d+/g) || []).join(',');
-    const nearDup = x => normKey(x.text) === normKey(t)
+    // 竞速放行：同一关键点异构方法[竞速:方法]不算重复
+    // （文献小队竞速），同方法近重复仍拦；已淘汰同方法
+    // 不复活，换方法竞速同一关键点可再试
+    const nearDup = x => !isRacingPair(x.text, t)
+      && (normKey(x.text) === normKey(t)
       || (t.length >= 8 && nums(x.text) === nums(t)
-        && intentSimilarity(x.text, t) >= 0.82);
+        && intentSimilarity(x.text, t) >= 0.82));
     const dup = intents.find(x => !x.eliminated && nearDup(x));
     if (dup) {
       stats.dupIntentBlocked++;

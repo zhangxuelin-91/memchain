@@ -211,7 +211,8 @@ impl Blackboard {
     /// 先入板、三条互斥路线按成本排序可证伪。
     pub fn seed_recon_tournament(&mut self, task: &str) {
         if self.facts.iter().any(|f| f.source == "recon") { return; }
-        let recon = crate::solution_gate::recon_profile(task, &[]);
+        let atts = crate::solution_gate::extract_attachments(task);
+        let recon = crate::solution_gate::recon_profile(task, &atts);
         let rfid = self.add_fact_evidence(&recon.text, "recon",
             Some("题面确定性侦察画像（类别信号/约束/路由）"));
         // 锦标赛只给解题类（有类别信号/flag 目标）：通用
@@ -224,9 +225,42 @@ impl Blackboard {
             }
         }
     }
+    /// G3：假设活清单驱动派活——取下一条未验假设生成探针
+    /// 意图（接 guard next_hypothesis，不再只是终局摆设）。
+    pub fn add_next_hypothesis_intent(&mut self) -> bool {
+        let ledger = crate::guard::FailureLedger::default();
+        let Some(h) = ledger.next_hypothesis(&self.hypotheses) else {
+            return false;
+        };
+        let text = format!(
+            "验证假设 H{}：{}（最小探针区分成败，证伪即淘汰换下一条）[成本:低][方法:假设探针]",
+            h.id, h.text);
+        let refs = vec![self.facts.iter().rev()
+            .find(|f| f.id != 0 && f.evidence.is_some())
+            .map(|f| f.id).unwrap_or(0)];
+        self.add_intent(&text, refs, "hypothesis").is_some()
+    }
+    /// G4：流式逐行上板（与 JS ingestLine 同口径），一路跑
+    /// 到哪事实到哪，其余路下一轮可见，不等整路跑完。
+    pub fn ingest_line(&mut self, line: &str, source: &str) -> (usize, usize) {
+        self.ingest(line, source)
+    }
+    /// G5：思路失败入账——一路跑完零新带证据事实即记思路
+    /// 失败（非调用失败），同意图 2 次淘汰换假设。
+    pub fn note_idea_failure(&mut self, id: usize, worker: &str,
+        new_evidenced_facts: usize) -> bool {
+        if new_evidenced_facts > 0 { return false; }
+        self.log(worker, "idea-failed",
+            format!("I{id} 跑完零新带证据事实，思路失败入账"));
+        self.fail_intent(id, worker)
+    }
+    pub fn unverified_hypotheses(&self) -> usize {
+        crate::guard::unverified(&self.hypotheses).len()
+    }
     /// 零突破换思路扩路：补四条互斥换思路意图，回新增数。
     pub fn add_pivot_intents(&mut self) -> usize {
         let before = self.intents.len();
+        self.add_next_hypothesis_intent();
         for (text, refs) in crate::solution_gate::pivot_intents(&self.facts) {
             self.add_intent(&text, refs, "pivot");
         }
@@ -438,7 +472,27 @@ impl Blackboard {
             if !cur.is_empty() { out.push(cur); }
             out
         }
+        // G2 竞速：同假设异方法（[方法:X] 标签不同）不算重复，
+        // 多路异构竞速同一关键点；同假设同方法仍拦截。
+        fn method_tag(x: &str) -> Option<String> {
+            // 双标签口径：[方法:X]（iter10）与 [竞速:X]（关键点竞速）
+            for tag in ["[方法:", "[竞速:", "[竞速："] {
+                if let Some(i) = x.find(tag) {
+                    let s = i + tag.len();
+                    if let Some(e) = x[s..].find(']') {
+                        let v = x[s..s + e].trim().to_string();
+                        if !v.is_empty() { return Some(v); }
+                    }
+                }
+            }
+            None
+        }
+        let race_diff_method = |a: &str, b: &str| match (method_tag(a), method_tag(b)) {
+            (Some(x), Some(y)) => x != y,
+            _ => false,
+        };
         if let Some(i) = self.intents.iter().find(|i| i.eliminated.is_none()
+            && !race_diff_method(&i.text, &t)
             && (norm_key(&i.text) == norm_key(&t)
                 || (t.chars().count() >= 8
                     && nums(&i.text) == nums(&t)
@@ -914,7 +968,11 @@ impl Blackboard {
         let fold = self.facts.len() > 12;
         let mut folded = 0usize;
         for f in &self.facts {
-            let pinned = f.id <= 1 || f.evidence.is_some()
+            // G7 关键行钉住：带数值/路径/端口的事实不折叠
+            let key_line = f.text.chars().any(|c| c.is_ascii_digit())
+                && (f.text.contains('/') || f.text.contains(':')
+                    || f.text.contains('='));
+            let pinned = f.id <= 1 || f.evidence.is_some() || key_line
                 || f.id + 6 >= self.facts.len();
             if fold && !pinned { folded += 1; continue; }
             let mark = if self.refuted.contains(&f.id) {
@@ -1170,7 +1228,7 @@ pub fn bootstrap_prompt(task: &str, lanes: usize) -> String {
     // 静态协议前置（round5 前缀缓存）：METHODOLOGY+协议在
     // 最前，动态任务在尾，各路/各轮共享同一前缀
     format!(
-        "【bootstrap限轮:3】{METHODOLOGY}{BOARD_PROTOCOL}\n你是主智能体（Planner，只规划不解题；你独跑期间其余路全空等，工具最多 3 轮探针、不深挖不写文件）：职责边界只做分诊/拆意图/纠偏，不完整解题、不长推理（防跑偏靠黑板护栏不靠主路全量思考）、不要调用工具。先用至多 3 行 FACT: 写分诊定性（任务类型/关键约束/风险点，证据：题面）；再逐行写 INTENT[F编号]: 子任务[成本:低/中/高]，恰好 {lanes} 个（共 {lanes} 位智能体并行执行，你自己也领一份），互不重叠、能独立并行、避免多人改同一文件，引用你刚写的事实（实在无事实可引才引用 F0 题面；分诊已入板，先验最便宜假设）。只有任务小到一句话可答完时才先写带实测证据的 FACT 再写 GOAL[F编号]: 答案（GOAL[F0] 无支撑不算达成）。产出越短越好。\n任务：{task}"
+        "【bootstrap限轮:3】{METHODOLOGY}{BOARD_PROTOCOL}\n你是主智能体（Planner，只规划不解题；侦察画像已确定性入板、其余路并行侦察不等你跑完，不带工具、不深挖不写文件）：职责边界只做分诊/拆意图/纠偏，不完整解题、不长推理。先用至多 3 行 FACT: 写分诊定性（证据：题面/侦察画像）；再写至少 3 行 HYPOTHESIS[强/中/弱]: 假设+证伪条件（假设锦标赛，站出题人角度巧路优先）；再逐行写 INTENT[F编号]: 子任务[成本:低/中/高][方法:打法名]，恰好 {lanes} 个（你自己也领一份）：关键假设允许多路异方法竞速（[方法:打法名]/[竞速:方法] 标签须不同，先命中先停），可切分侦察才分工，引用你刚写的事实（无事实才引 F0；先验最便宜假设）。只有任务小到一句话可答完时才先写带实测证据的 FACT 再写 GOAL[F编号]: 答案（GOAL[F0] 无支撑不算达成）。产出越短越好。\n任务：{task}"
     )
 }
 /// reason 读全图提示（Planner 动态重规划）：判目标/提新 intent。
@@ -1315,6 +1373,12 @@ impl SharedBlackboard {
     }
     pub fn claimed_agents(&self, now_ms: u64, lease_ms: u64) -> Vec<String> {
         self.lock().claimed_agents(now_ms, lease_ms)
+    }
+    pub fn ingest_line(&self, line: &str, source: &str) -> (usize, usize) {
+        self.lock().ingest_line(line, source)
+    }
+    pub fn unverified_hypotheses(&self) -> usize {
+        self.lock().unverified_hypotheses()
     }
     pub fn fact_count(&self) -> usize {
         self.lock().facts.len()
@@ -1556,6 +1620,37 @@ mod tests {
         assert!(bootstrap_prompt("t", 3).contains("【bootstrap限轮:3】"));
     }
 
+    #[test]
+    fn iter10_race_hypothesis_stream_idea_failure() {
+        let mut b = Blackboard::new("CTF flag 附件 chall.elf");
+        b.seed_recon_tournament("CTF flag 附件 chall.elf");
+        assert!(b.facts.iter().any(|x| x.source == "recon"
+            && x.text.contains("reverse")), "扩展名定型");
+        // G2 同假设异方法竞速不拦，同方法拦
+        let base = b.intents.len();
+        b.ingest("INTENT[F1]: 定位校验函数关键常量并验证[方法:静态逆向]", "a");
+        b.ingest("INTENT[F1]: 定位校验函数关键常量并验证[方法:动态调试]", "b");
+        assert_eq!(b.intents.len(), base + 2, "异方法竞速放行");
+        b.ingest("INTENT[F1]: 定位校验函数关键常量并验证[方法:静态逆向]", "c");
+        assert_eq!(b.intents.len(), base + 2, "同方法重复拦截");
+        // G3 假设活清单派活
+        b.ingest("HYPOTHESIS[中]: 常量表是异或密钥", "a");
+        assert_eq!(b.unverified_hypotheses(), 1);
+        assert!(b.add_next_hypothesis_intent());
+        // G4 流式逐行上板
+        let (nf, _) = b.ingest_line(
+            "FACT: 入口偏移 0x1234 | 证据：objdump 输出 0x1234", "a");
+        assert_eq!(nf, 1);
+        // G5 思路失败入账，2 次淘汰
+        let id = b.intents.len() - 1;
+        assert!(!b.note_idea_failure(id, "a", 0));
+        assert!(b.note_idea_failure(id, "a", 0));
+        assert!(b.intents[id].eliminated.is_some());
+        // bootstrap 竞速+假设口径，无矛盾句
+        let p = bootstrap_prompt("t", 3);
+        assert!(p.contains("竞速") && p.contains("HYPOTHESIS"));
+        assert!(!p.contains("互不重叠"));
+    }
     #[test]
     fn summary_prompt_keeps_fact_lines_not_full_text() {
         let steps = vec![("副智能体 2".to_string(),

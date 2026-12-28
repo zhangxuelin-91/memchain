@@ -1,12 +1,12 @@
 {
-  "version": "0.6.9",
-  "packageUrl": "package-0.6.9.json",
-  "sha256": "9bae9f5f059951fe46fa4c9a35b8d0e8972a1357c4ae726d4bcc956725c732ec",
-  "notes": "进房申请队友全部模型组超级智能体",
+  "version": "0.7.0",
+  "packageUrl": "package-0.7.0.json",
+  "sha256": "b1c134c2d5f520b1a9677bd1c6209006cc7ca76954a4a0f9ab9651af5b0cbb26",
+  "notes": "0.7.0：诊断日志+关键点进度+CTF迭代10代",
   "installer": {
-    "version": "0.6.9",
-    "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.6.9/MemChain_0.6.9_x64-setup.exe",
-    "notes": "0.6.9 进房全模型，请装此版",
-    "sha256": "0ca867fc0f8472c488f4dace0d9cc3c187d79b534e5446f5e723c0bf438e07ad"
+    "version": "0.6.4",
+    "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.6.4/MemChain_0.6.4_x64-setup.exe",
+    "notes": "0.6.4 长推理续跑+周期纠偏，请装此版",
+    "sha256": "491ad90e0323a852bf9a0a16d841f0895c09bf5e97b586bf63226ff5b6d70e10"
   }
 }

@@ -496,6 +496,7 @@ fn run_publish(
     rels.push("sidecar/pipeline.mjs".to_string());
     rels.push("sidecar/vision.mjs".to_string());
     rels.push("sidecar/solution-gate.mjs".to_string());
+    rels.push("sidecar/keypoints.mjs".to_string());
 
     // 0.3.99 发布侧白名单校验：包里有 core 不放行的文件
     // （如 0.3.90 起 omni-doc-viewer 的 pdf.worker .mjs）
@@ -719,7 +720,7 @@ mod tests {
             // 全挂）；其余版本文件缺失跳过。
             std::fs::write(dir.join("sidecar/server.mjs"), SIDECAR_FIXTURE).unwrap();
             std::fs::write(dir.join("sidecar/super-board.mjs"), "// board").unwrap();
-            for f in ["strategy", "efficiency", "failover", "narration", "innovation", "pipeline", "vision", "solution-gate"] {
+            for f in ["strategy", "efficiency", "failover", "narration", "innovation", "pipeline", "vision", "solution-gate", "keypoints"] {
                 std::fs::write(dir.join(format!("sidecar/{f}.mjs")), "// x").unwrap();
             }
             if let Some(m) = local_manifest {
@@ -940,7 +941,7 @@ mod tests {
         let pkg: Value = serde_json::from_str(&pkg_text).unwrap();
         assert_eq!(pkg["version"], "0.3.35");
         let files = pkg["files"].as_object().unwrap();
-        assert_eq!(files.len(), 12);
+        assert_eq!(files.len(), 13);
         // base64("console.log(1)") 与逐文件 sha
         assert_eq!(
             files["frontend-dist/assets/app.js"]["content"],

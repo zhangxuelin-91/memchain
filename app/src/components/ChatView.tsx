@@ -15,6 +15,7 @@ import { extractDeliverMarkers } from '../lib/deliverFile';
 import { DeliverableCard } from './Deliverables';
 import LaneRateTable from './LaneRateTable';
 import NarrationPanel from './NarrationPanel';
+import { deriveNarration } from '../lib/narration';
 import { copyText, errText } from '../lib/ui';
 import { useTokRate } from '../lib/tokRate';
 import { speakText, stopSpeaking } from '../lib/tts';
@@ -715,22 +716,26 @@ function TracePanel({ trace, live }: {
   const secs = Math.max(0, Math.round(
     ((trace.endedAt ?? Date.now()) - trace.startedAt) / 1000));
   const toolCount = trace.events.filter((e) => e.kind === 'tool-start').length;
-  const last = trace.events[trace.events.length - 1];
-  const show = live || open;
+  // 三层口径：外层只显关键点进度（NarrationPanel 常显），
+  // 思考事件流折叠展开；标题行带最新关键点/突破
+  const snap = deriveNarration(trace.events);
+  const kpHead = snap?.breakthrough
+    ? `${snap.breakthrough.emoji} ${snap.breakthrough.title}：${snap.breakthrough.text}`
+    : snap?.kpHeadline || '';
+  const show = open;
   return (
     <div className={`trace-panel${live ? ' live' : ''}`}>
       <button type="button" className="trace-head"
         onClick={() => setOpen((o) => !o)}
-        title={show ? '收起流程' : '展开流程'}>
+        aria-expanded={show}
+        title={show ? '收起思考过程' : '展开思考过程'}>
         <span className="trace-dot" aria-hidden="true" />
         {live
-          ? `正在深度思索 ${secs} 秒${toolCount ? ` · 已调用工具 ${toolCount} 次` : ''}${last ? ` · ${last.text.slice(0, 60)}` : ''}`
-          : `思索 ${secs} 秒${toolCount ? ` · 工具 ${toolCount} 次` : ''} · ${show ? '收起' : '展开'}流程`}
+          ? `正在深度思索 ${secs} 秒${toolCount ? ` · 工具 ${toolCount} 次` : ''}${kpHead ? ` · ${kpHead.slice(0, 60)}` : ''} · ${show ? '▾ 收起思考' : '▸ 展开思考'}`
+          : `思索 ${secs} 秒${toolCount ? ` · 工具 ${toolCount} 次` : ''}${kpHead ? ` · ${kpHead.slice(0, 60)}` : ''} · ${show ? '▾ 收起思考' : '▸ 展开思考'}`}
       </button>
-      {show && (
-        <NarrationPanel events={trace.events} live={live}
-          startedAt={trace.startedAt} />
-      )}
+      <NarrationPanel events={trace.events} live={live}
+        startedAt={trace.startedAt} />
       {show && <LaneRateTable live={live} />}
       {show && (
         <div className="trace-events">

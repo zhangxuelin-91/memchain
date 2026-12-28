@@ -1586,6 +1586,12 @@ export default function App() {
         <div className="set-row"><div className="info"><b>记忆引擎</b>
           <p>{s.conn !== 'online' ? '未连接'
             : s.health?.core ? 'Rust 核心可用' : 'JS 引擎（Rust 核心未就绪时自动降级）'}</p></div></div>
+        <div className="set-row"><div className="info"><b>诊断日志</b>
+          <p>一键导出单文件 JSON（已脱敏密钥）：解题轨迹、黑板事实/意图、
+            工具耗时、模型路数与 token、剪枝/判无解、协同申请授权、错误。
+            测试完把这个文件发回来就能定位优化。</p></div>
+          <button type="button" className="btn-line"
+            onClick={() => void s.exportDiagLog()}>导出诊断日志</button></div>
         <UpdateRows />
       </>
     ),
@@ -1952,6 +1958,7 @@ export default function App() {
           sessionTitle={session?.title}
           board={s.activeId ? s.boards[s.activeId] ?? null : null}
           onExportWriteup={s.exportWriteup}
+          onExportDiag={() => void s.exportDiagLog()}
           onNotice={s.showNotice}
           nodes={nodes}
           messages={displayMessages}
@@ -2034,6 +2041,7 @@ export default function App() {
           board={s.activeId ? s.boards[s.activeId] ?? null : null}
           messages={displayMessages}
           onExportWriteup={s.exportWriteup}
+          onExportDiag={() => void s.exportDiagLog()}
           onBack={() => s.setConsoleOpen(false)}
           onSelectNode={s.selectNode}
           onSemanticEdit={s.semanticEdit}

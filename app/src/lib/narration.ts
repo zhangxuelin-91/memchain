@@ -6,7 +6,19 @@
 export interface NarrationLane {
   label: string; role: string; state: string; doing: string;
 }
+export interface NarrationKeypoint {
+  level: 'goal' | 'breakthrough' | 'progress';
+  score: number; emoji: string; title: string; text: string;
+  evidence?: string; source?: string; factId?: number | null;
+}
+export interface NarrationSubgoal {
+  name: string; state: 'done' | 'active' | 'todo';
+}
 export interface NarrationSnapshot {
+  keypoints?: NarrationKeypoint[];
+  breakthrough?: NarrationKeypoint | null;
+  subgoals?: NarrationSubgoal[];
+  progressPct?: number; kpHeadline?: string;
   stage: string; stageIdx: number; round: number; headline: string;
   lanes: NarrationLane[];
   facts: { text: string; evidence?: string | null; source?: string }[];
@@ -139,8 +151,22 @@ export function deriveNarration(
     + lanes.map((l) => `${l.role}（${clip(l.label, 26)}）${l.state}：${l.doing}`).join('；')
     + `。${facts.length ? `已确认 ${facts.length} 条事实，最新：${clip(facts[facts.length - 1].text, 60)}` : '还没有确认的事实'}。`
     + `下一步：${next}。${stuck ? `卡点：${stuck}。` : ''}${etaText}。`, 380);
+  const subgoalNames = ['侦察定型', '定位关键点', '原语验证',
+    '完整利用', '结论验证'];
+  const doneCount = Math.min(5, stageIdx + (facts.length ? 1 : 0));
   return {
     stage, stageIdx, round: 1, headline: '', lanes,
+    keypoints: facts.slice(-3).map((f) => ({
+      level: 'progress' as const, score: 50, emoji: '📌',
+      title: '实测进展', text: f.text })),
+    breakthrough: null,
+    subgoals: subgoalNames.map((name, i) => ({
+      name, state: i < doneCount ? 'done' as const
+        : i === doneCount ? 'active' as const : 'todo' as const })),
+    progressPct: Math.min(96, doneCount * 20),
+    kpHeadline: facts.length
+      ? `📌 最新进展：${clip(facts[facts.length - 1].text, 60)}`
+      : '尚未突破：先侦察定型，找第一个关键点',
     facts: facts.slice(-5), factCount: facts.length, intents: [],
     next, stuck, eta: { lo, hi, text: etaText }, goal: '',
     elapsedMs: 0, at: events[events.length - 1]?.at ?? 0, text,

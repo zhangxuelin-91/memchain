@@ -171,18 +171,56 @@ const CATEGORIES: &[(&str, &[&str], &str)] = &[
      "先识别编码/格式链，CyberChef 类工具逐层剥"),
 ];
 
+/// G1：从题面提取附件文件名（真附件清单，替代传空数组）。
+pub fn extract_attachments(task: &str) -> Vec<String> {
+    const EXTS: &[&str] = &["zip","tar","gz","7z","rar","elf","exe","dll","so",
+        "apk","py","sage","pcap","pcapng","png","jpg","jpeg","gif","wav","mp3",
+        "bin","dat","txt","json","npz","npy","pdf","docx","xlsx","mem","img"];
+    let mut out: Vec<String> = Vec::new();
+    for tok in task.split(|c: char| c.is_whitespace()
+        || "，。；：、()（）[]【】<>《》\"'`".contains(c)) {
+        let t = tok.trim_matches(|c| ".,;:!?".contains(c));
+        if let Some((name, ext)) = t.rsplit_once('.') {
+            if !name.is_empty() && EXTS.contains(&ext.to_ascii_lowercase().as_str())
+                && !out.iter().any(|x| x == t) {
+                out.push(t.to_string());
+            }
+        }
+    }
+    out
+}
+
+/// G1：附件扩展名定型优先于题面关键词（题面含 http 不再误判 web）。
+fn category_by_attachment(attachments: &[String]) -> Option<(&'static str,&'static str)> {
+    for a in attachments {
+        let low = a.to_ascii_lowercase();
+        let hit = if [".pcap",".pcapng",".mem",".img"].iter().any(|e| low.ends_with(e)) {
+            Some(("forensics","wireshark/binwalk/strings，先看流量与隐藏层"))
+        } else if [".elf",".exe",".dll",".so",".apk"].iter().any(|e| low.ends_with(e)) {
+            Some(("reverse","ghidra/radare2/checksec，先定位校验与保护位"))
+        } else if [".sage",".npz",".npy"].iter().any(|e| low.ends_with(e)) {
+            Some(("crypto","sage/z3/pycryptodome，先查参数弱点"))
+        } else if [".png",".jpg",".jpeg",".gif",".wav",".mp3"].iter().any(|e| low.ends_with(e)) {
+            Some(("forensics","exiftool/binwalk/strings，先查隐写与元数据"))
+        } else { None };
+        if hit.is_some() { return hit; }
+    }
+    None
+}
+
 /// 侦察画像先行：类别/难度/路由/工具链/子目标确定性定型。
 pub fn recon_profile(task: &str, attachments: &[String]) -> ReconProfile {
     let low = task.to_ascii_lowercase();
     let hits: Vec<_> = CATEGORIES.iter()
         .filter(|(_, sigs, _)| sigs.iter().any(|s| low.contains(s)))
         .collect();
-    let (category, toolchain) = hits.first()
-        .map(|(c, _, t)| (*c, *t))
+    let (category, toolchain) = category_by_attachment(attachments)
+        .or_else(|| hits.first().map(|(c, _, t)| (*c, *t)))
         .unwrap_or(("general", "先读题面与附件画像，再选现成工具，不手搓"));
     let remote = ["nc ", "远程", "服务器", "端口", "http://", "https://"]
         .iter().any(|s| low.contains(s));
-    let difficulty = if attachments.len() >= 3 || task.chars().count() > 3000 {
+    // 单个压缩包不直接判难题（P2-1）；附件多/题面长才 hard
+    let difficulty = if attachments.len() >= 4 || task.chars().count() > 3000 {
         "hard"
     } else if hits.len() >= 2 || remote || !attachments.is_empty() {
         "medium"
@@ -330,6 +368,14 @@ mod tests {
         let a = assess_no_solution_evidence(
             &facts, &intents, &tools, &BTreeSet::new());
         assert!(a.allowed, "{:?}", a.missing);
+    }
+    #[test]
+    fn g1_attachments_and_ext_category() {
+        let atts = extract_attachments("题面 http://x 附件 chall.elf 与 data.pcap");
+        assert_eq!(atts, vec!["chall.elf", "data.pcap"]);
+        // 扩展名定型优先：含 http 也不误判 web
+        assert_eq!(recon_profile("http 入口", &atts).category, "reverse");
+        assert_eq!(recon_profile("RSA", &["a.zip".into()]).difficulty, "medium");
     }
     #[test]
     fn recon_tournament_observer_summary() {

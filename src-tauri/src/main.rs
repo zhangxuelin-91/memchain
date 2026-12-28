@@ -363,6 +363,7 @@ fn spawn_sidecar(app: &tauri::AppHandle) -> Result<Child, String> {
             "pipeline.mjs",
             "vision.mjs",
             "solution-gate.mjs",
+            "keypoints.mjs",
             "package.json",
         ] {
             if !res.join("sidecar").join(module).exists() {

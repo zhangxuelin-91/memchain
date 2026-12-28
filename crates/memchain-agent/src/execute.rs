@@ -854,7 +854,8 @@ fn execute_multi_impl(
             // （精修轮/双路复核/假设下限），路数尊重调用方
             // 已选槽位（超级智能体显式多路不被护栏砍掉），
             // 自动选路时调用方用 guard::TierPlan::max_lanes。
-            let preflight = crate::guard::build_preflight(task, &[]);
+            let preflight = crate::guard::build_preflight(task,
+                &crate::solution_gate::extract_attachments(task));
             let tier_plan = preflight.tier.plan();
             // 0.6.4 自适应续跑：重规划次数不是硬上限，新 fact
             // 持续产出时动态延长（见空闲路重规划裁决）
@@ -1154,8 +1155,10 @@ fn execute_multi_impl(
                                         // 不因次数到顶丢弃新事实
                                         if replans.load(std::sync::atomic::Ordering::SeqCst)
                                                 >= max_replans.load(std::sync::atomic::Ordering::SeqCst)
-                                            && board.fact_count() >= facts_baseline
-                                                .load(std::sync::atomic::Ordering::SeqCst) + 3 {
+                                            && (board.fact_count() >= facts_baseline
+                                                .load(std::sync::atomic::Ordering::SeqCst) + 3
+                                                // G10 还有未验假设就不停纠偏
+                                                || board.unverified_hypotheses() > 0) {
                                             max_replans.fetch_add(1,
                                                 std::sync::atomic::Ordering::SeqCst);
                                             emit(&agent, "自适应续跑", "thinking",
@@ -1164,8 +1167,9 @@ fn execute_multi_impl(
                                         let want_replan = board.goal().is_none()
                                             && replans.load(std::sync::atomic::Ordering::SeqCst)
                                             < max_replans.load(std::sync::atomic::Ordering::SeqCst)
-                                            && board.fact_count()
-                                                > facts_baseline.load(std::sync::atomic::Ordering::SeqCst);
+                                            && (board.fact_count()
+                                                > facts_baseline.load(std::sync::atomic::Ordering::SeqCst)
+                                                || board.unverified_hypotheses() > 0);
                                         if !want_replan { break; }
                                         // reason 规划门控取更严者：并发版
                                         // main_plan_budget() 与 round4
