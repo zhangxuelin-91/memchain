@@ -21,7 +21,7 @@ jobs:
           mkdir -p /tmp/extract
           unzip -q /tmp/repo.zip -d /tmp/extract
           test -d /tmp/extract/memchain
-          python3 -c 'import json; mp="/tmp/extract/memchain/update/manifest.json"; m=json.load(open(mp)); p=json.load(open("/tmp/extract/memchain/package.json")); t=json.load(open("/tmp/extract/memchain/src-tauri/tauri.conf.json")); assert m["version"]=="0.7.0", m["version"]; assert p["version"]=="0.7.0", p["version"]; assert t["version"]=="0.7.0", t["version"]; n=m.get("notes",""); first=n[0] if isinstance(n,list) and n else str(n); fixed=first if "0.7.0" in first else "0.7.0："+first; m["notes"]=([fixed]+n[1:]) if isinstance(n,list) else fixed; json.dump(m, open(mp,"w"), ensure_ascii=False, indent=2); open(mp,"a").write(chr(10)); print("zip manifest", m)'
+          python3 -c 'import json; mp="/tmp/extract/memchain/update/manifest.json"; m=json.load(open(mp)); p=json.load(open("/tmp/extract/memchain/package.json")); a=json.load(open("/tmp/extract/memchain/app/package.json")); t=json.load(open("/tmp/extract/memchain/src-tauri/tauri.conf.json")); assert m["version"]=="0.7.0"; assert p["version"]=="0.7.0"; assert a["version"]=="0.7.0", a["version"]; assert t["version"]=="0.7.0"; n=m.get("notes",""); first=n[0] if isinstance(n,list) and n else str(n); fixed=first if "0.7.0" in first else "0.7.0："+first; m["notes"]=([fixed]+n[1:]) if isinstance(n,list) else fixed; json.dump(m, open(mp,"w"), ensure_ascii=False, indent=2); open(mp,"a").write(chr(10)); print("zip manifest", m)'
           git fetch origin main --tags
           git show origin/main:update/manifest.json > /tmp/remote-manifest.json
           python3 -c 'import json; v=json.load(open("/tmp/remote-manifest.json"))["version"]; t=tuple(int(x) for x in v.split(".")); assert t <= (0,7,0), v; print("remote version", v)'
@@ -32,11 +32,13 @@ jobs:
           mkdir -p .github
           cp -a /tmp/workflows-preserve .github/workflows
           rm -f memchain-repo-0.7.0.zip .github/workflows/sync-070.yml
+          if [ ! -f update/notes.md ]; then python3 -c 'import json; m=json.load(open("update/manifest.json")); n=m["notes"]; txt=n if isinstance(n,str) else chr(10).join(n); open("update/notes.md","w").write("# 忆链 MemChain v0.7.0"+chr(10)+chr(10)+txt+chr(10))'; cat update/notes.md; fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add -A
           git status --short
           if git diff --cached --quiet; then echo "No changes to sync"; else git commit -m "0.7.0 诊断日志关键点迭代"; git push origin main; fi
-          if git rev-parse v0.7.0 >/dev/null 2>&1; then echo "Tag v0.7.0 already exists"; else git tag -a v0.7.0 -m "忆链 v0.7.0"; git push origin v0.7.0; fi
-          gh workflow run build-windows.yml --ref v0.7.0 -f release_tag=v0.7.0
+          git tag -f -a v0.7.0 -m "忆链 v0.7.0"
+          git push -f origin v0.7.0
+          gh workflow run build-windows.yml --ref v0.7.0
           echo "Dispatched Build Windows Installer for v0.7.0"
