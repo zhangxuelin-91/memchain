@@ -4,9 +4,9 @@
   "sha256": "c72dd4169bb310056531f7e2a9c62f21287ea8e344f8011bf149bb1b521f7b33",
   "notes": "0.7.6：CTF迭代50代合并（出题人逆向先验+覆盖门控禁判无解+三车道竞速+可供性指纹）",
   "installer": {
-    "version": "0.7.5",
-    "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.7.5/MemChain_0.7.5_x64-setup.exe",
-    "notes": "0.7.5 安装包（0.7.6 出包后回填）",
-    "sha256": "f3fa3d8ede090e657c790337ed80817db38838f267bab28c1af4d6d370afbc43"
+    "version": "0.7.6",
+    "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.7.6/MemChain_0.7.6_x64-setup.exe",
+    "notes": "0.7.6 安装包",
+    "sha256": "858938fda202175bfdfe370d38c555bfc1ee8a9f88f269fd2460355e57e8e014"
   }
 }
