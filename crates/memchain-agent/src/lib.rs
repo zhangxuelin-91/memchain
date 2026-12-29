@@ -24,6 +24,7 @@ pub use blackboard::{
     detect_reproduce, explore_prompt, explore_prompt_with_context,
     is_verification_call, reason_prompt, self_report_unfinished,
     split_checkpoints, split_task_injection, summary_prompt,
+    is_execution_tool, output_unfinished_veto, tool_event_verified,
     tool_output_hash, tool_output_verified, Blackboard, Checkpoint,
     ReproducePlan, SharedBlackboard, StopSignal, ToolEvent,
     BOARD_PROTOCOL, INJECTION_BEGIN, INJECTION_END, METHODOLOGY,

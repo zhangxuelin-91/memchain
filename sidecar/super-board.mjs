@@ -31,12 +31,20 @@ export function toolOutputHash(text) {
   }
   return h.toString(16).padStart(16, '0');
 }
-export function toolOutputVerified(text) {
+// 验证来源分级（与 Rust tool_event_verified 同口径）：
+// 静态读取读到的 flag/成功字样只是候选，永不判验证成功；
+// 未知工具按候选；泛「成功」不算强判定信号。
+export function isExecutionTool(name) {
+  return /^(run_command|shell|exec|http|request|submit|verify|checker)/i
+    .test(String(name ?? ''));
+}
+export function toolOutputVerified(text, name = '') {
   const t = String(text ?? '');
+  if (!isExecutionTool(name)) return false;
+  if (/未突破|未取得|未拿到|不得上报|未验证|候选|not solved|unverified/i.test(t)) return false;
   if (/验证失败|校验失败|验证未通过|校验未通过|未通过验证|复现失败|\bincorrect\b|\bwrong\b|\bfailed\b|\bfailure\b/i.test(t)
       && !/\bcorrect\b|验证通过|校验通过/i.test(t)) return false;
-  return /\bcorrect\b|\baccepted\b|\bverified\b|verification\s+(passed|success)|all tests passed|test result:\s*ok|\bpassed\b|验证通过|校验通过|验证一致|校验一致|往返一致|复现一致|提交成功|验证成功|校验成功|恭喜|congratulations/i.test(t)
-    || (/(?<!不|未|没)成功/.test(t) && !/不成功|未成功|没成功/.test(t));
+  return /\bcorrect\b|\baccepted\b|\bverified\b|verification\s+(passed|success)|all tests passed|test result:\s*ok|\bpassed\b|验证通过|校验通过|验证一致|校验一致|往返一致|复现一致|提交成功|验证成功|校验成功|恭喜|congratulations/i.test(t);
 }
 const stripSuspect = v => String(v).replace(/（疑似诱饵）$/, '');
 export function bootstrapPrompt(task, hints = []) {
@@ -157,7 +165,8 @@ export function makeSuperBoard(task, onChange = null) {
   const goalToolGate = body => {
     const goalFlags = scanFlags(body).filter(c => !c.suspect)
       .map(c => c.value);
-    const flagHit = toolEvents.some(e => goalFlags.length
+    const flagHit = toolEvents.some(e => !e.isError
+      && isExecutionTool(e.name) && goalFlags.length
       && e.flags.some(f => goalFlags.includes(f)));
     const verifiedHit = toolEvents.some(e => !e.isError && e.verified);
     if (goalFlags.length) return flagHit || verifiedHit;
@@ -165,7 +174,8 @@ export function makeSuperBoard(task, onChange = null) {
       || facts.some(f => f.id !== 0 && scanFlags(`${f.text} ${f.evidence || ''}`)
         .some(c => !c.suspect));
     if (flagTask) return verifiedHit
-      || toolEvents.some(e => e.flags.length > 0);
+      || toolEvents.some(e => !e.isError && isExecutionTool(e.name)
+        && e.flags.length > 0);
     return toolEvents.some(e => !e.isError);
   };
   const log = (actor, action, detail, elapsedMs = 0) =>
@@ -459,7 +469,9 @@ export function makeSuperBoard(task, onChange = null) {
         name: String(name || 'tool').slice(0, 80),
         hash: hash ? String(hash).slice(0, 32) : toolOutputHash(out),
         flags: allFlags,
-        verified: verified == null ? toolOutputVerified(out) : !!verified,
+        // 旧帧误标 verified 的静态读取事件在此降级候选
+        verified: isExecutionTool(name)
+          && (verified == null ? toolOutputVerified(out, name) : !!verified),
         isError: !!isError,
         summary: out.replace(/\s+/g, ' ').trim().slice(0, 160),
       };

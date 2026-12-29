@@ -859,7 +859,9 @@ fn call_inner(
                         // 验证器早停强化：真工具验证成功+flag
                         // 即刻停全部路（不等本路整段返回写
                         // GOAL），剪枝/汇总不等慢路
-                        if f[1] != "1" && f[2] == "1" && !flags.is_empty() {
+                        // 来源分级：静态读取永不早停（候选继续跑）
+                        if f[1] != "1" && f[2] == "1" && !flags.is_empty()
+                            && crate::blackboard::is_execution_tool(f[0]) {
                             if let Some(stop) = stop {
                                 if !stop.stopped() {
                                     stop.stop(&format!(

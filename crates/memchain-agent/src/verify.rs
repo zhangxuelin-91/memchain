@@ -140,7 +140,11 @@ pub fn flag_provenance(flag: &str, events: &[ToolEvent]) -> FlagProvenance {
             continue;
         }
         seen = true;
-        if e.verified && !is_thin_echo(flag, &e.summary) {
+        // 来源分级纵深：静态读取事件即使旧帧误标 verified
+        // 也只算候选；未完成否决标记同理（跨题型通用）
+        let tier_ok = crate::blackboard::is_execution_tool(&e.name)
+            && !crate::blackboard::output_unfinished_veto(&e.summary);
+        if tier_ok && e.verified && !is_thin_echo(flag, &e.summary) {
             return FlagProvenance::Verified;
         }
     }
@@ -157,7 +161,8 @@ pub fn flag_provenance(flag: &str, events: &[ToolEvent]) -> FlagProvenance {
 pub fn flag_grounding_sources(flag: &str, events: &[ToolEvent]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for e in events {
-        if !e.is_error && e.flags.iter().any(|f| f == flag)
+        if !e.is_error && crate::blackboard::is_execution_tool(&e.name)
+            && e.flags.iter().any(|f| f == flag)
             && !out.contains(&e.source) {
             out.push(e.source.clone());
         }

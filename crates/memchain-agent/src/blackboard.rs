@@ -176,7 +176,7 @@ fn expect_of(body: &str) -> String {
         .map(|l| l.chars().take(160).collect::<String>())
         .collect();
     if hits.is_empty() {
-        "与 WP 该步描述一致（数值/长度/hash/退出码以原文为准，观测与期望逐项对证）".to_string()
+        "产出可观测证据（数值/输出/退出码）并与原文逐项对证；无观测不算通过".to_string()
     } else { hits.join("；") }
 }
 
@@ -187,6 +187,8 @@ pub fn split_checkpoints(task: &str) -> Vec<Checkpoint> {
     for line in task.lines() {
         let l = line.trim();
         if l.is_empty() { continue; }
+        // 附件元数据/代码围栏不是步骤，不进检查点
+        if l.starts_with("【附件") || l.starts_with("```") { continue; }
         if let Some(title) = checkpoint_heading(l) {
             groups.push((title, vec![l.to_string()]));
         } else if let Some((_, body)) = groups.last_mut() {
@@ -200,7 +202,8 @@ pub fn split_checkpoints(task: &str) -> Vec<Checkpoint> {
         let mut parts: Vec<String> = Vec::new();
         for seg in task.split(['。', '；', '\n']) {
             let s = seg.trim();
-            if s.chars().count() < 8 { continue; }
+            if s.chars().count() < 8 || s.starts_with("【附件")
+                || s.starts_with("```") { continue; }
             if let Some(last) = parts.last_mut() {
                 if last.chars().count() < 60 {
                     last.push_str("；"); last.push_str(s); continue;
@@ -209,9 +212,13 @@ pub fn split_checkpoints(task: &str) -> Vec<Checkpoint> {
             parts.push(s.to_string());
         }
         if parts.len() >= 2 {
-            groups = parts.into_iter()
-                .map(|p| (p.chars().take(60).collect::<String>(), vec![p]))
-                .collect();
+            // 叙事 WP 语义分组：至多 6 个检查点按序合并，
+            // 不按句机械切成二十余步；末步校验验收另行追加
+            let per = parts.len().div_ceil(6).max(1);
+            groups = parts.chunks(per).map(|chunk| {
+                let body = chunk.join("；");
+                (body.chars().take(60).collect::<String>(), vec![body])
+            }).collect();
         }
     }
     if groups.len() > 24 {
@@ -430,6 +437,57 @@ pub fn tool_output_verified(text: &str) -> bool {
     let chars: Vec<char> = text.chars().collect();
     chars.windows(2).enumerate().any(|(i, w)| w == ['成', '功']
         && (i == 0 || !['不', '未', '没'].contains(&chars[i - 1])))
+}
+/// 执行层工具判定（验证来源分级，跨题型通用）：只有真
+/// 执行/服务端交互类工具的输出才可能构成验证证据；静态
+/// 读取（read_file/list_dir/recon/搜索/写文件）读到的
+/// flag/成功字样一律只是候选（用户给定/WP/旧文档/附件
+/// 文本），不触发早停、不支撑已验证结论。未知工具按候选
+/// 处理（fail-closed 只降级明示，不吞候选）。
+pub fn is_execution_tool(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    ["run_command", "shell", "exec", "http", "request",
+     "submit", "verify", "checker"]
+        .iter().any(|p| n.starts_with(p))
+}
+/// 输出自带未完成/候选否决标记：含此类字样的输出不许判
+/// 验证成功（旧裁定文档写着未突破却被读成成功即此类）。
+pub fn output_unfinished_veto(text: &str) -> bool {
+    let low = text.to_ascii_lowercase();
+    ["未突破", "未取得", "未拿到", "不得上报", "未验证",
+     "候选", "not solved", "unverified"]
+        .iter().any(|k| low.contains(k) || text.contains(k))
+}
+/// 工具事件验证判定（来源分级版，入账/早停/终局共用）：
+/// 执行层工具 + 强判定信号（correct/accepted/验证通过/
+/// 往返一致等）+ 无未完成否决。泛「成功」不算强信号：
+/// 静态文件/WP 叙述里的成功不是校验通过。
+pub fn tool_event_verified(name: &str, output: &str) -> bool {
+    if !is_execution_tool(name) || output_unfinished_veto(output) {
+        return false;
+    }
+    let low = output.to_ascii_lowercase();
+    let word = |w: &str| low.split(|c: char|
+        !c.is_ascii_alphanumeric() && c != '_').any(|t| t == w);
+    let failed = ["验证失败", "校验失败", "验证未通过",
+        "校验未通过", "未通过验证", "复现失败"]
+        .iter().any(|k| output.contains(k))
+        || word("incorrect") || word("wrong")
+        || word("failed") || word("failure");
+    let strong = word("correct") || word("accepted")
+        || word("verified") || word("passed")
+        || low.contains("verification passed")
+        || low.contains("verification success")
+        || low.contains("all tests passed")
+        || low.contains("test result: ok")
+        || low.contains("congratulations")
+        || ["验证通过", "校验通过", "验证成功", "校验成功",
+            "验证一致", "校验一致", "往返一致", "复现一致",
+            "提交成功", "恭喜"]
+            .iter().any(|k| output.contains(k));
+    strong && !(failed && !word("correct")
+        && !output.contains("验证通过")
+        && !output.contains("校验通过"))
 }
 fn strip_suspect(v: &str) -> String {
     v.strip_suffix("（疑似诱饵）").unwrap_or(v).to_string()
@@ -921,7 +979,7 @@ impl Blackboard {
         let flags: Vec<String> = scan_flags(output).iter()
             .map(|f| strip_suspect(f)).collect();
         self.record_tool_event_scanned(source, name, flags,
-            tool_output_verified(output), &tool_output_hash(output),
+            tool_event_verified(name, output), &tool_output_hash(output),
             output, is_error)
     }
     /// 预扫描版：调用方已对全文扫描（事件摘要截断时用），
@@ -3229,6 +3287,39 @@ mod tests {
         b.record_tool_event("路1", "run_command", "all tests passed", false);
         b.ingest(&format!("GOAL[F{id}]: 已定位并修复"), "路1");
         assert!(b.goal.is_some());
+    }
+    #[test]
+    fn verified_source_tier_and_narrative_checkpoints() {
+        // 断言1：静态读取含 flag+验证成功只候选，不放行 GOAL
+        let mut b = Blackboard::new("ctf 拿 flag");
+        b.record_tool_event("路1", "read_file",
+            "WP 叙述验证成功 flag{static_1} 成功", false);
+        assert!(!b.tool_events[0].verified);
+        assert!(!tool_event_verified("read_file", "验证成功 flag{static_1}"));
+        assert!(!tool_event_verified("unknown_tool", "correct"));
+        assert!(!tool_event_verified("run_command", "验证成功 未突破"));
+        b.ingest("FACT: 读到候选 | 证据：read_file 输出 flag{static_1} 验证成功", "路1");
+        let id = b.facts.len() - 1;
+        b.ingest(&format!("GOAL[F{id}]: flag{{static_1}}"), "路1");
+        assert!(b.goal.is_none(), "静态候选不早停");
+        // 断言2：执行层 checker correct 同事件放行
+        assert!(tool_event_verified("run_command", "checker correct"));
+        assert!(tool_event_verified("http_request", "服务端提交成功"));
+        assert!(tool_event_verified("run_command", "往返一致"));
+        b.record_tool_event("路2", "run_command",
+            "checker level3 flag{static_1} correct score 100", false);
+        assert!(b.tool_events[1].verified);
+        b.ingest(&format!("GOAL[F{id}]: flag{{static_1}}"), "路2");
+        assert!(b.goal.is_some(), "真校验通过放行");
+        // 断言3：叙事 WP 检查点 ≤6 且无附件头检查点
+        let narrative = (0..18).map(|i| format!(
+            "第{i}段先提取参数并记录观测数值{i}再逐项对证"))
+            .collect::<Vec<_>>().join("。");
+        let cps = split_checkpoints(&format!(
+            "【附件：sample.zip】\n{narrative}。"));
+        assert!(cps.len() <= 6, "叙事检查点 {} > 6", cps.len());
+        assert!(cps.iter().all(|c| !c.title.contains("附件")
+            && !c.body.contains("【附件")));
     }
     #[test]
     fn claim_next_info_gain_and_key_points() {

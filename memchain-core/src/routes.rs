@@ -3934,15 +3934,14 @@ pub(crate) fn handle_chat_send(req: &Json, emit: &mut (dyn FnMut(Json) + Send)) 
                         ("result".into(), s(res_sum)),
                         ("flags".into(), Json::Arr(tool_flags)),
                         ("verified".into(), Json::Bool(
-                            memchain_agent::tool_output_verified(&text))),
+                            memchain_agent::tool_event_verified(&call.name, &text))),
                         ("outputHash".into(), s(
                             memchain_agent::tool_output_hash(&text))),
                         ("round".into(), Json::Num((_round + 1).to_string())),
                     ]));
                     let executed = !not_executed.contains(&i);
                     if executed && !is_error { round_successes += 1; }
-                    if executed && !is_error && (memchain_agent::tool_output_verified(&text)
-                        || !memchain_agent::blackboard::scan_flags(&text).is_empty()) {
+                    if executed && !is_error && (memchain_agent::tool_event_verified(&call.name, &text)) {
                         round_keypoints += 1;
                     }
                     if executed {
@@ -5701,8 +5700,7 @@ impl memchain_agent::AgentCaller for MultiToolCaller {
                         "工具 {} 死循环拦截未执行（换假设/换路）", call.name));
                 }
                 if executed && !is_error { round_successes += 1; }
-                if executed && !is_error && (memchain_agent::tool_output_verified(&scan_text)
-                    || !memchain_agent::blackboard::scan_flags(&scan_text).is_empty()) {
+                if executed && !is_error && (memchain_agent::tool_event_verified(&call.name, &scan_text)) {
                     round_keypoints += 1;
                 }
                 if executed {
@@ -5730,7 +5728,7 @@ impl memchain_agent::AgentCaller for MultiToolCaller {
                     .chars().take(160).collect();
                 on_event("tool-result", &format!("{}\t{}\t{}\t{}\t{}\t{}",
                     call.name, is_error as u8,
-                    memchain_agent::tool_output_verified(&scan_text) as u8,
+                    memchain_agent::tool_event_verified(&call.name, &scan_text) as u8,
                     memchain_agent::tool_output_hash(&scan_text),
                     flags.join(","), summary));
                 if executed {

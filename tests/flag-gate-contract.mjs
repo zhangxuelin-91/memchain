@@ -2,7 +2,7 @@
 // 模型自写「脚本运行输出 correct」过 evidenceOk/三查/合议
 // 也不放行；真工具输出含同一 flag / 验证成功才放行。
 import { readFileSync } from 'node:fs';
-import { makeSuperBoard, toolOutputHash, toolOutputVerified }
+import { isExecutionTool, makeSuperBoard, toolOutputHash, toolOutputVerified }
   from '../sidecar/super-board.mjs';
 let pass = 0, fail = 0;
 const check = (n, ok, d = '') => {
@@ -51,9 +51,11 @@ claim(b, 'flag{derived_2}', '路2');
 check('验证成功工具事件放行', b.goal?.text === 'flag{derived_2}');
 
 // 5 incorrect/验证失败不算验证成功
-check('incorrect 非验证成功', !toolOutputVerified('incorrect')
-  && !toolOutputVerified('验证失败') && !toolOutputVerified('不成功')
-  && toolOutputVerified('correct') && toolOutputVerified('往返一致'));
+check('incorrect 非验证成功', !toolOutputVerified('incorrect', 'run_command')
+  && !toolOutputVerified('验证失败', 'run_command')
+  && !toolOutputVerified('不成功', 'run_command')
+  && toolOutputVerified('correct', 'run_command')
+  && toolOutputVerified('往返一致', 'run_command'));
 b = makeSuperBoard('ctf 拿 flag');
 b.recordToolEvent({ source: '路1', name: 'http_request', output: 'incorrect, try again' });
 claim(b, 'flag{forged_5}');
@@ -90,6 +92,33 @@ const routes = readFileSync(new URL('../memchain-core/src/routes.rs', import.met
 check('core 全文预扫描字段', routes.includes('("flags".into()')
   && routes.includes('("outputHash".into()')
   && routes.includes('"tool-result"'));
+
+
+// 10 来源分级三断言 + 跨题型（静态候选不早停/不取消路线）
+b = makeSuperBoard('ctf 拿 flag');
+b.recordToolEvent({ source: '路1', name: 'read_file',
+  output: 'WP 叙述验证成功 flag{static_1} 成功', verified: true });
+claim(b, 'flag{static_1}');
+check('read_file 含 flag+验证成功只候选不早停', !b.goal
+  && b.toolEvents[0].verified === false
+  && b.flagCandidates.some(c => c.value === 'flag{static_1}'));
+b.recordToolEvent({ source: '路2', name: 'run_command',
+  output: 'checker level3 flag{static_1} correct score 100' });
+claim(b, 'flag{static_1}', '路2');
+check('run_command checker correct 验证早停放行',
+  b.goal?.text === 'flag{static_1}' && b.toolEvents[1].verified);
+check('跨题型来源分级', !toolOutputVerified('flag{x} 验证成功', 'read_file')
+  && !toolOutputVerified('解码成功 flag{x}', 'read_file')
+  && !toolOutputVerified('correct', 'unknown_tool')
+  && !toolOutputVerified('验证成功 未突破', 'run_command')
+  && toolOutputVerified('往返一致', 'run_command')
+  && toolOutputVerified('accepted', 'submit_flag')
+  && toolOutputVerified('服务端提交成功', 'http_request')
+  && toolOutputVerified('all tests passed', 'shell')
+  && isExecutionTool('checker_run') && !isExecutionTool('list_dir'));
+const bb = readFileSync(new URL('../crates/memchain-agent/src/blackboard.rs', import.meta.url), 'utf8');
+check('叙事 WP 检查点语义分组接线', bb.includes('div_ceil(6)')
+  && bb.includes('starts_with("【附件")'));
 
 console.log(`\n${pass} pass, ${fail} fail`);
 process.exit(fail ? 1 : 0);
