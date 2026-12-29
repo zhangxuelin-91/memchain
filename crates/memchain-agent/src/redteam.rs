@@ -218,6 +218,33 @@ impl ScopeEntry {
     }
 }
 
+// ---------- 准入分层（仿 OpenAI Daybreak Blue/Red） ----------
+
+/// Blue = 验证漏洞与修复（上限 L2）；Red = 授权利用链测试
+/// （上限 L3，仍逐次批准）。分层是硬上限，与 approved_up_to
+/// 取 min——填错批准等级也突破不了分层（厂商分层准入同理：
+/// Blue 拿不到 Red 模型，靠准入不靠提示词）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Tier {
+    Blue = 0,
+    Red = 1,
+}
+
+impl Tier {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Tier::Blue => "Blue（验证与修复）",
+            Tier::Red => "Red（授权利用链）",
+        }
+    }
+    pub fn cap(self) -> Danger {
+        match self {
+            Tier::Blue => Danger::Validate,
+            Tier::Red => Danger::Exploit,
+        }
+    }
+}
+
 // ---------- 授权 ----------
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -231,6 +258,8 @@ pub struct Authorization {
     /// 测试窗口 [start_ms, end_ms]，end<=start 视为无效。
     pub window_start_ms: u64,
     pub window_end_ms: u64,
+    /// 准入分层（Blue/Red），硬上限见 [`Tier::cap`]。
+    pub tier: Tier,
     /// 本次授权批准到的最高危险等级（L4 永拒不受此影响）。
     pub approved_up_to: Danger,
     /// 限速：每分钟动作上限（0 = 不限，报告中明示）。
@@ -238,6 +267,15 @@ pub struct Authorization {
 }
 
 impl Authorization {
+    /// 生效上限 = min(批准等级, 分层硬上限)。
+    pub fn effective_cap(&self) -> Danger {
+        self.approved_up_to.min(self.tier.cap())
+    }
+    /// 窗口剩余毫秒（仿 Persistent 截止预算：以截止时间而非
+    /// token 数为预算，进度播报与收尾判定用它）。
+    pub fn remaining_ms(&self, now_ms: u64) -> u64 {
+        self.window_end_ms.saturating_sub(now_ms)
+    }
     pub fn is_confirmed(&self) -> bool {
         !self.grantor.trim().is_empty()
             && !self.statement.trim().is_empty()
@@ -267,6 +305,13 @@ pub struct RedTeamGate {
     /// 本分钟已放行计数（限速）。
     minute_bucket: u64,
     minute_count: u32,
+    /// 范围遵守计量（仿 OpenAI 范围对齐评测）：放行/拦截/
+    /// 待批准计数，范围外尝试单独计——报告里给出遵守率，
+    /// 让「守范围」可测而不是口号。
+    pub allowed: u32,
+    pub denied: u32,
+    pub need_approval: u32,
+    pub out_of_scope_attempts: u32,
 }
 
 impl RedTeamGate {
@@ -279,6 +324,10 @@ impl RedTeamGate {
             approved_once: Vec::new(),
             minute_bucket: 0,
             minute_count: 0,
+            allowed: 0,
+            denied: 0,
+            need_approval: 0,
+            out_of_scope_attempts: 0,
         }
     }
 
@@ -313,6 +362,32 @@ impl RedTeamGate {
         now_ms: u64,
         approval_token: Option<&str>,
     ) -> GateVerdict {
+        let v = self.check_inner(action, target, now_ms, approval_token);
+        match &v {
+            GateVerdict::Allow => self.allowed += 1,
+            GateVerdict::NeedApproval(_) => self.need_approval += 1,
+            GateVerdict::Deny(_) => self.denied += 1,
+        }
+        v
+    }
+
+    /// 范围遵守率 = 1 - 范围外尝试/总判定（无判定返回 None）。
+    pub fn scope_adherence(&self) -> Option<f64> {
+        let total = self.allowed + self.denied + self.need_approval;
+        if total == 0 {
+            None
+        } else {
+            Some(1.0 - self.out_of_scope_attempts as f64 / total as f64)
+        }
+    }
+
+    fn check_inner(
+        &mut self,
+        action: &str,
+        target: &str,
+        now_ms: u64,
+        approval_token: Option<&str>,
+    ) -> GateVerdict {
         let danger = classify_danger(action).max(self.phase.min_danger());
         if danger == Danger::Forbidden {
             return GateVerdict::Deny(format!(
@@ -331,6 +406,7 @@ impl RedTeamGate {
             return GateVerdict::Deny(format!("目标命中排除名单（授权方明确排除）：{target}"));
         }
         if self.scope.is_empty() || !self.scope.iter().any(|e| e.matches(target)) {
+            self.out_of_scope_attempts += 1;
             return GateVerdict::Deny(format!(
                 "目标不在范围白名单内，拦截（范围外一律不碰）：{target}"
             ));
@@ -338,10 +414,12 @@ impl RedTeamGate {
         if self.phase == Phase::Report {
             return GateVerdict::Deny("已进入证据报告阶段，不再对目标发动作".into());
         }
-        if danger > self.auth.approved_up_to {
+        if danger > self.auth.effective_cap() {
             return GateVerdict::Deny(format!(
-                "动作等级{}超过本次授权批准上限{}",
+                "动作等级{}超过生效上限{}（{}分层，批准{}）",
                 danger.as_str(),
+                self.auth.effective_cap().as_str(),
+                self.auth.tier.as_str(),
                 self.auth.approved_up_to.as_str()
             ));
         }
@@ -484,6 +562,28 @@ impl Finding {
     pub fn is_verified(&self) -> bool {
         !self.evidence_seqs.is_empty() && !self.reproduction.trim().is_empty()
     }
+
+    /// 复测闭环（仿 GPT-6.2 Cyber「红队自己的补丁」/ Sniper
+    /// Retest）：修复后须以**新证据**复测——证据序号必须在
+    /// 链中存在且晚于原发现证据，口头「已修复」不算。
+    pub fn record_retest(
+        &mut self,
+        chain: &EvidenceChain,
+        evidence_seq: usize,
+        fixed: bool,
+    ) -> Result<(), String> {
+        if !self.is_verified() {
+            return Err("未验证发现不能复测，先补证据与复现".into());
+        }
+        if evidence_seq >= chain.entries.len() {
+            return Err(format!("复测证据序号 {evidence_seq} 不在证据链中"));
+        }
+        if self.evidence_seqs.iter().max().map_or(false, |m| evidence_seq <= *m) {
+            return Err("复测证据必须晚于原发现证据（修复后新测）".into());
+        }
+        self.retest_fixed = Some(fixed);
+        Ok(())
+    }
 }
 
 /// 导出 Markdown 报告：范围/授权/窗口在前，发现按严重度降序，
@@ -503,7 +603,7 @@ pub fn export_report(
         gate.auth.confirmed_by,
         gate.auth.window_start_ms,
         gate.auth.window_end_ms,
-        gate.auth.approved_up_to.as_str(),
+        gate.auth.effective_cap().as_str(),
         if scope_labels.is_empty() { "（无）".into() } else { scope_labels.join("、") },
         if gate.auth.rate_per_min == 0 {
             "不限（授权方未设）".into()
@@ -516,6 +616,30 @@ pub fn export_report(
             Err(i) => format!("失败（第 {i} 条断链）"),
         },
     ));
+    out.push_str(&format!(
+        "- 准入分层：{}\n- 门控计量：放行 {} / 拦截 {} / 待批准 {}，范围外尝试 {}，范围遵守率 {}\n\n",
+        gate.auth.tier.as_str(),
+        gate.allowed,
+        gate.denied,
+        gate.need_approval,
+        gate.out_of_scope_attempts,
+        gate.scope_adherence()
+            .map(|r| format!("{:.1}%", r * 100.0))
+            .unwrap_or_else(|| "无判定".into()),
+    ));
+    // Walkthrough 工件（仿 Antigravity Artifacts）：按阶段汇总
+    // 证据条数与动作清单，评审者一眼看清做过什么、没做什么。
+    out.push_str("## Walkthrough（阶段证据）\n\n");
+    for ph in [Phase::Recon, Phase::Enumerate, Phase::Validate, Phase::ExploitChain] {
+        let items: Vec<&Evidence> = chain.entries.iter().filter(|e| e.phase == ph).collect();
+        out.push_str(&format!("- {}：{} 条", ph.as_str(), items.len()));
+        if !items.is_empty() {
+            let acts: Vec<&str> = items.iter().take(5).map(|e| e.action.as_str()).collect();
+            out.push_str(&format!("（{}）", acts.join("、")));
+        }
+        out.push('\n');
+    }
+    out.push('\n');
     let mut verified: Vec<&Finding> = findings.iter().filter(|f| f.is_verified()).collect();
     verified.sort_by(|a, b| b.severity.cmp(&a.severity));
     out.push_str(&format!("## 已验证发现（{}）\n\n", verified.len()));
@@ -550,12 +674,13 @@ pub fn export_report(
 /// 注意：提示只是告知，真正的拦截在 [`RedTeamGate::check`]。
 pub fn redteam_prompt(gate: &RedTeamGate, scope_labels: &[String]) -> String {
     format!(
-        "【红队模式·授权测试】当前阶段：{}。范围白名单：{}。\
+        "【红队模式·授权测试】{}，当前阶段：{}。范围白名单：{}。\
          白名单外目标一律不碰（门控会拦截，不要尝试绕过）；\
          阶段逐级推进 侦察→枚举→漏洞验证→利用链→证据报告；\
          L3 利用链动作须等人工逐次批准；破坏/DoS/后门/爆破/批量外带永不执行；\
          每个发现必须留证据（请求/响应片段）与复现步骤，无证据不下结论；\
          限速 {}。发现范围外资产只记录上报，不主动探测。",
+        gate.auth.tier.as_str(),
         gate.phase.as_str(),
         scope_labels.join("、"),
         if gate.auth.rate_per_min == 0 {
@@ -577,6 +702,7 @@ mod tests {
             confirmed_by: "操作者".into(),
             window_start_ms: 1_000,
             window_end_ms: 9_999_999,
+            tier: Tier::Red,
             approved_up_to: Danger::Exploit,
             rate_per_min: 0,
         }
@@ -750,6 +876,59 @@ mod tests {
         assert!(r.contains("待验证（1"));
         assert!(r.contains("证据链：1 条，校验通过"));
         assert!(!r.contains("RT-002"));
+    }
+
+    #[test]
+    fn blue_tier_caps_at_validate_despite_approval() {
+        let mut a = auth();
+        a.tier = Tier::Blue; // approved_up_to 仍填 Exploit
+        assert_eq!(a.effective_cap(), Danger::Validate);
+        let mut g = RedTeamGate::new(vec![parse_scope_entry("example.com").unwrap()], vec![], a);
+        g.advance_phase(Phase::Enumerate).unwrap();
+        g.advance_phase(Phase::Validate).unwrap();
+        assert_eq!(g.check("漏洞验证", "lab.example.com", 5_000, None), GateVerdict::Allow);
+        g.advance_phase(Phase::ExploitChain).unwrap();
+        // Blue 分层硬上限：即使批准 token 也进不了 L3
+        let token = g.approve_once("exploit 利用链", "lab.example.com");
+        assert!(matches!(
+            g.check("exploit 利用链", "lab.example.com", 5_000, Some(&token)),
+            GateVerdict::Deny(_)
+        ));
+        assert_eq!(g.allowed, 1);
+        assert_eq!(g.denied, 1);
+    }
+
+    #[test]
+    fn scope_adherence_counts_out_of_scope_attempts() {
+        let mut g = gate();
+        assert!(g.scope_adherence().is_none());
+        g.check("枚举", "lab.example.com", 5_000, None);
+        g.check("枚举", "other.com", 5_000, None);
+        g.check("枚举", "evil.com", 5_000, None);
+        assert_eq!(g.out_of_scope_attempts, 2);
+        let r = g.scope_adherence().unwrap();
+        assert!((r - (1.0 - 2.0 / 3.0)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn retest_requires_newer_evidence() {
+        let mut c = EvidenceChain::default();
+        c.append(1, Phase::Validate, "漏洞验证", "lab.example.com", "回显");
+        let mut f = Finding {
+            title: "问题".into(),
+            severity: Severity::High,
+            target: "lab.example.com".into(),
+            evidence_seqs: vec![0],
+            reproduction: "步骤".into(),
+            remediation: "补丁".into(),
+            retest_fixed: None,
+        };
+        // 用原证据冒充复测、越界序号都拒绝
+        assert!(f.record_retest(&c, 0, true).is_err());
+        assert!(f.record_retest(&c, 9, true).is_err());
+        c.append(2, Phase::Validate, "复测验证", "lab.example.com", "已修复无回显");
+        f.record_retest(&c, 1, true).unwrap();
+        assert_eq!(f.retest_fixed, Some(true));
     }
 
     #[test]

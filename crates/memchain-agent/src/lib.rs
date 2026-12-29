@@ -290,5 +290,5 @@ pub use verify::{flag_grounding_sources, flag_provenance, gate_final_flags, trip
 pub use redteam::{
     classify_danger, export_report, parse_scope_entry, redteam_prompt,
     Authorization, Danger, Evidence, EvidenceChain, Finding, GateVerdict,
-    Phase as RedTeamPhase, RedTeamGate, ScopeEntry, Severity,
+    Phase as RedTeamPhase, RedTeamGate, ScopeEntry, Severity, Tier as RedTeamTier,
 };
