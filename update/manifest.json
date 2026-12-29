@@ -4,9 +4,9 @@
   "sha256": "ac6e989f5e4c090bb24af313f7b5bae9ab1be7146ef2f97ef585fa8d7437c91d",
   "notes": "0.7.8：下一版10代迭代合并（方向先行分诊、清单三查假flag门控、failover/guard/blackboard强化、诊断日志增强），保留0.7.7复现模式/DSH折叠/交付收敛",
   "installer": {
-    "version": "0.7.7",
-    "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.7.7/MemChain_0.7.7_x64-setup.exe",
-    "notes": "0.7.7 安装包（手动回填沿用：0.7.8 含 core 改动，出包后回填 0.7.8）",
-    "sha256": "e0095dbd6fbfeb90d4286d2d384b27139d2f3e8ac127738ada2b3231dc2ac32b"
+    "version": "0.7.8",
+    "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.7.8/MemChain_0.7.8_x64-setup.exe",
+    "notes": "0.7.8 安装包",
+    "sha256": "72b204e93a6ca1d9bae7cab00024727c2be9b62bf46f9fb7431ebcfad1ff682f"
   }
 }
