@@ -157,7 +157,7 @@ const dataDir = resolve(dunce(process.env.MEMCHAIN_DATA_DIR) || join(here, '..',
 const dbPath = join(dataDir, 'memchain.db');
 const credPath = join(dataDir, 'credentials.json');
 const port = +(process.env.MEMCHAIN_PORT || 17890);
-const VERSION = '0.7.12';
+const VERSION = '0.7.14';
 // 默认工作区：壳传 MEMCHAIN_WORKSPACE=AppData/workspace 并预创建；
 // 无壳直跑时回退应用根 workspace。目录建不出来（被同名文件占、权限、
 // 只读安装目录）时退到数据目录下 workspace 再退用户目录，宁可换个
@@ -551,7 +551,7 @@ function scrubBodyPaths(body) {
 // path/cwd/workPath 只剥 verbatim 前缀。返回展示用原路径（剥前缀后），
 // 响应 path/cwd 回显它而不是相对形式，前端导航/上级目录逻辑不变。
 const REL_OPS = { 'files.list': 'path', 'files.read': 'path',
-  'files.write': 'path', 'exec.run': 'cwd' };
+  'files.write': 'path', 'files.open': 'path', 'exec.run': 'cwd' };
 function normalizeCorePayload(op, payload) {
   const display = {};
   const relKey = REL_OPS[op];
@@ -3495,6 +3495,7 @@ const ROUTES = [
   ['GET', '/api/files/list', 'files.list', 'query', { channel: 'read' }],
   ['GET', '/api/files/read', 'files.read', 'query', { channel: 'read' }],
   ['POST', '/api/files/write', 'files.write', 'body'],
+  ['POST', '/api/files/open', 'files.open', 'body'],
   ['POST', '/api/exec', 'exec.run', 'body', { timeout: 180000, channel: 'exec' }],
   ['POST', '/api/team/create', 'team.create', 'body?', { channel: 'teamRoom' }],
   // 队长改房间码：只限本机（远程 allowlist 不放行，成员改不了码）
@@ -4200,15 +4201,25 @@ const server = createServer({ maxHeaderSize: 65536 }, async (req, res) => {
       narrate({ event: 'progress', kind: 'multi-start', text: '多智能体已启动' });
       try {
         let out;
-        // 未突破不终局（0.7.12 P0）：解题任务汇总承认未突破
-        // 时自动续跑探索轮（换表征/工具/分解），上限 2 轮
-        // 防无限烧 token；阶段报告只作续跑输入不作终局交付。
+        // 未突破永不终局：停止只认三条件——用户断流、
+        // 真验证达成、用户设定 token 预算累计耗尽（跨
+        // 续跑轮累计扣减，不每轮重置预算）。恢复阶梯
+        // 轮换换表征/工具/分解/对立路/清账隔离；阶段
+        // 报告只带最新一份，不堆进任务污染上下文。
+        const LADDER = [
+          '换表征：换数据表示/编码/视角重述找新异常，最小探针',
+          '换工具/入口：禁用当前组合，换专用工具/数据源，先探活校验通路',
+          '换分解：拆可独立验证子目标逐个对证，卡哪步攻哪步',
+          '对立路：假设主假设对立面成立，专找反证探针与主路对账',
+          '假设账本清账+旧文档隔离：未验假设逐条证伪回写，旧 WP/交付只作候选'];
+        const baseTask = String(mb.task || '');
+        // 缺省预算与 core/super 同口径 150 万；显式 0=不限
+        let budgetLeft = mb.tokenBudget === 0 ? 0
+          : (Number(mb.tokenBudget) || 1500000);
         for (let contRound = 0; ; contRound++) {
         if (Array.isArray(mb.slots) && mb.slots.some(x => String(x).startsWith('team-super / '))) {
           out = await superMultiCompute(mb, ev => { forwardRaw(ev); narrate(ev); }, clientCtl.signal);
         } else {
-          // 商讨超时随设定时长放宽（默认 30 分钟 + 5 分钟
-          // 裁决余量），不被固定 35 分钟掐掉长商讨
           const mins = Math.min(120, Math.max(1, Math.trunc(+mb.durationMin) || 30));
           const r = await callCore({ body: mb, op: 'multi.send', dbPath, credPath, dataDir, appRoot, workspace: workspaceRoot, codeVersion: VERSION, nodePath: process.execPath }, mins * 60000 + 300000,
             ev => { if (ev.event === 'progress' || ev.event === 'tool') { forwardRaw(ev); narrate(ev); } }, pickMultiChannel(), { idleMs: 1800000, queueTimeoutMs: 60000, signal: clientCtl.signal });
@@ -4216,13 +4227,29 @@ const server = createServer({ maxHeaderSize: 65536 }, async (req, res) => {
           if (!r.ok || (out && out.ok === false)) throw new Error(scrubVerbatimText((out && out.hint) || r.hint || r.error || '多智能体调用失败'));
         }
         const finalText = String(out?.final || out?.finalText || '');
-        const unbroken = /未突破|未取得|未拿到|当前不行|not solved/i.test(finalText)
-          && !/目标已由|已验证拿到/.test(finalText);
-        if (!unbroken || contRound >= 2 || clientCtl.signal.aborted
+        const verifiedDone = /已验证拿到|目标已由|验证通过|校验通过/.test(finalText)
+          && !/未验证|未突破/.test(finalText);
+        const unbroken = /未突破|未取得|未拿到|还没解出|未能解出|解不出来|当前不行|预算熔断|not solved/i.test(finalText);
+        if (budgetLeft > 0) {
+          const used = Number(out?.usage?.reply
+            ?? out?.usage?.completion_tokens)
+            || Math.ceil(finalText.length / 2); // 无 usage 按产出估，防预算永不扣
+          budgetLeft -= used;
+        }
+        if (!unbroken || verifiedDone || clientCtl.signal.aborted
             || !(solvingContext || mb.mode === 'execute')) break;
+        if (mb.tokenBudget !== 0 && budgetLeft <= 0) {
+          sse({ memchain_event: { event: 'progress', kind: 'budget-stop',
+            text: '未突破但用户设定 token 预算已累计耗尽，停止续跑（停止三条件之一）；调大预算或发继续可再跑' } });
+          break;
+        }
+        const step = LADDER[contRound % LADDER.length];
         sse({ memchain_event: { event: 'progress', kind: 'auto-continue',
-          text: `汇总未突破不终局，自动续跑探索第 ${contRound + 1} 轮（换表征/工具/分解，不读旧交付文档冒充验证）` } });
-        mb = { ...mb, task: `${String(mb.task || '')}\n\n【自动续跑第 ${contRound + 1} 轮】上一轮阶段报告（未突破，不是终局）：\n${finalText.slice(0, 6000)}\n继续探索：换表征/换工具/换分解、复核前提、先探活校验器通路；旧 WP/交付文档只作候选线索，须真 checker/校验器验证才算达成。` };
+          text: `汇总未突破不终局，自动续跑第 ${contRound + 1} 轮：${step}` } });
+        mb = { ...mb,
+          ...(mb.tokenBudget !== 0
+            ? { tokenBudget: budgetLeft } : {}),
+          task: `${baseTask}\n\n【自动续跑第 ${contRound + 1} 轮·${step}】上一轮阶段报告（未突破，不是终局）：\n${finalText.slice(0, 6000)}\n继续真探索；旧 WP/交付文档只作候选线索隔离，须真 checker/校验器验证才算达成；未验假设逐条回写成立/证伪清账。` };
         }
         narrate({ event: 'progress', kind: 'multi-done', text: '各路完成，主智能体已汇总' });
         flushDedupeSummary();
@@ -4232,7 +4259,13 @@ const server = createServer({ maxHeaderSize: 65536 }, async (req, res) => {
           out.finalMode = out.finalMode || mb.mode;
           out.modeSource = out.modeSource || mb.modeSource;
           out.solvingContext = solvingContext;
-          out.coreVersion = out.coreVersion || null;
+          out.coreVersion = out.coreVersion
+            || lastHealthBody?.coreVersion || null;
+          out.codeVersion = VERSION;
+          out.coreMismatch = out.coreVersion !== VERSION;
+          if (out.coreMismatch) sse({ memchain_event: {
+            event: 'progress', kind: 'core-mismatch',
+            text: `core 与代码不同版（core=${out.coreVersion || '未知'} 代码=${VERSION}），本轮机制以旧 core 为准，装同版安装包后才可证新机制生效` } });
           const laneTotal = Math.max(laneAggTokens,
             [...laneTokens.values()].reduce((a, n) => a + n, 0));
           const u = out.usage && typeof out.usage === 'object'

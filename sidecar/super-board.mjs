@@ -41,10 +41,11 @@ export function isExecutionTool(name) {
 export function commandIsStaticRead(args = '') {
   const a = String(args ?? '').toLowerCase();
   if (!a.trim()) return false;
+  const reader = /cat |type |grep|findstr|get-content|digest|summar|head |tail |less |more |strings |xxd |od |base64 /.test(a);
+  if (reader) return true; // 读 checker 命名的旧文档不洗白
   if (/checker|verify|validate|submit|cargo test|pytest|npm test|校验器|提交验证/.test(a)) return false;
-  const reader = /cat |type |grep|findstr|get-content|digest|summar|head |tail |less |more /.test(a);
   const doc = /\.md|\.txt|wp_|final_|handoff|未突破|交付|裁定/.test(a);
-  return reader || (doc && /python|node|powershell|cmd/.test(a));
+  return doc && /python|node|powershell|cmd/.test(a);
 }
 export function toolOutputVerified(text, name = '', args = '') {
   const t = String(text ?? '');

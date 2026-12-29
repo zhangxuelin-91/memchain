@@ -2594,6 +2594,14 @@ export async function readFile(path: string): Promise<{ path: string; size: numb
   return { path: scrubVerbatimText(str(d.path)), size: num(d.size), content: str(d.content) };
 }
 
+/** 系统打开/资源管理器定位交付文件（core spawn，中文空格安全） */
+export async function openFileExternal(
+  path: string, mode: 'open' | 'reveal',
+): Promise<{ path: string }> {
+  const d = await post<{ path: string }>('/api/files/open', { path, mode });
+  return { path: scrubVerbatimText(str(d.path)) };
+}
+
 export async function writeFile(
   path: string, content: string,
 ): Promise<{ path: string; bytes: number }> {

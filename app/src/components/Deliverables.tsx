@@ -3,6 +3,7 @@
 // 工作区里本对话期间新产生的文件。对话底部展示，右栏「文件」同源。
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { errText } from '../lib/ui';
+import { normalizeCopyPath } from '../lib/paths';
 import { createPortal } from 'react-dom';
 import * as api from '../lib/api';
 import { fmtSize } from '../lib/compose';
@@ -318,9 +319,11 @@ export function useDeliverables(enabled = true): Deliverable[] {
   return merged;
 }
 
-type OpenWay = 'view' | 'download' | 'copy' | 'mention';
+type OpenWay = 'view' | 'system' | 'reveal' | 'download' | 'copy' | 'mention';
 const WAYS: { id: OpenWay; label: string }[] = [
   { id: 'view', label: '在软件内查看' },
+  { id: 'system', label: '打开文件' },
+  { id: 'reveal', label: '在资源管理器中显示' },
   { id: 'download', label: '下载到本机' },
   { id: 'copy', label: '复制文件路径' },
   { id: 'mention', label: '引用到对话' },
@@ -1039,12 +1042,24 @@ export function DeliverableCard({ file, onMention }: {
       // 复制按 workPath 解析后的路径：裸名/相对路径贴到文件
       // 管理器里找不到（旧版复制的就是消息里的相对写法）
       try {
-        await navigator.clipboard.writeText(readPath);
-        s.showNotice(`已复制路径：${readPath}`);
-      } catch { s.showNotice(`复制失败，路径是：${readPath}`); }
+        const copyPath = normalizeCopyPath(readPath);
+        await navigator.clipboard.writeText(copyPath);
+        s.showNotice(`已复制路径：${copyPath}`);
+      } catch {
+        s.showNotice(`复制失败，路径是：${normalizeCopyPath(readPath)}`);
+      }
       return;
     }
     if (way === 'mention') { onMention?.(file.path); return; }
+    if (way === 'system' || way === 'reveal') {
+      try {
+        await api.openFileExternal(readPath,
+          way === 'reveal' ? 'reveal' : 'open');
+      } catch (e) {
+        s.showNotice(`「${file.name}」系统打开失败：${errText(e)}`);
+      }
+      return;
+    }
     if (busyRef.current) return;
     busyRef.current = true;
     setBusy(true);
@@ -1111,7 +1126,7 @@ export function DeliverableCard({ file, onMention }: {
             const r = arrowBtnRef.current?.getBoundingClientRect();
             if (r) {
               const left = Math.max(8, Math.min(r.right - 176, innerWidth - 184));
-              setMenuPos(innerHeight - r.bottom < 190
+              setMenuPos(innerHeight - r.bottom < 300
                 ? { left, bottom: innerHeight - r.top + 6 }
                 : { left, top: r.bottom + 6 });
             }

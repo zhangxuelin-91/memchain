@@ -3265,6 +3265,29 @@ pub(crate) fn handle_knowledge_search(req: &Json) -> Json {
     http_ok(vec![("hits".into(), Json::Arr(hits))])
 }
 
+
+/// 身份卡（0.7.13）：宿主运行时注入真实 provider/model，
+/// 模型不再靠翻日志/数据库自证身份。短、常驻、只生成一处。
+fn identity_block(provider: &str, model: &str, version: &str) -> String {
+    format!("【运行时身份·宿主注入】你是忆链 MemChain（记忆的忆、链接的链，不是恋人的恋），由 BEST 制作{}；本轮实际调用模型 {provider} / {model}（宿主配置名，替补切换以此为准）。架构：TAG+RAG+SLC 分层记忆、黑板多智能体、局域网协同、第三方模型导入不内置模型，Tauri+Rust+React。问你是谁/什么模型/什么 agent/什么架构直接据此答，禁止用工具查日志数据库自证；配置名不等于厂商底层型号，追问底层如实说只能确认到配置名。",
+        if version.is_empty() { String::new() } else { format!("，版本 {version}") })
+}
+/// 纯身份问窄匹配：整句只问身份才宿主直答，复合问落正常路。
+fn pure_identity_ask(text: &str) -> bool {
+    let t = text.trim();
+    t.chars().count() <= 60
+        && ["你是谁", "哪个模型", "什么模型", "用的模型", "哪个智能体",
+            "什么智能体", "什么agent", "什么 agent", "什么架构",
+            "谁制作", "谁做的", "什么版本", "哪个版本"]
+            .iter().any(|k| t.to_lowercase().contains(k))
+        && !["帮", "写", "改", "查", "做", "生成", "分析", "解", "顺便"]
+            .iter().any(|k| t.contains(k))
+}
+fn identity_answer(provider: &str, model: &str, version: &str) -> String {
+    format!("我是忆链 MemChain（记忆的忆、链接的链），由 BEST 制作{}。本轮实际模型是 {provider} / {model}。架构是 TAG+RAG+SLC 分层记忆 + 黑板多智能体 + 局域网协同，第三方模型导入、不内置模型，Tauri+Rust+React。",
+        if version.is_empty() { String::new() } else { format!("，版本 {version}") })
+}
+
 pub(crate) fn handle_chat_send(req: &Json, emit: &mut (dyn FnMut(Json) + Send)) -> Json {
     let ctx = ctx_of(req);
     let b = body_of(req);
@@ -3303,6 +3326,25 @@ pub(crate) fn handle_chat_send(req: &Json, emit: &mut (dyn FnMut(Json) + Send)) 
         Some(Json::Arr(items)) if !items.is_empty() => items.clone(),
         _ => return pre_err(400, "消息不能为空".to_string()),
     };
+    // 纯身份问宿主直答：零 token 毫秒级，不进工具环/记忆/知识组装
+    {
+        let last_user = raw_messages.iter().rev()
+            .find(|m| m.get("role").and_then(|v| v.as_str()) == Some("user"))
+            .and_then(|m| m.get("content")).and_then(|v| v.as_str())
+            .unwrap_or("");
+        if pure_identity_ask(last_user) {
+            let version = if !ctx.code_version.is_empty() {
+                ctx.code_version.clone()
+            } else { ctx.shell_version.clone() };
+            emit(Json::Obj(vec![
+                ("ok".into(), Json::Bool(true)),
+                ("event".into(), s("delta")),
+                ("content".into(), s(identity_answer(&provider_id, &model, &version))),
+                ("reasoningContent".into(), s("")),
+            ]));
+            return http_ok(vec![("phase".into(), s("stream"))]);
+        }
+    }
     let mut messages = parse_chat_messages(&b);
     // 上下文打包：超预算时早期对话只留提炼摘要、废话丢弃，
     // 最近原文与当前问题保留，提高窗口利用率（原文仍在记录里）
@@ -3632,6 +3674,13 @@ pub(crate) fn handle_chat_send(req: &Json, emit: &mut (dyn FnMut(Json) + Send)) 
         Some(c) => c,
         None => return pre_err(500, "模型客户端未就绪".to_string()),
     };
+    {
+        let version = if !ctx.code_version.is_empty() {
+            ctx.code_version.clone()
+        } else { ctx.shell_version.clone() };
+        messages.insert(0, ChatMessage::new("system",
+            identity_block(&provider_id, &model, &version)));
+    }
     let opts = ChatOptions {
         temperature: None,
         max_tokens: None,
@@ -3678,6 +3727,13 @@ pub(crate) fn handle_chat_send(req: &Json, emit: &mut (dyn FnMut(Json) + Send)) 
                 }
             }
         }
+        // STEP 账本按需激活：仅复现/WP/显式步骤任务进协议与对账
+        let step_active = messages.iter().rev()
+            .find(|m| m.role == "user")
+            .map(|m| memchain_agent::detect_reproduce(&m.content).is_some()
+                || m.content.contains("STEP[") || m.content.contains("WP")
+                || m.content.contains("检查点"))
+            .unwrap_or(false);
         let sandbox = if ctx.workspace.is_empty() {
             None
         } else {
@@ -3695,7 +3751,7 @@ pub(crate) fn handle_chat_send(req: &Json, emit: &mut (dyn FnMut(Json) + Send)) 
             messages.insert(0, ChatMessage::new("system", format!(
                 "【本机工具·通用电脑操作】你运行在用户电脑上，是真 agent：不只解 CTF，普通对话同样可用 list_dir/read_file/write_file/run_command/http_request/env_check/env_install/extract_archive/read_image/recon_file 控制电脑文件、整理/批量处理文件、跑脚本、查系统状态、部署软件与环境（缺什么部署什么：有 WSL 用 WSL、没有走本机 winget/pip，不必强装 WSL）、搭建项目并验证跑通。用户让你搞电脑上的事就直接动手做完给结果，不要只给教程、不要声称做不了。关键步骤系统会实时显示给用户（在做什么/为什么/结果），你也要在正文简述计划与结论。危险/不可逆操作（删文件、改系统配置、格式化、关机等）先在对话里说明影响并等用户确认再执行，权限档不够会被系统拦截。【CTF 工作流（仅解题时）】附件/二进制先 recon_file 内置画像再深挖；图片用 read_image；先 recon 摸清目标/附件，再分类 web/crypto/pwn/reverse/forensics/misc，写脚本验证假设，证据优先、绝不编造 flag，拿到后按题目 flag 格式校验并给出复现步骤。先 env_check 看工具清单，优先用专用工具（Web:nmap/ffuf/sqlmap，二进制:file/checksec/strings/readelf/gdb/pwntools，逆向:ghidra/r2/jadx/apktool，取证:binwalk/exiftool/tshark/foremost，密码:hashcat/john）不要手搓解析器/扫描器；工具缺失不要停下来问用户：env_install 直接自动部署（有 WSL 装进 WSL apt/pip、无 WSL 走 winget/本机 pip，缺什么部署什么），run_command shell=auto 自动路由 WSL/本机且缺工具自动部署后重试；部署失败明说替代才脚本兜底，不假装可用。只打比赛/授权目标，不要声称读不了本机文件。工作区：{}；当前权限档：{}（view 仅可查看、workspace 限工作区内修改、full 完全权限），越界会被拒绝并回错误，按错误调整或请用户切权限档。用户上传的附件：【附件：】块内已含正文；【图片附件：…· 路径】的路径可用 read_file/list_dir 核对；【附件：…· attachments/路径】是任意文件附件（zip 等），已落工作区，压缩包先 extract_archive 解压再读，docx/xlsx/pptx/pdf 附件正文已自动抽取进上下文（【文档正文抽取】块），需要后段用 read_file 读附件路径抽全文，普通文件用 read_file/run_command 处理，不要声称读不了附件。需要文件内容时先调用工具再回答。系统有死循环检测：同工具同参数累计3次、同文件同内容重写、近似内容无验证连写、连续多轮零关键点都会被执行前拦截并强制换假设，主动换路不要撞墙。{}",
                 strip_verbatim_str(&ctx.workspace), chat_perm_mode,
-                memchain_agent::STEP_PROTOCOL)));
+                if step_active { memchain_agent::STEP_PROTOCOL } else { "" })));
             let mut tools = builtin_tools();
             if let Some(r) = &registry {
                 tools.extend(r.openai_tools());
@@ -3725,7 +3781,8 @@ pub(crate) fn handle_chat_send(req: &Json, emit: &mut (dyn FnMut(Json) + Send)) 
             // CHECK 对证跨轮记账，跳步与未对证收尾真拦截
             let mut steps = memchain_agent::StepLedger::new();
             let mut result_hashes: HashSet<u64> = HashSet::new();
-            let mut wrap_up_reason: Option<String> = None;
+            let mut verified_any = false;
+            let mut unfinished_rounds = 0usize;
             let mut _round = 0usize;
             'tool_loop: loop {
                 // 0.4.95 详细流程：每轮先发进度事件，前端实时
@@ -3771,8 +3828,8 @@ pub(crate) fn handle_chat_send(req: &Json, emit: &mut (dyn FnMut(Json) + Send)) 
                     // 入账；还有步未对证/卡步就拦回补步（上限
                     // 3 次，超限放行并明示未验证），不许跳步
                     // 直接给结论
-                    let _ = steps.ingest_text(&completion.text);
-                    if let Some(directive) = steps.final_gate() {
+                    if step_active { let _ = steps.ingest_text(&completion.text); }
+                    if let Some(directive) = if step_active { steps.final_gate() } else { None } {
                         emit(Json::Obj(vec![
                             ("ok".into(), Json::Bool(true)),
                             ("event".into(), s("progress")),
@@ -3785,6 +3842,31 @@ pub(crate) fn handle_chat_send(req: &Json, emit: &mut (dyn FnMut(Json) + Send)) 
                         messages.push(ChatMessage::new(
                             "assistant", completion.text.clone()));
                         messages.push(ChatMessage::new("system", directive));
+                        continue 'tool_loop;
+                    }
+                    // 未突破永不终局（单聊）：已真跑工具、未真
+                    // 验证、模型自报未完成就拦回按恢复阶梯
+                    // 续跑，不许把阶段报告当最终回答交付。
+                    // 停止只认用户断流/真验证/预算（本环无预算）。
+                    if executed_any && !verified_any
+                        && memchain_agent::self_report_unfinished(&completion.text) {
+                        unfinished_rounds += 1;
+                        emit(Json::Obj(vec![
+                            ("ok".into(), Json::Bool(true)),
+                            ("event".into(), s("progress")),
+                            ("phase".into(), s("auto-continue")),
+                            ("round".into(), Json::Num((_round + 1).to_string())),
+                            ("text".into(), s(format!(
+                                "未突破不终局，自动续跑第 {unfinished_rounds} 轮：{}",
+                                memchain_agent::recovery_directive(unfinished_rounds)))),
+                        ]));
+                        messages.push(ChatMessage::new(
+                            "assistant", completion.text.clone()));
+                        messages.retain(|m| !m.content
+                            .starts_with("【未突破自动续跑】"));
+                        messages.push(ChatMessage::new("system", format!(
+                            "【未突破自动续跑】上一段是阶段报告不是终局，继续真调用工具推进，不要只复述。{}。旧 WP/交付/裁定文档只作候选线索隔离，结论只认本轮真 checker/校验器/测试验证；禁止判无解。",
+                            memchain_agent::recovery_directive(unfinished_rounds))));
                         continue 'tool_loop;
                     }
                     let final_text = if steps.final_gate_exhausted() {
@@ -3948,6 +4030,7 @@ pub(crate) fn handle_chat_send(req: &Json, emit: &mut (dyn FnMut(Json) + Send)) 
                     if executed && !is_error { round_successes += 1; }
                     if executed && !is_error && (memchain_agent::tool_event_verified_args(&call.name, &call.arguments, &text)) {
                         round_keypoints += 1;
+                        verified_any = true;
                     }
                     if executed {
                         if let Some(warn) = repeat_failures.record(
@@ -3997,8 +4080,7 @@ pub(crate) fn handle_chat_send(req: &Json, emit: &mut (dyn FnMut(Json) + Send)) 
                 let pivot_msg = guard.record_round(round_keypoints, round_new_results);
                 let decision = continuation.record_round_ex(
                     round_new_results, round_successes, round_keypoints);
-                if !matches!(decision,
-                    Some(memchain_agent::ContinueDecision::WrapUpNoProgress { .. })) {
+                {
                     if let Some(msg) = &pivot_msg {
                         emit(Json::Obj(vec![
                             ("ok".into(), Json::Bool(true)),
@@ -4040,23 +4122,13 @@ pub(crate) fn handle_chat_send(req: &Json, emit: &mut (dyn FnMut(Json) + Send)) 
                         if pivot_msg.is_none() {
                             messages.retain(|m| !m.content.starts_with("【换思路】"));
                             messages.push(ChatMessage::new("system", format!(
-                                "【换思路】已跑 {_round} 轮无关键点突破，系统不收尾、换思路第 {pivot_round} 轮：题肯定有解，是当前路不对。停当前做法，列至少 3 个互斥假设按成本排序各做最小探针（出题人角度巧路/常规正路/换入口工具），证伪即淘汰；缺工具 env_install 自动部署；禁止说没有解/解不出来，只能报未突破+下一步。")));
+                                "【换思路】已跑 {_round} 轮无关键点突破，系统不收尾、恢复阶梯第 {pivot_round} 轮：{}。列互斥假设按成本排序各做最小探针，证伪即淘汰并回写假设账本；缺工具 env_install 自动部署；禁止判无解。", memchain_agent::recovery_directive(pivot_round))));
                         }
-                    }
-                    Some(memchain_agent::ContinueDecision::WrapUpNoProgress { stall_windows }) => {
-                        wrap_up_reason = Some(format!(
-                            "换思路多轮仍无关键点（连续 {stall_windows} 窗），本轮报未突破"));
-                        break 'tool_loop;
                     }
                     None => {}
                 }
             }
-            if !fallback_stream {
-                if let Some(reason) = &wrap_up_reason {
-                    messages.push(ChatMessage::new("system", format!(
-                        "工具环{reason}：不要再调用工具，基于已拿到的工具结果直接给出最终回答；禁止说没有解/解不出来/放弃，只能报「未突破」+已试方向与证据+下一步换什么路线扩路。")));
-                }
-            } else {
+            if fallback_stream {
                 messages.insert(0, ChatMessage::new("system",
                     "【本机工具不可用】当前模型/提供商不支持 function calling，本轮不能调用本机工具；需要读文件时如实说明，并请用户换支持工具调用的模型或把内容粘贴/上传附件。"));
             }
@@ -5453,7 +5525,6 @@ impl memchain_agent::AgentCaller for MultiToolCaller {
         // 0.7.7 路D 逐步对证账本（与单聊同口径）
         let mut steps = memchain_agent::StepLedger::new();
         let mut result_hashes: HashSet<u64> = HashSet::new();
-        let mut wrap_up_reason: Option<String> = None;
         let mut _round = 0usize;
         'lane_loop: loop {
             if hard_cap.is_some_and(|cap| _round >= cap) { break; }
@@ -5784,8 +5855,7 @@ impl memchain_agent::AgentCaller for MultiToolCaller {
                 let pivot_msg = guard.record_round(round_keypoints, round_new_results);
                 let decision = continuation.record_round_ex(
                     round_new_results, round_successes, round_keypoints);
-                if !matches!(decision,
-                    Some(memchain_agent::ContinueDecision::WrapUpNoProgress { .. })) {
+                {
                     if let Some(msg) = &pivot_msg {
                         on_event("thinking", &format!(
                             "死循环检测：连续 {} 轮零关键点，强制换假设（旧探针已拉黑）",
@@ -5807,13 +5877,8 @@ impl memchain_agent::AgentCaller for MultiToolCaller {
                         if pivot_msg.is_none() {
                             messages.retain(|m| !m.content.starts_with("【换思路】"));
                             messages.push(ChatMessage::new("system", format!(
-                                "【换思路】已跑 {_round} 轮无关键点，系统不收尾、换思路第 {pivot_round} 轮：题肯定有解，是当前路不对。停当前做法，列互斥假设做最小探针证伪淘汰，缺工具 env_install 自动部署；禁止说没有解/解不出来，本步产出写 FACT/INTENT 换路方向。")));
+                                "【换思路】已跑 {_round} 轮无关键点，系统不收尾、恢复阶梯第 {pivot_round} 轮：{}。列互斥假设做最小探针证伪淘汰并回写账本，缺工具 env_install 自动部署；禁止判无解。", memchain_agent::recovery_directive(pivot_round))));
                         }
-                    }
-                    Some(memchain_agent::ContinueDecision::WrapUpNoProgress { stall_windows }) => {
-                        wrap_up_reason = Some(format!(
-                            "换思路多轮仍无关键点（连续 {stall_windows} 窗），本路报未突破交主路扩路"));
-                        break 'lane_loop;
                     }
                     None => {}
                 }
@@ -5821,12 +5886,10 @@ impl memchain_agent::AgentCaller for MultiToolCaller {
         }
         messages.push(ChatMessage::new(
             "system",
-            match &wrap_up_reason {
-                Some(reason) => format!(
-                    "工具环{reason}：不要再调用工具，基于已拿到的工具结果直接给出本步产出；禁止说没有解/解不出来，只能报未突破+已试证据+下一步换路方向（FACT/INTENT）。"),
-                None if correction && correction_protocol => "纠偏核对轮次已到，不要再调用工具，基于已核对的事实只输出纠偏协议行（INTENT/ELIMINATE/GOAL），最多 8 行。".to_string(),
-                None if correction => "纠偏核对轮次已到，不要再调用工具，基于已核对的事实给纠偏要点（分歧/漏洞/新角度）。".to_string(),
-                None => "规划步轮次已到（bootstrap 限轮），不要再调用工具，基于已拿到的工具结果直接给出本步产出；信息不足就如实说明缺什么。".to_string(),
+            match () {
+                _ if correction && correction_protocol => "纠偏核对轮次已到，不要再调用工具，基于已核对的事实只输出纠偏协议行（INTENT/ELIMINATE/GOAL），最多 8 行。".to_string(),
+                _ if correction => "纠偏核对轮次已到，不要再调用工具，基于已核对的事实给纠偏要点（分歧/漏洞/新角度）。".to_string(),
+                _ => "规划步轮次已到（bootstrap 限轮），不要再调用工具，基于已拿到的工具结果直接给出本步产出；信息不足就如实说明缺什么。".to_string(),
             },
         ));
         let model_started = std::time::Instant::now();
@@ -6522,6 +6585,86 @@ pub(crate) fn handle_files_list(req: &Json) -> Json {
                 ),
             ]),
             Err(e) => http_err(403, e.to_string()),
+        }
+    })
+}
+
+
+/// 系统打开/资源管理器定位（0.7.13）：交付文件卡「打开文件/
+/// 在资源管理器中显示」。路径经沙箱 resolve 校验（不锁当前
+/// 目录，绝对路径按权限档判定），canonicalize 后 spawn 系统
+/// 命令不经 shell 拼接，中文/空格安全；失败明示不假成功。
+pub(crate) fn handle_files_open(req: &Json) -> Json {
+    let ctx = ctx_of(req);
+    let b = body_of(req);
+    let path = match pick_str(req, &b, &["path"]) {
+        Some(p) if !p.trim().is_empty() => p,
+        _ => return http_err(400, "缺 path"),
+    };
+    if path.contains('"') || path.chars().any(|c| c.is_control()) {
+        return http_err(400, "路径含非法字符，拒绝系统打开");
+    }
+    let reveal = pick_str(req, &b, &["mode"]).as_deref() == Some("reveal");
+    with_store(req, |store| {
+        let (sb, _mode) = match sandbox_for(store, &ctx.workspace) {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        let resolved = match sb.resolve(Path::new(&path), false) {
+            Ok(v) => v,
+            Err(e) => return http_err(403, e.to_string()),
+        };
+        let resolved = match std::fs::canonicalize(&resolved) {
+            Ok(v) => v,
+            Err(_) => return http_err(404,
+                format!("文件不存在：{}", resolved.display())),
+        };
+        #[cfg(target_os = "windows")]
+        let mut cmd = {
+            use std::os::windows::process::CommandExt;
+            let win = strip_verbatim_str(
+                &resolved.display().to_string().replace('/', "\\"));
+            if !reveal && resolved.is_file() {
+                let mut c = std::process::Command::new("rundll32.exe");
+                c.arg("url.dll,FileProtocolHandler").arg(&win);
+                c
+            } else {
+                let mut c = std::process::Command::new("explorer.exe");
+                if reveal && resolved.is_file() {
+                    // explorer 自有解析器：引号只包路径段，raw_arg 精确形态
+                    c.raw_arg(format!("/select,\"{win}\""));
+                } else {
+                    c.arg(&win);
+                }
+                c
+            }
+        };
+        #[cfg(target_os = "macos")]
+        let mut cmd = {
+            let mut c = std::process::Command::new("open");
+            if reveal { c.arg("-R"); }
+            c.arg(&resolved);
+            c
+        };
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        let mut cmd = {
+            let mut c = std::process::Command::new("xdg-open");
+            c.arg(if reveal && resolved.is_file() {
+                resolved.parent().map(|p| p.to_path_buf())
+                    .unwrap_or_else(|| resolved.clone())
+            } else { resolved.clone() });
+            c
+        };
+        cmd.stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        match cmd.spawn() {
+            Ok(_) => http_ok(vec![
+                ("path".into(), s(strip_verbatim_str(
+                    &resolved.display().to_string()))),
+                ("mode".into(), s(if reveal { "reveal" } else { "open" })),
+            ]),
+            Err(e) => http_err(500, format!("系统打开失败：{e}")),
         }
     })
 }
@@ -9718,6 +9861,18 @@ mod tests {
             Some(400.0),
             "{v:?}"
         );
+    }
+
+    #[test]
+    fn identity_ask_narrow_and_card() {
+        assert!(pure_identity_ask("你是谁 你是哪一个模型 用的是哪一个智能体"));
+        assert!(pure_identity_ask("你什么架构？谁制作的"));
+        assert!(!pure_identity_ask("你用的什么模型？顺便帮我改这段话"));
+        assert!(!pure_identity_ask("帮我分析这个模型为什么慢"));
+        let card = identity_block("wb", "cn:deepseek-v4.1-flash", "0.7.13");
+        assert!(card.contains("忆链 MemChain") && card.contains("BEST"));
+        assert!(card.contains("wb / cn:deepseek-v4.1-flash"));
+        assert!(card.contains("链接的链"));
     }
 
     #[test]

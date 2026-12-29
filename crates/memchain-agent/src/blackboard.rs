@@ -497,17 +497,21 @@ pub fn tool_event_verified(name: &str, output: &str) -> bool {
 pub fn command_is_static_read(args: &str) -> bool {
     let a = args.to_ascii_lowercase();
     if a.trim().is_empty() { return false; }
+    let reader = ["cat ", "type ", "grep", "findstr", "get-content",
+        "digest", "summar", "head ", "tail ", "less ", "more ",
+        "strings ", "xxd ", "od ", "base64 "]
+        .iter().any(|k| a.contains(k));
+    // 读取命令永不验证：cat checker.md 含 checker 字样
+    // 也是读旧文档，验证词不能把静态读取洗白
+    if reader { return true; }
     let verifier = ["checker", "verify", "validate", "submit",
         "cargo test", "pytest", "npm test", "校验器", "提交验证"]
         .iter().any(|k| a.contains(k));
     if verifier { return false; }
-    let reader = ["cat ", "type ", "grep", "findstr", "get-content",
-        "digest", "summar", "head ", "tail ", "less ", "more "]
-        .iter().any(|k| a.contains(k));
     let doc = [".md", ".txt", "wp_", "final_", "handoff", "未突破",
         "交付", "裁定"].iter().any(|k| a.contains(k));
-    reader || (doc && ["python", "node", "powershell", "cmd"]
-        .iter().any(|k| a.contains(k)))
+    doc && ["python", "node", "powershell", "cmd"]
+        .iter().any(|k| a.contains(k))
 }
 /// 带参数的工具事件验证判定：静态读取命令永不验证成功。
 pub fn tool_event_verified_args(name: &str, args: &str, output: &str) -> bool {
@@ -755,10 +759,12 @@ impl Blackboard {
         let score = self.facts.first()
             .map(|f| crate::setter::score_points_from_task(&f.text))
             .unwrap_or(300);
-        // G1：已派过探针的假设不再重复派活（探针完成即清账，
-        // 不结论的也不靠重复派活空转，靠新 fact 再触发 reason）
+        // 假设清账：探针在跑不重复派；探针已完成却没回写
+        // 裁决（未清账）必须再派清账探针换方法逼结论，
+        // 不能让假设永挂未验、账本假装在推进
         let probed: std::collections::BTreeSet<usize> = self.intents
             .iter()
+            .filter(|i| !i.done && i.eliminated.is_none())
             .filter_map(|i| i.text.strip_prefix("验证假设 H"))
             .filter_map(|r| r.chars().take_while(|c| c.is_ascii_digit())
                 .collect::<String>().parse::<usize>().ok())
@@ -786,9 +792,13 @@ impl Blackboard {
             .and_then(|r| r.text.parse::<usize>().ok())
             .and_then(|id| cands.iter().find(|h| h.id == id).copied())
         else { return false; };
+        let prior = self.intents.iter()
+            .filter(|i| i.text.starts_with(&format!("验证假设 H{}：", h.id)))
+            .count();
         let text = format!(
-            "验证假设 H{}：{}（最小探针区分成败，证伪即淘汰换下一条）[成本:低][方法:假设探针]",
-            h.id, h.text);
+            "验证假设 H{}：{}（最小探针区分成败，证伪即淘汰换下一条；报告必须带证据写明 H{} 成立/证伪清账）[成本:低][方法:{}]",
+            h.id, h.text, h.id,
+            if prior == 0 { "假设探针" } else { "假设清账探针" });
         let refs = vec![self.facts.iter().rev()
             .find(|f| f.id != 0 && f.evidence.is_some())
             .map(|f| f.id).unwrap_or(0)];
@@ -3347,6 +3357,13 @@ mod tests {
             "{\"command\":\"cat WP_裁定.md\"}", "验证成功 flag{old_1}"));
         assert!(tool_event_verified_args("run_command",
             "{\"command\":\"python checker.py flag{x}\"}", "correct"));
+        // 旧文档隔离：读 checker 命名的旧文档不洗白
+        assert!(!tool_event_verified_args("run_command",
+            "{\"command\":\"cat checker_裁定.md\"}",
+            "验证成功 flag{old_1}"));
+        assert!(!tool_event_verified_args("run_command",
+            "{\"command\":\"strings WP_final.txt\"}",
+            "correct flag{old_1}"));
         assert!(tool_event_verified_args("run_command",
             "{\"command\":\"python solve.py\"}", "checker correct flag{x}"));
         b.record_tool_event("路2", "run_command",
@@ -3597,7 +3614,18 @@ mod tests {
         // 已派探针不重复派活
         b.ingest("HYPOTHESIS[中]: 校验是 CRC32", "a");
         assert!(b.add_next_hypothesis_intent());
-        assert!(!b.add_next_hypothesis_intent(), "同一假设不重复派探针");
+        assert!(!b.add_next_hypothesis_intent(), "探针在跑不重复派");
+        // 探针完成未回写裁决：再派清账探针，不许永挂未验
+        let probe = b.intents.iter().rev()
+            .find(|i| i.text.starts_with("验证假设 H")).unwrap().id;
+        let worker = "路1";
+        assert!(b.complete_with_report(probe, worker,
+            "FACT: 探针跑完数值 42 | 证据：run_command 输出 42"));
+        assert_eq!(b.unverified_hypotheses(), 1, "没裁决不清账");
+        let before = b.intents.len();
+        assert!(b.add_next_hypothesis_intent(), "未清账须再派");
+        assert!(b.intents.len() > before
+            && b.intents.last().unwrap().text.contains("清账"));
     }
     #[test]
     fn g3_seed_table_numbered_and_body_ref_fallback() {

@@ -71,7 +71,7 @@ pub use stepcheck::{
 };
 pub use continuation::{
     absorb_tokens, compact_transcript, discuss_extension_secs, novelty_ratio,
-    ContinueDecision, RepeatFailureTracker, ToolContinuation, DISCUSS_COMPACT_CHARS, DISCUSS_NOVELTY_MIN,
+    recovery_directive, ContinueDecision, RepeatFailureTracker, ToolContinuation, DISCUSS_COMPACT_CHARS, DISCUSS_NOVELTY_MIN,
     DISCUSS_STALL_ROUNDS,
 };
 pub use execute::{

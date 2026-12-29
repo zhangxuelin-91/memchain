@@ -16,3 +16,22 @@ export function scrubVerbatimText(text: string): string {
     .replace(/\\\\\?\\(?=[A-Za-z]:)/g, '')
     .replace(/\/\/\?\/(?=[A-Za-z]:)/g, '');
 }
+
+/**
+ * 复制路径规范化（0.7.13）：Windows 盘符/UNC 统一反斜杠、
+ * 文件末尾不带斜杠（根 C:\ 除外）；其余统一正斜杠去尾斜杠。
+ * 旧版拼接硬编码 / 与后端反斜杠混排（C:/ws/out\a.pdf），
+ * 粘贴到资源管理器别扭。幂等，不动大小写/中文/空格。
+ */
+export function normalizeCopyPath(path: string): string {
+  const p = scrubVerbatimText(path.trim());
+  if (!p) return '';
+  if (/^https?:\/\//i.test(p)) return p;
+  if (/^[A-Za-z]:/.test(p) || p.startsWith('\\\\') || /^\/\/[^/]+\//.test(p)) {
+    const unc = p.startsWith('\\\\') || /^\/\/[^/]+\//.test(p);
+    let win = p.replace(/\//g, '\\').replace(/\\{2,}/g, '\\');
+    if (unc) win = '\\\\' + win.replace(/^\\+/, '');
+    return /^[A-Za-z]:\\$/.test(win) ? win : win.replace(/\\+$/, '');
+  }
+  return p.replace(/\\/g, '/').replace(/\/+$/, '') || '/';
+}

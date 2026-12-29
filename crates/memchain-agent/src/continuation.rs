@@ -16,7 +16,8 @@
 //!   停发言（停滞收尾），不靠轮数上限救场。
 //! - 商讨记录超阈值不再停：就地压缩（头+尾+省略明示）
 //!   后继续，上下文有界、推理不断。
-//! 用户停止/GOAL 早停/收敛仍是即时停止条件，不受影响。
+//! 停止只认三条件：用户停止、真验证达成（GOAL 早停）、
+//! 用户设定的资源预算耗尽；未突破/零进展只触发恢复阶梯。
 
 use std::collections::HashSet;
 
@@ -26,9 +27,19 @@ pub const TOOL_WINDOW_FIRST: usize = 30;
 pub const TOOL_WINDOW_MAX: usize = 60;
 /// 连续零进展窗数达到此值才收尾（给一次换思路机会）。
 pub const TOOL_STALL_WINDOWS: usize = 2;
-/// 零突破换思路轮数上限：每轮注入互斥新假设继续跑，
-/// 换满仍零关键点才收尾本路报未突破（主路扩路接力）。
-pub const TOOL_PIVOT_ROUNDS: usize = 3;
+/// 卡住恢复阶梯（每轮换一种打法，轮完循环升级）：
+/// 未突破不是终局——停止只认三条件：用户停止、真验证
+/// 达成、用户设定的资源预算耗尽（预算在调用层记账）。
+/// 阶梯本身不设轮数上限，防同一种换法反复空转。
+pub fn recovery_directive(pivot_round: usize) -> &'static str {
+    match pivot_round.saturating_sub(1) % 5 {
+        0 => "换表征：同一问题换数据表示/编码/视角重述（字节↔结构↔约束↔图），在新表征上找旧表征看不见的异常，做最小探针",
+        1 => "换工具/入口：禁用当前工具组合与入口，换现成专用工具/数据源/接口复核，缺工具自动部署，先探活校验通路",
+        2 => "换分解：把目标拆成可独立验证的子目标/检查点，逐个对证，卡在哪步只攻哪步，不整题硬啃",
+        3 => "对立路：假设当前主假设的对立面成立，专找能推翻主路的反证探针；对立路与主路证据对账，输者淘汰",
+        _ => "假设账本清账+旧文档隔离：未验假设逐条给证伪探针并回写成立/证伪；旧 WP/交付/裁定文档只作候选线索隔离，结论只认本轮真工具验证；复核题面前提有无误读",
+    }
+}
 /// 商讨新颖度达标线：发言中新词占比 >= 此值算仍有进展。
 pub const DISCUSS_NOVELTY_MIN: f64 = 0.12;
 /// 商讨单路连续低新颖度轮数达到此值，该路停滞收尾。
@@ -45,9 +56,6 @@ pub enum ContinueDecision {
     /// 零突破换思路（0.7.2 不停不停）：连续零进展窗后不
     /// 收尾，注入换思路方向继续跑；pivot_round 第几轮换路。
     Pivot { pivot_round: usize, stall_windows: usize },
-    /// 换思路多轮仍零进展才收尾本路（报未突破+下一步，
-    /// 不是判无解）：连续零进展窗数。
-    WrapUpNoProgress { stall_windows: usize },
 }
 
 /// 单聊工具环续跑策略：逐轮记录进展信号，窗末裁决。
@@ -145,21 +153,16 @@ impl ToolContinuation {
         } else {
             self.stall_windows += 1;
             if self.stall_windows >= TOOL_STALL_WINDOWS {
-                if self.pivot_rounds < TOOL_PIVOT_ROUNDS {
-                    // 不停不停：零突破换思路扩路继续，不收尾
-                    self.pivot_rounds += 1;
-                    self.stall_windows = 0;
-                    self.window = TOOL_WINDOW_FIRST;
-                    self.extensions += 1;
-                    Some(ContinueDecision::Pivot {
-                        pivot_round: self.pivot_rounds,
-                        stall_windows: TOOL_STALL_WINDOWS,
-                    })
-                } else {
-                    Some(ContinueDecision::WrapUpNoProgress {
-                        stall_windows: self.stall_windows,
-                    })
-                }
+                // 未突破永不终局：按恢复阶梯换打法继续，
+                // 轮数不封顶（停止只认用户停/真验证/预算）
+                self.pivot_rounds += 1;
+                self.stall_windows = 0;
+                self.window = TOOL_WINDOW_FIRST;
+                self.extensions += 1;
+                Some(ContinueDecision::Pivot {
+                    pivot_round: self.pivot_rounds,
+                    stall_windows: TOOL_STALL_WINDOWS,
+                })
             } else {
                 // 首个零进展窗不硬停：给一窗换思路，窗长
                 // 收回首窗，尽快复检是否真停滞。
@@ -328,7 +331,7 @@ mod tests {
     }
 
     #[test]
-    fn tool_loop_wraps_up_only_after_stall_windows() {
+    fn tool_loop_never_wraps_up_unbroken_pivots_forever() {
         let mut p = ToolContinuation::new();
         // 首窗零新结果（成功但全重复）→ 不硬停，给一窗换思路
         assert_eq!(run_window(&mut p, 30, 0),
@@ -336,13 +339,22 @@ mod tests {
         // 第二窗仍零进展 → 换思路继续（不停不停），不收尾
         assert!(matches!(run_window(&mut p, 30, 0),
             Some(ContinueDecision::Pivot { pivot_round: 1, .. })));
-        // 换思路 3 轮仍零关键点才收尾本路
-        let mut last = None;
-        for _ in 0..8 {
-            if let Some(d) = run_window(&mut p, 30, 0) { last = Some(d); }
+        // 换思路多轮仍零关键点也不终局：阶梯轮换续跑
+        let mut pivots = 0;
+        for _ in 0..20 {
+            if let Some(ContinueDecision::Pivot { pivot_round, .. }) =
+                run_window(&mut p, 30, 0) {
+                pivots += 1;
+                assert!(pivot_round >= 2);
+            }
         }
-        assert!(matches!(last,
-            Some(ContinueDecision::WrapUpNoProgress { .. })), "{last:?}");
+        assert!(pivots >= 5, "未突破须持续换打法续跑: {pivots}");
+        let ladder: Vec<_> = (1..=5).map(recovery_directive).collect();
+        assert!(ladder[0].contains("换表征") && ladder[1].contains("换工具")
+            && ladder[2].contains("换分解") && ladder[3].contains("对立路")
+            && ladder[4].contains("清账"));
+        assert_eq!(recovery_directive(6), recovery_directive(1),
+            "阶梯轮完循环，不停");
     }
 
     #[test]
