@@ -44,13 +44,13 @@ check('初始 flag 未拿到', sec(wp, 'flag').includes('尚未拿到'));
 // 2 事实逐条增长，WP 同步更新
 b.ingest('FACT: 变换是逐字节异或，密钥单字节 | 证据：grep 命中 def transform，key ^ 0x5a', 'explore1');
 wp = wpAt(snaps.length - 1);
-check('F1 入板后关键事实同步出现带证据',
-  sec(wp, 'facts').includes('F1') && sec(wp, 'facts').includes('grep'));
-b.ingest('INTENT[F1]: 爆破单字节密钥还原明文', 'reason');
+check('变换事实入板后关键事实同步出现带证据',
+  sec(wp, 'facts').includes('F2') && sec(wp, 'facts').includes('grep'));
+b.ingest('INTENT[F2]: 爆破单字节密钥还原明文', 'reason');
 b.ingest('FACT: 猜测密钥是 0x5a', 'explore2'); // 缺证据
 wp = wpAt(snaps.length - 1);
-check('思路链意图→事实路径', sec(wp, 'chain').includes('I0')
-  && sec(wp, 'chain').includes('F1'));
+check('思路链意图→事实路径', sec(wp, 'chain').includes('I1')
+  && sec(wp, 'chain').includes('F2'));
 check('缺证据事实不进关键事实', !sec(wp, 'facts').includes('猜测密钥'));
 check('缺证据事实降猜测/待验证', sec(wp, 'open').includes('猜测/待验证')
   && sec(wp, 'open').includes('猜测密钥'));
@@ -61,19 +61,19 @@ const sig1 = wpSignature({ title: 'xor 入门', board: snaps.at(-1), trace });
 const sig2 = wpSignature({ title: 'xor 入门', board: snaps.at(-1), trace });
 check('同输入签名不变（不重生成不闪烁）', sig1 === sig2);
 b.ingest('FACT: 密钥 0x5a 是诱饵，远端校验不通过 | 证据：提交返回 wrong', 'explore2');
-b.ingest('REFUTE F2: 0x5a 已被远端证伪', 'explore2');
+b.ingest('REFUTE F3: 0x5a 已被远端证伪', 'explore2');
 const sig3 = wpSignature({ title: 'xor 入门', board: snaps.at(-1), trace });
 check('新事实签名变化触发更新', sig3 !== sig1);
 wp = wpAt(snaps.length - 1);
-check('被证伪事实进弯路与排除', sec(wp, 'detours').includes('F2')
+check('被证伪事实进弯路与排除', sec(wp, 'detours').includes('F3')
   && sec(wp, 'detours').includes('已证伪'));
 check('被证伪事实离开猜测段', !sec(wp, 'open').includes('猜测密钥'));
 
 // 4 拿到 flag：默认只写形态，全文不出现在任何段
 b.ingest(`FACT: 真密钥爆破得明文 ${FLAG}，本地复现验证一致 | 证据：$ python3 solve.py 输出明文，往返验证通过`, 'explore1');
-b.complete(0, 'explore1');
+b.complete(1, 'explore1');
 b.recordToolEvent({ source: 'explore1', name: 'run_command', output: `solve.py 输出 ${FLAG} 往返验证通过` });
-b.ingest(`GOAL[F1,F4]: 已解出 ${FLAG}`, 'explore1');
+b.ingest(`GOAL[F2,F6]: 已解出 ${FLAG}`, 'explore1');
 wp = wpAt(snaps.length - 1);
 const md = renderWriteupMarkdown('xor 入门', wp);
 check('flag 段只写形态', sec(wp, 'flag').includes('flag{xo…26}')

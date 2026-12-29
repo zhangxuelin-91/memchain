@@ -70,8 +70,13 @@ impl Coverage {
 /// 可供性指纹：确定性信号→工具包（类别软标签多标签，不塞长提示）。
 pub fn affordance_tools(signals: &[&str]) -> Vec<&'static str> {
     let mut v: Vec<&'static str> = vec![];
-    let has = |k: &str| signals.iter().any(|s| s.contains(k));
-    if has("elf") || has("pe") { v.extend(["checksec", "ghidra/radare2", "pwntools"]); }
+    let lowered: Vec<String> = signals.iter()
+        .map(|s| s.to_ascii_lowercase()).collect();
+    let has = |k: &str| lowered.iter().any(|s| s.contains(k));
+    // "pe" 裸子串会误命中 open/type，须带边界信号
+    if has("elf") || has(".exe") || has("pe binary") || has("pe文件") {
+        v.extend(["checksec", "ghidra/radare2", "pwntools"]);
+    }
     if has("rsa") || has("modulus") { v.extend(["sage/z3", "factordb查询", "RsaCtfTool"]); }
     if has("http") || has("web") { v.extend(["curl探针", "ffuf", "sqlmap"]); }
     if has("pcap") || has("image") { v.extend(["tshark", "exiftool", "binwalk", "steghide"]); }
@@ -79,6 +84,117 @@ pub fn affordance_tools(signals: &[&str]) -> Vec<&'static str> {
     if has("model") || has("npz") { v.extend(["numpy画像", "onnxruntime"]); }
     if v.is_empty() { v.push("recon_file画像"); }
     v.sort(); v.dedup(); v
+}
+
+// ---- 0.7.7 C路接线适配层：把黑板/题面确定性信号喂给上面
+// 的纯函数，真调用点在 solution_gate（Coverage 门控）、
+// blackboard claim_next/add_next_hypothesis_intent（rank/
+// probe_value 排序）、bootstrap_prompt（affordance 工具提示）。
+
+/// 题面分值解析（"400分"/"400 分"/"400pts"），无则默认 300。
+/// 只认数字紧跟分/pts 的形态，年份/端口等裸数字不误认。
+pub fn score_points_from_task(task: &str) -> u32 {
+    let chars: Vec<char> = task.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i].is_ascii_digit() {
+            let start = i;
+            while i < chars.len() && chars[i].is_ascii_digit() { i += 1; }
+            let tail: String = chars[i..].iter().take(5)
+                .collect::<String>().trim_start().to_ascii_lowercase();
+            if tail.starts_with('分') || tail.starts_with("pts")
+                || tail.starts_with("points") {
+                if let Ok(n) = chars[start..i].iter()
+                    .collect::<String>().parse::<u32>() {
+                    if (10..=10_000).contains(&n) { return n; }
+                }
+            }
+        } else { i += 1; }
+    }
+    300
+}
+
+/// 意图文本→出题人假设（确定性估算，不用模型自评分）：
+/// 异常/巧路信号计 explains_anomalies，穷举/爆破计额外假设
+/// 与高探针成本，[成本:低/中/高] 标签定探针墙钟，引用事实
+/// 数+新颖度定信息增益。claim_next 用 probe_value 排序。
+pub fn hypothesis_from_intent(text: &str, refs: usize,
+    novelty: f64) -> Hypothesis {
+    let low = text.to_ascii_lowercase();
+    let hit = |ks: &[&str]| ks.iter()
+        .filter(|k| low.contains(*k) || text.contains(*k)).count() as u32;
+    let anomalies = hit(&["异常", "巧路", "关键点", "出题人",
+        "刻意", "为什么这样", "非预期"]);
+    let brute = hit(&["穷举", "爆破", "brute", "全量", "枚举全部"]);
+    let (cost_s, steps) = if text.contains("成本:低")
+        || text.contains("成本：低") { (30, 3) }
+        else if text.contains("成本:高") || text.contains("成本：高")
+            || brute > 0 { (900, 15) }
+        else if text.contains("成本:中") || text.contains("成本：中") {
+            (180, 6)
+        } else { (120, 5) };
+    Hypothesis {
+        text: text.to_string(),
+        explains_anomalies: anomalies,
+        extra_assumptions: brute * 2,
+        expected_steps: steps,
+        probe_cost_s: cost_s,
+        info_gain: (0.25 + refs.min(4) as f64 * 0.12
+            + novelty.clamp(0.0, 1.0) * 0.27).min(1.0),
+        unintended: text.contains("非预期") || text.contains("绕过")
+            || text.contains("旁路"),
+    }
+}
+
+impl Coverage {
+    /// 从黑板确定性信号推导覆盖：只有已结算（done/带理由
+    /// 淘汰）意图文本算探过该假设族，存活意图不算覆盖；
+    /// 工具链族另认 >=3 次真工具成功；异常交代须带证据
+    /// 事实明说异常已解释/交代/核对，口头声称不算。
+    pub fn from_signals(settled_intents: &[&str],
+        evidenced_facts: &[&str], tool_ok: usize) -> Coverage {
+        let any = |ks: &[&str]| settled_intents.iter().any(|t| {
+            let low = t.to_ascii_lowercase();
+            ks.iter().any(|k| low.contains(k) || t.contains(k))
+        });
+        Coverage {
+            intended: any(&["预期解", "正路", "常规", "标准解",
+                "锦标赛b", "假设锦标赛b"]),
+            unintended: any(&["非预期", "unintended", "绕过",
+                "旁路", "侧信道"]),
+            toolchain: tool_ok >= 3 || any(&["工具链", "换工具",
+                "现成库", "现成工具"]),
+            boundary: any(&["边界", "极值", "空输入", "超长",
+                "参数范围", "版本差异"]),
+            hidden: any(&["隐藏", "元数据", "备用接口", "换入口",
+                "隐写", "stego"]),
+            anomalies_accounted: evidenced_facts.iter().any(|f| {
+                f.contains("异常") && ["交代", "解释", "已核",
+                    "逐项"].iter().any(|k| f.contains(k))
+            }),
+        }
+    }
+}
+
+/// bootstrap 工具提示：题面+附件名信号→可供性工具包一行。
+/// 附件扩展名先映射成信号词（.elf→elf、.pcap→pcap 等），
+/// 无信号时回落 recon 画像，不塞长提示。
+pub fn affordance_hint(task: &str, attachments: &[String]) -> String {
+    let mut signals: Vec<String> = vec![task.to_ascii_lowercase()];
+    for a in attachments {
+        let low = a.to_ascii_lowercase();
+        signals.push(low.clone());
+        for (ext, sig) in [(".elf", "elf"), (".exe", ".exe"),
+            (".pcap", "pcap"), (".pcapng", "pcap"),
+            (".png", "image"), (".jpg", "image"),
+            (".npz", "npz"), (".npy", "npz")] {
+            if low.ends_with(ext) { signals.push(sig.into()); }
+        }
+    }
+    let refs: Vec<&str> = signals.iter().map(String::as_str).collect();
+    format!("可供性工具提示（确定性信号→工具包，先验顺序，\
+        现成工具优先不手搓）：{}",
+        affordance_tools(&refs).join("/"))
 }
 
 #[cfg(test)]
@@ -111,5 +227,36 @@ mod tests {
         let v = affordance_tools(&["elf binary", "http service"]);
         assert!(v.contains(&"checksec") && v.contains(&"curl探针"));
         assert_eq!(affordance_tools(&[]), vec!["recon_file画像"]);
+        // 大小写不敏感；"open" 里的 pe 不误判二进制工具包
+        assert!(affordance_tools(&["ELF"]).contains(&"checksec"));
+        assert_eq!(affordance_tools(&["open the type page"]),
+            vec!["recon_file画像"]);
+    }
+    #[test] fn wiring_score_and_intent_probe() {
+        assert_eq!(score_points_from_task("CTF 400分 附件 chall.elf"), 400);
+        assert_eq!(score_points_from_task("2026 年端口 8080 无分值"), 300);
+        let cheap = hypothesis_from_intent(
+            "出题人巧路：异常常量为何这样设计[成本:低]", 2, 1.0);
+        let brute = hypothesis_from_intent("全量穷举爆破密钥", 2, 1.0);
+        assert!(probe_value(&cheap, 400) > probe_value(&brute, 400));
+        assert_eq!(rank(vec![brute, cheap], 400)[0].probe_cost_s, 30);
+    }
+    #[test] fn wiring_coverage_from_signals() {
+        let settled = ["常规正路已探", "非预期绕过已探",
+            "参数边界极值已探", "隐藏文件与元数据已探"];
+        let c = Coverage::from_signals(&settled,
+            &["题面异常已逐项交代：常量为诱饵"], 3);
+        assert!(c.may_report_exhausted(), "{:?}", c.uncovered());
+        // 工具成功不足且无工具链意图、异常无交代 → 未覆盖
+        let c2 = Coverage::from_signals(&settled[..2], &[], 1);
+        assert!(!c2.may_report_exhausted());
+        assert!(c2.uncovered().contains(&"工具链"));
+        assert!(c2.uncovered().contains(&"题面异常未逐项交代"));
+    }
+    #[test] fn wiring_affordance_hint() {
+        let hint = affordance_hint("拿 flag", &["chall.elf".into()]);
+        assert!(hint.contains("checksec") && hint.contains("pwntools"));
+        assert!(affordance_hint("整理资料", &[])
+            .contains("recon_file画像"));
     }
 }

@@ -13,10 +13,21 @@
 // （各段 encodeURIComponent），ChatView 渲染成 DeliverableCard，
 // 底部交付条/右栏文件同源提取。落盘失败保留内容+明示原因，
 // 不出假卡。
+//
+// 交付收敛（0.7.7）：默认一次只交付最终产物一个（flag/WP/
+// 文件）。一回复多个 deliver 块时只挑最像最终产物的一块出
+// 卡，其余（中间报告/求解脚本/日志/草稿）真写进工作区
+// .memchain-intermediate/ 不出卡、不逐个刷屏，只留一行计数。
+// 例外：块上标 final="1"（用户明说要一套/多个时模型逐个标）
+// 或调用方 allowMultiple（用户原话明确要多个）才多交付；
+// 只有一个块时照常交付（用户明说要脚本也不拦）。
 
 export interface DeliverBlock {
   filename: string;
   desc: string;
+  /** 显式最终产物标记 final="1"/kind="final"：多交付的唯一
+   * 协议出口；未标的块默认参与「只交付一个」收敛。 */
+  final?: boolean;
   content: string;
   /** 围栏未闭合（回复被截断）：照常交付但说明里标注 */
   truncated: boolean;
@@ -103,6 +114,8 @@ export function parseDeliverBlocks(text: string): DeliverBlock[] {
     out.push({
       filename: sanitizeFilename(attrs.filename || attrs.name || '交付文件.txt'),
       desc: (attrs.desc || attrs.description || '').trim().slice(0, 120),
+      final: /^(1|true|yes|final)$/i.test(attrs.final ?? '')
+        || /^final$/i.test(attrs.kind ?? attrs.role ?? ''),
       content: body.join('\n'),
       truncated: !closed,
       start: lineStart[startLine] ?? 0,
@@ -158,10 +171,11 @@ export function extractDeliverMarkers(text: string): {
     /\[\[交付文件\|([^|\]]*)\|([^|\]]*)\|([^\]]*)\]\]/g,
     (_all, n: string, d: string, p: string) => {
       try {
-        files.push({
+        const f = {
           name: decodeURIComponent(n), desc: decodeURIComponent(d),
           path: decodeURIComponent(p),
-        });
+        };
+        if (!files.some((x) => x.path === f.path)) files.push(f);
       } catch { /* 坏标记不渲染 */ }
       return '';
     },
@@ -643,21 +657,94 @@ export interface DeliverWriter {
   writeBase64: (path: string, b64: string) => Promise<{ bytes: number }>;
 }
 
-/** 回复完成后的交付执行：deliver 块真落盘并换成标记行；
- *  无块时试救援拒绝话术。失败保留内容明示，不假成功。 */
+
+/** 中间文件判定（与 deliverables.ts 同口径，两处自包含）。 */
+const FINAL_NAME_RE = /(^|[-_\s])(wp|writeup|flag)([-_\s.]|$)|终版|定稿|最终|交付版/i;
+const INTERMEDIATE_NAME_RE = new RegExp(
+  '中间|过程文件|阶段报告|分析报告|侦察报告|探索报告|草稿|调试|日志|轨迹'
+  + '|推理记录|临时文件|model[-_ ]?reasoning|reasoning[-_ ]?log'
+  + '|(^|[-_\s.])(solve|solver|exploit|exp|poc|brute|crack|probe|scan'
+  + '|dump|extract|debug|trace|draft|scratch|wip|checkpoint|tmp|temp'
+  + '|output|stdout|stderr)([-_\s.]|$)|(^|[-_])test[-_]|[-_]test\.'
+  + '|\.(log|tmp|temp|bak|orig|swp|pyc)$', 'i');
+export function isIntermediateName(name: string, desc = ''): boolean {
+  if (FINAL_NAME_RE.test(name) && !/\.(log|tmp|bak)$/i.test(name)) {
+    return false;
+  }
+  return INTERMEDIATE_NAME_RE.test(name)
+    || /中间文件|过程文件|求解脚本|调试日志/.test(desc);
+}
+
+/** 最终产物像样度：flag/WP > 安装包/压缩包 > 文档 > 图文 >
+ * 代码；脚本/日志/中间报告大幅扣分；靠后的块略优先（收尾
+ * 交付通常在最后）。只用于多块收敛挑一个，不拦单块。 */
+export function finalScore(b: DeliverBlock, index: number): number {
+  const name = b.filename.toLowerCase();
+  const ext = extOf(name);
+  let score = index;
+  if (b.final) score += 100;
+  if (/(^|[-_\s])(wp|writeup|flag)([-_\s.]|$)/.test(name)
+    || /writeup|最终|定稿|终版/.test(b.desc)) score += 60;
+  if (['zip', 'apk', 'exe', 'msi', 'dmg', 'iso', 'rar', '7z'].includes(ext)) score += 40;
+  else if (['docx', 'pdf', 'xlsx', 'pptx'].includes(ext)) score += 35;
+  else if (['png', 'jpg', 'jpeg', 'webp', 'mp4', 'mp3', 'wav'].includes(ext)) score += 25;
+  else if (['md', 'markdown', 'txt', 'html', 'htm', 'csv'].includes(ext)) score += 20;
+  else if (ext) score += 5;
+  if (isIntermediateName(b.filename, b.desc)) score -= 80;
+  return score;
+}
+
+/** 用户原话是否明确要多个/一套文件（默认只交付一个的例外）。
+ * 「全部」单独出现不算（「把全部中间文件打包」恰恰要收敛），
+ * 须与文件/产物/套/份等交付量词同现。 */
+export function wantsMultipleDeliveries(userText: string): boolean {
+  const t = userText || '';
+  return /(多个|多份|一套|整套|每套|批量|分别)(文件|文档|产物|ppt|报告)?/i.test(t)
+    && /(文件|文档|产物|ppt|报告|套|份|个|分别|批量)/i.test(t)
+    || /\d+\s*(个|份|套|张|篇)\s*(文件|文档|ppt|报告|产物)/i.test(t)
+    || /(全部|所有)(文件|文档|产物)(都)?(交付|发|给)/.test(t);
+}
+
+export const INTERMEDIATE_DIR = '.memchain-intermediate';
+
+/** 回复完成后的交付执行：deliver 块真落盘，最终产物换成
+ * 标记行出卡；中间块进 .memchain-intermediate/ 不出卡。
+ * 无块时试救援拒绝话术。失败保留内容明示，不假成功。 */
 export async function processDeliveries(
   reply: string, dir: string, writer: DeliverWriter,
-): Promise<{ text: string; files: DeliveredFile[] }> {
+  opts: { allowMultiple?: boolean } = {},
+): Promise<{
+  text: string; files: DeliveredFile[]; intermediates: DeliveredFile[];
+}> {
   // 模型模仿的标记行不是交付（卡只认本轮宿主落盘生成的），先剥
   reply = reply.replace(/\[\[交付文件\|[^\]]*\]\]/g, '');
   const blocks = parseDeliverBlocks(reply);
   const rescued = blocks.length ? null : rescueRefusalDelivery(reply);
-  const todo = rescued ? [rescued] : blocks.slice(0, 6);
-  if (!todo.length) return { text: reply, files: [] };
+  const todo = rescued ? [rescued] : blocks.slice(0, 12);
+  if (!todo.length) return { text: reply, files: [], intermediates: [] };
+  // 收敛选最终：显式 final 标记 > 用户明说多交付 > 只挑一个
+  const marked = todo.filter((b) => b.final);
+  let finals: DeliverBlock[];
+  if (marked.length) finals = marked;
+  else if (opts.allowMultiple || todo.length === 1) {
+    finals = todo; // 用户明说要多个/只有一个：照单全收
+  } else {
+    let best = todo[0];
+    todo.forEach((b, i) => {
+      if (finalScore(b, i) >= finalScore(best, todo.indexOf(best))) {
+        best = b;
+      }
+    });
+    finals = [best];
+  }
+  const finalSet = new Set(finals);
   const files: DeliveredFile[] = [];
+  const intermediates: DeliveredFile[] = [];
   const replacements: { start: number; end: number; text: string }[] = [];
   const appends: string[] = [];
+  let midFailed = 0;
   for (const b of todo) {
+    const isFinal = finalSet.has(b);
     const desc = (b.desc || '交付文件')
       + (b.truncated ? '（回复截断，内容可能不完整）' : '');
     let replacement: string;
@@ -666,31 +753,53 @@ export async function processDeliveries(
         throw new Error(`内容 ${(b.content.length / 1e6).toFixed(1)}MB 超过单文件交付上限 2MB，拆小再交付`);
       }
       const bytes = buildDeliverBytes(b.filename, b.content);
-      const path = dir ? `${dir.replace(/[/\\]+$/, '')}/${b.filename}` : b.filename;
+      const base = dir.replace(/[/\\]+$/, '');
+      const path = isFinal
+        ? (base ? `${base}/${b.filename}` : b.filename)
+        : (base ? `${base}/${INTERMEDIATE_DIR}/${b.filename}`
+          : `${INTERMEDIATE_DIR}/${b.filename}`);
       const ext = extOf(b.filename);
       const saved = BINARY_BUILD_EXTS.has(ext)
         ? await writer.writeBase64(path, toBase64(bytes))
         : await writer.writeText(path, b.content);
       if (!saved.bytes) throw new Error('核心版本太旧或写入返回 0 字节，文件没落盘');
       const f = { name: b.filename, desc, path };
-      files.push(f);
-      replacement = deliverMarker(f);
+      if (isFinal) {
+        files.push(f);
+        replacement = deliverMarker(f);
+      } else {
+        intermediates.push(f);
+        replacement = ''; // 中间块整段摘掉，不刷屏
+      }
     } catch (e) {
       const reason = e instanceof Error ? e.message : String(e);
-      replacement = `（文件「${b.filename}」没能落盘：${reason}。`
-        + '若是权限问题，把对话框权限切到「工作区内修改」后让我重发；内容保留在下面）\n\n'
-        + '```text\n' + b.content + '\n```';
+      if (isFinal) {
+        replacement = `（文件「${b.filename}」没能落盘：${reason}。`
+          + '若是权限问题，把对话框权限切到「工作区内修改」后让我重发；内容保留在下面）\n\n'
+          + '```text\n' + b.content + '\n```';
+      } else {
+        midFailed++;
+        replacement = '';
+      }
     }
     if (b.start >= 0) replacements.push({ start: b.start, end: b.end, text: replacement });
-    else appends.push(replacement);
+    else if (replacement) appends.push(replacement);
   }
   let text = reply;
   for (const r of replacements.reverse()) {
     text = text.slice(0, r.start) + r.text + '\n' + text.slice(r.end);
   }
-  if (blocks.length > 6) {
-    appends.push(`（一次最多交付 6 个文件，其余 ${blocks.length - 6} 个未落盘，分批让我发）`);
+  if (intermediates.length) {
+    appends.push(`（中间文件 ${intermediates.length} 个已存工作区 `
+      + `${INTERMEDIATE_DIR}/，默认不交付；要哪个说一声）`);
+  }
+  if (midFailed) {
+    appends.push(`（另有 ${midFailed} 个中间文件没能落盘，`
+      + '内容未刷屏保留，需要时让我重发）');
+  }
+  if (blocks.length > 12) {
+    appends.push(`（一次最多处理 12 个文件块，其余 ${blocks.length - 12} 个未落盘）`);
   }
   if (appends.length) text = `${text.trimEnd()}\n\n${appends.join('\n\n')}`;
-  return { text, files };
+  return { text, files, intermediates };
 }

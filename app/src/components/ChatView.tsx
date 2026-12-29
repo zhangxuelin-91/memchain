@@ -15,7 +15,7 @@ import { extractDeliverMarkers } from '../lib/deliverFile';
 import { DeliverableCard } from './Deliverables';
 import LaneRateTable from './LaneRateTable';
 import NarrationPanel from './NarrationPanel';
-import { deriveNarration } from '../lib/narration';
+import { deriveStepRows, splitKeyProcess } from '../lib/keyProcess';
 import { copyText, errText } from '../lib/ui';
 import { useTokRate } from '../lib/tokRate';
 import { speakText, stopSpeaking } from '../lib/tts';
@@ -297,13 +297,20 @@ function MessageBody({ text, onAsk, busy, askEnabled = false,
   const { text: headText, images } = extractImageAttachments(head);
   return (
     <div className="body">
-      {headText && <Markdown text={headText} />}
-      {deliver.files.map((f) => (
-        <DeliverableCard key={f.path} file={f} />
-      ))}
-      {deliver.pending && (
-        <p className="pv-live">正在生成交付文件…</p>
+      {/* 最终产物置顶（0.7.7 B 路）：交付卡在正文之前，
+          长回复/过程再多也不埋产物；生成中同样置顶提示 */}
+      {(deliver.files.length > 0 || deliver.pending) && (
+        <div className="final-product" aria-label="最终产物">
+          <div className="final-product-label">最终产物</div>
+          {deliver.files.map((f) => (
+            <DeliverableCard key={f.path} file={f} />
+          ))}
+          {deliver.pending && (
+            <p className="pv-live">正在生成交付文件…</p>
+          )}
+        </div>
       )}
+      {headText && <Markdown text={headText} />}
       {images.map((im) => <MessageImage key={im.path} image={im} />)}
       {folds.map((f, i) => (
         <details className="msg-fold" key={i}>
@@ -701,8 +708,11 @@ function TypingDots() {
   );
 }
 
-/** 思索/工具流程面板（0.4.95）：实时秒数+逐条事件，
- *  生成中展开、完成折叠成一行耗时（点开回看） */
+/** 思索/工具流程面板（0.4.95，0.7.7 B 路 DSH 折叠）：
+ *  外层默认只关键点行——播报关键点（NarrationPanel）+
+ *  最近关键步骤；小过程（工具/思考/播报明细/各路速率）
+ *  全收进标题行单一折叠，点开回看全程。最终产物卡在
+ *  MessageBody 置顶，不埋在过程与正文下面。 */
 function TracePanel({ trace, live }: {
   trace: NonNullable<Message['trace']>; live: boolean;
 }) {
@@ -715,46 +725,60 @@ function TracePanel({ trace, live }: {
   }, [live]);
   const secs = Math.max(0, Math.round(
     ((trace.endedAt ?? Date.now()) - trace.startedAt) / 1000));
-  const toolCount = trace.events.filter((e) => e.kind === 'tool-start').length;
-  // 三层口径：外层只显关键点进度（NarrationPanel 常显），
-  // 思考事件流折叠展开；标题行带最新关键点/突破
-  const snap = deriveNarration(trace.events);
-  const kpHead = snap?.breakthrough
-    ? `${snap.breakthrough.emoji} ${snap.breakthrough.title}：${snap.breakthrough.text}`
-    : snap?.kpHeadline || '';
-  const show = open;
+  const { detailEvents, hiddenDetail, toolCount, detailCount } =
+    splitKeyProcess(trace.events);
+  // 逐步验证行：哪步执行中/实测结果/对证通过/卡在哪步
+  const { rows: stepRows, hidden: hiddenSteps } =
+    deriveStepRows(trace.events, live);
   return (
     <div className={`trace-panel${live ? ' live' : ''}`}>
       <button type="button" className="trace-head"
         onClick={() => setOpen((o) => !o)}
-        aria-expanded={show}
-        title={show ? '收起思考过程' : '展开思考过程'}>
+        aria-expanded={open}
+        title={open ? '收起小过程' : '展开思考/工具/播报明细（小过程）'}>
         <span className="trace-dot" aria-hidden="true" />
-        {live
-          ? `正在深度思索 ${secs} 秒${toolCount ? ` · 工具 ${toolCount} 次` : ''}${kpHead ? ` · ${kpHead.slice(0, 60)}` : ''} · ${show ? '▾ 收起思考' : '▸ 展开思考'}`
-          : `思索 ${secs} 秒${toolCount ? ` · 工具 ${toolCount} 次` : ''}${kpHead ? ` · ${kpHead.slice(0, 60)}` : ''} · ${show ? '▾ 收起思考' : '▸ 展开思考'}`}
+        {live ? `正在深度思索 ${secs} 秒` : `思索 ${secs} 秒`}
+        {toolCount ? ` · 工具 ${toolCount} 次` : ''}
+        {detailCount > 0
+          ? ` · ${open ? '▾ 收起小过程' : `▸ 小过程 ${detailCount} 条`}`
+          : ''}
       </button>
       <NarrationPanel events={trace.events} live={live}
-        startedAt={trace.startedAt} />
-      {/* 0.7.3 关键步骤常显：写文件/执行/部署分步/危险/出错
-          不藏折叠里，用户全程看得到 agent 在电脑上干什么；
-          普通只读/思考仍 DSH 折叠 */}
-      {trace.events.some((e) => e.key) && (
-        <div className="trace-key-steps" aria-label="关键步骤">
-          {trace.events.filter((e) => e.key).slice(-8).map((e, i) => (
-            <div key={i} className={`trace-ev k-${e.kind} key-step`}>
+        startedAt={trace.startedAt} detailOpen={open} />
+      {/* 0.7.3 关键步骤常显 + 0.7.7 逐步验证：逐行显
+          执行中/实测结果/对证通过/卡在这步，不藏折叠里；
+          更早步骤在折叠事件流回看 */}
+      {stepRows.length > 0 && (
+        <div className="trace-key-steps" aria-label="逐步执行验证">
+          {hiddenSteps > 0 && (
+            <div className="trace-ev trace-fold-hint">
+              <span className="trace-t" aria-hidden="true" />
+              <span>…更早 {hiddenSteps} 步在小过程里</span>
+            </div>
+          )}
+          {stepRows.map((r, i) => (
+            <div key={i} className={`trace-ev key-step ph-${r.phase}`}>
               <span className="trace-t">
-                {Math.max(0, Math.round((e.at - trace.startedAt) / 1000))}s
+                {Math.max(0, Math.round((r.at - trace.startedAt) / 1000))}s
               </span>
-              <span>{e.text}</span>
+              <span className={`step-phase ph-${r.phase}`}>{r.label}</span>
+              <span>{r.step}
+                {r.result ? ` · 实测：${r.result}` : ''}</span>
             </div>
           ))}
         </div>
       )}
-      {show && <LaneRateTable live={live} />}
-      {show && (
+      {open && <LaneRateTable live={live} />}
+      {open && detailEvents.length > 0 && (
         <div className="trace-events">
-          {trace.events.filter((e) => e.kind !== 'narration').map((e, i) => (
+          {hiddenDetail > 0 && (
+            <div className="trace-ev trace-fold-hint">
+              <span className="trace-t" aria-hidden="true" />
+              <span>…更早 {hiddenDetail} 条小过程未渲染（防卡顿），
+                关键步骤与对证结果在外层逐步行</span>
+            </div>
+          )}
+          {detailEvents.map((e, i) => (
             <div key={i} className={`trace-ev k-${e.kind}`}>
               <span className="trace-t">
                 {Math.max(0, Math.round((e.at - trace.startedAt) / 1000))}s

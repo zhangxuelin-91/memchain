@@ -1,6 +1,7 @@
-// 本对话交付产物：只收当前对话（含子对话）里助手交付/提到的文件，
-// 不是整个工作区浏览。来源：助手消息里的路径、Markdown 链接、
-// 代码块路径；工作区里本对话期间新产生的文件由组件另行并入。
+// 本对话交付产物（0.7.7 收敛）：默认只显最终产物。来源：
+// 宿主交付标记（显式最终，豁免中间判定）、助手消息里提到的
+// 最终文件路径、工作区扫描到的最终文件。中间报告/求解脚本/
+// 日志/草稿只进工作区、不出产物卡；同名多版本只留最新一份。
 import type { Session } from './types';
 
 export interface Deliverable {
@@ -155,6 +156,67 @@ export function canonicalPathKey(path: string): string {
     segs.push(seg);
   }
   return (prefix + segs.join('/')).toLowerCase();
+}
+
+
+/** 中间文件判定（0.7.7，与 deliverFile.ts 同口径，两处自包含
+ * 不互相 import 以免契约直引 .ts 时解析链变长）：求解/爆破/
+ * 探测脚本、日志、草稿、阶段/分析报告、轨迹与推理记录、
+ * 临时/备份文件。flag/WP/终版/定稿命名视为最终产物不误杀；
+ * 宿主交付标记点名的文件在 deliverablesOf 里另行豁免（用户
+ * 明说要脚本时单交付照常出卡）。 */
+const FINAL_NAME_RE = /(^|[-_\s])(wp|writeup|flag)([-_\s.]|$)|终版|定稿|最终|交付版/i;
+const INTERMEDIATE_NAME_RE = new RegExp(
+  '中间|过程文件|阶段报告|分析报告|侦察报告|探索报告|草稿|调试|日志|轨迹'
+  + '|推理记录|临时文件|model[-_ ]?reasoning|reasoning[-_ ]?log'
+  + '|(^|[-_\s.])(solve|solver|exploit|exp|poc|brute|crack|probe|scan'
+  + '|dump|extract|debug|trace|draft|scratch|wip|checkpoint|tmp|temp'
+  + '|output|stdout|stderr)([-_\s.]|$)|(^|[-_])test[-_]|[-_]test\.'
+  + '|\.(log|tmp|temp|bak|orig|swp|pyc)$', 'i');
+export function isIntermediateDeliverable(
+  pathOrName: string, desc = '',
+): boolean {
+  const path = pathOrName.replace(/\\/g, '/');
+  const name = fileNameOf(path);
+  if (/(^|\/)\.memchain-intermediate(\/|$)/.test(path)) return true;
+  if (FINAL_NAME_RE.test(name) && !/\.(log|tmp|bak)$/i.test(name)) {
+    return false;
+  }
+  if (INTERMEDIATE_NAME_RE.test(name)) return true;
+  return /中间文件|过程文件|求解脚本|调试日志/.test(desc);
+}
+
+/** 同一产物的多版本收敛：报告-v1/报告-终版/WP-x(1) 只留
+ * mtime 最新一份（无 mtime 时留后出现的一份）；不同产物
+ * 不合并。输入顺序保留。 */
+function versionStem(name: string): string {
+  let stem = name.replace(/\.[^.]+$/, '').toLowerCase()
+    .replace(/^(旧版|新版|old|new)[-_\s]+/i, '').replace(/\s+/g, '');
+  for (;;) {
+    const next = stem.replace(
+      /[-_\s（(]*(?:v\d+(?:\.\d+)?|final|终版|定稿|最终版|最新版|副本|copy|\d{8}|\d{4}[-_]\d{2}[-_]\d{2})[）)]?$|[-_\s]*[（(]\d+[）)]$/i,
+      '');
+    if (next === stem || next.length < 2) return stem;
+    stem = next;
+  }
+}
+export function convergeDeliverables(
+  list: Deliverable[],
+): Deliverable[] {
+  const best = new Map<string, number>();
+  list.forEach((d, i) => {
+    const ext = (d.name.match(/\.([^.]+)$/)?.[1] ?? '').toLowerCase();
+    const key = `${versionStem(d.name)}.${ext}`;
+    const prev = best.get(key);
+    const finalNamed = (n: string) => /终版|定稿|最终|final/i.test(n);
+    if (prev == null || (d.mtime ?? 0) > (list[prev].mtime ?? 0)
+      || ((d.mtime ?? 0) === (list[prev].mtime ?? 0)
+        && (finalNamed(d.name) || !finalNamed(list[prev].name)))) {
+      best.set(key, i);
+    }
+  });
+  const keep = new Set(best.values());
+  return list.filter((_d, i) => keep.has(i));
 }
 
 /** 工作区扫描的扩展名过滤：只收能交付/预览的类型，
@@ -383,9 +445,29 @@ export function deliverablesOf(
     if (!s) continue;
     for (const m of s.messages) {
       if (m.role !== 'assistant') continue;
+      // 宿主交付标记 = 显式最终产物：哪怕叫 solve.py（用户
+      // 明说要脚本）也出卡；标记外的提及走中间判定过滤。
+      const marked = new Set<string>();
+      for (const mm of m.text.matchAll(
+        /\[\[交付文件\|([^|\]]*)\|([^|\]]*)\|([^\]]*)\]\]/g)) {
+        try {
+          const path = decodeURIComponent(mm[3]);
+          const key = canonicalPathKey(path);
+          marked.add(key);
+          if (have.has(key)) continue;
+          have.add(key);
+          collected.push({
+            path, name: decodeURIComponent(mm[1]) || fileNameOf(path),
+            desc: decodeURIComponent(mm[2]) || '最终交付文件',
+            mtime: m.created,
+          });
+        } catch { /* 坏标记不渲染 */ }
+      }
       for (const p of extractPathsOfMessage(m)) {
         const key = canonicalPathKey(p);
         if (have.has(key)) continue;
+        // 中间报告/脚本/日志在正文里被提到也不出卡（不刷屏）
+        if (!marked.has(key) && isIntermediateDeliverable(p)) continue;
         have.add(key);
         collected.push({
           path: p,
@@ -403,9 +485,9 @@ export function deliverablesOf(
     .map((d) => d.name.toLowerCase()));
   // 裸卡名是已见全路径文件名的空格尾巴（「重复 校园通.apk」
   // 启发式吞了正文词）也视为同一交付，不重复出卡
-  return collected.filter((d) => /[\\/]/.test(d.path)
+  return convergeDeliverables(collected.filter((d) => /[\\/]/.test(d.path)
     || (!fullNames.has(d.name.toLowerCase())
-      && ![...fullNames].some((n) => d.name.toLowerCase().endsWith(` ${n}`))));
+      && ![...fullNames].some((n) => d.name.toLowerCase().endsWith(` ${n}`)))));
 }
 
 /** 并入工作区扫描结果（本对话期间产生），新的在前。
@@ -419,8 +501,12 @@ export function deliverablesOf(
  * 交付的是哪份，撤下含糊的相对卡、两份真实路径都保留，
  * 不再先到先得把第二份吞掉。 */
 export function mergeDeliverables(
-  base: Deliverable[], extra: Deliverable[],
+  base: Deliverable[], extraIn: Deliverable[],
 ): Deliverable[] {
+  // 工作区扫描只并入最终产物：求解脚本/日志/中间报告留在
+  // 工作区，不冒充交付卡。base 含标记豁免项，不在此过滤。
+  const extra = extraIn.filter(
+    (d) => !isIntermediateDeliverable(d.path, d.desc));
   const isBare = (d: Deliverable) => !/[\\/]/.test(d.path);
   const isAbsolute = (d: Deliverable) =>
     /^([A-Za-z]:[\\/]|\\\\|\/|~[\\/])/.test(d.path);
@@ -485,5 +571,6 @@ export function mergeDeliverables(
     }
     kept.push({ ...d });
   }
-  return kept.sort((a, b) => (b.mtime ?? 0) - (a.mtime ?? 0));
+  return convergeDeliverables(
+    kept.sort((a, b) => (b.mtime ?? 0) - (a.mtime ?? 0)));
 }

@@ -11,15 +11,21 @@ pub mod guard;
 pub mod rate;
 pub mod setter;
 pub mod solution_gate;
+pub mod stepcheck;
 pub mod speed;
 pub mod tools;
 pub mod top2;
 pub mod verify;
 pub mod vision;
 pub use blackboard::{
-    bootstrap_prompt, explore_prompt, reason_prompt, summary_prompt, tool_output_hash,
-    tool_output_verified, Blackboard, SharedBlackboard, StopSignal, ToolEvent,
-    BOARD_PROTOCOL, METHODOLOGY,
+    assemble_task_with_injection, bootstrap_prompt, clean_old_memory_block,
+    detect_reproduce, explore_prompt, explore_prompt_with_context,
+    is_verification_call, reason_prompt, self_report_unfinished,
+    split_checkpoints, split_task_injection, summary_prompt,
+    tool_output_hash, tool_output_verified, Blackboard, Checkpoint,
+    ReproducePlan, SharedBlackboard, StopSignal, ToolEvent,
+    BOARD_PROTOCOL, INJECTION_BEGIN, INJECTION_END, METHODOLOGY,
+    REPRODUCE_MARK, USER_TASK_BEGIN, USER_TASK_END, USER_WP_TRUST,
 };
 pub use failover::{
     attempt_order, capability_tier, category_label, classify_error, failover_worthy,
@@ -41,9 +47,11 @@ pub use top2::{
     PROFILE_TAG,
 };
 pub use solution_gate::{
-    assess_no_solution_evidence, detect_no_solution_claim,
+    assess_no_solution_evidence, coverage_from_board,
+    detect_no_solution_claim,
     guard_conclusion, observer_hints, pivot_intents, recon_profile,
-    should_pivot, summarize_tool_output, tournament_intents,
+    should_pivot, step_gate_from_board, step_verification_gate,
+    summarize_tool_output, tournament_intents, StepGate,
 };
 pub use rate::{estimate_tokens, LaneRate, RateSnapshot, RateTracker};
 pub use vision::{
@@ -54,6 +62,9 @@ pub use vision::{
     QWEN_FALLBACK as VISION_QWEN_FALLBACK,
 };
 
+pub use stepcheck::{
+    AutoVerdict, StepLedger, StepNotice, StepStatus, MAX_FINAL_BLOCKS, STEP_PROTOCOL,
+};
 pub use continuation::{
     absorb_tokens, compact_transcript, discuss_extension_secs, novelty_ratio,
     ContinueDecision, RepeatFailureTracker, ToolContinuation, DISCUSS_COMPACT_CHARS, DISCUSS_NOVELTY_MIN,

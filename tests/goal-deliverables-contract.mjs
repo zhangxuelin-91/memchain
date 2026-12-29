@@ -4,7 +4,7 @@ import { readFileSync, rmSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 
-const ROOT = process.env.HOME + '/workspace/agent-memory-app/memchain';
+const ROOT = new URL('..', import.meta.url).pathname.replace(/\/$/, '');
 let pass = 0, fail = 0;
 const check = (name, ok, detail = '') => {
   console.log(`${ok ? 'PASS' : 'FAIL'}  ${name}${detail ? '  :: ' + detail : ''}`);

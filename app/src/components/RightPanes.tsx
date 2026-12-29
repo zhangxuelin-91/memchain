@@ -50,7 +50,7 @@ export function FilesPane({ onMentionFile }: {
   return (
     <div>
       <p className="mp-intro">
-        只列本对话（含子对话）交付的文件，共 {files.length} 个；
+        只列本对话（含子对话）的最终产物，共 {files.length} 个；中间报告/脚本/日志只进工作区不出卡；
         点文件卡右侧下拉选打开方式。
       </p>
       {files.map((f) => (

@@ -9,6 +9,7 @@
 //! - 侦察画像先行、Observer 纠偏、工具输出摘要先行。
 
 use crate::blackboard::{Fact, Intent, ToolEvent};
+use crate::setter::Coverage;
 use std::collections::BTreeSet;
 
 const NO_SOLUTION_PHRASES: &[&str] = &[
@@ -67,8 +68,27 @@ pub struct NoSolutionAssessment {
     pub checklist: Vec<String>,
 }
 
+/// 0.7.7 C路：setter Coverage 接入——从黑板推导五假设族
+/// 覆盖（已结算意图+带证据事实+真工具成功），覆盖矩阵
+/// 未满禁判无解，失败只杀路线不杀题目。
+pub fn coverage_from_board(
+    facts: &[Fact], intents: &[Intent], tool_events: &[ToolEvent],
+    refuted: &BTreeSet<usize>,
+) -> Coverage {
+    let settled: Vec<&str> = intents.iter()
+        .filter(|i| i.done || i.eliminated.is_some())
+        .map(|i| i.text.as_str()).collect();
+    let evidenced: Vec<&str> = facts.iter()
+        .filter(|f| f.id != 0 && f.evidence.is_some()
+            && !refuted.contains(&f.id))
+        .map(|f| f.text.as_str()).collect();
+    let tool_ok = tool_events.iter().filter(|e| !e.is_error).count();
+    Coverage::from_signals(&settled, &evidenced, tool_ok)
+}
+
 /// 穷尽证据评估：方向>=3 全有结局、带证据事实>=3、
-/// 真工具成功>=3、带理由淘汰>=1，四项全齐才许否定结论。
+/// 真工具成功>=3、带理由淘汰>=1、setter 五假设族覆盖
+/// 全满，五项全齐才许否定结论。
 pub fn assess_no_solution_evidence(
     facts: &[Fact], intents: &[Intent], tool_events: &[ToolEvent],
     refuted: &BTreeSet<usize>,
@@ -82,6 +102,9 @@ pub fn assess_no_solution_evidence(
     let elim_reason = intents.iter().filter(|i| i.eliminated
         .as_ref().is_some_and(|r| r.chars().count() >= 4)).count();
     let tool_ok = tool_events.iter().filter(|e| !e.is_error).count();
+    let coverage = coverage_from_board(
+        facts, intents, tool_events, refuted);
+    let uncovered = coverage.uncovered();
     let checks = [
         (intents.len() >= 3 && alive == 0,
          format!("方向清单 {settled}/{} 已有结局{}", intents.len(),
@@ -92,6 +115,13 @@ pub fn assess_no_solution_evidence(
         (tool_ok >= 3, format!("真工具成功事件 {tool_ok} 次（须>=3）")),
         (elim_reason >= 1,
          format!("带理由淘汰/证伪方向 {elim_reason} 条（须>=1）")),
+        (coverage.may_report_exhausted(),
+         if uncovered.is_empty() {
+             "setter覆盖矩阵五假设族全满、异常已逐项交代".to_string()
+         } else {
+             format!("setter覆盖未满（未覆盖：{}），禁判无解先补探",
+                 uncovered.join("/"))
+         }),
     ];
     let missing: Vec<String> = checks.iter()
         .filter(|(ok, _)| !ok).map(|(_, d)| d.clone()).collect();
@@ -149,6 +179,64 @@ pub fn should_pivot(goal: bool, claimable: usize,
     if claimable == 0 { return true; }
     let n = evidenced_rounds.len();
     n >= 2 && evidenced_rounds[n - 1] <= evidenced_rounds[n - 2]
+}
+
+/// 步骤验证门控（0.7.7 C路追加：逐步执行验证、每步工具
+/// 实测对证、推导不跳步、卡步定位）。确定性检查推导链：
+/// 含推导断言（因此/得出/结论…）或跳步措辞（显然/易得/
+/// 跳过…）的步骤必须带实测对证标记（证据/工具输出/实测/
+/// 复现/校验…），否则定位为卡步，先补该步验证再往下推。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StepGate {
+    pub ok: bool,
+    /// 首个卡步下标（0 起），ok 时 None
+    pub stuck_step: Option<usize>,
+    pub issues: Vec<String>,
+}
+
+pub fn step_verification_gate(steps: &[&str]) -> StepGate {
+    const DERIVE: &[&str] = &["因此", "所以", "得出", "推导",
+        "结论", "可得", "解得", "故而"];
+    const SKIP: &[&str] = &["显然", "易得", "跳过", "省略",
+        "不难看出", "直接可得"];
+    const EVIDENCE: &[&str] = &["证据", "工具", "实测", "验证",
+        "复现", "输出", "返回", "命中", "校验", "运行结果",
+        "grep", "curl"];
+    let mut issues = Vec::new();
+    let mut stuck_step = None;
+    for (i, s) in steps.iter().enumerate() {
+        let t = s.trim();
+        let issue = if t.is_empty() {
+            Some(format!("第{}步为空步，无内容无验证", i + 1))
+        } else if SKIP.iter().any(|k| t.contains(k))
+            && !EVIDENCE.iter().any(|k| t.contains(k)) {
+            Some(format!("第{}步跳步推导（显然/易得/跳过）\
+                无工具实测对证，先补该步验证", i + 1))
+        } else if DERIVE.iter().any(|k| t.contains(k))
+            && !EVIDENCE.iter().any(|k| t.contains(k)) {
+            Some(format!("第{}步推导断言无实测对证，\
+                先真调工具验证该步再往下推", i + 1))
+        } else { None };
+        if let Some(msg) = issue {
+            if stuck_step.is_none() { stuck_step = Some(i); }
+            issues.push(msg);
+        }
+    }
+    StepGate { ok: issues.is_empty(), stuck_step, issues }
+}
+
+/// 黑板版：F1 起事实按入板顺序即推导链，带 evidence 字段
+/// 的事实自带对证标记；被证伪事实不入链。
+pub fn step_gate_from_board(
+    facts: &[Fact], refuted: &BTreeSet<usize>) -> StepGate {
+    let owned: Vec<String> = facts.iter()
+        .filter(|f| f.id != 0 && !refuted.contains(&f.id))
+        .map(|f| if f.evidence.is_some() {
+            format!("{}（证据：{}）", f.text,
+                f.evidence.as_deref().unwrap_or(""))
+        } else { f.text.clone() }).collect();
+    let refs: Vec<&str> = owned.iter().map(String::as_str).collect();
+    step_verification_gate(&refs)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -349,7 +437,8 @@ mod tests {
         Intent { id, text: format!("方向{id}"), refs: vec![0],
             source: "t".into(), eliminated: elim.map(str::to_string),
             claimed_by: None, heartbeat_ms: 0, claimed_at_ms: 0, done,
-            done_by: None, fails: 0 }
+            done_by: None, fails: 0, depends_on: None,
+            context: String::new(), unfinished: 0 }
     }
     #[test]
     fn gate_blocks_fake_no_solution_and_pivots() {
@@ -363,19 +452,70 @@ mod tests {
         assert!(should_pivot(false, 0, &[1, 1], 0));
         assert!(!should_pivot(true, 0, &[1, 1], 0));
     }
+    fn tools_ok(n: usize) -> Vec<ToolEvent> {
+        (0..n).map(|i| ToolEvent {
+            id: i, source: "t".into(), name: "x".into(),
+            hash: "h".into(), flags: vec![], verified: false,
+            is_error: false, summary: String::new(), created_ms: 0 })
+            .collect()
+    }
     #[test]
     fn gate_allows_exhausted_negative() {
+        let mut facts: Vec<_> = (0..5).map(|i| fact(i, i > 0)).collect();
+        facts[1].text = "题面异常已逐项交代：常量为诱饵".into();
+        // 五假设族全覆盖的已结算意图（setter Coverage 门控）
+        let mut intents = vec![intent(0, true, None),
+            intent(1, false, Some("探针证伪该方向")),
+            intent(2, true, None), intent(3, true, None)];
+        intents[0].text = "常规正路预期解已探".into();
+        intents[1].text = "非预期绕过已探".into();
+        intents[2].text = "参数边界极值已探".into();
+        intents[3].text = "隐藏文件与元数据换入口已探".into();
+        let a = assess_no_solution_evidence(
+            &facts, &intents, &tools_ok(3), &BTreeSet::new());
+        assert!(a.allowed, "{:?}", a.missing);
+        assert!(coverage_from_board(
+            &facts, &intents, &tools_ok(3), &BTreeSet::new())
+            .may_report_exhausted());
+    }
+    #[test]
+    fn gate_coverage_uncovered_bans_no_solution() {
+        // 旧四项全齐但覆盖未满（无非预期/边界/隐藏、异常
+        // 未交代）：仍禁判无解，missing 点名未覆盖族
         let facts: Vec<_> = (0..5).map(|i| fact(i, i > 0)).collect();
         let intents = vec![intent(0, true, None),
             intent(1, false, Some("探针证伪该方向")),
             intent(2, true, None)];
-        let tools: Vec<_> = (0..3).map(|i| ToolEvent {
-            id: i, source: "t".into(), name: "x".into(),
-            hash: "h".into(), flags: vec![], verified: false,
-            is_error: false, summary: String::new(), created_ms: 0 }).collect();
         let a = assess_no_solution_evidence(
-            &facts, &intents, &tools, &BTreeSet::new());
-        assert!(a.allowed, "{:?}", a.missing);
+            &facts, &intents, &tools_ok(3), &BTreeSet::new());
+        assert!(!a.allowed);
+        assert!(a.missing.iter().any(|m| m.contains("setter覆盖未满")
+            && m.contains("非预期解")), "{:?}", a.missing);
+        let (out, hit) = guard_conclusion("此题无解",
+            &facts, &intents, &tools_ok(3), &BTreeSet::new());
+        assert!(hit && out.contains("未突破"));
+    }
+    #[test]
+    fn step_gate_locates_skipped_unverified_step() {
+        // 逐步对证全齐 → 放行
+        let ok = step_verification_gate(&[
+            "读入口函数，证据：grep 命中 def transform",
+            "因此变换为异或，工具输出验证 roundtrip 通过"]);
+        assert!(ok.ok && ok.stuck_step.is_none());
+        // 第2步跳步无对证 → 卡步定位到下标1
+        let bad = step_verification_gate(&[
+            "读入口函数，证据：grep 命中 def transform",
+            "显然密钥就是常量表，因此直接解密",
+            "得出 flag，证据：运行结果校验通过"]);
+        assert!(!bad.ok && bad.stuck_step == Some(1));
+        assert!(bad.issues[0].contains("第2步"));
+        // 黑板版：evidence 字段自带对证，无证据推导断言卡步
+        let mut facts = vec![fact(0, false), fact(1, true),
+            fact(2, false)];
+        facts[1].text = "入口已定位".into();
+        facts[2].text = "因此密钥已确定".into();
+        let g = step_gate_from_board(&facts, &BTreeSet::new());
+        assert_eq!(g.stuck_step, Some(1));
     }
     #[test]
     fn g1_attachments_and_ext_category() {

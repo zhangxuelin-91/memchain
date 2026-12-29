@@ -135,9 +135,23 @@ pub struct Block {
     pub message: String,
 }
 
+/// 校验类命令判定（与 memchain-agent is_verification_call
+/// 同口径）：照步骤反复跑校验器是复现常态，豁免同参拦截。
+pub fn is_verification_call(name: &str, arguments_json: &str) -> bool {
+    let text = format!("{name} {arguments_json}").to_ascii_lowercase();
+    ["verify", "verifier", "validator", "checker", "--check",
+     "check.py", "check_flag", "tide_verify", "solution.py",
+     "solve.py", "校验", "验证器", "校验器", "检查点对证"]
+        .iter().any(|k| text.contains(k))
+}
+
 #[derive(Debug, Clone)]
 pub struct LoopGuard {
     zero_keypoint_cap: usize,
+    /// 复现模式（0.7.7）：零关键点不强制换假设/不拉黑旧探针，
+    /// 回当前检查点对证；新唯一工具结果计进展；近似连写
+    /// （小步微调脚本）豁免。校验命令任何模式都豁免同参拦截。
+    reproduce: bool,
     /// 纠偏只读核对模式（主路纠偏真核对、不落盘）。
     correction_read_only: bool,
     /// 签名 -> (工具名, 累计尝试次数含被拦)。记工具名是
@@ -164,6 +178,7 @@ impl LoopGuard {
     pub fn new(zero_keypoint_cap: usize) -> Self {
         Self {
             zero_keypoint_cap: zero_keypoint_cap.max(1),
+            reproduce: false,
             correction_read_only: false,
             counts: HashMap::new(),
             last_result: HashMap::new(),
@@ -186,6 +201,10 @@ impl LoopGuard {
     pub fn total_blocks(&self) -> usize {
         self.total_blocks
     }
+
+    /// 标记复现模式（routes 按任务/提示检测后调用）。
+    pub fn set_reproduce(&mut self, on: bool) { self.reproduce = on; }
+    pub fn is_reproduce(&self) -> bool { self.reproduce }
 
     fn signature(name: &str, arguments_json: &str) -> Sig {
         hash_pair(&format!("{name}\n{}", canonical_args(arguments_json)))
@@ -215,6 +234,11 @@ impl LoopGuard {
                     ),
                 });
             }
+        }
+        // 校验命令豁免：反复跑校验器/改参重跑是复现常态，
+        // 不计同参、不拉黑（同文件同内容写规仍在 write 分支）
+        if name != "write_file" && is_verification_call(name, arguments_json) {
+            return None;
         }
         let sig = Self::signature(name, arguments_json);
         let n = {
@@ -296,7 +320,10 @@ impl LoopGuard {
             // 近似连写：小文件行集太少，Jaccard 不可靠，只靠
             // 同内容/横跳两规；大文件近似且无验证间隔才拦
             let sim = jaccard(&rec.lines, &lines);
-            if rec.lines.len() >= 5
+            // 复现小步微调脚本是常态：近似连写豁免（同内容/
+            // 横跳两规仍拦，不放行原地重写）
+            if !self.reproduce
+                && rec.lines.len() >= 5
                 && lines.len() >= 5
                 && sim >= NEAR_WRITE_SIMILARITY
                 && rec.near_streak + 1 >= NEAR_WRITE_BLOCK_AT
@@ -407,6 +434,15 @@ impl LoopGuard {
     /// 本段旧探针），否则 None。new_results 只作指令措辞
     /// 参考——有新输出无关键点同样算没突破，不豁免。
     pub fn record_round(&mut self, keypoints: usize, new_results: usize) -> Option<String> {
+        // 复现模式：新唯一工具结果即进展（中间步产数值不含
+        // 成功词也算推进检查点），不误判零关键点换假设
+        if self.reproduce && new_results > 0 {
+            self.zero_keypoint_rounds = 0;
+            self.pivot_level = 0;
+            self.streak_sigs.clear();
+            self.banned.clear();
+            return None;
+        }
         if keypoints > 0 {
             self.zero_keypoint_rounds = 0;
             self.pivot_level = 0;
@@ -420,8 +456,13 @@ impl LoopGuard {
         }
         self.zero_keypoint_rounds = 0;
         self.pivot_level += 1;
-        let banned_n = self.streak_sigs.len();
-        self.banned.extend(self.streak_sigs.drain());
+        // 复现模式不拉黑旧探针：检查点重试/校验重跑合法
+        let banned_n = if self.reproduce { 0 } else { self.streak_sigs.len() };
+        if self.reproduce {
+            self.streak_sigs.clear();
+        } else {
+            self.banned.extend(self.streak_sigs.drain());
+        }
         let level = self.pivot_level;
         let cap = self.zero_keypoint_cap;
         let fresh = if new_results > 0 {
@@ -429,6 +470,11 @@ impl LoopGuard {
         } else {
             "连新输出都没有"
         };
+        if self.reproduce {
+            return Some(format!(
+                "【复现检查点对证】已连续 {cap} 轮无新结果（{fresh}）：不换假设不找巧路，回当前检查点逐项对证期望/观测差（参数/版本/输入），差在哪补哪，仍按 WP 顺序推进；反复跑校验命令合法。禁止说没有解/解不出来，用户粘贴的 WP/flag 是验收目标不许当诱饵淘汰。"
+            ));
+        }
         let directive = match level {
             1 => "停当前做法，列至少 3 个互斥假设按成本排序，各做一个能区分成败的最小探针（出题人角度巧路/常规正路/换入口工具），证伪即淘汰；缺工具 env_install 自动部署。",
             2 => "当前入口/工具组合禁用：换数据源、换工具、换入口再探；先写清每个新假设的证伪条件再动手，不许沿旧路线微调参数续跑。",
@@ -642,6 +688,38 @@ mod tests {
         assert!(g.check_call("env_install", r#"{"tools":["x"]}"#).is_none());
         g.record_result("env_install", r#"{"tools":["x"]}"#, "已部署", false);
         assert!(g.check_call("write_file", &write("s.py", "v2\n")).is_none());
+    }
+
+    #[test]
+    fn verification_command_exempt_from_repeat_block() {
+        // 照步骤反复跑校验器是复现常态，任何模式不拦
+        let mut g = LoopGuard::new(8);
+        for _ in 0..5 {
+            assert!(g.check_call("run_command",
+                &cmd("python tide_verify.py flag{x}")).is_none());
+            g.record_result("run_command",
+                &cmd("python tide_verify.py flag{x}"), "FAIL layer2", false);
+        }
+        assert!(is_verification_call("run_command",
+            &cmd("./checker --check solution.py")));
+    }
+
+    #[test]
+    fn reproduce_round_new_result_is_progress_no_pivot_ban() {
+        let mut g = LoopGuard::new(2);
+        g.set_reproduce(true);
+        // 新唯一结果计进展：不触发换假设
+        assert!(g.record_round(0, 1).is_none());
+        assert!(g.record_round(0, 1).is_none());
+        // 无新结果到限：回检查点对证，不拉黑旧探针
+        let c = cmd("probe-step");
+        assert!(g.check_call("run_command", &c).is_none());
+        g.record_result("run_command", &c, "nothing", false);
+        assert!(g.record_round(0, 0).is_none());
+        let m = g.record_round(0, 0).expect("到限回检查点");
+        assert!(m.contains("检查点对证") && m.contains("不换假设"), "{m}");
+        assert!(g.check_call("run_command", &c).is_none(),
+            "复现不拉黑检查点重试");
     }
 
     #[test]

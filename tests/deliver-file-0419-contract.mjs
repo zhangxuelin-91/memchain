@@ -4,7 +4,7 @@ import { readFileSync, rmSync, writeFileSync, mkdirSync, existsSync } from 'node
 import { execFileSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 
-const ROOT = process.env.HOME + '/workspace/agent-memory-app/memchain';
+const ROOT = new URL('..', import.meta.url).pathname.replace(/\/$/, '');
 let pass = 0, fail = 0;
 const check = (name, ok, detail = '') => {
   console.log(`${ok ? 'PASS' : 'FAIL'}  ${name}${detail ? '  :: ' + detail : ''}`);
@@ -50,17 +50,17 @@ check('标记解析出卡', marks.files.length === 1
 
 // 2) docx/xlsx/pptx/pdf 真生成 + LibreOffice 打开
 r = await D.processDeliveries([
-  '````deliver filename="申报书.docx" desc="定稿"',
+  '````deliver filename="申报书.docx" desc="定稿" final="1"',
   '# 济职社区申报书', '## 背景', '正文**重点**内容。', '- 要点一', '- 要点二',
   '| 项目 | 金额 |', '|---|---|', '| 预算 | 2000 |', '````',
-  '````deliver filename="统计.xlsx" desc="选题统计"',
+  '````deliver filename="统计.xlsx" desc="选题统计" final="1"',
   '姓名,专题,人数', '张三,手抄报,2', '李四,小论文,1', '````',
-  '````deliver filename="汇报.pptx" desc="答辩"',
+  '````deliver filename="汇报.pptx" desc="答辩" final="1"',
   '## 第一页标题', '- 要点甲', '- 要点乙', '## 第二页', '- 结论', '````',
-  '````deliver filename="说明.pdf" desc="说明"',
+  '````deliver filename="说明.pdf" desc="说明" final="1"',
   '忆链文件交付说明', '第二行中文内容。', '````',
 ].join('\n'), '/ws', writer);
-check('四格式全落盘', r.files.length === 4, JSON.stringify(r.files));
+check('四格式显式final全落盘（默认收敛的例外）', r.files.length === 4, JSON.stringify(r.files));
 for (const name of ['申报书.docx', '统计.xlsx', '汇报.pptx', '说明.pdf']) {
   const buf = written.get(`/ws/${name}`);
   writeFileSync(`${tmp}/out/${name}`, buf);
@@ -130,7 +130,8 @@ check('未落盘 deliver 块摘除+pending', pend.pending
 const routes = src('memchain-core/src/routes.rs');
 check('core 注入交付规范（单聊+多智能体）',
   routes.includes('DELIVER_SPEC') && routes.includes('严禁用「我不能直接发附件')
-  && (routes.match(/DELIVER_SPEC/g) ?? []).length >= 3);
+  && (routes.match(/DELIVER_SPEC/g) ?? []).length >= 2
+  && routes.includes('交付收敛：默认只交付最终产物一个'));
 const store = src('app/src/store/useAppStore.ts');
 check('发送链落盘后落库', store.includes('processDeliveries(reply, dir'));
 const chat = src('app/src/components/ChatView.tsx');

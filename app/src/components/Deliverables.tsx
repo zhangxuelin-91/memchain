@@ -8,7 +8,8 @@ import * as api from '../lib/api';
 import { fmtSize } from '../lib/compose';
 import {
   ARCHIVE_EXTS, AUDIO_EXTS, canonicalPathKey, deliverablesOf,
-  DOC_EXTS, FRAME_EXTS, hasDeliverableExt, IMG_EXTS, isNoExtDeliverable, META_EXTS,
+  DOC_EXTS, FRAME_EXTS, hasDeliverableExt, IMG_EXTS,
+  isIntermediateDeliverable, isNoExtDeliverable, META_EXTS,
   mergeDeliverables, subtreeIds, TEXT_EXTS, VIDEO_EXTS,
   type Deliverable,
 } from '../lib/deliverables';
@@ -47,6 +48,8 @@ const parentDirOf = (path: string, workPath: string) =>
 const SCAN_SKIP_DIRS = new Set([
   '.git', 'node_modules', 'target', 'dist', 'build', '.next',
   '__pycache__', 'attachments', '.cache', 'vendor',
+  // 0.7.7 中间文件目录：只进工作区，永不出产物卡
+  '.memchain-intermediate',
 ]);
 const SCAN_MAX_DEPTH = 3;
 const SCAN_MAX_DIRS = 48;
@@ -89,6 +92,8 @@ async function scanWorkspace(
           }
         } else if ((!f.name.startsWith('.') || isNoExtDeliverable(f.name))
           && hasDeliverableExt(f.name)
+          // 扫描只认最终产物：脚本/日志/中间报告不出卡
+          && !isIntermediateDeliverable(f.name)
           && f.mtime >= created && f.mtime <= until
           && !ambiguous(f.mtime)) {
           out.push({
@@ -104,7 +109,7 @@ async function scanWorkspace(
       }
     }
   }
-  return out.sort((a, b) => (b.mtime ?? 0) - (a.mtime ?? 0)).slice(0, 60);
+  return out.sort((a, b) => (b.mtime ?? 0) - (a.mtime ?? 0)).slice(0, 20);
 }
 
 /** 三处 hook 实例（底部条/右栏/插件页）共享同一份在途/
@@ -1348,7 +1353,7 @@ export function DeliverableStrip({ onMention }: {
           title={collapsed ? '展开交付文件' : '收起交付文件'}
           onClick={() => setCollapsed((v) => !v)}>
           <span className="deliver-strip-chev">{IconChevronD}</span>
-          交付文件（{files.length}）
+          最终产物（{files.length}）
         </button>
         <button type="button" className="deliver-strip-close"
           aria-label="关闭交付文件条（右栏文件仍保留）"
@@ -1358,13 +1363,14 @@ export function DeliverableStrip({ onMention }: {
         </button>
       </div>
       {!collapsed && (<>
-        {files.slice(0, 6).map((f) => (
+        {/* 底部条只显最新最终产物一个；其余最终产物在右栏 */}
+        {files.slice(0, 1).map((f) => (
           <DeliverableCard
             key={`${session?.id ?? ''}\u0000${workPath}\u0000${canonicalPathKey(f.path)}`}
             file={f} onMention={onMention} />
         ))}
-        {files.length > 6 && (
-          <p className="mp-intro">还有 {files.length - 6} 个，在右栏「文件」里看全部</p>
+        {files.length > 1 && (
+          <p className="mp-intro">另有 {files.length - 1} 个最终产物，在右栏「文件」里看；中间文件只进工作区不出卡</p>
         )}
       </>)}
     </div>

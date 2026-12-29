@@ -20,7 +20,8 @@ import { roleById, sanitizeDomains } from '../lib/domains';
 import { findComplexDemand, isComplexDemand } from '../lib/goalPlan';
 import { askNotifyPermission, chime, notifyDone } from '../lib/notify';
 import { endMarkOf, type SessionRunMark } from '../lib/runState';
-import { processDeliveries } from '../lib/deliverFile';
+import { processDeliveries, wantsMultipleDeliveries }
+  from '../lib/deliverFile';
 import { applyOverlays } from '../lib/messageTools';
 import {
   isDegraded, loadChains, loadHealth, loadLaneStates, runWithFailover,
@@ -2064,10 +2065,15 @@ export const useAppStore = create<AppState>()((set, get) => {
             try {
               const dir = get().sessions.find((x) => x.id === sid)?.workPath
                 || get().health?.workspace || '';
+              // 交付收敛：默认只交付最终产物一个；用户原话
+              // 明确要多个/一套时才多交付（final 标记同理）。
+              const lastUser = [...(get().sessions
+                .find((x) => x.id === sid)?.messages ?? [])]
+                .reverse().find((m) => m.role === 'user')?.text ?? '';
               const delivered = await processDeliveries(reply, dir, {
                 writeText: (path, content) => api.writeFile(path, content),
                 writeBase64: (path, b64) => api.writeFileBase64(path, b64),
-              });
+              }, { allowMultiple: wantsMultipleDeliveries(lastUser) });
               if (delivered.text !== reply) {
                 reply = delivered.text;
                 if (!abort.signal.aborted) patchLocal(sid, (s) => ({

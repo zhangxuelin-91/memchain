@@ -9,7 +9,7 @@ import type { MemoryNode, Message } from '../lib/types';
 import type { BoardSnapshot } from '../lib/api';
 import {
   generateWriteup, mergeWriteup, renderWriteupMarkdown,
-  writeupFilename, wpSignature, type WpSection,
+  writeupFilename, wpSignature, wpStatusLine, type WpSection,
 } from '../lib/writeup';
 import { Markdown } from '../lib/markdown';
 import { IconDoc } from './icons';
@@ -130,7 +130,7 @@ export default function WriteupPanel(p: WriteupPanelProps) {
       <div className="wp-head">
         <span className="wp-title">{IconDoc} WP 自动生成</span>
         <span className="wp-live">
-          随黑板实时更新 · {factCount} 条事实
+          {wpStatusLine(auto).replace(/^结论：/, '')} · 逐步执行验证链 · {factCount} 条事实
           {p.board ? ` · seq ${p.board.seq}` : ' · 节点兜底'}
         </span>
         <span style={{ flex: 1 }} />

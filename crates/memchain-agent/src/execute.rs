@@ -35,8 +35,10 @@ use memchain_model::{ChatMessage, ChatOptions, ModelError, OpenAiClient, Provide
 use crate::profile::{Profiler, Stage};
 use crate::rate::{estimate_tokens, RateTracker};
 use crate::{
-    bootstrap_prompt, explore_prompt, plan_multi, reason_prompt, summary_prompt, Blackboard,
-    MultiMode, SharedBlackboard, Slot, StopSignal,
+    bootstrap_prompt, detect_reproduce, explore_prompt_with_context,
+    is_verification_call, plan_multi, reason_prompt, summary_prompt,
+    tool_output_hash, Blackboard, MultiMode, SharedBlackboard, Slot,
+    StopSignal,
 };
 
 /// 并行路数上限（主+副+超级智能体队员）：12 路验收 + 余量。
@@ -217,11 +219,20 @@ impl OnceEmit {
     }
 }
 
-/// 同工具同参重复检测（execute 层能做的部分）：按签名计数，
-/// 第 3 次相同签名触发一次（返回次数），之后不再重复报。
-/// 工具环在 caller 内，execute 无法中途改模型下一轮参数，
-/// 触发后由调用方写黑板 Hint 强制换假设（下一轮 prompt
-/// 吸收）+ emit 明示，不静默看着它原地打转。
+/// 工具调用全参签名（0.7.7）：对完整参数文本哈希，
+/// 不再用 90/200 字截断前缀计数——不同脚本开头同为
+/// import 不再误计同参（0.7.4 假死循环 Hint 主源）。
+pub fn tool_signature(full_text: &str) -> String {
+    let normalized: String = full_text.split_whitespace()
+        .collect::<Vec<_>>().join(" ");
+    tool_output_hash(&normalized)
+}
+
+/// 同工具同参重复检测（execute 层能做的部分）：按全参
+/// 哈希签名计数，第 3 次相同签名触发一次（返回次数），
+/// 之后不再重复报。校验类命令豁免：照步骤反复跑校验器
+/// 是复现常态不是死循环。触发后调用方写定向 Hint（只发
+/// 当事路，不广播全路）+ emit 明示。
 #[derive(Default)]
 pub struct ToolRepeatGuard {
     counts: std::collections::HashMap<String, usize>,
@@ -230,7 +241,16 @@ pub struct ToolRepeatGuard {
 impl ToolRepeatGuard {
     pub const THRESHOLD: usize = 3;
     pub fn record(&mut self, signature: &str) -> Option<usize> {
-        let n = self.counts.entry(signature.to_string()).or_insert(0);
+        self.record_call(signature, signature)
+    }
+    /// signature=全参哈希或完整调用文本；label 供校验判定。
+    pub fn record_call(&mut self, signature: &str, label: &str)
+        -> Option<usize> {
+        if is_verification_call(label) || is_verification_call(signature) {
+            return None;
+        }
+        let key = tool_signature(signature);
+        let n = self.counts.entry(key).or_insert(0);
         *n += 1;
         if *n == Self::THRESHOLD { Some(*n) } else { None }
     }
@@ -686,21 +706,35 @@ fn call_inner(
     // 实际模型（替补切换时 wrapper 发 lane-model 更新，速率表
     // 显示真正在跑的模型+替补/降级标注，不冒充主模型）
     let cur_model = std::sync::Mutex::new(slot.model.clone());
-    // 死循环检测（execute 层）：同工具同参（tool-start 签名）
-    // /同工具同输出哈希（tool-result 帧）重复达阈值，写黑板
-    // Hint 强制换假设（下一轮 prompt 吸收）+ emit 明示；
-    // 工具环在 caller 内，本层不假装能改在途调用的参数
+    // 死循环检测（execute 层）：同工具同参（全参哈希签名）
+    // /同工具同输出哈希重复达阈值，写定向 Hint 只发当事路
+    // （不广播全路）；校验命令豁免（复现常态）；复现模式
+    // 口径回检查点对证不换假设。工具环在 caller 内，
+    // 本层不假装能改在途调用的参数
     let tool_guard = std::sync::Mutex::new(ToolRepeatGuard::default());
+    // 逐步对证账本（0.7.7 路D）：路内 STEP/CHECK/DERIVE
+    // 行即时入账，跳步/卡步/矛盾当场广播黑板 Hint（各路
+    // 下一轮吸收）+上屏；工具结果帧同步挂步自动比对。
+    // caller 工具环内的本地注入在 routes 侧另有同一账本，
+    // 这里保证换 caller 时黑板侧仍看得见执行力状态。
+    let step_ledger = std::sync::Mutex::new(crate::stepcheck::StepLedger::new());
     let note_tool_repeat = |signature: &str, label: &str| {
         let hit = tool_guard.lock().unwrap_or_else(|e| e.into_inner())
-            .record(signature);
+            .record_call(signature, label);
         if let Some(n) = hit {
+            let reproduce = board.map(|b| b.is_reproduce())
+                .unwrap_or(false);
+            let directive = if reproduce {
+                "回当前检查点逐项对证期望/观测差，改参数/输入后再跑，不原样重复、不换假设不找巧路"
+            } else {
+                "禁止再用相同工具相同参数，换工具/换参数/换假设，先写可证伪探针"
+            };
             emit(agent, phase, "thinking", format!(
-                "死循环检测：{agent} 同工具同参重复 {n} 次（{label}），已注入强制换假设：禁止再用相同工具相同参数，换工具/换参数/换假设，先写可证伪探针"));
+                "死循环检测：{agent} 同工具同参重复 {n} 次（{label}），已定向注入当事路：{directive}"));
             if let Some(board) = board {
-                board.add_hint(&format!(
-                    "强制换假设：{agent} 同工具同参重复 {n} 次（{label}），禁止相同工具相同参数重试；换入口/换工具/换参数，先做能区分成败的最小探针，无新证据不重复"),
-                    "guard");
+                board.add_hint_to(&format!(
+                    "同工具同参重复 {n} 次（{label}）：{directive}；校验命令重复跑不在此列"),
+                    "guard", agent);
             }
         }
     };
@@ -750,10 +784,33 @@ fn call_inner(
             // tool-result\t名\t出错0/1\t验证成功0/1\t哈希\tflag,flag\t摘要
             // 入黑板作 GOAL 早停门控凭据，模型正文造不出此帧。
             "tool-result" => {
+                // 逐步对证：工具摘要挂当前步比对预期 vs 实际，
+                // 对不上当场定位卡步广播（摘要截断可能漏强
+                // token，故只广播不做终局判定，终局在 routes）
+                {
+                    let f0: Vec<&str> = text.splitn(6, '\t').collect();
+                    if f0.len() >= 6 {
+                        let notices = step_ledger.lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .record_tool_result(f0[0], f0[5], f0[1] == "1");
+                        for n in notices {
+                            emit(agent, phase, "thinking", format!(
+                                "逐步对证：{agent} {}", n.message));
+                            if let Some(board) = board {
+                                board.add_hint(&format!("{agent} {}", n.message), "guard");
+                            }
+                        }
+                    }
+                }
                 // 同工具同输出哈希重复 = 同参重跑的强信号
                 let f: Vec<&str> = text.splitn(6, '\t').collect();
                 if f.len() >= 4 && !f[3].is_empty() {
-                    note_tool_repeat(&format!("tool-result:{}:{}", f[0], f[3]), f[0]);
+                    // label 带摘要：校验输出重复（FAIL/PASS 对证）
+                    // 豁免，不当死循环打断复现
+                    let label = format!("{} {}",
+                        f[0], f.get(5).copied().unwrap_or(""));
+                    note_tool_repeat(
+                        &format!("tool-result:{}:{}", f[0], f[3]), &label);
                 }
                 if let Some(board) = board {
                     if f.len() >= 5 {
@@ -801,6 +858,26 @@ fn call_inner(
             // FACT/REFUTE/ELIMINATE/HINT/INTENT/GOAL 即时
             // 入板广播（B1），不等整段返回才 ingest
             "lane-text" | "lane-line" => {
+                // 逐步对证行入账：跳步/卡步/矛盾广播黑板，
+                // 已对证步上屏进度（其余路看得见执行到哪步）
+                {
+                    let notices = step_ledger.lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .ingest_text(text);
+                    for n in notices {
+                        emit(agent, phase, "thinking", format!(
+                            "逐步对证：{agent} {}", n.message));
+                        if matches!(n.kind,
+                            "step-skip" | "check-skip" | "derive-skip"
+                            | "step-mismatch" | "check-contradiction")
+                        {
+                            if let Some(board) = board {
+                                board.add_hint(
+                                    &format!("{agent} {}", n.message), "guard");
+                            }
+                        }
+                    }
+                }
                 if let Some(board) = board {
                     let mut added = 0usize;
                     for line in text.lines() {
@@ -821,10 +898,15 @@ fn call_inner(
                 }
             }
             "tool-start" => {
-                // 签名 = 工具名+参数文本（空白归一、截断防爆）
-                let sig: String = text.split_whitespace()
-                    .collect::<Vec<_>>().join(" ").chars().take(200).collect();
-                let label: String = sig.chars().take(60).collect();
+                // 签名 = caller 给的全参哈希 [sig:…]（routes 对
+                // 完整 arguments 哈希）；无标记时对全文哈希，
+                // 永不用截断前缀计数（同 import 开头不误计）
+                let sig = match (text.find("[sig:"), text.find(']')) {
+                    (Some(a), Some(b)) if b > a =>
+                        text[a + 5..b].to_string(),
+                    _ => tool_signature(text),
+                };
+                let label: String = text.chars().take(80).collect();
                 note_tool_repeat(&format!("tool-start:{sig}"), &label);
                 emit(agent, phase, kind, format!("{agent} · {text}"));
             }
@@ -1055,12 +1137,18 @@ fn execute_multi_impl(
     // 纯讨论关键词且无解题信号（auto 口径；显式 discuss 且
     // 无解题信号尊重请求）。判定来源全量 emit 可查。
     let requested_mode = mode;
+    // 复现模式（0.7.7）：用户给 WP/过程/结果→单路顺序
+    // 检查点，强制 execute 且只跑主路一路线性对证；
+    // 顺序依赖任务多路并行探索只会打散主链（文献 -39%~-70%）
+    let reproduce_plan = detect_reproduce(task);
     let signals = solving_signals(task);
-    let solving = !signals.is_empty();
+    let solving = !signals.is_empty() || reproduce_plan.is_some();
     let pure_discuss_kw: Vec<&str> = PURE_DISCUSS_KW.iter()
         .filter(|k| task.contains(**k)).copied().collect();
     let auto_mode;
-    let mode = if solving {
+    let mode = if reproduce_plan.is_some() {
+        "execute"
+    } else if solving {
         "execute"
     } else if mode == "auto" {
         auto_mode = if pure_discuss_kw.is_empty() {
@@ -1072,7 +1160,9 @@ fn execute_multi_impl(
     } else { mode };
     // 难度自适应路数（解题 execute 口径，简单单/双路、难题
     // 多路）；非解题显式 execute 尊重调用方已选槽位不截断
-    let lane_cap = if solving {
+    let lane_cap = if reproduce_plan.is_some() {
+        1
+    } else if solving {
         adaptive_lane_cap(task, &signals, subs.len() + 1)
     } else {
         subs.len() + 1
@@ -1084,6 +1174,13 @@ fn execute_multi_impl(
         if mode == "execute" {
             format!(" 路数上限={lane_cap}（可用 {} 路，难度自适应）", subs.len() + 1)
         } else { String::new() }));
+    if let Some(plan) = &reproduce_plan {
+        emit("主智能体", "复现模式", "thinking", format!(
+            "复现模式：{}，{} 个检查点单路顺序执行逐步对证（关锦标赛竞速/巧路/换假设，用户粘贴默认可信不拦{}）",
+            plan.reason, plan.checkpoints.len(),
+            if plan.given_flags.is_empty() { String::new() }
+            else { format!("，验收目标 {}", plan.given_flags.join("、")) }));
+    }
     // 超额/空槽位在任何模型调用前拦截。重复模型只在商讨时拦
     // （防同一模型冒充多方商讨）；分工执行/竞速允许同模型
     // 多路并行（超级智能体 12 路、队员同模型都靠它提速）。
@@ -1115,6 +1212,10 @@ fn execute_multi_impl(
     }
     let resolved_mode = mode;
     let (mode, _plan) = plan_multi(slots, mode);
+    // 复现无副路也走 Execute 黑板检查点链，不降 Single 直答
+    let mode = if reproduce_plan.is_some() {
+        MultiMode::Execute
+    } else { mode };
     if mode.as_str() != resolved_mode {
         emit("主智能体", "模式判定", "thinking", format!(
             "mode来源：plan 后最终mode={}（无副智能体时执行降为单路）",
@@ -1242,7 +1343,11 @@ fn execute_multi_impl(
             // 由其余路 explore，黑板/Hint 不丢、不整轮报错
             // （单路时 explore 再试一次主路，失败才报错）。
             let board = SharedBlackboard::new(task);
-            board.seed_preflight(&preflight);
+            // 复现模式不 seed preflight 清单/锦标赛：检查点链
+            // 已入板，清单与竞速意图只会打散顺序主链
+            if reproduce_plan.is_none() {
+                board.seed_preflight(&preflight);
+            }
             board.seed_recon_tournament(task);
             for line in task.lines() {
                 let l = line.trim();
@@ -1276,11 +1381,25 @@ fn execute_multi_impl(
                 }
             }
             emit("主智能体", "拆解", "planning",
-                format!("主路分诊/拆意图（不带工具）与副路并行侦察同步进行 · 规划 token 约 0/{planning_budget}（占比上限 20%）· 进行中"));
+                if reproduce_plan.is_some() {
+                    "复现模式：检查点表已确定性入板，单路顺序执行（不 bootstrap 拆竞速意图、不并行侦察）".to_string()
+                } else {
+                    format!("主路分诊/拆意图（不带工具）与副路并行侦察同步进行 · 规划 token 约 0/{planning_budget}（占比上限 20%）· 进行中")
+                });
             let plan_before = main_tokens_now(&tracker);
             let boot_t0 = profiler.elapsed_ms();
             let recon_t0 = Instant::now();
+            // 复现模式跳过 bootstrap 模型调用：检查点表即计划，
+            // 不让 Planner 再编锦标赛假设打散顺序链
             let (plan_text, bootstrap_failed, recon_steps) =
+                if let Some(plan) = &reproduce_plan {
+                    let table: Vec<String> = plan.checkpoints.iter()
+                        .map(|c| format!("C{} {}｜期望：{}",
+                            c.id, c.title, c.expect)).collect();
+                    (format!("复现检查点表确认（{}，单路顺序逐步对证）：\n{}",
+                        plan.reason, table.join("\n")),
+                     false, Vec::new())
+                } else {
                 std::thread::scope(|scope| {
                 let (recon_tx, recon_rx) =
                     std::sync::mpsc::channel::<(usize, StepResult)>();
@@ -1387,7 +1506,8 @@ fn execute_multi_impl(
                     .into_iter().map(|(_, s)| s).collect();
                 recon.sort_by(|a, b| a.agent.cmp(&b.agent));
                 (boot.0, boot.1, recon)
-            });
+                })
+                };
             // 侦察取消标记不带进 explore 阶段（同一 lane
             // cancel 数组复用，重置后 explore 正常认领）
             for c in &lane_cancels {
@@ -1445,7 +1565,9 @@ fn execute_multi_impl(
             // bootstrap 拆分意图始终入板（与侦察锦标赛三路
             // 并存，近重复由 add_intent 拦截）：只在无可认领
             // 时入板会让 12 路只剩锦标赛 3 路、并行塌陷
-            if bootstrap_failed || parts.is_empty() {
+            if reproduce_plan.is_some() {
+                // 检查点意图已按依赖序入板，不再叠加拆解意图
+            } else if bootstrap_failed || parts.is_empty() {
                 if board.claimable() == 0 {
                     board.add_intent(task, vec![0], "bootstrap");
                 }
@@ -1872,8 +1994,10 @@ fn execute_multi_impl(
                                 let hints = board.take_pending_hints(&agent);
                                 let compact = profiler.timed(Stage::Board, &agent,
                                     || board.render_compact());
-                                let user = explore_prompt(
-                                    intent_id, &part, &compact, &hints);
+                                // 带历史认领：前置产出 context 随提示带入
+                                let ctx = board.intent_context(intent_id);
+                                let user = explore_prompt_with_context(
+                                    intent_id, &part, &compact, &hints, &ctx);
                                 let key_before = board.key_point_count();
                                 let lane_t0 = Instant::now();
                                 let hb_done = std::sync::atomic::AtomicBool::new(false);
@@ -1904,7 +2028,16 @@ fn execute_multi_impl(
                                             &format!("I{intent_id} 产出 {} 字", text.chars().count()),
                                             lane_t0.elapsed().as_millis() as u64);
                                         board.ingest(&text, &agent);
-                                        board.complete(intent_id, &agent);
+                                        // 自报未完成不 complete：释放接力
+                                        // 重认领（上下文已带），不断链
+                                        if !board.complete_with_report(
+                                            intent_id, &agent, &text) {
+                                            emit(&agent, "接力", "thinking", format!(
+                                                "{agent} I{intent_id} 自报未完成，不算完成，已释放接力重认领（带上一轮上下文继续）"));
+                                            claim_cap.fetch_add(
+                                                workers_ref.len() * 3,
+                                                std::sync::atomic::Ordering::SeqCst);
+                                        }
                                         // 零关键点轮次强制换假设：
                                         // 连续 2 轮全板关键点零增长
                                         // = 原地打转，注入换假设
@@ -1918,6 +2051,15 @@ fn execute_multi_impl(
                                         if inject
                                             && board.active_claims(now_ms(), CLAIM_LEASE_MS) > 0 {
                                             zero_key_streak = 1;
+                                        } else if inject && board.goal().is_none()
+                                            && board.is_reproduce() {
+                                            // 复现零关键点不换假设：定向回
+                                            // 当前检查点对证差，不扩路
+                                            board.add_hint_to(
+                                                "连续 2 轮零关键点：回当前检查点逐项对证期望/观测差（参数/版本/输入），差在哪补哪，仍按 WP 顺序推进，不换假设不找巧路",
+                                                "guard", &agent);
+                                            emit(&agent, "检查点对证", "thinking", format!(
+                                                "{agent} 连续 2 轮零关键点，复现模式回当前检查点对证（不换假设）"));
                                         } else if inject && board.goal().is_none() {
                                             board.add_hint(
                                                 "强制换假设：连续 2 轮零关键点产出，当前假设/入口作废；站出题人角度换巧路、换入口、复核前提，先做可证伪最小探针，不重复已证伪方向、不判无解",
@@ -2069,7 +2211,7 @@ fn execute_multi_impl(
                     main,
                     "主智能体",
                     "合并汇总中",
-                    "【汇总无工具】你是主智能体，职责只限裁决冲突/汇总，不重新解题、不复述过程；按黑板裁决合并各产出给出最终交付。",
+                    "【汇总无工具】你是主智能体，职责只限裁决冲突/汇总，不重新解题、不复述过程；按黑板裁决合并各产出给出最终交付：只交付最终产物一个（flag/WP/文件），中间报告/脚本/日志不打包不逐个列。交付须含逐步执行验证链：每步依据事实、工具实测对证、结果对证，缺口与卡步定位明示，不跳步。",
                     &summary_prompt(&compact, &step_texts),
                 )?
             };
@@ -2257,7 +2399,7 @@ fn execute_multi_impl(
                 main,
                 "主智能体",
                 "汇总中",
-                "【汇总无工具】你是主智能体，汇总各子方向结果，给出最终交付，说明取舍理由。不要重做各路推理。",
+                "【汇总无工具】你是主智能体，汇总各子方向结果，给出最终交付（只交付最终产物一个，中间报告/脚本/日志不打包不逐个列），说明取舍理由。交付须含逐步执行验证链：每步依据事实、工具实测对证、结果对证，缺口与卡步定位明示，不跳步。不要重做各路推理。",
                 &format!("任务：{task}\n\n{joined}"),
             )?;
             report_main_share(&tracker);
@@ -2864,6 +3006,47 @@ mod tests {
         // 有副但显式 single 也只跑主
         let out = execute_multi(&mock, &slots(&["a / m1", "b / m2"]), "single", 1800, "t").unwrap();
         assert_eq!(out.mode, MultiMode::Single);
+    }
+
+    #[test]
+    fn reproduce_mode_single_lane_sequential_checkpoints() {
+        // 用户粘贴 WP：三槽位也只跑主路一路，检查点按序认领，
+        // 不 bootstrap 编锦标赛、不并行侦察
+        let mock = MockCaller::new(|_, system, user| {
+            if system.contains("汇总无工具") {
+                return Ok("复现完成汇总".into());
+            }
+            if system.contains("Planner/reason") {
+                return Ok("检查点全部对证，无新意图。".into());
+            }
+            for n in 1..=6 {
+                if user.contains(&format!("【当前检查点 C{n}】")) {
+                    return Ok(format!(
+                        "FACT: 检查点 C{n} 通过 | 证据：观测值={n} 工具输出\n本步完成"));
+                }
+            }
+            Ok("FACT: 占位 | 证据：x=1".into())
+        });
+        let task = "照这个过程复现：\n第1步 逆校验工具提取参数，得到长度 32\n第2步 三把锁提取隐藏数\n第3步 位流拼装 solution\n最终 flag 是 flag{repro_ok_123}";
+        let out = execute_multi(&mock,
+            &slots(&["main / m0", "sub1 / m1", "sub2 / m2"]),
+            "auto", 1800, task).unwrap();
+        assert_eq!(out.mode, MultiMode::Execute);
+        let calls = mock.calls.lock().unwrap();
+        assert!(calls.iter().all(|(p, _, _)| p == "main"),
+            "复现单路只跑主路: {:?}", calls.iter().map(|c| &c.0).collect::<Vec<_>>());
+        assert!(calls.iter().all(|(_, s, _)| !s.contains("bootstrap限轮")),
+            "不 bootstrap 编锦标赛");
+        let order: Vec<usize> = calls.iter()
+            .filter_map(|(_, _, u)| (1..=6).find(|n|
+                u.contains(&format!("【当前检查点 C{n}】"))))
+            .collect();
+        assert!(order.len() >= 3 && order.windows(2).all(|w| w[0] < w[1]),
+            "检查点严格顺序: {order:?}");
+        drop(calls);
+        assert!(out.final_text.contains("复现完成汇总")
+            || out.steps.iter().any(|s| s.text.contains("检查点")),
+            "{}", out.final_text);
     }
 
     #[test]
@@ -3635,6 +3818,19 @@ mod tests {
         assert_eq!(guard.record("run_command:pwd"), None);
         assert_eq!(guard.record("run_command:ls"), Some(3));
         assert_eq!(guard.record("run_command:ls"), None, "只报一次不刷屏");
+        // 全参哈希：同 import 开头不同脚本不误计同参
+        let mut g2 = ToolRepeatGuard::default();
+        for i in 0..5 {
+            assert_eq!(g2.record(&format!(
+                "import os,sys; print({i}) # {}", "x".repeat(200))), None);
+        }
+        // 校验命令豁免：反复跑校验器不触发
+        let mut g3 = ToolRepeatGuard::default();
+        for _ in 0..5 {
+            assert_eq!(g3.record_call(
+                "run_command python tide_verify.py flag{x}",
+                "run_command tide_verify"), None);
+        }
 
         // 零关键点 streak：连续 2 轮注入，有增长清零
         assert_eq!(zero_keypoint_update(0, 5, 5), (1, false));

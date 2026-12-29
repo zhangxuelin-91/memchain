@@ -237,6 +237,16 @@ html[data-theme="dark"] .track .l3{background:repeating-linear-gradient(45deg,#3
 .trace-key-steps{margin:6px 0 2px 3px;padding:6px 0 6px 12px;border-left:2px solid var(--accent,#7ab8ff);display:flex;flex-direction:column;gap:4px;font-size:12.5px}
 .trace-ev.key-step{color:var(--text)}
 
+/* 0.7.7 B 路：关键点外显+小过程折叠+最终产物置顶（只加新类） */
+.trace-fold-hint{color:var(--muted);font-size:12px}
+.step-phase{flex:none;font-weight:600;color:var(--muted)}
+.step-phase.ph-executing{color:var(--accent,#7ab8ff)}
+.step-phase.ph-passed{color:var(--text)}
+.step-phase.ph-stuck{color:#e06c5b}
+.trace-ev.key-step.ph-stuck{color:#e06c5b}
+.final-product{margin:0 0 10px}
+.final-product-label{font-size:12px;font-weight:600;color:var(--muted);margin:0 0 6px;letter-spacing:.04em}
+
 /* 过程播报（人话阶段叙述）：黑白风格，只用中性主题变量 */
 .narr-panel{margin:6px 0 8px;padding:10px 12px;border:1px solid var(--border,rgba(128,128,128,.3));border-radius:10px;color:var(--text);font-size:12.5px;line-height:1.6}
 .narr-stages{display:flex;align-items:center;gap:4px;flex-wrap:wrap;margin-bottom:6px}
@@ -279,3 +289,7 @@ html[data-theme="dark"] .track .l3{background:repeating-linear-gradient(45deg,#3
 .narr-keypoint{display:flex;gap:7px;align-items:baseline;flex-wrap:wrap}
 .narr-keypoint.lv-breakthrough,.narr-keypoint.lv-goal{font-weight:600}
 .narr-think{margin-top:6px}
+
+
+.narr-kp-more{color:var(--muted);font-size:12px}
+.narr-stuck-outer{margin:0 0 6px}
