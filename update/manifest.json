@@ -6,6 +6,6 @@
   "installer": {
     "version": "0.7.9",
     "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.7.9/MemChain_0.7.9_x64-setup.exe",
-    "sha256": "c56c244269bb4e54461f16f518114416d48758521b4355aa4f02f0c44b9fc99"
+    "sha256": "c56c244269bb4e54461f16f518114416d048758521b4355aa4f02f0c44b9fc99"
   }
 }
