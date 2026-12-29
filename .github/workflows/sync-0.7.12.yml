@@ -20,8 +20,7 @@ jobs:
           gh release download sync-0.7.12-tmp --pattern 'memchain-repo-0.7.12.zip' --dir /tmp/pkg
           mkdir -p /tmp/unzip && unzip -q /tmp/pkg/memchain-repo-0.7.12.zip -d /tmp/unzip
           test -d /tmp/unzip/memchain
-          ls /tmp/unzip/memchain
-          rsync -a --delete --exclude='.github/' /tmp/unzip/memchain/ ./
+          rsync -a --delete --exclude='.git/' --exclude='.github/' /tmp/unzip/memchain/ ./
           python3 - <<'PY'
           import json, re, pathlib
           def j(p): return json.load(open(p))
