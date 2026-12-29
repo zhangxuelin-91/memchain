@@ -4,9 +4,9 @@
   "sha256": "197451ad42475322ba6e3edfb8a722e478ef4e6ed5091e2a20f744fa4ebeb5d7",
   "notes": "0.7.7：交付收敛只显最终产物+WP验证链（A）、关键过程上屏（B）、setter出题人经济性接线认领/假设/affordance+步骤门控（C）、STEP/CHECK逐步对证账本真拦截（D）、WP复现模式顺序检查点+旧记忆清洗（E）",
   "installer": {
-    "version": "0.7.6",
-    "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.7.6/MemChain_0.7.6_x64-setup.exe",
-    "notes": "0.7.6 安装包（手动回填沿用：publish 工具拒 installer<热更新版本，0.7.7 出包后回填）",
-    "sha256": "858938fda202175bfdfe370d38c555bfc1ee8a9f88f269fd2460355e57e8e014"
+    "version": "0.7.7",
+    "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.7.7/MemChain_0.7.7_x64-setup.exe",
+    "notes": "0.7.7 安装包已发布，installer 已回填。",
+    "sha256": "e0095dbd6fbfeb90d4286d2d384b27139d2f3e8ac127738ada2b3231dc2ac32b"
   }
 }
