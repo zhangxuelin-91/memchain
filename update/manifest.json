@@ -4,8 +4,8 @@
   "sha256": "df7273b834d0202dc0373d21402cc463df6f8222b4b19caf424ccb196bce54d3",
   "notes": "0.7.10：合并大版本10轮patch（红队模式深化），保留0.7.9验证器/RAG与0.7.7复现模式/DSH折叠/交付收敛；含core改动须装≥0.7.10安装包，installer沿用上一版待回填",
   "installer": {
-    "version": "0.7.9",
-    "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.7.9/MemChain_0.7.9_x64-setup.exe",
-    "sha256": "c56c244269bb4e54461f16f518114416d048758521b4355aa4f02f0c44b9fc99"
+    "version": "0.7.10",
+    "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.7.10/MemChain_0.7.10_x64-setup.exe",
+    "sha256": "1bba1a5f025696c9e3544d8c53d919647ffa1459b60908abbdd9d64e105cecfa"
   }
 }
