@@ -361,7 +361,7 @@ export function buildDiagLog(input: DiagInput): DiagLog {
     shellVersion: input.health?.shellVersion ?? null,
     core: input.health?.core ?? null,
     coreVersion: input.coreVersion ?? input.health?.coreVersion
-      ?? input.health?.codeVersion ?? modeInfo.coreVersion ?? null,
+      ?? modeInfo.coreVersion ?? null,
     requestedMode: input.requestedMode
       ?? modeInfo.requestedMode ?? null,
     finalMode: input.finalMode ?? modeInfo.finalMode ?? null,

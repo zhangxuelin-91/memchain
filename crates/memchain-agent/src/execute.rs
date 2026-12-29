@@ -861,7 +861,9 @@ fn call_inner(
                         // GOAL），剪枝/汇总不等慢路
                         // 来源分级：静态读取永不早停（候选继续跑）
                         if f[1] != "1" && f[2] == "1" && !flags.is_empty()
-                            && crate::blackboard::is_execution_tool(f[0]) {
+                            && crate::blackboard::is_execution_tool(f[0])
+                            && !crate::blackboard::output_unfinished_veto(
+                                f.get(5).copied().unwrap_or("")) {
                             if let Some(stop) = stop {
                                 if !stop.stopped() {
                                     stop.stop(&format!(

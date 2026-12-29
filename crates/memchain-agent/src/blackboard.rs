@@ -455,6 +455,7 @@ pub fn is_execution_tool(name: &str) -> bool {
 pub fn output_unfinished_veto(text: &str) -> bool {
     let low = text.to_ascii_lowercase();
     ["未突破", "未取得", "未拿到", "不得上报", "未验证",
+     "候选不得", "字面扫描候选", "不能替代", "当前不行",
      "候选", "not solved", "unverified"]
         .iter().any(|k| low.contains(k) || text.contains(k))
 }
@@ -488,6 +489,30 @@ pub fn tool_event_verified(name: &str, output: &str) -> bool {
     strong && !(failed && !word("correct")
         && !output.contains("验证通过")
         && !output.contains("校验通过"))
+}
+/// run_command 命令语义分级（0.7.12 P0）：cat/grep/摘要脚本
+/// 读旧 WP/交付文档是读取层，输出含 flag/验证成功也只是
+/// 候选，永不早停；真 checker/校验器/提交/测试命令才算
+/// 验证层。参数缺失时按输出判定（兼容旧帧）。
+pub fn command_is_static_read(args: &str) -> bool {
+    let a = args.to_ascii_lowercase();
+    if a.trim().is_empty() { return false; }
+    let verifier = ["checker", "verify", "validate", "submit",
+        "cargo test", "pytest", "npm test", "校验器", "提交验证"]
+        .iter().any(|k| a.contains(k));
+    if verifier { return false; }
+    let reader = ["cat ", "type ", "grep", "findstr", "get-content",
+        "digest", "summar", "head ", "tail ", "less ", "more "]
+        .iter().any(|k| a.contains(k));
+    let doc = [".md", ".txt", "wp_", "final_", "handoff", "未突破",
+        "交付", "裁定"].iter().any(|k| a.contains(k));
+    reader || (doc && ["python", "node", "powershell", "cmd"]
+        .iter().any(|k| a.contains(k)))
+}
+/// 带参数的工具事件验证判定：静态读取命令永不验证成功。
+pub fn tool_event_verified_args(name: &str, args: &str, output: &str) -> bool {
+    if command_is_static_read(args) { return false; }
+    tool_event_verified(name, output)
 }
 fn strip_suspect(v: &str) -> String {
     v.strip_suffix("（疑似诱饵）").unwrap_or(v).to_string()
@@ -991,6 +1016,9 @@ impl Blackboard {
         let mut flags: Vec<String> = flags.iter()
             .map(|f| strip_suspect(f)).collect();
         flags.sort(); flags.dedup(); flags.truncate(20);
+        // 纵深：旧帧/静态读取误标 verified 在入账处降级候选
+        let verified = verified && is_execution_tool(name)
+            && !output_unfinished_veto(summary);
         let id = self.tool_events.len();
         let ev = ToolEvent {
             id, source: source.to_string(),
@@ -1825,6 +1853,8 @@ impl Blackboard {
         let concrete = sum.chars().any(|c| c.is_ascii_digit())
             && (sum.contains('=') || sum.contains(':') || sum.contains('/')
                 || sum.contains('.') || sum.contains('{'));
+        let verified = verified && is_execution_tool(tool)
+            && !output_unfinished_veto(summary);
         let kind = if verified { "验证成功" }
             else if !flags.is_empty() { "拿到 flag 候选" }
             else if refute { "证伪/排除" }
@@ -2768,6 +2798,8 @@ impl SharedBlackboard {
             .map(|p| p.given_flags.clone()).unwrap_or_default();
         b.tool_events.iter().rev()
             .find(|e| !e.is_error && e.verified && !e.flags.is_empty()
+                && is_execution_tool(&e.name)
+                && !output_unfinished_veto(&e.summary)
                 && (given.is_empty()
                     || e.flags.iter().any(|f| given.contains(f))))
             .map(|e| (e.source.clone(), e.flags.join(",")))
@@ -3306,6 +3338,17 @@ mod tests {
         assert!(tool_event_verified("run_command", "checker correct"));
         assert!(tool_event_verified("http_request", "服务端提交成功"));
         assert!(tool_event_verified("run_command", "往返一致"));
+        // 0.7.12：摘要脚本/cat 读旧文档洗白永不早停，
+        // 真 checker 与求解脚本输出 correct 仍放行
+        assert!(!tool_event_verified_args("run_command",
+            "{\"command\":\"python _i4_work/digest.py\"}",
+            "FINAL flag{old_1} 验证成功"));
+        assert!(!tool_event_verified_args("run_command",
+            "{\"command\":\"cat WP_裁定.md\"}", "验证成功 flag{old_1}"));
+        assert!(tool_event_verified_args("run_command",
+            "{\"command\":\"python checker.py flag{x}\"}", "correct"));
+        assert!(tool_event_verified_args("run_command",
+            "{\"command\":\"python solve.py\"}", "checker correct flag{x}"));
         b.record_tool_event("路2", "run_command",
             "checker level3 flag{static_1} correct score 100", false);
         assert!(b.tool_events[1].verified);

@@ -38,10 +38,18 @@ export function isExecutionTool(name) {
   return /^(run_command|shell|exec|http|request|submit|verify|checker)/i
     .test(String(name ?? ''));
 }
-export function toolOutputVerified(text, name = '') {
+export function commandIsStaticRead(args = '') {
+  const a = String(args ?? '').toLowerCase();
+  if (!a.trim()) return false;
+  if (/checker|verify|validate|submit|cargo test|pytest|npm test|校验器|提交验证/.test(a)) return false;
+  const reader = /cat |type |grep|findstr|get-content|digest|summar|head |tail |less |more /.test(a);
+  const doc = /\.md|\.txt|wp_|final_|handoff|未突破|交付|裁定/.test(a);
+  return reader || (doc && /python|node|powershell|cmd/.test(a));
+}
+export function toolOutputVerified(text, name = '', args = '') {
   const t = String(text ?? '');
-  if (!isExecutionTool(name)) return false;
-  if (/未突破|未取得|未拿到|不得上报|未验证|候选|not solved|unverified/i.test(t)) return false;
+  if (!isExecutionTool(name) || commandIsStaticRead(args)) return false;
+  if (/未突破|未取得|未拿到|不得上报|未验证|候选不得|字面扫描候选|不能替代|当前不行|候选|not solved|unverified/i.test(t)) return false;
   if (/验证失败|校验失败|验证未通过|校验未通过|未通过验证|复现失败|\bincorrect\b|\bwrong\b|\bfailed\b|\bfailure\b/i.test(t)
       && !/\bcorrect\b|验证通过|校验通过/i.test(t)) return false;
   return /\bcorrect\b|\baccepted\b|\bverified\b|verification\s+(passed|success)|all tests passed|test result:\s*ok|\bpassed\b|验证通过|校验通过|验证一致|校验一致|往返一致|复现一致|提交成功|验证成功|校验成功|恭喜|congratulations/i.test(t);

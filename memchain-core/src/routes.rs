@@ -1166,6 +1166,11 @@ pub(crate) fn handle_app_health(req: &Json) -> Json {
             ("app".into(), s("memchain")),
             ("version".into(), s(version)),
             ("codeVersion".into(), s(ctx.code_version.clone())),
+            // core 二进制真版本（编译期 Cargo 版本，与 sidecar
+            // VERSION 同版才算同版可证；旧 core 无此字段）
+            ("coreVersion".into(), s(env!("CARGO_PKG_VERSION"))),
+            ("coreBuild".into(), s(concat!("memchain-core/",
+                env!("CARGO_PKG_VERSION")))),
             ("shellVersion".into(), s(ctx.shell_version.clone())),
             ("dbRecovered".into(), db_recovered),
             ("instance".into(), s(instance)),
@@ -3934,14 +3939,14 @@ pub(crate) fn handle_chat_send(req: &Json, emit: &mut (dyn FnMut(Json) + Send)) 
                         ("result".into(), s(res_sum)),
                         ("flags".into(), Json::Arr(tool_flags)),
                         ("verified".into(), Json::Bool(
-                            memchain_agent::tool_event_verified(&call.name, &text))),
+                            memchain_agent::tool_event_verified_args(&call.name, &call.arguments, &text))),
                         ("outputHash".into(), s(
                             memchain_agent::tool_output_hash(&text))),
                         ("round".into(), Json::Num((_round + 1).to_string())),
                     ]));
                     let executed = !not_executed.contains(&i);
                     if executed && !is_error { round_successes += 1; }
-                    if executed && !is_error && (memchain_agent::tool_event_verified(&call.name, &text)) {
+                    if executed && !is_error && (memchain_agent::tool_event_verified_args(&call.name, &call.arguments, &text)) {
                         round_keypoints += 1;
                     }
                     if executed {
@@ -5700,7 +5705,7 @@ impl memchain_agent::AgentCaller for MultiToolCaller {
                         "工具 {} 死循环拦截未执行（换假设/换路）", call.name));
                 }
                 if executed && !is_error { round_successes += 1; }
-                if executed && !is_error && (memchain_agent::tool_event_verified(&call.name, &scan_text)) {
+                if executed && !is_error && (memchain_agent::tool_event_verified_args(&call.name, &call.arguments, &scan_text)) {
                     round_keypoints += 1;
                 }
                 if executed {
@@ -5728,7 +5733,7 @@ impl memchain_agent::AgentCaller for MultiToolCaller {
                     .chars().take(160).collect();
                 on_event("tool-result", &format!("{}\t{}\t{}\t{}\t{}\t{}",
                     call.name, is_error as u8,
-                    memchain_agent::tool_event_verified(&call.name, &scan_text) as u8,
+                    memchain_agent::tool_event_verified_args(&call.name, &call.arguments, &scan_text) as u8,
                     memchain_agent::tool_output_hash(&scan_text),
                     flags.join(","), summary));
                 if executed {
@@ -6426,6 +6431,7 @@ pub(crate) fn handle_multi_send(req: &Json, emit: &mut (dyn FnMut(Json) + Send))
                     ),
                 ),
                 ("final".into(), s(out.final_text)),
+                ("coreVersion".into(), s(env!("CARGO_PKG_VERSION"))),
                 // 替补状态/健康账回传前端持久化（粘性+恢复滞回）
                 ("failover".into(), failover_json(
                     &caller.book.lock().unwrap_or_else(|e| e.into_inner()),

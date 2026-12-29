@@ -47,8 +47,7 @@ assert.match(f.text, /主路.*执行中/);
 assert.match(f.text, /bootstrap/);
 f = push({ event: 'tool', phase: 'start', agent: '路2 本机 · provider / sub',
   name: 'exec', args: 'unzip -l chall.zip' });
-assert.match(f.text, /解开附件/);
-assert.ok(!/^【.*】调用工具/.test(f.text), '播报不能只列工具名');
+assert.equal(f, null, '工具启动只进折叠小过程，不逐工具刷外显');
 assert.equal(humanizeTool('grep', 'transform'), '正在搜关键线索、缩小范围');
 
 // 4) 事实产出 → 阶段推进到定位、事实进播报、下一步更新

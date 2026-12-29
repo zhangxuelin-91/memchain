@@ -313,7 +313,7 @@ export function createNarrator(opts = {}) {
     // 无真实内容可报时只报已用时，不拿模板填充（B18）
     const elapsedMs = now() - startedAt;
     parts.push(`已用时 ${Math.max(0, Math.round(elapsedMs / 1000))}s。`);
-    const text = clip(parts.join(''), 420);
+    const text = clip(parts.join(''), 180);
     return {
       // 无 stage/subgoals/progressPct/eta：无真实分母不编
       // 阶段与百分比（U2）；关键点只来自带证据事实
@@ -412,8 +412,9 @@ export function createNarrator(opts = {}) {
         l.doing = ev.summary ? clip(ev.summary, 60) : humanizeTool(ev.name, ev.detail);
         const argHint = clip(String(ev.detail || '')
           .replace(/^[^·]*·\s*/, ''), 44);
-        headline = `${l.role}${l.doing}${argHint && !l.doing.includes(argHint.slice(0, 10)) ? `（${argHint}）` : ''}`;
-        progress(); break;
+        // 外显只留关键点：工具启动只更新折叠小过程状态，
+        // 不逐工具刷聊天；真实突破/卡点/完成再发帧
+        progress(); return null;
       }
       case 'tool-done': {
         const l = ensureLane(ev.agent);
@@ -423,10 +424,11 @@ export function createNarrator(opts = {}) {
           .replace(/^[^·]*·\s*/, ''), 64);
         l.doing = outHint
           ? `工具结果：${outHint}` : '一步工具已完成（无输出摘要）';
-        headline = outHint
-          ? `${l.role}实测拿到：${outHint}`
-          : `${l.role}一步实测完成（工具无输出摘要）`;
-        progress(); break;
+        progress();
+        if (!/flag|验证|校验|证伪|排除|候选|correct|pass|fail|退出码|sha|长度|偏移|地址|参数/i.test(outHint))
+          return null;
+        headline = `${l.role}实测拿到：${clip(outHint, 64)}`;
+        break;
       }
       case 'tool-error': {
         const l = ensureLane(ev.agent);

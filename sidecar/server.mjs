@@ -157,7 +157,7 @@ const dataDir = resolve(dunce(process.env.MEMCHAIN_DATA_DIR) || join(here, '..',
 const dbPath = join(dataDir, 'memchain.db');
 const credPath = join(dataDir, 'credentials.json');
 const port = +(process.env.MEMCHAIN_PORT || 17890);
-const VERSION = '0.7.11';
+const VERSION = '0.7.12';
 // 默认工作区：壳传 MEMCHAIN_WORKSPACE=AppData/workspace 并预创建；
 // 无壳直跑时回退应用根 workspace。目录建不出来（被同名文件占、权限、
 // 只读安装目录）时退到数据目录下 workspace 再退用户目录，宁可换个
@@ -614,7 +614,7 @@ async function coreData(op, payload = {}, opts = {}) {
   }
   // ctx 最后展开：同名字段以 sidecar 真值为准，payload 盖不掉
   const ctx = { op, dbPath, credPath, dataDir, appRoot,
-    workspace: workspaceRoot, codeVersion: VERSION, coreVersion: VERSION,
+    workspace: workspaceRoot, codeVersion: VERSION,
     nodePath: process.execPath, tzOffsetMin: -new Date().getTimezoneOffset(),
     ...(process.env.MEMCHAIN_SHELL_VERSION
       ? { shellVersion: process.env.MEMCHAIN_SHELL_VERSION } : {}) };
@@ -694,11 +694,13 @@ async function healthBodyFast() {
     instance: process.env.MEMCHAIN_INSTANCE || '',
     workspace: workspaceRoot };
   if (!startupDone)
-    return { ...base, version: VERSION, codeVersion: VERSION, coreVersion: VERSION,
+    return { ...base, version: VERSION, codeVersion: VERSION, coreVersion: null,
+      coreMismatch: true,
       dbRecovered: null, updateSource: null, channel: null,
       mail: null, degraded: true, starting: true, core: !!coreBin() };
   if (!coreBin())
-    return { ...base, version: VERSION, codeVersion: VERSION, coreVersion: VERSION,
+    return { ...base, version: VERSION, codeVersion: VERSION, coreVersion: null,
+      coreMismatch: true,
       dbRecovered: null, updateSource: null, channel: null,
       mail: null, degraded: true, core: false };
   const refresh = refreshHealth();
@@ -707,16 +709,18 @@ async function healthBodyFast() {
     fresh = await Promise.race([refresh, delayMs(850).then(() => null)]);
   if (fresh)
     return { ...fresh, ...base, core: true,
-      coreVersion: fresh.coreVersion || fresh.codeVersion || VERSION };
+      coreVersion: fresh.coreVersion || null,
+      coreMismatch: fresh.coreVersion !== VERSION };
   if (lastHealthBody) {
     const proc = channels.health.proc;
     return { ...lastHealthBody, ...base, degraded: true,
-      coreVersion: lastHealthBody.coreVersion
-        || lastHealthBody.codeVersion || VERSION,
+      coreVersion: lastHealthBody.coreVersion || null,
+      coreMismatch: lastHealthBody.coreVersion !== VERSION,
       healthStaleMs: Date.now() - lastHealthAt,
       core: !!(proc && !proc.killed) };
   }
-  return { ...base, version: VERSION, codeVersion: VERSION, coreVersion: VERSION,
+  return { ...base, version: VERSION, codeVersion: VERSION, coreVersion: null,
+    coreMismatch: true,
     dbRecovered: null, updateSource: null, channel: null,
     mail: null, degraded: true, core: true };
 }
@@ -3381,7 +3385,7 @@ async function superMultiCompute(b, onEvent = () => {}, signal) {
     finalMode: b.mode || 'execute',
     modeSource: b.modeSource || 'request',
     solvingContext: b.solvingContext === true,
-    coreVersion: VERSION,
+    coreVersion: lastHealthBody?.coreVersion || null,
     usage: { prompt: efficiency.promptTokensEst || 0,
       reply: laneTotal, total: (efficiency.promptTokensEst || 0) + laneTotal,
       estimated: meters.some(m => m.baseEstimated), aggTokens: laneTotal },
@@ -4134,7 +4138,7 @@ const server = createServer({ maxHeaderSize: 65536 }, async (req, res) => {
         + ` 最终mode=${mb.mode} 来源=${mb.modeSource}`
         + ` solvingContext=${solvingContext}`
         + (solvingReasons.length ? `（${solvingReasons.join('、')}）` : '')
-        + ` coreVersion=${VERSION}`;
+        + ` coreVersion=${lastHealthBody?.coreVersion || '未知(旧core)'}`;
       // 在途去重必须在本 SSE 路由做：0.4.98 起 /api/multi
       // 先于 dispatchRoute 命中，dispatch 里的指纹去重与
       // 动态超时成了死代码，双击同任务真跑两遍。
@@ -4160,7 +4164,7 @@ const server = createServer({ maxHeaderSize: 65536 }, async (req, res) => {
       sse({ memchain_event: { event: 'progress', kind: 'mode',
         text: modeTraceText, requestedMode, finalMode: mb.mode,
         modeSource: mb.modeSource, solvingContext,
-        solvingContextReasons: solvingReasons, coreVersion: VERSION } });
+        solvingContextReasons: solvingReasons, coreVersion: lastHealthBody?.coreVersion || null } });
       // 原始帧去重（0.7.4）：剪枝/汇总模板同文只转发一次，
       // 重复只计数、终局合并报 ×N（叙述层照常吃全量计数）
       const rawDeduper = createEventDeduper();
@@ -4196,16 +4200,29 @@ const server = createServer({ maxHeaderSize: 65536 }, async (req, res) => {
       narrate({ event: 'progress', kind: 'multi-start', text: '多智能体已启动' });
       try {
         let out;
+        // 未突破不终局（0.7.12 P0）：解题任务汇总承认未突破
+        // 时自动续跑探索轮（换表征/工具/分解），上限 2 轮
+        // 防无限烧 token；阶段报告只作续跑输入不作终局交付。
+        for (let contRound = 0; ; contRound++) {
         if (Array.isArray(mb.slots) && mb.slots.some(x => String(x).startsWith('team-super / '))) {
           out = await superMultiCompute(mb, ev => { forwardRaw(ev); narrate(ev); }, clientCtl.signal);
         } else {
           // 商讨超时随设定时长放宽（默认 30 分钟 + 5 分钟
           // 裁决余量），不被固定 35 分钟掐掉长商讨
           const mins = Math.min(120, Math.max(1, Math.trunc(+mb.durationMin) || 30));
-          const r = await callCore({ body: mb, op: 'multi.send', dbPath, credPath, dataDir, appRoot, workspace: workspaceRoot, codeVersion: VERSION, coreVersion: VERSION, nodePath: process.execPath }, mins * 60000 + 300000,
+          const r = await callCore({ body: mb, op: 'multi.send', dbPath, credPath, dataDir, appRoot, workspace: workspaceRoot, codeVersion: VERSION, nodePath: process.execPath }, mins * 60000 + 300000,
             ev => { if (ev.event === 'progress' || ev.event === 'tool') { forwardRaw(ev); narrate(ev); } }, pickMultiChannel(), { idleMs: 1800000, queueTimeoutMs: 60000, signal: clientCtl.signal });
           out = r && r.body ? r.body : r;
           if (!r.ok || (out && out.ok === false)) throw new Error(scrubVerbatimText((out && out.hint) || r.hint || r.error || '多智能体调用失败'));
+        }
+        const finalText = String(out?.final || out?.finalText || '');
+        const unbroken = /未突破|未取得|未拿到|当前不行|not solved/i.test(finalText)
+          && !/目标已由|已验证拿到/.test(finalText);
+        if (!unbroken || contRound >= 2 || clientCtl.signal.aborted
+            || !(solvingContext || mb.mode === 'execute')) break;
+        sse({ memchain_event: { event: 'progress', kind: 'auto-continue',
+          text: `汇总未突破不终局，自动续跑探索第 ${contRound + 1} 轮（换表征/工具/分解，不读旧交付文档冒充验证）` } });
+        mb = { ...mb, task: `${String(mb.task || '')}\n\n【自动续跑第 ${contRound + 1} 轮】上一轮阶段报告（未突破，不是终局）：\n${finalText.slice(0, 6000)}\n继续探索：换表征/换工具/换分解、复核前提、先探活校验器通路；旧 WP/交付文档只作候选线索，须真 checker/校验器验证才算达成。` };
         }
         narrate({ event: 'progress', kind: 'multi-done', text: '各路完成，主智能体已汇总' });
         flushDedupeSummary();
@@ -4215,7 +4232,7 @@ const server = createServer({ maxHeaderSize: 65536 }, async (req, res) => {
           out.finalMode = out.finalMode || mb.mode;
           out.modeSource = out.modeSource || mb.modeSource;
           out.solvingContext = solvingContext;
-          out.coreVersion = out.coreVersion || VERSION;
+          out.coreVersion = out.coreVersion || null;
           const laneTotal = Math.max(laneAggTokens,
             [...laneTokens.values()].reduce((a, n) => a + n, 0));
           const u = out.usage && typeof out.usage === 'object'

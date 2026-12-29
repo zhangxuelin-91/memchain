@@ -531,7 +531,7 @@ export async function health(timeoutMs = 4500): Promise<Health> {
       && (!/^\d+\.\d+\.\d+$/.test(h.version || '') || cmpV(h.codeVersion, h.version) > 0)) {
       h.version = h.codeVersion;
     }
-    if (!h.coreVersion) h.coreVersion = h.codeVersion || h.version;
+    // coreVersion 只认 core 二进制自报，缺失=旧 core 不冒充同版
     if (h.workspace) h.workspace = scrubVerbatimText(h.workspace);
     noteReachable(h);
     return h;
