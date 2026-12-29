@@ -4,9 +4,9 @@
   "sha256": "f7a6c16d29adb994fd316836360cdcf88755dabd70b77abab7cb8e7011d82191",
   "notes": "0.7.9：大版本验证器/RAG合并（flag接地独立验证、种子事实不支撑GOAL、跨事件拼凑拦截）+红队模式（授权范围门控/证据哈希链/报告导出），保留0.7.7复现模式/DSH折叠/交付收敛方向",
   "installer": {
-    "version": "0.7.8",
-    "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.7.8/MemChain_0.7.8_x64-setup.exe",
-    "notes": "0.7.8 安装包（手动回填沿用：0.7.9 含 core 改动，出包后回填 0.7.9）",
-    "sha256": "72b204e93a6ca1d9bae7cab00024727c2be9b62bf46f9fb7431ebcfad1ff682f"
+    "version": "0.7.9",
+    "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.7.9/MemChain_0.7.9_x64-setup.exe",
+    "notes": "0.7.9 安装包",
+    "sha256": "c56c244269bb4e54461f16f518114416d48758521b4355aa4f02f0c44b9fc99"
   }
 }
