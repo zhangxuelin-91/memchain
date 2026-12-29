@@ -478,6 +478,9 @@ pub struct Blackboard {
     pub reproduce: Option<ReproducePlan>,
     /// 已对证通过的检查点 id。
     pub checkpoint_done: std::collections::BTreeSet<usize>,
+    /// G4 意图总账配额：存活未完成意图上限（None 不限）。
+    /// 播种/bootstrap/reason/散行共用一本账，不再三处叠加。
+    pub intent_quota: Option<usize>,
 }
 
 /// 近重复归一键：去空白/标点/大小写（与 JS super-board 同口径）
@@ -529,6 +532,40 @@ fn adjacent_ref(body: &str, verb: &str, kind: char) -> Option<usize> {
                 }
             }
         }
+    }
+    None
+}
+
+/// H<编号> 裁决判定：编号后 24 字窗口内找裁决词，否定优先；
+/// 「证伪条件/若/待验」是复述探针设计不是结果，不清账。
+fn hypothesis_verdict(text: &str, hid: usize) -> Option<bool> {
+    let tag = format!("H{hid}");
+    let mut from = 0;
+    while let Some(pos) = text[from..].find(&tag) {
+        let at = from + pos;
+        let after = &text[at + tag.len()..];
+        // H1 不匹配 H10 的前缀
+        if after.chars().next().map_or(false, |c| c.is_ascii_digit()) {
+            from = at + tag.len();
+            continue;
+        }
+        let window: String = after.chars().take(24).collect();
+        if ["证伪条件", "待验", "未验", "若", "如果", "验证假设"]
+            .iter().any(|k| window.contains(k)) {
+            from = at + tag.len();
+            continue;
+        }
+        if ["不成立", "证伪", "推翻", "排除", "否定", "不一致",
+            "未命中", "不匹配", "不是", "失败"]
+            .iter().any(|k| window.contains(k)) {
+            return Some(false);
+        }
+        if ["成立", "证实", "验证通过", "已确认", "确认成立",
+            "命中", "正确"]
+            .iter().any(|k| window.contains(k)) {
+            return Some(true);
+        }
+        from = at + tag.len();
     }
     None
 }
@@ -598,6 +635,24 @@ impl Blackboard {
         // 复现模式关锦标赛竞速：顺序链已由 WP 给定，
         // 侦察画像只作附件事实，不播种竞速意图打散主链
         if self.is_reproduce() { return; }
+        // 方向先行（Avery 11:15）：已知方向只验证/补全/
+        // 调参/跑通，抑制锦标赛广撒；无线索播侦察流水线
+        let clues = crate::direction::extract_clues(task);
+        let level = clues.level(task);
+        let solve_like = recon.category != "general"
+            || task.to_ascii_lowercase().contains("flag")
+            || level != crate::direction::DirectionLevel::Unknown;
+        if solve_like {
+            let dfid = self.add_fact_evidence(
+                &format!("方向先行={level:?} {}", clues.summary()),
+                "direction", Some("题面/用户线索确定性抽取"));
+            for text in crate::direction::direction_intents(level, &clues) {
+                self.add_intent(&text, vec![dfid], "direction");
+            }
+            // 已知方向抑制锦标赛；无线索流水线已含假设探针，
+            // 同样不重复播锦标赛意图烧 token
+            return;
+        }
         // 锦标赛只给解题类（有类别信号/flag 目标）：通用
         // 任务不硬塞三路与 bootstrap 拆分重复烧 token
         if recon.category != "general"
@@ -617,9 +672,18 @@ impl Blackboard {
         let score = self.facts.first()
             .map(|f| crate::setter::score_points_from_task(&f.text))
             .unwrap_or(300);
+        // G1：已派过探针的假设不再重复派活（探针完成即清账，
+        // 不结论的也不靠重复派活空转，靠新 fact 再触发 reason）
+        let probed: std::collections::BTreeSet<usize> = self.intents
+            .iter()
+            .filter_map(|i| i.text.strip_prefix("验证假设 H"))
+            .filter_map(|r| r.chars().take_while(|c| c.is_ascii_digit())
+                .collect::<String>().parse::<usize>().ok())
+            .collect();
         let cands: Vec<&crate::guard::Hypothesis> = self.hypotheses
             .iter()
             .filter(|h| !h.verified && !h.refuted
+                && !probed.contains(&h.id)
                 && !ledger.should_block(&h.text, ""))
             .collect();
         if cands.is_empty() { return false; }
@@ -663,6 +727,30 @@ impl Blackboard {
     }
     pub fn unverified_hypotheses(&self) -> usize {
         crate::guard::unverified(&self.hypotheses).len()
+    }
+    /// G1 假设清账（审计P0#1）：探针结果回写 verified/refuted。
+    /// 只认带证据的 FACT/报告里「H<编号> + 裁决词」（编号后
+    /// 24 字窗口内），无证据自报、证伪条件复述、待验表述不
+    /// 清账——假设不再永不清账触发 reason 空转。返回清账数。
+    pub fn settle_hypotheses(&mut self, text: &str,
+        evidence: Option<&str>, source: &str) -> usize {
+        if evidence.map_or(true, |e| e.trim().is_empty()) { return 0; }
+        let verdicts: Vec<(usize, bool)> = self.hypotheses.iter()
+            .filter(|h| !h.verified && !h.refuted)
+            .filter_map(|h| hypothesis_verdict(text, h.id)
+                .map(|v| (h.id, v)))
+            .collect();
+        for (hid, verdict) in &verdicts {
+            if let Some(h) = self.hypotheses.iter_mut()
+                .find(|h| h.id == *hid) {
+                if *verdict { h.verified = true; }
+                else { h.refuted = true; }
+            }
+            self.log(source, "hypothesis-settled", format!(
+                "H{hid} {}（{source} 探针回写）",
+                if *verdict { "已证实" } else { "已证伪" }));
+        }
+        verdicts.len()
     }
     /// 零突破换思路扩路：补四条互斥换思路意图，回新增数。
     /// 复现模式不扩路换假设：卡点回当前检查点对证差，
@@ -1001,6 +1089,25 @@ impl Blackboard {
                 .map(|i| i.id).collect();
             for d in doomed { self.eliminate(d, "分诊探针已被拆解意图覆盖"); }
         }
+        // G4 总账配额门：存活未完成达上限拒新意图（明示不
+        // 静默丢）；verify/reproduce 豁免（验收链不能被配额
+        // 堵死），完成/淘汰后名额自动释放 reason 可再补
+        if let Some(cap) = self.intent_quota {
+            // 播种源（方向/锦标赛/分诊）最多占 2/3 配额，
+            // 储备留给 bootstrap/reason 定制意图
+            let eff_cap = if ["direction", "tournament", "triage"]
+                .contains(&source) {
+                cap - cap / 3
+            } else { cap };
+            if source != "verify" && source != "reproduce"
+                && self.open_intents() >= eff_cap {
+                self.rejected.push(format!(
+                    "[{source}] INTENT 超意图总账配额（存活 {cap} 上限）被拒：{t}"));
+                self.log(source, "intent-quota-rejected",
+                    format!("存活达上限 {cap}：{t}"));
+                return None;
+            }
+        }
         let id = self.intents.len();
         self.intents.push(Intent {
             id, text: t.to_string(), refs: refs.clone(), source: source.to_string(),
@@ -1256,6 +1363,16 @@ impl Blackboard {
                         self.add_fact(&format!("证伪 F{id}：{}", rest.trim()), source);
                         if self.facts.len() > before { nf += 1; }
                         self.refute_fact(id, rest.trim(), source);
+                    } else if let Some(hid) = parse_ref(rest, 'H') {
+                        // G1：REFUTE H编号 须带证据才清账
+                        let (_, ev) = split_evidence(rest.trim());
+                        if self.settle_hypotheses(
+                            &format!("H{hid} 已证伪"), ev, source) == 0 {
+                            self.rejected.push(format!(
+                                "[{source}] REFUTE H{hid} 无证据不清账（须带 | 证据：探针输出）"));
+                            self.log(source, "hypothesis-settle-rejected",
+                                format!("H{hid} 无证据"));
+                        }
                     }
                 }
             } else if let Some(rest) = strip_prefix_ci(l,
@@ -1263,6 +1380,8 @@ impl Blackboard {
                 let (body, evidence) = split_evidence(rest.trim());
                 let before = self.facts.len();
                 let fid = self.add_fact_evidence(body, source, evidence);
+                // G1 探针回写清账：带证据 FACT 写 H编号+裁决词
+                self.settle_hypotheses(body, evidence, source);
                 if self.facts.len() > before { nf += 1; }
                 // 检查点对证通过标记：FACT 写「检查点 C<n> 通过/
                 // 对证通过」且带证据才解锁下一步（无证据不算过）
@@ -1323,12 +1442,34 @@ impl Blackboard {
                             None => (refs, body),
                         }
                     } else { (refs, body) };
+                    // G3：无括号但正文明确写 F编号 的引用兜底
+                    // 提取（弱模型形态），编号不存在仍由
+                    // add_intent 过滤拒绝
+                    let refs = if refs.is_empty() {
+                        let mut found: Vec<usize> = Vec::new();
+                        let chars: Vec<char> = body.chars().collect();
+                        for (idx, c) in chars.iter().enumerate() {
+                            if *c == 'F' && chars.get(idx + 1)
+                                .map_or(false, |d| d.is_ascii_digit()) {
+                                let num: String = chars[idx + 1..].iter()
+                                    .take_while(|d| d.is_ascii_digit())
+                                    .collect();
+                                if let Ok(n) = num.parse::<usize>() {
+                                    if !found.contains(&n) { found.push(n); }
+                                }
+                            }
+                        }
+                        found
+                    } else { refs };
                     let before = self.intents.len();
                     self.add_intent(&body, refs, source);
                     if self.intents.len() > before { ni += 1; }
                 }
             } else if l.to_ascii_uppercase().starts_with("HYPOTHESIS") || l.starts_with("假设") {
-                for h in crate::guard::parse_hypotheses(l, source, "", self.hypotheses.len()) {
+                for mut h in crate::guard::parse_hypotheses(l, source, "", self.hypotheses.len()) {
+                    // G1：[强] 自报不算已验，入板一律未验，
+                    // 只能靠带证据探针 FACT 清账
+                    h.verified = false;
                     if !self.hypotheses.iter().any(|x| x.text == h.text && !x.refuted) {
                         self.log(source, "hypothesis",
                             format!("H{}[{}] {}", h.id, h.level.as_str(), h.text));
@@ -1500,6 +1641,27 @@ impl Blackboard {
             for it in self.intents.iter_mut()
                 .filter(|i| i.depends_on == Some(id) && !i.done) {
                 it.context = ctx.clone();
+            }
+        }
+        // G1：假设探针意图完成时，报告带证据 FACT 的裁决
+        // 回写清账（ingest 已先行处理 H 编号行，此处兜底
+        // 报告只写结论未带 H 编号的情形）
+        if let Some(hid) = self.intents.get(id)
+            .and_then(|i| i.text.strip_prefix("验证假设 H"))
+            .and_then(|r| r.chars().take_while(|c| c.is_ascii_digit())
+                .collect::<String>().parse::<usize>().ok()) {
+            for line in report.lines() {
+                let l = line.trim();
+                if let Some(rest) = strip_prefix_ci(l,
+                    &["FACT:", "FACT：", "事实：", "事实:"]) {
+                    let (body, ev) = split_evidence(rest.trim());
+                    if ev.is_some() {
+                        let tagged = format!("H{hid} {body}");
+                        if self.settle_hypotheses(&tagged, ev, worker) > 0 {
+                            break;
+                        }
+                    }
+                }
             }
         }
         self.log(worker, "complete", format!("I{id}"));
@@ -1701,6 +1863,14 @@ impl Blackboard {
                 None => true,
             })
             .count()
+    }
+    /// 存活未完成意图数（G4 总账口径，含认领中）。
+    pub fn open_intents(&self) -> usize {
+        self.intents.iter()
+            .filter(|i| i.eliminated.is_none() && !i.done).count()
+    }
+    pub fn set_intent_quota(&mut self, cap: usize) {
+        self.intent_quota = Some(cap.max(1));
     }
     /// 当前有效认领者名单（长尾剪枝定位慢路用）。
     pub fn claimed_agents(&self, now_ms: u64, lease_ms: u64) -> Vec<String> {
@@ -1906,6 +2076,51 @@ impl Blackboard {
         }
         s
     }
+    /// G3 种子编号表（审计P0#3）：bootstrap 派发前快照——
+    /// 已 seed 的分诊/清单/侦察/方向 fact 带 F 编号、已播种
+    /// 意图带 I 编号，Planner 引用照表填不再猜编号（诊断
+    /// 38 条 INTENT 无引用被拒）。F0 题面只标略防重复塞；
+    /// 总长封顶，超限明示截断条数。
+    pub fn seed_fact_table(&self) -> String {
+        fn cut(t: &str, n: usize) -> String {
+            let t = t.split_whitespace().collect::<Vec<_>>().join(" ");
+            if t.chars().count() > n {
+                format!("{}…", t.chars().take(n).collect::<String>())
+            } else { t }
+        }
+        let mut out = String::from(
+            "【种子黑板编号表】INTENT 只能引用表中已有 F 编号，或你本轮先写的 FACT（按出现顺序续号）；禁止猜编号、无括号引用会被拒。已播种意图不要重复拆。\n");
+        let mut omitted = 0usize;
+        for f in &self.facts {
+            let line = if f.id == 0 {
+                "F0 [origin] 题面（略，见任务原文）\n".to_string()
+            } else {
+                format!("F{} [{}] {}{}\n", f.id, f.source,
+                    cut(&f.text, 100),
+                    match &f.evidence {
+                        Some(e) => format!(" | 证据：{}", cut(e, 50)),
+                        None => "（缺证据）".to_string(),
+                    })
+            };
+            if out.chars().count() + line.chars().count() > 3_500 {
+                omitted += 1;
+            } else { out.push_str(&line); }
+        }
+        for i in self.intents.iter()
+            .filter(|i| i.eliminated.is_none() && !i.done) {
+            let refs = i.refs.iter().map(|r| format!("F{r}"))
+                .collect::<Vec<_>>().join(",");
+            let line = format!("I{} [{}→{}] {}\n",
+                i.id, i.source, refs, cut(&i.text, 80));
+            if out.chars().count() + line.chars().count() > 3_500 {
+                omitted += 1;
+            } else { out.push_str(&line); }
+        }
+        if omitted > 0 {
+            out.push_str(&format!("（编号表截断，另有 {omitted} 条未列）\n"));
+        }
+        out
+    }
     /// 全轨迹导出（复盘）：每条 actor/action/detail/耗时。
     pub fn render_trace(&self) -> String {
         let mut s = format!("【轨迹复盘】（共 {} 条，只列最近 200 条）\n",
@@ -2092,6 +2307,13 @@ pub const BOARD_PROTOCOL: &str = "黑板协议（fact-intent）：逐行写 FACT
 /// 分诊定性与拆分（无工具、短产出），解题全交给并行各路
 /// （主自己也领一份 intent 与副路同权执行）。任务小到
 /// 一句话能答完时才允许直接 GOAL，不派活。
+/// G4 意图总账配额公式：max(6, 2×路数)（2/3路→6、
+/// 12路→24）。播种意图计入且最多占 2/3，留 1/3 给
+/// bootstrap 定制意图/reason 补意图，不被通用流水线挤掉；
+/// 散行只兜底——旧口径 3路可叠到播种6+bootstrap3+散行。
+pub fn intent_quota_for_lanes(lanes: usize) -> usize {
+    (lanes.max(1) * 2).max(6)
+}
 pub fn bootstrap_prompt(task: &str, lanes: usize) -> String {
     // 复现模式 bootstrap（0.7.7）：关锦标赛竞速/巧路，
     // 只确认检查点表顺序与期望，不编假设不拆并行意图
@@ -2106,10 +2328,11 @@ pub fn bootstrap_prompt(task: &str, lanes: usize) -> String {
     // 静态协议前置（round5 前缀缓存）：METHODOLOGY+协议在
     // 最前，动态任务在尾，各路/各轮共享同一前缀；0.7.7 C路
     // affordance 工具提示随任务信号生成，置于动态尾部
-    let hint = crate::setter::affordance_hint(task,
-        &crate::solution_gate::extract_attachments(task));
+    let hint = format!("{}\n{}", crate::direction::direction_brief(task),
+        crate::setter::affordance_hint(task,
+        &crate::solution_gate::extract_attachments(task)));
     format!(
-        "【bootstrap限轮:3】{METHODOLOGY}{BOARD_PROTOCOL}\n你是主智能体（Planner，只规划不解题；侦察画像已确定性入板、其余路并行侦察不等你跑完，不带工具、不深挖不写文件）：职责边界只做分诊/拆意图/纠偏，不完整解题、不长推理。先用至多 3 行 FACT: 写分诊定性（证据：题面/侦察画像）；再写至少 3 行 HYPOTHESIS[强/中/弱]: 假设+证伪条件（假设锦标赛，站出题人角度巧路优先：每条假设注明解释了哪个题面异常/预期步数/最便宜证伪探针，解释异常多步数与分值匹配者先验，另留一条非预期解假设）；再逐行写 INTENT[F编号]: 子任务[成本:低/中/高][方法:打法名]，恰好 {lanes} 个（你自己也领一份）：关键假设允许多路异方法竞速（[方法:打法名]/[竞速:方法] 标签须不同，先命中先停），可切分侦察才分工，引用你刚写的事实（无事实才引 F0；先验最便宜假设）；子任务涉及给定步骤/WP/过程时写清编号步骤与每步预期输出，执行路按 STEP[n]/CHECK[n] 逐步对证不跳步。只有任务小到一句话可答完时才先写带实测证据的 FACT 再写 GOAL[F编号]: 答案（GOAL[F0] 无支撑不算达成）。产出越短越好。\n{hint}\n任务：{task}"
+        "【bootstrap限轮:3】{METHODOLOGY}{BOARD_PROTOCOL}\n你是主智能体（Planner，只规划不解题；侦察画像已确定性入板、其余路并行侦察不等你跑完，不带工具、不深挖不写文件）：职责边界只做分诊/拆意图/纠偏，不完整解题、不长推理。先用至多 3 行 FACT: 写分诊定性（证据：题面/侦察画像）；再写至少 3 行 HYPOTHESIS[强/中/弱]: 假设+证伪条件（假设锦标赛，站出题人角度巧路优先：每条假设注明解释了哪个题面异常/预期步数/最便宜证伪探针，解释异常多步数与分值匹配者先验，另留一条非预期解假设）；再逐行写 INTENT[F编号]: 子任务[成本:低/中/高][方法:打法名]，至多 {lanes} 个且服从下方意图总账配额（已播种意图计入配额、不要重复拆；你自己也领一份）：关键假设允许多路异方法竞速（[方法:打法名]/[竞速:方法] 标签须不同，先命中先停），可切分侦察才分工，引用种子编号表已有 F 编号或你刚写的 FACT（禁止猜编号；先验最便宜假设）；子任务涉及给定步骤/WP/过程时写清编号步骤与每步预期输出，执行路按 STEP[n]/CHECK[n] 逐步对证不跳步。只有任务小到一句话可答完时才先写带实测证据的 FACT 再写 GOAL[F编号]: 答案（GOAL[F0] 无支撑不算达成）。产出越短越好。\n{hint}\n任务：{task}"
     )
 }
 /// reason 读全图提示（Planner 动态重规划）：判目标/提新 intent。
@@ -2324,6 +2547,10 @@ impl SharedBlackboard {
     pub fn claimable(&self) -> usize {
         self.lock().claimable()
     }
+    pub fn open_intents(&self) -> usize { self.lock().open_intents() }
+    pub fn set_intent_quota(&self, cap: usize) {
+        self.lock().set_intent_quota(cap)
+    }
     pub fn add_pivot_intents(&self) -> usize {
         self.lock().add_pivot_intents()
     }
@@ -2388,6 +2615,9 @@ impl SharedBlackboard {
     }
     pub fn render_compact(&self) -> String {
         self.lock().render_compact()
+    }
+    pub fn seed_fact_table(&self) -> String {
+        self.lock().seed_fact_table()
     }
     pub fn render_trace(&self) -> String {
         self.lock().render_trace()
@@ -3031,5 +3261,76 @@ mod tests {
         assert!(b.prune_candidates(1_000 + 60_000, 180_000).is_empty(),
             "未超宽限不剪");
         assert_eq!(b.key_points_by("快路"), 1);
+    }
+    #[test]
+    fn g1_hypothesis_settled_by_probe_fact_only() {
+        let mut b = Blackboard::new("CTF flag 附件 chall.elf");
+        b.ingest("HYPOTHESIS[强]: 常量表是异或密钥，证伪条件：异或后不可读", "a");
+        b.ingest("HYPOTHESIS[中]: 入口在 .init_array", "a");
+        assert_eq!(b.unverified_hypotheses(), 2, "[强]自报不算已验");
+        // 无证据自报不清账；复述证伪条件不清账
+        b.ingest("FACT: H0 已证实", "a");
+        b.ingest("FACT: H0 证伪条件是异或后不可读 | 证据：strings 输出 3 行", "a");
+        assert_eq!(b.unverified_hypotheses(), 2);
+        // 带证据探针 FACT 清账（证实+证伪各一）
+        b.ingest("FACT: H0 已证实，异或后明文可读 | 证据：脚本输出 hello 长度 32", "a");
+        b.ingest("FACT: H1 已证伪，.init_array 为空 | 证据：readelf 输出 0 项", "b");
+        assert_eq!(b.unverified_hypotheses(), 0, "探针回写清账");
+        assert!(b.hypotheses[0].verified && b.hypotheses[1].refuted);
+        // REFUTE H 无证据不清账、带证据清账
+        b.ingest("HYPOTHESIS[弱]: 密钥在环境变量", "a");
+        b.ingest("REFUTE H2: 感觉不是", "a");
+        assert_eq!(b.unverified_hypotheses(), 1);
+        b.ingest("REFUTE H2: 环境变量为空 | 证据：env 输出无 KEY", "a");
+        assert_eq!(b.unverified_hypotheses(), 0);
+        // 已派探针不重复派活
+        b.ingest("HYPOTHESIS[中]: 校验是 CRC32", "a");
+        assert!(b.add_next_hypothesis_intent());
+        assert!(!b.add_next_hypothesis_intent(), "同一假设不重复派探针");
+    }
+    #[test]
+    fn g3_seed_table_numbered_and_body_ref_fallback() {
+        let mut b = Blackboard::new("CTF flag 附件 chall.elf");
+        b.seed_recon_tournament("CTF flag 附件 chall.elf");
+        let table = b.seed_fact_table();
+        assert!(table.contains("F0 [origin]"), "{table}");
+        assert!(table.contains("F1 [triage]") || table.contains("[recon]"), "{table}");
+        assert!(table.contains("I1 [direction"), "已播种意图带编号: {table}");
+        assert!(table.contains("禁止猜编号"));
+        // 正文写 F编号 无括号兜底入板；猜不存在编号仍拒
+        let before = b.intents.len();
+        b.ingest("INTENT: 基于 F1 的分诊先定位校验函数入口", "a");
+        assert_eq!(b.intents.len(), before + 1, "正文引用兜底");
+        b.ingest("INTENT: 基于 F999 猜编号推进", "a");
+        assert_eq!(b.intents.len(), before + 1, "不存在编号仍拒");
+        // bootstrap 提示口径与编号表一致
+        let p = bootstrap_prompt("解题拿 flag", 3);
+        assert!(p.contains("种子编号表") && p.contains("至多 3 个"), "{p}");
+    }
+    #[test]
+    fn g4_intent_quota_single_ledger() {
+        assert_eq!(intent_quota_for_lanes(3), 6);
+        assert_eq!(intent_quota_for_lanes(12), 24);
+        let mut b = Blackboard::new("CTF flag 附件 chall.elf");
+        b.set_intent_quota(intent_quota_for_lanes(3));
+        b.seed_recon_tournament("CTF flag 附件 chall.elf");
+        let seeded = b.open_intents();
+        assert!(seeded > 0 && seeded <= 4, "播种最多占2/3配额: {seeded}");
+        // bootstrap 补到上限为止，超额明示拒绝不叠加
+        for i in 0..6 {
+            b.ingest(&format!("INTENT[F1]: 补充方向{i}独立探索"), "bootstrap");
+        }
+        assert_eq!(b.open_intents(), 6, "总账封顶");
+        assert!(b.rejected.iter().any(|r| r.contains("总账配额")));
+        // verify 豁免；完成一个释放名额 reason 可再补
+        assert!(b.add_intent("独立复现核对结论", vec![1], "verify").is_some());
+        // verify 豁免入板但占存活名额，完成两条才有空位
+        for _ in 0..2 {
+            let first = b.intents.iter()
+                .find(|i| i.eliminated.is_none() && !i.done).unwrap().id;
+            assert!(b.complete(first, "路1"));
+        }
+        assert!(b.add_intent("reason 新补方向", vec![1], "reason").is_some(),
+            "名额释放后可补");
     }
 }

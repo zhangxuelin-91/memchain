@@ -10,9 +10,12 @@
 //! categories,lastOkAt,lastFailAt,cooldownUntil,lastError}。
 //! 换回滞回：冷却期满先试探主选，连续成功 PROBE_OK_N 次才
 //! 正式换回；试探失败回替补且冷却翻倍（60s→…→600s），不抖。
-//! 工具已执行（tool-start 事件）后失败不切换，防副作用重跑；
-//! 纯文本流式出字后失败可切换（整段文本返回口径，无拼接，
-//! 黑板只 ingest 成功返回的文本，事实不丢不重）。
+//! 工具已执行后失败照样切替补（G5，诊断 20261229 三路全因
+//! 「工具已执行未切换」整轮报废）：只读/幂等工具直接切；
+//! 写/执行类工具带「已执行清单」注入替补续跑 prompt，明令
+//! 不重跑、先只读核对现状再继续——防副作用靠清单+核对，
+//! 不靠整路陪葬。纯文本流式出字后失败可切换（整段文本
+//! 返回口径，无拼接，黑板只 ingest 成功返回的文本）。
 //! 全链都挂：错误逐个列明每个 slot 的失败类别，不假装成功。
 
 use crate::execute::{AgentCaller, LANE_CANCELLED};
@@ -339,6 +342,188 @@ impl FailoverBook {
     }
 }
 
+/// 工具副作用等级（G5）：只读/幂等可放心切替补重跑；
+/// 写/执行类切替补必须带已执行清单续跑、禁止重跑。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolEffect {
+    ReadOnly,
+    SideEffect,
+}
+
+/// 按工具名+参数摘要判副作用。只读名单与 core 工具风险分级
+/// 同口径（routes tool_step_info「只读」：list_dir/read_file/
+/// read_image/recon_file/env_check）；http_request 仅显式
+/// GET/HEAD 算只读（POST 可能提交/改状态）；未知工具保守按
+/// 写类（带清单续跑，不整路陪葬）。
+pub fn tool_effect(name: &str, arg_summary: &str) -> ToolEffect {
+    match name {
+        "list_dir" | "read_file" | "read_image" | "recon_file" | "env_check" => {
+            ToolEffect::ReadOnly
+        }
+        "http_request" => {
+            let a = arg_summary.to_ascii_uppercase();
+            if a.contains("\"GET\"") || a.contains("\"HEAD\"")
+                || a.contains("METHOD=GET") || a.contains("METHOD: GET")
+            {
+                ToolEffect::ReadOnly
+            } else {
+                ToolEffect::SideEffect
+            }
+        }
+        _ => ToolEffect::SideEffect,
+    }
+}
+
+/// 一次已启动工具的账（替补续跑清单条目）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecutedTool {
+    pub name: String,
+    /// 参数摘要（tool-start 事件自带 90 字截断，不含全文）。
+    pub arg_summary: String,
+    pub effect: ToolEffect,
+    /// 是否已见 tool-done/tool-result 收尾；未收尾=结果未知
+    /// （可能已落盘可能没跑完），替补须先核对再决定。
+    pub finished: bool,
+    pub is_error: bool,
+}
+
+/// 已执行工具账本：从 tool-start/tool-done/tool-result 事件
+/// 记账（事件文本口径见 core routes：tool-start=
+/// 「调用工具 {名} [sig:…] {参数摘要}」，tool-done=
+/// 「工具 {名} 完成（{s}s）{摘要}」，tool-result=
+/// 「{名}\t{出错0/1}\t…」）。同名多次调用按启动序逐条对账。
+#[derive(Debug, Default, Clone)]
+pub struct ToolLedger {
+    pub entries: Vec<ExecutedTool>,
+}
+
+/// 清单注入上限：超出只报计数（防 prompt 灌爆），写类优先保留。
+pub const LEDGER_PROMPT_CAP: usize = 40;
+
+impl ToolLedger {
+    pub fn note_event(&mut self, kind: &str, text: &str) {
+        match kind {
+            "tool-start" => {
+                let (name, arg) = parse_tool_start(text);
+                let effect = tool_effect(&name, &arg);
+                self.entries.push(ExecutedTool {
+                    name,
+                    arg_summary: arg.chars().take(120).collect(),
+                    effect,
+                    finished: false,
+                    is_error: false,
+                });
+            }
+            "tool-done" | "tool-error" => {
+                let name = text
+                    .strip_prefix("工具 ")
+                    .and_then(|r| r.split_whitespace().next())
+                    .unwrap_or("")
+                    .to_string();
+                self.finish(&name, kind == "tool-error");
+            }
+            "tool-result" => {
+                let mut f = text.split('\t');
+                let name = f.next().unwrap_or("").to_string();
+                let is_error = f.next() == Some("1");
+                // tool-result 无对应 tool-start（预扫描帧）也入账，
+                // 保守按写类，清单不漏
+                if !self.finish(&name, is_error) && !name.is_empty() {
+                    self.entries.push(ExecutedTool {
+                        effect: tool_effect(&name, ""),
+                        name,
+                        arg_summary: String::new(),
+                        finished: true,
+                        is_error,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    fn finish(&mut self, name: &str, is_error: bool) -> bool {
+        if let Some(e) = self
+            .entries
+            .iter_mut()
+            .find(|e| !e.finished && (name.is_empty() || e.name == name))
+        {
+            e.finished = true;
+            e.is_error = is_error;
+            true
+        } else {
+            false
+        }
+    }
+    pub fn has_side_effect(&self) -> bool {
+        self.entries.iter().any(|e| e.effect == ToolEffect::SideEffect)
+    }
+    /// 替补续跑注入块：无工具返回空串（干净切换）；只有只读
+    /// 工具给一行说明（可重跑/有去重缓存）；含写类给完整
+    /// 已执行清单+禁重跑+先核对指令。未收尾条目标「结果未知」。
+    pub fn continuation_block(&self) -> String {
+        if self.entries.is_empty() {
+            return String::new();
+        }
+        if !self.has_side_effect() {
+            return format!(
+                "\n\n【替补续跑】上一模型故障前只跑过 {} 次只读工具（无副作用），可放心继续，需要时重读即可（只读有去重缓存）。",
+                self.entries.len()
+            );
+        }
+        let mut s = String::from(
+            "\n\n【替补续跑·已执行工具清单】上一模型故障前已执行下列工具，其中写/执行类可能已产生副作用（文件已写入/命令已跑/已解压/已部署）：\n",
+        );
+        // 写类优先展示，只读只报计数
+        let writes: Vec<&ExecutedTool> = self
+            .entries
+            .iter()
+            .filter(|e| e.effect == ToolEffect::SideEffect)
+            .collect();
+        let reads = self.entries.len() - writes.len();
+        for e in writes.iter().take(LEDGER_PROMPT_CAP) {
+            s.push_str(&format!(
+                "- [写] {} {}{}\n",
+                e.name,
+                e.arg_summary,
+                if !e.finished {
+                    "（未见收尾，结果未知）"
+                } else if e.is_error {
+                    "（已收尾：出错）"
+                } else {
+                    "（已收尾：完成）"
+                }
+            ));
+        }
+        if writes.len() > LEDGER_PROMPT_CAP {
+            s.push_str(&format!(
+                "- …另有 {} 次写类调用未列出（清单截断）\n",
+                writes.len() - LEDGER_PROMPT_CAP
+            ));
+        }
+        if reads > 0 {
+            s.push_str(&format!("- 另有 {reads} 次只读调用（无副作用，可重跑）\n"));
+        }
+        s.push_str(
+            "续跑纪律：禁止重跑清单内写/执行类工具（同路径 write_file、同命令 run_command、同包 extract_archive/env_install 都不许再来一遍）；先用只读工具核对现状（文件在不在/内容对不对/命令产物在不在），确认已落盘就沿用其结果继续往下做，未落盘或结果未知且核对后确需补做，才补做那一步并说明。黑板已有事实照常引用，不从头再来。",
+        );
+        s
+    }
+}
+
+/// 解析 tool-start 文本「调用工具 {名} [sig:…] {参数摘要}」；
+/// 解析不出名时整段作摘要、名为空（tool_effect 保守判写类）。
+fn parse_tool_start(text: &str) -> (String, String) {
+    let rest = text.strip_prefix("调用工具 ").unwrap_or(text).trim();
+    let mut parts = rest.splitn(2, char::is_whitespace);
+    let name = parts.next().unwrap_or("").to_string();
+    let tail = parts.next().unwrap_or("").trim();
+    let arg = match tail.strip_prefix("[sig:") {
+        Some(r) => r.split_once(']').map(|(_, a)| a.trim()).unwrap_or(""),
+        None => tail,
+    };
+    (name, arg.to_string())
+}
+
 /// 替补包装 caller：编排层照常按主选 slot 调用，本层内部按链
 /// 尝试、记健康账、发 lane-failover 进度事件（经 on_event 透传，
 /// execute 层标路名上屏）。无链的主选直通原 caller。
@@ -415,6 +600,8 @@ impl<C: AgentCaller> AgentCaller for FailoverCaller<C> {
             );
         }
         let mut failures: Vec<String> = Vec::new();
+        // G5：跨尝试累计已执行工具账，替补带清单续跑不重跑
+        let ledger = Mutex::new(ToolLedger::default());
         for (i, key) in order_keys.iter().enumerate() {
             // 速率表实际模型标注：替补运行时明示（含降级）
             on_event("lane-model", &format!("{key}{}",
@@ -422,17 +609,34 @@ impl<C: AgentCaller> AgentCaller for FailoverCaller<C> {
                     if is_degraded(&primary, key) { "（替补中·降级）" } else { "（替补中）" }
                 } else { "" }));
             let attempt_slot = &chain[chain_keys.iter().position(|k| k == key).unwrap()];
-            let tool_ran = std::sync::atomic::AtomicBool::new(false);
             let wrapped = |kind: &str, text: &str| {
-                if kind == "tool-start" || kind == "tool-done" || kind == "tool-result" {
-                    tool_ran.store(true, std::sync::atomic::Ordering::SeqCst);
+                if matches!(kind, "tool-start" | "tool-done" | "tool-error" | "tool-result") {
+                    ledger
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .note_event(kind, text);
                 }
                 on_event(kind, text);
+            };
+            // 首试原样；替补试带已执行清单续跑（只读一行说明、
+            // 写类完整清单+禁重跑），不整路陪葬也不盲目重跑
+            let attempt_user;
+            let attempt_user_ref: &str = if i == 0 {
+                user
+            } else {
+                attempt_user = format!(
+                    "{user}{}",
+                    ledger
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .continuation_block()
+                );
+                &attempt_user
             };
             let t0 = Instant::now();
             let result = self
                 .inner
-                .call_cancellable_inbox(attempt_slot, system, user, &wrapped, cancel, inbox)
+                .call_cancellable_inbox(attempt_slot, system, attempt_user_ref, &wrapped, cancel, inbox)
                 .and_then(|text| {
                     if text.trim().is_empty() {
                         Err("模型返回空回复".to_string())
@@ -519,29 +723,36 @@ impl<C: AgentCaller> AgentCaller for FailoverCaller<C> {
                         }
                     }
                     drop(book);
-                    let can_switch = i + 1 < order_keys.len()
-                        && !tool_ran.load(std::sync::atomic::Ordering::SeqCst)
-                        && failover_worthy(category);
+                    // G5：工具已执行不再拦切换——只读干净切，
+                    // 写类带已执行清单续跑（禁重跑、先核对）
+                    let can_switch =
+                        i + 1 < order_keys.len() && failover_worthy(category);
                     if !can_switch {
                         if failures.len() > 1 || failover_worthy(category) {
                             return Err(format!(
-                                "这一路模型全不可用：{}。{}",
-                                failures.join("、"),
-                                if tool_ran.load(std::sync::atomic::Ordering::SeqCst) {
-                                    "工具已执行，为防副作用重跑未切换替补。"
-                                } else {
-                                    "检查模型配置/额度后重试，或在设置里调整替补链。"
-                                }
+                                "这一路模型全不可用：{}。检查模型配置/额度后重试，或在设置里调整替补链。",
+                                failures.join("、")
                             ));
                         }
                         return Err(e);
                     }
+                    let (n_tools, has_write) = {
+                        let l = ledger.lock().unwrap_or_else(|e| e.into_inner());
+                        (l.entries.len(), l.has_side_effect())
+                    };
                     on_event(
                         "lane-failover",
                         &format!(
-                            "{key} 不可用（{}），切换替补 {} 继续本轮，上下文/黑板不丢",
+                            "{key} 不可用（{}），切换替补 {} 继续本轮，上下文/黑板不丢{}",
                             category_label(category),
-                            order_keys[i + 1]
+                            order_keys[i + 1],
+                            if has_write {
+                                format!("（已执行 {n_tools} 次工具含写类，替补带已执行清单续跑、禁重跑先核对）")
+                            } else if n_tools > 0 {
+                                format!("（已执行 {n_tools} 次只读工具，无副作用放心续跑）")
+                            } else {
+                                String::new()
+                            }
                         ),
                     );
                 }
@@ -730,6 +941,110 @@ mod tests {
         let (order, probing) = attempt_order(&chain, &st, 5_000, Some(&health));
         assert!(!probing);
         assert_eq!(order, vec!["p1 / main", "p3 / sub-b", "p2 / sub-a"]);
+    }
+
+    /// G5 脚本：主选先跑工具再服务端故障，替补记录收到的
+    /// user prompt 并成功——验带清单续跑而非整轮陪葬。
+    struct ToolThenFail {
+        events: Vec<(&'static str, &'static str)>,
+        seen_user: Mutex<Vec<String>>,
+    }
+    impl AgentCaller for ToolThenFail {
+        fn call(&self, _s: &Slot, _sys: &str, _u: &str) -> Result<String, String> {
+            unreachable!("走 call_cancellable_inbox")
+        }
+        fn call_cancellable_inbox(
+            &self,
+            slot: &Slot,
+            _sys: &str,
+            user: &str,
+            on_event: &(dyn Fn(&str, &str) + Sync),
+            _cancel: &std::sync::atomic::AtomicBool,
+            _inbox: &(dyn Fn() -> String + Sync),
+        ) -> Result<String, String> {
+            self.seen_user.lock().unwrap().push(user.to_string());
+            if slot_key(slot) == "p1 / main-model" {
+                for (k, t) in &self.events {
+                    on_event(k, t);
+                }
+                Err("模型接口 503：服务端故障".into())
+            } else {
+                Ok("FACT: 替补续跑完成".into())
+            }
+        }
+    }
+
+    fn tool_caller(events: Vec<(&'static str, &'static str)>) -> FailoverCaller<ToolThenFail> {
+        let mut book = FailoverBook::default();
+        book.chains.insert(
+            "p1 / main-model".into(),
+            vec![slot("p1 / main-model"), slot("p2 / mini-flash")],
+        );
+        FailoverCaller::new(
+            ToolThenFail { events, seen_user: Mutex::new(Vec::new()) },
+            book,
+        )
+    }
+
+    #[test]
+    fn g5_write_tool_then_server_fail_switches_with_ledger() {
+        // 诊断实况复刻：write_file 已落盘后模型服务端故障，
+        // 旧口径整轮报废；新口径切替补+已执行清单+禁重跑
+        let c = tool_caller(vec![
+            ("tool-start", "调用工具 read_file [sig:aaa] {\"path\":\"chall.py\"}"),
+            ("tool-done", "工具 read_file 完成（0s）内容摘要"),
+            ("tool-start", "调用工具 write_file [sig:bbb] {\"path\":\"solve.py\",\"content\":\"...\"}"),
+            ("tool-done", "工具 write_file 完成（0s）已写入 solve.py"),
+            ("tool-start", "调用工具 run_command [sig:ccc] {\"command\":\"python solve.py\"}"),
+            // run_command 未收尾就故障：结果未知须明示
+        ]);
+        let out = c.call(&slot("p1 / main-model"), "", "解这道题").unwrap();
+        assert!(out.contains("替补续跑完成"));
+        let users = c.inner.seen_user.lock().unwrap();
+        assert_eq!(users.len(), 2, "主选故障后必须真切替补");
+        assert_eq!(users[0], "解这道题", "首试不带清单");
+        let sub = &users[1];
+        assert!(sub.contains("已执行工具清单"), "{sub}");
+        assert!(sub.contains("write_file") && sub.contains("solve.py"));
+        assert!(sub.contains("禁止重跑"), "写类禁重跑纪律必须注入");
+        assert!(sub.contains("结果未知"), "未收尾 run_command 明示结果未知");
+        assert!(sub.contains("先用只读工具核对现状"));
+    }
+
+    #[test]
+    fn g5_readonly_only_switches_clean() {
+        let c = tool_caller(vec![
+            ("tool-start", "调用工具 list_dir [sig:aaa] {\"path\":\".\"}"),
+            ("tool-done", "工具 list_dir 完成（0s）3 个文件"),
+            ("tool-start", "调用工具 http_request [sig:bbb] {\"method\":\"GET\",\"url\":\"http://x\"}"),
+            ("tool-done", "工具 http_request 完成（1s）200"),
+        ]);
+        assert!(c.call(&slot("p1 / main-model"), "", "任务").is_ok());
+        let users = c.inner.seen_user.lock().unwrap();
+        assert!(users[1].contains("只读工具（无副作用）"), "{}", users[1]);
+        assert!(!users[1].contains("禁止重跑"), "纯只读不该背禁重跑清单");
+    }
+
+    #[test]
+    fn g5_effect_classification_conservative() {
+        assert_eq!(tool_effect("read_file", ""), ToolEffect::ReadOnly);
+        assert_eq!(tool_effect("env_check", ""), ToolEffect::ReadOnly);
+        assert_eq!(tool_effect("write_file", ""), ToolEffect::SideEffect);
+        assert_eq!(tool_effect("run_command", ""), ToolEffect::SideEffect);
+        assert_eq!(tool_effect("extract_archive", ""), ToolEffect::SideEffect);
+        assert_eq!(tool_effect("env_install", ""), ToolEffect::SideEffect);
+        assert_eq!(
+            tool_effect("http_request", "{\"method\":\"POST\"}"),
+            ToolEffect::SideEffect,
+            "POST 可能提交改状态"
+        );
+        assert_eq!(tool_effect("mcp_unknown_tool", ""), ToolEffect::SideEffect);
+        // tool-result 预扫描帧无 tool-start 也入账不漏
+        let mut l = ToolLedger::default();
+        l.note_event("tool-result", "write_file\t0\t0\thash1\t\t已写入 a.py");
+        assert!(l.has_side_effect() && l.entries[0].finished);
+        assert!(l.continuation_block().contains("write_file"));
+        assert!(ToolLedger::default().continuation_block().is_empty());
     }
 
     #[test]

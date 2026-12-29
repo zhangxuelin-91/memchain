@@ -4,6 +4,7 @@
 
 pub mod blackboard;
 pub mod continuation;
+pub mod direction;
 pub mod profile;
 pub mod execute;
 pub mod failover;
@@ -277,6 +278,10 @@ mod tests {
     }
 }
 
+pub use direction::{
+    direction_brief, direction_intents, extract_clues,
+    pivot_on_probe_failure, DirectionClues, DirectionLevel,
+};
 pub use speed::{content_key, plan_schedule, ResultCache, Schedule, Step};
 pub use tools::{builtin_tools, recommend_tools, run_tool, shannon_entropy, tools_by_tag, ToolOutcome, ToolSpec};
 pub use verify::{gate_flags, triple_check_flag, Checklist, ChecklistItem, ItemState, TripleCheck};

@@ -132,17 +132,48 @@ pub fn assess_no_solution_evidence(
     }
 }
 
-/// 零突破换思路四条互斥意图（出题人/锦标赛/换入口/复核）。
+/// 题面异常清单（探路）：附件/数值/约束词确定性抽取，
+/// 复用 extract_attachments 不另造轮子。每项问出题人
+/// 为什么这样设计，解释不了的就是探路方向。
+pub fn anomalies_brief(task: &str) -> String {
+    let atts = extract_attachments(task);
+    let mut nums: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    for c in task.chars().chain(std::iter::once(' ')) {
+        if c.is_ascii_digit() { cur.push(c); } else {
+            if cur.len() >= 2 && !nums.contains(&cur) && nums.len() < 8 {
+                nums.push(cur.clone());
+            }
+            cur.clear();
+        }
+    }
+    let cons: Vec<&str> = ["只能","不得","禁止","最多","至少","恰好",
+        "唯一","限制","次数"].iter()
+        .filter(|c| task.contains(**c)).copied().collect();
+    let mut parts = Vec::new();
+    if !atts.is_empty() { parts.push(format!("附件[{}]", atts.join(","))); }
+    if !nums.is_empty() { parts.push(format!("数值[{}]", nums.join(","))); }
+    if !cons.is_empty() { parts.push(format!("约束[{}]", cons.join(","))); }
+    if parts.is_empty() { "无显式异常，靠附件画像/运行观察找".into() }
+    else { parts.join(" ") }
+}
+
+/// 零突破/假设失败后四路（多智能体异构并行）：重新找
+/// 线索→出题人二创逆推→创新组合旧线索→多路竞速新假设。
+/// 新方向必须对齐之前线索：解释旧事实、不撞已证伪、
+/// 交代未解异常，对不上先最小探针不许深挖。
 pub fn pivot_intents(facts: &[Fact]) -> Vec<(String, Vec<usize>)> {
     let ref_id = facts.iter().rev()
         .find(|f| f.id != 0 && f.evidence.is_some())
         .map(|f| f.id).unwrap_or(0);
+    let brief = facts.first()
+        .map(|f| anomalies_brief(&f.text)).unwrap_or_default();
     [
-        "换思路·出题人角度：逐个问每个给定/异常/命名/数值/边界为什么这样设计，找设计者留的巧路关键点，先验最便宜的巧路不穷举[成本:低]",
-        "换思路·假设锦标赛：列至少 3 个互斥假设，按成本与可证伪性排序，各做能区分成败的最小探针，输者淘汰赢者深挖[成本:低]",
-        "换思路·换入口：换此前未试的入口/数据源/表示形式/工具再测同一目标，不重复已淘汰方向的同一做法[成本:中]",
-        "换思路·复核前提：重读题面约束查误读，复核已淘汰方向的前提是否被新事实推翻，矛盾之处优先验证[成本:低]",
-    ].iter().map(|t| (t.to_string(), vec![ref_id])).collect()
+        format!("重新找线索·重读题面附件[成本:低][方法:重读异常]：假设失败就放弃该路，重新仔细分析题面+附件，异常清单（{brief}）逐项复查哪项还没被解释、哪个给定被漏看；新线索与之前带证据事实对得上才深挖"),
+        "重新找线索·出题人二创逆推[成本:低][方法:出题人逆推]：想出题人怎么出这题——往年题二改改了哪、完全创新新在哪、巧路为什么埋在这个给定/命名/数值上；据此提新假设带证伪条件，最小探针区分成败，失败即放弃换路".into(),
+        "创新出路·组合旧线索[成本:中][方法:创新组合]：已证事实重新组合/换表示/换入口工具找没试过的出路；逐条对齐旧线索（解释旧事实、不撞已证伪、交代未解异常），对齐表入板后再深挖，对不上先补探针".into(),
+        "创新出路·多路竞速新假设[成本:低][方法:假设竞速]：基于重新找到的线索列至少 3 条互斥新假设，多智能体异构并行各做最小探针，输者淘汰赢者深挖；不重复已淘汰方向同一做法，不判无解".into(),
+    ].into_iter().map(|t| (t, vec![ref_id])).collect()
 }
 
 /// 结论门控：判无解且证据不齐改写未突破；证据齐附清单。
@@ -329,8 +360,11 @@ pub fn recon_profile(task: &str, attachments: &[String]) -> ReconProfile {
     let text = format!(
         "侦察画像：类别={category}，难度={difficulty}，路由={route}，\
          工具链={toolchain}{}；子目标：侦察定型→定位关键点→\
-         原语/探针验证→完整利用/求解→原程序或远程验证结论",
-        if remote { "，有远程入口" } else { "" });
+         原语/探针验证→完整利用/求解→原程序或远程验证结论；\
+         探路先仔细分析题面+附件，异常清单 {}，每项问出题人\
+         为什么这样设计再定从哪走",
+        if remote { "，有远程入口" } else { "" },
+        anomalies_brief(task));
     ReconProfile { category: category.into(),
         difficulty: difficulty.into(), route: route.into(), text }
 }
@@ -339,7 +373,7 @@ pub fn recon_profile(task: &str, attachments: &[String]) -> ReconProfile {
 pub fn tournament_intents(category: &str, fact_ref: usize)
     -> Vec<(String, Vec<usize>)> {
     [
-        format!("假设锦标赛A[成本:低]：站出题人角度找关键点巧路（{category} 题每个给定/异常/命名/数值为什么这样设计，先找一击命中的巧路；证伪条件：关键点探针无异常回显）"),
+        format!("探路分析[成本:低][方法:探路先行]：先仔细分析题面+附件画像再定从哪走，异常清单逐项交代（{category} 题每个给定/异常/命名/数值是出题人埋的巧路、二创改动还是干扰项），据此排路线先后并写证伪条件；假设最小探针区分成败，失败放弃换路，多路异构并行"),
         "假设锦标赛B[成本:中]：常规正路按子目标推进（侦察定型→定位→探针验证→求解；证伪条件：探针结果与正路预期矛盾）".into(),
         "假设锦标赛C[成本:低]：换入口/数据源/工具复核（查隐藏文件/元数据/备用接口/现成库；证伪条件：入口清单穷尽无新信息）".into(),
     ].into_iter().map(|t| (t, vec![fact_ref])).collect()
@@ -530,6 +564,17 @@ mod tests {
         let p = recon_profile("RSA 加密求 flag", &[]);
         assert_eq!(p.category, "crypto");
         assert_eq!(tournament_intents(&p.category, 1).len(), 3);
+        assert!(tournament_intents(&p.category, 1)[0].0.contains("探路分析"));
+        let brief = anomalies_brief("附件 ebbtide.zip 模数 10007 只能查 30 次");
+        assert!(brief.contains("ebbtide.zip") && brief.contains("10007")
+            && brief.contains("只能"), "{brief}");
+        let mut fs = vec![fact(0, false), fact(1, true)];
+        fs[0].text = "题面 ebbtide.zip 10007".into();
+        let piv = pivot_intents(&fs);
+        assert_eq!(piv.len(), 4);
+        assert!(piv[0].0.contains("重新仔细分析") && piv[0].0.contains("10007"));
+        assert!(piv[1].0.contains("二改") && piv[2].0.contains("对齐旧线索")
+            && piv[3].0.contains("多智能体"));
         let hints = observer_hints(&[fact(0, false)], &[], 2, 3, 0);
         assert!(hints.len() >= 2);
         let long = (0..300).map(|i| format!("noise line {i}"))

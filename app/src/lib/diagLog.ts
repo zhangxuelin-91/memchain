@@ -102,30 +102,57 @@ export type DiagEventKind =
 export function classifyTraceEvent(kind: string, text: string): DiagEventKind {
   const k = kind.toLowerCase();
   const t = text;
+  // error 只认真实错误事件（G9）：tool-start 参数里的
+  // timeout_ms、播报/step-done 正文里复述的「失败/超时」
+  // 不是新错误，旧口径把 41 条全算 error（真值 10）
+  if (k === 'tool-error' || k === 'lane-failed') return 'error';
+  if (k.includes('no-solution')) return 'no-solution';
   if (/剪枝|长尾放弃|prune/i.test(t)) return 'prune';
-  if (/无解|没有解|判无解|未突破/.test(t)) return 'no-solution';
-  if (k.includes('error') || /出错|失败|超时|error|failed|timeout/i.test(t)) {
-    return 'error';
+  // 判无解只认肯定式结论（G9）：「非整体无解」「不扩大为
+  // 整体判无解」「未突破」是明确没判无解，正文顺带提及
+  // （step-done/thinking/播报）也不算；只看结论类事件
+  if (!['step-done', 'thinking', 'narration', 'tool-start',
+    'tool-done', 'lane-start', 'planning', 'mode'].includes(k)
+    && /(?:结论|判定|判为|本题|整体)[^。；\n]{0,10}(?:无解|没有解)/.test(t)
+    && !/(?:非|不|未|没)[^。；\n]{0,8}(?:无解|没有解)/.test(t)) {
+    return 'no-solution';
   }
-  if (k.includes('tool') || /工具|run_command|recon|执行命令/.test(t)) {
+  // 已知事件类按类归位，不再靠正文猜：thinking/播报里
+  // 提到工具不算工具调用（旧口径 toolCalls 116 虚高）
+  if (k === 'tool-start' || k === 'tool-done' || k === 'tool') {
     return 'tool';
   }
   if (k.includes('board') || k.includes('fact') || k.includes('intent')) {
     return 'board';
   }
   if (k.includes('narrat') || k.includes('播报')) return 'narration';
-  if (k.includes('model') || k.includes('lane') || /模型|商讨|推理/.test(t)) {
-    return 'model';
+  if (k === 'thinking' || k === 'step-done' || k === 'final'
+    || k.startsWith('lane-') || k.includes('model')) return 'model';
+  if (['planning', 'mode', 'profile', 'lesson-pending'].includes(k)) {
+    return 'other';
   }
+  if (/工具|run_command|recon|执行命令/.test(t)) return 'tool';
+  if (/模型|商讨|推理/.test(t)) return 'model';
   return 'other';
 }
 
-/** 从轨迹文本抽工具耗时（「工具 46s」「耗时 1.2s」「1234ms」） */
+/** 从轨迹文本抽工具耗时：只认工具完成文案的真实耗时
+ * （「工具 run_command 完成（46s）」/旧式「工具 46s」）。
+ * 播报里的「已用时 1640s」是整轮墙钟、命令参数里的
+ * timeout_ms 是上限，都不是工具耗时，绝不抽（G8：
+ * 真实日志 toolMsKnown 36006041 全是已用时误读）。 */
 export function toolMsFromText(text: string): number | null {
-  const ms = text.match(/(\d+(?:\.\d+)?)\s*ms\b/i);
-  if (ms) return Math.round(Number(ms[1]));
-  const s = text.match(/(?:工具|耗时|用时|took|elapsed)[^\d]{0,6}(\d+(?:\.\d+)?)\s*s\b/i);
-  if (s) return Math.round(Number(s[1]) * 1000);
+  const done = text.match(
+    /工具\s+\S+\s+完成[（(](\d+(?:\.\d+)?)\s*(ms|s)[）)]/i);
+  if (done) {
+    return Math.round(Number(done[1])
+      * (done[2].toLowerCase() === 'ms' ? 1 : 1000));
+  }
+  const legacy = text.match(/工具\s+(\d+(?:\.\d+)?)\s*(ms|s)\b/i);
+  if (legacy) {
+    return Math.round(Number(legacy[1])
+      * (legacy[2].toLowerCase() === 'ms' ? 1 : 1000));
+  }
   return null;
 }
 
@@ -202,7 +229,10 @@ export function buildDiagLog(input: DiagInput): DiagLog {
     if (end) traceEnd = traceEnd == null ? end : Math.max(traceEnd, end);
     for (const e of m.trace.events) {
       const kind = classifyTraceEvent(e.kind, e.text);
-      const toolMs = kind === 'tool' ? toolMsFromText(e.text) : null;
+      // 耗时只挂工具完成事件本身：播报/thinking 里复述的
+      // 「工具 X 完成（0s）…已用时 Ns」不重复计（G8）
+      const toolMs = e.kind === 'tool-done' || e.kind === 'tool'
+        ? toolMsFromText(e.text) : null;
       if (e.narration?.totalTokens) {
         narrationTokens = Math.max(narrationTokens,
           e.narration.totalTokens);
@@ -272,9 +302,17 @@ export function buildDiagLog(input: DiagInput): DiagLog {
       dedupedTimeline.push(e);
     }
   }
+  // gap 只在本会话时间窗内有意义（G9）：协同事件常带
+  // 几天前的旧事件，跨窗间隔不是本轮停滞（真实日志
+  // stalls gapMs 高达 92369434）；无 trace 时退回全程
+  const inSession = (at: number): boolean =>
+    traceStart == null || traceEnd == null
+    || (at >= traceStart && at <= traceEnd);
   for (let i = 1; i < dedupedTimeline.length; i++) {
-    dedupedTimeline[i].gapMs = Math.max(0,
-      dedupedTimeline[i].at - dedupedTimeline[i - 1].at);
+    dedupedTimeline[i].gapMs = inSession(dedupedTimeline[i].at)
+      && inSession(dedupedTimeline[i - 1].at)
+      ? Math.max(0, dedupedTimeline[i].at - dedupedTimeline[i - 1].at)
+      : 0;
   }
   const truncated = dedupedTimeline.length > MAX_EVENTS;
   const kept = truncated
@@ -293,7 +331,8 @@ export function buildDiagLog(input: DiagInput): DiagLog {
     .sort((a, b) => (b.toolMs ?? 0) - (a.toolMs ?? 0))
     .slice(0, 10)
     .map((e) => ({ toolMs: e.toolMs, text: e.text.slice(0, 200) }));
-  const stalls = [...kept].sort((a, b) => b.gapMs - a.gapMs).slice(0, 10)
+  const stalls = kept.filter((e) => inSession(e.at))
+    .sort((a, b) => b.gapMs - a.gapMs).slice(0, 10)
     .filter((e) => e.gapMs > 0)
     .map((e) => ({ gapMs: e.gapMs, before: e.text.slice(0, 200), kind: e.kind }));
   // 重复事件（同文案多次出现 = 重复试/刷屏信号）
@@ -338,7 +377,11 @@ export function buildDiagLog(input: DiagInput): DiagLog {
     timelineDedupedAway: dedupedAway,
     timelineTruncated: truncated,
     eventsByKind: byKind,
-    toolCalls: toolEvents.length,
+    // 调用数只数发起（tool-start/旧式 tool），完成事件
+    // 不重复计（旧口径 start+done+播报复述全算，116 虚高）
+    toolCalls: kept.filter((e) => e.source === 'trace:tool-start'
+      || e.source === 'trace:tool')
+      .reduce((a, e) => a + (e.count ?? 1), 0),
     toolMsKnown: toolEvents.reduce((a, e) => a + (e.toolMs ?? 0), 0),
     slowestTools,
     stalls,

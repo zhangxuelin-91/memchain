@@ -9,6 +9,7 @@
 //! 就无法进入完成态，假 flag 在门外被拦而不是提交后才发现。
 //! 通用机制：只看形态/来源/证据关系，不针对任何题目内容。
 
+use crate::blackboard::ToolEvent;
 use crate::guard::extract_flags;
 
 /// 清单项状态（三态，禁止跳态）。
@@ -196,6 +197,110 @@ pub fn gate_flags(
     (passed, blocked)
 }
 
+/// flag 来源等级（G6，审计 P0#8 工具事件洗白假 flag）：
+/// 旧 goal_tool_gate 三个洞——flag_hit 不查 is_error、任意
+/// 历史 verified 事件放行任意 flag（跨事件拼凑）、
+/// `echo "flag{decoy} correct"` 自产自验。本函数在
+/// guard/verify 层可落地的口径：验证与 flag 必须同事件
+/// 同因果，出错事件不算，薄回显（输出≈flag+判定词）
+/// 降级候选。根治还需黑板存命令类/参数哈希（blackboard
+/// 层，见报告），此处不假装已根治。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FlagProvenance {
+    /// 同一真工具事件：未出错 + 验证成功 + 含同一 flag，
+    /// 且输出不止 flag+判定词（非薄回显）。
+    Verified,
+    /// 真工具输出见过该 flag，但同事件未验证通过
+    /// （或薄回显疑似自产自验）：只能报未验证候选。
+    CandidateOnly,
+    /// 无任何未出错工具事件含该 flag：纯模型自述。
+    Unseen,
+}
+
+/// 薄回显判定：摘要去掉 flag 本身与判定词后几乎不剩内容，
+/// 即 `echo "flag{x} correct"` 型自产自验。真校验器输出
+/// 通常带题名/步数/分数等额外内容。阈值保守（<8 个字母
+/// 数字），误伤只降级为候选明示，不吞 flag。
+fn is_thin_echo(flag: &str, summary: &str) -> bool {
+    let rest = summary.replace(flag, " ");
+    let low = rest.to_ascii_lowercase();
+    let mut cleaned = low.as_str().to_string();
+    for w in [
+        "correct", "verified", "passed", "accepted", "success",
+        "验证通过", "校验通过", "验证成功", "校验成功", "成功", "恭喜",
+    ] {
+        cleaned = cleaned.replace(w, " ");
+    }
+    cleaned.chars().filter(|c| c.is_alphanumeric()).count() < 8
+}
+
+pub fn flag_provenance(flag: &str, events: &[ToolEvent]) -> FlagProvenance {
+    let mut seen = false;
+    for e in events {
+        if e.is_error || !e.flags.iter().any(|f| f == flag) {
+            continue;
+        }
+        seen = true;
+        if e.verified && !is_thin_echo(flag, &e.summary) {
+            return FlagProvenance::Verified;
+        }
+    }
+    if seen {
+        FlagProvenance::CandidateOnly
+    } else {
+        FlagProvenance::Unseen
+    }
+}
+
+/// 终局门控（G6，审计 P0#10 终局不设门）：终局文本里的
+/// flag 逐个过格式/来源三查 + 同事件 provenance，未过者
+/// 就地改写标注「未验证候选，勿直接提交」（不删内容、
+/// 不静默吞，读者看得见降级原因）；全过者原样保留。
+/// 返回 (改写后文本, 被降级 flag 及原因)。幂等：已带
+/// 未验证标注的不重复标。接线点：execute guard_final_
+/// section / 单聊终局（本路不碰 execute.rs，见报告）。
+pub fn gate_final_flags(
+    text: &str,
+    task_text: &str,
+    events: &[ToolEvent],
+) -> (String, Vec<(String, String)>) {
+    let mut out = text.to_string();
+    let mut downgraded = Vec::new();
+    for flag in extract_flags(text) {
+        let check = triple_check_flag(&flag, task_text, Some(flag.as_str()));
+        let prov = flag_provenance(&flag, events);
+        let reason = if !check.format_ok || !check.source_ok {
+            Some(
+                check
+                    .issues
+                    .iter()
+                    .filter(|i| !i.contains("独立查"))
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join("；"),
+            )
+        } else {
+            match prov {
+                FlagProvenance::Verified => None,
+                FlagProvenance::CandidateOnly => Some(
+                    "工具见过该 flag 但同事件未验证通过（或疑似回显自验）".into(),
+                ),
+                FlagProvenance::Unseen => {
+                    Some("无真工具事件含该 flag，纯模型自述".into())
+                }
+            }
+        };
+        if let Some(reason) = reason {
+            let marked = format!("{flag}（未验证候选，勿直接提交）");
+            if !out.contains(&marked) {
+                out = out.replace(&flag, &marked);
+            }
+            downgraded.push((flag, reason));
+        }
+    }
+    (out, downgraded)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -232,6 +337,61 @@ mod tests {
         assert_eq!(passed, vec!["flag{r3al_s0lved_9f2}".to_string()]);
         assert_eq!(blocked.len(), 2);
         assert!(blocked.iter().all(|(_, why)| !why.is_empty()));
+    }
+
+    fn ev(name: &str, flags: &[&str], verified: bool, is_error: bool, summary: &str) -> ToolEvent {
+        ToolEvent {
+            id: 0,
+            source: "路1".into(),
+            name: name.into(),
+            hash: "h".into(),
+            flags: flags.iter().map(|s| s.to_string()).collect(),
+            verified,
+            is_error,
+            summary: summary.into(),
+            created_ms: 0,
+        }
+    }
+
+    #[test]
+    fn g6_provenance_same_event_only_no_wash() {
+        let flag = "flag{r3al_9f2}";
+        // 真校验：同事件未出错+验证成功+含 flag+输出有料
+        let real = vec![ev("run_command", &[flag], true, false,
+            "checker for vault level3: flag{r3al_9f2} correct, score 100")];
+        assert_eq!(flag_provenance(flag, &real), FlagProvenance::Verified);
+        // echo 洗白：输出≈flag+correct 薄回显，降级候选
+        let echo = vec![ev("run_command", &[flag], true, false,
+            "flag{r3al_9f2} correct")];
+        assert_eq!(flag_provenance(flag, &echo), FlagProvenance::CandidateOnly);
+        // 跨事件拼凑：A 事件验证成功无 flag + B 事件有 flag 未验证
+        let cross = vec![
+            ev("run_command", &[], true, false, "other check correct score 50"),
+            ev("read_file", &[flag], false, false, "notes mention flag{r3al_9f2}"),
+        ];
+        assert_eq!(flag_provenance(flag, &cross), FlagProvenance::CandidateOnly,
+            "任意历史 verified 不许放行任意 flag");
+        // 出错事件不算见过
+        let err = vec![ev("run_command", &[flag], true, true,
+            "checker flag{r3al_9f2} correct score 100")];
+        assert_eq!(flag_provenance(flag, &err), FlagProvenance::Unseen);
+        assert_eq!(flag_provenance(flag, &[]), FlagProvenance::Unseen);
+    }
+
+    #[test]
+    fn g6_final_gate_downgrades_unverified_keeps_verified() {
+        let task = "题目示例 flag{example_123}，解出真 flag";
+        let events = vec![ev("run_command", &["flag{r3al_9f2}"], true, false,
+            "checker vault level3 flag{r3al_9f2} correct score 100")];
+        let text = "结论 flag{r3al_9f2}，另猜 flag{guessed_1}，示例 flag{example_123}";
+        let (out, down) = gate_final_flags(text, task, &events);
+        assert!(out.contains("flag{r3al_9f2}，"), "已验证 flag 原样保留: {out}");
+        assert!(out.contains("flag{guessed_1}（未验证候选，勿直接提交）"), "{out}");
+        assert!(out.contains("flag{example_123}（未验证候选"), "题面示例降级: {out}");
+        assert_eq!(down.len(), 2);
+        // 幂等：再过一遍不叠标注
+        let (out2, _) = gate_final_flags(&out, task, &events);
+        assert_eq!(out2.matches("未验证候选").count(), 2, "{out2}");
     }
 
     #[test]

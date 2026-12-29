@@ -242,13 +242,14 @@ None => "清单·flag形态：不适用（非夺旗题）".to_string(),
 pub fn seed_board(&self, board: &mut Blackboard) -> Vec<usize> {
 let mut ids = Vec::new();
 for line in self.checklist_lines() {
-ids.push(board.add_fact_evidence(
-&line, "guard-checklist", Some("preflight 结构化清单，非结论证据")));
+// G7：种子 fact 证据留空——带 evidence 会被各处
+// evidence.is_some() 口径当关键点/支撑灌水（审计 P1）
+ids.push(board.add_fact_evidence(&line, "guard-checklist", None));
 }
 if!self.missing.is_empty() {
 ids.push(board.add_fact_evidence(
 &format!("清单·缺项明示：{}", self.missing.join("；")),
-"guard-checklist", Some("preflight 缺项，非结论证据")));
+"guard-checklist", None));
 }
 board.log_trace("guard", "preflight",
 &format!("{}档 题型={} 缺项={}", self.tier.as_str(), self.task_type, self.missing.len()), 0);
@@ -341,7 +342,9 @@ if body.is_empty() { continue;}
 out.push(Hypothesis {
 id: start_id + out.len(), text: body.to_string(), level,
 boundaries: boundary_cases(task_type),
-verified: level == EvidenceLevel::Strong, refuted: false,
+// G6：HYPOTHESIS[强] 是模型自报等级，不自证已验证
+// （审计 P1）；verified 只由工具/校验事件回写
+verified: false, refuted: false,
 source: source.to_string(),
 });
 }
@@ -596,8 +599,8 @@ let count = match self.entries.iter_mut().find(|e| e.0 == sig) {
 Some(e) => { e.1 += 1; e.1}
 None => { self.entries.push((sig, 1, lesson.clone())); 1}
 };
-board.add_fact_evidence(&lesson, "guard-lesson",
-Some("Reflexion 失败复盘，非结论证据"));
+// G7：教训不是突破，证据留空不灌关键点计数
+board.add_fact_evidence(&lesson, "guard-lesson", None);
 board.log_trace("guard", "reflexion",
 &format!("{lesson}（同签第 {count} 次）"), 0);
 (count, count >= MAX_SAME_FAILURE)
@@ -616,6 +619,52 @@ hs.iter()
 && e.0.starts_with(&failure_signature(&h.text, ""))))
 .max_by_key(|h| h.level)
 }
+}
+
+// ---------- 7. 突破判定（G7） ----------
+
+/// 种子/教训/自述 fact 不算关键突破（诊断 20261229：382
+/// facts 里 guard-lesson 教训、guard-checklist 清单被当
+/// 关键突破红光；审计 P1 种子灌水/播报自述当事实）。
+/// 突破 = 非种子来源 + 非教训/清单/假设行 + 带具体实测
+/// 证据。来源名单与诊断实测 source 口径一致（origin/
+/// triage/recon/reason/guard-*/user-wp/memory/observer），
+/// 新种子来源加名单一处即可，判定函数单源。
+pub fn fact_counts_as_breakthrough(source: &str, text: &str, evidence: Option<&str>) -> bool {
+let src = source.trim();
+if src.is_empty() || src.starts_with("guard-") || src.starts_with("seed")
+|| matches!(src, "origin" | "triage" | "recon" | "reason" | "guard"
+| "user-wp" | "memory" | "observer" | "step-gate" | "system") {
+return false;
+}
+let t = text.trim();
+if t.starts_with("教训：") || t.starts_with("教训:") || t.starts_with("清单·")
+|| t.starts_with("清单：") || t.starts_with("清单:")
+|| t.to_ascii_uppercase().starts_with("HYPOTHESIS") || t.starts_with("假设") {
+return false;
+}
+// 证据须具体实测：占位/待返回/非结论/自述口吻不算
+let Some(ev) = evidence.map(str::trim).filter(|e| e.chars().count() >= 4) else {
+return false;
+};
+if ["非结论证据", "待工具返回", "待验证", "我觉得", "应该是", "可能", "题面"]
+.iter().any(|k| ev.contains(k)) {
+return false;
+}
+ev.chars().any(|c| c.is_ascii_digit() || "=:{}._-/".contains(c))
+|| ["correct", "验证", "校验", "输出", "返回", "命中", "一致"]
+.iter().any(|k| ev.to_ascii_lowercase().contains(k))
+}
+
+/// 黑板突破计数：存活（未证伪/未纠错）且过突破判定的
+/// fact 数。剪枝/播报/红光共用此口径，证伪即撤下。
+pub fn count_breakthroughs(board: &Blackboard) -> usize {
+board.facts.iter()
+.filter(|f| f.id != 0
+&& !board.refuted.contains(&f.id)
+&& !board.corrected.contains_key(&f.id)
+&& fact_counts_as_breakthrough(&f.source, &f.text, f.evidence.as_deref()))
+.count()
 }
 
 #[cfg(test)]
@@ -725,6 +774,52 @@ let hs = parse_hypotheses(
 "HYPOTHESIS[中]: 异或 0x5a 直接解\nHYPOTHESIS[弱]: 先逆序再异或",
 "路1", "Crypto", 0);
 assert_eq!(ledger.next_hypothesis(&hs).unwrap().text, "先逆序再异或");
+}
+
+#[test]
+fn g7_lesson_seed_selfreport_not_breakthrough() {
+// 诊断实况：guard-lesson/guard-checklist/triage 种子不算突破
+assert!(!fact_counts_as_breakthrough("guard-lesson",
+"教训：假设「换入口」失败，勿重复此路", Some("Reflexion 失败复盘，非结论证据")));
+assert!(!fact_counts_as_breakthrough("guard-checklist",
+"清单·题型：PWN（档位：难题）", Some("preflight 结构化清单，非结论证据")));
+assert!(!fact_counts_as_breakthrough("triage", "分诊：Reverse 题", Some("题面关键词 3 处")));
+assert!(!fact_counts_as_breakthrough("origin", "题面全文", Some("flag{...}")));
+// 模型把教训抄成自己 fact 也不算（文本口径兜底）
+assert!(!fact_counts_as_breakthrough("副智能体 1",
+"教训：此路失败勿重复", Some("工具输出 404")));
+// 自述/占位证据不算
+assert!(!fact_counts_as_breakthrough("副智能体 1", "开始执行 I4 盘点附件", Some("待工具返回")));
+assert!(!fact_counts_as_breakthrough("副智能体 1", "我觉得变换是异或", None));
+assert!(!fact_counts_as_breakthrough("副智能体 1", "假设[强]：密钥在 .rodata", Some("strings 输出 0x4020")));
+// 真实测 fact 算突破
+assert!(fact_counts_as_breakthrough("副智能体 2",
+"SO 0x15000 区字符串清单已出", Some("strings 输出 42 条，偏移 0x15000")));
+assert!(fact_counts_as_breakthrough("主智能体",
+"校验器回显 correct", Some("run_command 输出 correct score=100")));
+// 黑板计数：种子+教训+真 fact 混合，证伪撤下
+let mut b = Blackboard::new("CTF 拿 flag，附件 chall.zip");
+let pf = build_preflight("CTF 拿 flag，附件 chall.zip", &[]);
+pf.seed_board(&mut b);
+let mut ledger = FailureLedger::default();
+ledger.record(&mut b, "异或直解", "校验不通过");
+assert_eq!(count_breakthroughs(&b), 0, "开局种子+教训突破数必须为 0");
+b.ingest("FACT: 变换异或 0x3c | 证据：本地往返一致，输出 flag 候选 1 个", "路1");
+assert_eq!(count_breakthroughs(&b), 1);
+let fid = b.facts.len() - 1;
+b.refute_fact(fid, "远端不通过", "路2");
+assert_eq!(count_breakthroughs(&b), 0, "证伪后突破撤下不留红光");
+// 种子/教训 fact 证据留空（不被 evidence.is_some() 灌水）
+assert!(b.facts.iter().filter(|f| f.source.starts_with("guard-"))
+.all(|f| f.evidence.is_none()));
+}
+
+#[test]
+fn g6_strong_hypothesis_not_self_verified() {
+let hs = parse_hypotheses("HYPOTHESIS[强]: 我确信是异或", "路1", "Reverse", 0);
+assert_eq!(hs[0].level, EvidenceLevel::Strong);
+assert!(!hs[0].verified, "自报强不等于已验证");
+assert_eq!(unverified(&hs).len(), 1);
 }
 
 #[test]

@@ -76,16 +76,36 @@ pub fn correction_interval() -> Duration {
     Duration::from_millis(ms)
 }
 
-/// 主智能体规划预算（拆解+reason 重规划的输出 token 上限）：
-/// 主只分诊/拆意图/纠偏/汇总，规划 token 压到总量的小头。
-/// 超限后不再 reason 重规划并明示；汇总/裁决单独计量不
-/// 受此限（但占比一并上报）。环境变量
-/// MEMCHAIN_MAIN_PLAN_TOKEN_BUDGET 可调，默认 6000。
-pub fn main_plan_budget() -> u64 {
+/// G2 规划预算单账（审计P0#2）：bootstrap/reason/周期纠偏/
+/// 汇总跳过四环节共用同一本账 max(20000, 总预算20%)，不再
+/// 6000 与 20% 与 30 万三套口径打架（bootstrap 超 6000 后
+/// reason 永久跳过变无规划）。环境变量
+/// MEMCHAIN_MAIN_PLAN_TOKEN_BUDGET 是显式覆盖、进同一本账，
+/// 不再与 20% 取 min 另起一账。总预算不限（0）按默认
+/// 150 万口径的 20% = 30 万封顶规划。
+pub fn planning_budget_for(token_budget: u64,
+    env_override: Option<u64>) -> u64 {
+    if let Some(v) = env_override.filter(|v| *v > 0) { return v; }
+    let total = if token_budget > 0 { token_budget } else { 1_500_000 };
+    (total / 5).max(20_000)
+}
+fn plan_budget_env_override() -> Option<u64> {
     std::env::var("MEMCHAIN_MAIN_PLAN_TOKEN_BUDGET")
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())
-        .unwrap_or(6_000)
+}
+/// 默认总预算（150 万）下的规划单账，兼容旧调用口径。
+pub fn main_plan_budget() -> u64 {
+    planning_budget_for(1_500_000, plan_budget_env_override())
+}
+
+/// G1 重规划判据（审计P0#1）：只认新 fact。未验假设恒>0
+/// 不再触发 reason 空转——假设靠探针意图推进、带证据 FACT
+/// 清账（blackboard settle_hypotheses），无新 fact 即收尾。
+pub fn want_replan(goal_none: bool, replans: usize,
+    max_replans: usize, fact_count: usize, facts_baseline: usize)
+    -> bool {
+    goal_none && replans < max_replans && fact_count > facts_baseline
 }
 
 fn now_ms() -> u64 {
@@ -1233,6 +1253,9 @@ fn execute_multi_impl(
     // 主路规划 token 单独计量：拆解/reason 前后差值累计，
     // 超预算明示并停 reason（汇总不受限、占比另报）。
     let main_plan_tokens = std::sync::atomic::AtomicU64::new(0);
+    // G2 单账：全程只算一次，四环节共用
+    let planning_budget = planning_budget_for(token_budget,
+        plan_budget_env_override());
     let main_tokens_now = |tracker: &std::sync::Mutex<RateTracker>| {
         tracker.lock().unwrap_or_else(|e| e.into_inner())
             .lane_tokens("主智能体")
@@ -1248,7 +1271,7 @@ fn execute_multi_impl(
             "主智能体 token {main_t} / 总 {}（占比 {pct:.1}%），其中规划（拆解+reason）{} token（预算 {}）",
             snap.total_tokens,
             main_plan_tokens.load(std::sync::atomic::Ordering::SeqCst),
-            main_plan_budget()));
+            planning_budget));
     };
     // 全部路先上速率表：主智能体从一开始就可见（规划中/
     // 等事实/汇总中以 phase 明示），不再商讨全程查无此人、
@@ -1318,14 +1341,9 @@ fn execute_multi_impl(
                 .collect();
             // bootstrap 首路分诊拆 intent：写关键 FACT 入板，
             // 一步可达 GOAL[F..] 直接达成；否则提 INTENT[F..]
-            // 供 explore 认领。规划 token 预算（round4）：
-            // bootstrap+reason（规划职责）上限=总预算 20%
-            // （不限时缺省 30 万）；触顶跳过 reason/合并。
-            // 并发版 main_plan_budget()（缺省 6000）对 reason
-            // 更严、继续生效，本预算管合并跳过与占比上报。
-            let planning_budget: u64 = if token_budget > 0 {
-                token_budget / 5
-            } else { 300_000 };
+            // 供 explore 认领。规划预算用 G2 单账
+            // planning_budget（函数头算一次），bootstrap/
+            // reason/纠偏/汇总跳过同一账触顶才停。
             // 聪明护栏 preflight：解题前考虑清单（题型/附件/
             // 工具链/验证方式/flag 形态）seed 成黑板首批 fact，
             // 缺项明示；清单非结论证据。阶梯档位定护栏强度
@@ -1345,7 +1363,12 @@ fn execute_multi_impl(
             let board = SharedBlackboard::new(task);
             // 复现模式不 seed preflight 清单/锦标赛：检查点链
             // 已入板，清单与竞速意图只会打散顺序主链
+            // G4 意图总账：播种前设配额，清单/方向/bootstrap/
+            // reason/散行共用一本账（复现检查点链不设配额）
+            let intent_cap = crate::blackboard::intent_quota_for_lanes(
+                workers.len());
             if reproduce_plan.is_none() {
+                board.set_intent_quota(intent_cap);
                 board.seed_preflight(&preflight);
             }
             board.seed_recon_tournament(task);
@@ -1384,7 +1407,7 @@ fn execute_multi_impl(
                 if reproduce_plan.is_some() {
                     "复现模式：检查点表已确定性入板，单路顺序执行（不 bootstrap 拆竞速意图、不并行侦察）".to_string()
                 } else {
-                    format!("主路分诊/拆意图（不带工具）与副路并行侦察同步进行 · 规划 token 约 0/{planning_budget}（占比上限 20%）· 进行中")
+                    format!("主路分诊/拆意图（不带工具）与副路并行侦察同步进行 · 规划 token 约 0/{planning_budget}（单账 max(2万,总预算20%)）· 进行中")
                 });
             let plan_before = main_tokens_now(&tracker);
             let boot_t0 = profiler.elapsed_ms();
@@ -1458,7 +1481,11 @@ fn execute_multi_impl(
                     main,
                     "主智能体",
                     "规划中（拆解）",
-                    &format!("{}\n{}", bootstrap_prompt(task, workers.len()), preflight.render()),
+                    &format!("{}\n{}\n{}\n【意图总账配额】存活意图上限 {intent_cap} 个，已播种 {} 个，你最多再补 {} 个 INTENT（超额会被拒）；已播种方向够用就少补或不补。",
+                        bootstrap_prompt(task, workers.len()),
+                        preflight.render(), board.seed_fact_table(),
+                        board.open_intents(),
+                        intent_cap.saturating_sub(board.open_intents())),
                     "开始：只分诊定性并拆 INTENT，不解题。",
                     Some(&stop), Some(&lane_cancels[0]), Some(&board),
                 ) {
@@ -1562,17 +1589,20 @@ fn execute_multi_impl(
                         && !l.starts_with("事实") && !l.starts_with("意图")
                 })
                 .collect();
-            // bootstrap 拆分意图始终入板（与侦察锦标赛三路
-            // 并存，近重复由 add_intent 拦截）：只在无可认领
-            // 时入板会让 12 路只剩锦标赛 3 路、并行塌陷
+            // G4 散行只兜底：bootstrap 的 INTENT 行已在 ingest
+            // 入板（受总账配额门），非协议散行不再全挂 F0
+            // 叠加成第二批意图；仅当无可认领意图时散行/任务
+            // 本身兜底入板（仍受配额门），防并行塌陷
             if reproduce_plan.is_some() {
                 // 检查点意图已按依赖序入板，不再叠加拆解意图
-            } else if bootstrap_failed || parts.is_empty() {
-                if board.claimable() == 0 {
+            } else if board.claimable() == 0 {
+                if bootstrap_failed || parts.is_empty() {
                     board.add_intent(task, vec![0], "bootstrap");
+                } else {
+                    for part in &parts {
+                        board.add_intent(part, vec![0], "bootstrap");
+                    }
                 }
-            } else {
-                for part in &parts { board.add_intent(part, vec![0], "bootstrap"); }
             }
             emit_board("主智能体", &board);
             // 去栅栏：不再「全路 join → 主 reason → 下一轮」
@@ -1637,7 +1667,7 @@ fn execute_multi_impl(
                                 continue; // 没人在跑且无新事实，工人自会收尾
                             }
                             if main_plan_tokens.load(std::sync::atomic::Ordering::SeqCst)
-                                >= main_plan_budget().min(planning_budget) {
+                                >= planning_budget {
                                 emit("主智能体", "周期纠偏", "thinking",
                                     "规划 token 已达预算，本周期跳过纠偏（explore 继续）".to_string());
                                 continue;
@@ -1784,31 +1814,27 @@ fn execute_multi_impl(
                                         // 不因次数到顶丢弃新事实
                                         if replans.load(std::sync::atomic::Ordering::SeqCst)
                                                 >= max_replans.load(std::sync::atomic::Ordering::SeqCst)
-                                            && (board.fact_count() >= facts_baseline
-                                                .load(std::sync::atomic::Ordering::SeqCst) + 3
-                                                // G10 还有未验假设就不停纠偏
-                                                || board.unverified_hypotheses() > 0) {
+                                            && board.fact_count() >= facts_baseline
+                                                .load(std::sync::atomic::Ordering::SeqCst) + 3 {
                                             max_replans.fetch_add(1,
                                                 std::sync::atomic::Ordering::SeqCst);
                                             emit(&agent, "自适应续跑", "thinking",
                                                 "新 fact 持续产出，延长重规划额度继续（无硬停）".to_string());
                                         }
-                                        let want_replan = board.goal().is_none()
-                                            && replans.load(std::sync::atomic::Ordering::SeqCst)
-                                            < max_replans.load(std::sync::atomic::Ordering::SeqCst)
-                                            && (board.fact_count()
-                                                > facts_baseline.load(std::sync::atomic::Ordering::SeqCst)
-                                                || board.unverified_hypotheses() > 0);
+                                        let want_replan = want_replan(
+                                            board.goal().is_none(),
+                                            replans.load(std::sync::atomic::Ordering::SeqCst),
+                                            max_replans.load(std::sync::atomic::Ordering::SeqCst),
+                                            board.fact_count(),
+                                            facts_baseline.load(std::sync::atomic::Ordering::SeqCst));
                                         if !want_replan { break; }
-                                        // reason 规划门控取更严者：并发版
-                                        // main_plan_budget() 与 round4
-                                        // 总预算 20% 上限
+                                        // reason 规划门控：G2 单账
                                         if main_plan_tokens.load(std::sync::atomic::Ordering::SeqCst)
-                                            >= main_plan_budget().min(planning_budget) {
+                                            >= planning_budget {
                                             if !budget_warned.swap(true, std::sync::atomic::Ordering::SeqCst) {
                                                 emit("主智能体", "规划", "thinking", format!(
                                                     "主智能体规划 token 已达预算 {}，停止 reason 重规划，用已有事实汇总",
-                                                    main_plan_budget().min(planning_budget)));
+                                                    planning_budget));
                                             }
                                             break;
                                         }
@@ -1890,7 +1916,7 @@ fn execute_multi_impl(
                                         && board.fact_count()
                                             > facts_baseline.load(std::sync::atomic::Ordering::SeqCst)
                                         && main_plan_tokens.load(std::sync::atomic::Ordering::SeqCst)
-                                            < main_plan_budget().min(planning_budget) {
+                                            < planning_budget {
                                         if let Ok(_guard) = replan_lock.try_lock() {
                                             if replans.load(std::sync::atomic::Ordering::SeqCst)
                                             < max_replans.load(std::sync::atomic::Ordering::SeqCst)
@@ -2493,7 +2519,7 @@ fn execute_multi_impl(
                                 discuss_shown(&t)
                             };
                             if main_plan_tokens.load(std::sync::atomic::Ordering::SeqCst)
-                                >= main_plan_budget() {
+                                >= planning_budget {
                                 emit("主智能体", "商讨纠偏", "thinking",
                                     "规划 token 已达预算，本周期跳过商讨纠偏（商讨继续）".to_string());
                                 continue;
@@ -2909,6 +2935,10 @@ fn guard_final_section(
             issues.push(gap);
         }
     }
+    // G6 接线：终局 flag 过 provenance 门，未过明示未验证候选。
+    let task0 = snap.facts.first().map(|f| f.text.as_str()).unwrap_or("");
+    let (_, downgraded) = crate::verify::gate_final_flags(final_text, task0, &snap.tool_events);
+    for (flag, why) in downgraded { issues.push(format!("flag {flag} 未验证候选勿直接提交：{why}")); }
     let unv = crate::guard::unverified(&snap.hypotheses).len();
     if issues.is_empty() {
         format!("\n【护栏检查】完整性通过（{}档，缺项 {}，未验假设 {}）",
@@ -3226,7 +3256,7 @@ mod tests {
         // （各睡 300ms，总耗时明显小于串行 900ms），主合并。
         let mock = MockCaller::new(|slot, system, user| {
             if system.contains("只规划不解题") {
-                assert!(system.contains("恰好 3 个"), "{system}");
+                assert!(system.contains("至多 3 个") && system.contains("种子黑板编号表"), "{system}");
                 Ok("子任务甲\n子任务乙\n子任务丙".into())
             } else if system.contains("按黑板裁决") {
                 Ok(format!("合并交付[{user}]"))
@@ -3301,7 +3331,7 @@ mod tests {
                 Ok("INTENT[F10]: 用逆变换解 flag".into())
             } else if system.contains("explore/Executor") {
                 if user.contains("用逆变换解 flag") {
-                    Ok("FACT: 远端校验 correct | 证据：提交返回 correct，独立复现一致\nGOAL[F11,F12]: flag{cairn}".into())
+                    Ok("FACT: 远端校验 correct | 证据：提交返回 correct，独立复现一致\nGOAL[F9,F10,F11,F12]: flag{cairn}".into())
                 } else if user.contains("还原变换") {
                     Ok("FACT: 变换是异或 0x3c | 证据：本地往返验证一致".into())
                 } else {
@@ -3869,5 +3899,24 @@ mod tests {
         agents.sort();
         agents.dedup();
         assert_eq!(agents.len(), 2, "简单题只启动双路: {agents:?}");
+    }
+    #[test]
+    fn g1_want_replan_only_new_fact() {
+        // 无新 fact 不重规划（未验假设不再是触发源，判据里
+        // 根本没有假设入参）；有新 fact 才重规划
+        assert!(!want_replan(true, 0, 3, 10, 10));
+        assert!(want_replan(true, 0, 3, 11, 10));
+        assert!(!want_replan(false, 0, 3, 11, 10), "已达成不重规划");
+        assert!(!want_replan(true, 3, 3, 11, 10), "额度用完不重规划");
+    }
+    #[test]
+    fn g2_planning_budget_single_ledger() {
+        // 小总预算不再被 6000 旧账掐死：下限 2 万
+        assert_eq!(planning_budget_for(50_000, None), 20_000);
+        assert_eq!(planning_budget_for(1_500_000, None), 300_000);
+        assert_eq!(planning_budget_for(0, None), 300_000, "不限按默认口径封顶");
+        // env 覆盖进同一本账（不再与 20% 取 min）
+        assert_eq!(planning_budget_for(1_500_000, Some(8_000)), 8_000);
+        assert_eq!(planning_budget_for(1_500_000, Some(0)), 300_000);
     }
 }
