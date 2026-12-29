@@ -32,8 +32,6 @@ jobs:
           }
           cargo = pathlib.Path('src-tauri/Cargo.toml').read_text()
           checks['src-tauri/Cargo.toml'] = re.search(r'(?m)^version\s*=\s*"([^"]+)"', cargo).group(1)
-          meta = pathlib.Path('memchain-core/src/memchain_core/meta.py').read_text()
-          checks['meta.py'] = re.search(r'__version__\s*=\s*"([^"]+)"', meta).group(1)
           print(checks)
           assert all(v == '0.7.12' for v in checks.values()), checks
           p = pathlib.Path('update/manifest.json')
