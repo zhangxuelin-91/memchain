@@ -967,6 +967,12 @@ fn call_inner(
                 .unwrap_or_else(|e| e.into_inner());
             let (delta, next) = board.inbox_delta(agent, *cur);
             *cur = next;
+            if delta.contains("【执行期知识注入") {
+                emit("知识注入", "知识注入", "knowledge-inject",
+                    delta.lines().find(|l| l.contains("执行期知识注入"))
+                        .unwrap_or("执行期知识注入已送达在途路")
+                        .chars().take(200).collect());
+            }
             delta
         };
         let out = caller.call_cancellable_inbox(
@@ -1060,7 +1066,24 @@ pub fn execute_multi_with_events_budget(
     token_budget: u64,
 ) -> Result<MultiOutcome, AgentError> {
     execute_multi_impl(caller, slots, mode, duration_secs, task,
-        on_event, token_budget, correction_interval())
+        on_event, token_budget, correction_interval(), None)
+}
+/// 带执行期知识 feed 版：pivot/新 FACT 时 feed 增量重检+
+/// 验真，注入块经黑板 inbox 送达各在途路下一工具轮
+/// （0.7.5 只发事件未送达的缺口在此接通）。
+#[allow(clippy::too_many_arguments)]
+pub fn execute_multi_with_events_budget_feed(
+    caller: &dyn AgentCaller,
+    slots: &[Option<Slot>],
+    mode: &str,
+    duration_secs: u64,
+    task: &str,
+    on_event: &(dyn Fn(&ProgressEvent) + Sync),
+    token_budget: u64,
+    knowledge_feed: Option<crate::blackboard::KnowledgeFeed>,
+) -> Result<MultiOutcome, AgentError> {
+    execute_multi_impl(caller, slots, mode, duration_secs, task,
+        on_event, token_budget, correction_interval(), knowledge_feed)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1073,6 +1096,7 @@ fn execute_multi_impl(
     on_event: &(dyn Fn(&ProgressEvent) + Sync),
     token_budget: u64,
     correction: Duration,
+    knowledge_feed: Option<crate::blackboard::KnowledgeFeed>,
 ) -> Result<MultiOutcome, AgentError> {
     let started_all = Instant::now();
     // emit 层同文去重（thinking 通知类）：剪枝同句连发在
@@ -1361,6 +1385,9 @@ fn execute_multi_impl(
             // 由其余路 explore，黑板/Hint 不丢、不整轮报错
             // （单路时 explore 再试一次主路，失败才报错）。
             let board = SharedBlackboard::new(task);
+            if let Some(feed) = &knowledge_feed {
+                board.set_knowledge_feed(feed.clone());
+            }
             // 复现模式不 seed preflight 清单/锦标赛：检查点链
             // 已入板，清单与竞速意图只会打散顺序主链
             // G4 意图总账：播种前设配额，清单/方向/bootstrap/
@@ -2467,6 +2494,9 @@ fn execute_multi_impl(
             let extend_lock = std::sync::Mutex::new(());
             let discuss_stalled = std::sync::atomic::AtomicBool::new(false);
             let discuss_board = SharedBlackboard::new(task);
+            if let Some(feed) = &knowledge_feed {
+                discuss_board.set_knowledge_feed(feed.clone());
+            }
             for (i, _) in subs.iter().enumerate() {
                 discuss_board.add_intent(
                     &format!("副智能体 {} 商讨发言：{}", i + 1,
@@ -3390,7 +3420,7 @@ mod tests {
         let out = execute_multi_impl(&mock,
             &slots(&["main / m0", "sub1 / m1"]),
             "execute", 1800, "解题", &|_| {}, 1_500_000,
-            Duration::from_millis(200)).unwrap();
+            Duration::from_millis(200), None).unwrap();
         assert!(out.steps.iter().any(|s| s.phase == "周期纠偏"),
             "应有周期纠偏步: {:?}", out.steps.iter().map(|s| &s.phase).collect::<Vec<_>>());
         let calls = mock.calls.lock().unwrap();

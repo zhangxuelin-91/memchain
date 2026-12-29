@@ -10,6 +10,7 @@ pub mod execute;
 pub mod failover;
 pub mod guard;
 pub mod rate;
+pub mod redteam;
 pub mod setter;
 pub mod solution_gate;
 pub mod stepcheck;
@@ -72,7 +73,7 @@ pub use continuation::{
     DISCUSS_STALL_ROUNDS,
 };
 pub use execute::{
-    execute_multi, execute_multi_with_events, execute_multi_with_events_budget, execute_multi_with_progress, ProgressEvent, split_plan_parts, AgentCaller, AgentError, LANE_CANCELLED, MAX_LANES,
+    execute_multi, execute_multi_with_events, execute_multi_with_events_budget, execute_multi_with_events_budget_feed, execute_multi_with_progress, ProgressEvent, split_plan_parts, AgentCaller, AgentError, LANE_CANCELLED, MAX_LANES,
     DirectoryCaller, ModelCaller, MultiOutcome, StepResult, CONVERGED_MARK, MAX_DISCUSS_ROUNDS,
     MAX_DISCUSS_TRANSCRIPT_CHARS,
 };
@@ -284,4 +285,10 @@ pub use direction::{
 };
 pub use speed::{content_key, plan_schedule, ResultCache, Schedule, Step};
 pub use tools::{builtin_tools, recommend_tools, run_tool, shannon_entropy, tools_by_tag, ToolOutcome, ToolSpec};
-pub use verify::{gate_flags, triple_check_flag, Checklist, ChecklistItem, ItemState, TripleCheck};
+pub use verify::{flag_grounding_sources, flag_provenance, gate_final_flags, triple_check_flag, FlagProvenance, TripleCheck};
+
+pub use redteam::{
+    classify_danger, export_report, parse_scope_entry, redteam_prompt,
+    Authorization, Danger, Evidence, EvidenceChain, Finding, GateVerdict,
+    Phase as RedTeamPhase, RedTeamGate, ScopeEntry, Severity,
+};

@@ -1,9 +1,8 @@
-//! V14 精准：清单状态机 + 三查 + 假 flag 门控。
-//! 创新点：把「模型说完成了」换成「清单逐项有证据才算完成」——
-//! 每项必须经历 待办→已做(附证据)→已复核(第二路确认) 三态，
-//! 跳态/无证据/同源复核一律打回并给具体缺口；结论类产物
-//! （flag/答案/文件）过三查：格式查（形态合法）、来源查
+//! 独立验证者（生成者/评估者分离）：结论类产物
+//! （flag/答案）过三查：格式查（形态合法）、来源查
 //! （不是题面/示例/占位符里抄的）、独立查（第二路证据存在）。
+//! GOAL 早停门与终局门共用本模块 provenance 口径：支撑须绑
+//! 真工具事件，模型自写证据措辞不算验证。
 //! 与 Cairn 差异：Cairn 的 fact 只要被写上黑板就算数；忆链
 //! V14 给每条结论加「证据等级门」——无证据的结论在结构上
 //! 就无法进入完成态，假 flag 在门外被拦而不是提交后才发现。
@@ -11,86 +10,6 @@
 
 use crate::blackboard::ToolEvent;
 use crate::guard::extract_flags;
-
-/// 清单项状态（三态，禁止跳态）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ItemState {
-    Todo,
-    /// 已做，附证据文本（工具输出/文件路径/实测结果）。
-    Done,
-    /// 已复核：第二路独立确认过。
-    Verified,
-}
-
-#[derive(Debug, Clone)]
-pub struct ChecklistItem {
-    pub title: String,
-    pub state: ItemState,
-    pub evidence: String,
-    pub verified_by: String,
-}
-
-/// 任务清单：完成 = 全部 Verified；任何一项停在 Todo/Done
-/// 都给出具体缺口清单（模型照着补，不空泛重试）。
-#[derive(Debug, Clone, Default)]
-pub struct Checklist {
-    pub items: Vec<ChecklistItem>,
-}
-
-impl Checklist {
-    pub fn new(titles: &[&str]) -> Self {
-        Checklist {
-            items: titles.iter().map(|t| ChecklistItem {
-                title: t.to_string(),
-                state: ItemState::Todo,
-                evidence: String::new(),
-                verified_by: String::new(),
-            }).collect(),
-        }
-    }
-
-    /// 标记已做：证据必填（空证据 = 没做，打回）。
-    pub fn mark_done(&mut self, idx: usize, evidence: &str) -> Result<(), String> {
-        let item = self.items.get_mut(idx).ok_or("清单下标越界")?;
-        if evidence.trim().is_empty() {
-            return Err(format!("「{}」无证据不能标已做：附工具输出/实测结果", item.title));
-        }
-        item.state = ItemState::Done;
-        item.evidence = evidence.to_string();
-        Ok(())
-    }
-
-    /// 复核：必须先 Done，且复核者不能是证据本身（同源不算
-    /// 第二路——自己验自己等于没验）。
-    pub fn verify(&mut self, idx: usize, verifier: &str, note: &str) -> Result<(), String> {
-        let item = self.items.get_mut(idx).ok_or("清单下标越界")?;
-        if item.state == ItemState::Todo {
-            return Err(format!("「{}」还没做就复核：先做并附证据", item.title));
-        }
-        if verifier.trim().is_empty() || note.trim().is_empty() {
-            return Err(format!("「{}」复核须写明复核者与复核结论", item.title));
-        }
-        if item.evidence.contains(verifier) && verifier.len() > 3 {
-            return Err(format!("「{}」复核者与证据同源：换一路/工具复核", item.title));
-        }
-        item.state = ItemState::Verified;
-        item.verified_by = verifier.to_string();
-        Ok(())
-    }
-
-    pub fn is_complete(&self) -> bool {
-        !self.items.is_empty() && self.items.iter().all(|i| i.state == ItemState::Verified)
-    }
-
-    /// 缺口清单：具体到每一项缺什么（空 = 真完成）。
-    pub fn gaps(&self) -> Vec<String> {
-        self.items.iter().filter_map(|i| match i.state {
-            ItemState::Todo => Some(format!("未做：{}", i.title)),
-            ItemState::Done => Some(format!("已做未复核：{}（需第二路确认）", i.title)),
-            ItemState::Verified => None,
-        }).collect()
-    }
-}
 
 /// 三查结果：每查独立给结论，任一不过 = 不放行。
 #[derive(Debug, Clone, PartialEq)]
@@ -177,26 +96,6 @@ pub fn triple_check_flag(flag: &str, task_text: &str, second_evidence: Option<&s
     TripleCheck { format_ok, source_ok, independent_ok, issues }
 }
 
-/// 从模型输出提取候选 flag 并逐个过三查，只放行全过的；
-/// 被拦的连同原因返回（控制台可见，不静默吞）。
-pub fn gate_flags(
-    output: &str,
-    task_text: &str,
-    second_evidence: Option<&str>,
-) -> (Vec<String>, Vec<(String, Vec<String>)>) {
-    let mut passed = Vec::new();
-    let mut blocked = Vec::new();
-    for flag in extract_flags(output) {
-        let check = triple_check_flag(&flag, task_text, second_evidence);
-        if check.passed() {
-            passed.push(flag);
-        } else {
-            blocked.push((flag, check.issues));
-        }
-    }
-    (passed, blocked)
-}
-
 /// flag 来源等级（G6，审计 P0#8 工具事件洗白假 flag）：
 /// 旧 goal_tool_gate 三个洞——flag_hit 不查 is_error、任意
 /// 历史 verified 事件放行任意 flag（跨事件拼凑）、
@@ -252,6 +151,20 @@ pub fn flag_provenance(flag: &str, events: &[ToolEvent]) -> FlagProvenance {
     }
 }
 
+/// flag 接地来源：逐字出现在哪些路的未出错真工具输出里
+/// （GOAL 来源查/独立查共用）。空 = 纯模型自述，未接地；
+/// 含写 GOAL 者本人之外的路 = 独立验证者已见同一 flag。
+pub fn flag_grounding_sources(flag: &str, events: &[ToolEvent]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for e in events {
+        if !e.is_error && e.flags.iter().any(|f| f == flag)
+            && !out.contains(&e.source) {
+            out.push(e.source.clone());
+        }
+    }
+    out
+}
+
 /// 终局门控（G6，审计 P0#10 终局不设门）：终局文本里的
 /// flag 逐个过格式/来源三查 + 同事件 provenance，未过者
 /// 就地改写标注「未验证候选，勿直接提交」（不删内容、
@@ -304,40 +217,6 @@ pub fn gate_final_flags(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn checklist_three_states_no_skip() {
-        let mut c = Checklist::new(&["侦察", "求解", "复核交付"]);
-        assert!(!c.is_complete());
-        assert_eq!(c.gaps().len(), 3);
-        assert!(c.mark_done(0, "").is_err(), "无证据打回");
-        assert!(c.verify(0, "工具", "ok").is_err(), "没做不能复核");
-        c.mark_done(0, "recon 输出: 3 个文件").unwrap();
-        assert!(c.gaps()[0].contains("未做") || c.gaps().iter().any(|g| g.contains("已做未复核")));
-        c.verify(0, "second-lane", "独立重跑一致").unwrap();
-        c.mark_done(1, "solver 输出结果 X").unwrap();
-        c.verify(1, "checker", "校验通过").unwrap();
-        c.mark_done(2, "交付文件已生成").unwrap();
-        c.verify(2, "human-review", "已确认").unwrap();
-        assert!(c.is_complete());
-        assert!(c.gaps().is_empty());
-    }
-
-    /// 同题对照：基线「提取到 flag 就报」会放行 3 个假 flag；
-    /// V14 三查只放行真 flag（有第二路证据的那个）。
-    #[test]
-    fn fake_flags_blocked_real_passes() {
-        let task = "题目示例格式 flag{example_123}，请解出真 flag";
-        let output = "我猜 flag{example_123}，或者 flag{xxxxxx}，最终 flag{r3al_s0lved_9f2}";
-        // 基线：extract_flags 全放行
-        let baseline = extract_flags(output);
-        assert_eq!(baseline.len(), 3);
-        let evidence = "checker 回显: flag{r3al_s0lved_9f2} correct";
-        let (passed, blocked) = gate_flags(output, task, Some(evidence));
-        assert_eq!(passed, vec!["flag{r3al_s0lved_9f2}".to_string()]);
-        assert_eq!(blocked.len(), 2);
-        assert!(blocked.iter().all(|(_, why)| !why.is_empty()));
-    }
 
     fn ev(name: &str, flags: &[&str], verified: bool, is_error: bool, summary: &str) -> ToolEvent {
         ToolEvent {
@@ -395,11 +274,26 @@ mod tests {
     }
 
     #[test]
+    fn grounding_sources_exclude_error_events() {
+        let flag = "flag{r3al_9f2}";
+        let mut bad = ev("run_command", &[flag], false, true, "err flag{r3al_9f2}");
+        bad.source = "路2".into();
+        let events = vec![bad,
+            ev("http_request", &[flag], false, false, "resp flag{r3al_9f2} ok")];
+        // 出错事件不算接地；同 flag 只记未出错来源
+        assert_eq!(flag_grounding_sources(flag, &events), vec!["路1".to_string()]);
+        assert!(flag_grounding_sources("flag{nope_1}", &events).is_empty());
+    }
+
+    #[test]
     fn no_second_evidence_no_pass() {
         let check = triple_check_flag("flag{abc12345}", "任务", None);
         assert!(!check.passed());
         assert!(!check.independent_ok);
         let check2 = triple_check_flag("flag{abc12345}", "任务", Some("工具输出 flag{abc12345}"));
         assert!(check2.passed());
+        // 占位/题面示例形态格式查/来源查拦截（原 gate_flags 覆盖迁移）
+        assert!(!triple_check_flag("flag{xxxxxx}", "任务", Some("flag{xxxxxx}")).format_ok);
+        assert!(!triple_check_flag("flag{example_123}", "示例 flag{example_123}", Some("flag{example_123}")).source_ok);
     }
 }

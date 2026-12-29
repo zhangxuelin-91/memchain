@@ -6014,7 +6014,7 @@ pub(crate) fn handle_multi_send(req: &Json, emit: &mut (dyn FnMut(Json) + Send))
     // 弥补单模型（DeepSeek 等）领域行话与验证习惯的短板。
     // [0.7.5-B K2] 知识会话随多智能体全程：首注记标题，中途
     // pivot/新 FACT 重检只注入新增（事件回调段）
-    let (spec_prefix, knowledge_block, knowledge_session, knowledge_first_titles) = {
+    let (spec_prefix, knowledge_block, knowledge_session, knowledge_first_titles, knowledge_feed_on) = {
         let mut domains: Vec<String> = match b.get("domains") {
             Some(Json::Arr(items)) => items
                 .iter()
@@ -6061,7 +6061,11 @@ pub(crate) fn handle_multi_send(req: &Json, emit: &mut (dyn FnMut(Json) + Send))
         let _ = refs;
         // WP 在场时知识注入关：只留检查点主链，不加干扰项
         let knowledge = if reproduce_multi { String::new() } else { knowledge };
-        (role_prefix, knowledge, std::sync::Mutex::new(session), first_titles)
+        // 执行期 feed 开关：复现模式/无领域不送（不打散 WP 主链）
+        let feed_on = !reproduce_multi && !domains.is_empty();
+        (role_prefix, knowledge,
+            std::sync::Arc::new(std::sync::Mutex::new(session)),
+            first_titles, feed_on)
     };
     let mode = {
         let m = pick_str_or_empty(req, &b, "mode");
@@ -6269,11 +6273,44 @@ pub(crate) fn handle_multi_send(req: &Json, emit: &mut (dyn FnMut(Json) + Send))
             Some(v) => (js_number(v).clamp(0.0, 20_000_000.0)) as u64,
             None => 1_500_000,
         };
-        // [0.7.5-B K2/M2] 中途重检游标与末帧黑板（收尾蒸馏死路）
-        let recheck_state = std::sync::Mutex::new((0usize, 0usize, 0usize));
+        // 末帧黑板（收尾蒸馏死路）
         let last_board: std::sync::Mutex<Option<memchain_agent::Blackboard>> =
             std::sync::Mutex::new(None);
-        let run_result = memchain_agent::execute_multi_with_events_budget(
+        // 执行期知识 feed：黑板 pivot/新 FACT 时增量重检，
+        // 验真过滤后经 inbox 送达在途路下一轮（不再只发事件）；
+        // 全程至多 3 轮、每轮至多 2 条，防灌水。
+        let knowledge_feed: Option<memchain_agent::blackboard::KnowledgeFeed> =
+            if knowledge_feed_on {
+                let session = knowledge_session.clone();
+                let state = std::sync::Arc::new(
+                    std::sync::Mutex::new((0usize, 0usize, 0usize)));
+                Some(std::sync::Arc::new(move |board: &memchain_agent::Blackboard| {
+                    let delta = {
+                        let mut st = state.lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        let d = if st.2 < 3 {
+                            memchain_agent::top2::knowledge_recheck_delta(
+                                board, st.0, st.1)
+                        } else { None };
+                        let (fc, ec) =
+                            memchain_agent::top2::recheck_cursor(board);
+                        st.0 = fc;
+                        st.1 = ec;
+                        if d.is_some() { st.2 += 1; }
+                        d
+                    }?;
+                    let report = session.lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .inject_delta(&delta.query, 1600, 2)?;
+                    let (block, _dropped) =
+                        memchain_agent::top2::gate_midrun_knowledge(
+                            board, &report.block);
+                    block.map(|b| format!(
+                        "{b}\n（重检触发：{}，新增条目：{}）",
+                        delta.reason, report.titles.join("、")))
+                }))
+            } else { None };
+        let run_result = memchain_agent::execute_multi_with_events_budget_feed(
             &caller,
             &slots,
             &mode,
@@ -6309,48 +6346,17 @@ pub(crate) fn handle_multi_send(req: &Json, emit: &mut (dyn FnMut(Json) + Send))
                         ("toolMs".into(), Json::Num(ev.tool_ms.to_string())),
                         ("modelMs".into(), Json::Num(ev.model_ms.to_string())),
                     ]));
-                    // [0.7.5-B K2] 中途重检：board 快照出现 pivot
-                    // （新淘汰）/新 FACT 时按增量重检，只注入新增
-                    // 条目并发 knowledge-inject 事件（在途路活体
-                    // 送达待 execute 通道，事件带条目与正文可观测）
+                    // 中途重检已改走 knowledge_feed 真送达在途路，
+                    // 此处只留末帧黑板供收尾蒸馏
                     if let Some(board) = &ev.board {
                         if let Ok(mut slot) = last_board.lock() {
                             *slot = Some(board.clone());
-                        }
-                        let delta = {
-                            let mut st = recheck_state.lock()
-                                .unwrap_or_else(|e| e.into_inner());
-                            let d = if st.2 < 3 {
-                                memchain_agent::top2::knowledge_recheck_delta(
-                                    board, st.0, st.1)
-                            } else { None };
-                            let (fc, ec) = memchain_agent::top2::recheck_cursor(board);
-                            st.0 = fc;
-                            st.1 = ec;
-                            if d.is_some() { st.2 += 1; }
-                            d
-                        };
-                        if let Some(delta) = delta {
-                            let report = knowledge_session.lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .inject_delta(&delta.query, 1600, 2);
-                            if let Some(report) = report {
-                                f(Json::Obj(vec![
-                                    ("event".into(), s("progress")),
-                                    ("kind".into(), s("knowledge-inject")),
-                                    ("phase".into(), s("知识注入")),
-                                    ("text".into(), s(format!(
-                                        "【knowledge-inject round={}】{}，新增注入 {} 条：{}\n{}",
-                                        report.round, delta.reason,
-                                        report.titles.len(),
-                                        report.titles.join("、"), report.block))),
-                                ]));
-                            }
                         }
                     }
                 }
             },
             token_budget,
+            knowledge_feed,
         );
         // [0.7.5-B M2] 死路落库：淘汰意图/证实死路蒸馏进待确认
         // 队列入记错本（带条件/证据/置信/过期，高置信全局避开

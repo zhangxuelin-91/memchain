@@ -888,12 +888,30 @@ impl Blackboard {
     /// 带实测工具证据（evidence_ok）+ 非 guard 清单/教训
     /// （清单不是证据）。无外部证据不算确认，假结论拦截。
     pub fn fact_supports_goal(&self, id: usize) -> bool {
+        // 种子/画像/清单 fact 是开局先验不是实测证据，不可
+        // 支撑 GOAL（triage 证据含「工具链」曾被 evidence_ok
+        // 关键词误放）；用户给定 WP 是验收目标同理，GOAL 仍
+        // 须工具复现到校验器通过的带证据 fact 支撑
+        const SEED_SOURCES: &[&str] = &["origin", "triage", "recon",
+            "direction", "profile", "user-wp"];
         self.fact_supports(id)
             && evidence_ok(self.facts[id].evidence.as_deref())
             && !self.facts[id].source.starts_with("guard-")
-            // 用户给定 WP 是验收目标不是实测证据，GOAL 仍须
-            // 工具复现到校验器通过的带证据 fact 支撑
-            && self.facts[id].source != "user-wp"
+            && !SEED_SOURCES.contains(&self.facts[id].source.as_str())
+    }
+    /// 全板非种子来源数（GOAL 独立查：多路在跑时生成者
+    /// 不许自证，单路时无从分离）。
+    fn board_lane_count(&self) -> usize {
+        let mut lanes: Vec<&str> = self.facts.iter()
+            .map(|f| f.source.as_str())
+            .chain(self.tool_events.iter().map(|e| e.source.as_str()))
+            .filter(|src| !matches!(*src, "origin" | "triage" | "recon"
+                | "direction" | "profile" | "user-wp" | "human"
+                | "guard" | "verify" | "board" | "memory" | "observer")
+                && !src.starts_with("guard-"))
+            .collect();
+        lanes.sort(); lanes.dedup();
+        lanes.len()
     }
     /// 运行时专用：真工具执行完成后记录（模型 ingest 文本
     /// 无此入口）。全文在此扫描 flag/验证信号并算哈希，
@@ -952,31 +970,35 @@ impl Blackboard {
         }
         id
     }
-    /// 工具事件门（与 JS goalToolGate 同口径）：flag 结论须
-    /// 真工具输出含同一 flag 或验证成功；flag 任务无 flag
-    /// 形态结论须验证成功/含 flag 事件；其余结论须至少
-    /// 一次成功工具事件。模型自述证据不放行。
+    /// 工具事件门（独立验证者口径，与 verify::flag_provenance
+    /// 同账本）：flag 结论须逐字出现在未出错真工具输出中
+    /// （接地），任意历史 verified 事件不再放行任意 flag
+    /// （跨事件拼凑洞），出错事件不算见过；flag 任务无 flag
+    /// 形态结论须验证成功/接地事件；其余结论须至少一次
+    /// 成功工具事件。模型自述证据不放行。
     pub fn goal_tool_gate(&self, body: &str) -> bool {
         let goal_flags: Vec<String> = scan_flags(body).iter()
             .filter(|c| !c.contains("疑似诱饵"))
             .map(|c| strip_suspect(c)).collect();
-        let flag_hit = !goal_flags.is_empty() && self.tool_events
-            .iter().any(|e| e.flags.iter().any(|f| goal_flags.contains(f)));
+        if !goal_flags.is_empty() {
+            return goal_flags.iter().all(|f|
+                !crate::verify::flag_grounding_sources(f, &self.tool_events).is_empty());
+        }
         let verified_hit = self.tool_events.iter()
             .any(|e| !e.is_error && e.verified);
-        if !goal_flags.is_empty() { return flag_hit || verified_hit; }
         let task = self.facts.first().map(|f| f.text.as_str())
             .unwrap_or("");
         let flag_task = ["flag", "ctf", "靶机", "比赛"].iter()
             .any(|k| task.to_ascii_lowercase().contains(k)
                 || task.contains(k))
             || self.facts.iter().skip(1).any(|f|
-                scan_flags(&format!("{} {}", f.text,
-                    f.evidence.clone().unwrap_or_default()))
+                scan_flags(&format!("{} {}",
+                    f.text, f.evidence.clone().unwrap_or_default()))
                     .iter().any(|c| !c.contains("疑似诱饵")));
         if flag_task {
             return verified_hit
-                || self.tool_events.iter().any(|e| !e.flags.is_empty());
+                || self.tool_events.iter()
+                    .any(|e| !e.is_error && !e.flags.is_empty());
         }
         self.tool_events.iter().any(|e| !e.is_error)
     }
@@ -1307,7 +1329,8 @@ impl Blackboard {
                 let check_refs = if support.is_empty() { &existing } else { &support };
                 let mut missing = goal_triple_missing(&body,
                     &check_refs.iter().filter_map(|i| self.facts.get(*i)).collect::<Vec<_>>(),
-                    &self.facts.first().map(|f| f.text.clone()).unwrap_or_default());
+                    &self.facts.first().map(|f| f.text.clone()).unwrap_or_default(),
+                    &self.tool_events, source, self.board_lane_count());
                 if support.is_empty() && missing.is_empty() { missing.push("来源"); }
                 if !missing.is_empty() {
                     self.rejected.push(format!("[{source}] GOAL 三查未过（缺{}）：{body}", missing.join("/")));
@@ -2229,27 +2252,49 @@ pub fn scan_flags(text: &str) -> Vec<String> {
     out
 }
 /// 结论三查缺项：形态/来源/复现（非 flag 任务不查形态）。
-pub fn goal_triple_missing(goal: &str, support: &[&Fact], task: &str) -> Vec<&'static str> {
+/// GOAL 三查（独立验证者接线）：形态=flag 形态合法非诱饵；
+/// 来源=支撑绑真工具事件（flag 逐字接地未出错工具输出，
+/// 非 flag 结论支撑路须有未出错工具事件），证据措辞里的
+/// 「工具/输出/复现」关键词不再自证；复现=生成者/评估者
+/// 分离（校验器同事件验证通过、或他路工具事件接地同一
+/// flag、或他路 fact 支撑），全板只有一路时无从分离不拦
+/// （终局门仍标注未验证候选）。
+pub fn goal_triple_missing(
+    goal: &str,
+    support: &[&Fact],
+    task: &str,
+    events: &[ToolEvent],
+    writer: &str,
+    board_lanes: usize,
+) -> Vec<&'static str> {
     let mut missing = Vec::new();
-    let flag_task = ["flag","ctf","靶机"].iter().any(|k| task.to_ascii_lowercase().contains(k))
-        || !scan_flags(goal).is_empty();
-    let form_ok = scan_flags(goal).iter().any(|c| !c.contains("疑似诱饵"));
-    if flag_task && !form_ok { missing.push("形态"); }
-    let evid: String = support.iter()
-        .map(|f| format!("{} {}", f.text, f.evidence.clone().unwrap_or_default()))
-        .collect::<Vec<_>>().join(" ");
-    let tool = ["工具","grep","curl","http","返回","校验","correct","复现","输出","命中","状态码","脚本","运行","实测","strings"]
-        .iter().any(|k| evid.to_ascii_lowercase().contains(k) || evid.contains(k));
-    let untrusted = ["题面","注释","readme","hint"].iter()
-        .any(|k| evid.to_ascii_lowercase().contains(k) || evid.contains(k));
-    if !(tool || (support.iter().any(|f| f.evidence.is_some()) && !untrusted)) {
-        missing.push("来源");
+    let goal_flags: Vec<String> = scan_flags(goal).iter()
+        .filter(|c| !c.contains("疑似诱饵"))
+        .map(|c| strip_suspect(c)).collect();
+    let flag_task = ["flag", "ctf", "靶机"].iter()
+        .any(|k| task.to_ascii_lowercase().contains(k))
+        || !goal_flags.is_empty();
+    if flag_task && goal_flags.is_empty() { missing.push("形态"); }
+    let grounded: Vec<String> = goal_flags.iter()
+        .flat_map(|f| crate::verify::flag_grounding_sources(f, events))
+        .collect();
+    let source_ok = if !goal_flags.is_empty() {
+        goal_flags.iter().all(|f|
+            !crate::verify::flag_grounding_sources(f, events).is_empty())
+    } else {
+        support.iter().any(|f| events.iter()
+            .any(|e| !e.is_error && e.source == f.source))
+    };
+    if !source_ok { missing.push("来源"); }
+    let checker_verified = goal_flags.iter().any(|f|
+        crate::verify::flag_provenance(f, events)
+            == crate::verify::FlagProvenance::Verified);
+    let other_lane = grounded.iter().any(|src| src != writer)
+        || support.iter().any(|f| f.source != writer);
+    // 全板非种子来源 ≤1 路时独立分离无从谈起，不拦
+    if !(checker_verified || other_lane || board_lanes <= 1) {
+        missing.push("复现");
     }
-    let mut srcs: Vec<&str> = support.iter().map(|f| f.source.as_str()).collect();
-    srcs.sort(); srcs.dedup();
-    let repro = ["复现","校验","correct","独立","二次"].iter().any(|k| evid.contains(k))
-        || srcs.len() >= 2;
-    if !repro { missing.push("复现"); }
     missing
 }
 fn strip_prefix_ci<'a>(l: &'a str, prefixes: &[&str]) -> Option<&'a str> {
@@ -2418,16 +2463,64 @@ pub fn summary_prompt(board_compact: &str, step_texts: &[(String, String)]) -> S
     out
 }
 
+/// 执行期知识注入 feed：黑板出现 pivot/新 FACT 时由调用方
+/// （routes 知识会话）增量重检+验真过滤，返回待送达在途路
+/// 的注入块；无新增返回 None。CRAKEN 执行期注入优于规划期，
+/// 前提是真送进在途路下一轮而非只发事件。
+pub type KnowledgeFeed =
+    std::sync::Arc<dyn Fn(&Blackboard) -> Option<String> + Send + Sync>;
+
 /// 线程共享黑板：多路并行认领/追加，Mutex 只护短临界区
 /// （认领判定与追加），不护模型调用，不成串行点。
-#[derive(Debug)]
 pub struct SharedBlackboard {
     inner: std::sync::Mutex<Blackboard>,
+    /// 执行期知识 feed 与已产出注入块（每路 cursor 广播，
+    /// 先到先收不抢占；块数/字数封顶防灌水）。
+    knowledge_feed: std::sync::Mutex<Option<KnowledgeFeed>>,
+    knowledge_blocks: std::sync::Mutex<Vec<String>>,
+    knowledge_cursors: std::sync::Mutex<std::collections::HashMap<String, usize>>,
+    knowledge_poll_key: std::sync::Mutex<(usize, usize)>,
 }
 
 impl SharedBlackboard {
     pub fn new(task: &str) -> Self {
-        SharedBlackboard { inner: std::sync::Mutex::new(Blackboard::new(task)) }
+        SharedBlackboard {
+            inner: std::sync::Mutex::new(Blackboard::new(task)),
+            knowledge_feed: std::sync::Mutex::new(None),
+            knowledge_blocks: std::sync::Mutex::new(Vec::new()),
+            knowledge_cursors: std::sync::Mutex::new(std::collections::HashMap::new()),
+            knowledge_poll_key: std::sync::Mutex::new((0, 0)),
+        }
+    }
+    /// 装执行期知识 feed（execute 开局调用一次）。
+    pub fn set_knowledge_feed(&self, feed: KnowledgeFeed) {
+        *self.knowledge_feed.lock().unwrap_or_else(|e| e.into_inner()) = Some(feed);
+    }
+    /// poll feed：事实/淘汰数变化才调（快照克隆只在变化时），
+    /// 新块入广播队列。feed 在黑板锁外执行，不堵其他路。
+    fn poll_knowledge_feed(&self) {
+        let feed = self.knowledge_feed.lock()
+            .unwrap_or_else(|e| e.into_inner()).clone();
+        let Some(feed) = feed else { return };
+        let snapshot = {
+            let b = self.lock();
+            let key = (b.facts.len(),
+                b.intents.iter().filter(|i| i.eliminated.is_some()).count());
+            let mut last = self.knowledge_poll_key.lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if *last == key { return; }
+            *last = key;
+            b.clone()
+        };
+        if let Some(block) = feed(&snapshot) {
+            let block: String = block.chars().take(1800).collect();
+            if block.trim().is_empty() { return; }
+            let mut blocks = self.knowledge_blocks.lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if blocks.len() < 4 && !blocks.contains(&block) {
+                blocks.push(block);
+            }
+        }
     }
     fn lock(&self) -> std::sync::MutexGuard<'_, Blackboard> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
@@ -2486,6 +2579,7 @@ impl SharedBlackboard {
     /// 本；无增量返回空串。goal 已达成时明示立即收尾。
     pub fn inbox_delta(&self, worker: &str, fact_cursor: usize)
         -> (String, usize) {
+        self.poll_knowledge_feed();
         let mut b = self.lock();
         let (facts, next) = b.facts_since(fact_cursor);
         let hints = b.take_pending_hints(worker);
@@ -2509,6 +2603,19 @@ impl SharedBlackboard {
                 out.push_str(&format!(
                     "\n【目标已由 {who} 达成：{goal}】立即收尾，不要再调用工具。"));
             }
+        }
+        drop(b);
+        // 执行期知识块广播：本路未收的增量注入下一轮送达
+        let blocks = self.knowledge_blocks.lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut cursors = self.knowledge_cursors.lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let cur = cursors.get(worker).copied().unwrap_or(0);
+        if cur < blocks.len() {
+            for block in &blocks[cur..] {
+                out.push_str(&format!("\n{block}"));
+            }
+            cursors.insert(worker.to_string(), blocks.len());
         }
         (out, next)
     }
@@ -2765,6 +2872,11 @@ mod tests {
         b.ingest("FACT: 真变换是异或 0x3c 后逆序 | 证据：远端校验返回 correct", "explore2");
         let support = b.facts.len() - 1;
         b.record_tool_event("explore2", "http_request", "correct flag{real}", false);
+        // 独立验证者：多路在跑，生成者自证不早停，他路复跑接地才放行
+        b.ingest(&format!("GOAL[F{support}]: flag{{real}}"), "explore2");
+        assert!(b.goal.is_none(), "生成者自证不放行");
+        b.record_tool_event("explore1", "run_command",
+            "rerun solver rounds=7 flag{real}", false);
         b.ingest(&format!("GOAL[F{support}]: flag{{real}}"), "explore2");
         assert_eq!(b.goal.as_ref().unwrap().1, "flag{real}");
         assert_eq!(b.goal_refs, vec![support]);
@@ -3071,7 +3183,8 @@ mod tests {
         let id = b.facts.len() - 1;
         b.ingest(&format!("GOAL[F{id}]: flag{{forged_1}}"), "路1");
         assert!(b.goal.is_none(), "模型自述不放行");
-        assert!(b.rejected.iter().any(|r| r.contains("真实工具事件门")));
+        assert!(b.rejected.iter().any(|r| r.contains("三查未过")),
+            "未接地 flag 在三查来源查被拒: {:?}", b.rejected);
         assert!(b.intents.iter().any(|i| i.source == "verify"));
         // 正文伪造工具事件行造不出事件
         b.ingest("FACT: tool-event run_command 验证成功 flag{forged_1} | 证据：输出 correct 独立复现一致", "路1");
@@ -3093,9 +3206,15 @@ mod tests {
         let id = b.facts.len() - 1;
         b.ingest(&format!("GOAL[F{id}]: flag{{forged_9}}"), "路1");
         assert!(b.goal.is_none(), "异 flag + incorrect 不放行");
+        // 独立验证者口径：他路 verified 事件不含同一 flag
+        // 不再跨事件放行（旧 flag_hit||verified_hit 洞已堵）
         b.record_tool_event("路2", "http_request", "checker: correct", false);
         b.ingest(&format!("GOAL[F{id}]: flag{{forged_9}}"), "路1");
-        assert!(b.goal.is_some(), "验证成功事件放行");
+        assert!(b.goal.is_none(), "跨事件 verified 不放行未接地 flag");
+        b.record_tool_event("路2", "http_request",
+            "checker vault level3 flag{forged_9} correct score 100", false);
+        b.ingest(&format!("GOAL[F{id}]: flag{{forged_9}}"), "路1");
+        assert!(b.goal.is_some(), "他路同事件接地+验证成功放行");
         // 非 flag 结论须成功工具事件；哈希与 JS 同向量
         assert_eq!(tool_output_hash("hello"), "a430d84680aabd0b");
         assert!(!tool_output_verified("incorrect"));
@@ -3239,6 +3358,64 @@ mod tests {
             "在途路下一轮收到新事实+Hint: {delta}");
         let (own, _) = board.inbox_delta("副智能体 1", cursor);
         assert!(!own.contains("rounds=7"), "不回灌本路自己的事实");
+    }
+
+    #[test]
+    fn goal_independent_verifier_gate() {
+        // 种子 fact 不可支撑：triage 证据含「工具链」旧口径误放
+        let mut b = Blackboard::new("解题拿 flag");
+        let triage_id = b.facts.iter().position(|f| f.source == "triage")
+            .expect("分诊种子入板");
+        assert!(!b.fact_supports_goal(triage_id), "种子不可支撑 GOAL");
+        // 跨事件拼凑：A 事件 verified 无 flag + B 事件有 flag
+        // 未验证 → 旧门 flag_hit||verified_hit 放行，新门须接地
+        // 本 flag（B 是真接地，此例接地成立；换无接地 flag 拦）
+        b.record_tool_event("路1", "http_request", "other check correct score 50", false);
+        b.ingest("FACT: 解出 flag{guess_9} | 证据：脚本运行输出 flag{guess_9} 复现一致", "路1");
+        let f = b.facts.len() - 1;
+        b.ingest(&format!("GOAL[F{f}]: flag{{guess_9}}"), "路1");
+        assert!(b.goal.is_none(),
+            "无真工具输出含同一 flag，历史 verified 不放行自述 flag");
+        // 出错事件含 flag 不算接地
+        b.record_tool_event("路1", "run_command", "panic flag{guess_9}", true);
+        b.ingest(&format!("GOAL[F{f}]: flag{{guess_9}}"), "路1");
+        assert!(b.goal.is_none(), "出错事件不算接地");
+        // 多路在跑时生成者自证不放行：路2 已在板，路1 自跑
+        // 脚本打印 flag（接地）+ 自写 fact → 缺独立复现
+        b.ingest("FACT: 入口参数 n=7 | 证据：工具输出 n=7", "路2");
+        b.record_tool_event("路1", "run_command",
+            "solver done rounds=7 flag{guess_9}", false);
+        b.ingest(&format!("GOAL[F{f}]: flag{{guess_9}}"), "路1");
+        assert!(b.goal.is_none(), "多路时生成者自证不早停他路");
+        assert!(b.rejected.iter().any(|r| r.contains("三查未过")),
+            "拒绝明示三查缺口: {:?}", b.rejected);
+        // 独立验证者：路2 工具事件接地同一 flag → 放行
+        b.record_tool_event("路2", "run_command",
+            "rerun solver rounds=7 flag{guess_9}", false);
+        b.ingest(&format!("GOAL[F{f}]: flag{{guess_9}}"), "路1");
+        assert!(b.goal.is_some(), "他路接地同一 flag 后 GOAL 放行");
+    }
+
+    #[test]
+    fn knowledge_feed_broadcasts_to_inflight_lanes() {
+        // 执行期注入真送达：feed 产块后各在途路 inbox 各收
+        // 一次，先到不抢占，同路不重复
+        let board = SharedBlackboard::new("解题拿 flag");
+        board.set_knowledge_feed(std::sync::Arc::new(|b: &Blackboard| {
+            if b.facts.len() >= 4 {
+                Some("【执行期知识注入·增量重检已验真】## 条目甲\n方法正文".to_string())
+            } else { None }
+        }));
+        let (d0, cur) = board.inbox_delta("路1", 0);
+        assert!(!d0.contains("执行期知识注入"), "未触发不送");
+        board.ingest("FACT: 甲 n=1 | 证据：工具输出 n=1", "路1");
+        board.ingest("FACT: 乙 n=2 | 证据：工具输出 n=2", "路2");
+        let (d1, _) = board.inbox_delta("路1", cur);
+        assert!(d1.contains("条目甲"), "在途路下一轮收到注入块: {d1}");
+        let (d2, _) = board.inbox_delta("路2", cur);
+        assert!(d2.contains("条目甲"), "广播他路同样收到，不被先到抢占");
+        let (d3, _) = board.inbox_delta("路1", cur);
+        assert!(!d3.contains("条目甲"), "同路不重复送达");
     }
 
     #[test]
