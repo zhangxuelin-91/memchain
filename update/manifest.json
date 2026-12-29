@@ -4,8 +4,8 @@
   "sha256": "39ef7b1616d4ad06ab9186616c01cf36ed3278e25b49a5f23c41a1023174fcbc",
   "notes": "0.7.12：停止假早停根治（run_command摘要/cat读旧文档命令语义分级永不早停、core二进制真版本同版可证、未突破自动续跑探索上限2轮、播报限长180字工具启动不外显）；含core改动须装≥0.7.12安装包，installer沿用0.7.11待回填",
   "installer": {
-    "version": "0.7.11",
-    "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.7.11/MemChain_0.7.11_x64-setup.exe",
-    "sha256": "85760efe512e830eda6c965f167a984d5fba0398dc03fb715c4da8cd08988244"
+    "version": "0.7.12",
+    "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.7.12/MemChain_0.7.12_x64-setup.exe",
+    "sha256": "a5f3cfd245f54085b30f93d2a355b8a4c7b66de120a5e18d73bc574ff14fdfe2"
   }
 }
