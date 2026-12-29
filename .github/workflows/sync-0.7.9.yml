@@ -1,0 +1,52 @@
+name: sync-0.7.9
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+      - name: Download and verify package
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          gh release download sync-0.7.9-tmp --pattern 'memchain-repo-0.7.9.zip' --dir /tmp/pkg
+          mkdir -p /tmp/incoming
+          unzip -q /tmp/pkg/memchain-repo-0.7.9.zip -d /tmp/incoming
+          test -d /tmp/incoming/memchain
+          find /tmp/incoming -maxdepth 2 | sort | head -100
+          python3 - <<'PY'
+          import json, pathlib, sys
+          root = pathlib.Path('/tmp/incoming/memchain')
+          checks = {
+              'package.json': json.loads((root/'package.json').read_text(encoding='utf-8-sig'))['version'],
+              'src-tauri/tauri.conf.json': json.loads((root/'src-tauri/tauri.conf.json').read_text(encoding='utf-8-sig'))['version'],
+              'update/manifest.json': json.loads((root/'update/manifest.json').read_text(encoding='utf-8-sig'))['version'],
+          }
+          print(checks)
+          if set(checks.values()) != {'0.7.9'}:
+              sys.exit('Version check failed: expected all 0.7.9')
+          PY
+      - name: Sync to repository root preserving workflows
+        run: |
+          set -euo pipefail
+          rsync -a --delete --exclude '.git/' --exclude '.github/' /tmp/incoming/memchain/ ./
+          test -f .github/workflows/build-windows.yml
+          test ! -e memchain
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -A
+          git status --short
+          git diff --cached --stat
+          if git diff --cached --quiet; then
+            echo 'No changes to sync'
+            exit 1
+          fi
+          git commit -m 'chore: sync memchain 0.7.9'
+          git push origin HEAD:main
