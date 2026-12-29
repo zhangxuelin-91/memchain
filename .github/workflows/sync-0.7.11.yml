@@ -1,0 +1,68 @@
+name: Sync 0.7.11 package
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+      - name: Download, verify and sync package
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" != ""
+          python3 - <<'PY'
+          import json
+          m=json.load(open('update/manifest.json'))
+          assert m['version']=='0.7.10', m['version']
+          assert m['installer']['version']=='0.7.10', m['installer']
+          print('remote before sync:', m['version'], m['installer'])
+          PY
+          gh release download sync-0.7.11-tmp --pattern 'memchain-repo-0.7.11.zip' --dir /tmp/pkg
+          ls -lh /tmp/pkg/memchain-repo-0.7.11.zip
+          sha256sum /tmp/pkg/memchain-repo-0.7.11.zip
+          rm -rf /tmp/unzip && mkdir -p /tmp/unzip
+          unzip -q /tmp/pkg/memchain-repo-0.7.11.zip -d /tmp/unzip
+          test -d /tmp/unzip/memchain
+          python3 - <<'PY'
+          import json
+          m=json.load(open('/tmp/unzip/memchain/update/manifest.json'))
+          p=json.load(open('/tmp/unzip/memchain/package.json'))
+          print('package manifest:', m['version'], 'package.json:', p.get('version'))
+          assert m['version']=='0.7.11', m['version']
+          assert p.get('version')=='0.7.11', p.get('version')
+          PY
+          rsync -a --delete --exclude='.git/' --exclude='.github/workflows/' /tmp/unzip/memchain/ ./
+          rm -f .github/workflows/sync-0.7.11.yml
+          ls -la .github/workflows/
+          python3 - <<'PY'
+          import json
+          path='update/manifest.json'
+          m=json.load(open(path))
+          assert m['version']=='0.7.11', m['version']
+          m['installer']={
+            'version':'0.7.10',
+            'url':'https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.7.10/MemChain_0.7.10_x64-setup.exe',
+            'sha256':'1bba1a5f025696c9e3544d8c53d919647ffa1459b60908abbdd9d64e105cecfa',
+          }
+          with open(path,'w',encoding='utf-8') as f:
+              json.dump(m,f,ensure_ascii=False,indent=2)
+              f.write('\n')
+          print(json.dumps(m,ensure_ascii=False,indent=2))
+          PY
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -A
+          git status --short
+          git commit -m 'release: sync MemChain 0.7.11 package'
+          git push origin HEAD:main
+          git tag -a v0.7.11 -m 'MemChain v0.7.11'
+          git push origin v0.7.11
+          echo "SYNCED_COMMIT=$(git rev-parse HEAD)"
