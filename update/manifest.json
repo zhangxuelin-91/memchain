@@ -2,10 +2,10 @@
   "version": "0.7.14",
   "packageUrl": "package-0.7.14.json",
   "sha256": "2ba969962d08521e68b3b3736eb90fc28ffbd236a8976b2063003bc6ae469e3d",
-  "notes": "0.7.14：停止恢复阶梯（停止只认用户停止/真验证/预算耗尽，未突破永不终局自动续跑换阶梯：换表征→换工具入口→换分解→对立路→假设清账+旧文档隔离；单聊未真验证拦回续跑；旧文档读取不洗白验证；终局带core/code版本）；含core改动须装≥0.7.14安装包，installer沿用上一版待回填（推送时保留远端已回填installer勿降级） installer沿用0.7.12 待CI backfill。",
+  "notes": "0.7.14：停止恢复阶梯（停止只认用户停止/真验证/预算耗尽，未突破永不终局自动续跑换阶梯：换表征→换工具入口→换分解→对立路→假设清账+旧文档隔离；单聊未真验证拦回续跑；旧文档读取不洗白验证；终局带core/code版本）；含core改动须装≥0.7.14安装包，installer 0.7.14 CI已回填。",
   "installer": {
-    "version": "0.7.12",
-    "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.7.12/MemChain_0.7.12_x64-setup.exe",
-    "sha256": "a5f3cfd245f54085b30f93d2a355b8a4c7b66de120a5e18d73bc574ff14fdfe2"
+    "version": "0.7.14",
+    "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.7.14/MemChain_0.7.14_x64-setup.exe",
+    "sha256": "6c92a593dfd6255151df797869f0e34c2e41f8bf8a5d59aa5eaf1acde78a76a6"
   }
 }
