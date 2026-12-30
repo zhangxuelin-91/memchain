@@ -4,8 +4,8 @@
   "sha256": "f78c5283b87c82bd9b48f803fc4c243b6baa54e9216c46cf6b05698c942c6c4d",
   "notes": "0.7.18：BEST内核整套（记忆黑板验证续聊调度自知版本同源）+FlagForge减法（系统提示≤4000字/路/轮Skill入帽日志system_chars、黑板渲染有界Top30、工具环总上界240批量探针只读真并行、GOAL绑checker）+前端三槽位想完自动折叠；含core改动须装≥0.7.18安装包，installer沿用0.7.16待回填（推送时以远端已回填版为准勿降级）",
   "installer": {
-    "version": "0.7.17",
-    "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.7.17/MemChain_0.7.17_x64-setup.exe",
-    "sha256": "0071c82dac292a73704d53e7e53731410b97a73adb438391ae36a444909fc5bd"
+    "version": "0.7.18",
+    "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.7.18/MemChain_0.7.18_x64-setup.exe",
+    "sha256": "b7ab84e6c42364121a235b4ff00ed4d7ef0d887b08130ef0077b7d0eea35dd95"
   }
 }
