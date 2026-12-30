@@ -21,14 +21,13 @@ jobs:
           echo 'old installer:'; jq -c .installer /tmp/old-manifest.json
           mkdir -p /tmp/pkg
           unzip -q memchain-repo-0.7.21.zip -d /tmp/pkg
-          SRC=/tmp/pkg
-          if [ ! -f "$SRC/package.json" ]; then
-            FOUND=$(find /tmp/pkg -mindepth 2 -maxdepth 4 -name package.json | head -n 1)
-            test -n "$FOUND"
-            SRC=$(dirname "$FOUND")
-          fi
+          FOUND=$(find /tmp/pkg -path '*/update/manifest.json' | head -n 1)
+          test -n "$FOUND"
+          SRC=$(dirname "$(dirname "$FOUND")")
           echo "SRC=$SRC"
           ls -la "$SRC" | head -n 50
+          test -f "$SRC/app/package.json"
+          test -f "$SRC/src-tauri/tauri.conf.json"
           rsync -a --delete --exclude '.git/' --exclude '.github/workflows/' --exclude 'memchain-repo-0.7.21.zip' "$SRC"/ ./
           rm -f memchain-repo-0.7.21.zip .github/workflows/sync-0.7.21.yml
           ls -la .github/workflows/
@@ -43,7 +42,7 @@ jobs:
           m['version']=V
           m['installer']=old['installer']
           mp.write_text(json.dumps(m, ensure_ascii=False, indent=2)+'\n')
-          for p in ['package.json','src-tauri/tauri.conf.json']:
+          for p in ['app/package.json','src-tauri/tauri.conf.json']:
               d=json.loads(pathlib.Path(p).read_text())
               print(p, d.get('version'))
               d['version']=V
