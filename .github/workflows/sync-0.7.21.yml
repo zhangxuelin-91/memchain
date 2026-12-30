@@ -1,0 +1,77 @@
+name: sync-0.7.21
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+  actions: write
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Sync package to main and tag
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if git ls-remote --exit-code --tags origin refs/tags/v0.7.21 >/dev/null 2>&1; then echo 'tag v0.7.21 already exists'; exit 1; fi
+          cp update/manifest.json /tmp/old-manifest.json
+          echo 'old installer:'; jq -c .installer /tmp/old-manifest.json
+          mkdir -p /tmp/pkg
+          unzip -q memchain-repo-0.7.21.zip -d /tmp/pkg
+          SRC=/tmp/pkg
+          if [ ! -f "$SRC/package.json" ]; then
+            FOUND=$(find /tmp/pkg -mindepth 2 -maxdepth 4 -name package.json | head -n 1)
+            test -n "$FOUND"
+            SRC=$(dirname "$FOUND")
+          fi
+          echo "SRC=$SRC"
+          ls -la "$SRC" | head -n 50
+          rsync -a --delete --exclude '.git/' --exclude '.github/workflows/' --exclude 'memchain-repo-0.7.21.zip' "$SRC"/ ./
+          rm -f memchain-repo-0.7.21.zip .github/workflows/sync-0.7.21.yml
+          ls -la .github/workflows/
+          python3 - <<'PY'
+          import json, re, pathlib
+          V='0.7.21'
+          old=json.load(open('/tmp/old-manifest.json'))
+          assert old['installer']['sha256']=='6e2e4cc389d038c54fe013402cf81b88afb04be636785d78a73946faa9b33380', old['installer']
+          mp=pathlib.Path('update/manifest.json')
+          m=json.loads(mp.read_text())
+          print('zip manifest version/installer:', m.get('version'), m.get('installer'))
+          m['version']=V
+          m['installer']=old['installer']
+          mp.write_text(json.dumps(m, ensure_ascii=False, indent=2)+'\n')
+          for p in ['package.json','src-tauri/tauri.conf.json']:
+              d=json.loads(pathlib.Path(p).read_text())
+              print(p, d.get('version'))
+              d['version']=V
+              pathlib.Path(p).write_text(json.dumps(d, ensure_ascii=False, indent=2)+'\n')
+          cp=pathlib.Path('src-tauri/Cargo.toml')
+          if cp.exists():
+              t=cp.read_text()
+              print('cargo version line:', re.search(r'(?m)^version\s*=.*$', t).group(0))
+              t=re.sub(r'(?m)^version\s*=\s*"[^"]+"', f'version = "{V}"', t, count=1)
+              cp.write_text(t)
+          np=pathlib.Path('update/notes.md')
+          notes=np.read_text() if np.exists() else ''
+          first=notes.splitlines()[0] if notes.splitlines() else ''
+          print('notes first line:', first)
+          if not first.startswith(V):
+              block=(m.get('notes') or V).strip()
+              if not block.startswith(V): block=V+' '+block
+              np.write_text(block+'\n\n'+notes)
+          print('manifest now:', mp.read_text())
+          PY
+          git status --short | head -n 200
+          git diff --stat | tail -n 20
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -A
+          git commit -m 'release: 0.7.21'
+          git tag -a v0.7.21 -m 'MemChain 0.7.21'
+          git push origin HEAD:main
+          git push origin v0.7.21
+          gh workflow run build-windows.yml --ref v0.7.21 -f version=0.7.21
+          echo SYNC_DONE $(git rev-parse HEAD)
