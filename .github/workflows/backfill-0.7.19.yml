@@ -1,0 +1,49 @@
+name: backfill-0.7.19
+on: workflow_dispatch
+permissions:
+  contents: write
+jobs:
+  backfill:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - name: Backfill manifest installer 0.7.19
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/rel
+          gh release download v0.7.19 --pattern 'MemChain_0.7.19_x64-setup.exe.sha256' --dir /tmp/rel --clobber
+          cat /tmp/rel/MemChain_0.7.19_x64-setup.exe.sha256
+          SHA=$(awk '{print $1}' /tmp/rel/MemChain_0.7.19_x64-setup.exe.sha256)
+          echo "SHA=$SHA"
+          test "$SHA" = "4b298bf103000a85223c1979f4606869857fdb59d7707f1c8f968cd5af391a48"
+          SIZE=$(gh api repos/zhangxuelin-91/memchain/releases/tags/v0.7.19 --jq '.assets[] | select(.name=="MemChain_0.7.19_x64-setup.exe") | .size')
+          echo "SIZE=$SIZE"
+          test "$SIZE" -gt 30000000
+          python3 - "$SHA" <<'PY'
+          import json,sys
+          sha=sys.argv[1]
+          p='update/manifest.json'
+          d=json.load(open(p))
+          assert d['version']=='0.7.19', d['version']
+          d['installer']={
+            'fileName':'MemChain_0.7.19_x64-setup.exe',
+            'url':'https://gh-proxy.org/https://github.com/zhangxuelin-91/memchain/releases/download/v0.7.19/MemChain_0.7.19_x64-setup.exe',
+            'sha256':sha
+          }
+          json.dump(d, open(p,'w'), ensure_ascii=False, indent=2)
+          open(p,'a').write('\n')
+          PY
+          rm -f .github/workflows/backfill-0.7.19.yml
+          cat update/manifest.json
+          ls .github/workflows/
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -A
+          git status --short
+          git diff --cached
+          git commit -m 'release: backfill manifest installer 0.7.19'
+          git push origin main
