@@ -130,7 +130,12 @@ export function commandIsSelfAuthored(args = '', written = new Set()) {
 export function commandClass(name = '', args = '',
   written = new Set(), trusted = new Set()) {
   if (!isExecutionTool(name)) return 'other';
-  if (name === 'http_request') return 'server';
+  if (name === 'http_request') {
+    const a = String(args).toLowerCase();
+    const priv = /localhost|127\.0\.0\.1|0\.0\.0\.0|192\.168\.|10\.\d+\.|172\.(1[6-9]|2\d|3[01])\./.test(a);
+    const submit = /"post"|post\s|"put"|method=post/.test(a);
+    return (!priv && submit) ? 'server' : 'other';
+  }
   if (!['run_command', 'shell', 'exec'].includes(name)) return 'other';
   if (!String(args).trim()) return 'unknown';
   if (commandIsStaticRead(args)) return 'static';
@@ -142,13 +147,19 @@ export function commandClass(name = '', args = '',
     || ((base === 'npm' || base === 'go' || base === 'make') && toks[1] === 'test')
     || ((base === 'python' || base === 'python3') && toks[1] === '-m'
       && ['pytest', 'unittest'].includes(toks[2]));
-  if (testEntry) return toks.slice(1)
-    .some(t => written.has(normalizePathKey(t))) ? 'self' : 'test';
+  if (testEntry) {
+    const implicit = [...written].some(w => { const b = w.split('/').pop();
+      return b.startsWith('test_') || b.endsWith('_test.py')
+        || b.includes('.test.') || b.includes('.spec.')
+        || ['package.json','makefile','cargo.toml','conftest.py','pytest.ini','go.mod'].includes(b); });
+    return (implicit || toks.slice(1)
+      .some(t => written.has(normalizePathKey(t)))) ? 'self' : 'test';
+  }
   const script = scriptToken(args);
   if (script) {
     const key = normalizePathKey(script);
     const baseKey = key.split('/').pop();
-    if (!written.has(key) && (trusted.has(key) || trusted.has(baseKey)))
+    if (!written.has(key) && trusted.has(key)) // basename 碰撞不算受信
       return 'original';
   }
   return 'other';
@@ -307,7 +318,7 @@ export function makeSuperBoard(task, onChange = null, opts = {}) {
       .map(c => c.value);
     // 同事件接地：任意历史 verified 不放行任意 flag（跨事件拼凑洞）
     if (goalFlags.length) return goalFlags.every(f =>
-      toolEvents.some(e => !e.isError && e.groundsFlag && e.flags.includes(f)));
+      toolEvents.some(e => !e.isError && e.groundsFlag && e.verified && e.flags.includes(f)));
     const flagTask = /flag|ctf|靶机|比赛/i.test(task)
       || facts.some(f => f.id !== 0 && scanFlags(`${f.text} ${f.evidence || ''}`)
         .some(c => !c.suspect));
@@ -645,8 +656,7 @@ export function makeSuperBoard(task, onChange = null, opts = {}) {
       for (const p of writtenPathsOf(name, args)) writtenPaths.add(p);
       const cls = commandClass(name, args, writtenPaths, trustedPaths);
       const oldFrame = !String(args ?? '').trim();
-      const groundsFlag = !isError && (classGrounds(cls)
-        || (oldFrame && !!verified && isExecutionTool(name)));
+      const groundsFlag = !isError && !oldFrame && classGrounds(cls);
       const ev = {
         id: toolEvents.length, source: String(source),
         name: String(name || 'tool').slice(0, 80),

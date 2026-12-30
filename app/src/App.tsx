@@ -552,7 +552,7 @@ export default function App() {
     const onMentionFile = (e: Event) => {
       const rel = (e as CustomEvent<string>).detail;
       if (!rel) return;
-      setInsertRequest({ text: `@文件：${rel} `, nonce: Date.now() });
+      setInsertRequest({ text: `@文件：「${rel}」 `, nonce: Date.now() + Math.random() });
       s.showNotice(`已把 @文件：${rel} 放进输入框，发送时展开文件内容`);
     };
     addEventListener('memchain:mention-file', onMentionFile);
@@ -1892,7 +1892,7 @@ export default function App() {
           />
           <DeliverableStrip
             onMention={(rel) => {
-              setInsertRequest({ text: `@文件：${rel} `, nonce: Date.now() });
+              setInsertRequest({ text: `@文件：「${rel}」 `, nonce: Date.now() + Math.random() });
               s.showNotice(`已把 @文件：${rel} 放进输入框，发送时展开文件内容`);
             }}
           />
@@ -2025,7 +2025,7 @@ export default function App() {
           onSelectNode={s.selectNode}
           onSemanticEdit={s.semanticEdit}
           onMentionFile={(rel) => {
-            setInsertRequest({ text: `@文件：${rel} `, nonce: Date.now() });
+            setInsertRequest({ text: `@文件：「${rel}」 `, nonce: Date.now() + Math.random() });
             s.showNotice(`已把 @文件：${rel} 放进输入框，发送时展开文件内容`);
           }}
           favorites={favorites}

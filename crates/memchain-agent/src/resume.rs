@@ -57,6 +57,27 @@ pub fn is_continuation_task(task: &str) -> bool {
         .iter().any(|k| t.contains(k))
 }
 
+/// 任务指纹比对硬拦（0.7.20 串题）：快照指纹须与会话
+/// 最近一条实质用户任务（非短续聊句）指纹一致才可继承。
+/// 快照无指纹（旧版）/指纹不一致一律拒绝继承——宁可从
+/// 黑板重建，不可把他题已证事实/死路/STEP 串进本轮。
+/// 无实质任务记录时（首轮即续聊句）同样拒绝：无从证明同题。
+pub fn resume_fingerprint_allowed(
+    snap: &ResumeSnapshot,
+    latest_substantive_task: Option<&str>,
+) -> bool {
+    if snap.fingerprint.trim().is_empty() {
+        return false;
+    }
+    match latest_substantive_task {
+        Some(task) if !task.trim().is_empty()
+            && !is_continuation_task(task) => {
+            crate::blackboard::task_fingerprint(task) == snap.fingerprint
+        }
+        _ => false,
+    }
+}
+
 /// 参数规范化：去路径前缀（只留文件名）、临时目录段
 /// （_i39_work/tmp 等）、脚本名里的数字后缀、长十六进制、
 /// 空白差异。换个脚本名再做同一件事 → 同键。
@@ -554,5 +575,21 @@ mod tests {
         assert!(fresh.intents.iter().any(|i| !i.done
             && i.eliminated.is_none()
             && i.text.contains("换表征")));
+    }
+
+    #[test]
+    fn fingerprint_mismatch_blocks_cross_topic_resume() {
+        let board = Blackboard::new("ELFStudy 逆向 chall.elf 拿 flag");
+        let snap = ResumeSnapshot::from_board(&board, "", 0, TriedLedger::new());
+        assert!(resume_fingerprint_allowed(&snap,
+            Some("ELFStudy 逆向 chall.elf 拿 flag")), "同题放行");
+        assert!(!resume_fingerprint_allowed(&snap,
+            Some("EBBTIDE crypto 题附件 ebb.zip")), "串题硬拦");
+        assert!(!resume_fingerprint_allowed(&snap, Some("继续")),
+            "只有续聊句无从证明同题");
+        assert!(!resume_fingerprint_allowed(&snap, None));
+        let mut old = snap.clone(); old.fingerprint.clear();
+        assert!(!resume_fingerprint_allowed(&old,
+            Some("ELFStudy 逆向 chall.elf 拿 flag")), "旧快照无指纹拒绝");
     }
 }

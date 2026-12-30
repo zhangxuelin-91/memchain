@@ -999,11 +999,19 @@ export const useAppStore = create<AppState>()((set, get) => {
         }
       }
     }
-    // @文件：路径（无空格，Composer 从工作区文件列表插入相对路径）
-    const fileRefs = [...text.matchAll(/@文件：([^\s@]+)/g)].map((m) => m[1]);
-    const ws = st.health?.workspace ?? '';
+    // @文件：「路径」引号包裹防空格截断（0.7.20）；兼容旧无引号
+    const fileRefs = [...text.matchAll(/@文件：(?:「([^」]+)」|([^\s@]+))/g)]
+      .map((m) => m[1] ?? m[2]);
+    const ws = st.sessions.find((x) => x.id === activeSid)?.workPath
+      || st.health?.workspace || '';
     for (const rel of [...new Set(fileRefs)]) {
       const abs = /^([a-zA-Z]:[\\/]|\/)/.test(rel) ? rel : `${ws}/${rel}`;
+      // 二进制不假展开：给模型路径用工具读，不报读取失败块
+      if (/\.(docx|xlsx|pptx|pdf|zip|7z|rar|apk|exe|dll|png|jpe?g|gif|webp|mp4|mp3)$/i.test(rel)) {
+        blocks.push({ title: `文件 ${rel}`,
+          content: `（二进制文件，路径 ${abs}，请用工具读取/解压，不要假装已展开正文）` });
+        continue;
+      }
       try {
         const f = await api.readFile(abs);
         blocks.push({
@@ -1397,6 +1405,26 @@ export const useAppStore = create<AppState>()((set, get) => {
         || (!st.activeId && st.busyIds.includes('__new__'))) {
         showNotice('这个对话上一条还在生成，等它回完再发；其他对话可正常发送。');
         return Promise.resolve(false);
+      }
+      // 自知直答（0.7.20 P0）：纯身份问不依赖模型/在线，
+      // 无模型/离线/多智能体未选主模型都先答身份不报错误
+      const pureIdentity = text.length <= 60 && !attachments.length
+        && /你是谁|什么模型|哪个模型|什么内核|什么架构|谁制作|什么智能体|哪个智能体/.test(text)
+        && !/顺便|帮我|分析|改|写|解/.test(text);
+      const noModel = !(st.multi.enabled ? st.multi.slots[0] : st.modelId);
+      if (pureIdentity && (st.conn !== 'online' || noModel)) {
+        const ver = st.health?.coreVersion || st.health?.version || '未知（本地服务未连接）';
+        const answer = `我是忆链 MemChain（记忆的忆、链接的链），由 BEST 制作，运行 BEST 内核 ${ver}。`
+          + '架构：TAG+RAG+SLC 分层记忆、黑板多智能体、局域网协同、第三方模型导入不内置模型，Tauri+Rust+React。'
+          + '当前还没配置/选中模型：到设置 → 模型添加提供商，再在输入框下方选一个模型。';
+        if (st.activeId) {
+          patchLocal(st.activeId, (s2) => ({ ...s2, messages: [...s2.messages,
+            { role: 'user', text, created: Date.now() },
+            { role: 'assistant', text: answer, meta: 'BEST 内核自知', created: Date.now() }] }));
+        } else {
+          showNotice(answer);
+        }
+        return Promise.resolve(true);
       }
       if (st.conn !== 'online') {
         if (text && attachments.length === 0) {

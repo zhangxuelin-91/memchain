@@ -157,7 +157,7 @@ const dataDir = resolve(dunce(process.env.MEMCHAIN_DATA_DIR) || join(here, '..',
 const dbPath = join(dataDir, 'memchain.db');
 const credPath = join(dataDir, 'credentials.json');
 const port = +(process.env.MEMCHAIN_PORT || 17890);
-const VERSION = '0.7.19';
+const VERSION = '0.7.20';
 // 内核命名同源：BEST内核，版本以 core health 的
 // kernelVersion/coreVersion 为准（sidecar VERSION 是
 // 代码版本，两者同显、不同版 coreMismatch 明示）

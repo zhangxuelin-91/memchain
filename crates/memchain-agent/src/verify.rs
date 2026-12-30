@@ -234,7 +234,7 @@ mod tests {
             verified,
             is_error,
             summary: summary.into(),
-            args_summary: String::new(),
+            args_summary: "post submit".into(),
             grounds_flag: name == "http_request",
             created_ms: 0,
         }

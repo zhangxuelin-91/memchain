@@ -39,13 +39,14 @@ ok(b.facts.length === before && b.stats.dupFactBlocked >= 1, 'near dup fact bloc
 // 续跑短句走快照、不拼阶段报告整轮重开
 const server = readFileSync(new URL('../sidecar/server.mjs', import.meta.url), 'utf8');
 ok(server.includes("task: '继续'") && !server.includes('finalText.slice(0, 6000)'), 'resume short task');
-// 版本六处一致
-for (const [f, needle] of [['package.json', '"version": "0.7.19"'],
-  ['app/package.json', '"version": "0.7.19"'],
-  ['src-tauri/tauri.conf.json', '"version": "0.7.19"'],
-  ['src-tauri/Cargo.toml', 'version = "0.7.19"'],
-  ['memchain-core/Cargo.toml', 'version = "0.7.19"'],
-  ['sidecar/server.mjs', "const VERSION = '0.7.19';"]]) {
+// 版本六处一致（单源读根 package.json，防契约腐烂）
+const VERSION = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
+for (const [f, needle] of [['package.json', `"version": "${VERSION}"`],
+  ['app/package.json', `"version": "${VERSION}"`],
+  ['src-tauri/tauri.conf.json', `"version": "${VERSION}"`],
+  ['src-tauri/Cargo.toml', `version = "${VERSION}"`],
+  ['memchain-core/Cargo.toml', `version = "${VERSION}"`],
+  ['sidecar/server.mjs', `const VERSION = '${VERSION}';`]]) {
   ok(readFileSync(new URL(`../${f}`, import.meta.url), 'utf8').includes(needle), `version ${f}`);
 }
 console.log(`kernel-bypass-0719 ${n}/${n} PASS`);

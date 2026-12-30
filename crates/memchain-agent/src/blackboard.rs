@@ -616,6 +616,21 @@ pub fn written_paths_of(name: &str, args: &str) -> Vec<String> {
             if !r.is_empty() { out.push(r.to_string()); }
         }
     }
+    // cp/mv/install 目标、curl/wget -o 目标入 written（洗白通道）
+    let prog = toks.first().map(|t| t.rsplit(['/', '\\']).next()
+        .unwrap_or(t).to_ascii_lowercase()).unwrap_or_default();
+    if ["cp", "mv", "install", "copy", "move"].contains(&prog.as_str()) {
+        if let Some(last) = toks.iter().rev()
+            .find(|t| !t.starts_with('-')) { out.push(last.clone()); }
+    }
+    for (i, t) in toks.iter().enumerate() {
+        if ["-o", "--output", "-O"].contains(&t.as_str()) {
+            if let Some(n) = toks.get(i + 1) { out.push(n.clone()); }
+        }
+    }
+    if name == "extract_archive" {
+        if let Some(t) = toks.first() { out.push(t.clone()); }
+    }
     out.iter().map(|p| normalize_path_key(p))
         .filter(|p| !p.is_empty()).collect()
 }
@@ -685,7 +700,22 @@ pub fn command_class_with_source(name: &str, args: &str,
     trusted: &std::collections::BTreeSet<String>) -> CommandClass {
     if !is_execution_tool(name) { return CommandClass::Other; }
     // 真服务端工具（运行时 http_request，非 shell 子串）
-    if name == "http_request" { return CommandClass::ServerSubmit; }
+    if name == "http_request" {
+        // 服务端裁决须真提交（0.7.20）：localhost/私网自控、
+        // GET 静态页只算候选；公网 POST/PUT 提交才接地
+        let a = args.to_ascii_lowercase();
+        let private = ["localhost", "127.0.0.1", "0.0.0.0", "[::1]",
+            "192.168.", "10.0.", "10.1.", "172.16.", "172.17.",
+            "172.18.", "172.19.", "172.20.", "172.21.", "172.22.",
+            "172.23.", "172.24.", "172.25.", "172.26.", "172.27.",
+            "172.28.", "172.29.", "172.30.", "172.31."]
+            .iter().any(|k| a.contains(k));
+        let submit = a.contains("\"post\"") || a.contains("post ")
+            || a.contains("\"put\"") || a.contains("method=post");
+        return if !private && submit {
+            CommandClass::ServerSubmit
+        } else { CommandClass::Other };
+    }
     if name != "run_command" && name != "shell" && name != "exec" {
         return CommandClass::Other;
     }
@@ -712,7 +742,17 @@ pub fn command_class_with_source(name: &str, args: &str,
             && toks.get(2).map(|t| t.as_str())
                 .map_or(false, |t| ["pytest", "unittest"].contains(&t)));
     if test_entry {
-        let self_written_target = toks.iter().skip(1)
+        // 隐式收集洗白（0.7.20）：本轮写过任一测试/配置/
+        // manifest，框架可能收集自写测试，整入口降自写
+        let implicit_self = written.iter().any(|w| {
+            let b = w.rsplit('/').next().unwrap_or(w);
+            b.starts_with("test_") || b.ends_with("_test.py")
+                || b.contains(".test.") || b.contains(".spec.")
+                || ["package.json", "makefile", "cargo.toml",
+                    "conftest.py", "pytest.ini", "go.mod"]
+                    .contains(&b)
+        });
+        let self_written_target = implicit_self || toks.iter().skip(1)
             .any(|t| written.contains(&normalize_path_key(t)));
         return if self_written_target {
             CommandClass::SelfAuthored
@@ -722,8 +762,8 @@ pub fn command_class_with_source(name: &str, args: &str,
     if let Some(script) = script_token(args) {
         let key = normalize_path_key(&script);
         let base_key = key.rsplit('/').next().unwrap_or(&key).to_string();
-        if !written.contains(&key)
-            && (trusted.contains(&key) || trusted.contains(&base_key)) {
+        let _ = &base_key; // basename 碰撞不算受信（0.7.20）
+        if !written.contains(&key) && trusted.contains(&key) {
             return CommandClass::OriginalProgram;
         }
     }
@@ -742,8 +782,8 @@ pub fn event_grounds_flag(e: &ToolEvent) -> bool {
         || output_unfinished_veto(&e.summary) {
         return false;
     }
-    if e.grounds_flag { return true; }
-    e.args_summary.trim().is_empty() && e.verified
+    // 空 args 旧帧永不接地（0.7.20）：上游 verified 可伪造
+    e.grounds_flag && !e.args_summary.trim().is_empty()
 }
 fn strip_suspect(v: &str) -> String {
     v.strip_suffix("（疑似诱饵）").unwrap_or(v).to_string()
@@ -984,6 +1024,11 @@ impl Blackboard {
     /// 入板，唯一下一步作首个活意图，goal 非 null 钉 objective，
     /// 已对证 STEP 跨轮保留。续聊不重新清点入口、不重读已证。
     pub fn restore_resume(&mut self, snap: &crate::resume::ResumeSnapshot) {
+        // 指纹继承原题：续聊句本身指纹不得覆盖快照指纹，
+        // 否则下一轮快照指纹变「继续」串题比对失效
+        if !snap.fingerprint.trim().is_empty() {
+            self.fingerprint = snap.fingerprint.clone();
+        }
         if !snap.goal.trim().is_empty() {
             self.objective = snap.goal.clone();
         }
@@ -1442,8 +1487,10 @@ impl Blackboard {
             .filter(|c| !c.contains("疑似诱饵"))
             .map(|c| strip_suspect(c)).collect();
         if !goal_flags.is_empty() {
+            // 接地≠验证（0.7.20）：须同事件判定通过+非薄回显
             return goal_flags.iter().all(|f|
-                !crate::verify::flag_grounding_sources(f, &self.tool_events).is_empty());
+                crate::verify::flag_provenance(f, &self.tool_events)
+                    == crate::verify::FlagProvenance::Verified);
         }
         let verified_hit = self.tool_events.iter()
             .any(|e| !e.is_error && e.verified);
@@ -2955,7 +3002,9 @@ pub fn goal_triple_missing(
     let other_lane = grounded.iter().any(|src| src != writer)
         || support.iter().any(|f| f.source != writer);
     // 全板非种子来源 ≤1 路时独立分离无从谈起，不拦
-    if !(checker_verified || other_lane || board_lanes <= 1) {
+    let _ = (other_lane, board_lanes);
+    // 复现须真验证裁决（0.7.20）：他路见过/单路不豁免
+    if !goal_flags.is_empty() && !checker_verified {
         missing.push("复现");
     }
     missing
@@ -3553,7 +3602,7 @@ mod tests {
         assert!(b.goal.is_none(), "无证据假 fact 不支撑 GOAL");
         b.ingest("FACT: flag{decoy} | 证据：题面注释写着\nGOAL[F5]: flag{decoy}", "路2");
         assert!(b.goal.is_none(), "题面注释假 flag 不支撑 GOAL");
-        b.record_tool_event("路2", "http_request", "flag{real} correct", false);
+        b.record_tool_event_with_args("路2", "http_request", "{\"url\":\"https://ctf.example/submit\",\"method\":\"POST\"}", "checker rounds=7 flag{real} correct", false);
         b.ingest("FACT: flag{real} | 证据：curl 提交返回 flag{real}，独立复现一致\nGOAL[F6]: flag{real}", "路2");
         assert!(b.goal.is_some());
         b.ingest("REFUTE F6: 复现失败", "路3");
@@ -3610,13 +3659,13 @@ mod tests {
         assert!(b.goal.is_none(), "只引 origin 题面不算支撑");
         b.ingest("FACT: 真变换是异或 0x3c 后逆序 | 证据：远端校验返回 correct", "explore2");
         let support = b.facts.len() - 1;
-        b.record_tool_event("explore2", "http_request", "correct flag{real}", false);
+        b.record_tool_event_with_args("explore2", "http_request", "{\"url\":\"https://ctf.example/submit\",\"method\":\"POST\"}", "correct flag{real}", false);
         // 独立验证者：多路在跑，生成者自证不早停，他路复跑接地才放行
         b.ingest(&format!("GOAL[F{support}]: flag{{real}}"), "explore2");
         assert!(b.goal.is_none(), "生成者自证不放行");
         b.trusted_paths.insert("checker".into());
         b.record_tool_event_with_args("explore1", "run_command",
-            "./checker flag{real}", "checker rounds=7 flag{real}", false);
+            "./checker flag{real}", "checker rounds=7 flag{real} correct", false);
         b.ingest(&format!("GOAL[F{support}]: flag{{real}}"), "explore2");
         assert_eq!(b.goal.as_ref().unwrap().1, "flag{real}");
         assert_eq!(b.goal_refs, vec![support]);
@@ -3851,7 +3900,7 @@ mod tests {
         assert!(board.goal().is_none());
         board.trust_path("checker");
         board.record_tool_event_with_args("路1", "run_command",
-            "./checker flag{demo}", "flag{demo}", false);
+            "./checker flag{demo}", "checker rounds=7 flag{demo} correct", false);
         board.ingest("GOAL[F1]: flag{demo}", "路1");
         board.ingest("GOAL[F1]: flag{later}", "路2");
         assert_eq!(board.goal().unwrap().1, "flag{demo}");
@@ -3996,7 +4045,9 @@ mod tests {
             ("run_command", "python checker.py flag{x}", false), // 无来源不认名字
             ("run_command", "./校验器 flag{x}", false),
             ("run_command", "curl https://x/submit -d a=1", false), // curl 自控回显
-            ("http_request", "", true),
+            ("http_request", "", false),
+            ("http_request", "{\"url\":\"https://ctf.example/submit\",\"method\":\"POST\"}", true),
+            ("http_request", "{\"url\":\"http://127.0.0.1:8899/\",\"method\":\"POST\"}", false),
             ("run_command", "cargo test --lib", true),
             ("run_command", "python -m pytest -q", true),
             ("run_command", "./chall", false), // 无附件来源不认
@@ -4046,9 +4097,14 @@ mod tests {
         b.record_tool_event_with_args("路1", "run_command",
             "pytest test_guess.py -q", "flag{guess_1} passed", false);
         assert!(!b.tool_events[1].grounds_flag);
+        // 写过 test_guess 后 cargo test 隐式收集亦降自写
         b.record_tool_event_with_args("路1", "run_command",
             "cargo test --lib", "flag{real_2} test result: ok", false);
-        assert!(b.tool_events[2].grounds_flag);
+        assert!(!b.tool_events[2].grounds_flag, "隐式收集洗白拦截");
+        let mut b = Blackboard::new("ctf 拿 flag");
+        b.record_tool_event_with_args("路1", "run_command",
+            "cargo test --lib", "flag{real_2} test result: ok", false);
+        assert!(b.tool_events[0].grounds_flag, "既有测试套件接地");
     }
     #[test]
     fn shared_wrappers_and_step_gate_hint_wired() {
@@ -4093,7 +4149,7 @@ mod tests {
         assert!(b.goal.is_none(), "自写脚本 print 只候选");
         assert!(!event_grounds_flag(&b.tool_events[0]));
         // checker 输出含同一 flag（长输出中段）接地放行不误杀
-        let long = format!("{} flag{{real_9}} {}", "x".repeat(2000), "y".repeat(500));
+        let long = format!("{} flag{{real_9}} correct rounds=7 {}", "x".repeat(2000), "y".repeat(500));
         b.trusted_paths.insert("checker.py".into());
         b.record_tool_event_with_args("路1", "run_command",
             "python checker.py flag{real_9}", &long, false);
@@ -4108,18 +4164,17 @@ mod tests {
         // 工具含异 flag / incorrect 不放行；验证成功放行
         let mut b = Blackboard::new("ctf 拿 flag");
         b.record_tool_event("路1", "read_file", "flag{other_3}", false);
-        b.record_tool_event("路1", "http_request", "incorrect", false);
+        b.record_tool_event_with_args("路1", "http_request", "{\"url\":\"https://ctf.example/submit\",\"method\":\"POST\"}", "incorrect", false);
         b.ingest("FACT: x | 证据：脚本运行输出 correct 独立复现一致", "路1");
         let id = b.facts.len() - 1;
         b.ingest(&format!("GOAL[F{id}]: flag{{forged_9}}"), "路1");
         assert!(b.goal.is_none(), "异 flag + incorrect 不放行");
         // 独立验证者口径：他路 verified 事件不含同一 flag
         // 不再跨事件放行（旧 flag_hit||verified_hit 洞已堵）
-        b.record_tool_event("路2", "http_request", "checker: correct", false);
+        b.record_tool_event_with_args("路2", "http_request", "{\"url\":\"https://ctf.example/submit\",\"method\":\"POST\"}", "checker: correct", false);
         b.ingest(&format!("GOAL[F{id}]: flag{{forged_9}}"), "路1");
         assert!(b.goal.is_none(), "跨事件 verified 不放行未接地 flag");
-        b.record_tool_event("路2", "http_request",
-            "checker vault level3 flag{forged_9} correct score 100", false);
+        b.record_tool_event_with_args("路2", "http_request", "{\"url\":\"https://ctf.example/submit\",\"method\":\"POST\"}", "checker vault level3 flag{forged_9} correct score 100", false);
         b.ingest(&format!("GOAL[F{id}]: flag{{forged_9}}"), "路1");
         assert!(b.goal.is_some(), "他路同事件接地+验证成功放行");
         // 非 flag 结论须成功工具事件；哈希与 JS 同向量
@@ -4186,9 +4241,10 @@ mod tests {
             "{\"command\":\"curl https://x/submit\"}", "accepted"),
             "curl 自控回显不算验证");
         assert!(tool_event_verified_args("http_request",
-            "{\"url\":\"https://x/submit\"}", "accepted"));
-        b.record_tool_event("路2", "http_request",
-            "checker level3 flag{static_1} correct score 100", false);
+            "{\"url\":\"https://x/submit\",\"method\":\"POST\"}", "accepted"));
+        assert!(!tool_event_verified_args("http_request",
+            "{\"url\":\"https://x/submit\"}", "accepted"), "GET 静态不验证");
+        b.record_tool_event_with_args("路2", "http_request", "{\"url\":\"https://ctf.example/submit\",\"method\":\"POST\"}", "checker level3 flag{static_1} correct score 100", false);
         assert!(b.tool_events[1].verified);
         b.ingest(&format!("GOAL[F{id}]: flag{{static_1}}"), "路2");
         assert!(b.goal.is_some(), "真校验通过放行");
@@ -4342,7 +4398,7 @@ mod tests {
         // 跨事件拼凑：A 事件 verified 无 flag + B 事件有 flag
         // 未验证 → 旧门 flag_hit||verified_hit 放行，新门须接地
         // 本 flag（B 是真接地，此例接地成立；换无接地 flag 拦）
-        b.record_tool_event("路1", "http_request", "other check correct score 50", false);
+        b.record_tool_event_with_args("路1", "http_request", "{\"url\":\"https://ctf.example/submit\",\"method\":\"POST\"}", "other check correct score 50", false);
         b.ingest("FACT: 解出 flag{guess_9} | 证据：脚本运行输出 flag{guess_9} 复现一致", "路1");
         let f = b.facts.len() - 1;
         b.ingest(&format!("GOAL[F{f}]: flag{{guess_9}}"), "路1");
@@ -4369,7 +4425,7 @@ mod tests {
         assert!(b.goal.is_none(), "他路自写脚本 print 也不接地");
         b.trusted_paths.insert("checker".into());
         b.record_tool_event_with_args("路2", "run_command",
-            "./checker flag{guess_9}", "checker rounds=7 flag{guess_9}", false);
+            "./checker flag{guess_9}", "checker rounds=7 flag{guess_9} correct", false);
         b.ingest(&format!("GOAL[F{f}]: flag{{guess_9}}"), "路1");
         assert!(b.goal.is_some(), "他路接地同一 flag 后 GOAL 放行");
     }

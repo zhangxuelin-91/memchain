@@ -29,9 +29,16 @@ ok(board.includes('hint_dup_blocked'), 'hint dedup');
 ok(step.includes('restore_verified'), 'step cross-round');
 ok(resume.includes('last_summary'), 'crash resend summary');
 ok(server.includes('let mb = await bodyJson(req)'), 'const crash fixed');
-// 版本五处+core
-for (const p of ['package.json', 'app/package.json', 'src-tauri/tauri.conf.json',
+// 版本六处单源（0.7.20 防契约腐烂）：以根 package.json
+// 为唯一版本源，其余五处须含同版号，不写死版本号
+const VERSION = JSON.parse(read('package.json')).version;
+ok(/^\d+\.\d+\.\d+$/.test(VERSION), 'version source semver');
+for (const p of ['app/package.json', 'src-tauri/tauri.conf.json',
   'src-tauri/Cargo.toml', 'memchain-core/Cargo.toml', 'sidecar/server.mjs']) {
-  ok(read(p).includes('0.7.16'), `version ${p}`);
+  ok(read(p).includes(VERSION), `version ${p} == ${VERSION}`);
 }
+// 指纹比对硬拦接线（0.7.20 串题）
+ok(resume.includes('resume_fingerprint_allowed'), 'fingerprint gate fn');
+ok(routes.includes('resume_fingerprint_allowed'), 'fingerprint gate wired');
+ok(board.includes('指纹继承原题'), 'fingerprint inherited on restore');
 console.log(`resume-snapshot-0716 ${n}/${n} PASS`);

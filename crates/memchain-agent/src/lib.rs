@@ -73,6 +73,7 @@ pub use vision::{
 
 pub use resume::{
     dead_family_of, is_continuation_task, normalize_args,
+    resume_fingerprint_allowed,
     ResumeSnapshot, TriedEntry, TriedLedger,
 };
 pub use stepcheck::{

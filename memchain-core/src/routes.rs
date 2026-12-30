@@ -3818,15 +3818,29 @@ pub(crate) fn handle_chat_send(req: &Json, emit: &mut (dyn FnMut(Json) + Send)) 
             // 0.7.16 单聊续聊：恢复已试账本+已对证 STEP
             // （快照由多智能体落盘，单聊续聊同样不重跑死路）
             let mut tried = memchain_agent::TriedLedger::new();
-            if let Some(sid) = pick_str(req, &b, &["sessionId"]) {
+            // 单聊续聊同门（0.7.20）：短续聊句+指纹比对一致
+            // 才继承账本/STEP，新题/串题不拿旧快照污染
+            let single_latest_substantive: Option<String> = messages.iter().rev()
+                .find(|m| m.role == "user"
+                    && !memchain_agent::is_continuation_task(&m.content))
+                .map(|m| m.content.clone());
+            let single_is_continuation = messages.iter().rev()
+                .find(|m| m.role == "user")
+                .map(|m| memchain_agent::is_continuation_task(&m.content))
+                .unwrap_or(false);
+            if single_is_continuation {
+              if let Some(sid) = pick_str(req, &b, &["sessionId"]) {
                 if let Some(snap) = with_store_result(req, |store| {
                     Ok(store.kv_get(&format!("resume-snapshot:{sid}"))
                         .ok().flatten())
                 }).ok().flatten()
-                    .and_then(|t| memchain_agent::ResumeSnapshot::from_store(&t)) {
+                    .and_then(|t| memchain_agent::ResumeSnapshot::from_store(&t))
+                    .filter(|snap| memchain_agent::resume_fingerprint_allowed(
+                        snap, single_latest_substantive.as_deref())) {
                     tried = snap.tried.clone();
                     steps.restore_verified(&snap.step_verified);
                 }
+              }
             }
             let mut result_hashes: HashSet<u64> = HashSet::new();
             let mut verified_any = false;
@@ -6780,7 +6794,34 @@ pub(crate) fn handle_multi_send(req: &Json, emit: &mut (dyn FnMut(Json) + Send))
                         Ok(store.kv_get(&format!("resume-snapshot:{sid}"))
                             .ok().flatten())
                     }).ok().flatten();
-                    loaded.and_then(|t| memchain_agent::ResumeSnapshot::from_store(&t))
+                    let snap = loaded.and_then(|t|
+                        memchain_agent::ResumeSnapshot::from_store(&t));
+                    // 指纹比对硬拦（0.7.20 串题）：快照指纹须与
+                    // 会话最近实质用户任务一致，不一致拒绝继承
+                    match snap {
+                        Some(snap) => {
+                            let latest = with_store_result(req, |store| {
+                                Ok(store.list_messages(sid)
+                                    .unwrap_or_default())
+                            }).ok().unwrap_or_default().into_iter().rev()
+                                .find(|m| m.role == "user"
+                                    && !memchain_agent::is_continuation_task(&m.text))
+                                .map(|m| m.text);
+                            if memchain_agent::resume_fingerprint_allowed(
+                                &snap, latest.as_deref()) {
+                                Some(snap)
+                            } else {
+                                emit(Json::Obj(vec![("event".into(), s("progress")),
+                                    ("kind".into(), s("resume-snapshot")),
+                                    ("phase".into(), s("续聊快照")),
+                                    ("kernelName".into(), s(KERNEL_NAME)),
+                                    ("coreVersion".into(), s(env!("CARGO_PKG_VERSION"))),
+                                    ("text".into(), s("续聊快照：任务指纹与当前会话不一致（疑似串题/旧快照无指纹），拒绝继承上轮已证事实与死路账本，本轮从黑板重建"))]));
+                                None
+                            }
+                        }
+                        None => None,
+                    }
                 }
                 _ => None,
             };

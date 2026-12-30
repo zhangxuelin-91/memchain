@@ -1384,6 +1384,9 @@ fn execute_multi_impl(
                 "你是主智能体，直接完成任务。",
                 task,
             )?;
+            // 终局门统一（0.7.20）：Single 无黑板工具账本，
+            // flag 一律降级未验证候选，不裸出假验证
+            let (text, _) = crate::verify::gate_final_flags(&text, task, &[]);
             Ok(MultiOutcome {
                 mode,
                 steps: Vec::new(),
@@ -2556,6 +2559,10 @@ fn execute_multi_impl(
             )?;
             report_main_share(&tracker);
             emit_profile(&profiler);
+            // 终局门统一（0.7.20）：本路无 Rust 黑板工具账本，
+            // flag 降级未验证候选（Execute 路有账本才可接地）
+            let (final_text, _) =
+                crate::verify::gate_final_flags(&final_text, task, &[]);
             Ok(MultiOutcome {
                 mode,
                 steps,
@@ -3031,6 +3038,10 @@ fn execute_multi_impl(
             )?;
             report_main_share(&tracker);
             emit_profile(&profiler);
+            // 终局门统一（0.7.20）：本路无 Rust 黑板工具账本，
+            // flag 降级未验证候选（Execute 路有账本才可接地）
+            let (final_text, _) =
+                crate::verify::gate_final_flags(&final_text, task, &[]);
             Ok(MultiOutcome {
                 mode,
                 steps,
@@ -3147,8 +3158,9 @@ mod tests {
                             .unwrap_or(f).to_string()).collect();
                 if !flags.is_empty() {
                     on_event("tool-result", &format!(
-                        "run_command\t0\t1\t{}\t{}\tmock tool output",
-                        crate::tool_output_hash(&text), flags.join(",")));
+                        "run_command\t0\t1\t{}\t{}\tchecker rounds=7 {} correct\tcargo test --lib",
+                        crate::tool_output_hash(&text), flags.join(","),
+                        flags.join(",")));
                 }
             }
             Ok(text)
