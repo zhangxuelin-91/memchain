@@ -42,8 +42,12 @@ jobs:
           m=json.load(open('update/manifest.json'))
           print('synced manifest:', json.dumps(m, ensure_ascii=False))
           assert m['version']=='0.7.20', m['version']
-          notes=m.get('notes') or []
-          assert any(isinstance(n,str) and n.startswith('0.7.20') for n in notes), notes
+          notes=m.get('notes')
+          if isinstance(notes,str):
+              assert notes.startswith('0.7.20'), notes
+              m['notes']=[notes]
+          else:
+              assert isinstance(notes,list) and any(isinstance(n,str) and n.startswith('0.7.20') for n in notes), notes
           old=json.load(open('/tmp/old-installer.json'))
           m['installer']=old
           json.dump(m, open('update/manifest.json','w'), ensure_ascii=False, indent=2)
