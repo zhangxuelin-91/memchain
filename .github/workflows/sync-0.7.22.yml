@@ -1,0 +1,74 @@
+name: sync-0.7.22
+on:
+  push:
+    branches: [main]
+    paths: ['memchain-repo-0.7.22.zip', '.github/workflows/sync-0.7.22.yml']
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Sync zip to root, keep remote workflows, manifest installer stays 0.7.21
+        shell: bash
+        run: |
+          set -euxo pipefail
+          V=0.7.22
+          OLD=0.7.21
+          test -f memchain-repo-$V.zip
+          rm -rf /tmp/pkg /tmp/workflows-keep
+          mkdir -p /tmp/pkg /tmp/workflows-keep
+          cp -a .github/workflows/. /tmp/workflows-keep/
+          unzip -q memchain-repo-$V.zip -d /tmp/pkg
+          find /tmp/pkg -maxdepth 3 -type f | sort | head -n 100
+          MANIFEST_SRC=$(find /tmp/pkg -path '*/update/manifest.json' -type f | sort | head -n 1)
+          test -n "$MANIFEST_SRC"
+          SRC=$(dirname "$(dirname "$MANIFEST_SRC")")
+          echo "SRC=$SRC"
+          cat "$MANIFEST_SRC"
+          rsync -a --delete --exclude '.git' --exclude "memchain-repo-$V.zip" "$SRC/" ./
+          mkdir -p .github/workflows
+          rsync -a --delete /tmp/workflows-keep/ .github/workflows/
+          rm -f memchain-repo-$V.zip .github/workflows/sync-$V.yml
+          python3 - "$V" "$OLD" <<'PY'
+          import json, pathlib, re, sys
+          V, OLD = sys.argv[1], sys.argv[2]
+          def load(p):
+              return json.loads(pathlib.Path(p).read_text(encoding='utf-8'))
+          def save(p, d):
+              pathlib.Path(p).write_text(json.dumps(d, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
+          for p in ['package.json', 'app/package.json', 'src-tauri/tauri.conf.json']:
+              if pathlib.Path(p).exists():
+                  d = load(p); d['version'] = V; save(p, d)
+          for p in ['Cargo.toml', 'src-tauri/Cargo.toml']:
+              if pathlib.Path(p).exists():
+                  t = pathlib.Path(p).read_text(encoding='utf-8')
+                  t2 = re.sub(r'(?m)^(version\s*=\s*")[^"]+(")', r'\g<1>' + V + r'\g<2>', t, count=1)
+                  pathlib.Path(p).write_text(t2, encoding='utf-8')
+          mp = pathlib.Path('update/manifest.json')
+          m = load(mp)
+          print('manifest before:', json.dumps(m, ensure_ascii=False))
+          m['version'] = V
+          m['installer'] = {
+              'fileName': f'MemChain_{OLD}_x64-setup.exe',
+              'url': f'https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v{OLD}/MemChain_{OLD}_x64-setup.exe',
+              'sha256': 'fc3b20739ad701429b68b529d06b9fbc9d16665f0c9d5a63c37449b1a22bacc9',
+          }
+          save(mp, m)
+          print('manifest after:', json.dumps(m, ensure_ascii=False))
+          PY
+          cat update/manifest.json
+          grep -H '"version"' package.json app/package.json src-tauri/tauri.conf.json || true
+          grep -m1 '^version' Cargo.toml src-tauri/Cargo.toml || true
+          ls -la .github/workflows/
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -A
+          git status --short
+          if git diff --cached --quiet; then echo 'nothing to commit'; exit 1; fi
+          git commit -m "release: $V"
+          git push origin HEAD:main
