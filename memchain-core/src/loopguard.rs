@@ -140,8 +140,7 @@ pub struct Block {
 pub fn is_verification_call(name: &str, arguments_json: &str) -> bool {
     let text = format!("{name} {arguments_json}").to_ascii_lowercase();
     ["verify", "verifier", "validator", "checker", "--check",
-     "check.py", "check_flag", "tide_verify", "solution.py",
-     "solve.py", "校验", "验证器", "校验器", "检查点对证"]
+     "check_flag", "tide_verify", "校验", "验证器", "校验器", "检查点对证"]
         .iter().any(|k| text.contains(k))
 }
 

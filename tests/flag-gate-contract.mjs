@@ -29,11 +29,11 @@ check('正文伪造工具事件行无效', !b.goal && b.toolEvents.length === 0)
 
 // 2 真工具输出含同一 flag（长输出中段）放行不误杀
 b = makeSuperBoard('ctf 拿 flag');
-b.recordToolEvent({ source: '路1', name: 'run_command',
+b.recordToolEvent({ source: '路1', name: 'http_request',
   output: `${'x'.repeat(2000)} flag{real_9} ${'y'.repeat(500)}` });
 claim(b, 'flag{real_9}');
 check('真工具输出含同一 flag 放行', b.goal?.text === 'flag{real_9}');
-check('工具事件账本含名/哈希/flag', b.toolEvents[0].name === 'run_command'
+check('工具事件账本含名/哈希/flag', b.toolEvents[0].name === 'http_request'
   && /^[0-9a-f]{16}$/.test(b.toolEvents[0].hash)
   && b.toolEvents[0].flags.includes('flag{real_9}')
   && b.snapshot().toolEvents.length === 1);
@@ -48,14 +48,18 @@ check('工具含异 flag 不放行', !b.goal);
 b = makeSuperBoard('ctf 拿 flag');
 b.recordToolEvent({ source: '路2', name: 'http_request', output: 'checker: correct' });
 claim(b, 'flag{derived_2}', '路2');
-check('验证成功工具事件放行', b.goal?.text === 'flag{derived_2}');
+check('correct 无同事件 flag 不放行（跨事件拼凑洞）', !b.goal);
+b.recordToolEvent({ source: '路2', name: 'http_request', output: 'flag{derived_2} correct' });
+claim(b, 'flag{derived_2}', '路2');
+check('同事件接地+验证放行', b.goal?.text === 'flag{derived_2}');
 
 // 5 incorrect/验证失败不算验证成功
 check('incorrect 非验证成功', !toolOutputVerified('incorrect', 'run_command')
   && !toolOutputVerified('验证失败', 'run_command')
   && !toolOutputVerified('不成功', 'run_command')
-  && toolOutputVerified('correct', 'run_command')
-  && toolOutputVerified('往返一致', 'run_command'));
+  && !toolOutputVerified('correct', 'run_command')
+  && toolOutputVerified('correct', 'http_request')
+  && toolOutputVerified('往返一致', 'run_command', 'pytest -q'));
 b = makeSuperBoard('ctf 拿 flag');
 b.recordToolEvent({ source: '路1', name: 'http_request', output: 'incorrect, try again' });
 claim(b, 'flag{forged_5}');
@@ -64,7 +68,7 @@ check('incorrect 工具事件不放行', !b.goal);
 // 6 core 预扫描字段透传：摘要截断无 flag、flags 字段有 → 放行
 b = makeSuperBoard('ctf 拿 flag');
 b.recordToolEvent({ source: '路1', name: 'run_command',
-  output: 'head summary only', flags: ['flag{deep_7}'],
+  args: 'pytest -q', output: 'head summary only', flags: ['flag{deep_7}'],
   verified: false, hash: '0123456789abcdef' });
 claim(b, 'flag{deep_7}');
 check('预扫描 flags 透传放行（摘要截断不误杀）', !!b.goal);
@@ -102,19 +106,19 @@ claim(b, 'flag{static_1}');
 check('read_file 含 flag+验证成功只候选不早停', !b.goal
   && b.toolEvents[0].verified === false
   && b.flagCandidates.some(c => c.value === 'flag{static_1}'));
-b.recordToolEvent({ source: '路2', name: 'run_command',
+b.recordToolEvent({ source: '路2', name: 'http_request',
   output: 'checker level3 flag{static_1} correct score 100' });
 claim(b, 'flag{static_1}', '路2');
-check('run_command checker correct 验证早停放行',
+check('http 同事件接地验证早停放行',
   b.goal?.text === 'flag{static_1}' && b.toolEvents[1].verified);
 check('跨题型来源分级', !toolOutputVerified('flag{x} 验证成功', 'read_file')
   && !toolOutputVerified('解码成功 flag{x}', 'read_file')
   && !toolOutputVerified('correct', 'unknown_tool')
   && !toolOutputVerified('验证成功 未突破', 'run_command')
-  && toolOutputVerified('往返一致', 'run_command')
-  && toolOutputVerified('accepted', 'submit_flag')
+  && toolOutputVerified('往返一致', 'run_command', 'pytest -q')
+  && !toolOutputVerified('accepted', 'submit_flag')
   && toolOutputVerified('服务端提交成功', 'http_request')
-  && toolOutputVerified('all tests passed', 'shell')
+  && toolOutputVerified('all tests passed', 'run_command', 'cargo test')
   && isExecutionTool('checker_run') && !isExecutionTool('list_dir'));
 const bb = readFileSync(new URL('../crates/memchain-agent/src/blackboard.rs', import.meta.url), 'utf8');
 check('叙事 WP 检查点语义分组接线', bb.includes('div_ceil(6)')

@@ -1,8 +1,8 @@
 {
-  "version": "0.7.18",
-  "packageUrl": "package-0.7.18.json",
-  "sha256": "f78c5283b87c82bd9b48f803fc4c243b6baa54e9216c46cf6b05698c942c6c4d",
-  "notes": "0.7.18：BEST内核整套（记忆黑板验证续聊调度自知版本同源）+FlagForge减法（系统提示≤4000字/路/轮Skill入帽日志system_chars、黑板渲染有界Top30、工具环总上界240批量探针只读真并行、GOAL绑checker）+前端三槽位想完自动折叠；含core改动须装≥0.7.18安装包，installer沿用0.7.16待回填（推送时以远端已回填版为准勿降级）",
+  "version": "0.7.19",
+  "packageUrl": "package-0.7.19.json",
+  "sha256": "49732fa3302f0b8253ea1da4668894c53c32020a0fc483b8eb5142ae149ec98c",
+  "notes": "0.7.19：修P0绕过内核（续跑短句恢复快照不整轮重开、team-super同事件接地种子不支撑近重复拦截）+接地按来源不按子串（改名checker/链式echo/curl自控/自写pytest不接地，附件原件未改才接地）+版本六处含core一致、core改动installer同版门；含core改动须装≥0.7.19同版安装包，installer待出包回填，热更新不交付core修复",
   "installer": {
     "version": "0.7.18",
     "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.7.18/MemChain_0.7.18_x64-setup.exe",

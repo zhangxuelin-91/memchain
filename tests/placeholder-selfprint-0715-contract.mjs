@@ -12,8 +12,9 @@ ok(scanFlags('NSSCTF{real_value_1}').length === 1, 'real flag kept');
 ok(!toolOutputVerified('passed flag{self_1}', 'run_command', '{"command":"python solve.py"}'), 'self script');
 ok(!toolOutputVerified('correct', 'run_command', 'python -c "print(1)"'), 'inline');
 ok(commandIsSelfAuthored('echo passed'), 'echo self');
-ok(toolOutputVerified('correct', 'run_command', './checker flag{x}'), 'checker');
-ok(toolOutputVerified('accepted', 'run_command', 'curl https://x/submit'), 'server');
+ok(!toolOutputVerified('correct', 'run_command', './checker flag{x}'), 'checker name no source');
+ok(!toolOutputVerified('accepted', 'run_command', 'curl https://x/submit'), 'curl self echo');
+ok(toolOutputVerified('accepted', 'http_request', 'https://x/submit'), 'server tool');
 // 配额让位
 const b = makeSuperBoard('CTF flag chall.zip', null, { intentQuota: 2 });
 b.ingest('FACT: 参数已测 | 证据：工具输出 x=1', '路1');

@@ -157,7 +157,7 @@ const dataDir = resolve(dunce(process.env.MEMCHAIN_DATA_DIR) || join(here, '..',
 const dbPath = join(dataDir, 'memchain.db');
 const credPath = join(dataDir, 'credentials.json');
 const port = +(process.env.MEMCHAIN_PORT || 17890);
-const VERSION = '0.7.18';
+const VERSION = '0.7.19';
 // 内核命名同源：BEST内核，版本以 core health 的
 // kernelVersion/coreVersion 为准（sidecar VERSION 是
 // 代码版本，两者同显、不同版 coreMismatch 明示）
@@ -4284,7 +4284,6 @@ const server = createServer({ maxHeaderSize: 65536 }, async (req, res) => {
           '换分解：拆可独立验证子目标逐个对证，卡哪步攻哪步',
           '对立路：假设主假设对立面成立，专找反证探针与主路对账',
           '假设账本清账+旧文档隔离：未验假设逐条证伪回写，旧 WP/交付只作候选'];
-        const baseTask = String(mb.task || '');
         // 缺省预算与 core/super 同口径 150 万；显式 0=不限
         let budgetLeft = mb.tokenBudget === 0 ? 0
           : (Number(mb.tokenBudget) || 1500000);
@@ -4325,10 +4324,22 @@ const server = createServer({ maxHeaderSize: 65536 }, async (req, res) => {
         const step = LADDER[contRound % LADDER.length];
         sse({ memchain_event: { event: 'progress', kind: 'auto-continue',
           text: `汇总未突破不终局，自动续跑第 ${contRound + 1} 轮：${step}` } });
+        // 续跑走快照恢复（0.7.19）：只传短续聊句+阶梯 Hint，
+        // 不拼 baseTask+阶段报告整轮重开（快照/已试账本/
+        // 工具预算不清零）。team-super JS 板无快照，不整轮
+        // 重开，明示用户发继续。
+        if (!mb.sessionId
+            || (Array.isArray(mb.slots) && mb.slots.some(x => String(x).startsWith('team-super / ')))) {
+          sse({ memchain_event: { event: 'progress', kind: 'auto-continue-blocked',
+            text: '未突破不终局，但本轮无会话快照可恢复（或组队路无快照），不整轮重开重复清点；发「继续」走快照恢复续跑' } });
+          break;
+        }
         mb = { ...mb,
           ...(mb.tokenBudget !== 0
             ? { tokenBudget: budgetLeft } : {}),
-          task: `${baseTask}\n\n【自动续跑第 ${contRound + 1} 轮·${step}】上一轮阶段报告（未突破，不是终局）：\n${finalText.slice(0, 6000)}\n继续真探索；旧 WP/交付文档只作候选线索隔离，须真 checker/校验器验证才算达成；未验假设逐条回写成立/证伪清账。` };
+          hints: [...(Array.isArray(mb.hints) ? mb.hints : []),
+            `自动续跑第 ${contRound + 1} 轮恢复阶梯：${step}；旧 WP/交付只作候选隔离，须真验证才达成`],
+          task: '继续' };
         }
         narrate({ event: 'progress', kind: 'multi-done', text: '各路完成，主智能体已汇总' });
         flushDedupeSummary();

@@ -235,6 +235,7 @@ mod tests {
             is_error,
             summary: summary.into(),
             args_summary: String::new(),
+            grounds_flag: name == "http_request",
             created_ms: 0,
         }
     }
@@ -242,6 +243,7 @@ mod tests {
         summary: &str) -> ToolEvent {
         let mut e = ev(name, flags, verified, false, summary);
         e.args_summary = args.into();
+        e.grounds_flag = crate::blackboard::command_class(name, args).grounds_flag();
         e
     }
 
@@ -249,9 +251,11 @@ mod tests {
     fn g6_provenance_same_event_only_no_wash() {
         let flag = "flag{r3al_9f2}";
         // 真校验：checker 命令同事件未出错+验证成功+含 flag
-        let real = vec![ev_args("run_command", "python checker.py flag{r3al_9f2}",
+        let mut real_ev = ev_args("run_command", "python checker.py flag{r3al_9f2}",
             &[flag], true,
-            "checker for vault level3: flag{r3al_9f2} correct, score 100")];
+            "checker for vault level3: flag{r3al_9f2} correct, score 100");
+        real_ev.grounds_flag = true; // 附件 checker 入账来源判定
+        let real = vec![real_ev];
         assert_eq!(flag_provenance(flag, &real), FlagProvenance::Verified);
         // echo/自写脚本洗白：输出再像校验通过也只算候选
         let echo = vec![ev_args("run_command", "python solve.py",
@@ -275,9 +279,11 @@ mod tests {
     #[test]
     fn g6_final_gate_downgrades_unverified_keeps_verified() {
         let task = "题目示例 flag{example_123}，解出真 flag";
-        let events = vec![ev_args("run_command", "./checker flag{r3al_9f2}",
+        let mut cev = ev_args("run_command", "./checker flag{r3al_9f2}",
             &["flag{r3al_9f2}"], true,
-            "checker vault level3 flag{r3al_9f2} correct score 100")];
+            "checker vault level3 flag{r3al_9f2} correct score 100");
+        cev.grounds_flag = true;
+        let events = vec![cev];
         let text = "结论 flag{r3al_9f2}，另猜 flag{guessed_1}，示例 flag{example_123}";
         let (out, down) = gate_final_flags(text, task, &events);
         assert!(out.contains("flag{r3al_9f2}，"), "已验证 flag 原样保留: {out}");
@@ -302,8 +308,8 @@ mod tests {
         for (args, grounds) in [
             ("python solve.py", false), ("echo flag{r3al_9f2}", false),
             ("cat checker_notes.md", false), ("python check.py", false),
-            ("python checker.py x", true), ("pytest -q", true),
-            ("curl https://x/submit -d flag=x", true), ("./chall", true),
+            ("python checker.py x", false), ("pytest -q", true),
+            ("curl https://x/submit -d flag=x", false), ("./chall", false),
         ] {
             let evs = vec![ev_args("run_command", args, &[flag], false,
                 "out flag{r3al_9f2}")];

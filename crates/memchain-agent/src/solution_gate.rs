@@ -491,7 +491,7 @@ mod tests {
             id: i, source: "t".into(), name: "x".into(),
             hash: "h".into(), flags: vec![], verified: false,
             is_error: false, summary: String::new(),
-            args_summary: String::new(), created_ms: 0 })
+            args_summary: String::new(), grounds_flag: false, created_ms: 0 })
             .collect()
     }
     #[test]

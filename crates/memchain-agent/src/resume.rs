@@ -143,9 +143,6 @@ impl TriedLedger {
     /// 回注（带旧结果引用+放行条件）。校验命令豁免；
     /// 参数带实质差异声明（差异：…/新数据面/新工具）放行。
     pub fn check(&mut self, tool: &str, args: &str) -> Option<String> {
-        if crate::blackboard::is_verification_call(args) {
-            return None;
-        }
         let has_diff = ["实质差异", "差异：", "差异:", "新数据面",
             "新工具", "哈希变化", "文件已变", "revive:"]
             .iter().any(|k| args.contains(k));
@@ -161,6 +158,12 @@ impl TriedLedger {
                     "【已试账本·死路族拦截】「{family}」已证伪入账（第 {} 次拦截），禁止换脚本名/换参数子集/换缩放无差异复活。复活条件：{revive}。满足条件时在命令/意图里写明「实质差异：<与上次的不同点>」再跑；否则换族外的新假设，先写可证伪探针。",
                     self.blocked));
             }
+        }
+        // 豁免只给真接地类（http_request/测试框架入口），
+        // solve.py/check.py/checker.py 名字子串不豁免；
+        // 死路族已在上面先拦，校验名洗不白死路
+        if crate::blackboard::command_class(tool, args).grounds_flag() {
+            return None;
         }
         let key = format!("{tool}|{}", normalize_args(args));
         if let Some(e) = self.entries.iter().find(|e| e.key == key && e.no_gain) {

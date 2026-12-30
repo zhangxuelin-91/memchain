@@ -62,28 +62,101 @@ export function isExecutionTool(name) {
   return /^(run_command|shell|exec|http|request|submit|verify|checker)/i
     .test(String(name ?? ''));
 }
+export function normalizePathKey(path = '') {
+  return String(path).trim().replace(/^["'`]+|["'`,;]+$/g, '')
+    .replace(/\\/g, '/').replace(/^\.\//, '').replace(/\/$/, '')
+    .toLowerCase();
+}
+function argTokens(args = '') {
+  let text = String(args ?? '');
+  const m = text.match(/"(?:command|cmd)"\s*:\s*"((?:\\.|[^"\\])*)"/);
+  if (m) { try { text = JSON.parse(`"${m[1]}"`); } catch { text = m[1]; } }
+  return text.split(/[\s"'`]+/).filter(Boolean);
+}
+const shellChained = args => /;|&&|\|\||\||>|<|\$\(|`|\n/.test(String(args ?? ''));
+function programToken(args = '') {
+  const toks = argTokens(args); let i = 0;
+  while (i < toks.length && ((toks[i].includes('=') && !toks[i].startsWith('-'))
+    || ['sudo', 'env', 'command'].includes(toks[i]))) i++;
+  return toks[i] || '';
+}
+function scriptToken(args = '') {
+  const toks = argTokens(args);
+  const prog = programToken(args).toLowerCase();
+  const base = prog.split('/').pop();
+  if (['python', 'python3', 'node', 'bash', 'sh', 'powershell', 'pwsh',
+    'ruby', 'perl', 'php', 'sage'].some(p => base === p || base.startsWith(`${p}.`)))
+    return toks.slice(1).find(t => !t.startsWith('-')) || '';
+  return programToken(args);
+}
+export function writtenPathsOf(name = '', args = '') {
+  const out = []; const toks = argTokens(args);
+  if (name === 'write_file') {
+    const m = String(args).match(/"path"\s*:\s*"((?:\\.|[^"\\])*)"/);
+    if (m) out.push(m[1]); else if (toks[0]) out.push(toks[0]);
+  }
+  toks.forEach((t, i) => {
+    if (['>', '>>'].includes(t) || /^(tee|set-content|out-file)$/i.test(t)) {
+      if (toks[i + 1]) out.push(toks[i + 1]);
+    } else if (/^>>?.+/.test(t)) out.push(t.replace(/^>>?/, ''));
+  });
+  return out.map(normalizePathKey).filter(Boolean);
+}
 export function commandIsStaticRead(args = '') {
   const a = String(args ?? '').toLowerCase();
   if (!a.trim()) return false;
-  const reader = /cat |type |grep|findstr|get-content|digest|summar|head |tail |less |more |strings |xxd |od |base64 /.test(a);
-  if (reader) return true; // 读 checker 命名的旧文档不洗白
-  if (/checker|verify|validate|submit|cargo test|pytest|npm test|校验器|提交验证/.test(a)) return false;
+  if (/cat |type |grep|findstr|get-content|digest|summar|head |tail |less |more |strings |xxd |od |base64 /.test(a)) return true;
   const doc = /\.md|\.txt|wp_|final_|handoff|未突破|交付|裁定/.test(a);
   return doc && /python|node|powershell|cmd/.test(a);
 }
-export function commandIsSelfAuthored(args = '') {
+// 来源版自印判定（与 Rust 同口径）：名字含 checker/verify/
+// curl 不豁免；链式/echo/inline/curl/本轮写过的脚本降候选。
+export function commandIsSelfAuthored(args = '', written = new Set()) {
   const a = String(args ?? '').toLowerCase();
   if (!a.trim()) return false;
-  if (/checker|verify|validate|submit|cargo test|pytest|npm test|go test|curl |wget |校验器|提交验证/.test(a)) return false;
-  if (/echo |printf |write-host|print\(/.test(a)) return true;
-  if (/python3? -c|node -e|powershell -command|pwsh -command|bash -c|sh -c/.test(a)) return true;
-  return /\.(py|js|mjs|cjs|sh|ps1|rb|pl|php)\b/.test(a)
-    && /python|node|bash|sh |powershell|pwsh|ruby|perl|php /.test(a);
+  if (shellChained(args)) return true;
+  const base = programToken(args).toLowerCase().split('/').pop();
+  if (['echo', 'printf', 'write-host', 'curl', 'wget'].includes(base)
+    || a.includes('print(')) return true;
+  const toks = argTokens(args);
+  if (toks.some(t => ['-c', '-e', '-command'].includes(t))
+    && ['python', 'python3', 'node', 'bash', 'sh', 'powershell', 'pwsh']
+      .some(p => base === p || base.startsWith(`${p}.`))) return true;
+  const script = scriptToken(args);
+  return !!script && written.has(normalizePathKey(script));
 }
-export function toolOutputVerified(text, name = '', args = '') {
+// 接地绑来源（与 Rust command_class_with_source 同口径）：
+// http_request 真工具/测试框架真入口/附件未改程序才接地。
+export function commandClass(name = '', args = '',
+  written = new Set(), trusted = new Set()) {
+  if (!isExecutionTool(name)) return 'other';
+  if (name === 'http_request') return 'server';
+  if (!['run_command', 'shell', 'exec'].includes(name)) return 'other';
+  if (!String(args).trim()) return 'unknown';
+  if (commandIsStaticRead(args)) return 'static';
+  if (shellChained(args) || commandIsSelfAuthored(args, written)) return 'self';
+  const toks = argTokens(args);
+  const base = programToken(args).toLowerCase().split(/[\\/]/).pop();
+  const testEntry = (base === 'cargo' && toks[1] === 'test')
+    || ['pytest', 'py.test', 'jest', 'vitest', 'ctest'].includes(base)
+    || ((base === 'npm' || base === 'go' || base === 'make') && toks[1] === 'test')
+    || ((base === 'python' || base === 'python3') && toks[1] === '-m'
+      && ['pytest', 'unittest'].includes(toks[2]));
+  if (testEntry) return toks.slice(1)
+    .some(t => written.has(normalizePathKey(t))) ? 'self' : 'test';
+  const script = scriptToken(args);
+  if (script) {
+    const key = normalizePathKey(script);
+    const baseKey = key.split('/').pop();
+    if (!written.has(key) && (trusted.has(key) || trusted.has(baseKey)))
+      return 'original';
+  }
+  return 'other';
+}
+export const classGrounds = c => ['server', 'test', 'original'].includes(c);
+export function toolOutputVerified(text, name = '', args = '', written, trusted) {
   const t = String(text ?? '');
-  if (!isExecutionTool(name) || commandIsStaticRead(args)
-    || commandIsSelfAuthored(args)) return false;
+  if (!classGrounds(commandClass(name, args, written, trusted))) return false;
   if (/未突破|未取得|未拿到|不得上报|未验证|候选不得|字面扫描候选|不能替代|当前不行|候选|not solved|unverified/i.test(t)) return false;
   if (/验证失败|校验失败|验证未通过|校验未通过|未通过验证|复现失败|\bincorrect\b|\bwrong\b|\bfailed\b|\bfailure\b/i.test(t)
       && !/\bcorrect\b|验证通过|校验通过/i.test(t)) return false;
@@ -141,6 +214,15 @@ export function makeSuperBoard(task, onChange = null, opts = {}) {
   const triage = triageTask(task);
   const flagCandidates = [];
   const toolEvents = [];
+  const writtenPaths = new Set();
+  const trustedPaths = new Set();
+  for (const tok of String(task).split(/[\s，。；：、()（）\[\]【】<>《》"'`]+/)) {
+    const t = tok.replace(/[.,;:!?]+$/, '');
+    if (/\.(zip|tar|gz|7z|rar|elf|exe|dll|so|apk|py|sage|pcap|pcapng|png|jpg|jpeg|gif|wav|mp3|bin|dat|txt|json|npz|npy|pdf|docx|xlsx|mem|img)$/i.test(t)) {
+      trustedPaths.add(normalizePathKey(t));
+      trustedPaths.add(normalizePathKey(t.split('/').pop()));
+    }
+  }
   const warnedLong = new Set();
   const hints = [];
   // Hint 广播（0.7.5 B2 sidecar 侧）：按路 cursor，每路各
@@ -212,7 +294,10 @@ export function makeSuperBoard(task, onChange = null, opts = {}) {
     return !untrusted || verified;
   };
   const factSupportsGoal = id => factSupports(id)
-    && evidenceOk(facts[id]?.evidence);
+    && evidenceOk(facts[id]?.evidence)
+    && !['origin', 'triage', 'recon', 'direction', 'profile', 'user-wp']
+      .includes(facts[id]?.source)
+    && !String(facts[id]?.source || '').startsWith('guard-');
   // 工具事件门：flag 结论须有真工具输出含同一 flag，或真
   // 工具输出验证成功；flag 任务无 flag 形态结论须验证成功
   // 事件；其余结论须至少一次成功工具事件。模型自述证据
@@ -220,17 +305,14 @@ export function makeSuperBoard(task, onChange = null, opts = {}) {
   const goalToolGate = body => {
     const goalFlags = scanFlags(body).filter(c => !c.suspect)
       .map(c => c.value);
-    const flagHit = toolEvents.some(e => !e.isError
-      && isExecutionTool(e.name) && goalFlags.length
-      && e.flags.some(f => goalFlags.includes(f)));
-    const verifiedHit = toolEvents.some(e => !e.isError && e.verified);
-    if (goalFlags.length) return flagHit || verifiedHit;
+    // 同事件接地：任意历史 verified 不放行任意 flag（跨事件拼凑洞）
+    if (goalFlags.length) return goalFlags.every(f =>
+      toolEvents.some(e => !e.isError && e.groundsFlag && e.flags.includes(f)));
     const flagTask = /flag|ctf|靶机|比赛/i.test(task)
       || facts.some(f => f.id !== 0 && scanFlags(`${f.text} ${f.evidence || ''}`)
         .some(c => !c.suspect));
-    if (flagTask) return verifiedHit
-      || toolEvents.some(e => !e.isError && isExecutionTool(e.name)
-        && e.flags.length > 0);
+    if (flagTask) return toolEvents.some(e => !e.isError
+      && e.groundsFlag && (e.verified || e.flags.length > 0));
     return toolEvents.some(e => !e.isError);
   };
   // 黑板有界：轨迹条数/单条长度封顶，被拒记录封顶，
@@ -246,7 +328,9 @@ export function makeSuperBoard(task, onChange = null, opts = {}) {
     // F0 题面不截断（同 Rust），其余 fact 截 2000
     const t = facts.length === 0 ? String(text).trim()
       : String(text).trim().slice(0, 2000);
-    const dup = facts.find(f => f.id !== 0 && normKey(f.text) === normKey(t));
+    const dup = facts.find(f => f.id !== 0 && (normKey(f.text) === normKey(t)
+      || (t.length >= 8 && intentSimilarity(f.text, t) >= 0.85
+        && !/纠错|证伪/.test(t))));
     if (dup) {
       stats.dupFactBlocked++;
       // 重提带证据而首版缺证据：补证据（不新增事实行）
@@ -558,15 +642,21 @@ export function makeSuperBoard(task, onChange = null, opts = {}) {
       const scanned = scanFlags(out).map(c => c.value);
       const allFlags = [...new Set([...(Array.isArray(flags)
         ? flags.map(stripSuspect) : []), ...scanned])].slice(0, 20);
+      for (const p of writtenPathsOf(name, args)) writtenPaths.add(p);
+      const cls = commandClass(name, args, writtenPaths, trustedPaths);
+      const oldFrame = !String(args ?? '').trim();
+      const groundsFlag = !isError && (classGrounds(cls)
+        || (oldFrame && !!verified && isExecutionTool(name)));
       const ev = {
         id: toolEvents.length, source: String(source),
         name: String(name || 'tool').slice(0, 80),
         hash: hash ? String(hash).slice(0, 32) : toolOutputHash(out),
         flags: allFlags,
-        // 旧帧误标 verified 的静态读取事件在此降级候选
-        verified: isExecutionTool(name)
-          && !commandIsStaticRead(args) && !commandIsSelfAuthored(args)
-          && (verified == null ? toolOutputVerified(out, name, args) : !!verified),
+        groundsFlag,
+        // verified 只认接地类；旧帧无参数保留上游判定兼容
+        verified: groundsFlag && isExecutionTool(name)
+          && (verified == null ? toolOutputVerified(out, name, args, writtenPaths, trustedPaths)
+            : !!verified || toolOutputVerified(out, name, args, writtenPaths, trustedPaths)),
         isError: !!isError,
         summary: out.replace(/\s+/g, ' ').trim().slice(0, 160),
       };

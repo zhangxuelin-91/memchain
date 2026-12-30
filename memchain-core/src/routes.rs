@@ -3837,6 +3837,13 @@ pub(crate) fn handle_chat_send(req: &Json, emit: &mut (dyn FnMut(Json) + Send)) 
             let mut budget_warned = false;
             let mut write_ledger =
                 memchain_agent::continuation::WriteContentLedger::new();
+            // 单聊终局门账本（0.7.19）：工具事件按来源入账，
+            // 终局 flag 过同一 gate_final_flags 改写降级
+            let single_task_text: String = messages.iter()
+                .filter(|m| m.role == "user")
+                .map(|m| m.content.as_str()).collect::<Vec<_>>().join("\n");
+            let mut single_board =
+                memchain_agent::Blackboard::new(&single_task_text);
             let mut _round = 0usize;
             'tool_loop: loop {
                 // 系统提示帽：每轮调用前仲裁 ≤4000 字
@@ -3939,11 +3946,15 @@ pub(crate) fn handle_chat_send(req: &Json, emit: &mut (dyn FnMut(Json) + Send)) 
                             memchain_agent::recovery_directive(unfinished_rounds))));
                         continue 'tool_loop;
                     }
+                    let (gated_text, _downgraded) =
+                        memchain_agent::gate_final_flags(
+                            &completion.text, &single_task_text,
+                            &single_board.tool_events);
                     let final_text = if steps.final_gate_exhausted() {
                         format!("{}\n\n【逐步对证未完成：{}，以上结论未经逐步验证】",
-                            completion.text, steps.unverified_summary())
+                            gated_text, steps.unverified_summary())
                     } else {
-                        completion.text
+                        gated_text
                     };
                     emit(Json::Obj(vec![
                         ("ok".into(), Json::Bool(true)),
@@ -4193,6 +4204,8 @@ pub(crate) fn handle_chat_send(req: &Json, emit: &mut (dyn FnMut(Json) + Send)) 
                         }
                         guard.record_result(&call.name, &call.arguments, &text, is_error);
                         tried.record(&call.name, &call.arguments, &text, is_error);
+                        single_board.record_tool_event_with_args(
+                            "单聊", &call.name, &call.arguments, &text, is_error);
                         if !is_error {
                             if let Some((path, content)) =
                                 write_args_of(&call.name, &call.arguments) {

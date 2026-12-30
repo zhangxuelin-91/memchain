@@ -874,18 +874,16 @@ fn call_inner(
                         // 即刻停全部路（不等本路整段返回写
                         // GOAL），剪枝/汇总不等慢路
                         // 来源分级：静态读取永不早停（候选继续跑）
-                        if f[1] != "1" && f[2] == "1" && !flags.is_empty()
-                            && crate::blackboard::is_execution_tool(f[0])
-                            && !crate::blackboard::output_unfinished_veto(
-                                f.get(5).copied().unwrap_or("")) {
+                        // 早停与 verified_solution 同口径（0.7.19）：
+                        // 接地+验证+给定目标一致才停，静态/自印/
+                        // 占位候选不取消其余路
+                        if let Some((who, goal)) = board.verified_solution() {
                             if let Some(stop) = stop {
                                 if !stop.stopped() {
                                     stop.stop(&format!(
-                                        "{agent} 工具 {} 验证成功拿到 {}，早停其余路",
-                                        f[0], flags.join(",")));
+                                        "{who} 已验证拿到 {goal}，早停其余路"));
                                     emit(agent, phase, "thinking", format!(
-                                        "验证器早停：{agent} 已验证拿到 {}，其余路立即取消进汇总",
-                                        flags.join(",")));
+                                        "验证器早停：{who} 已验证拿到 {goal}，其余路立即取消进汇总"));
                                 }
                             }
                         }
@@ -1662,12 +1660,13 @@ fn execute_multi_impl(
                 });
                 report_main_share(&tracker);
                 emit_profile(&profiler);
+                let (goal_text, guard_section) =
+                    guard_final_section(&board, &preflight, &goal);
                 return Ok(MultiOutcome {
                     mode,
                     steps,
-                    final_text: format!("目标已由 {who} 达成：{goal}\n\n{}{}",
-                        board.render(),
-                        guard_final_section(&board, &preflight, &goal)),
+                    final_text: format!("目标已由 {who} 达成：{goal_text}\n\n{}{}",
+                        board.render(), guard_section),
                 });
             }
             let parts: Vec<String> = split_plan_parts(&plan_text)
@@ -2309,12 +2308,13 @@ fn execute_multi_impl(
             if let Some((who, goal)) = board.goal() {
                 report_main_share(&tracker);
                 emit_profile(&profiler);
+                let (goal_text, guard_section) =
+                    guard_final_section(&board, &preflight, &goal);
                 return Ok(MultiOutcome {
                     mode,
                     steps,
-                    final_text: format!("目标已由 {who} 达成：{goal}\n\n{}{}",
-                        board.render(),
-                        guard_final_section(&board, &preflight, &goal)),
+                    final_text: format!("目标已由 {who} 达成：{goal_text}\n\n{}{}",
+                        board.render(), guard_section),
                 });
             }
             // 汇总输入去重：紧凑黑板（事实全量）+ 各路原文
@@ -2369,7 +2369,8 @@ fn execute_multi_impl(
             // 禁无证据判无解：终局结论过证据门控，证据不齐
             // 改报未突破+换思路方向（与 sidecar 同口径）
             let (final_text, _gate_hit) = board.guard_final(&final_text);
-            let guard_section = guard_final_section(&board, &preflight, &final_text);
+            let (final_text, guard_section) =
+                guard_final_section(&board, &preflight, &final_text);
             report_main_share(&tracker);
             emit_profile(&profiler);
             Ok(MultiOutcome {
@@ -3048,7 +3049,7 @@ fn guard_final_section(
     board: &SharedBlackboard,
     preflight: &crate::guard::Preflight,
     final_text: &str,
-) -> String {
+) -> (String, String) {
     let snap = board.snapshot();
     let spec = crate::guard::OutputSpec {
         expected_files: Vec::new(),
@@ -3065,16 +3066,17 @@ fn guard_final_section(
     }
     // G6 接线：终局 flag 过 provenance 门，未过明示未验证候选。
     let task0 = snap.facts.first().map(|f| f.text.as_str()).unwrap_or("");
-    let (_, downgraded) = crate::verify::gate_final_flags(final_text, task0, &snap.tool_events);
+    let (rewritten, downgraded) = crate::verify::gate_final_flags(final_text, task0, &snap.tool_events);
     for (flag, why) in downgraded { issues.push(format!("flag {flag} 未验证候选勿直接提交：{why}")); }
     let unv = crate::guard::unverified(&snap.hypotheses).len();
-    if issues.is_empty() {
+    let section = if issues.is_empty() {
         format!("\n【护栏检查】完整性通过（{}档，缺项 {}，未验假设 {}）",
                 preflight.tier.as_str(), preflight.missing.len(), unv)
     } else {
         format!("\n【护栏检查】具体问题（勿当已确认）：{}\n（{}档，缺项 {}，未验假设 {}）",
                 issues.join("；"), preflight.tier.as_str(), preflight.missing.len(), unv)
-    }
+    };
+    (rewritten, section)
 }
 
 pub fn split_plan_parts(plan: &str) -> Vec<String> {

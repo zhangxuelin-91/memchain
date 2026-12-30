@@ -325,8 +325,7 @@ pub fn detect_reproduce(task: &str) -> Option<ReproducePlan> {
 pub fn is_verification_call(text: &str) -> bool {
     let low = text.to_ascii_lowercase();
     ["verify", "verifier", "validator", "checker", "--check",
-     "check.py", "check_flag", "tide_verify", "solution.py",
-     "solve.py", "校验", "验证器", "校验器", "检查点对证"]
+     "check_flag", "tide_verify", "校验", "验证器", "校验器", "检查点对证"]
         .iter().any(|k| low.contains(k) || text.contains(k))
 }
 
@@ -414,6 +413,9 @@ pub struct ToolEvent {
     /// 命令参数摘要（空白折叠截 240 字，GOAL 接地分类
     /// 依据；旧帧无参数时为空=Unknown，见 event_grounds_flag）。
     pub args_summary: String,
+    /// 入账时按文件来源判定的接地位（0.7.19）：附件/既有
+    /// 未改程序或真服务端/测试框架才 true，命令名子串不算。
+    pub grounds_flag: bool,
     pub created_ms: u64,
 }
 /// 输出哈希：FNV-1a64 十六进制（审计标识，非安全哈希）。
@@ -529,46 +531,138 @@ pub fn command_is_static_read(args: &str) -> bool {
     doc && ["python", "node", "powershell", "cmd"]
         .iter().any(|k| a.contains(k))
 }
-/// 自写脚本自印 passed/verified/correct 不算验证（0.7.15）：
-/// 验证须绑 checker/校验器/原程序提交/服务端/测试框架。
-/// 解释器跑脚本、python -c/node -e、echo 回显均为自产自验，
-/// 只降候选；命令里真带 checker/verify/submit/curl/测试框架
-/// 才豁免（脚本内部偷调 checker 不算，须把 checker 命令
-/// 本身跑出来留痕）。原程序直跑（./chall）不拦。
+/// 路径归一键：去引号/前导 ./、反斜杠转正斜杠、小写。
+/// 接地绑来源只比这个键，不认文件名子串。
+pub fn normalize_path_key(path: &str) -> String {
+    let mut t = path.trim().trim_matches(|c| c == '"' || c == '\''
+        || c == '`' || c == ',' || c == ';').replace('\\', "/");
+    while let Some(r) = t.strip_prefix("./") { t = r.to_string(); }
+    t.trim_end_matches('/').to_ascii_lowercase()
+}
+fn arg_tokens(args: &str) -> Vec<String> {
+    // args 可能是 JSON（{"command":"python checker.py"}）或裸命令；
+    // 先抽 command/cmd 字段值，再按空白/引号切 token。
+    let mut text = args.to_string();
+    for key in ["\"command\"", "\"cmd\""] {
+        if let Some(i) = text.find(key) {
+            if let Some(c) = text[i..].find(':') {
+                let rest = text[i + c + 1..].trim_start();
+                if let Some(q) = rest.strip_prefix('"') {
+                    let mut out = String::new(); let mut esc = false;
+                    for ch in q.chars() {
+                        if esc { out.push(ch); esc = false; }
+                        else if ch == '\\' { esc = true; }
+                        else if ch == '"' { break; }
+                        else { out.push(ch); }
+                    }
+                    text = out; break;
+                }
+            }
+        }
+    }
+    text.split(|c: char| c.is_whitespace() || "\"'`".contains(c))
+        .filter(|t| !t.is_empty()).map(|t| t.to_string()).collect()
+}
+fn shell_chained(args: &str) -> bool {
+    // 链式/管道/重定向/命令替换：后段可自印洗白，整条不接地。
+    // 注意 flag{...} 里的分号不存在；参数里的 ; 亦按链式从严。
+    [";", "&&", "||", "|", ">", "<", "$(", "`", "\n"]
+        .iter().any(|k| args.contains(k))
+}
+fn program_token(args: &str) -> Option<String> {
+    let toks = arg_tokens(args);
+    let mut i = 0;
+    // 跳过 env 赋值与 sudo/env 前缀，取真程序 token
+    while i < toks.len() && (toks[i].contains('=')
+        && !toks[i].starts_with('-')
+        || ["sudo", "env", "command"].contains(&toks[i].as_str())) { i += 1; }
+    toks.get(i).cloned()
+}
+fn script_token(args: &str) -> Option<String> {
+    let toks = arg_tokens(args);
+    let prog = program_token(args)?.to_ascii_lowercase();
+    let base = prog.rsplit('/').next().unwrap_or(&prog);
+    if ["python", "python3", "node", "bash", "sh", "powershell",
+        "pwsh", "ruby", "perl", "php", "sage"].iter()
+        .any(|p| base == *p || base.starts_with(&format!("{p}."))) {
+        return toks.iter().skip(1)
+            .find(|t| !t.starts_with('-')).cloned();
+    }
+    Some(program_token(args)?)
+}
+/// 本轮被写过的文件路径（write_file 参数 + shell 重定向/
+/// tee/Set-Content 目标）：写过的 checker.py 是自写程序。
+pub fn written_paths_of(name: &str, args: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let toks = arg_tokens(args);
+    if name == "write_file" {
+        // JSON path 字段或首 token
+        if let Some(i) = args.find("\"path\"") {
+            if let Some(c) = args[i..].find(':') {
+                let rest = args[i + c + 1..].trim_start();
+                if let Some(q) = rest.strip_prefix('"') {
+                    if let Some(e) = q.find('"') { out.push(q[..e].to_string()); }
+                }
+            }
+        }
+        if out.is_empty() { if let Some(t) = toks.first() { out.push(t.clone()); } }
+    }
+    for (i, t) in toks.iter().enumerate() {
+        if t == ">" || t == ">>" || t.eq_ignore_ascii_case("tee")
+            || t.eq_ignore_ascii_case("set-content")
+            || t.eq_ignore_ascii_case("out-file") {
+            if let Some(n) = toks.get(i + 1) { out.push(n.clone()); }
+        } else if let Some(r) = t.strip_prefix(">>").or_else(|| t.strip_prefix('>')) {
+            if !r.is_empty() { out.push(r.to_string()); }
+        }
+    }
+    out.iter().map(|p| normalize_path_key(p))
+        .filter(|p| !p.is_empty()).collect()
+}
+/// 自写/自产自验判定（0.7.19 来源版）：echo/inline/链式/
+/// 本轮写过的脚本自印不算验证。命令名含 checker/verify/
+/// curl 不再豁免——改名 checker.py、; echo checker、
+/// curl 自控回显全部降候选。既有未改脚本不在此拦，
+/// 接地与否由 command_class_with_source 按来源判。
 pub fn command_is_self_authored(args: &str) -> bool {
+    command_is_self_authored_src(args, &Default::default())
+}
+pub fn command_is_self_authored_src(args: &str,
+    written: &std::collections::BTreeSet<String>) -> bool {
     let a = args.to_ascii_lowercase();
     if a.trim().is_empty() { return false; }
-    let verifier = ["checker", "verify", "validate", "submit",
-        "cargo test", "pytest", "npm test", "go test", "curl ",
-        "wget ", "校验器", "提交验证"]
-        .iter().any(|k| a.contains(k));
-    if verifier { return false; }
-    let echo = ["echo ", "printf ", "write-host", "print("]
-        .iter().any(|k| a.contains(k));
-    let inline = ["python -c", "python3 -c", "node -e",
-        "powershell -command", "pwsh -command", "bash -c", "sh -c"]
-        .iter().any(|k| a.contains(k));
-    let script = [".py", ".js", ".mjs", ".cjs", ".sh", ".ps1",
-        ".rb", ".pl", ".php"].iter().any(|k| a.contains(k))
-        && ["python", "node", "bash", "sh ", "powershell",
-            "pwsh", "ruby", "perl", "php "]
-            .iter().any(|k| a.contains(k));
-    echo || inline || script
-}
-/// 带参数的工具事件验证判定：静态读取/自写脚本自印永不
-/// 验证成功，只算候选待 checker/服务端背书。
-pub fn tool_event_verified_args(name: &str, args: &str, output: &str) -> bool {
-    if command_is_static_read(args) || command_is_self_authored(args) {
-        return false;
+    if shell_chained(args) { return true; }
+    let prog = program_token(args).unwrap_or_default().to_ascii_lowercase();
+    let base = prog.rsplit('/').next().unwrap_or(&prog).to_string();
+    if ["echo", "printf", "write-host"].contains(&base.as_str())
+        || a.contains("print(") { return true; }
+    let toks = arg_tokens(args);
+    if toks.iter().any(|t| ["-c", "-e", "-command"].contains(&t.as_str()))
+        && ["python", "python3", "node", "bash", "sh", "powershell", "pwsh"]
+            .iter().any(|p| base == *p || base.starts_with(&format!("{p}."))) {
+        return true;
     }
-    tool_event_verified(name, output)
+    if let Some(script) = script_token(args) {
+        if written.contains(&normalize_path_key(&script)) { return true; }
+    }
+    // curl/wget 自控回显可伪造 correct：不作验证来源
+    if ["curl", "wget"].contains(&base.as_str()) { return true; }
+    false
 }
-/// 命令类（GOAL 接地绑 checker）：只有 checker/校验器/
-/// 服务端提交/测试框架（及原程序直跑）的输出 flag 才算
-/// 接地；自写脚本 print/echo/静态读取只算候选，须再跑
-/// checker 背书。check.py/solve.py 等自写脚本不因名字带
-/// check 就算校验器（与 loopguard 的 is_verification_call
-/// 豁免口径不同，接地更严）。
+/// 带参数的工具事件验证判定：静态读取/自写自印永不验证。
+pub fn tool_event_verified_args(name: &str, args: &str, output: &str) -> bool {
+    // 无来源上下文时只认真服务端/测试框架入口；附件程序
+    // 由黑板入账时按 trusted 来源复算（record_tool_event）。
+    command_class(name, args).grounds_flag()
+        && tool_event_verified(name, output)
+}
+/// 命令类（GOAL 接地绑来源，0.7.19）：不认命令名子串。
+/// 接地只有四类：①真服务端工具 http_request（运行时工具，
+/// 非 shell curl）；②测试框架真入口（cargo test/pytest 等
+/// 程序 token 精确匹配、无链式）；③附件/既有未改程序
+/// （trusted 集合内且不在 written 集合）；④其余一律候选。
+/// 改名 checker.py 自印、python solve.py; echo checker、
+/// curl 自控回显、自写 pytest 断言猜 flag 全部不接地。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CommandClass {
     Checker, ServerSubmit, TestFramework, OriginalProgram,
@@ -583,69 +677,73 @@ impl CommandClass {
     }
 }
 pub fn command_class(name: &str, args: &str) -> CommandClass {
+    command_class_with_source(name, args,
+        &Default::default(), &Default::default())
+}
+pub fn command_class_with_source(name: &str, args: &str,
+    written: &std::collections::BTreeSet<String>,
+    trusted: &std::collections::BTreeSet<String>) -> CommandClass {
     if !is_execution_tool(name) { return CommandClass::Other; }
-    let n = name.to_ascii_lowercase();
-    if ["http", "request", "submit"].iter().any(|p| n.starts_with(p)) {
-        return CommandClass::ServerSubmit;
+    // 真服务端工具（运行时 http_request，非 shell 子串）
+    if name == "http_request" { return CommandClass::ServerSubmit; }
+    if name != "run_command" && name != "shell" && name != "exec" {
+        return CommandClass::Other;
     }
-    if ["checker", "verify", "validate"].iter().any(|p| n.starts_with(p)) {
-        return CommandClass::Checker;
-    }
-    let a = args.to_ascii_lowercase();
-    if a.trim().is_empty() {
-        return if is_execution_tool(name) {
-            CommandClass::Unknown
-        } else { CommandClass::Other };
-    }
-    // 静态读取优先：cat checker.md 含 checker 也是读旧文档
+    if args.trim().is_empty() { return CommandClass::Unknown; }
     if command_is_static_read(args) { return CommandClass::StaticRead; }
-    if ["cargo test", "pytest", "npm test", "go test", "make test",
-        "jest", "vitest", "mvn test", "gradle test", "dotnet test",
-        "unittest", "ctest"].iter().any(|k| a.contains(k)) {
-        return CommandClass::TestFramework;
-    }
-    if ["curl ", "wget ", "submit", "提交验证", "服务端提交"]
-        .iter().any(|k| a.contains(k) || args.contains(k)) {
-        return CommandClass::ServerSubmit;
-    }
-    if ["checker", "verifier", "validator", "check_flag",
-        "flag_check", "校验器", "验证器"]
-        .iter().any(|k| a.contains(k) || args.contains(k)) {
-        return CommandClass::Checker;
-    }
-    if command_is_self_authored(args) {
+    if shell_chained(args) { return CommandClass::SelfAuthored; }
+    if command_is_self_authored_src(args, written) {
         return CommandClass::SelfAuthored;
     }
-    // 原程序直跑（./chall、chall.exe）：flag 由题目程序
-    // 本身输出，非自写脚本 print，等同 checker 类接地
-    if a.contains("\"./") || a.contains(" ./") || a.trim_start().starts_with("./")
-        || a.contains(".exe") || a.contains(".elf") {
-        return CommandClass::OriginalProgram;
+    let toks = arg_tokens(args);
+    let prog = program_token(args).unwrap_or_default();
+    let base = prog.rsplit(['/', '\\']).next().unwrap_or(&prog)
+        .to_ascii_lowercase();
+    // 测试框架真入口：程序 token 精确 + 子命令精确，
+    // 且被测文件不是本轮自写（自写 pytest 断言猜 flag 不算）
+    let test_entry = (base == "cargo" && toks.get(1).map(|t| t.as_str()) == Some("test"))
+        || (base == "pytest" || base == "py.test")
+        || (base == "npm" && toks.get(1).map(|t| t.as_str()) == Some("test"))
+        || (base == "go" && toks.get(1).map(|t| t.as_str()) == Some("test"))
+        || (base == "make" && toks.get(1).map(|t| t.as_str()) == Some("test"))
+        || ["jest", "vitest", "ctest"].contains(&base.as_str())
+        || ((base == "python" || base == "python3")
+            && toks.get(1).map(|t| t.as_str()) == Some("-m")
+            && toks.get(2).map(|t| t.as_str())
+                .map_or(false, |t| ["pytest", "unittest"].contains(&t)));
+    if test_entry {
+        let self_written_target = toks.iter().skip(1)
+            .any(|t| written.contains(&normalize_path_key(t)));
+        return if self_written_target {
+            CommandClass::SelfAuthored
+        } else { CommandClass::TestFramework };
+    }
+    // 附件/既有未改程序：脚本或二进制 token 在 trusted 内
+    if let Some(script) = script_token(args) {
+        let key = normalize_path_key(&script);
+        let base_key = key.rsplit('/').next().unwrap_or(&key).to_string();
+        if !written.contains(&key)
+            && (trusted.contains(&key) || trusted.contains(&base_key)) {
+            return CommandClass::OriginalProgram;
+        }
     }
     CommandClass::Other
 }
-/// 命令参数摘要：空白折叠截 240 字入 ToolEvent（分类词
-/// 通常在程序名/子命令处，截断不影响接地判定）。
+/// 命令参数摘要：空白折叠截 240 字入 ToolEvent。
 pub fn tool_args_summary(args: &str) -> String {
     args.split_whitespace().collect::<Vec<_>>().join(" ")
         .chars().take(240).collect()
 }
-/// 事件输出 flag 是否构成 GOAL 接地：命令类须 checker/
-/// 服务端/测试框架/原程序；参数缺失（旧 tool-result 帧）
-/// 时只认 verified 位——该位由上游按参数判定
-/// （tool_event_verified_args，自写脚本自印不置位），
-/// 未验证的无参 run_command 输出只算候选。待帧带参数
-/// 摘要后 checker 无 correct 字样也可接地。
+/// 事件输出 flag 是否构成 GOAL 接地：只认入账时按来源
+/// 判定的 grounds_flag 位，不再按命令名子串重算；
+/// 参数缺失旧帧只认 verified 位（上游已按来源判定）。
 pub fn event_grounds_flag(e: &ToolEvent) -> bool {
     if e.is_error || !is_execution_tool(&e.name)
         || output_unfinished_veto(&e.summary) {
         return false;
     }
-    match command_class(&e.name, &e.args_summary) {
-        c if c.grounds_flag() => true,
-        CommandClass::Unknown => e.verified,
-        _ => false,
-    }
+    if e.grounds_flag { return true; }
+    e.args_summary.trim().is_empty() && e.verified
 }
 fn strip_suspect(v: &str) -> String {
     v.strip_suffix("（疑似诱饵）").unwrap_or(v).to_string()
@@ -711,6 +809,10 @@ pub struct Blackboard {
     pub dup_fact_blocked: usize,
     /// 同文 Hint 重复拦截计数（guard 只记账不轰炸）。
     pub hint_dup_blocked: usize,
+    /// 本轮写过的文件（接地来源判定：写过的程序是自写）。
+    pub written_paths: std::collections::BTreeSet<String>,
+    /// 附件/既有程序路径（接地来源：未被本轮改过才算）。
+    pub trusted_paths: std::collections::BTreeSet<String>,
 }
 
 /// 意图价值分（配额让位竞价）：成本低、引用带证据事实、
@@ -822,6 +924,12 @@ impl Blackboard {
         b.objective = user_task_of(task).lines()
             .map(|l| l.trim()).find(|l| !l.is_empty())
             .unwrap_or("完成用户任务").chars().take(120).collect();
+        for a in crate::solution_gate::extract_attachments(task) {
+            b.trusted_paths.insert(normalize_path_key(&a));
+            if let Some(base) = a.rsplit('/').next() {
+                b.trusted_paths.insert(normalize_path_key(base));
+            }
+        }
         b.add_fact(task.trim(), "origin");
         // 复现模式（0.7.7）：用户给 WP/推导/结果→检查点链
         // 确定性入板（依赖序串行），不播种分诊探针/锦标赛；
@@ -1265,10 +1373,25 @@ impl Blackboard {
         flags.sort(); flags.dedup(); flags.truncate(20);
         // 纵深：旧帧/静态读取误标 verified 在入账处降级候选；
         // 参数已知时自写脚本/静态读取自印 verified 同样降级
-        let verified = verified && is_execution_tool(name)
+        for p in written_paths_of(name, args) {
+            self.written_paths.insert(p);
+        }
+        let class = command_class_with_source(name, args,
+            &self.written_paths, &self.trusted_paths);
+        // 旧帧无参数：verified 由上游按参数判定，保留兼容；
+        // 新帧带参数：只认来源接地类，名字子串不置位
+        let verified = if args.trim().is_empty() {
+            verified && is_execution_tool(name)
+        } else {
+            (verified || tool_event_verified(name, summary))
+                && class.grounds_flag() && is_execution_tool(name)
+        }
             && !output_unfinished_veto(summary)
-            && !matches!(command_class(name, args),
-                CommandClass::SelfAuthored | CommandClass::StaticRead);
+            && !matches!(class,
+                CommandClass::SelfAuthored | CommandClass::StaticRead)
+            && !command_is_self_authored_src(args, &self.written_paths);
+        let grounds_flag = !is_error && (class.grounds_flag()
+            || (args.trim().is_empty() && verified));
         let id = self.tool_events.len();
         let ev = ToolEvent {
             id, source: source.to_string(),
@@ -1278,6 +1401,7 @@ impl Blackboard {
             summary: summary.split_whitespace().collect::<Vec<_>>()
                 .join(" ").chars().take(160).collect(),
             args_summary: tool_args_summary(args),
+            grounds_flag,
             created_ms: board_now_ms(),
         };
         for v in &flags {
@@ -3108,6 +3232,9 @@ impl SharedBlackboard {
         self.lock().ingest(text, source)
     }
     /// 运行时记录真工具事件（执行层 tool-result 帧入板）。
+    pub fn trust_path(&self, path: &str) {
+        self.lock().trusted_paths.insert(normalize_path_key(path));
+    }
     pub fn record_tool_event(&self, source: &str, name: &str,
         output: &str, is_error: bool) -> usize {
         self.lock().record_tool_event(source, name, output, is_error)
@@ -3487,6 +3614,7 @@ mod tests {
         // 独立验证者：多路在跑，生成者自证不早停，他路复跑接地才放行
         b.ingest(&format!("GOAL[F{support}]: flag{{real}}"), "explore2");
         assert!(b.goal.is_none(), "生成者自证不放行");
+        b.trusted_paths.insert("checker".into());
         b.record_tool_event_with_args("explore1", "run_command",
             "./checker flag{real}", "checker rounds=7 flag{real}", false);
         b.ingest(&format!("GOAL[F{support}]: flag{{real}}"), "explore2");
@@ -3721,6 +3849,7 @@ mod tests {
         // 无支撑 GOAL 被拒；带支撑 GOAL 只记首个
         board.ingest("GOAL: flag{demo}", "路1");
         assert!(board.goal().is_none());
+        board.trust_path("checker");
         board.record_tool_event_with_args("路1", "run_command",
             "./checker flag{demo}", "flag{demo}", false);
         board.ingest("GOAL[F1]: flag{demo}", "路1");
@@ -3864,13 +3993,13 @@ mod tests {
     #[test]
     fn command_class_matrix_grounds_only_checker_class() {
         for (name, args, grounds) in [
-            ("run_command", "python checker.py flag{x}", true),
-            ("run_command", "./校验器 flag{x}", true),
-            ("run_command", "curl https://x/submit -d a=1", true),
+            ("run_command", "python checker.py flag{x}", false), // 无来源不认名字
+            ("run_command", "./校验器 flag{x}", false),
+            ("run_command", "curl https://x/submit -d a=1", false), // curl 自控回显
             ("http_request", "", true),
             ("run_command", "cargo test --lib", true),
             ("run_command", "python -m pytest -q", true),
-            ("run_command", "./chall", true),
+            ("run_command", "./chall", false), // 无附件来源不认
             ("run_command", "python solve.py", false),
             ("run_command", "python check.py", false),
             ("run_command", "echo flag{x} correct", false),
@@ -3890,6 +4019,36 @@ mod tests {
         assert!(b.tool_events[0].args_summary.chars().count() <= 240);
         assert!(!b.tool_events[0].verified, "自印 passed 不验证");
         assert!(!event_grounds_flag(&b.tool_events[0]));
+    }
+    #[test]
+    fn grounding_binds_source_not_name_substring() {
+        // 改名 checker/链式 echo/curl 自控/自写 pytest 不接地
+        for args in ["python checker.py flag{x}",
+            "python solve.py; echo checker",
+            "curl https://x/submit -d flag=x", "./chall"] {
+            assert!(!command_class("run_command", args).grounds_flag(), "{args}");
+            assert!(!tool_event_verified_args("run_command", args, "correct flag{x}"), "{args}");
+        }
+        // 附件 checker 未改接地；本轮写过后不接地
+        let mut b = Blackboard::new("ctf 附件 checker.py 拿 flag");
+        b.record_tool_event_with_args("路1", "run_command",
+            "python checker.py flag{real_1}", "flag{real_1} correct", false);
+        assert!(b.tool_events[0].grounds_flag && b.tool_events[0].verified);
+        b.record_tool_event_with_args("路1", "write_file",
+            "{\"path\":\"checker.py\",\"content\":\"print(1)\"}", "written", false);
+        b.record_tool_event_with_args("路1", "run_command",
+            "python checker.py flag{fake_1}", "flag{fake_1} correct", false);
+        assert!(!b.tool_events[2].grounds_flag && !b.tool_events[2].verified);
+        // 自写 pytest 文件断言猜 flag 不接地；既有测试入口接地
+        let mut b = Blackboard::new("ctf 拿 flag");
+        b.record_tool_event_with_args("路1", "write_file",
+            "{\"path\":\"test_guess.py\"}", "written", false);
+        b.record_tool_event_with_args("路1", "run_command",
+            "pytest test_guess.py -q", "flag{guess_1} passed", false);
+        assert!(!b.tool_events[1].grounds_flag);
+        b.record_tool_event_with_args("路1", "run_command",
+            "cargo test --lib", "flag{real_2} test result: ok", false);
+        assert!(b.tool_events[2].grounds_flag);
     }
     #[test]
     fn shared_wrappers_and_step_gate_hint_wired() {
@@ -3935,6 +4094,7 @@ mod tests {
         assert!(!event_grounds_flag(&b.tool_events[0]));
         // checker 输出含同一 flag（长输出中段）接地放行不误杀
         let long = format!("{} flag{{real_9}} {}", "x".repeat(2000), "y".repeat(500));
+        b.trusted_paths.insert("checker.py".into());
         b.record_tool_event_with_args("路1", "run_command",
             "python checker.py flag{real_9}", &long, false);
         assert_eq!(b.tool_events[1].name, "run_command");
@@ -4002,8 +4162,9 @@ mod tests {
             "FINAL flag{old_1} 验证成功"));
         assert!(!tool_event_verified_args("run_command",
             "{\"command\":\"cat WP_裁定.md\"}", "验证成功 flag{old_1}"));
-        assert!(tool_event_verified_args("run_command",
-            "{\"command\":\"python checker.py flag{x}\"}", "correct"));
+        assert!(!tool_event_verified_args("run_command",
+            "{\"command\":\"python checker.py flag{x}\"}", "correct"),
+            "无来源 checker.py 名字不算验证");
         // 旧文档隔离：读 checker 命名的旧文档不洗白
         assert!(!tool_event_verified_args("run_command",
             "{\"command\":\"cat checker_裁定.md\"}",
@@ -4019,11 +4180,14 @@ mod tests {
             "{\"command\":\"python -c print(1)\"}", "correct"));
         assert!(!tool_event_verified_args("run_command",
             "{\"command\":\"echo passed\"}", "passed"));
-        assert!(tool_event_verified_args("run_command",
+        assert!(!tool_event_verified_args("run_command",
             "{\"command\":\"./checker flag{x}\"}", "correct"));
-        assert!(tool_event_verified_args("run_command",
-            "{\"command\":\"curl https://x/submit\"}", "accepted"));
-        b.record_tool_event("路2", "run_command",
+        assert!(!tool_event_verified_args("run_command",
+            "{\"command\":\"curl https://x/submit\"}", "accepted"),
+            "curl 自控回显不算验证");
+        assert!(tool_event_verified_args("http_request",
+            "{\"url\":\"https://x/submit\"}", "accepted"));
+        b.record_tool_event("路2", "http_request",
             "checker level3 flag{static_1} correct score 100", false);
         assert!(b.tool_events[1].verified);
         b.ingest(&format!("GOAL[F{id}]: flag{{static_1}}"), "路2");
@@ -4203,6 +4367,7 @@ mod tests {
             "python solve.py", "rerun solver rounds=7 flag{guess_9}", false);
         b.ingest(&format!("GOAL[F{f}]: flag{{guess_9}}"), "路1");
         assert!(b.goal.is_none(), "他路自写脚本 print 也不接地");
+        b.trusted_paths.insert("checker".into());
         b.record_tool_event_with_args("路2", "run_command",
             "./checker flag{guess_9}", "checker rounds=7 flag{guess_9}", false);
         b.ingest(&format!("GOAL[F{f}]: flag{{guess_9}}"), "路1");

@@ -46,7 +46,7 @@ const VALUE_FLAGS: [&str; 4] = [
     "--installer-notes",
     "--installer-sha256",
 ];
-const BOOL_FLAGS: [&str; 2] = ["--no-installer", "--offline"];
+const BOOL_FLAGS: [&str; 3] = ["--no-installer", "--offline", "--core-change"];
 
 const USAGE: &str = "用法：cargo run -p memchain-update --bin publish-update -- \
 <版本号 如 0.3.1> [更新说明] [--installer-version X --installer-url https://... \
@@ -313,11 +313,12 @@ fn run_publish(
         ("app/package.json", format!("\"version\": \"{version}\"")),
         ("package.json", format!("\"version\": \"{version}\"")),
         ("sidecar/server.mjs", format!("const VERSION = '{version}';")),
+        ("memchain-core/Cargo.toml", format!("version = \"{version}\"")),
     ] {
         if let Ok(text) = std::fs::read_to_string(root.join(rel)) {
             if !text.contains(&needle) {
                 return Err(format!(
-                    "{rel} 版本与发布版本 {version} 不一致（漏升会导致更新死循环）：先统一五处版本再发布"
+                    "{rel} 版本与发布版本 {version} 不一致（漏升会导致更新死循环）：先统一六处版本（含 core）再发布"
                 ));
             }
         }
@@ -459,6 +460,26 @@ fn run_publish(
         }
     }
 
+    // 版本不一致门（0.7.19）：含 core 改动时 installer 必须
+    // 同版，否则用户装到的不是新内核、不得宣称生效；
+    // 未标 --core-change 时沿用旧 installer 只警告明示。
+    match &installer {
+        Some(inst) if cmp_ver(&inst.version, version) == Ordering::Less => {
+            if args.has("--core-change") {
+                return Err(format!(
+                    "含 core 改动但 installer {} < 发布版本 {version}：先出同版安装包回填 installer+sha 再发布，不得宣称新内核生效",
+                    inst.version));
+            }
+            logs.push(format!(
+                "警告：installer {} < 发布版本 {version}，含 core 改动须装同版包才生效（发版加 --core-change 拦截）",
+                inst.version));
+        }
+        None if args.has("--core-change") => {
+            return Err(format!(
+                "含 core 改动但无 installer：先出 {version} 同版安装包回填再发布"));
+        }
+        _ => {}
+    }
     let dist_root = root.join("frontend-dist");
     if !dist_root.join("index.html").exists() {
         return Err(
@@ -783,6 +804,16 @@ mod tests {
         assert_eq!(m["notes"], "小更新");
     }
 
+    #[test]
+    fn core_change_rejects_stale_installer() {
+        let sb = Sandbox::new(Some(json!({"version": "0.3.34", "sha256": SHA,
+            "installer": inst("0.3.34")})));
+        let remote = json!({"version": "0.3.34", "sha256": SHA,
+            "installer": inst("0.3.34")});
+        let (result, _) = publish(&sb,
+            &["0.3.35", "core改动", "--core-change"], Some(remote));
+        assert!(result.unwrap_err().contains("installer 0.3.34 < 发布版本 0.3.35"));
+    }
     #[test]
     fn higher_installer_version_wins_and_tie_takes_remote() {
         // 2. 本地旧 installer vs 远端新 installer -> 取版本高者
