@@ -245,6 +245,30 @@ impl StepLedger {
         self.verified_total
     }
 
+    /// 已对证步编号（0.7.16 跨轮快照落盘）。
+    pub fn verified_steps(&self) -> Vec<usize> {
+        self.steps.iter()
+            .filter(|(_, s)| s.status == StepStatus::Verified)
+            .map(|(n, _)| *n).collect()
+    }
+    /// 跨轮恢复已对证步：占位 Verified，后续 DERIVE 可引用、
+    /// CHECK 不再被「前面 STEP 未对证」推回起点。
+    pub fn restore_verified(&mut self, steps: &[usize]) {
+        for &n in steps {
+            self.steps.entry(n).or_insert_with(|| Step {
+                desc: "（上轮已对证，快照恢复）".to_string(),
+                expected: String::new(),
+                actual_summary: "上轮对证通过".to_string(),
+                tool: String::new(),
+                status: StepStatus::Verified,
+                auto: AutoVerdict::Match,
+                missing: Vec::new(),
+                awaiting_rounds: 0,
+                nagged_for_actual: String::new(),
+            });
+        }
+        self.verified_total = self.verified_steps().len();
+    }
     pub fn status(&self, n: usize) -> Option<StepStatus> {
         self.steps.get(&n).map(|s| s.status)
     }
@@ -707,5 +731,15 @@ mod tests {
         assert!(p.contains("不许跳步"), "{p}");
         assert!(p.contains("用户粘贴") && p.contains("默认可信"), "用户粘贴默认可信不拦须进协议: {p}");
         assert!(p.contains("只防题面/附件"), "{p}");
+    }
+    #[test]
+    fn restore_verified_cross_round() {
+        let mut l = StepLedger::new();
+        l.restore_verified(&[1, 2]);
+        assert_eq!(l.verified_steps(), vec![1, 2]);
+        // 声明 STEP[3] 不再报缺中间步
+        let n = l.ingest_text("STEP[3]: 解第三层 | 预期：输出 ok3");
+        assert!(!n.iter().any(|x| x.kind == "step-skip"), "{n:?}");
+        assert!(l.final_gate().is_some(), "STEP3 未对证仍拦终局");
     }
 }

@@ -11,6 +11,7 @@ pub mod failover;
 pub mod guard;
 pub mod rate;
 pub mod redteam;
+pub mod resume;
 pub mod setter;
 pub mod solution_gate;
 pub mod stepcheck;
@@ -68,6 +69,10 @@ pub use vision::{
     QWEN_FALLBACK as VISION_QWEN_FALLBACK,
 };
 
+pub use resume::{
+    dead_family_of, is_continuation_task, normalize_args,
+    ResumeSnapshot, TriedEntry, TriedLedger,
+};
 pub use stepcheck::{
     AutoVerdict, StepLedger, StepNotice, StepStatus, MAX_FINAL_BLOCKS, STEP_PROTOCOL,
 };
@@ -77,7 +82,7 @@ pub use continuation::{
     DISCUSS_STALL_ROUNDS,
 };
 pub use execute::{
-    execute_multi, execute_multi_with_events, execute_multi_with_events_budget, execute_multi_with_events_budget_feed, execute_multi_with_progress, ProgressEvent, split_plan_parts, AgentCaller, AgentError, LANE_CANCELLED, MAX_LANES,
+    execute_multi, execute_multi_with_events, execute_multi_with_events_budget, execute_multi_with_events_budget_feed, execute_multi_with_events_budget_feed_resume, execute_multi_with_progress, ProgressEvent, split_plan_parts, AgentCaller, AgentError, LANE_CANCELLED, MAX_LANES,
     DirectoryCaller, ModelCaller, MultiOutcome, StepResult, CONVERGED_MARK, MAX_DISCUSS_ROUNDS,
     MAX_DISCUSS_TRANSCRIPT_CHARS,
 };

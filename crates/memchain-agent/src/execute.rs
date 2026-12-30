@@ -744,7 +744,13 @@ fn call_inner(
     // 下一轮吸收）+上屏；工具结果帧同步挂步自动比对。
     // caller 工具环内的本地注入在 routes 侧另有同一账本，
     // 这里保证换 caller 时黑板侧仍看得见执行力状态。
-    let step_ledger = std::sync::Mutex::new(crate::stepcheck::StepLedger::new());
+    let step_ledger = std::sync::Mutex::new({
+        let mut l = crate::stepcheck::StepLedger::new();
+        if let Some(board) = board {
+            l.restore_verified(&board.step_verified());
+        }
+        l
+    });
     let note_tool_repeat = |signature: &str, label: &str| {
         let hit = tool_guard.lock().unwrap_or_else(|e| e.into_inner())
             .record_call(signature, label);
@@ -892,9 +898,15 @@ fn call_inner(
                 // 逐步对证行入账：跳步/卡步/矛盾广播黑板，
                 // 已对证步上屏进度（其余路看得见执行到哪步）
                 {
-                    let notices = step_ledger.lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .ingest_text(text);
+                    let notices = {
+                        let mut l = step_ledger.lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        let n = l.ingest_text(text);
+                        if let Some(board) = board {
+                            board.note_step_verified(&l.verified_steps());
+                        }
+                        n
+                    };
                     for n in notices {
                         emit(agent, phase, "thinking", format!(
                             "逐步对证：{agent} {}", n.message));
@@ -1077,7 +1089,7 @@ pub fn execute_multi_with_events_budget(
     token_budget: u64,
 ) -> Result<MultiOutcome, AgentError> {
     execute_multi_impl(caller, slots, mode, duration_secs, task,
-        on_event, token_budget, correction_interval(), None)
+        on_event, token_budget, correction_interval(), None, None)
 }
 /// 带执行期知识 feed 版：pivot/新 FACT 时 feed 增量重检+
 /// 验真，注入块经黑板 inbox 送达各在途路下一工具轮
@@ -1094,7 +1106,25 @@ pub fn execute_multi_with_events_budget_feed(
     knowledge_feed: Option<crate::blackboard::KnowledgeFeed>,
 ) -> Result<MultiOutcome, AgentError> {
     execute_multi_impl(caller, slots, mode, duration_secs, task,
-        on_event, token_budget, correction_interval(), knowledge_feed)
+        on_event, token_budget, correction_interval(), knowledge_feed, None)
+}
+/// 带续聊快照版（0.7.16）：停止落盘的快照恢复入板，
+/// 跳过 bootstrap 重新分诊/清点与并行侦察，直接沿
+/// 快照唯一下一步推进；已证/死路/活意图/STEP 全恢复。
+#[allow(clippy::too_many_arguments)]
+pub fn execute_multi_with_events_budget_feed_resume(
+    caller: &dyn AgentCaller,
+    slots: &[Option<Slot>],
+    mode: &str,
+    duration_secs: u64,
+    task: &str,
+    on_event: &(dyn Fn(&ProgressEvent) + Sync),
+    token_budget: u64,
+    knowledge_feed: Option<crate::blackboard::KnowledgeFeed>,
+    resume: Option<crate::resume::ResumeSnapshot>,
+) -> Result<MultiOutcome, AgentError> {
+    execute_multi_impl(caller, slots, mode, duration_secs, task,
+        on_event, token_budget, correction_interval(), knowledge_feed, resume)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1108,6 +1138,7 @@ fn execute_multi_impl(
     token_budget: u64,
     correction: Duration,
     knowledge_feed: Option<crate::blackboard::KnowledgeFeed>,
+    resume: Option<crate::resume::ResumeSnapshot>,
 ) -> Result<MultiOutcome, AgentError> {
     let started_all = Instant::now();
     // emit 层同文去重（thinking 通知类）：剪枝同句连发在
@@ -1400,17 +1431,29 @@ fn execute_multi_impl(
             if let Some(feed) = &knowledge_feed {
                 board.set_knowledge_feed(feed.clone());
             }
+            // 续聊快照恢复（0.7.16）：已证/死路/活意图/STEP
+            // 入板，唯一下一步为首活意图；恢复后不播种清点
+            if let Some(snap) = &resume {
+                board.restore_resume(snap);
+                emit("主智能体", "续聊快照", "thinking", format!(
+                    "续聊快照恢复：goal={}；唯一下一步={}；已证 {} 死路 {} 活意图 {} STEP已对证 {:?}；禁止重新清点入口/重读已证文件",
+                    snap.goal, snap.next_action, snap.proven_facts.len(),
+                    snap.dead_routes.len(), snap.live_intents.len(),
+                    snap.step_verified));
+            }
             // 复现模式不 seed preflight 清单/锦标赛：检查点链
             // 已入板，清单与竞速意图只会打散顺序主链
             // G4 意图总账：播种前设配额，清单/方向/bootstrap/
             // reason/散行共用一本账（复现检查点链不设配额）
             let intent_cap = crate::blackboard::intent_quota_for_lanes(
                 workers.len());
-            if reproduce_plan.is_none() {
+            if reproduce_plan.is_none() && resume.is_none() {
                 board.set_intent_quota(intent_cap);
                 board.seed_preflight(&preflight);
+                board.seed_recon_tournament(task);
+            } else if resume.is_some() {
+                board.set_intent_quota(intent_cap.max(6));
             }
-            board.seed_recon_tournament(task);
             for line in user_owned.lines() {
                 let l = line.trim();
                 if l.to_ascii_lowercase().starts_with("hint:") || l.starts_with("提示：") {
@@ -1454,7 +1497,14 @@ fn execute_multi_impl(
             // 复现模式跳过 bootstrap 模型调用：检查点表即计划，
             // 不让 Planner 再编锦标赛假设打散顺序链
             let (plan_text, bootstrap_failed, recon_steps) =
-                if let Some(plan) = &reproduce_plan {
+                if let Some(snap) = &resume {
+                    // 续聊不重新 bootstrap 分诊/清点、不并行
+                    // 侦察入口：快照唯一下一步即计划（验收：
+                    // 续聊首轮无入口清点类意图）
+                    (format!("续聊快照确认（不重新清点，直接推进）：目标={}；唯一下一步={}；活意图 {} 条已入板",
+                        snap.goal, snap.next_action, snap.live_intents.len()),
+                     false, Vec::new())
+                } else if let Some(plan) = &reproduce_plan {
                     let table: Vec<String> = plan.checkpoints.iter()
                         .map(|c| format!("C{} {}｜期望：{}",
                             c.id, c.title, c.expect)).collect();
@@ -3467,7 +3517,7 @@ mod tests {
         let out = execute_multi_impl(&mock,
             &slots(&["main / m0", "sub1 / m1"]),
             "execute", 1800, "解题", &|_| {}, 1_500_000,
-            Duration::from_millis(200), None).unwrap();
+            Duration::from_millis(200), None, None).unwrap();
         assert!(out.steps.iter().any(|s| s.phase == "周期纠偏"),
             "应有周期纠偏步: {:?}", out.steps.iter().map(|s| &s.phase).collect::<Vec<_>>());
         let calls = mock.calls.lock().unwrap();

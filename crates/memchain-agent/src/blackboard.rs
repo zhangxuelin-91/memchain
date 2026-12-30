@@ -615,6 +615,15 @@ pub struct Blackboard {
     /// G4 意图总账配额：存活未完成意图上限（None 不限）。
     /// 播种/bootstrap/reason/散行共用一本账，不再三处叠加。
     pub intent_quota: Option<usize>,
+    /// 已对证 STEP 编号（0.7.16 跨轮持久化进续聊快照，
+    /// 续聊恢复后 guard 不再把已对证步推回起点）。
+    pub step_verified: std::collections::BTreeSet<usize>,
+    /// 续聊快照渲染块（恢复时钉入 render/render_compact）。
+    pub resume_block: String,
+    /// 近重复事实拦截计数（0.7.16 事实去重门诊断口径）。
+    pub dup_fact_blocked: usize,
+    /// 同文 Hint 重复拦截计数（guard 只记账不轰炸）。
+    pub hint_dup_blocked: usize,
 }
 
 /// 意图价值分（配额让位竞价）：成本低、引用带证据事实、
@@ -775,6 +784,48 @@ impl Blackboard {
     pub fn current_checkpoint(&self) -> Option<&Checkpoint> {
         self.reproduce.as_ref()?.checkpoints.iter()
             .find(|c| !self.checkpoint_done.contains(&c.id))
+    }
+    /// 续聊快照恢复（0.7.16）：已证事实/死路/活意图确定性
+    /// 入板，唯一下一步作首个活意图，goal 非 null 钉 objective，
+    /// 已对证 STEP 跨轮保留。续聊不重新清点入口、不重读已证。
+    pub fn restore_resume(&mut self, snap: &crate::resume::ResumeSnapshot) {
+        if !snap.goal.trim().is_empty() {
+            self.objective = snap.goal.clone();
+        }
+        self.resume_block = snap.render_prompt();
+        self.step_verified.extend(snap.step_verified.iter().copied());
+        let anchor = self.add_fact_evidence(
+            &format!("续聊快照恢复：目标={}；唯一下一步={}；已证 {} 条、死路 {} 条、活意图 {} 条（停止落盘，禁止重新清点入口/重读已证文件）",
+                snap.goal, snap.next_action, snap.proven_facts.len(),
+                snap.dead_routes.len(), snap.live_intents.len()),
+            "resume-snapshot",
+            Some("续聊快照（上轮停止落盘，非本轮工具实测）"));
+        for f in &snap.proven_facts {
+            self.add_fact_evidence(
+                &format!("已证（快照引用，不重读）：{f}"),
+                "resume-snapshot",
+                Some("上轮已证事实快照引用"));
+        }
+        for d in &snap.dead_routes {
+            self.add_fact_evidence(
+                &format!("死路（快照账本，同族无差异复活硬拦截）：{d}"),
+                "resume-snapshot",
+                Some("上轮淘汰账本快照引用"));
+        }
+        // 唯一下一步先入板，活意图随后（去重门防重复拆）
+        if !snap.next_action.trim().is_empty() {
+            self.add_intent(&snap.next_action, vec![anchor], "resume-snapshot");
+        }
+        for i in &snap.live_intents {
+            let text = i.splitn(2, ' ').nth(1).unwrap_or(i);
+            if text != snap.next_action {
+                self.add_intent(text, vec![anchor], "resume-snapshot");
+            }
+        }
+        self.log("board", "resume-restored",
+            format!("快照恢复：已证 {} 死路 {} 活意图 {} STEP已对证 {:?}",
+                snap.proven_facts.len(), snap.dead_routes.len(),
+                snap.live_intents.len(), snap.step_verified));
     }
     /// 侦察画像先行 + 假设锦标赛开局播种（提速文献
     /// 2026-12-28）：生产路径开题显式调用，确定性画像
@@ -1027,6 +1078,23 @@ impl Blackboard {
                     .filter(|e: &String| !e.is_empty());
             }
             return f.id;
+        }
+        // 0.7.16 事实入板去重门：近重复（同文件/同结论换
+        // 说法重读重摘要）不新编号，只回旧 F 编号引用——
+        // 日志实测近重复涉及 24.6% 事实，越积上下文越脏。
+        // 纠错/证伪行豁免（新结论必须入板）；阈值二元组
+        // Jaccard>=0.85 只拦换皮，不拦同族新参数结论。
+        if !t.contains("纠错") && !t.contains("证伪") {
+            let dup = self.facts.iter().rev().take(300)
+                .find(|f| f.id != 0 && !self.refuted.contains(&f.id)
+                    && intent_similarity(&f.text, &t) >= 0.85)
+                .map(|f| f.id);
+            if let Some(fid) = dup {
+                self.dup_fact_blocked += 1;
+                self.log(source, "fact-dup-blocked",
+                    format!("近重复事实拦截，复用 F{fid}：{}", t.chars().take(80).collect::<String>()));
+                return fid;
+            }
         }
         let id = self.facts.len();
         self.facts.push(Fact {
@@ -1379,8 +1447,25 @@ impl Blackboard {
         let t = text.trim();
         if t.is_empty() { return; }
         let now = board_now_ms();
-        if self.hints.iter().any(|h| h.text == t && h.target == target
-            && now.saturating_sub(h.created_ms) < 120_000) { return; }
+        // 0.7.16 guard 只记账不轰炸：同文同目标 Hint 全程
+        // 只入一次（旧 120s 窗口让同一句 CHECK 门控跨轮
+        // 反复入板，日志 guard 占 hints 91.2%），后续只计数。
+        if self.hints.iter().any(|h| norm_key(&h.text) == norm_key(t)
+            && h.target == target) {
+            self.hint_dup_blocked += 1;
+            return;
+        }
+        // hints 封顶防噪声海：超 200 条丢最旧已吸收
+        if self.hints.len() >= 200 {
+            if let Some(pos) = self.hints.iter()
+                .position(|h| !h.absorbed_by_all.is_empty()) {
+                self.hints.remove(pos);
+                for (i, h) in self.hints.iter_mut().enumerate() { h.id = i; }
+                for c in self.hint_cursors.values_mut() {
+                    *c = c.saturating_sub(1);
+                }
+            }
+        }
         let id = self.hints.len();
         self.hints.push(Hint {
             id, text: t.to_string(), source: source.to_string(),
@@ -2099,6 +2184,7 @@ impl Blackboard {
     }
     pub fn render(&self) -> String {
         let mut s = format!("【黑板 fact-intent】（指纹 {}）\n事实（不可变，只追加）：\n", self.fingerprint);
+        if !self.resume_block.is_empty() { s.push_str(&self.resume_block); }
         for f in &self.facts {
             let mark = if self.refuted.contains(&f.id) {
                 "（已证伪）"
@@ -2180,6 +2266,7 @@ impl Blackboard {
             else { format!("{}…", t.chars().take(n).collect::<String>()) }
         };
         let mut s = format!("【黑板 fact-intent】（指纹 {}）\n事实（F0 为总任务题面；不可变，只追加）：\n", self.fingerprint);
+        if !self.resume_block.is_empty() { s.push_str(&self.resume_block); }
         // 关键事实钉住：多时折叠中段无证据 fact（分诊/带证据/
         // 最近 6 条永留，与下方 >24 条截断叠加）
         let fold = self.facts.len() > 12;
@@ -2754,6 +2841,17 @@ impl SharedBlackboard {
         self.lock().add_hint_to(text, source, target)
     }
     pub fn is_reproduce(&self) -> bool { self.lock().is_reproduce() }
+    /// 续聊快照恢复入板（0.7.16）。
+    pub fn restore_resume(&self, snap: &crate::resume::ResumeSnapshot) {
+        self.lock().restore_resume(snap);
+    }
+    /// 已对证 STEP 同步入板（快照落盘口径）。
+    pub fn note_step_verified(&self, steps: &[usize]) {
+        self.lock().step_verified.extend(steps.iter().copied());
+    }
+    pub fn step_verified(&self) -> Vec<usize> {
+        self.lock().step_verified.iter().copied().collect()
+    }
     pub fn note_intent_failure(&self, id: usize, worker: &str) -> bool {
         self.lock().note_intent_failure(id, worker)
     }

@@ -539,6 +539,7 @@ impl<C> FailoverCaller<C> {
             book: Mutex::new(book),
         }
     }
+    pub fn inner(&self) -> &C { &self.inner }
     fn lock(&self) -> std::sync::MutexGuard<'_, FailoverBook> {
         self.book.lock().unwrap_or_else(|e| e.into_inner())
     }
