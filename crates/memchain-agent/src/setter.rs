@@ -124,7 +124,9 @@ pub fn hypothesis_from_intent(text: &str, refs: usize,
     let hit = |ks: &[&str]| ks.iter()
         .filter(|k| low.contains(*k) || text.contains(*k)).count() as u32;
     let anomalies = hit(&["异常", "巧路", "关键点", "出题人",
-        "刻意", "为什么这样", "非预期"]);
+        "刻意", "为什么这样", "非预期", "埋点", "特殊参数",
+        "冗余", "多余字段", "自定义", "非标准", "边界值",
+        "版本锁定", "注释提示", "隐藏字段", "校验逻辑"]);
     let brute = hit(&["穷举", "爆破", "brute", "全量", "枚举全部"]);
     let (cost_s, steps) = if text.contains("成本:低")
         || text.contains("成本：低") { (30, 3) }
@@ -173,6 +175,35 @@ impl Coverage {
                     "逐项"].iter().any(|k| f.contains(k))
             }),
         }
+    }
+}
+
+/// 题面异常清单（0.7.17 巧路不靠猜）：确定性扫题面埋点信号，
+/// bootstrap 逐项交代「为什么这样设计」才准提假设——解释异常
+/// 的假设先验，不解释任何异常的猜测降权。通用信号不针对单题。
+pub fn anomaly_checklist(task: &str) -> Vec<&'static str> {
+    let low = task.to_ascii_lowercase();
+    let has = |ks: &[&str]| ks.iter()
+        .any(|k| low.contains(k) || task.contains(k));
+    let mut v = vec![];
+    if has(&["自定义", "custom", "魔改", "改版"]) { v.push("自定义/魔改算法或协议（为何不用标准实现）"); }
+    if has(&["冗余", "多余", "unused", "保留字段", "reserved"]) { v.push("冗余/保留字段（多半是埋点或旁路）"); }
+    if has(&["特殊参数", "特殊值", "magic", "魔数", "常量"]) { v.push("特殊参数/魔数/刻意常量（解释其取值）"); }
+    if has(&["版本", "version"]) { v.push("版本锁定（旧版本已知缺陷/行为差异）"); }
+    if has(&["边界", "极值", "上限", "长度限制", "max"]) { v.push("边界/长度限制（极值处行为）"); }
+    if has(&["注释", "hint", "提示", "readme"]) { v.push("注释/提示文本（出题人留的路标）"); }
+    if has(&["校验", "check", "verify", "比较"]) { v.push("校验逻辑形态（逐字/逐块/时序/可逆）"); }
+    if has(&["隐藏", "hidden", "备用", "debug", "调试"]) { v.push("隐藏/备用/调试入口"); }
+    if has(&["随机", "random", "seed", "种子"]) { v.push("随机源/种子（可预测性）"); }
+    if has(&["编码", "encode", "base64", "异或", "xor"]) { v.push("编码/异或层（可逆变换链）"); }
+    v
+}
+pub fn anomaly_brief(task: &str) -> String {
+    let list = anomaly_checklist(task);
+    if list.is_empty() {
+        "题面异常清单：题面未扫到显式埋点信号，先侦察画像再逐项列异常（参数/字段/常量/校验为何这样设计），假设必须解释至少一项异常才提，不许无异常支撑乱猜；穷举/爆破排最后，巧路探针证伪完才准上。".into()
+    } else {
+        format!("题面异常清单（逐项交代为什么这样设计，假设解释异常多者先验、不解释者降权，穷举排最后）：{}", list.join("；"))
     }
 }
 
@@ -252,6 +283,16 @@ mod tests {
         assert!(!c2.may_report_exhausted());
         assert!(c2.uncovered().contains(&"工具链"));
         assert!(c2.uncovered().contains(&"题面异常未逐项交代"));
+    }
+    #[test] fn anomaly_checklist_clever_first() {
+        let list = anomaly_checklist("自定义异或校验，带冗余保留字段和魔数常量，版本锁定");
+        assert!(list.len() >= 4, "{list:?}");
+        assert!(anomaly_brief("拿 flag").contains("不许无异常支撑乱猜"));
+        // 解释异常的巧路假设排在穷举前（调度先验）
+        let clever = hypothesis_from_intent(
+            "巧路：冗余字段是埋点，校验逻辑可逆[成本:低]", 2, 0.8);
+        let brute = hypothesis_from_intent("全量穷举爆破", 2, 0.8);
+        assert!(probe_value(&clever, 400) > probe_value(&brute, 400));
     }
     #[test] fn wiring_affordance_hint() {
         let hint = affordance_hint("拿 flag", &["chall.elf".into()]);

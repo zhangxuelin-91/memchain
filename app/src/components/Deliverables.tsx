@@ -1050,7 +1050,14 @@ export function DeliverableCard({ file, onMention }: {
       }
       return;
     }
-    if (way === 'mention') { onMention?.(file.path); return; }
+    if (way === 'mention') {
+      // 无 onMention 的卡（消息内最终产物）走全局事件进输入框，
+      // 不再是点了没反应的死控件（0.7.17）
+      if (onMention) onMention(file.path);
+      else dispatchEvent(new CustomEvent('memchain:mention-file',
+        { detail: file.path }));
+      return;
+    }
     if (way === 'system' || way === 'reveal') {
       try {
         await api.openFileExternal(readPath,

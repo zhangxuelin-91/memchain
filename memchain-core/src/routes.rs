@@ -3284,7 +3284,13 @@ fn pure_identity_ask(text: &str) -> bool {
             .iter().any(|k| t.contains(k))
 }
 fn identity_answer(provider: &str, model: &str, version: &str) -> String {
-    format!("我是忆链 MemChain（记忆的忆、链接的链），由 BEST 制作{}。本轮实际模型是 {provider} / {model}。架构是 TAG+RAG+SLC 分层记忆 + 黑板多智能体 + 局域网协同，第三方模型导入、不内置模型，Tauri+Rust+React。",
+    // 0.7.17 无模型也直答身份（不被「还没选模型」错误劫持/漏答）
+    let model_part = if provider.is_empty() || model.is_empty() {
+        "当前还没配置/选中模型（到设置 → 模型添加提供商后对话框选模型即可用）".to_string()
+    } else {
+        format!("本轮实际模型是 {provider} / {model}")
+    };
+    format!("我是忆链 MemChain（记忆的忆、链接的链），由 BEST 制作{}。{model_part}。架构是 TAG+RAG+SLC 分层记忆 + 黑板多智能体 + 局域网协同，第三方模型导入、不内置模型，Tauri+Rust+React。",
         if version.is_empty() { String::new() } else { format!("，版本 {version}") })
 }
 
@@ -3312,21 +3318,14 @@ pub(crate) fn handle_chat_send(req: &Json, emit: &mut (dyn FnMut(Json) + Send)) 
         }
         http_body(status, pairs)
     };
-    let (provider_id, model) = resolve_slot(req, &b);
-    let (provider_id, model) = match (provider_id, model) {
-        (Some(p), Some(m)) if !p.is_empty() && !m.is_empty() => (p, m),
-        _ => {
-            return pre_err(
-                400,
-                "还没选模型：到设置 → 模型添加提供商，再在对话框选模型".to_string(),
-            )
-        }
-    };
     let raw_messages = match b.get("messages") {
         Some(Json::Arr(items)) if !items.is_empty() => items.clone(),
         _ => return pre_err(400, "消息不能为空".to_string()),
     };
-    // 纯身份问宿主直答：零 token 毫秒级，不进工具环/记忆/知识组装
+    let (provider_id, model) = resolve_slot(req, &b);
+    // 纯身份问宿主直答（0.7.17 前置于选模型校验）：无模型也答
+    // 身份+明示未配置，不被「还没选模型」错误劫持；零 token
+    // 毫秒级，不进工具环/记忆/知识组装
     {
         let last_user = raw_messages.iter().rev()
             .find(|m| m.get("role").and_then(|v| v.as_str()) == Some("user"))
@@ -3339,12 +3338,23 @@ pub(crate) fn handle_chat_send(req: &Json, emit: &mut (dyn FnMut(Json) + Send)) 
             emit(Json::Obj(vec![
                 ("ok".into(), Json::Bool(true)),
                 ("event".into(), s("delta")),
-                ("content".into(), s(identity_answer(&provider_id, &model, &version))),
+                ("content".into(), s(identity_answer(
+                    provider_id.as_deref().unwrap_or(""),
+                    model.as_deref().unwrap_or(""), &version))),
                 ("reasoningContent".into(), s("")),
             ]));
             return http_ok(vec![("phase".into(), s("stream"))]);
         }
     }
+    let (provider_id, model) = match (provider_id, model) {
+        (Some(p), Some(m)) if !p.is_empty() && !m.is_empty() => (p, m),
+        _ => {
+            return pre_err(
+                400,
+                "还没选模型：到设置 → 模型添加提供商，再在对话框选模型".to_string(),
+            )
+        }
+    };
     let mut messages = parse_chat_messages(&b);
     // 上下文打包：超预算时早期对话只留提炼摘要、废话丢弃，
     // 最近原文与当前问题保留，提高窗口利用率（原文仍在记录里）
@@ -9984,6 +9994,10 @@ mod tests {
         assert!(!pure_identity_ask("帮我分析这个模型为什么慢"));
         let card = identity_block("wb", "cn:deepseek-v4.1-flash", "0.7.13");
         assert!(card.contains("忆链 MemChain") && card.contains("BEST"));
+        // 0.7.17 无模型自知不劫持：直答身份并明示未配置
+        let no_model = identity_answer("", "", "0.7.17");
+        assert!(no_model.contains("忆链 MemChain")
+            && no_model.contains("还没配置/选中模型"));
         assert!(card.contains("wb / cn:deepseek-v4.1-flash"));
         assert!(card.contains("链接的链"));
     }

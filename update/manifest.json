@@ -1,8 +1,8 @@
 {
-  "version": "0.7.16",
-  "packageUrl": "package-0.7.16.json",
-  "sha256": "ddbef9a594e24317890e3abb82511443ee7114099720883441eb3e8efe79d5f5",
-  "notes": "0.7.16：续聊快照停止落盘（goal非null/已证TopN/死路族/活意图≤6/唯一下一步/汇总先落盘崩溃续发）+已试账本硬拦截（换脚本名/死路同族无差异复活拦，实质差异放行，校验豁免）+事实近重复去重门+guard Hint只记账+STEP已对证跨轮；含core改动须装≥0.7.16安装包，installer沿用0.7.14待回填",
+  "version": "0.7.17",
+  "packageUrl": "package-0.7.17.json",
+  "sha256": "b410f1fabe02e6ae9e19e9f140e670175694e12221f66bbd0b8be8d81bc0a1dd",
+  "notes": "0.7.17：前端全面打磨（每模块光晕跟随鼠标量化步进、交付卡引用到对话全入口接线、自知无模型直答不劫持）+CTF巧路（题面异常清单逐项交代、假设解释异常先验、穷举让位巧路探针）；含core改动须装≥0.7.17安装包，installer沿用0.7.16待回填",
   "installer": {
     "version": "0.7.16",
     "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.7.16/MemChain_0.7.16_x64-setup.exe",

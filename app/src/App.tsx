@@ -545,6 +545,20 @@ export default function App() {
   const [bulkDelete, setBulkDelete] = useState(false);
   const [insertRequest, setInsertRequest] = useState<
     { text: string; nonce: number } | null>(null);
+  // 0.7.17 交付卡「引用到对话」全入口接线：消息内/右栏/底部条
+  // 任一卡片无 onMention 时发此事件，统一进输入框（原消息内卡
+  // 没传 onMention 是死控件，点了没反应）。
+  useEffect(() => {
+    const onMentionFile = (e: Event) => {
+      const rel = (e as CustomEvent<string>).detail;
+      if (!rel) return;
+      setInsertRequest({ text: `@文件：${rel} `, nonce: Date.now() });
+      s.showNotice(`已把 @文件：${rel} 放进输入框，发送时展开文件内容`);
+    };
+    addEventListener('memchain:mention-file', onMentionFile);
+    return () => removeEventListener('memchain:mention-file', onMentionFile);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
   // 引用篮：选区/气泡横拖/右击回复/多选/收藏夹引用进输入框上方，
   // 逐条可删可清空；发送拼多个【引用：来源·谁说的】块+用途说明
   const [quotes, setQuotes] = useState<QuoteItem[]>([]);
@@ -819,6 +833,7 @@ export default function App() {
     // 指针逐帧改 background-image 逼整面 backdrop 重糊，hover
     // 柔光与玻璃面都在；②同 target 不重跑近百选择器 closest；
     // ③rect 缓存 200ms 不逐帧量布局；④只写真变了的变量；
+    // 0.7.17 大模块光晕改量化跟随（不再居中写死），reduced-motion 上面已整关；
     // ⑤滚动/失焦/切后台立即复位，不让光晕在滚动中追赶重绘。
     let lastKey = '';
     let lastTarget: EventTarget | null = null;
@@ -859,10 +874,13 @@ export default function App() {
       const dy = (e.clientY - r.top) / r.height - 0.5;
       const small = r.width <= 220 && r.height <= 64;
       const big = r.width > 420 || r.height > 180;
-      // 大元素光晕静态居中（只写一次，key 恒定后续帧全跳过）；
-      // 小控件柔光量化 5% 步进跟随，面积小重绘便宜
-      const gx = big ? 50 : Math.round((dx + 0.5) * 20) * 5;
-      const gy = big ? 50 : Math.round((dy + 0.5) * 20) * 5;
+      // 0.7.17 Avery：每模块光晕跟随鼠标，不再大元素写死
+      // 中间。性能靠 rAF 节流+量化步进+只写变化变量：大模块
+      // 4% 步进（光心真跟手、重绘次数封顶），小控件 5% 步进；
+      // 磁吸位移仍只给小/中控件，大模块只光跟随不位移防布局抖。
+      const step = big ? 25 : 20;
+      const gx = Math.round((dx + 0.5) * step) * (100 / step);
+      const gy = Math.round((dy + 0.5) * step) * (100 / step);
       const mx = big ? 0 : Math.round(dx * (small ? 9 : 7) * 2) / 2;
       const my = big ? 0 : Math.round(dy * (small ? 7 : 6) * 2) / 2;
       const key = `${gx}|${gy}|${mx}|${my}`;

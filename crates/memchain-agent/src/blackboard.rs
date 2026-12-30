@@ -2126,7 +2126,20 @@ impl Blackboard {
                 (-(gain * 100.0) as i64, i.id)
             }).collect();
         scored.sort();
+        // 0.7.17 巧路优先于穷举（方向明确才执行重活）：还有
+        // 未认领的低成本探针/巧路意图时，穷举/爆破意图本轮
+        // 让位不认领；探针全在跑或已结算才轮到穷举兜底。
+        let cheap_waiting = self.intents.iter().any(|i| {
+            !i.done && i.eliminated.is_none() && ready.contains(&i.id)
+                && i.claimed_by.is_none() && intent_cost(&i.text) <= 1
+                && !is_brute_intent(&i.text)
+        });
         for (_, id) in scored {
+            if cheap_waiting {
+                if let Some(i) = self.intents.iter().find(|x| x.id == id) {
+                    if is_brute_intent(&i.text) { continue; }
+                }
+            }
             if self.claim(id, worker, now_ms, lease_ms) { return Some(id); }
         }
         None
@@ -2490,6 +2503,15 @@ pub fn intent_cost(text: &str) -> usize {
     if ["探针","grep","strings","checksec","list_dir","列目录","curl","基线","env_check"].iter().any(|k| t.contains(k) || text.contains(k)) { return 1; }
     2
 }
+/// 穷举类意图判定（0.7.17 claim 让位用）：爆破/全量枚举/
+/// 字典攻击等重活，巧路探针未跑完不先认领。
+pub fn is_brute_intent(text: &str) -> bool {
+    let low = text.to_ascii_lowercase();
+    ["穷举", "爆破", "brute", "全量枚举", "枚举全部", "字典攻击",
+     "hashcat", "john"].iter()
+        .any(|k| low.contains(k) || text.contains(k))
+        && !text.contains("证伪") && !text.contains("探针")
+}
 fn evidence_level(facts: &[Fact], refs: &[usize]) -> i64 {
     let mut lvl = 0;
     for r in refs {
@@ -2663,7 +2685,8 @@ pub fn bootstrap_prompt(task: &str, lanes: usize) -> String {
     // 最前，动态任务在尾，各路/各轮共享同一前缀；0.7.7 C路
     // affordance 工具提示随任务信号生成，置于动态尾部
     let user_owned = user_task_of(task);
-    let hint = format!("{}\n{}", crate::direction::direction_brief(&user_owned),
+    let hint = format!("{}\n{}\n{}", crate::direction::direction_brief(&user_owned),
+        crate::setter::anomaly_brief(&user_owned),
         crate::setter::affordance_hint(&user_owned,
         &crate::solution_gate::extract_attachments(&user_owned)));
     format!(
