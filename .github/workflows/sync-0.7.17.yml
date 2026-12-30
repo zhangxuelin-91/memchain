@@ -25,14 +25,16 @@ jobs:
           sha256sum /tmp/memchain-repo-0.7.17.zip
           rm -rf /tmp/src && mkdir -p /tmp/src
           unzip -q /tmp/memchain-repo-0.7.17.zip -d /tmp/src
-          echo "--- zip root ---"
-          ls -la /tmp/src
-          test -f /tmp/src/package.json
-          test -f /tmp/src/src-tauri/tauri.conf.json
-          test -f /tmp/src/update/manifest.json
-          grep -q '"version": "0.7.17"' /tmp/src/package.json
-          grep -q '"version": "0.7.17"' /tmp/src/update/manifest.json
-          rsync -a --delete --exclude='.git/' --exclude='.github/' /tmp/src/ ./
+          SRC=/tmp/src
+          if [ -d /tmp/src/memchain ]; then SRC=/tmp/src/memchain; fi
+          echo "--- source root: $SRC ---"
+          ls -la "$SRC"
+          test -f "$SRC/package.json"
+          test -f "$SRC/src-tauri/tauri.conf.json"
+          test -f "$SRC/update/manifest.json"
+          grep -q '"version": "0.7.17"' "$SRC/package.json"
+          grep -q '"version": "0.7.17"' "$SRC/update/manifest.json"
+          rsync -a --delete --exclude='.git/' --exclude='.github/' "$SRC/" ./
           python3 - <<'PY'
           import json
           with open('/tmp/old-manifest.json') as f:
