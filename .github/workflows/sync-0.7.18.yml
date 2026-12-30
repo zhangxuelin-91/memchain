@@ -26,11 +26,11 @@ jobs:
           rsync -a --exclude '.git' --exclude '.github/workflows' "$SRC/" ./
           jq --slurpfile old /tmp/old-manifest.json '.installer = $old[0].installer' update/manifest.json > /tmp/manifest.json && mv /tmp/manifest.json update/manifest.json
           rm -f .github/workflows/sync-0.7.18.yml
-          grep -q '"version": "0.7.18"' package.json
-          grep -q '^version = "0.7.18"' Cargo.toml
+          test "$(jq -r .version src-tauri/tauri.conf.json)" = "0.7.18"
+          test "$(jq -r .version app/package.json)" = "0.7.18"
           grep -q '^version = "0.7.18"' src-tauri/Cargo.toml
-          grep -q '"version": "0.7.18"' src-tauri/tauri.conf.json
           test "$(jq -r .version update/manifest.json)" = "0.7.18"
+          head -5 update/notes.md | grep -q '0.7.18'
           test "$(jq -r .installer.version update/manifest.json)" = "0.7.17"
           cat update/manifest.json
           git config user.name github-actions[bot]
