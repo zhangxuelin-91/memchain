@@ -8,12 +8,34 @@ import { triageTask, scanFlags, verifyGoalTriple, labelMemoryHint, longReasoning
 import { scoreMemoryHint, rankHypotheses, hypothesisScore, factGraph, verificationCouncil } from './pipeline.mjs';
 import { isRacingPair } from './keypoints.mjs';
 import { detectNoSolutionClaim, assessNoSolutionEvidence, pivotIntents, reconProfile, tournamentIntents, observerHints, summarizeToolOutput } from './solution-gate.mjs';
+import { assemblePromptShards, capKeepHeadTail } from './prompt-cache.mjs';
+export { assemblePromptShards, normalizeCacheUsage, cacheUsageText, commonPrefixChars, shardMetaOf } from './prompt-cache.mjs';
 export { detectNoSolutionClaim, assessNoSolutionEvidence, pivotIntents, reconProfile, tournamentIntents, observerHints, summarizeToolOutput };
 export { triageTask, scanFlags, verifyGoalTriple, labelMemoryHint };
 export function estimateTokensJs(text) {
   if (!text) return 0;
   const cjk = (text.match(/[一-鿿぀-ヿ가-힯]/g) || []).length;
   return Math.ceil(cjk / 1.6 + (text.length - cjk) / 4);
+}
+// 累计差分估算（权重审计 P0：逐 delta 向上取整，1000 个
+// 单字符 delta 估 1000 token、整段约 250，预算随分片虚高
+// 数倍）。push 返回本增量 token（累计估算差分），总量与
+// 整段 estimateTokensJs 同口径，不随分片数膨胀。
+export function makeDeltaEstimator() {
+  let len = 0, cjk = 0, prev = 0;
+  return {
+    push(text) {
+      const t = String(text ?? '');
+      if (!t) return 0;
+      len += t.length;
+      cjk += (t.match(/[一-鿿぀-ヿ가-힯]/g) || []).length;
+      const total = Math.ceil(cjk / 1.6 + (len - cjk) / 4);
+      const inc = Math.max(0, total - prev);
+      prev = total;
+      return inc;
+    },
+    get total() { return prev; },
+  };
 }
 // 方法论骨架（克制注入：工具齐全时长 prompt 反降性能，
 // 只留分诊/证伪/证据/防投毒骨架，与 Rust METHODOLOGY 一致）
@@ -28,20 +50,9 @@ export const TOOL_CALL_SOFT_CAP = 240;
 export const BATCH_PROBE_DIRECTIVE = '【批量探针】相互独立的只读探针（read_file/list_dir/recon_file/read_image/env_check 无 need/http GET）一轮发齐多个 tool_calls，不要逐个等结果，系统真并行执行；write_file/run_command/env_install/extract_archive/有副作用或依赖前一步结果的调用串行保序，不要同批乱发。';
 // 头尾截断并注明（保留头 70%/尾 30%，注明计入帽内）
 export function capSystemPrompt(text, cap = SYSTEM_PROMPT_CAP_CHARS) {
-  const t = String(text ?? '');
-  if (t.length <= cap) return t;
-  const note = `\n…（系统提示帽 ${cap} 字：本块原 ${t.length} 字已截断，保留头尾；Skill/黑板正文入帽）…\n`;
-  if (cap <= note.length + 20) return t.slice(0, cap);
-  const keep = cap - note.length;
-  const head = Math.floor(keep * 7 / 10);
-  return t.slice(0, head) + note + t.slice(t.length - (keep - head));
-}
-// 分段入帽：固定段（方法论/协议/职责尾）全留，中间
-// 黑板/任务段按剩余预算截断，合计 ≤帽
-function capPromptParts(prefix, middle, suffix) {
-  const budget = SYSTEM_PROMPT_CAP_CHARS - prefix.length - suffix.length;
-  const mid = budget > 0 ? capSystemPrompt(middle, budget) : '';
-  return capSystemPrompt(prefix + mid + suffix);
+  // 头尾截断、标记恒定文案不带原长：旧版标记含原长数字，
+  // 每轮长度一变前缀就在标记处分叉、自动前缀缓存全失。
+  return capKeepHeadTail(text, cap);
 }
 // 真实工具事件门控（假 flag 防护）：GOAL 早停不能只凭模型
 // 自写证据措辞。运行时（server laneToolEvent）把真工具执行
@@ -174,21 +185,55 @@ export function toolOutputVerified(text, name = '', args = '', written, trusted)
   return /\bcorrect\b|\baccepted\b|\bverified\b|verification\s+(passed|success)|all tests passed|test result:\s*ok|\bpassed\b|验证通过|校验通过|验证一致|校验一致|往返一致|复现一致|提交成功|验证成功|校验成功|恭喜|congratulations/i.test(t);
 }
 const stripSuspect = v => String(v).replace(/（疑似诱饵）$/, '');
+// 三分片稳定前缀（0.7.21）：分片1 系统提示（方法论+协议，
+// 全路逐字相同）→分片2 任务卡（F0）→分片3 黑板账本
+// （只追加）→动态尾部（本路职责/intent/Hint/黑板状态）。
+// 职责文本各路不同，进尾部不进前缀，各路共享最长前缀吃
+// 自动前缀缓存；旧版 bootstrap/reason 把职责+Hint 塞在
+// 任务/黑板之前，Hint 一变整段前缀作废。
+const SYSTEM_SHARD = `${METHODOLOGY}${BOARD_PROTOCOL}`;
+// 任务卡统一形制：bootstrap 与 explore/reason 的 F0 逐字
+// 相同，跨路公共前缀能穿过任务卡（旧 bootstrap 裸 task、
+// explore 是 F0 行，前缀在任务卡处就分叉）。超长按 F0
+// 自身确定性折叠，任务内不变。
+export function taskCardOf(task) {
+  let card = `F0 [origin] ${String(task ?? '')}`;
+  if (card.length > 2400)
+    card = card.slice(0, 1600)
+      + '\n…（F0 中段注入块已折叠，全文见 bootstrap）…\n'
+      + card.slice(-800);
+  return card;
+}
+// board 入参兼容两种形制：renderCacheShards() 的
+// {taskCard, board, tail}（新，账本只追加+状态尾部）或
+// renderCompact() 字符串（旧调用/测试，整段作分片3）。
+function boardShardsOf(boardRender, taskFallback = '') {
+  if (boardRender && typeof boardRender === 'object')
+    return { taskCard: String(boardRender.taskCard ?? ''),
+      board: String(boardRender.board ?? ''),
+      status: String(boardRender.tail ?? '') };
+  const text = String(boardRender ?? '');
+  return { taskCard: text.includes('F0 ') ? '' : String(taskFallback ?? ''),
+    board: text, status: '' };
+}
 export function bootstrapPrompt(task, hints = []) {
   const hintText = hints.length ? `\n人注入 Hint（本轮必须吸收）：\n${hints.join('\n')}` : '';
-  // 稳定前缀在前（方法论+协议各路各轮不变，缓存友好），
-  // 任务拼尾部；职责只分诊/拆意图/纠偏（简单题一步可达
-  // 才直解 GOAL，难度路由单路时不另开多路）。
-  const prefix = `${METHODOLOGY}${BOARD_PROTOCOL}\n你是超级智能体首路（bootstrap/Planner）：职责边界：你只做分诊/拆意图/纠偏，不完整解题、不长推理（防跑偏靠黑板护栏不靠主路全量思考）；先快速分诊，前几行就把已确认的关键事实逐行写 FACT 入板（其余路等你的首批事实入板后并行，别憋到最后才写），一步可达目标才直解写 GOAL，否则先逐行写至少 3 条 HYPOTHESIS[强/中/弱]: 假设（每条带证伪条件），再逐行写 INTENT[F编号]: 意图[成本:低/中/高]交给各路执行（必须引用你刚写的事实，实在无事实可引才引用 F0 题面；分诊已入板，先验最便宜的假设；路数多于路线时同一关键点可派异构方法竞速，意图标[竞速:方法]，先命中先停，不必互不重叠切分）。${hintText}\n\n`;
-  return capPromptParts(prefix, String(task ?? ''), '');
+  // 职责只分诊/拆意图/纠偏（简单题一步可达才直解 GOAL，
+  // 难度路由单路时不另开多路）；职责+Hint 进动态尾部。
+  const tail = `你是超级智能体首路（bootstrap/Planner）：职责边界：你只做分诊/拆意图/纠偏，不完整解题、不长推理（防跑偏靠黑板护栏不靠主路全量思考）；先快速分诊，前几行就把已确认的关键事实逐行写 FACT 入板（其余路等你的首批事实入板后并行，别憋到最后才写），一步可达目标才直解写 GOAL，否则先逐行写至少 3 条 HYPOTHESIS[强/中/弱]: 假设（每条带证伪条件），再逐行写 INTENT[F编号]: 意图[成本:低/中/高]交给各路执行（必须引用你刚写的事实，实在无事实可引才引用 F0 题面；分诊已入板，先验最便宜的假设；路数多于路线时同一关键点可派异构方法竞速，意图标[竞速:方法]，先命中先停，不必互不重叠切分）。${hintText}`;
+  return assemblePromptShards({ system: SYSTEM_SHARD,
+    taskCard: taskCardOf(task), board: '', tail,
+    cap: SYSTEM_PROMPT_CAP_CHARS }).text;
 }
 export function reasonPrompt(task, boardRender, hints = []) {
   const hintText = hints.length ? `\n人注入 Hint（本轮必须吸收）：\n${hints.join('\n')}` : '';
-  // 任务即黑板 F0，不再另塞一遍 task（与 explore 同口径省 token）；
-  // task 参数保留兼容调用方，黑板缺 F0 时才兜底带上。
-  const taskPart = String(boardRender || '').includes('F0 ') ? '' : `\n任务：${task}`;
-  const prefix = `${METHODOLOGY}${BOARD_PROTOCOL}\n你是主智能体（Planner/reason）：职责只限纠偏/重规划，不解题、不复述各路产出、不长分析；只输出协议行（GOAL/INTENT/ELIMINATE），最多 8 行。读黑板全图判目标是否已达成、按 explore 新事实改计划。达成必须写 GOAL[F编号]: 结论引用支撑事实；未达成逐行写新的 INTENT[F编号]: 意图（必须引用已有事实，无引用被拒），与已证伪事实矛盾的意图写 ELIMINATE I编号: 理由；零突破/无新意图时不许收尾判死：必须提换思路意图（出题人角度找巧路/假设锦标赛可证伪小步验证/换入口数据源工具/复核前提误读，至少一条与已淘汰方向互斥）。${taskPart}\n`;
-  return capPromptParts(prefix, String(boardRender ?? ''), hintText);
+  // 任务卡即黑板 F0，不再另塞一遍 task（与 explore 同口径
+  // 省 token）；旧字符串形制缺 F0 时才兜底带上。
+  const sh = boardShardsOf(boardRender, task);
+  const tail = `${sh.status ? `${sh.status}\n` : ''}你是主智能体（Planner/reason）：职责只限纠偏/重规划，不解题、不复述各路产出、不长分析；只输出协议行（GOAL/INTENT/ELIMINATE），最多 8 行。读黑板全图判目标是否已达成、按 explore 新事实改计划。达成必须写 GOAL[F编号]: 结论引用支撑事实；未达成逐行写新的 INTENT[F编号]: 意图（必须引用已有事实，无引用被拒），与已证伪事实矛盾的意图写 ELIMINATE I编号: 理由；零突破/无新意图时不许收尾判死：必须提换思路意图（出题人角度找巧路/假设锦标赛可证伪小步验证/换入口数据源工具/复核前提误读，至少一条与已淘汰方向互斥）。${hintText}`;
+  return assemblePromptShards({ system: SYSTEM_SHARD,
+    taskCard: sh.taskCard, board: sh.board, tail,
+    cap: SYSTEM_PROMPT_CAP_CHARS }).text;
 }
 // 近重复意图拦截：归一化后字符二元组 Jaccard>=0.82 视为
 // 同一意图换说法，拦截不入板（防多路重复探索同一方向
@@ -203,15 +248,15 @@ export function intentSimilarity(a, b) {
   let hit = 0; for (const g of A) if (B.has(g)) hit++;
   return hit / (A.size + B.size - hit);
 }
-// explore 提示不另塞 task：黑板 F0 即总任务题面，重复塞
+// explore 提示不另塞 task：任务卡分片即 F0 题面，重复塞
 // 一遍每路每轮白烧（task 还含知识注入块时更贵）。
 export function explorePrompt(intent, boardRender, hints = []) {
   const hintText = hints.length ? `\n人注入 Hint（本轮必须吸收）：\n${hints.join('\n')}` : '';
-  // 前缀缓存友好：稳定段（方法论+协议）→黑板（F0+事实
-  // 只追加）→本路 intent/hint 拼尾部，各路共享最长前缀
-  const suffix = `你是超级智能体的一路（explore/Executor）。认领黑板意图 I${intent.id}：${intent.text}${hintText}\n直接执行该意图并给出证据与结论，工具输出只摘关键行/数值/结论进 FACT 证据，原文不全塞。探针失败只淘汰本假设并写清证据，不许由此判整体无解；发现巧路关键点优先小步验证。${BATCH_PROBE_DIRECTIVE}`;
-  return capPromptParts(`${METHODOLOGY}${BOARD_PROTOCOL}\n`,
-    String(boardRender ?? ''), suffix);
+  const sh = boardShardsOf(boardRender);
+  const tail = `${sh.status ? `${sh.status}\n` : ''}你是超级智能体的一路（explore/Executor）。认领黑板意图 I${intent.id}：${intent.text}${hintText}\n直接执行该意图并给出证据与结论，工具输出只摘关键行/数值/结论进 FACT 证据，原文不全塞。探针失败只淘汰本假设并写清证据，不许由此判整体无解；发现巧路关键点优先小步验证。${BATCH_PROBE_DIRECTIVE}`;
+  return assemblePromptShards({ system: SYSTEM_SHARD,
+    taskCard: sh.taskCard, board: sh.board, tail,
+    cap: SYSTEM_PROMPT_CAP_CHARS }).text;
 }
 
 // onChange(可选)：黑板结构化快照回调。fact/intent/hint/goal/
@@ -219,8 +264,120 @@ export function explorePrompt(intent, boardRender, hints = []) {
 // 带单调序号 seq 发全量快照（黑板规模小，全量免增量对账；
 // 签名不变不发，逐行 ingest 的重复行/心跳不刷屏）。前端据此
 // 实时把 fact/intent 转临时节点进右栏与 Alt 全屏控制台。
+// 片段级检查点（0.7.21，与 Rust resume 同口径）：黑板实质
+// 变化即一段，goal/已证/死路/活意图≤6/唯一下一步确定性
+// 抽取，序号跨停止/取消/崩溃/续聊单调，本地 continuation
+// token 纯本地派生（FNV 同 Rust continuation_token_for），
+// 本地 token 已用预算跨段取 max 不重置。
+export function isContinuationTask(text) {
+  const t = userTaskOf(String(text ?? '')).trim();
+  if ([...t].length > 60) return false;
+  return ['继续', '接着', '续跑', '续聊', 'flag 不对', 'flag不对',
+    '不对，', '不对,', '错了', '还没解', '没解出来', '再试']
+    .some(k => t.includes(k));
+}
+export function buildSegmentCheckpoint(snap, prev = null,
+  reason = 'segment', budgetUsed = 0, summary = '') {
+  const facts = Array.isArray(snap?.facts) ? snap.facts : [];
+  const intents = Array.isArray(snap?.intents) ? snap.intents : [];
+  const goal = String(snap?.goal?.text || snap?.objective
+    || '完成用户任务').trim() || '完成用户任务';
+  // 已证按来源可信度分层（权重审计修法1，与 Rust 同口径）：
+  // 工具接地证据 > 普通证据 > 否定辖域自报（未验证通过不算）
+  const provenTier = f => {
+    const ev = String(f.evidence || '');
+    const negated = ['未验证', '尚未', '还没', '未通过', '不通过',
+      '未找到', '没找到'].some(k => ev.includes(k)
+        || String(f.text).includes(k));
+    const grounded = !negated && ['run_command', '工具', '输出',
+      '实测', '复现', 'checker', '校验器', 'curl', 'http', '读取',
+      'grep', 'strings'].some(k => ev.toLowerCase().includes(k)
+        || ev.includes(k));
+    return grounded ? 2 : negated ? 0 : 1;
+  };
+  let provenFacts = facts
+    .filter(f => f.id > 0 && f.evidence && !f.refuted && !f.correctedBy
+      && !['origin', 'triage', 'recon', 'resume-snapshot'].includes(f.source))
+    .map(f => ({ tier: provenTier(f), id: f.id,
+      line: `F${f.id} ${String(f.text).slice(0, 160)}` }))
+    .sort((a, b) => b.tier - a.tier || b.id - a.id)
+    .slice(0, 12).map(x => x.line); // 保持可信度序
+  let deadRoutes = intents.filter(i => i.eliminated).slice(-12)
+    .map(i => `${String(i.text).slice(0, 100)}（淘汰：${String(i.eliminated).slice(0, 80)}）`);
+  // 恢复板护栏：引用行重建为空时继承 prev，不冲空账
+  if (!provenFacts.length && prev?.provenFacts?.length)
+    provenFacts = [...prev.provenFacts];
+  if (!deadRoutes.length && prev?.deadRoutes?.length)
+    deadRoutes = [...prev.deadRoutes];
+  // 活意图防刷价值排序（与 Rust intent_value_score 同口径）：
+  // 双成本按高、引用去重封顶3、证伪/纠错/播种引用不计分
+  const intentValue = i => {
+    let sc = 0;
+    const high = /\[成本:高\]|成本:高/.test(i.text);
+    const low = /\[成本:低\]|成本:低/.test(i.text);
+    if (low && !high) sc += 4;
+    if (high) sc -= 3;
+    if (['探针', '排名', '映射', '枚举', '复核', '校验', '对证',
+      '最小', '廉价', '区分'].some(k => i.text.includes(k))) sc += 3;
+    const grounded = [...new Set(i.refs || [])].filter(r => {
+      const f = facts[r];
+      return f && f.evidence && !f.refuted && !f.correctedBy
+        && !['origin', 'triage', 'recon', 'direction',
+          'resume-snapshot'].includes(f.source);
+    }).length;
+    sc += Math.min(grounded, 3) * 2;
+    if (['direction', 'tournament', 'triage'].includes(i.source)) sc -= 2;
+    if (['reason', 'bootstrap', 'pivot', 'guard'].includes(i.source)) sc += 1;
+    return sc;
+  };
+  const liveIntents = intents.filter(i => !i.done && !i.eliminated)
+    .map(i => ({ v: intentValue(i), id: i.id,
+      line: `I${i.id} ${String(i.text).slice(0, 160)}` }))
+    .sort((a, b) => b.v - a.v || a.id - b.id)
+    .slice(0, 6).map(x => x.line);
+  const nextAction = liveIntents[0]
+    || (snap?.goal ? '目标已达成：汇总交付最终产物'
+      : '无活意图：按恢复阶梯换表征/换工具/换分解提出新意图（先写证伪条件），禁止整轮重开/重新清点入口');
+  const segmentSeq = (Number(prev?.segmentSeq) || 0) + 1;
+  const fingerprint = String(snap?.fingerprint || prev?.fingerprint || '');
+  const continuationToken = `mc-cont-${segmentSeq}-`
+    + toolOutputHash(`${fingerprint}|${segmentSeq}|${goal}|${nextAction}`);
+  return {
+    goal, provenFacts, deadRoutes, liveIntents, nextAction,
+    budgetUsed: Math.max(Number(budgetUsed) || 0,
+      Number(prev?.budgetUsed) || 0),
+    lastSummary: String(summary || '').slice(0, 6000)
+      || `片段#${segmentSeq}检查点（${reason}）：已证 ${provenFacts.length} 条、死路 ${deadRoutes.length} 条、活意图 ${liveIntents.length} 条；唯一下一步：${nextAction}。停止/取消/崩溃后从本片段恢复，禁整轮重开/重新清点。`,
+    fingerprint, segmentSeq, segmentReason: reason,
+    continuationToken, updatedMs: Date.now(),
+  };
+}
+export function segmentSignature(cp) {
+  return toolOutputHash([cp?.goal, ...(cp?.provenFacts || []),
+    ...(cp?.deadRoutes || []), ...(cp?.liveIntents || []),
+    cp?.nextAction].join('\n'));
+}
+export function resumeTokenAllowed(cp, presented) {
+  const tok = String(presented ?? '').trim();
+  if (!tok) return true;
+  if (tok === cp?.continuationToken) return true;
+  const m = /^mc-cont-(\d+)-[0-9a-f]{16}$/.exec(tok);
+  return !!m && Number(m[1]) <= (Number(cp?.segmentSeq) || 0);
+}
+export function renderSegmentCheckpoint(cp) {
+  return `【续聊快照·片段检查点恢复】片段#${cp.segmentSeq}（${cp.segmentReason}，continuation token ${cp.continuationToken}）目标（goal 非 null）：${cp.goal}\n唯一下一步入口：${cp.nextAction}\n禁止整轮重开、禁止重新清点入口/附件/环境、禁止重读已证文件、禁止重提已淘汰意图——停止/取消/崩溃/续聊都从最新片段续。本地 token 已用约 ${cp.budgetUsed}（跨段累计不重置）。`
+    + (cp.provenFacts.length ? `\n已证事实（直接引用，不重读）：\n${cp.provenFacts.join('\n')}` : '')
+    + (cp.deadRoutes.length ? `\n死路账本（同族无差异不复活）：\n${cp.deadRoutes.join('\n')}` : '')
+    + (cp.liveIntents.length ? `\n活意图（≤6，只沿这些推进）：\n${cp.liveIntents.join('\n')}` : '');
+}
 export function makeSuperBoard(task, onChange = null, opts = {}) {
-  const facts = [{ id: 0, text: task, source: 'origin', evidence: null }];
+  const facts = [{ id: 0, text: task, source: 'origin', evidence: null, ledgerSeq: 0 }];
+  // 账本序号（事实/意图按入板先后交错，只追加渲染用）+
+  // 账本行冻结表：行一经渲染永不改写，证据回填/状态变化
+  // 只进动态尾部（旧 renderCompact 的行内标记每轮改旧行，
+  // 前缀缓存到第一处标记就断）。
+  let ledgerCounter = 0;
+  const ledgerFrozen = new Map(); // 'F1'/'I2' -> {line, evidence}
   const intents = [];
   const triage = triageTask(task);
   const flagCandidates = [];
@@ -349,7 +506,8 @@ export function makeSuperBoard(task, onChange = null, opts = {}) {
       return dup.id;
     }
     const id = facts.length;
-    facts.push({ id, text: t, source, evidence: evidence ? String(evidence).trim().slice(0, 500) : null });
+    facts.push({ id, text: t, source, ledgerSeq: ++ledgerCounter,
+      evidence: evidence ? String(evidence).trim().slice(0, 500) : null });
     log(source, 'fact', `F${id} ${t}`);
     return id;
   };
@@ -447,7 +605,7 @@ export function makeSuperBoard(task, onChange = null, opts = {}) {
       }
     }
     const id = intents.length;
-    intents.push({ id, text: t, refs: valid, source,
+    intents.push({ id, text: t, refs: valid, source, ledgerSeq: ++ledgerCounter,
       eliminated: null, claimedBy: null, heartbeat: 0, done: false, doneBy: null, fails: 0 });
     log(source, 'intent', `I${id}→${JSON.stringify(valid)} ${t}`);
     autoEliminate();
@@ -770,6 +928,35 @@ export function makeSuperBoard(task, onChange = null, opts = {}) {
     },
     addHint: (...a) => { addHint(...a); notify(); },
     snapshot,
+    // 片段恢复入板（0.7.21）：已证/死路引用行+唯一下一步
+    // 首活意图，同 token 重复恢复幂等跳过；恢复后调用方
+    // 跳过 recon 清点播种，禁整轮重开
+    restoreCheckpoint(cp) {
+      if (!cp) return false;
+      if (cp.continuationToken
+        && facts.some(f => f.source === 'resume-snapshot'
+          && f.text.includes(cp.continuationToken))) return false;
+      const anchor = addFact(
+        `续聊片段检查点恢复：片段#${cp.segmentSeq}（${cp.segmentReason}，${cp.continuationToken}）目标=${cp.goal}；唯一下一步=${cp.nextAction}；已证 ${cp.provenFacts.length} 条、死路 ${cp.deadRoutes.length} 条、活意图 ${cp.liveIntents.length} 条（每段落盘，禁止整轮重开/重新清点入口/重读已证文件）`,
+        'resume-snapshot', '片段检查点（上轮落盘，非本轮工具实测）');
+      for (const f of cp.provenFacts)
+        addFact(`已证（快照引用，不重读）：${f}`,
+          'resume-snapshot', '上轮已证事实快照引用');
+      for (const d of cp.deadRoutes)
+        addFact(`死路（快照账本，同族无差异不复活）：${d}`,
+          'resume-snapshot', '上轮淘汰账本快照引用');
+      addHint(renderSegmentCheckpoint(cp), 'resume-snapshot');
+      if (cp.nextAction) addIntent(cp.nextAction, [anchor], 'resume-snapshot');
+      for (const i of cp.liveIntents) {
+        const text = i.split(/\s+/).slice(1).join(' ') || i;
+        if (text !== cp.nextAction)
+          addIntent(text, [anchor], 'resume-snapshot');
+      }
+      log('board', 'resume-restored',
+        `片段#${cp.segmentSeq}恢复 token=${cp.continuationToken}`);
+      notify();
+      return true;
+    },
     // 待吸收 = 还没有任何一路收到（诊断/契约口径不变）
     pendingHints() { return hints.filter(h => !h.absorbedBy); },
     takePendingHints(worker) {
@@ -946,6 +1133,62 @@ export function makeSuperBoard(task, onChange = null, opts = {}) {
       // 紧凑渲染硬有界（入系统帽）：头尾保留事实与
       // 存活意图/提示，中段折叠注明，不无界塞提示
       return capSystemPrompt(s, 2800);
+    },
+    // 三分片黑板摘要（0.7.21 缓存口径）：taskCard=F0 任务卡
+    // （超长按 F0 自身确定性折叠，任务内不变）；board=账本
+    // （事实/意图按入板序交错，行冻结只追加，状态不回写）；
+    // tail=动态状态（存活/淘汰/完成/证伪/纠错/补证据/目标/
+    // 待吸收提示/候选/工具事件/事实图），每轮可变只进尾部。
+    // render/renderCompact 保留给汇总/复盘单次调用，不改口径。
+    renderCacheShards() {
+      const cap = (t, n) => t.length <= n ? t : t.slice(0, n) + '…';
+      const taskCard = taskCardOf(facts[0].text);
+      const lineOf = (kind, x) => {
+        const key = `${kind}${x.id}`;
+        const hit = ledgerFrozen.get(key);
+        if (hit) return hit.line;
+        const line = kind === 'F'
+          ? `F${x.id} [${x.source}] ${x.text}`
+            + (x.evidence ? ` | 证据：${cap(x.evidence, 180)}` : '（缺证据）')
+          : `I${x.id} [${x.source}→${x.refs.map(r => `F${r}`).join(',')}] ${x.text}`;
+        ledgerFrozen.set(key, { line, evidence: x.evidence ?? null });
+        return line;
+      };
+      const ledger = [
+        ...facts.slice(1).map(f => ({ seq: f.ledgerSeq ?? f.id, line: lineOf('F', f) })),
+        ...intents.map(it => ({ seq: it.ledgerSeq ?? it.id, line: lineOf('I', it) })),
+      ].sort((a, b) => a.seq - b.seq).map(x => x.line);
+      const board = '黑板账本（事实/意图只追加，旧行不改；状态见动态尾部）：\n'
+        + (ledger.length ? ledger.join('\n') + '\n' : '（尚无事实/意图）\n');
+      const st = ['【黑板状态·动态】'];
+      const alive = intents.filter(it => !it.eliminated && !it.done);
+      if (alive.length)
+        st.push(`存活意图：${alive.map(it => `I${it.id}${it.claimedBy ? `（认领中：${it.claimedBy}）` : ''}`).join('、')}`);
+      const dead = intents.filter(it => it.eliminated).map(it => `I${it.id}`);
+      if (dead.length) st.push(`已淘汰意图（勿复活）：${dead.join('、')}`);
+      const doneIds = intents.filter(it => it.done && !it.eliminated).map(it => `I${it.id}`);
+      if (doneIds.length) st.push(`已完成意图（勿重复探索）：${doneIds.join('、')}`);
+      if (refuted.size)
+        st.push(`已证伪事实（勿引用）：${[...refuted].sort((a, b) => a - b).map(id => `F${id}`).join('、')}`);
+      if (corrected.size)
+        st.push(`纠错：${[...corrected].sort((a, b) => a[0] - b[0]).map(([a, b]) => `F${a}→F${b}`).join('、')}`);
+      for (const f of facts.slice(1)) {
+        const frozen = ledgerFrozen.get(`F${f.id}`);
+        if (frozen && f.evidence && frozen.evidence !== f.evidence)
+          st.push(`F${f.id} 补证据：${cap(f.evidence, 180)}`);
+      }
+      if (flagCandidates.length)
+        st.push(`flag候选（扫描工具/事实输出）：${flagCandidates.map(c => c.value + (c.suspect ? '（疑似诱饵）' : '')).join('、')}`);
+      if (toolEvents.length)
+        st.push(`真实工具事件 ${toolEvents.length} 条（验证成功 ${toolEvents.filter(e => e.verified && !e.isError).length}，含flag ${toolEvents.filter(e => e.flags.length).length}；GOAL 早停须工具输出含同一flag或验证成功，自述证据不放行）`);
+      if (facts.length > 1)
+        st.push(factGraph(facts, intents, refuted, corrected).summary);
+      if (goal)
+        st.push(`目标已达成（${goal.who}，支撑 ${goalRefs.map(r => `F${r}`).join(',')}）：${goal.text}`);
+      for (const h of hints)
+        if (!h.absorbedBy)
+          st.push(`提示（待吸收，下一轮必须吸收）：[${h.source}] ${h.text}`);
+      return { taskCard, board, tail: st.join('\n') };
     },
     renderTrace() {
       let s = `【轨迹复盘】（共 ${trace.length} 条，只列最近 200 条）\n`;

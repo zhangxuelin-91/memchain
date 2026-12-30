@@ -30,7 +30,9 @@ pub fn discuss_shown(transcript: &str) -> String {
     format!("{head}\n…（商讨中段 {} 字省略，结论在尾部）…\n{tail}", n - 8000)
 }
 
-use memchain_model::{ChatMessage, ChatOptions, ModelError, OpenAiClient, ProviderConfig};
+use memchain_model::{ChatMessage, ChatOptions, ModelError, OpenAiClient, ProviderConfig, ReasoningEffort};
+
+use crate::orchestrator::{effort_for, route_for_role, PlanningLedger, Role, RouteDecision};
 
 use crate::profile::{Profiler, Stage};
 use crate::rate::{estimate_tokens, RateTracker};
@@ -354,6 +356,16 @@ pub struct ProgressEvent {
     pub reasoning_tokens: u64,
     pub tool_ms: u64,
     pub model_ms: u64,
+    /// 思考路由上屏（0.7.21）：本路当前角色键/等级、
+    /// 该角色累计 token、规划账累计与占总输出百分比。
+    /// lane-rate 帧有效，其余事件为空/0。
+    pub role: String,
+    pub effort: String,
+    pub role_tokens: u64,
+    pub planning_tokens: u64,
+    pub planning_share_pct: f64,
+    /// 本路输入 token 估算累计（成本实测，与输出分开）。
+    pub input_tokens: u64,
 }
 
 impl ProgressEvent {
@@ -365,6 +377,9 @@ impl ProgressEvent {
             agg_tokens: 0, agg_rate_1s: 0.0, agg_rate_5s: 0.0, estimated: false,
             done: false, failed: false, board: None,
             reasoning_tokens: 0, tool_ms: 0, model_ms: 0,
+            role: String::new(), effort: String::new(),
+            role_tokens: 0, planning_tokens: 0, planning_share_pct: 0.0,
+            input_tokens: 0,
         }
     }
 }
@@ -477,6 +492,23 @@ pub trait AgentCaller: Sync {
     ) -> Result<String, String> {
         self.call_cancellable(slot, system, user, on_event, cancel)
     }
+    /// 带思考路由的调用（0.7.21 Orchestrator 分层）：
+    /// route 给出本次调用的角色与等级，生产 caller 照此
+    /// 发 reasoning 参数；默认实现忽略路由退回普通调用
+    /// （mock/旧 caller 不假装已按等级跑，等级仍在
+    /// execute 层计量上屏明示）。
+    fn call_routed(
+        &self,
+        slot: &Slot,
+        system: &str,
+        user: &str,
+        on_event: &(dyn Fn(&str, &str) + Sync),
+        cancel: &std::sync::atomic::AtomicBool,
+        inbox: &(dyn Fn() -> String + Sync),
+        _route: &RouteDecision,
+    ) -> Result<String, String> {
+        self.call_cancellable_inbox(slot, system, user, on_event, cancel, inbox)
+    }
 }
 
 /// 闭包直接当 caller（简单场景/测试）。
@@ -553,6 +585,35 @@ where
         let messages = vec![ChatMessage::system(system), ChatMessage::user(user)];
         let c = client
             .chat_complete_cancellable(&slot.model, &messages, &self.options, cancel)
+            .map_err(|e| if e.is_cancelled() {
+                LANE_CANCELLED.to_string()
+            } else { e.to_string() })?;
+        if let Some(n) = c.usage.and_then(|u| u.completion_tokens) {
+            on_event("token-usage", &n.to_string());
+        }
+        Ok(c.text)
+    }
+
+    fn call_routed(
+        &self,
+        slot: &Slot,
+        system: &str,
+        user: &str,
+        on_event: &(dyn Fn(&str, &str) + Sync),
+        cancel: &std::sync::atomic::AtomicBool,
+        _inbox: &(dyn Fn() -> String + Sync),
+        route: &RouteDecision,
+    ) -> Result<String, String> {
+        // 等级按角色绑定真发：路由等级覆盖构造时锚点，
+        // Single 无路由等级时保持原 options 不发参数
+        let mut options = self.options.clone();
+        if route.effort.is_some() {
+            options.reasoning_effort = route.effort;
+        }
+        let client = (self.resolve)(slot).map_err(|e| e.to_string())?;
+        let messages = vec![ChatMessage::system(system), ChatMessage::user(user)];
+        let c = client
+            .chat_complete_cancellable(&slot.model, &messages, &options, cancel)
             .map_err(|e| if e.is_cancelled() {
                 LANE_CANCELLED.to_string()
             } else { e.to_string() })?;
@@ -649,6 +710,35 @@ impl AgentCaller for DirectoryCaller {
         }
         Ok(c.text)
     }
+
+    fn call_routed(
+        &self,
+        slot: &Slot,
+        system: &str,
+        user: &str,
+        on_event: &(dyn Fn(&str, &str) + Sync),
+        cancel: &std::sync::atomic::AtomicBool,
+        _inbox: &(dyn Fn() -> String + Sync),
+        route: &RouteDecision,
+    ) -> Result<String, String> {
+        // 等级按角色绑定真发：路由等级覆盖构造时锚点，
+        // Single 无路由等级时保持原 options 不发参数
+        let mut options = self.options.clone();
+        if route.effort.is_some() {
+            options.reasoning_effort = route.effort;
+        }
+        let client = self.client_for(&slot.provider_id)?;
+        let messages = vec![ChatMessage::system(system), ChatMessage::user(user)];
+        let c = client
+            .chat_complete_cancellable(&slot.model, &messages, &options, cancel)
+            .map_err(|e| if e.is_cancelled() {
+                LANE_CANCELLED.to_string()
+            } else { e.to_string() })?;
+        if let Some(n) = c.usage.and_then(|u| u.completion_tokens) {
+            on_event("token-usage", &n.to_string());
+        }
+        Ok(c.text)
+    }
 }
 
 /// 执行编排。`slots` 首个为主、其余为副（None 忽略）；
@@ -697,6 +787,38 @@ pub fn execute_multi_with_progress(
     out
 }
 
+/// 同 [`execute_multi_with_progress`]，带用户思考等级锚点
+/// （0.7.21 路由：主路规划/纠偏/验证/裁决强思考、副路
+/// 探针低思考，锚点口径见 orchestrator::effort_for）。
+#[allow(clippy::too_many_arguments)]
+pub fn execute_multi_with_progress_effort(
+    caller: &dyn AgentCaller,
+    slots: &[Option<Slot>],
+    mode: &str,
+    duration_secs: u64,
+    task: &str,
+    on_step: &mut dyn FnMut(&StepResult),
+    base_effort: Option<ReasoningEffort>,
+) -> Result<MultiOutcome, AgentError> {
+    let done = std::sync::Mutex::new(Vec::new());
+    let out = execute_multi_with_events_budget_feed_resume_effort(
+        caller, slots, mode, duration_secs, task, &|ev| {
+            if ev.kind == "step-done" {
+                if let Ok(mut v) = done.lock() {
+                    v.push(StepResult {
+                        agent: ev.agent.clone(),
+                        phase: ev.phase.clone(),
+                        text: ev.text.clone(),
+                    });
+                }
+            }
+        }, 1_500_000, None, None, base_effort);
+    if let Ok(v) = done.lock() {
+        for step in v.iter() { on_step(step); }
+    }
+    out
+}
+
 
 /// 一次模型调用的统一包装：lane-start/done 事件、token 计量
 /// （caller 流式事件优先；整段无计量事件时按产出字符估算并
@@ -717,17 +839,41 @@ fn call_inner(
     stop: Option<&StopSignal>,
     lane_cancel: Option<&std::sync::atomic::AtomicBool>,
     board: Option<&SharedBlackboard>,
+    role: Role,
+    base_effort: Option<ReasoningEffort>,
+    ledger: &PlanningLedger,
 ) -> Result<String, AgentError> {
+    // 思考路由（0.7.21）：角色由调用点显式声明（权重单
+    // 权威，不按 phase 子串猜）、等级按用户锚点分层、
+    // 规划账吃紧先降档；裁决上屏明示不偷偷改
+    let route = route_for_role(role, base_effort, Some(ledger));
     emit(agent, phase, "lane-start",
         format!("{agent} · {phase} 开始（{}）", slot.model));
+    emit(agent, phase, "thinking", route.describe(agent, phase));
     let lane_started = Instant::now();
     let model_ms_before = tracker.lock().unwrap_or_else(|e| e.into_inner())
         .snapshot().lanes.iter().find(|l| l.lane == agent)
         .map(|l| l.model_ms).unwrap_or(0);
-    let tokens_before = {
+    let call_id = {
         let mut tr = tracker.lock().unwrap_or_else(|e| e.into_inner());
-        tr.begin_call(agent, &slot.model);
-        tr.lane_tokens(agent)
+        let id = tr.begin_call_routed(agent, &slot.model,
+            route.role.key(), route.effort_str());
+        // 输入成本实测：system+user 字符估算按角色入账
+        // （工具环后续轮次输入增长不在此列，明示估算口径）
+        tr.record_input(agent, route.role.key(),
+            estimate_tokens(system) + estimate_tokens(user));
+        id
+    };
+    // 本次调用 token 归属账（角色计量+规划账共用）：
+    // (已归属净额, provisional 估算, usage-total 已见值)。
+    // usage 真值覆盖估算时按差额回冲，不双计；并发同 lane
+    // （主路纠偏+探索）各记各的，不用 lane 前后差串账。
+    let attributed = std::sync::Mutex::new((0i64, 0i64, 0i64));
+    let attribute = |delta: i64| {
+        if delta == 0 { return; }
+        tracker.lock().unwrap_or_else(|e| e.into_inner())
+            .record_role_tokens(route.role.key(), delta);
+        ledger.record_signed(route.role, delta);
     };
     emit_rate(agent, phase, &slot.model, true);
     // 实际模型（替补切换时 wrapper 发 lane-model 更新，速率表
@@ -798,17 +944,45 @@ fn call_inner(
                 if let Ok(n) = text.trim().parse::<u64>() {
                     let m = cur_model.lock().unwrap_or_else(|e| e.into_inner()).clone();
                     let mut tr = tracker.lock().unwrap_or_else(|e| e.into_inner());
+                    let now = Instant::now();
                     match kind {
-                        "token-est" => tr.record_est_delta(agent, &m, n),
+                        "token-est" => tr.record_est_delta_call(
+                            call_id, agent, &m, n, now),
                         "token-est-final" => tr.record_est_final(agent, &m, n),
-                        "token-usage" => tr.record_usage_delta(agent, &m, n),
-                        "token-usage-total" => tr.record_usage_total(agent, &m, n),
+                        "token-usage" => tr.record_usage_delta_call(
+                            call_id, agent, &m, n, now),
+                        "token-usage-total" => tr.record_usage_total_call(
+                            call_id, agent, &m, n, now),
                         // 推理 token 是总 token 的子集，单列不双加
-                        "reasoning-est" | "reasoning-usage" =>
-                            tr.record_reasoning(agent, &m, n),
+                        "reasoning-est" | "reasoning-usage" => {
+                            tr.record_reasoning(agent, &m, n);
+                            tr.record_role_reasoning(route.role.key(), n);
+                        }
                         "tool-time" => tr.record_tool_ms(agent, &m, n),
                         _ => tr.record_model_ms(agent, &m, n),
                     }
+                    drop(tr);
+                    // 角色归属：与 lane 同口径（估算 provisional、
+                    // usage 覆盖回冲），规划角色同步进规划账
+                    let delta = {
+                        let mut a = attributed.lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        let d = match kind {
+                            "token-est" => { a.1 += n as i64; n as i64 }
+                            "token-est-final" => n as i64,
+                            "token-usage" => {
+                                let d = n as i64 - a.1; a.1 = 0; d
+                            }
+                            "token-usage-total" => {
+                                let d = n as i64 - a.2 - a.1;
+                                a.2 = n as i64; a.1 = 0; d
+                            }
+                            _ => 0,
+                        };
+                        a.0 += d;
+                        d
+                    };
+                    attribute(delta);
                 }
                 let m = cur_model.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 emit_rate(agent, phase, &m, false);
@@ -997,8 +1171,8 @@ fn call_inner(
             }
             delta
         };
-        let out = caller.call_cancellable_inbox(
-            slot, system, user, &lane_events, cancel, &inbox);
+        let out = caller.call_routed(
+            slot, system, user, &lane_events, cancel, &inbox, &route);
         // 置 combined 让 watcher 退出（不影响已返回的调用）
         combined.store(true, std::sync::atomic::Ordering::SeqCst);
         out
@@ -1032,15 +1206,27 @@ fn call_inner(
         profiler.elapsed_ms().saturating_sub(lane_started.elapsed().as_millis() as u64),
         lane_started.elapsed().as_millis() as u64,
         estimate_tokens(system) + estimate_tokens(user));
+    tracker.lock().unwrap_or_else(|e| e.into_inner())
+        .record_role_model_ms(route.role.key(),
+            lane_started.elapsed().as_millis() as u64);
     match &r {
         Ok(text) => {
             {
-                let mut tr = tracker.lock().unwrap_or_else(|e| e.into_inner());
-                if tr.lane_tokens(agent) == tokens_before {
+                let est = estimate_tokens(text);
+                // 本次调用零计量事件才估算（并发同 lane 的
+                // 他路 token 不影响本路归属判断）
+                let need_est = attributed.lock()
+                    .unwrap_or_else(|e| e.into_inner()).0 == 0;
+                if need_est && est > 0 {
                     // caller 没给 usage 也没流式计量：按字符估算
-                    tr.record_est_delta(agent, &slot.model, estimate_tokens(text));
+                    tracker.lock().unwrap_or_else(|e| e.into_inner())
+                        .record_est_final(agent, &slot.model, est);
+                    attributed.lock().unwrap_or_else(|e| e.into_inner()).0
+                        += est as i64;
+                    attribute(est as i64);
                 }
-                tr.lane_done(agent, false);
+                tracker.lock().unwrap_or_else(|e| e.into_inner())
+                    .end_call(call_id, false);
             }
             emit_rate(agent, phase, &slot.model, true);
             let summary: String = text.lines()
@@ -1051,7 +1237,8 @@ fn call_inner(
                 lane_started.elapsed().as_secs()));
         }
         Err(e) => {
-            tracker.lock().unwrap_or_else(|e| e.into_inner()).lane_done(agent, true);
+            tracker.lock().unwrap_or_else(|e| e.into_inner())
+                .end_call(call_id, true);
             emit_rate(agent, phase, &slot.model, true);
             emit(agent, phase, "lane-failed", format!(
                 "{agent} · {phase} 失败（{}s）：{e}",
@@ -1088,7 +1275,7 @@ pub fn execute_multi_with_events_budget(
     token_budget: u64,
 ) -> Result<MultiOutcome, AgentError> {
     execute_multi_impl(caller, slots, mode, duration_secs, task,
-        on_event, token_budget, correction_interval(), None, None)
+        on_event, token_budget, correction_interval(), None, None, None)
 }
 /// 带执行期知识 feed 版：pivot/新 FACT 时 feed 增量重检+
 /// 验真，注入块经黑板 inbox 送达各在途路下一工具轮
@@ -1105,7 +1292,7 @@ pub fn execute_multi_with_events_budget_feed(
     knowledge_feed: Option<crate::blackboard::KnowledgeFeed>,
 ) -> Result<MultiOutcome, AgentError> {
     execute_multi_impl(caller, slots, mode, duration_secs, task,
-        on_event, token_budget, correction_interval(), knowledge_feed, None)
+        on_event, token_budget, correction_interval(), knowledge_feed, None, None)
 }
 /// 带续聊快照版（0.7.16）：停止落盘的快照恢复入板，
 /// 跳过 bootstrap 重新分诊/清点与并行侦察，直接沿
@@ -1123,7 +1310,28 @@ pub fn execute_multi_with_events_budget_feed_resume(
     resume: Option<crate::resume::ResumeSnapshot>,
 ) -> Result<MultiOutcome, AgentError> {
     execute_multi_impl(caller, slots, mode, duration_secs, task,
-        on_event, token_budget, correction_interval(), knowledge_feed, resume)
+        on_event, token_budget, correction_interval(), knowledge_feed, resume, None)
+}
+
+/// 带思考等级锚点版（0.7.21）：base_effort 是用户滑杆
+/// 原值，execute 层按角色路由成各调用等级（主强副低），
+/// caller 照 RouteDecision 发参数；None=未选均衡锚点。
+#[allow(clippy::too_many_arguments)]
+pub fn execute_multi_with_events_budget_feed_resume_effort(
+    caller: &dyn AgentCaller,
+    slots: &[Option<Slot>],
+    mode: &str,
+    duration_secs: u64,
+    task: &str,
+    on_event: &(dyn Fn(&ProgressEvent) + Sync),
+    token_budget: u64,
+    knowledge_feed: Option<crate::blackboard::KnowledgeFeed>,
+    resume: Option<crate::resume::ResumeSnapshot>,
+    base_effort: Option<ReasoningEffort>,
+) -> Result<MultiOutcome, AgentError> {
+    execute_multi_impl(caller, slots, mode, duration_secs, task,
+        on_event, token_budget, correction_interval(), knowledge_feed,
+        resume, base_effort)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1138,6 +1346,7 @@ fn execute_multi_impl(
     correction: Duration,
     knowledge_feed: Option<crate::blackboard::KnowledgeFeed>,
     resume: Option<crate::resume::ResumeSnapshot>,
+    base_effort: Option<ReasoningEffort>,
 ) -> Result<MultiOutcome, AgentError> {
     let started_all = Instant::now();
     // emit 层同文去重（thinking 通知类）：剪枝同句连发在
@@ -1199,6 +1408,13 @@ fn execute_multi_impl(
         ev.reasoning_tokens = lane.map(|l| l.reasoning_tokens).unwrap_or(0);
         ev.tool_ms = lane.map(|l| l.tool_ms).unwrap_or(0);
         ev.model_ms = lane.map(|l| l.model_ms).unwrap_or(0);
+        ev.role = lane.map(|l| l.role.clone()).unwrap_or_default();
+        ev.effort = lane.map(|l| l.effort.clone()).unwrap_or_default();
+        ev.role_tokens = snap.roles.iter()
+            .find(|r| r.role == ev.role).map(|r| r.tokens).unwrap_or(0);
+        ev.planning_tokens = snap.planning_tokens;
+        ev.planning_share_pct = snap.planning_share_pct;
+        ev.input_tokens = lane.map(|l| l.input_tokens).unwrap_or(0);
         on_event(&ev);
     };
     let on_step = |step: &StepResult| {
@@ -1312,18 +1528,16 @@ fn execute_multi_impl(
     let emit_profile = |profiler: &Profiler| {
         emit("主智能体", "阶段耗时", "profile", profiler.waterfall());
     };
-    let call = |slot: &Slot, agent: &str, phase: &str, system: &str, user: &str| {
-        call_inner(&profiler, caller, &tracker, &emit, &emit_rate, slot, agent, phase, system, user, None, None, None)
-    };
-    // 主路规划 token 单独计量：拆解/reason 前后差值累计，
-    // 超预算明示并停 reason（汇总不受限、占比另报）。
-    let main_plan_tokens = std::sync::atomic::AtomicU64::new(0);
-    // G2 单账：全程只算一次，四环节共用
+    // 规划 token 单账（0.7.21）：Plan/Correct/Verify/
+    // Adjudicate 四角色共用，call_inner 按调用归属记账
+    // （旧口径主路 lane 前后差在纠偏与探索并发时串账）。
+    // G2 预算口径不变：max(2万, 总预算20%) 全程只算一次。
     let planning_budget = planning_budget_for(token_budget,
         plan_budget_env_override());
-    let main_tokens_now = |tracker: &std::sync::Mutex<RateTracker>| {
-        tracker.lock().unwrap_or_else(|e| e.into_inner())
-            .lane_tokens("主智能体")
+    let ledger = PlanningLedger::new(planning_budget);
+    let call = |slot: &Slot, agent: &str, phase: &str, role: Role,
+        system: &str, user: &str| {
+        call_inner(&profiler, caller, &tracker, &emit, &emit_rate, slot, agent, phase, system, user, None, None, None, role, base_effort, &ledger)
     };
     let report_main_share = |tracker: &std::sync::Mutex<RateTracker>| {
         let snap = tracker.lock().unwrap_or_else(|e| e.into_inner()).snapshot();
@@ -1332,12 +1546,29 @@ fn execute_multi_impl(
         let pct = if snap.total_tokens > 0 {
             main_t as f64 * 100.0 / snap.total_tokens as f64
         } else { 0.0 };
+        let roles = snap.roles.iter()
+            .map(|r| format!("{}({}) {}tok/{}次/入{}tok/{}ms",
+                r.role, r.tier, r.tokens, r.calls,
+                r.input_tokens, r.model_ms))
+            .collect::<Vec<_>>().join(" · ");
         emit("主智能体", "计量", "thinking", format!(
-            "主智能体 token {main_t} / 总 {}（占比 {pct:.1}%），其中规划（拆解+reason）{} token（预算 {}）",
+            "主智能体 token {main_t} / 总 {}（占比 {pct:.1}%）；{}；输入估算 {} token（规划输入 {}，与输出分开计）；按角色计量：{}",
             snap.total_tokens,
-            main_plan_tokens.load(std::sync::atomic::Ordering::SeqCst),
-            planning_budget));
+            ledger.describe(snap.total_tokens),
+            snap.total_input_tokens, snap.planning_input_tokens,
+            if roles.is_empty() { "无".to_string() } else { roles }));
     };
+    // 开局上屏分层表：本轮各角色实际等级一次说清，
+    // 后续每次调用再逐条报路由（call_inner）
+    if mode != MultiMode::Single {
+        let lvl = |role: Role| effort_for(role, base_effort)
+            .map(|e| e.as_str()).unwrap_or("default");
+        emit("主智能体", "思考分层", "thinking", format!(
+            "Orchestrator 分层（用户锚点 {}）：规划/纠偏/验证/裁决={} 强思考，探针={} 快低思考，探索/商讨={}；{}",
+            base_effort.map(|e| e.as_str()).unwrap_or("未选·均衡"),
+            lvl(Role::Plan), lvl(Role::Probe), lvl(Role::Explore),
+            ledger.describe(0)));
+    }
     // 全部路先上速率表：主智能体从一开始就可见（规划中/
     // 等事实/汇总中以 phase 明示），不再商讨全程查无此人、
     // 到裁决才突然出现。单智能体只注册主路。
@@ -1380,7 +1611,7 @@ fn execute_multi_impl(
             let text = call(
                 main,
                 "主智能体",
-                "直接完成",
+                "直接完成", Role::Single,
                 "你是主智能体，直接完成任务。",
                 task,
             )?;
@@ -1493,7 +1724,6 @@ fn execute_multi_impl(
                 } else {
                     format!("主路分诊/拆意图（不带工具）与副路并行侦察同步进行 · 规划 token 约 0/{planning_budget}（单账 max(2万,总预算20%)）· 进行中")
                 });
-            let plan_before = main_tokens_now(&tracker);
             let boot_t0 = profiler.elapsed_ms();
             let recon_t0 = Instant::now();
             // 复现模式跳过 bootstrap 模型调用：检查点表即计划，
@@ -1526,6 +1756,7 @@ fn execute_multi_impl(
                     let any_ok = &any_ok;
                     let first_err = &first_err;
                     let tracker = &tracker;
+                    let ledger = &ledger;
                     let emit = &emit;
                     let emit_rate = &emit_rate;
                     let profiler = &profiler;
@@ -1542,7 +1773,7 @@ fn execute_multi_impl(
                             emit_rate, slot, &agent, "并行侦察",
                             "【侦察限轮:3】你是并行执行智能体（explore/Executor·并行侦察），主路规划期间先侦察：有工具真用工具拿入口事实，写 FACT: … | 证据：… 行，不深挖不下最终结论、不判无解。",
                             &user, Some(stop), Some(&lane_cancels[wi]),
-                            Some(board)) {
+                            Some(board), Role::Probe, base_effort, ledger) {
                             Ok(text) => {
                                 any_ok.store(true,
                                     std::sync::atomic::Ordering::SeqCst);
@@ -1579,6 +1810,7 @@ fn execute_multi_impl(
                         intent_cap.saturating_sub(board.open_intents())),
                     "开始：只分诊定性并拆 INTENT，不解题。",
                     Some(&stop), Some(&lane_cancels[0]), Some(&board),
+                    Role::Plan, base_effort, &ledger,
                 ) {
                     Ok(t) => (t, false),
                     Err(e) => {
@@ -1636,13 +1868,10 @@ fn execute_multi_impl(
                 profiler.record(Stage::BarrierIdle,
                     "副路recon与bootstrap并行(栅栏空等≈0)", boot_t0, 0, 0);
             }
-            main_plan_tokens.fetch_add(
-                main_tokens_now(&tracker).saturating_sub(plan_before),
-                std::sync::atomic::Ordering::SeqCst);
             emit("主智能体", "拆解", "planning",
                 format!("主路分诊/拆意图完成（副路侦察 {} 路并行）· 规划 token 约 {}/{planning_budget}",
                     recon_steps.len(),
-                    main_plan_tokens.load(std::sync::atomic::Ordering::SeqCst)));
+                    ledger.spent()));
             let mut steps = vec![StepResult {
                 agent: "主智能体".to_string(),
                 phase: "拆解".to_string(),
@@ -1725,7 +1954,7 @@ fn execute_multi_impl(
                     let replan_lock = &replan_lock;
                     let facts_baseline = &facts_baseline;
                     let claim_cap = &claim_cap;
-                    let main_plan_tokens = &main_plan_tokens;
+                    let ledger = &ledger;
                     let tracker = &tracker;
                     let emit = &emit;
                     let emit_rate = &emit_rate;
@@ -1793,7 +2022,7 @@ fn execute_multi_impl(
                                 facts_at = board.fact_count();
                                 continue;
                             }
-                            if main_plan_tokens.load(std::sync::atomic::Ordering::SeqCst)
+                            if ledger.spent()
                                 >= planning_budget {
                                 emit("主智能体", "周期纠偏", "thinking",
                                     "规划 token 已达预算，本周期跳过纠偏（explore 继续）".to_string());
@@ -1809,8 +2038,6 @@ fn execute_multi_impl(
                             emit("主智能体", "周期纠偏", "planning", format!(
                                 "主智能体周期纠偏（新 fact {new_facts} 条 · 在跑认领 {active}）· 读黑板判跑偏补意图"));
                             let hints = board.take_pending_hints(agent);
-                            let before = tracker.lock()
-                                .unwrap_or_else(|e| e.into_inner()).lane_tokens(agent);
                             let compact = profiler.timed(Stage::Board, agent,
                                 || board.render_compact());
                             // 纠偏调用取消与 workers 同步：workers
@@ -1820,11 +2047,7 @@ fn execute_multi_impl(
                                 main, agent, "周期纠偏",
                                 &reason_prompt(task, &compact, &hints),
                                 "周期纠偏：只判跑偏、淘汰矛盾意图、补新意图；无新意图只写一句。",
-                                Some(stop), Some(correction_done), Some(board));
-                            let after = tracker.lock()
-                                .unwrap_or_else(|e| e.into_inner()).lane_tokens(agent);
-                            main_plan_tokens.fetch_add(after.saturating_sub(before),
-                                std::sync::atomic::Ordering::SeqCst);
+                                Some(stop), Some(correction_done), Some(board), Role::Correct, base_effort, ledger);
                             match rt {
                                 Ok(text) => {
                                     board.ingest(&text, "reason");
@@ -1879,7 +2102,7 @@ fn execute_multi_impl(
                         let tracker = &tracker;
                         let emit = &emit;
                         let emit_rate = &emit_rate;
-                        let main_plan_tokens = &main_plan_tokens;
+                        let ledger = &ledger;
                         let profiler = &profiler;
                         scope.spawn(move || {
                             let mut my_steps: Vec<StepResult> = Vec::new();
@@ -1956,7 +2179,7 @@ fn execute_multi_impl(
                                             facts_baseline.load(std::sync::atomic::Ordering::SeqCst));
                                         if !want_replan { break; }
                                         // reason 规划门控：G2 单账
-                                        if main_plan_tokens.load(std::sync::atomic::Ordering::SeqCst)
+                                        if ledger.spent()
                                             >= planning_budget {
                                             if !budget_warned.swap(true, std::sync::atomic::Ordering::SeqCst) {
                                                 emit("主智能体", "规划", "thinking", format!(
@@ -1984,21 +2207,15 @@ fn execute_multi_impl(
                                             std::sync::atomic::Ordering::SeqCst);
                                         emit(&agent, "reason重规划", "planning",
                                             format!("主路纠偏/重规划（新 fact {new_facts} 条）· 规划 token 约 {}/{planning_budget} · 进行中",
-                                                main_plan_tokens.load(std::sync::atomic::Ordering::SeqCst)));
+                                                ledger.spent()));
                                         let hints = board.take_pending_hints(&agent);
-                                        let before = tracker.lock()
-                                            .unwrap_or_else(|e| e.into_inner()).lane_tokens(&agent);
                                         let compact = profiler.timed(Stage::Board, &agent,
                                             || board.render_compact());
                                         let rt = call_inner(profiler, caller, tracker, emit, emit_rate,
                                             slot, &agent, "reason重规划（纠偏）",
                                             &reason_prompt(task, &compact, &hints),
                                             "只看新增事实判目标、纠偏、补意图；无新意图只写一句。",
-                                            Some(stop), Some(&lane_cancels[wi]), Some(board));
-                                        let after = tracker.lock()
-                                            .unwrap_or_else(|e| e.into_inner()).lane_tokens(&agent);
-                                        main_plan_tokens.fetch_add(after.saturating_sub(before),
-                                            std::sync::atomic::Ordering::SeqCst);
+                                            Some(stop), Some(&lane_cancels[wi]), Some(board), Role::Correct, base_effort, ledger);
                                         match rt {
                                             Ok(text) => {
                                                 board.ingest(&text, "reason");
@@ -2042,7 +2259,7 @@ fn execute_multi_impl(
                                             < max_replans.load(std::sync::atomic::Ordering::SeqCst)
                                         && board.fact_count()
                                             > facts_baseline.load(std::sync::atomic::Ordering::SeqCst)
-                                        && main_plan_tokens.load(std::sync::atomic::Ordering::SeqCst)
+                                        && ledger.spent()
                                             < planning_budget {
                                         if let Ok(_guard) = replan_lock.try_lock() {
                                             if replans.load(std::sync::atomic::Ordering::SeqCst)
@@ -2056,17 +2273,11 @@ fn execute_multi_impl(
                                                 let hints = board.take_pending_hints(&agent);
                                                 let compact = profiler.timed(Stage::Board, &agent,
                                                     || board.render_compact());
-                                                let before = tracker.lock()
-                                                    .unwrap_or_else(|e| e.into_inner()).lane_tokens(&agent);
                                                 let rt = call_inner(profiler, caller, tracker, emit, emit_rate,
                                                     slot, &agent, "reason重规划（纠偏）",
                                                     &reason_prompt(task, &compact, &hints),
                                                     "只看新增事实判目标、纠偏、补意图（与 explore 重叠）；无新意图只写一句。",
-                                                    Some(stop), Some(&lane_cancels[wi]), Some(board));
-                                                let after = tracker.lock()
-                                                    .unwrap_or_else(|e| e.into_inner()).lane_tokens(&agent);
-                                                main_plan_tokens.fetch_add(after.saturating_sub(before),
-                                                    std::sync::atomic::Ordering::SeqCst);
+                                                    Some(stop), Some(&lane_cancels[wi]), Some(board), Role::Correct, base_effort, ledger);
                                                 if let Ok(text) = rt {
                                                     board.ingest(&text, "reason");
                                                     facts_baseline.store(board.fact_count(),
@@ -2169,7 +2380,7 @@ fn execute_multi_impl(
                                     let r = call_inner(profiler, caller, tracker, emit, emit_rate,
                                         slot, &agent, "并行执行",
                                         "你是并行执行智能体（explore/Executor），只完成你认领的子任务，给出可合并的具体产出与证据。",
-                                        &user, Some(stop), Some(&lane_cancels[wi]), Some(board));
+                                        &user, Some(stop), Some(&lane_cancels[wi]), Some(board), Role::Explore, base_effort, ledger);
                                     hb_done.store(true, std::sync::atomic::Ordering::SeqCst);
                                     let _ = hb.join();
                                     r
@@ -2337,8 +2548,7 @@ fn execute_multi_impl(
                 .map(|d| format!("【{} 的产出】\n{}", d.agent, trim(&d.text)))
                 .collect::<Vec<_>>()
                 .join("\n\n");
-            let planning_tokens = main_plan_tokens
-                .load(std::sync::atomic::Ordering::SeqCst);
+            let planning_tokens = ledger.spent();
             let total = tracker.lock().unwrap_or_else(|e| e.into_inner())
                 .snapshot().total_tokens;
             board.log_trace("board", "planning-budget",
@@ -2364,7 +2574,7 @@ fn execute_multi_impl(
                 call(
                     main,
                     "主智能体",
-                    "合并汇总中",
+                    "合并汇总中", Role::Adjudicate,
                     "【汇总无工具】你是主智能体，职责只限裁决冲突/汇总，不重新解题、不复述过程；按黑板裁决合并各产出给出最终交付：只交付最终产物一个（flag/WP/文件），中间报告/脚本/日志不打包不逐个列。交付须含逐步执行验证链：每步依据事实、工具实测对证、结果对证，缺口与卡步定位明示，不跳步。",
                     &summary_prompt(&compact, &step_texts),
                 )?
@@ -2386,11 +2596,10 @@ fn execute_multi_impl(
             // 主拆解（无工具、规划预算计量）→ 副真并行 →
             // 主汇总。多数副完成、慢路超宽限未回则剪枝慢路
             // 用已完成方向汇总，不等齐栅栏。
-            let plan_before = main_tokens_now(&tracker);
             let plan_text = call(
                 main,
                 "主智能体",
-                "规划中（拆解）",
+                "规划中（拆解）", Role::Plan,
                 &format!(
                     "你是主智能体，把任务拆成互不重叠的子方向，恰好 {} 个（有 {} 位副智能体并行执行），每行一个，只输出子任务列表，不要多拆也不要少拆。只拆分不解题。",
                     subs.len(),
@@ -2398,9 +2607,6 @@ fn execute_multi_impl(
                 ),
                 task,
             )?;
-            main_plan_tokens.fetch_add(
-                main_tokens_now(&tracker).saturating_sub(plan_before),
-                std::sync::atomic::Ordering::SeqCst);
             let mut steps = vec![StepResult {
                 agent: "主智能体".to_string(),
                 phase: "拆解".to_string(),
@@ -2474,6 +2680,7 @@ fn execute_multi_impl(
                         let lane_cancels = &lane_cancels;
                         let done_count = &done_count;
                         let tracker = &tracker;
+                        let ledger = &ledger;
                         let emit = &emit;
                         let emit_rate = &emit_rate;
                         let profiler = &profiler;
@@ -2482,7 +2689,8 @@ fn execute_multi_impl(
                             let r = call_inner(profiler, caller, tracker, emit, emit_rate,
                                 slot, &agent, "分方向推理",
                                 "你是副智能体，只完成分给你的子方向，给出具体结果。",
-                                &user, None, Some(&lane_cancels[i]), None)
+                                &user, None, Some(&lane_cancels[i]), None,
+                                Role::Explore, base_effort, ledger)
                             .map(|text| StepResult {
                                 agent,
                                 phase: "分方向推理".to_string(),
@@ -2553,7 +2761,7 @@ fn execute_multi_impl(
             let final_text = call(
                 main,
                 "主智能体",
-                "汇总中",
+                "汇总中", Role::Adjudicate,
                 "【汇总无工具】你是主智能体，汇总各子方向结果，给出最终交付（只交付最终产物一个，中间报告/脚本/日志不打包不逐个列），说明取舍理由。交付须含逐步执行验证链：每步依据事实、工具实测对证、结果对证，缺口与卡步定位明示，不跳步。不要重做各路推理。",
                 &format!("任务：{task}\n\n{joined}"),
             )?;
@@ -2622,7 +2830,7 @@ fn execute_multi_impl(
                     let lane_finished = &lane_finished;
                     let discuss_board = &discuss_board;
                     let discuss_done = &discuss_done;
-                    let main_plan_tokens = &main_plan_tokens;
+                    let ledger = &ledger;
                     let tracker = &tracker;
                     let emit = &emit;
                     let emit_rate = &emit_rate;
@@ -2654,7 +2862,7 @@ fn execute_multi_impl(
                                 seen_len = t.len();
                                 discuss_shown(&t)
                             };
-                            if main_plan_tokens.load(std::sync::atomic::Ordering::SeqCst)
+                            if ledger.spent()
                                 >= planning_budget {
                                 emit("主智能体", "商讨纠偏", "thinking",
                                     "规划 token 已达预算，本周期跳过商讨纠偏（商讨继续）".to_string());
@@ -2662,20 +2870,11 @@ fn execute_multi_impl(
                             }
                             emit("主智能体", "商讨纠偏", "planning",
                                 "主智能体周期纠偏：读最新商讨挑分歧、补漏洞与新角度".to_string());
-                            let before = tracker.lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .lane_tokens("主智能体");
                             let rt = call_inner(profiler, caller, tracker,
                                 emit, emit_rate, main, "主智能体", "商讨纠偏",
                                 "你是主智能体，商讨进行中周期纠偏：指出各方分歧与未验漏洞、补一个新角度或判据，不要提前汇总定论、不要复述已有发言。结论要有依据。",
                                 &format!("任务：{task}\n\n已有商讨：\n{shown}\n\n请给纠偏要点（分歧/漏洞/新角度）。"),
-                                None, Some(discuss_done), None);
-                            let after = tracker.lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .lane_tokens("主智能体");
-                            main_plan_tokens.fetch_add(
-                                after.saturating_sub(before),
-                                std::sync::atomic::Ordering::SeqCst);
+                                None, Some(discuss_done), None, Role::Correct, base_effort, ledger);
                             if let Ok(text) = rt {
                                 let first: String = text.lines()
                                     .find(|l| !l.trim().is_empty())
@@ -2793,6 +2992,7 @@ fn execute_multi_impl(
                     let discuss_stalled = &discuss_stalled;
                     let discuss_board = &discuss_board;
                     let tracker = &tracker;
+                    let ledger = &ledger;
                     let emit = &emit;
                     let emit_rate = &emit_rate;
                     let emit_board = &emit_board;
@@ -2877,7 +3077,7 @@ fn execute_multi_impl(
                                 ),
                                 &format!("任务：{task}\n\n已有商讨：\n{shown}\n\n第 {r} 轮，请发言（商讨按情况进行，到设定时长或各方收敛即停）。"),
                                 None, Some(&lane_cancels[i]),
-                                Some(discuss_board));
+                                Some(discuss_board), Role::Discuss, base_effort, ledger);
                             *lane_call_since[i].lock()
                                 .unwrap_or_else(|e| e.into_inner()) = None;
                             match res {
@@ -3030,7 +3230,7 @@ fn execute_multi_impl(
             let final_text = call(
                 main,
                 "主智能体",
-                "汇总中（裁决）",
+                "汇总中（裁决）", Role::Adjudicate,
                 "【汇总无工具】你是主智能体，综合商讨给出最终结论，说明采纳与否决的理由。不要重做各路推理。",
                 &format!(
                     "任务：{task}\n\n商讨记录：{shown_transcript}\n\n商讨停止原因：{stop_reason}。请汇总给出最终结论。"
@@ -3178,6 +3378,82 @@ mod tests {
         // 有副但显式 single 也只跑主
         let out = execute_multi(&mock, &slots(&["a / m1", "b / m2"]), "single", 1800, "t").unwrap();
         assert_eq!(out.mode, MultiMode::Single);
+    }
+
+
+    #[test]
+    fn orchestrator_routing_binds_effort_and_meters_by_role() {
+        // 0.7.21 分层端到端：锚点 medium 时主路规划/裁决
+        // high、副路探索 medium；token 按角色归属进规划账，
+        // 路由与计量都上屏事件（不是只在内部算）。
+        struct RoutedMock {
+            routes: Mutex<Vec<(String, String, String)>>,
+        }
+        impl AgentCaller for RoutedMock {
+            fn call(&self, _: &Slot, _: &str, _: &str)
+                -> Result<String, String> {
+                Err("应走 call_routed".into())
+            }
+            fn call_routed(&self, slot: &Slot, system: &str, _: &str,
+                on_event: &(dyn Fn(&str, &str) + Sync),
+                _: &std::sync::atomic::AtomicBool,
+                _: &(dyn Fn() -> String + Sync),
+                route: &RouteDecision) -> Result<String, String> {
+                self.routes.lock().unwrap().push((
+                    slot.provider_id.clone(),
+                    route.role.key().to_string(),
+                    route.effort_str().to_string()));
+                on_event("token-usage", "100");
+                if system.contains("只输出子任务列表") {
+                    Ok("方向甲\n方向乙".into())
+                } else if system.contains("汇总无工具") {
+                    Ok("最终结论".into())
+                } else {
+                    Ok("子方向产出".into())
+                }
+            }
+        }
+        let mock = RoutedMock { routes: Mutex::new(Vec::new()) };
+        let events: Mutex<Vec<ProgressEvent>> = Mutex::new(Vec::new());
+        let out = execute_multi_with_events_budget_feed_resume_effort(
+            &mock,
+            &slots(&["main / m0", "sub1 / m1", "sub2 / m2"]),
+            "split", 1800, "做方案拆分",
+            &|ev| events.lock().unwrap().push(ev.clone()),
+            1_500_000, None, None,
+            Some(ReasoningEffort::Medium)).unwrap();
+        assert_eq!(out.final_text, "最终结论");
+        let mut routes = mock.routes.lock().unwrap().clone();
+        routes.sort();
+        assert_eq!(routes, vec![
+            ("main".into(), "adjudicate".into(), "high".into()),
+            ("main".into(), "plan".into(), "high".into()),
+            ("sub1".into(), "explore".into(), "medium".into()),
+            ("sub2".into(), "explore".into(), "medium".into()),
+        ]);
+        let events = events.lock().unwrap();
+        assert!(events.iter().any(|e| e.kind == "thinking"
+            && e.text.contains("Orchestrator 分层")
+            && e.text.contains("规划/纠偏/验证/裁决=high")
+            && e.text.contains("探针=low")),
+            "开局分层表上屏");
+        assert!(events.iter().any(|e| e.kind == "thinking"
+            && e.text.contains("思考路由：主智能体·规划中（拆解）")
+            && e.text.contains("等级=high")),
+            "逐调用路由上屏");
+        assert!(events.iter().any(|e| e.kind == "lane-rate"
+            && e.role == "plan" && e.effort == "high"
+            && e.planning_tokens > 0),
+            "lane-rate 带角色/等级/规划账");
+        // 规划账=plan100+adjudicate100，占总 400 的 50%
+        assert!(events.iter().any(|e| e.phase == "计量"
+            && e.text.contains("规划账 200/")
+            && e.text.contains("占总输出 50.0%")
+            && e.text.contains("plan(orchestrator) 100tok/1次")
+            && e.text.contains("explore(worker) 200tok/2次")),
+            "终局按角色计量上屏: {:?}",
+            events.iter().filter(|e| e.phase == "计量")
+                .map(|e| &e.text).collect::<Vec<_>>());
     }
 
     #[test]
@@ -3532,7 +3808,7 @@ mod tests {
         let out = execute_multi_impl(&mock,
             &slots(&["main / m0", "sub1 / m1"]),
             "execute", 1800, "解题", &|_| {}, 1_500_000,
-            Duration::from_millis(200), None, None).unwrap();
+            Duration::from_millis(200), None, None, None).unwrap();
         assert!(out.steps.iter().any(|s| s.phase == "周期纠偏"),
             "应有周期纠偏步: {:?}", out.steps.iter().map(|s| &s.phase).collect::<Vec<_>>());
         let calls = mock.calls.lock().unwrap();

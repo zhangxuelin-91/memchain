@@ -361,6 +361,17 @@ pub fn injection_block_capped(
 
 /// 把已选中的条目渲染成注入块（门控/增量会话共用）；空集 None。
 pub fn render_injection(domains: &[&str], hits: &[Hit], max_chars: usize) -> Option<String> {
+    render_injection_report(domains, hits, max_chars).map(|r| r.0)
+}
+
+/// 渲染注入块 + 实际送达/省略标题（P0 记账对账：预算省略的
+/// 条目不得记 seen、不得宣称已注入，下一轮可重试送达）。
+/// 返回 (块, 实际送达标题, 因预算省略标题)；空集 None。
+pub fn render_injection_report(
+    domains: &[&str],
+    hits: &[Hit],
+    max_chars: usize,
+) -> Option<(String, Vec<String>, Vec<String>)> {
     if hits.is_empty() {
         return None;
     }
@@ -376,26 +387,32 @@ pub fn render_injection(domains: &[&str], hits: &[Hit], max_chars: usize) -> Opt
             format!("（{}）", names.join("、"))
         }
     );
-    let mut omitted = 0usize;
+    let mut delivered: Vec<String> = Vec::new();
+    let mut omitted_titles: Vec<String> = Vec::new();
     for h in hits {
         let chunk = format!("\n## {}\n{}\n步骤：{}\n", h.title, h.body, h.steps);
         if out.chars().count() + chunk.chars().count() > max_chars {
-            omitted += 1;
+            omitted_titles.push(h.title.clone());
             continue;
         }
         out.push_str(&chunk);
+        delivered.push(h.title.clone());
     }
-    if omitted > 0 {
+    if !omitted_titles.is_empty() {
         out.push_str(&format!(
-            "\n…（知识库 top{} 中 {omitted} 条因注入预算 {max_chars} 字省略）\n",
-            hits.len()
+            "\n…（知识库 top{} 中 {} 条因注入预算 {max_chars} 字省略：{}）\n",
+            hits.len(),
+            omitted_titles.len(),
+            omitted_titles.join("、")
         ));
     }
-    // 标题本身超预算（极小 cap）时硬封顶，保证调用方总账成立
+    // 标题本身超预算（极小 cap）时硬封顶，保证调用方总账成立；
+    // 硬封顶可能砍掉已记送达条目正文，按最终文本复核送达集
     if out.chars().count() > max_chars {
         out = out.chars().take(max_chars).collect();
+        delivered.retain(|t| out.contains(&format!("## {t}")));
     }
-    Some(out)
+    Some((out, delivered, omitted_titles))
 }
 
 // ---------- 0.7.5-B K3 注入门槛 + K4 MMR 去重 ----------
@@ -640,9 +657,22 @@ impl KnowledgeSession {
         if hits.is_empty() {
             return None;
         }
-        let block = render_injection(&refs, &hits, max_chars)?;
+        let (block, titles, omitted) =
+            render_injection_report(&refs, &hits, max_chars)?;
+        // P0 记账：只记实际送达；预算省略条目不记 seen，
+        // 裁决改记未送达，下一轮重检可重试（旧口径省略也
+        // 记 seen 永不重试，事件宣称注入而模型看到 0 条）
+        if titles.is_empty() {
+            return None;
+        }
+        let mut decisions = decisions;
+        for d in decisions.iter_mut() {
+            if d.kept && omitted.contains(&d.title) {
+                d.kept = false;
+                d.reason = "过门控但因注入预算省略：未送达，不记 seen 待重试".into();
+            }
+        }
         self.round += 1;
-        let titles: Vec<String> = hits.iter().map(|h| h.title.clone()).collect();
         for t in &titles {
             self.seen_titles.insert(t.clone());
         }
@@ -859,6 +889,32 @@ mod tests {
         // 裁决可观测：弱查询每条拦截都有理由
         let (kept, dec) = search_gated_report(&["ctf", "security"], "继续刚才那个", 3, &HashSet::new());
         assert!(kept.is_empty() && dec.iter().all(|d| !d.kept && !d.reason.is_empty()));
+    }
+
+    #[test]
+    fn session_omitted_by_budget_not_marked_seen() {
+        // P0 记账：预算只够送达部分条目时，省略条目不记
+        // seen、不进 report.titles，裁决明示未送达待重试
+        let hits = search_gated(&["ctf"], "SQL注入 怎么拿 flag", 3);
+        assert!(hits.len() >= 2, "需多条命中构造省略: {}", hits.len());
+        let (_block, delivered, omitted) =
+            render_injection_report(&["ctf"], &hits, 500).unwrap();
+        assert!(!delivered.is_empty() && !omitted.is_empty(),
+            "delivered={delivered:?} omitted={omitted:?}");
+        assert_eq!(delivered.len() + omitted.len(), hits.len());
+        let mut sess = KnowledgeSession::new(vec!["ctf".into()]);
+        if let Some(rep) = sess.inject_delta("SQL注入 怎么拿 flag", 500, 3) {
+            for t in &rep.titles {
+                assert!(sess.seen_titles().contains(t));
+                assert!(rep.block.contains(t), "宣称送达须真在块内: {t}");
+            }
+            for d in &rep.decisions {
+                if d.reason.contains("未送达") {
+                    assert!(!sess.seen_titles().contains(&d.title),
+                        "省略条目不得记 seen: {}", d.title);
+                }
+            }
+        }
     }
 
     #[test]

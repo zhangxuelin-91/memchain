@@ -19,6 +19,7 @@
 //! 全链都挂：错误逐个列明每个 slot 的失败类别，不假装成功。
 
 use crate::execute::{AgentCaller, LANE_CANCELLED};
+use crate::orchestrator::RouteDecision;
 use crate::Slot;
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -571,12 +572,48 @@ impl<C: AgentCaller> AgentCaller for FailoverCaller<C> {
         cancel: &std::sync::atomic::AtomicBool,
         inbox: &(dyn Fn() -> String + Sync),
     ) -> Result<String, String> {
+        self.call_chain(slot, system, user, on_event, cancel, inbox, None)
+    }
+
+    fn call_routed(
+        &self,
+        slot: &Slot,
+        system: &str,
+        user: &str,
+        on_event: &(dyn Fn(&str, &str) + Sync),
+        cancel: &std::sync::atomic::AtomicBool,
+        inbox: &(dyn Fn() -> String + Sync),
+        route: &RouteDecision,
+    ) -> Result<String, String> {
+        // 替补切换不丢思考路由：主选与替补同角色同等级跑
+        self.call_chain(slot, system, user, on_event, cancel, inbox,
+            Some(route))
+    }
+}
+
+impl<C: AgentCaller> FailoverCaller<C> {
+    #[allow(clippy::too_many_arguments)]
+    fn call_chain(
+        &self,
+        slot: &Slot,
+        system: &str,
+        user: &str,
+        on_event: &(dyn Fn(&str, &str) + Sync),
+        cancel: &std::sync::atomic::AtomicBool,
+        inbox: &(dyn Fn() -> String + Sync),
+        route: Option<&RouteDecision>,
+    ) -> Result<String, String> {
         let primary = slot_key(slot);
         let chain: Vec<Slot> = {
             let book = self.lock();
             match book.chains.get(&primary) {
                 Some(c) if c.len() > 1 => c.clone(),
-                _ => return self.inner.call_cancellable_inbox(slot, system, user, on_event, cancel, inbox),
+                _ => return match route {
+                    Some(r) => self.inner.call_routed(slot, system, user,
+                        on_event, cancel, inbox, r),
+                    None => self.inner.call_cancellable_inbox(slot, system,
+                        user, on_event, cancel, inbox),
+                },
             }
         };
         let chain_keys: Vec<String> = chain.iter().map(slot_key).collect();
@@ -635,9 +672,12 @@ impl<C: AgentCaller> AgentCaller for FailoverCaller<C> {
                 &attempt_user
             };
             let t0 = Instant::now();
-            let result = self
-                .inner
-                .call_cancellable_inbox(attempt_slot, system, attempt_user_ref, &wrapped, cancel, inbox)
+            let result = match route {
+                Some(r) => self.inner.call_routed(attempt_slot, system,
+                    attempt_user_ref, &wrapped, cancel, inbox, r),
+                None => self.inner.call_cancellable_inbox(attempt_slot,
+                    system, attempt_user_ref, &wrapped, cancel, inbox),
+            }
                 .and_then(|text| {
                     if text.trim().is_empty() {
                         Err("模型返回空回复".to_string())

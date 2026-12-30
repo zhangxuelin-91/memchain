@@ -511,6 +511,7 @@ fn run_publish(
     rels.push("sidecar/super-board.mjs".to_string());
     rels.push("sidecar/strategy.mjs".to_string());
     rels.push("sidecar/efficiency.mjs".to_string());
+    rels.push("sidecar/prompt-cache.mjs".to_string());
     rels.push("sidecar/failover.mjs".to_string());
     rels.push("sidecar/narration.mjs".to_string());
     rels.push("sidecar/innovation.mjs".to_string());

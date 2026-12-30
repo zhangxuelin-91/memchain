@@ -285,19 +285,35 @@ export function arbitrateInjection(blocks, totalCap = INJECTION_TOTAL_CAP) {
 // 超级多路只注入一次进任务（本机路与队友路同等可见），
 // 后续轮次只带黑板增量事实，不再每路每轮重复注入全文。
 export function knowledgeSummaryBlock(hits, capChars = 1200) {
+  return knowledgeSummaryBlockReport(hits, capChars).text;
+}
+// P0 记账对账版：按条目边界装入预算，实际送达/省略标题
+// 分开报（旧版整块截断后事件仍宣称 topN 全注入，模型
+// 可能只看到半条甚至 0 条）。省略明示标题，不静默丢。
+export function knowledgeSummaryBlockReport(hits, capChars = 1200) {
   const top = (hits || []).slice(0, 3);
-  if (!top.length) return '';
-  const lines = top.map(h => {
+  if (!top.length) return { text: '', deliveredTitles: [], omittedTitles: [] };
+  const head = '【领域知识库摘要·全路同等注入一次】下面条目方法论各路（含队友路）都看得到，后续轮次只带黑板增量事实、不重复注入本块；按条目方法推导并自检，不要逐字复述：';
+  const deliveredTitles = [], omittedTitles = [];
+  let out = head;
+  for (const h of top) {
     const body = String(h.body || '').replace(/\s+/g, ' ').slice(0, 220);
     const steps = String(h.steps || '').replace(/\s+/g, ' ').slice(0, 160);
-    return `- ${String(h.title || '条目')}：${body}${steps ? ` 步骤：${steps}` : ''}`;
-  });
-  let out = `【领域知识库摘要·全路同等注入一次】下面 top${top.length} 条方法论各路（含队友路）都看得到，后续轮次只带黑板增量事实、不重复注入本块；按条目方法推导并自检，不要逐字复述：\n${lines.join('\n')}`;
-  if (out.length > capChars) {
-    const suffix = '\n…（知识库摘要已按预算截断）';
-    out = out.slice(0, Math.max(0, capChars - suffix.length)) + suffix;
+    const line = `\n- ${String(h.title || '条目')}：${body}${steps ? ` 步骤：${steps}` : ''}`;
+    if (out.length + line.length > capChars) {
+      omittedTitles.push(String(h.title || '条目'));
+      continue;
+    }
+    out += line;
+    deliveredTitles.push(String(h.title || '条目'));
   }
-  return out;
+  if (!deliveredTitles.length)
+    return { text: '', deliveredTitles, omittedTitles };
+  if (omittedTitles.length) {
+    const note = `\n…（知识库摘要预算 ${capChars} 字省略 ${omittedTitles.length} 条：${omittedTitles.join('、')}）`;
+    if (out.length + note.length <= capChars) out += note;
+  }
+  return { text: out, deliveredTitles, omittedTitles };
 }
 
 // ---- 降级提议防误触发（修复C）----

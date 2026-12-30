@@ -845,6 +845,9 @@ pub struct Blackboard {
     pub step_verified: std::collections::BTreeSet<usize>,
     /// 续聊快照渲染块（恢复时钉入 render/render_compact）。
     pub resume_block: String,
+    /// 已恢复片段的 continuation token（0.7.21 幂等门：
+    /// 同一片段重复恢复直接跳过，不双播种已证/活意图）。
+    pub resume_token: String,
     /// 近重复事实拦截计数（0.7.16 事实去重门诊断口径）。
     pub dup_fact_blocked: usize,
     /// 同文 Hint 重复拦截计数（guard 只记账不轰炸）。
@@ -855,17 +858,31 @@ pub struct Blackboard {
     pub trusted_paths: std::collections::BTreeSet<String>,
 }
 
-/// 意图价值分（配额让位竞价）：成本低、引用带证据事实、
-/// 廉价探针词、非播种源加分；成本高/播种源减分。
-fn intent_value_score(text: &str, source: &str, refs: &[usize],
+/// 意图价值分（配额让位竞价/片段活意图排序）：成本低、
+/// 引用带证据事实、廉价探针词、非播种源加分；成本高/
+/// 播种源减分。防刷（权重审计修法2）：双成本标签按高算
+/// 不给低分；引用去重封顶 3，被证伪/被纠错/播种源事实
+/// 引用不计分（[F1,F1,F1,F1] 堆不出分）。
+pub(crate) fn intent_value_score(text: &str, source: &str, refs: &[usize],
     board: &Blackboard) -> i32 {
     let mut sc = 0i32;
-    if text.contains("[成本:低]") || text.contains("成本:低") { sc += 4; }
-    if text.contains("[成本:高]") || text.contains("成本:高") { sc -= 3; }
+    let cost_high = text.contains("[成本:高]") || text.contains("成本:高");
+    let cost_low = text.contains("[成本:低]") || text.contains("成本:低");
+    if cost_low && !cost_high { sc += 4; }
+    if cost_high { sc -= 3; }
     if ["探针", "排名", "映射", "枚举", "复核", "校验", "对证",
         "最小", "廉价", "区分"].iter().any(|k| text.contains(k)) { sc += 3; }
-    sc += refs.iter().filter(|r| board.facts.get(**r)
-        .map_or(false, |f| f.evidence.is_some())).count() as i32 * 2;
+    let mut seen = std::collections::BTreeSet::new();
+    let grounded_refs = refs.iter()
+        .filter(|r| seen.insert(**r))
+        .filter(|r| !board.refuted.contains(r)
+            && !board.corrected.contains_key(r))
+        .filter(|r| board.facts.get(**r).map_or(false, |f|
+            f.evidence.is_some()
+                && !["origin", "triage", "recon", "direction",
+                     "resume-snapshot"].contains(&f.source.as_str())))
+        .count().min(3);
+    sc += grounded_refs as i32 * 2;
     if ["direction", "tournament", "triage"].contains(&source) { sc -= 2; }
     if ["reason", "bootstrap", "pivot", "guard"].contains(&source) { sc += 1; }
     sc
@@ -1024,6 +1041,16 @@ impl Blackboard {
     /// 入板，唯一下一步作首个活意图，goal 非 null 钉 objective，
     /// 已对证 STEP 跨轮保留。续聊不重新清点入口、不重读已证。
     pub fn restore_resume(&mut self, snap: &crate::resume::ResumeSnapshot) {
+        // 片段幂等（0.7.21）：崩溃重试/重复续聊带同一
+        // continuation token 只恢复一次，不双播种不整轮重开
+        if !snap.continuation_token.is_empty()
+            && self.resume_token == snap.continuation_token {
+            self.log("board", "resume-restored",
+                format!("片段#{} 已恢复（{}），重复恢复跳过",
+                    snap.segment_seq, snap.continuation_token));
+            return;
+        }
+        self.resume_token = snap.continuation_token.clone();
         // 指纹继承原题：续聊句本身指纹不得覆盖快照指纹，
         // 否则下一轮快照指纹变「继续」串题比对失效
         if !snap.fingerprint.trim().is_empty() {
@@ -1035,9 +1062,11 @@ impl Blackboard {
         self.resume_block = snap.render_prompt();
         self.step_verified.extend(snap.step_verified.iter().copied());
         let anchor = self.add_fact_evidence(
-            &format!("续聊快照恢复：目标={}；唯一下一步={}；已证 {} 条、死路 {} 条、活意图 {} 条（停止落盘，禁止重新清点入口/重读已证文件）",
-                snap.goal, snap.next_action, snap.proven_facts.len(),
-                snap.dead_routes.len(), snap.live_intents.len()),
+            &format!("续聊片段检查点恢复：片段#{}（{}，{}）目标={}；唯一下一步={}；已证 {} 条、死路 {} 条、活意图 {} 条（每段落盘，停止/取消/崩溃后从最新片段续，禁止整轮重开/重新清点入口/重读已证文件）",
+                snap.segment_seq, snap.segment_reason,
+                snap.continuation_token, snap.goal, snap.next_action,
+                snap.proven_facts.len(), snap.dead_routes.len(),
+                snap.live_intents.len()),
             "resume-snapshot",
             Some("续聊快照（上轮停止落盘，非本轮工具实测）"));
         for f in &snap.proven_facts {
@@ -1063,9 +1092,10 @@ impl Blackboard {
             }
         }
         self.log("board", "resume-restored",
-            format!("快照恢复：已证 {} 死路 {} 活意图 {} STEP已对证 {:?}",
-                snap.proven_facts.len(), snap.dead_routes.len(),
-                snap.live_intents.len(), snap.step_verified));
+            format!("片段#{}恢复：已证 {} 死路 {} 活意图 {} STEP已对证 {:?} token={}",
+                snap.segment_seq, snap.proven_facts.len(),
+                snap.dead_routes.len(), snap.live_intents.len(),
+                snap.step_verified, snap.continuation_token));
     }
     /// 侦察画像先行 + 假设锦标赛开局播种（提速文献
     /// 2026-12-28）：生产路径开题显式调用，确定性画像
@@ -3115,8 +3145,10 @@ pub fn bootstrap_prompt(task: &str, lanes: usize) -> String {
         let table: Vec<String> = plan.checkpoints.iter()
             .map(|c| format!("C{} {}｜期望：{}", c.id, c.title, c.expect))
             .collect();
+        // 三分片（0.7.21）：系统→任务卡→动态尾部（职责/
+        // 检查点表随任务变，进尾部不打断稳定前缀）
         return format!(
-            "【bootstrap限轮:3】{REPRODUCE_MARK}{BOARD_PROTOCOL}\n{USER_WP_TRUST}\n{}\n检查点表：\n{}\n任务：{task}",
+            "【bootstrap限轮:3】【分片1·系统提示·稳定前缀】\n{REPRODUCE_MARK}{BOARD_PROTOCOL}\n{USER_WP_TRUST}\n【分片2·任务卡·稳定前缀】\n任务：{task}\n【动态尾部·本轮】\n{}\n检查点表：\n{}",
             REPRO_BOOTSTRAP_ROLE.replace("{}", &plan.checkpoints.len().to_string()),
             table.join("\n"));
     }
@@ -3128,8 +3160,10 @@ pub fn bootstrap_prompt(task: &str, lanes: usize) -> String {
         crate::setter::anomaly_brief(&user_owned),
         crate::setter::affordance_hint(&user_owned,
         &crate::solution_gate::extract_attachments(&user_owned)));
+    // 三分片：系统（全路逐字相同）→任务卡→动态尾部
+    // （职责含路数、方向/异常/affordance 随任务变）
     format!(
-        "【bootstrap限轮:3】{METHODOLOGY}{BOARD_PROTOCOL}\n{}\n{hint}\n任务：{task}",
+        "【bootstrap限轮:3】【分片1·系统提示·稳定前缀】\n{METHODOLOGY}{BOARD_PROTOCOL}\n【分片2·任务卡·稳定前缀】\n任务：{task}\n【动态尾部·本轮】\n{}\n{hint}",
         BOOTSTRAP_ROLE.replace("{}", &lanes.to_string())
     )
 }
@@ -3150,10 +3184,12 @@ pub fn reason_prompt(task: &str, board_render: &str, hints: &[String]) -> String
     if board_render.contains(REPRODUCE_MARK)
         || detect_reproduce(task).is_some() {
         return format!(
-            "{REPRODUCE_MARK}{BOARD_PROTOCOL}\n{USER_WP_TRUST}\n{REPRO_REASON_ROLE}{task_part}\n{board_render}{hint_text}");
+            "【分片1·系统提示·稳定前缀】\n{REPRODUCE_MARK}{BOARD_PROTOCOL}\n{USER_WP_TRUST}\n【分片3·黑板摘要·只追加】\n{board_render}\n【动态尾部·本轮】\n{REPRO_REASON_ROLE}{task_part}{hint_text}");
     }
+    // 三分片：系统→黑板摘要→动态尾部（职责/Hint 进尾部，
+    // 与 explore 共享系统+黑板前缀）
     format!(
-        "{METHODOLOGY}{BOARD_PROTOCOL}\n{REASON_ROLE}{task_part}\n{board_render}{hint_text}"
+        "【分片1·系统提示·稳定前缀】\n{METHODOLOGY}{BOARD_PROTOCOL}\n【分片3·黑板摘要·只追加】\n{board_render}\n【动态尾部·本轮】\n{REASON_ROLE}{task_part}{hint_text}"
     )
 }
 /// explore 认领提示（Executor）：只做认领 intent，产 fact 回板。
@@ -3178,10 +3214,10 @@ pub fn explore_prompt_with_context(intent_id: usize, intent_text: &str,
     };
     if board_render.contains(REPRODUCE_MARK) {
         return format!(
-            "{REPRODUCE_MARK}{BOARD_PROTOCOL}\n{USER_WP_TRUST}\n{board_render}你认领的检查点子任务（I{intent_id}）：{intent_text}{ctx_text}{hint_text}\n{REPRO_EXPLORE_ROLE}");
+            "【分片1·系统提示·稳定前缀】\n{REPRODUCE_MARK}{BOARD_PROTOCOL}\n{USER_WP_TRUST}\n【分片3·黑板摘要·只追加】\n{board_render}\n【动态尾部·本轮】\n你认领的检查点子任务（I{intent_id}）：{intent_text}{ctx_text}{hint_text}\n{REPRO_EXPLORE_ROLE}");
     }
     format!(
-        "{METHODOLOGY}{BOARD_PROTOCOL}{}\n{board_render}你认领的子任务（I{intent_id}）：{intent_text}{ctx_text}{hint_text}\n{EXPLORE_ROLE}",
+        "【分片1·系统提示·稳定前缀】\n{METHODOLOGY}{BOARD_PROTOCOL}{}\n【分片3·黑板摘要·只追加】\n{board_render}\n【动态尾部·本轮】\n你认领的子任务（I{intent_id}）：{intent_text}{ctx_text}{hint_text}\n{EXPLORE_ROLE}",
         crate::stepcheck::STEP_PROTOCOL
     )
 }

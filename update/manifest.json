@@ -1,10 +1,8 @@
 {
-  "version": "0.7.20",
-  "packageUrl": "package-0.7.20.json",
-  "sha256": "46cd61cfb9604fa2b08c458fadc46b70309e2fb01d0a353efdb1b46c48a224b9",
-  "notes": [
-    "0.7.20 BEST内核稳定：毒题假早停根治（GOAL须验证裁决/http真提交/pytest隐式自写/basename碰撞/旧帧不接地）+任务指纹比对串题硬拦+Single/Split/Discuss终局门+自知无模型直答+引用路径防空格；含core改动须装≥0.7.20同版安装包，installer待出包回填"
-  ],
+  "version": "0.7.21",
+  "packageUrl": "package-0.7.21.json",
+  "sha256": "b44d436a385687ad4f70a014520c7991835b4787f4542b102bb9236cad200612",
+  "notes": "Orchestrator分层段级检查点稳定前缀缓存思考等级路由权重P0",
   "installer": {
     "fileName": "MemChain_0.7.20_x64-setup.exe",
     "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.7.20/MemChain_0.7.20_x64-setup.exe",

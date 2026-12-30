@@ -74,7 +74,7 @@ for (const [name, p] of [['bootstrap', bootstrapPrompt('t')],
 const side = readFileSync(new URL('../sidecar/server.mjs', import.meta.url), 'utf8');
 check('超级路首路 bootstrap', side.includes('bootstrapPrompt(task, hint0)'));
 check('超级路 reason 重规划', side.includes("'reason重规划'")
-  && side.includes('reasonPrompt(task, board.renderCompact()'));
+  && side.includes('reasonPrompt(task, board.renderCacheShards()'));
 check('超级路 hint 注入', side.includes('board.addHint') && side.includes('takePendingHints'));
 check('超级路轨迹落步', side.includes('board.renderTrace()'));
 

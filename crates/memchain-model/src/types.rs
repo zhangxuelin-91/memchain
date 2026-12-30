@@ -147,6 +147,31 @@ pub struct Usage {
     /// from_value 统一归一到这里；缺明细为 None（不编造）。
     #[serde(default, skip_serializing)]
     pub reasoning_tokens: Option<u64>,
+    /// 缓存命中输入 token（prompt 的子集，0.7.21 三分片
+    /// 稳定前缀计量）：各家形制在 from_value 归一，未上报
+    /// 为 None（未上报≠0 命中，上屏明示不编造）。
+    #[serde(default, skip_serializing)]
+    pub cached_tokens: Option<u64>,
+    /// 缓存未命中输入 token（DeepSeek 明报；其余家由
+    /// prompt-cached 推导，推导口径在 usage_json 标注）。
+    #[serde(default, skip_serializing)]
+    pub cache_miss_tokens: Option<u64>,
+    /// 新建缓存输入 token（Anthropic 兼容网关明报）。
+    #[serde(default, skip_serializing)]
+    pub cache_creation_tokens: Option<u64>,
+}
+
+impl Usage {
+    /// 缓存命中率（cached/prompt）；未上报或 prompt 缺失
+    /// 返回 None，不拿估算冒充。
+    pub fn cache_hit_rate(&self) -> Option<f64> {
+        match (self.cached_tokens, self.prompt_tokens) {
+            (Some(c), Some(p)) if p > 0 => {
+                Some((c as f64 / p as f64).min(1.0))
+            }
+            _ => None,
+        }
+    }
 }
 
 impl Usage {
@@ -163,6 +188,61 @@ impl Usage {
                 v.get("reasoning_content_tokens")
                     .and_then(|n| n.as_u64())
             });
+        // 缓存命中归一（跨 provider 通用形制，无厂商分支；
+        // 智谱 GLM 专属方案已剔除，不设 GLM 字段/参数）：
+        // OpenAI/Kimi/Qwen 等 prompt_tokens_details.cached_tokens；
+        // DeepSeek prompt_cache_hit/miss_tokens；Anthropic 兼容
+        // 网关 cache_read/creation_input_tokens；通用顶层
+        // cached_tokens/cache_read_tokens。
+        let detail = |key: &str| {
+            v.get("prompt_tokens_details")
+                .and_then(|d| d.get(key))
+                .and_then(|n| n.as_u64())
+                .or_else(|| {
+                    v.get("input_tokens_details")
+                        .and_then(|d| d.get(key))
+                        .and_then(|n| n.as_u64())
+                })
+        };
+        let top = |key: &str| v.get(key).and_then(|n| n.as_u64());
+        u.cached_tokens = detail("cached_tokens")
+            .or_else(|| top("prompt_cache_hit_tokens"))
+            .or_else(|| top("cache_read_input_tokens"))
+            .or_else(|| top("cached_tokens"))
+            .or_else(|| top("cache_read_tokens"));
+        u.cache_miss_tokens = top("prompt_cache_miss_tokens");
+        u.cache_creation_tokens = top("cache_creation_input_tokens")
+            .or_else(|| detail("cache_creation_tokens"))
+            .or_else(|| top("cache_creation_tokens"));
+        // Anthropic 口径：input_tokens 不含缓存读/写，总输入
+        // 三者相加；其余家 input_tokens 即 prompt 总量。
+        if u.prompt_tokens.is_none() {
+            u.prompt_tokens = match (
+                top("input_tokens"),
+                top("cache_read_input_tokens"),
+            ) {
+                (Some(input), Some(_)) => Some(
+                    input
+                        + u.cached_tokens.unwrap_or(0)
+                        + u.cache_creation_tokens.unwrap_or(0),
+                ),
+                (Some(input), None) => Some(input),
+                _ => match (u.cached_tokens, u.cache_miss_tokens) {
+                    (Some(hit), Some(miss)) => Some(hit + miss),
+                    _ => None,
+                },
+            };
+        }
+        if u.completion_tokens.is_none() {
+            u.completion_tokens = top("output_tokens");
+        }
+        if u.total_tokens.is_none() {
+            if let (Some(p), Some(c)) =
+                (u.prompt_tokens, u.completion_tokens)
+            {
+                u.total_tokens = Some(p + c);
+            }
+        }
         Some(u)
     }
 }
@@ -571,6 +651,41 @@ mod tests {
         // 非流式不带 stream_options
         let body = build_chat_body("m", &msgs, false, &opts);
         assert!(body.get("stream_options").is_none());
+    }
+
+    #[test]
+    fn usage_cache_shapes_normalized_no_vendor_branch() {
+        // OpenAI/Kimi/Qwen 形：details.cached_tokens
+        let u = Usage::from_value(&json!({
+            "prompt_tokens": 2000, "completion_tokens": 10,
+            "prompt_tokens_details": {"cached_tokens": 1500}
+        })).unwrap();
+        assert_eq!(u.cached_tokens, Some(1500));
+        assert_eq!(u.cache_hit_rate(), Some(0.75));
+        // DeepSeek 形：hit/miss 明报
+        let u = Usage::from_value(&json!({
+            "prompt_tokens": 2000, "completion_tokens": 10,
+            "prompt_cache_hit_tokens": 1800,
+            "prompt_cache_miss_tokens": 200
+        })).unwrap();
+        assert_eq!(u.cached_tokens, Some(1800));
+        assert_eq!(u.cache_miss_tokens, Some(200));
+        // Anthropic 兼容网关形：input 不含缓存读/写，总量相加
+        let u = Usage::from_value(&json!({
+            "input_tokens": 300, "output_tokens": 10,
+            "cache_read_input_tokens": 1500,
+            "cache_creation_input_tokens": 200
+        })).unwrap();
+        assert_eq!(u.prompt_tokens, Some(2000));
+        assert_eq!(u.cached_tokens, Some(1500));
+        assert_eq!(u.cache_creation_tokens, Some(200));
+        assert_eq!(u.completion_tokens, Some(10));
+        // 未上报缓存字段：None 不编造 0 命中
+        let u = Usage::from_value(&json!({
+            "prompt_tokens": 100, "completion_tokens": 5
+        })).unwrap();
+        assert_eq!(u.cached_tokens, None);
+        assert_eq!(u.cache_hit_rate(), None);
     }
 
     #[test]

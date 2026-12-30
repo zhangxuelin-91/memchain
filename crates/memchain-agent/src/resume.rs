@@ -6,8 +6,13 @@
 //! 死路换脚本名重试、同一探针多路重复派发。提示词喊
 //! 「不要重复」拦不住换皮。
 //!
-//! 本模块两件硬事：
-//! - [`ResumeSnapshot`]：每轮结束/崩溃/早停时由黑板确定性
+//! 本模块三件硬事：
+//! - 片段级检查点（0.7.21）：黑板实质变化即一段（新已证/
+//!   死路/活意图/下一步变化），每段同步落盘 goal/已证/死路/
+//!   活意图/唯一下一步，带单调片段序号与本地 continuation
+//!   token；停止/取消/崩溃后只从最新片段恢复，禁整轮重开、
+//!   禁重新清点，本地 token 已用预算跨段单调不重置。
+//! - [`ResumeSnapshot`]：每段/每轮结束/崩溃/早停时由黑板确定性
 //!   生成（goal 必填非 null、已证事实 TopN、死路族、活意图
 //!   ≤6、唯一下一步、预算已用、已生成未交付汇总、已试账本、
 //!   已对证 STEP），调用方原子落盘（kv），续聊先恢复快照
@@ -257,6 +262,57 @@ pub struct ResumeSnapshot {
     pub step_verified: Vec<usize>,
     pub fingerprint: String,
     pub updated_ms: u64,
+    /// 片段序号（跨停止/崩溃/续聊单调递增，旧快照为 0）。
+    pub segment_seq: u64,
+    /// 落盘原因：segment/round-end/stop-or-error/stop-cancel。
+    pub segment_reason: String,
+    /// 本地 continuation token（mc-cont-<seq>-<hash>，纯本地
+    /// 派生无密钥无网络）：标识客户端离开时的片段；续聊带
+    /// 旧 token 只许前进到最新片段，永不回退整轮重开。
+    pub continuation_token: String,
+}
+
+/// 本地 continuation token 派生（FNV-1a64，与 sidecar
+/// super-board buildSegmentCheckpoint 同串同算法可对账）。
+pub fn continuation_token_for(
+    fingerprint: &str, seq: u64, goal: &str, next_action: &str,
+) -> String {
+    let raw = format!("{fingerprint}|{seq}|{goal}|{next_action}");
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in raw.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    format!("mc-cont-{seq}-{h:016x}")
+}
+
+/// 续聊 token 裁决：未带 token（旧客户端）放行用最新片段；
+/// 带当前/更旧片段 token 放行且只前进到最新片段（不回退）；
+/// 带未来片段或畸形 token 不放行（快照疑似丢失/串会话，
+/// 调用方明示并仍用最新片段，禁整轮重开兜底）。
+pub fn resume_token_allowed(
+    snap: &ResumeSnapshot, presented: Option<&str>,
+) -> bool {
+    let Some(tok) = presented.map(str::trim).filter(|t| !t.is_empty())
+    else { return true };
+    if tok == snap.continuation_token { return true; }
+    let Some(rest) = tok.strip_prefix("mc-cont-") else { return false };
+    let Some((seq, hash)) = rest.split_once('-') else { return false };
+    if hash.len() != 16 || !hash.chars().all(|c| c.is_ascii_hexdigit()) {
+        return false;
+    }
+    match seq.parse::<u64>() {
+        Ok(n) => n <= snap.segment_seq,
+        Err(_) => false,
+    }
+}
+
+/// 黑板片段签名：goal/已证/死路/活意图/下一步/STEP 实质
+/// 内容哈希。认领/心跳/轨迹变化不改签名（不落盘刷段），
+/// 任一实质变化必改签名（每段落盘的触发口径）。
+pub fn board_segment_signature(board: &Blackboard) -> String {
+    let snap = ResumeSnapshot::from_board(board, "", 0, TriedLedger::new());
+    snap.segment_signature()
 }
 
 impl ResumeSnapshot {
@@ -268,25 +324,56 @@ impl ResumeSnapshot {
         budget_used: u64,
         tried: TriedLedger,
     ) -> Self {
+        Self::checkpoint_from_board(board, last_summary, budget_used,
+            tried, None, "round-end")
+    }
+
+    /// 片段级检查点（0.7.21）：prev 为上一片段（恢复的快照
+    /// 或本轮已落片段），序号在其上 +1 单调递增，本地 token
+    /// 已用预算取 max 不重置；summary 为空时确定性生成片段
+    /// 汇总（崩溃续发这份，不整轮重跑汇总）。
+    pub fn checkpoint_from_board(
+        board: &Blackboard,
+        last_summary: &str,
+        budget_used: u64,
+        tried: TriedLedger,
+        prev: Option<&ResumeSnapshot>,
+        reason: &str,
+    ) -> Self {
         let goal = match &board.goal {
             Some((_, text)) if !text.trim().is_empty() => text.clone(),
             _ if !board.objective.trim().is_empty() => board.objective.clone(),
             _ => "完成用户任务".to_string(),
         };
         // 已证事实：带证据、未证伪/未纠错、非 origin/分诊，
-        // 取最近 12 条（关键结论在尾部）
-        let mut proven: Vec<String> = board.facts.iter()
+        // 按来源可信度分层取 12 条（权重审计修法1：工具接地
+        // 证据 > 普通证据 > 自报突破词；「未验证通过」否定
+        // 辖域不算接地，自报刷不进片段已证前排）
+        fn proven_tier(f: &crate::blackboard::Fact) -> i32 {
+            let ev = f.evidence.as_deref().unwrap_or("");
+            let negated = ["未验证", "尚未", "还没", "未通过", "不通过",
+                "未找到", "没找到"].iter().any(|k| ev.contains(k)
+                    || f.text.contains(k));
+            let grounded = !negated && ["run_command", "工具", "输出",
+                "实测", "复现", "checker", "校验器", "curl", "http",
+                "读取", "grep", "strings"].iter()
+                .any(|k| ev.to_ascii_lowercase().contains(k)
+                    || ev.contains(k));
+            if grounded { 2 } else if negated { 0 } else { 1 }
+        }
+        let mut proven_ranked: Vec<(i32, usize, String)> = board.facts.iter()
             .filter(|f| f.id > 0 && f.evidence.is_some()
                 && !board.refuted.contains(&f.id)
                 && !board.corrected.contains_key(&f.id)
                 && !["origin", "triage", "recon", "resume-snapshot"]
                     .contains(&f.source.as_str()))
-            .map(|f| format!("F{} {}",
-                f.id, f.text.chars().take(160).collect::<String>()))
+            .map(|f| (proven_tier(f), f.id, format!("F{} {}",
+                f.id, f.text.chars().take(160).collect::<String>())))
             .collect();
-        if proven.len() > 12 {
-            proven.drain(..proven.len() - 12);
-        }
+        proven_ranked.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
+        proven_ranked.truncate(12); // 保持可信度序：接地证据在前
+        let mut proven: Vec<String> =
+            proven_ranked.into_iter().map(|x| x.2).collect();
         // 死路：淘汰意图（族去重）+ 证伪事实，封顶 12
         let mut dead: Vec<String> = Vec::new();
         let mut tried = tried;
@@ -307,20 +394,72 @@ impl ResumeSnapshot {
                     reason.chars().take(80).collect::<String>()));
             }
         }
+        // 单聊/无 fact 黑板兜底：成功工具事件即已证片段
+        // （摘要+工具名，恢复时引用不重跑）；死路补已试族
+        if proven.is_empty() {
+            proven = board.tool_events.iter()
+                .filter(|e| !e.is_error)
+                .rev().take(12).collect::<Vec<_>>().into_iter().rev()
+                .map(|e| format!("T{} {} {}",
+                    e.id, e.name,
+                    e.summary.chars().take(140).collect::<String>()))
+                .collect();
+        }
+        for (family, revive) in &tried.dead_families {
+            let line = format!("【{family}】已试账本死路族（复活：{revive}）");
+            if !dead.iter().any(|d| d.starts_with(&format!("【{family}】"))) {
+                dead.push(line);
+            }
+        }
         dead.truncate(12);
-        let live: Vec<String> = board.intents.iter()
+        // 活意图按防刷价值分排序取 ≤6（唯一下一步=最高价值，
+        // 不是最旧一条；双成本/重复引用刷分口径见 blackboard）
+        let mut live_ranked: Vec<(i32, usize, String)> = board.intents.iter()
             .filter(|i| !i.done && i.eliminated.is_none())
-            .take(6)
-            .map(|i| format!("I{} {}",
-                i.id, i.text.chars().take(160).collect::<String>()))
+            .map(|i| (
+                crate::blackboard::intent_value_score(
+                    &i.text, &i.source, &i.refs, board),
+                i.id,
+                format!("I{} {}",
+                    i.id, i.text.chars().take(160).collect::<String>())))
             .collect();
+        live_ranked.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        let live: Vec<String> = live_ranked.into_iter().take(6)
+            .map(|x| x.2).collect();
         let next_action = live.first().cloned().unwrap_or_else(|| {
             if board.goal.is_some() {
                 "目标已达成：汇总交付最终产物".to_string()
+            } else if !board.tool_events.is_empty() {
+                "沿上一工具结果继续推进：先引用已证片段与死路账本提出下一探针，禁止整轮重开/重新清点入口".to_string()
             } else {
                 "无活意图：按恢复阶梯换表征/换工具/换分解提出新意图（先写证伪条件），禁止重新清点入口".to_string()
             }
         });
+        // 恢复板护栏：快照恢复入板的已证/死路是引用行，
+        // 重建片段时可能为空——空则继承 prev，绝不把更
+        // 完整的上一片段冲成空账（崩溃窗口防丢进度）
+        let mut proven = proven;
+        let mut dead = dead;
+        let mut tried = tried;
+        if let Some(p) = prev {
+            if proven.is_empty() { proven = p.proven_facts.clone(); }
+            if dead.is_empty() { dead = p.dead_routes.clone(); }
+            if tried.entries.is_empty() && !p.tried.entries.is_empty() {
+                tried = p.tried.clone();
+            }
+        }
+        let segment_seq = prev.map(|p| p.segment_seq).unwrap_or(0) + 1;
+        // 本地 token 已用预算跨段/跨续聊单调不重置
+        let budget_used = budget_used
+            .max(prev.map(|p| p.budget_used).unwrap_or(0));
+        let last_summary = if last_summary.trim().is_empty() {
+            format!("片段#{segment_seq}检查点（{reason}）：已证 {} 条、死路 {} 条、活意图 {} 条；唯一下一步：{}。停止/取消/崩溃后从本片段恢复，禁整轮重开/重新清点。",
+                proven.len(), dead.len(), live.len(), next_action)
+        } else {
+            last_summary.chars().take(6000).collect()
+        };
+        let continuation_token = continuation_token_for(
+            &board.fingerprint, segment_seq, &goal, &next_action);
         Self {
             goal,
             proven_facts: proven,
@@ -328,19 +467,45 @@ impl ResumeSnapshot {
             live_intents: live,
             next_action,
             budget_used,
-            last_summary: last_summary.chars().take(6000).collect(),
+            last_summary,
             tried,
-            step_verified: board.step_verified.iter().copied().collect(),
+            step_verified: {
+                let mut steps: std::collections::BTreeSet<usize> =
+                    board.step_verified.iter().copied().collect();
+                if let Some(p) = prev {
+                    steps.extend(p.step_verified.iter().copied());
+                }
+                steps.into_iter().collect()
+            },
             fingerprint: board.fingerprint.clone(),
             updated_ms: crate::blackboard::board_now_ms(),
+            segment_seq,
+            segment_reason: reason.to_string(),
+            continuation_token,
         }
+    }
+
+    /// 片段实质签名（落盘去重口径，见 board_segment_signature）。
+    pub fn segment_signature(&self) -> String {
+        let raw = format!("{}|{}|{}|{}|{}|{:?}",
+            self.goal, self.proven_facts.join("\n"),
+            self.dead_routes.join("\n"), self.live_intents.join("\n"),
+            self.next_action, self.step_verified);
+        let mut h: u64 = 0xcbf29ce484222325;
+        for b in raw.as_bytes() {
+            h ^= *b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        format!("{h:016x}")
     }
 
     /// 续聊注入块：置顶口径，禁止重新清点/重读已证。
     pub fn render_prompt(&self) -> String {
         let mut out = format!(
-            "【续聊快照·停止落盘恢复】目标（goal 非 null）：{}\n唯一下一步入口：{}\n禁止重新清点入口/附件/环境、禁止重读已证文件、禁止重提已淘汰意图——进度从快照续，不从零重建；文件哈希变化或快照缺失才允许复核并写明。已用预算约 {} token。\n",
-            self.goal, self.next_action, self.budget_used);
+            "【续聊快照·片段检查点恢复】片段#{}（{}，continuation token {}）目标（goal 非 null）：{}\n唯一下一步入口：{}\n禁止整轮重开、禁止重新清点入口/附件/环境、禁止重读已证文件、禁止重提已淘汰意图——停止/取消/崩溃/续聊都从最新片段续，不从零重建；文件哈希变化或快照缺失才允许复核并写明。本地 token 已用约 {}（跨段累计不重置）。\n",
+            self.segment_seq, self.segment_reason,
+            self.continuation_token, self.goal, self.next_action,
+            self.budget_used);
         if !self.proven_facts.is_empty() {
             out.push_str(&format!("已证事实（直接引用编号，不重读重摘要）：\n{}\n",
                 self.proven_facts.join("\n")));
@@ -373,7 +538,7 @@ impl ResumeSnapshot {
             s.replace('\\', "\\\\").replace('\n', "\\n").replace('\t', "\\t")
         }
         let mut lines = vec![
-            format!("v\t1"),
+            format!("v\t2"),
             format!("goal\t{}", esc(&self.goal)),
             format!("next\t{}", esc(&self.next_action)),
             format!("budget\t{}", self.budget_used),
@@ -383,6 +548,9 @@ impl ResumeSnapshot {
             format!("steps\t{}", self.step_verified.iter()
                 .map(|n| n.to_string()).collect::<Vec<_>>().join(",")),
             format!("blocked\t{}", self.tried.blocked),
+            format!("seg\t{}", self.segment_seq),
+            format!("reason\t{}", esc(&self.segment_reason)),
+            format!("token\t{}", esc(&self.continuation_token)),
         ];
         for f in &self.proven_facts { lines.push(format!("fact\t{}", esc(f))); }
         for d in &self.dead_routes { lines.push(format!("dead\t{}", esc(d))); }
@@ -433,6 +601,9 @@ impl ResumeSnapshot {
                 "steps" => snap.step_verified = v.split(',')
                     .filter_map(|n| n.parse().ok()).collect(),
                 "blocked" => snap.tried.blocked = v.parse().unwrap_or(0),
+                "seg" => snap.segment_seq = v.parse().unwrap_or(0),
+                "reason" => snap.segment_reason = unesc(v),
+                "token" => snap.continuation_token = unesc(v),
                 "fact" => snap.proven_facts.push(unesc(v)),
                 "dead" => snap.dead_routes.push(unesc(v)),
                 "live" => snap.live_intents.push(unesc(v)),
@@ -575,6 +746,52 @@ mod tests {
         assert!(fresh.intents.iter().any(|i| !i.done
             && i.eliminated.is_none()
             && i.text.contains("换表征")));
+    }
+
+    #[test]
+    fn segment_checkpoint_monotonic_token_budget_and_roundtrip() {
+        let mut board = Blackboard::new("折潮 EBBTIDE 类型 CRYPTO 解出 flag");
+        let fid = board.add_fact_evidence("入口参数 len=750 已证",
+            "副智能体 1", Some("run_command len=750"));
+        board.add_intent("换表征最小探针", vec![fid], "reason");
+        let sig1 = board_segment_signature(&board);
+        let seg1 = ResumeSnapshot::checkpoint_from_board(
+            &board, "", 5000, TriedLedger::new(), None, "segment");
+        assert_eq!(seg1.segment_seq, 1);
+        assert!(seg1.continuation_token.starts_with("mc-cont-1-"));
+        assert!(seg1.last_summary.contains("片段#1检查点"));
+        assert!(!seg1.goal.trim().is_empty() && !seg1.proven_facts.is_empty());
+        assert_eq!(seg1.live_intents.len(), 1);
+        // 同板签名不变（认领/心跳类变化不刷段）；新死路必变
+        assert_eq!(sig1, board_segment_signature(&board));
+        let iid = board.intents.len() - 1;
+        board.eliminate(iid, "探针无命中已证伪");
+        assert_ne!(sig1, board_segment_signature(&board));
+        // 停止段：序号 +1、本地 token 预算不重置（传 0 也不回退）
+        let seg2 = ResumeSnapshot::checkpoint_from_board(
+            &board, "", 0, TriedLedger::new(), Some(&seg1), "stop-cancel");
+        assert_eq!(seg2.segment_seq, 2);
+        assert_eq!(seg2.budget_used, 5000, "本地 token 跨段不重置");
+        assert_ne!(seg2.continuation_token, seg1.continuation_token);
+        assert!(seg2.dead_routes.iter().any(|d| d.contains("换表征最小探针")), "死路入片段: {:?}", seg2.dead_routes);
+        // token 裁决：当前/旧片段放行前进，未来/畸形不放行
+        assert!(resume_token_allowed(&seg2, None));
+        assert!(resume_token_allowed(&seg2, Some(&seg2.continuation_token)));
+        assert!(resume_token_allowed(&seg2, Some(&seg1.continuation_token)),
+            "旧 token 只前进到最新片段，不回退重开");
+        assert!(!resume_token_allowed(&seg2,
+            Some("mc-cont-99-0123456789abcdef")));
+        assert!(!resume_token_allowed(&seg2, Some("garbage")));
+        // 落盘往返 + 旧 v1 快照兼容（无 seg/token 行）
+        let restored = ResumeSnapshot::from_store(&seg2.to_store()).unwrap();
+        assert_eq!(restored.segment_seq, 2);
+        assert_eq!(restored.segment_reason, "stop-cancel");
+        assert_eq!(restored.continuation_token, seg2.continuation_token);
+        assert!(restored.render_prompt().contains("禁止整轮重开"));
+        let legacy = ResumeSnapshot::from_store(
+            "v\t1\ngoal\t旧目标\nnext\t唯一下一步\n").unwrap();
+        assert_eq!(legacy.segment_seq, 0);
+        assert!(resume_token_allowed(&legacy, None));
     }
 
     #[test]

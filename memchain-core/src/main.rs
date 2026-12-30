@@ -6131,7 +6131,7 @@ fn handle_mcp_servers_put(req: &Json) -> Json {
 // 带 stream 的调用方须读到终局行才算一请求完成。请求带 id 时
 // 每行原样回 id，便于将来多路复用对账。
 
-use memchain_agent::{execute_multi_with_progress, parse_slot, DirectoryCaller, Slot};
+use memchain_agent::{execute_multi_with_progress_effort, parse_slot, DirectoryCaller, Slot};
 use memchain_model::voice::{correct_voice_text, voice_hotwords};
 use memchain_model::{
     send_mail, ChatMessage, ChatOptions, MailMessage, OpenAiClient, ProviderConfig,
@@ -6345,6 +6345,41 @@ pub(crate) fn usage_json(usage: &Option<Usage>) -> Json {
                 "total_tokens".into(),
                 u.total_tokens
                     .map_or(Json::Null, |n| Json::Num(n.to_string())),
+            ),
+            // 缓存命中计量上屏数据（0.7.21）：未上报为 null
+            // （未上报≠0），命中率同理；miss 未明报时由
+            // prompt-cached 推导（口径一致不编造来源）。
+            (
+                "cached_tokens".into(),
+                u.cached_tokens
+                    .map_or(Json::Null, |n| Json::Num(n.to_string())),
+            ),
+            (
+                "cache_miss_tokens".into(),
+                u.cache_miss_tokens
+                    .or_else(|| match (u.prompt_tokens, u.cached_tokens) {
+                        (Some(p), Some(c)) => Some(p.saturating_sub(c)),
+                        _ => None,
+                    })
+                    .map_or(Json::Null, |n| Json::Num(n.to_string())),
+            ),
+            (
+                "cache_creation_tokens".into(),
+                u.cache_creation_tokens
+                    .map_or(Json::Null, |n| Json::Num(n.to_string())),
+            ),
+            (
+                "cache_hit_rate".into(),
+                u.cache_hit_rate().map_or(Json::Null, |r| {
+                    Json::Num(format!("{r:.4}"))
+                }),
+            ),
+            (
+                "cache_reported".into(),
+                Json::Bool(
+                    u.cached_tokens.is_some()
+                        || u.cache_creation_tokens.is_some(),
+                ),
             ),
         ]),
         None => Json::Null,
@@ -6840,7 +6875,7 @@ fn handle_multi_run(req: &Json, emit: &mut (dyn FnMut(Json) + Send)) -> Json {
             )));
         }
     };
-    match execute_multi_with_progress(&caller, &slots, &mode, duration_secs, &task, &mut on_step) {
+    match execute_multi_with_progress_effort(&caller, &slots, &mode, duration_secs, &task, &mut on_step, effort) {
         Ok(out) => {
             let mut pairs = Vec::new();
             if stream {

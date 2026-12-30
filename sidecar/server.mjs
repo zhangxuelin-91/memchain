@@ -11,12 +11,13 @@
 // 密钥纪律：API key/SMTP 授权码只在 data/credentials.json（0600）
 // 与环境变量里，core 按需读取，sidecar 不接触、不回显。
 import { createServer } from 'node:http';
-import { bootstrapPrompt, capSystemPrompt, estimateTokensJs, explorePrompt, makeSuperBoard, reasonPrompt, SYSTEM_PROMPT_CAP_CHARS, TOOL_CALL_SOFT_CAP } from './super-board.mjs';
+import { bootstrapPrompt, buildSegmentCheckpoint, capSystemPrompt, estimateTokensJs, explorePrompt, isContinuationTask, makeSuperBoard, reasonPrompt, resumeTokenAllowed, segmentSignature, SYSTEM_PROMPT_CAP_CHARS, TOOL_CALL_SOFT_CAP } from './super-board.mjs';
+import { cacheUsageText, normalizeCacheUsage, shardMetaOf } from './prompt-cache.mjs';
 import { createNarrator, createEventDeduper } from './narration.mjs';
 import { evidenceChainWp, salvagePartial } from './innovation.mjs';
 import { isDegraded, runWithFailover, sanitizeLaneState } from './failover.mjs';
 import { analyzeVision, florenceAdapter, rapidOcrAdapter, renderVisionForModel, visionBoardLines } from './vision.mjs';
-import { classifyDifficulty, planLanes, escalateAfterBootstrap, makeLaneTracker, summaryPrompt, earlyStopSaved, laneSpecialty, specialtyScore, verifyPrompt, arbitrateInjection, knowledgeSummaryBlock, assessDowngrade, INJECTION_PRIORITY } from './efficiency.mjs';
+import { classifyDifficulty, planLanes, escalateAfterBootstrap, makeLaneTracker, summaryPrompt, earlyStopSaved, laneSpecialty, specialtyScore, verifyPrompt, arbitrateInjection, knowledgeSummaryBlock, knowledgeSummaryBlockReport, assessDowngrade, INJECTION_PRIORITY } from './efficiency.mjs';
 import { guardConclusion, shouldPivot } from './solution-gate.mjs';
 import { planAttachment, attachmentPlanText, attachmentsFromTask, speculativePrefetch, planMemoryWarmup } from './pipeline.mjs';
 import { readFile, mkdir } from 'node:fs/promises';
@@ -157,7 +158,7 @@ const dataDir = resolve(dunce(process.env.MEMCHAIN_DATA_DIR) || join(here, '..',
 const dbPath = join(dataDir, 'memchain.db');
 const credPath = join(dataDir, 'credentials.json');
 const port = +(process.env.MEMCHAIN_PORT || 17890);
-const VERSION = '0.7.20';
+const VERSION = '0.7.21';
 // 内核命名同源：BEST内核，版本以 core health 的
 // kernelVersion/coreVersion 为准（sidecar VERSION 是
 // 代码版本，两者同显、不同版 coreMismatch 明示）
@@ -869,6 +870,36 @@ function saveFriendState() {
     console.error('好友状态保存失败（本会话内存仍生效）：', e.message);
   }
 }
+// 片段级检查点本地落盘（0.7.21 组队路）：sessionId -> 最新
+// 片段（goal/已证/死路/活意图/下一步/token），同步原子写
+// tmp+rename，每段落盘后进程崩了也能从最新片段恢复，
+// 禁整轮重开/重新清点。core 路片段在 Rust kv 同口径。
+const resumeCheckpointFile = join(dataDir, 'resume-checkpoints.json');
+function loadResumeCheckpoint(sessionId) {
+  if (!sessionId) return null;
+  try {
+    const raw = JSON.parse(readFileSync(resumeCheckpointFile, 'utf8'));
+    const cp = raw && typeof raw === 'object' ? raw[String(sessionId)] : null;
+    return cp && typeof cp === 'object' && cp.goal ? cp : null;
+  } catch { return null; }
+}
+function saveResumeCheckpoint(sessionId, cp) {
+  if (!sessionId || !cp) return false;
+  try {
+    let raw = {};
+    try { raw = JSON.parse(readFileSync(resumeCheckpointFile, 'utf8')); }
+    catch { raw = {}; }
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) raw = {};
+    raw[String(sessionId)] = cp;
+    const tmp = `${resumeCheckpointFile}.tmp`;
+    writeFileSync(tmp, JSON.stringify(raw));
+    renameSync(tmp, resumeCheckpointFile);
+    return true;
+  } catch (e) {
+    console.error('片段检查点落盘失败：', e.message);
+    return false;
+  }
+}
 const friendPeerIdOk = v => typeof v === 'string'
   && /^[A-Za-z0-9_-]{4,80}$/.test(v);
 const friendName = v => String(v || '').replace(/[\u0000-\u001f\u007f]/g, '')
@@ -1558,6 +1589,9 @@ async function relayChatRoute(req, res, b, remoteIp) {
   let headersSent = false;
   let streamFailed = false;
   let usage = null;
+  // 中转路缓存计量：工具环每轮 usage 分别累计（末帧覆盖
+  // 会漏前面轮次的缓存命中）
+  const relayCache = { prompt: 0, cached: 0, reported: 0 };
   let replyChars = 0;
   const ensureSse = () => {
     if (headersSent) return;
@@ -1589,6 +1623,12 @@ async function relayChatRoute(req, res, b, remoteIp) {
         }
         if (ev.event === 'usage' && ev.usage) {
           usage = ev.usage;
+          const cn = normalizeCacheUsage(ev.usage);
+          if (cn.cacheReported) {
+            relayCache.reported += 1;
+            relayCache.prompt += cn.promptTokens || 0;
+            relayCache.cached += cn.cachedTokens || 0;
+          }
           sse({ choices: [], usage: ev.usage });
         }
         // 批次2：队友路工具/进度事件随中转帧透传给队长机，
@@ -1619,6 +1659,12 @@ async function relayChatRoute(req, res, b, remoteIp) {
       u.reply += usage?.completion_tokens ?? Math.ceil(replyChars / 2);
       u.total += usage?.total_tokens
         ?? (Math.ceil(promptChars / 2) + Math.ceil(replyChars / 2));
+      u.cached = (u.cached || 0) + relayCache.cached;
+      u.cachePrompt = (u.cachePrompt || 0) + relayCache.prompt;
+      u.cacheReportedCalls = (u.cacheReportedCalls || 0)
+        + relayCache.reported;
+      u.cacheHitRate = u.cachePrompt > 0
+        ? u.cached / u.cachePrompt : null;
       u.lastAt = Date.now();
       saveRelayState();
     }
@@ -2411,11 +2457,22 @@ async function superMultiCompute(b, onEvent = () => {}, signal) {
   // 队友路零注入，各路上下文不对等且重复烧 token。
   if (Array.isArray(b.domains) && b.domains.length) {
     try {
+      // 门控检索（权重审计 P0）：绝对门槛+断崖+MMR，弱相关
+      // 0 条不注入全路，裁决计数上屏可对账
+      // 查询头尾各半（旧口径只截前 2000 字，题面尾部约束/
+      // 验收格式永远进不了检索）
+      const kbQuery = task.length <= 2000 ? task
+        : `${task.slice(0, 1200)}\n${task.slice(-800)}`;
       const kr = await coreData('knowledge.search',
-        { domains: b.domains.slice(0, 8), q: task.slice(0, 2000), limit: 3 },
+        { domains: b.domains.slice(0, 8), q: kbQuery,
+          limit: 3, gated: true },
         { channel: 'read', timeout: 5000 });
       const hits = kr?.body?.hits || [];
-      const summary = knowledgeSummaryBlock(hits, 1200);
+      const gateOut = (kr?.body?.gateDecisions || [])
+        .filter(d => !d.kept).length;
+      // P0 记账：按实际送达条数报（预算省略不宣称已注入）
+      const summaryRep = knowledgeSummaryBlockReport(hits, 1200);
+      const summary = summaryRep.text;
       if (summary) {
         const arb = arbitrateInjection([
           { name: '知识库摘要', priority: INJECTION_PRIORITY.knowledge, text: summary },
@@ -2424,7 +2481,14 @@ async function superMultiCompute(b, onEvent = () => {}, signal) {
         b = { ...b, kbSummaryInjected: true };
         onEvent({ event: 'progress', kind: 'knowledge-inject',
           kernelName: KERNEL_NAME, coreVersion: kernelVersionOf(),
-          text: `知识库 top${Math.min(3, hits.length)} 摘要已一次性注入全路（含队友路同等摘要，${arb.totalChars} 字），后续轮次只带增量事实不重复注入` });
+          deliveredTitles: summaryRep.deliveredTitles,
+          omittedTitles: summaryRep.omittedTitles,
+          packTrust: kr?.body?.packTrust || null,
+          text: `知识库门控通过 ${hits.length} 条、实际送达 ${summaryRep.deliveredTitles.length} 条（拦截弱相关/近重复 ${gateOut} 条${summaryRep.omittedTitles.length ? `，预算省略 ${summaryRep.omittedTitles.length} 条` : ''}）摘要已一次性注入全路（含队友路同等摘要，${arb.totalChars} 字），后续轮次只带增量事实不重复注入` });
+      } else {
+        onEvent({ event: 'progress', kind: 'knowledge-inject',
+          kernelName: KERNEL_NAME, coreVersion: kernelVersionOf(),
+          text: `知识库门控 0 条通过（拦截弱相关/近重复 ${gateOut} 条），本轮不注入知识摘要，不拿噪声污染各路` });
       }
     } catch {
       onEvent({ event: 'progress', kind: 'knowledge-inject',
@@ -2439,20 +2503,73 @@ async function superMultiCompute(b, onEvent = () => {}, signal) {
   // 节点实时进右栏/Alt 全屏，不再等整轮结束拼 steps 才可见。
   // fact/intent 增长同时唤醒空闲路立即领新意图。
   let lastBoardSignal = 1;
+  // 片段检查点（0.7.21 组队路）：续聊句+sessionId 才恢复
+  // 最新片段（新题不污染，freshStart 明示全新）；每段黑板
+  // 实质变化同步落盘，停止/取消/崩溃后从最新片段续
+  const segSession = b.sessionId ? String(b.sessionId) : '';
+  const segPrev = segSession && b.freshStart !== true
+    ? loadResumeCheckpoint(segSession) : null;
+  const segRestore = segPrev && isContinuationTask(task) ? segPrev : null;
+  let segState = segRestore;
+  let segSig = '';
+  let segBudget = segRestore?.budgetUsed || 0;
+  const persistSegment = (snap, reason = 'segment', force = false, summary = '') => {
+    if (!segSession) return null;
+    const cp = buildSegmentCheckpoint(snap, segState, reason,
+      segBudget, summary);
+    const sig = segmentSignature(cp);
+    if (!force && sig === segSig) return null;
+    segSig = sig;
+    const saved = saveResumeCheckpoint(segSession, cp);
+    if (saved) segState = cp;
+    onEvent({ event: 'progress', kind: 'resume-checkpoint',
+      phase: '续聊快照', kernelName: KERNEL_NAME,
+      kernelVersion: kernelVersionOf(),
+      coreVersion: lastHealthBody?.coreVersion || null,
+      segmentSeq: cp.segmentSeq, continuationToken: cp.continuationToken,
+      text: `片段检查点#${cp.segmentSeq}已${saved ? '落盘' : '落盘失败'}：goal=${cp.goal}；唯一下一步=${cp.nextAction}；已证 ${cp.provenFacts.length} 死路 ${cp.deadRoutes.length} 活意图 ${cp.liveIntents.length}；停止/取消/崩溃后从本片段恢复，禁整轮重开` });
+    return cp;
+  };
   // board 全量快照帧同时喂前端控制台（onBoard）与路由层叙述
   // 引擎（narration.mjs 按快照去重/滤 F0），不再另发增量帧
   const board = makeSuperBoard(task, snap => {
     onEvent({ event: 'progress', kind: 'board', agent: '黑板', text: '', board: snap });
+    persistSegment(snap);
     const sig = snap.facts.length + snap.intents.length;
     if (sig !== lastBoardSignal) { lastBoardSignal = sig; wakeBoard(); }
   }, { intentQuota: Math.max(6, allSlots.length * 2),
     kernelVersion: kernelVersionOf() });
-  // 侦察画像先行+假设锦标赛开局播种（提速文献）
-  const reconSeed = board.seedReconTournament(
-    Array.isArray(b.attachments) ? b.attachments : []);
-  if (reconSeed)
-    onEvent({ event: 'progress', kind: 'recon',
-      text: reconSeed.text });
+  if (segRestore) {
+    // token 裁决：旧 token 只前进到最新片段；未来/畸形明示
+    // 并仍用最新片段，禁整轮重开兜底。恢复后跳过 recon
+    // 清点播种，直接沿唯一下一步推进
+    if (!resumeTokenAllowed(segRestore, b.continuationToken))
+      onEvent({ event: 'progress', kind: 'resume-checkpoint',
+        phase: '续聊快照', segmentSeq: segRestore.segmentSeq,
+        continuationToken: segRestore.continuationToken,
+        text: `continuation token 与最新片段#${segRestore.segmentSeq}不一致，不回退不整轮重开，从最新片段恢复` });
+    board.restoreCheckpoint(segRestore);
+    onEvent({ event: 'progress', kind: 'resume-checkpoint',
+      phase: '续聊快照', segmentSeq: segRestore.segmentSeq,
+      continuationToken: segRestore.continuationToken,
+      text: `片段检查点#${segRestore.segmentSeq}已恢复：goal=${segRestore.goal}；唯一下一步=${segRestore.nextAction}；禁止整轮重开/重新清点入口/重读已证` });
+  } else {
+    // 侦察画像先行+假设锦标赛开局播种（提速文献）
+    const reconSeed = board.seedReconTournament(
+      Array.isArray(b.attachments) ? b.attachments : []);
+    if (reconSeed)
+      onEvent({ event: 'progress', kind: 'recon',
+        text: reconSeed.text });
+  }
+  // 停止/取消即落一段（同步写，断流后进程被杀也不丢）
+  if (signal && segSession) {
+    const onStopSegment = () => {
+      try { persistSegment(board.snapshot(), 'stop-cancel', true); }
+      catch { /* 落盘失败已在 persistSegment 明示 */ }
+    };
+    if (signal.aborted) onStopSegment();
+    else signal.addEventListener('abort', onStopSegment, { once: true });
+  }
   // 人注入 Hint：请求 hints 数组 + 任务文本 HINT: 行，待吸收
   for (const h of (Array.isArray(b.hints) ? b.hints : []))
     board.addHint(String(h || ''), 'human');
@@ -2519,10 +2636,10 @@ async function superMultiCompute(b, onEvent = () => {}, signal) {
   // 初始快照：F0 题面 + 人注入 Hint 立即上控制台，不等首路产出
   board.emitNow();
   let laneCtl = allSlots.map(() => new AbortController());
-  // token 预算熔断：各路输出 token 估算/真值累计触顶即停
-  // 全部路、用已有黑板交付，不再开新调用（汇总也跳过）。
-  // 请求 tokenBudget 可调（0=不限）；缺省 150 万输出 token，
-  // 远高于正常一轮、只拦弱模型无限增殖/复读烧钱。
+  // token 预算熔断：输入+输出 token 累计触顶即停全部路、
+  // 用已有黑板交付，不再开新调用（汇总也跳过）。请求
+  // tokenBudget 可调（0=不限）；缺省 150 万总 token（权重
+  // 审计 P0 后含输入，旧口径只算输出低估真实账单）。
   const tokenBudget = b.tokenBudget === 0 ? 0
     : Math.min(20000000, Math.max(10000,
       Math.trunc(Number(b.tokenBudget)) || 1500000));
@@ -2553,6 +2670,12 @@ async function superMultiCompute(b, onEvent = () => {}, signal) {
   let graceAborted = false;
   const totalTokens = () => meters.reduce(
     (n, m) => n + m.base + (m.callReal ?? m.callEst), 0);
+  // 输入 token 账（权重审计 P0：预算只算输出，真实账单
+  // 远超显示）：usage 真报 prompt 累计优先，未报的路用
+  // 提示估算兜底（取大防双计，估算口径事件明示）
+  const inputTokens = () => meters.reduce((n, m) => n
+    + Math.max(m.cachePrompt || 0, m.promptEst || 0), 0);
+  const budgetTokens = () => totalTokens() + inputTokens();
   const stopOthers = except => {
     if (goalStopped) return;
     goalStopped = true;
@@ -2561,19 +2684,62 @@ async function superMultiCompute(b, onEvent = () => {}, signal) {
   // 每路计量：估算累计，usage 真值到达即覆盖（不双计）
   const meters = allSlots.map(() => ({ base: 0, callEst: 0, callReal: null,
     lastEmit: 0, promptEst: 0, reasoning: 0, toolMs: 0, modelMs: 0, toolSince: 0,
+    // 缓存命中计量（0.7.21）：只累计上游真报的 usage，
+    // 未上报不编造（cacheReportedCalls 与 calls 分开记）
+    cachePrompt: 0, cacheCached: 0, cacheCreation: 0,
+    cacheCalls: 0, cacheReportedCalls: 0,
     phase: '待启动' }));
   const emitRate = (i, done = false, failed = false, force = false) => {
     const m = meters[i];
     const now = Date.now();
     if (!force && now - m.lastEmit < 200) return;
     m.lastEmit = now;
+    // 本地 token 含输入（权重审计 P0：预算只算输出虚低）
+    segBudget = Math.max(segBudget, totalTokens()
+      + meters.reduce((n, m) => n + (m.promptEst || 0), 0));
     onEvent({ event: 'progress', kind: 'lane-rate',
       agent: i >= allSlots.length ? '主智能体（周期纠偏）' : `路${i + 1}`,
       model: foLabel(i), phase: m.phase,
       tokens: m.base + (m.callReal ?? m.callEst), estimated: m.callReal === null && m.baseEstimated,
       aggTokens: totalTokens(),
       reasoningTokens: m.reasoning, toolMs: m.toolMs, modelMs: m.modelMs,
+      cachedTokens: m.cacheCached || 0,
+      cachePromptTokens: m.cachePrompt || 0,
+      cacheHitRate: m.cachePrompt > 0
+        ? m.cacheCached / m.cachePrompt : null,
+      cacheCalls: m.cacheCalls || 0,
+      cacheReportedCalls: m.cacheReportedCalls || 0,
       done, failed, text: `路${i + 1} 速率` });
+  };
+  // 缓存命中计量事件（0.7.21）：usage 到达即归一累计并
+  // 上屏（progress kind=cache-hit，结构化字段+人话同源）；
+  // 上游未报缓存字段明示未上报，不拿估算冒充命中。
+  const recordCacheUsage = (i, label, usage) => {
+    const m = meters[i]; if (!m || !usage) return;
+    const norm = normalizeCacheUsage(usage);
+    m.cacheCalls = (m.cacheCalls || 0) + 1;
+    if (norm.cacheReported) {
+      m.cacheReportedCalls = (m.cacheReportedCalls || 0) + 1;
+      m.cachePrompt = (m.cachePrompt || 0) + (norm.promptTokens || 0);
+      m.cacheCached = (m.cacheCached || 0) + (norm.cachedTokens || 0);
+      m.cacheCreation = (m.cacheCreation || 0)
+        + (norm.cacheCreationTokens || 0);
+    }
+    onEvent({ event: 'progress', kind: 'cache-hit', agent: label,
+      model: foLabel(i),
+      promptTokens: norm.promptTokens, cachedTokens: norm.cachedTokens,
+      cacheMissTokens: norm.cacheMissTokens,
+      cacheCreationTokens: norm.cacheCreationTokens,
+      cacheHitRate: norm.cacheHitRate,
+      cacheReported: norm.cacheReported,
+      aggCachedTokens: m.cacheCached || 0,
+      aggCachePromptTokens: m.cachePrompt || 0,
+      aggCacheHitRate: m.cachePrompt > 0
+        ? m.cacheCached / m.cachePrompt : null,
+      text: cacheUsageText(label, norm, {
+        promptTokens: m.cachePrompt || 0,
+        cachedTokens: m.cacheCached || 0,
+        calls: m.cacheReportedCalls || 0 }) });
   };
   // 全部路先上表（含首路/主路，状态以 phase 明示）
   slots.forEach((_, i) => emitRate(i, false, false, true));
@@ -2638,16 +2804,25 @@ async function superMultiCompute(b, onEvent = () => {}, signal) {
     // coreVersion 同显），入 4000 帽头段保留不被截
     const identity = `【运行时身份·宿主注入】你是忆链 MemChain（记忆的忆、链接的链），由 BEST 制作，运行${kernelLabel()}。问你是谁/什么内核/什么架构直接据此答，禁止用工具查日志自证。\n`;
     const capped = capSystemPrompt(identity + String(prompt ?? ''));
+    // 三分片字数上屏（稳定前缀长度=可吃自动前缀缓存的量）
+    const shards = shardMetaOf(String(prompt ?? ''));
     board.logTrace(label, 'system_chars',
       `${kernelLabel()} system_chars=${capped.length} system_cap=${SYSTEM_PROMPT_CAP_CHARS}`
       + ` prompt_chars=${String(prompt ?? '').length}`
+      + (shards ? ` stable_prefix_chars=${shards.stablePrefixChars}` : '')
       + ` tool_calls_used=${toolCallsUsed}/${TOOL_CALL_SOFT_CAP}`);
     onEvent({ event: 'progress', kind: 'system-chars', agent: label,
       kernelName: KERNEL_NAME, kernelVersion: kernelVersionOf(),
       coreVersion: kernelVersionOf(),
       system_chars: capped.length, system_cap: SYSTEM_PROMPT_CAP_CHARS,
       tool_calls_used: toolCallsUsed, tool_call_cap: TOOL_CALL_SOFT_CAP,
-      text: `${label} ${kernelLabel()} system_chars=${capped.length}/${SYSTEM_PROMPT_CAP_CHARS}` });
+      ...(shards ? { stable_prefix_chars: shards.stablePrefixChars,
+        shard_system_chars: shards.systemChars,
+        shard_task_chars: shards.taskChars,
+        shard_board_chars: shards.boardChars,
+        shard_tail_chars: shards.tailChars } : {}),
+      text: `${label} ${kernelLabel()} system_chars=${capped.length}/${SYSTEM_PROMPT_CAP_CHARS}`
+        + (shards ? ` 稳定前缀=${shards.stablePrefixChars}字` : '') });
     return capped;
   };
   let runningLanes = 0;
@@ -2673,6 +2848,8 @@ async function superMultiCompute(b, onEvent = () => {}, signal) {
     try {
       const attempt = async slot => {
         lineBuf = ''; produced = false;
+        // 累计差分估算（P0：逐 delta 取整虚高数倍）
+        const deltaEst = makeDeltaEstimator();
         const toolEv = laneToolEvent(i, label);
         return superSlotCall(slot, prompt, b, laneSignal(i),
         (delta, usage, reasoningOnly) => {
@@ -2680,7 +2857,7 @@ async function superMultiCompute(b, onEvent = () => {}, signal) {
             || phase.startsWith('reason重规划');
           if (delta && reasoningOnly) {
             // 推理 token 计入本路速率并单列子集，不喂黑板
-            const rn = estimateTokensJs(delta);
+            const rn = deltaEst.push(delta);
             meters[i].callEst += rn;
             if (isPlanning) planningTokens += rn;
             meters[i].reasoning += rn;
@@ -2689,7 +2866,7 @@ async function superMultiCompute(b, onEvent = () => {}, signal) {
           }
           if (delta) {
             produced = true;
-            const dn = estimateTokensJs(delta);
+            const dn = deltaEst.push(delta);
             meters[i].callEst += dn;
             if (isPlanning) planningTokens += dn;
             // 逐行喂黑板：GOAL 一出现立即早停其余路
@@ -2721,14 +2898,15 @@ async function superMultiCompute(b, onEvent = () => {}, signal) {
             const rn = Number(usage.completion_tokens_details?.reasoning_tokens
               ?? usage.reasoning_tokens);
             if (Number.isFinite(rn) && rn > 0) meters[i].reasoning = Math.max(meters[i].reasoning, rn);
+            recordCacheUsage(i, label, usage);
           }
           if (tokenBudget && !budgetStopped
-            && totalTokens() >= tokenBudget) {
+            && budgetTokens() >= tokenBudget) {
             budgetStopped = true;
             board.logTrace('board', 'budget-stop',
-              `输出 token 累计 ${totalTokens()} 触顶预算 ${tokenBudget}，熔断停全部路`);
+              `总 token 累计 ${budgetTokens()}（输入约 ${inputTokens()}+输出约 ${totalTokens()}）触顶预算 ${tokenBudget}，熔断停全部路`);
             onEvent({ event: 'progress', kind: 'thinking',
-              text: `token 预算熔断：累计约 ${totalTokens()} 触顶 ${tokenBudget}，停全部路用已有黑板交付` });
+              text: `token 预算熔断：累计约 ${budgetTokens()}（输入 ${inputTokens()}+输出 ${totalTokens()}）触顶 ${tokenBudget}，停全部路用已有黑板交付` });
             laneCtl.forEach(c => c.abort());
           }
           if (isPlanning && planningBudget
@@ -2842,6 +3020,8 @@ async function superMultiCompute(b, onEvent = () => {}, signal) {
       const ci = meters.length;
       meters.push({ base: 0, callEst: 0, callReal: null, lastEmit: 0,
         promptEst: 0, reasoning: 0, toolMs: 0, modelMs: 0, toolSince: 0,
+        cachePrompt: 0, cacheCached: 0, cacheCreation: 0,
+        cacheCalls: 0, cacheReportedCalls: 0,
         phase: '周期纠偏待命' });
       let factsAtCorrection = board.facts.length;
       let correcting = false;
@@ -2862,12 +3042,13 @@ async function superMultiCompute(b, onEvent = () => {}, signal) {
         meters[ci].phase = '周期纠偏';
         emitRate(ci, false, false, true);
         let lineBuf = '';
+        const corrEst = makeDeltaEstimator();
         correctionInFlight = superSlotCall(allSlots[0],
-          reasonPrompt(task, board.renderCompact(),
+          reasonPrompt(task, board.renderCacheShards(),
             board.takePendingHints('周期纠偏')), b, signal,
           (delta, usage, reasoningOnly) => {
             if (delta) {
-              const dn = estimateTokensJs(delta);
+              const dn = corrEst.push(delta);
               meters[ci].callEst += dn;
               planningTokens += dn;
               if (reasoningOnly) meters[ci].reasoning += dn;
@@ -2885,6 +3066,7 @@ async function superMultiCompute(b, onEvent = () => {}, signal) {
               const n = Number(usage.completion_tokens ?? usage.reply
                 ?? usage.output_tokens);
               if (Number.isFinite(n) && n > 0) meters[ci].callReal = n;
+              recordCacheUsage(ci, `路1 ${labels[0]} 周期纠偏`, usage);
             }
             emitRate(ci);
           }, null, null)
@@ -2923,7 +3105,7 @@ async function superMultiCompute(b, onEvent = () => {}, signal) {
   const prompt0 = i => i === 0
     ? bootstrapPrompt(task, hint0)
     : explorePrompt({ id: '-', text: '独立探索：先分诊定性，选一条与首路不同的假设验证' },
-        board.renderCompact(), hint0);
+        board.renderCacheShards(), hint0);
   let doneOk = 0;
   let graceTimer = null;
   const graceMs = Math.min(1800000, Math.max(0,
@@ -2999,7 +3181,7 @@ async function superMultiCompute(b, onEvent = () => {}, signal) {
           const i = from + k;
           return runLane(i, explorePrompt(
             { id: '-', text: '独立探索：先分诊定性，选一条与首路不同的假设验证' },
-            board.renderCompact(), hint0), 'explore');
+            board.renderCacheShards(), hint0), 'explore');
         }));
       settled = [...settled, ...extra];
     }
@@ -3057,7 +3239,7 @@ async function superMultiCompute(b, onEvent = () => {}, signal) {
       const rl = healthyLane();
       try {
         const rt = await runLane(rl,
-          reasonPrompt(task, board.renderCompact(),
+          reasonPrompt(task, board.renderCacheShards(),
             board.takePendingHints(`路${rl + 1}`)),
           'reason重规划');
         steps.push({ agent: steps[rl].agent, phase: 'reason重规划', text: rt });
@@ -3132,7 +3314,7 @@ async function superMultiCompute(b, onEvent = () => {}, signal) {
             factsAtReason = board.facts.length;
             try {
               const rt = await runLane(i,
-                reasonPrompt(task, board.renderCompact(),
+                reasonPrompt(task, board.renderCacheShards(),
                   board.takePendingHints(`路${i + 1}`)),
                 'reason重规划（纠偏）');
               out.push({ agent: steps[i].agent, phase: 'reason重规划', text: rt });
@@ -3152,7 +3334,7 @@ async function superMultiCompute(b, onEvent = () => {}, signal) {
         try {
           const laneT0 = Date.now();
           const text = await runLane(i,
-            explorePrompt(it, board.renderCompact(),
+            explorePrompt(it, board.renderCacheShards(),
               board.takePendingHints(`路${i + 1}`)),
             `跟进 I${it.id}`);
           board.logTrace(`路${i + 1}`, 'explore',
@@ -3260,13 +3442,13 @@ async function superMultiCompute(b, onEvent = () => {}, signal) {
           board.addHint('换思路：放弃当前重复/跑偏方向，先列与已有事实矛盾之处，选一个此前未试的入口或数据源验证', 'human');
           const rl = healthyLane();
           const rt = await runLane(rl,
-            reasonPrompt(task, board.renderCompact(), board.takePendingHints(`路${rl + 1}`)),
+            reasonPrompt(task, board.renderCacheShards(), board.takePendingHints(`路${rl + 1}`)),
             'reason重规划（换思路）');
           steps.push({ agent: steps[rl].agent, phase: '换思路重规划', text: rt });
           const it = board.claimBest(`路${rl + 1}`, () => 0);
           if (it && !board.goal) {
             const text = await runLane(rl,
-              explorePrompt(it, board.renderCompact(), board.takePendingHints(`路${rl + 1}`)),
+              explorePrompt(it, board.renderCacheShards(), board.takePendingHints(`路${rl + 1}`)),
               `换思路跟进 I${it.id}`);
             board.complete(it.id, `路${rl + 1}`);
             steps.push({ agent: steps[rl].agent, phase: `换思路跟进 I${it.id}`, text });
@@ -3275,7 +3457,7 @@ async function superMultiCompute(b, onEvent = () => {}, signal) {
           const alive = slots.map((_, i) => i).filter(i => !laneTracker.isPruned(i));
           const extra = await Promise.allSettled(alive.map(i => runLane(i,
             explorePrompt({ id: '-', text: '全力赌一把：选最有希望的方向做最小可证伪探针，产出带证据事实' },
-              board.renderCompact(), board.takePendingHints(`路${i + 1}`)),
+              board.renderCacheShards(), board.takePendingHints(`路${i + 1}`)),
             '全力跟进')));
           extra.forEach((r, k) => {
             if (r.status === 'fulfilled')
@@ -3333,13 +3515,14 @@ async function superMultiCompute(b, onEvent = () => {}, signal) {
           chain: foChains[sl], state: foStates[sl], health: foHealth,
           call: slot => {
             sumProduced = false;
+            const sumEst = makeDeltaEstimator();
             const toolEv = laneToolEvent(sl, `路${sl + 1} ${labels[sl]} 汇总`);
             return superSlotCall(slot, sumPrompt,
           b, signal,
           (delta, usage, reasoningOnly) => {
             if (delta) {
               if (!reasoningOnly) sumProduced = true;
-              const n = estimateTokensJs(delta);
+              const n = sumEst.push(delta);
               meters[sl].base += n;
               meters[sl].baseEstimated = true;
               planningTokens += n;
@@ -3351,6 +3534,7 @@ async function superMultiCompute(b, onEvent = () => {}, signal) {
               // usage 真值覆盖本段估算：差额修正（估算已入 base，
               // 这里只在真值大于估算时补差，避免双计）
               if (Number.isFinite(n) && n > 0) meters[sl].sumReal = n;
+              recordCacheUsage(sl, `路${sl + 1} ${labels[sl]} 汇总`, usage);
             }
             emitRate(sl);
           }, null,
@@ -3423,6 +3607,13 @@ async function superMultiCompute(b, onEvent = () => {}, signal) {
     prunedLanes: laneTracker.prunedList(),
     earlyStop: earlyStopSaved({ abortedSpent, completedAvg }),
     promptTokensEst: slots.reduce((a, _, i) => a + meters[i].promptEst, 0),
+    cache: {
+      promptTokens: meters.reduce((a, m) => a + (m.cachePrompt || 0), 0),
+      cachedTokens: meters.reduce((a, m) => a + (m.cacheCached || 0), 0),
+      creationTokens: meters.reduce((a, m) => a + (m.cacheCreation || 0), 0),
+      calls: meters.reduce((a, m) => a + (m.cacheCalls || 0), 0),
+      reportedCalls: meters.reduce((a, m) => a + (m.cacheReportedCalls || 0), 0),
+    },
     outputTokens: slots.reduce((a, _, i) => a + meters[i].base, 0),
     newFacts: board.facts.length - 1,
     verifier: { ran: verifierRan, refuted: verifierRefuted },
@@ -3439,6 +3630,10 @@ async function superMultiCompute(b, onEvent = () => {}, signal) {
       + `提示约 ${efficiency.promptTokensEst} token / 输出约 ${efficiency.outputTokens} token / 新 fact ${efficiency.newFacts}` });
   // 终局快照：complete/release 等尾部状态变化校准一次
   board.emitNow();
+  // 终局段续号落盘（汇总进 lastSummary，崩了续发不重跑）
+  segBudget = Math.max(segBudget, totalTokens()
+    + meters.reduce((n, m) => n + (m.promptEst || 0), 0));
+  persistSegment(board.snapshot(), 'round-end', true, final);
   onEvent({ event: 'progress', kind: 'multi-done', text: '各路完成，主智能体已汇总' });
   // 终局统一标 done（带各路最终失败标记），速率表定格
   slots.forEach((_, i) => emitRate(i, true, !!meters[i].failed, true));
@@ -3455,7 +3650,15 @@ async function superMultiCompute(b, onEvent = () => {}, signal) {
     coreVersion: lastHealthBody?.coreVersion || null,
     usage: { prompt: efficiency.promptTokensEst || 0,
       reply: laneTotal, total: (efficiency.promptTokensEst || 0) + laneTotal,
-      estimated: meters.some(m => m.baseEstimated), aggTokens: laneTotal },
+      estimated: meters.some(m => m.baseEstimated), aggTokens: laneTotal,
+      inputTokens: inputTokens(),
+      budgetTokens: budgetTokens(),
+      cachedTokens: efficiency.cache.cachedTokens,
+      cachePromptTokens: efficiency.cache.promptTokens,
+      cacheHitRate: efficiency.cache.promptTokens > 0
+        ? efficiency.cache.cachedTokens / efficiency.cache.promptTokens
+        : null,
+      cacheReportedCalls: efficiency.cache.reportedCalls },
     failover: { states: foStates, health: foHealth, actual: foActual } };
 }
 // [model-relay:end]
@@ -4245,7 +4448,12 @@ const server = createServer({ maxHeaderSize: 65536 }, async (req, res) => {
       // 用 lane-rate aggTokens，诊断不再 token=0）
       let laneAggTokens = 0;
       const laneTokens = new Map();
+      // 本地 continuation token 跟踪：片段事件带最新 token，
+      // 自动续跑轮原样带回（core/super 同口径裁决不回退）
+      let lastContinuationToken = mb.continuationToken || '';
       const forwardRaw = (ev) => {
+        if (ev?.continuationToken)
+          lastContinuationToken = String(ev.continuationToken);
         if (ev?.kind === 'lane-rate') {
           laneAggTokens = Math.max(laneAggTokens,
             Number(ev.aggTokens) || 0);
@@ -4302,8 +4510,12 @@ const server = createServer({ maxHeaderSize: 65536 }, async (req, res) => {
           && !/未验证|未突破/.test(finalText);
         const unbroken = /未突破|未取得|未拿到|还没解出|未能解出|解不出来|当前不行|预算熔断|not solved/i.test(finalText);
         if (budgetLeft > 0) {
-          const used = Number(out?.usage?.reply
-            ?? out?.usage?.completion_tokens)
+          // 预算含输入+输出（权重审计 P0：只算输出虚低）
+          const used = Number(out?.usage?.total
+            ?? out?.usage?.total_tokens)
+            || (Number(out?.usage?.prompt ?? out?.usage?.prompt_tokens) || 0)
+              + (Number(out?.usage?.reply
+                ?? out?.usage?.completion_tokens) || 0)
             || Math.ceil(finalText.length / 2); // 无 usage 按产出估，防预算永不扣
           budgetLeft -= used;
         }
@@ -4324,17 +4536,18 @@ const server = createServer({ maxHeaderSize: 65536 }, async (req, res) => {
         const step = LADDER[contRound % LADDER.length];
         sse({ memchain_event: { event: 'progress', kind: 'auto-continue',
           text: `汇总未突破不终局，自动续跑第 ${contRound + 1} 轮：${step}` } });
-        // 续跑走快照恢复（0.7.19）：只传短续聊句+阶梯 Hint，
-        // 不拼 baseTask+阶段报告整轮重开（快照/已试账本/
-        // 工具预算不清零）。team-super JS 板无快照，不整轮
-        // 重开，明示用户发继续。
-        if (!mb.sessionId
-            || (Array.isArray(mb.slots) && mb.slots.some(x => String(x).startsWith('team-super / ')))) {
+        // 续跑走片段恢复（0.7.21）：只传短续聊句+阶梯 Hint
+        // +本地 continuation token，不拼 baseTask+阶段报告
+        // 整轮重开（片段/已试账本/本地 token 预算不清零；
+        // 组队路片段在 sidecar 本地文件，core 路在 Rust kv）
+        if (!mb.sessionId) {
           sse({ memchain_event: { event: 'progress', kind: 'auto-continue-blocked',
-            text: '未突破不终局，但本轮无会话快照可恢复（或组队路无快照），不整轮重开重复清点；发「继续」走快照恢复续跑' } });
+            text: '未突破不终局，但本轮无会话片段可恢复，不整轮重开重复清点；发「继续」走片段恢复续跑' } });
           break;
         }
         mb = { ...mb,
+          ...(lastContinuationToken
+            ? { continuationToken: lastContinuationToken } : {}),
           ...(mb.tokenBudget !== 0
             ? { tokenBudget: budgetLeft } : {}),
           hints: [...(Array.isArray(mb.hints) ? mb.hints : []),

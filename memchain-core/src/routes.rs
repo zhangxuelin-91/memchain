@@ -2965,6 +2965,16 @@ fn arbitrate_injection(
     blocks: Vec<(&str, u8, String)>,
     total_cap: usize,
 ) -> (Vec<String>, String) {
+    let (kept, note) = arbitrate_injection_tagged(blocks, total_cap);
+    (kept.into_iter().map(|(_, t)| t).collect(), note)
+}
+
+/// 带优先级返回（三分片拼装分稳定规格/动态注入用）：
+/// 优先级 1=规格（稳定前缀），2/3/4=记忆/前沿/知识（动态尾部）。
+fn arbitrate_injection_tagged(
+    blocks: Vec<(&str, u8, String)>,
+    total_cap: usize,
+) -> (Vec<(u8, String)>, String) {
     let mut items: Vec<(usize, &str, u8, String)> = blocks
         .into_iter()
         .enumerate()
@@ -3001,7 +3011,7 @@ fn arbitrate_injection(
     let note = if cuts.is_empty() { String::new() } else {
         format!("注入总预算仲裁：总上限 {total_cap} 字，{}（优先级 规格>记忆>前沿>知识库）", cuts.join("；"))
     };
-    (items.into_iter().map(|x| x.3).collect(), note)
+    (items.into_iter().map(|x| (x.2, x.3)).collect(), note)
 }
 
 const DELIVER_SPEC: &str = "【文件交付】你能交付真文件：宿主会把你输出的 deliver 代码块内容真写进用户工作区，并在对话里渲染成可预览/下载的文档卡。用户要求创建/生成/修改/导出文档或文件（txt/docx/xlsx/pptx/pdf/md/csv/html/代码等）时，必须用 deliver 块交付，格式：\n````deliver filename=\"文件名.docx\" desc=\"一句话说明\"\n文件正文内容\n````\n规则：1) 严禁用「我不能直接发附件/只能给你正文和命令/由你保存为文件」等话术，严禁给 shell/python 命令让用户自己生成文件；2) txt/md/csv/代码正文原样落盘（用户对字数/换行/编码有口径时正文严格按口径，不要多加换行或解释）；3) docx 正文用 Markdown 式 # 标题、- 列表、|表格|，宿主转真 Word；xlsx 正文用 CSV 或 Markdown 表格；pptx 每页用 ## 页标题开头、下面 - 要点；pdf 正文纯文本逐行；4) 交付收敛：默认只交付最终产物一个（flag/WP/最终文件），只输出一个 deliver 块；中间报告/求解脚本/日志/草稿不要用 deliver 块、不要打包进压缩包、不要逐个列路径刷屏，留在工作区即可，正文最多一句「中间文件在工作区」；只有用户明确要多个/一套文件时才输出多个块（最多 12 个）且每个标 final=\"1\"，未标 final 的多余块宿主会收进工作区中间目录不出卡；5) deliver 块外只写简短说明（最终产物是什么、改了什么），不要把正文再复制一遍到块外；6) 用户只要聊天回答、没要文件时不要硬塞 deliver 块；7) 历史里 [[交付文件|...]] 是宿主落盘后生成的标记，你不要自己输出这种标记，要交付新文件仍用 deliver 块。8) 交付 WP/解题报告时正文须含逐步执行验证链：题面、关键点、每步依据与工具实测对证、flag 验证、卡步定位；未解也写清已验证到哪步、卡在哪步，不编造 flag/提交结果。";
@@ -3129,12 +3139,73 @@ fn chat_scope_system(
 /// 校验后合并进检索（不用重装/热更新）。启动后前端自动 sync 一次，
 /// 设置里可手动同步；离线时用本机已落盘的包。
 fn pack_path(data_dir: &str) -> PathBuf { Path::new(data_dir).join("knowledge-pack.json") }
+/// 知识包版本比较（点分数字段逐段比；非数字段按 0）。
+fn pack_version_cmp(a: &str, b: &str) -> i32 {
+    let pa: Vec<i64> = a.split('.')
+        .map(|x| x.trim().parse().unwrap_or(0)).collect();
+    let pb: Vec<i64> = b.split('.')
+        .map(|x| x.trim().parse().unwrap_or(0)).collect();
+    for i in 0..pa.len().max(pb.len()) {
+        let (x, y) = (pa.get(i).copied().unwrap_or(0),
+                      pb.get(i).copied().unwrap_or(0));
+        if x != y { return if x < y { -1 } else { 1 }; }
+    }
+    0
+}
+
+/// 知识包条目规范哈希：entries 原序逐条
+/// domain/title/keywords/body/steps 以 NUL 分隔拼接的
+/// sha256 hex。包内 sha256 字段与此对账（防镜像篡改/
+/// 堆关键词刷分条目混入）；无字段旧包标 unverified。
+fn pack_entries_sha256(arr: &[Json]) -> String {
+    let mut buf: Vec<u8> = Vec::new();
+    for e in arr {
+        for k in ["domain", "title", "keywords", "body", "steps"] {
+            buf.extend_from_slice(
+                e.get(k).and_then(|x| x.as_str()).unwrap_or("").as_bytes());
+            buf.push(0);
+        }
+    }
+    memchain_update::sha256_hex(&buf)
+}
+
+/// 已加载包可信等级（status/sync/检索上屏）：verified=
+/// 哈希对账通过，unverified=旧包无哈希，builtin=未加载。
+static PACK_TRUST: OnceLock<Mutex<&'static str>> = OnceLock::new();
+fn pack_trust() -> &'static str {
+    *PACK_TRUST.get_or_init(|| Mutex::new("builtin"))
+        .lock().unwrap_or_else(|e| e.into_inner())
+}
+fn set_pack_trust(v: &'static str) {
+    *PACK_TRUST.get_or_init(|| Mutex::new("builtin"))
+        .lock().unwrap_or_else(|e| e.into_inner()) = v;
+}
+
 fn apply_pack_text(text: &str) -> Result<(String, usize), String> {
     let v = Parser::parse(text)?;
     let version = v.get("version").and_then(|x| x.as_str()).unwrap_or("").to_string();
     let updated = v.get("updatedAt").and_then(|x| x.as_str()).unwrap_or("").to_string();
     let arr = match v.get("entries") { Some(Json::Arr(a)) => a, _ => return Err("知识包缺 entries".into()) };
     if arr.len() > 20000 { return Err("知识包条目过多，已拒绝".into()); }
+    // P0 版本单调：拒绝降级包覆盖已加载新版（镜像回滚/
+    // 旧包不得生效）；同版重载幂等放行
+    let current = memchain_knowledge::pack_meta().0;
+    if !current.is_empty() && !version.is_empty()
+        && pack_version_cmp(&version, &current) < 0 {
+        return Err(format!(
+            "知识包版本降级已拒绝：{version} < 已加载 {current}"));
+    }
+    // P0 哈希对账：带 sha256 必须对账通过；无字段旧包
+    // 兼容加载但标 unverified（status 明示，不冒充已验真）
+    let declared = v.get("sha256").and_then(|x| x.as_str())
+        .unwrap_or("").trim().to_lowercase();
+    let trust = if declared.is_empty() {
+        "unverified"
+    } else if declared == pack_entries_sha256(arr) {
+        "verified"
+    } else {
+        return Err("知识包 sha256 对账失败，已拒绝（疑似镜像篡改）".into());
+    };
     let mut out = Vec::new();
     for e in arr {
         let g = |k: &str| e.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
@@ -3145,6 +3216,7 @@ fn apply_pack_text(text: &str) -> Result<(String, usize), String> {
     }
     if out.is_empty() { return Err("知识包没有有效条目".into()); }
     let n = memchain_knowledge::set_pack(&version, &updated, out);
+    set_pack_trust(trust);
     Ok((version, n))
 }
 fn ensure_pack_loaded(data_dir: &str) {
@@ -3179,6 +3251,7 @@ pub(crate) fn handle_knowledge_status(req: &Json) -> Json {
         ("entries".into(), n(memchain_knowledge::total_entries() as i64)),
         ("packEntries".into(), n(pack_n as i64)),
         ("updatedAt".into(), s(updated)),
+        ("packTrust".into(), s(pack_trust())),
     ])
 }
 pub(crate) fn handle_knowledge_sync(req: &Json) -> Json {
@@ -3213,6 +3286,7 @@ pub(crate) fn handle_knowledge_sync(req: &Json) -> Json {
                             ("entries".into(), n(memchain_knowledge::total_entries() as i64)),
                             ("added".into(), n((cnt as i64 - before as i64).max(0))),
                             ("updatedAt".into(), s(memchain_knowledge::pack_meta().1)),
+                            ("packTrust".into(), s(pack_trust())),
                         ]);
                     }
                     Err(e) => last = e,
@@ -3261,7 +3335,18 @@ pub(crate) fn handle_knowledge_search(req: &Json) -> Json {
         .map(|v| v.clamp(1.0, 20.0) as usize)
         .unwrap_or(5);
     let refs: Vec<&str> = domains.iter().map(|x| x.as_str()).collect();
-    let hits: Vec<Json> = memchain_knowledge::search(&refs, q, limit)
+    // 门控检索（权重审计 P0：超级多路绕过知识门控）：注入
+    // 场景 gated=true 走绝对门槛+相对断崖+MMR，弱相关
+    // 0 条明示不注入；默认原始检索供界面浏览不变
+    let gated = b.get("gated").map(truthy).unwrap_or(false);
+    let (found, decisions) = if gated {
+        let (hits, decisions) = memchain_knowledge::search_gated_report(
+            &refs, q, limit, &std::collections::HashSet::new());
+        (hits, decisions)
+    } else {
+        (memchain_knowledge::search(&refs, q, limit), Vec::new())
+    };
+    let hits: Vec<Json> = found
         .iter()
         .map(|h| {
             Json::Obj(vec![
@@ -3273,7 +3358,18 @@ pub(crate) fn handle_knowledge_search(req: &Json) -> Json {
             ])
         })
         .collect();
-    http_ok(vec![("hits".into(), Json::Arr(hits))])
+    let gate: Vec<Json> = decisions.iter().map(|d| Json::Obj(vec![
+        ("title".into(), s(d.title.clone())),
+        ("score".into(), Json::Num(format!("{:.1}", d.score))),
+        ("kept".into(), Json::Bool(d.kept)),
+        ("reason".into(), s(d.reason.clone())),
+    ])).collect();
+    http_ok(vec![
+        ("hits".into(), Json::Arr(hits)),
+        ("gated".into(), Json::Bool(gated)),
+        ("gateDecisions".into(), Json::Arr(gate)),
+        ("packTrust".into(), s(pack_trust())),
+    ])
 }
 
 
@@ -3434,6 +3530,12 @@ pub(crate) fn handle_chat_send(req: &Json, emit: &mut (dyn FnMut(Json) + Send)) 
     // 视觉引擎候选（read_image 多源 failover）：已配置
     // 提供商中的视觉模型，with_store 内算好带出
     let mut vision_candidates: Vec<(String, String, String)> = Vec::new();
+    // 三分片拼装（0.7.21）：稳定规格/作用域进稳定前缀，
+    // 记忆/前沿/知识等每轮变的注入进动态尾部（最后一条
+    // user 之前），历史保持 append-only 吃前缀缓存。旧口径
+    // 全部 prepend 到历史之前，记忆一变整段历史缓存全失。
+    let mut stable_systems: Vec<String> = Vec::new();
+    let mut dynamic_systems: Vec<String> = Vec::new();
     let prepared = with_store(req, |store| {
         chat_perm_mode = perm_mode(store);
         if let Ok(providers) = store.list_providers() {
@@ -3470,11 +3572,8 @@ pub(crate) fn handle_chat_send(req: &Json, emit: &mut (dyn FnMut(Json) + Send)) 
                 mcp_configs = mcp_server_configs(store);
             }
             match chat_scope_system(store, &ctx, &eff) {
-                Ok(Some(system)) => {
-                    let mut injected = vec![ChatMessage::new("system", system)];
-                    injected.extend(messages.clone());
-                    messages = injected;
-                }
+                // 作用域名单会话内稳定，进稳定前缀分片
+                Ok(Some(system)) => stable_systems.push(system),
                 Ok(None) => {}
                 Err(hint) => return http_err(400, hint),
             }
@@ -3664,14 +3763,20 @@ pub(crate) fn handle_chat_send(req: &Json, emit: &mut (dyn FnMut(Json) + Send)) 
                     let inj_cap = if memchain_agent::detect_reproduce(&content).is_some() {
                         1500
                     } else { INJECTION_TOTAL_CAP };
-                    let (kept, note) = arbitrate_injection(inj_blocks, inj_cap);
-                    let mut injected: Vec<ChatMessage> = kept.into_iter()
-                        .map(|t| ChatMessage::new("system", t)).collect();
-                    if !note.is_empty() {
-                        injected.push(ChatMessage::new("system", format!("【{note}】")));
+                    let (kept, note) =
+                        arbitrate_injection_tagged(inj_blocks, inj_cap);
+                    for (priority, text) in kept {
+                        // 规格（优先级1）稳定进前缀；记忆/前沿/
+                        // 知识每轮检索结果不同，进动态尾部
+                        if priority <= 1 {
+                            stable_systems.push(text);
+                        } else {
+                            dynamic_systems.push(text);
+                        }
                     }
-                    injected.extend(messages.clone());
-                    messages = injected;
+                    if !note.is_empty() {
+                        dynamic_systems.push(format!("【{note}】"));
+                    }
                 }
             }
         }
@@ -3708,12 +3813,26 @@ pub(crate) fn handle_chat_send(req: &Json, emit: &mut (dyn FnMut(Json) + Send)) 
         None => return pre_err(500, "模型客户端未就绪".to_string()),
     };
     {
+        // 三分片组装：稳定前缀（规格/作用域）→历史
+        // （append-only）→动态尾部（身份卡含 provider/model
+        // 每轮可变 + 记忆/知识注入）→最后一条 user。
+        // 身份卡旧口径插队首，换模型整段前缀作废；进尾部
+        // 后稳定段跨 provider 布局一致（各家缓存各自命中）。
         let version = if !ctx.code_version.is_empty() {
             ctx.code_version.clone()
         } else { ctx.shell_version.clone() };
-        messages.insert(0, ChatMessage::new("system",
-            identity_block(&provider_id, &model, &version)));
+        let mut assembled: Vec<ChatMessage> = stable_systems
+            .into_iter()
+            .map(|t| ChatMessage::new("system", t))
+            .collect();
+        assembled.extend(messages);
+        messages = assembled;
+        let mut tail = vec![identity_block(&provider_id, &model, &version)];
+        tail.extend(dynamic_systems);
+        insert_systems_before_last_user(&mut messages, tail);
     }
+    // 系统帽稳定冻结状态：工具环首轮冻结、后续只仲裁尾部
+    let mut system_cap_state = SystemCapState::default();
     let opts = ChatOptions {
         temperature: None,
         max_tokens: None,
@@ -3783,10 +3902,10 @@ pub(crate) fn handle_chat_send(req: &Json, emit: &mut (dyn FnMut(Json) + Send)) 
                 last.content = expand_document_attachments(sb, &last.content);
             }
             messages.insert(0, ChatMessage::new("system", format!(
-                "【本机工具·通用电脑操作】你运行在用户电脑上，是真 agent：不只解 CTF，普通对话同样可用 list_dir/read_file/write_file/run_command/http_request/env_check/env_install/extract_archive/read_image/recon_file 控制电脑文件、整理/批量处理文件、跑脚本、查系统状态、部署软件与环境（缺什么部署什么：有 WSL 用 WSL、没有走本机 winget/pip，不必强装 WSL）、搭建项目并验证跑通。用户让你搞电脑上的事就直接动手做完给结果，不要只给教程、不要声称做不了。关键步骤系统会实时显示给用户（在做什么/为什么/结果），你也要在正文简述计划与结论。危险/不可逆操作（删文件、改系统配置、格式化、关机等）先在对话里说明影响并等用户确认再执行，权限档不够会被系统拦截。【CTF 工作流（仅解题时）】附件/二进制先 recon_file 内置画像再深挖；图片用 read_image；先 recon 摸清目标/附件，再分类 web/crypto/pwn/reverse/forensics/misc，写脚本验证假设，证据优先、绝不编造 flag，拿到后按题目 flag 格式校验并给出复现步骤。先 env_check 看工具清单，优先用专用工具（Web:nmap/ffuf/sqlmap，二进制:file/checksec/strings/readelf/gdb/pwntools，逆向:ghidra/r2/jadx/apktool，取证:binwalk/exiftool/tshark/foremost，密码:hashcat/john）不要手搓解析器/扫描器；工具缺失不要停下来问用户：env_install 直接自动部署（有 WSL 装进 WSL apt/pip、无 WSL 走 winget/本机 pip，缺什么部署什么），run_command shell=auto 自动路由 WSL/本机且缺工具自动部署后重试；部署失败明说替代才脚本兜底，不假装可用。只打比赛/授权目标，不要声称读不了本机文件。工作区：{}；当前权限档：{}（view 仅可查看、workspace 限工作区内修改、full 完全权限），越界会被拒绝并回错误，按错误调整或请用户切权限档。用户上传的附件：【附件：】块内已含正文；【图片附件：…· 路径】的路径可用 read_file/list_dir 核对；【附件：…· attachments/路径】是任意文件附件（zip 等），已落工作区，压缩包先 extract_archive 解压再读，docx/xlsx/pptx/pdf 附件正文已自动抽取进上下文（【文档正文抽取】块），需要后段用 read_file 读附件路径抽全文，普通文件用 read_file/run_command 处理，不要声称读不了附件。需要文件内容时先调用工具再回答。系统有死循环检测：同工具同参数累计3次、同文件同内容重写、近似内容无验证连写、连续多轮零关键点都会被执行前拦截并强制换假设，主动换路不要撞墙。{}{}",
-                strip_verbatim_str(&ctx.workspace), chat_perm_mode,
+                "【本机工具·通用电脑操作】你运行在用户电脑上，是真 agent：不只解 CTF，普通对话同样可用 list_dir/read_file/write_file/run_command/http_request/env_check/env_install/extract_archive/read_image/recon_file 控制电脑文件、整理/批量处理文件、跑脚本、查系统状态、部署软件与环境（缺什么部署什么：有 WSL 用 WSL、没有走本机 winget/pip，不必强装 WSL）、搭建项目并验证跑通。用户让你搞电脑上的事就直接动手做完给结果，不要只给教程、不要声称做不了。关键步骤系统会实时显示给用户（在做什么/为什么/结果），你也要在正文简述计划与结论。危险/不可逆操作（删文件、改系统配置、格式化、关机等）先在对话里说明影响并等用户确认再执行，权限档不够会被系统拦截。【CTF 工作流（仅解题时）】附件/二进制先 recon_file 内置画像再深挖；图片用 read_image；先 recon 摸清目标/附件，再分类 web/crypto/pwn/reverse/forensics/misc，写脚本验证假设，证据优先、绝不编造 flag，拿到后按题目 flag 格式校验并给出复现步骤。先 env_check 看工具清单，优先用专用工具（Web:nmap/ffuf/sqlmap，二进制:file/checksec/strings/readelf/gdb/pwntools，逆向:ghidra/r2/jadx/apktool，取证:binwalk/exiftool/tshark/foremost，密码:hashcat/john）不要手搓解析器/扫描器；工具缺失不要停下来问用户：env_install 直接自动部署（有 WSL 装进 WSL apt/pip、无 WSL 走 winget/本机 pip，缺什么部署什么），run_command shell=auto 自动路由 WSL/本机且缺工具自动部署后重试；部署失败明说替代才脚本兜底，不假装可用。只打比赛/授权目标，不要声称读不了本机文件。用户上传的附件：【附件：】块内已含正文；【图片附件：…· 路径】的路径可用 read_file/list_dir 核对；【附件：…· attachments/路径】是任意文件附件（zip 等），已落工作区，压缩包先 extract_archive 解压再读，docx/xlsx/pptx/pdf 附件正文已自动抽取进上下文（【文档正文抽取】块），需要后段用 read_file 读附件路径抽全文，普通文件用 read_file/run_command 处理，不要声称读不了附件。需要文件内容时先调用工具再回答。系统有死循环检测：同工具同参数累计3次、同文件同内容重写、近似内容无验证连写、连续多轮零关键点都会被执行前拦截并强制换假设，主动换路不要撞墙。{}{}工作区：{}；当前权限档：{}（view 仅可查看、workspace 限工作区内修改、full 完全权限），越界会被拒绝并回错误，按错误调整或请用户切权限档。",
                 memchain_agent::continuation::BATCH_PROBE_DIRECTIVE,
-                if step_active { memchain_agent::STEP_PROTOCOL } else { "" })));
+                if step_active { memchain_agent::STEP_PROTOCOL } else { "" },
+                strip_verbatim_str(&ctx.workspace), chat_perm_mode)));
             let mut tools = builtin_tools();
             if let Some(r) = &registry {
                 tools.extend(r.openai_tools());
@@ -3828,8 +3947,13 @@ pub(crate) fn handle_chat_send(req: &Json, emit: &mut (dyn FnMut(Json) + Send)) 
                 .find(|m| m.role == "user")
                 .map(|m| memchain_agent::is_continuation_task(&m.content))
                 .unwrap_or(false);
-            if single_is_continuation {
-              if let Some(sid) = pick_str(req, &b, &["sessionId"]) {
+            // 片段链（0.7.21）：同指纹上一片段作 prev 续号/
+            // 本地 token 不重置；续聊才继承账本/STEP 并注入
+            // 片段恢复块（禁整轮重开/重新清点）
+            let single_session = pick_str(req, &b, &["sessionId"]);
+            let mut single_prev_snap: Option<memchain_agent::ResumeSnapshot> = None;
+            let mut single_tokens_used: u64 = 0;
+            if let Some(sid) = &single_session {
                 if let Some(snap) = with_store_result(req, |store| {
                     Ok(store.kv_get(&format!("resume-snapshot:{sid}"))
                         .ok().flatten())
@@ -3837,10 +3961,13 @@ pub(crate) fn handle_chat_send(req: &Json, emit: &mut (dyn FnMut(Json) + Send)) 
                     .and_then(|t| memchain_agent::ResumeSnapshot::from_store(&t))
                     .filter(|snap| memchain_agent::resume_fingerprint_allowed(
                         snap, single_latest_substantive.as_deref())) {
-                    tried = snap.tried.clone();
-                    steps.restore_verified(&snap.step_verified);
+                    if single_is_continuation {
+                        tried = snap.tried.clone();
+                        steps.restore_verified(&snap.step_verified);
+                        single_tokens_used = snap.budget_used;
+                    }
+                    single_prev_snap = Some(snap);
                 }
-              }
             }
             let mut result_hashes: HashSet<u64> = HashSet::new();
             let mut verified_any = false;
@@ -3858,11 +3985,25 @@ pub(crate) fn handle_chat_send(req: &Json, emit: &mut (dyn FnMut(Json) + Send)) 
                 .map(|m| m.content.as_str()).collect::<Vec<_>>().join("\n");
             let mut single_board =
                 memchain_agent::Blackboard::new(&single_task_text);
+            // 片段指纹钉最近实质任务（全历史拼接指纹与恢复
+            // 比对口径不一致，自己的片段会被串题门拒继承）
+            if let Some(task) = &single_latest_substantive {
+                single_board.fingerprint =
+                    memchain_agent::task_fingerprint(task);
+            }
+            if single_is_continuation {
+                if let Some(snap) = &single_prev_snap {
+                    messages.push(ChatMessage::new(
+                        "system", snap.render_prompt()));
+                }
+            }
             let mut _round = 0usize;
             'tool_loop: loop {
-                // 系统提示帽：每轮调用前仲裁 ≤4000 字
-                // （Skill 入帽），诊断事件记 system_chars
-                let cap_rep = cap_messages_system(&mut messages);
+                // 系统提示帽：首轮冻结稳定前缀（占帽-尾部
+                // 预留），后续轮只仲裁动态尾部 directive，
+                // 已发出的稳定块逐字不动（前缀缓存不每轮全失）
+                let cap_rep = cap_messages_system_stable(
+                    &mut messages, &mut system_cap_state);
                 // 0.4.95 详细流程：每轮先发进度事件，前端实时
                 // 显示思索秒数+第几轮，不再等整轮结束才蹦字
                 emit(Json::Obj(vec![
@@ -3904,10 +4045,30 @@ pub(crate) fn handle_chat_send(req: &Json, emit: &mut (dyn FnMut(Json) + Send)) 
                     }
                 };
                 if let Some(u) = &completion.usage {
+                    // 本地 token 累计进片段检查点（跨续聊不重置）
+                    single_tokens_used += u.total_tokens
+                        .or_else(|| Some(u.prompt_tokens.unwrap_or(0)
+                            + u.completion_tokens.unwrap_or(0)))
+                        .unwrap_or(0);
                     emit(Json::Obj(vec![
                         ("ok".into(), Json::Bool(true)),
                         ("event".into(), s("usage")),
                         ("usage".into(), usage_json(&Some(u.clone()))),
+                    ]));
+                    emit(Json::Obj(vec![
+                        ("ok".into(), Json::Bool(true)),
+                        ("event".into(), s("progress")),
+                        ("kind".into(), s("cache-hit")),
+                        ("cachedTokens".into(), u.cached_tokens
+                            .map_or(Json::Null, |n| Json::Num(n.to_string()))),
+                        ("cachePromptTokens".into(), u.prompt_tokens
+                            .map_or(Json::Null, |n| Json::Num(n.to_string()))),
+                        ("cacheHitRate".into(), u.cache_hit_rate()
+                            .map_or(Json::Null, |r| Json::Num(format!("{r:.4}")))),
+                        ("cacheReported".into(), Json::Bool(
+                            u.cached_tokens.is_some()
+                                || u.cache_creation_tokens.is_some())),
+                        ("text".into(), s(cache_hit_text("本轮", u))),
                     ]));
                 }
                 if completion.tool_calls.is_empty() {
@@ -4315,6 +4476,41 @@ pub(crate) fn handle_chat_send(req: &Json, emit: &mut (dyn FnMut(Json) + Send)) 
                     }
                     None => {}
                 }
+                // 每段落盘（0.7.21 单聊）：每工具轮即一段，
+                // goal/已证（工具事件）/死路族/下一步/已试账本/
+                // STEP 同步 kv 落盘；停止/取消/崩溃后说继续从
+                // 最新片段恢复，禁整轮重开/重新清点
+                if let Some(sid) = &single_session {
+                    single_board.step_verified =
+                        steps.verified_steps().into_iter().collect();
+                    let mut snap = memchain_agent::ResumeSnapshot::checkpoint_from_board(
+                        &single_board, "", single_tokens_used,
+                        tried.clone(), single_prev_snap.as_ref(), "segment");
+                    snap.step_verified = steps.verified_steps();
+                    let saved = with_store_result(req, |store| {
+                        store.kv_set(&format!("resume-snapshot:{sid}"),
+                            &snap.to_store())
+                            .map_err(|e| http_err(500, e.to_string()))
+                    }).is_ok();
+                    if saved { single_prev_snap = Some(snap.clone()); }
+                    emit(Json::Obj(vec![
+                        ("ok".into(), Json::Bool(true)),
+                        ("event".into(), s("progress")),
+                        ("kind".into(), s("resume-checkpoint")),
+                        ("phase".into(), s("续聊快照")),
+                        ("kernelName".into(), s(KERNEL_NAME)),
+                        ("coreVersion".into(), s(env!("CARGO_PKG_VERSION"))),
+                        ("segmentSeq".into(), Json::Num(snap.segment_seq.to_string())),
+                        ("continuationToken".into(), s(snap.continuation_token.clone())),
+                        ("round".into(), Json::Num(_round.to_string())),
+                        ("text".into(), s(format!(
+                            "片段检查点#{}已{}：已证 {} 死路 {}；唯一下一步={}；停止/崩溃后从本片段恢复",
+                            snap.segment_seq,
+                            if saved { "落盘" } else { "落盘失败" },
+                            snap.proven_facts.len(), snap.dead_routes.len(),
+                            snap.next_action))),
+                    ]));
+                }
                 // 工具总量有界：80% 收敛提示一次；触顶停环
                 // 明示缺口进无工具汇总（不假终局、不判无解，
                 // 未突破阶梯已在预算内轮换）
@@ -4356,16 +4552,23 @@ pub(crate) fn handle_chat_send(req: &Json, emit: &mut (dyn FnMut(Json) + Send)) 
                 }
             }
             if fallback_stream {
-                messages.insert(0, ChatMessage::new("system",
-                    "【本机工具不可用】当前模型/提供商不支持 function calling，本轮不能调用本机工具；需要读文件时如实说明，并请用户换支持工具调用的模型或把内容粘贴/上传附件。"));
+                // 动态尾部注入，不插队首打断稳定前缀
+                insert_systems_before_last_user(&mut messages, vec![
+                    "【本机工具不可用】当前模型/提供商不支持 function calling，本轮不能调用本机工具；需要读文件时如实说明，并请用户换支持工具调用的模型或把内容粘贴/上传附件。".to_string(),
+                ]);
             }
         }
     }
     if let Some(gap) = &tool_budget_gap {
         messages.push(ChatMessage::new("system", gap.clone()));
     }
-    // 无工具汇总/回退流式同样入系统帽，诊断记 system_chars
-    let cap_rep = cap_messages_system(&mut messages);
+    // 无工具汇总/回退流式同样入系统帽：工具环已冻结的只
+    // 仲裁尾部（gap 等），未进工具环的单次调用全帽仲裁
+    let cap_rep = if system_cap_state.started {
+        cap_messages_system_stable(&mut messages, &mut system_cap_state)
+    } else {
+        cap_messages_system(&mut messages)
+    };
     emit(Json::Obj(vec![
         ("ok".into(), Json::Bool(true)),
         ("event".into(), s("progress")),
@@ -4405,6 +4608,21 @@ pub(crate) fn handle_chat_send(req: &Json, emit: &mut (dyn FnMut(Json) + Send)) 
                         ("ok".into(), Json::Bool(true)),
                         ("event".into(), s("usage")),
                         ("usage".into(), usage_json(&Some(u.clone()))),
+                    ]));
+                    emit(Json::Obj(vec![
+                        ("ok".into(), Json::Bool(true)),
+                        ("event".into(), s("progress")),
+                        ("kind".into(), s("cache-hit")),
+                        ("cachedTokens".into(), u.cached_tokens
+                            .map_or(Json::Null, |n| Json::Num(n.to_string()))),
+                        ("cachePromptTokens".into(), u.prompt_tokens
+                            .map_or(Json::Null, |n| Json::Num(n.to_string()))),
+                        ("cacheHitRate".into(), u.cache_hit_rate()
+                            .map_or(Json::Null, |r| Json::Num(format!("{r:.4}")))),
+                        ("cacheReported".into(), Json::Bool(
+                            u.cached_tokens.is_some()
+                                || u.cache_creation_tokens.is_some())),
+                        ("text".into(), s(cache_hit_text("本轮", u))),
                     ]));
                 }
             }
@@ -4587,6 +4805,125 @@ fn cap_messages_system(messages: &mut Vec<ChatMessage>)
     }
     messages.retain(|m| m.role != "system" || !m.content.is_empty());
     report
+}
+
+/// 动态尾部系统指令预留（工具预算/续跑/换思路等尾部
+/// directive 的预算）：首轮系统块只占帽-预留，后续轮次
+/// 尾部指令在预留内仲裁，永不回头改写已发出的稳定前缀。
+const SYSTEM_TAIL_RESERVE_CHARS: usize = 800;
+
+/// 稳定前缀系统帽状态（0.7.21）：旧口径每轮对全部 system
+/// 块重新比例仲裁，新 directive 一加入，早期系统块的截断
+/// 文本就变，自动前缀缓存每轮全失。新口径首轮冻结稳定块
+/// （内容指纹记账），后续只仲裁动态尾部新块，总量仍 ≤帽。
+#[derive(Default)]
+struct SystemCapState {
+    started: bool,
+    frozen: Vec<String>,
+    frozen_chars: usize,
+}
+
+fn cap_messages_system_stable(
+    messages: &mut Vec<ChatMessage>,
+    state: &mut SystemCapState,
+) -> memchain_agent::continuation::SystemCapReport {
+    use memchain_agent::continuation::{cap_system_blocks,
+        SYSTEM_PROMPT_CAP_CHARS};
+    let original_chars: usize = messages.iter()
+        .filter(|m| m.role == "system")
+        .map(|m| m.content.chars().count()).sum();
+    if !state.started {
+        // 首轮：稳定块占帽-预留，截断一次后冻结
+        let cap = SYSTEM_PROMPT_CAP_CHARS
+            .saturating_sub(SYSTEM_TAIL_RESERVE_CHARS);
+        let blocks: Vec<String> = messages.iter()
+            .filter(|m| m.role == "system")
+            .map(|m| m.content.clone()).collect();
+        let (capped, report) = cap_system_blocks(&blocks, cap);
+        let mut it = capped.into_iter();
+        for m in messages.iter_mut() {
+            if m.role == "system" {
+                m.content = it.next().unwrap_or_default();
+            }
+        }
+        messages.retain(|m| m.role != "system" || !m.content.is_empty());
+        state.frozen = messages.iter()
+            .filter(|m| m.role == "system")
+            .map(|m| m.content.clone()).collect();
+        state.frozen_chars = state.frozen.iter()
+            .map(|t| t.chars().count()).sum();
+        state.started = true;
+        return memchain_agent::continuation::SystemCapReport {
+            original_chars,
+            system_chars: state.frozen_chars,
+            truncated_blocks: report.truncated_blocks,
+        };
+    }
+    // 后续轮：冻结块逐字不动（按内容多重集识别，retain 删
+    // 尾部旧 directive 不影响冻结识别），尾部新块在剩余
+    // 预算（帽-冻结量）内仲裁。
+    let mut frozen_left: Vec<&str> =
+        state.frozen.iter().map(|t| t.as_str()).collect();
+    let mut is_frozen: Vec<bool> = Vec::with_capacity(messages.len());
+    for m in messages.iter() {
+        if m.role == "system" {
+            if let Some(pos) =
+                frozen_left.iter().position(|t| *t == m.content)
+            {
+                frozen_left.remove(pos);
+                is_frozen.push(true);
+                continue;
+            }
+        }
+        is_frozen.push(false);
+    }
+    let tail_idx: Vec<usize> = messages.iter().enumerate()
+        .filter(|(i, m)| m.role == "system" && !is_frozen[*i])
+        .map(|(i, _)| i).collect();
+    let budget = SYSTEM_PROMPT_CAP_CHARS
+        .saturating_sub(state.frozen_chars);
+    let tail_blocks: Vec<String> = tail_idx.iter()
+        .map(|&i| messages[i].content.clone()).collect();
+    let (capped, report) = cap_system_blocks(&tail_blocks, budget);
+    for (k, &i) in tail_idx.iter().enumerate() {
+        messages[i].content = capped[k].clone();
+    }
+    messages.retain(|m| m.role != "system" || !m.content.is_empty());
+    let system_chars: usize = messages.iter()
+        .filter(|m| m.role == "system")
+        .map(|m| m.content.chars().count()).sum();
+    memchain_agent::continuation::SystemCapReport {
+        original_chars,
+        system_chars,
+        truncated_blocks: report.truncated_blocks,
+    }
+}
+
+/// 动态尾部注入：系统块插到最后一条 user 之前（历史保持
+/// append-only，动态记忆/身份不插进历史中段打断前缀缓存）。
+fn insert_systems_before_last_user(
+    messages: &mut Vec<ChatMessage>,
+    systems: Vec<String>,
+) {
+    if systems.is_empty() { return; }
+    let at = messages.iter().rposition(|m| m.role == "user")
+        .unwrap_or(messages.len());
+    for (k, text) in systems.into_iter().enumerate() {
+        messages.insert(at + k, ChatMessage::new("system", text));
+    }
+}
+
+/// 缓存命中上屏文案（progress kind=cache-hit）：未上报明示。
+fn cache_hit_text(label: &str, u: &memchain_model::Usage) -> String {
+    match (u.cached_tokens, u.prompt_tokens, u.cache_hit_rate()) {
+        (Some(c), Some(p), Some(r)) => format!(
+            "{label} 缓存命中 {c}/{p} 输入 token（{}%）",
+            (r * 100.0).round() as i64),
+        _ if u.cache_creation_tokens.is_some() => format!(
+            "{label} 缓存新建 {} 输入 token（本轮无命中上报）",
+            u.cache_creation_tokens.unwrap_or(0)),
+        _ => format!("{label} 缓存命中：上游未上报缓存字段（不编造）"),
+    }
 }
 
 /// write_file 参数提取（同内容哈希账本用）；形状不对
@@ -5523,7 +5860,8 @@ struct MultiToolCaller {
     /// 里的视觉模型）。此前多智能体工具表里有 read_image、
     /// 执行时却没传视觉上下文，三路调用必回「无可用视觉模型」。
     vision: VisionCtx,
-    /// 滑杆推理等级：主/副每一路调用都带，按各自厂商/模型映射。
+    /// 滑杆推理等级锚点：未路由调用原样带；路由调用
+    /// （0.7.21 分层）按角色等级发，锚点只作路由依据。
     effort: Option<ReasoningEffort>,
     /// 工具结果去重集（0.7.7 每路独立 seen，ThreadId 键）：
     /// 同路重复结果去重省 token，跨路不共享——后到路看全文，
@@ -5687,6 +6025,8 @@ impl MultiToolCaller {
                             if let Some(n) = u.reasoning_tokens {
                                 on_event("reasoning-usage", &n.to_string());
                             }
+                            on_event("cache-hit",
+                                &cache_hit_text("本路", &u));
                         }
                     }
                     Err(e) => {
@@ -5751,6 +6091,36 @@ impl memchain_agent::AgentCaller for MultiToolCaller {
         cancel: &std::sync::atomic::AtomicBool,
         inbox: &(dyn Fn() -> String + Sync),
     ) -> Result<String, String> {
+        self.call_routed_impl(slot, system, user, on_event, cancel,
+            inbox, None)
+    }
+    fn call_routed(
+        &self,
+        slot: &memchain_agent::Slot,
+        system: &str,
+        user: &str,
+        on_event: &(dyn Fn(&str, &str) + Sync),
+        cancel: &std::sync::atomic::AtomicBool,
+        inbox: &(dyn Fn() -> String + Sync),
+        route: &memchain_agent::RouteDecision,
+    ) -> Result<String, String> {
+        self.call_routed_impl(slot, system, user, on_event, cancel,
+            inbox, Some(route))
+    }
+}
+
+impl MultiToolCaller {
+    #[allow(clippy::too_many_arguments)]
+    fn call_routed_impl(
+        &self,
+        slot: &memchain_agent::Slot,
+        system: &str,
+        user: &str,
+        on_event: &(dyn Fn(&str, &str) + Sync),
+        cancel: &std::sync::atomic::AtomicBool,
+        inbox: &(dyn Fn() -> String + Sync),
+        route: Option<&memchain_agent::RouteDecision>,
+    ) -> Result<String, String> {
         let client = self.client_for(&slot.provider_id)?;
         // 阶段剖析标记：【汇总无工具】流式+推理封顶中档（汇总
         // 是裁决不是探索，全量思考+工具环纯拖尾巴）；
@@ -5763,15 +6133,17 @@ impl memchain_agent::AgentCaller for MultiToolCaller {
             .and_then(|t| t.trim().parse::<usize>().ok())
             .map(|n| n.clamp(1, 12))
             .unwrap_or(12);
-        let cap_effort = |e: Option<ReasoningEffort>| match e {
-            Some(ReasoningEffort::High) | Some(ReasoningEffort::XHigh) =>
-                Some(ReasoningEffort::Medium),
-            other => other,
-        };
+        // 等级封顶单权威在 orchestrator（cap_at/
+        // followup_effort），core 不再自带第二套口径
+        // 思考路由（0.7.21）：路由等级真发（主路规划/纠偏/
+        // 验证/裁决强思考、副路探针低思考，execute 层已按
+        // 用户锚点+规划账裁决）；未路由调用保持旧口径
+        // （锚点原样、汇总封顶中档）。
+        let routed_effort = route.and_then(|r| r.effort).or(self.effort);
         let opts = ChatOptions {
-            reasoning_effort: if summary_no_tool {
-                cap_effort(self.effort)
-            } else { self.effort },
+            reasoning_effort: if summary_no_tool && route.is_none() {
+                memchain_agent::cap_at(self.effort, ReasoningEffort::Medium)
+            } else { routed_effort },
             ..ChatOptions::default()
         };
         // 规划步只输出清单（拆解/bootstrap 分诊），不挂工具
@@ -5782,11 +6154,14 @@ impl memchain_agent::AgentCaller for MultiToolCaller {
         if !want_tools {
             // 规划/汇总/商讨路自知：身份卡前置（BEST内核+
             // coreVersion 同显，入系统帽 P0）
+            // 三分片：系统提示（稳定）→身份卡（provider/model
+            // 动态尾部）→任务；旧口径身份插队首换模型全失
             let mut messages = vec![
+                ChatMessage::system(system),
                 ChatMessage::system(identity_block(
                     &slot.provider_id, &slot.model,
                     env!("CARGO_PKG_VERSION"))),
-                ChatMessage::system(system), ChatMessage::user(user)];
+                ChatMessage::user(user)];
             let cap_rep = cap_messages_system(&mut messages);
             on_event("system-chars", &format!(
                 "{} system_chars={} system_cap={} tool_calls_used={}/{}",
@@ -5805,14 +6180,18 @@ impl memchain_agent::AgentCaller for MultiToolCaller {
         // reason 纠偏收协议行；商讨纠偏收纠偏要点，口径不同
         let correction_protocol = system.contains("Planner/reason");
         let mut tool_system = format!(
-            "{system}\n【本机工具·通用电脑操作】你运行在用户电脑上，是真 agent：不只解 CTF，普通任务同样可用 list_dir/read_file/write_file/run_command/http_request/env_check/env_install/extract_archive/read_image/recon_file 控制电脑文件、整理文件、跑脚本、部署软件与环境（缺什么部署什么）、搭建项目验证跑通；关键步骤系统实时显示给用户；危险/不可逆操作先说明影响等用户确认。图片/截图用 read_image 转结构化证据，不要声称看不了图；docx/xlsx/pptx/pdf 用 read_file 直接抽正文。工作区：{}；当前权限档：{}（view 仅可查看、workspace 限工作区内修改、full 完全权限），越界会被拒绝并回错误。附件路径在任务文本的【附件：…· 路径】标记里，压缩包先 extract_archive 解压再读，文档附件正文已自动抽取进任务文本（【文档正文抽取】块）。并行分工时只做自己子任务、只写自己负责的文件，避免与同伴冲突。需要文件内容时先调用工具再回答，不要声称读不了本机文件。CTF/二进制/取证类子任务先 env_check，优先专用工具（nmap/sqlmap/gdb/pwntools/ghidra/binwalk/exiftool/hashcat 等）不手搓，缺失 env_install 自动部署。",
-            strip_verbatim_str(&sb.workspace().to_string_lossy()),
-            self.perm
+            "{system}\n【本机工具·通用电脑操作】你运行在用户电脑上，是真 agent：不只解 CTF，普通任务同样可用 list_dir/read_file/write_file/run_command/http_request/env_check/env_install/extract_archive/read_image/recon_file 控制电脑文件、整理文件、跑脚本、部署软件与环境（缺什么部署什么）、搭建项目验证跑通；关键步骤系统实时显示给用户；危险/不可逆操作先说明影响等用户确认。图片/截图用 read_image 转结构化证据，不要声称看不了图；docx/xlsx/pptx/pdf 用 read_file 直接抽正文。附件路径在任务文本的【附件：…· 路径】标记里，压缩包先 extract_archive 解压再读，文档附件正文已自动抽取进任务文本（【文档正文抽取】块）。并行分工时只做自己子任务、只写自己负责的文件，避免与同伴冲突。需要文件内容时先调用工具再回答，不要声称读不了本机文件。CTF/二进制/取证类子任务先 env_check，优先专用工具（nmap/sqlmap/gdb/pwntools/ghidra/binwalk/exiftool/hashcat 等）不手搓，缺失 env_install 自动部署。",
         );
         tool_system.push_str("中途共享：每轮调用工具时同时附一行结论（FACT: … | 证据：… / REFUTE / ELIMINATE），系统即时广播其他路；收到【黑板增量广播】（其他路新事实/Hint）下一轮必须吸收，与已证伪方向矛盾立即停。站出题人角度找巧路关键点优先于穷举，假设先写证伪条件、探针证伪即换。");
         tool_system.push_str("系统有死循环检测：同工具同参数累计3次、同文件同内容重写、近似内容无验证连写、连续多轮零关键点都会被执行前拦截并强制换假设，主动换路不要撞墙。");
         tool_system.push_str(memchain_agent::continuation::BATCH_PROBE_DIRECTIVE);
         tool_system.push_str(memchain_agent::STEP_PROTOCOL);
+        // 变量（工作区/权限档）进尾部：恒定工具规格占稳定
+        // 前缀，换工作区/权限档不打断前面整段缓存
+        tool_system.push_str(&format!(
+            "工作区：{}；当前权限档：{}（view 仅可查看、workspace 限工作区内修改、full 完全权限），越界会被拒绝并回错误。",
+            strip_verbatim_str(&sb.workspace().to_string_lossy()),
+            self.perm));
         // 多路自知：身份卡尾随（头尾截断保尾，BEST内核+
         // coreVersion 与单聊/health 同源）
         tool_system.push_str(&identity_block(
@@ -5863,6 +6242,9 @@ impl memchain_agent::AgentCaller for MultiToolCaller {
         let mut budget_gap: Option<String> = None;
         let mut verified_any_lane = false;
         let mut _round = 0usize;
+        // 系统帽稳定冻结（同单聊口径）：首轮冻结稳定块，
+        // 后续只仲裁黑板增量/directive 等动态尾部
+        let mut lane_cap_state = SystemCapState::default();
         'lane_loop: loop {
             if hard_cap.is_some_and(|cap| _round >= cap) { break; }
             if cancel.load(std::sync::atomic::Ordering::SeqCst) {
@@ -5881,8 +6263,10 @@ impl memchain_agent::AgentCaller for MultiToolCaller {
             }
             let verified_before = steps.verified_total();
             // 系统提示帽每路每轮 ≤4000（黑板/Skill 入帽），
+            // 首轮冻结稳定前缀、后续只仲裁动态尾部，
             // 诊断/日志事件记 system_chars 与工具总量
-            let cap_rep = cap_messages_system(&mut messages);
+            let cap_rep = cap_messages_system_stable(
+                &mut messages, &mut lane_cap_state);
             on_event("system-chars", &format!(
                 "{} system_chars={} system_cap={} tool_calls_used={}/{}",
                 kernel_label(env!("CARGO_PKG_VERSION")),
@@ -5892,12 +6276,12 @@ impl memchain_agent::AgentCaller for MultiToolCaller {
                 memchain_agent::continuation::TOOL_CALL_SOFT_CAP));
             on_event("thinking", &format!("第 {} 轮 · 模型思索中", _round + 1));
             // 每轮全量思考砍臃肿：第 1 轮全量定方向，第 3 轮起
-            // 工具跟进封顶中档（看工具结果选下一步不需要深思；
-            // 最终产出质量靠黑板事实+汇总裁决兜底）
+            // Worker 工具跟进封顶中档（看工具结果选下一步不
+            // 需要深思）；Orchestrator 纠偏/验证核对轮次少、
+            // 判错代价大，保持路由强思考不降档。
             let round_opts = ChatOptions {
-                reasoning_effort: if _round >= 2 {
-                    cap_effort(opts.reasoning_effort)
-                } else { opts.reasoning_effort },
+                reasoning_effort: memchain_agent::followup_effort(
+                    route, _round, opts.reasoning_effort),
                 ..opts.clone()
             };
             on_event("profile-model", "1");
@@ -5945,6 +6329,7 @@ impl memchain_agent::AgentCaller for MultiToolCaller {
                 if let Some(n) = u.completion_tokens {
                     on_event("token-usage", &n.to_string());
                 }
+                on_event("cache-hit", &cache_hit_text("本路", &u));
                 if let Some(n) = u.reasoning_tokens {
                     on_event("reasoning-usage", &n.to_string());
                 } else if !completion.reasoning_content.is_empty() {
@@ -6382,6 +6767,7 @@ impl memchain_agent::AgentCaller for MultiToolCaller {
             if let Some(n) = u.completion_tokens {
                 on_event("token-usage", &n.to_string());
             }
+            on_event("cache-hit", &cache_hit_text("本路", &u));
             if let Some(n) = u.reasoning_tokens {
                 on_event("reasoning-usage", &n.to_string());
             }
@@ -6787,9 +7173,13 @@ pub(crate) fn handle_multi_send(req: &Json, emit: &mut (dyn FnMut(Json) + Send))
         // 续聊快照恢复（0.7.16 P0）：短续聊句+有 sessionId
         // 才读快照（新题不污染）；无快照明示从黑板重建
         let resume_session = pick_str(req, &b, &["sessionId"]);
+        // 片段恢复入口（0.7.21）：短续聊句，或同指纹任务重发
+        // （停止/崩溃后重发同题不整轮重开）；freshStart 明示
+        // 全新开始才绕过片段恢复
+        let fresh_start = b.get("freshStart").map(truthy).unwrap_or(false);
         let resume_snap: Option<memchain_agent::ResumeSnapshot> =
             match &resume_session {
-                Some(sid) if memchain_agent::is_continuation_task(&task_raw) => {
+                Some(sid) if !fresh_start => {
                     let loaded = with_store_result(req, |store| {
                         Ok(store.kv_get(&format!("resume-snapshot:{sid}"))
                             .ok().flatten())
@@ -6807,16 +7197,43 @@ pub(crate) fn handle_multi_send(req: &Json, emit: &mut (dyn FnMut(Json) + Send))
                                 .find(|m| m.role == "user"
                                     && !memchain_agent::is_continuation_task(&m.text))
                                 .map(|m| m.text);
-                            if memchain_agent::resume_fingerprint_allowed(
-                                &snap, latest.as_deref()) {
+                            // 续聊句比会话最近实质任务；同题重发
+                            // 比本轮任务本身，任一指纹一致才继承
+                            let fp_ok = memchain_agent::resume_fingerprint_allowed(
+                                &snap, latest.as_deref())
+                                || memchain_agent::resume_fingerprint_allowed(
+                                    &snap, Some(&task_raw));
+                            if fp_ok {
+                                // continuation token 裁决：旧 token
+                                // 只前进到最新片段；未来/畸形明示
+                                // 并仍用最新片段，禁整轮重开兜底
+                                let presented = pick_str(req, &b,
+                                    &["continuationToken", "resumeToken"]);
+                                if !memchain_agent::resume_token_allowed(
+                                    &snap, presented.as_deref()) {
+                                    emit(Json::Obj(vec![("event".into(), s("progress")),
+                                        ("kind".into(), s("resume-checkpoint")),
+                                        ("phase".into(), s("续聊快照")),
+                                        ("kernelName".into(), s(KERNEL_NAME)),
+                                        ("coreVersion".into(), s(env!("CARGO_PKG_VERSION"))),
+                                        ("segmentSeq".into(), Json::Num(snap.segment_seq.to_string())),
+                                        ("continuationToken".into(), s(snap.continuation_token.clone())),
+                                        ("text".into(), s(format!(
+                                            "continuation token 与最新片段#{}不一致（疑似快照丢失/串会话），不回退不整轮重开，从最新片段恢复",
+                                            snap.segment_seq)))]));
+                                }
                                 Some(snap)
-                            } else {
+                            } else if memchain_agent::is_continuation_task(&task_raw) {
                                 emit(Json::Obj(vec![("event".into(), s("progress")),
                                     ("kind".into(), s("resume-snapshot")),
                                     ("phase".into(), s("续聊快照")),
                                     ("kernelName".into(), s(KERNEL_NAME)),
                                     ("coreVersion".into(), s(env!("CARGO_PKG_VERSION"))),
                                     ("text".into(), s("续聊快照：任务指纹与当前会话不一致（疑似串题/旧快照无指纹），拒绝继承上轮已证事实与死路账本，本轮从黑板重建"))]));
+                                None
+                            } else {
+                                // 新任务（非续聊句、指纹不同）：不继承
+                                // 旧片段，本轮片段链从新题重新起算
                                 None
                             }
                         }
@@ -6831,7 +7248,7 @@ pub(crate) fn handle_multi_send(req: &Json, emit: &mut (dyn FnMut(Json) + Send))
                 ("phase".into(), s("续聊快照")),
                 ("kernelName".into(), s(KERNEL_NAME)),
                 ("coreVersion".into(), s(env!("CARGO_PKG_VERSION"))),
-                ("text".into(), s("续聊快照：无上轮落盘快照（首轮或旧版本），本轮结束即落盘，下一轮续聊直接恢复"))]));
+                ("text".into(), s("续聊快照：无上轮片段检查点（首轮或旧版本），本轮每段落盘，停止/崩溃后说继续直接从最新片段恢复"))]));
         }
         let mut tool_caller = MultiToolCaller::new(configs, sandbox, perm, effort)
             .with_vision(VisionCtx {
@@ -6881,6 +7298,13 @@ pub(crate) fn handle_multi_send(req: &Json, emit: &mut (dyn FnMut(Json) + Send))
         let last_board: std::sync::Mutex<Option<memchain_agent::Blackboard>> =
             std::sync::Mutex::new(None);
         let agg_tokens_max: std::sync::Mutex<u64> = std::sync::Mutex::new(0);
+        // 片段级检查点状态（0.7.21）：上一已落片段 + 签名，
+        // 黑板实质变化即同步落盘一段（goal/已证/死路/活意图/
+        // 唯一下一步），停止/取消/崩溃不丢整轮进度
+        let seg_state: std::sync::Mutex<Option<memchain_agent::ResumeSnapshot>> =
+            std::sync::Mutex::new(resume_snap.clone());
+        let seg_sig: std::sync::Mutex<String> =
+            std::sync::Mutex::new(String::new());
         // 执行期知识 feed：黑板 pivot/新 FACT 时增量重检，
         // 验真过滤后经 inbox 送达在途路下一轮（不再只发事件）；
         // 全程至多 3 轮、每轮至多 2 条，防灌水。
@@ -6915,7 +7339,7 @@ pub(crate) fn handle_multi_send(req: &Json, emit: &mut (dyn FnMut(Json) + Send))
                         delta.reason, report.titles.join("、")))
                 }))
             } else { None };
-        let run_result = memchain_agent::execute_multi_with_events_budget_feed_resume(
+        let run_result = memchain_agent::execute_multi_with_events_budget_feed_resume_effort(
             &caller,
             &slots,
             &mode,
@@ -6950,17 +7374,83 @@ pub(crate) fn handle_multi_send(req: &Json, emit: &mut (dyn FnMut(Json) + Send))
                             Json::Num(ev.reasoning_tokens.to_string())),
                         ("toolMs".into(), Json::Num(ev.tool_ms.to_string())),
                         ("modelMs".into(), Json::Num(ev.model_ms.to_string())),
+                        // 思考路由上屏（0.7.21 lane-rate 帧）：
+                        // 角色/等级/角色累计/规划账与占比
+                        ("role".into(), s(ev.role.clone())),
+                        ("effort".into(), s(ev.effort.clone())),
+                        ("roleTokens".into(),
+                            Json::Num(ev.role_tokens.to_string())),
+                        ("planningTokens".into(),
+                            Json::Num(ev.planning_tokens.to_string())),
+                        ("planningSharePct".into(),
+                            Json::Num(format!("{:.2}",
+                                ev.planning_share_pct))),
+                        ("inputTokens".into(),
+                            Json::Num(ev.input_tokens.to_string())),
                     ]));
                     // 中途重检已改走 knowledge_feed 真送达在途路，
                     // 此处只留末帧黑板供收尾蒸馏
+                    if ev.agg_tokens > 0 {
+                        if let Ok(mut m) = agg_tokens_max.lock() {
+                            *m = (*m).max(ev.agg_tokens);
+                        }
+                    }
                     if let Some(board) = &ev.board {
                         if let Ok(mut slot) = last_board.lock() {
                             *slot = Some(board.clone());
                         }
-                    }
-                    if ev.agg_tokens > 0 {
-                        if let Ok(mut m) = agg_tokens_max.lock() {
-                            *m = (*m).max(ev.agg_tokens);
+                        // 每段落盘（0.7.21）：签名含已证/死路/活
+                        // 意图/下一步/已试账本量，认领心跳不刷段；
+                        // 同步 kv upsert，进程崩了最新片段已在盘上
+                        if let Some(sid) = &resume_session {
+                            let tried_now = caller.inner().tried.lock()
+                                .unwrap_or_else(|e| e.into_inner()).clone();
+                            let sig = format!("{}|{}|{}",
+                                memchain_agent::board_segment_signature(board),
+                                tried_now.entries.len(), tried_now.blocked);
+                            let changed = {
+                                let mut last = seg_sig.lock()
+                                    .unwrap_or_else(|e| e.into_inner());
+                                if *last == sig { false }
+                                else { *last = sig; true }
+                            };
+                            if changed {
+                                let prev = seg_state.lock()
+                                    .unwrap_or_else(|e| e.into_inner()).clone();
+                                let budget = *agg_tokens_max.lock()
+                                    .unwrap_or_else(|e| e.into_inner());
+                                let snap = memchain_agent::ResumeSnapshot::checkpoint_from_board(
+                                    board, "", budget, tried_now,
+                                    prev.as_ref(), "segment");
+                                let saved = with_store_result(req, |store| {
+                                    store.kv_set(
+                                        &format!("resume-snapshot:{sid}"),
+                                        &snap.to_store())
+                                        .map_err(|e| http_err(500, e.to_string()))
+                                }).is_ok();
+                                if saved {
+                                    *seg_state.lock()
+                                        .unwrap_or_else(|e| e.into_inner()) =
+                                        Some(snap.clone());
+                                }
+                                f(Json::Obj(vec![
+                                    ("event".into(), s("progress")),
+                                    ("kind".into(), s("resume-checkpoint")),
+                                    ("phase".into(), s("续聊快照")),
+                                    ("kernelName".into(), s(KERNEL_NAME)),
+                                    ("coreVersion".into(), s(env!("CARGO_PKG_VERSION"))),
+                                    ("segmentSeq".into(), Json::Num(snap.segment_seq.to_string())),
+                                    ("continuationToken".into(), s(snap.continuation_token.clone())),
+                                    ("text".into(), s(format!(
+                                        "片段检查点#{}已{}：goal={}；唯一下一步={}；已证 {} 死路 {} 活意图 {}；停止/取消/崩溃后从本片段恢复，禁整轮重开",
+                                        snap.segment_seq,
+                                        if saved { "落盘" } else { "落盘失败" },
+                                        snap.goal, snap.next_action,
+                                        snap.proven_facts.len(),
+                                        snap.dead_routes.len(),
+                                        snap.live_intents.len()))),
+                                ]));
+                            }
                         }
                     }
                 }
@@ -6968,6 +7458,7 @@ pub(crate) fn handle_multi_send(req: &Json, emit: &mut (dyn FnMut(Json) + Send))
             token_budget,
             knowledge_feed,
             resume_snap.clone(),
+            effort,
         );
         // [0.7.5-B M2] 死路落库：淘汰意图/证实死路蒸馏进待确认
         // 队列入记错本（带条件/证据/置信/过期，高置信全局避开
@@ -7023,6 +7514,8 @@ pub(crate) fn handle_multi_send(req: &Json, emit: &mut (dyn FnMut(Json) + Send))
         // 停止落快照（0.7.16 P0）：成功/失败/崩溃路径都落，
         // 汇总先落盘再交付——交付崩了续聊续发 last_summary，
         // 不整轮重跑。goal 非 null、活意图≤6、唯一下一步。
+        // 终局段在片段链上续号（成功 round-end / 停止取消
+        // 失败 stop-or-error），不重置序号与本地 token 预算
         if let Some(sid) = &resume_session {
             let board = last_board.lock()
                 .unwrap_or_else(|e| e.into_inner()).clone();
@@ -7035,8 +7528,12 @@ pub(crate) fn handle_multi_send(req: &Json, emit: &mut (dyn FnMut(Json) + Send))
                     .unwrap_or_else(|e| e.into_inner()).clone();
                 let budget = *agg_tokens_max.lock()
                     .unwrap_or_else(|e| e.into_inner());
-                let snap = memchain_agent::ResumeSnapshot::from_board(
-                    &board, &summary, budget, tried);
+                let prev = seg_state.lock()
+                    .unwrap_or_else(|e| e.into_inner()).clone();
+                let snap = memchain_agent::ResumeSnapshot::checkpoint_from_board(
+                    &board, &summary, budget, tried, prev.as_ref(),
+                    if run_result.is_ok() { "round-end" }
+                    else { "stop-or-error" });
                 let saved = with_store_result(req, |store| {
                     store.kv_set(&format!("resume-snapshot:{sid}"),
                         &snap.to_store()).map_err(|e| http_err(500, e.to_string()))
@@ -7048,8 +7545,11 @@ pub(crate) fn handle_multi_send(req: &Json, emit: &mut (dyn FnMut(Json) + Send))
                         ("phase".into(), s("续聊快照")),
                         ("kernelName".into(), s(KERNEL_NAME)),
                         ("coreVersion".into(), s(env!("CARGO_PKG_VERSION"))),
+                        ("segmentSeq".into(), Json::Num(snap.segment_seq.to_string())),
+                        ("continuationToken".into(), s(snap.continuation_token.clone())),
                         ("text".into(), s(format!(
-                            "续聊快照{}：goal={}；唯一下一步={}；已证 {} 死路 {} 活意图 {} 已试 {} 条（拦截 {} 次）STEP已对证 {:?}；停止后说继续直接恢复，不重新清点",
+                            "续聊快照片段#{}（{}）{}：goal={}；唯一下一步={}；已证 {} 死路 {} 活意图 {} 已试 {} 条（拦截 {} 次）STEP已对证 {:?}；停止后说继续从最新片段恢复，禁整轮重开/重新清点",
+                            snap.segment_seq, snap.segment_reason,
                             if saved { "已落盘" } else { "落盘失败" },
                             snap.goal, snap.next_action,
                             snap.proven_facts.len(), snap.dead_routes.len(),
@@ -10879,6 +11379,86 @@ mod tests {
         inject_pivot(&mut msgs, "【死循环·强制换假设】第2次".into());
         assert_eq!(msgs.len(), 2);
         assert!(msgs[1].content.contains("第2次"));
+    }
+
+    #[test]
+    fn pack_version_monotonic_and_hash_canonical() {
+        assert_eq!(pack_version_cmp("2026.12.26.1", "2026.12.26.2"), -1);
+        assert_eq!(pack_version_cmp("2026.12.27", "2026.12.26.9"), 1);
+        assert_eq!(pack_version_cmp("1.0", "1.0.0"), 0);
+        // 规范哈希：字段序/NUL 分隔确定性，改一字即变
+        let v = Parser::parse(
+            r#"{"entries":[{"domain":"coding","title":"t","keywords":"k","body":"b","steps":"s"}]}"#)
+            .unwrap();
+        let arr = match v.get("entries") {
+            Some(Json::Arr(a)) => a.clone(), _ => panic!("entries") };
+        let h1 = pack_entries_sha256(&arr);
+        assert_eq!(h1.len(), 64);
+        assert_eq!(h1, pack_entries_sha256(&arr));
+        let v2 = Parser::parse(
+            r#"{"entries":[{"domain":"coding","title":"t2","keywords":"k","body":"b","steps":"s"}]}"#)
+            .unwrap();
+        let arr2 = match v2.get("entries") {
+            Some(Json::Arr(a)) => a.clone(), _ => panic!("entries") };
+        assert_ne!(h1, pack_entries_sha256(&arr2));
+    }
+
+    #[test]
+    fn stable_system_cap_freezes_prefix_and_arbitrates_tail() {
+        // 首轮稳定块超帽-预留被截一次并冻结；后续加尾部
+        // directive 不改写冻结块，总量仍 ≤4000
+        let big = "稳".repeat(5000);
+        let mut msgs = vec![
+            ChatMessage::new("system", big),
+            ChatMessage::new("user", "题"),
+        ];
+        let mut state = SystemCapState::default();
+        let rep1 = cap_messages_system_stable(&mut msgs, &mut state);
+        assert!(rep1.system_chars <= 3200, "{}", rep1.system_chars);
+        let frozen = msgs[0].content.clone();
+        msgs.push(ChatMessage::new("assistant", "想"));
+        msgs.push(ChatMessage::new("system",
+            format!("【换思路】{}", "尾".repeat(2000))));
+        let rep2 = cap_messages_system_stable(&mut msgs, &mut state);
+        assert_eq!(msgs[0].content, frozen, "冻结块逐字不动");
+        assert!(rep2.system_chars <= 4000, "{}", rep2.system_chars);
+        // 尾部 directive 在预留内保留（不被挤没）
+        assert!(msgs.iter().any(|m| m.content.starts_with("【换思路】")
+            && m.content.chars().count() > 100));
+        // 再加一条尾部，冻结块仍不动
+        msgs.retain(|m| !m.content.starts_with("【换思路】"));
+        msgs.push(ChatMessage::new("system", "【工具预算】收敛".to_string()));
+        let rep3 = cap_messages_system_stable(&mut msgs, &mut state);
+        assert_eq!(msgs[0].content, frozen);
+        assert!(rep3.system_chars <= 4000);
+    }
+
+    #[test]
+    fn dynamic_systems_go_before_last_user_history_append_only() {
+        let mut msgs = vec![
+            ChatMessage::new("system", "稳定规格"),
+            ChatMessage::new("user", "第一问"),
+            ChatMessage::new("assistant", "第一答"),
+            ChatMessage::new("user", "第二问"),
+        ];
+        insert_systems_before_last_user(&mut msgs,
+            vec!["身份卡".to_string(), "记忆注入".to_string()]);
+        let roles: Vec<&str> =
+            msgs.iter().map(|m| m.role.as_str()).collect();
+        assert_eq!(roles,
+            ["system", "user", "assistant", "system", "system", "user"]);
+        assert_eq!(msgs[3].content, "身份卡");
+        assert_eq!(msgs[5].content, "第二问");
+    }
+
+    #[test]
+    fn cache_hit_text_reports_or_admits_unreported() {
+        let mut u = memchain_model::Usage::default();
+        assert!(cache_hit_text("本轮", &u).contains("未上报"));
+        u.prompt_tokens = Some(2000);
+        u.cached_tokens = Some(1500);
+        let t = cache_hit_text("本轮", &u);
+        assert!(t.contains("1500/2000") && t.contains("75%"), "{t}");
     }
 
     #[test]

@@ -9,6 +9,7 @@ pub mod profile;
 pub mod execute;
 pub mod failover;
 pub mod guard;
+pub mod orchestrator;
 pub mod rate;
 pub mod redteam;
 pub mod resume;
@@ -62,7 +63,12 @@ pub use solution_gate::{
     should_pivot, step_gate_from_board, step_verification_gate,
     summarize_tool_output, tournament_intents, StepGate,
 };
-pub use rate::{estimate_tokens, LaneRate, RateSnapshot, RateTracker};
+pub use rate::{estimate_tokens, LaneRate, RateSnapshot, RateTracker, RoleRate};
+pub use orchestrator::{
+    cap_at, effort_for, followup_effort, route_for_role,
+    step_down, tier_of, Admit,
+    PlanningLedger, Role, RouteDecision,
+};
 pub use vision::{
     analyze as analyze_vision, classify_model, ingest_into_board as ingest_vision_into_board,
     plan_route as plan_vision_route, profile_image, render_for_model as render_vision_for_model,
@@ -72,9 +78,9 @@ pub use vision::{
 };
 
 pub use resume::{
-    dead_family_of, is_continuation_task, normalize_args,
-    resume_fingerprint_allowed,
-    ResumeSnapshot, TriedEntry, TriedLedger,
+    board_segment_signature, continuation_token_for, dead_family_of,
+    is_continuation_task, normalize_args, resume_fingerprint_allowed,
+    resume_token_allowed, ResumeSnapshot, TriedEntry, TriedLedger,
 };
 pub use stepcheck::{
     AutoVerdict, StepLedger, StepNotice, StepStatus, MAX_FINAL_BLOCKS, STEP_PROTOCOL,
@@ -85,7 +91,7 @@ pub use continuation::{
     DISCUSS_STALL_ROUNDS,
 };
 pub use execute::{
-    execute_multi, execute_multi_with_events, execute_multi_with_events_budget, execute_multi_with_events_budget_feed, execute_multi_with_events_budget_feed_resume, execute_multi_with_progress, ProgressEvent, split_plan_parts, AgentCaller, AgentError, LANE_CANCELLED, MAX_LANES,
+    execute_multi, execute_multi_with_events, execute_multi_with_events_budget, execute_multi_with_events_budget_feed, execute_multi_with_events_budget_feed_resume, execute_multi_with_events_budget_feed_resume_effort, execute_multi_with_progress, execute_multi_with_progress_effort, ProgressEvent, split_plan_parts, AgentCaller, AgentError, LANE_CANCELLED, MAX_LANES,
     DirectoryCaller, ModelCaller, MultiOutcome, StepResult, CONVERGED_MARK, MAX_DISCUSS_ROUNDS,
     MAX_DISCUSS_TRANSCRIPT_CHARS,
 };

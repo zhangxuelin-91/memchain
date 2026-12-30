@@ -48,12 +48,13 @@ use sha2::{Digest, Sha256};
 /// 兼容旧包）。数据目录（SQLite/凭据/备份）永不在白名单内。
 /// React 构建产物走 [`FRONTEND_DIST_PREFIX`] 前缀白名单，
 /// 判定统一走 [`is_allowed_update_file`]。
-pub const ALLOWED_UPDATE_FILES: [&str; 12] = [
+pub const ALLOWED_UPDATE_FILES: [&str; 13] = [
     "frontend/index.html",
     "sidecar/server.mjs",
     "sidecar/super-board.mjs",
     "sidecar/strategy.mjs",
     "sidecar/efficiency.mjs",
+    "sidecar/prompt-cache.mjs",
     "sidecar/failover.mjs",
     "sidecar/narration.mjs",
     "sidecar/innovation.mjs",

@@ -44,13 +44,12 @@ struct Lane {
     real_tokens: u64,
     /// 已定格的估算 token（无 usage 覆盖的部分）。
     est_tokens: u64,
-    /// 本次调用内 provisional 估算（等 usage 覆盖或下轮定格）。
+    /// 本路全部在途调用的 provisional 估算合计（每调用
+    /// 独立分账见 CallMeter，同 lane 并发不串账）。
     provisional_est: u64,
-    /// 本次调用开始时的 real_tokens 基线（usage_total 覆盖用）。
-    call_real_base: u64,
-    /// 本次调用是否已收到 usage 真值（收到后忽略后续估算增量，
-    /// 防真值+估算双计）。
-    call_has_usage: bool,
+    /// 输入 token 估算累计（system+user 字符估算，成本
+    /// 实测口径：预算占比明示输出、输入单列不混账）。
+    input_tokens: u64,
     done: bool,
     failed: bool,
     /// 推理 token（completion 的子集，usage 明细真值优先、
@@ -62,6 +61,11 @@ struct Lane {
     model_ms: u64,
     /// (时刻, 累计总 token) 采样，滑动窗口算速率。
     samples: Vec<(Instant, u64)>,
+    /// 本路当前调用的角色键/思考等级（0.7.21 路由上屏；
+    /// 主路纠偏与探索并发时显示最近开始的一次，计量本身
+    /// 按调用归属精确记在 role_totals，不靠这里）。
+    role: String,
+    effort: String,
 }
 
 impl Lane {
@@ -142,6 +146,28 @@ pub struct LaneRate {
     pub reasoning_tokens: u64,
     pub tool_ms: u64,
     pub model_ms: u64,
+    /// 当前调用角色键（plan/correct/verify/adjudicate/
+    /// probe/explore/discuss/single，未路由为空）。
+    pub role: String,
+    /// 当前调用思考等级（minimal..xhigh/default，未路由为空）。
+    pub effort: String,
+    /// 输入 token 估算累计（与输出 tokens 分开报）。
+    pub input_tokens: u64,
+}
+
+/// 一个角色的累计计量（0.7.21：等级按角色绑定，token
+/// 也按角色归属记账，不再只有 lane 一维）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoleRate {
+    pub role: String,
+    pub tier: String,
+    pub tokens: u64,
+    pub reasoning_tokens: u64,
+    pub calls: u64,
+    /// 输入 token 估算（成本实测：长上下文输入不隐形）。
+    pub input_tokens: u64,
+    /// 模型墙钟累计 ms（成本实测：等级路由的耗时对账）。
+    pub model_ms: u64,
 }
 
 /// 聚合快照：总 token 恒等于各路之和；聚合速率 = 各路
@@ -154,6 +180,25 @@ pub struct RateSnapshot {
     pub agg_rate_5s: f64,
     pub elapsed_secs: f64,
     pub estimated: bool,
+    /// 按角色累计（固定角色序，只列有调用的角色）。
+    pub roles: Vec<RoleRate>,
+    /// 规划四角色（plan/correct/verify/adjudicate）token 合计。
+    pub planning_tokens: u64,
+    /// 规划占总输出百分比（占比有界的上屏口径）。
+    pub planning_share_pct: f64,
+    /// 全场输入 token 估算合计 / 其中规划四角色。
+    pub total_input_tokens: u64,
+    pub planning_input_tokens: u64,
+}
+
+/// 一次调用的计量状态（call-id 分账，权重审计 P0：
+/// 同 lane 并发共用 provisional/usage 基线会串账）。
+#[derive(Debug, Clone)]
+struct CallMeter {
+    lane: String,
+    provisional: u64,
+    usage_total_seen: u64,
+    has_usage: bool,
 }
 
 #[derive(Debug)]
@@ -161,6 +206,14 @@ pub struct RateTracker {
     started: Instant,
     order: Vec<String>,
     lanes: HashMap<String, Lane>,
+    /// 角色键 → (输出 token, 推理, 调用数, 输入估算, 模型ms)。
+    /// 输出用 i64：估算先记、usage 覆盖差额可为负回冲。
+    role_totals: HashMap<String, (i64, u64, u64, u64, u64)>,
+    /// call-id → 在途调用计量（结束即移除）。
+    calls: HashMap<u64, CallMeter>,
+    next_call_id: u64,
+    /// 每 lane 最近一次 legacy begin_call 的 call-id。
+    legacy_call: HashMap<String, u64>,
 }
 
 impl Default for RateTracker {
@@ -178,6 +231,10 @@ impl RateTracker {
             started,
             order: Vec::new(),
             lanes: HashMap::new(),
+            role_totals: HashMap::new(),
+            calls: HashMap::new(),
+            next_call_id: 1,
+            legacy_call: HashMap::new(),
         }
     }
 
@@ -193,14 +250,15 @@ impl RateTracker {
                     real_tokens: 0,
                     est_tokens: 0,
                     provisional_est: 0,
-                    call_real_base: 0,
-                    call_has_usage: false,
+                    input_tokens: 0,
                     done: false,
                     failed: false,
                     reasoning_tokens: 0,
                     tool_ms: 0,
                     model_ms: 0,
                     samples: vec![(now, 0)],
+                    role: String::new(),
+                    effort: String::new(),
                 },
             );
         }
@@ -220,30 +278,149 @@ impl RateTracker {
         l.failed = false;
     }
 
-    /// 每次模型调用前划界：上轮 provisional 估算定格。
-    pub fn begin_call(&mut self, lane: &str, model: &str) {
-        self.begin_call_at(lane, model, Instant::now());
+    fn new_call(&mut self, lane: &str) -> u64 {
+        let id = self.next_call_id;
+        self.next_call_id += 1;
+        self.calls.insert(id, CallMeter {
+            lane: lane.to_string(), provisional: 0,
+            usage_total_seen: 0, has_usage: false,
+        });
+        id
     }
-    pub fn begin_call_at(&mut self, lane: &str, model: &str, now: Instant) {
+
+    /// 每次模型调用前划界（legacy 顺序口径）：本路在途
+    /// provisional 估算定格，返回 call-id。
+    pub fn begin_call(&mut self, lane: &str, model: &str) -> u64 {
+        self.begin_call_at(lane, model, Instant::now())
+    }
+    pub fn begin_call_at(&mut self, lane: &str, model: &str,
+        now: Instant) -> u64 {
+        self.settle_lane_calls(lane);
         let l = self.lane_mut(lane, model, now);
-        l.est_tokens += l.provisional_est;
-        l.provisional_est = 0;
-        l.call_real_base = l.real_tokens;
-        l.call_has_usage = false;
         l.done = false;
+        let id = self.new_call(lane);
+        self.legacy_call.insert(lane.to_string(), id);
+        id
+    }
+
+    /// 带路由划界：不结算同 lane 其他在途调用（并发不
+    /// 串账），记角色/等级上屏、角色调用数 +1，返回
+    /// call-id 供本次调用全部计量事件归属。
+    pub fn begin_call_routed(&mut self, lane: &str, model: &str,
+        role: &str, effort: &str) -> u64 {
+        let now = Instant::now();
+        let l = self.lane_mut(lane, model, now);
+        l.done = false;
+        l.role = role.to_string();
+        l.effort = effort.to_string();
+        self.role_totals.entry(role.to_string())
+            .or_insert((0, 0, 0, 0, 0)).2 += 1;
+        self.new_call(lane)
+    }
+
+    /// 结算并移除本路全部在途调用（provisional 定格）。
+    fn settle_lane_calls(&mut self, lane: &str) {
+        let ids: Vec<u64> = self.calls.iter()
+            .filter(|(_, c)| c.lane == lane)
+            .map(|(id, _)| *id).collect();
+        for id in ids {
+            if let Some(c) = self.calls.remove(&id) {
+                let now = Instant::now();
+                let l = self.lane_mut(lane, "", now);
+                l.est_tokens += c.provisional;
+                l.provisional_est =
+                    l.provisional_est.saturating_sub(c.provisional);
+            }
+        }
+    }
+
+    /// 一次调用结束：只结算本 call 的 provisional，
+    /// 同 lane 其他在途调用不受影响。
+    pub fn end_call(&mut self, call_id: u64, failed: bool) {
+        let Some(c) = self.calls.remove(&call_id) else { return };
+        let now = Instant::now();
+        let l = self.lane_mut(&c.lane, "", now);
+        l.est_tokens += c.provisional;
+        l.provisional_est =
+            l.provisional_est.saturating_sub(c.provisional);
+        l.done = true;
+        l.failed = failed;
+        let total = l.total();
+        l.samples.push((now, total));
+    }
+
+    /// legacy 计量事件归属的 call-id（无则现建）。
+    fn legacy_id(&mut self, lane: &str, model: &str) -> u64 {
+        if let Some(id) = self.legacy_call.get(lane).copied() {
+            if self.calls.contains_key(&id) { return id; }
+        }
+        let now = Instant::now();
+        self.lane_mut(lane, model, now);
+        let id = self.new_call(lane);
+        self.legacy_call.insert(lane.to_string(), id);
+        id
+    }
+
+    /// 按角色记 token 增量（可为负：usage 覆盖估算的回冲）。
+    pub fn record_role_tokens(&mut self, role: &str, delta: i64) {
+        if delta == 0 || role.is_empty() { return; }
+        self.role_totals.entry(role.to_string())
+            .or_insert((0, 0, 0, 0, 0)).0 += delta;
+    }
+
+    /// 按角色记推理 token（总 token 子集，单列不双加）。
+    pub fn record_role_reasoning(&mut self, role: &str, delta: u64) {
+        if delta == 0 || role.is_empty() { return; }
+        self.role_totals.entry(role.to_string())
+            .or_insert((0, 0, 0, 0, 0)).1 += delta;
+    }
+
+    /// 按角色记输入 token 估算 + lane 输入累计。
+    pub fn record_input(&mut self, lane: &str, role: &str, tokens: u64) {
+        if tokens == 0 { return; }
+        let now = Instant::now();
+        self.lane_mut(lane, "", now).input_tokens += tokens;
+        if !role.is_empty() {
+            self.role_totals.entry(role.to_string())
+                .or_insert((0, 0, 0, 0, 0)).3 += tokens;
+        }
+    }
+
+    /// 按角色记模型墙钟（成本实测）。
+    pub fn record_role_model_ms(&mut self, role: &str, ms: u64) {
+        if ms == 0 || role.is_empty() { return; }
+        self.role_totals.entry(role.to_string())
+            .or_insert((0, 0, 0, 0, 0)).4 += ms;
+    }
+
+    /// 某角色累计 token（钳 ≥0）。
+    pub fn role_tokens(&self, role: &str) -> u64 {
+        self.role_totals.get(role)
+            .map(|(t, _, _, _, _)| (*t).max(0) as u64).unwrap_or(0)
+    }
+
+    /// 规划四角色 token 合计（规划账对账口径）。
+    pub fn planning_tokens(&self) -> u64 {
+        ["plan", "correct", "verify", "adjudicate"].iter()
+            .map(|r| self.role_tokens(r)).sum()
     }
 
     pub fn record_est_delta(&mut self, lane: &str, model: &str, delta: u64) {
         self.record_est_delta_at(lane, model, delta, Instant::now());
     }
     pub fn record_est_delta_at(&mut self, lane: &str, model: &str, delta: u64, now: Instant) {
-        if delta == 0 {
-            return;
+        let id = self.legacy_id(lane, model);
+        self.record_est_delta_call(id, lane, model, delta, now);
+    }
+    /// call-id 版估算增量：本 call 已有 usage 真值则忽略。
+    pub fn record_est_delta_call(&mut self, call_id: u64, lane: &str,
+        model: &str, delta: u64, now: Instant) {
+        if delta == 0 { return; }
+        match self.calls.get_mut(&call_id) {
+            Some(c) if !c.has_usage => c.provisional += delta,
+            _ => return,
         }
         let l = self.lane_mut(lane, model, now);
-        if l.call_has_usage {
-            return; // 本轮已有真值，估算增量不再叠加
-        }
         l.provisional_est += delta;
         let total = l.total();
         l.samples.push((now, total));
@@ -265,12 +442,24 @@ impl RateTracker {
         self.record_usage_delta_at(lane, model, delta, Instant::now());
     }
     pub fn record_usage_delta_at(&mut self, lane: &str, model: &str, delta: u64, now: Instant) {
+        let id = self.legacy_id(lane, model);
+        self.record_usage_delta_call(id, lane, model, delta, now);
+    }
+    /// call-id 版真值增量：只覆盖本 call 的 provisional。
+    pub fn record_usage_delta_call(&mut self, call_id: u64, lane: &str,
+        model: &str, delta: u64, now: Instant) {
+        let provisional = match self.calls.get_mut(&call_id) {
+            Some(c) => {
+                let p = c.provisional;
+                c.provisional = 0;
+                c.has_usage = true;
+                p
+            }
+            None => 0,
+        };
         let l = self.lane_mut(lane, model, now);
-        // 本轮 provisional 估算被真值增量覆盖，不双计
-        l.provisional_est = 0;
+        l.provisional_est = l.provisional_est.saturating_sub(provisional);
         l.real_tokens += delta;
-        l.call_has_usage = true;
-        l.call_real_base = l.real_tokens;
         let total = l.total();
         l.samples.push((now, total));
     }
@@ -281,10 +470,28 @@ impl RateTracker {
         self.record_usage_total_at(lane, model, total, Instant::now());
     }
     pub fn record_usage_total_at(&mut self, lane: &str, model: &str, total: u64, now: Instant) {
+        let id = self.legacy_id(lane, model);
+        self.record_usage_total_call(id, lane, model, total, now);
+    }
+    /// call-id 版真值累计：按本 call 已见累计差额入账，
+    /// 同 lane 并发他路真值不被基线覆盖（旧 call_real_base
+    /// 口径并发下会把他路 token 抹掉）。
+    pub fn record_usage_total_call(&mut self, call_id: u64, lane: &str,
+        model: &str, total: u64, now: Instant) {
+        let (provisional, delta) = match self.calls.get_mut(&call_id) {
+            Some(c) => {
+                let p = c.provisional;
+                c.provisional = 0;
+                c.has_usage = true;
+                let d = total.saturating_sub(c.usage_total_seen);
+                c.usage_total_seen = total;
+                (p, d)
+            }
+            None => (0, total),
+        };
         let l = self.lane_mut(lane, model, now);
-        l.provisional_est = 0;
-        l.real_tokens = l.call_real_base + total;
-        l.call_has_usage = true;
+        l.provisional_est = l.provisional_est.saturating_sub(provisional);
+        l.real_tokens += delta;
         let t = l.total();
         l.samples.push((now, t));
     }
@@ -320,9 +527,8 @@ impl RateTracker {
         self.lane_done_at(lane, failed, Instant::now());
     }
     pub fn lane_done_at(&mut self, lane: &str, failed: bool, now: Instant) {
+        self.settle_lane_calls(lane);
         let l = self.lane_mut(lane, "", now);
-        l.est_tokens += l.provisional_est;
-        l.provisional_est = 0;
         l.done = true;
         l.failed = failed;
         let total = l.total();
@@ -350,6 +556,9 @@ impl RateTracker {
                 reasoning_tokens: l.reasoning_tokens,
                 tool_ms: l.tool_ms,
                 model_ms: l.model_ms,
+                role: l.role.clone(),
+                effort: l.effort.clone(),
+                input_tokens: l.input_tokens,
             })
             .collect();
         // 聚合真算：各路窗口增量和 ÷ 共同窗口时长。共同
@@ -365,12 +574,40 @@ impl RateTracker {
                 .sum();
             delta / span
         };
+        let total_tokens: u64 = lanes.iter().map(|l| l.tokens).sum();
+        let planning_tokens = self.planning_tokens();
+        let roles: Vec<RoleRate> = crate::orchestrator::Role::ALL.iter()
+            .filter_map(|role| {
+                let (t, reasoning, calls, input, model_ms) =
+                    self.role_totals.get(role.key())?;
+                if *calls == 0 { return None; }
+                Some(RoleRate {
+                    role: role.key().to_string(),
+                    tier: crate::orchestrator::tier_of(*role).to_string(),
+                    tokens: (*t).max(0) as u64,
+                    reasoning_tokens: *reasoning,
+                    calls: *calls,
+                    input_tokens: *input,
+                    model_ms: *model_ms,
+                })
+            })
+            .collect();
         RateSnapshot {
-            total_tokens: lanes.iter().map(|l| l.tokens).sum(),
+            total_tokens,
             agg_rate_1s: agg(Duration::from_secs(1)),
             agg_rate_5s: agg(Duration::from_secs(5)),
             elapsed_secs: now.duration_since(self.started).as_secs_f64(),
             estimated: lanes.iter().any(|l| l.estimated),
+            planning_share_pct: if total_tokens > 0 {
+                planning_tokens as f64 * 100.0 / total_tokens as f64
+            } else { 0.0 },
+            planning_tokens,
+            total_input_tokens: lanes.iter()
+                .map(|l| l.input_tokens).sum(),
+            planning_input_tokens: roles.iter()
+                .filter(|r| r.tier == "orchestrator")
+                .map(|r| r.input_tokens).sum(),
+            roles,
             lanes,
         }
     }
@@ -481,5 +718,68 @@ mod tests {
         assert_eq!(estimate_tokens(""), 0);
         assert_eq!(estimate_tokens("hello world"), 3); // 11/4 ceil
         assert_eq!(estimate_tokens("中文测试"), 3); // 4/1.6=2.5 ceil
+    }
+
+    #[test]
+    fn role_metering_and_planning_share() {
+        let mut tr = RateTracker::new();
+        // 主路规划 high、副路探针 low：等级随角色上屏，
+        // token 按角色归属，规划占比只算四规划角色
+        tr.begin_call_routed("主智能体", "m1", "plan", "high");
+        tr.record_usage_delta("主智能体", "m1", 200);
+        tr.record_role_tokens("plan", 200);
+        tr.record_role_reasoning("plan", 150);
+        tr.begin_call_routed("副智能体 1", "m2", "probe", "low");
+        tr.record_usage_delta("副智能体 1", "m2", 800);
+        tr.record_role_tokens("probe", 800);
+        // usage 覆盖估算的负回冲不把角色账打穿
+        tr.record_role_tokens("probe", -50);
+        let snap = tr.snapshot();
+        assert_eq!(snap.total_tokens, 1000);
+        assert_eq!(snap.planning_tokens, 200);
+        assert!((snap.planning_share_pct - 20.0).abs() < 1e-9);
+        let plan = snap.roles.iter().find(|r| r.role == "plan").unwrap();
+        assert_eq!((plan.tier.as_str(), plan.tokens, plan.reasoning_tokens, plan.calls),
+            ("orchestrator", 200, 150, 1));
+        let probe = snap.roles.iter().find(|r| r.role == "probe").unwrap();
+        assert_eq!((probe.tier.as_str(), probe.tokens), ("worker", 750));
+        let main = snap.lanes.iter().find(|l| l.lane == "主智能体").unwrap();
+        assert_eq!((main.role.as_str(), main.effort.as_str()), ("plan", "high"));
+        // 无调用角色不进表
+        assert!(snap.roles.iter().all(|r| r.role != "verify"));
+    }
+
+    #[test]
+    fn concurrent_same_lane_calls_do_not_cross_meter() {
+        // 权重审计 P0：同 lane 两调用并发，usage-total
+        // 基线/provisional 各记各的，不抹他路 token
+        let mut tr = RateTracker::new();
+        let a = tr.begin_call_routed("主智能体", "m", "correct", "high");
+        let b = tr.begin_call_routed("主智能体", "m", "explore", "medium");
+        let now = Instant::now();
+        tr.record_est_delta_call(a, "主智能体", "m", 120, now);
+        tr.record_est_delta_call(b, "主智能体", "m", 50, now);
+        // A 真值累计 100 覆盖自己估算 120，B 的 50 不动
+        tr.record_usage_total_call(a, "主智能体", "m", 100, now);
+        assert_eq!(tr.lane_tokens("主智能体"), 150);
+        // B 真值增量 80 覆盖自己估算 50
+        tr.record_usage_delta_call(b, "主智能体", "m", 80, now);
+        assert_eq!(tr.lane_tokens("主智能体"), 180);
+        // A 重复 usage-total 不叠加；A 已有真值后估算忽略
+        tr.record_usage_total_call(a, "主智能体", "m", 100, now);
+        tr.record_est_delta_call(a, "主智能体", "m", 999, now);
+        assert_eq!(tr.lane_tokens("主智能体"), 180);
+        tr.end_call(a, false);
+        tr.end_call(b, false);
+        assert_eq!(tr.snapshot().total_tokens, 180);
+        // 输入/耗时按角色实测
+        tr.record_input("主智能体", "correct", 1000);
+        tr.record_role_model_ms("correct", 2500);
+        let snap = tr.snapshot();
+        assert_eq!(snap.total_input_tokens, 1000);
+        assert_eq!(snap.planning_input_tokens, 1000);
+        let correct = snap.roles.iter()
+            .find(|r| r.role == "correct").unwrap();
+        assert_eq!((correct.input_tokens, correct.model_ms), (1000, 2500));
     }
 }
