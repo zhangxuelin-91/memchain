@@ -1,0 +1,60 @@
+name: sync-0.7.17
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+      - name: Sync source from zip
+        run: |
+          set -euo pipefail
+          cp update/manifest.json /tmp/old-manifest.json
+          gh release download sync-0.7.17-tmp -p 'memchain-repo-0.7.17.zip' -D /tmp --clobber
+          ls -lh /tmp/memchain-repo-0.7.17.zip
+          sha256sum /tmp/memchain-repo-0.7.17.zip
+          rm -rf /tmp/src && mkdir -p /tmp/src
+          unzip -q /tmp/memchain-repo-0.7.17.zip -d /tmp/src
+          echo "--- zip root ---"
+          ls -la /tmp/src
+          test -f /tmp/src/package.json
+          test -f /tmp/src/src-tauri/tauri.conf.json
+          test -f /tmp/src/update/manifest.json
+          grep -q '"version": "0.7.17"' /tmp/src/package.json
+          grep -q '"version": "0.7.17"' /tmp/src/update/manifest.json
+          rsync -a --delete --exclude='.git/' --exclude='.github/' /tmp/src/ ./
+          python3 - <<'PY'
+          import json
+          with open('/tmp/old-manifest.json') as f:
+              old = json.load(f)
+          with open('update/manifest.json') as f:
+              new = json.load(f)
+          print('new manifest version:', new.get('version'))
+          assert new.get('version') == '0.7.17', new.get('version')
+          new['installer'] = old.get('installer')
+          with open('update/manifest.json', 'w') as f:
+              json.dump(new, f, ensure_ascii=False, indent=2)
+              f.write('\n')
+          PY
+          rm -f .github/workflows/sync-0.7.17.yml
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git status --short
+          git commit -m "release: sync 0.7.17 source"
+          git push origin HEAD:main
+          git tag -d v0.7.17 2>/dev/null || true
+          git push origin :refs/tags/v0.7.17 2>/dev/null || true
+          git tag v0.7.17
+          git push origin v0.7.17
+          gh release delete sync-0.7.17-tmp --yes --cleanup-tag || true
