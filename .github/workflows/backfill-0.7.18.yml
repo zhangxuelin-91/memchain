@@ -1,0 +1,34 @@
+name: backfill-0.7.18
+on: workflow_dispatch
+permissions:
+  contents: write
+jobs:
+  backfill:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - name: Backfill installer manifest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euxo pipefail
+          test "$(jq -r .version update/manifest.json)" = "0.7.18"
+          test "$(jq -r .installer.version update/manifest.json)" = "0.7.17"
+          gh release view v0.7.18 --json assets > /tmp/assets.json
+          cat /tmp/assets.json
+          SIZE=$(jq -r '.assets[] | select(.name=="MemChain_0.7.18_x64-setup.exe") | .size' /tmp/assets.json)
+          test "$SIZE" -gt 34000000
+          gh release download v0.7.18 -p 'MemChain_0.7.18_x64-setup.exe.sha256' -D /tmp
+          SHA=$(awk '{print $1}' /tmp/MemChain_0.7.18_x64-setup.exe.sha256)
+          test "$SHA" = "b7ab84e6c42364121a235b4ff00ed4d7ef0d887b08130ef0077b7d0eea35dd95"
+          URL="https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.7.18/MemChain_0.7.18_x64-setup.exe"
+          jq --arg sha "$SHA" --arg url "$URL" '.installer = {version: "0.7.18", url: $url, sha256: $sha}' update/manifest.json > /tmp/manifest.json && mv /tmp/manifest.json update/manifest.json
+          rm -f .github/workflows/backfill-0.7.18.yml
+          cat update/manifest.json
+          git config user.name github-actions[bot]
+          git config user.email 41898282+github-actions[bot]@users.noreply.github.com
+          git add -A
+          git commit -m 'release: backfill 0.7.18 installer manifest'
+          git push origin main
