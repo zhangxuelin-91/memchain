@@ -55,17 +55,14 @@ jobs:
           print(json.dumps(m, ensure_ascii=False, indent=2))
           for p in ['app/package.json','src-tauri/tauri.conf.json','package.json','frontend/package.json']:
               if os.path.exists(p):
-                  t=open(p).read(); print(p, 'before', re.search(r'"version"\s*:\s*"([^"]+)"',t).group(1) if re.search(r'"version"\s*:\s*"([^"]+)"',t) else None)
-                  t2=re.sub(r'("version"\s*:\s*")[^"]+(")', r'\g<1>0.7.20\g<2>', t, count=1)
-                  open(p,'w').write(t2)
-          t=open('Cargo.toml').read(); print('Cargo.toml before', re.search(r'^version = "([^"]+)"',t,re.M).group(1))
-          open('Cargo.toml','w').write(re.sub(r'^version = "[^"]+"','version = "0.7.20"',t,count=1,flags=re.M))
+                  t=open(p).read()
+                  mm=re.search(r'"version"\s*:\s*"([^"]+)"',t)
+                  print(p, 'before', mm.group(1) if mm else None)
+                  open(p,'w').write(re.sub(r'("version"\s*:\s*")[^"]+(")', r'\g<1>0.7.20\g<2>', t, count=1))
           PY
           echo "app=$(jq -r .version app/package.json) tauri=$(jq -r .version src-tauri/tauri.conf.json)"
-          grep -m1 '^version' Cargo.toml
           test "$(jq -r .version app/package.json)" = "0.7.20"
           test "$(jq -r .version src-tauri/tauri.conf.json)" = "0.7.20"
-          grep -q '^version = "0.7.20"' Cargo.toml
           test -f .github/workflows/build-windows.yml
           rm -f .github/workflows/sync-0.7.20.yml
           git config user.name 'github-actions[bot]'
