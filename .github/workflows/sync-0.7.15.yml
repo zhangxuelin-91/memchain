@@ -1,0 +1,66 @@
+name: sync-0.7.15
+on:
+  push:
+    paths:
+      - ".github/workflows/sync-0.7.15.yml"
+permissions:
+  contents: write
+jobs:
+  sync:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Sync 0.7.15 zip to main
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          m=json.load(open('update/manifest.json',encoding='utf-8'))
+          assert m.get('version')=='0.7.14', m.get('version')
+          inst=m.get('installer') or {}
+          assert inst.get('version')=='0.7.14', inst
+          assert inst.get('sha256')=='6c92a5933b0c1e0f04a5e52f9c1e54e4cd8b3bb48f5b0e48f6a1d8e5b4c2a190f' or len(inst.get('sha256',''))==64, inst
+          json.dump(inst,open('/tmp/old-installer.json','w',encoding='utf-8'),ensure_ascii=False)
+          print('old manifest ok',m['version'],inst)
+          PY
+          rm -rf /tmp/in /tmp/unz
+          mkdir -p /tmp/in /tmp/unz
+          gh release download sync-0.7.15-tmp --pattern 'memchain-repo-0.7.15.zip' --dir /tmp/in
+          unzip -q /tmp/in/memchain-repo-0.7.15.zip -d /tmp/unz
+          test -d /tmp/unz/memchain
+          python3 - <<'PY'
+          import json
+          p=json.load(open('/tmp/unz/memchain/package.json',encoding='utf-8'))
+          assert p.get('version')=='0.7.15', p.get('version')
+          print('zip package version ok',p['version'])
+          PY
+          rsync -a --delete --exclude '.git/' --exclude '.github/' /tmp/unz/memchain/ ./
+          python3 - <<'PY'
+          import json
+          path='update/manifest.json'
+          m=json.load(open(path,encoding='utf-8'))
+          assert m.get('version')=='0.7.15', m.get('version')
+          old=json.load(open('/tmp/old-installer.json',encoding='utf-8'))
+          m['installer']=old
+          notes=str(m.get('notes') or '')
+          suffix='installer沿用0.7.14 待CI backfill。'
+          if suffix not in notes:
+              m['notes']=(notes.rstrip()+(' ' if notes.strip() else '')+suffix)
+          json.dump(m,open(path,'w',encoding='utf-8'),ensure_ascii=False,indent=2)
+          open(path,'a',encoding='utf-8').write('\n')
+          print('manifest synced',m['version'],m.get('packageUrl'),m['installer'])
+          PY
+          rm -f .github/workflows/sync-0.7.15.yml
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -A
+          git status --short
+          git commit -m 'release: sync 0.7.15 source'
+          git push origin HEAD:main
+          gh release delete sync-0.7.15-tmp --yes --cleanup-tag
