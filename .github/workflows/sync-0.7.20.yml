@@ -35,17 +35,19 @@ jobs:
             SRC=$(dirname "$(dirname "$found")")
           fi
           echo "SRC=$SRC"; ls "$SRC" | head -50
+          echo 'zip manifest:'; cat "$SRC/update/manifest.json"
           rsync -a --exclude='.git/' --exclude='.github/workflows/' --exclude='node_modules/' --exclude='target/' --exclude='dist/' "$SRC"/ ./
           python3 - <<'PY'
           import json
           m=json.load(open('update/manifest.json'))
+          print('synced manifest:', json.dumps(m, ensure_ascii=False))
           assert m['version']=='0.7.20', m['version']
-          if m.get('notes'):
-              assert m['notes'][0].startswith('0.7.20'), m['notes'][0]
+          notes=m.get('notes') or []
+          assert any(isinstance(n,str) and n.startswith('0.7.20') for n in notes), notes
           old=json.load(open('/tmp/old-installer.json'))
           m['installer']=old
           json.dump(m, open('update/manifest.json','w'), ensure_ascii=False, indent=2)
-          open('update/manifest.json','a').write('\n')
+          open('update/manifest.json','a').write(chr(10))
           print(json.dumps(m, ensure_ascii=False, indent=2))
           PY
           test "$(jq -r .version app/package.json)" = "0.7.20"
