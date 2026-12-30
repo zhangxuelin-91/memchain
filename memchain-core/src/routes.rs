@@ -89,6 +89,10 @@ fn board_json(b: &memchain_agent::Blackboard) -> Json {
     };
     Json::Obj(vec![
         ("seq".into(), Json::Num("0".into())),
+        // 黑板快照统一 BEST内核+coreVersion（诊断同源）
+        ("kernelName".into(), s(KERNEL_NAME)),
+        ("kernelVersion".into(), s(env!("CARGO_PKG_VERSION"))),
+        ("coreVersion".into(), s(env!("CARGO_PKG_VERSION"))),
         ("facts".into(), Json::Arr(b.facts.iter().map(|f| Json::Obj(vec![
             ("id".into(), Json::Num(f.id.to_string())),
             ("text".into(), s(f.text.clone())),
@@ -1169,6 +1173,10 @@ pub(crate) fn handle_app_health(req: &Json) -> Json {
             // core 二进制真版本（编译期 Cargo 版本，与 sidecar
             // VERSION 同版才算同版可证；旧 core 无此字段）
             ("coreVersion".into(), s(env!("CARGO_PKG_VERSION"))),
+            // 内核命名：BEST内核，版本取编译期 Cargo 版本
+            // 不硬编码（与 coreVersion 同显防旧版冒充）
+            ("kernelName".into(), s(KERNEL_NAME)),
+            ("kernelVersion".into(), s(env!("CARGO_PKG_VERSION"))),
             ("coreBuild".into(), s(concat!("memchain-core/",
                 env!("CARGO_PKG_VERSION")))),
             ("shellVersion".into(), s(ctx.shell_version.clone())),
@@ -3061,8 +3069,10 @@ fn chat_scope_system(
                     continue;
                 }
             };
-            // 单个 ≤6000 字、总计 ≤16000 字，防作用域把上下文撑爆
-            let budget = 6000usize.min(16000usize.saturating_sub(total));
+            // Skill 正文入系统帽（每路每轮 system ≤4000）：
+            // 单个 ≤1200 字、总计 ≤1600 字给身份/工具/指令
+            // 留位，超限截断并注明原字数，不静默吞正文
+            let budget = 1200usize.min(1600usize.saturating_sub(total));
             if budget == 0 {
                 parts.push(format!("（Skill「{name}」因作用域注入总量上限未展开正文）"));
                 continue;
@@ -3070,9 +3080,10 @@ fn chat_scope_system(
             let body: String = text.chars().take(budget).collect();
             total += body.chars().count();
             let truncated = if text.chars().count() > budget {
-                "\n…（SKILL.md 已截断）"
+                format!("\n…（SKILL.md 原 {} 字，入系统提示帽 4000 字截断至 {budget} 字；需要后段用 read_file 读 Skill 目录原文）",
+                    text.chars().count())
             } else {
-                ""
+                String::new()
             };
             parts.push(format!(
                 "【Skill：{name}】按以下说明执行：\n{body}{truncated}"
@@ -3266,11 +3277,23 @@ pub(crate) fn handle_knowledge_search(req: &Json) -> Json {
 }
 
 
+/// 内核命名：BEST内核（版本取编译期 CARGO_PKG_VERSION，
+/// 不硬编码旧版；coreVersion 同显，宿主版本不同也看得见）。
+const KERNEL_NAME: &str = "BEST内核";
+fn kernel_label(core_version: &str) -> String {
+    let core = if core_version.is_empty() {
+        env!("CARGO_PKG_VERSION")
+    } else { core_version };
+    format!("{KERNEL_NAME} {}（coreVersion={core}）",
+        env!("CARGO_PKG_VERSION"))
+}
+
 /// 身份卡（0.7.13）：宿主运行时注入真实 provider/model，
-/// 模型不再靠翻日志/数据库自证身份。短、常驻、只生成一处。
+/// 模型不再靠翻日志/数据库自证身份。短、常驻、只生成一处，
+/// 入系统提示帽（P0 优先保留）。
 fn identity_block(provider: &str, model: &str, version: &str) -> String {
-    format!("【运行时身份·宿主注入】你是忆链 MemChain（记忆的忆、链接的链，不是恋人的恋），由 BEST 制作{}；本轮实际调用模型 {provider} / {model}（宿主配置名，替补切换以此为准）。架构：TAG+RAG+SLC 分层记忆、黑板多智能体、局域网协同、第三方模型导入不内置模型，Tauri+Rust+React。问你是谁/什么模型/什么 agent/什么架构直接据此答，禁止用工具查日志数据库自证；配置名不等于厂商底层型号，追问底层如实说只能确认到配置名。",
-        if version.is_empty() { String::new() } else { format!("，版本 {version}") })
+    format!("【运行时身份·宿主注入】你是忆链 MemChain（记忆的忆、链接的链，不是恋人的恋），由 BEST 制作，运行{}；本轮实际调用模型 {provider} / {model}（宿主配置名，替补切换以此为准）。架构：TAG+RAG+SLC 分层记忆、黑板多智能体、局域网协同、第三方模型导入不内置模型，Tauri+Rust+React。问你是谁/什么模型/什么内核/什么架构直接据此答，禁止用工具查日志数据库自证；配置名不等于厂商底层型号，追问底层如实说只能确认到配置名。",
+        kernel_label(version))
 }
 /// 纯身份问窄匹配：整句只问身份才宿主直答，复合问落正常路。
 fn pure_identity_ask(text: &str) -> bool {
@@ -3278,7 +3301,7 @@ fn pure_identity_ask(text: &str) -> bool {
     t.chars().count() <= 60
         && ["你是谁", "哪个模型", "什么模型", "用的模型", "哪个智能体",
             "什么智能体", "什么agent", "什么 agent", "什么架构",
-            "谁制作", "谁做的", "什么版本", "哪个版本"]
+            "谁制作", "谁做的", "什么版本", "哪个版本", "内核"]
             .iter().any(|k| t.to_lowercase().contains(k))
         && !["帮", "写", "改", "查", "做", "生成", "分析", "解", "顺便"]
             .iter().any(|k| t.contains(k))
@@ -3290,8 +3313,8 @@ fn identity_answer(provider: &str, model: &str, version: &str) -> String {
     } else {
         format!("本轮实际模型是 {provider} / {model}")
     };
-    format!("我是忆链 MemChain（记忆的忆、链接的链），由 BEST 制作{}。{model_part}。架构是 TAG+RAG+SLC 分层记忆 + 黑板多智能体 + 局域网协同，第三方模型导入、不内置模型，Tauri+Rust+React。",
-        if version.is_empty() { String::new() } else { format!("，版本 {version}") })
+    format!("我是忆链 MemChain（记忆的忆、链接的链），由 BEST 制作，运行{}。{model_part}。架构是 TAG+RAG+SLC 分层记忆 + 黑板多智能体 + 局域网协同，第三方模型导入、不内置模型，Tauri+Rust+React。",
+        kernel_label(version))
 }
 
 pub(crate) fn handle_chat_send(req: &Json, emit: &mut (dyn FnMut(Json) + Send)) -> Json {
@@ -3718,6 +3741,7 @@ pub(crate) fn handle_chat_send(req: &Json, emit: &mut (dyn FnMut(Json) + Send)) 
     // 电脑。执行经 Sandbox 按权限档把关。提供商不支持
     // function calling 时首轮报错且未执行任何工具，回退普通
     // 流式（不假装工具可用，系统提示会明示）。
+    let mut tool_budget_gap: Option<String> = None;
     {
         let mut registry: Option<memchain_skills::McpToolRegistry> = None;
         if let Some(eff) = &effective_scope {
@@ -3759,8 +3783,9 @@ pub(crate) fn handle_chat_send(req: &Json, emit: &mut (dyn FnMut(Json) + Send)) 
                 last.content = expand_document_attachments(sb, &last.content);
             }
             messages.insert(0, ChatMessage::new("system", format!(
-                "【本机工具·通用电脑操作】你运行在用户电脑上，是真 agent：不只解 CTF，普通对话同样可用 list_dir/read_file/write_file/run_command/http_request/env_check/env_install/extract_archive/read_image/recon_file 控制电脑文件、整理/批量处理文件、跑脚本、查系统状态、部署软件与环境（缺什么部署什么：有 WSL 用 WSL、没有走本机 winget/pip，不必强装 WSL）、搭建项目并验证跑通。用户让你搞电脑上的事就直接动手做完给结果，不要只给教程、不要声称做不了。关键步骤系统会实时显示给用户（在做什么/为什么/结果），你也要在正文简述计划与结论。危险/不可逆操作（删文件、改系统配置、格式化、关机等）先在对话里说明影响并等用户确认再执行，权限档不够会被系统拦截。【CTF 工作流（仅解题时）】附件/二进制先 recon_file 内置画像再深挖；图片用 read_image；先 recon 摸清目标/附件，再分类 web/crypto/pwn/reverse/forensics/misc，写脚本验证假设，证据优先、绝不编造 flag，拿到后按题目 flag 格式校验并给出复现步骤。先 env_check 看工具清单，优先用专用工具（Web:nmap/ffuf/sqlmap，二进制:file/checksec/strings/readelf/gdb/pwntools，逆向:ghidra/r2/jadx/apktool，取证:binwalk/exiftool/tshark/foremost，密码:hashcat/john）不要手搓解析器/扫描器；工具缺失不要停下来问用户：env_install 直接自动部署（有 WSL 装进 WSL apt/pip、无 WSL 走 winget/本机 pip，缺什么部署什么），run_command shell=auto 自动路由 WSL/本机且缺工具自动部署后重试；部署失败明说替代才脚本兜底，不假装可用。只打比赛/授权目标，不要声称读不了本机文件。工作区：{}；当前权限档：{}（view 仅可查看、workspace 限工作区内修改、full 完全权限），越界会被拒绝并回错误，按错误调整或请用户切权限档。用户上传的附件：【附件：】块内已含正文；【图片附件：…· 路径】的路径可用 read_file/list_dir 核对；【附件：…· attachments/路径】是任意文件附件（zip 等），已落工作区，压缩包先 extract_archive 解压再读，docx/xlsx/pptx/pdf 附件正文已自动抽取进上下文（【文档正文抽取】块），需要后段用 read_file 读附件路径抽全文，普通文件用 read_file/run_command 处理，不要声称读不了附件。需要文件内容时先调用工具再回答。系统有死循环检测：同工具同参数累计3次、同文件同内容重写、近似内容无验证连写、连续多轮零关键点都会被执行前拦截并强制换假设，主动换路不要撞墙。{}",
+                "【本机工具·通用电脑操作】你运行在用户电脑上，是真 agent：不只解 CTF，普通对话同样可用 list_dir/read_file/write_file/run_command/http_request/env_check/env_install/extract_archive/read_image/recon_file 控制电脑文件、整理/批量处理文件、跑脚本、查系统状态、部署软件与环境（缺什么部署什么：有 WSL 用 WSL、没有走本机 winget/pip，不必强装 WSL）、搭建项目并验证跑通。用户让你搞电脑上的事就直接动手做完给结果，不要只给教程、不要声称做不了。关键步骤系统会实时显示给用户（在做什么/为什么/结果），你也要在正文简述计划与结论。危险/不可逆操作（删文件、改系统配置、格式化、关机等）先在对话里说明影响并等用户确认再执行，权限档不够会被系统拦截。【CTF 工作流（仅解题时）】附件/二进制先 recon_file 内置画像再深挖；图片用 read_image；先 recon 摸清目标/附件，再分类 web/crypto/pwn/reverse/forensics/misc，写脚本验证假设，证据优先、绝不编造 flag，拿到后按题目 flag 格式校验并给出复现步骤。先 env_check 看工具清单，优先用专用工具（Web:nmap/ffuf/sqlmap，二进制:file/checksec/strings/readelf/gdb/pwntools，逆向:ghidra/r2/jadx/apktool，取证:binwalk/exiftool/tshark/foremost，密码:hashcat/john）不要手搓解析器/扫描器；工具缺失不要停下来问用户：env_install 直接自动部署（有 WSL 装进 WSL apt/pip、无 WSL 走 winget/本机 pip，缺什么部署什么），run_command shell=auto 自动路由 WSL/本机且缺工具自动部署后重试；部署失败明说替代才脚本兜底，不假装可用。只打比赛/授权目标，不要声称读不了本机文件。工作区：{}；当前权限档：{}（view 仅可查看、workspace 限工作区内修改、full 完全权限），越界会被拒绝并回错误，按错误调整或请用户切权限档。用户上传的附件：【附件：】块内已含正文；【图片附件：…· 路径】的路径可用 read_file/list_dir 核对；【附件：…· attachments/路径】是任意文件附件（zip 等），已落工作区，压缩包先 extract_archive 解压再读，docx/xlsx/pptx/pdf 附件正文已自动抽取进上下文（【文档正文抽取】块），需要后段用 read_file 读附件路径抽全文，普通文件用 read_file/run_command 处理，不要声称读不了附件。需要文件内容时先调用工具再回答。系统有死循环检测：同工具同参数累计3次、同文件同内容重写、近似内容无验证连写、连续多轮零关键点都会被执行前拦截并强制换假设，主动换路不要撞墙。{}{}",
                 strip_verbatim_str(&ctx.workspace), chat_perm_mode,
+                memchain_agent::continuation::BATCH_PROBE_DIRECTIVE,
                 if step_active { memchain_agent::STEP_PROTOCOL } else { "" })));
             let mut tools = builtin_tools();
             if let Some(r) = &registry {
@@ -3806,14 +3831,36 @@ pub(crate) fn handle_chat_send(req: &Json, emit: &mut (dyn FnMut(Json) + Send)) 
             let mut result_hashes: HashSet<u64> = HashSet::new();
             let mut verified_any = false;
             let mut unfinished_rounds = 0usize;
+            // 单任务工具总量有界（软上限 240）+ 同内容写账本
+            // （接已试账本同层跨轮记账，首写路径为准）
+            let tool_budget = std::sync::atomic::AtomicUsize::new(0);
+            let mut budget_warned = false;
+            let mut write_ledger =
+                memchain_agent::continuation::WriteContentLedger::new();
             let mut _round = 0usize;
             'tool_loop: loop {
+                // 系统提示帽：每轮调用前仲裁 ≤4000 字
+                // （Skill 入帽），诊断事件记 system_chars
+                let cap_rep = cap_messages_system(&mut messages);
                 // 0.4.95 详细流程：每轮先发进度事件，前端实时
                 // 显示思索秒数+第几轮，不再等整轮结束才蹦字
                 emit(Json::Obj(vec![
                     ("ok".into(), Json::Bool(true)),
                     ("event".into(), s("progress")),
                     ("phase".into(), s("thinking")),
+                    ("system_chars".into(),
+                        Json::Num(cap_rep.system_chars.to_string())),
+                    ("system_cap".into(), Json::Num(
+                        memchain_agent::continuation::SYSTEM_PROMPT_CAP_CHARS
+                            .to_string())),
+                    ("tool_calls_used".into(), Json::Num(tool_budget
+                        .load(std::sync::atomic::Ordering::SeqCst)
+                        .to_string())),
+                    ("tool_call_cap".into(), Json::Num(
+                        memchain_agent::continuation::TOOL_CALL_SOFT_CAP
+                            .to_string())),
+                    ("kernelName".into(), s(KERNEL_NAME)),
+                    ("coreVersion".into(), s(env!("CARGO_PKG_VERSION"))),
                     ("round".into(), Json::Num((_round + 1).to_string())),
                     ("text".into(), s(if continuation.extensions() > 0 {
                         format!("第 {} 轮 · 自适应续跑第 {} 段 · 模型思索中",
@@ -3870,7 +3917,7 @@ pub(crate) fn handle_chat_send(req: &Json, emit: &mut (dyn FnMut(Json) + Send)) 
                     // 未突破永不终局（单聊）：已真跑工具、未真
                     // 验证、模型自报未完成就拦回按恢复阶梯
                     // 续跑，不许把阶段报告当最终回答交付。
-                    // 停止只认用户断流/真验证/预算（本环无预算）。
+                    // 停止只认用户断流/真验证/工具预算触顶（240 明示缺口）。
                     if executed_any && !verified_any
                         && memchain_agent::self_report_unfinished(&completion.text) {
                         unfinished_rounds += 1;
@@ -3965,9 +4012,12 @@ pub(crate) fn handle_chat_send(req: &Json, emit: &mut (dyn FnMut(Json) + Send)) 
                     candidates: vision_candidates.clone() };
                 let mut results: Vec<Option<(String, bool)>> =
                     calls.iter().map(|_| None).collect();
-                // 死循环执行前拦截：逐个记账（同批重复也累计），
-                // 被拦不执行、拦截指令作工具结果回注换路
+                // 执行前拦截逐个记账（同批重复也累计），被拦
+                // 不执行、拦截指令作工具结果回注换路；顺序：
+                // 已试账本→死循环→同内容写账本→只读去重→
+                // 工具预算认领（只计真执行，触顶明示缺口）
                 let mut blocked_idx: HashSet<usize> = HashSet::new();
+                let mut pending_writes: HashMap<u64, String> = HashMap::new();
                 for (i, call) in calls.iter().enumerate() {
                     if let Some(block) = tried.check(&call.name, &call.arguments) {
                         results[i] = Some((block, true));
@@ -3977,6 +4027,21 @@ pub(crate) fn handle_chat_send(req: &Json, emit: &mut (dyn FnMut(Json) + Send)) 
                     if let Some(block) = guard.check_call(&call.name, &call.arguments) {
                         results[i] = Some((block.message, true));
                         blocked_idx.insert(i);
+                        continue;
+                    }
+                    if let Some((path, content)) =
+                        write_args_of(&call.name, &call.arguments) {
+                        if let Some(block) = write_ledger.check(
+                            &path, &content, &pending_writes) {
+                            results[i] = Some((block, true));
+                            blocked_idx.insert(i);
+                            continue;
+                        }
+                        if content.chars().count() >= 80 {
+                            pending_writes.entry(
+                                memchain_agent::continuation::content_hash(&content))
+                                .or_insert(path);
+                        }
                     }
                 }
                 // 只读工具跨轮去重：缓存命中不执行（并行批也跳过）
@@ -3989,27 +4054,84 @@ pub(crate) fn handle_chat_send(req: &Json, emit: &mut (dyn FnMut(Json) + Send)) 
                         not_executed.insert(i);
                     }
                 }
-                let builtin_idx: Vec<usize> = calls.iter().enumerate()
-                    .filter(|(i, c)| results[*i].is_none() && is_builtin_tool(&c.name))
-                    .map(|(i, _)| i).collect();
-                if builtin_idx.len() > 1 {
-                    let done: Vec<(usize, (String, bool))> =
-                        std::thread::scope(|scope| {
-                            let handles: Vec<_> = builtin_idx.iter().map(|&i| {
-                                let call = &calls[i];
-                                let vision = &vision;
-                                scope.spawn(move || (i,
-                                    execute_builtin_tool_v(sb, &call.name,
-                                        &call.arguments, Some(vision))))
-                            }).collect();
-                            handles.into_iter()
-                                .map(|h| h.join().unwrap_or_else(|_|
-                                    (usize::MAX,
-                                     ("工具执行线程异常退出".to_string(), true))))
-                                .filter(|(i, _)| *i != usize::MAX)
-                                .collect()
-                        });
-                    for (i, r) in done { results[i] = Some(r); }
+                // 工具预算认领（单任务总量有界）：超额调用
+                // 不执行，缺口消息回注，轮末停环进汇总
+                for (i, call) in calls.iter().enumerate() {
+                    if results[i].is_some() { continue; }
+                    if claim_tool_budget(&tool_budget).is_none() {
+                        let used = tool_budget
+                            .load(std::sync::atomic::Ordering::SeqCst);
+                        results[i] = Some((format!(
+                            "{}（工具 {} 未执行）",
+                            memchain_agent::continuation::tool_budget_gap_directive(used),
+                            call.name), true));
+                        not_executed.insert(i);
+                    }
+                }
+                // 只读真并行、写/命令/MCP 串行保序：按原序
+                // 分段，连续只读段同批并行，段间严格保序
+                // （write 后 read 同批能读到新内容）
+                {
+                    let mut i = 0usize;
+                    while i < calls.len() {
+                        if results[i].is_some() { i += 1; continue; }
+                        let readonly = is_builtin_tool(&calls[i].name)
+                            && memchain_agent::continuation::is_readonly_tool(
+                                &calls[i].name, &calls[i].arguments);
+                        if !readonly {
+                            // 写/命令/MCP 当场串行执行保序：
+                            // 后续只读段必须看到它的副作用，
+                            // 不能等结果回注循环才跑
+                            let call = &calls[i];
+                            results[i] = Some(if is_builtin_tool(&call.name) {
+                                execute_builtin_tool_v(sb, &call.name,
+                                    &call.arguments, Some(&vision))
+                            } else {
+                                match registry.as_mut() {
+                                    Some(r) => { let o = r.execute(
+                                        &call.name, &call.arguments);
+                                        (o.text, o.is_error) }
+                                    None => (format!(
+                                        "工具「{}」不在本轮工具列表内，未执行",
+                                        call.name), true),
+                                }
+                            });
+                            i += 1;
+                            continue;
+                        }
+                        let mut seg: Vec<usize> = Vec::new();
+                        while i < calls.len() && results[i].is_none()
+                            && is_builtin_tool(&calls[i].name)
+                            && memchain_agent::continuation::is_readonly_tool(
+                                &calls[i].name, &calls[i].arguments) {
+                            seg.push(i);
+                            i += 1;
+                        }
+                        if seg.len() == 1 {
+                            let j = seg[0];
+                            results[j] = Some(execute_builtin_tool_v(
+                                sb, &calls[j].name, &calls[j].arguments,
+                                Some(&vision)));
+                        } else if seg.len() > 1 {
+                            let done: Vec<(usize, (String, bool))> =
+                                std::thread::scope(|scope| {
+                                    let handles: Vec<_> = seg.iter().map(|&j| {
+                                        let call = &calls[j];
+                                        let vision = &vision;
+                                        scope.spawn(move || (j,
+                                            execute_builtin_tool_v(sb, &call.name,
+                                                &call.arguments, Some(vision))))
+                                    }).collect();
+                                    handles.into_iter()
+                                        .map(|h| h.join().unwrap_or_else(|_|
+                                            (usize::MAX,
+                                             ("工具执行线程异常退出".to_string(), true))))
+                                        .filter(|(j, _)| *j != usize::MAX)
+                                        .collect()
+                                });
+                            for (j, r) in done { results[j] = Some(r); }
+                        }
+                    }
                 }
                 let mut round_new_results = 0usize;
                 let mut round_successes = 0usize;
@@ -4054,6 +4176,8 @@ pub(crate) fn handle_chat_send(req: &Json, emit: &mut (dyn FnMut(Json) + Send)) 
                             memchain_agent::tool_event_verified_args(&call.name, &call.arguments, &text))),
                         ("outputHash".into(), s(
                             memchain_agent::tool_output_hash(&text))),
+                        ("kernelName".into(), s(KERNEL_NAME)),
+                        ("coreVersion".into(), s(env!("CARGO_PKG_VERSION"))),
                         ("round".into(), Json::Num((_round + 1).to_string())),
                     ]));
                     let executed = !not_executed.contains(&i);
@@ -4069,6 +4193,12 @@ pub(crate) fn handle_chat_send(req: &Json, emit: &mut (dyn FnMut(Json) + Send)) 
                         }
                         guard.record_result(&call.name, &call.arguments, &text, is_error);
                         tried.record(&call.name, &call.arguments, &text, is_error);
+                        if !is_error {
+                            if let Some((path, content)) =
+                                write_args_of(&call.name, &call.arguments) {
+                                write_ledger.record(&path, &content);
+                            }
+                        }
                         // 工具实际挂当前步自动比对预期 vs 实际，
                         // 对不上当场定位卡步换探针
                         step_notices.extend(steps
@@ -4158,6 +4288,45 @@ pub(crate) fn handle_chat_send(req: &Json, emit: &mut (dyn FnMut(Json) + Send)) 
                     }
                     None => {}
                 }
+                // 工具总量有界：80% 收敛提示一次；触顶停环
+                // 明示缺口进无工具汇总（不假终局、不判无解，
+                // 未突破阶梯已在预算内轮换）
+                {
+                    use memchain_agent::continuation::{
+                        tool_budget_state, ToolBudgetState};
+                    let used = tool_budget
+                        .load(std::sync::atomic::Ordering::SeqCst);
+                    match tool_budget_state(used) {
+                        ToolBudgetState::Exhausted => {
+                            let gap = memchain_agent::continuation::
+                                tool_budget_gap_directive(used);
+                            emit(Json::Obj(vec![
+                                ("ok".into(), Json::Bool(true)),
+                                ("event".into(), s("progress")),
+                                ("phase".into(), s("tool-budget-gap")),
+                                ("system_chars".into(), Json::Num(
+                                    cap_rep.system_chars.to_string())),
+                                ("tool_calls_used".into(),
+                                    Json::Num(used.to_string())),
+                                ("kernelName".into(), s(KERNEL_NAME)),
+                                ("coreVersion".into(),
+                                    s(env!("CARGO_PKG_VERSION"))),
+                                ("text".into(), s(gap.clone())),
+                            ]));
+                            tool_budget_gap = Some(gap);
+                            break;
+                        }
+                        ToolBudgetState::Warn if !budget_warned => {
+                            budget_warned = true;
+                            messages.retain(|m| !m.content
+                                .starts_with("【工具预算】"));
+                            messages.push(ChatMessage::new("system",
+                                memchain_agent::continuation::
+                                    tool_budget_warn_directive(used)));
+                        }
+                        _ => {}
+                    }
+                }
             }
             if fallback_stream {
                 messages.insert(0, ChatMessage::new("system",
@@ -4165,6 +4334,22 @@ pub(crate) fn handle_chat_send(req: &Json, emit: &mut (dyn FnMut(Json) + Send)) 
             }
         }
     }
+    if let Some(gap) = &tool_budget_gap {
+        messages.push(ChatMessage::new("system", gap.clone()));
+    }
+    // 无工具汇总/回退流式同样入系统帽，诊断记 system_chars
+    let cap_rep = cap_messages_system(&mut messages);
+    emit(Json::Obj(vec![
+        ("ok".into(), Json::Bool(true)),
+        ("event".into(), s("progress")),
+        ("phase".into(), s("thinking")),
+        ("system_chars".into(), Json::Num(cap_rep.system_chars.to_string())),
+        ("system_cap".into(), Json::Num(
+            memchain_agent::continuation::SYSTEM_PROMPT_CAP_CHARS.to_string())),
+        ("kernelName".into(), s(KERNEL_NAME)),
+        ("coreVersion".into(), s(env!("CARGO_PKG_VERSION"))),
+        ("text".into(), s("模型思索中")),
+    ]));
     let chunks = match client.chat_stream(&model, &messages, &opts) {
         Ok(c) => c,
         Err(e) => return stream_err(e.upstream_status() as i64, e.to_string()),
@@ -4352,6 +4537,59 @@ fn summarize_tool_result(
     }
 }
 
+
+
+/// 系统提示帽（每路每轮 system 合计 ≤4000 字，Skill
+/// 正文入帽）：模型调用前统一仲裁，截断注明不静默；
+/// 返回报告供诊断/日志事件记 system_chars。空 system
+/// （被挤没的低优先级注入）丢弃不发。
+fn cap_messages_system(messages: &mut Vec<ChatMessage>)
+    -> memchain_agent::continuation::SystemCapReport
+{
+    use memchain_agent::continuation::{cap_system_blocks,
+        SYSTEM_PROMPT_CAP_CHARS};
+    let blocks: Vec<String> = messages.iter()
+        .filter(|m| m.role == "system")
+        .map(|m| m.content.clone()).collect();
+    let (capped, report) = cap_system_blocks(&blocks, SYSTEM_PROMPT_CAP_CHARS);
+    let mut it = capped.into_iter();
+    for m in messages.iter_mut() {
+        if m.role == "system" {
+            m.content = it.next().unwrap_or_default();
+        }
+    }
+    messages.retain(|m| m.role != "system" || !m.content.is_empty());
+    report
+}
+
+/// write_file 参数提取（同内容哈希账本用）；形状不对
+/// 返回 None，交给执行层参数校验报错。
+fn write_args_of(name: &str, arguments_json: &str)
+    -> Option<(String, String)>
+{
+    if name != "write_file" { return None; }
+    let v: serde_json::Value = serde_json::from_str(arguments_json).ok()?;
+    Some((v.get("path")?.as_str()?.to_string(),
+          v.get("content")?.as_str()?.to_string()))
+}
+
+/// 单任务工具预算认领（全路合计原子计数）：触顶返回
+/// None 不执行；只计真执行，被拦/去重不认领。
+fn claim_tool_budget(counter: &std::sync::atomic::AtomicUsize)
+    -> Option<usize>
+{
+    use std::sync::atomic::Ordering;
+    let cap = memchain_agent::continuation::TOOL_CALL_SOFT_CAP;
+    let mut cur = counter.load(Ordering::SeqCst);
+    loop {
+        if cur >= cap { return None; }
+        match counter.compare_exchange_weak(
+            cur, cur + 1, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => return Some(cur + 1),
+            Err(next) => cur = next,
+        }
+    }
+}
 
 // ---- 策略轮工具护栏：参数校验/去重/路径纠错/编码/flag扫描 ----
 fn tool_call_key(name: &str, arguments_json: &str) -> Option<String> {
@@ -5270,6 +5508,10 @@ struct MultiToolCaller {
     tried: Mutex<memchain_agent::TriedLedger>,
     /// 已对证 STEP 种子（快照恢复，各路账本初始化）
     step_seed: Vec<usize>,
+    /// 单任务工具调用总量（全路合计软上限 240，只计真执行）
+    tool_budget: std::sync::atomic::AtomicUsize,
+    /// 同内容不同路径 write 哈希账本（跨路共享，接已试账本层）
+    write_ledger: Mutex<memchain_agent::continuation::WriteContentLedger>,
 }
 
 impl MultiToolCaller {
@@ -5296,6 +5538,9 @@ impl MultiToolCaller {
             tool_cache: Mutex::new(HashMap::new()),
             tried: Mutex::new(memchain_agent::TriedLedger::new()),
             step_seed: Vec::new(),
+            tool_budget: std::sync::atomic::AtomicUsize::new(0),
+            write_ledger: Mutex::new(
+                memchain_agent::continuation::WriteContentLedger::new()),
         }
     }
 
@@ -5508,8 +5753,21 @@ impl memchain_agent::AgentCaller for MultiToolCaller {
             && !system.contains("只输出子任务列表")
             && !system.contains("【bootstrap限轮:");
         if !want_tools {
-            let messages =
-                vec![ChatMessage::system(system), ChatMessage::user(user)];
+            // 规划/汇总/商讨路自知：身份卡前置（BEST内核+
+            // coreVersion 同显，入系统帽 P0）
+            let mut messages = vec![
+                ChatMessage::system(identity_block(
+                    &slot.provider_id, &slot.model,
+                    env!("CARGO_PKG_VERSION"))),
+                ChatMessage::system(system), ChatMessage::user(user)];
+            let cap_rep = cap_messages_system(&mut messages);
+            on_event("system-chars", &format!(
+                "{} system_chars={} system_cap={} tool_calls_used={}/{}",
+                kernel_label(env!("CARGO_PKG_VERSION")),
+                cap_rep.system_chars,
+                memchain_agent::continuation::SYSTEM_PROMPT_CAP_CHARS,
+                self.tool_budget.load(std::sync::atomic::Ordering::SeqCst),
+                memchain_agent::continuation::TOOL_CALL_SOFT_CAP));
             return self.call_streaming_effort(&client, slot, &messages, on_event, cancel, opts.reasoning_effort);
         }
         let sb = self.sandbox.as_ref().expect("want_tools 已查沙箱");
@@ -5526,7 +5784,12 @@ impl memchain_agent::AgentCaller for MultiToolCaller {
         );
         tool_system.push_str("中途共享：每轮调用工具时同时附一行结论（FACT: … | 证据：… / REFUTE / ELIMINATE），系统即时广播其他路；收到【黑板增量广播】（其他路新事实/Hint）下一轮必须吸收，与已证伪方向矛盾立即停。站出题人角度找巧路关键点优先于穷举，假设先写证伪条件、探针证伪即换。");
         tool_system.push_str("系统有死循环检测：同工具同参数累计3次、同文件同内容重写、近似内容无验证连写、连续多轮零关键点都会被执行前拦截并强制换假设，主动换路不要撞墙。");
+        tool_system.push_str(memchain_agent::continuation::BATCH_PROBE_DIRECTIVE);
         tool_system.push_str(memchain_agent::STEP_PROTOCOL);
+        // 多路自知：身份卡尾随（头尾截断保尾，BEST内核+
+        // coreVersion 与单聊/health 同源）
+        tool_system.push_str(&identity_block(
+            &slot.provider_id, &slot.model, env!("CARGO_PKG_VERSION")));
         if correction {
             tool_system.push_str("【主路纠偏·真核对】你先用只读工具核对黑板声称的事实/文件现状/验证结果（read_file/list_dir/recon_file/env_check/http_request，run_command 只跑只读核对命令）再下纠偏结论；write_file/env_install/extract_archive/危险命令会被系统拦截，要改文件/装工具写成 INTENT 交副路。");
             tool_system.push_str(if correction_protocol {
@@ -5569,6 +5832,9 @@ impl memchain_agent::AgentCaller for MultiToolCaller {
         let mut steps = memchain_agent::StepLedger::new();
         steps.restore_verified(&self.step_seed);
         let mut result_hashes: HashSet<u64> = HashSet::new();
+        let mut budget_warned = false;
+        let mut budget_gap: Option<String> = None;
+        let mut verified_any_lane = false;
         let mut _round = 0usize;
         'lane_loop: loop {
             if hard_cap.is_some_and(|cap| _round >= cap) { break; }
@@ -5587,6 +5853,16 @@ impl memchain_agent::AgentCaller for MultiToolCaller {
                 }
             }
             let verified_before = steps.verified_total();
+            // 系统提示帽每路每轮 ≤4000（黑板/Skill 入帽），
+            // 诊断/日志事件记 system_chars 与工具总量
+            let cap_rep = cap_messages_system(&mut messages);
+            on_event("system-chars", &format!(
+                "{} system_chars={} system_cap={} tool_calls_used={}/{}",
+                kernel_label(env!("CARGO_PKG_VERSION")),
+                cap_rep.system_chars,
+                memchain_agent::continuation::SYSTEM_PROMPT_CAP_CHARS,
+                self.tool_budget.load(std::sync::atomic::Ordering::SeqCst),
+                memchain_agent::continuation::TOOL_CALL_SOFT_CAP));
             on_event("thinking", &format!("第 {} 轮 · 模型思索中", _round + 1));
             // 每轮全量思考砍臃肿：第 1 轮全量定方向，第 3 轮起
             // 工具跟进封顶中档（看工具结果选下一步不需要深思；
@@ -5615,12 +5891,18 @@ impl memchain_agent::AgentCaller for MultiToolCaller {
                 Err(e) => {
                     if !executed_any {
                         // 提供商不支持工具：回退纯文本并明说
-                        let plain = vec![
+                        let mut plain = vec![
                             ChatMessage::system(format!(
                                 "{system}\n【本机工具不可用】当前模型/提供商不支持 function calling，本步不能调用本机工具；需要读文件时如实说明，不要编造文件内容。"
                             )),
                             ChatMessage::user(user),
                         ];
+                        let cap_rep = cap_messages_system(&mut plain);
+                        on_event("system-chars", &format!(
+                            "{} system_chars={} system_cap={}",
+                            kernel_label(env!("CARGO_PKG_VERSION")),
+                            cap_rep.system_chars,
+                            memchain_agent::continuation::SYSTEM_PROMPT_CAP_CHARS));
                         return self.call_streaming_effort(&client, slot, &plain, on_event, cancel, opts.reasoning_effort);
                     }
                     return Err(e.to_string());
@@ -5699,30 +5981,52 @@ impl memchain_agent::AgentCaller for MultiToolCaller {
             // read_image 视觉上下文随并行工具线程共享（只读）
             let vision = &self.vision;
             executed_any = true;
-            // 死循环执行前拦截：并行执行前逐个记账（同批
-            // 同参/同文件同内容也累计），被拦不进执行线程
-            let guard_blocks: Vec<Option<String>> = calls.iter()
-                .map(|call| {
-                    // 已试账本硬拦截优先（跨轮死路/换皮重试），
-                    // 拦截消息作工具结果回注带旧结果引用
-                    if let Some(block) = self.tried.lock()
+            // 执行前拦截逐个记账（同批同参/同内容也累计），
+            // 被拦不进执行线程；顺序：已试账本→死循环→
+            // 同内容写账本（跨路共享）→只读去重→工具预算
+            let mut pending_writes: HashMap<u64, String> = HashMap::new();
+            let mut guard_blocks: Vec<Option<String>> = Vec::new();
+            for call in calls.iter() {
+                // 已试账本硬拦截优先（跨轮死路/换皮重试），
+                // 拦截消息作工具结果回注带旧结果引用
+                if let Some(block) = self.tried.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .check(&call.name, &call.arguments) {
+                    on_event("thinking", &format!(
+                        "已试账本拦截：{} 未执行（死路/重复无增量，换路或写实质差异）",
+                        call.name));
+                    guard_blocks.push(Some(block));
+                    continue;
+                }
+                if let Some(block) = guard.check_call(&call.name, &call.arguments) {
+                    guard_blocks.push(Some(block.message));
+                    continue;
+                }
+                if let Some((path, content)) =
+                    write_args_of(&call.name, &call.arguments) {
+                    let block = self.write_ledger.lock()
                         .unwrap_or_else(|e| e.into_inner())
-                        .check(&call.name, &call.arguments) {
+                        .check(&path, &content, &pending_writes);
+                    if let Some(block) = block {
                         on_event("thinking", &format!(
-                            "已试账本拦截：{} 未执行（死路/重复无增量，换路或写实质差异）",
-                            call.name));
-                        return Some(block);
+                            "同内容写拦截：{} 未执行（复用已有文件）", path));
+                        guard_blocks.push(Some(block));
+                        continue;
                     }
-                    guard.check_call(&call.name, &call.arguments)
-                        .map(|b| b.message)
-                })
-                .collect();
+                    if content.chars().count() >= 80 {
+                        pending_writes.entry(
+                            memchain_agent::continuation::content_hash(&content))
+                            .or_insert(path);
+                    }
+                }
+                guard_blocks.push(None);
+            }
             // 重复只读调用去重：跨轮缓存 + 同批重复只执行首个
             let mut batch_seen: HashSet<String> = HashSet::new();
             // skip 项 = (给模型的去重标记, 供门控扫描的全文)：
             // 缓存命中未再执行，但原结果全文仍是真工具输出，
             // flag 在标记 500 字外也不能漏扫误杀 GOAL
-            let skip: Vec<Option<(String, String)>> = calls.iter()
+            let mut skip: Vec<Option<(String, String)>> = calls.iter()
                 .zip(guard_blocks.iter()).map(|(call, blocked)| {
                 if let Some(msg) = blocked {
                     return Some((msg.clone(), msg.clone()));
@@ -5735,85 +6039,119 @@ impl memchain_agent::AgentCaller for MultiToolCaller {
                 self.tool_cache.lock().unwrap().get(&key)
                     .map(|c| (dedup_marker(&call.name, c), c.clone()))
             }).collect();
-            // 同轮多个工具并行执行（不串行等），结果按原序
-            // 回注。B3 工具真取消：owned 线程+channel 轮询
-            // cancel，置位即刻放弃等待返回 LANE_CANCELLED
-            // （≤10ms 进汇总）；诚实边界：sandbox exec 不在
-            // 本路改动范围，被放弃的子进程跑到自身超时为止
-            // 不被杀，写文件类副作用可能晚到——cancel 前的
-            // 逐工具检查已拦新启动。
-            for (call, skip_item) in calls.iter().zip(skip.iter()) {
-                if skip_item.is_none() {
-                    let arg_sum: String = call.arguments.chars().take(90).collect();
-                    // 全参哈希签名随事件给 execute 计数，永不用
-                    // 90 字截断前缀判同参（同 import 开头不误计）
-                    let sig = memchain_agent::tool_output_hash(
-                        &format!("{}\n{}", call.name, call.arguments));
-                    on_event("tool-start", &format!(
-                        "调用工具 {} [sig:{sig}] {arg_sum}", call.name));
+            // 工具预算认领（单任务全路合计总量有界 240，
+            // 只计真执行）：超额不执行、缺口回注，轮末停环
+            for (idx, call) in calls.iter().enumerate() {
+                if skip[idx].is_some() { continue; }
+                if claim_tool_budget(&self.tool_budget).is_none() {
+                    let used = self.tool_budget
+                        .load(std::sync::atomic::Ordering::SeqCst);
+                    let msg = format!("{}（工具 {} 未执行）",
+                        memchain_agent::continuation::tool_budget_gap_directive(used),
+                        call.name);
+                    guard_blocks[idx] = Some(msg.clone());
+                    skip[idx] = Some((msg.clone(), msg));
                 }
             }
-            let (res_tx, res_rx) = std::sync::mpsc::channel::<
-                (usize, String, bool, String, u64)>();
-            let mut pending_tools = 0usize;
-            for (idx, (call, skip_item)) in
-                calls.iter().zip(skip.iter()).enumerate() {
-                if let Some((marker, full)) = skip_item {
-                    let _ = res_tx.send((idx, marker.clone(),
-                        guard_blocks[idx].is_some(), full.clone(), 0));
-                    pending_tools += 1;
-                    continue;
-                }
-                pending_tools += 1;
-                let tx = res_tx.clone();
-                let sb_owned = sb.clone();
-                let vision_owned = VisionCtx {
-                    cred_path: vision.cred_path.clone(),
-                    candidates: vision.candidates.clone(),
-                };
-                let (name, arguments) =
-                    (call.name.clone(), call.arguments.clone());
-                std::thread::spawn(move || {
-                    let tool_started = std::time::Instant::now();
-                    let (text, is_error) = if is_builtin_tool(&name) {
-                        execute_builtin_tool_v(&sb_owned, &name,
-                            &arguments, Some(&vision_owned))
-                    } else {
-                        (format!("工具「{name}」不在本轮工具列表内，未执行"), true)
-                    };
-                    let scan = text.clone();
-                    let _ = tx.send((idx, text, is_error, scan,
-                        tool_started.elapsed().as_millis() as u64));
-                });
-            }
-            drop(res_tx);
+            // 只读真并行、写/命令串行保序：按原序分段，
+            // 连续只读段同批并行，段间严格保序（write 后
+            // read 能读到新内容）。B3 工具真取消：owned
+            // 线程+channel 轮询 cancel，置位即刻放弃等待
+            // 返回 LANE_CANCELLED；诚实边界：被放弃的子
+            // 进程跑到自身超时为止不被杀，写副作用可能晚
+            // 到——cancel 前逐工具检查已拦新启动。
             let mut collected: Vec<Option<(String, bool, String)>> =
                 (0..calls.len()).map(|_| None).collect();
-            let mut got = 0usize;
-            while got < pending_tools {
-                if cancel.load(std::sync::atomic::Ordering::SeqCst) {
-                    return Err(memchain_agent::LANE_CANCELLED.to_string());
+            for (idx, skip_item) in skip.iter().enumerate() {
+                if let Some((marker, full)) = skip_item {
+                    collected[idx] = Some((marker.clone(),
+                        guard_blocks[idx].is_some(), full.clone()));
                 }
-                match res_rx.recv_timeout(std::time::Duration::from_millis(10)) {
-                    Ok((idx, text, is_error, scan, elapsed_ms)) => {
-                        if skip[idx].is_none() {
-                            let res_sum: String = text.lines()
-                                .find(|l| !l.trim().is_empty()).unwrap_or("")
-                                .chars().take(90).collect();
-                            on_event("tool-time", &elapsed_ms.to_string());
-                            on_event("profile-tool", &elapsed_ms.to_string());
-                            on_event(
-                                if is_error { "tool-error" } else { "tool-done" },
-                                &format!("工具 {} {}（{}s）{res_sum}",
-                                    calls[idx].name,
-                                    if is_error { "出错" } else { "完成" },
-                                    elapsed_ms / 1000));
-                        }
-                        collected[idx] = Some((text, is_error, scan));
-                        got += 1;
+            }
+            {
+                let mut i = 0usize;
+                while i < calls.len() {
+                    if skip[i].is_some() { i += 1; continue; }
+                    if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                        return Err(memchain_agent::LANE_CANCELLED.to_string());
                     }
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                    let readonly = is_builtin_tool(&calls[i].name)
+                        && memchain_agent::continuation::is_readonly_tool(
+                            &calls[i].name, &calls[i].arguments);
+                    let mut seg: Vec<usize> = vec![i];
+                    i += 1;
+                    if readonly {
+                        while i < calls.len() && skip[i].is_none()
+                            && is_builtin_tool(&calls[i].name)
+                            && memchain_agent::continuation::is_readonly_tool(
+                                &calls[i].name, &calls[i].arguments) {
+                            seg.push(i);
+                            i += 1;
+                        }
+                    }
+                    for &idx in &seg {
+                        let call = &calls[idx];
+                        let arg_sum: String =
+                            call.arguments.chars().take(90).collect();
+                        // 全参哈希签名随事件给 execute 计数，
+                        // 永不用 90 字截断前缀判同参
+                        let sig = memchain_agent::tool_output_hash(
+                            &format!("{}\n{}", call.name, call.arguments));
+                        on_event("tool-start", &format!(
+                            "调用工具 {} [sig:{sig}] {arg_sum}", call.name));
+                    }
+                    let (res_tx, res_rx) = std::sync::mpsc::channel::<
+                        (usize, String, bool, String, u64)>();
+                    for &idx in &seg {
+                        let call = &calls[idx];
+                        let tx = res_tx.clone();
+                        let sb_owned = sb.clone();
+                        let vision_owned = VisionCtx {
+                            cred_path: vision.cred_path.clone(),
+                            candidates: vision.candidates.clone(),
+                        };
+                        let (name, arguments) =
+                            (call.name.clone(), call.arguments.clone());
+                        std::thread::spawn(move || {
+                            let tool_started = std::time::Instant::now();
+                            let (text, is_error) = if is_builtin_tool(&name) {
+                                execute_builtin_tool_v(&sb_owned, &name,
+                                    &arguments, Some(&vision_owned))
+                            } else {
+                                (format!("工具「{name}」不在本轮工具列表内，未执行"), true)
+                            };
+                            let scan = text.clone();
+                            let _ = tx.send((idx, text, is_error, scan,
+                                tool_started.elapsed().as_millis() as u64));
+                        });
+                    }
+                    drop(res_tx);
+                    let mut got = 0usize;
+                    while got < seg.len() {
+                        if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                            return Err(memchain_agent::LANE_CANCELLED.to_string());
+                        }
+                        match res_rx.recv_timeout(
+                            std::time::Duration::from_millis(10)) {
+                            Ok((idx, text, is_error, scan, elapsed_ms)) => {
+                                let res_sum: String = text.lines()
+                                    .find(|l| !l.trim().is_empty()).unwrap_or("")
+                                    .chars().take(90).collect();
+                                on_event("tool-time", &elapsed_ms.to_string());
+                                on_event("profile-tool", &elapsed_ms.to_string());
+                                on_event(
+                                    if is_error { "tool-error" } else { "tool-done" },
+                                    &format!("工具 {} {}（{}s）{res_sum}",
+                                        calls[idx].name,
+                                        if is_error { "出错" } else { "完成" },
+                                        elapsed_ms / 1000));
+                                collected[idx] = Some((text, is_error, scan));
+                                got += 1;
+                            }
+                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                        }
+                    }
                 }
             }
             let results: Vec<(String, bool, String)> = collected
@@ -5834,6 +6172,7 @@ impl memchain_agent::AgentCaller for MultiToolCaller {
                 if executed && !is_error { round_successes += 1; }
                 if executed && !is_error && (memchain_agent::tool_event_verified_args(&call.name, &call.arguments, &scan_text)) {
                     round_keypoints += 1;
+                    verified_any_lane = true;
                 }
                 if executed {
                     if let Some(warn) = repeat_failures.record(
@@ -5843,6 +6182,14 @@ impl memchain_agent::AgentCaller for MultiToolCaller {
                     guard.record_result(&call.name, &call.arguments, &scan_text, is_error);
                     self.tried.lock().unwrap_or_else(|e| e.into_inner())
                         .record(&call.name, &call.arguments, &scan_text, is_error);
+                    if !is_error {
+                        if let Some((path, content)) =
+                            write_args_of(&call.name, &call.arguments) {
+                            self.write_ledger.lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .record(&path, &content);
+                        }
+                    }
                     step_notices.extend(steps
                         .record_tool_result(&call.name, &scan_text, is_error)
                         .into_iter().map(|n| n.message));
@@ -5860,11 +6207,16 @@ impl memchain_agent::AgentCaller for MultiToolCaller {
                 let summary: String = scan_text.split_whitespace()
                     .collect::<Vec<_>>().join(" ")
                     .chars().take(160).collect();
-                on_event("tool-result", &format!("{}\t{}\t{}\t{}\t{}\t{}",
+                // 第7字段命令参数摘要（GOAL绑checker接线）：
+                // 去制表/换行防帧错位，截240字与args_summary同口径
+                let args_summary: String = call.arguments
+                    .split_whitespace().collect::<Vec<_>>().join(" ")
+                    .chars().take(240).collect();
+                on_event("tool-result", &format!("{}\t{}\t{}\t{}\t{}\t{}\t{}",
                     call.name, is_error as u8,
                     memchain_agent::tool_event_verified_args(&call.name, &call.arguments, &scan_text) as u8,
                     memchain_agent::tool_output_hash(&scan_text),
-                    flags.join(","), summary));
+                    flags.join(","), summary, args_summary));
                 if executed {
                     if let Some(k) = tool_call_key(&call.name, &call.arguments) {
                         self.tool_cache.lock().unwrap()
@@ -5941,15 +6293,56 @@ impl memchain_agent::AgentCaller for MultiToolCaller {
                     None => {}
                 }
             }
+            // 工具总量有界（全路合计 240）：80% 收敛提示
+            // 一次；触顶停环明示缺口进无工具汇总，不假
+            // 终局（未突破阶梯已在预算内轮换）
+            {
+                use memchain_agent::continuation::{
+                    tool_budget_state, ToolBudgetState};
+                let used = self.tool_budget
+                    .load(std::sync::atomic::Ordering::SeqCst);
+                match tool_budget_state(used) {
+                    ToolBudgetState::Exhausted => {
+                        let gap = memchain_agent::continuation::
+                            tool_budget_gap_directive(used);
+                        on_event("tool-budget-gap", &format!(
+                            "{} system_chars={} tool_calls_used={used}/{} {gap}",
+                            kernel_label(env!("CARGO_PKG_VERSION")),
+                            cap_rep.system_chars,
+                            memchain_agent::continuation::TOOL_CALL_SOFT_CAP));
+                        budget_gap = Some(gap);
+                        break;
+                    }
+                    ToolBudgetState::Warn if !budget_warned => {
+                        budget_warned = true;
+                        messages.retain(|m| !m.content
+                            .starts_with("【工具预算】"));
+                        messages.push(ChatMessage::new("system",
+                            memchain_agent::continuation::
+                                tool_budget_warn_directive(used)));
+                    }
+                    _ => {}
+                }
+            }
         }
         messages.push(ChatMessage::new(
             "system",
             match () {
+                _ if budget_gap.is_some() =>
+                    budget_gap.clone().unwrap_or_default(),
                 _ if correction && correction_protocol => "纠偏核对轮次已到，不要再调用工具，基于已核对的事实只输出纠偏协议行（INTENT/ELIMINATE/GOAL），最多 8 行。".to_string(),
                 _ if correction => "纠偏核对轮次已到，不要再调用工具，基于已核对的事实给纠偏要点（分歧/漏洞/新角度）。".to_string(),
                 _ => "规划步轮次已到（bootstrap 限轮），不要再调用工具，基于已拿到的工具结果直接给出本步产出；信息不足就如实说明缺什么。".to_string(),
             },
         ));
+        let cap_rep = cap_messages_system(&mut messages);
+        on_event("system-chars", &format!(
+            "{} system_chars={} system_cap={} tool_calls_used={}/{}",
+            kernel_label(env!("CARGO_PKG_VERSION")),
+            cap_rep.system_chars,
+            memchain_agent::continuation::SYSTEM_PROMPT_CAP_CHARS,
+            self.tool_budget.load(std::sync::atomic::Ordering::SeqCst),
+            memchain_agent::continuation::TOOL_CALL_SOFT_CAP));
         let model_started = std::time::Instant::now();
         let c = client
             .chat_complete_cancellable(&slot.model, &messages, &opts, cancel)
@@ -5968,6 +6361,14 @@ impl memchain_agent::AgentCaller for MultiToolCaller {
         } else if !c.reasoning_content.is_empty() {
             let rn = memchain_agent::estimate_tokens(&c.reasoning_content);
             if rn > 0 { on_event("reasoning-est", &rn.to_string()); }
+        }
+        // 触顶缺口确定性附尾：汇总/黑板必见明示缺口，
+        // 模型自述不能把未验证洗成达成（已真验证只记预算）
+        if let Some(gap) = &budget_gap {
+            if verified_any_lane {
+                return Ok(format!("{}\n\n【工具预算】{gap}（本路已有真工具验证，以上结论以验证证据为准）", c.text));
+            }
+            return Ok(format!("{}\n\n{gap} 本路未突破/未验证部分即缺口，不是无解结论。", c.text));
         }
         Ok(c.text)
     }
@@ -6374,6 +6775,8 @@ pub(crate) fn handle_multi_send(req: &Json, emit: &mut (dyn FnMut(Json) + Send))
             emit(Json::Obj(vec![("event".into(), s("progress")),
                 ("kind".into(), s("resume-snapshot")),
                 ("phase".into(), s("续聊快照")),
+                ("kernelName".into(), s(KERNEL_NAME)),
+                ("coreVersion".into(), s(env!("CARGO_PKG_VERSION"))),
                 ("text".into(), s("续聊快照：无上轮落盘快照（首轮或旧版本），本轮结束即落盘，下一轮续聊直接恢复"))]));
         }
         let mut tool_caller = MultiToolCaller::new(configs, sandbox, perm, effort)
@@ -6385,10 +6788,12 @@ pub(crate) fn handle_multi_send(req: &Json, emit: &mut (dyn FnMut(Json) + Send))
             tool_caller = tool_caller.with_resume(snap);
         }
         let caller = memchain_agent::FailoverCaller::new(tool_caller, fo_book);
-        emit(Json::Obj(vec![("event".into(), s("progress")), ("kind".into(), s("multi-start")), ("text".into(), s("多智能体已启动：主拆解、三路并行、主合并"))]));
+        emit(Json::Obj(vec![("event".into(), s("progress")), ("kind".into(), s("multi-start")), ("kernelName".into(), s(KERNEL_NAME)), ("coreVersion".into(), s(env!("CARGO_PKG_VERSION"))), ("text".into(), s(format!("多智能体已启动：主拆解、三路并行、主合并（{}）", kernel_label(env!("CARGO_PKG_VERSION")))))]));
         // [0.7.5-B K2/K3] 首注可观测：门控后注入条目（弱查询 0 条明示）
         emit(Json::Obj(vec![("event".into(), s("progress")), ("kind".into(), s("knowledge-inject")),
             ("phase".into(), s("知识注入")),
+            ("kernelName".into(), s(KERNEL_NAME)),
+            ("coreVersion".into(), s(env!("CARGO_PKG_VERSION"))),
             ("text".into(), s(format!("【knowledge-inject round=1】注入 {} 条{}",
                 knowledge_first_titles.len(),
                 if knowledge_first_titles.is_empty() { "（弱查询/无过门槛条目，不硬塞）".to_string() }
@@ -6587,6 +6992,8 @@ pub(crate) fn handle_multi_send(req: &Json, emit: &mut (dyn FnMut(Json) + Send))
                         ("event".into(), s("progress")),
                         ("kind".into(), s("resume-snapshot")),
                         ("phase".into(), s("续聊快照")),
+                        ("kernelName".into(), s(KERNEL_NAME)),
+                        ("coreVersion".into(), s(env!("CARGO_PKG_VERSION"))),
                         ("text".into(), s(format!(
                             "续聊快照{}：goal={}；唯一下一步={}；已证 {} 死路 {} 活意图 {} 已试 {} 条（拦截 {} 次）STEP已对证 {:?}；停止后说继续直接恢复，不重新清点",
                             if saved { "已落盘" } else { "落盘失败" },
@@ -6618,6 +7025,8 @@ pub(crate) fn handle_multi_send(req: &Json, emit: &mut (dyn FnMut(Json) + Send))
                 ),
                 ("final".into(), s(out.final_text)),
                 ("coreVersion".into(), s(env!("CARGO_PKG_VERSION"))),
+                ("kernelName".into(), s(KERNEL_NAME)),
+                ("kernelVersion".into(), s(env!("CARGO_PKG_VERSION"))),
                 // 替补状态/健康账回传前端持久化（粘性+恢复滞回）
                 ("failover".into(), failover_json(
                     &caller.book.lock().unwrap_or_else(|e| e.into_inner()),
@@ -8903,6 +9312,9 @@ pub(crate) fn handle_update_check(req: &Json) -> Json {
         let mut pairs = vec![
             ("current".into(), s(current)),
             ("codeVersion".into(), s(ctx.code_version.clone())),
+            ("kernelName".into(), s(KERNEL_NAME)),
+            ("kernelVersion".into(), s(env!("CARGO_PKG_VERSION"))),
+            ("coreVersion".into(), s(env!("CARGO_PKG_VERSION"))),
             (
                 "latest".into(),
                 manifest
@@ -9213,6 +9625,9 @@ pub(crate) fn handle_update_status(req: &Json) -> Json {
         let mut pairs = vec![
             ("current".into(), s(cur_version(store, &ctx.code_version))),
             ("codeVersion".into(), s(ctx.code_version.clone())),
+            ("kernelName".into(), s(KERNEL_NAME)),
+            ("kernelVersion".into(), s(env!("CARGO_PKG_VERSION"))),
+            ("coreVersion".into(), s(env!("CARGO_PKG_VERSION"))),
             ("channel".into(), s(update_channel(store))),
             ("source".into(), s(update_source_url(store))),
             (
@@ -9992,12 +10407,20 @@ mod tests {
         assert!(pure_identity_ask("你什么架构？谁制作的"));
         assert!(!pure_identity_ask("你用的什么模型？顺便帮我改这段话"));
         assert!(!pure_identity_ask("帮我分析这个模型为什么慢"));
+        assert!(pure_identity_ask("你是什么内核？"));
         let card = identity_block("wb", "cn:deepseek-v4.1-flash", "0.7.13");
         assert!(card.contains("忆链 MemChain") && card.contains("BEST"));
+        // BEST内核版本取 CARGO_PKG_VERSION 不硬编码，
+        // 与 coreVersion（宿主传入版本）同显
+        assert!(card.contains(&format!("BEST内核 {}（coreVersion=0.7.13）",
+            env!("CARGO_PKG_VERSION"))), "{card}");
+        assert!(card.chars().count() < 400, "身份卡入提示帽须短");
         // 0.7.17 无模型自知不劫持：直答身份并明示未配置
         let no_model = identity_answer("", "", "0.7.17");
         assert!(no_model.contains("忆链 MemChain")
-            && no_model.contains("还没配置/选中模型"));
+            && no_model.contains("还没配置/选中模型")
+            && no_model.contains("BEST内核")
+            && no_model.contains("coreVersion=0.7.17"));
         assert!(card.contains("wb / cn:deepseek-v4.1-flash"));
         assert!(card.contains("链接的链"));
     }

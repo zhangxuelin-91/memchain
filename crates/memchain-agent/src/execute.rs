@@ -836,7 +836,7 @@ fn call_inner(
                     }
                 }
                 // 同工具同输出哈希重复 = 同参重跑的强信号
-                let f: Vec<&str> = text.splitn(6, '\t').collect();
+                let f: Vec<&str> = text.splitn(7, '\t').collect();
                 if f.len() >= 4 && !f[3].is_empty() {
                     // label 带摘要：校验输出重复（FAIL/PASS 对证）
                     // 豁免，不当死循环打断复现
@@ -847,12 +847,13 @@ fn call_inner(
                 }
                 if let Some(board) = board {
                     if f.len() >= 5 {
-                        board.record_tool_event_scanned(agent, f[0],
+                        board.record_tool_event_scanned_with_args(agent, f[0],
                             f[4].split(',').filter(|x| !x.is_empty())
                                 .map(|x| x.to_string()).collect(),
                             f[2] == "1", f[3],
                             f.get(5).copied().unwrap_or(""),
-                            f[1] == "1");
+                            f[1] == "1",
+                            f.get(6).copied().unwrap_or(""));
                         // B1 事实中途共享（0.7.5 扩面）：普通
                         // 关键点（工具结论/证伪/候选缩小）与
                         // 验证/flag 一样即时入板广播，其他路

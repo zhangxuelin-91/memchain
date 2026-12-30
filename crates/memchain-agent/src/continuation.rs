@@ -17,7 +17,10 @@
 //! - 商讨记录超阈值不再停：就地压缩（头+尾+省略明示）
 //!   后继续，上下文有界、推理不断。
 //! 停止只认三条件：用户停止、真验证达成（GOAL 早停）、
-//! 用户设定的资源预算耗尽；未突破/零进展只触发恢复阶梯。
+//! 资源预算耗尽（用户 token 预算 + 系统单任务工具调用
+//! 软上限 240，见 TOOL_CALL_SOFT_CAP）；未突破/零进展
+//! 只触发恢复阶梯，阶梯在工具总量有界内轮换，触顶明示
+//! 缺口收尾、不假终局（不报达成也不判无解）。
 
 use std::collections::HashSet;
 
@@ -41,6 +44,218 @@ pub fn recovery_directive(pivot_round: usize) -> &'static str {
         _ => "假设账本清账+旧文档隔离：未验假设逐条给证伪探针并回写成立/证伪；旧 WP/交付/裁定文档只作候选线索隔离，结论只认本轮真工具验证；复核题面前提有无误读",
     }
 }
+/// 系统提示帽：每路每轮全部 system 块合计 ≤4000 字
+/// （Skill 正文入帽、超限截断并注明；user/任务/工具结果
+/// 不在此帽内，另有各自预算）。与 sidecar/super-board.mjs
+/// SYSTEM_PROMPT_CAP_CHARS 同值同义。
+pub const SYSTEM_PROMPT_CAP_CHARS: usize = 4000;
+/// 单任务工具调用软上限（全路合计、只计真执行，被拦/
+/// 去重不计）：80% 先注入收敛提示，触顶停工具环明示
+/// 缺口进无工具汇总，不假终局；未突破恢复阶梯在总量
+/// 有界内仍可轮换。与 sidecar TOOL_CALL_SOFT_CAP 同值。
+pub const TOOL_CALL_SOFT_CAP: usize = 240;
+/// 工具预算收敛提示线（软上限 80%）。
+pub const TOOL_CALL_WARN_AT: usize = 192;
+/// 批量探针纪律（注入工具系统提示，入系统帽）：独立
+/// 只读探针一轮发齐真并行，写/命令串行保序。
+pub const BATCH_PROBE_DIRECTIVE: &str = "【批量探针】相互独立的只读探针（read_file/list_dir/recon_file/read_image/env_check 无 need/http GET）一轮发齐多个 tool_calls，不要逐个等结果，系统真并行执行；write_file/run_command/env_install/extract_archive/有副作用或依赖前一步结果的调用串行保序，不要同批乱发。";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SystemCapReport {
+    pub original_chars: usize,
+    pub system_chars: usize,
+    pub truncated_blocks: usize,
+}
+
+fn system_block_priority(text: &str) -> u8 {
+    // P0 身份/工具/当轮指令（枢纽，截了整轮失控）；
+    // P1 用户显式启用的 Skill 与交付/方法规格；
+    // P2 记忆/知识/前沿等可降级注入。
+    const P0: &[&str] = &["【运行时身份", "【本机工具", "【工具预算",
+        "【未突破自动续跑", "【换思路", "【死循环", "【逐步对证·系统",
+        "【续跑检查点", "【主路纠偏", "【批量探针"];
+    const P1: &[&str] = &["【Skill", "以下是本会话作用域", "【文件交付",
+        "【多询问", "【CTF 方法论", "【复现", "方法论骨架", "黑板协议"];
+    if P0.iter().any(|m| text.contains(m)) { 0 }
+    else if P1.iter().any(|m| text.contains(m)) { 1 } else { 2 }
+}
+
+fn truncate_head_tail(text: &str, grant: usize, cap: usize) -> String {
+    let total = text.chars().count();
+    if total <= grant { return text.to_string(); }
+    let note = format!(
+        "\n…（系统提示帽 {cap} 字：本块原 {total} 字已截断，保留头尾；Skill/注入正文入帽）…\n");
+    let note_len = note.chars().count();
+    if grant <= note_len + 20 {
+        return text.chars().take(grant).collect();
+    }
+    let keep = grant - note_len;
+    let head_n = keep * 7 / 10;
+    let tail_n = keep - head_n;
+    let head: String = text.chars().take(head_n).collect();
+    let tail: String = text.chars().skip(total - tail_n).collect();
+    format!("{head}{note}{tail}")
+}
+
+/// 系统块总帽仲裁：合计 ≤cap 才原样返回；超限按
+/// P0>P1>P2 分配，层内按原长比例分（每块至少留头），
+/// 截断块带注明、被挤没的低优先级块清空（调用方丢弃
+/// 空 system）。返回块与入参同序同数，system_chars
+/// 为截后合计（诊断/日志记此值）。
+pub fn cap_system_blocks(blocks: &[String], cap: usize)
+    -> (Vec<String>, SystemCapReport)
+{
+    let lens: Vec<usize> = blocks.iter().map(|b| b.chars().count()).collect();
+    let original: usize = lens.iter().sum();
+    if original <= cap {
+        return (blocks.to_vec(), SystemCapReport {
+            original_chars: original, system_chars: original,
+            truncated_blocks: 0 });
+    }
+    let mut grants = vec![0usize; blocks.len()];
+    let mut remaining = cap;
+    for tier in 0..=2u8 {
+        if remaining == 0 { break; }
+        let idx: Vec<usize> = (0..blocks.len())
+            .filter(|&i| system_block_priority(&blocks[i]) == tier)
+            .collect();
+        let tier_total: usize = idx.iter().map(|&i| lens[i]).sum();
+        if tier_total == 0 { continue; }
+        if tier_total <= remaining {
+            for &i in &idx { grants[i] = lens[i]; }
+            remaining -= tier_total;
+        } else {
+            // 层内比例分；余数按原序补，合计不超 remaining
+            let mut given = 0usize;
+            for &i in &idx {
+                grants[i] = remaining * lens[i] / tier_total;
+                given += grants[i];
+            }
+            let mut left = remaining - given;
+            for &i in &idx {
+                if left == 0 { break; }
+                let add = left.min(lens[i] - grants[i]);
+                grants[i] += add;
+                left -= add;
+            }
+            remaining = 0;
+        }
+    }
+    let mut truncated = 0usize;
+    let out: Vec<String> = blocks.iter().enumerate().map(|(i, b)| {
+        if grants[i] >= lens[i] { return b.clone(); }
+        truncated += 1;
+        if grants[i] == 0 { return String::new(); }
+        truncate_head_tail(b, grants[i], cap)
+    }).collect();
+    let system_chars: usize = out.iter().map(|b| b.chars().count()).sum();
+    debug_assert!(system_chars <= cap);
+    (out, SystemCapReport { original_chars: original,
+        system_chars, truncated_blocks: truncated })
+}
+
+/// 只读工具判定（真并行资格）：无副作用才并行；写/
+/// 命令/部署/解压/MCP 未知工具一律串行保序。
+/// env_check 带 need 会自动部署、http 非 GET/带 body
+/// 有副作用，都不算只读。
+pub fn is_readonly_tool(name: &str, args_json: &str) -> bool {
+    match name {
+        "list_dir" | "read_file" | "recon_file" | "read_image" => true,
+        "env_check" => {
+            // need 非空数组 = 缺失自动部署（写副作用）
+            let a = args_json.replace([' ', '\t', '\n'], "");
+            !a.contains("\"need\":[\"")
+        }
+        "http_request" => {
+            let a = args_json.to_ascii_lowercase();
+            let method_ok = !a.contains("\"method\"")
+                || a.contains("\"method\":\"get\"")
+                || a.contains("\"method\": \"get\"")
+                || a.contains("\"method\":\"head\"")
+                || a.contains("\"method\": \"head\"");
+            let body_ok = !a.contains("\"body\"")
+                || a.contains("\"body\":\"\"")
+                || a.contains("\"body\": \"\"");
+            method_ok && body_ok
+        }
+        _ => false,
+    }
+}
+
+/// 工具预算状态：Ok / Warn（≥80% 收敛提示）/ Exhausted。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolBudgetState { Ok, Warn, Exhausted }
+
+pub fn tool_budget_state(used: usize) -> ToolBudgetState {
+    if used >= TOOL_CALL_SOFT_CAP { ToolBudgetState::Exhausted }
+    else if used >= TOOL_CALL_WARN_AT { ToolBudgetState::Warn }
+    else { ToolBudgetState::Ok }
+}
+
+/// 触顶缺口指令：明示缺口、不假终局（未真验证不报
+/// 达成、未穷尽不判无解），只用已有证据汇总。
+pub fn tool_budget_gap_directive(used: usize) -> String {
+    format!("【工具预算缺口】单任务工具调用已达软上限 {used}/{TOOL_CALL_SOFT_CAP}（全路合计、总量有界），停止工具环，不再调用工具。基于已有工具证据汇总：已真验证的写清证据，未突破/未验证的明示缺口与下一步入口；禁止把未验证写成已达成，禁止判无解。用户发继续或调大预算可再跑新一轮。")
+}
+
+/// 80% 收敛提示：阶梯仍可换打法，但优先验证与收尾。
+pub fn tool_budget_warn_directive(used: usize) -> String {
+    format!("【工具预算】已用 {used}/{TOOL_CALL_SOFT_CAP} 次工具调用（单任务总量有界）：收敛打法——独立只读探针一轮发齐、优先跑能定案的校验/复现、已有结论先落盘汇总；未突破仍可按恢复阶梯换打法，但不要再开无证据新方向。")
+}
+
+/// 同内容不同路径 write 哈希账本（接已试账本同层：
+/// 跨轮/跨路共享，首写路径为准）。实质内容（≥80 字）
+/// 换路径重写拦截——复用已有文件，不要换皮重发同一
+/// 脚本/报告烧 token；同路径重写、短模板/空文件放行。
+#[derive(Debug, Default, Clone)]
+pub struct WriteContentLedger {
+    by_hash: std::collections::HashMap<u64, String>,
+    pub blocked: usize,
+}
+
+pub fn content_hash(text: &str) -> u64 {
+    // FNV-1a64，与 JS toolOutputHash 同算法跨端可对账
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in text.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+fn normalize_write_path(path: &str) -> String {
+    let p = path.trim().replace('\\', "/");
+    p.strip_prefix("./").unwrap_or(&p).to_string()
+}
+
+impl WriteContentLedger {
+    pub fn new() -> Self { Self::default() }
+    /// 执行前检查：Some(拦截消息)=不执行，消息作工具
+    /// 结果回注。pending 为同批先行写（hash→路径），
+    /// 同批换路径重发同样拦。
+    pub fn check(&mut self, path: &str, content: &str,
+        pending: &std::collections::HashMap<u64, String>)
+        -> Option<String>
+    {
+        if content.chars().count() < 80 { return None; }
+        let hash = content_hash(content);
+        let norm = normalize_write_path(path);
+        let first = self.by_hash.get(&hash).or_else(|| pending.get(&hash))?;
+        if normalize_write_path(first) == norm { return None; }
+        self.blocked += 1;
+        Some(format!(
+            "【同内容写拦截】与已写文件「{first}」内容哈希相同（#{hash:016x}，第 {} 次拦截），换路径「{path}」重写未执行。直接复用已有文件推进（读/跑它），不要换文件名重发同一内容；内容确有实质差异时改出差异再写，确需第二份副本时在正文说明理由并用 run_command 复制。", self.blocked))
+    }
+    /// 写成功后记账（首写路径为准，后写同内容不覆盖）。
+    pub fn record(&mut self, path: &str, content: &str) {
+        if content.chars().count() < 80 { return; }
+        self.by_hash.entry(content_hash(content))
+            .or_insert_with(|| normalize_write_path(path));
+    }
+    pub fn len(&self) -> usize { self.by_hash.len() }
+    pub fn is_empty(&self) -> bool { self.by_hash.is_empty() }
+}
+
 /// 商讨新颖度达标线：发言中新词占比 >= 此值算仍有进展。
 pub const DISCUSS_NOVELTY_MIN: f64 = 0.12;
 /// 商讨单路连续低新颖度轮数达到此值，该路停滞收尾。
@@ -397,4 +612,84 @@ mod tests {
         assert!(out.contains("自适应压缩"));
         assert!(out.chars().count() < DISCUSS_COMPACT_KEEP + 100);
     }
+    #[test]
+    fn system_cap_4000_skill_in_cap_priority() {
+        // 身份+工具 P0 全留，Skill P1 截断注明，记忆 P2 挤压
+        let blocks = vec![
+            "【运行时身份】".to_string() + &"身".repeat(200),
+            "【本机工具】".to_string() + &"工".repeat(900),
+            "【Skill：x】".to_string() + &"技".repeat(6000),
+            "记忆".repeat(2000),
+        ];
+        let (out, rep) = cap_system_blocks(&blocks, SYSTEM_PROMPT_CAP_CHARS);
+        assert!(rep.system_chars <= 4000, "{}", rep.system_chars);
+        assert_eq!(out[0].chars().count(), 207);
+        assert_eq!(out[1].chars().count(), 906);
+        assert!(out[2].contains("系统提示帽 4000"), "Skill 截断须注明");
+        assert!(rep.truncated_blocks >= 1);
+        // 未超限原样
+        let small = vec!["短".to_string()];
+        let (out, rep) = cap_system_blocks(&small, 4000);
+        assert_eq!(out, small);
+        assert_eq!(rep.system_chars, 1);
+        // 单块超限头尾保留
+        let big = vec![format!("HEAD{}TAIL", "中".repeat(9000))];
+        let (out, rep) = cap_system_blocks(&big, 4000);
+        assert!(rep.system_chars <= 4000);
+        assert!(out[0].starts_with("HEAD") && out[0].ends_with("TAIL"));
+    }
+
+    #[test]
+    fn tool_budget_bounded_gap_not_fake_final() {
+        assert_eq!(tool_budget_state(0), ToolBudgetState::Ok);
+        assert_eq!(tool_budget_state(191), ToolBudgetState::Ok);
+        assert_eq!(tool_budget_state(192), ToolBudgetState::Warn);
+        assert_eq!(tool_budget_state(240), ToolBudgetState::Exhausted);
+        let gap = tool_budget_gap_directive(240);
+        assert!(gap.contains("240/240") && gap.contains("缺口")
+            && gap.contains("禁止判无解") && gap.contains("未验证"));
+        assert!(tool_budget_warn_directive(200).contains("200/240"));
+        assert!(BATCH_PROBE_DIRECTIVE.contains("一轮发齐")
+            && BATCH_PROBE_DIRECTIVE.contains("串行保序"));
+    }
+
+    #[test]
+    fn readonly_parallel_eligibility() {
+        assert!(is_readonly_tool("read_file", "{}"));
+        assert!(is_readonly_tool("recon_file", "{}"));
+        assert!(is_readonly_tool("env_check", "{}"));
+        assert!(!is_readonly_tool("env_check", "{\"need\":[\"nmap\"]}"));
+        assert!(is_readonly_tool("http_request", "{\"url\":\"https://x\"}"));
+        assert!(is_readonly_tool("http_request",
+            "{\"url\":\"https://x\",\"method\":\"GET\"}"));
+        assert!(!is_readonly_tool("http_request",
+            "{\"url\":\"https://x\",\"method\":\"POST\",\"body\":\"a\"}"));
+        for w in ["write_file", "run_command", "env_install",
+                  "extract_archive", "mcp_unknown"] {
+            assert!(!is_readonly_tool(w, "{}"), "{w} 须串行");
+        }
+    }
+
+    #[test]
+    fn write_ledger_blocks_same_content_other_path() {
+        let mut led = WriteContentLedger::new();
+        let body = "print('solve')\n".repeat(10);
+        let pending = std::collections::HashMap::new();
+        assert!(led.check("a/solve.py", &body, &pending).is_none());
+        led.record("a/solve.py", &body);
+        // 同路径重写放行（改文件正常路），换路径拦截
+        assert!(led.check("a/solve.py", &body, &pending).is_none());
+        assert!(led.check("./a\\solve.py", &body, &pending).is_none());
+        let block = led.check("b/solve2.py", &body, &pending)
+            .expect("同内容不同路径须拦截");
+        assert!(block.contains("同内容写拦截") && block.contains("a/solve.py"));
+        // 同批 pending 也拦；短内容不拦
+        let mut pend = std::collections::HashMap::new();
+        pend.insert(content_hash(&body), "x.py".to_string());
+        let mut led2 = WriteContentLedger::new();
+        assert!(led2.check("y.py", &body, &pend).is_some());
+        assert!(led.check("b/empty.py", "", &pending).is_none());
+        assert!(led.check("b/t.py", "x=1", &pending).is_none());
+    }
+
 }

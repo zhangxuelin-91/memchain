@@ -15,7 +15,10 @@ import { extractDeliverMarkers } from '../lib/deliverFile';
 import { DeliverableCard } from './Deliverables';
 import LaneRateTable from './LaneRateTable';
 import NarrationPanel from './NarrationPanel';
-import { deriveStepRows, splitKeyProcess } from '../lib/keyProcess';
+import {
+  deriveStepRows, shouldAutoFoldThinking, splitKeyProcess,
+  toolSummaryText,
+} from '../lib/keyProcess';
 import { copyText, errText } from '../lib/ui';
 import { useTokRate } from '../lib/tokRate';
 import { speakText, stopSpeaking } from '../lib/tts';
@@ -708,16 +711,53 @@ function TypingDots() {
   );
 }
 
-/** 思索/工具流程面板（0.4.95，0.7.7 B 路 DSH 折叠）：
- *  外层默认只关键点行——播报关键点（NarrationPanel）+
- *  最近关键步骤；小过程（工具/思考/播报明细/各路速率）
- *  全收进标题行单一折叠，点开回看全程。最终产物卡在
- *  MessageBody 置顶，不埋在过程与正文下面。 */
-function TracePanel({ trace, live }: {
+/** 思索/工具流程面板（0.4.95，0.7.7 B 路 DSH 折叠，
+ *  三槽位呈现）：关键过程区固定 思考→工具→正文 顺序
+ *  （正文 MessageBody 紧随本面板之后渲染）。思考槽在
+ *  工具或正文出现时自动折叠，用户手动展开过不自动折；
+ *  工具槽一行摘要默认闭合，与标题行共用同一 DSH 折叠
+ *  开关，点开回看工具/播报明细/各路速率。播报关键点
+ *  （NarrationPanel）与逐步验证行仍外显不藏折叠。最终
+ *  产物卡在 MessageBody 置顶，不埋在过程与正文下面。 */
+function TracePanel({ trace, live, hasBody }: {
   trace: NonNullable<Message['trace']>; live: boolean;
+  /** 正文槽是否已有内容（思考槽自动折叠触发条件之一） */
+  hasBody: boolean;
 }) {
   const [, setTick] = useState(0);
+  // 工具槽/DSH 小过程折叠：默认闭合（原口径不变）
   const [open, setOpen] = useState(false);
+  const split = splitKeyProcess(trace.events);
+  const { thinkingEvents, hiddenThinking, detailEvents,
+    hiddenDetail, toolCount, hasTool, detailCount } = split;
+  // 思考槽：仅「还在思考、工具与正文都没出现」时默认
+  // 展开看流式思考；历史轮/已进工具或正文默认折叠。
+  const [thinkOpen, setThinkOpen] = useState(
+    () => live && !hasTool && !hasBody);
+  // 用户手动展开过思考槽后，自动折叠不再抢方向盘
+  const thinkManualRef = useRef(false);
+  useEffect(() => {
+    if (shouldAutoFoldThinking({
+      hasTool, hasBody, manualExpanded: thinkManualRef.current,
+    })) setThinkOpen(false);
+  }, [hasTool, hasBody]);
+  const toggleThink = () => {
+    const next = !thinkOpen;
+    thinkManualRef.current = next;
+    setThinkOpen(next);
+  };
+  // 思考槽展开且贴在底部附近时跟随流式思考滚动；
+  // 用户上翻回看时不强拉（与正文流跟随口径一致）
+  const thinkBoxRef = useRef<HTMLDivElement>(null);
+  const lastThinkLen = thinkingEvents.length
+    ? thinkingEvents[thinkingEvents.length - 1].text.length : 0;
+  useEffect(() => {
+    const box = thinkBoxRef.current;
+    if (!box || !live || !thinkOpen) return;
+    if (box.scrollHeight - box.scrollTop - box.clientHeight < 60) {
+      box.scrollTop = box.scrollHeight;
+    }
+  }, [live, thinkOpen, thinkingEvents.length, lastThinkLen]);
   useEffect(() => {
     if (!live) return;
     const t = window.setInterval(() => setTick((x) => x + 1), 500);
@@ -725,17 +765,28 @@ function TracePanel({ trace, live }: {
   }, [live]);
   const secs = Math.max(0, Math.round(
     ((trace.endedAt ?? Date.now()) - trace.startedAt) / 1000));
-  const { detailEvents, hiddenDetail, toolCount, detailCount } =
-    splitKeyProcess(trace.events);
   // 逐步验证行：哪步执行中/实测结果/对证通过/卡在哪步
   const { rows: stepRows, hidden: hiddenSteps } =
     deriveStepRows(trace.events, live);
+  const toolSummary = toolSummaryText(trace.events);
+  const lastThink = thinkingEvents.length
+    ? thinkingEvents[thinkingEvents.length - 1].text
+      .replace(/\s+/g, ' ').trim() : '';
+  const evRow = (e: typeof trace.events[number], i: number) => (
+    <div key={i} className={`trace-ev k-${e.kind}`}>
+      <span className="trace-t">
+        {Math.max(0, Math.round((e.at - trace.startedAt) / 1000))}s
+      </span>
+      <span>{e.text}{(e.count ?? 1) > 1
+        ? `（同文合并 ×${e.count}）` : ''}</span>
+    </div>
+  );
   return (
     <div className={`trace-panel${live ? ' live' : ''}`}>
       <button type="button" className="trace-head"
         onClick={() => setOpen((o) => !o)}
         aria-expanded={open}
-        title={open ? '收起小过程' : '展开思考/工具/播报明细（小过程）'}>
+        title={open ? '收起小过程' : '展开工具/播报明细（小过程）'}>
         <span className="trace-dot" aria-hidden="true" />
         {live ? `正在深度思索 ${secs} 秒` : `思索 ${secs} 秒`}
         {toolCount ? ` · 工具 ${toolCount} 次` : ''}
@@ -745,6 +796,48 @@ function TracePanel({ trace, live }: {
       </button>
       <NarrationPanel events={trace.events} live={live}
         startedAt={trace.startedAt} detailOpen={open} />
+      {/* 槽位一 · 思考：工具/正文出现自动折（手动展开过除外） */}
+      {thinkingEvents.length > 0 && (
+        <div className="trace-slot" aria-label="思考">
+          <button type="button" className="trace-head trace-slot-head"
+            onClick={toggleThink} aria-expanded={thinkOpen}
+            title={thinkOpen ? '收起思考' : '展开思考'}>
+            <span className="trace-slot-label">
+              {thinkOpen ? '▾' : '▸'} 思考
+            </span>
+            <span className="trace-slot-summary">
+              {thinkOpen
+                ? `${thinkingEvents.length + hiddenThinking} 条`
+                : lastThink}
+            </span>
+          </button>
+          {thinkOpen && (
+            <div className="trace-events" ref={thinkBoxRef}>
+              {hiddenThinking > 0 && (
+                <div className="trace-ev trace-fold-hint">
+                  <span className="trace-t" aria-hidden="true" />
+                  <span>…更早 {hiddenThinking} 条思考未渲染（防卡顿）</span>
+                </div>
+              )}
+              {thinkingEvents.map(evRow)}
+            </div>
+          )}
+        </div>
+      )}
+      {/* 槽位二 · 工具：一行摘要默认闭合，展开即 DSH 小过程 */}
+      {detailEvents.length > 0 && (
+        <div className="trace-slot" aria-label="工具">
+          <button type="button" className="trace-head trace-slot-head"
+            onClick={() => setOpen((o) => !o)} aria-expanded={open}
+            title={open ? '收起工具明细' : '展开工具明细'}>
+            <span className="trace-slot-label">
+              {open ? '▾' : '▸'} {toolCount > 0
+                ? `工具 ${toolCount} 次` : '小过程'}
+            </span>
+            <span className="trace-slot-summary">{toolSummary}</span>
+          </button>
+        </div>
+      )}
       {/* 0.7.3 关键步骤常显 + 0.7.7 逐步验证：逐行显
           执行中/实测结果/对证通过/卡在这步，不藏折叠里；
           更早步骤在折叠事件流回看 */}
@@ -778,21 +871,12 @@ function TracePanel({ trace, live }: {
                 关键步骤与对证结果在外层逐步行</span>
             </div>
           )}
-          {detailEvents.map((e, i) => (
-            <div key={i} className={`trace-ev k-${e.kind}`}>
-              <span className="trace-t">
-                {Math.max(0, Math.round((e.at - trace.startedAt) / 1000))}s
-              </span>
-              <span>{e.text}{(e.count ?? 1) > 1
-                ? `（同文合并 ×${e.count}）` : ''}</span>
-            </div>
-          ))}
+          {detailEvents.map(evRow)}
         </div>
       )}
     </div>
   );
 }
-
 export default function ChatView({ messages, sessionId = null, sessionTitle = '当前对话', consoleOpen = false, favoriteKeys, onToggleFavorite, onFavoriteMany, onEditAssistant, jumpRequest, busy, ctx, typing = false, onMessageAction, onAsk, onQuote, onQuoteMany, onExplain, onSaveMemory, onNotice, onExportDocument, tts }: ChatViewProps) {
   const pct = (v: number) => `${Math.max(0, Math.min(1, v)) * 100}%`;
   const tokRate = useTokRate();
@@ -1287,8 +1371,11 @@ export default function ChatView({ messages, sessionId = null, sessionTitle = '�
                     && <span className="msg-edit-mark" title="这条回复已被你修正，后续上下文以修正版为准">已修正</span>}
                 </div>
               )}
+              {/* 三槽位固定顺序：思考→工具（TracePanel 内）
+                  →正文（下方 MessageBody）；正文一出现思考槽
+                  自动折叠（手动展开过除外） */}
               {m.role === 'assistant' && m.trace && (
-                <TracePanel trace={m.trace}
+                <TracePanel trace={m.trace} hasBody={!!m.text?.trim()}
                   live={!!typing && i === messages.length - 1 && !m.trace.endedAt} />
               )}
               {m.text

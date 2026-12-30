@@ -140,11 +140,11 @@ pub fn flag_provenance(flag: &str, events: &[ToolEvent]) -> FlagProvenance {
             continue;
         }
         seen = true;
-        // 来源分级纵深：静态读取事件即使旧帧误标 verified
-        // 也只算候选；未完成否决标记同理（跨题型通用）
-        let tier_ok = crate::blackboard::is_execution_tool(&e.name)
-            && !crate::blackboard::output_unfinished_veto(&e.summary);
-        if tier_ok && e.verified && !is_thin_echo(flag, &e.summary) {
+        // 接地绑 checker：命令类须 checker/校验器/服务端
+        // 提交/测试框架/原程序（event_grounds_flag），自写
+        // 脚本 print 同事件自印 verified 也只算候选
+        if crate::blackboard::event_grounds_flag(e)
+            && e.verified && !is_thin_echo(flag, &e.summary) {
             return FlagProvenance::Verified;
         }
     }
@@ -155,13 +155,14 @@ pub fn flag_provenance(flag: &str, events: &[ToolEvent]) -> FlagProvenance {
     }
 }
 
-/// flag 接地来源：逐字出现在哪些路的未出错真工具输出里
-/// （GOAL 来源查/独立查共用）。空 = 纯模型自述，未接地；
+/// flag 接地来源：逐字出现在哪些路的 checker/校验器/
+/// 服务端提交/测试框架输出里（GOAL 来源查/独立查共用，
+/// 自写脚本 print 只算候选不接地）。空 = 未接地；
 /// 含写 GOAL 者本人之外的路 = 独立验证者已见同一 flag。
 pub fn flag_grounding_sources(flag: &str, events: &[ToolEvent]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for e in events {
-        if !e.is_error && crate::blackboard::is_execution_tool(&e.name)
+        if crate::blackboard::event_grounds_flag(e)
             && e.flags.iter().any(|f| f == flag)
             && !out.contains(&e.source) {
             out.push(e.source.clone());
@@ -233,20 +234,29 @@ mod tests {
             verified,
             is_error,
             summary: summary.into(),
+            args_summary: String::new(),
             created_ms: 0,
         }
+    }
+    fn ev_args(name: &str, args: &str, flags: &[&str], verified: bool,
+        summary: &str) -> ToolEvent {
+        let mut e = ev(name, flags, verified, false, summary);
+        e.args_summary = args.into();
+        e
     }
 
     #[test]
     fn g6_provenance_same_event_only_no_wash() {
         let flag = "flag{r3al_9f2}";
-        // 真校验：同事件未出错+验证成功+含 flag+输出有料
-        let real = vec![ev("run_command", &[flag], true, false,
+        // 真校验：checker 命令同事件未出错+验证成功+含 flag
+        let real = vec![ev_args("run_command", "python checker.py flag{r3al_9f2}",
+            &[flag], true,
             "checker for vault level3: flag{r3al_9f2} correct, score 100")];
         assert_eq!(flag_provenance(flag, &real), FlagProvenance::Verified);
-        // echo 洗白：输出≈flag+correct 薄回显，降级候选
-        let echo = vec![ev("run_command", &[flag], true, false,
-            "flag{r3al_9f2} correct")];
+        // echo/自写脚本洗白：输出再像校验通过也只算候选
+        let echo = vec![ev_args("run_command", "python solve.py",
+            &[flag], true,
+            "checker vault level3 flag{r3al_9f2} correct score 100")];
         assert_eq!(flag_provenance(flag, &echo), FlagProvenance::CandidateOnly);
         // 跨事件拼凑：A 事件验证成功无 flag + B 事件有 flag 未验证
         let cross = vec![
@@ -265,7 +275,8 @@ mod tests {
     #[test]
     fn g6_final_gate_downgrades_unverified_keeps_verified() {
         let task = "题目示例 flag{example_123}，解出真 flag";
-        let events = vec![ev("run_command", &["flag{r3al_9f2}"], true, false,
+        let events = vec![ev_args("run_command", "./checker flag{r3al_9f2}",
+            &["flag{r3al_9f2}"], true,
             "checker vault level3 flag{r3al_9f2} correct score 100")];
         let text = "结论 flag{r3al_9f2}，另猜 flag{guessed_1}，示例 flag{example_123}";
         let (out, down) = gate_final_flags(text, task, &events);
@@ -285,8 +296,22 @@ mod tests {
         bad.source = "路2".into();
         let events = vec![bad,
             ev("http_request", &[flag], false, false, "resp flag{r3al_9f2} ok")];
-        // 出错事件不算接地；同 flag 只记未出错来源
+        // 出错事件不算接地；服务端响应算接地
         assert_eq!(flag_grounding_sources(flag, &events), vec!["路1".to_string()]);
+        // 自写脚本 print/静态读取只候选；checker/pytest/curl 接地
+        for (args, grounds) in [
+            ("python solve.py", false), ("echo flag{r3al_9f2}", false),
+            ("cat checker_notes.md", false), ("python check.py", false),
+            ("python checker.py x", true), ("pytest -q", true),
+            ("curl https://x/submit -d flag=x", true), ("./chall", true),
+        ] {
+            let evs = vec![ev_args("run_command", args, &[flag], false,
+                "out flag{r3al_9f2}")];
+            assert_eq!(!flag_grounding_sources(flag, &evs).is_empty(),
+                grounds, "{args}");
+            assert_eq!(flag_provenance(flag, &evs),
+                FlagProvenance::CandidateOnly, "{args} 未验证只候选");
+        }
         assert!(flag_grounding_sources("flag{nope_1}", &events).is_empty());
     }
 

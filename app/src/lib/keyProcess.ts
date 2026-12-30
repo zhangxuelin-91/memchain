@@ -17,18 +17,31 @@ export const OUTER_KEYPOINTS = 5;
 /** 折叠内小过程渲染封顶（日志实测单轮 tool 615 条） */
 export const DETAIL_RENDER_CAP = 300;
 
+/** 三槽位分类：思考槽只收思考流，工具槽收工具及其余
+ *  小过程（播报快照归 NarrationPanel 关键点外显） */
+export const isThinkingEvent = (e: KeyProcessEvent): boolean =>
+  e.kind === 'reasoning' || e.kind === 'thinking';
+export const isToolEvent = (e: KeyProcessEvent): boolean =>
+  e.kind === 'tool-start' || e.kind === 'tool-done'
+  || e.kind === 'tool-error';
+
 export interface KeyProcessSplit<E extends KeyProcessEvent> {
   /** 外层关键步骤行（最近 OUTER_KEY_STEPS 条，时间正序） */
   outerKeySteps: E[];
   /** 被折叠的更早关键步骤条数 */
   hiddenKeySteps: number;
-  /** 折叠内事件流（播报快照除外；超长跑封顶最近
-   *  DETAIL_RENDER_CAP 条防点开卡顿，更早只计数） */
+  /** 思考槽事件（封顶同 DETAIL_RENDER_CAP，更早只计数） */
+  thinkingEvents: E[];
+  hiddenThinking: number;
+  /** 工具槽折叠内事件流（思考/播报快照除外；超长跑封顶
+   *  最近 DETAIL_RENDER_CAP 条防点开卡顿，更早只计数） */
   detailEvents: E[];
   hiddenDetail: number;
   /** 工具调用次数（tool-start） */
   toolCount: number;
-  /** 折叠内小过程条数（折叠标题计数用） */
+  /** 是否已有任一工具事件（思考槽自动折叠触发条件之一） */
+  hasTool: boolean;
+  /** 折叠内小过程条数（折叠标题计数用，含思考槽） */
   detailCount: number;
 }
 
@@ -36,15 +49,40 @@ export function splitKeyProcess<E extends KeyProcessEvent>(
   events: E[],
 ): KeyProcessSplit<E> {
   const keySteps = events.filter((e) => e.key);
-  const detailEvents = events.filter((e) => e.kind !== 'narration');
+  const thinking = events.filter(isThinkingEvent);
+  const detailEvents = events.filter(
+    (e) => e.kind !== 'narration' && !isThinkingEvent(e));
   return {
     outerKeySteps: keySteps.slice(-OUTER_KEY_STEPS),
     hiddenKeySteps: Math.max(0, keySteps.length - OUTER_KEY_STEPS),
+    thinkingEvents: thinking.slice(-DETAIL_RENDER_CAP),
+    hiddenThinking: Math.max(0, thinking.length - DETAIL_RENDER_CAP),
     detailEvents: detailEvents.slice(-DETAIL_RENDER_CAP),
     hiddenDetail: Math.max(0, detailEvents.length - DETAIL_RENDER_CAP),
     toolCount: events.filter((e) => e.kind === 'tool-start').length,
-    detailCount: detailEvents.length,
+    hasTool: events.some(isToolEvent),
+    detailCount: thinking.length + detailEvents.length,
   };
+}
+
+/** 思考槽自动折叠判定：工具或正文一出现就折；用户手动
+ *  展开过则不自动折（手动收起后 manualExpanded 复位，
+ *  但触发条件不再变化时不会被重新打开） */
+export function shouldAutoFoldThinking(opts: {
+  hasTool: boolean; hasBody: boolean; manualExpanded: boolean;
+}): boolean {
+  return (opts.hasTool || opts.hasBody) && !opts.manualExpanded;
+}
+
+/** 工具槽一行摘要：最近一条工具事件压成单行（无工具
+ *  事件时退到最近一条小过程；都没有返回空串） */
+export function toolSummaryText<E extends KeyProcessEvent>(
+  events: E[],
+): string {
+  const last = [...events].reverse().find(isToolEvent)
+    ?? [...events].reverse().find(
+      (e) => e.kind !== 'narration' && !isThinkingEvent(e));
+  return last ? last.text.replace(/\s+/g, ' ').trim() : '';
 }
 
 /** 关键点行外层截断：保序取前 OUTER_KEYPOINTS 行，

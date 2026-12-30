@@ -11,7 +11,7 @@
 // 密钥纪律：API key/SMTP 授权码只在 data/credentials.json（0600）
 // 与环境变量里，core 按需读取，sidecar 不接触、不回显。
 import { createServer } from 'node:http';
-import { bootstrapPrompt, estimateTokensJs, explorePrompt, makeSuperBoard, reasonPrompt } from './super-board.mjs';
+import { bootstrapPrompt, capSystemPrompt, estimateTokensJs, explorePrompt, makeSuperBoard, reasonPrompt, SYSTEM_PROMPT_CAP_CHARS, TOOL_CALL_SOFT_CAP } from './super-board.mjs';
 import { createNarrator, createEventDeduper } from './narration.mjs';
 import { evidenceChainWp, salvagePartial } from './innovation.mjs';
 import { isDegraded, runWithFailover, sanitizeLaneState } from './failover.mjs';
@@ -157,7 +157,18 @@ const dataDir = resolve(dunce(process.env.MEMCHAIN_DATA_DIR) || join(here, '..',
 const dbPath = join(dataDir, 'memchain.db');
 const credPath = join(dataDir, 'credentials.json');
 const port = +(process.env.MEMCHAIN_PORT || 17890);
-const VERSION = '0.7.17';
+const VERSION = '0.7.18';
+// 内核命名同源：BEST内核，版本以 core health 的
+// kernelVersion/coreVersion 为准（sidecar VERSION 是
+// 代码版本，两者同显、不同版 coreMismatch 明示）
+const KERNEL_NAME = 'BEST内核';
+const kernelVersionOf = () =>
+  lastHealthBody?.kernelVersion || lastHealthBody?.coreVersion || null;
+const kernelLabel = () => {
+  const v = kernelVersionOf();
+  return v ? `${KERNEL_NAME} ${v}（coreVersion=${v}）`
+    : `${KERNEL_NAME}（coreVersion=未知·旧core或未启动）`;
+};
 // 默认工作区：壳传 MEMCHAIN_WORKSPACE=AppData/workspace 并预创建；
 // 无壳直跑时回退应用根 workspace。目录建不出来（被同名文件占、权限、
 // 只读安装目录）时退到数据目录下 workspace 再退用户目录，宁可换个
@@ -695,11 +706,13 @@ async function healthBodyFast() {
     workspace: workspaceRoot };
   if (!startupDone)
     return { ...base, version: VERSION, codeVersion: VERSION, coreVersion: null,
+      kernelName: KERNEL_NAME, kernelVersion: null,
       coreMismatch: true,
       dbRecovered: null, updateSource: null, channel: null,
       mail: null, degraded: true, starting: true, core: !!coreBin() };
   if (!coreBin())
     return { ...base, version: VERSION, codeVersion: VERSION, coreVersion: null,
+      kernelName: KERNEL_NAME, kernelVersion: null,
       coreMismatch: true,
       dbRecovered: null, updateSource: null, channel: null,
       mail: null, degraded: true, core: false };
@@ -709,17 +722,23 @@ async function healthBodyFast() {
     fresh = await Promise.race([refresh, delayMs(850).then(() => null)]);
   if (fresh)
     return { ...fresh, ...base, core: true,
+      kernelName: fresh.kernelName || KERNEL_NAME,
+      kernelVersion: fresh.kernelVersion || fresh.coreVersion || null,
       coreVersion: fresh.coreVersion || null,
       coreMismatch: fresh.coreVersion !== VERSION };
   if (lastHealthBody) {
     const proc = channels.health.proc;
     return { ...lastHealthBody, ...base, degraded: true,
+      kernelName: lastHealthBody.kernelName || KERNEL_NAME,
+      kernelVersion: lastHealthBody.kernelVersion
+        || lastHealthBody.coreVersion || null,
       coreVersion: lastHealthBody.coreVersion || null,
       coreMismatch: lastHealthBody.coreVersion !== VERSION,
       healthStaleMs: Date.now() - lastHealthAt,
       core: !!(proc && !proc.killed) };
   }
   return { ...base, version: VERSION, codeVersion: VERSION, coreVersion: null,
+      kernelName: KERNEL_NAME, kernelVersion: null,
     coreMismatch: true,
     dbRecovered: null, updateSource: null, channel: null,
     mail: null, degraded: true, core: true };
@@ -2404,10 +2423,12 @@ async function superMultiCompute(b, onEvent = () => {}, signal) {
         task = `${arb.blocks[0].text}\n\n${task}`;
         b = { ...b, kbSummaryInjected: true };
         onEvent({ event: 'progress', kind: 'knowledge-inject',
+          kernelName: KERNEL_NAME, coreVersion: kernelVersionOf(),
           text: `知识库 top${Math.min(3, hits.length)} 摘要已一次性注入全路（含队友路同等摘要，${arb.totalChars} 字），后续轮次只带增量事实不重复注入` });
       }
     } catch {
       onEvent({ event: 'progress', kind: 'knowledge-inject',
+          kernelName: KERNEL_NAME, coreVersion: kernelVersionOf(),
         text: '知识库摘要检索失败：本机路回落逐路注入，队友路本轮无知识注入（已明示，不假装同等）' });
     }
   }
@@ -2424,7 +2445,8 @@ async function superMultiCompute(b, onEvent = () => {}, signal) {
     onEvent({ event: 'progress', kind: 'board', agent: '黑板', text: '', board: snap });
     const sig = snap.facts.length + snap.intents.length;
     if (sig !== lastBoardSignal) { lastBoardSignal = sig; wakeBoard(); }
-  }, { intentQuota: Math.max(6, allSlots.length * 2) });
+  }, { intentQuota: Math.max(6, allSlots.length * 2),
+    kernelVersion: kernelVersionOf() });
   // 侦察画像先行+假设锦标赛开局播种（提速文献）
   const reconSeed = board.seedReconTournament(
     Array.isArray(b.attachments) ? b.attachments : []);
@@ -2480,8 +2502,9 @@ async function superMultiCompute(b, onEvent = () => {}, signal) {
           } catch { /* 预热失败不挡主链，黑板轨迹留痕 */ }
         }
         board.logTrace('board', 'memory-warmup',
-          `查询 ${queries.length} 条，注入 ${added}，门控拒 ${rejected}，耗时 ${Date.now() - tWarm}ms`);
+          `${kernelLabel()} 查询 ${queries.length} 条，注入 ${added}，门控拒 ${rejected}，耗时 ${Date.now() - tWarm}ms`);
         onEvent({ event: 'progress', kind: 'memory-warmup',
+          kernelName: KERNEL_NAME, coreVersion: kernelVersionOf(),
           text: `记忆预热：注入 ${added} 条，门控拒 ${rejected} 条（${Date.now() - tWarm}ms）` });
         return added;
       })();
@@ -2504,6 +2527,11 @@ async function superMultiCompute(b, onEvent = () => {}, signal) {
     : Math.min(20000000, Math.max(10000,
       Math.trunc(Number(b.tokenBudget)) || 1500000));
   let budgetStopped = false;
+  // 单任务工具总量有界镜像（全路合计软上限 240）：core
+  // 每路调用各自计数，sidecar 跨路跨轮累计触顶熔断，
+  // 明示缺口不假终局（未突破阶梯在总量内轮换）
+  let toolCallsUsed = 0;
+  let toolBudgetStopped = false;
   // 规划 token 预算：bootstrap+reason+汇总（主路职责）输出
   // 上限 = 总预算 20%（缺省 30 万），占比触顶跳过 reason/
   // 汇总、bootstrap 超限只停首路；执行 token 留给 explore。
@@ -2581,14 +2609,50 @@ async function superMultiCompute(b, onEvent = () => {}, signal) {
     // flags/verified/outputHash 透传（result 摘要截 300 字
     // 不漏中段 flag）；旧队友机帧无预扫描字段时黑板按
     // result 摘要兜底扫描。
-    if (ev.event === 'tool' && (ev.phase === 'done' || ev.phase === 'error'))
+    if (ev.event === 'tool' && (ev.phase === 'done' || ev.phase === 'error')) {
+      toolCallsUsed++;
+      if (toolCallsUsed >= TOOL_CALL_SOFT_CAP && !toolBudgetStopped
+        && !board.goal) {
+        toolBudgetStopped = true;
+        budgetStopped = true;
+        board.logTrace('board', 'tool-budget-gap',
+          `${kernelLabel()} tool_calls_used=${toolCallsUsed}/${TOOL_CALL_SOFT_CAP} 单任务工具总量触顶，停全部路明示缺口`);
+        onEvent({ event: 'progress', kind: 'tool-budget-gap',
+          kernelName: KERNEL_NAME, kernelVersion: kernelVersionOf(),
+          coreVersion: kernelVersionOf(),
+          tool_calls_used: toolCallsUsed,
+          tool_call_cap: TOOL_CALL_SOFT_CAP,
+          text: `【工具预算缺口】单任务工具调用已达软上限 ${toolCallsUsed}/${TOOL_CALL_SOFT_CAP}（全路合计、总量有界），停全部路用已有黑板交付；未突破/未验证明示缺口，不报达成、不判无解，用户发继续可再跑` });
+        laneCtl.forEach(c => c.abort());
+      }
       board.recordToolEvent({ source: `路${i + 1}`, name: ev.name,
         output: ev.result || '', flags: ev.flags,
         verified: ev.verified, hash: ev.outputHash,
         args: ev.args || '', isError: ev.phase === 'error' });
+    }
+  };
+  // 每路每轮提示入帽 ≤4000（Skill/黑板正文入帽截断
+  // 注明），诊断/日志事件记 system_chars
+  const capLanePrompt = (prompt, label) => {
+    // 每路自知：身份行前置（忆链由 BEST 制作+BEST内核+
+    // coreVersion 同显），入 4000 帽头段保留不被截
+    const identity = `【运行时身份·宿主注入】你是忆链 MemChain（记忆的忆、链接的链），由 BEST 制作，运行${kernelLabel()}。问你是谁/什么内核/什么架构直接据此答，禁止用工具查日志自证。\n`;
+    const capped = capSystemPrompt(identity + String(prompt ?? ''));
+    board.logTrace(label, 'system_chars',
+      `${kernelLabel()} system_chars=${capped.length} system_cap=${SYSTEM_PROMPT_CAP_CHARS}`
+      + ` prompt_chars=${String(prompt ?? '').length}`
+      + ` tool_calls_used=${toolCallsUsed}/${TOOL_CALL_SOFT_CAP}`);
+    onEvent({ event: 'progress', kind: 'system-chars', agent: label,
+      kernelName: KERNEL_NAME, kernelVersion: kernelVersionOf(),
+      coreVersion: kernelVersionOf(),
+      system_chars: capped.length, system_cap: SYSTEM_PROMPT_CAP_CHARS,
+      tool_calls_used: toolCallsUsed, tool_call_cap: TOOL_CALL_SOFT_CAP,
+      text: `${label} ${kernelLabel()} system_chars=${capped.length}/${SYSTEM_PROMPT_CAP_CHARS}` });
+    return capped;
   };
   let runningLanes = 0;
   const runLane = async (i, prompt, phase) => {
+    prompt = capLanePrompt(prompt, `路${i + 1} ${labels[i]}`);
     runningLanes++;
     try {
     const t0 = Date.now();
@@ -3239,7 +3303,9 @@ async function superMultiCompute(b, onEvent = () => {}, signal) {
     final = `目标已由 ${board.goal.who} 达成：${board.goal.text}\n\n${evidenceChainWp(board.snapshot())}\n\n${board.render()}\n${board.renderTrace()}`;
   } else {
     final = okSteps.map(x => x.text).join('\n\n')
-      + (budgetStopped ? `\n\n（token 预算熔断：累计约 ${totalTokens()} 触顶 ${tokenBudget}，未再开汇总调用，以上为各路原文与黑板）\n${board.render()}` : '');
+      + (toolBudgetStopped
+        ? `\n\n【工具预算缺口】单任务工具调用已达软上限 ${toolCallsUsed}/${TOOL_CALL_SOFT_CAP}（全路合计、总量有界），未再开汇总调用；未突破/未验证部分即缺口，不是无解结论，用户发继续可再跑。\n${board.render()}`
+        : budgetStopped ? `\n\n（token 预算熔断：累计约 ${totalTokens()} 触顶 ${tokenBudget}，未再开汇总调用，以上为各路原文与黑板）\n${board.render()}` : '');
     if (okSteps.length > 1 && !budgetStopped
       && (!planningBudget || planningTokens < planningBudget)) {
       const sl = healthyLane();
@@ -3257,10 +3323,10 @@ async function superMultiCompute(b, onEvent = () => {}, signal) {
         // 三份重复（职责只限裁决冲突/汇总，不重新解题）。
         const trimStep = t => t.length <= 3000 ? t
           : `${t.slice(0, 1500)}\n…（中段省略，事实见黑板）…\n${t.slice(-1500)}`;
-        const sumPrompt = summaryPrompt(board.renderCompact(),
+        const sumPrompt = capLanePrompt(summaryPrompt(board.renderCompact(),
           okEntries.map(({ x, i }) => ({
             agent: i < settled.length ? `路${i + 1} ${labels[i]}` : x.agent,
-            text: trimStep(x.text) })));
+            text: trimStep(x.text) }))), `路${sl + 1} ${labels[sl]} 汇总`);
         meters[sl].promptEst += estimateTokensJs(sumPrompt);
         let sumProduced = false;
         const sumResult = await runWithFailover({
@@ -3339,7 +3405,7 @@ async function superMultiCompute(b, onEvent = () => {}, signal) {
   planningEvent('规划收尾',
     ` · 总输出约 ${totalTokens()}，规划占比 ${totalTokens() ? Math.round(planningTokens / totalTokens() * 100) : 0}%`);
   board.logTrace('board', 'planning-budget',
-    `规划 token 约 ${planningTokens}/${planningBudget || '不限'}，总输出约 ${totalTokens()}`);
+    `${kernelLabel()} 规划 token 约 ${planningTokens}/${planningBudget || '不限'}，总输出约 ${totalTokens()}`);
   steps.push({ agent: '黑板', phase: 'fact-intent',
     text: `${board.render()}\n${board.renderTrace()}` });
   const completedAvg = (() => {
@@ -3385,6 +3451,7 @@ async function superMultiCompute(b, onEvent = () => {}, signal) {
     finalMode: b.mode || 'execute',
     modeSource: b.modeSource || 'request',
     solvingContext: b.solvingContext === true,
+    kernelName: KERNEL_NAME, kernelVersion: kernelVersionOf(),
     coreVersion: lastHealthBody?.coreVersion || null,
     usage: { prompt: efficiency.promptTokensEst || 0,
       reply: laneTotal, total: (efficiency.promptTokensEst || 0) + laneTotal,
@@ -4139,7 +4206,7 @@ const server = createServer({ maxHeaderSize: 65536 }, async (req, res) => {
         + ` 最终mode=${mb.mode} 来源=${mb.modeSource}`
         + ` solvingContext=${solvingContext}`
         + (solvingReasons.length ? `（${solvingReasons.join('、')}）` : '')
-        + ` coreVersion=${lastHealthBody?.coreVersion || '未知(旧core)'}`;
+        + ` ${kernelLabel()}`;
       // 在途去重必须在本 SSE 路由做：0.4.98 起 /api/multi
       // 先于 dispatchRoute 命中，dispatch 里的指纹去重与
       // 动态超时成了死代码，双击同任务真跑两遍。
@@ -4160,12 +4227,17 @@ const server = createServer({ maxHeaderSize: 65536 }, async (req, res) => {
       const clientCtl = new AbortController();
       res.once('close', () => { if (!res.writableEnded) clientCtl.abort(); });
       const sse = o => { if (!res.writableEnded && !res.destroyed) res.write('data: ' + JSON.stringify(o) + '\n\n'); };
-      sse({ memchain_event: { event: 'progress', kind: 'multi-start', text: '多智能体已启动，各路并行执行中' } });
+      sse({ memchain_event: { event: 'progress', kind: 'multi-start',
+        kernelName: KERNEL_NAME, kernelVersion: kernelVersionOf(),
+        coreVersion: lastHealthBody?.coreVersion || null,
+        text: `多智能体已启动，各路并行执行中（${kernelLabel()}）` } });
       // mode 来源进 trace（前端原样入轨迹、诊断可解析）
       sse({ memchain_event: { event: 'progress', kind: 'mode',
         text: modeTraceText, requestedMode, finalMode: mb.mode,
         modeSource: mb.modeSource, solvingContext,
-        solvingContextReasons: solvingReasons, coreVersion: lastHealthBody?.coreVersion || null } });
+        solvingContextReasons: solvingReasons,
+        kernelName: KERNEL_NAME, kernelVersion: kernelVersionOf(),
+        coreVersion: lastHealthBody?.coreVersion || null } });
       // 原始帧去重（0.7.4）：剪枝/汇总模板同文只转发一次，
       // 重复只计数、终局合并报 ×N（叙述层照常吃全量计数）
       const rawDeduper = createEventDeduper();
@@ -4236,6 +4308,13 @@ const server = createServer({ maxHeaderSize: 65536 }, async (req, res) => {
             || Math.ceil(finalText.length / 2); // 无 usage 按产出估，防预算永不扣
           budgetLeft -= used;
         }
+        if (/工具预算缺口/.test(finalText)) {
+          sse({ memchain_event: { event: 'progress', kind: 'tool-budget-gap',
+            kernelName: KERNEL_NAME, kernelVersion: kernelVersionOf(),
+            coreVersion: lastHealthBody?.coreVersion || null,
+            text: `单任务工具调用总量已触顶（软上限 240，${kernelLabel()}），明示缺口停续跑、不假终局；用户发继续可再跑新一轮` } });
+          break;
+        }
         if (!unbroken || verifiedDone || clientCtl.signal.aborted
             || !(solvingContext || mb.mode === 'execute')) break;
         if (mb.tokenBudget !== 0 && budgetLeft <= 0) {
@@ -4261,11 +4340,13 @@ const server = createServer({ maxHeaderSize: 65536 }, async (req, res) => {
           out.solvingContext = solvingContext;
           out.coreVersion = out.coreVersion
             || lastHealthBody?.coreVersion || null;
+          out.kernelName = out.kernelName || KERNEL_NAME;
+          out.kernelVersion = out.kernelVersion || out.coreVersion || null;
           out.codeVersion = VERSION;
           out.coreMismatch = out.coreVersion !== VERSION;
           if (out.coreMismatch) sse({ memchain_event: {
             event: 'progress', kind: 'core-mismatch',
-            text: `core 与代码不同版（core=${out.coreVersion || '未知'} 代码=${VERSION}），本轮机制以旧 core 为准，装同版安装包后才可证新机制生效` } });
+            text: `${KERNEL_NAME} 与代码不同版（coreVersion=${out.coreVersion || '未知'} 代码=${VERSION}），本轮机制以旧 core 为准，装同版安装包后才可证新机制生效` } });
           const laneTotal = Math.max(laneAggTokens,
             [...laneTokens.values()].reduce((a, n) => a + n, 0));
           const u = out.usage && typeof out.usage === 'object'

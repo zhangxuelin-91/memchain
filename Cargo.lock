@@ -572,7 +572,7 @@ dependencies = [
 
 [[package]]
 name = "memchain-core"
-version = "0.7.17"
+version = "0.7.18"
 dependencies = [
  "base64 0.22.1",
  "flate2",

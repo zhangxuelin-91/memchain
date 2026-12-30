@@ -490,7 +490,8 @@ mod tests {
         (0..n).map(|i| ToolEvent {
             id: i, source: "t".into(), name: "x".into(),
             hash: "h".into(), flags: vec![], verified: false,
-            is_error: false, summary: String::new(), created_ms: 0 })
+            is_error: false, summary: String::new(),
+            args_summary: String::new(), created_ms: 0 })
             .collect()
     }
     #[test]

@@ -236,6 +236,10 @@ html[data-theme="dark"] .track .l3{background:repeating-linear-gradient(45deg,#3
 .trace-ev.k-reasoning{opacity:.8}
 .trace-key-steps{margin:6px 0 2px 3px;padding:6px 0 6px 12px;border-left:2px solid var(--accent,#7ab8ff);display:flex;flex-direction:column;gap:4px;font-size:12.5px}
 .trace-ev.key-step{color:var(--text)}
+/* 三槽位（思考→工具→正文）：槽位头一行摘要，超长省略不换行 */
+.trace-slot-head{width:100%;white-space:nowrap;overflow:hidden}
+.trace-slot-label{flex:none;font-weight:600;color:var(--text)}
+.trace-slot-summary{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 
 /* 0.7.7 B 路：关键点外显+小过程折叠+最终产物置顶（只加新类） */
 .trace-fold-hint{color:var(--muted);font-size:12px}

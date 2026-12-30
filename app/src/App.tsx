@@ -1601,7 +1601,11 @@ export default function App() {
       <>
         <h3>关于</h3>
         <div className="set-row"><div className="info"><b>忆链 MemChain</b>
-          <p>换模型，不换记忆 · TAG + RAG + SLC 分层记忆</p></div></div>
+          <p>由 BEST 制作 · 换模型，不换记忆 · TAG + RAG + SLC 分层记忆</p></div></div>
+        <div className="set-row"><div className="info"><b>BEST 内核</b>
+          <p>{s.health?.coreVersion
+            ? `BEST 内核 ${s.health.coreVersion}（coreVersion=${s.health.coreVersion}）`
+            : 'BEST 内核版本未知（旧 core 未自报 coreVersion）'}</p></div></div>
         <div className="set-row"><div className="info"><b>版本</b>
           <p>{s.health?.version ?? '本地服务未连接，读不到版本'}
             {s.health?.channel ? ` · ${s.health.channel === 'debug' ? '调试' : '正式'}通道` : ''}
