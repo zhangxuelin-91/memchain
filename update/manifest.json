@@ -4,8 +4,8 @@
   "sha256": "b410f1fabe02e6ae9e19e9f140e670175694e12221f66bbd0b8be8d81bc0a1dd",
   "notes": "0.7.17：前端全面打磨（每模块光晕跟随鼠标量化步进、交付卡引用到对话全入口接线、自知无模型直答不劫持）+CTF巧路（题面异常清单逐项交代、假设解释异常先验、穷举让位巧路探针）；含core改动须装≥0.7.17安装包，installer沿用0.7.16待回填",
   "installer": {
-    "version": "0.7.16",
-    "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.7.16/MemChain_0.7.16_x64-setup.exe",
-    "sha256": "5df9cc96fdb3a8d46cfd6d36924003b714ef3acc17e20c2d603ce0bbe2723713"
+    "version": "0.7.17",
+    "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.7.17/MemChain_0.7.17_x64-setup.exe",
+    "sha256": "0071c82dac292a73704d53e7e53731410b97a73adb438391ae36a444909fc5bd"
   }
 }
