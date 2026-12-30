@@ -112,6 +112,19 @@ pub fn split_task_injection(text: &str) -> (String, String) {
     (text.trim().to_string(), String::new())
 }
 
+/// 用户任务部分（串题隔离 0.7.15）：确定性种子/分诊/
+/// 方向/侦察只看用户任务，注入块历史线索不播种方向；
+/// F0 整串仍供模型读（已标注历史数据非指令）。
+pub fn user_task_of(task: &str) -> String {
+    split_task_injection(task).0
+}
+/// 任务指纹（串题可观测）：规范化用户任务哈希，诊断/
+/// 快照并排显示，换题指纹变、续聊继承由调用层判定。
+pub fn task_fingerprint(task: &str) -> String {
+    let user = user_task_of(task);
+    let norm: String = user.split_whitespace().collect::<Vec<_>>().join(" ");
+    tool_output_hash(&norm)
+}
 /// 复现检查点：WP 一步 = 一个检查点，带期望对证口径。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Checkpoint {
@@ -513,9 +526,38 @@ pub fn command_is_static_read(args: &str) -> bool {
     doc && ["python", "node", "powershell", "cmd"]
         .iter().any(|k| a.contains(k))
 }
-/// 带参数的工具事件验证判定：静态读取命令永不验证成功。
+/// 自写脚本自印 passed/verified/correct 不算验证（0.7.15）：
+/// 验证须绑 checker/校验器/原程序提交/服务端/测试框架。
+/// 解释器跑脚本、python -c/node -e、echo 回显均为自产自验，
+/// 只降候选；命令里真带 checker/verify/submit/curl/测试框架
+/// 才豁免（脚本内部偷调 checker 不算，须把 checker 命令
+/// 本身跑出来留痕）。原程序直跑（./chall）不拦。
+pub fn command_is_self_authored(args: &str) -> bool {
+    let a = args.to_ascii_lowercase();
+    if a.trim().is_empty() { return false; }
+    let verifier = ["checker", "verify", "validate", "submit",
+        "cargo test", "pytest", "npm test", "go test", "curl ",
+        "wget ", "校验器", "提交验证"]
+        .iter().any(|k| a.contains(k));
+    if verifier { return false; }
+    let echo = ["echo ", "printf ", "write-host", "print("]
+        .iter().any(|k| a.contains(k));
+    let inline = ["python -c", "python3 -c", "node -e",
+        "powershell -command", "pwsh -command", "bash -c", "sh -c"]
+        .iter().any(|k| a.contains(k));
+    let script = [".py", ".js", ".mjs", ".cjs", ".sh", ".ps1",
+        ".rb", ".pl", ".php"].iter().any(|k| a.contains(k))
+        && ["python", "node", "bash", "sh ", "powershell",
+            "pwsh", "ruby", "perl", "php "]
+            .iter().any(|k| a.contains(k));
+    echo || inline || script
+}
+/// 带参数的工具事件验证判定：静态读取/自写脚本自印永不
+/// 验证成功，只算候选待 checker/服务端背书。
 pub fn tool_event_verified_args(name: &str, args: &str, output: &str) -> bool {
-    if command_is_static_read(args) { return false; }
+    if command_is_static_read(args) || command_is_self_authored(args) {
+        return false;
+    }
     tool_event_verified(name, output)
 }
 fn strip_suspect(v: &str) -> String {
@@ -529,6 +571,11 @@ pub struct Blackboard {
     /// 其余路早停；goal_refs 为支撑 fact id（校验后非空）。
     pub goal: Option<(String, String)>,
     pub goal_refs: Vec<usize>,
+    /// 开局强制目标（文献 Manus todo 复述）：用户任务首行
+    /// 摘要，每轮渲染尾部复述防 goal null 漂移。
+    pub objective: String,
+    /// 任务指纹（用户任务哈希，串题对齐可观测）。
+    pub fingerprint: String,
     /// 已证伪 fact id（只标记不删除，fact 只追加）。
     pub refuted: std::collections::BTreeSet<usize>,
     /// 被纠错 fact id → 纠错它的新 fact id。
@@ -570,6 +617,21 @@ pub struct Blackboard {
     pub intent_quota: Option<usize>,
 }
 
+/// 意图价值分（配额让位竞价）：成本低、引用带证据事实、
+/// 廉价探针词、非播种源加分；成本高/播种源减分。
+fn intent_value_score(text: &str, source: &str, refs: &[usize],
+    board: &Blackboard) -> i32 {
+    let mut sc = 0i32;
+    if text.contains("[成本:低]") || text.contains("成本:低") { sc += 4; }
+    if text.contains("[成本:高]") || text.contains("成本:高") { sc -= 3; }
+    if ["探针", "排名", "映射", "枚举", "复核", "校验", "对证",
+        "最小", "廉价", "区分"].iter().any(|k| text.contains(k)) { sc += 3; }
+    sc += refs.iter().filter(|r| board.facts.get(**r)
+        .map_or(false, |f| f.evidence.is_some())).count() as i32 * 2;
+    if ["direction", "tournament", "triage"].contains(&source) { sc -= 2; }
+    if ["reason", "bootstrap", "pivot", "guard"].contains(&source) { sc += 1; }
+    sc
+}
 /// 近重复归一键：去空白/标点/大小写（与 JS super-board 同口径）
 fn norm_key(t: &str) -> String {
     t.chars().filter(|c| c.is_alphanumeric())
@@ -660,6 +722,10 @@ fn hypothesis_verdict(text: &str, hid: usize) -> Option<bool> {
 impl Blackboard {
     pub fn new(task: &str) -> Self {
         let mut b = Self::default();
+        b.fingerprint = task_fingerprint(task);
+        b.objective = user_task_of(task).lines()
+            .map(|l| l.trim()).find(|l| !l.is_empty())
+            .unwrap_or("完成用户任务").chars().take(120).collect();
         b.add_fact(task.trim(), "origin");
         // 复现模式（0.7.7）：用户给 WP/推导/结果→检查点链
         // 确定性入板（依赖序串行），不播种分诊探针/锦标赛；
@@ -695,7 +761,7 @@ impl Blackboard {
             return b;
         }
         // 分诊先行：解题类首批 fact/intent 确定性入板
-        let tr = triage_task(task);
+        let tr = triage_task(&user_task_of(task));
         if tr.3 {
             let fid = b.add_fact_evidence(
                 &format!("分诊：题型={} 难度={} 工具链={}", tr.0, tr.1, tr.2),
@@ -715,6 +781,8 @@ impl Blackboard {
     /// 先入板、三条互斥路线按成本排序可证伪。
     pub fn seed_recon_tournament(&mut self, task: &str) {
         if self.facts.iter().any(|f| f.source == "recon") { return; }
+        let owned = user_task_of(task);
+        let task = owned.as_str();
         let atts = crate::solution_gate::extract_attachments(task);
         let recon = crate::solution_gate::recon_profile(task, &atts);
         let rfid = self.add_fact_evidence(&recon.text, "recon",
@@ -1219,11 +1287,33 @@ impl Blackboard {
             } else { cap };
             if source != "verify" && source != "reproduce"
                 && self.open_intents() >= eff_cap {
-                self.rejected.push(format!(
-                    "[{source}] INTENT 超意图总账配额（存活 {cap} 上限）被拒：{t}"));
-                self.log(source, "intent-quota-rejected",
-                    format!("存活达上限 {cap}：{t}"));
-                return None;
+                // 配额让位（0.7.15）：先到先得改信息增益/成本
+                // 竞价——新廉价探针分高过最低未认领旧意图时
+                // 淘汰旧者让位，不再把好探针拒在门外。
+                let new_score = intent_value_score(&t, source, &refs, self);
+                let victim = self.intents.iter()
+                    .filter(|i| i.eliminated.is_none() && !i.done
+                        && i.claimed_by.is_none()
+                        && i.source != "verify" && i.source != "reproduce")
+                    .min_by_key(|i| intent_value_score(
+                        &i.text, &i.source, &i.refs, self))
+                    .map(|i| (i.id, intent_value_score(
+                        &i.text, &i.source, &i.refs, self)));
+                match victim {
+                    Some((vid, vscore)) if new_score > vscore + 2 => {
+                        self.eliminate(vid, &format!(
+                            "配额让位：被更高信息增益/更低成本新意图挤出（{vscore}→{new_score}）"));
+                        self.log(source, "intent-quota-yield",
+                            format!("I{vid} 让位新意图（{vscore}→{new_score}）：{t}"));
+                    }
+                    _ => {
+                        self.rejected.push(format!(
+                            "[{source}] INTENT 超意图总账配额（存活 {cap} 上限）被拒：{t}"));
+                        self.log(source, "intent-quota-rejected",
+                            format!("存活达上限 {cap}：{t}"));
+                        return None;
+                    }
+                }
             }
         }
         let id = self.intents.len();
@@ -1853,6 +1943,12 @@ impl Blackboard {
         let sum: String = summary.split_whitespace()
             .collect::<Vec<_>>().join(" ").chars().take(180).collect();
         if sum.chars().count() < 8 { return None; }
+        // 事实入板门：写文件/读文件回执不算关键事实（灌水源）
+        let tool_low = tool.to_ascii_lowercase();
+        if ["write_file", "read_file", "list_dir", "edit_file"]
+            .iter().any(|k| tool_low.starts_with(k)) && flags.is_empty() {
+            return None;
+        }
         let low = sum.to_ascii_lowercase();
         let refute = ["证伪", "排除", "否定", "不是", "不成立", "无此",
             "不存在", "not found", "no such", "incorrect", "失败"]
@@ -2002,7 +2098,7 @@ impl Blackboard {
             .collect()
     }
     pub fn render(&self) -> String {
-        let mut s = String::from("【黑板 fact-intent】\n事实（不可变，只追加）：\n");
+        let mut s = format!("【黑板 fact-intent】（指纹 {}）\n事实（不可变，只追加）：\n", self.fingerprint);
         for f in &self.facts {
             let mark = if self.refuted.contains(&f.id) {
                 "（已证伪）"
@@ -2083,7 +2179,7 @@ impl Blackboard {
             if t.chars().count() <= n { t.to_string() }
             else { format!("{}…", t.chars().take(n).collect::<String>()) }
         };
-        let mut s = String::from("【黑板 fact-intent】\n事实（F0 为总任务题面；不可变，只追加）：\n");
+        let mut s = format!("【黑板 fact-intent】（指纹 {}）\n事实（F0 为总任务题面；不可变，只追加）：\n", self.fingerprint);
         // 关键事实钉住：多时折叠中段无证据 fact（分诊/带证据/
         // 最近 6 条永留，与下方 >24 条截断叠加）
         let fold = self.facts.len() > 12;
@@ -2194,6 +2290,11 @@ impl Blackboard {
             s.push_str(&format!(
                 "【当前检查点 C{}】{}｜期望对证：{}｜只做本步，对证通过写 FACT: 检查点 C{} 通过 | 证据：观测值/退出码，再进下一步。\n",
                 cp.id, cp.title, cp.expect, cp.id));
+        }
+        // 目标尾部复述（Manus todo）：goal 未达成时每轮钉尾
+        if self.goal.is_none() && !self.objective.is_empty() {
+            s.push_str(&format!("【目标复述】{}（指纹 {}；未真验证不算达成，自印 passed 只算候选）\n",
+                self.objective, self.fingerprint));
         }
         s
     }
@@ -2328,7 +2429,10 @@ pub fn scan_flags(text: &str) -> Vec<String> {
             if i - j >= 2 {
                 if let Some(end) = bytes[i..].iter().position(|c| *c == '}') {
                     let v: String = bytes[j..=i+end].iter().collect();
-                    if v.len() >= 8 && !v.contains(char::is_whitespace) && !out.contains(&v) {
+                    let prefix: String = bytes[j..i].iter().collect();
+                    let inner: String = bytes[i+1..i+end].iter().collect();
+                    if v.len() >= 8 && crate::guard::plausible_flag(&prefix, &inner)
+                        && !out.contains(&v) {
                         let suspect = ["fake","example","test","sample","decoy","诱饵"]
                             .iter().any(|k| v.to_ascii_lowercase().contains(k));
                         out.push(if suspect { format!("{v}（疑似诱饵）") } else { v });
@@ -2471,9 +2575,10 @@ pub fn bootstrap_prompt(task: &str, lanes: usize) -> String {
     // 静态协议前置（round5 前缀缓存）：METHODOLOGY+协议在
     // 最前，动态任务在尾，各路/各轮共享同一前缀；0.7.7 C路
     // affordance 工具提示随任务信号生成，置于动态尾部
-    let hint = format!("{}\n{}", crate::direction::direction_brief(task),
-        crate::setter::affordance_hint(task,
-        &crate::solution_gate::extract_attachments(task)));
+    let user_owned = user_task_of(task);
+    let hint = format!("{}\n{}", crate::direction::direction_brief(&user_owned),
+        crate::setter::affordance_hint(&user_owned,
+        &crate::solution_gate::extract_attachments(&user_owned)));
     format!(
         "【bootstrap限轮:3】{METHODOLOGY}{BOARD_PROTOCOL}\n你是主智能体（Planner，只规划不解题；侦察画像已确定性入板、其余路并行侦察不等你跑完，不带工具、不深挖不写文件）：职责边界只做分诊/拆意图/纠偏，不完整解题、不长推理。先用至多 3 行 FACT: 写分诊定性（证据：题面/侦察画像）；再写至少 3 行 HYPOTHESIS[强/中/弱]: 假设+证伪条件（假设锦标赛，站出题人角度巧路优先：每条假设注明解释了哪个题面异常/预期步数/最便宜证伪探针，解释异常多步数与分值匹配者先验，另留一条非预期解假设）；再逐行写 INTENT[F编号]: 子任务[成本:低/中/高][方法:打法名]，至多 {lanes} 个且服从下方意图总账配额（已播种意图计入配额、不要重复拆；你自己也领一份）：关键假设允许多路异方法竞速（[方法:打法名]/[竞速:方法] 标签须不同，先命中先停），可切分侦察才分工，引用种子编号表已有 F 编号或你刚写的 FACT（禁止猜编号；先验最便宜假设）；子任务涉及给定步骤/WP/过程时写清编号步骤与每步预期输出，执行路按 STEP[n]/CHECK[n] 逐步对证不跳步。只有任务小到一句话可答完时才先写带实测证据的 FACT 再写 GOAL[F编号]: 答案（GOAL[F0] 无支撑不算达成）。产出越短越好。\n{hint}\n任务：{task}"
     )
@@ -3258,7 +3363,7 @@ mod tests {
         assert!(c.chars().count() < b.render().chars().count());
         // explore 提示不再重复塞 task（F0 已含）
         let p = explore_prompt(0, "活方向", &c, &[]);
-        assert_eq!(p.matches("题面XYZ").count(), 1);
+        assert_eq!(p.matches("题面XYZ").count(), 2, "F0+目标尾部复述各一次");
     }
 
     #[test]
@@ -3364,8 +3469,18 @@ mod tests {
         assert!(!tool_event_verified_args("run_command",
             "{\"command\":\"strings WP_final.txt\"}",
             "correct flag{old_1}"));
+        // 0.7.15 自写脚本自印 checker correct 不算验证
+        assert!(!tool_event_verified_args("run_command",
+            "{\"command\":\"python solve.py\"}",
+            "passed verified flag{self_1}"));
+        assert!(!tool_event_verified_args("run_command",
+            "{\"command\":\"python -c print(1)\"}", "correct"));
+        assert!(!tool_event_verified_args("run_command",
+            "{\"command\":\"echo passed\"}", "passed"));
         assert!(tool_event_verified_args("run_command",
-            "{\"command\":\"python solve.py\"}", "checker correct flag{x}"));
+            "{\"command\":\"./checker flag{x}\"}", "correct"));
+        assert!(tool_event_verified_args("run_command",
+            "{\"command\":\"curl https://x/submit\"}", "accepted"));
         b.record_tool_event("路2", "run_command",
             "checker level3 flag{static_1} correct score 100", false);
         assert!(b.tool_events[1].verified);
@@ -3671,5 +3786,34 @@ mod tests {
         }
         assert!(b.add_intent("reason 新补方向", vec![1], "reason").is_some(),
             "名额释放后可补");
+    }
+    #[test]
+    fn quota_yields_to_cheap_probe_and_isolation() {
+        // 配额让位：满额时廉价探针挤出低价值旧意图
+        let mut b = Blackboard::new("CTF flag 附件 chall.zip");
+        b.set_intent_quota(2);
+        let fid = b.add_fact_evidence("参数已测", "路1", Some("工具输出 x=1"));
+        assert!(b.add_intent("广撒探索未知方向[成本:高]", vec![0], "tournament").is_some());
+        assert!(b.add_intent("另一条泛探索[成本:高]", vec![0], "tournament").is_some());
+        assert!(b.add_intent("排名映射廉价探针区分假设[成本:低]", vec![fid], "reason").is_some(),
+            "廉价探针须让位入板");
+        assert!(b.intents.iter().any(|i| i.eliminated.as_deref()
+            .map_or(false, |r| r.contains("配额让位"))));
+        // 串题隔离：注入块他题信号不播种分诊/方向
+        let task = assemble_task_with_injection(
+            "ELFStudy 逆向 chall.elf 拿 flag",
+            "历史 EBBTIDE crypto x4 Go pclntab Zip Slip HINT: 旧提示");
+        let b2 = Blackboard::new(&task);
+        let seed_text: String = b2.facts.iter().skip(1)
+            .map(|f| f.text.clone()).collect::<Vec<_>>().join(" ");
+        assert!(!seed_text.contains("EBBTIDE") && !seed_text.contains("pclntab"),
+            "种子混入他题: {seed_text}");
+        assert_eq!(task_fingerprint(&task),
+            task_fingerprint("ELFStudy 逆向 chall.elf 拿 flag"));
+        assert_ne!(task_fingerprint(&task),
+            task_fingerprint("EBBTIDE crypto 题"));
+        // scan_flags 占位门与 extract 同口径
+        assert!(scan_flags("version{meth} SOLVE_{sat}").is_empty());
+        assert_eq!(scan_flags("NSSCTF{real_1}").len(), 1);
     }
 }

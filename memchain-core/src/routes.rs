@@ -4019,6 +4019,8 @@ pub(crate) fn handle_chat_send(req: &Json, emit: &mut (dyn FnMut(Json) + Send)) 
                         ("risk".into(), s(risk)),
                         ("key".into(), Json::Bool(key || is_error)),
                         ("result".into(), s(res_sum)),
+                        ("args".into(), s(call.arguments.chars()
+                            .take(500).collect::<String>())),
                         ("flags".into(), Json::Arr(tool_flags)),
                         ("verified".into(), Json::Bool(
                             memchain_agent::tool_event_verified_args(&call.name, &call.arguments, &text))),

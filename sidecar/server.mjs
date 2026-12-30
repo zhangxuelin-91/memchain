@@ -157,7 +157,7 @@ const dataDir = resolve(dunce(process.env.MEMCHAIN_DATA_DIR) || join(here, '..',
 const dbPath = join(dataDir, 'memchain.db');
 const credPath = join(dataDir, 'credentials.json');
 const port = +(process.env.MEMCHAIN_PORT || 17890);
-const VERSION = '0.7.14';
+const VERSION = '0.7.15';
 // 默认工作区：壳传 MEMCHAIN_WORKSPACE=AppData/workspace 并预创建；
 // 无壳直跑时回退应用根 workspace。目录建不出来（被同名文件占、权限、
 // 只读安装目录）时退到数据目录下 workspace 再退用户目录，宁可换个
@@ -2424,7 +2424,7 @@ async function superMultiCompute(b, onEvent = () => {}, signal) {
     onEvent({ event: 'progress', kind: 'board', agent: '黑板', text: '', board: snap });
     const sig = snap.facts.length + snap.intents.length;
     if (sig !== lastBoardSignal) { lastBoardSignal = sig; wakeBoard(); }
-  });
+  }, { intentQuota: Math.max(6, allSlots.length * 2) });
   // 侦察画像先行+假设锦标赛开局播种（提速文献）
   const reconSeed = board.seedReconTournament(
     Array.isArray(b.attachments) ? b.attachments : []);
@@ -2585,7 +2585,7 @@ async function superMultiCompute(b, onEvent = () => {}, signal) {
       board.recordToolEvent({ source: `路${i + 1}`, name: ev.name,
         output: ev.result || '', flags: ev.flags,
         verified: ev.verified, hash: ev.outputHash,
-        isError: ev.phase === 'error' });
+        args: ev.args || '', isError: ev.phase === 'error' });
   };
   let runningLanes = 0;
   const runLane = async (i, prompt, phase) => {
@@ -3003,9 +3003,9 @@ async function superMultiCompute(b, onEvent = () => {}, signal) {
     // Observer 纠偏（提速文献）：停滞/重复/证伪过高/空转
     // 才写 Hint 纠偏，不抢执行决策、不独跑（规划薄执行厚）
     const obsHints = board.observerCheck({
-      roundsNoNewFact: factRounds.length >= 3
+      roundsNoNewFact: factRounds.length >= 2
         && factRounds[factRounds.length - 1]
-          === factRounds[factRounds.length - 3] ? 2 : 0,
+          === factRounds[factRounds.length - 2] ? 2 : 0, // 阶梯前置：一轮无新带证据事实即纠偏
       totalRounds: factRounds.length,
       toolRounds: board.snapshot().toolEvents?.length ?? 0,
     });
@@ -4111,7 +4111,7 @@ const server = createServer({ maxHeaderSize: 65536 }, async (req, res) => {
       return json(res, 200, { ok: true, choice });
     }
     if (path === '/api/multi' && method === 'POST') {
-      const mb = await bodyJson(req);
+      let mb = await bodyJson(req); // 续跑轮重赋值，const 会崩 Assignment to constant variable
       // 会话上下文信号（0.7.4 路B）：续聊「继续」本身无解题
       // 信号，前端按 session 附件/解题历史带 solvingContext；
       // sidecar 归一后随 body 进 core/super，并据此把商讨

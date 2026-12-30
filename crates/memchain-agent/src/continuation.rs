@@ -25,8 +25,9 @@ use std::collections::HashSet;
 pub const TOOL_WINDOW_FIRST: usize = 30;
 /// 续跑窗长封顶（封顶的是单窗，不是总轮数）。
 pub const TOOL_WINDOW_MAX: usize = 60;
-/// 连续零进展窗数达到此值才收尾（给一次换思路机会）。
-pub const TOOL_STALL_WINDOWS: usize = 2;
+/// 零关键点窗数达到此值即触发恢复阶梯（0.7.15 前置：
+/// 首窗零关键点就换打法，不等第二窗/终局汇总才换）。
+pub const TOOL_STALL_WINDOWS: usize = 1;
 /// 卡住恢复阶梯（每轮换一种打法，轮完循环升级）：
 /// 未突破不是终局——停止只认三条件：用户停止、真验证
 /// 达成、用户设定的资源预算耗尽（预算在调用层记账）。
@@ -333,10 +334,7 @@ mod tests {
     #[test]
     fn tool_loop_never_wraps_up_unbroken_pivots_forever() {
         let mut p = ToolContinuation::new();
-        // 首窗零新结果（成功但全重复）→ 不硬停，给一窗换思路
-        assert_eq!(run_window(&mut p, 30, 0),
-            Some(ContinueDecision::Extend { window: 30, extensions: 1 }));
-        // 第二窗仍零进展 → 换思路继续（不停不停），不收尾
+        // 0.7.15 阶梯前置：首窗零关键点即换打法，不等终局
         assert!(matches!(run_window(&mut p, 30, 0),
             Some(ContinueDecision::Pivot { pivot_round: 1, .. })));
         // 换思路多轮仍零关键点也不终局：阶梯轮换续跑
@@ -361,11 +359,11 @@ mod tests {
     fn tool_loop_progress_resets_stall() {
         let mut p = ToolContinuation::new();
         run_window(&mut p, 30, 0);
-        // 换思路窗有进展 → 停滞清零，之后再零一窗也不收尾
+        // 换打法窗有进展 → 停滞清零续跑；再零关键点再换阶梯
         assert!(matches!(run_window(&mut p, 30, 2),
             Some(ContinueDecision::Extend { .. })));
         assert!(matches!(run_window(&mut p, 45, 0),
-            Some(ContinueDecision::Extend { .. })));
+            Some(ContinueDecision::Pivot { .. })));
     }
 
     #[test]

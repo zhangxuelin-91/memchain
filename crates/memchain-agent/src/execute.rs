@@ -129,6 +129,10 @@ pub const PURE_DISCUSS_KW: &[&str] = &[
 /// 在无纯讨论词时按续解处理（「继续讨论」仍是真讨论）。
 /// 强信号压过一切讨论词：解题 100% 执行。
 pub fn solving_signals(task: &str) -> Vec<&'static str> {
+    // 串题隔离：强信号只认用户任务，注入块他题 flag/crypto
+    // 不把本轮讨论带成解题；裸续聊才借历史判续解（见下）。
+    let (user_owned, injection) = crate::blackboard::split_task_injection(task);
+    let task = user_owned.as_str();
     let low = task.to_ascii_lowercase();
     let has = |ks: &[&str]| ks.iter().any(|k| low.contains(k) || task.contains(k));
     let mut out: Vec<&'static str> = Vec::new();
@@ -163,7 +167,8 @@ pub fn solving_signals(task: &str) -> Vec<&'static str> {
         || !crate::solution_gate::extract_attachments(task).is_empty() {
         out.push("附件路径");
     }
-    let history = has(&["历史上下文", "会话上下文", "历史对话",
+    let history = !injection.trim().is_empty()
+        || has(&["历史上下文", "会话上下文", "历史对话",
         "上下文标记", "【历史", "【上下文", "[历史", "[上下文",
         "上一轮", "续聊"]);
     let trimmed = task.trim();
@@ -198,6 +203,8 @@ pub fn solving_signals(task: &str) -> Vec<&'static str> {
 /// 中等题至多 4 路、难题全路（超级智能体显式多路不砍）。
 /// 返回值封顶 available，下限 1。
 pub fn adaptive_lane_cap(task: &str, signals: &[&str], available: usize) -> usize {
+    let owned = crate::blackboard::user_task_of(task);
+    let task = owned.as_str();
     let attachments = crate::solution_gate::extract_attachments(task).len();
     let tier = crate::guard::classify_tier(task, attachments);
     let chars = task.chars().count();
@@ -1378,8 +1385,9 @@ fn execute_multi_impl(
             // （精修轮/双路复核/假设下限），路数尊重调用方
             // 已选槽位（超级智能体显式多路不被护栏砍掉），
             // 自动选路时调用方用 guard::TierPlan::max_lanes。
-            let preflight = crate::guard::build_preflight(task,
-                &crate::solution_gate::extract_attachments(task));
+            let user_owned = crate::blackboard::user_task_of(task);
+            let preflight = crate::guard::build_preflight(&user_owned,
+                &crate::solution_gate::extract_attachments(&user_owned));
             let tier_plan = preflight.tier.plan();
             // 0.6.4 自适应续跑：重规划次数不是硬上限，新 fact
             // 持续产出时动态延长（见空闲路重规划裁决）
@@ -1403,7 +1411,7 @@ fn execute_multi_impl(
                 board.seed_preflight(&preflight);
             }
             board.seed_recon_tournament(task);
-            for line in task.lines() {
+            for line in user_owned.lines() {
                 let l = line.trim();
                 if l.to_ascii_lowercase().starts_with("hint:") || l.starts_with("提示：") {
                     board.ingest(l, "human");
@@ -1671,6 +1679,10 @@ fn execute_multi_impl(
                     let emit_board = &emit_board;
                     let profiler = &profiler;
                     let workers_len = workers.len();
+                    let lane_cancels = &lane_cancels;
+                    let lane_pruned = &lane_pruned;
+                    let workers_ref = &workers;
+                    let any_ok = &any_ok;
                     scope.spawn(move || {
                         let mut steps: Vec<StepResult> = Vec::new();
                         let interval = correction;
@@ -1688,6 +1700,30 @@ fn execute_multi_impl(
                                 || stop.stopped() || board.goal().is_some() {
                                 break;
                             }
+                            // 产出率剪枝监视（0.7.15）：全路忙时
+                            // 无空闲路执行剪枝，弱路跑满墙钟；
+                            // 纠偏线程每 tick 查认领超宽限零
+                            // 关键点路直接取消（有完成兜底才剪）
+                            if any_ok.load(std::sync::atomic::Ordering::SeqCst) {
+                                for (slow_name, held_ms) in board
+                                    .prune_candidates(now_ms(),
+                                        grace.as_millis() as u64) {
+                                    if let Some(slow) = workers_ref.iter()
+                                        .position(|(_, a)| a == &slow_name) {
+                                        if !lane_pruned[slow].swap(true,
+                                            std::sync::atomic::Ordering::SeqCst) {
+                                            lane_cancels[slow].store(true,
+                                                std::sync::atomic::Ordering::SeqCst);
+                                            board.log_trace("board", "prune",
+                                                &format!("{slow_name} 认领 {}s 零关键点监视剪枝",
+                                                    held_ms / 1000), held_ms);
+                                            emit("主智能体", "产出率剪枝", "thinking", format!(
+                                                "{} 认领超过宽限 {}s 且零关键点产出，已剪枝取消在途调用，预算转给有突破的路",
+                                                slow_name, grace.as_secs()));
+                                        }
+                                    }
+                                }
+                            }
                             if last.elapsed() < interval {
                                 continue;
                             }
@@ -1696,6 +1732,13 @@ fn execute_multi_impl(
                             last = Instant::now();
                             if new_facts == 0 && active == 0 {
                                 continue; // 没人在跑且无新事实，工人自会收尾
+                            }
+                            // 纠偏按需（0.7.15）：各路在产新事实
+                            // 时不常驻烧纠偏 token，停滞/无新
+                            // 事实才激活模型纠偏换路线
+                            if new_facts >= 2 && active > 0 {
+                                facts_at = board.fact_count();
+                                continue;
                             }
                             if main_plan_tokens.load(std::sync::atomic::Ordering::SeqCst)
                                 >= planning_budget {

@@ -155,7 +155,7 @@ export function guardConclusion(text, board = {}) {
  * 证据事实）时应换思路扩路，而不是收尾。rounds 为每轮
  * 带证据事实累计数数组。 */
 export function shouldPivot({ goal = false, claimable = 0,
-  evidencedRounds = [], pivotRounds = 0, maxPivotRounds = 2 } = {}) {
+  evidencedRounds = [], pivotRounds = 0, maxPivotRounds = 5 } = {}) { // 阶梯五步轮完才停补
   if (goal || pivotRounds >= maxPivotRounds) return false;
   if (claimable === 0) return true;
   const n = evidencedRounds.length;

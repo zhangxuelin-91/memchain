@@ -9,8 +9,19 @@ const TYPE_RULES = [
   ['forensics', /取证|forensics|pcap|流量|内存镜像|volatility|binwalk|隐写|steg/i, 'file/binwalk/exiftool/tshark/vol', '探针：file/binwalk/exiftool 先拿文件结构证据'],
   ['code', /代码|bug|报错|修复|脚本|\.py\b|\.js\b|\.rs\b|编译/i, 'list_dir/read_file/run_command', '探针：list_dir/read_file 先定位入口与报错证据'],
 ];
-export function triageTask(task) {
+export function userTaskOf(task) {
   const t = String(task || '');
+  const b = t.indexOf('【用户任务·置顶永不折叠】');
+  if (b >= 0) {
+    const rest = t.slice(b + '【用户任务·置顶永不折叠】'.length);
+    const e = rest.indexOf('【/用户任务】');
+    if (e >= 0) return rest.slice(0, e).trim();
+  }
+  const i = t.indexOf('\n\n任务：');
+  return i >= 0 ? t.slice(i + 5).trim() : t.trim();
+}
+export function triageTask(task) {
+  const t = userTaskOf(task); // 串题隔离：种子只看用户任务
   let type = 'general', toolchain = 'list_dir/read_file/run_command', probe = '探针：先列目录/读入口拿事实证据';
   for (const [name, re, tools, p] of TYPE_RULES)
     if (re.test(t)) { type = name; toolchain = tools; probe = p; break; }
@@ -62,7 +73,19 @@ export function scanFlags(text) {
     seen.add(v);
     out.push({ value: v, form, suspect: SUSPECT.test(v) || /\{\s*(\.\.\.|xxx+|flag)\s*\}/i.test(v) });
   };
-  for (const m of t.matchAll(/\b[A-Za-z][\w-]{1,24}\{[^}\s]{3,200}\}/g)) push(m[0], 'brace');
+  for (const m of t.matchAll(/\b([A-Za-z][\w-]{1,24})\{([^}\s]{1,200})\}/g)) {
+    // 占位符门（与 Rust plausible_flag 同口径）：模板
+    // version{meth}/6x{1..128}/SOLVE_{sat}/_TIME_{dt:.2f}
+    // 不是 flag，前缀须 flag-like 或内文>=8
+    const inner = m[2];
+    if (inner.includes('..') || inner.includes(':.')
+      || inner.includes('{')) continue;
+    const low = m[1].toLowerCase();
+    const plausible = low.includes('flag') || low.includes('ctf')
+      || (m[1].length >= 3 && /^[A-Z0-9]+$/.test(m[1]))
+      || inner.length >= 8;
+    if (plausible) push(m[0], 'brace');
+  }
   for (const m of t.matchAll(/\bflag\s*[:=]\s*([A-Za-z0-9_\-]{8,120})/gi)) push(m[1], 'kv');
   for (const m of t.matchAll(/\bFLAG-[A-Za-z0-9_\-]{6,120}/g)) push(m[0], 'dash');
   return out;

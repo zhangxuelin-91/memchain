@@ -434,6 +434,23 @@ true
 
 /// flag 多形态提取（手写扫描，无正则依赖）：
 /// `xxx{...}`（前缀字母数字下划线）、`flag: xxx`/`flag=xxx`。
+
+/// 模板占位符不是 flag（0.7.14 日志实锤：源码/格式化串里的
+/// version{meth}、6x{1..128}、SOLVE_{sat}、_TIME_{dt:.2f}
+/// 被当已验证 flag 早停 16 次）。通用判据：内文含范围/格式
+/// 规格（.. 或 :.）一律拒；前缀须 flag-like（含 flag/ctf 或
+/// 全大写数字），或内文足够长（>=8）才认自定义前缀。
+pub fn plausible_flag(prefix: &str, inner: &str) -> bool {
+if inner.is_empty() || inner.chars().count() > 200
+|| inner.contains(char::is_whitespace)
+|| inner.contains("..") || inner.contains(":.")
+|| inner.contains('{') || inner.contains('}') { return false; }
+let low = prefix.to_ascii_lowercase();
+low.contains("flag") || low.contains("ctf")
+|| (prefix.len() >= 3 && prefix.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit()))
+|| inner.chars().count() >= 8
+}
+
 pub fn extract_flags(text: &str) -> Vec<String> {
 let mut out: Vec<String> = Vec::new();
 let bytes: Vec<char> = text.chars().collect();
@@ -446,8 +463,8 @@ while j > 0 && (bytes[j - 1].is_ascii_alphanumeric() || bytes[j - 1] == '_') { j
 if i - j >= 2 {
 if let Some(end) = bytes[i..].iter().position(|c| *c == '}') {
 let inner: String = bytes[i + 1..i + end].iter().collect();
-if!inner.is_empty() && inner.chars().count() <= 200
-&&!inner.contains(char::is_whitespace) {
+let prefix: String = bytes[j..i].iter().collect();
+if plausible_flag(&prefix, &inner) {
 let flag: String = bytes[j..=i + end].iter().collect();
 if!out.contains(&flag) { out.push(flag);}
 }
@@ -476,11 +493,26 @@ out
 
 /// 题面里出现的 flag 形态模板，如 `flag{...}` → `flag{...}`。
 pub fn extract_flag_shapes(task: &str) -> Vec<String> {
-extract_flags(task).into_iter()
-.map(|f| match f.find('{') {
-Some(p) => format!("{}{{...}}", &f[..p]),
-None => f,
-}).collect()
+// 形态模板与候选分开：flag{...} 是形态不是候选，
+// extract_flags 占位门拒它是对的；此处只认 flag-like/
+// 全大写前缀的 {...} 模板，不把 version{meth} 当形态。
+let mut out: Vec<String> = Vec::new();
+let bytes: Vec<char> = task.chars().collect();
+for i in 0..bytes.len() {
+if bytes[i] != '{' { continue; }
+let mut j = i;
+while j > 0 && (bytes[j-1].is_ascii_alphanumeric() || bytes[j-1] == '_') { j -= 1; }
+if i - j < 2 { continue; }
+let prefix: String = bytes[j..i].iter().collect();
+let low = prefix.to_ascii_lowercase();
+let shape_like = low.contains("flag") || low.contains("ctf")
+|| (prefix.len() >= 3 && prefix.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit()));
+if shape_like {
+let v = format!("{prefix}{{...}}");
+if !out.contains(&v) { out.push(v); }
+}
+}
+out
 }
 
 #[derive(Debug, Clone, Default)]
@@ -741,6 +773,8 @@ Verdict::Refuted(_)));
 fn output_completeness_flags_files_params_citation() {
 assert_eq!(extract_flags("拿到 flag{abc_123} 和 CTF{xyz}，另 flag: plain-value"),
 vec!["flag{abc_123}", "CTF{xyz}", "plain-value"]);
+assert!(extract_flags("version{meth} 6x{1..128} SOLVE_{sat} _TIME_{dt:.2f} NSSCTF{}").is_empty());
+assert_eq!(extract_flags("NSSCTF{real_value_1}"), vec!["NSSCTF{real_value_1}"]);
 let mut b = Blackboard::new("任务");
 b.ingest("FACT: 已校验 | 证据：correct", "路1");
 let spec = OutputSpec {

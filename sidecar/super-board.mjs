@@ -4,7 +4,7 @@
 // intent 产 fact 回板；intent 无 fact 引用拒绝、GOAL 无支撑
 // fact 引用不算达成、证伪/纠错自动淘汰矛盾 intent、Hint
 // 人注入待吸收、fact 只追加带证据、全轨迹可复盘。
-import { triageTask, scanFlags, verifyGoalTriple, labelMemoryHint, longReasoningWarning } from './strategy.mjs';
+import { triageTask, scanFlags, verifyGoalTriple, labelMemoryHint, longReasoningWarning, userTaskOf } from './strategy.mjs';
 import { scoreMemoryHint, rankHypotheses, hypothesisScore, factGraph, verificationCouncil } from './pipeline.mjs';
 import { isRacingPair } from './keypoints.mjs';
 import { detectNoSolutionClaim, assessNoSolutionEvidence, pivotIntents, reconProfile, tournamentIntents, observerHints, summarizeToolOutput } from './solution-gate.mjs';
@@ -47,9 +47,19 @@ export function commandIsStaticRead(args = '') {
   const doc = /\.md|\.txt|wp_|final_|handoff|未突破|交付|裁定/.test(a);
   return doc && /python|node|powershell|cmd/.test(a);
 }
+export function commandIsSelfAuthored(args = '') {
+  const a = String(args ?? '').toLowerCase();
+  if (!a.trim()) return false;
+  if (/checker|verify|validate|submit|cargo test|pytest|npm test|go test|curl |wget |校验器|提交验证/.test(a)) return false;
+  if (/echo |printf |write-host|print\(/.test(a)) return true;
+  if (/python3? -c|node -e|powershell -command|pwsh -command|bash -c|sh -c/.test(a)) return true;
+  return /\.(py|js|mjs|cjs|sh|ps1|rb|pl|php)\b/.test(a)
+    && /python|node|bash|sh |powershell|pwsh|ruby|perl|php /.test(a);
+}
 export function toolOutputVerified(text, name = '', args = '') {
   const t = String(text ?? '');
-  if (!isExecutionTool(name) || commandIsStaticRead(args)) return false;
+  if (!isExecutionTool(name) || commandIsStaticRead(args)
+    || commandIsSelfAuthored(args)) return false;
   if (/未突破|未取得|未拿到|不得上报|未验证|候选不得|字面扫描候选|不能替代|当前不行|候选|not solved|unverified/i.test(t)) return false;
   if (/验证失败|校验失败|验证未通过|校验未通过|未通过验证|复现失败|\bincorrect\b|\bwrong\b|\bfailed\b|\bfailure\b/i.test(t)
       && !/\bcorrect\b|验证通过|校验通过/i.test(t)) return false;
@@ -97,7 +107,7 @@ export function explorePrompt(intent, boardRender, hints = []) {
 // 带单调序号 seq 发全量快照（黑板规模小，全量免增量对账；
 // 签名不变不发，逐行 ingest 的重复行/心跳不刷屏）。前端据此
 // 实时把 fact/intent 转临时节点进右栏与 Alt 全屏控制台。
-export function makeSuperBoard(task, onChange = null) {
+export function makeSuperBoard(task, onChange = null, opts = {}) {
   const facts = [{ id: 0, text: task, source: 'origin', evidence: null }];
   const intents = [];
   const triage = triageTask(task);
@@ -124,6 +134,8 @@ export function makeSuperBoard(task, onChange = null) {
   let lastSig = '';
   const snapshot = () => ({
     seq,
+    objective: userTaskOf(task).split('\n').map(x => x.trim()).find(Boolean)?.slice(0, 120) || '',
+    fingerprint: toolOutputHash(userTaskOf(task).split(/\s+/).join(' ')),
     facts: facts.map(f => ({ id: f.id, text: f.text, source: f.source,
       evidence: f.evidence ?? null, refuted: refuted.has(f.id),
       correctedBy: corrected.has(f.id) ? corrected.get(f.id) : null })),
@@ -267,6 +279,39 @@ export function makeSuperBoard(task, onChange = null) {
       for (const x of intents)
         if (x.source === 'triage' && !x.eliminated && !x.done && !x.claimedBy)
           eliminate(x.id, '分诊探针已被拆解意图覆盖');
+    // 意图配额+让位（0.7.15，与 Rust 同口径）：存活达上限
+    // 时新廉价探针按信息增益/成本竞价挤出最低未认领旧意图
+    const quota = Number(opts.intentQuota) || 0;
+    if (quota > 0 && source !== 'verify' && source !== 'reproduce') {
+      const open = intents.filter(x => !x.eliminated && !x.done);
+      const effCap = ['direction', 'tournament', 'triage'].includes(source)
+        ? quota - Math.floor(quota / 3) : quota;
+      if (open.length >= effCap) {
+        const score = (text, src, refs) => {
+          let sc = 0;
+          if (/成本:低/.test(text)) sc += 4;
+          if (/成本:高/.test(text)) sc -= 3;
+          if (/探针|排名|映射|枚举|复核|校验|对证|最小|廉价|区分/.test(text)) sc += 3;
+          sc += refs.filter(r => facts[r]?.evidence).length * 2;
+          if (['direction', 'tournament', 'triage'].includes(src)) sc -= 2;
+          if (['reason', 'bootstrap', 'pivot', 'guard'].includes(src)) sc += 1;
+          return sc;
+        };
+        const ns = score(t, source, valid);
+        const victim = open.filter(x => !x.claimedBy
+          && x.source !== 'verify' && x.source !== 'reproduce')
+          .sort((a, b) => score(a.text, a.source, a.refs)
+            - score(b.text, b.source, b.refs))[0];
+        if (victim && ns > score(victim.text, victim.source, victim.refs) + 2) {
+          eliminate(victim.id, `配额让位：被更高信息增益新意图挤出`);
+          log(source, 'intent-quota-yield', `I${victim.id} 让位：${t}`);
+        } else {
+          rejected.push(`[${source}] INTENT 超意图总账配额（存活 ${quota} 上限）被拒：${t}`);
+          log(source, 'intent-quota-rejected', t);
+          return null;
+        }
+      }
+    }
     const id = intents.length;
     intents.push({ id, text: t, refs: valid, source,
       eliminated: null, claimedBy: null, heartbeat: 0, done: false, doneBy: null, fails: 0 });
@@ -468,7 +513,8 @@ export function makeSuperBoard(task, onChange = null) {
     // 可由 core 对全文预扫描后传入（摘要截断不漏 flag）；
     // 未传则按 output 现场扫描（旧队友机中转帧兜底）。
     recordToolEvent({ source = 'tool', name = '', output = '',
-      flags = null, verified = null, hash = null, isError = false } = {}) {
+      flags = null, verified = null, hash = null, isError = false,
+      args = '' } = {}) {
       const out = String(output ?? '');
       const scanned = scanFlags(out).map(c => c.value);
       const allFlags = [...new Set([...(Array.isArray(flags)
@@ -480,7 +526,8 @@ export function makeSuperBoard(task, onChange = null) {
         flags: allFlags,
         // 旧帧误标 verified 的静态读取事件在此降级候选
         verified: isExecutionTool(name)
-          && (verified == null ? toolOutputVerified(out, name) : !!verified),
+          && !commandIsStaticRead(args) && !commandIsSelfAuthored(args)
+          && (verified == null ? toolOutputVerified(out, name, args) : !!verified),
         isError: !!isError,
         summary: out.replace(/\s+/g, ' ').trim().slice(0, 160),
       };
@@ -557,7 +604,7 @@ export function makeSuperBoard(task, onChange = null) {
     // Planner 薄执行厚：主只纠偏补意图不独跑长推理。
     seedReconTournament(attachments = []) {
       if (facts.some(f => f.source === 'recon')) return null;
-      const recon = reconProfile(task, attachments);
+      const recon = reconProfile(userTaskOf(task), attachments);
       const fid = addFact(recon.text, 'recon',
         '题面确定性侦察画像（类别信号/约束/路由）');
       // 锦标赛只给解题类（有类别信号/目标格式）：通用任务
