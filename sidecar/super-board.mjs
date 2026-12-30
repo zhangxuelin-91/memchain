@@ -822,7 +822,9 @@ export function makeSuperBoard(task, onChange = null, opts = {}) {
         flags: allFlags,
         groundsFlag,
         // verified 只认接地类；旧帧无参数保留上游判定兼容
-        verified: groundsFlag && isExecutionTool(name)
+        verified: groundsFlag && allFlags.length <= 1
+          && !/\{\.\.\.\}|\{[^}]{1,24},[^}]{0,24}\}/.test(out)
+          && isExecutionTool(name)
           && (verified == null ? toolOutputVerified(out, name, args, writtenPaths, trustedPaths)
             : !!verified || toolOutputVerified(out, name, args, writtenPaths, trustedPaths)),
         isError: !!isError,

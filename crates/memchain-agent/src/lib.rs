@@ -22,7 +22,7 @@ pub mod top2;
 pub mod verify;
 pub mod vision;
 pub use blackboard::{
-    assemble_task_with_injection, bootstrap_prompt, clean_old_memory_block,
+    assemble_task_with_injection, bootstrap_prompt, clean_old_memory_block, clean_old_memory_block_for_task,
     detect_reproduce, explore_prompt, explore_prompt_with_context,
     is_verification_call, reason_prompt, self_report_unfinished,
     split_checkpoints, split_task_injection, summary_prompt,

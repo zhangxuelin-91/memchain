@@ -444,7 +444,10 @@ pub fn plausible_flag(prefix: &str, inner: &str) -> bool {
 if inner.is_empty() || inner.chars().count() > 200
 || inner.contains(char::is_whitespace)
 || inner.contains("..") || inner.contains(":.")
-|| inner.contains('{') || inner.contains('}') { return false; }
+|| inner.chars().any(|c| ",…*?<>[]|{}".contains(c))
+|| ["xxx","todo","placeholder","your_flag","flag_here"]
+.iter().any(|p| inner.to_ascii_lowercase().contains(p))
+{ return false; }
 let low = prefix.to_ascii_lowercase();
 low.contains("flag") || low.contains("ctf")
 || (prefix.len() >= 3 && prefix.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit()))
@@ -482,7 +485,7 @@ if let Some(p) = low.find(sep) {
 let v = line[p + sep.len()..].trim()
 .split_whitespace().next().unwrap_or("")
 .trim_matches(|c| matches!(c, '`' | '"' | '\'' | '。' | '，'));
-if v.len() >= 4 &&!out.iter().any(|x| x == v) {
+if v.len() >= 4 && plausible_flag("flag", v) &&!out.iter().any(|x| x == v) {
 out.push(v.to_string());
 }
 }

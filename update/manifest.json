@@ -1,8 +1,8 @@
 {
-  "version": "0.7.21",
-  "packageUrl": "package-0.7.21.json",
-  "sha256": "b44d436a385687ad4f70a014520c7991835b4787f4542b102bb9236cad200612",
-  "notes": "Orchestrator分层段级检查点稳定前缀缓存思考等级路由权重P0",
+  "version": "0.7.22",
+  "packageUrl": "package-0.7.22.json",
+  "sha256": "79e7a1bd09f2f9b574e2342ced3b62bf14a4edcbd19bd94bde910bb0f35e2d16",
+  "notes": "假早停多候选suspect不早停跨题污染指纹附件比对bootstrap禁早停",
   "installer": {
     "fileName": "MemChain_0.7.21_x64-setup.exe",
     "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.7.21/MemChain_0.7.21_x64-setup.exe",

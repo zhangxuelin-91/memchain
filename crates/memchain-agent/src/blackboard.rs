@@ -123,7 +123,12 @@ pub fn user_task_of(task: &str) -> String {
 pub fn task_fingerprint(task: &str) -> String {
     let user = user_task_of(task);
     let norm: String = user.split_whitespace().collect::<Vec<_>>().join(" ");
-    tool_output_hash(&norm)
+    // 附件标识入指纹（0.7.22 跨题污染）：同文换附件=异题，
+    // 快照/记忆继承比对不得把他题附件事实串进来
+    let mut atts: Vec<String> = crate::solution_gate::extract_attachments(&user)
+        .iter().map(|a| normalize_path_key(a)).collect();
+    atts.sort(); atts.dedup();
+    tool_output_hash(&format!("{norm}\n附件:{}", atts.join(",")))
 }
 /// 复现检查点：WP 一步 = 一个检查点，带期望对证口径。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -373,6 +378,33 @@ pub fn clean_old_memory_block(text: &str, reproduce: bool) -> String {
     out.join("\n")
 }
 
+/// 任务感知旧记忆清洗（0.7.22 跨题污染硬拦）：旧记忆行含
+/// 本题未出现的 flag 候选、或本题未出现的附件/文件路径，
+/// 整行拒绝继承（他题 flag/aurora 路径不进 EBBTIDE 会话）；
+/// 其余同 clean_old_memory_block。明示由调用层计数日志。
+pub fn clean_old_memory_block_for_task(text: &str, reproduce: bool,
+    task: &str) -> String {
+    let user = user_task_of(task);
+    let kept: Vec<&str> = text.lines().filter(|line| {
+        let flags = scan_flags(line);
+        if flags.iter().any(|f| !user.contains(strip_suspect(f).as_str())) {
+            return false;
+        }
+        // 路径样 token（带 / 或 \\ 且有扩展名）：本题未出现即他题
+        !line.split(|c: char| c.is_whitespace()
+            || "，。；：、()（）[]【】<>《》\"'`".contains(c))
+            .any(|tok| {
+                let t = tok.trim_matches(|c| ".,;:!?".contains(c));
+                (t.contains('/') || t.contains('\\'))
+                    && t.rsplit('.').next().map_or(false, |e|
+                        (2..=5).contains(&e.len())
+                        && e.chars().all(|c| c.is_ascii_alphanumeric()))
+                    && !user.contains(t)
+                    && !user.contains(t.rsplit(['/', '\\']).next().unwrap_or(t))
+            })
+    }).collect();
+    clean_old_memory_block(&kept.join("\n"), reproduce)
+}
 /// 自报未完成判定：返回 Ok 文本但明说没做完，不 complete。
 pub fn self_report_unfinished(text: &str) -> bool {
     let done_claim = ["全部完成", "已全部完成", "检查点通过", "对证通过",
@@ -784,6 +816,23 @@ pub fn event_grounds_flag(e: &ToolEvent) -> bool {
     }
     // 空 args 旧帧永不接地（0.7.20）：上游 verified 可伪造
     e.grounds_flag && !e.args_summary.trim().is_empty()
+}
+/// 多候选/占位并列 suspect（0.7.22 假早停）：同一工具事件
+/// 出现 >1 个不同 flag、或摘要含 flag{...}/花括号枚举，
+/// 是文本扫描清单不是 checker 单候选裁决，永不早停。
+pub fn event_suspect_multi(summary: &str, flags: &[String]) -> bool {
+    let mut uniq: Vec<&str> = flags.iter().map(|f| strip_suspect_ref(f)).collect();
+    uniq.sort(); uniq.dedup();
+    if uniq.len() > 1 { return true; }
+    let s = summary;
+    s.contains("{...}") || s.contains("{…}")
+        || s.split('{').skip(1).any(|rest| {
+            rest.split('}').next().map_or(false, |inner|
+                inner.contains(',') && inner.chars().count() <= 24)
+        })
+}
+fn strip_suspect_ref(v: &str) -> &str {
+    v.strip_suffix("（疑似诱饵）").unwrap_or(v)
 }
 fn strip_suspect(v: &str) -> String {
     v.strip_suffix("（疑似诱饵）").unwrap_or(v).to_string()
@@ -1464,7 +1513,8 @@ impl Blackboard {
             && !output_unfinished_veto(summary)
             && !matches!(class,
                 CommandClass::SelfAuthored | CommandClass::StaticRead)
-            && !command_is_self_authored_src(args, &self.written_paths);
+            && !command_is_self_authored_src(args, &self.written_paths)
+            && !event_suspect_multi(summary, &flags);
         let grounds_flag = !is_error && (class.grounds_flag()
             || (args.trim().is_empty() && verified));
         let id = self.tool_events.len();
@@ -3527,12 +3577,18 @@ impl SharedBlackboard {
     pub fn verified_solution(&self) -> Option<(String, String)> {
         let b = self.lock();
         if let Some((who, text)) = &b.goal {
-            return Some((who.clone(), text.clone()));
+            // GOAL 文本多 flag/占位并列不早停（suspect 清单）
+            let gf = scan_flags(text);
+            if !event_suspect_multi(text, &gf) {
+                return Some((who.clone(), text.clone()));
+            }
+            return None;
         }
         let given: Vec<String> = b.reproduce.as_ref()
             .map(|p| p.given_flags.clone()).unwrap_or_default();
         b.tool_events.iter().rev()
-            .find(|e| !e.is_error && e.verified && !e.flags.is_empty()
+            .find(|e| !e.is_error && e.verified && e.flags.len() == 1
+                && !event_suspect_multi(&e.summary, &e.flags)
                 && event_grounds_flag(e)
                 && (given.is_empty()
                     || e.flags.iter().any(|f| given.contains(f))))
@@ -4619,5 +4675,19 @@ mod tests {
         // scan_flags 占位门与 extract 同口径
         assert!(scan_flags("version{meth} SOLVE_{sat}").is_empty());
         assert_eq!(scan_flags("NSSCTF{real_1}").len(), 1);
+        // 0.7.22 假早停：占位/枚举不扫描，多候选 suspect 不停路
+        assert!(scan_flags("flag{...} acd_{A,B,C} NSSCTF{...}").is_empty());
+        assert!(event_suspect_multi("验证成功 NSSCTF{a_1},flag{b_2}",
+            &["NSSCTF{a_1}".into(), "flag{b_2}".into()]));
+        assert!(event_suspect_multi("验证成功 flag{...}", &["flag{a_1}".into()]));
+        assert!(!event_suspect_multi("checker correct flag{a_1}", &["flag{a_1}".into()]));
+        // 指纹含附件：同文换附件异题
+        assert_ne!(task_fingerprint("解题 chall.zip 拿 flag"),
+            task_fingerprint("解题 other.zip 拿 flag"));
+        // 跨题记忆：他题 flag/路径整行拒绝，本题经验保留
+        let cleaned = clean_old_memory_block_for_task(
+            "Aurora flag{aurora_1} 在 aurora_recon/flag.txt\nEBBTIDE 变换先看轮数参数=12",
+            false, "EBBTIDE crypto 题 ebbtide.zip");
+        assert!(!cleaned.contains("aurora") && cleaned.contains("轮数"), "{cleaned}");
     }
 }

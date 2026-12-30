@@ -144,6 +144,8 @@ pub fn flag_provenance(flag: &str, events: &[ToolEvent]) -> FlagProvenance {
         // 提交/测试框架/原程序（event_grounds_flag），自写
         // 脚本 print 同事件自印 verified 也只算候选
         if crate::blackboard::event_grounds_flag(e)
+            && e.flags.len() == 1
+            && !crate::blackboard::event_suspect_multi(&e.summary, &e.flags)
             && e.verified && !is_thin_echo(flag, &e.summary) {
             return FlagProvenance::Verified;
         }

@@ -1051,6 +1051,11 @@ fn call_inner(
                         // 早停与 verified_solution 同口径（0.7.19）：
                         // 接地+验证+给定目标一致才停，静态/自印/
                         // 占位候选不取消其余路
+                        // bootstrap/侦察期禁早停（0.7.22）：续聊先恢复
+                        // 快照完成规划再裁决，防假验证掐死 bootstrap
+                        let bootstrap_phase = phase.contains("bootstrap")
+                            || phase.contains("并行侦察") || phase.contains("规划");
+                        if !bootstrap_phase {
                         if let Some((who, goal)) = board.verified_solution() {
                             if let Some(stop) = stop {
                                 if !stop.stopped() {
@@ -1060,6 +1065,7 @@ fn call_inner(
                                         "验证器早停：{who} 已验证拿到 {goal}，其余路立即取消进汇总"));
                                 }
                             }
+                        }
                         }
                     }
                 }

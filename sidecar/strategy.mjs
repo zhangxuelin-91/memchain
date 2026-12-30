@@ -79,7 +79,8 @@ export function scanFlags(text) {
     // 不是 flag，前缀须 flag-like 或内文>=8
     const inner = m[2];
     if (inner.includes('..') || inner.includes(':.')
-      || inner.includes('{')) continue;
+      || /[,\u2026*?<>\[\]|{}]/.test(inner)
+      || /xxx|todo|placeholder|your_flag|flag_here/i.test(inner)) continue;
     const low = m[1].toLowerCase();
     const plausible = low.includes('flag') || low.includes('ctf')
       || (m[1].length >= 3 && /^[A-Z0-9]+$/.test(m[1]))
