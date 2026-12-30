@@ -1,0 +1,44 @@
+name: backfill-0.7.20
+on: workflow_dispatch
+permissions:
+  contents: write
+jobs:
+  backfill:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - name: Backfill 0.7.20 installer into manifest
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          gh release download v0.7.20 --pattern 'MemChain_0.7.20_x64-setup.exe' --dir /tmp/dl
+          ls -l /tmp/dl
+          SHA=$(sha256sum /tmp/dl/MemChain_0.7.20_x64-setup.exe | cut -d' ' -f1)
+          SIZE=$(stat -c%s /tmp/dl/MemChain_0.7.20_x64-setup.exe)
+          echo "SHA=$SHA SIZE=$SIZE"
+          test "$SHA" = "6e2e4cc389d038c54fe013402cf81b88afb04be636785d78a73946faa9b33380"
+          test "$SIZE" -gt 30000000
+          SHA="$SHA" python3 - <<'PY'
+          import json, os
+          m=json.load(open('update/manifest.json'))
+          assert m['version']=='0.7.20', m['version']
+          m['installer']={
+            'fileName':'MemChain_0.7.20_x64-setup.exe',
+            'url':'https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.7.20/MemChain_0.7.20_x64-setup.exe',
+            'sha256':os.environ['SHA'],
+          }
+          json.dump(m, open('update/manifest.json','w'), ensure_ascii=False, indent=2)
+          open('update/manifest.json','a').write(chr(10))
+          print(json.dumps(m, ensure_ascii=False, indent=2))
+          PY
+          rm -f .github/workflows/backfill-0.7.20.yml
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -A
+          git status --short
+          git commit -m 'chore: backfill 0.7.20 installer sha'
+          git push origin main
+          gh release delete sync-0.7.20-tmp --cleanup-tag -y || true
