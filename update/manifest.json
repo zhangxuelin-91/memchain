@@ -2,10 +2,10 @@
   "version": "0.7.15",
   "packageUrl": "package-0.7.15.json",
   "sha256": "13a53b11d5a244e18f4b980249ca2df3f4220ed09501e03ecb681caf6783197d",
-  "notes": "0.7.15：占位符假flag门+自印passed不算验证（只认checker/服务端/测试框架）+串题隔离（种子只看用户任务/任务指纹/目标复述）+续聊const崩修复+意图配额让位+产出率剪枝监视/纠偏按需+停滞阶梯前置；含core改动须装≥0.7.15安装包，installer沿用0.7.14待回填 installer沿用0.7.14 待CI backfill。",
+  "notes": "0.7.15：占位符假flag门+自印passed不算验证（只认checker/服务端/测试框架）+串题隔离（种子只看用户任务/任务指纹/目标复述）+续聊const崩修复+意图配额让位+产出率剪枝监视/纠偏按需+停滞阶梯前置；含core改动须装≥0.7.15安装包，installer 0.7.15 CI已回填。",
   "installer": {
-    "version": "0.7.14",
-    "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.7.14/MemChain_0.7.14_x64-setup.exe",
-    "sha256": "6c92a593dfd6255151df797869f0e34c2e41f8bf8a5d59aa5eaf1acde78a76a6"
+    "version": "0.7.15",
+    "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.7.15/MemChain_0.7.15_x64-setup.exe",
+    "sha256": "6a2cd97dfefb8d4ab01dc8424d320641cec13e8e05368f799cd0e07f489cc9ed"
   }
 }
