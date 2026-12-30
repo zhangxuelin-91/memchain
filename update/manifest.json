@@ -4,8 +4,8 @@
   "sha256": "49732fa3302f0b8253ea1da4668894c53c32020a0fc483b8eb5142ae149ec98c",
   "notes": "0.7.19：修P0绕过内核（续跑短句恢复快照不整轮重开、team-super同事件接地种子不支撑近重复拦截）+接地按来源不按子串（改名checker/链式echo/curl自控/自写pytest不接地，附件原件未改才接地）+版本六处含core一致、core改动installer同版门；含core改动须装≥0.7.19同版安装包，installer待出包回填，热更新不交付core修复",
   "installer": {
-    "version": "0.7.18",
-    "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.7.18/MemChain_0.7.18_x64-setup.exe",
-    "sha256": "b7ab84e6c42364121a235b4ff00ed4d7ef0d887b08130ef0077b7d0eea35dd95"
+    "fileName": "MemChain_0.7.19_x64-setup.exe",
+    "url": "https://gh-proxy.org/https://github.com/zhangxuelin-91/memchain/releases/download/v0.7.19/MemChain_0.7.19_x64-setup.exe",
+    "sha256": "4b298bf103000a85223c1979f4606869857fdb59d7707f1c8f968cd5af391a48"
   }
 }
