@@ -4,8 +4,8 @@
   "sha256": "79e7a1bd09f2f9b574e2342ced3b62bf14a4edcbd19bd94bde910bb0f35e2d16",
   "notes": "假早停多候选suspect不早停跨题污染指纹附件比对bootstrap禁早停",
   "installer": {
-    "fileName": "MemChain_0.7.21_x64-setup.exe",
-    "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.7.21/MemChain_0.7.21_x64-setup.exe",
-    "sha256": "fc3b20739ad701429b68b529d06b9fbc9d16665f0c9d5a63c37449b1a22bacc9"
+    "fileName": "MemChain_0.7.22_x64-setup.exe",
+    "url": "https://gh-proxy.com/https://github.com/zhangxuelin-91/memchain/releases/download/v0.7.22/MemChain_0.7.22_x64-setup.exe",
+    "sha256": "7947aeb44f25015e06587c493aa01b74a3c7983eb213be9c1934b3524b23a5e6"
   }
 }
